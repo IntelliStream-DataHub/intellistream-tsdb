@@ -744,13 +744,28 @@ static void t_pace_50_mb_s(void)
     tsdb *db = NULL;
     setup_6store_db(base, dbdir, stores, &db);
 
-    /* Configure rebuild_mb_s = 50 in TIERS SETTINGS. */
+    /* Configure rebuild_mb_s in TIERS SETTINGS (5 MiB/s under TSan where unpaced RS-decode runs ~30-55 MiB/s
+     * on 2-vCPU CI runners so `rebuildfast` stays well above the +20% cap; 50 MiB/s otherwise). */
+#if defined(__SANITIZE_THREAD__)
+    const uint32_t pace_rate = 5;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    const uint32_t pace_rate = 5;
+#else
+    const uint32_t pace_rate = 50;
+#endif
+#else
+    const uint32_t pace_rate = 50;
+#endif
+    const int n_objs = 26;
+    const int min_chunks = 20;
+    const uint64_t min_bytes = 20ull << 20;
     int dfd = open(dbdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(dfd >= 0);
     tiers_settings ts;
     memset(&ts, 0, sizeof ts);
     ts.set_mask = TSDB_TIER_SET_REBUILD_MB_S;
-    ts.rebuild_mb_s = 50;
+    ts.rebuild_mb_s = pace_rate;
     CHECK(tiers_append_settings(dfd, true, TIERS_VOL_ALL, &ts) == 0);
     close(dfd);
 
@@ -759,8 +774,8 @@ static void t_pace_50_mb_s(void)
     tierctl_wake(t);
     CHECK(tierctl_wait_idle(t, 5000) == 0);
 
-    /* Put enough 4 MiB objects directly into the tier's backend so store 0 holds ~24-30 MiB of chunks
-     * (at 50 MiB/s, ~26 MiB takes ~520 ms: fast to test, long enough for accurate rate measurement). */
+    /* Put enough 4 MiB objects directly into the tier's backend so store 0 holds ~n_objs MiB of chunks
+     * (takes >= 500 ms paced: fast to test, long enough for accurate rate measurement). */
     atomic_store(&ecgc_test_nosweep, true);
     chunk_backend *be = tier_backend(t);
     eng *e0 = tsdb_test_engine(db, 0);
@@ -777,7 +792,7 @@ static void t_pace_50_mb_s(void)
     chunk_geom g;
     CHECK(chunk_geom_derive(&g, 4, 2, obj_len) == 0);
     uint64_t s0_bytes = 0;
-    for (int oi = 0; oi < 26; oi++) {
+    for (int oi = 0; oi < n_objs; oi++) {
         uint8_t oid[16];
         memset(oid, 0, sizeof oid);
         oid[0] = (uint8_t)(oi + 1);
@@ -788,9 +803,9 @@ static void t_pace_50_mb_s(void)
     free(payload);
 
     int orig_chunks = count_and_scrub_store_chunks(stores[0], &s0_bytes, false);
-    CHECK(orig_chunks >= 20 && s0_bytes >= (20ull << 20));
+    CHECK(orig_chunks >= min_chunks && s0_bytes >= min_bytes);
 
-    /* Lose store 0 and time the paced rebuild onto s0_new at 50 MiB/s. */
+    /* Lose store 0 and time the paced rebuild onto s0_new at pace_rate MiB/s. */
     CHECK(sh("rm -rf '%s'", stores[0]) == 0);
     snprintf(s0_new, sizeof s0_new, "%s/st0_new", base);
 
@@ -808,14 +823,14 @@ static void t_pace_50_mb_s(void)
     double sec = (double)(elapsed_ms > 0 ? elapsed_ms : 1) / 1000.0;
     double mb_s = mb / sec;
 
-    /* Rate MUST NOT exceed 60 MiB/s (50 + 20%) — kills `rebuildfast`! */
-    CHECK(mb_s <= 60.0);
+    /* Rate MUST NOT exceed pace_rate * 1.2 MiB/s (+20%) — kills `rebuildfast`! */
+    CHECK(mb_s <= (double)pace_rate * 1.2);
 
     tier_put(t);
     CHECK(tsdb_close(db) == 0);
     atomic_store(&ecgc_test_nosweep, false);
-    printf("  pace_50_mb_s: ok (%.1f MiB in %" PRId64 " ms = %.1f MiB/s, cap 50 MiB/s +20%%)\n",
-           mb, elapsed_ms, mb_s);
+    printf("  pace_50_mb_s: ok (%.1f MiB in %" PRId64 " ms = %.1f MiB/s, cap %u MiB/s +20%%)\n",
+           mb, elapsed_ms, mb_s, pace_rate);
 }
 
 /* ------------------------------------------------------------ 5. Running writer picks up CLI tier changes */

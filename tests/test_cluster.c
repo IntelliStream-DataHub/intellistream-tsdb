@@ -86,8 +86,8 @@ static char root[PATH_MAX], base[PATH_MAX + 64], secret_path[PATH_MAX + 16];
 static const char *scen = "";
 static uint8_t secret[128];
 static size_t secret_len;
-static pid_t pids[N];
-static int pports[N], stopped[N];
+static _Atomic pid_t pids[N];
+static _Atomic int pports[N], stopped[N];
 static const char *envs[N]; /* TSDB_CLUSTER_TEST of server i */
 static const char *xargs[N]; /* more tsdbd options of server i, separated by spaces (--rack R, --power-feed F) */
 static const char *penv[N];  /* environment of server i: NAME=VALUE, separated by spaces (LD_PRELOAD of crashfs) */
@@ -636,8 +636,10 @@ static void scenario(const char *name)
     stop_all();
     scen = name;
     memset(ids, 0, sizeof ids);
-    memset(pports, 0, sizeof pports);
-    memset(stopped, 0, sizeof stopped);
+    for (int i = 0; i < N; i++) {
+        pports[i] = 0;
+        stopped[i] = 0;
+    }
     memset(envs, 0, sizeof envs);
     memset(xargs, 0, sizeof xargs);
     memset(penv, 0, sizeof penv);
@@ -7179,7 +7181,8 @@ static void scen_forward(void)
     int st;
     if (waitpid(pids[L], &st, 0) != pids[L])
         die("waitpid %d: %s", (int)pids[L], strerror(errno));
-    pids[L] = 0, stopped[L] = 0;
+    pids[L] = 0;
+    stopped[L] = 0;
     pthread_join(th, NULL);
     tsdbc_close(w.c);
     if (w.rc != TSDB_ERR_IO)
@@ -17991,10 +17994,11 @@ static int redund_vol_rec(int nsrv, const char *name, struct meta_volume *out)
 
 static tsdbc *redund_try_client(int i)
 {
-    if (i < 0 || pids[i] <= 0 || stopped[i] || cports[i] <= 0)
+    int port = i >= 0 ? __atomic_load_n(&cports[i], __ATOMIC_RELAXED) : 0;
+    if (i < 0 || pids[i] <= 0 || stopped[i] || port <= 0)
         return NULL;
     tsdbc *c = NULL;
-    return tsdbc_connect("127.0.0.1", cports[i], &c) == 0 ? c : NULL;
+    return tsdbc_connect("127.0.0.1", port, &c) == 0 ? c : NULL;
 }
 
 static int redund_find_up_srv(int n)
@@ -29466,8 +29470,10 @@ static void scen_nodedrain(void)
     if (mkdir(base, 0755) != 0)
         die("mkdir %s: %s", base, strerror(errno));
     memset(ids, 0, sizeof ids);
-    memset(pports, 0, sizeof pports);
-    memset(stopped, 0, sizeof stopped);
+    for (int i = 0; i < N; i++) {
+        pports[i] = 0;
+        stopped[i] = 0;
+    }
     memset(xargs, 0, sizeof xargs);
     epoll_after_two = 1;
     for (int i = 0; i < 7; i++) {
@@ -33199,6 +33205,7 @@ static void scen_hddadd(void)
 
     int pre_n0 = count_chunk_files_in(d0_nv, ec_num);
     int pre_n1 = count_chunk_files_in(d1_nv, ec_num);
+    int pre_n2 = count_chunk_files_in(d2_nv, ec_num);
     if (pre_n0 < pre_days || count_chunk_files_in(d0_hd, ec_num) != 0)
         die("hddadd: unexpected pre-restart counts n0_nv=%d n0_hd=%d", pre_n0, count_chunk_files_in(d0_hd, ec_num));
 
@@ -33249,6 +33256,7 @@ static void scen_hddadd(void)
             die("hddadd: no leader for hatwin after restart");
     L = server_of(mv.leader);
     Lt = server_of(mt.leader);
+    ldr_disk = L == 0 ? d0_nv : (L == 1 ? d1_nv : d2_nv);
     ce = client(L);
     ct = client(Lt);
 
@@ -33332,10 +33340,17 @@ static void scen_hddadd(void)
         }
         usleep(400000);
     }
-    for (uint64_t t0 = now_ms(); count_chunk_files_in(d0_hd, ec_num) < pre_n0 + 1; usleep(200000))
+    for (uint64_t t0 = now_ms();
+         count_chunk_files_in(d0_hd, ec_num) < pre_n0 + 1 || count_chunk_files_in(d1_nv, ec_num) < pre_n1 + 1 ||
+         count_chunk_files_in(d2_nv, ec_num) < pre_n2 + 1;
+         usleep(200000))
         if (now_ms() - t0 > 60000)
-            die("hddadd: post-drain settle did not land on n0_hdd (have=%d want=%d, nvme=%d)",
-                count_chunk_files_in(d0_hd, ec_num), pre_n0 + 1, count_chunk_files_in(d0_nv, ec_num));
+            die("hddadd: post-drain settle did not land on all 3 stores (n0_hd=%d/%d n1_nv=%d/%d n2_nv=%d/%d, n0_nv=%d)",
+                count_chunk_files_in(d0_hd, ec_num), pre_n0 + 1, count_chunk_files_in(d1_nv, ec_num), pre_n1 + 1,
+                count_chunk_files_in(d2_nv, ec_num), pre_n2 + 1, count_chunk_files_in(d0_nv, ec_num));
+    for (uint64_t t0 = now_ms(); count_live_parts_in(ldr_disk, ec_num, livebuf, sizeof livebuf) != 0; usleep(200000))
+        if (now_ms() - t0 > 60000)
+            die("hddadd: unsettled .part left on leader after extra_day: %s", livebuf);
     if (count_chunk_files_in(d0_nv, ec_num) != 0)
         die("hddadd: new settle landed on draining n0_nvme (%d chunks)!", count_chunk_files_in(d0_nv, ec_num));
     printf("  node 0 drained %d chunks locally to HDD (%d live reads, 0 peerlink bulk/put bytes); new settle landed on "

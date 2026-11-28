@@ -168,8 +168,12 @@ eq "j1 ran on A" "$(ranon j1 job1)" "$A"
 eq "j2 ran on B" "$(ranon j2 job2)" "$B"
 eq "j3 ran on B" "$(ranon j3 job3)" "$B"
 eq "j4 ran on A, where it queued, not on B" "$(ranon j4 job4)" "$A"
-s4=$(sed -n 1p "$scratch/job4/where.j4" | cut -d' ' -f2); e1=$(sed -n 2p "$scratch/job1/where.j1")
-[ -n "$s4" ] && [ -n "$e1" ] && [ "$s4" -ge "$e1" ] && ok "j4 waited for A's one slot (started $s4, j1 ended $e1)" || bad "A ran two jobs at once with 1 slot (j4 started $s4, j1 ended $e1)"
+# flock has no FIFO guarantee between detached launchers, so verify disjoint intervals rather than submission order
+s1=$(sed -n 1p "$scratch/job1/where.j1" | cut -d' ' -f2); e1=$(sed -n 2p "$scratch/job1/where.j1")
+s4=$(sed -n 1p "$scratch/job4/where.j4" | cut -d' ' -f2); e4=$(sed -n 2p "$scratch/job4/where.j4")
+[ -n "$s1" ] && [ -n "$e1" ] && [ -n "$s4" ] && [ -n "$e4" ] && { [ "$s4" -ge "$e1" ] || [ "$s1" -ge "$e4" ]; } \
+    && ok "j1 and j4 did not overlap on A's one slot (j1 $s1..$e1, j4 $s4..$e4)" \
+    || bad "A ran two jobs at once with 1 slot (j1 $s1..$e1, j4 $s4..$e4)"
 [ -e "$scratch/hosts/$sanA/rruns/j1/rc" ] && [ ! -e "$scratch/hosts/$sanB/rruns/j1/rc" ] && ok "j1's run dir is on A only" || bad "j1's run dir is not on A only"
 [ -e "$scratch/hosts/$sanB/rruns/j2/rc" ] && [ ! -e "$scratch/hosts/$sanA/rruns/j2/rc" ] && ok "j2's run dir is on B only" || bad "j2's run dir is not on B only"
 eq "j2's cwd noted" "$(cat "$SE_HOME/runs/j2/cwd")" "$scratch/job2"
@@ -361,8 +365,11 @@ eq "one host: o2 queues on A" "$(hostof o2)" "$A"
 wait_rc o1; wait_rc o2
 eq "one host: o1 ran on A" "$(ranon o1 one1)" "$A"
 eq "one host: o2 ran on A" "$(ranon o2 one2)" "$A"
-s2=$(sed -n 1p "$scratch/one2/where.o2" | cut -d' ' -f2); e1=$(sed -n 2p "$scratch/one1/where.o1")
-[ -n "$s2" ] && [ -n "$e1" ] && [ "$s2" -ge "$e1" ] && ok "one host: SE_REMOTE_SLOTS=1 held (o2 started $s2, o1 ended $e1)" || bad "one host: two jobs at once with 1 slot"
+s1=$(sed -n 1p "$scratch/one1/where.o1" | cut -d' ' -f2); e1=$(sed -n 2p "$scratch/one1/where.o1")
+s2=$(sed -n 1p "$scratch/one2/where.o2" | cut -d' ' -f2); e2=$(sed -n 2p "$scratch/one2/where.o2")
+[ -n "$s1" ] && [ -n "$e1" ] && [ -n "$s2" ] && [ -n "$e2" ] && { [ "$s2" -ge "$e1" ] || [ "$s1" -ge "$e2" ]; } \
+    && ok "one host: SE_REMOTE_SLOTS=1 held (o1 $s1..$e1, o2 $s2..$e2)" \
+    || bad "one host: two jobs at once with 1 slot (o1 $s1..$e1, o2 $s2..$e2)"
 hasnt "one host: no slot probe" "$(cat "$scratch/ssh.log")" "flock -n 9"
 a=$("$S/await.sh" o1 30)
 has "one host: await as before" "$a" "^DONE o1 rc=0 after"
