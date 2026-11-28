@@ -18797,6 +18797,52 @@ static int ecd_check_ec_positions(int srv, uint32_t num, uint16_t want_k, uint16
     closedir(dd);
     return count;
 }
+
+/* Count live .ec parts in server srv's v<num> whose geometry includes stripe position `pos` (pos < k' + m;
+ * E7 shrinks k' for small trailing flushes, so high positions like pos 5 have no chunk for tiny objects).
+ * If total_chunks_out is non-NULL, also sums (k' + m) across all live .ec parts. */
+static int ecb_ec_parts_for_pos(int srv, uint32_t num, uint32_t pos, int *total_chunks_out)
+{
+    char d[PATH_MAX + 80], dirp[PATH_MAX + 120];
+    server_dir(srv, d, sizeof d);
+    snprintf(dirp, sizeof dirp, "%s/v%" PRIu32, d, num);
+    DIR *dd = opendir(dirp);
+    if (!dd) {
+        if (total_chunks_out)
+            *total_chunks_out = 0;
+        return 0;
+    }
+    int for_pos = 0, tot_ch = 0;
+    for (struct dirent *de; (de = readdir(dd));) {
+        size_t l = strlen(de->d_name);
+        if (l <= 3 || strcmp(de->d_name + l - 3, ".ec") != 0 || strncmp(de->d_name, "retired_", 8) == 0)
+            continue;
+        char fp[PATH_MAX + 256];
+        snprintf(fp, sizeof fp, "%s/%s", dirp, de->d_name);
+        int fd = open(fp, O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        struct stat st;
+        uint8_t tr[64], rhdr[64];
+        bool ok = fstat(fd, &st) == 0 && st.st_size >= 64 + 216 && pread(fd, tr, 64, st.st_size - 64) == 64 &&
+                  memcmp(tr, "TSDB-EC\n", 8) == 0;
+        if (ok) {
+            uint64_t roff = ecd_le64(tr + 16), rlen = ecd_le64(tr + 24);
+            ok = rlen >= 216 && roff + rlen + 64 == (uint64_t)st.st_size && pread(fd, rhdr, 64, (off_t)roff) == 64;
+        }
+        close(fd);
+        if (ok) {
+            uint32_t npos = (uint32_t)ecd_le16(rhdr + 52) + (uint32_t)ecd_le16(rhdr + 54);
+            tot_ch += (int)npos;
+            if (pos < npos)
+                for_pos++;
+        }
+    }
+    closedir(dd);
+    if (total_chunks_out)
+        *total_chunks_out = tot_ch;
+    return for_pos;
+}
 #endif
 
 /* ecdegraded (r9-degsettle, E10): 4+2 on 7 nodes with ec.settle_wait_max_s = 5 s.
@@ -30377,10 +30423,12 @@ static void scen_ecback(void)
     if (H < 0)
         die("ecback: could not pick stripe holder H");
 
+    int n0_h = ecb_ec_parts_for_pos(L, num, hpos, NULL);
     struct rec_chunk_ino before[32];
     int nbef = rec_scan_chunks(sdirs[H], num, before, 32, false);
-    if (nbef != n0)
-        die("ecback: holder H (srv %d, pos %" PRIu32 ") has %d chunk(s) before SIGSTOP, want %d", H, hpos, nbef, n0);
+    if (n0_h < 1 || nbef != n0_h)
+        die("ecback: holder H (srv %d, pos %" PRIu32 ") has %d chunk(s) before SIGSTOP, want %d (of %d .ec parts)", H,
+            hpos, nbef, n0_h, n0);
 
     /* Phase 2: SIGSTOP H -> wait for META_DOWN -> write day 2 -> settles degraded past settle_wait_max_s = 5 s. */
     pause_server(H, 1);
@@ -30396,11 +30444,14 @@ static void scen_ecback(void)
         if (now_ms() - t0 > 90000)
             die("ecback: live .part files left after degraded settle: %s", live);
     ntot = ecb_ec_parts(L, num);
-    int ndeg = ntot - n0;
+    int want_total_ch = 0;
+    int ntot_h = ecb_ec_parts_for_pos(L, num, hpos, &want_total_ch);
+    int ndeg = ntot_h - n0_h;
     if (ndeg < 1)
-        die("ecback: expected >= 1 degraded object, got %d", ndeg);
-    if (ecd_chunks_of(H, num) != n0)
-        die("ecback: paused holder H has %d chunks (expected %d)", ecd_chunks_of(H, num), n0);
+        die("ecback: expected >= 1 degraded object covering pos %" PRIu32 ", got %d (ec %d -> %d)", hpos, ndeg, n0,
+            ntot);
+    if (ecd_chunks_of(H, num) != n0_h)
+        die("ecback: paused holder H has %d chunks (expected %d)", ecd_chunks_of(H, num), n0_h);
     if (!log_has(L, "reconcile noted missing position"))
         die("ecback: leader %d did not log sreconcile_note_missing", L);
 
@@ -30419,11 +30470,11 @@ static void scen_ecback(void)
         uint64_t fn = 0, bn = 0;
         int ln = 0;
         rec_parse_log_filled(H, num, hpos, &fn, &bn, &ln);
-        if (hch == ntot && ln > lines_before && fn > filled_before)
+        if (hch == ntot_h && ln > lines_before && fn > filled_before)
             break;
         if (now_ms() - t0 > 45000)
             die("ecback: holder H did not reconcile missing chunk within 45 s (chunks %d/%d, log lines %d->%d, filled %" PRIu64 ")",
-                hch, ntot, lines_before, ln, fn - filled_before);
+                hch, ntot_h, lines_before, ln, fn - filled_before);
     }
 
     /* Verify:
@@ -30432,8 +30483,8 @@ static void scen_ecback(void)
      *   3. Newly filled chunk(s)' cell bytes equal EXACTLY the reconcile bytes counted in H's log (kills backfullcopy). */
     struct rec_chunk_ino after[32];
     int naft = rec_scan_chunks(sdirs[H], num, after, 32, true);
-    if (naft != ntot)
-        die("ecback: holder H has %d chunk(s) after reconcile, want %d", naft, ntot);
+    if (naft != ntot_h)
+        die("ecback: holder H has %d chunk(s) after reconcile, want %d", naft, ntot_h);
 
     uint64_t want_new_bytes = 0;
     int new_found = 0;
@@ -30467,8 +30518,8 @@ static void scen_ecback(void)
             " bytes (backfullcopy!)",
             delta_filled, delta_bytes, ndeg, want_new_bytes);
     int total_ch = ecb_chunks_n(num, 7);
-    if (total_ch != ntot * 6)
-        die("ecback: total chunks %d != %d * 6", total_ch, ntot);
+    if (total_ch != want_total_ch)
+        die("ecback: total chunks %d != %d", total_ch, want_total_ch);
 
     tsdbc_close(c);
     epoll_after_two = 0;
@@ -30597,6 +30648,11 @@ static void scen_ecbackempty(void)
     if (H < 0)
         die("ecbackempty: could not pick holder H");
 
+    int hwant = ecb_ec_parts_for_pos(L, num, hpos, NULL);
+    if (hwant < 1 || ecd_chunks_of(H, num) != hwant)
+        die("ecbackempty: holder H (pos %" PRIu32 ") has %d chunks before wipe, want %d (of %d .ec parts)", hpos,
+            ecd_chunks_of(H, num), hwant, nec);
+
     uint8_t old_sid[16], new_sid[16];
     if (chunk_store_meta_read(sdirs[H], old_sid, NULL) != 0)
         die("ecbackempty: could not read original store id of %s", sdirs[H]);
@@ -30621,10 +30677,10 @@ static void scen_ecbackempty(void)
     struct state_want up_w = {ids[H], META_UP, 0};
     await_view(L, p_member_state, &up_w, "holder H back META_UP with empty store");
 
-    /* Wait until every chunk is refilled onto H! */
-    for (uint64_t t0 = now_ms(); ecd_chunks_of(H, num) < nec; usleep(150000))
+    /* Wait until every chunk covering pos hpos is refilled onto H! */
+    for (uint64_t t0 = now_ms(); ecd_chunks_of(H, num) < hwant; usleep(150000))
         if (now_ms() - t0 > 60000)
-            die("ecbackempty: holder H refilled only %d/%d chunks within 60 s", ecd_chunks_of(H, num), nec);
+            die("ecbackempty: holder H refilled only %d/%d chunks within 60 s", ecd_chunks_of(H, num), hwant);
 
     /* Verify store-id mismatch was logged with store path and both ids. */
     char want_log[PATH_MAX + 160];
@@ -30636,8 +30692,8 @@ static void scen_ecbackempty(void)
     /* Verify all refilled chunks on H pass full cell checksum verification. */
     struct rec_chunk_ino refilled[32];
     int nref = rec_scan_chunks(sdirs[H], num, refilled, 32, true);
-    if (nref != nec)
-        die("ecbackempty: holder H has %d verified chunks, want %d", nref, nec);
+    if (nref != hwant)
+        die("ecbackempty: holder H has %d verified chunks, want %d", nref, hwant);
 
     /* Stop TWO other stripe holders W1, W2 (keeping Raft quorum >= 3 of 5 voters and keeping L and H UP):
      * with 2 of 6 stripe holders down, ONLY 4 remain UP (H + 3 others = k = 4), proving reads MUST use H! */
@@ -30679,7 +30735,7 @@ static void scen_ecbackempty(void)
     stop_all();
     printf("  ecbackempty: holder H (srv %d, pos %" PRIu32 ") store wiped (%s -> %s), %d/%d chunks refilled & verified, "
            "reads whole == oracle with 2 other holders stopped\n",
-           H, hpos, old_hex, new_hex, nref, nec);
+           H, hpos, old_hex, new_hex, nref, hwant);
 #endif
 }
 
@@ -30783,8 +30839,10 @@ static void scen_ecbackgc(void)
     }
     if (H < 0)
         die("ecbackgc: could not pick non-replica stripe holder H");
-    if (ecd_chunks_of(H, num) != nec)
-        die("ecbackgc: holder H has %d chunks before pause, want %d", ecd_chunks_of(H, num), nec);
+    int hwant = ecb_ec_parts_for_pos(L, num, hpos, NULL);
+    if (hwant < 1 || ecd_chunks_of(H, num) != hwant)
+        die("ecbackgc: holder H (pos %" PRIu32 ") has %d chunks before pause, want %d (of %d .ec parts)", hpos,
+            ecd_chunks_of(H, num), hwant, nec);
 
     /* Pause H -> wait for META_DOWN -> expire day 0 by retention while H is away -> MK_GC commits! */
     pause_server(H, 1);
@@ -30800,11 +30858,11 @@ static void scen_ecbackgc(void)
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         int tot = ecb_chunks_n(num, 7);
         int hch = ecd_chunks_of(H, num);
-        if (ecb_ec_parts(L, num) == 0 && tot == hch && hch == nec)
+        if (ecb_ec_parts(L, num) == 0 && tot == hch && hch == hwant)
             break;
         if (now_ms() - t0 > 90000)
             die("ecbackgc: MK_GC did not delete UP holders' chunks while H away (ec=%d tot=%d hch=%d want=%d)",
-                ecb_ec_parts(L, num), tot, hch, nec);
+                ecb_ec_parts(L, num), tot, hch, hwant);
     }
 
     /* Resume H -> MK_GC pending deletes apply on H's return (0 chunks left, 0 false orphan reports). */
@@ -33924,11 +33982,13 @@ static void scen_scrubrepair(void)
         die("scrubrepair: step 3 did not record unrecoverable + health log line");
     if (sr_read_byte(p2[0], CHUNK_HDR_BYTES + 32) != bad_b0)
         die("scrubrepair: step 3 modified unrecoverable chunk on disk (must write nothing)");
-    /* Restore pos 1 & 2 of oid2 so oid2 does not keep spamming unrecoverable during later steps. */
+    /* Restore pos 1 & 2 of oid2 so oid2 does not keep spamming unrecoverable during later steps.
+     * Wait > CR_DEFAULT_COOLDOWN_MS (30 s): pos 0 may have entered cooldown from an unrecoverable attempt
+     * right around when pos 1 & 2 were restored, so it cannot be re-enqueued until the 30 s cooldown expires. */
     sr_flip_byte(p2[1], CHUNK_HDR_BYTES + 32);
     sr_flip_byte(p2[2], CHUNK_HDR_BYTES + 32);
     for (uint64_t t0 = now_ms(); !sr_verify_chunk_file(p2[0], NULL, NULL, 0, NULL); usleep(150000))
-        if (now_ms() - t0 > 30000)
+        if (now_ms() - t0 > 60000)
             die("scrubrepair: step 3 oid2 pos 0 did not recover after restoring pos 1 & 2");
     printf("  step 3 passed: m+1 bad positions counted unrecoverable with health log and nothing written\n");
 

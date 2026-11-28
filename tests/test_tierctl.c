@@ -18,6 +18,7 @@
 #include "tier.h"
 #include "tierctl.h"
 #include "tiers.h"
+#include "tierscrub.h"
 #include "tsdb.h"
 
 #include <dirent.h>
@@ -2048,6 +2049,12 @@ int main(int argc, char **argv)
     printf("test_tierctl: skipped (NO_EC=1)\n");
     return 0;
 #else
+    /* Disable background probes and tier scrub (in parent and child helpers alike) so they never race with live
+     * `rm -rf` of simulated-lost store dirs (creating PROBE.tier or SCRUB.tmp) or mask rebuild/damage assertions;
+     * both stay off under crashfs too. */
+    tier_health_test_opts(0, -1, 0, 0);
+    tierscrub_set_test_pause(true);
+
     if (child_mode) {
         if (strcmp(child_mode, "kill-rebuild") == 0 && child_arg1 && child_arg2)
             return child_kill_rebuild(child_arg1, child_arg2);
@@ -2065,9 +2072,6 @@ int main(int argc, char **argv)
     snprintf(S, sizeof S, "%s/tsdb-test-tierctl-%ld", scratch, (long)getpid());
     if (sh("rm -rf '%s' && mkdir -p '%s'", S, S) != 0)
         return 2;
-
-    /* Fast probes/disable probes where appropriate; tier_health probes stay off under crashfs automatically. */
-    tier_health_test_opts(0, -1, 0, 0);
 
     printf("test_tierctl%s%s:\n", mutant_name ? " --mutant " : "", mutant_name ? mutant_name : "");
     t_replace_4plus2();

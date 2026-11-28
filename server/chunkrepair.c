@@ -752,20 +752,20 @@ static void *worker_main(void *arg)
                 requeued = true;
             }
         }
-        if (!requeued && (res == CHUNKREPAIR_RES_UNRECOVERABLE || res == CHUNKREPAIR_RES_UNAVAILABLE ||
-                          res == CHUNKREPAIR_RES_FAILED))
-            cool_record_locked(cr, it.volume, it.oid, it.pos, cr_now_ms());
+        if (!requeued) {
+            if (res == CHUNKREPAIR_RES_UNRECOVERABLE || res == CHUNKREPAIR_RES_UNAVAILABLE ||
+                res == CHUNKREPAIR_RES_FAILED)
+                cool_record_locked(cr, it.volume, it.oid, it.pos, cr_now_ms());
+            if (res >= 0 && res < CHUNKREPAIR_RES_COUNT)
+                atomic_fetch_add_explicit(&cr->results[res], 1, memory_order_relaxed);
+        }
         pthread_cond_broadcast(&cr->cv);
         if (cr->qlen == 0 && cr->nactive == 0)
             pthread_cond_broadcast(&cr->idle_cv);
         pthread_mutex_unlock(&cr->mu);
 
-        if (!requeued) {
-            if (res >= 0 && res < CHUNKREPAIR_RES_COUNT)
-                atomic_fetch_add_explicit(&cr->results[res], 1, memory_order_relaxed);
-            if (cr->ops.on_done)
-                cr->ops.on_done(cr->ops.arg, it.volume, it.oid, it.pos, res);
-        }
+        if (!requeued && cr->ops.on_done)
+            cr->ops.on_done(cr->ops.arg, it.volume, it.oid, it.pos, res);
     }
     return NULL;
 }
@@ -907,11 +907,11 @@ void chunkrepair_get_stats(struct chunkrepair *cr, struct chunkrepair_stats *out
     memset(out, 0, sizeof *out);
     if (!cr)
         return;
+    pthread_mutex_lock(&cr->mu);
     for (int i = 0; i < CHUNKREPAIR_RES_COUNT; i++)
         out->results[i] = atomic_load_explicit(&cr->results[i], memory_order_relaxed);
     out->bytes_repaired = atomic_load_explicit(&cr->bytes_repaired, memory_order_relaxed);
     out->deduped = atomic_load_explicit(&cr->deduped, memory_order_relaxed);
-    pthread_mutex_lock(&cr->mu);
     out->queue_depth = cr->qlen + cr->nactive;
     pthread_mutex_unlock(&cr->mu);
 }
