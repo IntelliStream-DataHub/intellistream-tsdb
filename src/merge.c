@@ -634,11 +634,27 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
         }
         w.ppos = MAX(w.ppos, pp);
     }
+    /* On a cluster EC replica, ecapply_cold() may retire this merge's inputs while the merge is in flight and crash
+     * before merge_commit_locked() runs; keep the merged output under its tmp_ name until merge_commit_locked() checks
+     * !dropped under db->lock so a crash/restart never resurrects the already-settled rows beside the new .ec parts. */
+    bool defer_name = !pending && !reencode && db->rp != NULL && db->ppos != NULL;
+    uint64_t out_ppos = w.ppos; /* pw_finish_pending() zeroes w via pw_abort() */
     void (*hook)(int) = atomic_load(&merge_hook);
     if (hook && !reencode)
         hook(0);
-    rc = pending ? pw_finish_pending(&w, min_block, max_block, level + 1, out)
-                 : pw_finish(&w, min_block, max_block, level + 1, out);
+    rc = (pending || defer_name) ? pw_finish_pending(&w, min_block, max_block, level + 1, out)
+                                 : pw_finish(&w, min_block, max_block, level + 1, out);
+    if (rc == 0 && *out && defer_name) {
+        if (ppos_test_record)
+            ppos_test_record(db, (*out)->name, 1, out_ppos);
+        const char *nm = (*out)->name;
+        rc = ppos_record(db, &nm, 1, out_ppos);
+        if (rc != 0) {
+            unlinkat(db->dirfd, (*out)->pending, 0);
+            part_unref(*out);
+            *out = NULL;
+        }
+    }
     if (hook && !reencode)
         hook(1);
     if (rc == 0 && *out) {
@@ -667,9 +683,11 @@ int merge_parts_reencode(eng *db, part **src, size_t k, const ecd_cut *cuts, siz
 
 /* Replaces src with out in the parts list. Caller holds db->lock and still
  * owns one reference to each source part (dropped later by the caller). Returns true when out was listed: only
- * then is the caller's out still a live part (otherwise this dropped the last reference to it). */
-bool merge_commit_locked(eng *db, part **src, size_t k, part *out, int rc)
+ * then is the caller's out still a live part (otherwise this dropped the last reference to it). When a deferred
+ * rename fails before out becomes visible, *rc_io is set to TSDB_ERR_IO so callers back off / stop instead of looping. */
+static bool merge_commit_locked_ex(eng *db, part **src, size_t k, part *out, int *rc_io)
 {
+    int rc = rc_io ? *rc_io : 0;
     bool dropped = false;
     /* A limit lengthened since this merge's sources were selected (db->ret_len_gen, bumped under db->lock): the
      * merge may have dropped rows the new limit keeps, and the latest table may name one of them. It lists across the
@@ -691,8 +709,6 @@ bool merge_commit_locked(eng *db, part **src, size_t k, part *out, int rc)
         src[i]->merging = false;
         dropped |= src[i]->dropped;
     }
-    if (in_sec && out && !dropped)
-        lt_merge_marks(db, &lsec, src, k);
     if (!out && rc != 0 && rc != TSDB_ERR_STOPPED && !dropped) {
         /* a failed merge is no progress, whatever the reason (a full disk, EIO on the output, NOMEM): db_wait_merges
          * counts the time of its partition's merges as idle once one has failed since its wait began */
@@ -704,22 +720,57 @@ bool merge_commit_locked(eng *db, part **src, size_t k, part *out, int rc)
     if (out && !dropped && eng_check(db)) {
         part_unref(out); /* failed engine: no renames; the next open sees what a crash here leaves */
     } else if (out && !dropped) {
-        db_parts_insert_locked(db, out);
-        db_stall_clear_locked(db, out->partition);
-        for (size_t i = 0; i < k; i++)
-            db_retire_locked(db, src[i]);
-        listed = true;
-        jr_commit(db, JR_MERGE, out);
+        bool named = true;
+        if (out->pending) {
+            /* Lock order: db->lock > dir_sync_lock > fail_lock. Cluster EC replica merges defer naming until !dropped
+             * is verified here; a failed rename before the output is visible fails just this merge (like pw_finish),
+             * while a failed directory fsync after naming fails the engine so the next open decides. */
+            if (renameat(db->dirfd, out->pending, db->dirfd, out->name) != 0) {
+                fprintf(stderr, "tsdb: rename of merged part %s failed: %s\n", out->name, strerror(errno));
+                unlinkat(db->dirfd, out->pending, 0);
+                db->merge_fail_seq++;
+                for (size_t i = 0; i < k; i++)
+                    src[i]->fail_seq = db->merge_fail_seq;
+                if (rc_io && *rc_io == 0)
+                    *rc_io = TSDB_ERR_IO;
+                named = false;
+            } else {
+                part_clear_pending(out);
+                if (eng_sync_dir(db, "fsync of the directory after naming a merged part") != 0) {
+                    unlinkat(db->dirfd, out->name, 0); /* eng_sync_dir failed the engine; best-effort cleanup, next open decides */
+                    if (rc_io && *rc_io == 0)
+                        *rc_io = TSDB_ERR_IO;
+                    named = false;
+                }
+            }
+        }
+        if (named) {
+            if (in_sec)
+                lt_merge_marks(db, &lsec, src, k);
+            db_parts_insert_locked(db, out);
+            db_stall_clear_locked(db, out->partition);
+            for (size_t i = 0; i < k; i++)
+                db_retire_locked(db, src[i]);
+            listed = true;
+            jr_commit(db, JR_MERGE, out);
+        } else {
+            part_unref(out);
+        }
     } else if (out) {
         /* A source was dropped meanwhile: the merged data must not come back. Neither eng_drop_before nor the
          * retention drop lets this happen (they wait for, or leave, a partition with a merging part), so this is a
-         * backstop. The output already has its listed name, durable (pw_finish): it goes by rename and a directory
-         * fsync, as a dropped part does, never by an unlink a power loss can undo. A failed engine names no new
-         * file, so there it stays as it is (the next open sees what a crash here leaves, and the sources are
-         * retired or listed as the open finds them). */
+         * backstop. For a deferred-name merge output (out->pending != NULL), the output still has its tmp_ name and can
+         * simply be unlinked without ever becoming visible across a crash; otherwise it already has its listed name,
+         * durable (pw_finish), so it goes by rename and a directory fsync, never by an unlink a power loss can undo. A
+         * failed engine names no new file, so there it stays as it is (the next open sees what a crash here leaves, and
+         * the sources are retired or listed as the open finds them). */
         if (!eng_check(db)) {
-            db_retire_unlisted_locked(db, out);
-            atomic_store(&out->obsolete, true);
+            if (out->pending) {
+                unlinkat(db->dirfd, out->pending, 0);
+            } else {
+                db_retire_unlisted_locked(db, out);
+                atomic_store(&out->obsolete, true);
+            }
         }
         part_unref(out);
     }
@@ -727,6 +778,11 @@ bool merge_commit_locked(eng *db, part **src, size_t k, part *out, int rc)
         lt_end(db, &lsec);
     pthread_cond_broadcast(&db->merged_cv);
     return listed;
+}
+
+bool merge_commit_locked(eng *db, part **src, size_t k, part *out, int rc)
+{
+    return merge_commit_locked_ex(db, src, k, out, &rc);
 }
 
 /* ------------------------------------------------------------ retention */
@@ -962,7 +1018,7 @@ void *merge_thread_main(void *arg)
             fprintf(stderr, "tsdb: merge of %s..%s failed: %s\n", sel[0]->name, sel[k - 1]->name,
                     tsdb_strerror(rc));
         pthread_mutex_lock(&db->lock);
-        bool listed = merge_commit_locked(db, sel, k, out, rc);
+        bool listed = merge_commit_locked_ex(db, sel, k, out, &rc);
         part *watch = NULL; /* an idle partition merged down to one part: its series' rates are measured */
         if (listed && db->opt.merge_idle_s >= 0 &&
             time(NULL) - out->written >= db->opt.merge_idle_s && partition_part_count_locked(db, out->partition) == 1) {
@@ -970,7 +1026,7 @@ void *merge_thread_main(void *arg)
             part_ref(watch);
         }
         pthread_mutex_unlock(&db->lock);
-        if (out)
+        if (listed)
             manifest_publish(db);
         for (size_t i = 0; i < k; i++)
             part_unref(sel[i]);
@@ -1075,9 +1131,9 @@ static int optimize_where(eng *db, const int64_t *keys, size_t nkeys)
         part *out = NULL;
         rc = merge_parts(db, sel, k, &out);
         pthread_mutex_lock(&db->lock);
-        merge_commit_locked(db, sel, k, out, rc);
+        bool listed = merge_commit_locked_ex(db, sel, k, out, &rc);
         pthread_mutex_unlock(&db->lock);
-        if (out) {
+        if (listed) {
             int mrc = manifest_publish(db);
             rc = rc ? rc : mrc;
         }

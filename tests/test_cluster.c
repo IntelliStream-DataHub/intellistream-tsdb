@@ -9471,7 +9471,15 @@ static void scen_reopenhold(void)
         start(i);
         penv[i] = NULL;
     }
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    init_isr_lag_ms = 3000; /* match sanitizer wake_lim budget for the 66k-row dropbulk fetch + fdatasync */
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    init_isr_lag_ms = 3000;
+#endif
+#endif
     init_cluster(0, 600);
+    init_isr_lag_ms = 0;
     node_add(0, 1);
     node_add(0, 2);
     unsigned want = 3;
@@ -29757,6 +29765,7 @@ static void scen_nodereplace(void)
     }
 
     /* Verify replaced_by == NEW and hold_until_ms != 0 in metadata and STATUS. */
+    uint64_t rb_applied = 0;
     {
         struct view vw;
         view(R, &vw);
@@ -29764,6 +29773,7 @@ static void scen_nodereplace(void)
         if (!om || om->replaced_by != ids[NEW] || om->hold_until_ms == 0)
             die("nodereplace: OLD missing replaced_by=%" PRIu32 " or hold (got repl=%u hold=%" PRIu64 ")", ids[NEW],
                 om ? om->replaced_by : 0, om ? om->hold_until_ms : 0);
+        rb_applied = vw.st.applied;
         view_free(&vw);
     }
     char want_rb[64];
@@ -29782,6 +29792,14 @@ static void scen_nodereplace(void)
     for (uint64_t t0 = now_ms();; usleep(100000)) {
         struct view vw;
         view(F, &vw);
+        if (vw.st.applied < rb_applied) {
+            /* Follower F has not yet applied the committed NODE_REPLACE entry (leader R stopped before pushing the
+             * follow-up commit index); wait for F to reach >= rb_applied before checking early_clear. */
+            view_free(&vw);
+            if (now_ms() - t0 > 90000)
+                die("nodereplace: follower %d did not reach applied >= %" PRIu64 " in 90 s", F, rb_applied);
+            continue;
+        }
         const struct meta_member *om = meta_member(&vw.m, ids[OLD]);
         const struct meta_volume *ev = meta_volume(&vw.m, ecnum);
         const struct meta_volume *rv = meta_volume(&vw.m, repnum);

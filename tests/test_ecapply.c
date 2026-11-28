@@ -1191,9 +1191,10 @@ static void test_dropped(void)
 
 /* ------------------------------------------------------------ merging: a merge of P in flight across the apply */
 
-/* The replica's own merge of P's parts (eng_optimize_keys, as a purge runs it) is held once its output is written and
- * named, from the staging until the apply has retired its inputs: the apply marks them dropped, so the merge's commit
- * retires its output (merge_commit_locked's dropped branch) instead of listing rows of P beside the .ec part. */
+/* The replica's own merge of P's parts (eng_optimize_keys, as a purge runs it) is held once its output is written
+ * (under its deferred tmp_ name on an EC replica), from the staging until the apply has retired its inputs: the
+ * apply marks them dropped, so the merge's commit unlinks its output (merge_commit_locked's dropped branch) instead of
+ * naming or listing rows of P beside the .ec part. */
 static _Atomic int MH; /* 0 off, 1 armed, 2 held, 3 released */
 static _Atomic int MG_RC;
 static pthread_t MG_T;
@@ -1231,6 +1232,15 @@ static void merging_hook(eng *db, int step)
     for (int i = 0; i < 10000 && atomic_load(&MH) != 2 && atomic_load(&MG_RC) == 1; i++)
         msleep(1);
     CHECK(atomic_load(&MH) == 2);
+}
+static void merging_mid_exit(eng *db, int which)
+{
+    (void)db;
+    if (which == ECAPPLY_CRASH_MID_INTENT) {
+        fflush(NULL);
+        /* Only exit 99 if the concurrent merge actually reached hook(1) with no child CHECK failures. */
+        _exit(MG_ON && atomic_load(&MH) == 2 && failures == 0 ? 99 : 98);
+    }
 }
 static void test_merging(void)
 {
@@ -1276,7 +1286,55 @@ static void test_merging(void)
         CHECK(0);
     }
     lclose(&L);
-    printf("  merging: a merge of P's own parts in flight across the apply: its output retired, never listed\n");
+    /* Phase 2: same in-flight merge held right before merge_commit_locked, but the replica crashes mid-intent
+     * (cold-mid-intent) while the merge output is still on disk. On restart, rolling the v5 intent forward must NOT
+     * resurrect the merge output beside the new .ec part (duplicate rows on later settles / DIVERGED). */
+    lt L2;
+    rt R2;
+    rec_reset();
+    if (!start("merging-crash", &L2))
+        return;
+    make_replica(&L2, &R2);
+    eccold_cut c2;
+    workload(&L2, &c2, false);
+    uint64_t last2 = LAST, cpos2 = L2.x.cold_fno;
+    lstop(&L2);
+    if (ropen(&L2, &R2, 0) != 0) {
+        CHECK(0);
+        lclose(&L2);
+        return;
+    }
+    CHECK(feed(&R2, cpos2 - 1) == 0);
+    rstop(&R2);
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (ropen(&L2, &R2, cpos2 - 1) != 0)
+            _exit(2);
+        MG_ON = false;
+        atomic_store(&merge_hook, mg_merge_hook);
+        atomic_store(&ecapply_test_hook, merging_hook);
+        atomic_store(&ecapply_crash_hook, merging_mid_exit);
+        (void)replica_apply(R2.db, last2);
+        _exit(5);
+    }
+    int st = child_status(pid);
+    CHECK(st == 99);
+    if (st == 99 && ropen(&L2, &R2, cpos2 - 1) == 0) {
+        CHECK(replica_apply(R2.db, last2) == 0);
+        CHECK(replica_applied_end(R2.db) == last2);
+        check_listed(R2.db, "merging crash recovery");
+        CHECK(p_holds(R2.db) && d1_holds(R2.db, false));
+        CHECK(count_names(R2.dir, "tmp_") == 0);
+        CHECK(settled_of_key(R2.dir) >= 2);
+        CHECK(eng_check(R2.db) == 0);
+        rstop(&R2);
+    } else if (st == 99) {
+        CHECK(0);
+    }
+    lclose(&L2);
+    printf("  merging: a merge of P's own parts in flight across the apply (and cold-mid-intent crash): its output "
+           "retired/discarded, never listed\n");
 }
 
 /* ------------------------------------------------------------ leader: its own COLD replayed after a crash */

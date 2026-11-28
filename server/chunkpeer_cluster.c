@@ -1671,8 +1671,10 @@ static void rec_op_on_replacing_settled(void *arg, uint64_t settled_mask)
 
 static void rec_kick_from_disks(void)
 {
+    pthread_mutex_lock(&SF.rec_mu);
     if (SF.rec)
         sreconcile_on_return(SF.rec);
+    pthread_mutex_unlock(&SF.rec_mu);
 }
 
 static int rec_op_place_store(void *arg, const uint8_t oid[16], unsigned pos)
@@ -2787,7 +2789,6 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
         sfill_free(sf);
         return -1;
     }
-    disks_set_reconcile_kick(rec_kick_from_disks);
     struct chunkrepair_cfg crcfg;
     memset(&crcfg, 0, sizeof crcfg);
     snprintf(crcfg.stage_dir, sizeof crcfg.stage_dir, "%s", G.stage_dir[0] ? G.stage_dir : "/tmp");
@@ -2814,6 +2815,7 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
     SF.rec = rec;
     SF.cr = cr;
     pthread_mutex_unlock(&SF.rec_mu);
+    disks_set_reconcile_kick(rec_kick_from_disks);
 
     (void)creport_metric_collector("tsdb_chunk_repairs_total", CREPORT_COUNTER,
                                    "Volume leader chunk repair outcomes by result.", cp_repair_collect_results, NULL);
@@ -2832,6 +2834,7 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
     SF.stop = false;
     pthread_mutex_unlock(&SF.mu);
     if (pthread_create(&SF.thr, NULL, sf_watch_main, NULL) != 0) {
+        disks_set_reconcile_kick(NULL);
         pthread_cond_destroy(&SF.cv);
         creport_metric_collector_del("tsdb_sfill_objects_total");
         creport_metric_collector_del("tsdb_chunk_repairs_total");
