@@ -2337,6 +2337,49 @@ static void test_read_down_fastfail(void)
     CHECK(chunksrv_link_up_seq(a) > 0);
     CHECK(chunksrv_peer_link_gen(a, 2) == plink_gen(lc));
 
+    /* A fresh drop still gets its reconnect grace: end a's dialed CHUNK connection from b's side, and once a has seen
+     * it go down, a SUMS issued at once must ride the redial (well inside CS_READ_DOWN_MS) and be answered. */
+    {
+        struct plink *bl1 = peerlink_find(chunksrv_peerlink(b), 1, PL_KIND_CHUNK);
+        uint64_t g_before = chunksrv_peer_link_gen(a, 2);
+        CHECK(bl1 != NULL && g_before > 0);
+        if (bl1) {
+            plink_reset(bl1);
+            for (int i = 0; i < 2000 && chunksrv_peer_link_gen(a, 2) == g_before; i++)
+                nanosleep(&(struct timespec){0, 1000000L}, NULL);
+            CHECK(chunksrv_peer_link_gen(a, 2) != g_before); /* a saw the drop: the SUMS below tests a fresh one */
+            struct cs_req sr = {.op = CS_OP_SUMS, .volume = 1, .epoch = 4, .pos = 0, .off = 0, .len = 1};
+            memset(sr.vuuid, 0x22, 16);
+            memset(sr.oid, 0x44, 16);
+            int frc = chunksrv_call(a, 2, &sr, 10000, &prc, &body, &bl);
+            free(body);
+            body = NULL;
+            printf("  read-down fresh drop: SUMS right after the drop returned %d (answered by the peer: 0)\n", frc);
+            CHECK(frc == 0);
+        }
+    }
+
+    /* The first-connect grace runs from when the peer was added, not afresh per call: a member that has never been
+     * reachable since start costs nothing per call once CS_READ_INIT_DOWN_MS (2 s) has passed. */
+    {
+        CHECK(chunksrv_set_peer(a, 3, "127.0.0.1:1") == 0);
+        nanosleep(&(struct timespec){2, 300 * 1000000L}, NULL);
+        struct cs_req sr = {.op = CS_OP_SUMS, .volume = 1, .epoch = 4, .pos = 0, .off = 0, .len = 1};
+        memset(sr.vuuid, 0x22, 16);
+        memset(sr.oid, 0x44, 16);
+        struct timespec s0, s1;
+        clock_gettime(CLOCK_MONOTONIC, &s0);
+        int nrc = chunksrv_call(a, 3, &sr, 10000, &prc, &body, &bl);
+        clock_gettime(CLOCK_MONOTONIC, &s1);
+        free(body);
+        body = NULL;
+        long nms = (long)((s1.tv_sec - s0.tv_sec) * 1000 + (s1.tv_nsec - s0.tv_nsec) / 1000000);
+        printf("  read-down never connected: SUMS 2.3 s after the peer was added took %ld ms\n", nms);
+        /* < CS_READ_DOWN_MS / 2 (100 ms): no wait at all, with room for a loaded or TSan machine; the old code waited
+         * the full 2000 ms startup grace */
+        CHECK(nrc == TSDB_ERR_UNAVAILABLE && nms < 100);
+    }
+
     /* Peer goes down: wait for the link to observe disconnect, then verify READ and SUMS fail fast. */
     chunksrv_close(b);
     for (int i = 0; i < 300 && lc && plink_up(lc); i++)
@@ -2365,6 +2408,24 @@ static void test_read_down_fastfail(void)
     free(body);
     CHECK(rc == TSDB_ERR_UNAVAILABLE && read_ms < 2000);
     printf("  read-down fastfail: SUMS=%ld ms, READ=%ld ms (timeout 10000 ms)\n", sums_ms, read_ms);
+
+    /* A member that stays down past the reconnect grace (counted from when its link dropped, not per call) costs
+     * nothing per call: every degraded object open asks it, and must not wait CS_READ_DOWN_MS on it each time. */
+    nanosleep(&(struct timespec){0, 300 * 1000000L}, NULL);
+    long steady_ms = 0;
+    for (int i = 0; i < 5; i++) {
+        body = NULL;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        rc = chunksrv_call(a, 2, &r, 10000, &prc, &body, &bl);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        free(body);
+        long ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        if (ms > steady_ms)
+            steady_ms = ms;
+        CHECK(rc == TSDB_ERR_UNAVAILABLE);
+    }
+    printf("  read-down steady: slowest of 5 READs on a link down > 300 ms took %ld ms\n", steady_ms);
+    CHECK(steady_ms < 100); /* < CS_READ_DOWN_MS / 2: no wait at all (the old code waited the full 200 ms) */
 
     chunksrv_close(a);
 }

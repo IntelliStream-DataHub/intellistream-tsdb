@@ -522,6 +522,8 @@ struct cs_peer {
     char addr[128];
     struct plink *lc, *lb, *lr; /* the dialed CHUNK, CHUNKB, and CHUNKR links */
     bool gone;                  /* the member left: its links are stopped (plink_stop) */
+    uint64_t lc_down_ns;        /* CLOCK_MONOTONIC ns when lc last went down (0: up, or never connected); under cmu */
+    uint64_t added_ns;          /* CLOCK_MONOTONIC ns when this peer was added (start of the first-connect grace) */
 };
 
 /* A CHUNKB callback as a job for the put thread of its peer: OPEN, DATA and END in the link's order. */
@@ -2177,10 +2179,28 @@ static void *rworker_main(void *arg)
     return NULL;
 }
 
+static uint64_t now_ns(void);
+
+/* Records when a member's dialed CHUNK link went down (or clears it when it comes back), so foreground READ/SUMS
+ * calls give a lost link one short reconnect grace counted from the moment it dropped, not a fresh one per call. */
+static void note_lc_state(struct chunksrv *cs, struct plink *l, bool up)
+{
+    uint64_t t = up ? 0 : now_ns();
+    pthread_mutex_lock(&cs->cmu);
+    for (size_t i = 0; i < cs->npeers; i++)
+        if (cs->peers[i].lc == l) {
+            cs->peers[i].lc_down_ns = t;
+            break;
+        }
+    pthread_mutex_unlock(&cs->cmu);
+}
+
 static void on_link_chunk(void *arg, struct plink *l, int up)
 {
     int kind = plink_kind(l);
     struct chunksrv *cs = arg;
+    if (kind == PL_KIND_CHUNK)
+        note_lc_state(cs, l, up);
     if (up) {
         if (kind == PL_KIND_CHUNK)
             atomic_fetch_add_explicit(&cs->link_up_seq, 1, memory_order_release);
@@ -2619,6 +2639,8 @@ int chunksrv_set_peer(struct chunksrv *cs, uint32_t id, const char *addr)
         rc = -1; /* a member that left does not come back under its id */
     } else if (pp && strcmp(pp->addr, addr) != 0) {
         snprintf(pp->addr, sizeof pp->addr, "%s", addr);
+        if (plink_gen(pp->lc) == 0)
+            pp->added_ns = now_ns(); /* never connected: the new address gets its own first-connect grace */
         plink_set_addr(pp->lc, addr);
         plink_set_addr(pp->lb, addr);
         plink_set_addr(pp->lr, addr);
@@ -2635,6 +2657,7 @@ int chunksrv_set_peer(struct chunksrv *cs, uint32_t id, const char *addr)
         pp = &cs->peers[cs->npeers];
         memset(pp, 0, sizeof *pp);
         pp->id = id;
+        pp->added_ns = now_ns();
         snprintf(pp->addr, sizeof pp->addr, "%s", addr);
         pp->lc = peerlink_dial(cs->pl, id, addr, PL_KIND_CHUNK);
         pp->lb = peerlink_dial(cs->pl, id, addr, PL_KIND_CHUNKB);
@@ -2666,7 +2689,10 @@ void chunksrv_keep_peers(struct chunksrv *cs, const uint32_t *ids, size_t n)
     pthread_mutex_unlock(&cs->cmu);
 }
 
-static int peer_links(struct chunksrv *cs, uint32_t id, struct plink **lc, struct plink **lb, struct plink **lr)
+/* The member's dialed links, and (when down_ns/added_ns are given) when its CHUNK link last dropped and when the peer
+ * was added, from one lookup under cmu. */
+static int peer_links_ex(struct chunksrv *cs, uint32_t id, struct plink **lc, struct plink **lb, struct plink **lr,
+                         uint64_t *down_ns, uint64_t *added_ns)
 {
     pthread_mutex_lock(&cs->cmu);
     int rc = -1;
@@ -2678,10 +2704,19 @@ static int peer_links(struct chunksrv *cs, uint32_t id, struct plink **lc, struc
                 *lb = cs->peers[i].lb;
             if (lr)
                 *lr = cs->peers[i].lr;
+            if (down_ns)
+                *down_ns = cs->peers[i].lc_down_ns;
+            if (added_ns)
+                *added_ns = cs->peers[i].added_ns;
             rc = 0;
         }
     pthread_mutex_unlock(&cs->cmu);
     return rc;
+}
+
+static int peer_links(struct chunksrv *cs, uint32_t id, struct plink **lc, struct plink **lb, struct plink **lr)
+{
+    return peer_links_ex(cs, id, lc, lb, lr, NULL, NULL);
 }
 
 uint64_t chunksrv_link_up_seq(struct chunksrv *cs)
@@ -2750,8 +2785,10 @@ static void wait_until_ns(struct chunksrv *cs, struct cs_pend *pd, uint64_t targ
 
 /* Foreground read/sums RPCs fail fast when a peer's link is down instead of spinning for the full 30 s RPC timeout
  * (which stalls degraded parity fallback, ties up the chunk worker pool, and outlives E31's 30 s read-avoid window).
- * Allow a short reconnect grace when the link was already up before (gen > 0) and a wider startup grace before the
- * first connection completes (gen == 0). */
+ * Allow a short reconnect grace when the link was already up before (gen > 0), counted from when the link dropped
+ * (lc_down_ns): a member that stays down costs nothing per call once that grace has passed, so every object open
+ * (fan_run, FAN_GRACE_MS) and degraded read does not wait CS_READ_DOWN_MS on it again. A wider startup grace applies
+ * before the first connection completes (gen == 0). */
 #define CS_READ_DOWN_MS 200ull
 #define CS_READ_INIT_DOWN_MS 2000ull
 
@@ -2783,7 +2820,8 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
     if (kind != PL_KIND_CHUNK && kind != PL_KIND_CHUNKR)
         return TSDB_ERR_INVALID;
     struct plink *lc = NULL, *lb = NULL, *lr = NULL;
-    if (!cs->pl || peer_links(cs, peer, &lc, &lb, &lr) != 0)
+    uint64_t down_ns = 0, added_ns = 0;
+    if (!cs->pl || peer_links_ex(cs, peer, &lc, &lb, &lr, &down_ns, &added_ns) != 0)
         return TSDB_ERR_UNAVAILABLE;
     struct plink *link = kind == PL_KIND_CHUNKR ? lr : lc;
     if (!link)
@@ -2792,8 +2830,10 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
     uint64_t deadline = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000) * 1000000ull;
     uint64_t down_deadline = deadline;
     if (kind == PL_KIND_CHUNK && (r->op == CS_OP_READ || r->op == CS_OP_SUMS)) {
-        uint64_t cap_ms = plink_gen(link) ? CS_READ_DOWN_MS : CS_READ_INIT_DOWN_MS;
-        uint64_t cap_dl = now + cap_ms * 1000000ull;
+        /* both graces run from an event (the drop, or the peer's addition), never afresh per call */
+        uint64_t since = plink_gen(link) ? down_ns : added_ns;
+        uint64_t grace = plink_gen(link) ? CS_READ_DOWN_MS : CS_READ_INIT_DOWN_MS;
+        uint64_t cap_dl = (since && since < now ? since : now) + grace * 1000000ull;
         if (cap_dl < down_deadline)
             down_deadline = cap_dl;
     }
