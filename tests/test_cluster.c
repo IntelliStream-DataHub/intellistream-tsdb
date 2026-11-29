@@ -14824,11 +14824,27 @@ static void restart_xargs(int i, const char *xa)
     view(peer, &v);
     const struct meta_member *mb = meta_member(&v.m, ids[i]);
     struct state_want up = {ids[i], META_UP, mb ? mb->incarnation + 1 : 1};
+    int watchers[N];
+    int nwatch = 0;
+    if (is_voter(&v, ids[i])) {
+        for (int k = 0; k < N; k++) {
+            if (k == i || pids[k] <= 0 || stopped[k] || !ids[k] || is_voter(&v, ids[k]))
+                continue;
+            const struct meta_member *wm = meta_member(&v.m, ids[k]);
+            if (wm && wm->state == META_UP)
+                watchers[nwatch++] = k;
+        }
+    }
     view_free(&v);
     stop(i, SIGTERM);
     xargs[i] = xa;
     start(i);
     await_view(peer, p_member_state, &up, xa ? "the server back with a chunk store" : "the server back without one");
+    /* In tests, --peer-port 0 assigns a fresh ephemeral port on every restart. Ensure running non-voter
+     * members learn the restarted voter's new peer address before a subsequent restart moves the remaining
+     * voters off their old ephemeral ports and strands the watchers. */
+    for (int w = 0; w < nwatch; w++)
+        await_view(watchers[w], p_member_state, &up, "watcher learned restarted voter's new peer address");
 }
 
 static void restart_with_store(int i, const uint8_t uuid[16], char *xa, size_t xn)
