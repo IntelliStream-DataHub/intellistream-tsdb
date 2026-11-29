@@ -1809,7 +1809,33 @@ struct sf_vol_state {
     uint64_t stripe_version;
     uint32_t filling_mask;
     uint8_t redundancy, ec_k, ec_m;
+    uint32_t link_node[META_STRIPE_MAX];
+    uint64_t link_gen[META_STRIPE_MAX];
 };
+
+struct sf_reopen {
+    uint32_t vol;
+    bool clear_filled;
+    bool link_up;
+};
+
+static _Atomic uint64_t sf_reopens_map;
+static _Atomic uint64_t sf_reopens_link;
+
+static uint64_t sf_member_lgen(const struct cluster_copy *c, const uint64_t *member_lgen, uint32_t id)
+{
+    if (!c || !member_lgen || !c->nmembers)
+        return 0;
+    uint32_t lo = 0, hi = c->nmembers;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (c->members[mid].id < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < c->nmembers && c->members[lo].id == id) ? member_lgen[lo] : 0;
+}
 
 /* ---- R10 (r10-driver, D26, D28): HBS_LIVE_OBJS publisher & volume-leader conversion worker ---- */
 
@@ -2444,6 +2470,7 @@ static void *sf_watch_main(void *arg)
 {
     (void)arg;
     unsigned long seen = 0;
+    uint64_t seen_link_seq = 0;
     bool have = false;
     bool rec_started = false;
     int prev_self_state = -1;
@@ -2456,8 +2483,10 @@ static void *sf_watch_main(void *arg)
     uint32_t nvstates = 0, cap_vstates = 0;
     uint32_t *kick_vols = NULL;
     uint32_t cap_kick = 0;
-    uint32_t *reopen_vols = NULL;
+    struct sf_reopen *reopen_vols = NULL;
     uint32_t cap_reopen = 0;
+    uint64_t *member_lgen = NULL;
+    uint32_t cap_mlgen = 0;
 #ifdef TSDB_TEST_HOOKS
     struct {
         uint32_t vol, pos;
@@ -2473,9 +2502,11 @@ static void *sf_watch_main(void *arg)
         if (stop)
             break;
 
+        struct chunksrv *cs_hold = chunksrv_cluster_hold();
+        uint64_t cur_link_seq = chunksrv_link_up_seq(cs_hold);
         unsigned long b = cluster_copy_builds();
         uint64_t cur_lease_gen = cluster_lease_gen();
-        bool need_check = !have || b != seen || (!rec_started && chunksrv_cluster() != NULL) ||
+        bool need_check = !have || b != seen || cur_link_seq != seen_link_seq || (!rec_started && cs_hold != NULL) ||
                           (prev_lease_gen != 0 && cur_lease_gen != prev_lease_gen);
         if (need_check) {
             const struct cluster_copy *c = cluster_copy_get();
@@ -2491,6 +2522,25 @@ static void *sf_watch_main(void *arg)
                     const struct cluster_copy_member *sm = cluster_copy_member(c, c->self);
                     if (sm)
                         cur_self_state = sm->state;
+                    /* Snapshot each member's dialed PL_KIND_CHUNK link generation once per pass instead of
+                     * acquiring chunksrv->cmu per (volume, stripe position). */
+                    if (c->nmembers > cap_mlgen) {
+                        uint32_t nc = cap_mlgen ? cap_mlgen * 2 : 32;
+                        while (nc < c->nmembers)
+                            nc *= 2;
+                        uint64_t *nv = realloc(member_lgen, (size_t)nc * sizeof *nv);
+                        if (nv) {
+                            member_lgen = nv;
+                            cap_mlgen = nc;
+                        }
+                    }
+                    bool have_mlgen = member_lgen != NULL && c->nmembers <= cap_mlgen;
+                    if (have_mlgen) {
+                        for (uint32_t mi = 0; mi < c->nmembers; mi++) {
+                            uint32_t mid = c->members[mi].id;
+                            member_lgen[mi] = (mid == c->self) ? 1 : chunksrv_peer_link_gen(cs_hold, mid);
+                        }
+                    }
                     for (uint32_t vi = 0; vi < c->nvolumes; vi++) {
                         const struct cluster_copy_vol *v = &c->volumes[vi];
                         if (v->leader == c->self &&
@@ -2588,15 +2638,30 @@ static void *sf_watch_main(void *arg)
                                     next_active[nnext++] = (struct sf_key){.vol = v->number, .pos = p};
                             }
                         }
-                        /* Detect stripe_version or fill-state transitions (e.g. STRIPE_WHOLE / STRIPE_SET) so cached
-                         * open objects reopen against the new stripe map and stale filled-object entries are purged. */
+                        /* Detect stripe_version / fill-state transitions (e.g. STRIPE_WHOLE / STRIPE_SET) and
+                         * stripe-member PL_KIND_CHUNK link reconnects so cached open objects reopen against live
+                         * holders instead of keeping stale CHUNK_ST_DOWN entries (e.g. after parity nodes restart).
+                         * Reconnects are detected via the monotonic dialed link generation (and any down link seen
+                         * during a pass stores 0); only metadata map transitions purge chunkpeer_filled (D10). */
+                        uint32_t cur_lnode[META_STRIPE_MAX] = {0};
+                        uint64_t cur_lgen[META_STRIPE_MAX] = {0};
+                        for (uint32_t p = 0; p < v->nstripe && p < META_STRIPE_MAX; p++) {
+                            cur_lnode[p] = v->stripe[p];
+                            if (v->stripe[p] == c->self)
+                                cur_lgen[p] = 1;
+                            else if (have_mlgen)
+                                cur_lgen[p] = sf_member_lgen(c, member_lgen, v->stripe[p]);
+                            else
+                                cur_lgen[p] = chunksrv_peer_link_gen(cs_hold, v->stripe[p]);
+                        }
                         int vsi = -1;
                         for (uint32_t j = 0; j < nvstates; j++)
                             if (vstates[j].vol == v->number) {
                                 vsi = (int)j;
                                 break;
                             }
-                        bool changed = false;
+                        bool map_changed = false;
+                        bool peer_up_changed = false;
                         if (vsi < 0) {
                             if (nvstates == cap_vstates) {
                                 uint32_t nc = cap_vstates ? cap_vstates * 2 : 32;
@@ -2606,8 +2671,8 @@ static void *sf_watch_main(void *arg)
                                     cap_vstates = nc;
                                 }
                             }
-                            if (nvstates < cap_vstates)
-                                vstates[nvstates++] = (struct sf_vol_state){
+                            if (nvstates < cap_vstates) {
+                                vstates[nvstates] = (struct sf_vol_state){
                                     .vol = v->number,
                                     .stripe_version = v->stripe_version,
                                     .filling_mask = fmask,
@@ -2615,42 +2680,76 @@ static void *sf_watch_main(void *arg)
                                     .ec_k = v->ec_k,
                                     .ec_m = v->ec_m,
                                 };
-                        } else if (vstates[vsi].stripe_version != v->stripe_version ||
-                                   vstates[vsi].filling_mask != fmask ||
-                                   vstates[vsi].redundancy != v->redundancy || vstates[vsi].ec_k != v->ec_k ||
-                                   vstates[vsi].ec_m != v->ec_m) {
-                            vstates[vsi].stripe_version = v->stripe_version;
-                            vstates[vsi].filling_mask = fmask;
-                            vstates[vsi].redundancy = v->redundancy;
-                            vstates[vsi].ec_k = v->ec_k;
-                            vstates[vsi].ec_m = v->ec_m;
-                            changed = true;
-                        }
-                        if (changed) {
-                            if (nreopen == cap_reopen) {
-                                uint32_t nc = cap_reopen ? cap_reopen * 2 : 32;
-                                uint32_t *nv = realloc(reopen_vols, (size_t)nc * sizeof *nv);
-                                if (nv) {
-                                    reopen_vols = nv;
-                                    cap_reopen = nc;
-                                }
+                                memcpy(vstates[nvstates].link_node, cur_lnode, sizeof cur_lnode);
+                                memcpy(vstates[nvstates].link_gen, cur_lgen, sizeof cur_lgen);
+                                nvstates++;
                             }
-                            if (nreopen < cap_reopen)
-                                reopen_vols[nreopen++] = v->number;
+                        } else {
+                            if (vstates[vsi].stripe_version != v->stripe_version ||
+                                vstates[vsi].filling_mask != fmask ||
+                                vstates[vsi].redundancy != v->redundancy || vstates[vsi].ec_k != v->ec_k ||
+                                vstates[vsi].ec_m != v->ec_m)
+                                map_changed = true;
+                            for (uint32_t p = 0; p < META_STRIPE_MAX; p++) {
+                                if (cur_lgen[p] != 0 &&
+                                    (cur_lgen[p] != vstates[vsi].link_gen[p] ||
+                                     cur_lnode[p] != vstates[vsi].link_node[p]))
+                                    peer_up_changed = true;
+                            }
+                            bool queued = true;
+                            if (map_changed || peer_up_changed) {
+                                if (nreopen == cap_reopen) {
+                                    uint32_t nc = cap_reopen ? cap_reopen * 2 : 32;
+                                    struct sf_reopen *nv = realloc(reopen_vols, (size_t)nc * sizeof *nv);
+                                    if (nv) {
+                                        reopen_vols = nv;
+                                        cap_reopen = nc;
+                                    }
+                                }
+                                if (nreopen < cap_reopen)
+                                    reopen_vols[nreopen++] = (struct sf_reopen){
+                                        .vol = v->number,
+                                        .clear_filled = map_changed,
+                                        .link_up = peer_up_changed,
+                                    };
+                                else
+                                    queued = false;
+                            }
+                            if (queued) {
+                                if (map_changed) {
+                                    vstates[vsi].stripe_version = v->stripe_version;
+                                    vstates[vsi].filling_mask = fmask;
+                                    vstates[vsi].redundancy = v->redundancy;
+                                    vstates[vsi].ec_k = v->ec_k;
+                                    vstates[vsi].ec_m = v->ec_m;
+                                }
+                                memcpy(vstates[vsi].link_node, cur_lnode, sizeof cur_lnode);
+                                memcpy(vstates[vsi].link_gen, cur_lgen, sizeof cur_lgen);
+                            }
                         }
                     }
                 }
                 uint32_t self_now = c->self;
                 cluster_copy_put(c);
+                if (cs_hold) {
+                    chunksrv_cluster_release();
+                    cs_hold = NULL;
+                }
 
                 tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
                 for (uint32_t i = 0; i < nreopen; i++) {
-                    chunkpeer_filled_clear_vol(reopen_vols[i]);
+                    if (reopen_vols[i].clear_filled)
+                        chunkpeer_filled_clear_vol(reopen_vols[i].vol);
                     if (db) {
-                        eng *e = tsdb_cvol_ref(db, reopen_vols[i]);
+                        eng *e = tsdb_cvol_ref(db, reopen_vols[i].vol);
                         if (e) {
-                            if (e->tier)
-                                eccache_reopen_vol(e->tier, reopen_vols[i]);
+                            if (e->tier) {
+                                eccache_reopen_vol(e->tier, reopen_vols[i].vol);
+                                if (reopen_vols[i].clear_filled)
+                                    atomic_fetch_add_explicit(&sf_reopens_map, 1, memory_order_relaxed);
+                                if (reopen_vols[i].link_up)
+                                    atomic_fetch_add_explicit(&sf_reopens_link, 1, memory_order_relaxed);
+                            }
                             tsdb_cvol_unref(&e);
                         }
                     }
@@ -2682,6 +2781,7 @@ static void *sf_watch_main(void *arg)
                 next_active = tmp;
                 cap_next = tmp_cap;
                 seen = b;
+                seen_link_seq = cur_link_seq;
                 have = true;
 
                 /* R9 (D15): startup and return reconciliation once metadata copy has caught up and chunksrv serves. */
@@ -2706,6 +2806,10 @@ static void *sf_watch_main(void *arg)
                 }
             }
         }
+        if (cs_hold) {
+            chunksrv_cluster_release();
+            cs_hold = NULL;
+        }
 
         if (rec_started)
             sreconcile_kick_noted(SF.rec);
@@ -2724,10 +2828,20 @@ static void *sf_watch_main(void *arg)
     free(vstates);
     free(kick_vols);
     free(reopen_vols);
+    free(member_lgen);
 #ifdef TSDB_TEST_HOOKS
     free(nomark_del);
 #endif
     return NULL;
+}
+
+static void sf_collect_reopens(void *ctx, struct creport_sink *sink)
+{
+    (void)ctx;
+    struct creport_label lm = {"why", "map"};
+    creport_sink_put_u64(sink, &lm, 1, atomic_load_explicit(&sf_reopens_map, memory_order_relaxed));
+    struct creport_label ll = {"why", "link"};
+    creport_sink_put_u64(sink, &ll, 1, atomic_load_explicit(&sf_reopens_link, memory_order_relaxed));
 }
 
 static void sf_collect_objects(void *ctx, struct creport_sink *sink)
@@ -2829,6 +2943,9 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
     (void)creport_metric_collector("tsdb_sfill_objects_total", CREPORT_COUNTER,
                                    "EC stripe fill objects completed on this storage node by method (copied vs decoded).",
                                    sf_collect_objects, NULL);
+    (void)creport_metric_collector("tsdb_ec_cache_reopens_total", CREPORT_COUNTER,
+                                   "EC cache volume reopens triggered by stripe map changes or chunk link recoveries.",
+                                   sf_collect_reopens, NULL);
 
     pthread_mutex_lock(&SF.mu);
     tsdb_cond_init_mono(&SF.cv);
@@ -2837,6 +2954,7 @@ int sfill_cluster_start(struct tsdb *db, const char *state_dir)
     if (pthread_create(&SF.thr, NULL, sf_watch_main, NULL) != 0) {
         disks_set_reconcile_kick(NULL);
         pthread_cond_destroy(&SF.cv);
+        creport_metric_collector_del("tsdb_ec_cache_reopens_total");
         creport_metric_collector_del("tsdb_sfill_objects_total");
         creport_metric_collector_del("tsdb_chunk_repairs_total");
         creport_metric_collector_del("tsdb_chunk_repair_bytes_total");
@@ -2896,6 +3014,7 @@ void sfill_cluster_stop(void)
     pthread_join(SF.thr, NULL);
     pthread_cond_destroy(&SF.cv);
 
+    creport_metric_collector_del("tsdb_ec_cache_reopens_total");
     creport_metric_collector_del("tsdb_sfill_objects_total");
     creport_metric_collector_del("tsdb_chunk_repairs_total");
     creport_metric_collector_del("tsdb_chunk_repair_bytes_total");

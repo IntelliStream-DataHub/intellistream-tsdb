@@ -649,6 +649,7 @@ struct chunksrv {
     size_t npeers, cpeers;
     struct cs_lctx *lctx;
     _Atomic uint64_t rid;
+    _Atomic uint64_t link_up_seq;
     bool listening;
 };
 
@@ -2179,9 +2180,14 @@ static void *rworker_main(void *arg)
 static void on_link_chunk(void *arg, struct plink *l, int up)
 {
     int kind = plink_kind(l);
-    if (up || (kind != PL_KIND_CHUNK && kind != PL_KIND_CHUNKR))
-        return;
     struct chunksrv *cs = arg;
+    if (up) {
+        if (kind == PL_KIND_CHUNK)
+            atomic_fetch_add_explicit(&cs->link_up_seq, 1, memory_order_release);
+        return;
+    }
+    if (kind != PL_KIND_CHUNK && kind != PL_KIND_CHUNKR)
+        return;
     uint64_t gen = plink_gen(l);
     pthread_mutex_lock(&cs->cmu);
     for (size_t b = 0; b < CS_PEND_BUCKETS; b++)
@@ -2676,6 +2682,21 @@ static int peer_links(struct chunksrv *cs, uint32_t id, struct plink **lc, struc
         }
     pthread_mutex_unlock(&cs->cmu);
     return rc;
+}
+
+uint64_t chunksrv_link_up_seq(struct chunksrv *cs)
+{
+    return cs ? atomic_load_explicit(&cs->link_up_seq, memory_order_acquire) : 0;
+}
+
+uint64_t chunksrv_peer_link_gen(struct chunksrv *cs, uint32_t peer)
+{
+    if (!cs)
+        return 0;
+    struct plink *lc = NULL;
+    if (peer_links(cs, peer, &lc, NULL, NULL) != 0 || !lc || !plink_up(lc))
+        return 0;
+    return plink_gen(lc);
 }
 
 static uint64_t now_ns(void)

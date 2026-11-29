@@ -2334,12 +2334,15 @@ static void test_read_down_fastfail(void)
 
     struct plink *lc = peerlink_find(chunksrv_peerlink(a), 2, PL_KIND_CHUNK);
     CHECK(lc && plink_gen(lc) > 0 && plink_up(lc));
+    CHECK(chunksrv_link_up_seq(a) > 0);
+    CHECK(chunksrv_peer_link_gen(a, 2) == plink_gen(lc));
 
     /* Peer goes down: wait for the link to observe disconnect, then verify READ and SUMS fail fast. */
     chunksrv_close(b);
     for (int i = 0; i < 300 && lc && plink_up(lc); i++)
         nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
     CHECK(lc && plink_gen(lc) > 0 && !plink_up(lc));
+    CHECK(chunksrv_peer_link_gen(a, 2) == 0);
 
     struct cs_req r = {.op = CS_OP_SUMS, .volume = 1, .epoch = 4, .pos = 0, .off = 0, .len = 1};
     memset(r.vuuid, 0x22, 16);

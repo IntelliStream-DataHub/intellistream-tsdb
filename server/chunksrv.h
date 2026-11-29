@@ -289,6 +289,11 @@ struct chunksrv_net_cfg {
  * still calls others (every request it gets is answered TSDB_ERR_UNAVAILABLE). */
 int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg);
 struct peerlink *chunksrv_peerlink(struct chunksrv *cs);
+/* Monotonic counter incremented whenever any PL_KIND_CHUNK link (dialed or accepted) comes up (0 if cs == NULL);
+ * callers inspect chunksrv_peer_link_gen() so only dialed link generation changes trigger a reopen. */
+uint64_t chunksrv_link_up_seq(struct chunksrv *cs);
+/* Current PL_KIND_CHUNK connection generation to `peer` while its dialed link is up, or 0 if down/unknown. */
+uint64_t chunksrv_peer_link_gen(struct chunksrv *cs, uint32_t peer);
 /* Stops the workers and the links (no call of the client half may be running); chunksrv_close does it too. */
 void chunksrv_unlisten(struct chunksrv *cs);
 /* Where member `id` is (its peer address); a changed address is redialed. */

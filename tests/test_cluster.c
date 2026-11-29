@@ -8864,7 +8864,13 @@ static void scen_snaplarge(void)
     uint64_t ta = now_ms();
     status_snap(s.L, &a);
     uint64_t t0 = now_ms();
-    snap_rows(s.c[0], s.id[0], &s.t, 2000000);
+    uint64_t rows = 0;
+    /* Keep inserting until the window spans at least 2 PL_BULK_CHUNK intervals at 2 MB/s (2 * 125 ms = 250 ms)
+     * so a fast host that finishes 2M rows in < 125 ms still overlaps at least one paced kind-5 snapshot chunk. */
+    do {
+        snap_rows(s.c[0], s.id[0], &s.t, 2000000);
+        rows += 2000000;
+    } while (now_ms() - ta < 300 && !log_has(s.R, "snapshot received from node"));
     uint64_t took = now_ms() - t0;
     status_snap(s.L, &b);
     uint64_t win = now_ms() - ta;
@@ -8873,9 +8879,9 @@ static void scen_snaplarge(void)
     uint64_t k5 = b.kind5_bytes - a.kind5_bytes, k2 = b.kind2_bytes - a.kind2_bytes;
     uint64_t one_bucket = rate * (win + 50) / 1000 + (256u << 10); /* PL_BULK_CHUNK */
     if (k2 + k5 <= one_bucket)
-        die("a large insert of 2000000 rows during a snapshot: kinds 2 and 5 moved %" PRIu64 " + %" PRIu64
+        die("a large insert of %" PRIu64 " rows during a snapshot: kinds 2 and 5 moved %" PRIu64 " + %" PRIu64
             " bytes in %" PRIu64 " ms, no more than one bucket at rebuild_mb_s passes (%" PRIu64
-            "): kind 5 holds kind 2", k2, k5, win, one_bucket);
+            "): kind 5 holds kind 2", rows, k2, k5, win, one_bucket);
     if (!k5)
         die("no byte of the snapshot moved on kind 5 during the large insert (%" PRIu64 " ms)", win);
     await_log(s.R, "(snaphold)", 120000, "the snapshot never arrived");
@@ -8889,9 +8895,9 @@ static void scen_snaplarge(void)
         die("%" PRIu64 " bytes moved in %.1f s at rebuild_mb_s 2 (at least %.1f s)", bytes, secs, least);
     snap_close(&s);
     stop_all();
-    printf("  a large insert of 2000000 rows took %" PRIu64 " ms during a snapshot of %" PRIu64 " bytes (%.1f s at"
+    printf("  a large insert of %" PRIu64 " rows took %" PRIu64 " ms during a snapshot of %" PRIu64 " bytes (%.1f s at"
            " 2 MB/s); in its %" PRIu64 " ms window kind 2 moved %" PRIu64 " and kind 5 %" PRIu64 " bytes, more than"
-           " one bucket's %" PRIu64 "\n", took, bytes, secs, win, k2, k5, one_bucket);
+           " one bucket's %" PRIu64 "\n", rows, took, bytes, secs, win, k2, k5, one_bucket);
 }
 
 /* snaplost: the losses of a transfer's control frames. The first request names a newer set version (the hook): the
@@ -15711,6 +15717,30 @@ static uint64_t ecslow_metric_sum(const char *buf, const char *family, const uin
     return sum;
 }
 
+static uint64_t ecslow_chunk_links_up(const char *buf)
+{
+    static const char *const keys[2] = {
+        "tsdb_peer_links_transport{kind=\"chunk\",transport=\"tcp\"} ",
+        "tsdb_peer_links_transport{kind=\"chunk\",transport=\"rdma\"} ",
+    };
+    uint64_t sum = 0;
+    for (int i = 0; i < 2; i++) {
+        const char *p = strstr(buf, keys[i]);
+        if (p && (p == buf || p[-1] == '\n'))
+            sum += strtoull(p + strlen(keys[i]), NULL, 10);
+    }
+    return sum;
+}
+
+static uint64_t ecslow_link_reopens(const char *buf)
+{
+    static const char key[] = "tsdb_ec_cache_reopens_total{why=\"link\"} ";
+    const char *p = strstr(buf, key);
+    if (p && (p == buf || p[-1] == '\n'))
+        return strtoull(p + sizeof key - 1, NULL, 10);
+    return 0;
+}
+
 static void ecslow_write_delay(const char *path, uint32_t node, int ms, unsigned max_cnt)
 {
     char tmp[PATH_MAX + 64];
@@ -15867,7 +15897,15 @@ static void scen_ecslow(void)
             }
         }
         if (pass == 1) {
-            metrics_get(mport[L], mbuf, sizeof mbuf);
+            const uint64_t want_chunk_links = 10; /* 5 remote peers x (dialed + accepted) */
+            for (uint64_t t0 = now_ms();; usleep(100000)) {
+                metrics_get(mport[L], mbuf, sizeof mbuf);
+                if (ecslow_chunk_links_up(mbuf) >= want_chunk_links)
+                    break;
+                if (now_ms() - t0 > 30000)
+                    die("ecslow: expected >= %" PRIu64 " chunk peer links on L at baseline (got %" PRIu64 ")",
+                        want_chunk_links, ecslow_chunk_links_up(mbuf));
+            }
             uint64_t base_reads = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe) - r0;
             /* Pick a data position (0..3) that is neither L nor ml and received the most reads. */
             int slow_srv = -1;
@@ -16040,6 +16078,8 @@ static void scen_ecslow(void)
             if (nun == 0)
                 die("ecslow: 3 away returned no UNAVAILABLE across 48 queries");
             printf("  E15 check (2 killed + 1 read-avoid): %d UNAVAILABLE, 0 CORRUPT\n", nun);
+            metrics_get(mport[L], mbuf, sizeof mbuf);
+            uint64_t p4_link_reopens = ecslow_link_reopens(mbuf);
             start(vict[0]);
             start(vict[1]);
 
@@ -16055,7 +16095,8 @@ static void scen_ecslow(void)
             }
             if (!recovered)
                 die("ecslow: slow node %" PRIu32 " did not recover from read-avoid within 45 s", slow_node);
-            /* Wait for restarted victims to serve again, then verify direct reads resume on slow_node. */
+            /* Wait for restarted victims to serve again, then wait for all 10 chunk peer links on L
+             * (5 dialed + 5 accepted) and at least one link-recovery eccache reopen to complete. */
             for (uint64_t t0 = now_ms();; usleep(200000)) {
                 struct ecb_sum a;
                 int g = worder[0];
@@ -16064,6 +16105,17 @@ static void scen_ecslow(void)
                     break;
                 if (now_ms() - t0 > 30000)
                     die("ecslow: cluster did not become readable after restarting victims");
+            }
+            for (uint64_t t0 = now_ms();; usleep(100000)) {
+                metrics_get(mport[L], mbuf, sizeof mbuf);
+                uint64_t cl = ecslow_chunk_links_up(mbuf);
+                uint64_t lr = ecslow_link_reopens(mbuf);
+                if (cl >= want_chunk_links && lr > p4_link_reopens)
+                    break;
+                if (now_ms() - t0 > 30000)
+                    die("ecslow: chunk links/reopen on L did not recover (links=%" PRIu64 "/%" PRIu64
+                        ", link_reopens=%" PRIu64 " vs %" PRIu64 ")",
+                        cl, want_chunk_links, lr, p4_link_reopens);
             }
             /* Run one sweep to clear any stale open handles, then measure a clean recovered sweep. */
             for (int wi = 0; wi < 2; wi++) {
