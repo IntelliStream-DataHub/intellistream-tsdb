@@ -871,8 +871,9 @@ static void ahead_mark(struct rpeer *p, uint64_t now)
 }
 
 /* Catch-up of the peers whose cursor is behind what the core wants them to have: one read per peer per call. */
-static void catch_up(struct rvol *rv, struct eng *db)
+static int catch_up(struct rvol *rv, struct eng *db)
 {
+    int did_read = 0;
     for (int i = 0; !rv->stop && rv->core && i < (int)rv->rec.nrep; i++) {
         struct rpeer *p = &rv->peer[i];
         if (i == rv->self || p->sent >= p->want)
@@ -898,6 +899,7 @@ static void catch_up(struct rvol *rv, struct eng *db)
             }
             continue;
         }
+        did_read = 1;
         uint64_t from = p->sent + 1;
         pthread_mutex_unlock(&rv->mu);
         uint8_t *buf = NULL;
@@ -958,6 +960,7 @@ static void catch_up(struct rvol *rv, struct eng *db)
         wal_batch_free(&wb);
         free(buf);
     }
+    return did_read;
 }
 
 /* latebytes (tests): a writer's record admitted before its depose whose bytes reach op_bytes only after the demote
@@ -2953,6 +2956,13 @@ static int sync_held(void)
     return access(f, F_OK) == 0;
 }
 
+static int tick_stalled(void)
+{
+    char f[sizeof G.dir + 16];
+    snprintf(f, sizeof f, "%s/tickstall", G.dir);
+    return access(f, F_OK) == 0;
+}
+
 /* A replica's deferred SYNC (every WRITE handed in so far), and a fetch of a file a COMMIT marker still lacks. */
 static void do_sync(struct rvol *rv)
 {
@@ -3161,16 +3171,19 @@ static void demote(struct rvol *rv)
 }
 
 /* One step of the volume thread that took STALL_MS or more (a promotion's or a depose's reopen: seconds on a large
- * volume or a loaded host, 7.7 s in jepsen; a slow fdatasync) is the thread's own silence, as a stop of the process
- * is (vol_main's wait): its peers' messages queued meanwhile. Caught up in ticks it would count every peer silent for
- * TICK_BACKLOG_MS, so a new leader asked for an ISR of one right after its slow promotion, which the group took for a
- * leader cut from its replicas and moved away (review F3, test_cluster promoteslow; mutant stallcatchup). */
+ * volume or a loaded host, 7.7 s in jepsen; a slow fdatasync; or a SIGSTOP/VM freeze caught here or at the top of
+ * vol_main) is the thread's own silence, as a stop during vol_main's wait is: its peers' messages queued meanwhile.
+ * Caught up in ticks it would count every peer silent for TICK_BACKLOG_MS, so a new leader asked for an ISR of one
+ * right after its slow promotion, which the group took for a leader cut from its replicas and moved away (review F3,
+ * test_cluster promoteslow/jointpause; mutant stallcatchup). Updating loop_ms alongside resumed_ms under rv->mu
+ * prevents the top-of-loop detector from double-counting the same stall. */
 static void long_step(struct rvol *rv, uint64_t t0, uint64_t *next_tick)
 {
     uint64_t t1 = now_ms();
     if (t1 > t0 + STALL_MS && G.mutant != RM_STALLCATCHUP) {
         *next_tick = t1;
         rv->resumed_ms = t1;
+        rv->loop_ms = t1;
     }
 }
 
@@ -3264,6 +3277,15 @@ static void *vol_main(void *arg)
          * other peers waited in the inbox while the core's clock went on, until it dropped a healthy member from the
          * ISR for silence (a replica's rejoin, 2026-11-17: ISR 3 -> 2 -> 1; test_cluster rejoinslow) */
         uint64_t now = now_ms();
+        /* A process stop (SIGSTOP, VM freeze) or stalled housekeeping step anywhere outside tsdb_cond_timedwait_ms
+         * (e.g. drain, demote, retain_refresh, or the non-catch-up part of the tick branch) leaves rv->loop_ms
+         * > STALL_MS behind: drop fake catch-up ticks and advance resumed_ms under rv->mu (repld_unreachable reads
+         * both) before updating loop_ms (jointpause). Busy catch-up steps advance loop_ms explicitly below so their
+         * wall time is still caught up via behind/cu_next (tickwall, r3d-isr M1). */
+        if (rv->loop_ms && now > rv->loop_ms + STALL_MS && G.mutant != RM_STALLCATCHUP) {
+            next_tick = now;
+            rv->resumed_ms = now;
+        }
         rv->loop_ms = now;
         int mine = now < next_tick || (now < slice && G.mutant != RM_INBOXSTARVE);
         if (rv->in_head && mine) {
@@ -3394,12 +3416,22 @@ static void *vol_main(void *arg)
                 nanosleep(&lt, NULL);
                 pthread_mutex_lock(&rv->mu);
             }
+            if (G.tick_stall && tick_stalled()) {
+                while (tick_stalled() && !rv->stop) {
+                    pthread_mutex_unlock(&rv->mu);
+                    struct timespec ts = {0, 10 * 1000000L};
+                    nanosleep(&ts, NULL);
+                    pthread_mutex_lock(&rv->mu);
+                }
+            }
+            /* Catch any process stop or stalled housekeeping inside the tick branch before catch_up; slow catch-up
+             * reads below are busy work whose wall time stays caught up via behind/cu_next (tickwall, r3d-isr M1). */
+            long_step(rv, now, &next_tick);
             uint64_t cu0 = now_ms();
             int step = !behind || (cu0 >= rv->cu_next && G.mutant != RM_STEPCURRENTONLY);
             if (step && (rv->mode == M_WRITER || rv->mode == M_PROMOTING)) {
                 struct eng *db = tsdb_cvol_ref(G.t, rv->number);
-                if (db)
-                    catch_up(rv, db);
+                int did_cu = db ? catch_up(rv, db) : 0;
                 tsdb_cvol_unref(&db);
                 if (G.slow_tick && rv->mode == M_WRITER) {
                     pthread_mutex_unlock(&rv->mu);
@@ -3409,6 +3441,10 @@ static void *vol_main(void *arg)
                 }
                 uint64_t cu1 = now_ms();
                 rv->cu_next = cu1 + (cu1 - cu0);
+                /* Busy catch-up steps (replica_read / slowtick) must be caught up by behind/cu_next rather than
+                 * treated as a process stop on the next iteration's loop_ms gap check. */
+                if (did_cu || G.slow_tick)
+                    rv->loop_ms = cu1;
             }
             slice = now_ms() + TICK_MS;
             continue;
@@ -3419,11 +3455,10 @@ static void *vol_main(void *arg)
         int64_t sleep_ms = wait_until > now ? (int64_t)(wait_until - now) : 0;
         if (sleep_ms > 0)
             tsdb_cond_timedwait_ms(&rv->cv, &rv->mu, sleep_ms);
-        /* A wait that returns STALL_MS past its deadline was a stop of the whole process (the pause scenario stops a
-         * leader and a replica together for 1.5 s): the time is not caught up in ticks, which would count every peer
-         * silent for TICK_BACKLOG_MS and ask for an ISR of one, and repld_unreachable counts its peers as heard at
-         * the resume, or this member names the leader it was stopped together with and a cut deposes it (test_cluster
-         * jointpause, mutant stallcatchup). A busy step is not a stall: tickwall's slow reads are caught up. */
+        /* A wait that returns STALL_MS past its deadline was a stop of the whole process (jointpause; mutant
+         * stallcatchup): drop fake catch-up ticks and advance resumed_ms so repld_unreachable counts peers as heard
+         * at resume. Stops landing outside this wait are caught by long_step() and the top-of-loop check; busy
+         * catch-up reads (tickwall) advance loop_ms explicitly so they remain caught up via behind/cu_next. */
         uint64_t woke = now_ms();
         if (woke > wait_until + STALL_MS && G.mutant != RM_STALLCATCHUP) {
             next_tick = woke;
@@ -3443,6 +3478,8 @@ static void *vol_main(void *arg)
                 next_tick += skip * TICK_MS;
             }
         }
+        /* Always advance loop_ms after wait so intentional IDLE_MAX_MS sleeps are not charged at the top of loop. */
+        rv->loop_ms = woke;
     }
     pthread_mutex_unlock(&rv->mu);
     return NULL;
@@ -3769,6 +3806,7 @@ void repld_init(tsdb *t, const char *dir)
     G.no_fetch = te && strstr(te, "nofetch");
     G.sync_pause = te && strstr(te, "syncpause");
     G.sync_hold = te && strstr(te, "synchold");
+    G.tick_stall = te && strstr(te, "tickstall");
     G.snap_dial = te && strstr(te, "snapdial");
     const char *fi = te ? strstr(te, "flipin") : NULL;
     G.flip_in = !fi                                ? 0

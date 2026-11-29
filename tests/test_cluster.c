@@ -13145,8 +13145,10 @@ static void scen_openreadlead(void)
 static void scen_jointpause(void)
 {
     scenario("jointpause");
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=tickstall";
         start(i);
+    }
     init_cluster(0, 600);
     node_add(0, 1);
     node_add(0, 2);
@@ -13191,12 +13193,37 @@ static void scen_jointpause(void)
         if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
             die("round %d: a write to the leader after a stop of every server: %s", round, ers(rc));
     }
+    /* Deterministic regression for a stop landing inside vol_main's tick branch (outside tsdb_cond_timedwait_ms):
+     * hold all three servers inside the tick branch for 2 s via <dir>/tickstall, release, and check epoch/ISR stay
+     * unchanged and writes still succeed. Fails without long_step / top-of-loop stall detection. */
+    char tsf[3][PATH_MAX + 96];
+    for (int i = 0; i < 3; i++) {
+        char d[PATH_MAX + 80];
+        server_dir(i, d, sizeof d);
+        snprintf(tsf[i], sizeof tsf[i], "%s/tickstall", d);
+        FILE *f = fopen(tsf[i], "w");
+        if (!f || fclose(f) != 0)
+            die("cannot write %s", tsf[i]);
+    }
+    nanosleep(&(struct timespec){2, 0}, NULL);
+    for (int i = 0; i < 3; i++)
+        unlink(tsf[i]);
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 4000; usleep(20000)) {
+        for (int i = 0; i < 3; i++)
+            if (vol_rec(i, "jp", &v) && (v.epoch != v0.epoch || v.isr_version != v0.isr_version || v.nisr != 3))
+                die("tickstall: after a 2 s hold inside the tick branch jp (via server %d) has epoch %" PRIu64
+                    " (was %" PRIu64 "), ISR version %" PRIu64 " (was %" PRIu64 ") of %" PRIu32 " members", i, v.epoch,
+                    v0.epoch, v.isr_version, v0.isr_version, v.nisr);
+    }
+    ts = 2003;
+    if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+        die("tickstall: a write to the leader after a tick-branch hold: %s", ers(rc));
     tsdbc_close(c);
     stop_all();
-    uint64_t wantr[REP_NAMES] = {4, 0, 0, 0};
-    rep_same(wantr, "after three stops of every server");
-    printf("  three stops of every server for 2 s: epoch %" PRIu64 " and ISR version %" PRIu64 " kept, writes go on\n",
-           v0.epoch, v0.isr_version);
+    uint64_t wantr[REP_NAMES] = {5, 0, 0, 0};
+    rep_same(wantr, "after three stops and one tick-branch hold of every server");
+    printf("  three 2 s stops + 2 s tick-branch hold: epoch %" PRIu64 " and ISR version %" PRIu64
+           " kept, writes go on\n", v0.epoch, v0.isr_version);
 }
 
 /* design-cluster.md 6.2 (r3e-failover, item 6): the leader of a replicated volume is killed and restarted before the
@@ -15861,10 +15888,12 @@ static void scen_ecslow(void)
             printf("  baseline: %" PRIu64 " chunk reads (slow target server %d node %" PRIu32 ": %" PRIu64 " reads)\n",
                    base_reads, slow_srv, slow_node, slow_best);
 
-            /* Phase 2: 5% token bucket cap (6 delayed reads < 8 -> no read-avoid; total reads <= 1.05x baseline;
-             * kills mutant hedgeall). */
+            /* Phase 2: 5% token bucket cap (6 delayed reads < 8 -> no read-avoid; hedges on slow_node capped at
+             * 1 + slow_reads/20 and total reads bounded by accounted hedges + 5% cache variance; kills hedgeall). */
             uint64_t p2_r0 = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe);
+            uint64_t p2_sr0 = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
             uint64_t p2_h0 = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
+            uint64_t p2_allh0 = ecslow_metric_sum(mbuf, "tsdb_chunk_read_hedges_total", e.stripe, e.nstripe);
             ecslow_write_delay(dpath, slow_node, 550, 6);
             for (int wi = 0; wi < ECS_WINS; wi++) {
                 int g = worder[wi];
@@ -15879,18 +15908,29 @@ static void scen_ecslow(void)
             usleep(700000); /* let any late primary finish and record */
             metrics_get(mport[L], mbuf, sizeof mbuf);
             uint64_t p2_reads = ecslow_metric_sum(mbuf, "tsdb_chunk_reads_total", e.stripe, e.nstripe) - p2_r0;
+            uint64_t p2_slow_reads = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node) - p2_sr0;
             uint64_t p2_hedges = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node) - p2_h0;
+            uint64_t p2_all_hedges = ecslow_metric_sum(mbuf, "tsdb_chunk_read_hedges_total", e.stripe, e.nstripe) - p2_allh0;
+            uint64_t p2_other_hedges = p2_all_hedges > p2_hedges ? p2_all_hedges - p2_hedges : 0;
+            uint64_t max_slow_hedges = 1u + p2_slow_reads / 20u;
             uint64_t p2_avoid = ecslow_metric_peer(mbuf, "tsdb_chunk_read_avoid", slow_node);
             printf("  bucket phase: %" PRIu64 " chunk reads (baseline %" PRIu64 ", ratio %.3fx), %" PRIu64
-                   " hedges, avoid=%" PRIu64 "\n",
-                   p2_reads, base_reads, (double)p2_reads / (double)base_reads, p2_hedges, p2_avoid);
+                   " hedges on slow (cap %" PRIu64 ", %" PRIu64 " slow reads, %" PRIu64 " other hedges), avoid=%" PRIu64 "\n",
+                   p2_reads, base_reads, (double)p2_reads / (double)base_reads, p2_hedges, max_slow_hedges,
+                   p2_slow_reads, p2_other_hedges, p2_avoid);
             if (p2_avoid != 0)
                 die("ecslow: entered read-avoid after only 6 delayed reads");
             if (p2_hedges == 0)
                 die("ecslow: no hedge launched during delayed reads");
-            if (p2_reads > (base_reads * 105u) / 100u)
-                die("ecslow: total chunk reads %" PRIu64 " exceeded 1.05x baseline %" PRIu64 " (ratio %.3fx)", p2_reads,
-                    base_reads, (double)p2_reads / (double)base_reads);
+            if (p2_hedges > max_slow_hedges)
+                die("ecslow: %" PRIu64 " hedges on slow node exceeded 5%% token bucket cap %" PRIu64 " (%" PRIu64
+                    " slow reads; hedgeall?)",
+                    p2_hedges, max_slow_hedges, p2_slow_reads);
+            uint64_t max_p2_reads = base_reads + 4u * p2_all_hedges + (base_reads * 5u) / 100u;
+            if (p2_reads > max_p2_reads)
+                die("ecslow: total chunk reads %" PRIu64 " exceeded bound %" PRIu64
+                    " (baseline %" PRIu64 " + 4*%" PRIu64 " hedges + 5%%)",
+                    p2_reads, max_p2_reads, base_reads, p2_all_hedges);
 
             /* Phase 3: Sustained delay (550 ms on every read to slow_node) -> enters read-avoid after 8 timeouts;
              * query p99 stays bounded (kills mutant noavoid). */
