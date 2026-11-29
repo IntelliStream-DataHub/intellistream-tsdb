@@ -16103,10 +16103,44 @@ static void scen_ecslow(void)
 
             /* Phase 6: Clean SIGTERM while a hedged primary thread is still sleeping in read_delay_hook ->
              * tsdbd must wait in chunkpeer_quiesce() and exit 0 (regression test for shutdown quiesce).
-             * Use a 3000 ms delay so slow sanitizer builds (TSan, where hedge timer + decode + metrics_get can
-             * take ~1.2 s) still leave well over 500 ms remaining when SIGTERM is delivered. */
+             * First ensure slow_node's 5% hedge token bucket is full (>= 20 reads without a hedge while unthrottled;
+             * a primary-winning blip in Phase 5 could have spent tokens with decoded +0). Then use max_cnt=0 with a
+             * 3000 ms delay so whichever query increments hedges_total is guaranteed to leave a 3000 ms detached
+             * primary thread in flight when SIGTERM arrives. */
+            uint64_t ref_r0 = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
+            uint64_t ref_h0 = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
+            for (int pass = 0; pass < 3; pass++) {
+                uint64_t sr = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
+                uint64_t sh = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
+                if (sh == ref_h0 && sr - ref_r0 >= 20)
+                    break;
+                if (sh != ref_h0) {
+                    ref_h0 = sh;
+                    ref_r0 = sr;
+                }
+                for (int wi = 0; wi < ECS_WINS; wi++) {
+                    int g = worder[wi];
+                    int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                    for (int s = 0; s < ECS_SERIES; s++) {
+                        struct ecb_sum a;
+                        if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
+                            a.h != oracle[s][g].h)
+                            die("ecslow: quiesce refill s=%d g=%d: %s", s, g, ers(rc));
+                    }
+                    metrics_get(mport[L], mbuf, sizeof mbuf);
+                    sr = ecslow_metric_peer(mbuf, "tsdb_chunk_reads_total", slow_node);
+                    sh = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
+                    if (sh != ref_h0) {
+                        ref_h0 = sh;
+                        ref_r0 = sr;
+                    } else if (sr - ref_r0 >= 20) {
+                        break;
+                    }
+                }
+            }
+            metrics_get(mport[L], mbuf, sizeof mbuf);
             uint64_t q_h0 = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
-            ecslow_write_delay(dpath, slow_node, 3000, 1);
+            ecslow_write_delay(dpath, slow_node, 3000, 0);
             int q_hedged = 0;
             for (int wi = 0; wi < ECS_WINS && !q_hedged; wi++) {
                 int g = worder[wi];
@@ -24747,8 +24781,10 @@ static void scen_pace(void)
     uint64_t m0_recv = pace_metric_u64(mports[R3a], "\ntsdb_pace_bytes_total{dir=\"recv\",class=\"margin0\"} ");
     if (m0_send < bytes3 || m0_recv < bytes3)
         die("margin-0 pace bytes: send=%" PRIu64 " recv=%" PRIu64 " want >= %" PRIu64, m0_send, m0_recv, bytes3);
+    /* Snapshot startup adds ~2 s before bulk transfer begins, so an unthrottled margin-0 transfer (~2.2-2.5 s)
+     * comfortably beats the pure 2 MiB/s transfer cap (~3.23 s) while a 2 MiB/s throttled one takes ~5.2+ s. */
     double cap_m0 = (double)bytes3 / (double)(2ull << 20);
-    if (secs_m0 >= cap_m0 * 0.75)
+    if (secs_m0 >= cap_m0)
         die("margin-0 snapshot (%" PRIu64 " bytes) took %.2f s (should beat 2 MiB/s cap %.2f s)", bytes3, secs_m0,
             cap_m0);
 
