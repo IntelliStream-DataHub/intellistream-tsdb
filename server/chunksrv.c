@@ -2727,7 +2727,15 @@ static void wait_until_ns(struct chunksrv *cs, struct cs_pend *pd, uint64_t targ
     pthread_cond_timedwait(&pd->cv, &cs->cmu, &t);
 }
 
-static int send_until(struct plink *l, const uint8_t *p, size_t n, uint64_t deadline, uint64_t *gen_out)
+/* Foreground read/sums RPCs fail fast when a peer's link is down instead of spinning for the full 30 s RPC timeout
+ * (which stalls degraded parity fallback, ties up the chunk worker pool, and outlives E31's 30 s read-avoid window).
+ * Allow a short reconnect grace when the link was already up before (gen > 0) and a wider startup grace before the
+ * first connection completes (gen == 0). */
+#define CS_READ_DOWN_MS 200ull
+#define CS_READ_INIT_DOWN_MS 2000ull
+
+static int send_until(struct plink *l, const uint8_t *p, size_t n, uint64_t deadline, uint64_t down_deadline,
+                      uint64_t *gen_out)
 {
     for (;;) {
         uint64_t gen = plink_gen(l);
@@ -2739,7 +2747,8 @@ static int send_until(struct plink *l, const uint8_t *p, size_t n, uint64_t dead
         }
         if (rc != PL_E_DOWN && rc != PL_E_FULL)
             return -1;
-        if (now_ns() >= deadline)
+        uint64_t lim = (rc == PL_E_DOWN && down_deadline < deadline) ? down_deadline : deadline;
+        if (now_ns() >= lim)
             return -1;
         nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
     }
@@ -2758,7 +2767,15 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
     struct plink *link = kind == PL_KIND_CHUNKR ? lr : lc;
     if (!link)
         return TSDB_ERR_UNAVAILABLE;
-    uint64_t deadline = now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000) * 1000000ull;
+    uint64_t now = now_ns();
+    uint64_t deadline = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000) * 1000000ull;
+    uint64_t down_deadline = deadline;
+    if (kind == PL_KIND_CHUNK && (r->op == CS_OP_READ || r->op == CS_OP_SUMS)) {
+        uint64_t cap_ms = plink_gen(link) ? CS_READ_DOWN_MS : CS_READ_INIT_DOWN_MS;
+        uint64_t cap_dl = now + cap_ms * 1000000ull;
+        if (cap_dl < down_deadline)
+            down_deadline = cap_dl;
+    }
     struct cs_req q = *r;
     q.rid = atomic_fetch_add(&cs->rid, 1);
     uint8_t buf[REQ_HDR + 64];
@@ -2769,7 +2786,7 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
     if (!pd)
         return TSDB_ERR_NOMEM;
     uint64_t gen = 0;
-    int ret = send_until(link, buf, n, deadline, &gen) == 0 ? 0 : TSDB_ERR_UNAVAILABLE;
+    int ret = send_until(link, buf, n, deadline, down_deadline, &gen) == 0 ? 0 : TSDB_ERR_UNAVAILABLE;
     pthread_mutex_lock(&cs->cmu);
     if (ret == 0) {
         pd->link = link;

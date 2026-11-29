@@ -2296,6 +2296,76 @@ static void test_fill_mark(void)
     chunksrv_close(cs);
 }
 
+/* Foreground CS_OP_READ and CS_OP_SUMS on a peer whose link dropped must fail fast instead of spinning for the full
+ * RPC timeout (which stalls degraded parity fallback and outlives E31's 30 s read-avoid window). */
+static void test_read_down_fastfail(void)
+{
+    char dir[PATH_MAX], st[PATH_MAX + 16], err[256];
+    fresh("rdfast", dir, sizeof dir);
+    mkstore(dir, 0, 2, true, st, sizeof st);
+    struct chunksrv *b = open1(st);
+    struct chunksrv *a = chunksrv_open(NULL, 0, err, sizeof err);
+    CHECK(a && b);
+    if (!a || !b)
+        return;
+    static const uint8_t secret[32] = {11};
+    struct chunksrv_net_cfg ca = {.self_id = 1, .secret = secret, .secret_len = sizeof secret, .dead_ms = 400,
+                                  .ping_ms = 100};
+    memcpy(ca.uuid, CLUSTER, 16);
+    struct chunksrv_net_cfg cb = ca;
+    cb.self_id = 2;
+    ca.ident[0] = 1, cb.ident[0] = 2;
+    CHECK(chunksrv_listen(a, &ca) == 0 && chunksrv_listen(b, &cb) == 0);
+    int pa = peerlink_listen(chunksrv_peerlink(a), 0), pb = peerlink_listen(chunksrv_peerlink(b), 0);
+    CHECK(pa > 0 && pb > 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pb);
+    CHECK(chunksrv_set_peer(a, 2, addr) == 0);
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pa);
+    CHECK(chunksrv_set_peer(b, 1, addr) == 0);
+
+    struct cs_req er = {.op = CS_OP_EPOCH, .volume = 1, .epoch = 4};
+    int32_t prc = -1;
+    uint8_t *body = NULL;
+    size_t bl = 0;
+    CHECK(chunksrv_call(a, 2, &er, 10000, &prc, &body, &bl) == 0 && prc == 0);
+    free(body);
+    body = NULL;
+
+    struct plink *lc = peerlink_find(chunksrv_peerlink(a), 2, PL_KIND_CHUNK);
+    CHECK(lc && plink_gen(lc) > 0 && plink_up(lc));
+
+    /* Peer goes down: wait for the link to observe disconnect, then verify READ and SUMS fail fast. */
+    chunksrv_close(b);
+    for (int i = 0; i < 300 && lc && plink_up(lc); i++)
+        nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    CHECK(lc && plink_gen(lc) > 0 && !plink_up(lc));
+
+    struct cs_req r = {.op = CS_OP_SUMS, .volume = 1, .epoch = 4, .pos = 0, .off = 0, .len = 1};
+    memset(r.vuuid, 0x22, 16);
+    memset(r.oid, 0x33, 16);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc = chunksrv_call(a, 2, &r, 10000, &prc, &body, &bl);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long sums_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    free(body);
+    body = NULL;
+    CHECK(rc == TSDB_ERR_UNAVAILABLE && sums_ms < 2000);
+
+    r.op = CS_OP_READ;
+    r.len = 4096;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    rc = chunksrv_call(a, 2, &r, 10000, &prc, &body, &bl);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long read_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    free(body);
+    CHECK(rc == TSDB_ERR_UNAVAILABLE && read_ms < 2000);
+    printf("  read-down fastfail: SUMS=%ld ms, READ=%ld ms (timeout 10000 ms)\n", sums_ms, read_ms);
+
+    chunksrv_close(a);
+}
+
 int main(int argc, char **argv)
 {
     const char *mutant = NULL, *base = "/tmp";
@@ -2372,6 +2442,7 @@ int main(int argc, char **argv)
     test_spool_fallback();
     test_slow_disk();
     test_fill_mark();
+    test_read_down_fastfail();
 out:
     if (fails == 0) {
         char cmd[PATH_MAX + 16];
