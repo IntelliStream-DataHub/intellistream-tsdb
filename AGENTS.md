@@ -1697,8 +1697,12 @@ cgroup, so `nice` does not keep your work out of its way.
   with `users_mu` held; a leaf, never held across I/O or an engine call: the tick thread lets go of it around
   `tsdb_set_tenants`) and `blk_mu` (the registry of the counter blocks, a leaf that a counting thread never takes). Logins and requests take only `auth_mu`, never `users_mu`, and no engine
   lock is taken under either; a user's rights index is built before it is shared and read without a lock.
-- **Directory scans** use `fdopendir(dup(dirfd))` followed by `rewinddir`: the
-  dup shares its offset with `dirfd`.
+- **Directory scans** of a cached directory fd that another thread may scan too open their own description:
+  `fdopendir(openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC))` (`dir_open_own` in src/chunkstore.c). A
+  `fdopendir(dup(dirfd))` shares its offset with `dirfd` and every other dup of it (it then needs `rewinddir`), so two
+  such scans at once each miss or repeat entries without an error (the orphan sweep and a heal listing of one store
+  volume did: `test_chunk` `test_list_nested`). The older dup scans of `db->dirfd` and others are not yet audited
+  (docs/tasks/dir-scan-dup.md).
 - **Versions.** The release version is the file `VERSION` (0.11.0); `tools/check-version.sh` compares it with
   `include/tsdb.h`, the binaries and the manifests of the clients and the connector. A release is cut by
   `docs/release.md`; what 0.9.x and 1.0 promise is `docs/compatibility.md`; the notes are `CHANGELOG.md`.

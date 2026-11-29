@@ -1324,6 +1324,75 @@ static void test_readdir_faults(void)
     printf("  a failing readdir is an error (open, volume scan, list), never the end of the directory\n");
 }
 
+/* Two listings of one store volume at once share nothing: each gets every chunk, once. The orphan sweep (src/ecgc.c)
+ * and a heal (src/chunkheal.c, from the tier worker) listed the same store volume in two threads, and through a
+ * dup of the cached volume dirfd they shared one directory offset: tier-bench's sweep of 100000 orphans found 97-98%
+ * of them. Here a second listing runs inside the callback of the first, at its first entry and again halfway, which
+ * is the same interleaving without the timing: with a shared offset the inner one rewinds and drains it, and the
+ * outer one ends after the entries readdir had already buffered. */
+typedef struct nest_ctx {
+    chunk_store *st;
+    uint32_t vol;
+    int outer, inner_runs, inner_bad, want;
+} nest_ctx;
+
+static int count_names(void *ctx, const chunk_listed *c)
+{
+    (void)c;
+    (*(int *)ctx)++;
+    return 0;
+}
+
+static int nest_outer(void *ctx, const chunk_listed *c)
+{
+    (void)c;
+    nest_ctx *n = ctx;
+    n->outer++;
+    if (n->outer == 1 || n->outer == n->want / 2) {
+        int inner = 0;
+        if (chunk_store_list_names(n->st, n->vol, count_names, &inner) != 0 || inner != n->want)
+            n->inner_bad++;
+        n->inner_runs++;
+    }
+    return 0;
+}
+
+static void test_list_nested(void)
+{
+    fx f;
+    fx_make(&f, "fx-nest", 1, 2, 1, 32, 64, 1);
+    chunk_store *st = chunk_be_store(f.be, 0);
+    int base = 0;
+    CHECK(chunk_store_list_names(st, f.vol, count_names, &base) == 0 && base == (int)chunk_npos(&f.g));
+    /* names are all a names-only listing reads: empty files, enough that the directory takes many getdents calls */
+    const int extra = 4000;
+    for (int i = 0; i < extra; i++) {
+        uint8_t oid[16];
+        memset(oid, 0, sizeof oid);
+        oid[0] = 0xa5;
+        memcpy(oid + 8, &i, sizeof i);
+        char hex[33], p[PATH_MAX + 160];
+        chunk_oid_hex(oid, hex);
+        snprintf(p, sizeof p, "%s/s%u/o%s.0.chunk", f.paths[0], f.vol, hex);
+        int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        CHECK(fd >= 0);
+        if (fd >= 0)
+            close(fd);
+    }
+    nest_ctx n = {.st = st, .vol = f.vol, .want = base + extra};
+    CHECK(chunk_store_list_names(st, f.vol, nest_outer, &n) == 0);
+    CHECK(n.inner_runs == 2 && n.inner_bad == 0);
+    CHECK(n.outer == n.want);
+    if (n.outer != n.want)
+        fprintf(stderr, "  outer listing saw %d of %d names\n", n.outer, n.want);
+    /* the verifying listing (it opens each file: these empty ones read as damaged, which is beside the point) */
+    n.outer = n.inner_runs = n.inner_bad = 0;
+    CHECK(chunk_store_list(st, f.vol, false, nest_outer, &n) == 0);
+    CHECK(n.inner_runs == 2 && n.inner_bad == 0 && n.outer == n.want);
+    fx_free(&f);
+    printf("  two listings of one store volume at once each see every chunk once (no shared directory offset)\n");
+}
+
 /* The file reader (rd_load), through chunk_rd_open and the listing: misdirected files, size, footer, the verify flag. */
 static int count_status(void *ctx, const chunk_listed *c)
 {
@@ -3225,6 +3294,7 @@ int main(int argc, char **argv)
     test_store_lock();
     test_unsure_epoch();
     test_readdir_faults();
+    test_list_nested();
     test_file_reader();
     test_format_details();
     test_stale_writers();

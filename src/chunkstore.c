@@ -445,18 +445,26 @@ static struct dirent *next_entry(DIR *d, int *err)
     return e;
 }
 
+/* A DIR of its own on the directory dirfd names: openat(dirfd, ".") is a new open file description, with an offset of
+ * its own. Never fdopendir(dup(dirfd)) here: a dup shares the offset of dirfd, so two scans of one cached directory fd
+ * at once (the orphan sweep and a heal or scrub listing of the same store volume, each in its own thread) would rewind
+ * and advance one offset between them, and each would silently miss or repeat entries. */
+static DIR *dir_open_own(int dirfd)
+{
+    int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
+    if (!d && fd >= 0)
+        close(fd);
+    return d;
+}
+
 /* Does the volume directory hold chunks (names o...)? Removes tmp_* files. 0, or TSDB_ERR_IO when the scan failed: a
  * failing readdir must not make a volume whose EPOCH is missing look new (its fence would restart at 0). */
 static int dir_scan_volume(int dirfd, bool *has_out, bool *tmp_removed)
 {
-    int dup_fd = dup(dirfd);
-    DIR *d = dup_fd >= 0 ? fdopendir(dup_fd) : NULL;
-    if (!d) {
-        if (dup_fd >= 0)
-            close(dup_fd);
+    DIR *d = dir_open_own(dirfd);
+    if (!d)
         return TSDB_ERR_IO;
-    }
-    rewinddir(d); /* the dup shares its offset with dirfd (AGENTS.md "Directory scans") */
     bool has = false;
     struct dirent *e;
     int err;
@@ -642,14 +650,9 @@ static int epoch_store(chunk_store *st, vol_state *v, uint64_t e)
 /* ---------------------------------------------------------------- the store */
 static int scan_volumes(chunk_store *st)
 {
-    int dup_fd = dup(st->dirfd);
-    DIR *d = dup_fd >= 0 ? fdopendir(dup_fd) : NULL;
-    if (!d) {
-        if (dup_fd >= 0)
-            close(dup_fd);
+    DIR *d = dir_open_own(st->dirfd);
+    if (!d)
         return TSDB_ERR_IO;
-    }
-    rewinddir(d);
     int rc = 0, err = 0;
     struct dirent *e;
     while (rc == 0 && (e = next_entry(d, &err)) != NULL) {
@@ -1680,14 +1683,9 @@ static int store_list(chunk_store *st, uint32_t volume, bool verify, bool names_
         return 0;
     if (rc)
         return rc;
-    int dup_fd = dup(vfd);
-    DIR *d = dup_fd >= 0 ? fdopendir(dup_fd) : NULL;
-    if (!d) {
-        if (dup_fd >= 0)
-            close(dup_fd);
+    DIR *d = dir_open_own(vfd); /* several threads list one store volume at once (the sweep, heal, scrub) */
+    if (!d)
         return TSDB_ERR_IO;
-    }
-    rewinddir(d);
     struct dirent *e;
     int derr = 0;
     while (rc == 0 && (e = next_entry(d, &derr)) != NULL) {
