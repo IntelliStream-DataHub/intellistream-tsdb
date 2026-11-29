@@ -16102,9 +16102,11 @@ static void scen_ecslow(void)
                     slow_node, rec_r1 - rec_r0, rec_av1 - rec_av0, rec_dec1 - rec_dec0);
 
             /* Phase 6: Clean SIGTERM while a hedged primary thread is still sleeping in read_delay_hook ->
-             * tsdbd must wait in chunkpeer_quiesce() and exit 0 (regression test for shutdown quiesce). */
+             * tsdbd must wait in chunkpeer_quiesce() and exit 0 (regression test for shutdown quiesce).
+             * Use a 3000 ms delay so slow sanitizer builds (TSan, where hedge timer + decode + metrics_get can
+             * take ~1.2 s) still leave well over 500 ms remaining when SIGTERM is delivered. */
             uint64_t q_h0 = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
-            ecslow_write_delay(dpath, slow_node, 1500, 1);
+            ecslow_write_delay(dpath, slow_node, 3000, 1);
             int q_hedged = 0;
             for (int wi = 0; wi < ECS_WINS && !q_hedged; wi++) {
                 int g = worder[wi];
@@ -22364,13 +22366,16 @@ static void scen_transferkill(void)
     tr_kill(1);
 }
 
-/* transferraftkill: READY went to a Raft leader (server 0) that was stopped (SIGSTOP) during the drain (the target
- * stopped too, so the drain waits) and is then killed: nothing promotes. The next Raft leader's CANCEL (its first duty
- * round) lets the old leader admit again within an election and a round, long before READY's hard cap (10 x 5000 ms).
- * Mutant nocancel (TSDB_CLUSTER_MUTANT) waits for the cap and fails it. */
+/* transferraftkill: READY went to a Raft leader (server 0) that was stopped (SIGSTOP) during the drain (held via
+ * TSDB_REPLD_TEST=drainhold so the target stays live in the ISR and keeps L's lease alive under slow ASan/TSan runs)
+ * and is then killed: nothing promotes. The next Raft leader's CANCEL (its first duty round) lets the old leader admit
+ * again within an election and a round, long before READY's hard cap (10 x 5000 ms). Mutant nocancel + readypinned
+ * waits for the cap and fails it. */
 static void scen_transferraftkill(void)
 {
     scenario("transferraftkill");
+    for (int i = 0; i < 3; i++)
+        penv[i] = "TSDB_REPLD_TEST=drainhold";
     init_transfer_wait_ms = 5000;
     struct tr_run x;
     tr_setup(&x);
@@ -22387,23 +22392,27 @@ static void scen_transferraftkill(void)
         if (!vol_rec(0, "tv", &v) || (L = server_of(v.leader)) != 1)
             die("tv is not led by server 1 after its transfer there");
     }
-    /* T is stopped only once L leads with every member in the ISR: stopped while L was still being promoted (a slow
-     * machine, ASan), T fell out of the ISR, the drain asked the stopped Raft leader to take it back in, and the next
-     * Raft leader's CANCEL came before any READY (the scenario's premise lost, not a fault of the transfer) */
     char lead[64];
     snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
     await_log_count(L, lead, 1, 30000);
-    await_isr(L, "tv", 3, 30000, "every member in the ISR before the target is stopped");
+    await_isr(L, "tv", 3, 30000, "every member in the ISR before the drain starts");
     int T = tr_other(L, 0);
-    pause_server(T, 1);
+    char f[PATH_MAX + 40];
+    snprintf(f, sizeof f, "%s/n%d/drainhold", base, L);
+    FILE *fp = fopen(f, "w");
+    if (!fp || fclose(fp) != 0)
+        die("write %s: %s", f, strerror(errno));
+    int drains = log_count(L, ": drains (written");
+    int readys = log_count(L, ": READY at");
     struct tr_async ta = {x.num, ids[T], 0, ""};
     pthread_t th;
     if (pthread_create(&th, NULL, tr_transfer_thread, &ta) != 0)
         die("pthread_create");
-    await_log_count(L, ": drains (written", 1, 30000);
+    await_log_count(L, ": drains (written", drains + 1, 30000);
     pause_server(0, 1);
-    pause_server(T, 0);
-    await_log_count(L, ": READY at", 1, 30000);
+    if (unlink(f) != 0)
+        die("unlink %s: %s", f, strerror(errno));
+    await_log_count(L, ": READY at", readys + 1, 30000);
     signal_child(pids[0], SIGKILL);
     uint64_t tk = now_ms();
     if (await_exit(0, 5000) < 0)
