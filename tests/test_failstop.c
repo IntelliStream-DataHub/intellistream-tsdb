@@ -110,7 +110,7 @@ static bool inject(int op, int fd, const char *name)
         path_of(fd, path, sizeof path);
     pthread_mutex_lock(&f_lock);
     bool fail = false;
-    if (f_op == op) {
+    if (__atomic_load_n(&f_op, __ATOMIC_RELAXED) == op) {
         if (op == F_FSYNC && strcmp(f_match, "/") == 0)
             fail = f_dir && strcmp(path, f_dir) == 0;
         else
@@ -119,7 +119,7 @@ static bool inject(int op, int fd, const char *name)
             f_skip--;
             fail = false;
         } else if (fail) {
-            f_op = 0;
+            __atomic_store_n(&f_op, 0, __ATOMIC_RELAXED);
             f_fired++;
         }
     }
@@ -289,7 +289,7 @@ int close(int fd)
 static void arm(int op, const char *match, bool partial, bool drop)
 {
     pthread_mutex_lock(&f_lock);
-    f_op = op;
+    __atomic_store_n(&f_op, op, __ATOMIC_RELAXED);
     snprintf(f_match, sizeof f_match, "%s", match);
     f_partial = partial;
     f_drop = drop;
@@ -336,7 +336,7 @@ static int fired(void)
 {
     pthread_mutex_lock(&f_lock);
     int n = f_fired;
-    f_op = 0;
+    __atomic_store_n(&f_op, 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&f_lock);
     return n;
 }

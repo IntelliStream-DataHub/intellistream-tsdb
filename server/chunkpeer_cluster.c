@@ -214,8 +214,9 @@ static void read_delay_hook(uint32_t node)
     }
     pthread_mutex_unlock(&read_delay_mu);
     if (do_sleep) {
-        struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
-        nanosleep(&ts, NULL);
+        struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L}, rem;
+        while (nanosleep(&ts, &rem) == -1 && errno == EINTR)
+            ts = rem;
     }
 }
 #endif

@@ -16387,13 +16387,17 @@ static int ecgc_leader_of(uint32_t num, int via, struct meta_volume *out)
  * 2. Failover after MK_GC commits and before CHUNK_DEL + replica whose TTL is behind lists .ec at MK_GC.
  * 3. SIGSTOP old leader past failover, SIGCONT: puts and deletes refused FENCED (r8f F4), chunks become orphans.
  * 4. force-leader suspends orphan GC until `tsdb cluster volume gc resume`. */
+#ifdef TSDB_EC
+static int ecb_ec_parts_for_pos(int srv, uint32_t num, uint32_t pos, int *total_chunks_out);
+#endif
+
 static void scen_ecgc(void)
 {
     scenario("ecgc");
 #ifndef TSDB_EC
     printf("  skipped: this build has no erasure codec (x86-64 only)\n");
     return;
-#endif
+#else
     static char trig_cold[PATH_MAX + 64], trig_midput[PATH_MAX + 64], trig_crashdel[PATH_MAX + 64],
         trig_pausedel[PATH_MAX + 64];
     snprintf(trig_cold, sizeof trig_cold, "%s/trig_cold", base);
@@ -16507,11 +16511,14 @@ static void scen_ecgc(void)
     /* Wait until day0 is settled on the new leader and any orphan from the killed settle is swept. */
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         int nec = ecb_ec_parts(L, num);
+        int want_ch = 0;
+        (void)ecb_ec_parts_for_pos(L, num, 0, &want_ch);
         int nch = ecb_chunks(num);
-        if (nec > 0 && nch == nec * 6)
+        if (nec > 0 && want_ch > 0 && nch == want_ch)
             break;
         if (now_ms() - t0 > 120000)
-            die("day0 not settled cleanly on new leader %d within 120 s (%d .ec, %d chunks)", L, nec, nch);
+            die("day0 not settled cleanly on new leader %d within 120 s (%d .ec, %d chunks, want %d)", L, nec, nch,
+                want_ch);
     }
     printf("  case 1a (kill after MK_COLD append): new leader %d serves all rows (%d .ec, %d chunks)\n", L,
            ecb_ec_parts(L, num), ecb_chunks(num));
@@ -16535,15 +16542,16 @@ static void scen_ecgc(void)
     L = ecgc_leader_of(num, nonrep, &e);
     start(oldL);
     await_isr(L, "e42", 3, 60000, "all 3 replicas back in ISR");
-    /* Wait for day0+2 to settle AND for the orphan chunk from oldL's killed put to be swept by MK_GC!
-     * Each settled .ec part has 6 chunks. */
+    /* Wait for day0+2 to settle AND for the orphan chunk from oldL's killed put to be swept by MK_GC! */
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         int nec = ecb_ec_parts(L, num);
+        int want_ch = 0;
+        (void)ecb_ec_parts_for_pos(L, num, 0, &want_ch);
         int nch = ecb_chunks(num);
-        if (nec > nec_before_1b && nch == nec * 6)
+        if (nec > nec_before_1b && want_ch > 0 && nch == want_ch)
             break;
         if (now_ms() - t0 > 120000)
-            die("orphan from killed mid-put not swept in 120 s (%d .ec parts, %d chunks)", nec, nch);
+            die("orphan from killed mid-put not swept in 120 s (%d .ec parts, %d chunks, want %d)", nec, nch, want_ch);
     }
     printf("  case 1b (kill mid-put before MK_COLD): new leader %d swept orphan via MK_GC (%d .ec, %d chunks)\n", L,
            ecb_ec_parts(L, num), ecb_chunks(num));
@@ -16637,14 +16645,16 @@ static void scen_ecgc(void)
         if (now_ms() - t0 > 60000)
             die("SIGCONTed old leader %d did not get FENCED on its resumed put (r8f F4)", oldL);
     await_isr(L, "e42", 3, 60000, "all 3 replicas in ISR after SIGCONT");
-    /* New leader settles day0+4 (6 chunks) and sweeps oldL's pos-0 orphan chunk via MK_GC -> total chunks == nec * 6. */
+    /* New leader settles day0+4 and sweeps oldL's pos-0 orphan chunk via MK_GC -> total chunks == live geometry sum. */
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         int nec = ecb_ec_parts(L, num);
+        int want_ch = 0;
+        (void)ecb_ec_parts_for_pos(L, num, 0, &want_ch);
         int nch = ecb_chunks(num);
-        if (nec >= 1 && nch == nec * 6)
+        if (nec >= 1 && want_ch > 0 && nch == want_ch)
             break;
         if (now_ms() - t0 > 120000)
-            die("orphan from SIGSTOPped leader not swept in 120 s (%d .ec, %d chunks)", nec, nch);
+            die("orphan from SIGSTOPped leader not swept in 120 s (%d .ec, %d chunks, want %d)", nec, nch, want_ch);
     }
     printf("  case 3a (SIGSTOP past failover + SIGCONT): old leader %d put refused FENCED (r8f F4), "
            "orphan swept by new leader %d\n",
@@ -16711,12 +16721,15 @@ static void scen_ecgc(void)
     await_isr(L, "e42", 3, 60000, "all 3 replicas in ISR after SIGCONT (del)");
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         int nec = ecb_ec_parts(L, num);
+        int want_ch = 0;
+        (void)ecb_ec_parts_for_pos(L, num, 0, &want_ch);
         int nch = ecb_chunks(num);
-        if (nec == nec_before_3b && nch == nec * 6 && ecb_retired_ec(L, num) == 0 && ecb_retired_ec(oldL, num) == 0)
+        if (nec == nec_before_3b && nch == want_ch && ecb_retired_ec(L, num) == 0 && ecb_retired_ec(oldL, num) == 0)
             break;
         if (now_ms() - t0 > 120000)
-            die("new leader %d did not finish pending GCMK delete after case 3b (%d .ec, %d chunks, L ret %d, oldL ret %d)",
-                L, nec, nch, ecb_retired_ec(L, num), ecb_retired_ec(oldL, num));
+            die("new leader %d did not finish pending GCMK delete after case 3b "
+                "(%d .ec, %d chunks, want %d, L ret %d, oldL ret %d)",
+                L, nec, nch, want_ch, ecb_retired_ec(L, num), ecb_retired_ec(oldL, num));
     }
     printf("  case 3b (SIGSTOP before CHUNK_DEL + SIGCONT): old leader %d delete refused FENCED (r8f F4), "
            "new leader %d drained GCMK\n",
@@ -16800,9 +16813,14 @@ static void scen_ecgc(void)
     await_isr(nonrep, "e42", 3, 90000, "all 3 replicas in ISR after replica reset");
     /* Wait well past orphan_grace_ms (1000 ms) + several poll intervals: orphan chunk MUST stay while suspended! */
     usleep(3500000);
-    int ch_susp = ecb_chunks(num), nec_susp = ecb_ec_parts(Cs, num);
-    if (ch_susp <= nec_susp * 6)
-        die("orphan chunk deleted while gc_suspended=1 (%d .ec, %d chunks; gcsuspendignored!)", nec_susp, ch_susp);
+    int ch_susp = ecb_chunks(num), nec_susp = ecb_ec_parts(Cs, num), want_susp = 0;
+    int parsed_susp = ecb_ec_parts_for_pos(Cs, num, 0, &want_susp);
+    if (parsed_susp != nec_susp || (nec_susp > 0 && want_susp <= 0))
+        die("ecgc: failed to read live .ec headers on %d (parsed %d of %d, want_ch %d)", Cs, parsed_susp, nec_susp,
+            want_susp);
+    if (ch_susp <= want_susp)
+        die("orphan chunk deleted while gc_suspended=1 (%d .ec, %d chunks, want > %d; gcsuspendignored!)", nec_susp,
+            ch_susp, want_susp);
     printf("  case 4a (force-leader gc_suspended=1): orphan chunk kept (%d .ec, %d chunks)\n", nec_susp, ch_susp);
     fflush(stdout);
     /* Resume orphan GC via CLI: orphan chunk MUST now be collected via committed MK_GC! */
@@ -16811,14 +16829,17 @@ static void scen_ecgc(void)
         die("tsdb %s: %s", args, out);
     for (uint64_t t0 = now_ms();; usleep(200000)) {
         int nec = ecb_ec_parts(Cs, num);
+        int want_ch = 0;
+        int parsed = ecb_ec_parts_for_pos(Cs, num, 0, &want_ch);
         int nch = ecb_chunks(num);
-        if (nch == nec * 6)
+        if (parsed == nec && nch == want_ch)
             break;
         if (now_ms() - t0 > 90000)
-            die("orphan chunk not swept after gc resume (%d .ec, %d chunks)", nec, nch);
+            die("orphan chunk not swept after gc resume (%d .ec, %d chunks, want %d)", nec, nch, want_ch);
     }
     printf("  case 4b (gc resume): orphan chunk swept via MK_GC (%d .ec, %d chunks)\n", ecb_ec_parts(Cs, num),
            ecb_chunks(num));
+#endif
 }
 
 /* unsettle (R10 r10-unsettle, §6.4, D14, D27): 4+2 cluster EC volume with settled keys converted back to plain .part
