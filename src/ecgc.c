@@ -43,6 +43,46 @@ _Atomic int64_t ecgc_test_orphan_grace_ms = -1;
 _Atomic int64_t ecgc_test_poll_ms = -1;
 _Atomic int64_t ecgc_test_lifetime_s = -1;
 
+static pthread_mutex_t pinned_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pinned_cv = PTHREAD_COND_INITIALIZER;
+static ecgc_pinned_fn pinned_fn;
+static void *pinned_ctx;
+static unsigned pinned_active;
+
+void ecgc_set_pinned_cb(ecgc_pinned_fn fn, void *ctx)
+{
+    pthread_mutex_lock(&pinned_mu);
+    pinned_fn = fn;
+    pinned_ctx = ctx;
+    if (!fn) {
+        while (pinned_active > 0)
+            pthread_cond_wait(&pinned_cv, &pinned_mu);
+    }
+    pthread_mutex_unlock(&pinned_mu);
+}
+
+bool ecgc_volume_pinned(uint32_t volume)
+{
+    ecgc_env_init();
+    if (ecgc_mutant == GC_MUT_UNDERPIN)
+        return false; /* planted bug (gcunderpin): ignores active backup pin */
+    pthread_mutex_lock(&pinned_mu);
+    ecgc_pinned_fn fn = pinned_fn;
+    void *ctx = pinned_ctx;
+    if (!fn) {
+        pthread_mutex_unlock(&pinned_mu);
+        return false;
+    }
+    pinned_active++;
+    pthread_mutex_unlock(&pinned_mu);
+    bool res = fn(ctx, volume);
+    pthread_mutex_lock(&pinned_mu);
+    if (--pinned_active == 0)
+        pthread_cond_broadcast(&pinned_cv);
+    pthread_mutex_unlock(&pinned_mu);
+    return res;
+}
+
 #define GC_RETIRED "retired_"
 
 int ecgc_mutant_parse(const char *name)
@@ -69,6 +109,7 @@ int ecgc_mutant_parse(const char *name)
         {"releasenomark", GC_MUT_RELEASE_NOMARK},
         {"followdel", GC_MUT_FOLLOWDEL},
         {"gcbeforedigest", GC_MUT_BEFORE_DIGEST},
+        {"gcunderpin", GC_MUT_UNDERPIN},
     };
     if (!name)
         return -1;
@@ -511,6 +552,8 @@ static bool gc_can_delete(tier *t, coldvol *cv)
 
 static bool delete_object_cv(tier *t, coldvol *cv, const gc_item *it)
 {
+    if (ecgc_volume_pinned(it->volume))
+        return false;
     uint64_t epoch = coldvol_epoch(cv);
     if (epoch == 0 || !gc_can_delete(t, cv))
         return false;
@@ -519,6 +562,8 @@ static bool delete_object_cv(tier *t, coldvol *cv, const gc_item *it)
             return false;
     eccache_forget(t, it->volume, it->oid); /* no reader holds it (a part held would hold the object) */
     for (unsigned pos = 0; pos < it->npos; pos++) {
+        if (ecgc_volume_pinned(it->volume))
+            return false;
         int rc = cv->ops->del(cv->ctx, it->oid, pos, epoch, COLD_DEL_GC);
         if (rc && rc != TSDB_ERR_NOTFOUND)
             return false; /* a store that failed in service answers TSDB_ERR_IO for every delete after it */
@@ -561,6 +606,14 @@ size_t ecgc_tier_work(tier *t)
         if (g->qh == g->nq)
             g->qh = g->nq = 0;
         pthread_mutex_unlock(&g->mu);
+        if (ecgc_volume_pinned(it.volume)) {
+            pthread_mutex_lock(&g->mu);
+            int rc = push_locked(g, &it);
+            pthread_mutex_unlock(&g->mu);
+            if (rc)
+                tk_put(it.tk);
+            continue;
+        }
         if (delete_object(t, &it)) {
             if (it.tk)
                 atomic_store(&it.tk->state, TK_DELETED);
@@ -1385,6 +1438,10 @@ static int sweep_cv(tier *t, coldvol *cv, uint32_t volume, const uint8_t vuuid[1
 static int sweep_list(tier *t, uint32_t volume, const uint8_t vuuid[16], uint8_t (*named)[16], size_t nnamed)
 {
     struct ecgc_tier *g = t->gc;
+    if (ecgc_volume_pinned(volume)) {
+        atomic_fetch_add(&g->sweeps_skipped, 1);
+        return 0;
+    }
     atomic_fetch_add(&g->sweeps, 1);
     coldvol *cv = tier_cold_get(t, volume);
     int rc = sweep_cv(t, cv, volume, vuuid, named, nnamed);
@@ -1432,6 +1489,10 @@ static int sweep_cv(tier *t, coldvol *cv, uint32_t volume, const uint8_t vuuid[1
             continue;
         }
         orphans++;
+        if (ecgc_volume_pinned(volume)) {
+            atomic_fetch_add(&g->sweeps_skipped, 1);
+            break;
+        }
         if (enqueue(t, volume, vuuid, s.e[i].oid, s.e[j - 1].pos + 1u, NULL) == 0) /* sorted: the last is the highest */
             q++;
     }
@@ -1462,6 +1523,10 @@ int ecgc_open_sweep(eng *db)
      * that is not yet applied here. Its orphans are the leader's to delete by a committed MK_GC (E14), never this
      * member's by file name. */
     if (db->ppos || db->ec_cluster) {
+        atomic_fetch_add(&t->gc->sweeps_skipped, 1);
+        return 0;
+    }
+    if (ecgc_volume_pinned(db->tier_vol)) {
         atomic_fetch_add(&t->gc->sweeps_skipped, 1);
         return 0;
     }

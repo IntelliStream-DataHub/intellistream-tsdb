@@ -36,7 +36,8 @@ int ecgcmk_open(struct eng *db);
 void ecgcmk_stop(struct eng *db);
 void ecgcmk_close(struct eng *db);
 
-/* One leader GC round for a cluster EC engine (called from ecgc_tier_work). */
+/* One leader GC round for a cluster EC engine (called from ecgc_tier_work). Skips all MK_GC emission and
+ * orphan/release sweeps while ecgc_volume_pinned(db->tier_vol) is true (P3 E42). */
 void ecgcmk_work(struct eng *db);
 /* Queue an explicitly aborted-settle object for MK_GC_ORPHAN (never direct delete). */
 int ecgcmk_queue_orphan(struct eng *db, const uint8_t oid[16]);
