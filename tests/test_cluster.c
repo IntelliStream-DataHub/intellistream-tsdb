@@ -1190,12 +1190,16 @@ static int relay(int target, int mode, const struct view *v, uint32_t cid)
     if (cli < 0 || raw_frame(cli, 5000, &f, &fl) != 0 || f[4] != W_HELLO || fl < 80)
         die("relay: no HELLO from the CLI");
     if (mode == RELAY_CLAIM) {
-        /* [len][type][magic 4][ver 1][id 4][uuid 16][ident 16][nonce 32][peer: u16 + bytes][kind 1] */
+        /* [len][type][magic 4][ver 1][id 4][uuid 16][ident 16][nonce 32][peer: u16 + bytes][kind 1][v12 compat...] */
         const struct meta_member *m = meta_member(&v->m, cid);
         if (!m)
             die("relay: no member %" PRIu32, cid);
+        size_t orig_pl = (size_t)f[78] | ((size_t)f[79] << 8);
+        if (80 + orig_pl >= fl)
+            die("relay: truncated HELLO from the CLI");
+        size_t tail_len = fl - (80 + orig_pl);
         size_t pl = strlen(m->peer);
-        g = malloc(81 + pl);
+        g = malloc(80 + pl + tail_len);
         if (!g)
             die("out of memory");
         memcpy(g, f, 10);
@@ -1207,8 +1211,8 @@ static int relay(int target, int mode, const struct view *v, uint32_t cid)
         g[78] = (uint8_t)pl;
         g[79] = (uint8_t)(pl >> 8);
         memcpy(g + 80, m->peer, pl);
-        g[80 + pl] = f[fl - 1]; /* the link kind (HELLO of protocol 4 ends with it) */
-        gl = 81 + pl;
+        memcpy(g + 80 + pl, f + 80 + orig_pl, tail_len);
+        gl = 80 + pl + tail_len;
         frame_len(g, gl);
         free(f);
         f = g;
