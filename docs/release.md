@@ -70,6 +70,42 @@ make dist-check-sandybridge    # TSDB_CPU=v2, and under qemu -cpu Westmere/Sandy
 Every one must pass. A failure that is a flaky test is fixed or understood before the release, not
 retried until green.
 
+## Cluster gates
+
+Before tagging a release that ships cluster changes, run the release-gate suite against the exact
+release commit (`HEAD` or a commit SHA):
+
+```sh
+tools/check-release-ops.sh                    # §14.4/§15.4 alert rules + §14.5/E54 runbook coverage
+tools/release-gates.sh COMMIT --dry-run       # verify matrix completeness and suite targets
+tools/release-gates.sh COMMIT                 # full suite gates + jepsen_cluster matrix (LANES=2, URING_LANES=1)
+tools/release-gates.sh COMMIT --soak          # 72-hour soak (tests/cluster/soak.sh)
+tools/release-gates.sh COMMIT --status        # passed / failed / remaining summary
+tools/release-gates.sh COMMIT --resume        # rerun only failed/missing runs with seed = prev_seed + 1
+```
+
+By default `tools/release-gates.sh` extracts `COMMIT` with `git archive` into
+`build-release/<full-commit>/` (use `NO_ARCHIVE=1` only when testing uncommitted work), reads the
+matrix from `jepsen_cluster --release-set`, and records one tab-separated manifest line per completed
+attempt (`commit`, `tree`, `run_id`, `seed`, `args`, `machine`, `exit_code`, `wall_s`, `log_path`).
+On a full release run it also runs `tools/check-release-ops.sh`, `make test`, `make upgrade-test`,
+`make runbook-test`, and `make alert-test`, failing if any matrix entry or make target is missing.
+
+- **Concurrency**: `LANES` (default `2`) caps parallel `jepsen_cluster` runs; `URING_LANES` (default
+  `1` per machine) caps concurrent `io_uring` lanes so memlock stays within limits, running extra
+  lanes on `epoll`. `GATE_MACHINE` (default `local`) labels the machine in the manifest.
+- **Subset filters** (for targeted checks, not a release sign-off): `RELEASE_SET`, `RELEASE_GEOMS`,
+  `RELEASE_WORKLOADS`, and `SECONDS`.
+- **Expected machine hours** (docs/design-cluster-data.md §10.3, §10.5, §11): about **98
+  machine-hours** per release commit before any reruns after fixes — roughly **26 hours** for the
+  full cluster fault-injection matrix (300 s per run across `replicas=3`, `4+2`, `8+2`, `8+4`, and
+  `16+4`, plus the upgrade and ops gates) and **72 hours** for `--soak` on one dedicated quiet
+  machine.
+- **Single-commit rule**: every manifest directory is bound to one exact commit SHA and tree hash.
+  Results from an earlier commit are never carried across to a new commit; `--status`, `--resume`,
+  and new runs refuse if the directory belongs to another commit. After any fix commit, start a
+  fresh manifest directory (`--dir`) for the new commit.
+
 ## 5. Release benchmarks
 
 On a quiet machine: nothing else running (no builds, tests, ClickHouse in the background), the CPU

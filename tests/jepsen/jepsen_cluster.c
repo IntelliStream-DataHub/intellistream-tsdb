@@ -242,13 +242,6 @@ static const struct r4nem {
              {"rebuild", N_REBUILD, 1, "r4-setchg and r4-xferinst (replica reset, rebuilt by a snapshot)"},
              {"churn", N_CHURN, 1, "r4-transfer, r4-setchg and r4-move (volume transfer, volume move --log)"}};
 #define NR4NEM ((int)(sizeof r4nem / sizeof r4nem[0]))
-static int r4_bit(const char *name)
-{
-    for (int k = 0; k < NR4NEM; k++)
-        if (!strcmp(name, r4nem[k].name))
-            return r4nem[k].bit;
-    return 0;
-}
 /* r4-replay (the replay start apart from the log start, D17): a classes run keeps the default caps and the switches no
  * longer wait for them (cls_defer_s 0: the replay floor is the members' replay start, past their kept segments, which a
  * flush after the promotion raises within seconds). 0 puts back the cap of repl_retain_s at CLASSES_RETAIN_S. */
@@ -4772,6 +4765,180 @@ static void takeover_event(void)
     takeover_done = 1;
 }
 
+/* ------------------------------------------------------------------ nemesis dispatch & §10.3 release set */
+
+static void nem_diskloss_dispatch(void)
+{
+    if (r13_disks_on)
+        nem_r13_diskloss();
+    else
+        nem_diskloss();
+}
+
+struct nem_entry {
+    const char *name;
+    unsigned bit;
+    int fault_idx;
+    void (*fn)(void);
+    const char *settle_msg;
+};
+
+static const struct nem_entry nem_dispatch[] = {
+    {"kill",       N_KILL,       0,  nem_kill,              "a kill"},
+    {"partition",  N_PARTITION,  1,  nem_partition,         "a partition"},
+    {"pause",      N_PAUSE,      2,  nem_pause,             "a pause"},
+    {"midcommit",  N_MIDCOMMIT,  3,  nem_midcommit,         "a crash point"},
+    {"power",      N_POWER,      4,  nem_power,             "a power loss"},
+    {"fwdstall",   N_FWDSTALL,   5,  nem_fwdstall,          "a forward stall"},
+    {"kill2",      N_KILL2,      6,  nem_kill2,             "two kills"},
+    {"slow",       N_SLOW,       7,  nem_slow,              "a slow disk"},
+    {"longdown",   N_LONGDOWN,   8,  nem_longdown,          "a long outage"},
+    {"rebuild",    N_REBUILD,    9,  nem_rebuild,           "a rebuild"},
+    {"churn",      N_CHURN,      10, nem_churn,             "a transfer or move"},
+    {"partial",    N_PARTIAL,    11, nem_partial,           "a partial partition"},
+    {"diskloss",   N_DISKLOSS,   12, nem_diskloss_dispatch, "a disk loss"},
+    {"rot",        N_ROT,        13, nem_rot,               "a rotted chunk"},
+    {"rdma-qperr", N_RDMA_QPERR, 14, nem_rdma_qperr,        "an RDMA QP error"},
+    {"rotparity",  N_ROTPARITY,  15, nem_rotparity,         "a rotted parity chunk"},
+    {"rotcold",    N_ROTCOLD,    16, nem_rotcold,           "a rotted cold chunk"},
+    {"rotyoung",   N_ROTYOUNG,   17, nem_rotyoung,          "a rotted young part"},
+    {"rotthenm",   N_ROTTHENM,   18, nem_rotthenm,          "rot then m kills"},
+    {"out",        N_OUT,        19, nem_out,               "an out and rebuild"},
+    {"back",       N_BACK,       20, nem_back,              "a return during rebuild"},
+    {"two",        N_TWO,        21, nem_two,               "two kills (guard)"},
+    {"mfail",      N_MFAIL,      22, nem_mfail,             "m stripe kills"},
+    {"m1",         N_M1,         23, nem_m1,                "m+1 stripe kills"},
+    {"slowloss",   N_SLOWLOSS,   24, nem_slowloss,          "slow then leader loss"},
+    {"hold",       N_HOLD,       25, nem_hold,              "a node hold"},
+    {"stripeset",  N_STRIPESET,  26, nem_stripeset,         "a stripe pos move"},
+    {"full",       N_FULL,       27, nem_full,              "full backpressure"},
+    {"hddeio",     N_HDDEIO,     28, nem_hddeio,            "an HDD EIO"},
+    {"nvmestuck",  N_NVMESTUCK,  29, nem_nvmestuck,         "a stuck NVMe"},
+    {"diskback",   N_DISKBACK,   30, nem_diskback,          "a returning disk"},
+    {"nvmefill",   N_NVMEFILL,   31, nem_nvmefill,          "an NVMe fill"},
+};
+#define NNEM_DISPATCH ((int)(sizeof nem_dispatch / sizeof nem_dispatch[0]))
+
+/* Planted mutant `dropnemesis`: drops one implemented entry (`mfail`) from the live dispatch table so both
+ * `--release-set --check` and `--release-set --check-built` fail naming it. */
+static int dropnemesis_active(void)
+{
+    const char *env_m = getenv("TSDB_JEPSEN_MUTANT");
+    return !strcmp(mutant, "dropnemesis") || (env_m && !strcmp(env_m, "dropnemesis"));
+}
+
+static const struct nem_entry *nem_dispatch_find(const char *name)
+{
+    if (dropnemesis_active() && !strcmp(name, "mfail"))
+        return NULL;
+    for (int i = 0; i < NNEM_DISPATCH; i++)
+        if (!strcmp(nem_dispatch[i].name, name))
+            return &nem_dispatch[i];
+    return NULL;
+}
+
+static const struct nem_entry *nem_dispatch_by_bit(unsigned bit)
+{
+    for (int i = 0; i < NNEM_DISPATCH; i++)
+        if (nem_dispatch[i].bit == bit) {
+            if (dropnemesis_active() && !strcmp(nem_dispatch[i].name, "mfail"))
+                return NULL;
+            return &nem_dispatch[i];
+        }
+    return NULL;
+}
+
+/* Full §10.3 release nemesis set across replicas=3, 4+2, 8+2, 8+4, 16+4 (docs/design-cluster-data.md §10.3). */
+struct release_nem {
+    const char *name;
+    const char *geometries;
+    const char *workloads;
+    int seconds;
+    const char *step;
+    int built;
+    int is_convert;
+};
+
+static const struct release_nem release_set[] = {
+    {"kill",       "replicas=3",       "meta,kv-local,kv,kv-via,classes,users", 300, "R3",     1, 0},
+    {"kill",       "4+2,8+2",          "meta,kv,kv-via,classes,users",          300, "R3/R8",  1, 0},
+    {"kill",       "8+4,16+4",         "meta,kv,kv-via,classes",                300, "R3/R8",  1, 0},
+    {"partition",  "replicas=3",       "meta,kv-local,kv,kv-via,classes,users", 300, "R3",     1, 0},
+    {"partition",  "4+2,8+2",          "meta,kv,kv-via,classes,users",          300, "R3/R8",  1, 0},
+    {"partition",  "8+4,16+4",         "meta,kv,kv-via,classes",                300, "R3/R8",  1, 0},
+    {"partial",    "4+2,8+2,8+4,16+4", "meta,kv,kv-via,classes",                300, "R8",     1, 0},
+    {"pause",      "replicas=3",       "meta,kv-local,kv,kv-via,classes,users", 300, "R3",     1, 0},
+    {"pause",      "4+2,8+2",          "meta,kv,kv-via,classes,users",          300, "R3/R8",  1, 0},
+    {"pause",      "8+4,16+4",         "meta,kv,kv-via,classes",                300, "R3/R8",  1, 0},
+    {"midcommit",  "replicas=3",       "meta,kv-local,kv,kv-via,classes",       300, "R3",     1, 0},
+    {"midcommit",  "4+2,8+2,8+4,16+4", "meta,kv,kv-via,classes",                300, "R3/R8",  1, 0},
+    {"power",      "replicas=3",       "meta,kv-local,kv,kv-via,classes,users", 300, "R3",     1, 0},
+    {"power",      "4+2,8+2",          "meta,kv,kv-via,classes,users",          300, "R3/R8",  1, 0},
+    {"power",      "8+4,16+4",         "meta,kv,kv-via,classes",                300, "R3/R8",  1, 0},
+    {"fwdstall",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv-via",                           300, "S2",     1, 0},
+    {"kill2",      "replicas=3,4+2,8+2,8+4,16+4", "meta,kv,classes",                       300, "R4",     1, 0},
+    {"slow",       "replicas=3,4+2,8+2,8+4,16+4", "meta,kv,classes",                       300, "R4",     1, 0},
+    {"longdown",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv,classes",                       300, "R4",     1, 0},
+    {"rebuild",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv,classes",                       300, "R4",     1, 0},
+    {"churn",      "replicas=3,4+2,8+2,8+4,16+4", "meta,kv,classes",                       300, "R4",     1, 0},
+    {"diskloss",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv,classes",                       300, "R8/R13", 1, 0},
+    {"rot",        "4+2,8+2,8+4,16+4",            "meta,kv,classes",                       300, "R8",     1, 0},
+    {"rotparity",  "4+2,8+2,8+4,16+4",            "meta,kv",                               300, "R12",    1, 0},
+    {"rotcold",    "4+2,8+2,8+4,16+4",            "meta,kv",                               300, "R12",    1, 0},
+    {"rotyoung",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R12",    1, 0},
+    {"rotthenm",   "4+2,8+2,8+4,16+4",            "meta,kv",                               300, "R12",    1, 0},
+    {"out",        "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R9",     1, 0},
+    {"back",       "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R9",     1, 0},
+    {"two",        "replicas=3,4+2",              "meta,kv",                               300, "R9",     1, 0},
+    {"mfail",      "4+2,8+2,8+4,16+4",            "meta,kv",                               300, "R9",     1, 0},
+    {"m1",         "4+2,8+2,8+4,16+4",            "meta,kv",                               300, "R9",     1, 0},
+    {"slowloss",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R9",     1, 0},
+    {"hold",       "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R9",     1, 0},
+    {"stripeset",  "4+2,8+2,8+4,16+4",            "meta,kv",                               300, "R9",     1, 0},
+    {"full",       "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R9",     1, 0},
+    {"hddeio",     "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R13",    1, 0},
+    {"nvmestuck",  "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R13",    1, 0},
+    {"diskback",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R13",    1, 0},
+    {"nvmefill",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R13",    1, 0},
+    {"convert",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R10",    1, 1},
+    {"clockjump",  "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P6",     0, 0},
+    {"upgrade",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P2",     0, 0},
+    {"backup",     "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P3",     0, 0},
+};
+#define NRELEASE_SET ((int)(sizeof release_set / sizeof release_set[0]))
+
+static int release_entry_has_impl(const struct release_nem *e)
+{
+    if (!e->built)
+        return 0;
+    if (e->is_convert)
+        return 1; /* live --convert driver in cluster_r10.h */
+    return nem_dispatch_find(e->name) != NULL;
+}
+
+static int run_release_set(int check_all, int check_built)
+{
+    int missing = 0, bad_built = 0;
+    for (int i = 0; i < NRELEASE_SET; i++) {
+        const struct release_nem *e = &release_set[i];
+        int live = release_entry_has_impl(e);
+        const char *status = !e->built ? "missing" : live ? "built" : "dropped";
+        printf("%s\t%s\t%s\t%d\t%s\t%s\n", e->name, e->geometries, e->workloads, e->seconds, e->step, status);
+        if (check_built && e->built && !live) {
+            fprintf(stderr, "jepsen-cluster: FAIL: release-set: built entry %s (step %s) is missing from dispatch table\n",
+                    e->name, e->step);
+            bad_built++;
+        }
+        if (check_all && (!e->built || !live)) {
+            fprintf(stderr, "jepsen-cluster: release-set: missing %s (step %s%s)\n", e->name, e->step,
+                    e->built && !live ? ", dropped from dispatch table" : "");
+            missing++;
+        }
+    }
+    fflush(stdout);
+    return (missing || bad_built) ? 1 : 0;
+}
+
 /* ------------------------------------------------------------------ the run */
 
 static int cluster_form(void)
@@ -5045,7 +5212,8 @@ static void usage(void)
                     "         [--workload meta,kv-local|kv|kv-via|classes|users] [--auth] [--retain-s S]\n"
                     "         [--peer-rdma auto|on|off] [--peer-rdma-pool-mb N] [--peer-rdma-device DEV[:PORT]]\n"
                     "         [--crashfs build/libcrashfs.so] [--outagefs build/liboutagefs.so] [--mutant NAME]\n"
-                    "         | --selftest-replicas | --selftest-checker | --built-nemeses\n");
+                    "         | --selftest-replicas | --selftest-checker | --built-nemeses\n"
+                    "         | --release-set [--check] [--check-built]\n");
     exit(2);
 }
 
@@ -5116,7 +5284,8 @@ int main(int argc, char **argv)
 {
     int64_t wall_t0 = now_ms();
     signal(SIGPIPE, SIG_IGN);
-    int self_replicas = 0, self_checker = 0, nodes_set = 0;
+    int self_replicas = 0, self_checker = 0, nodes_set = 0, workload_set = 0;
+    int opt_release_set = 0, opt_release_check = 0, opt_release_check_built = 0;
     for (int a = 1; a < argc; a++) {
         const char *k = argv[a];
         if (!strcmp(k, "--selftest-replicas"))
@@ -5125,6 +5294,12 @@ int main(int argc, char **argv)
             self_checker = 1;
         else if (!strcmp(k, "--auth"))
             want_auth = 1;
+        else if (!strcmp(k, "--release-set"))
+            opt_release_set = 1;
+        else if (!strcmp(k, "--check"))
+            opt_release_check = 1;
+        else if (!strcmp(k, "--check-built"))
+            opt_release_check_built = 1;
         else if (!strcmp(k, "--built-nemeses")) { /* R4's nemeses that can run now (the Makefile's loops take them from here) */
             for (int j = 0; j < NR4NEM; j++)
                 if (r4nem[j].built || getenv("JEPSEN_R4_TRY"))
@@ -5170,15 +5345,15 @@ int main(int argc, char **argv)
             const char *g = argv[++a];
             snprintf(opt_geometry, sizeof opt_geometry, "%s", g);
             if (!strcmp(g, "4+2")) {
-                want_ec_k = 4; want_ec_m = 2; nn = 7;
+                want_ec_k = 4; want_ec_m = 2; if (!nodes_set) nn = 7;
             } else if (!strcmp(g, "8+2")) {
-                want_ec_k = 8; want_ec_m = 2; nn = 11;
+                want_ec_k = 8; want_ec_m = 2; if (!nodes_set) nn = 11;
             } else if (!strcmp(g, "8+4")) {
-                want_ec_k = 8; want_ec_m = 4; nn = 13;
+                want_ec_k = 8; want_ec_m = 4; if (!nodes_set) nn = 13;
             } else if (!strcmp(g, "16+4")) {
-                want_ec_k = 16; want_ec_m = 4; nn = 21;
+                want_ec_k = 16; want_ec_m = 4; if (!nodes_set) nn = 21;
             } else if (!strcmp(g, "r3")) {
-                want_ec_k = 0; want_ec_m = 0; nn = 5;
+                want_ec_k = 0; want_ec_m = 0; if (!nodes_set) nn = 5;
             } else {
                 fprintf(stderr, "jepsen-cluster: --geometry %s: expected 4+2, 8+2, 8+4, 16+4 or r3\n", g);
                 return 2;
@@ -5261,78 +5436,30 @@ int main(int argc, char **argv)
             snprintf(list, sizeof list, "%s", argv[++a]);
             if (nem)
                 nemeses = 0;
-            else
+            else {
                 want_meta = want_kv = 0;
+                workload_set = 1;
+            }
             for (char *t = strtok(list, ","); t; t = strtok(NULL, ",")) {
-                if (nem && !strcmp(t, "kill"))
-                    nemeses |= N_KILL;
-                else if (nem && !strcmp(t, "partition"))
-                    nemeses |= N_PARTITION;
-                else if (nem && !strcmp(t, "pause"))
-                    nemeses |= N_PAUSE;
-                else if (nem && !strcmp(t, "midcommit"))
-                    nemeses |= N_MIDCOMMIT;
-                else if (nem && !strcmp(t, "power"))
-                    nemeses |= N_POWER;
-                else if (nem && !strcmp(t, "fwdstall"))
-                    nemeses |= N_FWDSTALL;
-                else if (nem && r4_bit(t))
-                    nemeses |= (unsigned)r4_bit(t);
-                else if (nem && !strcmp(t, "partial"))
-                    nemeses |= N_PARTIAL;
-                else if (nem && !strcmp(t, "diskloss"))
-                    nemeses |= N_DISKLOSS;
-                else if (nem && !strcmp(t, "rot"))
-                    nemeses |= N_ROT;
-                else if (nem && !strcmp(t, "rotparity"))
-                    nemeses |= N_ROTPARITY;
-                else if (nem && !strcmp(t, "rotcold"))
-                    nemeses |= N_ROTCOLD;
-                else if (nem && !strcmp(t, "rotyoung"))
-                    nemeses |= N_ROTYOUNG;
-                else if (nem && !strcmp(t, "rotthenm"))
-                    nemeses |= N_ROTTHENM;
-                else if (nem && !strcmp(t, "rdma-qperr"))
-                    nemeses |= N_RDMA_QPERR;
-                else if (nem && !strcmp(t, "out"))
-                    nemeses |= N_OUT;
-                else if (nem && !strcmp(t, "back"))
-                    nemeses |= N_BACK;
-                else if (nem && !strcmp(t, "two"))
-                    nemeses |= N_TWO;
-                else if (nem && !strcmp(t, "mfail"))
-                    nemeses |= N_MFAIL;
-                else if (nem && !strcmp(t, "m1"))
-                    nemeses |= N_M1;
-                else if (nem && !strcmp(t, "slowloss"))
-                    nemeses |= N_SLOWLOSS;
-                else if (nem && !strcmp(t, "hold"))
-                    nemeses |= N_HOLD;
-                else if (nem && !strcmp(t, "stripeset"))
-                    nemeses |= N_STRIPESET;
-                else if (nem && !strcmp(t, "full"))
-                    nemeses |= N_FULL;
-                else if (nem && !strcmp(t, "hddeio"))
-                    nemeses |= N_HDDEIO;
-                else if (nem && !strcmp(t, "nvmestuck"))
-                    nemeses |= N_NVMESTUCK;
-                else if (nem && !strcmp(t, "diskback"))
-                    nemeses |= N_DISKBACK;
-                else if (nem && !strcmp(t, "nvmefill"))
-                    nemeses |= N_NVMEFILL;
-                else if (nem && !strcmp(t, "none"))
-                    nemeses |= 0;
-                else if (!nem && !strcmp(t, "meta"))
+                if (nem) {
+                    const struct nem_entry *ne = nem_dispatch_find(t);
+                    if (ne)
+                        nemeses |= ne->bit;
+                    else if (!strcmp(t, "none"))
+                        nemeses |= 0;
+                    else
+                        usage();
+                } else if (!strcmp(t, "meta"))
                     want_meta = 1;
-                else if (!nem && !strcmp(t, "kv-local"))
+                else if (!strcmp(t, "kv-local"))
                     want_kv = 1;
-                else if (!nem && !strcmp(t, "kv"))
+                else if (!strcmp(t, "kv"))
                     want_rep = 1;
-                else if (!nem && !strcmp(t, "kv-via"))
+                else if (!strcmp(t, "kv-via"))
                     want_rep = want_via = 1;
-                else if (!nem && !strcmp(t, "classes"))
+                else if (!strcmp(t, "classes"))
                     want_rep = want_classes = 1;
-                else if (!nem && !strcmp(t, "users"))
+                else if (!strcmp(t, "users"))
                     want_users = want_auth = 1;
                 else
                     usage();
@@ -5340,6 +5467,12 @@ int main(int argc, char **argv)
         } else
             usage();
     }
+    if ((opt_release_check || opt_release_check_built) && !opt_release_set) {
+        fprintf(stderr, "jepsen-cluster: --check and --check-built require --release-set\n");
+        return 2;
+    }
+    if (opt_release_set)
+        return run_release_set(opt_release_check, opt_release_check_built);
     if (r10_convert_on) {
         if (want_ec_k || opt_geometry[0]) {
             fprintf(stderr, "jepsen-cluster: --convert cannot be combined with --ec or --geometry\n");
@@ -5371,6 +5504,8 @@ int main(int argc, char **argv)
             }
         }
     }
+    if (want_ec_k && !nodes_set && !opt_geometry[0] && !r10_convert_on)
+        nn = want_ec_k + want_ec_m + 1;
     if (nn < 3 || nn > MAXN || seconds < 1)
         usage();
     if ((nemeses & N_POWER) && !crashfs_so) {
@@ -5390,6 +5525,10 @@ int main(int argc, char **argv)
         return 2;
     }
     if (want_ec_k) {
+        if (!workload_set) {
+            want_kv = 0;
+            want_rep = 1;
+        }
         rep_n = want_ec_m + 1;
         ec_detect();
         if (!strcmp(mutant, "ec-diverged")) /* the plant of the server: a replica turns DIVERGED (cluster_ec.h ec_plant) */
@@ -5656,71 +5795,19 @@ int main(int argc, char **argv)
             hold_ms(rnd_range(300, 1200));
             continue;
         }
-        switch (kind) {
-        case N_KILL: faults[0]++; nem_kill(); break;
-        case N_PARTITION: faults[1]++; nem_partition(); break;
-        case N_PAUSE: faults[2]++; nem_pause(); break;
-        case N_MIDCOMMIT: faults[3]++; nem_midcommit(); break;
-        case N_POWER: faults[4]++; nem_power(); break;
-        case N_FWDSTALL: faults[5]++; nem_fwdstall(); break;
-        case N_KILL2: faults[6]++; nem_kill2(); break;
-        case N_SLOW: faults[7]++; nem_slow(); break;
-        case N_LONGDOWN: faults[8]++; nem_longdown(); break;
-        case N_REBUILD: faults[9]++; nem_rebuild(); break;
-        case N_CHURN: faults[10]++; nem_churn(); break;
-        case N_PARTIAL: faults[11]++; nem_partial(); break;
-        case N_DISKLOSS: faults[12]++; if (r13_disks_on) nem_r13_diskloss(); else nem_diskloss(); break;
-        case N_ROT: faults[13]++; nem_rot(); break;
-        case N_RDMA_QPERR: faults[14]++; nem_rdma_qperr(); break;
-        case N_ROTPARITY: faults[15]++; nem_rotparity(); break;
-        case N_ROTCOLD: faults[16]++; nem_rotcold(); break;
-        case N_ROTYOUNG: faults[17]++; nem_rotyoung(); break;
-        case N_ROTTHENM: faults[18]++; nem_rotthenm(); break;
-        case N_OUT: faults[19]++; nem_out(); break;
-        case N_BACK: faults[20]++; nem_back(); break;
-        case N_TWO: faults[21]++; nem_two(); break;
-        case N_MFAIL: faults[22]++; nem_mfail(); break;
-        case N_M1: faults[23]++; nem_m1(); break;
-        case N_SLOWLOSS: faults[24]++; nem_slowloss(); break;
-        case N_HOLD: faults[25]++; nem_hold(); break;
-        case N_STRIPESET: faults[26]++; nem_stripeset(); break;
-        case N_FULL: faults[27]++; nem_full(); break;
-        case N_HDDEIO: faults[28]++; nem_hddeio(); break;
-        case N_NVMESTUCK: faults[29]++; nem_nvmestuck(); break;
-        case N_DISKBACK: faults[30]++; nem_diskback(); break;
-        case N_NVMEFILL: faults[31]++; nem_nvmefill(); break;
-        }
+        const struct nem_entry *ne = nem_dispatch_by_bit(kind);
+        if (!ne)
+            die(2, "no dispatch entry for nemesis bit 0x%x", kind);
+        faults[ne->fault_idx]++;
+        ne->fn();
         if (rdma_tracking()) {
             struct rdma_mstat rms;
             rdma_sample_all(&rms);
         }
         if (!effect_seen)
             die(1, "the %s nemesis (round %u) had no effect: nothing was killed, stopped, cut, delayed or crashed",
-                kind == N_KILL ? "kill" : kind == N_PARTITION ? "partition" : kind == N_PAUSE ? "pause" :
-                kind == N_MIDCOMMIT ? "midcommit" : kind == N_FWDSTALL ? "fwdstall" : kind == N_KILL2 ? "kill2" :
-                kind == N_SLOW ? "slow" : kind == N_LONGDOWN ? "longdown" : kind == N_REBUILD ? "rebuild" :
-                kind == N_CHURN ? "churn" : kind == N_PARTIAL ? "partial" : kind == N_DISKLOSS ? "diskloss" :
-                kind == N_ROT ? "rot" : kind == N_RDMA_QPERR ? "rdma-qperr" : kind == N_ROTPARITY ? "rotparity" :
-                kind == N_ROTCOLD ? "rotcold" : kind == N_ROTYOUNG ? "rotyoung" : kind == N_ROTTHENM ? "rotthenm" :
-                kind == N_OUT ? "out" : kind == N_BACK ? "back" : kind == N_TWO ? "two" : kind == N_MFAIL ? "mfail" :
-                kind == N_M1 ? "m1" : kind == N_SLOWLOSS ? "slowloss" : kind == N_HOLD ? "hold" :
-                kind == N_STRIPESET ? "stripeset" : kind == N_FULL ? "full" :
-                kind == N_HDDEIO ? "hddeio" : kind == N_NVMESTUCK ? "nvmestuck" : kind == N_DISKBACK ? "diskback" :
-                kind == N_NVMEFILL ? "nvmefill" : "power", rounds);
-        settle(kind == N_KILL ? "a kill" : kind == N_PARTITION ? "a partition" : kind == N_PAUSE ? "a pause" :
-               kind == N_MIDCOMMIT ? "a crash point" : kind == N_FWDSTALL ? "a forward stall" : kind == N_KILL2 ? "two kills" :
-               kind == N_SLOW ? "a slow disk" : kind == N_LONGDOWN ? "a long outage" : kind == N_REBUILD ? "a rebuild" :
-               kind == N_CHURN ? "a transfer or move" : kind == N_PARTIAL ? "a partial partition" :
-               kind == N_DISKLOSS ? "a disk loss" : kind == N_ROT ? "a rotted chunk" :
-               kind == N_RDMA_QPERR ? "an RDMA QP error" : kind == N_ROTPARITY ? "a rotted parity chunk" :
-               kind == N_ROTCOLD ? "a rotted cold chunk" : kind == N_ROTYOUNG ? "a rotted young part" :
-               kind == N_ROTTHENM ? "rot then m kills" : kind == N_OUT ? "an out and rebuild" :
-               kind == N_BACK ? "a return during rebuild" : kind == N_TWO ? "two kills (guard)" :
-               kind == N_MFAIL ? "m stripe kills" : kind == N_M1 ? "m+1 stripe kills" :
-               kind == N_SLOWLOSS ? "slow then leader loss" : kind == N_HOLD ? "a node hold" :
-               kind == N_STRIPESET ? "a stripe pos move" : kind == N_FULL ? "full backpressure" :
-               kind == N_HDDEIO ? "an HDD EIO" : kind == N_NVMESTUCK ? "a stuck NVMe" :
-               kind == N_DISKBACK ? "a returning disk" : kind == N_NVMEFILL ? "an NVMe fill" : "a power loss");
+                ne->name, rounds);
+        settle(ne->settle_msg);
         hold_ms(rnd_range(300, 1200));
     }
     if (term_cp >= 0 && !term_done) {

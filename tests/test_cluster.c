@@ -16430,6 +16430,282 @@ static void scen_ec16(void)
     tsdbc_close(c);
 }
 
+/* ec8 (v0.11.0 P6, design-cluster-data.md §10.3): both 8+2 (11 nodes) and 8+4 (13 nodes) on one host
+ * (--port 0 --peer-port 0 --port-file, --exit-with-parent, --io epoll on nodes >= 2 per D15), settle data into
+ * .ec parts, kill m stripe members -> every settled series reads whole equal to twin, transfer leadership to a cold
+ * replica T, kill m+1 stripe members -> UNAVAILABLE (never wrong data / CORRUPT), restart all m+1 -> whole again. */
+#define EC8_SERIES 24
+#ifdef TSDB_EC
+static void ec8_run(int ec_k, int ec_m, int nnodes, const char *subtag)
+{
+    stop_all();
+    memset(ids, 0, sizeof ids);
+    for (int i = 0; i < N; i++) {
+        pports[i] = 0;
+        stopped[i] = 0;
+        cports[i] = 0;
+    }
+    memset(envs, 0, sizeof envs);
+    memset(xargs, 0, sizeof xargs);
+    memset(penv, 0, sizeof penv);
+    epoll_after_two = 1;
+    snprintf(base, sizeof base, "%s/ec8/%s", root, subtag);
+    if (mkdir(base, 0755) != 0)
+        die("mkdir %s: %s", base, strerror(errno));
+
+    check_host_limits(nnodes);
+    for (int i = 0; i < nnodes; i++)
+        xargs[i] = "--peer-port 0";
+    start_range(nnodes);
+    init_cluster(0, 600);
+    for (int i = 1; i < nnodes; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters of ec8 cluster");
+    struct view v;
+    view(0, &v);
+    view_free(&v);
+
+    static char xa[N][PATH_MAX + 256];
+    for (int i = 0; i < nnodes; i++) {
+        char sd[PATH_MAX + 96];
+        snprintf(sd, sizeof sd, "%s/ecs%d", base, i);
+        disk_make(sd, "hdd");
+        snprintf(xa[i], sizeof xa[i], "--peer-port 0 --disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 "
+                 "--merge-idle-s 1 --flush-interval-ms 200 --ec-cache-mb 16", sd);
+    }
+    for (int i = 0; i < 5; i++)
+        restart_xargs(i, xa[i]);
+    int watchers[N], nw = 0;
+    for (int i = 5; i < nnodes; i++) {
+        watchers[nw++] = i;
+        signal_child(pids[i], SIGTERM);
+    }
+    for (int k = 0; k < nw; k++) {
+        int i = watchers[k], status;
+        if (waitpid(pids[i], &status, 0) != pids[i])
+            die("waitpid %d: %s", (int)pids[i], strerror(errno));
+        if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0))
+            die("server %d did not stop cleanly on SIGTERM (status 0x%x)", i, status);
+        pids[i] = 0;
+        xargs[i] = xa[i];
+    }
+    start_many(watchers, nw);
+    unsigned want_up = (unsigned)nnodes;
+    await_view_ms(0, p_n_placeable, &want_up, "all ec8 members UP with volumes open", 60000);
+
+    char vname[16], tname[16];
+    snprintf(vname, sizeof vname, "e%d%d", ec_k, ec_m);
+    snprintf(tname, sizeof tname, "t%d%d", ec_k, ec_m);
+    uint32_t num = 0, tnum = 0;
+    char text[256];
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, vname, 0, (uint8_t)ec_k, (uint8_t)ec_m, &num, text, sizeof text)) != 0;
+         usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 60000)
+            die("ec=%d+%d with %d stores: %s (%s)", ec_k, ec_m, nnodes, cluster_strerror(rc), text);
+    for (uint64_t t0 = now_ms(); (rc = vol_add(0, tname, 3, &tnum)) != 0; usleep(100000))
+        if (rc != CLUSTER_ERR_NOTLEADER || now_ms() - t0 > 30000)
+            die("twin %s: %s", tname, cluster_strerror(rc));
+
+    struct meta_volume e;
+    for (uint64_t t0 = now_ms(); !vol_rec(0, vname, &e) || !e.leader; usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("no record of %s with a leader within 30 s", vname);
+    if (e.redundancy != META_RED_EC || e.ec_k != (uint8_t)ec_k || e.ec_m != (uint8_t)ec_m ||
+        e.nstripe != (uint32_t)(ec_k + ec_m) || e.nrep != (uint32_t)(ec_m + 1))
+        die("%s: redundancy %u ec=%u+%u nstripe %" PRIu32 " nrep %" PRIu32, vname, e.redundancy, e.ec_k, e.ec_m,
+            e.nstripe, e.nrep);
+    int L = server_of(e.leader);
+    if (L < 0)
+        die("%s's leader %" PRIu32 " is unknown", vname, e.leader);
+    struct meta_volume tv;
+    for (uint64_t t0 = now_ms(); !vol_rec(0, tname, &tv) || !tv.leader; usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("no record of twin %s with a leader within 30 s", tname);
+    int Lt = server_of(tv.leader);
+    if (Lt < 0)
+        die("twin %s's leader %" PRIu32 " is unknown", tname, tv.leader);
+    await_isr(L, vname, (uint32_t)(ec_m + 1), 60000, "ec8 log replicas in sync");
+    printf("  [%s] %s (vol %" PRIu32 ", %d+%d, %d log reps, %d stripe) led by %d, twin %s by %d\n",
+           subtag, vname, num, ec_k, ec_m, ec_m + 1, ec_k + ec_m, L, tname, Lt);
+
+    tsdbc *c = client(L), *ct = client(Lt);
+    tsdb_sid ide[EC8_SERIES], idt[EC8_SERIES];
+    const int64_t day0 = 1704067200000LL;
+    for (int s = 0; s < EC8_SERIES; s++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "ec8.%s.s%d", subtag, s);
+        ide[s] = ecb_series(c, nm, vname);
+        idt[s] = ecb_series(ct, nm, tname);
+    }
+    for (int b = 0; b < 2; b++) {
+        for (int s = 0; s < EC8_SERIES; s++) {
+            static int64_t ts[ECB_ROWS];
+            static float val[ECB_ROWS];
+            ecb_rows_of(s, b, day0, ts, val);
+            for (uint64_t t0 = now_ms(); (rc = tsdbc_insert_series(c, ide[s], ts, val, ECB_ROWS)) != 0; usleep(50000))
+                if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+                    die("insert into %s: %s", vname, ers(rc));
+            int trc;
+            for (uint64_t t0 = now_ms(); (trc = tsdbc_insert_series(ct, idt[s], ts, val, ECB_ROWS)) != 0; usleep(50000))
+                if ((trc != TSDB_ERR_UNAVAILABLE && trc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+                    die("insert into %s: %s", tname, ers(trc));
+        }
+        usleep(1000000);
+    }
+    int nec = 0;
+    for (uint64_t t0 = now_ms(); (nec = ecb_ec_parts(L, num)) == 0; usleep(200000))
+        if (now_ms() - t0 > 120000)
+            die("[%s] no .ec part in leader's v%" PRIu32 " within 120 s", subtag, num);
+    char live[1024];
+    int nlive;
+    for (uint64_t t0 = now_ms(); (nlive = ecb_live_parts(L, num, live, sizeof live)) != 0; usleep(200000))
+        if (now_ms() - t0 > 120000)
+            die("[%s] %d .part file(s) left in leader's v%" PRIu32 " after settle:%s", subtag, nlive, num, live);
+    nec = ecb_ec_parts(L, num);
+    int nch = ecb_chunks_n(num, nnodes);
+    if (nch < ec_k + ec_m)
+        die("[%s] settled %d .ec part(s) but only %d chunks across %d stores (want >= %d)",
+            subtag, nec, nch, nnodes, ec_k + ec_m);
+    printf("  [%s] settled: %d .ec part(s), %d chunks across %d stores, 0 .part left\n", subtag, nec, nch, nnodes);
+
+    /* Read the twin oracle only (keep L's EC granule cache completely cold for the m-down check). */
+    struct ecb_sum twin[EC8_SERIES];
+    for (int s = 0; s < EC8_SERIES; s++)
+        if ((rc = ecb_read(ct, idt[s], &twin[s])) != 0 || twin[s].n != 2 * ECB_ROWS)
+            die("[%s] twin series %d: %s (%" PRIu64 " rows)", subtag, s, ers(rc), twin[s].n);
+
+    /* Pick a second log replica T != L (for a cold-cache transfer before m+1) and m+1 stripe victims avoiding
+     * server 0 (admin target for tr_transfer), L, T, Raft quorum loss, and keeping at least L and T alive. */
+    int T = -1;
+    for (uint32_t r = 0; r < e.nrep && T < 0; r++) {
+        int cand = server_of(e.rep[r].node);
+        if (cand >= 0 && cand != L)
+            T = cand;
+    }
+    if (T < 0)
+        die("[%s] %s has no second log replica besides %d", subtag, vname, L);
+
+    view(L, &v);
+    int nvoters = 0;
+    for (int i = 0; i < nnodes; i++)
+        if (is_voter(&v, ids[i]))
+            nvoters++;
+    int max_voter_kill = nvoters > 1 ? (nvoters - 1) / 2 : 0;
+    int max_rep_kill = e.nrep > 2 ? (int)e.nrep - 2 : 0;
+    int victims[N], nv = 0, vk = 0, rk = 0;
+    int want_v = ec_m + 1;
+    for (int pass = 0; pass < 4 && nv < want_v; pass++) {
+        for (uint32_t p = 0; p < e.nstripe && nv < want_v; p++) {
+            int i = server_of(e.stripe[p]);
+            if (i <= 0 || i == L || i == T)
+                continue;
+            int iv = is_voter(&v, ids[i]) != 0;
+            int ir = ecb_is_rep(&e, i) ? 1 : 0;
+            if (pass == 0 && (iv || ir))
+                continue;
+            if (pass == 1 && iv)
+                continue;
+            if (pass == 2 && ir)
+                continue;
+            if (iv && vk >= max_voter_kill)
+                continue;
+            if (ir && rk >= max_rep_kill)
+                continue;
+            int dup = 0;
+            for (int j = 0; j < nv; j++)
+                dup |= (victims[j] == i);
+            if (dup)
+                continue;
+            victims[nv++] = i;
+            if (iv)
+                vk++;
+            if (ir)
+                rk++;
+        }
+    }
+    view_free(&v);
+    if (nv < want_v)
+        die("[%s] only %d stripe victims found besides L=%d T=%d (want %d)", subtag, nv, L, T, want_v);
+
+    /* Kill m stripe members: verify EVERY settled series reads whole and equals the twin. */
+    for (int k = 0; k < ec_m; k++)
+        stop(victims[k], SIGKILL);
+    for (int s = 0; s < EC8_SERIES; s++) {
+        struct ecb_sum a, b = twin[s];
+        if ((rc = ecb_read(c, ide[s], &a)) != 0)
+            die("[%s] series %d with %d stripe members down: %s", subtag, s, ec_m, ers(rc));
+        if (a.n != b.n || a.h != b.h)
+            die("[%s] series %d with %d down: %" PRIu64 " rows (%" PRIx64 "), twin %" PRIu64 " (%" PRIx64 ")",
+                subtag, s, ec_m, a.n, a.h, b.n, b.h);
+    }
+    printf("  [%s] %d stripe members killed: all %d settled series decoded whole equal to twin\n",
+           subtag, ec_m, EC8_SERIES);
+
+    /* Transfer leadership to T so its EC granule cache is cold before killing the (m+1)-th stripe member. */
+    char why[256];
+    for (uint64_t t0 = now_ms(); (rc = tr_transfer(num, ids[T], why, sizeof why)) != 0; usleep(300000))
+        if (now_ms() - t0 > 60000)
+            die("[%s] transfer %s to server %d: %s (%s)", subtag, vname, T, cluster_strerror(rc), why);
+    struct meta_volume ne;
+    for (uint64_t t0 = now_ms(); !vol_rec(T, vname, &ne) || ne.leader != ids[T]; usleep(50000))
+        if (now_ms() - t0 > 30000)
+            die("[%s] %s leader did not become server %d within 30 s", subtag, vname, T);
+    tsdbc *c2 = client(T);
+
+    /* Kill (m+1)-th stripe member: verify UNAVAILABLE (and never wrong data / CORRUPT). */
+    stop(victims[ec_m], SIGKILL);
+    int nun = 0;
+    for (int s = 0; s < EC8_SERIES; s++) {
+        struct ecb_sum a, b = twin[s];
+        rc = ecb_read(c2, ide[s], &a);
+        if (rc == TSDB_ERR_UNAVAILABLE) {
+            nun++;
+            continue;
+        }
+        if (rc != 0 || a.n != b.n || a.h != b.h)
+            die("[%s] series %d with %d (m+1) stripe members down: %s (%" PRIu64 " rows, twin %" PRIu64
+                "), want UNAVAILABLE or exact twin", subtag, s, ec_m + 1, ers(rc), a.n, b.n);
+    }
+    if (nun == 0)
+        die("[%s] %d (m+1) stripe members down: all %d series read whole, none UNAVAILABLE",
+            subtag, ec_m + 1, EC8_SERIES);
+    printf("  [%s] %d (m+1) stripe members killed (+ server %d): UNAVAILABLE for %d of %d series, 0 wrong\n",
+           subtag, ec_m + 1, victims[ec_m], nun, EC8_SERIES);
+
+    /* Restart all m+1 killed stripe members and verify every series reads whole again. */
+    start_many(victims, want_v);
+    for (int s = 0; s < EC8_SERIES; s++) {
+        struct ecb_sum a, b = twin[s];
+        for (uint64_t t0 = now_ms(); (rc = ecb_read(c2, ide[s], &a)) != 0; usleep(200000))
+            if (rc != TSDB_ERR_UNAVAILABLE || now_ms() - t0 > 60000)
+                die("[%s] series %d after restarts: %s", subtag, s, ers(rc));
+        if (a.n != b.n || a.h != b.h)
+            die("[%s] series %d after restarts: %" PRIu64 " rows, twin %" PRIu64, subtag, s, a.n, b.n);
+    }
+    printf("  [%s] all %d stripe members back: all %d series read whole equal to twin\n",
+           subtag, want_v, EC8_SERIES);
+
+    tsdbc_close(c2);
+    tsdbc_close(ct);
+    tsdbc_close(c);
+    stop_all();
+}
+#endif
+
+static void scen_ec8(void)
+{
+    scenario("ec8");
+#ifndef TSDB_EC
+    printf("  skipped: this build has no erasure codec (x86-64 only)\n");
+    return;
+#else
+    ec8_run(8, 2, 11, "g8_2");
+    ec8_run(8, 4, 13, "g8_4");
+#endif
+}
+
 /* Count retired_*.ec files in server i's v<num>. */
 static int ecb_retired_ec(int i, uint32_t num)
 {
@@ -40560,7 +40836,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},
