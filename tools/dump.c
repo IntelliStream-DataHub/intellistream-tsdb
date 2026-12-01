@@ -311,9 +311,17 @@ typedef struct exporter {
     char **pat;
     int npat;
     const char *root;
+    const char *vol_override;
     int64_t from, to;
     int rc;
 } exporter;
+
+struct dump_writer {
+    exporter x;
+    char *out_path;
+    char *tmp;
+    char *obuf;
+};
 
 static void ex_write(exporter *x, const void *p, size_t n)
 {
@@ -515,7 +523,8 @@ static int ex_series(void *ctx, tsdb_sid id)
     const char *name = tsdb_series_name(db, id), *path = tsdb_series_path(db, id);
     if (!name || !matches(name, x->pat, x->npat))
         return 0;
-    if (strlen(name) > DUMP_NAME_MAX || (path && strlen(path) > DUMP_NAME_MAX)) {
+    const char *vpath = x->vol_override ? x->vol_override : (path && x->root && strcmp(path, x->root) != 0 ? path : "");
+    if (strlen(name) > DUMP_NAME_MAX || strlen(vpath) > DUMP_NAME_MAX) {
         fprintf(stderr, "tsdb: export: series %" PRIu64 ": its name or volume path is longer than the format allows\n",
                 id);
         return x->rc = TSDB_ERR_INVALID;
@@ -526,7 +535,7 @@ static int ex_series(void *ctx, tsdb_sid id)
     buf *p = &x->rec;
     p->n = 0;
     put_str32(p, name);
-    put_str32(p, path && x->root && strcmp(path, x->root) != 0 ? path : ""); /* "": the database directory */
+    put_str32(p, vpath); /* "": the database directory */
     put_u8(p, (uint8_t)x->type);
     put_u64(p, (uint64_t)keep);
     ex_record(x, REC_SERIES, p);
@@ -550,6 +559,206 @@ static int ex_series(void *ctx, tsdb_sid id)
     x->t_rows += x->s_rows;
     x->t_series++;
     return x->failed;
+}
+
+int dump_writer_open(const char *out_name, bool force, int zstd_level, uint32_t src_format, int64_t from, int64_t to,
+                     dump_writer **out)
+{
+    *out = NULL;
+    if (from >= to) {
+        fprintf(stderr, "tsdb: export: --from must be before --to\n");
+        return 2;
+    }
+    if (zstd_level < 0 || zstd_level > ZSTD_maxCLevel()) {
+        fprintf(stderr, "tsdb: export: invalid --zstd-level %d\n", zstd_level);
+        return 2;
+    }
+    crc_init();
+
+    /* to a file: written as FILE.partial and renamed once complete and synced, so FILE is always whole */
+    char *tmp = NULL;
+    char *out_path = NULL;
+    FILE *fp = stdout;
+    const char *disp_name = "standard output";
+    if (out_name && strcmp(out_name, "-") != 0) {
+        /* an existing FILE.partial may be another export writing it now: not truncated without --force. With --force,
+         * unlink first and create exclusively with O_NOFOLLOW so a symlink at FILE.partial is never followed. */
+        int fd = -1;
+        out_path = strdup(out_name);
+        if (!out_path || asprintf(&tmp, "%s.partial", out_name) < 0 ||
+            (force && unlink(tmp) != 0 && errno != ENOENT) ||
+            (fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644)) < 0 ||
+            !(fp = fdopen(fd, "wb"))) {
+            if (errno == EEXIST)
+                fprintf(stderr, "tsdb: export: %s exists: another export may be writing it, or one was "
+                                "interrupted; remove it or pass --force\n", tmp);
+            else
+                fprintf(stderr, "tsdb: export: %s: %s\n", tmp ? tmp : out_name, strerror(errno));
+            if (fd >= 0)
+                close(fd);
+            free(tmp);
+            free(out_path);
+            return 1;
+        }
+        disp_name = out_path;
+    } else {
+        if (isatty(STDOUT_FILENO)) {
+            fprintf(stderr, "tsdb: export: not writing a binary stream to a terminal; use -o FILE or a pipe\n");
+            return 2;
+        }
+    }
+
+    dump_writer *w = calloc(1, sizeof *w);
+    if (!w) {
+        fprintf(stderr, "tsdb: out of memory\n");
+        if (tmp) {
+            fclose(fp);
+            unlink(tmp);
+        }
+        free(tmp);
+        free(out_path);
+        return 1;
+    }
+    w->out_path = out_path;
+    w->tmp = tmp;
+    if (tmp) {
+        w->obuf = malloc(1 << 20);
+        if (w->obuf)
+            setvbuf(fp, w->obuf, _IOFBF, 1 << 20);
+    } else {
+        static char stdout_obuf[1 << 20];
+        setvbuf(fp, stdout_obuf, _IOFBF, sizeof stdout_obuf);
+    }
+
+    exporter *x = &w->x;
+    x->out = fp;
+    x->out_name = disp_name;
+    x->level = zstd_level;
+    x->from = from;
+    x->to = to;
+    x->zc = ZSTD_createCCtx();
+    x->ts = malloc(DUMP_CHUNK_ROWS * 8);
+    x->val = malloc(DUMP_CHUNK_ROWS * 8);
+    x->valid = malloc(DUMP_CHUNK_ROWS / 8);
+    if (!x->zc || !x->ts || !x->val || !x->valid) {
+        fprintf(stderr, "tsdb: out of memory\n");
+        dump_writer_close(w, false, NULL, NULL, NULL);
+        return 1;
+    }
+
+    /* header */
+    buf h = {0}, hp = {0};
+    put_bytes(&h, DUMP_MAGIC, 8);
+    put_u32(&h, DUMP_VERSION);
+    put_u32(&hp, src_format);
+    put_u32(&hp, 0); /* flags */
+    put_u64(&hp, (uint64_t)now_ms());
+    put_u64(&hp, (uint64_t)from);
+    put_u64(&hp, (uint64_t)to);
+    put_u16(&hp, (uint16_t)strlen(TSDB_BUILD_VERSION));
+    put_bytes(&hp, TSDB_BUILD_VERSION, strlen(TSDB_BUILD_VERSION));
+    put_u32(&h, (uint32_t)hp.n);
+    put_bytes(&h, hp.p, hp.n);
+    put_u32(&h, crc32c(0, h.p, h.n));
+    ex_write(x, h.p, h.n);
+    free(h.p);
+    free(hp.p);
+    if (x->failed) {
+        dump_writer_close(w, false, NULL, NULL, NULL);
+        return 1;
+    }
+    *out = w;
+    return 0;
+}
+
+int dump_writer_export_db(dump_writer *w, tsdb *db, const char *vol_override, char **pat, int npat)
+{
+    if (!w || !db)
+        return TSDB_ERR_INVALID;
+    exporter *x = &w->x;
+    x->db = db;
+    x->pat = pat;
+    x->npat = npat;
+    x->root = tsdb_volume_path(db, 0);
+    x->vol_override = vol_override;
+    x->rc = 0;
+    tsdb_series_foreach(db, ex_series, x); /* stops at the first series that fails or when the output did */
+    int rc = x->rc;
+    x->db = NULL;
+    x->root = NULL;
+    x->vol_override = NULL;
+    x->pat = NULL;
+    x->npat = 0;
+    if (rc && rc != TSDB_ERR_IO)
+        fprintf(stderr, "tsdb: export: %s\n", tsdb_strerror(rc));
+    else if (rc)
+        fprintf(stderr, "tsdb: export: reading the database: %s\n", tsdb_strerror(rc));
+    return rc ? rc : (x->failed ? TSDB_ERR_IO : 0);
+}
+
+int dump_writer_close(dump_writer *w, bool commit, uint64_t *series_out, uint64_t *rows_out, uint64_t *bytes_out)
+{
+    if (!w)
+        return 0;
+    exporter *x = &w->x;
+    bool ok = commit && !x->failed;
+    if (ok) {
+        buf *p = &x->rec;
+        p->n = 0;
+        put_u64(p, x->t_series);
+        put_u64(p, x->t_rows);
+        put_u64(p, x->seq);
+        ex_record(x, REC_TRAILER, p);
+        if (x->failed || fflush(x->out) != 0 || (w->tmp && tsdb_fsync(fileno(x->out)) != 0)) {
+            if (!x->failed)
+                fprintf(stderr, "tsdb: export: writing %s: %s\n", x->out_name, strerror(errno));
+            x->failed = true;
+            ok = false;
+        }
+    }
+    if (w->tmp) {
+        if (fclose(x->out) != 0 && ok) {
+            fprintf(stderr, "tsdb: export: closing %s: %s\n", w->tmp, strerror(errno));
+            ok = false;
+        }
+        if (ok && rename(w->tmp, w->out_path) != 0) {
+            fprintf(stderr, "tsdb: export: renaming %s to %s: %s\n", w->tmp, w->out_path, strerror(errno));
+            ok = false;
+        }
+        if (ok) { /* the rename is durable once the directory is synced */
+            const char *slash = strrchr(w->out_path, '/');
+            char *d = slash ? strndup(w->out_path, (size_t)(slash - w->out_path) + (slash == w->out_path)) : strdup(".");
+            int fd = d ? open(d, O_RDONLY | O_DIRECTORY) : -1;
+            if (fd < 0 || tsdb_fsync(fd) != 0) {
+                fprintf(stderr, "tsdb: export: syncing the directory of %s: %s\n", w->out_path, strerror(errno));
+                ok = false;
+            }
+            if (fd >= 0)
+                close(fd);
+            free(d);
+        }
+        if (!ok)
+            unlink(w->tmp);
+    }
+    if (series_out)
+        *series_out = x->t_series;
+    if (rows_out)
+        *rows_out = x->t_rows;
+    if (bytes_out)
+        *bytes_out = x->bytes;
+    if (x->zc)
+        ZSTD_freeCCtx(x->zc);
+    free(x->ts);
+    free(x->val);
+    free(x->valid);
+    free(x->named);
+    free(x->rec.p);
+    free(x->raw.p);
+    free(w->obuf);
+    free(w->tmp);
+    free(w->out_path);
+    free(w);
+    return ok ? 0 : 1;
 }
 
 int dump_export_main(const char *dir, int argc, char **argv)
@@ -586,7 +795,6 @@ int dump_export_main(const char *dir, int argc, char **argv)
         free(pat);
         return 2;
     }
-    crc_init();
     if (access(dir, F_OK) != 0) {
         fprintf(stderr, "tsdb: %s does not exist\n", dir);
         free(pat);
@@ -605,129 +813,17 @@ int dump_export_main(const char *dir, int argc, char **argv)
         return 1;
     }
 
-    /* to a file: written as FILE.partial and renamed once complete and synced, so FILE is always whole */
-    char *tmp = NULL;
-    FILE *out = stdout;
-    if (out_name && strcmp(out_name, "-") != 0) {
-        /* an existing FILE.partial may be another export writing it now: not truncated without --force. With --force,
-         * unlink first and create exclusively with O_NOFOLLOW so a symlink at FILE.partial is never followed. */
-        int fd = -1;
-        if (asprintf(&tmp, "%s.partial", out_name) < 0 ||
-            (force && unlink(tmp) != 0 && errno != ENOENT) ||
-            (fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644)) < 0 ||
-            !(out = fdopen(fd, "wb"))) {
-            if (errno == EEXIST)
-                fprintf(stderr, "tsdb: export: %s exists: another export may be writing it, or one was "
-                                "interrupted; remove it or pass --force\n", tmp);
-            else
-                fprintf(stderr, "tsdb: export: %s: %s\n", tmp ? tmp : out_name, strerror(errno));
-            if (fd >= 0)
-                close(fd);
-            tsdb_close(db);
-            free(tmp);
-            free(pat);
-            return 1;
-        }
-    } else {
-        out_name = "standard output";
-        if (isatty(STDOUT_FILENO)) {
-            fprintf(stderr, "tsdb: export: not writing a binary stream to a terminal; use -o FILE or a pipe\n");
-            tsdb_close(db);
-            free(pat);
-            return 2;
-        }
-    }
-    static char obuf[1 << 20];
-    setvbuf(out, obuf, _IOFBF, sizeof obuf);
-
-    exporter x = {.db = db, .out = out, .out_name = out_name, .level = level};
-    x.zc = ZSTD_createCCtx();
-    x.ts = malloc(DUMP_CHUNK_ROWS * 8);
-    x.val = malloc(DUMP_CHUNK_ROWS * 8);
-    x.valid = malloc(DUMP_CHUNK_ROWS / 8);
-    if (!x.zc || !x.ts || !x.val || !x.valid) {
-        fprintf(stderr, "tsdb: out of memory\n");
-        if (tmp) {
-            fclose(out);
-            unlink(tmp);
-        }
-        tsdb_close(db);
-        if (x.zc)
-            ZSTD_freeCCtx(x.zc);
-        free(x.ts);
-        free(x.val);
-        free(x.valid);
-        free(tmp);
-        free(pat);
-        return 1;
-    }
     double t0 = now_s();
-
-    /* header */
-    buf h = {0};
-    put_bytes(&h, DUMP_MAGIC, 8);
-    put_u32(&h, DUMP_VERSION);
-    buf hp = {0};
-    put_u32(&hp, TSDB_FORMAT_VERSION);
-    put_u32(&hp, 0); /* flags */
-    put_u64(&hp, (uint64_t)now_ms());
-    put_u64(&hp, (uint64_t)from);
-    put_u64(&hp, (uint64_t)to);
-    put_u16(&hp, (uint16_t)strlen(TSDB_BUILD_VERSION));
-    put_bytes(&hp, TSDB_BUILD_VERSION, strlen(TSDB_BUILD_VERSION));
-    put_u32(&h, (uint32_t)hp.n);
-    put_bytes(&h, hp.p, hp.n);
-    put_u32(&h, crc32c(0, h.p, h.n));
-    ex_write(&x, h.p, h.n);
-
-    x.pat = pat;
-    x.npat = npat;
-    x.root = tsdb_volume_path(db, 0);
-    x.from = from;
-    x.to = to;
-    tsdb_series_foreach(db, ex_series, &x); /* stops at the first series that fails or when the output did */
-    rc = x.rc;
-    if (!rc && !x.failed) {
-        buf *p = &x.rec;
-        p->n = 0;
-        put_u64(p, x.t_series);
-        put_u64(p, x.t_rows);
-        put_u64(p, x.seq);
-        ex_record(&x, REC_TRAILER, p);
+    dump_writer *w = NULL;
+    int orc = dump_writer_open(out_name, force, level, TSDB_FORMAT_VERSION, from, to, &w);
+    if (orc != 0) {
+        tsdb_close(db);
+        free(pat);
+        return orc;
     }
-    if (!rc && !x.failed && (fflush(out) != 0 || (tmp && tsdb_fsync(fileno(out)) != 0))) {
-        fprintf(stderr, "tsdb: export: writing %s: %s\n", out_name, strerror(errno));
-        x.failed = true;
-    }
-    if (rc && rc != TSDB_ERR_IO)
-        fprintf(stderr, "tsdb: export: %s\n", tsdb_strerror(rc));
-    else if (rc)
-        fprintf(stderr, "tsdb: export: reading the database: %s\n", tsdb_strerror(rc));
-    bool ok = !rc && !x.failed;
-    if (tmp) {
-        if (fclose(out) != 0 && ok) {
-            fprintf(stderr, "tsdb: export: closing %s: %s\n", tmp, strerror(errno));
-            ok = false;
-        }
-        if (ok && rename(tmp, out_name) != 0) {
-            fprintf(stderr, "tsdb: export: renaming %s to %s: %s\n", tmp, out_name, strerror(errno));
-            ok = false;
-        }
-        if (ok) { /* the rename is durable once the directory is synced */
-            const char *slash = strrchr(out_name, '/');
-            char *d = slash ? strndup(out_name, (size_t)(slash - out_name) + (slash == out_name)) : strdup(".");
-            int fd = d ? open(d, O_RDONLY | O_DIRECTORY) : -1;
-            if (fd < 0 || tsdb_fsync(fd) != 0) {
-                fprintf(stderr, "tsdb: export: syncing the directory of %s: %s\n", out_name, strerror(errno));
-                ok = false;
-            }
-            if (fd >= 0)
-                close(fd);
-            free(d);
-        }
-        if (!ok)
-            unlink(tmp);
-    }
+    rc = dump_writer_export_db(w, db, NULL, pat, npat);
+    uint64_t t_series = 0, t_rows = 0, bytes = 0;
+    bool ok = dump_writer_close(w, rc == 0, &t_series, &t_rows, &bytes) == 0 && rc == 0;
     int crc = tsdb_close(db);
     if (crc && ok) {
         fprintf(stderr, "tsdb: close: %s\n", tsdb_strerror(crc));
@@ -736,19 +832,9 @@ int dump_export_main(const char *dir, int argc, char **argv)
     double dt = now_s() - t0;
     if (ok)
         fprintf(stderr, "exported %" PRIu64 " series, %" PRIu64 " rows, %" PRIu64 " bytes in %.2f s (%.1f M rows/s)\n",
-                x.t_series, x.t_rows, x.bytes, dt, dt > 0 ? (double)x.t_rows / dt / 1e6 : 0.0);
-    if (ok && npat && !x.t_series)
+                t_series, t_rows, bytes, dt, dt > 0 ? (double)t_rows / dt / 1e6 : 0.0);
+    if (ok && npat && !t_series)
         fprintf(stderr, "tsdb: export: no series matched\n");
-    ZSTD_freeCCtx(x.zc);
-    free(x.ts);
-    free(x.val);
-    free(x.valid);
-    free(x.named);
-    free(x.rec.p);
-    free(x.raw.p);
-    free(h.p);
-    free(hp.p);
-    free(tmp);
     free(pat);
     return ok ? 0 : 1;
 }
@@ -918,6 +1004,17 @@ static int im_header(importer *im, bool magic_read)
 }
 
 /* --------------------------------------------------------- volume paths */
+
+/* A cluster volume name in an export stream (`tsdb cluster backup export`): single component, no '/' or control chars. */
+static bool vname_cluster_valid(const char *p)
+{
+    if (!p[0] || strlen(p) >= PATH_MAX || strchr(p, '/') || strcmp(p, ".") == 0 || strcmp(p, "..") == 0)
+        return false;
+    for (const unsigned char *s = (const unsigned char *)p; *s; s++)
+        if (*s < 0x20 || *s == 0x7f)
+            return false;
+    return true;
+}
 
 /* As the engine checks a volume path (tsdb_volume_add): absolute, no control characters, no . or .. */
 static bool vpath_valid(const char *p)
@@ -1199,11 +1296,20 @@ static int im_volume(importer *im, const char *name)
     vpath_norm(im->vpath);
     if (!im->vpath[0])
         return 0; /* the database directory */
-    if (!vpath_valid(im->vpath))
+    if (!im->db) {
+        if (!vpath_valid(im->vpath) && !vname_cluster_valid(im->vpath))
+            return IFAIL(im, "series %s: volume %s (from %s) is not a valid volume path: it must be absolute, without "
+                             ". or .. components", name, esc(im->vpath, e1, sizeof e1), esc(src, e2, sizeof e2));
+        return 0; /* --check: volumes are the target's business */
+    }
+    if (!vpath_valid(im->vpath)) {
+        if (vname_cluster_valid(im->vpath))
+            return IFAIL(im, "series %s lives in cluster volume %s: map it to a target directory "
+                             "(--volume %s=NEW or --volume %s= for the database directory)",
+                         name, esc(im->vpath, e1, sizeof e1), esc(src, e2, sizeof e2), e2);
         return IFAIL(im, "series %s: volume %s (from %s) is not a valid volume path: it must be absolute, without . "
                          "or .. components", name, esc(im->vpath, e1, sizeof e1), esc(src, e2, sizeof e2));
-    if (!im->db)
-        return 0; /* --check: volumes are the target's business */
+    }
     for (int i = 0; i < im->nvols_ok; i++)
         if (strcmp(im->vols_ok[i], im->vpath) == 0)
             return 0;
@@ -1644,7 +1750,7 @@ static int im_series(importer *im, cur *c)
     im->retention = (int64_t)take_u64(c);
     if (c->bad || !im->name[0] || type > TSDB_STATE || im->retention < 0)
         return IFAIL(im, "record %u (a series) is damaged", im->seq);
-    if (im->path[0] && im->path[0] != '/')
+    if (im->path[0] && im->path[0] != '/' && !vname_cluster_valid(im->path))
         return IFAIL(im, "record %u (a series) is damaged: volume path %s is not absolute", im->seq,
                      esc(im->path, e1, sizeof e1));
     const char *name = esc(im->name, e1, sizeof e1);
@@ -2434,18 +2540,19 @@ static bool sync_all(const char *dir, char **vols, uint32_t nv)
     return true;
 }
 
-/* --volume and --volume-root: OLD=NEW, both normalised ("/a/b/" is "/a/b"); NEW may be empty for --volume (the
- * database directory). */
+/* --volume and --volume-root: OLD=NEW, both normalised ("/a/b/" is "/a/b"); for --volume, OLD may also be a cluster
+ * volume name (from `tsdb cluster backup export`) and NEW may be empty (the database directory). */
 static bool add_map(vmap *m, int *n, const char *v, bool root)
 {
     const char *eq = strchr(v, '=');
     if (!eq || eq == v)
         return false;
     char *from = strndup(v, (size_t)(eq - v)), *to = strdup(eq + 1);
-    if (!from || !to || !vpath_valid(vpath_norm(from)) || (to[0] && !vpath_valid(vpath_norm(to))) ||
-        (root && !to[0])) {
+    bool from_ok = from && ((from[0] == '/' && vpath_valid(vpath_norm(from))) || (!root && vname_cluster_valid(from)));
+    if (!from_ok || !to || (to[0] && !vpath_valid(vpath_norm(to))) || (root && !to[0])) {
         fprintf(stderr, "tsdb: import: %s %s: OLD and NEW must be absolute paths without . or .. components%s\n",
-                root ? "--volume-root" : "--volume", v, root ? "" : " (NEW may be empty: the database directory)");
+                root ? "--volume-root" : "--volume", v,
+                root ? "" : " (OLD may also be a cluster volume name; NEW may be empty: the database directory)");
         free(from);
         free(to);
         exit(2);

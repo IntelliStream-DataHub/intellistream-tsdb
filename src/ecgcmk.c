@@ -1072,6 +1072,8 @@ static int append_and_apply_mkgc(eng *db, uint32_t reason, const uint8_t (*oids)
 {
     if (noids == 0 || noids > MK_FILES_MAX)
         return 0;
+    if (ecgc_volume_pinned(db->tier_vol))
+        return TSDB_ERR_STOPPED;
     mk m;
     memset(&m, 0, sizeof m);
     m.type = MK_GC;
@@ -1127,7 +1129,8 @@ static bool maybe_pause_before_del(eng *db)
 static int delete_cluster_object_locked(eng *db, coldvol *cv, const uint8_t oid[16], uint64_t mk_pos)
 {
     struct ecgcmk *g = db->gcmk;
-    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db))
+    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
+        ecgc_volume_pinned(db->tier_vol))
         return TSDB_ERR_STOPPED;
     uint64_t epoch = coldvol_epoch(cv);
     if (epoch == 0 || !cv->ops->writable(cv->ctx))
@@ -1140,7 +1143,7 @@ static int delete_cluster_object_locked(eng *db, coldvol *cv, const uint8_t oid[
             return TSDB_ERR_UNAVAILABLE;
     eccache_forget(db->tier, db->tier_vol, oid);
     for (unsigned pos = 0; pos < npos; pos++) {
-        if (atomic_load(&g->stop) || eng_check(db))
+        if (atomic_load(&g->stop) || eng_check(db) || ecgc_volume_pinned(db->tier_vol))
             return TSDB_ERR_STOPPED;
 #ifdef TSDB_TEST_HOOKS
         bool paused = pos == 0 && maybe_pause_before_del(db);
@@ -1214,7 +1217,8 @@ static void process_pending(eng *db, coldvol *cv)
     }
     size_t ndone = 0;
     for (size_t i = 0; i < n; i++) {
-        if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db))
+        if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
+            ecgc_volume_pinned(db->tier_vol))
             break;
         int rc = delete_cluster_object(db, cv, snap[i].oid, snap[i].pos);
         if (rc == 0) {
@@ -1224,7 +1228,8 @@ static void process_pending(eng *db, coldvol *cv)
         }
     }
     free(snap);
-    if (ndone > 0 && eccold_leader(db) && !atomic_load(&g->fenced) && !atomic_load(&g->stop) && !eng_check(db)) {
+    if (ndone > 0 && eccold_leader(db) && !atomic_load(&g->fenced) && !atomic_load(&g->stop) && !eng_check(db) &&
+        !ecgc_volume_pinned(db->tier_vol)) {
         for (size_t off = 0; off < ndone;) {
             size_t chunk = ndone - off < MK_FILES_MAX ? ndone - off : MK_FILES_MAX;
             if (append_and_apply_mkgc(db, MK_GC_DONE, done + off, chunk) != 0)
@@ -1375,6 +1380,8 @@ static int collect_named(eng *db, oid_vec *ov)
 static void collect_orphans(eng *db, coldvol *cv)
 {
     struct ecgcmk *g = db->gcmk;
+    if (ecgc_volume_pinned(db->tier_vol))
+        return;
     bool suspended = cv->ops->gc_suspended ? cv->ops->gc_suspended(cv->ctx) : false;
     if (suspended && ecgc_mutant != GC_MUT_SUSPENDIGNORED)
         return;
@@ -1477,8 +1484,9 @@ static void collect_orphans(eng *db, coldvol *cv)
     free(sc.e);
     free(named.v);
 
-    if (due.n > 0 && eccold_leader(db) && !atomic_load(&g->fenced) && !atomic_load(&g->stop) && !eng_check(db)) {
-        if (append_and_apply_mkgc(db, MK_GC_ORPHAN, due.v, due.n) == 0)
+    if (due.n > 0 && eccold_leader(db) && !atomic_load(&g->fenced) && !atomic_load(&g->stop) && !eng_check(db) &&
+        !ecgc_volume_pinned(db->tier_vol)) {
+        if (append_and_apply_mkgc(db, MK_GC_ORPHAN, due.v, due.n) == 0 && !ecgc_volume_pinned(db->tier_vol))
             process_pending(db, cv);
     }
     free(due.v);
@@ -1487,6 +1495,8 @@ static void collect_orphans(eng *db, coldvol *cv)
 static int append_and_apply_mkgc_release(eng *db, uint32_t reason, uint32_t vol, uint32_t pos, uint32_t node,
                                          uint64_t ver)
 {
+    if (ecgc_volume_pinned(db->tier_vol))
+        return TSDB_ERR_STOPPED;
     mk m;
     memset(&m, 0, sizeof m);
     m.type = MK_GC;
@@ -1568,14 +1578,16 @@ static void process_pending_releases(eng *db, coldvol *cv)
     }
 
     for (size_t i = 0; i < nr; i++) {
-        if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db))
+        if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
+            ecgc_volume_pinned(db->tier_vol))
             break;
         uint64_t epoch = coldvol_epoch(cv);
         if (epoch == 0)
             break;
         int rc = cv->ops->release_pos(cv->ctx, snap[i].pos, snap[i].node, snap[i].ver, epoch, snap[i].mk_pos);
         if (rc == 0) {
-            if (append_and_apply_mkgc_release(db, MK_GC_RELEASE_DONE, snap[i].vol, snap[i].pos, snap[i].node,
+            if (!ecgc_volume_pinned(db->tier_vol) &&
+                append_and_apply_mkgc_release(db, MK_GC_RELEASE_DONE, snap[i].vol, snap[i].pos, snap[i].node,
                                               snap[i].ver) == 0)
                 rel_mark_clean(g, snap[i].pos, snap[i].node, snap[i].ver);
         } else if (rc == CHUNK_ERR_FENCED) {
@@ -1593,6 +1605,8 @@ static void process_pending_releases(eng *db, coldvol *cv)
 static void collect_releases(eng *db, coldvol *cv)
 {
     if (!cv->ops->release_candidates || !cv->ops->release_verify || !cv->ops->release_pos)
+        return;
+    if (ecgc_volume_pinned(db->tier_vol))
         return;
     struct ecgcmk *g = db->gcmk;
     bool suspended = cv->ops->gc_suspended ? cv->ops->gc_suspended(cv->ctx) : false;
@@ -1669,7 +1683,8 @@ static void collect_releases(eng *db, coldvol *cv)
 
     bool added = false;
     for (unsigned i = 0; i < ntodo; i++) {
-        if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db))
+        if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
+            ecgc_volume_pinned(db->tier_vol))
             break;
         if (todo[i].retired) {
             /* R10 retired position: release only once no settle/reencode put or commit is in flight and 0 live,
@@ -1701,7 +1716,8 @@ static void collect_releases(eng *db, coldvol *cv)
         }
     }
     free(objs);
-    if (added && eccold_leader(db) && !atomic_load(&g->fenced) && !atomic_load(&g->stop) && !eng_check(db))
+    if (added && eccold_leader(db) && !atomic_load(&g->fenced) && !atomic_load(&g->stop) && !eng_check(db) &&
+        !ecgc_volume_pinned(db->tier_vol))
         process_pending_releases(db, cv);
 }
 
@@ -1709,10 +1725,13 @@ void ecgcmk_work(eng *db)
 {
     if (!db || !db->ec_cluster || !db->gcmk || !db->tier || eng_check(db) || atomic_load(&db->stop))
         return;
+    /* P3 (E42, §14.3): while pinned by an active backup, emit no MK_GC markers, delete no chunks, and skip sweeps. */
+    if (ecgc_volume_pinned(db->tier_vol))
+        return;
     struct ecgcmk *g = db->gcmk;
     pthread_mutex_lock(&g->wmu);
     if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
-        atomic_load(&db->stop))
+        atomic_load(&db->stop) || ecgc_volume_pinned(db->tier_vol))
         goto out;
     coldvol *cv = tier_cold(db);
     if (!cv)
@@ -1720,13 +1739,15 @@ void ecgcmk_work(eng *db)
 
     /* 1. Finish any already-committed MK_GC deletes and position releases (including those inherited across failover). */
     process_pending(db, cv);
-    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db))
+    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
+        ecgc_volume_pinned(db->tier_vol))
         goto out;
     process_pending_releases(db, cv);
-    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db))
+    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
+        ecgc_volume_pinned(db->tier_vol))
         goto out;
 
-    /* 2. Retired .ec objects past obsolete_part_lifetime_s and unheld (runs even when gc_suspended). */
+    /* 2. Retired .ec objects past obsolete_part_lifetime_s and unheld (runs even when gc_suspended, not when pinned). */
     uint8_t (*ret_oids)[16] = NULL;
     size_t nret = 0;
     if (ecgc_take_due_retired(db, eng_mono_ms(), &ret_oids, &nret) == 0 && nret > 0) {
@@ -1737,19 +1758,22 @@ void ecgcmk_work(eng *db)
             if (ent_find_locked(g, ret_oids[i]) < 0)
                 memcpy(ret_oids[keep++], ret_oids[i], 16);
         pthread_mutex_unlock(&g->mu);
-        if (keep > 0 && append_and_apply_mkgc(db, MK_GC_RETIRED, ret_oids, keep) == 0)
+        if (keep > 0 && !ecgc_volume_pinned(db->tier_vol) &&
+            append_and_apply_mkgc(db, MK_GC_RETIRED, ret_oids, keep) == 0 && !ecgc_volume_pinned(db->tier_vol))
             process_pending(db, cv);
     }
     free(ret_oids);
-    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db))
+    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
+        ecgc_volume_pinned(db->tier_vol))
         goto out;
 
-    /* 3. Orphan collection by E14's four conditions (stopped while gc_suspended). */
+    /* 3. Orphan collection by E14's four conditions (stopped while gc_suspended or backup-pinned). */
     collect_orphans(db, cv);
-    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db))
+    if (!eccold_leader(db) || atomic_load(&g->fenced) || atomic_load(&g->stop) || eng_check(db) ||
+        ecgc_volume_pinned(db->tier_vol))
         goto out;
 
-    /* 4. Position releases for former holders once the current holder is whole (D12; stopped while gc_suspended). */
+    /* 4. Position releases for former holders once the current holder is whole (D12; stopped while suspended/pinned). */
     collect_releases(db, cv);
 out:
     pthread_mutex_unlock(&g->wmu);

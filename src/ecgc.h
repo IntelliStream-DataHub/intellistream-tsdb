@@ -99,6 +99,18 @@ typedef struct ecgc_live_sv {
 } ecgc_live_sv;
 int ecgc_live_by_sv(eng *db, ecgc_live_sv *out, uint32_t cap, uint32_t *nout, uint8_t *overflow);
 
+/* P3 (E42, §14.3): backup-pin hook. When registered, EC GC queries `fn(ctx, volume)` to check whether `volume`
+ * is currently pinned by an active backup. While pinned, the leader writes no MK_GC markers, deletes no retired
+ * chunks, and skips orphan/release/reattach sweeps for that volume; once unpinned, GC resumes on the next round.
+ *
+ * Lock-order & lifetime contract: `fn` may be invoked under `ecgcmk->wmu` and `ecgc_oid_lock`, never under
+ * `db->lock`, `publish_lock`, or `ecgc_tier.mu`. `fn` must take at most a pure leaf mutex and must not call
+ * `ecgc_set_pinned_cb`. Passing `fn == NULL` clears the hook and waits until all in-flight calls to the previous
+ * callback finish before returning, so callers can safely destroy `ctx` afterwards. */
+typedef bool (*ecgc_pinned_fn)(void *ctx, uint32_t volume);
+void ecgc_set_pinned_cb(ecgc_pinned_fn fn, void *ctx);
+bool ecgc_volume_pinned(uint32_t volume);
+
 /* tests */
 typedef struct ecgc_counters {
     uint64_t queued;    /* objects queued */
@@ -148,6 +160,8 @@ enum {
     GC_MUT_FOLLOWDEL,      /* followdel: writer deletes retired chunks immediately ignoring obsolete_part_lifetime_s */
     /* R10 (r10-crepl) planted bug: */
     GC_MUT_BEFORE_DIGEST,  /* gcbeforedigest: emits MK_GC for re-encode retired objects before leader digest matches */
+    /* P3 (E42) planted bug: */
+    GC_MUT_UNDERPIN,       /* gcunderpin: ignores backup pin and emits MK_GC / sweeps while pinned */
 };
 extern int ecgc_mutant;
 int ecgc_mutant_parse(const char *name); /* GC_MUT_* or -1 */

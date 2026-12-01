@@ -176,7 +176,7 @@ override CFLAGS += -DTSDB_EC
 endif
 EC_HDR := $(wildcard src/ec/*.h) $(wildcard src/ec/compat/*/*.h)
 # R7's headers (settled .ec parts, the tier; src/ecpart.h): every engine object may include them
-R7_HDR := src/ecpart.h src/tier.h src/tierfill.h src/tierctl.h src/tiersalv.h src/tierscrub.h src/tiers.h src/eccache.h src/ecgc.h src/ecgcmk.h src/eckeep.h src/ecswap.h src/ecunsettle.h src/ecsalvage.h src/settle.h src/chunk.h src/ecskip.h src/ecdiverge.h
+R7_HDR := src/ecpart.h src/tier.h src/tierfill.h src/tierctl.h src/tiersalv.h src/tierscrub.h src/tiers.h src/eccache.h src/ecgc.h src/ecgcmk.h src/eckeep.h src/ecswap.h src/ecunsettle.h src/ecsalvage.h src/settle.h src/chunk.h src/ecskip.h src/ecdiverge.h src/bkcut.h src/bkstore.h
 # -mssse3: gf256.c's SSSE3 kernel has no target attribute (the copy is never edited), so a generic ARCH (PORTABLE=1,
 # make tsan, make asan) needs it; the dist build's x86-64-v2 has it already. -fno-tree-vectorize keeps the compiler from
 # using SSSE3 (pshufb) outside that kernel, in iso_gf256_init, which runs in every process that loads libtsdb, before
@@ -250,10 +250,15 @@ $(B)/props.o: tools/props.c tools/props.h | $(B)
 $(B)/cfg.o: tools/cfg.c tools/cfg.h tools/props.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+$(B)/dump.o: tools/dump.c tools/dump.h tools/common.h include/tsdb.h src/compat.h | $(B)
+	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -c -o $@ $<
+$(B)/bkexport.o: tools/bkexport.c tools/bkexport.h tools/dump.h tools/common.h src/bkstore.h src/bkcut.h src/internal.h server/meta.h include/tsdb.h | $(B)
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -c -o $@ $<
+
 # CLUSTER_OBJ (defined further down, with the cluster) is a prerequisite there too: `tsdb cluster` (cluster-cli.c)
-$(B)/tsdb: tools/tsdb-cli.c tools/dump.c tools/dump.h tools/common.h tools/users-cli.c tools/cluster-cli.c tools/cfg.h \
-          src/disk.h src/tiers.h src/compat_triple.h server/cluster.h client/tsdb_client.h $(B)/users.o $(B)/tsdb_crypto.o $(B)/libtsdbclient.a $(CFG_OBJ) $(LIB)
-	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ $< tools/dump.c \
+$(B)/tsdb: tools/tsdb-cli.c tools/dump.h tools/bkexport.h tools/common.h tools/users-cli.c tools/cluster-cli.c tools/cfg.h \
+          src/disk.h src/tiers.h src/compat_triple.h server/cluster.h client/tsdb_client.h $(B)/dump.o $(B)/bkexport.o $(B)/users.o $(B)/tsdb_crypto.o $(B)/libtsdbclient.a $(CFG_OBJ) $(LIB)
+	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -o $@ $< $(B)/dump.o $(B)/bkexport.o \
 	    tools/users-cli.c $(B)/cluster-cli.o $(B)/cluster-user-cli.o $(CLUSTER_OBJ) $(CFG_OBJ) $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
 
 # login (docs/design-auth.md): the crypto is client code, shared with tsdbd and the CLI; USERS and the grant model
@@ -389,6 +394,12 @@ $(B)/test_replica: tests/test_replica.c src/replica.h src/internal.h $(LIB) $(CR
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 $(B)/test_snapshot: tests/test_snapshot.c src/snapshot.h src/marker.h $(R7_HDR) src/internal.h src/replica.h src/replfile.h src/feed.h $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+$(B)/test_bkcut: tests/test_bkcut.c src/bkcut.h src/snapshot.h src/marker.h $(R7_HDR) src/internal.h src/replica.h src/replfile.h src/feed.h $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+$(B)/test_bkstore: tests/test_bkstore.c src/bkstore.h server/bkcopy.h src/bkcut.h $(R7_HDR) src/internal.h src/replica.h src/replfile.h $(B)/bkcopy.o $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -o $@ tests/test_bkstore.c $(B)/bkcopy.o $(LIB) $(LDLIBS)
+$(B)/test_bkexport: tests/test_bkexport.c tools/bkexport.h tools/dump.h src/bkstore.h src/bkcut.h $(R7_HDR) src/internal.h server/meta.h $(B)/bkexport.o $(B)/dump.o $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(LIB) $(B)/tsdb
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -o $@ tests/test_bkexport.c $(B)/bkexport.o $(B)/dump.o $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(LIB) $(LDLIBS)
 
 # cluster volumes in a tsdb handle (src/cvol.h): holes, routing by the cluster name, the engine swap (promote)
 $(B)/test_cvol: tests/test_cvol.c src/cvol.h src/replica.h src/internal.h $(LIB)
@@ -432,7 +443,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_replica $(B)/test_snapshot $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -544,6 +555,13 @@ test-units-d:
 	./$(B)/test_snapshot $(SCRATCH)
 	$(MUT) --name test_snapshot --list "snapafterp snapdictshort snapnokeep snapnostage snapnoretired snapnodirsync snapnoneedseq snapnosegretry snaplowerfence snapraiseled snapkeepunsure snapswapfirst snapinstnodirsync snapnoreserved snapdroppart" -- ./$(B)/test_snapshot --mutant @M@ @D@ # each planted bug must fail it
 	$(if $(EC_OBJ),$(MUT) --name test_snapshot_ec --list "snapinstnoppos snappposafter snapcarrysettled snapskipec snapecnoverify snapecnozeq snapecnozp snapecnoppos" -- ./$(B)/test_snapshot --only ec --mutant @M@ @D@) # snap-ec: each planted bug of an ec volume's snapshot must fail it
+	./$(B)/test_bkcut $(SCRATCH)
+	$(MUT) --name test_bkcut --list "cutnolink cutpastp" -- ./$(B)/test_bkcut --mutant @M@ @D@ # p3-cut: planted cut bugs must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_bkcut_ec --list "gcunderpin" -- ./$(B)/test_bkcut --mutant @M@ @D@) # p3-cut: planted GC pin bug must fail it
+	./$(B)/test_bkstore $(SCRATCH)
+	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@ # p3-copy: planted backup store bugs must fail it
+	./$(B)/test_bkexport $(SCRATCH)
+	$(MUT) --name test_bkexport --list "bkexppastp" -- ./$(B)/test_bkexport --mutant @M@ @D@ # p2-bkexp: planted WAL-past-P bug must fail it
 test-units-e:
 	./$(B)/test_drops $(SCRATCH)
 	$(MUT) --name test_drops --stdout-only --grep 'HALF DROP' --list "nointent nosync unlinkfirst" -- ./$(B)/test_drops --mutant @M@ @D@ # each planted bug must leave a half drop
@@ -1159,6 +1177,9 @@ $(B)/creport_drv.o: server/creport.c server/creport.h server/repld_int.h server/
 # R12 (r12-young): per-node background scrub of cluster replicas' young .part and .ec files
 $(B)/scrubd.o: server/scrubd.c server/scrubd.h server/cluster.h server/creport.h server/cvol.h server/disks.h server/repld.h src/cvol.h src/scrub.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
+# P3 (p3-copy): per-node background backup copy worker
+$(B)/bkcopy.o: server/bkcopy.c server/bkcopy.h src/bkstore.h src/bkcut.h src/chunk.h src/ecpart.h src/compat.h src/internal.h | $(B)
+	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 # the data links (peerlink.h): in every binary that has the cluster thread, whose acceptor hands sockets to it; the
 # frames' check (plcheck.h, PLCHECK_HDR above) is xxHash's XXH3 inline (server/xxhash, unchanged, UPSTREAM)
 $(B)/peerlink.o: server/peerlink.c server/peerlink.h server/pltransport.h server/plrdma.h $(PLCHECK_HDR) client/tsdb_crypto.h src/compat.h src/compat_triple.h server/meta.h $(B)/rdma.flags | $(B)
@@ -1482,6 +1503,19 @@ ecgc-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "ecgc-mutants: this build has no erasure codec (NO_EC=1): ecgc skips, nothing to plant"; false)
 	$(MUT) --name ecgc --list "gcsuspendignored gcreplicanoop" -- env TSDB_ECGC_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ ecgc
+# p3-cut: backup cut & EC GC backup-pin planted bugs (cutnolink, cutpastp, gcunderpin), each must fail test_bkcut
+.PHONY: bkcut-mutants
+bkcut-mutants: $(B)/test_bkcut
+	$(MUT) --name test_bkcut --list "cutnolink cutpastp" -- ./$(B)/test_bkcut --mutant @M@ @D@
+	$(if $(EC_OBJ),$(MUT) --name test_bkcut_ec --list "gcunderpin" -- ./$(B)/test_bkcut --mutant @M@ @D@)
+# p3-copy: backup target store planted bugs (manifestfirst, nosumcheck, skipbyname), each must fail test_bkstore
+.PHONY: bkstore-mutants
+bkstore-mutants: $(B)/test_bkstore
+	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@
+# p2-bkexp: offline backup export planted bug (bkexppastp), must fail test_bkexport
+.PHONY: bkexport-mutants
+bkexport-mutants: $(B)/test_bkexport
+	$(MUT) --name test_bkexport --list "bkexppastp" -- ./$(B)/test_bkexport --mutant @M@ @D@
 # r9-degsettle: degraded settle planted bugs in tsdbd (TSDB_ECCOLD_MUTANT), each must fail test_cluster ecdegraded
 degsettle-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "degsettle-mutants: this build has no erasure codec (NO_EC=1): ecdegraded skips, nothing to plant"; false)
@@ -1547,9 +1581,9 @@ R4_HDR := server/repld_int.h server/rsnap.h server/rset.h server/rtransfer.h ser
 CP_SRC := server/chunkpeer.c server/chunkpeer_cluster.c
 TSDBD_SRC := $(CP_SRC) server/chunkpeer.h server/chunkrepair.h server/sfill.h server/sreconcile.h server/place.h $(R4_SRC) $(R4_HDR) server/scrubd.h server/clockinfo.h server/creport.h server/disks.h server/fwd.h server/fwdreq.h server/plrdma.h server/tsdbd_keys.h tools/cfg.h server/tsdbd.c server/stbuf.h server/metrics.c server/metrics.h server/auth.c server/auth.h server/tenants.c server/tenants.h server/users.h \
              server/cluster.h server/cvol.h server/cvol.c server/cvolfs.h server/cvolfs.c server/statever.h server/repld.h server/repld.c server/replwire.h src/cvol.h src/replica.h src/repl.h src/replfile.h src/tiers.h src/tier.h src/tierfill.h src/settle.h src/compat_triple.h server/meta.h server/domains.h server/epoll_compat.h include/tsdb_protocol.h include/tsdb_wire.h client/tsdb_pack.h client/tsdb_crypto.h
-$(B)/tsdbd: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
+$(B)/tsdbd: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/scrubd.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
+	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
 
 # P1 rolling-upgrade level-2 test binary (-DTSDB_TEST_LEVEL2, TSDB_TEST_HOOKS=1 only) and finishnocheck mutant.
 $(B)/meta_l2.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerlink.h | $(B)

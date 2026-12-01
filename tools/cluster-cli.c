@@ -38,6 +38,7 @@
 
 int cluster_cli(int argc, char **argv);                                      /* tools/tsdb-cli.c */
 int cluster_user_cli(int argc, char **argv);                                 /* tools/cluster-user-cli.c */
+int bkexport_cli(int argc, char **argv);                                     /* tools/bkexport.c */
 int cluster_user_first_check(const char *name, const char *pwfile);          /* cluster-user-cli.c */
 int cluster_user_add_first(const char *addr, const uint8_t *secret, size_t slen, const char *name, const char *pwfile);
 
@@ -77,6 +78,7 @@ static const char cl_help[] =
     "       tsdb cluster upgrade check PEER --to FILE --secret-file F\n"
     "       tsdb cluster upgrade status PEER [--json] --secret-file F\n"
     "       tsdb cluster upgrade finish PEER [--without NODE]... --secret-file F\n"
+    "       tsdb cluster backup export DIR [--cluster-uuid UUID] [--id ID] [--volumes L] -o FILE\n"
     "       tsdb cluster user add|passwd|drop|grant|revoke|list|import PEER ... --secret-file F\n"
     "       tsdb cluster help [VERB]\n"
     "\n"
@@ -159,6 +161,8 @@ static const char cl_help[] =
     "                      prepared member, and per-member builds, triples, levels, rules, and heartbeat ages.\n"
     "  upgrade finish PEER [--without NODE]...  raise the cluster version once every non-OUT/non-DESTROYED member\n"
     "                      reports the new level (`--without NODE` may skip DOWN members).\n"
+    "  backup export DIR   verify an offline cluster backup in DIR and write a portable TSDBDUMP export stream\n"
+    "                      (`--cluster-uuid`, `--id`, `--volumes`, `-o FILE`; no running cluster needed).\n"
     "\n"
     "  user ...            users and grants of the whole cluster, kept by the group (`tsdb cluster user` says how).\n"
     "                      init --superuser NAME --password-file F makes the first superuser.\n"
@@ -470,6 +474,15 @@ static const char help_upgrade_finish[] =
     "  reported max_level >= target in HBS_BUILD from its current incarnation (E37).\n"
     "  --without NODE (repeatable): skip a DOWN member (refused for UP or unknown members).\n"
     "  Exit codes: 0 ok, 1 refused or failed, 2 usage.\n";
+
+static const char help_backup_export[] =
+    "usage: tsdb cluster backup export DIR [--cluster-uuid UUID] [--id ID] [--volumes L] -o FILE\n"
+    "                                  [--force] [--zstd-level N]\n"
+    "\n"
+    "  Verify an offline cluster backup in DIR (via bks_verify) and export its volumes into a portable TSDBDUMP\n"
+    "  stream without a running cluster. Refuses corrupt, incomplete, or format/snapshot-version-mismatched backups\n"
+    "  before writing anything. Defaults to the newest complete backup ID when --id is omitted.\n"
+    "  Use -o - (or omit -o) to write to stdout (pipes only). Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
 
 static const char help_user[] =
     "usage: tsdb cluster user add|passwd|drop|grant|revoke|list|import PEER ... --secret-file F\n"
@@ -2854,6 +2867,14 @@ static int enc_user(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_le
     return cluster_user_cli(ctx->raw_argc, ctx->raw_argv);
 }
 
+static int enc_backup_export(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    (void)req_len;
+    return bkexport_cli(ctx->raw_argc - 3, ctx->raw_argv + 3);
+}
+
 static int enc_init(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
 {
     (void)cap;
@@ -4100,6 +4121,8 @@ static int enc_upgrade_finish(struct cl_ctx *ctx, uint8_t *req, size_t cap, size
 
 static const struct cl_verb cl_verbs[] = {
     {{"secret", NULL, NULL}, 1, 1, 1, CL_VF_LOCAL, 0, 0, NULL, enc_secret, NULL, help_secret},
+    {{"backup", "export", NULL}, 2, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_backup_export, NULL,
+     help_backup_export},
     {{"user", NULL, NULL}, 1, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_user, NULL, help_user},
     {{"init", NULL, NULL}, 1, 1, 1, 0, CLUSTER_OP_INIT, 30000, parse_flag_init, enc_init, prt_init, help_init},
     {{"node", "add", NULL}, 2, 2, 2, 0, CLUSTER_OP_NODE_ADD, 30000, NULL, enc_node_add, prt_node_add, help_node_add},
