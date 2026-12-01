@@ -49,6 +49,14 @@ typedef struct eng eng;
  * Databases of older versions are refused: 8 is carried over by `tsdb DIR upgrade` (its parts keep their v8
  * headers, parts_v8=1), 9 (0.10.x) and older by export with the release that wrote them and import here. */
 #define FORMAT_VERSION 10
+#ifdef TSDB_TEST_BUMP_FORMAT_DISK
+#if !defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE)
+#error "TSDB_TEST_BUMP_FORMAT_DISK must not be enabled in release builds"
+#endif
+enum { FORMAT_VERSION_BUMPED = FORMAT_VERSION + 1 };
+#undef FORMAT_VERSION
+# define FORMAT_VERSION FORMAT_VERSION_BUMPED
+#endif
 #define PREV_FORMAT_VERSION 8      /* the one format `tsdb DIR upgrade` carries over in place */
 #define EXPORT_ONLY_FORMAT_VERSION 9 /* 0.10.x's: refused at open and by upgrade, named in the message (export) */
 #define PART_HDR_V8 24 /* the header of a part written at format 8 */

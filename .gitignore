@@ -27,3 +27,5 @@ __pycache__/
 /bench-results/
 /build-bench/
 /build-bench-portable/
+/build-upgrade/
+/build-upgrade-base/

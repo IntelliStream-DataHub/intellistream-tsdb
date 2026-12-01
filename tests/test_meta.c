@@ -859,7 +859,11 @@ static void test_replica_set(void)
         uint8_t *img;
         size_t len;
         meta_snapshot_encode(&m, &img, &len);
+#ifdef TSDB_TEST_BUMP_FORMAT_META
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 14);
+#else
         CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 13);
+#endif
         struct meta_state back;
         meta_init(&back);
         CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
@@ -3262,7 +3266,11 @@ static void test_r14_settings(void)
         uint8_t *img = NULL;
         size_t len = 0;
         CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
+#ifdef TSDB_TEST_BUMP_FORMAT_META
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 14);
+#else
         CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 13);
+#endif
         struct meta_state back;
         meta_init(&back);
         CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
@@ -3506,7 +3514,11 @@ static void test_p1_meta(void)
         uint8_t *img = NULL;
         size_t len = 0;
         CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
-        CHECK(meta_snapshot_version(img, len) == 13);
+#ifdef TSDB_TEST_BUMP_FORMAT_META
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 14);
+#else
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 13);
+#endif
         struct meta_state back;
         meta_init(&back);
         meta_set_max_level(&back, 2);
@@ -3715,6 +3727,13 @@ static void find_tests_data_dir(const char *argv0, char *out, size_t cap)
 
 static void test_golden_snapshot(const char *argv0)
 {
+#if defined(TSDB_TEST_BUMP) || defined(TSDB_TEST_BUMP_FORMAT_DISK) || defined(TSDB_TEST_BUMP_FORMAT_META) || \
+    defined(TSDB_TEST_BUMP_FORMAT_PEER)
+    (void)argv0;
+    (void)find_tests_data_dir;
+    printf("test_golden_snapshot: skipped (TSDB_TEST_BUMP* build)\n");
+    return;
+#else
     char ddir[PATH_MAX];
     find_tests_data_dir(argv0, ddir, sizeof ddir);
     DIR *dp = opendir(ddir);
@@ -3800,6 +3819,7 @@ static void test_golden_snapshot(const char *argv0)
     free(reenc);
     free(raw);
     meta_free(&dec);
+#endif
 }
 
 static void test_shared(void)

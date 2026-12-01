@@ -69,7 +69,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if (defined(TSDB_TEST_BUMP) || defined(TSDB_TEST_BUMP_FORMAT_DISK) || defined(TSDB_TEST_BUMP_FORMAT_META) || \
+     defined(TSDB_TEST_BUMP_FORMAT_PEER)) &&                                                                  \
+    (!defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE))
+#error "TSDB_TEST_BUMP* must not be enabled in release builds (requires TSDB_TEST_HOOKS)"
+#endif
+
 #define META_LEVEL 1 /* the operation level this build applies (INIT and the snapshot carry the cluster's) */
+#ifdef TSDB_TEST_BUMP
+enum { META_LEVEL_BUMPED = META_LEVEL + 1 };
+#undef META_LEVEL
+# define META_LEVEL META_LEVEL_BUMPED
+#endif
 #define META_ADDR_MAX 128
 #define META_RACK_MAX 64
 #define META_NAME_MAX 64
@@ -838,6 +849,11 @@ int meta_snapshot_encode(const struct meta_state *m, uint8_t **out, size_t *len)
 /* The snapshot format (meta.c has its history). Until 1.0 a change of the state's layout bumps it, and an image of
  * another version is refused (a window upgrade, E39/E40). */
 #define META_SNAP_VERSION 13
+#ifdef TSDB_TEST_BUMP_FORMAT_META
+enum { META_SNAP_VERSION_BUMPED = META_SNAP_VERSION + 1 };
+#undef META_SNAP_VERSION
+# define META_SNAP_VERSION META_SNAP_VERSION_BUMPED
+#endif
 /* 1 when the entry is one of a build of metadata snapshot version 12 or older (its magic): meta_apply says
  * META_ERR_FORMAT for it, and the caller names both versions. */
 int meta_entry_older(const void *data, size_t len);
