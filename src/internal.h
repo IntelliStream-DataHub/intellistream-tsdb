@@ -1537,6 +1537,11 @@ typedef struct memtable {
 } memtable;
 
 extern void (*mt_test_unref_hook)(const memtable *m); /* test hook (tests/test_flush_tail.c): runs on last mt_unref */
+#ifdef TSDB_TEST_HOOKS
+extern uint64_t mt_test_big_live; /* live mt_big blocks across memtables (tests/test_flush_tail.c) */
+int mt_arena_mutant_parse(const char *name);
+void mt_arena_mutant_set(int mut);
+#endif
 
 /* Rows of one series copied out of a memtable: sorted, unique by ts; v in
  * slots of the series' type. */

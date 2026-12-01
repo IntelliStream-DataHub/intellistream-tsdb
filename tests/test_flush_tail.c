@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #ifndef __APPLE__
 #include <sys/mman.h>
@@ -179,15 +180,134 @@ extern int (*mt_test_reserve_fail)(uint32_t id);
 static uint32_t ft_fail_id;
 static int ft_fail_cb(uint32_t id) { return id == ft_fail_id; }
 
+static size_t free_blk_len(const memtable *m, unsigned cls)
+{
+    void *slow = m->free_blk[cls];
+    void *fast = slow;
+    size_t len = 0;
+    while (slow) {
+        len++;
+        if (len > 1000000) {
+            CHECK(0 && "free_blk overflow");
+            return len;
+        }
+        void *next_s = NULL;
+        memcpy(&next_s, slow, sizeof(void *));
+        slow = next_s;
+        if (fast) {
+            void *f1 = NULL;
+            memcpy(&f1, fast, sizeof(void *));
+            fast = NULL;
+            if (f1)
+                memcpy(&fast, f1, sizeof(void *));
+            if (slow && slow == fast) {
+                CHECK(0 && "free_blk cycle");
+                return len;
+            }
+        }
+    }
+    return len;
+}
+
+static size_t big_blk_count(const memtable *m)
+{
+    size_t n = 0;
+    for (const mt_big *b = m->big_head; b; b = b->next) {
+        n++;
+        if (n > 1000000) {
+            CHECK(0 && "big_head overflow");
+            return n;
+        }
+    }
+    return n;
+}
+
+static size_t chunk_used_total(const memtable *m, size_t *chunks_out)
+{
+    size_t used = 0, cnt = 0;
+    for (const mt_chunk *c = m->chunks; c; c = c->next) {
+        used += c->used;
+        cnt++;
+        if (cnt > 1000000) {
+            CHECK(0 && "chunks overflow");
+            break;
+        }
+    }
+    if (chunks_out)
+        *chunks_out = cnt;
+    return used;
+}
+
+static void verify_series_rows(const memtable *m, uint32_t id, size_t n, uint8_t want_lgcap, const int64_t *exp_ts,
+                               const double *exp_val, const uint64_t *exp_lsn, bool check_visible)
+{
+    CHECK(id < m->scap);
+    if (id >= m->scap)
+        return;
+    const mt_series *s = &m->s[id];
+    CHECK(s->n == n);
+    CHECK(s->lgcap == want_lgcap);
+    if (s->n != n)
+        return;
+    for (size_t k = 0; k < n; k++) {
+        uint64_t want_slot;
+        memcpy(&want_slot, &exp_val[k], 8);
+        if (s->ts[k] != exp_ts[k] || s->v[k] != want_slot || s->lsn[k] != exp_lsn[k]) {
+            fprintf(stderr,
+                    "series %u row %zu mismatch: got (ts=%lld v=0x%llx lsn=%llu) want (ts=%lld v=0x%llx lsn=%llu)\n",
+                    id, k, (long long)s->ts[k], (unsigned long long)s->v[k], (unsigned long long)s->lsn[k],
+                    (long long)exp_ts[k], (unsigned long long)want_slot, (unsigned long long)exp_lsn[k]);
+            CHECK(0);
+            break;
+        }
+    }
+    mem_run r = {0};
+    CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, UINT64_MAX, &r) == 0 && r.n == n);
+    if (r.n == n) {
+        for (size_t k = 0; k < n; k++) {
+            double got_v;
+            memcpy(&got_v, r.v + k * 8, 8);
+            if (r.ts[k] != exp_ts[k] || got_v != exp_val[k]) {
+                fprintf(stderr, "series %u mt_collect row %zu mismatch\n", id, k);
+                CHECK(0);
+                break;
+            }
+        }
+    }
+    mem_run_free(&r);
+    if (check_visible && n > 0) {
+        CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, exp_lsn[0] - 1, &r) == 0 && r.n == 0);
+        mem_run_free(&r);
+        const size_t cuts[] = {0, 3, 7, 15, 19, 31, 63, 99, 127, 255, 1023, 4095, n / 2, n - 1};
+        for (size_t ci = 0; ci < sizeof(cuts) / sizeof(cuts[0]); ci++) {
+            size_t k = cuts[ci];
+            if (k >= n)
+                continue;
+            CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, exp_lsn[k], &r) == 0 && r.n == k + 1);
+            if (r.n == k + 1) {
+                double v0, vk;
+                memcpy(&v0, r.v, 8);
+                memcpy(&vk, r.v + k * 8, 8);
+                CHECK(r.ts[0] == exp_ts[0] && v0 == exp_val[0]);
+                CHECK(r.ts[k] == exp_ts[k] && vk == exp_val[k]);
+            }
+            mem_run_free(&r);
+        }
+    }
+}
+
 static void test_arena_high_cardinality(void)
 {
     const uint32_t NS = 250000;
+#ifdef TSDB_TEST_HOOKS
+    uint64_t big_live0 = __atomic_load_n(&mt_test_big_live, __ATOMIC_RELAXED);
+#endif
     long r0 = rss();
     memtable *m = mt_new(1);
     CHECK(m != NULL);
     for (uint32_t id = 0; id < NS; id++) {
         int64_t ts = 1000 + (int64_t)id;
-        double val = (double)id * 0.25;
+        double val = (double)(id + 1) * 0.25;
         uint64_t slot;
         memcpy(&slot, &val, 8);
         CHECK(mt_add(m, NULL, id, &ts, &slot, 8, 1, (uint64_t)id + 1, TSDB_FLOAT64) == 0);
@@ -199,60 +319,277 @@ static void test_arena_high_cardinality(void)
         if (grown >= (96l << 20))
             fprintf(stderr, "  250K-series memtable made %ld MiB resident (want < 96 MiB)\n", grown >> 20);
     }
-    /* Grow a subset of series through slab classes (4 -> 8 -> 16 -> 64) and verify free-list reuse & values */
+    /* Grow a subset of series through slab classes (4 -> 8 -> 16 -> 32) and verify free-list reuse & values */
     for (uint32_t r = 1; r < 20; r++) {
         for (uint32_t id = 0; id < 1000; id++) {
             int64_t ts = 1000 + (int64_t)id + (int64_t)r * 1000000LL;
-            double val = (double)id + (double)r;
+            double val = (double)(id + 1) + (double)r * 0.5;
             uint64_t slot;
             memcpy(&slot, &val, 8);
-            CHECK(mt_add(m, NULL, id, &ts, &slot, 8, 1, (uint64_t)NS + r * 1000 + id, TSDB_FLOAT64) == 0);
+            uint64_t lsn = (uint64_t)NS + (uint64_t)(r - 1) * 1000ULL + (uint64_t)id + 1ULL;
+            CHECK(mt_add(m, NULL, id, &ts, &slot, 8, 1, lsn, TSDB_FLOAT64) == 0);
         }
     }
+
+    uint64_t next_lsn = (uint64_t)NS + 19ULL * 1000ULL + 1ULL;
+
+    /* Grow s0 (id=1000) past all slab classes (4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 256) so every slab
+     * free list (including 32, 64, 128) holds a recycled block before interleaved series pop them. */
+    const uint32_t s0_id = 1000;
+    const size_t s0_n = 130;
+    int64_t s0_ts[130];
+    double s0_val[130];
+    uint64_t s0_lsn[130];
+    s0_ts[0] = 1000 + (int64_t)s0_id;
+    s0_val[0] = (double)(s0_id + 1) * 0.25;
+    s0_lsn[0] = (uint64_t)s0_id + 1;
+    for (size_t k = 1; k < s0_n; k++) {
+        s0_ts[k] = 20000000LL + (int64_t)k * 100;
+        s0_val[k] = 10000.0 + (double)k * 1.25;
+        s0_lsn[k] = next_lsn++;
+        uint64_t slot;
+        memcpy(&slot, &s0_val[k], 8);
+        CHECK(mt_add(m, NULL, s0_id, &s0_ts[k], &slot, 8, 1, s0_lsn[k], TSDB_FLOAT64) == 0);
+    }
+
+    /* Grow pairs of series interleaved through every slab class (4 -> 8 -> 16 -> 32 -> 64 -> 128) so
+     * blocks freed onto free_blk[cls] are immediately popped and reused across distinct series. */
+    const uint32_t inter_ids[4] = {1001, 1002, NS + 10, NS + 11};
+    const size_t inter_n = 100;
+    int64_t (*inter_ts)[100] = calloc(4, sizeof *inter_ts);
+    double (*inter_val)[100] = calloc(4, sizeof *inter_val);
+    uint64_t (*inter_lsn)[100] = calloc(4, sizeof *inter_lsn);
+    CHECK(inter_ts && inter_val && inter_lsn);
+    for (int p = 0; p < 2; p++) {
+        inter_ts[p][0] = 1000 + (int64_t)inter_ids[p];
+        inter_val[p][0] = (double)(inter_ids[p] + 1) * 0.25;
+        inter_lsn[p][0] = (uint64_t)inter_ids[p] + 1;
+    }
+    for (size_t k = 1; k < inter_n; k++) {
+        for (int p = 0; p < 2; p++) {
+            inter_ts[p][k] = 30000000LL + (int64_t)p * 1000000LL + (int64_t)k * 17;
+            inter_val[p][k] = (double)(p + 1) * 500.0 + (double)k * 0.75;
+            inter_lsn[p][k] = next_lsn++;
+            uint64_t slot;
+            memcpy(&slot, &inter_val[p][k], 8);
+            CHECK(mt_add(m, NULL, inter_ids[p], &inter_ts[p][k], &slot, 8, 1, inter_lsn[p][k], TSDB_FLOAT64) == 0);
+        }
+    }
+    for (size_t k = 0; k < inter_n; k++) {
+        for (int p = 2; p < 4; p++) {
+            inter_ts[p][k] = 40000000LL + (int64_t)p * 1000000LL + (int64_t)k * 19;
+            inter_val[p][k] = (double)(p + 1) * 700.0 + (double)k * 0.375;
+            inter_lsn[p][k] = next_lsn++;
+            uint64_t slot;
+            memcpy(&slot, &inter_val[p][k], 8);
+            CHECK(mt_add(m, NULL, inter_ids[p], &inter_ts[p][k], &slot, 8, 1, inter_lsn[p][k], TSDB_FLOAT64) == 0);
+        }
+    }
+
     /* Grow two series past MT_ARENA_MAX_LG (128 -> 256 -> ... -> 16384) to exercise mt_big allocation and growth */
     const uint32_t big_ids[2] = {5, 123456};
+    const size_t big_init[2] = {20, 1};
+    const size_t big_add = 10000;
+    const size_t big_max = 20 + big_add;
+    int64_t (*big_ts)[10020] = calloc(2, sizeof *big_ts);
+    double (*big_val)[10020] = calloc(2, sizeof *big_val);
+    uint64_t (*big_lsn)[10020] = calloc(2, sizeof *big_lsn);
+    CHECK(big_ts && big_val && big_lsn);
+    /* Seed pre-existing rows of big_ids[0] (5, which had 20 rows) and big_ids[1] (123456, which had 1 row) */
+    big_ts[0][0] = 1000 + (int64_t)big_ids[0];
+    big_val[0][0] = (double)(big_ids[0] + 1) * 0.25;
+    big_lsn[0][0] = (uint64_t)big_ids[0] + 1;
+    for (uint32_t r = 1; r < 20; r++) {
+        big_ts[0][r] = 1000 + (int64_t)big_ids[0] + (int64_t)r * 1000000LL;
+        big_val[0][r] = (double)(big_ids[0] + 1) + (double)r * 0.5;
+        big_lsn[0][r] = (uint64_t)NS + (uint64_t)(r - 1) * 1000ULL + (uint64_t)big_ids[0] + 1ULL;
+    }
+    big_ts[1][0] = 1000 + (int64_t)big_ids[1];
+    big_val[1][0] = (double)(big_ids[1] + 1) * 0.25;
+    big_lsn[1][0] = (uint64_t)big_ids[1] + 1;
+
     for (int b = 0; b < 2; b++) {
         uint32_t id = big_ids[b];
-        for (uint32_t j = 0; j < 10000; j++) {
-            int64_t ts = 100000000LL + (int64_t)j * 10;
-            double val = (double)(b * 100000 + j);
+        size_t base_n = big_init[b];
+        for (uint32_t j = 0; j < big_add; j++) {
+            size_t idx = base_n + j;
+            big_ts[b][idx] = 100000000LL + (int64_t)j * 10;
+            big_val[b][idx] = (double)((b + 1) * 100000 + (int)j + 1);
+            big_lsn[b][idx] = next_lsn++;
             uint64_t slot;
-            memcpy(&slot, &val, 8);
-            CHECK(mt_add(m, NULL, id, &ts, &slot, 8, 1, 0, TSDB_FLOAT64) == 0);
+            memcpy(&slot, &big_val[b][idx], 8);
+            CHECK(mt_add(m, NULL, id, &big_ts[b][idx], &slot, 8, 1, big_lsn[b][idx], TSDB_FLOAT64) == 0);
         }
     }
-    /* Verify samples across 1-row, 20-row, and 10000+-row series */
-    CHECK(has(m, 249999, 1000 + 249999, 249999.0 * 0.25));
-    CHECK(has(m, 50000, 1000 + 50000, 50000.0 * 0.25));
-    {
-        mem_run r = {0};
-        CHECK(mt_collect(m, 42, 8, INT64_MIN, INT64_MAX, UINT64_MAX, &r) == 0 && r.n == 20);
-        if (r.n == 20) {
-            double y;
-            memcpy(&y, r.v + 19 * 8, 8);
-            CHECK(y == 42.0 + 19.0);
+    (void)big_max;
+
+    /* Verify EVERY row (ts, v, lsn) of all 1000 20-row series (except id=5 which grew further into big_ids[0]) */
+    for (uint32_t id = 0; id < 1000; id++) {
+        if (id == big_ids[0])
+            continue;
+        const mt_series *s = &m->s[id];
+        CHECK(s->n == 20 && s->lgcap == 6);
+        if (s->n != 20)
+            continue;
+        for (uint32_t r = 0; r < 20; r++) {
+            int64_t want_ts = 1000 + (int64_t)id + (int64_t)r * 1000000LL;
+            double want_val = r == 0 ? (double)(id + 1) * 0.25 : (double)(id + 1) + (double)r * 0.5;
+            uint64_t want_lsn =
+                r == 0 ? (uint64_t)id + 1 : (uint64_t)NS + (uint64_t)(r - 1) * 1000ULL + (uint64_t)id + 1ULL;
+            uint64_t want_slot;
+            memcpy(&want_slot, &want_val, 8);
+            if (s->ts[r] != want_ts || s->v[r] != want_slot || s->lsn[r] != want_lsn) {
+                fprintf(stderr, "20-row series %u row %u mismatch\n", id, r);
+                CHECK(0);
+                break;
+            }
         }
-        mem_run_free(&r);
     }
+
+    /* Verify representative 20-row series via mt_collect with visible LSN cutpoints */
     {
-        mem_run r = {0};
-        CHECK(mt_collect(m, big_ids[1], 8, INT64_MIN, INT64_MAX, UINT64_MAX, &r) == 0 && r.n == 10001);
-        if (r.n == 10001) {
-            double y;
-            memcpy(&y, r.v + 10000 * 8, 8);
-            CHECK(y == 100000.0 + 9999.0);
+        int64_t exp_t[20];
+        double exp_v[20];
+        uint64_t exp_l[20];
+        uint32_t check_ids[3] = {0, 42, 999};
+        for (int ci = 0; ci < 3; ci++) {
+            uint32_t id = check_ids[ci];
+            for (uint32_t r = 0; r < 20; r++) {
+                exp_t[r] = 1000 + (int64_t)id + (int64_t)r * 1000000LL;
+                exp_v[r] = r == 0 ? (double)(id + 1) * 0.25 : (double)(id + 1) + (double)r * 0.5;
+                exp_l[r] =
+                    r == 0 ? (uint64_t)id + 1 : (uint64_t)NS + (uint64_t)(r - 1) * 1000ULL + (uint64_t)id + 1ULL;
+            }
+            verify_series_rows(m, id, 20, 6, exp_t, exp_v, exp_l, true);
         }
-        mem_run_free(&r);
     }
-    /* Rollback test: failing reservation of a new series frees newly registered arena blocks cleanly */
+
+    /* Verify untouched 1-row series across the memtable */
+    CHECK(has(m, 249999, 1000 + 249999, 250000.0 * 0.25));
+    CHECK(has(m, 50000, 1000 + 50000, 50001.0 * 0.25));
+    for (uint32_t id = 1003; id < NS; id++) {
+        if (id == big_ids[1])
+            continue;
+        const mt_series *s = &m->s[id];
+        int64_t want_ts = 1000 + (int64_t)id;
+        double want_val = (double)(id + 1) * 0.25;
+        uint64_t want_slot;
+        memcpy(&want_slot, &want_val, 8);
+        if (s->n != 1 || s->lgcap != 3 || s->ts[0] != want_ts || s->v[0] != want_slot ||
+            s->lsn[0] != (uint64_t)id + 1) {
+            fprintf(stderr, "1-row series %u mismatch\n", id);
+            CHECK(0);
+            break;
+        }
+    }
+
+    /* Verify EVERY row of s0 (4->256), all 4 interleaved series (4->128), and both mt_big series (128->16384) */
+    verify_series_rows(m, s0_id, s0_n, 9, s0_ts, s0_val, s0_lsn, true);
+    for (int p = 0; p < 4; p++)
+        verify_series_rows(m, inter_ids[p], inter_n, 8, inter_ts[p], inter_val[p], inter_lsn[p], p == 0 || p == 2);
+    for (int b = 0; b < 2; b++)
+        verify_series_rows(m, big_ids[b], big_init[b] + big_add, 15, big_ts[b], big_val[b], big_lsn[b], true);
+
+    free(inter_ts);
+    free(inter_val);
+    free(inter_lsn);
+    free(big_ts);
+    free(big_val);
+    free(big_lsn);
+
+    /* Rollback test: repeated failing mt_reserve_rows across both slab and mt_big blocks must leak 0 blocks */
     {
-        uint32_t rids[3] = {NS + 1, NS + 2, NS + 3};
-        ft_fail_id = NS + 3;
+        uint32_t rids[3] = {NS + 20, NS + 21, NS + 22};
+        ft_fail_id = NS + 22;
         mt_test_reserve_fail = ft_fail_cb;
-        CHECK(mt_reserve_rows(m, rids, 0, 3) == TSDB_ERR_NOMEM);
+
+        size_t free0_before = free_blk_len(m, 0);
+        size_t chunks_before = 0;
+        size_t used_before = chunk_used_total(m, &chunks_before);
+        for (int iter = 0; iter < 1000; iter++) {
+            CHECK(mt_reserve_rows(m, rids, 0, 3) == TSDB_ERR_NOMEM);
+            CHECK(m->s[NS + 20].lgcap == 0 && m->s[NS + 21].lgcap == 0 && m->s[NS + 22].lgcap == 0);
+            if (iter == 0 || iter == 999) {
+                size_t chunks_now = 0;
+                CHECK(free_blk_len(m, 0) == free0_before);
+                CHECK(chunk_used_total(m, &chunks_now) == used_before && chunks_now == chunks_before);
+            }
+            if (failures)
+                break;
+        }
+
+        /* Now force NS + 20 to grow 0 -> 256 (mt_big) before NS + 22 fails, and verify rollback frees mt_big */
+        uint32_t big_rids[201];
+        for (size_t k = 0; k < 200; k++)
+            big_rids[k] = NS + 20;
+        big_rids[200] = NS + 22;
+
+        size_t big_before = big_blk_count(m);
+        size_t free_before[MT_SLAB_N];
+        for (unsigned c = 0; c < MT_SLAB_N; c++)
+            free_before[c] = free_blk_len(m, c);
+        used_before = chunk_used_total(m, &chunks_before);
+#ifdef TSDB_TEST_HOOKS
+        uint64_t live_before = __atomic_load_n(&mt_test_big_live, __ATOMIC_RELAXED);
+#endif
+
+        for (int iter = 0; iter < 1000; iter++) {
+            CHECK(mt_reserve_rows(m, big_rids, 0, 201) == TSDB_ERR_NOMEM);
+            CHECK(m->s[NS + 20].lgcap == 0 && m->s[NS + 22].lgcap == 0);
+            if (iter == 0 || iter == 999) {
+                CHECK(big_blk_count(m) == big_before);
+#ifdef TSDB_TEST_HOOKS
+                CHECK(__atomic_load_n(&mt_test_big_live, __ATOMIC_RELAXED) == live_before);
+#endif
+                for (unsigned c = 0; c < MT_SLAB_N; c++)
+                    CHECK(free_blk_len(m, c) == free_before[c]);
+                size_t chunks_now = 0;
+                CHECK(chunk_used_total(m, &chunks_now) == used_before && chunks_now == chunks_before);
+            }
+            if (failures)
+                break;
+        }
         mt_test_reserve_fail = NULL;
-        CHECK(m->s[NS + 1].lgcap == 0 && m->s[NS + 2].lgcap == 0 && m->s[NS + 3].lgcap == 0);
     }
+    mt_unref(m);
+#ifdef TSDB_TEST_HOOKS
+    CHECK(__atomic_load_n(&mt_test_big_live, __ATOMIC_RELAXED) == big_live0);
+#endif
+}
+
+static void measure_buf_lock_stall(void)
+{
+    const size_t N16 = ((size_t)1 << 24) + 1; /* crosses 8M->16M and 16M->32M */
+    const size_t N32 = ((size_t)1 << 25) + 1; /* crosses 32M->64M too */
+    memtable *m = mt_new(1);
+    CHECK(m != NULL);
+    uint64_t worst_ns = 0;
+    size_t worst_at = 0;
+    uint64_t next_lsn = 1;
+    printf("measure_buf_lock_stall: growing one series via single-row mt_add up to %zu rows:\n", N32);
+    for (size_t i = 0; i < N32; i++) {
+        int64_t ts = 1000000000LL + (int64_t)i;
+        double val = (double)(i + 1);
+        uint64_t slot;
+        memcpy(&slot, &val, 8);
+        struct timespec t0, t1;
+        int is_pow2 = (i >= ((size_t)1 << 19)) && ((i & (i - 1)) == 0);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        CHECK(mt_add(m, NULL, 0, &ts, &slot, 8, 1, next_lsn++, TSDB_FLOAT64) == 0);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        uint64_t dt = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+        if (dt > worst_ns) {
+            worst_ns = dt;
+            worst_at = i;
+        }
+        if (is_pow2) {
+            printf("  growth at row %zu (cap %zu -> %zu, copy %.1f MiB): %.3f ms\n", i, i, i * 2,
+                   (double)(i * 24) / (1024.0 * 1024.0), (double)dt / 1e6);
+        }
+        if (i == N16 - 1)
+            printf("  worst single mt_add up to 16M+1 rows: %.3f ms (at row %zu)\n", (double)worst_ns / 1e6, worst_at);
+    }
+    printf("  worst single mt_add up to 32M+1 rows: %.3f ms (at row %zu)\n", (double)worst_ns / 1e6, worst_at);
     mt_unref(m);
 }
 
@@ -462,8 +799,36 @@ static void test_scratch_reuse(const char *base)
 
 int main(int argc, char **argv)
 {
-    const char *base = argc > 1 ? argv[1] : "/tmp";
+    const char *base = "/tmp";
+    const char *mut_name = NULL;
+    int measure = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--mutant") == 0 && i + 1 < argc) {
+            mut_name = argv[++i];
+        } else if (strcmp(argv[i], "--measure") == 0) {
+            measure = 1;
+        } else {
+            base = argv[i];
+        }
+    }
+    if (mut_name) {
+#ifdef TSDB_TEST_HOOKS
+        int m = mt_arena_mutant_parse(mut_name);
+        if (m < 0) {
+            fprintf(stderr, "test_flush_tail: unknown mutant '%s'\n", mut_name);
+            return 2;
+        }
+        mt_arena_mutant_set(m);
+#else
+        fprintf(stderr, "test_flush_tail: mutants require TSDB_TEST_HOOKS\n");
+        return 2;
+#endif
+    }
     th_watchdog("test_flush_tail", 1200);
+    if (measure) {
+        measure_buf_lock_stall();
+        return failures ? 1 : 0;
+    }
     test_series_array();
 #ifndef OLD_CODE
     test_free_big();

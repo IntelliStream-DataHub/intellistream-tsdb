@@ -141,6 +141,59 @@ static int mt_s_grow(memtable *m, uint32_t cap)
 #define MT_CHUNK_MIN ((size_t)64 << 10)  /* 64 KiB: small memtables stay small */
 #define MT_CHUNK_MAX ((size_t)4 << 20)   /* 4 MiB: 1M series x 4 rows (~96 MiB) = ~26 chunks */
 
+#ifdef TSDB_TEST_HOOKS
+enum {
+    MT_ARENA_MUT_NONE = 0,
+    MT_ARENA_MUT_NOV = 1,
+    MT_ARENA_MUT_NOLSN = 2,
+    MT_ARENA_MUT_NOPOP = 3,
+    MT_ARENA_MUT_FREEEARLY = 4,
+    MT_ARENA_MUT_ROLLBACKLEAK = 5,
+};
+static int mt_arena_mut = -1;
+uint64_t mt_test_big_live;
+
+int mt_arena_mutant_parse(const char *name)
+{
+    if (!name || !*name || strcmp(name, "none") == 0)
+        return MT_ARENA_MUT_NONE;
+    if (strcmp(name, "arenanov") == 0)
+        return MT_ARENA_MUT_NOV;
+    if (strcmp(name, "arenanolsn") == 0)
+        return MT_ARENA_MUT_NOLSN;
+    if (strcmp(name, "arenanopop") == 0)
+        return MT_ARENA_MUT_NOPOP;
+    if (strcmp(name, "arenafreeearly") == 0)
+        return MT_ARENA_MUT_FREEEARLY;
+    if (strcmp(name, "arenarollbackleak") == 0)
+        return MT_ARENA_MUT_ROLLBACKLEAK;
+    return -1;
+}
+
+void mt_arena_mutant_set(int mut)
+{
+    __atomic_store_n(&mt_arena_mut, mut, __ATOMIC_RELEASE);
+}
+
+static int mt_arena_mutant_get(void)
+{
+    int m = __atomic_load_n(&mt_arena_mut, __ATOMIC_ACQUIRE);
+    if (m >= 0)
+        return m;
+    const char *e = getenv("TSDB_ARENA_MUTANT");
+    int parsed = MT_ARENA_MUT_NONE;
+    if (e && *e) {
+        parsed = mt_arena_mutant_parse(e);
+        if (parsed < 0) {
+            fprintf(stderr, "tsdb: TSDB_ARENA_MUTANT=%s names no mutant: exiting with status 2\n", e);
+            _exit(2);
+        }
+    }
+    __atomic_store_n(&mt_arena_mut, parsed, __ATOMIC_RELEASE);
+    return parsed;
+}
+#endif
+
 /* Allocates one packed row block (ts[cap], v[cap], lsn[cap]) from the memtable's arena (for cap <= 128) or as a
  * standalone mt_big block. Does not zero fresh chunks: under buf_lock only the 32-byte header and the requested block
  * are touched, keeping page faults incremental. */
@@ -150,7 +203,12 @@ static void *mt_blk_alloc(memtable *m, size_t cap, uint8_t lg)
         unsigned cls = lg - MT_INIT_LG;
         if (m->free_blk[cls]) {
             void *p = m->free_blk[cls];
+#ifdef TSDB_TEST_HOOKS
+            if (mt_arena_mutant_get() != MT_ARENA_MUT_NOPOP)
+                memcpy(&m->free_blk[cls], p, sizeof(void *));
+#else
             memcpy(&m->free_blk[cls], p, sizeof(void *));
+#endif
             return p;
         }
         size_t bytes = cap * MT_ROW_BYTES;
@@ -184,6 +242,9 @@ static void *mt_blk_alloc(memtable *m, size_t cap, uint8_t lg)
     if (m->big_head)
         m->big_head->prev = b;
     m->big_head = b;
+#ifdef TSDB_TEST_HOOKS
+    __atomic_fetch_add(&mt_test_big_live, 1, __ATOMIC_RELAXED);
+#endif
     return b->data;
 }
 
@@ -202,6 +263,9 @@ static void mt_blk_free(memtable *m, void *blk, uint8_t lg)
         m->big_head = b->next;
     if (b->next)
         b->next->prev = b->prev;
+#ifdef TSDB_TEST_HOOKS
+    __atomic_fetch_sub(&mt_test_big_live, 1, __ATOMIC_RELAXED);
+#endif
     tsdb_free_big(b, b->bytes);
 }
 
@@ -216,6 +280,9 @@ void mt_unref(memtable *m)
         hook(m);
     for (mt_big *b = m->big_head, *nx; b; b = nx) {
         nx = b->next;
+#ifdef TSDB_TEST_HOOKS
+        __atomic_fetch_sub(&mt_test_big_live, 1, __ATOMIC_RELAXED);
+#endif
         tsdb_free_big(b, b->bytes);
     }
     for (mt_chunk *c = m->chunks, *nx; c; c = nx) {
@@ -281,12 +348,29 @@ static int mt_reserve_to(memtable *m, uint32_t id, size_t extra)
     uint64_t *v = (uint64_t *)((uint8_t *)(t + cap) + pad);
     uint64_t *l = (uint64_t *)((uint8_t *)(v + cap) + pad);
     if (s->lgcap != 0) {
+#ifdef TSDB_TEST_HOOKS
+        int mut = mt_arena_mutant_get();
+        if (mut == MT_ARENA_MUT_FREEEARLY)
+            mt_blk_free(m, s->ts, s->lgcap);
+#endif
         if (s->n) {
             memcpy(t, s->ts, (size_t)s->n * sizeof *t);
+#ifdef TSDB_TEST_HOOKS
+            if (mut != MT_ARENA_MUT_NOV)
+                memcpy(v, s->v, (size_t)s->n * sizeof *v);
+            if (mut != MT_ARENA_MUT_NOLSN)
+                memcpy(l, s->lsn, (size_t)s->n * sizeof *l);
+#else
             memcpy(v, s->v, (size_t)s->n * sizeof *v);
             memcpy(l, s->lsn, (size_t)s->n * sizeof *l);
+#endif
         }
+#ifdef TSDB_TEST_HOOKS
+        if (mut != MT_ARENA_MUT_FREEEARLY)
+            mt_blk_free(m, s->ts, s->lgcap);
+#else
         mt_blk_free(m, s->ts, s->lgcap);
+#endif
     } else {
         m->ids[m->nids++] = id;
         s->sorted = true;
@@ -345,8 +429,13 @@ int mt_reserve_rows(memtable *m, const uint32_t *series, uint32_t cs, size_t n)
             mt_unreserve(m, series, k);
             for (uint32_t i = nids0; i < m->nids; i++) {
                 mt_series *s = &m->s[m->ids[i]];
+#ifdef TSDB_TEST_HOOKS
+                if (s->lgcap && mt_arena_mutant_get() != MT_ARENA_MUT_ROLLBACKLEAK)
+                    mt_blk_free(m, s->ts, s->lgcap);
+#else
                 if (s->lgcap)
                     mt_blk_free(m, s->ts, s->lgcap);
+#endif
                 s->ts = NULL, s->v = NULL, s->lsn = NULL;
                 s->lgcap = 0;
             }

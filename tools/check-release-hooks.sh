@@ -46,6 +46,12 @@ FORBIDDEN_STRINGS=(
     TSDB_DISK_DETECT_OVERRIDE
     TSDB_PLRDMA_TEST
     TSDB_PEERLINK_MUTANT
+    TSDB_ARENA_MUTANT
+    arenanov
+    arenanolsn
+    arenanopop
+    arenafreeearly
+    arenarollbackleak
     fwdnouser
     noguard
     authlocalusers
