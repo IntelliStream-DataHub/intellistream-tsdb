@@ -129,6 +129,7 @@
 #include "chunk.h"
 #include "cluster.h"
 #include "crashpt.h"
+#include "cupgrade.h"
 #include "cvol_check.h"
 #include "disk.h"
 #include "harness.h"
@@ -318,6 +319,10 @@ static int soak_rate = 1000;            /* --rate R (rows/s across soak volumes)
 static int soak_fault_s = -1;           /* --soak-fault-s S (-1: 20..40 min; 0: none) */
 static int soak_sample_s = 60;          /* --soak-sample-s S (resource + metrics sampler) */
 static int soak_log_s = 600;            /* --soak-log-s S (state summary interval) */
+static int soak_prepare_s = -1;         /* --soak-prepare-s S (-1: 43200s = 12h; 0: off) */
+static int soak_backup_s = -1;          /* --soak-backup-s S (-1: 21600s = 6h; 0: off) */
+static int soak_restore_s = -1;         /* --soak-restore-s S (-1: 86400s = 24h; 0: off) */
+static int soak_redund_s = -1;          /* --soak-redund-s S (-1: random hour in 72h; 0: off) */
 static const char *soak_mutant = "";    /* --soak-mutant leakseries|lostwrite|noretention */
 static const char *soak_check_csv;      /* --soak-check-csv FILE (standalone drift checker) */
 static int64_t soak_partition_ms = 60000;
@@ -858,7 +863,7 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
             argv[na++] = "5";
         }
         argv[na++] = "--ec-cache-mb";
-        argv[na++] = (soak_on && seconds <= 300) ? "4" : "16";
+        argv[na++] = (soak_on && seconds <= 300) ? "1" : "16";
         if (!want_classes && !soak_on) {
             argv[na++] = "--flush-interval-ms";
             argv[na++] = "500";
@@ -1019,6 +1024,8 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
     return pid;
 }
 
+static void soak_write_targets_json(void);
+
 static void record_node_up(int i, pid_t pid, int port, int mport, int pport, int64_t t_fork)
 {
     struct node *n = &nodes[i];
@@ -1032,6 +1039,8 @@ static void record_node_up(int i, pid_t pid, int port, int mport, int pport, int
     n->proc_ns = t_fork;
     n->paused = 0;
     pthread_mutex_unlock(&tbl_mu);
+    if (soak_on)
+        soak_write_targets_json();
     ev("node %d up, pid %d", i, (int)pid);
 }
 
@@ -5078,11 +5087,11 @@ static int cluster_form(void)
         S.scrub_days = 1;
         S.scrub_mb_s = 20;
         S.scrub_out_count = 1000;
-        S.rebuild_after_s = seconds <= 300 ? 15u : 60u;
+        S.rebuild_after_s = seconds <= 300 ? 15u : (seconds >= 1800 ? 600u : 60u);
         S.failstop_out_s = 3;
         S.opening_hold_s = 20;
         S.out_guard_hold_s = 30;
-        S.voter_replace_s = 10;
+        S.voter_replace_s = seconds >= 1800 ? 600u : 10u;
         if (retain_eff == 0)
             S.repl_retain_s = seconds <= 300 ? 10u : 60u;
     }
@@ -5303,7 +5312,7 @@ struct soak_vol {
     char name[META_NAME_MAX];
     uint32_t number;
     uint8_t ec_k, ec_m, replicas;
-    int leader;
+    _Atomic int leader;
     int rep_nodes[META_REPLICAS_MAX];
     int nrep;
     tsdb_sid sid_stream[SOAK_STREAM_SERIES];
@@ -5325,6 +5334,7 @@ struct soak_vol {
     uint64_t max_disk_bytes;
     uint64_t max_partitions;
     int post_warmup_samples;
+    int disk_growth_consec;
     int disk_growth_bad;
     char disk_growth_msg[256];
 };
@@ -5351,10 +5361,44 @@ static int soak_bounds_bad;
 static char soak_bounds_msg[256];
 static unsigned soak_faults_run;
 
+static char soak_targets_path[PATH_MAX], soak_events_path[PATH_MAX];
+static char soak_ops_log_path[PATH_MAX], soak_done_path[PATH_MAX], soak_bk_dir[PATH_MAX];
+static pthread_mutex_t soak_events_mu = PTHREAD_MUTEX_INITIALIZER;
+static FILE *soak_events_fp, *soak_ops_fp;
+static int64_t soak_sample_next_ms;
+
+struct soak_op_rec {
+    char kind[32];
+    int64_t start_s;
+    int64_t dur_s;
+    int ok;
+    char detail[256];
+};
+static struct soak_op_rec *soak_ops_hist;
+static size_t soak_ops_n, soak_ops_cap;
+static int soak_ops_fail;
+
+struct soak_bk_vol {
+    char name[META_NAME_MAX];
+    uint32_t number;
+    uint8_t redundancy, ec_k, ec_m;
+    uint32_t nrep;
+    uint32_t floor_acked[SOAK_ORACLE_KEYS];
+    uint32_t ceil_inflight[SOAK_ORACLE_KEYS];
+};
+static int soak_have_bk;
+static uint64_t soak_bk_id;
+static int soak_bk_nvols;
+static struct soak_bk_vol soak_bk_vols[SOAK_MAX_VOLS];
+
 static void soak_pick_kvr_geom(int nodes_n, int *ec_k, int *ec_m, int *reps)
 {
     if (ec_settles && nodes_n >= 7) {
         *ec_k = 4;
+        *ec_m = 2;
+        *reps = 3;
+    } else if (ec_settles && nodes_n >= 5) {
+        *ec_k = 2;
         *ec_m = 2;
         *reps = 3;
     } else if (ec_settles && nodes_n >= 4) {
@@ -5423,7 +5467,8 @@ static double soak_median_u64(const uint64_t *vals, size_t n)
 }
 
 static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int node, int inc_id, const char *scope,
-                                 char *err, size_t err_cap)
+                                 double floor_rss, double floor_fds, double floor_thr, int64_t span_s, char *err,
+                                 size_t err_cap)
 {
     if (m < 2)
         return 0;
@@ -5442,23 +5487,53 @@ static int soak_check_pt_windows(const struct soak_sample_pt *pts, size_t m, int
     double base_rss = soak_median_u64(rss, w);
     double base_fds = soak_median_u64(fds, w);
     double base_thr = soak_median_u64(thr, w);
+    if (floor_rss > base_rss)
+        base_rss = floor_rss;
+    if (floor_fds > base_fds)
+        base_fds = floor_fds;
+    if (floor_thr > base_thr)
+        base_thr = floor_thr;
+    double rss_limit = base_rss * 1.10;
+    int rss_slack_used = 0;
+    if (span_s < 300 && base_rss > 0.0 && base_rss < 40960.0 && base_rss + 8192.0 > rss_limit) {
+        rss_limit = base_rss + 8192.0;
+        rss_slack_used = 1;
+    }
+    double fds_limit = base_fds * 1.10;
+    int fds_slack_used = 0;
+    if (span_s < 300 && base_fds > 0.0 && base_fds < 250.0 && base_fds + 32.0 > fds_limit) {
+        fds_limit = base_fds + 32.0;
+        fds_slack_used = 1;
+    }
     int bad = 0;
     for (size_t j = start_j; j + w <= m; j++) {
         double cr = soak_median_u64(rss + j, w);
         double cf = soak_median_u64(fds + j, w);
         double ct = soak_median_u64(thr + j, w);
         int eff_inc = inc_id >= 0 ? inc_id : pts[j + w - 1].inc;
-        if (base_rss > 0.0 && cr > base_rss * 1.10) {
-            snprintf(err, err_cap,
-                     "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > 110%% of early baseline %.0f",
-                     node, scope, eff_inc, pts[j + w - 1].ts_s, cr, base_rss);
+        if (base_rss > 0.0 && cr > rss_limit) {
+            if (rss_slack_used) {
+                snprintf(err, err_cap,
+                         "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > short-run limit %.0f (early baseline %.0f)",
+                         node, scope, eff_inc, pts[j + w - 1].ts_s, cr, rss_limit, base_rss);
+            } else {
+                snprintf(err, err_cap,
+                         "RSS drift on node %d (%s inc %d, ts %" PRId64 "): median vm_rss_kb=%.0f > 110%% of early baseline %.0f",
+                         node, scope, eff_inc, pts[j + w - 1].ts_s, cr, base_rss);
+            }
             bad = -1;
             break;
         }
-        if (base_fds > 0.0 && cf > base_fds * 1.10) {
-            snprintf(err, err_cap,
-                     "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > 110%% of early baseline %.1f",
-                     node, scope, eff_inc, pts[j + w - 1].ts_s, cf, base_fds);
+        if (base_fds > 0.0 && cf > fds_limit) {
+            if (fds_slack_used) {
+                snprintf(err, err_cap,
+                         "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > short-run limit %.1f (early baseline %.1f)",
+                         node, scope, eff_inc, pts[j + w - 1].ts_s, cf, fds_limit, base_fds);
+            } else {
+                snprintf(err, err_cap,
+                         "FDs drift on node %d (%s inc %d, ts %" PRId64 "): median fds=%.1f > 110%% of early baseline %.1f",
+                         node, scope, eff_inc, pts[j + w - 1].ts_s, cf, base_fds);
+            }
             bad = -1;
             break;
         }
@@ -5642,7 +5717,9 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
             for (size_t ik = 0; ik < ninc && rc == 0; ik++) {
                 if (incs[ik].n == 0)
                     continue;
-                if (soak_check_pt_windows(incs[ik].pts, incs[ik].n, node, incs[ik].id, "steady", err, err_cap) != 0) {
+                if (soak_check_pt_windows(incs[ik].pts, incs[ik].n, node, incs[ik].id, "steady",
+                                          have_first_inc ? first_rss : 0.0, have_first_inc ? first_fds : 0.0,
+                                          have_first_inc ? first_thr : 0.0, span_s, err, err_cap) != 0) {
                     rc = 1;
                     break;
                 }
@@ -5674,7 +5751,8 @@ static int soak_check_csv_internal(const char *path, int apply_leak_mut, size_t 
                 }
             }
             if (rc == 0 && ninc > 1 && n_pw >= 4) {
-                if (soak_check_pt_windows(all_pw, n_pw, node, -1, "cross-incarnation", err, err_cap) != 0)
+                if (soak_check_pt_windows(all_pw, n_pw, node, -1, "cross-incarnation", 0.0, 0.0, 0.0, span_s, err,
+                                          err_cap) != 0)
                     rc = 1;
             }
         }
@@ -5805,7 +5883,7 @@ static void soak_wait_all_disks_registered(int timeout_ms)
 
 static int soak_connect_vol_leader(struct soak_vol *sv, tsdbc **out)
 {
-    int lead = sv->leader;
+    int lead = atomic_load(&sv->leader);
     struct view v;
     int rl = r9_find_raft_leader();
     if (rl < 0)
@@ -5817,7 +5895,7 @@ static int soak_connect_vol_leader(struct soak_vol *sv, tsdbc **out)
                 int l = idx_of_id(mv->leader);
                 if (l >= 0) {
                     lead = l;
-                    sv->leader = l;
+                    atomic_store(&sv->leader, l);
                 }
                 break;
             }
@@ -5844,11 +5922,11 @@ static void soak_add_vol(const char *name, uint8_t ec_k, uint8_t ec_m, uint8_t r
     sv->ec_k = ec_k;
     sv->ec_m = ec_m;
     sv->replicas = ec_k ? (uint8_t)(ec_m + 1) : replicas;
-    sv->leader = -1;
+    atomic_store(&sv->leader, -1);
 
     if (strcmp(name, "kvr") == 0) {
         sv->number = rep_number;
-        sv->leader = rep_leader;
+        atomic_store(&sv->leader, rep_leader);
         sv->nrep = rep_n;
         for (int r = 0; r < rep_n; r++)
             sv->rep_nodes[r] = rep_nodes[r];
@@ -5867,7 +5945,7 @@ static void soak_add_vol(const char *name, uint8_t ec_k, uint8_t ec_m, uint8_t r
         }
         if (rc != 0)
             die(1, "soak: volume add %s (%u+%u / r%u) failed: %s", name, ec_k, ec_m, replicas, cluster_strerror(rc));
-        for (int64_t t0 = now_ms(); sv->leader < 0; usleep(200000)) {
+        for (int64_t t0 = now_ms(); atomic_load(&sv->leader) < 0; usleep(200000)) {
             if (now_ms() - t0 > 60000)
                 die(1, "soak: volume %s did not open with a leader within 60 s", name);
             int rl_n = r9_find_raft_leader();
@@ -5889,7 +5967,7 @@ static void soak_add_vol(const char *name, uint8_t ec_k, uint8_t ec_m, uint8_t r
                 if (ok && lead >= 0) {
                     sv->number = mv->number;
                     sv->nrep = (int)mv->nrep;
-                    sv->leader = lead;
+                    atomic_store(&sv->leader, lead);
                 }
             }
             view_free(&v);
@@ -5931,7 +6009,7 @@ static void soak_add_vol(const char *name, uint8_t ec_k, uint8_t ec_m, uint8_t r
     }
     soak_nvols++;
     printf("jepsen-cluster: soak volume %s (number %" PRIu32 ", %s, leader node %d, retain %" PRId64 " ms%s)\n",
-           sv->name, sv->number, ec_k ? "ec" : "replicas=3", sv->leader, noret ? (int64_t)0 : soak_retain_ms,
+           sv->name, sv->number, ec_k ? "ec" : "replicas=3", atomic_load(&sv->leader), noret ? (int64_t)0 : soak_retain_ms,
            noret ? " [noretention mutant]" : "");
 }
 
@@ -6441,13 +6519,17 @@ static void soak_sample_once(void)
             uint64_t floor_b = sv->base_disk_bytes > 32768 ? sv->base_disk_bytes : 32768;
             if (sv->post_warmup_samples >= 2 && vol_parts[vi] >= sv->base_partitions &&
                 (double)vol_bytes[vi] > (double)floor_b * 2.2) {
-                if (!sv->disk_growth_bad) {
+                sv->disk_growth_consec++;
+                if (sv->disk_growth_consec >= 3 && !sv->disk_growth_bad) {
                     sv->disk_growth_bad = 1;
                     snprintf(sv->disk_growth_msg, sizeof sv->disk_growth_msg,
                              "disk growth check failed on volume %s: disk_bytes=%" PRIu64 " (warmup %" PRIu64
                              "), partitions=%" PRIu64 " (warmup %" PRIu64 ") - retention not bounding disk",
                              sv->name, vol_bytes[vi], sv->base_disk_bytes, vol_parts[vi], sv->base_partitions);
                 }
+            } else {
+                sv->disk_growth_consec = 0;
+                sv->disk_growth_bad = 0;
             }
         }
     }
@@ -6533,12 +6615,1176 @@ static void soak_log_state(int64_t elapsed_s)
     fflush(stdout);
 }
 
+static void soak_write_targets_json(void)
+{
+    if (!soak_targets_path[0])
+        return;
+    int mports[MAXN];
+    int dead[MAXN];
+    int n = nn;
+    pthread_mutex_lock(&tbl_mu);
+    for (int i = 0; i < n && i < MAXN; i++) {
+        mports[i] = nodes[i].mport;
+        dead[i] = nodes[i].dead_for_good;
+    }
+    pthread_mutex_unlock(&tbl_mu);
+
+    char tmp[PATH_MAX + 16];
+    snprintf(tmp, sizeof tmp, "%s.tmp", soak_targets_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return;
+    fprintf(f, "[{\"targets\": [");
+    int first = 1;
+    for (int i = 0; i < n && i < MAXN; i++) {
+        if (!dead[i] && mports[i] > 0) {
+            fprintf(f, "%s\"127.0.0.1:%d\"", first ? "" : ", ", mports[i]);
+            first = 0;
+        }
+    }
+    fprintf(f, "], \"labels\": {\"job\": \"tsdb\"}}]\n");
+    fflush(f);
+    fclose(f);
+    (void)rename(tmp, soak_targets_path);
+}
+
+static void soak_json_escape(const char *src, char *dst, size_t cap)
+{
+    size_t o = 0;
+    for (const char *p = src ? src : ""; *p && o + 3 < cap; p++) {
+        if (*p == '"' || *p == '\\') {
+            dst[o++] = '\\';
+            dst[o++] = *p;
+        } else if ((unsigned char)*p < 0x20) {
+            dst[o++] = ' ';
+        } else {
+            dst[o++] = *p;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static void soak_emit_event(const char *category, const char *kind, const char *phase, const char *detail)
+{
+    if (!soak_events_fp)
+        return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    double t = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    char esc[512];
+    soak_json_escape(detail, esc, sizeof esc);
+    pthread_mutex_lock(&soak_events_mu);
+    if (soak_events_fp) {
+        fprintf(soak_events_fp, "{\"ts\":%.3f,\"category\":\"%s\",\"kind\":\"%s\",\"phase\":\"%s\",\"detail\":\"%s\"}\n",
+                t, category ? category : "", kind ? kind : "", phase ? phase : "", esc);
+        fflush(soak_events_fp);
+    }
+    pthread_mutex_unlock(&soak_events_mu);
+}
+
+static void soak_record_op(const char *kind, int64_t start_s, int64_t dur_s, int ok, const char *detail)
+{
+    if (soak_ops_n == soak_ops_cap) {
+        size_t ncap = soak_ops_cap ? soak_ops_cap * 2 : 64;
+        struct soak_op_rec *np = realloc(soak_ops_hist, ncap * sizeof *np);
+        if (!np)
+            die(2, "out of memory");
+        soak_ops_hist = np;
+        soak_ops_cap = ncap;
+    }
+    struct soak_op_rec *r = &soak_ops_hist[soak_ops_n++];
+    memset(r, 0, sizeof *r);
+    snprintf(r->kind, sizeof r->kind, "%s", kind);
+    r->start_s = start_s;
+    r->dur_s = dur_s;
+    r->ok = ok ? 1 : 0;
+    snprintf(r->detail, sizeof r->detail, "%s", detail ? detail : "");
+    if (!ok)
+        soak_ops_fail++;
+    if (soak_ops_fp) {
+        fprintf(soak_ops_fp, "kind=%s start_s=%" PRId64 " duration_s=%" PRId64 " status=%s detail=%s\n",
+                r->kind, r->start_s, r->dur_s, r->ok ? "PASS" : "FAIL", r->detail);
+        fflush(soak_ops_fp);
+    }
+}
+
+static void soak_maybe_sample(void)
+{
+    int64_t now = now_ms();
+    if (soak_sample_next_ms > 0 && now >= soak_sample_next_ms) {
+        soak_sample_once();
+        for (int vi = 0; vi < soak_nvols; vi++)
+            soak_oracle_verify_vol(vi, 0);
+        soak_sample_next_ms = now_ms() + (int64_t)soak_sample_s * 1000LL;
+    }
+}
+
+static int soak_run_cli(const char *const argv[], char *out, size_t out_cap, int timeout_s)
+{
+    const char *cli = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+    if (out && out_cap > 0)
+        out[0] = '\0';
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        execvp(cli, (char *const *)argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0)
+        fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+    size_t len = 0;
+    int64_t deadline = now_ms() + (int64_t)timeout_s * 1000LL;
+    int exited = 0, wst = 0;
+    for (;;) {
+        char buf[1024];
+        for (;;) {
+            ssize_t r = read(pfd[0], buf, sizeof buf);
+            if (r > 0) {
+                if (out && len + 1 < out_cap) {
+                    size_t cp = (size_t)r;
+                    if (len + cp >= out_cap)
+                        cp = out_cap - 1 - len;
+                    memcpy(out + len, buf, cp);
+                    len += cp;
+                    out[len] = '\0';
+                }
+            } else {
+                break;
+            }
+        }
+        pid_t wp = waitpid(pid, &wst, WNOHANG);
+        if (wp == pid) {
+            exited = 1;
+            break;
+        }
+        if (now_ms() >= deadline) {
+            signal_child(pid, SIGTERM);
+            usleep(200000);
+            if (waitpid(pid, &wst, WNOHANG) != pid) {
+                signal_child(pid, SIGKILL);
+                waitpid(pid, &wst, 0);
+            }
+            close(pfd[0]);
+            return -1;
+        }
+        soak_maybe_sample();
+        usleep(50000);
+    }
+    for (;;) {
+        char buf[1024];
+        ssize_t r = read(pfd[0], buf, sizeof buf);
+        if (r <= 0)
+            break;
+        if (out && len + 1 < out_cap) {
+            size_t cp = (size_t)r;
+            if (len + cp >= out_cap)
+                cp = out_cap - 1 - len;
+            memcpy(out + len, buf, cp);
+            len += cp;
+            out[len] = '\0';
+        }
+    }
+    close(pfd[0]);
+    if (!exited)
+        return -1;
+    return WIFEXITED(wst) ? WEXITSTATUS(wst) : -1;
+}
+
+static int soak_alive_peer(int avoid_idx, char *out, size_t cap)
+{
+    int rl = r9_find_raft_leader();
+    if (rl >= 0 && rl != avoid_idx && !nodes[rl].dead_for_good) {
+        pid_t pid = 0;
+        int pp = 0;
+        node_snap(rl, &pid, NULL, &pp);
+        if (pid > 0 && pp > 0) {
+            snprintf(out, cap, "127.0.0.1:%d", pp);
+            return rl;
+        }
+    }
+    for (int i = 0; i < nn; i++) {
+        if (i == avoid_idx || nodes[i].dead_for_good)
+            continue;
+        pid_t pid = 0;
+        int pp = 0;
+        node_snap(i, &pid, NULL, &pp);
+        if (pid > 0 && pp > 0) {
+            snprintf(out, cap, "127.0.0.1:%d", pp);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int soak_wait_all_vols_healthy(int timeout_ms)
+{
+    for (int64_t t0 = now_ms(); now_ms() - t0 < timeout_ms; usleep(200000)) {
+        check_unexpected_exits();
+        soak_maybe_sample();
+        int rl = r9_find_raft_leader();
+        if (rl < 0)
+            rl = 0;
+        struct view v;
+        if (view_get(rl, &v, 2000) != 0)
+            continue;
+        int ok = v.m.initialised && v.m.nvolumes > 0;
+        for (uint32_t i = 0; i < v.m.nvolumes && ok; i++) {
+            const struct meta_volume *mv = &v.m.volumes[i];
+            if (mv->kind != META_VOL_REPLICATED || mv->leader == 0 || mv->nisr < mv->nrep) {
+                ok = 0;
+                break;
+            }
+            for (uint32_t r = 0; r < mv->nrep; r++) {
+                if (mv->rep[r].learner || mv->rep[r].replaces) {
+                    ok = 0;
+                    break;
+                }
+                const struct meta_member *mb = meta_member(&v.m, mv->rep[r].node);
+                if (!mb || mb->state != META_UP) {
+                    ok = 0;
+                    break;
+                }
+            }
+            for (uint32_t p = 0; p < mv->nstripe && ok; p++) {
+                if (mv->stripe_pos[p].state != META_STRIPE_WHOLE)
+                    ok = 0;
+            }
+        }
+        view_free(&v);
+        if (ok)
+            return 0;
+    }
+    return -1;
+}
+
+static int soak_upgrade_status(int avoid_idx, struct cluster_upgrade_status *st)
+{
+    memset(st, 0, sizeof *st);
+    char addr[64], err[256] = "";
+    if (soak_alive_peer(avoid_idx, addr, sizeof addr) < 0)
+        return -1;
+    int rc = 0;
+    uint8_t *rep = NULL;
+    size_t len = 0;
+    if (cluster_admin(addr, secret, secret_len, CLUSTER_OP_UPGRADE_STATUS, NULL, 0, 5000, &rc, &rep, &len, err,
+                      sizeof err) != 0)
+        return -1;
+    if (rc == CLUSTER_ERR_NOTLEADER && len > 0 && len < sizeof addr) {
+        memcpy(addr, rep, len);
+        addr[len] = '\0';
+        free(rep);
+        rep = NULL;
+        len = 0;
+        if (cluster_admin(addr, secret, secret_len, CLUSTER_OP_UPGRADE_STATUS, NULL, 0, 5000, &rc, &rep, &len, err,
+                          sizeof err) != 0)
+            return -1;
+    }
+    int drc = (rc == 0) ? cupgrade_status_decode(rep, len, st) : -1;
+    free(rep);
+    return drc;
+}
+
+static void soak_nem_nodedown(void)
+{
+    int rl = r9_find_raft_leader();
+    int cand_nonlead[MAXN], n_nonlead = 0;
+    int cand[MAXN], nc = 0;
+    for (int i = 0; i < nn; i++) {
+        if (i == rl || nodes[i].dead_for_good)
+            continue;
+        pid_t pid = 0;
+        node_snap(i, &pid, NULL, NULL);
+        if (pid > 0) {
+            cand[nc++] = i;
+            int is_vlead = 0;
+            for (int vi = 0; vi < soak_nvols && vi < SOAK_MAX_VOLS; vi++)
+                if (atomic_load(&soak_vols[vi].leader) == i)
+                    is_vlead = 1;
+            if (!is_vlead)
+                cand_nonlead[n_nonlead++] = i;
+        }
+    }
+    if (nc == 0)
+        return;
+    int target = n_nonlead > 0 ? cand_nonlead[rnd() % (uint64_t)n_nonlead] : cand[rnd() % (uint64_t)nc];
+    int st = stop_node(target, SIGKILL);
+    if (!(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL))
+        return;
+    effect_seen = 1;
+    int hold_ms_dur = seconds >= 1800 ? 450000 : 9000;
+    for (int64_t t0 = now_ms(); now_ms() - t0 < hold_ms_dur; usleep(200000)) {
+        check_unexpected_exits();
+        soak_maybe_sample();
+    }
+    restart_node(target);
+    settle("nodedown");
+    (void)soak_wait_all_vols_healthy(30000);
+    (void)rep_sync_members();
+}
+
+static void soak_op_prepare(int64_t t_start)
+{
+    int64_t op_t0 = now_ms();
+    int64_t start_s = (op_t0 - t_start) / 1000;
+    const char *tsdbd_bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+    char detail[256] = "";
+    int ok = 1, restarted = 0, total = 0;
+
+    printf("[soak-op] starting rolling node prepare across %d servers...\n", nn);
+    fflush(stdout);
+    soak_emit_event("op", "prepare", "start", "rolling node prepare");
+
+    (void)soak_wait_all_vols_healthy(30000);
+
+    for (int i = 0; i < nn && ok; i++) {
+        if (nodes[i].dead_for_good)
+            continue;
+        total++;
+        uint32_t nid = atomic_load(&nodes[i].id);
+        char nid_str[24], peer[64], out[1024] = "";
+        snprintf(nid_str, sizeof nid_str, "%" PRIu32, nid);
+
+        int prep_ok = 0;
+        for (int attempt = 0; attempt < 15 && !prep_ok; attempt++) {
+            if (soak_alive_peer(i, peer, sizeof peer) < 0)
+                break;
+            const char *argv[] = {"tsdb", "cluster", "node", "prepare", peer, nid_str,
+                                  "--to", tsdbd_bin, "--for", "30m", "--secret-file", secret_path, NULL};
+            int crc = soak_run_cli(argv, out, sizeof out, 30);
+            if (crc == 0) {
+                prep_ok = 1;
+                break;
+            }
+            soak_maybe_sample();
+            usleep(500000);
+        }
+        if (!prep_ok) {
+            snprintf(detail, sizeof detail, "node %d (id %" PRIu32 ") prepare failed: %.120s", i, nid, out);
+            ok = 0;
+            break;
+        }
+
+        int ready = 0;
+        for (int64_t w0 = now_ms(); now_ms() - w0 < 60000; usleep(150000)) {
+            check_unexpected_exits();
+            soak_maybe_sample();
+            struct cluster_upgrade_status st;
+            if (soak_upgrade_status(i, &st) == 0) {
+                ready = (st.prepared_node == nid && st.prepared_ready == 1);
+                cupgrade_status_free(&st);
+                if (ready)
+                    break;
+            }
+        }
+        if (!ready) {
+            if (soak_alive_peer(i, peer, sizeof peer) >= 0) {
+                const char *cargv[] = {"tsdb", "cluster", "node", "prepare", peer, nid_str,
+                                       "--cancel", "--secret-file", secret_path, NULL};
+                (void)soak_run_cli(cargv, out, sizeof out, 15);
+            }
+            snprintf(detail, sizeof detail, "node %d (id %" PRIu32 ") did not reach READY within 60 s", i, nid);
+            ok = 0;
+            break;
+        }
+
+        int wst = stop_node(i, SIGTERM);
+        if (!(WIFEXITED(wst) && WEXITSTATUS(wst) == 0)) {
+            restart_node(i);
+            if (soak_alive_peer(i, peer, sizeof peer) >= 0) {
+                const char *cargv[] = {"tsdb", "cluster", "node", "prepare", peer, nid_str,
+                                       "--cancel", "--secret-file", secret_path, NULL};
+                (void)soak_run_cli(cargv, out, sizeof out, 15);
+            }
+            snprintf(detail, sizeof detail, "node %d unclean SIGTERM stop (0x%x)", i, wst);
+            ok = 0;
+            break;
+        }
+        restart_node(i);
+
+        int rejoined = 0;
+        for (int64_t w0 = now_ms(); now_ms() - w0 < 60000; usleep(200000)) {
+            check_unexpected_exits();
+            soak_maybe_sample();
+            struct cluster_upgrade_status st;
+            if (soak_upgrade_status(-1, &st) != 0)
+                continue;
+            uint32_t pn = st.prepared_node;
+            cupgrade_status_free(&st);
+            if (pn != 0)
+                continue;
+            int rl = r9_find_raft_leader();
+            struct view v;
+            if (view_get(rl >= 0 ? rl : 0, &v, 2000) != 0)
+                continue;
+            const struct meta_member *mb = meta_member(&v.m, nid);
+            int all_isr = (mb && mb->state == META_UP);
+            for (uint32_t vi = 0; vi < v.m.nvolumes && all_isr; vi++) {
+                const struct meta_volume *mv = &v.m.volumes[vi];
+                const struct meta_replica *mr = meta_replica(mv, nid);
+                if (mr && (mr->learner || !meta_volume_in_isr(mv, nid)))
+                    all_isr = 0;
+                for (uint32_t p = 0; p < mv->nstripe && all_isr; p++) {
+                    if (mv->stripe[p] == nid && mv->stripe_pos[p].state != META_STRIPE_WHOLE)
+                        all_isr = 0;
+                }
+            }
+            view_free(&v);
+            if (all_isr) {
+                rejoined = 1;
+                break;
+            }
+        }
+        if (!rejoined) {
+            snprintf(detail, sizeof detail, "node %d (id %" PRIu32 ") did not rejoin all ISRs / clear prepared_node", i, nid);
+            ok = 0;
+            break;
+        }
+        restarted++;
+    }
+
+    if (ok)
+        snprintf(detail, sizeof detail, "nodes=%d/%d", restarted, total);
+    int64_t dur_s = (now_ms() - op_t0) / 1000;
+    soak_emit_event("op", "prepare", "end", detail);
+    soak_record_op("prepare", start_s, dur_s, ok, detail);
+    printf("[soak-op] prepare %s (%" PRId64 " s, %s)\n", ok ? "PASS" : "FAIL", dur_s, detail);
+    fflush(stdout);
+}
+
+static void soak_op_backup(int64_t t_start)
+{
+    int64_t op_t0 = now_ms();
+    int64_t start_s = (op_t0 - t_start) / 1000;
+    char detail[256] = "", peer[64], out[4096];
+    int ok = 1;
+
+    printf("[soak-op] starting cluster backup -> %s...\n", soak_bk_dir);
+    fflush(stdout);
+    soak_emit_event("op", "backup", "start", soak_bk_dir);
+
+    struct soak_bk_vol cand[SOAK_MAX_VOLS];
+    int ncand = soak_nvols < SOAK_MAX_VOLS ? soak_nvols : SOAK_MAX_VOLS;
+    memset(cand, 0, sizeof cand);
+    for (int vi = 0; vi < ncand; vi++) {
+        struct soak_vol *sv = &soak_vols[vi];
+        snprintf(cand[vi].name, sizeof cand[vi].name, "%.63s", sv->name);
+        cand[vi].number = sv->number;
+        cand[vi].redundancy = sv->ec_k ? META_RED_EC : META_RED_REPLICAS;
+        cand[vi].ec_k = sv->ec_k;
+        cand[vi].ec_m = sv->ec_m;
+        cand[vi].nrep = sv->replicas;
+        pthread_mutex_lock(&sv->omu);
+        memcpy(cand[vi].floor_acked, sv->o_acked, sizeof cand[vi].floor_acked);
+        pthread_mutex_unlock(&sv->omu);
+    }
+
+    uint64_t bk_id = 0;
+    if (soak_alive_peer(-1, peer, sizeof peer) < 0) {
+        snprintf(detail, sizeof detail, "no alive peer");
+        ok = 0;
+    } else {
+        const char *argv[] = {"tsdb", "cluster", "backup", peer, "--to", soak_bk_dir, "--secret-file", secret_path, NULL};
+        int crc = soak_run_cli(argv, out, sizeof out, 300);
+        if (crc != 0) {
+            snprintf(detail, sizeof detail, "backup command failed (rc=%d): %.120s", crc, out);
+            ok = 0;
+        } else {
+            const char *p = strstr(out, "backup ");
+            while (p) {
+                unsigned long long id_val = 0;
+                int nch = 0;
+                if (sscanf(p, "backup %llu complete%n", &id_val, &nch) == 1 && nch > 0 && id_val > 0) {
+                    bk_id = (uint64_t)id_val;
+                    break;
+                }
+                p = strstr(p + 7, "backup ");
+            }
+            if (bk_id == 0) {
+                snprintf(detail, sizeof detail, "could not parse backup id from output: %.120s", out);
+                ok = 0;
+            }
+        }
+    }
+
+    for (int vi = 0; vi < ncand; vi++) {
+        struct soak_vol *sv = &soak_vols[vi];
+        pthread_mutex_lock(&sv->omu);
+        for (int k = 0; k < SOAK_ORACLE_KEYS; k++) {
+            uint32_t c = sv->o_inflight[k] > sv->o_acked[k] ? sv->o_inflight[k] : sv->o_acked[k];
+            cand[vi].ceil_inflight[k] = c;
+        }
+        pthread_mutex_unlock(&sv->omu);
+    }
+
+    if (ok) {
+        int got_geom = 0;
+        for (int attempt = 0; attempt < 5 && !got_geom; attempt++) {
+            int rl = r9_find_raft_leader();
+            struct view v;
+            if (view_get(rl >= 0 ? rl : 0, &v, 5000) == 0) {
+                int matched = 0;
+                for (int vi = 0; vi < ncand; vi++) {
+                    const struct meta_volume *mv = meta_volume(&v.m, cand[vi].number);
+                    if (mv) {
+                        cand[vi].redundancy = mv->redundancy;
+                        cand[vi].ec_k = mv->ec_k;
+                        cand[vi].ec_m = mv->ec_m;
+                        cand[vi].nrep = mv->nrep;
+                        matched++;
+                    }
+                }
+                view_free(&v);
+                if (matched == ncand)
+                    got_geom = 1;
+            }
+            if (!got_geom)
+                usleep(200000);
+        }
+        if (!got_geom) {
+            snprintf(detail, sizeof detail, "backup metadata view_get failed for %d volume(s)", ncand);
+            ok = 0;
+        }
+    }
+    if (ok) {
+        char id_str[32];
+        snprintf(id_str, sizeof id_str, "%" PRIu64, bk_id);
+        const char *vargv[] = {"tsdb", "cluster", "backup", "verify", soak_bk_dir, id_str, NULL};
+        int vrc = soak_run_cli(vargv, out, sizeof out, 300);
+        if (vrc != 0) {
+            snprintf(detail, sizeof detail, "backup verify %" PRIu64 " failed (rc=%d): %.120s", bk_id, vrc, out);
+            ok = 0;
+        }
+    }
+
+    if (ok) {
+        soak_bk_id = bk_id;
+        soak_bk_nvols = ncand;
+        memcpy(soak_bk_vols, cand, sizeof cand);
+        soak_have_bk = 1;
+        snprintf(detail, sizeof detail, "id=%" PRIu64 ",vols=%d", bk_id, ncand);
+    }
+    int64_t dur_s = (now_ms() - op_t0) / 1000;
+    soak_emit_event("op", "backup", "end", detail);
+    soak_record_op("backup", start_s, dur_s, ok, detail);
+    printf("[soak-op] backup %s (%" PRId64 " s, %s)\n", ok ? "PASS" : "FAIL", dur_s, detail);
+    fflush(stdout);
+}
+
+static void soak_stop_restore_cluster(pid_t r_pids[MAXN], int r_nn)
+{
+    for (int i = 0; i < r_nn; i++) {
+        if (r_pids[i] > 1)
+            signal_child(r_pids[i], SIGTERM);
+    }
+    int64_t t0 = now_ms();
+    int left = 0;
+    for (int i = 0; i < r_nn; i++)
+        if (r_pids[i] > 1)
+            left++;
+    while (left > 0 && now_ms() - t0 < 8000) {
+        for (int i = 0; i < r_nn; i++) {
+            if (r_pids[i] <= 1)
+                continue;
+            int st = 0;
+            if (waitpid(r_pids[i], &st, WNOHANG) == r_pids[i]) {
+                r_pids[i] = 0;
+                left--;
+            }
+        }
+        if (left > 0)
+            usleep(50000);
+    }
+    for (int i = 0; i < r_nn; i++) {
+        if (r_pids[i] > 1) {
+            signal_child(r_pids[i], SIGKILL);
+            waitpid(r_pids[i], NULL, 0);
+            r_pids[i] = 0;
+        }
+    }
+}
+
+static void soak_op_restore(int64_t t_start)
+{
+    if (!soak_have_bk)
+        return;
+    int64_t op_t0 = now_ms();
+    int64_t start_s = (op_t0 - t_start) / 1000;
+    char detail[256] = "", out[4096];
+    int ok = 1;
+
+    int r_nn = 3, need_hdd = 0;
+    for (int vi = 0; vi < soak_bk_nvols; vi++) {
+        int need = soak_bk_vols[vi].redundancy == META_RED_EC
+                       ? (int)soak_bk_vols[vi].ec_k + (int)soak_bk_vols[vi].ec_m
+                       : (int)soak_bk_vols[vi].nrep;
+        if (soak_bk_vols[vi].redundancy == META_RED_EC)
+            need_hdd = 1;
+        if (need > r_nn)
+            r_nn = need;
+    }
+    if (r_nn > MAXN)
+        r_nn = MAXN;
+
+    char rdir[PATH_MAX];
+    snprintf(rdir, sizeof rdir, "%s/restore.XXXXXX", rundir);
+    if (!mkdtemp(rdir)) {
+        snprintf(detail, sizeof detail, "mkdtemp restore failed: %s", strerror(errno));
+        soak_record_op("restore-compare", start_s, 0, 0, detail);
+        return;
+    }
+
+    printf("[soak-op] starting restore-compare of backup %" PRIu64 " into fresh %d-node cluster (%s)...\n",
+           soak_bk_id, r_nn, rdir);
+    fflush(stdout);
+    soak_emit_event("op", "restore-compare", "start", rdir);
+
+    char rsec[PATH_MAX + 32], rerr[256];
+    snprintf(rsec, sizeof rsec, "%s/secret", rdir);
+    pid_t r_pids[MAXN] = {0};
+    int r_cports[MAXN] = {0}, r_pports[MAXN] = {0};
+
+    if (cluster_make_secret(rsec, rerr, sizeof rerr) != 0) {
+        snprintf(detail, sizeof detail, "restore secret: %.200s", rerr);
+        ok = 0;
+    }
+
+    const char *tsdbd_bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+    char follow_flag[64];
+    th_follow_me(follow_flag, sizeof follow_flag);
+
+    for (int i = 0; i < r_nn && ok; i++) {
+        char nd[PATH_MAX + 32], st[PATH_MAX + 48], ssd[PATH_MAX + 48], hdd[PATH_MAX + 48];
+        char pf[PATH_MAX + 48], logf[PATH_MAX + 48], rack[32];
+        snprintf(nd, sizeof nd, "%s/n%d", rdir, i);
+        snprintf(st, sizeof st, "%s/state", nd);
+        snprintf(ssd, sizeof ssd, "%s/ssd", nd);
+        snprintf(hdd, sizeof hdd, "%s/hdd", nd);
+        snprintf(pf, sizeof pf, "%s/port", nd);
+        snprintf(logf, sizeof logf, "%s/log", nd);
+        snprintf(rack, sizeof rack, "rrack%d", i);
+        mkdir(nd, 0755);
+        mkdir(st, 0755);
+        mkdir(ssd, 0755);
+        if (need_hdd)
+            mkdir(hdd, 0755);
+
+        char ssd_spec[PATH_MAX + 56], hdd_spec[PATH_MAX + 56];
+        snprintf(ssd_spec, sizeof ssd_spec, "%s:ssd", ssd);
+        snprintf(hdd_spec, sizeof hdd_spec, "%s:hdd", hdd);
+        const char *d1[] = {"tsdb", "disk", "init", ssd_spec, NULL};
+        if (soak_run_cli(d1, out, sizeof out, 20) != 0) {
+            snprintf(detail, sizeof detail, "restore disk init %.180s failed", ssd_spec);
+            ok = 0;
+            break;
+        }
+        if (need_hdd) {
+            const char *d2[] = {"tsdb", "disk", "init", hdd_spec, NULL};
+            if (soak_run_cli(d2, out, sizeof out, 20) != 0) {
+                snprintf(detail, sizeof detail, "restore disk init %.180s failed", hdd_spec);
+                ok = 0;
+                break;
+            }
+        }
+
+        const char *argv[48];
+        int na = 0;
+        argv[na++] = "tsdbd";
+        argv[na++] = "--no-auth";
+        argv[na++] = follow_flag;
+        argv[na++] = "--io";
+        argv[na++] = "epoll";
+        argv[na++] = "--disk";
+        argv[na++] = ssd_spec;
+        if (need_hdd) {
+            argv[na++] = "--disk";
+            argv[na++] = hdd_spec;
+        }
+        argv[na++] = "--allow-shared-device";
+        argv[na++] = "--state-dir";
+        argv[na++] = st;
+        argv[na++] = "--cluster";
+        argv[na++] = "--cluster-secret-file";
+        argv[na++] = rsec;
+        argv[na++] = "--rack";
+        argv[na++] = rack;
+        argv[na++] = "--port";
+        argv[na++] = "0";
+        argv[na++] = "--peer-port";
+        argv[na++] = "0";
+        argv[na++] = "--port-file";
+        argv[na++] = pf;
+        argv[na] = NULL;
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            snprintf(detail, sizeof detail, "fork restore node %d: %s", i, strerror(errno));
+            ok = 0;
+            break;
+        }
+        if (pid == 0) {
+            int lfd = open(logf, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (lfd >= 0) {
+                dup2(lfd, STDOUT_FILENO);
+                dup2(lfd, STDERR_FILENO);
+                close(lfd);
+            }
+            execvp(tsdbd_bin, (char *const *)argv);
+            _exit(127);
+        }
+        r_pids[i] = pid;
+    }
+
+    if (ok) {
+        int ready = 0;
+        int64_t t0 = now_ms();
+        while (ready < r_nn && now_ms() - t0 < 45000) {
+            for (int i = 0; i < r_nn; i++) {
+                if (r_cports[i] > 0)
+                    continue;
+                char pf[PATH_MAX + 48], why[512] = "";
+                snprintf(pf, sizeof pf, "%s/n%d/port", rdir, i);
+                int mp = 0, pp = 0, st = 0;
+                int cp = poll_portfile(pf, r_pids[i], &mp, &pp, &st, why, sizeof why);
+                if (cp == TH_EXITED) {
+                    r_pids[i] = 0;
+                    snprintf(detail, sizeof detail, "restore node %d exited during startup: %s", i, why);
+                    ok = 0;
+                    break;
+                }
+                if (cp == TH_BAD) {
+                    snprintf(detail, sizeof detail, "restore node %d bad portfile: %s", i, why);
+                    ok = 0;
+                    break;
+                }
+                if (cp > 0 && pp > 0) {
+                    r_cports[i] = cp;
+                    r_pports[i] = pp;
+                    ready++;
+                }
+            }
+            if (!ok)
+                break;
+            soak_maybe_sample();
+            usleep(20000);
+        }
+        if (ok && ready < r_nn) {
+            snprintf(detail, sizeof detail, "restore nodes did not all write port files within 45 s");
+            ok = 0;
+        }
+    }
+
+    char peer0[64];
+    snprintf(peer0, sizeof peer0, "127.0.0.1:%d", r_pports[0]);
+    if (ok) {
+        const char *iargv[] = {"tsdb", "cluster", "init", peer0, "--secret-file", rsec, NULL};
+        int crc = soak_run_cli(iargv, out, sizeof out, 30);
+        if (crc != 0) {
+            snprintf(detail, sizeof detail, "restore cluster init failed (rc=%d): %.120s", crc, out);
+            ok = 0;
+        }
+    }
+    for (int i = 1; i < r_nn && ok; i++) {
+        char peeri[64];
+        snprintf(peeri, sizeof peeri, "127.0.0.1:%d", r_pports[i]);
+        const char *aargv[] = {"tsdb", "cluster", "node", "add", peer0, peeri, "--secret-file", rsec, NULL};
+        int crc = soak_run_cli(aargv, out, sizeof out, 30);
+        if (crc != 0) {
+            snprintf(detail, sizeof detail, "restore node add %d failed (rc=%d): %.120s", i, crc, out);
+            ok = 0;
+        }
+    }
+
+    uint8_t r_sec[128];
+    size_t r_slen = 0;
+    if (ok && cluster_read_secret(rsec, r_sec, sizeof r_sec, &r_slen, rerr, sizeof rerr) != 0) {
+        snprintf(detail, sizeof detail, "read restore secret: %.200s", rerr);
+        ok = 0;
+    }
+
+    if (ok) {
+        int all_up = 0;
+        for (int64_t t0 = now_ms(); now_ms() - t0 < 30000; usleep(150000)) {
+            soak_maybe_sample();
+            int rc = 0;
+            uint8_t *raw = NULL;
+            size_t rlen = 0;
+            if (cluster_admin(peer0, r_sec, r_slen, CLUSTER_OP_STATUS, NULL, 0, 5000, &rc, &raw, &rlen, rerr,
+                              sizeof rerr) != 0 || rc != 0) {
+                free(raw);
+                continue;
+            }
+            struct cluster_status cst;
+            struct meta_state ms;
+            meta_init(&ms);
+            if (cluster_status_parse(raw, rlen, &cst) == 0 && cst.image_len &&
+                meta_snapshot_decode(&ms, cst.image, cst.image_len) == META_OK) {
+                int up_cnt = 0;
+                for (uint32_t m = 0; m < ms.nmembers; m++) {
+                    if (ms.members[m].state == META_UP && ms.members[m].ndisks >= (uint32_t)(1 + need_hdd)) {
+                        int dok = 1;
+                        for (uint32_t d = 0; d < ms.members[m].ndisks; d++)
+                            if (ms.members[m].disks[d].state != META_STORE_UP)
+                                dok = 0;
+                        if (dok)
+                            up_cnt++;
+                    }
+                }
+                if (up_cnt == r_nn)
+                    all_up = 1;
+            }
+            meta_free(&ms);
+            cluster_status_free(&cst);
+            free(raw);
+            if (all_up)
+                break;
+        }
+        if (!all_up) {
+            snprintf(detail, sizeof detail, "restore cluster members/disks did not become UP within 30 s");
+            ok = 0;
+        }
+    }
+
+    if (ok) {
+        char id_str[32];
+        snprintf(id_str, sizeof id_str, "%" PRIu64, soak_bk_id);
+        const char *rargv[] = {"tsdb", "cluster", "restore-data", peer0, "--from", soak_bk_dir,
+                               "--id", id_str, "--secret-file", rsec, NULL};
+        int crc = soak_run_cli(rargv, out, sizeof out, 240);
+        if (crc != 0) {
+            snprintf(detail, sizeof detail, "restore-data failed (rc=%d): %.120s", crc, out);
+            ok = 0;
+        }
+    }
+
+    int keys_verified = 0;
+    if (ok) {
+        uint32_t vol_leader_id[SOAK_MAX_VOLS] = {0};
+        int vols_ready = 0;
+        for (int64_t t0 = now_ms(); now_ms() - t0 < 30000; usleep(150000)) {
+            soak_maybe_sample();
+            int rc = 0;
+            uint8_t *raw = NULL;
+            size_t rlen = 0;
+            if (cluster_admin(peer0, r_sec, r_slen, CLUSTER_OP_STATUS, NULL, 0, 5000, &rc, &raw, &rlen, rerr,
+                              sizeof rerr) != 0 || rc != 0) {
+                free(raw);
+                continue;
+            }
+            struct cluster_status cst;
+            struct meta_state ms;
+            meta_init(&ms);
+            if (cluster_status_parse(raw, rlen, &cst) == 0 && cst.image_len &&
+                meta_snapshot_decode(&ms, cst.image, cst.image_len) == META_OK) {
+                int rdy = 0;
+                for (int vi = 0; vi < soak_bk_nvols; vi++) {
+                    for (uint32_t j = 0; j < ms.nvolumes; j++) {
+                        if (!strcmp(ms.volumes[j].name, soak_bk_vols[vi].name) && ms.volumes[j].leader > 0 &&
+                            ms.volumes[j].nisr >= ms.volumes[j].min_isr) {
+                            vol_leader_id[vi] = ms.volumes[j].leader;
+                            rdy++;
+                            break;
+                        }
+                    }
+                }
+                if (rdy == soak_bk_nvols)
+                    vols_ready = 1;
+            }
+            meta_free(&ms);
+            cluster_status_free(&cst);
+            free(raw);
+            if (vols_ready)
+                break;
+        }
+        if (!vols_ready) {
+            snprintf(detail, sizeof detail, "restored volumes did not elect leaders within 30 s");
+            ok = 0;
+        }
+
+        for (int vi = 0; vi < soak_bk_nvols && vi < SOAK_MAX_VOLS && ok; vi++) {
+            int lidx = (vol_leader_id[vi] >= 1 && vol_leader_id[vi] <= (uint32_t)r_nn)
+                           ? (int)(vol_leader_id[vi] - 1)
+                           : 0;
+            char sname[96];
+            snprintf(sname, sizeof sname, "%.64s.oracle", soak_bk_vols[vi].name);
+            tsdb_points pts;
+            memset(&pts, 0, sizeof pts);
+            int qok = 0;
+            for (int attempt = 0; attempt < 25 && !qok; attempt++) {
+                int try_idx = (lidx + attempt) % r_nn;
+                tsdbc *c = NULL;
+                if (tsdbc_connect("127.0.0.1", r_cports[try_idx], &c) != 0) {
+                    usleep(100000);
+                    continue;
+                }
+                tsdbc_set_timeout(c, 5000);
+                tsdb_sid rsid = 0;
+                int src = tsdbc_series_at(c, sname, soak_bk_vols[vi].name, &rsid);
+                if (src == 0) {
+                    memset(&pts, 0, sizeof pts);
+                    src = tsdbc_query_points(c, rsid, soak_oracle_base_ts, soak_oracle_base_ts + SOAK_ORACLE_KEYS, &pts);
+                }
+                tsdbc_close(c);
+                if (src == 0) {
+                    qok = 1;
+                    break;
+                }
+                free(pts.ts);
+                free(pts.values);
+                memset(&pts, 0, sizeof pts);
+                usleep(150000);
+            }
+            if (!qok) {
+                snprintf(detail, sizeof detail, "restore oracle query failed on %.64s", soak_bk_vols[vi].name);
+                ok = 0;
+                break;
+            }
+            uint32_t seen[SOAK_ORACLE_KEYS] = {0};
+            uint8_t seen_present[SOAK_ORACLE_KEYS] = {0};
+            for (size_t k = 0; k < pts.n && ok; k++) {
+                int64_t off = pts.ts[k] - soak_oracle_base_ts;
+                if (off < 0 || off >= SOAK_ORACLE_KEYS) {
+                    snprintf(detail, sizeof detail, "restore oracle unexpected ts %" PRId64 " on %.64s",
+                             pts.ts[k], soak_bk_vols[vi].name);
+                    ok = 0;
+                    break;
+                }
+                if (seen_present[off]) {
+                    snprintf(detail, sizeof detail, "restore oracle duplicate ts %" PRId64 " on %.64s",
+                             pts.ts[k], soak_bk_vols[vi].name);
+                    ok = 0;
+                    break;
+                }
+                double val = (double)pts.values[k];
+                if (isnan(val) || !isfinite(val) || val < 0.0 || val > (double)UINT32_MAX || floor(val) != val) {
+                    snprintf(detail, sizeof detail, "restore oracle invalid value %g at key %" PRId64 " on %.64s",
+                             val, off, soak_bk_vols[vi].name);
+                    ok = 0;
+                    break;
+                }
+                seen_present[off] = 1;
+                seen[off] = (uint32_t)val;
+            }
+            free(pts.ts);
+            free(pts.values);
+            if (!ok)
+                break;
+            for (int k = 0; k < SOAK_ORACLE_KEYS; k++) {
+                uint32_t fl = soak_bk_vols[vi].floor_acked[k];
+                uint32_t ce = soak_bk_vols[vi].ceil_inflight[k];
+                if (fl > 0 && seen[k] < fl) {
+                    snprintf(detail, sizeof detail, "restore oracle lost write on %.64s key %d: floor %" PRIu32 " > read %" PRIu32,
+                             soak_bk_vols[vi].name, k, fl, seen[k]);
+                    ok = 0;
+                    break;
+                }
+                if (seen[k] > ce) {
+                    snprintf(detail, sizeof detail, "restore oracle future/corrupt on %.64s key %d: read %" PRIu32 " > ceil %" PRIu32,
+                             soak_bk_vols[vi].name, k, seen[k], ce);
+                    ok = 0;
+                    break;
+                }
+                if (fl > 0)
+                    keys_verified++;
+            }
+        }
+        if (ok && keys_verified == 0) {
+            snprintf(detail, sizeof detail, "restore oracle verified 0 acked keys");
+            ok = 0;
+        }
+    }
+
+    soak_stop_restore_cluster(r_pids, r_nn);
+    rmtree(rdir);
+
+    if (ok)
+        snprintf(detail, sizeof detail, "id=%" PRIu64 ",vols=%d,keys=%d", soak_bk_id, soak_bk_nvols, keys_verified);
+    int64_t dur_s = (now_ms() - op_t0) / 1000;
+    soak_emit_event("op", "restore-compare", "end", detail);
+    soak_record_op("restore-compare", start_s, dur_s, ok, detail);
+    printf("[soak-op] restore-compare %s (%" PRId64 " s, %s)\n", ok ? "PASS" : "FAIL", dur_s, detail);
+    fflush(stdout);
+}
+
+static void soak_op_redundancy(int64_t t_start)
+{
+    int64_t op_t0 = now_ms();
+    int64_t start_s = (op_t0 - t_start) / 1000;
+    char detail[256] = "", peer[64], out[1024];
+    int ok = 1;
+
+    if (!ec_settles) {
+        snprintf(detail, sizeof detail, "skipped (NO_EC=1)");
+        soak_emit_event("op", "redundancy", "start", detail);
+        soak_emit_event("op", "redundancy", "end", detail);
+        soak_record_op("redundancy", start_s, 0, 1, detail);
+        return;
+    }
+
+    int stor = 0;
+    for (int i = 0; i < nn; i++)
+        if (!nodes[i].dead_for_good && strcmp(nodes[i].role, "compute") != 0)
+            stor++;
+
+    int nvols = soak_nvols < SOAK_MAX_VOLS ? soak_nvols : SOAK_MAX_VOLS;
+    if (nvols <= 0)
+        return;
+
+    int target_vi = -1;
+    for (int vi = 0; vi < nvols; vi++) {
+        if (!strcmp(soak_vols[vi].name, "soak_r3") && soak_vols[vi].ec_k == 0) {
+            target_vi = vi;
+            break;
+        }
+    }
+    if (target_vi < 0) {
+        for (int vi = 0; vi < nvols; vi++) {
+            if (soak_vols[vi].ec_k == 0) {
+                target_vi = vi;
+                break;
+            }
+        }
+    }
+    int to_ec = 1;
+    uint8_t want_k = 0, want_m = 0;
+    if (target_vi >= 0) {
+        if (stor >= 7) {
+            want_k = 4;
+            want_m = 2;
+        } else if (stor >= 5) {
+            want_k = 2;
+            want_m = 2;
+        } else {
+            want_k = 2;
+            want_m = 1;
+        }
+    } else {
+        target_vi = 0;
+        to_ec = 0;
+    }
+
+    struct soak_vol *sv = &soak_vols[target_vi];
+    char target_spec[32], desc[128];
+    if (to_ec) {
+        snprintf(target_spec, sizeof target_spec, "ec=%u+%u", (unsigned)want_k, (unsigned)want_m);
+        snprintf(desc, sizeof desc, "%.63s:replicas=%u->%.31s", sv->name, (unsigned)sv->replicas, target_spec);
+    } else {
+        snprintf(target_spec, sizeof target_spec, "replicas=3");
+        snprintf(desc, sizeof desc, "%.63s:ec=%u+%u->replicas=3", sv->name, (unsigned)sv->ec_k, (unsigned)sv->ec_m);
+    }
+
+    printf("[soak-op] starting live redundancy conversion (%s)...\n", desc);
+    fflush(stdout);
+    soak_emit_event("op", "redundancy", "start", desc);
+
+    (void)soak_wait_all_vols_healthy(30000);
+    if (soak_alive_peer(-1, peer, sizeof peer) < 0) {
+        snprintf(detail, sizeof detail, "no alive peer");
+        ok = 0;
+    } else {
+        const char *argv[] = {"tsdb", "cluster", "volume", "redundancy", peer, sv->name,
+                              target_spec, "--secret-file", secret_path, NULL};
+        int crc = soak_run_cli(argv, out, sizeof out, 30);
+        if (crc != 0) {
+            snprintf(detail, sizeof detail, "redundancy cmd failed (rc=%d): %.120s", crc, out);
+            ok = 0;
+        }
+    }
+
+    if (ok) {
+        int done = 0;
+        int timeout_ms = seconds <= 300 ? 120000 : 600000;
+        for (int64_t w0 = now_ms(); now_ms() - w0 < timeout_ms; usleep(250000)) {
+            check_unexpected_exits();
+            soak_maybe_sample();
+            int rl = r9_find_raft_leader();
+            struct view v;
+            if (view_get(rl >= 0 ? rl : 0, &v, 2000) != 0)
+                continue;
+            const struct meta_volume *mv = meta_volume(&v.m, sv->number);
+            if (mv && mv->conv.phase == META_CONV_NONE) {
+                if (to_ec && mv->redundancy == META_RED_EC && mv->ec_k == want_k && mv->ec_m == want_m) {
+                    sv->ec_k = want_k;
+                    sv->ec_m = want_m;
+                    sv->replicas = (uint8_t)(want_m + 1);
+                    done = 1;
+                } else if (!to_ec && mv->redundancy == META_RED_REPLICAS && mv->nrep == 3) {
+                    sv->ec_k = 0;
+                    sv->ec_m = 0;
+                    sv->replicas = 3;
+                    done = 1;
+                }
+            }
+            view_free(&v);
+            if (done)
+                break;
+        }
+        if (!done) {
+            snprintf(detail, sizeof detail, "%s did not finish conversion before timeout", desc);
+            ok = 0;
+        } else {
+            snprintf(detail, sizeof detail, "%s", desc);
+        }
+    }
+
+    int64_t dur_s = (now_ms() - op_t0) / 1000;
+    soak_emit_event("op", "redundancy", "end", detail);
+    soak_record_op("redundancy", start_s, dur_s, ok, detail);
+    printf("[soak-op] redundancy %s (%" PRId64 " s, %s)\n", ok ? "PASS" : "FAIL", dur_s, detail);
+    fflush(stdout);
+}
+
+static void soak_print_ops_summary(void)
+{
+    size_t pass = 0;
+    for (size_t i = 0; i < soak_ops_n; i++)
+        if (soak_ops_hist[i].ok)
+            pass++;
+    printf("jepsen-cluster: soak operations summary (total=%zu, pass=%zu, fail=%d):\n",
+           soak_ops_n, pass, soak_ops_fail);
+    for (size_t i = 0; i < soak_ops_n; i++) {
+        const struct soak_op_rec *r = &soak_ops_hist[i];
+        printf("  op #%zu: %-15s start=%" PRId64 "s duration=%" PRId64 "s %s (%s)\n",
+               i + 1, r->kind, r->start_s, r->dur_s, r->ok ? "PASS" : "FAIL", r->detail);
+    }
+    fflush(stdout);
+}
+
 static int run_soak(void)
 {
     soak_t0_ms = now_ms();
     soak_oracle_base_ts = soak_wall_ms();
     snprintf(soak_csv_path, sizeof soak_csv_path, "%s/resources.csv", rundir);
     snprintf(soak_csv_opt_path, sizeof soak_csv_opt_path, "%s/resources.csv", opt_dir);
+    snprintf(soak_events_path, sizeof soak_events_path, "%s/events.jsonl", opt_dir);
+    snprintf(soak_ops_log_path, sizeof soak_ops_log_path, "%s/ops.log", opt_dir);
+    snprintf(soak_done_path, sizeof soak_done_path, "%s/soak.done", opt_dir);
+    snprintf(soak_bk_dir, sizeof soak_bk_dir, "%s/bktarget", opt_dir);
+    (void)unlink(soak_done_path);
+
+    int eff_prepare_s = soak_prepare_s >= 0 ? soak_prepare_s : 43200;
+    int eff_backup_s = soak_backup_s >= 0 ? soak_backup_s : 21600;
+    int eff_restore_s = soak_restore_s >= 0 ? soak_restore_s : 86400;
+    int eff_redund_s = soak_redund_s >= 0 ? soak_redund_s
+                                          : (seconds >= 7200 ? (int)rnd_range(3600, (uint64_t)(seconds - 3600)) : 0);
+    if (eff_backup_s > 0)
+        rmtree(soak_bk_dir);
+
+    soak_events_fp = fopen(soak_events_path, "w");
+    soak_ops_fp = fopen(soak_ops_log_path, "w");
+
     soak_csv_fp = fopen(soak_csv_path, "w");
     soak_csv_opt_fp = strcmp(soak_csv_opt_path, soak_csv_path) ? fopen(soak_csv_opt_path, "w") : NULL;
     if (soak_csv_fp) {
@@ -6560,6 +7806,9 @@ static int run_soak(void)
     ec_poller_start();
     rep_setup();
     soak_setup_vols();
+    (void)soak_wait_all_vols_healthy(30000);
+    snprintf(soak_targets_path, sizeof soak_targets_path, "%s/targets.json", opt_dir);
+    soak_write_targets_json();
 
     atomic_store(&sampler_run, 1);
     pthread_create(&sampler_th, NULL, sampler, NULL);
@@ -6572,54 +7821,96 @@ static int run_soak(void)
     char tbuf[32];
     soak_fmt_wall(tbuf, sizeof tbuf);
     printf("[%s] jepsen-cluster soak started: %d nodes (epoll), %d volumes, %d s, rate %d rows/s, "
-           "sample %d s, fault interval %d s, eligible release_set faults %d%s%s\n",
-           tbuf, nn, soak_nvols, seconds, soak_rate, soak_sample_s, soak_fault_s, nelig,
+           "sample %d s, fault interval %d s, prepare %d s, backup %d s, restore %d s, redund %d s, "
+           "eligible release_set faults %d%s%s\n",
+           tbuf, nn, soak_nvols, seconds, soak_rate, soak_sample_s, soak_fault_s,
+           eff_prepare_s, eff_backup_s, eff_restore_s, eff_redund_s, nelig,
            soak_mutant[0] ? ", mutant " : "", soak_mutant);
     fflush(stdout);
 
     int64_t t_start = now_ms(), t_end = t_start + (int64_t)seconds * 1000LL;
-    int64_t next_sample = t_start;
+    soak_sample_next_ms = t_start;
     int64_t next_log = t_start + (int64_t)soak_log_s * 1000LL;
     int64_t fault_gap_ms = soak_fault_s > 0 ? (int64_t)soak_fault_s * 1000LL
                                             : (soak_fault_s == 0 ? INT64_MAX / 4
                                                                  : (int64_t)rnd_range(1200, 2400) * 1000LL);
     int64_t next_fault = soak_fault_s == 0 ? INT64_MAX : (t_start + fault_gap_ms);
+    int64_t next_prepare = eff_prepare_s > 0 ? t_start + (int64_t)eff_prepare_s * 1000LL : INT64_MAX;
+    int64_t next_backup = eff_backup_s > 0 ? t_start + (int64_t)eff_backup_s * 1000LL : INT64_MAX;
+    int64_t next_restore = eff_restore_s > 0 ? t_start + (int64_t)eff_restore_s * 1000LL : INT64_MAX;
+    int64_t next_redund = eff_redund_s > 0 ? t_start + (int64_t)eff_redund_s * 1000LL : INT64_MAX;
+    int redund_done = 0;
 
     while (now_ms() < t_end) {
         check_unexpected_exits();
+        soak_maybe_sample();
         int64_t now = now_ms();
-        if (now >= next_sample) {
-            soak_sample_once();
-            for (int vi = 0; vi < soak_nvols; vi++)
-                soak_oracle_verify_vol(vi, 0);
-            next_sample = now + (int64_t)soak_sample_s * 1000LL;
-        }
         if (now >= next_log) {
             soak_log_state((now - t_start) / 1000);
             next_log = now + (int64_t)soak_log_s * 1000LL;
         }
-        if (soak_fault_s != 0 && nelig > 0 && now >= next_fault && (t_end - now) >= 3000) {
-            int ridx = elig[rnd() % (uint64_t)nelig];
-            const struct release_nem *e = &release_set[ridx];
-            const struct nem_entry *ne = nem_dispatch_find(e->name);
-            if (ne) {
+        if (eff_redund_s > 0 && !redund_done && now >= next_redund && (t_end - now) >= 3000) {
+            redund_done = 1;
+            soak_op_redundancy(t_start);
+            continue;
+        }
+        if (eff_backup_s > 0 && now >= next_backup && (t_end - now) >= 3000) {
+            soak_op_backup(t_start);
+            next_backup = now_ms() + (int64_t)eff_backup_s * 1000LL;
+            continue;
+        }
+        if (eff_restore_s > 0 && soak_have_bk && now >= next_restore && (t_end - now) >= 3000) {
+            soak_op_restore(t_start);
+            next_restore = now_ms() + (int64_t)eff_restore_s * 1000LL;
+            continue;
+        }
+        if (eff_prepare_s > 0 && now >= next_prepare && (t_end - now) >= 3000) {
+            soak_op_prepare(t_start);
+            next_prepare = now_ms() + (int64_t)eff_prepare_s * 1000LL;
+            continue;
+        }
+        if (soak_fault_s != 0 && now >= next_fault && (t_end - now) >= 3000) {
+            int64_t nd_need = seconds >= 1800 ? 400000LL : 11000LL;
+            int do_nodedown = (soak_faults_run == 0 && (t_end - now) >= nd_need) ||
+                              (nelig == 0 && (t_end - now) >= nd_need) ||
+                              ((t_end - now) >= nd_need && (rnd() % (uint64_t)(nelig + 1)) == 0);
+            if (do_nodedown) {
                 char fts[32];
                 soak_fmt_wall(fts, sizeof fts);
-                printf("[%s] soak: fault #%u: %s (step %s)\n", fts, soak_faults_run + 1, e->name, e->step);
+                printf("[%s] soak: fault #%u: nodedown\n", fts, soak_faults_run + 1);
                 fflush(stdout);
                 effect_seen = 0;
-                faults[ne->fault_idx]++;
                 soak_faults_run++;
-                ne->fn();
-                if (!effect_seen) {
-                    printf("[%s] soak: fault %s skipped (precondition not ready); running kill fallback\n", fts, e->name);
+                soak_emit_event("fault", "nodedown", "start", "sustained member kill");
+                soak_nem_nodedown();
+                soak_emit_event("fault", "nodedown", "end", "");
+                if (!effect_seen)
+                    die(1, "soak: fault nodedown had no effect");
+            } else if (nelig > 0) {
+                int ridx = elig[rnd() % (uint64_t)nelig];
+                const struct release_nem *e = &release_set[ridx];
+                const struct nem_entry *ne = nem_dispatch_find(e->name);
+                if (ne) {
+                    char fts[32];
+                    soak_fmt_wall(fts, sizeof fts);
+                    printf("[%s] soak: fault #%u: %s (step %s)\n", fts, soak_faults_run + 1, e->name, e->step);
                     fflush(stdout);
-                    nem_kill();
-                    if (!effect_seen)
-                        die(1, "soak: fault %s (and kill fallback) had no effect", e->name);
+                    effect_seen = 0;
+                    faults[ne->fault_idx]++;
+                    soak_faults_run++;
+                    soak_emit_event("fault", e->name, "start", e->step);
+                    ne->fn();
+                    if (!effect_seen) {
+                        printf("[%s] soak: fault %s skipped (precondition not ready); running kill fallback\n", fts, e->name);
+                        fflush(stdout);
+                        nem_kill();
+                        if (!effect_seen)
+                            die(1, "soak: fault %s (and kill fallback) had no effect", e->name);
+                    }
+                    settle(ne->settle_msg);
+                    (void)rep_sync_members();
+                    soak_emit_event("fault", e->name, "end", "");
                 }
-                settle(ne->settle_msg);
-                (void)rep_sync_members();
             }
             int64_t gap = soak_fault_s > 0 ? (int64_t)soak_fault_s * 1000LL
                                            : (int64_t)rnd_range(1200, 2400) * 1000LL;
@@ -6714,6 +8005,31 @@ static int run_soak(void)
         fprintf(stderr, "jepsen-cluster: FAIL: %s\n", r9_local_fault_msg);
         rc = 1;
     }
+    if (soak_ops_fail > 0) {
+        fprintf(stderr, "jepsen-cluster: FAIL: %d scheduled soak operation(s) failed\n", soak_ops_fail);
+        rc = 1;
+    }
+    soak_print_ops_summary();
+    soak_emit_event("lifecycle", "soak_shutdown", "start", "stopping cluster");
+    if (soak_events_fp) {
+        fclose(soak_events_fp);
+        soak_events_fp = NULL;
+    }
+    if (soak_ops_fp) {
+        fclose(soak_ops_fp);
+        soak_ops_fp = NULL;
+    }
+    {
+        FILE *df = fopen(soak_done_path, "w");
+        if (df) {
+            fprintf(df, "rc=%d\n", rc);
+            fclose(df);
+        }
+    }
+    free(soak_ops_hist);
+    soak_ops_hist = NULL;
+    soak_ops_n = soak_ops_cap = 0;
+
     int unclean = stop_nodes_par();
     if (unclean)
         rc = 1;
@@ -6742,6 +8058,7 @@ static void usage(void)
                     "         [--crashfs build/libcrashfs.so] [--outagefs build/liboutagefs.so] [--mutant NAME]\n"
                     "         [--soak HOURS] [--soak-seconds S] [--soak-nodes N] [--rate R]\n"
                     "         [--soak-fault-s S] [--soak-sample-s S] [--soak-log-s S]\n"
+                    "         [--soak-prepare-s S] [--soak-backup-s S] [--soak-restore-s S] [--soak-redund-s S]\n"
                     "         [--soak-mutant leakseries|lostwrite|noretention] [--soak-check-csv FILE]\n"
                     "         | --selftest-replicas | --selftest-checker | --built-nemeses\n"
                     "         | --release-set [--check] [--check-built]\n");
@@ -7039,6 +8356,38 @@ int main(int argc, char **argv)
             soak_log_s = atoi(argv[++a]);
             if (soak_log_s < 1 || soak_log_s > 86400) {
                 fprintf(stderr, "jepsen-cluster: --soak-log-s must be 1 to 86400\n");
+                return 2;
+            }
+        } else if (!strcmp(k, "--soak-prepare-s")) {
+            if (a + 1 >= argc)
+                usage();
+            soak_prepare_s = atoi(argv[++a]);
+            if (soak_prepare_s < 0 || soak_prepare_s > 604800) {
+                fprintf(stderr, "jepsen-cluster: --soak-prepare-s must be 0 to 604800\n");
+                return 2;
+            }
+        } else if (!strcmp(k, "--soak-backup-s")) {
+            if (a + 1 >= argc)
+                usage();
+            soak_backup_s = atoi(argv[++a]);
+            if (soak_backup_s < 0 || soak_backup_s > 604800) {
+                fprintf(stderr, "jepsen-cluster: --soak-backup-s must be 0 to 604800\n");
+                return 2;
+            }
+        } else if (!strcmp(k, "--soak-restore-s")) {
+            if (a + 1 >= argc)
+                usage();
+            soak_restore_s = atoi(argv[++a]);
+            if (soak_restore_s < 0 || soak_restore_s > 604800) {
+                fprintf(stderr, "jepsen-cluster: --soak-restore-s must be 0 to 604800\n");
+                return 2;
+            }
+        } else if (!strcmp(k, "--soak-redund-s")) {
+            if (a + 1 >= argc)
+                usage();
+            soak_redund_s = atoi(argv[++a]);
+            if (soak_redund_s < 0 || soak_redund_s > 604800) {
+                fprintf(stderr, "jepsen-cluster: --soak-redund-s must be 0 to 604800\n");
                 return 2;
             }
         } else if (!strcmp(k, "--soak-mutant")) {

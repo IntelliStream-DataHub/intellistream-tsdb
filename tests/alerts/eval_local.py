@@ -788,6 +788,13 @@ def eval_ast(node, t_eval, snapshot, history):
                     x_pred = (t_eval + tv) - t0
                     out.append((lbls, intercept + slope * x_pred))
             return ("vector", out)
+        if fname == "vector":
+            if len(args) != 1:
+                raise ValueError("vector expects 1 scalar argument")
+            sk, sv = eval_ast(args[0], t_eval, snapshot, history)
+            if sk != "scalar":
+                raise ValueError("vector expects scalar argument")
+            return ("vector", [(frozenset(), float(sv))])
         raise ValueError(f"unsupported PromQL function: {fname}")
 
     if kind == "binop":
@@ -924,6 +931,7 @@ class LocalEvaluator:
         self.rules = self._load_rules(rules_path)
         self.active = {}  # (alertname, label_frozenset) -> dict
         self.alerts_snapshot = []
+        self.targets_snapshot = []
         self.ready = False
         self.stop_ev = threading.Event()
         self.pool = ThreadPoolExecutor(max_workers=8)
@@ -983,9 +991,15 @@ class LocalEvaluator:
         results = list(self.pool.map(lambda t: self._scrape_one(t[0], t[1]), targets))
 
         snapshot = {}
+        active_targets = []
         for tgt, base_labels, ok, samples in results:
             up_lbls = frozenset(base_labels.items())
             snapshot[("up", up_lbls)] = 1.0 if ok else 0.0
+            active_targets.append({
+                "labels": dict(base_labels),
+                "scrapeUrl": f"http://{tgt}/metrics",
+                "health": "up" if ok else "down",
+            })
             if ok:
                 for metric, lbls, val in samples:
                     snapshot[(metric, lbls)] = val
@@ -1043,6 +1057,7 @@ class LocalEvaluator:
                     })
             self.active = next_active
             self.alerts_snapshot = out_alerts
+            self.targets_snapshot = active_targets
             self.ready = True
 
     def run_loop(self, parent_pid=None, on_stop=None):
@@ -1121,6 +1136,11 @@ def make_handler(evaluator):
                     "status": "success",
                     "data": {"groups": [{"name": k, "rules": v} for k, v in groups.items()]},
                 })
+                return
+            if path == "/api/v1/targets":
+                with evaluator.lock:
+                    targets = list(evaluator.targets_snapshot)
+                self._send_json(200, {"status": "success", "data": {"activeTargets": targets}})
                 return
             self.send_response(404)
             self.end_headers()

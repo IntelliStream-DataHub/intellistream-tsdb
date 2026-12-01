@@ -2583,7 +2583,10 @@ jepsen-release-set-selftest: $(B)/jepsen_cluster
 	    echo "jepsen-release-set-selftest: ok"
 
 soak-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
-	bash tests/test_soak_harness.sh
+	bash tests/test_soak_harness.sh $(SCRATCH)
+
+soakops-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
+	bash tests/test_soakops.sh $(SCRATCH)
 
 jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so
 	@$(MAKE) --no-print-directory jepsen-release-set-selftest
@@ -2994,4 +2997,4 @@ alert-selftest: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
 	tools/check-alerts.sh --selftest
 	B=$(B) tests/alerts/e2e.sh --selftest
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test alert-e2e alert-test alert-selftest
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest soakops-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test alert-e2e alert-test alert-selftest
