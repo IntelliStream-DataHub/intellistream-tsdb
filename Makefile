@@ -671,7 +671,7 @@ CLUSTER_SCEN_2 := jointpause leasestale resign refused cut cuthold deposetail re
     fwdload viabench ccstress minisr closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \
     reopenhold backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
-CLUSTER_SCEN_3 := ecbasic ecslow ec16 ecgc ecdegraded unsettle reencode redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost \
+CLUSTER_SCEN_3 := ecbasic ecslow ec16 ec8 ecgc ecdegraded unsettle reencode redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost \
     volcmd transfer transferslow transferlag transferhold transfergrant transferadmin transferstale \
     transfermarkers transferkill transferraftkill transferraftdrain balance balancetwo balancecut balancehb \
     snapcatch snapkill snappower snapfence snapdiverged addsnap classfailover removesnap move movelag \
@@ -2374,6 +2374,7 @@ jepsen-cluster-r13-diskback-long: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/
 # JEPSEN_R9_R3_NEMESES on --geometry r3 (5 nodes, both backends) and JEPSEN_R9_EC_NEMESES on --geometry 4+2 (7 nodes,
 # both backends; io_uring on at most 2 nodes). JEPSEN_R9_GEOMS (default "8+2 8+4 16+4") runs JEPSEN_R9_LARGE_NEMESES
 # on epoll. Set JEPSEN_R9=none to skip in `make jepsen-cluster`.
+JEPSEN_GEOMETRIES ?= replicas=3 4+2 8+2 8+4 16+4
 JEPSEN_R9 ?=
 JEPSEN_R9_R3_NEMESES ?= out back two slowloss hold full
 JEPSEN_R9_EC_NEMESES ?= out back two mfail m1 slowloss hold stripeset full
@@ -2430,7 +2431,28 @@ jepsen-cluster-ec: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so
 # Each check of the histories (validity, durability, atomic visibility, stale and monotonic reads) and the election
 # check are fed a history made here with one thing wrong (--selftest-checker). A nemesis that does nothing (a kill that
 # kills nobody, a pause that stops nobody, a delay that delays nothing, a heal that resumes held links) fails the run.
+jepsen-release-set-selftest: $(B)/jepsen_cluster
+	@out=$$(./$(B)/jepsen_cluster --release-set); rc=$$?; \
+	    if [ $$rc -ne 0 ] || [ -z "$$out" ]; then \
+	        echo "jepsen-release-set-selftest: --release-set failed (rc $$rc)"; exit 1; fi; \
+	    for g in $(JEPSEN_GEOMETRIES); do \
+	        if ! echo "$$out" | grep -q "$$g"; then \
+	            echo "jepsen-release-set-selftest: geometry $$g missing from --release-set"; exit 1; fi; done; \
+	    ./$(B)/jepsen_cluster --release-set --check-built >/dev/null || \
+	        { echo "jepsen-release-set-selftest: --release-set --check-built failed"; exit 1; }; \
+	    err=$$(./$(B)/jepsen_cluster --release-set --check 2>&1 >/dev/null); rc=$$?; \
+	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing upgrade' || ! echo "$$err" | grep -q 'missing backup' || ! echo "$$err" | grep -q 'missing clockjump'; then \
+	        echo "jepsen-release-set-selftest: --release-set --check did not fail naming upgrade, backup, clockjump on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
+	    err=$$(TSDB_JEPSEN_MUTANT=dropnemesis ./$(B)/jepsen_cluster --release-set --check-built 2>&1 >/dev/null); rc=$$?; \
+	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'built entry mfail'; then \
+	        echo "jepsen-release-set-selftest: TSDB_JEPSEN_MUTANT=dropnemesis --check-built did not fail naming mfail on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
+	    err=$$(./$(B)/jepsen_cluster --release-set --check --mutant dropnemesis 2>&1 >/dev/null); rc=$$?; \
+	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing mfail'; then \
+	        echo "jepsen-release-set-selftest: --mutant dropnemesis --check did not fail naming mfail on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
+	    echo "jepsen-release-set-selftest: ok"
+
 jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so
+	@$(MAKE) --no-print-directory jepsen-release-set-selftest
 	@d=$(JEPSEN_CLUSTER_DIR)-selftest; j="env TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb ./$(B)/jepsen_cluster --dir $$d"; \
 	out=$$($$j --mutant foreign-pid --seconds 5 --nemesis kill 2>&1); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'names pid'; then \
@@ -2731,4 +2753,4 @@ test: check-ci-groups
 check-ci-groups:
 	tests/check_ci_groups.sh
 
-.PHONY: test-quickstart check-site test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long
+.PHONY: test-quickstart check-site test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest
