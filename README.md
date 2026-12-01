@@ -580,6 +580,35 @@ must be re-initialised; see [docs/compatibility.md](docs/compatibility.md)).
 [docs/cluster-preview.md](docs/cluster-preview.md) is a ten-minute tutorial on one machine, and `tsdb cluster` prints
 the commands.
 
+#### Redundancy modes and sizing
+
+Cluster volumes choose between 3-way replication (`replicas=3`) and Reed-Solomon erasure coding (`ec=4+2`, `ec=8+2`,
+`ec=8+4`, `ec=16+4`; `tsdb cluster init` picks `ec=4+2` automatically at 7+ storage-capable servers, otherwise
+`replicas=3`). Settled steady-state disk usage on the 100M-row mixed 7-sensor cluster benchmark (`1.407 B/row` single-copy
+compressed `.part`, vs `12 B/row` raw):
+
+- **`replicas=3`** (min 3 / recommended 4 servers, survives 2 losses): **4.22 B/row** (**1.00x** of `replicas=3`, **2.84x** vs 12 B raw).
+- **`ec=4+2`** (min 6 / recommended 7 servers, survives 2 losses): **2.14 B/row** (**0.51x** of `replicas=3`, **5.60x** vs 12 B raw).
+- **`ec=8+2`** (min 10 / recommended 11 servers, survives 2 losses): **1.79 B/row** (**0.42x** of `replicas=3`, **6.70x** vs 12 B raw).
+- **`ec=8+4`** (min 12 / recommended 13–14 servers, survives 4 losses): **2.16 B/row** (**0.51x** of `replicas=3`, **5.55x** vs 12 B raw).
+- **`ec=16+4`** (min 20 / recommended 21–22 servers, survives 4 losses): **1.81 B/row** (**0.43x** of `replicas=3`, **6.62x** vs 12 B raw).
+
+On **one machine** (all 5–21 `tsdbd` processes on Zen 4, statistics lookups excluded), bulk loading runs at
+**16.59–23.78 M rows/s** across all five modes, durable single-row synchronous inserts add **0.1–0.4 ms** `p50` latency
+for `m = 4` (5 log replicas) over `m = 2` (3 log replicas) on Raptor Lake / Skylake-SP / Broadwell (`10,000`-row sync
+batches reach **6.84–7.01 M rows/s** for `m = 2` and **6.14–6.34 M rows/s** for `m = 4` on Zen 4), 32-connection raw
+3,600-sample queries sustain **215.8 K–231.9 K q/s** across warm, cold, and degraded (`1-down`/`m-down`) EC runs (`0`
+errors, vs **197.7 K–226.3 K q/s** for `replicas=3`), and single-connection cold/degraded reads trade extra RPC hops
+(`4,530–8,827 q/s` cold EC vs `23,076 q/s` `replicas=3`, and `1,001–3,617 q/s` with `m` nodes down).
+
+**Losing a server:** Leadership fails over automatically and queries keep reading via on-the-fly shard reconstruction
+while rebuilding onto spare capacity at a margin-paced rate (`200 MB/s` base after a `30`-minute wait, boosting `4x` to
+`800 MB/s` at margin 1 and line rate at margin 0), so clusters above **20–30 TB per node** (where `m = 2` rebuild
+exposure reaches roughly a day) should step up to **`m = 4`** (`ec=8+4` or `ec=16+4`).
+
+Full hardware sizing formulas, NVMe vs HDD footprints, Markov loss modeling, and 4-CPU cluster/tier benchmarks live in
+[docs/sizing.md](docs/sizing.md) and [docs/benchmarks-cluster.md](docs/benchmarks-cluster.md).
+
 ### Backup and moving to a new version
 
 `export` writes the whole database (or some series) into one file; `import` reads it into another database.

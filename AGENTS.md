@@ -1242,11 +1242,12 @@ cgroup, so `nice` does not keep your work out of its way.
     pposnosync pposflushhi pposreplay pposunknown0 pposfallback0 pposnofail pposnobadgood pposflags`).
   - **The leader's settle cut (R8, `src/eccold.[ch]`, `src/ecpolicy.c`; D4, D18, D21).** The cluster policy settles
     whole keys only of any class (no per-part, coarse or eager settle) once `phi + grace_s <= now` (by `MK_NOW`), no
-    merge is selectable, no row expires within `keep_s + retain_s + 1 h` (`expires_within`), level > 0 only (D18), never
+    merge is selectable (unless `merges_held` under E53 `disk_full`), no row expires within `keep_s + retain_s + 1 h` (`expires_within`), `p->level > 0` (D18; or `level == 0` when `merges_held` drains `FULL`), never
     on a diverged engine, waiting for natural flushes until `grace_s + force_s`, and capped per marker (`MK_FILES_MAX`).
     `eccold_settle`: (1) pin `I` (`settling`); (2) encode & put objects outside every lock (epoch `coldvol_epoch()`,
     `sv0`), waiting for positions only if they dropped during puts (up to `settle_wait_max_s`, never under the gate;
-    gives up at once if a position is down before the first put); (3) close gate `lw_enter` (`jr_serial` + fence over
+    gives up at once if a position is down before the first put, unless entering R9 E10's degraded-settle wait for
+    exactly 1 position down with `m >= 2`); (3) close gate `lw_enter` (`jr_serial` + fence over
     all `MK_BUCKETS` series buckets of key's time range), `L = log_end`, rotate/flush memtable if overlapping P (`F =
     wal_flushed`), `eng_leader_wait(L)`, `Z = log_end`, re-check stripe; (4) `Y` = listed non-.ec parts of P not in `I`
     (merging -> `STOPPED`); (5) write `.ec` files (`ppos = Z`, `stripe_version = sv0`) and append/wait `MK_COLD` via
@@ -1620,26 +1621,28 @@ cgroup, so `nice` does not keep your work out of its way.
   (records go out before those are taken); `DIVERGED` (`src/ecdiverge.h`) takes its mutex > `dir_sync_lock` > `fail_lock`
   under no engine lock; `GCMK` (`src/ecgcmk.c`) takes `apply_mu` > `rp->mu` (or leader GC worker `wmu`) > `oid_mu`
   (`ecgc_oid_lock`, 64-stripe mutex array on `ecgc_tier` serializing `ecgcmk` `delete_cluster_object` against
-  `cp_repair_check_and_put`'s `ecgc_oid_is_live`; `cp_repair_check_and_put` releases `oid_mu` and its engine ref before
-  `net_put`, never holding either across network I/O) > `db->lock` / `g->fmu` > `g->mu` (leaf), and `latest_rw` >
-  `db->lock` > `ecgc_tier.mu` (a leaf: never held across I/O or another lock).
+  `cp_repair_check_and_put`'s `ecgc_oid_is_live`; `delete_cluster_object` holds `oid_mu` across `cv->ops->del_gc`
+  (`server/chunkpeer.c` `p_del_gc` -> `CS_OP_DEL` -> `server/chunksrv.c` `chunk_be_del`) or `cv->ops->del`
+  (`src/coldops_dir.c` `d_del` -> `chunk_be_del`), whereas `cp_repair_check_and_put` releases `oid_mu` and its engine
+  ref before `net_put`, never holding either across network I/O) > `db->lock` / `g->fmu` > `g->mu` (leaf), and
+  `latest_rw` > `db->lock` > `ecgc_tier.mu` (a leaf: never held across I/O or another lock).
   `cls_mu` (the class history map)
   is a leaf, and so are the granule cache's mutex (`src/eccache.c`: never held across I/O, an open or close, a decode or
   another lock: a fill waits on its entry, not on the mutex), the digest's (`src/eckeep.c`), the tier's gc mutex (`src/ecgc.c`: the purge takes it under `db->lock`; never held across I/O), the tier's registry of
-  cold volumes (`t->cmu`, `src/tier.c`: only around the array and `eng_active`/`eng_cv` drain; the last put, which frees a context, and any store I/O stay outside it), the chunk backend's `be->st_mu` (`src/chunkstore.c`: pure leaf under `be->mu`, also taken briefly from `store_fail` and `chunk_be_set_ioerr_cb`/`ioerr_cv` drain), the tier health mutex `th->mu` (`src/tier_health.c`: pure leaf, never held across I/O or engine locks), the tier scrub mutex `sc->mu` (`src/tierscrub.c`: pure leaf, never held across filesystem or chunk I/O),
+  cold volumes (`t->cmu`, `src/tier.c`: only around the array and `eng_active`/`eng_cv` drain; the last put, which frees a context, and any store I/O stay outside it), the chunk backend's `be->oid_mu[64]` > `be->mu` > `st->mu` > `be->st_mu` (and `be->oid_mu[64]` > `be->loc_mu`) (`src/chunkstore.c`, `src/chunk_priv.h`: `st->mu` calls `store_fail` -> `be->st_mu`, `be->st_mu` is a pure leaf under `be->mu` / `st->mu` also taken briefly by `chunk_be_set_ioerr_cb`/`ioerr_cv` drain, `be->loc_mu` is a pure leaf under `be->oid_mu[64]`, and on chunk servers `cs->rel_mu[64]` wraps `cp_rel_guard` + `cs_see` + `chunk_be_del`), the tier scrub mutex `sc->mu` (`src/tierscrub.c`: never held across chunk I/O or engine locks; `tierctl_scrub_should_yield` may take `th->mu` / `ctl->mu` and `stat` `TIERS`) > the tier health mutex `th->mu` (`src/tier_health.c`: `th->mu > be->st_mu` via `chunk_be_store_ref` in `probe_main` and `th->mu > ctl->mu` via `th_wake_locked` -> `ctl_wake_from_health`, never held across I/O, `be->mu`/`be->oid_mu`, or engine locks),
   and the statistics' `es->mu` (`stats.c`: never held across I/O or an allocation of a part; the
   sweeper takes `db->lock` only with it released). R7/R15 tier and settle lock rules: `TIERS` (`src/tiers.c`) shares
   `VOLUMES`'s OFD lock (`F_WRLCK` for appends and torn-tail cuts, brief `F_RDLCK` in `tierctl`'s 1 s re-read; never
   held under an engine lock or across chunk I/O, and `tsdb_tier_lost` does not hold `create_lock` across
   `tierctl_lost_impl`); the tier worker (`src/tierctl.c`) holds no engine lock across chunk I/O (`chunk_be_replace_open`,
-  `chunk_be_attach`, `chunk_be_heal`, `tierscrub_step`) and never holds `ctl->mu` across I/O (to pin an engine for
+  `chunk_be_attach`, `chunk_be_heal`, `tierscrub_step`) and never holds `ctl->mu` across I/O or `tier_health_*` (to pin an engine for
   `--shrink` re-encode, `ctl_shrink_pin_eng` takes `t->cmu` > `ctl->mu` and releases both before `db->lock` and
   `eng_reencode`); salvage's write section (`src/ecswap.c` `ec_swap_salvage_at`, `src/tiersalv.c`) matches a drop's
   (`publish_lock` > `latest_rw` via `lt_begin`/`lt_salvage_marks`/`lt_end` bumping `lgen` > `db->lock`, with
   `db_pub_begin`/`db_pub_end` serializing against concurrent drops and the intent write/fsync running under
   `publish_lock` outside `latest_rw` and `db->lock`); FULL at the route (`src/tierfill.[ch]`, `src/volumes.c`
   `route_now`/`tsdb_insert`) is a lock-free, syscall-free atomic read (`tierfill_is_full`) under `t->lock` read lock,
-  and the per-volume 1 s `statvfs` sampler holds no engine lock or `t->eng_active` across `statvfs`. The settle
+  and the per-volume 1 s `statvfs` sampler (`tierfill_worker` `w->mu`: pure leaf) holds no engine lock, `t->cmu`, or `t->eng_active` across `statvfs`. The settle
   policy's `ps->pmu` (`src/ecpolicy.c`: its fail list and eager count, taken under
   `db->lock` while the settle thread picks) is a leaf; the tier's settle mutex `st->mu` (`src/settle.c`) is never held
   across an engine call (the thread lets go of it around a settle), and `eng_halt`/`eng_close` wait on its cv with no
@@ -2151,3 +2154,51 @@ around local midnight have to be decoded:
 116 buckets in set. Elapsed: 0.001737 sec. Processed 10.00 million rows, 120.00 MB (5.76 billion rows/s, 69.08 GB/s)
 116 parts, 1273 granules (1158 from their statistics); 608001 rows decoded from 692.52 KB, 0 in memory
 ```
+
+### Erasure codec throughput (v0.11.0, `ec-bench`, 2026-11-29)
+
+1-core Reed-Solomon (`GF(2^8)`) throughput in **MB/s of stripe data (`k × shard`)**, `build/ec-bench --rounds 7 --ms 300`; full 4-CPU tables in [docs/benchmarks-cluster.md](docs/benchmarks-cluster.md).
+
+| CPU (widest kernel) | `4+2` `1 MiB` (enc / dec / reb) | `8+2` `1 MiB` | `8+4` `1 MiB` | `16+4` `1 MiB` | `16+4` `4 MiB` (mem-bound) |
+|---|---:|---:|---:|---:|---:|
+| **Zen 4** (`v4 gfni512`) | **80,253 / 86,571 / 86,795** | **105,596 / 104,347 / 105,257** | **57,423 / 60,733 / 60,922** | **55,914 / 56,364 / 57,011** | **18,636 / 18,790 / 18,825** |
+| **Raptor Lake** (`v3 gfni256`) | 42,582 / 42,565 / 42,644 | 51,019 / 51,697 / 51,657 | 33,192 / 33,038 / 33,015 | 34,346 / 32,849 / 32,383 | 28,435 / 27,639 / 27,654 |
+| **Skylake-SP** (`v4 avx512`) | 16,512 / 17,401 / 17,459 | 17,604 / 18,569 / 18,604 | 13,370 / 12,962 / 13,127 | 14,728 / 14,338 / 14,386 | 9,459 / 9,630 / 9,656 |
+| **Broadwell** (`v3 avx2`) | 12,339 / 12,359 / 12,412 | 15,291 / 15,293 / 15,348 | 8,138 / 8,125 / 8,142 | 8,368 / 8,413 / 8,341 | 7,114 / 7,290 / 7,287 |
+
+### Cluster modes (v0.11.0, one machine, 2026-11-29)
+
+100M rows (`100` series × `1,000,000` points, mixed 7-sensor dataset, `12` raw B/row, `1.407 B/row` 1-copy settled `.part`), all `5` to `21` `tsdbd` processes on **one machine** (`n = 5`, `replicas=3` at `5a1c83af`, EC modes at `c1f262e6` with the reconnect-grace fix). Statistics-lookup queries (`agg` whole range in one bucket) are excluded; full 4-CPU data and hardware sizing formulas live in [docs/benchmarks-cluster.md](docs/benchmarks-cluster.md) and [docs/sizing.md](docs/sizing.md).
+
+| Metric (Zen 4, **one machine**) | `replicas=3` | `ec=4+2` | `ec=8+2` | `ec=8+4` | `ec=16+4` |
+|---|---:|---:|---:|---:|---:|
+| **Steady-state settled disk** (vs `replicas=3`, vs 12 B raw) | `4.22 B/row` (`1.00x`, `2.84x`) | `2.14 B/row` (`0.51x`, `5.60x`) | `1.79 B/row` (`0.42x`, `6.70x`) | `2.16 B/row` (`0.51x`, `5.55x`) | `1.81 B/row` (`0.43x`, `6.62x`) |
+| **Post-load disk (incl. `keep_*`, vs `replicas=3`, vs 12 B raw)** | `10.334 B/row` (`1.00x`, `1.16x`) | `8.114 B/row` (`0.79x`, `1.48x`) | `7.752 B/row` (`0.75x`, `1.55x`) | `12.111 B/row` (`1.17x`, `0.99x`) | `11.734 B/row` (`1.14x`, `1.02x`) |
+| **Peer network (`repl` + `chunk`, B/row)** | `4.078` (`4.078+0`) | `6.768` (`3.967+2.801`) | `6.773` (`3.959+2.814`) | `11.114` (`7.922+3.191`) | `10.894` (`7.897+2.997`) |
+| **Cluster load (4 conns, M rows/s)** | `23.78` | `20.76` | `23.52` | `16.59` | `22.71` |
+| **Settle throughput (MiB/s) / fence p50 / p99 (ms)** | `—` | `104.1` / `13.6` / `33.4` | `106.4` / `13.6` / `24.3` | `79.3` / `14.8` / `40.3` | `96.2` / `15.4` / `27.1` |
+| **Logical digest (`s/GiB` / `MiB/s`)** | `—` | `5.035 / 203.4` | `5.059 / 202.4` | `5.163 / 198.4` | `5.165 / 198.3` |
+| **Warm `raw 3600` (`1` / `32` conns, q/s)** | `25,994 / 226,265` | `17,890 / 222,224` | `16,454 / 228,915` | `14,290 / 225,919` | `9,099 / 228,535` |
+| **Cold `raw 3600` (`1` / `32` conns, q/s)** | `23,076 / 197,709` | `8,827 / 219,936` | `7,167 / 230,182` | `6,906 / 229,248` | `4,530 / 217,363` |
+| **`1-down` `raw 3600` (`1` / `32` conns, q/s)** | `23,834 / 208,737` | `7,324 / 227,507` | `2,756 / 231,873` | `2,643 / 225,850` | `2,125 / 215,814` |
+| **`m-down` `raw 3600` (`1` / `32` conns, q/s)** | `24,425 / 207,733` | `3,617 / 229,907` | `2,081 / 230,090` | `1,606 / 224,361` | `1,001 / 222,693` |
+| **Warm `agg 300` (1d / 5m, `1` / `32` conns, q/s)** | `13,831 / 90,657` | `13,320 / 86,608` | `13,260 / 86,838` | `12,993 / 86,406` | `12,502 / 85,470` |
+| **1-node rebuild (s) / fg p99 before/during/after (us)** | `4.808` (`80.0/81.4/76.6`) | `1.994` (`62.8/57.0/58.4`) | `1.962` (`61.8/57.6/56.6`) | `2.155` (`63.6/61.2/58.4`) | `1.543` (`65.6/63.2/67.2`) |
+| **Durable insert 1,000 rows/call, 4 conns (`rows/s` / `p50 ms`)** | `1.201 M / 2.688` | `1.312 M / 2.693` | `1.296 M / 2.702` | `1.227 M / 2.757` | `1.203 M / 2.787` |
+| **Durable insert 10,000 rows/call, 4 conns (`rows/s`)** | `7.009 M` | `6.839 M` | `6.836 M` | `6.340 M` | `6.140 M` |
+
+Other CPUs (**one machine**, full tables in [docs/benchmarks-cluster.md](docs/benchmarks-cluster.md)): cluster load `20.37–22.88 M rows/s` on Raptor Lake, `6.68–9.88 M` on Skylake-SP, `3.52–6.26 M` on Broadwell; 1-node rebuild `1.68–2.71 s` (EC) vs `4.99–6.09 s` (`replicas=3`) with `0` foreground errors.
+
+### Single-server local tier (v0.11.0, `tier-bench`, 2026-11-29)
+
+`build/tier-bench` (`n = 5` at `5a1c83af`, except Zen 4 `digest`/`cold` `n = 1` and Skylake-SP `digest`/`cold` omitted after the `5a1c83af` 100k orphan-sweep race fixed in `748154de`; full table in [docs/benchmarks-cluster.md](docs/benchmarks-cluster.md)). Without `--hdd PATH`, `cold decode` runs over `outagefs` (`slow=4 ms`, `rate=150 MB/s`) and is labeled **shim, not hardware**.
+
+| Metric | Zen 4 | Raptor Lake | Skylake-SP | Broadwell |
+|---|---:|---:|---:|---:|
+| **Settle `4+2` (`132.98 MiB`, `MiB/s` / `CPU s/GiB`)** | `357.8 / 0.746` | `377.7 / 0.705` | `169.1 / 1.229` | `45.23 / 2.004` |
+| **Settle `1+0` (`MiB/s` / `CPU s/GiB`)** | `733.8 / 0.478` | `754.2 / 0.473` | `404.1 / 0.712` | `74.07 / 1.213` |
+| **Settle `4+2` peak memory (`RSS` / `anon MiB`)** | `141.7 / 3.35` | `141.7 / 3.34` | `141.4 / 3.28` | `141.5 / 3.36` |
+| **Re-encode (`4+2`, 4 objs -> 1, `80.64 MiB`, `MiB/s` / `CPU s/GiB`)** | `40.98 / 20.06` | `36.45 / 26.02` | `26.81 / 36.27` | `14.28 / 42.48` |
+| **Orphan sweep `10,000` objs (`ms` / `objs/s`)** | `46.17 / 216,600` | `29.21 / 342,400` | `44.72 / 223,600` | `47.59 / 210,300` |
+| **Digest unlimited (`132.9 MiB`, `MiB/s` / `CPU s/GiB`)** | `1,262 / 0.292` *(n=1)* | `1,250 / 0.333` | `—` | `207.4 / 0.944` |
+| **Cold decode 100 series, 116d hourly, shim, not hardware (`pf off -> on`: `ms` / `reads`)** | `125,319 / 46,400` -> `112,734 / 23,200` *(n=1)* | `126,679 / 46,400` -> `114,027 / 23,200` | `—` | `127,091 / 46,400` -> `114,014 / 23,200` |
