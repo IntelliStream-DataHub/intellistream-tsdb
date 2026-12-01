@@ -22,6 +22,7 @@
 #include "chunksrv.h"
 #include "cluster.h"
 #include "creport.h"
+#include "statever.h"
 #include "../client/tsdb_crypto.h"
 #include "../src/chunk.h"
 #include "../src/chunk_priv.h"
@@ -1277,6 +1278,226 @@ static void run_detect_check(struct disk_entry *d)
     }
 }
 
+/* ---------------------------------------------------------------- read-only startup version preflight */
+
+#define DISKS_FILE_VERSION 1u
+
+static uint64_t sv_get64(const uint8_t *p)
+{
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static int sv_check_disks_file(const char *state_dir, char *err, size_t errlen)
+{
+    if (!state_dir || !*state_dir)
+        return 0;
+    char p[PATH_MAX + 32];
+    if (snprintf(p, sizeof p, "%s/DISKS", state_dir) >= (int)sizeof p)
+        return 0;
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    char buf[256];
+    size_t got = 0;
+    while (got < sizeof buf - 1) {
+        ssize_t r = read(fd, buf + got, sizeof buf - 1 - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+        if (memchr(buf, '\n', got))
+            break;
+    }
+    close(fd);
+    if (got == 0)
+        return 0;
+    buf[got] = '\0';
+    char *nl = strchr(buf, '\n');
+    if (nl)
+        *nl = '\0';
+    size_t l = strlen(buf);
+    while (l > 0 && buf[l - 1] == '\r')
+        buf[--l] = '\0';
+    static const char pfx[] = "tsdb disks ";
+    if (strncmp(buf, pfx, sizeof pfx - 1) != 0)
+        return 0;
+    const char *vp = buf + sizeof pfx - 1;
+    if (*vp < '0' || *vp > '9')
+        return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long ver = strtoull(vp, &end, 10);
+    if (errno == 0 && end && *end == '\0' && ver != DISKS_FILE_VERSION) {
+        snprintf(err, errlen, "%s: version %llu, this build reads %u — " STATEVER_WINDOW_MSG, p, ver,
+                 DISKS_FILE_VERSION);
+        return -1;
+    }
+    return 0;
+}
+
+static int sv_check_meta_file(const char *dir, char *err, size_t errlen)
+{
+    char p[PATH_MAX + 96];
+    if (snprintf(p, sizeof p, "%s/META", dir) >= (int)sizeof p)
+        return 0;
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    for (char *l = buf; *l;) {
+        char *e = strchr(l, '\n');
+        size_t ll = e ? (size_t)(e - l) : strlen(l);
+        if (ll > 8 && strncmp(l, "version=", 8) == 0 && l[8] >= '0' && l[8] <= '9') {
+            char *end = NULL;
+            errno = 0;
+            long ver = strtol(l + 8, &end, 10);
+            if (errno == 0 && end && (size_t)(end - l) == ll && ver >= 0 && ver <= INT_MAX && ver != FORMAT_VERSION) {
+                snprintf(err, errlen, "%s: disk format version %ld, this build reads %d — " STATEVER_WINDOW_MSG, p, ver,
+                         FORMAT_VERSION);
+                return -1;
+            }
+            return 0;
+        }
+        l = e ? e + 1 : l + ll;
+    }
+    return 0;
+}
+
+static int sv_check_rstate_file(const char *vdir, char *err, size_t errlen)
+{
+    char p[PATH_MAX + 96];
+    if (snprintf(p, sizeof p, "%s/RSTATE", vdir) >= (int)sizeof p)
+        return 0;
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 16 || st.st_size > (off_t)(16 << 20)) {
+        close(fd);
+        return 0;
+    }
+    size_t len = (size_t)st.st_size;
+    uint8_t *b = malloc(len);
+    if (!b) {
+        close(fd);
+        return 0;
+    }
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(fd, b + got, len - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    int bad = 0;
+    if (got == len && memcmp(b + 1, "RSTATST", 7) == 0 && b[0] >= '0' && b[0] <= '9' && b[0] != '2' &&
+        sv_get64(b + len - 8) == xxh64(b, len - 8, 0)) {
+        snprintf(err, errlen, "%s: version %u, this build reads 2 — " STATEVER_WINDOW_MSG, p, (unsigned)(b[0] - '0'));
+        bad = 1;
+    }
+    free(b);
+    return bad ? -1 : 0;
+}
+
+static int sv_check_fno_file(const char *vdir, char *err, size_t errlen)
+{
+    char p[PATH_MAX + 96];
+    if (snprintf(p, sizeof p, "%s/FNO", vdir) >= (int)sizeof p)
+        return 0;
+    unsigned fgot = 0, fwant = 0;
+    if (fno_check_version(p, &fgot, &fwant)) {
+        snprintf(err, errlen, "%s: version %u, this build reads %u — " STATEVER_WINDOW_MSG, p, fgot, fwant);
+        return -1;
+    }
+    return 0;
+}
+
+static int sv_is_vdir_name(const char *name)
+{
+    if (!name || name[0] != 'v' || name[1] < '0' || name[1] > '9')
+        return 0;
+    for (size_t i = 1; name[i]; i++) {
+        if (name[i] < '0' || name[i] > '9')
+            return 0;
+    }
+    return 1;
+}
+
+/* Read-only preflight over --state-dir and every configured disk path, run at the very start of disks_prepare()
+ * before tsdb_open(), cluster_start(), or any write can touch state or data files. */
+static int statever_check_all(const struct disks_cfg *cfg, char *err, size_t errlen)
+{
+    if (cluster_check_state_versions(cfg->state_dir, err, errlen) != 0)
+        return -1;
+    if (sv_check_disks_file(cfg->state_dir, err, errlen) != 0)
+        return -1;
+    char engp[PATH_MAX + 32];
+    if (snprintf(engp, sizeof engp, "%s/engine", cfg->state_dir) < (int)sizeof engp &&
+        sv_check_meta_file(engp, err, errlen) != 0)
+        return -1;
+    for (int i = 0; i < cfg->nspecs; i++) {
+        char dpath[PATH_MAX];
+        clean_path(cfg->specs[i].path, dpath, sizeof dpath);
+        if (!dpath[0])
+            continue;
+        uint32_t dgot = 0, dwant = 0;
+        if (disk_check_version(dpath, &dgot, &dwant)) {
+            snprintf(err, errlen, "%s/%s: version %" PRIu32 ", this build reads %" PRIu32 " — " STATEVER_WINDOW_MSG,
+                     dpath, DISK_META_FILE, dgot, dwant);
+            return -1;
+        }
+        if (sv_check_meta_file(dpath, err, errlen) != 0)
+            return -1;
+        char cpath[PATH_MAX + 32];
+        if (snprintf(cpath, sizeof cpath, "%s/chunks", dpath) < (int)sizeof cpath &&
+            chunk_store_check_versions(cpath, err, errlen) != 0)
+            return -1;
+        DIR *d = opendir(dpath);
+        if (!d)
+            continue;
+        struct dirent *e;
+        int bad = 0;
+        while (!bad && (e = readdir(d)) != NULL) {
+            if (!sv_is_vdir_name(e->d_name))
+                continue;
+            char vdir[PATH_MAX + 64];
+            if (snprintf(vdir, sizeof vdir, "%s/%s", dpath, e->d_name) >= (int)sizeof vdir)
+                continue;
+            if (sv_check_meta_file(vdir, err, errlen) != 0) {
+                bad = 1;
+                break;
+            }
+            char rpath[PATH_MAX + 96];
+            unsigned rgot = 0, rwant = 0;
+            if (snprintf(rpath, sizeof rpath, "%s/%s", vdir, REPLFILE_NAME) < (int)sizeof rpath &&
+                replfile_check_version(rpath, &rgot, &rwant)) {
+                snprintf(err, errlen, "%s: version %u, this build reads %u — " STATEVER_WINDOW_MSG, rpath, rgot, rwant);
+                bad = 1;
+                break;
+            }
+            if (sv_check_rstate_file(vdir, err, errlen) != 0 || sv_check_fno_file(vdir, err, errlen) != 0) {
+                bad = 1;
+                break;
+            }
+        }
+        closedir(d);
+        if (bad)
+            return -1;
+    }
+    return 0;
+}
+
 /* ---------------------------------------------------------------- phase 1: disks_prepare */
 
 int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
@@ -1285,6 +1506,8 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
         snprintf(err, errlen, "invalid disk configuration (need 1..%d disks and --state-dir)", DISKS_MAX);
         return -1;
     }
+    if (statever_check_all(cfg, err, errlen) != 0)
+        return -1;
     pthread_mutex_lock(&g_mu);
     atomic_store_explicit(&g_disks_started, 0, memory_order_release);
     close_all_locks_locked();

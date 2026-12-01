@@ -595,21 +595,24 @@ static int meta_load_or_create(eng *db, bool read_only)
              * read as if it were ours */
             if (version == PREV_FORMAT_VERSION)
                 fprintf(stderr,
-                        "tsdb: the database has disk format version %d; tsdb %s reads version %d only. Close it "
+                        "tsdb: %s/META: the database has disk format version %d; tsdb %s reads version %d only — "
+                        "this release needs a maintenance window: see its CHANGELOG (docs/release.md). Close it "
                         "cleanly with the release that wrote it and run `tsdb DIR upgrade` here, or export the data "
                         "with that release and import it here (docs/compatibility.md)\n",
-                        version, TSDB_VERSION, FORMAT_VERSION);
+                        db->dir, version, TSDB_VERSION, FORMAT_VERSION);
             else if (version == EXPORT_ONLY_FORMAT_VERSION)
                 fprintf(stderr,
-                        "tsdb: the database has disk format version %d; tsdb %s reads version %d only, and %d is not "
+                        "tsdb: %s/META: the database has disk format version %d; tsdb %s reads version %d only — "
+                        "this release needs a maintenance window: see its CHANGELOG (docs/release.md), and %d is not "
                         "carried over in place. Export the data with the release that wrote it (0.10.x: `tsdb DIR "
                         "export`) and import it here (`tsdb DIR import`; docs/compatibility.md)\n",
-                        version, TSDB_VERSION, FORMAT_VERSION, version);
+                        db->dir, version, TSDB_VERSION, FORMAT_VERSION, version);
             else
                 fprintf(stderr,
-                        "tsdb: the database has disk format version %d; tsdb %s reads version %d only. Export the "
+                        "tsdb: %s/META: the database has disk format version %d; tsdb %s reads version %d only — "
+                        "this release needs a maintenance window: see its CHANGELOG (docs/release.md). Export the "
                         "data with the release that wrote it and import it here (docs/compatibility.md)\n",
-                        version, TSDB_VERSION, FORMAT_VERSION);
+                        db->dir, version, TSDB_VERSION, FORMAT_VERSION);
             return TSDB_ERR_CORRUPT;
         }
         {

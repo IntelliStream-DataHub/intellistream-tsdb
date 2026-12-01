@@ -723,6 +723,61 @@ static int measure_sync_p50(int dirfd, uint64_t *p50_us)
 
 /* ---------------------------------------------------------------- load / init / bind */
 
+static bool disk_raw_other_version(const uint8_t *buf, size_t n, uint32_t *ver_out)
+{
+    if (!buf || n != DISK_META_BYTES)
+        return false;
+    if (memcmp(buf, DISK_MAGIC, 8) != 0)
+        return false;
+    if (get_le64(buf + 64) != xxh64(buf, 64, 0))
+        return false;
+    uint32_t ver = get_le32(buf + 8);
+    if (ver == DISK_META_VERSION)
+        return false;
+    if (ver_out)
+        *ver_out = ver;
+    return true;
+}
+
+int disk_check_version(const char *path, uint32_t *got_ver, uint32_t *want_ver)
+{
+    if (!path || !*path)
+        return 0;
+    char *copy = NULL;
+    const char *p = NULL;
+    if (strip_slashes(path, &copy, &p) != 0)
+        return 0;
+    int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    free(copy);
+    if (dirfd < 0)
+        return 0;
+    int fd = openat(dirfd, DISK_META_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(dirfd);
+    if (fd < 0)
+        return 0;
+    uint8_t buf[DISK_META_BYTES + 1];
+    size_t got = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf + got, sizeof buf - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+        if (got == sizeof buf)
+            break;
+    }
+    close(fd);
+    uint32_t ver = 0;
+    if (!disk_raw_other_version(buf, got, &ver))
+        return 0;
+    if (got_ver)
+        *got_ver = ver;
+    if (want_ver)
+        *want_ver = DISK_META_VERSION;
+    return 1;
+}
+
 static int disk_load_fd(int dirfd, const char *path, disk_meta *out)
 {
     int fd = openat(dirfd, DISK_META_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -749,6 +804,14 @@ static int disk_load_fd(int dirfd, const char *path, disk_meta *out)
         }
     }
     close(fd);
+    uint32_t bad_ver = 0;
+    if (rc == 0 && disk_raw_other_version(buf, got, &bad_ver)) {
+        fprintf(stderr,
+                "tsdb: %s/%s: version %" PRIu32 ", this build reads %u — this release needs a maintenance window: see "
+                "its CHANGELOG (docs/release.md)\n",
+                path, DISK_META_FILE, bad_ver, DISK_META_VERSION);
+        return TSDB_ERR_CORRUPT;
+    }
     if (rc == 0)
         rc = disk_meta_parse(buf, got, out);
     if (rc == TSDB_ERR_CORRUPT)
