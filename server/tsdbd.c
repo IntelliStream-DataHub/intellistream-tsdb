@@ -5083,6 +5083,12 @@ static void crep_full_refusals(void *ctx, struct creport_sink *sink)
     cluster_copy_put(cp);
 }
 
+static void crep_builds_mixed_seconds(void *ctx, struct creport_sink *sink)
+{
+    (void)ctx;
+    creport_sink_put(sink, NULL, 0, cluster_builds_mixed_seconds());
+}
+
 static void register_cluster_metrics(void)
 {
     creport_progress_set_providers(crep_progress_vols, NULL, crep_progress_stores, NULL);
@@ -5170,6 +5176,9 @@ static void register_cluster_metrics(void)
     creport_metric_collector("tsdb_cluster_full_refusals_total", CREPORT_COUNTER,
                              "Write requests refused with UNAVAILABLE FULL for a volume this server holds since process start.",
                              crep_full_refusals, NULL);
+    creport_metric_collector("tsdb_cluster_builds_mixed_seconds", CREPORT_GAUGE,
+                             "Seconds UP cluster members have reported mixed build strings via HBS_BUILD (0 when homogeneous).",
+                             crep_builds_mixed_seconds, NULL);
 }
 
 static void fwd_close_client(conn *c) /* an outcome nobody knows (D12): the client learns it from the closed connection */
@@ -7584,7 +7593,11 @@ int main(int argc, char **argv)
             }
             if (!strcmp(argv[i], "--compat")) {
                 char cbuf[256];
+#ifdef TSDB_TEST_LEVEL2
+                tsdb_compat_format(cbuf, sizeof cbuf, TSDB_BUILD_VERSION "+level2");
+#else
                 tsdb_compat_format(cbuf, sizeof cbuf, TSDB_BUILD_VERSION);
+#endif
                 printf("%s\n", cbuf);
                 return 0;
             }
@@ -7669,7 +7682,11 @@ int main(int argc, char **argv)
         case 0x10a: check_config = 1; break;
         case 0x12d: {
             char cbuf[256];
+#ifdef TSDB_TEST_LEVEL2
+            tsdb_compat_format(cbuf, sizeof cbuf, TSDB_BUILD_VERSION "+level2");
+#else
             tsdb_compat_format(cbuf, sizeof cbuf, TSDB_BUILD_VERSION);
+#endif
             printf("%s\n", cbuf);
             return 0;
         }

@@ -120,6 +120,11 @@ _Static_assert(CLUSTER_BUILD_MAX == TSDB_COMPAT_BUILD_MAX, "CLUSTER_BUILD_MAX an
 #ifndef TSDB_BUILD_VERSION
 #define TSDB_BUILD_VERSION "dev"
 #endif
+#ifdef TSDB_TEST_LEVEL2
+#define CLUSTER_SELF_BUILD TSDB_BUILD_VERSION "+level2"
+#else
+#define CLUSTER_SELF_BUILD TSDB_BUILD_VERSION
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1607,6 +1612,18 @@ static void fail_stop(const char *fmt, ...)
     _exit(1);
 }
 
+static void fail_stop_level(uint32_t need) __attribute__((noreturn));
+static void fail_stop_level(uint32_t need)
+{
+    fprintf(stderr,
+            "tsdbd: cluster: this tsdbd (level %u, build %s) is older than the cluster's version %" PRIu32
+            ": install a build that runs %" PRIu32 "\n",
+            (unsigned)META_LEVEL, CLUSTER_SELF_BUILD, need, need);
+    fflush(stderr);
+    fail_stop_gasp();
+    _exit(1);
+}
+
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void say(const char *fmt, ...)
 {
@@ -2137,10 +2154,10 @@ static void send_hello_reject(struct conn *c)
     put32(&C.fb, TSDB_COMPAT_DISK);
     put32(&C.fb, TSDB_COMPAT_META);
     put32(&C.fb, TSDB_COMPAT_PEER);
-    size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+    size_t bl = tsdb_compat_build_len(CLUSTER_SELF_BUILD);
     put8(&C.fb, (uint8_t)bl);
     put8(&C.fb, (uint8_t)(bl >> 8));
-    put(&C.fb, TSDB_BUILD_VERSION, bl);
+    put(&C.fb, CLUSTER_SELF_BUILD, bl);
     frame_end(&C.fb);
     ssize_t w = send(c->fd, C.fb.p, C.fb.len, MSG_DONTWAIT | MSG_NOSIGNAL);
     (void)w;
@@ -2163,10 +2180,10 @@ static void send_hello(struct conn *c)
     put32(&C.fb, TSDB_COMPAT_META);
     put32(&C.fb, TSDB_COMPAT_PEER);
     {
-        size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+        size_t bl = tsdb_compat_build_len(CLUSTER_SELF_BUILD);
         put8(&C.fb, (uint8_t)bl);
         put8(&C.fb, (uint8_t)(bl >> 8));
-        put(&C.fb, TSDB_BUILD_VERSION, bl);
+        put(&C.fb, CLUSTER_SELF_BUILD, bl);
     }
     frame_end(&C.fb);
     c->trlen = C.fb.len - 5;
@@ -2648,6 +2665,7 @@ static void cc_clear(void)
         sched_yield();
 }
 
+static _Atomic uint32_t g_cluster_version;
 static void cluster_metrics_publish(uint64_t now);
 
 /* After whatever moved the copy (an applied batch, an installed snapshot, a swap to the state file's copy, a
@@ -2843,6 +2861,7 @@ static void copy_publish(void)
     if (C.copy_hold)
         s->sum = cc_sum(s); /* only the hold check reads it: not paid on every publish */
     cc_swap(s);
+    atomic_store_explicit(&g_cluster_version, meta_cluster_version(&C.sm), memory_order_release);
     atomic_fetch_add_explicit(&cc_builds, 1, memory_order_release);
     pace_configure(&(struct pace_cfg){(uint64_t)C.sm.set.rebuild_mb_s << 20, (uint64_t)C.sm.set.balance_mb_s << 20});
     settings_watch_duty();
@@ -3340,11 +3359,72 @@ int cluster_member_build(uint32_t node_id, struct cluster_build_info *out)
     return 0;
 }
 
+static _Atomic int g_builds_mixed;
+static _Atomic uint64_t g_builds_mixed_since_ns;
+
+uint32_t cluster_version(void) { return atomic_load_explicit(&g_cluster_version, memory_order_acquire); }
+
+int cluster_builds_mixed(void) { return atomic_load_explicit(&g_builds_mixed, memory_order_acquire); }
+
+double cluster_builds_mixed_seconds(void)
+{
+    if (!atomic_load_explicit(&g_builds_mixed, memory_order_acquire))
+        return 0.0;
+    uint64_t start = atomic_load_explicit(&g_builds_mixed_since_ns, memory_order_acquire);
+    if (!start)
+        return 0.0;
+    uint64_t now = iso_now_ns();
+    uint64_t elapsed_ns = now > start ? now - start : 1;
+    return (double)elapsed_ns / 1e9;
+}
+
+static const struct meta_state *view_state(void);
+
+static void refresh_builds_mixed(uint64_t now)
+{
+    const struct meta_state *sm = view_state();
+    if (!sm || !sm->initialised) {
+        atomic_store_explicit(&g_builds_mixed, 0, memory_order_release);
+        atomic_store_explicit(&g_builds_mixed_since_ns, 0, memory_order_release);
+        return;
+    }
+    int mixed = 0;
+    char first[CLUSTER_BUILD_MAX + 1] = {0};
+    for (uint32_t i = 0; i < sm->nmembers; i++) {
+        const struct meta_member *mb = &sm->members[i];
+        if (mb->state != META_UP)
+            continue;
+        struct cluster_build_info bi;
+        const char *b = NULL;
+        if (cluster_member_build(mb->id, &bi) && bi.incarnation >= mb->incarnation && bi.build[0]) {
+            b = bi.build;
+        } else if (C.have_node && mb->id == C.id) {
+            b = CLUSTER_SELF_BUILD;
+        }
+        if (!b || !b[0])
+            continue;
+        if (!first[0]) {
+            snprintf(first, sizeof first, "%s", b);
+        } else if (strcmp(first, b) != 0) {
+            mixed = 1;
+            break;
+        }
+    }
+    if (mixed) {
+        if (atomic_load_explicit(&g_builds_mixed_since_ns, memory_order_relaxed) == 0)
+            atomic_store_explicit(&g_builds_mixed_since_ns, now ? now : 1, memory_order_release);
+        atomic_store_explicit(&g_builds_mixed, 1, memory_order_release);
+    } else {
+        atomic_store_explicit(&g_builds_mixed, 0, memory_order_release);
+        atomic_store_explicit(&g_builds_mixed_since_ns, 0, memory_order_release);
+    }
+}
+
 static ssize_t hbs_build_encode(uint8_t *buf, size_t cap)
 {
     if (cl_mutant() == CLM_NOHBLOG)
         return 0;
-    size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+    size_t bl = tsdb_compat_build_len(CLUSTER_SELF_BUILD);
     size_t need = 22 + bl;
     if (cap < need)
         return -1;
@@ -3358,7 +3438,7 @@ static ssize_t hbs_build_encode(uint8_t *buf, size_t cap)
     buf[20] = (uint8_t)(bl);
     buf[21] = (uint8_t)(bl >> 8);
     if (bl)
-        memcpy(buf + 22, TSDB_BUILD_VERSION, bl);
+        memcpy(buf + 22, CLUSTER_SELF_BUILD, bl);
     return (ssize_t)need;
 }
 
@@ -3895,6 +3975,7 @@ static void heard_sections(struct heard *h, struct rd *r, uint64_t now)
     if (!r->bad) {
         const struct cluster_build_info *bi = creport_heard_get(&h->ext, HBS_BUILD);
         member_build_update(h->id, h->inc, bi);
+        refresh_builds_mixed(now);
     }
 }
 
@@ -4320,9 +4401,12 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
         }
     }
     if (type == RAFT_ENTRY_NORMAL) {
-        if (meta_apply(m, index, term, data, len, rcs, sizeof rcs / sizeof rcs[0]) != META_OK) {
+        int arc = meta_apply(m, index, term, data, len, rcs, sizeof rcs / sizeof rcs[0]);
+        if (arc != META_OK) {
             free(pre_m);
             free(pre_v);
+            if (arc == META_ERR_LEVEL)
+                fail_stop_level(meta_need_level(m));
             if (meta_entry_older(data, len)) /* a preview cluster is initialised again, never upgraded */
                 fail_stop("entry %" PRIu64 " (term %" PRIu64 ") was written by a build of metadata snapshot version 9 "
                           "or older and this build reads version %d: the cluster was made by another build; "
@@ -4660,8 +4744,13 @@ static void restore(const raft_action *a)
     dw_forget(); /* a snapshot write still out would land over this image */
     struct meta_state t;
     meta_init(&t);
-    if (meta_snapshot_decode(&t, a->u.snapshot.data, a->u.snapshot.len) != META_OK ||
-        t.applied != a->u.snapshot.index)
+    int drc = meta_snapshot_decode(&t, a->u.snapshot.data, a->u.snapshot.len);
+    if (drc == META_ERR_LEVEL) {
+        uint32_t need = meta_need_level(&t);
+        meta_free(&t);
+        fail_stop_level(need);
+    }
+    if (drc != META_OK || t.applied != a->u.snapshot.index)
         fail_stop("the snapshot image from node %" PRIu32 " at %" PRIu64 " does not verify", a->u.snapshot.from,
                   a->u.snapshot.index);
     C.img_shared |= t.mode == META_MODE_SHARED;
@@ -4841,8 +4930,13 @@ static int keep_install(const raft_msg *m)
         return 1; /* kept already, or the core refuses it as old */
     struct meta_state t;
     meta_init(&t);
-    int ok = meta_snapshot_decode(&t, m->u.snapshot.data, m->u.snapshot.len) == META_OK &&
-             t.applied == m->u.snapshot.index && t.applied_term == m->u.snapshot.term;
+    int drc = meta_snapshot_decode(&t, m->u.snapshot.data, m->u.snapshot.len);
+    if (drc == META_ERR_LEVEL) {
+        uint32_t need = meta_need_level(&t);
+        meta_free(&t);
+        fail_stop_level(need);
+    }
+    int ok = drc == META_OK && t.applied == m->u.snapshot.index && t.applied_term == m->u.snapshot.term;
     C.img_shared |= ok && t.mode == META_MODE_SHARED;
     meta_free(&t);
     if (!ok)
@@ -4892,7 +4986,30 @@ static int image_other_version(const char *path, char *err, size_t errn)
     return 1;
 }
 
-/* A whole image file decoded into *m (img and n keep its bytes). 0, or -1 with err. */
+/* 1 (with err) when `path` is a whole current-version image whose cluster version exceeds META_LEVEL; 0 otherwise. */
+static int image_level_above(const char *path, char *err, size_t errn)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *img = n > 0 ? malloc((size_t)n) : NULL;
+    int ok = img && fread(img, 1, (size_t)n, f) == (size_t)n && !ferror(f);
+    fclose(f);
+    uint32_t lvl = ok ? meta_snapshot_level(img, (size_t)n) : 0;
+    free(img);
+    if (lvl <= (uint32_t)META_LEVEL)
+        return 0;
+    snprintf(err, errn,
+             "this tsdbd (level %u, build %s) is older than the cluster's version %" PRIu32
+             ": install a build that runs %" PRIu32,
+             (unsigned)META_LEVEL, CLUSTER_SELF_BUILD, lvl, lvl);
+    return 1;
+}
+
+/* A whole image file decoded into *m (img and n keep its bytes). 0, META_ERR_LEVEL, or -1 with err. */
 static int load_image(const char *path, struct meta_state *m, uint8_t **img_out, size_t *n_out, char *err,
                       size_t errn)
 {
@@ -4908,8 +5025,17 @@ static int load_image(const char *path, struct meta_state *m, uint8_t **img_out,
     int ok = img && fread(img, 1, (size_t)n, f) == (size_t)n && !ferror(f);
     fclose(f);
     uint32_t ver = ok ? meta_snapshot_version(img, (size_t)n) : 0;
-    if (!ok || meta_snapshot_decode(m, img, (size_t)n) != META_OK) {
+    int drc = ok ? meta_snapshot_decode(m, img, (size_t)n) : META_ERR_FORMAT;
+    if (!ok || drc != META_OK) {
         free(img);
+        if (drc == META_ERR_LEVEL) {
+            uint32_t need = meta_need_level(m);
+            snprintf(err, errn,
+                     "this tsdbd (level %u, build %s) is older than the cluster's version %" PRIu32
+                     ": install a build that runs %" PRIu32,
+                     (unsigned)META_LEVEL, CLUSTER_SELF_BUILD, need, need);
+            return META_ERR_LEVEL;
+        }
         if (ver && ver != META_SNAP_VERSION) /* a preview cluster is initialised again, never upgraded */
             say_other_version(path, ver, err, errn);
         else
@@ -4937,8 +5063,14 @@ static int adopt_install(char *err, size_t errn)
     meta_init(&t);
     uint8_t *img = NULL;
     size_t n = 0;
-    char why[256];
-    if (load_image(C.pendfile, &t, &img, &n, why, sizeof why) != 0) {
+    char why[512];
+    int lrc = load_image(C.pendfile, &t, &img, &n, why, sizeof why);
+    if (lrc == META_ERR_LEVEL) {
+        snprintf(err, errn, "%s", why);
+        meta_free(&t);
+        return -1;
+    }
+    if (lrc != 0) {
         say("%s is dropped: %s", C.pendfile, why);
         meta_free(&t);
         return 0;
@@ -5339,8 +5471,13 @@ static void on_watch_snap(struct conn *c, struct rd *r)
      * than that server did): never taken, not even over a persisted copy, or "never goes down" fails from this node's
      * view, and the copy file goes back with it. Only a `tsdb cluster restore` (a higher restore generation) takes
      * the state down. The link is dropped and another voter tried; the copy stays stale until one reaches it. */
-    if (meta_snapshot_decode(&t, r->p + r->off, r->len - r->off) != META_OK ||
-        (t.applied < to->applied && t.restore_gen <= to->restore_gen)) {
+    int drc = meta_snapshot_decode(&t, r->p + r->off, r->len - r->off);
+    if (drc == META_ERR_LEVEL) {
+        uint32_t need = meta_need_level(&t);
+        meta_free(&t);
+        fail_stop_level(need);
+    }
+    if (drc != META_OK || (t.applied < to->applied && t.restore_gen <= to->restore_gen)) {
         meta_free(&t);
         c->dead = 1; /* a damaged image, or a state behind this one: another server */
         return;
@@ -5978,10 +6115,10 @@ int cluster_versions_mixed(void)
     if (on)
         snprintf(path, sizeof path, "%s", g_vm_file);
     pthread_mutex_unlock(&g_vm_mu);
-    if (on)
-        return access(path, F_OK) == 0 ? 1 : 0;
+    if (on && access(path, F_OK) == 0)
+        return 1;
 #endif
-    return 0;
+    return cluster_builds_mixed();
 }
 
 size_t cluster_volume_salvage_encode(uint32_t volume, uint32_t flags, uint8_t *out)
@@ -7501,6 +7638,18 @@ static void on_admin(struct conn *c, struct rd *r)
     case CLUSTER_OP_DISK_CLASS: r4_admin(c, reqid, r, cnode_disk_class_admin); break;
     case CLUSTER_OP_VOLUME_REDUNDANCY: r4_admin(c, reqid, r, credund_admin); break;
     case CLUSTER_OP_VOLUME_SALVAGE: admin_volume_salvage(c, reqid, r); break;
+    case CLUSTER_OP_UPGRADE_STATUS: {
+        if (!cl_leading()) {
+            const char *lp = leader_peer();
+            if (lp && lp[0]) {
+                admin_reply(c->serial, reqid, CLUSTER_ERR_NOTLEADER, lp, strlen(lp));
+                break;
+            }
+        }
+        cupgrade_status_admin(c->serial, reqid, r->p + r->off, r->len - r->off);
+        break;
+    }
+    case CLUSTER_OP_UPGRADE_FINISH: r4_admin(c, reqid, r, cupgrade_finish_admin); break;
     case CLUSTER_OP_STATUS: {
         struct buf b = {0};
         put_status(&b);
@@ -10910,6 +11059,7 @@ static void leader_duties(uint64_t now)
     if (!C.sm.initialised)
         return;
     member_states(now);
+    refresh_builds_mixed(now);
     propose_opens(now);
     propose_disks(now);
     refresh_disk_usage_totals();
@@ -10942,6 +11092,7 @@ static void watch_duty(uint64_t now)
 {
     if (!C.have_node)
         return;
+    refresh_builds_mixed(now);
     if (C.r) {
         raft_config cfg = *raft_get_config(C.r);
         if (cfg.n && !in_config(&cfg, C.id)) {
@@ -11260,6 +11411,9 @@ int cluster_start(const struct cluster_cfg *cfg)
     pthread_mutex_unlock(&g_disk_tot_mu);
     creport_section_unregister(HBS_BUILD);
     member_builds_clear();
+    atomic_store_explicit(&g_cluster_version, 0, memory_order_release);
+    atomic_store_explicit(&g_builds_mixed, 0, memory_order_release);
+    atomic_store_explicit(&g_builds_mixed_since_ns, 0, memory_order_release);
     if (cfg->witness)
         atomic_store_explicit(&g_hb_opening, 0, memory_order_relaxed);
     if (cfg->secret_len < CLUSTER_SECRET_MIN || cfg->secret_len > CLUSTER_SECRET_MAX) {
@@ -11427,6 +11581,11 @@ int cluster_start(const struct cluster_cfg *cfg)
             fprintf(stderr, "tsdbd: cluster: %s\n", err);
             return -1;
         }
+        if (image_level_above(C.snapfile, err, sizeof err) || image_level_above(C.copyfile, err, sizeof err) ||
+            image_level_above(C.pendfile, err, sizeof err)) {
+            fprintf(stderr, "tsdbd: cluster: %s\n", err);
+            return -1;
+        }
         C.have_node = 1;
         C.incarnation++;
         if (node_save() != 0) {
@@ -11504,6 +11663,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     /* Capture committed disks from the freshest persisted state (view_state: max of snapshot and copy) synchronously
      * before cluster_start returns so disks_start() sees STORE_ADD/STORE_CLASS/DESTROYED immediately on restart. */
     init_disks_capture(view_state(), C.have_node ? C.id : 0);
+    atomic_store_explicit(&g_cluster_version, meta_cluster_version(view_state()), memory_order_release);
     if (pthread_create(&C.th, NULL, cluster_main, NULL) != 0) {
         cheal_stop();
         pthread_mutex_lock(&g_gasp_mu);
@@ -11577,6 +11737,9 @@ void cluster_stop(void)
     pthread_mutex_unlock(&g_disk_tot_mu);
     creport_section_unregister(HBS_BUILD);
     member_builds_clear();
+    atomic_store_explicit(&g_cluster_version, 0, memory_order_release);
+    atomic_store_explicit(&g_builds_mixed, 0, memory_order_release);
+    atomic_store_explicit(&g_builds_mixed_since_ns, 0, memory_order_release);
     if (C.copy_hold)
         pthread_join(C.copy_hold_th, NULL);
     if (C.copy_probe)
@@ -11757,6 +11920,32 @@ static int cl_vol_store_id(uint32_t node, uint32_t vol, uint64_t now, uint8_t st
 }
 
 int cl_heard_fresh(uint32_t id, uint64_t now) { return heard_fresh(id, now); }
+
+const struct meta_state *cl_view_meta(void) { return view_state(); }
+
+void cl_self_build_info(struct cluster_build_info *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof *out);
+    out->triple[0] = TSDB_COMPAT_DISK;
+    out->triple[1] = TSDB_COMPAT_META;
+    out->triple[2] = TSDB_COMPAT_PEER;
+    out->max_level = (uint32_t)META_LEVEL;
+    out->rules_mask = 0;
+    out->incarnation = C.incarnation;
+    snprintf(out->build, sizeof out->build, "%.*s", CLUSTER_BUILD_MAX, CLUSTER_SELF_BUILD);
+}
+
+uint64_t cl_heard_age_ms(uint32_t id, uint64_t now)
+{
+    if (C.have_node && id == C.id)
+        return 0;
+    struct heard *h = heard_get(id);
+    if (!h || !h->ns)
+        return UINT64_MAX;
+    return since(now, h->ns) / MS;
+}
 
 int cl_propose(struct meta_entry *e) { return propose(e, 0, 0, 0) == ISO_OK ? 0 : CLUSTER_ERR_RETRY; }
 

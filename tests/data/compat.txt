@@ -8,7 +8,7 @@
 
 # Compat triple members: triple <member> <file> <macro> <baseline>
 triple disk src/internal.h FORMAT_VERSION 10
-triple meta server/meta.h META_SNAP_VERSION 12
+triple meta server/meta.h META_SNAP_VERSION 13
 triple peer server/peerlink.h PL_CL_VERSION 12
 
 # Tracked component versions: comp <member> <file> <macro> <baseline>
@@ -31,8 +31,8 @@ comp disk src/feedfile.c FEED_MAGIC 0x3145454644425354ull
 comp disk src/feedfile.c FSLOTS_MAGIC 0x314c534644425354ull
 
 # meta (META_SNAP_VERSION)
-comp meta server/meta.h META_SNAP_VERSION 12
-comp meta server/meta.c ENTRY_MAGIC 0x39454d54u
+comp meta server/meta.h META_SNAP_VERSION 13
+comp meta server/meta.c ENTRY_MAGIC 0x41454d54u
 comp meta server/meta.c SNAP_MAGIC 0x31534d54u
 comp meta src/raft/raft_log.c SEG_VERSION 2
 comp meta src/raft/raft_log.c REG_VERSION 1

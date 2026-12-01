@@ -679,9 +679,10 @@ CLUSTER_SCEN_3 := ecbasic ecslow ec16 ecgc ecdegraded unsettle reencode redund r
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr ecrebuild ecwhole \
     nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
-    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat
+    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade
 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4: test-cluster-%: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO) $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
-	CRASHFS_SO=$(B)/libcrashfs.so OUTAGEFS_LIB=$(B)/liboutagefs.so TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) $(CLUSTER_SCEN_$*)
+	CRASHFS_SO=$(B)/libcrashfs.so OUTAGEFS_LIB=$(B)/liboutagefs.so TSDBD=$(TSDBD) $(if $(filter 4,$*),$(if $(filter 1,$(TSDB_TEST_HOOKS)),TSDBD_L2=$(or $(TSDBD_L2),$(B)/tsdbd-l2) ,),)TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) $(CLUSTER_SCEN_$*)
+test-cluster-4: $(if $(filter 1,$(TSDB_TEST_HOOKS)),$(B)/tsdbd-l2)
 
 test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_sfill $(B)/test_sreconcile $(B)/test_plrdma $(B)/tsdbd $(B)/tsdb
 	./$(B)/test_peerlink $(SCRATCH)
@@ -1117,7 +1118,7 @@ $(B)/meta.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerli
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 # tsdbd's cluster thread (and the CLI's side of the admin ops); CLUSTER_OBJ goes into tsdbd, every binary that
 # includes tsdbd.c, and the CLI
-$(B)/cluster.o: server/cluster.c server/cluster.h server/cluster_int.h server/credund.h server/creport.h server/disks.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
+$(B)/cluster.o: server/cluster.c server/cluster.h server/cluster_int.h server/credund.h server/creport.h server/cupgrade.h server/disks.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
 # R14 (r14-report): cluster heartbeat-section and metrics registries (creport.o: no engine/repld deps; creport_drv.o: repld lag bridge)
 $(B)/creport.o: server/creport.c server/creport.h | $(B)
@@ -1199,7 +1200,9 @@ $(B)/cnode.o: server/cnode.c $(R4_CL_HDR) | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 $(B)/credund.o: server/credund.c server/credund.h $(R4_CL_HDR) server/crashpt.h server/place.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
-R9_OBJ := $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/sfill.o $(B)/chunkrepair.o $(B)/sreconcile.o $(B)/pace.o $(B)/cnode.o $(B)/credund.o
+$(B)/cupgrade.o: server/cupgrade.c server/cupgrade.h $(R4_CL_HDR) src/compat_triple.h | $(B)
+	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
+R9_OBJ := $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/sfill.o $(B)/chunkrepair.o $(B)/sreconcile.o $(B)/pace.o $(B)/cnode.o $(B)/credund.o $(B)/cupgrade.o
 CLUSTER_OBJ := $(B)/creport.o $(B)/disks.o $(B)/plrdma.o $(B)/plrdma_dl.o $(B)/ctransfer.o $(B)/cmove.o $(B)/cset.o $(B)/cheal.o $(R9_OBJ) $(B)/cluster.o $(B)/meta.o $(B)/repl.o $(B)/crashpt.o $(B)/peerlink.o $(B)/replwire.o $(B)/fwd.o $(B)/fwd_cluster.o $(B)/fwdreq.o $(B)/chunksrv.o $(B)/chunksrv_cluster.o $(RAFT_OBJ)
 # R9 placement simulator (tests/sim_place.c, tests/sim_place.sh, docs/design-cluster-data.md §10.2; track r9-simplace)
 $(B)/sim_place: tests/sim_place.c $(R9_PLACE_HDR) $(B)/place.o $(B)/pout.o $(B)/balance.o $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o | $(B)
@@ -1265,7 +1268,7 @@ balance-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
 	$(MUT) --name balance-cap --list "balanceunbounded" -- env TSDB_PLACE_MUTANT=@M@ TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ posbalance
 	$(if $(EC_OBJ),$(MUT) --name balance-copy --list "balancedecode" -- env TSDB_SFILL_MUTANT=@M@ TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ posbalance)
 $(B)/tsdb: $(B)/cluster-cli.o $(B)/cluster-user-cli.o $(CLUSTER_OBJ)
-$(B)/cluster-cli.o: tools/cluster-cli.c server/cluster.h server/creport.h server/meta.h server/place.h $(RAFT_HDR) | $(B)
+$(B)/cluster-cli.o: tools/cluster-cli.c server/cluster.h server/creport.h server/cupgrade.h server/meta.h server/place.h src/compat_triple.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -Isrc/raft/compat -c -o $@ $<
 $(B)/cluster-user-cli.o: tools/cluster-user-cli.c server/cluster.h server/creport.h server/meta.h server/users.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -Isrc/raft/compat -c -o $@ $<
@@ -1306,7 +1309,7 @@ META_SOAK_FIRST   ?= 1000
 # cvol_check.o opens a replica directory in-process (the engine's headers; test_cluster speaks the client's)
 $(B)/cvol_check.o: tests/cvol_check.c tests/cvol_check.h src/internal.h src/feed.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -Itests -c -o $@ $<
-$(B)/test_cluster: tests/test_cluster.c tests/harness.h tests/outagefs_ctl.h tests/cvol_check.h tests/rdma_dev.h server/cluster.h server/creport.h server/crashpt.h server/meta.h server/peerlink.h server/place.h server/plrdma.h src/compat_triple.h \
+$(B)/test_cluster: tests/test_cluster.c tests/harness.h tests/outagefs_ctl.h tests/cvol_check.h tests/rdma_dev.h server/cluster.h server/creport.h server/cupgrade.h server/crashpt.h server/meta.h server/peerlink.h server/place.h server/plrdma.h src/compat_triple.h \
     $(CLUSTER_OBJ) $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(B)/libtsdbclient.a $(LIB) \
     $(if $(filter Darwin,$(UNAME_S)),,$(B)/libcrashfs.so $(B)/liboutagefs.so)
 	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Iserver -Isrc -Isrc/raft/compat -Itests -Iclient -o $@ $< $(CLUSTER_OBJ) $(B)/cvol_check.o \
@@ -1498,6 +1501,23 @@ TSDBD_SRC := $(CP_SRC) server/chunkpeer.h server/chunkrepair.h server/sfill.h se
 $(B)/tsdbd: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
 	    $(B)/scrubd.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
+
+# P1 rolling-upgrade level-2 test binary (-DTSDB_TEST_LEVEL2, TSDB_TEST_HOOKS=1 only) and finishnocheck mutant.
+$(B)/meta_l2.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerlink.h | $(B)
+	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -Isrc -c -o $@ $<
+$(B)/cluster_l2.o: server/cluster.c server/cluster.h server/cluster_int.h server/credund.h server/creport.h server/cupgrade.h server/disks.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
+	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
+$(B)/cupgrade_l2.o: server/cupgrade.c server/cupgrade.h $(R4_CL_HDR) src/compat_triple.h | $(B)
+	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -Isrc -c -o $@ $<
+$(B)/tsdbd-l2: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
+               $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB)
+	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_TEST_LEVEL2 -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
+	    $(B)/scrubd.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
+	    $(filter-out $(B)/meta.o $(B)/cluster.o $(B)/cupgrade.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
+	    $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB) $(LDLIBS) $(URING_LIBS)
+upgrade-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdbd-l2 $(B)/tsdb
+	$(MUT) --name upgrade-finish --uring --list "finishnocheck" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(TSDBD) \
+	    TSDBD_L2=$(B)/tsdbd-l2 TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ upgrade
 
 # A server with a bug planted in the Raft log (the copy in src/raft is upstream's and stays unedited, so the mutant is
 # made here, from it, by sed): C2, the hard state (term and vote) saved without its fdatasync. test_cluster's powervote
@@ -2734,4 +2754,4 @@ test: check-ci-groups
 check-ci-groups:
 	tests/check_ci_groups.sh
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants upgrade-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long

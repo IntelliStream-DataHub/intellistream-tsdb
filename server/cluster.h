@@ -103,6 +103,13 @@ enum cluster_admin_op {
     /* R14 (E15, §5.8, D26; r14-salvage): body u32 volume, u32 flags (CLUSTER_SALVAGE_FORCE); runs on the volume
      * leader (or Raft leader when the whole log group is destroyed). Reply: text for the operator. */
     CLUSTER_OP_VOLUME_SALVAGE = 27,
+    /* P1 (E37, E38, §14.1; server/cupgrade.c): rolling upgrade status and finish.
+     * UPGRADE_STATUS: empty body; returns recorded triple, cluster version, mixed-builds duration, prepared state,
+     * and per-member build/triple/level/rules/heartbeat table (cupgrade_status_decode).
+     * UPGRADE_FINISH: u32 nwithout + nwithout x u32 node_id (or empty body for 0); on Raft leader, raises cluster
+     * version via META_OP_CLUSTER_VERSION once every non-OUT/non-DESTROYED member reports max_level >= target. */
+    CLUSTER_OP_UPGRADE_STATUS = 28,
+    CLUSTER_OP_UPGRADE_FINISH = 29,
 };
 enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2 }; /* CLUSTER_OP_VOLUME_MOVE's flags */
 enum { CLUSTER_HOLD_RELEASE = 1 };                      /* CLUSTER_OP_NODE_HOLD's flags */
@@ -694,6 +701,12 @@ struct cluster_build_info {
 /* Latest decoded HBS_BUILD heard from member `node_id` (any thread, thread-safe).
  * Returns 1 and fills *out (when non-NULL) if heard, 0 otherwise. */
 int cluster_member_build(uint32_t node_id, struct cluster_build_info *out);
+/* P1 (E37, E38, §14.1): committed cluster version (0 before initialised or after stop). Any thread. */
+uint32_t cluster_version(void);
+/* P1 (E38): 1 while >= 2 distinct non-empty build strings are reported among UP members via HBS_BUILD, else 0. */
+int cluster_builds_mixed(void);
+/* P1 (E38): monotonic seconds since UP members' builds became mixed (0.0 when homogeneous). Any thread. */
+double cluster_builds_mixed_seconds(void);
 
 /* The secret file: its bytes, without one trailing newline; CLUSTER_SECRET_MIN bytes at least. A regular file that
  * neither its group nor others may read or write (it is full control of the metadata), else refused. 0 or -1 with

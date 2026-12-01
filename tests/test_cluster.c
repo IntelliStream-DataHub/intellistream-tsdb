@@ -33,6 +33,7 @@
 #include "chunk.h"
 #include "cluster.h"
 #include "compat_triple.h"
+#include "cupgrade.h"
 #include "crashpt.h"
 #include "creport.h"
 #include "cvol_check.h"
@@ -92,6 +93,7 @@ static _Atomic int pports[N], stopped[N];
 static const char *envs[N]; /* TSDB_CLUSTER_TEST of server i */
 static const char *xargs[N]; /* more tsdbd options of server i, separated by spaces (--rack R, --power-feed F) */
 static const char *penv[N];  /* environment of server i: NAME=VALUE, separated by spaces (LD_PRELOAD of crashfs) */
+static const char *bins[N];  /* override tsdbd executable path of server i (NULL: TSDBD env / ./build/tsdbd) */
 static int is_witness[N];    /* server i runs --witness: no --dir, no volumes */
 static uint32_t ids[N];     /* member id of server i (0 until it is a member) */
 
@@ -344,7 +346,7 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
     snprintf(log, sizeof log, "%s/n%d.log", base, i);
     th_portfile(pf, pfn, dir);
     th_follow_me(flag, sizeof flag);
-    const char *bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+    const char *bin = bins[i] ? bins[i] : (getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd");
     pid_t pid = fork();
     if (pid < 0)
         die("fork: %s", strerror(errno));
@@ -644,6 +646,7 @@ static void scenario(const char *name)
     memset(envs, 0, sizeof envs);
     memset(xargs, 0, sizeof xargs);
     memset(penv, 0, sizeof penv);
+    memset(bins, 0, sizeof bins);
     strict_reads = 0;
     fwd_on = 0;
     epoll_after_two = 0;
@@ -39307,6 +39310,552 @@ static void scen_compat(void)
     stop_all();
 }
 
+/* ---- P1: upgrade check / status / finish, mixed-builds gauge, META_ERR_LEVEL fail-stop, finishnocheck mutant ---- */
+
+static int upg_metrics_find_double(const char *buf, const char *name, double *out)
+{
+    size_t nl = strlen(name);
+    const char *p = buf;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+        if (ll > nl && strncmp(p, name, nl) == 0 && p[nl] == ' ') {
+            char *end = NULL;
+            double v = strtod(p + nl + 1, &end);
+            if (end && end > p + nl + 1) {
+                *out = v;
+                return 1;
+            }
+        }
+        p = eol ? eol + 1 : p + ll;
+    }
+    return 0;
+}
+
+static void upg_await_builds(const char *peer, uint32_t want_n, int want_mixed, uint32_t want_min_level, int ms,
+                             const char *what)
+{
+    uint64_t t0 = now_ms();
+    char err[256];
+    for (;;) {
+        int rc = 0;
+        uint8_t *rep = NULL;
+        size_t rlen = 0;
+        if (cluster_admin(peer, secret, secret_len, CLUSTER_OP_UPGRADE_STATUS, NULL, 0, 5000, &rc, &rep, &rlen, err,
+                          sizeof err) == 0 &&
+            rc == 0) {
+            struct cluster_upgrade_status st;
+            if (cupgrade_status_decode(rep, rlen, &st) == 0) {
+                uint32_t have_n = 0;
+                uint32_t min_lvl = UINT32_MAX;
+                for (uint32_t i = 0; i < st.nmembers; i++) {
+                    if (st.members[i].state == META_UP && st.members[i].have_build && st.members[i].build[0]) {
+                        have_n++;
+                        if (st.members[i].max_level < min_lvl)
+                            min_lvl = st.members[i].max_level;
+                    }
+                }
+                int ok = (have_n >= want_n) && (want_mixed < 0 || (int)st.mixed == want_mixed) &&
+                         (want_min_level == 0 || (have_n > 0 && min_lvl >= want_min_level));
+                cupgrade_status_free(&st);
+                free(rep);
+                if (ok)
+                    return;
+            } else {
+                free(rep);
+            }
+        } else {
+            free(rep);
+        }
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("upgrade: timed out waiting for %s", what);
+        usleep(100000);
+    }
+}
+
+static void upg_await_applied(int idx, uint64_t want_applied, int ms, const char *what)
+{
+    char peer[64], err[256];
+    snprintf(peer, sizeof peer, "127.0.0.1:%d", pports[idx]);
+    uint64_t t0 = now_ms();
+    for (;;) {
+        int rc = 0;
+        uint8_t *rep = NULL;
+        size_t rlen = 0;
+        if (cluster_admin(peer, secret, secret_len, CLUSTER_OP_STATUS, NULL, 0, 5000, &rc, &rep, &rlen, err,
+                          sizeof err) == 0 &&
+            rc == 0) {
+            struct cluster_status st;
+            if (cluster_status_parse(rep, rlen, &st) == 0) {
+                int ok = !st.stale && st.applied >= want_applied;
+                cluster_status_free(&st);
+                free(rep);
+                if (ok)
+                    return;
+            } else {
+                free(rep);
+            }
+        } else {
+            free(rep);
+        }
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("upgrade: timed out waiting for %s", what);
+        usleep(100000);
+    }
+}
+
+static uint64_t upg_status_applied(int idx)
+{
+    char peer[64], err[256];
+    snprintf(peer, sizeof peer, "127.0.0.1:%d", pports[idx]);
+    int rc = 0;
+    uint8_t *rep = NULL;
+    size_t rlen = 0;
+    if (cluster_admin(peer, secret, secret_len, CLUSTER_OP_STATUS, NULL, 0, 5000, &rc, &rep, &rlen, err, sizeof err) !=
+            0 ||
+        rc != 0)
+        die("upgrade: STATUS on server %d failed (rc=%d): %s", idx, rc, err);
+    struct cluster_status st;
+    if (cluster_status_parse(rep, rlen, &st) != 0)
+        die("upgrade: STATUS parse on server %d failed", idx);
+    uint64_t ap = st.applied;
+    cluster_status_free(&st);
+    free(rep);
+    return ap;
+}
+
+static void upg_await_member_state(const char *peer, uint32_t nid, uint8_t want_state, int ms, const char *what)
+{
+    uint64_t t0 = now_ms();
+    char err[256];
+    for (;;) {
+        int rc = 0;
+        uint8_t *rep = NULL;
+        size_t rlen = 0;
+        if (cluster_admin(peer, secret, secret_len, CLUSTER_OP_UPGRADE_STATUS, NULL, 0, 5000, &rc, &rep, &rlen, err,
+                          sizeof err) == 0 &&
+            rc == 0) {
+            struct cluster_upgrade_status st;
+            if (cupgrade_status_decode(rep, rlen, &st) == 0) {
+                int ok = 0;
+                for (uint32_t i = 0; i < st.nmembers; i++) {
+                    if (st.members[i].id == nid && st.members[i].state == want_state)
+                        ok = 1;
+                }
+                cupgrade_status_free(&st);
+                free(rep);
+                if (ok)
+                    return;
+            } else {
+                free(rep);
+            }
+        } else {
+            free(rep);
+        }
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("upgrade: timed out waiting for %s", what);
+        usleep(100000);
+    }
+}
+
+static void upg_expect_level1_failstop(int idx, const char *phase)
+{
+    bins[idx] = NULL; /* level-1 binary */
+    int rc = start_try(idx);
+    int exit_code = -1;
+    if (rc == TH_EXITED) {
+        exit_code = WIFEXITED(th_status) ? WEXITSTATUS(th_status) : -1;
+    } else if (rc > 0) {
+        /* Booted from level-1 local snapshot, then must fail-stop on Raft apply/snapshot META_ERR_LEVEL. */
+        exit_code = await_exit(idx, 10000);
+        if (exit_code < 0) {
+            stop(idx, SIGKILL);
+            die("upgrade (%s): level-1 server %d did not fail-stop against version-2 cluster", phase, idx);
+        }
+    } else {
+        die("upgrade (%s): start_try(%d) returned %d (%s)", phase, idx, rc, th_why);
+    }
+    if (exit_code != 1)
+        die("upgrade (%s): level-1 server %d exited %d, want 1", phase, idx, exit_code);
+    if (!log_has(idx, "this tsdbd (level 1,") || !log_has(idx, "is older than the cluster's version 2") ||
+        !log_has(idx, "install a build that runs 2"))
+        die("upgrade (%s): level-1 server %d log missing expected META_ERR_LEVEL message", phase, idx);
+}
+
+static void scen_upgrade(void)
+{
+    const char *cli_bin = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+    const char *tsdbd_l1 = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+    const char *l2_env = getenv("TSDBD_L2");
+    char l2_fallback[PATH_MAX + 32] = {0};
+    const char *l2_bin = NULL;
+    if (l2_env && l2_env[0]) {
+        l2_bin = l2_env;
+    } else {
+        const char *slash = strrchr(tsdbd_l1, '/');
+        if (slash)
+            snprintf(l2_fallback, sizeof l2_fallback, "%.*s/tsdbd-l2", (int)(slash - tsdbd_l1), tsdbd_l1);
+        else
+            snprintf(l2_fallback, sizeof l2_fallback, "./tsdbd-l2");
+        if (access(l2_fallback, X_OK) == 0)
+            l2_bin = l2_fallback;
+    }
+    if (!l2_bin || access(l2_bin, X_OK) != 0) {
+#ifndef TSDB_TEST_HOOKS
+        printf("  upgrade: SKIPPED (TSDB_TEST_HOOKS=0 build cannot compile -DTSDB_TEST_LEVEL2)\n");
+        return;
+#else
+        die("upgrade: level-2 tsdbd binary not found (set TSDBD_L2 or build build/tsdbd-l2)");
+#endif
+    }
+
+    /* Verify TSDBD_L2 reports same compat triple and level 2 */
+    {
+        char out[256] = {0}, err[256] = {0};
+        const char *av[] = {l2_bin, "--compat", NULL};
+        if (compat_run_capture(av, out, sizeof out, err, sizeof err) != 0)
+            die("upgrade: %s --compat failed: %s", l2_bin, err);
+        struct tsdb_compat_triple t = {0};
+        uint32_t lvl = 0;
+        if (tsdb_compat_parse(out, &t, &lvl, NULL, 0) != 0 || lvl != 2 || t.disk != TSDB_COMPAT_DISK ||
+            t.meta != TSDB_COMPAT_META || t.peer != TSDB_COMPAT_PEER)
+            die("upgrade: %s --compat expected same triple & level 2, got '%s'", l2_bin, out);
+    }
+
+    /* ---- Part A: 3-node mixed-build cluster -> status, check, finish refusal, upgrade, finish, disk fail-stop ---- */
+    scenario("upgrade");
+    epoll_after_two = 1;
+    xargs[0] = "--metrics-port auto";
+
+    /* Init on level-1 so cluster_version starts at 1, then restart node 0 on level-2 so node 0 is the level-2 leader */
+    start(0);
+    init_cluster(0, 1500);
+    stop(0, SIGTERM);
+    bins[0] = l2_bin;
+    start(0);
+    int mport0 = th_mport;
+    if (mport0 <= 0)
+        die("upgrade: node 0 did not expose --metrics-port");
+    await_view(0, p_leader_self, NULL, "node 0 elected leader on L2 (part A)");
+
+    /* Add nodes 1 and 2 running level-1 */
+    bins[1] = NULL;
+    bins[2] = NULL;
+    start(1);
+    start(2);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned three = 3;
+    await_view(0, p_voters, &three, "3 voters in upgrade part A");
+
+    char p0[64], p1[64];
+    snprintf(p0, sizeof p0, "127.0.0.1:%d", pports[0]);
+    snprintf(p1, sizeof p1, "127.0.0.1:%d", pports[1]);
+    upg_await_builds(p0, 3, 1, 1, 15000, "3 UP members with mixed builds");
+
+    /* 1. upgrade status (text via follower p1 to exercise NOTLEADER hop, and --json) */
+    {
+        char out[4096] = {0}, err[1024] = {0};
+        const char *av[] = {cli_bin, "cluster", "upgrade", "status", p1, "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc != 0)
+            die("upgrade status failed (rc=%d): %s", rc, err);
+        if (!strstr(out, "cluster version: 1") || !strstr(out, "mixed builds:    yes") || !strstr(out, "+level2") ||
+            !strstr(out, "prepared:        -"))
+            die("upgrade status output unexpected:\n%s", out);
+        const char *jav[] = {cli_bin, "cluster", "upgrade", "status", p0, "--json", "--secret-file", secret_path, NULL};
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        rc = compat_run_capture(jav, out, sizeof out, err, sizeof err);
+        if (rc != 0)
+            die("upgrade status --json failed (rc=%d): %s", rc, err);
+        if (!strstr(out, "\"view\": \"upgrade_status\"") || !strstr(out, "\"cluster_version\": 1") ||
+            !strstr(out, "\"mixed_builds\": true") || !strstr(out, "\"prepared\": null"))
+            die("upgrade status --json output unexpected:\n%s", out);
+    }
+
+    /* 2. Prometheus gauge tsdb_cluster_builds_mixed_seconds > 0 while mixed */
+    {
+        char mbuf[65536];
+        double val = -1.0;
+        uint64_t t0 = now_ms();
+        while (now_ms() - t0 < 5000) {
+            metrics_get(mport0, mbuf, sizeof mbuf);
+            if (upg_metrics_find_double(mbuf, "tsdb_cluster_builds_mixed_seconds", &val) && val > 0.0)
+                break;
+            usleep(100000);
+        }
+        if (!(val > 0.0))
+            die("upgrade: expected tsdb_cluster_builds_mixed_seconds > 0 while mixed, got %.6g", val);
+    }
+
+    /* 2b. R10 cluster_versions_mixed() hook: volume redundancy MUST be refused while builds are mixed (E38) */
+    {
+        char out[1024] = {0}, err[1024] = {0};
+        const char *av_add[] = {cli_bin, "cluster", "volume", "add", p0, "upgvol", "--replicas", "3",
+                                "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av_add, out, sizeof out, err, sizeof err);
+        if (rc != 0)
+            die("upgrade: volume add failed (rc=%d): %s", rc, err);
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_red[] = {cli_bin, "cluster", "volume", "redundancy", p0, "upgvol", "replicas=2",
+                                "--secret-file", secret_path, NULL};
+        rc = compat_run_capture(av_red, out, sizeof out, err, sizeof err);
+        if (rc == 0 || !strstr(err, "mixed versions"))
+            die("upgrade: expected volume redundancy refusal while builds mixed, got rc=%d out='%s' err='%s'", rc,
+                out, err);
+    }
+
+    /* 3. upgrade check: matching binary -> exit 0; mismatched stub scripts -> exit 3 naming triples & components */
+    {
+        char out[2048] = {0}, err[2048] = {0};
+        const char *av_ok[] = {cli_bin, "cluster", "upgrade", "check", p1, "--to", l2_bin, "--secret-file",
+                               secret_path, NULL};
+        int rc = compat_run_capture(av_ok, out, sizeof out, err, sizeof err);
+        if (rc != 0 || !strstr(out, "rolling upgrade possible"))
+            die("upgrade check (same triple) failed rc=%d out='%s' err='%s'", rc, out, err);
+
+        char stub_dp[PATH_MAX + 64], stub_m[PATH_MAX + 64];
+        snprintf(stub_dp, sizeof stub_dp, "%s/stub-compat-dp.sh", base);
+        snprintf(stub_m, sizeof stub_m, "%s/stub-compat-meta.sh", base);
+        FILE *sf = fopen(stub_dp, "w");
+        if (!sf)
+            die("fopen %s: %s", stub_dp, strerror(errno));
+        fprintf(sf, "#!/bin/sh\necho 'compat %u %u %u level 2 build 0.12.0-dp'\n", TSDB_COMPAT_DISK + 1,
+                TSDB_COMPAT_META, TSDB_COMPAT_PEER + 1);
+        fclose(sf);
+        if (chmod(stub_dp, 0755) != 0)
+            die("chmod %s: %s", stub_dp, strerror(errno));
+
+        sf = fopen(stub_m, "w");
+        if (!sf)
+            die("fopen %s: %s", stub_m, strerror(errno));
+        fprintf(sf, "#!/bin/sh\necho 'compat %u %u %u level 2 build 0.12.0-meta'\n", TSDB_COMPAT_DISK,
+                TSDB_COMPAT_META + 1, TSDB_COMPAT_PEER);
+        fclose(sf);
+        if (chmod(stub_m, 0755) != 0)
+            die("chmod %s: %s", stub_m, strerror(errno));
+
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_dp[] = {cli_bin, "cluster", "upgrade", "check", p0, "--to", stub_dp, "--secret-file",
+                               secret_path, NULL};
+        rc = compat_run_capture(av_dp, out, sizeof out, err, sizeof err);
+        char want_cur[64], want_new[64];
+        snprintf(want_cur, sizeof want_cur, "%u %u %u", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER);
+        snprintf(want_new, sizeof want_new, "%u %u %u", TSDB_COMPAT_DISK + 1, TSDB_COMPAT_META, TSDB_COMPAT_PEER + 1);
+        if (rc != 3 || !strstr(err, want_cur) || !strstr(err, want_new) ||
+            !strstr(err, "this release changes disk format, peer protocol and needs a maintenance window: see its "
+                         "CHANGELOG and docs/cluster-operations.md") ||
+            strstr(err, "metadata version") != NULL)
+            die("upgrade check (disk+peer mismatch) unexpected rc=%d stderr='%s'", rc, err);
+
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_m[] = {cli_bin, "cluster", "upgrade", "check", p0, "--to", stub_m, "--secret-file",
+                              secret_path, NULL};
+        rc = compat_run_capture(av_m, out, sizeof out, err, sizeof err);
+        if (rc != 3 || !strstr(err, "this release changes metadata version and needs a maintenance window: see its "
+                                    "CHANGELOG and docs/cluster-operations.md"))
+            die("upgrade check (meta mismatch) unexpected rc=%d stderr='%s'", rc, err);
+    }
+
+    /* 4. upgrade finish MUST be refused while nodes 2 and 3 are level-1 (also catches finishnocheck mutant!) */
+    {
+        char out[1024] = {0}, err[2048] = {0};
+        const char *av[] = {cli_bin, "cluster", "upgrade", "finish", p1, "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc == 0)
+            die("upgrade finish unexpectedly succeeded while level-1 members were UP! out='%s'", out);
+        if (!strstr(err, "node 2") || !strstr(err, "node 3") || !strstr(err, "level 1"))
+            die("upgrade finish refusal did not name offending level-1 members: '%s'", err);
+
+        /* --without on an UP member and an unknown member must both be refused */
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_up[] = {cli_bin, "cluster", "upgrade", "finish", p0, "--without", "2", "--secret-file",
+                               secret_path, NULL};
+        rc = compat_run_capture(av_up, out, sizeof out, err, sizeof err);
+        if (rc == 0 || !strstr(err, "not down"))
+            die("upgrade finish --without <up> expected refusal naming 'not down', got rc=%d err='%s'", rc, err);
+
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_unk[] = {cli_bin, "cluster", "upgrade", "finish", p0, "--without", "99", "--secret-file",
+                                secret_path, NULL};
+        rc = compat_run_capture(av_unk, out, sizeof out, err, sizeof err);
+        if (rc == 0 || !strstr(err, "not a member"))
+            die("upgrade finish --without <unknown> expected refusal naming 'not a member', got rc=%d err='%s'", rc,
+                err);
+
+        /* Duplicate --without node IDs must be rejected by both CLI and server decoder */
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_dup[] = {cli_bin, "cluster", "upgrade", "finish", p0, "--without", "3", "--without", "3",
+                                "--secret-file", secret_path, NULL};
+        rc = compat_run_capture(av_dup, out, sizeof out, err, sizeof err);
+        if (rc != 2 || !strstr(err, "duplicate"))
+            die("upgrade finish duplicate --without expected exit 2 naming 'duplicate', got rc=%d err='%s'", rc, err);
+        uint32_t dup_ids[2] = {3, 3};
+        uint8_t dup_req[16];
+        size_t dup_len = cupgrade_finish_encode(dup_ids, 2, dup_req, sizeof dup_req);
+        int drc = 0;
+        uint8_t *drep = NULL;
+        size_t drlen = 0;
+        char derr[256] = {0};
+        if (cluster_admin(p0, secret, secret_len, CLUSTER_OP_UPGRADE_FINISH, dup_req, dup_len, 5000, &drc, &drep,
+                          &drlen, derr, sizeof derr) != 0 ||
+            drc != META_ERR_INVALID)
+            die("upgrade finish server duplicate --without expected META_ERR_INVALID, got rc=%d (%s)", drc, derr);
+        free(drep);
+    }
+
+    /* 5. Stop level-1 nodes 1 & 2, restart on level-2 -> homogeneous, mixed_seconds == 0, upgrade finish -> version 2 */
+    stop(1, SIGTERM);
+    stop(2, SIGTERM);
+    bins[1] = l2_bin;
+    bins[2] = l2_bin;
+    start(1);
+    start(2);
+    snprintf(p1, sizeof p1, "127.0.0.1:%d", pports[1]);
+    upg_await_builds(p0, 3, 0, 2, 15000, "3 UP members all on level-2");
+
+    {
+        char mbuf[65536];
+        double val = -1.0;
+        uint64_t t0 = now_ms();
+        while (now_ms() - t0 < 5000) {
+            metrics_get(mport0, mbuf, sizeof mbuf);
+            if (upg_metrics_find_double(mbuf, "tsdb_cluster_builds_mixed_seconds", &val) && val == 0.0)
+                break;
+            usleep(100000);
+        }
+        if (val != 0.0)
+            die("upgrade: expected tsdb_cluster_builds_mixed_seconds == 0 once homogeneous, got %.6g", val);
+
+        char out[1024] = {0}, err[1024] = {0};
+        const char *av[] = {cli_bin, "cluster", "upgrade", "finish", p1, "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc != 0 || !strstr(out, "raised from 1 to 2"))
+            die("upgrade finish (all level-2) failed rc=%d out='%s' err='%s'", rc, out, err);
+
+        /* Verify upgrade status reports cluster version 2 and second finish is idempotent */
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *sav[] = {cli_bin, "cluster", "upgrade", "status", p0, "--secret-file", secret_path, NULL};
+        rc = compat_run_capture(sav, out, sizeof out, err, sizeof err);
+        if (rc != 0 || !strstr(out, "cluster version: 2") || !strstr(out, "mixed builds:    no"))
+            die("upgrade status after finish unexpected rc=%d out='%s' err='%s'", rc, out, err);
+
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc != 0 || !strstr(out, "already 2"))
+            die("second upgrade finish expected idempotent 'already 2', got rc=%d out='%s' err='%s'", rc, out, err);
+
+        /* upgrade check --to <level-1 binary> against version-2 cluster MUST refuse (exit 1) naming both levels */
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_old[] = {cli_bin, "cluster", "upgrade", "check", p0, "--to", tsdbd_l1, "--secret-file",
+                                secret_path, NULL};
+        rc = compat_run_capture(av_old, out, sizeof out, err, sizeof err);
+        if (rc != 1 || !strstr(err, "level 1") || !strstr(err, "version 2") || !strstr(err, "cannot start"))
+            die("upgrade check (--to level-1 against version-2) expected exit 1 naming level 1 & version 2, got rc=%d "
+                "out='%s' err='%s'",
+                rc, out, err);
+    }
+
+    /* 6. Restart node 2 on level-1 binary against version-2 cluster -> fail-stop exit 1 naming level 1 and version 2 */
+    {
+        uint64_t ap0 = upg_status_applied(0);
+        upg_await_applied(2, ap0, 10000, "node 2 applied version 2");
+        usleep(300000); /* allow persisted copy write */
+        stop(2, SIGTERM);
+        upg_expect_level1_failstop(2, "persisted-v2");
+        /* Restart node 2 back on level-2 -> healthy again */
+        bins[2] = l2_bin;
+        start(2);
+        upg_await_member_state(p0, 3, META_UP, 10000, "node 3 UP after L2 restart (part A)");
+    }
+    printf("  phase A (mixed status/metric, upgrade check, refusal, all-L2 finish, startup fail-stop): ok\n");
+
+    /* ---- Part B: upgrade finish --without <down-node> + live-apply META_ERR_LEVEL fail-stop ---- */
+    stop_all();
+    snprintf(base, sizeof base, "%s/upgrade-without", root);
+    if (mkdir(base, 0755) != 0)
+        die("mkdir %s: %s", base, strerror(errno));
+    memset(ids, 0, sizeof ids);
+    for (int i = 0; i < N; i++) {
+        pports[i] = 0;
+        stopped[i] = 0;
+    }
+    memset(envs, 0, sizeof envs);
+    memset(xargs, 0, sizeof xargs);
+    memset(penv, 0, sizeof penv);
+    memset(bins, 0, sizeof bins);
+    epoll_after_two = 1;
+
+    start(0);
+    init_cluster(0, 1500);
+    stop(0, SIGTERM);
+    bins[0] = l2_bin;
+    start(0);
+    await_view(0, p_leader_self, NULL, "node 0 elected leader on L2 (part B)");
+    bins[1] = l2_bin;
+    bins[2] = NULL; /* node 2 stays level-1 */
+    start(1);
+    start(2);
+    node_add(0, 1);
+    node_add(0, 2);
+    await_view(0, p_voters, &three, "3 voters in upgrade part B");
+    snprintf(p0, sizeof p0, "127.0.0.1:%d", pports[0]);
+    upg_await_builds(p0, 3, 1, 1, 15000, "3 UP members in upgrade part B");
+
+    /* Stop node 2 and wait until node 3 is marked META_DOWN */
+    stop(2, SIGTERM);
+    await_member_state(0, 3, META_DOWN, 10000);
+
+    {
+        char out[1024] = {0}, err[1024] = {0};
+        /* Without --without, finish must still refuse naming node 3 */
+        const char *av_no[] = {cli_bin, "cluster", "upgrade", "finish", p0, "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av_no, out, sizeof out, err, sizeof err);
+        if (rc == 0 || !strstr(err, "node 3"))
+            die("upgrade part B: finish without --without should refuse node 3, rc=%d err='%s'", rc, err);
+
+        /* --without 2 (UP) must be refused */
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_up[] = {cli_bin, "cluster", "upgrade", "finish", p0, "--without", "2", "--secret-file",
+                               secret_path, NULL};
+        rc = compat_run_capture(av_up, out, sizeof out, err, sizeof err);
+        if (rc == 0 || !strstr(err, "not down"))
+            die("upgrade part B: --without 2 (UP) should refuse, rc=%d err='%s'", rc, err);
+
+        /* --without 3 (DOWN) must succeed and commit cluster version 2 */
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_ok[] = {cli_bin, "cluster", "upgrade", "finish", p0, "--without", "3", "--secret-file",
+                               secret_path, NULL};
+        rc = compat_run_capture(av_ok, out, sizeof out, err, sizeof err);
+        if (rc != 0 || !strstr(out, "raised from 1 to 2"))
+            die("upgrade part B: --without 3 failed rc=%d out='%s' err='%s'", rc, out, err);
+    }
+
+    /* Restart node 2 (whose local disk is still version 1!) on level-1 binary -> must fail-stop on apply/snapshot */
+    upg_expect_level1_failstop(2, "live-apply-v2");
+
+    /* Start node 2 on level-2 -> catches up cleanly */
+    bins[2] = l2_bin;
+    start(2);
+    upg_await_member_state(p0, 3, META_UP, 10000, "node 3 UP after L2 restart (part B)");
+    upg_await_builds(p0, 3, 0, 2, 15000, "all 3 members UP at level 2 in part B");
+    printf("  phase B (--without <down>, live-apply META_ERR_LEVEL fail-stop, L2 rejoin): ok\n");
+
+    stop_all();
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -39369,7 +39918,7 @@ int main(int argc, char **argv)
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
-               {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}};
+               {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

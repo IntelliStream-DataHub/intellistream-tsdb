@@ -26,8 +26,14 @@ int cl_leading(void);
 const char *cl_leader_peer(void);
 /* the applied metadata state (meta_volume, meta_member and the rest of meta.h read it) */
 const struct meta_state *cl_meta(void);
+/* the freshest metadata view (C.sm, or C.cpy when a restarted voter's persisted copy is ahead) */
+const struct meta_state *cl_view_meta(void);
+/* fills *out with this server's own compat triple, META_LEVEL, incarnation, and build string. Cluster thread only. */
+void cl_self_build_info(struct cluster_build_info *out);
 /* 1 if member `id` was heard within the node timeout (this server: always) */
 int cl_heard_fresh(uint32_t id, uint64_t now);
+/* Last heartbeat age in ms for member `id` (0 for self, UINT64_MAX if never heard). Cluster thread only. */
+uint64_t cl_heard_age_ms(uint32_t id, uint64_t now);
 /* 1 once this Raft leader has held leadership long enough to have heard all live members and outlast prior leases */
 int cl_leader_settled(uint64_t now);
 /* Reported health (enum cluster_vol_health) of `vol` on `node` from HBS_VOLUMES (or local reporter when node == self),
@@ -148,5 +154,8 @@ void cnode_duty(uint64_t now);
 /* server/credund.c (R10, r10-driver; D26-D29): CLUSTER_OP_VOLUME_REDUNDANCY and Raft-leader conversion driver */
 void credund_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
 void credund_duty(uint64_t now);
+/* server/cupgrade.c (P1, E37, E38, §14.1): CLUSTER_OP_UPGRADE_STATUS (28) and CLUSTER_OP_UPGRADE_FINISH (29) */
+void cupgrade_status_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
+void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
 
 #endif

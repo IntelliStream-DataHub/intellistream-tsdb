@@ -70,6 +70,13 @@
 #include <stdint.h>
 
 #define META_LEVEL 1 /* the operation level this build applies (INIT and the snapshot carry the cluster's) */
+#ifdef TSDB_TEST_LEVEL2
+#ifndef TSDB_TEST_HOOKS
+#error "TSDB_TEST_LEVEL2 requires TSDB_TEST_HOOKS (never allowed in release builds)"
+#endif
+#undef META_LEVEL
+#define META_LEVEL 2
+#endif
 #define META_ADDR_MAX 128
 #define META_RACK_MAX 64
 #define META_NAME_MAX 64

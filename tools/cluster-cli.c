@@ -15,18 +15,25 @@
  *   tsdb cluster status disks [--json] PEER --secret-file F
  */
 #include "cluster.h"
+#include "compat_triple.h"
+#include "cupgrade.h"
 #include "meta.h"
 #include "place.h"
 #include "raft/raft.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 int cluster_cli(int argc, char **argv);                                      /* tools/tsdb-cli.c */
 int cluster_user_cli(int argc, char **argv);                                 /* tools/cluster-user-cli.c */
@@ -65,6 +72,9 @@ static const char cl_help[] =
     "       tsdb cluster settings show [--json] PEER --secret-file F\n"
     "       tsdb cluster settings set PEER [--version N] KEY=VALUE... --secret-file F\n"
     "       tsdb cluster balance PEER [--apply] --secret-file F\n"
+    "       tsdb cluster upgrade check PEER --to FILE --secret-file F\n"
+    "       tsdb cluster upgrade status PEER [--json] --secret-file F\n"
+    "       tsdb cluster upgrade finish PEER [--without NODE]... --secret-file F\n"
     "       tsdb cluster user add|passwd|drop|grant|revoke|list|import PEER ... --secret-file F\n"
     "       tsdb cluster help [VERB]\n"
     "\n"
@@ -136,6 +146,12 @@ static const char cl_help[] =
     "  balance PEER [--apply]  show the cluster balancer's planned moves across log replicas, EC stripe positions,\n"
     "                      and leaders (dry-run by default). With `--apply`, override the 25% automatic plan cap and\n"
     "                      run the plan at 5% concurrent bounds.\n"
+    "  upgrade check PEER --to FILE  run `FILE --compat` and compare its compat triple with the cluster's (exit 0\n"
+    "                      if rolling upgrade is possible, 3 if a maintenance window is needed).\n"
+    "  upgrade status PEER [--json]  show the cluster compat triple, cluster version, mixed-builds duration,\n"
+    "                      prepared member, and per-member builds, triples, levels, rules, and heartbeat ages.\n"
+    "  upgrade finish PEER [--without NODE]...  raise the cluster version once every non-OUT/non-DESTROYED member\n"
+    "                      reports the new level (`--without NODE` may skip DOWN members).\n"
     "\n"
     "  user ...            users and grants of the whole cluster, kept by the group (`tsdb cluster user` says how).\n"
     "                      init --superuser NAME --password-file F makes the first superuser.\n"
@@ -412,6 +428,30 @@ static const char help_settings_set[] =
     "    unanswered_ms, commit_interval_ms, idle_seal_ms.\n"
     "  Changes take effect live on every member without restart. On concurrent modification, returns STALE (retry).\n"
     "  Exit codes: 0 ok, 1 refused or STALE, 2 usage.\n";
+
+static const char help_upgrade_check[] =
+    "usage: tsdb cluster upgrade check PEER --to FILE --secret-file F\n"
+    "\n"
+    "  Run `FILE --compat` (5 s timeout, no shell) and compare its compat triple (disk, meta, peer) with the\n"
+    "  cluster's recorded compat triple (E37, E38, §14.1).\n"
+    "  Exit codes: 0 rolling upgrade possible, 1 failed, 2 usage, 3 incompatible triple (maintenance window needed).\n";
+
+static const char help_upgrade_status[] =
+    "usage: tsdb cluster upgrade status PEER [--json] --secret-file F\n"
+    "\n"
+    "  Show the cluster's recorded compat triple, committed cluster version, mixed-builds duration, prepared\n"
+    "  member, and per-member build, triple, max level, rules bitmask, prepared status, and last heartbeat age.\n"
+    "  --json top-level keys: view, cluster_triple, cluster_version, self_level, mixed_builds, mixed_seconds,\n"
+    "    prepared, members.\n"
+    "  Exit codes: 0 ok, 1 failed, 2 usage.\n";
+
+static const char help_upgrade_finish[] =
+    "usage: tsdb cluster upgrade finish PEER [--without NODE]... --secret-file F\n"
+    "\n"
+    "  Raise the cluster version via META_OP_CLUSTER_VERSION once every non-OUT / non-DESTROYED member has\n"
+    "  reported max_level >= target in HBS_BUILD from its current incarnation (E37).\n"
+    "  --without NODE (repeatable): skip a DOWN member (refused for UP or unknown members).\n"
+    "  Exit codes: 0 ok, 1 refused or failed, 2 usage.\n";
 
 static const char help_user[] =
     "usage: tsdb cluster user add|passwd|drop|grant|revoke|list|import PEER ... --secret-file F\n"
@@ -2435,6 +2475,14 @@ struct cl_ctx {
     int have_set_ver;
     uint32_t bal_flags;
     uint32_t salvage_flags;
+
+    /* upgrade check / finish */
+    const char *upg_to;
+    struct tsdb_compat_triple upg_triple;
+    uint32_t upg_level;
+    char upg_build[CLUSTER_BUILD_MAX + 1];
+    uint32_t upg_without[CLUSTER_UPGRADE_WITHOUT_MAX];
+    uint32_t upg_nwithout;
 };
 
 typedef int (*cl_parse_flag_fn)(struct cl_ctx *ctx, int argc, char **argv, int *idx);
@@ -3528,6 +3576,377 @@ static int enc_balance(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req
     return 0;
 }
 
+/* ---- upgrade check / status / finish (P1, E37, E38, §14.1) ---- */
+
+static uint64_t cli_mono_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+static int run_compat_probe(const char *file, struct tsdb_compat_triple *triple, uint32_t *level, char *build,
+                            size_t build_sz, char *err, size_t errn)
+{
+    if (!file || !file[0]) {
+        snprintf(err, errn, "--to FILE is required");
+        return -1;
+    }
+    if (access(file, X_OK) != 0) {
+        snprintf(err, errn, "cannot execute %s: %s", file, strerror(errno));
+        return -1;
+    }
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        snprintf(err, errn, "pipe: %s", strerror(errno));
+        return -1;
+    }
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(pfd[0], F_GETFL);
+    if (fl >= 0)
+        (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(err, errn, "fork %s: %s", file, strerror(errno));
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        if (pfd[1] != STDOUT_FILENO) {
+            if (dup2(pfd[1], STDOUT_FILENO) < 0)
+                _exit(126);
+            close(pfd[1]);
+        } else {
+            (void)fcntl(pfd[1], F_SETFD, 0);
+        }
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO)
+                close(devnull);
+        }
+        char *av[] = {(char *)file, "--compat", NULL};
+        execv(file, av);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    char buf[4096];
+    size_t got = 0;
+    uint64_t deadline = cli_mono_ms() + 5000ull;
+    int timed_out = 0;
+    int eof = 0;
+    while (!eof) {
+        uint64_t now = cli_mono_ms();
+        if (now >= deadline) {
+            timed_out = 1;
+            break;
+        }
+        int rem = (int)(deadline - now);
+        if (rem > 500)
+            rem = 500;
+        struct pollfd pf = {.fd = pfd[0], .events = POLLIN};
+        int pr = poll(&pf, 1, rem);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
+            continue;
+        if (pf.revents & (POLLIN | POLLHUP | POLLERR)) {
+            char chunk[512];
+            ssize_t r = read(pfd[0], chunk, sizeof chunk);
+            if (r > 0) {
+                if (got < sizeof buf - 1) {
+                    size_t take = (size_t)r;
+                    if (take > sizeof buf - 1 - got)
+                        take = sizeof buf - 1 - got;
+                    memcpy(buf + got, chunk, take);
+                    got += take;
+                }
+            } else if (r == 0) {
+                eof = 1;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                eof = 1;
+            }
+        }
+    }
+    close(pfd[0]);
+    buf[got] = '\0';
+
+    int st = 0;
+    int reaped = 0;
+    if (!timed_out) {
+        for (;;) {
+            pid_t wr = waitpid(pid, &st, WNOHANG);
+            if (wr == pid) {
+                reaped = 1;
+                break;
+            }
+            if (wr < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            if (cli_mono_ms() >= deadline) {
+                timed_out = 1;
+                break;
+            }
+            (void)poll(NULL, 0, 10);
+        }
+    }
+    if (!reaped) {
+        if (pid > 1)
+            (void)kill(pid, SIGKILL);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+    }
+    if (timed_out) {
+        snprintf(err, errn, "%s --compat timed out after 5 s", file);
+        return -1;
+    }
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        if (WIFEXITED(st))
+            snprintf(err, errn, "%s --compat exited with status %d", file, WEXITSTATUS(st));
+        else if (WIFSIGNALED(st))
+            snprintf(err, errn, "%s --compat killed by signal %d", file, WTERMSIG(st));
+        else
+            snprintf(err, errn, "%s --compat failed", file);
+        return -1;
+    }
+    /* Parse the first line of output via tsdb_compat_parse(). */
+    char *nl = strpbrk(buf, "\r\n");
+    if (nl)
+        *nl = '\0';
+    if (tsdb_compat_parse(buf, triple, level, build, build_sz) != 0) {
+        char safe[192];
+        tsdb_compat_sanitize_log(buf, safe, sizeof safe);
+        snprintf(err, errn, "%s --compat output is not a valid compat line: '%s'", file, safe);
+        return -1;
+    }
+    return 0;
+}
+
+static int parse_flag_upgrade_check(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    int i = *idx;
+    if (!strcmp(argv[i], "--to")) {
+        if (i + 1 >= argc)
+            return cl_usage(), -1;
+        ctx->upg_to = argv[++i];
+        *idx = i;
+        return 1;
+    }
+    return 0;
+}
+
+static int enc_upgrade_check(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    if (!ctx->upg_to || !ctx->upg_to[0]) {
+        fprintf(stderr, "tsdb cluster upgrade check: --to FILE is required\n");
+        return 2;
+    }
+    char err[512];
+    if (run_compat_probe(ctx->upg_to, &ctx->upg_triple, &ctx->upg_level, ctx->upg_build, sizeof ctx->upg_build, err,
+                         sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster upgrade check: %s\n", err);
+        return 1;
+    }
+    ctx->peer = ctx->pos[0];
+    *req_len = 0;
+    return 0;
+}
+
+static int prt_upgrade_check(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
+{
+    struct cluster_upgrade_status st;
+    if (cupgrade_status_decode(reply, len, &st) != 0) {
+        fprintf(stderr, "tsdb cluster upgrade check: malformed UPGRADE_STATUS reply (%zu bytes)\n", len);
+        return 1;
+    }
+    struct tsdb_compat_triple ct = {st.cluster_triple[0], st.cluster_triple[1], st.cluster_triple[2]};
+    struct tsdb_compat_triple tt = ctx->upg_triple;
+    if (tsdb_compat_equal(&ct, &tt)) {
+        if (ctx->upg_level < st.cluster_version) {
+            fprintf(stderr,
+                    "cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (cluster version %" PRIu32 ")\n"
+                    "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
+                    "target binary (level %" PRIu32 ") is older than the cluster's version %" PRIu32
+                    " and cannot start (install a build that runs %" PRIu32 " or newer)\n",
+                    ct.disk, ct.meta, ct.peer, st.cluster_version, tt.disk, tt.meta, tt.peer, ctx->upg_level,
+                    ctx->upg_build[0] ? ctx->upg_build : "?", ctx->upg_level, st.cluster_version, st.cluster_version);
+            cupgrade_status_free(&st);
+            return 1;
+        }
+        printf("cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (cluster version %" PRIu32 ")\n"
+               "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
+               "rolling upgrade possible\n",
+               ct.disk, ct.meta, ct.peer, st.cluster_version, tt.disk, tt.meta, tt.peer, ctx->upg_level,
+               ctx->upg_build[0] ? ctx->upg_build : "?");
+        cupgrade_status_free(&st);
+        return 0;
+    }
+    char diffs[128] = {0};
+    size_t doff = 0;
+    if (ct.disk != tt.disk)
+        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%sdisk format", doff ? ", " : "");
+    if (ct.meta != tt.meta)
+        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%smetadata version", doff ? ", " : "");
+    if (ct.peer != tt.peer)
+        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%speer protocol", doff ? ", " : "");
+    fprintf(stderr,
+            "cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 "\n"
+            "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
+            "this release changes %s and needs a maintenance window: see its CHANGELOG and "
+            "docs/cluster-operations.md\n",
+            ct.disk, ct.meta, ct.peer, tt.disk, tt.meta, tt.peer, ctx->upg_level,
+            ctx->upg_build[0] ? ctx->upg_build : "?", diffs[0] ? diffs : "compatibility triple");
+    cupgrade_status_free(&st);
+    return 3;
+}
+
+static int enc_upgrade_status(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    ctx->peer = ctx->pos[0];
+    *req_len = 0;
+    return 0;
+}
+
+static int prt_upgrade_status(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
+{
+    struct cluster_upgrade_status st;
+    if (cupgrade_status_decode(reply, len, &st) != 0) {
+        fprintf(stderr, "tsdb cluster upgrade status: malformed UPGRADE_STATUS reply (%zu bytes)\n", len);
+        return 1;
+    }
+    if (ctx->json) {
+        printf("{\n");
+        printf("  \"view\": \"upgrade_status\",\n");
+        printf("  \"cluster_triple\": {\"disk\": %" PRIu32 ", \"meta\": %" PRIu32 ", \"peer\": %" PRIu32 "},\n",
+               st.cluster_triple[0], st.cluster_triple[1], st.cluster_triple[2]);
+        printf("  \"cluster_version\": %" PRIu32 ",\n", st.cluster_version);
+        printf("  \"self_level\": %" PRIu32 ",\n", st.self_level);
+        printf("  \"mixed_builds\": %s,\n", st.mixed ? "true" : "false");
+        printf("  \"mixed_seconds\": %" PRIu64 ",\n", st.mixed_seconds);
+        if (st.prepared_node) {
+            printf("  \"prepared\": {\"node\": %" PRIu32 ", \"until_ms\": %" PRIu64
+                   ", \"triple\": {\"disk\": %" PRIu32 ", \"meta\": %" PRIu32 ", \"peer\": %" PRIu32 "}},\n",
+                   st.prepared_node, st.prepared_until_ms, st.prepared_triple[0], st.prepared_triple[1],
+                   st.prepared_triple[2]);
+        } else {
+            printf("  \"prepared\": null,\n");
+        }
+        printf("  \"members\": [");
+        for (uint32_t i = 0; i < st.nmembers; i++) {
+            const struct cluster_upgrade_member *m = &st.members[i];
+            printf("%s\n    {\"id\": %" PRIu32 ", \"state\": ", i ? "," : "", m->id);
+            json_str(stdout, meta_member_state_name(m->state));
+            printf(", \"build\": ");
+            json_str_or_null(stdout, m->have_build && m->build[0] ? m->build : NULL);
+            if (m->have_build) {
+                printf(", \"triple\": {\"disk\": %" PRIu32 ", \"meta\": %" PRIu32 ", \"peer\": %" PRIu32 "}",
+                       m->triple[0], m->triple[1], m->triple[2]);
+            } else {
+                printf(", \"triple\": null");
+            }
+            printf(", \"max_level\": %" PRIu32 ", \"rules_mask\": %" PRIu32 ", \"prepared\": %s, \"hb_age_ms\": ",
+                   m->max_level, m->rules_mask, m->prepared ? "true" : "false");
+            if (m->hb_age_ms == UINT64_MAX)
+                printf("null}");
+            else
+                printf("%" PRIu64 "}", m->hb_age_ms);
+        }
+        printf("%s]\n}\n", st.nmembers ? "\n  " : "");
+        cupgrade_status_free(&st);
+        return 0;
+    }
+
+    printf("cluster compat:  %" PRIu32 " %" PRIu32 " %" PRIu32 "\n", st.cluster_triple[0], st.cluster_triple[1],
+           st.cluster_triple[2]);
+    printf("cluster version: %" PRIu32 " (max level %" PRIu32 ")\n", st.cluster_version, st.self_level);
+    printf("mixed builds:    %s (%" PRIu64 " s)\n", st.mixed ? "yes" : "no", st.mixed_seconds);
+    if (st.prepared_node) {
+        printf("prepared:        node %" PRIu32 " until %" PRIu64 " ms (compat %" PRIu32 " %" PRIu32 " %" PRIu32 ")\n",
+               st.prepared_node, st.prepared_until_ms, st.prepared_triple[0], st.prepared_triple[1],
+               st.prepared_triple[2]);
+    } else {
+        printf("prepared:        -\n");
+    }
+    printf("\n%-6s %-10s %-24s %-12s %-6s %-10s %-9s %s\n", "NODE", "STATE", "BUILD", "COMPAT", "LEVEL", "RULES",
+           "PREPARED", "HB_AGE_MS");
+    for (uint32_t i = 0; i < st.nmembers; i++) {
+        const struct cluster_upgrade_member *m = &st.members[i];
+        char tbuf[48], lbuf[16], rbuf[16], abuf[32];
+        if (m->have_build) {
+            snprintf(tbuf, sizeof tbuf, "%" PRIu32 " %" PRIu32 " %" PRIu32, m->triple[0], m->triple[1], m->triple[2]);
+            snprintf(lbuf, sizeof lbuf, "%" PRIu32, m->max_level);
+            snprintf(rbuf, sizeof rbuf, "0x%" PRIx32, m->rules_mask);
+        } else {
+            snprintf(tbuf, sizeof tbuf, "-");
+            snprintf(lbuf, sizeof lbuf, "-");
+            snprintf(rbuf, sizeof rbuf, "-");
+        }
+        if (m->hb_age_ms == UINT64_MAX)
+            snprintf(abuf, sizeof abuf, "-");
+        else
+            snprintf(abuf, sizeof abuf, "%" PRIu64, m->hb_age_ms);
+        printf("%-6" PRIu32 " %-10s %-24s %-12s %-6s %-10s %-9s %s\n", m->id, meta_member_state_name(m->state),
+               m->have_build && m->build[0] ? m->build : "-", tbuf, lbuf, rbuf, m->prepared ? "yes" : "-", abuf);
+    }
+    cupgrade_status_free(&st);
+    return 0;
+}
+
+static int parse_flag_upgrade_finish(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    int i = *idx;
+    if (!strcmp(argv[i], "--without")) {
+        if (i + 1 >= argc)
+            return cl_usage(), -1;
+        uint32_t id = 0;
+        if (num("--without", argv[++i], &id) != 0)
+            return -1;
+        for (uint32_t j = 0; j < ctx->upg_nwithout; j++) {
+            if (ctx->upg_without[j] == id) {
+                fprintf(stderr, "tsdb cluster upgrade finish: duplicate --without node %" PRIu32 "\n", id);
+                return -1;
+            }
+        }
+        if (ctx->upg_nwithout >= CLUSTER_UPGRADE_WITHOUT_MAX) {
+            fprintf(stderr, "tsdb cluster upgrade finish: at most %u --without nodes allowed\n",
+                    (unsigned)CLUSTER_UPGRADE_WITHOUT_MAX);
+            return -1;
+        }
+        ctx->upg_without[ctx->upg_nwithout++] = id;
+        *idx = i;
+        return 1;
+    }
+    return 0;
+}
+
+static int enc_upgrade_finish(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    ctx->peer = ctx->pos[0];
+    size_t n = cupgrade_finish_encode(ctx->upg_without, ctx->upg_nwithout, req, cap);
+    if (n == 0) {
+        fprintf(stderr, "tsdb cluster upgrade finish: request body too large\n");
+        return 1;
+    }
+    *req_len = n;
+    return 0;
+}
+
 /* ---- the verb table: longest word prefixes first (or matched by best nwords) ---- */
 
 static const struct cl_verb cl_verbs[] = {
@@ -3584,6 +4003,12 @@ static const struct cl_verb cl_verbs[] = {
      parse_flag_settings_set, enc_settings_set, prt_text_reply, help_settings_set},
     {{"balance", NULL, NULL}, 1, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_BALANCE, 30000, parse_flag_balance,
      enc_balance, prt_text_reply, help_balance},
+    {{"upgrade", "check", NULL}, 2, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_UPGRADE_STATUS, 30000,
+     parse_flag_upgrade_check, enc_upgrade_check, prt_upgrade_check, help_upgrade_check},
+    {{"upgrade", "status", NULL}, 2, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_UPGRADE_STATUS, 30000,
+     parse_flag_status, enc_upgrade_status, prt_upgrade_status, help_upgrade_status},
+    {{"upgrade", "finish", NULL}, 2, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_UPGRADE_FINISH, 30000,
+     parse_flag_upgrade_finish, enc_upgrade_finish, prt_text_reply, help_upgrade_finish},
 };
 
 static const size_t cl_nverbs = sizeof cl_verbs / sizeof cl_verbs[0];
