@@ -2397,7 +2397,7 @@ jepsen-selftest-5:
 # front of every peer port, nemeses kill, partition, pause, midcommit (crash points, server/crashpt.h) and power
 # (crashfs), workloads meta and kv-local, a checker. One run per nemesis and backend; JEPSEN_SECONDS is the length of
 # each (default 30), JEPSEN_SEED the seed, JEPSEN_NODES the size (default 5). Its directory is per tree, like jepsen's.
-$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h \
+$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/jepsen/cluster_upgrade.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h server/cupgrade.h server/cprepare.h \
     server/crashpt.h server/users.h src/chunk.h src/disk.h $(CLUSTER_OBJ) $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB)
 	$(CC) $(CFLAGS) -Iclient -Iserver -Isrc -Isrc/raft/compat -Itests -o $@ $< $(CLUSTER_OBJ) $(B)/cvol_check.o \
 	    $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
@@ -2572,8 +2572,8 @@ jepsen-release-set-selftest: $(B)/jepsen_cluster
 	    ./$(B)/jepsen_cluster --release-set --check-built >/dev/null || \
 	        { echo "jepsen-release-set-selftest: --release-set --check-built failed"; exit 1; }; \
 	    err=$$(./$(B)/jepsen_cluster --release-set --check 2>&1 >/dev/null); rc=$$?; \
-	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing upgrade' || ! echo "$$err" | grep -q 'missing backup' || ! echo "$$err" | grep -q 'missing clockjump'; then \
-	        echo "jepsen-release-set-selftest: --release-set --check did not fail naming upgrade, backup, clockjump on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
+	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing backup' || ! echo "$$err" | grep -q 'missing clockjump'; then \
+	        echo "jepsen-release-set-selftest: --release-set --check did not fail naming backup, clockjump on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
 	    err=$$(TSDB_JEPSEN_MUTANT=dropnemesis ./$(B)/jepsen_cluster --release-set --check-built 2>&1 >/dev/null); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'built entry mfail'; then \
 	        echo "jepsen-release-set-selftest: TSDB_JEPSEN_MUTANT=dropnemesis --check-built did not fail naming mfail on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
@@ -2982,6 +2982,70 @@ upgrade-builds: upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade
 upgrade-builds-test: upgrade-base upgrade-builds
 	tests/upgrade/builds.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
 
+upgrade-test-roll: $(B)/jepsen_cluster upgrade-base upgrade-build-bump
+	@set -eu; \
+	for io in $(IO); do \
+	    echo "== upgrade-test-roll: --io $$io, replicas=3 (r3)"; \
+	    TSDBD="$(UPGRADE_BASE_DIR)/tsdbd" TSDB_CLI="$(UPGRADE_BASE_DIR)/tsdb" TSDBD_IO=$$io \
+	        ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-uroll --geometry r3 --workload meta,kv \
+	        --nemesis upgrade --upgrade-bin "$(UPGRADE_DIR)/bump/tsdbd" --upgrade-cli "$(UPGRADE_DIR)/bump/tsdb" \
+	        --seconds $(call jsec,300) --seed $(JEPSEN_SEED); \
+	    if [ -n "$(EC_OBJ)" ]; then \
+	        echo "== upgrade-test-roll: --io $$io, ec=4+2"; \
+	        TSDBD="$(UPGRADE_BASE_DIR)/tsdbd" TSDB_CLI="$(UPGRADE_BASE_DIR)/tsdb" TSDBD_IO=$$io \
+	            ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-uroll --geometry 4+2 --workload meta,kv \
+	            --nemesis upgrade --upgrade-bin "$(UPGRADE_DIR)/bump/tsdbd" --upgrade-cli "$(UPGRADE_DIR)/bump/tsdb" \
+	            --seconds $(call jsec,300) --seed $(JEPSEN_SEED); \
+	    fi; \
+	done
+
+upgrade-test-long: $(B)/jepsen_cluster upgrade-base upgrade-build-bump
+	@set -eu; \
+	for io in $(IO); do \
+	    echo "== upgrade-test-long: --io $$io, replicas=3 (r3)"; \
+	    TSDBD="$(UPGRADE_BASE_DIR)/tsdbd" TSDB_CLI="$(UPGRADE_BASE_DIR)/tsdb" TSDBD_IO=$$io \
+	        ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-ulong --geometry r3 --workload meta,kv \
+	        --nemesis upgrade --upgrade-bin "$(UPGRADE_DIR)/bump/tsdbd" --upgrade-cli "$(UPGRADE_DIR)/bump/tsdb" \
+	        --seconds $(call jsec,1800) --seed $(JEPSEN_SEED); \
+	done; \
+	if [ -n "$(EC_OBJ)" ]; then \
+	    for io in $(IO); do \
+	        echo "== upgrade-test-long: --io $$io, 4+2"; \
+	        TSDBD="$(UPGRADE_BASE_DIR)/tsdbd" TSDB_CLI="$(UPGRADE_BASE_DIR)/tsdb" TSDBD_IO=$$io \
+	            ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-ulong --geometry 4+2 --workload meta,kv \
+	            --nemesis upgrade --upgrade-bin "$(UPGRADE_DIR)/bump/tsdbd" --upgrade-cli "$(UPGRADE_DIR)/bump/tsdb" \
+	            --seconds $(call jsec,1800) --seed $(JEPSEN_SEED); \
+	    done; \
+	    for g in 8+2 8+4 16+4; do \
+	        echo "== upgrade-test-long: --io epoll, $$g"; \
+	        TSDBD="$(UPGRADE_BASE_DIR)/tsdbd" TSDB_CLI="$(UPGRADE_BASE_DIR)/tsdb" TSDBD_IO=epoll \
+	            ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-ulong --geometry $$g --workload meta,kv \
+	            --nemesis upgrade --upgrade-bin "$(UPGRADE_DIR)/bump/tsdbd" --upgrade-cli "$(UPGRADE_DIR)/bump/tsdb" \
+	            --seconds $(call jsec,1800) --seed $(JEPSEN_SEED); \
+	    done; \
+	fi
+
+upgrade-roll-selftest: $(B)/jepsen_cluster upgrade-base upgrade-build-bump
+	@set -eu; \
+	io="$(firstword $(IO))"; \
+	echo "== upgrade-roll-selftest: clean short run (--io $$io, r3)"; \
+	TSDBD="$(UPGRADE_BASE_DIR)/tsdbd" TSDB_CLI="$(UPGRADE_BASE_DIR)/tsdb" TSDBD_IO=$$io \
+	    ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-urs --geometry r3 --workload meta,kv \
+	    --nemesis upgrade --upgrade-bin "$(UPGRADE_DIR)/bump/tsdbd" --upgrade-cli "$(UPGRADE_DIR)/bump/tsdb" \
+	    --seconds $(call jsec,45) --seed $(JEPSEN_SEED); \
+	echo "== upgrade-roll-selftest: mutant bumpearly (--io $$io, r3)"; \
+	err=$$(TSDB_CLUSTER_MUTANT=bumpearly TSDBD="$(UPGRADE_BASE_DIR)/tsdbd" TSDB_CLI="$(UPGRADE_BASE_DIR)/tsdb" TSDBD_IO=$$io \
+	    ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR)-urs-mut --geometry r3 --workload meta,kv \
+	    --nemesis upgrade --upgrade-bin "$(UPGRADE_DIR)/bump/tsdbd" --upgrade-cli "$(UPGRADE_DIR)/bump/tsdb" \
+	    --seconds $(call jsec,45) --seed $(JEPSEN_SEED) 2>&1 >/dev/null) && rc=0 || rc=$$?; \
+	rm -rf "$(JEPSEN_CLUSTER_DIR)-urs-mut"; \
+	if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q "rules bit 0"; then \
+	    echo "upgrade-roll-selftest: FAIL: bumpearly did not fail naming 'rules bit 0' before finish (rc $$rc)"; \
+	    echo "$$err"; \
+	    exit 1; \
+	fi; \
+	echo "upgrade-roll-selftest: ok"
+
 # Cluster Prometheus alert rules validation, PromQL unit tests (promtool/Podman when available), e2e faults, and self-tests.
 alert-e2e: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
 	B=$(B) tests/alerts/e2e.sh $(ALERT_E2E_ARGS)
@@ -2994,4 +3058,4 @@ alert-selftest: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
 	tools/check-alerts.sh --selftest
 	B=$(B) tests/alerts/e2e.sh --selftest
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test alert-e2e alert-test alert-selftest
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test upgrade-test-roll upgrade-test-long upgrade-roll-selftest alert-e2e alert-test alert-selftest
