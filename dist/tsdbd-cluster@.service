@@ -1,0 +1,71 @@
+# tsdbd cluster server as a templated systemd unit (instance %i, e.g. tsdbd-cluster@node1).
+# Install:
+#   useradd -r -s /sbin/nologin -d /var/lib/tsdb tsdb
+#   install -m 755 bin/tsdbd bin/tsdb /usr/local/bin/
+#   restorecon -v /usr/local/bin/tsdbd /usr/local/bin/tsdb
+#   install -d /etc/tsdb
+#   tsdb cluster secret /etc/tsdb/cluster.secret && chown tsdb:tsdb /etc/tsdb/cluster.secret
+#   install -m 644 systemd/cluster.properties /etc/tsdb/node1.properties   # edit for this node
+#   install -m 644 chrony/tsdb.conf /etc/chrony.d/tsdb.conf && systemctl restart chronyd
+#   chown tsdb:tsdb /mnt/nvme0 /mnt/hdd0
+#   runuser -u tsdb -- /usr/local/bin/tsdb disk init /mnt/nvme0:nvme
+#   runuser -u tsdb -- /usr/local/bin/tsdb disk init /mnt/hdd0:hdd
+#   install -m 644 systemd/tsdbd-cluster@.service /etc/systemd/system/
+#   # Allow ProtectSystem=strict writes to the paths in storage.disks (see ReadWritePaths below):
+#   # systemctl edit tsdbd-cluster@node1
+#   systemctl daemon-reload && systemctl enable --now tsdbd-cluster@node1
+#
+# Settings are in /etc/tsdb/%i.properties (docs/config.md); edit it and run
+# `tsdbd --config /etc/tsdb/%i.properties --check-config` before restarting (`systemctl restart tsdbd-cluster@%i`).
+# There is no reload for .properties settings.
+#
+# Type=simple: tsdbd does not call sd_notify; systemd counts it as started once it runs, and it listens within
+# milliseconds of that.
+# SELinux: a binary under /usr/local/bin is labelled bin_t (`restorecon -v /usr/local/bin/tsdbd`), so the service runs
+# in unconfined_service_t: no tsdb policy confines it, and none blocks it.
+[Unit]
+Description=tsdb cluster server (%i)
+Documentation=file:///usr/local/share/doc/tsdb/README.dist
+# Wait for configured network addresses and chrony/time-sync (read leases depend on bounded clock slew).
+After=network-online.target time-sync.target
+Wants=network-online.target
+# A restart after a fail-stop reopens safely from disk, but a persistently failing disk or damaged state must not
+# restart in a tight loop: stop trying after 3 failures within 600 s and leave the unit in `failed`.
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=tsdb
+Group=tsdb
+# /var/lib/tsdb/%i on the local OS disk, created and owned by User= when missing.
+# Set cluster.state.dir = /var/lib/tsdb/%i in /etc/tsdb/%i.properties.
+# OS disk only: NEVER restore StateDirectory from a backup (a stale Raft log risks split-brain or lost commits).
+StateDirectory=tsdb/%i
+StateDirectoryMode=0750
+ExecStart=/usr/local/bin/tsdbd --config /etc/tsdb/%i.properties
+# SIGTERM: requests in progress finish, the WAL is synced, then tsdbd exits cleanly.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=5
+# Open descriptors for parts, chunk stores, peer links, and client connections.
+LimitNOFILE=1048576
+# Locked memory for io_uring rings and RDMA registered pools (cluster.peer.rdma.pool_mb, plus QP buffers).
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Close device access except RDMA verbs and rdma_cm devices needed when cluster.peer.rdma=auto|on.
+DevicePolicy=closed
+DeviceAllow=char-infiniband_verbs rw
+DeviceAllow=/dev/infiniband/rdma_cm rw
+ProtectKernelModules=yes
+# ProtectSystem=strict mounts the filesystem read-only except StateDirectory= above.
+# List every path from storage.disks (and storage.dir if set) in a drop-in (`systemctl edit tsdbd-cluster@%i`):
+# [Service]
+# ReadWritePaths=/mnt/nvme0 /mnt/hdd0 /mnt/hdd1
+
+[Install]
+WantedBy=multi-user.target
