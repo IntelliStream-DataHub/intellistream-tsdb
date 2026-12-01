@@ -103,6 +103,8 @@ static int member_placeable(const struct place_in *in, const struct meta_member 
         return 0;
     if (mb->replaced_by != 0 || is_replace_old(in, mb->id))
         return 0;
+    if (in->sm && in->sm->prepared_node == mb->id)
+        return 0;
     return member_heard_fresh(in, mb->id);
 }
 

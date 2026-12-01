@@ -24,6 +24,12 @@ uint32_t cl_self(void);
 int cl_leading(void);
 /* the Raft leader's peer address ("" when none is known): CLUSTER_ERR_NOTLEADER's body */
 const char *cl_leader_peer(void);
+/* the current Raft leader's member id (0 when none is known) */
+uint32_t cl_leader_id(void);
+/* 1 if member `id` currently reports HBS_NODE opening=1 (initial startup volume opens in progress) */
+int cl_member_opening(uint32_t id);
+/* Hand Raft leadership to the most caught-up live voter: 0 initiated (voter id in *to_out), 1 already in flight, -1 none */
+int cl_raft_transfer_best(uint64_t now, uint32_t *to_out);
 /* the applied metadata state (meta_volume, meta_member and the rest of meta.h read it) */
 const struct meta_state *cl_meta(void);
 /* the freshest metadata view (C.sm, or C.cpy when a restarted voter's persisted copy is ahead) */

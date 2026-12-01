@@ -22,6 +22,7 @@
 
 #include "cluster_int.h"
 #include "compat_triple.h"
+#include "cprepare.h"
 
 #if defined(TSDB_TEST_LEVEL2) && !defined(TSDB_TEST_HOOKS)
 #error "TSDB_TEST_LEVEL2 requires TSDB_TEST_HOOKS (never allowed in release builds)"
@@ -125,6 +126,7 @@ int cupgrade_status_decode(const uint8_t *buf, size_t len, struct cluster_upgrad
     if (buf[0] != CLUSTER_UPGRADE_STATUS_WIRE_VER)
         return -1;
     out->mixed = buf[1] ? 1u : 0u;
+    out->prepared_ready = buf[2] ? 1u : 0u;
     out->cluster_triple[0] = get_le32(buf + 4);
     out->cluster_triple[1] = get_le32(buf + 8);
     out->cluster_triple[2] = get_le32(buf + 12);
@@ -288,6 +290,7 @@ void cupgrade_status_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, s
     memset(hdr, 0, UPGRADE_STATUS_HDR_LEN);
     hdr[0] = (uint8_t)CLUSTER_UPGRADE_STATUS_WIRE_VER;
     hdr[1] = mixed ? 1u : 0u;
+    hdr[2] = (pnode != 0 && cprepare_is_ready(sm, cl_leader_id())) ? 1u : 0u;
     put_le32(hdr + 4, ctriple[0]);
     put_le32(hdr + 8, ctriple[1]);
     put_le32(hdr + 12, ctriple[2]);

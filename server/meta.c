@@ -64,7 +64,7 @@ static int meta_env_mutant(int n)
                 : !strcmp(e, "cvraiseany")     ? 74
                 : !strcmp(e, "cvlower")        ? 75
                 : !strcmp(e, "cvapplyabove")   ? 76
-                : !strcmp(e, "metapreparetwo") ? 77
+                : (!strcmp(e, "metapreparetwo") || !strcmp(e, "preparetwo")) ? 77
                                                : 0;
         __atomic_store_n(&val, v, __ATOMIC_RELAXED);
         __atomic_store_n(&init, 1, __ATOMIC_RELEASE);

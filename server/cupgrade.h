@@ -34,6 +34,7 @@ struct cluster_upgrade_status {
     uint32_t cluster_version;   /* committed cluster version (meta_cluster_version) */
     uint32_t self_level;        /* answering server's META_LEVEL */
     uint8_t mixed;              /* 1 while >= 2 distinct non-empty builds are reported among UP members */
+    uint8_t prepared_ready;     /* 1 while prepared_node leads 0 volumes and is not Raft leader (E38) */
     uint64_t mixed_seconds;     /* monotonic seconds builds have been mixed (0 when homogeneous) */
     uint32_t prepared_node;     /* 0 when none (meta_prepared) */
     uint64_t prepared_until_ms; /* 0 when none */

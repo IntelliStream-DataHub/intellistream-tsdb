@@ -33,6 +33,7 @@
 #include "chunk.h"
 #include "cluster.h"
 #include "compat_triple.h"
+#include "cprepare.h"
 #include "cupgrade.h"
 #include "crashpt.h"
 #include "creport.h"
@@ -39856,6 +39857,666 @@ static void scen_upgrade(void)
     stop_all();
 }
 
+/* ---- P1 node prepare scenario (E38, §14.1 step 3; track p1-prepare) ---- */
+
+static int prep_fetch_upgrade_status(int n_nodes, struct cluster_upgrade_status *out)
+{
+    memset(out, 0, sizeof *out);
+    for (int i = 0; i < n_nodes; i++) {
+        if (pids[i] <= 0 || stopped[i] || pports[i] <= 0)
+            continue;
+        char peer[64], err[256];
+        snprintf(peer, sizeof peer, "127.0.0.1:%d", pports[i]);
+        for (int hop = 0; hop < 2; hop++) {
+            int rc = 0;
+            uint8_t *rep = NULL;
+            size_t rlen = 0;
+            if (cluster_admin(peer, secret, secret_len, CLUSTER_OP_UPGRADE_STATUS, NULL, 0, 5000, &rc, &rep, &rlen, err,
+                              sizeof err) != 0) {
+                free(rep);
+                break;
+            }
+            if (rc == CLUSTER_ERR_NOTLEADER && hop == 0 && rlen > 0 && rlen < sizeof peer) {
+                memcpy(peer, rep, rlen);
+                peer[rlen] = '\0';
+                free(rep);
+                continue;
+            }
+            if (rc == 0 && cupgrade_status_decode(rep, rlen, out) == 0) {
+                free(rep);
+                return 0;
+            }
+            free(rep);
+            break;
+        }
+    }
+    return -1;
+}
+
+static int prep_find_live_server(int n_nodes, int skip)
+{
+    for (int i = 0; i < n_nodes; i++)
+        if (i != skip && pids[i] > 0 && !stopped[i] && pports[i] > 0)
+            return i;
+    die("prepare: no live server available");
+    return -1;
+}
+
+static int prep_try_view(int i, struct view *v)
+{
+    if (pids[i] <= 0 || stopped[i] || pports[i] <= 0)
+        return -1;
+    size_t len = 0;
+    int rc = 0;
+    char target[META_ADDR_MAX + 1], err[256];
+    peer_of(i, target, sizeof target);
+    memset(v, 0, sizeof *v);
+    meta_init(&v->m);
+    if (cluster_admin(target, secret, secret_len, CLUSTER_OP_STATUS, NULL, 0, 2000, &rc, &v->raw, &len, err,
+                      sizeof err) != 0 ||
+        rc != 0) {
+        view_free(v);
+        return -1;
+    }
+    if (cluster_status_parse(v->raw, len, &v->st) != 0) {
+        view_free(v);
+        return -1;
+    }
+    if (v->st.image_len && meta_snapshot_decode(&v->m, v->st.image, v->st.image_len) != META_OK) {
+        view_free(v);
+        return -1;
+    }
+    if (v->m.config_len && !raft_config_decode(v->m.config, v->m.config_len, &v->cfg)) {
+        view_free(v);
+        return -1;
+    }
+    return 0;
+}
+
+static int prep_find_raft_leader(int n_nodes, int ms)
+{
+    uint64_t t0 = now_ms();
+    for (;;) {
+        for (int i = 0; i < n_nodes; i++) {
+            if (pids[i] <= 0 || stopped[i] || pports[i] <= 0)
+                continue;
+            struct view v;
+            if (prep_try_view(i, &v) == 0) {
+                int is_lead = v.st.role == RAFT_LEADER && v.m.initialised;
+                view_free(&v);
+                if (is_lead)
+                    return i;
+            }
+        }
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("prepare: timed out waiting for a Raft leader");
+        usleep(100000);
+    }
+}
+
+static uint32_t prep_vols_led_by(int view_srv, uint32_t nid)
+{
+    struct view v;
+    view(view_srv, &v);
+    uint32_t c = 0;
+    for (uint32_t i = 0; i < v.m.nvolumes; i++)
+        if (v.m.volumes[i].leader == nid)
+            c++;
+    view_free(&v);
+    return c;
+}
+
+struct prep_writer {
+    int via_srv;
+    tsdb_sid sid;
+    int64_t ts;
+    int stop;
+    int ok_writes;
+    int hard_errs;
+    int last_err;
+    uint64_t max_pause_ms;
+};
+
+static void *prep_writer_fn(void *arg)
+{
+    struct prep_writer *w = arg;
+    tsdbc *c = NULL;
+    while (!__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) {
+        if (!c) {
+            int port = __atomic_load_n(&cports[w->via_srv], __ATOMIC_RELAXED);
+            if (port <= 0 || tsdbc_connect("127.0.0.1", port, &c) != 0) {
+                c = NULL;
+                usleep(20000);
+                continue;
+            }
+            tsdbc_set_retry(c, 5000);
+            tsdbc_set_timeout(c, 15000);
+        }
+        float val = (float)(w->ts % 1009);
+        uint64_t t0 = now_ms();
+        int rc = tsdbc_insert_series(c, w->sid, &w->ts, &val, 1);
+        uint64_t dt = now_ms() - t0;
+        if (dt > w->max_pause_ms)
+            w->max_pause_ms = dt;
+        if (rc == 0) {
+            w->ok_writes++;
+        } else {
+            w->hard_errs++;
+            w->last_err = rc;
+            tsdbc_close(c);
+            c = NULL;
+        }
+        w->ts += 1000;
+        usleep(5000);
+    }
+    if (c)
+        tsdbc_close(c);
+    return NULL;
+}
+
+static void scen_prepare(void)
+{
+    const char *cli_bin = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+    const char *tsdbd_bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+
+    scenario("prepare");
+    epoll_after_two = 1;
+    init_rebuild_after_s = 4;
+    init_out_guard_pct = 25; /* 1 of 5 = 20% <= 25%: mass-OUT guard does not fire for a single DOWN node */
+    init_leader_balance_s = 1;
+
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_cluster(0, 600);
+    init_rebuild_after_s = 0;
+    init_out_guard_pct = 0;
+    init_leader_balance_s = 0;
+
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned five = 5;
+    await_view(0, p_voters, &five, "5 voters in prepare");
+
+    /* Create 6 replicas=3 volumes so every node (including Raft leader node 1) leads >= 1 volume. */
+    static const char *vnames[6] = {"pv0", "pv1", "pv2", "pv3", "pv4", "pv5"};
+    uint32_t vnums[6] = {0};
+    for (int k = 0; k < 6; k++) {
+        int rc = vol_add(0, vnames[k], 3, &vnums[k]);
+        if (rc != 0)
+            die("prepare: volume add %s: %s", vnames[k], cluster_strerror(rc));
+        struct meta_volume mv;
+        if (!vol_rec(0, vnames[k], &mv))
+            die("prepare: missing volume record %s", vnames[k]);
+        for (uint32_t j = 0; j < mv.nrep; j++)
+            await_open_gen(0, vnames[k], server_of(mv.rep[j].node), 1, 0);
+        await_isr(0, vnames[k], 3, 30000, "full 3-replica ISR");
+    }
+
+    /* Confirm node 0 (id 1) is the Raft leader and leads >= 1 volume; record one of its led volumes for the writer. */
+    int rl0 = prep_find_raft_leader(5, 10000);
+    uint32_t target_id = ids[rl0];
+    int target_srv = rl0;
+    const char *led_vol_name = NULL;
+    {
+        struct view v;
+        view(rl0, &v);
+        for (uint32_t i = 0; i < v.m.nvolumes; i++) {
+            if (v.m.volumes[i].leader == target_id) {
+                for (int k = 0; k < 6; k++)
+                    if (vnums[k] == v.m.volumes[i].number)
+                        led_vol_name = vnames[k];
+                break;
+            }
+        }
+        view_free(&v);
+    }
+    if (!led_vol_name)
+        die("prepare: Raft leader node %" PRIu32 " leads 0 of 6 volumes", target_id);
+
+    char p_any[64], nid_s[32];
+    int other_srv = (target_srv + 1) % 5;
+    snprintf(p_any, sizeof p_any, "127.0.0.1:%d", pports[other_srv]);
+    snprintf(nid_s, sizeof nid_s, "%" PRIu32, target_id);
+
+    /* 1. --to FILE with mismatched compat triple must exit 3 with window message and hold nothing. */
+    {
+        char stub_bad[PATH_MAX + 64];
+        snprintf(stub_bad, sizeof stub_bad, "%s/stub-prep-mismatch.sh", base);
+        FILE *sf = fopen(stub_bad, "w");
+        if (!sf)
+            die("prepare: fopen %s: %s", stub_bad, strerror(errno));
+        fprintf(sf, "#!/bin/sh\necho 'compat %u %u %u level 1 build 0.12.0-bad'\n", TSDB_COMPAT_DISK + 1,
+                TSDB_COMPAT_META, TSDB_COMPAT_PEER);
+        fclose(sf);
+        if (chmod(stub_bad, 0755) != 0)
+            die("prepare: chmod %s: %s", stub_bad, strerror(errno));
+
+        char out[1024] = {0}, err[1024] = {0};
+        const char *av[] = {cli_bin, "cluster", "node", "prepare", p_any, nid_s, "--to", stub_bad, "--secret-file",
+                            secret_path, NULL};
+        int rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc != 3 || !strstr(err, "needs a maintenance window"))
+            die("prepare: mismatched triple expected exit 3 + window message, got rc=%d out='%s' err='%s'", rc, out,
+                err);
+
+        struct cluster_upgrade_status st;
+        if (prep_fetch_upgrade_status(5, &st) != 0)
+            die("prepare: UPGRADE_STATUS failed after mismatch check");
+        uint32_t pn = st.prepared_node;
+        cupgrade_status_free(&st);
+        if (pn != 0)
+            die("prepare: mismatched triple left prepared_node=%" PRIu32 " (want 0)", pn);
+        printf("  phase 1 (mismatched triple exit 3, nothing held): ok\n");
+    }
+
+    /* 2. Prepare node leading volumes AND Raft under continuous writes -> READY, 0 led vols, not Raft leader,
+     *    R4 leader balance skips prepared node, writes stay available without failover-length pause. */
+    {
+        tsdbc *sc = client(target_srv);
+        tsdb_sid sid = rep_series(sc, "prep_metric", led_vol_name, 30000);
+        tsdbc_close(sc);
+
+        struct prep_writer pw = {.via_srv = other_srv, .sid = sid, .ts = 1000000};
+        pthread_t wth;
+        if (pthread_create(&wth, NULL, prep_writer_fn, &pw) != 0)
+            die("prepare: pthread_create writer");
+        usleep(200000);
+
+        char out[1024] = {0}, err[1024] = {0};
+        const char *av[] = {cli_bin, "cluster", "node", "prepare", p_any, nid_s, "--to", tsdbd_bin, "--for", "30m",
+                            "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc != 0) {
+            __atomic_store_n(&pw.stop, 1, __ATOMIC_RELEASE);
+            pthread_join(wth, NULL);
+            die("prepare: node prepare %" PRIu32 " failed (rc=%d): out='%s' err='%s'", target_id, rc, out, err);
+        }
+
+        /* Poll UPGRADE_STATUS until READY. */
+        uint64_t t0 = now_ms();
+        int got_ready = 0;
+        while (now_ms() - t0 < 15000) {
+            struct cluster_upgrade_status st;
+            if (prep_fetch_upgrade_status(5, &st) == 0) {
+                int r = (st.prepared_node == target_id && st.prepared_ready == 1);
+                cupgrade_status_free(&st);
+                if (r) {
+                    got_ready = 1;
+                    break;
+                }
+            }
+            usleep(100000);
+        }
+        if (!got_ready) {
+            __atomic_store_n(&pw.stop, 1, __ATOMIC_RELEASE);
+            pthread_join(wth, NULL);
+            die("prepare: node %" PRIu32 " did not reach READY within 15 s", target_id);
+        }
+
+        /* Immediately verify READY honesty (catches preparestayleader): 0 led volumes and not Raft leader! */
+        int cur_rl = prep_find_raft_leader(5, 10000);
+        uint32_t led_after = prep_vols_led_by(cur_rl, target_id);
+        if (ids[cur_rl] == target_id) {
+            __atomic_store_n(&pw.stop, 1, __ATOMIC_RELEASE);
+            pthread_join(wth, NULL);
+            die("prepare: READY reported while prepared node %" PRIu32 " is still the Raft leader", target_id);
+        }
+        if (led_after != 0) {
+            __atomic_store_n(&pw.stop, 1, __ATOMIC_RELEASE);
+            pthread_join(wth, NULL);
+            die("prepare: READY reported while prepared node %" PRIu32 " still leads %" PRIu32 " volume(s)", target_id,
+                led_after);
+        }
+
+        /* Verify upgrade status CLI text & JSON show READY. */
+        {
+            char sout[4096] = {0}, serr[1024] = {0};
+            const char *sav[] = {cli_bin, "cluster", "upgrade", "status", p_any, "--secret-file", secret_path, NULL};
+            if (compat_run_capture(sav, sout, sizeof sout, serr, sizeof serr) != 0 || !strstr(sout, "READY"))
+                die("prepare: upgrade status text missing READY:\n%s", sout);
+            memset(sout, 0, sizeof sout);
+            memset(serr, 0, sizeof serr);
+            const char *jav[] = {cli_bin, "cluster", "upgrade", "status", p_any, "--json", "--secret-file",
+                                 secret_path, NULL};
+            if (compat_run_capture(jav, sout, sizeof sout, serr, sizeof serr) != 0 || !strstr(sout, "\"ready\": true"))
+                die("prepare: upgrade status --json missing ready:true:\n%s", sout);
+        }
+
+        /* Wait past leader_balance_s (1 s) and verify R4 leader balance does NOT transfer leadership back to N. */
+        usleep(1500000);
+        cur_rl = prep_find_raft_leader(5, 10000);
+        if (prep_vols_led_by(cur_rl, target_id) != 0) {
+            __atomic_store_n(&pw.stop, 1, __ATOMIC_RELEASE);
+            pthread_join(wth, NULL);
+            die("prepare: leader balance moved a volume back onto prepared node %" PRIu32, target_id);
+        }
+
+        __atomic_store_n(&pw.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(wth, NULL);
+        if (pw.hard_errs != 0 || pw.ok_writes < 5 || pw.max_pause_ms > 4500)
+            die("prepare: continuous writer failed during drain (ok=%d errs=%d last=%s max_pause=%" PRIu64 " ms)",
+                pw.ok_writes, pw.hard_errs, ers(pw.last_err), pw.max_pause_ms);
+        printf("  phase 2 (drain volumes + Raft -> READY, balance skip, continuous writes max_pause=%" PRIu64
+               " ms, ok=%d): ok\n",
+               pw.max_pause_ms, pw.ok_writes);
+    }
+
+    /* 3. Second prepare refused while node target_id is prepared (catches preparetwo). */
+    {
+        char nid2[32], out[1024] = {0}, err[1024] = {0};
+        snprintf(nid2, sizeof nid2, "%" PRIu32, ids[other_srv]);
+        const char *av[] = {cli_bin, "cluster", "node", "prepare", p_any, nid2, "--to", tsdbd_bin, "--for", "10m",
+                            "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc == 0)
+            die("prepare: second prepare for node %s succeeded while node %" PRIu32 " was prepared", nid2, target_id);
+        struct cluster_upgrade_status st;
+        if (prep_fetch_upgrade_status(5, &st) != 0)
+            die("prepare: UPGRADE_STATUS failed after second-prepare refusal");
+        uint32_t pn = st.prepared_node;
+        cupgrade_status_free(&st);
+        if (pn != target_id)
+            die("prepare: second prepare overwrote prepared_node (got %" PRIu32 ", want %" PRIu32 ")", pn, target_id);
+        printf("  phase 3 (second prepare refused): ok\n");
+    }
+
+    /* 4. Stop prepared node past rebuild_after_s (4 s) -> R9 must NOT mark it OUT; restart (new incarnation) ->
+     *    rejoins every ISR -> prepare automatically ends (prepared_node == 0). */
+    {
+        int cur_rl = prep_find_raft_leader(5, 10000);
+        stop(target_srv, SIGTERM);
+        await_member_state(cur_rl, target_id, META_DOWN, 10000);
+
+        /* Hold stopped past rebuild_after_s (4 s): must remain META_DOWN, never META_OUT. */
+        usleep(5500000);
+        cur_rl = prep_find_raft_leader(5, 10000);
+        int st_after = member_state_of(cur_rl, target_id, NULL, NULL);
+        if (st_after != META_DOWN)
+            die("prepare: R9 marked prepared node %" PRIu32 " %s before until_ms (want down)", target_id,
+                meta_member_state_name(st_after));
+
+        /* Restart target_srv (new incarnation): must rejoin UP, every ISR, and automatically clear prepared_node. */
+        start(target_srv);
+        uint64_t t0 = now_ms();
+        int ended = 0;
+        while (now_ms() - t0 < 20000) {
+            struct cluster_upgrade_status st;
+            if (prep_fetch_upgrade_status(5, &st) == 0) {
+                int done = (st.prepared_node == 0);
+                cupgrade_status_free(&st);
+                if (done) {
+                    ended = 1;
+                    break;
+                }
+            }
+            usleep(100000);
+        }
+        if (!ended)
+            die("prepare: prepared_node did not auto-clear after node %" PRIu32 " restarted and rejoined ISRs",
+                target_id);
+        cur_rl = prep_find_raft_leader(5, 10000);
+        if (member_state_of(cur_rl, target_id, NULL, NULL) != META_UP)
+            die("prepare: node %" PRIu32 " is not UP after auto-completion", target_id);
+        for (int k = 0; k < 6; k++)
+            await_isr(cur_rl, vnames[k], 3, 15000, "full ISR after restart");
+        printf("  phase 4 (R9 DOWN->OUT suppressed past rebuild_after_s, restart + auto-end): ok\n");
+    }
+
+    /* 5. Margin < 1 without N refusal (catches preparenomargin): stop one replica of pv0, refuse preparing another. */
+    {
+        int cur_rl = prep_find_raft_leader(5, 10000);
+        struct meta_volume mv;
+        if (!vol_rec(cur_rl, vnames[0], &mv) || mv.nrep < 3)
+            die("prepare: cannot read pv0 record");
+        uint32_t rep_a = mv.rep[0].node;
+        uint32_t rep_b = mv.rep[1].node;
+        int srv_b = server_of(rep_b);
+        stop(srv_b, SIGTERM);
+        int live_srv = prep_find_live_server(5, srv_b);
+        await_member_state(live_srv, rep_b, META_DOWN, 10000);
+
+        char pa[64], nida[32], out[1024] = {0}, err[1024] = {0};
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[live_srv]);
+        snprintf(nida, sizeof nida, "%" PRIu32, rep_a);
+        const char *av[] = {cli_bin, "cluster", "node", "prepare", pa, nida, "--to", tsdbd_bin, "--for", "10m",
+                            "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc == 0)
+            die("prepare: prepare of node %" PRIu32 " succeeded despite pv0 peer %" PRIu32 " being DOWN (margin < 1)",
+                rep_a, rep_b);
+        struct cluster_upgrade_status st;
+        if (prep_fetch_upgrade_status(5, &st) != 0)
+            die("prepare: UPGRADE_STATUS failed after margin refusal");
+        uint32_t pn = st.prepared_node;
+        cupgrade_status_free(&st);
+        if (pn != 0)
+            die("prepare: margin refusal still left prepared_node=%" PRIu32, pn);
+
+        start(srv_b);
+        cur_rl = prep_find_raft_leader(5, 10000);
+        await_member_state(cur_rl, rep_b, META_UP, 15000);
+        for (int k = 0; k < 6; k++)
+            await_isr(cur_rl, vnames[k], 3, 20000, "full ISR after margin check restart");
+        printf("  phase 5 (margin < 1 without N refused): ok\n");
+    }
+
+    /* 6. --cancel test (wrong node refused, right node clears prepared_node). */
+    {
+        int cur_rl = prep_find_raft_leader(5, 10000);
+        int cand = (cur_rl + 1) % 5;
+        int wrong = (cur_rl + 2) % 5;
+        char pa[64], cid[32], wid[32], out[1024] = {0}, err[1024] = {0};
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[cur_rl]);
+        snprintf(cid, sizeof cid, "%" PRIu32, ids[cand]);
+        snprintf(wid, sizeof wid, "%" PRIu32, ids[wrong]);
+
+        const char *av_p[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--to", tsdbd_bin, "--for", "10m",
+                              "--secret-file", secret_path, NULL};
+        if (compat_run_capture(av_p, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: phase 6 prepare node %s failed: %s", cid, err);
+
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_w[] = {cli_bin, "cluster", "node", "prepare", pa, wid, "--cancel", "--secret-file", secret_path,
+                              NULL};
+        if (compat_run_capture(av_w, out, sizeof out, err, sizeof err) == 0)
+            die("prepare: --cancel for wrong node %s succeeded while %s was prepared", wid, cid);
+
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_c[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--cancel", "--secret-file", secret_path,
+                              NULL};
+        if (compat_run_capture(av_c, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: --cancel for node %s failed: %s", cid, err);
+
+        struct cluster_upgrade_status st = {0};
+        if (prep_fetch_upgrade_status(5, &st) != 0 || st.prepared_node != 0) {
+            uint32_t pn = st.prepared_node;
+            cupgrade_status_free(&st);
+            die("prepare: --cancel did not clear prepared_node (got %" PRIu32 ")", pn);
+        }
+        cupgrade_status_free(&st);
+        printf("  phase 6 (--cancel): ok\n");
+    }
+
+    /* 7. Short --for expiry test (expires cleanly and logs expiry). */
+    {
+        int cur_rl = prep_find_raft_leader(5, 10000);
+        int cand = (cur_rl + 1) % 5;
+        char pa[64], cid[32], out[1024] = {0}, err[1024] = {0};
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[cur_rl]);
+        snprintf(cid, sizeof cid, "%" PRIu32, ids[cand]);
+
+        const char *av_p[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--to", tsdbd_bin, "--for", "2s",
+                              "--secret-file", secret_path, NULL};
+        if (compat_run_capture(av_p, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: phase 7 short --for 2s failed: %s", err);
+
+        uint64_t t0 = now_ms();
+        int expired = 0;
+        while (now_ms() - t0 < 10000) {
+            struct cluster_upgrade_status st;
+            if (prep_fetch_upgrade_status(5, &st) == 0) {
+                int done = (st.prepared_node == 0);
+                cupgrade_status_free(&st);
+                if (done) {
+                    expired = 1;
+                    break;
+                }
+            }
+            usleep(100000);
+        }
+        if (!expired)
+            die("prepare: short --for 2s prepare did not expire within 10 s");
+        int saw_log = 0;
+        for (int i = 0; i < 5; i++)
+            if (log_has(i, "prepare expired"))
+                saw_log = 1;
+        if (!saw_log)
+            die("prepare: expiry did not log 'prepare expired' on any server");
+        printf("  phase 7 (short --for expiry + log): ok\n");
+    }
+
+    /* 8. Raft leader killed during prepare: new Raft leader resumes and finishes draining to READY. */
+    {
+        int cur_rl = prep_find_raft_leader(5, 10000);
+        int cand = -1;
+        for (int i = 0; i < 5; i++) {
+            if (i != cur_rl && prep_vols_led_by(cur_rl, ids[i]) > 0) {
+                cand = i;
+                break;
+            }
+        }
+        if (cand < 0)
+            cand = (cur_rl + 1) % 5;
+        char pa[64], cid[32], out[1024] = {0}, err[1024] = {0};
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[cur_rl]);
+        snprintf(cid, sizeof cid, "%" PRIu32, ids[cand]);
+
+        const char *av_p[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--to", tsdbd_bin, "--for", "10m",
+                              "--secret-file", secret_path, NULL};
+        if (compat_run_capture(av_p, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: phase 8 prepare node %s failed: %s", cid, err);
+
+        /* Immediately kill the Raft leader! */
+        stop(cur_rl, SIGKILL);
+
+        /* Wait for a new Raft leader to take over and finish draining cand to READY. */
+        int new_rl = prep_find_raft_leader(5, 15000);
+        if (new_rl == cur_rl)
+            die("prepare: killed Raft leader still reported as leader");
+        uint64_t t0 = now_ms();
+        int ready = 0;
+        while (now_ms() - t0 < 15000) {
+            struct cluster_upgrade_status st;
+            if (prep_fetch_upgrade_status(5, &st) == 0) {
+                int r = (st.prepared_node == ids[cand] && st.prepared_ready == 1);
+                cupgrade_status_free(&st);
+                if (r) {
+                    ready = 1;
+                    break;
+                }
+            }
+            usleep(100000);
+        }
+        if (!ready)
+            die("prepare: new Raft leader did not resume & finish draining node %" PRIu32 " to READY", ids[cand]);
+        new_rl = prep_find_raft_leader(5, 10000);
+        if (ids[new_rl] == ids[cand] || prep_vols_led_by(new_rl, ids[cand]) != 0)
+            die("prepare: phase 8 READY reported while node %" PRIu32 " still holds a leadership", ids[cand]);
+
+        /* Cancel and restart killed server cleanly. */
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[new_rl]);
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        const char *av_c[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--cancel", "--secret-file", secret_path,
+                              NULL};
+        if (compat_run_capture(av_c, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: phase 8 --cancel failed: %s", err);
+        start(cur_rl);
+        await_member_state(new_rl, ids[cur_rl], META_UP, 15000);
+        printf("  phase 8 (Raft leader killed mid-prepare -> new leader resumes to READY): ok\n");
+    }
+
+#ifdef TSDB_EC
+    /* 9. EC 4+2 stripe-group margin check: stopping a stripe-only member drops settled margin without N to 0 -> refused. */
+    {
+        stop_all();
+        snprintf(base, sizeof base, "%s/prepare-ec", root);
+        if (mkdir(base, 0755) != 0)
+            die("mkdir %s: %s", base, strerror(errno));
+        memset(ids, 0, sizeof ids);
+        for (int i = 0; i < N; i++) {
+            pports[i] = 0;
+            stopped[i] = 0;
+        }
+        memset(envs, 0, sizeof envs);
+        memset(xargs, 0, sizeof xargs);
+        memset(penv, 0, sizeof penv);
+        memset(bins, 0, sizeof bins);
+        epoll_after_two = 1;
+
+        static char ec_xa[6][PATH_MAX + 32];
+        for (int i = 0; i < 6; i++) {
+            char sd[PATH_MAX];
+            snprintf(sd, sizeof sd, "%s/ecs%d", base, i);
+            disk_make(sd, "hdd");
+            snprintf(ec_xa[i], sizeof ec_xa[i], "--disk %s:hdd", sd);
+            xargs[i] = ec_xa[i];
+            start(i);
+        }
+        init_cluster(0, 600);
+        for (int i = 1; i < 6; i++)
+            node_add(0, i);
+        await_view(0, p_six_placeable, NULL, "6 placeable members in prepare-ec");
+
+        uint32_t ecnum = 0;
+        char etext[256] = {0};
+        uint64_t t0 = now_ms();
+        int ec_rc = -1;
+        while (now_ms() - t0 < 15000) {
+            ec_rc = vol_add_ec(0, "pec", 3, 4, 2, &ecnum, etext, sizeof etext);
+            if (ec_rc == 0)
+                break;
+            usleep(200000);
+        }
+        if (ec_rc != 0)
+            die("prepare-ec: vol_add_ec 4+2 failed: %s (%s)", cluster_strerror(ec_rc), etext);
+        await_isr(0, "pec", 3, 30000, "pec full 3-replica ISR");
+
+        struct meta_volume ev;
+        if (!vol_rec(0, "pec", &ev) || ev.nstripe != 6)
+            die("prepare-ec: cannot read pec record (nstripe=%u)", ev.nstripe);
+        uint32_t stripe_only = 0, log_mem = ev.rep[0].node;
+        for (uint32_t p = 0; p < ev.nstripe; p++) {
+            if (!meta_replica(&ev, ev.stripe[p])) {
+                stripe_only = ev.stripe[p];
+                break;
+            }
+        }
+        if (!stripe_only)
+            die("prepare-ec: expected a stripe-only member in 4+2");
+        int s_off = server_of(stripe_only);
+        stop(s_off, SIGTERM);
+        int live_s = prep_find_live_server(6, s_off);
+        await_member_state(live_s, stripe_only, META_DOWN, 10000);
+
+        char pa[64], lid[32], out[1024] = {0}, err[1024] = {0};
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[live_s]);
+        snprintf(lid, sizeof lid, "%" PRIu32, log_mem);
+        const char *av[] = {cli_bin, "cluster", "node", "prepare", pa, lid, "--to", tsdbd_bin, "--for", "10m",
+                            "--secret-file", secret_path, NULL};
+        int rc = compat_run_capture(av, out, sizeof out, err, sizeof err);
+        if (rc == 0)
+            die("prepare-ec: prepare of node %" PRIu32 " succeeded despite 4+2 stripe member %" PRIu32 " being DOWN",
+                log_mem, stripe_only);
+        printf("  phase 9 (EC 4+2 stripe-group margin refusal): ok\n");
+    }
+#endif
+
+    stop_all();
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -39918,7 +40579,8 @@ int main(int argc, char **argv)
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
-               {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade}};
+               {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
+               {"prepare", scen_prepare}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

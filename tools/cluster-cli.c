@@ -16,6 +16,7 @@
  */
 #include "cluster.h"
 #include "compat_triple.h"
+#include "cprepare.h"
 #include "cupgrade.h"
 #include "meta.h"
 #include "place.h"
@@ -55,6 +56,7 @@ static const char cl_help[] =
     "       tsdb cluster node out|destroyed PEER NODE --secret-file F\n"
     "       tsdb cluster node drain PEER NODE [--cancel] --secret-file F\n"
     "       tsdb cluster node replace PEER OLD (NEW | --cancel) --secret-file F\n"
+    "       tsdb cluster node prepare PEER NODE (--to FILE [--for 30m] | --cancel) --secret-file F\n"
     "       tsdb cluster disk out|replace PEER NODE STORE --secret-file F\n"
     "       tsdb cluster disk class PEER NODE STORE nvme|ssd|hdd --secret-file F\n"
     "       tsdb cluster volume add PEER NAME [--replicas N | --redundancy ec=K+M|replicas=N] --secret-file F\n"
@@ -101,6 +103,11 @@ static const char cl_help[] =
     "                      --cancel clears an active replace and releases OLD's hold.\n"
     "  node destroyed PEER NODE  declare an OUT node permanently destroyed (final; frees its peer address and\n"
     "                      identity; more than M destroyed stripe holders mark an EC volume LOST).\n"
+    "  node prepare PEER NODE (--to FILE [--for 30m] | --cancel)  prepare NODE for rolling upgrade (one server at a\n"
+    "                      time): checks FILE's compat triple before holding anything (exit 3 on mismatch), verifies\n"
+    "                      margin >= 1 without NODE, holds NODE from OUT for --for (default 30m), drains its volume\n"
+    "                      leaderships and hands off Raft leadership; ends automatically once NODE restarts and\n"
+    "                      rejoins every ISR and stripe group, on --cancel, or at expiry.\n"
     "  disk out PEER NODE STORE  mark store STORE (32 hex chars) on NODE out immediately; readable chunk stores\n"
     "                      drain locally onto sibling capacity stores, failed stores rebuild locally or elsewhere.\n"
     "  disk replace PEER NODE STORE  mark an OUT or DOWN store destroyed so a newly initialised replacement disk\n"
@@ -252,6 +259,17 @@ static const char help_node_destroyed[] =
     "\n"
     "  Declare an OUT node permanently destroyed (irreversible; > M destroyed stripe holders mark an EC volume LOST).\n"
     "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
+
+static const char help_node_prepare[] =
+    "usage: tsdb cluster node prepare PEER NODE --to FILE [--for DUR] --secret-file F\n"
+    "       tsdb cluster node prepare PEER NODE --cancel --secret-file F\n"
+    "\n"
+    "  Prepare NODE for a rolling upgrade or restart (one server at a time).\n"
+    "  Runs FILE --compat first; if the compat triple differs, refuses with exit 3 and holds nothing.\n"
+    "  Refuses if target level < cluster version, another node is prepared, or any volume NODE is in would drop\n"
+    "  below margin 1 without NODE. Holds NODE from automatic OUT for DUR (default 30m, max 1d), drains its volume\n"
+    "  leaderships and Raft leadership, and ends automatically once NODE restarts and rejoins every ISR and stripe\n"
+    "  group, on --cancel, or upon expiry. Exit codes: 0 ok, 1 refused/failed, 2 usage, 3 maintenance window needed.\n";
 
 static const char help_disk_out[] =
     "usage: tsdb cluster disk out PEER NODE STORE --secret-file F\n"
@@ -2476,13 +2494,16 @@ struct cl_ctx {
     uint32_t bal_flags;
     uint32_t salvage_flags;
 
-    /* upgrade check / finish */
+    /* upgrade check / finish / node prepare */
     const char *upg_to;
     struct tsdb_compat_triple upg_triple;
     uint32_t upg_level;
     char upg_build[CLUSTER_BUILD_MAX + 1];
     uint32_t upg_without[CLUSTER_UPGRADE_WITHOUT_MAX];
     uint32_t upg_nwithout;
+    uint32_t prep_for_s;
+    int have_prep_for;
+    int prep_cancel;
 };
 
 typedef int (*cl_parse_flag_fn)(struct cl_ctx *ctx, int argc, char **argv, int *idx);
@@ -3766,6 +3787,49 @@ static int enc_upgrade_check(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_
     return 0;
 }
 
+static int check_compat_against_status(const struct cluster_upgrade_status *st, const struct tsdb_compat_triple *tt,
+                                       uint32_t target_level, const char *target_build, int print_ok)
+{
+    struct tsdb_compat_triple ct = {st->cluster_triple[0], st->cluster_triple[1], st->cluster_triple[2]};
+    if (tsdb_compat_equal(&ct, tt)) {
+        if (target_level < st->cluster_version) {
+            fprintf(stderr,
+                    "cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (cluster version %" PRIu32 ")\n"
+                    "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
+                    "target binary (level %" PRIu32 ") is older than the cluster's version %" PRIu32
+                    " and cannot start (install a build that runs %" PRIu32 " or newer)\n",
+                    ct.disk, ct.meta, ct.peer, st->cluster_version, tt->disk, tt->meta, tt->peer, target_level,
+                    target_build && target_build[0] ? target_build : "?", target_level, st->cluster_version,
+                    st->cluster_version);
+            return 1;
+        }
+        if (print_ok) {
+            printf("cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (cluster version %" PRIu32 ")\n"
+                   "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
+                   "rolling upgrade possible\n",
+                   ct.disk, ct.meta, ct.peer, st->cluster_version, tt->disk, tt->meta, tt->peer, target_level,
+                   target_build && target_build[0] ? target_build : "?");
+        }
+        return 0;
+    }
+    char diffs[128] = {0};
+    size_t doff = 0;
+    if (ct.disk != tt->disk)
+        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%sdisk format", doff ? ", " : "");
+    if (ct.meta != tt->meta)
+        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%smetadata version", doff ? ", " : "");
+    if (ct.peer != tt->peer)
+        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%speer protocol", doff ? ", " : "");
+    fprintf(stderr,
+            "cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 "\n"
+            "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
+            "this release changes %s and needs a maintenance window: see its CHANGELOG and "
+            "docs/cluster-operations.md\n",
+            ct.disk, ct.meta, ct.peer, tt->disk, tt->meta, tt->peer, target_level,
+            target_build && target_build[0] ? target_build : "?", diffs[0] ? diffs : "compatibility triple");
+    return 3;
+}
+
 static int prt_upgrade_check(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
 {
     struct cluster_upgrade_status st;
@@ -3773,45 +3837,129 @@ static int prt_upgrade_check(struct cl_ctx *ctx, const uint8_t *reply, size_t le
         fprintf(stderr, "tsdb cluster upgrade check: malformed UPGRADE_STATUS reply (%zu bytes)\n", len);
         return 1;
     }
-    struct tsdb_compat_triple ct = {st.cluster_triple[0], st.cluster_triple[1], st.cluster_triple[2]};
-    struct tsdb_compat_triple tt = ctx->upg_triple;
-    if (tsdb_compat_equal(&ct, &tt)) {
-        if (ctx->upg_level < st.cluster_version) {
-            fprintf(stderr,
-                    "cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (cluster version %" PRIu32 ")\n"
-                    "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
-                    "target binary (level %" PRIu32 ") is older than the cluster's version %" PRIu32
-                    " and cannot start (install a build that runs %" PRIu32 " or newer)\n",
-                    ct.disk, ct.meta, ct.peer, st.cluster_version, tt.disk, tt.meta, tt.peer, ctx->upg_level,
-                    ctx->upg_build[0] ? ctx->upg_build : "?", ctx->upg_level, st.cluster_version, st.cluster_version);
-            cupgrade_status_free(&st);
+    int rc = check_compat_against_status(&st, &ctx->upg_triple, ctx->upg_level, ctx->upg_build, 1);
+    cupgrade_status_free(&st);
+    return rc;
+}
+
+static int parse_flag_node_prepare(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    int i = *idx;
+    if (!strcmp(argv[i], "--to")) {
+        if (i + 1 >= argc)
+            return cl_usage(), -1;
+        ctx->upg_to = argv[++i];
+        *idx = i;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--for")) {
+        if (i + 1 >= argc)
+            return cl_usage(), -1;
+        if (dur_s("--for", argv[i + 1], 86400, &ctx->prep_for_s) != 0)
+            return -1;
+        ctx->have_prep_for = 1;
+        *idx = i + 1;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--cancel")) {
+        ctx->prep_cancel = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int enc_node_prepare(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    uint32_t node = 0;
+    if (num("node", ctx->pos[1], &node) != 0)
+        return 2;
+    ctx->peer = ctx->pos[0];
+
+    if (ctx->prep_cancel) {
+        if (ctx->upg_to || ctx->have_prep_for) {
+            fprintf(stderr, "tsdb cluster node prepare: --cancel cannot be combined with --to or --for\n");
+            return 2;
+        }
+        uint32_t zt[3] = {0, 0, 0};
+        size_t n = cprepare_req_encode(node, 0, CLUSTER_PREPARE_CANCEL, zt, 0, req, cap);
+        if (n == 0) {
+            fprintf(stderr, "tsdb cluster node prepare: internal buffer too small\n");
             return 1;
         }
-        printf("cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (cluster version %" PRIu32 ")\n"
-               "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
-               "rolling upgrade possible\n",
-               ct.disk, ct.meta, ct.peer, st.cluster_version, tt.disk, tt.meta, tt.peer, ctx->upg_level,
-               ctx->upg_build[0] ? ctx->upg_build : "?");
-        cupgrade_status_free(&st);
+        *req_len = n;
         return 0;
     }
-    char diffs[128] = {0};
-    size_t doff = 0;
-    if (ct.disk != tt.disk)
-        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%sdisk format", doff ? ", " : "");
-    if (ct.meta != tt.meta)
-        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%smetadata version", doff ? ", " : "");
-    if (ct.peer != tt.peer)
-        doff += (size_t)snprintf(diffs + doff, sizeof diffs - doff, "%speer protocol", doff ? ", " : "");
-    fprintf(stderr,
-            "cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 "\n"
-            "target  compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (level %" PRIu32 ", build %s)\n"
-            "this release changes %s and needs a maintenance window: see its CHANGELOG and "
-            "docs/cluster-operations.md\n",
-            ct.disk, ct.meta, ct.peer, tt.disk, tt.meta, tt.peer, ctx->upg_level,
-            ctx->upg_build[0] ? ctx->upg_build : "?", diffs[0] ? diffs : "compatibility triple");
+
+    if (!ctx->upg_to || !ctx->upg_to[0]) {
+        fprintf(stderr, "tsdb cluster node prepare: give --to FILE or --cancel\n");
+        return 2;
+    }
+    uint32_t for_s = ctx->have_prep_for ? ctx->prep_for_s : CLUSTER_PREPARE_DEFAULT_S;
+
+    char err[1024];
+    if (run_compat_probe(ctx->upg_to, &ctx->upg_triple, &ctx->upg_level, ctx->upg_build, sizeof ctx->upg_build, err,
+                         sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster node prepare: %s\n", err);
+        return 1;
+    }
+
+    /* Check compat triple and target level against the cluster BEFORE sending NODE_PREPARE (nothing held). */
+    char cur_peer[META_ADDR_MAX + 1];
+    snprintf(cur_peer, sizeof cur_peer, "%s", ctx->peer);
+    struct cluster_upgrade_status st;
+    memset(&st, 0, sizeof st);
+    int got_status = 0;
+    for (int hop = 0; hop < 2; hop++) {
+        int rc = 0;
+        uint8_t *reply = NULL;
+        size_t len = 0;
+        int adm_rc = cluster_admin(cur_peer, ctx->secret, ctx->slen, CLUSTER_OP_UPGRADE_STATUS, NULL, 0, 30000, &rc,
+                                   &reply, &len, err, sizeof err);
+        if (adm_rc != 0) {
+            fprintf(stderr, "tsdb cluster node prepare: %s\n", err);
+            return adm_rc == -2 ? 2 : 1;
+        }
+        if (rc == CLUSTER_ERR_NOTLEADER && hop == 0 && len > 0 && len < sizeof cur_peer) {
+            memcpy(cur_peer, reply, len);
+            cur_peer[len] = '\0';
+            free(reply);
+            continue;
+        }
+        if (rc != 0) {
+            if (len)
+                fprintf(stderr, "tsdb cluster node prepare: %.*s\n", (int)len, (const char *)reply);
+            fprintf(stderr, "tsdb cluster node prepare: %s\n", cluster_strerror(rc));
+            free(reply);
+            return 1;
+        }
+        if (cupgrade_status_decode(reply, len, &st) != 0) {
+            fprintf(stderr, "tsdb cluster node prepare: malformed UPGRADE_STATUS reply (%zu bytes)\n", len);
+            free(reply);
+            return 1;
+        }
+        free(reply);
+        got_status = 1;
+        break;
+    }
+    if (!got_status) {
+        fprintf(stderr, "tsdb cluster node prepare: could not fetch cluster compat status\n");
+        return 1;
+    }
+    int crc = check_compat_against_status(&st, &ctx->upg_triple, ctx->upg_level, ctx->upg_build, 0);
     cupgrade_status_free(&st);
-    return 3;
+    if (crc != 0)
+        return crc;
+
+    snprintf(ctx->resolved_peer, sizeof ctx->resolved_peer, "%s", cur_peer);
+    ctx->peer = ctx->resolved_peer;
+    uint32_t tt[3] = {ctx->upg_triple.disk, ctx->upg_triple.meta, ctx->upg_triple.peer};
+    size_t n = cprepare_req_encode(node, for_s, 0, tt, ctx->upg_level, req, cap);
+    if (n == 0) {
+        fprintf(stderr, "tsdb cluster node prepare: internal buffer too small\n");
+        return 1;
+    }
+    *req_len = n;
+    return 0;
 }
 
 static int enc_upgrade_status(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
@@ -3840,10 +3988,10 @@ static int prt_upgrade_status(struct cl_ctx *ctx, const uint8_t *reply, size_t l
         printf("  \"mixed_builds\": %s,\n", st.mixed ? "true" : "false");
         printf("  \"mixed_seconds\": %" PRIu64 ",\n", st.mixed_seconds);
         if (st.prepared_node) {
-            printf("  \"prepared\": {\"node\": %" PRIu32 ", \"until_ms\": %" PRIu64
+            printf("  \"prepared\": {\"node\": %" PRIu32 ", \"ready\": %s, \"until_ms\": %" PRIu64
                    ", \"triple\": {\"disk\": %" PRIu32 ", \"meta\": %" PRIu32 ", \"peer\": %" PRIu32 "}},\n",
-                   st.prepared_node, st.prepared_until_ms, st.prepared_triple[0], st.prepared_triple[1],
-                   st.prepared_triple[2]);
+                   st.prepared_node, st.prepared_ready ? "true" : "false", st.prepared_until_ms,
+                   st.prepared_triple[0], st.prepared_triple[1], st.prepared_triple[2]);
         } else {
             printf("  \"prepared\": null,\n");
         }
@@ -3877,9 +4025,10 @@ static int prt_upgrade_status(struct cl_ctx *ctx, const uint8_t *reply, size_t l
     printf("cluster version: %" PRIu32 " (max level %" PRIu32 ")\n", st.cluster_version, st.self_level);
     printf("mixed builds:    %s (%" PRIu64 " s)\n", st.mixed ? "yes" : "no", st.mixed_seconds);
     if (st.prepared_node) {
-        printf("prepared:        node %" PRIu32 " until %" PRIu64 " ms (compat %" PRIu32 " %" PRIu32 " %" PRIu32 ")\n",
-               st.prepared_node, st.prepared_until_ms, st.prepared_triple[0], st.prepared_triple[1],
-               st.prepared_triple[2]);
+        printf("prepared:        node %" PRIu32 " (%s) until %" PRIu64 " ms (compat %" PRIu32 " %" PRIu32 " %" PRIu32
+               ")\n",
+               st.prepared_node, st.prepared_ready ? "READY" : "draining", st.prepared_until_ms,
+               st.prepared_triple[0], st.prepared_triple[1], st.prepared_triple[2]);
     } else {
         printf("prepared:        -\n");
     }
@@ -3964,6 +4113,8 @@ static const struct cl_verb cl_verbs[] = {
      enc_node_replace, prt_text_reply, help_node_replace},
     {{"node", "destroyed", NULL}, 2, 2, 2, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_NODE_DESTROYED, 30000, NULL,
      enc_node_single, prt_text_reply, help_node_destroyed},
+    {{"node", "prepare", NULL}, 2, 2, 2, CL_VF_PRINT_ERR_BODY | CL_VF_SECRET_IN_ENCODE, CLUSTER_OP_NODE_PREPARE, 30000,
+     parse_flag_node_prepare, enc_node_prepare, prt_text_reply, help_node_prepare},
     {{"disk", "out", NULL}, 2, 3, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_DISK_OUT, 30000, NULL, enc_disk_op,
      prt_text_reply, help_disk_out},
     {{"disk", "replace", NULL}, 2, 3, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_DISK_REPLACE, 30000, NULL, enc_disk_op,

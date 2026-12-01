@@ -313,7 +313,8 @@ void pout_plan(const struct place_in *in, struct place_out *out)
             const struct meta_member *m = &sm->members[i];
             if (m->state != META_DOWN || m->down_since_ms == 0 || m->id == in->self_id)
                 continue;
-            if (mut != PLACE_MUT_HOLD_IGNORED && m->hold_until_ms > in->now_ms)
+            if (mut != PLACE_MUT_HOLD_IGNORED &&
+                (m->hold_until_ms > in->now_ms || (sm->prepared_node == m->id && sm->prepared_until_ms > in->now_ms)))
                 continue;
 
             uint32_t base_s = (m->down_reason == META_DOWN_FAILSTOP && mut != PLACE_MUT_FAILSTOP_SLOW)

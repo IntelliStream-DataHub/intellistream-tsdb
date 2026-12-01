@@ -53,6 +53,9 @@ FORBIDDEN_STRINGS=(
     importmerge
     helloignorever
     finishnocheck
+    preparenomargin
+    preparetwo
+    preparestayleader
 )
 
 FORBIDDEN_SYMS='^_?(crashpt_slow|crashpt_state|crash_point_names)$'

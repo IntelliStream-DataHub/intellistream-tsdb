@@ -1685,7 +1685,8 @@ void place_plan(const struct place_in *in, struct place_out *out)
             int32_t mi = member_idx(sm, pm->id);
             if (mi < 0 || pend_gone[mi] || sm->members[mi].state != META_UP)
                 continue;
-            if (sm->members[mi].hold_until_ms && in->now_ms < sm->members[mi].hold_until_ms)
+            if ((sm->members[mi].hold_until_ms && in->now_ms < sm->members[mi].hold_until_ms) ||
+                (sm->prepared_node == sm->members[mi].id && sm->prepared_until_ms > in->now_ms))
                 continue;
             for (uint32_t j = 0; j < pm->nfaults && j < PLACE_FAULTS_MAX; j++) {
                 if (pm->faults[j].fault_s < in->set.failstop_out_s)

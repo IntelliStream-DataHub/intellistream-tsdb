@@ -110,6 +110,9 @@ enum cluster_admin_op {
      * version via META_OP_CLUSTER_VERSION once every non-OUT/non-DESTROYED member reports max_level >= target. */
     CLUSTER_OP_UPGRADE_STATUS = 28,
     CLUSTER_OP_UPGRADE_FINISH = 29,
+    /* P1 (E38, §14.1 step 3; server/cprepare.c): prepare one server at a time for rolling upgrade (or --cancel).
+     * Body (28 bytes, cprepare_req_encode): u32 node_id, u32 for_s, u32 flags, u32 triple[3], u32 target_level. */
+    CLUSTER_OP_NODE_PREPARE = 30,
 };
 enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2 }; /* CLUSTER_OP_VOLUME_MOVE's flags */
 enum { CLUSTER_HOLD_RELEASE = 1 };                      /* CLUSTER_OP_NODE_HOLD's flags */

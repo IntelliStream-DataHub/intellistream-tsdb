@@ -483,6 +483,8 @@ static void balance(uint64_t now)
         uint32_t pref = v->rep[0].node;
         if (v->leader == pref || v->rep[0].replaces)
             continue;
+        if (sm->prepared_node != 0 && pref == sm->prepared_node)
+            continue;
         int learner = 0;
         for (uint32_t j = 0; j < v->nrep; j++)
             learner |= v->rep[j].learner || v->rep[j].replaces;

@@ -102,6 +102,7 @@
 
 #include "crashpt.h"
 #include "credund.h"
+#include "cprepare.h"
 #include "creport.h"
 #include "disks.h"
 #include "meta.h"
@@ -4350,6 +4351,7 @@ static void ret_cands_after_apply(const struct meta_state *sm, const struct ret_
 static void state_replaced(void)
 {
     ret_cands_rebuild(&C.sm);
+    cprepare_state_replaced(&C.sm);
     ring_reset();
     for (size_t i = 0; i < C.nconns; i++)
         if (C.conns[i]->watch_served && !C.conns[i]->dead)
@@ -4431,6 +4433,7 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
     free(pre_v);
     if (!own)
         return;
+    cprepare_observe(m);
     if (C.vol_trace && type == RAFT_ENTRY_NORMAL)
         cmove_trace(m, index, C.voltracefile);
     ring_push(index, term, type, data, len);
@@ -5130,6 +5133,7 @@ static int core_boot(char *err, size_t errn)
     if (adopted < 0)
         return -1;
     ret_cands_rebuild(&C.sm);
+    cprepare_observe(&C.sm);
     raft_log_opts lo = {.segment_bytes = C.seg_bytes};
     if (raft_log_open(C.logdir, &lo, C.sm.applied, C.sm.applied_term, &C.log, err, errn) != ISO_OK)
         return -1;
@@ -7650,6 +7654,7 @@ static void on_admin(struct conn *c, struct rd *r)
         break;
     }
     case CLUSTER_OP_UPGRADE_FINISH: r4_admin(c, reqid, r, cupgrade_finish_admin); break;
+    case CLUSTER_OP_NODE_PREPARE: r4_admin(c, reqid, r, cprepare_admin); break;
     case CLUSTER_OP_STATUS: {
         struct buf b = {0};
         put_status(&b);
@@ -8927,7 +8932,10 @@ static void vol_watch_duty(void)
                 r->rep[j].unanswered = v->rep[j].unanswered;
                 r->rep[j].state = mm ? mm->state : META_OUT;
                 r->rep[j].replaces = v->rep[j].replaces;
-                r->rep[j].hold_until_ms = mm ? mm->hold_until_ms : 0;
+                uint64_t hold = mm ? mm->hold_until_ms : 0;
+                if (C.sm.prepared_node == v->rep[j].node && C.sm.prepared_until_ms > hold)
+                    hold = C.sm.prepared_until_ms;
+                r->rep[j].hold_until_ms = hold;
                 snprintf(r->rep[j].peer, sizeof r->rep[j].peer, "%s", mm ? mm->peer : "");
             }
             r->nisr = v->nisr;
@@ -9315,7 +9323,10 @@ static void propose_disks(uint64_t now)
         uint8_t pend_out_mark[META_DISKS_MAX][16];
         uint32_t npend_out_mark = 0;
 
-        int held = (!mut_nohold && mb->hold_until_ms > 0 && wall_ms < mb->hold_until_ms);
+        uint64_t hold_until = mb->hold_until_ms;
+        if (C.sm.prepared_node == mb->id && C.sm.prepared_until_ms > hold_until)
+            hold_until = C.sm.prepared_until_ms;
+        int held = (!mut_nohold && hold_until > wall_ms);
         for (uint32_t k = 0; k < mb->ndisks && k < META_DISKS_MAX; k++) {
             const struct meta_disk *d = &mb->disks[k];
             if (d->state == META_STORE_DESTROYED || d->state == META_STORE_OUT) {
@@ -9379,7 +9390,7 @@ static void propose_disks(uint64_t now)
                                 char hex[33];
                                 cl_sid_hex(d->store_id, hex);
                                 say("node %" PRIu32 " store %s: automatic OUT held by member hold (%" PRIu64 " s left)",
-                                    mb->id, hex, (uint64_t)((mb->hold_until_ms - wall_ms) / 1000ull));
+                                    mb->id, hex, (uint64_t)((hold_until - wall_ms) / 1000ull));
                                 dt->hold_logged_ns = now;
                             }
                         } else if (!pg.holding) {
@@ -11069,6 +11080,7 @@ static void leader_duties(uint64_t now)
     cmove_duty(now);
     credund_duty(now); /* R10 (r10-driver): redundancy conversion state machine */
     cheal_duty(now); /* R12 (D8): automatic transfer/reset for DAMAGED replicas */
+    cprepare_duty(now); /* P1 (E38): rolling-upgrade node prepare drain & completion */
     if (leader_settled(now))
         dev_fast_rebuild_duty(now);
     if (C.volcmd_file && cl_leading())
@@ -11092,6 +11104,7 @@ static void watch_duty(uint64_t now)
 {
     if (!C.have_node)
         return;
+    cprepare_observe(&C.sm);
     refresh_builds_mixed(now);
     if (C.r) {
         raft_config cfg = *raft_get_config(C.r);
@@ -11709,6 +11722,7 @@ void cluster_stop(void)
     (void)w;
     pthread_join(C.th, NULL);
     cheal_stop();
+    cprepare_reset();
     g_vh_valid = 0;
     if (C.fill_th_on) {
         pthread_mutex_lock(&g_fill_mu);
@@ -11834,6 +11848,51 @@ int cl_promo_running(uint32_t vol) { return promo_find(vol) != NULL; }
 int cl_lose_ready(void) { return C.lose_ready && access(C.losereadyfile, F_OK) == 0; }
 
 const char *cl_leader_peer(void) { return leader_peer(); }
+
+uint32_t cl_leader_id(void) { return C.r ? (uint32_t)raft_get_leader(C.r) : C.hint_leader; }
+
+int cl_member_opening(uint32_t id)
+{
+    if (C.have_node && id == C.id)
+        return atomic_load_explicit(&g_hb_opening, memory_order_relaxed) != 0;
+    const struct heard *h = heard_get(id);
+    return h && h->opening != 0;
+}
+
+int cl_raft_transfer_best(uint64_t now, uint32_t *to_out)
+{
+    if (!C.r || raft_get_role(C.r) != RAFT_LEADER)
+        return -1;
+    const raft_config *cfg = raft_get_config(C.r);
+    raft_id best = 0;
+    raft_index best_match = 0;
+    for (unsigned i = 0; cfg && i < cfg->n; i++) {
+        raft_progress pr;
+        if (cfg->m[i].learner || cfg->m[i].id == C.id || !raft_get_progress(C.r, cfg->m[i].id, &pr))
+            continue;
+        uint32_t vid = (uint32_t)cfg->m[i].id;
+        const struct meta_member *mb = meta_member(&C.sm, vid);
+        const struct heard *vh = heard_get(vid);
+        if (!mb || mb->state != META_UP || !(mb->flags & META_MF_VOTER_OK) || (vh && vh->core_dropped) ||
+            !heard_fresh(vid, now))
+            continue;
+        if (!best || pr.match > best_match || (pr.match == best_match && cfg->m[i].id < best)) {
+            best = cfg->m[i].id;
+            best_match = pr.match;
+        }
+    }
+    if (!best)
+        return -1;
+    iso_err rc = raft_transfer(C.r, best);
+    if (rc == ISO_ERR_BUSY)
+        return 1;
+    if (rc != ISO_OK)
+        return -1;
+    pump();
+    if (to_out)
+        *to_out = (uint32_t)best;
+    return 0;
+}
 
 const struct meta_state *cl_meta(void) { return &C.sm; }
 
