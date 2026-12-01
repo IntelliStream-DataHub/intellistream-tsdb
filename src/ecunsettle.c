@@ -1080,14 +1080,9 @@ static int read_diverged_keys(int dirfd, int64_t **keys_out, size_t *nkeys_out)
 /* Returns 1 if dirfd contains any .ec part whose partition key is in keys[0..nkeys), 0 if none, <0 on error. */
 static int dir_has_ec_for_keys(int dirfd, const int64_t *keys, size_t nkeys)
 {
-    int dfd = dup(dirfd);
-    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
-    if (!d) {
-        if (dfd >= 0)
-            close(dfd);
+    DIR *d = dir_open_own(dirfd);
+    if (!d)
         return TSDB_ERR_IO;
-    }
-    rewinddir(d);
     int found = 0;
     struct dirent *de;
     for (errno = 0; (de = readdir(d)) != NULL; errno = 0) {

@@ -445,19 +445,6 @@ static struct dirent *next_entry(DIR *d, int *err)
     return e;
 }
 
-/* A DIR of its own on the directory dirfd names: openat(dirfd, ".") is a new open file description, with an offset of
- * its own. Never fdopendir(dup(dirfd)) here: a dup shares the offset of dirfd, so two scans of one cached directory fd
- * at once (the orphan sweep and a heal or scrub listing of the same store volume, each in its own thread) would rewind
- * and advance one offset between them, and each would silently miss or repeat entries. */
-static DIR *dir_open_own(int dirfd)
-{
-    int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
-    if (!d && fd >= 0)
-        close(fd);
-    return d;
-}
-
 /* Does the volume directory hold chunks (names o...)? Removes tmp_* files. 0, or TSDB_ERR_IO when the scan failed: a
  * failing readdir must not make a volume whose EPOCH is missing look new (its fence would restart at 0). */
 static int dir_scan_volume(int dirfd, bool *has_out, bool *tmp_removed)

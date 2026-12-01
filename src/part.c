@@ -1832,10 +1832,9 @@ int intents_test_mutant;
 /* At open: finish committed inserts that a crash interrupted, roll back the others. */
 int intents_recover(eng *db)
 {
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d);
     struct dirent *e;
     bool any = false;
     int rc = 0;
@@ -1848,7 +1847,8 @@ int intents_recover(eng *db)
      * An insert's intent goes first for the same reason (its renames, lost, are redone; then the drop retires them). */
     const int drop_pass = drop_test_mutant == DROP_MUT_DROP_FIRST ? 0 : 1;
     for (int pass = 0; pass < 2 && rc == 0; pass++) {
-        rewinddir(d);
+        if (pass > 0)
+            rewinddir(d);
         /* readdir returning NULL with errno set is a read error, never the end: an intent skipped would leave a
          * half-committed insert (ha.md 15.5, "damage is never silent") */
         for (errno = 0; rc == 0 && (e = readdir(d)); errno = 0) {

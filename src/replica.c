@@ -277,10 +277,9 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     wal_seg *segs = NULL;
     size_t nseg = 0, cap = 0;
     int rc = 0;
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d);
     struct dirent *e;
     for (errno = 0; (e = readdir(d)); errno = 0) {
         uint64_t seq;
@@ -1760,10 +1759,9 @@ static void open_keep_done(eng *db, struct replica *rp, const wal_rec *wr, const
  * the leader sends them again) removed. */
 static int open_scan(eng *db, struct replica *rp)
 {
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d);
     struct dirent *e;
     int rc = 0;
     struct lkfile *kf = NULL; /* the keep_ files found */
@@ -2824,10 +2822,9 @@ static int seg_scan(eng *db, struct segrd *r)
 static int seg_below(eng *db, uint64_t below, uint64_t *prev)
 {
     *prev = 0;
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d);
     struct dirent *e;
     for (errno = 0; (e = readdir(d)); errno = 0) {
         uint64_t sq;
@@ -3464,10 +3461,9 @@ void leader_links_drop(eng *db, uint64_t fno_end)
  * a promotion or a writer's open kept; without one, no marker of theirs is in the log any more). */
 void leader_links_sweep(eng *db, bool stages)
 {
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return; /* the links stay: a leak, never a missing file; keep_ ones not served (NOTFOUND: a snapshot) */
-    rewinddir(d);
     struct dirent *e;
     while ((e = readdir(d))) {
         uint64_t key, fno;

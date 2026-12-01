@@ -121,10 +121,9 @@ void feed_index_free(eng *db)
 /* Every fwal_ name of the directory into the index (the cleaner's start: the segments found at open). */
 static int index_scan(eng *db)
 {
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d);
     struct dirent *e;
     for (errno = 0; (e = readdir(d)); errno = 0) {
         uint64_t seq;

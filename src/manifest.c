@@ -597,14 +597,9 @@ static int follow_scan_wal(eng *db, uint64_t lo, uint64_t hi, uint64_t **out, si
 {
     *out = NULL;
     *nout = 0;
-    int dfd = fcntl(db->dirfd, F_DUPFD_CLOEXEC, 0);
-    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
-    if (!d) {
-        if (dfd >= 0)
-            close(dfd);
+    DIR *d = dir_open_own(db->dirfd);
+    if (!d)
         return TSDB_ERR_IO;
-    }
-    rewinddir(d); /* the dup shares its offset with dirfd, which an earlier scan moved */
     uint64_t *seqs = NULL;
     size_t n = 0, cap = 0;
     int rc = 0;

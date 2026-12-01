@@ -480,10 +480,9 @@ static int cmp_seginfo(const void *a, const void *b)
 static int list_segs(eng *db, seginfo **out, size_t *n)
 {
     *out = NULL, *n = 0;
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d);
     seginfo *v = NULL;
     size_t nv = 0, cap = 0;
     int rc = 0;
@@ -692,11 +691,9 @@ static int link_parts(mk_ctx *c, char (*names)[96], const uint64_t *pp, size_t n
         c->out->nparts++;
     }
     if (snap_mutant == SNAP_MUT_CARRYSETTLED) { /* planted: the leader's settled_ sources travel too */
-        DIR *d = fdopendir(dup(c->db->dirfd));
+        DIR *d = dir_open_own(c->db->dirfd);
         struct dirent *e;
         int rc = d ? 0 : TSDB_ERR_IO;
-        if (d)
-            rewinddir(d);
         while (rc == 0 && d && (e = readdir(d)))
             if (!strncmp(e->d_name, "settled_", 8))
                 rc = link_one(c, e->d_name, e->d_name, SNAP_PART);
@@ -979,12 +976,11 @@ static int rm_dir_depth(int pfd, const char *name, int depth)
             break;
         }
         found = 0;
-        DIR *d = fdopendir(dup(dfd));
+        DIR *d = dir_open_own(dfd);
         if (!d) {
             rc = TSDB_ERR_IO;
             break;
         }
-        rewinddir(d);
         char(*v)[256] = NULL;
         size_t cap = 0;
         struct dirent *e;
@@ -1049,10 +1045,9 @@ int snap_release(const char *path)
 
 int snap_sweep(eng *db)
 {
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d);
     char(*v)[256] = NULL;
     size_t n = 0;
     int rc = 0;
@@ -1319,11 +1314,10 @@ static int inst_verify_files(int sdfd, uint32_t number, const struct snap_man *m
     }
     free(sts);
     /* nothing else: a file the manifest does not name would be taken for the volume's own by the open */
-    DIR *d = rc == 0 ? fdopendir(dup(sdfd)) : NULL;
+    DIR *d = rc == 0 ? dir_open_own(sdfd) : NULL;
     if (rc == 0 && !d)
         rc = TSDB_ERR_IO;
     if (d) {
-        rewinddir(d);
         struct dirent *e;
         for (errno = 0; rc == 0 && (e = readdir(d)); errno = 0) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, SNAP_MAN))
