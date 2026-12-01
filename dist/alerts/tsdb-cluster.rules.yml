@@ -342,42 +342,76 @@ groups:
             or scrub_mb_s is too low.
           runbook: "docs/cluster-operations.md#alert-scrub-overdue"
 
+      - alert: TsdbVolumeYoungMarginDegraded
+        expr: >-
+          tsdb_cluster_volume_young_margin > 0
+          and
+          tsdb_cluster_volume_young_margin < (tsdb_cluster_volume_replicas - 1)
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb volume {{ $labels.volume }} young-tier fault margin degraded ({{ $value }})"
+          description: >-
+            Volume {{ $labels.volume }} on {{ $labels.instance }} has young-tier fault margin
+            {{ $value }}, below its target replica redundancy (tsdb_cluster_volume_replicas - 1)
+            while still > 0. Check for down or out-of-ISR replicas.
+          runbook: "docs/cluster-operations.md#alert-margin-below-m"
+
+      - alert: TsdbVolumeSettledMarginDegraded
+        expr: >-
+          tsdb_cluster_volume_settled_margin > 0
+          and
+          tsdb_cluster_volume_settled_margin < tsdb_cluster_volume_ec_m
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb EC volume {{ $labels.volume }} settled-tier fault margin degraded ({{ $value }})"
+          description: >-
+            Erasure-coded volume {{ $labels.volume }} on {{ $labels.instance }} has settled-tier
+            fault margin {{ $value }}, below its target parity count m while still > 0. Check for
+            down or rebuilding stripe members.
+          runbook: "docs/cluster-operations.md#alert-margin-below-m"
+
+      - alert: TsdbClockOffset
+        expr: abs(tsdb_cluster_peer_clock_offset_seconds) > 1
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb peer {{ $labels.peer }} clock offset from {{ $labels.instance }} exceeds half lease bound"
+          description: >-
+            Server {{ $labels.instance }} measured peer {{ $labels.peer }} wall-clock offset
+            {{ $value }}s (> 1s, half of default 2000ms lease_ms). Check chrony/NTP synchronization
+            and maxslewrate configuration before read leases skew.
+          runbook: "docs/cluster-operations.md#alert-clock-offset"
+
+      - alert: TsdbClockUnsynchronized
+        expr: tsdb_clock_unsynchronized == 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb server {{ $labels.instance }} kernel clock is unsynchronized"
+          description: >-
+            Kernel adjtimex() on {{ $labels.instance }} reports STA_UNSYNC or TIME_ERROR for 10
+            minutes. Check chrony/ntpd status before clock drift affects read leases.
+          runbook: "docs/cluster-operations.md#alert-clock-unsynchronized"
+
 # ----------------------------------------------------------------------------
 # Pending v0.11.0 alert rules (metrics exported by parallel tracks; caught by
 # `tools/check-alerts.sh --release` until uncommented/implemented):
 #
-# 1. Track p4-clock (docs/design-cluster-data.md §14.4, design-cluster.md U5):
-#    - alert: TsdbClockOffset
-#      severity: page (or ticket)
-#      condition: server clock offset exceeds half the lease bound (e.g. > 2.5s / lease_ms/2)
-#      runbook: "docs/cluster-operations.md#alert-clock-offset"
-#    - alert: TsdbClockUnsynchronized
-#      severity: page
-#      condition: NTP/chrony clock unsynchronized on server
-#      runbook: "docs/cluster-operations.md#alert-clock-unsynchronized"
-#
-# 2. Track p1-cli (docs/design-cluster-data.md E38, §14.4):
+# 1. Track p1-cli (docs/design-cluster-data.md E38, §14.4):
 #    - alert: TsdbVersionsMixed
 #      severity: ticket
-#      condition: cluster members running mixed build versions for > 24h (`for: 24h`)
+#      condition: cluster members running mixed build versions for > 24h (`for: 24h`, `tsdb_cluster_builds_mixed_seconds`)
 #      runbook: "docs/cluster-operations.md#alert-versions-mixed"
 #
-# 3. Track p3-orch (docs/design-cluster-data.md E42, §14.4):
+# 2. Track p3-orch (docs/design-cluster-data.md E42, §14.4):
 #    - alert: TsdbBackupOverdue
 #      severity: ticket
-#      condition: time since last complete cluster backup exceeds schedule (default > 26h)
+#      condition: time since last complete cluster backup exceeds schedule (default > 26h, `tsdb_cluster_backup_*`)
 #      runbook: "docs/cluster-operations.md#alert-backup-overdue"
-#
-# 4. Track p4-cmet / p4-clock (docs/design-cluster-data.md §14.4):
-#    Waiting on target-margin / geometry gauges (`tsdb_cluster_volume_replicas`,
-#    `tsdb_cluster_volume_ec_m`): `tsdb_cluster_volume_min_isr` is the write floor (1 by
-#    default for replicas=N, configurable up to nrep), not the healthy target margin.
-#    - alert: TsdbVolumeYoungMarginDegraded
-#      severity: ticket
-#      condition: 0 < tsdb_cluster_volume_young_margin < (target_replicas - 1) for 5m
-#      runbook: "docs/cluster-operations.md#alert-margin-below-m"
-#    - alert: TsdbVolumeSettledMarginDegraded
-#      severity: ticket
-#      condition: 0 < tsdb_cluster_volume_settled_margin < tsdb_cluster_volume_ec_m for 5m
-#      runbook: "docs/cluster-operations.md#alert-margin-below-m"
 # ----------------------------------------------------------------------------

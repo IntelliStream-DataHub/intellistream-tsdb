@@ -637,7 +637,7 @@ PY
         exit 1
     fi
     case "$rel_err" in
-        *"--release missing required"*TsdbClockOffset*TsdbVersionsMixed*TsdbBackupOverdue*) ;;
+        *"--release missing required"*TsdbVersionsMixed*TsdbBackupOverdue*) ;;
         *)
             echo "check-alerts: selftest FAIL: --release error did not name missing pending rules: $rel_err" >&2
             exit 1

@@ -2744,11 +2744,16 @@ test: check-ci-groups
 check-ci-groups:
 	tests/check_ci_groups.sh
 
-# Cluster Prometheus alert rules validation, PromQL unit tests (promtool/Podman when available), and self-tests.
+# Cluster Prometheus alert rules validation, PromQL unit tests (promtool/Podman when available), e2e faults, and self-tests.
+alert-e2e: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
+	B=$(B) tests/alerts/e2e.sh $(ALERT_E2E_ARGS)
+
 alert-test:
 	tools/check-alerts.sh
+	$(MAKE) alert-e2e B=$(B)
 
-alert-selftest:
+alert-selftest: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
 	tools/check-alerts.sh --selftest
+	B=$(B) tests/alerts/e2e.sh --selftest
 
-.PHONY: test-quickstart check-site test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long alert-test alert-selftest
+.PHONY: test-quickstart check-site test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long alert-e2e alert-test alert-selftest
