@@ -35,7 +35,7 @@ usage: soak.sh [--hours H] [--seconds S] [--nodes N] [--rate R]
                [--dir DIR] [--budget-gb GB] [--fault-s S] [--sample-s S] [--log-s S]
                [--prepare-s S] [--backup-s S] [--restore-s S] [--redund-s S]
                [--rules FILE] [--alert-scale FILE|none] [--alert-poll-s S] [--alert-grace-s S]
-               [--eval auto|podman|local] [--no-alerts]
+               [--eval auto|native|podman|local] [--no-alerts]
                [--mutant NAME] [--bin PATH] [--dry-run]
 EOF
     exit 2
@@ -123,11 +123,19 @@ if [ -n "$LOG_S" ] && [ "$LOG_S" -lt 1 ]; then
 fi
 
 case "$EVAL_MODE" in
-    auto|podman|local) ;;
-    *) echo "soak.sh: --eval must be auto, podman, or local (got '$EVAL_MODE')" >&2; exit 2 ;;
+    auto|native|podman|local) ;;
+    *) echo "soak.sh: --eval must be auto, native, podman, or local (got '$EVAL_MODE')" >&2; exit 2 ;;
 esac
 if [ "${REQUIRE_PODMAN:-0}" = "1" ]; then
+    if [ "$EVAL_MODE" = "native" ] || [ "$EVAL_MODE" = "local" ]; then
+        echo "soak.sh: --eval $EVAL_MODE conflicts with REQUIRE_PODMAN=1" >&2
+        exit 2
+    fi
     EVAL_MODE="podman"
+fi
+if [ "${REQUIRE_PROMETHEUS:-0}" = "1" ] && [ "$EVAL_MODE" = "local" ]; then
+    echo "soak.sh: --eval local conflicts with REQUIRE_PROMETHEUS=1" >&2
+    exit 2
 fi
 
 if [ -z "$RULES_FILE" ]; then

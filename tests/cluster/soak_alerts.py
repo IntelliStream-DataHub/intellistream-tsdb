@@ -238,6 +238,17 @@ def scale_rules_permissive(rules_in, scale_path, rules_out):
     eval_local.dump_yaml(doc, rules_out)
 
 
+def find_native_prometheus():
+    cand = os.environ.get("PROMETHEUS_BIN", "").strip()
+    if cand:
+        if os.sep in cand or (os.altsep and os.altsep in cand):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+            return None
+        return shutil.which(cand)
+    return shutil.which("prometheus")
+
+
 def find_podman_image(image_file):
     if not shutil.which("podman"):
         return None
@@ -405,7 +416,7 @@ def main():
     ap.add_argument("--dir", required=True, help="Soak working directory")
     ap.add_argument("--rules", default=os.path.join(REPO_ROOT, "dist", "alerts", "tsdb-cluster.rules.yml"))
     ap.add_argument("--scale-file", default="", help="Optional scale.txt for short-form soak tests")
-    ap.add_argument("--eval", dest="eval_mode", default="auto", choices=["auto", "podman", "local"])
+    ap.add_argument("--eval", dest="eval_mode", default="auto", choices=["auto", "native", "podman", "local"])
     ap.add_argument("--poll-s", type=float, default=60.0)
     ap.add_argument("--scrape-s", type=float, default=1.0)
     ap.add_argument("--grace-s", type=float, default=10.0)
@@ -427,11 +438,25 @@ def main():
 
     eval_mode = args.eval_mode
     if os.environ.get("REQUIRE_PODMAN", "0") == "1":
+        if eval_mode in ("native", "local"):
+            print(f"soak_alerts: FAIL: --eval {eval_mode} conflicts with REQUIRE_PODMAN=1", file=sys.stderr)
+            sys.exit(2)
         eval_mode = "podman"
+    if os.environ.get("REQUIRE_PROMETHEUS", "0") == "1" and eval_mode == "local":
+        print("soak_alerts: FAIL: --eval local conflicts with REQUIRE_PROMETHEUS=1", file=sys.stderr)
+        sys.exit(2)
 
+    native_prom = None
     podman_image = None
     active_eval = "local"
-    if eval_mode == "podman":
+    if eval_mode == "native":
+        native_prom = find_native_prometheus()
+        if not native_prom:
+            print("soak_alerts: FAIL: native prometheus binary not found (set PROMETHEUS_BIN or install prometheus on PATH)",
+                  file=sys.stderr)
+            sys.exit(1)
+        active_eval = "native"
+    elif eval_mode == "podman":
         podman_image = find_podman_image(args.image_file)
         if not podman_image:
             print("soak_alerts: FAIL: Podman or Prometheus image unavailable (REQUIRE_PODMAN=1 / --eval podman)",
@@ -439,9 +464,17 @@ def main():
             sys.exit(1)
         active_eval = "podman"
     elif eval_mode == "auto":
-        podman_image = find_podman_image(args.image_file)
-        if podman_image:
-            active_eval = "podman"
+        native_prom = find_native_prometheus()
+        if native_prom:
+            active_eval = "native"
+        else:
+            podman_image = find_podman_image(args.image_file)
+            if podman_image:
+                active_eval = "podman"
+            elif os.environ.get("REQUIRE_PROMETHEUS", "0") == "1":
+                print("soak_alerts: FAIL: neither native prometheus binary nor Podman image available (REQUIRE_PROMETHEUS=1)",
+                      file=sys.stderr)
+                sys.exit(1)
 
     active_rules = os.path.join(prom_dir, "rules.yml")
     if args.scale_file and args.scale_file != "none":
@@ -462,7 +495,91 @@ def main():
     signal.signal(signal.SIGINT, handle_sig)
 
     try:
-        if active_eval == "podman":
+        if active_eval == "native":
+            prom_cfg = os.path.join(prom_dir, "prometheus.yml")
+            prom_log_path = os.path.join(prom_dir, "prom.log")
+            scrape_iv = f"{max(1, int(round(args.scrape_s)))}s"
+            with open(prom_cfg, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"global:\n"
+                    f"  scrape_interval: {scrape_iv}\n"
+                    f"  evaluation_interval: {scrape_iv}\n"
+                    f"rule_files:\n"
+                    f"  - {json.dumps(active_rules)}\n"
+                    f"scrape_configs:\n"
+                    f"  - job_name: tsdb\n"
+                    f"    file_sd_configs:\n"
+                    f"      - files:\n"
+                    f"          - {json.dumps(targets_path)}\n"
+                    f"        refresh_interval: 1s\n"
+                )
+
+            def stop_eval_proc():
+                nonlocal eval_proc
+                if eval_proc is not None and eval_proc.poll() is None:
+                    eval_proc.terminate()
+                    try:
+                        eval_proc.wait(timeout=5)
+                    except Exception:
+                        eval_proc.kill()
+                        eval_proc.wait(timeout=5)
+                eval_proc = None
+
+            # First try ephemeral 127.0.0.1:0 and parse the bound port from prom.log (per AGENTS.md Ports).
+            with open(prom_log_path, "w", encoding="utf-8") as log_fh:
+                eval_proc = subprocess.Popen(
+                    [
+                        native_prom,
+                        f"--config.file={prom_cfg}",
+                        f"--storage.tsdb.path={os.path.join(prom_dir, 'data')}",
+                        "--web.listen-address=127.0.0.1:0",
+                    ],
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                )
+            for _ in range(100):
+                if stop_requested or eval_proc.poll() is not None:
+                    break
+                try:
+                    with open(prom_log_path, "r", encoding="utf-8", errors="replace") as lf:
+                        txt = lf.read()
+                except OSError:
+                    txt = ""
+                m = re.search(r'address="?127\.0\.0\.1:([0-9]+)"?', txt)
+                if m:
+                    cand_p = int(m.group(1))
+                    if cand_p > 0:
+                        prom_port = cand_p
+                    break
+                time.sleep(0.2)
+            if not prom_port:
+                stop_eval_proc()
+
+            if not prom_port and not stop_requested:
+                for _ in range(5):
+                    if stop_requested:
+                        break
+                    cand = pick_free_port()
+                    with open(prom_log_path, "w", encoding="utf-8") as log_fh:
+                        eval_proc = subprocess.Popen(
+                            [
+                                native_prom,
+                                f"--config.file={prom_cfg}",
+                                f"--storage.tsdb.path={os.path.join(prom_dir, 'data')}",
+                                f"--web.listen-address=127.0.0.1:{cand}",
+                            ],
+                            stdout=log_fh,
+                            stderr=subprocess.STDOUT,
+                        )
+                    time.sleep(0.4)
+                    if eval_proc.poll() is None:
+                        prom_port = cand
+                        break
+                    stop_eval_proc()
+            if not prom_port:
+                print(f"soak_alerts: FAIL: could not start native Prometheus (see {prom_log_path})", file=sys.stderr)
+                sys.exit(1)
+        elif active_eval == "podman":
             prom_cfg = os.path.join(prom_dir, "prometheus.yml")
             scrape_iv = f"{max(1, int(round(args.scrape_s)))}s"
             with open(prom_cfg, "w", encoding="utf-8") as fh:
@@ -763,8 +880,12 @@ def main():
     finally:
         if container_name:
             subprocess.run(["podman", "rm", "-f", container_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if eval_proc is not None:
+        if eval_proc is not None and eval_proc.poll() is None:
             safe_terminate_pid(eval_proc.pid)
+            try:
+                eval_proc.wait(timeout=5)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

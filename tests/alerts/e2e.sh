@@ -4,7 +4,7 @@
 #
 # Usage:
 #   tests/alerts/e2e.sh [--quick] [--baseline-s N] [--only a,b] [--io epoll|uring]
-#                       [--eval auto|podman|local] [--rules FILE] [--selftest] [SCRATCH_DIR]
+#                       [--eval auto|native|podman|local] [--rules FILE] [--selftest] [SCRATCH_DIR]
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd)
@@ -29,7 +29,8 @@ Usage: tests/alerts/e2e.sh [options] [SCRATCH_DIR]
   --baseline-s N         Clean baseline wait duration in seconds (default 60, or 10 with --quick)
   --only a,b,...         Comma-separated fault names (default: all)
   --io epoll|uring       tsdbd IO backend (default: epoll)
-  --eval auto|podman|local  Alert evaluator backend (default: auto; REQUIRE_PODMAN=1 forces podman)
+  --eval auto|native|podman|local  Alert evaluator backend (default: auto [native -> podman -> local];
+                                   REQUIRE_PROMETHEUS=1 requires native or podman; REQUIRE_PODMAN=1 forces podman)
   --rules FILE           Alert rules YAML to scale & evaluate (default: dist/alerts/tsdb-cluster.rules.yml)
   --selftest             Verify broken-expression and renamed-metric mutants fail e2e
 EOF
@@ -65,8 +66,20 @@ if [ -z "$BASELINE_S" ]; then
     fi
 fi
 
+case "$EVAL_MODE" in
+    auto|native|podman|local) ;;
+    *) echo "e2e: unknown --eval mode: $EVAL_MODE" >&2; exit 2 ;;
+esac
 if [ "${REQUIRE_PODMAN:-0}" = "1" ]; then
+    if [ "$EVAL_MODE" = "native" ] || [ "$EVAL_MODE" = "local" ]; then
+        echo "e2e: FAIL: --eval $EVAL_MODE conflicts with REQUIRE_PODMAN=1" >&2
+        exit 2
+    fi
     EVAL_MODE="podman"
+fi
+if [ "${REQUIRE_PROMETHEUS:-0}" = "1" ] && [ "$EVAL_MODE" = "local" ]; then
+    echo "e2e: FAIL: --eval local conflicts with REQUIRE_PROMETHEUS=1" >&2
+    exit 2
 fi
 
 # ---------------------------------------------------------------------------
@@ -90,7 +103,9 @@ if [ "$SELFTEST" = "1" ]; then
         local run_dir="$3"
         local log_file="$4"
         local rc=0
-        B="$B" E2E_IO="$E2E_IO" EVAL_MODE="$EVAL_MODE" bash "$0" \
+        B="$B" E2E_IO="$E2E_IO" EVAL_MODE="$EVAL_MODE" \
+            PROMETHEUS_BIN="${PROMETHEUS_BIN:-}" REQUIRE_PROMETHEUS="${REQUIRE_PROMETHEUS:-0}" \
+            bash "$0" \
             --quick --baseline-s 3 --only quorum_lost --rules "$rules_path" \
             "$run_dir" >"$log_file" 2>&1 || rc=$?
         if [ "$rc" -eq 0 ]; then
@@ -147,6 +162,26 @@ for req_bin in "$E2E_TSDBD" "$E2E_TSDB" "$E2E_LIBOUTAGEFS"; do
     fi
 done
 
+find_native_prometheus() {
+    local cand="${PROMETHEUS_BIN:-}"
+    if [ -n "$cand" ]; then
+        case "$cand" in
+            */*)
+                if [ -f "$cand" ] && [ -x "$cand" ]; then
+                    printf '%s\n' "$cand"
+                    return 0
+                fi
+                return 1
+                ;;
+            *)
+                command -v "$cand" 2>/dev/null && return 0
+                return 1
+                ;;
+        esac
+    fi
+    command -v prometheus 2>/dev/null || return 1
+}
+
 find_podman_image() {
     command -v podman >/dev/null 2>&1 || return 1
     podman info >/dev/null 2>&1 || return 1
@@ -172,9 +207,17 @@ find_podman_image() {
     return 1
 }
 
+NATIVE_PROM=""
 PODMAN_IMAGE=""
 ACTIVE_EVAL=""
 case "$EVAL_MODE" in
+    native)
+        if ! NATIVE_PROM=$(find_native_prometheus); then
+            echo "e2e: FAIL: native prometheus binary not found (set PROMETHEUS_BIN or install prometheus on PATH)" >&2
+            exit 1
+        fi
+        ACTIVE_EVAL="native"
+        ;;
     podman)
         if ! PODMAN_IMAGE=$(find_podman_image); then
             echo "e2e: FAIL: Podman or Prometheus image is unavailable (REQUIRE_PODMAN=1 / --eval podman)" >&2
@@ -186,8 +229,13 @@ case "$EVAL_MODE" in
         ACTIVE_EVAL="local"
         ;;
     auto)
-        if PODMAN_IMAGE=$(find_podman_image); then
+        if NATIVE_PROM=$(find_native_prometheus); then
+            ACTIVE_EVAL="native"
+        elif PODMAN_IMAGE=$(find_podman_image); then
             ACTIVE_EVAL="podman"
+        elif [ "${REQUIRE_PROMETHEUS:-0}" = "1" ]; then
+            echo "e2e: FAIL: neither native prometheus binary nor Podman Prometheus image is available (REQUIRE_PROMETHEUS=1)" >&2
+            exit 1
         else
             ACTIVE_EVAL="local"
         fi
@@ -233,7 +281,10 @@ cleanup() {
     fi
     if [ -n "${E2E_EVAL_PID:-}" ]; then
         safe_kill "$E2E_EVAL_PID" TERM || true
-        wait_pid_exit "$E2E_EVAL_PID" 30 || safe_kill "$E2E_EVAL_PID" KILL || true
+        if ! wait_pid_exit "$E2E_EVAL_PID" 30; then
+            safe_kill "$E2E_EVAL_PID" KILL || true
+            wait_pid_exit "$E2E_EVAL_PID" 30 || true
+        fi
     fi
     local n
     for n in 1 2 3 4 5; do
@@ -345,7 +396,97 @@ python3 "${ROOT_DIR}/tests/alerts/eval_local.py" \
     --scale-rules "$RULES_FILE" "$SCALE_FILE" "$E2E_SCALED_RULES"
 refresh_file_sd
 
-if [ "$ACTIVE_EVAL" = "podman" ]; then
+if [ "$ACTIVE_EVAL" = "native" ]; then
+    mkdir -p "${E2E_PROM_DIR}/data"
+    python3 - "${E2E_PROM_DIR}/prometheus.yml" "$E2E_SCALED_RULES" "$E2E_FILE_SD" <<'PY'
+import json, sys
+cfg, rules, fsd = sys.argv[1:4]
+with open(cfg, "w", encoding="utf-8") as fh:
+    fh.write(
+        "global:\n"
+        "  scrape_interval: 1s\n"
+        "  evaluation_interval: 1s\n\n"
+        "rule_files:\n"
+        f"  - {json.dumps(rules)}\n\n"
+        "scrape_configs:\n"
+        "  - job_name: tsdb\n"
+        "    file_sd_configs:\n"
+        "      - files:\n"
+        f"          - {json.dumps(fsd)}\n"
+        "        refresh_interval: 1s\n"
+    )
+PY
+    : > "${E2E_PROM_DIR}/prom.log"
+    "$NATIVE_PROM" \
+        --config.file="${E2E_PROM_DIR}/prometheus.yml" \
+        --storage.tsdb.path="${E2E_PROM_DIR}/data" \
+        --web.listen-address=127.0.0.1:0 \
+        >> "${E2E_PROM_DIR}/prom.log" 2>&1 &
+    E2E_EVAL_PID=$!
+
+    i=0
+    while [ "$i" -lt 100 ]; do
+        cand_port=$(sed -n 's/.*address="\{0,1\}127\.0\.0\.1:\([0-9][0-9]*\)"\{0,1\}.*/\1/p' "${E2E_PROM_DIR}/prom.log" 2>/dev/null | head -n 1 || true)
+        if [ -n "$cand_port" ]; then
+            if [ "$cand_port" -gt 0 ] 2>/dev/null; then
+                E2E_PROM_PORT="$cand_port"
+                break
+            fi
+            # Prometheus logged ":0" instead of the bound port; stop and retry with a probed port.
+            safe_kill "$E2E_EVAL_PID" TERM || true
+            if ! wait_pid_exit "$E2E_EVAL_PID" 30; then
+                safe_kill "$E2E_EVAL_PID" KILL || true
+                wait_pid_exit "$E2E_EVAL_PID" 30 || true
+            fi
+            E2E_EVAL_PID=""
+            break
+        fi
+        if ! kill -0 "$E2E_EVAL_PID" 2>/dev/null; then
+            E2E_EVAL_PID=""
+            break
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+
+    if [ -z "$E2E_PROM_PORT" ]; then
+        if [ -n "${E2E_EVAL_PID:-}" ]; then
+            safe_kill "$E2E_EVAL_PID" TERM || true
+            if ! wait_pid_exit "$E2E_EVAL_PID" 30; then
+                safe_kill "$E2E_EVAL_PID" KILL || true
+                wait_pid_exit "$E2E_EVAL_PID" 30 || true
+            fi
+            E2E_EVAL_PID=""
+        fi
+        attempt=0
+        while [ "$attempt" -lt 5 ]; do
+            cand_port=$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+            : > "${E2E_PROM_DIR}/prom.log"
+            "$NATIVE_PROM" \
+                --config.file="${E2E_PROM_DIR}/prometheus.yml" \
+                --storage.tsdb.path="${E2E_PROM_DIR}/data" \
+                --web.listen-address="127.0.0.1:${cand_port}" \
+                >> "${E2E_PROM_DIR}/prom.log" 2>&1 &
+            E2E_EVAL_PID=$!
+            sleep 0.4
+            if kill -0 "$E2E_EVAL_PID" 2>/dev/null; then
+                E2E_PROM_PORT="$cand_port"
+                break
+            fi
+            E2E_EVAL_PID=""
+            attempt=$((attempt + 1))
+        done
+    fi
+    [ -n "$E2E_PROM_PORT" ] && [ "$E2E_PROM_PORT" -gt 0 ] 2>/dev/null \
+        || e2e_fail "could not determine valid native Prometheus listen port (see ${E2E_PROM_DIR}/prom.log)"
+elif [ "$ACTIVE_EVAL" = "podman" ]; then
     cat > "${E2E_PROM_DIR}/prometheus.yml" <<'EOF'
 global:
   scrape_interval: 1s
