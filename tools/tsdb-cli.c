@@ -16,6 +16,7 @@
 #include "../src/tiersalv.h"
 #include "../src/tierscrub.h"
 #include "../src/tiers.h"
+#include "../src/compat_triple.h"
 #include "tsdb_calendar.h"
 
 #include <dirent.h>
@@ -3061,6 +3062,12 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
         printf("tsdb %s (build %s)\n", tsdb_version(), TSDB_BUILD_VERSION);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--compat") == 0) {
+        char cbuf[256];
+        tsdb_compat_format(cbuf, sizeof cbuf, TSDB_BUILD_VERSION);
+        printf("%s\n", cbuf);
         return 0;
     }
     if (argc >= 2 && strcmp(argv[1], "disk") == 0)

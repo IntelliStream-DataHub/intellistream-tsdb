@@ -113,6 +113,13 @@
 #include "raft/raft_wire.h"
 #include "tsdb_crypto.h"
 #include "tsdb_protocol.h"
+#include "../src/compat_triple.h"
+
+_Static_assert(CLUSTER_BUILD_MAX == TSDB_COMPAT_BUILD_MAX, "CLUSTER_BUILD_MAX and TSDB_COMPAT_BUILD_MAX must match");
+
+#ifndef TSDB_BUILD_VERSION
+#define TSDB_BUILD_VERSION "dev"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -129,6 +136,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/statfs.h>
@@ -186,6 +196,7 @@ enum {
     F_FENCE,  /* Raft leader -> member: u32 volume, u64 fence (promotion, 6.2) */
     F_VOLMSG, /* member -> Raft leader (or the fence's sender): cluster_vmsg */
     F_VOLCMD, /* Raft leader -> member: struct cluster_volcmd (R4: transfer, a move's drop, cancel) */
+    F_HELLO_REJECT = PL_F_HELLO_REJECT, /* pre-AUTH rejection on version/triple mismatch (peer ver >= 12) */
 };
 
 /* the sections of a heartbeat (after its address fields) */
@@ -1020,6 +1031,29 @@ static int read_frame(int fd, int64_t deadline_ms, uint8_t *type, uint8_t **payl
     return 0;
 }
 
+static int parse_hello_reject(const uint8_t *p, size_t n, uint8_t *ver, struct tsdb_compat_triple *triple,
+                              char *build, size_t bsz)
+{
+    if (n < 4 + 1 + 12 + 2 || le32(p) != CL_MAGIC)
+        return -1;
+    *ver = p[4];
+    if (*ver < 12)
+        return -1;
+    triple->disk = le32(p + 5);
+    triple->meta = le32(p + 9);
+    triple->peer = le32(p + 13);
+    size_t bl = (size_t)p[17] | ((size_t)p[18] << 8);
+    int len_ok = (*ver == 12) ? (n == 19 + bl) : (n >= 19 + bl);
+    if (bl > TSDB_COMPAT_BUILD_MAX || !len_ok || !tsdb_compat_build_valid(p + 19, bl))
+        return -1;
+    if (build && bsz > 0) {
+        size_t copy = bl < bsz - 1 ? bl : bsz - 1;
+        memcpy(build, p + 19, copy);
+        build[copy] = '\0';
+    }
+    return 0;
+}
+
 int cluster_admin(const char *addr, const uint8_t *secret, size_t secret_len, int op, const void *req,
                   size_t req_len, int timeout_ms, int *rc, uint8_t **reply, size_t *reply_len, char *err,
                   size_t errn)
@@ -1047,12 +1081,36 @@ int cluster_admin(const char *addr, const uint8_t *secret, size_t secret_len, in
     put(&b, nc, 32);
     putstr(&b, "");
     put8(&b, PL_KIND_META);
+    put32(&b, TSDB_COMPAT_DISK);
+    put32(&b, TSDB_COMPAT_META);
+    put32(&b, TSDB_COMPAT_PEER);
+    {
+        size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+        put8(&b, (uint8_t)bl);
+        put8(&b, (uint8_t)(bl >> 8));
+        put(&b, TSDB_BUILD_VERSION, bl);
+    }
     frame_end(&b);
     trlen = b.len - 5;
     memcpy(tr, b.p + 5, trlen);
     if (write_all(fd, b.p, b.len, deadline) != 0 || read_frame(fd, deadline, &type, &p, &n) != 0) {
         snprintf(err, errn, "%s did not answer as a tsdbd cluster peer port (%s)", addr, strerror(errno));
         goto out;
+    }
+    if (type == F_HELLO_REJECT) {
+        uint8_t pver = 0;
+        struct tsdb_compat_triple pt = {0};
+        char pbuild[TSDB_COMPAT_BUILD_MAX + 1] = "";
+        if (parse_hello_reject(p, n, &pver, &pt, pbuild, sizeof pbuild) == 0) {
+            snprintf(err, errn,
+                     "compat mismatch with %s: server has compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                     " (cluster version %u, build %s), this client has compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                     " (cluster version %u, build %s)",
+                     addr, pt.disk, pt.meta, pt.peer, (unsigned)pver, pbuild[0] ? pbuild : "?", TSDB_COMPAT_DISK,
+                     TSDB_COMPAT_META, TSDB_COMPAT_PEER, (unsigned)CL_VERSION, TSDB_BUILD_VERSION);
+            ret = -2;
+            goto out;
+        }
     }
     /* HELLO_ACK: id, uuid, identity, nonce, then the MAC over the transcript so far */
     if (type != F_HELLO_ACK || n != 4 + 16 + 16 + 32 + 32) {
@@ -1479,6 +1537,12 @@ static struct {
 
     struct buf fb; /* the frame being built; never held across a call that builds another */
     raft_entry ents[RAFT_WIRE_MAX_ENTRIES];
+    struct {
+        uint32_t id;
+        char peer[META_ADDR_MAX];
+        uint64_t last_ns;
+    } compat_rl[64];
+    size_t ncompat_rl;
 } C;
 
 static pthread_mutex_t g_gasp_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2040,6 +2104,48 @@ static struct conn *conn_to(uint32_t id)
     return dial_conn(peer, id);
 }
 
+static int cl_compat_log_allow(uint32_t id, const char *peer)
+{
+    const char *p = (peer && peer[0]) ? peer : "";
+    uint64_t now = iso_now_ns();
+    size_t oldest = 0;
+    uint64_t oldest_ns = UINT64_MAX;
+    for (size_t i = 0; i < C.ncompat_rl; i++) {
+        if (C.compat_rl[i].id == id && strcmp(C.compat_rl[i].peer, p) == 0) {
+            if (now >= C.compat_rl[i].last_ns && now - C.compat_rl[i].last_ns < 60ull * 1000000000ull)
+                return 0;
+            C.compat_rl[i].last_ns = now;
+            return 1;
+        }
+        if (C.compat_rl[i].last_ns < oldest_ns) {
+            oldest_ns = C.compat_rl[i].last_ns;
+            oldest = i;
+        }
+    }
+    size_t slot = C.ncompat_rl < sizeof C.compat_rl / sizeof C.compat_rl[0] ? C.ncompat_rl++ : oldest;
+    C.compat_rl[slot].id = id;
+    snprintf(C.compat_rl[slot].peer, sizeof C.compat_rl[slot].peer, "%s", p);
+    C.compat_rl[slot].last_ns = now;
+    return 1;
+}
+
+static void send_hello_reject(struct conn *c)
+{
+    frame_begin(&C.fb, F_HELLO_REJECT);
+    put32(&C.fb, CL_MAGIC);
+    put8(&C.fb, CL_VERSION);
+    put32(&C.fb, TSDB_COMPAT_DISK);
+    put32(&C.fb, TSDB_COMPAT_META);
+    put32(&C.fb, TSDB_COMPAT_PEER);
+    size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+    put8(&C.fb, (uint8_t)bl);
+    put8(&C.fb, (uint8_t)(bl >> 8));
+    put(&C.fb, TSDB_BUILD_VERSION, bl);
+    frame_end(&C.fb);
+    ssize_t w = send(c->fd, C.fb.p, C.fb.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    (void)w;
+}
+
 static void send_hello(struct conn *c)
 {
     tsdb_random(c->nc, sizeof c->nc);
@@ -2053,6 +2159,15 @@ static void send_hello(struct conn *c)
     put(&C.fb, c->nc, 32);
     putstr(&C.fb, C.padv);
     put8(&C.fb, PL_KIND_META);
+    put32(&C.fb, TSDB_COMPAT_DISK);
+    put32(&C.fb, TSDB_COMPAT_META);
+    put32(&C.fb, TSDB_COMPAT_PEER);
+    {
+        size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+        put8(&C.fb, (uint8_t)bl);
+        put8(&C.fb, (uint8_t)(bl >> 8));
+        put(&C.fb, TSDB_BUILD_VERSION, bl);
+    }
     frame_end(&C.fb);
     c->trlen = C.fb.len - 5;
     memcpy(c->tr, C.fb.p + 5, c->trlen);
@@ -2164,7 +2279,8 @@ enum cl_mutant {
     CLM_NOGASP = 38,         /* cluster_failstop_beat skips sending the fail-stop last-gasp heartbeat (test_cluster failgasp) */
     CLM_FAILSTOPPROMO = 39,  /* promo_step skips promote_safe_ns for a META_DOWN_FAILSTOP old leader (test_cluster failgasp) */
     CLM_SETTINGSANY = 40,    /* admin_settings_set skips D25 init-only whitelist (test_cluster settings) */
-    CLM_SETTINGSNOCAS = 41   /* admin_settings_set skips settings_version CAS (test_cluster settings) */
+    CLM_SETTINGSNOCAS = 41,  /* admin_settings_set skips settings_version CAS (test_cluster settings) */
+    CLM_NOHBLOG = 42         /* P1: omits HBS_BUILD from heartbeats (test_cluster compat) */
 };
 static int cl_mutant(void)
 {
@@ -2215,12 +2331,29 @@ static int cl_mutant(void)
             : !strcmp(e, "failstoppromo") ? CLM_FAILSTOPPROMO
             : !strcmp(e, "settingsany")   ? CLM_SETTINGSANY
             : !strcmp(e, "settingsnocas") ? CLM_SETTINGSNOCAS
+            : !strcmp(e, "nohblog")       ? CLM_NOHBLOG
                                           : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
     return v;
 #else
     return CLM_NONE;
+#endif
+}
+
+static int cl_hello_ignore_ver(void)
+{
+#ifdef TSDB_TEST_HOOKS
+    static atomic_int v = -1;
+    int r = atomic_load_explicit(&v, memory_order_relaxed);
+    if (r < 0) {
+        const char *e = getenv("TSDB_PEERLINK_MUTANT");
+        r = (e && strcmp(e, "helloignorever") == 0) ? 1 : 0;
+        atomic_store_explicit(&v, r, memory_order_relaxed);
+    }
+    return r;
+#else
+    return 0;
 #endif
 }
 
@@ -3139,6 +3272,136 @@ uint32_t cluster_young_high_pct(void) { return atomic_load_explicit(&g_young_hig
 int cluster_self_full(void) { return atomic_load_explicit(&g_self_full, memory_order_acquire); }
 int cluster_fill_override_active(void) { return atomic_load_explicit(&g_fill_override_active, memory_order_acquire); }
 
+/* P1 (E37, §14.1): HBS_BUILD (section 13) registered via creport_section() and thread-safe build lookup. */
+static pthread_mutex_t g_builds_mu = PTHREAD_MUTEX_INITIALIZER;
+struct member_build_entry {
+    uint32_t id;
+    struct cluster_build_info info;
+};
+static struct member_build_entry *g_builds;
+static size_t g_nbuilds, g_capbuilds;
+
+static void member_build_update(uint32_t id, uint64_t inc, const struct cluster_build_info *bi)
+{
+    pthread_mutex_lock(&g_builds_mu);
+    for (size_t i = 0; i < g_nbuilds; i++) {
+        if (g_builds[i].id == id) {
+            if (bi) {
+                g_builds[i].info = *bi;
+                g_builds[i].info.incarnation = inc;
+            } else {
+                g_builds[i] = g_builds[--g_nbuilds];
+            }
+            pthread_mutex_unlock(&g_builds_mu);
+            return;
+        }
+    }
+    if (bi) {
+        if (g_nbuilds == g_capbuilds) {
+            size_t nc = g_capbuilds ? g_capbuilds * 2 : 16;
+            struct member_build_entry *nb = realloc(g_builds, nc * sizeof *nb);
+            if (!nb) {
+                pthread_mutex_unlock(&g_builds_mu);
+                return;
+            }
+            g_builds = nb;
+            g_capbuilds = nc;
+        }
+        g_builds[g_nbuilds].id = id;
+        g_builds[g_nbuilds].info = *bi;
+        g_builds[g_nbuilds].info.incarnation = inc;
+        g_nbuilds++;
+    }
+    pthread_mutex_unlock(&g_builds_mu);
+}
+
+static void member_builds_clear(void)
+{
+    pthread_mutex_lock(&g_builds_mu);
+    free(g_builds);
+    g_builds = NULL;
+    g_nbuilds = 0;
+    g_capbuilds = 0;
+    pthread_mutex_unlock(&g_builds_mu);
+}
+
+int cluster_member_build(uint32_t node_id, struct cluster_build_info *out)
+{
+    pthread_mutex_lock(&g_builds_mu);
+    for (size_t i = 0; i < g_nbuilds; i++) {
+        if (g_builds[i].id == node_id) {
+            if (out)
+                *out = g_builds[i].info;
+            pthread_mutex_unlock(&g_builds_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_builds_mu);
+    return 0;
+}
+
+static ssize_t hbs_build_encode(uint8_t *buf, size_t cap)
+{
+    if (cl_mutant() == CLM_NOHBLOG)
+        return 0;
+    size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+    size_t need = 22 + bl;
+    if (cap < need)
+        return -1;
+    uint32_t w[5] = {TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER, META_LEVEL, 0u};
+    for (int i = 0; i < 5; i++) {
+        buf[i * 4 + 0] = (uint8_t)(w[i]);
+        buf[i * 4 + 1] = (uint8_t)(w[i] >> 8);
+        buf[i * 4 + 2] = (uint8_t)(w[i] >> 16);
+        buf[i * 4 + 3] = (uint8_t)(w[i] >> 24);
+    }
+    buf[20] = (uint8_t)(bl);
+    buf[21] = (uint8_t)(bl >> 8);
+    if (bl)
+        memcpy(buf + 22, TSDB_BUILD_VERSION, bl);
+    return (ssize_t)need;
+}
+
+static int hbs_build_decode(uint32_t member_id, const uint8_t *data, size_t len, void **out_val)
+{
+    (void)member_id;
+    if (!data || !out_val || len < 22)
+        return -1;
+    size_t bl = (size_t)data[20] | ((size_t)data[21] << 8);
+    if (bl > CLUSTER_BUILD_MAX || len != 22 + bl || !tsdb_compat_build_valid(data + 22, bl))
+        return -1;
+    struct cluster_build_info *bi = calloc(1, sizeof *bi);
+    if (!bi)
+        return -1;
+    bi->triple[0] = le32(data + 0);
+    bi->triple[1] = le32(data + 4);
+    bi->triple[2] = le32(data + 8);
+    bi->max_level = le32(data + 12);
+    bi->rules_mask = le32(data + 16);
+    if (bl)
+        memcpy(bi->build, data + 22, bl);
+    bi->build[bl] = '\0';
+    *out_val = bi;
+    return 0;
+}
+
+static void hbs_build_free(void *val) { free(val); }
+
+static size_t hbs_build_format(uint32_t member_id, const void *val, char *buf, size_t cap)
+{
+    if (!val || !buf || cap == 0)
+        return 0;
+    const struct cluster_build_info *bi = val;
+    int n = snprintf(buf, cap,
+                     "build node=%" PRIu32 " compat=%" PRIu32 ",%" PRIu32 ",%" PRIu32 " level=%" PRIu32
+                     " rules=0x%" PRIx32 " build=%s\n",
+                     member_id, bi->triple[0], bi->triple[1], bi->triple[2], bi->max_level, bi->rules_mask,
+                     bi->build[0] ? bi->build : "?");
+    if (n <= 0)
+        return 0;
+    return (size_t)n < cap ? (size_t)n : cap - 1;
+}
+
 int cluster_disk_usage_totals(struct cluster_disk_class_totals out[META_DISK_CLASS_LAST + 1])
 {
     if (!out)
@@ -3628,6 +3891,10 @@ static void heard_sections(struct heard *h, struct rd *r, uint64_t now)
              * version skew never drops the rest of the heartbeat (lease, ISR, volumes). */
             (void)creport_sec_decode_into(&h->ext, (uint16_t)type, h->id, s.p, s.len);
         }
+    }
+    if (!r->bad) {
+        const struct cluster_build_info *bi = creport_heard_get(&h->ext, HBS_BUILD);
+        member_build_update(h->id, h->inc, bi);
     }
 }
 
@@ -7331,16 +7598,64 @@ static void handshake(struct conn *c, uint8_t type, struct rd *r)
         c->trlen = r->len;
         uint32_t magic = get32(r);
         uint8_t ver = get8(r);
+        if (r->bad || magic != CL_MAGIC) {
+            c->dead = 1;
+            return;
+        }
         uint32_t id = get32(r);
         getn(r, uuid, 16);
         getn(r, ident, 16);
         getn(r, c->nc, 32);
         getstr(r, c->peer, sizeof c->peer);
         uint8_t kind = get8(r);
-        if (magic == CL_MAGIC && ver != CL_VERSION) /* no mixed versions: say which, so an operator sees why */
-            say("refused a peer of cluster version %u (node %" PRIu32 ", %s): this server speaks %u", (unsigned)ver, id,
-                r->bad ? "?" : c->peer, (unsigned)CL_VERSION);
-        if (r->bad || magic != CL_MAGIC || ver != CL_VERSION) {
+        if (!r->bad && kind != PL_KIND_META) {
+            (void)get8(r); /* data link: offered frame check bitmask */
+            (void)get8(r); /* data link: PL_CAP_* */
+        }
+        int has_triple = 0;
+        struct tsdb_compat_triple pt = {0};
+        char pbuild[TSDB_COMPAT_BUILD_MAX + 1] = "";
+        if (!r->bad && ver >= 12 && r->off < r->len) {
+            pt.disk = get32(r);
+            pt.meta = get32(r);
+            pt.peer = get32(r);
+            uint32_t bl = get8(r);
+            bl |= (uint32_t)get8(r) << 8;
+            int len_ok = (ver == 12) ? (r->off + bl == r->len) : (r->off + bl <= r->len);
+            if (!r->bad && bl <= TSDB_COMPAT_BUILD_MAX && need(r, bl) && len_ok &&
+                tsdb_compat_build_valid(r->p + r->off, bl)) {
+                memcpy(pbuild, r->p + r->off, bl);
+                pbuild[bl] = '\0';
+                r->off += bl;
+                has_triple = 1;
+            }
+        }
+        struct tsdb_compat_triple self = tsdb_compat_self();
+        int ignore_ver = cl_hello_ignore_ver();
+        int ver_mismatch = (!ignore_ver && ver != CL_VERSION);
+        int triple_mismatch = (!ignore_ver && !ver_mismatch && has_triple && !tsdb_compat_equal(&pt, &self));
+        if (ver_mismatch || triple_mismatch) {
+            if (cl_compat_log_allow(id, c->peer)) {
+                char speer[META_ADDR_MAX];
+                tsdb_compat_sanitize_log(r->bad ? "" : c->peer, speer, sizeof speer);
+                if (has_triple) {
+                    say("refused a peer of compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                        " (cluster version %u, build %s, node %" PRIu32 ", %s): this server speaks %u (compat %" PRIu32
+                        " %" PRIu32 " %" PRIu32 ", build %s)",
+                        pt.disk, pt.meta, pt.peer, (unsigned)ver, pbuild[0] ? pbuild : "?", id, speer,
+                        (unsigned)CL_VERSION, self.disk, self.meta, self.peer, TSDB_BUILD_VERSION);
+                } else {
+                    say("refused a peer of cluster version %u (node %" PRIu32 ", %s): this server speaks %u (compat %" PRIu32
+                        " %" PRIu32 " %" PRIu32 ")",
+                        (unsigned)ver, id, speer, (unsigned)CL_VERSION, self.disk, self.meta, self.peer);
+                }
+            }
+            if (ver >= 12)
+                send_hello_reject(c);
+            c->dead = 1;
+            return;
+        }
+        if (r->bad || (ver >= 12 && !has_triple)) {
             c->dead = 1;
             return;
         }
@@ -7386,6 +7701,23 @@ static void handshake(struct conn *c, uint8_t type, struct rd *r)
         c->trlen += 32;
         conn_send(c, 1);
         c->state = CS_WAIT_AUTH;
+    } else if (c->state == CS_HELLO_SENT && type == F_HELLO_REJECT) {
+        uint8_t pver = 0;
+        struct tsdb_compat_triple pt = {0};
+        char pbuild[TSDB_COMPAT_BUILD_MAX + 1] = "";
+        if (parse_hello_reject(r->p, r->len, &pver, &pt, pbuild, sizeof pbuild) == 0 &&
+            cl_compat_log_allow(c->want_id, c->peer)) {
+            char speer[META_ADDR_MAX];
+            tsdb_compat_sanitize_log(c->peer, speer, sizeof speer);
+            say("peer %s (node %" PRIu32 ") refused link: peer compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                " (cluster version %u, build %s), this server speaks compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                " (cluster version %u, build %s)",
+                speer, c->want_id, pt.disk, pt.meta, pt.peer, (unsigned)pver,
+                pbuild[0] ? pbuild : "?", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER, (unsigned)CL_VERSION,
+                TSDB_BUILD_VERSION);
+        }
+        c->dead = 1;
+        return;
     } else if (c->state == CS_HELLO_SENT && type == F_HELLO_ACK) {
         if (r->len != 4 + 16 + 16 + 32 + 32) {
             c->dead = 1;
@@ -10926,6 +11258,8 @@ int cluster_start(const struct cluster_cfg *cfg)
     g_disk_tot_valid = 0;
     memset(g_disk_tot, 0, sizeof g_disk_tot);
     pthread_mutex_unlock(&g_disk_tot_mu);
+    creport_section_unregister(HBS_BUILD);
+    member_builds_clear();
     if (cfg->witness)
         atomic_store_explicit(&g_hb_opening, 0, memory_order_relaxed);
     if (cfg->secret_len < CLUSTER_SECRET_MIN || cfg->secret_len > CLUSTER_SECRET_MAX) {
@@ -11165,6 +11499,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     pthread_mutex_unlock(&g_async_mu);
     (void)creport_progress_register();
     (void)disks_creport_register(); /* decode HBS_DISKS on every member, witnesses included (for leader propose_disks) */
+    (void)creport_section(HBS_BUILD, hbs_build_encode, hbs_build_decode, hbs_build_free, hbs_build_format);
     cheal_start();
     /* Capture committed disks from the freshest persisted state (view_state: max of snapshot and copy) synchronously
      * before cluster_start returns so disks_start() sees STORE_ADD/STORE_CLASS/DESTROYED immediately on restart. */
@@ -11240,6 +11575,8 @@ void cluster_stop(void)
     g_disk_tot_valid = 0;
     memset(g_disk_tot, 0, sizeof g_disk_tot);
     pthread_mutex_unlock(&g_disk_tot_mu);
+    creport_section_unregister(HBS_BUILD);
+    member_builds_clear();
     if (C.copy_hold)
         pthread_join(C.copy_hold_th, NULL);
     if (C.copy_probe)

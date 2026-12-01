@@ -177,6 +177,7 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_Z("ec.cache", "ec-cache-mb", "MB", "", "Memory of the cache of decoded erasure-coded data. Default: a tenth of the RAM."),
     /* options without a key */
     CK_S(CK_NONE, "version", "", "Prints the version and exits."),
+    CK_S(CK_NONE, "compat", "", "Prints the compatibility triple, level and build id and exits."),
     CK_S(CK_NONE, "config", "", "Names the file itself."),
     CK_S(CK_NONE, "no-config", "", "Reads no file, not even /etc/tsdb/tsdbd.properties."),
     CK_S(CK_NONE, "check-config", "", "Checks the file and the command line, prints the effective settings and exits."),

@@ -201,6 +201,7 @@ Options with no key:
 | Option | Why |
 |---|---|
 | `--version` | Prints the version and exits. |
+| `--compat` | Prints the compatibility triple, level and build id and exits. |
 | `--config` | Names the file itself. |
 | `--no-config` | Reads no file, not even /etc/tsdb/tsdbd.properties. |
 | `--check-config` | Checks the file and the command line, prints the effective settings and exits. |
