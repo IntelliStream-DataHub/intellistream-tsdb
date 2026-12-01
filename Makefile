@@ -1113,7 +1113,7 @@ RAFT_OBJ := $(B)/raft_raft.o $(B)/raft_raft_log.o $(B)/raft_raft_wire.o $(B)/raf
 # raft_config_decode bounds by RAFT_MEMBERS_MAX); the copy is not edited, so the false positive is silenced here.
 $(B)/raft_%.o: src/raft/%.c $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -Wno-stringop-overflow -Isrc -Isrc/raft/compat -c -o $@ $<
-$(B)/meta.o: server/meta.c server/meta.h src/repl.h | $(B)
+$(B)/meta.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerlink.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 # tsdbd's cluster thread (and the CLI's side of the admin ops); CLUSTER_OBJ goes into tsdbd, every binary that
 # includes tsdbd.c, and the CLI
@@ -1293,7 +1293,7 @@ $(B)/test_meta: tests/test_meta.c server/meta.h $(B)/meta.o $(B)/repl.o $(RAFT_O
 	$(CC) $(CFLAGS) -Isrc -Isrc/raft/compat -o $@ $< $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(B)/raft_raft_sim.o -lm
 # test_meta with bugs planted in meta.c (MUT(n), -DMETA_MUTANTS): tests/meta_mutants.sh runs each with --mutant n and
 # requires a failure (the unit tests or the simulator's checker must catch it), as sim_repl_mut does for repl.c.
-$(B)/test_meta_mut: tests/test_meta.c server/meta.c server/meta.h $(B)/repl.o $(RAFT_OBJ) $(B)/raft_raft_sim.o
+$(B)/test_meta_mut: tests/test_meta.c server/meta.c server/meta.h src/internal.h server/peerlink.h $(B)/repl.o $(RAFT_OBJ) $(B)/raft_raft_sim.o
 	$(CC) $(CFLAGS) -DMETA_MUTANTS -Isrc -Isrc/raft/compat -o $@ tests/test_meta.c server/meta.c $(B)/repl.o $(RAFT_OBJ) \
 	    $(B)/raft_raft_sim.o -lm
 # The Raft simulators for long: the copied core's own chaos runs and the metadata state machine under real cores,

@@ -121,6 +121,7 @@ enum meta_err {
                              * used up, or a user put would pass META_USERS_BYTES_MAX */
     META_ERR_ATTEST = -8,   /* the deployment's failover mode needs an attestation this grant does not carry */
     META_ERR_BLOCKED = -9,  /* the grant goes to a node a CLAIM_FAILED barred, while another candidate is not */
+    META_ERR_LEVEL = -10,   /* cluster version is above what this build supports (see meta_need_level) */
 };
 const char *meta_strerror(int rc);
 
@@ -142,6 +143,14 @@ enum meta_down_reason {
     META_DOWN_LAST = META_DOWN_DRAIN,
 };
 const char *meta_down_reason_name(int r);
+/* Why a rolling-upgrade node prepare ended (P1, E38). */
+enum meta_prepare_end_reason {
+    META_PREP_END_DONE = 0,    /* member rejoined and is back in every ISR and stripe group */
+    META_PREP_END_CANCEL = 1,  /* operator cancelled prepare */
+    META_PREP_END_EXPIRED = 2, /* proposer saw until_ms pass */
+    META_PREP_END_LAST = META_PREP_END_EXPIRED,
+};
+const char *meta_prepare_end_reason_name(int r);
 #define META_HOLD_MAX_MS 86400000ull /* 24 h: longest operator hold against automatic OUT (D3, E12) */
 /* A member's flags (MEMBER_ADD, then MEMBER_FLAGS from heartbeats): may it be a voter, may it hold volumes, can it
  * claim a volume it was granted. A witness has volumes_ok = 0; a node whose disk filled has voter_ok = 0; a node whose
@@ -489,7 +498,13 @@ struct meta_state {
     int initialised;
     uint8_t uuid[16];
     uint8_t mode;       /* enum meta_mode, set once by INIT */
-    uint32_t level;     /* the operation level the cluster runs at (INIT) */
+    uint32_t level;     /* the cluster version in force (INIT, raised by CLUSTER_VERSION; never lowers, E37) */
+    uint32_t triple[3]; /* compat triple recorded at INIT: {disk, meta, peer} (E37; never changes after INIT) */
+    /* P1 (snapshot version 13; E38): at most one member prepared for rolling upgrade at a time */
+    uint32_t prepared_node;      /* 0 when none; else id of the prepared member */
+    uint64_t prepared_until_ms;  /* proposer's wall clock (ms) until which prepare holds (recorded, never judged) */
+    uint32_t prepared_triple[3]; /* target build's compat triple {disk, meta, peer} */
+    uint32_t prepared_by;        /* node id that proposed the prepare */
     uint64_t restore_gen; /* raised by `tsdb cluster restore`; never goes down */
     struct meta_settings set;
     uint64_t settings_version; /* 0 before INIT, 1 at INIT, +1 on every applied META_OP_SETTINGS (R14 D25 CAS) */
@@ -511,10 +526,30 @@ struct meta_state {
     uint32_t nusers, users_cap;
     struct meta_user *users; /* ascending by name */
     uint32_t max_uid;        /* the highest uid ever assigned; never goes down */
+    /* Local process metadata (NOT replicated, NOT in snapshots, NOT in meta_hash): */
+    uint32_t max_level;  /* highest cluster version this process applies (default META_LEVEL) */
+    uint32_t need_level; /* set when meta_apply or meta_snapshot_decode returns META_ERR_LEVEL */
 };
 
 void meta_init(struct meta_state *m);
 void meta_free(struct meta_state *m);
+
+/* P1 (E37, E38): cluster version, recorded compat triple {disk, meta, peer}, and prepared-member accessors. */
+uint32_t meta_cluster_version(const struct meta_state *m);
+void meta_triple(const struct meta_state *m, uint32_t out[3]);
+/* Returns 1 if a member is currently prepared, 0 otherwise. Non-NULL outputs are filled (zeroed when 0). */
+int meta_prepared(const struct meta_state *m, uint32_t *node, uint64_t *until_ms, uint32_t out_triple[3]);
+/* This build's own compat triple: {FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION}. */
+void meta_build_triple(uint32_t out[3]);
+/* Configure the highest cluster version this state machine accepts (0 resets to META_LEVEL; for mixed-level tests). */
+void meta_set_max_level(struct meta_state *m, uint32_t max_level);
+/* Required cluster version recorded by the last META_ERR_LEVEL failure (0 if none). */
+uint32_t meta_need_level(const struct meta_state *m);
+/* Pure proposer-side check for CLUSTER_VERSION (E37): 1 if every non-OUT/non-DESTROYED member (other than a DOWN
+ * `without_node`) reports max_level >= target, target > m->level, and target <= max_level; else 0 with reason. */
+int meta_cluster_version_can_raise(const struct meta_state *m, uint32_t target, uint32_t without_node,
+                                   uint32_t (*member_max_level)(const void *ctx, uint32_t node_id), const void *ctx,
+                                   char *why, size_t wn);
 
 const struct meta_member *meta_member(const struct meta_state *m, uint32_t id);
 const struct meta_disk *meta_member_disk(const struct meta_member *mb, const uint8_t store_id[16]);
@@ -585,7 +620,11 @@ enum meta_op_kind {
     META_OP_STORE_CLASS,        /* change a disk's class (nvme/ssd/hdd) on `node` and recompute capability */
     META_OP_STORE_STATE,        /* change a disk's state (UP/DOWN/OUT/DESTROYED; OUT only from DOWN; DESTROYED final) */
     META_OP_MEMBER_ROLE,        /* set member's declared role (both/compute/storage); refused if disks cannot satisfy */
-    META_OP_LAST = META_OP_MEMBER_ROLE,
+    /* P1 (snapshot version 13; E37, E38): cluster version and rolling-upgrade node prepare state */
+    META_OP_CLUSTER_VERSION,    /* raise cluster version to v (> m->level; > max_level -> META_ERR_LEVEL) */
+    META_OP_NODE_PREPARE,       /* mark one member prepared for rolling upgrade until until_ms */
+    META_OP_NODE_PREPARE_END,   /* clear prepared state for the currently prepared member */
+    META_OP_LAST = META_OP_NODE_PREPARE_END,
 };
 
 /* Why a volume got a new leader (grant reasons of §5.5, in its order; 7 is the replicated mode's RESIGN). */
@@ -677,6 +716,9 @@ void meta_entry_finish(struct meta_entry *e);
 
 void meta_op_init(struct meta_entry *e, const uint8_t uuid[16], const struct meta_settings *s,
                   const struct meta_member *first, int mode, uint32_t level);
+/* Same as meta_op_init, recording an explicit compat triple {disk, meta, peer} instead of this build's default. */
+void meta_op_init_triple(struct meta_entry *e, const uint8_t uuid[16], const struct meta_settings *s,
+                         const struct meta_member *first, int mode, uint32_t level, const uint32_t triple[3]);
 void meta_op_member_add(struct meta_entry *e, const struct meta_member *mb);
 /* `reason`, `since_ms`, `op_clock_ms`: for state == META_DOWN, reason in META_DOWN_TIMEOUT..META_DOWN_LAST and
  * 1 <= since_ms <= op_clock_ms; for other states, reason == META_DOWN_NONE and since_ms == 0. OUT -> UP requires a
@@ -769,13 +811,19 @@ void meta_op_store_add(struct meta_entry *e, uint32_t node, const struct meta_di
 void meta_op_store_class(struct meta_entry *e, uint32_t node, const uint8_t store_id[16], uint8_t disk_class);
 void meta_op_store_state(struct meta_entry *e, uint32_t node, const uint8_t store_id[16], uint8_t state);
 void meta_op_member_role(struct meta_entry *e, uint32_t node, uint8_t role);
+/* P1 (E37, E38): raise cluster version; mark/clear the one prepared member for rolling upgrade */
+void meta_op_cluster_version(struct meta_entry *e, uint32_t level);
+void meta_op_node_prepare(struct meta_entry *e, uint32_t node_id, uint64_t until_ms, const uint32_t triple[3],
+                          uint32_t by_node);
+void meta_op_node_prepare_end(struct meta_entry *e, uint32_t node_id, uint8_t reason);
 /* force-leader's operations for replicated volume v (design-cluster.md 6.2, design-cluster-data.md §5.7): for an EC
  * volume GC_SUSPEND first, then the ISR_CHANGE of v's basis that adds `node` (with its instance) to the ISR. */
 void meta_op_volume_force(struct meta_entry *e, const struct meta_volume *v, uint32_t node);
 
 /* Apply a committed entry at `index` (`term`). Each operation's result goes to res[i] for i < nres (pass NULL, 0 to
- * ignore them). Returns META_OK, or META_ERR_FORMAT for bytes that do not decode, which leaves the state as it was:
- * the caller stops (see the head comment). */
+ * ignore them). Returns META_OK, META_ERR_FORMAT for bytes that do not decode, or META_ERR_LEVEL when an entry raises
+ * the cluster version above this build's max_level (recording the required version in meta_need_level(m)): both leave
+ * the state unchanged and the caller stops. */
 int meta_apply(struct meta_state *m, uint64_t index, uint64_t term, const void *data, size_t len, int *res,
                uint32_t nres);
 /* Returns 1 if the encoded entry contains any operation whose kind bit (1ull << kind) is set in `op_mask`, else 0. */
@@ -788,17 +836,19 @@ void meta_apply_other(struct meta_state *m, uint64_t index, uint64_t term, const
  * --state-dir and the watch stream carry (one format). The caller frees *out. */
 int meta_snapshot_encode(const struct meta_state *m, uint8_t **out, size_t *len);
 /* The snapshot format (meta.c has its history). Until 1.0 a change of the state's layout bumps it, and an image of
- * another version is refused (a preview cluster is initialised again, never upgraded). */
-#define META_SNAP_VERSION 12
-/* 1 when the entry is one of a build of metadata snapshot version 11 or older (its magic): meta_apply says
- * META_ERR_FORMAT for it, and the caller names both versions (the cluster is initialised again, never upgraded). */
+ * another version is refused (a window upgrade, E39/E40). */
+#define META_SNAP_VERSION 13
+/* 1 when the entry is one of a build of metadata snapshot version 12 or older (its magic): meta_apply says
+ * META_ERR_FORMAT for it, and the caller names both versions. */
 int meta_entry_older(const void *data, size_t len);
-/* Replaces `m` with the image; META_ERR_FORMAT (and `m` unchanged) when it does not verify, is not META_SNAP_VERSION,
- * or has a level above META_LEVEL. */
+/* Replaces `m` with the image; META_ERR_FORMAT (and `m` unchanged) when it does not verify or is not META_SNAP_VERSION;
+ * META_ERR_LEVEL (and `m` unchanged, meta_need_level(m) set) when the image's cluster version is above max_level. */
 int meta_snapshot_decode(struct meta_state *m, const void *buf, size_t len);
 /* The version an image says it is (its checksum verified), 0 when it is no image: a caller that met META_ERR_FORMAT
- * names it beside META_SNAP_VERSION (an image of another version is never read: the cluster is initialised again). */
+ * names it beside META_SNAP_VERSION. */
 uint32_t meta_snapshot_version(const void *buf, size_t len);
+/* The cluster version (level) a verified META_SNAP_VERSION image carries, or 0 if not a valid current-version image. */
+uint32_t meta_snapshot_level(const void *buf, size_t len);
 /* A 64-bit hash of everything the state holds but the applied index and term: equal states, equal hashes. */
 uint64_t meta_hash(const struct meta_state *m);
 

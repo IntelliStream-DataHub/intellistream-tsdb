@@ -28,7 +28,8 @@ shift
 # R10's conversion record and STRIPE_SET live-object refusal: 62 stripelive, 63 convskip, 64 retireclear, 65 livestale, 66 reencskip.
 # R13's disks, roles, store states, log_on_hdd and adoption transfer: 67 storeaddtwice, 68 logonhdd, 69 rolewiden, 70 storedestroyedback, 73 storeadoptany.
 # R14's live settings whitelist and CAS: 71 settingsany, 72 settingsnocas.
-muts=${*:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 25 28 31 35 36 37 38 39 40 41 42 43 44 45 46 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73}
+# P1's cluster version and rolling-upgrade prepare: 74 cvraiseany, 75 cvlower, 76 cvapplyabove, 77 metapreparetwo.
+muts=${*:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 25 28 31 35 36 37 38 39 40 41 42 43 44 45 46 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77}
 if [ -n "$part" ]; then
     k=${part%/*}
     n=${part#*/}
@@ -54,7 +55,9 @@ fi
 # R13's 67-70, 73 caught in --sim-only by meta_check_step and check_named (global store_id uniqueness, log placement
 # compute capability / log_on_hdd, role narrowing vs UP disks, DESTROYED store finality, and adoption transfer guard).
 # R14's 71-72 caught in --sim-only by meta_check_step (init-only whitelist) and check_named (settings_version CAS).
-SIM_MUTANTS=" 1 2 4 6 10 11 12 13 40 41 42 43 44 45 46 50 52 53 55 56 57 58 59 61 62 63 64 65 66 67 68 69 70 71 72 73 "
+# P1's 74-77 caught in --sim-only by mixed-level member check / META_ERR_LEVEL (74 cvraiseany), meta_check_step
+# (75 cvlower), shadow META_ERR_LEVEL probe (76 cvapplyabove), and check_named prepared_node guard (77 metapreparetwo).
+SIM_MUTANTS=" 1 2 4 6 10 11 12 13 40 41 42 43 44 45 46 50 52 53 55 56 57 58 59 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 "
 sim=
 for n in $muts; do
     case "$SIM_MUTANTS" in *" $n "*) sim="$sim $n" ;; esac

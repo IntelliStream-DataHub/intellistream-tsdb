@@ -20,6 +20,8 @@
  */
 #include "meta.h"
 
+#include "../src/internal.h"
+#include "peerlink.h"
 #include "repl.h"
 
 #include <stdio.h>
@@ -35,8 +37,10 @@
  * record (`conv`, `conv_cancel_gen`), `retired_ver` on `stripe_pos`, and leader live-object counts per `stripe_version`
  * (E2, §6.4, D26, D28); 10: R13 member disks, declared role, computed capability, store ops, and R12/R13 scrub/disk
  * settings (E20, E25, E49, E52, E53, E57); 11: R14 live settings version (settings_version CAS and D25 whitelist on
- * META_OP_SETTINGS); 12: R9 balancer enable setting (`balance`, D19). A preview cluster is initialised again, not
- * upgraded (the plan's D9): an image of another version is refused, and its reader names both (meta_snapshot_version). */
+ * META_OP_SETTINGS); 12: R9 balancer enable setting (`balance`, D19); 13: P1 recorded compat triple {disk, meta, peer},
+ * CLUSTER_VERSION op, and rolling-upgrade prepared-member state (E37, E38). Until 1.0 a format or snapshot-version
+ * change is a window upgrade (E39, E40): an image of another version is refused, and its reader names both
+ * (meta_snapshot_version). */
 #define SNAP_VERSION META_SNAP_VERSION
 
 /* tests/test_meta.c --mutant N plants bug N (MUT(n)) in a build with -DMETA_MUTANTS; the simulator and the unit tests
@@ -48,13 +52,20 @@ int meta_mutant;
 #define MUT(n) 0
 #endif
 
-static int meta_settings_env_mutant(int n)
+static int meta_env_mutant(int n)
 {
 #ifdef TSDB_TEST_HOOKS
     static int init, val;
     if (!__atomic_load_n(&init, __ATOMIC_ACQUIRE)) {
         const char *e = getenv("TSDB_CLUSTER_MUTANT");
-        int v = !e ? 0 : !strcmp(e, "settingsany") ? 71 : !strcmp(e, "settingsnocas") ? 72 : 0;
+        int v = !e ? 0
+                : !strcmp(e, "settingsany")    ? 71
+                : !strcmp(e, "settingsnocas")  ? 72
+                : !strcmp(e, "cvraiseany")     ? 74
+                : !strcmp(e, "cvlower")        ? 75
+                : !strcmp(e, "cvapplyabove")   ? 76
+                : !strcmp(e, "metapreparetwo") ? 77
+                                               : 0;
         __atomic_store_n(&val, v, __ATOMIC_RELAXED);
         __atomic_store_n(&init, 1, __ATOMIC_RELEASE);
     }
@@ -65,7 +76,12 @@ static int meta_settings_env_mutant(int n)
 #endif
 }
 
-#define ENTRY_MAGIC 0x39454d54u    /* "TME9": entries of snapshot version 12 (R9 balance setting) */
+static inline uint32_t state_max_level(const struct meta_state *m)
+{
+    return (m && m->max_level) ? m->max_level : META_LEVEL;
+}
+
+#define ENTRY_MAGIC    0x41454d54u /* "TMEA": entries of snapshot version 13 (P1 compat triple, cluster version, prepare) */
 #define ENTRY_MAGIC_V1 0x31454d54u /* "TME1": entries of the builds of versions 1-4, refused by name */
 #define ENTRY_MAGIC_V2 0x32454d54u /* "TME2": entries of the builds of version 5, refused by name */
 #define ENTRY_MAGIC_V3 0x33454d54u /* "TME3": entries of the builds of version 6, refused by name */
@@ -74,6 +90,7 @@ static int meta_settings_env_mutant(int n)
 #define ENTRY_MAGIC_V6 0x36454d54u /* "TME6": entries of the builds of version 9, refused by name */
 #define ENTRY_MAGIC_V7 0x37454d54u /* "TME7": entries of the builds of version 10, refused by name */
 #define ENTRY_MAGIC_V8 0x38454d54u /* "TME8": entries of the builds of version 11, refused by name */
+#define ENTRY_MAGIC_V9 0x39454d54u /* "TME9": entries of the builds of version 12, refused by name */
 #define SNAP_MAGIC 0x31534d54u     /* "TMS1" */
 
 uint32_t iso_crc32c(uint32_t crc, const void *buf, size_t len); /* src/raft/compat.c */
@@ -91,6 +108,7 @@ const char *meta_strerror(int rc)
     case META_ERR_RANGE: return "the volume's epoch space is used up";
     case META_ERR_ATTEST: return "the failover mode needs an attestation";
     case META_ERR_BLOCKED: return "the node is barred from claims by a failed claim";
+    case META_ERR_LEVEL: return "cluster version is above what this build supports";
     }
     return "unknown";
 }
@@ -105,6 +123,12 @@ const char *meta_down_reason_name(int r)
 {
     static const char *n[] = {"none", "timeout", "failstop", "fault", "drain"};
     return r >= 0 && r <= META_DOWN_LAST ? n[r] : "?";
+}
+
+const char *meta_prepare_end_reason_name(int r)
+{
+    static const char *n[] = {"done", "cancel", "expired"};
+    return r >= 0 && r <= META_PREP_END_LAST ? n[r] : "?";
 }
 
 const char *meta_stripe_state_name(int s)
@@ -253,12 +277,119 @@ uint32_t *meta_slot_home_mut(struct meta_state *m)
 void meta_init(struct meta_state *m)
 {
     memset(m, 0, sizeof *m);
+    m->max_level = META_LEVEL;
     meta_settings_default(&m->set);
     m->next_member = 1;
     uint32_t *sh = slots_new();
     for (uint32_t i = 0; i < META_SLOTS; i++)
         sh[i] = META_NONE;
     m->slot_home = sh;
+}
+
+uint32_t meta_cluster_version(const struct meta_state *m) { return m ? m->level : 0; }
+
+void meta_triple(const struct meta_state *m, uint32_t out[3])
+{
+    if (!out)
+        return;
+    if (!m) {
+        out[0] = out[1] = out[2] = 0;
+        return;
+    }
+    out[0] = m->triple[0];
+    out[1] = m->triple[1];
+    out[2] = m->triple[2];
+}
+
+int meta_prepared(const struct meta_state *m, uint32_t *node, uint64_t *until_ms, uint32_t out_triple[3])
+{
+    if (!m || !m->prepared_node) {
+        if (node)
+            *node = 0;
+        if (until_ms)
+            *until_ms = 0;
+        if (out_triple)
+            out_triple[0] = out_triple[1] = out_triple[2] = 0;
+        return 0;
+    }
+    if (node)
+        *node = m->prepared_node;
+    if (until_ms)
+        *until_ms = m->prepared_until_ms;
+    if (out_triple) {
+        out_triple[0] = m->prepared_triple[0];
+        out_triple[1] = m->prepared_triple[1];
+        out_triple[2] = m->prepared_triple[2];
+    }
+    return 1;
+}
+
+void meta_build_triple(uint32_t out[3])
+{
+    if (!out)
+        return;
+    out[0] = FORMAT_VERSION;
+    out[1] = META_SNAP_VERSION;
+    out[2] = PL_CL_VERSION;
+}
+
+void meta_set_max_level(struct meta_state *m, uint32_t max_level)
+{
+    if (m)
+        m->max_level = max_level ? max_level : META_LEVEL;
+}
+
+uint32_t meta_need_level(const struct meta_state *m) { return m ? m->need_level : 0; }
+
+int meta_cluster_version_can_raise(const struct meta_state *m, uint32_t target, uint32_t without_node,
+                                   uint32_t (*member_max_level)(const void *ctx, uint32_t node_id), const void *ctx,
+                                   char *why, size_t wn)
+{
+    if (!m || !m->initialised) {
+        if (why && wn)
+            snprintf(why, wn, "cluster is not initialised");
+        return 0;
+    }
+    if (target <= m->level) {
+        if (why && wn)
+            snprintf(why, wn, "target cluster version %u is not above current version %u", target, m->level);
+        return 0;
+    }
+    uint32_t cap = state_max_level(m);
+    if (target > cap) {
+        if (why && wn)
+            snprintf(why, wn, "target cluster version %u exceeds this build's max level %u", target, cap);
+        return 0;
+    }
+    if (without_node) {
+        const struct meta_member *wm = meta_member(m, without_node);
+        if (!wm) {
+            if (why && wn)
+                snprintf(why, wn, "--without node %u is not a member", without_node);
+            return 0;
+        }
+        if (wm->state != META_DOWN) {
+            if (why && wn)
+                snprintf(why, wn, "--without node %u is %s, not down", without_node, meta_member_state_name(wm->state));
+            return 0;
+        }
+    }
+    if (MUT(74) || meta_env_mutant(74)) /* cvraiseany: ignore members' reported max_level */
+        return 1;
+    for (uint32_t i = 0; i < m->nmembers; i++) {
+        const struct meta_member *mb = &m->members[i];
+        if (mb->state >= META_OUT)
+            continue;
+        if (without_node && mb->id == without_node && mb->state == META_DOWN)
+            continue;
+        uint32_t ml = member_max_level ? member_max_level(ctx, mb->id) : 0;
+        if (ml < target) {
+            if (why && wn)
+                snprintf(why, wn, "member %u reports max cluster version %u (need %u)", mb->id, ml, target);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* A user's blob is shared by every copy of the state (meta_copy runs once per entry: copying megabytes of users each
@@ -923,8 +1054,9 @@ static void put_settings(struct wr *w, const struct meta_settings *s)
 static void get_settings(struct rd *r, struct meta_settings *s)
 {
     uint32_t n = get32(r);
-    if (n != META_SETTINGS_WORDS) { /* the count of this build's fields: until 1.0 a change of them bumps the level (and re-inits), after it
-                    * a new field is a new op kind (the freeze rule at the head of this file) */
+    if (n != META_SETTINGS_WORDS) { /* the count of this build's fields: until 1.0 a settings-word change bumps
+                    * META_SNAP_VERSION (never level, which gates behaviour only within one compat triple, E37),
+                    * and after 1.0 a new field is a new op kind (the freeze rule at the head of meta.h) */
         r->bad = 1;
         return;
     }
@@ -1310,9 +1442,14 @@ static int text_ok(const char *s)
     return 1;
 }
 
-void meta_op_init(struct meta_entry *e, const uint8_t uuid[16], const struct meta_settings *s,
-                  const struct meta_member *first, int mode, uint32_t level)
+void meta_op_init_triple(struct meta_entry *e, const uint8_t uuid[16], const struct meta_settings *s,
+                         const struct meta_member *first, int mode, uint32_t level, const uint32_t triple[3])
 {
+    uint32_t def[3];
+    if (!triple) {
+        meta_build_triple(def);
+        triple = def;
+    }
     struct wr w;
     size_t st = op_begin(e, &w, META_OP_INIT);
     put(&w, uuid, 16);
@@ -1320,7 +1457,18 @@ void meta_op_init(struct meta_entry *e, const uint8_t uuid[16], const struct met
     put_member(&w, first);
     put8(&w, (uint8_t)mode);
     put32(&w, level);
+    put32(&w, triple[0]);
+    put32(&w, triple[1]);
+    put32(&w, triple[2]);
     op_end(e, st);
+}
+
+void meta_op_init(struct meta_entry *e, const uint8_t uuid[16], const struct meta_settings *s,
+                  const struct meta_member *first, int mode, uint32_t level)
+{
+    uint32_t triple[3];
+    meta_build_triple(triple);
+    meta_op_init_triple(e, uuid, s, first, mode, level, triple);
 }
 
 void meta_op_member_add(struct meta_entry *e, const struct meta_member *mb)
@@ -1813,6 +1961,37 @@ void meta_op_member_role(struct meta_entry *e, uint32_t node, uint8_t role)
     op_end(e, st);
 }
 
+void meta_op_cluster_version(struct meta_entry *e, uint32_t level)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_CLUSTER_VERSION);
+    put32(&w, level);
+    op_end(e, st);
+}
+
+void meta_op_node_prepare(struct meta_entry *e, uint32_t node_id, uint64_t until_ms, const uint32_t triple[3],
+                          uint32_t by_node)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_NODE_PREPARE);
+    put32(&w, node_id);
+    put64(&w, until_ms);
+    put32(&w, triple ? triple[0] : 0);
+    put32(&w, triple ? triple[1] : 0);
+    put32(&w, triple ? triple[2] : 0);
+    put32(&w, by_node);
+    op_end(e, st);
+}
+
+void meta_op_node_prepare_end(struct meta_entry *e, uint32_t node_id, uint8_t reason)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_NODE_PREPARE_END);
+    put32(&w, node_id);
+    put8(&w, reason);
+    op_end(e, st);
+}
+
 void meta_op_volume_force(struct meta_entry *e, const struct meta_volume *v, uint32_t node)
 {
     /* the leader's log may lack markers the old ISR committed: no orphan may be judged by it until the operator says
@@ -2165,26 +2344,37 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
         uint8_t uuid[16];
         struct meta_settings s;
         struct meta_member mb;
+        uint32_t triple[3];
         get(r, uuid, 16);
         get_settings(r, &s);
         get_member(r, &mb);
         uint8_t mode = get8(r);
         uint32_t level = get32(r);
+        triple[0] = get32(r);
+        triple[1] = get32(r);
+        triple[2] = get32(r);
         if (r->bad)
             return META_ERR_FORMAT;
         if (m->initialised)
             return META_ERR_STATE;
-        if (!settings_valid(&s) || (mode != META_MODE_REPLICATED && mode != META_MODE_SHARED) ||
-            level < 1 || level > META_LEVEL)
+        if (!settings_valid(&s) || (mode != META_MODE_REPLICATED && mode != META_MODE_SHARED) || level < 1 ||
+            !triple[0] || !triple[1] || !triple[2])
             return META_ERR_INVALID;
         int rc = insert_member(m, &mb);
         if (rc)
             return rc;
+        if (level > state_max_level(m) && !(MUT(76) || meta_env_mutant(76))) { /* cvapplyabove */
+            m->need_level = level;
+            return META_ERR_LEVEL;
+        }
         memcpy(m->uuid, uuid, 16);
         m->set = s;
         m->settings_version = 1;
         m->mode = mode;
         m->level = level;
+        m->triple[0] = triple[0];
+        m->triple[1] = triple[1];
+        m->triple[2] = triple[2];
         m->initialised = 1;
         for (uint32_t i = 0; i < m->nmembers; i++)
             m->members[i].capability = member_compute_cap(&m->members[i], m->set.log_on_hdd);
@@ -2258,6 +2448,12 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
             if (st == META_OUT || st == META_DESTROYED) {
                 mb->hold_until_ms = 0;
                 mb->hold_clock_ms = 0;
+                if (m->prepared_node == id) {
+                    m->prepared_node = 0;
+                    m->prepared_until_ms = 0;
+                    m->prepared_triple[0] = m->prepared_triple[1] = m->prepared_triple[2] = 0;
+                    m->prepared_by = 0;
+                }
             }
             if (st == META_DESTROYED) {
                 if (!MUT(61)) /* destroyedkeepreplace */
@@ -2365,8 +2561,8 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
         get_settings(r, &s);
         if (r->bad)
             return META_ERR_FORMAT;
-        int skip_cas = MUT(72) || meta_settings_env_mutant(72); /* settingsnocas */
-        int skip_any = MUT(71) || meta_settings_env_mutant(71); /* settingsany */
+        int skip_cas = MUT(72) || meta_env_mutant(72); /* settingsnocas */
+        int skip_any = MUT(71) || meta_env_mutant(71); /* settingsany */
         if (!skip_cas && expected_ver != m->settings_version)
             return META_ERR_STALE;
         if (!settings_valid(&s))
@@ -3569,6 +3765,68 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
         mb->role = role;
         return META_OK;
     }
+    case META_OP_CLUSTER_VERSION: {
+        uint32_t v = get32(r);
+        if (r->bad)
+            return META_ERR_FORMAT;
+        if (v < 1)
+            return META_ERR_INVALID;
+        if (v > state_max_level(m) && !(MUT(76) || meta_env_mutant(76))) { /* cvapplyabove */
+            m->need_level = v;
+            return META_ERR_LEVEL;
+        }
+        if (v <= m->level) {
+            if ((MUT(75) || meta_env_mutant(75)) && v < m->level) { /* cvlower: allows lowering cluster version */
+                m->level = v;
+                return META_OK;
+            }
+            return META_ERR_STALE;
+        }
+        m->level = v;
+        return META_OK;
+    }
+    case META_OP_NODE_PREPARE: {
+        uint32_t node_id = get32(r);
+        uint64_t until_ms = get64(r);
+        uint32_t triple[3];
+        triple[0] = get32(r);
+        triple[1] = get32(r);
+        triple[2] = get32(r);
+        uint32_t by_node = get32(r);
+        if (r->bad)
+            return META_ERR_FORMAT;
+        int32_t at = member_at(m, node_id);
+        if (at < 0)
+            return META_ERR_NOTFOUND;
+        if (m->members[at].state >= META_OUT)
+            return META_ERR_STATE;
+        if (!until_ms || triple[0] != m->triple[0] || triple[1] != m->triple[1] || triple[2] != m->triple[2])
+            return META_ERR_INVALID;
+        if (m->prepared_node && m->prepared_node != node_id && !(MUT(77) || meta_env_mutant(77))) /* metapreparetwo */
+            return META_ERR_EXISTS;
+        m->prepared_node = node_id;
+        m->prepared_until_ms = until_ms;
+        m->prepared_triple[0] = triple[0];
+        m->prepared_triple[1] = triple[1];
+        m->prepared_triple[2] = triple[2];
+        m->prepared_by = by_node;
+        return META_OK;
+    }
+    case META_OP_NODE_PREPARE_END: {
+        uint32_t node_id = get32(r);
+        uint8_t reason = get8(r);
+        if (r->bad || reason > META_PREP_END_LAST)
+            return META_ERR_FORMAT;
+        if (!node_id)
+            return META_ERR_INVALID;
+        if (!m->prepared_node || m->prepared_node != node_id)
+            return META_ERR_STATE;
+        m->prepared_node = 0;
+        m->prepared_until_ms = 0;
+        m->prepared_triple[0] = m->prepared_triple[1] = m->prepared_triple[2] = 0;
+        m->prepared_by = 0;
+        return META_OK;
+    }
     }
     return META_ERR_FORMAT; /* an operation this build does not know (head comment of meta.h) */
 }
@@ -3599,7 +3857,7 @@ int meta_entry_older(const void *data, size_t len)
     uint32_t magic = get32(&r);
     return (magic == ENTRY_MAGIC_V1 || magic == ENTRY_MAGIC_V2 || magic == ENTRY_MAGIC_V3 ||
             magic == ENTRY_MAGIC_V4 || magic == ENTRY_MAGIC_V5 || magic == ENTRY_MAGIC_V6 ||
-            magic == ENTRY_MAGIC_V7 || magic == ENTRY_MAGIC_V8) &&
+            magic == ENTRY_MAGIC_V7 || magic == ENTRY_MAGIC_V8 || magic == ENTRY_MAGIC_V9) &&
            !r.bad;
 }
 
@@ -3641,15 +3899,22 @@ int meta_apply(struct meta_state *m, uint64_t index, uint64_t term, const void *
         struct rd body = {r.p + r.off, n, 0, 0};
         r.off += n;
         rcs[i] = apply_op(&scratch, kind, &body, touched, &ntouched);
-        if (rcs[i] == META_ERR_FORMAT || (rcs[i] == META_OK && body.off != body.len)) {
+        if (rcs[i] == META_ERR_FORMAT || ((rcs[i] == META_OK || rcs[i] == META_ERR_LEVEL) && body.off != body.len)) {
             meta_free(&scratch);
             return META_ERR_FORMAT;
+        }
+        if (rcs[i] == META_ERR_LEVEL) {
+            uint32_t need = scratch.need_level;
+            meta_free(&scratch);
+            m->need_level = need;
+            return META_ERR_LEVEL;
         }
     }
     meta_free(m);
     *m = scratch;
     m->applied = index;
     m->applied_term = term;
+    m->need_level = 0;
     for (uint32_t i = 0; i < nres && i < nops; i++)
         res[i] = rcs[i];
     return META_OK;
@@ -3756,6 +4021,15 @@ static void encode_body(struct wr *w, const struct meta_state *m)
     put(w, m->uuid, 16);
     put8(w, m->mode);
     put32(w, m->level);
+    put32(w, m->triple[0]);
+    put32(w, m->triple[1]);
+    put32(w, m->triple[2]);
+    put32(w, m->prepared_node);
+    put64(w, m->prepared_until_ms);
+    put32(w, m->prepared_triple[0]);
+    put32(w, m->prepared_triple[1]);
+    put32(w, m->prepared_triple[2]);
+    put32(w, m->prepared_by);
     put64(w, m->restore_gen);
     put_settings(w, &m->set);
     put64(w, m->settings_version);
@@ -3991,15 +4265,31 @@ static int decode_body(struct rd *r, struct meta_state *m)
 {
     m->config_len = get32(r);
     if (m->config_len > META_CONFIG_MAX)
-        return -1;
+        return META_ERR_FORMAT;
     get(r, m->config, m->config_len);
     m->initialised = get8(r);
     get(r, m->uuid, 16);
     m->mode = get8(r);
     m->level = get32(r);
+    m->triple[0] = get32(r);
+    m->triple[1] = get32(r);
+    m->triple[2] = get32(r);
+    m->prepared_node = get32(r);
+    m->prepared_until_ms = get64(r);
+    m->prepared_triple[0] = get32(r);
+    m->prepared_triple[1] = get32(r);
+    m->prepared_triple[2] = get32(r);
+    m->prepared_by = get32(r);
     m->restore_gen = get64(r);
-    if (m->mode > META_MODE_SHARED || m->level > META_LEVEL) /* a level this build does not apply: never guess */
-        return -1;
+    if (r->bad || m->initialised > 1 || m->mode > META_MODE_SHARED)
+        return META_ERR_FORMAT;
+    if (m->initialised) {
+        if (!m->level || !m->triple[0] || !m->triple[1] || !m->triple[2])
+            return META_ERR_FORMAT;
+    } else if (m->level || m->triple[0] || m->triple[1] || m->triple[2] || m->prepared_node || m->prepared_until_ms ||
+               m->prepared_triple[0] || m->prepared_triple[1] || m->prepared_triple[2] || m->prepared_by) {
+        return META_ERR_FORMAT;
+    }
     get_settings(r, &m->set);
     m->settings_version = get64(r);
     if (m->initialised ? m->settings_version == 0 : m->settings_version != 0)
@@ -4033,6 +4323,17 @@ static int decode_body(struct rd *r, struct meta_state *m)
     }
     if (!r->bad && !stores_unique(m))
         r->bad = 1;
+    if (!r->bad) {
+        if (m->prepared_node) {
+            const struct meta_member *pm = meta_member(m, m->prepared_node);
+            if (!pm || pm->state >= META_OUT || !m->prepared_until_ms || m->prepared_triple[0] != m->triple[0] ||
+                m->prepared_triple[1] != m->triple[1] || m->prepared_triple[2] != m->triple[2])
+                r->bad = 1;
+        } else if (m->prepared_until_ms || m->prepared_triple[0] || m->prepared_triple[1] || m->prepared_triple[2] ||
+                   m->prepared_by) {
+            r->bad = 1;
+        }
+    }
     m->next_volume = get32(r);
     n = get32(r);
     if (r->bad || n > (r->len - r->off) / 16)
@@ -4133,15 +4434,21 @@ static int decode_body(struct rd *r, struct meta_state *m)
     if (!r->bad && users_uids_unique(m) != 0)
         return -1;
     if (get32(r) != 0) /* rules this build has no list for */
-        return -1;
-    return r->bad || r->off != r->len ? -1 : 0;
+        return META_ERR_FORMAT;
+    if (r->bad || r->off != r->len)
+        return META_ERR_FORMAT;
+    if (m->level > state_max_level(m) && !(MUT(76) || meta_env_mutant(76))) { /* cvapplyabove */
+        m->need_level = m->level;
+        return META_ERR_LEVEL;
+    }
+    return META_OK;
 }
 
 int meta_snapshot_decode(struct meta_state *m, const void *buf, size_t len)
 {
     const uint8_t *p = buf;
     uint32_t crc;
-    if (len < 28)
+    if (!p || len < 28)
         return META_ERR_FORMAT;
     memcpy(&crc, p + len - 4, 4);
     if (iso_crc32c(0, p, len - 4) != crc)
@@ -4151,14 +4458,22 @@ int meta_snapshot_decode(struct meta_state *m, const void *buf, size_t len)
         return META_ERR_FORMAT;
     struct meta_state t;
     meta_init(&t);
+    t.max_level = state_max_level(m);
     t.applied = get64(&r);
     t.applied_term = get64(&r);
-    if (decode_body(&r, &t) != 0) {
+    int drc = decode_body(&r, &t);
+    if (drc != META_OK) {
+        uint32_t need = t.need_level;
         meta_free(&t);
+        if (drc == META_ERR_LEVEL) {
+            m->need_level = need;
+            return META_ERR_LEVEL;
+        }
         return META_ERR_FORMAT;
     }
     meta_free(m);
     *m = t;
+    m->need_level = 0;
     return META_OK;
 }
 
@@ -4175,6 +4490,35 @@ uint32_t meta_snapshot_version(const void *buf, size_t len)
     magic = get32(&r);
     version = get32(&r);
     return magic == SNAP_MAGIC ? version : 0;
+}
+
+uint32_t meta_snapshot_level(const void *buf, size_t len)
+{
+    const uint8_t *p = buf;
+    uint32_t crc;
+    if (!p || len < 28)
+        return 0;
+    memcpy(&crc, p + len - 4, 4);
+    if (iso_crc32c(0, p, len - 4) != crc)
+        return 0;
+    struct rd r = {p, len - 4, 0, 0};
+    if (get32(&r) != SNAP_MAGIC || get32(&r) != SNAP_VERSION)
+        return 0;
+    (void)get64(&r); /* applied */
+    (void)get64(&r); /* applied_term */
+    uint32_t clen = get32(&r);
+    if (r.bad || clen > META_CONFIG_MAX || clen > r.len - r.off)
+        return 0;
+    r.off += clen;
+    uint8_t init = get8(&r);
+    if (16 > r.len - r.off)
+        return 0;
+    r.off += 16; /* uuid */
+    uint8_t mode = get8(&r);
+    uint32_t level = get32(&r);
+    if (r.bad || init > 1 || mode > META_MODE_SHARED || (!init && level))
+        return 0;
+    return level;
 }
 
 uint64_t meta_hash(const struct meta_state *m)
@@ -4601,8 +4945,44 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
 {
     if (prev->mode && next->mode != prev->mode)
         FAIL("the deployment's mode changed");
-    if (next->level < prev->level || next->restore_gen < prev->restore_gen)
-        FAIL("the level or the restore generation went down");
+    if (next->level < prev->level)
+        FAIL("cluster version went down (%u -> %u)", prev->level, next->level);
+    if (next->restore_gen < prev->restore_gen)
+        FAIL("the restore generation went down");
+    if (prev->initialised) {
+        if (next->triple[0] != prev->triple[0] || next->triple[1] != prev->triple[1] ||
+            next->triple[2] != prev->triple[2])
+            FAIL("compat triple changed after INIT (%u/%u/%u -> %u/%u/%u)", prev->triple[0], prev->triple[1],
+                 prev->triple[2], next->triple[0], next->triple[1], next->triple[2]);
+    }
+    if (next->initialised) {
+        if (!next->level)
+            FAIL("initialised cluster has cluster version 0");
+        if (!next->triple[0] || !next->triple[1] || !next->triple[2])
+            FAIL("initialised cluster has zero compat triple (%u/%u/%u)", next->triple[0], next->triple[1],
+                 next->triple[2]);
+    } else if (next->level || next->triple[0] || next->triple[1] || next->triple[2] || next->prepared_node ||
+               next->prepared_until_ms || next->prepared_triple[0] || next->prepared_triple[1] ||
+               next->prepared_triple[2] || next->prepared_by) {
+        FAIL("uninitialised cluster has version, triple or prepared state set");
+    }
+    if (next->prepared_node) {
+        const struct meta_member *pm = meta_member(next, next->prepared_node);
+        if (!pm)
+            FAIL("prepared member %u does not exist", next->prepared_node);
+        if (pm->state >= META_OUT)
+            FAIL("prepared member %u is %s", next->prepared_node, meta_member_state_name(pm->state));
+        if (!next->prepared_until_ms)
+            FAIL("prepared member %u has until_ms 0", next->prepared_node);
+        if (next->prepared_triple[0] != next->triple[0] || next->prepared_triple[1] != next->triple[1] ||
+            next->prepared_triple[2] != next->triple[2])
+            FAIL("prepared member %u triple (%u/%u/%u) differs from cluster triple (%u/%u/%u)", next->prepared_node,
+                 next->prepared_triple[0], next->prepared_triple[1], next->prepared_triple[2], next->triple[0],
+                 next->triple[1], next->triple[2]);
+    } else if (next->prepared_until_ms || next->prepared_triple[0] || next->prepared_triple[1] ||
+               next->prepared_triple[2] || next->prepared_by) {
+        FAIL("prepared fields set without prepared_node");
+    }
     if (next->settings_version < prev->settings_version)
         FAIL("settings_version went down (%llu -> %llu)", (unsigned long long)prev->settings_version,
              (unsigned long long)next->settings_version);

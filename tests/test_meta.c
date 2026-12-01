@@ -27,8 +27,10 @@
 #include "raft/raft_sim.h"
 #include "raft/raft_wire.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include "watchdog.h"
+#include <limits.h>
 #include <stdarg.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -559,7 +561,9 @@ static void test_state_machine(void)
         uint8_t *him;
         size_t hlen;
         meta_snapshot_encode(&hi, &him, &hlen);
-        CHECK(meta_snapshot_decode(&back, him, hlen) == META_ERR_FORMAT && meta_hash(&back) == h);
+        CHECK(meta_snapshot_decode(&back, him, hlen) == META_ERR_LEVEL &&
+              meta_need_level(&back) == META_LEVEL + 1 &&
+              meta_snapshot_level(him, hlen) == META_LEVEL + 1 && meta_hash(&back) == h);
         free(him);
         meta_free(&hi);
     }
@@ -855,7 +859,7 @@ static void test_replica_set(void)
         uint8_t *img;
         size_t len;
         meta_snapshot_encode(&m, &img, &len);
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 12);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 13);
         struct meta_state back;
         meta_init(&back);
         CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
@@ -881,8 +885,10 @@ static void test_replica_set(void)
     {
         meta_op_replica_reset(&e, 2, 3, 3, 7200);
         meta_entry_finish(&e);
-        CHECK(e.len >= 8 && !meta_entry_older(e.buf, e.len) && memcmp(e.buf, "TME9", 4) == 0);
+        CHECK(e.len >= 8 && !meta_entry_older(e.buf, e.len) && memcmp(e.buf, "TMEA", 4) == 0);
         uint64_t h = meta_hash(&m);
+        memcpy(e.buf, "TME9", 4);
+        CHECK(meta_entry_older(e.buf, e.len));
         memcpy(e.buf, "TME8", 4);
         CHECK(meta_entry_older(e.buf, e.len));
         memcpy(e.buf, "TME7", 4);
@@ -3256,7 +3262,7 @@ static void test_r14_settings(void)
         uint8_t *img = NULL;
         size_t len = 0;
         CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 12);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 13);
         struct meta_state back;
         meta_init(&back);
         CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
@@ -3275,6 +3281,525 @@ static void test_r14_settings(void)
 
     meta_entry_free(&e);
     meta_free(&m);
+}
+
+static uint32_t p1_level_map_cb(const void *ctx, uint32_t node_id)
+{
+    const uint32_t *lv = ctx;
+    return node_id < 16 ? lv[node_id] : 0;
+}
+
+/* P1 (E37, E38): recorded compat triple, CLUSTER_VERSION (raise, never lower, META_ERR_LEVEL above max_level),
+ * NODE_PREPARE / NODE_PREPARE_END, accessors, meta_check_step invariants, and snapshot v13 round-trip. */
+static void test_p1_meta(void)
+{
+    struct meta_state m, prev;
+    struct meta_entry e;
+    struct meta_settings s;
+    struct meta_member mb;
+    uint8_t uuid[16] = {0x51, 0x52, 0x53, 0x54};
+    int res[16];
+    char why[256];
+    uint32_t btr[3], tr[3];
+    meta_build_triple(btr);
+    CHECK(btr[0] > 0 && btr[1] == META_SNAP_VERSION && btr[2] > 0);
+
+    meta_entry_init(&e);
+    meta_settings_default(&s);
+
+    /* 1. INIT with invalid triple or level > max_level */
+    meta_init(&m);
+    member(&mb, 1);
+    {
+        uint32_t bad_tr[3] = {btr[0], 0, btr[2]};
+        meta_op_init_triple(&e, uuid, &s, &mb, META_MODE_REPLICATED, META_LEVEL, bad_tr);
+        CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_ERR_INVALID && !m.initialised);
+
+        /* Invalid first member must refuse identically (META_ERR_INVALID) even when level > max_level */
+        struct meta_member bad_mb = mb;
+        bad_mb.id = 0;
+        meta_op_init_triple(&e, uuid, &s, &bad_mb, META_MODE_REPLICATED, META_LEVEL + 1, btr);
+        CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_ERR_INVALID && !m.initialised &&
+              meta_need_level(&m) == 0);
+
+        meta_op_init_triple(&e, uuid, &s, &mb, META_MODE_REPLICATED, META_LEVEL + 1, btr);
+        CHECK(apply1(&m, &e, res, 8) == META_ERR_LEVEL && meta_need_level(&m) == META_LEVEL + 1 && !m.initialised);
+
+        /* Custom valid triple succeeds and is preserved by meta_triple */
+        uint32_t custom_tr[3] = {10, 13, 11};
+        meta_op_init_triple(&e, uuid, &s, &mb, META_MODE_REPLICATED, META_LEVEL, custom_tr);
+        CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK && m.initialised);
+        CHECK(meta_cluster_version(&m) == META_LEVEL && meta_need_level(&m) == 0);
+        meta_triple(&m, tr);
+        CHECK(tr[0] == 10 && tr[1] == 13 && tr[2] == 11);
+    }
+    meta_free(&m);
+
+    /* 2. Default meta_op_init records build triple; add members 2 and 3 */
+    init_cluster(&m, &e, META_MODE_REPLICATED, 3);
+    meta_triple(&m, tr);
+    CHECK(tr[0] == btr[0] && tr[1] == btr[1] && tr[2] == btr[2]);
+    CHECK(meta_cluster_version(&m) == META_LEVEL);
+    uint32_t pnode = 99;
+    uint64_t puntil = 99;
+    uint32_t ptr[3] = {9, 9, 9};
+    CHECK(meta_prepared(&m, &pnode, &puntil, ptr) == 0 && pnode == 0 && puntil == 0 && ptr[0] == 0 && ptr[1] == 0 &&
+          ptr[2] == 0);
+
+    /* 3. CLUSTER_VERSION above default META_LEVEL -> META_ERR_LEVEL, state untouched */
+    {
+        uint64_t h_before = meta_hash(&m), app_before = m.applied;
+        meta_op_cluster_version(&e, META_LEVEL + 1);
+        CHECK(apply1(&m, &e, res, 8) == META_ERR_LEVEL);
+        CHECK(meta_need_level(&m) == META_LEVEL + 1 && meta_cluster_version(&m) == META_LEVEL &&
+              m.applied == app_before && meta_hash(&m) == h_before);
+    }
+
+    /* 4. Raise to 2 when max_level == 2; refuse equal/lower/0/above-max */
+    meta_set_max_level(&m, 2);
+    {
+        uint32_t lv[16] = {0};
+        lv[1] = 1;
+        lv[2] = 2;
+        lv[3] = 2;
+        /* Member 1 still at 1: must refuse raise (catches MUT(74) cvraiseany) */
+        CHECK(meta_cluster_version_can_raise(&m, 2, 0, p1_level_map_cb, lv, why, sizeof why) == 0);
+        CHECK(strstr(why, "member 1") != NULL);
+        /* --without 1 refused while member 1 is UP */
+        CHECK(meta_cluster_version_can_raise(&m, 2, 1, p1_level_map_cb, lv, why, sizeof why) == 0);
+        /* Mark member 1 DOWN: still refused without --without, allowed with --without 1 */
+        meta_op_member_state(&e, 1, META_DOWN, 1, META_DOWN_TIMEOUT, 1000, 2000);
+        CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK);
+        CHECK(meta_cluster_version_can_raise(&m, 2, 0, p1_level_map_cb, lv, why, sizeof why) == 0);
+        CHECK(meta_cluster_version_can_raise(&m, 2, 1, p1_level_map_cb, lv, why, sizeof why) == 1);
+        /* Mark member 1 OUT: allowed even without --without */
+        meta_op_member_state(&e, 1, META_OUT, 1, META_DOWN_NONE, 0, 0);
+        CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK);
+        CHECK(meta_cluster_version_can_raise(&m, 2, 0, p1_level_map_cb, lv, why, sizeof why) == 1);
+        /* Bring member 1 back UP and upgrade its reported level to 2 */
+        meta_op_member_state(&e, 1, META_UP, 2, META_DOWN_NONE, 0, 0);
+        CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK);
+        CHECK(meta_cluster_version_can_raise(&m, 2, 0, p1_level_map_cb, lv, why, sizeof why) == 0);
+        lv[1] = 2;
+        CHECK(meta_cluster_version_can_raise(&m, 2, 0, p1_level_map_cb, lv, why, sizeof why) == 1);
+        CHECK(meta_cluster_version_can_raise(&m, 3, 0, p1_level_map_cb, lv, why, sizeof why) == 0);
+    }
+
+    meta_copy(&prev, &m);
+    meta_op_cluster_version(&e, 0); /* invalid */
+    meta_op_cluster_version(&e, 1); /* stale (== current) */
+    meta_op_cluster_version(&e, 2); /* valid raise */
+    meta_op_cluster_version(&e, 2); /* stale (== new current) */
+    meta_op_cluster_version(&e, 1); /* lower: must be refused (catches MUT(75) cvlower) */
+    CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_ERR_INVALID && res[1] == META_ERR_STALE &&
+          res[2] == META_OK && res[3] == META_ERR_STALE && res[4] == META_ERR_STALE);
+    CHECK(meta_cluster_version(&m) == 2 && meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+
+    /* Above max_level == 2 returns META_ERR_LEVEL (catches MUT(76) cvapplyabove) */
+    {
+        uint64_t h_before = meta_hash(&m), app_before = m.applied;
+        meta_op_cluster_version(&e, 3);
+        CHECK(apply1(&m, &e, res, 8) == META_ERR_LEVEL && meta_need_level(&m) == 3 && meta_cluster_version(&m) == 2 &&
+              m.applied == app_before && meta_hash(&m) == h_before);
+    }
+
+    /* Snapshot at level 2 refused with META_ERR_LEVEL by max_level 1 build, accepted by max_level 2 build */
+    {
+        uint8_t *img = NULL;
+        size_t len = 0;
+        CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
+        CHECK(meta_snapshot_level(img, len) == 2);
+        struct meta_state old_bin, new_bin;
+        meta_init(&old_bin); /* max_level == META_LEVEL (1) */
+        CHECK(meta_snapshot_decode(&old_bin, img, len) == META_ERR_LEVEL && meta_need_level(&old_bin) == 2 &&
+              !old_bin.initialised);
+        meta_init(&new_bin);
+        meta_set_max_level(&new_bin, 2);
+        CHECK(meta_snapshot_decode(&new_bin, img, len) == META_OK && meta_cluster_version(&new_bin) == 2 &&
+              meta_need_level(&new_bin) == 0 && meta_hash(&new_bin) == meta_hash(&m));
+        CHECK(meta_snapshot_decode(&old_bin, NULL, 100) == META_ERR_FORMAT);
+
+        /* Truncated or corrupt snapshot with level = 99 (and valid CRC) must return META_ERR_FORMAT, not META_ERR_LEVEL */
+        size_t hdr_clen = 0;
+        {
+            uint32_t cl;
+            memcpy(&cl, img + 24, 4);
+            hdr_clen = cl;
+        }
+        size_t init_off = 28 + hdr_clen;
+        size_t level_off = init_off + 1 + 16 + 1;
+        /* Case A: truncated body with level = 99 and valid CRC */
+        size_t tlen = level_off + 4 + 4; /* ends right after level, plus 4-byte CRC */
+        uint8_t *trunc = malloc(tlen);
+        memcpy(trunc, img, level_off + 4);
+        uint32_t lv99 = 99;
+        memcpy(trunc + level_off, &lv99, 4);
+        uint32_t crc = iso_crc32c(0, trunc, tlen - 4);
+        memcpy(trunc + tlen - 4, &crc, 4);
+        struct meta_state chk;
+        meta_init(&chk);
+        CHECK(meta_snapshot_decode(&chk, trunc, tlen) == META_ERR_FORMAT && meta_need_level(&chk) == 0);
+        free(trunc);
+        /* Case B: full-length snapshot with level = 99 and trailing garbage byte (+ valid CRC) -> META_ERR_FORMAT */
+        uint8_t *extra = malloc(len + 1);
+        memcpy(extra, img, len - 4);
+        memcpy(extra + level_off, &lv99, 4);
+        extra[len - 4] = 0x5a;
+        crc = iso_crc32c(0, extra, len - 3);
+        memcpy(extra + len - 3, &crc, 4);
+        CHECK(meta_snapshot_decode(&chk, extra, len + 1) == META_ERR_FORMAT && meta_need_level(&chk) == 0);
+        free(extra);
+        /* Case C: initialised == 0 (or > 1) with level = 99 -> meta_snapshot_level returns 0 and decode returns FORMAT */
+        uint8_t *bad_init = malloc(len);
+        memcpy(bad_init, img, len);
+        bad_init[init_off] = 0;
+        memcpy(bad_init + level_off, &lv99, 4);
+        crc = iso_crc32c(0, bad_init, len - 4);
+        memcpy(bad_init + len - 4, &crc, 4);
+        CHECK(meta_snapshot_level(bad_init, len) == 0);
+        CHECK(meta_snapshot_decode(&chk, bad_init, len) == META_ERR_FORMAT && meta_need_level(&chk) == 0);
+        bad_init[init_off] = 2;
+        crc = iso_crc32c(0, bad_init, len - 4);
+        memcpy(bad_init + len - 4, &crc, 4);
+        CHECK(meta_snapshot_level(bad_init, len) == 0);
+        CHECK(meta_snapshot_decode(&chk, bad_init, len) == META_ERR_FORMAT && meta_need_level(&chk) == 0);
+        free(bad_init);
+        meta_free(&chk);
+
+        meta_free(&old_bin);
+        meta_free(&new_bin);
+        free(img);
+    }
+
+    /* 5. NODE_PREPARE and NODE_PREPARE_END (pure deterministic, at most one prepared member, same-triple E38) */
+    meta_copy(&prev, &m);
+    meta_op_node_prepare(&e, 99, 1000, btr, 1); /* unknown member */
+    meta_op_node_prepare(&e, 2, 0, btr, 1);     /* zero until_ms */
+    {
+        uint32_t bad_tr[3] = {0, btr[1], btr[2]};
+        meta_op_node_prepare(&e, 2, 1000, bad_tr, 1); /* zero triple component */
+        uint32_t diff_tr[3] = {btr[0], btr[1] + 1, btr[2]};
+        meta_op_node_prepare(&e, 2, 1000, diff_tr, 1); /* mismatched compat triple (E38 window upgrade) */
+    }
+    meta_op_node_prepare(&e, 2, 123456789ull, btr, 1); /* valid (even a small timestamp: apply never reads clock) */
+    meta_op_node_prepare(&e, 3, 123456999ull, btr, 1); /* second prepared member: refused (catches MUT(77) metapreparetwo) */
+    CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_ERR_NOTFOUND && res[1] == META_ERR_INVALID &&
+          res[2] == META_ERR_INVALID && res[3] == META_ERR_INVALID && res[4] == META_OK && res[5] == META_ERR_EXISTS);
+    CHECK(meta_prepared(&m, &pnode, &puntil, ptr) == 1 && pnode == 2 && puntil == 123456789ull && ptr[0] == btr[0] &&
+          ptr[1] == btr[1] && ptr[2] == btr[2] && m.prepared_by == 1);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+
+    /* Re-prepare same member updates until_ms; end for wrong member refused; invalid reason -> FORMAT */
+    meta_op_node_prepare(&e, 2, 555555555ull, btr, 3);
+    meta_op_node_prepare_end(&e, 3, META_PREP_END_DONE); /* wrong node */
+    meta_op_node_prepare_end(&e, 0, META_PREP_END_DONE); /* node 0 */
+    CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK && res[1] == META_ERR_STATE &&
+          res[2] == META_ERR_INVALID);
+    CHECK(meta_prepared(&m, &pnode, &puntil, ptr) == 1 && pnode == 2 && puntil == 555555555ull && m.prepared_by == 3);
+    meta_op_node_prepare_end(&e, 2, META_PREP_END_LAST + 1); /* invalid reason -> FORMAT */
+    CHECK(apply1(&m, &e, res, 8) == META_ERR_FORMAT);
+
+    /* Snapshot v13 round-trip preserves prepared state and triple; v12 refused naming both */
+    {
+        uint8_t *img = NULL;
+        size_t len = 0;
+        CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
+        CHECK(meta_snapshot_version(img, len) == 13);
+        struct meta_state back;
+        meta_init(&back);
+        meta_set_max_level(&back, 2);
+        CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
+        CHECK(meta_prepared(&back, &pnode, &puntil, ptr) == 1 && pnode == 2 && puntil == 555555555ull &&
+              ptr[0] == btr[0] && ptr[1] == btr[1] && ptr[2] == btr[2] && back.prepared_by == 3);
+        uint32_t v12 = 12;
+        memcpy(img + 4, &v12, 4);
+        uint32_t crc = iso_crc32c(0, img, len - 4);
+        memcpy(img + len - 4, &crc, 4);
+        CHECK(meta_snapshot_version(img, len) == 12 && meta_snapshot_decode(&back, img, len) == META_ERR_FORMAT);
+        free(img);
+        meta_free(&back);
+    }
+
+    /* End for prepared member succeeds; second end refused */
+    meta_op_node_prepare_end(&e, 2, META_PREP_END_DONE);
+    meta_op_node_prepare_end(&e, 2, META_PREP_END_CANCEL);
+    CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK && res[1] == META_ERR_STATE);
+    CHECK(meta_prepared(&m, &pnode, &puntil, ptr) == 0 && pnode == 0 && puntil == 0);
+
+    /* Transitioning prepared member to OUT clears prepared state; preparing OUT/DESTROYED member refused */
+    meta_op_node_prepare(&e, 3, 999999ull, btr, 1);
+    CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK && m.prepared_node == 3);
+    meta_copy(&prev, &m);
+    meta_op_member_state(&e, 3, META_OUT, 1, META_DOWN_NONE, 0, 0);
+    CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_OK && m.prepared_node == 0);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    meta_op_node_prepare(&e, 3, 999999ull, btr, 1); /* OUT: refused */
+    meta_op_member_state(&e, 3, META_DESTROYED, 1, META_DOWN_NONE, 0, 0);
+    meta_op_node_prepare(&e, 3, 999999ull, btr, 1); /* DESTROYED: refused */
+    CHECK(apply1(&m, &e, res, 8) == META_OK && res[0] == META_ERR_STATE && res[1] == META_OK &&
+          res[2] == META_ERR_STATE);
+
+    /* 6. meta_check_step invariants directly */
+    {
+        struct meta_state bad;
+        meta_copy(&bad, &m);
+        bad.level = 1; /* lowered from 2 */
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+
+        meta_copy(&bad, &m);
+        bad.triple[2]++; /* triple changed after INIT */
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+
+        meta_copy(&bad, &m);
+        bad.prepared_node = 3; /* DESTROYED member */
+        bad.prepared_until_ms = 1000;
+        bad.prepared_triple[0] = btr[0];
+        bad.prepared_triple[1] = btr[1];
+        bad.prepared_triple[2] = btr[2];
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        bad.prepared_node = 999; /* unknown member */
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        bad.prepared_node = 2; /* valid UP member, but mismatched prepared_triple */
+        bad.prepared_triple[0] = btr[0];
+        bad.prepared_triple[1] = btr[1] + 1;
+        bad.prepared_triple[2] = btr[2];
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        bad.prepared_node = 0; /* until_ms set without prepared_node */
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+    }
+
+    meta_entry_free(&e);
+    meta_free(&m);
+}
+
+/* Deterministic state used to produce and verify tests/data/meta-snap-vN.bin (fixed uuid, members, disks, volumes,
+ * slots, users, and one prepared member). */
+static void build_golden_state(struct meta_state *m)
+{
+    struct meta_entry e;
+    struct meta_settings s;
+    struct meta_member mb;
+    int res[16];
+    uint8_t uuid[16] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+    uint32_t triple[3];
+    meta_build_triple(triple);
+
+    meta_init(m);
+    meta_entry_init(&e);
+    meta_settings_default(&s);
+
+    /* Raft config: 3 voters (nodes 1, 2, 3) */
+    raft_config cfg = {0};
+    cfg.n = 3;
+    cfg.m[0] = (raft_member){.id = 1, .learner = false};
+    cfg.m[1] = (raft_member){.id = 2, .learner = false};
+    cfg.m[2] = (raft_member){.id = 3, .learner = false};
+    uint8_t cbuf[META_CONFIG_MAX];
+    size_t clen = raft_config_encode(&cfg, cbuf, sizeof cbuf);
+    meta_apply_other(m, 1, 1, cbuf, clen);
+
+    /* INIT + members 1..7 */
+    member(&mb, 1);
+    mb.ident[0] = 0xa1;
+    meta_op_init_triple(&e, uuid, &s, &mb, META_MODE_REPLICATED, META_LEVEL, triple);
+    for (uint32_t id = 2; id <= 7; id++) {
+        member(&mb, id);
+        mb.ident[0] = (uint8_t)(0xa0 + id);
+        meta_op_member_add(&e, &mb);
+    }
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK);
+
+    /* Disks */
+    for (uint32_t id = 1; id <= 6; id++) {
+        struct meta_disk d_nvme = make_disk(100 + id, META_DISK_NVME, META_DISK_USE_ALL);
+        struct meta_disk d_hdd = make_disk(200 + id, META_DISK_HDD, META_DISK_USE_CHUNK);
+        meta_op_store_add(&e, id, &d_nvme);
+        meta_op_store_add(&e, id, &d_hdd);
+    }
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK);
+
+    /* Member 7 DOWN with fixed clock; member 6 held */
+    meta_op_member_state(&e, 7, META_DOWN, 1, META_DOWN_TIMEOUT, 1700000000000ull, 1700000005000ull);
+    meta_op_node_hold(&e, 6, 1700001800000ull, 1700000005000ull);
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK);
+
+    /* Volumes: v0 (replicas=3) and v1 (ec=4+2) */
+    uint32_t rep_nodes[3] = {1, 2, 3};
+    uint32_t ec_stripe[6] = {1, 2, 3, 4, 5, 6};
+    vol_add(&e, META_VOL_REPLICATED, 0, "v0", 1, rep_nodes, 3);
+    ec_add(&e, 1, "v1", 2, rep_nodes, 3, META_VOL_REPLICATED, 4, 2, ec_stripe, 6);
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK);
+
+    /* Slots: [0..32767] -> v0, [32768..65535] -> v1, plus a pending move on slot 42 */
+    meta_op_slot_home(&e, 0, 32768, 0);
+    meta_op_slot_home(&e, 32768, 32768, 1);
+    meta_op_slot_move_pending(&e, 42, 0, 1);
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK && res[2] == META_OK);
+
+    /* Users */
+    static const uint8_t u1[] = "\0\0\0\0alice-golden";
+    static const uint8_t u2[] = "\0\0\0\0bob-golden";
+    meta_op_user_put(&e, "alice", 0, u1, (uint32_t)(sizeof u1 - 1));
+    meta_op_user_put(&e, "bob", 0, u2, (uint32_t)(sizeof u2 - 1));
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK);
+
+    /* One prepared member (node 2, prepared by node 1) */
+    meta_op_node_prepare(&e, 2, 1700001800000ull, triple, 1);
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK);
+
+    meta_entry_free(&e);
+}
+
+static int write_golden_snapshot(const char *path)
+{
+    struct meta_state m;
+    build_golden_state(&m);
+    if (failures) {
+        meta_free(&m);
+        return 1;
+    }
+    uint8_t *img = NULL;
+    size_t len = 0;
+    if (meta_snapshot_encode(&m, &img, &len) != META_OK) {
+        fprintf(stderr, "test_meta: --golden encode failed\n");
+        meta_free(&m);
+        return 1;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "test_meta: cannot open %s for writing: %s\n", path, strerror(errno));
+        free(img);
+        meta_free(&m);
+        return 1;
+    }
+    int ok = fwrite(img, 1, len, f) == len && fflush(f) == 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    free(img);
+    meta_free(&m);
+    if (!ok) {
+        fprintf(stderr, "test_meta: write failed for %s\n", path);
+        return 1;
+    }
+    printf("wrote golden metadata snapshot v%d (%zu bytes) to %s\n", META_SNAP_VERSION, len, path);
+    return 0;
+}
+
+static void find_tests_data_dir(const char *argv0, char *out, size_t cap)
+{
+    struct stat st;
+    if (argv0) {
+        const char *sl = strrchr(argv0, '/');
+        if (sl) {
+            size_t dlen = (size_t)(sl - argv0);
+            if (dlen + 16 < cap) {
+                snprintf(out, cap, "%.*s/../tests/data", (int)dlen, argv0);
+                if (stat(out, &st) == 0 && S_ISDIR(st.st_mode))
+                    return;
+            }
+        }
+    }
+    if (stat("tests/data", &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(out, cap, "tests/data");
+        return;
+    }
+    snprintf(out, cap, "tests/data");
+}
+
+static void test_golden_snapshot(const char *argv0)
+{
+    char ddir[PATH_MAX];
+    find_tests_data_dir(argv0, ddir, sizeof ddir);
+    DIR *dp = opendir(ddir);
+    if (!dp) {
+        fprintf(stderr, "FAIL %s:%d: cannot open %s: %s (add tests/data/meta-snap-v%d.bin)\n", __FILE__, __LINE__, ddir,
+                strerror(errno), META_SNAP_VERSION);
+        failures++;
+        return;
+    }
+    uint32_t newest = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *name = de->d_name;
+        if (strncmp(name, "meta-snap-v", 11) != 0)
+            continue;
+        char *end = NULL;
+        unsigned long v = strtoul(name + 11, &end, 10);
+        if (end && end != name + 11 && strcmp(end, ".bin") == 0 && v > 0 && v <= UINT32_MAX) {
+            if ((uint32_t)v > newest)
+                newest = (uint32_t)v;
+        }
+    }
+    closedir(dp);
+    if (newest != META_SNAP_VERSION) {
+        fprintf(stderr, "FAIL %s:%d: META_SNAP_VERSION is %d, newest golden is v%u: add tests/data/meta-snap-v%d.bin\n",
+                __FILE__, __LINE__, META_SNAP_VERSION, newest, META_SNAP_VERSION);
+        failures++;
+        return;
+    }
+    char gpath[PATH_MAX + 64];
+    snprintf(gpath, sizeof gpath, "%s/meta-snap-v%d.bin", ddir, META_SNAP_VERSION);
+    FILE *f = fopen(gpath, "rb");
+    if (!f) {
+        fprintf(stderr, "FAIL %s:%d: cannot open %s: %s (add tests/data/meta-snap-v%d.bin)\n", __FILE__, __LINE__,
+                gpath, strerror(errno), META_SNAP_VERSION);
+        failures++;
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    CHECK(sz > 28);
+    if (sz <= 28) {
+        fclose(f);
+        return;
+    }
+    uint8_t *raw = malloc((size_t)sz);
+    CHECK(raw != NULL && fread(raw, 1, (size_t)sz, f) == (size_t)sz);
+    fclose(f);
+
+    CHECK(meta_snapshot_version(raw, (size_t)sz) == META_SNAP_VERSION);
+    CHECK(meta_snapshot_level(raw, (size_t)sz) == META_LEVEL);
+
+    struct meta_state dec;
+    meta_init(&dec);
+    CHECK(meta_snapshot_decode(&dec, raw, (size_t)sz) == META_OK);
+    CHECK(dec.initialised && meta_cluster_version(&dec) == META_LEVEL && dec.nmembers == 7 && dec.nvolumes == 2 &&
+          dec.nusers == 2 && dec.npend == 1 && dec.slot_home[0] == 0 && dec.slot_home[32768] == 1);
+    uint32_t tr[3], btr[3], pn = 0, ptr[3] = {0};
+    uint64_t pu = 0;
+    meta_build_triple(btr);
+    meta_triple(&dec, tr);
+    CHECK(tr[0] == btr[0] && tr[1] == btr[1] && tr[2] == btr[2]);
+    CHECK(meta_prepared(&dec, &pn, &pu, ptr) == 1 && pn == 2 && pu == 1700001800000ull && ptr[0] == btr[0] &&
+          ptr[1] == btr[1] && ptr[2] == btr[2] && dec.prepared_by == 1);
+
+    /* Re-encode must be byte-identical to the golden file on disk */
+    uint8_t *reenc = NULL;
+    size_t reenc_len = 0;
+    CHECK(meta_snapshot_encode(&dec, &reenc, &reenc_len) == META_OK);
+    CHECK(reenc_len == (size_t)sz && memcmp(reenc, raw, reenc_len) == 0);
+
+    /* Patching the golden snapshot to v12 (META_SNAP_VERSION - 1) must be refused while naming both versions */
+    uint8_t *old = malloc((size_t)sz);
+    memcpy(old, raw, (size_t)sz);
+    uint32_t oldv = META_SNAP_VERSION - 1;
+    memcpy(old + 4, &oldv, 4);
+    uint32_t crc = iso_crc32c(0, old, (size_t)sz - 4);
+    memcpy(old + (size_t)sz - 4, &crc, 4);
+    CHECK(meta_snapshot_version(old, (size_t)sz) == oldv);
+    CHECK(meta_snapshot_decode(&dec, old, (size_t)sz) == META_ERR_FORMAT);
+    free(old);
+    free(reenc);
+    free(raw);
+    meta_free(&dec);
 }
 
 static void test_shared(void)
@@ -4424,6 +4949,8 @@ struct snode {
     raft_term pend_term;
     struct mlog prelog; /* the log as it was when an install message arrived: what a reset cut short leaves a prefix of */
     raft_index ack_floor; /* what this server held durably and a cut install must not make it forget (I1) */
+    uint32_t max_level;   /* P1 mixed-level simulation: highest cluster version this server accepts */
+    int stopped_level;    /* 1 if this node stopped after META_ERR_LEVEL */
 };
 
 enum { EV_MSG, EV_SYNC, EV_HARD };
@@ -4476,7 +5003,19 @@ struct msim {
     size_t ndrops, dropcap;
     char (*uid_name)[8]; /* uid -> the one user it names, ever */
     uint32_t uid_cap;
+    /* P1 mixed-level simulation: some members start at max_level 1 while others run 2, upgrading at upgrade_at */
+    uint32_t member_max_level[16];
+    uint64_t upgrade_at;
+    int upgraded;
+    uint64_t cv_raises;
+    uint64_t prep_ops;
 };
+
+static uint32_t sim_member_max_level(const void *ctx, uint32_t node_id)
+{
+    const struct msim *s = ctx;
+    return node_id < 16 ? s->member_max_level[node_id] : 0;
+}
 
 static void sim_fail(struct msim *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void sim_fail(struct msim *s, const char *fmt, ...)
@@ -4576,6 +5115,9 @@ static void record(struct msim *s, struct snode *nd, const struct meta_state *be
     if (i > s->applied_max)
         s->applied_max = i;
     char why[256];
+    if (nd->sm.level > nd->max_level)
+        sim_fail(s, "node %u (max_level %u) holds cluster version %u at index %" PRIu64, nd->id, nd->max_level,
+                 nd->sm.level, i);
     if (before && meta_check_step(before, &nd->sm, why, sizeof why))
         sim_fail(s, "node %u, index %" PRIu64 ": %s", nd->id, i, why);
     check_users(s, nd, before);
@@ -4693,7 +5235,8 @@ static void check_one_op(struct msim *s, struct snode *nd, uint64_t index, uint3
          kind == META_OP_NODE_HOLD || kind == META_OP_NODE_REPLACE || kind == META_OP_VOLUME_REDUNDANCY ||
          kind == META_OP_VOLUME_CONV_STEP || kind == META_OP_VOLUME_CONV_CANCEL || kind == META_OP_VOLUME_LIVE_OBJS ||
          kind == META_OP_STORE_ADD || kind == META_OP_STORE_CLASS || kind == META_OP_STORE_STATE ||
-         kind == META_OP_MEMBER_ROLE || kind == META_OP_SETTINGS) &&
+         kind == META_OP_MEMBER_ROLE || kind == META_OP_SETTINGS || kind == META_OP_CLUSTER_VERSION ||
+         kind == META_OP_NODE_PREPARE || kind == META_OP_NODE_PREPARE_END) &&
         meta_check_step(pre, at, why, sizeof why))
         sim_fail(s, "node %u, index %" PRIu64 ", op %u (kind %u) on its own: %s", nd->id, index, k, kind, why);
 }
@@ -4854,6 +5397,37 @@ static void check_named(struct msim *s, struct snode *nd, const struct meta_stat
                 sim_fail(s, "node %u, index %" PRIu64 ": MEMBER_ROLE on member %u to %u (cap %u) was applied illegally",
                          nd->id, e->index, nid, nrole, mb ? mb->capability : 0);
         }
+        if (kind == META_OP_CLUSTER_VERSION && n >= 4 && ok) {
+            uint32_t nv = rd32(b);
+            if (nv <= at.level || nv > nd->max_level)
+                sim_fail(s, "node %u (max %u), index %" PRIu64 ": CLUSTER_VERSION %u applied over %u", nd->id,
+                         nd->max_level, e->index, nv, at.level);
+            for (uint32_t mi = 0; mi < at.nmembers; mi++) {
+                const struct meta_member *mb = &at.members[mi];
+                if (mb->state < META_OUT && sim_member_max_level(s, mb->id) < nv)
+                    sim_fail(s, "node %u, index %" PRIu64 ": CLUSTER_VERSION %u applied while member %u only supports %u",
+                             nd->id, e->index, nv, mb->id, sim_member_max_level(s, mb->id));
+            }
+            s->cv_raises++;
+        }
+        if (kind == META_OP_NODE_PREPARE && n >= 28 && ok) {
+            uint32_t nid = rd32(b);
+            uint64_t until_ms = rd64(b + 4);
+            uint32_t t0 = rd32(b + 12), t1 = rd32(b + 16), t2 = rd32(b + 20);
+            const struct meta_member *mb = meta_member(&at, nid);
+            if (!mb || mb->state >= META_OUT || !until_ms || t0 != at.triple[0] || t1 != at.triple[1] ||
+                t2 != at.triple[2] || (at.prepared_node && at.prepared_node != nid))
+                sim_fail(s, "node %u, index %" PRIu64 ": NODE_PREPARE for %u applied illegally (already prepared %u)",
+                         nd->id, e->index, nid, at.prepared_node);
+            s->prep_ops++;
+        }
+        if (kind == META_OP_NODE_PREPARE_END && n >= 5 && ok) {
+            uint32_t nid = rd32(b);
+            uint8_t reason = b[4];
+            if (!nid || at.prepared_node != nid || reason > META_PREP_END_LAST)
+                sim_fail(s, "node %u, index %" PRIu64 ": NODE_PREPARE_END for %u applied while prepared is %u",
+                         nd->id, e->index, nid, at.prepared_node);
+        }
         if (ok) { /* the state the next op meets */
             uint8_t one[8 + 5 + 4096];
             if (5 + (size_t)n <= sizeof one - 8) {
@@ -4886,11 +5460,33 @@ static void apply_entry(struct msim *s, struct snode *nd, const raft_entry *e)
         int res[16];
         for (unsigned i = 0; i < 16; i++)
             res[i] = META_ERR_INVALID; /* entries hold up to 4 operations: the rest stay "not applied" */
-        if (meta_apply(&nd->sm, e->index, e->term, e->data, e->len, res, 16) != META_OK)
-            sim_fail(s, "node %u: entry %" PRIu64 " does not decode", nd->id, e->index);
-        else
+        int arc = meta_apply(&nd->sm, e->index, e->term, e->data, e->len, res, 16);
+        if (arc == META_ERR_LEVEL) {
+            nd->stopped_level = 1;
+            sim_fail(s, "node %u (max_level %u): stopped on META_ERR_LEVEL (need %u) at index %" PRIu64, nd->id,
+                     nd->max_level, meta_need_level(&nd->sm), e->index);
+        } else if (arc != META_OK) {
+            sim_fail(s, "node %u: entry %" PRIu64 " does not decode (rc %d)", nd->id, e->index, arc);
+        } else {
             for (unsigned i = 0; i < 16; i++)
                 s->ops_ok += res[i] == META_OK;
+            /* Shadow check: a node must never apply a CLUSTER_VERSION above its own max_level without META_ERR_LEVEL */
+            if (nd->sm.initialised && (e->index & 31) == 0) {
+                struct meta_state probe;
+                meta_copy(&probe, &nd->sm);
+                struct meta_entry pe;
+                meta_entry_init(&pe);
+                meta_op_cluster_version(&pe, nd->max_level + 1);
+                meta_entry_finish(&pe);
+                int prc = meta_apply(&probe, probe.applied + 1, e->term, pe.buf, pe.len, NULL, 0);
+                if (prc != META_ERR_LEVEL || meta_need_level(&probe) != nd->max_level + 1 ||
+                    probe.level != nd->sm.level)
+                    sim_fail(s, "node %u (max_level %u): shadow CLUSTER_VERSION %u returned %d (need %u, level %u)",
+                             nd->id, nd->max_level, nd->max_level + 1, prc, meta_need_level(&probe), probe.level);
+                meta_entry_free(&pe);
+                meta_free(&probe);
+            }
+        }
         check_named(s, nd, &before, e, res, 16);
         record(s, nd, &before);
         meta_free(&before);
@@ -5005,6 +5601,7 @@ static void drain(struct msim *s, struct snode *nd)
                 } else if (how == 2) {
                     struct meta_state t;
                     meta_init(&t);
+                    meta_set_max_level(&t, nd->max_level);
                     if (nd->snap && meta_snapshot_decode(&t, nd->snap, nd->snaplen) != META_OK)
                         abort();
                     ml_reset(&nd->log, t.applied, t.applied_term);
@@ -5016,8 +5613,16 @@ static void drain(struct msim *s, struct snode *nd)
             }
             struct meta_state t;
             meta_init(&t);
-            if (meta_snapshot_decode(&t, a.u.snapshot.data, a.u.snapshot.len) != META_OK ||
-                t.applied != a.u.snapshot.index) {
+            meta_set_max_level(&t, nd->max_level);
+            int drc = meta_snapshot_decode(&t, a.u.snapshot.data, a.u.snapshot.len);
+            if (drc == META_ERR_LEVEL) {
+                nd->stopped_level = 1;
+                sim_fail(s, "node %u (max_level %u): snapshot at %" PRIu64 " requires cluster version %u", nd->id,
+                         nd->max_level, a.u.snapshot.index, meta_need_level(&t));
+                meta_free(&t);
+                break;
+            }
+            if (drc != META_OK || t.applied != a.u.snapshot.index) {
                 sim_fail(s, "node %u: the snapshot image for %" PRIu64 " does not decode", nd->id,
                          a.u.snapshot.index);
                 meta_free(&t);
@@ -5051,6 +5656,8 @@ static void boot(struct msim *s, struct snode *nd)
 {
     meta_free(&nd->sm);
     meta_init(&nd->sm);
+    nd->max_level = sim_member_max_level(s, nd->id);
+    meta_set_max_level(&nd->sm, nd->max_level);
     if (nd->snap) {
         if (meta_snapshot_decode(&nd->sm, nd->snap, nd->snaplen) != META_OK)
             abort();
@@ -5066,6 +5673,7 @@ static void boot(struct msim *s, struct snode *nd)
         nd->pend = NULL;
         meta_free(&nd->sm);
         meta_init(&nd->sm);
+        meta_set_max_level(&nd->sm, nd->max_level);
         if (meta_snapshot_decode(&nd->sm, nd->snap, nd->snaplen) != META_OK)
             abort();
         adopted = 1;
@@ -5093,6 +5701,7 @@ static void boot(struct msim *s, struct snode *nd)
         nd->snaplen = nd->snap_index = 0;
         meta_free(&nd->sm);
         meta_init(&nd->sm);
+        meta_set_max_level(&nd->sm, nd->max_level);
         s->reseeds++;
         nd->reseeds++;
         nd->blank = 1;
@@ -5182,7 +5791,7 @@ static void propose(struct msim *s, struct snode *nd)
             continue;
         }
         int shared = m->mode == META_MODE_SHARED;
-        unsigned what = (unsigned)rnd(s, 0, 15);
+        unsigned what = (unsigned)rnd(s, 0, 16);
         const struct meta_volume *v = m->nvolumes ? &m->volumes[rnd(s, 0, m->nvolumes - 1)] : NULL;
         int stale = rnd(s, 0, 9) == 0; /* the epoch a stale proposer would name */
         if (what == 0 && m->nmembers < 8) {
@@ -5376,11 +5985,12 @@ static void propose(struct msim *s, struct snode *nd)
                                                      : clk + rnd(s, 1000, META_HOLD_MAX_MS);
                 meta_op_node_hold(&e, id, until, clk);
             } else if (act == 3) {
-                /* propose OUT when enough live members remain for volume adds */
+                /* propose OUT when enough live members remain for volume adds; keep node 1 non-OUT before upgrade_at
+                 * so the mixed-level cluster always has a live max_level=1 member until upgrade_at */
                 uint32_t alive = 0;
                 for (uint32_t j = 0; j < m->nmembers; j++)
                     alive += m->members[j].state < META_OUT;
-                if (alive > 3 || s->outs == 0)
+                if ((alive > 3 || s->outs == 0) && !(id == 1 && !s->upgraded))
                     meta_op_member_state(&e, id, META_OUT, inc, META_DOWN_NONE, 0, 0);
                 else
                     meta_op_member_state(&e, id, META_DOWN, inc, (uint8_t)rnd(s, 1, META_DOWN_LAST),
@@ -5712,6 +6322,38 @@ static void propose(struct msim *s, struct snode *nd)
                                               : META_ROLE_BOTH;
                 meta_op_member_role(&e, mb->id, nrole);
             }
+        } else if (what == 15 && m->nmembers > 0) {
+            /* P1: CLUSTER_VERSION (only when every non-OUT/non-DESTROYED member allows -> catches cvraiseany;
+             * also tries lowering once at level 2 -> catches cvlower) and NODE_PREPARE / NODE_PREPARE_END
+             * (including preparing a second member while one is prepared -> catches metapreparetwo). */
+            unsigned pact = (unsigned)rnd(s, 0, 5);
+            if (pact <= 1) {
+                if (m->level < 2) {
+                    if (meta_cluster_version_can_raise(m, 2, 0, sim_member_max_level, s, NULL, 0))
+                        meta_op_cluster_version(&e, 2);
+                } else {
+                    /* Try lowering or repeating: both must be refused */
+                    meta_op_cluster_version(&e, rnd(s, 0, 2) ? m->level - 1 : m->level);
+                }
+            } else if (pact <= 4) {
+                uint32_t tid = m->members[rnd(s, 0, m->nmembers - 1)].id;
+                if (m->prepared_node && m->nmembers >= 2 && rnd(s, 0, 1) == 0) {
+                    /* Explicitly try a DIFFERENT live member while one is already prepared (catches metapreparetwo) */
+                    for (uint32_t j = 0; j < m->nmembers; j++)
+                        if (m->members[j].id != m->prepared_node && m->members[j].state < META_OUT) {
+                            tid = m->members[j].id;
+                            break;
+                        }
+                }
+                uint32_t tr[3];
+                meta_triple(m, tr);
+                uint64_t clk = 1000000ull + s->now / 1000000ull;
+                meta_op_node_prepare(&e, tid, clk + 1800000ull, tr, nd->id);
+            } else {
+                uint32_t tid = m->prepared_node && rnd(s, 0, 2) ? m->prepared_node
+                                                                : m->members[rnd(s, 0, m->nmembers - 1)].id;
+                meta_op_node_prepare_end(&e, tid, (uint8_t)rnd(s, 0, META_PREP_END_LAST));
+            }
         } else {
             char name[16];
             snprintf(name, sizeof name, "u%u", (unsigned)rnd(s, 0, 5));
@@ -5781,11 +6423,16 @@ static int msim_run(uint64_t seed, double seconds, int verbose)
     iso_rng_seed(&s->rng, seed);
     s->n = seed % 3 == 0 ? 3 : 5;
     s->boot.n = s->n;
+    /* P1 mixed-level setup: member 1 (and member 6 if added) held at max_level 1 while others run 2 */
+    for (unsigned id = 1; id < 16; id++)
+        s->member_max_level[id] = (id == 1 || id == 6) ? 1 : 2;
     for (unsigned i = 1; i <= s->n; i++) {
         struct snode *nd = &s->nd[i];
         nd->id = i;
+        nd->max_level = s->member_max_level[i];
         nd->rate = 1.0 + ((double)rnd(s, 0, 2000) - 1000.0) * 1e-6; /* +-1000 ppm */
         meta_init(&nd->sm);
+        meta_set_max_level(&nd->sm, nd->max_level);
         s->boot.m[i - 1] = (raft_member){.id = i, .learner = false};
     }
     for (unsigned i = 1; i <= s->n; i++)
@@ -5794,8 +6441,18 @@ static int msim_run(uint64_t seed, double seconds, int verbose)
     /* 12 s: a restart (up to 2 s) and the leader's snapshot resend (5 s) fit */
     uint64_t quiet = (uint64_t)(seconds * 1e9), end = quiet + 12000000000ull, step = 1000000, next_tick = 0;
     s->quiet = quiet;
+    s->upgrade_at = quiet / 2;
     while (s->now < end && !s->fail[0]) {
         s->now += step;
+        if (!s->upgraded && s->now >= s->upgrade_at) {
+            s->upgraded = 1;
+            for (unsigned id = 1; id < 16; id++)
+                s->member_max_level[id] = 2;
+            for (unsigned i = 1; i <= s->n; i++) {
+                s->nd[i].max_level = 2;
+                meta_set_max_level(&s->nd[i].sm, 2);
+            }
+        }
         /* due events, in time order among those due */
         for (;;) {
             size_t best = SIZE_MAX;
@@ -5986,12 +6643,15 @@ int main(int argc, char **argv)
 {
     const char *env_tmp = getenv("TMPDIR");
     const char *dir = (env_tmp && *env_tmp) ? env_tmp : "/tmp";
+    const char *golden_out = NULL;
     unsigned seeds = 40;
     uint64_t first = 1;
     double seconds = 20;
     int mutant = 0, sim_only = 0;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--seeds") && i + 1 < argc)
+        if (!strcmp(argv[i], "--golden") && i + 1 < argc)
+            golden_out = argv[++i];
+        else if (!strcmp(argv[i], "--seeds") && i + 1 < argc)
             seeds = (unsigned)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--first") && i + 1 < argc)
             first = strtoull(argv[++i], NULL, 10);
@@ -6023,6 +6683,14 @@ int main(int argc, char **argv)
                 mutant = 72;
             else if (!strcmp(mn, "storeadoptany"))
                 mutant = 73;
+            else if (!strcmp(mn, "cvraiseany"))
+                mutant = 74;
+            else if (!strcmp(mn, "cvlower"))
+                mutant = 75;
+            else if (!strcmp(mn, "cvapplyabove"))
+                mutant = 76;
+            else if (!strcmp(mn, "metapreparetwo"))
+                mutant = 77;
             else
                 mutant = atoi(mn);
         } else if (!strcmp(argv[i], "--sim-only")) /* the simulator's checker alone, to see it catch a planted bug */
@@ -6030,6 +6698,8 @@ int main(int argc, char **argv)
         else if (argv[i][0] != '-' && *argv[i])
             dir = argv[i];
     }
+    if (golden_out)
+        return write_golden_snapshot(golden_out);
     /* The deadline covers the whole run, so it grows with the seeds: a seed of 30 virtual seconds takes about 3.4 s
      * (0.11 s per virtual second, 2026-11-23, i5-13400), and make meta-soak's 5000 seeds about 4.7 hours. One real
      * second per virtual second, never under 1200 s; a fixed 1200 s failed every soak above about 350 seeds. */
@@ -6057,6 +6727,8 @@ int main(int argc, char **argv)
         test_r10_meta();
         test_r13_meta();
         test_r14_settings();
+        test_p1_meta();
+        test_golden_snapshot(argv[0]);
         test_shared();
         test_users();
         test_users_limits();
