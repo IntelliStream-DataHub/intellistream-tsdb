@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #define FNO_PAGE 4096
+#define FNO_VERSION 1u
 #define FNO_MAGIC 0x314f4e4642445354ull /* "TSDBFNO1" little endian */
 
 typedef struct fno_slot {
@@ -52,6 +53,52 @@ static bool slot_parse(const uint8_t *page, uint64_t *next, uint64_t *gen)
     *next = s.next;
     *gen = s.gen;
     return true;
+}
+
+static bool slot_other_version(const uint8_t *page, unsigned *ver_out)
+{
+    if (memcmp(page, "TSDBFNO", 7) != 0 || page[7] < '0' || page[7] > '9' ||
+        (unsigned)(page[7] - '0') == FNO_VERSION)
+        return false;
+    fno_slot s;
+    memcpy(&s, page, sizeof s);
+    if (s.hash != xxh64(&s, offsetof(fno_slot, hash), 0))
+        return false;
+    if (ver_out)
+        *ver_out = (unsigned)(page[7] - '0');
+    return true;
+}
+
+int fno_check_version(const char *path, unsigned *got_ver, unsigned *want_ver)
+{
+    if (!path || !*path)
+        return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    uint8_t pages[2 * FNO_PAGE];
+    memset(pages, 0, sizeof pages);
+    size_t got = 0;
+    while (got < sizeof pages) {
+        ssize_t r = pread(fd, pages + got, sizeof pages - got, (off_t)got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    for (int i = 0; i < 2; i++) {
+        unsigned ver = 0;
+        if (got >= (size_t)i * FNO_PAGE + sizeof(fno_slot) && slot_other_version(pages + (size_t)i * FNO_PAGE, &ver)) {
+            if (got_ver)
+                *got_ver = ver;
+            if (want_ver)
+                *want_ver = FNO_VERSION;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Makes FNO in the directory (new database, new volume, upgrade) with both slots valid and `next` in them,
@@ -115,6 +162,18 @@ int fno_load(eng *db, uint64_t *next, uint64_t *gen, int *slot, bool *torn)
     }
     if (got < sizeof pages)
         memset(pages + got, 0, sizeof pages - got); /* a short file: the slots it lacks are bad */
+    for (int i = 0; i < 2; i++) {
+        unsigned bad_ver = 0;
+        if (got >= (size_t)i * FNO_PAGE + sizeof(fno_slot) &&
+            slot_other_version(pages + (size_t)i * FNO_PAGE, &bad_ver)) {
+            close(fd);
+            fprintf(stderr,
+                    "tsdb: %s/%s: version %u, this build reads %u — this release needs a maintenance window: see its "
+                    "CHANGELOG (docs/release.md)\n",
+                    db->dir, FNO_FILE, bad_ver, FNO_VERSION);
+            return TSDB_ERR_CORRUPT;
+        }
+    }
     uint64_t n[2], g[2];
     bool ok[2] = {slot_parse(pages, &n[0], &g[0]), slot_parse(pages + FNO_PAGE, &n[1], &g[1])};
     if (!ok[0] && !ok[1]) {

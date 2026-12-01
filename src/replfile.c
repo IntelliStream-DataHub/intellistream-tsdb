@@ -19,6 +19,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#define RF_VERSION 2u
 #define RF_MAGIC 0x32504552425f5344ull /* "DS_BREP2" little endian: a tag, never read as text; the digit is the format
                                           * version (2: the open nonce in the last head word and the
                                           * unsure flag in the word at 60, 1 had them reserved) */
@@ -281,6 +282,55 @@ int replfile_pick(const uint8_t *pages, size_t got, struct replfile_state *st, u
     return 0;
 }
 
+static bool slot_other_version(const uint8_t *page, size_t n, unsigned *ver_out)
+{
+    if (n < 24 || n > REPLFILE_PAGE)
+        return false;
+    if (memcmp(page, "DS_BREP", 7) != 0 || page[7] < '0' || page[7] > '9' || (unsigned)(page[7] - '0') == RF_VERSION)
+        return false;
+    uint32_t len = get32(page + 16);
+    if (len < 24 || len > n)
+        return false;
+    if (replfile_test_mutant != REPLFILE_MUT_NOCHECKSUM && get64(page + len - 8) != xxh64(page, len - 8, 0))
+        return false;
+    if (ver_out)
+        *ver_out = (unsigned)(page[7] - '0');
+    return true;
+}
+
+int replfile_check_version(const char *path, unsigned *got_ver, unsigned *want_ver)
+{
+    if (!path || !*path)
+        return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    uint8_t pages[RF_FILE];
+    size_t got = 0;
+    while (got < sizeof pages) {
+        ssize_t r = pread(fd, pages + got, sizeof pages - got, (off_t)got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    for (int i = 0; i < 2; i++) {
+        size_t off = (size_t)i * REPLFILE_PAGE;
+        size_t n = got > off ? (got - off < REPLFILE_PAGE ? got - off : REPLFILE_PAGE) : 0;
+        unsigned ver = 0;
+        if (slot_other_version(pages + off, n, &ver)) {
+            if (got_ver)
+                *got_ver = ver;
+            if (want_ver)
+                *want_ver = RF_VERSION;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int replfile_load(int dirfd, struct replfile **out, struct replfile_state *st, bool *torn)
 {
     *out = NULL;
@@ -300,6 +350,19 @@ int replfile_load(int dirfd, struct replfile **out, struct replfile_state *st, b
         if (r == 0)
             break;
         got += (size_t)r;
+    }
+    for (int i = 0; i < 2; i++) {
+        size_t off = (size_t)i * REPLFILE_PAGE;
+        size_t n = got > off ? (got - off < REPLFILE_PAGE ? got - off : REPLFILE_PAGE) : 0;
+        unsigned bad_ver = 0;
+        if (slot_other_version(pages + off, n, &bad_ver)) {
+            close(fd);
+            fprintf(stderr,
+                    "tsdb: REPL: version %u, this build reads %u — this release needs a maintenance window: see its "
+                    "CHANGELOG (docs/release.md)\n",
+                    bad_ver, RF_VERSION);
+            return TSDB_ERR_CORRUPT;
+        }
     }
     uint64_t gen;
     int slot;

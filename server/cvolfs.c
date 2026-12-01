@@ -19,6 +19,7 @@
 #include "cvolset.h"
 #include "meta.h"
 #include "snapinst.h"
+#include "statever.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -35,6 +36,7 @@
 #include "../client/tsdb_crypto.h"
 #include "../src/cvol.h"
 #include "../src/disk.h"
+#include "../src/internal.h"
 #include "../src/replfile.h"
 #include "tsdb.h"
 
@@ -88,9 +90,49 @@ static int write_new(const char *dir, const char *name, const char *txt)
     return rc;
 }
 
+/* Read-only check of <dir>/META's version= line against FORMAT_VERSION.
+ * Returns 1 if version= is present and != FORMAT_VERSION (setting *got_ver), 0 otherwise. */
+static int meta_file_other_version(const char *dir, int *got_ver)
+{
+    char p[4200], buf[4096];
+    if ((size_t)snprintf(p, sizeof p, "%s/META", dir) >= sizeof p)
+        return 0;
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    for (char *l = buf; *l;) {
+        char *e = strchr(l, '\n');
+        size_t ll = e ? (size_t)(e - l) : strlen(l);
+        if (ll > 8 && strncmp(l, "version=", 8) == 0 && l[8] >= '0' && l[8] <= '9') {
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(l + 8, &end, 10);
+            if (errno == 0 && end && (size_t)(end - l) == ll && v >= 0 && v <= INT_MAX && v != FORMAT_VERSION) {
+                if (got_ver)
+                    *got_ver = (int)v;
+                return 1;
+            }
+            return 0;
+        }
+        l = e ? e + 1 : l + ll;
+    }
+    return 0;
+}
+
 /* the root's format lines (version, partition_ms, granule_rows, partition_classes), so every volume has its layout */
 static int root_format(const char *root, char *out, size_t cap)
 {
+    int bad_ver = 0;
+    if (meta_file_other_version(root, &bad_ver)) {
+        say("%s/META: disk format version %d, this build reads %d — " STATEVER_WINDOW_MSG,
+            root, bad_ver, FORMAT_VERSION);
+        return -1;
+    }
     char p[4200], buf[4096];
     if ((size_t)snprintf(p, sizeof p, "%s/META", root) >= sizeof p)
         return -1;
@@ -499,6 +541,22 @@ int cvolfs_prepare_disks(const char *meta_root, const struct cvolfs_disk *disks,
             return -1;
     }
 
+    int bad_meta_ver = 0;
+    if (meta_file_other_version(vdir, &bad_meta_ver)) {
+        say("volume %" PRIu32 ": %s/META: disk format version %d, this build reads %d — " STATEVER_WINDOW_MSG,
+            r->number, vdir, bad_meta_ver, FORMAT_VERSION);
+        return TSDB_ERR_CORRUPT;
+    }
+    {
+        char rpath[4224];
+        unsigned rgot = 0, rwant = 0;
+        if ((size_t)snprintf(rpath, sizeof rpath, "%s/%s", vdir, REPLFILE_NAME) < sizeof rpath &&
+            replfile_check_version(rpath, &rgot, &rwant)) {
+            say("volume %" PRIu32 ": %s: version %u, this build reads %u — " STATEVER_WINDOW_MSG,
+                r->number, rpath, rgot, rwant);
+            return TSDB_ERR_CORRUPT;
+        }
+    }
     int dfd = open(vdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {
         say("volume %" PRIu32 ": cannot open %s: %s: the volume is not opened", r->number, vdir, strerror(errno));

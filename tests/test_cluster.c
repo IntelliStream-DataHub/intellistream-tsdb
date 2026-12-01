@@ -40793,6 +40793,124 @@ static void scen_prepare(void)
     stop_all();
 }
 
+/* P1 (E39, E40, §14.2): 3-node cluster, stop one node, bump its meta/NODE version (and separately strip version=),
+ * restart -> refused with exit 1 naming path, both versions, and the maintenance window message (leaving NODE
+ * byte-identical), while the remaining 2 nodes keep serving reads and writes cleanly; restoring NODE rejoins. */
+static void scen_statever(void)
+{
+    scenario("statever");
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num = 0;
+    int rc;
+    if ((rc = vol_add(0, "sv", 3, &num)) != 0 || num != 1)
+        die("statever: volume add sv: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "sv", i, 1, 0);
+    await_isr(0, "sv", 3, 30000, "sv ISR=3");
+
+    struct meta_volume mv;
+    if (!vol_rec(0, "sv", &mv))
+        die("statever: no record of sv");
+    int L = server_of(mv.leader);
+    if (L < 0 || L > 2)
+        die("statever: unexpected leader %u", mv.leader);
+    int V = (L + 1) % 3;
+
+    tsdbc *c = client(L);
+    tsdbc_set_retry(c, 30000);
+    tsdb_sid sid = rep_series(c, "sv.metric", "sv", 30000);
+    for (int j = 0; j < 5; j++) {
+        int64_t ts = 1000 + 1000LL * j;
+        float val = (float)j;
+        if ((rc = tsdbc_insert_series(c, sid, &ts, &val, 1)) != 0)
+            die("statever: initial insert %d: %s", j, ers(rc));
+    }
+    if (rows_of(c, sid) != 5)
+        die("statever: initial rows_of = %zu (want 5)", rows_of(c, sid));
+
+    stop(V, SIGTERM);
+
+    char nodef[PATH_MAX + 128];
+    snprintf(nodef, sizeof nodef, "%s/n%d/state/NODE", base, V);
+    static uint8_t orig[4096], mod[4096], after[4096];
+    size_t norig = snapv_read(nodef, orig, sizeof orig - 1);
+    orig[norig] = '\0';
+    if (norig < 10 || strncmp((char *)orig, "version=1\n", 10) != 0)
+        die("statever: %s does not start with 'version=1\\n':\n%s", nodef, (char *)orig);
+
+    /* Case 1: bump meta/NODE to version=2 -> refused with exit 1, NODE untouched, remaining 2 nodes keep serving. */
+    int nmod = snprintf((char *)mod, sizeof mod, "version=2\n%s", (char *)orig + 10);
+    if (nmod <= 0 || (size_t)nmod >= sizeof mod)
+        die("statever: overflow rewriting NODE");
+    snapv_write(nodef, mod, (size_t)nmod);
+    int trc = start_try(V);
+    char want_line[PATH_MAX + 256];
+    snprintf(want_line, sizeof want_line,
+             "%s: meta/NODE: version 2, this build reads 1 — this release needs a maintenance window: see its "
+             "CHANGELOG (docs/release.md)",
+             nodef);
+    if (trc != TH_EXITED || !WIFEXITED(th_status) || WEXITSTATUS(th_status) != 1 || !log_has(V, want_line))
+        die("statever: version=2 NODE was not refused cleanly (trc=%d, status=0x%x, want '%s')", trc, th_status,
+            want_line);
+    size_t nafter = snapv_read(nodef, after, sizeof after);
+    if (nafter != (size_t)nmod || memcmp(after, mod, nafter) != 0)
+        die("statever: refused version=2 startup modified %s", nodef);
+
+    /* Remaining 2 nodes keep serving reads and writes cleanly. */
+    for (int j = 5; j < 10; j++) {
+        int64_t ts = 1000 + 1000LL * j;
+        float val = (float)j;
+        if ((rc = tsdbc_insert_series(c, sid, &ts, &val, 1)) != 0)
+            die("statever: write %d while node %d refused (v2): %s", j, V, ers(rc));
+    }
+    if (rows_of(c, sid) != 10)
+        die("statever: read after v2 refusal = %zu (want 10)", rows_of(c, sid));
+    printf("  node %d with meta/NODE version=2 refused (exit 1, byte-identical); remaining 2 nodes served reads/writes\n",
+           V);
+
+    /* Case 2: strip version= line (pre-0.11.0 NODE) -> refused naming missing version, remaining 2 nodes keep serving. */
+    size_t nstrip = norig - 10;
+    snapv_write(nodef, orig + 10, nstrip);
+    trc = start_try(V);
+    snprintf(want_line, sizeof want_line,
+             "%s: meta/NODE: missing version, this build reads 1 (written before 0.11.0?) — this release needs a "
+             "maintenance window: see its CHANGELOG (docs/release.md)",
+             nodef);
+    if (trc != TH_EXITED || !WIFEXITED(th_status) || WEXITSTATUS(th_status) != 1 || !log_has(V, want_line))
+        die("statever: missing-version NODE was not refused cleanly (trc=%d, status=0x%x, want '%s')", trc, th_status,
+            want_line);
+    nafter = snapv_read(nodef, after, sizeof after);
+    if (nafter != nstrip || memcmp(after, orig + 10, nafter) != 0)
+        die("statever: refused missing-version startup modified %s", nodef);
+
+    for (int j = 10; j < 15; j++) {
+        int64_t ts = 1000 + 1000LL * j;
+        float val = (float)j;
+        if ((rc = tsdbc_insert_series(c, sid, &ts, &val, 1)) != 0)
+            die("statever: write %d while node %d refused (missing ver): %s", j, V, ers(rc));
+    }
+    if (rows_of(c, sid) != 15)
+        die("statever: read after missing-version refusal = %zu (want 15)", rows_of(c, sid));
+    printf("  node %d with missing meta/NODE version refused (exit 1, byte-identical); remaining 2 nodes served reads/writes\n",
+           V);
+
+    /* Restore valid meta/NODE and confirm node V rejoins cleanly. */
+    snapv_write(nodef, orig, norig);
+    start(V);
+    await_isr(L, "sv", 3, 30000, "sv ISR=3 after NODE restore");
+    if (rows_of(c, sid) != 15)
+        die("statever: read after restore = %zu (want 15)", rows_of(c, sid));
+    tsdbc_close(c);
+    stop_all();
+    printf("  node %d restored and rejoined cleanly (15 rows intact)\n", V);
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -40856,7 +40974,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}};
+               {"prepare", scen_prepare}, {"statever", scen_statever}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

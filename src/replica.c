@@ -1346,10 +1346,14 @@ static int rs_load(eng *db, struct rstate *rs)
     int rc = read_file(db->dirfd, RS_FILE, &b, &len);
     if (rc)
         return rc;
-    if (len >= 8 && get64(b) == RS_MAGIC_1) {
+    if (len >= 16 && memcmp(b + 1, "RSTATST", 7) == 0 && b[0] >= '0' && b[0] <= '9' && b[0] != '2' &&
+        get64(b + len - 8) == xxh64(b, len - 8, 0)) {
+        unsigned rver = (unsigned)(b[0] - '0');
         free(b);
-        fprintf(stderr, "tsdb: %s: RSTATE is of format 1 (written before 0.11.0's R8), this binary reads format 2 only: "
-                        "initialise the cluster again (0.11 development clusters carry nothing over)\n", db->dir);
+        fprintf(stderr,
+                "tsdb: %s/RSTATE: version %u, this build reads 2 — this release needs a maintenance window: see its "
+                "CHANGELOG (docs/release.md)\n",
+                db->dir, rver);
         return TSDB_ERR_CORRUPT;
     }
     bool ok = len >= 80 && get64(b) == RS_MAGIC && get64(b + len - 8) == xxh64(b, len - 8, 0);

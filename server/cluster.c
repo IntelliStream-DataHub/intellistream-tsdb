@@ -100,6 +100,7 @@
 #include "cluster.h"
 #include "cluster_int.h"
 
+#include "common/crc32c.h"
 #include "crashpt.h"
 #include "credund.h"
 #include "cprepare.h"
@@ -112,6 +113,7 @@
 #include "raft/raft.h"
 #include "raft/raft_log.h"
 #include "raft/raft_wire.h"
+#include "statever.h"
 #include "tsdb_crypto.h"
 #include "tsdb_protocol.h"
 #include "../src/compat_triple.h"
@@ -127,6 +129,7 @@ _Static_assert(CLUSTER_BUILD_MAX == TSDB_COMPAT_BUILD_MAX, "CLUSTER_BUILD_MAX an
 #define CLUSTER_SELF_BUILD TSDB_BUILD_VERSION
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -1752,46 +1755,159 @@ int cluster_peek_node(const char *state_dir, uint8_t uuid_out[16], uint32_t *id_
     return 1;
 }
 
+#define NODE_FILE_VERSION 1u
+#define RAFT_SEG_VERSION_EXPECT 2u
+#define RAFT_HARD_VERSION_EXPECT 1u
+
+enum cl_mutant {
+    CLM_NONE = 0,
+    CLM_LEASEANYVOTER = 1,
+    CLM_NODRIFT = 2,
+    CLM_STAMPIGNORED = 3,
+    CLM_NOQUORUM = 4,
+    CLM_NOCORECLOCK = 5,
+    CLM_NOPROMOTEWAIT = 6,
+    CLM_SHRINKNOCOND = 7, /* an ISR request is proposed on the record's current epoch and ISR version, not its own basis */
+    CLM_SNAPFREEHELD = 8,
+    CLM_ROLESSWAP = 9,
+    CLM_SELFONE = 10,
+    CLM_MOVEDPEERADDR = 11,
+    CLM_KINDALL = 12,
+    CLM_CCNOWAIT = 13,  /* cc_swap drops the old snapshot at once, readers taking a reference or not */
+    CLM_CCONESLOT = 14, /* cc_swap waits until the current parity's counter is 0: one counter for every reader, which
+                         * continuous readers never leave at 0 (the cluster thread starves) */
+    CLM_OWNERSELF = 15, /* cluster_vol_owner says 1 (elsewhere) for a leader that is this server */
+    CLM_DROPNOTCOMMITTED = 16, /* a user op is answered OK when proposed, before it commits */
+    CLM_CAUGHTUPEARLY = 17,    /* cluster_users_caught_up says 1 from the start */
+    CLM_FLOORNOAPPLIED = 18,   /* cluster_users_caught_up says 1 once a floor is known, before the copy applied it */
+    CLM_LEASESTALE = 19,   /* a node that reports itself the writer of a volume another leads still gets a lease */
+    CLM_UPWAITS = 20,      /* a new Raft leader proposes a restarted member up only after node_timeout */
+    CLM_CUTSHRINKS = 21,  /* a leader cut from its replicas shrinks the ISR to itself instead of stepping aside */
+    CLM_PROBELATE = 22,   /* a core restarted from its files watches only after NOLEADER_PROBE_NS without a leader */
+    CLM_PROBEINIT = 23,   /* a watched state below the core's own log end (the INIT entry replayed) may drop the core */
+    CLM_DEPOSEDSTUCK = 24, /* a record's leader deposed by a fence no promotion followed is never taken as resigned */
+    CLM_FENCELEASE = 25,   /* an old leader whose fence answer a promotion waits for still gets leases (review R1) */
+    CLM_OLDPASS = 26,      /* a promotion goes ahead without the old leader's fence answer or the end of its lease (R3) */
+    CLM_MOVEGIVEUP = 27,   /* a move gives up at PROMO_MOVE_NS, and any promotion at PROMO_GIVEUP_NS, though a replica
+                            * answered and only the old leader's lease is awaited */
+    CLM_ANYEPOCH = 28,     /* a FENCE_REPLY of any epoch counts for the promotion of its volume (review R2) */
+    CLM_NOCUTHOLD = 29,    /* a shrink below 2 goes ahead before the member it drops reported the cut (review R13) */
+    CLM_FORCEUP = 30,      /* force-leader goes ahead while an ISR member is up (review R6) */
+    CLM_PUSHREBUILD = 31,  /* the users watch is given the copy while it is rebuilt (a promotion's core_boot) */
+    CLM_HOLDEMPTY = 32,    /* that hold only while the rebuilt copy has no users: an older list goes out (review F6) */
+    CLM_SYNCNOLEASE = 33,  /* USER_SYNC answered by a leader without its lease (review F7) */
+    CLM_ULADDRTICK = 34,   /* cluster_user_propose's leader address moved only by the 100 ms duty, not at a role change */
+    CLM_BOOTEMPTY = 35,    /* core_boot drops the state the member served: STATUS shows an empty image until the core
+                            * catches up (test_cluster userpromote) */
+    CLM_COPYNODEADLINE = 36, /* cluster_copy_caught_up ignores the deadline of the floor it heard (a stalled loop) */
+    CLM_COPYNOFLOOR = 37,    /* cluster_copy_caught_up does not compare the published copy with the floor */
+    CLM_NOGASP = 38,         /* cluster_failstop_beat skips sending the fail-stop last-gasp heartbeat (test_cluster failgasp) */
+    CLM_FAILSTOPPROMO = 39,  /* promo_step skips promote_safe_ns for a META_DOWN_FAILSTOP old leader (test_cluster failgasp) */
+    CLM_SETTINGSANY = 40,    /* admin_settings_set skips D25 init-only whitelist (test_cluster settings) */
+    CLM_SETTINGSNOCAS = 41,  /* admin_settings_set skips settings_version CAS (test_cluster settings) */
+    CLM_NODEVERSIONSKIP = 42, /* node_check_file skips meta/NODE version= check (test_statever / test_cluster statever) */
+    CLM_NOHBLOG = 43          /* P1: omits HBS_BUILD from heartbeats (test_cluster compat) */
+};
+
+static int cl_mutant(void);
+
 static int node_save(void)
 {
     char u[33], text[2048];
     hex16(C.uuid, u);
-    int n = snprintf(text, sizeof text, "cluster=%s\nnode=%" PRIu32 "\nincarnation=%" PRIu64 "\nseeds=%s\n", u, C.id,
-                     C.incarnation, C.seeds);
+    int n = snprintf(text, sizeof text, "version=%u\ncluster=%s\nnode=%" PRIu32 "\nincarnation=%" PRIu64 "\nseeds=%s\n",
+                     NODE_FILE_VERSION, u, C.id, C.incarnation, C.seeds);
     return write_durable(C.nodefile, text, (size_t)n);
 }
 
-/* 1: loaded, 0: none, -1: damaged (err says how) */
-static int node_load(char *err, size_t errn)
+/* Parse and validate <nodefile> without modifying anything.
+ * Returns 1 if loaded (filling non-NULL outputs), 0 if ENOENT, -1 on error/version mismatch (with err). */
+static int node_check_file(const char *nodefile, uint8_t uuid_out[16], uint32_t *id_out, uint64_t *inc_out,
+                           char *seeds_out, size_t seeds_cap, char *err, size_t errn)
 {
-    FILE *f = fopen(C.nodefile, "r");
+    FILE *f = fopen(nodefile, "r");
     if (!f) {
         if (errno == ENOENT)
             return 0;
-        snprintf(err, errn, "cannot open %s: %s", C.nodefile, strerror(errno));
+        snprintf(err, errn, "cannot open %s: %s", nodefile, strerror(errno));
         return -1;
     }
     char line[1200];
+    uint8_t u[16] = {0};
+    uint32_t nid = 0;
+    uint64_t inc = 0;
+    char seeds[1024] = "";
     int got = 0;
+    int have_ver = 0, bad_ver_syntax = 0;
+    uint64_t ver = 0;
     while (fgets(line, sizeof line, f)) {
         line[strcspn(line, "\n")] = 0;
-        if (!strncmp(line, "cluster=", 8) && unhex16(line + 8, C.uuid) == 0)
+        if (!strncmp(line, "version=", 8)) {
+            const char *vp = line + 8;
+            if (have_ver) {
+                bad_ver_syntax = 1;
+            } else if (*vp >= '0' && *vp <= '9') {
+                char *end = NULL;
+                errno = 0;
+                unsigned long long v = strtoull(vp, &end, 10);
+                if (errno == 0 && end && *end == '\0') {
+                    ver = (uint64_t)v;
+                    have_ver = 1;
+                } else {
+                    bad_ver_syntax = 1;
+                }
+            } else {
+                bad_ver_syntax = 1;
+            }
+        } else if (!strncmp(line, "cluster=", 8) && unhex16(line + 8, u) == 0)
             got |= 1;
-        else if (!strncmp(line, "node=", 5) && (C.id = (uint32_t)strtoul(line + 5, NULL, 10)) != 0)
+        else if (!strncmp(line, "node=", 5) && (nid = (uint32_t)strtoul(line + 5, NULL, 10)) != 0)
             got |= 2;
         else if (!strncmp(line, "incarnation=", 12)) {
-            C.incarnation = strtoull(line + 12, NULL, 10);
+            inc = strtoull(line + 12, NULL, 10);
             got |= 4;
         } else if (!strncmp(line, "seeds=", 6))
-            snprintf(C.seeds, sizeof C.seeds, "%.1000s", line + 6);
+            snprintf(seeds, sizeof seeds, "%.1000s", line + 6);
     }
     int bad = ferror(f);
     fclose(f);
-    if (bad || got != 7) {
-        snprintf(err, errn, "%s is damaged (it needs cluster=, node= and incarnation=)", C.nodefile);
+    int skip_ver = 0;
+#ifdef TSDB_TEST_HOOKS
+    skip_ver = (cl_mutant() == CLM_NODEVERSIONSKIP);
+#endif
+    if (!skip_ver) {
+        if (have_ver && !bad_ver_syntax && ver != NODE_FILE_VERSION) {
+            snprintf(err, errn, "%s: meta/NODE: version %" PRIu64 ", this build reads %u — " STATEVER_WINDOW_MSG,
+                     nodefile, ver, NODE_FILE_VERSION);
+            return -1;
+        }
+        if (!have_ver && !bad_ver_syntax && !bad && got == 7) {
+            snprintf(err, errn,
+                     "%s: meta/NODE: missing version, this build reads %u (written before 0.11.0?) — "
+                     STATEVER_WINDOW_MSG,
+                     nodefile, NODE_FILE_VERSION);
+            return -1;
+        }
+    }
+    if (bad || bad_ver_syntax || got != 7) {
+        snprintf(err, errn, "%s is damaged (it needs cluster=, node= and incarnation=)", nodefile);
         return -1;
     }
+    if (uuid_out)
+        memcpy(uuid_out, u, 16);
+    if (id_out)
+        *id_out = nid;
+    if (inc_out)
+        *inc_out = inc;
+    if (seeds_out && seeds_cap > 0)
+        snprintf(seeds_out, seeds_cap, "%s", seeds);
     return 1;
+}
+
+/* 1: loaded, 0: none, -1: damaged or version mismatch (err says how) */
+static int node_load(char *err, size_t errn)
+{
+    return node_check_file(C.nodefile, C.uuid, &C.id, &C.incarnation, C.seeds, sizeof C.seeds, err, errn);
 }
 
 /* meta/IDENT: this server's identity, made once. A server whose meta/ is gone is a new server (the member record of
@@ -2245,61 +2361,7 @@ static cluster_report_fn g_reporter;
 static void *g_reporter_arg;
 
 /* ---- liveness and leases (the header's "Liveness and leases") */
-/* Mutants (TSDB_CLUSTER_MUTANT, tests only): `leaseanyvoter` lets any voter's HB_ACK extend the lease, `nodrift` takes
- * lease_ms without the drift margin both ways, `stampignored` heartbeats whatever the serving loop's stamp says,
- * `noquorum` grants without the core's lease, `nocoreclock` takes the core's answer on its own clock (the code before
- * the review), `nopromotewait` declares a member down after node_timeout without promote_safe_ns. The copy's
- * (cluster_copy_get, test_cluster topology/copyhold/links): `snapfreeheld` frees a snapshot one reference early,
- * `rolesswap` makes a replica outside the ISR STANDBY, `selfone` says node 1 for this server, `movedpeeraddr` gives the
- * leader's peer address for its client address, `kindall` hands a data link of any kind to whatever peerlink is set. */
-enum cl_mutant {
-    CLM_NONE = 0,
-    CLM_LEASEANYVOTER = 1,
-    CLM_NODRIFT = 2,
-    CLM_STAMPIGNORED = 3,
-    CLM_NOQUORUM = 4,
-    CLM_NOCORECLOCK = 5,
-    CLM_NOPROMOTEWAIT = 6,
-    CLM_SHRINKNOCOND = 7, /* an ISR request is proposed on the record's current epoch and ISR version, not its own basis */
-    CLM_SNAPFREEHELD = 8,
-    CLM_ROLESSWAP = 9,
-    CLM_SELFONE = 10,
-    CLM_MOVEDPEERADDR = 11,
-    CLM_KINDALL = 12,
-    CLM_CCNOWAIT = 13,  /* cc_swap drops the old snapshot at once, readers taking a reference or not */
-    CLM_CCONESLOT = 14, /* cc_swap waits until the current parity's counter is 0: one counter for every reader, which
-                         * continuous readers never leave at 0 (the cluster thread starves) */
-    CLM_OWNERSELF = 15, /* cluster_vol_owner says 1 (elsewhere) for a leader that is this server */
-    CLM_DROPNOTCOMMITTED = 16, /* a user op is answered OK when proposed, before it commits */
-    CLM_CAUGHTUPEARLY = 17,    /* cluster_users_caught_up says 1 from the start */
-    CLM_FLOORNOAPPLIED = 18,   /* cluster_users_caught_up says 1 once a floor is known, before the copy applied it */
-    CLM_LEASESTALE = 19,   /* a node that reports itself the writer of a volume another leads still gets a lease */
-    CLM_UPWAITS = 20,      /* a new Raft leader proposes a restarted member up only after node_timeout */
-    CLM_CUTSHRINKS = 21,  /* a leader cut from its replicas shrinks the ISR to itself instead of stepping aside */
-    CLM_PROBELATE = 22,   /* a core restarted from its files watches only after NOLEADER_PROBE_NS without a leader */
-    CLM_PROBEINIT = 23,   /* a watched state below the core's own log end (the INIT entry replayed) may drop the core */
-    CLM_DEPOSEDSTUCK = 24, /* a record's leader deposed by a fence no promotion followed is never taken as resigned */
-    CLM_FENCELEASE = 25,   /* an old leader whose fence answer a promotion waits for still gets leases (review R1) */
-    CLM_OLDPASS = 26,      /* a promotion goes ahead without the old leader's fence answer or the end of its lease (R3) */
-    CLM_MOVEGIVEUP = 27,   /* a move gives up at PROMO_MOVE_NS, and any promotion at PROMO_GIVEUP_NS, though a replica
-                            * answered and only the old leader's lease is awaited */
-    CLM_ANYEPOCH = 28,     /* a FENCE_REPLY of any epoch counts for the promotion of its volume (review R2) */
-    CLM_NOCUTHOLD = 29,    /* a shrink below 2 goes ahead before the member it drops reported the cut (review R13) */
-    CLM_FORCEUP = 30,      /* force-leader goes ahead while an ISR member is up (review R6) */
-    CLM_PUSHREBUILD = 31,  /* the users watch is given the copy while it is rebuilt (a promotion's core_boot) */
-    CLM_HOLDEMPTY = 32,    /* that hold only while the rebuilt copy has no users: an older list goes out (review F6) */
-    CLM_SYNCNOLEASE = 33,  /* USER_SYNC answered by a leader without its lease (review F7) */
-    CLM_ULADDRTICK = 34,   /* cluster_user_propose's leader address moved only by the 100 ms duty, not at a role change */
-    CLM_BOOTEMPTY = 35,    /* core_boot drops the state the member served: STATUS shows an empty image until the core
-                            * catches up (test_cluster userpromote) */
-    CLM_COPYNODEADLINE = 36, /* cluster_copy_caught_up ignores the deadline of the floor it heard (a stalled loop) */
-    CLM_COPYNOFLOOR = 37,    /* cluster_copy_caught_up does not compare the published copy with the floor */
-    CLM_NOGASP = 38,         /* cluster_failstop_beat skips sending the fail-stop last-gasp heartbeat (test_cluster failgasp) */
-    CLM_FAILSTOPPROMO = 39,  /* promo_step skips promote_safe_ns for a META_DOWN_FAILSTOP old leader (test_cluster failgasp) */
-    CLM_SETTINGSANY = 40,    /* admin_settings_set skips D25 init-only whitelist (test_cluster settings) */
-    CLM_SETTINGSNOCAS = 41,  /* admin_settings_set skips settings_version CAS (test_cluster settings) */
-    CLM_NOHBLOG = 42         /* P1: omits HBS_BUILD from heartbeats (test_cluster compat) */
-};
+/* Mutants (TSDB_CLUSTER_MUTANT, tests only): enum cl_mutant is defined above beside NODE_FILE_VERSION. */
 static int cl_mutant(void)
 {
 #ifdef TSDB_TEST_HOOKS
@@ -2349,7 +2411,8 @@ static int cl_mutant(void)
             : !strcmp(e, "failstoppromo") ? CLM_FAILSTOPPROMO
             : !strcmp(e, "settingsany")   ? CLM_SETTINGSANY
             : !strcmp(e, "settingsnocas") ? CLM_SETTINGSNOCAS
-            : !strcmp(e, "nohblog")       ? CLM_NOHBLOG
+            : !strcmp(e, "nohblog")         ? CLM_NOHBLOG
+            : !strcmp(e, "nodeversionskip") ? CLM_NODEVERSIONSKIP
                                           : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -4433,10 +4496,10 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
             free(pre_v);
             if (arc == META_ERR_LEVEL)
                 fail_stop_level(meta_need_level(m));
-            if (meta_entry_older(data, len)) /* a preview cluster is initialised again, never upgraded */
+            if (meta_entry_older(data, len))
                 fail_stop("entry %" PRIu64 " (term %" PRIu64 ") was written by a build of metadata snapshot version 9 "
-                          "or older and this build reads version %d: the cluster was made by another build; "
-                          "initialise it again (docs/cluster-preview.md)", index, term, META_SNAP_VERSION);
+                          "or older and this build reads version %d — " STATEVER_WINDOW_MSG, index, term,
+                          META_SNAP_VERSION);
             fail_stop("entry %" PRIu64 " (term %" PRIu64 ") does not decode: this build cannot apply it", index,
                       term);
         }
@@ -4990,9 +5053,8 @@ static int keep_install(const raft_msg *m)
 
 static void say_other_version(const char *path, uint32_t ver, char *err, size_t errn)
 {
-    snprintf(err, errn, "%s holds metadata of snapshot version %" PRIu32 " and this build reads version %d: the "
-             "cluster was made by another build; initialise it again (docs/cluster-preview.md)", path, ver,
-             META_SNAP_VERSION);
+    snprintf(err, errn, "%s holds metadata of snapshot version %" PRIu32 " and this build reads version %d — "
+             STATEVER_WINDOW_MSG, path, ver, META_SNAP_VERSION);
 }
 
 /* 1 (with err) when `path` is a whole image of another snapshot version; 0 otherwise (also when it cannot be read:
@@ -5037,6 +5099,145 @@ static int image_level_above(const char *path, char *err, size_t errn)
              ": install a build that runs %" PRIu32,
              (unsigned)META_LEVEL, CLUSTER_SELF_BUILD, lvl, lvl);
     return 1;
+}
+
+/* Read-only check of <logdir>/hard and <logdir>/log-* segment headers against the Raft log format versions
+ * (SEG_VERSION = 2, HARD_MAGIC = "ISOHARD1") without opening or modifying src/raft/.
+ * Returns 1 (with err) on version mismatch, 0 otherwise. */
+static uint32_t sv_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t sv_le64(const uint8_t *p)
+{
+    return (uint64_t)sv_le32(p) | ((uint64_t)sv_le32(p + 4) << 32);
+}
+
+static int raft_dir_other_version(const char *logdir, char *err, size_t errn)
+{
+    char p[1400];
+    if ((size_t)snprintf(p, sizeof p, "%s/hard", logdir) < sizeof p) {
+        int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            uint8_t buf[2 * 4096];
+            memset(buf, 0, sizeof buf);
+            size_t got = 0;
+            while (got < sizeof buf) {
+                ssize_t r = pread(fd, buf + got, sizeof buf - got, (off_t)got);
+                if (r < 0 && errno == EINTR)
+                    continue;
+                if (r <= 0)
+                    break;
+                got += (size_t)r;
+            }
+            close(fd);
+            /* Inspect BOTH slots before declaring a mismatch: a valid current-version slot with a higher seq
+             * supersedes an older slot whose magic byte suffered a single-bit flip or tear (let raft_log_open
+             * recover from the newer slot rather than misreporting a version mismatch). */
+            static const uint8_t zeros7[7] = {0};
+            int valid_cur[2] = {0, 0};
+            uint64_t cur_seq[2] = {0, 0};
+            int other[2] = {0, 0};
+            unsigned other_ver[2] = {0, 0};
+            uint64_t other_seq[2] = {0, 0};
+            for (unsigned i = 0; i < 2; i++) {
+                size_t off = (size_t)i * 4096u;
+                if (got < off + 40u)
+                    continue;
+                const uint8_t *s = buf + off;
+                if (memcmp(s, "ISOHARD", 7) != 0 || s[7] < '0' || s[7] > '9')
+                    continue;
+                if (sv_le32(s + 8) != iso_crc32c_buf(s + 12, 28))
+                    continue;
+                unsigned ver = (unsigned)(s[7] - '0');
+                if (ver == RAFT_HARD_VERSION_EXPECT) {
+                    valid_cur[i] = 1;
+                    cur_seq[i] = sv_le64(s + 12);
+                } else if ((s[32] & ~3u) == 0 && memcmp(s + 33, zeros7, 7) == 0) {
+                    other[i] = 1;
+                    other_ver[i] = ver;
+                    other_seq[i] = sv_le64(s + 12);
+                }
+            }
+            for (unsigned i = 0; i < 2; i++) {
+                if (!other[i])
+                    continue;
+                unsigned j = 1u - i;
+                if (valid_cur[j] && cur_seq[j] > other_seq[i])
+                    continue;
+                snprintf(err, errn, "%s: Raft hard-state version %u, this build reads %u — " STATEVER_WINDOW_MSG, p,
+                         other_ver[i], RAFT_HARD_VERSION_EXPECT);
+                return 1;
+            }
+        }
+    }
+
+    DIR *d = opendir(logdir);
+    if (!d)
+        return 0;
+    struct dirent *e;
+    int bad = 0;
+    while (!bad && (e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "log-", 4) != 0 || strlen(e->d_name) != 24)
+            continue;
+        if ((size_t)snprintf(p, sizeof p, "%s/%s", logdir, e->d_name) >= sizeof p)
+            continue;
+        int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        uint8_t h[64];
+        size_t got = 0;
+        while (got < sizeof h) {
+            ssize_t r = pread(fd, h + got, sizeof h - got, (off_t)got);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            got += (size_t)r;
+        }
+        close(fd);
+        if (got != sizeof h || memcmp(h, "ISORAFT1", 8) != 0)
+            continue;
+        uint32_t ver = sv_le32(h + 8);
+        if (ver == RAFT_SEG_VERSION_EXPECT)
+            continue;
+        uint32_t crc = sv_le32(h + 12);
+        uint8_t copy[64];
+        memcpy(copy, h, sizeof copy);
+        memset(copy + 12, 0, 4);
+        if (iso_crc32c_buf(copy, sizeof copy) == crc) {
+            snprintf(err, errn, "%s: Raft log segment version %" PRIu32 ", this build reads %u — " STATEVER_WINDOW_MSG,
+                     p, ver, RAFT_SEG_VERSION_EXPECT);
+            bad = 1;
+        }
+    }
+    closedir(d);
+    return bad;
+}
+
+int cluster_check_state_versions(const char *state_dir, char *err, size_t errlen)
+{
+    if (!state_dir || !*state_dir)
+        return 0;
+    char p[1200];
+    /* 1. meta/NODE MUST be read and validated FIRST, before anything else in --state-dir is opened or written. */
+    if ((size_t)snprintf(p, sizeof p, "%s/NODE", state_dir) < sizeof p) {
+        int nr = node_check_file(p, NULL, NULL, NULL, NULL, 0, err, errlen);
+        if (nr < 0)
+            return -1;
+    }
+    /* 2. Metadata snapshot, copy, and pending install images (META_SNAP_VERSION). */
+    static const char *const imgs[] = {"snapshot", "copy", "snapshot.install"};
+    for (size_t i = 0; i < sizeof imgs / sizeof imgs[0]; i++) {
+        if ((size_t)snprintf(p, sizeof p, "%s/%s", state_dir, imgs[i]) < sizeof p &&
+            image_other_version(p, err, errlen))
+            return -1;
+    }
+    /* 3. Raft log segments (SEG_VERSION) and hard-state ring (HARD_MAGIC). */
+    if ((size_t)snprintf(p, sizeof p, "%s/raft", state_dir) < sizeof p && raft_dir_other_version(p, err, errlen))
+        return -1;
+    return 0;
 }
 
 /* A whole image file decoded into *m (img and n keep its bytes). 0, META_ERR_LEVEL, or -1 with err. */
@@ -11530,6 +11731,15 @@ int cluster_start(const struct cluster_cfg *cfg)
         cluster_set_users_watch(users_probe_watch, NULL);
     meta_init(&C.sm);
     meta_init(&C.wsm);
+    /* Validate meta/NODE, metadata snapshots/copy, and raft/ versions strictly read-only BEFORE mkdir, fchmod,
+     * ident_load(), node_save(), or raft_log_open() can create or modify any file in --state-dir. */
+    {
+        char verr[2048];
+        if (cluster_check_state_versions(C.metadir, verr, sizeof verr) != 0) {
+            fprintf(stderr, "tsdbd: cluster: %s\n", verr);
+            return -1;
+        }
+    }
     if (mkdir(C.metadir, 0700) == 0) {
         /* the parent of the state directory is made durable: a new directory's name lives there */
         char parent[sizeof C.metadir + 4];

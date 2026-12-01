@@ -50,6 +50,7 @@
 #include <unistd.h>
 
 #define EPOCH_PAGE 4096
+#define EPOCH_VERSION 1u
 #define EPOCH_MAGIC "TSDBEPO1"
 
 typedef struct vol_state {
@@ -221,8 +222,42 @@ static void meta_text(char *out, size_t cap, const uint8_t id[16], const chunk_s
     snprintf(out, cap, "%ssum=%016" PRIx64 "\n", body, xxh64(body, n, 0));
 }
 
-static int meta_read(int dirfd, uint8_t id[16], chunk_store_owner *ow)
+/* If buf is a checksummed chunk store META of a version != CHUNK_STORE_VERSION, stores it in *ver_out and returns true. */
+static bool meta_other_version(const char *buf, size_t got, unsigned *ver_out)
 {
+    static const char pfx[] = "tsdb chunk store ";
+    size_t pl = sizeof pfx - 1;
+    if (got <= pl + 21 || memcmp(buf, pfx, pl) != 0)
+        return false;
+    size_t i = pl;
+    uint64_t v = 0;
+    while (i < got && buf[i] >= '0' && buf[i] <= '9' && i - pl < 9)
+        v = v * 10 + (uint64_t)(buf[i++] - '0');
+    if (i == pl || i >= got || buf[i] != '\n' || v == (uint64_t)CHUNK_STORE_VERSION)
+        return false;
+    /* Require a valid trailing "sum=<16hex>\n" over everything before "sum=" so bit-rot is not misread as a version. */
+    if (got < 21 || buf[got - 1] != '\n' || memcmp(buf + got - 21, "sum=", 4) != 0)
+        return false;
+    uint64_t want = 0;
+    for (size_t k = 0; k < 16; k++) {
+        int hv = hex_val(buf[got - 17 + k]);
+        if (hv < 0)
+            return false;
+        want = (want << 4) | (uint64_t)hv;
+    }
+    if (xxh64(buf, got - 21, 0) != want)
+        return false;
+    if (ver_out)
+        *ver_out = (unsigned)v;
+    return true;
+}
+
+static int meta_read_ex(int dirfd, uint8_t id[16], chunk_store_owner *ow, bool *other_ver, unsigned *bad_ver)
+{
+    if (other_ver)
+        *other_ver = false;
+    if (bad_ver)
+        *bad_ver = 0;
     int fd = openat(dirfd, "META", O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
@@ -248,6 +283,14 @@ static int meta_read(int dirfd, uint8_t id[16], chunk_store_owner *ow)
     close(fd);
     if (rc)
         return rc;
+    unsigned ov = 0;
+    if (meta_other_version(buf, got, &ov)) {
+        if (other_ver)
+            *other_ver = true;
+        if (bad_ver)
+            *bad_ver = ov;
+        return TSDB_ERR_CORRUPT;
+    }
     /* strict: the first line, "id=" and 32 hex digits, then optionally "cluster=" + "node=", then optionally "db=" and
      * 32 hex digits; the text is re-made from those and compared whole, so the sum line, the newlines and the length
      * are all checked at once */
@@ -298,8 +341,16 @@ int chunk_store_meta_read(const char *path, uint8_t id_out[16], chunk_store_owne
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
     uint8_t id[16];
     chunk_store_owner ow = {0};
-    int rc = meta_read(dirfd, id, &ow);
+    bool other_ver = false;
+    unsigned bad_ver = 0;
+    int rc = meta_read_ex(dirfd, id, &ow, &other_ver, &bad_ver);
     close(dirfd);
+    if (rc == TSDB_ERR_CORRUPT && other_ver) {
+        fprintf(stderr,
+                "tsdb: %s/META: chunk store version %u, this build reads %d — this release needs a maintenance window: "
+                "see its CHANGELOG (docs/release.md)\n",
+                path, bad_ver, CHUNK_STORE_VERSION);
+    }
     if (rc == 0) {
         if (id_out)
             memcpy(id_out, id, 16);
@@ -429,6 +480,18 @@ static epoch_slot epoch_parse(const uint8_t *page)
         s.ok = true;
     }
     return s;
+}
+
+static bool epoch_other_version(const uint8_t *page, unsigned *ver_out)
+{
+    if (memcmp(page, "TSDBEPO", 7) != 0 || page[7] < '0' || page[7] > '9' ||
+        (unsigned)(page[7] - '0') == EPOCH_VERSION)
+        return false;
+    if (chunk_le64(page + 24) != xxh64(page, 24, 0))
+        return false;
+    if (ver_out)
+        *ver_out = (unsigned)(page[7] - '0');
+    return true;
 }
 
 /* readdir where NULL is the end only when errno stayed 0 (db.c does the same): *err is the error that ended it, else 0. */
@@ -581,6 +644,18 @@ static int vol_get(chunk_store *st, uint32_t vol, bool create, vol_state **out)
             break; /* a short file: the slots it lacks are bad */
         got += (size_t)r;
     }
+    for (int i = 0; i < 2; i++) {
+        unsigned bad_ver = 0;
+        if (got >= (size_t)i * EPOCH_PAGE + 32 && epoch_other_version(pages + (size_t)i * EPOCH_PAGE, &bad_ver)) {
+            fprintf(stderr,
+                    "tsdb: %s/%s/EPOCH: version %u, this build reads %u — this release needs a maintenance window: "
+                    "see its CHANGELOG (docs/release.md)\n",
+                    st->path, name, bad_ver, EPOCH_VERSION);
+            close(efd);
+            close(vfd);
+            return TSDB_ERR_CORRUPT;
+        }
+    }
     s[0] = epoch_parse(pages);
     s[1] = epoch_parse(pages + EPOCH_PAGE);
     if (!s[0].ok && !s[1].ok) {
@@ -664,6 +739,81 @@ static int scan_volumes(chunk_store *st)
     return rc;
 }
 
+int chunk_store_check_versions(const char *store_path, char *err, size_t errlen)
+{
+    if (!store_path || !*store_path)
+        return 0;
+    int dirfd = open(store_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0)
+        return 0;
+    uint8_t id[16];
+    chunk_store_owner ow = {0};
+    bool other_ver = false;
+    unsigned bad_ver = 0;
+    int rc = meta_read_ex(dirfd, id, &ow, &other_ver, &bad_ver);
+    if (rc == TSDB_ERR_CORRUPT && other_ver) {
+        if (err && errlen)
+            snprintf(err, errlen,
+                     "%s/META: chunk store version %u, this build reads %d — this release needs a maintenance window: "
+                     "see its CHANGELOG (docs/release.md)",
+                     store_path, bad_ver, CHUNK_STORE_VERSION);
+        close(dirfd);
+        return -1;
+    }
+    DIR *d = dir_open_own(dirfd);
+    if (!d) {
+        close(dirfd);
+        return 0;
+    }
+    struct dirent *e;
+    int derr = 0;
+    int bad = 0;
+    while (!bad && (e = next_entry(d, &derr)) != NULL) {
+        char *end = NULL;
+        if (e->d_name[0] != 's' || e->d_name[1] < '0' || e->d_name[1] > '9')
+            continue;
+        unsigned long vol = strtoul(e->d_name + 1, &end, 10);
+        char back[32];
+        snprintf(back, sizeof back, "s%lu", vol);
+        if (*end || vol > 0xffffffffu || strcmp(back, e->d_name) != 0)
+            continue;
+        int vfd = openat(dirfd, e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (vfd < 0)
+            continue;
+        int efd = openat(vfd, "EPOCH", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        close(vfd);
+        if (efd < 0)
+            continue;
+        uint8_t pages[2 * EPOCH_PAGE];
+        memset(pages, 0, sizeof pages);
+        size_t got = 0;
+        while (got < sizeof pages) {
+            ssize_t r = pread(efd, pages + got, sizeof pages - got, (off_t)got);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            got += (size_t)r;
+        }
+        close(efd);
+        for (int i = 0; i < 2; i++) {
+            unsigned ever = 0;
+            if (got >= (size_t)i * EPOCH_PAGE + 32 && epoch_other_version(pages + (size_t)i * EPOCH_PAGE, &ever)) {
+                if (err && errlen)
+                    snprintf(err, errlen,
+                             "%s/%s/EPOCH: version %u, this build reads %u — this release needs a maintenance window: "
+                             "see its CHANGELOG (docs/release.md)",
+                             store_path, e->d_name, ever, EPOCH_VERSION);
+                bad = 1;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    close(dirfd);
+    return bad ? -1 : 0;
+}
+
 static int store_open(const char *path, const uint8_t *expect_id, const uint8_t *expect_db, bool read_only, bool quiet,
                       chunk_store **out)
 {
@@ -682,9 +832,18 @@ static int store_open(const char *path, const uint8_t *expect_id, const uint8_t 
     }
     uint8_t id[16];
     chunk_store_owner ow;
-    int rc = meta_read(dirfd, id, &ow);
-    if (rc == TSDB_ERR_CORRUPT && !quiet)
-        fprintf(stderr, "tsdb: chunk store %s: META is damaged: the open fails\n", path);
+    bool other_ver = false;
+    unsigned bad_ver = 0;
+    int rc = meta_read_ex(dirfd, id, &ow, &other_ver, &bad_ver);
+    if (rc == TSDB_ERR_CORRUPT && !quiet) {
+        if (other_ver)
+            fprintf(stderr,
+                    "tsdb: %s/META: chunk store version %u, this build reads %d — this release needs a maintenance "
+                    "window: see its CHANGELOG (docs/release.md)\n",
+                    path, bad_ver, CHUNK_STORE_VERSION);
+        else
+            fprintf(stderr, "tsdb: chunk store %s: META is damaged: the open fails\n", path);
+    }
     if (rc == 0 && expect_id && memcmp(expect_id, id, 16) != 0) {
         char a[33], b[33];
         chunk_oid_hex(id, a);
