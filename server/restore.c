@@ -24,8 +24,10 @@
 #include "../src/bkcut.h"
 #include "../src/bkstore.h"
 #include "../src/compat.h"
+#include "../src/ecpart.h"
 #include "../src/feed.h"
 #include "../src/internal.h"
+#include "../src/ppos.h"
 #include "../src/replfile.h"
 #include "../src/snapshot.h"
 
@@ -43,6 +45,7 @@ static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
 static int g_mutant;
 #ifdef TSDB_TEST_HOOKS
 static char g_stall_file[PATH_MAX];
+static char g_renc_stall_file[PATH_MAX];
 #endif
 
 static void restore_env_init_fn(void)
@@ -56,17 +59,19 @@ static void restore_env_init_fn(void)
             g_mutant = RESTORE_MUT_NOGCSUSPEND;
         else if (strcmp(m, "restorefnolow") == 0)
             g_mutant = RESTORE_MUT_FNOLOW;
+        else if (strcmp(m, "rencnosum") == 0)
+            g_mutant = RESTORE_MUT_RENCNOSUM;
     }
     const char *t = getenv("TSDB_RESTORE_TEST");
-    if (t) {
-        const char *sf = strstr(t, "stall_file=");
-        if (sf) {
-            sf += strlen("stall_file=");
-            size_t l = strcspn(sf, ", \t\r\n");
-            if (l > 0 && l < sizeof g_stall_file) {
-                memcpy(g_stall_file, sf, l);
-                g_stall_file[l] = '\0';
-            }
+    if (t && *t) {
+        char buf[PATH_MAX * 2 + 128];
+        snprintf(buf, sizeof buf, "%s", t);
+        char *sp = NULL;
+        for (char *tok = strtok_r(buf, ", \t\r\n", &sp); tok; tok = strtok_r(NULL, ", \t\r\n", &sp)) {
+            if (strncmp(tok, "stall_file=", 11) == 0 && tok[11])
+                snprintf(g_stall_file, sizeof g_stall_file, "%s", tok + 11);
+            else if (strncmp(tok, "renc_stall_file=", 16) == 0 && tok[16])
+                snprintf(g_renc_stall_file, sizeof g_renc_stall_file, "%s", tok + 16);
         }
     }
 #endif
@@ -77,6 +82,14 @@ int restore_mutant_get(void)
     pthread_once(&g_env_once, restore_env_init_fn);
     return g_mutant;
 }
+
+#ifdef TSDB_TEST_HOOKS
+const char *restore_renc_stall_file(void)
+{
+    pthread_once(&g_env_once, restore_env_init_fn);
+    return g_renc_stall_file[0] ? g_renc_stall_file : NULL;
+}
+#endif
 
 /* ---- extensible EC object restore hook (p3-renc) ---- */
 
@@ -1074,7 +1087,19 @@ static int write_restored_snapman(int dfd, uint32_t volume, const uint8_t vuuid[
         f->size = sz;
         f->xxh64 = h;
         f->link = 0;
-        f->ppos = (has_ec && (kind == SNAP_PART || kind == SNAP_EC)) ? (eff_p ? eff_p : 1) : 0;
+        if (kind == SNAP_EC) {
+            part *ep = NULL;
+            rc = part_open_ec_at(dfd, nm, nm, true, false, &ep);
+            if (rc != 0)
+                break;
+            uint64_t z = ep->ec->rec.ppos;
+            f->ppos = z ? z : PPOS_UNKNOWN;
+            part_unref(ep);
+        } else if (has_ec && kind == SNAP_PART) {
+            f->ppos = eff_p ? eff_p : PPOS_UNKNOWN;
+        } else {
+            f->ppos = 0;
+        }
     }
     if (rc == 0 && errno)
         rc = TSDB_ERR_IO;
@@ -1294,6 +1319,26 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
     if (rc == 0)
         rc = rewrite_staged_meta(tfd, volume, id, wal_has_ec_mk, false, has_feed, err, err_cap);
 
+    /* Compute highest block number across settled .ec objects before Step 3 so offline WAL replay flushes young
+     * .part files strictly above every .ec part (never reusing a block ID that Step 4 will later publish as .ec). */
+    uint64_t ec_max_block = 0;
+    for (size_t i = 0; rc == 0 && i < vm.nobjs; i++) {
+        int64_t pk = 0;
+        uint64_t bmin = 0, bmax = 0;
+        unsigned lvl = 0;
+        int consumed = 0;
+        if (sscanf(vm.objs[i].name, "p%" SCNd64 "_%" SCNu64 "_%" SCNu64 "_%u.ec%n", &pk, &bmin, &bmax, &lvl,
+                   &consumed) != 4 ||
+            vm.objs[i].name[consumed] != '\0' || bmin > bmax || bmax == UINT64_MAX) {
+            snprintf(err, err_cap, "invalid EC object name '%s' in volume %" PRIu32 " manifest", vm.objs[i].name,
+                     volume);
+            rc = TSDB_ERR_CORRUPT;
+            break;
+        }
+        if (bmax > ec_max_block)
+            ec_max_block = bmax;
+    }
+
     /* 3. If unflushed WAL segments or FEED came back, open offline to replay WAL tail up to P and renew FEED.
      *    Runs BEFORE restore_ec_hook so eng_open() never sees .ec files or requires=tier. */
     bool feed_renewed = false;
@@ -1305,9 +1350,12 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
         o.verify_checksums = 1;
         o.wal_sync_ms = 0;
         eng *db = NULL;
+        if (ec_max_block > 0)
+            eng_open_min_block(ec_max_block + 1);
         meta_cluster_open_allow(true);
         rc = eng_open(tmp_path, &o, &db);
         meta_cluster_open_allow(false);
+        eng_open_min_block(0);
         if (rc != 0) {
             snprintf(err, err_cap, "offline WAL replay failed on volume %" PRIu32 ": %s", volume, tsdb_strerror(rc));
         } else {
@@ -1388,8 +1436,23 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
                     rc = normalize_part_file(tfd, nm, &max_fno, err, err_cap);
                     continue;
                 }
-                if (has_suffix(nm, ".ec") && strncmp(nm, "retired_", 8) != 0 && strncmp(nm, "settled_", 8) != 0)
+                if (has_suffix(nm, ".ec") && strncmp(nm, "retired_", 8) != 0 && strncmp(nm, "settled_", 8) != 0) {
+                    part *ep = NULL;
+                    rc = part_open_ec_at(tfd, nm, nm, true, false, &ep);
+                    if (rc != 0) {
+                        snprintf(err, err_cap, "staged .ec part %s failed open (%s)", nm, tsdb_strerror(rc));
+                    } else {
+                        if (ep->max_block > max_block)
+                            max_block = ep->max_block;
+                        if (ep->fno_hi > max_fno)
+                            max_fno = ep->fno_hi;
+                        uint64_t z = ep->ec->rec.ppos;
+                        if (z && z != PPOS_UNKNOWN && z > max_fno)
+                            max_fno = z;
+                        part_unref(ep);
+                    }
                     continue;
+                }
                 if (!strcmp(nm, "META") || !strcmp(nm, "SERIES") || !strcmp(nm, "STATES") ||
                     !strcmp(nm, "RETENTION") || !strcmp(nm, "CLASSES") || !strcmp(nm, "FEED") ||
                     !strcmp(nm, "FEEDSLOTS"))
@@ -1872,9 +1935,32 @@ static int precheck_placement(const struct meta_state *sm, const struct meta_sta
 {
     for (uint32_t i = 0; i < src->nvolumes; i++) {
         const struct meta_volume *sv = &src->volumes[i];
+        if (sv->redundancy == META_RED_REPLICAS && req->red_override == RESTORE_RED_EC) {
+            snprintf(err, err_cap,
+                     "restore-data refused: cannot convert replicas volume %" PRIu32
+                     " (%s) to ec=%u+%u during restore (use volume convert after restore)",
+                     sv->number, sv->name, (unsigned)req->ec_k, (unsigned)req->ec_m);
+            return META_ERR_INVALID;
+        }
+        if (sv->redundancy == META_RED_EC && req->red_override == RESTORE_RED_REPLICAS) {
+            snprintf(err, err_cap,
+                     "restore-data refused: cannot convert EC volume %" PRIu32
+                     " (%s) to replicas=%" PRIu32 " during restore (use volume convert after restore)",
+                     sv->number, sv->name, req->replicas ? req->replicas : sm->set.replication);
+            return META_ERR_INVALID;
+        }
         uint8_t red = 0, ek = 0, em = 0;
         uint32_t nrep = 0;
         compute_target_redundancy(sm, sv, req, &red, &ek, &em, &nrep);
+#ifndef TSDB_EC
+        if (red == META_RED_EC) {
+            snprintf(err, err_cap,
+                     "restore-data refused: cannot restore EC volume %" PRIu32
+                     " (%s): this build has no erasure codec (NO_EC=1)",
+                     sv->number, sv->name);
+            return META_ERR_INVALID;
+        }
+#endif
         if (nrep < 1 || nrep > META_REPLICAS_MAX) {
             snprintf(err, err_cap, "volume %" PRIu32 " (%s): invalid replica count %" PRIu32, sv->number, sv->name,
                      nrep);

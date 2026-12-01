@@ -1987,6 +1987,8 @@ static int promote_fn(void *ctx, struct eng **old, struct eng **neu)
         eng_close(*neu);
         *neu = NULL;
     }
+    if (rc == 0 && rv->epoch_pos > 0)
+        eng_leader_commit(*neu, rv->epoch_pos); /* epoch_pos is already committed (REPL_A_APPLY): snapshots never cut P=0 while below min_isr */
     return rc;
 }
 

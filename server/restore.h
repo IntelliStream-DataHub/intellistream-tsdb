@@ -26,6 +26,7 @@
  *   - restorekeepuuid:    overwrites cluster UUID with source cluster UUID after restore (caught by old-peer refusal)
  *   - restorenogcsuspend: clears gc_suspended on restored volumes (caught by gc_suspended check)
  *   - restorefnolow:      does not raise FNO past restored numbers (caught by FNO / post-restore write check)
+ *   - rencnosum:          corrupts encoded chunk sums in .ec records during restore (caught by first EC read)
  */
 #ifndef TSDB_RESTORE_H
 #define TSDB_RESTORE_H
@@ -135,7 +136,11 @@ enum restore_mutant {
     RESTORE_MUT_KEEPUUID = 1,    /* restorekeepuuid */
     RESTORE_MUT_NOGCSUSPEND = 2, /* restorenogcsuspend */
     RESTORE_MUT_FNOLOW = 3,      /* restorefnolow */
+    RESTORE_MUT_RENCNOSUM = 4,   /* rencnosum */
 };
 int restore_mutant_get(void);
+#ifdef TSDB_TEST_HOOKS
+const char *restore_renc_stall_file(void);
+#endif
 
 #endif

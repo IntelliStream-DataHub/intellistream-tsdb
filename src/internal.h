@@ -1916,6 +1916,8 @@ int eng_open_replica(const char *dir, const tsdb_options *opts, uint64_t floor, 
 /* The writer of a promotion (replica_promote): its merges and flusher run before the driver attaches (eng_leader_attach),
  * and a class switch decided in between would reach CLASSES with no marker in the log (db->leader_open). */
 int eng_open_leader(const char *dir, const tsdb_options *opts, struct eng **out);
+/* Sets a thread-local minimum starting block number for the next eng_open on this thread (consumed at open start). */
+void eng_open_min_block(uint64_t min_block);
 int replica_open_log(struct eng *db, uint64_t floor, int (*cut_tails)(struct eng *)); /* instead of wal_open; sets db->rp */
 void replica_free(struct eng *db);                     /* wal_close */
 int replica_flush(struct eng *db);                     /* mt_flush of a replica */

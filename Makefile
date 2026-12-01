@@ -153,7 +153,7 @@ override CFLAGS += -DTSDB_EC
 endif
 EC_HDR := $(wildcard src/ec/*.h) $(wildcard src/ec/compat/*/*.h)
 # R7's headers (settled .ec parts, the tier; src/ecpart.h): every engine object may include them
-R7_HDR := src/ecpart.h src/tier.h src/tierfill.h src/tierctl.h src/tiersalv.h src/tierscrub.h src/tiers.h src/eccache.h src/ecgc.h src/ecgcmk.h src/eckeep.h src/ecswap.h src/ecunsettle.h src/ecsalvage.h src/settle.h src/chunk.h src/ecskip.h src/ecdiverge.h src/bkcut.h src/bkstore.h
+R7_HDR := src/ecpart.h src/tier.h src/tierfill.h src/tierctl.h src/tiersalv.h src/tierscrub.h src/tiers.h src/eccache.h src/ecgc.h src/ecgcmk.h src/eckeep.h src/ecswap.h src/ecunsettle.h src/ecsalvage.h src/settle.h src/chunk.h src/ecskip.h src/ecdiverge.h src/bkcut.h src/bkstore.h src/bkrenc.h
 # -mssse3: gf256.c's SSSE3 kernel has no target attribute (the copy is never edited), so a generic ARCH (PORTABLE=1,
 # make tsan, make asan) needs it; the dist build's x86-64-v2 has it already. -fno-tree-vectorize keeps the compiler from
 # using SSSE3 (pshufb) outside that kernel, in iso_gf256_init, which runs in every process that loads libtsdb, before
@@ -688,7 +688,7 @@ CLUSTER_SCEN_3 := ecbasic ecslow ec16 ecgc ecdegraded unsettle reencode redund r
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr ecrebuild ecwhole \
     nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
-    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage restore
+    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage restore restoreec
 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4: test-cluster-%: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO) $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
 	CRASHFS_SO=$(B)/libcrashfs.so OUTAGEFS_LIB=$(B)/liboutagefs.so TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) $(CLUSTER_SCEN_$*)
 
@@ -1128,7 +1128,7 @@ $(B)/meta.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerli
 # includes tsdbd.c, and the CLI
 $(B)/cluster.o: server/cluster.c server/cluster.h server/cluster_int.h server/credund.h server/creport.h server/disks.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h server/restore.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
-$(B)/restore.o: server/restore.c server/restore.h server/cluster.h server/cluster_int.h server/meta.h src/bkcut.h src/bkstore.h src/snapshot.h src/replfile.h src/feed.h src/internal.h src/compat.h client/tsdb_crypto.h | $(B)
+$(B)/restore.o: server/restore.c server/restore.h server/cluster.h server/cluster_int.h server/meta.h src/bkcut.h src/bkstore.h src/ecpart.h src/ppos.h src/snapshot.h src/replfile.h src/feed.h src/internal.h src/compat.h client/tsdb_crypto.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -Iclient -c -o $@ $<
 # R14 (r14-report): cluster heartbeat-section and metrics registries (creport.o: no engine/repld deps; creport_drv.o: repld lag bridge)
 $(B)/creport.o: server/creport.c server/creport.h | $(B)
@@ -1320,10 +1320,10 @@ META_SOAK_FIRST   ?= 1000
 # cvol_check.o opens a replica directory in-process (the engine's headers; test_cluster speaks the client's)
 $(B)/cvol_check.o: tests/cvol_check.c tests/cvol_check.h src/internal.h src/feed.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -Itests -c -o $@ $<
-$(B)/test_cluster: tests/test_cluster.c tests/harness.h tests/outagefs_ctl.h tests/cvol_check.h tests/rdma_dev.h server/cluster.h server/creport.h server/crashpt.h server/meta.h server/peerlink.h server/place.h server/plrdma.h server/restore.h src/bkcut.h src/bkstore.h \
-    $(CLUSTER_OBJ) $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(B)/libtsdbclient.a $(LIB) \
+$(B)/test_cluster: tests/test_cluster.c tests/harness.h tests/outagefs_ctl.h tests/cvol_check.h tests/rdma_dev.h server/cluster.h server/creport.h server/crashpt.h server/meta.h server/peerlink.h server/place.h server/plrdma.h server/restore.h server/bkcopy.h src/bkcut.h src/bkstore.h src/bkrenc.h \
+    $(CLUSTER_OBJ) $(B)/bkcopy.o $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(B)/libtsdbclient.a $(LIB) \
     $(if $(filter Darwin,$(UNAME_S)),,$(B)/libcrashfs.so $(B)/liboutagefs.so)
-	$(CC) $(CFLAGS) -Iserver -Isrc -Isrc/raft/compat -Itests -Iclient -o $@ $< $(CLUSTER_OBJ) $(B)/cvol_check.o \
+	$(CC) $(CFLAGS) -Iserver -Isrc -Isrc/raft/compat -Itests -Iclient -o $@ $< $(CLUSTER_OBJ) $(B)/bkcopy.o $(B)/cvol_check.o \
 	    $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
 rewind-mutants:
 	tests/rewind_mutants.sh $(or $(REWIND_DIR),/var/tmp/rewind-mutants-$$$$)
@@ -1462,7 +1462,13 @@ degsettle-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 .PHONY: restore-mutants
 restore-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	$(MUT) --name restore --list "restorekeepuuid restorenogcsuspend restorefnolow" -- env TSDB_RESTORE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
-	    TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ restore
+	    TSDB_CLI=$(B)/tsdb $(if $(filter /%,$(B)),,$(CURDIR)/)$(B)/test_cluster @D@ restore
+# P3 (p3-renc): EC object restore re-encode planted bug (rencnosum), must fail test_cluster restoreec
+.PHONY: restoreec-mutants
+restoreec-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
+	@$(if $(EC_OBJ),true,echo "restoreec-mutants: this build has no erasure codec (NO_EC=1): restoreec skips, nothing to plant"; false)
+	$(MUT) --name restoreec --list "rencnosum" -- env TSDB_RESTORE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb $(if $(filter /%,$(B)),,$(CURDIR)/)$(B)/test_cluster @D@ restoreec
 # r14-salvage: node destroyed (salvageheard) and volume salvage (salvagenotlost) planted bugs must fail test_cluster salvage
 .PHONY: salvage-mutants
 salvage-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
@@ -1522,7 +1528,7 @@ R4_HDR := server/repld_int.h server/rsnap.h server/rset.h server/rtransfer.h ser
 # r8f: the peer cold ops and their cluster instance (server/chunkpeer.h), compiled with tsdbd (g_ec_cfg is tsdbd.c's)
 CP_SRC := server/chunkpeer.c server/chunkpeer_cluster.c
 TSDBD_SRC := $(CP_SRC) server/chunkpeer.h server/chunkrepair.h server/sfill.h server/sreconcile.h server/place.h $(R4_SRC) $(R4_HDR) server/scrubd.h server/creport.h server/disks.h server/fwd.h server/fwdreq.h server/plrdma.h server/tsdbd_keys.h tools/cfg.h server/tsdbd.c server/stbuf.h server/metrics.c server/metrics.h server/auth.c server/auth.h server/tenants.c server/tenants.h server/users.h \
-             server/cluster.h server/restore.h server/cvol.h server/cvol.c server/cvolfs.h server/cvolfs.c server/repld.h server/repld.c server/replwire.h src/cvol.h src/replica.h src/repl.h src/replfile.h src/tiers.h src/tier.h src/tierfill.h src/settle.h server/meta.h server/domains.h server/epoll_compat.h include/tsdb_protocol.h include/tsdb_wire.h client/tsdb_pack.h client/tsdb_crypto.h
+             server/cluster.h server/restore.h server/cvol.h server/cvol.c server/cvolfs.h server/cvolfs.c server/repld.h server/repld.c server/replwire.h src/cvol.h src/replica.h src/repl.h src/replfile.h src/tiers.h src/tier.h src/tierfill.h src/settle.h src/bkrenc.h server/meta.h server/domains.h server/epoll_compat.h include/tsdb_protocol.h include/tsdb_wire.h client/tsdb_pack.h client/tsdb_crypto.h
 $(B)/tsdbd: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
 	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)

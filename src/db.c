@@ -841,7 +841,7 @@ void tsdb_test_before_parts(void (*fn)(void *), void *arg)
  * that a merged part covers (a crash between publishing the merged part and
  * deleting its sources leaves both on disk). */
 
-static int load_parts(eng *db, bool read_only)
+static int load_parts(eng *db, bool read_only, uint64_t min_block)
 {
     DIR *d = fdopendir(dup(db->dirfd));
     if (!d)
@@ -960,13 +960,21 @@ static int load_parts(eng *db, bool read_only)
         max_block = MAX(max_block, p->max_block);
     }
     db->nparts = kept;
-    atomic_store(&db->next_block, max_block + 1);
+    uint64_t next_blk = max_block + 1;
+    if (min_block > next_blk)
+        next_blk = min_block;
+    atomic_store(&db->next_block, next_blk);
     return 0;
 }
 
 /* ------------------------------------------------------------- open/close */
 
 int eng_open(const char *dir, const tsdb_options *opts, eng **out) { return eng_open_sched(dir, opts, NULL, out); }
+
+/* eng_open_min_block: optional minimum starting block number for the next eng_open on this thread (consumed at start). */
+static __thread uint64_t open_min_block;
+
+void eng_open_min_block(uint64_t min_block) { open_min_block = min_block; }
 
 /* eng_open_replica asks the open below for a replica (replica.c): taken at its start, so a failed open never leaves it set */
 static __thread bool replica_want;
@@ -1041,6 +1049,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     replica_want = false;
     bool leader = leader_want;
     leader_want = false;
+    uint64_t min_block = open_min_block;
+    open_min_block = 0;
     simd_init();
     /* 64-byte aligned: the hot fields of the write path are laid out in whole cache lines (internal.h, buf_lock) */
     _Static_assert(_Alignof(eng) == 64, "eng is aligned to a cache line");
@@ -1219,7 +1229,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
             goto fail;
         if (test_before_parts)
             test_before_parts(test_before_parts_arg);
-        if ((rc = load_parts(db, ro)) != 0 || (rc = parts_check_series(db, ro)) != 0 ||
+        if ((rc = load_parts(db, ro, min_block)) != 0 || (rc = parts_check_series(db, ro)) != 0 ||
             (rc = cls_check_parts(db)) != 0 || (rc = latest_build(db)) != 0 ||
             (rc = ppos_open(db)) != 0 || (rc = ecgcmk_open(db)) != 0) /* PPOS & GCMK before WAL/replica replay */
             goto fail;

@@ -42,6 +42,7 @@ FORBIDDEN_STRINGS=(
     restorekeepuuid
     restorenogcsuspend
     restorefnolow
+    rencnosum
     TSDB_PPOS_MUTANT
     TSDB_CHUNKPEER_MUTANT
     TSDB_CHUNKPEER_TEST

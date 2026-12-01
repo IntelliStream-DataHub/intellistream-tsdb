@@ -16,6 +16,7 @@
 #include "chunkpeer.h"
 
 #include "../include/tsdb.h"
+#include "../src/bkrenc.h"
 #include "../src/chunk_priv.h"
 #include "../src/compat.h"
 #include "../src/cvol.h"
@@ -29,6 +30,7 @@
 #include "../src/feed.h"
 #include "../src/internal.h"
 #include "../src/settle.h"
+#include "../src/snapshot.h"
 #include "../src/tier.h"
 #include "chunksrv.h"
 #include "chunkrepair.h"
@@ -42,6 +44,7 @@
 #include "pace.h"
 #include "place.h"
 #include "repld.h"
+#include "restore.h"
 #include "sfill.h"
 #include "sreconcile.h"
 
@@ -416,6 +419,156 @@ static void *src_main(void *arg)
     return NULL;
 }
 
+/* ---- P3 (p3-renc): settled EC object re-encoding hook for disaster-recovery restore ---- */
+
+struct cp_renc_ctx {
+    struct chunkpeer *cp;
+    uint32_t volume;
+    void *pctx;
+    pthread_mutex_t mu;
+};
+
+static int cp_renc_prepare(void *arg, unsigned *k_out, unsigned *m_out, uint64_t *epoch_out, uint64_t *sv_out)
+{
+    struct cp_renc_ctx *r = arg;
+    pthread_mutex_lock(&r->mu);
+    struct chunkpeer_view v;
+    int rc = r->cp->view(r->cp->view_arg, r->volume, &v);
+    if (rc != 0 || v.k == 0 || v.m == 0 || v.nstripe != v.k + v.m || v.epoch == 0 || v.stripe_version == 0) {
+        pthread_mutex_unlock(&r->mu);
+        return TSDB_ERR_UNAVAILABLE;
+    }
+    rc = coldops_peer.see_epoch(r->pctx, v.epoch);
+    if (rc == 0 && (!coldops_peer.writable(r->pctx) || !coldops_peer.all_up(r->pctx)))
+        rc = TSDB_ERR_UNAVAILABLE;
+    if (rc == 0) {
+        struct chunkpeer_view v2;
+        if (r->cp->view(r->cp->view_arg, r->volume, &v2) != 0 || v2.epoch != v.epoch ||
+            v2.stripe_version != v.stripe_version || v2.k != v.k || v2.m != v.m)
+            rc = TSDB_ERR_UNAVAILABLE;
+    }
+    pthread_mutex_unlock(&r->mu);
+    if (rc == 0) {
+        *k_out = v.k;
+        *m_out = v.m;
+        *epoch_out = v.epoch;
+        *sv_out = v.stripe_version;
+    }
+    return rc;
+}
+
+static int cp_renc_put_stream(void *arg, const uint8_t oid[16], const chunk_geom *g, uint64_t epoch,
+                              const chunk_put_src *src, uint64_t *sums_out)
+{
+    struct cp_renc_ctx *r = arg;
+    return coldops_peer.put_stream(r->pctx, oid, g, epoch, src, sums_out);
+}
+
+static int cp_renc_verify_after(void *arg, uint64_t epoch, uint64_t sv)
+{
+    struct cp_renc_ctx *r = arg;
+    struct chunkpeer_view v;
+    if (r->cp->view(r->cp->view_arg, r->volume, &v) != 0 || v.epoch != epoch || v.stripe_version != sv)
+        return TSDB_ERR_UNAVAILABLE;
+    if (!coldops_peer.writable(r->pctx) || !coldops_peer.all_up(r->pctx))
+        return TSDB_ERR_UNAVAILABLE;
+    return 0;
+}
+
+static int cp_renc_cancelled(void *arg)
+{
+    (void)arg;
+    return atomic_load(&src_stop) ? 1 : 0;
+}
+
+static int cp_restore_ec_hook(const char *backup_root, const struct bks_vol_man *vm, const char *stage_dir,
+                              uint32_t volume, const struct snap_ident *id, char *err, size_t err_cap)
+{
+    if (!vm || vm->nobjs == 0)
+        return 0;
+    /* Wait briefly for local chunksrv and metadata copy to observe the restored EC volume record. */
+    struct chunkpeer_view v;
+    memset(&v, 0, sizeof v);
+    int have_view = 0;
+    for (int tries = 0; tries < 100 && !atomic_load(&src_stop); tries++) {
+        struct chunksrv *cs = chunksrv_cluster_hold();
+        int has_cs = cs != NULL;
+        if (cs)
+            chunksrv_cluster_release();
+        if (has_cs && G.view(G.view_arg, volume, &v) == 0 && v.epoch > 0) {
+            have_view = 1;
+            break;
+        }
+        struct timespec ts = {0, 50 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    if (!have_view) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "EC restore volume %" PRIu32 ": metadata copy or chunk server not ready", volume);
+        return TSDB_ERR_UNAVAILABLE;
+    }
+    if (v.k == 0 || v.m == 0 || v.nstripe != v.k + v.m) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "EC restore volume %" PRIu32 ": target volume is not erasure-coded", volume);
+        return TSDB_ERR_INVALID;
+    }
+
+    /* Copy only the immutable fields set by chunkpeer_cluster_start() before src_th is spawned; never read G.local
+     * (written concurrently by src_main()). */
+    struct chunkpeer renc_cp;
+    memset(&renc_cp, 0, sizeof renc_cp);
+    renc_cp.net = G.net;
+    renc_cp.view = G.view;
+    renc_cp.view_arg = G.view_arg;
+    renc_cp.node_state = G.node_state;
+    renc_cp.note_missing = G.note_missing;
+    renc_cp.on_damaged = G.on_damaged;
+    renc_cp.on_damaged_arg = G.on_damaged_arg;
+    snprintf(renc_cp.stage_dir, sizeof renc_cp.stage_dir, "%s", G.stage_dir);
+    renc_cp.local = NULL;
+    renc_cp.timeout_ms = (G.timeout_ms > 0 && G.timeout_ms <= 5000) ? G.timeout_ms : 3000;
+
+    void *pctx = NULL;
+    int rc = chunkpeer_make(&renc_cp, NULL, volume, id->volume_uuid, &pctx);
+    if (rc != 0) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "EC restore volume %" PRIu32 ": chunkpeer_make failed (%s)", volume,
+                     tsdb_strerror(rc));
+        return rc;
+    }
+
+    struct cp_renc_ctx rcx = {.cp = &renc_cp, .volume = volume, .pctx = pctx, .mu = PTHREAD_MUTEX_INITIALIZER};
+    struct bkrenc_ops ops = {
+        .prepare = cp_renc_prepare,
+        .put_stream = cp_renc_put_stream,
+        .verify_after = cp_renc_verify_after,
+        .cancelled = cp_renc_cancelled,
+        .ctx = &rcx,
+    };
+    struct bkrenc_cfg cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.max_inflight = 4;
+    cfg.max_retries = 4;
+    cfg.retry_base_ms = 250;
+    cfg.cluster_ec = true;
+#ifdef TSDB_TEST_HOOKS
+    cfg.mut_nosum = (restore_mutant_get() == RESTORE_MUT_RENCNOSUM);
+    cfg.stall_file = restore_renc_stall_file();
+#endif
+
+    struct bkrenc_stats st;
+    rc = bkrenc_restore_vol(backup_root, vm, stage_dir, &ops, &cfg, &st, err, err_cap);
+    if (rc == 0) {
+        fprintf(stderr,
+                "tsdbd: volume %" PRIu32 ": re-encoded %" PRIu64 " EC object(s) (%" PRIu64 " bytes, %" PRIu64
+                " retries) at ec=%u+%u\n",
+                volume, st.objects_encoded, st.bytes_encoded, st.retries, v.k, v.m);
+    }
+    coldops_peer.ctx_free(pctx);
+    pthread_mutex_destroy(&rcx.mu);
+    return rc;
+}
+
 int chunkpeer_cluster_start(const char *stage_dir)
 {
 #ifdef TSDB_TEST_HOOKS
@@ -455,6 +608,7 @@ int chunkpeer_cluster_start(const char *stage_dir)
     G.on_damaged_arg = NULL;
     snprintf(G.stage_dir, sizeof G.stage_dir, "%s", stage_dir);
     tier_set_cluster(attach, &G, g_ec_cfg.cache_bytes >> 20);
+    restore_set_ec_hook(cp_restore_ec_hook);
     (void)creport_metric_collector("tsdb_chunk_scrub_reports_received_total", CREPORT_COUNTER,
                                    "Total CHUNK_DAMAGED reports received by this volume leader.", cp_dmg_collect, NULL);
     if (pthread_create(&src_th, NULL, src_main, NULL) != 0)
@@ -465,6 +619,7 @@ int chunkpeer_cluster_start(const char *stage_dir)
 
 void chunkpeer_cluster_stop(void)
 {
+    restore_set_ec_hook(NULL);
     creport_metric_collector_del("tsdb_chunk_scrub_reports_received_total");
     cluster_set_gc_kick(NULL);
     atomic_store_explicit(&ecgcmk_release_crash_hook, NULL, memory_order_release);
