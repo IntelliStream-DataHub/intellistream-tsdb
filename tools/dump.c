@@ -2562,8 +2562,9 @@ static bool add_map(vmap *m, int *n, const char *v, bool root)
 }
 
 #ifndef TSDB_FUZZ_H
-/* --volume OLD=NAME for --server: OLD is either empty (the exported database root directory) or an absolute path;
- * NAME is a cluster volume name (or an absolute path / empty for a standalone server), without control bytes. */
+/* --volume OLD=NAME for --server: OLD is empty (exported database root), a cluster volume name (from
+ * `tsdb cluster backup export`), or an absolute path; NAME is a cluster volume name (or an absolute path / empty for a
+ * standalone server), without control bytes. */
 static bool add_map_net(vmap *m, int *n, const char *v)
 {
     const char *eq = strchr(v, '=');
@@ -2572,7 +2573,7 @@ static bool add_map_net(vmap *m, int *n, const char *v)
     char *from = strndup(v, (size_t)(eq - v)), *to = strdup(eq + 1);
     bool ok = from && to;
     if (ok && from[0])
-        ok = vpath_valid(vpath_norm(from));
+        ok = (from[0] == '/' && vpath_valid(vpath_norm(from))) || vname_cluster_valid(from);
     if (ok && to[0]) {
         size_t tl = strlen(to);
         if (tl >= PATH_MAX || tl > 65535)
@@ -2584,8 +2585,8 @@ static bool add_map_net(vmap *m, int *n, const char *v)
             ok = vpath_valid(vpath_norm(to));
     }
     if (!ok) {
-        fprintf(stderr, "tsdb: import: --volume %s: OLD must be empty or an absolute path without . or .. "
-                        "components, and NAME must be a valid volume name\n", v);
+        fprintf(stderr, "tsdb: import: --volume %s: OLD must be empty, a cluster volume name, or an absolute path "
+                        "without . or .. components, and NAME must be a valid volume name\n", v);
         free(from);
         free(to);
         exit(2);

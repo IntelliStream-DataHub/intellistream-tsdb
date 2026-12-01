@@ -251,14 +251,14 @@ $(B)/cfg.o: tools/cfg.c tools/cfg.h tools/props.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(B)/dump.o: tools/dump.c tools/dump.h tools/common.h include/tsdb.h src/compat.h | $(B)
-	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -c -o $@ $<
+	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -c -o $@ $<
 $(B)/bkexport.o: tools/bkexport.c tools/bkexport.h tools/dump.h tools/common.h src/bkstore.h src/bkcut.h src/internal.h server/meta.h include/tsdb.h | $(B)
-	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -c -o $@ $<
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -c -o $@ $<
 
 # CLUSTER_OBJ (defined further down, with the cluster) is a prerequisite there too: `tsdb cluster` (cluster-cli.c)
 $(B)/tsdb: tools/tsdb-cli.c tools/dump.h tools/bkexport.h tools/common.h tools/users-cli.c tools/cluster-cli.c tools/cfg.h \
           src/disk.h src/tiers.h src/compat_triple.h server/cluster.h client/tsdb_client.h $(B)/dump.o $(B)/bkexport.o $(B)/users.o $(B)/tsdb_crypto.o $(B)/libtsdbclient.a $(CFG_OBJ) $(LIB)
-	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -o $@ $< $(B)/dump.o $(B)/bkexport.o \
+	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ $< $(B)/dump.o $(B)/bkexport.o \
 	    tools/users-cli.c $(B)/cluster-cli.o $(B)/cluster-user-cli.o $(CLUSTER_OBJ) $(CFG_OBJ) $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
 
 # login (docs/design-auth.md): the crypto is client code, shared with tsdbd and the CLI; USERS and the grant model
@@ -398,8 +398,8 @@ $(B)/test_bkcut: tests/test_bkcut.c src/bkcut.h src/snapshot.h src/marker.h $(R7
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 $(B)/test_bkstore: tests/test_bkstore.c src/bkstore.h server/bkcopy.h src/bkcut.h $(R7_HDR) src/internal.h src/replica.h src/replfile.h $(B)/bkcopy.o $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -o $@ tests/test_bkstore.c $(B)/bkcopy.o $(LIB) $(LDLIBS)
-$(B)/test_bkexport: tests/test_bkexport.c tools/bkexport.h tools/dump.h src/bkstore.h src/bkcut.h $(R7_HDR) src/internal.h server/meta.h $(B)/bkexport.o $(B)/dump.o $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(LIB) $(B)/tsdb
-	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -o $@ tests/test_bkexport.c $(B)/bkexport.o $(B)/dump.o $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(LIB) $(LDLIBS)
+$(B)/test_bkexport: tests/test_bkexport.c tools/bkexport.h tools/dump.h src/bkstore.h src/bkcut.h $(R7_HDR) src/internal.h server/meta.h $(B)/bkexport.o $(B)/dump.o $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(CLIB) $(LIB) $(B)/tsdb
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -o $@ tests/test_bkexport.c $(B)/bkexport.o $(B)/dump.o $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(CLIB) $(LIB) $(LDLIBS)
 
 # cluster volumes in a tsdb handle (src/cvol.h): holes, routing by the cluster name, the engine swap (promote)
 $(B)/test_cvol: tests/test_cvol.c src/cvol.h src/replica.h src/internal.h $(LIB)
@@ -2981,6 +2981,11 @@ upgrade-build-peer:
 upgrade-builds: upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer
 upgrade-builds-test: upgrade-base upgrade-builds
 	tests/upgrade/builds.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
+upgrade-test-window: upgrade-base upgrade-builds $(B)/libtsdbclient.a
+	tests/upgrade/refuse.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
+	B=$(B) CC="$(CC)" LDLIBS="$(LDLIBS)" LIBTSDBCLIENT="$(B)/libtsdbclient.a" tests/upgrade/window.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
+upgrade-window-selftest: upgrade-base upgrade-builds $(B)/libtsdbclient.a
+	B=$(B) CC="$(CC)" LDLIBS="$(LDLIBS)" LIBTSDBCLIENT="$(B)/libtsdbclient.a" tests/upgrade/window_selftest.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
 
 # Cluster Prometheus alert rules validation, PromQL unit tests (promtool/Podman when available), e2e faults, and self-tests.
 alert-e2e: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
@@ -2994,4 +2999,4 @@ alert-selftest: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
 	tools/check-alerts.sh --selftest
 	B=$(B) tests/alerts/e2e.sh --selftest
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test alert-e2e alert-test alert-selftest
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test upgrade-test-window upgrade-window-selftest alert-e2e alert-test alert-selftest
