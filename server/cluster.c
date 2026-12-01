@@ -1818,7 +1818,8 @@ enum cl_mutant {
     CLM_SETTINGSNOCAS = 41,  /* admin_settings_set skips settings_version CAS (test_cluster settings) */
     CLM_NODEVERSIONSKIP = 42, /* node_check_file skips meta/NODE version= check (test_statever / test_cluster statever) */
     CLM_NOHBLOG = 43,         /* P1: omits HBS_BUILD from heartbeats (test_cluster compat) */
-    CLM_DONEBEFOREALL = 44    /* cbackup writes MANIFEST + commits BACKUP_DONE after first volume (test_cluster backup) */
+    CLM_DONEBEFOREALL = 44,   /* cbackup writes MANIFEST + commits BACKUP_DONE after first volume (test_cluster backup) */
+    CLM_BUMPEARLY = 45        /* P2: test_bump_rules_mask applies rule bit 0 at cluster version 1 (before finish) */
 };
 
 static int cl_mutant(void);
@@ -2430,7 +2431,8 @@ static int cl_mutant(void)
             : !strcmp(e, "nohblog")         ? CLM_NOHBLOG
             : !strcmp(e, "nodeversionskip") ? CLM_NODEVERSIONSKIP
             : !strcmp(e, "donebeforeall")   ? CLM_DONEBEFOREALL
-                                          : CLM_NONE;
+            : !strcmp(e, "bumpearly")       ? CLM_BUMPEARLY
+                                            : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
     return v;
@@ -3634,7 +3636,12 @@ static int g_test_bump_logged;
 /* P2 (§10.6): behaviour-only test rule gated on cluster version >= 2. Runs on the cluster thread only. */
 static uint32_t test_bump_rules_mask(void)
 {
-    if (C.sm.initialised && meta_cluster_version(&C.sm) >= 2u) {
+    uint32_t min_ver = 2u;
+#ifdef TSDB_TEST_HOOKS
+    if (cl_mutant() == CLM_BUMPEARLY)
+        min_ver = 1u;
+#endif
+    if (C.sm.initialised && meta_cluster_version(&C.sm) >= min_ver) {
         if (!g_test_bump_logged) {
             g_test_bump_logged = 1;
             say("rule test-bump applied");

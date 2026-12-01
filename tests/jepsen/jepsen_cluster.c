@@ -188,6 +188,9 @@ static int want_via;               /* workload kv-via: kv, with the clients on e
 static int want_ec_k, want_ec_m; /* --ec K+M: kvr is an erasure-coded volume (cluster_ec.h) */
 static int r10_convert_on, r10_need_ec; /* --convert A:B: live redundancy conversion on kvr (cluster_r10.h) */
 static void r10_poll_conv(void);
+static char opt_upgrade_bin[PATH_MAX]; /* --upgrade-bin PATH (target bump tsdbd for --nemesis upgrade) */
+static char opt_upgrade_cli[PATH_MAX]; /* --upgrade-cli PATH (default sibling of --upgrade-bin or build/tsdb) */
+static uint32_t upg_view_max_level;    /* probed target level for view_get() snapshot decoding */
 static char opt_geometry[16];    /* --geometry 4+2|8+2|8+4|16+4|r3 (D24) */
 static _Atomic uint64_t kv_why_full;
 static _Atomic unsigned r9_local_faults;
@@ -218,8 +221,9 @@ enum {
     /* R13 two-class disks and disk nemeses (cluster_r13.h, §15.9, D21) */
     N_HDDEIO = 1u << 28, N_NVMESTUCK = 1u << 29, N_DISKBACK = 1u << 30
 };
-#define N_NVMEFILL (1u << 31) /* bit 31: defined outside enum so all enumerators fit in ISO C int */
-#define NNEM 32
+#define N_NVMEFILL (1ULL << 31)
+#define N_UPGRADE  (1ULL << 32)
+#define NNEM 33
 #define N_R12_EC (N_ROTPARITY | N_ROTCOLD | N_ROTTHENM)
 #define N_R12 (N_R12_EC | N_ROTYOUNG)
 #define N_EC_ROT (N_ROT | N_R12_EC)
@@ -251,7 +255,7 @@ static int retain_eff;            /* the repl_retain_s the cluster is made with 
 static int cls_defer_s;           /* how long a promoted writer's class switches wait for the members' log start */
 static const char *outagefs_so;   /* --outagefs: the shim under every server (the slow nemesis) */
 static int use_outagefs;
-static unsigned nemeses = N_KILL | N_PARTITION | N_PAUSE | N_MIDCOMMIT;
+static uint64_t nemeses = N_KILL | N_PARTITION | N_PAUSE | N_MIDCOMMIT;
 
 static int64_t now_ns(void)
 {
@@ -345,6 +349,7 @@ struct node {
     int sfill_pause_override; /* R9: >= 0 overrides default pause_after for TSDB_SFILL_TEST (-1: default) */
     _Atomic uint64_t peak_rss_kb; /* highest VmHWM/VmRSS seen for this node across the run */
     _Atomic unsigned peak_fds;    /* highest open fd count seen for this node across the run */
+    char bin_path[PATH_MAX];      /* --bin-for N PATH or swapped binary during upgrade ("" -> TSDBD / ./build/tsdbd) */
 };
 static struct node nodes[MAXN];
 static void node_vol_dir(int node, uint32_t vol, char *out, size_t cap);
@@ -411,7 +416,7 @@ static void die(int code, const char *fmt, ...)
     va_start(ap, fmt);
     fprintf(stderr, "jepsen-cluster: FAIL: ");
     vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n  (seed %" PRIu64 ", nemeses %u, logs of the nodes in %s)\n", seed, nemeses, rundir);
+    fprintf(stderr, "\n  (seed %" PRIu64 ", nemeses %" PRIu64 ", logs of the nodes in %s)\n", seed, nemeses, rundir);
     va_end(ap);
     atomic_store(&stopping, 1);
     kill_everything();
@@ -761,7 +766,11 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
     th_follow_me(flag, sizeof flag);
     snprintf(padv, sizeof padv, "127.0.0.1:%d", n->proxy_port);
     snprintf(state, sizeof state, "%s/state", n->dir);
-    const char *bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+    char bin_buf[PATH_MAX];
+    pthread_mutex_lock(&tbl_mu);
+    snprintf(bin_buf, sizeof bin_buf, "%s", n->bin_path[0] ? n->bin_path : (getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd"));
+    pthread_mutex_unlock(&tbl_mu);
+    const char *bin = bin_buf;
     const char *argv[96];
     char rpool[24], darg[R13_MAX_DISKS][PATH_MAX + 48], pms[32];
     int na = 0;
@@ -1354,6 +1363,8 @@ static int view_get(int i, struct view *v, int timeout_ms)
     node_snap(i, NULL, NULL, &pp);
     memset(v, 0, sizeof *v);
     meta_init(&v->m);
+    if (upg_view_max_level > (uint32_t)META_LEVEL)
+        meta_set_max_level(&v->m, upg_view_max_level);
     if (pp <= 0) {
         snprintf(view_err, sizeof view_err, "no peer port");
         return -1;
@@ -4494,6 +4505,8 @@ static int r4_leftovers_check(void)
 #include "cluster_r9.h"
 #include "cluster_r13.h"
 #include "cluster_r10.h"
+static void nem_partition(void);
+#include "cluster_upgrade.h"
 
 /* ---- RDMA metrics probe and rdma-qperr nemesis (design-rdma.md §8, rd-hw) */
 
@@ -4859,7 +4872,7 @@ static void nem_diskloss_dispatch(void)
 
 struct nem_entry {
     const char *name;
-    unsigned bit;
+    uint64_t bit;
     int fault_idx;
     void (*fn)(void);
     const char *settle_msg;
@@ -4898,6 +4911,7 @@ static const struct nem_entry nem_dispatch[] = {
     {"nvmestuck",  N_NVMESTUCK,  29, nem_nvmestuck,         "a stuck NVMe"},
     {"diskback",   N_DISKBACK,   30, nem_diskback,          "a returning disk"},
     {"nvmefill",   N_NVMEFILL,   31, nem_nvmefill,          "an NVMe fill"},
+    {"upgrade",    N_UPGRADE,    32, nem_upgrade,           "a rolling upgrade"},
 };
 #define NNEM_DISPATCH ((int)(sizeof nem_dispatch / sizeof nem_dispatch[0]))
 
@@ -4919,7 +4933,7 @@ static const struct nem_entry *nem_dispatch_find(const char *name)
     return NULL;
 }
 
-static const struct nem_entry *nem_dispatch_by_bit(unsigned bit)
+static const struct nem_entry *nem_dispatch_by_bit(uint64_t bit)
 {
     for (int i = 0; i < NNEM_DISPATCH; i++)
         if (nem_dispatch[i].bit == bit) {
@@ -4984,7 +4998,7 @@ static const struct release_nem release_set[] = {
     {"nvmefill",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R13",    1, 0},
     {"convert",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R10",    1, 1},
     {"clockjump",  "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P6",     0, 0},
-    {"upgrade",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P2",     0, 0},
+    {"upgrade",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P2",     1, 0},
     {"backup",     "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P3",     0, 0},
 };
 #define NRELEASE_SET ((int)(sizeof release_set / sizeof release_set[0]))
@@ -6733,7 +6747,9 @@ static void usage(void)
                     "         [--nemesis kill,partition,pause,midcommit,power,fwdstall,kill2,slow,longdown,rebuild,churn,\n"
                     "                    partial,diskloss,rot,rotparity,rotcold,rotthenm,mfail,m1,stripeset (with --ec),\n"
                     "                    rotyoung,rdma-qperr,out,back,two,slowloss,hold,full,\n"
-                    "                    hddeio,nvmestuck,diskback,nvmefill (with --disks)] [--ec K+M]\n"
+                    "                    hddeio,nvmestuck,diskback,nvmefill (with --disks),upgrade] [--ec K+M]\n"
+                    "         [--bin-for N PATH] (0-based node N, default build/tsdbd)\n"
+                    "         [--upgrade-bin PATH] [--upgrade-cli PATH]\n"
                     "         [--disks nvme,nvme,hdd,hdd] [--hdd-dir DIR] [--hdd-slow-ms 4] [--hdd-rate-mb 150]\n"
                     "         [--diskback-hold-s S] [--rebuild-after-s S]\n"
                     "         [--convert A:B] [--convert-at 30] [--convert-timeout-s 90]\n"
@@ -6838,8 +6854,38 @@ int main(int argc, char **argv)
             printf("\n");
             return 0;
         }
+        else if (!strcmp(k, "--bin-for")) {
+            if (a + 2 >= argc)
+                usage();
+            char *end = NULL;
+            long idx = strtol(argv[a + 1], &end, 10);
+            if (!argv[a + 1][0] || !end || *end != '\0' || idx < 0 || idx >= MAXN) {
+                fprintf(stderr, "jepsen-cluster: --bin-for %s: expected 0-based node index 0..%d\n", argv[a + 1], MAXN - 1);
+                return 2;
+            }
+            const char *p = argv[a + 2];
+            if (!p[0] || strlen(p) >= sizeof nodes[idx].bin_path) {
+                fprintf(stderr, "jepsen-cluster: --bin-for %ld: invalid binary path\n", idx);
+                return 2;
+            }
+            snprintf(nodes[idx].bin_path, sizeof nodes[idx].bin_path, "%s", p);
+            a += 2;
+        }
         else if (a + 1 >= argc)
             usage();
+        else if (!strcmp(k, "--upgrade-bin")) {
+            if (strlen(argv[a + 1]) >= sizeof opt_upgrade_bin) {
+                fprintf(stderr, "jepsen-cluster: --upgrade-bin path too long\n");
+                return 2;
+            }
+            snprintf(opt_upgrade_bin, sizeof opt_upgrade_bin, "%s", argv[++a]);
+        } else if (!strcmp(k, "--upgrade-cli")) {
+            if (strlen(argv[a + 1]) >= sizeof opt_upgrade_cli) {
+                fprintf(stderr, "jepsen-cluster: --upgrade-cli path too long\n");
+                return 2;
+            }
+            snprintf(opt_upgrade_cli, sizeof opt_upgrade_cli, "%s", argv[++a]);
+        }
         else if (!strcmp(k, "--dir"))
             opt_dir = argv[++a];
         else if (!strcmp(k, "--nodes")) {
@@ -7140,10 +7186,21 @@ int main(int argc, char **argv)
         if (!known)
             die(2, "crash point %s is not in server/crashpt.h", cps[k].name);
     }
+    if (!strcmp(mutant, "bumpearly"))
+        setenv("TSDB_CLUSTER_MUTANT", "bumpearly", 1);
     if (want_kv && want_rep) {
         fprintf(stderr, "jepsen-cluster: kv-local (TSDB_CLUSTER_WRITES, no driver) and kv or classes (the driver) "
                         "cannot share a run\n");
         return 2;
+    }
+    if (nemeses & N_UPGRADE) {
+        if (!workload_set) {
+            want_kv = 0;
+            want_rep = 1;
+        } else if (want_kv) {
+            fprintf(stderr, "jepsen-cluster: the upgrade nemesis needs margin >= 1 (use workload kv, kv-via, classes, or meta, not kv-local)\n");
+            return 2;
+        }
     }
     if (want_ec_k) {
         if (!workload_set) {
@@ -7276,6 +7333,7 @@ int main(int argc, char **argv)
         rmtree(rundir);
         return rc;
     }
+    upg_resolve_bins();
     snprintf(secret_path, sizeof secret_path, "%s/cluster.secret", rundir);
     char err[256];
     if (cluster_make_secret(secret_path, err, sizeof err) != 0 ||
@@ -7377,18 +7435,19 @@ int main(int argc, char **argv)
         kv_start();
     if (want_users)
         ju_start();
-    printf("jepsen-cluster: %d nodes, seed %" PRIu64 ", %d s, nemeses %u, workloads%s%s%s%s, run in %s%s%s\n", nn, seed,
+    printf("jepsen-cluster: %d nodes, seed %" PRIu64 ", %d s, nemeses %" PRIu64 ", workloads%s%s%s%s, run in %s%s%s\n", nn, seed,
            seconds, nemeses, want_meta ? " meta" : "", want_kv ? " kv-local" : "",
            want_classes ? " classes" : want_via ? " kv-via" : want_rep ? " kv" : "", want_users ? " users" : "", rundir, term_cp >= 0 ? "; terminal crash point " : "",
            term_cp >= 0 ? cps[term_cp].name : "");
     fflush(stdout);
 
-    unsigned kinds[NNEM];
+    uint64_t kinds[NNEM];
     int nk = 0;
     for (int b = 0; b < NNEM; b++)
-        if (nemeses & (1u << b))
-            kinds[nk++] = 1u << b;
+        if (nemeses & (1ULL << b))
+            kinds[nk++] = 1ULL << b;
     int64_t t_start = now_ms(), t_end = t_start + (int64_t)seconds * 1000;
+    upg_t_start_ms = t_start;
     int takeover = !strncmp(mutant, "takeover", 8);
     unsigned rounds = 0, applied = 0;
     while (now_ms() < t_end) { /* --nemesis none: the workloads run their seconds without faults */
@@ -7405,7 +7464,31 @@ int main(int argc, char **argv)
             hold_ms(500);
             continue;
         }
-        unsigned kind = kinds[rnd() % (uint64_t)nk];
+        uint64_t kind = kinds[rnd() % (uint64_t)nk];
+        if (kind == N_UPGRADE && atomic_load(&upg_completed)) {
+            if (nk > 1) {
+                while (kind == N_UPGRADE)
+                    kind = kinds[rnd() % (uint64_t)nk];
+            } else if (t_end - now_ms() > 15000LL) {
+                /* Post-finish soak for remaining run time: inject faults and verify rules bit 0 stays active. */
+                rounds++;
+                applied++;
+                effect_seen = 0;
+                uint64_t post_kind = (rnd() % 3 == 0) ? N_KILL : (rnd() % 2 == 0) ? N_PARTITION : N_PAUSE;
+                const struct nem_entry *pne = nem_dispatch_by_bit(post_kind);
+                faults[pne->fault_idx]++;
+                pne->fn();
+                if (!effect_seen)
+                    die(1, "the %s post-upgrade fault (round %u) had no effect", pne->name, rounds);
+                settle(pne->settle_msg);
+                upg_wait_rules_all(1, 15000);
+                hold_ms(rnd_range(300, 1200));
+                continue;
+            } else {
+                hold_ms(500);
+                continue;
+            }
+        }
         rounds++;
         if (!strcmp(mutant, "idle")) { /* the planted nemesis that sleeps through its naps */
             hold_ms(rnd_range(2000, 4000));
@@ -7422,7 +7505,7 @@ int main(int argc, char **argv)
         }
         const struct nem_entry *ne = nem_dispatch_by_bit(kind);
         if (!ne)
-            die(2, "no dispatch entry for nemesis bit 0x%x", kind);
+            die(2, "no dispatch entry for nemesis bit 0x%" PRIx64, kind);
         faults[ne->fault_idx]++;
         ne->fn();
         if (rdma_tracking()) {
@@ -7618,6 +7701,7 @@ int main(int argc, char **argv)
     r9_summary();
     r13_summary();
     r10_summary();
+    upg_summary();
     if (want_via)
         printf("kv-via: %" PRIu64 " writes and %" PRIu64 " reads answered through a member that did not lead kvr, %" PRIu64
                " read-your-writes reads, %d stall window(s) checked, %" PRIu64 " of %" PRIu64 " nemesis picks aimed at an entry "
@@ -7752,9 +7836,13 @@ int main(int argc, char **argv)
         per_round = 3 * sum / n;
     }
     unsigned expect = (unsigned)(seconds / per_round > 0 ? seconds / per_round : 1);
-    if (nk && !takeover && total_faults < expect) {
+    if (nk && !takeover && !(nemeses & N_UPGRADE) && total_faults < expect) {
         fprintf(stderr, "jepsen-cluster: FAIL: only %u faults in %d s (at least %u expected): the nemesis was idle\n",
                 total_faults, seconds, expect);
+        rc = 1;
+    }
+    if ((nemeses & N_UPGRADE) && !atomic_load(&upg_completed)) {
+        fprintf(stderr, "jepsen-cluster: FAIL: rolling upgrade nemesis did not complete\n");
         rc = 1;
     }
     if ((nemeses & N_PARTITION) && seconds >= 30 && faults[1] && !partitions_applied && !delays_applied && !partitions_planted_noop) {
