@@ -1613,14 +1613,14 @@ $(B)/tsdbd: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport
 # P1 rolling-upgrade level-2 test binary (-DTSDB_TEST_LEVEL2, TSDB_TEST_HOOKS=1 only) and finishnocheck mutant.
 $(B)/meta_l2.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerlink.h | $(B)
 	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -Isrc -c -o $@ $<
-$(B)/cluster_l2.o: server/cluster.c server/cluster.h server/cluster_int.h server/cprepare.h server/credund.h server/creport.h server/cupgrade.h server/disks.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
+$(B)/cluster_l2.o: server/cluster.c server/cluster.h server/cluster_int.h server/cbackup.h server/cprepare.h server/credund.h server/creport.h server/csalvage.h server/cupgrade.h server/disks.h server/restore.h server/crashpt.h server/place.h server/pace.h server/peerlink.h server/meta.h src/compat_triple.h client/tsdb_crypto.h $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
 $(B)/cupgrade_l2.o: server/cupgrade.c server/cupgrade.h server/cprepare.h $(R4_CL_HDR) src/compat_triple.h | $(B)
 	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -Isrc -c -o $@ $<
-$(B)/tsdbd-l2: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
+$(B)/tsdbd-l2: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
                $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_TEST_LEVEL2 -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/scrubd.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
+	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
 	    $(filter-out $(B)/meta.o $(B)/cluster.o $(B)/cupgrade.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
 	    $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB) $(LDLIBS) $(URING_LIBS)
 upgrade-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdbd-l2 $(B)/tsdb
