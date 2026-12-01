@@ -143,9 +143,10 @@ else
 fi
 
 # Test --suite-gates --dry-run (plans all suite gates when present, refuses cleanly when missing).
-if make -s -C "$REPO_ROOT" -n upgrade-test >/dev/null 2>&1 \
-   && make -s -C "$REPO_ROOT" -n runbook-test >/dev/null 2>&1 \
-   && make -s -C "$REPO_ROOT" -n alert-test >/dev/null 2>&1; then
+MAKE_DB=$(MAKEFLAGS= make -C "$REPO_ROOT" -qp 2>/dev/null || true)
+if printf '%s\n' "$MAKE_DB" | grep -q '^upgrade-test:' \
+   && printf '%s\n' "$MAKE_DB" | grep -q '^runbook-test:' \
+   && printf '%s\n' "$MAKE_DB" | grep -q '^alert-test:'; then
     SUITE_OUT=$(RELEASE_SET=kill RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
         bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$WORK_DIR/gate-suite" --suite-gates --dry-run 2>&1) \
         || fail "(b) --suite-gates --dry-run failed: $SUITE_OUT"

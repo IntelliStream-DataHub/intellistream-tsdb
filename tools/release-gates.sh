@@ -427,9 +427,10 @@ fi
 
 # Verify suite gate make targets exist (fail explicitly, never skip silently).
 check_suite_gate_targets() {
-    local t
+    local db t
+    db=$(MAKEFLAGS= make -C "$SRC_DIR" -qp 2>/dev/null || true)
     for t in test upgrade-test runbook-test alert-test; do
-        if ! make -s -C "$SRC_DIR" -n "$t" >/dev/null 2>&1; then
+        if ! printf '%s\n' "$db" | grep -q "^${t}:"; then
             die "required release gate make target '$t' is missing in $SRC_DIR/Makefile"
         fi
     done
