@@ -55,7 +55,7 @@
 #include <stdint.h>
 
 #define PL_CL_MAGIC 0x43445354u /* "TSDC": the cluster HELLO's magic (cluster.c) */
-#define PL_CL_VERSION 11        /* the cluster protocol version; 4 adds the link kind to HELLO, 5 the lease in
+#define PL_CL_VERSION 12        /* the cluster protocol version; 4 adds the link kind to HELLO, 5 the lease in
                                  * HB and HB_ACK (r3e-leases), 6 the replication messages' set version and replay
                                  * start (replwire RW_VERSION 2, r4-core): a peer of 5 would drop every frame unheard;
                                  * 7 R4's F_VOLCMD and VOLMSG READY (r4-iface): a peer of 6 drops the connection that
@@ -66,7 +66,15 @@
                                  * 10 the replication driver's own check on every driver message, whatever the level
                                  * (replwire RW_VERSION 3, rd-drvcheck): a 9 peer is refused naming both; 11 columnar WAL
                                  * records (WAL_KIND_COL, disk format 10) in APPEND: a 10 peer would pass HELLO and
-                                 * then refuse every such record as unlike its descriptor, stalling the volume */
+                                 * then refuse every such record as unlike its descriptor, stalling the volume;
+                                 * 12 compat triple (disk, meta, peer) + build string in HELLO and F_HELLO_REJECT on
+                                 * mismatch (E37, E41, P1) */
+#ifdef TSDB_TEST_PEER_BUMP
+enum { PL_CL_VERSION_BUMPED = PL_CL_VERSION + 1 };
+#undef PL_CL_VERSION
+#define PL_CL_VERSION PL_CL_VERSION_BUMPED
+#endif
+#define PL_F_HELLO_REJECT 19 /* pre-AUTH rejection frame on version/triple mismatch (peer ver >= 12) */
 /* The capability bits of a data link's HELLO and HELLO_ACK (one byte after the check types; bits a build does not know
  * are ignored, so a later build of the same cluster version adds one without a version bump). PL_CAP_RDMA: this build
  * decodes RDMA_OFFER (docs/design-rdma.md §5.1 step 1); rd-upgrade sets it, a build before it sends 0 and is never
@@ -459,6 +467,7 @@ enum {
     PL_MUT_RDMA_NOBACKOFF = 37,   /* RDMA upgrade backoff after 3 failures is ignored */
     PL_MUT_NOIPOIB = 38,          /* IPoIB interface check is skipped */
     PL_MUT_RDMA_CM_NOFALLBACK = 39, /* rdma_cm failure fails to fall back to TCP in auto mode */
+    PL_MUT_HELLOIGNOREVER = 40,   /* acceptor ignores HELLO cluster version and compat triple mismatch (P1) */
 };
 /* Queues any frame type (a link's own ones too) on an open link, for the tests that play a peer that holds the secret
  * and misbehaves. */

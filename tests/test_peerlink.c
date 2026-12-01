@@ -54,6 +54,7 @@
 #include <zstd.h>
 
 #include "internal.h"
+#include "compat_triple.h"
 #include "peerlink.h"
 #include "plcheck.h"
 #include "plrdma.h"
@@ -1699,10 +1700,11 @@ static int raw_connect(int port)
 }
 
 /* the cluster HELLO as a data link's dialer sends it: [u32 len][type 1][magic, version, id, uuid, ident, nonce,
- * address, kind, check types, capabilities (all bits set)], of any version and check types */
-static void raw_hello_as(int fd, uint32_t id, uint8_t uuid_byte, int kind, int version, unsigned checks)
+ * address, kind, check types, capabilities (all bits set)], plus compat triple + build string for version >= 12 */
+static void raw_hello_compat(int fd, uint32_t id, uint8_t uuid_byte, int kind, int version, unsigned checks,
+                             uint32_t disk, uint32_t meta, uint32_t peer, const char *build)
 {
-    uint8_t b[128];
+    uint8_t b[320];
     size_t o = 4;
     b[o++] = 1;
     uint32_t magic = PL_CL_MAGIC;
@@ -1722,9 +1724,27 @@ static void raw_hello_as(int fd, uint32_t id, uint8_t uuid_byte, int kind, int v
     b[o++] = (uint8_t)kind;
     b[o++] = (uint8_t)checks;
     b[o++] = 0xFF; /* every capability bit: those this build does not know are ignored */
+    if (version >= 12) {
+        memcpy(b + o, &disk, 4), o += 4;
+        memcpy(b + o, &meta, 4), o += 4;
+        memcpy(b + o, &peer, 4), o += 4;
+        size_t bl = build ? strlen(build) : 0;
+        b[o++] = (uint8_t)bl;
+        b[o++] = (uint8_t)(bl >> 8);
+        if (bl) {
+            memcpy(b + o, build, bl);
+            o += bl;
+        }
+    }
     uint32_t len = (uint32_t)(o - 4);
     memcpy(b, &len, 4);
     CHECK(write(fd, b, o) == (ssize_t)o);
+}
+
+static void raw_hello_as(int fd, uint32_t id, uint8_t uuid_byte, int kind, int version, unsigned checks)
+{
+    raw_hello_compat(fd, id, uuid_byte, kind, version, checks, TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER,
+                     "test-build");
 }
 
 static void raw_hello(int fd, uint32_t id, uint8_t uuid_byte, int kind)
@@ -1818,6 +1838,394 @@ static void test_rawauth(void)
         fprintf(stderr, "  rawauth: wanted \"%s\" on stderr, got \"%s\"\n", want, line);
     CHECK(strstr(line, want) != NULL);
     CHECK(a->ups == 0);
+    node_free(a);
+}
+
+/* Read one frame into body[0..cap), returning its type or -1 on EOF/timeout. */
+static int raw_read_body(int fd, int ms, uint8_t *body, size_t cap, size_t *out_len)
+{
+    uint8_t h[5];
+    size_t got = 0;
+    uint64_t end = now_ms() + (uint64_t)ms;
+    while (got < 5) {
+        struct pollfd pf = {fd, POLLIN, 0};
+        int left = (int)(end - now_ms());
+        if (left <= 0 || poll(&pf, 1, left) <= 0)
+            return -1;
+        ssize_t r = read(fd, h + got, 5 - got);
+        if (r <= 0)
+            return -1;
+        got += (size_t)r;
+    }
+    uint32_t len;
+    memcpy(&len, h, 4);
+    if (len < 1 || len - 1 > cap)
+        return -1;
+    size_t need = len - 1;
+    got = 0;
+    while (got < need) {
+        struct pollfd pf = {fd, POLLIN, 0};
+        int left = (int)(end - now_ms());
+        if (left <= 0 || poll(&pf, 1, left) <= 0)
+            return -1;
+        ssize_t r = read(fd, body + got, need - got);
+        if (r <= 0)
+            return -1;
+        got += (size_t)r;
+    }
+    if (out_len)
+        *out_len = need;
+    return h[4];
+}
+
+struct reject_srv {
+    int lfd;
+    _Atomic int stop;
+    _Atomic int hits;
+    _Atomic int hello_ok;
+    uint32_t fake_disk, fake_meta, fake_peer;
+    uint8_t fake_ver;
+    const char *fake_build;
+};
+
+static void *reject_srv_main(void *arg)
+{
+    struct reject_srv *s = arg;
+    while (!atomic_load(&s->stop)) {
+        struct pollfd pf = {s->lfd, POLLIN, 0};
+        if (poll(&pf, 1, 20) <= 0)
+            continue;
+        int fd = accept(s->lfd, NULL, NULL);
+        if (fd < 0)
+            continue;
+        uint8_t hb[512];
+        size_t hn = 0;
+        int ty = raw_read_body(fd, 2000, hb, sizeof hb, &hn);
+        if (ty == 1 && hn >= 78 + 14) {
+            uint32_t magic;
+            memcpy(&magic, hb, 4);
+            size_t al = (size_t)hb[73] | ((size_t)hb[74] << 8);
+            if (magic == PL_CL_MAGIC && hb[4] == PL_CL_VERSION && 75 + al + 3 + 14 <= hn) {
+                uint32_t d, m, p;
+                size_t off = 75 + al + 3;
+                memcpy(&d, hb + off, 4);
+                memcpy(&m, hb + off + 4, 4);
+                memcpy(&p, hb + off + 8, 4);
+                if (d == TSDB_COMPAT_DISK && m == TSDB_COMPAT_META && p == TSDB_COMPAT_PEER)
+                    atomic_fetch_add(&s->hello_ok, 1);
+            }
+        }
+        /* Reply with PL_F_HELLO_REJECT carrying the fake triple/version/build */
+        uint8_t rb[256];
+        size_t o = 4;
+        rb[o++] = PL_F_HELLO_REJECT;
+        uint32_t magic = PL_CL_MAGIC;
+        memcpy(rb + o, &magic, 4), o += 4;
+        rb[o++] = s->fake_ver;
+        memcpy(rb + o, &s->fake_disk, 4), o += 4;
+        memcpy(rb + o, &s->fake_meta, 4), o += 4;
+        memcpy(rb + o, &s->fake_peer, 4), o += 4;
+        size_t bl = strlen(s->fake_build);
+        rb[o++] = (uint8_t)bl;
+        rb[o++] = (uint8_t)(bl >> 8);
+        memcpy(rb + o, s->fake_build, bl), o += bl;
+        uint32_t flen = (uint32_t)(o - 4);
+        memcpy(rb, &flen, 4);
+        ssize_t w = write(fd, rb, o);
+        (void)w;
+        close(fd);
+        atomic_fetch_add(&s->hits, 1);
+    }
+    return NULL;
+}
+
+static int count_substr(const char *hay, const char *needle)
+{
+    int c = 0;
+    const char *p = hay;
+    size_t nl = strlen(needle);
+    while (nl && (p = strstr(p, needle)) != NULL) {
+        c++;
+        p += nl;
+    }
+    return c;
+}
+
+/* Compat triple in HELLO (P1, E37, E41): format/parse helpers, acceptor refusal on version and triple mismatch with
+ * PL_F_HELLO_REJECT and 1/peer/60 s log rate limit, and dialer refusal on PL_F_HELLO_REJECT with nothing queued. */
+static void test_compat(void)
+{
+    /* 1. Format and parse helpers */
+    char fbuf[256];
+    CHECK(tsdb_compat_format(fbuf, sizeof fbuf, "0.11.0-test") > 0);
+    struct tsdb_compat_triple parsed = {0};
+    uint32_t lvl = 0;
+    char bstr[129] = {0};
+    CHECK(tsdb_compat_parse(fbuf, &parsed, &lvl, bstr, sizeof bstr) == 0);
+    CHECK(parsed.disk == TSDB_COMPAT_DISK && parsed.meta == TSDB_COMPAT_META && parsed.peer == TSDB_COMPAT_PEER);
+    CHECK(lvl == TSDB_COMPAT_LEVEL && strcmp(bstr, "0.11.0-test") == 0);
+    CHECK(tsdb_compat_parse("not a compat line", &parsed, &lvl, bstr, sizeof bstr) != 0);
+    CHECK(tsdb_compat_parse("compat -1 12 12 level 1 build dev", &parsed, &lvl, bstr, sizeof bstr) != 0);
+    CHECK(tsdb_compat_parse("compat 10  12 12 level 1 build dev", &parsed, &lvl, bstr, sizeof bstr) != 0);
+    CHECK(tsdb_compat_parse("compat 10 12 12 level 1 build  dev", &parsed, &lvl, bstr, sizeof bstr) != 0);
+    CHECK(tsdb_compat_parse("compat 10 12 12 level 1 build bad\x1b[31m", &parsed, &lvl, bstr, sizeof bstr) != 0);
+    CHECK(tsdb_compat_parse("compat 10 12 12 level 1 build two words", &parsed, &lvl, bstr, sizeof bstr) != 0);
+
+    /* 2. Acceptor: mismatch on disk, meta, peer version, legacy version (< 12), and rate-limit per peer */
+    struct node *a = node_new(1, SECRET, NULL, 1);
+    char ep[4096 + 32];
+    snprintf(ep, sizeof ep, "%s/compat.err", scratch);
+    fflush(stderr);
+    int save = dup(2), ef = open(ep, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK(save >= 0 && ef >= 0 && dup2(ef, 2) == 2);
+
+    /* 2a. Mismatched disk (5 rapid attempts from node 4 -> all rejected with PL_F_HELLO_REJECT, only 1 log line) */
+    for (int i = 0; i < 5; i++) {
+        int fd = raw_connect(a->port);
+        raw_hello_compat(fd, 4, (uint8_t)g_uuid_byte, PL_KIND_LOG, PL_CL_VERSION, PL_CHECKS_KNOWN,
+                         TSDB_COMPAT_DISK + 1, TSDB_COMPAT_META, TSDB_COMPAT_PEER, "peer-disk-bump");
+        uint8_t rbody[256];
+        size_t rn = 0;
+        int ty = raw_read_body(fd, 3000, rbody, sizeof rbody, &rn);
+        CHECK(ty == PL_F_HELLO_REJECT);
+        if (ty == PL_F_HELLO_REJECT) {
+            CHECK(rn >= 19);
+            uint32_t m, d, mt, pr;
+            memcpy(&m, rbody, 4);
+            memcpy(&d, rbody + 5, 4);
+            memcpy(&mt, rbody + 9, 4);
+            memcpy(&pr, rbody + 13, 4);
+            CHECK(m == PL_CL_MAGIC && rbody[4] == PL_CL_VERSION);
+            CHECK(d == TSDB_COMPAT_DISK && mt == TSDB_COMPAT_META && pr == TSDB_COMPAT_PEER);
+            CHECK(raw_read(fd, 1000) == -1); /* closed cleanly after reject */
+        }
+        close(fd);
+    }
+
+    /* 2b. Mismatched meta from node 5 -> rejected with PL_F_HELLO_REJECT and logged */
+    {
+        int fd = raw_connect(a->port);
+        raw_hello_compat(fd, 5, (uint8_t)g_uuid_byte, PL_KIND_LOG, PL_CL_VERSION, PL_CHECKS_KNOWN, TSDB_COMPAT_DISK,
+                         TSDB_COMPAT_META + 1, TSDB_COMPAT_PEER, "peer-meta-bump");
+        CHECK(raw_read(fd, 3000) == PL_F_HELLO_REJECT);
+        CHECK(raw_read(fd, 1000) == -1);
+        close(fd);
+    }
+
+    /* 2c. Mismatched peer version (PL_CL_VERSION + 1) from node 6 -> rejected with PL_F_HELLO_REJECT and logged */
+    {
+        int fd = raw_connect(a->port);
+        raw_hello_compat(fd, 6, (uint8_t)g_uuid_byte, PL_KIND_LOG, PL_CL_VERSION + 1, PL_CHECKS_KNOWN,
+                         TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER + 1, "peer-ver-bump");
+        CHECK(raw_read(fd, 3000) == PL_F_HELLO_REJECT);
+        CHECK(raw_read(fd, 1000) == -1);
+        close(fd);
+    }
+
+    /* 2d. Legacy version (< 12) from node 7 -> closed without PL_F_HELLO_REJECT, logs both versions */
+    {
+        int fd = raw_connect(a->port);
+        raw_hello_compat(fd, 7, (uint8_t)g_uuid_byte, PL_KIND_LOG, PL_CL_VERSION - 1, PL_CHECKS_KNOWN,
+                         TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER - 1, "");
+        CHECK(raw_read(fd, 3000) == -1);
+        close(fd);
+    }
+
+    /* 2e. Negative wire cases: truncated v12 HELLO, build_len > 128, control chars (\n, \x1b, NUL) in build,
+     * control chars in addr (sanitized in logs), and forward-compat ver > 12 with trailing bytes after build */
+    {
+        /* Truncated v12 HELLO (no triple at all: 78 bytes) -> closed cleanly without ACK/REJECT */
+        int fd = raw_connect(a->port);
+        uint8_t b[384];
+        size_t o = 4;
+        b[o++] = 1;
+        uint32_t magic = PL_CL_MAGIC, nid = 11;
+        memcpy(b + o, &magic, 4), o += 4;
+        b[o++] = PL_CL_VERSION;
+        memcpy(b + o, &nid, 4), o += 4;
+        memset(b + o, (uint8_t)g_uuid_byte, 16), o += 16;
+        memset(b + o, 0xB0 + (int)nid, 16), o += 16;
+        fill_random(b + o, 32, 7), o += 32;
+        b[o++] = 0;
+        b[o++] = 0;
+        b[o++] = PL_KIND_LOG;
+        b[o++] = PL_CHECKS_KNOWN;
+        b[o++] = 0;
+        uint32_t flen = (uint32_t)(o - 4);
+        memcpy(b, &flen, 4);
+        CHECK(write(fd, b, o) == (ssize_t)o);
+        CHECK(raw_read(fd, 3000) == -1);
+        close(fd);
+
+        /* build_len = 129 (> TSDB_COMPAT_BUILD_MAX) -> malformed, closed cleanly */
+        fd = raw_connect(a->port);
+        size_t o2 = o;
+        uint32_t cd = TSDB_COMPAT_DISK, cm = TSDB_COMPAT_META, cp = TSDB_COMPAT_PEER;
+        memcpy(b + o2, &cd, 4), o2 += 4;
+        memcpy(b + o2, &cm, 4), o2 += 4;
+        memcpy(b + o2, &cp, 4), o2 += 4;
+        b[o2++] = 129;
+        b[o2++] = 0;
+        memset(b + o2, 'x', 129), o2 += 129;
+        flen = (uint32_t)(o2 - 4);
+        memcpy(b, &flen, 4);
+        CHECK(write(fd, b, o2) == (ssize_t)o2);
+        CHECK(raw_read(fd, 3000) == -1);
+        close(fd);
+
+        /* Control chars in build: \n, \x1b, and NUL -> all rejected cleanly without ACK/REJECT */
+        const char bad_builds[3][6] = {"ab\ncd", "ab\x1b[1", {'a', 'b', '\0', 'c', 'd', 0}};
+        for (int bi = 0; bi < 3; bi++) {
+            fd = raw_connect(a->port);
+            size_t o3 = o;
+            memcpy(b + o3, &cd, 4), o3 += 4;
+            memcpy(b + o3, &cm, 4), o3 += 4;
+            memcpy(b + o3, &cp, 4), o3 += 4;
+            b[o3++] = 5;
+            b[o3++] = 0;
+            memcpy(b + o3, bad_builds[bi], 5), o3 += 5;
+            flen = (uint32_t)(o3 - 4);
+            memcpy(b, &flen, 4);
+            CHECK(write(fd, b, o3) == (ssize_t)o3);
+            CHECK(raw_read(fd, 3000) == -1);
+            close(fd);
+        }
+
+        /* Control chars in addr on a mismatched HELLO -> rejected and sanitized (no raw \x1b in stderr) */
+        fd = raw_connect(a->port);
+        size_t o4 = 4;
+        b[o4++] = 1;
+        uint32_t nid12 = 12, cd_bad = TSDB_COMPAT_DISK + 2;
+        const char *evil_addr = "127.0.0.1\x1b[31m\nFAKE";
+        size_t eal = strlen(evil_addr);
+        memcpy(b + o4, &magic, 4), o4 += 4;
+        b[o4++] = PL_CL_VERSION;
+        memcpy(b + o4, &nid12, 4), o4 += 4;
+        memset(b + o4, (uint8_t)g_uuid_byte, 16), o4 += 16;
+        memset(b + o4, 0xBC, 16), o4 += 16;
+        fill_random(b + o4, 32, 9), o4 += 32;
+        b[o4++] = (uint8_t)eal;
+        b[o4++] = (uint8_t)(eal >> 8);
+        memcpy(b + o4, evil_addr, eal), o4 += eal;
+        b[o4++] = PL_KIND_LOG;
+        b[o4++] = PL_CHECKS_KNOWN;
+        b[o4++] = 0;
+        memcpy(b + o4, &cd_bad, 4), o4 += 4;
+        memcpy(b + o4, &cm, 4), o4 += 4;
+        memcpy(b + o4, &cp, 4), o4 += 4;
+        b[o4++] = 4;
+        b[o4++] = 0;
+        memcpy(b + o4, "evil", 4), o4 += 4;
+        flen = (uint32_t)(o4 - 4);
+        memcpy(b, &flen, 4);
+        CHECK(write(fd, b, o4) == (ssize_t)o4);
+        CHECK(raw_read(fd, 3000) == PL_F_HELLO_REJECT);
+        close(fd);
+
+        /* Forward-compat: ver > 12 (PL_CL_VERSION + 2) with trailing extra bytes after build -> still logs triple */
+        fd = raw_connect(a->port);
+        size_t o5 = 4;
+        uint32_t nid13 = 13, cp_fut = TSDB_COMPAT_PEER + 2;
+        b[o5++] = 1;
+        memcpy(b + o5, &magic, 4), o5 += 4;
+        b[o5++] = (uint8_t)(PL_CL_VERSION + 2);
+        memcpy(b + o5, &nid13, 4), o5 += 4;
+        memset(b + o5, (uint8_t)g_uuid_byte, 16), o5 += 16;
+        memset(b + o5, 0xBD, 16), o5 += 16;
+        fill_random(b + o5, 32, 11), o5 += 32;
+        b[o5++] = 0;
+        b[o5++] = 0;
+        b[o5++] = PL_KIND_LOG;
+        b[o5++] = PL_CHECKS_KNOWN;
+        b[o5++] = 0;
+        memcpy(b + o5, &cd, 4), o5 += 4;
+        memcpy(b + o5, &cm, 4), o5 += 4;
+        memcpy(b + o5, &cp_fut, 4), o5 += 4;
+        b[o5++] = 6;
+        b[o5++] = 0;
+        memcpy(b + o5, "future", 6), o5 += 6;
+        memset(b + o5, 0xAA, 8), o5 += 8; /* trailing bytes from a newer protocol version */
+        flen = (uint32_t)(o5 - 4);
+        memcpy(b, &flen, 4);
+        CHECK(write(fd, b, o5) == (ssize_t)o5);
+        CHECK(raw_read(fd, 3000) == PL_F_HELLO_REJECT);
+        close(fd);
+    }
+
+    /* 3. Dialer side: dial a peer returning PL_F_HELLO_REJECT with bumped peer triple */
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(lfd >= 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = 0};
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(lfd, 8) == 0);
+    socklen_t sl = sizeof sa;
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    int rport = ntohs(sa.sin_port);
+
+    struct reject_srv rs = {
+        .lfd = lfd,
+        .fake_disk = TSDB_COMPAT_DISK,
+        .fake_meta = TSDB_COMPAT_META,
+        .fake_peer = TSDB_COMPAT_PEER + 1,
+        .fake_ver = (uint8_t)(PL_CL_VERSION + 1),
+        .fake_build = "fake-new-build",
+    };
+    pthread_t rth;
+    CHECK(pthread_create(&rth, NULL, reject_srv_main, &rs) == 0);
+
+    struct node *d = node_new(2, SECRET, NULL, 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", rport);
+    struct plink *l = peerlink_dial(d->pl, 9, addr, PL_KIND_LOG);
+    CHECK(l != NULL);
+    for (uint64_t t0 = now_ms(); atomic_load(&rs.hits) < 2 && now_ms() - t0 < 5000;)
+        usleep(20 * 1000);
+    CHECK(atomic_load(&rs.hits) >= 2);
+    CHECK(atomic_load(&rs.hello_ok) >= 2);
+    CHECK(d->ups == 0);
+    CHECK(plink_send(l, 1, "nope", 4, 0) == PL_E_DOWN);
+    CHECK(plink_queued(l) == 0);
+
+    node_free(d);
+    atomic_store(&rs.stop, 1);
+    pthread_join(rth, NULL);
+    close(lfd);
+
+    fflush(stderr);
+    dup2(save, 2);
+    close(save);
+    char logbuf[4096] = {0};
+    ssize_t lr = pread(ef, logbuf, sizeof logbuf - 1, 0);
+    close(ef);
+    unlink(ep);
+    CHECK(lr > 0);
+    CHECK(a->ups == 0);
+    /* Verify rate limiting on node 4 (5 attempts -> exactly 1 line) and both triples present */
+    CHECK(count_substr(logbuf, "from node 4 (") == 1);
+    char w4[128], w5[128], w6[128], wself[128], wdial[128];
+    snprintf(w4, sizeof w4, "peer compat %u %u %u", TSDB_COMPAT_DISK + 1, TSDB_COMPAT_META, TSDB_COMPAT_PEER);
+    snprintf(w5, sizeof w5, "peer compat %u %u %u", TSDB_COMPAT_DISK, TSDB_COMPAT_META + 1, TSDB_COMPAT_PEER);
+    snprintf(w6, sizeof w6, "peer compat %u %u %u", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER + 1);
+    snprintf(wself, sizeof wself, "this server speaks compat %u %u %u", TSDB_COMPAT_DISK, TSDB_COMPAT_META,
+             TSDB_COMPAT_PEER);
+    snprintf(wdial, sizeof wdial, "peer 9 (%s) refused link: peer compat %u %u %u", addr, TSDB_COMPAT_DISK,
+             TSDB_COMPAT_META, TSDB_COMPAT_PEER + 1);
+    CHECK(strstr(logbuf, w4) != NULL);
+    CHECK(strstr(logbuf, w5) != NULL);
+    CHECK(strstr(logbuf, w6) != NULL);
+    CHECK(strstr(logbuf, wself) != NULL);
+    /* Dialer got >= 2 rejections from peer 9 -> rate-limited to exactly 1 log line naming both triples */
+    CHECK(count_substr(logbuf, wdial) == 1);
+    CHECK(strstr(logbuf, "fake-new-build") != NULL);
+    /* No raw ESC byte leaked into logs from pre-auth evil addr/build, and forward-compat ver+2 triple logged */
+    CHECK(memchr(logbuf, 0x1b, (size_t)lr) == NULL);
+    CHECK(strstr(logbuf, "127.0.0.1?[31m?FAKE") != NULL);
+    char wfut[128];
+    snprintf(wfut, sizeof wfut, "peer compat %u %u %u", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER + 2);
+    CHECK(strstr(logbuf, wfut) != NULL);
+
     node_free(a);
 }
 
@@ -3602,6 +4010,9 @@ int main(int argc, char **argv)
             } else if (!strcmp(m, "kindbucket")) {
                 peerlink_mutant = PL_MUT_KINDBUCKET;
                 only = "kindrate";
+            } else if (!strcmp(m, "helloignorever")) {
+                peerlink_mutant = PL_MUT_HELLOIGNOREVER;
+                only = "compat";
             } else {
                 fprintf(stderr, "unknown mutant %s\n", m);
                 return 2;
@@ -3665,7 +4076,7 @@ int main(int argc, char **argv)
     static const struct tcase cases[] = {
         {"codec", test_codec},   {"log", test_log},         {"bulk", test_bulk},
         {"resume", test_resume}, {"secret", test_secret},   {"flip", test_flip}, {"levels", test_levels},
-        {"blackhole", test_blackhole}, {"backpressure", test_backpressure}, {"backlog", test_backlog}, {"latency", test_latency}, {"kick", test_kick}, {"dataerr", test_dataerr}, {"slowcb", test_slowcb}, {"chain", test_chain}, {"rawauth", test_rawauth}, {"salts", test_salts}, {"dialtype", test_dialtype}, {"endhash", test_endhash}, {"donestatus", test_donestatus},
+        {"blackhole", test_blackhole}, {"backpressure", test_backpressure}, {"backlog", test_backlog}, {"latency", test_latency}, {"kick", test_kick}, {"dataerr", test_dataerr}, {"slowcb", test_slowcb}, {"chain", test_chain}, {"rawauth", test_rawauth}, {"compat", test_compat}, {"salts", test_salts}, {"dialtype", test_dialtype}, {"endhash", test_endhash}, {"donestatus", test_donestatus},
         {"throttle", test_throttle}, {"kindrate", test_kindrate}, {"badchunk", test_badchunk}, {"replace", test_replace}, {"freehs", test_freehs},
         {"gen", test_gen}, {"kinds", test_kinds}, {"chunk", test_chunk}, {"toobig", test_toobig}, {"written", test_written},
         {"fwdstall", test_fwdstall}, {"fwd", test_fwd}, {"fwdgrow", test_fwdgrow}, {"fwdredial", test_fwdredial},

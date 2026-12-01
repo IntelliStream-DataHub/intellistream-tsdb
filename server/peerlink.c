@@ -53,8 +53,30 @@
 #include <zstd.h>
 
 #include "../src/compat.h" /* macOS: accept4, SOCK_CLOEXEC; nothing on Linux */
+#include "../src/compat_triple.h"
+
+#ifndef TSDB_BUILD_VERSION
+#define TSDB_BUILD_VERSION "dev"
+#endif
 
 int peerlink_mutant;
+static int pl_active_mutant(void)
+{
+    if (peerlink_mutant != PL_MUT_NONE)
+        return peerlink_mutant;
+#ifdef TSDB_TEST_HOOKS
+    static _Atomic int env_mut = -1;
+    int v = atomic_load_explicit(&env_mut, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("TSDB_PEERLINK_MUTANT");
+        v = (e && strcmp(e, "helloignorever") == 0) ? PL_MUT_HELLOIGNOREVER : PL_MUT_NONE;
+        atomic_store_explicit(&env_mut, v, memory_order_relaxed);
+    }
+    return v;
+#else
+    return PL_MUT_NONE;
+#endif
+}
 static _Atomic int check_default; /* peerlink_set_check_level */
 static _Atomic int g_allow_ipoib; /* peerlink_set_allow_ipoib */
 static pthread_mutex_t g_rdma_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -81,7 +103,9 @@ void (*peerlink_test_salts)(int dialer, uint64_t out, uint64_t in);
 #define MAX_JOBS 64
 #define MAX_HAND 64 /* connections that may be in their handshake at once, beyond the links' own */
 #define COMPRESS_MIN 128
-enum { F_HELLO = 1, F_HELLO_ACK = 2, F_AUTH = 3 };
+enum { F_HELLO = 1, F_HELLO_ACK = 2, F_AUTH = 3, F_HELLO_REJECT = PL_F_HELLO_REJECT };
+#define PL_COMPAT_RL_MAX 64
+#define PL_COMPAT_RL_NS  (60ull * 1000000000ull)
 
 static uint64_t now_ns(void)
 {
@@ -705,6 +729,12 @@ struct plink {
     _Atomic int addr_changed; /* plink_set_addr: wake dial_main and reset backoff immediately */
 };
 
+struct pl_compat_rl {
+    uint32_t id;
+    char addr[128];
+    uint64_t last_ns;
+};
+
 struct peerlink {
     struct pl_cfg cfg;
     uint8_t secret[1024];
@@ -725,6 +755,8 @@ struct peerlink {
     _Atomic int kpace_on[PL_KIND_DATA_MAX + 1];   /* fast-path flag: 1 when kpace[kind] != NULL */
     pl_pace_fn kpace[PL_KIND_DATA_MAX + 1];       /* optional per-kind external pacer (under bmu) */
     void *kpace_arg[PL_KIND_DATA_MAX + 1];
+    struct pl_compat_rl compat_rl[PL_COMPAT_RL_MAX]; /* under mu: mismatch log rate limit (1 / peer / 60 s) */
+    size_t ncompat_rl;
     struct pl_stats st;
 };
 
@@ -1508,32 +1540,148 @@ static struct pl_transport *tcp_new(int fd, int sock_buf)
 }
 
 struct hello {
+    uint8_t ver;
     uint32_t id;
     uint8_t uuid[16], ident[16], nc[32];
+    char addr[128];
     int kind;
     unsigned checks; /* the frame check types the dialer can run, bit (1 << type) each (plcheck.h) */
     unsigned caps;   /* the dialer's PL_CAP_* bits (unknown ones ignored) */
+    int has_triple;
+    struct tsdb_compat_triple triple;
+    char build[TSDB_COMPAT_BUILD_MAX + 1];
 };
 
+static int compat_log_allow(struct peerlink *pl, uint32_t id, const char *addr)
+{
+    const char *a = (addr && addr[0]) ? addr : "";
+    uint64_t now = now_ns();
+    pthread_mutex_lock(&pl->mu);
+    size_t oldest = 0;
+    uint64_t oldest_ns = UINT64_MAX;
+    for (size_t i = 0; i < pl->ncompat_rl; i++) {
+        struct pl_compat_rl *e = &pl->compat_rl[i];
+        if (e->id == id && strcmp(e->addr, a) == 0) {
+            if (now >= e->last_ns && now - e->last_ns < PL_COMPAT_RL_NS) {
+                pthread_mutex_unlock(&pl->mu);
+                return 0;
+            }
+            e->last_ns = now;
+            pthread_mutex_unlock(&pl->mu);
+            return 1;
+        }
+        if (e->last_ns < oldest_ns) {
+            oldest_ns = e->last_ns;
+            oldest = i;
+        }
+    }
+    size_t slot = pl->ncompat_rl < PL_COMPAT_RL_MAX ? pl->ncompat_rl++ : oldest;
+    pl->compat_rl[slot].id = id;
+    snprintf(pl->compat_rl[slot].addr, sizeof pl->compat_rl[slot].addr, "%s", a);
+    pl->compat_rl[slot].last_ns = now;
+    pthread_mutex_unlock(&pl->mu);
+    return 1;
+}
+
+static void send_hello_reject_fd(int fd)
+{
+    struct buf b = {0};
+    struct tsdb_compat_triple self = tsdb_compat_self();
+    size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+    uint32_t flen = (uint32_t)(1 + 4 + 1 + 12 + 2 + bl);
+    put32(&b, flen);
+    put8(&b, F_HELLO_REJECT);
+    put32(&b, PL_CL_MAGIC);
+    put8(&b, (uint8_t)PL_CL_VERSION);
+    put32(&b, self.disk);
+    put32(&b, self.meta);
+    put32(&b, self.peer);
+    put8(&b, (uint8_t)bl);
+    put8(&b, (uint8_t)(bl >> 8));
+    put(&b, TSDB_BUILD_VERSION, bl);
+    ssize_t w = send(fd, b.p, b.len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    (void)w;
+    buf_free(&b);
+}
+
+static int parse_hello_reject(const uint8_t *p, size_t n, uint8_t *ver, struct tsdb_compat_triple *triple,
+                              char *build, size_t bsz)
+{
+    if (n < 4 + 1 + 12 + 2 || le32(p) != PL_CL_MAGIC)
+        return -1;
+    *ver = p[4];
+    if (*ver < 12)
+        return -1;
+    triple->disk = le32(p + 5);
+    triple->meta = le32(p + 9);
+    triple->peer = le32(p + 13);
+    size_t bl = (size_t)p[17] | ((size_t)p[18] << 8);
+    int len_ok = (*ver == 12) ? (n == 19 + bl) : (n >= 19 + bl);
+    if (bl > TSDB_COMPAT_BUILD_MAX || !len_ok || !tsdb_compat_build_valid(p + 19, bl))
+        return -1;
+    if (build && bsz > 0) {
+        size_t copy = bl < bsz - 1 ? bl : bsz - 1;
+        memcpy(build, p + 19, copy);
+        build[copy] = '\0';
+    }
+    return 0;
+}
+
 /* the HELLO body of a data link: magic, version, id, uuid, ident, nonce, address (u16 length + bytes), kind, the
- * check types offered (u8 bit set, from cluster version 8), the capability bits (u8, PL_CAP_*); -1 when it is not one, -2 when it is one of another cluster
- * version (peerlink_adopt says so; peerlink_hello_kind, which the fuzzer reaches, says nothing). */
+ * check types offered (u8 bit set, from cluster version 8), the capability bits (u8, PL_CAP_*), and from cluster
+ * version 12 the compat triple (3 x u32: disk, meta, peer) and build string (u16 len + bytes).
+ * Returns 0 on match, -1 malformed, -2 version mismatch, -3 compat triple mismatch (same version). */
 static int hello_parse(const uint8_t *p, size_t n, struct hello *h)
 {
-    if (n < 4 + 1 + 4 + 16 + 16 + 32 + 2 + 1 + 1 + 1 || le32(p) != PL_CL_MAGIC)
+    memset(h, 0, sizeof *h);
+    if (n < 5 || le32(p) != PL_CL_MAGIC)
         return -1;
-    if (p[4] != PL_CL_VERSION)
+    h->ver = p[4];
+    if (n >= 9)
+        h->id = le32(p + 5);
+    if (n >= 75) {
+        size_t al = (size_t)p[73] | ((size_t)p[74] << 8);
+        if (al < sizeof h->addr && 75 + al <= n && !memchr(p + 75, 0, al)) {
+            memcpy(h->addr, p + 75, al);
+            h->addr[al] = '\0';
+        }
+        if (h->ver >= 12 && 75 + al + 3 + 14 <= n) {
+            size_t off = 75 + al + 3;
+            size_t bl = (size_t)p[off + 12] | ((size_t)p[off + 13] << 8);
+            int len_ok = (h->ver == 12) ? (off + 14 + bl == n) : (off + 14 + bl <= n);
+            if (bl <= TSDB_COMPAT_BUILD_MAX && len_ok && tsdb_compat_build_valid(p + off + 14, bl)) {
+                h->triple.disk = le32(p + off);
+                h->triple.meta = le32(p + off + 4);
+                h->triple.peer = le32(p + off + 8);
+                memcpy(h->build, p + off + 14, bl);
+                h->build[bl] = '\0';
+                h->has_triple = 1;
+            }
+        }
+    }
+    int ignore_ver = (pl_active_mutant() == PL_MUT_HELLOIGNOREVER);
+    if (!ignore_ver && h->ver != PL_CL_VERSION)
         return -2;
-    h->id = le32(p + 5);
+    if (n < 4 + 1 + 4 + 16 + 16 + 32 + 2 + 1 + 1 + 1)
+        return -1;
     memcpy(h->uuid, p + 9, 16);
     memcpy(h->ident, p + 25, 16);
     memcpy(h->nc, p + 41, 32);
-    size_t al = (size_t)p[73] | (size_t)p[74] << 8;
-    if (n != 75 + al + 3 || memchr(p + 75, 0, al))
+    size_t al = (size_t)p[73] | ((size_t)p[74] << 8);
+    if (75 + al + 3 > n || memchr(p + 75, 0, al))
         return -1;
     h->kind = p[75 + al];
     h->checks = p[76 + al];
     h->caps = p[77 + al];
+    if (h->ver >= 12) {
+        if (!h->has_triple)
+            return -1;
+        struct tsdb_compat_triple self = tsdb_compat_self();
+        if (!ignore_ver && !tsdb_compat_equal(&h->triple, &self))
+            return -3;
+    } else if (n != 75 + al + 3) {
+        return -1;
+    }
     return 0;
 }
 
@@ -1729,7 +1877,7 @@ static int dial_can_try_rdma(const struct plink *l, const struct pl_rdma_cfg *rc
     return 1;
 }
 
-static int hs_dial(struct plink *l, int fd, struct keys *k)
+static int hs_dial(struct plink *l, int fd, const char *addr, struct keys *k)
 {
     struct peerlink *pl = l->pl;
     uint64_t now = now_ns();
@@ -1757,13 +1905,44 @@ static int hs_dial(struct plink *l, int fd, struct keys *k)
     unsigned offer = pl_check_offer(check_level(pl));
     put8(&b, (uint8_t)offer);
     put8(&b, (uint8_t)my_caps);
+    put32(&b, TSDB_COMPAT_DISK);
+    put32(&b, TSDB_COMPAT_META);
+    put32(&b, TSDB_COMPAT_PEER);
+    size_t bl = tsdb_compat_build_len(TSDB_BUILD_VERSION);
+    put8(&b, (uint8_t)bl);
+    put8(&b, (uint8_t)(bl >> 8));
+    put(&b, TSDB_BUILD_VERSION, bl);
+    if (b.len > HS_FRAME_MAX) {
+        buf_free(&b);
+        return -1;
+    }
     memcpy(tr, b.p, b.len);
     trlen = b.len;
     int s_rc = send_hs(fd, F_HELLO, b.p, b.len, dl);
     buf_free(&b);
     if (s_rc != 0)
         return -1;
-    if (read_hs(pl, fd, dl, &type, body, &n) != 0 || type != F_HELLO_ACK || n != 4 + 16 + 16 + 32 + 1 + 1 + 32)
+    if (read_hs(pl, fd, dl, &type, body, &n) != 0)
+        return -1;
+    if (type == F_HELLO_REJECT) {
+        uint8_t pver = 0;
+        struct tsdb_compat_triple pt = {0};
+        char pbuild[TSDB_COMPAT_BUILD_MAX + 1] = "";
+        if (parse_hello_reject(body, n, &pver, &pt, pbuild, sizeof pbuild) == 0 &&
+            compat_log_allow(pl, l->want_id, addr)) {
+            char saddr[128];
+            tsdb_compat_sanitize_log(addr, saddr, sizeof saddr);
+            fprintf(stderr,
+                    "peerlink: peer %" PRIu32 " (%s) refused link: peer compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                    " (cluster version %u, build %s), this server speaks compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                    " (cluster version %u, build %s)\n",
+                    l->want_id, saddr, pt.disk, pt.meta, pt.peer, (unsigned)pver,
+                    pbuild[0] ? pbuild : "?", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER,
+                    (unsigned)PL_CL_VERSION, TSDB_BUILD_VERSION);
+        }
+        return -1;
+    }
+    if (type != F_HELLO_ACK || n != 4 + 16 + 16 + 32 + 1 + 1 + 32)
         return -1;
     memcpy(tr + trlen, body, n - 32);
     trlen += n - 32;
@@ -3666,7 +3845,7 @@ static void *dial_main(void *arg)
         pthread_mutex_unlock(&pl->mu);
         int fd = dial_fd(pl, addr, now_ns() + hs);
         struct keys k;
-        if (fd >= 0 && hs_dial(l, fd, &k) == 0) {
+        if (fd >= 0 && hs_dial(l, fd, addr, &k) == 0) {
             gap = lo;
             conn_run(l, tcp_new(fd, pl->cfg.sock_buf), &k, 0);
             tsdb_wipe(&k, sizeof k);
@@ -3850,9 +4029,30 @@ int peerlink_adopt(struct peerlink *pl, int fd, const uint8_t *hello, size_t hel
 {
     struct hello h;
     int hp = hello_len > HS_FRAME_MAX ? -1 : hello_parse(hello, hello_len, &h);
-    if (hp == -2) /* a peer of another version (tsdbd's cluster.c says it before it hands a connection over) */
-        fprintf(stderr, "peerlink: refused a link of cluster version %u (this server speaks %u)\n", (unsigned)hello[4],
-                (unsigned)PL_CL_VERSION);
+    if (hp == -2 || hp == -3) {
+        if (h.ver >= 12)
+            send_hello_reject_fd(fd);
+        char saddr[128];
+        tsdb_compat_sanitize_log(h.addr, saddr, sizeof saddr);
+        if (compat_log_allow(pl, h.id, h.addr)) {
+            if (h.has_triple) {
+                fprintf(stderr,
+                        "peerlink: refused a link from node %" PRIu32 " (%s): peer compat %" PRIu32 " %" PRIu32
+                        " %" PRIu32 " (cluster version %u, build %s), this server speaks compat %" PRIu32 " %" PRIu32
+                        " %" PRIu32 " (cluster version %u, build %s)\n",
+                        h.id, saddr, h.triple.disk, h.triple.meta, h.triple.peer, (unsigned)h.ver,
+                        h.build[0] ? h.build : "?", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER,
+                        (unsigned)PL_CL_VERSION, TSDB_BUILD_VERSION);
+            } else {
+                fprintf(stderr,
+                        "peerlink: refused a link of cluster version %u (this server speaks %u) [compat %" PRIu32
+                        " %" PRIu32 " %" PRIu32 "]\n",
+                        (unsigned)h.ver, (unsigned)PL_CL_VERSION, TSDB_COMPAT_DISK, TSDB_COMPAT_META,
+                        TSDB_COMPAT_PEER);
+            }
+        }
+        return -1;
+    }
     if (hp != 0)
         return -1;
     if (h.kind <= PL_KIND_META || h.kind > PL_KIND_DATA_MAX) {

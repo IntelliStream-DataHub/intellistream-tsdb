@@ -672,10 +672,28 @@ void cluster_status_free(struct cluster_status *st);
 
 /* One admin request to `addr` (host:port, the server's peer address): connects, authenticates with the secret, sends
  * the op and waits up to timeout_ms for the reply. Returns 0 with the op's result in *rc and its body in *reply
- * (malloc'ed; the caller frees it), or -1 with a sentence in err. */
+ * (malloc'ed; the caller frees it), -2 on compatibility triple/version mismatch (with both triples/versions in err),
+ * or -1 with a sentence in err. */
 int cluster_admin(const char *addr, const uint8_t *secret, size_t secret_len, int op, const void *req,
                   size_t req_len, int timeout_ms, int *rc, uint8_t **reply, size_t *reply_len, char *err,
                   size_t errn);
+
+/* P1 (E37, §14.1): custom heartbeat section HBS_BUILD = 13 registered via creport_section() carrying each member's
+ * compat triple, supported max_level, rules_mask, and build id. */
+#define HBS_BUILD 13
+#define CLUSTER_BUILD_MAX 128
+
+struct cluster_build_info {
+    uint32_t triple[3];                /* {disk, meta, peer} */
+    uint32_t max_level;                /* META_LEVEL supported by this member */
+    uint32_t rules_mask;               /* behaviour rules mask */
+    uint64_t incarnation;              /* member incarnation the heartbeat came in */
+    char build[CLUSTER_BUILD_MAX + 1]; /* NUL-terminated build string */
+};
+
+/* Latest decoded HBS_BUILD heard from member `node_id` (any thread, thread-safe).
+ * Returns 1 and fills *out (when non-NULL) if heard, 0 otherwise. */
+int cluster_member_build(uint32_t node_id, struct cluster_build_info *out);
 
 /* The secret file: its bytes, without one trailing newline; CLUSTER_SECRET_MIN bytes at least. A regular file that
  * neither its group nor others may read or write (it is full control of the metadata), else refused. 0 or -1 with

@@ -2911,8 +2911,11 @@ static int resolve_volume_arg(const char *cmd, const char *s, const char *addr, 
     int rc;
     uint8_t *reply = NULL;
     size_t len = 0;
-    if (cluster_admin(addr, secret, slen, CLUSTER_OP_STATUS, NULL, 0, 30000, &rc, &reply, &len, err, sizeof err) != 0) {
+    int adm_rc = cluster_admin(addr, secret, slen, CLUSTER_OP_STATUS, NULL, 0, 30000, &rc, &reply, &len, err, sizeof err);
+    if (adm_rc != 0) {
         fprintf(stderr, "tsdb cluster: %s\n", err);
+        if (adm_rc == -2)
+            exit(2);
         return -1;
     }
     struct cluster_status st;
@@ -3187,8 +3190,14 @@ static int fetch_meta_state(const char *addr, const uint8_t *secret, size_t slen
     int rc = 0;
     uint8_t *reply = NULL;
     size_t len = 0;
-    if (cluster_admin(addr, secret, slen, CLUSTER_OP_STATUS, NULL, 0, 30000, &rc, &reply, &len, err, errn) != 0)
+    int adm_rc = cluster_admin(addr, secret, slen, CLUSTER_OP_STATUS, NULL, 0, 30000, &rc, &reply, &len, err, errn);
+    if (adm_rc != 0) {
+        if (adm_rc == -2) {
+            fprintf(stderr, "tsdb cluster: %s\n", err);
+            exit(2);
+        }
         return -1;
+    }
     if (rc != 0) {
         snprintf(err, errn, "status: %s", cluster_strerror(rc));
         free(reply);
@@ -3802,10 +3811,11 @@ int cluster_cli(int argc, char **argv)
         int rc = 0;
         uint8_t *reply = NULL;
         size_t len = 0;
-        if (cluster_admin(ctx.target, ctx.secret, ctx.slen, ctx.op, req, rl, wait_ms, &rc, &reply, &len, err,
-                          sizeof err) != 0) {
+        int adm_rc = cluster_admin(ctx.target, ctx.secret, ctx.slen, ctx.op, req, rl, wait_ms, &rc, &reply, &len, err,
+                                   sizeof err);
+        if (adm_rc != 0) {
             fprintf(stderr, "tsdb cluster: %s\n", err);
-            return 1;
+            return adm_rc == -2 ? 2 : 1;
         }
         if (rc == CLUSTER_ERR_NOTLEADER && hop == 0 && len > 0 && len < sizeof ctx.target) {
             memcpy(ctx.target, reply, len); /* follow to the leader once */

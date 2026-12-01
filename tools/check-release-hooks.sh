@@ -45,11 +45,13 @@ FORBIDDEN_STRINGS=(
     TSDB_DISK_SYSROOT
     TSDB_DISK_DETECT_OVERRIDE
     TSDB_PLRDMA_TEST
+    TSDB_PEERLINK_MUTANT
     fwdnouser
     noguard
     authlocalusers
     loginbeforecatchup
     importmerge
+    helloignorever
 )
 
 FORBIDDEN_SYMS='^_?(crashpt_slow|crashpt_state|crash_point_names)$'

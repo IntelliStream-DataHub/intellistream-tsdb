@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include "compat.h"
+#include "compat_triple.h"
 #include "peerlink.h"
 #include "plcheck.h"
 #include "tsdb_crypto.h"
@@ -1586,10 +1587,11 @@ static int raw_dial_try_rdma(int port)
         return -1;
     }
     tsdb_nosigpipe(fd);
-    /* F_HELLO: magic(4) ver(1) id(4) uuid(16) ident(16) nc(32) advlen(2) kind(1) checks(1) caps(1) = 78 bytes */
-    uint8_t hello[78];
+    /* F_HELLO: magic(4) ver(1) id(4) uuid(16) ident(16) nc(32) advlen(2) kind(1) checks(1) caps(1) + triple(12) + bl(2) = 92 bytes */
+    uint8_t hello[92];
     memset(hello, 0, sizeof hello);
     uint32_t magic = PL_CL_MAGIC, id = 2;
+    uint32_t cd = TSDB_COMPAT_DISK, cm = TSDB_COMPAT_META, cp = TSDB_COMPAT_PEER;
     memcpy(hello, &magic, 4);
     hello[4] = PL_CL_VERSION;
     memcpy(hello + 5, &id, 4);
@@ -1598,6 +1600,10 @@ static int raw_dial_try_rdma(int port)
     hello[75] = PL_KIND_LOG;
     hello[76] = (uint8_t)pl_check_offer(PL_CHECK_NONE);
     hello[77] = (uint8_t)(PL_CAP_RDMA | PL_CAP_RDMA_TRY);
+    memcpy(hello + 78, &cd, 4);
+    memcpy(hello + 82, &cm, 4);
+    memcpy(hello + 86, &cp, 4);
+    /* hello[90..91] = build_len 0 */
     uint8_t hdr[5] = {(uint8_t)(sizeof hello + 1), 0, 0, 0, 1};
     if (raw_send_all(fd, hdr, 5) != 0 || raw_send_all(fd, hello, sizeof hello) != 0) {
         close(fd);

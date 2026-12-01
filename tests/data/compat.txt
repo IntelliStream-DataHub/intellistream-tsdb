@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Compatibility triple and component version ledger (docs/design-cluster-data.md E37, E41, §14.1).
+# Checked by tools/check-compat.sh (run by `make check-compat` and `make test`).
+#
+# When any component version or format magic below changes, its corresponding compat triple member
+# (disk = FORMAT_VERSION, meta = META_SNAP_VERSION, peer = PL_CL_VERSION) MUST bump as well, and
+# this ledger should be updated to the new baseline when the release/change lands.
+
+# Compat triple members: triple <member> <file> <macro> <baseline>
+triple disk src/internal.h FORMAT_VERSION 10
+triple meta server/meta.h META_SNAP_VERSION 12
+triple peer server/peerlink.h PL_CL_VERSION 12
+
+# Tracked component versions: comp <member> <file> <macro> <baseline>
+
+# disk (FORMAT_VERSION)
+comp disk src/internal.h FORMAT_VERSION 10
+comp disk src/chunk.h CHUNK_VERSION 1u
+comp disk src/chunk.h CHUNK_STORE_VERSION 1
+comp disk src/disk.h DISK_META_VERSION 1u
+comp disk src/ecpart.h EC_RECORD_VERSION 1u
+comp disk src/ecpart.h EC_TRAILER_VERSION 1u
+comp disk src/snapshot.h SNAP_MAN_VERSION 3u
+comp disk src/replfile.c RF_MAGIC 0x32504552425f5344ull
+comp disk src/replica.c RS_MAGIC UINT64_C(0x5453544154535232)
+comp disk src/chunkstore.c EPOCH_MAGIC "TSDBEPO1"
+comp disk src/disk.c DISK_MAGIC "TSDBDSK1"
+comp disk src/fno.c FNO_MAGIC 0x314f4e4642445354ull
+comp disk src/ecdigest.c JOB_MAGIC "TSDBDGJ2"
+comp disk src/feedfile.c FEED_MAGIC 0x3145454644425354ull
+comp disk src/feedfile.c FSLOTS_MAGIC 0x314c534644425354ull
+
+# meta (META_SNAP_VERSION)
+comp meta server/meta.h META_SNAP_VERSION 12
+comp meta server/meta.c ENTRY_MAGIC 0x39454d54u
+comp meta server/meta.c SNAP_MAGIC 0x31534d54u
+comp meta src/raft/raft_log.c SEG_VERSION 2
+comp meta src/raft/raft_log.c REG_VERSION 1
+comp meta src/raft/raft_log.c SEG_MAGIC "ISORAFT1"
+comp meta src/raft/raft_log.c HARD_MAGIC "ISOHARD1"
+comp meta server/cluster.c CC_MAGIC 0x43435059u
+
+# peer (PL_CL_VERSION; E41: client protocol counts as peer protocol because forwarding carries client ops)
+comp peer server/peerlink.h PL_CL_VERSION 12
+comp peer server/replwire.h RW_VERSION 3
+comp peer include/tsdb_protocol.h TSDB_PROTOCOL_VERSION 15
+comp peer server/chunksrv.h CS_PUT_MAGIC_V2 0x32505343u
+comp peer server/fwdreq.h FWDR_MAGIC 0x31445746u
+comp peer server/plrdma.h PLR_CM_PD_MAGIC 0x314d4354u
+comp peer src/raft/raft_wire.h RAFT_WIRE_HDR 32
+comp peer src/raft/raft_wire.h RAFT_WIRE_APPEND_HDR 24
+comp peer src/raft/raft_wire.h RAFT_WIRE_ENTRY_HDR 24

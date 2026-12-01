@@ -154,6 +154,7 @@ _Static_assert(METRICS_RDMA_FB_MAX == PL_RDMA_FB_MAX, "metrics RDMA fallback tab
 #endif
 #include "../tools/cfg.h" /* configuration files: docs/config.md */
 #include "tsdbd_keys.h"
+#include "../src/compat_triple.h"
 
 #ifndef TSDB_BUILD_VERSION
 #define TSDB_BUILD_VERSION "dev"
@@ -7486,6 +7487,7 @@ int main(int argc, char **argv)
                                    {"multi-max-rows", required_argument, 0, 'U'},
                                    {"lttb-max-threshold", required_argument, 0, 'W'},
                                    {"version", no_argument, 0, 'v'},
+                                   {"compat", no_argument, 0, 0x12d},
                                    {"no-auth", no_argument, 0, 'A'},
                                    {"login-timeout", required_argument, 0, 'O'},
                                    {"exit-with-parent", optional_argument, 0, 'E'},
@@ -7580,6 +7582,12 @@ int main(int argc, char **argv)
                 cfg_print_markdown(stdout, tsdbd_keys, TSDBD_NKEYS);
                 return 0;
             }
+            if (!strcmp(argv[i], "--compat")) {
+                char cbuf[256];
+                tsdb_compat_format(cbuf, sizeof cbuf, TSDB_BUILD_VERSION);
+                printf("%s\n", cbuf);
+                return 0;
+            }
             if (!strcmp(argv[i], "--config") && i + 1 < argc)
                 cfg_path = argv[++i];
             else if (!strncmp(argv[i], "--config=", 9))
@@ -7659,6 +7667,12 @@ int main(int argc, char **argv)
         switch (ch) {
         case 0x108: case 0x109: case 0x10b: break; /* read above */
         case 0x10a: check_config = 1; break;
+        case 0x12d: {
+            char cbuf[256];
+            tsdb_compat_format(cbuf, sizeof cbuf, TSDB_BUILD_VERSION);
+            printf("%s\n", cbuf);
+            return 0;
+        }
         case 'v': printf("tsdbd %s (build %s)\n", tsdb_version(), TSDB_BUILD_VERSION); return 0;
         case 'd': dir = optarg; break;
         case 0x100:
@@ -7991,6 +8005,7 @@ int main(int argc, char **argv)
         metrics_port > 65535 || (metrics_addr && !metrics_on) || (cluster_opts && !cluster_on)) {
     usage:
         fprintf(stderr, "usage: tsdbd --version\n"
+                        "       tsdbd --compat\n"
                         "       tsdbd [--config FILE | --no-config] [--check-config] [any option below]\n"
                         "             (settings from a .properties file, /etc/tsdb/tsdbd.properties when present; the\n"
                         "             command line wins; --config-keys prints the keys: docs/config.md)\n"

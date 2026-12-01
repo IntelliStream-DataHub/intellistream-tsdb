@@ -32,6 +32,7 @@
 #define _GNU_SOURCE
 #include "chunk.h"
 #include "cluster.h"
+#include "compat_triple.h"
 #include "crashpt.h"
 #include "creport.h"
 #include "cvol_check.h"
@@ -38830,6 +38831,482 @@ static void scen_salvage(void)
 #endif
 }
 
+struct compat_fake_srv {
+    int lfd;
+    _Atomic int stop;
+    _Atomic int hits;
+    _Atomic int hello_ok;
+    uint8_t fake_ver;
+    uint32_t fake_disk, fake_meta, fake_peer;
+    const char *fake_build;
+};
+
+static int compat_read_exact(int fd, uint8_t *buf, size_t n, int timeout_ms)
+{
+    size_t got = 0;
+    uint64_t end = now_ms() + (uint64_t)timeout_ms;
+    while (got < n) {
+        struct pollfd pf = {fd, POLLIN, 0};
+        int left = (int)(end - now_ms());
+        if (left <= 0 || poll(&pf, 1, left) <= 0)
+            return -1;
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r <= 0)
+            return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static void *compat_fake_srv_main(void *arg)
+{
+    struct compat_fake_srv *s = arg;
+    while (!atomic_load(&s->stop)) {
+        struct pollfd pf = {s->lfd, POLLIN, 0};
+        if (poll(&pf, 1, 20) <= 0)
+            continue;
+        int fd = accept(s->lfd, NULL, NULL);
+        if (fd < 0)
+            continue;
+        uint8_t h[5], body[512];
+        if (compat_read_exact(fd, h, 5, 2000) == 0 && h[4] == W_HELLO) {
+            uint32_t flen;
+            memcpy(&flen, h, 4);
+            if (flen >= 1 && flen - 1 <= sizeof body && compat_read_exact(fd, body, flen - 1, 2000) == 0) {
+                size_t n = flen - 1;
+                if (n >= 76 + 14) {
+                    uint32_t magic;
+                    memcpy(&magic, body, 4);
+                    size_t al = (size_t)body[73] | ((size_t)body[74] << 8);
+                    size_t off = 75 + al + 1; /* meta link: kind byte then triple */
+                    if (magic == PL_CL_MAGIC && body[4] == PL_CL_VERSION && off + 14 <= n) {
+                        uint32_t d, m, p;
+                        memcpy(&d, body + off, 4);
+                        memcpy(&m, body + off + 4, 4);
+                        memcpy(&p, body + off + 8, 4);
+                        if (d == TSDB_COMPAT_DISK && m == TSDB_COMPAT_META && p == TSDB_COMPAT_PEER)
+                            atomic_fetch_add(&s->hello_ok, 1);
+                    }
+                }
+            }
+        }
+        uint8_t rb[256];
+        size_t o = 4;
+        rb[o++] = PL_F_HELLO_REJECT;
+        uint32_t magic = PL_CL_MAGIC;
+        memcpy(rb + o, &magic, 4), o += 4;
+        rb[o++] = s->fake_ver;
+        memcpy(rb + o, &s->fake_disk, 4), o += 4;
+        memcpy(rb + o, &s->fake_meta, 4), o += 4;
+        memcpy(rb + o, &s->fake_peer, 4), o += 4;
+        size_t bl = strlen(s->fake_build);
+        rb[o++] = (uint8_t)bl;
+        rb[o++] = (uint8_t)(bl >> 8);
+        memcpy(rb + o, s->fake_build, bl), o += bl;
+        uint32_t flen = (uint32_t)(o - 4);
+        memcpy(rb, &flen, 4);
+        ssize_t w = write(fd, rb, o);
+        (void)w;
+        close(fd);
+        atomic_fetch_add(&s->hits, 1);
+    }
+    return NULL;
+}
+
+static int compat_run_capture(const char *const argv[], char *out, size_t out_sz, char *err, size_t err_sz)
+{
+    int op[2], ep[2];
+    if (pipe(op) != 0 || pipe(ep) != 0)
+        die("compat: pipe: %s", strerror(errno));
+    pid_t pid = fork();
+    if (pid < 0)
+        die("compat: fork: %s", strerror(errno));
+    if (pid == 0) {
+        dup2(op[1], 1);
+        dup2(ep[1], 2);
+        close(op[0]);
+        close(op[1]);
+        close(ep[0]);
+        close(ep[1]);
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(op[1]);
+    close(ep[1]);
+    size_t ol = 0, el = 0;
+    if (out && out_sz) {
+        for (;;) {
+            ssize_t r = read(op[0], out + ol, out_sz - 1 - ol);
+            if (r <= 0)
+                break;
+            ol += (size_t)r;
+            if (ol + 1 >= out_sz)
+                break;
+        }
+        out[ol] = '\0';
+    }
+    if (err && err_sz) {
+        for (;;) {
+            ssize_t r = read(ep[0], err + el, err_sz - 1 - el);
+            if (r <= 0)
+                break;
+            el += (size_t)r;
+            if (el + 1 >= err_sz)
+                break;
+        }
+        err[el] = '\0';
+    }
+    close(op[0]);
+    close(ep[0]);
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0)
+        die("compat: waitpid: %s", strerror(errno));
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int compat_log_count(int idx, const char *needle)
+{
+    char lp[PATH_MAX + 64];
+    snprintf(lp, sizeof lp, "%s/n%d.log", base, idx);
+    FILE *fp = fopen(lp, "r");
+    if (!fp)
+        return 0;
+    char line[2048];
+    int n = 0;
+    while (fgets(line, sizeof line, fp))
+        if (strstr(line, needle))
+            n++;
+    fclose(fp);
+    return n;
+}
+
+static void scen_compat(void)
+{
+    scenario("compat");
+    const char *srv_bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+    const char *cli_bin = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+
+    /* 1. tsdbd --compat and tsdb --compat output format and agreement */
+    char so[256] = {0}, se[256] = {0}, co[256] = {0}, ce[256] = {0};
+    const char *srv_av[] = {srv_bin, "--compat", NULL};
+    const char *cli_av[] = {cli_bin, "--compat", NULL};
+    int s_rc = compat_run_capture(srv_av, so, sizeof so, se, sizeof se);
+    int c_rc = compat_run_capture(cli_av, co, sizeof co, ce, sizeof ce);
+    if (s_rc != 0 || c_rc != 0)
+        die("compat: --compat failed: tsdbd rc=%d (%s) tsdb rc=%d (%s)", s_rc, se, c_rc, ce);
+    struct tsdb_compat_triple st = {0}, ct = {0};
+    uint32_t slvl = 0, clvl = 0;
+    char sb[129] = {0}, cb[129] = {0};
+    if (tsdb_compat_parse(so, &st, &slvl, sb, sizeof sb) != 0)
+        die("compat: tsdbd --compat unparseable: '%s'", so);
+    if (tsdb_compat_parse(co, &ct, &clvl, cb, sizeof cb) != 0)
+        die("compat: tsdb --compat unparseable: '%s'", co);
+    if (st.disk != TSDB_COMPAT_DISK || st.meta != TSDB_COMPAT_META || st.peer != TSDB_COMPAT_PEER ||
+        slvl != META_LEVEL)
+        die("compat: tsdbd --compat mismatch: got %u %u %u level %u, want %u %u %u level %u", st.disk, st.meta, st.peer,
+            slvl, TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER, (unsigned)META_LEVEL);
+    if (!tsdb_compat_equal(&st, &ct) || clvl != slvl || strcmp(sb, cb) != 0)
+        die("compat: tsdbd --compat ('%s') and tsdb --compat ('%s') disagree", so, co);
+    printf("  phase 1 (--compat): %s", so);
+
+    /* 2. HBS_BUILD (section 13) + cluster_member_build() on in-process leader + real tsdbd child */
+    char sd[PATH_MAX + 128], padv[64], err[1024];
+    snprintf(sd, sizeof sd, "%s/state-inproc", base);
+    int pfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET};
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t sl = sizeof sa;
+    int one = 1;
+    setsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (pfd < 0 || bind(pfd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(pfd, 64) != 0 ||
+        getsockname(pfd, (struct sockaddr *)&sa, &sl) != 0)
+        die("compat: listener: %s", strerror(errno));
+    snprintf(padv, sizeof padv, "127.0.0.1:%d", ntohs(sa.sin_port));
+    struct cluster_cfg cc = {.state_dir = sd, .peer_fd = pfd, .advertise = "127.0.0.1:1", .peer_advertise = padv,
+                             .rack = "", .power_feed = "", .bmc = "", .secret = secret, .secret_len = secret_len};
+    if (cluster_start(&cc) != 0)
+        die("compat: cluster_start");
+    struct meta_settings ms;
+    meta_settings_default(&ms);
+    uint8_t req[4 * (META_SETTINGS_WORDS + 1)], *rep = NULL;
+    size_t rl = cluster_settings_encode(&ms, META_MODE_REPLICATED, req), len;
+    int rc;
+    if (cluster_admin(padv, secret, secret_len, CLUSTER_OP_INIT, req, rl, 10000, &rc, &rep, &len, err, sizeof err) != 0 ||
+        rc != 0)
+        die("compat: init: %s", err);
+    free(rep);
+
+    start(1);
+    uint8_t areq[META_ADDR_MAX + 2];
+    size_t an = node_add_req(1, areq);
+    if (cluster_admin(padv, secret, secret_len, CLUSTER_OP_NODE_ADD, areq, an, 20000, &rc, &rep, &len, err, sizeof err) != 0 ||
+        rc != 0)
+        die("compat: node add: %s", err);
+    free(rep);
+
+    /* Wait for HBS_BUILD from both node 1 (self) and node 2 (tsdbd child) via cluster_member_build() */
+    struct cluster_build_info b1 = {0}, b2 = {0};
+    int got1 = 0, got2 = 0;
+    for (uint64_t t0 = now_ms(); !(got1 && got2) && now_ms() - t0 < 8000; usleep(50000)) {
+        got1 = cluster_member_build(1, &b1);
+        got2 = cluster_member_build(2, &b2);
+    }
+    if (!got1 || !got2)
+        die("compat: HBS_BUILD missing (node 1=%d, node 2=%d; nohblog mutant?)", got1, got2);
+    if (b1.triple[0] != TSDB_COMPAT_DISK || b1.triple[1] != TSDB_COMPAT_META || b1.triple[2] != TSDB_COMPAT_PEER ||
+        b1.max_level != META_LEVEL || b1.incarnation == 0 || !b1.build[0])
+        die("compat: bad self build info: %u %u %u level %u inc %" PRIu64 " build '%s'", b1.triple[0], b1.triple[1],
+            b1.triple[2], b1.max_level, b1.incarnation, b1.build);
+    if (b2.triple[0] != TSDB_COMPAT_DISK || b2.triple[1] != TSDB_COMPAT_META || b2.triple[2] != TSDB_COMPAT_PEER ||
+        b2.max_level != META_LEVEL || b2.incarnation == 0 || strcmp(b2.build, sb) != 0)
+        die("compat: bad node 2 build info: %u %u %u level %u inc %" PRIu64 " build '%s' (want '%s')", b2.triple[0],
+            b2.triple[1], b2.triple[2], b2.max_level, b2.incarnation, b2.build, sb);
+    if (cluster_member_build(99999, &b1) != 0)
+        die("compat: cluster_member_build found unknown node 99999");
+
+    /* Also check STATUS sections carry HBS_BUILD for node 2 */
+    char want_sec[192];
+    snprintf(want_sec, sizeof want_sec, "build node=2 compat=%u,%u,%u level=%u", TSDB_COMPAT_DISK, TSDB_COMPAT_META,
+             TSDB_COMPAT_PEER, (unsigned)META_LEVEL);
+    int sec_ok = 0;
+    for (uint64_t t0 = now_ms(); !sec_ok && now_ms() - t0 < 5000; usleep(50000)) {
+        struct view v;
+        view(1, &v);
+        for (uint32_t k = 0; k < v.st.nheard; k++)
+            if (v.st.heard[k].id == 2 && v.st.heard[k].sections && strstr(v.st.heard[k].sections, want_sec))
+                sec_ok = 1;
+        view_free(&v);
+    }
+    if (!sec_ok)
+        die("compat: STATUS sections lacked '%s'", want_sec);
+    printf("  phase 2 (HBS_BUILD + cluster_member_build): node 1 inc=%" PRIu64 ", node 2 inc=%" PRIu64 " build=%s ok\n",
+           b1.incarnation, b2.incarnation, b2.build);
+
+    /* 3. Acceptor mismatch on tsdbd (4 rapid attempts -> PL_F_HELLO_REJECT each time, rate-limited to 1 log line) */
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint8_t h[256];
+        size_t o = 4;
+        h[o++] = W_HELLO;
+        uint32_t magic = PL_CL_MAGIC, nid = 9;
+        uint32_t bd = TSDB_COMPAT_DISK + 1, bm = TSDB_COMPAT_META, bp = TSDB_COMPAT_PEER;
+        const char *peer_addr = "127.0.0.1:49999";
+        size_t al = strlen(peer_addr);
+        const char *pbuild = "mismatch-build";
+        size_t bl = strlen(pbuild);
+        memcpy(h + o, &magic, 4), o += 4;
+        h[o++] = PL_CL_VERSION;
+        memcpy(h + o, &nid, 4), o += 4;
+        memset(h + o, 0, 16 + 16 + 32), o += 64;
+        h[o++] = (uint8_t)al;
+        h[o++] = (uint8_t)(al >> 8);
+        memcpy(h + o, peer_addr, al), o += al;
+        h[o++] = PL_KIND_META;
+        memcpy(h + o, &bd, 4), o += 4;
+        memcpy(h + o, &bm, 4), o += 4;
+        memcpy(h + o, &bp, 4), o += 4;
+        h[o++] = (uint8_t)bl;
+        h[o++] = (uint8_t)(bl >> 8);
+        memcpy(h + o, pbuild, bl), o += bl;
+        uint32_t hl = (uint32_t)(o - 4);
+        memcpy(h, &hl, 4);
+
+        int rfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in ra = {.sin_family = AF_INET, .sin_port = htons((uint16_t)pports[1])};
+        ra.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (rfd < 0 || connect(rfd, (struct sockaddr *)&ra, sizeof ra) != 0 || write(rfd, h, o) != (ssize_t)o)
+            die("compat: raw mismatch HELLO: %s", strerror(errno));
+        uint8_t rh[5], rb[256];
+        if (compat_read_exact(rfd, rh, 5, 3000) != 0 || rh[4] != PL_F_HELLO_REJECT)
+            die("compat: expected PL_F_HELLO_REJECT from tsdbd on attempt %d (got type %u)", attempt, (unsigned)rh[4]);
+        uint32_t rlen;
+        memcpy(&rlen, rh, 4);
+        if (rlen < 20 || rlen - 1 > sizeof rb || compat_read_exact(rfd, rb, rlen - 1, 3000) != 0)
+            die("compat: truncated PL_F_HELLO_REJECT body");
+        uint32_t rm, rd, rmt, rp;
+        memcpy(&rm, rb, 4);
+        memcpy(&rd, rb + 5, 4);
+        memcpy(&rmt, rb + 9, 4);
+        memcpy(&rp, rb + 13, 4);
+        if (rm != PL_CL_MAGIC || rb[4] != PL_CL_VERSION || rd != TSDB_COMPAT_DISK || rmt != TSDB_COMPAT_META ||
+            rp != TSDB_COMPAT_PEER)
+            die("compat: bad PL_F_HELLO_REJECT payload");
+        uint8_t eofb;
+        if (compat_read_exact(rfd, &eofb, 1, 1000) == 0)
+            die("compat: tsdbd did not close connection after PL_F_HELLO_REJECT");
+        close(rfd);
+    }
+    char want_ref[128], want_both[128];
+    snprintf(want_ref, sizeof want_ref, "refused a peer of compat %u %u %u", TSDB_COMPAT_DISK + 1, TSDB_COMPAT_META,
+             TSDB_COMPAT_PEER);
+    snprintf(want_both, sizeof want_both, "compat %u %u %u", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER);
+    for (uint64_t t0 = now_ms(); !log_has(1, want_ref) && now_ms() - t0 < 3000;)
+        usleep(50000);
+    if (!log_has(1, want_ref) || !log_has(1, want_both))
+        die("compat: tsdbd log missing refusal naming both triples ('%s' / '%s')", want_ref, want_both);
+    int nlines = compat_log_count(1, want_ref);
+    if (nlines != 1)
+        die("compat: expected 1 rate-limited refusal line for 4 rapid attempts, got %d", nlines);
+    printf("  phase 3 (acceptor mismatch + 60 s rate limit): 4 attempts -> 4 rejects, 1 log line ok\n");
+
+    cluster_stop();
+    stop_all();
+
+    /* 4. CLI + tsdbd dialer against a mismatched peer (fake reject server; plus optional real TSDBD_BUMP) */
+    int ffd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in fsa = {.sin_family = AF_INET};
+    fsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t fsl = sizeof fsa;
+    setsockopt(ffd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (ffd < 0 || bind(ffd, (struct sockaddr *)&fsa, sizeof fsa) != 0 || listen(ffd, 16) != 0 ||
+        getsockname(ffd, (struct sockaddr *)&fsa, &fsl) != 0)
+        die("compat: fake listener: %s", strerror(errno));
+    char fake_addr[64];
+    snprintf(fake_addr, sizeof fake_addr, "127.0.0.1:%d", ntohs(fsa.sin_port));
+    struct compat_fake_srv fs = {
+        .lfd = ffd,
+        .fake_ver = (uint8_t)(PL_CL_VERSION + 1),
+        .fake_disk = TSDB_COMPAT_DISK,
+        .fake_meta = TSDB_COMPAT_META,
+        .fake_peer = TSDB_COMPAT_PEER + 1,
+        .fake_build = "future-build",
+    };
+    pthread_t fth;
+    if (pthread_create(&fth, NULL, compat_fake_srv_main, &fs) != 0)
+        die("compat: pthread_create");
+
+    /* 4a. CLI `tsdb cluster status` -> prints both triples/versions to stderr and exits 2 */
+    char cli_out[512] = {0}, cli_err[1024] = {0};
+    const char *st_av[] = {cli_bin, "cluster", "status", fake_addr, "--secret-file", secret_path, NULL};
+    int st_rc = compat_run_capture(st_av, cli_out, sizeof cli_out, cli_err, sizeof cli_err);
+    char want_srv_t[64], want_cli_t[64];
+    snprintf(want_srv_t, sizeof want_srv_t, "compat %u %u %u", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER + 1);
+    snprintf(want_cli_t, sizeof want_cli_t, "compat %u %u %u", TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER);
+    if (st_rc != 2)
+        die("compat: CLI status against mismatched peer exited %d, want 2 (stderr: %s)", st_rc, cli_err);
+    if (!strstr(cli_err, want_srv_t) || !strstr(cli_err, want_cli_t) || !strstr(cli_err, "future-build"))
+        die("compat: CLI stderr did not name both triples: '%s'", cli_err);
+
+    /* 4b. tsdbd dialer (NODE_ADD to mismatched peer) -> logs both triples and refuses to add */
+    start(0);
+    init_cluster(0, 0);
+    uint8_t nreq[META_ADDR_MAX + 2];
+    size_t fal = strlen(fake_addr);
+    nreq[0] = (uint8_t)fal;
+    nreq[1] = (uint8_t)(fal >> 8);
+    memcpy(nreq + 2, fake_addr, fal);
+    char p0[META_ADDR_MAX];
+    peer_of(0, p0, sizeof p0);
+    if (cluster_admin(p0, secret, secret_len, CLUSTER_OP_NODE_ADD, nreq, 2 + fal, 15000, &rc, &rep, &len, err,
+                      sizeof err) != 0)
+        die("compat: node add admin failed: %s", err);
+    free(rep);
+    if (rc == 0)
+        die("compat: node add succeeded against mismatched peer!");
+    if (!log_has(0, want_srv_t) || !log_has(0, want_cli_t))
+        die("compat: dialer tsdbd log missing both triples ('%s' / '%s')", want_srv_t, want_cli_t);
+    if (atomic_load(&fs.hello_ok) < 2)
+        die("compat: fake peer did not see valid v12 HELLOs from CLI and tsdbd (%d)", atomic_load(&fs.hello_ok));
+
+    atomic_store(&fs.stop, 1);
+    pthread_join(fth, NULL);
+    close(ffd);
+    printf("  phase 4 (CLI exit 2 + tsdbd dialer refusal): both triples logged ok\n");
+
+    /* 5. Optional real -DTSDB_TEST_PEER_BUMP binary end-to-end check (when TSDBD_BUMP is set) */
+    const char *bump_bin = getenv("TSDBD_BUMP");
+    if (bump_bin && bump_bin[0]) {
+        char bo[256] = {0}, be[256] = {0};
+        const char *bav[] = {bump_bin, "--compat", NULL};
+        if (compat_run_capture(bav, bo, sizeof bo, be, sizeof be) != 0)
+            die("compat: TSDBD_BUMP --compat failed: %s", be);
+        struct tsdb_compat_triple bt = {0};
+        uint32_t blvl = 0;
+        if (tsdb_compat_parse(bo, &bt, &blvl, NULL, 0) != 0 || bt.peer != TSDB_COMPAT_PEER + 1)
+            die("compat: TSDBD_BUMP --compat expected peer=%u, got '%s'", TSDB_COMPAT_PEER + 1, bo);
+        /* Start bumped tsdbd with --port 0 --port-file --exit-with-parent */
+        char bdir[PATH_MAX + 64], bsdir[PATH_MAX + 80], bpf[PATH_MAX + 80], blog[PATH_MAX + 80];
+        snprintf(bdir, sizeof bdir, "%s/nbump", base);
+        snprintf(bsdir, sizeof bsdir, "%s/nbump/state", base);
+        snprintf(bpf, sizeof bpf, "%s/nbump.port", base);
+        snprintf(blog, sizeof blog, "%s/nbump.log", base);
+        mkdir(bdir, 0755);
+        auto_disk_init(bdir);
+        char pflag[48];
+        snprintf(pflag, sizeof pflag, "--exit-with-parent=%ld", (long)getpid());
+        pid_t bpid = fork();
+        if (bpid < 0)
+            die("compat: fork TSDBD_BUMP: %s", strerror(errno));
+        if (bpid == 0) {
+            int lfd2 = open(blog, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (lfd2 >= 0) {
+                dup2(lfd2, 1);
+                dup2(lfd2, 2);
+                close(lfd2);
+            }
+            execl(bump_bin, bump_bin, "--no-auth", "--dir", bdir, "--port", "0", "--port-file", bpf, "--io", "epoll",
+                  "--cluster", "--peer-port", "0", "--cluster-secret-file", secret_path, "--state-dir", bsdir,
+                  "--allow-shared-device", pflag, (char *)NULL);
+            _exit(127);
+        }
+        int bcport = 0, bmport = 0, bpport = 0;
+        pid_t bfilepid = 0;
+        for (uint64_t t0 = now_ms(); !bpport && now_ms() - t0 < 10000; usleep(50000)) {
+            FILE *fp = fopen(bpf, "r");
+            if (fp) {
+                long fpid = 0;
+                if (fscanf(fp, "%d %ld %d %d", &bcport, &fpid, &bmport, &bpport) == 4)
+                    bfilepid = (pid_t)fpid;
+                fclose(fp);
+            }
+        }
+        if (!bpport || bfilepid != bpid) {
+            if (bpid > 1) {
+                kill(bpid, SIGKILL);
+                waitpid(bpid, NULL, 0);
+            }
+            die("compat: TSDBD_BUMP did not write port file (pid %ld)", (long)bpid);
+        }
+        char baddr[64];
+        snprintf(baddr, sizeof baddr, "127.0.0.1:%d", bpport);
+        char bco[512] = {0}, bce[1024] = {0};
+        const char *bst_av[] = {cli_bin, "cluster", "status", baddr, "--secret-file", secret_path, NULL};
+        int bst_rc = compat_run_capture(bst_av, bco, sizeof bco, bce, sizeof bce);
+        if (bst_rc != 2 || !strstr(bce, want_srv_t) || !strstr(bce, want_cli_t)) {
+            if (bpid > 1) {
+                kill(bpid, SIGTERM);
+                waitpid(bpid, NULL, 0);
+            }
+            die("compat: CLI vs real TSDBD_BUMP rc=%d stderr='%s'", bst_rc, bce);
+        }
+        /* Normal tsdbd (n0) dials real TSDBD_BUMP via NODE_ADD -> both logs name both triples */
+        size_t bal = strlen(baddr);
+        nreq[0] = (uint8_t)bal;
+        nreq[1] = (uint8_t)(bal >> 8);
+        memcpy(nreq + 2, baddr, bal);
+        int adm_rc2 = cluster_admin(p0, secret, secret_len, CLUSTER_OP_NODE_ADD, nreq, 2 + bal, 15000, &rc, &rep, &len,
+                                    err, sizeof err);
+        free(rep);
+        if (bpid > 1) {
+            kill(bpid, SIGTERM);
+            waitpid(bpid, NULL, 0);
+        }
+        if (adm_rc2 != 0 || rc == 0)
+            die("compat: NODE_ADD to real TSDBD_BUMP unexpectedly succeeded (adm_rc=%d rc=%d, %s)", adm_rc2, rc, err);
+        FILE *bfp = fopen(blog, "r");
+        char blbuf[4096] = {0};
+        if (bfp) {
+            size_t nr = fread(blbuf, 1, sizeof blbuf - 1, bfp);
+            blbuf[nr] = '\0';
+            fclose(bfp);
+        }
+        if (!strstr(blbuf, want_srv_t) || !strstr(blbuf, want_cli_t))
+            die("compat: TSDBD_BUMP log missing both triples: %s", blbuf);
+        printf("  phase 5 (real TSDBD_BUMP): CLI exit 2 + server<->server refusal logged on both sides ok\n");
+    }
+
+    stop_all();
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -38892,7 +39369,7 @@ int main(int argc, char **argv)
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
-               {"adopt", scen_adopt}, {"salvage", scen_salvage}};
+               {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

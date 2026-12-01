@@ -57,8 +57,11 @@ static int uadmin(struct uctx *x, int op, const uint8_t *req, size_t rl, int tim
     for (int hop = 0;; hop++) {
         *reply = NULL;
         *len = 0;
-        if (cluster_admin(x->target, x->secret, x->slen, op, req, rl, timeout_ms, rc, reply, len, err, sizeof err)) {
+        int adm_rc = cluster_admin(x->target, x->secret, x->slen, op, req, rl, timeout_ms, rc, reply, len, err, sizeof err);
+        if (adm_rc != 0) {
             fprintf(stderr, "tsdb cluster user: %s\n", err);
+            if (adm_rc == -2)
+                exit(2);
             return -1;
         }
         if (*rc == CLUSTER_ERR_NOTLEADER && hop == 0 && *len > 0 && *len < sizeof x->target) {
