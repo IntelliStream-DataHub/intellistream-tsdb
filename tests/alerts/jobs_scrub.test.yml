@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# PromQL unit tests for rebuild stall, snapshot stall, settle backlog, and scrub overdue rules.
+rule_files:
+  - ../../dist/alerts/tsdb-cluster.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # 0x1 1x12 = 2 samples of 0 (t=0..1m) + 13 samples of 1 (t=2..14m)
+      - series: 'tsdb_cluster_rebuild_stalled{job="tsdb",instance="db1",volume="0"}'
+        values: '0x1 1x12'
+      - series: 'tsdb_cluster_rebuild_stalled{job="tsdb",instance="db1",volume="1"}'
+        values: '0x14'
+      - series: 'tsdb_snapshot_total{job="tsdb",instance="db1",event="failed"}'
+        values: '0x1 2x12'
+      - series: 'tsdb_snapshot_total{job="tsdb",instance="db1",event="refused_space"}'
+        values: '0x1 1x12'
+      - series: 'tsdb_snapshot_total{job="tsdb",instance="db1",event="sent"}'
+        values: '0x1 5x12'
+      - series: 'tsdb_settle_backlog_oldest_seconds{job="tsdb",instance="db1",volume="0"}'
+        values: '7200x1 7201x12'
+      - series: 'tsdb_settle_backlog_oldest_seconds{job="tsdb",instance="db1",volume="1"}'
+        values: '7200x14'
+
+    alert_rule_test:
+      # TsdbRebuildStalled (for: 0m): quiet at 1m, fires immediately at 2m for volume 0 only.
+      - eval_time: 1m
+        alertname: TsdbRebuildStalled
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: TsdbRebuildStalled
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb rebuild stalled for volume 0 on db1"
+              description: "An active snapshot transfer, snapshot install, or EC stripe rebuild for volume 0 has made no byte progress for 15 minutes. Check peer links, source availability, and disk I/O health."
+              runbook: "docs/cluster-operations.md#alert-rebuild-stalled"
+
+      # TsdbSnapshotStalled (for: 5m): quiet at 1m (below) and 6m (4m < for: 5m), fires at 7m for event=failed (>= 2) only.
+      - eval_time: 1m
+        alertname: TsdbSnapshotStalled
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbSnapshotStalled
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: TsdbSnapshotStalled
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              event: failed
+            exp_annotations:
+              summary: "tsdb snapshot transfers failing or refused for space (failed) on db1"
+              description: "Snapshot transfers on db1 recorded repeated failed outcomes over the last 15 minutes. Check receiver free space, peer connectivity, and active rebuild state."
+              runbook: "docs/cluster-operations.md#alert-snapshot-stalled"
+
+      # TsdbSettleBacklogOverdue (for: 5m): quiet at 1m (7200 <= 7200) and 6m (4m < for: 5m), fires at 7m for volume 0 (> 7200) only.
+      - eval_time: 1m
+        alertname: TsdbSettleBacklogOverdue
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbSettleBacklogOverdue
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: TsdbSettleBacklogOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb settle backlog for volume 0 exceeds settle_wait_max_s"
+              description: "Partition keys for volume 0 on db1 have waited longer than 7200 seconds (settle_wait_max_s) to settle. Check storage server health, chunk store space, and settle worker logs."
+              runbook: "docs/cluster-operations.md#alert-settle-backlog"
+
+  - interval: 5m
+    input_series:
+      # 5m sample spacing stays within Prometheus 5m lookback delta at 1m evaluation_interval.
+      # 2419200x1 2420000x20 = 2 samples at t=0, 5m + 21 samples at t=10..110m.
+      # 28 * 86400 = 2419200; volume 0 / store 0 cross at t=10m (pending), quiet at 65m (55m < 1h), fire at 70m (60m >= 1h).
+      - series: 'tsdb_young_scrub_age_seconds{job="tsdb",instance="db1",volume="0"}'
+        values: '2419200x1 2420000x20'
+      - series: 'tsdb_young_scrub_age_seconds{job="tsdb",instance="db1",volume="1"}'
+        values: '2419200x22'
+      - series: 'tsdb_chunk_scrub_age_seconds{job="tsdb",instance="db1",store="0"}'
+        values: '2419200x1 2420000x20'
+      - series: 'tsdb_chunk_scrub_age_seconds{job="tsdb",instance="db1",store="1"}'
+        values: '2419200x22'
+
+    alert_rule_test:
+      # TsdbScrubOverdue (for: 1h): quiet at 5m (below) and 65m (55m < for: 1h), fires at 70m (60m >= for: 1h) for volume 0 only.
+      - eval_time: 5m
+        alertname: TsdbScrubOverdue
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: TsdbScrubOverdue
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: TsdbScrubOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb young-part scrub pass age for volume 0 exceeds 28 days"
+              description: "Young-part and .ec index scrub pass age for volume 0 on db1 exceeded 28 days (2x the 14-day scrub_days default). Check whether scrub is paused by rebuilds or throttled too aggressively."
+              runbook: "docs/cluster-operations.md#alert-scrub-overdue"
+
+      # TsdbChunkScrubOverdue (for: 1h): quiet at 5m (below) and 65m (55m < for: 1h), fires at 70m (60m >= for: 1h) for store 0 only.
+      - eval_time: 5m
+        alertname: TsdbChunkScrubOverdue
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: TsdbChunkScrubOverdue
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: TsdbChunkScrubOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              store: "0"
+            exp_annotations:
+              summary: "tsdb chunk scrub pass age for store 0 exceeds 28 days"
+              description: "Chunk scrub pass age for store 0 on db1 exceeded 28 days (2x the 14-day scrub_days default). Check whether a store is DOWN, rebuilding, or scrub_mb_s is too low."
+              runbook: "docs/cluster-operations.md#alert-scrub-overdue"

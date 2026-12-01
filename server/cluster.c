@@ -100,6 +100,7 @@
 #include "cluster.h"
 #include "cluster_int.h"
 
+#include "clockinfo.h"
 #include "common/crc32c.h"
 #include "crashpt.h"
 #include "credund.h"
@@ -1493,6 +1494,14 @@ static struct {
     char stripewholefile[1100];
     int live_objs_test; /* TSDB_CLUSTER_TEST live_objs_test=1: publish test HBS_LIVE_OBJS entries and self-check cl_heard_live_objs */
     int versions_mixed_file; /* TSDB_CLUSTER_TEST versions_mixed_file=1: cluster_versions_mixed() returns 1 while <state-dir>/versionsmixed exists */
+    int no_hbs_clock;        /* TSDB_CLUSTER_TEST no_hbs_clock=1: disable HBS_CLOCK registration & clock ack echo */
+    int clock_delay_file;    /* TSDB_CLUSTER_TEST clock_delay_file=1: sleep 200 ms in on_hb while <state-dir>/clockdelay exists */
+    char clockdelayfile[1100];
+    struct {
+        uint64_t send_mono_ns;
+        uint64_t seq;
+    } clock_sent[8];
+    unsigned clock_sent_idx;
     int stall_file;      /* TSDB_CLUSTER_TEST sync_stall_file=1: the worker holds a sync while <state-dir>/stall exists */
     char stallfile[1100];
     char holdopensfile[1100];
@@ -2058,6 +2067,10 @@ static void test_knobs(void)
             C.live_objs_test = v != 0;
         else if (sscanf(p, "versions_mixed_file=%llu", &v) == 1)
             C.versions_mixed_file = v != 0;
+        else if (sscanf(p, "no_hbs_clock=%llu", &v) == 1)
+            C.no_hbs_clock = v != 0;
+        else if (sscanf(p, "clock_delay_file=%llu", &v) == 1)
+            C.clock_delay_file = v != 0;
         p = strchr(p, ',');
         if (p)
             p++;
@@ -2872,7 +2885,7 @@ static void copy_publish(void)
         o->epoch = v->epoch;
         o->nrep = v->nrep < META_REPLICAS_MAX ? v->nrep : META_REPLICAS_MAX;
         for (uint32_t k = 0; k < o->nrep; k++)
-            o->rep[k] = (struct cluster_copy_rep){v->rep[k].node, v->rep[k].learner};
+            o->rep[k] = (struct cluster_copy_rep){v->rep[k].node, v->rep[k].learner, v->rep[k].replaces};
         o->nisr = v->nisr < META_REPLICAS_MAX ? v->nisr : META_REPLICAS_MAX;
         memcpy(o->isr, v->isr, o->nisr * sizeof o->isr[0]);
         o->min_isr = v->min_isr;
@@ -2948,6 +2961,107 @@ static pthread_mutex_t g_init_disks_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct init_disk_rec *g_init_disks;
 static uint32_t g_ninit_disks;
 static uint32_t g_init_disks_self;
+
+/* ---- P4 (p4-clock): HBS_CLOCK = 14 section and per-peer wall-clock offset estimators ----
+ * Leaf-locked (g_clock_mu) so /metrics and STATUS never contend with the cluster thread.
+ * Wall-clock values and offsets never enter meta_apply() or the Raft core. */
+struct cl_clock_peer {
+    uint32_t peer;
+    struct clock_est est;
+};
+static pthread_mutex_t g_clock_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct cl_clock_peer *g_clock_peers;
+static size_t g_clock_npeers;
+static size_t g_clock_cap;
+static uint64_t g_clock_seq;
+static uint64_t g_clock_last_seq;
+
+static void clock_peers_clear(void)
+{
+    pthread_mutex_lock(&g_clock_mu);
+    free(g_clock_peers);
+    g_clock_peers = NULL;
+    g_clock_npeers = 0;
+    g_clock_cap = 0;
+    pthread_mutex_unlock(&g_clock_mu);
+}
+
+static void clock_peer_sample(uint32_t peer, uint64_t peer_wall_ns, uint64_t recv_wall_ns, uint64_t rtt_ns,
+                              uint64_t now_mono_ns)
+{
+    if (!peer)
+        return;
+    pthread_mutex_lock(&g_clock_mu);
+    size_t pos = 0;
+    while (pos < g_clock_npeers && g_clock_peers[pos].peer < peer)
+        pos++;
+    if (pos == g_clock_npeers || g_clock_peers[pos].peer != peer) {
+        if (g_clock_npeers == g_clock_cap) {
+            size_t nc = g_clock_cap ? g_clock_cap * 2 : 8;
+            struct cl_clock_peer *np = realloc(g_clock_peers, nc * sizeof *np);
+            if (!np) {
+                pthread_mutex_unlock(&g_clock_mu);
+                return;
+            }
+            g_clock_peers = np;
+            g_clock_cap = nc;
+        }
+        if (pos < g_clock_npeers)
+            memmove(&g_clock_peers[pos + 1], &g_clock_peers[pos],
+                    (g_clock_npeers - pos) * sizeof g_clock_peers[0]);
+        g_clock_peers[pos].peer = peer;
+        clock_est_init(&g_clock_peers[pos].est);
+        g_clock_npeers++;
+    }
+    clock_est_add(&g_clock_peers[pos].est, peer_wall_ns, recv_wall_ns, rtt_ns, now_mono_ns);
+    pthread_mutex_unlock(&g_clock_mu);
+}
+
+size_t cluster_peer_clock_offsets(struct cluster_peer_clock *out, size_t cap)
+{
+    if (!out || cap == 0)
+        return 0;
+    uint64_t now = iso_now_ns();
+    size_t n = 0;
+    pthread_mutex_lock(&g_clock_mu);
+    for (size_t i = 0; i < g_clock_npeers && n < cap; i++) {
+        int64_t off_ns = 0;
+        uint64_t rtt_ns = 0;
+        if (clock_est_get(&g_clock_peers[i].est, now, &off_ns, &rtt_ns)) {
+            out[n].peer = g_clock_peers[i].peer;
+            out[n].offset_ns = off_ns;
+            out[n].rtt_ns = rtt_ns;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_clock_mu);
+    return n;
+}
+
+static ssize_t clock_sec_encode(uint8_t *buf, size_t cap)
+{
+    uint64_t seq = ++g_clock_seq;
+    ssize_t n = clockinfo_hbs_encode(clockinfo_wall_ns(), seq, buf, cap);
+    if (n > 0)
+        g_clock_last_seq = seq;
+    return n;
+}
+
+static int clock_sec_decode(uint32_t member_id, const uint8_t *data, size_t len, void **out_val)
+{
+    (void)member_id;
+    struct hbs_clock tmp;
+    if (clockinfo_hbs_decode(data, len, &tmp) != 0)
+        return -1;
+    struct hbs_clock *hc = malloc(sizeof *hc);
+    if (!hc)
+        return -1;
+    *hc = tmp;
+    *out_val = hc;
+    return 0;
+}
+
+static void clock_sec_free(void *val) { free(val); }
 
 static void init_disks_capture(const struct meta_state *st, uint32_t self)
 {
@@ -5621,6 +5735,13 @@ static void on_hb(struct conn *c, struct rd *r)
             (uint64_t)((now - until) / MS), raft_get_term(C.r));
     if (granted)
         h->answered_ns = now;
+    const struct hbs_clock *hc = creport_heard_get(&h->ext, HBS_CLOCK);
+#ifdef TSDB_TEST_HOOKS
+    if (hc && C.clock_delay_file && exists(C.clockdelayfile)) {
+        struct timespec d = {0, 200000000L}; /* 200 ms asymmetric delay for clocknortt mutant test */
+        nanosleep(&d, NULL);
+    }
+#endif
     const struct meta_settings *s = settings();
     frame_begin(&C.fb, F_HB_ACK);
     put32(&C.fb, C.r ? raft_get_leader(C.r) : 0);
@@ -5630,6 +5751,10 @@ static void on_hb(struct conn *c, struct rd *r)
     put8(&C.fb, (uint8_t)granted);
     put32(&C.fb, s->lease_ms);
     put32(&C.fb, s->drift_ppm);
+    if (hc) { /* optional trailing clock echo (only when both peers speak HBS_CLOCK; skipped by older peers) */
+        put64(&C.fb, clockinfo_wall_ns());
+        put64(&C.fb, hc->seq);
+    }
     frame_end(&C.fb);
     conn_send(c, 0);
 }
@@ -5643,12 +5768,27 @@ static void on_hb_ack(struct conn *c, struct rd *r)
     uint32_t lease_ms = get32(r), drift = get32(r);
     if (r->bad)
         return;
+    uint64_t now = iso_now_ns();
+    if (!C.no_hbs_clock && r->off + 16 <= r->len && c->id && c->id != C.id) {
+        uint64_t peer_wall_ns = get64(r);
+        uint64_t ack_seq = get64(r);
+        if (!r->bad && echo && echo <= now && ack_seq) {
+            int matched = 0;
+            for (unsigned k = 0; k < 8; k++) {
+                if (C.clock_sent[k].send_mono_ns == echo && C.clock_sent[k].seq == ack_seq) {
+                    matched = 1;
+                    break;
+                }
+            }
+            if (matched)
+                clock_peer_sample(c->id, peer_wall_ns, clockinfo_wall_ns(), now - echo, now);
+        }
+    }
     if (C.gasp_wait_ns && echo == C.gasp_wait_ns && (!C.gasp_wait_lead || c->id == C.gasp_wait_lead))
         gasp_finish();
     /* the lease: from the Raft leader itself, about a heartbeat this server sent (its own clock, echoed), and never
      * from a leader of a term older than one this server heard of (a deposed leader answering heartbeats it had
      * queued while it was stopped) */
-    uint64_t now = iso_now_ns();
     uint64_t known = C.r && raft_get_term(C.r) > C.hint_term ? raft_get_term(C.r) : C.hint_term;
     if (term < known)
         return;
@@ -8615,7 +8755,13 @@ static void heartbeat(uint64_t now)
         C.live_objs_test = 2;
     }
 #endif
+    g_clock_last_seq = 0;
     put_sections(&C.fb, now);
+    if (g_clock_last_seq) {
+        unsigned slot = C.clock_sent_idx++ & 7u;
+        C.clock_sent[slot].send_mono_ns = now;
+        C.clock_sent[slot].seq = g_clock_last_seq;
+    }
     {
         /* this server's own record of itself: the same sections, read back as a peer would */
         struct rd me = {C.fb.p + 4 + 1, C.fb.len - 4 - 1, 0, 0};
@@ -8683,7 +8829,13 @@ static void send_failstop_beat(uint64_t now)
     put64(&C.fb, C.sm.applied);
     putstr(&C.fb, C.adv);
     putstr(&C.fb, C.padv);
+    g_clock_last_seq = 0;
     put_sections(&C.fb, now);
+    if (g_clock_last_seq) {
+        unsigned slot = C.clock_sent_idx++ & 7u;
+        C.clock_sent[slot].send_mono_ns = now;
+        C.clock_sent[slot].seq = g_clock_last_seq;
+    }
     {
         struct rd me = {C.fb.p + 4 + 1, C.fb.len - 4 - 1, 0, 0};
         (void)get32(&me), (void)get64(&me), (void)get64(&me);
@@ -11718,6 +11870,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     snprintf(C.fillpctfile, sizeof C.fillpctfile, "%s/fillpct", C.metadir);
     test_knobs();
 #ifdef TSDB_TEST_HOOKS
+    snprintf(C.clockdelayfile, sizeof C.clockdelayfile, "%s/clockdelay", C.metadir);
     pthread_mutex_lock(&g_vm_mu);
     g_vm_on = C.versions_mixed_file;
     snprintf(g_vm_file, sizeof g_vm_file, "%s/versionsmixed", C.metadir);
@@ -11912,6 +12065,11 @@ int cluster_start(const struct cluster_cfg *cfg)
     (void)creport_progress_register();
     (void)disks_creport_register(); /* decode HBS_DISKS on every member, witnesses included (for leader propose_disks) */
     (void)creport_section(HBS_BUILD, hbs_build_encode, hbs_build_decode, hbs_build_free, hbs_build_format);
+    g_clock_seq = 0;
+    g_clock_last_seq = 0;
+    clock_peers_clear();
+    if (!C.no_hbs_clock)
+        (void)creport_section(HBS_CLOCK, clock_sec_encode, clock_sec_decode, clock_sec_free, NULL);
     cheal_start();
     /* Capture committed disks from the freshest persisted state (view_state: max of snapshot and copy) synchronously
      * before cluster_start returns so disks_start() sees STORE_ADD/STORE_CLASS/DESTROYED immediately on restart. */
@@ -11919,6 +12077,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     atomic_store_explicit(&g_cluster_version, meta_cluster_version(view_state()), memory_order_release);
     if (pthread_create(&C.th, NULL, cluster_main, NULL) != 0) {
         cheal_stop();
+        creport_section_unregister(HBS_CLOCK);
         pthread_mutex_lock(&g_gasp_mu);
         g_gasp_running = 0;
         pthread_mutex_unlock(&g_gasp_mu);
@@ -12053,6 +12212,8 @@ void cluster_stop(void)
     close(C.lfd);
     close(C.stop_pipe[0]);
     close(C.stop_pipe[1]);
+    creport_section_unregister(HBS_CLOCK);
+    clock_peers_clear();
     cluster_set_fills(NULL, 0);
     ret_cands_clear();
 #ifdef TSDB_TEST_HOOKS

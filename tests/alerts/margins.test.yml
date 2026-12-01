@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# PromQL unit tests for volume young and settled margin-zero rules.
+rule_files:
+  - ../../dist/alerts/tsdb-cluster.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # 2x9 0x10 = 10 samples of 2 (t=0..9m) + 11 samples of 0 (t=10..20m)
+      - series: 'tsdb_cluster_volume_young_margin{instance="db1",volume="0"}'
+        values: '2x9 0x10'
+      - series: 'tsdb_cluster_volume_young_margin{instance="db1",volume="1"}'
+        values: '1x20'
+      - series: 'tsdb_cluster_volume_settled_margin{instance="db1",volume="0"}'
+        values: '2x9 0x10'
+      - series: 'tsdb_cluster_volume_settled_margin{instance="db1",volume="1"}'
+        values: '1x20'
+
+    alert_rule_test:
+      # Young margin zero: quiet below threshold (1m) and before for: 1m (10m), fires at 11m for volume 0 only.
+      - eval_time: 1m
+        alertname: TsdbVolumeYoungMarginZero
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbVolumeYoungMarginZero
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: TsdbVolumeYoungMarginZero
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb volume 0 young-tier fault margin is 0"
+              description: "Volume 0 on db1 has zero or negative young-tier redundancy margin (ISR size - 1 <= 0). A single additional replica loss stops writes or loses uncommitted visibility; investigate lagging or down replicas immediately."
+              runbook: "docs/cluster-operations.md#alert-young-margin-zero"
+
+      # Settled margin zero: quiet below threshold (1m) and before for: 1m (10m), fires at 11m for volume 0 only.
+      - eval_time: 1m
+        alertname: TsdbVolumeSettledMarginZero
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbVolumeSettledMarginZero
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: TsdbVolumeSettledMarginZero
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb EC volume 0 settled-tier fault margin is 0"
+              description: "Erasure-coded volume 0 has zero or negative settled-tier margin (present stripe positions - k <= 0). One more storage loss makes settled partitions unreadable until missing positions recover or rebuild."
+              runbook: "docs/cluster-operations.md#alert-settled-margin-zero"
+
+  - interval: 1m
+    input_series:
+      # Volume 0: replicas=3, young_margin drops from 2 to 1 at t=5m -> fires TsdbVolumeYoungMarginDegraded at t=10m (for: 5m).
+      # Volume 1: replicas=3, young_margin=0 -> stays quiet for TsdbVolumeYoungMarginDegraded (> 0 required).
+      # Volume 2: replicas=3, young_margin=2 -> stays quiet (healthy).
+      - series: 'tsdb_cluster_volume_replicas{job="tsdb",instance="db1",volume="0"}'
+        values: '3x15'
+      - series: 'tsdb_cluster_volume_young_margin{job="tsdb",instance="db1",volume="0"}'
+        values: '2x4 1x10'
+      - series: 'tsdb_cluster_volume_replicas{job="tsdb",instance="db1",volume="1"}'
+        values: '3x15'
+      - series: 'tsdb_cluster_volume_young_margin{job="tsdb",instance="db1",volume="1"}'
+        values: '0x15'
+      - series: 'tsdb_cluster_volume_replicas{job="tsdb",instance="db1",volume="2"}'
+        values: '3x15'
+      - series: 'tsdb_cluster_volume_young_margin{job="tsdb",instance="db1",volume="2"}'
+        values: '2x15'
+      # Volume 0: ec_m=2, settled_margin drops from 2 to 1 at t=5m -> fires TsdbVolumeSettledMarginDegraded at t=10m (for: 5m).
+      # Volume 1: ec_m=2, settled_margin=0 -> stays quiet for TsdbVolumeSettledMarginDegraded (> 0 required).
+      # Volume 2: ec_m=2, settled_margin=2 -> stays quiet (healthy).
+      - series: 'tsdb_cluster_volume_ec_m{job="tsdb",instance="db1",volume="0"}'
+        values: '2x15'
+      - series: 'tsdb_cluster_volume_settled_margin{job="tsdb",instance="db1",volume="0"}'
+        values: '2x4 1x10'
+      - series: 'tsdb_cluster_volume_ec_m{job="tsdb",instance="db1",volume="1"}'
+        values: '2x15'
+      - series: 'tsdb_cluster_volume_settled_margin{job="tsdb",instance="db1",volume="1"}'
+        values: '0x15'
+      - series: 'tsdb_cluster_volume_ec_m{job="tsdb",instance="db1",volume="2"}'
+        values: '2x15'
+      - series: 'tsdb_cluster_volume_settled_margin{job="tsdb",instance="db1",volume="2"}'
+        values: '2x15'
+
+    alert_rule_test:
+      # TsdbVolumeYoungMarginDegraded (for: 5m): quiet at 4m (below) and 9m (4m < for: 5m), fires at 10m for volume 0 only.
+      - eval_time: 4m
+        alertname: TsdbVolumeYoungMarginDegraded
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: TsdbVolumeYoungMarginDegraded
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbVolumeYoungMarginDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb volume 0 young-tier fault margin degraded (1)"
+              description: "Volume 0 on db1 has young-tier fault margin 1, below its target replica redundancy (tsdb_cluster_volume_replicas - 1) while still > 0. Check for down or out-of-ISR replicas."
+              runbook: "docs/cluster-operations.md#alert-margin-below-m"
+
+      # TsdbVolumeSettledMarginDegraded (for: 5m): quiet at 4m (below) and 9m (4m < for: 5m), fires at 10m for volume 0 only.
+      - eval_time: 4m
+        alertname: TsdbVolumeSettledMarginDegraded
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: TsdbVolumeSettledMarginDegraded
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbVolumeSettledMarginDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb EC volume 0 settled-tier fault margin degraded (1)"
+              description: "Erasure-coded volume 0 on db1 has settled-tier fault margin 1, below its target parity count m while still > 0. Check for down or rebuilding stripe members."
+              runbook: "docs/cluster-operations.md#alert-margin-below-m"

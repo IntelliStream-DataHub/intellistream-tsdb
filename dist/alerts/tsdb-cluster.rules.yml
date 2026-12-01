@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Prometheus alert rules for a tsdb cluster
+# (docs/design-cluster-data.md E43, E53, §14.4, §15.4; docs/metrics.md).
+groups:
+  - name: tsdb-cluster-page
+    rules:
+      - alert: TsdbClusterQuorumLost
+        expr: tsdb_cluster_raft_quorum == 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb metadata Raft quorum lost on {{ $labels.instance }}"
+          description: >-
+            Server {{ $labels.instance }} does not hold metadata Raft quorum (leader check-quorum
+            lease or follower read lease expired). Cluster membership updates, failovers, and
+            volume state changes are stalled until quorum returns.
+          runbook: "docs/cluster-operations.md#alert-metadata-quorum-lost"
+
+      - alert: TsdbServerNotScraped
+        # Adjust the job matcher if your Prometheus scrape_config uses a job name other than "tsdb".
+        expr: up{job="tsdb"} == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb target {{ $labels.instance }} is not scraped (up == 0)"
+          description: >-
+            Prometheus failed to scrape {{ $labels.instance }} (job {{ $labels.job }}) for 2 minutes.
+            The tsdbd process may have fail-stopped, crashed, or lost network reachability.
+          runbook: "docs/cluster-operations.md#alert-server-not-scraped"
+
+      - alert: TsdbVolumeYoungMarginZero
+        expr: tsdb_cluster_volume_young_margin <= 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb volume {{ $labels.volume }} young-tier fault margin is {{ $value }}"
+          description: >-
+            Volume {{ $labels.volume }} on {{ $labels.instance }} has zero or negative young-tier
+            redundancy margin (ISR size - 1 <= 0). A single additional replica loss stops writes or
+            loses uncommitted visibility; investigate lagging or down replicas immediately.
+          runbook: "docs/cluster-operations.md#alert-young-margin-zero"
+
+      - alert: TsdbVolumeSettledMarginZero
+        expr: tsdb_cluster_volume_settled_margin <= 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb EC volume {{ $labels.volume }} settled-tier fault margin is {{ $value }}"
+          description: >-
+            Erasure-coded volume {{ $labels.volume }} has zero or negative settled-tier margin
+            (present stripe positions - k <= 0). One more storage loss makes settled partitions
+            unreadable until missing positions recover or rebuild.
+          runbook: "docs/cluster-operations.md#alert-settled-margin-zero"
+
+      - alert: TsdbVolumeUnavailable
+        expr: tsdb_cluster_volume_unavailable{why!="lost"} == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb volume {{ $labels.volume }} is UNAVAILABLE (why={{ $labels.why }})"
+          description: >-
+            Volume {{ $labels.volume }} on {{ $labels.instance }} is answering client operations
+            with UNAVAILABLE ({{ $labels.why }}). Check quorum, member reachability, ISR size, and
+            local health domains.
+          runbook: "docs/cluster-operations.md#alert-volume-unavailable"
+
+      - alert: TsdbVolumeLost
+        expr: >-
+          max without (why) (tsdb_cluster_volume_unavailable{why="lost"} == 1)
+          or
+          max without (state) (tsdb_volume_settled_state{state="lost"} == 1)
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb volume {{ $labels.volume }} has LOST settled partitions"
+          description: >-
+            Volume {{ $labels.volume }} has more than m stripe positions declared DESTROYED;
+            affected settled partitions cannot be reconstructed from surviving chunks. Restore
+            lost objects from backup or run `tsdb cluster volume salvage`.
+          runbook: "docs/cluster-operations.md#alert-volume-lost"
+
+      - alert: TsdbVolumeDiverged
+        expr: tsdb_cluster_volume_diverged == 1
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb volume {{ $labels.volume }} is DIVERGED on {{ $labels.instance }}"
+          description: >-
+            Replica for volume {{ $labels.volume }} on {{ $labels.instance }} entered DIVERGED
+            state (checksum mismatch, cold apply past Z, or acknowledged data missing on reopen)
+            and left the ISR. Reset and rebuild the replica via `tsdb cluster replica reset`.
+          runbook: "docs/cluster-operations.md#alert-volume-diverged"
+
+      - alert: TsdbVolumeLocalFault
+        expr: tsdb_cluster_volume_health != 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb volume {{ $labels.volume }} has local fault (health={{ $value }})"
+          description: >-
+            Volume {{ $labels.volume }} on {{ $labels.instance }} reported non-OK local health
+            (1=local_fault, 2=domain_fault, 3=damaged). Check disk health, scrub logs, and
+            automatic healing status.
+          runbook: "docs/cluster-operations.md#alert-volume-local-fault"
+
+      - alert: TsdbInsertsRefusedFull
+        expr: tsdb_volume_full == 1
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb volume {{ $labels.volume }} is FULL and refusing inserts"
+          description: >-
+            Volume {{ $labels.volume }} on {{ $labels.instance }} reached young_high_pct (90%
+            default) on a fast disk and is refusing inserts, appends, and replaces with
+            UNAVAILABLE (TSDB_WHY_FULL). Check settle progress, retired-part cleanup, or disk space.
+          runbook: "docs/cluster-operations.md#alert-young-tier-filling"
+
+      - alert: TsdbNoRoomToRebuild
+        expr: tsdb_disk_drain_no_space == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb disk drain on {{ $labels.instance }} has no target room to rebuild"
+          description: >-
+            A local chunk store drain on {{ $labels.instance }} cannot proceed because no sibling
+            chunk store on the server has free room below its fill mark. Add capacity disks or
+            free space before redundancy degrades further.
+          runbook: "docs/cluster-operations.md#alert-disk-filling"
+
+      - alert: TsdbOutGuardPassed
+        expr: increase(tsdb_cluster_out_guard_passed_total[1h]) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb cluster mass-OUT guard expired and automatic OUT proceeded"
+          description: >-
+            More than 25% of cluster members were down long enough for out_guard_hold_s (2h
+            default) to expire and automatic OUT rebuilds to proceed. Verify power/network state
+            and cluster capacity before rebuild traffic saturates healthy nodes.
+          runbook: "docs/cluster-operations.md#alert-member-down"
+
+      - alert: TsdbDamageHealBlocked
+        expr: tsdb_cluster_heal_blocked == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb automatic damage heal blocked for volume {{ $labels.volume }} ({{ $labels.why }})"
+          description: >-
+            Automatic healing for a damaged replica of volume {{ $labels.volume }} is blocked on
+            the metadata Raft leader (reason={{ $labels.why }}: no_candidate or below_min_isr).
+            Restore healthy nodes or add capacity so the damaged replica can be rebuilt.
+          runbook: "docs/cluster-operations.md#alert-volume-local-fault"
+
+      - alert: TsdbDamagedReplicaMinIsrHeld
+        expr: tsdb_young_scrub_min_isr_held == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb damaged replica of volume {{ $labels.volume }} held in ISR at min_isr"
+          description: >-
+            A replica of volume {{ $labels.volume }} on {{ $labels.instance }} found young-part
+            or .ec index damage during scrub, but cannot leave the ISR without dropping below
+            min_isr. Restore other replicas or replace the damaged replica carefully.
+          runbook: "docs/cluster-operations.md#alert-volume-local-fault"
+
+      - alert: TsdbChunkRepairUnrecoverable
+        expr: increase(tsdb_chunk_repairs_total{result="unrecoverable"}[24h]) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "tsdb EC chunk repair found unrecoverable object on {{ $labels.instance }}"
+          description: >-
+            Volume leader chunk repair could not reconstruct one or more damaged chunks because
+            fewer than k valid positions survived. Inspect tsdbd logs and restore from backup or
+            run `tsdb cluster volume salvage`.
+          runbook: "docs/cluster-operations.md#alert-volume-lost"
+
+  - name: tsdb-cluster-ticket
+    rules:
+      - alert: TsdbMemberDown
+        expr: (tsdb_cluster_member_state == 1) and ignoring(node) (tsdb_cluster_raft_leader == 1)
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb cluster member {{ $labels.node }} is DOWN"
+          description: >-
+            Cluster member {{ $labels.node }} has been in state DOWN (1) in the metadata Raft
+            leader view for 5 minutes. Automatic OUT and rebuilds start after rebuild_after_s
+            (1800s default) unless held.
+          runbook: "docs/cluster-operations.md#alert-member-down"
+
+      - alert: TsdbDiskDown
+        expr: tsdb_disk_state != 0
+        for: 1m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb disk {{ $labels.store }} ({{ $labels.class }}) on {{ $labels.instance }} is not UP (state={{ $value }})"
+          description: >-
+            Local disk {{ $labels.store }} (class {{ $labels.class }}) on {{ $labels.instance }}
+            is not UP (1=down, 2=out, 3=destroyed). Inspect kernel/hardware errors and replace or
+            mark the disk out if permanently failed.
+          runbook: "docs/cluster-operations.md#alert-disk-down"
+
+      - alert: TsdbChunkStoreDown
+        expr: tsdb_chunk_store_state != 0 and tsdb_chunk_store_state != 5
+        for: 1m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb chunk store {{ $labels.store }} on {{ $labels.instance }} is DOWN (state={{ $value }})"
+          description: >-
+            Local chunk store {{ $labels.store }} on {{ $labels.instance }} is not UP or replacing
+            (1=missing, 2=other_id, 3=damaged, 4=ioerr, 6=stalled). Check disk health and mounts.
+          runbook: "docs/cluster-operations.md#alert-disk-down"
+
+      - alert: TsdbFastDiskFilling
+        expr: |
+          (
+            sum without (use) (
+              tsdb_disk_bytes{store=~".+",class=~"nvme|ssd",use!="chunks"}
+            )
+            /
+            clamp_min(
+              tsdb_disk_size_bytes{class=~"nvme|ssd"}
+              - ignoring(use) tsdb_disk_bytes{store=~".+",class=~"nvme|ssd",use="chunks"},
+              1
+            )
+          ) >= 0.75
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb fast disk {{ $labels.store }} ({{ $labels.class }}) on {{ $labels.instance }} is >= 75% full"
+          description: >-
+            Fast disk {{ $labels.store }} (class {{ $labels.class }}) on {{ $labels.instance }}
+            exceeded young_warn_pct (75% of young-tier room). Replicas begin moving off at
+            young_move_pct (80%), and inserts are refused at young_high_pct (90%).
+          runbook: "docs/cluster-operations.md#alert-young-tier-filling"
+
+      - alert: TsdbChunkStoresFull7d
+        expr: |
+          (
+            deriv(sum by (job, class) (tsdb_disk_bytes{store=~".+",use="chunks"})[1d:5m]) > 0
+            and
+            predict_linear(sum by (job, class) (tsdb_disk_bytes{store=~".+",use="chunks"})[1d:5m], 7 * 86400)
+              >= 0.90 * sum by (job, class) (tsdb_disk_size_bytes)
+          )
+          or
+          (
+            sum by (job, class) (tsdb_disk_bytes{store=~".+",use="chunks"})
+              >= 0.90 * sum by (job, class) (tsdb_disk_size_bytes)
+          )
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb {{ $labels.class }} chunk stores projected to reach fill mark within 7 days"
+          description: >-
+            Chunk storage for device class {{ $labels.class }} is projected from its 1-day growth
+            slope to reach 90% capacity within 7 days (or is already >= 90%). Add storage disks or
+            nodes, or tighten retention before settles stall and young-tier disks fill.
+          runbook: "docs/cluster-operations.md#alert-disk-filling"
+
+      - alert: TsdbRebuildStalled
+        expr: tsdb_cluster_rebuild_stalled == 1
+        for: 0m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb rebuild stalled for volume {{ $labels.volume }} on {{ $labels.instance }}"
+          description: >-
+            An active snapshot transfer, snapshot install, or EC stripe rebuild for volume
+            {{ $labels.volume }} has made no byte progress for 15 minutes. Check peer links,
+            source availability, and disk I/O health.
+          runbook: "docs/cluster-operations.md#alert-rebuild-stalled"
+
+      - alert: TsdbSnapshotStalled
+        expr: increase(tsdb_snapshot_total{event=~"failed|refused_space"}[15m]) >= 2
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb snapshot transfers failing or refused for space ({{ $labels.event }}) on {{ $labels.instance }}"
+          description: >-
+            Snapshot transfers on {{ $labels.instance }} recorded repeated {{ $labels.event }}
+            outcomes over the last 15 minutes. Check receiver free space, peer connectivity, and
+            active rebuild state.
+          runbook: "docs/cluster-operations.md#alert-snapshot-stalled"
+
+      - alert: TsdbSettleBacklogOverdue
+        expr: tsdb_settle_backlog_oldest_seconds > 7200
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb settle backlog for volume {{ $labels.volume }} exceeds settle_wait_max_s"
+          description: >-
+            Partition keys for volume {{ $labels.volume }} on {{ $labels.instance }} have waited
+            longer than 7200 seconds (settle_wait_max_s) to settle. Check storage server health,
+            chunk store space, and settle worker logs.
+          runbook: "docs/cluster-operations.md#alert-settle-backlog"
+
+      - alert: TsdbScrubOverdue
+        expr: tsdb_young_scrub_age_seconds > 28 * 86400
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb young-part scrub pass age for volume {{ $labels.volume }} exceeds 28 days"
+          description: >-
+            Young-part and .ec index scrub pass age for volume {{ $labels.volume }} on
+            {{ $labels.instance }} exceeded 28 days (2x the 14-day scrub_days default). Check
+            whether scrub is paused by rebuilds or throttled too aggressively.
+          runbook: "docs/cluster-operations.md#alert-scrub-overdue"
+
+      - alert: TsdbChunkScrubOverdue
+        expr: tsdb_chunk_scrub_age_seconds > 28 * 86400
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb chunk scrub pass age for store {{ $labels.store }} exceeds 28 days"
+          description: >-
+            Chunk scrub pass age for store {{ $labels.store }} on {{ $labels.instance }} exceeded
+            28 days (2x the 14-day scrub_days default). Check whether a store is DOWN, rebuilding,
+            or scrub_mb_s is too low.
+          runbook: "docs/cluster-operations.md#alert-scrub-overdue"
+
+      - alert: TsdbVolumeYoungMarginDegraded
+        expr: >-
+          tsdb_cluster_volume_young_margin > 0
+          and
+          tsdb_cluster_volume_young_margin < (tsdb_cluster_volume_replicas - 1)
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb volume {{ $labels.volume }} young-tier fault margin degraded ({{ $value }})"
+          description: >-
+            Volume {{ $labels.volume }} on {{ $labels.instance }} has young-tier fault margin
+            {{ $value }}, below its target replica redundancy (tsdb_cluster_volume_replicas - 1)
+            while still > 0. Check for down or out-of-ISR replicas.
+          runbook: "docs/cluster-operations.md#alert-margin-below-m"
+
+      - alert: TsdbVolumeSettledMarginDegraded
+        expr: >-
+          tsdb_cluster_volume_settled_margin > 0
+          and
+          tsdb_cluster_volume_settled_margin < tsdb_cluster_volume_ec_m
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb EC volume {{ $labels.volume }} settled-tier fault margin degraded ({{ $value }})"
+          description: >-
+            Erasure-coded volume {{ $labels.volume }} on {{ $labels.instance }} has settled-tier
+            fault margin {{ $value }}, below its target parity count m while still > 0. Check for
+            down or rebuilding stripe members.
+          runbook: "docs/cluster-operations.md#alert-margin-below-m"
+
+      - alert: TsdbClockOffset
+        expr: abs(tsdb_cluster_peer_clock_offset_seconds) > 1
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb peer {{ $labels.peer }} clock offset from {{ $labels.instance }} exceeds half lease bound"
+          description: >-
+            Server {{ $labels.instance }} measured peer {{ $labels.peer }} wall-clock offset
+            {{ $value }}s (> 1s, half of default 2000ms lease_ms). Check chrony/NTP synchronization
+            and maxslewrate configuration before read leases skew.
+          runbook: "docs/cluster-operations.md#alert-clock-offset"
+
+      - alert: TsdbClockUnsynchronized
+        expr: tsdb_clock_unsynchronized == 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb server {{ $labels.instance }} kernel clock is unsynchronized"
+          description: >-
+            Kernel adjtimex() on {{ $labels.instance }} reports STA_UNSYNC or TIME_ERROR for 10
+            minutes. Check chrony/ntpd status before clock drift affects read leases.
+          runbook: "docs/cluster-operations.md#alert-clock-unsynchronized"
+
+# ----------------------------------------------------------------------------
+# Pending v0.11.0 alert rules (metrics exported by parallel tracks; caught by
+# `tools/check-alerts.sh --release` until uncommented/implemented):
+#
+# 1. Track p1-cli (docs/design-cluster-data.md E38, §14.4):
+#    - alert: TsdbVersionsMixed
+#      severity: ticket
+#      condition: cluster members running mixed build versions for > 24h (`for: 24h`, `tsdb_cluster_builds_mixed_seconds`)
+#      runbook: "docs/cluster-operations.md#alert-versions-mixed"
+#
+# 2. Track p3-orch (docs/design-cluster-data.md E42, §14.4):
+#    - alert: TsdbBackupOverdue
+#      severity: ticket
+#      condition: time since last complete cluster backup exceeds schedule (default > 26h, `tsdb_cluster_backup_*`)
+#      runbook: "docs/cluster-operations.md#alert-backup-overdue"
+# ----------------------------------------------------------------------------

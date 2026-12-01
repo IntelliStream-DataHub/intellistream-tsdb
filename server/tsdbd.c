@@ -3450,6 +3450,12 @@ static void handle_status(req *r)
                 ST_PUT("peer.%u.addr=%s\npeer.%u.peer=%s\npeer.%u.alive=%d\n", (unsigned)m->id, m->addr,
                        (unsigned)m->id, m->peer, (unsigned)m->id, m->state == META_UP);
         }
+        struct cluster_peer_clock cpr[256];
+        size_t ncp = cluster_peer_clock_offsets(cpr, sizeof cpr / sizeof cpr[0]);
+        for (size_t i = 0; i < ncp; i++) {
+            if (cpr[i].peer != cp->self)
+                ST_PUT("peer.%u.clock_offset_ms=%.3f\n", (unsigned)cpr[i].peer, (double)cpr[i].offset_ns / 1e6);
+        }
         /* the margins of every cluster volume (server/margins.h; E15, E24): the young tier's on each, the settled
          * tier's and its state on an erasure-coded one */
         struct cold_hook h;
@@ -4599,6 +4605,8 @@ enum {
     CREP_V_EPOCH,
     CREP_V_ISR_SIZE,
     CREP_V_MIN_ISR,
+    CREP_V_REPLICAS,
+    CREP_V_EC_M,
     CREP_V_YOUNG_MARGIN,
     CREP_V_SETTLED_MARGIN,
     CREP_V_HEALTH,
@@ -4617,7 +4625,7 @@ static void crep_held_vol(void *ctx, struct creport_sink *sink)
         return;
     }
     struct cold_hook ch = {0};
-    if (kind == CREP_V_YOUNG_MARGIN || kind == CREP_V_SETTLED_MARGIN || kind == CREP_V_UNAVAIL)
+    if (kind == CREP_V_YOUNG_MARGIN || kind == CREP_V_SETTLED_MARGIN || kind == CREP_V_EC_M || kind == CREP_V_UNAVAIL)
         cold_hook_read(&ch);
     for (uint32_t i = 0; i < cp->nvolumes; i++) {
         const struct cluster_copy_vol *v = &cp->volumes[i];
@@ -4639,6 +4647,21 @@ static void crep_held_vol(void *ctx, struct creport_sink *sink)
         case CREP_V_MIN_ISR:
             creport_sink_put_u64(sink, &vlbl, 1, v->min_isr);
             break;
+        case CREP_V_REPLICAS: {
+            uint32_t target_rep = 0;
+            for (uint32_t k = 0; k < v->nrep; k++)
+                if (!v->rep[k].learner && !v->rep[k].replaces)
+                    target_rep++;
+            creport_sink_put_u64(sink, &vlbl, 1, target_rep);
+            break;
+        }
+        case CREP_V_EC_M: {
+            struct margins m;
+            margins_of(cp, v, ch.destroyed, ch.nd, v->number < TSDB_VOL_ANY && atomic_load(&vol_corrupt[v->number]),
+                       margin_mutant, &m);
+            creport_sink_put_u64(sink, &vlbl, 1, m.ec_m);
+            break;
+        }
         case CREP_V_YOUNG_MARGIN: {
             struct margins m;
             margins_of(cp, v, ch.destroyed, ch.nd, v->number < TSDB_VOL_ANY && atomic_load(&vol_corrupt[v->number]),
@@ -5089,6 +5112,19 @@ static void crep_builds_mixed_seconds(void *ctx, struct creport_sink *sink)
     creport_sink_put(sink, NULL, 0, cluster_builds_mixed_seconds());
 }
 
+static void crep_peer_clock_offset(void *ctx, struct creport_sink *sink)
+{
+    (void)ctx;
+    struct cluster_peer_clock rows[256];
+    size_t n = cluster_peer_clock_offsets(rows, sizeof rows / sizeof rows[0]);
+    for (size_t i = 0; i < n; i++) {
+        char pbuf[16];
+        snprintf(pbuf, sizeof pbuf, "%u", (unsigned)rows[i].peer);
+        struct creport_label lbl = {"peer", pbuf};
+        creport_sink_put(sink, &lbl, 1, (double)rows[i].offset_ns * 1e-9);
+    }
+}
+
 static void register_cluster_metrics(void)
 {
     creport_progress_set_providers(crep_progress_vols, NULL, crep_progress_stores, NULL);
@@ -5117,6 +5153,15 @@ static void register_cluster_metrics(void)
     creport_metric_collector("tsdb_cluster_volume_min_isr", CREPORT_GAUGE,
                              "Configured min_isr of a volume this server holds.", crep_held_vol,
                              (void *)(intptr_t)CREP_V_MIN_ISR);
+    creport_metric_collector("tsdb_cluster_volume_replicas", CREPORT_GAUGE,
+                             "Target log replica count (excluding learners and move replacements) of a volume this server holds.",
+                             crep_held_vol, (void *)(intptr_t)CREP_V_REPLICAS);
+    creport_metric_collector("tsdb_cluster_volume_ec_m", CREPORT_GAUGE,
+                             "Minimum active erasure-coding parity count m of a volume this server holds (0 when no EC geometry is active).",
+                             crep_held_vol, (void *)(intptr_t)CREP_V_EC_M);
+    creport_metric_collector("tsdb_cluster_peer_clock_offset_seconds", CREPORT_GAUGE,
+                             "Estimated wall-clock offset of peer minus local clock in seconds (min-RTT sample over 60 s).",
+                             crep_peer_clock_offset, NULL);
     creport_metric_collector("tsdb_cluster_volume_young_margin", CREPORT_GAUGE,
                              "Young-tier fault-tolerance margin (ISR size minus 1) of a volume this server holds.",
                              crep_held_vol, (void *)(intptr_t)CREP_V_YOUNG_MARGIN);

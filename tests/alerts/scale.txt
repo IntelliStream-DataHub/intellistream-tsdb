@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Scaled for: durations and range windows for tests/alerts/e2e.sh (D5: thresholds never altered).
+# Format: <alert_name> <scaled_for> [<orig_range>=<scaled_range> ...]
+TsdbClusterQuorumLost             3s
+TsdbServerNotScraped              4s
+TsdbVolumeYoungMarginZero         3s
+TsdbVolumeSettledMarginZero       3s
+TsdbVolumeUnavailable             3s
+TsdbVolumeLost                    0s
+TsdbVolumeDiverged                0s
+TsdbVolumeLocalFault              3s
+TsdbInsertsRefusedFull            0s
+TsdbNoRoomToRebuild               3s
+TsdbOutGuardPassed                0s  [1h]=[1m]
+TsdbDamageHealBlocked             3s
+TsdbDamagedReplicaMinIsrHeld      3s
+TsdbChunkRepairUnrecoverable      0s  [24h]=[1m]
+TsdbMemberDown                    4s
+TsdbDiskDown                      3s
+TsdbChunkStoreDown                3s
+TsdbFastDiskFilling               4s
+TsdbChunkStoresFull7d             4s  [1d:5m]=[1m:5s]
+TsdbRebuildStalled                0s
+TsdbSnapshotStalled               4s  [15m]=[1m]
+TsdbSettleBacklogOverdue          4s
+TsdbScrubOverdue                  5s
+TsdbChunkScrubOverdue             5s
+TsdbVolumeYoungMarginDegraded     4s
+TsdbVolumeSettledMarginDegraded   4s
+TsdbClockOffset                   4s
+TsdbClockUnsynchronized           5s

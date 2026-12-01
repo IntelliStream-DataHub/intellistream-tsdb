@@ -87,18 +87,21 @@ static int tier_rank(uint8_t tier, int mutant)
     return 0;
 }
 
-static void merge_geom(struct margins *out, bool *have, int settled, uint8_t tier, uint8_t pres, uint8_t away,
-                       uint8_t dest, int mutant)
+static void merge_geom(struct margins *out, bool *have, int settled, uint8_t tier, uint8_t m, uint8_t pres,
+                       uint8_t away, uint8_t dest, int mutant)
 {
     if (!*have) {
         out->settled = settled;
         out->tier = tier;
+        out->ec_m = m;
         out->present = pres;
         out->away = away;
         out->destroyed = dest;
         *have = true;
         return;
     }
+    if (m < out->ec_m)
+        out->ec_m = m;
     if (settled < out->settled) {
         out->settled = settled;
         out->present = pres;
@@ -131,7 +134,7 @@ void margins_of(const struct cluster_copy *cp, const struct cluster_copy_vol *v,
         if (npos > v->nstripe)
             npos = v->nstripe;
         eval_geom(cp, v, destroyed, nd, corrupt, mutant, npos, v->ec_k, v->ec_m, &s, &t, &pres, &away, &dest);
-        merge_geom(out, &have, s, t, pres, away, dest, mutant);
+        merge_geom(out, &have, s, t, v->ec_m, pres, away, dest, mutant);
     }
     /* R10 (D29): during REENCODE/DROP, old EC objects still use orig_k+orig_m — take minimum margin across geometries. */
     if ((v->conv.phase == META_CONV_REENCODE || v->conv.phase == META_CONV_DROP) &&
@@ -140,14 +143,14 @@ void margins_of(const struct cluster_copy *cp, const struct cluster_copy_vol *v,
         uint32_t npos = (uint32_t)v->conv.orig_k + (uint32_t)v->conv.orig_m;
         eval_geom(cp, v, destroyed, nd, corrupt, mutant, npos, v->conv.orig_k, v->conv.orig_m, &s, &t, &pres, &away,
                   &dest);
-        merge_geom(out, &have, s, t, pres, away, dest, mutant);
+        merge_geom(out, &have, s, t, v->conv.orig_m, pres, away, dest, mutant);
     }
     /* R10 (D29): after a cancelled REENCODE, leftover EC objects keep capping settled margin until cleared. */
     if (v->mixed_redundancy == META_RED_EC && v->mixed_k > 0 &&
         v->nstripe >= (uint32_t)v->mixed_k + (uint32_t)v->mixed_m) {
         uint32_t npos = (uint32_t)v->mixed_k + (uint32_t)v->mixed_m;
         eval_geom(cp, v, destroyed, nd, corrupt, mutant, npos, v->mixed_k, v->mixed_m, &s, &t, &pres, &away, &dest);
-        merge_geom(out, &have, s, t, pres, away, dest, mutant);
+        merge_geom(out, &have, s, t, v->mixed_m, pres, away, dest, mutant);
     }
     if (!have)
         out->tier = MARGIN_TIER_NONE;

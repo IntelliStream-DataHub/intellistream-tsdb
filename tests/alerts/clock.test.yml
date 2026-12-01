@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# PromQL unit tests for peer clock offset and local clock unsynchronized rules.
+rule_files:
+  - ../../dist/alerts/tsdb-cluster.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # peer="2": below threshold (1.0) at t=0..4m, crosses to +1.5 at t=5m -> fires at t=10m (for: 5m).
+      - series: 'tsdb_cluster_peer_clock_offset_seconds{job="tsdb",instance="db1",peer="2"}'
+        values: '1.0x4 1.5x10'
+      # peer="3": negative skew -1.5 at t=5m -> abs(-1.5) > 1 fires at t=10m.
+      - series: 'tsdb_cluster_peer_clock_offset_seconds{job="tsdb",instance="db1",peer="3"}'
+        values: '-0.5x4 -1.5x10'
+      # peer="4": within bound -> stays quiet.
+      - series: 'tsdb_cluster_peer_clock_offset_seconds{job="tsdb",instance="db1",peer="4"}'
+        values: '0.2x14'
+      # db1 unsynchronized from t=2m..14m -> fires at t=12m (for: 10m). db2 stays synchronized (0).
+      - series: 'tsdb_clock_unsynchronized{job="tsdb",instance="db1"}'
+        values: '0x1 1x13'
+      - series: 'tsdb_clock_unsynchronized{job="tsdb",instance="db2"}'
+        values: '0x15'
+
+    alert_rule_test:
+      # TsdbClockOffset (for: 5m): quiet at 4m (1.0 <= 1) and 9m (4m < for: 5m), fires at 10m for peer 2 and peer 3.
+      - eval_time: 4m
+        alertname: TsdbClockOffset
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: TsdbClockOffset
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbClockOffset
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              peer: "2"
+            exp_annotations:
+              summary: "tsdb peer 2 clock offset from db1 exceeds half lease bound"
+              description: "Server db1 measured peer 2 wall-clock offset 1.5s (> 1s, half of default 2000ms lease_ms). Check chrony/NTP synchronization and maxslewrate configuration before read leases skew."
+              runbook: "docs/cluster-operations.md#alert-clock-offset"
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              peer: "3"
+            exp_annotations:
+              summary: "tsdb peer 3 clock offset from db1 exceeds half lease bound"
+              description: "Server db1 measured peer 3 wall-clock offset 1.5s (> 1s, half of default 2000ms lease_ms). Check chrony/NTP synchronization and maxslewrate configuration before read leases skew."
+              runbook: "docs/cluster-operations.md#alert-clock-offset"
+
+      # TsdbClockUnsynchronized (for: 10m): quiet at 1m (below) and 11m (9m < for: 10m), fires at 12m on db1 only.
+      - eval_time: 1m
+        alertname: TsdbClockUnsynchronized
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: TsdbClockUnsynchronized
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: TsdbClockUnsynchronized
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+            exp_annotations:
+              summary: "tsdb server db1 kernel clock is unsynchronized"
+              description: "Kernel adjtimex() on db1 reports STA_UNSYNC or TIME_ERROR for 10 minutes. Check chrony/ntpd status before clock drift affects read leases."
+              runbook: "docs/cluster-operations.md#alert-clock-unsynchronized"

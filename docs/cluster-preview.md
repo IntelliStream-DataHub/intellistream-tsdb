@@ -54,6 +54,9 @@ If you do not use `--cluster`, none of this runs, and nothing about your server 
   peer side (17091 to 17095), on `127.0.0.1`. If something else uses one of them, change the numbers in the two
   lines marked `# ports` in step 3: they are the only place where the block writes a port.
 - Nothing else. The block only writes under `/tmp/tsdb-cluster`.
+- For multi-host deployments, discipline every server's clock with `chrony` (`maxslewrate 500` in `/etc/chrony.conf` to
+  match the default `drift_ppm 500` lease bound; see [design-cluster.md](design-cluster.md) A5/U5) and monitor
+  `tsdb_clock_unsynchronized` and `tsdb_cluster_peer_clock_offset_seconds`.
 
 ## The tutorial
 

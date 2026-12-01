@@ -26,6 +26,7 @@
  */
 #define _GNU_SOURCE
 #include "metrics.h"
+#include "clockinfo.h"
 #include "creport.h" /* struct creport_snap layout only: no direct call, so binaries without creport.o still link */
 #include "margins.h" /* enum margin_tier only: no call, so every binary with metrics.c links without margins.c */
 #include "tsdb_protocol.h"
@@ -614,6 +615,15 @@ static void render(sb *b)
     sb_add(b, "tsdb_role_info{role=\"%s\"} 1\n", cfg.role);
     family(b, "tsdb_start_time_seconds", "gauge", "Start time of the server, Unix seconds.");
     sb_add(b, "tsdb_start_time_seconds %lld\n", (long long)start_time);
+    struct clock_local_info ci;
+    if (clockinfo_read(&ci) == 0 && ci.available) {
+        family(b, "tsdb_clock_unsynchronized", "gauge",
+               "1 when the local kernel clock reports unsynchronized (adjtimex STA_UNSYNC or TIME_ERROR), else 0.");
+        sb_add(b, "tsdb_clock_unsynchronized %d\n", ci.unsynchronized ? 1 : 0);
+        family(b, "tsdb_clock_max_error_seconds", "gauge",
+               "Local kernel clock maximum error bound in seconds (adjtimex maxerror).");
+        sb_add(b, "tsdb_clock_max_error_seconds %.6f\n", ci.max_error_s);
+    }
 
 #define VOL_FAMILY(name, type, help, field)                                                                           \
     do {                                                                                                              \

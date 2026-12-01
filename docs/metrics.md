@@ -34,6 +34,8 @@ directory) and `path`.
 | `tsdb_io_backend_info{backend}` | gauge | `io_uring` or `epoll` |
 | `tsdb_role_info{role}` | gauge | `writer`, `read-only` or `follower` |
 | `tsdb_start_time_seconds` | gauge | Unix time of the start |
+| `tsdb_clock_unsynchronized` | gauge | 1 when the local kernel clock reports unsynchronized (`adjtimex` `STA_UNSYNC` or `TIME_ERROR`), else 0 (exported on every Linux server; omitted where unavailable) |
+| `tsdb_clock_max_error_seconds` | gauge | local kernel clock maximum error bound in seconds (`adjtimex` `maxerror`; exported on every Linux server; omitted where unavailable) |
 | `tsdb_rows` | gauge | rows in parts on disk (merges drop overwritten ones later) |
 | `tsdb_disk_bytes` | gauge | size of the part files |
 | `tsdb_parts`, `tsdb_partitions`, `tsdb_granules` | gauge | parts, time partitions with parts, granules |
@@ -123,10 +125,13 @@ Gauges for volumes this server does **not** hold (not listed in the volume's rep
 | `tsdb_cluster_raft_commit_lag` | gauge | metadata Raft entries committed ahead of this server's applied index | `tsdb_cluster_raft_commit_lag > 100` (slow metadata apply) |
 | `tsdb_cluster_raft_quorum` | gauge | 1 while metadata Raft quorum holds from this server's view (leader holds check-quorum lease, or non-leader holds a valid read lease), else 0 | **P4 alert (`TsdbClusterQuorumLost`, page):** `tsdb_cluster_raft_quorum == 0` |
 | `tsdb_cluster_member_state{node}` | gauge | cluster member state in the metadata copy: `0` up, `1` down, `2` draining, `3` out, `4` destroyed | `count(tsdb_cluster_member_state == 1 and on() tsdb_cluster_raft_leader == 1)` (members down) |
+| `tsdb_cluster_peer_clock_offset_seconds{peer}` | gauge | estimated wall-clock offset of peer minus local clock in seconds from the minimum-RTT `HBS_CLOCK`/`HB_ACK` round-trip sample over the last 60 s (absent when stale or peer does not emit `HBS_CLOCK`; STATUS `peer.<id>.clock_offset_ms`) | **P4 alert (`TsdbClockOffset`, ticket):** `abs(tsdb_cluster_peer_clock_offset_seconds) > 1` |
 | `tsdb_cluster_volume_role{volume}` | gauge | per held volume: this server's role: `1` owner (leader), `2` standby (in ISR), `3` follower (out of ISR or learner) | `sum by (volume) (tsdb_cluster_volume_role == 1) != 1` (missing or duplicate leader) |
 | `tsdb_cluster_volume_epoch{volume}` | gauge | per held volume: current leadership epoch | `changes(tsdb_cluster_volume_epoch[15m]) > 1` (volume failovers) |
 | `tsdb_cluster_volume_isr_size{volume}` | gauge | per held volume: current in-sync replica count | `tsdb_cluster_volume_isr_size < tsdb_cluster_volume_min_isr` (writes refused) |
 | `tsdb_cluster_volume_min_isr{volume}` | gauge | per held volume: configured `min_isr` | `tsdb_cluster_volume_isr_size - tsdb_cluster_volume_min_isr` (ISR headroom) |
+| `tsdb_cluster_volume_replicas{volume}` | gauge | per held volume: target log replica count (excluding learners and in-flight move replacements) | **P4 alert (`TsdbVolumeYoungMarginDegraded`, ticket):** `tsdb_cluster_volume_young_margin < tsdb_cluster_volume_replicas - 1` |
+| `tsdb_cluster_volume_ec_m{volume}` | gauge | per held volume: minimum active erasure-coding parity count `m` across live/converting/mixed EC geometries (`0` when no EC geometry is active) | **P4 alert (`TsdbVolumeSettledMarginDegraded`, ticket):** `tsdb_cluster_volume_settled_margin < tsdb_cluster_volume_ec_m` |
 | `tsdb_cluster_volume_young_margin{volume}` | gauge | per held volume: young-tier fault-tolerance margin (`isr_size - 1`; omitted for shared volumes) | **P4 alert (`TsdbVolumeYoungMarginZero`, page; `TsdbVolumeYoungMarginDegraded`, ticket):** `tsdb_cluster_volume_young_margin <= 0` |
 | `tsdb_cluster_volume_settled_margin{volume}` | gauge | per held EC volume: settled-tier fault-tolerance margin (`present stripe positions - k`; omitted for non-EC volumes) | **P4 alert (`TsdbVolumeSettledMarginZero`, page; `TsdbVolumeSettledMarginDegraded`, ticket):** `tsdb_cluster_volume_settled_margin <= 0` |
 | `tsdb_cluster_volume_health{volume}` | gauge | per held volume: local health: `0` ok, `1` local_fault (fail-stopped or diverged), `2` domain_fault, `3` damaged (young-part or `.ec` file damage found by scrub) | **P4 alert (`TsdbVolumeLocalFault`, page):** `tsdb_cluster_volume_health != 0` |
@@ -198,3 +203,40 @@ Useful expressions: `tsdb_logical_bytes / tsdb_disk_bytes{volume=~".+"}` is the 
 `tsdb_memtable_rows` growing without bound means flushes are not keeping up;
 `rate(tsdb_logins_total{result="failed"}[5m])` well above zero is a client with a wrong password, or someone
 guessing (tsdbd's log names the user and the address, at most one line a second).
+
+### Alerts
+
+Cluster alert rules ship in [dist/alerts/tsdb-cluster.rules.yml](../dist/alerts/tsdb-cluster.rules.yml) in two groups (`tsdb-cluster-page` with `severity: page` and `tsdb-cluster-ticket` with `severity: ticket`), alongside single-server tier alerts in [dist/alerts/tsdb.rules.yml](../dist/alerts/tsdb.rules.yml). Validate them with `make alert-test` (`tools/check-alerts.sh`) and `make alert-selftest` (`tools/check-alerts.sh --selftest`).
+
+| alert | severity | metric | runbook |
+|---|---|---|---|
+| `TsdbClusterQuorumLost` | page | `tsdb_cluster_raft_quorum` | `docs/cluster-operations.md#alert-metadata-quorum-lost` |
+| `TsdbServerNotScraped` | page | `up` | `docs/cluster-operations.md#alert-server-not-scraped` |
+| `TsdbVolumeYoungMarginZero` | page | `tsdb_cluster_volume_young_margin` | `docs/cluster-operations.md#alert-young-margin-zero` |
+| `TsdbVolumeSettledMarginZero` | page | `tsdb_cluster_volume_settled_margin` | `docs/cluster-operations.md#alert-settled-margin-zero` |
+| `TsdbVolumeUnavailable` | page | `tsdb_cluster_volume_unavailable` | `docs/cluster-operations.md#alert-volume-unavailable` |
+| `TsdbVolumeLost` | page | `tsdb_cluster_volume_unavailable`, `tsdb_volume_settled_state` | `docs/cluster-operations.md#alert-volume-lost` |
+| `TsdbVolumeDiverged` | page | `tsdb_cluster_volume_diverged` | `docs/cluster-operations.md#alert-volume-diverged` |
+| `TsdbVolumeLocalFault` | page | `tsdb_cluster_volume_health` | `docs/cluster-operations.md#alert-volume-local-fault` |
+| `TsdbInsertsRefusedFull` | page | `tsdb_volume_full` | `docs/cluster-operations.md#alert-young-tier-filling` |
+| `TsdbNoRoomToRebuild` | page | `tsdb_disk_drain_no_space` | `docs/cluster-operations.md#alert-disk-filling` |
+| `TsdbOutGuardPassed` | page | `tsdb_cluster_out_guard_passed_total` | `docs/cluster-operations.md#alert-member-down` |
+| `TsdbDamageHealBlocked` | page | `tsdb_cluster_heal_blocked` | `docs/cluster-operations.md#alert-volume-local-fault` |
+| `TsdbDamagedReplicaMinIsrHeld` | page | `tsdb_young_scrub_min_isr_held` | `docs/cluster-operations.md#alert-volume-local-fault` |
+| `TsdbChunkRepairUnrecoverable` | page | `tsdb_chunk_repairs_total` | `docs/cluster-operations.md#alert-volume-lost` |
+| `TsdbMemberDown` | ticket | `tsdb_cluster_member_state`, `tsdb_cluster_raft_leader` | `docs/cluster-operations.md#alert-member-down` |
+| `TsdbDiskDown` | ticket | `tsdb_disk_state` | `docs/cluster-operations.md#alert-disk-down` |
+| `TsdbChunkStoreDown` | ticket | `tsdb_chunk_store_state` | `docs/cluster-operations.md#alert-disk-down` |
+| `TsdbFastDiskFilling` | ticket | `tsdb_disk_bytes`, `tsdb_disk_size_bytes` | `docs/cluster-operations.md#alert-young-tier-filling` |
+| `TsdbChunkStoresFull7d` | ticket | `tsdb_disk_bytes`, `tsdb_disk_size_bytes` | `docs/cluster-operations.md#alert-disk-filling` |
+| `TsdbRebuildStalled` | ticket | `tsdb_cluster_rebuild_stalled` | `docs/cluster-operations.md#alert-rebuild-stalled` |
+| `TsdbSnapshotStalled` | ticket | `tsdb_snapshot_total` | `docs/cluster-operations.md#alert-snapshot-stalled` |
+| `TsdbSettleBacklogOverdue` | ticket | `tsdb_settle_backlog_oldest_seconds` | `docs/cluster-operations.md#alert-settle-backlog` |
+| `TsdbScrubOverdue` | ticket | `tsdb_young_scrub_age_seconds` | `docs/cluster-operations.md#alert-scrub-overdue` |
+| `TsdbChunkScrubOverdue` | ticket | `tsdb_chunk_scrub_age_seconds` | `docs/cluster-operations.md#alert-scrub-overdue` |
+| `TsdbVolumeYoungMarginDegraded` | ticket | `tsdb_cluster_volume_young_margin`, `tsdb_cluster_volume_replicas` | `docs/cluster-operations.md#alert-margin-below-m` |
+| `TsdbVolumeSettledMarginDegraded` | ticket | `tsdb_cluster_volume_settled_margin`, `tsdb_cluster_volume_ec_m` | `docs/cluster-operations.md#alert-margin-below-m` |
+| `TsdbClockOffset` | ticket | `tsdb_cluster_peer_clock_offset_seconds` | `docs/cluster-operations.md#alert-clock-offset` |
+| `TsdbClockUnsynchronized` | ticket | `tsdb_clock_unsynchronized` | `docs/cluster-operations.md#alert-clock-unsynchronized` |
+
+Pending v0.11.0 rules documented in `dist/alerts/tsdb-cluster.rules.yml` (enforced by `tools/check-alerts.sh --release` once their metrics land): `TsdbVersionsMixed` (`docs/cluster-operations.md#alert-versions-mixed`, `p1-cli`) and `TsdbBackupOverdue` (`docs/cluster-operations.md#alert-backup-overdue`, `p3-orch`).
