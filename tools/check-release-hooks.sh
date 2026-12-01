@@ -63,6 +63,8 @@ FORBIDDEN_STRINGS=(
     preparenomargin
     preparetwo
     preparestayleader
+    "rule test-bump applied"
+    TSDB_TEST_BUMP
 )
 
 FORBIDDEN_SYMS='^_?(crashpt_slow|crashpt_state|crash_point_names)$'

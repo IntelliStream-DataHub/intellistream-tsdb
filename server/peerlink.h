@@ -69,10 +69,14 @@
                                  * then refuse every such record as unlike its descriptor, stalling the volume;
                                  * 12 compat triple (disk, meta, peer) + build string in HELLO and F_HELLO_REJECT on
                                  * mismatch (E37, E41, P1) */
-#ifdef TSDB_TEST_PEER_BUMP
+#if (defined(TSDB_TEST_PEER_BUMP) || defined(TSDB_TEST_BUMP_FORMAT_PEER)) && \
+    (!defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE))
+#error "TSDB_TEST_PEER_BUMP / TSDB_TEST_BUMP_FORMAT_PEER must not be enabled in release builds (requires TSDB_TEST_HOOKS)"
+#endif
+#if defined(TSDB_TEST_PEER_BUMP) || defined(TSDB_TEST_BUMP_FORMAT_PEER)
 enum { PL_CL_VERSION_BUMPED = PL_CL_VERSION + 1 };
 #undef PL_CL_VERSION
-#define PL_CL_VERSION PL_CL_VERSION_BUMPED
+# define PL_CL_VERSION PL_CL_VERSION_BUMPED
 #endif
 #define PL_F_HELLO_REJECT 19 /* pre-AUTH rejection frame on version/triple mismatch (peer ver >= 12) */
 /* The capability bits of a data link's HELLO and HELLO_ACK (one byte after the check types; bits a build does not know

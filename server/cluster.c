@@ -3421,6 +3421,23 @@ static void refresh_builds_mixed(uint64_t now)
     }
 }
 
+#ifdef TSDB_TEST_BUMP
+static int g_test_bump_logged;
+
+/* P2 (§10.6): behaviour-only test rule gated on cluster version >= 2. Runs on the cluster thread only. */
+static uint32_t test_bump_rules_mask(void)
+{
+    if (C.sm.initialised && meta_cluster_version(&C.sm) >= 2u) {
+        if (!g_test_bump_logged) {
+            g_test_bump_logged = 1;
+            say("rule test-bump applied");
+        }
+        return 1u << 0;
+    }
+    return 0u;
+}
+#endif
+
 static ssize_t hbs_build_encode(uint8_t *buf, size_t cap)
 {
     if (cl_mutant() == CLM_NOHBLOG)
@@ -3429,7 +3446,11 @@ static ssize_t hbs_build_encode(uint8_t *buf, size_t cap)
     size_t need = 22 + bl;
     if (cap < need)
         return -1;
-    uint32_t w[5] = {TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER, META_LEVEL, 0u};
+    uint32_t rules = 0u;
+#ifdef TSDB_TEST_BUMP
+    rules = test_bump_rules_mask();
+#endif
+    uint32_t w[5] = {TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER, META_LEVEL, rules};
     for (int i = 0; i < 5; i++) {
         buf[i * 4 + 0] = (uint8_t)(w[i]);
         buf[i * 4 + 1] = (uint8_t)(w[i] >> 8);
@@ -4350,6 +4371,9 @@ static void ret_cands_after_apply(const struct meta_state *sm, const struct ret_
 /* the state was replaced (a RESTORE, a snapshot from the watch stream): everyone watching starts from it */
 static void state_replaced(void)
 {
+#ifdef TSDB_TEST_BUMP
+    (void)test_bump_rules_mask();
+#endif
     ret_cands_rebuild(&C.sm);
     cprepare_state_replaced(&C.sm);
     ring_reset();
@@ -4434,6 +4458,9 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
     if (!own)
         return;
     cprepare_observe(m);
+#ifdef TSDB_TEST_BUMP
+    (void)test_bump_rules_mask();
+#endif
     if (C.vol_trace && type == RAFT_ENTRY_NORMAL)
         cmove_trace(m, index, C.voltracefile);
     ring_push(index, term, type, data, len);
@@ -11427,6 +11454,9 @@ int cluster_start(const struct cluster_cfg *cfg)
     atomic_store_explicit(&g_cluster_version, 0, memory_order_release);
     atomic_store_explicit(&g_builds_mixed, 0, memory_order_release);
     atomic_store_explicit(&g_builds_mixed_since_ns, 0, memory_order_release);
+#ifdef TSDB_TEST_BUMP
+    g_test_bump_logged = 0;
+#endif
     if (cfg->witness)
         atomic_store_explicit(&g_hb_opening, 0, memory_order_relaxed);
     if (cfg->secret_len < CLUSTER_SECRET_MIN || cfg->secret_len > CLUSTER_SECRET_MAX) {
@@ -11754,6 +11784,9 @@ void cluster_stop(void)
     atomic_store_explicit(&g_cluster_version, 0, memory_order_release);
     atomic_store_explicit(&g_builds_mixed, 0, memory_order_release);
     atomic_store_explicit(&g_builds_mixed_since_ns, 0, memory_order_release);
+#ifdef TSDB_TEST_BUMP
+    g_test_bump_logged = 0;
+#endif
     if (C.copy_hold)
         pthread_join(C.copy_hold_th, NULL);
     if (C.copy_probe)

@@ -48,15 +48,35 @@ override CFLAGS += $(PLAT_CFLAGS)
 # and `make dist`).
 ifeq ($(RELEASE),1)
 TSDB_TEST_HOOKS ?= 0
+override CFLAGS += -DTSDB_RELEASE
 else
 TSDB_TEST_HOOKS ?= 1
 endif
 ifeq ($(TSDB_TEST_HOOKS),1)
 override CFLAGS += -DTSDB_TEST_HOOKS
 endif
+# Test-only upgrade bump builds (P2, docs/design-cluster-data.md §10.6):
+#   TSDB_TEST_BUMP=1 (-DTSDB_TEST_BUMP): behaviour-only bump (META_LEVEL 1 -> 2, dummy rule gated on cluster version >= 2)
+#   TSDB_TEST_BUMP_FORMAT=disk|meta|peer (-DTSDB_TEST_BUMP_FORMAT_{DISK,META,PEER}): +1 on one compat triple member
+ifeq ($(TSDB_TEST_BUMP),1)
+override CFLAGS += -DTSDB_TEST_BUMP
+endif
+ifeq ($(TSDB_TEST_BUMP_FORMAT),disk)
+override CFLAGS += -DTSDB_TEST_BUMP_FORMAT_DISK
+else ifeq ($(TSDB_TEST_BUMP_FORMAT),meta)
+override CFLAGS += -DTSDB_TEST_BUMP_FORMAT_META
+else ifeq ($(TSDB_TEST_BUMP_FORMAT),peer)
+override CFLAGS += -DTSDB_TEST_BUMP_FORMAT_PEER
+else ifneq ($(TSDB_TEST_BUMP_FORMAT),)
+$(error TSDB_TEST_BUMP_FORMAT must be disk, meta, or peer (got '$(TSDB_TEST_BUMP_FORMAT)'))
+endif
 # On-disk format version (src/internal.h), exposed to server/CLI/compat_triple.h without pulling src/internal.h.
 TSDB_FORMAT := $(shell sed -n 's/^\#define FORMAT_VERSION \([0-9]*\).*/\1/p' src/internal.h)
+ifneq ($(findstring TSDB_TEST_BUMP_FORMAT_DISK,$(CFLAGS)),)
+override CFLAGS += -DTSDB_FORMAT_VERSION=$(shell expr $(TSDB_FORMAT) + 1)
+else
 override CFLAGS += -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT)
+endif
 # `make dist` links these statically (-l:libzstd.a); glibc stays dynamic.
 ZSTD_LIB  ?= -lzstd
 URING_LIB ?= -luring
@@ -2829,4 +2849,61 @@ test: check-ci-groups
 check-ci-groups:
 	tests/check_ci_groups.sh
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest
+# Upgrade test builds (P2, docs/design-cluster-data.md §10.6):
+#   upgrade-base: builds base binaries into build-upgrade-base/ from git archive $(UPGRADE_BASE) (or worktree when
+#                 UPGRADE_ARCHIVE=0), never touching build/.
+#   upgrade-builds: builds the 4 test-only bump variants (bump, disk, meta, peer) into build-upgrade/<kind>/,
+#                   never touching build/.
+#   upgrade-builds-test: smoke test verifying compat triples, refusals, and same-triple bump join.
+UPGRADE_BASE ?= HEAD
+UPGRADE_ARCHIVE ?= 1
+UPGRADE_BASE_DIR ?= build-upgrade-base
+UPGRADE_DIR ?= build-upgrade
+UPGRADE_MAKE_OPTS = CC="$(CC)" $(if $(filter 1,$(NO_URING)),NO_URING=1) $(if $(filter 1,$(NO_EC)),NO_EC=1) $(if $(filter 1,$(NO_RDMA)),NO_RDMA=1) $(if $(filter 1,$(PORTABLE)),PORTABLE=1)
+UPGRADE_STAMP_OPTS = CC=$(CC) NO_URING=$(NO_URING) NO_EC=$(NO_EC) NO_RDMA=$(NO_RDMA) PORTABLE=$(PORTABLE)
+
+upgrade-base:
+ifeq ($(UPGRADE_ARCHIVE),0)
+	@set -eu; \
+	stamp="worktree $(UPGRADE_STAMP_OPTS)"; \
+	out="$$(mkdir -p "$(UPGRADE_BASE_DIR)" && cd "$(UPGRADE_BASE_DIR)" && pwd)"; \
+	if [ ! -f "$$out/.rev" ] || [ "$$(cat "$$out/.rev")" != "$$stamp" ]; then \
+		rm -rf "$$out"; \
+		mkdir -p "$$out"; \
+		printf '%s\n' "$$stamp" > "$$out/.rev"; \
+	fi; \
+	$(MAKE) B="$$out" TSDB_TEST_BUMP= TSDB_TEST_BUMP_FORMAT= TSDB_VERSION="$(TSDB_VERSION)-base" \
+		$(UPGRADE_MAKE_OPTS) "$$out/tsdbd" "$$out/tsdb"
+else
+	@set -eu; \
+	rev=$$(git rev-parse --verify "$(UPGRADE_BASE)^{commit}"); \
+	ver=$$(git describe --always "$(UPGRADE_BASE)" 2>/dev/null || echo base); \
+	stamp="archive $$rev $(UPGRADE_STAMP_OPTS)"; \
+	out="$$(mkdir -p "$(UPGRADE_BASE_DIR)" && cd "$(UPGRADE_BASE_DIR)" && pwd)"; \
+	if [ ! -f "$$out/.rev" ] || [ "$$(cat "$$out/.rev")" != "$$stamp" ] || [ ! -f "$$out/src/Makefile" ]; then \
+		rm -rf "$$out"; \
+		mkdir -p "$$out/src"; \
+		git archive "$$rev" | tar -x -C "$$out/src"; \
+		printf '%s\n' "$$stamp" > "$$out/.rev"; \
+	fi; \
+	$(MAKE) -C "$$out/src" B="$$out" TSDB_TEST_BUMP= TSDB_TEST_BUMP_FORMAT= TSDB_VERSION="$$ver" \
+		$(UPGRADE_MAKE_OPTS) "$$out/tsdbd" "$$out/tsdb"
+endif
+
+upgrade-build-bump:
+	$(MAKE) B="$(UPGRADE_DIR)/bump" TSDB_TEST_BUMP=1 TSDB_TEST_BUMP_FORMAT= TSDB_VERSION="$(TSDB_VERSION)-bump" \
+		$(UPGRADE_MAKE_OPTS) "$(UPGRADE_DIR)/bump/tsdbd" "$(UPGRADE_DIR)/bump/tsdb"
+upgrade-build-disk:
+	$(MAKE) B="$(UPGRADE_DIR)/disk" TSDB_TEST_BUMP= TSDB_TEST_BUMP_FORMAT=disk TSDB_VERSION="$(TSDB_VERSION)-disk" \
+		$(UPGRADE_MAKE_OPTS) "$(UPGRADE_DIR)/disk/tsdbd" "$(UPGRADE_DIR)/disk/tsdb"
+upgrade-build-meta:
+	$(MAKE) B="$(UPGRADE_DIR)/meta" TSDB_TEST_BUMP= TSDB_TEST_BUMP_FORMAT=meta TSDB_VERSION="$(TSDB_VERSION)-meta" \
+		$(UPGRADE_MAKE_OPTS) "$(UPGRADE_DIR)/meta/tsdbd" "$(UPGRADE_DIR)/meta/tsdb"
+upgrade-build-peer:
+	$(MAKE) B="$(UPGRADE_DIR)/peer" TSDB_TEST_BUMP= TSDB_TEST_BUMP_FORMAT=peer TSDB_VERSION="$(TSDB_VERSION)-peer" \
+		$(UPGRADE_MAKE_OPTS) "$(UPGRADE_DIR)/peer/tsdbd" "$(UPGRADE_DIR)/peer/tsdb"
+upgrade-builds: upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer
+upgrade-builds-test: upgrade-base upgrade-builds
+	tests/upgrade/builds.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
+
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test
