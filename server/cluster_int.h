@@ -163,5 +163,9 @@ void credund_duty(uint64_t now);
 /* server/cupgrade.c (P1, E37, E38, §14.1): CLUSTER_OP_UPGRADE_STATUS (28) and CLUSTER_OP_UPGRADE_FINISH (29) */
 void cupgrade_status_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
 void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
+#ifdef TSDB_TEST_HOOKS
+/* P3 (E42, §14.3): planted bug donebeforeall (TSDB_CLUSTER_MUTANT=donebeforeall). */
+int cl_mutant_donebeforeall(void);
+#endif
 
 #endif

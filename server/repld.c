@@ -113,6 +113,7 @@
 #include "repld.h"
 #include "chunkpeer.h"
 #include "creport.h"
+#include "cvol.h"
 #include "disks.h"
 #include "tsdb_protocol.h"
 #include "crashpt.h"
@@ -2779,6 +2780,49 @@ static void handle(struct rvol *rv, struct item *it)
             /* No sender check needed: conv_req_still_valid verifies (volume, epoch, phase, target_sv) against the
              * local replicated metadata copy before any work executes. */
             chunkpeer_conv_cmd(&c);
+        else if (c.kind == CL_VOLCMD_BACKUP) {
+            /* P3 (E42, §14.3): non-blocking handoff to cvol's background backup worker (`rv->mu` is already held by
+             * vol_main across handle()). */
+            int mode = rv->mode, failed = rv->failed;
+            uint64_t epoch = rv->epoch;
+            if (mode == M_PROMOTING)
+                return; /* Raft leader will retry once promotion completes */
+            if (c.epoch != 0 && c.epoch != epoch) {
+                (void)cvol_backup_check_replay(rv->number, c.arg);
+                return; /* stale or future epoch whose IN_META has not arrived yet */
+            }
+            if (mode != M_WRITER || failed) {
+                if (!cvol_backup_check_replay(rv->number, c.arg) && failed) {
+                    struct cluster_vmsg vm;
+                    memset(&vm, 0, sizeof vm);
+                    vm.kind = CL_VMSG_BACKUP_RESULT;
+                    vm.volume = rv->number;
+                    vm.epoch = c.arg;
+                    vm.start = (uint64_t)(int64_t)TSDB_ERR_IO;
+                    vm.to = 0;
+                    cluster_vol_msg(&vm);
+                }
+                return;
+            }
+            char vdir[sizeof rv->dir];
+            uint8_t cluster_uuid[16];
+            bool cluster_ec = rv->rec.redundancy == META_RED_EC;
+            struct snap_epoch *hist = NULL;
+            size_t nhist = 0;
+            snprintf(vdir, sizeof vdir, "%s", rv->dir);
+            memcpy(cluster_uuid, rv->rec.cluster, 16);
+            if (rv->nhist > 0) {
+                hist = calloc(rv->nhist, sizeof *hist);
+                if (hist) {
+                    for (uint32_t hi = 0; hi < rv->nhist; hi++) {
+                        hist[hi].epoch = rv->hist[hi].epoch;
+                        hist[hi].first = rv->hist[hi].start;
+                    }
+                    nhist = rv->nhist;
+                }
+            }
+            cvol_backup_start(rv->number, c.arg, c.dir, vdir, cluster_uuid, cluster_ec, epoch, hist, nhist);
+        }
         return;
     }
     int from = node_index(rv, it->node);

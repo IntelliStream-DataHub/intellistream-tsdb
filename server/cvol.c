@@ -72,6 +72,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +80,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "bkcopy.h"
+#include "chunksrv.h"
 #include "cvol.h"
 #include "cvolfs.h"
 #include "disks.h"
@@ -87,9 +90,12 @@
 #include "chunkpeer.h"
 #include "cvolset.h"
 #include "../client/tsdb_crypto.h"
+#include "../src/bkcut.h"
+#include "../src/bkstore.h"
 #include "../src/compat.h"
 #include "../src/cvol.h"
 #include "../src/chunk.h"
+#include "../src/ecpart.h"
 #include "../src/ecsalvage.h"
 #include "../src/internal.h"
 #include "../src/snapshot.h"
@@ -165,6 +171,8 @@ static struct {
     int stale_first; /* TSDB_CLUSTER_TEST stale_first_watch=1, until the first push */
     unsigned unreach_ms; /* UNREACH_MS, or TSDB_CVOL_TEST unreach_ms=N (tests only: a report later than the leader's
                           * shrink request, which cluster.c's cut_move holds for, test_cluster cuthold) */
+    int backup_hold_file; /* TSDB_CVOL_TEST backup_hold_file=1 (tests only: pause mid-copy while <dir>/backup_hold) */
+    struct bkcopy *bkcopy; /* P3: background volume backup copy worker (backup_max=1, backup_mb_s=100) */
 } M = {.op = PTHREAD_MUTEX_INITIALIZER, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
        .salvage_cv = PTHREAD_COND_INITIALIZER};
 
@@ -406,12 +414,18 @@ static void open_engine(const struct cluster_vol_rec *r, struct mvol *m)
     char root[PATH_MAX], vdir[4200];
     pthread_mutex_lock(&M.mu);
     snprintf(root, sizeof root, "%s", m->disk_root[0] ? m->disk_root : M.dir);
+    int first_open = !m->opened_once;
 #ifdef TSDB_TEST_HOOKS
     int do_slow = M.slow_open_ms > 0 && !m->opened_once;
     unsigned slow_ms = M.slow_open_ms;
 #endif
     pthread_mutex_unlock(&M.mu);
     snprintf(vdir, sizeof vdir, "%s/v%" PRIu32, root, r->number);
+    if (first_open) {
+        char bkname[48];
+        snprintf(bkname, sizeof bkname, "v%" PRIu32 ".bkwork", r->number);
+        (void)bk_cleanup_stale(root, bkname);
+    }
 #ifdef TSDB_TEST_HOOKS
     if (do_slow) {
         say("volume %" PRIu32 " (%s): delaying first open by %u ms (TSDB_CLUSTER_TEST slow_open_ms)", r->number,
@@ -941,8 +955,15 @@ int cvol_start(tsdb *t, const char *dir)
             say("TSDB_CLUSTER_TEST: delaying each volume's first open by %u ms (tests only)", M.slow_open_ms);
     }
     const char *cv = getenv("TSDB_CVOL_TEST");
-    if (cv && sscanf(cv, "unreach_ms=%u", &M.unreach_ms) == 1)
-        say("TSDB_CVOL_TEST: a peer is reported unreachable after %u ms (tests only)", M.unreach_ms);
+    if (cv) {
+        const char *ur = strstr(cv, "unreach_ms=");
+        if (ur && sscanf(ur, "unreach_ms=%u", &M.unreach_ms) == 1)
+            say("TSDB_CVOL_TEST: a peer is reported unreachable after %u ms (tests only)", M.unreach_ms);
+        if (strstr(cv, "backup_hold_file=1")) {
+            M.backup_hold_file = 1;
+            say("TSDB_CVOL_TEST: holding volume backup mid-copy while <dir>/backup_hold exists (tests only)");
+        }
+    }
     if (M.writes)
         say("TSDB_CLUSTER_WRITES=1: a volume's leader takes writes before replication is wired (tests only)");
     if (M.replica_reads)
@@ -950,9 +971,16 @@ int cvol_start(tsdb *t, const char *dir)
     if (M.mutant || cvolfs_test_mutant)
         say("MUTANT %s (tests only)", mu);
 #endif
+    struct bkcopy_cfg bcfg = {.backup_mb_s = BKCOPY_DEFAULT_MB_S, .backup_max = BKCOPY_DEFAULT_MAX};
+    if (bkcopy_create(&bcfg, &M.bkcopy) != 0) {
+        say("cannot start the backup copy worker");
+        return -1;
+    }
     /* R9 (D5): opening=1 from cluster thread start until every startup volume finishes its first open */
     cluster_set_opening(1);
     if (pthread_create(&M.th, NULL, mgr_main, NULL) != 0) {
+        bkcopy_destroy(M.bkcopy);
+        M.bkcopy = NULL;
         cluster_set_opening(0);
         say("cannot start the volume manager thread");
         return -1;
@@ -1361,10 +1389,817 @@ static void cvol_salvage_run(void *arg, uint32_t vol, uint32_t flags, cluster_sa
     pthread_attr_destroy(&attr);
 }
 
+/* ---- P3 (E42, §14.3): volume-leader physical backup execution (bk_cut + BACKUP_PIN + bkcopy) ---- */
+
+struct cp_bk_handle {
+    struct chunkpeer *cp;
+    uint32_t volume;
+    uint64_t epoch;
+    uint8_t vuuid[16];
+    uint8_t oid[16];
+    chunk_geom g;
+    unsigned npos;
+    uint32_t node[CHUNK_POS_MAX];
+    uint64_t *sums[CHUNK_POS_MAX];
+    int sums_st[CHUNK_POS_MAX];
+};
+
+static inline uint16_t cb_r16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static inline uint32_t cb_r32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint64_t cb_r64(const uint8_t *p) { return (uint64_t)cb_r32(p) | ((uint64_t)cb_r32(p + 4) << 32); }
+
+static int cp_bk_read(void *ctx, unsigned pos, uint64_t off, void *buf, size_t len)
+{
+    struct cp_bk_handle *h = ctx;
+    if (!h || pos >= h->npos)
+        return CHUNK_ST_IOERR;
+    if (h->sums_st[pos] != CHUNK_ST_OK)
+        return h->sums_st[pos];
+    if (len == 0)
+        return 0;
+    int tmo = h->cp->timeout_ms > 0 ? h->cp->timeout_ms : 30000;
+    uint8_t *dst = buf;
+    size_t done = 0;
+    while (done < len) {
+        uint32_t take = (len - done) > CS_READ_MAX ? CS_READ_MAX : (uint32_t)(len - done);
+        struct cs_req req;
+        memset(&req, 0, sizeof req);
+        req.op = CS_OP_READ;
+        req.volume = h->volume;
+        req.epoch = h->epoch;
+        memcpy(req.vuuid, h->vuuid, 16);
+        memcpy(req.oid, h->oid, 16);
+        req.pos = (uint16_t)pos;
+        req.off = off + done;
+        req.len = take;
+        int32_t rrc = 0;
+        uint8_t *body = NULL;
+        size_t blen = 0;
+        int crc = h->cp->net.call(h->cp->net.arg, h->node[pos], &req, tmo, &rrc, &body, &blen);
+        if (crc != 0) {
+            free(body);
+            return CHUNK_ST_DOWN;
+        }
+        if (rrc != 0) {
+            free(body);
+            int st = chunksrv_st(rrc);
+            return st > 0 ? st : CHUNK_ST_DOWN;
+        }
+        if (blen != take) {
+            free(body);
+            return CHUNK_ST_DAMAGED;
+        }
+        memcpy(dst + done, body, take);
+        free(body);
+        done += take;
+    }
+    return 0;
+}
+
+static const uint64_t *cp_bk_sums(void *ctx, unsigned pos, int *status)
+{
+    struct cp_bk_handle *h = ctx;
+    if (!h || pos >= h->npos) {
+        if (status)
+            *status = CHUNK_ST_IOERR;
+        return NULL;
+    }
+    if (h->sums_st[pos] != CHUNK_ST_OK || !h->sums[pos]) {
+        if (status)
+            *status = h->sums_st[pos] ? h->sums_st[pos] : CHUNK_ST_DOWN;
+        return NULL;
+    }
+    if (status)
+        *status = CHUNK_ST_OK;
+    return h->sums[pos];
+}
+
+static void cp_bk_close_source(void *ctx, void *handle)
+{
+    (void)ctx;
+    struct cp_bk_handle *h = handle;
+    if (!h)
+        return;
+    for (unsigned p = 0; p < CHUNK_POS_MAX; p++)
+        free(h->sums[p]);
+    free(h);
+}
+
+static int cp_bk_open_source(void *ctx, uint32_t volume, const uint8_t vuuid[16], const struct ec_record *rec,
+                             const chunk_geom *g, chunk_source *src_out, void **handle_out)
+{
+    struct chunkpeer *cp = ctx;
+    if (!cp || !cp->view || !cp->net.call || !rec || !g || !src_out || !handle_out)
+        return TSDB_ERR_INVALID;
+    struct chunkpeer_view view;
+    memset(&view, 0, sizeof view);
+    int rc = cp->view(cp->view_arg, volume, &view);
+    if (rc != 0)
+        return rc;
+    unsigned npos = (unsigned)g->k + (unsigned)g->m;
+    if (npos == 0 || npos > CHUNK_POS_MAX || npos > view.nstripe)
+        return TSDB_ERR_CORRUPT;
+
+    struct cp_bk_handle *h = calloc(1, sizeof *h);
+    if (!h)
+        return TSDB_ERR_NOMEM;
+    h->cp = cp;
+    h->volume = volume;
+    h->epoch = view.epoch;
+    memcpy(h->vuuid, vuuid, 16);
+    memcpy(h->oid, rec->oid, 16);
+    h->g = *g;
+    h->npos = npos;
+
+    int tmo = cp->timeout_ms > 0 ? cp->timeout_ms : 30000;
+    unsigned ok_pos = 0;
+
+    for (unsigned p = 0; p < npos; p++) {
+        if (rec->positions != 0 && (p >= 32u || !(rec->positions & (1u << p)))) {
+            h->sums_st[p] = CHUNK_ST_UNWRITTEN;
+            continue;
+        }
+        uint64_t ncells = chunk_pos_cells(g, p);
+        if (ncells == 0) {
+            h->sums_st[p] = CHUNK_ST_ABSENT;
+            continue;
+        }
+        uint64_t barrier = view.stripe_set_ver[p] ? view.stripe_set_ver[p] : view.stripe_version;
+        bool pre_barrier = view.stripe_filling[p] && (barrier == 0 || rec->stripe_version < barrier);
+        uint32_t node = view.stripe[p];
+        if (pre_barrier) {
+            if (view.stripe_prev[p] != 0 && view.stripe_prev_up[p]) {
+                node = view.stripe_prev[p];
+            } else if (!chunkpeer_is_filled(node, volume, p, barrier, rec->oid)) {
+                h->sums_st[p] = CHUNK_ST_DOWN;
+                continue;
+            }
+        }
+        h->node[p] = node;
+        if (!node) {
+            h->sums_st[p] = CHUNK_ST_DOWN;
+            continue;
+        }
+        uint64_t *tab = malloc((size_t)ncells * sizeof *tab);
+        if (!tab) {
+            cp_bk_close_source(ctx, h);
+            return TSDB_ERR_NOMEM;
+        }
+        uint64_t got = 0;
+        int st = CHUNK_ST_OK;
+        while (got < ncells) {
+            uint32_t want = (ncells - got) > CS_SUMS_MAX ? CS_SUMS_MAX : (uint32_t)(ncells - got);
+            struct cs_req req;
+            memset(&req, 0, sizeof req);
+            req.op = CS_OP_SUMS;
+            req.volume = volume;
+            req.epoch = h->epoch;
+            memcpy(req.vuuid, vuuid, 16);
+            memcpy(req.oid, rec->oid, 16);
+            req.pos = (uint16_t)p;
+            req.off = got;
+            req.len = want;
+            int32_t rrc = 0;
+            uint8_t *body = NULL;
+            size_t blen = 0;
+            int crc = cp->net.call(cp->net.arg, node, &req, tmo, &rrc, &body, &blen);
+            if (crc != 0) {
+                free(body);
+                st = CHUNK_ST_DOWN;
+                break;
+            }
+            if (rrc != 0) {
+                free(body);
+                int cst = chunksrv_st(rrc);
+                st = cst > 0 ? cst : CHUNK_ST_DOWN;
+                break;
+            }
+            if (blen < 36) {
+                free(body);
+                st = CHUNK_ST_DAMAGED;
+                break;
+            }
+            uint16_t rk = cb_r16(body + 8);
+            uint16_t rm = cb_r16(body + 10);
+            uint32_t rcell = cb_r32(body + 12);
+            uint64_t rlen = cb_r64(body + 16);
+            uint64_t rnc = cb_r64(body + 24);
+            uint32_t rn = cb_r32(body + 32);
+            if (rk != g->k || rm != g->m || rcell != g->cell || rlen != g->len || rnc != ncells || rn == 0 ||
+                rn > want || blen != 36 + (size_t)rn * 8) {
+                free(body);
+                st = CHUNK_ST_DAMAGED;
+                break;
+            }
+            for (uint32_t i = 0; i < rn; i++)
+                tab[got + i] = cb_r64(body + 36 + (size_t)i * 8);
+            free(body);
+            got += rn;
+        }
+        if (st == CHUNK_ST_OK) {
+            h->sums[p] = tab;
+            h->sums_st[p] = CHUNK_ST_OK;
+            ok_pos++;
+        } else {
+            free(tab);
+            h->sums_st[p] = st;
+        }
+    }
+
+    uint64_t total_cells = chunk_ncells(g);
+    unsigned need_k = total_cells < (uint64_t)g->k ? (unsigned)total_cells : (unsigned)g->k;
+    if (ok_pos < need_k) {
+        cp_bk_close_source(ctx, h);
+        return TSDB_ERR_UNAVAILABLE;
+    }
+
+    memset(src_out, 0, sizeof *src_out);
+    src_out->ctx = h;
+    bks_hex_encode(rec->oid, 16, src_out->name);
+    src_out->read = cp_bk_read;
+    src_out->sums = cp_bk_sums;
+    src_out->positions = rec->positions;
+    *handle_out = h;
+    return 0;
+}
+
+#define CVOL_BK_RECENT 16
+#define CVOL_BK_PREPIN_MAX 64
+
+/* Pure leaf lock protecting local pre-pins held from before bk_cut() until META_OP_BACKUP_PIN commits, closing the
+ * window where EC GC could delete chunks referenced by an .ec file captured in the cut. */
+static struct {
+    pthread_mutex_t mu;
+    uint32_t vols[CVOL_BK_PREPIN_MAX];
+    uint32_t refs[CVOL_BK_PREPIN_MAX];
+    uint32_t n;
+} BK_PREPIN = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+static void cvol_prepin_acquire(uint32_t vol)
+{
+    pthread_mutex_lock(&BK_PREPIN.mu);
+    for (uint32_t i = 0; i < BK_PREPIN.n; i++) {
+        if (BK_PREPIN.vols[i] == vol) {
+            BK_PREPIN.refs[i]++;
+            pthread_mutex_unlock(&BK_PREPIN.mu);
+            return;
+        }
+    }
+    if (BK_PREPIN.n < CVOL_BK_PREPIN_MAX) {
+        BK_PREPIN.vols[BK_PREPIN.n] = vol;
+        BK_PREPIN.refs[BK_PREPIN.n] = 1;
+        BK_PREPIN.n++;
+    }
+    pthread_mutex_unlock(&BK_PREPIN.mu);
+}
+
+static void cvol_prepin_release(uint32_t vol)
+{
+    pthread_mutex_lock(&BK_PREPIN.mu);
+    for (uint32_t i = 0; i < BK_PREPIN.n; i++) {
+        if (BK_PREPIN.vols[i] == vol) {
+            if (--BK_PREPIN.refs[i] == 0) {
+                BK_PREPIN.n--;
+                BK_PREPIN.vols[i] = BK_PREPIN.vols[BK_PREPIN.n];
+                BK_PREPIN.refs[i] = BK_PREPIN.refs[BK_PREPIN.n];
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&BK_PREPIN.mu);
+}
+
+bool cvol_backup_local_pinned(uint32_t vol)
+{
+    bool found = false;
+    pthread_mutex_lock(&BK_PREPIN.mu);
+    for (uint32_t i = 0; i < BK_PREPIN.n; i++) {
+        if (BK_PREPIN.vols[i] == vol && BK_PREPIN.refs[i] > 0) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&BK_PREPIN.mu);
+    return found;
+}
+
+static bool cvol_bk_pin_valid(uint32_t vol, uint64_t backup_id, uint64_t pin_pos)
+{
+    const struct cluster_copy *cp = cluster_copy_get();
+    if (!cp)
+        return true;
+    bool ok = false;
+    if (cp->backup_id == backup_id) {
+        const struct cluster_copy_vol *cv = cluster_copy_vol(cp, vol);
+        if (cv && cv->backup_pin_id == backup_id && cv->backup_pin_pos == pin_pos)
+            ok = true;
+    }
+    cluster_copy_put(cp);
+    return ok;
+}
+
+struct cvol_bk_active {
+    uint32_t vol;
+    uint64_t backup_id;
+    uint64_t cut_p;
+    int cut_p_ready;
+    uint64_t bkcopy_job_id;
+    struct cvol_bk_active *next;
+};
+
+struct cvol_bk_done_rec {
+    uint32_t vol;
+    uint64_t backup_id;
+    int32_t status;
+    uint64_t bytes_copied;
+    uint64_t bytes_skipped;
+};
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int stopping;
+    int active_threads;
+    struct cvol_bk_active *active;
+    struct cvol_bk_done_rec recent[CVOL_BK_RECENT];
+    unsigned recent_next;
+} BK = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+struct cvol_bk_work {
+    uint32_t vol;
+    uint64_t backup_id;
+    char target_dir[META_BACKUP_DIR_MAX];
+    char vol_dir[PATH_MAX];
+    uint8_t cluster_uuid[16];
+    bool cluster_ec;
+    uint64_t epoch;
+    struct snap_epoch *hist;
+    size_t nhist;
+    struct cvol_bk_active *slot;
+};
+
+struct cvol_bk_cb_ctx {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    struct bkcopy_result res;
+    int got;
+};
+
+static void cvol_bk_done_cb(void *ctx, const struct bkcopy_result *res)
+{
+    struct cvol_bk_cb_ctx *c = ctx;
+    if (!c)
+        return;
+    pthread_mutex_lock(&c->mu);
+    if (res)
+        c->res = *res;
+    c->got = 1;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void cvol_bk_send_pin(uint32_t vol, uint64_t backup_id, uint64_t p)
+{
+    struct cluster_vmsg vm;
+    memset(&vm, 0, sizeof vm);
+    vm.kind = CL_VMSG_BACKUP_PIN;
+    vm.volume = vol;
+    vm.epoch = backup_id;
+    vm.durable = p;
+    vm.to = 0; /* current Raft leader */
+    cluster_vol_msg(&vm);
+}
+
+static void cvol_bk_send_result(uint32_t vol, uint64_t backup_id, int32_t rc, uint64_t copied, uint64_t skipped)
+{
+    struct cluster_vmsg vm;
+    memset(&vm, 0, sizeof vm);
+    vm.kind = CL_VMSG_BACKUP_RESULT;
+    vm.volume = vol;
+    vm.epoch = backup_id;
+    vm.start = (uint64_t)(int64_t)rc;
+    vm.rid = copied;
+    vm.last_epoch = skipped;
+    vm.to = 0; /* current Raft leader */
+    cluster_vol_msg(&vm);
+}
+
+static void *cvol_backup_worker(void *arg)
+{
+    struct cvol_bk_work *w = arg;
+    int32_t final_rc = TSDB_ERR_UNAVAILABLE;
+    uint64_t bytes_copied = 0, bytes_skipped = 0;
+    char cut_base[PATH_MAX];
+    int cut_taken = 0;
+    int local_prepin = 0;
+    bks_store *st = NULL;
+    int lfd = -1;
+
+    /* Build cut base <parent_of_vol_dir>/v<vol>.bkwork so leader failover reopen of v<vol> never deletes our cut. */
+    const char *slash = strrchr(w->vol_dir, '/');
+    if (!slash || slash == w->vol_dir) {
+        final_rc = TSDB_ERR_INVALID;
+        goto finish;
+    }
+    size_t plen = (size_t)(slash - w->vol_dir);
+    if (plen + 32 >= sizeof cut_base) {
+        final_rc = TSDB_ERR_INVALID;
+        goto finish;
+    }
+    snprintf(cut_base, sizeof cut_base, "%.*s/v%" PRIu32 ".bkwork", (int)plen, w->vol_dir, w->vol);
+
+    /* Assert local pre-pin BEFORE bk_cut() so EC GC cannot delete chunks captured in the cut before META_OP_BACKUP_PIN
+     * commits in Raft. Held until the Raft pin is observed committed (or worker exits). */
+    cvol_prepin_acquire(w->vol);
+    local_prepin = 1;
+
+    /* Step 1: Take hard-linked cut of live volume engine, then release engine ref immediately. */
+    struct eng *db = tsdb_cvol_ref(M.t, w->vol);
+    if (!db) {
+        final_rc = TSDB_ERR_UNAVAILABLE;
+        goto finish;
+    }
+    struct bk_cut_info ci;
+    memset(&ci, 0, sizeof ci);
+    ci.hist = w->hist;
+    ci.nhist = w->nhist;
+    ci.epoch = w->epoch;
+    int rc = bk_cut(db, cut_base, w->backup_id, &ci);
+    tsdb_cvol_unref(&db);
+    if (rc != 0) {
+        say("volume %" PRIu32 ": backup %" PRIu64 " bk_cut failed: %s", w->vol, w->backup_id, tsdb_strerror(rc));
+        final_rc = rc;
+        goto finish;
+    }
+    say("volume %" PRIu32 ": backup %" PRIu64 " cut taken at P=%" PRIu64 " (%s)", w->vol, w->backup_id, ci.p, ci.path);
+    cut_taken = 1;
+
+    pthread_mutex_lock(&BK.mu);
+    w->slot->cut_p = ci.p;
+    w->slot->cut_p_ready = 1;
+    pthread_mutex_unlock(&BK.mu);
+
+    /* Step 2: Request and await committed META_OP_BACKUP_PIN(vol, backup_id, P). */
+    cvol_bk_send_pin(w->vol, w->backup_id, ci.p);
+    int pinned = 0;
+    for (int iter = 0; iter < 400; iter++) { /* up to 20 s */
+        pthread_mutex_lock(&BK.mu);
+        int stp = BK.stopping;
+        pthread_mutex_unlock(&BK.mu);
+        if (stp) {
+            final_rc = TSDB_ERR_UNAVAILABLE;
+            goto finish;
+        }
+        const struct cluster_copy *cp = cluster_copy_get();
+        if (cp) {
+            if (cp->backup_id == w->backup_id) {
+                const struct cluster_copy_vol *cv = cluster_copy_vol(cp, w->vol);
+                if (cv && cv->backup_pin_id == w->backup_id && cv->backup_pin_pos == ci.p)
+                    pinned = 1;
+            } else if (cp->backup_id != 0 || cp->last_backup_id == w->backup_id) {
+                cluster_copy_put(cp);
+                final_rc = TSDB_ERR_UNAVAILABLE;
+                goto finish;
+            }
+            cluster_copy_put(cp);
+        }
+        if (pinned)
+            break;
+        if (iter > 0 && (iter % 20) == 0)
+            cvol_bk_send_pin(w->vol, w->backup_id, ci.p);
+        struct timespec ts = {0, 50 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    if (!pinned) {
+        say("volume %" PRIu32 ": backup %" PRIu64 " pin did not commit in time", w->vol, w->backup_id);
+        final_rc = TSDB_ERR_UNAVAILABLE;
+        goto finish;
+    }
+    /* Raft pin is now committed; hand off EC GC protection from local pre-pin to committed cluster metadata. */
+    cvol_prepin_release(w->vol);
+    local_prepin = 0;
+
+#ifdef TSDB_TEST_HOOKS
+    /* Test hook (TSDB_CVOL_TEST=backup_hold_file=1): pause mid-copy after cut+pin while <M.dir>/backup_hold exists. */
+    if (M.backup_hold_file) {
+        char hpath[4200], mpath[4200];
+        snprintf(hpath, sizeof hpath, "%s/backup_hold", M.dir);
+        snprintf(mpath, sizeof mpath, "%s/backup_in_copy", M.dir);
+        int touched = 0;
+        while (access(hpath, F_OK) == 0) {
+            if (!touched) {
+                int mfd = open(mpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (mfd >= 0)
+                    close(mfd);
+                touched = 1;
+            }
+            pthread_mutex_lock(&BK.mu);
+            int stp = BK.stopping;
+            pthread_mutex_unlock(&BK.mu);
+            if (stp || !cvol_bk_pin_valid(w->vol, w->backup_id, ci.p)) {
+                final_rc = TSDB_ERR_UNAVAILABLE;
+                goto finish;
+            }
+            struct timespec ts = {0, 20 * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+    }
+#endif
+
+    if (!cvol_bk_pin_valid(w->vol, w->backup_id, ci.p)) {
+        say("volume %" PRIu32 ": backup %" PRIu64 " pin revoked before copy; aborting worker", w->vol, w->backup_id);
+        final_rc = TSDB_ERR_UNAVAILABLE;
+        goto finish;
+    }
+
+    /* Step 3: Open target store, hold shared lock, submit copy to bkcopy worker (auto-releases cut). */
+    rc = bks_open(w->target_dir, w->cluster_uuid, &st);
+    if (rc != 0) {
+        say("volume %" PRIu32 ": backup %" PRIu64 " bks_open(%s) failed: rc=%d", w->vol, w->backup_id, w->target_dir,
+            rc);
+        final_rc = rc;
+        goto finish;
+    }
+    lfd = bks_lock_shared(st);
+    if (lfd < 0) {
+        say("volume %" PRIu32 ": backup %" PRIu64 " bks_lock_shared failed: rc=%d", w->vol, w->backup_id, lfd);
+        final_rc = lfd;
+        goto finish;
+    }
+
+    struct cvol_bk_cb_ctx cb;
+    memset(&cb, 0, sizeof cb);
+    pthread_mutex_init(&cb.mu, NULL);
+    tsdb_cond_init_mono(&cb.cv);
+    struct bkcopy_job bjob;
+    memset(&bjob, 0, sizeof bjob);
+    bjob.store = st;
+    bjob.backup_id = w->backup_id;
+    snprintf(bjob.vol_dir, sizeof bjob.vol_dir, "%s", cut_base);
+    snprintf(bjob.cut_dir, sizeof bjob.cut_dir, "%s", ci.path);
+    bjob.cluster_ec = w->cluster_ec;
+    if (w->cluster_ec && chunkpeer_cluster()) {
+        bjob.has_chunk_ops = true;
+        bjob.chunk_ops.open_source = cp_bk_open_source;
+        bjob.chunk_ops.close_source = cp_bk_close_source;
+        bjob.chunk_ops.ctx = chunkpeer_cluster();
+    }
+    bjob.done = cvol_bk_done_cb;
+    bjob.done_ctx = &cb;
+
+    uint64_t jid = 0;
+    pthread_mutex_lock(&BK.mu);
+    int stp = BK.stopping;
+    struct bkcopy *bc = M.bkcopy;
+    if (!stp && bc)
+        rc = bkcopy_submit(bc, &bjob, &jid);
+    else
+        rc = TSDB_ERR_UNAVAILABLE;
+    if (rc == 0)
+        w->slot->bkcopy_job_id = jid;
+    pthread_mutex_unlock(&BK.mu);
+    if (rc != 0) {
+        pthread_cond_destroy(&cb.cv);
+        pthread_mutex_destroy(&cb.mu);
+        final_rc = rc;
+        goto finish;
+    }
+    /* bkcopy now owns bk_release(cut_base, w->backup_id) on both success and failure/cancel. */
+    cut_taken = 0;
+
+    /* Monitor pin/backup validity while copying so a revoked worker cancels before writing v<N>.man. */
+    int cancelled = 0;
+    pthread_mutex_lock(&cb.mu);
+    while (!cb.got) {
+        tsdb_cond_timedwait_ms(&cb.cv, &cb.mu, 100);
+        if (cb.got)
+            break;
+        pthread_mutex_unlock(&cb.mu);
+        pthread_mutex_lock(&BK.mu);
+        int stopping_now = BK.stopping;
+        pthread_mutex_unlock(&BK.mu);
+        if (!cancelled && (stopping_now || !cvol_bk_pin_valid(w->vol, w->backup_id, ci.p))) {
+            cancelled = 1;
+            say("volume %" PRIu32 ": backup %" PRIu64 " pin revoked or stopping; cancelling copy", w->vol, w->backup_id);
+            (void)bkcopy_cancel(bc, jid);
+        }
+        pthread_mutex_lock(&cb.mu);
+    }
+    int got = cb.got;
+    struct bkcopy_result bres = cb.res;
+    pthread_mutex_unlock(&cb.mu);
+    pthread_cond_destroy(&cb.cv);
+    pthread_mutex_destroy(&cb.mu);
+
+    if (got) {
+        final_rc = bres.status;
+        bytes_copied = bres.stats.bytes_copied;
+        bytes_skipped = bres.stats.bytes_skipped;
+        if (final_rc != 0)
+            say("volume %" PRIu32 ": backup %" PRIu64 " bkcopy failed: %s (rc=%d)", w->vol, w->backup_id,
+                bres.err[0] ? bres.err : tsdb_strerror(final_rc), final_rc);
+    } else {
+        final_rc = TSDB_ERR_UNAVAILABLE;
+    }
+
+finish:
+    if (local_prepin)
+        cvol_prepin_release(w->vol);
+    if (cut_taken)
+        (void)bk_release(cut_base, w->backup_id);
+    if (lfd >= 0)
+        bks_unlock(lfd);
+    if (st)
+        bks_close(st);
+
+    pthread_mutex_lock(&BK.mu);
+    int send_res = !BK.stopping;
+    struct cvol_bk_active **pp = &BK.active;
+    while (*pp) {
+        if (*pp == w->slot) {
+            *pp = w->slot->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    /* Cache only successful completions so a retry on this node re-runs instead of replaying a cached error. */
+    if (send_res && final_rc == 0) {
+        BK.recent[BK.recent_next % CVOL_BK_RECENT] = (struct cvol_bk_done_rec){
+            .vol = w->vol,
+            .backup_id = w->backup_id,
+            .status = 0,
+            .bytes_copied = bytes_copied,
+            .bytes_skipped = bytes_skipped,
+        };
+        BK.recent_next++;
+    }
+    BK.active_threads--;
+    if (BK.active_threads == 0)
+        pthread_cond_broadcast(&BK.cv);
+    pthread_mutex_unlock(&BK.mu);
+
+    if (send_res)
+        cvol_bk_send_result(w->vol, w->backup_id, final_rc, bytes_copied, bytes_skipped);
+
+    free(w->slot);
+    free(w->hist);
+    free(w);
+    return NULL;
+}
+
+int cvol_backup_check_replay(uint32_t vol, uint64_t backup_id)
+{
+    int found = 0;
+    int resend_pin = 0;
+    uint64_t pin_p = 0;
+    int resend_done = 0;
+    struct cvol_bk_done_rec rec;
+    memset(&rec, 0, sizeof rec);
+
+    pthread_mutex_lock(&BK.mu);
+    for (struct cvol_bk_active *a = BK.active; a; a = a->next) {
+        if (a->vol == vol && a->backup_id == backup_id) {
+            found = 1;
+            if (a->cut_p_ready) {
+                resend_pin = 1;
+                pin_p = a->cut_p;
+            }
+            break;
+        }
+    }
+    if (!found) {
+        for (unsigned i = 0; i < CVOL_BK_RECENT; i++) {
+            if (BK.recent[i].backup_id == backup_id && BK.recent[i].vol == vol) {
+                found = 1;
+                resend_done = 1;
+                rec = BK.recent[i];
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&BK.mu);
+
+    if (resend_pin)
+        cvol_bk_send_pin(vol, backup_id, pin_p);
+    else if (resend_done)
+        cvol_bk_send_result(rec.vol, rec.backup_id, rec.status, rec.bytes_copied, rec.bytes_skipped);
+    return found;
+}
+
+void cvol_backup_start(uint32_t vol, uint64_t backup_id, const char *target_dir, const char *vol_dir,
+                       const uint8_t cluster_uuid[16], bool cluster_ec, uint64_t epoch, struct snap_epoch *hist,
+                       size_t nhist)
+{
+    if (!backup_id || !target_dir || !target_dir[0] || !vol_dir || !vol_dir[0]) {
+        free(hist);
+        return;
+    }
+    if (cvol_backup_check_replay(vol, backup_id)) {
+        free(hist);
+        return;
+    }
+
+    struct cvol_bk_active *slot = calloc(1, sizeof *slot);
+    struct cvol_bk_work *w = calloc(1, sizeof *w);
+    if (!slot || !w) {
+        free(slot);
+        free(w);
+        free(hist);
+        cvol_bk_send_result(vol, backup_id, TSDB_ERR_NOMEM, 0, 0);
+        return;
+    }
+    slot->vol = vol;
+    slot->backup_id = backup_id;
+    w->vol = vol;
+    w->backup_id = backup_id;
+    snprintf(w->target_dir, sizeof w->target_dir, "%s", target_dir);
+    snprintf(w->vol_dir, sizeof w->vol_dir, "%s", vol_dir);
+    memcpy(w->cluster_uuid, cluster_uuid, 16);
+    w->cluster_ec = cluster_ec;
+    w->epoch = epoch;
+    w->hist = hist;
+    w->nhist = nhist;
+    w->slot = slot;
+
+    pthread_mutex_lock(&BK.mu);
+    if (BK.stopping || !M.bkcopy) {
+        pthread_mutex_unlock(&BK.mu);
+        free(slot);
+        free(hist);
+        free(w);
+        return;
+    }
+    /* Double-check deduplication under lock. */
+    for (struct cvol_bk_active *a = BK.active; a; a = a->next) {
+        if (a->vol == vol && a->backup_id == backup_id) {
+            pthread_mutex_unlock(&BK.mu);
+            free(slot);
+            free(hist);
+            free(w);
+            return;
+        }
+    }
+    slot->next = BK.active;
+    BK.active = slot;
+    BK.active_threads++;
+    pthread_mutex_unlock(&BK.mu);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    if (pthread_create(&th, &attr, cvol_backup_worker, w) != 0) {
+        pthread_attr_destroy(&attr);
+        pthread_mutex_lock(&BK.mu);
+        struct cvol_bk_active **pp = &BK.active;
+        while (*pp) {
+            if (*pp == slot) {
+                *pp = slot->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        BK.active_threads--;
+        if (BK.active_threads == 0)
+            pthread_cond_broadcast(&BK.cv);
+        pthread_mutex_unlock(&BK.mu);
+        free(slot);
+        free(hist);
+        free(w);
+        cvol_bk_send_result(vol, backup_id, TSDB_ERR_IO, 0, 0);
+        return;
+    }
+    pthread_attr_destroy(&attr);
+}
+
+void cvol_backup_stop(void)
+{
+    pthread_mutex_lock(&BK.mu);
+    BK.stopping = 1;
+    if (M.bkcopy) {
+        for (struct cvol_bk_active *a = BK.active; a; a = a->next)
+            if (a->bkcopy_job_id)
+                (void)bkcopy_cancel(M.bkcopy, a->bkcopy_job_id);
+    }
+    while (BK.active_threads > 0)
+        pthread_cond_wait(&BK.cv, &BK.mu);
+    struct bkcopy *bc = M.bkcopy;
+    M.bkcopy = NULL;
+    memset(BK.recent, 0, sizeof BK.recent);
+    BK.recent_next = 0;
+    pthread_mutex_unlock(&BK.mu);
+    if (bc)
+        bkcopy_destroy(bc);
+}
+
 void cvol_stop(void)
 {
     if (!M.started)
         return;
+    cvol_backup_stop();
     cluster_set_salvage_handler(NULL, NULL);
     pthread_mutex_lock(&M.mu);
     M.stop = 1;
@@ -1378,4 +2213,7 @@ void cvol_stop(void)
     pthread_mutex_unlock(&M.op);
     M.started = 0;
     repld_stop(); /* after the cluster thread (tsdbd stops it first) and the manager: nothing opens or updates */
+    pthread_mutex_lock(&BK.mu);
+    BK.stopping = 0;
+    pthread_mutex_unlock(&BK.mu);
 }

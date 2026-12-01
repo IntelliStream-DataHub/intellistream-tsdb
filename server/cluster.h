@@ -6,6 +6,7 @@
 #ifndef TSDBD_CLUSTER_H
 #define TSDBD_CLUSTER_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -113,6 +114,9 @@ enum cluster_admin_op {
     /* P1 (E38, §14.1 step 3; server/cprepare.c): prepare one server at a time for rolling upgrade (or --cancel).
      * Body (28 bytes, cprepare_req_encode): u32 node_id, u32 for_s, u32 flags, u32 triple[3], u32 target_level. */
     CLUSTER_OP_NODE_PREPARE = 30,
+    /* P3 (E42, §14.3; server/cbackup.c): physical cluster backup trigger and status poll on the Raft leader. */
+    CLUSTER_OP_BACKUP = 31,
+    CLUSTER_OP_BACKUP_STATUS = 32,
 };
 enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2 }; /* CLUSTER_OP_VOLUME_MOVE's flags */
 enum { CLUSTER_HOLD_RELEASE = 1 };                      /* CLUSTER_OP_NODE_HOLD's flags */
@@ -279,7 +283,13 @@ int cluster_set_peerlink_kind(int kind, struct peerlink *pl);
  * and sent by the cluster thread, to `to`, or the Raft leader when 0). */
 /* READY (R4 plan D14): a volume leader's planned transfer drained; `epoch` its epoch, `durable` the end every write it
  * admitted lies below and the target acknowledged durable, `rid` the target node (server/ctransfer.c's ctr_ready). */
-enum { CL_VMSG_FENCE_REPLY = 1, CL_VMSG_RESIGN = 2, CL_VMSG_READY = 3 };
+enum {
+    CL_VMSG_FENCE_REPLY = 1,
+    CL_VMSG_RESIGN = 2,
+    CL_VMSG_READY = 3,
+    CL_VMSG_BACKUP_PIN = 4,    /* P3: volume leader took cut at P (durable), requests BACKUP_PIN for backup_id (epoch) */
+    CL_VMSG_BACKUP_RESULT = 5, /* P3: volume backup finished for backup_id (epoch): start=rc, rid=copied, last_epoch=skipped */
+};
 struct cluster_vmsg {
     uint8_t kind;
     uint32_t volume;
@@ -298,7 +308,13 @@ void cluster_set_fence_handler(cluster_fence_fn fn, void *arg);
  * (the connection's member, or this server for its own) is all a receiver knows of the sender, and a deposed Raft
  * leader's TRANSFER or CANCEL at the volume's current epoch looks like the new one's. The receiving track (r4-transfer,
  * r4-move) must check `from` against the Raft leader it knows, or carry the term or a transfer id in `arg`. */
-enum { CL_VOLCMD_TRANSFER = 1, CL_VOLCMD_DROP_MEMBER = 2, CL_VOLCMD_CANCEL = 3, CL_VOLCMD_CONV_WORK = 4 };
+enum {
+    CL_VOLCMD_TRANSFER = 1,
+    CL_VOLCMD_DROP_MEMBER = 2,
+    CL_VOLCMD_CANCEL = 3,
+    CL_VOLCMD_CONV_WORK = 4,
+    CL_VOLCMD_BACKUP = 5, /* P3: Raft leader -> volume leader: start physical backup `arg` into `dir` */
+};
 /* R10 (E38): returns 1 while cluster members run mixed versions during a rolling upgrade (pauses conversions before
  * the next key; returns 0 until P1 rolling-upgrade version tracking lands, or when test hook overrides). */
 int cluster_versions_mixed(void);
@@ -308,6 +324,7 @@ struct cluster_volcmd {
     uint64_t epoch; /* the volume's epoch the command is for */
     uint32_t node;
     uint64_t arg;
+    char dir[META_BACKUP_DIR_MAX]; /* CL_VOLCMD_BACKUP only */
 };
 typedef void (*cluster_volcmd_fn)(void *arg, const struct cluster_volcmd *c, uint32_t from);
 void cluster_set_volcmd_handler(cluster_volcmd_fn fn, void *arg);
@@ -430,6 +447,10 @@ struct cluster_copy_vol {
     struct meta_conv conv; /* R10 (D26): active redundancy conversion record (phase == META_CONV_NONE when idle) */
     uint8_t mixed_redundancy, mixed_k, mixed_m; /* R10 (D29): leftover EC geometry after a cancelled REENCODE */
     uint64_t mixed_sv_lo, mixed_sv_hi;
+    /* P3 (E42, §14.3): active backup pin replicated in metadata copy */
+    uint64_t backup_pin_id;
+    uint64_t backup_pin_pos;
+    uint64_t backup_pin_expires_ms;
 };
 struct cluster_copy {
     uint64_t applied, applied_term, restore_gen, settings_version;
@@ -441,11 +462,16 @@ struct cluster_copy {
     uint32_t scrub_days, scrub_mb_s, scrub_out_count; /* R12/R13 scrub settings (D2) */
     uint32_t young_warn_pct, young_move_pct, young_high_pct, disk_stall_s; /* R13 fast-disk marks & stall (D13) */
     uint8_t log_on_hdd; /* R13 E50: 1 grants HDD-only members compute cap (placer still prefers fast members) */
+    uint64_t backup_id;       /* P3: active backup id (0: none) */
+    uint64_t last_backup_id;  /* P3: last completed backup id (0: none) */
+    uint64_t last_backup_ms;  /* P3: completed_ms of last completed backup (0: none) */
     const struct cluster_copy_member *members; /* ascending by id */
     const struct cluster_copy_vol *volumes;    /* ascending by number */
 };
 const struct cluster_copy *cluster_copy_get(void);
 void cluster_copy_put(const struct cluster_copy *c);
+/* P3 (E42, §14.3): lock-free ecgc_pinned_fn callback checking whether `volume` holds an active backup pin. */
+bool cluster_volume_backup_pinned(void *ctx, uint32_t volume);
 /* how many snapshots this process has published: unchanged means a snapshot held since is still the current one */
 unsigned long cluster_copy_builds(void);
 /* Tests only (test_cluster ccstress), with no cluster running in the process: `readers` threads loop get/put while

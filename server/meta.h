@@ -90,6 +90,8 @@ enum { META_LEVEL_BUMPED = META_LEVEL + 1 };
 #define META_FEED_MAX 64  /* a power feed's name */
 #define META_BMC_MAX 128  /* a BMC address */
 #define META_PATH_MAX 256 /* a shared volume's mount path and export */
+#define META_BACKUP_DIR_MAX 256 /* a backup target directory path (P3, E42) */
+#define META_BACKUP_REASON_MAX 128 /* a backup abort reason (P3, E42) */
 #define META_FSTYPE_MAX 16
 #define META_GROUP_MAX 64 /* a server group (the takeover cap) */
 #define META_DOMAIN_MAX 64
@@ -463,6 +465,10 @@ struct meta_volume {
     uint8_t live_overflow;                        /* 1: leader had > META_LIVE_SV_MAX nonzero versions (drop refused) */
     uint32_t nlive_sv;                            /* 0..META_LIVE_SV_MAX, ascending by stripe_version */
     struct meta_live_sv live_sv[META_LIVE_SV_MAX];
+    /* P3 (snapshot version 14; E42, §14.3): active backup pin on this volume */
+    uint64_t backup_pin_id;         /* 0: not pinned; else id of the running backup holding the pin */
+    uint64_t backup_pin_pos;        /* committed log position P pinned for the backup */
+    uint64_t backup_pin_expires_ms; /* proposer's expiry timestamp (ms; recorded, never judged by apply) */
 };
 
 struct meta_slot_move {
@@ -540,6 +546,17 @@ struct meta_state {
     uint32_t nusers, users_cap;
     struct meta_user *users; /* ascending by name */
     uint32_t max_uid;        /* the highest uid ever assigned; never goes down */
+    /* P3 (snapshot version 14; E42, §14.3): active backup, last completed backup, and restore-data state */
+    uint64_t backup_id;                 /* 0 when no backup is running */
+    char backup_dir[META_BACKUP_DIR_MAX];
+    uint64_t backup_started_ms;         /* proposer's wall clock (ms) when backup started (recorded, never judged) */
+    uint32_t nbackup_vols;              /* target volume count (0 when !backup_id) */
+    uint32_t *backup_vols;              /* ascending volume numbers named by the running backup */
+    uint64_t last_backup_id;            /* id of the last completed backup (0: none) */
+    uint64_t last_backup_ms;            /* completed_ms of the last completed backup (0: none) */
+    uint8_t restore_active;             /* 1 between RESTORE_BEGIN and RESTORE_END */
+    uint8_t restored_from_uuid[16];     /* source cluster UUID recorded by RESTORE_BEGIN (permanent) */
+    uint64_t restored_from_id;          /* source backup id recorded by RESTORE_BEGIN (permanent; 0: never restored) */
     /* Local process metadata (NOT replicated, NOT in snapshots, NOT in meta_hash): */
     uint32_t max_level;  /* highest cluster version this process applies (default META_LEVEL) */
     uint32_t need_level; /* set when meta_apply or meta_snapshot_decode returns META_ERR_LEVEL */
@@ -564,6 +581,11 @@ uint32_t meta_need_level(const struct meta_state *m);
 int meta_cluster_version_can_raise(const struct meta_state *m, uint32_t target, uint32_t without_node,
                                    uint32_t (*member_max_level)(const void *ctx, uint32_t node_id), const void *ctx,
                                    char *why, size_t wn);
+/* P3 (E42, §14.3): backup pin, active/last backup, and restore-from accessors. */
+int meta_volume_pinned(const struct meta_state *m, uint32_t vol);
+int meta_backup_running(const struct meta_state *m, uint64_t *id_out);
+int meta_last_backup(const struct meta_state *m, uint64_t *id_out, uint64_t *ms_out);
+int meta_restored_from(const struct meta_state *m, uint8_t uuid_out[16], uint64_t *id_out);
 
 const struct meta_member *meta_member(const struct meta_state *m, uint32_t id);
 const struct meta_disk *meta_member_disk(const struct meta_member *mb, const uint8_t store_id[16]);
@@ -638,7 +660,16 @@ enum meta_op_kind {
     META_OP_CLUSTER_VERSION,    /* raise cluster version to v (> m->level; > max_level -> META_ERR_LEVEL) */
     META_OP_NODE_PREPARE,       /* mark one member prepared for rolling upgrade until until_ms */
     META_OP_NODE_PREPARE_END,   /* clear prepared state for the currently prepared member */
-    META_OP_LAST = META_OP_NODE_PREPARE_END,
+    /* P3 (snapshot version 14; E42, §14.3): physical backup pins and disaster-recovery restore-data */
+    META_OP_BACKUP_START,       /* start one backup (id, dir, target volumes[], started_ms); at most one running */
+    META_OP_BACKUP_PIN,         /* pin a volume named by the running backup id at log position P until expires_ms */
+    META_OP_BACKUP_UNPIN,       /* clear a volume's backup pin only if pinned by matching id */
+    META_OP_BACKUP_DONE,        /* finish running backup id, clear its pins, record last_backup_id and last_backup_ms */
+    META_OP_BACKUP_ABORT,       /* abort running backup id and clear its pins (leaves last_backup_* unchanged) */
+    META_OP_RESTORE_BEGIN,      /* begin restore-data on an empty cluster (nvolumes == 0); records restored_from_* */
+    META_OP_VOLUME_RESTORE,     /* restore a volume with its given number while restore_active == 1; sets gc_suspended */
+    META_OP_RESTORE_END,        /* finish restore-data (restore_active = 0; keeps restored_from_* permanently) */
+    META_OP_LAST = META_OP_RESTORE_END,
 };
 
 /* Why a volume got a new leader (grant reasons of §5.5, in its order; 7 is the replicated mode's RESIGN). */
@@ -830,6 +861,20 @@ void meta_op_cluster_version(struct meta_entry *e, uint32_t level);
 void meta_op_node_prepare(struct meta_entry *e, uint32_t node_id, uint64_t until_ms, const uint32_t triple[3],
                           uint32_t by_node);
 void meta_op_node_prepare_end(struct meta_entry *e, uint32_t node_id, uint8_t reason);
+/* P3 (E42, §14.3): backup lifecycle, per-volume pins, and restore-data into an empty cluster.
+ * BACKUP_START refuses if restore is active, a backup is already running, id == 0 or id == last_backup_id, dir is
+ * empty/invalid, or any volume is unknown/duplicated.
+ * BACKUP_PIN requires expires_ms > 0 and an active backup matching id that names volume; if volume is already pinned,
+ * an idempotent retry/renewal with the same (id, pos) and expires_ms >= recorded is accepted, else META_ERR_EXISTS. */
+void meta_op_backup_start(struct meta_entry *e, uint64_t id, const char *dir, const uint32_t *volumes,
+                          uint32_t nvolumes, uint64_t started_ms);
+void meta_op_backup_pin(struct meta_entry *e, uint32_t volume, uint64_t id, uint64_t pos, uint64_t expires_ms);
+void meta_op_backup_unpin(struct meta_entry *e, uint32_t volume, uint64_t id);
+void meta_op_backup_done(struct meta_entry *e, uint64_t id, uint64_t completed_ms);
+void meta_op_backup_abort(struct meta_entry *e, uint64_t id, const char *reason);
+void meta_op_restore_begin(struct meta_entry *e, const uint8_t from_uuid[16], uint64_t backup_id);
+void meta_op_volume_restore(struct meta_entry *e, const struct meta_volume_add *a);
+void meta_op_restore_end(struct meta_entry *e);
 /* force-leader's operations for replicated volume v (design-cluster.md 6.2, design-cluster-data.md §5.7): for an EC
  * volume GC_SUSPEND first, then the ISR_CHANGE of v's basis that adds `node` (with its instance) to the ISR. */
 void meta_op_volume_force(struct meta_entry *e, const struct meta_volume *v, uint32_t node);
@@ -851,13 +896,13 @@ void meta_apply_other(struct meta_state *m, uint64_t index, uint64_t term, const
 int meta_snapshot_encode(const struct meta_state *m, uint8_t **out, size_t *len);
 /* The snapshot format (meta.c has its history). Until 1.0 a change of the state's layout bumps it, and an image of
  * another version is refused (a window upgrade, E39/E40). */
-#define META_SNAP_VERSION 13
+#define META_SNAP_VERSION 14
 #ifdef TSDB_TEST_BUMP_FORMAT_META
 enum { META_SNAP_VERSION_BUMPED = META_SNAP_VERSION + 1 };
 #undef META_SNAP_VERSION
 # define META_SNAP_VERSION META_SNAP_VERSION_BUMPED
 #endif
-/* 1 when the entry is one of a build of metadata snapshot version 12 or older (its magic): meta_apply says
+/* 1 when the entry is one of a build of metadata snapshot version 13 or older (its magic): meta_apply says
  * META_ERR_FORMAT for it, and the caller names both versions. */
 int meta_entry_older(const void *data, size_t len);
 /* Replaces `m` with the image; META_ERR_FORMAT (and `m` unchanged) when it does not verify or is not META_SNAP_VERSION;

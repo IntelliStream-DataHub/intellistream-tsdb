@@ -122,6 +122,7 @@
 #include "auth.h"
 #include "tenants.h"
 #include "cluster.h"
+#include "cbackup.h"
 #include "disks.h"
 #include "chunksrv.h"
 #include "chunkpeer.h"
@@ -152,6 +153,13 @@ _Static_assert(METRICS_RDMA_FB_MAX == PL_RDMA_FB_MAX, "metrics RDMA fallback tab
 #ifndef TSDB_ERR_INDETERMINATE
 #define TSDB_ERR_INDETERMINATE (-110)
 #endif
+/* P3 (E42, §14.3; src/ecgc.h, which includes src/internal.h): backup-pin hook registered on cluster startup. */
+typedef bool (*ecgc_pinned_fn)(void *ctx, uint32_t volume);
+void ecgc_set_pinned_cb(ecgc_pinned_fn fn, void *ctx);
+static bool tsdbd_volume_backup_pinned(void *ctx, uint32_t volume)
+{
+    return cvol_backup_local_pinned(volume) || cluster_volume_backup_pinned(ctx, volume);
+}
 #include "../tools/cfg.h" /* configuration files: docs/config.md */
 #include "tsdbd_keys.h"
 #include "../src/compat_triple.h"
@@ -5125,6 +5133,30 @@ static void crep_peer_clock_offset(void *ctx, struct creport_sink *sink)
     }
 }
 
+static void crep_backup_last_complete(void *arg, struct creport_sink *sink)
+{
+    (void)arg;
+    struct cbackup_metrics bm;
+    cbackup_metrics_get(&bm);
+    creport_sink_put_u64(sink, NULL, 0, bm.last_complete_seconds);
+}
+
+static void crep_backup_bytes(void *arg, struct creport_sink *sink)
+{
+    (void)arg;
+    struct cbackup_metrics bm;
+    cbackup_metrics_get(&bm);
+    creport_sink_put_u64(sink, NULL, 0, bm.bytes_total);
+}
+
+static void crep_backup_vols_failed(void *arg, struct creport_sink *sink)
+{
+    (void)arg;
+    struct cbackup_metrics bm;
+    cbackup_metrics_get(&bm);
+    creport_sink_put_u64(sink, NULL, 0, bm.volumes_failed_total);
+}
+
 static void register_cluster_metrics(void)
 {
     creport_progress_set_providers(crep_progress_vols, NULL, crep_progress_stores, NULL);
@@ -5224,6 +5256,15 @@ static void register_cluster_metrics(void)
     creport_metric_collector("tsdb_cluster_builds_mixed_seconds", CREPORT_GAUGE,
                              "Seconds UP cluster members have reported mixed build strings via HBS_BUILD (0 when homogeneous).",
                              crep_builds_mixed_seconds, NULL);
+    creport_metric_collector("tsdb_cluster_backup_last_complete_seconds", CREPORT_GAUGE,
+                             "Unix timestamp in seconds of the last complete cluster backup (0 if none).",
+                             crep_backup_last_complete, NULL);
+    creport_metric_collector("tsdb_cluster_backup_bytes_total", CREPORT_COUNTER,
+                             "Total physical backup bytes copied across completed volumes on the Raft leader since process start.",
+                             crep_backup_bytes, NULL);
+    creport_metric_collector("tsdb_cluster_backup_volumes_failed_total", CREPORT_COUNTER,
+                             "Volume backup attempts failed or timed out on the Raft leader since process start.",
+                             crep_backup_vols_failed, NULL);
 }
 
 static void fwd_close_client(conn *c) /* an outcome nobody knows (D12): the client learns it from the closed connection */
@@ -8664,8 +8705,10 @@ int main(int argc, char **argv)
         if (scrubd_start(db, dir) != 0)
             return 1;
         eccache_set_corrupt_hook(on_ec_corrupt);
+        ecgc_set_pinned_cb(tsdbd_volume_backup_pinned, NULL);
         if (cvol_start(db, dir) != 0 || cluster_start(&cc) != 0 || fwd_start() != 0 ||
             fwd_cluster_start(fwd_on_event, NULL) != 0) {
+            ecgc_set_pinned_cb(NULL, NULL);
             scrubd_stop();
             return 1;
         }
@@ -8781,6 +8824,7 @@ int main(int argc, char **argv)
         scrubd_stop();
         dom_disk_shutdown(); /* stop per-disk probes & recovery threads before cluster/cvol/chunksrv close */
         cluster_stop();
+        cvol_backup_stop();   /* stops volume backup workers while chunk server & db are still open */
         sfill_cluster_stop(); /* stops fill workers while chunk server & db are still open */
         disks_drain_stop();   /* stops local chunk drain driver while chunk server is still open */
         disk_usage_stop();    /* stops per-disk usage sampler while db & cvol are still open */
@@ -8790,6 +8834,7 @@ int main(int argc, char **argv)
         disks_stop(); /* release disk locks and unregister HBS_DISKS / disk metrics */
         chunkpeer_cluster_stop(); /* its installer thread names the chunk server: before that is freed */
         cvol_stop(); /* after the cluster thread: no push or report reaches it any more */
+        ecgc_set_pinned_cb(NULL, NULL); /* clear backup-pin hook after all cluster volumes closed */
     }
     pthread_mutex_lock(&workq.lock);
     workq.stop = true;

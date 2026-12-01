@@ -71,6 +71,7 @@ FORBIDDEN_STRINGS=(
     preparestayleader
     "rule test-bump applied"
     TSDB_TEST_BUMP
+    donebeforeall
 )
 
 FORBIDDEN_SYMS='^_?(crashpt_slow|crashpt_state|crash_point_names)$'
