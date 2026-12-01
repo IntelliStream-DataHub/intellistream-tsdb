@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# PromQL unit tests for disk state, young-tier filling, FULL backpressure, and chunk capacity rules.
+rule_files:
+  - ../../dist/alerts/tsdb-cluster.rules.yml
+
+evaluation_interval: 5m
+
+tests:
+  - interval: 5m
+    input_series:
+      # 0x1 1x5 = 2 samples of 0 (t=0, 5m) + 6 samples of 1 (t=10..35m)
+      - series: 'tsdb_volume_full{job="tsdb",instance="db1",volume="0"}'
+        values: '0x1 1x5'
+      - series: 'tsdb_volume_full{job="tsdb",instance="db1",volume="1"}'
+        values: '0x7'
+      - series: 'tsdb_disk_drain_no_space{job="tsdb",instance="db1"}'
+        values: '0x1 1x5'
+      - series: 'tsdb_disk_drain_no_space{job="tsdb",instance="db2"}'
+        values: '0x7'
+      - series: 'tsdb_disk_state{job="tsdb",instance="db1",store="00000000000000000000000000000001",class="hdd"}'
+        values: '0x1 1x5'
+      - series: 'tsdb_disk_state{job="tsdb",instance="db1",store="00000000000000000000000000000002",class="nvme"}'
+        values: '0x7'
+      - series: 'tsdb_chunk_store_state{job="tsdb",instance="db1",store="0"}'
+        values: '0x1 4x5'
+      - series: 'tsdb_chunk_store_state{job="tsdb",instance="db1",store="1"}'
+        values: '5x7'
+      - series: 'tsdb_disk_size_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000003",class="nvme"}'
+        values: '100000000000x7'
+      - series: 'tsdb_disk_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000003",class="nvme",use="young"}'
+        values: '50000000000x1 78000000000x5'
+      - series: 'tsdb_disk_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000003",class="nvme",use="chunks"}'
+        values: '0x7'
+      - series: 'tsdb_disk_size_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000004",class="ssd"}'
+        values: '100000000000x7'
+      - series: 'tsdb_disk_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000004",class="ssd",use="young"}'
+        values: '30000000000x7'
+      - series: 'tsdb_disk_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000004",class="ssd",use="chunks"}'
+        values: '40000000000x7'
+
+    alert_rule_test:
+      # TsdbInsertsRefusedFull (for: 0m): quiet at 5m, fires immediately at 10m for volume 0 only.
+      - eval_time: 5m
+        alertname: TsdbInsertsRefusedFull
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbInsertsRefusedFull
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb volume 0 is FULL and refusing inserts"
+              description: "Volume 0 on db1 reached young_high_pct (90% default) on a fast disk and is refusing inserts, appends, and replaces with UNAVAILABLE (TSDB_WHY_FULL). Check settle progress, retired-part cleanup, or disk space."
+              runbook: "docs/cluster-operations.md#alert-young-tier-filling"
+
+      # TsdbNoRoomToRebuild (for: 1m): quiet at 5m and 10m (before for: 1m), fires at 15m on db1 only.
+      - eval_time: 5m
+        alertname: TsdbNoRoomToRebuild
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbNoRoomToRebuild
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TsdbNoRoomToRebuild
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+            exp_annotations:
+              summary: "tsdb disk drain on db1 has no target room to rebuild"
+              description: "A local chunk store drain on db1 cannot proceed because no sibling chunk store on the server has free room below its fill mark. Add capacity disks or free space before redundancy degrades further."
+              runbook: "docs/cluster-operations.md#alert-disk-filling"
+
+      # TsdbDiskDown (for: 1m): quiet at 5m and 10m (before for: 1m), fires at 15m for hdd store only.
+      - eval_time: 5m
+        alertname: TsdbDiskDown
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbDiskDown
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TsdbDiskDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              store: "00000000000000000000000000000001"
+              class: hdd
+            exp_annotations:
+              summary: "tsdb disk 00000000000000000000000000000001 (hdd) on db1 is not UP (state=1)"
+              description: "Local disk 00000000000000000000000000000001 (class hdd) on db1 is not UP (1=down, 2=out, 3=destroyed). Inspect kernel/hardware errors and replace or mark the disk out if permanently failed."
+              runbook: "docs/cluster-operations.md#alert-disk-down"
+
+      # TsdbChunkStoreDown (for: 1m): quiet at 5m and 10m (before for: 1m), fires at 15m for store 0 (state=4); store 1 (state=5 replacing) stays quiet.
+      - eval_time: 5m
+        alertname: TsdbChunkStoreDown
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: TsdbChunkStoreDown
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TsdbChunkStoreDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              store: "0"
+            exp_annotations:
+              summary: "tsdb chunk store 0 on db1 is DOWN (state=4)"
+              description: "Local chunk store 0 on db1 is not UP or replacing (1=missing, 2=other_id, 3=damaged, 4=ioerr, 6=stalled). Check disk health and mounts."
+              runbook: "docs/cluster-operations.md#alert-disk-down"
+
+      # TsdbFastDiskFilling (for: 15m): quiet at 5m (<75%) and 20m (10m < for: 15m), fires at 25m for nvme store only; ssd at 50% of non-chunk room stays quiet.
+      - eval_time: 5m
+        alertname: TsdbFastDiskFilling
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: TsdbFastDiskFilling
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: TsdbFastDiskFilling
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              store: "00000000000000000000000000000003"
+              class: nvme
+            exp_annotations:
+              summary: "tsdb fast disk 00000000000000000000000000000003 (nvme) on db1 is >= 75% full"
+              description: "Fast disk 00000000000000000000000000000003 (class nvme) on db1 exceeded young_warn_pct (75% of young-tier room). Replicas begin moving off at young_move_pct (80%), and inserts are refused at young_high_pct (90%)."
+              runbook: "docs/cluster-operations.md#alert-young-tier-filling"
+
+  - interval: 5m
+    input_series:
+      # 321 samples each (t=0..1600m = 26h40m):
+      # hdd: 100 GB total, 70 GB + 5 GB/day (+17361111 B per 5m) -> hits 90% in 4 days (< 7d) -> FIRES.
+      - series: 'tsdb_disk_size_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000010",class="hdd"}'
+        values: '100000000000x320'
+      - series: 'tsdb_disk_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000010",class="hdd",use="chunks"}'
+        values: '70000000000+17361111x320'
+      # ssd: 100 GB total, 50 GB + 0.5 GB/day (+1736111 B per 5m) -> hits 90% in 80 days (> 7d) -> QUIET.
+      - series: 'tsdb_disk_size_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000011",class="ssd"}'
+        values: '100000000000x320'
+      - series: 'tsdb_disk_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000011",class="ssd",use="chunks"}'
+        values: '50000000000+1736111x320'
+      # nvme: 100 GB total, 60 GB at t=0..15m (4 samples: 60e9x3) then 91 GB at t=20..1600m (317 samples: 91e9x316) -> FIRES.
+      - series: 'tsdb_disk_size_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000012",class="nvme"}'
+        values: '100000000000x320'
+      - series: 'tsdb_disk_bytes{job="tsdb",instance="db1",store="00000000000000000000000000000012",class="nvme",use="chunks"}'
+        values: '60000000000x3 91000000000x316'
+
+    alert_rule_test:
+      # TsdbChunkStoresFull7d (for: 15m): quiet at 0m (below threshold) and 15m (before for: 15m), fires at 25h for hdd and nvme only.
+      - eval_time: 0m
+        alertname: TsdbChunkStoresFull7d
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TsdbChunkStoresFull7d
+        exp_alerts: []
+      - eval_time: 25h
+        alertname: TsdbChunkStoresFull7d
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              class: hdd
+            exp_annotations:
+              summary: "tsdb hdd chunk stores projected to reach fill mark within 7 days"
+              description: "Chunk storage for device class hdd is projected from its 1-day growth slope to reach 90% capacity within 7 days (or is already >= 90%). Add storage disks or nodes, or tighten retention before settles stall and young-tier disks fill."
+              runbook: "docs/cluster-operations.md#alert-disk-filling"
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              class: nvme
+            exp_annotations:
+              summary: "tsdb nvme chunk stores projected to reach fill mark within 7 days"
+              description: "Chunk storage for device class nvme is projected from its 1-day growth slope to reach 90% capacity within 7 days (or is already >= 90%). Add storage disks or nodes, or tighten retention before settles stall and young-tier disks fill."
+              runbook: "docs/cluster-operations.md#alert-disk-filling"

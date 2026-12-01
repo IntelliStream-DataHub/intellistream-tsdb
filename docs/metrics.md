@@ -197,3 +197,36 @@ Useful expressions: `tsdb_logical_bytes / tsdb_disk_bytes{volume=~".+"}` is the 
 `tsdb_memtable_rows` growing without bound means flushes are not keeping up;
 `rate(tsdb_logins_total{result="failed"}[5m])` well above zero is a client with a wrong password, or someone
 guessing (tsdbd's log names the user and the address, at most one line a second).
+
+### Alerts
+
+Cluster alert rules ship in [dist/alerts/tsdb-cluster.rules.yml](../dist/alerts/tsdb-cluster.rules.yml) in two groups (`tsdb-cluster-page` with `severity: page` and `tsdb-cluster-ticket` with `severity: ticket`), alongside single-server tier alerts in [dist/alerts/tsdb.rules.yml](../dist/alerts/tsdb.rules.yml). Validate them with `make alert-test` (`tools/check-alerts.sh`) and `make alert-selftest` (`tools/check-alerts.sh --selftest`).
+
+| alert | severity | metric | runbook |
+|---|---|---|---|
+| `TsdbClusterQuorumLost` | page | `tsdb_cluster_raft_quorum` | `docs/cluster-operations.md#alert-metadata-quorum-lost` |
+| `TsdbServerNotScraped` | page | `up` | `docs/cluster-operations.md#alert-server-not-scraped` |
+| `TsdbVolumeYoungMarginZero` | page | `tsdb_cluster_volume_young_margin` | `docs/cluster-operations.md#alert-young-margin-zero` |
+| `TsdbVolumeSettledMarginZero` | page | `tsdb_cluster_volume_settled_margin` | `docs/cluster-operations.md#alert-settled-margin-zero` |
+| `TsdbVolumeUnavailable` | page | `tsdb_cluster_volume_unavailable` | `docs/cluster-operations.md#alert-volume-unavailable` |
+| `TsdbVolumeLost` | page | `tsdb_cluster_volume_unavailable`, `tsdb_volume_settled_state` | `docs/cluster-operations.md#alert-volume-lost` |
+| `TsdbVolumeDiverged` | page | `tsdb_cluster_volume_diverged` | `docs/cluster-operations.md#alert-volume-diverged` |
+| `TsdbVolumeLocalFault` | page | `tsdb_cluster_volume_health` | `docs/cluster-operations.md#alert-volume-local-fault` |
+| `TsdbInsertsRefusedFull` | page | `tsdb_volume_full` | `docs/cluster-operations.md#alert-young-tier-filling` |
+| `TsdbNoRoomToRebuild` | page | `tsdb_disk_drain_no_space` | `docs/cluster-operations.md#alert-disk-filling` |
+| `TsdbOutGuardPassed` | page | `tsdb_cluster_out_guard_passed_total` | `docs/cluster-operations.md#alert-member-down` |
+| `TsdbDamageHealBlocked` | page | `tsdb_cluster_heal_blocked` | `docs/cluster-operations.md#alert-volume-local-fault` |
+| `TsdbDamagedReplicaMinIsrHeld` | page | `tsdb_young_scrub_min_isr_held` | `docs/cluster-operations.md#alert-volume-local-fault` |
+| `TsdbChunkRepairUnrecoverable` | page | `tsdb_chunk_repairs_total` | `docs/cluster-operations.md#alert-volume-lost` |
+| `TsdbMemberDown` | ticket | `tsdb_cluster_member_state`, `tsdb_cluster_raft_leader` | `docs/cluster-operations.md#alert-member-down` |
+| `TsdbDiskDown` | ticket | `tsdb_disk_state` | `docs/cluster-operations.md#alert-disk-down` |
+| `TsdbChunkStoreDown` | ticket | `tsdb_chunk_store_state` | `docs/cluster-operations.md#alert-disk-down` |
+| `TsdbFastDiskFilling` | ticket | `tsdb_disk_bytes`, `tsdb_disk_size_bytes` | `docs/cluster-operations.md#alert-young-tier-filling` |
+| `TsdbChunkStoresFull7d` | ticket | `tsdb_disk_bytes`, `tsdb_disk_size_bytes` | `docs/cluster-operations.md#alert-disk-filling` |
+| `TsdbRebuildStalled` | ticket | `tsdb_cluster_rebuild_stalled` | `docs/cluster-operations.md#alert-rebuild-stalled` |
+| `TsdbSnapshotStalled` | ticket | `tsdb_snapshot_total` | `docs/cluster-operations.md#alert-snapshot-stalled` |
+| `TsdbSettleBacklogOverdue` | ticket | `tsdb_settle_backlog_oldest_seconds` | `docs/cluster-operations.md#alert-settle-backlog` |
+| `TsdbScrubOverdue` | ticket | `tsdb_young_scrub_age_seconds` | `docs/cluster-operations.md#alert-scrub-overdue` |
+| `TsdbChunkScrubOverdue` | ticket | `tsdb_chunk_scrub_age_seconds` | `docs/cluster-operations.md#alert-scrub-overdue` |
+
+Pending v0.11.0 rules documented in `dist/alerts/tsdb-cluster.rules.yml` (enforced by `tools/check-alerts.sh --release` once their metrics land): `TsdbClockOffset` (`docs/cluster-operations.md#alert-clock-offset`, `p4-clock`), `TsdbClockUnsynchronized` (`docs/cluster-operations.md#alert-clock-unsynchronized`, `p4-clock`), `TsdbVersionsMixed` (`docs/cluster-operations.md#alert-versions-mixed`, `p1-cli`), `TsdbBackupOverdue` (`docs/cluster-operations.md#alert-backup-overdue`, `p3-orch`), and `TsdbVolumeYoungMarginDegraded` / `TsdbVolumeSettledMarginDegraded` (`docs/cluster-operations.md#alert-margin-below-m`, waiting on target-margin/geometry gauges from `p4-cmet`/`p4-clock`).

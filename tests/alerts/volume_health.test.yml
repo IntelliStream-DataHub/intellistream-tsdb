@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# PromQL unit tests for volume unavailability, lost, diverged, fault, and heal rules.
+rule_files:
+  - ../../dist/alerts/tsdb-cluster.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # 0x4 1x9 = 5 samples of 0 (t=0..4m) + 10 samples of 1 (t=5..14m)
+      - series: 'tsdb_cluster_volume_unavailable{job="tsdb",instance="db1",volume="0",why="unreachable"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_cluster_volume_unavailable{job="tsdb",instance="db1",volume="1",why="lost"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_cluster_volume_unavailable{job="tsdb",instance="db1",volume="2",why="no_owner"}'
+        values: '0x14'
+      - series: 'tsdb_volume_settled_state{job="tsdb",instance="db1",volume="0",state="lost"}'
+        values: '0x14'
+      - series: 'tsdb_volume_settled_state{job="tsdb",instance="db1",volume="1",state="lost"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_volume_settled_state{job="tsdb",instance="db1",volume="3",state="lost"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_cluster_volume_diverged{job="tsdb",instance="db1",volume="0"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_cluster_volume_diverged{job="tsdb",instance="db1",volume="1"}'
+        values: '0x14'
+      - series: 'tsdb_cluster_volume_health{job="tsdb",instance="db1",volume="0"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_cluster_volume_health{job="tsdb",instance="db1",volume="1"}'
+        values: '0x14'
+      - series: 'tsdb_cluster_heal_blocked{job="tsdb",instance="db1",volume="0",why="no_candidate"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_cluster_heal_blocked{job="tsdb",instance="db1",volume="1",why="below_min_isr"}'
+        values: '0x14'
+      - series: 'tsdb_young_scrub_min_isr_held{job="tsdb",instance="db1",volume="0"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_young_scrub_min_isr_held{job="tsdb",instance="db1",volume="1"}'
+        values: '0x14'
+      - series: 'tsdb_chunk_repairs_total{job="tsdb",instance="db1",result="unrecoverable"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_chunk_repairs_total{job="tsdb",instance="db1",result="repaired"}'
+        values: '0x4 3x9'
+
+    alert_rule_test:
+      # TsdbVolumeUnavailable (for: 1m): quiet at 4m (below) and 5m (before for:), fires at 6m for volume 0 only.
+      - eval_time: 4m
+        alertname: TsdbVolumeUnavailable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbVolumeUnavailable
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbVolumeUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              volume: "0"
+              why: unreachable
+            exp_annotations:
+              summary: "tsdb volume 0 is UNAVAILABLE (why=unreachable)"
+              description: "Volume 0 on db1 is answering client operations with UNAVAILABLE (unreachable). Check quorum, member reachability, ISR size, and local health domains."
+              runbook: "docs/cluster-operations.md#alert-volume-unavailable"
+
+      # TsdbVolumeLost (for: 0m): quiet at 4m, fires at 5m for volume 1 (deduped across unavailable/settled_state) and volume 3 (settled_state only).
+      - eval_time: 4m
+        alertname: TsdbVolumeLost
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbVolumeLost
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              volume: "1"
+            exp_annotations:
+              summary: "tsdb volume 1 has LOST settled partitions"
+              description: "Volume 1 has more than m stripe positions declared DESTROYED; affected settled partitions cannot be reconstructed from surviving chunks. Restore lost objects from backup or run `tsdb cluster volume salvage`."
+              runbook: "docs/cluster-operations.md#alert-volume-lost"
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              volume: "3"
+            exp_annotations:
+              summary: "tsdb volume 3 has LOST settled partitions"
+              description: "Volume 3 has more than m stripe positions declared DESTROYED; affected settled partitions cannot be reconstructed from surviving chunks. Restore lost objects from backup or run `tsdb cluster volume salvage`."
+              runbook: "docs/cluster-operations.md#alert-volume-lost"
+
+      # TsdbVolumeDiverged (for: 0m): quiet at 4m, fires immediately at 5m for volume 0 only.
+      - eval_time: 4m
+        alertname: TsdbVolumeDiverged
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbVolumeDiverged
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb volume 0 is DIVERGED on db1"
+              description: "Replica for volume 0 on db1 entered DIVERGED state (checksum mismatch, cold apply past Z, or acknowledged data missing on reopen) and left the ISR. Reset and rebuild the replica via `tsdb cluster replica reset`."
+              runbook: "docs/cluster-operations.md#alert-volume-diverged"
+
+      # TsdbVolumeLocalFault (for: 1m): quiet at 4m and 5m (before for:), fires at 6m for volume 0 only.
+      - eval_time: 4m
+        alertname: TsdbVolumeLocalFault
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbVolumeLocalFault
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbVolumeLocalFault
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb volume 0 has local fault (health=1)"
+              description: "Volume 0 on db1 reported non-OK local health (1=local_fault, 2=domain_fault, 3=damaged). Check disk health, scrub logs, and automatic healing status."
+              runbook: "docs/cluster-operations.md#alert-volume-local-fault"
+
+      # TsdbDamageHealBlocked (for: 1m): quiet at 4m and 5m (before for:), fires at 6m for volume 0 only.
+      - eval_time: 4m
+        alertname: TsdbDamageHealBlocked
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbDamageHealBlocked
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbDamageHealBlocked
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              volume: "0"
+              why: no_candidate
+            exp_annotations:
+              summary: "tsdb automatic damage heal blocked for volume 0 (no_candidate)"
+              description: "Automatic healing for a damaged replica of volume 0 is blocked on the metadata Raft leader (reason=no_candidate: no_candidate or below_min_isr). Restore healthy nodes or add capacity so the damaged replica can be rebuilt."
+              runbook: "docs/cluster-operations.md#alert-volume-local-fault"
+
+      # TsdbDamagedReplicaMinIsrHeld (for: 1m): quiet at 4m and 5m (before for:), fires at 6m for volume 0 only.
+      - eval_time: 4m
+        alertname: TsdbDamagedReplicaMinIsrHeld
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbDamagedReplicaMinIsrHeld
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbDamagedReplicaMinIsrHeld
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              volume: "0"
+            exp_annotations:
+              summary: "tsdb damaged replica of volume 0 held in ISR at min_isr"
+              description: "A replica of volume 0 on db1 found young-part or .ec index damage during scrub, but cannot leave the ISR without dropping below min_isr. Restore other replicas or replace the damaged replica carefully."
+              runbook: "docs/cluster-operations.md#alert-volume-local-fault"
+
+      # TsdbChunkRepairUnrecoverable (for: 0m): quiet at 4m, fires at 5m for result="unrecoverable" only.
+      - eval_time: 4m
+        alertname: TsdbChunkRepairUnrecoverable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbChunkRepairUnrecoverable
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+              result: unrecoverable
+            exp_annotations:
+              summary: "tsdb EC chunk repair found unrecoverable object on db1"
+              description: "Volume leader chunk repair could not reconstruct one or more damaged chunks because fewer than k valid positions survived. Inspect tsdbd logs and restore from backup or run `tsdb cluster volume salvage`."
+              runbook: "docs/cluster-operations.md#alert-volume-lost"

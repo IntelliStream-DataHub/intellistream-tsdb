@@ -2731,4 +2731,11 @@ test: check-ci-groups
 check-ci-groups:
 	tests/check_ci_groups.sh
 
-.PHONY: test-quickstart check-site test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long
+# Cluster Prometheus alert rules validation, PromQL unit tests (promtool/Podman when available), and self-tests.
+alert-test:
+	tools/check-alerts.sh
+
+alert-selftest:
+	tools/check-alerts.sh --selftest
+
+.PHONY: test-quickstart check-site test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long alert-test alert-selftest

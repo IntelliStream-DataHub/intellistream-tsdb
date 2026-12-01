@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# PromQL unit tests for metadata quorum, scrape health, and member state rules.
+rule_files:
+  - ../../dist/alerts/tsdb-cluster.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # 1x4 0x9 = 5 samples of 1 (t=0..4m) + 10 samples of 0 (t=5..14m)
+      - series: 'tsdb_cluster_raft_quorum{job="tsdb",instance="db1"}'
+        values: '1x4 0x9'
+      - series: 'tsdb_cluster_raft_quorum{job="tsdb",instance="db2"}'
+        values: '1x14'
+      - series: 'up{job="tsdb",instance="db1"}'
+        values: '1x4 0x9'
+      - series: 'up{job="tsdb",instance="db2"}'
+        values: '1x14'
+      - series: 'up{job="other",instance="other1"}'
+        values: '0x14'
+      - series: 'tsdb_cluster_out_guard_passed_total{job="tsdb",instance="db1"}'
+        values: '0x4 1x9'
+      - series: 'tsdb_cluster_raft_leader{job="tsdb",instance="db1"}'
+        values: '1x14'
+      - series: 'tsdb_cluster_raft_leader{job="tsdb",instance="db2"}'
+        values: '0x14'
+      - series: 'tsdb_cluster_raft_leader{job="other",instance="db1"}'
+        values: '1x14'
+      # 0x1 1x12 = 2 samples of 0 (t=0..1m) + 13 samples of 1 (t=2..14m)
+      - series: 'tsdb_cluster_member_state{job="tsdb",instance="db1",node="2"}'
+        values: '0x1 1x12'
+      - series: 'tsdb_cluster_member_state{job="tsdb",instance="db2",node="2"}'
+        values: '0x1 1x12'
+      - series: 'tsdb_cluster_member_state{job="tsdb",instance="db1",node="3"}'
+        values: '0x14'
+
+    alert_rule_test:
+      # TsdbClusterQuorumLost (for: 1m): quiet at 4m and 5m (before for:), fires at 6m on db1 only.
+      - eval_time: 4m
+        alertname: TsdbClusterQuorumLost
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbClusterQuorumLost
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbClusterQuorumLost
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+            exp_annotations:
+              summary: "tsdb metadata Raft quorum lost on db1"
+              description: "Server db1 does not hold metadata Raft quorum (leader check-quorum lease or follower read lease expired). Cluster membership updates, failovers, and volume state changes are stalled until quorum returns."
+              runbook: "docs/cluster-operations.md#alert-metadata-quorum-lost"
+
+      # TsdbServerNotScraped (for: 2m): quiet at 4m and 6m (1m < for: 2m), fires at 7m on job="tsdb", db1 only; job="other" stays quiet.
+      - eval_time: 4m
+        alertname: TsdbServerNotScraped
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbServerNotScraped
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: TsdbServerNotScraped
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+            exp_annotations:
+              summary: "tsdb target db1 is not scraped (up == 0)"
+              description: "Prometheus failed to scrape db1 (job tsdb) for 2 minutes. The tsdbd process may have fail-stopped, crashed, or lost network reachability."
+              runbook: "docs/cluster-operations.md#alert-server-not-scraped"
+
+      # TsdbOutGuardPassed (for: 0m): quiet at 4m, fires immediately at 5m.
+      - eval_time: 4m
+        alertname: TsdbOutGuardPassed
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TsdbOutGuardPassed
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: tsdb
+              instance: db1
+            exp_annotations:
+              summary: "tsdb cluster mass-OUT guard expired and automatic OUT proceeded"
+              description: "More than 25% of cluster members were down long enough for out_guard_hold_s (2h default) to expire and automatic OUT rebuilds to proceed. Verify power/network state and cluster capacity before rebuild traffic saturates healthy nodes."
+              runbook: "docs/cluster-operations.md#alert-member-down"
+
+      # TsdbMemberDown (for: 5m): quiet at 1m and 6m (4m < for: 5m), fires at 7m on Raft leader db1 for node 2 only.
+      - eval_time: 1m
+        alertname: TsdbMemberDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: TsdbMemberDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: TsdbMemberDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              node: "2"
+            exp_annotations:
+              summary: "tsdb cluster member 2 is DOWN"
+              description: "Cluster member 2 has been in state DOWN (1) in the metadata Raft leader view for 5 minutes. Automatic OUT and rebuilds start after rebuild_after_s (1800s default) unless held."
+              runbook: "docs/cluster-operations.md#alert-member-down"
