@@ -52,6 +52,7 @@ FORBIDDEN_STRINGS=(
     arenanopop
     arenafreeearly
     arenarollbackleak
+    TSDB_TEST_NETIMP_MUTANT
     fwdnouser
     noguard
     authlocalusers
