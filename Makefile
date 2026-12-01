@@ -2748,9 +2748,18 @@ test: test-release-hooks
 test-release-hooks: $(B)/tsdbd $(B)/tsdb
 	B=$(B) CC="$(CC)" NO_URING="$(NO_URING)" NO_EC="$(NO_EC)" NO_RDMA="$(NO_RDMA)" PORTABLE="$(PORTABLE)" tests/test_release_hooks.sh
 
+# Release gate runner and selftest (tools/release-gates.sh, tools/check-release-ops.sh, tests/test_release_gates.sh).
+COMMIT ?= HEAD
+RELEASE_GATE_ARGS ?=
+release-gates:
+	tools/release-gates.sh $(COMMIT) $(RELEASE_GATE_ARGS)
+
+test-release-gates:
+	tests/test_release_gates.sh $(SCRATCH)
+
 # every group above is a matrix entry of the sanitizer jobs in .github/workflows/ci.yml
 test: check-ci-groups
 check-ci-groups:
 	tests/check_ci_groups.sh
 
-.PHONY: test-quickstart check-site test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest
+.PHONY: test-quickstart check-site test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates
