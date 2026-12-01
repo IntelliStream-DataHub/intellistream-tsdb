@@ -734,6 +734,8 @@ static void sweep_reattached_store(tier *t, int store_idx)
     for (size_t i = 0; i < nv; i++) {
         uint32_t vol = vols[i].vol;
         const uint8_t *vuuid = vols[i].vuuid;
+        if (ecgc_volume_pinned(vol))
+            continue;
         /* S1: list chunks on the reattached store BEFORE reading db->parts / p->settling (zero eng_active held). */
         sweep_list_ctx lc = {0};
         int lrc = chunk_store_list_names(st, vol, sweep_add_cb, &lc);
@@ -789,6 +791,8 @@ static void sweep_reattached_store(tier *t, int store_idx)
         size_t deleted = 0;
         if (epoch > 0) {
             for (size_t j = 0; j < lc.n; j++) {
+                if (ecgc_volume_pinned(vol))
+                    break;
                 if (oid_set_has(&named, lc.v[j].oid) || ecgc_held(t, vol, lc.v[j].oid))
                     continue;
                 chunk_hdr h;
