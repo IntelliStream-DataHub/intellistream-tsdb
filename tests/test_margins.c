@@ -149,14 +149,15 @@ int main(int argc, char **argv)
           m.settled);
 
     /* a replicas volume: a young margin only */
-    struct cluster_copy_vol r = {.number = 3, .nrep = 3, .nisr = 2, .isr = {1, 2}, .rep = {{1, 0}, {2, 0}, {3, 0}}};
+    struct cluster_copy_vol r = {.number = 3, .nrep = 3, .nisr = 2, .isr = {1, 2},
+                                 .rep = {{1, 0, 0}, {2, 0, 0}, {3, 0, 0}}};
     margins_of(&cp, &r, three, 3, true, mut, &m);
-    CHECK(m.young == 1 && m.tier == MARGIN_TIER_NONE && m.settled == 0, "replicas volume: young %d tier %s", m.young,
-          margin_tier_name(m.tier));
+    CHECK(m.young == 1 && m.tier == MARGIN_TIER_NONE && m.settled == 0 && m.ec_m == 0,
+          "replicas volume: young %d tier %s ec_m %u", m.young, margin_tier_name(m.tier), m.ec_m);
 
     /* a shared volume (NFS failover): every candidate is in its ISR, but they share one storage and hold no copies */
     struct cluster_copy_vol sh = {.number = 4, .kind = META_VOL_SHARED, .nrep = 3, .nisr = 3, .isr = {1, 2, 3},
-                                  .rep = {{1, 0}, {2, 0}, {3, 0}}};
+                                  .rep = {{1, 0, 0}, {2, 0, 0}, {3, 0, 0}}};
     margins_of(&cp, &sh, NULL, 0, false, mut, &m);
     CHECK(m.young_na && m.young == 0 && m.tier == MARGIN_TIER_NONE, "shared volume: young_na %d young %d tier %s",
           m.young_na, m.young, margin_tier_name(m.tier));
@@ -185,20 +186,20 @@ int main(int argc, char **argv)
     c43.conv.orig_k = 4;
     c43.conv.orig_m = 2;
     margins_of(&cp, &c43, NULL, 0, false, mut, &m);
-    CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK, "4+2->4+3 REENCODE healthy: settled %d tier %s", m.settled,
-          margin_tier_name(m.tier));
+    CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK && m.ec_m == 2,
+          "4+2->4+3 REENCODE healthy: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier), m.ec_m);
     /* Node 1 down (in both 4+2 and 4+3): min(2, 1) == 1. */
     members[0].state = META_DOWN;
     margins_of(&cp, &c43, NULL, 0, false, mut, &m);
-    CHECK(m.settled == 1 && m.tier == MARGIN_TIER_OK, "4+2->4+3 REENCODE node 1 down: settled %d tier %s", m.settled,
-          margin_tier_name(m.tier));
+    CHECK(m.settled == 1 && m.tier == MARGIN_TIER_OK && m.ec_m == 2,
+          "4+2->4+3 REENCODE node 1 down: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier), m.ec_m);
     /* Nodes 1, 2, 3 down: 4+3 still has 4/7 (margin 0), but old 4+2 has only 3/6 -> settled -1, UNAVAILABLE! */
     members[1].state = members[2].state = META_DOWN;
     margins_of(&cp, &c43, NULL, 0, false, mut, &m);
-    CHECK(m.settled == -1 && m.tier == MARGIN_TIER_UNAVAILABLE, "4+2->4+3 REENCODE 3 down: settled %d tier %s",
-          m.settled, margin_tier_name(m.tier));
+    CHECK(m.settled == -1 && m.tier == MARGIN_TIER_UNAVAILABLE && m.ec_m == 2,
+          "4+2->4+3 REENCODE 3 down: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier), m.ec_m);
     members_up();
-    /* (b) 4+2 -> replicas=3 in REENCODE (unsettling): redundancy is REPLICAS, but orig 4+2 still active -> margin 2. */
+    /* (b) 4+2 -> replicas=3 in REENCODE (unsettling): redundancy is REPLICAS, but orig 4+2 still active -> margin 2, ec_m 2. */
     struct cluster_copy_vol c2r = {.number = 11, .redundancy = META_RED_REPLICAS, .nstripe = 6, .nrep = 3, .nisr = 3,
                                    .stripe_version = 2};
     for (uint32_t i = 0; i < 6; i++)
@@ -208,21 +209,37 @@ int main(int argc, char **argv)
     c2r.conv.orig_k = 4;
     c2r.conv.orig_m = 2;
     margins_of(&cp, &c2r, NULL, 0, false, mut, &m);
-    CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK, "4+2->replicas REENCODE healthy: settled %d tier %s", m.settled,
-          margin_tier_name(m.tier));
+    CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK && m.ec_m == 2,
+          "4+2->replicas REENCODE healthy: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier), m.ec_m);
     members[0].state = META_DOWN;
     margins_of(&cp, &c2r, NULL, 0, false, mut, &m);
-    CHECK(m.settled == 1 && m.tier == MARGIN_TIER_OK, "4+2->replicas REENCODE 1 down: settled %d tier %s", m.settled,
-          margin_tier_name(m.tier));
+    CHECK(m.settled == 1 && m.tier == MARGIN_TIER_OK && m.ec_m == 2,
+          "4+2->replicas REENCODE 1 down: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier), m.ec_m);
     members_up();
-    /* (c) Cancelled REENCODE leaves mixed_redundancy EC 4+2 alongside 4+3: settled margin stays min(3, 2) == 2. */
+    /* (c) Cancelled REENCODE leaves mixed_redundancy EC 4+2 alongside 4+3: settled margin & ec_m stay min(3, 2) == 2. */
     c43.conv.phase = META_CONV_NONE;
     c43.mixed_redundancy = META_RED_EC;
     c43.mixed_k = 4;
     c43.mixed_m = 2;
     margins_of(&cp, &c43, NULL, 0, false, mut, &m);
-    CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK, "cancelled REENCODE mixed 4+2/4+3: settled %d tier %s", m.settled,
-          margin_tier_name(m.tier));
+    CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK && m.ec_m == 2,
+          "cancelled REENCODE mixed 4+2/4+3: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier), m.ec_m);
+    /* Cancelled REENCODE on a replicas volume with leftover mixed_redundancy EC 4+2 still reports ec_m == 2. */
+    c2r.conv.phase = META_CONV_NONE;
+    c2r.mixed_redundancy = META_RED_EC;
+    c2r.mixed_k = 4;
+    c2r.mixed_m = 2;
+    margins_of(&cp, &c2r, NULL, 0, false, mut, &m);
+    CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK && m.ec_m == 2,
+          "cancelled REENCODE replicas+mixed 4+2: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier),
+          m.ec_m);
+    /* Pure EC 4+3 with no conversion or mixed state reports ec_m == 3. */
+    c43.mixed_redundancy = META_RED_REPLICAS;
+    c43.mixed_k = 0;
+    c43.mixed_m = 0;
+    margins_of(&cp, &c43, NULL, 0, false, mut, &m);
+    CHECK(m.settled == 3 && m.tier == MARGIN_TIER_OK && m.ec_m == 3,
+          "steady 4+3: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier), m.ec_m);
 
     CHECK(strcmp(margin_tier_name(MARGIN_TIER_LOST), "lost") == 0 && strcmp(margin_tier_name(99), "?") == 0,
           "tier names");

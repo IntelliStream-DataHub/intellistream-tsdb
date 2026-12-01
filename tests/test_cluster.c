@@ -38830,6 +38830,327 @@ static void scen_salvage(void)
 #endif
 }
 
+static int metrics_find_f64(const char *buf, const char *key, double *out)
+{
+    const char *p = strstr(buf, key);
+    if (!p)
+        return 0;
+    p += strlen(key);
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p)
+        return 0;
+    *out = v;
+    return 1;
+}
+
+static int status_find_f64(const char *st, const char *key, double *out)
+{
+    const char *p = strstr(st, key);
+    if (!p)
+        return 0;
+    p += strlen(key);
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p)
+        return 0;
+    *out = v;
+    return 1;
+}
+
+/* P4 (p4-clock): local clock sync gauges, HBS_CLOCK=14 peer clock offset estimation (skew +1500 ms, min-RTT retention
+ * under asymmetric delay spike catching clocknortt, sign check catching clocksign, HBS_CLOCK disabled interoperability),
+ * plus volume geometry gauges tsdb_cluster_volume_replicas and tsdb_cluster_volume_ec_m. */
+static void scen_clock(void)
+{
+    scenario("clock");
+    epoll_after_two = 1;
+    int mports[4] = {0};
+    static char cxa[4][PATH_MAX + 128];
+
+    for (int i = 0; i < 3; i++) {
+#ifdef TSDB_EC
+        char sd[PATH_MAX + 64];
+        snprintf(sd, sizeof sd, "%s/cs%d", base, i);
+        disk_make(sd, "hdd");
+        snprintf(cxa[i], sizeof cxa[i], "--metrics-port auto --disk %s:hdd", sd);
+#else
+        snprintf(cxa[i], sizeof cxa[i], "--metrics-port auto");
+#endif
+        xargs[i] = cxa[i];
+        if (i == 2) {
+            envs[i] = "clock_delay_file=1";
+            penv[i] = "TSDB_TEST_CLOCK_SKEW_MS=1500";
+        }
+        start(i);
+        mports[i] = th_mport;
+        if (mports[i] <= 0)
+            die("clock: server %d reported no metrics port", i);
+    }
+
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "clock: three voters");
+
+    /* Create crepv3 (replicas=3), crepv2 (replicas=2), and (when TSDB_EC) cecv (2+1 -> replicas=2, ec_m=1). */
+    uint32_t v3 = 0, v2 = 0;
+    int rc = vol_add(0, "crepv3", 3, &v3);
+    if (rc != 0)
+        die("clock: vol_add crepv3: %s", cluster_strerror(rc));
+    rc = vol_add(0, "crepv2", 2, &v2);
+    if (rc != 0)
+        die("clock: vol_add crepv2: %s", cluster_strerror(rc));
+
+    struct meta_volume mv3, mv2;
+    if (!vol_rec(0, "crepv3", &mv3) || !vol_rec(0, "crepv2", &mv2))
+        die("clock: missing replicated volume records");
+    for (uint32_t k = 0; k < mv3.nrep; k++)
+        await_open_gen(0, "crepv3", server_of(mv3.rep[k].node), 1, 0);
+    int v2_nonholder = -1;
+    for (int i = 0; i < 3; i++) {
+        int holds = 0;
+        for (uint32_t k = 0; k < mv2.nrep; k++)
+            if (mv2.rep[k].node == ids[i])
+                holds = 1;
+        if (holds)
+            await_open_gen(0, "crepv2", i, 1, 0);
+        else
+            v2_nonholder = i;
+    }
+    if (v2_nonholder < 0)
+        die("clock: expected one non-holder for crepv2");
+
+#ifdef TSDB_EC
+    uint32_t vec = 0;
+    char etxt[256];
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "cecv", 0, 2, 1, &vec, etxt, sizeof etxt)) != 0; usleep(150000)) {
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("clock: vol_add_ec cecv (2+1): %s (%s)", cluster_strerror(rc), etxt);
+    }
+    struct meta_volume mvec;
+    for (uint64_t t0 = now_ms(); !vol_rec(0, "cecv", &mvec) || !mvec.leader; usleep(100000))
+        if (now_ms() - t0 > 20000)
+            die("clock: missing cecv record");
+    int vec_nonholder = -1;
+    for (int i = 0; i < 3; i++) {
+        int holds = 0;
+        for (uint32_t k = 0; k < mvec.nrep; k++)
+            if (mvec.rep[k].node == ids[i])
+                holds = 1;
+        if (holds)
+            await_open_gen(0, "cecv", i, 1, 0);
+        else
+            vec_nonholder = i;
+    }
+    if (vec_nonholder < 0)
+        die("clock: expected one non-holder for cecv");
+#endif
+
+    /* Wait until all 3 nodes have fresh peer clock offsets for both other peers. */
+    static char mbuf[1 << 20];
+    for (int i = 0; i < 3; i++) {
+        int ok = 0;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000 && !ok; usleep(150000)) {
+            metrics_get(mports[i], mbuf, sizeof mbuf);
+            ok = 1;
+            for (int j = 0; j < 3; j++) {
+                if (j == i)
+                    continue;
+                char key[128];
+                double val = 0;
+                snprintf(key, sizeof key, "\ntsdb_cluster_peer_clock_offset_seconds{peer=\"%" PRIu32 "\"} ", ids[j]);
+                if (!metrics_find_f64(mbuf, key, &val))
+                    ok = 0;
+            }
+        }
+        if (!ok)
+            die("clock: server %d did not publish peer clock offsets in /metrics:\n%s", i, mbuf);
+    }
+
+    /* 1. Verify /metrics: local clock gauges, peer clock offsets (signed), and volume geometry gauges. */
+    for (int i = 0; i < 3; i++) {
+        metrics_get(mports[i], mbuf, sizeof mbuf);
+#ifndef __APPLE__
+        int64_t unsync = -1;
+        double maxerr = -1.0;
+        if (!metrics_find_i64(mbuf, "\ntsdb_clock_unsynchronized ", &unsync) || (unsync != 0 && unsync != 1))
+            die("clock: server %d missing/bad tsdb_clock_unsynchronized (%" PRId64 ")", i, unsync);
+        if (!metrics_find_f64(mbuf, "\ntsdb_clock_max_error_seconds ", &maxerr) || maxerr < 0.0)
+            die("clock: server %d missing/bad tsdb_clock_max_error_seconds (%.6f)", i, maxerr);
+#endif
+        /* Self must never appear in tsdb_cluster_peer_clock_offset_seconds. */
+        char selfkey[128];
+        snprintf(selfkey, sizeof selfkey, "\ntsdb_cluster_peer_clock_offset_seconds{peer=\"%" PRIu32 "\"} ", ids[i]);
+        if (strstr(mbuf, selfkey))
+            die("clock: server %d emitted self in tsdb_cluster_peer_clock_offset_seconds", i);
+
+        for (int j = 0; j < 3; j++) {
+            if (j == i)
+                continue;
+            char key[128];
+            double off_s = 0.0;
+            snprintf(key, sizeof key, "\ntsdb_cluster_peer_clock_offset_seconds{peer=\"%" PRIu32 "\"} ", ids[j]);
+            if (!metrics_find_f64(mbuf, key, &off_s))
+                die("clock: server %d missing offset for peer %" PRIu32, i, ids[j]);
+            double want_s = (j == 2) ? 1.5 : (i == 2) ? -1.5 : 0.0;
+            if (off_s < want_s - 0.05 || off_s > want_s + 0.05)
+                die("clock: server %d -> peer %" PRIu32 " /metrics offset %.6f s (want %.3f +- 0.050 s)", i, ids[j],
+                    off_s, want_s);
+        }
+
+        /* Verify STATUS peer.N.clock_offset_ms on server i. */
+        tsdbc *c = client(i);
+        char *st = NULL;
+        if (tsdbc_status(c, &st) != 0 || !st)
+            die("clock: tsdbc_status on server %d failed", i);
+        char selfst[64];
+        snprintf(selfst, sizeof selfst, "\npeer.%" PRIu32 ".clock_offset_ms=", ids[i]);
+        if (strstr(st, selfst))
+            die("clock: server %d STATUS emitted self clock_offset_ms", i);
+        for (int j = 0; j < 3; j++) {
+            if (j == i)
+                continue;
+            char skey[64];
+            double off_ms = 0.0;
+            snprintf(skey, sizeof skey, "\npeer.%" PRIu32 ".clock_offset_ms=", ids[j]);
+            if (!status_find_f64(st, skey, &off_ms))
+                die("clock: server %d STATUS missing %s", i, skey + 1);
+            double want_ms = (j == 2) ? 1500.0 : (i == 2) ? -1500.0 : 0.0;
+            if (off_ms < want_ms - 50.0 || off_ms > want_ms + 50.0)
+                die("clock: server %d -> peer %" PRIu32 " STATUS clock_offset_ms=%.3f (want %.1f +- 50.0 ms)", i,
+                    ids[j], off_ms, want_ms);
+        }
+        free(st);
+        tsdbc_close(c);
+
+        /* Verify tsdb_cluster_volume_replicas and tsdb_cluster_volume_ec_m. */
+        char kv[128];
+        int64_t rval = -1, mval = -1;
+        snprintf(kv, sizeof kv, "\ntsdb_cluster_volume_replicas{volume=\"%" PRIu32 "\"} ", v3);
+        if (!metrics_find_i64(mbuf, kv, &rval) || rval != 3)
+            die("clock: server %d crepv3 replicas=%" PRId64 " (want 3)", i, rval);
+        snprintf(kv, sizeof kv, "\ntsdb_cluster_volume_ec_m{volume=\"%" PRIu32 "\"} ", v3);
+        if (!metrics_find_i64(mbuf, kv, &mval) || mval != 0)
+            die("clock: server %d crepv3 ec_m=%" PRId64 " (want 0)", i, mval);
+
+        snprintf(kv, sizeof kv, "\ntsdb_cluster_volume_replicas{volume=\"%" PRIu32 "\"} ", v2);
+        if (i == v2_nonholder) {
+            if (strstr(mbuf, kv))
+                die("clock: non-holder %d emitted tsdb_cluster_volume_replicas for crepv2", i);
+            snprintf(kv, sizeof kv, "\ntsdb_cluster_volume_ec_m{volume=\"%" PRIu32 "\"} ", v2);
+            if (strstr(mbuf, kv))
+                die("clock: non-holder %d emitted tsdb_cluster_volume_ec_m for crepv2", i);
+        } else {
+            if (!metrics_find_i64(mbuf, kv, &rval) || rval != 2)
+                die("clock: server %d crepv2 replicas=%" PRId64 " (want 2)", i, rval);
+            snprintf(kv, sizeof kv, "\ntsdb_cluster_volume_ec_m{volume=\"%" PRIu32 "\"} ", v2);
+            if (!metrics_find_i64(mbuf, kv, &mval) || mval != 0)
+                die("clock: server %d crepv2 ec_m=%" PRId64 " (want 0)", i, mval);
+        }
+
+#ifdef TSDB_EC
+        snprintf(kv, sizeof kv, "\ntsdb_cluster_volume_replicas{volume=\"%" PRIu32 "\"} ", vec);
+        if (i == vec_nonholder) {
+            if (strstr(mbuf, kv))
+                die("clock: non-holder %d emitted tsdb_cluster_volume_replicas for cecv", i);
+            snprintf(kv, sizeof kv, "\ntsdb_cluster_volume_ec_m{volume=\"%" PRIu32 "\"} ", vec);
+            if (strstr(mbuf, kv))
+                die("clock: non-holder %d emitted tsdb_cluster_volume_ec_m for cecv", i);
+        } else {
+            if (!metrics_find_i64(mbuf, kv, &rval) || rval != 2)
+                die("clock: server %d cecv replicas=%" PRId64 " (want 2)", i, rval);
+            snprintf(kv, sizeof kv, "\ntsdb_cluster_volume_ec_m{volume=\"%" PRIu32 "\"} ", vec);
+            if (!metrics_find_i64(mbuf, kv, &mval) || mval != 1)
+                die("clock: server %d cecv ec_m=%" PRId64 " (want 1)", i, mval);
+        }
+#endif
+    }
+
+    /* 2. Asymmetric delay spike on n2 (200 ms forward delay -> +100 ms error on delayed samples):
+     *    min-RTT estimator must keep the earlier ~0.5 ms RTT sample (~+1.500 s), catching clocknortt. */
+    char delayf[PATH_MAX + 64];
+    snprintf(delayf, sizeof delayf, "%s/n2/state/clockdelay", base);
+    FILE *df = fopen(delayf, "wb");
+    if (!df)
+        die("clock: create %s: %s", delayf, strerror(errno));
+    fclose(df);
+    usleep(1300000); /* allow >= 2 delayed heartbeat round-trips (heartbeat_ms = 500) */
+    double spike_off[2] = {0.0, 0.0};
+    int spike_found[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        metrics_get(mports[i], mbuf, sizeof mbuf);
+        char key[128];
+        snprintf(key, sizeof key, "\ntsdb_cluster_peer_clock_offset_seconds{peer=\"%" PRIu32 "\"} ", ids[2]);
+        spike_found[i] = metrics_find_f64(mbuf, key, &spike_off[i]);
+    }
+    unlink(delayf); /* clear delay before die() so diagnostic status dump never stalls */
+    for (int i = 0; i < 2; i++) {
+        if (!spike_found[i])
+            die("clock: server %d lost peer %" PRIu32 " offset during delay spike", i, ids[2]);
+        if (spike_off[i] < 1.45 || spike_off[i] > 1.55)
+            die("clock: server %d -> peer %" PRIu32 " offset drifted to %.6f s during 200 ms asymmetric spike "
+                "(min-RTT sample not retained; want 1.500 +- 0.050 s)",
+                i, ids[2], spike_off[i]);
+    }
+
+    /* 3. Node with HBS_CLOCK disabled (no_hbs_clock=1): reports no peer offsets, peers report none for it,
+     *    and cluster continues operating normally without errors. */
+    snprintf(cxa[3], sizeof cxa[3], "--metrics-port auto");
+    xargs[3] = cxa[3];
+    envs[3] = "no_hbs_clock=1";
+    start(3);
+    mports[3] = th_mport;
+    if (mports[3] <= 0)
+        die("clock: server 3 reported no metrics port");
+    node_add(0, 3);
+    /* Wait for node 3 to be UP and exchange several heartbeats with the voters. */
+    for (uint64_t t0 = now_ms();; usleep(150000)) {
+        struct view v;
+        view(3, &v);
+        int up = 0;
+        for (uint32_t k = 0; k < v.m.nmembers; k++)
+            if (v.m.members[k].id == ids[3] && v.m.members[k].state == META_UP)
+                up = 1;
+        uint64_t app = v.m.applied;
+        view_free(&v);
+        if (up && app > 0)
+            break;
+        if (now_ms() - t0 > 15000)
+            die("clock: server 3 (no_hbs_clock=1) did not become UP");
+    }
+    usleep(1200000);
+
+    metrics_get(mports[3], mbuf, sizeof mbuf);
+    if (strstr(mbuf, "\ntsdb_cluster_peer_clock_offset_seconds{"))
+        die("clock: server 3 (no_hbs_clock=1) unexpectedly emitted peer clock offsets:\n%s", mbuf);
+    tsdbc *c3 = client(3);
+    char *st3 = NULL;
+    if (tsdbc_status(c3, &st3) != 0 || !st3)
+        die("clock: tsdbc_status on server 3 failed");
+    if (strstr(st3, ".clock_offset_ms="))
+        die("clock: server 3 (no_hbs_clock=1) STATUS unexpectedly emitted clock_offset_ms");
+    free(st3);
+    tsdbc_close(c3);
+
+    metrics_get(mports[0], mbuf, sizeof mbuf);
+    char k3[128];
+    snprintf(k3, sizeof k3, "\ntsdb_cluster_peer_clock_offset_seconds{peer=\"%" PRIu32 "\"} ", ids[3]);
+    if (strstr(mbuf, k3))
+        die("clock: server 0 emitted clock offset for no_hbs_clock peer %" PRIu32, ids[3]);
+    char k2[128];
+    double off2 = 0.0;
+    snprintf(k2, sizeof k2, "\ntsdb_cluster_peer_clock_offset_seconds{peer=\"%" PRIu32 "\"} ", ids[2]);
+    if (!metrics_find_f64(mbuf, k2, &off2) || off2 < 1.45 || off2 > 1.55)
+        die("clock: server 0 offset to peer %" PRIu32 " broke after adding no_hbs_clock node (%.6f s)", ids[2], off2);
+
+    epoll_after_two = 0;
+    stop_all();
+    printf("  clock: local clock gauges, +1500/-1500 ms peer offsets (metrics+STATUS), min-RTT spike retention, "
+           "no_hbs_clock interop, and volume replicas/ec_m gauges ok\n");
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -38892,7 +39213,7 @@ int main(int argc, char **argv)
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
-               {"adopt", scen_adopt}, {"salvage", scen_salvage}};
+               {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"clock", scen_clock}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;
