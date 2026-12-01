@@ -2686,6 +2686,28 @@ test-cluster-cli: $(B)/tsdb $(B)/tsdbd
 # The cluster tutorial's command block, word for word (docs/cluster-preview.md), on ports the kernel picks.
 test-cluster-tutorial: $(B)/tsdb $(B)/tsdbd $(B)/client-example
 	B=$(B) tests/test_cluster_tutorial.sh
+# Executable operator guide runbooks (docs/cluster-operations.md, tests/cluster/runbooks/).
+runbook-test: $(B)/tsdb $(B)/tsdbd $(B)/client-example $(B)/tsdb-bench $(B)/tsdbc-bench
+	B=$(B) RUNBOOKS='$(RUNBOOKS)' bash tests/cluster/runbooks/run.sh
+runbook-selftest: $(B)/tsdb $(B)/tsdbd $(B)/client-example $(B)/tsdb-bench $(B)/tsdbc-bench
+	@set -eu; d=$$(mktemp -d "$${TMPDIR:-/tmp}/tsdb-rb-selftest.XXXXXX"); trap 'rm -rf "$$d"' EXIT INT TERM; \
+	sed 's/--redundancy replicas=3/--bogus-flag/' docs/cluster-operations.md > "$$d/bad-flag.md"; \
+	if B=$(B) RUNBOOKS=install bash tests/cluster/runbooks/run.sh --doc "$$d/bad-flag.md" >"$$d/a.log" 2>&1; then \
+	    echo "runbook-selftest: FAIL: (a) bad flag did not fail"; cat "$$d/a.log"; exit 1; \
+	fi; \
+	grep -q "init-only settings" "$$d/a.log" && grep -q "runbook 'install' failed" "$$d/a.log" || { echo "runbook-selftest: FAIL: (a) did not fail on bad CLI flag"; cat "$$d/a.log"; exit 1; }; \
+	sed 's/--port 0/--port 12345/' docs/cluster-operations.md > "$$d/bad-port.md"; \
+	if B=$(B) RUNBOOKS=install bash tests/cluster/runbooks/run.sh --doc "$$d/bad-port.md" >"$$d/b.log" 2>&1; then \
+	    echo "runbook-selftest: FAIL: (b) fixed --port 12345 was not refused"; cat "$$d/b.log"; exit 1; \
+	fi; \
+	grep -q 'REFUSED' "$$d/b.log" || { echo "runbook-selftest: FAIL: (b) did not report REFUSED"; cat "$$d/b.log"; exit 1; }; \
+	cp docs/cluster-operations.md "$$d/orphan.md"; \
+	printf '\n<!-- runbook orphan -->\n```sh\necho hi\n```\n' >> "$$d/orphan.md"; \
+	if B=$(B) RUNBOOKS=install bash tests/cluster/runbooks/run.sh --doc "$$d/orphan.md" >"$$d/c.log" 2>&1; then \
+	    echo "runbook-selftest: FAIL: (c) unmatched orphan marker did not fail"; cat "$$d/c.log"; exit 1; \
+	fi; \
+	grep -q 'orphan' "$$d/c.log" || { echo "runbook-selftest: FAIL: (c) did not name orphan"; cat "$$d/c.log"; exit 1; }; \
+	echo "runbook-selftest: ok (3/3 negative cases passed)"
 test-quickstart: $(B)/tsdb $(B)/tsdbd $(B)/embedded-example $(B)/client-example
 	B=$(B) tests/test_quickstart.sh
 
@@ -2769,4 +2791,4 @@ test: check-ci-groups
 check-ci-groups:
 	tests/check_ci_groups.sh
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long
