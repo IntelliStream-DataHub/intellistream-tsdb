@@ -148,5 +148,14 @@ void cnode_duty(uint64_t now);
 /* server/credund.c (R10, r10-driver; D26-D29): CLUSTER_OP_VOLUME_REDUNDANCY and Raft-leader conversion driver */
 void credund_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
 void credund_duty(uint64_t now);
+/* server/restore.c (P3, E42): helpers exposed by cluster.c for restore orchestration */
+const char *cl_state_dir(void);
+int cl_vol_role(uint32_t node, uint32_t vol, uint64_t now);
+uint64_t cl_member_incarnation(uint32_t node);
+int cl_place_volume(uint32_t n, uint64_t now, uint32_t *nodes);
+int cl_place_stripe(uint32_t ns, uint64_t now, uint32_t *stripe, uint32_t *qualify);
+#ifdef TSDB_TEST_HOOKS
+void cl_set_uuid_mutant(const uint8_t uuid[16]);
+#endif
 
 #endif

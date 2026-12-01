@@ -83,6 +83,7 @@
 #include "cvolfs.h"
 #include "disks.h"
 #include "repld.h"
+#include "restore.h"
 #include "scrubd.h"
 #include "chunkpeer.h"
 #include "cvolset.h"
@@ -92,10 +93,12 @@
 #include "../src/chunk.h"
 #include "../src/ecsalvage.h"
 #include "../src/internal.h"
+#include "../src/replfile.h"
 #include "../src/snapshot.h"
 #include "tsdb_protocol.h"
 
-enum { MV_NONE = 0, MV_WAIT, MV_OPEN, MV_REFUSED, MV_INSTALL /* cvol_install holds it */, MV_REPREP /* prepare again */ };
+enum { MV_NONE = 0, MV_WAIT, MV_OPEN, MV_REFUSED, MV_INSTALL /* cvol_install holds it */, MV_REPREP /* prepare again */,
+       MV_RESTORING /* P3: rep[0] waiting for VOLCMD_RESTORE install */ };
 
 #define WAL_RATE_BUCKETS 60 /* 60 x 1 min = 1 hour sliding window (E51) */
 
@@ -145,6 +148,10 @@ static struct {
     int started, stop, dirty, active, disks_ready;
     int salvage_active;
     pthread_cond_t salvage_cv;
+    int restore_active;
+    pthread_cond_t restore_cv;
+    uint32_t restore_busy[CLUSTER_REPORT_VOLS];
+    uint32_t nrestore_busy;
     int synced; /* the manager has gone through the volume records of a metadata copy once (every one declared) */
     uint32_t init_vols[CLUSTER_REPORT_VOLS]; /* R9 (D5): volumes held at startup (first push) */
     uint32_t ninit;
@@ -166,7 +173,7 @@ static struct {
     unsigned unreach_ms; /* UNREACH_MS, or TSDB_CVOL_TEST unreach_ms=N (tests only: a report later than the leader's
                           * shrink request, which cluster.c's cut_move holds for, test_cluster cuthold) */
 } M = {.op = PTHREAD_MUTEX_INITIALIZER, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
-       .salvage_cv = PTHREAD_COND_INITIALIZER};
+       .salvage_cv = PTHREAD_COND_INITIALIZER, .restore_cv = PTHREAD_COND_INITIALIZER};
 
 #define say cvolfs_say
 
@@ -318,6 +325,80 @@ static uint64_t cvol_mono_ns(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* P3 (E42): returns 1 if v<N> is already installed on disk with matching rid (finishing any SNAPDONE swap first),
+ * else 0 with chosen target disk root and store_id populated so rep[0] can hold MV_RESTORING until VOLCMD_RESTORE. */
+static int check_restore_installed(const struct cluster_vol_rec *r, char root_out[PATH_MAX], uint8_t sid_out[16])
+{
+    root_out[0] = '\0';
+    memset(sid_out, 0, 16);
+    struct cvolfs_disk *disks = calloc(DISKS_MAX, sizeof *disks);
+    if (!disks) {
+        snprintf(root_out, PATH_MAX, "%s", M.dir);
+        return 0;
+    }
+    int nd = build_cvolfs_disks(disks, DISKS_MAX, r->number);
+    for (int i = 0; i < nd; i++) {
+        if (!cvolfs_disk_scannable(&disks[i], r->log_on_hdd))
+            continue;
+        (void)snap_leftovers(disks[i].path, r->number);
+        char vdir[PATH_MAX + 32];
+        snprintf(vdir, sizeof vdir, "%s/v%" PRIu32, disks[i].path, r->number);
+        int dfd = open(vdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd < 0)
+            continue;
+        struct replfile *rf = NULL;
+        struct replfile_state st;
+        memset(&st, 0, sizeof st);
+        bool torn = false;
+        int rc = replfile_load(dfd, &rf, &st, &torn);
+        close(dfd);
+        if (rf)
+            replfile_close(rf);
+        int match = (rc == 0 && st.rid == r->rid);
+        replfile_state_free(&st);
+        if (match) {
+            snprintf(root_out, PATH_MAX, "%s", disks[i].path);
+            memcpy(sid_out, disks[i].store_id, 16);
+            free(disks);
+            return 1;
+        }
+    }
+    int pick = cvolfs_pick_disk(disks, nd, r->young_move_pct, r->log_on_hdd);
+    if (pick >= 0 && pick < nd) {
+        snprintf(root_out, PATH_MAX, "%s", disks[pick].path);
+        memcpy(sid_out, disks[pick].store_id, 16);
+    } else {
+        snprintf(root_out, PATH_MAX, "%s", M.dir);
+    }
+    free(disks);
+    return 0;
+}
+
+static void hold_restoring(const struct cluster_vol_rec *r, const char *disk_root, const uint8_t store_id[16])
+{
+    int rc = tsdb_cvol_declare(M.t, r->number, r->name);
+    if (rc != 0)
+        say("volume %" PRIu32 " (%s): cannot declare for restore: %s", r->number, r->name, tsdb_strerror(rc));
+    struct mvol m;
+    memset(&m, 0, sizeof m);
+    m.number = r->number;
+    m.state = MV_RESTORING;
+    m.epoch = r->epoch;
+    m.rec_rid = r->rid;
+    m.rec_is_leader = 1;
+    snprintf(m.disk_root, sizeof m.disk_root, "%s", disk_root && disk_root[0] ? disk_root : M.dir);
+    memcpy(m.store_id, store_id, 16);
+    pthread_mutex_lock(&M.mu);
+    struct mvol *old = mv_get(r->number);
+    if (old)
+        *old = m;
+    else if (M.nvols < CLUSTER_REPORT_VOLS)
+        M.vols[M.nvols++] = m;
+    pthread_mutex_unlock(&M.mu);
+    say("volume %" PRIu32 " (%s): awaiting restore install on %s (UNAVAILABLE RECOVERING)", r->number, r->name,
+        m.disk_root);
 }
 
 /* step 1 and 2 for a record not seen yet (the disk side is cvolfs_prepare_disks); the new state under mu */
@@ -585,7 +666,17 @@ static void *mgr_main(void *arg)
                 cvolset_record(CVS_NAMED, r->number, r);
             else if (mrid && r->rid && r->rid != mrid && cvolset_record(CVS_RESET, r->number, r) == CVS_AGAIN)
                 st = forget(r->number, st);
-            if (st == MV_NONE || st == MV_REPREP)
+            if (st == MV_NONE && r->restore_active && r->leader == M.self) {
+                char droot[PATH_MAX];
+                uint8_t dsid[16];
+                if (check_restore_installed(r, droot, dsid))
+                    prepare(r);
+                else
+                    hold_restoring(r, droot, dsid);
+            } else if (st == MV_RESTORING) {
+                if (!r->restore_active)
+                    prepare(r);
+            } else if (st == MV_NONE || st == MV_REPREP)
                 prepare(r);
             else if (st == MV_OPEN && !M.writes) {
                 repld_update(r);
@@ -728,7 +819,7 @@ static void on_report(void *arg, struct cluster_report *out)
         const struct mvol *m = &M.vols[i];
         /* a refused volume (no valid REPL, an older copy, a failed open) is LOCAL_FAULT, D13: when this server leads
          * it, nothing else would tell the group (the server is up, and no driver runs to resign) */
-        if (m->state == MV_NONE || (m->state == MV_REFUSED && M.mutant == 4))
+        if (m->state == MV_NONE || m->state == MV_RESTORING || (m->state == MV_REFUSED && M.mutant == 4))
             continue;
         struct cluster_vol_report *v = &out->vols[out->nvols++];
         v->volume = m->number;
@@ -888,8 +979,9 @@ void cvol_disks_ready(void)
     pthread_mutex_unlock(&M.mu);
 }
 
-/* Forward declaration for cvol_start(). */
+/* Forward declarations for cvol_start(). */
 static void cvol_salvage_run(void *arg, uint32_t vol, uint32_t flags, cluster_salvage_done_fn done, void *cb_arg);
+static void cvol_volcmd(void *arg, const struct cluster_volcmd *c, uint32_t from);
 
 int cvol_start(tsdb *t, const char *dir)
 {
@@ -962,7 +1054,7 @@ int cvol_start(tsdb *t, const char *dir)
     cluster_set_volume_watch(on_watch, NULL);
     cluster_set_fence_handler(repld_fence, NULL);
     cluster_set_drv_counts(repld_transfer_counts);
-    cluster_set_volcmd_handler(repld_volcmd, NULL);
+    cluster_set_volcmd_handler(cvol_volcmd, NULL);
     cluster_set_salvage_handler(cvol_salvage_run, NULL);
     cluster_set_reporter(on_report, NULL);
     return 0;
@@ -981,11 +1073,12 @@ int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, i
         if (M.recs[i].number == v)
             r = &M.recs[i];
     int st = m ? m->state : MV_NONE;
-    if (!r || (st != MV_OPEN && st != MV_WAIT && st != MV_REFUSED)) {
+    if (!r || (st != MV_OPEN && st != MV_WAIT && st != MV_REFUSED && st != MV_RESTORING)) {
         pthread_mutex_unlock(&M.mu);
         pthread_mutex_unlock(&M.op);
         return CVOL_NOT_TAKEN;
     }
+    int was_restoring = (st == MV_RESTORING);
     memcpy(id.volume_uuid, r->uuid, 16);
     memcpy(id.cluster_uuid, r->cluster, 16);
     id.node = M.self;
@@ -1003,8 +1096,13 @@ int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, i
     pthread_mutex_lock(&M.op);
     pthread_mutex_lock(&M.mu);
     if ((m = mv_get(v)) != NULL) {
-        m->state = MV_REPREP; /* steps 1-3 again on the next push, as for a new record */
-        m->installed = rc == 0;
+        if (was_restoring && rc != 0) {
+            m->state = MV_RESTORING;
+            m->installed = 0;
+        } else {
+            m->state = MV_REPREP; /* steps 1-3 again on the next push, as for a new record */
+            m->installed = rc == 0;
+        }
     }
     M.dirty = 1;
     pthread_cond_signal(&M.cv);
@@ -1361,6 +1459,152 @@ static void cvol_salvage_run(void *arg, uint32_t vol, uint32_t flags, cluster_sa
     pthread_attr_destroy(&attr);
 }
 
+struct cvol_restore_job {
+    struct cluster_volcmd cmd;
+    uint32_t from;
+};
+
+struct cvol_restore_inst_ctx {
+    const struct cluster_volcmd *cmd;
+    char root[PATH_MAX];
+    char err[256];
+};
+
+static int cvol_restore_inst_fn(void *ctx, const struct snap_ident *id, int had_engine, uint64_t log_end)
+{
+    (void)had_engine;
+    (void)log_end;
+    struct cvol_restore_inst_ctx *ic = ctx;
+    return restore_install_vol(ic->root, ic->cmd->volume, ic->cmd->restore_dir, ic->cmd->restore_uuid,
+                               ic->cmd->epoch, id, ic->err, sizeof ic->err);
+}
+
+static void restore_busy_clear_locked(uint32_t vol)
+{
+    for (uint32_t i = 0; i < M.nrestore_busy; i++) {
+        if (M.restore_busy[i] == vol) {
+            M.restore_busy[i] = M.restore_busy[--M.nrestore_busy];
+            break;
+        }
+    }
+}
+
+static void *cvol_restore_worker(void *arg)
+{
+    struct cvol_restore_job *j = arg;
+    struct cluster_volcmd cmd = j->cmd;
+    uint32_t from = j->from;
+    free(j);
+
+    struct cvol_restore_inst_ctx ic;
+    memset(&ic, 0, sizeof ic);
+    ic.cmd = &cmd;
+
+    int rc = CVOL_NOT_TAKEN;
+    for (int tries = 0; tries < 50; tries++) {
+        pthread_mutex_lock(&M.mu);
+        if (M.stop || (cmd.node && cmd.node != M.self)) {
+            pthread_mutex_unlock(&M.mu);
+            break;
+        }
+        const struct mvol *m = mv_get(cmd.volume);
+        int st = m ? m->state : MV_NONE;
+        uint64_t mrid = m ? m->rec_rid : 0;
+        if (m && m->disk_root[0])
+            snprintf(ic.root, sizeof ic.root, "%s", m->disk_root);
+        else
+            snprintf(ic.root, sizeof ic.root, "%s", M.dir);
+        pthread_mutex_unlock(&M.mu);
+
+        if (cmd.arg && mrid && mrid != cmd.arg)
+            break; /* stale command for another replica identity */
+        if ((st == MV_OPEN || st == MV_WAIT) && (!cmd.arg || mrid == cmd.arg)) {
+            rc = 0; /* already installed */
+            break;
+        }
+        if (st == MV_RESTORING && (!cmd.arg || mrid == cmd.arg)) {
+            rc = cvol_install(cmd.volume, cvol_restore_inst_fn, &ic);
+            break;
+        }
+        usleep(20000);
+    }
+
+    if (rc != CVOL_NOT_TAKEN) {
+        if (rc == 0)
+            say("volume %" PRIu32 ": restored from backup %" PRIu64 " into %s", cmd.volume, cmd.epoch, ic.root);
+        else
+            say("volume %" PRIu32 ": restore install failed: %s", cmd.volume,
+                ic.err[0] ? ic.err : tsdb_strerror(rc));
+        struct cluster_vmsg vm;
+        memset(&vm, 0, sizeof vm);
+        vm.kind = CL_VMSG_RESTORE_DONE;
+        vm.volume = cmd.volume;
+        vm.epoch = cmd.epoch;
+        vm.rid = cmd.arg;
+        vm.start = (uint64_t)(int64_t)rc;
+        vm.to = from;
+        cluster_vol_msg(&vm);
+    }
+
+    pthread_mutex_lock(&M.mu);
+    restore_busy_clear_locked(cmd.volume);
+    M.restore_active--;
+    if (M.restore_active == 0)
+        pthread_cond_broadcast(&M.restore_cv);
+    pthread_mutex_unlock(&M.mu);
+    return NULL;
+}
+
+static void cvol_volcmd(void *arg, const struct cluster_volcmd *c, uint32_t from)
+{
+    if (!c || c->kind != CL_VOLCMD_RESTORE) {
+        repld_volcmd(arg, c, from);
+        return;
+    }
+    pthread_mutex_lock(&M.mu);
+    if (M.stop || !M.started) {
+        pthread_mutex_unlock(&M.mu);
+        return;
+    }
+    for (uint32_t i = 0; i < M.nrestore_busy; i++) {
+        if (M.restore_busy[i] == c->volume) {
+            pthread_mutex_unlock(&M.mu);
+            return; /* already installing this volume */
+        }
+    }
+    if (M.nrestore_busy >= CLUSTER_REPORT_VOLS) {
+        pthread_mutex_unlock(&M.mu);
+        return;
+    }
+    struct cvol_restore_job *j = calloc(1, sizeof *j);
+    if (!j) {
+        pthread_mutex_unlock(&M.mu);
+        return;
+    }
+    j->cmd = *c;
+    j->from = from;
+    M.restore_busy[M.nrestore_busy++] = c->volume;
+    M.restore_active++;
+    pthread_mutex_unlock(&M.mu);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    if (pthread_create(&th, &attr, cvol_restore_worker, j) != 0) {
+        pthread_attr_destroy(&attr);
+        free(j);
+        pthread_mutex_lock(&M.mu);
+        restore_busy_clear_locked(c->volume);
+        M.restore_active--;
+        if (M.restore_active == 0)
+            pthread_cond_broadcast(&M.restore_cv);
+        pthread_mutex_unlock(&M.mu);
+        return;
+    }
+    pthread_attr_destroy(&attr);
+}
+
 void cvol_stop(void)
 {
     if (!M.started)
@@ -1371,6 +1615,8 @@ void cvol_stop(void)
     pthread_cond_signal(&M.cv);
     while (M.salvage_active > 0)
         pthread_cond_wait(&M.salvage_cv, &M.mu);
+    while (M.restore_active > 0)
+        pthread_cond_wait(&M.restore_cv, &M.mu);
     pthread_mutex_unlock(&M.mu);
     pthread_join(M.th, NULL);
     pthread_mutex_lock(&M.op); /* an install inside repld_close is waited for; later ones take nothing */

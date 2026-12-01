@@ -111,6 +111,7 @@
 #include "raft/raft.h"
 #include "raft/raft_log.h"
 #include "raft/raft_wire.h"
+#include "restore.h"
 #include "tsdb_crypto.h"
 #include "tsdb_protocol.h"
 
@@ -4052,6 +4053,7 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
             }
         }
     }
+    uint8_t prev_restore_active = m->restore_active;
     if (type == RAFT_ENTRY_NORMAL) {
         if (meta_apply(m, index, term, data, len, rcs, sizeof rcs / sizeof rcs[0]) != META_OK) {
             free(pre_m);
@@ -4072,6 +4074,8 @@ static void apply_entry(struct meta_state *m, int own, uint64_t index, uint64_t 
             for (size_t i = 1; i < sizeof rcs / sizeof rcs[0]; i++)
                 if (rcs[i] != META_OK)
                     say("entry %" PRIu64 " secondary op %zu refused: %s", index, i, meta_strerror(rcs[i]));
+        if (own)
+            restore_on_applied(m, prev_restore_active);
     } else {
         meta_apply_other(m, index, term, type == RAFT_ENTRY_CONFIG ? data : NULL,
                          type == RAFT_ENTRY_CONFIG ? len : 0);
@@ -5926,8 +5930,8 @@ static struct place_vol_log *build_place_vol_logs(uint64_t now, uint32_t *nvl_ou
     return vl;
 }
 
-/* Initial log-replica placement for VOLUME_ADD: delegates to pure server/place.c (r9-plan, r13-place). */
-static int cl_place_volume(uint32_t n, uint64_t now, uint32_t *nodes)
+/* Initial log-replica placement for VOLUME_ADD / VOLUME_RESTORE: delegates to pure server/place.c (r9-plan, r13-place). */
+int cl_place_volume(uint32_t n, uint64_t now, uint32_t *nodes)
 {
     uint32_t nm = 0, nr = 0;
     struct place_member *pm = build_place_members(now, &nm, NULL, NULL);
@@ -5951,8 +5955,8 @@ static int cl_place_volume(uint32_t n, uint64_t now, uint32_t *nodes)
     return rc;
 }
 
-/* Initial EC stripe-group placement for VOLUME_ADD_EC: delegates to pure server/place.c (r9-plan, r13-place, E9, D20). */
-static int cl_place_stripe(uint32_t ns, uint64_t now, uint32_t *stripe, uint32_t *qualify)
+/* Initial EC stripe-group placement for VOLUME_ADD_EC / VOLUME_RESTORE: delegates to pure server/place.c. */
+int cl_place_stripe(uint32_t ns, uint64_t now, uint32_t *stripe, uint32_t *qualify)
 {
     uint32_t nm = 0, nr = 0;
     struct place_member *pm = build_place_members(now, &nm, NULL, NULL);
@@ -6917,7 +6921,7 @@ static void admin_volume_gc_resume(struct conn *c, uint32_t reqid, struct rd *r)
         return;
     }
     const struct meta_volume *v = meta_volume(&C.sm, number);
-    if (!v || v->redundancy != META_RED_EC) {
+    if (!v || (v->redundancy != META_RED_EC && v->nstripe == 0 && !v->gc_suspended)) {
         admin_reply(c->serial, reqid, v ? META_ERR_INVALID : META_ERR_NOTFOUND, NULL, 0);
         return;
     }
@@ -7234,6 +7238,8 @@ static void on_admin(struct conn *c, struct rd *r)
     case CLUSTER_OP_DISK_CLASS: r4_admin(c, reqid, r, cnode_disk_class_admin); break;
     case CLUSTER_OP_VOLUME_REDUNDANCY: r4_admin(c, reqid, r, credund_admin); break;
     case CLUSTER_OP_VOLUME_SALVAGE: admin_volume_salvage(c, reqid, r); break;
+    case CLUSTER_OP_RESTORE: r4_admin(c, reqid, r, restore_admin); break;
+    case CLUSTER_OP_RESTORE_STATUS: r4_admin(c, reqid, r, restore_status_admin); break;
     case CLUSTER_OP_STATUS: {
         struct buf b = {0};
         put_status(&b);
@@ -8482,6 +8488,7 @@ static void vol_watch_duty(void)
             r->ec_m = v->ec_m;
             r->nstripe = v->nstripe;
             r->stripe_version = v->stripe_version;
+            r->restore_active = C.sm.restore_active;
             for (uint32_t j = 0; hold && j < nprev; j++) /* drop_fence_file: a volume this server led stays so here */
                 if (prev[j].number == r->number && prev[j].leader == C.id && r->epoch > prev[j].epoch) {
                     *r = prev[j];
@@ -9171,6 +9178,10 @@ static void volmsg_in(uint32_t from, const struct cluster_vmsg *m)
             ctr_ready(from, m);
         return;
     }
+    if (m->kind == CL_VMSG_RESTORE_DONE) {
+        restore_on_vmsg(from, m);
+        return;
+    }
     if (m->kind == CL_VMSG_RESIGN) {
         const struct meta_volume *v = meta_volume(&C.sm, m->volume);
         struct vstate *vs = v && v->leader == from && v->epoch == m->epoch ? vs_find(m->volume) : NULL;
@@ -9261,7 +9272,11 @@ static void on_volcmd(struct conn *c, struct rd *r)
     m.epoch = get64(r);
     m.node = get32(r);
     m.arg = get64(r);
-    if (r->bad) {
+    if (m.kind == CL_VOLCMD_RESTORE) {
+        getn(r, m.restore_uuid, 16);
+        getstr(r, m.restore_dir, sizeof m.restore_dir);
+    }
+    if (r->bad || r->off != r->len) {
         c->dead = 1;
         return;
     }
@@ -9285,6 +9300,10 @@ int cl_volcmd_send(uint32_t node, const struct cluster_volcmd *m)
     put64(&C.fb, m->epoch);
     put32(&C.fb, m->node);
     put64(&C.fb, m->arg);
+    if (m->kind == CL_VOLCMD_RESTORE) {
+        put(&C.fb, m->restore_uuid, 16);
+        putstr(&C.fb, m->restore_dir);
+    }
     frame_end(&C.fb);
     conn_send(c, 0);
     return 0;
@@ -9652,6 +9671,8 @@ static void promote_duty(uint64_t now)
             g_vs[i].resigned = 0;
         return;
     }
+    if (C.sm.restore_active)
+        return; /* never promote an empty follower over rep[0] while restore-data is installing */
     if (g_held.due_ns && now >= g_held.due_ns) {
         g_held.due_ns = 0;
         grant_propose(&g_held.g, 0);
@@ -10443,7 +10464,7 @@ static void dev_fast_rebuild_duty(uint64_t now)
  * time). Waits until the Raft leader is settled (same wait as member_states) before proposing OUT or moves. */
 static void place_duty(uint64_t now)
 {
-    if (!C.r || raft_get_role(C.r) != RAFT_LEADER || !C.sm.initialised || !leader_settled(now))
+    if (!C.r || raft_get_role(C.r) != RAFT_LEADER || !C.sm.initialised || !leader_settled(now) || C.sm.restore_active)
         return;
     struct timespec ts;
     uint64_t wall_ms = clock_gettime(CLOCK_REALTIME, &ts) == 0
@@ -10587,6 +10608,7 @@ static void leader_duties(uint64_t now)
     cmove_duty(now);
     credund_duty(now); /* R10 (r10-driver): redundancy conversion state machine */
     cheal_duty(now); /* R12 (D8): automatic transfer/reset for DAMAGED replicas */
+    restore_duty(now); /* P3 (E42): disaster-recovery restore-data orchestrator */
     if (leader_settled(now))
         dev_fast_rebuild_duty(now);
     if (C.volcmd_file && cl_leading())
@@ -11213,6 +11235,7 @@ void cluster_stop(void)
     ssize_t w = write(C.stop_pipe[1], "x", 1);
     (void)w;
     pthread_join(C.th, NULL);
+    restore_stop();
     cheal_stop();
     g_vh_valid = 0;
     if (C.fill_th_on) {
@@ -11337,27 +11360,76 @@ const char *cl_leader_peer(void) { return leader_peer(); }
 
 const struct meta_state *cl_meta(void) { return &C.sm; }
 
+const char *cl_state_dir(void) { return C.metadir; }
+
 int cl_leader_settled(uint64_t now) { return leader_settled(now); }
 
-int cl_vol_health(uint32_t node, uint32_t vol, uint64_t now, uint64_t *rid_out)
+static const struct cluster_report *cl_own_report(uint64_t now)
 {
     static struct cluster_report own;
     static uint64_t own_now;
+    if (!g_vh_valid || own_now != now) {
+        memset(&own, 0, sizeof own);
+        if (g_reporter)
+            g_reporter(g_reporter_arg, &own);
+        own_now = now;
+        g_vh_valid = 1;
+    }
+    return &own;
+}
+
+int cl_vol_role(uint32_t node, uint32_t vol, uint64_t now)
+{
+    if (node == C.id) {
+        const struct cluster_report *own = cl_own_report(now);
+        for (uint32_t j = 0; j < own->nvols && j < CLUSTER_REPORT_VOLS; j++)
+            if (own->vols[j].volume == vol)
+                return (int)own->vols[j].role;
+        return -1;
+    }
+    if (!heard_fresh(node, now))
+        return -1;
+    const struct heard *h = heard_get(node);
+    for (uint32_t j = 0; h && j < h->nvols; j++)
+        if (h->vols[j].v.volume == vol)
+            return (int)h->vols[j].v.role;
+    return -1;
+}
+
+uint64_t cl_member_incarnation(uint32_t node)
+{
+    if (node == C.id)
+        return C.incarnation;
+    const struct heard *h = heard_get(node);
+    if (h && h->inc)
+        return h->inc;
+    const struct meta_member *m = meta_member(&C.sm, node);
+    return m ? m->incarnation : 0;
+}
+
+#ifdef TSDB_TEST_HOOKS
+void cl_set_uuid_mutant(const uint8_t uuid[16])
+{
+    if (!uuid)
+        return;
+    pthread_mutex_lock(&self_mu);
+    memcpy(C.uuid, uuid, 16);
+    pthread_mutex_unlock(&self_mu);
+    (void)node_save();
+}
+#endif
+
+int cl_vol_health(uint32_t node, uint32_t vol, uint64_t now, uint64_t *rid_out)
+{
     if (rid_out)
         *rid_out = 0;
     if (node == C.id) {
-        if (!g_vh_valid || own_now != now) {
-            memset(&own, 0, sizeof own);
-            if (g_reporter)
-                g_reporter(g_reporter_arg, &own);
-            own_now = now;
-            g_vh_valid = 1;
-        }
-        for (uint32_t j = 0; j < own.nvols && j < CLUSTER_REPORT_VOLS; j++) {
-            if (own.vols[j].volume == vol) {
+        const struct cluster_report *own = cl_own_report(now);
+        for (uint32_t j = 0; j < own->nvols && j < CLUSTER_REPORT_VOLS; j++) {
+            if (own->vols[j].volume == vol) {
                 if (rid_out)
-                    *rid_out = own.vols[j].rid;
-                return (int)own.vols[j].health;
+                    *rid_out = own->vols[j].rid;
+                return (int)own->vols[j].health;
             }
         }
         return -1;

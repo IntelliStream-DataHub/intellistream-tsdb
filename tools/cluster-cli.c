@@ -18,6 +18,7 @@
 #include "meta.h"
 #include "place.h"
 #include "raft/raft.h"
+#include "restore.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -27,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 int cluster_cli(int argc, char **argv);                                      /* tools/tsdb-cli.c */
 int cluster_user_cli(int argc, char **argv);                                 /* tools/cluster-user-cli.c */
@@ -65,6 +67,7 @@ static const char cl_help[] =
     "       tsdb cluster settings show [--json] PEER --secret-file F\n"
     "       tsdb cluster settings set PEER [--version N] KEY=VALUE... --secret-file F\n"
     "       tsdb cluster balance PEER [--apply] --secret-file F\n"
+    "       tsdb cluster restore-data PEER --from DIR [--cluster-uuid UUID] [--id ID] [--redundancy R] --secret-file F\n"
     "       tsdb cluster user add|passwd|drop|grant|revoke|list|import PEER ... --secret-file F\n"
     "       tsdb cluster help [VERB]\n"
     "\n"
@@ -1520,6 +1523,13 @@ static void print_status_summary_text(const struct cluster_status *st)
                                                           : "lease",
                m.set.read_barrier ? "on" : "off", m.set.lease_s, m.restore_gen);
     if (m.initialised) {
+        uint8_t rfu[16];
+        uint64_t rfid = 0;
+        if (meta_restored_from(&m, rfu, &rfid)) {
+            char rfu_hex[33];
+            hex16(rfu, rfu_hex);
+            printf("restored_from %s backup %" PRIu64 "%s\n", rfu_hex, rfid, m.restore_active ? " (restoring)" : "");
+        }
         printf("replicated lease_ms %" PRIu32 " drift_ppm %" PRIu32 " unanswered_ms %" PRIu32
                " commit_interval_ms %" PRIu32 " repl_retain_mb %" PRIu32 " repl_retain_s %" PRIu32
                " idle_seal_ms %" PRIu32 " rebuild_mb_s %" PRIu32 " rebuild_max %" PRIu32 " transfer_wait_ms %" PRIu32
@@ -1778,9 +1788,18 @@ static void print_status_summary_json(const struct cluster_status *st)
         char u[33];
         hex16(m.uuid, u);
         printf("  \"cluster\": {\"uuid\": \"%s\", \"initialised\": %s, \"mode\": \"%s\", \"restore_gen\": %" PRIu64
-               ", \"settings_version\": %" PRIu64 "},\n",
+               ", \"settings_version\": %" PRIu64,
                u, m.initialised ? "true" : "false", m.mode == META_MODE_SHARED ? "shared" : "replicated",
                m.restore_gen, m.settings_version);
+        uint8_t rfu[16];
+        uint64_t rfid = 0;
+        if (meta_restored_from(&m, rfu, &rfid)) {
+            char rfu_hex[33];
+            hex16(rfu, rfu_hex);
+            printf(", \"restored_from\": {\"cluster_uuid\": \"%s\", \"backup_id\": %" PRIu64 ", \"active\": %s}",
+                   rfu_hex, rfid, m.restore_active ? "true" : "false");
+        }
+        fputs("},\n", stdout);
     } else {
         fputs("  \"cluster\": null,\n", stdout);
     }
@@ -2435,6 +2454,9 @@ struct cl_ctx {
     int have_set_ver;
     uint32_t bal_flags;
     uint32_t salvage_flags;
+
+    /* restore-data */
+    struct cluster_restore_req restore_req;
 };
 
 typedef int (*cl_parse_flag_fn)(struct cl_ctx *ctx, int argc, char **argv, int *idx);
@@ -3510,6 +3532,225 @@ static int enc_disk_class(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *
     return 0;
 }
 
+static const char help_restore_data[] =
+    "usage: tsdb cluster restore-data PEER --from DIR [--cluster-uuid UUID] [--id ID]\n"
+    "                                 [--redundancy replicas=N|ec=K+M] --secret-file F\n"
+    "\n"
+    "  Restore a verified physical backup from DIR into a newly initialised empty cluster (0 volumes).\n"
+    "  Preserves volume numbers and names (keeping 64-bit series IDs intact), keeps the new cluster's\n"
+    "  identity, leaves orphan collection suspended until `volume gc resume`, and waits until every\n"
+    "  volume is installed on its epoch-1 leader and RESTORE_END commits.\n";
+
+static int parse_flag_restore_data(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    int i = *idx;
+    if (!strcmp(argv[i], "--from")) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "tsdb cluster restore-data: --from requires a directory path\n");
+            return -1;
+        }
+        const char *d = argv[++i];
+        if (!d[0] || strlen(d) >= META_BACKUP_DIR_MAX) {
+            fprintf(stderr, "tsdb cluster restore-data: invalid --from path\n");
+            return -1;
+        }
+        snprintf(ctx->restore_req.dir, sizeof ctx->restore_req.dir, "%s", d);
+        *idx = i;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--cluster-uuid")) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "tsdb cluster restore-data: --cluster-uuid requires 32 hex chars\n");
+            return -1;
+        }
+        if (parse_store_hex(argv[++i], ctx->restore_req.cluster_uuid) != 0)
+            return -1;
+        ctx->restore_req.has_uuid = 1;
+        *idx = i;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--id")) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "tsdb cluster restore-data: --id requires a backup id\n");
+            return -1;
+        }
+        const char *s = argv[++i];
+        char *end = NULL;
+        errno = 0;
+        unsigned long long v = strtoull(s, &end, 10);
+        if (!s[0] || !isdigit((unsigned char)s[0]) || *end || errno == ERANGE || v == 0) {
+            fprintf(stderr, "tsdb cluster restore-data: --id %s: expected a positive integer\n", s);
+            return -1;
+        }
+        ctx->restore_req.backup_id = (uint64_t)v;
+        *idx = i;
+        return 1;
+    }
+    if (!strcmp(argv[i], "--redundancy")) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "tsdb cluster restore-data: --redundancy requires replicas=N or ec=K+M\n");
+            return -1;
+        }
+        const char *rv = argv[++i];
+        char *end = NULL;
+        if (!strncmp(rv, "replicas=", 9)) {
+            uint32_t nr = 0;
+            if (num("replicas=", rv + 9, &nr) != 0 || nr > META_REPLICAS_MAX) {
+                fprintf(stderr, "tsdb cluster restore-data: %s: expected replicas=1..%d\n", rv, META_REPLICAS_MAX);
+                return -1;
+            }
+            ctx->restore_req.red_override = RESTORE_RED_REPLICAS;
+            ctx->restore_req.replicas = nr;
+            ctx->restore_req.ec_k = 0;
+            ctx->restore_req.ec_m = 0;
+        } else if (!strncmp(rv, "ec=", 3)) {
+            unsigned long k = strtoul(rv + 3, &end, 10), m = 0;
+            int ok = end != rv + 3 && *end == '+' && isdigit((unsigned char)rv[3]);
+            if (ok) {
+                const char *ms = end + 1;
+                m = strtoul(ms, &end, 10);
+                ok = end != ms && !*end && isdigit((unsigned char)ms[0]);
+            }
+            if (!ok || k < 1 || k > META_EC_K_MAX || m < 1 || m > META_EC_M_MAX) {
+                fprintf(stderr, "tsdb cluster restore-data: %s: expected ec=K+M with K 1..%d and M 1..%d\n", rv,
+                        META_EC_K_MAX, META_EC_M_MAX);
+                return -1;
+            }
+            ctx->restore_req.red_override = RESTORE_RED_EC;
+            ctx->restore_req.ec_k = (uint8_t)k;
+            ctx->restore_req.ec_m = (uint8_t)m;
+            ctx->restore_req.replicas = (uint32_t)(m + 1);
+        } else {
+            fprintf(stderr, "tsdb cluster restore-data: %s: expected replicas=N or ec=K+M\n", rv);
+            return -1;
+        }
+        *idx = i;
+        return 1;
+    }
+    return 0;
+}
+
+static int enc_restore_data(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    if (!ctx->restore_req.dir[0]) {
+        fprintf(stderr, "tsdb cluster restore-data: --from DIR is required\n");
+        return 2;
+    }
+    ctx->peer = ctx->pos[0];
+    size_t n = cluster_restore_encode(&ctx->restore_req, req, cap);
+    if (n == 0) {
+        fprintf(stderr, "tsdb cluster restore-data: request encoding failed\n");
+        return 1;
+    }
+    *req_len = n;
+    return 0;
+}
+
+static int prt_restore_data(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
+{
+    if (len > 0)
+        printf("%.*s\n", (int)len, (const char *)reply);
+    fflush(stdout);
+
+    uint8_t *last_vstate = NULL;
+    uint32_t last_nvols = 0;
+    char target[META_ADDR_MAX + 1];
+    snprintf(target, sizeof target, "%s", ctx->target);
+    int errs = 0;
+
+    for (;;) {
+        usleep(200000);
+        int rc = 0;
+        uint8_t *srep = NULL;
+        size_t slen = 0;
+        char err[512];
+        if (cluster_admin(target, ctx->secret, ctx->slen, CLUSTER_OP_RESTORE_STATUS, NULL, 0, 10000, &rc, &srep, &slen,
+                          err, sizeof err) != 0) {
+            if (++errs > 150) {
+                fprintf(stderr, "tsdb cluster restore-data: lost contact polling status: %s\n", err);
+                free(last_vstate);
+                return 1;
+            }
+            /* Fall back to original peer in case the leader restarted. */
+            if (strcmp(target, ctx->peer) != 0)
+                snprintf(target, sizeof target, "%s", ctx->peer);
+            continue;
+        }
+        if (rc == CLUSTER_ERR_NOTLEADER || rc == CLUSTER_ERR_RETRY) {
+            if (rc == CLUSTER_ERR_NOTLEADER && slen > 0 && slen < sizeof target) {
+                memcpy(target, srep, slen);
+                target[slen] = '\0';
+            } else if (strcmp(target, ctx->peer) != 0) {
+                snprintf(target, sizeof target, "%s", ctx->peer);
+            }
+            free(srep);
+            if (++errs > 150) {
+                fprintf(stderr, "tsdb cluster restore-data: timed out polling status: %s\n", cluster_strerror(rc));
+                free(last_vstate);
+                return 1;
+            }
+            continue;
+        }
+        if (rc != 0) {
+            fprintf(stderr, "tsdb cluster restore-data: status error: %s\n", cluster_strerror(rc));
+            free(srep);
+            free(last_vstate);
+            return 1;
+        }
+        errs = 0;
+        struct cluster_restore_status st;
+        if (cluster_restore_status_decode(srep, slen, &st) != 0) {
+            fprintf(stderr, "tsdb cluster restore-data: malformed status reply\n");
+            free(srep);
+            free(last_vstate);
+            return 1;
+        }
+        free(srep);
+
+        if (st.nvols > 0 && st.nvols != last_nvols) {
+            uint8_t *nv = realloc(last_vstate, st.nvols);
+            if (nv) {
+                memset(nv, 0xff, st.nvols);
+                last_vstate = nv;
+                last_nvols = st.nvols;
+            }
+        }
+        for (uint32_t i = 0; i < st.nvols; i++) {
+            const struct cluster_restore_vol_status *v = &st.vols[i];
+            if (!last_vstate || i >= last_nvols || last_vstate[i] != v->vstate) {
+                if (last_vstate && i < last_nvols)
+                    last_vstate[i] = v->vstate;
+                printf("  volume %" PRIu32 " (%s): %s (leader node %" PRIu32 ", P=%" PRIu64 ")\n", v->number, v->name,
+                       restore_vol_state_name(v->vstate), v->leader, v->p);
+                fflush(stdout);
+            }
+        }
+        if (st.state == RESTORE_ST_DONE) {
+            char u[33];
+            hex16(st.from_uuid, u);
+            printf("restore complete: backup %" PRIu64 " from %s (%" PRIu32 " volume(s))\n", st.backup_id, u, st.nvols);
+            fflush(stdout);
+            cluster_restore_status_free(&st);
+            free(last_vstate);
+            return 0;
+        }
+        if (st.state == RESTORE_ST_FAILED) {
+            fprintf(stderr, "tsdb cluster restore-data: failed: %s\n",
+                    st.err[0] ? st.err : cluster_strerror(st.err_code));
+            cluster_restore_status_free(&st);
+            free(last_vstate);
+            return 1;
+        }
+        if (st.state == RESTORE_ST_IDLE) {
+            fprintf(stderr, "tsdb cluster restore-data: restore state unexpectedly idle (leader may have failed over before commit; retry restore-data)\n");
+            cluster_restore_status_free(&st);
+            free(last_vstate);
+            return 1;
+        }
+        cluster_restore_status_free(&st);
+    }
+}
+
 static int enc_balance(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
 {
     if (cap < 4)
@@ -3575,6 +3816,8 @@ static const struct cl_verb cl_verbs[] = {
      parse_flag_settings_set, enc_settings_set, prt_text_reply, help_settings_set},
     {{"balance", NULL, NULL}, 1, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_BALANCE, 30000, parse_flag_balance,
      enc_balance, prt_text_reply, help_balance},
+    {{"restore-data", NULL, NULL}, 1, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_RESTORE, 120000, parse_flag_restore_data,
+     enc_restore_data, prt_restore_data, help_restore_data},
 };
 
 static const size_t cl_nverbs = sizeof cl_verbs / sizeof cl_verbs[0];

@@ -103,6 +103,10 @@ enum cluster_admin_op {
     /* R14 (E15, §5.8, D26; r14-salvage): body u32 volume, u32 flags (CLUSTER_SALVAGE_FORCE); runs on the volume
      * leader (or Raft leader when the whole log group is destroyed). Reply: text for the operator. */
     CLUSTER_OP_VOLUME_SALVAGE = 27,
+    /* P3 (E42, §14.3; server/restore.c): disaster-recovery restore-data into a newly initialised cluster.
+     * 28..30 reserved for P1; 31..32 reserved for p3-orch. */
+    CLUSTER_OP_RESTORE = 33,
+    CLUSTER_OP_RESTORE_STATUS = 34,
 };
 enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2 }; /* CLUSTER_OP_VOLUME_MOVE's flags */
 enum { CLUSTER_HOLD_RELEASE = 1 };                      /* CLUSTER_OP_NODE_HOLD's flags */
@@ -269,7 +273,8 @@ int cluster_set_peerlink_kind(int kind, struct peerlink *pl);
  * and sent by the cluster thread, to `to`, or the Raft leader when 0). */
 /* READY (R4 plan D14): a volume leader's planned transfer drained; `epoch` its epoch, `durable` the end every write it
  * admitted lies below and the target acknowledged durable, `rid` the target node (server/ctransfer.c's ctr_ready). */
-enum { CL_VMSG_FENCE_REPLY = 1, CL_VMSG_RESIGN = 2, CL_VMSG_READY = 3 };
+/* 4..5 reserved for p3-orch (CL_VMSG_BACKUP_PIN, CL_VMSG_BACKUP_RESULT). */
+enum { CL_VMSG_FENCE_REPLY = 1, CL_VMSG_RESIGN = 2, CL_VMSG_READY = 3, CL_VMSG_RESTORE_DONE = 6 };
 struct cluster_vmsg {
     uint8_t kind;
     uint32_t volume;
@@ -288,16 +293,25 @@ void cluster_set_fence_handler(cluster_fence_fn fn, void *arg);
  * (the connection's member, or this server for its own) is all a receiver knows of the sender, and a deposed Raft
  * leader's TRANSFER or CANCEL at the volume's current epoch looks like the new one's. The receiving track (r4-transfer,
  * r4-move) must check `from` against the Raft leader it knows, or carry the term or a transfer id in `arg`. */
-enum { CL_VOLCMD_TRANSFER = 1, CL_VOLCMD_DROP_MEMBER = 2, CL_VOLCMD_CANCEL = 3, CL_VOLCMD_CONV_WORK = 4 };
+enum {
+    CL_VOLCMD_TRANSFER = 1,
+    CL_VOLCMD_DROP_MEMBER = 2,
+    CL_VOLCMD_CANCEL = 3,
+    CL_VOLCMD_CONV_WORK = 4,
+    /* 5 reserved for p3-orch (CL_VOLCMD_BACKUP). */
+    CL_VOLCMD_RESTORE = 6,
+};
 /* R10 (E38): returns 1 while cluster members run mixed versions during a rolling upgrade (pauses conversions before
  * the next key; returns 0 until P1 rolling-upgrade version tracking lands, or when test hook overrides). */
 int cluster_versions_mixed(void);
 struct cluster_volcmd {
     uint8_t kind;
     uint32_t volume;
-    uint64_t epoch; /* the volume's epoch the command is for */
+    uint64_t epoch; /* the volume's epoch the command is for (RESTORE: backup_id) */
     uint32_t node;
-    uint64_t arg;
+    uint64_t arg; /* RESTORE: rep[0] rid */
+    uint8_t restore_uuid[16];            /* CL_VOLCMD_RESTORE: source cluster UUID */
+    char restore_dir[META_BACKUP_DIR_MAX]; /* CL_VOLCMD_RESTORE: backup target directory */
 };
 typedef void (*cluster_volcmd_fn)(void *arg, const struct cluster_volcmd *c, uint32_t from);
 void cluster_set_volcmd_handler(cluster_volcmd_fn fn, void *arg);
@@ -357,6 +371,7 @@ struct cluster_vol_rec {
     uint8_t redundancy, ec_k, ec_m;
     uint32_t nstripe;
     uint64_t stripe_version;
+    uint8_t restore_active; /* P3 (E42): 1 between RESTORE_BEGIN and RESTORE_END */
 };
 /* Called on the cluster thread after the metadata copy changed, once the copy holds this run's incarnation (so it
  * holds every REPLICA_OPEN committed before this start), with every replicated volume that names this server (`self`)
