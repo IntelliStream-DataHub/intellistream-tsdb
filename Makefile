@@ -2397,8 +2397,8 @@ jepsen-selftest-5:
 # front of every peer port, nemeses kill, partition, pause, midcommit (crash points, server/crashpt.h) and power
 # (crashfs), workloads meta and kv-local, a checker. One run per nemesis and backend; JEPSEN_SECONDS is the length of
 # each (default 30), JEPSEN_SEED the seed, JEPSEN_NODES the size (default 5). Its directory is per tree, like jepsen's.
-$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h \
-    server/crashpt.h server/users.h src/chunk.h src/disk.h $(CLUSTER_OBJ) $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB)
+$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/jepsen/cluster_backup.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h \
+    server/crashpt.h server/users.h src/bkstore.h src/chunk.h src/disk.h $(CLUSTER_OBJ) $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB)
 	$(CC) $(CFLAGS) -Iclient -Iserver -Isrc -Isrc/raft/compat -Itests -o $@ $< $(CLUSTER_OBJ) $(B)/cvol_check.o \
 	    $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
 # on a disk, never /tmp (a tmpfs: a failing run keeps the state of five nodes there, and a power run never syncs)
@@ -2456,6 +2456,27 @@ jepsen-cluster: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)
 	$(MAKE) --no-print-directory jepsen-cluster-r9
 	$(MAKE) --no-print-directory jepsen-cluster-r13
 	$(MAKE) --no-print-directory jepsen-cluster-r10
+	$(MAKE) --no-print-directory jepsen-cluster-backup
+
+# P3 backup & restore-data Jepsen runs (tests/jepsen/cluster_backup.h, docs/design-cluster-data.md §14.3, E42):
+# Runs `--nemesis backup` on replicas=3 (5 nodes, 30 s) and --ec 4+2 (7 nodes, 45 s, when TSDB_EC is built).
+# Set JEPSEN_BACKUP=none to skip in `make jepsen-cluster`.
+JEPSEN_BACKUP ?=
+.PHONY: jepsen-cluster-backup
+jepsen-cluster-backup: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
+	@if [ "$(JEPSEN_BACKUP)" = none ]; then echo "jepsen-cluster-backup: off (JEPSEN_BACKUP=none)"; exit 0; fi; \
+	for io in $(IO); do \
+	    echo "== tsdbd --io $$io, replicas=3, nemesis backup (P3)"; \
+	    TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb TSDBD_IO=$$io ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR) \
+	        --nodes $(JEPSEN_NODES) --nemesis backup --workload meta,kv --seconds $(call jsec,30) \
+	        --seed $(JEPSEN_SEED) || exit 1; \
+	    if [ -n "$(EC_OBJ)" ]; then \
+	        echo "== tsdbd --io $$io, --ec $(JEPSEN_EC), nemesis backup (P3)"; \
+	        TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb TSDBD_IO=$$io ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR) \
+	            --nodes $(JEPSEN_EC_NODES) --ec $(JEPSEN_EC) --nemesis backup --workload meta,kv --seconds $(call jsec,45) \
+	            --seed $(JEPSEN_SEED) || exit 1; \
+	    fi; \
+	done
 
 # R10 online redundancy conversion under kill and partition (tests/jepsen/cluster_r10.h, §6.4, §11, D26-D29):
 # Starts conversion 30 s into each run across replicas=3:4+2, 4+2:4+3 and 4+2:replicas=3 (--io epoll on nodes >= 2).
@@ -2571,9 +2592,11 @@ jepsen-release-set-selftest: $(B)/jepsen_cluster
 	            echo "jepsen-release-set-selftest: geometry $$g missing from --release-set"; exit 1; fi; done; \
 	    ./$(B)/jepsen_cluster --release-set --check-built >/dev/null || \
 	        { echo "jepsen-release-set-selftest: --release-set --check-built failed"; exit 1; }; \
+	    if ! echo "$$out" | grep -qE '^backup[[:space:]].*[[:space:]]built$$'; then \
+	        echo "jepsen-release-set-selftest: backup is not marked built in --release-set"; exit 1; fi; \
 	    err=$$(./$(B)/jepsen_cluster --release-set --check 2>&1 >/dev/null); rc=$$?; \
-	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing upgrade' || ! echo "$$err" | grep -q 'missing backup' || ! echo "$$err" | grep -q 'missing clockjump'; then \
-	        echo "jepsen-release-set-selftest: --release-set --check did not fail naming upgrade, backup, clockjump on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
+	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing upgrade' || ! echo "$$err" | grep -q 'missing clockjump'; then \
+	        echo "jepsen-release-set-selftest: --release-set --check did not fail naming upgrade, clockjump on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
 	    err=$$(TSDB_JEPSEN_MUTANT=dropnemesis ./$(B)/jepsen_cluster --release-set --check-built 2>&1 >/dev/null); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'built entry mfail'; then \
 	        echo "jepsen-release-set-selftest: TSDB_JEPSEN_MUTANT=dropnemesis --check-built did not fail naming mfail on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
@@ -2581,6 +2604,28 @@ jepsen-release-set-selftest: $(B)/jepsen_cluster
 	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing mfail'; then \
 	        echo "jepsen-release-set-selftest: --mutant dropnemesis --check did not fail naming mfail on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
 	    echo "jepsen-release-set-selftest: ok"
+
+jepsen-backup-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
+	@d=$(SCRATCH)/jepsen-backup-selftest; \
+	if [ "$(SCRATCH)" = "/tmp" ]; then d=$(JEPSEN_CLUSTER_DIR)-backup-selftest; fi; \
+	mkdir -p "$$d"; \
+	j="env TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb ./$(B)/jepsen_cluster --dir $$d"; \
+	echo "== jepsen-backup-selftest: honest replicas=3 (30 s)"; \
+	$$j --nodes 5 --workload meta,kv --nemesis backup --seconds 30 --seed $(JEPSEN_SEED) || { rm -rf "$$d"; exit 1; }; \
+	if [ -n "$(EC_OBJ)" ]; then \
+	    echo "== jepsen-backup-selftest: honest --ec 4+2 (45 s)"; \
+	    $$j --nodes 7 --ec 4+2 --workload meta,kv --nemesis backup --seconds 45 --seed $(JEPSEN_SEED) || { rm -rf "$$d"; exit 1; }; \
+	else echo "jepsen-backup-selftest: honest --ec 4+2 skipped (NO_EC=1)"; fi; \
+	echo "== jepsen-backup-selftest: mutant cutpastp (must fail exit 1)"; \
+	out=$$(TSDB_BKCUT_MUTANT=cutpastp $$j --nodes 5 --workload meta,kv --nemesis backup --seconds 30 --seed $(JEPSEN_SEED) 2>&1); rc=$$?; \
+	if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'FAIL: backup '; then \
+	    echo "jepsen-backup-selftest: cutpastp went unnoticed (rc $$rc)"; echo "$$out" | tail -n 25; rm -rf "$$d"; exit 1; fi; \
+	echo "== jepsen-backup-selftest: mutant skipbyname (must fail exit 1)"; \
+	out=$$(TSDB_BKSTORE_MUTANT=skipbyname $$j --nodes 5 --workload meta,kv --nemesis backup --seconds 30 --seed $(JEPSEN_SEED) 2>&1); rc=$$?; \
+	if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'FAIL: backup '; then \
+	    echo "jepsen-backup-selftest: skipbyname went unnoticed (rc $$rc)"; echo "$$out" | tail -n 25; rm -rf "$$d"; exit 1; fi; \
+	rm -rf "$$d"; \
+	echo "jepsen-backup-selftest: ok"
 
 soak-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
 	bash tests/test_soak_harness.sh
@@ -2994,4 +3039,4 @@ alert-selftest: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
 	tools/check-alerts.sh --selftest
 	B=$(B) tests/alerts/e2e.sh --selftest
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test alert-e2e alert-test alert-selftest
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest jepsen-backup-selftest jepsen-cluster-backup release-gates test-release-gates soak-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test alert-e2e alert-test alert-selftest
