@@ -833,6 +833,7 @@ int ec_swap_reencode(eng *db, part **in, size_t nin, part *out)
             if (nin > 1)
                 memmove(db->parts + base + 1, db->parts + base + nin, (db->nparts - (base + nin)) * sizeof *db->parts);
             db->nparts -= nin - 1;
+            atomic_fetch_add_explicit(&db->parts_gen, 1, memory_order_release);
             if (ecswap_mutant != SWAP_MUT_NOSTATS)
                 stats_ev_add(db, out);
         } else {

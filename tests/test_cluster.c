@@ -44326,6 +44326,730 @@ static void scen_restoreec(void)
 #endif /* TSDB_EC */
 }
 
+/* ---- Helpers and scenario for scen_salvagebackup (P3 p3-salvage, §14.3, D21) ---- */
+#ifdef TSDB_EC
+struct sb_hash_acc {
+    uint64_t count;
+    uint64_t hash;
+    int64_t min_ts;
+    int64_t max_ts;
+};
+
+static int sb_raw_cb(void *ctx, const int64_t *ts, const float *v, size_t n)
+{
+    struct sb_hash_acc *a = ctx;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t buf[12];
+        memcpy(buf, &ts[i], 8);
+        memcpy(buf + 8, &v[i], 4);
+        a->hash = xxh64(buf, sizeof buf, a->hash);
+        if (a->count == 0 || ts[i] < a->min_ts)
+            a->min_ts = ts[i];
+        if (a->count == 0 || ts[i] > a->max_ts)
+            a->max_ts = ts[i];
+        a->count++;
+    }
+    return 0;
+}
+
+static void sb_query_hash(tsdbc *c, tsdb_sid sid, int64_t t0, int64_t t1, struct sb_hash_acc *out, const char *what)
+{
+    memset(out, 0, sizeof *out);
+    int rc = 0;
+    for (uint64_t st = now_ms();; usleep(100000)) {
+        memset(out, 0, sizeof *out);
+        rc = tsdbc_query_raw(c, sid, t0, t1, sb_raw_cb, out);
+        if (rc == 0)
+            return;
+        if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - st > 30000)
+            die("salvagebackup: query %s failed: %s", what, tsdbc_strerror(rc));
+    }
+}
+
+/* Finds the single .ec part for partition `want_key` inside `<nvme_dir>/v<vnum>`, returning 1 if found. */
+static int sb_inspect_ec_part(const char *nvme_dir, uint32_t vnum, int64_t want_key, char name_out[256],
+                              uint8_t oid_out[16], uint16_t *k_out, uint64_t *sv_out)
+{
+    char vdir[PATH_MAX + 64];
+    snprintf(vdir, sizeof vdir, "%s/v%" PRIu32, nvme_dir, vnum);
+    DIR *d = opendir(vdir);
+    if (!d)
+        return 0;
+    int dfd = dirfd(d);
+    int found = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!ec_file_name(e->d_name))
+            continue;
+        part *p = NULL;
+        if (part_open_ec_at(dfd, e->d_name, e->d_name, true, false, &p) != 0)
+            continue;
+        struct ecpart *ep = atomic_load(&p->ec);
+        if (ep && !ep->test_mark && p->partition == want_key) {
+            if (name_out)
+                snprintf(name_out, 256, "%s", e->d_name);
+            if (oid_out)
+                memcpy(oid_out, ep->rec.oid, 16);
+            if (k_out)
+                *k_out = ep->rec.k;
+            if (sv_out)
+                *sv_out = ep->rec.stripe_version;
+            found++;
+        }
+        part_unref(p);
+    }
+    closedir(d);
+    return found;
+}
+#endif
+
+static void scen_salvagebackup(void)
+{
+    scenario("salvagebackup");
+#ifndef TSDB_EC
+    printf("  skipped: this build has no erasure codec (x86-64 only)\n");
+    return;
+#else
+    fwd_on = 1;
+    char args[PATH_MAX * 2 + 256], out[8192];
+
+    /* ---- 1. 7-node cluster (slots 0..6): 0..2 both (nvme+hdd -> 3 log replicas + 3 voters), 3..6 storage (hdd,
+     * epoll on nodes >= 2 per D15), plus 2 replacement storage nodes prepared in slots 7..8 (epoll). ---- */
+    static char sb_nvme[9][PATH_MAX + 64];
+    static char sb_hdd[9][PATH_MAX + 64];
+    static char sb_xa[9][2 * PATH_MAX + 512];
+    for (int i = 0; i < 9; i++) {
+        no_auto_disk[i] = 1;
+        omit_dir[i] = 1;
+        sb_nvme[i][0] = 0;
+        sb_hdd[i][0] = 0;
+        snprintf(sb_hdd[i], sizeof sb_hdd[i], "%s/sb_hdd_%d", base, i);
+        disk_make(sb_hdd[i], "hdd");
+        if (i < 3) {
+            snprintf(sb_nvme[i], sizeof sb_nvme[i], "%s/sb_nvme_%d", base, i);
+            disk_make(sb_nvme[i], "nvme");
+            snprintf(sb_xa[i], sizeof sb_xa[i],
+                     "%s--disk %s:nvme --disk %s:hdd --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 "
+                     "--merge-idle-s 1 --flush-interval-ms 200",
+                     i >= 2 ? "--io epoll " : "", sb_nvme[i], sb_hdd[i]);
+        } else {
+            snprintf(sb_xa[i], sizeof sb_xa[i],
+                     "--io epoll --disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+                     "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+                     sb_hdd[i]);
+        }
+        xargs[i] = sb_xa[i];
+        penv[i] = "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0";
+    }
+    int init_idxs[7] = {0, 1, 2, 3, 4, 5, 6};
+    start_many(init_idxs, 7);
+    init_cluster(0, 600);
+    for (int i = 1; i < 7; i++)
+        node_add(0, i);
+    unsigned want_v5 = 5, want_p7 = 7;
+    await_view(0, p_voters, &want_v5, "salvagebackup 5 voters");
+    await_view(0, p_n_placeable, &want_p7, "salvagebackup 7 placeable members");
+
+    /* Wait for all 7 nodes to register their disks before adding the 4+2 volume. */
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        struct view v;
+        view(0, &v);
+        int ok = v.m.nmembers == 7;
+        for (uint32_t i = 0; ok && i < v.m.nmembers; i++) {
+            int s = server_of(v.m.members[i].id);
+            uint32_t want_d = (s >= 0 && s < 3) ? 2u : 1u;
+            if (v.m.members[i].ndisks < want_d)
+                ok = 0;
+        }
+        view_free(&v);
+        if (ok)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("salvagebackup: disks not registered in 30 s");
+    }
+
+    uint32_t vnum = 0, vother = 0;
+    char text[256];
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "sbvol", 0, 4, 2, &vnum, text, sizeof text)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("salvagebackup: ec=4+2 add: %s (%s)", cluster_strerror(rc), text);
+    await_isr(0, "sbvol", 3, 30000, "salvagebackup sbvol ISR 3");
+    for (uint64_t t0 = now_ms(); (rc = vol_add(0, "othervol", 3, &vother)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("salvagebackup: othervol add: %s", cluster_strerror(rc));
+    await_isr(0, "othervol", 3, 30000, "salvagebackup othervol ISR 3");
+
+    struct meta_volume ev;
+    int L = salvage_leader_of("sbvol", vnum, 0, &ev);
+    if (ev.nrep != 3 || ev.nstripe != 6)
+        die("salvagebackup: unexpected layout nrep=%u nstripe=%u", ev.nrep, ev.nstripe);
+    for (uint32_t i = 0; i < 3; i++) {
+        int rs = server_of(ev.rep[i].node);
+        if (rs < 0 || rs >= 3)
+            die("salvagebackup: expected log replicas on 0..2, got slot %d", rs);
+    }
+
+    /* ---- 2. Write & settle:
+     *   - day0 (full-width k'=4, with a range delete -> LOST, IN BACKUP -> restored),
+     *   - day1 (full-width k'=4 -> LOST, IN BACKUP -> restored),
+     *   - day3 (small k'=1 on positions 0..2 -> HEALTHY, IN BACKUP -> UNTOUCHED; catches salvageoverwrite!). ---- */
+    tsdbc *c = client(L);
+    tsdbc_set_retry(c, 30000);
+    tsdb_sid s_d0 = ecb_series(c, "sb.day0", "sbvol");
+    tsdb_sid s_d1 = ecb_series(c, "sb.day1", "sbvol");
+    tsdb_sid s_d2 = ecb_series(c, "sb.day2", "sbvol");
+    tsdb_sid s_d3 = ecb_series(c, "sb.day3", "sbvol");
+
+    const int64_t day0 = 1704067200000LL; /* 2024-01-01 */
+    const int64_t day1 = day0 + 30 * 86400000LL;
+    const int64_t day2 = day0 + 60 * 86400000LL;
+    const int64_t day3 = day0 + 90 * 86400000LL;
+    /* Default partition span is 6 hours (21600000 ms). */
+    const int64_t k_d0 = day0 / 21600000LL;
+    const int64_t k_d1 = day1 / 21600000LL;
+    const int64_t k_d2 = day2 / 21600000LL;
+    const int64_t k_d3 = day3 / 21600000LL;
+
+    /* 80,000 high-entropy float32 rows per full-width day -> ~260+ KiB .part -> cells >= 4 -> k'=4, m=2. */
+    const size_t NROWS = 80000;
+    const size_t NSMALL = 40;
+    int64_t *tsbuf = malloc(NROWS * sizeof *tsbuf);
+    float *vbuf = malloc(NROWS * sizeof *vbuf);
+    if (!tsbuf || !vbuf)
+        die("salvagebackup: oom");
+
+    for (int d = 0; d < 2; d++) {
+        int64_t base_ts = d == 0 ? day0 : day1;
+        tsdb_sid sid = d == 0 ? s_d0 : s_d1;
+        for (size_t j = 0; j < NROWS; j++) {
+            tsbuf[j] = base_ts + (int64_t)j * 1000LL;
+            uint64_t z = ((uint64_t)(d + 1) << 40 | (uint64_t)j) * 0xbf58476d1ce4e5b9ull + 0x9e3779b97f4a7c15ull;
+            z = (z ^ (z >> 30)) * 0x94d049bb133111ebull;
+            z ^= z >> 31;
+            uint32_t bits = (uint32_t)(z & 0x7fffffu) | ((uint32_t)(127 + (z >> 61)) << 23);
+            memcpy(&vbuf[j], &bits, 4);
+        }
+        for (size_t off = 0; off < NROWS; off += 3000) {
+            if (off == NROWS / 2)
+                usleep(400000);
+            size_t cnt = NROWS - off < 3000 ? NROWS - off : 3000;
+            for (uint64_t t0 = now_ms(); (rc = tsdbc_insert_series(c, sid, tsbuf + off, vbuf + off, cnt)) != 0;
+                 usleep(50000))
+                if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+                    die("salvagebackup: insert day %d: %s", d, ers(rc));
+        }
+    }
+    /* Apply a range delete inside day0 so tombstones are part of the backed-up object. */
+    if ((rc = tsdbc_delete_range(c, s_d0, day0 + 1000000LL, day0 + 2000000LL)) != 0)
+        die("salvagebackup: delete_range day0: %s", ers(rc));
+
+    /* Write small day3 (k'=1, positions 0..2 only) in two flushes so idle merge settles it. */
+    for (int b = 0; b < 2; b++) {
+        for (size_t j = 0; j < NSMALL / 2; j++) {
+            size_t idx = (size_t)b * (NSMALL / 2) + j;
+            tsbuf[j] = day3 + (int64_t)idx * 1000LL;
+            vbuf[j] = 500.0f + (float)idx * 1.25f;
+        }
+        if ((rc = tsdbc_insert_series(c, s_d3, tsbuf, vbuf, NSMALL / 2)) != 0 || (rc = tsdbc_flush(c)) != 0)
+            die("salvagebackup: insert/flush day3 batch %d: %s", b, ers(rc));
+        usleep(400000);
+    }
+
+    /* Wait for day0, day1, day3 to settle cleanly across all 3 log replicas with 0 young parts left. */
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int ok = 1;
+        for (int r = 0; r < 3; r++) {
+            if (salvage_ec_parts(sb_nvme[r], vnum) < 3 || salvage_live_parts(sb_nvme[r], vnum) != 0)
+                ok = 0;
+        }
+        if (ok)
+            break;
+        if (now_ms() - t0 > 120000)
+            die("salvagebackup: day0/day1/day3 did not settle in 120 s (ec=%d/%d/%d lp=%d/%d/%d)",
+                salvage_ec_parts(sb_nvme[0], vnum), salvage_ec_parts(sb_nvme[1], vnum),
+                salvage_ec_parts(sb_nvme[2], vnum), salvage_live_parts(sb_nvme[0], vnum),
+                salvage_live_parts(sb_nvme[1], vnum), salvage_live_parts(sb_nvme[2], vnum));
+    }
+
+    /* Confirm day0 & day1 are full-width (k'=4) and day3 is small (k'=1); capture day3's exact name & oid! */
+    uint16_t k0 = 0, k1 = 0, k3 = 0;
+    char d3_name_before[256] = "";
+    uint8_t d0_oid_before[16], d1_oid_before[16], d3_oid_before[16];
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d0, NULL, d0_oid_before, &k0, NULL) != 1 || k0 != 4)
+        die("salvagebackup: day0 did not settle as single k'=4 .ec part (k'=%u)", k0);
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d1, NULL, d1_oid_before, &k1, NULL) != 1 || k1 != 4)
+        die("salvagebackup: day1 did not settle as single k'=4 .ec part (k'=%u)", k1);
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d3, d3_name_before, d3_oid_before, &k3, NULL) != 1 || k3 != 1)
+        die("salvagebackup: day3 did not settle as single k'=1 .ec part (k'=%u)", k3);
+
+    /* Capture exact query oracles for day0, day1, day3 at backup P. */
+    struct sb_hash_acc h_d0_want, h_d1_want, h_d3_want;
+    sb_query_hash(c, s_d0, 0, INT64_MAX / 2, &h_d0_want, "oracle day0");
+    sb_query_hash(c, s_d1, 0, INT64_MAX / 2, &h_d1_want, "oracle day1");
+    sb_query_hash(c, s_d3, 0, INT64_MAX / 2, &h_d3_want, "oracle day3");
+    if (h_d0_want.count == 0 || h_d0_want.count >= NROWS || h_d1_want.count != NROWS || h_d3_want.count != NSMALL)
+        die("salvagebackup: unexpected oracle counts d0=%" PRIu64 " d1=%" PRIu64 " d3=%" PRIu64, h_d0_want.count,
+            h_d1_want.count, h_d3_want.count);
+
+    /* ---- 3. Take a verified backup (backup_id = 1) holding day0, day1, day3 into `bk_dir`. ---- */
+    struct view va;
+    view(leader_of(0), &va);
+    uint8_t cl_uuid[16], v_uuid[16];
+    memcpy(cl_uuid, va.m.uuid, 16);
+    const struct meta_volume *mva = meta_volume(&va.m, vnum);
+    if (!mva || mva->redundancy != META_RED_EC || mva->nstripe != 6)
+        die("salvagebackup: missing/invalid sbvol metadata");
+    memcpy(v_uuid, mva->uuid, 16);
+    uint32_t stripe_orig[6];
+    memcpy(stripe_orig, mva->stripe, sizeof stripe_orig);
+    uint8_t *snap_buf = NULL;
+    size_t snap_len = 0;
+    if (meta_snapshot_encode(&va.m, &snap_buf, &snap_len) != 0)
+        die("salvagebackup: meta_snapshot_encode failed");
+    view_free(&va);
+
+    char bk_dir[PATH_MAX], stage_dir[PATH_MAX], v_copy[PATH_MAX], cmd[PATH_MAX * 3];
+    snprintf(bk_dir, sizeof bk_dir, "%s/bk_salv", base);
+    snprintf(stage_dir, sizeof stage_dir, "%s/cut_salv", base);
+    snprintf(v_copy, sizeof v_copy, "%s/v%" PRIu32, stage_dir, vnum);
+    if (mkdir(bk_dir, 0755) != 0 || mkdir(stage_dir, 0755) != 0)
+        die("salvagebackup: mkdir bk/cut: %s", strerror(errno));
+    snprintf(cmd, sizeof cmd, "cp -a '%s/v%" PRIu32 "' '%s' && rm -f '%s/LOCK'", sb_nvme[L], vnum, v_copy, v_copy);
+    if (system(cmd) != 0)
+        die("salvagebackup: copy leader v%" PRIu32 " for cut failed", vnum);
+
+    struct bk_cut_info ci;
+    memset(&ci, 0, sizeof ci);
+    {
+        struct renc_cut_attach_arg ca_arg = {.k = 4, .m = 2};
+        tier_set_cluster(renc_cut_cluster_attach, &ca_arg, 4);
+        tsdb_options o;
+        tsdb_options_init(&o);
+        o.merge_threads = 0;
+        o.flush_interval_ms = 60000;
+        o.wal_sync_ms = 0;
+        o.fsync = 1;
+        tier *t = NULL;
+        if ((rc = tier_open(v_copy, &o, &t)) != 0 || !t)
+            die("salvagebackup: tier_open for cut failed: %d", rc);
+        tier_settings ts_cut;
+        memset(&ts_cut, 0, sizeof ts_cut);
+        ts_cut.k = 4;
+        ts_cut.m = 2;
+        ts_cut.cache_mb = 4;
+        tier_attach ta = {.ops = &renc_cut_coldops,
+                          .make = renc_cut_make,
+                          .make_arg = &ca_arg,
+                          .epoch = renc_cut_epoch_fn,
+                          .epoch_arg = &ca_arg,
+                          .settings = &ts_cut};
+        tier_want_attach(t, vnum, &ta);
+        struct eng *edb = NULL;
+        meta_cluster_open_allow(true);
+        rc = eng_open(v_copy, &o, &edb);
+        meta_cluster_open_allow(false);
+        tier_want(NULL, 0);
+        if (rc != 0)
+            die("salvagebackup: eng_open for bk_cut failed: %d", rc);
+        if ((rc = bk_cut(edb, v_copy, 1, &ci)) != 0)
+            die("salvagebackup: bk_cut failed: %d", rc);
+        eng_close(edb);
+        tier_quiesce(t);
+        tier_put(t);
+        tier_set_cluster(NULL, NULL, 0);
+    }
+
+    struct renc_stripe_stores stores;
+    memset(&stores, 0, sizeof stores);
+    stores.nstripe = 6;
+    for (unsigned pos = 0; pos < 6; pos++) {
+        int sidx = server_of(stripe_orig[pos]);
+        if (sidx < 0 || sidx >= 7)
+            die("salvagebackup: stripe pos %u node %" PRIu32 " not found", pos, stripe_orig[pos]);
+        char cdir[PATH_MAX + 96];
+        snprintf(cdir, sizeof cdir, "%s/chunks", sb_hdd[sidx]);
+        if ((rc = chunk_store_open_flags(cdir, NULL, NULL, CHUNK_OPEN_RDONLY, &stores.st[pos])) != 0)
+            die("salvagebackup: open stripe store %s: %d", cdir, rc);
+    }
+    struct bkcopy_chunk_ops cops = {.open_source = renc_open_source, .close_source = renc_close_source, .ctx = &stores};
+    char dec_err[256] = "";
+    struct bkcopy_decode_ctx dctx = {
+        .chunk_ops = &cops, .volume = vnum, .err_buf = dec_err, .err_cap = sizeof dec_err};
+    memcpy(dctx.vuuid, v_uuid, 16);
+
+    bks_store *bst = NULL;
+    if ((rc = bks_open(bk_dir, cl_uuid, &bst)) != 0)
+        die("salvagebackup: bks_open failed: %d", rc);
+    struct bks_cut_src csrc = {
+        .cut_dir = ci.path, .cluster_ec = true, .decode_fn = bkcopy_decode_ec_cb, .decode_ctx = &dctx};
+    if ((rc = bks_backup_cuts(bst, 1, &csrc, 1, snap_buf, snap_len, NULL, NULL, NULL)) != 0)
+        die("salvagebackup: bks_backup_cuts failed: %d (%s)", rc, dec_err);
+    bks_close(bst);
+
+    /* Also take a complete verified backup of `othervol` ONLY (same cluster UUID, does NOT contain `sbvol`) into
+     * `bk_other_dir` to verify salvage --from-backup refuses it instead of dropping sbvol's lost objects! */
+    char bk_other_dir[PATH_MAX], other_copy[PATH_MAX];
+    snprintf(bk_other_dir, sizeof bk_other_dir, "%s/bk_other", base);
+    snprintf(other_copy, sizeof other_copy, "%s/v%" PRIu32, stage_dir, vother);
+    if (mkdir(bk_other_dir, 0755) != 0)
+        die("salvagebackup: mkdir bk_other: %s", strerror(errno));
+    {
+        struct meta_volume ov;
+        int oL = salvage_leader_of("othervol", vother, leader_of(0), &ov);
+        snprintf(cmd, sizeof cmd, "cp -a '%s/v%" PRIu32 "' '%s' && rm -f '%s/LOCK'", sb_nvme[oL], vother, other_copy,
+                 other_copy);
+        if (system(cmd) != 0)
+            die("salvagebackup: copy othervol v%" PRIu32 " for cut failed", vother);
+        tsdb_options o;
+        tsdb_options_init(&o);
+        o.merge_threads = 0;
+        o.flush_interval_ms = 60000;
+        o.wal_sync_ms = 0;
+        o.fsync = 1;
+        struct eng *odb = NULL;
+        meta_cluster_open_allow(true);
+        rc = eng_open(other_copy, &o, &odb);
+        meta_cluster_open_allow(false);
+        if (rc != 0)
+            die("salvagebackup: eng_open othervol failed: %d", rc);
+        struct bk_cut_info oci;
+        memset(&oci, 0, sizeof oci);
+        if ((rc = bk_cut(odb, other_copy, 1, &oci)) != 0)
+            die("salvagebackup: bk_cut othervol failed: %d", rc);
+        eng_close(odb);
+        bks_store *obst = NULL;
+        if ((rc = bks_open(bk_other_dir, cl_uuid, &obst)) != 0)
+            die("salvagebackup: bks_open other failed: %d", rc);
+        struct bks_cut_src osrc = {.cut_dir = oci.path, .cluster_ec = false};
+        if ((rc = bks_backup_cuts(obst, 1, &osrc, 1, snap_buf, snap_len, NULL, NULL, NULL)) != 0)
+            die("salvagebackup: bks_backup_cuts othervol failed: %d", rc);
+        bks_close(obst);
+        struct bks_verify_report orep;
+        if ((rc = bks_verify(bk_other_dir, cl_uuid, 1, &orep)) != 0)
+            die("salvagebackup: bks_verify othervol failed: %d", rc);
+    }
+
+    free(snap_buf);
+    for (unsigned pos = 0; pos < 6; pos++)
+        chunk_store_close(stores.st[pos]);
+
+    struct bks_verify_report vrep;
+    if ((rc = bks_verify(bk_dir, cl_uuid, 1, &vrep)) != 0 || vrep.objects_checked != 3)
+        die("salvagebackup: bks_verify failed: rc=%d objects=%" PRIu64, rc, vrep.objects_checked);
+    struct bks_vol_man vm_chk;
+    memset(&vm_chk, 0, sizeof vm_chk);
+    if ((rc = bks_read_vol_man(bk_dir, cl_uuid, 1, vnum, &vm_chk)) != 0)
+        die("salvagebackup: bks_read_vol_man failed: %d", rc);
+    uint64_t backup_p = vm_chk.p;
+    bks_vol_man_free(&vm_chk);
+    printf("  verified backup 1 (P=%" PRIu64 ", 3 objects: day0 k'=4, day1 k'=4, day3 k'=1)\n", backup_p);
+
+    /* ---- 4. Write & settle newer day2 (full-width k'=4, NOT in backup -> must be dropped by MK_DROP_OBJ). ---- */
+    for (size_t j = 0; j < NROWS; j++) {
+        tsbuf[j] = day2 + (int64_t)j * 1000LL;
+        uint64_t z = ((uint64_t)3 << 40 | (uint64_t)j) * 0xbf58476d1ce4e5b9ull + 0x9e3779b97f4a7c15ull;
+        z = (z ^ (z >> 30)) * 0x94d049bb133111ebull;
+        z ^= z >> 31;
+        uint32_t bits = (uint32_t)(z & 0x7fffffu) | ((uint32_t)(127 + (z >> 61)) << 23);
+        memcpy(&vbuf[j], &bits, 4);
+    }
+    for (size_t off = 0; off < NROWS; off += 3000) {
+        if (off == NROWS / 2)
+            usleep(400000);
+        size_t cnt = NROWS - off < 3000 ? NROWS - off : 3000;
+        for (uint64_t t0 = now_ms(); (rc = tsdbc_insert_series(c, s_d2, tsbuf + off, vbuf + off, cnt)) != 0;
+             usleep(50000))
+            if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+                die("salvagebackup: insert day2: %s", ers(rc));
+    }
+    free(tsbuf);
+    free(vbuf);
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int ok = 1;
+        for (int r = 0; r < 3; r++) {
+            if (salvage_ec_parts(sb_nvme[r], vnum) < 4 || salvage_live_parts(sb_nvme[r], vnum) != 0)
+                ok = 0;
+        }
+        if (ok)
+            break;
+        if (now_ms() - t0 > 120000)
+            die("salvagebackup: day2 did not settle in 120 s");
+    }
+    uint16_t k2 = 0;
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d2, NULL, NULL, &k2, NULL) != 1 || k2 != 4)
+        die("salvagebackup: day2 did not settle as single k'=4 .ec part (k'=%u)", k2);
+    tsdbc_close(c);
+    c = NULL;
+
+    /* ---- 5. Pick 3 storage-only stripe holders (highest positions in stripe_orig ∩ {3..6}), kill + wipe their
+     * stores + declare OUT & DESTROYED. By pigeonhole: all 3 log replicas {0..2} stay UP, Raft keeps >= 3/5 voters,
+     * day0/day1/day2 (k'=4) lose 3 > m=2 positions (LOST), and day3 (k'=1, pos 0..2) keeps >= 1 UP chunk (HEALTHY)! */
+    int kill_slots[3] = {-1, -1, -1};
+    int nkill = 0;
+    for (int pos = 5; pos >= 0 && nkill < 3; pos--) {
+        int sidx = server_of(stripe_orig[pos]);
+        if (sidx >= 3 && sidx <= 6)
+            kill_slots[nkill++] = sidx;
+    }
+    if (nkill != 3)
+        die("salvagebackup: expected >= 3 storage-only stripe holders in {3..6}, found %d", nkill);
+    /* Sanity check: at least one of positions 0..2 is NOT in kill_slots so day3 (k'=1) remains readable. */
+    int d3_surv = 0;
+    for (int pos = 0; pos < 3; pos++) {
+        int sidx = server_of(stripe_orig[pos]);
+        if (sidx != kill_slots[0] && sidx != kill_slots[1] && sidx != kill_slots[2])
+            d3_surv++;
+    }
+    if (d3_surv < 1)
+        die("salvagebackup: day3 has 0 surviving positions among 0..2!");
+
+    char p_raft[META_ADDR_MAX], p_other[META_ADDR_MAX];
+    int other_rep = (L + 1) % 3;
+    peer_of(other_rep, p_other, sizeof p_other);
+
+    for (int i = 0; i < 3; i++) {
+        int ks = kill_slots[i];
+        stop(ks, SIGKILL);
+        snprintf(cmd, sizeof cmd, "rm -rf '%s/chunks'", sb_hdd[ks]);
+        if (system(cmd) != 0)
+            die("salvagebackup: rm chunks on slot %d failed", ks);
+    }
+    for (int i = 0; i < 3; i++) {
+        int ks = kill_slots[i];
+        int rl = leader_of(0);
+        peer_of(rl, p_raft, sizeof p_raft);
+        struct state_want dw = {ids[ks], META_DOWN, 0};
+        await_view(rl, p_member_state, &dw, "salvagebackup killed storage node DOWN");
+        snprintf(args, sizeof args, "cluster node out %s %" PRIu32 " --secret-file %s", p_raft, ids[ks], secret_path);
+        if (cli_run(args, NULL, out, sizeof out) != 0)
+            die("salvagebackup: node out %d failed: %s", ks, out);
+        for (uint64_t t0 = now_ms();; usleep(100000)) {
+            struct view v;
+            view(leader_of(0), &v);
+            uint64_t ago = 0;
+            for (uint32_t k = 0; k < v.st.nheard; k++)
+                if (v.st.heard[k].id == ids[ks])
+                    ago = v.st.heard[k].ago_ms;
+            uint64_t tout = v.m.set.node_timeout_ms ? v.m.set.node_timeout_ms : 1500;
+            view_free(&v);
+            if (ago > tout)
+                break;
+            if (now_ms() - t0 > 15000)
+                die("salvagebackup: node %d heard age never passed node_timeout_ms", ks);
+        }
+        rl = leader_of(0);
+        peer_of(rl, p_raft, sizeof p_raft);
+        snprintf(args, sizeof args, "cluster node destroyed %s %" PRIu32 " --secret-file %s", p_raft, ids[ks],
+                 secret_path);
+        if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "declared destroyed"))
+            die("salvagebackup: node destroyed %d failed: %s", ks, out);
+    }
+    printf("  destroyed 3 stripe storage nodes (slots %d,%d,%d); day3 has %d surviving chunk(s) of pos 0..2\n",
+           kill_slots[0], kill_slots[1], kill_slots[2], d3_surv);
+
+    /* ---- 6. Before adding replacement storage nodes: salvage --from-backup MUST refuse (stripe not all UP)
+     * without dropping day0, day1, day2, or touching day3! Also test bad path / usage refusals. ---- */
+    snprintf(args, sizeof args, "cluster volume salvage %s sbvol --from-backup /tmp/../etc --secret-file %s", p_other,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0)
+        die("salvagebackup: path traversal --from-backup unexpectedly succeeded: %s", out);
+    snprintf(args, sizeof args, "cluster volume salvage %s sbvol --cluster-uuid 00000000000000000000000000000000 --secret-file %s",
+             p_other, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 2)
+        die("salvagebackup: --cluster-uuid without --from-backup did not return usage exit 2: %s", out);
+    snprintf(args, sizeof args, "cluster volume salvage %s sbvol --from-backup %s --secret-file %s", p_other, bk_dir,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0)
+        die("salvagebackup: salvage --from-backup succeeded with 3 destroyed stripe positions unreplaced: %s", out);
+    if (salvage_ec_parts(sb_nvme[L], vnum) != 4)
+        die("salvagebackup: failed salvage --from-backup mutated .ec count (%d != 4)", salvage_ec_parts(sb_nvme[L], vnum));
+    printf("  salvage --from-backup cleanly refused before replacement nodes joined (0 mutations)\n");
+
+    /* ---- 7. Add 2 replacement storage nodes (slots 7..8) so stripe[0..5] has 6 UP members (FILLING on the 3
+     * replaced positions with prev = DESTROYED). ---- */
+    int rep_idxs[2] = {7, 8};
+    start_many(rep_idxs, 2);
+    node_add(leader_of(0), 7);
+    node_add(leader_of(0), 8);
+
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        struct view v;
+        view(leader_of(0), &v);
+        const struct meta_volume *mv = meta_volume(&v.m, vnum);
+        int all_up = mv && mv->nstripe == 6;
+        for (uint32_t p = 0; all_up && p < 6; p++) {
+            const struct meta_member *mb = meta_member(&v.m, mv->stripe[p]);
+            if (!mb || mb->state != META_UP)
+                all_up = 0;
+        }
+        view_free(&v);
+        if (all_up)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("salvagebackup: replacement stripe positions did not all become UP within 60 s");
+    }
+
+    /* Transfer leadership to another log replica so leader's granule cache is cold before salvage! */
+    L = salvage_leader_of("sbvol", vnum, leader_of(0), &ev);
+    int new_L = (L + 1) % 3;
+    peer_of(leader_of(0), p_raft, sizeof p_raft);
+    snprintf(args, sizeof args, "cluster volume transfer %s %" PRIu32 " %" PRIu32 " --secret-file %s", p_raft, vnum,
+             ids[new_L], secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("salvagebackup: transfer to cold leader %d failed: %s", new_L, out);
+    for (uint64_t t0 = now_ms(); salvage_leader_of("sbvol", vnum, leader_of(0), &ev) != new_L; usleep(100000))
+        if (now_ms() - t0 > 30000)
+            die("salvagebackup: leadership did not move to slot %d", new_L);
+    L = new_L;
+    other_rep = (L + 1) % 3;
+    peer_of(other_rep, p_other, sizeof p_other);
+
+    /* Snapshot day3's exact filename & oid on the new leader right before salvage. */
+    char d3_name_pre[256] = "";
+    uint8_t d3_oid_pre[16];
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d3, d3_name_pre, d3_oid_pre, NULL, NULL) != 1 ||
+        memcmp(d3_oid_pre, d3_oid_before, 16) != 0)
+        die("salvagebackup: day3 oid changed unexpectedly before salvage");
+
+    /* Regression check: DIR with a complete verified backup of ANOTHER volume (same cluster UUID, does not contain
+     * sbvol) MUST be refused even with all 6 stripe positions UP, and MUST NOT drop any lost objects of sbvol! */
+    snprintf(args, sizeof args, "cluster volume salvage %s sbvol --from-backup %s --secret-file %s", p_other,
+             bk_other_dir, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0)
+        die("salvagebackup: salvage --from-backup with unrelated-volume backup unexpectedly succeeded: %s", out);
+    if (!strstr(out, "no complete backup") || !strstr(out, "format version"))
+        die("salvagebackup: unexpected refusal message for unrelated-volume backup: %s", out);
+    if (salvage_ec_parts(sb_nvme[L], vnum) != 4)
+        die("salvagebackup: unrelated-volume backup refusal mutated .ec count (%d != 4)",
+            salvage_ec_parts(sb_nvme[L], vnum));
+    printf("  salvage --from-backup cleanly refused unrelated-volume backup DIR (0 mutations)\n");
+
+    /* ---- 8. Run `tsdb cluster volume salvage PEER sbvol --from-backup DIR` via non-leader peer! ---- */
+    snprintf(args, sizeof args, "cluster volume salvage %s sbvol --from-backup %s --secret-file %s", p_other, bk_dir,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("salvagebackup: volume salvage --from-backup failed: %s", out);
+    printf("  salvage output: %s", out);
+
+    /* Verify operator report counts and backup P for both restored partitions! */
+    char want_p[64], want_k0[64], want_k1[64];
+    snprintf(want_p, sizeof want_p, "P=%" PRIu64, backup_p);
+    snprintf(want_k0, sizeof want_k0, "partition %" PRId64 " from backup 1", k_d0);
+    snprintf(want_k1, sizeof want_k1, "partition %" PRId64 " from backup 1", k_d1);
+    if (!strstr(out, "restored 2 object(s)") || !strstr(out, "dropped 1 object(s)") ||
+        !strstr(out, "untouched 1 object(s)") || !strstr(out, want_p) || !strstr(out, want_k0) ||
+        !strstr(out, want_k1))
+        die("salvagebackup: unexpected salvage report (missing restored=2 / dropped=1 / untouched=1 / P): %s", out);
+
+    /* ---- 9. Verify healthy day3 was NEVER touched (exact same .ec filename & oid; catches salvageoverwrite!). ---- */
+    char d3_name_post[256] = "";
+    uint8_t d3_oid_post[16];
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d3, d3_name_post, d3_oid_post, NULL, NULL) != 1 ||
+        strcmp(d3_name_post, d3_name_pre) != 0 || memcmp(d3_oid_post, d3_oid_pre, 16) != 0)
+        die("salvagebackup: healthy day3 object WAS TOUCHED/OVERWRITTEN! before=%s after=%s", d3_name_pre, d3_name_post);
+
+    /* Verify day0 & day1 were replaced (new oids) and day2 was dropped (0 .ec parts). */
+    uint8_t d0_oid_post[16], d1_oid_post[16];
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d0, NULL, d0_oid_post, NULL, NULL) != 1 ||
+        memcmp(d0_oid_post, d0_oid_before, 16) == 0)
+        die("salvagebackup: day0 was not replaced with new re-encoded object");
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d1, NULL, d1_oid_post, NULL, NULL) != 1 ||
+        memcmp(d1_oid_post, d1_oid_before, 16) == 0)
+        die("salvagebackup: day1 was not replaced with new re-encoded object");
+    if (sb_inspect_ec_part(sb_nvme[L], vnum, k_d2, NULL, NULL, NULL, NULL) != 0)
+        die("salvagebackup: lost day2 (not in backup) was not dropped!");
+
+    /* Wait for all 3 log replicas to hold exactly 3 .ec parts (day0, day1, day3) and all 6 stripe positions WHOLE. */
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int ok = 1;
+        for (int r = 0; r < 3; r++)
+            if (salvage_ec_parts(sb_nvme[r], vnum) != 3)
+                ok = 0;
+        struct view v;
+        view(leader_of(0), &v);
+        const struct meta_volume *mv = meta_volume(&v.m, vnum);
+        if (!mv || mv->nstripe != 6)
+            ok = 0;
+        for (uint32_t p = 0; ok && p < 6; p++)
+            if (mv->stripe_pos[p].state != META_STRIPE_WHOLE)
+                ok = 0;
+        view_free(&v);
+        if (ok)
+            break;
+        if (now_ms() - t0 > 60000)
+            die("salvagebackup: replicas/stripe did not converge to 3 .ec parts + all WHOLE in 60 s");
+    }
+    printf("  all 3 ISR replicas hold 3 .ec parts and all 6 stripe positions reached WHOLE\n");
+
+    /* ---- 10. Verify reads equal backup at P (day0, day1), day2 is empty, day3 intact, and new writes resume! ---- */
+    c = client(L);
+    tsdbc_set_retry(c, 30000);
+    struct sb_hash_acc h0, h1, h2, h3;
+    sb_query_hash(c, s_d0, 0, INT64_MAX / 2, &h0, "post-salvage day0");
+    sb_query_hash(c, s_d1, 0, INT64_MAX / 2, &h1, "post-salvage day1");
+    sb_query_hash(c, s_d2, 0, INT64_MAX / 2, &h2, "post-salvage day2");
+    sb_query_hash(c, s_d3, 0, INT64_MAX / 2, &h3, "post-salvage day3");
+    if (h0.count != h_d0_want.count || h0.hash != h_d0_want.hash)
+        die("salvagebackup: day0 mismatch after salvage (got cnt=%" PRIu64 " hash=%016" PRIx64 ", want cnt=%" PRIu64
+            " hash=%016" PRIx64 ")",
+            h0.count, h0.hash, h_d0_want.count, h_d0_want.hash);
+    if (h1.count != h_d1_want.count || h1.hash != h_d1_want.hash)
+        die("salvagebackup: day1 mismatch after salvage (got cnt=%" PRIu64 " hash=%016" PRIx64 ", want cnt=%" PRIu64
+            " hash=%016" PRIx64 ")",
+            h1.count, h1.hash, h_d1_want.count, h_d1_want.hash);
+    if (h2.count != 0)
+        die("salvagebackup: day2 still returned %" PRIu64 " rows after drop!", h2.count);
+    if (h3.count != h_d3_want.count || h3.hash != h_d3_want.hash)
+        die("salvagebackup: healthy day3 mismatch after salvage!");
+
+    /* Confirm writes resume cleanly after salvage (TSDB_WHY_LOST cleared). */
+    int64_t new_ts[5];
+    float new_fv[5];
+    int64_t t_now = (int64_t)time(NULL) * 1000LL - 60000LL;
+    for (int i = 0; i < 5; i++) {
+        new_ts[i] = t_now + i * 1000LL;
+        new_fv[i] = 42.0f + (float)i;
+    }
+    for (uint64_t t0 = now_ms(); (rc = tsdbc_insert_series(c, s_d2, new_ts, new_fv, 5)) != 0; usleep(100000))
+        if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+            die("salvagebackup: post-salvage insert failed: %s", ers(rc));
+    tsdbc_close(c);
+
+    /* ---- 11. Transfer leadership across BOTH other ISR replicas and verify identical reads on every replica! ---- */
+    for (int step = 0; step < 2; step++) {
+        await_isr(leader_of(0), "sbvol", 3, 30000, "salvagebackup ISR=3 before replica transfer");
+        int tgt = (L + 1) % 3;
+        for (uint64_t t0 = now_ms();; usleep(200000)) {
+            peer_of(leader_of(0), p_raft, sizeof p_raft);
+            snprintf(args, sizeof args, "cluster volume transfer %s %" PRIu32 " %" PRIu32 " --secret-file %s", p_raft,
+                     vnum, ids[tgt], secret_path);
+            if (cli_run(args, NULL, out, sizeof out) == 0)
+                break;
+            if (now_ms() - t0 > 30000)
+                die("salvagebackup: transfer to replica %d failed: %s", tgt, out);
+        }
+        for (uint64_t t0 = now_ms(); salvage_leader_of("sbvol", vnum, leader_of(0), &ev) != tgt; usleep(100000))
+            if (now_ms() - t0 > 30000)
+                die("salvagebackup: leadership did not move to replica %d", tgt);
+        L = tgt;
+        c = client(L);
+        tsdbc_set_retry(c, 30000);
+        sb_query_hash(c, s_d0, 0, INT64_MAX / 2, &h0, "replica day0");
+        sb_query_hash(c, s_d1, 0, INT64_MAX / 2, &h1, "replica day1");
+        sb_query_hash(c, s_d2, 0, INT64_MAX / 2, &h2, "replica day2+new");
+        sb_query_hash(c, s_d3, 0, INT64_MAX / 2, &h3, "replica day3");
+        tsdbc_close(c);
+        if (h0.count != h_d0_want.count || h0.hash != h_d0_want.hash || h1.count != h_d1_want.count ||
+            h1.hash != h_d1_want.hash || h2.count != 5 || h3.count != h_d3_want.count || h3.hash != h_d3_want.hash)
+            die("salvagebackup: replica %d query mismatch after failover!", L);
+    }
+    printf("  verified day0/day1 equal backup at P, day2 dropped, day3 untouched, new writes ok across all 3 ISR replicas\n");
+
+    stop_all();
+#endif /* TSDB_EC */
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -44389,7 +45113,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"restore", scen_restore}, {"restoreec", scen_restoreec}};
+               {"prepare", scen_prepare}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"restore", scen_restore}, {"restoreec", scen_restoreec}, {"salvagebackup", scen_salvagebackup}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

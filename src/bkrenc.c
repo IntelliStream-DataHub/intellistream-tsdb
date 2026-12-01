@@ -796,6 +796,246 @@ int bkrenc_restore_vol(const char *backup_root, const struct bks_vol_man *vm, co
     return rc;
 }
 
+int bkrenc_reencode_one(const char *backup_root, const struct bks_obj_entry *oe, bool keep_wal_seq,
+                        const struct bkrenc_ops *ops, const struct bkrenc_cfg *cfg,
+                        ec_record *rec_out, part_header *nh_out, uint8_t **ib_out, size_t *ilen_out,
+                        size_t *tlen_out, part_footer *nf_out, char *err, size_t err_cap)
+{
+    char local_err[256] = "";
+    if (!err || err_cap == 0) {
+        err = local_err;
+        err_cap = sizeof local_err;
+    }
+    err[0] = '\0';
+    if (rec_out)
+        memset(rec_out, 0, sizeof *rec_out);
+    if (ib_out)
+        *ib_out = NULL;
+    if (ilen_out)
+        *ilen_out = 0;
+    if (tlen_out)
+        *tlen_out = 0;
+    if (!backup_root || !oe || !ops || !ops->prepare || !ops->put_stream || !rec_out || !nh_out || !ib_out ||
+        !ilen_out || !tlen_out || !nf_out) {
+        snprintf(err, err_cap, "invalid bkrenc_reencode_one arguments");
+        return TSDB_ERR_INVALID;
+    }
+
+    int64_t key = 0;
+    uint64_t bmin = 0, bmax = 0;
+    uint32_t lvl = 0;
+    char source[96];
+    if (!parse_ec_name(oe->name, &key, &bmin, &bmax, &lvl, source)) {
+        snprintf(err, err_cap, "invalid backup .ec filename '%s'", oe->name);
+        return TSDB_ERR_CORRUPT;
+    }
+
+    int broot_fd = open(backup_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (broot_fd < 0) {
+        snprintf(err, err_cap, "cannot open backup root %.160s: %s", backup_root, strerror(errno));
+        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    }
+    int objs_fd = openat(broot_fd, "objects", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    int e = errno;
+    close(broot_fd);
+    if (objs_fd < 0) {
+        snprintf(err, err_cap, "cannot open backup objects/ dir: %s", strerror(e));
+        return (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
+    }
+
+    char oid_hex[33], fname[64];
+    bks_hex_encode(oe->oid, 16, oid_hex);
+    snprintf(fname, sizeof fname, "%s.part", oid_hex);
+
+    int fd = openat(objs_fd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    e = errno;
+    close(objs_fd);
+    if (fd < 0) {
+        snprintf(err, err_cap, "cannot open backup object objects/%s for %s: %s", fname, oe->name, strerror(e));
+        return (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != oe->size) {
+        close(fd);
+        snprintf(err, err_cap, "backup object objects/%s type/size mismatch (expected %" PRIu64 ")", fname, oe->size);
+        return TSDB_ERR_CORRUPT;
+    }
+    if (oe->size < sizeof(part_header) + sizeof(part_footer)) {
+        close(fd);
+        snprintf(err, err_cap, "backup object objects/%s too small (%" PRIu64 " bytes)", fname, oe->size);
+        return TSDB_ERR_CORRUPT;
+    }
+
+    uint64_t got_xxh = 0;
+    int rc = hash_fd_exact(fd, oe->size, &got_xxh);
+    if (rc != 0 || got_xxh != oe->xxh64) {
+        close(fd);
+        snprintf(err, err_cap, "backup object objects/%s checksum mismatch (got %016" PRIx64 ", expected %016" PRIx64 ")",
+                 fname, got_xxh, oe->xxh64);
+        return rc ? rc : TSDB_ERR_CORRUPT;
+    }
+    rc = bks_verify_part_fd(fd, oe->size);
+    if (rc != 0) {
+        close(fd);
+        snprintf(err, err_cap, "backup object objects/%s failed .part verification (%s)", fname, tsdb_strerror(rc));
+        return rc;
+    }
+
+    part_header nh;
+    part_footer nf;
+    if ((rc = pread_all_fd(fd, &nh, sizeof nh, 0)) != 0 ||
+        (rc = pread_all_fd(fd, &nf, sizeof nf, oe->size - sizeof nf)) != 0) {
+        close(fd);
+        snprintf(err, err_cap, "cannot read header/footer of objects/%s", fname);
+        return rc;
+    }
+    if (memcmp(nh.magic, RENC_PART_MAGIC, 8) != 0 || memcmp(nf.magic, RENC_PART_END_MAGIC, 8) != 0 ||
+        nh.version != FORMAT_VERSION || nf.version != FORMAT_VERSION || nf.ngranules == 0) {
+        close(fd);
+        snprintf(err, err_cap, "backup object objects/%s is not a valid format-%d non-empty part", fname,
+                 FORMAT_VERSION);
+        return TSDB_ERR_CORRUPT;
+    }
+    size_t hl = sizeof nh, fl = sizeof nf;
+    if (nf.index_off < hl || nf.index_off > oe->size - fl || nf.index_len > oe->size - fl - nf.index_off) {
+        close(fd);
+        snprintf(err, err_cap, "backup object objects/%s has invalid index offsets", fname);
+        return TSDB_ERR_CORRUPT;
+    }
+    size_t ilen = (size_t)nf.index_len;
+    size_t tlen = (size_t)(oe->size - fl - nf.index_off - ilen);
+    uint8_t *ib = malloc(ilen + tlen ? ilen + tlen : 1);
+    if (!ib) {
+        close(fd);
+        snprintf(err, err_cap, "out of memory reading index of objects/%s", fname);
+        return TSDB_ERR_NOMEM;
+    }
+    if (ilen + tlen > 0 && (rc = pread_all_fd(fd, ib, ilen + tlen, nf.index_off)) != 0) {
+        free(ib);
+        close(fd);
+        snprintf(err, err_cap, "cannot read index/tombstones of objects/%s", fname);
+        return rc;
+    }
+    if (part_meta_hash(&nh, ib, ilen, tlen, &nf) != nf.index_hash) {
+        free(ib);
+        close(fd);
+        snprintf(err, err_cap, "index hash mismatch in objects/%s", fname);
+        return TSDB_ERR_CORRUPT;
+    }
+    bool normalized = false;
+    if (!keep_wal_seq && nh.wal_seq != 0) {
+        nh.wal_seq = 0;
+        nf.index_hash = part_meta_hash(&nh, ib, ilen, tlen, &nf);
+        normalized = true;
+    }
+
+    unsigned max_retries = (cfg && cfg->max_retries) ? cfg->max_retries : BKRENC_DEFAULT_RETRIES;
+    unsigned backoff_ms = (cfg && cfg->retry_base_ms) ? cfg->retry_base_ms : BKRENC_DEFAULT_BACKOFF_MS;
+    atomic_int stop = 0;
+    chunk_geom g;
+    memset(&g, 0, sizeof g);
+    uint8_t new_oid[16];
+    uint64_t epoch = 0, stripe_ver = 0, enc_xxh64 = 0;
+    uint64_t *sums = NULL;
+
+    for (unsigned attempt = 0; attempt <= max_retries; attempt++) {
+        if (ops->cancelled && ops->cancelled(ops->ctx)) {
+            rc = TSDB_ERR_STOPPED;
+            snprintf(err, err_cap, "EC re-encode of %s cancelled", oe->name);
+            break;
+        }
+        unsigned tk = 0, tm = 0;
+        rc = ops->prepare(ops->ctx, &tk, &tm, &epoch, &stripe_ver);
+        if (rc == 0)
+            rc = chunk_geom_derive(&g, tk, tm, oe->size);
+        if (rc == 0)
+            rc = chunk_random(new_oid, sizeof new_oid);
+        if (rc == 0) {
+            sums = malloc(chunk_sums_total(&g) * sizeof *sums);
+            if (!sums)
+                rc = TSDB_ERR_NOMEM;
+        }
+        if (rc == 0) {
+            struct renc_fill_ctx fctx;
+            memset(&fctx, 0, sizeof fctx);
+            fctx.fd = fd;
+            fctx.obj_len = oe->size;
+            fctx.want_raw_xxh = oe->xxh64;
+            fctx.norm_h = &nh;
+            fctx.norm_f = &nf;
+            fctx.normalized = normalized;
+            fctx.ops = ops;
+            fctx.stop = &stop;
+            rx_init(&fctx.raw_xs);
+            rx_init(&fctx.enc_xs);
+            chunk_put_src src = {.ctx = &fctx, .fill = renc_fill};
+            rc = ops->put_stream(ops->ctx, new_oid, &g, epoch, &src, sums);
+            if (rc == 0 && fctx.next_off != oe->size)
+                rc = TSDB_ERR_IO;
+            if (rc == 0)
+                enc_xxh64 = fctx.enc_xxh64;
+        }
+        if (rc == 0 && ops->verify_after)
+            rc = ops->verify_after(ops->ctx, epoch, stripe_ver);
+        if (rc == 0)
+            break;
+
+        free(sums);
+        sums = NULL;
+        if (!is_retryable_err(rc) || attempt == max_retries) {
+            snprintf(err, err_cap, "EC re-encode/put of %s failed after %u attempt(s): %s", oe->name, attempt + 1u,
+                     tsdb_strerror(rc));
+            break;
+        }
+        unsigned left = backoff_ms;
+        while (left > 0 && !(ops->cancelled && ops->cancelled(ops->ctx))) {
+            unsigned step = left > 50u ? 50u : left;
+            struct timespec ts = {0, (long)step * 1000000L};
+            nanosleep(&ts, NULL);
+            left -= step;
+        }
+        backoff_ms *= 2u;
+        if (backoff_ms > BKRENC_MAX_BACKOFF_MS)
+            backoff_ms = BKRENC_MAX_BACKOFF_MS;
+    }
+
+    close(fd);
+    if (rc != 0) {
+        free(sums);
+        free(ib);
+        return rc;
+    }
+
+    memset(rec_out, 0, sizeof *rec_out);
+    rec_out->version = EC_RECORD_VERSION;
+    rec_out->class_check = EC_CLS_PASSED;
+    memcpy(rec_out->oid, new_oid, 16);
+    rec_out->key = key;
+    rec_out->min_block = bmin;
+    rec_out->max_block = bmax;
+    rec_out->level = lvl;
+    rec_out->k = g.k;
+    rec_out->m = g.m;
+    rec_out->cell_bytes = g.cell;
+    rec_out->positions = 0;
+    rec_out->object_len = oe->size;
+    rec_out->object_xxh64 = enc_xxh64;
+    rec_out->writer_epoch = epoch;
+    rec_out->settle_ms = wall_now_ms();
+    if (!cfg || cfg->cluster_ec)
+        rec_out->stripe_version = stripe_ver;
+    memcpy(rec_out->source, source, 96);
+    rec_out->nsums = chunk_sums_total(&g);
+    rec_out->sums = sums;
+
+    *nh_out = nh;
+    *nf_out = nf;
+    *ib_out = ib;
+    *ilen_out = ilen;
+    *tlen_out = tlen;
+    return 0;
+}
+
 #else /* !TSDB_EC */
 
 int bkrenc_restore_vol(const char *backup_root, const struct bks_vol_man *vm, const char *stage_dir,
@@ -813,6 +1053,33 @@ int bkrenc_restore_vol(const char *backup_root, const struct bks_vol_man *vm, co
     if (err && err_cap)
         snprintf(err, err_cap, "cannot restore %" PRIu64 " EC object(s): this build has no erasure codec (NO_EC=1)",
                  (uint64_t)vm->nobjs);
+    return TSDB_ERR_INVALID;
+}
+
+int bkrenc_reencode_one(const char *backup_root, const struct bks_obj_entry *oe, bool keep_wal_seq,
+                        const struct bkrenc_ops *ops, const struct bkrenc_cfg *cfg,
+                        ec_record *rec_out, part_header *nh_out, uint8_t **ib_out, size_t *ilen_out,
+                        size_t *tlen_out, part_footer *nf_out, char *err, size_t err_cap)
+{
+    (void)backup_root;
+    (void)oe;
+    (void)keep_wal_seq;
+    (void)ops;
+    (void)cfg;
+    if (rec_out)
+        memset(rec_out, 0, sizeof *rec_out);
+    if (nh_out)
+        memset(nh_out, 0, sizeof *nh_out);
+    if (ib_out)
+        *ib_out = NULL;
+    if (ilen_out)
+        *ilen_out = 0;
+    if (tlen_out)
+        *tlen_out = 0;
+    if (nf_out)
+        memset(nf_out, 0, sizeof *nf_out);
+    if (err && err_cap)
+        snprintf(err, err_cap, "EC re-encode requires the erasure codec (NO_EC=1)");
     return TSDB_ERR_INVALID;
 }
 

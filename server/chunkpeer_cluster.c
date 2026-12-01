@@ -423,7 +423,9 @@ static void *src_main(void *arg)
 
 struct cp_renc_ctx {
     struct chunkpeer *cp;
+    struct chunkpeer own_cp; /* owned copy when heap-allocated by chunkpeer_salvage_renc_open */
     uint32_t volume;
+    uint64_t pin_epoch;      /* 0: any non-zero copy epoch (restore); >0: pinned leader epoch (salvage) */
     void *pctx;
     pthread_mutex_t mu;
 };
@@ -434,7 +436,8 @@ static int cp_renc_prepare(void *arg, unsigned *k_out, unsigned *m_out, uint64_t
     pthread_mutex_lock(&r->mu);
     struct chunkpeer_view v;
     int rc = r->cp->view(r->cp->view_arg, r->volume, &v);
-    if (rc != 0 || v.k == 0 || v.m == 0 || v.nstripe != v.k + v.m || v.epoch == 0 || v.stripe_version == 0) {
+    if (rc != 0 || v.k == 0 || v.m == 0 || v.nstripe != v.k + v.m || v.epoch == 0 || v.stripe_version == 0 ||
+        (r->pin_epoch != 0 && v.epoch != r->pin_epoch)) {
         pthread_mutex_unlock(&r->mu);
         return TSDB_ERR_UNAVAILABLE;
     }
@@ -467,6 +470,8 @@ static int cp_renc_put_stream(void *arg, const uint8_t oid[16], const chunk_geom
 static int cp_renc_verify_after(void *arg, uint64_t epoch, uint64_t sv)
 {
     struct cp_renc_ctx *r = arg;
+    if (r->pin_epoch != 0 && epoch != r->pin_epoch)
+        return TSDB_ERR_UNAVAILABLE;
     struct chunkpeer_view v;
     if (r->cp->view(r->cp->view_arg, r->volume, &v) != 0 || v.epoch != epoch || v.stripe_version != sv)
         return TSDB_ERR_UNAVAILABLE;
@@ -567,6 +572,71 @@ static int cp_restore_ec_hook(const char *backup_root, const struct bks_vol_man 
     coldops_peer.ctx_free(pctx);
     pthread_mutex_destroy(&rcx.mu);
     return rc;
+}
+
+int chunkpeer_salvage_renc_open(uint32_t volume, const uint8_t vuuid[16], uint64_t lead_epoch,
+                                struct bkrenc_ops *ops_out, void **handle_out, char *err, size_t err_cap)
+{
+    if (ops_out)
+        memset(ops_out, 0, sizeof *ops_out);
+    if (handle_out)
+        *handle_out = NULL;
+    if (!vuuid || !lead_epoch || !ops_out || !handle_out) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "invalid salvage re-encode arguments");
+        return TSDB_ERR_INVALID;
+    }
+    if (!G.view) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "chunk peer service is not active");
+        return TSDB_ERR_UNAVAILABLE;
+    }
+    struct cp_renc_ctx *rcx = calloc(1, sizeof *rcx);
+    if (!rcx)
+        return TSDB_ERR_NOMEM;
+    rcx->own_cp.net = G.net;
+    rcx->own_cp.view = G.view;
+    rcx->own_cp.view_arg = G.view_arg;
+    rcx->own_cp.node_state = G.node_state;
+    rcx->own_cp.note_missing = G.note_missing;
+    rcx->own_cp.on_damaged = G.on_damaged;
+    rcx->own_cp.on_damaged_arg = G.on_damaged_arg;
+    snprintf(rcx->own_cp.stage_dir, sizeof rcx->own_cp.stage_dir, "%s", G.stage_dir);
+    rcx->own_cp.local = NULL;
+    rcx->own_cp.timeout_ms = (G.timeout_ms > 0 && G.timeout_ms <= 5000) ? G.timeout_ms : 3000;
+    rcx->cp = &rcx->own_cp;
+    rcx->volume = volume;
+    rcx->pin_epoch = lead_epoch;
+    pthread_mutex_init(&rcx->mu, NULL);
+
+    int rc = chunkpeer_make(&rcx->own_cp, NULL, volume, vuuid, &rcx->pctx);
+    if (rc != 0) {
+        pthread_mutex_destroy(&rcx->mu);
+        free(rcx);
+        if (err && err_cap)
+            snprintf(err, err_cap, "chunkpeer_make failed for volume %" PRIu32 " (%s)", volume, tsdb_strerror(rc));
+        return rc;
+    }
+    *ops_out = (struct bkrenc_ops){
+        .prepare = cp_renc_prepare,
+        .put_stream = cp_renc_put_stream,
+        .verify_after = cp_renc_verify_after,
+        .cancelled = cp_renc_cancelled,
+        .ctx = rcx,
+    };
+    *handle_out = rcx;
+    return 0;
+}
+
+void chunkpeer_salvage_renc_close(void *handle)
+{
+    struct cp_renc_ctx *rcx = handle;
+    if (!rcx)
+        return;
+    if (rcx->pctx)
+        coldops_peer.ctx_free(rcx->pctx);
+    pthread_mutex_destroy(&rcx->mu);
+    free(rcx);
 }
 
 int chunkpeer_cluster_start(const char *stage_dir)

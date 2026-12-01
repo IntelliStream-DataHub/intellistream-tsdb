@@ -720,7 +720,7 @@ CLUSTER_SCEN_3 := ecbasic ecslow ec16 ec8 ecgc ecdegraded unsettle reencode redu
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr ecrebuild ecwhole \
     nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
-    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade prepare statever clock backup restore restoreec
+    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade prepare statever clock backup restore restoreec salvagebackup
 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4: test-cluster-%: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO) $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
 	CRASHFS_SO=$(B)/libcrashfs.so OUTAGEFS_LIB=$(B)/liboutagefs.so TSDBD=$(TSDBD) $(if $(filter 4,$*),$(if $(filter 1,$(TSDB_TEST_HOOKS)),TSDBD_L2=$(or $(TSDBD_L2),$(B)/tsdbd-l2) ,),)TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) $(CLUSTER_SCEN_$*)
 test-cluster-4: $(if $(filter 1,$(TSDB_TEST_HOOKS)),$(B)/tsdbd-l2)
@@ -1536,6 +1536,12 @@ restoreec-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "restoreec-mutants: this build has no erasure codec (NO_EC=1): restoreec skips, nothing to plant"; false)
 	$(MUT) --name restoreec --list "rencnosum" -- env TSDB_RESTORE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb $(if $(filter /%,$(B)),,$(CURDIR)/)$(B)/test_cluster @D@ restoreec
+# P3 (p3-salvage): volume salvage --from-backup planted bug (salvageoverwrite), must fail test_cluster salvagebackup
+.PHONY: salvage-backup-mutants
+salvage-backup-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
+	@$(if $(EC_OBJ),true,echo "salvage-backup-mutants: this build has no erasure codec (NO_EC=1): salvagebackup skips, nothing to plant"; false)
+	$(MUT) --name salvage-overwrite --list "salvageoverwrite" -- env TSDB_SALVAGE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb $(if $(filter /%,$(B)),,$(CURDIR)/)$(B)/test_cluster @D@ salvagebackup
 # r14-salvage: node destroyed (salvageheard) and volume salvage (salvagenotlost) planted bugs must fail test_cluster salvage
 .PHONY: salvage-mutants
 salvage-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
@@ -1597,8 +1603,8 @@ R4_SRC := server/rsnap.c server/rset.c server/rtransfer.c server/retain.c server
 R4_HDR := server/repld_int.h server/rsnap.h server/rset.h server/rtransfer.h server/retain.h server/cvolset.h server/snapinst.h \
           server/margins.h server/pace.h
 # r8f: the peer cold ops and their cluster instance (server/chunkpeer.h), compiled with tsdbd (g_ec_cfg is tsdbd.c's)
-CP_SRC := server/chunkpeer.c server/chunkpeer_cluster.c
-TSDBD_SRC := $(CP_SRC) server/chunkpeer.h server/chunkrepair.h server/sfill.h server/sreconcile.h server/place.h $(R4_SRC) $(R4_HDR) server/cbackup.h server/bkcopy.h server/scrubd.h server/clockinfo.h server/creport.h server/disks.h server/fwd.h server/fwdreq.h server/plrdma.h server/tsdbd_keys.h tools/cfg.h server/tsdbd.c server/stbuf.h server/metrics.c server/metrics.h server/auth.c server/auth.h server/tenants.c server/tenants.h server/users.h \
+CP_SRC := server/chunkpeer.c server/chunkpeer_cluster.c server/csalvage.c
+TSDBD_SRC := $(CP_SRC) server/chunkpeer.h server/csalvage.h server/chunkrepair.h server/sfill.h server/sreconcile.h server/place.h $(R4_SRC) $(R4_HDR) server/cbackup.h server/bkcopy.h server/scrubd.h server/clockinfo.h server/creport.h server/disks.h server/fwd.h server/fwdreq.h server/plrdma.h server/tsdbd_keys.h tools/cfg.h server/tsdbd.c server/stbuf.h server/metrics.c server/metrics.h server/auth.c server/auth.h server/tenants.c server/tenants.h server/users.h \
              server/cluster.h server/restore.h server/cvol.h server/cvol.c server/cvolfs.h server/cvolfs.c server/statever.h server/repld.h server/repld.c server/replwire.h src/cvol.h src/replica.h src/repl.h src/replfile.h src/tiers.h src/tier.h src/tierfill.h src/settle.h src/bkrenc.h src/compat_triple.h server/meta.h server/domains.h server/epoll_compat.h include/tsdb_protocol.h include/tsdb_wire.h client/tsdb_pack.h client/tsdb_crypto.h
 $(B)/tsdbd: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ $< server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \

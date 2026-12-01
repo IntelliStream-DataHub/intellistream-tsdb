@@ -83,4 +83,16 @@ int bkrenc_restore_vol(const char *backup_root, const struct bks_vol_man *vm, co
                        const struct bkrenc_ops *ops, const struct bkrenc_cfg *cfg,
                        struct bkrenc_stats *stats_out, char *err, size_t err_cap);
 
+/* Re-encodes a single backup object `<backup_root>/objects/<oe->oid>.part` via `ops` at the target volume's
+ * live EC geometry and epoch (NO degraded puts; ALL k'+m positions UP & fenced).
+ * Verifies exact file size, whole-file xxh64, full `.part` checksums (`bks_verify_part_fd`), and TOCTOU.
+ * When `keep_wal_seq` is true (live volume salvage), preserves `part_header.wal_seq` verbatim; when false,
+ * normalizes `wal_seq = 0`.
+ * On success, populates `*rec_out` (caller frees `rec_out->sums` via `ec_record_free`), `*nh_out`, `*nf_out`,
+ * `*ib_out` (`*ilen_out + *tlen_out` bytes, caller frees `*ib_out`). */
+int bkrenc_reencode_one(const char *backup_root, const struct bks_obj_entry *oe, bool keep_wal_seq,
+                        const struct bkrenc_ops *ops, const struct bkrenc_cfg *cfg,
+                        ec_record *rec_out, part_header *nh_out, uint8_t **ib_out, size_t *ilen_out,
+                        size_t *tlen_out, part_footer *nf_out, char *err, size_t err_cap);
+
 #endif

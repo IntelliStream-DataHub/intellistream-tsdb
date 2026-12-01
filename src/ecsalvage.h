@@ -16,8 +16,9 @@
  *   5. Every log replica applies MK_DROP_OBJ via ec_salvage_apply (called from src/replica.c apply_marker), retiring
  *      its own listed .ec parts matching the marker's oids; GC then deletes any remaining chunks on surviving stores.
  *
- * Planted mutant (TSDB_SALVAGE_MUTANT under TSDB_TEST_HOOKS):
- *   - salvagenotlost: drops objects with <= k' surviving positions (dropping an object that still has k' left).
+ * Planted mutants (TSDB_SALVAGE_MUTANT under TSDB_TEST_HOOKS):
+ *   - salvagenotlost:    drops objects with <= k' surviving positions (dropping an object that still has k' left).
+ *   - salvageoverwrite:  overwrites/puts back a healthy (non-lost) object found in backup during --from-backup.
  */
 #ifndef TSDB_ECSALVAGE_H
 #define TSDB_ECSALVAGE_H
@@ -30,6 +31,9 @@
 #include "marker.h"
 
 struct eng;
+struct bks_obj_entry;
+struct bkrenc_ops;
+struct bkrenc_cfg;
 
 /* Effective holder state of one stripe position for an object record. */
 enum ec_salvage_pos {
@@ -72,6 +76,42 @@ bool ec_eng_has_lost_obj(struct eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx
  * TSDB_ERR_INDETERMINATE if deposed while committing MK_DROP_OBJ, or another TSDB_ERR_*. */
 int ec_salvage_leader(struct eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx, bool force, ec_salvage_report *rep,
                       char *why, size_t wn);
+
+typedef struct ec_salvage_restored_obj {
+    uint8_t old_oid[16];
+    uint8_t new_oid[16];
+    int64_t partition;
+    uint64_t rows;
+    uint64_t backup_id;
+    uint64_t backup_p; /* backup commit position P after which rows written to this partition are gone */
+} ec_salvage_restored_obj;
+
+typedef struct ec_salvage_backup_report {
+    size_t restored;
+    size_t dropped;
+    size_t untouched;
+    size_t shadowed;
+    uint64_t rows_lost;
+    ec_salvage_restored_obj *restored_objs;
+    ec_salvage_obj *dropped_objs;
+} ec_salvage_backup_report;
+
+/* Looks up `oid` in the newest complete verified backup in DIR.
+ * Returns 1 with *oe_out, *backup_id_out, *backup_p_out filled if found; 0 if no complete backup holds `oid`;
+ * or negative TSDB_ERR_* on fatal backup error (with diagnostic in `why`). */
+typedef int (*ec_salvage_backup_lookup_fn)(void *ctx, const uint8_t oid[16], struct bks_obj_entry *oe_out,
+                                           uint64_t *backup_id_out, uint64_t *backup_p_out, char *why, size_t wn);
+
+void ec_salvage_backup_report_free(ec_salvage_backup_report *rep);
+
+/* Leader entry point for `tsdb cluster volume salvage PEER V --from-backup DIR [--force]`.
+ * Probes every listed .ec part (leaving any object with >= k' good chunks completely untouched),
+ * re-encodes confirmed-lost objects found in the newest complete verified backup at V's live geometry and epoch
+ * (replacing them atomically across all ISR replicas via MK_COLD), and drops remaining lost objects via MK_DROP_OBJ. */
+int ec_salvage_from_backup_leader(struct eng *db, ec_salvage_pos_fn pos_fn, void *pos_ctx,
+                                  ec_salvage_backup_lookup_fn lookup_fn, void *lookup_ctx, const char *backup_root,
+                                  const struct bkrenc_ops *renc_ops, const struct bkrenc_cfg *renc_cfg, bool force,
+                                  ec_salvage_backup_report *rep, char *why, size_t wn);
 
 /* Replica apply of a committed MK_DROP_OBJ marker (called from src/replica.c apply_marker with rp->apply_mu and
  * rp->mu held). Idempotent on replay. Returns 0, RP_AGAIN (cut_gen moved), or TSDB_ERR_*. */

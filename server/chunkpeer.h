@@ -147,6 +147,12 @@ int chunkpeer_cluster_prepare(uint32_t volume, const char *vdir);
 /* R10 (r10-driver): handles CL_VOLCMD_CONV_WORK on the volume leader (re-encode old stripe_version or unsettle). */
 struct cluster_volcmd;
 void chunkpeer_conv_cmd(const struct cluster_volcmd *cmd);
+/* P3 (p3-salvage): opens a live bkrenc handle for an EC volume on the volume leader (all k+m stripe positions UP
+ * & fenced, pinned to `lead_epoch`, NO degraded puts). Caller closes with chunkpeer_salvage_renc_close(). */
+struct bkrenc_ops;
+int chunkpeer_salvage_renc_open(uint32_t volume, const uint8_t vuuid[16], uint64_t lead_epoch,
+                                struct bkrenc_ops *ops_out, void **handle_out, char *err, size_t err_cap);
+void chunkpeer_salvage_renc_close(void *handle);
 
 /* Per-storage-server read hedging and read-avoid counters (E31; /metrics and unit tests). */
 #define CHUNKPEER_PEERS_MAX 256

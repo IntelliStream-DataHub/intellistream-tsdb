@@ -252,14 +252,16 @@ static int cold_stage_one(struct eng *db, uint64_t pos, const mk_cold *c, cfile 
     return TSDB_ERR_CORRUPT;
 }
 
-/* step 3 for one .ec file: its record under block number b (publish_lock held), a synced tmp, opened */
-static int cold_ec_write(struct eng *db, cfile *x, uint64_t b)
+/* step 3 for one .ec file: its record under block range [lo, hi] and level lvl (publish_lock held), a synced tmp, opened */
+static int cold_ec_write_at(struct eng *db, cfile *x, uint64_t lo, uint64_t hi, uint32_t lvl)
 {
     ec_record *r = &x->rec;
-    r->min_block = r->max_block = b;
+    r->min_block = lo;
+    r->max_block = hi;
+    r->level = lvl;
     memset(r->source, 0, sizeof r->source);
-    snprintf(r->source, sizeof r->source, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.part", r->key, b, b, r->level);
-    snprintf(x->fin, sizeof x->fin, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.ec", r->key, b, b, r->level);
+    snprintf(r->source, sizeof r->source, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.part", r->key, lo, hi, lvl);
+    snprintf(x->fin, sizeof x->fin, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.ec", r->key, lo, hi, lvl);
     int rc = ec_record_encode_as(r, x->buf + x->roff, (size_t)x->rlen, true);
     if (rc)
         return rc;
@@ -292,6 +294,11 @@ static int cold_ec_write(struct eng *db, cfile *x, uint64_t b)
         return rc;
     }
     return 0;
+}
+
+static int cold_ec_write(struct eng *db, cfile *x, uint64_t b)
+{
+    return cold_ec_write_at(db, x, b, b, x->rec.level);
 }
 
 static inline void sn_add(size_t *len, size_t cap, int r)
@@ -392,10 +399,60 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
 
     pthread_mutex_lock(&db->publish_lock);
     rc = eng_check(db) ? TSDB_ERR_IO : 0;
+    /* P3 (p3-salvage): if a 1-for-1 .ec replacement retires an .ec part that has a surviving .ec part of the same key
+     * above it, preserve the retired part's [min_block, max_block] with a fresh level so LWW rank stays strictly below
+     * the surviving .ec part across every replica. */
+    bool inplace_ec = false;
+    uint64_t inp_lo = 0, inp_hi = 0;
+    uint32_t inp_lvl = 0;
+    if (rc == 0 && nec == 1 && c->nretired == 1 && ecapply_mutant != ECAPPLY_MUT_ECABOVEY) {
+        pthread_mutex_lock(&db->lock);
+        bool have_ret = false, ec_above = false;
+        for (size_t i = 0; i < db->nparts; i++) {
+            part *p = db->parts[i];
+            struct ecpart *e = atomic_load(&p->ec);
+            if (p->partition != c->key || p->dropped || !e || e->test_mark)
+                continue;
+            if (oid_in_retired(c, e->rec.oid)) {
+                inp_lo = p->min_block;
+                inp_hi = p->max_block;
+                inp_lvl = p->level + 1;
+                have_ret = true;
+            }
+        }
+        if (have_ret) {
+            for (size_t i = 0; i < db->nparts; i++) {
+                part *p = db->parts[i];
+                struct ecpart *e = atomic_load(&p->ec);
+                if (p->partition != c->key || p->dropped || !e || e->test_mark)
+                    continue;
+                if (!oid_in_retired(c, e->rec.oid) && p->min_block > inp_hi) {
+                    ec_above = true;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&db->lock);
+        if (have_ret && ec_above) {
+            char probe[96];
+            for (;;) {
+                snprintf(probe, sizeof probe, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.ec", c->key, inp_lo, inp_hi,
+                         inp_lvl);
+                if (faccessat(db->dirfd, probe, F_OK, 0) != 0)
+                    break;
+                inp_lvl++;
+            }
+            inplace_ec = true;
+        }
+    }
     /* fresh numbers: the .ec parts in the leader's order, Y above them (planted ecabovey: the other way round) */
     for (size_t j = 0; j < n && rc == 0; j++) {
         size_t i = ecapply_mutant == ECAPPLY_MUT_ECABOVEY ? (j + (n - nec)) % n : j;
         cfile *x = ord[i];
+        if (x->kind == MK_FILE_EC && inplace_ec) {
+            rc = cold_ec_write_at(db, x, inp_lo, inp_hi, inp_lvl);
+            continue;
+        }
         uint64_t b = atomic_fetch_add(&db->next_block, 1);
         if (x->kind == MK_FILE_EC) {
             rc = cold_ec_write(db, x, b);
