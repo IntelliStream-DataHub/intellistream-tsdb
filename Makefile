@@ -230,10 +230,15 @@ $(B)/props.o: tools/props.c tools/props.h | $(B)
 $(B)/cfg.o: tools/cfg.c tools/cfg.h tools/props.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+$(B)/dump.o: tools/dump.c tools/dump.h tools/common.h include/tsdb.h src/compat.h | $(B)
+	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -c -o $@ $<
+$(B)/bkexport.o: tools/bkexport.c tools/bkexport.h tools/dump.h tools/common.h src/bkstore.h src/bkcut.h src/internal.h server/meta.h include/tsdb.h | $(B)
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -c -o $@ $<
+
 # CLUSTER_OBJ (defined further down, with the cluster) is a prerequisite there too: `tsdb cluster` (cluster-cli.c)
-$(B)/tsdb: tools/tsdb-cli.c tools/dump.c tools/dump.h tools/common.h tools/users-cli.c tools/cluster-cli.c tools/cfg.h \
-          src/disk.h src/tiers.h server/cluster.h client/tsdb_client.h $(B)/users.o $(B)/tsdb_crypto.o $(B)/libtsdbclient.a $(CFG_OBJ) $(LIB)
-	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -o $@ $< tools/dump.c \
+$(B)/tsdb: tools/tsdb-cli.c tools/dump.h tools/bkexport.h tools/common.h tools/users-cli.c tools/cluster-cli.c tools/cfg.h \
+          src/disk.h src/tiers.h server/cluster.h client/tsdb_client.h $(B)/dump.o $(B)/bkexport.o $(B)/users.o $(B)/tsdb_crypto.o $(B)/libtsdbclient.a $(CFG_OBJ) $(LIB)
+	$(CC) $(CFLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -DTSDB_FORMAT_VERSION=$(TSDB_FORMAT) -o $@ $< $(B)/dump.o $(B)/bkexport.o \
 	    tools/users-cli.c $(B)/cluster-cli.o $(B)/cluster-user-cli.o $(CLUSTER_OBJ) $(CFG_OBJ) $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
 
 # login (docs/design-auth.md): the crypto is client code, shared with tsdbd and the CLI; USERS and the grant model
@@ -373,6 +378,8 @@ $(B)/test_bkcut: tests/test_bkcut.c src/bkcut.h src/snapshot.h src/marker.h $(R7
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 $(B)/test_bkstore: tests/test_bkstore.c src/bkstore.h server/bkcopy.h src/bkcut.h $(R7_HDR) src/internal.h src/replica.h src/replfile.h $(B)/bkcopy.o $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -o $@ tests/test_bkstore.c $(B)/bkcopy.o $(LIB) $(LDLIBS)
+$(B)/test_bkexport: tests/test_bkexport.c tools/bkexport.h tools/dump.h src/bkstore.h src/bkcut.h $(R7_HDR) src/internal.h server/meta.h $(B)/bkexport.o $(B)/dump.o $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(LIB) $(B)/tsdb
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Iserver -Itools -o $@ tests/test_bkexport.c $(B)/bkexport.o $(B)/dump.o $(B)/meta.o $(B)/repl.o $(RAFT_OBJ) $(LIB) $(LDLIBS)
 
 # cluster volumes in a tsdb handle (src/cvol.h): holes, routing by the cluster name, the engine swap (promote)
 $(B)/test_cvol: tests/test_cvol.c src/cvol.h src/replica.h src/internal.h $(LIB)
@@ -416,7 +423,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -532,6 +539,8 @@ test-units-d:
 	$(if $(EC_OBJ),$(MUT) --name test_bkcut_ec --list "gcunderpin" -- ./$(B)/test_bkcut --mutant @M@ @D@) # p3-cut: planted GC pin bug must fail it
 	./$(B)/test_bkstore $(SCRATCH)
 	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@ # p3-copy: planted backup store bugs must fail it
+	./$(B)/test_bkexport $(SCRATCH)
+	$(MUT) --name test_bkexport --list "bkexppastp" -- ./$(B)/test_bkexport --mutant @M@ @D@ # p2-bkexp: planted WAL-past-P bug must fail it
 test-units-e:
 	./$(B)/test_drops $(SCRATCH)
 	$(MUT) --name test_drops --stdout-only --grep 'HALF DROP' --list "nointent nosync unlinkfirst" -- ./$(B)/test_drops --mutant @M@ @D@ # each planted bug must leave a half drop
@@ -1451,6 +1460,10 @@ bkcut-mutants: $(B)/test_bkcut
 .PHONY: bkstore-mutants
 bkstore-mutants: $(B)/test_bkstore
 	$(MUT) --name test_bkstore --list "manifestfirst nosumcheck skipbyname" -- ./$(B)/test_bkstore --mutant @M@ @D@
+# p2-bkexp: offline backup export planted bug (bkexppastp), must fail test_bkexport
+.PHONY: bkexport-mutants
+bkexport-mutants: $(B)/test_bkexport
+	$(MUT) --name test_bkexport --list "bkexppastp" -- ./$(B)/test_bkexport --mutant @M@ @D@
 # r9-degsettle: degraded settle planted bugs in tsdbd (TSDB_ECCOLD_MUTANT), each must fail test_cluster ecdegraded
 degsettle-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "degsettle-mutants: this build has no erasure codec (NO_EC=1): ecdegraded skips, nothing to plant"; false)
