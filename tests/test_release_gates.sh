@@ -128,23 +128,40 @@ set -e
 printf '%s\n' "$DROP_ERR" | grep -q "mfail" \
     || fail "(b) dropnemesis refusal did not name mfail: $DROP_ERR"
 
-# Test missing soak.sh refusal.
-set +e
-SOAK_ERR=$(bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$WORK_DIR/gate-soak" --soak 2>&1)
-SOAK_RC=$?
-set -e
-[ "$SOAK_RC" -ne 0 ] || fail "(b) --soak should fail cleanly when soak.sh is absent"
-printf '%s\n' "$SOAK_ERR" | grep -q "soak.sh" || fail "(b) --soak error did not name soak.sh: $SOAK_ERR"
+# Test --soak (dry-run when soak.sh exists, refusal when absent).
+if [ -f "$REPO_ROOT/tests/cluster/soak.sh" ]; then
+    SOAK_OUT=$(bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$WORK_DIR/gate-soak" --soak --dry-run 2>&1) \
+        || fail "(b) --soak --dry-run failed: $SOAK_OUT"
+    printf '%s\n' "$SOAK_OUT" | grep -q "soak:72h" || fail "(b) --soak --dry-run did not plan soak:72h: $SOAK_OUT"
+else
+    set +e
+    SOAK_ERR=$(bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$WORK_DIR/gate-soak" --soak 2>&1)
+    SOAK_RC=$?
+    set -e
+    [ "$SOAK_RC" -ne 0 ] || fail "(b) --soak should fail cleanly when soak.sh is absent"
+    printf '%s\n' "$SOAK_ERR" | grep -q "soak.sh" || fail "(b) --soak error did not name soak.sh: $SOAK_ERR"
+fi
 
-# Test missing make target refusal with --suite-gates.
-set +e
-SUITE_ERR=$(RELEASE_SET=kill RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
-    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$WORK_DIR/gate-suite" --suite-gates --dry-run 2>&1)
-SUITE_RC=$?
-set -e
-[ "$SUITE_RC" -ne 0 ] || fail "(b) --suite-gates should fail when required make targets (e.g. upgrade-test) are missing"
-printf '%s\n' "$SUITE_ERR" | grep -qE "missing|upgrade-test|runbook-test|alert-test" \
-    || fail "(b) --suite-gates error did not name missing make target: $SUITE_ERR"
+# Test --suite-gates --dry-run (plans all suite gates when present, refuses cleanly when missing).
+if make -s -C "$REPO_ROOT" -n upgrade-test >/dev/null 2>&1 \
+   && make -s -C "$REPO_ROOT" -n runbook-test >/dev/null 2>&1 \
+   && make -s -C "$REPO_ROOT" -n alert-test >/dev/null 2>&1; then
+    SUITE_OUT=$(RELEASE_SET=kill RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
+        bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$WORK_DIR/gate-suite" --suite-gates --dry-run 2>&1) \
+        || fail "(b) --suite-gates --dry-run failed: $SUITE_OUT"
+    for g in gate:check-release-ops gate:make-test gate:make-upgrade-test gate:make-runbook-test gate:make-alert-test; do
+        printf '%s\n' "$SUITE_OUT" | grep -q "$g" || fail "(b) --suite-gates --dry-run missing $g: $SUITE_OUT"
+    done
+else
+    set +e
+    SUITE_ERR=$(RELEASE_SET=kill RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
+        bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$WORK_DIR/gate-suite" --suite-gates --dry-run 2>&1)
+    SUITE_RC=$?
+    set -e
+    [ "$SUITE_RC" -ne 0 ] || fail "(b) --suite-gates should fail when required make targets (e.g. upgrade-test) are missing"
+    printf '%s\n' "$SUITE_ERR" | grep -qE "missing|upgrade-test|runbook-test|alert-test" \
+        || fail "(b) --suite-gates error did not name missing make target: $SUITE_ERR"
+fi
 
 # Test --no-archive refuses when COMMIT != HEAD, and taints tree hash when worktree is dirty.
 HEAD_FULL=$(git -C "$REPO_ROOT" rev-parse HEAD)
