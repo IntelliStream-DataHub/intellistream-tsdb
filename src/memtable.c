@@ -3017,10 +3017,9 @@ int wal_open(eng *db, int (*before_replay)(eng *))
     wal_seg *segs = NULL;
     size_t nseg = 0, cap = 0;
     uint64_t max_fwal = 0;
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d); /* the dup shares its offset with dirfd, which an earlier scan moved */
     struct dirent *e;
     for (errno = 0; (e = readdir(d)); errno = 0) { /* NULL with errno set is a read error, not the end */
         uint64_t seq;

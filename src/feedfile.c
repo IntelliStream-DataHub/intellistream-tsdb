@@ -528,14 +528,9 @@ int meta_tier_require(int dirfd, bool sync, const char *vuuid_line)
  * all, FEED. *removed: something was unlinked. */
 static int scrub(const feed_dir *d, bool all, bool *removed)
 {
-    int fd = dup(d->dirfd);
-    DIR *dir = fd >= 0 ? fdopendir(fd) : NULL;
-    if (!dir) {
-        if (fd >= 0)
-            close(fd);
+    DIR *dir = dir_open_own(d->dirfd);
+    if (!dir)
         return TSDB_ERR_IO;
-    }
-    rewinddir(dir); /* the dup shares its offset with dirfd */
     int rc = 0;
     struct dirent *e;
     for (errno = 0; (e = readdir(dir)); errno = 0) {
@@ -573,14 +568,9 @@ int feed_dir_state(int dirfd, feed_state *s)
     }
     s->feed = faccessat(dirfd, FEED_FILE, F_OK, AT_SYMLINK_NOFOLLOW) == 0;
     s->feedslots = faccessat(dirfd, FEEDSLOTS_FILE, F_OK, AT_SYMLINK_NOFOLLOW) == 0;
-    int fd = dup(dirfd);
-    DIR *dir = fd >= 0 ? fdopendir(fd) : NULL;
-    if (!dir) {
-        if (fd >= 0)
-            close(fd);
+    DIR *dir = dir_open_own(dirfd);
+    if (!dir)
         return TSDB_ERR_IO;
-    }
-    rewinddir(dir);
     struct dirent *e;
     for (errno = 0; (e = readdir(dir)); errno = 0) {
         if (fwal_file_name(e->d_name))
@@ -596,14 +586,9 @@ int feed_dir_state(int dirfd, feed_state *s)
 int feed_scan_retained(int dirfd, uint64_t *segments, uint64_t *bytes)
 {
     *segments = *bytes = 0;
-    int fd = dup(dirfd);
-    DIR *dir = fd >= 0 ? fdopendir(fd) : NULL;
-    if (!dir) {
-        if (fd >= 0)
-            close(fd);
+    DIR *dir = dir_open_own(dirfd);
+    if (!dir)
         return TSDB_ERR_IO;
-    }
-    rewinddir(dir);
     struct dirent *e;
     for (errno = 0; (e = readdir(dir)); errno = 0) {
         struct stat st;

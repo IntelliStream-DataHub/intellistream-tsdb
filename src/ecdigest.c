@@ -906,16 +906,12 @@ int ecdigest_job_check(eng *db, const ecd_job *j, ec_ldigest *got, size_t *bad)
 
 void ecdigest_load_jobs(eng *db)
 {
-    int fd = dup(db->dirfd);
-    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
+    DIR *d = dir_open_own(db->dirfd);
     if (!d) {
-        if (fd >= 0)
-            close(fd);
         fprintf(stderr, "tsdb: %s: the digest jobs were not listed: %s; the replica's retired files are held\n",
                 db->dir, strerror(errno));
         return;
     }
-    rewinddir(d);
     struct dirent *de;
     while ((errno = 0, de = readdir(d))) {
         if (!ecdigest_job_file(de->d_name))

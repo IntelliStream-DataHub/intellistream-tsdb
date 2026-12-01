@@ -1912,13 +1912,11 @@ static void vol_drop(const vnote *vn)
                         VOL_TSDB_FILES "), not the directory, before importing again\n", vp);
         return;
     }
-    int fd = open(vn->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), dfd = fd < 0 ? -1 : dup(fd);
-    DIR *d = dfd < 0 ? NULL : fdopendir(dfd);
+    int fd = open(vn->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    DIR *d = fd < 0 ? NULL : dir_open_own(fd);
     struct stat ds;
     if (!d || fstat(fd, &ds) != 0) {
         int err = errno;
-        if (dfd >= 0 && !d)
-            close(dfd);
         if (d)
             closedir(d);
         if (fd >= 0)
@@ -1929,7 +1927,6 @@ static void vol_drop(const vnote *vn)
                     vn->existed ? ", not the directory" : ", and the directory if nothing else is in it");
         return;
     }
-    rewinddir(d); /* the dup shares its offset with fd */
     bool left = false;
     size_t foreign = 0;
     struct dirent *de;

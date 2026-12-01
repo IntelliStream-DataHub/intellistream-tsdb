@@ -842,10 +842,9 @@ void tsdb_test_before_parts(void (*fn)(void *), void *arg)
 
 static int load_parts(eng *db, bool read_only)
 {
-    DIR *d = fdopendir(dup(db->dirfd));
+    DIR *d = dir_open_own(db->dirfd);
     if (!d)
         return TSDB_ERR_IO;
-    rewinddir(d); /* the dup shares its offset with dirfd, which an earlier scan moved */
     struct dirent *e;
     int rc = 0;
     db->meta_tier_cache = 1; /* cache meta_says_tier() across all .ec parts opened in this scan */

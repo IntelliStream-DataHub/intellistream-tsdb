@@ -908,15 +908,9 @@ static int prepare_empty_dir(int dirfd, const char *path, char *why, size_t why_
         set_why(why, why_cap, "%s: already initialised (%s exists)", path, DISK_META_FILE);
         return TSDB_ERR_INVALID;
     }
-    int dupfd = dup(dirfd);
-    if (dupfd < 0)
+    DIR *d = dir_open_own(dirfd);
+    if (!d)
         return TSDB_ERR_IO;
-    DIR *d = fdopendir(dupfd);
-    if (!d) {
-        close(dupfd);
-        return TSDB_ERR_IO;
-    }
-    rewinddir(d);
 
     bool has_probe = false, has_tmp = false, has_chunks = false;
     for (;;) {

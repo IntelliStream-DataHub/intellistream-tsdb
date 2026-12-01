@@ -389,14 +389,9 @@ static bool engine_file_name(const char *name)
 static int engine_file_find(int fd, char *name, size_t cap)
 {
     name[0] = '\0';
-    int dfd = dup(fd);
-    DIR *d = dfd < 0 ? NULL : fdopendir(dfd);
-    if (!d) {
-        if (dfd >= 0)
-            close(dfd);
+    DIR *d = dir_open_own(fd);
+    if (!d)
         return TSDB_ERR_IO;
-    }
-    rewinddir(d); /* the dup shares its offset with fd */
     struct dirent *e;
     while ((e = readdir(d)) != NULL)
         if (engine_file_name(e->d_name)) {
@@ -4853,14 +4848,9 @@ static int up_meta(const up_dir *d, const char *txt)
 /* Whether the directory holds what a clean close leaves: no WAL segment, intent or tmp part. */
 static int up_scan(const up_dir *d)
 {
-    int fd = dup(d->dirfd);
-    DIR *dir = fd >= 0 ? fdopendir(fd) : NULL;
-    if (!dir) {
-        if (fd >= 0)
-            close(fd);
+    DIR *dir = dir_open_own(d->dirfd);
+    if (!dir)
         return TSDB_ERR_IO;
-    }
-    rewinddir(dir);
     int rc = 0;
     struct dirent *e;
     while (rc == 0 && (e = readdir(dir)) != NULL) {

@@ -1030,15 +1030,9 @@ static int u64_cmp(const void *a, const void *b)
 /* Collects every oid named by any MK_COLD or MK_DIGEST record in any WAL segment on disk (committed or not). */
 static int scan_wal_oids(eng *db, oid_vec *ov)
 {
-    int dfd = dup(db->dirfd);
-    if (dfd < 0)
+    DIR *d = dir_open_own(db->dirfd);
+    if (!d)
         return TSDB_ERR_IO;
-    DIR *d = fdopendir(dfd);
-    if (!d) {
-        close(dfd);
-        return TSDB_ERR_IO;
-    }
-    rewinddir(d);
     uint64_t *seqs = NULL;
     size_t n = 0, cap = 0;
     struct dirent *e;

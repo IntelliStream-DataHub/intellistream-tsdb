@@ -347,4 +347,28 @@ static inline void tsdb_free_big(void *p, size_t n)
 }
 #endif
 
+/* A DIR of its own on the directory dirfd names: openat(dirfd, ".") opens a new open file description with an
+ * independent directory offset. Never fdopendir(dup(dirfd)) on a shared or cached directory fd: a dup shares its
+ * offset with dirfd and every other dup of it, so concurrent or nested scans rewind and advance one offset between
+ * them and silently miss or repeat entries without reporting an error. */
+#include <dirent.h>
+#include <fcntl.h>
+static inline DIR *dir_open_own(int dirfd)
+{
+    if (dirfd < 0 && dirfd != AT_FDCWD) {
+        errno = EBADF;
+        return NULL;
+    }
+    int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return NULL;
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        int err = errno;
+        close(fd);
+        errno = err;
+    }
+    return d;
+}
+
 #endif
