@@ -221,9 +221,10 @@ enum {
     /* R13 two-class disks and disk nemeses (cluster_r13.h, §15.9, D21) */
     N_HDDEIO = 1u << 28, N_NVMESTUCK = 1u << 29, N_DISKBACK = 1u << 30
 };
-#define N_NVMEFILL (1ULL << 31)
-#define N_UPGRADE  (1ULL << 32)
-#define NNEM 33
+#define N_NVMEFILL (1ULL << 31) /* bit 31: defined outside enum so all enumerators fit in ISO C int */
+#define N_UPGRADE  (1ULL << 32) /* P2 rolling upgrade nemesis (cluster_upgrade.h) */
+#define N_BACKUP   (1ULL << 33) /* P3 cluster backup + end-of-run restore oracle (cluster_backup.h) */
+#define NNEM 34
 #define N_R12_EC (N_ROTPARITY | N_ROTCOLD | N_ROTTHENM)
 #define N_R12 (N_R12_EC | N_ROTYOUNG)
 #define N_EC_ROT (N_ROT | N_R12_EC)
@@ -1838,6 +1839,7 @@ enum { WS_INDET = 0, WS_OK = 1, WS_FAIL = 2 };
 struct wr {
     int8_t nk, keys[3];
     uint8_t st;
+    uint8_t is_del;
     int8_t node; /* the node it was sent to */
     int64_t begin, end; /* end: INT64_MAX while indeterminate */
 };
@@ -1863,7 +1865,7 @@ struct hist {
 static struct hist hists[MAXN];
 #define MAX_WRITE_ID (8u << 20) /* a float32 holds integers exactly up to 2^24 */
 
-static uint32_t hist_begin(struct hist *h, const int *keys, int nk, int node)
+static uint32_t hist_begin_op(struct hist *h, const int *keys, int nk, int node, uint8_t is_del)
 {
     pthread_mutex_lock(&h->mu);
     if (h->nw == h->wcap) {
@@ -1876,6 +1878,7 @@ static uint32_t hist_begin(struct hist *h, const int *keys, int nk, int node)
     memset(w, 0, sizeof *w);
     w->nk = (int8_t)nk;
     w->node = (int8_t)node;
+    w->is_del = is_del;
     for (int k = 0; k < nk; k++)
         w->keys[k] = (int8_t)keys[k];
     w->st = WS_INDET;
@@ -2054,7 +2057,8 @@ static void *kv_writer(void *arg)
                     keys[a] = keys[b];
                     keys[b] = t;
                 }
-        uint32_t id = hist_begin(h, keys, nk, node);
+        int do_del = (nemeses & N_BACKUP) && h->nw >= 10 && nk == 1 && mix(r += 1) % 7 == 0;
+        uint32_t id = hist_begin_op(h, keys, nk, node, (uint8_t)do_del);
         int64_t ts[3];
         float val[3];
         for (int k = 0; k < nk; k++) {
@@ -2063,7 +2067,9 @@ static void *kv_writer(void *arg)
         }
         int lead0 = atomic_load(&kv_leader);
         int rc;
-        if ((want_ec_k || r10_convert_on) && nk == 1 && mix(r += 1) % 3 == 0) {
+        if (do_del) {
+            rc = tsdbc_delete_range(c, sid, ts[0], ts[0] + 1);
+        } else if ((want_ec_k || r10_convert_on) && nk == 1 && mix(r += 1) % 3 == 0) {
             /* --ec: a replace of the key's one row (a tombstone of [ts, ts + 1) and the row in one commit): into a settled
              * key it is a young part with a tombstone above the object (design-cluster-data.md E6, the read path of R8 that
              * is the easiest to get wrong); as a write of one key it fits the model of an insert */
@@ -2079,7 +2085,7 @@ static void *kv_writer(void *arg)
             /* kv-via, read-your-writes: now and then the client reads the series back on the connection that was
              * acknowledged, as the one that wrote (session 1: the reader thread owns session 0). Whatever member
              * answers, it must show this write or a newer one at every key the write set. */
-            if (want_via && mix(r += 1) % 2 == 0) {
+            if (want_via && !do_del && mix(r += 1) % 2 == 0) {
                 struct rd tmp;
                 memset(&tmp, 0, sizeof tmp);
                 tmp.node = (int8_t)node;
@@ -2268,7 +2274,7 @@ static _Atomic uint64_t fill_ok, fill_err;
  * its row count and its outcome (WS_*). Batches never overlap (the frontier only moves ahead, also past a failed one),
  * so every row of kvr.fill belongs to exactly one. */
 struct fbatch {
-    int64_t ts0, ts1;
+    int64_t ts0, ts1, begin, end;
     int n, st;
 };
 static struct fbatch *fb;
@@ -2573,16 +2579,19 @@ static void *fill_writer(void *arg)
                 die(2, "out of memory");
         }
         struct fbatch *b = &fb[nfb++];
-        *b = (struct fbatch){.ts0 = ts[0], .ts1 = ts[n - 1], .n = n, .st = WS_INDET};
+        *b = (struct fbatch){.ts0 = ts[0], .ts1 = ts[n - 1], .begin = now_ns(), .end = INT64_MAX, .n = n, .st = WS_INDET};
         int rc = tsdbc_insert_series(c, sid, ts, val, (size_t)n);
         if (rc == 0) {
             b->st = WS_OK;
+            b->end = now_ns();
             ok_n++;
             atomic_fetch_add(&fill_ok, 1);
         } else {
             if (rc == TSDB_ERR_UNAVAILABLE || rc == TSDB_ERR_MOVED || rc == TSDB_ERR_INVALID || rc == TSDB_ERR_DROPPED ||
-                rc == TSDB_ERR_NOTFOUND || rc == TSDB_ERR_DENIED)
+                rc == TSDB_ERR_NOTFOUND || rc == TSDB_ERR_DENIED) {
                 b->st = WS_FAIL; /* refused: definitely not applied (as in kv_writer) */
+                b->end = now_ns();
+            }
             atomic_fetch_add(&fill_err, 1);
             tsdbc_close(c);
             c = NULL;
@@ -2714,6 +2723,31 @@ struct stall_win {
 static struct stall_win stalls[MAXSTALLS];
 static int nstalls;
 
+struct del_iv {
+    int64_t begin, end, max_end;
+};
+
+static int cmp_del_iv(const void *a, const void *b)
+{
+    int64_t x = ((const struct del_iv *)a)->begin, y = ((const struct del_iv *)b)->begin;
+    return x < y ? -1 : x > y;
+}
+
+static int hist_has_del_covering(const struct del_iv *d, size_t n, int64_t min_end, int64_t max_begin)
+{
+    if (!n)
+        return 0;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (d[mid].begin <= max_begin)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo > 0 && d[lo - 1].max_end >= min_end;
+}
+
 /* Checks 1-5 of the header over one history. Returns the number of violations. `r[0]` is the one session of kv-local. */
 static int check_hist(struct hist *h, uint64_t *seen_indet_applied)
 {
@@ -2744,7 +2778,9 @@ static int check_hist(struct hist *h, uint64_t *seen_indet_applied)
             int has_ = 0;                                                                                             \
             for (int j_ = 0; j_ < w_->nk; j_++)                                                                       \
                 has_ |= w_->keys[j_] == (k);                                                                          \
-            if (!has_)                                                                                                \
+            if (w_->is_del)                                                                                           \
+                VIOL(V_VALID, "%s: key %d shows %u, which was a delete", what, k, v_);                                \
+            else if (!has_)                                                                                           \
                 VIOL(V_VALID, "%s: key %d shows write %u, which did not write that key", what, k, v_);                         \
             else if (w_->st == WS_FAIL)                                                                                \
                 VIOL(V_VALID, "%s: key %d shows write %u, which was refused (definitely not applied)", what, k, v_);           \
@@ -2764,13 +2800,24 @@ static int check_hist(struct hist *h, uint64_t *seen_indet_applied)
     for (int k = 0; k < KEYS; k++)
         if (h->final[k])
             VALID(h->final[k], k, INT64_MAX, "validity (final)");
-    /* 1: durability of the final state against every applied write */
-    int64_t mb[KEYS];
-    int has[KEYS] = {0};
-    for (int k = 0; k < KEYS; k++)
+    /* 1: durability of the final state against every applied write and acknowledged delete */
+    int64_t mb[KEYS], max_del[KEYS];
+    int has[KEYS] = {0}, has_del[KEYS] = {0};
+    for (int k = 0; k < KEYS; k++) {
         mb[k] = INT64_MIN;
+        max_del[k] = INT64_MIN;
+    }
     for (uint32_t id = 1; id <= nw; id++) {
         struct wr *x = &w[id - 1];
+        if (x->is_del) {
+            if (x->st == WS_OK)
+                for (int j = 0; j < x->nk; j++) {
+                    has_del[(int)x->keys[j]] = 1;
+                    if (x->begin > max_del[(int)x->keys[j]])
+                        max_del[(int)x->keys[j]] = x->begin;
+                }
+            continue;
+        }
         int applied = x->st == WS_OK || (x->st == WS_INDET && seen[id]);
         if (x->st == WS_INDET && seen[id])
             (*seen_indet_applied)++;
@@ -2780,15 +2827,44 @@ static int check_hist(struct hist *h, uint64_t *seen_indet_applied)
                 mb[(int)x->keys[j]] = x->begin;
         }
     }
+    /* Per-key index of non-failed deletes sorted by begin with prefix max(end), for O(log D) covering checks. */
+    struct del_iv *dels[KEYS];
+    size_t ndels[KEYS];
+    for (int k = 0; k < KEYS; k++) {
+        size_t cnt = 0;
+        for (uint32_t id = 1; id <= nw; id++)
+            if (w[id - 1].is_del && w[id - 1].st != WS_FAIL)
+                for (int j = 0; j < w[id - 1].nk; j++)
+                    cnt += w[id - 1].keys[j] == k;
+        dels[k] = cnt ? malloc(cnt * sizeof *dels[k]) : NULL;
+        if (cnt && !dels[k])
+            die(2, "out of memory");
+        size_t m = 0;
+        for (uint32_t id = 1; id <= nw; id++)
+            if (w[id - 1].is_del && w[id - 1].st != WS_FAIL)
+                for (int j = 0; j < w[id - 1].nk; j++)
+                    if (w[id - 1].keys[j] == k) {
+                        int64_t e = w[id - 1].st == WS_INDET ? INT64_MAX : w[id - 1].end;
+                        dels[k][m++] = (struct del_iv){.begin = w[id - 1].begin, .end = e, .max_end = e};
+                    }
+        if (m > 1)
+            qsort(dels[k], m, sizeof *dels[k], cmp_del_iv);
+        for (size_t j = 1; j < m; j++)
+            if (dels[k][j].max_end < dels[k][j - 1].max_end)
+                dels[k][j].max_end = dels[k][j - 1].max_end;
+        ndels[k] = m;
+    }
     if (h->have_final)
         for (int k = 0; k < KEYS; k++) {
             uint32_t v = h->final[k];
-            if (has[k] && v == 0)
+            if (has[k] && v == 0 && !hist_has_del_covering(dels[k], ndels[k], mb[k], INT64_MAX))
                 VIOL(V_DURABLE, "durability: key %d is empty in the final state, but an applied write wrote it (a lost write)", k);
-            else if (has[k] && v <= nw && w[v - 1].end < mb[k])
+            else if (has[k] && v && v <= nw && w[v - 1].end < mb[k])
                 VIOL(V_DURABLE, "durability: key %d ends with write %u, older than an applied write of the key (a lost write)", k, v);
+            else if (has_del[k] && v && v <= nw && w[v - 1].end < max_del[k])
+                VIOL(V_DURABLE, "durability: key %d ends with write %u, older than an acknowledged delete of the key", k, v);
         }
-    /* 4 (the acknowledged writes of a key by their end, with the latest begin so far), then 3 and 5 per read */
+    /* 4 (the acknowledged ops of a key by their end, with the latest begin so far), then 3 and 5 per read */
     int64_t *ack[KEYS];
     size_t nack[KEYS];
     for (int k = 0; k < KEYS; k++) {
@@ -2834,7 +2910,7 @@ static int check_hist(struct hist *h, uint64_t *seen_indet_applied)
                 }
             for (int k = 0; k < KEYS; k++) {
                 uint32_t v = rd->seen[k];
-                /* 4: the writes of the key acknowledged before this read began */
+                /* 4: the writes/deletes of the key acknowledged before this read began */
                 size_t lo = 0, hi = nack[k];
                 while (lo < hi) {
                     size_t mid = (lo + hi) / 2;
@@ -2845,10 +2921,10 @@ static int check_hist(struct hist *h, uint64_t *seen_indet_applied)
                 }
                 if (lo > 0) {
                     int pr = viol_by[V_STALE] < 3;
-                    if (v == 0)
+                    if (v == 0 && !hist_has_del_covering(dels[k], ndels[k], ack[k][2 * (lo - 1) + 1], rd->end))
                         VIOL(V_STALE, "stale read: key %d is empty in a read that began after it was written and acknowledged "
                                      "(read %u, answered by node %d)", k, j, rd->node);
-                    else if (v <= nw && w[v - 1].end < ack[k][2 * (lo - 1) + 1])
+                    else if (v && v <= nw && w[v - 1].end < ack[k][2 * (lo - 1) + 1])
                         VIOL(V_STALE, "stale read: key %d shows write %u, older than an acknowledged write of the key (read %u, "
                                      "answered by node %d)", k, v, j, rd->node);
                     else
@@ -2864,14 +2940,16 @@ static int check_hist(struct hist *h, uint64_t *seen_indet_applied)
                     for (int q = 0; q < w[v - 1].nk; q++) {
                         int k2 = w[v - 1].keys[q];
                         uint32_t v2 = rd->seen[k2];
-                        if (v2 == 0 || (v2 <= nw && w[v2 - 1].end < w[v - 1].begin))
+                        if ((v2 == 0 && !hist_has_del_covering(dels[k2], ndels[k2], w[v - 1].begin, rd->end)) ||
+                            (v2 != 0 && v2 <= nw && w[v2 - 1].end < w[v - 1].begin))
                             VIOL(V_ATOMIC, "atomic visibility: read %u sees write %u at key %d, but %s at key %d", j, v, k,
                                  v2 ? "an older write" : "nothing", k2);
                     }
                 /* 5: monotonic reads of a session */
                 if (prev && prev->seen[k] && prev->seen[k] <= nw) {
                     uint32_t pv = prev->seen[k];
-                    if (v == 0 || (v <= nw && w[v - 1].end < w[pv - 1].begin)) {
+                    if ((v == 0 && !hist_has_del_covering(dels[k], ndels[k], w[pv - 1].begin, rd->end)) ||
+                        (v != 0 && v <= nw && w[v - 1].end < w[pv - 1].begin)) {
                         int pr = viol_by[V_MONO] < 3;
                         VIOL(V_MONO, "monotonic reads: key %d went back from write %u to %s", k, pv, v ? "an older one" : "nothing");
                         if (pr) {
@@ -2900,8 +2978,10 @@ static int check_hist(struct hist *h, uint64_t *seen_indet_applied)
                             "1000 ms) and acknowledged at %lld ms: a frame past its age was applied", id, x->node,
                      (long long)(x->begin / 1000000), (long long)(stalls[q].te / 1000000), (long long)(x->end / 1000000));
         }
-    for (int k = 0; k < KEYS; k++)
+    for (int k = 0; k < KEYS; k++) {
         free(ack[k]);
+        free(dels[k]);
+    }
     free(seen);
     return viol;
 }
@@ -4507,6 +4587,7 @@ static int r4_leftovers_check(void)
 #include "cluster_r10.h"
 static void nem_partition(void);
 #include "cluster_upgrade.h"
+#include "cluster_backup.h"
 
 /* ---- RDMA metrics probe and rdma-qperr nemesis (design-rdma.md §8, rd-hw) */
 
@@ -4912,6 +4993,7 @@ static const struct nem_entry nem_dispatch[] = {
     {"diskback",   N_DISKBACK,   30, nem_diskback,          "a returning disk"},
     {"nvmefill",   N_NVMEFILL,   31, nem_nvmefill,          "an NVMe fill"},
     {"upgrade",    N_UPGRADE,    32, nem_upgrade,           "a rolling upgrade"},
+    {"backup",     N_BACKUP,     33, nem_backup,            "a cluster backup"},
 };
 #define NNEM_DISPATCH ((int)(sizeof nem_dispatch / sizeof nem_dispatch[0]))
 
@@ -4999,7 +5081,7 @@ static const struct release_nem release_set[] = {
     {"convert",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R10",    1, 1},
     {"clockjump",  "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P6",     0, 0},
     {"upgrade",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P2",     1, 0},
-    {"backup",     "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P3",     0, 0},
+    {"backup",     "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P3",     1, 0},
 };
 #define NRELEASE_SET ((int)(sizeof release_set / sizeof release_set[0]))
 
@@ -6746,7 +6828,7 @@ static void usage(void)
     fprintf(stderr, "usage: jepsen_cluster --dir DIR [--nodes 5] [--geometry 4+2|8+2|8+4|16+4|r3] [--seconds 30] [--seed N]\n"
                     "         [--nemesis kill,partition,pause,midcommit,power,fwdstall,kill2,slow,longdown,rebuild,churn,\n"
                     "                    partial,diskloss,rot,rotparity,rotcold,rotthenm,mfail,m1,stripeset (with --ec),\n"
-                    "                    rotyoung,rdma-qperr,out,back,two,slowloss,hold,full,\n"
+                    "                    rotyoung,rdma-qperr,out,back,two,slowloss,hold,full,backup,\n"
                     "                    hddeio,nvmestuck,diskback,nvmefill (with --disks),upgrade] [--ec K+M]\n"
                     "         [--bin-for N PATH] (0-based node N, default build/tsdbd)\n"
                     "         [--upgrade-bin PATH] [--upgrade-cli PATH]\n"
@@ -7409,6 +7491,7 @@ int main(int argc, char **argv)
     start_nodes_par(term_cp >= 0 ? term_spec : NULL);
     cluster_form();
     settle("the formation");
+    bk_record_src_uuid();
     if (soak_on)
         return run_soak();
     if (want_ec_k || r10_need_ec)
@@ -7655,6 +7738,9 @@ int main(int argc, char **argv)
         rdiff += r10_post_stop_check(dirs, nd);
     else if (want_ec_k && nd > 0)
         rdiff += ec_parts_check(dirs, nd);
+    int bk_rc = bk_end_check();
+    if (bk_rc == 1)
+        r4_end_bad++;
     atomic_store(&stopping, 1);
 
     unsigned total_faults = 0;
@@ -7702,6 +7788,7 @@ int main(int argc, char **argv)
     r13_summary();
     r10_summary();
     upg_summary();
+    bk_summary();
     if (want_via)
         printf("kv-via: %" PRIu64 " writes and %" PRIu64 " reads answered through a member that did not lead kvr, %" PRIu64
                " read-your-writes reads, %d stall window(s) checked, %" PRIu64 " of %" PRIu64 " nemesis picks aimed at an entry "
@@ -7814,7 +7901,7 @@ int main(int argc, char **argv)
      * ones, and the floor, as everywhere, a third of the honest rate (never below one fault). A list without these two
      * keeps its 10 s. */
     int per_round = 10;
-    if (nemeses & (N_LONGDOWN | N_REBUILD | N_R12 | N_R9 | N_R13) || (r13_disks_on && (nemeses & N_DISKLOSS))) {
+    if (nemeses & (N_LONGDOWN | N_REBUILD | N_R12 | N_R9 | N_R13 | N_BACKUP) || (r13_disks_on && (nemeses & N_DISKLOSS))) {
         int sum = 0, n = 0;
         for (int k = 0; k < nk; k++) {
             sum += kinds[k] == N_LONGDOWN ? (retain_eff > 0 ? retain_eff : 3) + 14
@@ -7830,6 +7917,7 @@ int main(int argc, char **argv)
                  : kinds[k] == N_DISKBACK                 ? (opt_diskback_hold_s > 0 ? opt_diskback_hold_s + 25 : 25)
                  : (r13_disks_on && kinds[k] == N_DISKLOSS) ? (int)S.rebuild_after_s + 30
                  : (kinds[k] & N_R13)                     ? 25
+                 : kinds[k] == N_BACKUP                   ? 12
                                                           : 6;
             n++;
         }
@@ -7897,7 +7985,7 @@ int main(int argc, char **argv)
                 "they were neither cut nor counted\n", (uint64_t)atomic_load(&unmapped_links));
         rc = 1;
     }
-    if (!rc && r12_harness_err)
+    if (!rc && (r12_harness_err || bk_rc == 2 || bk_harness_err))
         rc = 2;
     printf("jepsen-cluster: %s (seed %" PRIu64 ")\n", rc == 2 ? "HARNESS ERROR" : rc ? "FAILED" : "ok", seed);
     if (!rc && !getenv("JEPSEN_KEEP")) {
