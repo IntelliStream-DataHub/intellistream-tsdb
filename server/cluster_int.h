@@ -148,5 +148,9 @@ void cnode_duty(uint64_t now);
 /* server/credund.c (R10, r10-driver; D26-D29): CLUSTER_OP_VOLUME_REDUNDANCY and Raft-leader conversion driver */
 void credund_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
 void credund_duty(uint64_t now);
+#ifdef TSDB_TEST_HOOKS
+/* P3 (E42, §14.3): planted bug donebeforeall (TSDB_CLUSTER_MUTANT=donebeforeall). */
+int cl_mutant_donebeforeall(void);
+#endif
 
 #endif

@@ -830,32 +830,74 @@ int bks_open(const char *target_dir, const uint8_t cluster_uuid[16], bks_store *
             return rc;
     }
 
-    /* Check or create TARGET under LOCK_EX so concurrent first-use opens serialize cleanly. */
-    int lfd = lock_acquire(root_fd, true);
+    /* Fast path under LOCK_SH when TARGET and layout directories already exist: allows volume leaders to open the
+     * target concurrently while the Raft leader (or another volume worker) holds a session LOCK_SH. Only fall back to
+     * LOCK_EX for first-use TARGET / directory creation so concurrent initializers serialize cleanly. */
+    int files_fd = -1, objects_fd = -1, backups_fd = -1;
+    int need_init = 0;
+    int lfd = lock_acquire(root_fd, false);
     if (lfd < 0) {
         close(root_fd);
         return TSDB_ERR_IO;
     }
     trc = target_read_at(root_fd, existing_uuid, false);
-    if (trc == TSDB_ERR_NOTFOUND) {
-        rc = target_write_at(root_fd, cluster_uuid);
-    } else if (trc == 0) {
+    if (trc == 0) {
         if (memcmp(existing_uuid, cluster_uuid, 16) != 0) {
             fprintf(stderr, "tsdb: bkstore: %s/%s/TARGET belongs to a different cluster UUID\n", target_dir, my_hex);
             rc = TSDB_ERR_INVALID;
+        } else {
+            files_fd = openat(root_fd, "files", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            objects_fd = openat(root_fd, "objects", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            backups_fd = openat(root_fd, "backups", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            if (files_fd < 0 || objects_fd < 0 || backups_fd < 0) {
+                if (backups_fd >= 0) {
+                    close(backups_fd);
+                    backups_fd = -1;
+                }
+                if (objects_fd >= 0) {
+                    close(objects_fd);
+                    objects_fd = -1;
+                }
+                if (files_fd >= 0) {
+                    close(files_fd);
+                    files_fd = -1;
+                }
+                need_init = 1;
+            }
         }
+    } else if (trc == TSDB_ERR_NOTFOUND) {
+        need_init = 1;
     } else {
         rc = trc;
     }
-
-    int files_fd = -1, objects_fd = -1, backups_fd = -1;
-    if (rc == 0)
-        rc = ensure_subdir_open(root_fd, "files", &files_fd);
-    if (rc == 0)
-        rc = ensure_subdir_open(root_fd, "objects", &objects_fd);
-    if (rc == 0)
-        rc = ensure_subdir_open(root_fd, "backups", &backups_fd);
     close(lfd);
+
+    if (rc == 0 && need_init) {
+        lfd = lock_acquire(root_fd, true);
+        if (lfd < 0) {
+            close(root_fd);
+            return TSDB_ERR_IO;
+        }
+        trc = target_read_at(root_fd, existing_uuid, false);
+        if (trc == TSDB_ERR_NOTFOUND) {
+            rc = target_write_at(root_fd, cluster_uuid);
+        } else if (trc == 0) {
+            if (memcmp(existing_uuid, cluster_uuid, 16) != 0) {
+                fprintf(stderr, "tsdb: bkstore: %s/%s/TARGET belongs to a different cluster UUID\n", target_dir,
+                        my_hex);
+                rc = TSDB_ERR_INVALID;
+            }
+        } else {
+            rc = trc;
+        }
+        if (rc == 0)
+            rc = ensure_subdir_open(root_fd, "files", &files_fd);
+        if (rc == 0)
+            rc = ensure_subdir_open(root_fd, "objects", &objects_fd);
+        if (rc == 0)
+            rc = ensure_subdir_open(root_fd, "backups", &backups_fd);
+        close(lfd);
+    }
 
     if (rc) {
         if (backups_fd >= 0)

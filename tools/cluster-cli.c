@@ -14,10 +14,13 @@
  *   tsdb cluster status volume V [--json] PEER --secret-file F
  *   tsdb cluster status disks [--json] PEER --secret-file F
  */
+#include "cbackup.h"
 #include "cluster.h"
 #include "meta.h"
 #include "place.h"
 #include "raft/raft.h"
+#include "bkstore.h"
+#include "tsdb.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -136,6 +139,11 @@ static const char cl_help[] =
     "  balance PEER [--apply]  show the cluster balancer's planned moves across log replicas, EC stripe positions,\n"
     "                      and leaders (dry-run by default). With `--apply`, override the 25% automatic plan cap and\n"
     "                      run the plan at 5% concurrent bounds.\n"
+    "  backup PEER --to DIR [--volumes L] [--wait S]  take a physical incremental cluster backup into DIR and wait\n"
+    "                      until BACKUP_DONE commits (`help backup`).\n"
+    "  backup list DIR [--cluster-uuid UUID]          list backups recorded in DIR (offline).\n"
+    "  backup verify DIR [ID] [--cluster-uuid UUID]   verify MANIFEST, manifests, files, and decoded parts (offline).\n"
+    "  backup delete DIR ID [--cluster-uuid UUID]     delete backup ID and sweep unreferenced files/objects (offline).\n"
     "\n"
     "  user ...            users and grants of the whole cluster, kept by the group (`tsdb cluster user` says how).\n"
     "                      init --superuser NAME --password-file F makes the first superuser.\n"
@@ -417,6 +425,33 @@ static const char help_user[] =
     "usage: tsdb cluster user add|passwd|drop|grant|revoke|list|import PEER ... --secret-file F\n"
     "\n"
     "  Manage cluster-wide users and grants kept in the metadata group. Run `tsdb cluster user` for subcommand usage.\n";
+
+static const char help_backup[] =
+    "usage: tsdb cluster backup PEER --to DIR [--volumes L] [--wait S] --secret-file F\n"
+    "\n"
+    "  Start a physical, incremental cluster backup into target directory DIR and poll until BACKUP_DONE commits.\n"
+    "  --volumes L  comma-separated volume numbers or names (default: all volumes).\n"
+    "  --wait S     seconds to wait for a leaderless volume before aborting [3600].\n"
+    "  Exit codes: 0 complete (BACKUP_DONE), 1 refused/aborted/failed, 2 usage.\n";
+
+static const char help_backup_list[] =
+    "usage: tsdb cluster backup list DIR [--cluster-uuid UUID]\n"
+    "\n"
+    "  List backups stored under target directory DIR offline (no running cluster needed).\n"
+    "  Exit codes: 0 ok, 1 failed, 2 usage.\n";
+
+static const char help_backup_verify[] =
+    "usage: tsdb cluster backup verify DIR [ID] [--cluster-uuid UUID]\n"
+    "\n"
+    "  Verify backup ID (or the newest complete backup if ID is omitted) offline: TARGET, MANIFEST, meta.snap,\n"
+    "  every v<N>.man, and every referenced file and decoded .part checksum.\n"
+    "  Exit codes: 0 valid, 1 corrupt/missing/failed, 2 usage.\n";
+
+static const char help_backup_delete[] =
+    "usage: tsdb cluster backup delete DIR ID [--cluster-uuid UUID]\n"
+    "\n"
+    "  Delete backup ID from DIR and mark-and-sweep unreferenced files and objects under target LOCK.\n"
+    "  Exit codes: 0 deleted, 1 failed, 2 usage.\n";
 
 static int cl_usage(void)
 {
@@ -2435,6 +2470,14 @@ struct cl_ctx {
     int have_set_ver;
     uint32_t bal_flags;
     uint32_t salvage_flags;
+
+    /* backup */
+    const char *backup_dir;
+    const char *backup_volumes;
+    int have_backup_volumes;
+    uint32_t backup_wait_s;
+    int have_backup_uuid;
+    uint8_t backup_uuid[16];
 };
 
 typedef int (*cl_parse_flag_fn)(struct cl_ctx *ctx, int argc, char **argv, int *idx);
@@ -3519,6 +3562,470 @@ static int enc_balance(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req
     return 0;
 }
 
+/* ---- P3 (E42, §14.3): cluster backup / list / verify / delete ---- */
+
+static int parse_uuid_hex(const char *s, uint8_t out[16])
+{
+    if (!s)
+        return -1;
+    char clean[33];
+    size_t j = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '-')
+            continue;
+        if (j >= 32)
+            return -1;
+        clean[j++] = (char)tolower((unsigned char)*p);
+    }
+    if (j != 32)
+        return -1;
+    clean[32] = '\0';
+    return bks_hex_decode(clean, out, 16) == 0 ? 0 : -1;
+}
+
+static int parse_u64_id(const char *s, uint64_t *out)
+{
+    if (!s || !s[0] || s[0] == '-' || s[0] == '+')
+        return -1;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || !end || *end != '\0' || v == 0)
+        return -1;
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static int parse_flag_backup_offline(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    if (strcmp(argv[*idx], "--cluster-uuid") == 0) {
+        if (*idx + 1 >= argc) {
+            fprintf(stderr, "tsdb cluster backup: --cluster-uuid requires a UUID\n");
+            return -1;
+        }
+        const char *u = argv[++(*idx)];
+        if (parse_uuid_hex(u, ctx->backup_uuid) != 0) {
+            fprintf(stderr, "tsdb cluster backup: invalid --cluster-uuid '%s'\n", u);
+            return -1;
+        }
+        ctx->have_backup_uuid = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int parse_flag_backup(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    if (strcmp(argv[*idx], "--secret-file") == 0) {
+        if (*idx + 1 >= argc)
+            return -1;
+        ctx->secret_file = argv[++(*idx)];
+        return 1;
+    }
+    if (strcmp(argv[*idx], "--to") == 0) {
+        if (*idx + 1 >= argc) {
+            fprintf(stderr, "tsdb cluster backup: --to requires a directory path\n");
+            return -1;
+        }
+        ctx->backup_dir = argv[++(*idx)];
+        return 1;
+    }
+    if (strcmp(argv[*idx], "--volumes") == 0) {
+        if (*idx + 1 >= argc) {
+            fprintf(stderr, "tsdb cluster backup: --volumes requires a comma-separated volume list\n");
+            return -1;
+        }
+        ctx->backup_volumes = argv[++(*idx)];
+        ctx->have_backup_volumes = 1;
+        return 1;
+    }
+    if (strcmp(argv[*idx], "--wait") == 0) {
+        if (*idx + 1 >= argc)
+            return -1;
+        uint32_t w = 0;
+        if (num("--wait", argv[++(*idx)], &w) != 0)
+            return -1;
+        ctx->backup_wait_s = w;
+        return 1;
+    }
+    return 0;
+}
+
+static const char *backup_vol_state_name(uint8_t st)
+{
+    switch (st) {
+    case CBACKUP_VOL_PENDING: return "pending";
+    case CBACKUP_VOL_COPYING: return "copying";
+    case CBACKUP_VOL_DONE:    return "done";
+    case CBACKUP_VOL_FAILED:  return "failed";
+    default:                  return "unknown";
+    }
+}
+
+static int enc_backup_list(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    (void)req_len;
+    const char *dir = ctx->pos[0];
+    const uint8_t *uuid = ctx->have_backup_uuid ? ctx->backup_uuid : NULL;
+    struct bks_backup_info *list = NULL;
+    size_t n = 0;
+    int rc = bks_list(dir, uuid, &list, &n);
+    if (rc != 0) {
+        fprintf(stderr, "tsdb cluster backup list: %s: %s\n", dir, tsdb_strerror(rc));
+        return 1;
+    }
+    if (n == 0) {
+        printf("no backups\n");
+        free(list);
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        printf("id=%" PRIu64 " complete=%s volumes=%" PRIu32 " created_ms=%" PRId64 " format=%" PRIu32 "\n",
+               list[i].backup_id, list[i].complete ? "yes" : "no", list[i].nvols, list[i].created_ms,
+               list[i].format_version);
+    }
+    free(list);
+    return 0;
+}
+
+static int enc_backup_verify(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    (void)req_len;
+    const char *dir = ctx->pos[0];
+    const uint8_t *uuid = ctx->have_backup_uuid ? ctx->backup_uuid : NULL;
+    uint64_t id = 0;
+    if (ctx->npos >= 2) {
+        if (parse_u64_id(ctx->pos[1], &id) != 0) {
+            fprintf(stderr, "tsdb cluster backup verify: invalid backup ID '%s'\n", ctx->pos[1]);
+            return 2;
+        }
+    } else {
+        struct bks_backup_info *list = NULL;
+        size_t n = 0;
+        int lrc = bks_list(dir, uuid, &list, &n);
+        if (lrc != 0) {
+            fprintf(stderr, "tsdb cluster backup verify: %s: %s\n", dir, tsdb_strerror(lrc));
+            return 1;
+        }
+        for (size_t i = n; i > 0; i--) {
+            if (list[i - 1].complete) {
+                id = list[i - 1].backup_id;
+                break;
+            }
+        }
+        free(list);
+        if (id == 0) {
+            fprintf(stderr, "tsdb cluster backup verify: %s: no complete backup found\n", dir);
+            return 1;
+        }
+    }
+    struct bks_verify_report rep;
+    memset(&rep, 0, sizeof rep);
+    int rc = bks_verify(dir, uuid, id, &rep);
+    if (rc != 0) {
+        fprintf(stderr, "tsdb cluster backup verify: backup %" PRIu64 " in %s failed: %s\n", id, dir,
+                tsdb_strerror(rc));
+        return 1;
+    }
+    printf("backup %" PRIu64 " ok: volumes=%" PRIu64 " files=%" PRIu64 " parts=%" PRIu64 " objects=%" PRIu64
+           " bytes=%" PRIu64 "\n",
+           id, rep.volumes, rep.files_checked, rep.parts_checked, rep.objects_checked, rep.bytes_checked);
+    return 0;
+}
+
+static int enc_backup_delete(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    (void)req_len;
+    const char *dir = ctx->pos[0];
+    const uint8_t *uuid = ctx->have_backup_uuid ? ctx->backup_uuid : NULL;
+    uint64_t id = 0;
+    if (parse_u64_id(ctx->pos[1], &id) != 0) {
+        fprintf(stderr, "tsdb cluster backup delete: invalid backup ID '%s'\n", ctx->pos[1]);
+        return 2;
+    }
+    struct bks_delete_report rep;
+    memset(&rep, 0, sizeof rep);
+    int rc = bks_delete(dir, uuid, id, &rep);
+    if (rc != 0) {
+        fprintf(stderr, "tsdb cluster backup delete: backup %" PRIu64 " in %s failed: %s\n", id, dir,
+                tsdb_strerror(rc));
+        return 1;
+    }
+    printf("backup %" PRIu64 " deleted: files_swept=%" PRIu64 " files_kept=%" PRIu64 " objects_swept=%" PRIu64
+           " objects_kept=%" PRIu64 "\n",
+           id, rep.files_swept, rep.files_kept, rep.objects_swept, rep.objects_kept);
+    return 0;
+}
+
+static void add_peer_unique(char peers[][META_ADDR_MAX + 1], size_t *npeers, size_t cap, const char *addr)
+{
+    if (!addr || !addr[0] || *npeers >= cap)
+        return;
+    for (size_t i = 0; i < *npeers; i++)
+        if (strcmp(peers[i], addr) == 0)
+            return;
+    snprintf(peers[*npeers], META_ADDR_MAX + 1, "%s", addr);
+    (*npeers)++;
+}
+
+static int enc_backup_run(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unused, size_t *req_len_unused)
+{
+    (void)req_unused;
+    (void)cap_unused;
+    (void)req_len_unused;
+    if (!ctx->backup_dir || !ctx->backup_dir[0]) {
+        fprintf(stderr, "tsdb cluster backup: --to DIR is required\n");
+        return 2;
+    }
+    if (!ctx->secret_file) {
+        fprintf(stderr, "tsdb cluster backup: --secret-file is required\n");
+        return 2;
+    }
+    char err[1024];
+    if (cluster_read_secret(ctx->secret_file, ctx->secret, sizeof ctx->secret, &ctx->slen, err, sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster backup: %s\n", err);
+        return 1;
+    }
+
+    const char *peer0 = ctx->pos[0];
+    uint32_t wait_s = ctx->backup_wait_s ? ctx->backup_wait_s : CBACKUP_DEFAULT_WAIT_S;
+
+    /* Discover cluster peers from STATUS so polling survives Raft leader failover. */
+    char peers[64][META_ADDR_MAX + 1];
+    size_t npeers = 0;
+    add_peer_unique(peers, &npeers, 64, peer0);
+    {
+        int src = 0;
+        uint8_t *srep = NULL;
+        size_t slen = 0;
+        if (cluster_admin(peer0, ctx->secret, ctx->slen, CLUSTER_OP_STATUS, NULL, 0, 10000, &src, &srep, &slen, err,
+                          sizeof err) == 0 &&
+            src == 0) {
+            struct cluster_status st;
+            if (cluster_status_parse(srep, slen, &st) == 0) {
+                if (st.image && st.image_len) {
+                    struct meta_state sm;
+                    meta_init(&sm);
+                    if (meta_snapshot_decode(&sm, st.image, st.image_len) == META_OK) {
+                        for (uint32_t i = 0; i < sm.nmembers; i++)
+                            if (sm.members[i].peer[0])
+                                add_peer_unique(peers, &npeers, 64, sm.members[i].peer);
+                    }
+                    meta_free(&sm);
+                }
+                cluster_status_free(&st);
+            }
+        }
+        free(srep);
+    }
+
+    /* Parse optional --volumes comma-separated list (numbers or volume names). */
+    uint32_t vols[256];
+    uint32_t nvols = 0;
+    if (ctx->have_backup_volumes) {
+        if (!ctx->backup_volumes || !ctx->backup_volumes[0]) {
+            fprintf(stderr, "tsdb cluster backup: --volumes list is empty\n");
+            return 2;
+        }
+        char *copy = strdup(ctx->backup_volumes);
+        if (!copy) {
+            fprintf(stderr, "tsdb cluster backup: out of memory\n");
+            return 1;
+        }
+        char *save = NULL;
+        for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            if (nvols >= 256) {
+                fprintf(stderr, "tsdb cluster backup: too many volumes in --volumes\n");
+                free(copy);
+                return 2;
+            }
+            uint32_t v = 0;
+            if (resolve_volume_arg("backup", tok, peer0, ctx->secret, ctx->slen, &v) != 0) {
+                free(copy);
+                return 1;
+            }
+            vols[nvols++] = v;
+        }
+        free(copy);
+        if (nvols == 0) {
+            fprintf(stderr, "tsdb cluster backup: --volumes list is empty\n");
+            return 2;
+        }
+    }
+
+    uint8_t req[2 + META_BACKUP_DIR_MAX + 8 + 256 * 4];
+    size_t rlen = cbackup_req_encode(ctx->backup_dir, wait_s, vols, nvols, req, sizeof req);
+    if (rlen == 0) {
+        fprintf(stderr, "tsdb cluster backup: invalid --to path or volume list\n");
+        return 2;
+    }
+
+    /* Trigger CLUSTER_OP_BACKUP (following NOTLEADER and retrying across known peers). */
+    char cur[META_ADDR_MAX + 1];
+    snprintf(cur, sizeof cur, "%s", peer0);
+    uint64_t backup_id = 0;
+    size_t peer_idx = 0;
+    for (int attempt = 0; attempt < 20; attempt++) {
+        int rc = 0;
+        uint8_t *reply = NULL;
+        size_t len = 0;
+        if (cluster_admin(cur, ctx->secret, ctx->slen, CLUSTER_OP_BACKUP, req, rlen, 30000, &rc, &reply, &len, err,
+                          sizeof err) != 0) {
+            if (npeers > 1) {
+                peer_idx = (peer_idx + 1) % npeers;
+                snprintf(cur, sizeof cur, "%s", peers[peer_idx]);
+                struct timespec ts = {0, 200 * 1000000L};
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            fprintf(stderr, "tsdb cluster backup: %s\n", err);
+            return 1;
+        }
+        if (rc == CLUSTER_ERR_NOTLEADER) {
+            if (len > 0 && len < sizeof cur) {
+                memcpy(cur, reply, len);
+                cur[len] = '\0';
+                add_peer_unique(peers, &npeers, 64, cur);
+            } else if (npeers > 1) {
+                peer_idx = (peer_idx + 1) % npeers;
+                snprintf(cur, sizeof cur, "%s", peers[peer_idx]);
+            }
+            free(reply);
+            struct timespec ts = {0, 200 * 1000000L};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        if (rc == CLUSTER_ERR_RETRY) {
+            free(reply);
+            struct timespec ts = {0, 250 * 1000000L};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        if (rc != 0) {
+            if (len)
+                fprintf(stderr, "tsdb cluster backup: %.*s\n", (int)len, (const char *)reply);
+            fprintf(stderr, "tsdb cluster backup: %s\n", cluster_strerror(rc));
+            free(reply);
+            return 1;
+        }
+        if (cbackup_start_reply_decode(reply, len, &backup_id) != 0) {
+            fprintf(stderr, "tsdb cluster backup: malformed backup id reply\n");
+            free(reply);
+            return 1;
+        }
+        free(reply);
+        break;
+    }
+    if (backup_id == 0) {
+        fprintf(stderr, "tsdb cluster backup: could not reach Raft leader to start backup\n");
+        return 1;
+    }
+
+    printf("backup %" PRIu64 " started -> %s\n", backup_id, ctx->backup_dir);
+    fflush(stdout);
+
+    /* Poll CLUSTER_OP_BACKUP_STATUS until BACKUP_DONE commits or backup aborts/times out. */
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    uint64_t deadline_s = (uint64_t)wait_s + 300ULL;
+    uint8_t prev_st[256];
+    memset(prev_st, 0xff, sizeof prev_st);
+    uint64_t last_total_bytes = 0;
+
+    for (;;) {
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        if ((uint64_t)(now_ts.tv_sec - start_ts.tv_sec) >= deadline_s) {
+            fprintf(stderr, "tsdb cluster backup: timed out waiting for backup %" PRIu64 "\n", backup_id);
+            return 1;
+        }
+        int rc = 0;
+        uint8_t *reply = NULL;
+        size_t len = 0;
+        if (cluster_admin(cur, ctx->secret, ctx->slen, CLUSTER_OP_BACKUP_STATUS, NULL, 0, 10000, &rc, &reply, &len,
+                          err, sizeof err) != 0) {
+            if (npeers > 1) {
+                peer_idx = (peer_idx + 1) % npeers;
+                snprintf(cur, sizeof cur, "%s", peers[peer_idx]);
+            }
+            struct timespec sl = {0, 250 * 1000000L};
+            nanosleep(&sl, NULL);
+            continue;
+        }
+        if (rc == CLUSTER_ERR_NOTLEADER) {
+            if (len > 0 && len < sizeof cur) {
+                memcpy(cur, reply, len);
+                cur[len] = '\0';
+                add_peer_unique(peers, &npeers, 64, cur);
+            } else if (npeers > 1) {
+                peer_idx = (peer_idx + 1) % npeers;
+                snprintf(cur, sizeof cur, "%s", peers[peer_idx]);
+            }
+            free(reply);
+            struct timespec sl = {0, 200 * 1000000L};
+            nanosleep(&sl, NULL);
+            continue;
+        }
+        if (rc != 0) {
+            free(reply);
+            struct timespec sl = {0, 250 * 1000000L};
+            nanosleep(&sl, NULL);
+            continue;
+        }
+
+        struct cbackup_status st;
+        int drc = cbackup_status_decode(reply, len, &st);
+        free(reply);
+        if (drc != 0) {
+            fprintf(stderr, "tsdb cluster backup: malformed status reply\n");
+            return 1;
+        }
+
+        if (st.active_id == backup_id) {
+            last_total_bytes = st.total_bytes_copied;
+            for (uint32_t i = 0; i < st.nvols && i < 256; i++) {
+                if (prev_st[i] != st.vols[i].state) {
+                    prev_st[i] = st.vols[i].state;
+                    printf("  v%" PRIu32 ": %s (node %" PRIu32 ", bytes_copied=%" PRIu64 ")\n", st.vols[i].volume,
+                           backup_vol_state_name(st.vols[i].state), st.vols[i].node, st.vols[i].bytes_copied);
+                    fflush(stdout);
+                }
+            }
+            cbackup_status_free(&st);
+            struct timespec now_ts;
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            if ((uint64_t)(now_ts.tv_sec - start_ts.tv_sec) >= deadline_s) {
+                fprintf(stderr, "tsdb cluster backup: timed out waiting for backup %" PRIu64 "\n", backup_id);
+                return 1;
+            }
+            struct timespec sl = {0, 250 * 1000000L};
+            nanosleep(&sl, NULL);
+            continue;
+        }
+
+        if (st.active_id == 0 && st.last_backup_id == backup_id) {
+            uint64_t final_bytes = st.total_bytes_copied ? st.total_bytes_copied : last_total_bytes;
+            printf("backup %" PRIu64 " complete (bytes_copied=%" PRIu64 ")\n", backup_id, final_bytes);
+            fflush(stdout);
+            cbackup_status_free(&st);
+            return 0;
+        }
+
+        if (st.last_abort_id == backup_id && st.last_abort_reason[0])
+            fprintf(stderr, "tsdb cluster backup: backup %" PRIu64 " aborted: %s\n", backup_id, st.last_abort_reason);
+        else
+            fprintf(stderr, "tsdb cluster backup: backup %" PRIu64 " aborted\n", backup_id);
+        cbackup_status_free(&st);
+        return 1;
+    }
+}
+
 /* ---- the verb table: longest word prefixes first (or matched by best nwords) ---- */
 
 static const struct cl_verb cl_verbs[] = {
@@ -3575,6 +4082,13 @@ static const struct cl_verb cl_verbs[] = {
      parse_flag_settings_set, enc_settings_set, prt_text_reply, help_settings_set},
     {{"balance", NULL, NULL}, 1, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_BALANCE, 30000, parse_flag_balance,
      enc_balance, prt_text_reply, help_balance},
+    {{"backup", "list", NULL}, 2, 1, 1, CL_VF_LOCAL, 0, 0, parse_flag_backup_offline, enc_backup_list, NULL,
+     help_backup_list},
+    {{"backup", "verify", NULL}, 2, 1, 2, CL_VF_LOCAL, 0, 0, parse_flag_backup_offline, enc_backup_verify, NULL,
+     help_backup_verify},
+    {{"backup", "delete", NULL}, 2, 2, 2, CL_VF_LOCAL, 0, 0, parse_flag_backup_offline, enc_backup_delete, NULL,
+     help_backup_delete},
+    {{"backup", NULL, NULL}, 1, 1, 1, CL_VF_LOCAL, 0, 0, parse_flag_backup, enc_backup_run, NULL, help_backup},
 };
 
 static const size_t cl_nverbs = sizeof cl_verbs / sizeof cl_verbs[0];

@@ -71,4 +71,19 @@ struct snap_ident;
 int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, int had_engine, uint64_t log_end),
                  void *ctx);
 
+/* P3 (E42, §14.3): non-blocking volume backup execution on the volume leader (bk_cut + BACKUP_PIN + bkcopy).
+ * `hist` (optional, malloc'd) ownership transfers to cvol_backup_start. */
+struct snap_epoch;
+void cvol_backup_start(uint32_t vol, uint64_t backup_id, const char *target_dir, const char *vol_dir,
+                       const uint8_t cluster_uuid[16], bool cluster_ec, uint64_t epoch, struct snap_epoch *hist,
+                       size_t nhist);
+/* Re-sends cached completion or active pin when a duplicate CL_VOLCMD_BACKUP arrives on a non-writer; returns 1 if
+ * this server owns (active or recently completed) `(vol, backup_id)`, else 0. */
+int cvol_backup_check_replay(uint32_t vol, uint64_t backup_id);
+/* Returns true while a local backup worker is between pre-cut and committed META_OP_BACKUP_PIN (pure leaf lock;
+ * safe to call from EC GC / merge threads). */
+bool cvol_backup_local_pinned(uint32_t vol);
+/* Cancels active backup copy workers and destroys the bkcopy worker (safe to call before chunksrv_cluster_stop). */
+void cvol_backup_stop(void);
+
 #endif

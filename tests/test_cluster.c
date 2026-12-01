@@ -37,6 +37,8 @@
 #include "cvol_check.h"
 #include "disk.h"
 #include "disks.h"
+#include "bkstore.h"
+#include "cbackup.h"
 #include "harness.h"
 #include "meta.h"
 #include "outagefs_ctl.h"
@@ -38830,6 +38832,859 @@ static void scen_salvage(void)
 #endif
 }
 
+/* ---- P3 (E42, §14.3): Raft-leader physical backup orchestrator, failover, incremental, abort, delete ---- */
+
+struct bk_writer_ctx {
+    const char *vname[2];
+    int npeers;
+    atomic_int stop;
+    atomic_uint_fast64_t written;
+};
+
+static void *bk_writer_thread(void *arg)
+{
+    struct bk_writer_ctx *w = arg;
+    int64_t ts = 2000000;
+    unsigned rr = 0;
+    while (!atomic_load(&w->stop)) {
+        int s = (int)(rr++ % (unsigned)w->npeers);
+        int port = __atomic_load_n(&cports[s], __ATOMIC_RELAXED);
+        if (pids[s] <= 0 || !port) {
+            usleep(50000);
+            continue;
+        }
+        tsdbc *c = NULL;
+        if (tsdbc_connect("127.0.0.1", port, &c) != 0) {
+            usleep(50000);
+            continue;
+        }
+        for (int vi = 0; vi < 2 && !atomic_load(&w->stop); vi++) {
+            char sname[64];
+            snprintf(sname, sizeof sname, "bk.live.%d", vi);
+            tsdb_sid sid = 0;
+            if (tsdbc_series_at(c, sname, w->vname[vi], &sid) == 0) {
+                int64_t t[4] = {ts, ts + 10, ts + 20, ts + 30};
+                float v[4] = {1.5f, 2.5f, 3.5f, 4.5f};
+                if (tsdbc_insert_series(c, sid, t, v, 4) == 0)
+                    atomic_fetch_add(&w->written, 4);
+                ts += 100;
+            }
+        }
+        tsdbc_close(c);
+        usleep(40000);
+    }
+    return NULL;
+}
+
+static int bk_run_cli_capture(char *const argv[], char *out, size_t out_cap)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        die("backup: pipe: %s", strerror(errno));
+    pid_t pid = fork();
+    if (pid < 0)
+        die("backup: fork: %s", strerror(errno));
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t got = 0;
+    if (out && out_cap > 0) {
+        while (got + 1 < out_cap) {
+            ssize_t r = read(pfd[0], out + got, out_cap - 1 - got);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            got += (size_t)r;
+        }
+        out[got] = '\0';
+    }
+    char sink[256];
+    while (read(pfd[0], sink, sizeof sink) > 0)
+        ;
+    close(pfd[0]);
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid)
+        die("backup: waitpid cli: %s", strerror(errno));
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+static pid_t bk_spawn_cli(char *const argv[], int *pipe_rd)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        die("backup: pipe: %s", strerror(errno));
+    pid_t pid = fork();
+    if (pid < 0)
+        die("backup: fork: %s", strerror(errno));
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    *pipe_rd = pfd[0];
+    return pid;
+}
+
+static int bk_reap_cli(pid_t pid, int pipe_rd, char *out, size_t out_cap)
+{
+    size_t got = 0;
+    if (out && out_cap > 0) {
+        while (got + 1 < out_cap) {
+            ssize_t r = read(pipe_rd, out + got, out_cap - 1 - got);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            got += (size_t)r;
+        }
+        out[got] = '\0';
+    }
+    char sink[256];
+    while (read(pipe_rd, sink, sizeof sink) > 0)
+        ;
+    close(pipe_rd);
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid)
+        die("backup: waitpid cli: %s", strerror(errno));
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+static uint64_t bk_parse_metric_u64(const char *buf, const char *name)
+{
+    size_t nlen = strlen(name);
+    const char *p = buf;
+    while ((p = strstr(p, name)) != NULL) {
+        if ((p == buf || p[-1] == '\n') && p[nlen] == ' ')
+            return strtoull(p + nlen + 1, NULL, 10);
+        p += nlen;
+    }
+    return 0;
+}
+
+static void bk_check_manifest_vols(const char *bkdir, uint64_t id, uint32_t v1, uint32_t v2, const char *tag)
+{
+    struct bks_manifest mf;
+    memset(&mf, 0, sizeof mf);
+    int rc = bks_read_manifest(bkdir, NULL, id, &mf);
+    if (rc != 0)
+        die("backup (%s): bks_read_manifest(%" PRIu64 ") failed: %s", tag, id, tsdb_strerror(rc));
+    int has1 = 0, has2 = 0;
+    for (size_t i = 0; i < mf.nvols; i++) {
+        if (mf.vols[i].volume == (int64_t)v1)
+            has1 = 1;
+        if (mf.vols[i].volume == (int64_t)v2)
+            has2 = 1;
+    }
+    size_t nvols = mf.nvols;
+    bks_manifest_free(&mf);
+    if (nvols != 2 || !has1 || !has2)
+        die("backup (%s): MANIFEST for %" PRIu64 " has nvols=%zu (has v%" PRIu32 "=%d, has v%" PRIu32 "=%d), want 2",
+            tag, id, nvols, v1, has1, v2, has2);
+}
+
+static uint64_t bk_newest_complete(const char *bkdir, size_t *complete_count_out)
+{
+    struct bks_backup_info *list = NULL;
+    size_t n = 0;
+    int rc = bks_list(bkdir, NULL, &list, &n);
+    if (rc != 0)
+        die("backup: bks_list(%s) failed: %s", bkdir, tsdb_strerror(rc));
+    uint64_t newest = 0;
+    size_t comp = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (list[i].complete) {
+            comp++;
+            if (list[i].backup_id > newest)
+                newest = list[i].backup_id;
+        }
+    }
+    free(list);
+    if (complete_count_out)
+        *complete_count_out = comp;
+    return newest;
+}
+
+static void bk_touch_file(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        die("backup: touch %s: %s", path, strerror(errno));
+    close(fd);
+}
+
+static void bk_await_all_up(int query_srv, const char *what)
+{
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 20000; usleep(100000)) {
+        struct view vv;
+        view(query_srv, &vv);
+        int ok = vv.st.leader != 0 && vv.m.nmembers >= 3;
+        for (int i = 0; ok && i < 3; i++) {
+            const struct meta_member *mm = meta_member(&vv.m, ids[i]);
+            if (!mm || mm->state != META_UP)
+                ok = 0;
+        }
+        view_free(&vv);
+        if (ok)
+            return;
+    }
+    die("backup: %s: not all 3 members UP within 20 s", what);
+}
+
+struct bk_del_ctx {
+    const char *dir;
+    uint64_t id;
+    _Atomic int done;
+    int rc;
+};
+
+static void *bk_del_thread(void *arg)
+{
+    struct bk_del_ctx *dc = arg;
+    struct bks_delete_report rep;
+    memset(&rep, 0, sizeof rep);
+    dc->rc = bks_delete(dc->dir, NULL, dc->id, &rep);
+    atomic_store(&dc->done, 1);
+    return NULL;
+}
+
+static void scen_backup(void)
+{
+    scenario("backup");
+    const char *cli = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+    int mports[3] = {0};
+
+    init_node_timeout_ms = 1200;
+    init_heartbeat_ms = 250;
+    init_isr_lag_ms = 600;
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_CVOL_TEST=backup_hold_file=1";
+        xargs[i] = "--metrics-port auto --flush-interval-ms 200";
+        start(i);
+        mports[i] = th_mport;
+        if (mports[i] <= 0)
+            die("backup: server %d reported no metrics port", i);
+    }
+    init_cluster(0, 600);
+    init_node_timeout_ms = 0;
+    init_heartbeat_ms = 0;
+    init_isr_lag_ms = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+
+    uint32_t v1 = 0, v2 = 0;
+    int rc = vol_add(0, "bkvol1", 3, &v1);
+    if (rc != 0)
+        die("backup: vol_add bkvol1: %s", cluster_strerror(rc));
+    rc = vol_add(0, "bkvol2", 3, &v2);
+    if (rc != 0)
+        die("backup: vol_add bkvol2: %s", cluster_strerror(rc));
+
+    for (int i = 0; i < 3; i++) {
+        await_open_gen(0, "bkvol1", i, 1, 0);
+        await_open_gen(0, "bkvol2", i, 1, 0);
+    }
+    await_isr(0, "bkvol1", 3, 20000, "bkvol1 3/3 ISR");
+    await_isr(0, "bkvol2", 3, 20000, "bkvol2 3/3 ISR");
+
+    /* Ensure bkvol1 and bkvol2 have distinct leaders so parallel/failover cases exercise both servers. */
+    struct meta_volume mv1, mv2;
+    if (!vol_rec(0, "bkvol1", &mv1) || !vol_rec(0, "bkvol2", &mv2))
+        die("backup: missing volume records");
+    if (mv1.leader == mv2.leader) {
+        uint32_t target = 0;
+        for (int i = 0; i < 3; i++)
+            if (ids[i] != mv1.leader) {
+                target = ids[i];
+                break;
+            }
+        uint8_t treq[8];
+        size_t tlen = cluster_volume_force_encode(v2, target, treq);
+        uint8_t *trep = NULL;
+        size_t treplen = 0;
+        int trc = admin(0, CLUSTER_OP_VOLUME_TRANSFER, treq, tlen, 1, &trep, &treplen);
+        free(trep);
+        if (trc != 0)
+            die("backup: transfer bkvol2 to %" PRIu32 " failed: %s", target, cluster_strerror(trc));
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(100000)) {
+            if (vol_rec(0, "bkvol2", &mv2) && mv2.leader == target)
+                break;
+        }
+        if (mv2.leader != target)
+            die("backup: bkvol2 did not transfer to %" PRIu32, target);
+    }
+
+    /* Seed initial data in both volumes and flush to create real young parts. */
+    for (int vi = 0; vi < 2; vi++) {
+        const char *vn = vi == 0 ? "bkvol1" : "bkvol2";
+        struct meta_volume mv;
+        if (!vol_rec(0, vn, &mv))
+            die("backup: missing %s", vn);
+        int ldr = server_of(mv.leader);
+        tsdbc *c = client(ldr);
+        for (int si = 0; si < 4; si++) {
+            char sn[64];
+            snprintf(sn, sizeof sn, "bk.seed.%d.%d", vi, si);
+            tsdb_sid sid = rep_series(c, sn, vn, 30000);
+            int64_t ts[64];
+            float vals[64];
+            for (int k = 0; k < 64; k++) {
+                ts[k] = 100000 + (int64_t)si * 10000 + (int64_t)k * 10;
+                vals[k] = (float)(vi * 1000 + si * 100 + k);
+            }
+            if ((rc = tsdbc_insert_series(c, sid, ts, vals, 64)) != 0)
+                die("backup: seed insert %s: %s", sn, ers(rc));
+        }
+        tsdbc_close(c);
+    }
+    usleep(500000); /* let periodic flush write young .part files */
+
+    /* Start background live writer across both volumes. */
+    struct bk_writer_ctx wctx = {.vname = {"bkvol1", "bkvol2"}, .npeers = 3, .stop = 0, .written = 0};
+    pthread_t wth;
+    if (pthread_create(&wth, NULL, bk_writer_thread, &wctx) != 0)
+        die("backup: cannot start live writer thread");
+
+    char bkdir[PATH_MAX + 64];
+    snprintf(bkdir, sizeof bkdir, "%s/backup_target", base);
+    char cli_out[8192];
+
+    /* 1. Full backup -> BACKUP_DONE, offline verify & list, manifest lists both volumes, /metrics > 0. */
+    {
+        char p0[64];
+        peer_of(0, p0, sizeof p0);
+        char *argv[] = {(char *)cli, "cluster", "backup", p0, "--to", bkdir, "--secret-file", secret_path, NULL};
+        int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+        if (crc != 0)
+            die("backup (1 full): cli exited %d:\n%s", crc, cli_out);
+    }
+    size_t ncomp = 0;
+    uint64_t id1 = bk_newest_complete(bkdir, &ncomp);
+    if (ncomp != 1 || id1 == 0)
+        die("backup (1 full): expected 1 complete backup, got %zu (id=%" PRIu64 ")", ncomp, id1);
+    bk_check_manifest_vols(bkdir, id1, v1, v2, "1 full");
+    {
+        char *vargv[] = {(char *)cli, "cluster", "backup", "verify", bkdir, NULL};
+        int vrc = bk_run_cli_capture(vargv, cli_out, sizeof cli_out);
+        if (vrc != 0)
+            die("backup (1 full): backup verify exited %d:\n%s", vrc, cli_out);
+    }
+    {
+        char *largv[] = {(char *)cli, "cluster", "backup", "list", bkdir, NULL};
+        int lrc = bk_run_cli_capture(largv, cli_out, sizeof cli_out);
+        if (lrc != 0 || !strstr(cli_out, "complete=yes") || !strstr(cli_out, "volumes=2"))
+            die("backup (1 full): backup list exited %d:\n%s", lrc, cli_out);
+    }
+    {
+        struct view lv;
+        view(0, &lv);
+        int rl = leader_index(&lv);
+        view_free(&lv);
+        if (rl < 0)
+            die("backup (1 full): no Raft leader");
+        char mbuf[65536];
+        metrics_get(mports[rl], mbuf, sizeof mbuf);
+        uint64_t last_s = bk_parse_metric_u64(mbuf, "tsdb_cluster_backup_last_complete_seconds");
+        uint64_t btot = bk_parse_metric_u64(mbuf, "tsdb_cluster_backup_bytes_total");
+        if (last_s == 0 || btot == 0)
+            die("backup (1 full): expected metrics > 0 (last_complete_seconds=%" PRIu64 ", bytes_total=%" PRIu64 ")",
+                last_s, btot);
+    }
+    printf("  1. full backup %" PRIu64 " complete, verified, listed, metrics ok\n", id1);
+
+    /* 2. Volume leader killed (kill -9) mid-copy -> retries on new leader and completes cleanly. */
+    {
+        if (!vol_rec(0, "bkvol1", &mv1))
+            die("backup (2 volkill): missing bkvol1");
+        int L1 = server_of(mv1.leader);
+        int other = (L1 + 1) % 3;
+        char hold_f[PATH_MAX + 128], in_f[PATH_MAX + 128];
+        snprintf(hold_f, sizeof hold_f, "%s/n%d/backup_hold", base, L1);
+        snprintf(in_f, sizeof in_f, "%s/n%d/backup_in_copy", base, L1);
+        unlink(in_f);
+        bk_touch_file(hold_f);
+
+        char po[64];
+        peer_of(other, po, sizeof po);
+        char *argv[] = {(char *)cli, "cluster", "backup", po, "--to", bkdir, "--secret-file", secret_path, NULL};
+        int prd = -1;
+        pid_t cpid = bk_spawn_cli(argv, &prd);
+
+        int saw = 0;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(50000)) {
+            if (access(in_f, F_OK) == 0) {
+                saw = 1;
+                break;
+            }
+        }
+        if (!saw) {
+            unlink(hold_f);
+            (void)bk_reap_cli(cpid, prd, cli_out, sizeof cli_out);
+            die("backup (2 volkill): node %d never reached mid-copy hold:\n%s", L1, cli_out);
+        }
+
+        stop(L1, SIGKILL);
+        unlink(hold_f);
+        unlink(in_f);
+
+        int crc = bk_reap_cli(cpid, prd, cli_out, sizeof cli_out);
+        if (crc != 0)
+            die("backup (2 volkill): cli exited %d after killing volume leader %d:\n%s", crc, L1, cli_out);
+
+        uint64_t id2 = bk_newest_complete(bkdir, &ncomp);
+        if (ncomp != 2 || id2 <= id1)
+            die("backup (2 volkill): expected 2 complete backups, got %zu (id2=%" PRIu64 ")", ncomp, id2);
+        bk_check_manifest_vols(bkdir, id2, v1, v2, "2 volkill");
+        char id2_s[32];
+        snprintf(id2_s, sizeof id2_s, "%" PRIu64, id2);
+        char *vargv[] = {(char *)cli, "cluster", "backup", "verify", bkdir, id2_s, NULL};
+        int vrc = bk_run_cli_capture(vargv, cli_out, sizeof cli_out);
+        if (vrc != 0)
+            die("backup (2 volkill): verify %" PRIu64 " failed:\n%s", id2, cli_out);
+
+        /* Restart killed node and wait for full cluster health. */
+        start(L1);
+        mports[L1] = th_mport;
+        bk_await_all_up(other, "after volkill restart");
+        await_isr(other, "bkvol1", 3, 20000, "bkvol1 3/3 ISR after volkill");
+        await_isr(other, "bkvol2", 3, 20000, "bkvol2 3/3 ISR after volkill");
+        printf("  2. volume leader %d killed mid-copy -> backup %" PRIu64 " retried & verified\n", L1, id2);
+    }
+
+    /* 3. Raft leader killed (kill -9) mid-backup -> new Raft leader resumes duty and completes cleanly. */
+    uint64_t id3 = 0;
+    {
+        struct view lv;
+        view(0, &lv);
+        int rl = leader_index(&lv);
+        view_free(&lv);
+        if (rl < 0)
+            die("backup (3 raftkill): no Raft leader");
+        if (!vol_rec(rl, "bkvol1", &mv1) || !vol_rec(rl, "bkvol2", &mv2))
+            die("backup (3 raftkill): missing volume records");
+        /* Hold a volume whose leader is NOT the Raft leader so that volume keeps copying across Raft kill. */
+        int L1 = server_of(mv1.leader), L2 = server_of(mv2.leader);
+        int hold_node = (L2 != rl) ? L2 : (L1 != rl ? L1 : (rl + 1) % 3);
+        if (L1 == rl && L2 == rl) {
+            uint8_t treq[8];
+            size_t tlen = cluster_volume_force_encode(v2, ids[hold_node], treq);
+            uint8_t *trep = NULL;
+            size_t treplen = 0;
+            int trc = admin(rl, CLUSTER_OP_VOLUME_TRANSFER, treq, tlen, 1, &trep, &treplen);
+            free(trep);
+            if (trc != 0)
+                die("backup (3 raftkill): transfer bkvol2 failed: %s", cluster_strerror(trc));
+            for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(100000)) {
+                if (vol_rec(rl, "bkvol2", &mv2) && mv2.leader == ids[hold_node])
+                    break;
+            }
+        }
+        char hold_f[PATH_MAX + 128], in_f[PATH_MAX + 128];
+        snprintf(hold_f, sizeof hold_f, "%s/n%d/backup_hold", base, hold_node);
+        snprintf(in_f, sizeof in_f, "%s/n%d/backup_in_copy", base, hold_node);
+        unlink(in_f);
+        bk_touch_file(hold_f);
+
+        char prl[64];
+        peer_of(rl, prl, sizeof prl);
+        char *argv[] = {(char *)cli, "cluster", "backup", prl, "--to", bkdir, "--secret-file", secret_path, NULL};
+        int prd = -1;
+        pid_t cpid = bk_spawn_cli(argv, &prd);
+
+        int saw = 0;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(50000)) {
+            if (access(in_f, F_OK) == 0) {
+                saw = 1;
+                break;
+            }
+        }
+        if (!saw) {
+            unlink(hold_f);
+            (void)bk_reap_cli(cpid, prd, cli_out, sizeof cli_out);
+            die("backup (3 raftkill): hold_node %d never reached mid-copy:\n%s", hold_node, cli_out);
+        }
+
+        stop(rl, SIGKILL);
+        usleep(400000);
+        unlink(hold_f);
+        unlink(in_f);
+
+        int crc = bk_reap_cli(cpid, prd, cli_out, sizeof cli_out);
+        if (crc != 0)
+            die("backup (3 raftkill): cli exited %d after killing Raft leader %d:\n%s", crc, rl, cli_out);
+
+        id3 = bk_newest_complete(bkdir, &ncomp);
+        if (ncomp != 3 || id3 == 0)
+            die("backup (3 raftkill): expected 3 complete backups, got %zu (id3=%" PRIu64 ")", ncomp, id3);
+        bk_check_manifest_vols(bkdir, id3, v1, v2, "3 raftkill");
+        char id3_s[32];
+        snprintf(id3_s, sizeof id3_s, "%" PRIu64, id3);
+        char *vargv[] = {(char *)cli, "cluster", "backup", "verify", bkdir, id3_s, NULL};
+        int vrc = bk_run_cli_capture(vargv, cli_out, sizeof cli_out);
+        if (vrc != 0)
+            die("backup (3 raftkill): verify %" PRIu64 " failed:\n%s", id3, cli_out);
+
+        int surv = (rl + 1) % 3;
+        start(rl);
+        mports[rl] = th_mport;
+        bk_await_all_up(surv, "after raftkill restart");
+        await_isr(surv, "bkvol1", 3, 20000, "bkvol1 3/3 ISR after raftkill");
+        await_isr(surv, "bkvol2", 3, 20000, "bkvol2 3/3 ISR after raftkill");
+        printf("  3. Raft leader %d killed mid-backup -> new leader resumed & backup %" PRIu64 " verified\n", rl, id3);
+    }
+
+    /* Stop live writer cleanly before incremental backup check. */
+    atomic_store(&wctx.stop, 1);
+    pthread_join(wth, NULL);
+
+    /* 4. Second backup after small incremental write -> verifies and deduplicates unchanged content keys. */
+    uint64_t id4 = 0;
+    {
+        if (!vol_rec(0, "bkvol1", &mv1))
+            die("backup (4 inc): missing bkvol1");
+        int L1 = server_of(mv1.leader);
+        tsdbc *c = client(L1);
+        tsdb_sid sid = rep_series(c, "bk.inc.s0", "bkvol1", 30000);
+        int64_t ts[4] = {9000000, 9000010, 9000020, 9000030};
+        float vals[4] = {9.1f, 9.2f, 9.3f, 9.4f};
+        if ((rc = tsdbc_insert_series(c, sid, ts, vals, 4)) != 0)
+            die("backup (4 inc): insert: %s", ers(rc));
+        tsdbc_close(c);
+
+        char p0[64];
+        peer_of(0, p0, sizeof p0);
+        char *argv[] = {(char *)cli, "cluster", "backup", p0, "--to", bkdir, "--secret-file", secret_path, NULL};
+        int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+        if (crc != 0)
+            die("backup (4 inc): cli exited %d:\n%s", crc, cli_out);
+
+        id4 = bk_newest_complete(bkdir, &ncomp);
+        if (ncomp != 4 || id4 <= id3)
+            die("backup (4 inc): expected 4 complete backups, got %zu (id4=%" PRIu64 ")", ncomp, id4);
+        bk_check_manifest_vols(bkdir, id4, v1, v2, "4 inc");
+
+        struct bks_verify_report vrep;
+        memset(&vrep, 0, sizeof vrep);
+        if ((rc = bks_verify(bkdir, NULL, id4, &vrep)) != 0)
+            die("backup (4 inc): bks_verify(%" PRIu64 ") failed: %s", id4, tsdb_strerror(rc));
+        const char *bc_str = strstr(cli_out, "complete (bytes_copied=");
+        uint64_t inc_copied =
+            bc_str ? strtoull(bc_str + strlen("complete (bytes_copied="), NULL, 10) : vrep.bytes_checked;
+        if (inc_copied == 0 || inc_copied >= vrep.bytes_checked)
+            die("backup (4 inc): expected 0 < incremental copy < total verified bytes (copied=%" PRIu64 ", total=%" PRIu64
+                ")",
+                inc_copied, vrep.bytes_checked);
+        printf("  4. incremental backup %" PRIu64 " complete & verified (copied=%" PRIu64 " < total=%" PRIu64 " bytes)\n",
+               id4, inc_copied, vrep.bytes_checked);
+    }
+
+    /* 5. Leaderless volume past short --wait -> BACKUP_ABORT with NO MANIFEST. */
+    {
+        struct view lv;
+        view(0, &lv);
+        int rl = leader_index(&lv);
+        view_free(&lv);
+        if (rl < 0)
+            die("backup (5 abort): no Raft leader");
+        uint32_t vsolo = 0;
+        if ((rc = vol_add(rl, "bksolo", 1, &vsolo)) != 0)
+            die("backup (5 abort): vol_add bksolo: %s", cluster_strerror(rc));
+        struct meta_volume mvsolo;
+        int found_solo = 0;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(50000)) {
+            if (vol_rec(rl, "bksolo", &mvsolo)) {
+                found_solo = 1;
+                break;
+            }
+        }
+        if (!found_solo)
+            die("backup (5 abort): missing bksolo");
+        int ssolo = server_of(mvsolo.leader);
+        int surv = (ssolo + 1) % 3;
+        await_open_gen(rl, "bksolo", ssolo, 1, 0);
+        await_isr(rl, "bksolo", 1, 15000, "bksolo 1/1 ISR");
+
+        stop(ssolo, SIGKILL);
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(100000)) {
+            struct view vv;
+            view(surv, &vv);
+            const struct meta_member *mm = meta_member(&vv.m, ids[ssolo]);
+            int is_down = mm && mm->state == META_DOWN;
+            view_free(&vv);
+            if (is_down)
+                break;
+        }
+
+        char psurv[64];
+        peer_of(surv, psurv, sizeof psurv);
+        char *argv[] = {(char *)cli, "cluster", "backup", psurv, "--to", bkdir, "--volumes", "bksolo",
+                        "--wait", "2", "--secret-file", secret_path, NULL};
+        int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+        if (crc == 0)
+            die("backup (5 abort): expected non-zero exit for leaderless volume, got 0:\n%s", cli_out);
+
+        size_t ncomp_after = 0;
+        (void)bk_newest_complete(bkdir, &ncomp_after);
+        if (ncomp_after != 4)
+            die("backup (5 abort): aborted backup must not write MANIFEST (complete=%zu, want 4)", ncomp_after);
+
+        start(ssolo);
+        mports[ssolo] = th_mport;
+        bk_await_all_up(surv, "after abort test");
+        printf("  5. leaderless volume timed out -> BACKUP_ABORT with no MANIFEST\n");
+    }
+
+    /* 6. Offline delete of backup 1 -> backup 1 gone, backup 4 still verifies! */
+    {
+        char id1_s[32], id4_s[32];
+        snprintf(id1_s, sizeof id1_s, "%" PRIu64, id1);
+        snprintf(id4_s, sizeof id4_s, "%" PRIu64, id4);
+
+        char *dargv[] = {(char *)cli, "cluster", "backup", "delete", bkdir, id1_s, NULL};
+        int drc = bk_run_cli_capture(dargv, cli_out, sizeof cli_out);
+        if (drc != 0)
+            die("backup (6 delete): delete %" PRIu64 " failed (%d):\n%s", id1, drc, cli_out);
+
+        char *v1argv[] = {(char *)cli, "cluster", "backup", "verify", bkdir, id1_s, NULL};
+        int v1rc = bk_run_cli_capture(v1argv, cli_out, sizeof cli_out);
+        if (v1rc == 0)
+            die("backup (6 delete): deleted backup %" PRIu64 " still verified!", id1);
+
+        char *v4argv[] = {(char *)cli, "cluster", "backup", "verify", bkdir, id4_s, NULL};
+        int v4rc = bk_run_cli_capture(v4argv, cli_out, sizeof cli_out);
+        if (v4rc != 0)
+            die("backup (6 delete): remaining backup %" PRIu64 " failed verify (%d):\n%s", id4, v4rc, cli_out);
+
+        char *largv[] = {(char *)cli, "cluster", "backup", "list", bkdir, NULL};
+        int lrc = bk_run_cli_capture(largv, cli_out, sizeof cli_out);
+        char needle1[48], needle4[48];
+        snprintf(needle1, sizeof needle1, "id=%" PRIu64 " ", id1);
+        snprintf(needle4, sizeof needle4, "id=%" PRIu64 " ", id4);
+        if (lrc != 0 || strstr(cli_out, needle1) != NULL || strstr(cli_out, needle4) == NULL)
+            die("backup (6 delete): unexpected list output:\n%s", cli_out);
+        printf("  6. backup %" PRIu64 " deleted, backup %" PRIu64 " still verifies\n", id1, id4);
+    }
+
+    /* 7. Precondition rejections (unknown/duplicate/empty --volumes, foreign UUID) & concurrent bks_delete vs LOCK_SH. */
+    {
+        char p0[64];
+        peer_of(0, p0, sizeof p0);
+
+        /* 7a. Unknown volume */
+        {
+            char *argv[] = {(char *)cli, "cluster", "backup", p0, "--to", bkdir, "--volumes", "no_such_vol",
+                            "--secret-file", secret_path, NULL};
+            int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+            if (crc == 0)
+                die("backup (7 preconditions): unknown volume unexpectedly succeeded:\n%s", cli_out);
+        }
+        /* 7b. Duplicate volume */
+        {
+            char *argv[] = {(char *)cli, "cluster", "backup", p0, "--to", bkdir, "--volumes", "bkvol1,bkvol1",
+                            "--secret-file", secret_path, NULL};
+            int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+            if (crc == 0)
+                die("backup (7 preconditions): duplicate volume unexpectedly succeeded:\n%s", cli_out);
+        }
+        /* 7c. Explicit empty --volumes "" -> usage error (exit 2) */
+        {
+            char *argv[] = {(char *)cli, "cluster", "backup", p0, "--to", bkdir, "--volumes", "",
+                            "--secret-file", secret_path, NULL};
+            int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+            if (crc != 2)
+                die("backup (7 preconditions): empty --volumes exited %d, want 2:\n%s", crc, cli_out);
+        }
+        /* 7d. Foreign cluster UUID in TARGET */
+        {
+            char fdir[PATH_MAX + 64];
+            snprintf(fdir, sizeof fdir, "%s/foreign_target", base);
+            uint8_t fuuid[16];
+            for (int k = 0; k < 16; k++)
+                fuuid[k] = (uint8_t)(0xa0 + k);
+            bks_store *fst = NULL;
+            if (bks_open(fdir, fuuid, &fst) != 0)
+                die("backup (7 preconditions): bks_open(%s) failed", fdir);
+            bks_close(fst);
+            char *argv[] = {(char *)cli, "cluster", "backup", p0, "--to", fdir, "--secret-file", secret_path, NULL};
+            int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+            if (crc == 0)
+                die("backup (7 preconditions): foreign cluster UUID unexpectedly succeeded:\n%s", cli_out);
+        }
+        /* 7e. Concurrent bks_delete blocks on Raft leader's session LOCK_SH until backup completes */
+        {
+            if (!vol_rec(0, "bkvol1", &mv1))
+                die("backup (7 concurrent delete): missing bkvol1");
+            int L1 = server_of(mv1.leader);
+            char hold_f[PATH_MAX + 128], in_f[PATH_MAX + 128];
+            snprintf(hold_f, sizeof hold_f, "%s/n%d/backup_hold", base, L1);
+            snprintf(in_f, sizeof in_f, "%s/n%d/backup_in_copy", base, L1);
+            unlink(in_f);
+            bk_touch_file(hold_f);
+
+            char *argv[] = {(char *)cli, "cluster", "backup", p0, "--to", bkdir, "--volumes", "bkvol1,bkvol2",
+                            "--secret-file", secret_path, NULL};
+            int prd = -1;
+            pid_t cpid = bk_spawn_cli(argv, &prd);
+
+            int saw = 0;
+            for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(50000)) {
+                if (access(in_f, F_OK) == 0) {
+                    saw = 1;
+                    break;
+                }
+            }
+            if (!saw) {
+                unlink(hold_f);
+                (void)bk_reap_cli(cpid, prd, cli_out, sizeof cli_out);
+                die("backup (7 concurrent delete): node %d never reached mid-copy:\n%s", L1, cli_out);
+            }
+
+            /* Start bks_delete(id3) while the backup is active and Raft leader holds session LOCK_SH. */
+            struct bk_del_ctx dctx = {.dir = bkdir, .id = id3, .done = 0, .rc = -1};
+            pthread_t dth;
+            if (pthread_create(&dth, NULL, bk_del_thread, &dctx) != 0)
+                die("backup (7 concurrent delete): pthread_create failed");
+            usleep(300000);
+            if (atomic_load(&dctx.done) != 0) {
+                unlink(hold_f);
+                pthread_join(dth, NULL);
+                (void)bk_reap_cli(cpid, prd, cli_out, sizeof cli_out);
+                die("backup (7 concurrent delete): bks_delete finished while active backup held session LOCK_SH!");
+            }
+
+            unlink(hold_f);
+            unlink(in_f);
+            int crc = bk_reap_cli(cpid, prd, cli_out, sizeof cli_out);
+            pthread_join(dth, NULL);
+            if (crc != 0)
+                die("backup (7 concurrent delete): backup cli exited %d:\n%s", crc, cli_out);
+            if (dctx.rc != 0)
+                die("backup (7 concurrent delete): bks_delete(%" PRIu64 ") failed: %s", id3, tsdb_strerror(dctx.rc));
+
+            uint64_t id5 = bk_newest_complete(bkdir, &ncomp);
+            if (id5 <= id4)
+                die("backup (7 concurrent delete): expected new backup > %" PRIu64 ", got %" PRIu64, id4, id5);
+            struct bks_verify_report vrep;
+            memset(&vrep, 0, sizeof vrep);
+            if ((rc = bks_verify(bkdir, NULL, id5, &vrep)) != 0)
+                die("backup (7 concurrent delete): verify %" PRIu64 " failed: %s", id5, tsdb_strerror(rc));
+            memset(&vrep, 0, sizeof vrep);
+            if ((rc = bks_verify(bkdir, NULL, id4, &vrep)) != 0)
+                die("backup (7 concurrent delete): verify %" PRIu64 " failed: %s", id4, tsdb_strerror(rc));
+            printf("  7. preconditions rejected & concurrent bks_delete serialized cleanly (id5=%" PRIu64 ")\n", id5);
+        }
+    }
+
+#ifdef TSDB_EC
+    /* 8. EC volume (ec=2+1) with settled .ec objects -> backup decodes & copies objects and verifies offline. */
+    {
+        static char ec_xa[3][PATH_MAX + 256];
+        for (int i = 0; i < 3; i++) {
+            char sd[PATH_MAX + 96];
+            snprintf(sd, sizeof sd, "%s/bk_ecs%d", base, i);
+            disk_make(sd, "hdd");
+            snprintf(ec_xa[i], sizeof ec_xa[i],
+                     "--disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 "
+                     "--metrics-port auto --flush-interval-ms 200",
+                     sd);
+            restart_xargs(i, ec_xa[i]);
+            mports[i] = th_mport;
+        }
+        bk_await_all_up(0, "after adding hdd chunk stores");
+
+        struct view lv;
+        view(0, &lv);
+        int rl = leader_index(&lv);
+        view_free(&lv);
+        if (rl < 0)
+            die("backup (8 ec): no Raft leader");
+
+        uint32_t vec = 0;
+        char text[256];
+        for (uint64_t t0 = now_ms(); (rc = vol_add_ec(rl, "bkec", 0, 2, 1, &vec, text, sizeof text)) != 0;
+             usleep(100000)) {
+            if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+                die("backup (8 ec): vol_add_ec bkec 2+1 failed: %s (%s)", cluster_strerror(rc), text);
+        }
+        struct meta_volume mvec;
+        for (uint64_t t0 = now_ms(); !vol_rec(rl, "bkec", &mvec) || !mvec.leader; usleep(50000))
+            if (now_ms() - t0 > 30000)
+                die("backup (8 ec): bkec never got a leader");
+        int Lec = server_of(mvec.leader);
+        if (Lec < 0)
+            die("backup (8 ec): bad leader %" PRIu32, mvec.leader);
+        for (uint32_t ri = 0; ri < mvec.nrep; ri++) {
+            int rs = server_of(mvec.rep[ri].node);
+            if (rs >= 0)
+                await_open_gen(rl, "bkec", rs, 1, 0);
+        }
+        await_isr(rl, "bkec", 2, 20000, "bkec 2/2 ISR");
+
+        tsdbc *c = client(Lec);
+        const int64_t day0 = 1704067200000LL; /* 2024-01-01: past settle grace */
+        tsdb_sid sids[4];
+        for (int s = 0; s < 4; s++) {
+            char sn[32];
+            snprintf(sn, sizeof sn, "bkec.s%d", s);
+            sids[s] = ecb_series(c, sn, "bkec");
+        }
+        for (int b = 0; b < 2; b++) {
+            for (int s = 0; s < 4; s++) {
+                int64_t ts[64];
+                float vals[64];
+                for (int k = 0; k < 64; k++) {
+                    ts[k] = day0 + (int64_t)b * 600000 + (int64_t)k * 1000;
+                    vals[k] = (float)(b * 1000 + s * 100 + k);
+                }
+                for (uint64_t t0 = now_ms(); (rc = tsdbc_insert_series(c, sids[s], ts, vals, 64)) != 0; usleep(50000))
+                    if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+                        die("backup (8 ec): insert: %s", ers(rc));
+            }
+            usleep(1000000);
+        }
+        tsdbc_close(c);
+
+        int nec = 0;
+        for (uint64_t t0 = now_ms(); (nec = ecb_ec_parts(Lec, vec)) == 0; usleep(200000))
+            if (now_ms() - t0 > 60000)
+                die("backup (8 ec): bkec never settled an .ec part within 60 s");
+
+        char p0[64];
+        peer_of(rl, p0, sizeof p0);
+        char *argv[] = {(char *)cli, "cluster", "backup", p0, "--to", bkdir, "--volumes", "bkec",
+                        "--secret-file", secret_path, NULL};
+        int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+        if (crc != 0)
+            die("backup (8 ec): cli exited %d:\n%s", crc, cli_out);
+
+        uint64_t id_ec = bk_newest_complete(bkdir, &ncomp);
+        struct bks_verify_report vrep;
+        memset(&vrep, 0, sizeof vrep);
+        if ((rc = bks_verify(bkdir, NULL, id_ec, &vrep)) != 0)
+            die("backup (8 ec): bks_verify(%" PRIu64 ") failed: %s", id_ec, tsdb_strerror(rc));
+        if (vrep.objects_checked < 1)
+            die("backup (8 ec): expected >= 1 verified EC object, got %" PRIu64 " (nec=%d)", vrep.objects_checked, nec);
+        printf("  8. EC volume bkec (2+1, %d .ec parts) backed up as %" PRIu64 " & verified (objects=%" PRIu64 ")\n", nec,
+               id_ec, vrep.objects_checked);
+    }
+#endif
+
+    for (int i = 0; i < 3; i++)
+        stop(i, SIGTERM);
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -38892,7 +39747,7 @@ int main(int argc, char **argv)
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
-               {"adopt", scen_adopt}, {"salvage", scen_salvage}};
+               {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"backup", scen_backup}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

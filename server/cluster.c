@@ -100,6 +100,7 @@
 #include "cluster.h"
 #include "cluster_int.h"
 
+#include "cbackup.h"
 #include "crashpt.h"
 #include "credund.h"
 #include "creport.h"
@@ -2164,7 +2165,8 @@ enum cl_mutant {
     CLM_NOGASP = 38,         /* cluster_failstop_beat skips sending the fail-stop last-gasp heartbeat (test_cluster failgasp) */
     CLM_FAILSTOPPROMO = 39,  /* promo_step skips promote_safe_ns for a META_DOWN_FAILSTOP old leader (test_cluster failgasp) */
     CLM_SETTINGSANY = 40,    /* admin_settings_set skips D25 init-only whitelist (test_cluster settings) */
-    CLM_SETTINGSNOCAS = 41   /* admin_settings_set skips settings_version CAS (test_cluster settings) */
+    CLM_SETTINGSNOCAS = 41,  /* admin_settings_set skips settings_version CAS (test_cluster settings) */
+    CLM_DONEBEFOREALL = 42   /* cbackup writes MANIFEST + commits BACKUP_DONE after first volume (test_cluster backup) */
 };
 static int cl_mutant(void)
 {
@@ -2215,6 +2217,7 @@ static int cl_mutant(void)
             : !strcmp(e, "failstoppromo") ? CLM_FAILSTOPPROMO
             : !strcmp(e, "settingsany")   ? CLM_SETTINGSANY
             : !strcmp(e, "settingsnocas") ? CLM_SETTINGSNOCAS
+            : !strcmp(e, "donebeforeall") ? CLM_DONEBEFOREALL
                                           : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -2223,6 +2226,10 @@ static int cl_mutant(void)
     return CLM_NONE;
 #endif
 }
+
+#ifdef TSDB_TEST_HOOKS
+int cl_mutant_donebeforeall(void) { return cl_mutant() == CLM_DONEBEFOREALL; }
+#endif
 
 /* the cluster thread's clock (CLOCK_BOOTTIME: a suspend counts), for the stamp and the lease on any thread */
 static uint64_t mono_ns(void) { return iso_now_ns(); }
@@ -2675,6 +2682,9 @@ static void copy_publish(void)
         o->mixed_m = v->mixed_m;
         o->mixed_sv_lo = v->mixed_sv_lo;
         o->mixed_sv_hi = v->mixed_sv_hi;
+        o->backup_pin_id = v->backup_pin_id;
+        o->backup_pin_pos = v->backup_pin_pos;
+        o->backup_pin_expires_ms = v->backup_pin_expires_ms;
     }
     for (uint32_t i = 0; i < nm; i++) {
         const struct meta_member *m = &C.sm.members[i];
@@ -2703,6 +2713,9 @@ static void copy_publish(void)
                                    .young_high_pct = C.sm.set.young_high_pct,
                                    .disk_stall_s = C.sm.set.disk_stall_s,
                                    .log_on_hdd = C.sm.set.log_on_hdd,
+                                   .backup_id = C.sm.backup_id,
+                                   .last_backup_id = C.sm.last_backup_id,
+                                   .last_backup_ms = C.sm.last_backup_ms,
                                    .members = mem, .volumes = vols};
     s->bytes = bytes;
     atomic_init(&s->refs, 1);
@@ -2714,6 +2727,22 @@ static void copy_publish(void)
     pace_configure(&(struct pace_cfg){(uint64_t)C.sm.set.rebuild_mb_s << 20, (uint64_t)C.sm.set.balance_mb_s << 20});
     settings_watch_duty();
     cluster_metrics_publish(iso_now_ns());
+}
+
+bool cluster_volume_backup_pinned(void *ctx, uint32_t volume)
+{
+    (void)ctx;
+    const struct cluster_copy *c = cluster_copy_get();
+    if (!c)
+        return false;
+    bool pinned = false;
+    if (c->backup_id != 0) {
+        const struct cluster_copy_vol *v = cluster_copy_vol(c, volume);
+        if (v && v->backup_pin_id != 0 && v->backup_pin_id == c->backup_id)
+            pinned = true;
+    }
+    cluster_copy_put(c);
+    return pinned;
 }
 
 const struct cluster_copy_member *cluster_copy_member(const struct cluster_copy *c, uint32_t id)
@@ -7234,6 +7263,8 @@ static void on_admin(struct conn *c, struct rd *r)
     case CLUSTER_OP_DISK_CLASS: r4_admin(c, reqid, r, cnode_disk_class_admin); break;
     case CLUSTER_OP_VOLUME_REDUNDANCY: r4_admin(c, reqid, r, credund_admin); break;
     case CLUSTER_OP_VOLUME_SALVAGE: admin_volume_salvage(c, reqid, r); break;
+    case CLUSTER_OP_BACKUP: r4_admin(c, reqid, r, cbackup_admin_start); break;
+    case CLUSTER_OP_BACKUP_STATUS: r4_admin(c, reqid, r, cbackup_admin_status); break;
     case CLUSTER_OP_STATUS: {
         struct buf b = {0};
         put_status(&b);
@@ -9171,6 +9202,10 @@ static void volmsg_in(uint32_t from, const struct cluster_vmsg *m)
             ctr_ready(from, m);
         return;
     }
+    if (m->kind == CL_VMSG_BACKUP_PIN || m->kind == CL_VMSG_BACKUP_RESULT) {
+        cbackup_on_vmsg(from, m);
+        return;
+    }
     if (m->kind == CL_VMSG_RESIGN) {
         const struct meta_volume *v = meta_volume(&C.sm, m->volume);
         struct vstate *vs = v && v->leader == from && v->epoch == m->epoch ? vs_find(m->volume) : NULL;
@@ -9261,6 +9296,8 @@ static void on_volcmd(struct conn *c, struct rd *r)
     m.epoch = get64(r);
     m.node = get32(r);
     m.arg = get64(r);
+    if (m.kind == CL_VOLCMD_BACKUP)
+        getstr(r, m.dir, sizeof m.dir);
     if (r->bad) {
         c->dead = 1;
         return;
@@ -9285,6 +9322,8 @@ int cl_volcmd_send(uint32_t node, const struct cluster_volcmd *m)
     put64(&C.fb, m->epoch);
     put32(&C.fb, m->node);
     put64(&C.fb, m->arg);
+    if (m->kind == CL_VOLCMD_BACKUP)
+        putstr(&C.fb, m->dir);
     frame_end(&C.fb);
     conn_send(c, 0);
     return 0;
@@ -10557,6 +10596,7 @@ static void place_duty(uint64_t now)
 static void leader_duties(uint64_t now)
 {
     if (!C.r || raft_get_role(C.r) != RAFT_LEADER) {
+        cbackup_duty(now); /* drain any completed async task and clear active leader state on step-down */
         refresh_disk_usage_totals();
         return;
     }
@@ -10587,6 +10627,7 @@ static void leader_duties(uint64_t now)
     cmove_duty(now);
     credund_duty(now); /* R10 (r10-driver): redundancy conversion state machine */
     cheal_duty(now); /* R12 (D8): automatic transfer/reset for DAMAGED replicas */
+    cbackup_duty(now); /* P3 (E42, §14.3): Raft-leader cluster backup orchestrator */
     if (leader_settled(now))
         dev_fast_rebuild_duty(now);
     if (C.volcmd_file && cl_leading())
@@ -11166,10 +11207,12 @@ int cluster_start(const struct cluster_cfg *cfg)
     (void)creport_progress_register();
     (void)disks_creport_register(); /* decode HBS_DISKS on every member, witnesses included (for leader propose_disks) */
     cheal_start();
+    cbackup_start();
     /* Capture committed disks from the freshest persisted state (view_state: max of snapshot and copy) synchronously
      * before cluster_start returns so disks_start() sees STORE_ADD/STORE_CLASS/DESTROYED immediately on restart. */
     init_disks_capture(view_state(), C.have_node ? C.id : 0);
     if (pthread_create(&C.th, NULL, cluster_main, NULL) != 0) {
+        cbackup_stop();
         cheal_stop();
         pthread_mutex_lock(&g_gasp_mu);
         g_gasp_running = 0;
@@ -11213,6 +11256,7 @@ void cluster_stop(void)
     ssize_t w = write(C.stop_pipe[1], "x", 1);
     (void)w;
     pthread_join(C.th, NULL);
+    cbackup_stop();
     cheal_stop();
     g_vh_valid = 0;
     if (C.fill_th_on) {
