@@ -38,7 +38,8 @@
  * (E2, §6.4, D26, D28); 10: R13 member disks, declared role, computed capability, store ops, and R12/R13 scrub/disk
  * settings (E20, E25, E49, E52, E53, E57); 11: R14 live settings version (settings_version CAS and D25 whitelist on
  * META_OP_SETTINGS); 12: R9 balancer enable setting (`balance`, D19); 13: P1 recorded compat triple {disk, meta, peer},
- * CLUSTER_VERSION op, and rolling-upgrade prepared-member state (E37, E38). Until 1.0 a format or snapshot-version
+ * CLUSTER_VERSION op, and rolling-upgrade prepared-member state (E37, E38); 14: P3 physical backup pins, last completed
+ * backup, and disaster-recovery restore-data ops/state (E42, §14.3). Until 1.0 a format or snapshot-version
  * change is a window upgrade (E39, E40): an image of another version is refused, and its reader names both
  * (meta_snapshot_version). */
 #define SNAP_VERSION META_SNAP_VERSION
@@ -59,13 +60,15 @@ static int meta_env_mutant(int n)
     if (!__atomic_load_n(&init, __ATOMIC_ACQUIRE)) {
         const char *e = getenv("TSDB_CLUSTER_MUTANT");
         int v = !e ? 0
-                : !strcmp(e, "settingsany")    ? 71
-                : !strcmp(e, "settingsnocas")  ? 72
-                : !strcmp(e, "cvraiseany")     ? 74
-                : !strcmp(e, "cvlower")        ? 75
-                : !strcmp(e, "cvapplyabove")   ? 76
-                : !strcmp(e, "metapreparetwo") ? 77
-                                               : 0;
+                : !strcmp(e, "settingsany")      ? 71
+                : !strcmp(e, "settingsnocas")    ? 72
+                : !strcmp(e, "cvraiseany")       ? 74
+                : !strcmp(e, "cvlower")          ? 75
+                : !strcmp(e, "cvapplyabove")     ? 76
+                : !strcmp(e, "metapreparetwo")   ? 77
+                : !strcmp(e, "pinignored")       ? 78
+                : !strcmp(e, "restorenonempty")  ? 79
+                                                 : 0;
         __atomic_store_n(&val, v, __ATOMIC_RELAXED);
         __atomic_store_n(&init, 1, __ATOMIC_RELEASE);
     }
@@ -81,17 +84,18 @@ static inline uint32_t state_max_level(const struct meta_state *m)
     return (m && m->max_level) ? m->max_level : META_LEVEL;
 }
 
-#define ENTRY_MAGIC    0x41454d54u /* "TMEA": entries of snapshot version 13 (P1 compat triple, cluster version, prepare) */
-#define ENTRY_MAGIC_V1 0x31454d54u /* "TME1": entries of the builds of versions 1-4, refused by name */
-#define ENTRY_MAGIC_V2 0x32454d54u /* "TME2": entries of the builds of version 5, refused by name */
-#define ENTRY_MAGIC_V3 0x33454d54u /* "TME3": entries of the builds of version 6, refused by name */
-#define ENTRY_MAGIC_V4 0x34454d54u /* "TME4": entries of the builds of version 7, refused by name */
-#define ENTRY_MAGIC_V5 0x35454d54u /* "TME5": entries of the builds of version 8, refused by name */
-#define ENTRY_MAGIC_V6 0x36454d54u /* "TME6": entries of the builds of version 9, refused by name */
-#define ENTRY_MAGIC_V7 0x37454d54u /* "TME7": entries of the builds of version 10, refused by name */
-#define ENTRY_MAGIC_V8 0x38454d54u /* "TME8": entries of the builds of version 11, refused by name */
-#define ENTRY_MAGIC_V9 0x39454d54u /* "TME9": entries of the builds of version 12, refused by name */
-#define SNAP_MAGIC 0x31534d54u     /* "TMS1" */
+#define ENTRY_MAGIC     0x42454d54u /* "TMEB": entries of snapshot version 14 (P3 backup and restore-data) */
+#define ENTRY_MAGIC_V1  0x31454d54u /* "TME1": entries of the builds of versions 1-4, refused by name */
+#define ENTRY_MAGIC_V2  0x32454d54u /* "TME2": entries of the builds of version 5, refused by name */
+#define ENTRY_MAGIC_V3  0x33454d54u /* "TME3": entries of the builds of version 6, refused by name */
+#define ENTRY_MAGIC_V4  0x34454d54u /* "TME4": entries of the builds of version 7, refused by name */
+#define ENTRY_MAGIC_V5  0x35454d54u /* "TME5": entries of the builds of version 8, refused by name */
+#define ENTRY_MAGIC_V6  0x36454d54u /* "TME6": entries of the builds of version 9, refused by name */
+#define ENTRY_MAGIC_V7  0x37454d54u /* "TME7": entries of the builds of version 10, refused by name */
+#define ENTRY_MAGIC_V8  0x38454d54u /* "TME8": entries of the builds of version 11, refused by name */
+#define ENTRY_MAGIC_V9  0x39454d54u /* "TME9": entries of the builds of version 12, refused by name */
+#define ENTRY_MAGIC_V10 0x41454d54u /* "TMEA": entries of the builds of version 13, refused by name */
+#define SNAP_MAGIC 0x31534d54u      /* "TMS1" */
 
 uint32_t iso_crc32c(uint32_t crc, const void *buf, size_t len); /* src/raft/compat.c */
 
@@ -392,6 +396,96 @@ int meta_cluster_version_can_raise(const struct meta_state *m, uint32_t target, 
     return 1;
 }
 
+static int uuid_is_zero(const uint8_t u[16])
+{
+    uint8_t acc = 0;
+    for (int i = 0; i < 16; i++)
+        acc |= u[i];
+    return acc == 0;
+}
+
+static int backup_has_vol(const struct meta_state *m, uint32_t vol)
+{
+    uint32_t lo = 0, hi = m->nbackup_vols;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (m->backup_vols[mid] < vol)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < m->nbackup_vols && m->backup_vols[lo] == vol;
+}
+
+static void backup_clear_running(struct meta_state *m, uint64_t id)
+{
+    for (uint32_t i = 0; i < m->nvolumes; i++) {
+        if (m->volumes[i].backup_pin_id == id) {
+            m->volumes[i].backup_pin_id = 0;
+            m->volumes[i].backup_pin_pos = 0;
+            m->volumes[i].backup_pin_expires_ms = 0;
+        }
+    }
+    m->backup_id = 0;
+    memset(m->backup_dir, 0, sizeof m->backup_dir);
+    m->backup_started_ms = 0;
+    free(m->backup_vols);
+    m->backup_vols = NULL;
+    m->nbackup_vols = 0;
+}
+
+int meta_volume_pinned(const struct meta_state *m, uint32_t vol)
+{
+    if (!m || !m->backup_id)
+        return 0;
+    const struct meta_volume *v = meta_volume(m, vol);
+    return v && v->backup_pin_id != 0 && v->backup_pin_id == m->backup_id;
+}
+
+int meta_backup_running(const struct meta_state *m, uint64_t *id_out)
+{
+    if (!m || !m->backup_id) {
+        if (id_out)
+            *id_out = 0;
+        return 0;
+    }
+    if (id_out)
+        *id_out = m->backup_id;
+    return 1;
+}
+
+int meta_last_backup(const struct meta_state *m, uint64_t *id_out, uint64_t *ms_out)
+{
+    if (!m || !m->last_backup_id) {
+        if (id_out)
+            *id_out = 0;
+        if (ms_out)
+            *ms_out = 0;
+        return 0;
+    }
+    if (id_out)
+        *id_out = m->last_backup_id;
+    if (ms_out)
+        *ms_out = m->last_backup_ms;
+    return 1;
+}
+
+int meta_restored_from(const struct meta_state *m, uint8_t uuid_out[16], uint64_t *id_out)
+{
+    if (!m || !m->restored_from_id) {
+        if (uuid_out)
+            memset(uuid_out, 0, 16);
+        if (id_out)
+            *id_out = 0;
+        return 0;
+    }
+    if (uuid_out)
+        memcpy(uuid_out, m->restored_from_uuid, 16);
+    if (id_out)
+        *id_out = m->restored_from_id;
+    return 1;
+}
+
 /* A user's blob is shared by every copy of the state (meta_copy runs once per entry: copying megabytes of users each
  * time would cost more than the entry) and never changed after its put; a count before the bytes says how many
  * copies hold it. Copies may be handed to other threads (the cluster thread's watch), so the count is atomic. */
@@ -440,6 +534,7 @@ void meta_free(struct meta_state *m)
     slots_unref(m->slot_home);
     free(m->moves);
     free(m->users);
+    free(m->backup_vols);
     memset(m, 0, sizeof *m);
 }
 
@@ -494,6 +589,14 @@ void meta_copy(struct meta_state *dst, const struct meta_state *src)
     }
     for (uint32_t i = 0; i < src->nusers; i++)
         ublob_ref(dst->users[i].blob);
+    if (src->nbackup_vols) {
+        dst->backup_vols = malloc(src->nbackup_vols * sizeof *dst->backup_vols);
+        if (!dst->backup_vols)
+            abort();
+        memcpy(dst->backup_vols, src->backup_vols, src->nbackup_vols * sizeof *dst->backup_vols);
+    } else {
+        dst->backup_vols = NULL;
+    }
 }
 
 /* ---------------------------------------------------------------- lookups */
@@ -1543,26 +1646,31 @@ void meta_op_settings(struct meta_entry *e, const struct meta_settings *s, uint6
     op_end(e, st);
 }
 
+static void put_volume_add_body(struct wr *w, const struct meta_volume_add *a)
+{
+    put32(w, a->number);
+    putstr(w, a->name, META_NAME_MAX);
+    put(w, a->uuid, 16);
+    put8(w, a->kind);
+    put_storage(w, &a->st);
+    put32(w, a->min_isr);
+    put_ids(w, a->nodes, a->n);
+    for (uint32_t i = 0; i < a->n; i++)
+        put64(w, a->rid[i]);
+    put8(w, a->redundancy);
+    put8(w, a->ec_k);
+    put8(w, a->ec_m);
+    uint32_t ns = a->nstripe <= META_STRIPE_MAX ? a->nstripe : 0;
+    put32(w, ns);
+    for (uint32_t i = 0; i < ns; i++)
+        put32(w, a->stripe[i]);
+}
+
 void meta_op_volume_add(struct meta_entry *e, const struct meta_volume_add *a)
 {
     struct wr w;
     size_t st = op_begin(e, &w, META_OP_VOLUME_ADD);
-    put32(&w, a->number);
-    putstr(&w, a->name, META_NAME_MAX);
-    put(&w, a->uuid, 16);
-    put8(&w, a->kind);
-    put_storage(&w, &a->st);
-    put32(&w, a->min_isr);
-    put_ids(&w, a->nodes, a->n);
-    for (uint32_t i = 0; i < a->n; i++)
-        put64(&w, a->rid[i]);
-    put8(&w, a->redundancy);
-    put8(&w, a->ec_k);
-    put8(&w, a->ec_m);
-    uint32_t ns = a->nstripe <= META_STRIPE_MAX ? a->nstripe : 0;
-    put32(&w, ns);
-    for (uint32_t i = 0; i < ns; i++)
-        put32(&w, a->stripe[i]);
+    put_volume_add_body(&w, a);
     op_end(e, st);
 }
 
@@ -1989,6 +2097,84 @@ void meta_op_node_prepare_end(struct meta_entry *e, uint32_t node_id, uint8_t re
     size_t st = op_begin(e, &w, META_OP_NODE_PREPARE_END);
     put32(&w, node_id);
     put8(&w, reason);
+    op_end(e, st);
+}
+
+void meta_op_backup_start(struct meta_entry *e, uint64_t id, const char *dir, const uint32_t *volumes,
+                          uint32_t nvolumes, uint64_t started_ms)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_BACKUP_START);
+    put64(&w, id);
+    putstr(&w, dir ? dir : "", META_BACKUP_DIR_MAX);
+    put64(&w, started_ms);
+    uint32_t nv = volumes ? nvolumes : 0;
+    put32(&w, nv);
+    for (uint32_t i = 0; i < nv; i++)
+        put32(&w, volumes[i]);
+    op_end(e, st);
+}
+
+void meta_op_backup_pin(struct meta_entry *e, uint32_t volume, uint64_t id, uint64_t pos, uint64_t expires_ms)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_BACKUP_PIN);
+    put32(&w, volume);
+    put64(&w, id);
+    put64(&w, pos);
+    put64(&w, expires_ms);
+    op_end(e, st);
+}
+
+void meta_op_backup_unpin(struct meta_entry *e, uint32_t volume, uint64_t id)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_BACKUP_UNPIN);
+    put32(&w, volume);
+    put64(&w, id);
+    op_end(e, st);
+}
+
+void meta_op_backup_done(struct meta_entry *e, uint64_t id, uint64_t completed_ms)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_BACKUP_DONE);
+    put64(&w, id);
+    put64(&w, completed_ms);
+    op_end(e, st);
+}
+
+void meta_op_backup_abort(struct meta_entry *e, uint64_t id, const char *reason)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_BACKUP_ABORT);
+    put64(&w, id);
+    putstr(&w, reason ? reason : "", META_BACKUP_REASON_MAX);
+    op_end(e, st);
+}
+
+void meta_op_restore_begin(struct meta_entry *e, const uint8_t from_uuid[16], uint64_t backup_id)
+{
+    struct wr w;
+    uint8_t zero[16] = {0};
+    size_t st = op_begin(e, &w, META_OP_RESTORE_BEGIN);
+    put(&w, from_uuid ? from_uuid : zero, 16);
+    put64(&w, backup_id);
+    op_end(e, st);
+}
+
+void meta_op_volume_restore(struct meta_entry *e, const struct meta_volume_add *a)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_VOLUME_RESTORE);
+    put_volume_add_body(&w, a);
+    op_end(e, st);
+}
+
+void meta_op_restore_end(struct meta_entry *e)
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_RESTORE_END);
     op_end(e, st);
 }
 
@@ -2575,7 +2761,9 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
             m->members[i].capability = member_compute_cap(&m->members[i], m->set.log_on_hdd);
         return META_OK;
     }
-    case META_OP_VOLUME_ADD: {
+    case META_OP_VOLUME_ADD:
+    case META_OP_VOLUME_RESTORE: {
+        int is_restore = kind == META_OP_VOLUME_RESTORE;
         uint32_t number = get32(r);
         char name[META_NAME_MAX];
         uint8_t uuid[16];
@@ -2598,6 +2786,8 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
             stripe[i] = get32(r);
         if (r->bad)
             return META_ERR_FORMAT;
+        if (is_restore ? !m->restore_active : m->restore_active)
+            return META_ERR_STATE;
         if (number > META_VOLUME_MAX || !name[0] || n < 1 || min_isr < 1 || min_isr > n || vk != m->mode)
             return META_ERR_INVALID; /* a volume of the other kind is refused (M7) */
         if (red == META_RED_REPLICAS) {
@@ -2641,7 +2831,7 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
                         return META_ERR_INVALID;
             }
         }
-        if (volume_at(m, number) >= 0 || number < m->next_volume)
+        if (volume_at(m, number) >= 0 || (!is_restore && number < m->next_volume))
             return META_ERR_EXISTS;
         for (uint32_t i = 0; i < m->nvolumes; i++)
             if (!strcmp(m->volumes[i].name, name))
@@ -2680,6 +2870,8 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
                 v->stripe_pos[i] = (struct meta_stripe_pos){.state = META_STRIPE_WHOLE, .prev = 0, .set_ver = 1};
             v->stripe_version = 1;
         }
+        if (is_restore)
+            v->gc_suspended = 1;
         v->leader = nodes[0];
         v->epoch = 1;
         isr_set(v, nodes, n);
@@ -2692,7 +2884,8 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
             v->nhist = 1;
         }
         m->nvolumes++;
-        m->next_volume = number + 1;
+        if (number + 1 > m->next_volume)
+            m->next_volume = number + 1;
         touched[(*ntouched)++] = number;
         return META_OK;
     }
@@ -3535,12 +3728,14 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
             if (rc)
                 return rc;
         }
-        if (v->redundancy != META_RED_EC && v->nstripe == 0)
-            return META_ERR_INVALID;
         if (kind == META_OP_GC_SUSPEND) {
+            if (v->redundancy != META_RED_EC && v->nstripe == 0)
+                return META_ERR_INVALID;
             v->gc_suspended = 1;
             return META_OK;
         }
+        if (v->redundancy != META_RED_EC && v->nstripe == 0 && !v->gc_suspended)
+            return META_ERR_INVALID;
         v->gc_suspended = 0;
         v->gc_gen++;
         touched[(*ntouched)++] = number;
@@ -3827,6 +4022,165 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
         m->prepared_by = 0;
         return META_OK;
     }
+    case META_OP_BACKUP_START: {
+        uint64_t id = get64(r);
+        char dir[META_BACKUP_DIR_MAX] = {0};
+        getstr(r, dir, sizeof dir);
+        uint64_t started_ms = get64(r);
+        uint32_t nv = get32(r);
+        if (r->bad || nv > META_VOLUME_MAX + 1 || nv > (r->len - r->off) / 4)
+            return META_ERR_FORMAT;
+        uint32_t *vols = nv ? malloc(nv * sizeof *vols) : NULL;
+        if (nv && !vols)
+            abort();
+        for (uint32_t i = 0; i < nv; i++)
+            vols[i] = get32(r);
+        if (r->bad) {
+            free(vols);
+            return META_ERR_FORMAT;
+        }
+        if (m->restore_active) {
+            free(vols);
+            return META_ERR_STATE;
+        }
+        if (m->backup_id) {
+            free(vols);
+            return META_ERR_EXISTS;
+        }
+        if (!id || !dir[0] || !text_ok(dir)) {
+            free(vols);
+            return META_ERR_INVALID;
+        }
+        if (id == m->last_backup_id) {
+            free(vols);
+            return META_ERR_EXISTS;
+        }
+        for (uint32_t i = 0; i < nv; i++) {
+            if (volume_at(m, vols[i]) < 0) {
+                free(vols);
+                return META_ERR_NOTFOUND;
+            }
+        }
+        if (nv > 1) {
+            qsort(vols, nv, sizeof *vols, cmp_u32);
+            for (uint32_t i = 1; i < nv; i++) {
+                if (vols[i] == vols[i - 1]) {
+                    free(vols);
+                    return META_ERR_INVALID;
+                }
+            }
+        }
+        m->backup_id = id;
+        memcpy(m->backup_dir, dir, sizeof dir);
+        m->backup_started_ms = started_ms;
+        free(m->backup_vols);
+        m->backup_vols = vols;
+        m->nbackup_vols = nv;
+        return META_OK;
+    }
+    case META_OP_BACKUP_PIN: {
+        uint32_t vol = get32(r);
+        uint64_t id = get64(r);
+        uint64_t pos = get64(r);
+        uint64_t expires_ms = get64(r);
+        if (r->bad)
+            return META_ERR_FORMAT;
+        if (!id || !expires_ms)
+            return META_ERR_INVALID;
+        if (!m->backup_id)
+            return META_ERR_STATE;
+        if (m->backup_id != id)
+            return META_ERR_STALE;
+        int32_t at = volume_at(m, vol);
+        if (at < 0)
+            return META_ERR_NOTFOUND;
+        if (!backup_has_vol(m, vol))
+            return META_ERR_INVALID;
+        struct meta_volume *v = &m->volumes[at];
+        if (v->backup_pin_id &&
+            (v->backup_pin_id != id || pos != v->backup_pin_pos || expires_ms < v->backup_pin_expires_ms))
+            return META_ERR_EXISTS;
+        v->backup_pin_id = id;
+        v->backup_pin_pos = pos;
+        v->backup_pin_expires_ms = expires_ms;
+        return META_OK;
+    }
+    case META_OP_BACKUP_UNPIN: {
+        uint32_t vol = get32(r);
+        uint64_t id = get64(r);
+        if (r->bad)
+            return META_ERR_FORMAT;
+        if (!id)
+            return META_ERR_INVALID;
+        int32_t at = volume_at(m, vol);
+        if (at < 0)
+            return META_ERR_NOTFOUND;
+        struct meta_volume *v = &m->volumes[at];
+        if (!v->backup_pin_id)
+            return META_ERR_STATE;
+        if (v->backup_pin_id != id && !(MUT(78) || meta_env_mutant(78))) /* pinignored */
+            return META_ERR_STALE;
+        v->backup_pin_id = 0;
+        v->backup_pin_pos = 0;
+        v->backup_pin_expires_ms = 0;
+        return META_OK;
+    }
+    case META_OP_BACKUP_DONE: {
+        uint64_t id = get64(r);
+        uint64_t completed_ms = get64(r);
+        if (r->bad)
+            return META_ERR_FORMAT;
+        if (!id)
+            return META_ERR_INVALID;
+        if (!m->backup_id)
+            return META_ERR_STATE;
+        if (m->backup_id != id)
+            return META_ERR_STALE;
+        backup_clear_running(m, id);
+        m->last_backup_id = id;
+        m->last_backup_ms = completed_ms;
+        return META_OK;
+    }
+    case META_OP_BACKUP_ABORT: {
+        uint64_t id = get64(r);
+        char reason[META_BACKUP_REASON_MAX] = {0};
+        getstr(r, reason, sizeof reason);
+        if (r->bad)
+            return META_ERR_FORMAT;
+        if (!id || !text_ok(reason))
+            return META_ERR_INVALID;
+        if (!m->backup_id)
+            return META_ERR_STATE;
+        if (m->backup_id != id)
+            return META_ERR_STALE;
+        backup_clear_running(m, id);
+        return META_OK;
+    }
+    case META_OP_RESTORE_BEGIN: {
+        uint8_t from_uuid[16];
+        get(r, from_uuid, 16);
+        uint64_t backup_id = get64(r);
+        if (r->bad)
+            return META_ERR_FORMAT;
+        if (!backup_id || uuid_is_zero(from_uuid) || memcmp(from_uuid, m->uuid, 16) == 0)
+            return META_ERR_INVALID;
+        if (m->restore_active || m->backup_id || m->restored_from_id)
+            return META_ERR_STATE;
+        if (m->nvolumes != 0 && !(MUT(79) || meta_env_mutant(79))) /* restorenonempty */
+            return META_ERR_STATE;
+        m->restore_active = 1;
+        memcpy(m->restored_from_uuid, from_uuid, 16);
+        m->restored_from_id = backup_id;
+        return META_OK;
+    }
+    case META_OP_RESTORE_END: {
+        if (r->len != 0)
+            return META_ERR_FORMAT;
+        if (!m->restore_active)
+            return META_ERR_STATE;
+        m->restore_active = 0;
+        return META_OK;
+    }
     }
     return META_ERR_FORMAT; /* an operation this build does not know (head comment of meta.h) */
 }
@@ -3857,7 +4211,8 @@ int meta_entry_older(const void *data, size_t len)
     uint32_t magic = get32(&r);
     return (magic == ENTRY_MAGIC_V1 || magic == ENTRY_MAGIC_V2 || magic == ENTRY_MAGIC_V3 ||
             magic == ENTRY_MAGIC_V4 || magic == ENTRY_MAGIC_V5 || magic == ENTRY_MAGIC_V6 ||
-            magic == ENTRY_MAGIC_V7 || magic == ENTRY_MAGIC_V8 || magic == ENTRY_MAGIC_V9) &&
+            magic == ENTRY_MAGIC_V7 || magic == ENTRY_MAGIC_V8 || magic == ENTRY_MAGIC_V9 ||
+            magic == ENTRY_MAGIC_V10) &&
            !r.bad;
 }
 
@@ -4011,6 +4366,9 @@ static void put_volume(struct wr *w, const struct meta_volume *v)
         put64(w, v->live_sv[j].stripe_version);
         put64(w, v->live_sv[j].count);
     }
+    put64(w, v->backup_pin_id);
+    put64(w, v->backup_pin_pos);
+    put64(w, v->backup_pin_expires_ms);
 }
 
 static void encode_body(struct wr *w, const struct meta_state *m)
@@ -4100,6 +4458,17 @@ static void encode_body(struct wr *w, const struct meta_state *m)
         put32(w, m->users[i].len);
         put(w, m->users[i].blob, m->users[i].len);
     }
+    put64(w, m->backup_id);
+    putstr(w, m->backup_dir, META_BACKUP_DIR_MAX);
+    put64(w, m->backup_started_ms);
+    put32(w, m->nbackup_vols);
+    for (uint32_t i = 0; i < m->nbackup_vols; i++)
+        put32(w, m->backup_vols[i]);
+    put64(w, m->last_backup_id);
+    put64(w, m->last_backup_ms);
+    put8(w, m->restore_active);
+    put(w, m->restored_from_uuid, 16);
+    put64(w, m->restored_from_id);
     put32(w, 0); /* the prefix-group rules (design-ha-modes.md M23): S4 fills the list; none exist yet */
 }
 
@@ -4258,6 +4627,13 @@ static int get_volume(struct rd *r, struct meta_volume *v)
                 v->stripe_pos[j].retired_ver > v->stripe_version)
                 return -1;
     }
+    v->backup_pin_id = get64(r);
+    v->backup_pin_pos = get64(r);
+    v->backup_pin_expires_ms = get64(r);
+    if (r->bad || v->gc_suspended > 1)
+        return -1;
+    if (!v->backup_pin_id ? (v->backup_pin_pos || v->backup_pin_expires_ms) : !v->backup_pin_expires_ms)
+        return -1;
     return 0;
 }
 
@@ -4433,6 +4809,60 @@ static int decode_body(struct rd *r, struct meta_state *m)
     }
     if (!r->bad && users_uids_unique(m) != 0)
         return -1;
+    m->backup_id = get64(r);
+    getstr(r, m->backup_dir, META_BACKUP_DIR_MAX);
+    m->backup_started_ms = get64(r);
+    n = get32(r);
+    if (r->bad || n > META_VOLUME_MAX + 1 || n > (r->len - r->off) / 4)
+        return META_ERR_FORMAT;
+    if (n) {
+        m->backup_vols = malloc(n * sizeof *m->backup_vols);
+        if (!m->backup_vols)
+            abort();
+        for (uint32_t i = 0; i < n; i++)
+            m->backup_vols[i] = get32(r);
+        m->nbackup_vols = n;
+    }
+    m->last_backup_id = get64(r);
+    m->last_backup_ms = get64(r);
+    m->restore_active = get8(r);
+    get(r, m->restored_from_uuid, 16);
+    m->restored_from_id = get64(r);
+    if (r->bad || m->restore_active > 1)
+        return META_ERR_FORMAT;
+    if (!m->initialised) {
+        if (m->backup_id || m->backup_dir[0] || m->backup_started_ms || m->nbackup_vols || m->last_backup_id ||
+            m->last_backup_ms || m->restore_active || m->restored_from_id || !uuid_is_zero(m->restored_from_uuid))
+            return META_ERR_FORMAT;
+    }
+    if (m->backup_id) {
+        if (!m->backup_dir[0] || !text_ok(m->backup_dir) || m->restore_active)
+            return META_ERR_FORMAT;
+        for (uint32_t i = 0; i < m->nbackup_vols; i++) {
+            if ((i && m->backup_vols[i] <= m->backup_vols[i - 1]) || !meta_volume(m, m->backup_vols[i]))
+                return META_ERR_FORMAT;
+        }
+    } else if (m->backup_dir[0] || m->backup_started_ms || m->nbackup_vols) {
+        return META_ERR_FORMAT;
+    }
+    if (!m->last_backup_id && m->last_backup_ms)
+        return META_ERR_FORMAT;
+    if (m->restored_from_id) {
+        if (uuid_is_zero(m->restored_from_uuid) || memcmp(m->restored_from_uuid, m->uuid, 16) == 0)
+            return META_ERR_FORMAT;
+    } else if (m->restore_active || !uuid_is_zero(m->restored_from_uuid)) {
+        return META_ERR_FORMAT;
+    }
+    for (uint32_t i = 0; i < m->nvolumes; i++) {
+        const struct meta_volume *v = &m->volumes[i];
+        if (v->number >= m->next_volume)
+            return META_ERR_FORMAT;
+        if (v->backup_pin_id &&
+            (!m->backup_id || v->backup_pin_id != m->backup_id || !backup_has_vol(m, v->number)))
+            return META_ERR_FORMAT;
+        if (m->restore_active && !v->gc_suspended && !v->gc_gen)
+            return META_ERR_FORMAT;
+    }
     if (get32(r) != 0) /* rules this build has no list for */
         return META_ERR_FORMAT;
     if (r->bad || r->off != r->len)
@@ -4963,8 +5393,10 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
                  next->triple[2]);
     } else if (next->level || next->triple[0] || next->triple[1] || next->triple[2] || next->prepared_node ||
                next->prepared_until_ms || next->prepared_triple[0] || next->prepared_triple[1] ||
-               next->prepared_triple[2] || next->prepared_by) {
-        FAIL("uninitialised cluster has version, triple or prepared state set");
+               next->prepared_triple[2] || next->prepared_by || next->backup_id || next->backup_dir[0] ||
+               next->backup_started_ms || next->nbackup_vols || next->last_backup_id || next->last_backup_ms ||
+               next->restore_active || next->restored_from_id || !uuid_is_zero(next->restored_from_uuid)) {
+        FAIL("uninitialised cluster has version, triple, prepared, backup or restore state set");
     }
     if (next->prepared_node) {
         const struct meta_member *pm = meta_member(next, next->prepared_node);
@@ -4983,6 +5415,42 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
                next->prepared_triple[2] || next->prepared_by) {
         FAIL("prepared fields set without prepared_node");
     }
+    if (next->backup_id) {
+        if (!next->backup_dir[0] || !text_ok(next->backup_dir))
+            FAIL("running backup %llu has empty or invalid dir", (unsigned long long)next->backup_id);
+        if (next->restore_active)
+            FAIL("backup %llu running while restore is active", (unsigned long long)next->backup_id);
+        for (uint32_t i = 0; i < next->nbackup_vols; i++) {
+            if (i && next->backup_vols[i] <= next->backup_vols[i - 1])
+                FAIL("backup %llu volume list out of order at %u", (unsigned long long)next->backup_id,
+                     next->backup_vols[i]);
+            if (!meta_volume(next, next->backup_vols[i]))
+                FAIL("backup %llu names unknown volume %u", (unsigned long long)next->backup_id, next->backup_vols[i]);
+        }
+    } else if (next->backup_dir[0] || next->backup_started_ms || next->nbackup_vols) {
+        FAIL("backup fields set without running backup");
+    }
+    if (!next->last_backup_id && next->last_backup_ms)
+        FAIL("last_backup_ms set without last_backup_id");
+    if (next->restore_active > 1)
+        FAIL("invalid restore_active %u", next->restore_active);
+    if (next->restored_from_id) {
+        if (uuid_is_zero(next->restored_from_uuid) || memcmp(next->restored_from_uuid, next->uuid, 16) == 0)
+            FAIL("restored_from_uuid is zero or equals cluster uuid");
+    } else if (next->restore_active || !uuid_is_zero(next->restored_from_uuid)) {
+        FAIL("restore state set without restored_from_id");
+    }
+    if (prev->restored_from_id) {
+        if (next->restored_from_id != prev->restored_from_id ||
+            memcmp(next->restored_from_uuid, prev->restored_from_uuid, 16) != 0)
+            FAIL("restored_from changed or cleared (%llu -> %llu)", (unsigned long long)prev->restored_from_id,
+                 (unsigned long long)next->restored_from_id);
+        if (!prev->restore_active && next->restore_active)
+            FAIL("restore restarted after RESTORE_END");
+    }
+    if (((!prev->restore_active && next->restore_active) || (!prev->restored_from_id && next->restored_from_id)) &&
+        prev->nvolumes > 0)
+        FAIL("restore began on a non-empty cluster (%u volumes)", prev->nvolumes);
     if (next->settings_version < prev->settings_version)
         FAIL("settings_version went down (%llu -> %llu)", (unsigned long long)prev->settings_version,
              (unsigned long long)next->settings_version);
@@ -5018,11 +5486,29 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
                              a->number, b->leader, a->rep[j].node);
         }
     }
+    int step_restored = prev->restore_active || next->restore_active || (!prev->restored_from_id && next->restored_from_id);
     for (uint32_t i = 0; i < next->nvolumes; i++) {
         const struct meta_volume *b = &next->volumes[i];
+        if (b->number >= next->next_volume)
+            FAIL("volume %u: number >= next_volume %u", b->number, next->next_volume);
+        if (b->backup_pin_id) {
+            if (!next->backup_id || b->backup_pin_id != next->backup_id || !backup_has_vol(next, b->number) ||
+                !b->backup_pin_expires_ms)
+                FAIL("volume %u: backup pin id %llu (expires %llu) without valid running backup (%llu)", b->number,
+                     (unsigned long long)b->backup_pin_id, (unsigned long long)b->backup_pin_expires_ms,
+                     (unsigned long long)next->backup_id);
+        } else if (b->backup_pin_pos || b->backup_pin_expires_ms) {
+            FAIL("volume %u: backup pin fields set without backup_pin_id", b->number);
+        }
         if (b->min_isr < 1 || b->min_isr > b->nrep)
             FAIL("volume %u: min_isr %u with %u replicas", b->number, b->min_isr, b->nrep);
         const struct meta_volume *a = meta_volume(prev, b->number);
+        if (!a) {
+            if (b->number < prev->next_volume && !step_restored)
+                FAIL("volume %u: created below prev next_volume %u outside restore", b->number, prev->next_volume);
+            if (next->restore_active && !b->gc_suspended)
+                FAIL("volume %u: restored volume created without gc_suspended", b->number);
+        }
         if (b->redundancy == META_RED_EC) {
             uint32_t active = (uint32_t)b->ec_k + b->ec_m;
             if (b->kind != META_VOL_REPLICATED || b->ec_k < 1 || b->ec_k > META_EC_K_MAX || b->ec_m < 1 ||
@@ -5043,11 +5529,12 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
         } else if (b->redundancy == META_RED_REPLICAS) {
             if (b->ec_k || b->ec_m || b->nstripe > META_STRIPE_MAX)
                 FAIL("volume %u: a replicas volume with EC geometry", b->number);
-            if (!a && (b->nstripe || b->stripe_version || b->stripe_whole_gen || b->stripe_whole_ver ||
-                       b->gc_suspended || b->gc_gen))
+            if (!a && (b->nstripe || b->stripe_version || b->stripe_whole_gen || b->stripe_whole_ver || b->gc_gen ||
+                       (!step_restored && b->gc_suspended)))
                 FAIL("volume %u: a new replicas volume with EC fields", b->number);
-            if (!b->stripe_version && (b->nstripe || b->stripe_whole_gen || b->stripe_whole_ver || b->gc_suspended ||
-                                       b->gc_gen))
+            if (!b->stripe_version &&
+                (b->nstripe || b->stripe_whole_gen || b->stripe_whole_ver ||
+                 (!next->restored_from_id && (b->gc_suspended || b->gc_gen))))
                 FAIL("volume %u: a replicas volume with EC fields", b->number);
         } else {
             FAIL("volume %u: unknown redundancy %u", b->number, b->redundancy);

@@ -859,7 +859,7 @@ static void test_replica_set(void)
         uint8_t *img;
         size_t len;
         meta_snapshot_encode(&m, &img, &len);
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 13);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 14);
         struct meta_state back;
         meta_init(&back);
         CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
@@ -885,8 +885,10 @@ static void test_replica_set(void)
     {
         meta_op_replica_reset(&e, 2, 3, 3, 7200);
         meta_entry_finish(&e);
-        CHECK(e.len >= 8 && !meta_entry_older(e.buf, e.len) && memcmp(e.buf, "TMEA", 4) == 0);
+        CHECK(e.len >= 8 && !meta_entry_older(e.buf, e.len) && memcmp(e.buf, "TMEB", 4) == 0);
         uint64_t h = meta_hash(&m);
+        memcpy(e.buf, "TMEA", 4);
+        CHECK(meta_entry_older(e.buf, e.len));
         memcpy(e.buf, "TME9", 4);
         CHECK(meta_entry_older(e.buf, e.len));
         memcpy(e.buf, "TME8", 4);
@@ -2215,9 +2217,9 @@ static void test_r10_meta(void)
         uint8_t *img = NULL;
         size_t len = 0;
         CHECK(meta_snapshot_encode(&ms, &img, &len) == META_OK);
-        /* Locate conv_off relative to trailer (44B) + conv/mixed/live fixed tail (75B) + 2*16B live_sv,
-         * and assert surrounding known fields so any layout shift fails loudly here. */
-        size_t conv_off = len - 44 - (75 + 2 * 16);
+        /* Locate conv_off relative to trailer (44B + 24B vol backup_pin + 63B backup/restore state = 131B) +
+         * conv/mixed/live fixed tail (75B) + 2*16B live_sv, and assert surrounding known fields loudly. */
+        size_t conv_off = len - 131 - (75 + 2 * 16);
         uint64_t f_sv = 0, f_wgen = 0, f_wver = 0, f_gcgen = 0, f_lep = 0, f_lsv = 0;
         uint32_t f_nlv = 0;
         memcpy(&f_sv, img + conv_off - 33, 8);
@@ -2318,7 +2320,7 @@ static void test_r10_meta(void)
         meta_op_volume_redundancy(&e, 1, &tr3, meta_volume(&ms, 1)->epoch);
         CHECK(apply1(&ms, &e, res, 8) == META_OK && res[0] == META_OK);
         CHECK(meta_snapshot_encode(&ms, &img, &len) == META_OK);
-        conv_off = len - 44 - (75 + 2 * 16);
+        conv_off = len - 131 - (75 + 2 * 16);
         CHECK(img[conv_off] == META_CONV_GROW);
         bad = malloc(len);
 
@@ -3262,7 +3264,7 @@ static void test_r14_settings(void)
         uint8_t *img = NULL;
         size_t len = 0;
         CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
-        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 13);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION && META_SNAP_VERSION == 14);
         struct meta_state back;
         meta_init(&back);
         CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
@@ -3506,7 +3508,7 @@ static void test_p1_meta(void)
         uint8_t *img = NULL;
         size_t len = 0;
         CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
-        CHECK(meta_snapshot_version(img, len) == 13);
+        CHECK(meta_snapshot_version(img, len) == META_SNAP_VERSION);
         struct meta_state back;
         meta_init(&back);
         meta_set_max_level(&back, 2);
@@ -3578,8 +3580,475 @@ static void test_p1_meta(void)
     meta_free(&m);
 }
 
+static void fill_vol_add(struct meta_volume_add *a, int kind, uint32_t number, const char *name, uint32_t min_isr,
+                         const uint32_t *nodes, uint32_t n, uint8_t red, uint8_t k, uint8_t mm, const uint32_t *stripe,
+                         uint32_t ns)
+{
+    memset(a, 0, sizeof *a);
+    a->number = number;
+    snprintf(a->name, sizeof a->name, "%s", name);
+    a->uuid[0] = (uint8_t)(number + 1);
+    a->uuid[1] = 0x55;
+    a->kind = (uint8_t)kind;
+    a->min_isr = min_isr;
+    a->n = n;
+    for (uint32_t i = 0; i < n; i++) {
+        a->nodes[i] = nodes[i];
+        a->rid[i] = kind == META_VOL_SHARED ? 0 : rid_of(number, i);
+    }
+    if (kind == META_VOL_SHARED) {
+        snprintf(a->st.path, sizeof a->st.path, "/mnt/%s", name);
+        snprintf(a->st.export, sizeof a->st.export, "nfs%u:/pool/%s", number % 2, name);
+        snprintf(a->st.fstype, sizeof a->st.fstype, "nfs4");
+        snprintf(a->st.group, sizeof a->st.group, "g%u", number % 2);
+    }
+    a->redundancy = red;
+    a->ec_k = k;
+    a->ec_m = mm;
+    a->nstripe = ns;
+    for (uint32_t i = 0; i < ns && i < META_STRIPE_MAX; i++)
+        a->stripe[i] = stripe[i];
+}
+
+static void test_p3_meta(void)
+{
+    struct meta_state m, prev;
+    struct meta_entry e;
+    int res[16];
+    char why[256];
+    uint64_t bid = 0, bms = 0, rid = 0;
+    uint8_t ruuid[16];
+    meta_entry_init(&e);
+
+    /* 1. Accessors on NULL and uninitialised / fresh initialised state */
+    CHECK(meta_volume_pinned(NULL, 0) == 0);
+    CHECK(meta_backup_running(NULL, &bid) == 0 && bid == 0);
+    CHECK(meta_last_backup(NULL, &bid, &bms) == 0 && bid == 0 && bms == 0);
+    CHECK(meta_restored_from(NULL, ruuid, &rid) == 0 && rid == 0);
+    init_cluster(&m, &e, META_MODE_REPLICATED, 6);
+    CHECK(meta_volume_pinned(&m, 0) == 0);
+    CHECK(meta_backup_running(&m, &bid) == 0 && bid == 0);
+    CHECK(meta_last_backup(&m, &bid, &bms) == 0 && bid == 0 && bms == 0);
+    CHECK(meta_restored_from(&m, ruuid, &rid) == 0 && rid == 0);
+
+    /* Add v0 (replicas=3), v1 (EC 4+2), v2 (replicas=3) */
+    uint32_t rep3[3] = {1, 2, 3};
+    uint32_t st6[6] = {1, 2, 3, 4, 5, 6};
+    vol_add(&e, META_VOL_REPLICATED, 0, "v0", 1, rep3, 3);
+    ec_add(&e, 1, "v1", 2, rep3, 3, META_VOL_REPLICATED, 4, 2, st6, 6);
+    vol_add(&e, META_VOL_REPLICATED, 2, "v2", 1, rep3, 3);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK && res[2] == META_OK);
+
+    /* 2. BACKUP_START refusals: id == 0, empty dir, control char in dir, unknown volume, duplicate volume */
+    uint32_t v01[2] = {1, 0}; /* intentionally unsorted to verify canonical sort */
+    uint32_t vbad[2] = {0, 99};
+    uint32_t vdup[2] = {1, 1};
+    meta_op_backup_start(&e, 0, "/mnt/bk", v01, 2, 1000);
+    meta_op_backup_start(&e, 10, "", v01, 2, 1000);
+    meta_op_backup_start(&e, 10, "/mnt/bk\n", v01, 2, 1000);
+    meta_op_backup_start(&e, 10, "/mnt/bk", vbad, 2, 1000);
+    meta_op_backup_start(&e, 10, "/mnt/bk", vdup, 2, 1000);
+    /* PIN / UNPIN / DONE / ABORT while no backup is running */
+    meta_op_backup_pin(&e, 0, 10, 42, 99999);
+    meta_op_backup_unpin(&e, 0, 10);
+    meta_op_backup_done(&e, 10, 2000);
+    meta_op_backup_abort(&e, 10, "nope");
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_INVALID && res[1] == META_ERR_INVALID &&
+          res[2] == META_ERR_INVALID && res[3] == META_ERR_NOTFOUND && res[4] == META_ERR_INVALID &&
+          res[5] == META_ERR_STATE && res[6] == META_ERR_STATE && res[7] == META_ERR_STATE && res[8] == META_ERR_STATE);
+    CHECK(meta_backup_running(&m, &bid) == 0);
+
+    /* 3. Start backup 10 on volumes {1, 0}; concurrent start refused */
+    meta_copy(&prev, &m);
+    meta_op_backup_start(&e, 10, "/mnt/bk/run-10", v01, 2, 1700000100000ull);
+    meta_op_backup_start(&e, 11, "/mnt/bk/run-11", v01, 2, 1700000100001ull);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_ERR_EXISTS);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(meta_backup_running(&m, &bid) == 1 && bid == 10 && m.backup_started_ms == 1700000100000ull &&
+          strcmp(m.backup_dir, "/mnt/bk/run-10") == 0 && m.nbackup_vols == 2 && m.backup_vols[0] == 0 &&
+          m.backup_vols[1] == 1);
+
+    /* 4. BACKUP_PIN refusals (wrong id, id == 0, expires_ms == 0, volume not named in backup, unknown volume),
+     * valid pins (incl. P == 0), idempotent retry/renewal, and refusal of conflicting duplicate pins */
+    meta_copy(&prev, &m);
+    meta_op_backup_pin(&e, 0, 0, 0, 1700086500000ull);
+    meta_op_backup_pin(&e, 0, 10, 0, 0); /* expires_ms == 0 -> INVALID */
+    meta_op_backup_pin(&e, 0, 99, 0, 1700086500000ull);
+    meta_op_backup_pin(&e, 2, 10, 0, 1700086500000ull); /* v2 not in backup_vols */
+    meta_op_backup_pin(&e, 77, 10, 0, 1700086500000ull);
+    meta_op_backup_pin(&e, 0, 10, 0, 1700086500000ull); /* P == 0 is valid */
+    meta_op_backup_pin(&e, 1, 10, 12345, 1700086500000ull);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_INVALID && res[1] == META_ERR_INVALID &&
+          res[2] == META_ERR_STALE && res[3] == META_ERR_INVALID && res[4] == META_ERR_NOTFOUND && res[5] == META_OK &&
+          res[6] == META_OK);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(meta_volume_pinned(&m, 0) == 1 && meta_volume_pinned(&m, 1) == 1 && meta_volume_pinned(&m, 2) == 0);
+    CHECK(meta_volume(&m, 0)->backup_pin_id == 10 && meta_volume(&m, 0)->backup_pin_pos == 0 &&
+          meta_volume(&m, 1)->backup_pin_id == 10 && meta_volume(&m, 1)->backup_pin_pos == 12345 &&
+          meta_volume(&m, 1)->backup_pin_expires_ms == 1700086500000ull);
+
+    /* Duplicate BACKUP_PIN on (vol 1, id 10): same pos + equal/higher expires_ms allowed; different pos or shorter
+     * expires_ms refused with META_ERR_EXISTS */
+    meta_copy(&prev, &m);
+    meta_op_backup_pin(&e, 1, 10, 12345, 1700086500000ull); /* exact idempotent retry */
+    meta_op_backup_pin(&e, 1, 10, 12345, 1700086600000ull); /* renewal: extends expires_ms */
+    meta_op_backup_pin(&e, 1, 10, 99999, 1700086700000ull); /* different pos -> EXISTS */
+    meta_op_backup_pin(&e, 1, 10, 12345, 1700086550000ull); /* shorter expires_ms -> EXISTS */
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK && res[2] == META_ERR_EXISTS &&
+          res[3] == META_ERR_EXISTS);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(meta_volume(&m, 1)->backup_pin_id == 10 && meta_volume(&m, 1)->backup_pin_pos == 12345 &&
+          meta_volume(&m, 1)->backup_pin_expires_ms == 1700086600000ull);
+
+    /* 5. BACKUP_UNPIN: mismatched id MUST be refused (catches MUT(78) pinignored), matching id unpins */
+    meta_copy(&prev, &m);
+    meta_op_backup_unpin(&e, 0, 0);
+    meta_op_backup_unpin(&e, 0, 999); /* wrong id -> META_ERR_STALE */
+    meta_op_backup_unpin(&e, 2, 10);  /* v2 not pinned -> META_ERR_STATE */
+    meta_op_backup_unpin(&e, 77, 10); /* unknown vol -> META_ERR_NOTFOUND */
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_INVALID && res[1] == META_ERR_STALE &&
+          res[2] == META_ERR_STATE && res[3] == META_ERR_NOTFOUND);
+    CHECK(meta_volume_pinned(&m, 0) == 1 && meta_volume(&m, 0)->backup_pin_id == 10);
+    meta_op_backup_unpin(&e, 0, 10);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(meta_volume_pinned(&m, 0) == 0 && meta_volume(&m, 0)->backup_pin_id == 0 &&
+          meta_volume(&m, 0)->backup_pin_pos == 0 && meta_volume(&m, 0)->backup_pin_expires_ms == 0);
+    CHECK(meta_volume_pinned(&m, 1) == 1);
+
+    /* 6. BACKUP_DONE: wrong id refused; matching id clears remaining pins and sets last_backup_* */
+    meta_copy(&prev, &m);
+    meta_op_backup_done(&e, 999, 1700000200000ull);
+    meta_op_backup_done(&e, 10, 1700000200000ull);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_STALE && res[1] == META_OK);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(meta_backup_running(&m, &bid) == 0 && bid == 0);
+    CHECK(meta_volume_pinned(&m, 1) == 0 && meta_volume(&m, 1)->backup_pin_id == 0);
+    CHECK(meta_last_backup(&m, &bid, &bms) == 1 && bid == 10 && bms == 1700000200000ull);
+
+    /* Replaying last_backup_id (10) in BACKUP_START must be refused with META_ERR_EXISTS */
+    meta_op_backup_start(&e, 10, "/mnt/bk/replay-10", v01, 2, 1700000250000ull);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_EXISTS && meta_backup_running(&m, &bid) == 0);
+
+    /* 7. BACKUP_ABORT: clears pins and running backup, leaves last_backup_* unchanged */
+    meta_copy(&prev, &m);
+    meta_op_backup_start(&e, 20, "/mnt/bk/run-20", v01, 2, 1700000300000ull);
+    meta_op_backup_pin(&e, 0, 20, 500, 1700086700000ull);
+    meta_op_backup_pin(&e, 1, 20, 600, 1700086700000ull);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK && res[2] == META_OK);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(meta_volume_pinned(&m, 0) == 1 && meta_volume_pinned(&m, 1) == 1);
+    meta_copy(&prev, &m);
+    meta_op_backup_abort(&e, 99, "wrong");
+    meta_op_backup_abort(&e, 20, "bad\x01reason");
+    meta_op_backup_abort(&e, 20, "operator cancelled");
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_STALE && res[1] == META_ERR_INVALID &&
+          res[2] == META_OK);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(meta_backup_running(&m, &bid) == 0 && meta_volume_pinned(&m, 0) == 0 && meta_volume_pinned(&m, 1) == 0);
+    CHECK(meta_last_backup(&m, &bid, &bms) == 1 && bid == 10 && bms == 1700000200000ull);
+
+    /* 8. RESTORE_BEGIN on a non-empty cluster MUST be refused (catches MUT(79) restorenonempty) */
+    uint8_t src_uuid[16] = {0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    uint8_t zero_uuid[16] = {0};
+    meta_op_restore_begin(&e, src_uuid, 77);
+    meta_op_restore_end(&e);
+    struct meta_volume_add va;
+    fill_vol_add(&va, META_VOL_REPLICATED, 9, "v9", 1, rep3, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+    meta_op_volume_restore(&e, &va);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_STATE && res[1] == META_ERR_STATE &&
+          res[2] == META_ERR_STATE);
+    CHECK(m.restore_active == 0 && meta_restored_from(&m, ruuid, &rid) == 0);
+    /* Non-empty RESTORE_END body must return META_ERR_FORMAT even when !restore_active */
+    {
+        uint8_t bad_end[8 + 5 + 1];
+        memcpy(bad_end, "TMEB", 4);
+        uint32_t one = 1;
+        memcpy(bad_end + 4, &one, 4);
+        bad_end[8] = META_OP_RESTORE_END;
+        memcpy(bad_end + 9, &one, 4);
+        bad_end[13] = 0x42;
+        CHECK(meta_apply(&m, m.applied + 1, 1, bad_end, sizeof bad_end, res, 1) == META_ERR_FORMAT);
+    }
+    meta_free(&m);
+
+    /* 9. Fresh empty cluster: RESTORE_BEGIN -> VOLUME_RESTORE (EC + replicas, out-of-order numbers) -> RESTORE_END */
+    init_cluster(&m, &e, META_MODE_REPLICATED, 6);
+    /* Refusals: zero backup_id, zero from_uuid, from_uuid == m.uuid */
+    meta_op_restore_begin(&e, src_uuid, 0);
+    meta_op_restore_begin(&e, zero_uuid, 77);
+    meta_op_restore_begin(&e, m.uuid, 77);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_INVALID && res[1] == META_ERR_INVALID &&
+          res[2] == META_ERR_INVALID);
+    /* Valid RESTORE_BEGIN on empty cluster; second RESTORE_BEGIN refused; BACKUP_START and VOLUME_ADD refused */
+    meta_copy(&prev, &m);
+    meta_op_restore_begin(&e, src_uuid, 77);
+    meta_op_restore_begin(&e, src_uuid, 78);
+    meta_op_backup_start(&e, 1, "/mnt/bk", NULL, 0, 1000);
+    vol_add(&e, META_VOL_REPLICATED, 0, "normal", 1, rep3, 3);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_ERR_STATE &&
+          res[2] == META_ERR_STATE && res[3] == META_ERR_STATE);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(m.restore_active == 1 && meta_restored_from(&m, ruuid, &rid) == 1 && rid == 77 &&
+          memcmp(ruuid, src_uuid, 16) == 0);
+
+    /* Restore volume 5 (EC 4+2) first, then volume 2 (replicas=3, out-of-order!) */
+    meta_copy(&prev, &m);
+    fill_vol_add(&va, META_VOL_REPLICATED, 5, "ec5", 2, rep3, 3, META_RED_EC, 4, 2, st6, 6);
+    meta_op_volume_restore(&e, &va);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(m.next_volume == 6 && meta_volume(&m, 5) && meta_volume(&m, 5)->gc_suspended == 1 &&
+          meta_volume(&m, 5)->gc_gen == 0);
+
+    /* Snapshot v14 round-trip while restore_active == 1 */
+    {
+        uint8_t *img = NULL;
+        size_t len = 0;
+        CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
+        struct meta_state back;
+        meta_init(&back);
+        CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
+        CHECK(back.restore_active == 1 && back.restored_from_id == 77 &&
+              memcmp(back.restored_from_uuid, src_uuid, 16) == 0);
+        meta_free(&back);
+        free(img);
+    }
+
+    meta_copy(&prev, &m);
+    fill_vol_add(&va, META_VOL_REPLICATED, 2, "rep2", 1, rep3, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+    meta_op_volume_restore(&e, &va);
+    /* Refusals: duplicate number, duplicate name, invalid member */
+    fill_vol_add(&va, META_VOL_REPLICATED, 5, "dupnum", 1, rep3, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+    meta_op_volume_restore(&e, &va);
+    fill_vol_add(&va, META_VOL_REPLICATED, 3, "ec5", 1, rep3, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+    meta_op_volume_restore(&e, &va);
+    uint32_t badrep[3] = {1, 2, 99};
+    fill_vol_add(&va, META_VOL_REPLICATED, 3, "badm", 1, badrep, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+    meta_op_volume_restore(&e, &va);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_ERR_EXISTS &&
+          res[2] == META_ERR_EXISTS && res[3] == META_ERR_INVALID);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(m.nvolumes == 2 && m.volumes[0].number == 2 && m.volumes[1].number == 5 && m.next_volume == 6);
+    CHECK(meta_volume(&m, 2)->gc_suspended == 1 && meta_volume(&m, 5)->gc_suspended == 1);
+
+    /* RESTORE_END keeps restored_from_* permanently; VOLUME_RESTORE and second RESTORE_BEGIN now refused */
+    meta_copy(&prev, &m);
+    meta_op_restore_end(&e);
+    meta_op_restore_end(&e);
+    fill_vol_add(&va, META_VOL_REPLICATED, 7, "late", 1, rep3, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+    meta_op_volume_restore(&e, &va);
+    meta_op_restore_begin(&e, src_uuid, 78);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_ERR_STATE &&
+          res[2] == META_ERR_STATE && res[3] == META_ERR_STATE);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(m.restore_active == 0 && meta_restored_from(&m, ruuid, &rid) == 1 && rid == 77 &&
+          memcmp(ruuid, src_uuid, 16) == 0);
+
+    /* Normal VOLUME_ADD works after RESTORE_END only at number >= next_volume (6); GC_RESUME clears gc_suspended */
+    meta_copy(&prev, &m);
+    vol_add(&e, META_VOL_REPLICATED, 4, "too-low", 1, rep3, 3);
+    vol_add(&e, META_VOL_REPLICATED, 6, "post6", 1, rep3, 3);
+    meta_op_gc_resume(&e, 2);
+    meta_op_gc_resume(&e, 5);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_ERR_EXISTS && res[1] == META_OK &&
+          res[2] == META_OK && res[3] == META_OK);
+    CHECK(meta_check_step(&prev, &m, why, sizeof why) == 0);
+    meta_free(&prev);
+    CHECK(m.next_volume == 7 && !meta_volume(&m, 2)->gc_suspended && meta_volume(&m, 2)->gc_gen == 1 &&
+          !meta_volume(&m, 5)->gc_suspended && meta_volume(&m, 5)->gc_gen == 1 && !meta_volume(&m, 6)->gc_suspended);
+
+    /* 10. Snapshot v14 round-trip with backup + pin + last_backup + restored_from, plus corruption-before-META_ERR_LEVEL */
+    uint32_t v25[2] = {2, 5};
+    meta_op_backup_start(&e, 30, "/mnt/bk/run-30", v25, 2, 1700000500000ull);
+    meta_op_backup_done(&e, 30, 1700000550000ull);
+    meta_op_backup_start(&e, 31, "/mnt/bk/run-31", v25, 2, 1700000600000ull);
+    meta_op_backup_pin(&e, 5, 31, 8192, 1700087000000ull);
+    CHECK(apply1(&m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK && res[2] == META_OK &&
+          res[3] == META_OK);
+    {
+        uint8_t *img = NULL;
+        size_t len = 0;
+        CHECK(meta_snapshot_encode(&m, &img, &len) == META_OK);
+        CHECK(meta_snapshot_version(img, len) == 14);
+        struct meta_state back;
+        meta_init(&back);
+        CHECK(meta_snapshot_decode(&back, img, len) == META_OK && meta_hash(&back) == meta_hash(&m));
+        CHECK(meta_backup_running(&back, &bid) == 1 && bid == 31 && meta_volume_pinned(&back, 5) == 1 &&
+              meta_volume_pinned(&back, 2) == 0 && meta_last_backup(&back, &bid, &bms) == 1 && bid == 30 &&
+              bms == 1700000550000ull && meta_restored_from(&back, ruuid, &rid) == 1 && rid == 77);
+        /* v13 snapshot must be refused while naming version 13 */
+        uint8_t *v13 = malloc(len);
+        memcpy(v13, img, len);
+        uint32_t thirteen = 13;
+        memcpy(v13 + 4, &thirteen, 4);
+        uint32_t crc = iso_crc32c(0, v13, len - 4);
+        memcpy(v13 + len - 4, &crc, 4);
+        CHECK(meta_snapshot_version(v13, len) == 13 && meta_snapshot_decode(&back, v13, len) == META_ERR_FORMAT);
+        free(v13);
+        free(img);
+
+        /* Structural invalidity in P3 fields MUST return META_ERR_FORMAT even when level > max_level */
+        struct meta_state bad;
+        meta_copy(&bad, &m);
+        bad.level = 99;
+        bad.backup_id = 0; /* leaves v5 with orphan backup_pin_id == 31 and non-empty backup_dir */
+        CHECK(meta_snapshot_encode(&bad, &img, &len) == META_OK);
+        CHECK(meta_snapshot_decode(&back, img, len) == META_ERR_FORMAT);
+        free(img);
+        meta_free(&bad);
+
+        meta_copy(&bad, &m);
+        bad.level = 99;
+        bad.next_volume = 5; /* v5 has number == next_volume */
+        CHECK(meta_snapshot_encode(&bad, &img, &len) == META_OK);
+        CHECK(meta_snapshot_decode(&back, img, len) == META_ERR_FORMAT);
+        free(img);
+        meta_free(&bad);
+
+        meta_copy(&bad, &m);
+        bad.level = 99;
+        bad.restored_from_id = 0; /* non-zero restored_from_uuid without id */
+        CHECK(meta_snapshot_encode(&bad, &img, &len) == META_OK);
+        CHECK(meta_snapshot_decode(&back, img, len) == META_ERR_FORMAT);
+        free(img);
+        meta_free(&bad);
+
+        meta_copy(&bad, &m);
+        bad.level = 99;
+        ((struct meta_volume *)meta_volume(&bad, 5))->backup_pin_expires_ms = 0; /* pin with expires_ms == 0 */
+        CHECK(meta_snapshot_encode(&bad, &img, &len) == META_OK);
+        CHECK(meta_snapshot_decode(&back, img, len) == META_ERR_FORMAT);
+        free(img);
+        meta_free(&bad);
+
+        meta_free(&back);
+    }
+
+    /* 11. Negative tests of meta_check_step for every P3 invariant */
+    {
+        struct meta_state bad;
+        /* Pin without running backup */
+        meta_copy(&bad, &m);
+        bad.backup_id = 0;
+        memset(bad.backup_dir, 0, sizeof bad.backup_dir);
+        bad.backup_started_ms = 0;
+        free(bad.backup_vols);
+        bad.backup_vols = NULL;
+        bad.nbackup_vols = 0;
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+
+        /* Pin with expires_ms == 0 */
+        meta_copy(&bad, &m);
+        ((struct meta_volume *)meta_volume(&bad, 5))->backup_pin_expires_ms = 0;
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+
+        /* Pin with mismatched id */
+        meta_copy(&bad, &m);
+        ((struct meta_volume *)meta_volume(&bad, 5))->backup_pin_id = 999;
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+
+        /* Pin on volume not named by running backup */
+        meta_copy(&bad, &m);
+        ((struct meta_volume *)meta_volume(&bad, 6))->backup_pin_id = 31;
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+
+        /* next_volume <= max(v->number) */
+        meta_copy(&bad, &m);
+        bad.next_volume = 6; /* v6 has number 6 */
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+
+        /* restored_from_id cleared/changed */
+        meta_copy(&bad, &m);
+        bad.restored_from_id = 78;
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+
+        /* restore restarted after RESTORE_END */
+        meta_copy(&bad, &m);
+        bad.backup_id = 0;
+        memset(bad.backup_dir, 0, sizeof bad.backup_dir);
+        bad.backup_started_ms = 0;
+        free(bad.backup_vols);
+        bad.backup_vols = NULL;
+        bad.nbackup_vols = 0;
+        ((struct meta_volume *)meta_volume(&bad, 5))->backup_pin_id = 0;
+        ((struct meta_volume *)meta_volume(&bad, 5))->backup_pin_pos = 0;
+        ((struct meta_volume *)meta_volume(&bad, 5))->backup_pin_expires_ms = 0;
+        bad.restore_active = 1;
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+    }
+    meta_free(&m);
+
+    /* Direct meta_check_step check: restore beginning on non-empty cluster, and restored vol without gc_suspended */
+    {
+        struct meta_state m2, bad;
+        init_cluster(&m2, &e, META_MODE_REPLICATED, 3);
+        vol_add(&e, META_VOL_REPLICATED, 0, "pre", 1, rep3, 3);
+        CHECK(apply1(&m2, &e, res, 16) == META_OK && res[0] == META_OK);
+        meta_copy(&bad, &m2);
+        bad.restore_active = 1;
+        memcpy(bad.restored_from_uuid, src_uuid, 16);
+        bad.restored_from_id = 55;
+        CHECK(meta_check_step(&m2, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+        meta_free(&m2);
+
+        init_cluster(&m2, &e, META_MODE_REPLICATED, 3);
+        meta_op_restore_begin(&e, src_uuid, 55);
+        CHECK(apply1(&m2, &e, res, 16) == META_OK && res[0] == META_OK);
+        meta_copy(&prev, &m2);
+        fill_vol_add(&va, META_VOL_REPLICATED, 3, "r3", 1, rep3, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+        meta_op_volume_restore(&e, &va);
+        CHECK(apply1(&m2, &e, res, 16) == META_OK && res[0] == META_OK);
+        meta_copy(&bad, &m2);
+        ((struct meta_volume *)meta_volume(&bad, 3))->gc_suspended = 0;
+        CHECK(meta_check_step(&prev, &bad, why, sizeof why) == -1);
+        meta_free(&bad);
+        meta_free(&prev);
+        meta_free(&m2);
+    }
+
+    /* 12. Metadata-only backup (nvolumes == 0) on empty cluster + shared mode restore */
+    {
+        struct meta_state sm;
+        init_cluster(&sm, &e, META_MODE_SHARED, 3);
+        meta_op_backup_start(&e, 40, "/mnt/bk/empty", NULL, 0, 1700000700000ull);
+        meta_op_backup_done(&e, 40, 1700000705000ull);
+        meta_op_restore_begin(&e, src_uuid, 88);
+        fill_vol_add(&va, META_VOL_SHARED, 3, "sh3", 1, rep3, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+        meta_op_volume_restore(&e, &va);
+        meta_op_restore_end(&e);
+        CHECK(apply1(&sm, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK && res[2] == META_OK &&
+              res[3] == META_OK && res[4] == META_OK);
+        CHECK(sm.next_volume == 4 && meta_volume(&sm, 3)->gc_suspended == 1 &&
+              meta_last_backup(&sm, &bid, &bms) == 1 && bid == 40 &&
+              meta_restored_from(&sm, ruuid, &rid) == 1 && rid == 88);
+        meta_free(&sm);
+    }
+
+    meta_entry_free(&e);
+}
+
 /* Deterministic state used to produce and verify tests/data/meta-snap-vN.bin (fixed uuid, members, disks, volumes,
- * slots, users, and one prepared member). */
+ * slots, users, one prepared member, restore provenance, last backup, and active backup with pin). */
 static void build_golden_state(struct meta_state *m)
 {
     struct meta_entry e;
@@ -3588,6 +4057,8 @@ static void build_golden_state(struct meta_state *m)
     int res[16];
     uint8_t uuid[16] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
                         0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+    uint8_t src_uuid[16] = {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                            0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
     uint32_t triple[3];
     meta_build_triple(triple);
 
@@ -3630,12 +4101,20 @@ static void build_golden_state(struct meta_state *m)
     meta_op_node_hold(&e, 6, 1700001800000ull, 1700000005000ull);
     CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK);
 
-    /* Volumes: v0 (replicas=3) and v1 (ec=4+2) */
+    /* Restored volumes: v0 (replicas=3) and v1 (ec=4+2), then resume GC on v0 */
     uint32_t rep_nodes[3] = {1, 2, 3};
     uint32_t ec_stripe[6] = {1, 2, 3, 4, 5, 6};
-    vol_add(&e, META_VOL_REPLICATED, 0, "v0", 1, rep_nodes, 3);
-    ec_add(&e, 1, "v1", 2, rep_nodes, 3, META_VOL_REPLICATED, 4, 2, ec_stripe, 6);
-    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK);
+    struct meta_volume_add va0, va1;
+    fill_vol_add(&va0, META_VOL_REPLICATED, 0, "v0", 1, rep_nodes, 3, META_RED_REPLICAS, 0, 0, NULL, 0);
+    fill_vol_add(&va1, META_VOL_REPLICATED, 1, "v1", 2, rep_nodes, 3, META_RED_EC, 4, 2, ec_stripe, 6);
+    meta_op_restore_begin(&e, src_uuid, 42);
+    meta_op_volume_restore(&e, &va0);
+    meta_op_volume_restore(&e, &va1);
+    meta_op_restore_end(&e);
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK && res[2] == META_OK &&
+          res[3] == META_OK);
+    meta_op_gc_resume(&e, 0);
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK);
 
     /* Slots: [0..32767] -> v0, [32768..65535] -> v1, plus a pending move on slot 42 */
     meta_op_slot_home(&e, 0, 32768, 0);
@@ -3653,6 +4132,15 @@ static void build_golden_state(struct meta_state *m)
     /* One prepared member (node 2, prepared by node 1) */
     meta_op_node_prepare(&e, 2, 1700001800000ull, triple, 1);
     CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK);
+
+    /* One completed backup (100) and one active backup (101) with v1 pinned */
+    uint32_t bvols[2] = {0, 1};
+    meta_op_backup_start(&e, 100, "/backup/golden-prev", bvols, 2, 1700000010000ull);
+    meta_op_backup_done(&e, 100, 1700000020000ull);
+    meta_op_backup_start(&e, 101, "/backup/golden-curr", bvols, 2, 1700000030000ull);
+    meta_op_backup_pin(&e, 1, 101, 4096, 1700086430000ull);
+    CHECK(apply1(m, &e, res, 16) == META_OK && res[0] == META_OK && res[1] == META_OK && res[2] == META_OK &&
+          res[3] == META_OK);
 
     meta_entry_free(&e);
 }
@@ -3780,6 +4268,21 @@ static void test_golden_snapshot(const char *argv0)
     CHECK(tr[0] == btr[0] && tr[1] == btr[1] && tr[2] == btr[2]);
     CHECK(meta_prepared(&dec, &pn, &pu, ptr) == 1 && pn == 2 && pu == 1700001800000ull && ptr[0] == btr[0] &&
           ptr[1] == btr[1] && ptr[2] == btr[2] && dec.prepared_by == 1);
+    uint64_t gbid = 0, gbms = 0, grid = 0;
+    uint8_t gruuid[16] = {0};
+    uint8_t want_src[16] = {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                            0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+    CHECK(meta_restored_from(&dec, gruuid, &grid) == 1 && grid == 42 && memcmp(gruuid, want_src, 16) == 0 &&
+          dec.restore_active == 0);
+    CHECK(meta_last_backup(&dec, &gbid, &gbms) == 1 && gbid == 100 && gbms == 1700000020000ull);
+    CHECK(meta_backup_running(&dec, &gbid) == 1 && gbid == 101 && strcmp(dec.backup_dir, "/backup/golden-curr") == 0 &&
+          dec.backup_started_ms == 1700000030000ull && dec.nbackup_vols == 2 && dec.backup_vols[0] == 0 &&
+          dec.backup_vols[1] == 1);
+    CHECK(meta_volume_pinned(&dec, 0) == 0 && meta_volume_pinned(&dec, 1) == 1 &&
+          meta_volume(&dec, 1)->backup_pin_pos == 4096 &&
+          meta_volume(&dec, 1)->backup_pin_expires_ms == 1700086430000ull);
+    CHECK(!meta_volume(&dec, 0)->gc_suspended && meta_volume(&dec, 0)->gc_gen == 1 &&
+          meta_volume(&dec, 1)->gc_suspended == 1);
 
     /* Re-encode must be byte-identical to the golden file on disk */
     uint8_t *reenc = NULL;
@@ -3787,7 +4290,7 @@ static void test_golden_snapshot(const char *argv0)
     CHECK(meta_snapshot_encode(&dec, &reenc, &reenc_len) == META_OK);
     CHECK(reenc_len == (size_t)sz && memcmp(reenc, raw, reenc_len) == 0);
 
-    /* Patching the golden snapshot to v12 (META_SNAP_VERSION - 1) must be refused while naming both versions */
+    /* Patching the golden snapshot to v13 (META_SNAP_VERSION - 1) must be refused while naming both versions */
     uint8_t *old = malloc((size_t)sz);
     memcpy(old, raw, (size_t)sz);
     uint32_t oldv = META_SNAP_VERSION - 1;
@@ -3797,6 +4300,26 @@ static void test_golden_snapshot(const char *argv0)
     CHECK(meta_snapshot_version(old, (size_t)sz) == oldv);
     CHECK(meta_snapshot_decode(&dec, old, (size_t)sz) == META_ERR_FORMAT);
     free(old);
+
+    /* The previous v13 golden snapshot file must remain intact and be refused while naming version 13 */
+    snprintf(gpath, sizeof gpath, "%s/meta-snap-v13.bin", ddir);
+    FILE *f13 = fopen(gpath, "rb");
+    CHECK(f13 != NULL);
+    if (f13) {
+        fseek(f13, 0, SEEK_END);
+        long sz13 = ftell(f13);
+        fseek(f13, 0, SEEK_SET);
+        CHECK(sz13 > 28);
+        if (sz13 > 28) {
+            uint8_t *raw13 = malloc((size_t)sz13);
+            CHECK(raw13 != NULL && fread(raw13, 1, (size_t)sz13, f13) == (size_t)sz13);
+            CHECK(meta_snapshot_version(raw13, (size_t)sz13) == 13);
+            CHECK(meta_snapshot_decode(&dec, raw13, (size_t)sz13) == META_ERR_FORMAT);
+            free(raw13);
+        }
+        fclose(f13);
+    }
+
     free(reenc);
     free(raw);
     meta_free(&dec);
@@ -5009,6 +5532,10 @@ struct msim {
     int upgraded;
     uint64_t cv_raises;
     uint64_t prep_ops;
+    /* P3 backup/restore simulation counters */
+    uint64_t bk_seq;
+    uint64_t bk_ops;
+    uint64_t restore_ops;
 };
 
 static uint32_t sim_member_max_level(const void *ctx, uint32_t node_id)
@@ -5228,6 +5755,12 @@ static void check_one_op(struct msim *s, struct snode *nd, uint64_t index, uint3
     if (kind == META_OP_GC_SUSPEND && !(meta_volume(at, number) && meta_volume(at, number)->gc_suspended))
         sim_fail(s, "node %u, index %" PRIu64 ": GC_SUSPEND of volume %u left orphan collection on", nd->id, index,
                  number);
+    if (kind == META_OP_VOLUME_RESTORE) {
+        const struct meta_volume *v = meta_volume(at, number);
+        if (!pre->restore_active || !v || !v->gc_suspended || at->next_volume <= number)
+            sim_fail(s, "node %u, index %" PRIu64 ": VOLUME_RESTORE of volume %u violated restore invariants", nd->id,
+                     index, number);
+    }
     char why[256];
     if ((setop || kind == META_OP_VOLUME_LEADER || kind == META_OP_ISR_CHANGE || kind == META_OP_VOLUME_ADD ||
          kind == META_OP_STRIPE_SET || kind == META_OP_STRIPE_WHOLE || kind == META_OP_GC_SUSPEND ||
@@ -5236,7 +5769,10 @@ static void check_one_op(struct msim *s, struct snode *nd, uint64_t index, uint3
          kind == META_OP_VOLUME_CONV_STEP || kind == META_OP_VOLUME_CONV_CANCEL || kind == META_OP_VOLUME_LIVE_OBJS ||
          kind == META_OP_STORE_ADD || kind == META_OP_STORE_CLASS || kind == META_OP_STORE_STATE ||
          kind == META_OP_MEMBER_ROLE || kind == META_OP_SETTINGS || kind == META_OP_CLUSTER_VERSION ||
-         kind == META_OP_NODE_PREPARE || kind == META_OP_NODE_PREPARE_END) &&
+         kind == META_OP_NODE_PREPARE || kind == META_OP_NODE_PREPARE_END || kind == META_OP_BACKUP_START ||
+         kind == META_OP_BACKUP_PIN || kind == META_OP_BACKUP_UNPIN || kind == META_OP_BACKUP_DONE ||
+         kind == META_OP_BACKUP_ABORT || kind == META_OP_RESTORE_BEGIN || kind == META_OP_VOLUME_RESTORE ||
+         kind == META_OP_RESTORE_END) &&
         meta_check_step(pre, at, why, sizeof why))
         sim_fail(s, "node %u, index %" PRIu64 ", op %u (kind %u) on its own: %s", nd->id, index, k, kind, why);
 }
@@ -5428,6 +5964,50 @@ static void check_named(struct msim *s, struct snode *nd, const struct meta_stat
                 sim_fail(s, "node %u, index %" PRIu64 ": NODE_PREPARE_END for %u applied while prepared is %u",
                          nd->id, e->index, nid, at.prepared_node);
         }
+        if (kind == META_OP_VOLUME_ADD && ok && at.restore_active)
+            sim_fail(s, "node %u, index %" PRIu64 ": VOLUME_ADD applied while restore_active == 1", nd->id, e->index);
+        if (kind == META_OP_BACKUP_START && ok) {
+            if (at.restore_active || at.backup_id != 0)
+                sim_fail(s, "node %u, index %" PRIu64 ": BACKUP_START applied illegally (running %" PRIu64 ", restore %u)",
+                         nd->id, e->index, at.backup_id, at.restore_active);
+            s->bk_ops++;
+        }
+        if (kind == META_OP_BACKUP_PIN && n >= 28 && ok) {
+            uint32_t vol = rd32(b);
+            uint64_t id = rd64(b + 4);
+            uint64_t pos = rd64(b + 12);
+            uint64_t exp = rd64(b + 20);
+            const struct meta_volume *v = meta_volume(&at, vol);
+            if (!id || !exp || !at.backup_id || at.backup_id != id || !v ||
+                (v->backup_pin_id &&
+                 (v->backup_pin_id != id || pos != v->backup_pin_pos || exp < v->backup_pin_expires_ms)))
+                sim_fail(s, "node %u, index %" PRIu64 ": BACKUP_PIN vol %u id %" PRIu64 " applied illegally against %" PRIu64,
+                         nd->id, e->index, vol, id, at.backup_id);
+        }
+        if (kind == META_OP_BACKUP_UNPIN && n >= 12 && ok) {
+            uint32_t vol = rd32(b);
+            uint64_t id = rd64(b + 4);
+            const struct meta_volume *v = meta_volume(&at, vol);
+            if (!id || !v || !v->backup_pin_id || v->backup_pin_id != id)
+                sim_fail(s, "node %u, index %" PRIu64 ": BACKUP_UNPIN vol %u id %" PRIu64 " applied against pin %" PRIu64,
+                         nd->id, e->index, vol, id, v ? v->backup_pin_id : 0);
+        }
+        if ((kind == META_OP_BACKUP_DONE || kind == META_OP_BACKUP_ABORT) && n >= 10 && ok) {
+            uint64_t id = rd64(b);
+            if (!id || !at.backup_id || at.backup_id != id)
+                sim_fail(s, "node %u, index %" PRIu64 ": BACKUP_%s id %" PRIu64 " applied against running %" PRIu64,
+                         nd->id, e->index, kind == META_OP_BACKUP_DONE ? "DONE" : "ABORT", id, at.backup_id);
+        }
+        if (kind == META_OP_RESTORE_BEGIN && n >= 24 && ok) {
+            if (at.nvolumes != 0 || at.restore_active || at.restored_from_id || at.backup_id)
+                sim_fail(s, "node %u, index %" PRIu64 ": RESTORE_BEGIN applied illegally (nvolumes %u, active %u, from %"
+                         PRIu64 ")", nd->id, e->index, at.nvolumes, at.restore_active, at.restored_from_id);
+            s->restore_ops++;
+        }
+        if (kind == META_OP_VOLUME_RESTORE && ok && !at.restore_active)
+            sim_fail(s, "node %u, index %" PRIu64 ": VOLUME_RESTORE applied while restore_active == 0", nd->id, e->index);
+        if (kind == META_OP_RESTORE_END && ok && !at.restore_active)
+            sim_fail(s, "node %u, index %" PRIu64 ": RESTORE_END applied while restore_active == 0", nd->id, e->index);
         if (ok) { /* the state the next op meets */
             uint8_t one[8 + 5 + 4096];
             if (5 + (size_t)n <= sizeof one - 8) {
@@ -5791,7 +6371,46 @@ static void propose(struct msim *s, struct snode *nd)
             continue;
         }
         int shared = m->mode == META_MODE_SHARED;
-        unsigned what = (unsigned)rnd(s, 0, 16);
+        /* P3: on 1/4 of seeds, restore into the fresh empty cluster right after members form (RESTORE_BEGIN ->
+         * out-of-order VOLUME_RESTORE -> RESTORE_END), verifying restore invariants under crashes and snapshots. */
+        if ((s->seed & 3) == 1 && m->nmembers >= 3 && m->nvolumes == 0 && !m->restored_from_id && !m->restore_active &&
+            !m->backup_id) {
+            uint8_t src_uuid[16] = {0x77, (uint8_t)(s->seed & 0xff), 0x33, 1};
+            meta_op_restore_begin(&e, src_uuid, 1000 + s->seed);
+            break;
+        }
+        if (m->restore_active) {
+            uint32_t comp[16], ncomp = 0, stor[16], nstor = 0;
+            for (uint32_t j = 0; j < m->nmembers && ncomp < 16; j++) {
+                const struct meta_member *mj = &m->members[j];
+                if (mj->state < META_OUT && (mj->flags & META_MF_VOLUMES_OK) &&
+                    (mj->ndisks == 0 || (meta_member_effective_cap(mj) & META_CAP_COMPUTE)))
+                    comp[ncomp++] = mj->id;
+                if (mj->state < META_OUT && (mj->ndisks == 0 || (meta_member_effective_cap(mj) & META_CAP_STORAGE)))
+                    stor[nstor++] = mj->id;
+            }
+            if (m->nvolumes < 2 && ncomp >= 3) {
+                uint32_t vnum = m->nvolumes == 0 ? 5u : 2u;
+                char vname[16];
+                snprintf(vname, sizeof vname, "rv%u", vnum);
+                struct meta_volume_add va;
+                if (!shared && vnum == 5u && nstor >= 3) {
+                    fill_vol_add(&va, META_VOL_REPLICATED, vnum, vname, 1, comp, 3, META_RED_EC, 2, 1, stor, 3);
+                } else {
+                    fill_vol_add(&va, shared ? META_VOL_SHARED : META_VOL_REPLICATED, vnum, vname, 1, comp, 3,
+                                 META_RED_REPLICAS, 0, 0, NULL, 0);
+                }
+                meta_op_volume_restore(&e, &va);
+                if (rnd(s, 0, 2) == 0)
+                    vol_add(&e, shared ? META_VOL_SHARED : META_VOL_REPLICATED, m->next_volume, "badadd", 1, comp, 3);
+                else if (rnd(s, 0, 2) == 0)
+                    meta_op_backup_start(&e, ++s->bk_seq, "/bk/during-restore", NULL, 0, 1000000ull);
+            } else {
+                meta_op_restore_end(&e);
+            }
+            break;
+        }
+        unsigned what = (unsigned)rnd(s, 0, 17);
         const struct meta_volume *v = m->nvolumes ? &m->volumes[rnd(s, 0, m->nvolumes - 1)] : NULL;
         int stale = rnd(s, 0, 9) == 0; /* the epoch a stale proposer would name */
         if (what == 0 && m->nmembers < 8) {
@@ -6354,6 +6973,56 @@ static void propose(struct msim *s, struct snode *nd)
                                                                 : m->members[rnd(s, 0, m->nmembers - 1)].id;
                 meta_op_node_prepare_end(&e, tid, (uint8_t)rnd(s, 0, META_PREP_END_LAST));
             }
+        } else if (what == 16 && m->nvolumes > 0) {
+            /* P3: BACKUP_START / PIN / UNPIN (including mismatched id -> catches pinignored) / DONE / ABORT, plus
+             * RESTORE_BEGIN on a non-empty cluster (-> catches restorenonempty) and VOLUME_RESTORE outside restore. */
+            unsigned bact = (unsigned)rnd(s, 0, 7);
+            uint64_t clk = 1000000ull + s->now / 1000000ull;
+            if (!m->backup_id) {
+                if (bact <= 4) {
+                    uint32_t bvols[SIM_VOLS + 4];
+                    uint32_t nbv = 0;
+                    for (uint32_t j = 0; j < m->nvolumes && nbv < SIM_VOLS + 4; j++)
+                        if (j == 0 || rnd(s, 0, 1))
+                            bvols[nbv++] = m->volumes[j].number;
+                    meta_op_backup_start(&e, ++s->bk_seq, "/bk/sim", bvols, nbv, clk);
+                } else if (bact == 5) {
+                    /* Non-empty cluster RESTORE_BEGIN must be refused (catches MUT(79) restorenonempty) */
+                    uint8_t src_uuid[16] = {0x66, 0x77, 0x88, (uint8_t)(s->seed & 0xff)};
+                    meta_op_restore_begin(&e, src_uuid, 9000 + ++s->bk_seq);
+                } else if (bact == 6) {
+                    uint32_t nodes[1] = {m->members[0].id};
+                    struct meta_volume_add va;
+                    fill_vol_add(&va, shared ? META_VOL_SHARED : META_VOL_REPLICATED, m->next_volume + 5, "badrest", 1,
+                                 nodes, 1, META_RED_REPLICAS, 0, 0, NULL, 0);
+                    meta_op_volume_restore(&e, &va);
+                } else {
+                    meta_op_backup_pin(&e, v->number, 1, clk, clk + 86400000ull);
+                }
+            } else {
+                const struct meta_volume *pv = NULL;
+                for (uint32_t j = 0; j < m->nvolumes; j++)
+                    if (m->volumes[j].backup_pin_id) {
+                        pv = &m->volumes[j];
+                        break;
+                    }
+                if (bact <= 2 && m->nbackup_vols > 0) {
+                    uint32_t tv = m->backup_vols[rnd(s, 0, m->nbackup_vols - 1)];
+                    uint64_t use_id = rnd(s, 0, 5) == 0 ? m->backup_id + 1 : m->backup_id;
+                    meta_op_backup_pin(&e, tv, use_id, s->now / 1000000ull, clk + 86400000ull);
+                } else if (bact <= 4 && pv) {
+                    /* Half the time unpin with wrong backup id (catches MUT(78) pinignored in --sim-only) */
+                    uint64_t use_id = rnd(s, 0, 1) == 0 ? pv->backup_pin_id + 1 : pv->backup_pin_id;
+                    meta_op_backup_unpin(&e, pv->number, use_id);
+                } else if (bact == 5) {
+                    uint32_t bvols[1] = {v->number};
+                    meta_op_backup_start(&e, ++s->bk_seq, "/bk/dup", bvols, 1, clk);
+                } else if (bact == 6) {
+                    meta_op_backup_done(&e, m->backup_id, clk);
+                } else {
+                    meta_op_backup_abort(&e, m->backup_id, "sim abort");
+                }
+            }
         } else {
             char name[16];
             snprintf(name, sizeof name, "u%u", (unsigned)rnd(s, 0, 5));
@@ -6691,6 +7360,10 @@ int main(int argc, char **argv)
                 mutant = 76;
             else if (!strcmp(mn, "metapreparetwo"))
                 mutant = 77;
+            else if (!strcmp(mn, "pinignored"))
+                mutant = 78;
+            else if (!strcmp(mn, "restorenonempty"))
+                mutant = 79;
             else
                 mutant = atoi(mn);
         } else if (!strcmp(argv[i], "--sim-only")) /* the simulator's checker alone, to see it catch a planted bug */
@@ -6728,6 +7401,7 @@ int main(int argc, char **argv)
         test_r13_meta();
         test_r14_settings();
         test_p1_meta();
+        test_p3_meta();
         test_golden_snapshot(argv[0]);
         test_shared();
         test_users();
