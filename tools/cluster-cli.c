@@ -1618,13 +1618,6 @@ static void print_status_summary_text(const struct cluster_status *st)
     meta_init(&m);
     if (!st->image_len || meta_snapshot_decode(&m, st->image, st->image_len) != META_OK) {
         printf("cluster %s\n", st->image_len ? "(the state does not decode)" : "(no state yet)");
-        uint8_t rfu[16];
-        uint64_t rfid = 0;
-        if (meta_restored_from(&m, rfu, &rfid)) {
-            char rfu_hex[33];
-            hex16(rfu, rfu_hex);
-            printf("restored_from %s backup %" PRIu64 "%s\n", rfu_hex, rfid, m.restore_active ? " (restoring)" : "");
-        }
         meta_free(&m);
         return;
     }
@@ -1642,6 +1635,13 @@ static void print_status_summary_text(const struct cluster_status *st)
                                                           : "lease",
                m.set.read_barrier ? "on" : "off", m.set.lease_s, m.restore_gen);
     if (m.initialised) {
+        uint8_t rfu[16];
+        uint64_t rfid = 0;
+        if (meta_restored_from(&m, rfu, &rfid)) {
+            char rfu_hex[33];
+            hex16(rfu, rfu_hex);
+            printf("restored_from %s backup %" PRIu64 "%s\n", rfu_hex, rfid, m.restore_active ? " (restoring)" : "");
+        }
         printf("replicated lease_ms %" PRIu32 " drift_ppm %" PRIu32 " unanswered_ms %" PRIu32
                " commit_interval_ms %" PRIu32 " repl_retain_mb %" PRIu32 " repl_retain_s %" PRIu32
                " idle_seal_ms %" PRIu32 " rebuild_mb_s %" PRIu32 " rebuild_max %" PRIu32 " transfer_wait_ms %" PRIu32
