@@ -163,9 +163,16 @@ void credund_duty(uint64_t now);
 /* server/cupgrade.c (P1, E37, E38, §14.1): CLUSTER_OP_UPGRADE_STATUS (28) and CLUSTER_OP_UPGRADE_FINISH (29) */
 void cupgrade_status_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
 void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
+/* server/restore.c (P3, E42): helpers exposed by cluster.c for restore orchestration */
+const char *cl_state_dir(void);
+int cl_vol_role(uint32_t node, uint32_t vol, uint64_t now);
+uint64_t cl_member_incarnation(uint32_t node);
+int cl_place_volume(uint32_t n, uint64_t now, uint32_t *nodes);
+int cl_place_stripe(uint32_t ns, uint64_t now, uint32_t *stripe, uint32_t *qualify);
 #ifdef TSDB_TEST_HOOKS
 /* P3 (E42, §14.3): planted bug donebeforeall (TSDB_CLUSTER_MUTANT=donebeforeall). */
 int cl_mutant_donebeforeall(void);
+void cl_set_uuid_mutant(const uint8_t uuid[16]);
 #endif
 
 #endif

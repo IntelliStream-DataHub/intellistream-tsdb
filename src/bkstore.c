@@ -285,14 +285,6 @@ static int64_t bks_now_ms(void)
 }
 
 /* Independent open file description on dirfd so concurrent scans never share a directory offset. */
-static DIR *dir_open_own(int dirfd)
-{
-    int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
-    if (!d && fd >= 0)
-        close(fd);
-    return d;
-}
 
 static int pread_exact(int fd, void *buf, size_t len, uint64_t off)
 {

@@ -117,6 +117,8 @@ enum cluster_admin_op {
     /* P3 (E42, §14.3; server/cbackup.c): physical cluster backup trigger and status poll on the Raft leader. */
     CLUSTER_OP_BACKUP = 31,
     CLUSTER_OP_BACKUP_STATUS = 32,
+    CLUSTER_OP_RESTORE = 33,
+    CLUSTER_OP_RESTORE_STATUS = 34,
 };
 enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2 }; /* CLUSTER_OP_VOLUME_MOVE's flags */
 enum { CLUSTER_HOLD_RELEASE = 1 };                      /* CLUSTER_OP_NODE_HOLD's flags */
@@ -289,6 +291,7 @@ enum {
     CL_VMSG_READY = 3,
     CL_VMSG_BACKUP_PIN = 4,    /* P3: volume leader took cut at P (durable), requests BACKUP_PIN for backup_id (epoch) */
     CL_VMSG_BACKUP_RESULT = 5, /* P3: volume backup finished for backup_id (epoch): start=rc, rid=copied, last_epoch=skipped */
+    CL_VMSG_RESTORE_DONE = 6,  /* P3: rep[0] finished restore_install_vol */
 };
 struct cluster_vmsg {
     uint8_t kind;
@@ -313,7 +316,8 @@ enum {
     CL_VOLCMD_DROP_MEMBER = 2,
     CL_VOLCMD_CANCEL = 3,
     CL_VOLCMD_CONV_WORK = 4,
-    CL_VOLCMD_BACKUP = 5, /* P3: Raft leader -> volume leader: start physical backup `arg` into `dir` */
+    CL_VOLCMD_BACKUP = 5,  /* P3: Raft leader -> volume leader: start physical backup `arg` into `dir` */
+    CL_VOLCMD_RESTORE = 6, /* P3: Raft leader -> rep[0]: restore volume from backup */
 };
 /* R10 (E38): returns 1 while cluster members run mixed versions during a rolling upgrade (pauses conversions before
  * the next key; returns 0 until P1 rolling-upgrade version tracking lands, or when test hook overrides). */
@@ -321,10 +325,12 @@ int cluster_versions_mixed(void);
 struct cluster_volcmd {
     uint8_t kind;
     uint32_t volume;
-    uint64_t epoch; /* the volume's epoch the command is for */
+    uint64_t epoch; /* the volume's epoch the command is for (RESTORE: backup_id) */
     uint32_t node;
-    uint64_t arg;
-    char dir[META_BACKUP_DIR_MAX]; /* CL_VOLCMD_BACKUP only */
+    uint64_t arg;                          /* RESTORE: rep[0] rid */
+    char dir[META_BACKUP_DIR_MAX];         /* CL_VOLCMD_BACKUP only */
+    uint8_t restore_uuid[16];              /* CL_VOLCMD_RESTORE: source cluster UUID */
+    char restore_dir[META_BACKUP_DIR_MAX]; /* CL_VOLCMD_RESTORE: backup target directory */
 };
 typedef void (*cluster_volcmd_fn)(void *arg, const struct cluster_volcmd *c, uint32_t from);
 void cluster_set_volcmd_handler(cluster_volcmd_fn fn, void *arg);
@@ -384,6 +390,7 @@ struct cluster_vol_rec {
     uint8_t redundancy, ec_k, ec_m;
     uint32_t nstripe;
     uint64_t stripe_version;
+    uint8_t restore_active; /* P3 (E42): 1 between RESTORE_BEGIN and RESTORE_END */
 };
 /* Called on the cluster thread after the metadata copy changed, once the copy holds this run's incarnation (so it
  * holds every REPLICA_OPEN committed before this start), with every replicated volume that names this server (`self`)

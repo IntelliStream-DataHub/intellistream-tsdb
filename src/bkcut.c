@@ -143,14 +143,6 @@ static int join_path(char out[PATH_MAX], const char *parent, const char *name)
 }
 
 /* Independent open file description on dirfd so concurrent scans never share a directory offset. */
-static DIR *dir_open_own(int dirfd)
-{
-    int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
-    if (!d && fd >= 0)
-        close(fd);
-    return d;
-}
 
 /* Safe recursive directory removal: lists all entries before unlinking, syncs directory after each pass
  * (crashfs-safe), then rmdirs. Idempotent on ENOENT. */

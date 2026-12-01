@@ -39,6 +39,12 @@ FORBIDDEN_STRINGS=(
     TSDB_BKSTORE_MUTANT
     TSDB_BKEXPORT_MUTANT
     bkexppastp
+    TSDB_RESTORE_MUTANT
+    TSDB_RESTORE_TEST
+    restorekeepuuid
+    restorenogcsuspend
+    restorefnolow
+    rencnosum
     TSDB_PPOS_MUTANT
     TSDB_CHUNKPEER_MUTANT
     TSDB_CHUNKPEER_TEST

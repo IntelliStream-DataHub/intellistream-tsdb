@@ -84,14 +84,6 @@ static inline bool bkexp_mut_is(int m)
 /* ------------------------------------------------------------------ filesystem helpers */
 
 /* Independent open file description on dirfd so directory scans never share an offset. */
-static DIR *dir_open_own(int dirfd)
-{
-    int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
-    if (!d && fd >= 0)
-        close(fd);
-    return d;
-}
 
 static int rm_dir_depth(int pfd, const char *name, int depth)
 {

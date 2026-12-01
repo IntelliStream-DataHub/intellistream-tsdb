@@ -33,7 +33,14 @@
 #include "chunk.h"
 #include "cbackup.h"
 #include "bkstore.h"
+#include "restore.h"
+#include "bkcut.h"
+#include "bkcopy.h"
+#include "bkrenc.h"
 #include "cluster.h"
+#include "tier.h"
+#include "ecpart.h"
+#include "coldops.h"
 #include "compat_triple.h"
 #include "cprepare.h"
 #include "cupgrade.h"
@@ -41236,6 +41243,13 @@ static void scen_clock(void)
 }
 
 
+struct bk_writer_ctx {
+    const char *vname[2];
+    int npeers;
+    atomic_int stop;
+    atomic_uint_fast64_t written;
+};
+
 static void *bk_writer_thread(void *arg)
 {
     struct bk_writer_ctx *w = arg;
@@ -42080,6 +42094,2238 @@ static void scen_backup(void)
         stop(i, SIGTERM);
 }
 
+
+struct restore_qacc {
+    int64_t ts[512];
+    float v[512];
+    uint32_t sv[512];
+    size_t n;
+    int is_state;
+};
+
+static int restore_raw_cb(void *ctx, const int64_t *ts, const float *v, size_t n)
+{
+    struct restore_qacc *a = ctx;
+    for (size_t i = 0; i < n; i++) {
+        if (a->n >= 512)
+            return TSDB_ERR_NOMEM;
+        a->ts[a->n] = ts[i];
+        a->v[a->n] = v[i];
+        a->n++;
+    }
+    return 0;
+}
+
+static int restore_val_cb(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
+{
+    struct restore_qacc *a = ctx;
+    const uint32_t *u32 = (const uint32_t *)v->values;
+    for (size_t i = 0; i < n; i++) {
+        if (a->n >= 512)
+            return TSDB_ERR_NOMEM;
+        a->ts[a->n] = ts[i];
+        a->sv[a->n] = u32[i];
+        a->n++;
+    }
+    return 0;
+}
+
+/* Sends an F_HELLO claiming `claim_uuid` to server `target_idx`'s peer port.
+ * Returns 1 if the peer accepted F_HELLO (replied with F_HELLO_ACK), 0 if it refused/closed. */
+static int probe_peer_hello_accepted(int target_idx, const uint8_t claim_uuid[16])
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        die("socket: %s", strerror(errno));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons((uint16_t)pports[target_idx]);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        close(fd);
+        die("connect to peer port %d: %s", pports[target_idx], strerror(errno));
+    }
+    uint8_t frame[256];
+    size_t o = 4; /* length prefix filled last */
+    frame[o++] = W_HELLO;
+    uint32_t magic = PL_CL_MAGIC;
+    memcpy(frame + o, &magic, 4), o += 4;
+    frame[o++] = PL_CL_VERSION;
+    uint32_t id = 0;
+    memcpy(frame + o, &id, 4), o += 4;
+    memcpy(frame + o, claim_uuid, 16), o += 16;
+    uint8_t ident[16] = {0};
+    memset(ident, 0x5a, sizeof ident);
+    memcpy(frame + o, ident, 16), o += 16;
+    uint8_t nc[32] = {0};
+    memset(nc, 0x33, sizeof nc);
+    memcpy(frame + o, nc, 32), o += 32;
+    const char *peer = "127.0.0.1:9999";
+    uint16_t plen = (uint16_t)strlen(peer);
+    memcpy(frame + o, &plen, 2), o += 2;
+    memcpy(frame + o, peer, plen), o += plen;
+    frame[o++] = PL_KIND_META;
+    uint32_t body_len = (uint32_t)(o - 4);
+    memcpy(frame, &body_len, 4);
+
+    size_t sent = 0;
+    while (sent < o) {
+        ssize_t w = write(fd, frame + sent, o - sent);
+        if (w <= 0)
+            break;
+        sent += (size_t)w;
+    }
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int pr = poll(&pfd, 1, 3000);
+    uint8_t rbuf[16];
+    ssize_t rn = pr > 0 ? read(fd, rbuf, sizeof rbuf) : 0;
+    close(fd);
+    return rn > 0;
+}
+
+static int find_vol_leader_idx(int via, const char *vname, int start_idx, int count, uint32_t *vnum_out)
+{
+    struct view v;
+    view(via, &v);
+    int idx = -1;
+    for (uint32_t i = 0; i < v.m.nvolumes; i++) {
+        if (!strcmp(v.m.volumes[i].name, vname)) {
+            if (vnum_out)
+                *vnum_out = v.m.volumes[i].number;
+            uint32_t lid = v.m.volumes[i].leader;
+            for (int k = start_idx; k < start_idx + count; k++)
+                if (ids[k] == lid)
+                    idx = k;
+            break;
+        }
+    }
+    view_free(&v);
+    return idx;
+}
+
+/* Helper: find current Raft leader index among servers [start_idx .. start_idx + count). */
+static int find_raft_leader_idx(int start_idx, int count, int skip_idx)
+{
+    for (int k = start_idx; k < start_idx + count; k++) {
+        if (k == skip_idx)
+            continue;
+        struct view v;
+        char peer[META_ADDR_MAX], err[256];
+        peer_of(k, peer, sizeof peer);
+        uint8_t *rep = NULL;
+        size_t len = 0;
+        int rc = 0;
+        if (cluster_admin(peer, secret, secret_len, CLUSTER_OP_STATUS, NULL, 0, 2000, &rc, &rep, &len, err,
+                          sizeof err) == 0 && rc == 0) {
+            memset(&v, 0, sizeof v);
+            if (cluster_status_parse(rep, len, &v.st) == 0 && v.st.role == RAFT_LEADER) {
+                cluster_status_free(&v.st);
+                free(rep);
+                return k;
+            }
+            cluster_status_free(&v.st);
+        }
+        free(rep);
+    }
+    return -1;
+}
+
+/* Helper (e): standalone unit/integration verification of restore_install_vol() WAL safety:
+ *   1. MANIFEST wal_flushed: already-flushed WAL segment (seq <= wal_flushed) is unlinked before eng_open() so
+ *      deleted rows are never resurrected.
+ *   2. WAL record exceeding backup cut P (straddling / past-P) is rejected with TSDB_ERR_CORRUPT.
+ *   3. WAL segment with truncated/corrupt tail bytes is rejected with TSDB_ERR_CORRUPT. */
+static void restore_test_wal_checks(void)
+{
+    char wroot[PATH_MAX], wdb[PATH_MAX], wbk[PATH_MAX], saved_wal[PATH_MAX], trunc_wal[PATH_MAX];
+    snprintf(wroot, sizeof wroot, "%s/wal_checks", base);
+    snprintf(wdb, sizeof wdb, "%s/db", wroot);
+    snprintf(wbk, sizeof wbk, "%s/bk", wroot);
+    snprintf(saved_wal, sizeof saved_wal, "%s/saved_wal1.log", wroot);
+    snprintf(trunc_wal, sizeof trunc_wal, "%s/trunc_wal1.log", wroot);
+    if (mkdir(wroot, 0755) != 0 || mkdir(wdb, 0755) != 0 || mkdir(wbk, 0755) != 0)
+        die("mkdir wal_checks dirs: %s", strerror(errno));
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.merge_threads = 0;
+    o.wal_sync_ms = 0;
+    o.fsync = 1;
+    tsdb *tdb = NULL;
+    if (tsdb_open(wdb, &o, &tdb) != 0)
+        die("wal_checks tsdb_open failed");
+    tsdb_sid s1 = 0;
+    if (tsdb_series(tdb, "w.s1", &s1) != 0)
+        die("wal_checks tsdb_series failed");
+    int64_t ts[10];
+    float fv[10];
+    for (int i = 0; i < 10; i++) {
+        ts[i] = 1000LL * (i + 1);
+        fv[i] = 1.0f + (float)i;
+    }
+    if (tsdb_insert_series(tdb, s1, ts, fv, 10) != 0 || tsdb_commit(tdb) != 0)
+        die("wal_checks insert failed");
+
+    /* Copy wal_0000000000000001.log before flush so it holds all 10 rows (ts 1000..10000). */
+    char cmd[PATH_MAX * 3];
+    snprintf(cmd, sizeof cmd, "cp '%s/wal_0000000000000001.log' '%s'", wdb, saved_wal);
+    if (system(cmd) != 0)
+        die("wal_checks copy wal_0000000000000001.log failed");
+
+    /* Flush (advances MANIFEST wal_flushed >= 1) and delete rows [1000, 6000) -> 5 rows remain. */
+    if (tsdb_flush(tdb) != 0 || tsdb_delete_range(tdb, s1, 1000, 6000) != 0)
+        die("wal_checks flush/delete failed");
+    tsdb_close(tdb);
+
+    struct eng *edb = NULL;
+    if (eng_open(wdb, &o, &edb) != 0)
+        die("wal_checks eng_open failed");
+    struct bk_cut_info ci;
+    memset(&ci, 0, sizeof ci);
+    if (bk_cut(edb, wdb, 1, &ci) != 0)
+        die("wal_checks bk_cut failed");
+    eng_close(edb);
+
+    uint8_t wu[16];
+    memset(wu, 0x42, sizeof wu);
+    bks_store *bst = NULL;
+    if (bks_open(wbk, wu, &bst) != 0)
+        die("wal_checks bks_open failed");
+    struct bks_cut_src csrc = {.cut_dir = ci.path, .cluster_ec = false};
+    if (bks_backup_cuts(bst, 1, &csrc, 1, NULL, 0, NULL, NULL, NULL) != 0)
+        die("wal_checks bks_backup_cuts failed");
+
+    struct bks_vol_man base_vm;
+    memset(&base_vm, 0, sizeof base_vm);
+    if (bks_read_vol_man(wbk, wu, 1, 0, &base_vm) != 0)
+        die("wal_checks bks_read_vol_man failed");
+
+    /* Store saved_wal and truncated copy in backup store. */
+    uint64_t wsz = 0, wxxh = 0, tsz = 0, txxh = 0;
+    bool skip = false;
+    if (bks_put_file(bst, saved_wal, false, 0, 0, &wsz, &wxxh, &skip, NULL, NULL) != 0)
+        die("wal_checks bks_put_file(saved_wal) failed");
+    snprintf(cmd, sizeof cmd, "cp '%s' '%s' && printf 'BADTAIL' >> '%s'", saved_wal, trunc_wal, trunc_wal);
+    if (system(cmd) != 0)
+        die("wal_checks make trunc_wal failed");
+    if (bks_put_file(bst, trunc_wal, false, 0, 0, &tsz, &txxh, &skip, NULL, NULL) != 0)
+        die("wal_checks bks_put_file(trunc_wal) failed");
+
+    struct bks_file_entry *files = calloc(base_vm.nfiles + 1, sizeof *files);
+    if (!files)
+        die("oom");
+    size_t nf = 0;
+    for (size_t i = 0; i < base_vm.nfiles; i++) {
+        if (base_vm.files[i].kind != BK_FILE_WAL)
+            files[nf++] = base_vm.files[i];
+    }
+    struct bks_file_entry wfe;
+    memset(&wfe, 0, sizeof wfe);
+    snprintf(wfe.name, sizeof wfe.name, "wal_0000000000000001.log");
+    wfe.kind = BK_FILE_WAL;
+    wfe.size = wsz;
+    wfe.xxh64 = wxxh;
+    files[nf] = wfe;
+
+    struct bks_vol_man vm = base_vm;
+    vm.volume = 0;
+    vm.files = files;
+    vm.nfiles = nf + 1;
+
+    /* (e1) Backup 2: valid flushed WAL (seq 1 <= wal_flushed) with P >= fno -> must NOT resurrect deleted rows! */
+    vm.backup_id = 2;
+    vm.p = ci.p + 100;
+    uint64_t msz = 0, mxxh = 0;
+    if (bks_write_vol_man(bst, &vm, &msz, &mxxh) != 0)
+        die("wal_checks write v0.man backup 2 failed");
+
+    /* (e2) Backup 3: WAL record exceeds cut P (vm.p = 1) -> must be rejected with TSDB_ERR_CORRUPT! */
+    vm.backup_id = 3;
+    vm.p = 1;
+    if (bks_write_vol_man(bst, &vm, &msz, &mxxh) != 0)
+        die("wal_checks write v0.man backup 3 failed");
+
+    /* (e3) Backup 4: truncated/corrupt WAL tail -> must be rejected with TSDB_ERR_CORRUPT! */
+    files[nf].size = tsz;
+    files[nf].xxh64 = txxh;
+    vm.backup_id = 4;
+    vm.p = ci.p + 100;
+    if (bks_write_vol_man(bst, &vm, &msz, &mxxh) != 0)
+        die("wal_checks write v0.man backup 4 failed");
+    bks_close(bst);
+
+    char r1[PATH_MAX], r2[PATH_MAX], r3[PATH_MAX], rerr[256];
+    snprintf(r1, sizeof r1, "%s/r1", wroot);
+    snprintf(r2, sizeof r2, "%s/r2", wroot);
+    snprintf(r3, sizeof r3, "%s/r3", wroot);
+    if (mkdir(r1, 0755) != 0 || mkdir(r2, 0755) != 0 || mkdir(r3, 0755) != 0)
+        die("mkdir wal_checks install roots: %s", strerror(errno));
+
+    struct snap_ident sid;
+    memset(&sid, 0, sizeof sid);
+    memset(sid.cluster_uuid, 0x77, sizeof sid.cluster_uuid);
+    memset(sid.volume_uuid, 0x88, sizeof sid.volume_uuid);
+    sid.node = 1;
+    sid.incarnation = 1;
+    sid.rid = 999;
+
+    int rc1 = restore_install_vol(r1, 0, wbk, wu, 2, &sid, rerr, sizeof rerr);
+    if (rc1 != 0)
+        die("wal_checks (e1) wal_flushed restore_install_vol failed: %d (%s)", rc1, rerr);
+    char v0dir[PATH_MAX + 16];
+    snprintf(v0dir, sizeof v0dir, "%s/v0", r1);
+    tsdb_options ro;
+    tsdb_options_init(&ro);
+    ro.read_only = 1;
+    tsdb *rdb = NULL;
+    meta_cluster_open_allow(true);
+    int orc = tsdb_open(v0dir, &ro, &rdb);
+    meta_cluster_open_allow(false);
+    if (orc != 0)
+        die("wal_checks (e1) open restored v0 failed: %d", orc);
+    tsdb_sid rs1 = 0;
+    if (tsdb_series_lookup(rdb, "w.s1", &rs1) != 0)
+        die("wal_checks (e1) lookup w.s1 failed");
+    struct restore_qacc rq = {0};
+    if (tsdb_query_raw(rdb, rs1, 0, 100000, restore_raw_cb, &rq) != 0)
+        die("wal_checks (e1) query w.s1 failed");
+    tsdb_close(rdb);
+    if (rq.n != 5 || rq.ts[0] != 6000)
+        die("wal_checks (e1) wal_flushed segment resurrected deleted rows! got n=%zu first_ts=%" PRId64, rq.n,
+            rq.n ? rq.ts[0] : -1LL);
+
+    int rc2 = restore_install_vol(r2, 0, wbk, wu, 3, &sid, rerr, sizeof rerr);
+    if (rc2 != TSDB_ERR_CORRUPT)
+        die("wal_checks (e2) WAL past-P was NOT rejected with CORRUPT (got %d: %s)", rc2, rerr);
+
+    int rc3 = restore_install_vol(r3, 0, wbk, wu, 4, &sid, rerr, sizeof rerr);
+    if (rc3 != TSDB_ERR_CORRUPT)
+        die("wal_checks (e3) truncated WAL tail was NOT rejected with CORRUPT (got %d: %s)", rc3, rerr);
+
+    free(files);
+    bks_vol_man_free(&base_vm);
+    printf("  WAL safety verified: wal_flushed non-resurrection, past-P rejection, and truncated tail rejection\n");
+}
+
+static void scen_restore(void)
+{
+    scenario("restore");
+    fwd_on = 1;
+
+    /* ---- 1. Cluster A (nodes 0, 1, 2; replicas=3; two volumes + users with writes, deletes, states, retention) ---- */
+    int a_idxs[3] = {0, 1, 2};
+    start_many(a_idxs, 3);
+    init_fast(0);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want_v = 3;
+    await_view(0, p_voters, &want_v, "Cluster A 3 voters");
+
+    /* (a) Create users on Cluster A: "admin" (will clash with Cluster B's init superuser) and "alice" (imported). */
+    char args[PATH_MAX * 2 + 128], out[8192], pw_a[PATH_MAX], pw_b[PATH_MAX], a0_peer[META_ADDR_MAX];
+    peer_of(0, a0_peer, sizeof a0_peer);
+    snprintf(pw_a, sizeof pw_a, "%s/pw_a", base);
+    snprintf(pw_b, sizeof pw_b, "%s/pw_b", base);
+    {
+        FILE *f = fopen(pw_a, "w");
+        if (!f || fputs("cluster-a-secret\n", f) < 0 || fclose(f) != 0)
+            die("write pw_a");
+        f = fopen(pw_b, "w");
+        if (!f || fputs("cluster-b-superuser-secret\n", f) < 0 || fclose(f) != 0)
+            die("write pw_b");
+    }
+    snprintf(args, sizeof args, "cluster user add %s admin --password-file %s --secret-file %s", a0_peer, pw_a,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "put user admin: uid "))
+        die("Cluster A user add admin failed: %s", out);
+    snprintf(args, sizeof args, "cluster user add %s alice --password-file %s --secret-file %s", a0_peer, pw_a,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "put user alice: uid "))
+        die("Cluster A user add alice failed: %s", out);
+
+    uint8_t vreq[256], *vrep = NULL;
+    size_t vrl, vlen;
+    vrl = cluster_volume_add_encode("plant", 3, vreq);
+    if (admin(0, CLUSTER_OP_VOLUME_ADD, vreq, vrl, 1, &vrep, &vlen) != 0)
+        die("Cluster A volume add plant failed");
+    free(vrep);
+    vrl = cluster_volume_add_encode("grid", 3, vreq);
+    if (admin(0, CLUSTER_OP_VOLUME_ADD, vreq, vrl, 1, &vrep, &vlen) != 0)
+        die("Cluster A volume add grid failed");
+    free(vrep);
+
+    await_isr(0, "plant", 3, 30000, "Cluster A plant ISR 3");
+    await_isr(0, "grid", 3, 30000, "Cluster A grid ISR 3");
+
+    uint32_t vnum_plant = 0, vnum_grid = 0;
+    int la_plant = find_vol_leader_idx(0, "plant", 0, 3, &vnum_plant);
+    int la_grid = find_vol_leader_idx(0, "grid", 0, 3, &vnum_grid);
+    if (la_plant < 0 || la_grid < 0)
+        die("Cluster A volume leaders not found");
+
+    /* Write float rows + deletes + states + retention to volume 1 ("plant") and volume 2 ("grid"). */
+    tsdbc *ca = client(la_plant);
+    tsdbc_set_retry(ca, 30000);
+    tsdb_sid sid_temp = 0, sid_mode = 0, sid_volt = 0, sid_amp = 0;
+    int rc;
+    if ((rc = tsdbc_series_at(ca, "plant.temp", "plant", &sid_temp)) != 0)
+        die("Cluster A create plant.temp: %s", tsdbc_strerror(rc));
+    if ((rc = tsdbc_series_create(ca, "plant.mode", TSDB_STATE, "plant", &sid_mode)) != 0)
+        die("Cluster A create plant.mode: %s", tsdbc_strerror(rc));
+    uint32_t st_run = 0, st_idle = 0, st_fault = 0;
+    if ((rc = tsdbc_state(ca, sid_mode, "RUN", &st_run)) != 0 ||
+        (rc = tsdbc_state(ca, sid_mode, "IDLE", &st_idle)) != 0 ||
+        (rc = tsdbc_state(ca, sid_mode, "FAULT", &st_fault)) != 0)
+        die("Cluster A states: %s", tsdbc_strerror(rc));
+
+    /* Use recent timestamps so 7-day / 30-day retention does not expire rows. */
+    int64_t t_base = (int64_t)time(NULL) * 1000LL - 3600000LL;
+    int64_t ts_a[200];
+    float fv_a[200];
+    for (int i = 0; i < 200; i++) {
+        ts_a[i] = t_base + 1000LL * (i + 1);
+        fv_a[i] = 20.5f + (float)i * 0.25f;
+    }
+    if ((rc = tsdbc_insert_series(ca, sid_temp, ts_a, fv_a, 200)) != 0)
+        die("Cluster A insert plant.temp: %s", tsdbc_strerror(rc));
+    if ((rc = tsdbc_delete_range(ca, sid_temp, t_base + 50000, t_base + 100000)) != 0)
+        die("Cluster A delete_range plant.temp: %s", tsdbc_strerror(rc));
+
+    int64_t sts[30];
+    uint32_t svals[30];
+    for (int i = 0; i < 30; i++) {
+        sts[i] = t_base + 10000LL * (i + 1);
+        svals[i] = (i % 3 == 0) ? st_run : (i % 3 == 1) ? st_idle : st_fault;
+    }
+    tsdb_values sv_wrap = {.type = TSDB_STATE, .values = svals};
+    if ((rc = tsdbc_insert_series_values(ca, sid_mode, sts, &sv_wrap, 30)) != 0)
+        die("Cluster A insert plant.mode: %s", tsdbc_strerror(rc));
+    const int64_t ret_temp_ms = 86400000LL * 30;
+    if ((rc = tsdbc_set_retention(ca, sid_temp, ret_temp_ms)) != 0)
+        die("Cluster A set_retention plant.temp: %s", tsdbc_strerror(rc));
+
+    tsdbc *ca2 = client(la_grid);
+    tsdbc_set_retry(ca2, 30000);
+    if ((rc = tsdbc_series_at(ca2, "grid.volt", "grid", &sid_volt)) != 0 ||
+        (rc = tsdbc_series_at(ca2, "grid.amp", "grid", &sid_amp)) != 0)
+        die("Cluster A create grid series: %s", tsdbc_strerror(rc));
+    int64_t ts_g[150];
+    float fv_v[150], fv_c[150];
+    for (int i = 0; i < 150; i++) {
+        ts_g[i] = t_base + 2000LL * (i + 1);
+        fv_v[i] = 230.0f + (float)(i % 10) * 0.5f;
+        fv_c[i] = 10.0f + (float)i * 0.1f;
+    }
+    if ((rc = tsdbc_insert_series(ca2, sid_volt, ts_g, fv_v, 150)) != 0 ||
+        (rc = tsdbc_delete_range(ca2, sid_volt, t_base + 60000, t_base + 120000)) != 0 ||
+        (rc = tsdbc_insert_series(ca2, sid_amp, ts_g, fv_c, 120)) != 0)
+        die("Cluster A write grid: %s", tsdbc_strerror(rc));
+    const int64_t ret_amp_ms = 86400000LL * 7;
+    if ((rc = tsdbc_set_retention(ca2, sid_amp, ret_amp_ms)) != 0)
+        die("Cluster A set_retention grid.amp: %s", tsdbc_strerror(rc));
+
+    /* Capture oracle query answers from Cluster A before stopping for backup cut. */
+    struct restore_qacc q_temp_a = {0}, q_mode_a = {.is_state = 1}, q_volt_a = {0}, q_amp_a = {0};
+    if ((rc = tsdbc_query_raw(ca, sid_temp, 0, INT64_MAX / 2, restore_raw_cb, &q_temp_a)) != 0 ||
+        (rc = tsdbc_query_values(ca, sid_mode, 0, INT64_MAX / 2, NULL, restore_val_cb, &q_mode_a)) != 0 ||
+        (rc = tsdbc_query_raw(ca2, sid_volt, 0, INT64_MAX / 2, restore_raw_cb, &q_volt_a)) != 0 ||
+        (rc = tsdbc_query_raw(ca2, sid_amp, 0, INT64_MAX / 2, restore_raw_cb, &q_amp_a)) != 0)
+        die("Cluster A oracle queries failed: %s", tsdbc_strerror(rc));
+    if (q_temp_a.n != 150 || q_mode_a.n != 30 || q_volt_a.n != 120 || q_amp_a.n != 120)
+        die("Cluster A unexpected oracle row counts: temp=%zu mode=%zu volt=%zu amp=%zu", q_temp_a.n, q_mode_a.n,
+            q_volt_a.n, q_amp_a.n);
+    tsdbc_close(ca);
+    tsdbc_close(ca2);
+
+    /* Capture Cluster A's metadata snapshot (meta.snap), UUID, and alice's user record. */
+    struct view va;
+    view(0, &va);
+    uint8_t a_uuid[16];
+    memcpy(a_uuid, va.m.uuid, 16);
+    const struct meta_user *ua_alice = meta_user(&va.m, "alice");
+    if (!ua_alice || ua_alice->len <= META_USER_UID_LEN)
+        die("Cluster A missing user alice");
+    uint32_t a_alice_body_len = ua_alice->len - META_USER_UID_LEN;
+    uint8_t *a_alice_body = malloc(a_alice_body_len);
+    if (!a_alice_body)
+        die("oom");
+    memcpy(a_alice_body, ua_alice->blob + META_USER_UID_LEN, a_alice_body_len);
+    uint8_t *snap_buf = NULL;
+    size_t snap_len = 0;
+    if (meta_snapshot_encode(&va.m, &snap_buf, &snap_len) != 0)
+        die("meta_snapshot_encode(Cluster A) failed");
+    view_free(&va);
+
+    /* Cleanly stop Cluster A so we can take offline bk_cut() + bks_backup_cuts() standalone (no p3-orch needed). */
+    stop(0, SIGTERM);
+    stop(1, SIGTERM);
+    stop(2, SIGTERM);
+
+    char bk_dir[PATH_MAX], stage_dir[PATH_MAX], v1_copy[PATH_MAX], v2_copy[PATH_MAX], cmd[PATH_MAX * 3];
+    snprintf(bk_dir, sizeof bk_dir, "%s/backup_store", base);
+    snprintf(stage_dir, sizeof stage_dir, "%s/cut_stage", base);
+    snprintf(v1_copy, sizeof v1_copy, "%s/v%" PRIu32, stage_dir, vnum_plant);
+    snprintf(v2_copy, sizeof v2_copy, "%s/v%" PRIu32, stage_dir, vnum_grid);
+    if (mkdir(bk_dir, 0755) != 0 || mkdir(stage_dir, 0755) != 0)
+        die("mkdir backup/stage dirs: %s", strerror(errno));
+
+    char d_la_plant[PATH_MAX], d_la_grid[PATH_MAX];
+    server_dir(la_plant, d_la_plant, sizeof d_la_plant);
+    server_dir(la_grid, d_la_grid, sizeof d_la_grid);
+    snprintf(cmd, sizeof cmd, "cp -a '%s/v%" PRIu32 "' '%s' && rm -f '%s/LOCK'", d_la_plant, vnum_plant, v1_copy, v1_copy);
+    if (system(cmd) != 0)
+        die("copy v1 for bk_cut failed");
+    snprintf(cmd, sizeof cmd, "cp -a '%s/v%" PRIu32 "' '%s' && rm -f '%s/LOCK'", d_la_grid, vnum_grid, v2_copy, v2_copy);
+    if (system(cmd) != 0)
+        die("copy v2 for bk_cut failed");
+
+    struct bk_cut_info ci1, ci2;
+    memset(&ci1, 0, sizeof ci1);
+    memset(&ci2, 0, sizeof ci2);
+    struct eng *db1 = NULL, *db2 = NULL;
+    meta_cluster_open_allow(true);
+    int orc1 = eng_open(v1_copy, NULL, &db1);
+    int orc2 = eng_open(v2_copy, NULL, &db2);
+    meta_cluster_open_allow(false);
+    if (orc1 != 0 || orc2 != 0)
+        die("eng_open for bk_cut failed: %d / %d", orc1, orc2);
+    if ((rc = bk_cut(db1, v1_copy, 1, &ci1)) != 0)
+        die("bk_cut v1 failed: %d", rc);
+    if ((rc = bk_cut(db2, v2_copy, 1, &ci2)) != 0)
+        die("bk_cut v2 failed: %d", rc);
+    eng_close(db1);
+    eng_close(db2);
+
+    bks_store *bst = NULL;
+    if ((rc = bks_open(bk_dir, a_uuid, &bst)) != 0)
+        die("bks_open failed: %d", rc);
+    struct bks_cut_src csrcs[2] = {
+        {.cut_dir = ci1.path, .cluster_ec = false},
+        {.cut_dir = ci2.path, .cluster_ec = false},
+    };
+    if ((rc = bks_backup_cuts(bst, 1, csrcs, 2, snap_buf, snap_len, NULL, NULL, NULL)) != 0)
+        die("bks_backup_cuts failed: %d", rc);
+    bks_close(bst);
+    free(snap_buf);
+
+    struct bks_verify_report bk_vrep;
+    if ((rc = bks_verify(bk_dir, a_uuid, 1, &bk_vrep)) != 0)
+        die("bks_verify of test backup failed: %d", rc);
+    printf("  Cluster A backed up (backup 1: v1 P=%" PRIu64 ", v2 P=%" PRIu64 ", %" PRIu64 " bytes verified)\n",
+           ci1.p, ci2.p, bk_vrep.bytes_checked);
+
+    /* Keep Cluster A node 0 running for old-peer refusal testing later. */
+    start(0);
+
+    /* ---- 2. Cluster B (nodes 3, 4, 5: fresh dirs, ports, identity) ---- */
+    char stall_path[PATH_MAX], stall_hit[PATH_MAX + 8], stall_env[PATH_MAX + 64];
+    snprintf(stall_path, sizeof stall_path, "%s/stall_restore", base);
+    snprintf(stall_hit, sizeof stall_hit, "%s.hit", stall_path);
+    snprintf(stall_env, sizeof stall_env, "TSDB_RESTORE_TEST=stall_file=%s", stall_path);
+    FILE *sf = fopen(stall_path, "w");
+    if (!sf || fclose(sf) != 0)
+        die("create stall file %s: %s", stall_path, strerror(errno));
+    penv[3] = stall_env;
+    penv[4] = stall_env;
+    penv[5] = stall_env;
+
+    int b_idxs[3] = {3, 4, 5};
+    start_many(b_idxs, 3);
+    init_fast(3);
+    node_add(3, 4);
+    node_add(3, 5);
+    await_view(3, p_voters, &want_v, "Cluster B 3 voters");
+
+    /* (a) Create Cluster B's own init superuser "admin" with a DIFFERENT password BEFORE restore. */
+    char b_peer[META_ADDR_MAX], cli_log[PATH_MAX];
+    peer_of(3, b_peer, sizeof b_peer);
+    snprintf(args, sizeof args, "cluster user add %s admin --password-file %s --secret-file %s", b_peer, pw_b,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "put user admin: uid "))
+        die("Cluster B user add admin failed: %s", out);
+
+    struct view vb0;
+    view(3, &vb0);
+    if (memcmp(vb0.m.uuid, a_uuid, 16) == 0)
+        die("Cluster B generated same UUID as Cluster A");
+    const struct meta_user *ub0_admin = meta_user(&vb0.m, "admin");
+    if (!ub0_admin || ub0_admin->len <= META_USER_UID_LEN)
+        die("Cluster B missing pre-restore user admin");
+    uint32_t b_admin_uid = ub0_admin->uid;
+    uint32_t b_admin_len = ub0_admin->len;
+    uint8_t *b_admin_blob = malloc(b_admin_len);
+    if (!b_admin_blob)
+        die("oom");
+    memcpy(b_admin_blob, ub0_admin->blob, b_admin_len);
+    view_free(&vb0);
+
+    /* Run `tsdb cluster restore-data` via server 5 (which redirects to Raft leader server 3) so when server 3 is
+     * SIGKILL'd mid-restore, the CLI falls back to server 5 and follows failover to the new Raft leader! */
+    char b_cli_peer[META_ADDR_MAX];
+    peer_of(5, b_cli_peer, sizeof b_cli_peer);
+    snprintf(cli_log, sizeof cli_log, "%s/restore_cli.log", base);
+    const char *cli = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+    pid_t rpid = fork();
+    if (rpid < 0)
+        die("fork restore-data CLI: %s", strerror(errno));
+    if (rpid == 0) {
+        int lfd = open(cli_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd >= 0) {
+            dup2(lfd, 1);
+            dup2(lfd, 2);
+            close(lfd);
+        }
+        execl(cli, cli, "cluster", "restore-data", b_cli_peer, "--from", bk_dir, "--secret-file", secret_path,
+              (char *)NULL);
+        _exit(127);
+    }
+
+    /* Wait for rep[0] to hit the mid-install stall (BEFORE SNAPDONE). */
+    uint64_t t0 = now_ms();
+    while (access(stall_hit, F_OK) != 0) {
+        int wst = 0;
+        if (waitpid(rpid, &wst, WNOHANG) == rpid)
+            die("restore-data exited early (status 0x%x) before stall hit (check %s)", wst, cli_log);
+        if (now_ms() - t0 > 30000) {
+            kill(rpid, SIGKILL);
+            waitpid(rpid, NULL, 0);
+            die("timed out waiting for mid-install stall file %s", stall_hit);
+        }
+        usleep(50000);
+    }
+    uint32_t stalled_vol = 0;
+    FILE *hf = fopen(stall_hit, "r");
+    if (hf) {
+        if (fscanf(hf, "%" SCNu32, &stalled_vol) != 1)
+            stalled_vol = 0;
+        fclose(hf);
+    }
+    if (!stalled_vol)
+        die("stall hit file %s had no volume number", stall_hit);
+
+    /* Find rep[0] of stalled_vol on Cluster B and verify UNAVAILABLE (RECOVERING) while mid-install! */
+    struct view vmid;
+    view(3, &vmid);
+    int rep0_idx = -1;
+    const struct meta_volume *smv = meta_volume(&vmid.m, stalled_vol);
+    if (smv && smv->nrep > 0) {
+        for (int k = 3; k < 6; k++)
+            if (ids[k] == smv->rep[0].node)
+                rep0_idx = k;
+    }
+    view_free(&vmid);
+    if (rep0_idx < 0)
+        die("could not find rep[0] for stalled volume %" PRIu32, stalled_vol);
+
+    tsdbc *cmid = client(rep0_idx);
+    tsdbc_set_retry(cmid, 0);
+    tsdb_sid probe_sid = (stalled_vol == vnum_plant) ? sid_temp : sid_volt;
+    struct restore_qacc qdummy = {0};
+    int mrc = tsdbc_query_raw(cmid, probe_sid, 0, INT64_MAX / 2, restore_raw_cb, &qdummy);
+    if (mrc != TSDB_ERR_UNAVAILABLE)
+        die("mid-install query on stalled volume %" PRIu32 " returned %s, expected UNAVAILABLE (RECOVERING)",
+            stalled_vol, tsdbc_strerror(mrc));
+    tsdb_unavail ua;
+    unsigned nua = 0;
+    if (tsdbc_unavailable(cmid, &ua, 1, &nua) != 0 || nua != 1 || ua.reason != TSDB_WHY_RECOVERING)
+        die("mid-install UNAVAILABLE reason was %u, expected TSDB_WHY_RECOVERING (%u)", nua ? ua.reason : 99u,
+            (unsigned)TSDB_WHY_RECOVERING);
+    tsdbc_close(cmid);
+    /* (b) Raft leader failover mid-restore: SIGKILL Cluster B's Raft leader while stall_file is STILL held,
+     * verify a DIFFERENT leader is elected and does NOT prematurely commit RESTORE_END (no local RESTORE file),
+     * then SIGKILL rep[0] mid-install, restart both, and idempotently resume restore-data on the new Raft leader! */
+    int rl_idx = find_raft_leader_idx(3, 3, -1);
+    if (rl_idx < 0)
+        die("could not find Cluster B Raft leader");
+    printf("  mid-install query on volume %" PRIu32 " returned UNAVAILABLE (RECOVERING); killing Raft leader (server %d) and rep[0] (server %d)\n",
+           stalled_vol, rl_idx, rep0_idx);
+
+    stop(rl_idx, SIGKILL);
+    int new_rl = -1;
+    t0 = now_ms();
+    while (new_rl < 0 && now_ms() - t0 < 20000) {
+        new_rl = find_raft_leader_idx(3, 3, rl_idx);
+        if (new_rl < 0)
+            usleep(50000);
+    }
+    if (new_rl < 0)
+        die("Cluster B failed to elect a new Raft leader after SIGKILL of server %d", rl_idx);
+    usleep(600000); /* give new leader multiple ticks to verify it does NOT prematurely commit RESTORE_END */
+    {
+        struct view vfl;
+        view(new_rl, &vfl);
+        if (!vfl.m.restore_active)
+            die("new Raft leader (server %d) prematurely cleared restore_active without local RESTORE!", new_rl);
+        view_free(&vfl);
+    }
+    printf("  new Raft leader (server %d) kept restore_active=1 awaiting resume\n", new_rl);
+
+    /* Remove stall file, SIGKILL rep[0] mid-install (if distinct from killed leader), restart rep[0],
+     * wait for quorum leader among the 2 nodes WITHOUT local RESTORE, then restart rl_idx and resume! */
+    unlink(stall_path);
+    unlink(stall_hit);
+    penv[3] = penv[4] = penv[5] = NULL;
+    if (rep0_idx != rl_idx) {
+        stop(rep0_idx, SIGKILL);
+        start(rep0_idx);
+        new_rl = -1;
+        t0 = now_ms();
+        while (new_rl < 0 && now_ms() - t0 < 20000) {
+            new_rl = find_raft_leader_idx(3, 3, rl_idx);
+            if (new_rl < 0)
+                usleep(50000);
+        }
+        if (new_rl < 0)
+            die("Cluster B failed to elect a Raft leader after rep[0] restart");
+    }
+    start(rl_idx);
+
+    /* Idempotently resume restore-data against the new Raft leader (which has no local RESTORE file)! */
+    char new_rl_peer[META_ADDR_MAX];
+    peer_of(new_rl, new_rl_peer, sizeof new_rl_peer);
+    snprintf(args, sizeof args, "cluster restore-data %s --from %s --secret-file %s", new_rl_peer, bk_dir,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("idempotent resume restore-data on new Raft leader (server %d) failed:\n%s", new_rl, out);
+
+    int rst = 0;
+    t0 = now_ms();
+    for (;;) {
+        pid_t w = waitpid(rpid, &rst, WNOHANG);
+        if (w == rpid)
+            break;
+        if (now_ms() - t0 > 60000) {
+            kill(rpid, SIGKILL);
+            waitpid(rpid, NULL, 0);
+            die("original restore-data CLI timed out after 60 s (check %s)", cli_log);
+        }
+        usleep(100000);
+    }
+    if (!WIFEXITED(rst) || WEXITSTATUS(rst) != 0)
+        die("original restore-data CLI failed (status 0x%x; check %s)", rst, cli_log);
+    printf("  restore-data completed cleanly after Raft leader failover + rep[0] SIGKILL mid-install\n");
+
+    /* ---- 3. Verify Cluster B status, restored_from, users, gc_suspended, ISR=3, data, series IDs, FNO, old-peer ---- */
+    char a_hex[33], want_rf[96];
+    bks_hex_encode(a_uuid, 16, a_hex);
+    snprintf(want_rf, sizeof want_rf, "restored_from %s backup 1", a_hex);
+    snprintf(args, sizeof args, "cluster status %s --secret-file %s", new_rl_peer, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, want_rf))
+        die("cluster status missing '%s'; got:\n%s", want_rf, out);
+    printf("  cluster status shows %s\n", want_rf);
+
+    /* Check users: Cluster B's pre-restore "admin" won clash, and Cluster A's "alice" was imported! */
+    struct view vb;
+    view(new_rl, &vb);
+    {
+        const struct meta_user *ub_admin = meta_user(&vb.m, "admin");
+        const struct meta_user *ub_alice = meta_user(&vb.m, "alice");
+        if (!ub_admin || ub_admin->uid != b_admin_uid || ub_admin->len != b_admin_len ||
+            memcmp(ub_admin->blob, b_admin_blob, b_admin_len) != 0)
+            die("user clash check failed: Cluster B's init superuser 'admin' was overwritten!");
+        if (!ub_alice || ub_alice->len != META_USER_UID_LEN + a_alice_body_len ||
+            memcmp(ub_alice->blob + META_USER_UID_LEN, a_alice_body, a_alice_body_len) != 0)
+            die("user import check failed: Cluster A's user 'alice' missing or mismatched!");
+        printf("  user import verified: Cluster B 'admin' preserved on clash, Cluster A 'alice' imported\n");
+    }
+    free(b_admin_blob);
+    free(a_alice_body);
+
+    /* Check gc_suspended == 1 on BOTH restored volumes (catches restorenogcsuspend), then resume via CLI! */
+    if (vb.m.restore_active != 0 || vb.m.restored_from_id != 1 || memcmp(vb.m.restored_from_uuid, a_uuid, 16) != 0)
+        die("Cluster B metadata restore fields wrong: active=%u id=%" PRIu64, vb.m.restore_active,
+            vb.m.restored_from_id);
+    const struct meta_volume *vp = meta_volume(&vb.m, vnum_plant);
+    const struct meta_volume *vg = meta_volume(&vb.m, vnum_grid);
+    if (!vp || !vg || strcmp(vp->name, "plant") != 0 || strcmp(vg->name, "grid") != 0)
+        die("Cluster B did not preserve volume numbers/names");
+    if (!vp->gc_suspended || !vg->gc_suspended)
+        die("restored volumes must have gc_suspended == 1 (plant=%u, grid=%u)", vp->gc_suspended, vg->gc_suspended);
+    view_free(&vb);
+
+    snprintf(args, sizeof args, "cluster volume gc resume %s plant --secret-file %s", new_rl_peer, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("volume gc resume plant failed: %s", out);
+    snprintf(args, sizeof args, "cluster volume gc resume %s grid --secret-file %s", new_rl_peer, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("volume gc resume grid failed: %s", out);
+    view(new_rl, &vb);
+    vp = meta_volume(&vb.m, vnum_plant);
+    vg = meta_volume(&vb.m, vnum_grid);
+    if (!vp || !vg || vp->gc_suspended || vg->gc_suspended || vp->gc_gen < 1 || vg->gc_gen < 1)
+        die("volume gc resume did not clear gc_suspended / bump gc_gen");
+    view_free(&vb);
+    printf("  gc_suspended == 1 verified on both volumes and cleared by volume gc resume\n");
+
+    /* Check old-peer refusal: Cluster B must refuse a peer carrying Cluster A's UUID (catches restorekeepuuid)! */
+    if (probe_peer_hello_accepted(new_rl, a_uuid))
+        die("Cluster B accepted F_HELLO with Cluster A's UUID (cluster identity was not kept distinct!)");
+    char a_peer[META_ADDR_MAX];
+    peer_of(0, a_peer, sizeof a_peer);
+    snprintf(args, sizeof args, "cluster node add %s %s --secret-file %s", new_rl_peer, a_peer, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0)
+        die("Cluster B allowed node add of Cluster A server 0!");
+    printf("  Cluster A peer refused as another cluster\n");
+
+    /* Wait for all 3 replicas of both volumes to catch up (ISR = 3). */
+    await_isr(new_rl, "plant", 3, 45000, "Cluster B plant ISR 3");
+    await_isr(new_rl, "grid", 3, 45000, "Cluster B grid ISR 3");
+    printf("  all replicas caught up on Cluster B (ISR = 3 on both volumes)\n");
+
+    /* Verify exact 64-bit series IDs, rows, deletes, states, retention, and new post-restore writes! */
+    int lb_plant = find_vol_leader_idx(3, "plant", 3, 3, NULL);
+    int lb_grid = find_vol_leader_idx(3, "grid", 3, 3, NULL);
+    if (lb_plant < 0 || lb_grid < 0)
+        die("Cluster B volume leaders not found");
+
+    tsdbc *cb = client(lb_plant);
+    tsdbc_set_retry(cb, 30000);
+    tsdb_sid b_temp = 0, b_mode = 0, b_volt = 0, b_amp = 0;
+    if ((rc = tsdbc_series(cb, "plant.temp", 0, &b_temp)) != 0 ||
+        (rc = tsdbc_series(cb, "plant.mode", 0, &b_mode)) != 0)
+        die("Cluster B lookup plant series failed: %s", tsdbc_strerror(rc));
+    if (b_temp != sid_temp || b_mode != sid_mode)
+        die("Cluster B series IDs changed! plant.temp 0x%" PRIx64 " vs 0x%" PRIx64 ", plant.mode 0x%" PRIx64
+            " vs 0x%" PRIx64,
+            (uint64_t)b_temp, (uint64_t)sid_temp, (uint64_t)b_mode, (uint64_t)sid_mode);
+
+    tsdbc *cb2 = client(lb_grid);
+    tsdbc_set_retry(cb2, 30000);
+    if ((rc = tsdbc_series(cb2, "grid.volt", 0, &b_volt)) != 0 ||
+        (rc = tsdbc_series(cb2, "grid.amp", 0, &b_amp)) != 0)
+        die("Cluster B lookup grid series failed: %s", tsdbc_strerror(rc));
+    if (b_volt != sid_volt || b_amp != sid_amp)
+        die("Cluster B grid series IDs changed!");
+
+    struct restore_qacc q_temp_b = {0}, q_mode_b = {.is_state = 1}, q_volt_b = {0}, q_amp_b = {0};
+    if ((rc = tsdbc_query_raw(cb, b_temp, 0, INT64_MAX / 2, restore_raw_cb, &q_temp_b)) != 0 ||
+        (rc = tsdbc_query_values(cb, b_mode, 0, INT64_MAX / 2, NULL, restore_val_cb, &q_mode_b)) != 0 ||
+        (rc = tsdbc_query_raw(cb2, b_volt, 0, INT64_MAX / 2, restore_raw_cb, &q_volt_b)) != 0 ||
+        (rc = tsdbc_query_raw(cb2, b_amp, 0, INT64_MAX / 2, restore_raw_cb, &q_amp_b)) != 0)
+        die("Cluster B queries failed: %s", tsdbc_strerror(rc));
+
+    if (q_temp_b.n != q_temp_a.n || memcmp(q_temp_b.ts, q_temp_a.ts, q_temp_a.n * sizeof(int64_t)) != 0 ||
+        memcmp(q_temp_b.v, q_temp_a.v, q_temp_a.n * sizeof(float)) != 0)
+        die("Cluster B plant.temp rows differ from Cluster A (got %zu vs %zu)", q_temp_b.n, q_temp_a.n);
+    if (q_mode_b.n != q_mode_a.n || memcmp(q_mode_b.ts, q_mode_a.ts, q_mode_a.n * sizeof(int64_t)) != 0 ||
+        memcmp(q_mode_b.sv, q_mode_a.sv, q_mode_a.n * sizeof(uint32_t)) != 0)
+        die("Cluster B plant.mode states differ from Cluster A");
+    if (q_volt_b.n != q_volt_a.n || memcmp(q_volt_b.ts, q_volt_a.ts, q_volt_a.n * sizeof(int64_t)) != 0 ||
+        memcmp(q_volt_b.v, q_volt_a.v, q_volt_a.n * sizeof(float)) != 0)
+        die("Cluster B grid.volt rows differ from Cluster A");
+    if (q_amp_b.n != q_amp_a.n || memcmp(q_amp_b.ts, q_amp_a.ts, q_amp_a.n * sizeof(int64_t)) != 0 ||
+        memcmp(q_amp_b.v, q_amp_a.v, q_amp_a.n * sizeof(float)) != 0)
+        die("Cluster B grid.amp rows differ from Cluster A");
+
+    /* Check state dictionary names and retention preserved. */
+    char sname[64];
+    if ((rc = tsdbc_state_name(cb, b_mode, st_run, sname, sizeof sname)) != 0 || strcmp(sname, "RUN") != 0 ||
+        (rc = tsdbc_state_name(cb, b_mode, st_idle, sname, sizeof sname)) != 0 || strcmp(sname, "IDLE") != 0 ||
+        (rc = tsdbc_state_name(cb, b_mode, st_fault, sname, sizeof sname)) != 0 || strcmp(sname, "FAULT") != 0)
+        die("Cluster B state names mismatch");
+    int64_t got_ret1 = 0, got_ret2 = 0;
+    if ((rc = tsdbc_get_retention(cb, b_temp, &got_ret1)) != 0 || got_ret1 != ret_temp_ms ||
+        (rc = tsdbc_get_retention(cb2, b_amp, &got_ret2)) != 0 || got_ret2 != ret_amp_ms)
+        die("Cluster B retention mismatch (got %" PRId64 ", %" PRId64 ")", got_ret1, got_ret2);
+
+    /* Check FNO on restored volume leader was raised strictly past Cluster A's cut P (catches restorefnolow). */
+    {
+        char d_lb[PATH_MAX], fno_path[PATH_MAX + 40];
+        server_dir(lb_plant, d_lb, sizeof d_lb);
+        snprintf(fno_path, sizeof fno_path, "%s/v%" PRIu32 "/FNO", d_lb, vnum_plant);
+        int ffd = open(fno_path, O_RDONLY | O_CLOEXEC);
+        if (ffd < 0)
+            die("open restored FNO %s: %s", fno_path, strerror(errno));
+        uint64_t got_fno = 0, best_gen = 0;
+        for (int s = 0; s < 2; s++) {
+            uint64_t rec[4] = {0};
+            if (pread(ffd, rec, sizeof rec, (off_t)s * 4096) == (ssize_t)sizeof rec &&
+                rec[0] == 0x314f4e4642445354ull && rec[2] >= best_gen) {
+                best_gen = rec[2];
+                got_fno = rec[1];
+            }
+        }
+        close(ffd);
+        if (got_fno <= ci1.p)
+            die("restored plant FNO not raised strictly past P (fno=%" PRIu64 " P=%" PRIu64 ")", got_fno, ci1.p);
+    }
+
+    /* Post-restore writes on both volumes (catches restorefnolow as well). */
+    int64_t new_ts[5] = {t_base + 500000, t_base + 501000, t_base + 502000, t_base + 503000, t_base + 504000};
+    float new_v[5] = {99.1f, 99.2f, 99.3f, 99.4f, 99.5f};
+    if ((rc = tsdbc_insert_series(cb, b_temp, new_ts, new_v, 5)) != 0)
+        die("post-restore write on plant.temp failed: %s", tsdbc_strerror(rc));
+    if ((rc = tsdbc_insert_series(cb2, b_volt, new_ts, new_v, 5)) != 0)
+        die("post-restore write on grid.volt failed: %s", tsdbc_strerror(rc));
+    struct restore_qacc q_post = {0};
+    if ((rc = tsdbc_query_raw(cb, b_temp, t_base + 500000, t_base + 505000, restore_raw_cb, &q_post)) != 0 ||
+        q_post.n != 5)
+        die("post-restore readback on plant.temp failed (rc=%d n=%zu)", rc, q_post.n);
+    tsdbc_close(cb);
+    tsdbc_close(cb2);
+    printf("  all series, exact 64-bit IDs, deletes, states, retention, and post-restore writes verified\n");
+
+    /* Check restore into a non-empty cluster is refused. */
+    snprintf(args, sizeof args, "cluster restore-data %s --from %s --secret-file %s", new_rl_peer, bk_dir, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0)
+        die("restore-data into non-empty Cluster B was NOT refused!");
+    printf("  restore-data into non-empty cluster refused\n");
+
+    /* ---- 4. Cluster C (1 node, server 6): test (d) active NODE_PREPARE refusal and (c) --redundancy override ---- */
+    start(6);
+    init_fast(6);
+    char c_peer[META_ADDR_MAX], c_sdir[PATH_MAX], c_snap[PATH_MAX + 32], c_copy[PATH_MAX + 32];
+    peer_of(6, c_peer, sizeof c_peer);
+    snprintf(c_sdir, sizeof c_sdir, "%s/n6/state", base);
+    snprintf(c_snap, sizeof c_snap, "%s/snapshot", c_sdir);
+    snprintf(c_copy, sizeof c_copy, "%s/copy", c_sdir);
+    t0 = now_ms();
+    while ((access(c_snap, F_OK) != 0 || access(c_copy, F_OK) != 0) && now_ms() - t0 < 10000)
+        usleep(50000);
+    if (access(c_snap, F_OK) != 0)
+        die("Cluster C snapshot did not appear at %s", c_snap);
+
+    /* (d) Inject active NODE_PREPARE (prepared_node == 1) into Cluster C's snapshot/copy, restart, verify META_ERR_STATE. */
+    stop(6, SIGTERM);
+    {
+        static uint8_t orig_snap[1 << 20], orig_copy[1 << 20];
+        size_t n_snap = snapv_read(c_snap, orig_snap, sizeof orig_snap);
+        size_t n_copy = snapv_read(c_copy, orig_copy, sizeof orig_copy);
+        struct meta_state mc;
+        meta_init(&mc);
+        if (meta_snapshot_decode(&mc, orig_copy, n_copy) != META_OK || !mc.initialised)
+            die("Cluster C meta_snapshot_decode(copy) failed (init=%d)", mc.initialised);
+        mc.prepared_node = 1;
+        mc.prepared_until_ms = 9999999999999ULL;
+        memcpy(mc.prepared_triple, mc.triple, sizeof mc.prepared_triple);
+        mc.prepared_by = 1;
+        uint8_t *pbuf = NULL;
+        size_t plen = 0;
+        if (meta_snapshot_encode(&mc, &pbuf, &plen) != 0)
+            die("Cluster C meta_snapshot_encode(NODE_PREPARE) failed");
+        meta_free(&mc);
+        snapv_write(c_snap, pbuf, plen);
+        snapv_write(c_copy, pbuf, plen);
+        free(pbuf);
+
+        start(6);
+        await_view(6, p_leader_self, NULL, "Cluster C leader (NODE_PREPARE)");
+        peer_of(6, c_peer, sizeof c_peer);
+        struct view vc;
+        view(6, &vc);
+        if (vc.m.prepared_node != 1)
+            die("Cluster C did not load prepared_node=1 (got %" PRIu32 ")", vc.m.prepared_node);
+        view_free(&vc);
+
+        struct cluster_restore_req rreq;
+        memset(&rreq, 0, sizeof rreq);
+        snprintf(rreq.dir, sizeof rreq.dir, "%s", bk_dir);
+        rreq.red_override = RESTORE_RED_REPLICAS;
+        rreq.replicas = 1;
+        uint8_t rbuf[512], *rrep = NULL;
+        size_t rrl = cluster_restore_encode(&rreq, rbuf, sizeof rbuf), rlen = 0;
+        int arc = 0;
+        char aerr[256];
+        if (cluster_admin(c_peer, secret, secret_len, CLUSTER_OP_RESTORE, rbuf, rrl, 10000, &arc, &rrep, &rlen, aerr,
+                          sizeof aerr) != 0)
+            die("Cluster C NODE_PREPARE restore RPC transport error: %s", aerr);
+        free(rrep);
+        if (arc != META_ERR_STATE)
+            die("restore-data with active NODE_PREPARE returned %d (%s), expected META_ERR_STATE", arc,
+                cluster_strerror(arc));
+        printf("  restore-data refused with META_ERR_STATE while NODE_PREPARE is active\n");
+
+        /* Restore clean Cluster C snapshot/copy (prepared_node == 0) and restart. */
+        stop(6, SIGTERM);
+        snapv_write(c_snap, orig_snap, n_snap);
+        snapv_write(c_copy, orig_copy, n_copy);
+        start(6);
+        await_view(6, p_leader_self, NULL, "Cluster C leader (clean)");
+        peer_of(6, c_peer, sizeof c_peer);
+    }
+
+    /* (c) Restore Cluster A's replicas=3 backup onto 1-node Cluster C using --redundancy replicas=1 override! */
+    snprintf(args, sizeof args, "cluster restore-data %s --from %s --redundancy replicas=1 --secret-file %s", c_peer,
+             bk_dir, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("Cluster C restore-data --redundancy replicas=1 failed:\n%s", out);
+    {
+        struct view vc;
+        view(6, &vc);
+        const struct meta_volume *cp = meta_volume(&vc.m, vnum_plant);
+        const struct meta_volume *cg = meta_volume(&vc.m, vnum_grid);
+        if (!cp || !cg || cp->nrep != 1 || cg->nrep != 1 || !cp->gc_suspended || !cg->gc_suspended)
+            die("Cluster C --redundancy replicas=1 mismatch: plant nrep=%u gc=%u, grid nrep=%u gc=%u",
+                cp ? cp->nrep : 0, cp ? cp->gc_suspended : 0, cg ? cg->nrep : 0, cg ? cg->gc_suspended : 0);
+        view_free(&vc);
+        tsdbc *cc = client(6);
+        tsdbc_set_retry(cc, 30000);
+        struct restore_qacc qc = {0};
+        if ((rc = tsdbc_query_raw(cc, sid_temp, 0, INT64_MAX / 2, restore_raw_cb, &qc)) != 0 || qc.n != q_temp_a.n)
+            die("Cluster C --redundancy replicas=1 readback failed (rc=%d n=%zu vs %zu)", rc, qc.n, q_temp_a.n);
+        tsdbc_close(cc);
+        printf("  --redundancy replicas=1 override verified on 1-node Cluster C (both volumes nrep=1, data intact)\n");
+    }
+
+    /* ---- 5. (e) WAL safety checks (wal_flushed non-resurrection, past-P & truncated tail rejection) ---- */
+    restore_test_wal_checks();
+
+    stop_all();
+}
+
+#ifdef TSDB_EC
+
+/* ---- Helpers for scen_restoreec (P3 p3-renc) ---- */
+
+struct renc_qacc {
+    int64_t ts[1024];
+    float fv[1024];
+    uint32_t sv[1024];
+    int64_t iv[1024];
+    size_t n;
+    int kind; /* 0: float, 1: state, 2: int64 */
+};
+
+static int renc_raw_cb(void *ctx, const int64_t *ts, const float *v, size_t n)
+{
+    struct renc_qacc *a = ctx;
+    for (size_t i = 0; i < n; i++) {
+        if (a->n >= 1024)
+            return TSDB_ERR_NOMEM;
+        a->ts[a->n] = ts[i];
+        a->fv[a->n] = v[i];
+        a->n++;
+    }
+    return 0;
+}
+
+static int renc_val_cb(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
+{
+    struct renc_qacc *a = ctx;
+    for (size_t i = 0; i < n; i++) {
+        if (a->n >= 1024)
+            return TSDB_ERR_NOMEM;
+        a->ts[a->n] = ts[i];
+        if (a->kind == 1)
+            a->sv[a->n] = ((const uint32_t *)v->values)[i];
+        else
+            a->iv[a->n] = ((const int64_t *)v->values)[i];
+        a->n++;
+    }
+    return 0;
+}
+
+static void renc_qacc_eq(const char *what, const struct renc_qacc *got, const struct renc_qacc *want)
+{
+    if (got->n != want->n)
+        die("%s: row count mismatch (got %zu, want %zu)", what, got->n, want->n);
+    for (size_t i = 0; i < want->n; i++) {
+        if (got->ts[i] != want->ts[i])
+            die("%s: ts[%zu] mismatch (got %" PRId64 ", want %" PRId64 ")", what, i, got->ts[i], want->ts[i]);
+        if (want->kind == 0) {
+            if (memcmp(&got->fv[i], &want->fv[i], sizeof(float)) != 0)
+                die("%s: float[%zu] mismatch (got %g, want %g)", what, i, got->fv[i], want->fv[i]);
+        } else if (want->kind == 1) {
+            if (got->sv[i] != want->sv[i])
+                die("%s: state[%zu] mismatch (got %" PRIu32 ", want %" PRIu32 ")", what, i, got->sv[i], want->sv[i]);
+        } else {
+            if (got->iv[i] != want->iv[i])
+                die("%s: int64[%zu] mismatch (got %" PRId64 ", want %" PRId64 ")", what, i, got->iv[i], want->iv[i]);
+        }
+    }
+}
+
+/* Minimal read-only cold_ops for offline eng_open + bk_cut on a stopped Cluster A EC leader volume. */
+static int renc_cut_see_epoch(void *ctx, uint64_t e) { (void)ctx; (void)e; return 0; }
+static uint64_t renc_cut_epoch(void *ctx) { (void)ctx; return 1; }
+static bool renc_cut_writable(void *ctx) { (void)ctx; return false; }
+static bool renc_cut_all_up(void *ctx) { (void)ctx; return false; }
+static bool renc_cut_gc_susp(void *ctx) { (void)ctx; return true; }
+static void renc_cut_free(void *ctx) { (void)ctx; }
+static int renc_cut_put(void *ctx, const uint8_t oid[16], const chunk_geom *g, uint64_t ep, const chunk_put_src *s,
+                        uint64_t *sums)
+{
+    (void)ctx; (void)oid; (void)g; (void)ep; (void)s; (void)sums;
+    return TSDB_ERR_UNAVAILABLE;
+}
+static int renc_cut_obj_open(void *ctx, const uint8_t oid[16], const chunk_geom *ex, const uint64_t *rs, cold_obj **out)
+{
+    (void)ctx; (void)oid; (void)ex; (void)rs; *out = NULL;
+    return TSDB_ERR_UNAVAILABLE;
+}
+static int renc_cut_del(void *ctx, const uint8_t oid[16], unsigned pos, uint64_t ep, int why)
+{
+    (void)ctx; (void)oid; (void)pos; (void)ep; (void)why;
+    return TSDB_ERR_UNAVAILABLE;
+}
+static int renc_cut_list(void *ctx, chunk_list_fn fn, void *fctx)
+{
+    (void)ctx; (void)fn; (void)fctx;
+    return TSDB_ERR_UNAVAILABLE;
+}
+static int renc_cut_owner(void *ctx, const chunk_listed *c, uint8_t u[16])
+{
+    (void)ctx; (void)c; (void)u;
+    return TSDB_ERR_UNAVAILABLE;
+}
+static int renc_cut_make(void *arg, tier *t, uint32_t volume, const uint8_t vuuid[16], void **ctx)
+{
+    (void)t; (void)volume; (void)vuuid;
+    *ctx = arg;
+    return 0;
+}
+static uint64_t renc_cut_epoch_fn(void *arg, uint32_t volume) { (void)arg; (void)volume; return 1; }
+
+static const cold_ops renc_cut_coldops = {
+    .name = "renc-cut-ro",
+    .put_stream = renc_cut_put,
+    .obj_open = renc_cut_obj_open,
+    .del = renc_cut_del,
+    .list_names = renc_cut_list,
+    .owner = renc_cut_owner,
+    .see_epoch = renc_cut_see_epoch,
+    .epoch = renc_cut_epoch,
+    .writable = renc_cut_writable,
+    .all_up = renc_cut_all_up,
+    .gc_suspended = renc_cut_gc_susp,
+    .ctx_free = renc_cut_free,
+};
+
+struct renc_cut_attach_arg {
+    int k, m;
+};
+
+static int renc_cut_cluster_attach(void *arg, uint32_t volume, tier_attach *a, tier_settings *s)
+{
+    (void)volume;
+    struct renc_cut_attach_arg *ca = arg;
+    s->k = ca->k;
+    s->m = ca->m;
+    s->cache_mb = 4;
+    a->ops = &renc_cut_coldops;
+    a->make = renc_cut_make;
+    a->make_arg = ca;
+    a->epoch = renc_cut_epoch_fn;
+    a->epoch_arg = ca;
+    return 0;
+}
+
+/* Direct stripe-store chunk_source adapter for bkcopy_decode_ec_cb over Cluster A's :hdd stores. */
+struct renc_stripe_stores {
+    chunk_store *st[CHUNK_POS_MAX];
+    unsigned nstripe;
+};
+
+struct renc_stripe_obj {
+    chunk_rd *rd[CHUNK_POS_MAX];
+    int st[CHUNK_POS_MAX];
+    unsigned npos;
+};
+
+static int renc_src_read(void *ctx, unsigned pos, uint64_t off, void *buf, size_t len)
+{
+    struct renc_stripe_obj *o = ctx;
+    if (pos >= o->npos || !o->rd[pos])
+        return pos < o->npos ? o->st[pos] : CHUNK_ST_ABSENT;
+    int rc = chunk_rd_read(o->rd[pos], off, buf, len);
+    return rc == 0 ? 0 : (rc == TSDB_ERR_CORRUPT ? CHUNK_ST_DAMAGED : CHUNK_ST_IOERR);
+}
+
+static const uint64_t *renc_src_sums(void *ctx, unsigned pos, int *status)
+{
+    struct renc_stripe_obj *o = ctx;
+    if (pos >= o->npos || !o->rd[pos]) {
+        *status = pos < o->npos ? o->st[pos] : CHUNK_ST_ABSENT;
+        return NULL;
+    }
+    *status = CHUNK_ST_OK;
+    return chunk_rd_sums(o->rd[pos]);
+}
+
+static int renc_open_source(void *ctx, uint32_t volume, const uint8_t vuuid[16], const struct ec_record *rec,
+                            const chunk_geom *g, chunk_source *src_out, void **handle_out)
+{
+    struct renc_stripe_stores *ss = ctx;
+    unsigned npos = chunk_npos(g);
+    if (npos > ss->nstripe || npos > CHUNK_POS_MAX)
+        return TSDB_ERR_INVALID;
+    struct renc_stripe_obj *o = calloc(1, sizeof *o);
+    if (!o)
+        return TSDB_ERR_NOMEM;
+    o->npos = npos;
+    unsigned ok = 0;
+    for (unsigned pos = 0; pos < npos; pos++) {
+        chunk_ident cid = {.volume = volume, .pos = (uint16_t)pos};
+        memcpy(cid.vuuid, vuuid, 16);
+        memcpy(cid.oid, rec->oid, 16);
+        if (!ss->st[pos]) {
+            o->st[pos] = CHUNK_ST_DOWN;
+            continue;
+        }
+        int rc = chunk_rd_open(ss->st[pos], &cid, &o->rd[pos]);
+        if (rc == 0) {
+            o->st[pos] = CHUNK_ST_OK;
+            ok++;
+        } else {
+            o->st[pos] = (rc == TSDB_ERR_NOTFOUND) ? CHUNK_ST_ABSENT : CHUNK_ST_DAMAGED;
+        }
+    }
+    if (ok < g->k) {
+        for (unsigned pos = 0; pos < npos; pos++)
+            if (o->rd[pos])
+                chunk_rd_close(o->rd[pos]);
+        free(o);
+        return TSDB_ERR_UNAVAILABLE;
+    }
+    memset(src_out, 0, sizeof *src_out);
+    src_out->ctx = o;
+    bks_hex_encode(rec->oid, 16, src_out->name);
+    src_out->read = renc_src_read;
+    src_out->sums = renc_src_sums;
+    src_out->positions = rec->positions;
+    *handle_out = o;
+    return 0;
+}
+
+static void renc_close_source(void *ctx, void *handle)
+{
+    (void)ctx;
+    struct renc_stripe_obj *o = handle;
+    if (!o)
+        return;
+    for (unsigned pos = 0; pos < o->npos; pos++)
+        if (o->rd[pos])
+            chunk_rd_close(o->rd[pos]);
+    free(o);
+}
+
+static void renc_verify_series_on(int srv_idx, const char *label, tsdb_sid sid_temp, tsdb_sid sid_mode, tsdb_sid sid_cnt,
+                                  const struct renc_qacc *want_temp, const struct renc_qacc *want_mode,
+                                  const struct renc_qacc *want_cnt)
+{
+    tsdbc *c = client(srv_idx);
+    tsdbc_set_retry(c, 30000);
+    struct renc_qacc qt = {.kind = 0}, qm = {.kind = 1}, qc = {.kind = 2};
+    int rc;
+    if ((rc = tsdbc_query_raw(c, sid_temp, 0, INT64_MAX / 2, renc_raw_cb, &qt)) != 0)
+        die("%s: query ec.temp failed: %s", label, tsdbc_strerror(rc));
+    if ((rc = tsdbc_query_values(c, sid_mode, 0, INT64_MAX / 2, NULL, renc_val_cb, &qm)) != 0)
+        die("%s: query ec.mode failed: %s", label, tsdbc_strerror(rc));
+    if ((rc = tsdbc_query_values(c, sid_cnt, 0, INT64_MAX / 2, NULL, renc_val_cb, &qc)) != 0)
+        die("%s: query ec.cnt failed: %s", label, tsdbc_strerror(rc));
+
+    tsdb_sid got_s = 0;
+    if ((rc = tsdbc_series(c, "ec.temp", 0, &got_s)) != 0 || got_s != sid_temp)
+        die("%s: lookup ec.temp failed or sid changed (rc=%d got %" PRIu64 " want %" PRIu64 ")", label, rc,
+            (uint64_t)got_s, (uint64_t)sid_temp);
+    if ((rc = tsdbc_series(c, "ec.mode", 0, &got_s)) != 0 || got_s != sid_mode)
+        die("%s: lookup ec.mode failed or sid changed (rc=%d got %" PRIu64 " want %" PRIu64 ")", label, rc,
+            (uint64_t)got_s, (uint64_t)sid_mode);
+    if ((rc = tsdbc_series(c, "ec.cnt", 0, &got_s)) != 0 || got_s != sid_cnt)
+        die("%s: lookup ec.cnt failed or sid changed (rc=%d got %" PRIu64 " want %" PRIu64 ")", label, rc,
+            (uint64_t)got_s, (uint64_t)sid_cnt);
+    tsdbc_close(c);
+
+    renc_qacc_eq(label, &qt, want_temp);
+    renc_qacc_eq(label, &qm, want_mode);
+    renc_qacc_eq(label, &qc, want_cnt);
+}
+
+static void renc_check_ec_geom(int srv_idx, uint32_t vnum, uint16_t max_k, uint16_t want_m)
+{
+    char d[PATH_MAX + 80], vp[PATH_MAX + 120];
+    server_dir(srv_idx, d, sizeof d);
+    snprintf(vp, sizeof vp, "%s/v%" PRIu32, d, vnum);
+    int dfd = open(vp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0)
+        die("open %s: %s", vp, strerror(errno));
+    DIR *dd = opendir(vp);
+    if (!dd) {
+        close(dfd);
+        die("opendir %s: %s", vp, strerror(errno));
+    }
+    int nec = 0;
+    for (struct dirent *e; (e = readdir(dd));) {
+        size_t l = strlen(e->d_name);
+        if (l <= 3 || strcmp(e->d_name + l - 3, ".ec") != 0 || strncmp(e->d_name, "retired_", 8) == 0)
+            continue;
+        part *ep = NULL;
+        int rc = part_open_ec_at(dfd, e->d_name, e->d_name, true, false, &ep);
+        if (rc != 0)
+            die("part_open_ec_at(%s/%s) failed: %d", vp, e->d_name, rc);
+        if (ep->ec->rec.k == 0 || ep->ec->rec.k > max_k || ep->ec->rec.m != want_m || ep->ec->rec.positions != 0 ||
+            ep->ec->rec.stripe_version == 0)
+            die("%s/%s: unexpected EC record k=%u m=%u pos=0x%x sv=%" PRIu64 " (want k<=%u m=%u)", vp, e->d_name,
+                ep->ec->rec.k, ep->ec->rec.m, ep->ec->rec.positions, ep->ec->rec.stripe_version, max_k, want_m);
+        part_unref(ep);
+        nec++;
+    }
+    closedir(dd);
+    close(dfd);
+    if (nec < 2)
+        die("%s: expected >= 2 restored .ec parts, got %d", vp, nec);
+}
+
+static int renc_flip_pos0_chunks(const char *hdd_dir, uint32_t vnum)
+{
+    char cdir[PATH_MAX + 128];
+    snprintf(cdir, sizeof cdir, "%s/chunks/s%" PRIu32, hdd_dir, vnum);
+    DIR *dd = opendir(cdir);
+    if (!dd)
+        die("renc_flip_pos0_chunks: opendir %s: %s", cdir, strerror(errno));
+    int n = 0;
+    for (struct dirent *e; (e = readdir(dd));) {
+        size_t l = strlen(e->d_name);
+        if (e->d_name[0] != 'o' || l <= 8 || strcmp(e->d_name + l - 8, ".0.chunk") != 0)
+            continue;
+        char fp[PATH_MAX + 256];
+        snprintf(fp, sizeof fp, "%s/%s", cdir, e->d_name);
+        int fd = open(fp, O_RDWR | O_NOFOLLOW);
+        if (fd < 0)
+            die("renc_flip_pos0_chunks: open %s: %s", fp, strerror(errno));
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+            die("renc_flip_pos0_chunks: stat %s failed", fp);
+        off_t off = (off_t)(CHUNK_HDR_BYTES + 80);
+        if (st.st_size <= off + CHUNK_FTR_BYTES + 8)
+            die("renc_flip_pos0_chunks: %s too small (%lld)", fp, (long long)st.st_size);
+        uint8_t b = 0;
+        if (pread(fd, &b, 1, off) != 1)
+            die("renc_flip_pos0_chunks: pread %s: %s", fp, strerror(errno));
+        b ^= 0xFFu;
+        if (pwrite(fd, &b, 1, off) != 1)
+            die("renc_flip_pos0_chunks: pwrite %s: %s", fp, strerror(errno));
+        close(fd);
+        n++;
+    }
+    closedir(dd);
+    if (n < 2)
+        die("renc_flip_pos0_chunks: expected >= 2 pos-0 chunks in %s, got %d", cdir, n);
+    return n;
+}
+
+static void renc_transfer_vol(int via, uint32_t vnum, uint32_t to_node)
+{
+    uint8_t body[8], *reply = NULL;
+    size_t rl = 0, bl = cluster_volume_force_encode(vnum, to_node, body);
+    for (uint64_t t0 = now_ms();;) {
+        int rc = admin(via, CLUSTER_OP_VOLUME_TRANSFER, body, bl, 1, &reply, &rl);
+        free(reply);
+        reply = NULL;
+        if (rc == 0)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("volume %" PRIu32 " transfer to node %" PRIu32 " failed: %s", vnum, to_node, cluster_strerror(rc));
+        usleep(100000);
+    }
+    for (uint64_t t0 = now_ms();;) {
+        struct view v;
+        view(via, &v);
+        const struct meta_volume *mv = meta_volume(&v.m, vnum);
+        int ok = mv && mv->leader == to_node;
+        view_free(&v);
+        if (ok)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("volume %" PRIu32 " did not move leader to node %" PRIu32, vnum, to_node);
+        usleep(100000);
+    }
+}
+
+static void renc_wait_rejoin(int first, int count, int via)
+{
+    for (uint64_t t0w = now_ms();;) {
+        int rl = find_raft_leader_idx(first, count, -1);
+        if (rl >= 0) {
+            struct view vw;
+            view(via, &vw);
+            int all_ok = (vw.st.leader == ids[rl]);
+            for (int k = first; k < first + count && all_ok; k++) {
+                char want_p[META_ADDR_MAX];
+                peer_of(k, want_p, sizeof want_p);
+                const struct meta_member *mb = meta_member(&vw.m, ids[k]);
+                if (!mb || mb->state != META_UP || strcmp(mb->peer, want_p) != 0)
+                    all_ok = 0;
+            }
+            view_free(&vw);
+            if (all_ok)
+                break;
+        }
+        if (now_ms() - t0w > 30000)
+            die("restarted nodes [%d..%d) did not rejoin with updated peer addresses", first, first + count);
+        usleep(100000);
+    }
+}
+
+#endif /* TSDB_EC */
+
+static void scen_restoreec(void)
+{
+    scenario("restoreec");
+#ifndef TSDB_EC
+    printf("  skipped: this build has no erasure codec (x86-64 only)\n");
+    return;
+#else
+    fwd_on = 1;
+    const char *cli = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+    char args[PATH_MAX * 2 + 256], out[8192];
+
+    /* ---- 1. Cluster A (7 nodes: slots 0..6, 4+2 EC volume with :hdd stores, epoll on nodes >= 2) ---- */
+    static char a_hdd[7][PATH_MAX + 64], a_xa[7][PATH_MAX + 256];
+    int a_idxs[7];
+    for (int i = 0; i < 7; i++) {
+        a_idxs[i] = i;
+        snprintf(a_hdd[i], sizeof a_hdd[i], "%s/a_hdd_%d", base, i);
+        disk_make(a_hdd[i], "hdd");
+        snprintf(a_xa[i], sizeof a_xa[i],
+                 "%s--disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 60000",
+                 i >= 2 ? "--io epoll " : "", a_hdd[i]);
+        xargs[i] = a_xa[i];
+    }
+    start_many(a_idxs, 7);
+    init_fast(0);
+    for (int i = 1; i < 7; i++)
+        node_add(0, i);
+    unsigned want_v5 = 5, want_p7 = 7;
+    await_view(0, p_voters, &want_v5, "Cluster A 5 voters");
+    await_view(0, p_n_placeable, &want_p7, "Cluster A 7 placeable members");
+
+    uint32_t vnum_ec = 0;
+    char text[256];
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "ecvol", 0, 4, 2, &vnum_ec, text, sizeof text)) != 0;
+         usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("Cluster A add ecvol (4+2): %s (%s)", cluster_strerror(rc), text);
+    await_isr(0, "ecvol", 3, 30000, "Cluster A ecvol ISR 3");
+
+    int la = find_vol_leader_idx(0, "ecvol", 0, 7, &vnum_ec);
+    if (la < 0)
+        die("Cluster A ecvol leader not found");
+
+    tsdbc *ca = client(la);
+    tsdbc_set_retry(ca, 30000);
+    tsdb_sid sid_temp = 0, sid_mode = 0, sid_cnt = 0;
+    if ((rc = tsdbc_series_at(ca, "ec.temp", "ecvol", &sid_temp)) != 0 ||
+        (rc = tsdbc_series_create(ca, "ec.mode", TSDB_STATE, "ecvol", &sid_mode)) != 0 ||
+        (rc = tsdbc_series_create(ca, "ec.cnt", TSDB_INT64, "ecvol", &sid_cnt)) != 0)
+        die("Cluster A series create: %s", tsdbc_strerror(rc));
+    uint32_t st_run = 0, st_idle = 0, st_fault = 0;
+    if ((rc = tsdbc_state(ca, sid_mode, "RUN", &st_run)) != 0 ||
+        (rc = tsdbc_state(ca, sid_mode, "IDLE", &st_idle)) != 0 ||
+        (rc = tsdbc_state(ca, sid_mode, "FAULT", &st_fault)) != 0)
+        die("Cluster A states: %s", tsdbc_strerror(rc));
+
+    /* Write 2 settled days (day0, day1) in 2 batches a flush apart so idle merge makes level-1 parts and settles! */
+    const int64_t day0 = 1704067200000LL; /* 2024-01-01 */
+    const int64_t day1 = day0 + 86400000LL;
+    for (int b = 0; b < 2; b++) {
+        int64_t ts_t[150], ts_m[30], ts_c[100];
+        float fv[150];
+        uint32_t sv[30];
+        int64_t iv[100];
+        for (int d = 0; d < 2; d++) {
+            int64_t db = d == 0 ? day0 : day1;
+            for (int i = 0; i < 75; i++) {
+                int idx = d * 75 + i;
+                ts_t[idx] = db + 1000LL * (b * 100 + i + 1);
+                fv[idx] = 10.5f + (float)d * 100.0f + (float)(b * 100 + i) * 0.25f;
+            }
+            for (int i = 0; i < 15; i++) {
+                int idx = d * 15 + i;
+                ts_m[idx] = db + 10000LL * (b * 20 + i + 1);
+                sv[idx] = ((idx + b) % 3 == 0) ? st_run : ((idx + b) % 3 == 1) ? st_idle : st_fault;
+            }
+            for (int i = 0; i < 50; i++) {
+                int idx = d * 50 + i;
+                ts_c[idx] = db + 2000LL * (b * 60 + i + 1);
+                iv[idx] = 1000000LL * (d + 1) + (int64_t)(b * 100 + i) * 7LL;
+            }
+        }
+        tsdb_values v_mode = {.type = TSDB_STATE, .values = sv};
+        tsdb_values v_cnt = {.type = TSDB_INT64, .values = iv};
+        if ((rc = tsdbc_insert_series(ca, sid_temp, ts_t, fv, 150)) != 0 ||
+            (rc = tsdbc_insert_series_values(ca, sid_mode, ts_m, &v_mode, 30)) != 0 ||
+            (rc = tsdbc_insert_series_values(ca, sid_cnt, ts_c, &v_cnt, 100)) != 0 ||
+            (rc = tsdbc_flush(ca)) != 0)
+            die("Cluster A batch %d insert/flush: %s", b, tsdbc_strerror(rc));
+        usleep(500000);
+    }
+    /* Apply a range delete inside settled day0 and flush it so it settles cleanly too. */
+    if ((rc = tsdbc_delete_range(ca, sid_temp, day0 + 20000LL, day0 + 50000LL)) != 0 ||
+        (rc = tsdbc_flush(ca)) != 0)
+        die("Cluster A delete_range/flush: %s", tsdbc_strerror(rc));
+
+    /* Wait for day0 & day1 to settle into >= 2 .ec parts with ZERO young .part files left. */
+    for (uint64_t t0 = now_ms(); ecb_ec_parts(la, vnum_ec) < 2; usleep(200000))
+        if (now_ms() - t0 > 90000)
+            die("Cluster A did not settle >= 2 .ec parts within 90 s (got %d)", ecb_ec_parts(la, vnum_ec));
+    char live_buf[1024];
+    for (uint64_t t0 = now_ms(); ecb_live_parts(la, vnum_ec, live_buf, sizeof live_buf) != 0; usleep(200000))
+        if (now_ms() - t0 > 90000)
+            die("Cluster A still has unsettled .part(s) after 90 s:%s", live_buf);
+    int a_nec = ecb_ec_parts(la, vnum_ec);
+
+    /* Prepare late rows written directly into settled day0 PLUS young rows: both will be written WITHOUT flushing
+     * into the live open engine before bk_cut() (while ZERO young .part files exist!), verifying that restore Step 3
+     * (eng_open_min_block) flushes the unflushed WAL tail strictly above ec_max_block so load_parts() never retires
+     * or collides with settled .ec parts! */
+    int64_t t_young = (int64_t)time(NULL) * 1000LL - 3600000LL;
+    int64_t late_ts[10], yts[10];
+    float late_fv[10], yfv[10];
+    int64_t late_iv[10], yiv[10];
+    for (int i = 0; i < 10; i++) {
+        late_ts[i] = day0 + 500000LL + 1000LL * (i + 1);
+        late_fv[i] = 333.0f + (float)i * 0.5f;
+        late_iv[i] = 333000LL + i;
+        yts[i] = t_young + 1000LL * (i + 1);
+        yfv[i] = 99.0f + (float)i * 0.5f;
+        yiv[i] = 99000LL + i;
+    }
+
+    /* Take a LIVE EC backup cut WITHOUT stopping Cluster A first: copy la's settled v<vnum_ec> (0 young .part
+     * files), open it live with flush_interval_ms=60000, append the late day0 + young rows into the unflushed WAL
+     * tail, and call bk_cut() before closing! */
+    struct view va;
+    view(0, &va);
+    uint8_t a_uuid[16], a_vuuid[16];
+    memcpy(a_uuid, va.m.uuid, 16);
+    const struct meta_volume *mva = meta_volume(&va.m, vnum_ec);
+    if (!mva || mva->redundancy != META_RED_EC || mva->nstripe != 6)
+        die("Cluster A ecvol missing or invalid stripe metadata");
+    memcpy(a_vuuid, mva->uuid, 16);
+    uint32_t a_stripe_nodes[6];
+    memcpy(a_stripe_nodes, mva->stripe, sizeof a_stripe_nodes);
+    uint8_t *snap_buf = NULL;
+    size_t snap_len = 0;
+    if (meta_snapshot_encode(&va.m, &snap_buf, &snap_len) != 0)
+        die("meta_snapshot_encode(Cluster A) failed");
+    view_free(&va);
+
+    char bk_dir[PATH_MAX], stage_dir[PATH_MAX], v_copy[PATH_MAX], cmd[PATH_MAX * 3];
+    snprintf(bk_dir, sizeof bk_dir, "%s/bk_ec", base);
+    snprintf(stage_dir, sizeof stage_dir, "%s/cut_stage_ec", base);
+    snprintf(v_copy, sizeof v_copy, "%s/v%" PRIu32, stage_dir, vnum_ec);
+    if (mkdir(bk_dir, 0755) != 0 || mkdir(stage_dir, 0755) != 0)
+        die("mkdir bk_ec/cut_stage_ec: %s", strerror(errno));
+    char d_la[PATH_MAX];
+    server_dir(la, d_la, sizeof d_la);
+    snprintf(cmd, sizeof cmd, "cp -a '%s/v%" PRIu32 "' '%s' && rm -f '%s/LOCK'", d_la, vnum_ec, v_copy, v_copy);
+    if (system(cmd) != 0)
+        die("live copy Cluster A leader v%" PRIu32 " failed", vnum_ec);
+
+    struct bk_cut_info ci_ec;
+    memset(&ci_ec, 0, sizeof ci_ec);
+    {
+        struct renc_cut_attach_arg ca_arg = {.k = 4, .m = 2};
+        tier_set_cluster(renc_cut_cluster_attach, &ca_arg, 4);
+        tsdb_options o;
+        tsdb_options_init(&o);
+        o.merge_threads = 0;
+        o.flush_interval_ms = 60000;
+        o.wal_sync_ms = 0;
+        o.fsync = 1;
+        tier *t = NULL;
+        if ((rc = tier_open(v_copy, &o, &t)) != 0 || !t)
+            die("tier_open for Cluster A EC cut failed: %d", rc);
+        tier_settings ts_cut;
+        memset(&ts_cut, 0, sizeof ts_cut);
+        ts_cut.k = 4;
+        ts_cut.m = 2;
+        ts_cut.cache_mb = 4;
+        tier_attach ta = {.ops = &renc_cut_coldops,
+                          .make = renc_cut_make,
+                          .make_arg = &ca_arg,
+                          .epoch = renc_cut_epoch_fn,
+                          .epoch_arg = &ca_arg,
+                          .settings = &ts_cut};
+        tier_want_attach(t, vnum_ec, &ta);
+        struct eng *edb = NULL;
+        meta_cluster_open_allow(true);
+        rc = eng_open(v_copy, &o, &edb);
+        meta_cluster_open_allow(false);
+        tier_want(NULL, 0);
+        if (rc != 0)
+            die("eng_open Cluster A EC copy for live bk_cut failed: %d", rc);
+        /* Append late day0 + young rows into the live engine's unflushed WAL tail (ZERO young .part files!). */
+        if ((rc = eng_insert_series(edb, TSDB_FLOAT32, TSDB_SID_LOCAL(sid_temp), late_ts, late_fv, 10)) != 0 ||
+            (rc = eng_insert_series(edb, TSDB_INT64, TSDB_SID_LOCAL(sid_cnt), late_ts, late_iv, 10)) != 0 ||
+            (rc = eng_insert_series(edb, TSDB_FLOAT32, TSDB_SID_LOCAL(sid_temp), yts, yfv, 10)) != 0 ||
+            (rc = eng_insert_series(edb, TSDB_INT64, TSDB_SID_LOCAL(sid_cnt), yts, yiv, 10)) != 0 ||
+            (rc = eng_commit(edb)) != 0)
+            die("live unflushed WAL insert before bk_cut failed: %d", rc);
+        if ((rc = bk_cut(edb, v_copy, 1, &ci_ec)) != 0)
+            die("live bk_cut Cluster A EC volume failed: %d", rc);
+        eng_close(edb);
+        tier_quiesce(t);
+        tier_put(t);
+        tier_set_cluster(NULL, NULL, 0);
+    }
+
+    /* Apply the exact same late day0 + young rows on live Cluster A to capture the bit-for-bit oracle at cut P! */
+    {
+        tsdb_values l_cnt = {.type = TSDB_INT64, .values = late_iv};
+        tsdb_values y_cnt = {.type = TSDB_INT64, .values = yiv};
+        if ((rc = tsdbc_insert_series(ca, sid_temp, late_ts, late_fv, 10)) != 0 ||
+            (rc = tsdbc_insert_series_values(ca, sid_cnt, late_ts, &l_cnt, 10)) != 0 ||
+            (rc = tsdbc_insert_series(ca, sid_temp, yts, yfv, 10)) != 0 ||
+            (rc = tsdbc_insert_series_values(ca, sid_cnt, yts, &y_cnt, 10)) != 0)
+            die("Cluster A late/young oracle insert: %s", tsdbc_strerror(rc));
+    }
+    struct renc_qacc q_temp_a = {.kind = 0}, q_mode_a = {.kind = 1}, q_cnt_a = {.kind = 2};
+    if ((rc = tsdbc_query_raw(ca, sid_temp, 0, INT64_MAX / 2, renc_raw_cb, &q_temp_a)) != 0 ||
+        (rc = tsdbc_query_values(ca, sid_mode, 0, INT64_MAX / 2, NULL, renc_val_cb, &q_mode_a)) != 0 ||
+        (rc = tsdbc_query_values(ca, sid_cnt, 0, INT64_MAX / 2, NULL, renc_val_cb, &q_cnt_a)) != 0)
+        die("Cluster A oracle queries failed: %s", tsdbc_strerror(rc));
+    if (q_temp_a.n != 290 || q_mode_a.n != 60 || q_cnt_a.n != 220)
+        die("Cluster A unexpected oracle counts: temp=%zu mode=%zu cnt=%zu", q_temp_a.n, q_mode_a.n, q_cnt_a.n);
+
+    struct renc_stripe_stores a_stores;
+    memset(&a_stores, 0, sizeof a_stores);
+    a_stores.nstripe = 6;
+    for (unsigned pos = 0; pos < 6; pos++) {
+        int sidx = -1;
+        for (int k = 0; k < 7; k++)
+            if (ids[k] == a_stripe_nodes[pos])
+                sidx = k;
+        if (sidx < 0)
+            die("Cluster A stripe pos %u node %" PRIu32 " not found", pos, a_stripe_nodes[pos]);
+        char cdir[PATH_MAX + 96];
+        snprintf(cdir, sizeof cdir, "%s/chunks", a_hdd[sidx]);
+        if ((rc = chunk_store_open_flags(cdir, NULL, NULL, CHUNK_OPEN_RDONLY, &a_stores.st[pos])) != 0)
+            die("open Cluster A stripe store %s: %d", cdir, rc);
+    }
+    struct bkcopy_chunk_ops cops = {.open_source = renc_open_source, .close_source = renc_close_source, .ctx = &a_stores};
+    char dec_err[256] = "";
+    struct bkcopy_decode_ctx dctx = {
+        .chunk_ops = &cops, .volume = vnum_ec, .err_buf = dec_err, .err_cap = sizeof dec_err};
+    memcpy(dctx.vuuid, a_vuuid, 16);
+
+    bks_store *bst = NULL;
+    if ((rc = bks_open(bk_dir, a_uuid, &bst)) != 0)
+        die("bks_open(bk_ec) failed: %d", rc);
+    struct bks_cut_src csrc = {
+        .cut_dir = ci_ec.path, .cluster_ec = true, .decode_fn = bkcopy_decode_ec_cb, .decode_ctx = &dctx};
+    if ((rc = bks_backup_cuts(bst, 1, &csrc, 1, snap_buf, snap_len, NULL, NULL, NULL)) != 0)
+        die("bks_backup_cuts(EC) failed: %d (%s)", rc, dec_err);
+    bks_close(bst);
+    free(snap_buf);
+    for (unsigned pos = 0; pos < 6; pos++)
+        chunk_store_close(a_stores.st[pos]);
+
+    struct bks_verify_report vrep;
+    if ((rc = bks_verify(bk_dir, a_uuid, 1, &vrep)) != 0 || vrep.objects_checked < 2)
+        die("bks_verify(EC) failed: rc=%d objects_checked=%" PRIu64, rc, vrep.objects_checked);
+    /* Confirm the live backup has >= 2 .ec objects, ZERO young .part files, and a non-empty unflushed WAL tail! */
+    {
+        struct bks_vol_man vm_chk;
+        memset(&vm_chk, 0, sizeof vm_chk);
+        if ((rc = bks_read_vol_man(bk_dir, a_uuid, 1, vnum_ec, &vm_chk)) != 0)
+            die("bks_read_vol_man(EC) failed: %d", rc);
+        size_t n_parts = 0, n_wals = 0;
+        uint64_t wal_bytes = 0;
+        for (size_t i = 0; i < vm_chk.nfiles; i++) {
+            if (vm_chk.files[i].kind == BK_FILE_PART)
+                n_parts++;
+            else if (vm_chk.files[i].kind == BK_FILE_WAL) {
+                n_wals++;
+                wal_bytes += vm_chk.files[i].size;
+            }
+        }
+        if (vm_chk.nobjs < 2 || n_parts != 0 || n_wals == 0 || wal_bytes == 0)
+            die("live EC backup manifest unexpected: nobjs=%zu n_parts=%zu n_wals=%zu wal_bytes=%" PRIu64,
+                vm_chk.nobjs, n_parts, n_wals, wal_bytes);
+        bks_vol_man_free(&vm_chk);
+        printf("  Cluster A live backup verified (%d .ec part(s), %" PRIu64
+               " objects, 0 young .part, %zu unflushed WAL seg(s) / %" PRIu64 " B, %" PRIu64 " bytes total)\n",
+               a_nec, vrep.objects_checked, n_wals, wal_bytes, vrep.bytes_checked);
+    }
+
+    /* Write POST-BACKUP data (after P) on live Cluster A, confirm Cluster A sees it, then stop Cluster A. */
+    {
+        int64_t pts[5] = {t_young + 200000, t_young + 201000, t_young + 202000, t_young + 203000, t_young + 204000};
+        float pfv[5] = {777.0f, 778.0f, 779.0f, 780.0f, 781.0f};
+        for (uint64_t t0w = now_ms(); (rc = tsdbc_insert_series(ca, sid_temp, pts, pfv, 5)) != 0; usleep(100000))
+            if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0w > 30000)
+                die("Cluster A post-backup insert: %s", tsdbc_strerror(rc));
+        struct renc_qacc qpost = {.kind = 0};
+        if ((rc = tsdbc_query_raw(ca, sid_temp, 0, INT64_MAX / 2, renc_raw_cb, &qpost)) != 0 ||
+            qpost.n != q_temp_a.n + 5)
+            die("Cluster A post-backup read mismatch: rc=%d n=%zu", rc, qpost.n);
+    }
+    tsdbc_close(ca);
+    for (int i = 0; i < 7; i++)
+        stop(i, SIGTERM);
+
+    /* ---- 2. Cluster B (7 nodes: slots 7..13, epoll, :hdd): 4+2 EC restore + mid-restore stripe kill & retry ---- */
+    char stall_p[PATH_MAX], stall_hit[PATH_MAX + 8], stall_env[PATH_MAX + 64];
+    snprintf(stall_p, sizeof stall_p, "%s/renc_stall_b", base);
+    snprintf(stall_hit, sizeof stall_hit, "%s.hit", stall_p);
+    snprintf(stall_env, sizeof stall_env, "TSDB_RESTORE_TEST=renc_stall_file=%s", stall_p);
+    {
+        FILE *sf = fopen(stall_p, "w");
+        if (!sf || fclose(sf) != 0)
+            die("create %s: %s", stall_p, strerror(errno));
+    }
+    static char b_hdd[7][PATH_MAX + 64], b_xa[7][PATH_MAX + 256];
+    int b_idxs[7];
+    for (int i = 0; i < 7; i++) {
+        int s = 7 + i;
+        b_idxs[i] = s;
+        snprintf(b_hdd[i], sizeof b_hdd[i], "%s/b_hdd_%d", base, i);
+        disk_make(b_hdd[i], "hdd");
+        snprintf(b_xa[i], sizeof b_xa[i],
+                 "--io epoll --disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 "
+                 "--flush-interval-ms 200",
+                 b_hdd[i]);
+        xargs[s] = b_xa[i];
+        penv[s] = stall_env;
+    }
+    start_many(b_idxs, 7);
+    init_fast(7);
+    for (int i = 8; i < 14; i++)
+        node_add(7, i);
+    await_view(7, p_voters, &want_v5, "Cluster B 5 voters");
+    await_view(7, p_n_placeable, &want_p7, "Cluster B 7 placeable members");
+
+    char b7_peer[META_ADDR_MAX], b_cli_log[PATH_MAX];
+    peer_of(7, b7_peer, sizeof b7_peer);
+    snprintf(b_cli_log, sizeof b_cli_log, "%s/restoreec_b.log", base);
+    pid_t bpid = fork();
+    if (bpid < 0)
+        die("fork restore-data Cluster B: %s", strerror(errno));
+    if (bpid == 0) {
+        int lfd = open(b_cli_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd >= 0) {
+            dup2(lfd, 1);
+            dup2(lfd, 2);
+            close(lfd);
+        }
+        execl(cli, cli, "cluster", "restore-data", b7_peer, "--from", bk_dir, "--secret-file", secret_path,
+              (char *)NULL);
+        _exit(127);
+    }
+
+    /* Wait until rep[0] enters bkrenc (renc_stall_b.hit), kill one stripe member, unblock, let bkrenc retry,
+     * then restart the stripe member so restore succeeds with ZERO degraded puts! */
+    uint64_t t0 = now_ms();
+    while (access(stall_hit, F_OK) != 0) {
+        int wst = 0;
+        if (waitpid(bpid, &wst, WNOHANG) == bpid)
+            die("Cluster B restore-data exited early (status 0x%x; check %s)", wst, b_cli_log);
+        if (now_ms() - t0 > 30000) {
+            kill(bpid, SIGKILL);
+            waitpid(bpid, NULL, 0);
+            die("timed out waiting for bkrenc stall hit %s", stall_hit);
+        }
+        usleep(50000);
+    }
+    int b_victim = -1;
+    {
+        int b_rl = find_raft_leader_idx(7, 7, -1);
+        struct view vb;
+        view(7, &vb);
+        const struct meta_volume *mvb = meta_volume(&vb.m, vnum_ec);
+        if (!mvb || mvb->nstripe != 6)
+            die("Cluster B ecvol metadata missing during restore");
+        uint32_t rep0_id = mvb->rep[0].node;
+        for (unsigned pos = 0; pos < 6; pos++) {
+            uint32_t nid = mvb->stripe[pos];
+            if (nid == rep0_id)
+                continue;
+            int sidx = -1;
+            for (int k = 7; k < 14; k++)
+                if (ids[k] == nid)
+                    sidx = k;
+            if (sidx >= 0 && sidx != b_rl) {
+                b_victim = sidx;
+                break;
+            }
+        }
+        view_free(&vb);
+    }
+    if (b_victim < 0)
+        die("Cluster B: could not pick stripe victim");
+    printf("  Cluster B bkrenc hit; SIGKILLing stripe member (server %d) mid-restore, then restarting for retry\n",
+           b_victim);
+    stop(b_victim, SIGKILL);
+    unlink(stall_p);
+    unlink(stall_hit);
+    for (int s = 7; s < 14; s++)
+        penv[s] = NULL;
+    usleep(3800000); /* past 3 s chunk RPC timeout so bkrenc fails attempt 1, refuses degraded put, and retries */
+    start(b_victim);
+
+    int bst_exit = 0;
+    t0 = now_ms();
+    for (;;) {
+        pid_t w = waitpid(bpid, &bst_exit, WNOHANG);
+        if (w == bpid)
+            break;
+        if (now_ms() - t0 > 90000) {
+            kill(bpid, SIGKILL);
+            waitpid(bpid, NULL, 0);
+            die("Cluster B restore-data timed out after 90 s (check %s)", b_cli_log);
+        }
+        usleep(100000);
+    }
+    if (!WIFEXITED(bst_exit) || WEXITSTATUS(bst_exit) != 0)
+        die("Cluster B restore-data failed (status 0x%x; check %s)", bst_exit, b_cli_log);
+    await_isr(7, "ecvol", 3, 45000, "Cluster B ecvol ISR 3");
+
+    /* Verify Cluster B metadata, .ec parts, exact bit-for-bit data at P (catches rencnosum on first read!). */
+    uint32_t b_isr[3] = {0}, b_stripe[6] = {0};
+    {
+        struct view vb;
+        view(7, &vb);
+        const struct meta_volume *mvb = meta_volume(&vb.m, vnum_ec);
+        if (!mvb || mvb->redundancy != META_RED_EC || mvb->ec_k != 4 || mvb->ec_m != 2 || mvb->nstripe != 6 ||
+            !mvb->gc_suspended || vb.m.restore_active || vb.m.restored_from_id != 1)
+            die("Cluster B restored ecvol metadata mismatch");
+        if (memcmp(vb.m.uuid, a_uuid, 16) == 0)
+            die("Cluster B UUID matches Cluster A");
+        memcpy(b_stripe, mvb->stripe, sizeof b_stripe);
+        for (uint32_t i = 0; i < 3 && i < mvb->nisr; i++)
+            b_isr[i] = mvb->isr[i];
+        view_free(&vb);
+    }
+    int lb = find_vol_leader_idx(7, "ecvol", 7, 7, NULL);
+    if (lb < 0)
+        die("Cluster B ecvol leader not found");
+    renc_check_ec_geom(lb, vnum_ec, 4, 2);
+    renc_verify_series_on(lb, "Cluster B (4+2 leader)", sid_temp, sid_mode, sid_cnt, &q_temp_a, &q_mode_a, &q_cnt_a);
+    printf("  Cluster B (4+2) restored cleanly after mid-restore stripe kill: all rows bit-for-bit equal at P\n");
+
+    /* Pick two distinct cold ISR replicas (neither is lb, which just warmed its eccache):
+     * - lb_rot: tests silent-rot recovery on pos 0 (flips 1 byte inside granule 0 of pos 0 chunks -> CHUNK_RR_RAW
+     *   fails granule CRC -> eccache retries whole-cell checked read against rec->sums -> parity decode succeeds
+     *   with valid sums and FAILS with TSDB_ERR_CORRUPT under TSDB_RESTORE_MUTANT=rencnosum!).
+     * - lb_deg (!= b_stripe[0]): tests m=2 stripe members (incl pos 0) killed while cold eccache reads. */
+    int lb_other[2] = {-1, -1}, nother = 0;
+    uint32_t lb_other_id[2] = {0, 0};
+    for (int i = 0; i < 3 && nother < 2; i++) {
+        if (!b_isr[i] || b_isr[i] == ids[lb])
+            continue;
+        for (int k = 7; k < 14; k++) {
+            if (ids[k] == b_isr[i]) {
+                lb_other[nother] = k;
+                lb_other_id[nother] = b_isr[i];
+                nother++;
+                break;
+            }
+        }
+    }
+    if (nother < 2)
+        die("Cluster B: expected 2 cold ISR replicas besides lb");
+    int rot_pick = (lb_other_id[1] == b_stripe[0]) ? 1 : 0;
+    int lb_rot = lb_other[rot_pick], lb_deg = lb_other[1 - rot_pick];
+    uint32_t lb_rot_id = lb_other_id[rot_pick], lb_deg_id = lb_other_id[1 - rot_pick];
+
+    int pos0_srv = -1;
+    for (int k = 7; k < 14; k++)
+        if (ids[k] == b_stripe[0])
+            pos0_srv = k;
+    if (pos0_srv < 7)
+        die("Cluster B: could not find pos 0 server");
+    renc_transfer_vol(7, vnum_ec, lb_rot_id);
+    int nflipped = renc_flip_pos0_chunks(b_hdd[pos0_srv - 7], vnum_ec);
+    renc_verify_series_on(lb_rot, "Cluster B (silent-rot pos 0 recovery)", sid_temp, sid_mode, sid_cnt, &q_temp_a,
+                          &q_mode_a, &q_cnt_a);
+    renc_flip_pos0_chunks(b_hdd[pos0_srv - 7], vnum_ec); /* restore clean chunk bytes */
+    printf("  Cluster B silent-rot recovery verified on %d restored pos-0 chunk(s) (rec->sums validated)\n", nflipped);
+
+    renc_transfer_vol(7, vnum_ec, lb_deg_id);
+    int b_deg[2] = {-1, -1}, ndeg = 0;
+    for (int k = 7; k < 14; k++)
+        if (ids[k] == b_stripe[0])
+            b_deg[ndeg++] = k;
+    for (unsigned pos = 1; pos < 6 && ndeg < 2; pos++) {
+        int sidx = -1;
+        for (int k = 7; k < 14; k++)
+            if (ids[k] == b_stripe[pos])
+                sidx = k;
+        if (sidx >= 0 && sidx != lb_deg && sidx != b_deg[0])
+            b_deg[ndeg++] = sidx;
+    }
+    if (ndeg < 2)
+        die("Cluster B: could not find 2 stripe members (incl pos 0) to kill for degraded read");
+    stop(b_deg[0], SIGKILL);
+    stop(b_deg[1], SIGKILL);
+    renc_verify_series_on(lb_deg, "Cluster B (degraded m=2 incl pos 0)", sid_temp, sid_mode, sid_cnt, &q_temp_a,
+                          &q_mode_a, &q_cnt_a);
+    start(b_deg[0]);
+    start(b_deg[1]);
+    renc_wait_rejoin(7, 7, lb_deg);
+    await_isr(lb_deg, "ecvol", 3, 45000, "Cluster B ecvol ISR 3 after degraded test");
+    printf("  Cluster B degraded read verified with m=2 stripe members (incl pos 0) down\n");
+
+    /* Verify every ISR replica (rebuilt via R4 snapshot from restored leader) via volume transfer! */
+    for (int i = 0; i < 3; i++) {
+        if (!b_isr[i])
+            continue;
+        struct view vt;
+        view(lb_deg, &vt);
+        const struct meta_volume *mvt = meta_volume(&vt.m, vnum_ec);
+        uint32_t cur_lead = mvt ? mvt->leader : 0;
+        view_free(&vt);
+        if (b_isr[i] != cur_lead)
+            renc_transfer_vol(lb_deg, vnum_ec, b_isr[i]);
+        int nl = find_vol_leader_idx(lb_deg, "ecvol", 7, 7, NULL);
+        if (nl < 0)
+            die("Cluster B leader not found after transfer to node %" PRIu32, b_isr[i]);
+        renc_check_ec_geom(nl, vnum_ec, 4, 2);
+        renc_verify_series_on(nl, "Cluster B (transferred ISR replica)", sid_temp, sid_mode, sid_cnt, &q_temp_a,
+                              &q_mode_a, &q_cnt_a);
+    }
+    printf("  Cluster B all 3 ISR replicas verified via volume transfer\n");
+
+    /* Explicit clean restart/reopen of Cluster B's restored leader: proves late unflushed WAL rows into settled
+     * day0 were flushed strictly above ec_max_block and survive disk reopen without being retired by load_parts()! */
+    {
+        int b_via = (lb == lb_deg) ? lb_rot : lb_deg;
+        stop(lb, SIGTERM);
+        start(lb);
+        renc_wait_rejoin(7, 7, b_via);
+        await_isr(b_via, "ecvol", 3, 45000, "Cluster B ecvol ISR 3 after clean leader reopen");
+        struct view vt;
+        view(b_via, &vt);
+        const struct meta_volume *mvt = meta_volume(&vt.m, vnum_ec);
+        uint32_t cur_lead = mvt ? mvt->leader : 0;
+        view_free(&vt);
+        if (ids[lb] != cur_lead)
+            renc_transfer_vol(b_via, vnum_ec, ids[lb]);
+        renc_verify_series_on(lb, "Cluster B (after clean reopen)", sid_temp, sid_mode, sid_cnt, &q_temp_a, &q_mode_a,
+                              &q_cnt_a);
+        printf("  Cluster B clean reopen verified: all late WAL rows into settled day0 survive load_parts()\n");
+    }
+
+    /* R8 digest check on restored Cluster B volume: write day2 in 2 batches, let it settle (runs ecdigest_leader
+     * -> MK_DIGEST -> replica ecdigest_job_check) and verify zero DIVERGED/LOCAL_FAULT across all 3 ISR members! */
+    lb = find_vol_leader_idx(lb_deg, "ecvol", 7, 7, NULL);
+    int b_nec_before = ecb_ec_parts(lb, vnum_ec);
+    const int64_t day2 = day0 + 2 * 86400000LL;
+    tsdbc *cb = client(lb);
+    tsdbc_set_retry(cb, 30000);
+    for (int b = 0; b < 2; b++) {
+        int64_t d2ts[40];
+        float d2fv[40];
+        for (int i = 0; i < 40; i++) {
+            d2ts[i] = day2 + 1000LL * (b * 50 + i + 1);
+            d2fv[i] = 500.0f + (float)(b * 50 + i) * 0.5f;
+        }
+        if ((rc = tsdbc_insert_series(cb, sid_temp, d2ts, d2fv, 40)) != 0)
+            die("Cluster B day2 insert batch %d: %s", b, tsdbc_strerror(rc));
+        usleep(1000000);
+    }
+    for (uint64_t t0d = now_ms(); ecb_ec_parts(lb, vnum_ec) <= b_nec_before; usleep(200000))
+        if (now_ms() - t0d > 90000)
+            die("Cluster B post-restore day2 did not settle (ec parts stayed %d)", b_nec_before);
+    usleep(1500000); /* allow replica MK_DIGEST job checks to complete */
+    {
+        struct renc_qacc qd2 = {.kind = 0};
+        if ((rc = tsdbc_query_raw(cb, sid_temp, day2, day2 + 86400000LL, renc_raw_cb, &qd2)) != 0 || qd2.n != 80)
+            die("Cluster B day2 readback failed: rc=%d n=%zu (want 80)", rc, qd2.n);
+        struct view vb;
+        view(lb_deg, &vb);
+        for (int k = 7; k < 14; k++) {
+            const struct meta_member *mb = meta_member(&vb.m, ids[k]);
+            if (!mb || mb->state != META_UP)
+                die("Cluster B node %d not UP after post-restore settle/digest", k);
+        }
+        const struct meta_volume *mvb = meta_volume(&vb.m, vnum_ec);
+        if (!mvb || mvb->nisr != 3)
+            die("Cluster B ecvol lost ISR after post-restore settle/digest (nisr=%u)", mvb ? mvb->nisr : 0);
+        view_free(&vb);
+        /* Verify no DIVERGED file exists on any of the 7 nodes' v<vnum_ec>. */
+        for (int k = 7; k < 14; k++) {
+            char d[PATH_MAX + 80], dp[PATH_MAX + 140];
+            server_dir(k, d, sizeof d);
+            snprintf(dp, sizeof dp, "%s/v%" PRIu32 "/DIVERGED", d, vnum_ec);
+            if (access(dp, F_OK) == 0)
+                die("Cluster B server %d has DIVERGED file after post-restore R8 digest!", k);
+        }
+    }
+    tsdbc_close(cb);
+    printf("  Cluster B post-restore R8 settle + MK_DIGEST verified clean across all 3 ISR members\n");
+    for (int s = 7; s < 14; s++)
+        stop(s, SIGTERM);
+
+    /* ---- 3. Cluster C (4 nodes: slots 14..17, epoll, :hdd): restore with DIFFERENT geometry (--redundancy ec=2+1) ---- */
+    static char c_hdd[4][PATH_MAX + 64], c_xa[4][PATH_MAX + 256];
+    int c_idxs[4];
+    for (int i = 0; i < 4; i++) {
+        int s = 14 + i;
+        c_idxs[i] = s;
+        snprintf(c_hdd[i], sizeof c_hdd[i], "%s/c_hdd_%d", base, i);
+        disk_make(c_hdd[i], "hdd");
+        snprintf(c_xa[i], sizeof c_xa[i], "--io epoll --disk %s:hdd --flush-interval-ms 200", c_hdd[i]);
+        xargs[s] = c_xa[i];
+    }
+    start_many(c_idxs, 4);
+    init_fast(14);
+    for (int s = 15; s < 18; s++)
+        node_add(14, s);
+    unsigned want_v3 = 3, want_p4 = 4;
+    await_view(14, p_voters, &want_v3, "Cluster C 3 voters");
+    await_view(14, p_n_placeable, &want_p4, "Cluster C 4 placeable members");
+
+    char c14_peer[META_ADDR_MAX];
+    peer_of(14, c14_peer, sizeof c14_peer);
+    snprintf(args, sizeof args, "cluster restore-data %s --from %s --redundancy ec=2+1 --secret-file %s", c14_peer,
+             bk_dir, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("Cluster C restore-data --redundancy ec=2+1 failed:\n%s", out);
+    await_isr(14, "ecvol", 2, 30000, "Cluster C ecvol ISR 2");
+
+    uint32_t c_stripe[3] = {0};
+    {
+        struct view vc;
+        view(14, &vc);
+        const struct meta_volume *mvc = meta_volume(&vc.m, vnum_ec);
+        if (!mvc || mvc->redundancy != META_RED_EC || mvc->ec_k != 2 || mvc->ec_m != 1 || mvc->nstripe != 3 ||
+            mvc->nrep != 2 || !mvc->gc_suspended)
+            die("Cluster C ec=2+1 metadata mismatch");
+        memcpy(c_stripe, mvc->stripe, sizeof c_stripe);
+        view_free(&vc);
+    }
+    int lc = find_vol_leader_idx(14, "ecvol", 14, 4, NULL);
+    if (lc < 0)
+        die("Cluster C ecvol leader not found");
+    renc_check_ec_geom(lc, vnum_ec, 2, 1);
+    renc_verify_series_on(lc, "Cluster C (ec=2+1)", sid_temp, sid_mode, sid_cnt, &q_temp_a, &q_mode_a, &q_cnt_a);
+
+    /* Degraded read on Cluster C with m=1 stripe member killed. */
+    int c_deg = -1;
+    {
+        int c_rl = find_raft_leader_idx(14, 4, -1);
+        for (unsigned pos = 0; pos < 3; pos++) {
+            int sidx = -1;
+            for (int k = 14; k < 18; k++)
+                if (ids[k] == c_stripe[pos])
+                    sidx = k;
+            if (sidx >= 0 && sidx != lc && sidx != c_rl) {
+                c_deg = sidx;
+                break;
+            }
+        }
+    }
+    if (c_deg >= 0) {
+        stop(c_deg, SIGKILL);
+        renc_verify_series_on(lc, "Cluster C (degraded m=1 down)", sid_temp, sid_mode, sid_cnt, &q_temp_a, &q_mode_a,
+                              &q_cnt_a);
+    }
+    printf("  Cluster C (--redundancy ec=2+1) restored, verified bit-for-bit at P, and degraded read passed\n");
+    for (int s = 14; s < 18; s++)
+        if (s != c_deg)
+            stop(s, SIGTERM);
+
+    /* ---- 4. Create a tiny replicas=1 backup (slot 18) to verify replicas -> ec refusal ---- */
+    char bk_rep[PATH_MAX], stage_rep[PATH_MAX], r_copy[PATH_MAX];
+    snprintf(bk_rep, sizeof bk_rep, "%s/bk_rep", base);
+    snprintf(stage_rep, sizeof stage_rep, "%s/cut_stage_rep", base);
+    if (mkdir(bk_rep, 0755) != 0 || mkdir(stage_rep, 0755) != 0)
+        die("mkdir bk_rep/cut_stage_rep");
+    xargs[18] = "--io epoll";
+    start(18);
+    init_fast(18);
+    uint8_t rvreq[256], *rvrep = NULL;
+    size_t rvrl = cluster_volume_add_encode("rvol", 1, rvreq), rvlen = 0;
+    if (admin(18, CLUSTER_OP_VOLUME_ADD, rvreq, rvrl, 1, &rvrep, &rvlen) != 0)
+        die("slot 18 volume add rvol failed");
+    free(rvrep);
+    await_isr(18, "rvol", 1, 20000, "slot 18 rvol ISR 1");
+    uint32_t vnum_r = 0;
+    (void)find_vol_leader_idx(18, "rvol", 18, 1, &vnum_r);
+    {
+        tsdbc *cr = client(18);
+        tsdbc_set_retry(cr, 20000);
+        tsdb_sid rsid = 0;
+        int64_t rts[3] = {day0 + 1000, day0 + 2000, day0 + 3000};
+        float rfv[3] = {1.0f, 2.0f, 3.0f};
+        if (tsdbc_series_at(cr, "r.s1", "rvol", &rsid) != 0 || tsdbc_insert_series(cr, rsid, rts, rfv, 3) != 0)
+            die("slot 18 write r.s1 failed");
+        tsdbc_close(cr);
+    }
+    struct view vr;
+    view(18, &vr);
+    uint8_t r_uuid[16];
+    memcpy(r_uuid, vr.m.uuid, 16);
+    uint8_t *rsnap = NULL;
+    size_t rsnap_len = 0;
+    if (meta_snapshot_encode(&vr.m, &rsnap, &rsnap_len) != 0)
+        die("meta_snapshot_encode(rvol) failed");
+    view_free(&vr);
+    stop(18, SIGTERM);
+    {
+        char d18[PATH_MAX];
+        server_dir(18, d18, sizeof d18);
+        snprintf(r_copy, sizeof r_copy, "%s/v%" PRIu32, stage_rep, vnum_r);
+        snprintf(cmd, sizeof cmd, "cp -a '%s/v%" PRIu32 "' '%s' && rm -f '%s/LOCK'", d18, vnum_r, r_copy, r_copy);
+        if (system(cmd) != 0)
+            die("copy slot 18 v%" PRIu32, vnum_r);
+        struct eng *rdb = NULL;
+        struct bk_cut_info rci;
+        memset(&rci, 0, sizeof rci);
+        meta_cluster_open_allow(true);
+        rc = eng_open(r_copy, NULL, &rdb);
+        meta_cluster_open_allow(false);
+        if (rc != 0 || bk_cut(rdb, r_copy, 1, &rci) != 0)
+            die("bk_cut rvol failed");
+        eng_close(rdb);
+        bks_store *rst = NULL;
+        struct bks_cut_src rcsrc = {.cut_dir = rci.path, .cluster_ec = false};
+        if (bks_open(bk_rep, r_uuid, &rst) != 0 ||
+            bks_backup_cuts(rst, 1, &rcsrc, 1, rsnap, rsnap_len, NULL, NULL, NULL) != 0)
+            die("bks_backup_cuts(rvol) failed");
+        bks_close(rst);
+        free(rsnap);
+    }
+
+    /* ---- 5. Cluster D (3 nodes: slots 19..21, epoll, :hdd): refusal checks + permanent stripe-member failure ---- */
+    char fail_stall[PATH_MAX], fail_hit[PATH_MAX + 8], fail_env[PATH_MAX + 64];
+    snprintf(fail_stall, sizeof fail_stall, "%s/renc_stall_fail", base);
+    snprintf(fail_hit, sizeof fail_hit, "%s.hit", fail_stall);
+    snprintf(fail_env, sizeof fail_env, "TSDB_RESTORE_TEST=renc_stall_file=%s", fail_stall);
+    {
+        FILE *sf = fopen(fail_stall, "w");
+        if (!sf || fclose(sf) != 0)
+            die("create %s: %s", fail_stall, strerror(errno));
+    }
+    static char d_hdd[3][PATH_MAX + 64], d_xa[3][PATH_MAX + 256];
+    int d_idxs[3];
+    for (int i = 0; i < 3; i++) {
+        int s = 19 + i;
+        d_idxs[i] = s;
+        snprintf(d_hdd[i], sizeof d_hdd[i], "%s/d_hdd_%d", base, i);
+        disk_make(d_hdd[i], "hdd");
+        snprintf(d_xa[i], sizeof d_xa[i], "--io epoll --disk %s:hdd --flush-interval-ms 200", d_hdd[i]);
+        xargs[s] = d_xa[i];
+        penv[s] = fail_env;
+    }
+    start_many(d_idxs, 3);
+    init_fast(19);
+    node_add(19, 20);
+    node_add(19, 21);
+    unsigned want_p3 = 3;
+    await_view(19, p_voters, &want_v3, "Cluster D 3 voters");
+    await_view(19, p_n_placeable, &want_p3, "Cluster D 3 placeable members");
+
+    char d19_peer[META_ADDR_MAX];
+    peer_of(19, d19_peer, sizeof d19_peer);
+
+    /* (5a) Refuse replicas -> ec=2+1 conversion via --redundancy! */
+    snprintf(args, sizeof args, "cluster restore-data %s --from %s --redundancy ec=2+1 --secret-file %s", d19_peer,
+             bk_rep, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0 || !strstr(out, "cannot convert replicas volume"))
+        die("replicas -> ec=2+1 restore was NOT refused cleanly:\n%s", out);
+    /* (5b) Refuse ec -> replicas=3 conversion via --redundancy! */
+    snprintf(args, sizeof args, "cluster restore-data %s --from %s --redundancy replicas=3 --secret-file %s", d19_peer,
+             bk_dir, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0 || !strstr(out, "cannot convert EC volume"))
+        die("ec -> replicas=3 restore was NOT refused cleanly:\n%s", out);
+    {
+        struct view vd;
+        view(19, &vd);
+        if (vd.m.nvolumes != 0 || vd.m.restore_active)
+            die("Cluster D was mutated after refused --redundancy conversions (nvols=%u active=%u)", vd.m.nvolumes,
+                vd.m.restore_active);
+        view_free(&vd);
+    }
+    printf("  refusals verified: replicas -> ec=2+1 and ec -> replicas=3 both rejected cleanly\n");
+
+    /* (5c) Kill one stripe member permanently mid-restore (ec=2+1 on 3 nodes): degraded puts refused, retries exhaust,
+     * restore fails cleanly, and NO partial v<N> directory is installed on rep[0]! */
+    char d_cli_log[PATH_MAX];
+    snprintf(d_cli_log, sizeof d_cli_log, "%s/restoreec_d_fail.log", base);
+    pid_t dpid = fork();
+    if (dpid < 0)
+        die("fork restore-data Cluster D: %s", strerror(errno));
+    if (dpid == 0) {
+        int lfd = open(d_cli_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd >= 0) {
+            dup2(lfd, 1);
+            dup2(lfd, 2);
+            close(lfd);
+        }
+        execl(cli, cli, "cluster", "restore-data", d19_peer, "--from", bk_dir, "--redundancy", "ec=2+1",
+              "--secret-file", secret_path, (char *)NULL);
+        _exit(127);
+    }
+    t0 = now_ms();
+    while (access(fail_hit, F_OK) != 0) {
+        int wst = 0;
+        if (waitpid(dpid, &wst, WNOHANG) == dpid)
+            die("Cluster D restore-data exited early (status 0x%x; check %s)", wst, d_cli_log);
+        if (now_ms() - t0 > 30000) {
+            kill(dpid, SIGKILL);
+            waitpid(dpid, NULL, 0);
+            die("timed out waiting for Cluster D bkrenc stall hit");
+        }
+        usleep(50000);
+    }
+    int d_rep0 = -1, d_victim = -1, d_rl = find_raft_leader_idx(19, 3, -1);
+    {
+        struct view vd;
+        view(19, &vd);
+        const struct meta_volume *mvd = meta_volume(&vd.m, vnum_ec);
+        if (!mvd || mvd->nrep == 0)
+            die("Cluster D ecvol metadata missing during fail test");
+        for (int s = 19; s < 22; s++) {
+            if (ids[s] == mvd->rep[0].node)
+                d_rep0 = s;
+            else if (s != d_rl && d_victim < 0)
+                d_victim = s;
+        }
+        view_free(&vd);
+    }
+    if (d_rep0 < 0 || d_victim < 0)
+        die("Cluster D: could not pick rep0 (%d) and victim (%d) (rl=%d)", d_rep0, d_victim, d_rl);
+    stop(d_victim, SIGKILL); /* keep permanently dead */
+    unlink(fail_stall);
+    unlink(fail_hit);
+
+    int dst_exit = 0;
+    t0 = now_ms();
+    for (;;) {
+        pid_t w = waitpid(dpid, &dst_exit, WNOHANG);
+        if (w == dpid)
+            break;
+        if (now_ms() - t0 > 60000) {
+            kill(dpid, SIGKILL);
+            waitpid(dpid, NULL, 0);
+            die("Cluster D permanent-failure restore-data timed out after 60 s (check %s)", d_cli_log);
+        }
+        usleep(100000);
+    }
+    if (WIFEXITED(dst_exit) && WEXITSTATUS(dst_exit) == 0)
+        die("Cluster D restore-data SUCCEEDED with a stripe member permanently dead (degraded put was NOT refused!)");
+    /* Verify rep[0] never installed a partial v<vnum_ec> directory! */
+    {
+        char dr0[PATH_MAX + 80], vr0[PATH_MAX + 120];
+        server_dir(d_rep0, dr0, sizeof dr0);
+        snprintf(vr0, sizeof vr0, "%s/v%" PRIu32, dr0, vnum_ec);
+        if (access(vr0, F_OK) == 0)
+            die("Cluster D rep[0] (server %d) installed partial directory %s after failed EC restore!", d_rep0, vr0);
+    }
+    /* Verify CLUSTER_OP_RESTORE_STATUS reports RESTORE_ST_FAILED. */
+    {
+        uint8_t *srep = NULL;
+        size_t slen = 0;
+        int arc = admin(d_rl, CLUSTER_OP_RESTORE_STATUS, NULL, 0, 1, &srep, &slen);
+        struct cluster_restore_status rst;
+        memset(&rst, 0, sizeof rst);
+        if (arc != 0 || cluster_restore_status_decode(srep, slen, &rst) != 0 || rst.state != RESTORE_ST_FAILED)
+            die("Cluster D RESTORE_STATUS was not FAILED (arc=%d state=%u)", arc, rst.state);
+        cluster_restore_status_free(&rst);
+        free(srep);
+    }
+    printf("  permanent stripe-member kill refused degraded puts, failed cleanly, and installed no partial image\n");
+
+    stop_all();
+#endif /* TSDB_EC */
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -42143,7 +44389,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}};
+               {"prepare", scen_prepare}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"restore", scen_restore}, {"restoreec", scen_restoreec}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;
