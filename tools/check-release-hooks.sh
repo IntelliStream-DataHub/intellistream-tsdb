@@ -45,6 +45,7 @@ FORBIDDEN_STRINGS=(
     TSDB_DISK_SYSROOT
     TSDB_DISK_DETECT_OVERRIDE
     TSDB_PLRDMA_TEST
+    TSDB_TEST_NETIMP_MUTANT
     fwdnouser
     noguard
     authlocalusers

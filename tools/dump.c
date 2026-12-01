@@ -20,6 +20,10 @@
 #include "common.h"
 #include "dump.h"
 #include "tsdb.h"
+#ifndef TSDB_FUZZ_H
+#include "../client/tsdb_client.h"
+#include "../client/tsdb_crypto.h"
+#endif
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -27,6 +31,9 @@
 #include <ftw.h>
 #include <limits.h>
 #include <sys/stat.h>
+#ifndef TSDB_FUZZ_H
+#include <termios.h>
+#endif
 #include <unistd.h>
 #include <zstd.h>
 
@@ -780,6 +787,19 @@ typedef struct vnote {
 
 typedef struct importer {
     tsdb *db;
+#ifndef TSDB_FUZZ_H
+    tsdbc *cli;             /* --server sink; NULL for embedded or --check */
+    const char *server;     /* HOST:PORT[,HOST:PORT...] */
+    const char *login;      /* --login USER */
+    const char *pwfile;     /* --password-file F */
+    char login_pw[TSDBC_PASSWORD_MAX + 1];
+    bool has_login_pw;
+    bool is_cluster;        /* target server has no root volume (vol 0) */
+#ifdef TSDB_TEST_HOOKS
+    bool mutant_skiprow;    /* TSDB_TEST_NETIMP_MUTANT=netimpskiprow: drops last row of a batch */
+#endif
+    double t0, last_progress;
+#endif
     char root[PATH_MAX]; /* the target's directory, canonical */
     char final[PATH_MAX]; /* a new database built in a sibling: the name it gets at the end, canonical */
     FILE *in;
@@ -836,7 +856,10 @@ typedef struct importer {
     uint8_t *valid;
     bool nulls;
     /* totals */
-    uint64_t t_series, t_rows, t_created, t_skipped, t_written_rows, t_expired, t_expired_series;
+    uint64_t t_series, t_rows, t_created, t_skipped, t_skipped_rows, t_written_rows, t_expired, t_expired_series;
+    uint64_t trailer_series, trailer_rows;
+    bool have_trailer;
+    bool write_failed; /* im_write already failed: error path must not re-run it */
 } importer;
 
 #define IFAIL(im, ...) (snprintf((im)->err, sizeof (im)->err, __VA_ARGS__), -1)
@@ -1122,19 +1145,44 @@ static int vnote_add(importer *im, const char *canon, bool existed)
 }
 
 /* The target volume of the series being read (--volume, then --volume-root, else its own path) into im->vpath,
- * checked: a valid path that is a volume of the target, or one --create-volumes can add. */
+ * checked: a valid path that is a volume of the target, or one --create-volumes can add. With --server, every
+ * non-empty stream volume path must be mapped via --volume OLD=NAME (and on a cluster, the empty root path too). */
 static int im_volume(importer *im, const char *name)
 {
     char e1[256], e2[256];
     char src[PATH_MAX];
     snprintf(src, sizeof src, "%s", im->path);
-    vpath_norm(src);
+    if (src[0])
+        vpath_norm(src);
     const char *to = NULL;
-    for (int i = 0; i < im->nmaps && !to; i++)
-        if (strcmp(im->maps[i].from, src) == 0)
+    bool mapped = false;
+    for (int i = 0; i < im->nmaps && !mapped; i++)
+        if (strcmp(im->maps[i].from, src) == 0) {
             to = im->maps[i].to;
+            mapped = true;
+        }
+#ifndef TSDB_FUZZ_H
+    if (im->server) {
+        if (!mapped) {
+            if (src[0])
+                return IFAIL(im, "series %s lives in volume %s, which has no --volume mapping for --server: pass "
+                                 "--volume %s=NAME", name, esc(src, e1, sizeof e1), esc(src, e2, sizeof e2));
+            if (im->is_cluster)
+                return IFAIL(im, "series %s lives in the exported database root directory, which has no --volume "
+                                 "mapping for a cluster: pass --volume =NAME", name);
+            im->vpath[0] = 0;
+            return 0;
+        }
+        if (im->is_cluster && !to[0])
+            return IFAIL(im, "series %s: cluster volume name cannot be empty (map it with --volume %s=NAME)", name,
+                         esc(src, e1, sizeof e1));
+        if (snprintf(im->vpath, sizeof im->vpath, "%s", to) >= (int)sizeof im->vpath)
+            return IFAIL(im, "series %s: mapped volume name is too long", name);
+        return 0;
+    }
+#endif
     int root = -1; /* the longest --volume-root that holds the path */
-    for (int i = 0; i < im->nroots && !to && src[0]; i++)
+    for (int i = 0; i < im->nroots && !mapped && src[0]; i++)
         if (vpath_within(src, im->roots[i].from) && (root < 0 || strlen(im->roots[i].from) > strlen(im->roots[root].from)))
             root = i;
     if (root >= 0) {
@@ -1144,9 +1192,10 @@ static int im_volume(importer *im, const char *name)
             return IFAIL(im, "series %s: volume %s mapped by --volume-root is too long", name,
                          esc(src, e1, sizeof e1));
         to = im->vpath;
+        mapped = true;
     }
     if (to != im->vpath)
-        snprintf(im->vpath, sizeof im->vpath, "%s", to ? to : src);
+        snprintf(im->vpath, sizeof im->vpath, "%s", mapped ? to : src);
     vpath_norm(im->vpath);
     if (!im->vpath[0])
         return 0; /* the database directory */
@@ -1282,15 +1331,271 @@ static void codes_clear(importer *im)
 
 /* ------------------------------------------------------------ writing */
 
+#ifndef TSDB_FUZZ_H
+/* Network sink (--server): sends batches well below TSDB_MAX_FRAME (64K rows, multiple of 8 for valid bitmap
+ * alignment) and retries idempotent operations across transient UNAVAILABLE, MOVED and leader-kill I/O resets. */
+#define NET_BATCH_ROWS 65536u
+#define NET_RETRY_BUDGET_MS 60000
+
+static int64_t net_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void net_sleep_ms(int64_t ms)
+{
+    struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+    while (ms > 0 && nanosleep(&ts, &ts) != 0 && errno == EINTR)
+        ;
+}
+
+static int net_load_password(importer *im, bool input_is_stdin)
+{
+    if (!im->login)
+        return 0;
+    if (im->pwfile) {
+        if (strcmp(im->pwfile, "-") == 0 && input_is_stdin) {
+            fprintf(stderr, "tsdb: import: --password-file - cannot be used when reading the stream from stdin\n");
+            return 2;
+        }
+        FILE *f = strcmp(im->pwfile, "-") == 0 ? stdin : fopen(im->pwfile, "r");
+        if (!f) {
+            fprintf(stderr, "tsdb: %s: %s\n", im->pwfile, strerror(errno));
+            return 1;
+        }
+        int rc = tsdb_read_password(f, im->login_pw);
+        int err = errno;
+        if (f != stdin)
+            fclose(f);
+        if (rc != 0) {
+            if (rc == -1)
+                fprintf(stderr, "tsdb: %s: %s\n", im->pwfile, strerror(err));
+            else
+                fprintf(stderr, "tsdb: %s: no password in its first line (1 to %d bytes)\n", im->pwfile,
+                        TSDBC_PASSWORD_MAX);
+            tsdb_wipe(im->login_pw, sizeof im->login_pw);
+            return 1;
+        }
+    } else if (getenv("TSDB_LOGIN_PASSWORD")) {
+        const char *env = getenv("TSDB_LOGIN_PASSWORD");
+        size_t n = strlen(env);
+        if (n == 0 || n > TSDBC_PASSWORD_MAX) {
+            fprintf(stderr, "tsdb: TSDB_LOGIN_PASSWORD: a password is 1 to %d bytes\n", TSDBC_PASSWORD_MAX);
+            return 1;
+        }
+        memcpy(im->login_pw, env, n + 1);
+    } else {
+        FILE *tty = fopen("/dev/tty", "r+");
+        if (!tty) {
+            fprintf(stderr, "tsdb: no terminal for the password of %s: use --password-file or TSDB_LOGIN_PASSWORD\n",
+                    im->login);
+            return 1;
+        }
+        struct termios old, quiet;
+        int fd = fileno(tty);
+        bool echo_off = tcgetattr(fd, &old) == 0;
+        if (echo_off) {
+            quiet = old;
+            quiet.c_lflag &= ~(tcflag_t)ECHO;
+            echo_off = tcsetattr(fd, TCSAFLUSH, &quiet) == 0;
+        }
+        fprintf(tty, "Password for %s: ", im->login);
+        fflush(tty);
+        int rc = tsdb_read_password(tty, im->login_pw);
+        int err = errno;
+        if (echo_off)
+            tcsetattr(fd, TCSAFLUSH, &old);
+        fprintf(tty, "\n");
+        fclose(tty);
+        if (rc != 0) {
+            if (rc == -1)
+                fprintf(stderr, "tsdb: the terminal: %s\n", strerror(err));
+            else
+                fprintf(stderr, "tsdb: the terminal: no password in its first line (1 to %d bytes)\n",
+                        TSDBC_PASSWORD_MAX);
+            tsdb_wipe(im->login_pw, sizeof im->login_pw);
+            return 1;
+        }
+    }
+    im->has_login_pw = true;
+    return 0;
+}
+
+static int net_connect(importer *im)
+{
+    tsdbc_options co = {
+        .user = im->login,
+        .password = im->has_login_pw ? im->login_pw : NULL,
+        .connect_ms = 5000,
+        .require_auth = im->login ? 1 : 0,
+    };
+    int rc = tsdbc_connect_nodes(im->server, &co, &im->cli);
+    if (rc == 0)
+        tsdbc_set_timeout(im->cli, 30000);
+    return rc;
+}
+
+static bool net_should_retry(importer *im, int rc, int64_t deadline, int64_t *backoff_ms)
+{
+    if (rc != TSDB_ERR_IO && rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED)
+        return false;
+    if (rc == TSDB_ERR_UNAVAILABLE && im->cli) {
+        tsdbc_err_info ei;
+        tsdbc_last_error(im->cli, &ei);
+        for (unsigned i = 0; ei.has_body && i < ei.nunavail; i++)
+            if (ei.unavail[i].reason == TSDB_WHY_LOST)
+                return false; /* permanent data loss: never retry */
+    }
+    int64_t now = net_mono_ms();
+    if (now >= deadline)
+        return false;
+    int64_t wait = *backoff_ms;
+    if (now + wait > deadline)
+        wait = deadline - now;
+    net_sleep_ms(wait);
+    *backoff_ms = *backoff_ms < 1000 ? *backoff_ms * 2 : 1000;
+    /* Reconnect on IO, MOVED, and UNAVAILABLE (after checking TSDB_WHY_LOST above) so retries rotate to a healthy
+     * node in the connect list instead of pinning to a degraded/isolated member. */
+    if (im->cli) {
+        tsdbc_close(im->cli);
+        im->cli = NULL;
+    }
+    while (net_mono_ms() < deadline) {
+        int crc = net_connect(im);
+        if (crc == 0)
+            return true;
+        if (crc == TSDB_ERR_AUTH || crc == TSDB_ERR_INVALID || crc == TSDB_ERR_DENIED)
+            return false;
+        int64_t rem = deadline - net_mono_ms();
+        if (rem <= 0)
+            break;
+        net_sleep_ms(rem < 250 ? rem : 250);
+    }
+    return false;
+}
+
+#define CLI_RETRY(im, call_expr)                                          \
+    ({                                                                    \
+        int64_t dl_ = net_mono_ms() + NET_RETRY_BUDGET_MS, bo_ = 100;     \
+        int rc_;                                                          \
+        for (;;) {                                                        \
+            rc_ = (im)->cli ? (call_expr) : TSDB_ERR_IO;                  \
+            if (rc_ == 0 || !net_should_retry((im), rc_, dl_, &bo_))      \
+                break;                                                    \
+        }                                                                 \
+        rc_;                                                              \
+    })
+
+static int cli_series_lookup(importer *im, const char *name, tsdb_sid *id)
+{
+    return CLI_RETRY(im, tsdbc_series(im->cli, name, 0, id));
+}
+
+static int cli_series_create(importer *im, const char *name, tsdb_type type, const char *path, tsdb_sid *id)
+{
+    return CLI_RETRY(im, tsdbc_series_create(im->cli, name, type, path, id));
+}
+
+static int cli_series_type(importer *im, tsdb_sid id, tsdb_type *type)
+{
+    return CLI_RETRY(im, tsdbc_series_type(im->cli, id, type));
+}
+
+static int cli_get_retention(importer *im, tsdb_sid id, int64_t *keep)
+{
+    return CLI_RETRY(im, tsdbc_get_retention(im->cli, id, keep));
+}
+
+static int cli_set_retention(importer *im, tsdb_sid id, int64_t keep)
+{
+    return CLI_RETRY(im, tsdbc_set_retention(im->cli, id, keep));
+}
+
+static int cli_state(importer *im, tsdb_sid id, const char *name, uint32_t *code)
+{
+    return CLI_RETRY(im, tsdbc_state(im->cli, id, name, code));
+}
+
+static int cli_insert_values(importer *im, const tsdb_sid *sids, const int64_t *ts, const tsdb_values *v, size_t n)
+{
+    return CLI_RETRY(im, tsdbc_insert_values(im->cli, sids, ts, v, n));
+}
+
+static int net_probe_topology(importer *im)
+{
+    tsdbc_topo *t = NULL;
+    int rc = CLI_RETRY(im, tsdbc_topology(im->cli, &t));
+    if (rc == TSDB_ERR_INVALID) {
+        im->is_cluster = false; /* protocol 12 server without TOPOLOGY */
+        return 0;
+    }
+    if (rc != 0)
+        return rc;
+    if (t) {
+        /* Standalone tsdbd always exposes root volume 0; cluster nodes have only cluster volumes (>= 1). */
+        bool has_root = false;
+        for (size_t i = 0; i < t->nvols; i++) {
+            if (t->vols[i].vol == 0) {
+                has_root = true;
+                break;
+            }
+        }
+        im->is_cluster = !has_root;
+        tsdbc_topology_free(t);
+    }
+    return 0;
+}
+
+static void net_progress(importer *im)
+{
+    if (!im->cli || !im->apply)
+        return;
+    double now = now_s();
+    if (now - im->last_progress < 10.0)
+        return;
+    double dt = now - im->t0;
+    fprintf(stderr, "tsdb: import: %" PRIu64 " series, %" PRIu64 " rows imported (%.1f s, %.0f rows/s)\n",
+            im->t_series, im->t_written_rows, dt, dt > 0 ? (double)im->t_written_rows / dt : 0.0);
+    im->last_progress = now;
+}
+#endif
+
 /* Writes the first n rows of the batch and drops them. */
 static int im_write(importer *im, size_t n)
 {
     if (!n)
         return 0;
+#ifndef TSDB_FUZZ_H
+    if (im->server) {
+#ifdef TSDB_TEST_HOOKS
+        if (im->mutant_skiprow && n > 0)
+            n--; /* planted bug (netimpskiprow): drop the last row of a batch */
+        if (!n)
+            return 0;
+#endif
+        unsigned w = type_width[im->btype];
+        for (size_t off = 0; off < n; off += NET_BATCH_ROWS) {
+            size_t m = n - off < NET_BATCH_ROWS ? n - off : NET_BATCH_ROWS;
+            tsdb_values v = {im->btype, im->val + off * w, im->nulls ? im->valid + off / 8 : NULL};
+            int rc = cli_insert_values(im, im->sid + off, im->ts + off, &v, m);
+            if (rc) {
+                im->write_failed = true;
+                return IFAIL(im, "writing rows: %s", tsdbc_strerror(rc));
+            }
+            im->t_written_rows += m;
+            net_progress(im);
+        }
+        return 0;
+    }
+#endif
     tsdb_values v = {im->btype, im->val, im->nulls ? im->valid : NULL};
     int rc = tsdb_insert_values(im->db, im->sid, im->ts, &v, n);
-    if (rc)
+    if (rc) {
+        im->write_failed = true;
         return IFAIL(im, "writing rows: %s", tsdb_strerror(rc));
+    }
     im->t_written_rows += n;
     return 0;
 }
@@ -1359,6 +1664,67 @@ static int im_series(importer *im, cur *c)
     im->s_chunks = 0;
     im->keep = im->no_retention ? 0 : im->retention;
     codes_clear(im);
+#ifndef TSDB_FUZZ_H
+    if (im->server) {
+        if (im_volume(im, name))
+            return -1;
+        tsdb_sid id;
+        int rc = cli_series_lookup(im, im->name, &id);
+        if (rc == 0) {
+            tsdb_type t;
+            if ((rc = cli_series_type(im, id, &t)) != 0)
+                return IFAIL(im, "series %s: %s", name, tsdbc_strerror(rc));
+            if (t != im->type)
+                return IFAIL(im, "series %s exists as %s; the stream has it as %s", name, type_name[t],
+                             type_name[im->type]);
+            if (im->existing == EXIST_ERROR)
+                return IFAIL(im, "series %s exists; pass --skip-existing or --merge", name);
+            im->id = id;
+            im->skip = im->existing == EXIST_SKIP;
+            if (im->skip) {
+                im->keep = 0;
+            } else { /* EXIST_MERGE */
+                int64_t keep = 0;
+                im->keep = cli_get_retention(im, id, &keep) == 0 ? keep : 0;
+                /* a batch sent to a cluster must name only one volume (server/tsdbd.c route_ids) */
+                if (im->apply && im->n && TSDB_SID_VOLUME(im->sid[0]) != TSDB_SID_VOLUME(im->id)) {
+                    if (im_insert(im))
+                        return -1;
+                    im->cur0 = im->n;
+                }
+            }
+            return 0;
+        }
+        if (rc != TSDB_ERR_NOTFOUND)
+            return IFAIL(im, "series %s: %s", name, tsdbc_strerror(rc));
+        if (!im->apply)
+            return 0;
+        const char *path = im->vpath;
+        if ((rc = cli_series_create(im, im->name, im->type, path[0] ? path : NULL, &im->id)) != 0) {
+            if (rc == TSDB_ERR_INVALID && cli_series_lookup(im, im->name, &id) == 0) {
+                tsdb_type t;
+                if (cli_series_type(im, id, &t) == 0 && t != im->type)
+                    return IFAIL(im, "series %s exists as %s; the stream has it as %s", name, type_name[t],
+                                 type_name[im->type]);
+            }
+            if (rc == TSDB_ERR_NOTFOUND && path[0])
+                return IFAIL(im, "creating series %s in volume %s: %s", name, esc(path, e2, sizeof e2),
+                             tsdbc_strerror(rc));
+            return IFAIL(im, "creating series %s: %s", name, tsdbc_strerror(rc));
+        }
+        im->created = true;
+        im->t_created++;
+        if (im->keep && (rc = cli_set_retention(im, im->id, im->keep)) != 0)
+            return IFAIL(im, "series %s: setting its retention: %s", name, tsdbc_strerror(rc));
+        /* a batch sent to a cluster must name only one volume (server/tsdbd.c route_ids) */
+        if (im->n && TSDB_SID_VOLUME(im->sid[0]) != TSDB_SID_VOLUME(im->id)) {
+            if (im_insert(im))
+                return -1;
+            im->cur0 = im->n;
+        }
+        return 0;
+    }
+#endif
     if (!im->db)
         return im_volume(im, name);
 
@@ -1431,10 +1797,23 @@ static int im_states(importer *im, cur *c)
         }
         uint32_t target = 1; /* the verifying pass only notes that the code is named */
         int rc;
-        if (im->apply && !im->skip && (rc = tsdb_state(im->db, im->id, name, &target)) != 0) {
-            (void)IFAIL(im, "state %s: %s", esc(name, e, sizeof e), tsdb_strerror(rc));
-            free(name);
-            return -1;
+        if (im->apply && !im->skip) {
+#ifndef TSDB_FUZZ_H
+            if (im->server)
+                rc = cli_state(im, im->id, name, &target);
+            else
+#endif
+                rc = tsdb_state(im->db, im->id, name, &target);
+            if (rc != 0) {
+                const char *msg =
+#ifndef TSDB_FUZZ_H
+                    im->server ? tsdbc_strerror(rc) :
+#endif
+                            tsdb_strerror(rc);
+                (void)IFAIL(im, "state %s: %s", esc(name, e, sizeof e), msg);
+                free(name);
+                return -1;
+            }
         }
         *slot = target;
     }
@@ -1473,45 +1852,64 @@ static int im_chunk(importer *im, cur *c)
     if (flags & ~CHUNK_F_NULLS)
         return IFAIL(im, "record %u (rows) uses features this tsdb does not know: import it with a newer tsdb",
                      im->seq);
-    /* make room in the batch */
-    if (im->n + rows > im->batch_rows && im_insert(im))
+    bool write = im->apply && !im->skip;
+    /* make room in the batch (only when writing; verifying/skipped series must not touch the batch buffers) */
+    if (write && im->n + rows > im->batch_rows && im_insert(im))
         return -1;
-    int64_t *ts = im->ts + im->n;
+    int64_t *ts = write ? im->ts + im->n : NULL;
+    int64_t prev_t = im->last_ts;
     int64_t cutoff = im->keep ? im->now_ms - im->keep : INT64_MIN;
     uint64_t z, expired = 0;
     for (uint32_t i = 0; i < rows; i++) {
         if (!take_varint(&r, &z))
             return IFAIL(im, "record %u (rows) is damaged", im->seq);
-        int64_t t = i == 0 ? (int64_t)(z >> 1) ^ -(int64_t)(z & 1) : (int64_t)((uint64_t)ts[i - 1] + z);
-        if ((i ? z == 0 || t <= ts[i - 1] : im->any_rows && t <= im->last_ts) || t < im->from || t >= im->to ||
+        int64_t t = i == 0 ? (int64_t)(z >> 1) ^ -(int64_t)(z & 1) : (int64_t)((uint64_t)prev_t + z);
+        if ((i ? z == 0 || t <= prev_t : im->any_rows && t <= im->last_ts) || t < im->from || t >= im->to ||
             t == TSDB_TS_MAX)
             return IFAIL(im, "record %u (rows): times out of order or out of range: the stream is damaged", im->seq);
-        ts[i] = t;
+        if (write)
+            ts[i] = t;
+        prev_t = t;
         expired += t < cutoff;
     }
     im->any_rows = true;
-    im->last_ts = ts[rows - 1];
+    im->last_ts = prev_t;
     const uint8_t *planes = take(&r, (size_t)rows * w);
     const uint8_t *bits = flags & CHUNK_F_NULLS ? take(&r, (rows + 7) / 8) : NULL;
     if (r.bad || r.p != r.end)
         return IFAIL(im, "record %u (rows) is damaged", im->seq);
-    uint8_t *val = im->val + im->n * w;
-    for (unsigned k = 0; k < w; k++)
-        for (uint32_t i = 0; i < rows; i++)
-            val[(size_t)i * w + k] = planes[(size_t)k * rows + i];
+    uint8_t *val = write ? im->val + im->n * w : NULL;
+    if (write) {
+        for (unsigned k = 0; k < w; k++)
+            for (uint32_t i = 0; i < rows; i++)
+                val[(size_t)i * w + k] = planes[(size_t)k * rows + i];
+    }
     uint64_t nulls = 0;
     for (uint32_t i = 0; i < rows; i++) {
-        size_t d = im->n + i;
         bool ok = !bits || (bits[i >> 3] >> (i & 7) & 1);
-        if (d % 8 == 0)
-            im->valid[d >> 3] = 0;
-        im->valid[d >> 3] |= (uint8_t)(ok << (d & 7));
-        im->sid[d] = im->id;
+        if (write) {
+            size_t d = im->n + i;
+            if (d % 8 == 0)
+                im->valid[d >> 3] = 0;
+            if (ok)
+                im->valid[d >> 3] |= (uint8_t)(1u << (d & 7));
+            else
+                im->valid[d >> 3] &= (uint8_t)~(1u << (d & 7));
+            im->sid[d] = im->id;
+        }
         if (!ok) {
             nulls++;
             continue;
         }
-        const uint8_t *v = val + (size_t)i * w;
+        uint8_t tmp[8];
+        uint8_t *v;
+        if (write) {
+            v = val + (size_t)i * w;
+        } else {
+            for (unsigned k = 0; k < w; k++)
+                tmp[k] = planes[(size_t)k * rows + i];
+            v = tmp;
+        }
         uint32_t u32, *slot;
         uint64_t u64;
         bool bad = false;
@@ -1536,7 +1934,8 @@ static int im_chunk(importer *im, cur *c)
             if (u32 == 0 || !(slot = code_slot_of(im, u32, false)))
                 return IFAIL(im, "record %u (rows) has a state code without a name: the stream is damaged",
                              im->seq);
-            memcpy((uint8_t *)v, slot, 4);
+            if (write)
+                memcpy(v, slot, 4);
             break;
         }
         if (bad)
@@ -1547,7 +1946,7 @@ static int im_chunk(importer *im, cur *c)
     im->s_nulls += nulls;
     im->s_expired += expired;
     im->s_chunks++;
-    if (!im->apply || im->skip)
+    if (!write)
         return 0; /* checked; nothing to write */
     if (nulls)
         im->nulls = true;
@@ -1592,8 +1991,13 @@ static int im_end(importer *im, cur *c)
     im->cur0 = im->n; /* the series is whole: its rows in the batch may be written with the next ones */
     im->t_series++;
     im->t_rows += rows;
-    if (im->skip)
+    if (im->skip) {
         im->t_skipped++;
+        im->t_skipped_rows += rows;
+    }
+#ifndef TSDB_FUZZ_H
+    net_progress(im);
+#endif
     return 0;
 }
 
@@ -1610,8 +2014,11 @@ static int im_pass(importer *im, bool magic_read)
     im->names_n = 0;
     if (im->names)
         memset(im->names, 0, im->names_cap * sizeof *im->names);
-    im->t_series = im->t_rows = im->t_created = im->t_skipped = im->t_written_rows = 0;
+    im->t_series = im->t_rows = im->t_created = im->t_skipped = im->t_skipped_rows = im->t_written_rows = 0;
     im->t_expired = im->t_expired_series = 0;
+    im->trailer_series = im->trailer_rows = 0;
+    im->have_trailer = false;
+    im->write_failed = false;
     for (;;) {
         uint8_t h[16];
         if (im_read(im, h, 16, "a record header"))
@@ -1657,6 +2064,9 @@ static int im_pass(importer *im, bool magic_read)
                                  " rows): it is damaged", series, rows);
             if (fgetc(im->in) != EOF)
                 return IFAIL(im, "bytes follow the trailer at byte %" PRIu64 ": the stream is damaged", im->off);
+            im->trailer_series = series;
+            im->trailer_rows = rows;
+            im->have_trailer = true;
             return im_insert(im);
         }
         default:
@@ -1676,7 +2086,10 @@ static void import_usage(void)
     fprintf(stderr, "usage: tsdb <dir> import [FILE|-] [--skip-existing|--merge|--replace] [--volume OLD=NEW]... "
                     "[--volume-root OLD=NEW]... [--create-volumes] [--no-retention] [--no-verify] "
                     "[--batch-rows N]\n"
-                    "       tsdb <dir> import --check [FILE|-]\n");
+                    "       tsdb import --server HOST:PORT[,HOST:PORT...] [--login USER --password-file F] [FILE|-]\n"
+                    "                   [--volume OLD=NAME]... [--skip-existing|--merge] [--no-retention] "
+                    "[--no-verify] [--batch-rows N]\n"
+                    "       tsdb [<dir>] import --check [FILE|-]\n");
     exit(2);
 }
 
@@ -2044,6 +2457,48 @@ static bool add_map(vmap *m, int *n, const char *v, bool root)
     return true;
 }
 
+#ifndef TSDB_FUZZ_H
+/* --volume OLD=NAME for --server: OLD is either empty (the exported database root directory) or an absolute path;
+ * NAME is a cluster volume name (or an absolute path / empty for a standalone server), without control bytes. */
+static bool add_map_net(vmap *m, int *n, const char *v)
+{
+    const char *eq = strchr(v, '=');
+    if (!eq)
+        return false;
+    char *from = strndup(v, (size_t)(eq - v)), *to = strdup(eq + 1);
+    bool ok = from && to;
+    if (ok && from[0])
+        ok = vpath_valid(vpath_norm(from));
+    if (ok && to[0]) {
+        size_t tl = strlen(to);
+        if (tl >= PATH_MAX || tl > 65535)
+            ok = false;
+        for (const unsigned char *s = (const unsigned char *)to; ok && *s; s++)
+            if (*s < 0x20 || *s == 0x7f)
+                ok = false;
+        if (ok && to[0] == '/')
+            ok = vpath_valid(vpath_norm(to));
+    }
+    if (!ok) {
+        fprintf(stderr, "tsdb: import: --volume %s: OLD must be empty or an absolute path without . or .. "
+                        "components, and NAME must be a valid volume name\n", v);
+        free(from);
+        free(to);
+        exit(2);
+    }
+    for (int i = 0; i < *n; i++) {
+        if (strcmp(m[i].from, from) == 0) {
+            fprintf(stderr, "tsdb: import: --volume %s: duplicate mapping for '%s'\n", v, from);
+            free(from);
+            free(to);
+            exit(2);
+        }
+    }
+    m[(*n)++] = (vmap){from, to};
+    return true;
+}
+#endif
+
 /* A target that is a symlink (to an empty directory, or dangling) is imported at the end of the link, so that the
  * link keeps pointing at the data: the new database is built beside the real directory and renamed onto it
  * (rename(2) cannot replace a symlink with a directory). Follows relative and chained links; the parent of the
@@ -2088,10 +2543,14 @@ static int target_resolve(const char *dir, char *out)
 static int import_run(const char *dir, int argc, char **argv, FILE **csv, importer *im)
 {
     const char *in_name = NULL;
-    bool check = false, verify = true, dump_opts = false;
+    bool check = false, verify = true, dump_opts = false, batch_rows_set = false;
+    const char *server = NULL, *login = NULL, *pwfile = NULL;
     im->maps = calloc((size_t)argc + 1, sizeof *im->maps);
     im->roots = calloc((size_t)argc + 1, sizeof *im->roots);
-    if (!im->maps || !im->roots) {
+    const char **raw_vols = calloc((size_t)argc + 1, sizeof *raw_vols);
+    int nraw_vols = 0;
+    if (!im->maps || !im->roots || !raw_vols) {
+        free(raw_vols);
         fprintf(stderr, "tsdb: out of memory\n");
         return 1;
     }
@@ -2113,24 +2572,131 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
             im->no_retention = true;
         else if (strcmp(a, "--no-verify") == 0)
             verify = false;
-        else if (strcmp(a, "--volume") == 0 && v && add_map(im->maps, &im->nmaps, v, false))
-            i++;
-        else if (strcmp(a, "--volume-root") == 0 && v && add_map(im->roots, &im->nroots, v, true))
+        else if (strcmp(a, "--server") == 0 && v)
+            server = argv[++i];
+        else if (strncmp(a, "--server=", 9) == 0 && a[9])
+            server = a + 9;
+        else if (strcmp(a, "--login") == 0 && v)
+            login = argv[++i];
+        else if (strncmp(a, "--login=", 8) == 0 && a[8])
+            login = a + 8;
+        else if ((strcmp(a, "--password-file") == 0 || strcmp(a, "--login-password-file") == 0) && v)
+            pwfile = argv[++i];
+        else if (strncmp(a, "--password-file=", 16) == 0 && a[16])
+            pwfile = a + 16;
+        else if (strncmp(a, "--login-password-file=", 22) == 0 && a[22])
+            pwfile = a + 22;
+        else if (strcmp(a, "--password") == 0 || strncmp(a, "--password=", 11) == 0 ||
+                 strcmp(a, "--login-password") == 0 || strncmp(a, "--login-password=", 17) == 0) {
+            free(raw_vols);
+            fprintf(stderr, "tsdb: a password is never taken from the command line (ps shows it to every user):\n"
+                            "      use --password-file FILE, TSDB_LOGIN_PASSWORD or the prompt\n");
+            return 2;
+        } else if (strcmp(a, "--volume") == 0 && v) {
+            raw_vols[nraw_vols++] = argv[++i];
+        } else if (strcmp(a, "--volume-root") == 0 && v && add_map(im->roots, &im->nroots, v, true))
             i++;
         else if (strcmp(a, "--batch-rows") == 0 && v) {
             char *end;
             unsigned long long n = strtoull(v, &end, 10);
-            if (*end || end == v || n < 1 || n > 100000000)
+            if (*end || end == v || n < 1 || n > 100000000) {
+                free(raw_vols);
                 import_usage();
+            }
             im->batch_rows = (size_t)n;
+            batch_rows_set = true;
             i++;
         } else if (!in_name && (a[0] != '-' || strcmp(a, "-") == 0)) {
             in_name = a;
-        } else
+        } else {
+            free(raw_vols);
             import_usage();
+        }
     }
+    if (pwfile && !login) {
+        free(raw_vols);
+        fprintf(stderr, "tsdb: import: --password-file requires --login USER\n");
+        return 2;
+    }
+    if (!server && (login || pwfile)) {
+        free(raw_vols);
+        fprintf(stderr, "tsdb: import: --login requires --server HOST:PORT\n");
+        return 2;
+    }
+    if (server) {
+        if (dir) {
+            free(raw_vols);
+            fprintf(stderr, "tsdb: import: --server does not take a <dir> (use: tsdb import --server HOST:PORT ...)\n");
+            return 2;
+        }
+        if (check) {
+            free(raw_vols);
+            fprintf(stderr, "tsdb: import: --check checks a stream offline and cannot be used with --server\n");
+            return 2;
+        }
+        if (im->existing == EXIST_REPLACE) {
+            free(raw_vols);
+            fprintf(stderr, "tsdb: import: --replace cannot be used with --server: replacing a series over the "
+                            "network cannot be done atomically across batches and would leave a series partly "
+                            "deleted on failure; use --merge or --skip-existing\n");
+            return 2;
+        }
+        if (im->create_volumes) {
+            free(raw_vols);
+            fprintf(stderr, "tsdb: import: --create-volumes cannot be used with --server: add cluster volumes first "
+                            "and map them with --volume OLD=NAME\n");
+            return 2;
+        }
+        if (im->nroots) {
+            free(raw_vols);
+            fprintf(stderr, "tsdb: import: --volume-root cannot be used with --server: map each volume with "
+                            "--volume OLD=NAME\n");
+            return 2;
+        }
+#ifndef TSDB_FUZZ_H
+        for (int i = 0; i < nraw_vols; i++) {
+            if (!add_map_net(im->maps, &im->nmaps, raw_vols[i])) {
+                free(raw_vols);
+                import_usage();
+            }
+        }
+        if (!batch_rows_set)
+            im->batch_rows = NET_BATCH_ROWS;
+        im->server = server;
+        im->login = login;
+        im->pwfile = pwfile;
+#ifdef TSDB_TEST_HOOKS
+        const char *mut = getenv("TSDB_TEST_NETIMP_MUTANT");
+        if (mut && strcmp(mut, "netimpskiprow") == 0)
+            im->mutant_skiprow = true;
+#endif
+#else
+        (void)batch_rows_set;
+        free(raw_vols);
+        return 2;
+#endif
+    } else {
+        if (!dir && !check) {
+            free(raw_vols);
+            import_usage();
+        }
+        for (int i = 0; i < nraw_vols; i++) {
+            if (!add_map(im->maps, &im->nmaps, raw_vols[i], false)) {
+                free(raw_vols);
+                import_usage();
+            }
+        }
+    }
+    free(raw_vols);
     FILE *in = stdin;
     bool named = in_name && strcmp(in_name, "-") != 0;
+#ifndef TSDB_FUZZ_H
+    if (server && login) {
+        int prc = net_load_password(im, !named);
+        if (prc != 0)
+            return prc;
+    }
+#endif
     if (named) {
         if (!(in = fopen(in_name, "rb"))) {
             fprintf(stderr, "tsdb: import: %s: %s\n", in_name, strerror(errno));
@@ -2220,11 +2786,33 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
     clock_gettime(CLOCK_REALTIME, &tsn);
     im->now_ms = (int64_t)tsn.tv_sec * 1000 + tsn.tv_nsec / 1000000;
     double t0 = now_s();
+#ifndef TSDB_FUZZ_H
+    im->t0 = im->last_progress = t0;
+#endif
     int ret = 1;
-    tsdb *db = NULL; /* none with --check: every series is taken as new and every volume as present */
+    tsdb *db = NULL; /* none with --check or --server: every series is taken as new and every volume as present */
     bool fresh = false;
     staging stg = {0};
     char rdir[PATH_MAX]; /* the target, if it is a symlink: where the link ends */
+#ifndef TSDB_FUZZ_H
+    if (server) {
+        int crc = net_connect(im);
+        if (crc != 0) {
+            fprintf(stderr, "tsdb: import: %s%s%s: %s\n", server, login ? " as " : "", login ? login : "",
+                    tsdbc_strerror(crc));
+            if (in != stdin)
+                fclose(in);
+            return 1;
+        }
+        int trc = net_probe_topology(im);
+        if (trc != 0) {
+            fprintf(stderr, "tsdb: import: %s: querying topology: %s\n", server, tsdbc_strerror(trc));
+            if (in != stdin)
+                fclose(in);
+            return 1;
+        }
+    } else
+#endif
     if (!check) {
         tsdb_options o;
         tsdb_options_init(&o);
@@ -2311,6 +2899,9 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
     if (!rc && !check) {
         im->apply = true;
         im->report = !verified;
+#ifndef TSDB_FUZZ_H
+        im->last_progress = now_s();
+#endif
         rc = im_pass(im, !verified);
     }
     if (im->t_expired_series > 20)
@@ -2324,11 +2915,18 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
             /* the series read whole are written; the rows of the one that failed are not */
             uint64_t whole = im->t_series;
             size_t keep = im->in_series ? im->cur0 : im->n;
-            if (keep && im_write(im, keep)) {
+            bool can_flush = !im->write_failed
+#ifndef TSDB_FUZZ_H
+                && (!im->server || im->cli != NULL)
+#endif
+                ;
+            if (keep && can_flush && im_write(im, keep)) {
                 fprintf(stderr, "tsdb: import: %s\n", im->err);
                 whole = 0;
+            } else if (keep && !can_flush) {
+                whole = 0;
             }
-            if (im->in_series && im->created) {
+            if (db && im->in_series && im->created) {
                 const char *name = esc(im->name, e, sizeof e);
                 int drc = im->written ? tsdb_delete_range(db, im->id, im->min_written, im->max_written + 1) : 0;
                 if (drc)
@@ -2350,6 +2948,25 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
                         PRIu64 " rows\n", in_name, im->version, esc(im->src_version, e, sizeof e), im->src_format,
                 im->t_series, im->t_rows);
         ret = 0;
+#ifndef TSDB_FUZZ_H
+    } else if (im->server) {
+        uint64_t expected_rows = im->trailer_rows - im->t_skipped_rows;
+        if (!im->have_trailer || im->t_series != im->trailer_series || im->t_written_rows != expected_rows) {
+            fprintf(stderr, "tsdb: import: count mismatch against stream trailer: imported %" PRIu64 " series (%" PRIu64
+                            " skipped), wrote %" PRIu64 " rows (%" PRIu64 " skipped); trailer has %" PRIu64 " series, %"
+                            PRIu64 " rows\n",
+                    im->t_series - im->t_skipped, im->t_skipped, im->t_written_rows, im->t_skipped_rows,
+                    im->trailer_series, im->trailer_rows);
+            ret = 1;
+        } else {
+            double dt = now_s() - t0;
+            fprintf(stderr, "imported %" PRIu64 " series (%" PRIu64 " created, %" PRIu64 " skipped), %" PRIu64
+                            " rows in %.2f s (%.1f M rows/s)\n",
+                    im->t_series, im->t_created, im->t_skipped, im->t_written_rows, dt,
+                    dt > 0 ? (double)im->t_written_rows / dt / 1e6 : 0.0);
+            ret = 0;
+        }
+#endif
     } else if ((rc = tsdb_flush(db)) != 0) {
         fprintf(stderr, "tsdb: import: writing the last rows: %s\n", tsdb_strerror(rc));
     } else {
@@ -2400,6 +3017,13 @@ int dump_import_main(const char *dir, int argc, char **argv, FILE **csv)
 {
     importer im = {.existing = EXIST_ERROR, .batch_rows = 1 << 20};
     int ret = import_run(dir, argc, argv, csv, &im);
+#ifndef TSDB_FUZZ_H
+    if (im.cli) {
+        tsdbc_close(im.cli);
+        im.cli = NULL;
+    }
+    tsdb_wipe(im.login_pw, sizeof im.login_pw);
+#endif
     if (im.zd)
         ZSTD_freeDCtx(im.zd);
     free(im.ts);

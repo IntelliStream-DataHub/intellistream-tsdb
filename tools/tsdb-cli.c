@@ -173,6 +173,8 @@ static void usage(void)
             "                                     interrupted import leaves no DIR (delete what the\n"
             "                                     next import names, then import again)\n"
             "  import --check [FILE]              verify an export stream without writing anything\n"
+            "  import --server HOST:PORT[,...] [--login USER --password-file F] FILE [--volume OLD=NAME]...\n"
+            "         [--skip-existing|--merge]   import an export stream into a running tsdbd or cluster\n"
             "  query <series> <start> <end> [raw|count|sum|min|max|avg|all] [group] [--tz ZONE]\n"
             "        also range, stddev_pop, stddev_samp, var_pop, var_samp (stddev, var: the _pop ones)\n"
             "        [--desc] [--limit N]         newest first; at most N rows or buckets\n"
@@ -3134,6 +3136,48 @@ int main(int argc, char **argv)
             int rc = stats_online(server, login, pwfile, argv[2], nr, rest);
             free(rest);
             return rc;
+        }
+    }
+    if (strcmp(argv[1], "import") == 0) {
+        /* `tsdb import --server HOST:PORT[,...] ...` or `tsdb import --check [FILE]`: no directory. */
+        int online = 0, check_only = 0, has_pwfile = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--server") == 0 || strncmp(argv[i], "--server=", 9) == 0)
+                online = 1;
+            else if (strcmp(argv[i], "--check") == 0)
+                check_only = 1;
+            else if (strcmp(argv[i], "--password-file") == 0 || strncmp(argv[i], "--password-file=", 16) == 0)
+                has_pwfile = 1;
+        }
+        if (online || check_only) {
+            if (online) {
+                if (!cfg_tried)
+                    have_cfg = cli_cfg_load(&cfg, NULL, no_config), cfg_tried = 1;
+                if (have_cfg) {
+                    int cli_argc = argc;
+                    argv = cli_with_cfg(&cfg, &argc, argv, "client.");
+                    /* cfg_args only suppresses --login-password-file when that exact name is on argv; strip an
+                     * appended config --login-password-file if the caller explicitly passed --password-file. */
+                    if (has_pwfile) {
+                        int w = cli_argc;
+                        for (int i = cli_argc; i < argc; i++) {
+                            if (strcmp(argv[i], "--login-password-file") == 0 && i + 1 < argc) {
+                                i++;
+                                continue;
+                            }
+                            if (strncmp(argv[i], "--login-password-file=", 22) == 0)
+                                continue;
+                            argv[w++] = argv[i];
+                        }
+                        argv[argc = w] = NULL;
+                    }
+                }
+            }
+            FILE *csv = NULL;
+            int st = dump_import_main(NULL, argc - 2, argv + 2, &csv);
+            if (csv && csv != stdin)
+                fclose(csv);
+            return st < 0 ? 1 : st;
         }
     }
     const char *dir = argv[1], *cmd = argv[2];
