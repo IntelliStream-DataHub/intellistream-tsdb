@@ -64,6 +64,111 @@ static int range_partitions(eng *db, uint32_t series, int64_t start, int64_t end
     return ps ? 0 : TSDB_ERR_NOMEM;
 }
 
+/* Exact check for whether any listed part of `partition` actually holds a row of `series` in [start, end).
+ *
+ * range_partitions() uses part_has() -> part_find(), which tests granule [ts_min, ts_max] bounds only.
+ * On a replicated leader, jr_serial + lw_fence + mt_flush guarantee that no new row of (series, [start, end))
+ * can be listed between `before` and `now`, but concurrent merges (including TTL rewrites) and flushes of
+ * non-overlapping small writes (< start and >= end) do not take jr_serial and can pack rows from both sides
+ * of [start, end) into a single granule whose [ts_min, ts_max] straddles [start, end) while holding zero rows
+ * inside it.
+ *
+ * Called under publish_lock (and jr_serial, cls_rw read). Never decodes an .ec part under publish_lock
+ * (src/eccache.h): no .ec part can appear under jr_serial anyway, so an .ec match is treated as a real hit.
+ * Returns 1 if a row (or unexpected .ec match) is found, 0 if proven absent, or a negative TSDB_ERR_* on error. */
+static int partition_has_row(eng *db, int64_t partition, uint32_t series, int64_t start, int64_t end)
+{
+    typedef struct {
+        part *p;
+        uint32_t g;
+    } straddle;
+    straddle *chk = NULL;
+    size_t nchk = 0, cap = 0;
+    uint32_t max_grows = 0;
+    int res = 0;
+
+    pthread_mutex_lock(&db->lock);
+    size_t lo = 0, hi = db->nparts;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (db->parts[mid]->partition < partition)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (size_t i = lo; res == 0 && i < db->nparts && db->parts[i]->partition == partition; i++) {
+        part *p = db->parts[i];
+        if (p->max_ts < start || p->min_ts >= end)
+            continue;
+        uint32_t gi, gj;
+        part_find(p, series, start, end, &gi, &gj);
+        for (uint32_t g = gi; res == 0 && g < gj; g++) {
+            /* part_find guarantees gx_ts_max(p, g) >= start && gx_ts_min(p, g) < end.
+             * If either endpoint lies in [start, end), the granule definitely holds an in-range row. */
+            if (gx_ts_min(p, g) >= start || gx_ts_max(p, g) < end) {
+                res = 1;
+                break;
+            }
+            /* Straddling granule (gx_ts_min < start && gx_ts_max >= end). An .ec part cannot appear under
+             * jr_serial (and ec_granule_read must not run under publish_lock), so treat it as a real hit. */
+            if (atomic_load_explicit(&p->ec, memory_order_acquire) != NULL) {
+                res = 1;
+                break;
+            }
+            if (nchk == cap) {
+                size_t nc = cap ? cap * 2 : 8;
+                straddle *x = realloc(chk, nc * sizeof *x);
+                if (!x) {
+                    res = TSDB_ERR_NOMEM;
+                    break;
+                }
+                chk = x;
+                cap = nc;
+            }
+            part_ref(p);
+            chk[nchk++] = (straddle){p, g};
+            if (p->grows > max_grows)
+                max_grows = p->grows;
+        }
+    }
+    pthread_mutex_unlock(&db->lock);
+
+    if (res == 0 && nchk > 0) {
+        codec_ctx *cc = codec_new();
+        int64_t *ts = malloc((size_t)MAX(max_grows, 1u) * sizeof *ts);
+        if (!cc || !ts) {
+            res = TSDB_ERR_NOMEM;
+        } else {
+            for (size_t i = 0; res == 0 && i < nchk; i++) {
+                granule gl;
+                gx_load(chk[i].p, chk[i].g, GW_LOC, &gl);
+                int rc = granule_read_map(cc, chk[i].p, &gl, 0, ts, NULL, chk[i].p->grows, true);
+                if (rc != 0) {
+                    res = rc;
+                    break;
+                }
+                /* ts[0..gl.count) is strictly ascending (verified by granule_read_map). */
+                uint32_t a = 0, b = gl.count;
+                while (a < b) {
+                    uint32_t m = a + (b - a) / 2;
+                    if (ts[m] < start)
+                        a = m + 1;
+                    else
+                        b = m;
+                }
+                if (a < gl.count && ts[a] < end)
+                    res = 1;
+            }
+        }
+        free(ts);
+        codec_free(cc);
+    }
+    for (size_t i = 0; i < nchk; i++)
+        part_unref(chk[i].p);
+    free(chk);
+    return res;
+}
+
 static int add_tomb_part(eng *db, uint32_t series, int64_t partition, int64_t start, int64_t end, part_list *l)
 {
     if (l->n == l->cap) {
@@ -151,7 +256,7 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
                 memcpy(mp + all.n, rows.p, rows.n * sizeof *mp);
             struct jr_commit_arg ja = {mp, all.n + rows.n, rows.n ? MK_OP_REPLACE : MK_OP_DELETE};
             rc = jr_intent(db, JR_COMMIT, &ja);
-            marked = rc == 0;
+            marked = rc == 0 && (all.n + rows.n) > 0;
             free(mp);
         }
     }
@@ -162,9 +267,14 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
         while (j < nb && before[j] < now[i])
             j++;
         if (j == nb || before[j] != now[i]) {
-            if (eng_jr(db)) { /* its marker is out already (jr_serial makes this impossible: a bug) */
-                eng_fail(db, "a partition appeared between a replicated delete's marker and its commit", EIO);
-                rc = TSDB_ERR_IO;
+            if (eng_jr(db)) { /* its marker is out already; only a real row in [start, end) is a bug */
+                int has = partition_has_row(db, now[i], series, start, end);
+                if (has > 0) {
+                    eng_fail(db, "a partition appeared between a replicated delete's marker and its commit", EIO);
+                    rc = TSDB_ERR_IO;
+                } else if (has < 0) {
+                    rc = has;
+                }
             } else {
                 rc = add_tomb_part(db, series, now[i], start, end, &all);
             }

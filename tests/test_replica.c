@@ -8911,6 +8911,358 @@ static void case_wal_col_repl(void)
     printf("  wal_col_repl: single-series fast path, multi-series, bool/state/nulls, drop & reopen replay ok\n");
 }
 
+/* Regression for delete-reopen-race (src/delete.c):
+ * On a replicated leader (including right after replica_promote -> eng_open_leader -> eng_leader_attach),
+ * eng_delete_range / eng_replace_range holds jr_serial and registers lw_fence for (series, [start, end)),
+ * flushes existing memtables, computes `before = range_partitions()`, emits MK_COMMIT, then re-checks
+ * `now = range_partitions()` under publish_lock.
+ *
+ * Neither background merges/retention rewrites nor flushes of concurrent small writes OUTSIDE [start, end)
+ * take jr_serial. Either can produce a part with a single granule [ts1, ts2] where ts1 < start and ts2 >= end
+ * (and ZERO rows in [start, end)), causing coarse granule-bounds part_has() to return true in `now` for a
+ * partition that was absent from `before`.
+ *
+ * Covers:
+ *  1. Promoted leader + concurrent merge combining disjoint parts (< start, >= end) during delete_range & replace_range.
+ *  2. Concurrent flush of small writes (< start, >= end) outside lw_fence during delete_range & replace_range.
+ *  3. Retention TTL rewrite packing rows across [start, end) into one straddling granule during delete_range.
+ *  4. Safety net: a genuine row in [start, end) appearing between `before` and `now` (both inside a straddling
+ *     granule and in a non-straddling granule) MUST still fail-stop the engine. */
+struct del_race_ctx {
+    eng *db;
+    int kind; /* 0 = merge partition, 1 = flush small writes outside range, 2 = inject real row */
+    uint32_t series;
+    int64_t pkey;
+    int64_t ts[3];
+    float v[3];
+    size_t n;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool go;
+    bool cancel;
+    bool done;
+    int rc;
+};
+
+static void *del_race_worker(void *arg)
+{
+    struct del_race_ctx *c = arg;
+    pthread_mutex_lock(&c->mu);
+    while (!c->go && !c->cancel)
+        pthread_cond_wait(&c->cv, &c->mu);
+    bool cancelled = c->cancel;
+    pthread_mutex_unlock(&c->mu);
+    if (cancelled)
+        return NULL;
+
+    int rc = 0;
+    if (c->kind == 0) {
+        rc = eng_optimize_keys(c->db, &c->pkey, 1);
+    } else if (c->kind == 1) {
+        rc = eng_insert_series(c->db, TSDB_FLOAT32, c->series, c->ts, c->v, c->n);
+        if (rc == 0)
+            rc = eng_flush(c->db);
+    } else if (c->kind == 2) {
+        /* Simulate a broken lock invariant injecting a part with an actual in-range row under publish_lock. */
+        part_writer w;
+        part *p = NULL;
+        rc = pw_begin(&w, c->db, c->pkey, 0);
+        if (rc == 0)
+            rc = pw_add(&w, c->series, TSDB_FLOAT32, c->ts, c->v, c->n);
+        if (rc == 0)
+            rc = pw_finish_pending(&w, 0, 0, 0, &p);
+        else
+            pw_abort(&w);
+        if (rc == 0 && p) {
+            pthread_mutex_lock(&c->db->publish_lock);
+            rc = parts_commit(c->db, &p, 1);
+            if (rc == 0)
+                db_add_parts(c->db, &p, 1);
+            else
+                parts_discard(c->db, &p, 1);
+            pthread_mutex_unlock(&c->db->publish_lock);
+        }
+    }
+
+    pthread_mutex_lock(&c->mu);
+    c->rc = rc;
+    c->done = true;
+    pthread_cond_signal(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+static void del_race_hook(void *arg)
+{
+    struct del_race_ctx *c = arg;
+    pthread_mutex_lock(&c->mu);
+    c->go = true;
+    pthread_cond_signal(&c->cv);
+    while (!c->done)
+        pthread_cond_wait(&c->cv, &c->mu);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void del_race_run_hook(eng *db, struct del_race_ctx *c, int (*op)(eng *, void *), void *op_arg, int want_rc)
+{
+    pthread_mutex_init(&c->mu, NULL);
+    pthread_cond_init(&c->cv, NULL);
+    c->db = db;
+    c->go = false;
+    c->cancel = false;
+    c->done = false;
+    c->rc = -1;
+    pthread_t th;
+    CHECK_EQ(pthread_create(&th, NULL, del_race_worker, c), 0);
+    db->test_precommit = del_race_hook;
+    db->test_precommit_arg = c;
+    int rc = op(db, op_arg);
+    db->test_precommit = NULL;
+    db->test_precommit_arg = NULL;
+    pthread_mutex_lock(&c->mu);
+    if (!c->go) {
+        c->cancel = true;
+        pthread_cond_signal(&c->cv);
+    }
+    bool ran = c->go;
+    pthread_mutex_unlock(&c->mu);
+    pthread_join(th, NULL);
+    pthread_mutex_destroy(&c->mu);
+    pthread_cond_destroy(&c->cv);
+    if (ran)
+        CHECK_EQ(c->rc, 0);
+    CHECK_EQ(rc, want_rc);
+}
+
+struct del_op_arg {
+    uint32_t s;
+    int64_t a, b;
+    int64_t ts;
+    float v;
+    size_t n;
+};
+
+static int run_del_op(eng *db, void *arg)
+{
+    struct del_op_arg *o = arg;
+    if (o->n == 0)
+        return eng_delete_range(db, o->s, o->a, o->b);
+    return eng_replace_range(db, TSDB_FLOAT32, o->s, o->a, o->b, &o->ts, &o->v, o->n);
+}
+
+static void case_delete_reopen_race(void)
+{
+    /* 1. Promoted leader + concurrent merge creating a straddling granule during delete_range & replace_range. */
+    {
+        xport x;
+        xp_start(&x, "del_reopen_merge");
+        char rd[PATH_MAX], bd[PATH_MAX];
+        rdir(rd, sizeof rd, &x);
+        snprintf(bd, sizeof bd, "%s/del_reopen_merge_b", S);
+        sh("rm -rf '%s' && cp -a '%s' '%s'", bd, rd, bd);
+        eng *b = NULL;
+        CHECK_EQ(open_replica(bd, 0, &b), 0);
+        if (!b)
+            exit(2);
+
+        /* Two separate flushed parts in the same partition: s=0 at +10s and +30s, s=1 at +10s and +30s. */
+        int64_t t1 = T0 + 10000, t2 = T0 + 30000;
+        float v1 = 11.0f, v2 = 33.0f;
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 0, &t1, &v1, 1), 0);
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 1, &t1, &v1, 1), 0);
+        CHECK_EQ(eng_flush(x.ld), 0);
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 0, &t2, &v2, 1), 0);
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 1, &t2, &v2, 1), 0);
+        CHECK_EQ(eng_flush(x.ld), 0);
+        xp_step(&x, "DR1: pre-promote");
+        CHECK_EQ(ship_from(x.rep, b), 0);
+        CHECK_EQ(replica_apply(b, ld_last(&x)), 0);
+
+        /* Promote replica -> leader (reopen as writer + eng_leader_attach). */
+        uint64_t pos = 0;
+        CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-b", &pos), 0);
+        CHECK_EQ(replica_sync(x.rep), 0);
+        CHECK_EQ(ship_from(x.rep, b), 0);
+        CHECK_EQ(replica_apply(x.rep, pos), 0);
+        eng *n = NULL;
+        CHECK_EQ(replica_promote(&x.rep, pos, &n), 0);
+        CHECK(x.rep == NULL && n != NULL);
+        if (!n) {
+            eng_close(b);
+            xp_stop(&x);
+            sh("rm -rf '%s'", bd);
+            return;
+        }
+        eng_close(x.ld);
+        x.ld = n;
+        snprintf(x.ldir, sizeof x.ldir, "%s", rd);
+        x.rep = b;
+        {
+            struct stat st;
+            char p[PATH_MAX + 64], nm[64];
+            wal_name(nm, sizeof nm, (uint64_t)1 << 40);
+            snprintf(p, sizeof p, "%s/%s", rd, nm);
+            CHECK_EQ(stat(p, &st), 0);
+            x.cseq = (uint64_t)1 << 40;
+            x.coff = (uint64_t)st.st_size;
+        }
+        CHECK_EQ(eng_leader_attach(n, &XOPS), 0);
+
+        /* 1a. eng_delete_range on [T0+15s, T0+25s) while merge combines [T0+10s] and [T0+30s] into one granule. */
+        int64_t pkey = partition_of(x.ld, 0, t1);
+        struct del_race_ctx rc1 = {.kind = 0, .pkey = pkey};
+        struct del_op_arg op1 = {.s = 0, .a = T0 + 15000, .b = T0 + 25000, .n = 0};
+        del_race_run_hook(x.ld, &rc1, run_del_op, &op1, 0);
+        CHECK_EQ(eng_check(x.ld), 0);
+        qctx q = {0};
+        CHECK_EQ(eng_query_raw_ex(x.ld, 0, T0, T0 + 60000, false, 0, qfn, &q), 0);
+        CHECK_EQ(q.n, (size_t)2);
+        if (q.n == 2) {
+            CHECK_EQ(q.ts[0], t1);
+            CHECK_EQ(q.ts[1], t2);
+        }
+
+        /* 1b. Second partition (day 1) with two parts merged during eng_replace_range (non-empty MK_COMMIT). */
+        int64_t d1 = T0 + DAY_MS;
+        int64_t rt1 = d1 + 10000, rt2 = d1 + 30000, rt_mid = d1 + 20000;
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 1, &rt1, &v1, 1), 0);
+        CHECK_EQ(eng_flush(x.ld), 0);
+        CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 1, &rt2, &v2, 1), 0);
+        CHECK_EQ(eng_flush(x.ld), 0);
+        int64_t pkey1 = partition_of(x.ld, 1, rt1);
+        struct del_race_ctx rc2 = {.kind = 0, .pkey = pkey1};
+        struct del_op_arg op2 = {.s = 1, .a = d1 + 15000, .b = d1 + 25000, .ts = rt_mid, .v = 22.0f, .n = 1};
+        del_race_run_hook(x.ld, &rc2, run_del_op, &op2, 0);
+        CHECK_EQ(eng_check(x.ld), 0);
+        xp_step(&x, "DR1: post-promote merge + delete/replace");
+        CHECK(eq_range(x.ld, x.rep, 1, d1, d1 + 60000, "DR1: replace on day 1"));
+        q.n = 0;
+        CHECK_EQ(eng_query_raw_ex(x.ld, 1, d1, d1 + 60000, false, 0, qfn, &q), 0);
+        CHECK_EQ(q.n, (size_t)3);
+        if (q.n == 3) {
+            CHECK_EQ(q.ts[0], rt1);
+            CHECK_EQ(q.ts[1], rt_mid);
+            CHECK_EQ(q.ts[2], rt2);
+            CHECK(q.v[1] == 22.0f);
+        }
+        xp_stop(&x);
+        sh("rm -rf '%s'", bd);
+    }
+
+    /* 2. Concurrent flush of non-overlapping small writes (< start and >= end) into a straddling granule. */
+    {
+        xport x;
+        xp_start(&x, "del_reopen_flush");
+        int64_t d1 = T0 + DAY_MS, d2 = T0 + 2 * DAY_MS;
+
+        /* 2a. eng_delete_range while small writes at d1+10s & d1+30s flush into one granule [d1+10s, d1+30s]. */
+        struct del_race_ctx rc1 = {
+            .kind = 1, .series = 0, .ts = {d1 + 10000, d1 + 30000}, .v = {1.5f, 3.5f}, .n = 2};
+        struct del_op_arg op1 = {.s = 0, .a = d1 + 15000, .b = d1 + 25000, .n = 0};
+        del_race_run_hook(x.ld, &rc1, run_del_op, &op1, 0);
+        CHECK_EQ(eng_check(x.ld), 0);
+
+        /* 2b. eng_replace_range while small writes at d2+10s & d2+30s flush into one granule [d2+10s, d2+30s]. */
+        struct del_race_ctx rc2 = {
+            .kind = 1, .series = 1, .ts = {d2 + 10000, d2 + 30000}, .v = {4.5f, 6.5f}, .n = 2};
+        struct del_op_arg op2 = {.s = 1, .a = d2 + 15000, .b = d2 + 25000, .ts = d2 + 20000, .v = 5.5f, .n = 1};
+        del_race_run_hook(x.ld, &rc2, run_del_op, &op2, 0);
+        CHECK_EQ(eng_check(x.ld), 0);
+
+        xp_step(&x, "DR2: concurrent flush + delete/replace");
+        CHECK(eq_range(x.ld, x.rep, 0, d1, d1 + 60000, "DR2: flush+delete day 1"));
+        CHECK(eq_range(x.ld, x.rep, 1, d2, d2 + 60000, "DR2: flush+replace day 2"));
+        qctx q = {0};
+        CHECK_EQ(eng_query_raw_ex(x.ld, 0, d1, d1 + 60000, false, 0, qfn, &q), 0);
+        CHECK_EQ(q.n, (size_t)2);
+        q.n = 0;
+        CHECK_EQ(eng_query_raw_ex(x.ld, 1, d2, d2 + 60000, false, 0, qfn, &q), 0);
+        CHECK_EQ(q.n, (size_t)3);
+        xp_stop(&x);
+    }
+
+    /* 3. Retention TTL rewrite: single part with 2 granules where expired prefix is dropped and remaining rows
+     *    before `start` and after `end` coalesce into one straddling granule during eng_delete_range. */
+    {
+        xport x;
+        xp_start(&x, "del_reopen_ttl");
+        uint32_t gr = x.ld->granule_rows;
+        size_t total = (size_t)gr + 10;
+        int64_t *ts = malloc(total * sizeof *ts);
+        float *v = malloc(total * sizeof *v);
+        CHECK(ts && v);
+        if (ts && v) {
+            /* Granule 0: first (gr-5) rows at T0..T0+gr-6 (expire), last 5 at T0+60000..+60004 (survive < start).
+             * Gap: [T0 + 120000, T0 + 180000) -> delete range!
+             * Granule 1: 10 rows at T0+240000..+240009 (>= end). */
+            for (size_t i = 0; i < gr - 5; i++) {
+                ts[i] = T0 + (int64_t)i;
+                v[i] = (float)i;
+            }
+            for (size_t i = 0; i < 5; i++) {
+                ts[gr - 5 + i] = T0 + 60000 + (int64_t)i;
+                v[gr - 5 + i] = (float)(gr - 5 + i);
+            }
+            for (size_t i = 0; i < 10; i++) {
+                ts[gr + i] = T0 + 240000 + (int64_t)i;
+                v[gr + i] = (float)(gr + i);
+            }
+            CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 0, ts, v, total), 0);
+            /* Set retention cutoff at T0 + 30000 (~30s margin against wall-clock jitter): first gr-5 rows expire,
+             * leaving 5 rows before start + 10 rows after end = 15 rows packed into ONE straddling granule on rewrite. */
+            int64_t now = eng_now_ms(x.ld);
+            int64_t ret_ms = now - (T0 + 30000);
+            CHECK(ret_ms > 0);
+            CHECK_EQ(eng_set_retention(x.ld, 0, ret_ms), 0);
+
+            int64_t pkey = partition_of(x.ld, 0, ts[0]);
+            struct del_race_ctx rc1 = {.kind = 0, .pkey = pkey};
+            struct del_op_arg op1 = {.s = 0, .a = T0 + 120000, .b = T0 + 180000, .n = 0};
+            del_race_run_hook(x.ld, &rc1, run_del_op, &op1, 0);
+            CHECK_EQ(eng_check(x.ld), 0);
+            qctx q = {0};
+            CHECK_EQ(eng_query_raw_ex(x.ld, 0, T0, T0 + 300000, false, 0, qfn, &q), 0);
+            CHECK_EQ(q.n, (size_t)15);
+            if (q.n == 15) {
+                CHECK_EQ(q.ts[0], T0 + 60000);
+                CHECK_EQ(q.ts[4], T0 + 60004);
+                CHECK_EQ(q.ts[5], T0 + 240000);
+            }
+        }
+        free(ts);
+        free(v);
+        xp_stop(&x);
+    }
+
+    /* 4. Safety net: a genuine row inside [start, end) appearing between `before` and `now` (both inside a
+     *    straddling granule {10s, 20s, 30s} and in a non-straddling granule {20s}) MUST still fail-stop. */
+    for (int mode = 0; mode < 2; mode++) {
+        xport x;
+        xp_start(&x, mode == 0 ? "del_reopen_neg_straddle" : "del_reopen_neg_plain");
+        int64_t d1 = T0 + DAY_MS;
+        int64_t pkey = partition_of(x.ld, 0, d1 + 20000);
+        struct del_race_ctx rc1 = {.kind = 2, .series = 0, .pkey = pkey};
+        if (mode == 0) {
+            rc1.ts[0] = d1 + 10000;
+            rc1.ts[1] = d1 + 20000; /* real row inside [d1+15s, d1+25s) within straddling granule */
+            rc1.ts[2] = d1 + 30000;
+            rc1.v[0] = 1.0f;
+            rc1.v[1] = 2.0f;
+            rc1.v[2] = 3.0f;
+            rc1.n = 3;
+        } else {
+            rc1.ts[0] = d1 + 20000; /* non-straddling granule inside [d1+15s, d1+25s) */
+            rc1.v[0] = 2.0f;
+            rc1.n = 1;
+        }
+        struct del_op_arg op1 = {.s = 0, .a = d1 + 15000, .b = d1 + 25000, .n = 0};
+        del_race_run_hook(x.ld, &rc1, run_del_op, &op1, TSDB_ERR_IO);
+        CHECK(eng_check(x.ld) != 0);
+        xp_stop(&x);
+    }
+    printf("  delete_reopen_race: promoted merge, concurrent flush, TTL rewrite & negative fail-stop ok\n");
+}
+
 int main(int argc, char **argv)
 {
     int a = 1;
@@ -9118,6 +9470,12 @@ int main(int argc, char **argv)
         printf("test_replica: %s\n", failures ? "FAILED" : "ok");
         return failures != 0;
     }
+    if (getenv("TEST_REPLICA_DELETE_RACE_ONLY")) {
+        case_delete_reopen_race();
+        sh("rm -rf '%s'", S);
+        printf("test_replica: %s\n", failures ? "FAILED" : "ok");
+        return failures != 0;
+    }
     if (getenv("TEST_REPLICA_LEADER_ONLY")) { /* the quick run of the leader's cases (L1-L9, the power loss last) */
         case_leader_gate();
         case_class_order();
@@ -9141,6 +9499,7 @@ int main(int argc, char **argv)
         case_leader_flusher_deposed();
         case_leader_guards();
         case_leader_abandon();
+        case_delete_reopen_race();
         if (strcmp(getenv("TEST_REPLICA_LEADER_ONLY"), "power") == 0)
             case_leader_power();
         printf("test_replica: %s\n", failures ? "FAILED" : "ok");
@@ -9220,6 +9579,7 @@ int main(int argc, char **argv)
     case_leader_flusher_deposed();
     case_leader_guards();
     case_leader_abandon();
+    case_delete_reopen_race();
     case_close_bound();
     case_depose();
     case_depose_rejoin();
