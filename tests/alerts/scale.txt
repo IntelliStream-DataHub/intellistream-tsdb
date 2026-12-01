@@ -29,3 +29,5 @@ TsdbVolumeYoungMarginDegraded     4s
 TsdbVolumeSettledMarginDegraded   4s
 TsdbClockOffset                   4s
 TsdbClockUnsynchronized           5s
+TsdbVersionsMixed                 5s
+TsdbBackupOverdue                 5s

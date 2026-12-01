@@ -11,11 +11,11 @@ This guide is for operators who install, size, run, upgrade, back up, and repair
 - [Dead disk](#dead-disk)
 - [Dead node](#dead-node)
 - [Two or more down](#two-or-more-down)
+- [Salvage](#salvage)
 - [Rolling upgrades](#rolling-upgrades)
 - [Format change](#format-change)
 - [Backup and restore](#backup-and-restore)
 - [Alerts](#alerts)
-- [Salvage](#salvage)
 
 ## Install
 
@@ -80,10 +80,12 @@ wait_for() {
 for n in 1 2 3; do
     mkdir -p "$D/n$n/nvme" "$D/n$n/state"
     build/tsdb disk init "$D/n$n/nvme:nvme"
+    io_flag=""
+    [ "$n" -ge 3 ] && io_flag="--io epoll"
     build/tsdbd --cluster --no-auth --state-dir "$D/n$n/state" \
         --disk "$D/n$n/nvme:nvme" --allow-shared-device \
         --rack "rack$n" --cluster-secret-file "$D/secret" \
-        --port 0 --peer-port 0 --port-file "$D/n$n/port" \
+        --port 0 --peer-port 0 --port-file "$D/n$n/port" $io_flag \
         >>"$D/n$n/log" 2>&1 &
     echo $! > "$D/n$n/pid"
     wait_port "$n"
@@ -109,11 +111,45 @@ When you run this by hand, stop the three servers by their saved PIDs (`kill $(c
 
 ## Sizing
 
-For full tables, formulas, and hardware worked examples, see [sizing.md](sizing.md) and the measured cluster baselines in [benchmarks-cluster.md](benchmarks-cluster.md). In summary:
+For full tables, formulas, and hardware worked examples, see [sizing.md](sizing.md) and the measured cluster baselines in [benchmarks-cluster.md](benchmarks-cluster.md). All measured throughput and latency numbers below come from the 2026-11-29 one-machine multi-process baselines (`5` to `21` `tsdbd` processes on one host, `100` series × `1,000,000` points = `100M` rows of `12 B/row` raw sensor data) across four x86-64 CPU classes:
 
-- **Settled storage per row**: raw `(timestamp, float32)` sensor data is 12 bytes/row. On the 100-million-row mixed 7-sensor cluster benchmark (one compressed `.part` copy `B = 1.407 bytes/row`), steady-state storage across all nodes combined is **4.22 B/row** for `replicas=3`, **2.14 B/row** for `ec=4+2`, **1.79 B/row** for `ec=8+2`, **2.16 B/row** for `ec=8+4`, and **1.81 B/row** for `ec=16+4`. Chunk stores stop accepting new settles at the cluster fill mark `95% × (1 - largest_domain_share)` (around `81–90%` on equal nodes) so room remains to rebuild one lost server without waiting for replacement hardware.
-- **Fast-disk (NVMe) working set**: on mixed NVMe + HDD nodes, fast disks hold `.ec` indexes (`0.75% × (m + 1)` of settled bytes: `22.5 GB` per TB settled for `m = 2`, `37.5 GB` per TB for `m = 4`), young `.part` files (`1.125 days` of ingest), retired `settled_*` verification parts (`1.0 day` by default via `settle_keep_s=86400`, freed early at `90%`), and WAL/replication segments (`30 min` plus `repl_retain_down_gb = 64 GB` per node during outages). Target `< 75%` NVMe fill (`TsdbFastDiskFilling` fires at `75%`, `young_move_pct` triggers at `80%`, and `FULL` backpressure refuses writes at `90%`): budget roughly **8.62 TB** of raw NVMe **cluster-wide** per `1 TB/day` of compressed ingest for `m = 2` (**14.36 TB** cluster-wide for `m = 4`), plus `.ec` index space scaled by the same `75%` target (i.e. `(index_bytes + daily_working_set) / 0.75`).
-- **Step up to `m = 4` above 20–30 TB per node**: at default `rebuild_mb_s = 200 MB/s`, rebuilding one lost `20–30 TB` node takes `18.5–33.3 hours` in `4+2` or `8+2` (even with margin-1 `4×` boost to `800 MB/s`, `100 TB/node` takes `23.6–28.3 hours`, or `15–22 hours` on 12 HDDs at full `1.0–1.5 GB/s` array speed). Above **20–30 TB per node**, use `m = 4` (`ec=8+4` on 13+ nodes, or `ec=16+4` on 21+ nodes). `ec=16+4` keeps the same `1.25×` chunk overhead (`1.81 B/row`) while raising simulated mean time to data loss by roughly three orders of magnitude (`~7.10e+05 yr` for `8+2` vs `~9.71e+08 yr` for `16+4` at `100 TB/node`) and letting the cluster survive a second failure while rebuilding.
+- **Zen 4**: AMD Ryzen 9 7950X (16c/32t, 61 GB RAM, NVMe ext4, Ubuntu 26.04.1 LTS / Linux 7.0.0)
+- **Raptor Lake**: Intel Core i5-13400 (10c/16t, 31 GB RAM, NVMe ext4, Ubuntu 26.04.1 LTS / Linux 7.0.0)
+- **Skylake-SP**: Intel Xeon Gold 6148 (2×20c/80t, 376 GB RAM, non-rotating SSD XFS, AlmaLinux 10.3 / Linux 6.12.0)
+- **Broadwell**: Intel Xeon E5-2697 v4 (2×18c/72t, 503 GB RAM, non-rotating SSD XFS, AlmaLinux 10.3 / Linux 6.12.0)
+
+### Capacity and fast-disk budgets
+
+- **Settled storage per row**: raw `(timestamp, float32)` data is `12 B/row`. Across all four CPU classes, one compressed `.part` copy on the `100M`-row dataset is **`134.16–134.47 MiB` = `1.407 B/row`** (`8.53x` compression). Steady-state settled storage across all nodes combined is:
+  - `replicas=3`: **4.22 B/row** (`3.00 × B`, `2.84x` vs raw)
+  - `ec=4+2`: **2.14 B/row** (`1.50 × B` chunks + `3 × 0.75%` `.ec` index, `5.60x` vs raw)
+  - `ec=8+2`: **1.79 B/row** (`1.25 × B` chunks + `3 × 0.75%` `.ec` index, `6.70x` vs raw)
+  - `ec=8+4`: **2.16 B/row** (`1.50 × B` chunks + `5 × 0.75%` `.ec` index, `5.55x` vs raw)
+  - `ec=16+4`: **1.81 B/row** (`1.25 × B` chunks + `5 × 0.75%` `.ec` index, `6.62x` vs raw)
+- **Capacity-disk fill mark**: chunk stores stop taking new settles at `95% × (1 - largest_domain_share)` (without `--rack`: `~81%` on 7 nodes, `~86%` on 11 nodes, `~90%` on 21 nodes), leaving room to rebuild one lost server without waiting for new disks.
+- **Fast-disk (NVMe) working set**: on mixed NVMe + HDD nodes, fast disks hold `.ec` indexes (`22.5 GB` cluster-wide per TB settled for `m = 2`, `37.5 GB` for `m = 4`), young `.part` files (`1.125 days` of ingest), retired `settled_*` verification parts (`1.0 day` via `settle_keep_s=86400`, freed early at `90%`), and WAL/replication segments (`30 min` plus `repl_retain_down_gb = 64 GB` per node during outages). To stay under the `75%` warning mark (`TsdbFastDiskFilling`; `young_move_pct = 80%`, `FULL` at `90%`), budget **8.62 TB** of raw NVMe **cluster-wide** per `1 TB/day` of compressed ingest for `m = 2` (**14.36 TB** cluster-wide for `m = 4`), plus `(index_bytes / 0.75)`.
+
+### Measured CPU, settle, and ingest baselines
+
+- **Durable synchronous cluster inserts** (`tsdbc-bench insert`, `1,000 rows/call`, `4 conns`, single-machine):
+  - **Zen 4** (NVMe): `1.20–1.31 M rows/s` (`p50 2.69–2.79 ms`); at `10,000 rows/call`: `6.84–7.01 M rows/s` (`m=2`), `6.14–6.34 M rows/s` (`m=4`).
+  - **Raptor Lake** (NVMe): `1.25–1.36 M rows/s` (`p50 2.62–2.68 ms`); at `10,000 rows/call`: `6.88–6.95 M rows/s` (`m=2`), `6.05–6.10 M rows/s` (`m=4`).
+  - **Skylake-SP** (XFS SSD): `360–488 K rows/s` (`p50 6.72–10.37 ms`); at `10,000 rows/call`: `2.46–2.86 M rows/s` (`m=2`), `1.81–1.95 M rows/s` (`m=4`).
+  - **Broadwell** (XFS SSD): `922 K–1.29 M rows/s` (`p50 2.47–3.62 ms`); at `10,000 rows/call`: `2.24–2.31 M rows/s` (`m=2`), `1.54 M rows/s` (`m=4`).
+  - `m = 4` (`5` log replicas) writes ~`5/3` as much cluster-wide WAL and NVMe bandwidth as `m = 2` (`3` log replicas) and adds `0.1–0.4 ms` `p50` latency at `1 row/call` on Raptor Lake, Skylake-SP, and Broadwell.
+- **Settle and digest throughput** (`134.2 MiB` across `26.4` partitions, single-machine):
+  - **Zen 4** (NVMe): cluster settle `79.3–106.4 MiB/s` (fence `p99 24.3–40.3 ms`); logical digest `198–203 MiB/s`.
+  - **Raptor Lake** (NVMe): cluster settle `93.4–151.0 MiB/s` (fence `p99 23.3–30.6 ms`); logical digest `156–158 MiB/s`.
+  - **Skylake-SP** (XFS SSD): cluster settle `14.6–38.1 MiB/s` (fence `p99 64.4–119.3 ms`); logical digest `107–119 MiB/s`.
+  - **Broadwell** (XFS SSD): cluster settle `7.75–12.5 MiB/s` (fence `p99 54.7–379.1 ms`); logical digest `86–97 MiB/s`.
+- **Single-core Reed-Solomon codec** (`ec-bench`, `4 MiB` memory-bound `16+4`): `18.6 GB/s` on **Zen 4** (`v4 gfni512`), `28.4 GB/s` on **Raptor Lake** (`v3 gfni256`), `9.46 GB/s` on **Skylake-SP** (`v4 avx512`), and `7.11 GB/s` on **Broadwell** (`v3 avx2`). Settle speed is gated by sync latency and chunk I/O, not EC math.
+- **1-node rebuild during foreground queries** (`134.2 MiB` settled data, single-machine): EC rebuild took `1.54–2.16 s` (**Zen 4**), `1.94–2.24 s` (**Raptor Lake**), `1.68–2.01 s` (**Skylake-SP**), and `2.00–2.71 s` (**Broadwell**), with `0` errors and flat foreground `p99` (`57–63 us` Zen 4, `93–95 us` Raptor Lake, `220–244 us` Skylake-SP, `302–321 us` Broadwell).
+
+### Rebuild time and when to step up to `m = 4`
+
+- At default `rebuild_mb_s = 200 MB/s`, rebuilding `D` TB from one lost node takes `T_transfer(D) = k × D / ((N - 1) × r)` plus `0.5 h` (`rebuild_after_s = 1800 s`). At `20–30 TB` per node, base-rate rebuilds take `18.5–27.8 h` in `ec=4+2` (`N=7`) and `22.2–33.3 h` in `ec=8+2` (`N=11`).
+- Margin-1 `4×` boosting (`800 MB/s`) cuts `100 TB/node` in `8+2` to `28.3 h` (or `15–22 h` on 12 HDDs capped at `1.0–1.5 GB/s`), and `sim_place.c` Monte Carlo MTTDL for `8+2` drops to `7.10e+05 yr` at `100 TB/node`.
+- **Rule of thumb**: step up to **`m = 4`** (`ec=8+4` on `13+` nodes, or `ec=16+4` on `21+` nodes) above **20–30 TB per node**. `ec=16+4` keeps the same `1.25×` chunk overhead (`1.81 B/row` vs `1.79 B/row` for `8+2`), raises simulated MTTDL at `100 TB/node` to `9.71e+08 yr`, and lets the cluster survive a second failure while rebuilding.
 
 ## Volumes
 
@@ -122,7 +158,7 @@ In a cluster, all client series live inside named **volumes** rather than a serv
 ### Choosing redundancy (`replicas=3` vs `ec=K+M`)
 
 - **`replicas=3`**: keeps three full copies of young and settled `.part` files (`min_isr` defaults to `1`). Best for 3–5 node clusters, all-NVMe deployments, and workloads prioritizing minimal write/settle latency.
-- **`ec=K+M`** (`K` 1..16, `M` 1..4): keeps `M + 1` log replicas on fast disks (`min_isr` defaults to `M`) and erasure-codes settled partitions across `K + M` chunk stores (`ec=4+2` needs 6+ storage nodes, `ec=8+2` needs 10+, `ec=8+4` needs 12+, `ec=16+4` needs 20+). Add one spare server above `K + M` so the cluster can rebuild automatically when a node fails.
+- **`ec=K+M`** (`K` 1..16, `M` 1..4): keeps `M + 1` log replicas on fast disks (`min_isr` defaults to `M`) and erasure-codes settled partitions across `K + M` chunk stores (`ec=4+2` needs 6+ storage nodes, `ec=8+2` needs 10+, `ec=8+4` needs 12+, `ec=16+4` needs 20+). Add at least one spare server above `K + M` so the cluster can rebuild automatically when a node fails.
 
 Create a volume from any cluster member (the command forwards to the Raft leader):
 
@@ -137,7 +173,7 @@ All four `tsdb cluster status` views accept `--json` for automation (`tsdb clust
 
 - **`tsdb cluster status PEER --secret-file F`**: summary of Raft quorum, cluster settings, each `member` (`up`/`down`/`draining`/`out`/`destroyed`, `incarnation`, `heard`, `volumes_ok`), per-node `disk` and `volume-report` lines, overall `health summary`, transfer/move counters, and active peer links.
 - **`tsdb cluster status volumes PEER --secret-file F`**: one-row table per volume showing `red`, `leader`, `epoch`, `isr`, `margins` (`young/settled`), `health`, active `rebuild`, and `settle` backlog.
-- **`tsdb cluster status volume V PEER --secret-file F`**: full detail for one volume (`V` by name or numeric ID), including `preferred` leader, `min_isr`, `isr_version`, `set_version`, `margins young Y settled S settled_state ... rack_survivable`, `stripe` positions (for EC), `gc_suspended`, each `replica` line (`rid`, `open_gen`, `role`, `report_health`), active `rebuild`/`fill` progress, and `settle` wait age.
+- **`tsdb cluster status volume V PEER --secret-file F`**: full detail for one volume (`V` by name or numeric ID), including `preferred` leader, `min_isr`, `isr_version`, `set_version`, `margins young Y settled S settled_state ... rack_survivable`, `stripe` positions (for EC), `gc_suspended`, active `conversion` phase, each `replica` line (`rid`, `open_gen`, `role`, `report_health`), active `rebuild`/`fill` progress, and `settle` wait age.
 - **`tsdb cluster status disks PEER --secret-file F`**: per-class capacity (`nvme`, `ssd`, `hdd`), tier byte counts, fill marks (`75/80/90%` for fast disks, cluster fill mark for chunk stores), and active disk warnings.
 
 Key volume health fields:
@@ -146,61 +182,9 @@ Key volume health fields:
 - **Settled margin (`settled_margin`, EC only)**: `whole_live_stripe_positions - K` (excluding `filling` positions). `0` means losing one more stripe holder makes settled partitions unreadable; `< 0` means settled partitions are `unavailable` or `lost`.
 - **Health (`health`)**: `ok` (all replicas and stripe positions healthy at target redundancy), `degraded` (below target ISR or stripe margin, a replica `local-fault`, `gc_suspended 1`, or `mixed_stripe_class`), `damaged` (scrub detected young-part or `.ec` index corruption; automatic healing runs), `unavailable` (no live leader, `isr < min_isr`, or `settled_margin < 0`), or `lost` (more than `M` EC stripe holders declared `destroyed`). (A fast disk hitting `young_high_pct` refuses client writes with `UNAVAILABLE (TSDB_WHY_FULL)` and triggers `tsdb_volume_full == 1`, tracked by `TsdbInsertsRefusedFull` rather than `status volume` `unavailable`.)
 
-## Nodes
+### Moving a log replica or stripe position
 
-### Adding a node
-
-Prepare and initialize the new server's disks with `tsdb disk init`, start `tsdbd --cluster` (with its `--state-dir` empty), and register it through any existing member with `tsdb cluster node add`. The Raft group keeps an odd number of voters up to `--voters` (`5` by default); additional nodes watch and automatically take a voter's place if a voter is lost. When `balance=on` (the default), the automatic balancer gradually spreads replicas and stripe positions onto the new node (`tsdb cluster balance PEER [--apply] --secret-file F` inspects or runs the plan manually).
-
-<!-- runbook add-node -->
-```sh
-D=/tmp/tsdb-install
-pport() { cut -d' ' -f4 "$D/n$1/port"; }
-peer()  { echo "127.0.0.1:$(pport "$1")"; }
-status() { build/tsdb cluster status "$(peer "$1")" --secret-file "$D/secret"; }
-
-wait_port() {
-    pid=$(cat "$D/n$1/pid")
-    for _ in $(seq 150); do
-        if [ -s "$D/n$1/port" ] && [ -n "$(pport "$1" 2>/dev/null)" ]; then
-            return 0
-        fi
-        kill -0 "$pid" 2>/dev/null || { echo "node $1 exited early" >&2; return 1; }
-        sleep 0.1
-    done
-    echo "timed out waiting for node $1 port file" >&2
-    return 1
-}
-
-wait_for() {
-    for _ in $(seq 150); do
-        st=$(status "$1" 2>/dev/null || true)
-        printf '%s\n' "$st" | grep -qE "$2" && return 0
-        sleep 0.2
-    done
-    echo "timed out waiting for: $2" >&2
-    return 1
-}
-
-mkdir -p "$D/n4/nvme" "$D/n4/state"
-build/tsdb disk init "$D/n4/nvme:nvme"
-build/tsdbd --cluster --no-auth --state-dir "$D/n4/state" \
-    --disk "$D/n4/nvme:nvme" --allow-shared-device \
-    --rack "rack4" --cluster-secret-file "$D/secret" \
-    --port 0 --peer-port 0 --port-file "$D/n4/port" \
-    >>"$D/n4/log" 2>&1 &
-echo $! > "$D/n4/pid"
-wait_port 4
-
-build/tsdb cluster node add "$(peer 1)" "$(peer 4)" --secret-file "$D/secret"
-wait_for 1 '^member 4 up .* volumes_ok 1 '
-wait_for 4 '^member 4 up .* volumes_ok 1 '
-status 1
-```
-
-### Moving a log replica
-
-Use `tsdb cluster volume move PEER VOLUME_NUM --log --from A --to B --secret-file F` (where `VOLUME_NUM` is the numeric volume number shown by `status volumes`, such as `1` for `plant`) to relocate one log replica from node `A` to node `B` while the volume stays online. The command returns immediately and runs in four steps: `B` opens a learner copy and catches up from a snapshot and WAL, joins the ISR, takes over leadership first if `A` was the leader, and then `A`'s copy is removed (`B` takes `A`'s slot in `replicas`). Pass `--log --from A --to B --cancel` to abort before `A` is removed. For EC volumes, use `--pos P --to B` to move stripe position `P` onto storage node `B`.
+Use `tsdb cluster volume move PEER VOLUME --log --from A --to B --secret-file F` (where `VOLUME` is the volume name or numeric ID, such as `1` for `plant`) to relocate one log replica from node `A` to node `B` while the volume stays online. The command returns immediately and runs in four steps: `B` opens a learner copy and catches up from a snapshot and WAL, joins the ISR, takes over leadership first if `A` was the leader, and then `A`'s copy is removed (`B` takes `A`'s slot in `replicas`). Pass `--log --from A --to B --cancel` to abort before `A` is removed. For EC volumes, use `--pos P --to B` to move stripe position `P` onto storage node `B` while keeping the previous holder until the new position is `WHOLE`.
 
 <!-- runbook move-replica -->
 ```sh
@@ -248,7 +232,7 @@ vol_status 1
 
 ### Transferring volume leadership
 
-Use `tsdb cluster volume transfer PEER VOLUME_NUM NODE --secret-file F` to hand a volume's leadership to another in-sync `up` replica before maintenance or to balance write load. The current leader briefly pauses writes (clients receive `UNAVAILABLE` and retry), drains pending records to `NODE` (up to `transfer_wait_ms`, default `2000 ms`), and promotes `NODE` under a higher epoch.
+Use `tsdb cluster volume transfer PEER VOLUME NODE --secret-file F` to hand a volume's leadership to another in-sync `up` replica before maintenance or to balance write load. The current leader briefly pauses writes (clients receive `UNAVAILABLE` and retry), drains pending records to `NODE` (up to `transfer_wait_ms`, default `2000 ms`), and promotes `NODE` under a higher epoch.
 
 <!-- runbook transfer-leader -->
 ```sh
@@ -269,9 +253,40 @@ build/tsdb cluster volume transfer "$(peer 1)" 1 "$to" --secret-file "$D/secret"
 vol_status 1
 ```
 
+### Changing volume redundancy
+
+Use `tsdb cluster volume redundancy PEER VOLUME (ec=K+M | replicas=N) --secret-file F` to convert a live volume between replicated (`replicas=N`) and erasure-coded (`ec=K+M`) geometries without downtime:
+
+- **What tsdb does**: the Raft leader commits the conversion plan and walks the volume through five phases (`grow` -> `record` -> `reencode` or `unsettle` -> `drop` -> `shrink`), keeping reads and writes online throughout. While members are running mixed build versions during a rolling upgrade, `volume redundancy` is refused.
+- **Cancelling**: pass `--cancel` before the `drop` phase begins to revert cleanly back to the original geometry (`--cancel` is refused once old positions start dropping).
+
+<!-- runbook redundancy-change -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+vol_status() { build/tsdb cluster status volume plant "$(peer "$1")" --secret-file "$D/secret"; }
+
+wait_vol() {
+    for _ in $(seq 200); do
+        st=$(vol_status "$1" 2>/dev/null || true)
+        if printf '%s\n' "$st" | grep -qE "$2" && ! printf '%s\n' "$st" | grep -q '^conversion '; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    echo "timed out waiting for: $2" >&2
+    return 1
+}
+
+build/tsdb cluster volume redundancy "$(peer 1)" plant ec=2+1 --secret-file "$D/secret"
+wait_vol 1 '^volume 1 name plant .* health ok redundancy ec=2\+1$'
+vol_status 1
+```
+
 ### Resetting a lost or broken replica
 
-If a replica's `v<N>` directory is missing or damaged on disk, `tsdbd` refuses to recreate an empty directory by itself (because an unmounted disk looks identical) and reports `local-fault` in `status volume V`, logging the exact `tsdb cluster replica reset` command. Once you have confirmed the disk is mounted and healthy, run `tsdb cluster replica reset PEER VOLUME_NUM NODE --secret-file F` (allowed only for a replica that is neither the leader nor in the ISR). `tsdb` assigns a fresh `rid`, sets aside any existing directory as `v<N>.lost-<old_rid>` (or `v<N>.stale-<old_rid>` if the node was down), and rebuilds the replica from a leader snapshot.
+If a replica's `v<N>` directory is missing or damaged on disk, `tsdbd` refuses to recreate an empty directory by itself (because an unmounted disk looks identical) and reports `local-fault` in `status volume V`, logging the exact `tsdb cluster replica reset` command. Once you have confirmed the disk is mounted and healthy, run `tsdb cluster replica reset PEER VOLUME NODE --secret-file F` (allowed only for a replica that is neither the leader nor in the ISR). `tsdb` assigns a fresh `rid`, sets aside any existing directory as `v<N>.lost-<old_rid>` (or `v<N>.stale-<old_rid>` if the node was down), and rebuilds the replica from a leader snapshot.
 
 <!-- runbook reset-replica -->
 ```sh
@@ -298,9 +313,165 @@ wait_vol 1 '^margins young 2 '
 vol_status 1
 ```
 
+## Nodes
+
+### Adding a node
+
+Prepare and initialize the new server's disks with `tsdb disk init`, start `tsdbd --cluster` (with its `--state-dir` empty), and register it through any existing member with `tsdb cluster node add`. The Raft group keeps an odd number of voters up to `--voters` (`5` by default); additional nodes watch and automatically take a voter's place if a voter is lost. When `balance=on` (the default), the automatic balancer gradually spreads replicas and stripe positions onto the new node at `balance_mb_s` (`tsdb cluster balance PEER [--apply] --secret-file F` inspects or runs the plan manually).
+
+<!-- runbook add-node -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+status() { build/tsdb cluster status "$(peer "$1")" --secret-file "$D/secret"; }
+
+wait_port() {
+    pid=$(cat "$D/n$1/pid")
+    for _ in $(seq 150); do
+        if [ -s "$D/n$1/port" ] && [ -n "$(pport "$1" 2>/dev/null)" ]; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || { echo "node $1 exited early" >&2; return 1; }
+        sleep 0.1
+    done
+    echo "timed out waiting for node $1 port file" >&2
+    return 1
+}
+
+wait_for() {
+    for _ in $(seq 150); do
+        st=$(status "$1" 2>/dev/null || true)
+        printf '%s\n' "$st" | grep -qE "$2" && return 0
+        sleep 0.2
+    done
+    echo "timed out waiting for: $2" >&2
+    return 1
+}
+
+mkdir -p "$D/n4/nvme" "$D/n4/state"
+build/tsdb disk init "$D/n4/nvme:nvme"
+build/tsdbd --cluster --no-auth --state-dir "$D/n4/state" \
+    --disk "$D/n4/nvme:nvme" --allow-shared-device \
+    --rack "rack4" --cluster-secret-file "$D/secret" \
+    --port 0 --peer-port 0 --port-file "$D/n4/port" \
+    >>"$D/n4/log" 2>&1 &
+echo $! > "$D/n4/pid"
+wait_port 4
+
+build/tsdb cluster node add "$(peer 1)" "$(peer 4)" --secret-file "$D/secret"
+wait_for 1 '^member 4 up .* volumes_ok 1 '
+wait_for 4 '^member 4 up .* volumes_ok 1 '
+status 1
+```
+
+### Draining and retiring a node
+
+To decommission a healthy server permanently:
+
+1. **Drain all data off the node**: run `tsdb cluster node drain PEER NODE --secret-file F`. `tsdbd` transfers any leaderships held by `NODE`, moves every log replica and EC stripe position onto healthy members, and marks `NODE` `out` automatically once empty (`--cancel` returns a still-draining live node to `up`).
+2. **Stop the server**: stop `tsdbd-cluster@NODE` on the drained host (`systemctl stop tsdbd-cluster@NODE`).
+3. **Retire the member identity**: run `tsdb cluster node destroyed PEER NODE --secret-file F` from a surviving member to permanently remove `NODE` and free its peer address and member slot.
+
 ## Dead disk
 
-(to be filled by P5)
+Every `--disk` is its own fault domain. A failed data disk stops only what lives on that disk — the `tsdbd` process keeps serving its other disks and volumes. Only a failure of `--state-dir` (or process-wide files) exits `tsdbd`.
+
+- **Capacity disk (`hdd`)**: an I/O error, `ENOSPC`, or an `O_DIRECT` probe stalled past `disk_stall_s` (`10 s` default) marks only that store `down`. Puts go to the server's other healthy HDDs, reads decode missing shards from surviving stripe positions, and the server continues leading volumes. After `failstop_out_s` (`60 s`) or `tsdb cluster disk out`, its chunks rebuild locally onto sibling HDDs below their fill mark (never onto NVMe), or its stripe positions move elsewhere if sibling HDDs are full.
+  - When a store is still readable (for example, preemptive replacement on SMART errors), `tsdb cluster disk out PEER NODE STORE --secret-file F` drains its chunks locally onto sibling HDDs (`0` peer decode bytes).
+  - Run `tsdb cluster disk replace PEER NODE STORE --secret-file F` to mark the old `out`/`down` store `destroyed`, swap in the replacement drive, format and run `tsdb disk init PATH:hdd` as the `tsdb` user, and restart `tsdbd` (or let `tsdbd` adopt the new disk automatically if already running at the same path).
+- **Fast disk (`nvme`, `ssd`)**: an error fail-stops only the log replicas on that disk (or resigns after `disk_stall_s` on a hang). Leaders fail over immediately, followers leave their ISRs, and **the server's HDD chunk stores keep serving** reads, puts, scrubs, and rebuild sources. After `rebuild_after_s` (or `tsdb cluster disk out`), the lost log replicas rebuild as learners onto another fast disk of the same server (if room below `young_move_pct` = `80%`) or another compute-capable server. If it was the server's last fast disk, the server becomes storage-only until you run `disk replace` and initialize a new fast disk.
+- **Adding hard drives to all-flash servers**: initialize the new drives with `tsdb disk init /hddN/tsdb:hdd`, add them to `storage.disks` (and `ReadWritePaths=`), and restart `tsdbd` one server at a time. Existing chunks on NVMe drain locally onto the new hard drives (paced by `balance_mb_s`). Volumes show `mixed_stripe_class` until all servers in the stripe finish draining.
+- **Changing a disk's recorded class**: use `tsdb cluster disk class PEER NODE STORE (nvme|ssd|hdd) --secret-file F` to update a store's class in metadata and drain/move any data that no longer belongs on that class.
+- **Lost state directory (`--state-dir` adoption)**: if the OS disk holding `--state-dir` fails while the data disks survive:
+  1. Hold the old member immediately so it does not go `out`: `tsdb cluster node hold PEER OLD --for 1d --secret-file F`.
+  2. Prepare a fresh `--state-dir` on the replacement OS disk and start `tsdbd` with `OLD`'s data disks and `--adopt OLD` (`cluster.adopt = OLD`). `tsdbd` accepts `OLD`'s disks as pending adoption (serving nothing yet) and joins as a new member `NEW`.
+  3. Run `tsdb cluster node replace PEER OLD NEW --secret-file F`. `NEW` rewrites each adopted disk's `DISK` metadata to its own identity, reconciles chunk stores via two-way `CHUNK_LIST` without copying intact chunks, and rebuilds log replicas (`v<N>.stale-<rid>` is set aside).
+  4. Once `NEW` is healthy and `OLD` is `out`, declare `OLD` `destroyed` (`tsdb cluster node destroyed PEER OLD --secret-file F`) and remove `--adopt` (`cluster.adopt`) from `NEW`'s configuration before the next restart.
+
+The runnable block below marks a healthy chunk-holding HDD `out` (draining its chunks locally to a sibling HDD), retires it with `disk replace`, wipes and re-initializes the disk with `tsdb disk init`, and restarts `tsdbd` to adopt the replacement drive:
+
+<!-- runbook dead-disk -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+status() { build/tsdb cluster status "$(peer "$1")" --secret-file "$D/secret"; }
+
+wait_port() {
+    pid=$(cat "$D/n$1/pid")
+    for _ in $(seq 150); do
+        if [ -s "$D/n$1/port" ] && [ -n "$(pport "$1" 2>/dev/null)" ]; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || { echo "node $1 exited early" >&2; return 1; }
+        sleep 0.1
+    done
+    echo "timed out waiting for node $1 port file" >&2
+    return 1
+}
+
+wait_for() {
+    for _ in $(seq 150); do
+        st=$(status "$1" 2>/dev/null || true)
+        printf '%s\n' "$st" | grep -qE "$2" && return 0
+        sleep 0.2
+    done
+    echo "timed out waiting for: $2" >&2
+    return 1
+}
+
+build/tsdb cluster status disks "$(peer 1)" --secret-file "$D/secret"
+disk_dir=""
+store=""
+for cand in "$D/n1/hdd0" "$D/n1/hdd1"; do
+    if find "$cand/chunks" -type f 2>/dev/null | grep -q .; then
+        disk_dir="$cand"
+        store=$(build/tsdb disk show "$cand" | awk '$1 == "store_id:" { print $2 }')
+        break
+    fi
+done
+
+build/tsdb cluster disk out "$(peer 1)" 1 "$store" --secret-file "$D/secret"
+for _ in $(seq 150); do
+    if [ "$(find "$disk_dir/chunks" -type f 2>/dev/null | wc -l)" -eq 0 ]; then
+        break
+    fi
+    sleep 0.2
+done
+
+build/tsdb cluster disk replace "$(peer 2)" 1 "$store" --secret-file "$D/secret"
+wait_for 2 "disk node 1 store $store .* state destroyed"
+
+pid1=$(cat "$D/n1/pid")
+kill "$pid1"
+wait "$pid1" 2>/dev/null || true
+
+rm -rf "$disk_dir" && mkdir -p "$disk_dir"
+build/tsdb disk init "$disk_dir:hdd"
+rm -f "$D/n1/port"
+build/tsdbd --cluster --no-auth --state-dir "$D/n1/state" \
+    --disk "$D/n1/nvme0:nvme" --disk "$D/n1/hdd0:hdd" --disk "$D/n1/hdd1:hdd" \
+    --allow-shared-device --rack "rack1" --cluster-secret-file "$D/secret" \
+    --port 0 --peer-port 0 --port-file "$D/n1/port" \
+    --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200 \
+    >>"$D/n1/log" 2>&1 &
+echo $! > "$D/n1/pid"
+wait_port 1
+
+new_store=$(build/tsdb disk show "$disk_dir" | awk '$1 == "store_id:" { print $2 }')
+wait_for 2 "disk node 1 store $new_store .* state up"
+wait_for 2 "^replica volume 1 node 1 .* open_gen 2$"
+for _ in $(seq 150); do
+    vst=$(build/tsdb cluster status volume plant "$(peer 2)" --secret-file "$D/secret" 2>/dev/null || true)
+    if printf '%s\n' "$vst" | grep -q '^volume 1 name plant .* health ok ' && \
+       printf '%s\n' "$vst" | grep -q '^replica node 1 .* open_gen 2 .* role owner '; then
+        break
+    fi
+    sleep 0.2
+done
+build/tsdb cluster status disks "$(peer 2)" --secret-file "$D/secret"
+```
 
 ## Dead node
 
@@ -346,6 +517,41 @@ All `node` subcommands can be sent to any cluster member (`PEER`) and follow to 
 
 You can inspect or tune live timers (`rebuild_after_s`, `opening_hold_s`, `failstop_out_s`, `out_guard_hold_s`, `rebuild_mb_s`) without restarting using `tsdb cluster settings show` and `tsdb cluster settings set`.
 
+<!-- runbook dead-node -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+status() { build/tsdb cluster status "$(peer "$1")" --secret-file "$D/secret"; }
+
+wait_for() {
+    for _ in $(seq 150); do
+        st=$(status "$1" 2>/dev/null || true)
+        printf '%s\n' "$st" | grep -qE "$2" && return 0
+        sleep 0.2
+    done
+    echo "timed out waiting for: $2" >&2
+    return 1
+}
+
+surv=$(for n in 1 2 3 4; do [ -s "$D/n$n/port" ] && status "$n" >/dev/null 2>&1 && { echo "$n"; break; }; done)
+status "$surv"
+dead=$(status "$surv" | awk '$1 == "member" && $3 == "down" { print $2; exit }')
+
+build/tsdb cluster node hold "$(peer "$surv")" "$dead" --for 2h --secret-file "$D/secret"
+wait_for "$surv" "^member $dead down .* hold_left "
+build/tsdb cluster node hold "$(peer "$surv")" "$dead" --release --secret-file "$D/secret"
+
+build/tsdb cluster node out "$(peer "$surv")" "$dead" --secret-file "$D/secret"
+wait_for "$surv" "^member $dead out "
+wait_for "$surv" '^volume 1 name plant .* replicas [0-9]+,[0-9]+,[0-9]+ isr [0-9]+,[0-9]+,[0-9]+ '
+
+build/tsdb cluster node destroyed "$(peer "$surv")" "$dead" --secret-file "$D/secret"
+wait_for "$surv" "^member $dead destroyed "
+wait_for "$surv" '^health summary .* volumes_ok 1/1 degraded 0 '
+status "$surv"
+```
+
 ## Two or more down
 
 ### Metadata quorum lost
@@ -354,11 +560,76 @@ If a majority of Raft metadata voters are down at the same time (for example 2 o
 
 ### `UNAVAILABLE` vs `LOST` vs `DIVERGED`
 
-- **`UNAVAILABLE`** (temporary, data intact): a volume refuses client reads or writes because safety cannot be guaranteed right now — either no live leader is in the ISR (`isr < min_isr`, `NO_OWNER`), fewer than `K` EC stripe positions are reachable (`settled_margin < 0`), or a fast disk hit `young_high_pct` (`90%` default, refusing writes with `UNAVAILABLE` `TSDB_WHY_FULL`). Restore the unreachable nodes/disks (or free young-tier space) and the volume resumes automatically. Only if every ISR replica is permanently destroyed and you accept losing un-replicated tail writes should you promote a surviving out-of-ISR replica with `tsdb cluster volume force-leader PEER VOLUME_NUM NODE --secret-file F` (followed by `tsdb cluster volume gc resume PEER VOLUME --secret-file F` on EC volumes once checked).
-- **`LOST`** (permanent settled data loss): an EC volume has more than `M` stripe holders in a stripe group declared `destroyed`, leaving fewer than `K` positions to reconstruct affected settled `.ec` objects. Young parts and surviving settled objects remain readable. Restore missing objects from backup ([Backup and restore](#backup-and-restore)), or drop the unrecoverable `.ec` objects with `tsdb cluster volume salvage PEER VOLUME --secret-file F` ([Salvage](#salvage)) so writes and healthy reads can resume.
+- **`UNAVAILABLE`** (temporary, data intact): a volume refuses client reads or writes because safety cannot be guaranteed right now — either no live leader is in the ISR (`isr < min_isr`, `NO_OWNER`), fewer than `K` EC stripe positions are reachable (`settled_margin < 0`), or a fast disk hit `young_high_pct` (`90%` default, refusing writes with `UNAVAILABLE` `TSDB_WHY_FULL`). Restore the unreachable nodes/disks (or free young-tier space) and the volume resumes automatically. Only if every ISR replica is permanently destroyed and you accept losing un-replicated tail writes should you promote a surviving out-of-ISR replica with `tsdb cluster volume force-leader PEER VOLUME NODE --secret-file F` (followed by `tsdb cluster volume gc resume PEER VOLUME --secret-file F` on EC volumes once checked).
+
+<!-- runbook two-or-more-down -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+status() { build/tsdb cluster status "$(peer "$1")" --secret-file "$D/secret"; }
+
+wait_port() {
+    pid=$(cat "$D/n$1/pid")
+    for _ in $(seq 150); do
+        if [ -s "$D/n$1/port" ] && [ -n "$(pport "$1" 2>/dev/null)" ]; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || { echo "node $1 exited early" >&2; return 1; }
+        sleep 0.1
+    done
+    echo "timed out waiting for node $1 port file" >&2
+    return 1
+}
+
+wait_for() {
+    for _ in $(seq 150); do
+        st=$(status "$1" 2>/dev/null || true)
+        printf '%s\n' "$st" | grep -qE "$2" && return 0
+        sleep 0.2
+    done
+    echo "timed out waiting for: $2" >&2
+    return 1
+}
+
+surv=$(for n in 1 2 3 4 5; do [ -s "$D/n$n/port" ] && status "$n" >/dev/null 2>&1 && { echo "$n"; break; }; done)
+build/tsdb cluster status volumes "$(peer "$surv")" --secret-file "$D/secret"
+build/tsdb cluster status volume plant "$(peer "$surv")" --secret-file "$D/secret"
+
+down_nodes=$(status "$surv" | awk '$1 == "member" && $3 == "down" { print $2 }')
+for n in $down_nodes; do
+    io_flag=""
+    [ "$n" -ge 3 ] && io_flag="--io epoll"
+    rm -f "$D/n$n/port"
+    build/tsdbd --cluster --no-auth --state-dir "$D/n$n/state" \
+        --disk "$D/n$n/nvme0:nvme" --disk "$D/n$n/hdd0:hdd" \
+        --allow-shared-device --rack "rack$n" --cluster-secret-file "$D/secret" \
+        --port 0 --peer-port 0 --port-file "$D/n$n/port" $io_flag \
+        --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200 \
+        >>"$D/n$n/log" 2>&1 &
+    echo $! > "$D/n$n/pid"
+    wait_port "$n"
+done
+
+for n in $down_nodes; do
+    wait_for "$surv" "^member $n up "
+done
+
+for _ in $(seq 150); do
+    vst=$(build/tsdb cluster status volume plant "$(peer "$surv")" --secret-file "$D/secret" 2>/dev/null || true)
+    if printf '%s\n' "$vst" | grep -q '^volume 1 name plant .* health ok ' && \
+       printf '%s\n' "$vst" | grep -q '^margins young 1 settled 1 settled_state ok '; then
+        break
+    fi
+    sleep 0.2
+done
+build/tsdb cluster status volume plant "$(peer "$surv")" --secret-file "$D/secret"
+```
+
+- **`LOST`** (permanent settled data loss): an EC volume has more than `M` stripe holders in a stripe group declared `destroyed`, leaving fewer than `K` positions to reconstruct affected settled `.ec` objects. Young parts and surviving settled objects remain readable; writes refuse with `UNAVAILABLE (TSDB_WHY_LOST)`. See [Salvage](#salvage) and [Backup and restore](#backup-and-restore).
 - **`DIVERGED` and `LOCAL_FAULT`** (single-replica integrity fault): `LOCAL_FAULT` means one member's replica failed to open (`corrupt-open` / `refused`) or fail-stopped at runtime (`failstop`). `DIVERGED` is a specific `LOCAL_FAULT` persisted in `v<N>/DIVERGED` when a settled verification digest fails, a cold apply sees a part past the cold point `Z`, or an outage reopen finds previously acknowledged data missing. `tsdbd` stays running to serve other volumes, stops only the diverged volume (deposing leadership if it led), drops it from the ISR, and sets `tsdb_cluster_volume_diverged` to `1`.
 
-Inspect `v<N>/DIVERGED` with `tsdb PATH/v<N> volume diverged` (`--clear` is refused on cluster volumes because clearing a cluster replica is only safe by rebuilding from a healthy in-sync copy). Reset and rebuild the `local-fault` replica with `tsdb cluster replica reset PEER VOLUME_NUM NODE --secret-file F`:
+Inspect `v<N>/DIVERGED` with `tsdb PATH/v<N> volume diverged` (`--clear` is refused on cluster volumes because clearing a cluster replica is only safe by rebuilding from a healthy in-sync copy). Reset and rebuild the `local-fault` replica with `tsdb cluster replica reset PEER VOLUME NODE --secret-file F`:
 
 <!-- runbook diverged -->
 ```sh
@@ -386,28 +657,340 @@ wait_vol 1 '^margins young 2 '
 vol_status 1
 ```
 
+## Salvage
+
+When an erasure-coded volume loses more than `M` stripe holders permanently (`tsdb cluster node destroyed`), `status volume V` reports `health lost` and `settled_state lost`. Reads of affected settled partitions return `TSDB_ERR_IO` (while stats-only queries and young parts still answer), and new writes fail with `UNAVAILABLE (TSDB_WHY_LOST)` so an operator checks whether a backup exists before retiring the lost settled objects.
+
+- **If you have a physical cluster backup**: restore the cluster into a new cluster with `tsdb cluster restore-data` ([Backup and restore](#backup-and-restore)), or export the affected series from the backup (`tsdb cluster backup export DIR --volumes V -o FILE`) and import them into a healthy volume with `tsdb import --server`.
+- **If no backup covers the lost settled objects**: run `tsdb cluster volume salvage PEER VOLUME [--force] --secret-file F` to drop only the unrecoverable settled `.ec` objects (fewer than `K` non-`destroyed` positions). `volume salvage` refuses while an `out` stripe holder could still return unless you pass `--force`. Young parts, surviving settled objects, and healthy writes resume once `MK_DROP_OBJ` commits.
+
+<!-- runbook salvage -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+
+build/tsdb cluster status volume plant "$(peer 1)" --secret-file "$D/secret"
+build/tsdb cluster volume salvage "$(peer 1)" plant --secret-file "$D/secret"
+build/tsdb cluster status volume plant "$(peer 1)" --secret-file "$D/secret"
+```
+
 ## Rolling upgrades
 
-(to be filled by P1/P2/P5)
+Every `tsdbd` and `tsdb` binary prints a compatibility triple `(disk, meta, peer)` and a behaviour level (`tsdbd --compat`). Two releases with the **same compat triple** (every patch release, and minor releases that do not change on-disk formats, metadata snapshots, or peer wire protocol) can run together in one cluster and upgrade one server at a time.
+
+1. **Check compatibility**: run `tsdb cluster upgrade check PEER --to NEW_TSDBD --secret-file F`. Exit `0` means a rolling upgrade is safe; exit `3` means the compat triple changed and you must use a [Format change](#format-change) maintenance window instead.
+2. **Inspect cluster state**: run `tsdb cluster upgrade status PEER --secret-file F`. Confirm every member is `up`, no volume is below full margin, and no backup is running.
+3. **Upgrade one server at a time** (non-voters first, then voters, with the Raft leader **last**):
+   - Prepare the target node: `tsdb cluster node prepare PEER NODE --to NEW_TSDBD --for 30m --secret-file F`. `node prepare` checks `NEW_TSDBD --compat` before holding anything, prevents automatic `OUT`, and drains volume and Raft leadership off `NODE`.
+   - Wait for `tsdb cluster upgrade status` to show `READY` for `NODE`.
+   - Stop `tsdbd` on `NODE`, install the new binaries, and start `tsdbd` again.
+   - Wait until `NODE` is `up`, back in every ISR and stripe group, and `upgrade status` clears `prepared` (`-`).
+   - While builds remain mixed, `volume redundancy` conversions are refused; `TsdbVersionsMixed` fires after 24 hours. Before `upgrade finish`, rolling back is repeating step 3 with the previous build.
+4. **Commit the new behaviour level**: once all servers run the new build, run `tsdb cluster upgrade finish PEER [--without NODE]... --secret-file F` so cluster-wide features gated on the new level take effect.
+
+<!-- runbook rolling-upgrade -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+status() { build/tsdb cluster status "$(peer "$1")" --secret-file "$D/secret"; }
+
+wait_port() {
+    pid=$(cat "$D/n$1/pid")
+    for _ in $(seq 150); do
+        if [ -s "$D/n$1/port" ] && [ -n "$(pport "$1" 2>/dev/null)" ]; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || { echo "node $1 exited early" >&2; return 1; }
+        sleep 0.1
+    done
+    echo "timed out waiting for node $1 port file" >&2
+    return 1
+}
+
+build/tsdb cluster upgrade check "$(peer 1)" --to build/tsdbd --secret-file "$D/secret"
+build/tsdb cluster upgrade status "$(peer 1)" --secret-file "$D/secret"
+
+raft_lead=$(status 1 | awk '$1 == "quorum" { for (i = 1; i <= NF; i++) if ($i == "leader") { print $(i + 1); exit } }')
+order=""
+for n in 1 2 3; do
+    [ "$n" = "$raft_lead" ] || order="$order $n"
+done
+order="$order $raft_lead"
+
+for n in $order; do
+    ctl=$(for k in 1 2 3; do [ "$k" != "$n" ] && { echo "$k"; break; }; done)
+    build/tsdb cluster node prepare "$(peer "$ctl")" "$n" --to build/tsdbd --for 30m --secret-file "$D/secret"
+    for _ in $(seq 150); do
+        if build/tsdb cluster upgrade status "$(peer "$ctl")" --secret-file "$D/secret" | grep -q 'READY'; then
+            break
+        fi
+        sleep 0.2
+    done
+    build/tsdb cluster upgrade status "$(peer "$ctl")" --secret-file "$D/secret"
+
+    pid=$(cat "$D/n$n/pid")
+    kill "$pid"
+    wait "$pid" 2>/dev/null || true
+
+    rm -f "$D/n$n/port"
+    io_flag=""
+    [ "$n" -ge 3 ] && io_flag="--io epoll"
+    build/tsdbd --cluster --no-auth --state-dir "$D/n$n/state" \
+        --disk "$D/n$n/nvme:nvme" --allow-shared-device \
+        --rack "rack$n" --cluster-secret-file "$D/secret" \
+        --port 0 --peer-port 0 --port-file "$D/n$n/port" $io_flag \
+        >>"$D/n$n/log" 2>&1 &
+    echo $! > "$D/n$n/pid"
+    wait_port "$n"
+
+    for _ in $(seq 150); do
+        st=$(status "$ctl" 2>/dev/null || true)
+        ust=$(build/tsdb cluster upgrade status "$(peer "$ctl")" --secret-file "$D/secret" 2>/dev/null || true)
+        if printf '%s\n' "$st" | grep -qE "^member $n up " && \
+           printf '%s\n' "$st" | grep -q '^volume 1 name plant .* isr 1,2,3 ' && \
+           printf '%s\n' "$ust" | grep -q '^prepared:        -$'; then
+            break
+        fi
+        sleep 0.2
+    done
+done
+
+build/tsdb cluster upgrade finish "$(peer 1)" --secret-file "$D/secret"
+build/tsdb cluster upgrade status "$(peer 1)" --secret-file "$D/secret"
+```
 
 ## Format change
 
-(to be filled by P1/P2/P5)
+When `tsdb cluster upgrade check` (or `node prepare`) exits `3`, the new release changes the disk format, metadata snapshot version, or peer protocol version, so nodes running the old and new builds cannot mix. Use a maintenance window:
+
+1. **Take and verify a physical backup**: run `tsdb cluster backup PEER --to DIR --secret-file F` and `tsdb cluster backup verify DIR` so you can roll back to the previous release if needed.
+2. **Stop every `tsdbd`**: clients receive `UNAVAILABLE` and retry (or connectors such as Pulsar buffer) during the window.
+3. **Upgrade the binaries and carry the data forward**:
+   - If the release ships an in-place converter (`tsdb DIR upgrade` or metadata converter, or when only the peer protocol changed), install the new binaries, run the documented converter, start every `tsdbd`, and run `tsdb cluster upgrade finish`.
+   - Otherwise, export the verified backup into a portable `TSDBDUMP` stream (`tsdb cluster backup export DIR -o cluster.tsdbdump`) with the **old** release's `tsdb`, initialize a fresh cluster with the **new** release (`tsdb cluster init`, `node add`, `volume add`), and import the stream (`tsdb import --server HOST:PORT,...`). (Note: in v0.11.0, `tsdb import --server --volume` maps exported root/path volumes such as `=plant`; stage a named cluster volume through a local `tsdb DIR import --volume plant=` and `tsdb DIR export` first so `import --server --volume =plant` accepts it cleanly.)
+
+<!-- runbook format-change -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+new_cport() { cut -d' ' -f1 "$D/new/n$1/port"; }
+new_pport() { cut -d' ' -f4 "$D/new/n$1/port"; }
+new_peer()  { echo "127.0.0.1:$(new_pport "$1")"; }
+
+wait_new_port() {
+    pid=$(cat "$D/new/n$1/pid")
+    for _ in $(seq 150); do
+        if [ -s "$D/new/n$1/port" ] && [ -n "$(new_pport "$1" 2>/dev/null)" ]; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || { echo "new node $1 exited early" >&2; return 1; }
+        sleep 0.1
+    done
+    echo "timed out waiting for new node $1 port file" >&2
+    return 1
+}
+
+wait_new_for() {
+    for _ in $(seq 150); do
+        st=$(build/tsdb cluster status "$(new_peer "$1")" --secret-file "$D/new/secret" 2>/dev/null || true)
+        printf '%s\n' "$st" | grep -qE "$2" && return 0
+        sleep 0.2
+    done
+    echo "timed out waiting for: $2" >&2
+    return 1
+}
+
+build/tsdb cluster upgrade check "$(peer 1)" --to build/tsdbd --secret-file "$D/secret"
+build/tsdb cluster backup "$(peer 1)" --to "$D/backup" --secret-file "$D/secret"
+build/tsdb cluster backup verify "$D/backup"
+
+for n in 1 2 3; do
+    pid=$(cat "$D/n$n/pid")
+    kill "$pid"
+    wait "$pid" 2>/dev/null || true
+done
+
+build/tsdb cluster backup export "$D/backup" -o "$D/cluster.tsdbdump"
+build/tsdb "$D/stage" import "$D/cluster.tsdbdump" --volume plant=
+build/tsdb "$D/stage" export -o "$D/net.tsdbdump"
+
+mkdir -p "$D/new"
+build/tsdb cluster secret "$D/new/secret"
+for n in 1 2 3; do
+    mkdir -p "$D/new/n$n/nvme" "$D/new/n$n/state"
+    build/tsdb disk init "$D/new/n$n/nvme:nvme"
+    io_flag=""
+    [ "$n" -ge 3 ] && io_flag="--io epoll"
+    build/tsdbd --cluster --no-auth --state-dir "$D/new/n$n/state" \
+        --disk "$D/new/n$n/nvme:nvme" --allow-shared-device \
+        --rack "rack$n" --cluster-secret-file "$D/new/secret" \
+        --port 0 --peer-port 0 --port-file "$D/new/n$n/port" $io_flag \
+        >>"$D/new/n$n/log" 2>&1 &
+    echo $! > "$D/new/n$n/pid"
+    wait_new_port "$n"
+done
+
+build/tsdb cluster init "$(new_peer 1)" --secret-file "$D/new/secret"
+build/tsdb cluster node add "$(new_peer 1)" "$(new_peer 2)" --secret-file "$D/new/secret"
+build/tsdb cluster node add "$(new_peer 1)" "$(new_peer 3)" --secret-file "$D/new/secret"
+wait_new_for 1 '^group voters 1,2,3 learners -$'
+
+build/tsdb cluster volume add "$(new_peer 1)" plant --redundancy replicas=3 --secret-file "$D/new/secret"
+for _ in $(seq 150); do
+    vst=$(build/tsdb cluster status volume plant "$(new_peer 1)" --secret-file "$D/new/secret" 2>/dev/null || true)
+    if printf '%s\n' "$vst" | grep -q '^volume 1 name plant .* isr 1,2,3 ' && \
+       printf '%s\n' "$vst" | grep -qE '^replica node 1 .* open_gen [1-9][0-9]* .* role owner '; then
+        break
+    fi
+    sleep 0.2
+done
+
+servers="127.0.0.1:$(new_cport 1),127.0.0.1:$(new_cport 2),127.0.0.1:$(new_cport 3)"
+build/tsdb import --server "$servers" "$D/net.tsdbdump" --volume =plant
+build/tsdb cluster upgrade finish "$(new_peer 1)" --secret-file "$D/new/secret"
+```
 
 ## Backup and restore
 
-(to be filled by P3/P5)
+Physical cluster backups copy each volume at an exact commit position `P` onto a shared target directory (such as a mounted NFS or ZFS export accessible to all cluster servers). Settled objects are stored decoded and named by object ID, making incremental backups a set difference and making backups independent of the target cluster's redundancy geometry.
+
+- **Take a backup**: `tsdb cluster backup PEER --to DIR [--volumes L] [--wait S] --secret-file F` (incremental against prior complete backups in `DIR`; paced under the rebuild token bucket).
+- **List, verify, export, and prune offline**:
+  - `tsdb cluster backup list DIR [--cluster-uuid UUID]`
+  - `tsdb cluster backup verify DIR [ID] [--cluster-uuid UUID]` (verifies manifests, `meta.snap`, and every referenced file and decoded `.part` checksum)
+  - `tsdb cluster backup delete DIR ID [--cluster-uuid UUID]` (removes backup `ID` and mark-and-sweeps unreferenced objects)
+  - `tsdb cluster backup export DIR [--cluster-uuid UUID] [--id ID] [--volumes L] -o FILE`
+- **Disaster-recovery restore into a new cluster**:
+  1. Ensure the old cluster is completely stopped and **never** runs again alongside the restored cluster.
+  2. Initialize a fresh cluster (`tsdb cluster init`, `node add` — do **not** create volumes first, and do **not** copy old `--state-dir` directories).
+  3. Run `tsdb cluster restore-data PEER --from DIR [--cluster-uuid UUID] [--id ID] [--redundancy R] --secret-file F`.
+  4. Restored EC volumes start with orphan collection paused (`gc_suspended 1`). Once you confirm all volumes are healthy (`status volumes`), re-enable orphan collection per EC volume with `tsdb cluster volume gc resume PEER VOLUME --secret-file F`.
+  5. Writes committed after each volume's backup cut `P` are not in the backup and must be replayed from upstream sources (such as Pulsar).
+
+<!-- runbook backup-restore -->
+```sh
+D=/tmp/tsdb-install
+pport() { cut -d' ' -f4 "$D/n$1/port"; }
+peer()  { echo "127.0.0.1:$(pport "$1")"; }
+new_pport() { cut -d' ' -f4 "$D/new/n$1/port"; }
+new_peer()  { echo "127.0.0.1:$(new_pport "$1")"; }
+
+wait_new_port() {
+    pid=$(cat "$D/new/n$1/pid")
+    for _ in $(seq 150); do
+        if [ -s "$D/new/n$1/port" ] && [ -n "$(new_pport "$1" 2>/dev/null)" ]; then
+            return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || { echo "new node $1 exited early" >&2; return 1; }
+        sleep 0.1
+    done
+    echo "timed out waiting for new node $1 port file" >&2
+    return 1
+}
+
+wait_new_for() {
+    for _ in $(seq 150); do
+        st=$(build/tsdb cluster status "$(new_peer "$1")" --secret-file "$D/new/secret" 2>/dev/null || true)
+        printf '%s\n' "$st" | grep -qE "$2" && return 0
+        sleep 0.2
+    done
+    echo "timed out waiting for: $2" >&2
+    return 1
+}
+
+build/tsdb cluster backup "$(peer 1)" --to "$D/backup" --secret-file "$D/secret"
+build/tsdb cluster backup list "$D/backup"
+build/tsdb cluster backup verify "$D/backup"
+
+for n in 1 2 3; do
+    pid=$(cat "$D/n$n/pid")
+    kill "$pid"
+    wait "$pid" 2>/dev/null || true
+done
+
+mkdir -p "$D/new"
+build/tsdb cluster secret "$D/new/secret"
+for n in 1 2 3; do
+    mkdir -p "$D/new/n$n/nvme0" "$D/new/n$n/hdd0" "$D/new/n$n/state"
+    build/tsdb disk init "$D/new/n$n/nvme0:nvme"
+    build/tsdb disk init "$D/new/n$n/hdd0:hdd"
+    io_flag=""
+    [ "$n" -ge 3 ] && io_flag="--io epoll"
+    build/tsdbd --cluster --no-auth --state-dir "$D/new/n$n/state" \
+        --disk "$D/new/n$n/nvme0:nvme" --disk "$D/new/n$n/hdd0:hdd" \
+        --allow-shared-device --rack "rack$n" --cluster-secret-file "$D/new/secret" \
+        --port 0 --peer-port 0 --port-file "$D/new/n$n/port" $io_flag \
+        --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200 \
+        >>"$D/new/n$n/log" 2>&1 &
+    echo $! > "$D/new/n$n/pid"
+    wait_new_port "$n"
+done
+
+build/tsdb cluster init "$(new_peer 1)" --secret-file "$D/new/secret"
+build/tsdb cluster node add "$(new_peer 1)" "$(new_peer 2)" --secret-file "$D/new/secret"
+build/tsdb cluster node add "$(new_peer 1)" "$(new_peer 3)" --secret-file "$D/new/secret"
+wait_new_for 1 '^group voters 1,2,3 learners -$'
+
+build/tsdb cluster restore-data "$(new_peer 1)" --from "$D/backup" --secret-file "$D/new/secret"
+build/tsdb cluster status volume plant "$(new_peer 1)" --secret-file "$D/new/secret"
+build/tsdb cluster volume gc resume "$(new_peer 1)" plant --secret-file "$D/new/secret"
+for _ in $(seq 150); do
+    vst=$(build/tsdb cluster status volume plant "$(new_peer 1)" --secret-file "$D/new/secret" 2>/dev/null || true)
+    if printf '%s\n' "$vst" | grep -q '^volume 1 name plant .* health ok ' && \
+       printf '%s\n' "$vst" | grep -q 'gc_suspended 0'; then
+        break
+    fi
+    sleep 0.2
+done
+build/tsdb cluster status volume plant "$(new_peer 1)" --secret-file "$D/new/secret"
+```
 
 ## Alerts
 
-Prometheus alert rules live in `dist/alerts/tsdb-cluster.rules.yml` (see [metrics.md](metrics.md) for all exported metrics). Every rule's `runbook` annotation links directly to one of the subsections below.
+Prometheus alert rules ship in `dist/alerts/tsdb-cluster.rules.yml` (see [metrics.md](metrics.md) for every exported metric). Every active rule in `dist/alerts/tsdb-cluster.rules.yml` maps directly to a subsection below:
+
+| Alert | Severity | Condition | Runbook |
+|---|---|---|---|
+| `TsdbClusterQuorumLost` | `page` | `tsdb_cluster_raft_quorum == 0` (`1m`) | [Metadata quorum lost](#alert-metadata-quorum-lost) |
+| `TsdbServerNotScraped` | `page` | `up{job="tsdb"} == 0` (`2m`) | [Server not scraped](#alert-server-not-scraped) |
+| `TsdbVolumeYoungMarginZero` | `page` | `tsdb_cluster_volume_young_margin <= 0` (`1m`) | [Young margin zero](#alert-young-margin-zero) |
+| `TsdbVolumeSettledMarginZero` | `page` | `tsdb_cluster_volume_settled_margin <= 0` (`1m`) | [Settled margin zero](#alert-settled-margin-zero) |
+| `TsdbVolumeUnavailable` | `page` | `tsdb_cluster_volume_unavailable{why!="lost"} == 1` (`1m`) | [Volume unavailable](#alert-volume-unavailable) |
+| `TsdbVolumeLost` | `page` | `why="lost"` or `tsdb_volume_settled_state{state="lost"} == 1` | [Volume lost](#alert-volume-lost) |
+| `TsdbVolumeDiverged` | `page` | `tsdb_cluster_volume_diverged == 1` | [Volume diverged](#alert-volume-diverged) |
+| `TsdbVolumeLocalFault` | `page` | `tsdb_cluster_volume_health != 0` (`1m`) | [Volume local fault](#alert-volume-local-fault) |
+| `TsdbInsertsRefusedFull` | `page` | `tsdb_volume_full == 1` | [Young tier filling](#alert-young-tier-filling) |
+| `TsdbNoRoomToRebuild` | `page` | `tsdb_disk_drain_no_space == 1` (`1m`) | [Disk filling](#alert-disk-filling) |
+| `TsdbOutGuardPassed` | `page` | `increase(tsdb_cluster_out_guard_passed_total[1h]) > 0` | [Member down](#alert-member-down) |
+| `TsdbDamageHealBlocked` | `page` | `tsdb_cluster_heal_blocked == 1` (`1m`) | [Volume local fault](#alert-volume-local-fault) |
+| `TsdbDamagedReplicaMinIsrHeld` | `page` | `tsdb_young_scrub_min_isr_held == 1` (`1m`) | [Volume local fault](#alert-volume-local-fault) |
+| `TsdbChunkRepairUnrecoverable` | `page` | `increase(tsdb_chunk_repairs_total{result="unrecoverable"}[24h]) > 0` | [Volume lost](#alert-volume-lost) |
+| `TsdbMemberDown` | `ticket` | `tsdb_cluster_member_state == 1` on Raft leader (`5m`) | [Member down](#alert-member-down) |
+| `TsdbDiskDown` | `ticket` | `tsdb_disk_state != 0` (`1m`) | [Disk down](#alert-disk-down) |
+| `TsdbChunkStoreDown` | `ticket` | `tsdb_chunk_store_state != 0 and != 5` (`1m`) | [Disk down](#alert-disk-down) |
+| `TsdbFastDiskFilling` | `ticket` | Fast-disk young-tier share `>= 75%` (`15m`) | [Young tier filling](#alert-young-tier-filling) |
+| `TsdbChunkStoresFull7d` | `ticket` | Chunk stores `>= 90%` or projected `>= 90%` in 7d (`15m`) | [Disk filling](#alert-disk-filling) |
+| `TsdbRebuildStalled` | `ticket` | `tsdb_cluster_rebuild_stalled == 1` | [Rebuild stalled](#alert-rebuild-stalled) |
+| `TsdbSnapshotStalled` | `ticket` | `increase(tsdb_snapshot_total{event=~"failed\|refused_space"}[15m]) >= 2` (`5m`) | [Snapshot stalled](#alert-snapshot-stalled) |
+| `TsdbSettleBacklogOverdue` | `ticket` | `tsdb_settle_backlog_oldest_seconds > 7200` (`5m`) | [Settle backlog](#alert-settle-backlog) |
+| `TsdbScrubOverdue` | `ticket` | `tsdb_young_scrub_age_seconds > 28 * 86400` (`1h`) | [Scrub overdue](#alert-scrub-overdue) |
+| `TsdbChunkScrubOverdue` | `ticket` | `tsdb_chunk_scrub_age_seconds > 28 * 86400` (`1h`) | [Scrub overdue](#alert-scrub-overdue) |
+| `TsdbVolumeYoungMarginDegraded` | `ticket` | `0 < young_margin < replicas - 1` (`5m`) | [Margin below m](#alert-margin-below-m) |
+| `TsdbVolumeSettledMarginDegraded` | `ticket` | `0 < settled_margin < ec_m` (`5m`) | [Margin below m](#alert-margin-below-m) |
+| `TsdbClockOffset` | `ticket` | `abs(tsdb_cluster_peer_clock_offset_seconds) > 1` (`5m`) | [Clock offset](#alert-clock-offset) |
+| `TsdbClockUnsynchronized` | `ticket` | `tsdb_clock_unsynchronized == 1` (`10m`) | [Clock unsynchronized](#alert-clock-unsynchronized) |
+| `TsdbVersionsMixed` | `ticket` | `tsdb_cluster_builds_mixed_seconds > 86400` (`5m`) | [Versions mixed](#alert-versions-mixed) |
+| `TsdbBackupOverdue` | `ticket` | Last complete backup (or uptime) `> 26h` on Raft leader (`5m`) | [Backup overdue](#alert-backup-overdue) |
 
 ### Alert: Young margin zero
 
 - **Rule**: `TsdbVolumeYoungMarginZero` (`page`) — `tsdb_cluster_volume_young_margin <= 0` for 1 minute.
 - **Meaning**: Only the leader (or no replica) remains in the volume's ISR (`isr_size - 1 <= 0`). One additional replica loss will stop writes or lose uncommitted visibility.
 - **First command**: `tsdb cluster status volumes PEER --secret-file /etc/tsdb/cluster.secret` and `tsdb cluster status volume V PEER --secret-file /etc/tsdb/cluster.secret`.
-- **Follow**: [Dead node](#dead-node) if a member is `down`/`out`, or [Nodes](#nodes) (`reset-replica`) / [Two or more down](#two-or-more-down) (`diverged`) if an `up` replica shows `local-fault`.
+- **Follow**: [Dead node](#dead-node) if a member is `down`/`out`, or [Volumes](#volumes) (`reset-replica`) / [Two or more down](#two-or-more-down) (`diverged`) if an `up` replica shows `local-fault`.
 
 ### Alert: Settled margin zero
 
@@ -418,7 +1001,7 @@ Prometheus alert rules live in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 
 ### Alert: Margin below m
 
-- **Rules**: `TsdbVolumeYoungMarginDegraded` / `TsdbVolumeSettledMarginDegraded` (`ticket`, pending v0.11.0 geometry gauges).
+- **Rules**: `TsdbVolumeYoungMarginDegraded` / `TsdbVolumeSettledMarginDegraded` (`ticket`) — `0 < margin < target` for 5 minutes.
 - **Meaning**: A volume's young or settled fault margin is still above zero, so data stays writable and readable, but below its configured target (`replicas - 1` or `M`). A replica or stripe holder is typically down or rebuilding.
 - **First command**: `tsdb cluster status volumes PEER --secret-file /etc/tsdb/cluster.secret` and `tsdb cluster status volume V PEER --secret-file /etc/tsdb/cluster.secret`.
 - **Follow**: [Dead node](#dead-node) or [Dead disk](#dead-disk) to track recovery and ensure rebuilds finish.
@@ -442,7 +1025,7 @@ Prometheus alert rules live in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 - **Rules**: `TsdbVolumeLost` (`page`, settled state `lost` / `why="lost"`) and `TsdbChunkRepairUnrecoverable` (`page`, chunk repair found fewer than `K` valid shards).
 - **Meaning**: More than `M` stripe holders of an EC volume are declared `destroyed` (or fewer than `K` valid shards remain for an object), so affected settled partitions cannot be reconstructed from surviving chunks.
 - **First command**: `tsdb cluster status volume V PEER --secret-file /etc/tsdb/cluster.secret` and `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret`.
-- **Follow**: [Two or more down](#two-or-more-down), [Backup and restore](#backup-and-restore) to restore lost objects, or [Salvage](#salvage) (`tsdb cluster volume salvage`) to drop unrecoverable `.ec` objects and resume serving.
+- **Follow**: [Backup and restore](#backup-and-restore) to restore lost data, or [Salvage](#salvage) (`tsdb cluster volume salvage`) to drop unrecoverable `.ec` objects and resume serving.
 
 ### Alert: Member down
 
@@ -463,7 +1046,7 @@ Prometheus alert rules live in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 - **Rules**: `TsdbVolumeLocalFault` (`page`, `tsdb_cluster_volume_health != 0`), `TsdbDamageHealBlocked` (`page`, automatic heal blocked by `no_candidate` or `below_min_isr`), and `TsdbDamagedReplicaMinIsrHeld` (`page`, damaged replica kept in ISR at `min_isr`).
 - **Meaning**: A replica reported `local-fault`, `domain-fault`, or `damaged` (scrub detected young-part or `.ec` index corruption), or automatic damage healing cannot safely replace the replica right now.
 - **First command**: `tsdb cluster status volume V PEER --secret-file /etc/tsdb/cluster.secret`.
-- **Follow**: [Nodes](#nodes) (`<!-- runbook reset-replica -->`), [Two or more down](#two-or-more-down) (`<!-- runbook diverged -->`), or [Dead disk](#dead-disk); restore healthy capacity if healing is blocked by `no_candidate` or `below_min_isr`.
+- **Follow**: [Volumes](#volumes) (`<!-- runbook reset-replica -->`), [Two or more down](#two-or-more-down) (`<!-- runbook diverged -->`), or [Dead disk](#dead-disk); restore healthy capacity if healing is blocked by `no_candidate` or `below_min_isr`.
 
 ### Alert: Metadata quorum lost
 
@@ -477,14 +1060,14 @@ Prometheus alert rules live in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 - **Rules**: `TsdbFastDiskFilling` (`ticket`, fast disk >= `75%` `young_warn_pct` for 15 minutes) and `TsdbInsertsRefusedFull` (`page`, `tsdb_volume_full == 1` at `90%` `young_high_pct`).
 - **Meaning**: Fast NVMe/SSD storage is filling up (`80%` `young_move_pct` excludes the disk from new placements; `90%` refuses writes with `UNAVAILABLE` `TSDB_WHY_FULL`). Often caused by stalled EC settles, unverified `settled_*` parts, or undersized NVMe.
 - **First command**: `tsdb cluster status disks PEER --secret-file /etc/tsdb/cluster.secret` and `tsdb cluster status volumes PEER --secret-file /etc/tsdb/cluster.secret` (inspect `settle` backlogs).
-- **Follow**: [Sizing](#sizing), [Dead disk](#dead-disk), and [Nodes](#nodes) (`move-replica` or `add-node`).
+- **Follow**: [Sizing](#sizing), [Dead disk](#dead-disk), [Volumes](#volumes) (`move-replica`), and [Nodes](#nodes) (`add-node`).
 
 ### Alert: Snapshot stalled
 
 - **Rule**: `TsdbSnapshotStalled` (`ticket`) — `increase(tsdb_snapshot_total{event=~"failed|refused_space"}[15m]) >= 2` for 5 minutes.
 - **Meaning**: Snapshot transfers to a rebuilding replica are failing or refused due to insufficient disk space on the receiver (the receiver needs the full snapshot size plus 10% plus 1 GiB free while keeping the old directory until swap-in).
 - **First command**: `tsdb cluster status disks PEER --secret-file /etc/tsdb/cluster.secret` and `tsdb cluster status volumes PEER --secret-file /etc/tsdb/cluster.secret`.
-- **Follow**: [Dead disk](#dead-disk) and [Nodes](#nodes) (inspect receiver `tsdbd` logs, free disk space, or move replicas to a node with free fast-disk space).
+- **Follow**: [Dead disk](#dead-disk) and [Volumes](#volumes) (inspect receiver `tsdbd` logs, free disk space, or move replicas to a node with free fast-disk space).
 
 ### Alert: Rebuild stalled
 
@@ -502,14 +1085,14 @@ Prometheus alert rules live in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 
 ### Alert: Scrub overdue
 
-- **Rules**: `TsdbScrubOverdue` (`ticket`, `tsdb_young_scrub_age_seconds > 28 * 86400`) and `TsdbChunkScrubOverdue` (`ticket`, `tsdb_chunk_scrub_age_seconds > 28 * 86400`).
+- **Rules**: `TsdbScrubOverdue` (`ticket`, `tsdb_young_scrub_age_seconds > 28 * 86400` for 1 hour) and `TsdbChunkScrubOverdue` (`ticket`, `tsdb_chunk_scrub_age_seconds > 28 * 86400` for 1 hour).
 - **Meaning**: Background checksum scrubbing of young parts/`.ec` indexes or capacity chunk stores has exceeded twice the default 14-day `scrub_days` cycle.
 - **First command**: `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret` and `tsdb cluster settings show PEER --secret-file /etc/tsdb/cluster.secret`.
 - **Follow**: Check whether ongoing rebuilds paused scrubbing or a store is `down`, and raise `scrub_mb_s` with `tsdb cluster settings set` if I/O headroom allows.
 
 ### Alert: Disk down
 
-- **Rules**: `TsdbDiskDown` (`ticket`, `tsdb_disk_state != 0`) and `TsdbChunkStoreDown` (`ticket`, `tsdb_chunk_store_state != 0 and != 5`).
+- **Rules**: `TsdbDiskDown` (`ticket`, `tsdb_disk_state != 0` for 1 minute) and `TsdbChunkStoreDown` (`ticket`, `tsdb_chunk_store_state != 0 and != 5` for 1 minute).
 - **Meaning**: A local disk or chunk store is `down`, `out`, `destroyed`, `missing`, `damaged`, `ioerr`, or `stalled`.
 - **First command**: `tsdb cluster status disks PEER --secret-file /etc/tsdb/cluster.secret` and `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret` (find the 32-hex `store` ID).
 - **Follow**: [Dead disk](#dead-disk) (check `dmesg`/SMART errors and use `tsdb cluster disk out` / `tsdb cluster disk replace`).
@@ -523,32 +1106,28 @@ Prometheus alert rules live in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 
 ### Alert: Clock offset
 
-- **Rule**: `TsdbClockOffset` (`page`/`ticket`, pending v0.11.0 clock metric).
-- **Meaning**: Server clock offset exceeded half the lease bound (`drift_ppm` / `lease_ms`). Leader read leases rely on bounded clock slew to prevent stale reads on failover.
+- **Rule**: `TsdbClockOffset` (`ticket`) — `abs(tsdb_cluster_peer_clock_offset_seconds) > 1` for 5 minutes.
+- **Meaning**: Server clock offset exceeded half the lease bound (`1 s`, half of default `2000 ms` `lease_ms`). Leader read leases rely on bounded clock slew to prevent stale reads on failover.
 - **First command**: `chronyc tracking` on the affected host and `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret`.
 - **Follow**: [Install](#install) (verify `/etc/chrony.d/tsdb.conf` has `maxslewrate 500` and NTP sources are reachable).
 
 ### Alert: Clock unsynchronized
 
-- **Rule**: `TsdbClockUnsynchronized` (`page`, pending v0.11.0 clock metric).
-- **Meaning**: `chrony`/NTP on the host is unsynchronized.
+- **Rule**: `TsdbClockUnsynchronized` (`ticket`) — `tsdb_clock_unsynchronized == 1` for 10 minutes.
+- **Meaning**: `chrony`/NTP on the host reports `STA_UNSYNC` or `TIME_ERROR`.
 - **First command**: `chronyc tracking` and `systemctl status chronyd` on the host, plus `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret`.
 - **Follow**: [Install](#install) (restore `chronyd` synchronization with slewing only; never step clocks backwards while `tsdbd` runs).
 
 ### Alert: Versions mixed
 
-- **Rule**: `TsdbVersionsMixed` (`ticket`, `for: 24h`, pending v0.11.0 version metric).
-- **Meaning**: Cluster members have been running different `tsdbd` build versions for over 24 hours. Features such as online redundancy conversion remain blocked while versions differ.
-- **First command**: `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret`.
-- **Follow**: [Rolling upgrades](#rolling-upgrades) to finish upgrading the remaining nodes.
+- **Rule**: `TsdbVersionsMixed` (`ticket`) — `tsdb_cluster_builds_mixed_seconds > 86400` for 5 minutes.
+- **Meaning**: Cluster members have been running different `tsdbd` build versions for over 24 hours. Online `volume redundancy` conversions and `upgrade finish` remain blocked while builds differ.
+- **First command**: `tsdb cluster upgrade status PEER --secret-file /etc/tsdb/cluster.secret`.
+- **Follow**: [Rolling upgrades](#rolling-upgrades) to finish upgrading the remaining nodes and run `tsdb cluster upgrade finish`.
 
 ### Alert: Backup overdue
 
-- **Rule**: `TsdbBackupOverdue` (`ticket`, > 26h since last complete backup, pending v0.11.0 backup metric).
-- **Meaning**: No complete cluster backup has finished within the expected schedule window.
-- **First command**: Check backup job logs and `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret`.
+- **Rule**: `TsdbBackupOverdue` (`ticket`) — `(time() - tsdb_cluster_backup_last_complete_seconds) > 26 * 3600` (or `> 26h` since start with no backup yet) on the Raft leader for 5 minutes.
+- **Meaning**: No complete cluster backup has finished within the expected 26-hour schedule window.
+- **First command**: Check backup job logs, `tsdb cluster backup list DIR`, and `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret`.
 - **Follow**: [Backup and restore](#backup-and-restore).
-
-## Salvage
-
-(to be filled by P5)

@@ -63,7 +63,7 @@ cleanup_harness() {
     if [ -n "$CURRENT_SCRATCH" ] && [ -d "$CURRENT_SCRATCH" ]; then
         if [ -d "$CURRENT_SCRATCH/cluster" ]; then
             local pf pid
-            for pf in "$CURRENT_SCRATCH"/cluster/n*/pid; do
+            for pf in "$CURRENT_SCRATCH"/cluster/n*/pid "$CURRENT_SCRATCH"/cluster/new/n*/pid; do
                 [ -f "$pf" ] || continue
                 pid=$(cat "$pf" 2>/dev/null || true)
                 case "$pid" in '' | *[!0-9]* | 0* | 1) continue ;; esac
@@ -296,7 +296,9 @@ text = re.sub(r'/tmp/tsdb-[a-zA-Z0-9_-]+', '$RUNBOOK_CLUSTER_DIR', text)
 # 2. Build directory substitution.
 text = re.sub(r'(^|[\s"\'(=<:])build/', r'\1$B/', text, flags=re.MULTILINE)
 
-# 3. Inject --exit-with-parent (and optional --io) onto non-comment tsdbd invocations.
+# 3. Inject --exit-with-parent (and optional --io) onto non-comment tsdbd command invocations
+#    (ignoring --to $B/tsdbd arguments passed to `tsdb cluster upgrade check` / `node prepare`).
+cmd_rx = re.compile(r'((?:^|&&|\|\||[;|&(`]|\b(?:do|then|else)\b)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*["\']?\$B/tsdbd(?:"|\')?)(?=\s|$)')
 extra = '--exit-with-parent="$RUNBOOK_PARENT_PID"'
 if io_backend:
     extra += f' --io "{io_backend}"'
@@ -304,8 +306,8 @@ if io_backend:
 lines = text.splitlines(True)
 out = []
 for ln in lines:
-    if not re.match(r"^\s*#", ln) and re.search(r'(^|[\s"\'(=])\$B/tsdbd\b', ln) and "--exit-with-parent" not in ln:
-        ln = re.sub(r'(\$B/tsdbd(?:"|\')?)', r'\1 ' + extra, ln, count=0)
+    if not re.match(r"^\s*#", ln) and cmd_rx.search(ln) and "--exit-with-parent" not in ln:
+        ln = cmd_rx.sub(r'\1 ' + extra, ln, count=0)
     out.append(ln)
 
 rewritten = "".join(out)
@@ -314,7 +316,7 @@ if "/tmp/tsdb-" in rewritten:
     sys.exit(1)
 
 for i, ln in enumerate(out, 1):
-    if not re.match(r"^\s*#", ln) and re.search(r'(^|[\s"\'(=])\$B/tsdbd\b', ln):
+    if not re.match(r"^\s*#", ln) and cmd_rx.search(ln):
         if "--exit-with-parent" not in ln:
             sys.stderr.write(f"run.sh: FAIL: rewritten tsdbd line {i} missing --exit-with-parent\n")
             sys.exit(1)
@@ -334,11 +336,12 @@ for name in "${SELECTED[@]}"; do
     # Verify every non-comment tsdbd command uses dynamic port 0, --port-file, and --exit-with-parent.
     python3 -I - "$CURRENT_SCRATCH/block.sh" <<'PY' || exit 1
 import re, sys
+cmd_rx = re.compile(r'(?:^|&&|\|\||[;|&(`]|\b(?:do|then|else)\b)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*["\']?\$B/tsdbd(?:"|\')?(?=\s|$)')
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     non_comment = [ln for ln in f if not re.match(r"^\s*#", ln)]
 joined = re.sub(r"\\\n", " ", "".join(non_comment))
 for ln in joined.splitlines():
-    if re.search(r'(^|[\s"\'(=])\$B/tsdbd\b', ln):
+    if cmd_rx.search(ln):
         has_pport0 = re.search(r"--peer-port(?:=|\s+)['\"]?0(?:\s|$|['\"])", ln) is not None
         has_port0 = re.search(r"--port(?:=|\s+)['\"]?0(?:\s|$|['\"])", ln) is not None
         has_pf = re.search(r"--port-file(?:=|\s+)", ln) is not None
