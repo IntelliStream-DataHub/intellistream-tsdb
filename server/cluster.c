@@ -5739,6 +5739,90 @@ int cluster_volume_salvage_decode(const uint8_t *p, size_t n, uint32_t *volume, 
     return 0;
 }
 
+static int salvage_dir_valid(const char *s, size_t len)
+{
+    if (!s || len == 0 || len >= META_BACKUP_DIR_MAX)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f)
+            return 0;
+    }
+    /* Reject path traversal ("..") components. */
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && s[i] == '/')
+            i++;
+        size_t start = i;
+        while (i < len && s[i] != '/')
+            i++;
+        if (i - start == 2 && s[start] == '.' && s[start + 1] == '.')
+            return 0;
+    }
+    return 1;
+}
+
+size_t cluster_volume_salvage_encode_ex(const struct cluster_salvage_req *req, uint8_t *out, size_t cap)
+{
+    if (!req || !out || cap < 8)
+        return 0;
+    if (!(req->flags & CLUSTER_SALVAGE_FROM_BACKUP)) {
+        if (req->backup_dir[0] != '\0' || req->has_uuid)
+            return 0;
+        return cluster_volume_salvage_encode(req->volume, req->flags, out);
+    }
+    size_t dlen = strlen(req->backup_dir);
+    if (!salvage_dir_valid(req->backup_dir, dlen))
+        return 0;
+    size_t need = 8 + 2 + dlen + 1 + 16;
+    if (cap < need)
+        return 0;
+    cluster_volume_salvage_encode(req->volume, req->flags, out);
+    size_t o = 8;
+    out[o++] = (uint8_t)(dlen & 0xffu);
+    out[o++] = (uint8_t)((dlen >> 8) & 0xffu);
+    memcpy(out + o, req->backup_dir, dlen);
+    o += dlen;
+    out[o++] = req->has_uuid ? 1u : 0u;
+    if (req->has_uuid)
+        memcpy(out + o, req->cluster_uuid, 16);
+    else
+        memset(out + o, 0, 16);
+    o += 16;
+    return o;
+}
+
+int cluster_volume_salvage_decode_ex(const uint8_t *p, size_t n, struct cluster_salvage_req *out)
+{
+    if (!p || !out || n < 8)
+        return -1;
+    memset(out, 0, sizeof *out);
+    out->volume = le32(p);
+    out->flags = le32(p + 4);
+    if (!(out->flags & CLUSTER_SALVAGE_FROM_BACKUP))
+        return n == 8 ? 0 : -1;
+    if (n < 8 + 2 + 1 + 16)
+        return -1;
+    uint16_t dlen = (uint16_t)p[8] | ((uint16_t)p[9] << 8);
+    if (dlen == 0 || dlen >= META_BACKUP_DIR_MAX || (size_t)8 + 2 + dlen + 1 + 16 != n)
+        return -1;
+    if (!salvage_dir_valid((const char *)(p + 10), dlen))
+        return -1;
+    memcpy(out->backup_dir, p + 10, dlen);
+    out->backup_dir[dlen] = '\0';
+    size_t o = 10 + dlen;
+    out->has_uuid = p[o++];
+    if (out->has_uuid > 1)
+        return -1;
+    memcpy(out->cluster_uuid, p + o, 16);
+    if (!out->has_uuid) {
+        for (int i = 0; i < 16; i++)
+            if (out->cluster_uuid[i] != 0)
+                return -1;
+    }
+    return 0;
+}
+
 /* A volume's name: what clients name it by (letters, digits, '_', '-', '.'; not "." or ".."). */
 static int text_ok_cl(const char *s)
 {
@@ -7077,13 +7161,14 @@ static int meta_vol_holds_ec(const struct meta_volume *v)
 
 static void admin_volume_salvage(struct conn *c, uint32_t reqid, struct rd *r)
 {
-    uint32_t vol = 0, flags = 0;
-    if (cluster_volume_salvage_decode(r->p + r->off, r->len - r->off, &vol, &flags) != 0) {
-        static const char msg[] = "volume salvage: a body of 8 bytes is expected";
+    struct cluster_salvage_req req;
+    if (cluster_volume_salvage_decode_ex(r->p + r->off, r->len - r->off, &req) != 0) {
+        static const char msg[] = "volume salvage: invalid request body";
         admin_reply(c->serial, reqid, META_ERR_INVALID, msg, sizeof msg - 1);
         return;
     }
-    if (flags & ~CLUSTER_SALVAGE_FORCE) {
+    uint32_t vol = req.volume, flags = req.flags;
+    if (flags & ~(CLUSTER_SALVAGE_FORCE | CLUSTER_SALVAGE_FROM_BACKUP)) {
         char msg[128];
         int l = snprintf(msg, sizeof msg, "volume salvage: unknown flags 0x%" PRIx32, flags);
         admin_reply(c->serial, reqid, META_ERR_INVALID, msg, l > 0 ? (size_t)l : 0);
@@ -7184,9 +7269,13 @@ static void admin_volume_salvage(struct conn *c, uint32_t reqid, struct rd *r)
     struct salvage_cb_ctx *sc = calloc(1, sizeof *sc);
     if (!sc)
         oom();
+    if ((flags & CLUSTER_SALVAGE_FROM_BACKUP) && !req.has_uuid) {
+        memcpy(req.cluster_uuid, C.sm.uuid, 16);
+        req.has_uuid = 1;
+    }
     sc->conn = c->serial;
     sc->reqid = reqid;
-    fn(fn_arg, vol, flags, salvage_done_cb, sc);
+    fn(fn_arg, &req, salvage_done_cb, sc);
 }
 
 /* R4's admin ops (cluster_int.h): only the Raft leader hands them on; a follower answers NOTLEADER with the leader's

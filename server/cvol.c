@@ -86,6 +86,7 @@
 #include "restore.h"
 #include "scrubd.h"
 #include "chunkpeer.h"
+#include "csalvage.h"
 #include "cvolset.h"
 #include "../client/tsdb_crypto.h"
 #include "../src/compat.h"
@@ -980,7 +981,8 @@ void cvol_disks_ready(void)
 }
 
 /* Forward declarations for cvol_start(). */
-static void cvol_salvage_run(void *arg, uint32_t vol, uint32_t flags, cluster_salvage_done_fn done, void *cb_arg);
+static void cvol_salvage_run(void *arg, const struct cluster_salvage_req *req, cluster_salvage_done_fn done,
+                             void *cb_arg);
 static void cvol_volcmd(void *arg, const struct cluster_volcmd *c, uint32_t from);
 
 int cvol_start(tsdb *t, const char *dir)
@@ -1284,8 +1286,7 @@ int cvol_vol_has_lost_ec(uint32_t v)
 }
 
 struct cvol_salv_job {
-    uint32_t vol;
-    uint32_t flags;
+    struct cluster_salvage_req req;
     cluster_salvage_done_fn done;
     void *cb_arg;
 };
@@ -1293,7 +1294,8 @@ struct cvol_salv_job {
 static void *cvol_salvage_worker(void *arg)
 {
     struct cvol_salv_job *j = arg;
-    uint32_t vol = j->vol, flags = j->flags;
+    struct cluster_salvage_req req = j->req;
+    uint32_t vol = req.volume, flags = req.flags;
     cluster_salvage_done_fn done = j->done;
     void *cb_arg = j->cb_arg;
     free(j);
@@ -1302,7 +1304,8 @@ static void *cvol_salvage_worker(void *arg)
     char msg[4096];
     msg[0] = '\0';
 
-    if (repld_leading(vol, NULL) != 1) {
+    uint64_t lead_epoch = 0;
+    if (repld_leading(vol, &lead_epoch) != 1) {
         out_rc = META_ERR_STATE;
         snprintf(msg, sizeof msg, "volume salvage: volume %" PRIu32 " leader is not ready yet; retry", vol);
         goto finish;
@@ -1363,6 +1366,15 @@ static void *cvol_salvage_worker(void *arg)
     }
 
     struct cvol_salv_ctx sctx = {.cp = cp, .v = cv};
+    if (flags & CLUSTER_SALVAGE_FROM_BACKUP) {
+        csalvage_from_backup(db, cp, cv, lead_epoch, cvol_salvage_pos, &sctx, &req, &out_rc, msg, sizeof msg);
+        tsdb_cvol_unref(&db);
+        cluster_copy_put(cp);
+        if (out_rc == 0)
+            say("%s", msg);
+        goto finish;
+    }
+
     ec_salvage_report rep;
     char why[256] = {0};
     int rc = ec_salvage_leader(db, cvol_salvage_pos, &sctx, force, &rep, why, sizeof why);
@@ -1419,7 +1431,8 @@ finish:
     return NULL;
 }
 
-static void cvol_salvage_run(void *arg, uint32_t vol, uint32_t flags, cluster_salvage_done_fn done, void *cb_arg)
+static void cvol_salvage_run(void *arg, const struct cluster_salvage_req *req, cluster_salvage_done_fn done,
+                             void *cb_arg)
 {
     (void)arg;
     pthread_mutex_lock(&M.mu);
@@ -1434,8 +1447,7 @@ static void cvol_salvage_run(void *arg, uint32_t vol, uint32_t flags, cluster_sa
         done(cb_arg, CLUSTER_ERR_RETRY, "volume salvage: out of memory");
         return;
     }
-    j->vol = vol;
-    j->flags = flags;
+    j->req = *req;
     j->done = done;
     j->cb_arg = cb_arg;
     M.salvage_active++;

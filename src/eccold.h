@@ -46,6 +46,18 @@ int eccold_settle(struct eng *db, int64_t key, struct part **pin, size_t np, str
  * set vs output, commits MK_DIGEST, and releases the retired objects' GC gate. On rc == 0, clears settling/reencoding,
  * unrefs pin[0..np), and sets pin[i] = NULL before the digest step so no in-memory hold masks GC gating. */
 int eccold_reencode(struct eng *db, int64_t key, struct part **pin, size_t np);
+/* P3 (p3-salvage, §14.3, D21): atomically replaces one lost `.ec` part `old_p` (pinned with settling & reencoding by
+ * caller) with a freshly re-encoded object already put onto the volume's current live stripe group (`rec_in`, plus
+ * verified source header/index+tombstones/footer). Gates `old_p->partition`, cuts at Z, collects any young `.part`
+ * files into Y, writes the verified `.ec` file at `old_p`'s `[min_block, max_block]` with a fresh level, commits
+ * `MK_COLD` retiring `old_p`'s oid, swaps on the leader via `ec_swap_reencode`, and releases `old_p`'s oid from
+ * `need_digest` so surviving old chunks are collected by `MK_GC` once all replicas pass `MK_COLD`.
+ * `verify_stripe` (optional) re-checks epoch & stripe_version inside the gate right before `MK_COLD`. */
+struct ec_record;
+int eccold_salvage_replace(struct eng *db, struct part *old_p, const struct ec_record *rec_in, const void *nh_buf,
+                           size_t nh_len, const uint8_t *ib, size_t ilen, size_t tlen, const void *nf_buf,
+                           size_t nf_len, int (*verify_stripe)(void *ctx, uint64_t epoch, uint64_t stripe_ver),
+                           void *verify_ctx);
 /* The COLD being carried out by ec_swap_commit on this engine, for r8h's swap hooks (the same thread): its marker
  * position, key and cut. false when no settle of this engine is between its marker and the end of its swap. */
 bool eccold_swap_cur(struct eng *db, uint64_t *pos, int64_t *key, uint64_t *z);

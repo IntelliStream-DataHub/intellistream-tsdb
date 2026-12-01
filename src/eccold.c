@@ -1318,3 +1318,285 @@ out:
     pthread_mutex_unlock(&last_mu);
     return rc;
 }
+
+static void salv_w32le(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static void salv_w64le(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* Writes a temporary verified `.ec` file in `db->dirfd` from source header/index/footer + `rec`, opens it as `name`,
+ * and sets `out->pending` to the temporary filename. */
+static int salv_ec_index_write(eng *db, const char *name, const void *nh_buf, size_t hl, const uint8_t *ib,
+                               size_t ilen, size_t tlen, const void *nf_buf, size_t fl, const ec_record *rec,
+                               part **out)
+{
+    *out = NULL;
+    size_t R = hl + ilen + tlen + fl;
+    size_t n = ec_record_size(rec);
+    size_t total = R + n + EC_TRAILER_BYTES;
+    uint8_t *buf = calloc(1, total);
+    if (!buf)
+        return TSDB_ERR_NOMEM;
+    memcpy(buf, nh_buf, hl);
+    if (ilen + tlen > 0)
+        memcpy(buf + hl, ib, ilen + tlen);
+    memcpy(buf + hl + ilen + tlen, nf_buf, fl);
+    int rc = ec_record_encode_as(rec, buf + R, n, true);
+    if (rc != 0) {
+        free(buf);
+        return rc;
+    }
+    uint8_t *tr = buf + R + n;
+    memcpy(tr + EC_TR_MAGIC, EC_TRAILER_MAGIC, 8);
+    salv_w32le(tr + EC_TR_VERSION, EC_TRAILER_VERSION);
+    salv_w32le(tr + EC_TR_REC_VERSION, rec->version);
+    salv_w64le(tr + EC_TR_REC_OFF, (uint64_t)R);
+    salv_w64le(tr + EC_TR_REC_LEN, (uint64_t)n);
+    salv_w64le(tr + EC_TR_REC_HASH, xxh64(buf + R, n, 0));
+    salv_w64le(tr + EC_TR_HASH, xxh64(tr, EC_TR_HASH, 0));
+
+    char tmp[96];
+    snprintf(tmp, sizeof tmp, "tmp_%d_%u.ec", (int)getpid(), atomic_fetch_add(&db->tmp_counter, 1));
+    int fd = openat(db->dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        free(buf);
+        return TSDB_ERR_IO;
+    }
+    rc = write_full(fd, buf, total);
+    if (rc == 0 && db->opt.fsync && tsdb_fdatasync(fd) != 0)
+        rc = TSDB_ERR_IO;
+    if (close(fd) != 0 && rc == 0)
+        rc = TSDB_ERR_IO;
+    free(buf);
+    if (rc != 0) {
+        unlinkat(db->dirfd, tmp, 0);
+        return rc;
+    }
+    part *p = NULL;
+    rc = part_open_ec(db, tmp, name, &p);
+    if (rc != 0) {
+        unlinkat(db->dirfd, tmp, 0);
+        return rc;
+    }
+    if ((rc = part_set_pending(p, tmp)) != 0) {
+        part_unref(p);
+        unlinkat(db->dirfd, tmp, 0);
+        return rc;
+    }
+    *out = p;
+    return 0;
+}
+
+/* Collects all young (non-.ec) parts of `key` under db->lock while verifying `old_p` is still listed. */
+static int take_salvage_y_locked(eng *db, int64_t key, part *old_p, part **y, size_t *ny)
+{
+    size_t base = db->nparts;
+    for (size_t i = 0; i < db->nparts; i++) {
+        if (db->parts[i] == old_p) {
+            base = i;
+            break;
+        }
+    }
+    if (base == db->nparts || old_p->dropped || old_p->merging)
+        return TSDB_ERR_STOPPED;
+    for (size_t i = 0; i < base; i++) {
+        part *p = db->parts[i];
+        if (p->partition == key && !p->dropped && !part_is_ec(p))
+            return TSDB_ERR_STOPPED;
+    }
+    size_t n = 0;
+    for (size_t i = base + 1; i < db->nparts; i++) {
+        part *p = db->parts[i];
+        if (p->partition != key || p->dropped || part_is_ec(p))
+            continue;
+        if (p->merging || p->settling)
+            return TSDB_ERR_LOCKED;
+        y[n++] = p;
+    }
+    size_t max = atomic_load(&eccold_test_files_max);
+    if (1 + n > (max ? max : MK_FILES_MAX))
+        return TSDB_ERR_INVALID;
+    for (size_t i = 0; i < n; i++) {
+        y[i]->settling = true;
+        part_ref(y[i]);
+    }
+    *ny = n;
+    return 0;
+}
+
+int eccold_salvage_replace(struct eng *db, struct part *old_p, const struct ec_record *rec_in, const void *nh_buf,
+                           size_t nh_len, const uint8_t *ib, size_t ilen, size_t tlen, const void *nf_buf,
+                           size_t nf_len, int (*verify_stripe)(void *ctx, uint64_t epoch, uint64_t stripe_ver),
+                           void *verify_ctx)
+{
+    if (!db || !old_p || !rec_in || !nh_buf || nh_len != sizeof(part_header) || !nf_buf ||
+        nf_len != sizeof(part_footer))
+        return TSDB_ERR_INVALID;
+    struct ecpart *old_ep = atomic_load(&old_p->ec);
+    if (!old_ep || old_ep->test_mark)
+        return TSDB_ERR_INVALID;
+    coldvol *cv = tier_cold(db);
+    if (!cv)
+        return TSDB_ERR_UNAVAILABLE;
+
+    uint8_t old_oid[16];
+    memcpy(old_oid, old_ep->rec.oid, 16);
+    int64_t key = old_p->partition;
+    uint64_t min_b = old_p->min_block, max_b = old_p->max_block;
+
+    ec_record rec = *rec_in;
+    rec.sums = NULL;
+    if (rec_in->nsums > 0) {
+        rec.sums = malloc((size_t)rec_in->nsums * sizeof *rec.sums);
+        if (!rec.sums)
+            return TSDB_ERR_NOMEM;
+        memcpy(rec.sums, rec_in->sums, (size_t)rec_in->nsums * sizeof *rec.sums);
+    }
+    rec.key = key;
+    rec.min_block = min_b;
+    rec.max_block = max_b;
+
+    eccold_cut cut;
+    memset(&cut, 0, sizeof cut);
+    cut.key = key;
+    cut.stripe_version = rec.stripe_version;
+
+    part *out = NULL;
+    part **y = NULL;
+    size_t ny = 0, ycap = 0;
+    bool gated = false;
+    bool sv_set = false;
+    lw_fence f;
+    memset(&f, 0, sizeof f);
+    int rc = 0;
+
+    int64_t plo, phi;
+    partition_range(db, key, &plo, &phi);
+    int64_t hi = phi == INT64_MAX ? INT64_MAX : phi - 1;
+    part *pin1[1] = {old_p};
+    if ((rc = fence_make(&f, plo, hi, pin1, 1)) != 0)
+        goto done;
+    bool pending = lw_enter(db, &f);
+    gated = true;
+    cut.gated = true;
+    cut.l = log_end(db);
+
+    if (pending && mt_may_hold(db, plo, hi)) {
+        if ((rc = mt_flush(db)) != 0)
+            goto done;
+        cut.flushed = true;
+    }
+    pthread_mutex_lock(&db->lock);
+    cut.f = db->wal_flushed;
+    pthread_mutex_unlock(&db->lock);
+    if ((rc = eng_leader_wait(db, cut.l, false)) != 0)
+        goto done;
+    cut.z = log_end(db);
+
+    if (verify_stripe && (rc = verify_stripe(verify_ctx, rec.writer_epoch, rec.stripe_version)) != 0)
+        goto done;
+
+    for (;;) {
+        pthread_mutex_lock(&db->lock);
+        size_t need = 0;
+        for (size_t i = 0; i < db->nparts; i++)
+            need += db->parts[i]->partition == key;
+        if (need > ycap) {
+            pthread_mutex_unlock(&db->lock);
+            size_t nc = need + 16;
+            part **ny_buf = realloc(y, nc * sizeof *ny_buf);
+            if (!ny_buf) {
+                rc = TSDB_ERR_NOMEM;
+                goto done;
+            }
+            y = ny_buf;
+            ycap = nc;
+            continue;
+        }
+        rc = take_salvage_y_locked(db, key, old_p, y, &ny);
+        pthread_mutex_unlock(&db->lock);
+        break;
+    }
+    if (rc != 0)
+        goto done;
+
+    /* Pick a non-colliding level at [min_b, max_b] for the replacement `.ec` part. */
+    uint32_t new_lvl = old_p->level + 1;
+    char new_name[96];
+    for (;;) {
+        snprintf(new_name, sizeof new_name, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.ec", key, min_b, max_b, new_lvl);
+        if (faccessat(db->dirfd, new_name, F_OK, 0) != 0)
+            break;
+        new_lvl++;
+    }
+    rec.level = new_lvl;
+    rec.ppos = cut.z;
+    memset(rec.source, 0, sizeof rec.source);
+    snprintf(rec.source, sizeof rec.source, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.part", key, min_b, max_b, new_lvl);
+
+    rc = salv_ec_index_write(db, new_name, nh_buf, nh_len, ib, ilen, tlen, nf_buf, nf_len, &rec, &out);
+    if (rc != 0)
+        goto done;
+    out->written = old_p->written;
+
+    sv_set = true;
+    atomic_store_explicit(&db->cold_active_sv, rec.stripe_version, memory_order_seq_cst);
+    if (verify_stripe && (rc = verify_stripe(verify_ctx, rec.writer_epoch, rec.stripe_version)) != 0) {
+        drop_ec(db, &out, 1, true);
+        goto done;
+    }
+
+    uint64_t pos = 0;
+    rc = cold_marker_ex(db, &cut, &rec, &out, 1, y, ny, old_oid, 1, &pos);
+    if (rc != 0) {
+        bool discard = rc != TSDB_ERR_INDETERMINATE && !eng_check(db);
+        drop_ec(db, &out, 1, discard);
+        goto done;
+    }
+
+    struct eccold cur = {.pos = pos, .z = cut.z, .key = key};
+    db->cold = &cur;
+    rc = ec_swap_reencode(db, pin1, 1, out);
+    db->cold = NULL;
+    if (rc != 0) {
+        if (!eng_check(db))
+            eng_fail(db, "a salvage-from-backup swap was refused after its COLD marker committed", rc);
+        part_unref(out);
+        out = NULL;
+        rc = TSDB_ERR_IO;
+        goto done;
+    }
+
+    /* Release the retired lost object from need_digest so MK_GC collects surviving chunks once replicas pass MK_COLD. */
+    uint8_t ret1[1][16];
+    memcpy(ret1[0], old_oid, 16);
+    ecgc_digest_matched(db, ret1, 1, pos);
+
+done:
+    if (sv_set)
+        atomic_store_explicit(&db->cold_active_sv, 0, memory_order_release);
+    if (gated)
+        lw_leave(db, &f);
+    else if (f.r)
+        free(f.r);
+    if (ny) {
+        pthread_mutex_lock(&db->lock);
+        for (size_t i = 0; i < ny; i++)
+            y[i]->settling = false;
+        pthread_mutex_unlock(&db->lock);
+        for (size_t i = 0; i < ny; i++)
+            part_unref(y[i]);
+    }
+    free(y);
+    if (out)
+        part_unref(out);
+    ec_record_free(&rec);
+    return rc;
+}
