@@ -2486,6 +2486,9 @@ jepsen-release-set-selftest: $(B)/jepsen_cluster
 	        echo "jepsen-release-set-selftest: --mutant dropnemesis --check did not fail naming mfail on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
 	    echo "jepsen-release-set-selftest: ok"
 
+soak-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
+	bash tests/test_soak_harness.sh
+
 jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so
 	@$(MAKE) --no-print-directory jepsen-release-set-selftest
 	@d=$(JEPSEN_CLUSTER_DIR)-selftest; j="env TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb ./$(B)/jepsen_cluster --dir $$d"; \
@@ -2822,4 +2825,4 @@ test: check-ci-groups
 check-ci-groups:
 	tests/check_ci_groups.sh
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest release-gates test-release-gates soak-selftest
