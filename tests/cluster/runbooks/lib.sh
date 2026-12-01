@@ -230,3 +230,73 @@ rb_check_client_example_output() {
         grep -qxF -- "$line" "$file" || rb_die "expected client-example line '$line' in $file"
     done
 }
+
+rb_vol_leader() {
+    local peer="$1" sec="$2" vol="$3"
+    "$B/tsdb" cluster status volume "$vol" --json "$peer" --secret-file "$sec" \
+        | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+lead = (d.get("volume") or {}).get("leader") or 0
+assert lead >= 1, d
+print(lead)
+' || rb_die "failed to query leader for volume $vol on $peer"
+}
+
+rb_setup_cluster() {
+    local n="${1:-3}"
+    shift || true
+    local sec="$RUNBOOK_CLUSTER_DIR/secret"
+    mkdir -p "$RUNBOOK_ORACLE_DIR"
+    rb_make_oracle "$RUNBOOK_ORACLE_DIR/data.rowbinary" 3 500
+    "$B/tsdb" cluster secret "$sec" >/dev/null || rb_die "tsdb cluster secret failed"
+
+    local i
+    for i in $(seq "$n"); do
+        rb_start_node "$i" "$@"
+    done
+    rb_wait_status "$(rb_peer 1)" "$sec" '^node 0 '
+    "$B/tsdb" cluster init "$(rb_peer 1)" --secret-file "$sec" >/dev/null \
+        || rb_die "tsdb cluster init failed"
+    for i in $(seq 2 "$n"); do
+        "$B/tsdb" cluster node add "$(rb_peer 1)" "$(rb_peer "$i")" --secret-file "$sec" >/dev/null \
+            || rb_die "tsdb cluster node add $i failed"
+    done
+    rb_wait_leader "$(rb_peer 1)" "$sec"
+    if [ "$n" -ge 5 ]; then
+        rb_wait_status "$(rb_peer 1)" "$sec" '^group voters 1,2,3,4,5 learners -$'
+    elif [ "$n" -ge 3 ]; then
+        rb_wait_status "$(rb_peer 1)" "$sec" '^group voters 1,2,3 learners -$'
+    fi
+    for i in $(seq "$n"); do
+        rb_wait_status "$(rb_peer 1)" "$sec" "^member $i up .* volumes_ok 1 "
+    done
+    "$B/tsdb" cluster volume add "$(rb_peer 1)" plant --redundancy replicas=3 --secret-file "$sec" >/dev/null \
+        || rb_die "tsdb cluster volume add plant failed"
+    rb_wait_volume_isr "$(rb_peer 1)" "$sec" plant 3
+
+    local lead
+    lead=$(rb_vol_leader "$(rb_peer 1)" "$sec" plant)
+    rb_load_data 127.0.0.1 "$(rb_cport "$lead")" plant "$RUNBOOK_ORACLE_DIR/data.rowbinary"
+}
+
+rb_transfer_and_verify() {
+    local peer="$1" sec="$2" vol_num="$3" vol_name="$4" target="$5"
+    local cur_lead
+    cur_lead=$(rb_vol_leader "$peer" "$sec" "$vol_name")
+    if [ "$cur_lead" != "$target" ]; then
+        "$B/tsdb" cluster volume transfer "$peer" "$vol_num" "$target" --secret-file "$sec" >/dev/null \
+            || rb_die "tsdb cluster volume transfer $vol_num to node $target failed"
+    fi
+    local vol_json
+    vol_json=$("$B/tsdb" cluster status volume "$vol_name" --json "$peer" --secret-file "$sec") \
+        || rb_die "status volume $vol_name --json failed after transfer to $target"
+    printf '%s\n' "$vol_json" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+v = d["volume"]
+target = int(sys.argv[1])
+assert v["leader"] == target, v
+' "$target" || rb_die "expected volume $vol_name leader == $target after transfer"
+    rb_check_data 127.0.0.1 "$(rb_cport "$target")" "$RUNBOOK_ORACLE_DIR/data.rowbinary"
+}
