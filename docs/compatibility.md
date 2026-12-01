@@ -7,10 +7,13 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 | | where | now |
 |---|---|---|
 | release version | the file `VERSION`, `tsdb.h` (`TSDB_VERSION`), `tsdbd --version`, `tsdb --version` | 0.11.0 |
-| disk format version | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 10 (0.11.0; 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
+| disk format version (`disk`) | `FORMAT_VERSION` in `src/internal.h`, in the `META` and `MANIFEST` files | 10 (0.11.0; 0.10.x wrote 9, 0.9.0 and 0.9.1 wrote 8) |
+| metadata snapshot version (`meta`) | `META_SNAP_VERSION` in `server/meta.h`, in cluster snapshots and `meta.snap` | 14 (0.11.0) |
+| peer protocol version (`peer`) | `PL_CL_VERSION` in `server/peerlink.h` (covers client ops too, via forwarding) | 12 (0.11.0) |
 | wire protocol version | `TSDB_PROTOCOL_VERSION` in `include/tsdb_protocol.h`, answered to `HELLO` | 15 |
 | oldest protocol spoken (the floor) | `TSDB_PROTOCOL_MIN` in `include/tsdb_protocol.h` | 12 |
 | embedded C ABI version | `TSDB_ABI_VERSION` in `include/tsdb.h`, `tsdb_abi_version()` | 7 |
+| compat triple (`disk meta peer`) | `src/compat_triple.h`, `tsdbd --compat`, `tsdb --compat` | `10 14 12` (`level 1`) |
 
 **What each release reads and speaks:**
 
@@ -34,12 +37,29 @@ a format-10 database by 0.10.x and 0.9.x. A binary built for ABI 3 (an embedded
 program) must be rebuilt: the Rust and Java bindings check `tsdb_abi_version()` against the one they were written for and refuse a mismatch
 (Python goes through the Rust crate). Use the same release on the server and its clients all the same.
 
-Cluster and off by default: the cluster (`tsdbd --cluster`, `tsdb cluster ...`) runs replicated (`--replicas`) and
-erasure-coded (`--redundancy ec=K+M`) cluster volumes with failover, leadership transfers, copy moves and snapshot
-rebuilds ([cluster-preview.md](cluster-preview.md), [design-cluster-data.md](design-cluster-data.md)); its metadata
-snapshot (version 6) and peer protocol (`PL_CL_VERSION`, version 11) may still change before 1.0, and builds that
-differ there refuse each other naming both versions. The change feed is off until `tsdb <dir> feed enable`; with it
-on, `META` says `requires=feed` and a binary without the feed refuses the directory.
+Cluster compatibility and rolling upgrades (0.11.x): a cluster (`tsdbd --cluster`, `tsdb cluster ...`) runs replicated
+(`--replicas`) and erasure-coded (`--redundancy ec=K+M`) volumes with failover, leadership transfers, copy moves, and
+snapshot rebuilds ([cluster-preview.md](cluster-preview.md), [design-cluster-data.md](design-cluster-data.md)). Every
+build carries a **compat triple** (`format`, `meta`, `peer`, defined in `src/compat_triple.h` as `FORMAT_VERSION`,
+`META_SNAP_VERSION`, `PL_CL_VERSION` = `10 14 12` in 0.11.0; printed by `tsdbd --compat` and `tsdb --compat` as
+`compat 10 14 12 level 1 build ...` and checked against component macros by `tools/check-compat.sh` /
+`tests/data/compat.txt`). Client protocol changes fold into `peer` because forwarding carries client ops across peers.
+
+- **Rolling upgrades in 0.11.x (same compat triple):** two builds with the exact same compat triple (e.g. `0.11.x`
+  patch releases, or minor releases that change none of `format`, `meta`, or `peer`) interoperate in one cluster.
+  Operators verify with `tsdb cluster upgrade check PEER --to FILE --secret-file F`, upgrade servers one at a time via
+  `tsdb cluster node prepare PEER N --to FILE --secret-file F` (keeping margin `>= 1` in both tiers and moving
+  volume/Raft leaderships off `N` first), and raise the committed cluster version (`META_LEVEL`) last with
+  `tsdb cluster upgrade finish`. Until `upgrade finish`, servers may roll back to the earlier build of the same triple.
+- **Maintenance window in 0.11.x (any triple member moves):** before 1.0, `FORMAT_VERSION`, `META_SNAP_VERSION`, and
+  `PL_CL_VERSION` may still change in a minor release. Builds whose triples differ refuse each other at `HELLO`
+  (`F_HELLO_REJECT`, logging both triples), at `upgrade check` / `node prepare` (before holding or moving anything),
+  and at startup when opening per-server state files (`NODE`, `DISK`, `REPL`, `FNO`, chunk `META`/`EPOCH`, Raft
+  snapshot/log) naming both versions and the CHANGELOG's window procedure (`backup`, stop all nodes, install, carry
+  data over, start, `upgrade finish`). No mixed-triple cluster is supported before 1.0.
+
+The change feed is off until `tsdb <dir> feed enable`; with it on, `META` says `requires=feed` and a binary without
+the feed refuses the directory.
 
 0.9.1 changed neither the disk format nor the protocol, and the C ABI stayed 3: it only added functions and structs
 (`tsdb_latest`, the volume and health calls) and the status codes `TSDB_ERR_UNAVAILABLE` (-11) and

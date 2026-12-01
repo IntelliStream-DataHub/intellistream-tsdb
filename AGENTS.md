@@ -926,6 +926,22 @@ cgroup, so `nice` does not keep your work out of its way.
   a change). `tests/test_props.c` and `tests/fuzz/fuzz_props.c` test the parser. `storage.disks` (`--disk`),
   `cluster.role` (`--role`), `cluster.allow.shared.device`, and `cluster.adopt` are built in R13, and `storage.tiers`
   (`--tier`) and `storage.tier.cache` in R15.
+- `src/compat_triple.h`, `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/check-compat.sh`
+  (`tests/data/compat.txt`, `tests/test_statever.c`, `tests/test_check_compat.sh`; P1): folded compat triple
+  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`10 14 12`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
+  `HBS_BUILD` (section `13`), `CLUSTER_VERSION` (`META_LEVEL` via `upgrade finish`), `tsdb_cluster_builds_mixed_seconds`,
+  resumable `node prepare` Raft-leader duty (margin check, hold, leadership/Raft hand-off, `balance.c` exclusion),
+  read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v14.bin`.
+- `src/bkcut.[ch]`, `src/bkstore.[ch]`, `src/bkrenc.[ch]`, `server/bkcopy.[ch]`, `server/cbackup.[ch]`,
+  `server/restore.[ch]`, `tools/bkexport.[ch]` (`tests/test_bkcut.c`, `tests/test_bkstore.c`, `tests/test_bkexport.c`,
+  `tests/test_netimport.sh`; P2/P3): hard-linked cuts at commit point `P` (`CUT`), `BACKUP_PIN` + `ecgc_set_pinned_cb`
+  suppressing `MK_GC` while pinned, content-keyed target store (`files/<xx>/<xxh64>-<size>` + decoded
+  `objects/<oid>.part`, `MANIFEST` last), paced copy worker (`backup_max = 1`, `backup_mb_s = 100`), Raft-leader
+  orchestrator (`backup`, `list`, `verify`, `delete`), disaster-recovery `restore-data` + `bkrenc_restore_vol`
+  re-encoding into the target EC stripe before epoch-1 install, offline `backup export`, and `tsdb import --server`.
+- `server/clockinfo.[ch]` (`HBS_CLOCK` section `14`, read-only `adjtimex`, min-RTT 60 s peer offset estimator;
+  `tests/test_clock.c`; P4), `tools/check-alerts.sh` (`dist/alerts/tsdb-cluster.rules.yml`, `tests/alerts/`), and
+  `tools/release-gates.sh` (single-commit manifest runner + `--soak`; P6).
 - `tools/`: CLI and benchmarks. `tests/`: tests; `tests/jepsen/`: the
   fault-injection harness and the `crashfs` LD_PRELOAD power-loss simulator.
 
@@ -1706,6 +1722,7 @@ cgroup, so `nice` does not keep your work out of its way.
   such scans at once each miss or repeat entries without an error (the orphan sweep and a heal listing of one store
   volume did: `test_chunk` `test_list_nested`). The older dup scans of `db->dirfd` and others are not yet audited
   (docs/tasks/dir-scan-dup.md).
+- **Backup pins and restore:** a backup cut is links at P, pinned objects get no MK_GC, restore keeps volume numbers under a new uuid (no change to the format rule, E40).
 - **Versions.** The release version is the file `VERSION` (0.11.0); `tools/check-version.sh` compares it with
   `include/tsdb.h`, the binaries and the manifests of the clients and the connector. A release is cut by
   `docs/release.md`; what 0.9.x and 1.0 promise is `docs/compatibility.md`; the notes are `CHANGELOG.md`.

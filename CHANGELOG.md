@@ -8,6 +8,53 @@ disk format and the wire protocol.
 
 ## [Unreleased]
 
+- **Rolling upgrades, compat triple, and maintenance-window preflight (`P1`, `P2` partial; `src/compat_triple.h`,
+  `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/bkexport.[ch]`, `tools/dump.c`,
+  `tools/check-compat.sh`).**
+  - **Compat triple & cluster version (`p1-triple`, `p1-meta`, `p1-cli`):** folds all disk, metadata snapshot, and
+    peer/client versions into `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`10 14 12`, enforced against
+    component macros by `tools/check-compat.sh` + `tests/data/compat.txt`; printed by `tsdbd --compat` / `tsdb
+    --compat`). `HELLO` v12 (`PL_CL_VERSION = 12`) carries the triple and build string, rejecting mismatches via
+    `F_HELLO_REJECT` with rate-limited logs naming both triples, and heartbeats carry `HBS_BUILD` (section `13`).
+    `INIT` records the triple and `META_LEVEL` (`1`) as the cluster version (`tsdb cluster upgrade check|status|finish`,
+    `META_OP_CLUSTER_VERSION`), exporting `tsdb_cluster_builds_mixed_seconds`.
+  - **Rolling node preparation & state-file preflight (`p1-prepare`, `p1-files`):** `tsdb cluster node prepare PEER N
+    --to FILE [--for 30m] [--cancel]` runs as a resumable Raft-leader duty checking triple, margin `>= 1` in both
+    tiers, and single-node exclusion, draining volume and Raft leaderships off `N`. Startup runs read-only version
+    checks across `NODE` (`version=1`), Raft logs/snapshots, `DISK`, `REPL`, `FNO`, and chunk-store `META`/`EPOCH`,
+    refusing mismatches naming both versions and the maintenance-window message (`STATEVER_WINDOW_MSG`). Adds golden
+    metadata snapshots `tests/data/meta-snap-v13.bin` and `tests/data/meta-snap-v14.bin` verified by `test_meta`.
+  - **Upgrade builds & window carry-over tools (`p2-bump`, `p2-netimp`, `p2-bkexp`):** adds `make upgrade-builds-test`
+    (`TSDB_TEST_BUMP` and `TSDB_TEST_BUMP_FORMAT=disk|meta|peer`), offline `tsdb cluster backup export DIR -o FILE`,
+    and `tsdb import --server HOST:PORT FILE --volume OLD=NAME` (`p2-roll` / `p2-window` Jepsen rolling and window
+    suites remain).
+
+- **Physical incremental backups and disaster-recovery restore (`P3` core; `src/bkcut.[ch]`, `src/bkstore.[ch]`,
+  `src/bkrenc.[ch]`, `server/bkcopy.[ch]`, `server/cbackup.[ch]`, `server/restore.[ch]`).**
+  - **Hard-linked cuts, EC pins, and content-keyed store (`p3-cut`, `p3-copy`, `p3-meta`):** `bk_cut()` captures commit
+    point `P` under `flush_lock`/`publish_lock` and hard-links young `.part`/`.ec` files into `<vol_dir>.bk-<id>/` with
+    checksummed `CUT`. `META_OP_BACKUP_PIN` (`CBACKUP_PIN_MAX_S` (86400 s)) and `ecgc_set_pinned_cb()` hold EC `MK_GC`
+    and sweeps while pinned. `server/bkcopy.c` copies at `backup_max = 1` / `backup_mb_s = 100` into `<dir>/<cluster_uuid>/`
+    (`TARGET`, `LOCK`, deduplicated `files/<xx>/<xxh64>-<size>`, decoded `objects/<oid>.part` verified against cell
+    sums, `v<N>.man`, `meta.snap`, and `MANIFEST` written last).
+  - **Backup CLI, orchestrator, and restore with EC re-encode (`p3-orch`, `p3-rvol`, `p3-renc`):** adds `tsdb cluster
+    backup`, `backup list`, `backup verify`, `backup delete`, and `restore-data` (`META_OP_RESTORE_BEGIN`,
+    `VOLUME_RESTORE`, `RESTORE_END`), preserving volume numbers and names under a new cluster UUID (`restored_from`),
+    importing users (init superuser wins clashes), renewing feed ids, raising `FNO`, setting `gc_suspended = 1`, and
+    re-encoding `objects/<oid>.part` into the target stripe geometry via `bkrenc_restore_vol()` before epoch-1 install
+    (`p3-jc` `backup` nemesis and `p3-salvage` `--from-backup` remain).
+
+- **Cluster alerts, production operator guide, release gates, and R11 benchmarks (`P4`–`P6`, `R11`;
+  `dist/alerts/tsdb-cluster.rules.yml`, `dist/tsdbd-cluster@.service`, `docs/cluster-operations.md`,
+  `docs/benchmarks-cluster.md`, `docs/sizing.md`, `tools/check-alerts.sh`, `tools/release-gates.sh`).** Ships 28
+  Prometheus cluster alert rules + clock metrics (`server/clockinfo.[ch]`, `HBS_CLOCK` section `14`,
+  `tsdb_clock_unsynchronized`, `tsdb_clock_max_error_seconds`, `tsdb_cluster_peer_clock_offset_seconds`) and PromQL/e2e
+  fault verification (`tests/alerts/`), systemd unit + `cluster.properties` + chrony drop-in + unit tests
+  (`tests/distro/units.sh`), `docs/cluster-operations.md` with live runbook scripts (`tests/cluster/runbooks/`),
+  `tools/release-gates.sh` + 72-hour soak harness (`tests/cluster/soak.sh`) + `jepsen_cluster --release-set` across
+  `4+2`, `8+2`, `8+4`, `16+4`, and `replicas=3`, and R11 cluster benchmarks and sizing tables (`docs/benchmarks-cluster.md`,
+  `docs/sizing.md`).
+
 - **Single-server local settled tier (`R15`, production in 0.11.0; `docs/tier.md`).** Single-server databases can now
   settle older partitions onto local erasure-coded chunk stores (or `--single-copy` `1+0` ZFS/RAID/NFS stores) while
   keeping recent partitions, WAL, and `.ec` granule indexes on fast storage. `requires=tier` is now production (no

@@ -8,10 +8,19 @@ Machines and tools: a quiet x86-64 Linux machine with `gcc` 15 or 16, Podman (ne
 
 ## 1. Decide the version
 
-- MAJOR.MINOR.PATCH. Before 1.0, a change of the disk format or the wire protocol is allowed in a minor
-  release and must be in the changelog (docs/compatibility.md); a bug fix is a patch release.
-- Bump `FORMAT_VERSION` or `TSDB_PROTOCOL_VERSION` only for a real change of the format or protocol, and
-  then check that the refusal message and the export/import path of docs/compatibility.md still describe it.
+- MAJOR.MINOR.PATCH. Before 1.0, a change of the disk format, metadata snapshot version, or peer protocol version is
+  allowed in a minor release and must be in the changelog ([compatibility.md](compatibility.md)); a bug fix is a patch
+  release.
+- Bump `FORMAT_VERSION`, `META_SNAP_VERSION`, or `PL_CL_VERSION` only for a real change of the disk format, metadata
+  snapshot, or peer/client protocol, and verify the compat ledger:
+  - Run `tools/check-compat.sh --bin-dir build` (`make check-compat`, part of `make test`) against
+    `tests/data/compat.txt`; if any tracked component macro changed without bumping its compat triple member (`disk`,
+    `meta`, `peer`), bump the triple member and update `tests/data/compat.txt` when the release lands.
+  - Whenever `META_SNAP_VERSION` bumps, generate and commit the golden metadata snapshot
+    `tests/data/meta-snap-v<META_SNAP_VERSION>.bin` (`./build/test_meta --golden tests/data/meta-snap-v14.bin` for the
+    current v14 baseline; `test_meta` fails if `META_SNAP_VERSION` differs from the newest golden in `tests/data/`).
+  - Check that the refusal message (`STATEVER_WINDOW_MSG`) and the maintenance-window / export-import steps of
+    `docs/compatibility.md` still describe the release.
 
 ## 2. Bump the version everywhere
 
@@ -35,8 +44,14 @@ and `build/tsdb --version` print; `make test` runs it too.
 ## 3. Changelog and docs
 
 - `CHANGELOG.md`: move "Unreleased" under the new version with its date; list what changed in plain
-  language (Added, Changed, Fixed, Removed); keep "Known limitations" true; say the format and protocol
-  versions.
+  language (Added, Changed, Fixed, Removed); keep "Known limitations" true; say the format, metadata snapshot, and
+  protocol versions (the compat triple from `tsdbd --compat`).
+- **Maintenance-window paragraph in `CHANGELOG.md`:** whenever any member of the compat triple (`FORMAT_VERSION`,
+  `META_SNAP_VERSION`, or `PL_CL_VERSION`) moved since the previous release, add an explicit maintenance-window
+  paragraph under the release heading stating which member(s) changed, that rolling upgrades are refused across the
+  mismatch (`upgrade check`, `node prepare`, and peer `HELLO` name both triples), and the exact carry-over procedure
+  (`tsdb cluster backup` -> stop all `tsdbd` -> install -> carry data over / converter or `backup export` + `import`
+  -> start -> `tsdb cluster upgrade finish`).
 - Check every line of the changelog entry against the code, not against plans: e.g. each client's protocol
   version (`include/tsdb_protocol.h`, `client/rust/src/protocol.rs`, `client/java/.../Protocol.java`), and
   features the roadmap still lists as to do.
@@ -76,6 +91,9 @@ Before tagging a release that ships cluster changes, run the release-gate suite 
 release commit (`HEAD` or a commit SHA):
 
 ```sh
+tools/check-compat.sh --bin-dir build         # compat triple + component ledger vs tsdbd/tsdb --compat
+make upgrade-builds-test                      # bump/disk/meta/peer build triples & cross-triple refusals
+make upgrade-test-long                        # full rolling + window upgrade gate across all geometries (once p2-roll/p2-window land; see §10.6)
 tools/check-release-ops.sh                    # §14.4/§15.4 alert rules + §14.5/E54 runbook coverage
 tools/release-gates.sh COMMIT --dry-run       # verify matrix completeness and suite targets
 tools/release-gates.sh COMMIT                 # full suite gates + jepsen_cluster matrix (LANES=2, URING_LANES=1)

@@ -34,12 +34,12 @@ What the preview does **not** do yet. Please do not skip this list:
   a cluster volume, named like any volume (`tsdbc_series_at` with the volume's name). A request may go to any
   server ([Writes through any server](#writes-through-any-server)). Logins use the cluster's users, the same on
   every server ([Logins](#logins)).
-- **It is not for production.** The format of the metadata and the peer protocol may change in a later 0.x
-  release. A build of the preview does not talk to a build from before such a change: you start the cluster again
-  with `tsdb cluster init`, you do not upgrade it. This build's metadata is snapshot version 12 (`TME9`), its
-  replication wire version (`RW_VERSION`) is 3, and its peer protocol version (`PL_CL_VERSION`) is 11;
-  a server that finds a state directory or a peer of another version stops, or refuses the peer, with a line naming both
-  versions. A cluster made before a version bump must be made again.
+- **Compatibility and upgrades.** The compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) is
+  `10 14 12` (`tsdbd --compat`). Builds with the exact same triple interoperate and can upgrade rolling one server at a
+  time (`upgrade check`, `node prepare`, `upgrade finish`). Before 1.0, any change to the disk format (`10`), metadata
+  snapshot (`14`, entry magic `TMEB`), or peer protocol (`12`) requires a maintenance window (`backup`, stop all nodes,
+  install, carry data over, start, `upgrade finish`); mismatched peers refuse each other at `HELLO` and mismatched state
+  directories refuse at startup, naming both versions.
 
 Why ship it then? The group is the part everything else stands on, and it is the part that is hardest to get right.
 It has its own simulator, a checker and fault tests, and now you can run it yourself. What comes next is at the
@@ -675,6 +675,177 @@ node 3: declared destroyed (final)
 volume 1 (metrics): 0 lost objects dropped
 ```
 
+## Rolling upgrades, backups, and restore
+
+The outputs below come from a live 3-node cluster run (`build/tsdbd --io epoll`, `--port 0 --peer-port 0 --port-file`),
+with addresses and target paths shown as neutral examples (`10.0.0.1:7420` client port, `10.0.0.1:7421` peer port,
+`/mnt/backups`).
+
+### Checking compatibility and rolling upgrades (`--compat`, `upgrade`, `node prepare`)
+
+Inspect any `tsdbd` or `tsdb` binary's compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) and
+compare a candidate binary against a running cluster before touching a node:
+
+```sh
+tsdbd --compat
+tsdb --compat
+tsdb cluster upgrade check 10.0.0.1:7421 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
+tsdb cluster upgrade status 10.0.0.1:7421 --secret-file /etc/tsdb/cluster.secret
+```
+
+```
+compat 10 14 12 level 1 build v0.11.0
+compat 10 14 12 level 1 build v0.11.0
+
+cluster compat: 10 14 12 (cluster version 1)
+target  compat: 10 14 12 (level 1, build v0.11.0)
+rolling upgrade possible
+
+cluster compat:  10 14 12
+cluster version: 1 (max level 1)
+mixed builds:    no (0 s)
+prepared:        -
+
+NODE   STATE      BUILD                    COMPAT       LEVEL  RULES      PREPARED  HB_AGE_MS
+1      up         v0.11.0                  10 14 12     1      0x0        -         0
+2      up         v0.11.0                  10 14 12     1      0x0        -         448
+3      up         v0.11.0                  10 14 12     1      0x0        -         448
+```
+
+Prepare one node at a time before stopping it for a rolling upgrade (holding it from automatic `out`, verifying every
+volume it participates in keeps margin >= 1 without it, and moving volume and Raft leaderships off it):
+
+```sh
+tsdb cluster node prepare 10.0.0.1:7421 2 --to /usr/local/bin/tsdbd --for 30m --secret-file /etc/tsdb/cluster.secret
+tsdb cluster upgrade status 10.0.0.1:7421 --secret-file /etc/tsdb/cluster.secret
+```
+
+```
+node 2: prepared for 1800 s (until 1796132746304 ms)
+
+cluster compat:  10 14 12
+cluster version: 1 (max level 1)
+mixed builds:    no (0 s)
+prepared:        node 2 (READY) until 1796132746304 ms (compat 10 14 12)
+
+NODE   STATE      BUILD                    COMPAT       LEVEL  RULES      PREPARED  HB_AGE_MS
+1      up         v0.11.0                  10 14 12     1      0x0        -         0
+2      up         v0.11.0                  10 14 12     1      0x0        yes       203
+3      up         v0.11.0                  10 14 12     1      0x0        -         203
+```
+
+To abort a pending preparation (`--cancel`), or to commit the new cluster version once every non-`OUT`/non-`DESTROYED`
+member reports the new build's level:
+
+```sh
+tsdb cluster node prepare 10.0.0.1:7421 2 --cancel --secret-file /etc/tsdb/cluster.secret
+tsdb cluster upgrade finish 10.0.0.1:7421 --secret-file /etc/tsdb/cluster.secret
+```
+
+```
+node 2: prepare cancelled
+cluster version is already 1 (max level 1): nothing to do
+```
+
+(When a new release raises `META_LEVEL`, `upgrade finish` commits `META_OP_CLUSTER_VERSION` and activates the new
+cluster-wide behaviour; `--without NODE` lets a `DOWN` member be excluded and refused at start if still on the old
+build.)
+
+### Physical incremental backups (`backup`, `backup list|verify|delete`)
+
+Run a physical, incremental backup into a directory mounted at the same path on every server (`/mnt/backups`), then
+inspect, verify offline, or prune backups:
+
+```sh
+tsdb cluster backup 10.0.0.1:7421 --to /mnt/backups --secret-file /etc/tsdb/cluster.secret
+tsdb cluster backup list /mnt/backups
+tsdb cluster backup verify /mnt/backups
+```
+
+```
+backup 1796130977069 started -> /mnt/backups
+  v1: pending (node 0, bytes_copied=0)
+  v2: pending (node 0, bytes_copied=0)
+  v1: done (node 1, bytes_copied=8820)
+  v2: copying (node 2, bytes_copied=0)
+  v2: done (node 2, bytes_copied=434)
+backup 1796130977069 complete (bytes_copied=9254)
+
+id=1796130977069 complete=yes volumes=2 created_ms=1796130977592 format=10
+
+backup 1796130977069 ok: volumes=2 files=13 parts=0 objects=0 bytes=20324
+```
+
+Deleting an old backup (shown below on a separate target containing backup `1796131069410`) removes its manifest and
+mark-and-sweeps unreferenced content keys and objects under `LOCK`:
+
+```sh
+tsdb cluster backup delete /mnt/backups-archive 1796131069410
+tsdb cluster backup list /mnt/backups-archive
+```
+
+```
+backup 1796131069410 deleted: files_swept=4 files_kept=0 objects_swept=0 objects_kept=0
+no backups
+```
+
+### Disaster-recovery restore (`restore-data`)
+
+Restore a verified backup into a freshly initialised cluster with 0 volumes (keeping volume numbers, names, and users
+under a new cluster UUID, re-encoding any settled EC objects into the target geometry, and leaving EC orphan collection
+suspended until you inspect the volume and run `volume gc resume`):
+
+```sh
+tsdb cluster restore-data 10.0.0.1:7421 --from /mnt/backups --secret-file /etc/tsdb/cluster.secret
+tsdb cluster status volumes 10.0.0.1:7421 --secret-file /etc/tsdb/cluster.secret
+tsdb cluster status volume archive 10.0.0.1:7421 --secret-file /etc/tsdb/cluster.secret
+tsdb cluster volume gc resume 10.0.0.1:7421 archive --secret-file /etc/tsdb/cluster.secret
+```
+
+```
+restore started: backup 1796130977069 from e71ba6d9c16df37dfcd4fd72e2547317 (2 volume(s))
+  volume 1 (metrics): pending (leader node 1, P=5)
+  volume 1 (metrics): pending (leader node 1, P=5)
+  volume 2 (archive): pending (leader node 2, P=5)
+  volume 1 (metrics): opening (leader node 1, P=5)
+  volume 2 (archive): opening (leader node 2, P=5)
+  volume 1 (metrics): ready (leader node 1, P=5)
+  volume 2 (archive): ready (leader node 2, P=5)
+restore complete: backup 1796130977069 from e71ba6d9c16df37dfcd4fd72e2547317 (2 volume(s))
+
+vol  name           red         leader epoch isr         margins  health      rebuild            settle
+1    metrics        replicas=3  1      1     1,2,3       2/-      degraded    -                  0
+2    archive        ec=2+1      2      1     1,2         1/1      degraded    -                  0
+
+volume 2 name archive uuid d6ccdd830748d0f9607032368850381f health degraded redundancy ec=2+1
+leader 2 preferred 2 epoch 1 min_isr 1 isr 1,2 isr_version 3 set_version 1
+margins young 1 settled 1 settled_state ok rack_survivable yes
+stripe 1,2,3 stripe_version 1 gc_suspended 1 mixed_class 0
+...
+warnings gc_suspended
+
+volume archive: orphan collection resumed
+```
+
+### Offline backup export and network import (`backup export`, `import --server`)
+
+Turn an offline physical backup into a portable `TSDBDUMP` stream (`backup export`) or stream a `TSDBDUMP` export into
+a running cluster (`import --server`):
+
+```sh
+tsdb cluster backup export /mnt/backups -o /var/lib/tsdb/cluster.tsdbdump
+tsdb import --server 10.0.0.1:7420 /var/lib/tsdb/seed.tsdbdump --volume =metrics
+```
+
+```
+exported backup 1796130977069: 2 volumes, 2 series, 4 rows, 406 bytes in 0.00 s
+imported 1 series (1 created, 0 skipped), 2 rows in 0.97 s (0.0 M rows/s)
+```
+
+(`tsdb import --server` maps standalone export streams whose source volume is empty (`""`) or an absolute path; `backup
+export` streams carrying bare cluster volume names currently import into an embedded directory with
+`tsdb DIR import --volume metrics=/path` while network import support for cluster volume names is pending.)
+
 ## If something goes wrong
 
 - **`cannot connect to ...: Connection refused`**: the server is not running (yet), or the address is wrong. Look at
@@ -759,8 +930,18 @@ file says `PORT PID MPORT PEER_PORT` (`MPORT` is 0 without metrics). Start serve
 | `tsdb cluster volume add PEER NAME [--replicas N] --secret-file F` | Add a cluster volume called `NAME` on `N` servers (default: the cluster's `--replication`), in different racks where it can. Answers with its number. Refused when fewer than `N` members are up and may hold volumes. A name is never used twice. |
 | `tsdb cluster volume add PEER NAME --redundancy ec=K+M --secret-file F` | An erasure-coded volume (K 1 to 16, M 1 to 4): its settled parts are coded K+M across a stripe group of K+M members, each with a chunk store up (`tsdbd --disk PATH[:CLASS]`), which the leader picks once; positions are never renumbered. Its log is kept on M+1 servers and `min_isr` is M. Refused, naming how many members qualify, when fewer than K+M do. `--redundancy replicas=N` is `--replicas N`. `tsdb cluster status` shows `redundancy ec=K+M stripe A,B,... stripe_version V gc_suspended 0\|1`. |
 | `tsdb cluster volume redundancy PEER VOLUME (ec=K+M \| replicas=N \| --cancel) --secret-file F` | Convert an existing replicated volume online between `replicas=N` and `ec=K+M` (K 1..16, M 1..4), or between EC geometries, in five committed phases (`grow -> record -> reencode -> drop -> shrink`). Returns once committed; track progress with `tsdb cluster status volume VOLUME [--json] PEER --secret-file F`. `--cancel` stops a conversion before the `drop` phase (see [Changing volume redundancy online](#changing-volume-redundancy-online)). |
-| `tsdb cluster volume gc resume PEER VOLUME --secret-file F` | Turn the orphan collection of an erasure-coded volume (a name, else a number) back on. A `force-leader` (and a restore, once built) stops it (`gc_suspended 1`), because a chunk that a lost log tail still needs would look like an orphan; resume it once the volume is checked. |
+| `tsdb cluster volume gc resume PEER VOLUME --secret-file F` | Turn the orphan collection of an erasure-coded volume (a name, else a number) back on. A `force-leader` or `restore-data` stops it (`gc_suspended 1`), because a chunk that a lost log tail or retired object still needs would look like an orphan; resume it once the volume is checked. |
 | `tsdb cluster volume salvage PEER VOLUME [--force] --secret-file F` | Drop permanently lost settled `.ec` objects (fewer than `K` positions not on destroyed members) on `VOLUME` (name or number) via committed `MK_DROP_OBJ`, keeping young parts and surviving settled objects intact and resuming writes. Refuses while an `out` holder may still return or a local `settled_` copy exists unless `--force` is given; reports unaccounted log positions if the whole log group is destroyed. |
+| `tsdb cluster upgrade check PEER --to FILE --secret-file F` | Run `FILE --compat` and compare its compat triple against the cluster's (exit 0 rolling possible, 3 window needed). |
+| `tsdb cluster upgrade status PEER [--json] --secret-file F` | Show the cluster compat triple, committed cluster version, mixed-builds duration, prepared member, and per-member builds/triples/levels/rules/heartbeat ages. |
+| `tsdb cluster upgrade finish PEER [--without NODE]... --secret-file F` | Raise the committed cluster version (`META_LEVEL`) once every non-`OUT`/non-`DESTROYED` member (except `--without` `DOWN` nodes) reports the target level. |
+| `tsdb cluster node prepare PEER NODE (--to FILE [--for 30m] \| --cancel) --secret-file F` | Prepare `NODE` one at a time for a rolling upgrade (compat triple check, margin >= 1 check without `NODE`, hold from `OUT`, volume and Raft leadership transfer off `NODE`). |
+| `tsdb cluster backup PEER --to DIR [--volumes L] [--wait S] --secret-file F` | Take a physical, incremental per-volume backup into `DIR` and wait until `BACKUP_DONE` commits. |
+| `tsdb cluster backup list DIR [--cluster-uuid UUID]` | List backups recorded under `DIR` (offline). |
+| `tsdb cluster backup verify DIR [ID] [--cluster-uuid UUID]` | Verify `TARGET`, `MANIFEST`, `meta.snap`, volume manifests, content keys, and decoded parts in `DIR` (offline). |
+| `tsdb cluster backup delete DIR ID [--cluster-uuid UUID]` | Remove backup `ID`'s manifest and mark-and-sweep unreferenced files and objects under `LOCK` (offline). |
+| `tsdb cluster backup export DIR [--cluster-uuid UUID] [--id ID] [--volumes L] -o FILE` | Verify an offline backup in `DIR` and export selected volumes as a portable `TSDBDUMP` stream. |
+| `tsdb cluster restore-data PEER --from DIR [--cluster-uuid UUID] [--id ID] [--redundancy R] --secret-file F` | Restore a verified backup into a freshly initialised empty cluster under a new cluster UUID, keeping volume numbers and names and re-encoding EC objects into the target geometry. |
 | `tsdb cluster status [volumes \| volume V \| disks] [--json] PEER --secret-file F` | Cluster views: summary (`status`), per-volume table (`status volumes`), single-volume detail (`status volume V`), and per-class disk table (`status disks`); `--json` prints stable JSON keys on every view. |
 | `tsdb cluster settings show [--json] PEER --secret-file F` | Print `settings_version` and every cluster setting marked `init-only` or `live`. |
 | `tsdb cluster settings set PEER [--version N] KEY=VALUE... --secret-file F` | Update one or more `live` cluster settings atomically with CAS on `settings_version` (refuses `init-only` keys and stale versions) and propagate them live to every member without restart. |
@@ -823,7 +1004,8 @@ and `--read-barrier` are stored only, and `--mode shared` and `--failover` (the 
 | `--transfer-wait-ms MS` | 2000 | How long a leader drains for a transfer (100 to 60000): the time writes wait, at most, before it goes on as leader. |
 | `--leader-balance-s S` | 0 | 0: off. Otherwise a volume whose first copy (`preferred`) is not its leader is handed back to that copy, by a transfer, once the copy has been in the in-sync set for this long (at most 86400). One transfer at a time on a server and one a second in the cluster; after a failed one the copy is left alone for `S`, doubling up to 10 minutes. Off by default until the pause of a transfer on a busy volume has been measured on real servers (the test-machine figures are in design-cluster.md 3.2). |
 
-The design lists more commands (`restore` and others) that are not built yet; `tsdb cluster` prints what exists.
+`tsdb cluster` with no arguments prints the full command list (including `upgrade`, `node prepare`, `backup`, and
+`restore-data`; restoring individual lost objects via `volume salvage --from-backup` is not yet wired).
 
 ### Changing volume redundancy online
 

@@ -1,10 +1,6 @@
 # tsdb cluster data: erasure coding, 3 replicas, volume moves and failover
 
-Status: implemented through R5–R10 and R12–R15 on main (erasure codec, chunk stores, single-server and cluster settles,
-logical digest, MK_GC, durable DIVERGED, prefetch, degraded-read hedging, margins in STATUS/metrics, R9 failure handling,
-placement/balancer and `sim_place`, R10 re-encode and online redundancy conversion, R12 scrub/repair/heal, R13 device classes
-and `storage.disks`, R14 CLI/metrics/live settings/salvage, and R15 single-server tiers with `storage.tiers`; TOPOLOGY
-margins waiting for protocol 16, R11 benchmarks, and P1–P6 production gates remain unbuilt). Design written on branch `cluster-data-design` on 2026-11-09 from main at 47ae317 (0.10.0),
+Status: implemented through R5–R15 and P1, P3 (core backup/restore), P4–P6 (on `v0.11-int`, with P2 rolling/window Jepsen harnesses `p2-roll`/`p2-window` and P3 `p3-jc`/`p3-salvage` remaining): erasure codec, chunk stores, single-server and cluster settles, logical digest, MK_GC, durable DIVERGED, prefetch, degraded-read hedging, margins in STATUS/metrics, R9 failure handling, placement/balancer and `sim_place`, R10 re-encode and online redundancy conversion, R11 cluster benchmarks and sizing, R12 scrub/repair/heal, R13 device classes and `storage.disks`, R14 CLI/metrics/live settings/salvage, R15 single-server tiers with `storage.tiers`, P1 compat triple / cluster version / `node prepare` / statever, P2 bump builds / `backup export` / `import --server`, P3 physical incremental backup / restore / EC re-encode, P4 cluster Prometheus alerts / clock metrics, P5 operator guide / systemd units / runbook tests, and P6 single-commit release-gate runner / 72 h soak harness; TOPOLOGY margins wait for protocol 16. Design written on branch `cluster-data-design` on 2026-11-09 from main at 47ae317 (0.10.0),
 **revised the same day after two reviews** (durability and consistency; operations and performance at 10-100 TB per
 node): their findings are fixed below or answered with the reason, and §13 lists where. Code references are
 `file:line` at 47ae317 for tsdb (design-cluster.md and design-ha-modes.md as edited on this branch), and at 9c5f97d2
@@ -1091,6 +1087,20 @@ version once each (a header version, a snapshot field, a peer message). Two part
 A short form (one geometry, 5 minutes) runs with the cluster tests of §10.1. From 0.12 on the base is the real
 previous tag, and docs/release.md runs the long form before each tag.
 
+*As built (2026-12-01, `p2-bump`, `p2-netimp`, `p2-bkexp` on `v0.11-int`; `p2-roll` and `p2-window` remain):* `Makefile`
+provides `upgrade-base` (from `git archive $(UPGRADE_BASE)` into `build-upgrade-base/`), `upgrade-builds` (four
+test-only variants under `build-upgrade/{bump,disk,meta,peer}` using `TSDB_TEST_BUMP` for `META_LEVEL = 2` with rule
+bit 0 gated on `cluster_version() >= 2`, and `TSDB_TEST_BUMP_FORMAT=disk|meta|peer`), and `upgrade-builds-test`
+(`tests/upgrade/builds.sh`, verifying compat triples, link/open/`upgrade check`/`node prepare` refusals naming both
+triples and `STATEVER_WINDOW_MSG`, and same-triple `bump` cluster join). Offline export (`tools/bkexport.[ch]`,
+`tsdb cluster backup export`) and network import (`tools/dump.c`, `tsdb import --server`, tested in
+`tests/test_bkexport.c` and `tests/test_netimport.sh`) are built; note that `add_map_net()` in `tools/dump.c`
+currently requires `--volume OLD=NAME` `OLD` to be empty or an absolute path (bare cluster volume names from `backup
+export` work in embedded `tsdb import` via `add_map()` and need `vname_cluster_valid()` in `add_map_net()` for direct
+`--server` carry-over). `jepsen_cluster --nemesis upgrade` (`built=0` in `tests/jepsen/jepsen_cluster.c`), `make
+upgrade-test` / `make upgrade-test-long` (`tools/release-gates.sh` expects `upgrade-test`), and the scripted window
+test remain for `p2-roll` and `p2-window`.
+
 ## 11. Build plan for v0.11.0
 
 Track-days as in design-ha-modes.md §7 (build, review and fix rounds); gate hours are machine time beyond `make test`,
@@ -1112,9 +1122,9 @@ Track-days as in design-ha-modes.md §7 (build, review and fix rounds); gate hou
 | R15 | *2026-11-11* (*built on main*): a single server's local tier (E55, §15.7): `TIERS`, `tsdb DIR tier add/set/lost/salvage/status` with the path and device checks, tier store META with `db_id` (+0.5 from R8 D24), `requires=tier`, objects coded k' + m across stores (R5's codec, R6's cells; mirror, k' + 1, 4+2 by default, `--single-copy`), the settle by `tier_after_s` and by `tier_high_pct` on R7's settle, reverse intent (`settled_` back, D5/D8, +1 from R8 D24), reads by `pread` through the seam with degraded range reads, the local rebuild of a lost store, scrub with repair, the open check and orphan scan, FULL before ENOSPC with the tier metrics and `dist/alerts/tsdb.rules.yml`, followers over a tier (D7, +1.5 from R8 D24) and health domains over tier stores, `fuzz_tiers` *(D24 deferrals from R8: +3 track-days)* | `make jepsen` on one server with a six-store tier on outagefs (kill and power during a settle, EIO and stuck on one store, one store lost and rebuilt, m + 1 lost and salvaged, the tier filling under ingest); fuzz 1 h | 10 | 8-9 (done) |
 | R10 | **Done (2026-11-28, docs/tasks/r10-reencode.md, §6.4; takes R9 D21 `STRIPE_SET` live-object refusal):** single-server & cluster E6 re-encode (`src/ecpolicy.c`, `src/settle.c`, `src/merge.c`, `src/ecswap.c` intent v4, `src/eccold.c`, `src/ecapply.c` intent v5, `src/ecdigest.c`), cluster `MK_UNSETTLE` (14, `src/ecunsettle.c`, intent v5 `U` lines), metadata conversion record + `VOLUME_LIVE_OBJS` + `STRIPE_SET` live-object refusal (`server/meta.[ch]`), Raft-leader 5-phase conversion driver (`server/credund.c`), volume-leader `conv_main` worker with `rebuild_mb_s` pacing and pre-`STRIPE_DROP` retired-position orphan cleanup (`server/chunkpeer_cluster.c`, `src/ecgc.c`), minimum-margin reporting (`server/margins.c`), `tsdb cluster volume redundancy` (`tools/cluster-cli.c`), E38 P1 pause hook (`cluster_versions_mixed`), mutants (`reencode-mutants`, `unsettle-mutants`, `redund-mutants`, `meta_mutants.sh`), and Jepsen (`--tier 6 --reencode`, `jepsen-cluster-r10 --convert`); in 0.11.0 (E33) | `make jepsen --tier 6 --reencode`; `make jepsen-cluster-r10` (`replicas=3:4+2`, `4+2:4+3`, `4+2:replicas=3` under `kill`, `partition`) | 6 | ~10.5 (done) |
 | R11 | Benchmarks (§10.4, NVMe and HDD storage) and the sizing numbers for P5's guide (compute disks, index and rebuild time, m = 4 above 20-30 TB a node), README section, AGENTS.md invariants (the settle cut, chunk fences, `MK_GC`) | the numbers | — | 1-2 |
-| P1 | Versions (E37-E41, §14.1-14.2): the compat triple (`tsdbd --compat`, HELLO, heartbeats, recorded at `init`) and the refusals (peer link, open, a binary older than the cluster version); `CLUSTER_VERSION`, `upgrade check`, `upgrade status` and `upgrade finish`; every behaviour change gated on the cluster version; `node prepare` (triple check, margin check, hold, leadership and Raft-leader hand-off, one at a time); the window message; versioned state files refused on a mismatch; the golden `tests/data/meta-snap-v3.bin` for converters. No reader of older versions and no AGENTS.md change (E40) | meta-soak with members of two builds of one triple (a member held back stands in for the old build); test_server cases | 4 | 3-4 |
-| P2 | Upgrade test (§10.6): `make upgrade-test` with the behaviour-only bump (a rolling upgrade within the formats, the upgrade nemesis in jepsen-cluster) and the format bump (the refusal test across a change, the window procedure) | `make upgrade-test`, long form | 6 | 1-2 |
-| P3 | Backup and restore (E42, §14.3): `BACKUP_PIN`, `cluster backup` (incremental, manifest last), `backup verify`, `restore-data` into a new cluster (new identity, GC suspended, feeds reset), `volume salvage --from-backup` | jepsen-cluster `backup` nemesis with restores compared against the oracle | 6 | 4-5 |
+| P1 | **As built (2026-12-01, 5 tracks: `p1-triple`, `p1-files`, `p1-meta`, `p1-cli`, `p1-prepare`; ~9,251 lines added across code/tests; new files `src/compat_triple.h` 166, `server/statever.h` 36, `server/cupgrade.[ch]` 579, `server/cprepare.[ch]` 778, `tools/check-compat.sh` 197, `tests/data/compat.txt` 52, `tests/test_statever.c` 1,378, `tests/test_check_compat.sh` 77, `tests/data/meta-snap-v13.bin`):** folded compat triple `(10, 14, 12)` (`tsdbd --compat`, `HELLO` v12 + `F_HELLO_REJECT`, `HBS_BUILD` section 13, `check-compat.sh`), `META_LEVEL` as cluster version (`CLUSTER_VERSION`, `upgrade check\|status\|finish`, `tsdb_cluster_builds_mixed_seconds`), `node prepare` Raft-leader duty (`server/cprepare.c`), read-only state-file version preflight (`server/statever.h`), and golden snapshot check in `test_meta`. No reader of older versions and no AGENTS.md format-rule change (E40) | `test_peerlink compat`, `test_statever`, `test_meta` (1,000-seed mixed-level soak + golden), `test_cluster compat\|upgrade\|prepare\|statever`, `upgrade-mutants`, `prepare-mutants` | 4 | 6.0 planned (5 tracks done; was 3-4) |
+| P2 | **Partly built (2026-12-01, 3 of 5 tracks: `p2-bump`, `p2-netimp`, `p2-bkexp`; ~5,958 lines added; new files `tools/bkexport.[ch]` 1,537, `tests/test_bkexport.c` 1,749, `tests/test_netimport.sh` 998, `tests/upgrade/builds.sh` 479):** compile-time `TSDB_TEST_BUMP` / `TSDB_TEST_BUMP_FORMAT=disk\|meta\|peer` builds and `upgrade-builds-test`, `tsdb cluster backup export`, and `tsdb import --server`. **Remaining:** `p2-roll` (`jepsen_cluster --nemesis upgrade`, `make upgrade-test` / `upgrade-test-long`), `p2-window` (window carry-over script), and `vname_cluster_valid()` in `tools/dump.c` `add_map_net()` | `make upgrade-builds-test`, `test_bkexport`, `test_netimport.sh`, `netimp-mutants`; `make upgrade-test` (long form) waits for `p2-roll`/`p2-window` | 6 | ~2.5 done / 5.0 planned (was 1-2) |
+| P3 | **Core built (2026-12-01, 6 of 8 tracks: `p3-cut`, `p3-copy`, `p3-meta`, `p3-orch`, `p3-rvol`, `p3-renc`; ~22,020 lines added; new files `src/bkcut.[ch]` 1,598, `src/bkstore.[ch]` 3,530, `src/bkrenc.[ch]` 905, `server/bkcopy.[ch]` 831, `server/cbackup.[ch]` 1,694, `server/restore.[ch]` 2,896, `tests/test_bkcut.c` 2,013, `tests/test_bkstore.c` 1,584, `tests/data/meta-snap-v14.bin`):** hard-linked cuts at P, `BACKUP_PIN` + `ecgc` pin hook, content-keyed target store (`files/` + decoded `objects/<oid>.part`, `MANIFEST` last), `backup`/`list`/`verify`/`delete`, `restore-data` (new UUID, kept volume numbers, `gc_suspended`, feed renewal), and pure-engine EC re-encode (`src/bkrenc.c`). **Remaining:** `p3-jc` (`jepsen_cluster --nemesis backup`) and `p3-salvage` (`volume salvage --from-backup`) | `test_bkcut` (crashfs + mutants), `test_bkstore` (crashfs + mutants), `test_cluster backup\|restore\|restoreec`, `restore-mutants`; `jepsen-cluster backup` waits for `p3-jc` | 6 | ~9.5 done / 10.5 planned (was 4-5) |
 | P4 | Alerts (E43, §14.4): `dist/alerts/tsdb-cluster.rules.yml`, the metrics they need (docs/metrics.md), a test per rule | the rule tests | — | 1-2 |
 | P5 | The production operator guide (E44, §14.5): `docs/cluster-operations.md`, systemd units in `dist/`, runbook scripts in `tests/cluster/runbooks/` | the runbook tests | 3 | 3-4 |
 | P6 | Release gates (E45) on the release commit: jepsen-cluster's full set on all four geometries and `replicas=3` (§10.3), with the device-class cases of R13 (*2026-11-11*), the 72-hour soak (§10.5), the upgrade test, the reviews, and the fixes they find | the gates themselves | 98 (26 + 72) | 2-4 |
@@ -1250,6 +1260,24 @@ The procedure, which the guide's upgrade runbook runs (E44):
 The Raft core's messages travel inside peer messages, so a sync of `src/raft` that changes `raft_wire`'s encoding is a
 peer protocol change under the same rule: a window upgrade. The upgrade test (§10.6) covers it.
 
+*As built (2026-12-01, P1: `src/compat_triple.h`, `server/peerlink.[ch]`, `server/cluster.c`, `server/meta.[ch]`,
+`server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/check-compat.sh`, `tests/data/compat.txt`):* every build folds
+all disk, metadata, and wire/client versions into the three-integer compat triple `{FORMAT_VERSION, META_SNAP_VERSION,
+PL_CL_VERSION}` (`10 14 12`, enforced against component macros by `tools/check-compat.sh` in `make test`; `tsdbd
+--compat` and `tsdb --compat` print `compat 10 14 12 level 1 build <ver>`). Peer handshakes (`PL_CL_VERSION = 12`
+`HELLO`) carry the triple and printable build string, refuse mismatches with `F_HELLO_REJECT` and rate-limited logs
+naming both triples (`1/min` per peer), and heartbeats carry `HBS_BUILD` (section `13` via `creport_section()`) with
+triple, `max_level`, build string, and `rules_mask`. `INIT` records `triple[3]` and `META_LEVEL` (`1`) as
+`meta_state.level`; `CLUSTER_VERSION` (`tsdb cluster upgrade finish [--without NODE...]`, `server/cupgrade.c`) raises
+it only after every non-`OUT`/non-`DESTROYED` member (except `--without` `DOWN` nodes) reports `max_level >= target` in
+a fresh heartbeat, fails stop on apply if `META_LEVEL < target`, and refuses snapshots/copies above `META_LEVEL`.
+`cluster_builds_mixed()` drives `tsdb_cluster_builds_mixed_seconds` (and `cluster_versions_mixed()` pauses R10
+conversions). `tsdb cluster node prepare PEER N --to FILE [--for 30m] [--cancel]` is a resumable Raft-leader duty
+(`server/cprepare.c`): it verifies `FILE --compat` (5 s timeout), checks no other node is prepared and every volume
+holding `N` retains margin `>= 1` in both tiers without `N`, drains `N`'s volume leaderships via R4 planned transfers,
+hands off Raft leadership via `raft_transfer()`, keeps R4 leader balance (`server/balance.c`) off `N`, and clears
+automatically once `N` rejoins with a higher incarnation and returns to every ISR and stripe group (or at `until_ms`).
+
 ### 14.2 A format change: the maintenance window (E39, E40)
 
 What an operator does when `upgrade check` or `node prepare` refuses, or when the release's CHANGELOG says the disk
@@ -1269,7 +1297,23 @@ Nothing was held or stopped. Then:
 A server that starts on a directory of another format refuses and names both versions; a server that links to a peer
 of another triple is refused at HELLO; neither damages data, so a skipped step is found at start. The format
 freezes at 1.0 (AGENTS.md), after which this section is revisited. Golden files of each released snapshot version
-(`tests/data/meta-snap-v3.bin`) are kept for the converters a release ships.
+(`tests/data/meta-snap-v14.bin`) are kept for the converters a release ships.
+
+*As built (2026-12-01, P1/P2: `server/statever.h`, `tools/bkexport.[ch]`, `tools/dump.c`, `tests/data/meta-snap-v14.bin`):*
+per-server startup runs read-only version preflight checks (`server/statever.h`) across `<state-dir>/NODE` (`version=1`;
+unversioned pre-0.11.0 files refused), snapshot/copy/install/`raft/log-*`/`raft/hard`, `<disk>/DISK`, `REPL`, `FNO`,
+and chunk-store `META`/`EPOCH` before opening or writing anything, failing exit 1 with both versions and
+`STATEVER_WINDOW_MSG` (`tests/test_statever.c`). `test_meta --golden` generates and verifies
+`tests/data/meta-snap-v14.bin` (alongside P1's `meta-snap-v13.bin`), failing if `META_SNAP_VERSION` differs from the
+newest golden. For window carry-over without a binary converter, the old binary runs `tsdb cluster backup export DIR
+-o FILE` (`tools/bkexport.c`: verifies the backup offline, checks `FORMAT_VERSION` and `META_SNAP_VERSION`, materializes
+each volume read-only at `P` into a private `mkdtemp` scratch dir with decoded `.part` files and WAL capped at `P`,
+and streams `TSDBDUMP`) and the new CLI runs `tsdb import --server HOST:PORT FILE --volume OLD=NAME` (`tools/dump.c`,
+`SERIES_CREATE`, `INSERT_VALUES`, `STATE`, `SET_RETENTION`). Because `TSDBDUMP` is logical (~10 M rows/s, with ~80 G
+rows per TB of node data, or days to weeks at 10–100 TB/node), export/import is suited to test and small clusters;
+production format changes in 0.12+ will ship offline converters. (On `v0.11-int`, `add_map_net()` in `tools/dump.c`
+still checks `vpath_valid()` without `vname_cluster_valid()`, so direct `import --server` of `backup export` streams
+needs that one-line fix before `p2-window`.)
 
 ### 14.3 Backup and restore (E42)
 
@@ -1283,6 +1327,26 @@ clients' cached topologies refuse each other). What a restore loses is everythin
 the source replays it if it still holds it. `volume salvage --from-backup` is the partial case: objects of a volume
 reported lost (E15) are put back by oid from the newest backup that holds them, and only the rows written after that
 backup's P in those partitions are gone (objects the backup lacks are dropped by `MK_DROP_OBJ`, as in E15).
+
+*As built (2026-12-01, P3: `src/bkcut.[ch]`, `src/bkstore.[ch]`, `src/bkrenc.[ch]`, `src/ecgc.c`, `src/ecgcmk.c`,
+`server/bkcopy.[ch]`, `server/cbackup.[ch]`, `server/restore.[ch]`, `server/meta.[ch]`):* `bk_cut()` captures commit
+point `P` under `flush_lock > publish_lock` without I/O, hard-links young `.part` and `.ec` files into
+`<vol_dir>.bk-<id>/` with checksummed `CUT` (retried on concurrent merge/eviction, stale cuts cleaned at open).
+`META_OP_BACKUP_PIN(volume, id, P, expires_ms)` pins EC volumes on the metadata state machine (`CBACKUP_PIN_MAX_S`
+(86400 s)), and `ecgc_set_pinned_cb()` / `ecgc_volume_pinned()` in `src/ecgc.c`/`src/ecgcmk.c` suppress `MK_GC` emission, chunk
+deletes, and orphan/release sweeps while pinned. `server/bkcopy.c` copies one volume at a time (`backup_max = 1`,
+paced by `backup_mb_s = 100`) into `src/bkstore.c`'s target layout under `<dir>/<cluster_uuid>/` (`TARGET`, `LOCK`,
+content-keyed `files/<xx>/<xxh64>-<size>`, immutable decoded `objects/<oid>.part` verified against encode-time cell
+sums and `object_xxh64`, `backups/<id>/v<N>.man`, `meta.snap`, and checksummed `MANIFEST` written last; offline
+`backup list`, `backup verify`, and mark-and-sweep `backup delete`). The Raft-leader duty (`server/cbackup.c`) sends
+`CL_VOLCMD_BACKUP`, retries lost workers with fresh cuts, resumes across Raft failovers, expires pins, and exports
+`tsdb_cluster_backup_{last_complete_seconds,bytes_total,volumes_failed_total}`. `tsdb cluster restore-data --from DIR`
+(`server/restore.c`) verifies offline first, requires a freshly initialized cluster with 0 volumes, preserves volume
+numbers and names under the new cluster UUID (`restored_from`, keeping init superuser on user clash), sets
+`gc_suspended = 1`, renews `FEED`/`FEEDSLOTS` ids, raises `FNO`, and installs epoch-1 images via `snap_install` while
+`src/bkrenc.c` (`bkrenc_restore_vol`) re-encodes `objects/<oid>.part` across all `k'+m` target stripe positions with
+fences and cell sums before install. `jepsen-cluster --nemesis backup` (`p3-jc`) and `volume salvage --from-backup`
+(`p3-salvage`) remain.
 
 ### 14.4 Monitoring and alerts (E43)
 
