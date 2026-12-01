@@ -34,6 +34,8 @@ directory) and `path`.
 | `tsdb_io_backend_info{backend}` | gauge | `io_uring` or `epoll` |
 | `tsdb_role_info{role}` | gauge | `writer`, `read-only` or `follower` |
 | `tsdb_start_time_seconds` | gauge | Unix time of the start |
+| `tsdb_clock_unsynchronized` | gauge | 1 when the local kernel clock reports unsynchronized (`adjtimex` `STA_UNSYNC` or `TIME_ERROR`), else 0 (exported on every Linux server; omitted where unavailable) |
+| `tsdb_clock_max_error_seconds` | gauge | local kernel clock maximum error bound in seconds (`adjtimex` `maxerror`; exported on every Linux server; omitted where unavailable) |
 | `tsdb_rows` | gauge | rows in parts on disk (merges drop overwritten ones later) |
 | `tsdb_disk_bytes` | gauge | size of the part files |
 | `tsdb_parts`, `tsdb_partitions`, `tsdb_granules` | gauge | parts, time partitions with parts, granules |
@@ -123,10 +125,13 @@ Gauges for volumes this server does **not** hold (not listed in the volume's rep
 | `tsdb_cluster_raft_commit_lag` | gauge | metadata Raft entries committed ahead of this server's applied index | `tsdb_cluster_raft_commit_lag > 100` (slow metadata apply) |
 | `tsdb_cluster_raft_quorum` | gauge | 1 while metadata Raft quorum holds from this server's view (leader holds check-quorum lease, or non-leader holds a valid read lease), else 0 | **P4 alert (`TsdbClusterQuorumLost`, page):** `tsdb_cluster_raft_quorum == 0` |
 | `tsdb_cluster_member_state{node}` | gauge | cluster member state in the metadata copy: `0` up, `1` down, `2` draining, `3` out, `4` destroyed | `count(tsdb_cluster_member_state == 1 and on() tsdb_cluster_raft_leader == 1)` (members down) |
+| `tsdb_cluster_peer_clock_offset_seconds{peer}` | gauge | estimated wall-clock offset of peer minus local clock in seconds from the minimum-RTT `HBS_CLOCK`/`HB_ACK` round-trip sample over the last 60 s (absent when stale or peer does not emit `HBS_CLOCK`; STATUS `peer.<id>.clock_offset_ms`) | **P4 alert (`TsdbClockOffsetHigh`, warning):** `abs(tsdb_cluster_peer_clock_offset_seconds) > 0.25` |
 | `tsdb_cluster_volume_role{volume}` | gauge | per held volume: this server's role: `1` owner (leader), `2` standby (in ISR), `3` follower (out of ISR or learner) | `sum by (volume) (tsdb_cluster_volume_role == 1) != 1` (missing or duplicate leader) |
 | `tsdb_cluster_volume_epoch{volume}` | gauge | per held volume: current leadership epoch | `changes(tsdb_cluster_volume_epoch[15m]) > 1` (volume failovers) |
 | `tsdb_cluster_volume_isr_size{volume}` | gauge | per held volume: current in-sync replica count | `tsdb_cluster_volume_isr_size < tsdb_cluster_volume_min_isr` (writes refused) |
 | `tsdb_cluster_volume_min_isr{volume}` | gauge | per held volume: configured `min_isr` | `tsdb_cluster_volume_isr_size - tsdb_cluster_volume_min_isr` (ISR headroom) |
+| `tsdb_cluster_volume_replicas{volume}` | gauge | per held volume: target log replica count (excluding learners and in-flight move replacements) | **P4 alert (`TsdbVolumeYoungMarginDegraded`, ticket):** `tsdb_cluster_volume_young_margin < tsdb_cluster_volume_replicas - 1` |
+| `tsdb_cluster_volume_ec_m{volume}` | gauge | per held volume: minimum active erasure-coding parity count `m` across live/converting/mixed EC geometries (`0` when no EC geometry is active) | **P4 alert (`TsdbVolumeSettledMarginDegraded`, ticket):** `tsdb_cluster_volume_settled_margin < tsdb_cluster_volume_ec_m` |
 | `tsdb_cluster_volume_young_margin{volume}` | gauge | per held volume: young-tier fault-tolerance margin (`isr_size - 1`; omitted for shared volumes) | **P4 alert (`TsdbVolumeYoungMarginZero`, page; `TsdbVolumeYoungMarginDegraded`, ticket):** `tsdb_cluster_volume_young_margin <= 0` |
 | `tsdb_cluster_volume_settled_margin{volume}` | gauge | per held EC volume: settled-tier fault-tolerance margin (`present stripe positions - k`; omitted for non-EC volumes) | **P4 alert (`TsdbVolumeSettledMarginZero`, page; `TsdbVolumeSettledMarginDegraded`, ticket):** `tsdb_cluster_volume_settled_margin <= 0` |
 | `tsdb_cluster_volume_health{volume}` | gauge | per held volume: local health: `0` ok, `1` local_fault (fail-stopped or diverged), `2` domain_fault, `3` damaged (young-part or `.ec` file damage found by scrub) | **P4 alert (`TsdbVolumeLocalFault`, page):** `tsdb_cluster_volume_health != 0` |

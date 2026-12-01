@@ -75,6 +75,7 @@ struct margins {
     bool young_na;  /* a shared volume: no young margin */
     int settled;    /* present positions - k (MARGIN_TIER_NONE: 0) */
     uint8_t tier;   /* enum margin_tier */
+    uint8_t ec_m;   /* minimum EC parity m across active settled geometries (0 when MARGIN_TIER_NONE) */
     uint8_t present, away, destroyed; /* positions of the stripe group (an EC volume) */
 };
 

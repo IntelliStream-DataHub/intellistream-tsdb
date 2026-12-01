@@ -405,6 +405,7 @@ struct cluster_copy_vol {
     struct cluster_copy_rep {
         uint32_t node;
         uint8_t learner;
+        uint32_t replaces; /* non-zero while replacing another replica during VOLUME_MOVE (D10) */
     } rep[META_REPLICAS_MAX]; /* in record order */
     uint32_t nisr;
     uint32_t isr[META_REPLICAS_MAX]; /* node ids, ascending */
@@ -666,6 +667,15 @@ struct cluster_metrics_snap {
     uint64_t out_guard_passed; /* cluster_out_guard_passed() */
 };
 void cluster_metrics_get(struct cluster_metrics_snap *out);
+
+/* P4 (p4-clock): per-peer wall-clock offset estimate (peer wall clock minus local wall clock, corrected by RTT/2,
+ * minimum-RTT sample over the last 60 s). Thread-safe; returns entries written (ascending by peer id, excluding self). */
+struct cluster_peer_clock {
+    uint32_t peer;
+    int64_t offset_ns;
+    uint64_t rtt_ns;
+};
+size_t cluster_peer_clock_offsets(struct cluster_peer_clock *out, size_t cap);
 /* Parses a STATUS body; `image` points into it, `heard` is allocated (cluster_status_free). 0 or -1. */
 int cluster_status_parse(const uint8_t *body, size_t len, struct cluster_status *st);
 void cluster_status_free(struct cluster_status *st);
