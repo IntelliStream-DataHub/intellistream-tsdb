@@ -14,7 +14,11 @@ Contents
   tests/               the test suite of this build; tests/run-tests.sh runs it (libcrashfs.so there is a
                        test-only shim that fails a write on purpose; nothing else loads it)
   systemd/tsdbd.service
-  systemd/tsdbd.properties   the settings the unit reads (/etc/tsdb/tsdbd.properties)
+  systemd/tsdbd.properties         the settings the unit reads (/etc/tsdb/tsdbd.properties)
+  systemd/tsdbd-cluster@.service   templated systemd unit for cluster servers (instance %i)
+  systemd/cluster.properties       cluster settings template (/etc/tsdb/%i.properties)
+  chrony/tsdb.conf                 chrony drop-in bounding clock slew to 500 ppm (/etc/chrony.d/tsdb.conf)
+  alerts/                          Prometheus alert rules
   BUILDINFO            version, build id, the source repository, zstd and liburing versions, compiler, glibc
   LICENSE, NOTICE      the server, the engine (lib/libtsdb.a) and the tools: GNU AGPL, version 3 only
   LICENSES/, LICENSING.md
@@ -89,3 +93,29 @@ Install
   runs unconfined (unconfined_service_t): no tsdb policy exists, so none
   confines it; the systemd sandboxing in the unit (ProtectSystem=strict, ...)
   is what limits it.
+
+Cluster install
+  For a shared-nothing cluster, install the binaries and create the tsdb user
+  as above on every server, then:
+
+    install -m 644 chrony/tsdb.conf /etc/chrony.d/tsdb.conf && systemctl restart chronyd
+    install -d /etc/tsdb
+    # Run once on one host and copy /etc/tsdb/cluster.secret (mode 0600, tsdb:tsdb) to every server:
+    tsdb cluster secret /etc/tsdb/cluster.secret && chown tsdb:tsdb /etc/tsdb/cluster.secret
+    # Initialise each data disk (nvme for WAL/young parts; hdd or ssd for settled chunks):
+    chown tsdb:tsdb /mnt/nvme0 /mnt/hdd0
+    runuser -u tsdb -- /usr/local/bin/tsdb disk init /mnt/nvme0:nvme
+    runuser -u tsdb -- /usr/local/bin/tsdb disk init /mnt/hdd0:hdd
+    install -m 644 systemd/cluster.properties /etc/tsdb/node1.properties   # edit addresses and storage.disks
+    install -m 644 systemd/tsdbd-cluster@.service /etc/systemd/system/
+    # Add ReadWritePaths= for storage.disks (`systemctl edit tsdbd-cluster@node1`):
+    systemctl daemon-reload && systemctl enable --now tsdbd-cluster@node1
+
+  The templated unit keeps the metadata state directory on the local OS disk
+  (StateDirectory=tsdb/%i -> /var/lib/tsdb/%i; never restore it from a backup)
+  and stops restarting after 3 failures in 600 s so a failing disk does not
+  loop. Once the servers are running, run `tsdb cluster init PEER --secret-file
+  /etc/tsdb/cluster.secret --superuser admin --password-file ...` on the first
+  node and `tsdb cluster node add` for each remaining node. See
+  docs/cluster-operations.md in the source repository for sizing, day-2
+  operations, dead disk/node recovery, rolling upgrades, backups, and alerts.
