@@ -16,7 +16,7 @@ rb_dump_logs() {
     fi
     if [ -n "${RUNBOOK_CLUSTER_DIR:-}" ] && [ -d "$RUNBOOK_CLUSTER_DIR" ]; then
         local lf
-        for lf in "$RUNBOOK_CLUSTER_DIR"/n*/log; do
+        for lf in "$RUNBOOK_CLUSTER_DIR"/n*/log "$RUNBOOK_CLUSTER_DIR"/new/n*/log; do
             [ -f "$lf" ] || continue
             echo "--- $lf (last 15 lines) ---" >&2
             tail -n 15 "$lf" >&2
@@ -60,7 +60,7 @@ rb_cleanup() {
     fi
     local pf pid
     if [ -n "${RUNBOOK_CLUSTER_DIR:-}" ] && [ -d "$RUNBOOK_CLUSTER_DIR" ]; then
-        for pf in "$RUNBOOK_CLUSTER_DIR"/n*/pid; do
+        for pf in "$RUNBOOK_CLUSTER_DIR"/n*/pid "$RUNBOOK_CLUSTER_DIR"/new/n*/pid; do
             [ -f "$pf" ] || continue
             pid=$(cat "$pf" 2>/dev/null || true)
             rb_stop_pid "$pid"
@@ -126,10 +126,38 @@ rb_start_node() {
     local io_args=()
     if [ -n "${TSDBD_IO:-}" ]; then
         io_args=(--io "$TSDBD_IO")
+    elif [ "$n" -ge 3 ]; then
+        io_args=(--io epoll)
     fi
     "$B/tsdbd" --cluster --no-auth \
         --state-dir "$ndir/state" \
         --disk "$ndir/nvme:nvme" --allow-shared-device \
+        --rack "rack$n" \
+        --cluster-secret-file "$RUNBOOK_CLUSTER_DIR/secret" \
+        --port 0 --peer-port 0 --port-file "$ndir/port" \
+        --exit-with-parent="$parent" \
+        ${io_args[@]+"${io_args[@]}"} "$@" >>"$ndir/log" 2>&1 &
+    local pid=$!
+    echo "$pid" > "$ndir/pid"
+    RB_PIDS+=("$pid")
+    rb_wait_port_file "$ndir/port" "$pid"
+}
+
+rb_start_node_custom() {
+    local n="$1"
+    shift
+    local ndir="$RUNBOOK_CLUSTER_DIR/n$n"
+    local parent="${RUNBOOK_PARENT_PID:-$BASHPID}"
+    mkdir -p "$ndir/state"
+    local io_args=()
+    if [ -n "${TSDBD_IO:-}" ]; then
+        io_args=(--io "$TSDBD_IO")
+    elif [ "$n" -ge 3 ]; then
+        io_args=(--io epoll)
+    fi
+    "$B/tsdbd" --cluster --no-auth \
+        --state-dir "$ndir/state" \
+        --allow-shared-device \
         --rack "rack$n" \
         --cluster-secret-file "$RUNBOOK_CLUSTER_DIR/secret" \
         --port 0 --peer-port 0 --port-file "$ndir/port" \
@@ -299,4 +327,28 @@ target = int(sys.argv[1])
 assert v["leader"] == target, v
 ' "$target" || rb_die "expected volume $vol_name leader == $target after transfer"
     rb_check_data 127.0.0.1 "$(rb_cport "$target")" "$RUNBOOK_ORACLE_DIR/data.rowbinary"
+}
+
+rb_wait_ec_settled() {
+    local peer="$1" sec="$2" vol="$3" attempts="${4:-200}"
+    local st
+    for _ in $(seq "$attempts"); do
+        if find "$RUNBOOK_CLUSTER_DIR" -path "*/v1/*.ec" 2>/dev/null | grep -q .; then
+            st=$("$B/tsdb" cluster status volume "$vol" --json "$peer" --secret-file "$sec" 2>/dev/null || true)
+            if [ -n "$st" ] && printf '%s\n' "$st" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+v = d.get("volume") or {}
+sb = v.get("settle_backlog") or {}
+sys.exit(0 if v.get("health") == "ok" and (sb.get("keys_waiting") or 0) == 0 else 1)
+' 2>/dev/null; then
+                if ! find "$RUNBOOK_CLUSTER_DIR"/n*/nvme*/v1 -maxdepth 1 -name 'p[0-9]*.part' \
+                    2>/dev/null | grep -q .; then
+                    return 0
+                fi
+            fi
+        fi
+        sleep 0.2
+    done
+    rb_die "timed out waiting for volume '$vol' to settle .ec parts"
 }

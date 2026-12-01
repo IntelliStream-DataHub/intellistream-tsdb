@@ -731,6 +731,8 @@ def eval_ast(node, t_eval, snapshot, history):
             if rk == "scalar":
                 return ("scalar", abs(rv))
             return ("vector", [(lbls, abs(v)) for lbls, v in rv])
+        if fname == "time":
+            return ("scalar", float(t_eval))
         if fname == "clamp_min":
             rk, rv = eval_ast(args[0], t_eval, snapshot, history)
             mk, mv = eval_ast(args[1], t_eval, snapshot, history)

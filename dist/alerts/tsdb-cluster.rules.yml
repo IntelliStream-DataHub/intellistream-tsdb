@@ -399,19 +399,33 @@ groups:
             minutes. Check chrony/ntpd status before clock drift affects read leases.
           runbook: "docs/cluster-operations.md#alert-clock-unsynchronized"
 
-# ----------------------------------------------------------------------------
-# Pending v0.11.0 alert rules (metrics exported by parallel tracks; caught by
-# `tools/check-alerts.sh --release` until uncommented/implemented):
-#
-# 1. Track p1-cli (docs/design-cluster-data.md E38, §14.4):
-#    - alert: TsdbVersionsMixed
-#      severity: ticket
-#      condition: cluster members running mixed build versions for > 24h (`for: 24h`, `tsdb_cluster_builds_mixed_seconds`)
-#      runbook: "docs/cluster-operations.md#alert-versions-mixed"
-#
-# 2. Track p3-orch (docs/design-cluster-data.md E42, §14.4):
-#    - alert: TsdbBackupOverdue
-#      severity: ticket
-#      condition: time since last complete cluster backup exceeds schedule (default > 26h, `tsdb_cluster_backup_*`)
-#      runbook: "docs/cluster-operations.md#alert-backup-overdue"
-# ----------------------------------------------------------------------------
+      - alert: TsdbVersionsMixed
+        expr: tsdb_cluster_builds_mixed_seconds > 86400
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb cluster members running mixed build versions on {{ $labels.instance }}"
+          description: >-
+            Cluster members reported mixed build versions via HBS_BUILD for {{ $value }}s (> 86400s /
+            24h). Finish the rolling upgrade (`tsdb cluster upgrade finish`) before starting redundancy
+            conversions.
+          runbook: "docs/cluster-operations.md#alert-versions-mixed"
+
+      - alert: TsdbBackupOverdue
+        expr: >-
+          (
+            (tsdb_cluster_backup_last_complete_seconds > 0 and (time() - tsdb_cluster_backup_last_complete_seconds) > 26 * 3600)
+            or
+            (tsdb_cluster_backup_last_complete_seconds == 0 and (time() - tsdb_start_time_seconds) > 26 * 3600)
+          )
+          and (tsdb_cluster_raft_leader == 1)
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "tsdb cluster backup is overdue on Raft leader {{ $labels.instance }}"
+          description: >-
+            No complete cluster backup has finished within the 26-hour schedule window on Raft leader
+            {{ $labels.instance }}. Check scheduled backup jobs and run `tsdb cluster backup`.
+          runbook: "docs/cluster-operations.md#alert-backup-overdue"

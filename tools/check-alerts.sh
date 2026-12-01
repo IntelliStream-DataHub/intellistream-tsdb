@@ -598,9 +598,9 @@ run_selftest() {
     local tmp="$_selftest_tmp"
     trap cleanup_selftest EXIT
 
-    echo "check-alerts: selftest: baseline validation (PyYAML if present + pure-Python parser)"
-    validate_structural "$RULES" "$METRICS" "$OPS" "$TESTS_DIR" "0" "0" >/dev/null
-    validate_structural "$RULES" "$METRICS" "$OPS" "$TESTS_DIR" "0" "1" >/dev/null
+    echo "check-alerts: selftest: baseline validation (PyYAML if present + pure-Python parser, --release)"
+    validate_structural "$RULES" "$METRICS" "$OPS" "$TESTS_DIR" "1" "0" >/dev/null
+    validate_structural "$RULES" "$METRICS" "$OPS" "$TESTS_DIR" "1" "1" >/dev/null
 
     echo "check-alerts: selftest (a): missing runbook annotation must fail"
     python3 - "$RULES" "$tmp/missing_runbook.yml" <<'PY'
@@ -631,9 +631,27 @@ PY
     fi
 
     echo "check-alerts: selftest (c): --release must catch missing pending §14.4 alerts"
+    python3 - "$RULES" "$tmp/pending_rules.yml" <<'PY'
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    lines = fh.readlines()
+out = []
+commenting = False
+for ln in lines:
+    if ln.lstrip().startswith("- alert: TsdbVersionsMixed") or ln.lstrip().startswith("- alert: TsdbBackupOverdue"):
+        commenting = True
+    elif commenting and ln.lstrip().startswith("- alert:"):
+        commenting = False
+    if commenting:
+        out.append("# PENDING: " + ln)
+    else:
+        out.append(ln)
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    fh.writelines(out)
+PY
     local rel_err=""
-    if rel_err=$(validate_structural "$RULES" "$METRICS" "$OPS" "$TESTS_DIR" "1" "1" 2>&1); then
-        echo "check-alerts: selftest FAIL: --release unexpectedly passed with pending alerts absent" >&2
+    if rel_err=$(validate_structural "$tmp/pending_rules.yml" "$METRICS" "$OPS" "$TESTS_DIR" "1" "1" 2>&1); then
+        echo "check-alerts: selftest FAIL: --release unexpectedly passed with pending alerts commented out" >&2
         exit 1
     fi
     case "$rel_err" in

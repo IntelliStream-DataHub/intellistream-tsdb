@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# PromQL unit tests for mixed build versions and overdue cluster backup rules.
+rule_files:
+  - ../../dist/alerts/tsdb-cluster.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # db1 crosses 86400s at t=3m -> pending until t=7m, fires at t=8m (for: 5m).
+      # db2 stays at 86400s -> quiet.
+      - series: 'tsdb_cluster_builds_mixed_seconds{job="tsdb",instance="db1"}'
+        values: '86400x2 86401x10'
+      - series: 'tsdb_cluster_builds_mixed_seconds{job="tsdb",instance="db2"}'
+        values: '86400x13'
+
+    alert_rule_test:
+      # TsdbVersionsMixed (for: 5m): quiet at 2m (86400 <= 86400) and 7m (4m < for: 5m), fires at 8m on db1 only.
+      - eval_time: 2m
+        alertname: TsdbVersionsMixed
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: TsdbVersionsMixed
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: TsdbVersionsMixed
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+            exp_annotations:
+              summary: "tsdb cluster members running mixed build versions on db1"
+              description: "Cluster members reported mixed build versions via HBS_BUILD for 86401s (> 86400s / 24h). Finish the rolling upgrade (`tsdb cluster upgrade finish`) before starting redundancy conversions."
+              runbook: "docs/cluster-operations.md#alert-versions-mixed"
+
+  - interval: 5m
+    input_series:
+      # 5m sample spacing stays within Prometheus 5m lookback delta at 1m evaluation_interval.
+      # 26h = 93600s; db1 last backup at t=3600s (1h) crosses 26h age at t=27h0m+1m = 1621m -> fires at 1626m (for: 5m).
+      # db2 is not Raft leader (0) -> quiet.
+      # db3 has never completed a backup (0), started at t=90000s (25h) -> age < 26h at 1626m -> quiet.
+      # db4 has never completed a backup (0), started at t=0s -> crosses 26h age at t=1561m -> fires at 1566m (for: 5m).
+      - series: 'tsdb_cluster_backup_last_complete_seconds{job="tsdb",instance="db1"}'
+        values: '3600x330'
+      - series: 'tsdb_start_time_seconds{job="tsdb",instance="db1"}'
+        values: '0x330'
+      - series: 'tsdb_cluster_raft_leader{job="tsdb",instance="db1"}'
+        values: '1x330'
+      - series: 'tsdb_cluster_backup_last_complete_seconds{job="tsdb",instance="db2"}'
+        values: '3600x330'
+      - series: 'tsdb_start_time_seconds{job="tsdb",instance="db2"}'
+        values: '0x330'
+      - series: 'tsdb_cluster_raft_leader{job="tsdb",instance="db2"}'
+        values: '0x330'
+      - series: 'tsdb_cluster_backup_last_complete_seconds{job="tsdb",instance="db3"}'
+        values: '0x330'
+      - series: 'tsdb_start_time_seconds{job="tsdb",instance="db3"}'
+        values: '90000x330'
+      - series: 'tsdb_cluster_raft_leader{job="tsdb",instance="db3"}'
+        values: '1x330'
+      - series: 'tsdb_cluster_backup_last_complete_seconds{job="tsdb",instance="db4"}'
+        values: '0x330'
+      - series: 'tsdb_start_time_seconds{job="tsdb",instance="db4"}'
+        values: '0x330'
+      - series: 'tsdb_cluster_raft_leader{job="tsdb",instance="db4"}'
+        values: '1x330'
+
+    alert_rule_test:
+      # TsdbBackupOverdue (for: 5m): quiet at 1560m (age == 93600 <= 93600) and 1565m (4m < for: 5m);
+      # fires at 1566m on db4 only; at 1625m db1 is pending (4m < 5m) and db4 fires; at 1626m both db1 and db4 fire.
+      - eval_time: 1560m
+        alertname: TsdbBackupOverdue
+        exp_alerts: []
+      - eval_time: 1565m
+        alertname: TsdbBackupOverdue
+        exp_alerts: []
+      - eval_time: 1566m
+        alertname: TsdbBackupOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db4
+            exp_annotations:
+              summary: "tsdb cluster backup is overdue on Raft leader db4"
+              description: "No complete cluster backup has finished within the 26-hour schedule window on Raft leader db4. Check scheduled backup jobs and run `tsdb cluster backup`."
+              runbook: "docs/cluster-operations.md#alert-backup-overdue"
+      - eval_time: 1625m
+        alertname: TsdbBackupOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db4
+            exp_annotations:
+              summary: "tsdb cluster backup is overdue on Raft leader db4"
+              description: "No complete cluster backup has finished within the 26-hour schedule window on Raft leader db4. Check scheduled backup jobs and run `tsdb cluster backup`."
+              runbook: "docs/cluster-operations.md#alert-backup-overdue"
+      - eval_time: 1626m
+        alertname: TsdbBackupOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+            exp_annotations:
+              summary: "tsdb cluster backup is overdue on Raft leader db1"
+              description: "No complete cluster backup has finished within the 26-hour schedule window on Raft leader db1. Check scheduled backup jobs and run `tsdb cluster backup`."
+              runbook: "docs/cluster-operations.md#alert-backup-overdue"
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db4
+            exp_annotations:
+              summary: "tsdb cluster backup is overdue on Raft leader db4"
+              description: "No complete cluster backup has finished within the 26-hour schedule window on Raft leader db4. Check scheduled backup jobs and run `tsdb cluster backup`."
+              runbook: "docs/cluster-operations.md#alert-backup-overdue"

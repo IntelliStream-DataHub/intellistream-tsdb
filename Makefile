@@ -2832,7 +2832,12 @@ runbook-selftest: $(B)/tsdb $(B)/tsdbd $(B)/client-example $(B)/tsdb-bench $(B)/
 	    echo "runbook-selftest: FAIL: (c) unmatched orphan marker did not fail"; cat "$$d/c.log"; exit 1; \
 	fi; \
 	grep -q 'orphan' "$$d/c.log" || { echo "runbook-selftest: FAIL: (c) did not name orphan"; cat "$$d/c.log"; exit 1; }; \
-	echo "runbook-selftest: ok (3/3 negative cases passed)"
+	sed 's/--port 0 //' docs/cluster-operations.md > "$$d/missing-port.md"; \
+	if B=$(B) RUNBOOKS=install bash tests/cluster/runbooks/run.sh --doc "$$d/missing-port.md" >"$$d/d.log" 2>&1; then \
+	    echo "runbook-selftest: FAIL: (d) indented tsdbd missing --port 0 was not refused"; cat "$$d/d.log"; exit 1; \
+	fi; \
+	grep -q 'REFUSED: tsdbd invocation' "$$d/d.log" || { echo "runbook-selftest: FAIL: (d) did not report REFUSED: tsdbd invocation"; cat "$$d/d.log"; exit 1; }; \
+	echo "runbook-selftest: ok (4/4 negative cases passed)"
 test-quickstart: $(B)/tsdb $(B)/tsdbd $(B)/embedded-example $(B)/client-example
 	B=$(B) tests/test_quickstart.sh
 
