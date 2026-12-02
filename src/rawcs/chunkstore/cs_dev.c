@@ -3384,8 +3384,27 @@ iso_err cs_trash_step(cs_device *dev, uint64_t now_ns, uint64_t save_every_ns, b
 	return rc;
 }
 
-iso_err cs_sync(cs_device *dev, uint64_t *durable_wseq)
+iso_err cs_sync_to(cs_device *dev, uint64_t target_wseq, uint64_t *durable_wseq)
 {
+	/* Group-commit fast path: if another concurrent flush has already made target_wseq durable
+	 * (durable_wseq is only raised after a flush succeeds with all overlapping flushes clean),
+	 * avoid acquiring flush_lock and issuing a redundant fdatasync. */
+	if (target_wseq > 0) {
+		cs_dev_lock(dev);
+		if (dev->failed) {
+			iso_err frc = dev->fail_reason;
+			cs_dev_unlock(dev);
+			return frc;
+		}
+		if (!dev->flush_broken && dev->durable_wseq >= target_wseq) {
+			if (durable_wseq)
+				*durable_wseq = dev->durable_wseq;
+			cs_dev_unlock(dev);
+			return ISO_OK;
+		}
+		cs_dev_unlock(dev);
+	}
+
 	/* The flush holds no `dev->lock` (plan 20c, 92-b). Held as it used to be, every put to
 	 * this device would wait out every flush -- on the loop, once flushes become regular --
 	 * which is the stall 17c is about, made worse. So: note what this flush will cover, let go,
@@ -3399,6 +3418,14 @@ iso_err cs_sync(cs_device *dev, uint64_t *durable_wseq)
 	pthread_mutex_lock(&dev->flush_lock);
 
 	cs_dev_lock(dev);
+	if (target_wseq > 0 && !dev->failed && !dev->flush_broken &&
+	    dev->durable_wseq >= target_wseq) {
+		if (durable_wseq)
+			*durable_wseq = dev->durable_wseq;
+		cs_dev_unlock(dev);
+		pthread_mutex_unlock(&dev->flush_lock);
+		return ISO_OK;
+	}
 	/* The log's next segment is opened now if it is not yet, so this flush covers its header
 	 * and the roll that moves into it need not flush under the lock (plan 3b z0). */
 	cs_open_ahead(dev);
@@ -3492,6 +3519,11 @@ iso_err cs_sync(cs_device *dev, uint64_t *durable_wseq)
 	cs_dev_unlock(dev);
 	pthread_mutex_unlock(&dev->flush_lock);
 	return rc;
+}
+
+iso_err cs_sync(cs_device *dev, uint64_t *durable_wseq)
+{
+	return cs_sync_to(dev, 0, durable_wseq);
 }
 
 /* ------------------------------------------------------------------ iteration and stats */

@@ -18,6 +18,12 @@ int chunk_ftr_check(const uint8_t *hdr, const uint8_t *table, uint64_t ncells, c
 uint64_t chunk_pos_cell_len(const chunk_geom *g, unsigned pos, uint64_t i);
 /* The codec for (k, m), built once (an iso_rs *); NULL without an erasure codec or on a failed allocation. */
 void *chunk_rs_get(unsigned k, unsigned m);
+/* Encode stripes [s_begin, s_end) directly from immutable `obj` into per-position data buffers
+ * `dst_data[p]` (at offset s * g->cell) and `dst_sums[p]` (at index s), and optionally into
+ * `sums_out`. Thread-safe across disjoint [s_begin, s_end) ranges. */
+int chunk_encode_direct_range(const chunk_geom *g, const uint8_t *obj, uint64_t s_begin, uint64_t s_end,
+                              uint8_t *const dst_data[CHUNK_POS_MAX], uint64_t *const dst_sums[CHUNK_POS_MAX],
+                              uint64_t *sums_out);
 /* A cell whose sum the caller computed from this very buffer (the encoder's): not hashed again. */
 int chunk_wr_cell_trusted(chunk_wr *w, const void *data, size_t len, uint64_t sum);
 /* The volumes a store has an EPOCH for (malloc'ed, caller frees), with their epochs. */

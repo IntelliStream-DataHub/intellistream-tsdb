@@ -407,6 +407,59 @@ static void test_chunk_store_raw_lifecycle(void)
 
 /* ---------------------------------------------------------------- 3. chunk_backend EC 4+2 on 6 raw devices */
 
+typedef struct raw_conc_arg {
+    chunk_backend *be;
+    const uint8_t *vuuid;
+    int tid;
+    int rc;
+} raw_conc_arg;
+
+static void *raw_conc_worker(void *arg)
+{
+    raw_conc_arg *a = arg;
+    const size_t len = 256 * 1024;
+    uint8_t *buf = malloc(len);
+    uint8_t *got = malloc(len);
+    if (!buf || !got) {
+        free(buf);
+        free(got);
+        a->rc = TSDB_ERR_NOMEM;
+        return NULL;
+    }
+    chunk_geom g;
+    if (chunk_geom_derive(&g, 4, 2, len) != 0) {
+        free(buf);
+        free(got);
+        a->rc = TSDB_ERR_INVALID;
+        return NULL;
+    }
+    for (int i = 0; i < 4; i++) {
+        uint8_t oid[16];
+        fill_pattern(oid, 16, (uint64_t)(9000 + a->tid * 100 + i));
+        fill_pattern(buf, len, (uint64_t)(12000 + a->tid * 100 + i));
+        int rc = chunk_be_put_object(a->be, 1, a->vuuid, oid, &g, 1, buf, ~0u, NULL);
+        if (rc != 0) {
+            a->rc = rc;
+            break;
+        }
+        chunk_obj *co = NULL;
+        rc = chunk_obj_open(a->be, 1, a->vuuid, oid, &g, NULL, &co);
+        if (rc != 0) {
+            a->rc = rc;
+            break;
+        }
+        rc = chunk_obj_read(co, 0, len, got, 0, NULL);
+        chunk_obj_close(co);
+        if (rc != 0 || memcmp(got, buf, len) != 0) {
+            a->rc = rc ? rc : TSDB_ERR_CORRUPT;
+            break;
+        }
+    }
+    free(buf);
+    free(got);
+    return NULL;
+}
+
 static void test_ec_backend_raw(void)
 {
     char paths_buf[7][PATH_MAX + 64];
@@ -424,15 +477,16 @@ static void test_ec_backend_raw(void)
     chunk_backend *be = NULL;
     CHECK(chunk_be_open(&be, paths, 6, ids) == 0);
 
-    /* Encode 3 objects (4+2) onto the 6 raw stores. */
+    /* Encode 4 objects (4+2) onto the 6 raw stores, including a 4 MiB (16-stripe) object that
+     * exercises 4-way parallel direct encode and 4-way parallel degraded RS decode. */
     uint8_t vuuid[16];
     fill_pattern(vuuid, 16, 3001);
-    const size_t lens[3] = { 100 * 1024, 700 * 1024, 1500 * 1024 };
-    uint8_t *objs[3];
-    uint8_t oids[3][16];
-    chunk_geom geoms[3];
+    const size_t lens[4] = { 100 * 1024, 700 * 1024, 1500 * 1024, 4 * 1024 * 1024 };
+    uint8_t *objs[4];
+    uint8_t oids[4][16];
+    chunk_geom geoms[4];
 
-    for (int o = 0; o < 3; o++) {
+    for (int o = 0; o < 4; o++) {
         objs[o] = malloc(lens[o]);
         CHECK(objs[o] != NULL);
         fill_pattern(objs[o], lens[o], (uint64_t)(4000 + o));
@@ -442,7 +496,7 @@ static void test_ec_backend_raw(void)
     }
 
     /* Full & ranged reads with all 6 raw stores UP. */
-    for (int o = 0; o < 3; o++) {
+    for (int o = 0; o < 4; o++) {
         chunk_obj *co = NULL;
         CHECK(chunk_obj_open(be, 1, vuuid, oids[o], &geoms[o], NULL, &co) == 0);
         uint8_t *got = malloc(lens[o]);
@@ -457,6 +511,18 @@ static void test_ec_backend_raw(void)
         chunk_obj_close(co);
     }
 
+    /* 4-thread concurrent puts + reads exercising cs_sync_to() group commit and parallel raw open/read. */
+    pthread_t ctids[4];
+    raw_conc_arg cargs[4];
+    for (int t = 0; t < 4; t++) {
+        cargs[t] = (raw_conc_arg){ .be = be, .vuuid = vuuid, .tid = t, .rc = 0 };
+        CHECK(pthread_create(&ctids[t], NULL, raw_conc_worker, &cargs[t]) == 0);
+    }
+    for (int t = 0; t < 4; t++) {
+        CHECK(pthread_join(ctids[t], NULL) == 0);
+        CHECK(cargs[t].rc == 0);
+    }
+
     /* Flip cell bytes on store 0 AND mark store 1 DOWN -> still decodes 100% bit-exact (m=2)! */
     chunk_ident flip_id = { .volume = 1, .pos = 0 };
     memcpy(flip_id.vuuid, vuuid, 16);
@@ -466,7 +532,7 @@ static void test_ec_backend_raw(void)
     CHECK(chunk_store_test_flip(chunk_be_store(be, st0), &flip_id) == 0);
     CHECK(chunk_be_mark_down(be, st1, NULL, CHUNK_STORE_DOWN_IOERR) == 1);
 
-    for (int o = 0; o < 3; o++) {
+    for (int o = 0; o < 4; o++) {
         chunk_obj *co = NULL;
         CHECK(chunk_obj_open(be, 1, vuuid, oids[o], &geoms[o], NULL, &co) == 0);
         uint8_t *got = malloc(lens[o]);
@@ -484,7 +550,7 @@ static void test_ec_backend_raw(void)
     deg_paths[st1] = NULL;
     chunk_be_opts opts = { .min_up = 4, .strict = false };
     CHECK(chunk_be_open2(&be, deg_paths, 6, ids, &opts) == 0);
-    for (int o = 0; o < 3; o++) {
+    for (int o = 0; o < 4; o++) {
         chunk_obj *co = NULL;
         CHECK(chunk_obj_open(be, 1, vuuid, oids[o], &geoms[o], NULL, &co) == 0);
         uint8_t *got = malloc(lens[o]);
@@ -540,6 +606,7 @@ static pid_t spawn_node(const char *secret, const char *state_dir, const char *n
             "--ec-settle-grace-s", "0",
             "--ec-settle-keep-s", "1",
             "--ec-settle-force-s", "1",
+            "--workers", "2",
             "--io", "epoll",
             follow,
             NULL
@@ -646,7 +713,7 @@ static void test_live_cluster_raw_disks(void)
     /* Wait for all 6 raw HDDs to bind cleanly via disks_bind_late and report UP in `status disks`. */
     bool disks_ready = false;
     for (int attempt = 0; attempt < 60 && !disks_ready; attempt++) {
-        snprintf(cmd, sizeof cmd, "'%s' cluster status disks %s --secret-file '%s' 2>&1", CLI, paddr[0], secret);
+        snprintf(cmd, sizeof cmd, "'%s' cluster status disks --json %s --secret-file '%s' 2>&1", CLI, paddr[0], secret);
         if (run_cmd_capture(cmd, out, sizeof out) == 0) {
             bool all_bound = true;
             for (int i = 0; i < 3; i++) {
@@ -655,7 +722,8 @@ static void test_live_cluster_raw_disks(void)
                     disk_load(raw1[i], &m1) != 0 || !m1.bound || m1.node_id != (uint32_t)(i + 1))
                     all_bound = false;
             }
-            if (all_bound && strstr(out, "hdd") != NULL)
+            const char *hdd = strstr(out, "\"class\": \"hdd\"");
+            if (all_bound && hdd != NULL && strstr(hdd, "\"disks_up\": 6") != NULL)
                 disks_ready = true;
         }
         if (!disks_ready)

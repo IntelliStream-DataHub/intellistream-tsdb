@@ -130,12 +130,15 @@ void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32]
 }
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
                          uint8_t *img, size_t img_len, const uint8_t *pre_hash,
-                         bool framed, bool replace_only)
+                         bool framed, bool replace_only, uint64_t *wseq_out)
 {
     (void)rs; (void)volume; (void)h; (void)img; (void)img_len; (void)pre_hash; (void)framed; (void)replace_only;
+    if (wseq_out)
+        *wseq_out = 0;
     return TSDB_ERR_INVALID;
 }
 int chunk_raw_sync(chunk_raw_store *rs) { (void)rs; return TSDB_ERR_INVALID; }
+int chunk_raw_sync_wseq(chunk_raw_store *rs, uint64_t wseq) { (void)rs; (void)wseq; return TSDB_ERR_INVALID; }
 int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos)
 {
     (void)rs; (void)volume; (void)oid; (void)pos;
@@ -717,11 +720,11 @@ static int raw_read_slice(cs_device *dev, const cs_chunk_id *cid0, uint32_t volu
 }
 
 static iso_err raw_repair_with_gc_ex(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
-                                     const iso_hash *pre_hash, bool nosubtab, bool framed)
+                                     const iso_hash *pre_hash, bool nosubtab, bool framed, uint64_t *wseq_out)
 {
-    iso_err rc = framed   ? cs_repair_nosubtab_framed(dev, id, (uint8_t *)(uintptr_t)buf, len, pre_hash, NULL)
-               : nosubtab ? cs_repair_nosubtab(dev, id, buf, len, pre_hash, NULL)
-                          : cs_repair(dev, id, buf, len, pre_hash, ISO_COMPRESS_NONE, 0, len, NULL);
+    iso_err rc = framed   ? cs_repair_nosubtab_framed(dev, id, (uint8_t *)(uintptr_t)buf, len, pre_hash, wseq_out)
+               : nosubtab ? cs_repair_nosubtab(dev, id, buf, len, pre_hash, wseq_out)
+                          : cs_repair(dev, id, buf, len, pre_hash, ISO_COMPRESS_NONE, 0, len, wseq_out);
     for (int tries = 0; rc == ISO_ERR_FULL && tries < 4 && cs_gc_needed(dev); tries++) {
         uint64_t freed = 0;
         iso_err grc = cs_gc_run(dev, &freed);
@@ -729,16 +732,16 @@ static iso_err raw_repair_with_gc_ex(cs_device *dev, const cs_chunk_id *id, cons
             break;
         if (freed == 0 && grc == ISO_ERR_NOTFOUND)
             break;
-        rc = framed   ? cs_repair_nosubtab_framed(dev, id, (uint8_t *)(uintptr_t)buf, len, pre_hash, NULL)
-           : nosubtab ? cs_repair_nosubtab(dev, id, buf, len, pre_hash, NULL)
-                      : cs_repair(dev, id, buf, len, pre_hash, ISO_COMPRESS_NONE, 0, len, NULL);
+        rc = framed   ? cs_repair_nosubtab_framed(dev, id, (uint8_t *)(uintptr_t)buf, len, pre_hash, wseq_out)
+           : nosubtab ? cs_repair_nosubtab(dev, id, buf, len, pre_hash, wseq_out)
+                      : cs_repair(dev, id, buf, len, pre_hash, ISO_COMPRESS_NONE, 0, len, wseq_out);
     }
     return rc;
 }
 
 static iso_err raw_repair_with_gc(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len)
 {
-    return raw_repair_with_gc_ex(dev, id, buf, len, NULL, false, false);
+    return raw_repair_with_gc_ex(dev, id, buf, len, NULL, false, false, NULL);
 }
 
 /* ---------------------------------------------------------------- format & offline META/DISK */
@@ -1503,8 +1506,10 @@ void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32]
 
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
                          uint8_t *img, size_t img_len, const uint8_t *pre_hash,
-                         bool framed, bool replace_only)
+                         bool framed, bool replace_only, uint64_t *wseq_out)
 {
+    if (wseq_out)
+        *wseq_out = 0;
     if (!rs || !rs->dev || !h || !img || img_len < CHUNK_HDR_BYTES + CHUNK_FTR_BYTES)
         return TSDB_ERR_INVALID;
     if (rs->read_only)
@@ -1525,7 +1530,7 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
             hp = &ph;
         }
         const void *arg = framed ? (const void *)(img - CS_REC_HDR_SIZE) : (const void *)img;
-        iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, arg, (uint32_t)img_len, hp, true, framed);
+        iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, arg, (uint32_t)img_len, hp, true, framed, wseq_out);
         if (rc != ISO_OK)
             return map_iso_err(rc);
     } else {
@@ -1536,7 +1541,7 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
             size_t off = (size_t)p * cap;
             uint32_t plen = (uint32_t)(img_len - off < cap ? img_len - off : cap);
             cs_chunk_id pid = raw_data_id(volume, h->oid, h->pos, p);
-            iso_err rc = raw_repair_with_gc_ex(rs->dev, &pid, img + off, plen, NULL, true, false);
+            iso_err rc = raw_repair_with_gc_ex(rs->dev, &pid, img + off, plen, NULL, true, false, NULL);
             if (rc != ISO_OK) {
                 for (uint32_t q = 1; q < p; q++) {
                     cs_chunk_id qid = raw_data_id(volume, h->oid, h->pos, q);
@@ -1548,7 +1553,7 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
         iso_err ssrc = cs_sync(rs->dev, NULL);
         if (ssrc != ISO_OK)
             return map_iso_err(ssrc);
-        iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, img, cap, NULL, true, false);
+        iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, img, cap, NULL, true, false, wseq_out);
         if (rc != ISO_OK) {
             for (uint32_t q = 1; q < np; q++) {
                 cs_chunk_id qid = raw_data_id(volume, h->oid, h->pos, q);
@@ -1574,14 +1579,19 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
     return crc;
 }
 
-int chunk_raw_sync(chunk_raw_store *rs)
+int chunk_raw_sync_wseq(chunk_raw_store *rs, uint64_t wseq)
 {
     if (!rs || !rs->dev)
         return TSDB_ERR_IO;
     if (chunk_mutant == CHUNK_MUT_NOSYNC)
         return 0;
-    iso_err rc = cs_sync(rs->dev, NULL);
+    iso_err rc = cs_sync_to(rs->dev, wseq, NULL);
     return map_iso_err(rc);
+}
+
+int chunk_raw_sync(chunk_raw_store *rs)
+{
+    return chunk_raw_sync_wseq(rs, 0);
 }
 
 int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos)

@@ -1763,11 +1763,12 @@ int chunk_wr_commit(chunk_wr *w)
         else if ((rc = vol_get(st, w->id.volume, true, &v)) == 0 && w->fence < v->epoch &&
                  chunk_mutant != CHUNK_MUT_NOFENCE)
             rc = CHUNK_ERR_FENCED;
+        uint64_t wseq = 0;
         if (rc == 0)
             rc = chunk_raw_put_append(st->raw, w->id.volume, &w->h, w->raw_buf, w->raw_cap, pre_hash,
-                                      w->raw_alloc != 0, w->replace_only);
+                                      w->raw_alloc != 0, w->replace_only, &wseq);
         pthread_mutex_unlock(&st->mu);
-        if (rc == 0 && chunk_raw_sync(st->raw) != 0) {
+        if (rc == 0 && chunk_raw_sync_wseq(st->raw, wseq) != 0) {
             store_fail(st, "raw sync after a chunk was appended", EIO);
             rc = TSDB_ERR_IO;
         }
@@ -3953,14 +3954,40 @@ static void put_commit_work(void *arg)
         pthread_cond_signal(t->cv);
     pthread_mutex_unlock(t->mu);
 }
+
+typedef struct put_enc_task {
+    chunk_rjob job;
+    const chunk_geom *g;
+    const uint8_t *obj;
+    uint64_t s_begin, s_end;
+    uint8_t *const *dst_data;
+    uint64_t *const *dst_sums;
+    uint64_t *sums_out;
+    int rc;
+    pthread_mutex_t *mu;
+    pthread_cond_t *cv;
+    unsigned *left;
+} put_enc_task;
+
+static void put_enc_work(void *arg)
+{
+    put_enc_task *t = arg;
+    t->rc = chunk_encode_direct_range(t->g, t->obj, t->s_begin, t->s_end, t->dst_data, t->dst_sums, t->sums_out);
+    pthread_mutex_lock(t->mu);
+    (*t->left)--;
+    if (*t->left == 0)
+        pthread_cond_signal(t->cv);
+    pthread_mutex_unlock(t->mu);
+}
 #endif
 
-int chunk_be_put_stream(chunk_backend *be, uint32_t volume, const uint8_t vuuid[16], const uint8_t oid[16],
-                        const chunk_geom *g, uint64_t epoch, const chunk_put_src *src, unsigned posmask,
-                        uint64_t *sums_out)
+static int be_put_impl(chunk_backend *be, uint32_t volume, const uint8_t vuuid[16], const uint8_t oid[16],
+                       const chunk_geom *g, uint64_t epoch, const chunk_put_src *src, const uint8_t *direct_obj,
+                       unsigned posmask, uint64_t *sums_out)
 {
 #ifndef TSDB_EC
-    (void)be, (void)volume, (void)vuuid, (void)oid, (void)g, (void)epoch, (void)src, (void)posmask, (void)sums_out;
+    (void)be, (void)volume, (void)vuuid, (void)oid, (void)g, (void)epoch, (void)src, (void)direct_obj, (void)posmask,
+        (void)sums_out;
     return TSDB_ERR_INVALID; /* no erasure codec in this build: nothing is opened */
 #else
     if (be->read_only)
@@ -4004,17 +4031,100 @@ int chunk_be_put_stream(chunk_backend *be, uint32_t volume, const uint8_t vuuid[
     }
     if (elig != elig_s)
         free(elig);
-    if (rc == 0)
+
+    unsigned nact_wr = 0, nraw_wr = 0;
+    if (rc == 0) {
+        for (unsigned p = 0; p < np; p++) {
+            if (!pc.w[p])
+                continue;
+            nact_wr++;
+            if (pc.w[p]->st->raw && pc.w[p]->raw_buf)
+                nraw_wr++;
+        }
+    }
+
+    if (rc == 0 && direct_obj && nact_wr > 0 && nraw_wr == nact_wr && chunk_fault_write == 0 && chunk_mutant == 0) {
+        /* Direct zero-copy encode from `direct_obj` straight into each raw writer's aligned framed
+         * buffer (parity written in place without a scratch copy, parallelized across stripes for
+         * multi-stripe objects). */
+        uint8_t *dst_data[CHUNK_POS_MAX] = {NULL};
+        uint64_t *dst_sums[CHUNK_POS_MAX] = {NULL};
+        for (unsigned p = 0; p < np; p++) {
+            if (pc.w[p]) {
+                dst_data[p] = pc.w[p]->raw_buf + CHUNK_HDR_BYTES;
+                dst_sums[p] = pc.w[p]->sums;
+            }
+        }
+        uint64_t ns = chunk_nstripes(g);
+        if (ns >= 4) {
+            unsigned nw = ns >= 16 ? 4 : 2;
+            put_enc_task et[4];
+            bool einline[4] = {false};
+            pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+            pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+            unsigned left = nw - 1;
+            uint64_t per = ns / nw, rem = ns % nw, cur = 0;
+            for (unsigned i = 0; i < nw; i++) {
+                uint64_t cnt = per + (i < rem ? 1 : 0);
+                et[i] = (put_enc_task){
+                    .job = {.fn = put_enc_work, .arg = &et[i]},
+                    .g = g,
+                    .obj = direct_obj,
+                    .s_begin = cur,
+                    .s_end = cur + cnt,
+                    .dst_data = dst_data,
+                    .dst_sums = dst_sums,
+                    .sums_out = sums_out,
+                    .rc = 0,
+                    .mu = &mu,
+                    .cv = &cv,
+                    .left = &left,
+                };
+                cur += cnt;
+            }
+            einline[0] = true;
+            unsigned failed_sub = 0;
+            for (unsigned i = 1; i < nw; i++) {
+                if (chunk_rpool_submit(be, &et[i].job) != 0) {
+                    einline[i] = true;
+                    failed_sub++;
+                }
+            }
+            if (failed_sub > 0) {
+                pthread_mutex_lock(&mu);
+                left -= failed_sub;
+                pthread_mutex_unlock(&mu);
+            }
+            for (unsigned i = 0; i < nw; i++)
+                if (einline[i])
+                    et[i].rc = chunk_encode_direct_range(g, direct_obj, et[i].s_begin, et[i].s_end, dst_data, dst_sums,
+                                                         sums_out);
+            pthread_mutex_lock(&mu);
+            while (left > 0)
+                pthread_cond_wait(&cv, &mu);
+            pthread_mutex_unlock(&mu);
+            pthread_cond_destroy(&cv);
+            pthread_mutex_destroy(&mu);
+            for (unsigned i = 0; i < nw; i++)
+                if (et[i].rc != 0 && rc == 0)
+                    rc = et[i].rc;
+        } else {
+            rc = chunk_encode_direct_range(g, direct_obj, 0, ns, dst_data, dst_sums, sums_out);
+        }
+        if (rc == 0) {
+            for (unsigned p = 0; p < np; p++) {
+                if (!pc.w[p])
+                    continue;
+                pc.w[p]->next = pc.w[p]->ncells;
+                pc.w[p]->written = chunk_pos_len(g, p);
+            }
+        }
+    } else if (rc == 0) {
         rc = chunk_encode_stream(g, src, put_cell, &pc, sums_out);
+    }
     /* For multi-store raw puts, commit all positions concurrently through the backend's I/O
      * worker pool so BLAKE3, O_DIRECT pwrite, and fdatasync overlap across all k+m drives. */
-    unsigned nraw_wr = 0;
-    if (rc == 0 && np >= 2) {
-        for (unsigned p = 0; p < np; p++)
-            if (pc.w[p] && pc.w[p]->st->raw)
-                nraw_wr++;
-    }
-    if (rc == 0 && nraw_wr >= 2) {
+    if (rc == 0 && np >= 2 && nraw_wr >= 2) {
         put_commit_task tasks[CHUNK_POS_MAX];
         bool inline_run[CHUNK_POS_MAX] = {false};
         unsigned active[CHUNK_POS_MAX], nact = 0;
@@ -4082,6 +4192,13 @@ int chunk_be_put_stream(chunk_backend *be, uint32_t volume, const uint8_t vuuid[
 #endif
 }
 
+int chunk_be_put_stream(chunk_backend *be, uint32_t volume, const uint8_t vuuid[16], const uint8_t oid[16],
+                        const chunk_geom *g, uint64_t epoch, const chunk_put_src *src, unsigned posmask,
+                        uint64_t *sums_out)
+{
+    return be_put_impl(be, volume, vuuid, oid, g, epoch, src, NULL, posmask, sums_out);
+}
+
 static int mem_fill(void *ctx, uint64_t s, uint64_t off, uint8_t *buf, size_t len)
 {
     (void)s;
@@ -4093,5 +4210,5 @@ int chunk_be_put_object(chunk_backend *be, uint32_t volume, const uint8_t vuuid[
                         const chunk_geom *g, uint64_t epoch, const uint8_t *obj, unsigned posmask, uint64_t *sums_out)
 {
     chunk_put_src src = {(void *)(uintptr_t)obj, mem_fill};
-    return chunk_be_put_stream(be, volume, vuuid, oid, g, epoch, &src, posmask, sums_out);
+    return be_put_impl(be, volume, vuuid, oid, g, epoch, &src, obj, posmask, sums_out);
 }

@@ -538,6 +538,9 @@ iso_err cs_trash_decide(cs_device *dev, uint64_t now_ns, const cs_trash_verdict 
  *   than issuing another. This may therefore be called from a thread other than the one doing
  *   the puts, which is what lets the storage service group-commit without blocking its loop. */
 iso_err cs_sync(cs_device *dev, uint64_t *durable_wseq);
+/* Group-commit variant: returns immediately if `target_wseq` (> 0) is already covered by
+ * `dev->durable_wseq` (no redundant flush), otherwise flushes and waits like cs_sync(). */
+iso_err cs_sync_to(cs_device *dev, uint64_t target_wseq, uint64_t *durable_wseq);
 
 /* ------------------------------------------------------------------ iteration
  *

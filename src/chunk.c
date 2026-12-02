@@ -525,3 +525,109 @@ int chunk_encode_stream(const chunk_geom *g, const chunk_put_src *src, chunk_cel
     return rc;
 #endif
 }
+
+int chunk_encode_direct_range(const chunk_geom *g, const uint8_t *obj, uint64_t s_begin, uint64_t s_end,
+                              uint8_t *const dst_data[CHUNK_POS_MAX], uint64_t *const dst_sums[CHUNK_POS_MAX],
+                              uint64_t *sums_out)
+{
+#ifndef TSDB_EC
+    (void)g, (void)obj, (void)s_begin, (void)s_end, (void)dst_data, (void)dst_sums, (void)sums_out;
+    return TSDB_ERR_INVALID;
+#else
+    if (!chunk_geom_valid(g) || !obj)
+        return TSDB_ERR_INVALID;
+    if (s_begin >= s_end)
+        return 0;
+    unsigned k = g->k, m = g->m;
+    iso_rs *rs = m ? chunk_rs_get(k, m) : NULL;
+    if (m && !rs)
+        return TSDB_ERR_NOMEM;
+    uint64_t ncells = chunk_ncells(g);
+    uint64_t bases[CHUNK_POS_MAX];
+    if (sums_out) {
+        for (unsigned p = 0; p < k + m; p++)
+            bases[p] = chunk_sums_base(g, p);
+    }
+    size_t cap = g->cell > g->len ? (size_t)g->len : g->cell;
+    uint8_t *pad_buf = NULL;
+    int rc = 0;
+    for (uint64_t s = s_begin; s < s_end; s++) {
+        const uint8_t *cells = obj + s * (uint64_t)k * g->cell;
+        if (m == 0) {
+            size_t len = (size_t)chunk_cell_len(g, s);
+            uint64_t sum = xxh64(cells, len, 0);
+            if (dst_data[0])
+                memcpy(dst_data[0] + (size_t)(s * g->cell), cells, len);
+            if (dst_sums[0])
+                dst_sums[0][s] = sum;
+            if (sums_out)
+                sums_out[s] = sum;
+            continue;
+        }
+        size_t ls = (size_t)chunk_stripe_len(g, s);
+        uint8_t *shards[CHUNK_POS_MAX];
+        for (unsigned p = 0; p < k; p++) {
+            uint64_t c = s * k + p;
+            uint64_t cl = c < ncells ? chunk_cell_len(g, c) : 0;
+            if (c < ncells && cl == ls) {
+                shards[p] = (uint8_t *)(uintptr_t)(cells + (size_t)p * g->cell);
+                continue;
+            }
+            if (!pad_buf) {
+                pad_buf = malloc((size_t)(k + m) * cap);
+                if (!pad_buf) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+            }
+            shards[p] = pad_buf + (size_t)p * cap;
+            if (cl)
+                memcpy(shards[p], cells + (size_t)p * g->cell, (size_t)cl);
+            memset(shards[p] + cl, 0, ls - (size_t)cl);
+        }
+        if (rc != 0)
+            break;
+        for (unsigned j = 0; j < m; j++) {
+            unsigned p = k + j;
+            if (dst_data[p]) {
+                shards[p] = dst_data[p] + (size_t)(s * g->cell);
+            } else {
+                if (!pad_buf) {
+                    pad_buf = malloc((size_t)(k + m) * cap);
+                    if (!pad_buf) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                }
+                shards[p] = pad_buf + (size_t)p * cap;
+            }
+        }
+        if (rc != 0)
+            break;
+        iso_rs_encode(rs, shards, ls);
+        for (unsigned p = 0; p < k; p++) {
+            uint64_t c = s * k + p;
+            size_t len = c < ncells ? (size_t)chunk_cell_len(g, c) : 0;
+            if (len == 0)
+                continue;
+            uint64_t sum = xxh64(shards[p], len, 0);
+            if (dst_data[p])
+                memcpy(dst_data[p] + (size_t)(s * g->cell), shards[p], len);
+            if (dst_sums[p])
+                dst_sums[p][s] = sum;
+            if (sums_out)
+                sums_out[bases[p] + s] = sum;
+        }
+        for (unsigned j = 0; j < m; j++) {
+            unsigned p = k + j;
+            uint64_t sum = xxh64(shards[p], ls, 0);
+            if (dst_sums[p])
+                dst_sums[p][s] = sum;
+            if (sums_out)
+                sums_out[bases[p] + s] = sum;
+        }
+    }
+    free(pad_buf);
+    return rc;
+#endif
+}

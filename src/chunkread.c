@@ -39,7 +39,7 @@
 /* Bounded joinable I/O worker pool owned by chunk_backend (lazily initialized on first multi-chunk parallel read,
  * drained and pthread_join()'d in chunk_be_close()). Never spawns threads for single-chunk reads; falls back inline
  * when saturated, stopping, or forked. */
-#define CR_POOL_MAX 16
+#define CR_POOL_MAX 32
 #define CR_PAR_MIN_BYTES (32u << 10)
 
 struct chunk_rpool {
@@ -846,6 +846,101 @@ static void cr_deg_work(void *arg)
     pthread_mutex_unlock(t->mu);
 }
 
+typedef struct cr_deg_dec_task {
+    chunk_rjob job;
+    pthread_mutex_t *mu;
+    pthread_cond_t *cv;
+    unsigned *left;
+    const iso_rs_plan *plan;
+    const chunk_geom *g;
+    const uint64_t *rec_sums;
+    const bool *present;
+    const unsigned *sel;
+    uint8_t *const *pos_bufs;
+    uint8_t *const *caller_out; /* non-NULL on inline caller thread to reuse its out_bufs */
+    uint64_t batch_sb;
+    uint64_t rs_b, rs_e;
+    uint64_t c0, c1, off, len;
+    uint8_t *buf;
+    unsigned nmiss;
+    unsigned decoded_cells, bad_cells;
+    bool ok;
+} cr_deg_dec_task;
+
+static void cr_deg_dec_run(cr_deg_dec_task *dt)
+{
+    const chunk_geom *g = dt->g;
+    unsigned k = g->k;
+    cr_tls_pool *wtls = NULL;
+    uint8_t *local_out[CHUNK_K_MAX] = {NULL};
+    bool local_owned[CHUNK_K_MAX] = {false};
+    uint8_t *const *out_ptrs = dt->caller_out;
+    if (!out_ptrs) {
+        wtls = cr_tls_acquire();
+        for (unsigned j = 0; j < dt->nmiss; j++) {
+            local_out[j] = cr_tls_slot(wtls, j, g->cell);
+            if (!local_out[j]) {
+                local_out[j] = malloc(g->cell);
+                local_owned[j] = true;
+            }
+            if (!local_out[j]) {
+                dt->ok = false;
+                goto done;
+            }
+        }
+        out_ptrs = local_out;
+    }
+
+    dt->ok = true;
+    for (uint64_t s = dt->rs_b; s <= dt->rs_e && dt->ok; s++) {
+        uint64_t Ls = chunk_stripe_len(g, s);
+        uint8_t *shards[CHUNK_POS_MAX] = {NULL};
+        for (unsigned j = 0; j < k; j++)
+            shards[dt->sel[j]] = dt->pos_bufs[j] + (size_t)((s - dt->batch_sb) * g->cell);
+        unsigned mi = 0;
+        for (unsigned i = 0; i < k; i++)
+            if (!dt->present[i])
+                shards[i] = out_ptrs[mi++];
+        iso_rs_plan_apply(dt->plan, shards, (size_t)Ls);
+        for (unsigned i = 0; i < k; i++) {
+            uint64_t c = s * k + i;
+            if (c < dt->c0 || c > dt->c1)
+                continue;
+            uint64_t cs = c * g->cell, cl = chunk_cell_len(g, c);
+            if (!dt->present[i]) {
+                if (dt->rec_sums && xxh64(shards[i], (size_t)cl, 0) != dt->rec_sums[chunk_sums_base(g, i) + s] &&
+                    chunk_mutant != CHUNK_MUT_NOSUMS) {
+                    dt->ok = false;
+                    break;
+                }
+                dt->decoded_cells++;
+                dt->bad_cells++;
+            }
+            uint64_t a = dt->off > cs ? dt->off : cs;
+            uint64_t b = dt->off + dt->len < cs + cl ? dt->off + dt->len : cs + cl;
+            copy_out(shards[i], a - cs, b - cs, dt->buf + (a - dt->off));
+        }
+    }
+
+done:
+    for (unsigned j = 0; j < dt->nmiss; j++)
+        if (local_owned[j])
+            free(local_out[j]);
+    if (wtls)
+        wtls->in_use = false;
+}
+
+static void cr_deg_dec_work(void *arg)
+{
+    cr_deg_dec_task *dt = arg;
+    cr_deg_dec_run(dt);
+    pthread_mutex_lock(dt->mu);
+    (*dt->left)--;
+    if (*dt->left == 0)
+        pthread_cond_signal(dt->cv);
+    pthread_mutex_unlock(dt->mu);
+}
+
 /* Parallel coalesced fast path for degraded local chunk_obj multi-stripe reads: selects k healthy
  * surviving positions (data first, then parity), reads each surviving position's contiguous stripe
  * batch in parallel with one I/O per store, verifies every cell's xxh64 in parallel, and applies
@@ -975,33 +1070,95 @@ static bool try_read_degraded_parallel(const chunk_obj *o, const chunk_geom *g, 
             if (tasks[j].failed)
                 ok = false;
 
-        for (uint64_t s = sb; s <= se && ok; s++) {
-            uint64_t Ls = chunk_stripe_len(g, s);
-            uint8_t *shards[CHUNK_POS_MAX] = {NULL};
-            for (unsigned j = 0; j < k; j++)
-                shards[sel[j]] = pos_bufs[j] + (size_t)((s - sb) * g->cell);
-            unsigned mi = 0;
-            for (unsigned i = 0; i < k; i++)
-                if (!present[i])
-                    shards[i] = out_bufs[mi++];
-            iso_rs_plan_apply(plan, shards, (size_t)Ls);
-            for (unsigned i = 0; i < k; i++) {
-                uint64_t c = s * k + i;
-                if (c < c0 || c > c1)
-                    continue;
-                uint64_t cs = c * g->cell, cl = chunk_cell_len(g, c);
-                if (!present[i]) {
-                    if (rec_sums && xxh64(shards[i], (size_t)cl, 0) != rec_sums[chunk_sums_base(g, i) + s] &&
-                        chunk_mutant != CHUNK_MUT_NOSUMS) {
-                        ok = false;
-                        break;
-                    }
-                    decoded_cells++;
-                    bad_cells++;
+        if (ok) {
+            uint64_t bn = se - sb + 1;
+            if (bn >= 8) {
+                unsigned nw = bn >= 16 ? 4 : 2;
+                cr_deg_dec_task dt[4];
+                bool dinline[4] = {false};
+                pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER;
+                pthread_cond_t dcv = PTHREAD_COND_INITIALIZER;
+                unsigned dleft = nw - 1;
+                uint64_t per = bn / nw, rem = bn % nw, cur = sb;
+                for (unsigned i = 0; i < nw; i++) {
+                    uint64_t cnt = per + (i < rem ? 1 : 0);
+                    dt[i] = (cr_deg_dec_task){
+                        .job = {.fn = cr_deg_dec_work, .arg = &dt[i]},
+                        .mu = &dmu,
+                        .cv = &dcv,
+                        .left = &dleft,
+                        .plan = plan,
+                        .g = g,
+                        .rec_sums = rec_sums,
+                        .present = present,
+                        .sel = sel,
+                        .pos_bufs = pos_bufs,
+                        .caller_out = NULL,
+                        .batch_sb = sb,
+                        .rs_b = cur,
+                        .rs_e = cur + cnt - 1,
+                        .c0 = c0,
+                        .c1 = c1,
+                        .off = off,
+                        .len = len,
+                        .buf = buf,
+                        .nmiss = nmiss,
+                    };
+                    cur += cnt;
                 }
-                uint64_t a = off > cs ? off : cs;
-                uint64_t b = off + len < cs + cl ? off + len : cs + cl;
-                copy_out(shards[i], a - cs, b - cs, buf + (a - off));
+                dinline[0] = true;
+                dt[0].caller_out = out_bufs;
+                unsigned dfailed = 0;
+                for (unsigned i = 1; i < nw; i++) {
+                    if (chunk_rpool_submit(be, &dt[i].job) != 0) {
+                        dinline[i] = true;
+                        dt[i].caller_out = out_bufs;
+                        dfailed++;
+                    }
+                }
+                if (dfailed > 0) {
+                    pthread_mutex_lock(&dmu);
+                    dleft -= dfailed;
+                    pthread_mutex_unlock(&dmu);
+                }
+                for (unsigned i = 0; i < nw; i++)
+                    if (dinline[i])
+                        cr_deg_dec_run(&dt[i]);
+                pthread_mutex_lock(&dmu);
+                while (dleft > 0)
+                    pthread_cond_wait(&dcv, &dmu);
+                pthread_mutex_unlock(&dmu);
+                pthread_cond_destroy(&dcv);
+                pthread_mutex_destroy(&dmu);
+                for (unsigned i = 0; i < nw; i++) {
+                    if (!dt[i].ok)
+                        ok = false;
+                    decoded_cells += dt[i].decoded_cells;
+                    bad_cells += dt[i].bad_cells;
+                }
+            } else {
+                cr_deg_dec_task dt = {
+                    .plan = plan,
+                    .g = g,
+                    .rec_sums = rec_sums,
+                    .present = present,
+                    .sel = sel,
+                    .pos_bufs = pos_bufs,
+                    .caller_out = out_bufs,
+                    .batch_sb = sb,
+                    .rs_b = sb,
+                    .rs_e = se,
+                    .c0 = c0,
+                    .c1 = c1,
+                    .off = off,
+                    .len = len,
+                    .buf = buf,
+                    .nmiss = nmiss,
+                };
+                cr_deg_dec_run(&dt);
+                ok = dt.ok;
+                decoded_cells += dt.decoded_cells;
+                bad_cells += dt.bad_cells;
             }
         }
         sb = se + 1;

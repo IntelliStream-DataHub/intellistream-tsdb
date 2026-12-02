@@ -90,9 +90,10 @@ void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32]
  * headroom + block-aligned padded buffer) and writes zero-copy via O_DIRECT. */
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
                          uint8_t *img, size_t img_len, const uint8_t *pre_hash,
-                         bool framed, bool replace_only);
-/* Make all appended puts/deletes durable. */
+                         bool framed, bool replace_only, uint64_t *wseq_out);
+/* Make all appended puts/deletes durable (chunk_raw_sync_wseq skips flush if wseq is already durable). */
 int chunk_raw_sync(chunk_raw_store *rs);
+int chunk_raw_sync_wseq(chunk_raw_store *rs, uint64_t wseq);
 
 /* Delete a chunk from the raw store (without final cs_sync; caller calls chunk_raw_sync()). */
 int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos);
