@@ -14,6 +14,7 @@ claude-review.sh --base main
 
 ## Physical Cluster Fixes & 1B+ rows/s Ingest (`phys-fixes`)
 
+- [ ] `489c7c5d` (2026-12-02) — Optimize raw chunkstore reads, opens, deletes, and S_ISBLK flock reopen
 - [ ] `32af3fc8` (2026-12-02) — Add raw block device and HM-SMR/ZNS zoned drive support for EC chunk stores
 - [ ] `08fd5e82` (2026-12-02) — Optimize peerlink RDMA throughput and add client-to-server RDMA verbs transport
 - [ ] `f31ac2a5` (2026-12-02) — Fix RDMA/cluster regressions and scale replicated bulk ingest past 1B rows/s
