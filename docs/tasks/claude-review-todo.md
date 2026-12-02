@@ -1,6 +1,6 @@
 # Pending Claude Code Reviews (2026-12-01 – 2026-12-02)
 
-Commits made in the last two days (`main..phys-fixes`, 45 non-merge commits) while Claude Code review was skipped or unavailable due to weekly quota exhaustion.
+Commits made in the last two days (`main..phys-fixes`, 46 non-merge commits) while Claude Code review was skipped or unavailable due to weekly quota exhaustion.
 
 Run post-commit review once quota resets (or with `--use-api-key`):
 
@@ -14,6 +14,7 @@ claude-review.sh --base main
 
 ## Physical Cluster Fixes & 1B+ rows/s Ingest (`phys-fixes`)
 
+- [ ] `08fd5e82` (2026-12-02) — Optimize peerlink RDMA throughput and add client-to-server RDMA verbs transport
 - [ ] `f31ac2a5` (2026-12-02) — Fix RDMA/cluster regressions and scale replicated bulk ingest past 1B rows/s
 
 ## `v0.11-full` Integration & Native Prometheus Fixes
