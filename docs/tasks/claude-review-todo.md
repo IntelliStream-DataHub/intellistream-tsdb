@@ -1,6 +1,6 @@
 # Pending Claude Code Reviews (2026-12-01 – 2026-12-02)
 
-Commits made in the last two days (`main..phys-fixes`, 50 non-merge commits) while Claude Code review was skipped or unavailable due to weekly quota exhaustion.
+Commits made in the last two days (`main..phys-fixes`, 51 non-merge commits) while Claude Code review was skipped or unavailable due to weekly quota exhaustion.
 
 Run post-commit review once quota resets (or with `--use-api-key`):
 
@@ -14,6 +14,7 @@ claude-review.sh --base main
 
 ## Physical Cluster Fixes & 1B+ rows/s Ingest (`phys-fixes`)
 
+- [ ] `89f9fc46` (2026-12-02) — Fix remaining CI failures in health probes, applyholdsmu, removesnap, and upgrade
 - [ ] `990e75d7` (2026-12-02) — Chunk large memtable series and close open margin and cut_move follow-ups
 - [ ] `a84e3ddc` (2026-12-02) — Fix CI regressions across libtsdb.so, repld pruning, PIPE_CAP, snapshot, and docs
 - [ ] `9ddd709d` (2026-12-02) — Add raw group commit, parallel direct encode, and parallel degraded decode
