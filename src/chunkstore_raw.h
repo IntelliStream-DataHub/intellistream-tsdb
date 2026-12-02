@@ -73,6 +73,9 @@ int chunk_raw_epoch_store(chunk_raw_store *rs, uint32_t volume, uint64_t epoch);
 
 /* True when (volume, oid, pos) is currently live in the raw store. */
 bool chunk_raw_exists(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos);
+/* In-memory catalog lookup (O(1), zero disk I/O) for live chunk metadata. */
+bool chunk_raw_cat_lookup(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
+                          uint8_t vuuid_out[16], uint64_t *epoch_out, uint64_t *size_out);
 
 /* Append a complete chunk image (header + cells + sums + footer) without final cs_sync.
  * Continuation pieces (when img_len > max_chunk_bytes) are written and synced first so piece 0

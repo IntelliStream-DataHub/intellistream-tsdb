@@ -625,6 +625,7 @@ void cs_zone_left(cs_device *dev)
 static iso_err seg_write_header(cs_device *dev, uint64_t seg_no, cs_seg_type type,
 				cs_seg_header *out)
 {
+	cs_seg_drain_readers(dev, seg_no);
 	uint64_t seq = dev->next_seg_seq++;
 
 	cs_seg_header hdr;
@@ -1066,6 +1067,7 @@ static void roll_give_back(cs_device *dev, uint64_t next_seg, const cs_holes *ol
 {
 	uint64_t nfirst = cs_geom_seg_first_block(&dev->geom, next_seg);
 	cs_segtab_free_seg(&dev->segtab, next_seg);
+	cs_seg_drain_readers(dev, next_seg);
 	cs_zone_left(dev);
 	dev->head_holes = *old_holes;
 	if (dev->on_file && !dev->keep_blocks)

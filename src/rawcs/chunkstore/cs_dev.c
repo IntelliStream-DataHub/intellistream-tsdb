@@ -1547,6 +1547,10 @@ iso_err cs_open_io(cs_io *io, const cs_open_opts *opts, cs_device **out, char *e
 		cs_index_init(&dev->index, 0, opts->max_index_bytes);
 	cs_trash_init(dev);
 	cs_segtab_init(&dev->segtab, &dev->geom);
+	dev->seg_readers = calloc(dev->segtab.count ? dev->segtab.count : 1,
+				  sizeof(*dev->seg_readers));
+	if (!dev->seg_readers)
+		BAIL(ISO_ERR_NOMEM, "out of memory for segment reader pins");
 	dev->next_seg_seq = 1;
 
 	/* The zone table, before the checkpoint load or a rebuild, either of which may allocate a
@@ -1880,6 +1884,7 @@ fail:
 		cs_index_destroy(&dev->index);
 		cs_trash_free(dev);
 		cs_segtab_destroy(&dev->segtab);
+		free(dev->seg_readers);
 		free(dev->zone_reports);
 		dev->zone_reports = NULL;
 		cs_zonetab_destroy(&dev->zones);
@@ -1922,6 +1927,12 @@ void cs_abandon(cs_device *dev)
 	 * the process, as they would. */
 	cs_index_destroy(&dev->index);
 	cs_trash_free(dev);
+	if (dev->seg_readers) {
+		for (uint64_t s = 0; s < dev->segtab.count; s++)
+			cs_seg_drain_readers(dev, s);
+		free(dev->seg_readers);
+		dev->seg_readers = NULL;
+	}
 	cs_segtab_destroy(&dev->segtab);
 	free(dev->zone_reports);
 	dev->zone_reports = NULL;
@@ -1999,6 +2010,12 @@ iso_err cs_close(cs_device *dev)
 
 	cs_index_destroy(&dev->index);
 	cs_trash_free(dev);
+	if (dev->seg_readers) {
+		for (uint64_t s = 0; s < dev->segtab.count; s++)
+			cs_seg_drain_readers(dev, s);
+		free(dev->seg_readers);
+		dev->seg_readers = NULL;
+	}
 	cs_segtab_destroy(&dev->segtab);
 	free(dev->zone_reports);
 	dev->zone_reports = NULL;
@@ -2666,6 +2683,67 @@ served:
 		return ISO_ERR_RANGE;
 	*view = p + off;
 	return ISO_OK;
+}
+
+iso_err cs_read_range_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off, uint32_t len,
+			     void *dst, cs_chunk_info *info)
+{
+	ISO_ASSERT(dev && id && info);
+	uint32_t bs = dev->geom.block_size;
+	uint64_t blk = 0;
+	uint32_t stored_len = 0;
+	uint64_t seg = 0;
+
+	cs_dev_lock(dev);
+	if (!cs_index_get(&dev->index, id, &blk, &stored_len)) {
+		cs_dev_unlock(dev);
+		return ISO_ERR_NOTFOUND;
+	}
+	if ((uint64_t)off + len > stored_len) {
+		cs_dev_unlock(dev);
+		memset(info, 0, sizeof *info);
+		info->len = stored_len;
+		info->block = blk;
+		return ISO_ERR_RANGE;
+	}
+	bool pinned = false;
+	if (dev->seg_readers && cs_geom_seg_of_block(&dev->geom, blk, &seg) &&
+	    seg < dev->segtab.count) {
+		atomic_fetch_add_explicit(&dev->seg_readers[seg], 1, memory_order_acq_rel);
+		pinned = true;
+	}
+	cs_dev_unlock(dev);
+
+	iso_err rc = ISO_OK;
+	if (len > 0) {
+		uint64_t byte_off = cs_geom_block_off(&dev->geom, blk) + CS_REC_HDR_SIZE + off;
+		uint64_t align_mask = (uint64_t)bs - 1;
+		uint64_t align_start = byte_off & ~align_mask;
+		uint64_t align_end = (byte_off + len + align_mask) & ~align_mask;
+		size_t align_len = (size_t)(align_end - align_start);
+		uint8_t *buf = cs_thread_buf(align_len, bs);
+		if (!buf) {
+			rc = ISO_ERR_NOMEM;
+		} else {
+			/* Call the lock-free backend pread directly without dev->lock so all
+			 * concurrent reader threads execute O_DIRECT I/O in parallel. */
+			rc = dev->io->ops->read(dev->io, buf, align_len, align_start);
+			if (rc == ISO_OK)
+				memcpy(dst, buf + (byte_off - align_start), len);
+		}
+	}
+
+	if (pinned)
+		atomic_fetch_sub_explicit(&dev->seg_readers[seg], 1, memory_order_release);
+
+	if (rc == ISO_OK) {
+		memset(info, 0, sizeof *info);
+		info->len = stored_len;
+		info->block = blk;
+		atomic_fetch_add_explicit(&dev->gets_served, 1, memory_order_relaxed);
+		atomic_fetch_add_explicit(&dev->bytes_served, len, memory_order_relaxed);
+	}
+	return rc;
 }
 
 /*

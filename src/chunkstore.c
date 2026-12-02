@@ -1852,19 +1852,28 @@ int chunk_store_del(chunk_store *st, const chunk_ident *id, uint64_t epoch)
         if (rc == 0 && epoch > v->epoch)
             rc = epoch_store(st, v, epoch);
         if (rc == 0) {
-            chunk_hdr h;
-            int pr = chunk_raw_peek(st->raw, id->volume, id->oid, id->pos, &h, NULL, NULL);
-            if (pr == TSDB_ERR_NOTFOUND)
-                rc = TSDB_ERR_NOTFOUND;
-            else if (pr == TSDB_ERR_IO)
-                rc = TSDB_ERR_IO;
-            else if (pr == 0) {
-                if (memcmp(h.vuuid, id->vuuid, 16) != 0)
+            uint8_t cat_vuuid[16];
+            uint64_t cat_epoch = 0;
+            if (chunk_raw_cat_lookup(st->raw, id->volume, id->oid, id->pos, cat_vuuid, &cat_epoch, NULL)) {
+                if (memcmp(cat_vuuid, id->vuuid, 16) != 0)
                     rc = TSDB_ERR_NOTFOUND;
-                else if (epoch < h.epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
+                else if (epoch < cat_epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
                     rc = CHUNK_ERR_FENCED;
+            } else {
+                chunk_hdr h;
+                int pr = chunk_raw_peek(st->raw, id->volume, id->oid, id->pos, &h, NULL, NULL);
+                if (pr == TSDB_ERR_NOTFOUND)
+                    rc = TSDB_ERR_NOTFOUND;
+                else if (pr == TSDB_ERR_IO)
+                    rc = TSDB_ERR_IO;
+                else if (pr == 0) {
+                    if (memcmp(h.vuuid, id->vuuid, 16) != 0)
+                        rc = TSDB_ERR_NOTFOUND;
+                    else if (epoch < h.epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
+                        rc = CHUNK_ERR_FENCED;
+                }
+                /* pr == TSDB_ERR_CORRUPT: an unparseable chunk may be deleted (it is an erasure) */
             }
-            /* pr == TSDB_ERR_CORRUPT: an unparseable chunk may be deleted (it is an erasure) */
         }
         if (rc == 0)
             rc = chunk_raw_del_chunk(st->raw, id->volume, id->oid, id->pos);

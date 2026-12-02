@@ -388,6 +388,14 @@ iso_err cs_get_view(cs_device *dev, const cs_chunk_id *id, bool verify, const ui
 iso_err cs_get_range_view(cs_device *dev, const cs_chunk_id *id, uint32_t off, uint32_t len,
 			  const uint8_t **view, cs_chunk_info *info);
 
+/* Lock-free concurrent range read into caller-supplied `dst` for callers that verify end-to-end
+ * payload integrity themselves (such as tsdb's chunk_ftr / per-cell xxh64 / granule CRC32C).
+ * Holds dev->lock only for the in-memory index lookup and segment reader pin, then issues a single
+ * aligned pread for [off, off + len) without serializing concurrent readers or re-reading header
+ * and footer blocks. */
+iso_err cs_read_range_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off, uint32_t len,
+			     void *dst, cs_chunk_info *info);
+
 /* Rewrite the record a ranged read found with a bad sub-block table (`info->retable`), if the
  * index still names `block` and no sweep trashed it. Contract at the definition in cs_dev.c. */
 iso_err cs_retable(cs_device *dev, const cs_chunk_id *id, uint64_t block);

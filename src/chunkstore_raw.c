@@ -105,6 +105,12 @@ bool chunk_raw_exists(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
     (void)rs; (void)volume; (void)oid; (void)pos;
     return false;
 }
+bool chunk_raw_cat_lookup(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
+                          uint8_t vuuid_out[16], uint64_t *epoch_out, uint64_t *size_out)
+{
+    (void)rs; (void)volume; (void)oid; (void)pos; (void)vuuid_out; (void)epoch_out; (void)size_out;
+    return false;
+}
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
                          const uint8_t *img, size_t img_len, bool replace_only)
 {
@@ -640,15 +646,13 @@ static int raw_read_slice(cs_device *dev, const cs_chunk_id *cid0, uint32_t volu
 
     uint8_t *out = dst;
     if (piece_cap >= total_size) {
-        const uint8_t *view = NULL;
         cs_chunk_info info;
-        iso_err rc = cs_get_range_view(dev, cid0, (uint32_t)file_off, (uint32_t)len, &view, &info);
+        iso_err rc = cs_read_range_direct(dev, cid0, (uint32_t)file_off, (uint32_t)len, out, &info);
         if (rc != ISO_OK) {
             if (rc == ISO_ERR_IO && real_io)
                 *real_io = true;
             return map_iso_err(rc);
         }
-        memcpy(out, view, len);
         return 0;
     }
 
@@ -666,9 +670,8 @@ static int raw_read_slice(cs_device *dev, const cs_chunk_id *cid0, uint32_t volu
         }
         size_t take = len - done < prem ? len - done : (size_t)prem;
         cs_chunk_id pid = (p == 0) ? *cid0 : raw_data_id(volume, oid, pos, p);
-        const uint8_t *view = NULL;
         cs_chunk_info info;
-        iso_err rc = cs_get_range_view(dev, &pid, poff, (uint32_t)take, &view, &info);
+        iso_err rc = cs_read_range_direct(dev, &pid, poff, (uint32_t)take, out + done, &info);
         if (rc != ISO_OK) {
             if (rc == ISO_ERR_IO && real_io)
                 *real_io = true;
@@ -676,7 +679,6 @@ static int raw_read_slice(cs_device *dev, const cs_chunk_id *cid0, uint32_t volu
                 return TSDB_ERR_CORRUPT; /* missing continuation piece of a visible chunk */
             return map_iso_err(rc);
         }
-        memcpy(out + done, view, take);
         done += take;
     }
     return 0;
@@ -874,16 +876,38 @@ static int raw_sys_read(const char *path, const cs_chunk_id *sys_id, char *buf, 
     return 0;
 }
 
+static int raw_flock_ex(int fd, bool is_blk)
+{
+    /* On Linux block devices, systemd-udevd takes a brief shared BSD flock() on IN_CLOSE_WRITE
+     * while blkid probes a freshly closed device; retry briefly on S_ISBLK to avoid racing udev. */
+    int tries = is_blk ? 50 : 1;
+    for (int i = 0; i < tries; i++) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+            return 0;
+        if (errno != EWOULDBLOCK && errno != EINTR)
+            return -1;
+        if (i + 1 < tries) {
+            struct timespec ts = { 0, 10000000 }; /* 10 ms */
+            nanosleep(&ts, NULL);
+        }
+    }
+    errno = EWOULDBLOCK;
+    return -1;
+}
+
 static int raw_sys_write(const char *path, const cs_chunk_id *sys_id, const char *buf, size_t len,
                          char *err, size_t errlen)
 {
     pthread_once(&rawcs_log_once, rawcs_log_init);
     if (!path || !*path || !buf || len == 0)
         return TSDB_ERR_INVALID;
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
     int lfd = open(path, O_RDONLY | O_CLOEXEC);
     if (lfd < 0)
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
-    if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+    if (raw_flock_ex(lfd, S_ISBLK(st.st_mode)) != 0) {
         int e = errno;
         close(lfd);
         if (err && errlen)
@@ -1064,7 +1088,7 @@ int chunk_raw_open(const char *path, bool read_only, bool quiet, chunk_raw_store
         lfd = open(path, O_RDONLY | O_CLOEXEC);
         if (lfd < 0)
             return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
-        if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        if (raw_flock_ex(lfd, S_ISBLK(st.st_mode)) != 0) {
             int busy = (errno == EWOULDBLOCK);
             if (busy && !quiet)
                 fprintf(stderr, "tsdb: raw chunk store %s is open elsewhere\n", path);
@@ -1182,12 +1206,12 @@ int chunk_raw_open(const char *path, bool read_only, bool quiet, chunk_raw_store
         uint16_t pos = 0;
         if (!is_raw_piece0_id(&scan.miss_ids[i], &vol, &pos))
             continue;
-        const uint8_t *view = NULL;
+        uint8_t hb[CHUNK_HDR_BYTES];
         cs_chunk_info info;
-        iso_err grc = cs_get_range_view(dev, &scan.miss_ids[i], 0, CHUNK_HDR_BYTES, &view, &info);
+        iso_err grc = cs_read_range_direct(dev, &scan.miss_ids[i], 0, CHUNK_HDR_BYTES, hb, &info);
         if (grc == ISO_OK) {
             chunk_hdr h;
-            if (chunk_hdr_decode(view, &h) == 0 && h.pos == pos) {
+            if (chunk_hdr_decode(hb, &h) == 0 && h.pos == pos) {
                 raw_cat_ent e;
                 memset(&e, 0, sizeof e);
                 e.state = 1;
@@ -1315,6 +1339,39 @@ bool chunk_raw_exists(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
     return cs_exists(rs->dev, &cid);
 }
 
+bool chunk_raw_cat_lookup(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
+                          uint8_t vuuid_out[16], uint64_t *epoch_out, uint64_t *size_out)
+{
+    if (!rs || pos >= CHUNK_POS_MAX)
+        return false;
+    cs_chunk_id cid0 = raw_data_id(volume, oid, pos, 0);
+    bool found = false;
+    pthread_mutex_lock(&rs->cat_mu);
+    if (rs->cat_cap > 0) {
+        size_t mask = rs->cat_cap - 1;
+        size_t idx = (size_t)cid_hash(&cid0) & mask;
+        for (;;) {
+            const raw_cat_ent *e = &rs->cat[idx];
+            if (e->state == 0)
+                break;
+            if (e->state == 1 && memcmp(e->cid.b, cid0.b, 16) == 0 &&
+                e->volume == volume && e->pos == pos && memcmp(e->oid, oid, 16) == 0) {
+                if (vuuid_out)
+                    memcpy(vuuid_out, e->vuuid, 16);
+                if (epoch_out)
+                    *epoch_out = e->epoch;
+                if (size_out)
+                    *size_out = e->size;
+                found = true;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    pthread_mutex_unlock(&rs->cat_mu);
+    return found;
+}
+
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
                          const uint8_t *img, size_t img_len, bool replace_only)
 {
@@ -1398,19 +1455,28 @@ int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[
         return TSDB_ERR_READONLY;
 
     cs_chunk_id cid0 = raw_data_id(volume, oid, pos, 0);
-    /* Determine whether this chunk had continuation pieces before removing piece 0. */
+    /* Determine whether this chunk had continuation pieces before removing piece 0.
+     * Piece 0 is always filled to exactly rs->max_chunk_bytes before piece 1 is created,
+     * so info.len < rs->max_chunk_bytes proves npieces == 1 with zero disk reads. */
     uint32_t npieces = 1;
     cs_chunk_info info;
     if (cs_stat_chunk(rs->dev, &cid0, &info) != ISO_OK)
         return TSDB_ERR_NOTFOUND;
-    const uint8_t *view = NULL;
-    cs_chunk_info hinfo;
-    if (cs_get_range_view(rs->dev, &cid0, 0, CHUNK_HDR_BYTES, &view, &hinfo) == ISO_OK) {
-        chunk_hdr h;
-        if (chunk_hdr_decode(view, &h) == 0 && hinfo.len > 0) {
-            uint64_t fsz = chunk_file_size(&h.g, h.pos);
-            if (fsz > hinfo.len)
-                npieces = (uint32_t)((fsz + hinfo.len - 1) / hinfo.len);
+    if (info.len >= rs->max_chunk_bytes && info.len > 0) {
+        uint64_t fsz = 0;
+        if (chunk_raw_cat_lookup(rs, volume, oid, pos, NULL, NULL, &fsz) && fsz > info.len) {
+            npieces = (uint32_t)((fsz + info.len - 1) / info.len);
+        } else {
+            uint8_t hb[CHUNK_HDR_BYTES];
+            cs_chunk_info hinfo;
+            if (cs_read_range_direct(rs->dev, &cid0, 0, CHUNK_HDR_BYTES, hb, &hinfo) == ISO_OK) {
+                chunk_hdr h;
+                if (chunk_hdr_decode(hb, &h) == 0 && hinfo.len > 0) {
+                    fsz = chunk_file_size(&h.g, h.pos);
+                    if (fsz > hinfo.len)
+                        npieces = (uint32_t)((fsz + hinfo.len - 1) / hinfo.len);
+                }
+            }
         }
     }
 
@@ -1442,9 +1508,9 @@ int chunk_raw_peek(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], 
     if (!rs || !rs->dev || pos >= CHUNK_POS_MAX)
         return TSDB_ERR_INVALID;
     cs_chunk_id cid0 = raw_data_id(volume, oid, pos, 0);
-    const uint8_t *view = NULL;
+    uint8_t hb[CHUNK_HDR_BYTES];
     cs_chunk_info info;
-    iso_err rc = cs_get_range_view(rs->dev, &cid0, 0, CHUNK_HDR_BYTES, &view, &info);
+    iso_err rc = cs_read_range_direct(rs->dev, &cid0, 0, CHUNK_HDR_BYTES, hb, &info);
     if (rc != ISO_OK) {
         if (rc == ISO_ERR_IO && real_io)
             *real_io = true;
@@ -1453,7 +1519,7 @@ int chunk_raw_peek(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], 
         return map_iso_err(rc);
     }
     chunk_hdr h;
-    if (chunk_hdr_decode(view, &h) != 0 || memcmp(h.oid, oid, 16) != 0 || h.pos != pos)
+    if (chunk_hdr_decode(hb, &h) != 0 || memcmp(h.oid, oid, 16) != 0 || h.pos != pos)
         return TSDB_ERR_CORRUPT;
     uint64_t expected = chunk_file_size(&h.g, h.pos);
     if (info.len > expected)
@@ -1475,9 +1541,9 @@ int chunk_raw_rd_open(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
         return TSDB_ERR_INVALID;
 
     cs_chunk_id cid0 = raw_data_id(volume, oid, pos, 0);
-    const uint8_t *view = NULL;
+    uint8_t hb[CHUNK_HDR_BYTES];
     cs_chunk_info info;
-    iso_err irc = cs_get_range_view(rs->dev, &cid0, 0, CHUNK_HDR_BYTES, &view, &info);
+    iso_err irc = cs_read_range_direct(rs->dev, &cid0, 0, CHUNK_HDR_BYTES, hb, &info);
     if (irc != ISO_OK) {
         if (irc == ISO_ERR_IO && real_io)
             *real_io = true;
@@ -1485,8 +1551,6 @@ int chunk_raw_rd_open(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
             return TSDB_ERR_CORRUPT;
         return map_iso_err(irc);
     }
-    uint8_t hb[CHUNK_HDR_BYTES];
-    memcpy(hb, view, CHUNK_HDR_BYTES);
     chunk_hdr h;
     if (chunk_hdr_decode(hb, &h) != 0 || memcmp(h.oid, oid, 16) != 0 || h.pos != pos ||
         (want_vuuid && memcmp(h.vuuid, want_vuuid, 16) != 0))

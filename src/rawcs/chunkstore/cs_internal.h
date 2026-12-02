@@ -236,6 +236,10 @@ struct cs_device {
 
 	cs_index index;
 	cs_segtab segtab;
+	/* Per-segment in-flight concurrent direct reader count (cs_read_range_direct). Incremented
+	 * under dev->lock after cs_index_get succeeds and decremented lock-free after pread; drained
+	 * before any segment is discarded, zone-reset, or rewritten. */
+	_Atomic uint32_t *seg_readers;
 
 	/* What a host-managed drive said of its zones at open, kept since (plan 3b-4-z7a,
 	 * cs_zonetab.h); empty on any other device. Under `lock`, as the segment table that reads it.
@@ -840,6 +844,16 @@ static inline void cs_dev_unlock(cs_device *dev)
 		cs_defect_save_failstop(dev);
 	atomic_store_explicit(&dev->lock_held, false, memory_order_relaxed);
 	pthread_mutex_unlock(&dev->lock);
+}
+
+static inline void cs_seg_drain_readers(cs_device *dev, uint64_t seg)
+{
+	if (!dev->seg_readers || seg >= dev->segtab.count)
+		return;
+	while (atomic_load_explicit(&dev->seg_readers[seg], memory_order_acquire) > 0) {
+		struct timespec ts = { 0, 50000 }; /* 50 us */
+		nanosleep(&ts, NULL);
+	}
 }
 
 /* `dev->lock` if nobody holds it, marked held as cs_dev_lock marks it; false, and nothing

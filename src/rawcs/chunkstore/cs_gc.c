@@ -644,6 +644,7 @@ static iso_err release_segment(cs_device *dev, uint64_t victim)
 	const cs_segtab_slot *vs = &dev->segtab.seg[victim];
 	const uint32_t adopted_used = (vs->flags & CS_SEG_F_ADOPTED) ? vs->used_blocks : 0;
 	cs_segtab_free_seg(&dev->segtab, victim);
+	cs_seg_drain_readers(dev, victim);
 
 	/* On a host-managed device the reset is the only way the zone becomes writable again, and
 	 * it goes through the gate like every other: a failure there is a device failure, and a

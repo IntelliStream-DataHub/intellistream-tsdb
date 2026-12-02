@@ -339,6 +339,7 @@ static iso_err zone_apply(cs_device *dev, uint64_t seg, cs_zreset_why w, zone_ve
 		cs_segtab_set_held(&dev->segtab, seg, true);
 		return ISO_ERR_BUSY;
 	}
+	cs_seg_drain_readers(dev, seg);
 	iso_err rc = cs_io_discard(dev->io, off,
 				   dev->geom.segment_blocks * (uint64_t)dev->geom.block_size);
 	cs_zone_after_reset(dev, off, rc);
