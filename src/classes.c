@@ -757,13 +757,14 @@ static void run_stats(const mt_series *ms, int64_t *tmin, int64_t *tmax)
     *tmin = INT64_MAX;
     *tmax = INT64_MIN;
     if (ms->sorted && ms->n) {
-        *tmin = ms->ts[0];
-        *tmax = ms->ts[ms->n - 1];
+        *tmin = mt_series_ts(ms, 0);
+        *tmax = mt_series_ts(ms, ms->n - 1);
         return;
     }
     for (uint32_t j = 0; j < ms->n; j++) {
-        *tmin = MIN(*tmin, ms->ts[j]);
-        *tmax = MAX(*tmax, ms->ts[j]);
+        int64_t tj = mt_series_ts(ms, j);
+        *tmin = MIN(*tmin, tj);
+        *tmax = MAX(*tmax, tj);
     }
 }
 

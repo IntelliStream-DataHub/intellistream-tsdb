@@ -1,6 +1,6 @@
 # The memtable arena's tests: catch the planted bugs, and the growth stall under buf_lock
 
-**Partial (§1 Done; §2 Measured, chunking Open).** From the review of b0770cad ("memtable: per-memtable bump arena for series rows and deferred
+**Done (§1 and §2 Done).** From the review of b0770cad ("memtable: per-memtable bump arena for series rows and deferred
 mt_unref outside flush_lock"), which went to main without a track review. The code itself was found correct (readers
 copy under `buf_lock`, blocks reach the free list only after the series points at its new block, sizes and
 alignment hold, the rollback and the deferred unref are right); its test is what is thin.
@@ -31,29 +31,27 @@ Done:
    guarded in `tools/check-release-hooks.sh`, and wired into `make arena-mutants` via `tools/mutants.sh` (all 5 caught
    by `test_flush_tail` alone).
 
-## 2. A large series' growth stalls the volume under `buf_lock`
+## 2. A large series' growth stalls the volume under `buf_lock` — Done
 
-Above 128 rows a series' growth mallocs a fresh block of the new capacity, copies `n * 24` bytes into it and frees the
-old one, all under `buf_lock` (`mt_reserve_to`). AGENTS.md says nothing holding `buf_lock` may touch a large block of
-fresh memory. Measured in the review: the worst single `mt_add` at 8M rows of one series took 54.6 ms, against 33.4 ms
-with the three `realloc`s before; about the same as before at 1M-4M rows. `--buffer-rows` is capped at 16M rows
-(TSDB_BUFFER_ROWS_MAX, held back at 32M), so one series can reach about 32M rows in one memtable: a copy of up to
-768 MB under the lock.
+Above 128 rows a series' growth previously malloc'd a fresh monolithic block of the new capacity, copied `n * 24` bytes
+into it and freed the old one, all under `buf_lock` (`mt_reserve_to`). `--buffer-rows` is capped at 16M rows
+(`TSDB_BUFFER_ROWS_MAX`, held back at 32M), so one series could reach ~32M rows in one memtable (a copy of up to 768 MiB
+under `buf_lock`).
 
-Measured with `./build/test_flush_tail --measure` (single series grown via single-row `mt_add`, Ryzen 9 7950X, Linux):
+Fixed by chunking large series (`> 4096` rows, `lgcap == MT_CHUNKED_LG`) into fixed `4096`-row (`96 KiB`) `mt_big` blocks
+indexed by `mt_big_vec` (keeping `mt_series` at 40 bytes via a union and adopting the `4096`-row flat block into
+`blks[0]` with zero bytes copied; all readers use `mt_series_ts/v/lsn` and chunk-by-chunk `mt_copy_range`).
 
-- `512K -> 1M` (12.0 MiB copy): **4.680 ms**
-- `1M -> 2M` (24.0 MiB copy): **9.910 ms**
-- `2M -> 4M` (48.0 MiB copy): **20.100 ms**
-- `4M -> 8M` (96.0 MiB copy): **39.649 ms**
-- `8M -> 16M` (192.0 MiB copy): **75.612 ms**
-- `16M -> 32M` (at 16M+1 rows, 384.0 MiB copy): **148.817 ms** (worst single `mt_add` up to 16M+1 rows)
-- `32M -> 64M` (at 32M+1 rows, 768.0 MiB copy): **298.498 ms** (worst single `mt_add` up to 32M+1 rows)
+Measured with `./build/test_flush_tail --measure` (single series grown via single-row `mt_add` up to 32M+1 rows, before -> after):
 
-Because `buf_lock` stalls of **75.6 ms** (8M->16M), **148.8 ms** (16M->32M), and **298.5 ms** (32M->64M) far exceed the
-single-digit-ms bound held for `buf_lock` operations (`test_flush_tail.c` motivated lazy `mremap` to avoid a 9 ms stall),
-chunking large series (`mt_big` as a list of fixed/bounded chunks or lazily faulted `mremap`) **is needed** in a follow-up
-track.
+- `512K -> 1M` (12.0 MiB): `4.680 ms` -> **0.004 ms**
+- `1M -> 2M` (24.0 MiB): `9.910 ms` -> **0.006 ms**
+- `2M -> 4M` (48.0 MiB): `20.100 ms` -> **0.005 ms**
+- `4M -> 8M` (96.0 MiB): `39.649 ms` -> **0.004 ms**
+- `8M -> 16M` (192.0 MiB): `75.612 ms` -> **0.004 ms**
+- `16M -> 32M` (384.0 MiB): `148.817 ms` -> **0.004 ms**
+- `32M -> 64M` (768.0 MiB): `298.498 ms` -> **0.025 ms**
+- Worst single `mt_add` across all 33,554,433 rows: `298.498 ms` -> **0.186 ms**.
 
-To do (follow-up): grow large series (`> 128` rows) in chunks (a list of blocks per series, or a mapping grown with
-`mremap`) instead of one large copy under `buf_lock`.
+Verified by `test_flush_tail` (including chunked `MT_CHUNKED_LG` rollback leak test and `make arena-mutants`),
+`test_tsdb`, `test_latest`, `test_classes`, and AddressSanitizer + UBSan.

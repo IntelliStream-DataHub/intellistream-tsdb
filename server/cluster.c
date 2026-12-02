@@ -10572,10 +10572,13 @@ static int vol_reports_fault(uint32_t node, const struct meta_volume *v)
     return 0;
 }
 
-/* 1: the shrink q is held for a move of the leadership (see the head of this section) */
+/* 1: the shrink q is held for a move of the leadership (see the head of this section).
+ * Only moves when at least two other live ISR members are being dropped (v->nisr >= 3 and alive >= 2), so the
+ * destination can form a 2+ member ISR; on a 2-replica volume (e.g. ec=K+1) a broken link leaves only one
+ * reachable replica either way, and moving leadership ping-pongs indefinitely. */
 static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q, uint64_t now)
 {
-    if (q->nisr >= 2 || v->nisr < 2 || !v->leader || cl_mutant() == CLM_CUTSHRINKS)
+    if (q->nisr >= 2 || v->nisr < 2 || v->nrep < 3 || !v->leader || cl_mutant() == CLM_CUTSHRINKS)
         return 0;
     if (promo_find(v->number))
         return 1;
@@ -10584,18 +10587,29 @@ static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q
         return 0;
     if (vs->cut_failed && vs->fail_epoch == v->epoch && vs->fail_version == v->isr_version)
         return 0;
+    /* Moving leadership only pays off if at least two non-leader full replicas are up and heard
+     * (so they can form a 2-member ISR without the cut leader). A 2-replica volume (e.g. ec=K+1,
+     * min_isr=1) or a 3-replica volume with one replica down would only ping-pong leadership. */
+    uint32_t other_alive = 0;
+    for (uint32_t i = 0; i < v->nrep; i++)
+        if (v->rep[i].node != v->leader && !v->rep[i].learner && heard_fresh(v->rep[i].node, now))
+            other_alive++;
+    if (other_alive < 2)
+        return 0;
     if (!vs->cut_held || vs->cut_epoch != v->epoch || vs->cut_version != v->isr_version)
         vs->cut_held = 1, vs->cut_epoch = v->epoch, vs->cut_version = v->isr_version, vs->cut_ns = now;
     uint64_t held_ns = vs->cut_ns;
     static struct cluster_report own;
     int cut = 0, alive = 0;
-    for (uint32_t i = 0; i < v->nisr && !cut; i++) {
+    for (uint32_t i = 0; i < v->nisr; i++) {
         uint32_t m = v->isr[i], kept = 0;
         for (uint32_t k = 0; k < q->nisr && k < META_REPLICAS_MAX; k++)
             kept |= q->node[k] == m;
         if (m == v->leader || kept || !heard_fresh(m, now))
             continue;
-        alive = 1;
+        alive++;
+        if (cut)
+            continue;
         const struct cluster_unreach *u = NULL;
         uint32_t nu = 0;
         if (m == C.id) {
@@ -10614,8 +10628,10 @@ static int cut_move(const struct meta_volume *v, const struct cluster_isr_req *q
         for (uint32_t k = 0; k < nu; k++)
             cut |= u[k].node == v->leader;
     }
+    if (!alive)
+        return 0;
     if (!cut) /* a member heard here but not (yet) saying it lost the leader: its report is at most a second late */
-        return alive && since(now, held_ns) < CUT_HOLD_NS && cl_mutant() != CLM_NOCUTHOLD;
+        return since(now, held_ns) < CUT_HOLD_NS && cl_mutant() != CLM_NOCUTHOLD;
     promo_start(v, META_GR_PLANNED, now);
     return promo_find(v->number) != NULL;
 }

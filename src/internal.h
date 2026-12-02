@@ -1467,42 +1467,22 @@ sched *query_sched(tsdb *t);
 void query_note_series(tsdb *t, tsdb_sid id); /* a series read by a multi call: a candidate for the hot-reads list */
 
 /* ---- memtable + WAL (memtable.c) ---- */
-/* mt_series.fl (latest.c, design-latest.md 2.2): kept by mt_add when it is given the series' type */
-enum { MTF_HAS_NN = 1, MTF_HAS_NULL = 2, MTF_NN_STALE = 4 };
-typedef struct mt_series {
-    int64_t *ts;
-    uint64_t *v; /* slots, zero-extended */
-    uint64_t *lsn; /* WAL sequence of each row; increasing, 0 when already durable */
-    uint32_t n;
-    uint32_t pend; /* rows a reservation counted for the insert under way (mt_reserve_rows), 0 between inserts */
-    uint32_t top_nn; /* index of the newest non-null row (the later one on equal timestamps), with MTF_HAS_NN */
-    bool sorted; /* non-decreasing ts, in insertion order */
-    uint8_t fl;   /* MTF_*: a non-null row was added; a null was added; the newest non-null row was overwritten by a null */
-    uint8_t type; /* the series' type once a row was added with tracking (fl != 0), else 0 */
-    uint8_t lgcap; /* the capacity of ts, v and lsn: (1 << lgcap) >> 1, so 0 for none (mt_cap; always a power of two) */
-} mt_series;
-_Static_assert(sizeof(mt_series) == 40, "mt_series stays 40 bytes");
-
-/* A flushed memtable's series and their newest timestamps, while its WAL segment may still be replayed (classes.c) */
-struct cls_wtail {
-    struct cls_wtail *next;
-    uint64_t seq;
-    uint64_t fno_end; /* the end of its segment's positions: a leader keeps it while a replica may hold one below */
-    size_t n;
-    size_t bytes; /* allocated (tsdb_free_big) */
-    bool sorted;  /* ids sorted (with max): only once a fold or a switch needed it (wtail_sort, under flush_lock) */
-    uint32_t *ids;
-    int64_t *max;
-};
-
 /* Per-memtable bump arena for series row arrays (ts, v, lsn packed into one cap * 24 B block).
  * Small/medium capacities (4..128 rows) are carved from geometrically growing chunks (64 KiB..4 MiB) with
- * per-size-class free lists for growth/rollback reuse; larger capacities use standalone mt_big blocks
- * freed immediately on growth so high-rate series do not retain dead intermediate slabs. */
+ * per-size-class free lists for growth/rollback reuse; medium capacities (256..4096 rows) use standalone
+ * mt_big blocks freed immediately on growth; larger series (> 4096 rows, lgcap == MT_CHUNKED_LG) grow in
+ * fixed 4096-row (96 KiB) mt_big blocks held in mt_big_vec so growth past 4096 rows never copies rows under
+ * buf_lock. */
 #define MT_INIT_CAP 4u
-#define MT_INIT_LG 3u      /* mt_cap: (1 << 3) >> 1 == 4 */
-#define MT_ARENA_MAX_LG 8u /* mt_cap: (1 << 8) >> 1 == 128 (3 KiB per block) */
+#define MT_INIT_LG 3u          /* mt_cap: (1 << 3) >> 1 == 4 */
+#define MT_ARENA_MAX_LG 8u     /* mt_cap: (1 << 8) >> 1 == 128 (3 KiB per block) */
 #define MT_SLAB_N (MT_ARENA_MAX_LG - MT_INIT_LG + 1)
+#define MT_BIG_PAD 64u         /* 1 cache-line stagger between ts, v, lsn in mt_big to avoid 4 KiB L1D set aliasing */
+#define MT_BIG_CHUNK_SHIFT 12u /* 4096 rows (~96 KiB) per chunked mt_big block */
+#define MT_BIG_CHUNK_CAP (1u << MT_BIG_CHUNK_SHIFT)
+#define MT_BIG_CHUNK_MASK (MT_BIG_CHUNK_CAP - 1u)
+#define MT_BIG_MAX_FLAT_LG 13u /* mt_cap: (1 << 13) >> 1 == 4096 */
+#define MT_CHUNKED_LG 255u     /* sentinel lgcap: s->vec holds chunked 4096-row mt_big blocks */
 
 typedef struct mt_chunk {
     struct mt_chunk *next;
@@ -1515,11 +1495,88 @@ _Static_assert(sizeof(mt_chunk) == 32, "mt_chunk keeps 32-byte alignment");
 
 typedef struct mt_big {
     struct mt_big *prev, *next;
-    size_t bytes; /* total allocation size (sizeof(mt_big) + cap * 24) */
+    size_t bytes; /* total allocation size (sizeof(mt_big) + cap * 24 + 2 * MT_BIG_PAD) */
     uint64_t pad;
     uint8_t data[];
 } mt_big;
 _Static_assert(sizeof(mt_big) == 32, "mt_big keeps 32-byte alignment");
+
+typedef struct mt_big_vec {
+    struct mt_big_vec *prev, *next; /* doubly-linked on memtable.vec_head for bulk mt_unref */
+    uint32_t nblks, cap_blks;       /* allocated 4096-row mt_big blocks and pointer array capacity */
+    mt_big **blks;                  /* each block holds ts[4096], pad, v[4096], pad, lsn[4096] */
+} mt_big_vec;
+
+/* mt_series.fl (latest.c, design-latest.md 2.2): kept by mt_add when it is given the series' type */
+enum { MTF_HAS_NN = 1, MTF_HAS_NULL = 2, MTF_NN_STALE = 4 };
+typedef struct mt_series {
+    union {
+        struct {
+            int64_t *ts;
+            uint64_t *v;   /* slots, zero-extended */
+            uint64_t *lsn; /* WAL sequence of each row; increasing, 0 when already durable */
+        };
+        struct {
+            mt_big_vec *vec; /* valid when lgcap == MT_CHUNKED_LG */
+            uint64_t _vec_pad1;
+            uint64_t _vec_pad2;
+        };
+    };
+    uint32_t n;
+    uint32_t pend;   /* rows a reservation counted for the insert under way (mt_reserve_rows), 0 between inserts */
+    uint32_t top_nn; /* index of the newest non-null row (the later one on equal timestamps), with MTF_HAS_NN */
+    bool sorted;     /* non-decreasing ts, in insertion order */
+    uint8_t fl;      /* MTF_*: a non-null row was added; a null was added; the newest non-null row was overwritten by a null */
+    uint8_t type;    /* the series' type once a row was added with tracking (fl != 0), else 0 */
+    uint8_t lgcap;   /* 0: none; 3..8: arena slab; 9..13: flat mt_big (256..4096); MT_CHUNKED_LG: chunked mt_big_vec */
+} mt_series;
+_Static_assert(sizeof(mt_series) == 40, "mt_series stays 40 bytes");
+
+static inline int64_t *mt_blk_ts(mt_big *b) { return (int64_t *)b->data; }
+static inline uint64_t *mt_blk_v(mt_big *b)
+{
+    return (uint64_t *)(b->data + (size_t)MT_BIG_CHUNK_CAP * sizeof(int64_t) + MT_BIG_PAD);
+}
+static inline uint64_t *mt_blk_lsn(mt_big *b)
+{
+    return (uint64_t *)(b->data + (size_t)MT_BIG_CHUNK_CAP * (sizeof(int64_t) + sizeof(uint64_t)) + 2 * MT_BIG_PAD);
+}
+static inline size_t mt_series_cap(const mt_series *s)
+{
+    if (__builtin_expect(s->lgcap == MT_CHUNKED_LG, 0))
+        return (size_t)s->vec->nblks << MT_BIG_CHUNK_SHIFT;
+    return (size_t)(((uint64_t)1 << s->lgcap) >> 1);
+}
+static inline int64_t mt_series_ts(const mt_series *s, size_t idx)
+{
+    if (__builtin_expect(s->lgcap == MT_CHUNKED_LG, 0))
+        return mt_blk_ts(s->vec->blks[idx >> MT_BIG_CHUNK_SHIFT])[idx & MT_BIG_CHUNK_MASK];
+    return s->ts[idx];
+}
+static inline uint64_t mt_series_v(const mt_series *s, size_t idx)
+{
+    if (__builtin_expect(s->lgcap == MT_CHUNKED_LG, 0))
+        return mt_blk_v(s->vec->blks[idx >> MT_BIG_CHUNK_SHIFT])[idx & MT_BIG_CHUNK_MASK];
+    return s->v[idx];
+}
+static inline uint64_t mt_series_lsn(const mt_series *s, size_t idx)
+{
+    if (__builtin_expect(s->lgcap == MT_CHUNKED_LG, 0))
+        return mt_blk_lsn(s->vec->blks[idx >> MT_BIG_CHUNK_SHIFT])[idx & MT_BIG_CHUNK_MASK];
+    return s->lsn[idx];
+}
+
+/* A flushed memtable's series and their newest timestamps, while its WAL segment may still be replayed (classes.c) */
+struct cls_wtail {
+    struct cls_wtail *next;
+    uint64_t seq;
+    uint64_t fno_end; /* the end of its segment's positions: a leader keeps it while a replica may hold one below */
+    size_t n;
+    size_t bytes; /* allocated (tsdb_free_big) */
+    bool sorted;  /* ids sorted (with max): only once a fold or a switch needed it (wtail_sort, under flush_lock) */
+    uint32_t *ids;
+    int64_t *max;
+};
 
 typedef struct memtable {
     atomic_int refs;
@@ -1534,7 +1591,8 @@ typedef struct memtable {
     mt_chunk *chunks;          /* arena chunks (head is active bump chunk), freed in bulk by mt_unref */
     size_t chunk_next;         /* next chunk target size (64 KiB -> 256 KiB -> 1 MiB -> 4 MiB) */
     void *free_blk[MT_SLAB_N]; /* recycled arena blocks per size class (4..128 rows) */
-    mt_big *big_head;          /* standalone blocks for series with cap > 128 */
+    mt_big *big_head;          /* standalone flat blocks for series with cap 256..4096 */
+    mt_big_vec *vec_head;      /* chunked block vectors for series with cap > 4096 */
     size_t rows;
     int64_t min_ts, max_ts;
     uint64_t wal_seq;

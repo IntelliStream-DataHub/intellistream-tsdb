@@ -1047,13 +1047,14 @@ static void mem_account(const memtable *mt, const uint32_t *ids, size_t m, tsdb_
             continue;
         }
         const mt_series *s = &mt->s[id];
-        int64_t lo = s->ts[0], hi = s->ts[s->n - 1];
+        int64_t lo = mt_series_ts(s, 0), hi = mt_series_ts(s, s->n - 1);
         *probes += 1;
         if (!s->sorted) {
             *probes += s->n;
             for (uint32_t k = 1; k < s->n; k++) {
-                lo = MIN(lo, s->ts[k]);
-                hi = MAX(hi, s->ts[k]);
+                int64_t tk = mt_series_ts(s, k);
+                lo = MIN(lo, tk);
+                hi = MAX(hi, tk);
             }
         }
         uint32_t rows = s->n;

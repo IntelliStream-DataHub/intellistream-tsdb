@@ -137,7 +137,6 @@ static int mt_s_grow(memtable *m, uint32_t cap)
 }
 
 #define MT_ROW_BYTES (sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint64_t)) /* 24 bytes: ts + v + lsn */
-#define MT_BIG_PAD 64u /* 1 cache-line stagger between ts, v, lsn in mt_big to avoid 4 KiB L1D set aliasing */
 #define MT_CHUNK_MIN ((size_t)64 << 10)  /* 64 KiB: small memtables stay small */
 #define MT_CHUNK_MAX ((size_t)4 << 20)   /* 4 MiB: 1M series x 4 rows (~96 MiB) = ~26 chunks */
 
@@ -269,6 +268,42 @@ static void mt_blk_free(memtable *m, void *blk, uint8_t lg)
     tsdb_free_big(b, b->bytes);
 }
 
+static mt_big *mt_big_chunk_alloc(void)
+{
+    size_t total = sizeof(mt_big) + (size_t)MT_BIG_CHUNK_CAP * MT_ROW_BYTES + 2 * MT_BIG_PAD;
+    mt_big *b = malloc(total);
+    if (!b)
+        return NULL;
+    b->prev = NULL;
+    b->next = NULL;
+    b->bytes = total;
+#ifdef TSDB_TEST_HOOKS
+    __atomic_fetch_add(&mt_test_big_live, 1, __ATOMIC_RELAXED);
+#endif
+    return b;
+}
+
+static void mt_vec_free(memtable *m, mt_big_vec *bv)
+{
+    if (!bv)
+        return;
+    if (bv->prev)
+        bv->prev->next = bv->next;
+    else
+        m->vec_head = bv->next;
+    if (bv->next)
+        bv->next->prev = bv->prev;
+    for (uint32_t i = 0; i < bv->nblks; i++) {
+        mt_big *b = bv->blks[i];
+#ifdef TSDB_TEST_HOOKS
+        __atomic_fetch_sub(&mt_test_big_live, 1, __ATOMIC_RELAXED);
+#endif
+        tsdb_free_big(b, b->bytes);
+    }
+    free(bv->blks);
+    free(bv);
+}
+
 void (*mt_test_unref_hook)(const memtable *m);
 
 void mt_unref(memtable *m)
@@ -278,6 +313,18 @@ void mt_unref(memtable *m)
     void (*hook)(const memtable *) = __atomic_load_n(&mt_test_unref_hook, __ATOMIC_ACQUIRE);
     if (hook)
         hook(m);
+    for (mt_big_vec *bv = m->vec_head, *nx; bv; bv = nx) {
+        nx = bv->next;
+        for (uint32_t i = 0; i < bv->nblks; i++) {
+            mt_big *b = bv->blks[i];
+#ifdef TSDB_TEST_HOOKS
+            __atomic_fetch_sub(&mt_test_big_live, 1, __ATOMIC_RELAXED);
+#endif
+            tsdb_free_big(b, b->bytes);
+        }
+        free(bv->blks);
+        free(bv);
+    }
     for (mt_big *b = m->big_head, *nx; b; b = nx) {
         nx = b->next;
 #ifdef TSDB_TEST_HOOKS
@@ -306,10 +353,11 @@ int (*mt_test_reserve_fail)(uint32_t id); /* test hook: nonzero fails the growth
  * get here; counted with a relaxed atomic, on the slow path only) */
 uint64_t mt_test_reserve_calls;
 
-static inline size_t mt_cap(const mt_series *s) { return (size_t)(((uint64_t)1 << s->lgcap) >> 1); }
+static inline size_t mt_cap(const mt_series *s) { return mt_series_cap(s); }
 
 /* Room for `extra` more rows of series id, after the pend rows an insert has counted already (one capacity check;
- * the arrays at least double when they grow). The slow part of mt_room. */
+ * small/medium arrays double up to MT_BIG_CHUNK_CAP (4096 rows), after which the series grows in fixed 4096-row
+ * (96 KiB) mt_big blocks with zero row copies under buf_lock). The slow part of mt_room. */
 static int mt_reserve_to(memtable *m, uint32_t id, size_t extra)
 {
     __atomic_fetch_add(&mt_test_reserve_calls, 1, __ATOMIC_RELAXED);
@@ -335,6 +383,109 @@ static int mt_reserve_to(memtable *m, uint32_t id, size_t extra)
             return TSDB_ERR_NOMEM;
         m->ids = ids;
         m->idcap = c;
+    }
+    if (need > MT_BIG_CHUNK_CAP) {
+        uint32_t need_blks = (uint32_t)((need + MT_BIG_CHUNK_CAP - 1) >> MT_BIG_CHUNK_SHIFT);
+        if (s->lgcap == MT_CHUNKED_LG) {
+            mt_big_vec *bv = s->vec;
+            if (need_blks > bv->cap_blks) {
+                uint32_t nc = bv->cap_blks ? bv->cap_blks : 8u;
+                while (nc < need_blks)
+                    nc *= 2;
+                mt_big **nb = realloc(bv->blks, (size_t)nc * sizeof *nb);
+                if (!nb)
+                    return TSDB_ERR_NOMEM;
+                bv->blks = nb;
+                bv->cap_blks = nc;
+            }
+            while (bv->nblks < need_blks) {
+                mt_big *b = mt_big_chunk_alloc();
+                if (!b)
+                    return TSDB_ERR_NOMEM;
+                bv->blks[bv->nblks++] = b;
+            }
+            return 0;
+        }
+        uint32_t nc = 8u;
+        while (nc < need_blks)
+            nc *= 2;
+        mt_big_vec *bv = calloc(1, sizeof *bv);
+        if (!bv)
+            return TSDB_ERR_NOMEM;
+        bv->blks = malloc((size_t)nc * sizeof *bv->blks);
+        if (!bv->blks) {
+            free(bv);
+            return TSDB_ERR_NOMEM;
+        }
+        bool adopt = (s->lgcap == MT_BIG_MAX_FLAT_LG);
+        uint32_t start = adopt ? 1u : 0u;
+        for (uint32_t i = start; i < need_blks; i++) {
+            bv->blks[i] = mt_big_chunk_alloc();
+            if (!bv->blks[i]) {
+                for (uint32_t j = start; j < i; j++) {
+#ifdef TSDB_TEST_HOOKS
+                    __atomic_fetch_sub(&mt_test_big_live, 1, __ATOMIC_RELAXED);
+#endif
+                    tsdb_free_big(bv->blks[j], bv->blks[j]->bytes);
+                }
+                free(bv->blks);
+                free(bv);
+                return TSDB_ERR_NOMEM;
+            }
+        }
+        if (adopt) {
+            /* Existing 4096-row flat mt_big moves straight into blks[0] with zero row copies. */
+            mt_big *b0 = (mt_big *)((uint8_t *)s->ts - offsetof(mt_big, data));
+            if (b0->prev)
+                b0->prev->next = b0->next;
+            else
+                m->big_head = b0->next;
+            if (b0->next)
+                b0->next->prev = b0->prev;
+            b0->prev = NULL;
+            b0->next = NULL;
+            bv->blks[0] = b0;
+        } else if (s->lgcap != 0) {
+            mt_big *b0 = bv->blks[0];
+#ifdef TSDB_TEST_HOOKS
+            int mut = mt_arena_mutant_get();
+            if (mut == MT_ARENA_MUT_FREEEARLY)
+                mt_blk_free(m, s->ts, s->lgcap);
+#endif
+            if (s->n) {
+                memcpy(mt_blk_ts(b0), s->ts, (size_t)s->n * sizeof(int64_t));
+#ifdef TSDB_TEST_HOOKS
+                if (mut != MT_ARENA_MUT_NOV)
+                    memcpy(mt_blk_v(b0), s->v, (size_t)s->n * sizeof(uint64_t));
+                if (mut != MT_ARENA_MUT_NOLSN)
+                    memcpy(mt_blk_lsn(b0), s->lsn, (size_t)s->n * sizeof(uint64_t));
+#else
+                memcpy(mt_blk_v(b0), s->v, (size_t)s->n * sizeof(uint64_t));
+                memcpy(mt_blk_lsn(b0), s->lsn, (size_t)s->n * sizeof(uint64_t));
+#endif
+            }
+#ifdef TSDB_TEST_HOOKS
+            if (mut != MT_ARENA_MUT_FREEEARLY)
+                mt_blk_free(m, s->ts, s->lgcap);
+#else
+            mt_blk_free(m, s->ts, s->lgcap);
+#endif
+        } else {
+            m->ids[m->nids++] = id;
+            s->sorted = true;
+        }
+        bv->nblks = need_blks;
+        bv->cap_blks = nc;
+        bv->prev = NULL;
+        bv->next = m->vec_head;
+        if (m->vec_head)
+            m->vec_head->prev = bv;
+        m->vec_head = bv;
+        s->vec = bv;
+        s->_vec_pad1 = 0;
+        s->_vec_pad2 = 0;
+        s->lgcap = MT_CHUNKED_LG;
+        return 0;
     }
     size_t cap = s->lgcap ? mt_cap(s) * 2 : MT_INIT_CAP;
     while (cap < need)
@@ -430,10 +581,16 @@ int mt_reserve_rows(memtable *m, const uint32_t *series, uint32_t cs, size_t n)
             for (uint32_t i = nids0; i < m->nids; i++) {
                 mt_series *s = &m->s[m->ids[i]];
 #ifdef TSDB_TEST_HOOKS
-                if (s->lgcap && mt_arena_mutant_get() != MT_ARENA_MUT_ROLLBACKLEAK)
-                    mt_blk_free(m, s->ts, s->lgcap);
+                if (s->lgcap && mt_arena_mutant_get() != MT_ARENA_MUT_ROLLBACKLEAK) {
+                    if (s->lgcap == MT_CHUNKED_LG)
+                        mt_vec_free(m, s->vec);
+                    else
+                        mt_blk_free(m, s->ts, s->lgcap);
+                }
 #else
-                if (s->lgcap)
+                if (s->lgcap == MT_CHUNKED_LG)
+                    mt_vec_free(m, s->vec);
+                else if (s->lgcap)
                     mt_blk_free(m, s->ts, s->lgcap);
 #endif
                 s->ts = NULL, s->v = NULL, s->lsn = NULL;
@@ -460,25 +617,34 @@ int mt_add(memtable *m, const uint32_t *series, uint32_t cs, const int64_t *ts, 
         }
         mt_series *s = &m->s[id];
         s->pend = 0; /* the rows this insert counted are being added */
-        if (s->n && ts[i] < s->ts[s->n - 1])
+        if (s->n && ts[i] < mt_series_ts(s, s->n - 1))
             s->sorted = false;
         uint64_t slot = slot_get(v, w, i);
         if (type >= 0) { /* the latest table's memtable layer (design-latest.md 2.2), on the line just touched */
             s->type = (uint8_t)type;
             if (slot != null) { /* a newer (or equal-time) non-null row is the series' newest; an older one is not */
-                if (!(s->fl & MTF_HAS_NN) || ts[i] >= s->ts[s->top_nn]) {
+                if (!(s->fl & MTF_HAS_NN) || ts[i] >= mt_series_ts(s, s->top_nn)) {
                     s->top_nn = s->n;
                     s->fl = (uint8_t)((s->fl | MTF_HAS_NN) & ~MTF_NN_STALE);
                 }
             } else {
                 s->fl |= MTF_HAS_NULL;
-                if ((s->fl & MTF_HAS_NN) && ts[i] == s->ts[s->top_nn])
+                if ((s->fl & MTF_HAS_NN) && ts[i] == mt_series_ts(s, s->top_nn))
                     s->fl |= MTF_NN_STALE; /* last write at the newest non-null timestamp is a null now */
             }
         }
-        s->ts[s->n] = ts[i];
-        s->v[s->n] = slot;
-        s->lsn[s->n] = lsn0 ? lsn0 + i : 0;
+        uint64_t row_lsn = lsn0 ? lsn0 + i : 0;
+        if (__builtin_expect(s->lgcap == MT_CHUNKED_LG, 0)) {
+            mt_big *blk = s->vec->blks[s->n >> MT_BIG_CHUNK_SHIFT];
+            uint32_t off = s->n & MT_BIG_CHUNK_MASK;
+            mt_blk_ts(blk)[off] = ts[i];
+            mt_blk_v(blk)[off] = slot;
+            mt_blk_lsn(blk)[off] = row_lsn;
+        } else {
+            s->ts[s->n] = ts[i];
+            s->v[s->n] = slot;
+            s->lsn[s->n] = row_lsn;
+        }
         s->n++;
         m->rows++;
         if (ts[i] < m->min_ts)
@@ -555,6 +721,40 @@ static void narrow(mem_run *out, size_t w)
     }
 }
 
+static size_t mt_lower_bound_ts(const mt_series *s, size_t n, int64_t target)
+{
+    if (__builtin_expect(s->lgcap != MT_CHUNKED_LG, 1))
+        return lower_bound_i64(s->ts, n, target);
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (mt_series_ts(s, mid) < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static void mt_copy_range(const mt_series *s, size_t lo, size_t cnt, int64_t *dst_t, uint64_t *dst_v)
+{
+    if (__builtin_expect(s->lgcap != MT_CHUNKED_LG, 1)) {
+        memcpy(dst_t, s->ts + lo, cnt * sizeof *dst_t);
+        memcpy(dst_v, s->v + lo, cnt * sizeof *dst_v);
+        return;
+    }
+    size_t pos = lo, done = 0;
+    while (done < cnt) {
+        mt_big *blk = s->vec->blks[pos >> MT_BIG_CHUNK_SHIFT];
+        size_t off = pos & MT_BIG_CHUNK_MASK;
+        size_t take = MIN(cnt - done, (size_t)MT_BIG_CHUNK_CAP - off);
+        memcpy(dst_t + done, mt_blk_ts(blk) + off, take * sizeof *dst_t);
+        memcpy(dst_v + done, mt_blk_v(blk) + off, take * sizeof *dst_v);
+        pos += take;
+        done += take;
+    }
+}
+
 /* Copies the raw rows of series id in [start, end) with lsn <= visible into out
  * (values remain 8-byte slots, possibly unsorted/undeduplicated when !*sorted_out).
  * Fast enough to run under buf_lock; call mt_finish() unlocked to sort, dedup, and narrow. */
@@ -572,7 +772,7 @@ int mt_copy_raw(const memtable *m, uint32_t id, int64_t start, int64_t end, uint
         size_t lo = 0, hi = s->n;
         while (lo < hi) {
             size_t mid = (lo + hi) / 2;
-            if (s->lsn[mid] <= visible)
+            if (mt_series_lsn(s, mid) <= visible)
                 lo = mid + 1;
             else
                 hi = mid;
@@ -582,8 +782,8 @@ int mt_copy_raw(const memtable *m, uint32_t id, int64_t start, int64_t end, uint
             return 0;
     }
     if (s->sorted) {
-        size_t lo = lower_bound_i64(s->ts, vn, start);
-        size_t hi = lower_bound_i64(s->ts, vn, end);
+        size_t lo = mt_lower_bound_ts(s, vn, start);
+        size_t hi = mt_lower_bound_ts(s, vn, end);
         if (lo >= hi)
             return 0;
         size_t cnt = hi - lo;
@@ -594,14 +794,15 @@ int mt_copy_raw(const memtable *m, uint32_t id, int64_t start, int64_t end, uint
             return TSDB_ERR_NOMEM;
         }
         out->n = cnt;
-        memcpy(out->ts, s->ts + lo, cnt * sizeof *out->ts);
-        memcpy(out->v, s->v + lo, cnt * sizeof(uint64_t));
+        mt_copy_range(s, lo, cnt, out->ts, (uint64_t *)(void *)out->v);
         *sorted_out = true;
         return 0;
     }
     size_t cnt = 0;
-    for (size_t i = 0; i < vn; i++)
-        cnt += (size_t)(s->ts[i] >= start && s->ts[i] < end);
+    for (size_t i = 0; i < vn; i++) {
+        int64_t ti = mt_series_ts(s, i);
+        cnt += (size_t)(ti >= start && ti < end);
+    }
     if (!cnt)
         return 0;
     out->ts = malloc(cnt * sizeof *out->ts);
@@ -612,9 +813,10 @@ int mt_copy_raw(const memtable *m, uint32_t id, int64_t start, int64_t end, uint
     }
     uint64_t *ov = (uint64_t *)(void *)out->v;
     for (size_t i = 0; i < vn; i++) {
-        if (s->ts[i] >= start && s->ts[i] < end) {
-            out->ts[out->n] = s->ts[i];
-            ov[out->n] = s->v[i];
+        int64_t ti = mt_series_ts(s, i);
+        if (ti >= start && ti < end) {
+            out->ts[out->n] = ti;
+            ov[out->n] = mt_series_v(s, i);
             out->n++;
         }
     }
@@ -785,8 +987,7 @@ static int mt_write(eng *db, const memtable *m, part_list *out)
             const mt_series *ms = &m->s[id];
             for (uint32_t j = 0; j < ms->n; j++)
                 s[k + j] = id;
-            memcpy(t + k, ms->ts, ms->n * sizeof *t);
-            memcpy(v + k, ms->v, ms->n * sizeof *v);
+            mt_copy_range(ms, 0, ms->n, t + k, v + k);
             if (!ms->sorted)
                 rc = sort_by_time(t + k, v + k, ms->n);
             k += ms->n;

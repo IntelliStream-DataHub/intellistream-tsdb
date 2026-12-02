@@ -894,19 +894,19 @@ static void lmc_read(const memtable *m, uint32_t id, uint64_t visible, lmc *o)
     const mt_series *s = &m->s[id];
     o->has_null = s->fl & MTF_HAS_NULL;
     o->sorted = s->sorted;
-    o->t0 = s->ts[0];
-    o->t1 = s->ts[s->n - 1];
+    o->t0 = mt_series_ts(s, 0);
+    o->t1 = mt_series_ts(s, s->n - 1);
     if (!(s->fl & MTF_HAS_NN)) {
         o->st = MC_NONE;
         return;
     }
-    if ((s->fl & MTF_NN_STALE) || s->lsn[s->top_nn] > visible) { /* the newest visible non-null row needs a scan */
+    if ((s->fl & MTF_NN_STALE) || mt_series_lsn(s, s->top_nn) > visible) { /* the newest visible non-null row needs a scan */
         o->st = MC_SEARCH;
         return;
     }
     o->st = MC_CAND;
-    o->cts = s->ts[s->top_nn];
-    o->cslot = s->v[s->top_nn];
+    o->cts = mt_series_ts(s, s->top_nn);
+    o->cslot = mt_series_v(s, s->top_nn);
 }
 
 /* whether memtable m may hold a null at timestamp T that overwrites an older row there */

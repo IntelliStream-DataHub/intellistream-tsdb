@@ -19724,6 +19724,58 @@ static void scen_ecadd(void)
            "after server %d (the metadata leader) restarted\n", e.stripe[0], e.stripe[1], e.stripe[2], e.stripe[3],
            e.stripe[4], e.stripe[5], L);
 
+    /* r8c-meta3-followups: 2-replica ec=1+1 volume (min_isr=1) must keep a stable epoch under writes and under a
+     * symmetric link cut between its two replicas (never ping-ponging leadership in cut_move). */
+    {
+        uint32_t num11 = 0;
+        for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "e11", 0, 1, 1, &num11, text, sizeof text)) != 0; usleep(100000))
+            if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+                die("ec=1+1 add: %s (%s)", cluster_strerror(rc), text);
+        struct meta_volume v11;
+        for (uint64_t t0 = now_ms(); !vol_rec(0, "e11", &v11) || !v11.leader; usleep(50000))
+            if (now_ms() - t0 > 30000)
+                die("no record of e11 30 s after add");
+        if (v11.nrep != 2 || v11.min_isr != 1)
+            die("e11: expected 2 replicas min_isr 1, got nrep=%" PRIu32 " min_isr=%" PRIu32, v11.nrep, v11.min_isr);
+        int l11 = server_of(v11.leader);
+        int r11 = server_of(v11.rep[0].node == v11.leader ? v11.rep[1].node : v11.rep[0].node);
+        if (l11 < 0 || r11 < 0)
+            die("e11: bad servers l11=%d r11=%d", l11, r11);
+        await_open_gen(0, "e11", l11, 1, 0);
+        await_open_gen(0, "e11", r11, 1, 0);
+        tsdbc *c11 = client(l11);
+        tsdb_sid s11 = rep_series(c11, rep_names[0], "e11", 30000);
+        int64_t ts11 = 1000000;
+        float val11 = 1.0f;
+        if ((rc = tsdbc_insert_series(c11, s11, &ts11, &val11, 1)) != 0)
+            die("e11 initial write: %s", ers(rc));
+        await_isr(l11, "e11", 2, 30000, "e11 ISR of 2 before cut");
+        if (!vol_rec(l11, "e11", &v11))
+            die("no record of e11 before cut");
+        uint64_t ep0 = v11.epoch;
+        /* Cut the data link between the two replicas: leader shrinks ISR to 1 and keeps its epoch (no flapping). */
+        cut_file(l11, r11, 1);
+        cut_file(r11, l11, 1);
+        ts11 += 1000;
+        val11 = 2.0f;
+        if ((rc = tsdbc_insert_series(c11, s11, &ts11, &val11, 1)) != 0)
+            die("e11 write during cut: %s", ers(rc));
+        await_isr(l11, "e11", 1, 30000, "e11 shrinks to ISR 1 during cut");
+        usleep(1500000);
+        if (!vol_rec(l11, "e11", &v11))
+            die("no record of e11 during cut");
+        if (v11.epoch != ep0 || v11.leader != ids[l11])
+            die("e11 flapped leadership during 2-replica cut: epoch %" PRIu64 " -> %" PRIu64 " leader %u -> %u",
+                ep0, v11.epoch, ids[l11], v11.leader);
+        cut_file(l11, r11, 0);
+        cut_file(r11, l11, 0);
+        await_isr(l11, "e11", 2, 30000, "e11 returns to ISR 2 after heal");
+        if (!vol_rec(l11, "e11", &v11) || v11.epoch != ep0)
+            die("e11 changed epoch after heal: %" PRIu64 " -> %" PRIu64, ep0, v11.epoch);
+        tsdbc_close(c11);
+        printf("  ec=1+1 (2 replicas, min_isr=1): epoch %" PRIu64 " stayed stable across link cut (ISR 2->1->2)\n", ep0);
+    }
+
     /* force-leader of e42 (noowner's way): one replica cut off and out of the ISR, then the other two killed */
     int Lm = -1;
     for (uint64_t t0 = now_ms(); Lm < 0; usleep(50000)) {

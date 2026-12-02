@@ -241,6 +241,52 @@ int main(int argc, char **argv)
     CHECK(m.settled == 3 && m.tier == MARGIN_TIER_OK && m.ec_m == 3,
           "steady 4+3: settled %d tier %s ec_m %u", m.settled, margin_tier_name(m.tier), m.ec_m);
 
+    /* Store-level health on UP members (r8o-margins-followups): an UP member whose chunk disk is DOWN or all
+     * chunk disks DESTROYED reduces settled_margin / marks tier=lost even while the member heartbeats UP. */
+    {
+        members_up();
+        struct cluster_copy_vol vd = ec42();
+        for (uint32_t i = 0; i < 6; i++) {
+            members[i].ndisks = 2;
+            members[i].disks[0] = (struct meta_disk){.disk_class = META_DISK_NVME, .uses = META_DISK_USE_LOG,
+                                                     .state = META_STORE_UP};
+            members[i].disks[1] = (struct meta_disk){.disk_class = META_DISK_HDD, .uses = META_DISK_USE_CHUNK,
+                                                     .state = META_STORE_UP};
+        }
+        margins_of(&cp, &vd, NULL, 0, false, mut, &m);
+        CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK && m.present == 6,
+              "all chunk disks UP: settled %d tier %s present %u", m.settled, margin_tier_name(m.tier), m.present);
+        /* One member's chunk disk goes DOWN while member stays UP -> margin drops from 2 to 1. */
+        members[0].disks[1].state = META_STORE_DOWN;
+        margins_of(&cp, &vd, NULL, 0, false, mut, &m);
+        CHECK(m.settled == 1 && m.tier == MARGIN_TIER_OK && m.away == 1,
+              "1 chunk disk DOWN: settled %d tier %s away %u", m.settled, margin_tier_name(m.tier), m.away);
+        /* Three members lose their only chunk disk to DESTROYED while members stay UP -> tier=lost. */
+        members[0].disks[1].state = META_STORE_DESTROYED;
+        members[1].disks[1].state = META_STORE_DESTROYED;
+        members[2].disks[1].state = META_STORE_DESTROYED;
+        margins_of(&cp, &vd, NULL, 0, false, mut, &m);
+        CHECK(m.tier == MARGIN_TIER_LOST && m.destroyed == 3 && m.settled == -1,
+              "3 chunk disks DESTROYED on UP nodes: tier %s dest %u settled %d",
+              margin_tier_name(m.tier), m.destroyed, m.settled);
+        /* A member with 2 HDDs where one is OUT (rebuilt onto the UP sibling) still counts present. */
+        members_up();
+        members[0].ndisks = 2;
+        members[0].disks[0] = (struct meta_disk){.disk_class = META_DISK_HDD, .uses = META_DISK_USE_CHUNK,
+                                                 .state = META_STORE_OUT};
+        members[0].disks[1] = (struct meta_disk){.disk_class = META_DISK_HDD, .uses = META_DISK_USE_CHUNK,
+                                                 .state = META_STORE_UP};
+        margins_of(&cp, &vd, NULL, 0, false, mut, &m);
+        CHECK(m.settled == 2 && m.tier == MARGIN_TIER_OK,
+              "sibling HDD UP after OUT: settled %d tier %s", m.settled, margin_tier_name(m.tier));
+        /* If the sibling HDD is actively DOWN (not yet OUT), that position counts away. */
+        members[0].disks[0].state = META_STORE_DOWN;
+        margins_of(&cp, &vd, NULL, 0, false, mut, &m);
+        CHECK(m.settled == 1 && m.tier == MARGIN_TIER_OK && m.away == 1,
+              "1 of 2 HDDs actively DOWN: settled %d tier %s away %u", m.settled, margin_tier_name(m.tier), m.away);
+        members_up();
+    }
+
     CHECK(strcmp(margin_tier_name(MARGIN_TIER_LOST), "lost") == 0 && strcmp(margin_tier_name(99), "?") == 0,
           "tier names");
     CHECK(margin_mutant_parse(NULL) == 0 && margin_mutant_parse("") == 0 && margin_mutant_parse("nosuch") == -1,

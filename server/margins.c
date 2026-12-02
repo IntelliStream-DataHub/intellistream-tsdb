@@ -4,19 +4,48 @@
 
 #include <string.h>
 
-static int member_state(const struct cluster_copy *cp, uint32_t id)
+static const struct cluster_copy_member *member_find(const struct cluster_copy *cp, uint32_t id)
 {
     size_t lo = 0, hi = cp->nmembers; /* members ascend by id */
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         if (cp->members[mid].id == id)
-            return cp->members[mid].state;
+            return &cp->members[mid];
         if (cp->members[mid].id < id)
             lo = mid + 1;
         else
             hi = mid;
     }
-    return -1;
+    return NULL;
+}
+
+/* Chunk-store health for an UP/DRAINING member with registered disks (R13, E52).
+ * Returns: 0 = healthy (or no chunk disks registered), 1 = away (all chunk stores non-UP, or an
+ * active META_STORE_DOWN chunk store not yet evacuated via OUT), 2 = destroyed (all chunk stores
+ * META_STORE_DESTROYED). */
+static int member_chunk_disk_health(const struct cluster_copy_member *mem)
+{
+    if (!mem || mem->ndisks == 0)
+        return 0;
+    uint32_t n_chunk = 0, n_up = 0, n_down = 0, n_dest = 0;
+    for (uint32_t i = 0; i < mem->ndisks && i < META_DISKS_MAX; i++) {
+        if (!(mem->disks[i].uses & META_DISK_USE_CHUNK))
+            continue;
+        n_chunk++;
+        if (mem->disks[i].state == META_STORE_UP)
+            n_up++;
+        else if (mem->disks[i].state == META_STORE_DOWN)
+            n_down++;
+        else if (mem->disks[i].state == META_STORE_DESTROYED)
+            n_dest++;
+    }
+    if (n_chunk == 0)
+        return 0;
+    if (n_up == 0 && n_dest == n_chunk)
+        return 2;
+    if (n_up == 0 || n_down > 0)
+        return 1;
+    return 0;
 }
 
 static void eval_geom(const struct cluster_copy *cp, const struct cluster_copy_vol *v, const uint32_t *destroyed,
@@ -28,8 +57,12 @@ static void eval_geom(const struct cluster_copy *cp, const struct cluster_copy_v
         bool gone = false;
         for (size_t i = 0; i < nd && !gone; i++)
             gone = destroyed[i] == v->stripe[p];
-        int st = member_state(cp, v->stripe[p]);
+        const struct cluster_copy_member *mem = member_find(cp, v->stripe[p]);
+        int st = mem ? mem->state : -1;
         if (st == META_DESTROYED)
+            gone = true;
+        int dhealth = (!gone && (st == META_UP || st == META_DRAINING)) ? member_chunk_disk_health(mem) : 0;
+        if (dhealth == 2)
             gone = true;
         /* R14 (r9-jc): a FILLING position whose prev holder was declared destroyed still lacks its pre-barrier chunks
          * until it reaches WHOLE; counting it as destroyed prevents a spare from hiding tier=lost. */
@@ -37,12 +70,13 @@ static void eval_geom(const struct cluster_copy *cp, const struct cluster_copy_v
             uint32_t prev = v->stripe_pos[p].prev;
             for (size_t i = 0; i < nd && !gone; i++)
                 gone = destroyed[i] == prev;
-            if (!gone && member_state(cp, prev) == META_DESTROYED)
+            const struct cluster_copy_member *pm = member_find(cp, prev);
+            if (!gone && pm && (pm->state == META_DESTROYED || member_chunk_disk_health(pm) == 2))
                 gone = true;
         }
         if (gone && mutant != MARGIN_MUT_LOSTASDOWN)
             dest++;
-        else if (!gone && (st == META_UP || st == META_DRAINING))
+        else if (!gone && (st == META_UP || st == META_DRAINING) && dhealth == 0)
             pres++;
         else
             away++;

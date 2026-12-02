@@ -252,10 +252,13 @@ static void verify_series_rows(const memtable *m, uint32_t id, size_t n, uint8_t
     for (size_t k = 0; k < n; k++) {
         uint64_t want_slot;
         memcpy(&want_slot, &exp_val[k], 8);
-        if (s->ts[k] != exp_ts[k] || s->v[k] != want_slot || s->lsn[k] != exp_lsn[k]) {
+        int64_t got_ts = mt_series_ts(s, k);
+        uint64_t got_v = mt_series_v(s, k);
+        uint64_t got_lsn = mt_series_lsn(s, k);
+        if (got_ts != exp_ts[k] || got_v != want_slot || got_lsn != exp_lsn[k]) {
             fprintf(stderr,
                     "series %u row %zu mismatch: got (ts=%lld v=0x%llx lsn=%llu) want (ts=%lld v=0x%llx lsn=%llu)\n",
-                    id, k, (long long)s->ts[k], (unsigned long long)s->v[k], (unsigned long long)s->lsn[k],
+                    id, k, (long long)got_ts, (unsigned long long)got_v, (unsigned long long)got_lsn,
                     (long long)exp_ts[k], (unsigned long long)want_slot, (unsigned long long)exp_lsn[k]);
             CHECK(0);
             break;
@@ -483,12 +486,13 @@ static void test_arena_high_cardinality(void)
         }
     }
 
-    /* Verify EVERY row of s0 (4->256), all 4 interleaved series (4->128), and both mt_big series (128->16384) */
+    /* Verify EVERY row of s0 (4->256), all 4 interleaved series (4->128), and both chunked series (128->4096->chunked) */
     verify_series_rows(m, s0_id, s0_n, 9, s0_ts, s0_val, s0_lsn, true);
     for (int p = 0; p < 4; p++)
         verify_series_rows(m, inter_ids[p], inter_n, 8, inter_ts[p], inter_val[p], inter_lsn[p], p == 0 || p == 2);
     for (int b = 0; b < 2; b++)
-        verify_series_rows(m, big_ids[b], big_init[b] + big_add, 15, big_ts[b], big_val[b], big_lsn[b], true);
+        verify_series_rows(m, big_ids[b], big_init[b] + big_add, MT_CHUNKED_LG, big_ts[b], big_val[b], big_lsn[b],
+                           true);
 
     free(inter_ts);
     free(inter_val);
@@ -548,6 +552,31 @@ static void test_arena_high_cardinality(void)
             }
             if (failures)
                 break;
+        }
+        /* Also test rollback when a series grows all the way into MT_CHUNKED_LG (> 4096 rows) before failing */
+        {
+            const size_t cn = MT_BIG_CHUNK_CAP + 500;
+            uint32_t *chunk_rids = malloc((cn + 1) * sizeof *chunk_rids);
+            CHECK(chunk_rids != NULL);
+            if (chunk_rids) {
+                for (size_t k = 0; k < cn; k++)
+                    chunk_rids[k] = NS + 20;
+                chunk_rids[cn] = NS + 22;
+                for (int iter = 0; iter < 50; iter++) {
+                    CHECK(mt_reserve_rows(m, chunk_rids, 0, cn + 1) == TSDB_ERR_NOMEM);
+                    CHECK(m->s[NS + 20].lgcap == 0 && m->s[NS + 22].lgcap == 0);
+                    if (iter == 0 || iter == 49) {
+                        CHECK(big_blk_count(m) == big_before);
+#ifdef TSDB_TEST_HOOKS
+                        CHECK(__atomic_load_n(&mt_test_big_live, __ATOMIC_RELAXED) == live_before);
+#endif
+                        CHECK(m->vec_head != NULL); /* the two 16K big_ids remain live, none added */
+                    }
+                    if (failures)
+                        break;
+                }
+                free(chunk_rids);
+            }
         }
         mt_test_reserve_fail = NULL;
     }
