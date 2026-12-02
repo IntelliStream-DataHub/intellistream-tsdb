@@ -55,6 +55,14 @@ static const char cl_help[] =
     "failover and moves; docs/cluster-preview.md is the tutorial).\n"
     "\n"
     "usage: tsdb cluster secret FILE\n"
+    "       tsdb cluster create [-n] [-o KEY=VAL]... [--volume NAME]... [REDUNDANCY] NODE1 [NODE2 ...] --secret-file F\n"
+    "       tsdb cluster add PEER NEW_PEER [NEW_PEER ...] --secret-file F\n"
+    "       tsdb cluster list PEER [-H] [--json] --secret-file F\n"
+    "       tsdb cluster offline PEER NODE [--for DUR | --drain | --out] --secret-file F\n"
+    "       tsdb cluster online PEER NODE --secret-file F\n"
+    "       tsdb cluster replace PEER OLD (NEW | STORE | --cancel) --secret-file F\n"
+    "       tsdb cluster get PEER [all | KEY[,KEY...]] [-H] [--json] --secret-file F\n"
+    "       tsdb cluster set PEER [--version N] KEY=VALUE... --secret-file F\n"
     "       tsdb cluster init PEER --secret-file F [options]\n"
     "       tsdb cluster node add PEER NEW_PEER --secret-file F\n"
     "       tsdb cluster node hold PEER NODE (--for DUR | --release) --secret-file F\n"
@@ -72,7 +80,7 @@ static const char cl_help[] =
     "       tsdb cluster volume move PEER VOLUME --pos P --to NODE --secret-file F\n"
     "       tsdb cluster volume redundancy PEER VOLUME (ec=K+M | replicas=N | --cancel) --secret-file F\n"
     "       tsdb cluster replica reset PEER VOLUME NODE --secret-file F\n"
-    "       tsdb cluster status PEER [--json] --secret-file F\n"
+    "       tsdb cluster status PEER [--tree|-t | --json] --secret-file F\n"
     "       tsdb cluster status volumes [--json] PEER --secret-file F\n"
     "       tsdb cluster status volume V [--json] PEER --secret-file F\n"
     "       tsdb cluster status disks [--json] PEER --secret-file F\n"
@@ -93,6 +101,16 @@ static const char cl_help[] =
     "\n"
     "  secret FILE         make a new cluster secret (32 random bytes as hex, mode 0600). Never overwrites a file.\n"
     "                      Copy it to every server, by a safe way.\n"
+    "  create [RED] N1...  zpool-style one-shot cluster bootstrap: initialises N1, joins N2..Nk, waits for quorum,\n"
+    "                      applies -o KEY=VAL properties, and creates any --volume NAME with RED (mirror/replicas3,\n"
+    "                      raidz2/ec4+2, ec8+2, ec8+4, ec16+4). Use -n / --dry-run to preview the plan.\n"
+    "  add PEER N1 [N2..]  zpool-style batch join: add one or more running tsdbd peers to the cluster.\n"
+    "  list PEER           zpool-style one-line cluster capacity and health summary (-H scriptable, --json).\n"
+    "  offline PEER NODE   take NODE offline for maintenance (default: hold 30m; --for DUR, --drain, or --out).\n"
+    "  online PEER NODE    bring a held or draining NODE back online (releases hold or cancels drain).\n"
+    "  replace PEER A B    replace a node (OLD NEW or OLD --cancel) or disk store (NODE 32-hex STORE).\n"
+    "  get PEER [KEYS]     zpool-style property inspection (all or comma/space-separated keys; -H, --json).\n"
+    "  set PEER K=V...     zpool-style alias for `settings set` (change live cluster properties).\n"
     "  init PEER           create the cluster on one server that is in no cluster yet. It becomes node 1 and the\n"
     "                      leader. Settings are fixed here, for the life of the cluster.\n"
     "  node add PEER NEW   add the server at NEW (it must be running with --cluster and in no cluster yet) to the\n"
@@ -369,13 +387,14 @@ static const char help_replica_reset[] =
     "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
 
 static const char help_status[] =
-    "usage: tsdb cluster status PEER [--json] --secret-file F\n"
+    "usage: tsdb cluster status PEER [--tree|-t | --json] --secret-file F\n"
     "       tsdb cluster status volumes [--json] PEER --secret-file F\n"
     "       tsdb cluster status volume V [--json] PEER --secret-file F\n"
     "       tsdb cluster status disks [--json] PEER --secret-file F\n"
     "\n"
-    "  Views (`--json` may appear before or after the view/peer):\n"
+    "  Views (`--json` or `--tree`/`-t` may appear before or after the peer):\n"
     "    status            summary: node, cluster, quorum, settings, guard, health, members, volumes/users counts\n"
+    "    status --tree     zpool-style indented tree of cluster state, nodes, disks, volumes, and errors\n"
     "    status volumes    per-volume table: leader, epoch, ISR, young/settled margins, health, rebuild, settle\n"
     "    status volume V   detailed view of one volume (V is a volume name or number)\n"
     "    status disks      per-class disk capacity & marks table, or \"no disks reported\"\n"
@@ -532,6 +551,89 @@ static const char help_user[] =
     "usage: tsdb cluster user add|passwd|drop|grant|revoke|list|import PEER ... --secret-file F\n"
     "\n"
     "  Manage cluster-wide users and grants kept in the metadata group. Run `tsdb cluster user` for subcommand usage.\n";
+
+static const char help_create[] =
+    "usage: tsdb cluster create [-n|--dry-run] [-o KEY=VALUE]... [--volume NAME]...\n"
+    "           [--superuser NAME --password-file F] [--voters N] [--mode replicated|shared]\n"
+    "           [--wait S] --secret-file F [REDUNDANCY] NODE1 [NODE2 ...]\n"
+    "\n"
+    "  zpool-style one-shot cluster creation across already-running tsdbd nodes:\n"
+    "    1. Initialises NODE1 as node 1 (with any -o KEY=VALUE properties and optional --superuser).\n"
+    "    2. Joins NODE2..NODEk to the cluster.\n"
+    "    3. Waits up to --wait S (default 15, max 300) for Raft quorum and all nodes UP (and chunk stores UP if EC).\n"
+    "    4. Creates each --volume NAME using REDUNDANCY (or cluster default replication).\n"
+    "    5. Prints the resulting `status --tree` view.\n"
+    "\n"
+    "  REDUNDANCY aliases (optional leading token before NODE1):\n"
+    "    mirror                 replicas=3 (or replicas=2 with 2 nodes)\n"
+    "    replicasN, replicas=N  replicated volume with N copies (requires >= N nodes)\n"
+    "    raidz, raidz1          ec=4+1 (requires >= 5 nodes)\n"
+    "    raidz2, ec4+2, ec=4+2  ec=4+2 (requires >= 6 nodes)\n"
+    "    raidz3, ec4+3, ec=4+3  ec=4+3 (requires >= 7 nodes)\n"
+    "    ecK+M, ec=K+M          erasure-coded K data + M parity (K 1..16, M 1..4; requires >= K+M nodes)\n"
+    "\n"
+    "  -n, --dry-run            validate topology and properties and print the plan without contacting any node.\n"
+    "  -o KEY=VALUE             set any cluster init/live property (repeatable; e.g. -o rebuild_mb_s=300).\n"
+    "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
+
+static const char help_add[] =
+    "usage: tsdb cluster add PEER NEW_PEER [NEW_PEER ...] --secret-file F\n"
+    "\n"
+    "  zpool-style batch node join: add one or more running tsdbd peers (host:port) to the cluster PEER belongs to.\n"
+    "  Follows automatically to the Raft leader. Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
+
+static const char help_list[] =
+    "usage: tsdb cluster list PEER [-H] [--json] --secret-file F\n"
+    "\n"
+    "  zpool-style single-line summary of cluster UUID, nodes, disks, volumes, capacity, and overall health\n"
+    "  (ONLINE, DEGRADED, FAULTED, or UNAVAIL).\n"
+    "  -H      scripted mode: omit header and separate columns with tabs.\n"
+    "  --json  emit machine-readable JSON (view, cluster_uuid, health, health_detail, nodes_up, nodes_total,\n"
+    "          disks_up, disks_total, volumes_ok, volumes_total, size_bytes, alloc_bytes, free_bytes, cap_pct).\n"
+    "  Exit codes: 0 ok, 1 failed, 2 usage.\n";
+
+static const char help_offline[] =
+    "usage: tsdb cluster offline PEER NODE [--for DUR | --drain | --out] --secret-file F\n"
+    "\n"
+    "  Take NODE offline for maintenance (zpool offline style):\n"
+    "    (default)  hold NODE against automatic OUT for 30m (safe short maintenance).\n"
+    "    --for DUR  hold NODE against automatic OUT for DUR (e.g. 15m, 2h, 1d; max 1d).\n"
+    "    --drain    drain all log replicas and stripe positions off NODE before automatic OUT.\n"
+    "    --out      mark NODE out immediately so its data rebuilds elsewhere.\n"
+    "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
+
+static const char help_online[] =
+    "usage: tsdb cluster online PEER NODE --secret-file F\n"
+    "\n"
+    "  Bring a held or draining NODE back online (cancels an active drain, or releases an active hold).\n"
+    "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
+
+static const char help_replace[] =
+    "usage: tsdb cluster replace PEER OLD NEW --secret-file F\n"
+    "       tsdb cluster replace PEER OLD --cancel --secret-file F\n"
+    "       tsdb cluster replace PEER NODE STORE --secret-file F\n"
+    "\n"
+    "  zpool-style unified replacement for nodes and disks:\n"
+    "    OLD NEW      move all log replicas and stripe positions of OLD directly onto NEW (`node replace`).\n"
+    "    OLD --cancel cancel an in-progress node replacement (`node replace --cancel`).\n"
+    "    NODE STORE   mark an OUT or DOWN disk store (32 hex chars) on NODE destroyed for adoption (`disk replace`).\n"
+    "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
+
+static const char help_get[] =
+    "usage: tsdb cluster get PEER [all | KEY[,KEY...]] [-H] [--json] --secret-file F\n"
+    "\n"
+    "  zpool-style property query: print all cluster properties or only the named KEY(s) (comma- or space-separated)\n"
+    "  with their current VALUE and SOURCE (live or init-only).\n"
+    "  -H      scripted mode: omit header and separate columns with tabs.\n"
+    "  --json  emit machine-readable JSON (view, cluster_uuid, settings_version, properties).\n"
+    "  Exit codes: 0 ok, 1 failed, 2 usage.\n";
+
+static const char help_set[] =
+    "usage: tsdb cluster set PEER [--version N] KEY=VALUE [KEY=VALUE ...] --secret-file F\n"
+    "\n"
+    "  zpool-style alias for `tsdb cluster settings set`: update one or more live cluster properties atomically.\n"
+    "  Run `tsdb cluster help settings set` for the full list of live vs init-only keys.\n"
+    "  Exit codes: 0 ok, 1 refused or STALE, 2 usage.\n";
 
 static int cl_usage(void)
 {
@@ -2506,6 +2608,370 @@ static int print_status_disks(const struct cluster_status *st, int json)
     return 0;
 }
 
+static const char *zpool_health_name(const char *status)
+{
+    if (!status || !strcmp(status, "uninitialised"))
+        return "UNAVAIL";
+    if (!strcmp(status, "critical"))
+        return "FAULTED";
+    if (!strcmp(status, "degraded"))
+        return "DEGRADED";
+    return "ONLINE";
+}
+
+static const char *zpool_member_state(const struct meta_member *mb, uint64_t now_ms)
+{
+    switch (mb->state) {
+    case META_UP:
+        return "ONLINE";
+    case META_DOWN:
+        return mb->hold_until_ms > now_ms ? "OFFLINE" : "UNAVAIL";
+    case META_DRAINING:
+        return "DRAINING";
+    case META_OUT:
+        return "OFFLINE";
+    case META_DESTROYED:
+        return "FAULTED";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static const char *zpool_store_state(uint8_t st)
+{
+    switch (st) {
+    case META_STORE_UP:
+        return "ONLINE";
+    case META_STORE_DOWN:
+        return "UNAVAIL";
+    case META_STORE_OUT:
+        return "OFFLINE";
+    case META_STORE_DESTROYED:
+        return "FAULTED";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static const char *zpool_vol_state(const char *health)
+{
+    if (!health || !strcmp(health, "ok"))
+        return "ONLINE";
+    if (!strcmp(health, "degraded") || !strcmp(health, "damaged"))
+        return "DEGRADED";
+    if (!strcmp(health, "unavailable"))
+        return "UNAVAIL";
+    return "FAULTED";
+}
+
+/* `tsdb cluster status PEER --tree` (`-t`): zpool-style indented tree of cluster, nodes, disks, and volumes. */
+static void print_status_tree(const struct cluster_status *st)
+{
+    struct meta_state m;
+    meta_init(&m);
+    int have_meta = st->image_len && meta_snapshot_decode(&m, st->image, st->image_len) == META_OK;
+    uint64_t now_ms = status_now_ms(st);
+
+    struct cl_quorum_info qi;
+    compute_quorum(st, &m, have_meta, &qi);
+
+    struct pout_guard g = {0};
+    if (have_meta && m.initialised)
+        pout_guard_eval(&m, m.set.out_guard_pct, m.set.out_guard_hold_s, now_ms, &g);
+
+    struct cl_health_summary hs;
+    compute_health_summary(st, &m, have_meta, &qi, &g, &hs);
+
+    const char *zstate = zpool_health_name(hs.status);
+    char u[33] = "-";
+    if (have_meta && m.initialised)
+        hex16(m.uuid, u);
+
+    if (have_meta && m.initialised) {
+        printf("  cluster: %.12s (%s, quorum %" PRIu32 "/%" PRIu32 ", leader ",
+               u, m.mode == META_MODE_SHARED ? "shared" : "replicated", qi.voters_up, qi.nvoters);
+        if (st->leader)
+            printf("node-%" PRIu32, st->leader);
+        else
+            fputs("none", stdout);
+        printf(", term %" PRIu64 ")\n", st->term);
+    } else {
+        printf("  cluster: (uninitialised)\n");
+    }
+    printf("    state: %s\n", zstate);
+
+    if (!have_meta || !m.initialised) {
+        puts("   status: Cluster has not been initialised yet.");
+        puts("   action: Run `tsdb cluster create ...` or `tsdb cluster init ...`.");
+    } else if (hs.ds.nwarnings > 0 || hs.v_deg > 0 || hs.v_unav > 0 || hs.v_lost > 0 || hs.m_down > 0) {
+        printf("   status: ");
+        int first = 1;
+        if (!qi.has_quorum) {
+            printf("no Raft quorum (%" PRIu32 "/%" PRIu32 " voters up)", qi.voters_up, qi.nvoters);
+            first = 0;
+        }
+        if (hs.m_down > 0) {
+            printf("%s%" PRIu32 " node(s) down", first ? "" : "; ", hs.m_down);
+            first = 0;
+        }
+        if (hs.v_lost > 0) {
+            printf("%s%" PRIu32 " volume(s) lost", first ? "" : "; ", hs.v_lost);
+            first = 0;
+        }
+        if (hs.v_unav > 0) {
+            printf("%s%" PRIu32 " volume(s) unavailable", first ? "" : "; ", hs.v_unav);
+            first = 0;
+        }
+        if (hs.v_deg > 0) {
+            printf("%s%" PRIu32 " volume(s) degraded", first ? "" : "; ", hs.v_deg);
+            first = 0;
+        }
+        if (g.active) {
+            printf("%smass-OUT guard active (%" PRIu32 "/%" PRIu32 " down)", first ? "" : "; ", g.ndown, g.non_out);
+            first = 0;
+        }
+        if (first && hs.ds.nwarnings > 0)
+            printf("%zu warning(s)", hs.ds.nwarnings);
+        putchar('\n');
+        for (size_t i = 0; i < hs.ds.nwarnings; i++)
+            printf("           - %s\n", hs.ds.warnings[i]);
+    } else {
+        puts("   status: All members, disks, and volumes are healthy.");
+    }
+
+    puts("   config:\n");
+    printf("\t%-22s %-9s %-10s %-22s %s\n", "NAME", "STATE", "ROLE", "ADDR/SIZE", "INFO");
+    char root_role[24], root_addr[32], root_info[64];
+    snprintf(root_role, sizeof root_role, "raft:%" PRIu32 "/%" PRIu32, qi.voters_up, qi.nvoters);
+    snprintf(root_addr, sizeof root_addr, "quorum:%s", qi.has_quorum ? "yes" : "no");
+    snprintf(root_info, sizeof root_info, "%" PRIu32 " nodes, %" PRIu32 " volumes",
+             have_meta ? m.nmembers : 0u, have_meta ? m.nvolumes : 0u);
+    printf("\t%-22s %-9s %-10s %-22s %s\n", "cluster", zstate, root_role, root_addr, root_info);
+
+    if (have_meta) {
+        for (uint32_t i = 0; i < m.nmembers; i++) {
+            const struct meta_member *mb = &m.members[i];
+            int is_voter = 0;
+            for (uint32_t vi = 0; vi < qi.nvoters; vi++)
+                if (qi.voters[vi] == mb->id)
+                    is_voter = 1;
+            const char *mrole = (st->leader == mb->id) ? "leader"
+                                : is_voter             ? "voter"
+                                                       : "watcher";
+            char nname[32], ninfo[128];
+            snprintf(nname, sizeof nname, "  node-%" PRIu32, mb->id);
+            size_t off = 0;
+            int w = snprintf(ninfo, sizeof ninfo, "role=%s rack=%s",
+                             meta_role_name(mb->role), mb->rack[0] ? mb->rack : "-");
+            if (w > 0)
+                off += (size_t)w < sizeof ninfo ? (size_t)w : sizeof ninfo - 1;
+            if (mb->hold_until_ms > now_ms && off + 1 < sizeof ninfo) {
+                uint64_t hl = (mb->hold_until_ms - now_ms + UINT64_C(999)) / UINT64_C(1000);
+                w = snprintf(ninfo + off, sizeof ninfo - off, " hold=%" PRIu64 "s", hl);
+                if (w > 0)
+                    off += (size_t)w < sizeof ninfo - off ? (size_t)w : sizeof ninfo - off - 1;
+            }
+            if (mb->replaced_by && off + 1 < sizeof ninfo) {
+                w = snprintf(ninfo + off, sizeof ninfo - off, " replaced_by=node-%" PRIu32, mb->replaced_by);
+                if (w > 0)
+                    off += (size_t)w < sizeof ninfo - off ? (size_t)w : sizeof ninfo - off - 1;
+            }
+            printf("\t%-22s %-9s %-10s %-22s %s\n", nname, zpool_member_state(mb, now_ms), mrole,
+                   mb->peer[0] ? mb->peer : mb->addr, ninfo);
+
+            for (size_t j = 0; j < hs.ds.nitems; j++) {
+                const struct cl_disk_item *d = &hs.ds.items[j];
+                if (d->node != mb->id)
+                    continue;
+                char sid[33], dname[32], dsz[24], dinfo[64];
+                hex16(d->store_id, sid);
+                snprintf(dname, sizeof dname, "    %s:%.8s", meta_disk_class_name(d->disk_class), sid);
+                const char *uses = (d->uses == META_DISK_USE_ALL)     ? "log,chunk"
+                                   : (d->uses == META_DISK_USE_LOG)   ? "log"
+                                   : (d->uses == META_DISK_USE_CHUNK) ? "chunk"
+                                                                      : "-";
+                if (d->size_bytes)
+                    fmt_bytes(d->size_bytes, dsz, sizeof dsz);
+                else
+                    snprintf(dsz, sizeof dsz, "-");
+                snprintf(dinfo, sizeof dinfo, "sync=%" PRIu64 "us", d->sync_us);
+                printf("\t%-22s %-9s %-10s %-22s %s\n", dname, zpool_store_state(d->state), uses, dsz, dinfo);
+            }
+        }
+    }
+
+    if (have_meta && m.nvolumes > 0) {
+        puts("\n  volumes:\n");
+        printf("\t%-16s %-9s %-11s %-8s %-12s %-8s %s\n",
+               "NAME", "STATE", "REDUNDANCY", "LEADER", "ISR", "MARGINS", "DETAIL");
+        for (uint32_t i = 0; i < m.nvolumes; i++) {
+            const struct meta_volume *v = &m.volumes[i];
+            struct cl_vol_view vv;
+            compute_vol_view(st, &m, v, &vv);
+            char red[24], lbuf[16], isr[64], marg[24], det[96];
+            if (v->redundancy == META_RED_EC)
+                snprintf(red, sizeof red, "ec=%u+%u", v->ec_k, v->ec_m);
+            else
+                snprintf(red, sizeof red, "replicas=%" PRIu32, v->nrep);
+            if (v->leader)
+                snprintf(lbuf, sizeof lbuf, "node-%" PRIu32, v->leader);
+            else
+                snprintf(lbuf, sizeof lbuf, "-");
+            if (v->nisr == 0) {
+                snprintf(isr, sizeof isr, "-");
+            } else {
+                size_t ioff = 0;
+                isr[0] = '\0';
+                for (uint32_t k = 0; k < v->nisr && ioff + 1 < sizeof isr; k++) {
+                    int n = snprintf(isr + ioff, sizeof isr - ioff, "%s%" PRIu32, k ? "," : "", v->isr[k]);
+                    if (n > 0)
+                        ioff += (size_t)n < sizeof isr - ioff ? (size_t)n : sizeof isr - ioff - 1;
+                }
+            }
+            if (vv.young_na && vv.settled_na)
+                snprintf(marg, sizeof marg, "-/-");
+            else if (vv.young_na)
+                snprintf(marg, sizeof marg, "-/%d", vv.settled_margin);
+            else if (vv.settled_na)
+                snprintf(marg, sizeof marg, "%d/-", vv.young_margin);
+            else
+                snprintf(marg, sizeof marg, "%d/%d", vv.young_margin, vv.settled_margin);
+
+            if (vv.rebuild_active)
+                snprintf(det, sizeof det, "epoch=%" PRIu64 " rebuilding%s", v->epoch,
+                         vv.rebuild_stalled ? "(stalled)" : "");
+            else if (v->conv.phase != META_CONV_NONE)
+                snprintf(det, sizeof det, "epoch=%" PRIu64 " converting:%s", v->epoch,
+                         meta_conv_phase_name(v->conv.phase));
+            else
+                snprintf(det, sizeof det, "epoch=%" PRIu64, v->epoch);
+
+            printf("\t%-16s %-9s %-11s %-8s %-12s %-8s %s\n",
+                   v->name, zpool_vol_state(vv.health), red, lbuf, isr, marg, det);
+        }
+    }
+
+    if (hs.v_lost == 0 && hs.v_unav == 0 && hs.v_deg == 0) {
+        puts("\n   errors: No known data errors");
+    } else {
+        printf("\n   errors: %" PRIu32 " lost, %" PRIu32 " unavailable, %" PRIu32 " degraded\n",
+               hs.v_lost, hs.v_unav, hs.v_deg);
+    }
+
+    health_summary_free(&hs);
+    meta_free(&m);
+}
+
+/* `tsdb cluster list PEER [-H] [--json]`: zpool list-style one-line summary. */
+static int print_cluster_list(const struct cluster_status *st, int script_mode, int json)
+{
+    struct meta_state m;
+    meta_init(&m);
+    int have_meta = st->image_len && meta_snapshot_decode(&m, st->image, st->image_len) == META_OK;
+    uint64_t now_ms = status_now_ms(st);
+
+    struct cl_quorum_info qi;
+    compute_quorum(st, &m, have_meta, &qi);
+
+    struct pout_guard g = {0};
+    if (have_meta && m.initialised)
+        pout_guard_eval(&m, m.set.out_guard_pct, m.set.out_guard_hold_s, now_ms, &g);
+
+    struct cl_health_summary hs;
+    compute_health_summary(st, &m, have_meta, &qi, &g, &hs);
+
+    uint32_t disks_up = 0, disks_total = 0;
+    uint64_t total_size = 0, total_alloc = 0, total_free = 0;
+    int have_usage = 0;
+    for (int c = META_DISK_NVME; c <= META_DISK_HDD; c++) {
+        const struct cl_disk_class_agg *a = &hs.ds.cls[c];
+        disks_total += a->disks;
+        disks_up += a->disks_up;
+        total_size = status_add_sat(total_size, a->size_bytes);
+        if (a->have_usage) {
+            have_usage = 1;
+            total_alloc = status_add_sat(total_alloc, status_add_sat(a->young_bytes, a->chunk_bytes));
+            total_free = status_add_sat(total_free, a->free_bytes);
+        }
+    }
+    int have_cap = (have_usage && total_size > 0);
+    uint32_t cap_pct = 0;
+    if (have_cap) {
+        uint64_t p = (uint64_t)(((__uint128_t)total_alloc * 100u) / total_size);
+        cap_pct = p > 100 ? 100 : (uint32_t)p;
+    }
+
+    const char *zhealth = zpool_health_name(hs.status);
+    char u[33] = "";
+    if (have_meta && m.initialised)
+        hex16(m.uuid, u);
+
+    if (json) {
+        fputs("{\n", stdout);
+        fputs("  \"view\": \"list\",\n", stdout);
+        fputs("  \"cluster_uuid\": ", stdout);
+        json_str_or_null(stdout, u[0] ? u : NULL);
+        printf(",\n  \"health\": \"%s\",\n", zhealth);
+        printf("  \"health_detail\": \"%s\",\n", hs.status);
+        printf("  \"nodes_up\": %" PRIu32 ",\n", hs.m_up);
+        printf("  \"nodes_total\": %" PRIu32 ",\n", have_meta ? m.nmembers : 0u);
+        printf("  \"disks_up\": %" PRIu32 ",\n", disks_up);
+        printf("  \"disks_total\": %" PRIu32 ",\n", disks_total);
+        printf("  \"volumes_ok\": %" PRIu32 ",\n", hs.v_ok);
+        printf("  \"volumes_total\": %" PRIu32 ",\n", have_meta ? m.nvolumes : 0u);
+        printf("  \"size_bytes\": %" PRIu64 ",\n", total_size);
+        if (have_usage) {
+            printf("  \"alloc_bytes\": %" PRIu64 ",\n", total_alloc);
+            printf("  \"free_bytes\": %" PRIu64 ",\n", total_free);
+        } else {
+            fputs("  \"alloc_bytes\": null,\n", stdout);
+            fputs("  \"free_bytes\": null,\n", stdout);
+        }
+        if (have_cap)
+            printf("  \"cap_pct\": %" PRIu32 "\n", cap_pct);
+        else
+            fputs("  \"cap_pct\": null\n", stdout);
+        fputs("}\n", stdout);
+    } else {
+        char cname[16], nbuf[24], dbuf[24], vbuf[24], sbuf[20], abuf[20], fbuf[20], cbuf[16];
+        if (u[0])
+            snprintf(cname, sizeof cname, "%.12s", u);
+        else
+            snprintf(cname, sizeof cname, "-");
+        snprintf(nbuf, sizeof nbuf, "%" PRIu32 "/%" PRIu32, hs.m_up, have_meta ? m.nmembers : 0u);
+        snprintf(dbuf, sizeof dbuf, "%" PRIu32 "/%" PRIu32, disks_up, disks_total);
+        snprintf(vbuf, sizeof vbuf, "%" PRIu32 "/%" PRIu32, hs.v_ok, have_meta ? m.nvolumes : 0u);
+        if (total_size > 0)
+            fmt_bytes(total_size, sbuf, sizeof sbuf);
+        else
+            snprintf(sbuf, sizeof sbuf, "-");
+        if (have_usage) {
+            fmt_bytes(total_alloc, abuf, sizeof abuf);
+            fmt_bytes(total_free, fbuf, sizeof fbuf);
+        } else {
+            snprintf(abuf, sizeof abuf, "-");
+            snprintf(fbuf, sizeof fbuf, "-");
+        }
+        if (have_cap)
+            snprintf(cbuf, sizeof cbuf, "%" PRIu32 "%%", cap_pct);
+        else
+            snprintf(cbuf, sizeof cbuf, "-");
+
+        if (script_mode) {
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", cname, nbuf, dbuf, vbuf, sbuf, abuf, fbuf, cbuf, zhealth);
+        } else {
+            printf("%-13s %-6s %-6s %-8s %-9s %-9s %-9s %-5s %s\n",
+                   "CLUSTER", "NODES", "DISKS", "VOLUMES", "SIZE", "ALLOC", "FREE", "CAP", "HEALTH");
+            printf("%-13s %-6s %-6s %-8s %-9s %-9s %-9s %-5s %s\n",
+                   cname, nbuf, dbuf, vbuf, sbuf, abuf, fbuf, cbuf, zhealth);
+        }
+    }
+
+    health_summary_free(&hs);
+    meta_free(&m);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ verb table & execution context */
 
 enum {
@@ -2561,6 +3027,11 @@ struct cl_ctx {
     /* status / settings / balance */
     int status_view;
     int json;
+    int tree;
+    int script_mode;
+    size_t get_keys[48];
+    int get_nkeys;
+    int get_all;
     const char *vol_arg;
     uint64_t set_ver;
     int have_set_ver;
@@ -2882,6 +3353,40 @@ static int parse_flag_status(struct cl_ctx *ctx, int argc, char **argv, int *idx
         ctx->json = 1;
         return 1;
     }
+    if (!strcmp(argv[*idx], "-t"))
+        return cl_usage(), -1;
+    return 0;
+}
+
+static int parse_flag_status_summary(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    (void)argc;
+    if (!strcmp(argv[*idx], "--json")) {
+        ctx->json = 1;
+        return 1;
+    }
+    if (!strcmp(argv[*idx], "--tree") || !strcmp(argv[*idx], "-t")) {
+        ctx->tree = 1;
+        return 1;
+    }
+    if (argv[*idx][0] == '-')
+        return cl_usage(), -1;
+    return 0;
+}
+
+static int parse_flag_list_get(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    (void)argc;
+    if (!strcmp(argv[*idx], "--json")) {
+        ctx->json = 1;
+        return 1;
+    }
+    if (!strcmp(argv[*idx], "-H")) {
+        ctx->script_mode = 1;
+        return 1;
+    }
+    if (argv[*idx][0] == '-')
+        return cl_usage(), -1;
     return 0;
 }
 
@@ -3289,8 +3794,75 @@ static int enc_status_summary(struct cl_ctx *ctx, uint8_t *req, size_t cap, size
 {
     (void)req;
     (void)cap;
+    if (ctx->tree && ctx->json) {
+        fprintf(stderr, "tsdb cluster status: cannot combine --tree with --json\n");
+        return 2;
+    }
     ctx->status_view = CL_VIEW_SUMMARY;
     ctx->peer = ctx->pos[0];
+    *req_len = 0;
+    return 0;
+}
+
+static int enc_list(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    if (ctx->script_mode && ctx->json) {
+        fprintf(stderr, "tsdb cluster list: cannot combine -H with --json\n");
+        return 2;
+    }
+    ctx->peer = ctx->pos[0];
+    *req_len = 0;
+    return 0;
+}
+
+static int enc_get(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    if (ctx->script_mode && ctx->json) {
+        fprintf(stderr, "tsdb cluster get: cannot combine -H with --json\n");
+        return 2;
+    }
+    ctx->peer = ctx->pos[0];
+    ctx->get_nkeys = 0;
+    ctx->get_all = 0;
+    if (ctx->npos == 1) {
+        ctx->get_all = 1;
+    } else {
+        for (int a = 1; a < ctx->npos; a++) {
+            const char *p = ctx->pos[a];
+            while (*p) {
+                const char *comma = strchr(p, ',');
+                size_t klen = comma ? (size_t)(comma - p) : strlen(p);
+                if (klen == 0 || klen >= 64) {
+                    fprintf(stderr, "tsdb cluster get: invalid property name in '%s'\n", ctx->pos[a]);
+                    return 2;
+                }
+                char key[64];
+                memcpy(key, p, klen);
+                key[klen] = '\0';
+                if (!strcmp(key, "all")) {
+                    ctx->get_all = 1;
+                } else {
+                    int idx = meta_settings_find(key);
+                    if (idx < 0) {
+                        fprintf(stderr, "tsdb cluster get: unknown property '%s'\n", key);
+                        return 2;
+                    }
+                    if (ctx->get_nkeys >= (int)(sizeof ctx->get_keys / sizeof ctx->get_keys[0])) {
+                        fprintf(stderr, "tsdb cluster get: too many properties\n");
+                        return 2;
+                    }
+                    ctx->get_keys[ctx->get_nkeys++] = (size_t)idx;
+                }
+                p = comma ? comma + 1 : p + klen;
+            }
+        }
+        if (!ctx->get_all && ctx->get_nkeys == 0)
+            ctx->get_all = 1;
+    }
     *req_len = 0;
     return 0;
 }
@@ -3551,6 +4123,8 @@ static int prt_status(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
     case CL_VIEW_SUMMARY:
         if (ctx->json)
             print_status_summary_json(&st);
+        else if (ctx->tree)
+            print_status_tree(&st);
         else
             print_status_summary_text(&st);
         break;
@@ -3569,6 +4143,100 @@ static int prt_status(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
     }
     cluster_status_free(&st);
     return rc;
+}
+
+static int prt_list(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
+{
+    struct cluster_status st;
+    if (cluster_status_parse(reply, len, &st) != 0) {
+        fprintf(stderr, "tsdb cluster list: the reply does not decode\n");
+        return 1;
+    }
+    int rc = print_cluster_list(&st, ctx->script_mode, ctx->json);
+    cluster_status_free(&st);
+    return rc;
+}
+
+static void fmt_setting_value(const struct meta_settings *s, size_t idx, char *buf, size_t cap)
+{
+    const struct meta_setting_info *in = meta_settings_info(idx);
+    uint32_t v = meta_settings_get(s, idx);
+    if (in->type == META_SET_BOOL)
+        snprintf(buf, cap, "%s", v ? "on" : "off");
+    else if (in->type == META_SET_FAILOVER)
+        snprintf(buf, cap, "%s",
+                 v == META_FAILOVER_BMC ? "bmc" : v == META_FAILOVER_ATTESTED ? "attested" : "lease");
+    else
+        snprintf(buf, cap, "%" PRIu32, v);
+}
+
+static int prt_get(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
+{
+    struct cluster_status st;
+    if (cluster_status_parse(reply, len, &st) != 0) {
+        fprintf(stderr, "tsdb cluster get: the reply does not decode\n");
+        return 1;
+    }
+    struct meta_state m;
+    meta_init(&m);
+    int ok = st.image_len && meta_snapshot_decode(&m, st.image, st.image_len) == META_OK;
+    cluster_status_free(&st);
+    if (!ok || !m.initialised) {
+        fprintf(stderr, "tsdb cluster get: cluster is not initialised\n");
+        meta_free(&m);
+        return 1;
+    }
+
+    size_t nset = meta_settings_count();
+    size_t list_buf[64];
+    size_t nlist = 0;
+    if (ctx->get_all) {
+        for (size_t i = 0; i < nset && nlist < sizeof list_buf / sizeof list_buf[0]; i++)
+            list_buf[nlist++] = i;
+    } else {
+        for (int i = 0; i < ctx->get_nkeys && nlist < sizeof list_buf / sizeof list_buf[0]; i++)
+            list_buf[nlist++] = ctx->get_keys[i];
+    }
+
+    if (ctx->json) {
+        char u[33];
+        hex16(m.uuid, u);
+        fputs("{\n", stdout);
+        fputs("  \"view\": \"get\",\n", stdout);
+        printf("  \"cluster_uuid\": \"%s\",\n", u);
+        printf("  \"settings_version\": %" PRIu64 ",\n", m.settings_version);
+        fputs("  \"properties\": {\n", stdout);
+        for (size_t i = 0; i < nlist; i++) {
+            size_t idx = list_buf[i];
+            const struct meta_setting_info *in = meta_settings_info(idx);
+            uint32_t v = meta_settings_get(&m.set, idx);
+            printf("    \"%s\": {\"value\": ", in->name);
+            if (in->type == META_SET_BOOL)
+                fputs(v ? "true" : "false", stdout);
+            else if (in->type == META_SET_FAILOVER)
+                printf("\"%s\"",
+                       v == META_FAILOVER_BMC ? "bmc" : v == META_FAILOVER_ATTESTED ? "attested" : "lease");
+            else
+                printf("%" PRIu32, v);
+            printf(", \"source\": \"%s\"}%s\n", in->live ? "live" : "init-only", i + 1 < nlist ? "," : "");
+        }
+        fputs("  }\n}\n", stdout);
+    } else {
+        if (!ctx->script_mode)
+            printf("%-22s %-12s %s\n", "PROPERTY", "VALUE", "SOURCE");
+        for (size_t i = 0; i < nlist; i++) {
+            size_t idx = list_buf[i];
+            const struct meta_setting_info *in = meta_settings_info(idx);
+            char val[32];
+            fmt_setting_value(&m.set, idx, val, sizeof val);
+            if (ctx->script_mode)
+                printf("%s\t%s\t%s\n", in->name, val, in->live ? "live" : "init-only");
+            else
+                printf("%-22s %-12s %s\n", in->name, val, in->live ? "live" : "init-only");
+        }
+    }
+    meta_free(&m);
+    return 0;
 }
 
 static int prt_settings_show(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
@@ -4921,10 +5589,981 @@ static int prt_restore_data(struct cl_ctx *ctx, const uint8_t *reply, size_t len
     }
 }
 
+/* ---- zpool-style workflow verbs: create, add, offline, online, replace ---- */
+
+static int cli_admin_follow(const char *cmd, char target[META_ADDR_MAX + 1], const uint8_t *secret, size_t slen, int op,
+                            const uint8_t *req, size_t rlen, int wait_ms, uint8_t **reply_out, size_t *len_out,
+                            int *rc_out, int print_err_body)
+{
+    char err[1024];
+    uint64_t retry_dead = cli_mono_ms() + 3000ull;
+    int hops = 0;
+    for (;;) {
+        int rc = 0;
+        uint8_t *reply = NULL;
+        size_t len = 0;
+        int adm_rc = cluster_admin(target, secret, slen, op, req, rlen, wait_ms, &rc, &reply, &len, err, sizeof err);
+        if (adm_rc != 0) {
+            fprintf(stderr, "tsdb cluster %s: %s\n", cmd, err);
+            return adm_rc == -2 ? 2 : 1;
+        }
+        if (rc == CLUSTER_ERR_NOTLEADER && hops < 3) {
+            if (len > 0 && len < META_ADDR_MAX + 1) {
+                memcpy(target, reply, len);
+                target[len] = '\0';
+                free(reply);
+                hops++;
+                continue;
+            }
+            if (len == 0 && cli_mono_ms() < retry_dead) {
+                free(reply);
+                (void)poll(NULL, 0, 150);
+                continue;
+            }
+        }
+        if (rc_out)
+            *rc_out = rc;
+        if (rc != 0) {
+            if (print_err_body && len > 0)
+                fprintf(stderr, "tsdb cluster %s: %.*s\n", cmd, (int)len, (const char *)reply);
+            if (!rc_out)
+                fprintf(stderr, "tsdb cluster %s: %s\n", cmd, cluster_strerror(rc));
+            free(reply);
+            return 1;
+        }
+        if (reply_out) {
+            *reply_out = reply;
+            if (len_out)
+                *len_out = len;
+        } else {
+            free(reply);
+        }
+        return 0;
+    }
+}
+
+static int parse_peer_addr(const char *cmd, const char *s)
+{
+    if (!s || !*s || strlen(s) >= META_ADDR_MAX || !strchr(s, ':')) {
+        fprintf(stderr, "tsdb cluster %s: '%s': expected host:port\n", cmd, s ? s : "");
+        return -1;
+    }
+    return 0;
+}
+
+/* Parse a zpool-style redundancy keyword (mirror, replicasN/replicas=N, raidz/raidz1/raidz2/raidz3, ecK+M/ec=K+M).
+ * Returns 1 if parsed, 0 if not a redundancy keyword, -1 on invalid redundancy syntax. */
+static int parse_zpool_redundancy(const char *s, uint32_t nnodes, uint32_t *replicas_out, uint32_t *ec_k_out,
+                                  uint32_t *ec_m_out)
+{
+    if (!s || !*s)
+        return 0;
+    if (!strcmp(s, "mirror")) {
+        *replicas_out = (nnodes == 2) ? 2u : 3u;
+        *ec_k_out = 0;
+        *ec_m_out = 0;
+        return 1;
+    }
+    if (!strcmp(s, "raidz") || !strcmp(s, "raidz1")) {
+        *replicas_out = 0;
+        *ec_k_out = 4;
+        *ec_m_out = 1;
+        return 1;
+    }
+    if (!strcmp(s, "raidz2")) {
+        *replicas_out = 0;
+        *ec_k_out = 4;
+        *ec_m_out = 2;
+        return 1;
+    }
+    if (!strcmp(s, "raidz3")) {
+        *replicas_out = 0;
+        *ec_k_out = 4;
+        *ec_m_out = 3;
+        return 1;
+    }
+    if (!strncmp(s, "replicas=", 9) || (!strncmp(s, "replicas", 8) && isdigit((unsigned char)s[8]))) {
+        const char *ns = (s[8] == '=') ? s + 9 : s + 8;
+        char *end = NULL;
+        unsigned long n = strtoul(ns, &end, 10);
+        if (!*ns || !isdigit((unsigned char)*ns) || *end || n < 1 || n > 16) {
+            fprintf(stderr, "tsdb cluster create: '%s': expected replicas=N with N 1 to 16\n", s);
+            return -1;
+        }
+        *replicas_out = (uint32_t)n;
+        *ec_k_out = 0;
+        *ec_m_out = 0;
+        return 1;
+    }
+    if (!strncmp(s, "ec=", 3) || (!strncmp(s, "ec", 2) && isdigit((unsigned char)s[2]))) {
+        const char *ks = (s[2] == '=') ? s + 3 : s + 2;
+        char *end = NULL;
+        unsigned long k = strtoul(ks, &end, 10);
+        unsigned long m = 0;
+        int ok = (end != ks && *end == '+' && isdigit((unsigned char)ks[0]));
+        if (ok) {
+            const char *ms = end + 1;
+            m = strtoul(ms, &end, 10);
+            ok = (end != ms && !*end && isdigit((unsigned char)ms[0]));
+        }
+        if (!ok || k < 1 || k > META_EC_K_MAX || m < 1 || m > META_EC_M_MAX) {
+            fprintf(stderr, "tsdb cluster create: '%s': expected ec=K+M with K 1 to %d and M 1 to %d\n", s,
+                    META_EC_K_MAX, META_EC_M_MAX);
+            return -1;
+        }
+        *replicas_out = 0;
+        *ec_k_out = (uint32_t)k;
+        *ec_m_out = (uint32_t)m;
+        return 1;
+    }
+    return 0;
+}
+
+static int enc_create(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unused, size_t *req_len_unused)
+{
+    (void)req_unused;
+    (void)cap_unused;
+    (void)req_len_unused;
+
+    int argc = ctx->raw_argc;
+    char **argv = ctx->raw_argv;
+    int dry_run = 0;
+    const char *secret_file = NULL;
+    const char *superuser = NULL;
+    const char *pwfile = NULL;
+    int init_mode = META_MODE_REPLICATED;
+    uint32_t wait_s = 15;
+    struct meta_settings init_s;
+    meta_settings_default(&init_s);
+    int have_explicit_repl = 0;
+
+    const char *prop_args[48];
+    int nprops = 0;
+    const char *vols[32];
+    int nvols = 0;
+    const char *pos[65];
+    int npos = 0;
+
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-n") || !strcmp(a, "--dry-run")) {
+            dry_run = 1;
+        } else if (!strcmp(a, "-o") || !strncmp(a, "-o", 2)) {
+            const char *kv = (a[2] != '\0') ? (a + 2) : (i + 1 < argc ? argv[++i] : NULL);
+            if (!kv) {
+                fprintf(stderr, "tsdb cluster create: -o requires KEY=VALUE\n");
+                return 2;
+            }
+            size_t idx = 0;
+            uint32_t val = 0;
+            if (parse_setting_kv(kv, &idx, &val) != 0)
+                return 2;
+            meta_settings_set(&init_s, idx, val);
+            if (!strcmp(meta_settings_info(idx)->name, "replication"))
+                have_explicit_repl = 1;
+            if (nprops < (int)(sizeof prop_args / sizeof prop_args[0]))
+                prop_args[nprops++] = kv;
+        } else if (!strcmp(a, "--secret-file")) {
+            if (i + 1 >= argc)
+                return fputs(help_create, stderr), 2;
+            secret_file = argv[++i];
+        } else if (!strcmp(a, "--superuser")) {
+            if (i + 1 >= argc)
+                return fputs(help_create, stderr), 2;
+            superuser = argv[++i];
+        } else if (!strcmp(a, "--password-file")) {
+            if (i + 1 >= argc)
+                return fputs(help_create, stderr), 2;
+            pwfile = argv[++i];
+        } else if (!strcmp(a, "--voters")) {
+            if (i + 1 >= argc || num("--voters", argv[i + 1], &init_s.voters) != 0)
+                return 2;
+            i++;
+        } else if (!strcmp(a, "--mode")) {
+            if (i + 1 >= argc)
+                return fputs(help_create, stderr), 2;
+            const char *mv = argv[++i];
+            if (!strcmp(mv, "replicated"))
+                init_mode = META_MODE_REPLICATED;
+            else if (!strcmp(mv, "shared"))
+                init_mode = META_MODE_SHARED;
+            else {
+                fprintf(stderr, "tsdb cluster create: --mode '%s': expected replicated or shared\n", mv);
+                return 2;
+            }
+        } else if (!strcmp(a, "--wait")) {
+            if (i + 1 >= argc || dur_s("--wait", argv[i + 1], 300, &wait_s) != 0)
+                return 2;
+            i++;
+        } else if (!strcmp(a, "--volume")) {
+            if (i + 1 >= argc)
+                return fputs(help_create, stderr), 2;
+            const char *vn = argv[++i];
+            size_t vlen = strlen(vn);
+            if (vlen == 0 || vlen >= META_NAME_MAX) {
+                fprintf(stderr, "tsdb cluster create: volume name '%s' must be 1 to %d bytes\n", vn,
+                        META_NAME_MAX - 1);
+                return 2;
+            }
+            for (int k = 0; k < nvols; k++) {
+                if (!strcmp(vols[k], vn)) {
+                    fprintf(stderr, "tsdb cluster create: duplicate --volume '%s'\n", vn);
+                    return 2;
+                }
+            }
+            if (nvols >= (int)(sizeof vols / sizeof vols[0])) {
+                fprintf(stderr, "tsdb cluster create: too many --volume flags (max %zu)\n", sizeof vols / sizeof vols[0]);
+                return 2;
+            }
+            vols[nvols++] = vn;
+        } else if (a[0] == '-') {
+            fprintf(stderr, "tsdb cluster create: unknown option '%s'\n", a);
+            return 2;
+        } else {
+            if (npos >= (int)(sizeof pos / sizeof pos[0])) {
+                fprintf(stderr, "tsdb cluster create: too many peers (max 64)\n");
+                return 2;
+            }
+            pos[npos++] = a;
+        }
+    }
+
+    if (npos == 0) {
+        fputs(help_create, stderr);
+        return 2;
+    }
+
+    int have_red = 0;
+    uint32_t vol_replicas = 0, ec_k = 0, ec_m = 0;
+    const char **nodes = pos;
+    int nnodes = npos;
+
+    if (!strchr(pos[0], ':')) {
+        if (npos < 2) {
+            fprintf(stderr, "tsdb cluster create: expected at least one NODE (host:port) after '%s'\n", pos[0]);
+            return 2;
+        }
+        int pr = parse_zpool_redundancy(pos[0], (uint32_t)(npos - 1), &vol_replicas, &ec_k, &ec_m);
+        if (pr < 0)
+            return 2;
+        if (pr == 0) {
+            fprintf(stderr,
+                    "tsdb cluster create: '%s': expected redundancy (mirror, replicas3, raidz2, ec4+2, ...) "
+                    "or peer host:port\n",
+                    pos[0]);
+            return 2;
+        }
+        have_red = 1;
+        nodes = pos + 1;
+        nnodes = npos - 1;
+    }
+
+    for (int i = 0; i < nnodes; i++) {
+        if (parse_peer_addr("create", nodes[i]) != 0)
+            return 2;
+        for (int j = 0; j < i; j++) {
+            if (!strcmp(nodes[i], nodes[j])) {
+                fprintf(stderr, "tsdb cluster create: duplicate peer '%s'\n", nodes[i]);
+                return 2;
+            }
+        }
+    }
+
+    if (have_red) {
+        if (ec_k > 0) {
+            uint32_t need = ec_k + ec_m;
+            if ((uint32_t)nnodes < need) {
+                fprintf(stderr, "tsdb cluster create: ec=%u+%u requires at least %" PRIu32 " nodes (got %d)\n", ec_k,
+                        ec_m, need, nnodes);
+                return 2;
+            }
+        } else {
+            if ((uint32_t)nnodes < vol_replicas) {
+                fprintf(stderr, "tsdb cluster create: replicas=%" PRIu32 " requires at least %" PRIu32
+                                " nodes (got %d)\n",
+                        vol_replicas, vol_replicas, nnodes);
+                return 2;
+            }
+            if (!have_explicit_repl) {
+                init_s.replication = vol_replicas;
+                if (init_s.min_isr > init_s.replication)
+                    init_s.min_isr = init_s.replication;
+            }
+        }
+    } else if (nvols > 0) {
+        vol_replicas = init_s.replication;
+        if ((uint32_t)nnodes < vol_replicas) {
+            fprintf(stderr,
+                    "tsdb cluster create: default replication=%" PRIu32 " requires at least %" PRIu32
+                    " nodes (got %d); pass e.g. replicas%d or add more nodes\n",
+                    vol_replicas, vol_replicas, nnodes, nnodes);
+            return 2;
+        }
+    }
+
+    if (init_s.young_warn_pct > init_s.young_move_pct || init_s.young_move_pct >= init_s.young_high_pct) {
+        fprintf(stderr, "tsdb cluster create: young_warn_pct (%u) <= young_move_pct (%u) < young_high_pct (%u) required\n",
+                init_s.young_warn_pct, init_s.young_move_pct, init_s.young_high_pct);
+        return 2;
+    }
+    if (init_s.rebuild_max > 16 || init_s.transfer_wait_ms < 100 || init_s.transfer_wait_ms > 60000) {
+        fprintf(stderr, "tsdb cluster create: rebuild_max is at most 16, transfer_wait_ms 100 to 60000\n");
+        return 2;
+    }
+    if (init_s.heartbeat_ms >= init_s.node_timeout_ms || init_s.min_isr > init_s.replication) {
+        fprintf(stderr, "tsdb cluster create: heartbeat_ms must be below node_timeout_ms, min_isr at most replication\n");
+        return 2;
+    }
+    if ((superuser != NULL) != (pwfile != NULL)) {
+        fprintf(stderr, "tsdb cluster create: --superuser and --password-file must be given together\n");
+        return 2;
+    }
+    if (superuser && cluster_user_first_check(superuser, pwfile) != 0)
+        return 2;
+
+    char red_str[32];
+    if (have_red && ec_k > 0)
+        snprintf(red_str, sizeof red_str, "ec=%u+%u", ec_k, ec_m);
+    else if (have_red)
+        snprintf(red_str, sizeof red_str, "replicas=%" PRIu32, vol_replicas);
+    else
+        snprintf(red_str, sizeof red_str, "replicas=%" PRIu32 " (default)", init_s.replication);
+
+    if (dry_run) {
+        puts("plan: create cluster (dry run -- no changes made)");
+        printf("  topology:    %d node%s, %s (voters max: %" PRIu32 ", mode: %s)\n", nnodes, nnodes == 1 ? "" : "s",
+               red_str, init_s.voters, init_mode == META_MODE_SHARED ? "shared" : "replicated");
+        printf("  init:        %s (node 1, initial Raft leader)\n", nodes[0]);
+        if (superuser)
+            printf("  superuser:   %s (password file: %s)\n", superuser, pwfile);
+        if (nnodes > 1) {
+            printf("  join:        %s\n", nodes[1]);
+            for (int i = 2; i < nnodes; i++)
+                printf("               %s\n", nodes[i]);
+        }
+        if (nprops > 0) {
+            printf("  properties: ");
+            for (int i = 0; i < nprops; i++)
+                printf(" %s", prop_args[i]);
+            putchar('\n');
+        }
+        if (nvols > 0) {
+            printf("  volumes:     %s (%s)\n", vols[0], red_str);
+            for (int i = 1; i < nvols; i++)
+                printf("               %s (%s)\n", vols[i], red_str);
+        } else if (have_red && ec_k > 0) {
+            printf("  volumes:     (none; create later with `tsdb cluster volume add %s NAME --redundancy %s`)\n",
+                   nodes[0], red_str);
+        }
+        return 0;
+    }
+
+    if (!secret_file) {
+        fprintf(stderr, "tsdb cluster create: --secret-file is required\n");
+        return 2;
+    }
+    uint8_t secret[CLUSTER_SECRET_MAX];
+    size_t slen = 0;
+    char err[1024];
+    if (cluster_read_secret(secret_file, secret, sizeof secret, &slen, err, sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster create: %s\n", err);
+        return 1;
+    }
+
+    char target[META_ADDR_MAX + 1];
+    snprintf(target, sizeof target, "%s", nodes[0]);
+
+    /* 1. Initialise node 1 */
+    uint8_t req[512];
+    size_t rlen = cluster_settings_encode(&init_s, init_mode, req);
+    int rc = 0;
+    int frc = cli_admin_follow("create (init)", target, secret, slen, CLUSTER_OP_INIT, req, rlen, 30000, NULL, NULL,
+                               &rc, 1);
+    if (frc != 0) {
+        if (rc != 0)
+            fprintf(stderr, "tsdb cluster create: init %s failed: %s\n", nodes[0], cluster_strerror(rc));
+        return frc;
+    }
+    printf("initialised node 1 at %s\n", target);
+
+    /* 2. Optional first superuser */
+    if (superuser) {
+        if (cluster_user_add_first(target, secret, slen, superuser, pwfile) != 0) {
+            fprintf(stderr, "tsdb cluster create: cluster initialised without superuser '%s'\n", superuser);
+            return 1;
+        }
+    }
+
+    /* 3. Join remaining nodes */
+    uint64_t deadline = cli_mono_ms() + (uint64_t)wait_s * 1000ull;
+    for (int i = 1; i < nnodes; i++) {
+        size_t n = strlen(nodes[i]);
+        req[0] = (uint8_t)n;
+        req[1] = (uint8_t)(n >> 8);
+        memcpy(req + 2, nodes[i], n);
+        rlen = 2 + n;
+
+        int added = 0;
+        for (;;) {
+            rc = 0;
+            uint8_t *rep = NULL;
+            size_t replen = 0;
+            int adm_rc = cluster_admin(target, secret, slen, CLUSTER_OP_NODE_ADD, req, rlen, 30000, &rc, &rep, &replen,
+                                       err, sizeof err);
+            if (adm_rc != 0) {
+                fprintf(stderr, "tsdb cluster create: join %s: %s\n", nodes[i], err);
+                return adm_rc == -2 ? 2 : 1;
+            }
+            if (rc == CLUSTER_ERR_NOTLEADER) {
+                if (replen > 0 && replen < sizeof target) {
+                    memcpy(target, rep, replen);
+                    target[replen] = '\0';
+                }
+                free(rep);
+                if (cli_mono_ms() >= deadline) {
+                    fprintf(stderr, "tsdb cluster create: timed out waiting for Raft leader while joining %s\n",
+                            nodes[i]);
+                    return 1;
+                }
+                (void)poll(NULL, 0, 150);
+                continue;
+            }
+            if (rc == CLUSTER_ERR_RETRY) {
+                free(rep);
+                if (cli_mono_ms() >= deadline) {
+                    fprintf(stderr, "tsdb cluster create: timed out retrying join of %s\n", nodes[i]);
+                    return 1;
+                }
+                (void)poll(NULL, 0, 150);
+                continue;
+            }
+            if (rc != 0) {
+                if (replen > 0)
+                    fprintf(stderr, "tsdb cluster create: join %s: %.*s\n", nodes[i], (int)replen, (const char *)rep);
+                fprintf(stderr, "tsdb cluster create: join %s failed: %s\n", nodes[i], cluster_strerror(rc));
+                free(rep);
+                return 1;
+            }
+            free(rep);
+            added = 1;
+            break;
+        }
+        if (added)
+            printf("added %s\n", nodes[i]);
+    }
+
+    /* 4. Wait for quorum, all nodes UP (and chunk stores UP if creating EC volumes) */
+    if (nnodes > 1 || nvols > 0) {
+        for (;;) {
+            int src = 0;
+            uint8_t *srep = NULL;
+            size_t slen_rep = 0;
+            int adm_rc = cluster_admin(target, secret, slen, CLUSTER_OP_STATUS, NULL, 0, 10000, &src, &srep, &slen_rep,
+                                       err, sizeof err);
+            int ready = 0;
+            uint32_t up_nodes = 0, up_vol = 0, up_chunk = 0, up_voters_ok = 0;
+            int has_quorum = 0;
+            uint32_t cur_leader = 0, voters_up = 0, voters_want = 1;
+            if (adm_rc == 0 && src == 0) {
+                struct cluster_status st;
+                if (cluster_status_parse(srep, slen_rep, &st) == 0) {
+                    struct meta_state m;
+                    meta_init(&m);
+                    int have_meta = st.image_len && meta_snapshot_decode(&m, st.image, st.image_len) == META_OK;
+                    if (have_meta && m.initialised) {
+                        struct cl_quorum_info qi;
+                        compute_quorum(&st, &m, 1, &qi);
+                        has_quorum = qi.has_quorum;
+                        cur_leader = st.leader;
+                        voters_up = qi.voters_up;
+                        if (cur_leader) {
+                            const struct meta_member *lm = meta_member(&m, cur_leader);
+                            if (lm && lm->peer[0])
+                                snprintf(target, sizeof target, "%s", lm->peer);
+                        }
+                        for (uint32_t i = 0; i < m.nmembers; i++) {
+                            const struct meta_member *mb = &m.members[i];
+                            if (mb->state != META_UP)
+                                continue;
+                            up_nodes++;
+                            if (mb->flags & META_MF_VOTER_OK)
+                                up_voters_ok++;
+                            if (mb->flags & META_MF_VOLUMES_OK)
+                                up_vol++;
+                            int has_chunk = 0;
+                            for (uint32_t d = 0; d < mb->ndisks && d < META_DISKS_MAX; d++) {
+                                if (mb->disks[d].state == META_STORE_UP && (mb->disks[d].uses & META_DISK_USE_CHUNK))
+                                    has_chunk = 1;
+                            }
+                            if (has_chunk)
+                                up_chunk++;
+                        }
+                        uint32_t vmax = up_voters_ok < m.set.voters ? up_voters_ok : m.set.voters;
+                        voters_want = (vmax == 0) ? 1u : ((vmax & 1u) ? vmax : vmax - 1u);
+                        ready = (has_quorum && cur_leader != 0 && up_nodes >= (uint32_t)nnodes &&
+                                 qi.nvoters >= voters_want && qi.voters_up >= voters_want);
+                        if (ready && nvols > 0) {
+                            if (ec_k > 0)
+                                ready = (up_chunk >= ec_k + ec_m && up_vol >= ec_m + 1);
+                            else
+                                ready = (up_vol >= vol_replicas);
+                        }
+                    }
+                    meta_free(&m);
+                    cluster_status_free(&st);
+                }
+            }
+            free(srep);
+            if (ready)
+                break;
+            if (cli_mono_ms() >= deadline) {
+                fprintf(stderr,
+                        "tsdb cluster create: timed out after %" PRIu32 "s waiting for cluster readiness "
+                        "(quorum=%s, leader=%" PRIu32 ", voters=%" PRIu32 "/%" PRIu32 ", up=%" PRIu32
+                        "/%d, vol_ok=%" PRIu32 ", chunk_up=%" PRIu32 ")\n",
+                        wait_s, has_quorum ? "yes" : "no", cur_leader, voters_up, voters_want, up_nodes, nnodes,
+                        up_vol, up_chunk);
+                return 1;
+            }
+            (void)poll(NULL, 0, 150);
+        }
+    }
+
+    /* 5. Create requested volumes */
+    for (int v = 0; v < nvols; v++) {
+        int vop = ec_k ? CLUSTER_OP_VOLUME_ADD_EC : CLUSTER_OP_VOLUME_ADD;
+        rlen = ec_k ? cluster_volume_add_ec_encode(vols[v], 0, (uint8_t)ec_k, (uint8_t)ec_m, req)
+                    : cluster_volume_add_encode(vols[v], vol_replicas, req);
+        uint8_t *vrep = NULL;
+        size_t vlen = 0;
+        rc = 0;
+        uint64_t v_dead = cli_mono_ms() + 5000ull;
+        for (;;) {
+            int adm_rc =
+                cluster_admin(target, secret, slen, vop, req, rlen, 30000, &rc, &vrep, &vlen, err, sizeof err);
+            if (adm_rc != 0) {
+                fprintf(stderr, "tsdb cluster create: volume %s: %s\n", vols[v], err);
+                return adm_rc == -2 ? 2 : 1;
+            }
+            if (rc == CLUSTER_ERR_NOTLEADER) {
+                if (vlen > 0 && vlen < sizeof target) {
+                    memcpy(target, vrep, vlen);
+                    target[vlen] = '\0';
+                }
+                free(vrep);
+                vrep = NULL;
+                if (cli_mono_ms() >= v_dead) {
+                    fprintf(stderr, "tsdb cluster create: volume %s: no leader\n", vols[v]);
+                    return 1;
+                }
+                (void)poll(NULL, 0, 150);
+                continue;
+            }
+            if ((rc == CLUSTER_ERR_RETRY || rc == CLUSTER_ERR_FEW) && cli_mono_ms() < v_dead) {
+                free(vrep);
+                vrep = NULL;
+                (void)poll(NULL, 0, 150);
+                continue;
+            }
+            if (rc != 0) {
+                if (vlen > 0)
+                    fprintf(stderr, "tsdb cluster create: volume %s: %.*s\n", vols[v], (int)vlen, (const char *)vrep);
+                fprintf(stderr, "tsdb cluster create: volume %s failed: %s\n", vols[v], cluster_strerror(rc));
+                free(vrep);
+                return 1;
+            }
+            break;
+        }
+        uint32_t vnum = 0;
+        for (size_t k = 0; k < 4 && k < vlen; k++)
+            vnum |= (uint32_t)vrep[k] << (8 * k);
+        free(vrep);
+        printf("created volume %s (number %" PRIu32 ", %s)\n", vols[v], vnum, red_str);
+    }
+
+    /* 6. Print final zpool-style tree status */
+    uint8_t *frep = NULL;
+    size_t flen = 0;
+    rc = 0;
+    if (cli_admin_follow("create (status)", target, secret, slen, CLUSTER_OP_STATUS, NULL, 0, 10000, &frep, &flen, &rc,
+                         0) == 0) {
+        struct cluster_status st;
+        if (cluster_status_parse(frep, flen, &st) == 0) {
+            putchar('\n');
+            print_status_tree(&st);
+            cluster_status_free(&st);
+        }
+        free(frep);
+    }
+    return 0;
+}
+
+static int enc_add(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unused, size_t *req_len_unused)
+{
+    (void)req_unused;
+    (void)cap_unused;
+    (void)req_len_unused;
+
+    int argc = ctx->raw_argc;
+    char **argv = ctx->raw_argv;
+    const char *secret_file = NULL;
+    const char *pos[65];
+    int npos = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--secret-file")) {
+            if (i + 1 >= argc)
+                return fputs(help_add, stderr), 2;
+            secret_file = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "tsdb cluster add: unknown option '%s'\n", argv[i]);
+            return 2;
+        } else {
+            if (npos >= (int)(sizeof pos / sizeof pos[0])) {
+                fprintf(stderr, "tsdb cluster add: too many peers (max 64)\n");
+                return 2;
+            }
+            pos[npos++] = argv[i];
+        }
+    }
+    if (npos < 2) {
+        fputs(help_add, stderr);
+        return 2;
+    }
+    for (int i = 0; i < npos; i++) {
+        if (parse_peer_addr("add", pos[i]) != 0)
+            return 2;
+    }
+    if (!secret_file) {
+        fprintf(stderr, "tsdb cluster add: --secret-file is required\n");
+        return 2;
+    }
+
+    uint8_t secret[CLUSTER_SECRET_MAX];
+    size_t slen = 0;
+    char err[1024];
+    if (cluster_read_secret(secret_file, secret, sizeof secret, &slen, err, sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster add: %s\n", err);
+        return 1;
+    }
+
+    char target[META_ADDR_MAX + 1];
+    snprintf(target, sizeof target, "%s", pos[0]);
+    for (int i = 1; i < npos; i++) {
+        uint8_t req[META_ADDR_MAX + 4];
+        size_t n = strlen(pos[i]);
+        req[0] = (uint8_t)n;
+        req[1] = (uint8_t)(n >> 8);
+        memcpy(req + 2, pos[i], n);
+        int frc = cli_admin_follow("add", target, secret, slen, CLUSTER_OP_NODE_ADD, req, 2 + n, 30000, NULL, NULL,
+                                   NULL, 1);
+        if (frc != 0)
+            return frc;
+        printf("added %s\n", pos[i]);
+    }
+    return 0;
+}
+
+static int enc_offline(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unused, size_t *req_len_unused)
+{
+    (void)req_unused;
+    (void)cap_unused;
+    (void)req_len_unused;
+
+    int argc = ctx->raw_argc;
+    char **argv = ctx->raw_argv;
+    const char *secret_file = NULL;
+    uint32_t hold_for_s = 1800; /* default 30m maintenance hold */
+    int mode = 0; /* 0 = default hold, 1 = --for, 2 = --drain, 3 = --out */
+    const char *pos[4];
+    int npos = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--secret-file")) {
+            if (i + 1 >= argc)
+                return fputs(help_offline, stderr), 2;
+            secret_file = argv[++i];
+        } else if (!strcmp(argv[i], "--for")) {
+            if (mode != 0) {
+                fprintf(stderr, "tsdb cluster offline: give at most one of --for, --drain, or --out\n");
+                return 2;
+            }
+            if (i + 1 >= argc || dur_s("--for", argv[i + 1], 86400, &hold_for_s) != 0)
+                return 2;
+            mode = 1;
+            i++;
+        } else if (!strcmp(argv[i], "--drain")) {
+            if (mode != 0) {
+                fprintf(stderr, "tsdb cluster offline: give at most one of --for, --drain, or --out\n");
+                return 2;
+            }
+            mode = 2;
+        } else if (!strcmp(argv[i], "--out")) {
+            if (mode != 0) {
+                fprintf(stderr, "tsdb cluster offline: give at most one of --for, --drain, or --out\n");
+                return 2;
+            }
+            mode = 3;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "tsdb cluster offline: unknown option '%s'\n", argv[i]);
+            return 2;
+        } else {
+            if (npos >= 4)
+                return fputs(help_offline, stderr), 2;
+            pos[npos++] = argv[i];
+        }
+    }
+    if (npos != 2) {
+        fputs(help_offline, stderr);
+        return 2;
+    }
+    uint32_t node = 0;
+    if (num("NODE", pos[1], &node) != 0)
+        return 2;
+    if (!secret_file) {
+        fprintf(stderr, "tsdb cluster offline: --secret-file is required\n");
+        return 2;
+    }
+
+    uint8_t secret[CLUSTER_SECRET_MAX];
+    size_t slen = 0;
+    char err[1024];
+    if (cluster_read_secret(secret_file, secret, sizeof secret, &slen, err, sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster offline: %s\n", err);
+        return 1;
+    }
+
+    char target[META_ADDR_MAX + 1];
+    snprintf(target, sizeof target, "%s", pos[0]);
+    uint8_t req[64];
+    size_t rlen = 0;
+    int op = CLUSTER_OP_NODE_HOLD;
+    if (mode == 2) {
+        op = CLUSTER_OP_NODE_DRAIN;
+        rlen = cluster_node_drain_encode(node, 0, req);
+    } else if (mode == 3) {
+        op = CLUSTER_OP_NODE_OUT;
+        rlen = cluster_node_op_encode(node, req);
+    } else {
+        op = CLUSTER_OP_NODE_HOLD;
+        rlen = cluster_node_hold_encode(node, hold_for_s, 0, req);
+    }
+
+    uint8_t *rep = NULL;
+    size_t replen = 0;
+    int frc = cli_admin_follow("offline", target, secret, slen, op, req, rlen, 30000, &rep, &replen, NULL, 1);
+    if (frc != 0)
+        return frc;
+    printf("%.*s\n", (int)replen, (const char *)rep);
+    free(rep);
+    return 0;
+}
+
+static int enc_online(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unused, size_t *req_len_unused)
+{
+    (void)req_unused;
+    (void)cap_unused;
+    (void)req_len_unused;
+
+    int argc = ctx->raw_argc;
+    char **argv = ctx->raw_argv;
+    const char *secret_file = NULL;
+    const char *pos[4];
+    int npos = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--secret-file")) {
+            if (i + 1 >= argc)
+                return fputs(help_online, stderr), 2;
+            secret_file = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "tsdb cluster online: unknown option '%s'\n", argv[i]);
+            return 2;
+        } else {
+            if (npos >= 4)
+                return fputs(help_online, stderr), 2;
+            pos[npos++] = argv[i];
+        }
+    }
+    if (npos != 2) {
+        fputs(help_online, stderr);
+        return 2;
+    }
+    uint32_t node = 0;
+    if (num("NODE", pos[1], &node) != 0)
+        return 2;
+    if (!secret_file) {
+        fprintf(stderr, "tsdb cluster online: --secret-file is required\n");
+        return 2;
+    }
+
+    uint8_t secret[CLUSTER_SECRET_MAX];
+    size_t slen = 0;
+    char err[1024];
+    if (cluster_read_secret(secret_file, secret, sizeof secret, &slen, err, sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster online: %s\n", err);
+        return 1;
+    }
+
+    char target[META_ADDR_MAX + 1];
+    snprintf(target, sizeof target, "%s", pos[0]);
+    struct meta_state m;
+    meta_init(&m);
+    uint32_t self_id = 0, leader_id = 0;
+    if (fetch_meta_state(target, secret, slen, &m, &self_id, &leader_id, err, sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster online: %s\n", err);
+        meta_free(&m);
+        return 1;
+    }
+    if (leader_id && leader_id != self_id) {
+        const struct meta_member *lm = meta_member(&m, leader_id);
+        if (lm && lm->peer[0]) {
+            snprintf(target, sizeof target, "%s", lm->peer);
+            struct meta_state ml;
+            meta_init(&ml);
+            if (fetch_meta_state(target, secret, slen, &ml, NULL, NULL, err, sizeof err) == 0) {
+                meta_free(&m);
+                m = ml;
+            } else {
+                meta_free(&ml);
+            }
+        }
+    }
+    const struct meta_member *mb = meta_member(&m, node);
+    if (!mb) {
+        fprintf(stderr, "tsdb cluster online: unknown node %" PRIu32 "\n", node);
+        meta_free(&m);
+        return 1;
+    }
+    int is_draining = (mb->state == META_DRAINING);
+    meta_free(&m);
+
+    uint8_t req[64];
+    size_t rlen = 0;
+    int op = is_draining ? CLUSTER_OP_NODE_DRAIN : CLUSTER_OP_NODE_HOLD;
+    if (is_draining)
+        rlen = cluster_node_drain_encode(node, CLUSTER_DRAIN_CANCEL, req);
+    else
+        rlen = cluster_node_hold_encode(node, 0, CLUSTER_HOLD_RELEASE, req);
+
+    uint8_t *rep = NULL;
+    size_t replen = 0;
+    int frc = cli_admin_follow("online", target, secret, slen, op, req, rlen, 30000, &rep, &replen, NULL, 1);
+    if (frc != 0)
+        return frc;
+    printf("%.*s\n", (int)replen, (const char *)rep);
+    free(rep);
+    return 0;
+}
+
+static int enc_replace(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unused, size_t *req_len_unused)
+{
+    (void)req_unused;
+    (void)cap_unused;
+    (void)req_len_unused;
+
+    int argc = ctx->raw_argc;
+    char **argv = ctx->raw_argv;
+    const char *secret_file = NULL;
+    int cancel = 0;
+    const char *pos[4];
+    int npos = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--secret-file")) {
+            if (i + 1 >= argc)
+                return fputs(help_replace, stderr), 2;
+            secret_file = argv[++i];
+        } else if (!strcmp(argv[i], "--cancel")) {
+            cancel = 1;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "tsdb cluster replace: unknown option '%s'\n", argv[i]);
+            return 2;
+        } else {
+            if (npos >= 4)
+                return fputs(help_replace, stderr), 2;
+            pos[npos++] = argv[i];
+        }
+    }
+
+    uint8_t req[64];
+    size_t rlen = 0;
+    int op = CLUSTER_OP_NODE_REPLACE;
+
+    if (cancel) {
+        if (npos != 2) {
+            fputs(help_replace, stderr);
+            return 2;
+        }
+        uint32_t old_node = 0;
+        if (num("OLD", pos[1], &old_node) != 0)
+            return 2;
+        rlen = cluster_node_replace_cancel_encode(old_node, req);
+    } else {
+        if (npos != 3) {
+            fputs(help_replace, stderr);
+            return 2;
+        }
+        uint32_t node_a = 0;
+        if (num("NODE", pos[1], &node_a) != 0)
+            return 2;
+        uint8_t sid[16];
+        if (strlen(pos[2]) == 32 && parse_hex16(pos[2], sid) == 0) {
+            op = CLUSTER_OP_DISK_REPLACE;
+            rlen = cluster_disk_op_encode(node_a, sid, req);
+        } else {
+            uint32_t node_b = 0;
+            if (num("NEW", pos[2], &node_b) != 0) {
+                fprintf(stderr,
+                        "tsdb cluster replace: '%s': expected a NEW node number or a 32-hex disk STORE id\n", pos[2]);
+                return 2;
+            }
+            if (node_a == node_b) {
+                fprintf(stderr, "tsdb cluster replace: OLD and NEW must be different nodes\n");
+                return 2;
+            }
+            op = CLUSTER_OP_NODE_REPLACE;
+            rlen = cluster_node_replace_encode(node_a, node_b, req);
+        }
+    }
+
+    if (!secret_file) {
+        fprintf(stderr, "tsdb cluster replace: --secret-file is required\n");
+        return 2;
+    }
+    uint8_t secret[CLUSTER_SECRET_MAX];
+    size_t slen = 0;
+    char err[1024];
+    if (cluster_read_secret(secret_file, secret, sizeof secret, &slen, err, sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster replace: %s\n", err);
+        return 1;
+    }
+
+    char target[META_ADDR_MAX + 1];
+    snprintf(target, sizeof target, "%s", pos[0]);
+    uint8_t *rep = NULL;
+    size_t replen = 0;
+    int frc = cli_admin_follow("replace", target, secret, slen, op, req, rlen, 30000, &rep, &replen, NULL, 1);
+    if (frc != 0)
+        return frc;
+    printf("%.*s\n", (int)replen, (const char *)rep);
+    free(rep);
+    return 0;
+}
+
 /* ---- the verb table: longest word prefixes first (or matched by best nwords) ---- */
 
 static const struct cl_verb cl_verbs[] = {
     {{"secret", NULL, NULL}, 1, 1, 1, CL_VF_LOCAL, 0, 0, NULL, enc_secret, NULL, help_secret},
+    {{"create", NULL, NULL}, 1, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_create, NULL, help_create},
+    {{"add", NULL, NULL}, 1, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_add, NULL, help_add},
+    {{"list", NULL, NULL}, 1, 1, 1, 0, CLUSTER_OP_STATUS, 30000, parse_flag_list_get, enc_list, prt_list, help_list},
+    {{"offline", NULL, NULL}, 1, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_offline, NULL, help_offline},
+    {{"online", NULL, NULL}, 1, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_online, NULL, help_online},
+    {{"replace", NULL, NULL}, 1, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_replace, NULL, help_replace},
+    {{"get", NULL, NULL}, 1, 1, 48, 0, CLUSTER_OP_STATUS, 30000, parse_flag_list_get, enc_get, prt_get, help_get},
+    {{"set", NULL, NULL}, 1, 2, 48, CL_VF_PRINT_ERR_BODY | CL_VF_SECRET_IN_ENCODE, CLUSTER_OP_SETTINGS, 30000,
+     parse_flag_settings_set, enc_settings_set, prt_text_reply, help_set},
     {{"backup", "export", NULL}, 2, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_backup_export, NULL,
      help_backup_export},
     {{"backup", "list", NULL}, 2, 1, 1, CL_VF_LOCAL, 0, 0, parse_flag_backup_offline, enc_backup_list, NULL,
@@ -4980,8 +6619,8 @@ static const struct cl_verb cl_verbs[] = {
      help_status_volume},
     {{"status", "disks", NULL}, 2, 1, 1, 0, CLUSTER_OP_STATUS, 30000, parse_flag_status, enc_status_disks, prt_status,
      help_status_disks},
-    {{"status", NULL, NULL}, 1, 1, 1, 0, CLUSTER_OP_STATUS, 30000, parse_flag_status, enc_status_summary, prt_status,
-     help_status},
+    {{"status", NULL, NULL}, 1, 1, 1, 0, CLUSTER_OP_STATUS, 30000, parse_flag_status_summary, enc_status_summary,
+     prt_status, help_status},
     {{"settings", "show", NULL}, 2, 1, 1, 0, CLUSTER_OP_STATUS, 30000, parse_flag_status, enc_settings_show,
      prt_settings_show, help_settings_show},
     {{"settings", "set", NULL}, 2, 2, 48, CL_VF_PRINT_ERR_BODY | CL_VF_SECRET_IN_ENCODE, CLUSTER_OP_SETTINGS, 30000,
@@ -5100,7 +6739,7 @@ int cluster_cli(int argc, char **argv)
         /* Scan past any leading flags before the first non-flag token to detect sub-views. */
         int scan = 2;
         while (scan < argc) {
-            if (!strcmp(argv[scan], "--json")) {
+            if (!strcmp(argv[scan], "--json") || !strcmp(argv[scan], "--tree") || !strcmp(argv[scan], "-t")) {
                 scan++;
             } else if (!strcmp(argv[scan], "--secret-file") && scan + 1 < argc) {
                 scan += 2;

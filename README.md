@@ -578,7 +578,8 @@ Clients route through any server (`--forward on`, the default) and log in with c
 The metadata snapshot format and peer protocol may still change before 1.0 (clusters made on an earlier 0.x build
 must be re-initialised; see [docs/compatibility.md](docs/compatibility.md)).
 [docs/cluster-quickstart.md](docs/cluster-quickstart.md) is a multi-host setup and EC scaling quick-start,
-[docs/cluster-preview.md](docs/cluster-preview.md) is a ten-minute tutorial on one machine,
+[docs/cluster-ec-tutorial.md](docs/cluster-ec-tutorial.md) is a hands-on erasure-coded (`ec=4+2`) cluster tutorial on one machine and across servers,
+[docs/cluster-preview.md](docs/cluster-preview.md) is a ten-minute replicated cluster tutorial on one machine,
 [docs/cluster-operations.md](docs/cluster-operations.md) covers production operations and runbooks, and `tsdb cluster`
 prints the commands.
 

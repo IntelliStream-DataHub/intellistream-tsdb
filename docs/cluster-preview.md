@@ -2,6 +2,7 @@
 
 This page sets up a small tsdb cluster on one machine, looks at it, breaks it on purpose and puts it back together.
 It takes about ten minutes. Read the first section before you start: it says what the preview is, and what it is not.
+For a hands-on **erasure-coded (`ec=4+2`) cluster tutorial** using the `zpool`-style CLI (`tsdb cluster create`, `status --tree`, 2-node crash survival, and multi-host production setup), see [cluster-ec-tutorial.md](cluster-ec-tutorial.md).
 
 ## What this is, and what it is not
 

@@ -69,6 +69,7 @@ peer_of() {
 # ---- 1. Verb help & usage exit codes (offline) ----
 
 for hargs in "" "help" "help status" "help status volumes" "help status volume" "help status disks" \
+             "help create" "help add" "help list" "help offline" "help online" "help replace" "help get" "help set" \
              "help init" "help node" "help node add" "help node hold" "help node out" "help node drain" \
              "help node replace" "help node destroyed" "help disk" "help disk out" "help disk replace" "help disk class" \
              "help volume" "help volume add" "help volume move" "help volume redundancy" \
@@ -96,9 +97,15 @@ done
 
 # Wrong verb / missing args must exit 2 with empty stdout.
 for bad in "bogus" "help bogus" "help status volumes extra" "status" "status --json" "status volumes" \
-           "status volume" "status volume 1" "status disks" "node nope" "disk nope" "disk out" "disk replace" \
+           "status volume" "status volume 1" "status disks" "status --tree --json 127.0.0.1:1" \
+           "status -t volumes 127.0.0.1:1" "node nope" "disk nope" "disk out" "disk replace" \
            "disk class" "volume nope" "volume redundancy" "volume salvage" "volume salvage 127.0.0.1:1" "replica nope" \
-           "settings" "settings nope" "settings show" "settings set" "settings set 127.0.0.1:1" "balance"; do
+           "settings" "settings nope" "settings show" "settings set" "settings set 127.0.0.1:1" "balance" \
+           "create" "create bogus 127.0.0.1:1" "create -n ec4+2 127.0.0.1:1 127.0.0.1:2" \
+           "create -n replicas3 127.0.0.1:1 127.0.0.1:2" "add" "add 127.0.0.1:1" "list" \
+           "offline" "offline 127.0.0.1:1" "online" "online 127.0.0.1:1" \
+           "replace" "replace 127.0.0.1:1 1 1" "replace 127.0.0.1:1 1 notanodeorhex" \
+           "get" "set" "set 127.0.0.1:1"; do
     # shellcheck disable=SC2086
     out=$("$T" cluster $bad 2>"$scratch/err"); rc=$?
     [ "$rc" -eq 2 ] || fail "tsdb cluster $bad: exit $rc, want 2"
@@ -604,5 +611,161 @@ sys.exit(0 if v["redundancy"] == "ec=2+1" and v["conversion"] is None and len(v[
     sleep 0.1
 done
 [ "$conv_ok" -eq 1 ] || fail "volume redundancy repv->ec=2+1 did not complete"
+
+# ---- 9. zpool-style CLI: multi-disk init/show/list, create (-n + live), add, list, status --tree, get/set, offline/online, replace ----
+
+# Stop the first cluster before starting the zpool-style cluster.
+for pid in "${PIDS[@]}"; do
+    stop_pid "$pid"
+done
+PIDS=()
+
+# 9a. Multi-disk `tsdb disk init`, `disk show`, `disk list [-H]`.
+zdir="$scratch/zpool"
+mkdir -p "$zdir"
+out=$("$T" disk init "$zdir/d1:nvme" "$zdir/d2:hdd" "$zdir/d3:ssd") || fail "multi-disk init failed"
+for d in d1 d2 d3; do
+    case $out in *"$zdir/$d:"*) ;; *) fail "multi-disk init missing $d: $out" ;; esac
+done
+# Pre-validation: a bad class on the 2nd disk must fail with exit 2 and not create the 1st disk.
+"$T" disk init "$zdir/should_not_exist:nvme" "$zdir/bad:bogus" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] || fail "multi-disk bad class: exit $rc, want 2"
+[ ! -e "$zdir/should_not_exist" ] || fail "multi-disk bad class half-initialised first disk"
+
+out=$("$T" disk show "$zdir/d1" "$zdir/d2") || fail "multi-disk show failed"
+case $out in *"path: $zdir/d1"*"path: $zdir/d2"*) ;; *) fail "multi-disk show output unexpected: $out" ;; esac
+
+out=$("$T" disk list "$zdir/d1" "$zdir/d2" "$zdir/d3") || fail "disk list failed"
+case $out in *PATH*MODE*CLASS*SIZE*BOUND*ID*"$zdir/d1"*"$zdir/d2"*"$zdir/d3"*) ;; *) fail "disk list unexpected: $out" ;; esac
+
+out=$("$T" disk list -H "$zdir/d1" "$zdir/d2") || fail "disk list -H failed"
+[ "$(printf '%s\n' "$out" | wc -l)" -eq 2 ] || fail "disk list -H expected 2 lines: $out"
+case $out in *"$zdir/d1"*"nvme"*"unbound"*) ;; *) fail "disk list -H unexpected: $out" ;; esac
+
+# 9b. `tsdb cluster create -n` dry-run plans (offline).
+out=$("$T" cluster create -n -o rebuild_mb_s=300 --volume sensors \
+    replicas3 192.0.2.11:7071 192.0.2.12:7071 192.0.2.13:7071) || fail "create -n replicas3 failed"
+case $out in
+    *"dry run"*"3 nodes, replicas=3"*"192.0.2.11:7071"*"192.0.2.12:7071"*"192.0.2.13:7071"*"rebuild_mb_s=300"*"sensors (replicas=3)"*) ;;
+    *) fail "create -n replicas3 unexpected: $out" ;;
+esac
+
+out=$("$T" cluster create -n --volume archive raidz2 \
+    192.0.2.11:7071 192.0.2.12:7071 192.0.2.13:7071 192.0.2.14:7071 192.0.2.15:7071 192.0.2.16:7071) \
+    || fail "create -n raidz2 failed"
+case $out in *"6 nodes, ec=4+2"*"archive (ec=4+2)"*) ;; *) fail "create -n raidz2 unexpected: $out" ;; esac
+
+# 9c. Live 4-node cluster built via `tsdb cluster create` + `tsdb cluster add`.
+zsec="$zdir/cluster.secret"
+"$T" cluster secret "$zsec" >/dev/null || fail "zpool cluster secret failed"
+declare -a zpeers=()
+for i in 1 2 3 4; do
+    mkdir -p "$zdir/n$i/state"
+    "$T" disk init "$zdir/n$i/nvme:nvme" "$zdir/n$i/hdd:hdd" >/dev/null || fail "zpool disk init n$i failed"
+    "$D_BIN" --cluster --no-auth --io epoll --allow-shared-device \
+        --state-dir "$zdir/n$i/state" \
+        --disk "$zdir/n$i/nvme:nvme" \
+        --disk "$zdir/n$i/hdd:hdd" \
+        --cluster-secret-file "$zsec" --port 0 --peer-port 0 --port-file "$zdir/n$i/port" \
+        --exit-with-parent="$me" >"$zdir/n$i.log" 2>&1 &
+    pid=$!
+    PIDS+=("$pid")
+    wait_port_file "$zdir/n$i/port" "$pid"
+    zpeers+=("127.0.0.1:$(peer_of "$zdir/n$i/port")")
+done
+zp1="${zpeers[0]}"; zp2="${zpeers[1]}"; zp3="${zpeers[2]}"; zp4="${zpeers[3]}"
+
+out=$("$T" cluster create --secret-file "$zsec" -o rebuild_mb_s=300 --volume sensors \
+    replicas3 "$zp1" "$zp2" "$zp3") || fail "cluster create live failed"
+case $out in
+    *"initialised node 1"*"added $zp2"*"added $zp3"*"created volume sensors"*"state: ONLINE"*"node-1"*"node-2"*"node-3"*"sensors"*"No known data errors"*) ;;
+    *) fail "cluster create live output unexpected: $out" ;;
+esac
+
+# 9d. `tsdb cluster add` (join 4th node via follower).
+out=$("$T" cluster add "$zp2" "$zp4" --secret-file "$zsec") || fail "cluster add 4th node failed"
+case $out in *"added $zp4"*) ;; *) fail "cluster add output unexpected: $out" ;; esac
+
+# Wait until node 4 and its 2 disks are applied and visible on follower zp2.
+n4_up=0
+for _ in $(seq 100); do
+    if "$T" cluster list --json "$zp2" --secret-file "$zsec" 2>/dev/null | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(0 if d["nodes_up"] == 4 and d["nodes_total"] == 4 and d["disks_up"] == 8 else 1)
+' 2>/dev/null; then
+        n4_up=1
+        break
+    fi
+    sleep 0.1
+done
+[ "$n4_up" -eq 1 ] || fail "node 4 (and its disks) did not become UP after cluster add"
+
+# 9e. `tsdb cluster list` (table, -H, --json) and `status --tree` / `-t`.
+out=$("$T" cluster list "$zp2" --secret-file "$zsec") || fail "cluster list failed"
+case $out in *CLUSTER*NODES*DISKS*VOLUMES*HEALTH*"4/4"*"8/8"*"1/1"*"ONLINE"*) ;; *) fail "cluster list unexpected: $out" ;; esac
+
+out=$("$T" cluster list -H "$zp2" --secret-file "$zsec") || fail "cluster list -H failed"
+[ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ] || fail "cluster list -H expected 1 line: $out"
+case $out in *"4/4"*"8/8"*"1/1"*"ONLINE"*) ;; *) fail "cluster list -H unexpected: $out" ;; esac
+
+"$T" cluster list --json "$zp2" --secret-file "$zsec" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["view"] == "list", d
+assert d["health"] == "ONLINE", d
+assert d["nodes_up"] == 4 and d["nodes_total"] == 4, d
+assert d["disks_up"] == 8 and d["disks_total"] == 8, d
+assert d["volumes_ok"] == 1 and d["volumes_total"] == 1, d
+' || fail "cluster list --json validation failed"
+
+for tflag in "--tree" "-t"; do
+    out=$("$T" cluster status "$tflag" "$zp2" --secret-file "$zsec") || fail "status $tflag failed"
+    case $out in
+        *"state: ONLINE"*"config:"*"node-1"*"node-4"*"nvme:"*"hdd:"*"volumes:"*"sensors"*"No known data errors"*) ;;
+        *) fail "status $tflag output unexpected: $out" ;;
+    esac
+done
+
+# 9f. `tsdb cluster get` / `set`.
+out=$("$T" cluster get "$zp2" rebuild_mb_s,balance --secret-file "$zsec") || fail "cluster get failed"
+case $out in *PROPERTY*VALUE*SOURCE*rebuild_mb_s*300*live*balance*on*live*) ;; *) fail "cluster get unexpected: $out" ;; esac
+
+"$T" cluster get "$zp2" rebuild_mb_s,lease_ms --json --secret-file "$zsec" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["view"] == "get", d
+assert d["properties"]["rebuild_mb_s"] == {"value": 300, "source": "live"}, d
+assert d["properties"]["lease_ms"] == {"value": 2000, "source": "init-only"}, d
+' || fail "cluster get --json failed"
+
+"$T" cluster get "$zp2" no_such_prop --secret-file "$zsec" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] || fail "cluster get unknown prop: exit $rc, want 2"
+
+out=$("$T" cluster set "$zp2" rebuild_mb_s=350 --secret-file "$zsec") || fail "cluster set failed"
+case $out in *"rebuild_mb_s 300->350"*) ;; *) fail "cluster set unexpected: $out" ;; esac
+
+out=$("$T" cluster get -H "$zp1" rebuild_mb_s --secret-file "$zsec") || fail "cluster get -H failed"
+[ "$out" = "$(printf 'rebuild_mb_s\t350\tlive')" ] || fail "cluster get -H mismatch: '$out'"
+
+# 9g. `tsdb cluster offline` / `online` (hold + release, drain + cancel).
+out=$("$T" cluster offline "$zp2" 4 --for 10m --secret-file "$zsec") || fail "cluster offline --for failed"
+case $out in *"held"*|*"hold"*) ;; *) fail "cluster offline --for unexpected: $out" ;; esac
+
+out=$("$T" cluster online "$zp2" 4 --secret-file "$zsec") || fail "cluster online (release hold) failed"
+case $out in *"released"*|*"hold"*) ;; *) fail "cluster online (release hold) unexpected: $out" ;; esac
+
+out=$("$T" cluster offline "$zp2" 4 --drain --secret-file "$zsec") || fail "cluster offline --drain failed"
+case $out in *"drain"*|*"draining"*) ;; *) fail "cluster offline --drain unexpected: $out" ;; esac
+
+# 9h. `tsdb cluster replace` (node replace + cancel).
+out=$("$T" cluster online "$zp2" 4 --secret-file "$zsec") || fail "cluster online (cancel drain) failed"
+case $out in *"up"*|*"cancel"*|*"drain"*) ;; *) fail "cluster online (cancel drain) unexpected: $out" ;; esac
+
+out=$("$T" cluster replace "$zp2" 3 4 --secret-file "$zsec") || fail "cluster replace 3 4 failed"
+case $out in *"replacing"*|*"replace"*) ;; *) fail "cluster replace 3 4 unexpected: $out" ;; esac
+
+out=$("$T" cluster replace "$zp2" 3 --cancel --secret-file "$zsec") || fail "cluster replace --cancel failed"
+case $out in *"cancel"*|*"replacing"*|*"replace"*) ;; *) fail "cluster replace --cancel unexpected: $out" ;; esac
 
 echo "test_cluster_cli: ok"

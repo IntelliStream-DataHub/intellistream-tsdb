@@ -2,7 +2,8 @@
 
 Get a multi-host `tsdb` cluster running in a few minutes — either a **3-node replicated** cluster (`replicas=3`) or a **7-node erasure-coded** cluster (`ec=4+2`), with optional **InfiniBand/RoCE RDMA** for peer replication and client ingest, plus online storage scaling.
 
-- Want to try everything on **one laptop** first? See the runnable single-machine tutorial in [cluster-preview.md](cluster-preview.md).
+- Want a hands-on **erasure-coded (`ec=4+2`) tutorial** you can run on one laptop (including surviving 2 simultaneous node crashes)? See [cluster-ec-tutorial.md](cluster-ec-tutorial.md).
+- Want a simpler **3-node replicated tutorial** on one laptop? See [cluster-preview.md](cluster-preview.md).
 - Need full production systemd units, failure runbooks, rolling upgrades, backups, and alerts? See [cluster-operations.md](cluster-operations.md) and [sizing.md](sizing.md).
 
 ---
@@ -45,19 +46,20 @@ printf 'choose-a-strong-password\n' > /etc/tsdb/admin.pw
 
 ## 3. Initialize Data Disks on Every Node
 
-Initialize each data disk once before first start (omit `:CLASS` on block devices or bare block-backed mounts to auto-detect `nvme`/`ssd`/`hdd`):
+Initialize one or more data disks in a single command before first start (omit `:CLASS` on block devices or bare block-backed mounts to auto-detect `nvme`/`ssd`/`hdd`):
 
 ```sh
 # Option A: mounted filesystems (WAL/young NVMe + filesystem HDDs)
-tsdb disk init /srv/tsdb/nvme0:nvme
-tsdb disk init /srv/tsdb/hdd0:hdd
-tsdb disk init /srv/tsdb/hdd1:hdd
+tsdb disk init /srv/tsdb/nvme0:nvme /srv/tsdb/hdd0:hdd /srv/tsdb/hdd1:hdd
 
 # Option B: mounted NVMe (WAL/young) + raw block devices for EC chunk stores
 # (supports CMR HDDs, raw NVMe chunk disks, and HM-SMR / ZNS zoned drives directly)
-tsdb disk init /srv/tsdb/nvme0:nvme
-tsdb disk init /dev/disk/by-id/ata-ST20000NM007D-...:hdd
-tsdb disk init /dev/disk/by-id/ata-WDC-WSH722020ALE6L4-...:hdd
+tsdb disk init /srv/tsdb/nvme0:nvme \
+  /dev/disk/by-id/ata-ST20000NM007D-...:hdd \
+  /dev/disk/by-id/ata-WDC-WSH722020ALE6L4-...:hdd
+
+# Inspect initialized disks (compact zpool-style table, or detailed `tsdb disk show`):
+tsdb disk list /srv/tsdb/nvme0 /srv/tsdb/hdd0 /srv/tsdb/hdd1
 ```
 
 - **Raw block devices (including HM-SMR / ZNS):** `tsdb disk init` automatically formats block devices as raw append-only EC chunk stores (direct I/O, BLAKE3 integrity, zone-aware sequential writes and `BLKRESETZONE` GC on host-managed SMR/ZNS drives). It refuses to overwrite a device with an existing filesystem or chunkstore signature unless `--force` is passed. Inspect any disk with `tsdb disk show PATH` (shows `mode: raw`, capacity, block size, and `zoned: host-managed|host-aware|none`).
@@ -101,9 +103,52 @@ Add these flags to `tsdbd` to accelerate peer replication (`--peer-rdma`) and/or
 
 ---
 
-## 5. Initialize the Cluster and Add Nodes
+## 5. Build the Cluster (`zpool`-Style One-Shot or Step-by-Step)
 
-Run from node 1 (`192.0.2.11:7071`):
+Once `tsdbd` is running on each node, you can build the cluster and create initial volumes in a single `zpool`-style command from node 1 (`192.0.2.11:7071`):
+
+```sh
+# Preview the plan without making changes (-n / --dry-run):
+tsdb cluster create -n \
+  --secret-file /etc/tsdb/cluster.secret \
+  --superuser admin --password-file /etc/tsdb/admin.pw \
+  -o rebuild_mb_s=300 \
+  --volume sensors \
+  replicas3 192.0.2.11:7071 192.0.2.12:7071 192.0.2.13:7071
+
+# Execute (initializes node 1, joins all peers, waits for quorum, creates volume, prints tree):
+tsdb cluster create \
+  --secret-file /etc/tsdb/cluster.secret \
+  --superuser admin --password-file /etc/tsdb/admin.pw \
+  -o rebuild_mb_s=300 \
+  --volume sensors \
+  replicas3 192.0.2.11:7071 192.0.2.12:7071 192.0.2.13:7071
+
+# Or a 6/7-node erasure-coded cluster (aliases: mirror, replicas3, raidz2/ec4+2, ec8+2, ec8+4, ec16+4):
+tsdb cluster create \
+  --secret-file /etc/tsdb/cluster.secret \
+  --superuser admin --password-file /etc/tsdb/admin.pw \
+  --volume archive \
+  raidz2 192.0.2.11:7071 192.0.2.12:7071 192.0.2.13:7071 \
+         192.0.2.14:7071 192.0.2.15:7071 192.0.2.16:7071 192.0.2.17:7071
+```
+
+Inspect and operate the cluster with `zpool`-style verbs:
+
+```sh
+tsdb cluster list   192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret          # one-line summary (-H, --json)
+tsdb cluster status 192.0.2.11:7071 --tree --secret-file /etc/tsdb/cluster.secret   # zpool status tree (-t)
+tsdb cluster add    192.0.2.11:7071 192.0.2.14:7071 192.0.2.15:7071 --secret-file /etc/tsdb/cluster.secret
+tsdb cluster get    192.0.2.11:7071 rebuild_mb_s,balance --secret-file /etc/tsdb/cluster.secret
+tsdb cluster set    192.0.2.11:7071 rebuild_mb_s=400 --secret-file /etc/tsdb/cluster.secret
+tsdb cluster offline 192.0.2.11:7071 2 --for 30m --secret-file /etc/tsdb/cluster.secret
+tsdb cluster online  192.0.2.11:7071 2 --secret-file /etc/tsdb/cluster.secret
+tsdb cluster replace 192.0.2.11:7071 2 4 --secret-file /etc/tsdb/cluster.secret     # node ID or 32-hex disk STORE
+```
+
+### Step-by-Step Alternative (`init` / `node add`)
+
+All lower-level step-by-step commands remain available:
 
 ```sh
 # 1. Initialize node 1 as the first Raft voter and create the initial superuser:
@@ -247,7 +292,8 @@ tsdb cluster volume redundancy 192.0.2.11:7071 archive ec=8+2 --secret-file /etc
 
 ## Next Steps
 
-- **Single-machine hands-on tutorial**: [cluster-preview.md](cluster-preview.md)
+- **Hands-on EC (`ec=4+2`) cluster tutorial**: [cluster-ec-tutorial.md](cluster-ec-tutorial.md)
+- **Single-machine replicated tutorial**: [cluster-preview.md](cluster-preview.md)
 - **Production operations, failover, backups & upgrades**: [cluster-operations.md](cluster-operations.md)
 - **Capacity planning & hardware sizing**: [sizing.md](sizing.md)
 - **Configuration reference**: [config.md](config.md)

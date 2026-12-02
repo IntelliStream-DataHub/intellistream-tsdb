@@ -37,16 +37,72 @@
 
 static void drop_root(const char *dir);
 
-/* `tsdb disk init PATH[:CLASS] [--chunks] [--raw] [--force]` and `tsdb disk show PATH` (docs/design-cluster-data.md §15.1, D11). */
+static void fmt_disk_size(uint64_t b, char *buf, size_t cap)
+{
+    if (b == 0) {
+        snprintf(buf, cap, "0");
+        return;
+    }
+    if (b < 1000) {
+        snprintf(buf, cap, "%" PRIu64 "B", b);
+        return;
+    }
+    static const char *const units[] = {"B", "KB", "MB", "GB", "TB", "PB"};
+    double v = (double)b;
+    int u = 0;
+    while (v >= 1000.0 && u < 5) {
+        v /= 1000.0;
+        u++;
+    }
+    if (v >= 100.0)
+        snprintf(buf, cap, "%.0f%s", v, units[u]);
+    else if (v >= 10.0)
+        snprintf(buf, cap, "%.1f%s", v, units[u]);
+    else
+        snprintf(buf, cap, "%.2f%s", v, units[u]);
+}
+
+static int disk_parse_spec(const char *arg, char *pathbuf, size_t cap, int *cls_out)
+{
+    int cls = DISK_CLASS_NONE;
+    const char *slash = strrchr(arg, '/');
+    const char *colon = strrchr(slash ? slash + 1 : arg, ':');
+    if (colon) {
+        size_t plen = (size_t)(colon - arg);
+        if (plen == 0 || plen >= cap) {
+            fprintf(stderr, "tsdb disk init: invalid path '%s'\n", arg);
+            return -1;
+        }
+        cls = disk_class_parse(colon + 1);
+        if (cls == DISK_CLASS_NONE) {
+            fprintf(stderr, "tsdb disk init: unknown class '%s' (expected nvme, ssd or hdd)\n", colon + 1);
+            return -1;
+        }
+        memcpy(pathbuf, arg, plen);
+        pathbuf[plen] = '\0';
+    } else {
+        if (!*arg || strlen(arg) >= cap) {
+            fprintf(stderr, "tsdb disk init: invalid path '%s'\n", arg);
+            return -1;
+        }
+        snprintf(pathbuf, cap, "%s", arg);
+    }
+    *cls_out = cls;
+    return 0;
+}
+
+/* `tsdb disk init|show|list` (docs/design-cluster-data.md §15.1, D11). */
 static int disk_cli(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: tsdb disk init PATH[:CLASS] [--chunks] [--raw] [--force]\n"
-                        "       tsdb disk show PATH\n");
+        fprintf(stderr, "usage: tsdb disk init [--chunks] [--raw] [--force] PATH[:CLASS]...\n"
+                        "       tsdb disk show PATH...\n"
+                        "       tsdb disk list [-H] PATH...\n");
         return 2;
     }
     if (strcmp(argv[1], "init") == 0) {
-        const char *arg = NULL;
+        const char *specs[256];
+        int nspecs = 0;
         bool want_chunks = false;
         bool want_raw = false;
         bool force = false;
@@ -57,114 +113,192 @@ static int disk_cli(int argc, char **argv)
                 want_raw = true;
             } else if (strcmp(argv[i], "--force") == 0) {
                 force = true;
-            } else if (!arg && argv[i][0] != '-') {
-                arg = argv[i];
+            } else if (argv[i][0] != '-') {
+                if (nspecs >= (int)(sizeof specs / sizeof specs[0])) {
+                    fprintf(stderr, "tsdb disk init: too many disks (max %zu)\n", sizeof specs / sizeof specs[0]);
+                    return 2;
+                }
+                specs[nspecs++] = argv[i];
             } else {
-                arg = NULL;
-                break;
+                fprintf(stderr, "usage: tsdb disk init [--chunks] [--raw] [--force] PATH[:CLASS]...\n");
+                return 2;
             }
         }
-        if (!arg || !*arg) {
-            fprintf(stderr, "usage: tsdb disk init PATH[:CLASS] [--chunks] [--raw] [--force]\n");
+        if (nspecs == 0) {
+            fprintf(stderr, "usage: tsdb disk init [--chunks] [--raw] [--force] PATH[:CLASS]...\n");
             return 2;
         }
-        char pathbuf[PATH_MAX];
-        int cls = DISK_CLASS_NONE;
-        const char *slash = strrchr(arg, '/');
-        const char *colon = strrchr(slash ? slash + 1 : arg, ':');
-        if (colon) {
-            size_t plen = (size_t)(colon - arg);
-            if (plen == 0 || plen >= sizeof pathbuf) {
-                fprintf(stderr, "tsdb disk init: invalid path '%s'\n", arg);
+        /* Validate all PATH[:CLASS] specs before touching disk so a typo does not half-init a batch. */
+        for (int s = 0; s < nspecs; s++) {
+            char tmp[PATH_MAX];
+            int cls = DISK_CLASS_NONE;
+            if (disk_parse_spec(specs[s], tmp, sizeof tmp, &cls) != 0)
                 return 2;
-            }
-            cls = disk_class_parse(colon + 1);
-            if (cls == DISK_CLASS_NONE) {
-                fprintf(stderr, "tsdb disk init: unknown class '%s' (expected nvme, ssd or hdd)\n", colon + 1);
-                return 2;
-            }
-            memcpy(pathbuf, arg, plen);
-            pathbuf[plen] = '\0';
-        } else {
-            if (strlen(arg) >= sizeof pathbuf) {
-                fprintf(stderr, "tsdb disk init: path too long\n");
-                return 2;
-            }
-            snprintf(pathbuf, sizeof pathbuf, "%s", arg);
         }
-        drop_root(pathbuf);
-        disk_meta d;
-        char why[512];
-        bool is_raw = want_raw || chunk_raw_is_blkdev(pathbuf);
-        int rc = is_raw ? disk_init_raw(pathbuf, cls, NULL, force, &d, why, sizeof why)
-                        : disk_init2(pathbuf, cls, NULL, want_chunks, &d, why, sizeof why);
-        if (rc != 0) {
-            fprintf(stderr, "tsdb disk init: %s\n", why[0] ? why : tsdb_strerror(rc));
-            return 1;
-        }
-        char hex[33];
-        chunk_oid_hex(d.store_id, hex);
-        if (is_raw) {
-            chunk_raw_probe_info pi;
-            memset(&pi, 0, sizeof pi);
-            (void)chunk_raw_probe(pathbuf, &pi, NULL, 0);
-            const char *zname = pi.zoned_model == 2 ? ", zoned host-managed"
-                                : pi.zoned_model == 1 ? ", zoned host-aware" : "";
-            printf("disk %s: raw, id %s, class %s, size %" PRIu64 " B, block %u B%s\n",
-                   pathbuf, hex, disk_class_name(d.disk_class), pi.device_size, pi.block_size, zname);
-        } else {
-            printf("disk %s: id %s, class %s, sync_p50 %" PRIu64 " us\n",
-                   pathbuf, hex, disk_class_name(d.disk_class), d.sync_p50_us);
+        for (int s = 0; s < nspecs; s++) {
+            char pathbuf[PATH_MAX];
+            int cls = DISK_CLASS_NONE;
+            if (disk_parse_spec(specs[s], pathbuf, sizeof pathbuf, &cls) != 0)
+                return 2;
+            drop_root(pathbuf);
+            disk_meta d;
+            char why[512];
+            bool is_raw = want_raw || chunk_raw_is_blkdev(pathbuf);
+            int rc = is_raw ? disk_init_raw(pathbuf, cls, NULL, force, &d, why, sizeof why)
+                            : disk_init2(pathbuf, cls, NULL, want_chunks, &d, why, sizeof why);
+            if (rc != 0) {
+                fprintf(stderr, "tsdb disk init: %s\n", why[0] ? why : tsdb_strerror(rc));
+                return 1;
+            }
+            char hex[33];
+            chunk_oid_hex(d.store_id, hex);
+            if (is_raw) {
+                chunk_raw_probe_info pi;
+                memset(&pi, 0, sizeof pi);
+                (void)chunk_raw_probe(pathbuf, &pi, NULL, 0);
+                const char *zname = pi.zoned_model == 2 ? ", zoned host-managed"
+                                    : pi.zoned_model == 1 ? ", zoned host-aware" : "";
+                printf("disk %s: raw, id %s, class %s, size %" PRIu64 " B, block %u B%s\n",
+                       pathbuf, hex, disk_class_name(d.disk_class), pi.device_size, pi.block_size, zname);
+            } else {
+                printf("disk %s: id %s, class %s, sync_p50 %" PRIu64 " us\n",
+                       pathbuf, hex, disk_class_name(d.disk_class), d.sync_p50_us);
+            }
         }
         return 0;
     }
     if (strcmp(argv[1], "show") == 0) {
-        if (argc != 3 || !argv[2][0] || argv[2][0] == '-') {
-            fprintf(stderr, "usage: tsdb disk show PATH\n");
+        if (argc < 3) {
+            fprintf(stderr, "usage: tsdb disk show PATH...\n");
             return 2;
         }
-        const char *path = argv[2];
-        drop_root(path);
-        disk_meta d;
-        int rc = disk_load(path, &d);
-        if (rc != 0) {
-            if (rc == TSDB_ERR_NOTFOUND)
-                fprintf(stderr, "tsdb disk show: %s: no %s metadata file\n", path, DISK_META_FILE);
-            else if (rc != TSDB_ERR_CORRUPT) /* disk_load already logged the corrupt path */
-                fprintf(stderr, "tsdb disk show: %s: %s\n", path, tsdb_strerror(rc));
-            return 1;
+        for (int i = 2; i < argc; i++) {
+            if (!argv[i][0] || argv[i][0] == '-') {
+                fprintf(stderr, "usage: tsdb disk show PATH...\n");
+                return 2;
+            }
         }
-        char shex[33], chex[33];
-        chunk_oid_hex(d.store_id, shex);
-        printf("path: %s\n", path);
-        printf("version: %" PRIu32 "\n", d.version);
-        printf("store_id: %s\n", shex);
-        printf("class: %s\n", disk_class_name(d.disk_class));
-        if (chunk_raw_is_path(path)) {
-            chunk_raw_probe_info pi;
-            memset(&pi, 0, sizeof pi);
-            (void)chunk_raw_probe(path, &pi, NULL, 0);
-            printf("mode: raw\n");
-            printf("size_bytes: %" PRIu64 "\n", pi.device_size);
-            printf("block_size: %" PRIu32 "\n", pi.block_size);
-            printf("zoned: %s\n", pi.zoned_model == 2 ? "host-managed"
-                                  : pi.zoned_model == 1 ? "host-aware" : "none");
-        } else {
-            printf("mode: dir\n");
-            printf("sync_p50_us: %" PRIu64 "\n", d.sync_p50_us);
+        int had_err = 0;
+        for (int i = 2; i < argc; i++) {
+            const char *path = argv[i];
+            drop_root(path);
+            disk_meta d;
+            int rc = disk_load(path, &d);
+            if (rc != 0) {
+                if (rc == TSDB_ERR_NOTFOUND)
+                    fprintf(stderr, "tsdb disk show: %s: no %s metadata file\n", path, DISK_META_FILE);
+                else if (rc != TSDB_ERR_CORRUPT) /* disk_load already logged the corrupt path */
+                    fprintf(stderr, "tsdb disk show: %s: %s\n", path, tsdb_strerror(rc));
+                had_err = 1;
+                continue;
+            }
+            if (i > 2)
+                putchar('\n');
+            char shex[33], chex[33];
+            chunk_oid_hex(d.store_id, shex);
+            printf("path: %s\n", path);
+            printf("version: %" PRIu32 "\n", d.version);
+            printf("store_id: %s\n", shex);
+            printf("class: %s\n", disk_class_name(d.disk_class));
+            if (chunk_raw_is_path(path)) {
+                chunk_raw_probe_info pi;
+                memset(&pi, 0, sizeof pi);
+                (void)chunk_raw_probe(path, &pi, NULL, 0);
+                printf("mode: raw\n");
+                printf("size_bytes: %" PRIu64 "\n", pi.device_size);
+                printf("block_size: %" PRIu32 "\n", pi.block_size);
+                printf("zoned: %s\n", pi.zoned_model == 2 ? "host-managed"
+                                      : pi.zoned_model == 1 ? "host-aware" : "none");
+            } else {
+                printf("mode: dir\n");
+                printf("sync_p50_us: %" PRIu64 "\n", d.sync_p50_us);
+            }
+            if (d.bound) {
+                chunk_oid_hex(d.cluster_uuid, chex);
+                printf("cluster: %s\n", chex);
+                printf("node: %" PRIu32 "\n", d.node_id);
+            } else {
+                printf("cluster: (unbound)\n");
+                printf("node: (unbound)\n");
+            }
         }
-        if (d.bound) {
-            chunk_oid_hex(d.cluster_uuid, chex);
-            printf("cluster: %s\n", chex);
-            printf("node: %" PRIu32 "\n", d.node_id);
-        } else {
-            printf("cluster: (unbound)\n");
-            printf("node: (unbound)\n");
-        }
-        return 0;
+        return had_err ? 1 : 0;
     }
-    fprintf(stderr, "usage: tsdb disk init PATH[:CLASS] [--chunks] [--raw] [--force]\n"
-                    "       tsdb disk show PATH\n");
+    if (strcmp(argv[1], "list") == 0) {
+        const char *paths[256];
+        int npaths = 0;
+        bool script_mode = false;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "-H") == 0) {
+                script_mode = true;
+            } else if (argv[i][0] != '-') {
+                if (npaths >= (int)(sizeof paths / sizeof paths[0])) {
+                    fprintf(stderr, "tsdb disk list: too many disks (max %zu)\n", sizeof paths / sizeof paths[0]);
+                    return 2;
+                }
+                paths[npaths++] = argv[i];
+            } else {
+                fprintf(stderr, "usage: tsdb disk list [-H] PATH...\n");
+                return 2;
+            }
+        }
+        if (npaths == 0) {
+            fprintf(stderr, "usage: tsdb disk list [-H] PATH...\n");
+            return 2;
+        }
+        int had_err = 0;
+        int printed_hdr = 0;
+        for (int i = 0; i < npaths; i++) {
+            const char *path = paths[i];
+            drop_root(path);
+            disk_meta d;
+            int rc = disk_load(path, &d);
+            if (rc != 0) {
+                if (rc == TSDB_ERR_NOTFOUND)
+                    fprintf(stderr, "tsdb disk list: %s: no %s metadata file\n", path, DISK_META_FILE);
+                else if (rc != TSDB_ERR_CORRUPT)
+                    fprintf(stderr, "tsdb disk list: %s: %s\n", path, tsdb_strerror(rc));
+                had_err = 1;
+                continue;
+            }
+            if (!script_mode && !printed_hdr) {
+                printf("%-28s %-5s %-7s %-8s %-6s %-12s %-10s %s\n",
+                       "PATH", "MODE", "CLASS", "SIZE", "BLOCK", "ZONED", "BOUND", "ID");
+                printed_hdr = 1;
+            }
+            char shex[33], szbuf[24], blkbuf[16], boundbuf[24];
+            chunk_oid_hex(d.store_id, shex);
+            const char *mode = "dir";
+            const char *zoned = "-";
+            snprintf(szbuf, sizeof szbuf, "-");
+            snprintf(blkbuf, sizeof blkbuf, "-");
+            if (chunk_raw_is_path(path)) {
+                chunk_raw_probe_info pi;
+                memset(&pi, 0, sizeof pi);
+                (void)chunk_raw_probe(path, &pi, NULL, 0);
+                mode = "raw";
+                fmt_disk_size(pi.device_size, szbuf, sizeof szbuf);
+                snprintf(blkbuf, sizeof blkbuf, "%" PRIu32, pi.block_size);
+                zoned = pi.zoned_model == 2 ? "host-managed"
+                        : pi.zoned_model == 1 ? "host-aware" : "none";
+            }
+            if (d.bound)
+                snprintf(boundbuf, sizeof boundbuf, "node-%" PRIu32, d.node_id);
+            else
+                snprintf(boundbuf, sizeof boundbuf, "unbound");
+            if (script_mode) {
+                printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                       path, mode, disk_class_name(d.disk_class), szbuf, blkbuf, zoned, boundbuf, shex);
+            } else {
+                printf("%-28s %-5s %-7s %-8s %-6s %-12s %-10s %s\n",
+                       path, mode, disk_class_name(d.disk_class), szbuf, blkbuf, zoned, boundbuf, shex);
+            }
+        }
+        return had_err ? 1 : 0;
+    }
+    fprintf(stderr, "usage: tsdb disk init [--chunks] [--raw] [--force] PATH[:CLASS]...\n"
+                    "       tsdb disk show PATH...\n"
+                    "       tsdb disk list [-H] PATH...\n");
     return 2;
 }
 
@@ -173,8 +307,8 @@ static void usage(void)
 {
     fprintf(stderr,
             "usage: tsdb <dir> <command> [args]\n"
-            "       tsdb cluster secret|init|node add|status ... (tsdb cluster for the details)\n"
-            "       tsdb disk init PATH[:CLASS] [--chunks] | show PATH   (initialise or inspect a disk)\n"
+            "       tsdb cluster secret|init|node add|status | create|add|list|offline|online|replace|get|set ... (tsdb cluster for the details)\n"
+            "       tsdb disk init PATH[:CLASS]... [--chunks] [--raw] [--force] | show PATH... | list [-H] PATH...\n"
             "       tsdb --version\n"
             "\n"
             "  insert <series>                    read \"time,value\" lines from stdin\n"

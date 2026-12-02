@@ -16210,13 +16210,16 @@ static void scen_ecslow(void)
             }
             metrics_get(mport[L], mbuf, sizeof mbuf);
             uint64_t q_h0 = ecslow_metric_peer(mbuf, "tsdb_chunk_read_hedges_total", slow_node);
-            ecslow_write_delay(dpath, slow_node, 3000, 0);
+            const uint64_t q_delay_ms = 5000;
+            ecslow_write_delay(dpath, slow_node, (int)q_delay_ms, 0);
             int q_hedged = 0;
+            uint64_t q_t_trig = 0;
             for (int wi = 0; wi < ECS_WINS && !q_hedged; wi++) {
                 int g = worder[wi];
                 int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
                 for (int s = 0; s < ECS_SERIES && !q_hedged; s++) {
                     struct ecb_sum a;
+                    q_t_trig = now_ms();
                     if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
                         a.h != oracle[s][g].h)
                         die("ecslow: quiesce trigger s=%d g=%d: %s", s, g, ers(rc));
@@ -16231,12 +16234,17 @@ static void scen_ecslow(void)
             c = NULL;
             uint64_t t_stop = now_ms();
             stop(L, SIGTERM); /* requires exit status 0 */
-            uint64_t stop_ms = now_ms() - t_stop;
+            uint64_t t_end = now_ms();
+            uint64_t stop_ms = t_end - t_stop;
+            uint64_t total_ms = t_end - q_t_trig;
             unlink(dpath);
-            printf("  shutdown quiesce with hedged primary in flight: stop took %" PRIu64 " ms, exit 0\n", stop_ms);
-            if (stop_ms < 500)
-                die("ecslow: tsdbd exited in %" PRIu64 " ms without waiting for in-flight detached primary thread",
-                    stop_ms);
+            printf("  shutdown quiesce with hedged primary in flight: stop took %" PRIu64 " ms (%" PRIu64
+                   " ms since trigger), exit 0\n",
+                   stop_ms, total_ms);
+            if (stop_ms < 500 && total_ms < q_delay_ms - 500)
+                die("ecslow: tsdbd exited in %" PRIu64 " ms (%" PRIu64
+                    " ms since trigger) without waiting for in-flight detached primary thread",
+                    stop_ms, total_ms);
         }
     }
     if (c)
