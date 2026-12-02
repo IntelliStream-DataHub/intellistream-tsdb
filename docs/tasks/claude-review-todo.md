@@ -1,6 +1,6 @@
 # Pending Claude Code Reviews (2026-12-01 – 2026-12-02)
 
-Commits made in the last two days (`main..phys-fixes`, 47 non-merge commits) while Claude Code review was skipped or unavailable due to weekly quota exhaustion.
+Commits made in the last two days (`main..phys-fixes`, 48 non-merge commits) while Claude Code review was skipped or unavailable due to weekly quota exhaustion.
 
 Run post-commit review once quota resets (or with `--use-api-key`):
 
@@ -14,6 +14,7 @@ claude-review.sh --base main
 
 ## Physical Cluster Fixes & 1B+ rows/s Ingest (`phys-fixes`)
 
+- [ ] `9ddd709d` (2026-12-02) — Add raw group commit, parallel direct encode, and parallel degraded decode
 - [ ] `af296460` (2026-12-02) — Zero-copy pooled raw I/O paths and parallel raw object open
 - [ ] `b969d2ed` (2026-12-02) — Parallelize raw EC commits/reopens and coalesce multi-cell/degraded reads
 - [ ] `489c7c5d` (2026-12-02) — Optimize raw chunkstore reads, opens, deletes, and S_ISBLK flock reopen
