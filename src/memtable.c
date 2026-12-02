@@ -1990,6 +1990,63 @@ void lw_leave(eng *db, lw_fence *f)
     f->r_heap = false;
 }
 
+bool lw_enter_batch(eng *db, lw_fence **fs, size_t n)
+{
+    pthread_mutex_lock(&db->lock); /* nflushing changes under db->lock, the active memtable under both */
+    pthread_mutex_lock(&db->buf_lock);
+    for (size_t i = 0; i < n; i++) {
+        lw_fence *f = fs[i];
+        f->serial = false; /* caller owns jr_serial_lock/unlock */
+        pthread_cond_init(&f->cv, NULL);
+        f->next = db->lw_head;
+        db->lw_head = f;
+    }
+    bool pending = db->active->rows > 0 || db->nflushing > 0;
+    pthread_mutex_unlock(&db->buf_lock);
+    pthread_mutex_unlock(&db->lock);
+    return pending;
+}
+
+void lw_leave_batch(eng *db, lw_fence **fs, size_t n)
+{
+    bool held_arr[64];
+    bool *held = n <= 64 ? held_arr : calloc(n, sizeof *held);
+    pthread_mutex_lock(&db->buf_lock);
+    for (size_t i = 0; i < n; i++) {
+        lw_fence *f = fs[i];
+        for (lw_fence **p = &db->lw_head; *p; p = &(*p)->next)
+            if (*p == f) {
+                *p = f->next;
+                break;
+            }
+        pthread_cond_broadcast(&f->cv);
+        if (held)
+            held[i] = f->held;
+        else if (f->held) {
+            /* OOM fallback: still safe to handle below */
+        }
+    }
+    pthread_mutex_unlock(&db->buf_lock);
+    for (size_t i = 0; i < n; i++) {
+        if ((held ? held[i] : fs[i]->held) && fs[i]->hold_fn)
+            fs[i]->hold_fn(fs[i]->hold_ctx, -1);
+        pthread_cond_destroy(&fs[i]->cv);
+    }
+    if (held != held_arr)
+        free(held);
+}
+
+void lw_fence_free(lw_fence *f)
+{
+    if (f->r_heap)
+        free(f->r);
+    else if (f->r)
+        lw_table_put();
+    f->r = NULL;
+    f->r_heap = false;
+    f->serial = false;
+}
+
 /* the first registered fence a row of the batch falls inside, else NULL; buf_lock held */
 static lw_fence *lw_overlaps(const eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, size_t n)
 {

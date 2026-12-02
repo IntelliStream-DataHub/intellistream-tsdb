@@ -499,11 +499,117 @@ static size_t request_memory_now(void)
     return atomic_load_explicit(&req_mem.held, memory_order_relaxed);
 }
 
+/* Reusable pool of pre-faulted large receive buffers (IN_KEEP < cap <= 64 MiB) so steady-state bulk inserts
+ * avoid per-frame mmap(), page faults on the event loop, and madvise/munmap TLB shootdowns in req_free().
+ * Enabled only when req_budget >= 256 MiB (rx_pool.limit set in main before worker start). */
+enum { RX_POOL_CLASSES = 19 };
+static const size_t rx_pool_sz[RX_POOL_CLASSES] = {
+    128u << 10, 192u << 10, 256u << 10, 384u << 10, 512u << 10, 768u << 10,
+    1u << 20,   1536u << 10, 2u << 20,  3u << 20,   4u << 20,   6u << 20,
+    8u << 20,   12u << 20,  16u << 20,  24u << 20,  32u << 20,  48u << 20,
+    64u << 20,
+};
+struct rx_node {
+    struct rx_node *next;
+};
+static struct {
+    pthread_mutex_t lock;
+    struct rx_node *head[RX_POOL_CLASSES];
+    size_t bytes;
+    size_t limit;
+} rx_pool = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static int rx_pool_class(size_t sz)
+{
+    for (int i = 0; i < RX_POOL_CLASSES; i++)
+        if (sz <= rx_pool_sz[i])
+            return i;
+    return -1;
+}
+
+static int rx_pool_exact(size_t sz)
+{
+    for (int i = 0; i < RX_POOL_CLASSES; i++)
+        if (sz == rx_pool_sz[i])
+            return i;
+    return -1;
+}
+
+static void *rx_buf_alloc(size_t need, size_t *out_cap, size_t held_other)
+{
+    if (rx_pool.limit > 0) {
+        int cls = rx_pool_class(need);
+        if (cls >= 0) {
+            size_t csz = rx_pool_sz[cls];
+            if (!held_other || held_other + csz <= req_budget) {
+                pthread_mutex_lock(&rx_pool.lock);
+                struct rx_node *n = rx_pool.head[cls];
+                if (n) {
+                    rx_pool.head[cls] = n->next;
+                    rx_pool.bytes -= csz;
+                }
+                pthread_mutex_unlock(&rx_pool.lock);
+                if (n) {
+                    *out_cap = csz;
+                    return n;
+                }
+                void *p = malloc(csz);
+                if (p) {
+                    *out_cap = csz;
+                    return p;
+                }
+            }
+        }
+    }
+    void *p = malloc(need);
+    if (p)
+        *out_cap = need;
+    return p;
+}
+
+static void rx_buf_free(void *p, size_t cap)
+{
+    if (!p)
+        return;
+    if (rx_pool.limit > 0) {
+        int cls = rx_pool_exact(cap);
+        if (cls >= 0) {
+            pthread_mutex_lock(&rx_pool.lock);
+            if (rx_pool.bytes + cap <= rx_pool.limit) {
+                struct rx_node *n = (struct rx_node *)p;
+                n->next = rx_pool.head[cls];
+                rx_pool.head[cls] = n;
+                rx_pool.bytes += cap;
+                pthread_mutex_unlock(&rx_pool.lock);
+                return;
+            }
+            pthread_mutex_unlock(&rx_pool.lock);
+        }
+    }
+    tsdb_free_big(p, cap);
+}
+
+static void rx_pool_drain(void)
+{
+    pthread_mutex_lock(&rx_pool.lock);
+    for (int i = 0; i < RX_POOL_CLASSES; i++) {
+        struct rx_node *n = rx_pool.head[i];
+        rx_pool.head[i] = NULL;
+        while (n) {
+            struct rx_node *nx = n->next;
+            tsdb_free_big(n, rx_pool_sz[i]);
+            n = nx;
+        }
+    }
+    rx_pool.bytes = 0;
+    pthread_mutex_unlock(&rx_pool.lock);
+}
+
 static void req_free(req *r)
 {
     atomic_fetch_sub_explicit(&req_mem.held, REQ_COST(r), memory_order_relaxed);
     if (r->owned_buf)
-        tsdb_free_big(r->owned_buf, r->owned_cap);
+        rx_buf_free(r->owned_buf, r->owned_cap);
     free(r);
 }
 
@@ -545,6 +651,8 @@ static void inflate_release(size_t n)
  * pthread_key destructor / atexit for any other thread, such as fuzz_frames' main thread) so LSan reports zero leaks. */
 #define PACK_RAW_KEEP ((size_t)4 << 20)
 #define PACK_ARR_KEEP ((size_t)4 << 20)
+#define PACK_RAW_MAX  ((size_t)24 << 20)
+#define PACK_ARR_MAX  ((size_t)16 << 20)
 static struct {
     _Alignas(64) size_t raw;
     size_t arr;
@@ -5891,6 +5999,19 @@ static void in_shrink(conn *c)
     if (c->in.cap <= IN_KEEP || c->in.len > IN_KEEP / 2 ||
         (c->in.len >= 4 && (memcpy(&flen, c->in.p + c->in_pad, 4), 4 + (size_t)flen > IN_KEEP)))
         return;
+    if (rx_pool.limit > 0 && rx_pool_exact(c->in.cap) >= 0) {
+        uint8_t *p = malloc(IN_KEEP);
+        if (p) {
+            if (c->in.len)
+                memcpy(p, c->in.p + c->in_pad, c->in.len);
+            rx_buf_free(c->in.p, c->in.cap);
+            c->in.p = p;
+            c->in.cap = IN_KEEP;
+            c->in_pad = 0;
+        }
+        in_account(c);
+        return;
+    }
     if (c->in_pad && c->in.len)
         memmove(c->in.p, c->in.p + c->in_pad, c->in.len);
     c->in_pad = 0;
@@ -6047,12 +6168,18 @@ static bool submit_recv(conn *c)
     }
     in_shrink(c);
     size_t want = RECV_MIN_FREE;
+    bool cap_recv = false;
     uint32_t flen;
     if (c->in.len >= 4 && (memcpy(&flen, c->in.p + c->in_pad, 4), 4 + (size_t)flen > c->in.len)) {
         size_t rest = 4 + (size_t)flen - c->in.len;
         /* a large frame: the rest, into the buffer reserved for it; a small one: room for at least its rest,
          * which parse reserved, so the buffer never grows past IN_KEEP uncounted */
-        want = 4 + (size_t)flen > IN_KEEP || rest < want ? rest : want;
+        if (4 + (size_t)flen > IN_KEEP) {
+            want = rest;
+            cap_recv = true;
+        } else if (rest < want) {
+            want = rest;
+        }
     }
     if (in_reserve(c, want) != 0)
         return true;
@@ -6076,8 +6203,10 @@ static bool submit_recv(conn *c)
         return false;
     }
     atomic_store_explicit(&c->recv_armed, true, memory_order_release);
-    io_uring_prep_recv(sqe, c->fd, c->in.p + c->in_pad + c->in.len,
-                       c->in.cap - (size_t)c->in_pad - c->in.len, 0);
+    size_t room = c->in.cap - (size_t)c->in_pad - c->in.len;
+    if (cap_recv && want < room)
+        room = want;
+    io_uring_prep_recv(sqe, c->fd, c->in.p + c->in_pad + c->in.len, room, 0);
     io_uring_sqe_set_data(sqe, &c->recv_ev);
 #endif
     return true;
@@ -6194,7 +6323,7 @@ static void conn_free(conn *c)
     c->q_tail = c->mq_head = c->mq_tail = NULL;
     c->q_multi = 0;
     unpark(c);
-    tsdb_free_big(c->in.p, c->in.cap);
+    rx_buf_free(c->in.p, c->in.cap);
     c->in = (buf){0};
     c->in_pad = 0;
     in_account(c);
@@ -6311,14 +6440,15 @@ static int parse(conn *c)
                         rc = 1;
                         break;
                     }
-                    uint8_t *p = malloc(alloc_sz);
+                    size_t new_cap = 0;
+                    uint8_t *p = rx_buf_alloc(alloc_sz, &new_cap, held);
                     if (!p)
                         return -1;
                     if (c->in.len)
                         memcpy(p + IN_HDR_PAD, c->in.p + c->in_pad, c->in.len);
-                    tsdb_free_big(c->in.p, c->in.cap);
+                    rx_buf_free(c->in.p, c->in.cap);
                     c->in.p = p;
-                    c->in.cap = alloc_sz;
+                    c->in.cap = new_cap;
                     c->in_pad = IN_HDR_PAD;
                 } else if (in_reserve(c, need - c->in.len) != 0) {
                     return -1;
@@ -8517,16 +8647,21 @@ int main(int argc, char **argv)
     pthread_t *workers = calloc((size_t)nworkers, sizeof *workers);
     workq.base_workers = workq.running_workers = nworkers;
     {
-        /* Bound per-worker retained insert_packed scratch (4 arrays: raw, ts, vals, series) against req_budget
-         * so many workers or a small --max-request-memory never permanently pin more than a quarter of it. */
+        /* Scale per-worker retained insert_packed scratch (4 arrays: raw, ts, vals, series) against req_budget
+         * so many workers or a small --max-request-memory never permanently pin more than a quarter of it, while
+         * large-RAM hosts retain full 1M-row batch buffers without per-call mmap/munmap TLB shootdowns. */
         size_t max_w = (size_t)nworkers + (size_t)(cluster_on ? fwd_base : 0);
         if (max_w < 1)
             max_w = 1;
         size_t dyn = req_budget / (16 * max_w);
-        if (dyn < pack_keep.raw)
-            pack_keep.raw = dyn;
-        if (dyn < pack_keep.arr)
-            pack_keep.arr = dyn;
+        pack_keep.raw = dyn < PACK_RAW_MAX ? dyn : PACK_RAW_MAX;
+        pack_keep.arr = dyn < PACK_ARR_MAX ? dyn : PACK_ARR_MAX;
+        if (req_budget >= (256u << 20)) {
+            size_t lim = req_budget / 8;
+            if (lim > ((size_t)1024 << 20))
+                lim = (size_t)1024 << 20;
+            rx_pool.limit = lim;
+        }
     }
     if (mfd >= 0 || cluster_on) {
         if (cluster_on)
@@ -8631,6 +8766,24 @@ int main(int argc, char **argv)
                         pc.data_slots = 6;
                         pc.ctl_slots = 4;
                         pc.send_slots = 10;
+                    } else if (rdma_pool_mb >= 1024) {
+                        /* XL pool (>= 1024 MiB): 64 KiB x 64 slots (4 MiB window per QP; fits 120 QPs in 1 GiB). */
+                        pc.slot = 65536;
+                        pc.data_slots = 64;
+                        pc.ctl_slots = 8;
+                        pc.send_slots = 64;
+                    } else if (rdma_pool_mb >= 256) {
+                        /* Large pool (256-1023 MiB): 64 KiB x 32 slots (2 MiB window; fits 113 QPs in 512 MiB). */
+                        pc.slot = 65536;
+                        pc.data_slots = 32;
+                        pc.ctl_slots = 8;
+                        pc.send_slots = 32;
+                    } else if (rdma_pool_mb >= 128) {
+                        /* Medium pool (128-255 MiB): 32 KiB x 24 slots (768 KiB window). */
+                        pc.slot = 32768;
+                        pc.data_slots = 24;
+                        pc.ctl_slots = 4;
+                        pc.send_slots = 24;
                     }
 #ifdef TSDB_TEST_HOOKS
                     if (apply_plrdma_test(&pc, 1) != 0) {
@@ -8874,6 +9027,7 @@ int main(int argc, char **argv)
         close(epfd);
     while (conns)
         conn_free(conns);
+    rx_pool_drain();
     while (ready_head) { /* only dead ones are left */
         conn *c = ready_head;
         ready_head = c->ready_next;

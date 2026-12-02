@@ -991,7 +991,7 @@ static void compute_vol_view(const struct cluster_status *st, const struct meta_
         out->health = "unavailable";
     else if (any_damaged)
         out->health = "damaged";
-    else if (any_fault || isr_degraded || stripe_degraded || v->gc_suspended || out->mixed_class)
+    else if (any_fault || isr_degraded || stripe_degraded || v->gc_suspended)
         out->health = "degraded";
     else
         out->health = "ok";

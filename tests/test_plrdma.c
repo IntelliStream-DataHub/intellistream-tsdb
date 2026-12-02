@@ -1418,6 +1418,65 @@ static void test_backoff(void)
     free(b);
 }
 
+/* Clean peer restarts (TCP anchor EOF/RST) within stable_ms must NOT count as QP errors and must NOT trigger RDMA
+ * backoff to TCP. Also verifies rd_read() returns credits mid-burst on D=16 connections without stalling. */
+static void test_peer_closed(void)
+{
+    char err[256];
+    struct pfk_fab *f = pfk_new();
+    f->slow_flush = 1;
+    struct plr_pool_cfg pc = small_cfg();
+    pc.slot = 16384u;
+    pc.pool_bytes = 256u * 16384u;
+    pc.data_slots = 16;
+    pc.send_slots = 16;
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &pc, err, sizeof err);
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &pc, err, sizeof err);
+    plr_pool_test_on_free(pa, on_free, f);
+    plr_pool_test_on_free(pb, on_free, f);
+
+    struct pl_rdma_cfg rca = fast_rcfg(pa, PL_RDMA_AUTO), rcb = fast_rcfg(pb, PL_RDMA_AUTO);
+    rca.stable_ms = 60000;
+    rcb.stable_ms = 60000;
+    struct node *a = node_new_rdma(1, 100, 2000, PL_CHECK_FULL, &rca);
+    struct node *b = node_new_rdma(2, 100, 2000, PL_CHECK_FULL, &rcb);
+    int port = peerlink_listen(a->pl, 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+    struct plink *lb = peerlink_dial(b->pl, 1, addr, PL_KIND_LOG);
+
+    /* 4 rapid peer restarts within stable_ms (above the 3-failure backoff threshold): dialer must stay on RDMA. */
+    for (int k = 0; k < 4; k++) {
+        CHECK(WAIT_FOR(plink_up(lb) && plink_is_rdma(lb), 4000));
+        int d0 = atomic_load(&b->downs);
+        peerlink_free(a->pl);
+        free(a);
+        CHECK(WAIT_FOR(atomic_load(&b->downs) > d0, 4000));
+        rca = fast_rcfg(pa, PL_RDMA_AUTO);
+        rca.stable_ms = 60000;
+        a = node_new_rdma(1, 100, 2000, PL_CHECK_FULL, &rca);
+        port = peerlink_listen(a->pl, 0);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+        plink_set_addr(lb, addr);
+    }
+    CHECK(WAIT_FOR(plink_up(lb) && plink_is_rdma(lb), 4000));
+
+    /* Verify credits flow mid-burst without stalling when streaming 200 frames on D=16. */
+    uint64_t na = 0, s1 = 19;
+    send_frames(lb, &na, 200, &s1);
+    CHECK(WAIT_FOR(atomic_load(&a->in) == 200, 5000));
+    CHECK(atomic_load(&a->bad) == 0);
+
+    peerlink_free(b->pl);
+    peerlink_free(a->pl);
+    check_pools_clean(f, pa, pb, "peer_closed");
+    plr_pool_close(pa);
+    plr_pool_close(pb);
+    pfk_free(f);
+    free(a);
+    free(b);
+}
+
 /* Fallback after a failed RDMA connection must drop the old connection's send queue. Catches PL_MUT_RDMA_KEEPQUEUE. */
 static void test_keepqueue(void)
 {
@@ -3044,6 +3103,7 @@ int main(int argc, char **argv)
                  {"wakeup", test_wakeup},     {"errors", test_errors},     {"upgrade", test_upgrade},
                  {"lateready", test_lateready}, {"abortseq", test_abortseq}, {"golost", test_golost},
                  {"declines", test_declines}, {"badauth", test_badauth},   {"backoff", test_backoff},
+                 {"peerclosed", test_peer_closed},
                  {"keepqueue", test_keepqueue}, {"ipoib", test_ipoib},     {"upframes", test_upframes},
                  {"testhook", test_testhook}, {"batch", test_batch},
                  {"cmupgrade", test_cm_upgrade}, {"cmbadauth", test_cm_badauth}, {"cmfallback", test_cm_fallback}};

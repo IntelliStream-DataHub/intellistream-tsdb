@@ -772,6 +772,8 @@ static ssize_t rd_read(struct pl_transport *t, void *out, size_t n)
     if (nrx > 0 && !c->err)
         repost_batch(c, rx_repost, nrx);
     if (got) {
+        if (c->owed_data >= 2)
+            maybe_credit(c);
         ST_ADD(c, bytes_in, got);
         return (ssize_t)got;
     }
@@ -935,7 +937,7 @@ static void anchor_check(struct plr_conn *c)
 {
     uint8_t b;
     ssize_t r = c->anchor->ops->read(c->anchor, &b, 1);
-    if (r == 0)
+    if (r == 0 || (r < 0 && (errno == ECONNRESET || errno == EPIPE)))
         c->ended = 1;
     else if (r > 0) {
         if (plrdma_mutant == PLR_MUT_ANCHORBYTE)
@@ -1670,4 +1672,12 @@ void plr_global_stats(struct plr_global_stats *st)
     st->credit_stalls = __atomic_load_n(&g_credit_stalls, __ATOMIC_RELAXED);
     st->rnr_retries = __atomic_load_n(&g_rnr_retries, __ATOMIC_RELAXED);
     st->qp_errors = __atomic_load_n(&g_qp_errors, __ATOMIC_RELAXED);
+}
+
+int plr_conn_peer_closed(const struct pl_transport *t)
+{
+    if (!t)
+        return 0;
+    const struct plr_conn *c = (const struct plr_conn *)t;
+    return c->ended && !c->err;
 }

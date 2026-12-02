@@ -84,8 +84,9 @@ enum { PL_CL_VERSION_BUMPED = PL_CL_VERSION + 1 };
  * decodes RDMA_OFFER (docs/design-rdma.md §5.1 step 1); rd-upgrade sets it, a build before it sends 0 and is never
  * offered an upgrade. */
 #define PL_CAP_RDMA 0x01u
-#define PL_CAP_RDMA_TRY 0x02u /* dialer HELLO: intends to send an initial RDMA_OFFER right after AUTH */
-#define PL_CAPS PL_CAP_RDMA   /* the bits this build always sets (including NO_RDMA, which answers not_built) */
+#define PL_CAP_RDMA_TRY 0x02u  /* dialer HELLO: intends to send an initial RDMA_OFFER right after AUTH */
+#define PL_CAP_BULK_PIPE 0x04u /* supports pipelined PLT_BEGIN+CHUNK+END for PL_JOB_NO_RESUME bulk jobs */
+#define PL_CAPS (PL_CAP_RDMA | PL_CAP_BULK_PIPE) /* bits this build always sets */
 
 /* LOG and BULK are the replication driver's (server/repld.c); FWD (forwarded requests and their replies) and FWDQ
  * (forwarded queries and their streamed replies under CREDIT) are server/fwd.c's, on a peerlink of its own, so a
@@ -328,6 +329,8 @@ int plink_unqueue(struct plink *l, uint64_t token);
 /* bytes now queued (for the driver's own decisions) */
 size_t plink_queued(struct plink *l);
 
+#define PL_JOB_NO_RESUME 0x01u /* caller guarantees receiver answers resume==0: stream BEGIN+CHUNK+END without RTT wait */
+
 struct pl_job {
     uint64_t file;           /* the driver's id of this file, unique per link while the job lives */
     int fd;                  /* read with pread; the caller keeps it open until done is called */
@@ -335,6 +338,7 @@ struct pl_job {
     const void *meta;        /* opaque to the link (a name, a volume): at most PL_META_MAX, copied */
     size_t meta_len;
     int max_attempts;        /* connections the job may use; 0: 5 */
+    uint32_t flags;          /* PL_JOB_* bitmask */
     void (*done)(void *arg, uint64_t file, int status, uint64_t sent);
     void *arg;
 };

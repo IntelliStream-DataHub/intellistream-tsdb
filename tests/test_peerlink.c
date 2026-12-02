@@ -593,6 +593,8 @@ static int b_open(void *arg, struct plink *l, uint64_t file, const void *meta, s
         nd->meta_bad++;
     uint64_t n = atomic_fetch_add(&nd->opens, 1);
     if (nd->discard) {
+        if (meta_len == 6 && memcmp(meta, "refuse", 6) == 0)
+            return -1;
         *resume = 0;
         *prefix_fd = -1;
         return 0;
@@ -1114,6 +1116,79 @@ static void test_bulk(void)
     close(sfd);
     unlink(src);
     unlink(dst);
+}
+
+static void test_bulkpipe(void)
+{
+    char src[600];
+    pathf(src, sizeof src, "bulkpipe-src");
+    size_t size = 128u * 1024 + 333;
+    int sfd = (int)make_file(src, size, 37);
+    struct pl_cfg bc;
+    memset(&bc, 0, sizeof bc);
+    bc.bulk_rate = PL_RATE_UNLIMITED;
+    bc.ping_ms = 500;
+    bc.dead_ms = 5000;
+    struct node *a = node_new(1, SECRET, &bc, 1), *b = node_new(2, SECRET, &bc, 0);
+    a->discard = 1;
+    struct plink *l = dial(b, 1, a->port, PL_KIND_BULK);
+
+    /* 1. Burst of 24 pipelined files with one mid-burst refusal (#7) and one mixed non-pipelined job (#20). */
+    enum { NPIPE = 24 };
+    struct jres res[NPIPE];
+    memset(res, 0, sizeof res);
+    for (int i = 0; i < NPIPE; i++) {
+        const char *meta = i == 7 ? "refuse" : "pipe";
+        struct pl_job j;
+        memset(&j, 0, sizeof j);
+        j.file = (uint64_t)(1000 + i);
+        j.fd = sfd;
+        j.length = size;
+        j.meta = meta;
+        j.meta_len = strlen(meta);
+        j.max_attempts = 10;
+        j.flags = (i == 20) ? 0 : PL_JOB_NO_RESUME;
+        j.done = job_done;
+        j.arg = &res[i];
+        CHECK(plink_bulk_send(l, &j) == PL_OK);
+    }
+    for (int i = 0; i < NPIPE; i++) {
+        CHECK(WAIT_FOR(atomic_load(&res[i].done), 15000));
+        if (i == 7)
+            CHECK(res[i].status == PL_E_REFUSED);
+        else
+            CHECK(res[i].status == PL_OK);
+    }
+    CHECK(atomic_load(&a->data_bytes) == (uint64_t)(NPIPE - 1) * size);
+
+    /* 2. Mid-pipeline connection reset: all queued/in-flight pipelined jobs retry cleanly and finish PL_OK. */
+    enum { NCUT = 20 };
+    struct jres cut[NCUT];
+    memset(cut, 0, sizeof cut);
+    for (int i = 0; i < NCUT; i++) {
+        struct pl_job j;
+        memset(&j, 0, sizeof j);
+        j.file = (uint64_t)(2000 + i);
+        j.fd = sfd;
+        j.length = size;
+        j.meta = "pipe-cut";
+        j.meta_len = 8;
+        j.max_attempts = 10;
+        j.flags = PL_JOB_NO_RESUME;
+        j.done = job_done;
+        j.arg = &cut[i];
+        CHECK(plink_bulk_send(l, &j) == PL_OK);
+    }
+    plink_reset(l);
+    for (int i = 0; i < NCUT; i++) {
+        CHECK(WAIT_FOR(atomic_load(&cut[i].done), 15000));
+        CHECK(cut[i].status == PL_OK);
+    }
+
+    node_free(b);
+    node_free(a);
+    close(sfd);
+    unlink(src);
 }
 
 static void test_resume(void)
@@ -4074,7 +4149,7 @@ int main(int argc, char **argv)
             only = "log,bulk,resume,levels,backpressure,latency,kinds,chunk,written,fwd,fwdstream,rdma";
     }
     static const struct tcase cases[] = {
-        {"codec", test_codec},   {"log", test_log},         {"bulk", test_bulk},
+        {"codec", test_codec},   {"log", test_log},         {"bulk", test_bulk}, {"bulkpipe", test_bulkpipe},
         {"resume", test_resume}, {"secret", test_secret},   {"flip", test_flip}, {"levels", test_levels},
         {"blackhole", test_blackhole}, {"backpressure", test_backpressure}, {"backlog", test_backlog}, {"latency", test_latency}, {"kick", test_kick}, {"dataerr", test_dataerr}, {"slowcb", test_slowcb}, {"chain", test_chain}, {"rawauth", test_rawauth}, {"compat", test_compat}, {"salts", test_salts}, {"dialtype", test_dialtype}, {"endhash", test_endhash}, {"donestatus", test_donestatus},
         {"throttle", test_throttle}, {"kindrate", test_kindrate}, {"badchunk", test_badchunk}, {"replace", test_replace}, {"freehs", test_freehs},

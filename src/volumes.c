@@ -427,7 +427,7 @@ static int volume_dir_prepare(const char *canon, uint64_t id, bool sync)
     bool engine = false, meta = faccessat(fd, "META", F_OK, AT_SYMLINK_NOFOLLOW) == 0;
     for (size_t i = 0; i < sizeof eng_files / sizeof *eng_files; i++)
         engine |= faccessat(fd, eng_files[i], F_OK, AT_SYMLINK_NOFOLLOW) == 0;
-    char *txt;
+    char *txt = NULL;
     size_t len;
     int rc = why ? 0 : read_file_all(fd, ROOT_ID_FILE, &txt, &len);
     bool ours = false;

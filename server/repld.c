@@ -431,6 +431,102 @@ static struct plink *link_of(uint32_t node, int bulk)
     return l;
 }
 
+/* Stops and unlists dialed LOG/BULK/SNAP links to peers that share no open volume (nor pending set change) with this
+ * node. Preserves lock order: rv->mu is never held across G.mu, and plink_stop() runs outside G.mu. */
+static void repld_prune_links(void)
+{
+    struct rvol *vs[CLUSTER_REPORT_VOLS];
+    uint32_t nv = 0;
+    uint64_t gen0;
+    pthread_mutex_lock(&G.mu);
+    if (G.nn == 0) {
+        pthread_mutex_unlock(&G.mu);
+        return;
+    }
+    if (G.opening > 0) {
+        G.prune_needed = 1;
+        pthread_mutex_unlock(&G.mu);
+        return;
+    }
+    gen0 = G.link_gen;
+    nv = G.nvols;
+    for (uint32_t i = 0; i < nv; i++) {
+        vs[i] = G.vols[i];
+        vs[i]->refs++;
+    }
+    pthread_mutex_unlock(&G.mu);
+
+    uint32_t keep[MAX_NODES];
+    uint32_t nkeep = 0;
+    for (uint32_t i = 0; i < nv; i++) {
+        pthread_mutex_lock(&vs[i]->mu);
+        for (uint32_t k = 0; k < vs[i]->rec.nrep && k < META_REPLICAS_MAX; k++) {
+            uint32_t id = vs[i]->rec.rep[k].node;
+            if (!id || id == G.self)
+                continue;
+            int seen = 0;
+            for (uint32_t j = 0; j < nkeep; j++)
+                if (keep[j] == id) {
+                    seen = 1;
+                    break;
+                }
+            if (!seen && nkeep < MAX_NODES)
+                keep[nkeep++] = id;
+        }
+        rset_collect_peers(vs[i], keep, &nkeep, MAX_NODES, G.self);
+        pthread_mutex_unlock(&vs[i]->mu);
+        vol_put(vs[i]);
+    }
+
+    struct plink *stop_list[MAX_NODES * 3];
+    uint32_t nstop = 0;
+    pthread_mutex_lock(&G.mu);
+    if (G.link_gen == gen0 && G.opening == 0) {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < G.nn; i++) {
+            int needed = 0;
+            for (uint32_t j = 0; j < nkeep; j++)
+                if (keep[j] == G.nodes[i].node) {
+                    needed = 1;
+                    break;
+                }
+            if (needed) {
+                if (w != i)
+                    G.nodes[w] = G.nodes[i];
+                w++;
+            } else {
+                if (G.nodes[i].log)
+                    stop_list[nstop++] = G.nodes[i].log;
+                if (G.nodes[i].bulk)
+                    stop_list[nstop++] = G.nodes[i].bulk;
+                if (G.nodes[i].snap)
+                    stop_list[nstop++] = G.nodes[i].snap;
+                say("pruned data links to peer %" PRIu32 " (no shared open volumes)", G.nodes[i].node);
+            }
+        }
+        G.nn = w;
+    }
+    pthread_mutex_unlock(&G.mu);
+
+    for (uint32_t i = 0; i < nstop; i++)
+        plink_stop(stop_list[i]);
+}
+
+static void opening_done(void)
+{
+    int run_prune = 0;
+    pthread_mutex_lock(&G.mu);
+    if (G.opening > 0)
+        G.opening--;
+    if (G.opening == 0 && G.prune_needed) {
+        G.prune_needed = 0;
+        run_prune = 1;
+    }
+    pthread_mutex_unlock(&G.mu);
+    if (run_prune)
+        repld_prune_links();
+}
+
 /* ------------------------------------------------------------------ the index and the epoch history (under rv->mu) */
 
 static void idx_push(struct rvol *rv, uint64_t start, uint64_t end)
@@ -1305,7 +1401,7 @@ static void bulk_out(struct rvol *rv, int fd, uint64_t size, const char *mname, 
         uint64_t file = ++G.fileno;
         pthread_mutex_unlock(&G.mu);
         struct pl_job j = {.file = file, .fd = fd, .base = 0, .length = size, .meta = meta, .meta_len = ml,
-                           .max_attempts = 3, .done = ship_done, .arg = sj};
+                           .max_attempts = 3, .flags = PL_JOB_NO_RESUME, .done = ship_done, .arg = sj};
         pthread_mutex_lock(&w->mu);
         w->pending++;
         w->pend[i]++;
@@ -1576,6 +1672,175 @@ static int bin_open(void *arg, struct plink *l, uint64_t file, const void *meta,
 }
 
 
+/* Bounded async stage worker pool: keeps PL_KIND_BULK link threads off synchronous write/fdatasync/fsync(dir) I/O so
+ * bulk part transfers stream at wire rate across volumes while replica_stage() runs in parallel on NVMe. A follower
+ * never ACKs a COMMIT marker until replica_stage() finishes and calls stg_put(), so durability is unchanged.
+ * Lock order: SP.mu is a strict leaf (never held across replica_stage, post, vol_put, rv->mu, or G.mu). */
+enum { STAGE_WORKERS = 32, STAGE_MAX_JOBS = 1024 };
+#define STAGE_MAX_BYTES ((size_t)512u << 20)
+
+struct stage_job {
+    struct stage_job *next;
+    struct rvol *rv;
+    uint32_t volume;
+    char name[RW_NAME_MAX + 1];
+    uint8_t *buf;
+    size_t total;
+};
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_cond_t drain_cv;
+    pthread_t th[STAGE_WORKERS];
+    int nworkers;
+    int stopping;
+    int drain_waiters;
+    size_t njobs;
+    size_t bytes;
+    struct stage_job *qhead, *qtail;
+    struct stage_job *active;
+} SP = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .drain_cv = PTHREAD_COND_INITIALIZER};
+
+static void *stage_worker_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&SP.mu);
+        while (!SP.qhead && !SP.stopping)
+            pthread_cond_wait(&SP.cv, &SP.mu);
+        if (!SP.qhead && SP.stopping) {
+            pthread_mutex_unlock(&SP.mu);
+            return NULL;
+        }
+        struct stage_job *j = SP.qhead;
+        SP.qhead = j->next;
+        if (!SP.qhead)
+            SP.qtail = NULL;
+        j->next = SP.active;
+        SP.active = j;
+        pthread_mutex_unlock(&SP.mu);
+
+        struct eng *db = tsdb_cvol_ref(G.t, j->volume);
+        if (db)
+            (void)replica_stage(db, j->name, j->buf, j->total);
+        tsdb_cvol_unref(&db);
+        free(j->buf);
+        j->buf = NULL;
+
+        pthread_mutex_lock(&SP.mu);
+        for (struct stage_job **pp = &SP.active; *pp; pp = &(*pp)->next) {
+            if (*pp == j) {
+                *pp = j->next;
+                break;
+            }
+        }
+        SP.njobs--;
+        SP.bytes -= j->total;
+        if (SP.drain_waiters > 0)
+            pthread_cond_broadcast(&SP.drain_cv);
+        pthread_mutex_unlock(&SP.mu);
+
+        post(j->rv, IN_WAKE, 0, NULL, 0);
+        vol_put(j->rv);
+        free(j);
+    }
+}
+
+static int stage_pool_enqueue(struct rvol *rv, uint32_t volume, const char *name, uint8_t *buf, size_t total)
+{
+    struct stage_job *j = malloc(sizeof *j);
+    if (!j)
+        return -1;
+    j->next = NULL;
+    j->rv = rv;
+    j->volume = volume;
+    snprintf(j->name, sizeof j->name, "%s", name);
+    j->buf = buf;
+    j->total = total;
+
+    pthread_mutex_lock(&SP.mu);
+    if (SP.stopping || SP.njobs >= STAGE_MAX_JOBS || SP.bytes + total > STAGE_MAX_BYTES) {
+        pthread_mutex_unlock(&SP.mu);
+        free(j);
+        return -1;
+    }
+    if (SP.nworkers == 0) {
+        for (int i = 0; i < STAGE_WORKERS; i++) {
+            if (pthread_create(&SP.th[SP.nworkers], NULL, stage_worker_main, NULL) == 0)
+                SP.nworkers++;
+        }
+        if (SP.nworkers == 0) {
+            pthread_mutex_unlock(&SP.mu);
+            free(j);
+            return -1;
+        }
+    }
+    if (SP.qtail)
+        SP.qtail->next = j;
+    else
+        SP.qhead = j;
+    SP.qtail = j;
+    SP.njobs++;
+    SP.bytes += total;
+    pthread_cond_signal(&SP.cv);
+    pthread_mutex_unlock(&SP.mu);
+    return 0;
+}
+
+static int stage_pool_inflight(uint32_t volume, const char *name)
+{
+    int found = 0;
+    pthread_mutex_lock(&SP.mu);
+    for (struct stage_job *j = SP.qhead; j && !found; j = j->next)
+        if (j->volume == volume && strcmp(j->name, name) == 0)
+            found = 1;
+    for (struct stage_job *j = SP.active; j && !found; j = j->next)
+        if (j->volume == volume && strcmp(j->name, name) == 0)
+            found = 1;
+    pthread_mutex_unlock(&SP.mu);
+    return found;
+}
+
+static void stage_pool_drain_vol(uint32_t volume)
+{
+    pthread_mutex_lock(&SP.mu);
+    SP.drain_waiters++;
+    for (;;) {
+        int busy = 0;
+        for (struct stage_job *j = SP.qhead; j && !busy; j = j->next)
+            if (j->volume == volume)
+                busy = 1;
+        for (struct stage_job *j = SP.active; j && !busy; j = j->next)
+            if (j->volume == volume)
+                busy = 1;
+        if (!busy)
+            break;
+        pthread_cond_wait(&SP.drain_cv, &SP.mu);
+    }
+    SP.drain_waiters--;
+    pthread_mutex_unlock(&SP.mu);
+}
+
+static void stage_pool_stop(void)
+{
+    pthread_t th[STAGE_WORKERS];
+    int nw = 0;
+    pthread_mutex_lock(&SP.mu);
+    SP.stopping = 1;
+    nw = SP.nworkers;
+    for (int i = 0; i < nw; i++)
+        th[i] = SP.th[i];
+    SP.nworkers = 0;
+    pthread_cond_broadcast(&SP.cv);
+    pthread_mutex_unlock(&SP.mu);
+    for (int i = 0; i < nw; i++)
+        pthread_join(th[i], NULL);
+    pthread_mutex_lock(&SP.mu);
+    SP.stopping = 0;
+    pthread_mutex_unlock(&SP.mu);
+}
+
 static int bin_data(void *arg, struct plink *l, uint64_t file, uint64_t off, const void *p, size_t n)
 {
     if (plink_kind(l) == PL_KIND_SNAP || rsnap_owns(l, file, NULL, 0))
@@ -1599,7 +1864,7 @@ static int bin_data(void *arg, struct plink *l, uint64_t file, uint64_t off, con
         }
     if (off + n < r->total)
         return 0;
-    /* the last bytes: staged (file and directory synced) before the sender hears DONE */
+    /* the last bytes: stage asynchronously on the stage worker pool so PL_KIND_BULK never stalls on NVMe fsyncs */
     struct rvol *rv = vol_find(r->volume);
     if (!rv)
         return -1;
@@ -1609,6 +1874,10 @@ static int bin_data(void *arg, struct plink *l, uint64_t file, uint64_t off, con
     if (drop) {
         say("TEST: volume %" PRIu32 ": %s received and not staged (dropbulk)", r->volume, r->name);
         vol_put(rv);
+        return 0;
+    }
+    if (r->buf && stage_pool_enqueue(rv, r->volume, r->name, r->buf, r->total) == 0) {
+        r->buf = NULL; /* ownership transferred to stage worker (frees buf and calls vol_put(rv)) */
         return 0;
     }
     struct eng *db = tsdb_cvol_ref(G.t, r->volume);
@@ -2755,7 +3024,7 @@ static void handle(struct rvol *rv, struct item *it)
     }
     if (it->kind == IN_META) {
         rv->fetch_wait_until = 0;
-        rset_apply(rv); /* a set change first: the META below is in the core's set version (src/repl.h) */
+        int applied = rset_apply(rv); /* a set change first: the META below is in the core's set version (src/repl.h) */
         struct repl_msg m = {.type = REPL_M_META, .from = REPL_META, .to = rv->self, .leader = -1};
         m.meta = vmeta_of(rv);
         m.epoch = m.meta.epoch;
@@ -2763,6 +3032,11 @@ static void handle(struct rvol *rv, struct item *it)
         repl_recv(rv->core, &m);
         drain(rv);
         isr_meta(rv);
+        if (applied == 2) {
+            pthread_mutex_unlock(&rv->mu);
+            repld_prune_links();
+            pthread_mutex_lock(&rv->mu);
+        }
         return;
     }
     if (it->kind == IN_SNAP) {
@@ -3053,6 +3327,9 @@ static void do_sync(struct rvol *rv)
         snprintf(rv->fetch_name, sizeof rv->fetch_name, "%s", name);
         missing = 0;
     }
+    int local_staging = missing && stage_pool_inflight(rv->number, name);
+    if (local_staging)
+        missing = 0; /* already received and staging asynchronously; IN_WAKE will trigger do_sync on completion */
     bool fetch_tried = false, fetch_sent = false;
     if (missing && (strcmp(name, rv->fetch_name) != 0 || rv->fetch_ms == 0 || now - rv->fetch_ms >= 1000)) {
         fetch_tried = true;
@@ -3072,7 +3349,9 @@ static void do_sync(struct rvol *rv)
     if (still_missing && rv->mode == M_REPLICA) {
         /* Avoid busy-looping do_sync + flooding duplicate ACKs while waiting for a fetched file: IN_WAKE (on stage or
          * leader link reconnect), new WAL appends/cuts, leader changes (IN_META), or the retry timer wake it. */
-        if (G.fetch_late && now < rv->fetch_late_ms + FETCH_LATE_MS) {
+        if (local_staging) {
+            rv->fetch_wait_until = now + 50;
+        } else if (G.fetch_late && now < rv->fetch_late_ms + FETCH_LATE_MS) {
             rv->fetch_wait_until = rv->fetch_late_ms + FETCH_LATE_MS;
         } else if (fetch_tried && !fetch_sent) {
             rv->fetch_wait_until = now + 100;
@@ -3455,6 +3734,9 @@ static void *vol_main(void *arg)
             if (rset_apply(rv) == 2) { /* a set change kept back at its META was applied now: the core gets the record */
                 struct item mi = {.kind = IN_META};
                 handle(rv, &mi);
+                pthread_mutex_unlock(&rv->mu);
+                repld_prune_links();
+                pthread_mutex_lock(&rv->mu);
             }
             if (G.late_tick && rv->mode == M_WRITER) {
                 pthread_mutex_unlock(&rv->mu);
@@ -3554,8 +3836,12 @@ static int links_up(const struct cluster_vol_rec *r)
             pthread_mutex_unlock(&G.mu);
             return -1;
         }
+        /* Foreground COMMIT part shipping on PL_KIND_BULK must not be capped at the 50 MB/s background bulk default;
+         * background snapshots use PL_KIND_SNAP (paced via pace_peerlink_send, or RM_SNAPSAMELINK overrides BULK). */
+        peerlink_set_kind_rate(G.pl, PL_KIND_BULK, PL_RATE_UNLIMITED);
         cluster_set_peerlink(G.pl);
     }
+    G.link_gen++;
     for (uint32_t k = 0; k < r->nrep; k++) {
         if (r->rep[k].node == G.self || !r->rep[k].peer[0])
             continue;
@@ -4022,11 +4308,21 @@ static int core_build(struct rvol *rv, bool unsure, uint64_t *log_end_out, struc
 
 int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
 {
-    if (r->nrep == 0 || r->nrep > REPL_MAX_NODES || links_up(r) != 0)
+    if (r->nrep == 0 || r->nrep > REPL_MAX_NODES)
         return TSDB_ERR_INVALID;
+    pthread_mutex_lock(&G.mu);
+    G.opening++;
+    pthread_mutex_unlock(&G.mu);
+    int opening = 1;
+    if (links_up(r) != 0) {
+        opening_done();
+        return TSDB_ERR_INVALID;
+    }
     struct rvol *rv = calloc(1, sizeof *rv);
-    if (!rv)
+    if (!rv) {
+        opening_done();
         return TSDB_ERR_NOMEM;
+    }
     rv->number = r->number;
     rec_set(rv, r);
     const char *root = (disk_root && *disk_root) ? disk_root : G.dir;
@@ -4092,6 +4388,10 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
         rv->refs = 1; /* the listing's: given back by repld_close_end */
     }
     pthread_mutex_unlock(&G.mu);
+    if (opening) {
+        opening = 0;
+        opening_done();
+    }
     if (!room || pthread_create(&rv->th, NULL, vol_main, rv) != 0) {
         say("volume %" PRIu32 ": no driver thread", r->number);
         if (room) {
@@ -4111,6 +4411,10 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
         r->number, rv->self, rv->nnodes, said_start, log_end, said_floor, said_fence);
     return 0;
 fail:
+    if (opening) {
+        opening = 0;
+        opening_done();
+    }
     if (rv->rec_short) /* counted by rec_set above; a listed driver gives it back in repld_close_end */
         __atomic_add_fetch(&G.nshort, -1, __ATOMIC_RELEASE);
     if (rv->isr_full)
@@ -4124,6 +4428,9 @@ void repld_update(const struct cluster_vol_rec *r)
     struct rvol *rv = vol_find(r->number);
     if (!rv)
         return;
+    pthread_mutex_lock(&G.mu);
+    G.opening++;
+    pthread_mutex_unlock(&G.mu);
     links_up(r);
     pthread_mutex_lock(&rv->mu);
     int changed = r->epoch != rv->rec.epoch || r->isr_version != rv->rec.isr_version || r->leader != rv->rec.leader;
@@ -4141,6 +4448,7 @@ void repld_update(const struct cluster_vol_rec *r)
         pthread_cond_signal(&rv->cv);
     }
     pthread_mutex_unlock(&rv->mu);
+    opening_done();
     if (changed)
         post(rv, IN_META, 0, NULL, 0);
     vol_put(rv);
@@ -4420,6 +4728,7 @@ int repld_close(uint32_t v)
     int rc = repld_close_end(v, NULL);
     if (G.mutant != RM_SNAPCLOSEKEEP)
         rsnap_closed(v); /* nothing ticks its snapshot jobs any more */
+    repld_prune_links();
     return rc;
 }
 
@@ -4469,6 +4778,7 @@ int repld_close_end(uint32_t v, uint64_t *log_end)
         pthread_mutex_unlock(&rv->mu);
         say("volume %" PRIu32 ": driver stopped (the replica is closed)", v);
     }
+    stage_pool_drain_vol(v);
     cvol_close(v);
     retain_forget(v);
     /* The listing's reference (repld_open) is given back here, and rv is freed with what it owns by the last vol_put.
@@ -4544,6 +4854,7 @@ void repld_stop(void)
         peerlink_free(G.pl);
         G.pl = NULL;
     }
+    stage_pool_stop();
     /* after the links: their threads call rsnap_frame and rsnap_bin_* until peerlink_free has joined them */
     for (uint32_t i = 0; i < n; i++)
         rsnap_stop(G.vols[i]);

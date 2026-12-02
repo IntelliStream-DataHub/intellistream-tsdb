@@ -294,6 +294,9 @@ struct repld_g {
     uint32_t nn;
     struct rvol *vols[CLUSTER_REPORT_VOLS];
     uint32_t nvols;
+    uint64_t link_gen; /* bumped on every links_up() so repld_prune_links() restarts/skips on concurrent add */
+    uint32_t opening;  /* active repld_open/repld_update between links_up() and listing/rset_change() */
+    int prune_needed;  /* deferred repld_prune_links() requested while opening > 0 */
     uint64_t fileno;
     int mutant; /* RM_*: tests only */
     uint64_t spill_bytes; /* a bulk file larger than this is received into a spill file (TSDB_REPLD_TEST=spill: 64 KiB) */

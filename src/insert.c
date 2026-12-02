@@ -648,11 +648,11 @@ static int insert_rows_into(const pctx *x, int type, const uint32_t *series, uin
 }
 
 /* Commits and publishes pending parts as one step (see publish_lock). */
-int parts_publish(eng *db, part **ps, size_t n)
+static int parts_publish_ex(eng *db, part **ps, size_t n, struct jr_staged *staged, bool do_manifest)
 {
     if (n == 0)
         return 0;
-    struct jr_commit_arg ja = {ps, n, MK_OP_INSERT};
+    struct jr_commit_arg ja = {ps, n, MK_OP_INSERT, staged};
     int rc = jr_intent(db, JR_COMMIT, &ja);
     if (rc != 0)
         return rc;
@@ -677,8 +677,331 @@ int parts_publish(eng *db, part **ps, size_t n)
         }
     }
     pthread_mutex_unlock(&db->publish_lock);
-    if (rc == 0)
+    if (rc == 0 && do_manifest)
         manifest_publish(db); /* published: whatever happens to MANIFEST (it fails the engine), do not discard */
+    return rc;
+}
+
+int parts_publish(eng *db, part **ps, size_t n)
+{
+    return parts_publish_ex(db, ps, n, NULL, true);
+}
+
+/* Phase 2 group commit for parallel replicated leader bulk inserts: batches multiple threads that already finished
+ * Phase 1 (sort + encode + write/fdatasync tmp_*.part + ship + stage hardlink) into a single MK_COMMIT marker,
+ * single WAL sync, single quorum RTT, single parts_commit and single manifest_publish under jr_serial. */
+enum { P2_MAX_JOBS = 32, P2_MAX_PARTS = 64 };
+
+struct jr_p2_job {
+    struct jr_p2_job *next;
+    lw_fence fence;
+    part **ps;
+    size_t n;
+    struct jr_staged *staged;
+    uint64_t snap_gen;
+    int rc;
+    bool done;
+    bool retry;
+    bool become_leader;
+    pthread_cond_t cv;
+};
+
+struct jr_p2_group {
+    pthread_mutex_t mu;
+    bool busy;
+    struct jr_p2_job *head, *tail;
+};
+
+struct jr_p2_group *jr_p2_group_new(void)
+{
+    struct jr_p2_group *g = calloc(1, sizeof *g);
+    if (g)
+        pthread_mutex_init(&g->mu, NULL);
+    return g;
+}
+
+void jr_p2_group_free(struct jr_p2_group *g)
+{
+    if (!g)
+        return;
+    pthread_mutex_destroy(&g->mu);
+    free(g);
+}
+
+/* Executes one Phase 2 group commit for `first` plus any queued waiters in `g` (up to P2_MAX_JOBS / P2_MAX_PARTS).
+ * Passes leadership baton to the next queued waiter if more arrived while committing. */
+static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first)
+{
+    jr_serial_lock(db);
+
+    struct jr_p2_job *jobs[P2_MAX_JOBS];
+    size_t nj = 0, tot_parts = 0;
+    jobs[nj++] = first;
+    tot_parts += first->n;
+
+    pthread_mutex_lock(&g->mu);
+    while (g->head && nj < P2_MAX_JOBS && tot_parts + g->head->n <= P2_MAX_PARTS) {
+        struct jr_p2_job *j = g->head;
+        g->head = j->next;
+        if (!g->head)
+            g->tail = NULL;
+        j->next = NULL;
+        jobs[nj++] = j;
+        tot_parts += j->n;
+    }
+    pthread_mutex_unlock(&g->mu);
+
+    lw_fence *fences[P2_MAX_JOBS];
+    for (size_t i = 0; i < nj; i++)
+        fences[i] = &jobs[i]->fence;
+
+    int rc = lw_enter_batch(db, fences, nj) ? leader_unappended(mt_flush(db)) : 0;
+
+    cls_freeze(db);
+    uint64_t cur_gen = cls_gen_now(db);
+
+    /* Separate jobs whose class generation stayed valid from any rare class-switch retries. */
+    struct jr_p2_job *good[P2_MAX_JOBS];
+    size_t ng = 0, good_parts = 0, good_files_len = 0, good_keys = 0;
+    for (size_t i = 0; i < nj; i++) {
+        if (rc == 0 && db->cls_on && jobs[i]->snap_gen != cur_gen) {
+            jobs[i]->retry = true;
+            continue;
+        }
+        good[ng++] = jobs[i];
+        good_parts += jobs[i]->n;
+        if (jobs[i]->staged) {
+            good_files_len += jobs[i]->staged->files_len;
+            good_keys += jobs[i]->staged->n;
+        }
+    }
+
+    part *all_ps_stack[P2_MAX_PARTS];
+    part **all_ps = good_parts <= P2_MAX_PARTS ? all_ps_stack : malloc(good_parts * sizeof *all_ps);
+    struct jr_staged combined = {0};
+    bool published = false;
+
+    if (rc == 0 && ng > 0 && good_parts > 0) {
+        if (!all_ps) {
+            rc = TSDB_ERR_NOMEM;
+        } else if (ng == 1) {
+            /* Single-job fast path: zero allocation / copy. */
+            memcpy(all_ps, good[0]->ps, good_parts * sizeof *all_ps);
+            rc = parts_publish_ex(db, all_ps, good_parts,
+                                  good[0]->staged && good[0]->staged->files ? good[0]->staged : NULL, false);
+            published = (rc == 0);
+        } else {
+            uint8_t *files = malloc(good_files_len ? good_files_len : 1);
+            uint64_t *keys = calloc(good_parts, sizeof *keys);
+            if (!files || !keys) {
+                free(files);
+                free(keys);
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                size_t po = 0, fo = 0, ko = 0;
+                for (size_t i = 0; i < ng; i++) {
+                    memcpy(all_ps + po, good[i]->ps, good[i]->n * sizeof *all_ps);
+                    po += good[i]->n;
+                    struct jr_staged *st = good[i]->staged;
+                    if (st && st->files && st->files_len) {
+                        memcpy(files + fo, st->files, st->files_len);
+                        fo += st->files_len;
+                    }
+                    if (st && st->keys && st->n) {
+                        memcpy(keys + ko, st->keys, st->n * sizeof *keys);
+                        ko += st->n;
+                    }
+                }
+                /* Transfer ownership from per-job staged structs to `combined` before committing. */
+                for (size_t i = 0; i < ng; i++) {
+                    struct jr_staged *st = good[i]->staged;
+                    if (st) {
+                        free(st->files);
+                        free(st->keys);
+                        memset(st, 0, sizeof *st);
+                    }
+                }
+                combined.files = files;
+                combined.files_len = fo;
+                combined.keys = keys;
+                combined.n = ko;
+                rc = parts_publish_ex(db, all_ps, good_parts, &combined, false);
+                published = (rc == 0);
+            }
+        }
+    }
+
+    lw_leave_batch(db, fences, nj);
+    jr_serial_unlock(db);
+    cls_thaw(db);
+
+    jr_stage_abort(db, &combined); /* no-op if leader_commit consumed it */
+    if (all_ps != all_ps_stack)
+        free(all_ps);
+    if (published)
+        manifest_publish(db); /* once for the entire committed batch, outside jr_serial */
+
+    /* Wake all waiters and hand off leadership baton if more jobs arrived while we ran. */
+    pthread_mutex_lock(&g->mu);
+    for (size_t i = 0; i < nj; i++) {
+        if (!jobs[i]->retry)
+            jobs[i]->rc = rc;
+        jobs[i]->done = true;
+        if (jobs[i] != first)
+            pthread_cond_signal(&jobs[i]->cv);
+    }
+    if (g->head) {
+        struct jr_p2_job *next_ld = g->head;
+        g->head = next_ld->next;
+        if (!g->head)
+            g->tail = NULL;
+        next_ld->next = NULL;
+        next_ld->become_leader = true;
+        pthread_cond_signal(&next_ld->cv);
+    } else {
+        g->busy = false;
+    }
+    pthread_mutex_unlock(&g->mu);
+}
+
+int insert_rows_leader_parallel(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts,
+                                const void *v, size_t n, int ucls, uint64_t gen)
+{
+    if (n == 0)
+        return 0;
+    part_list mine = {0};
+    struct jr_staged staged = {0};
+
+    /* Phase 1 (parallel, outside jr_serial / lw_fence): sort, SIMD-encode, write/fdatasync tmp_*.part, hash,
+     * ship to ISR peers on PL_KIND_BULK, hardlink stage_<key> and sync the volume directory. Release cls_rw
+     * before shipping and before lw_enter so lock order (jr_serial > flush_lock > cls_rw) is strictly preserved. */
+    cls_freeze(db);
+    uint64_t snap_gen = cls_gen_now(db);
+    pctx x = {db, db->cls_on ? ucls : 0};
+    if (db->cls_on && gen != snap_gen)
+        x.ucls = -1;
+    int rc = insert_rows_into(&x, type, series, cs, ts, v, n, 0, &mine, true);
+    cls_thaw(db);
+    if (rc == 0 && mine.n > 0)
+        rc = jr_stage_prepare(db, mine.p, mine.n, &staged);
+    if (rc != 0) {
+        jr_stage_abort(db, &staged);
+        parts_discard(db, mine.p, mine.n);
+        free(mine.p);
+        return rc;
+    }
+
+    int64_t *partitions = malloc((mine.n ? mine.n : 1) * sizeof *partitions);
+    if (!partitions) {
+        jr_stage_abort(db, &staged);
+        parts_discard(db, mine.p, mine.n);
+        free(mine.p);
+        return TSDB_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < mine.n; i++)
+        partitions[i] = mine.p[i]->partition;
+
+    struct jr_p2_group *g = db->p2_grp;
+    bool retry = false;
+    if (g && mine.n > 0 && mine.n <= P2_MAX_PARTS) {
+        struct jr_p2_job job;
+        memset(&job, 0, sizeof job);
+        if ((rc = lw_fence_rows(&job.fence, series, cs, ts, n)) != 0) {
+            jr_stage_abort(db, &staged);
+            parts_discard(db, mine.p, mine.n);
+            free(partitions);
+            free(mine.p);
+            return rc;
+        }
+        job.ps = mine.p;
+        job.n = mine.n;
+        job.staged = &staged;
+        job.snap_gen = snap_gen;
+        pthread_cond_init(&job.cv, NULL);
+
+        bool lead = false;
+        pthread_mutex_lock(&g->mu);
+        if (!g->busy) {
+            g->busy = true;
+            lead = true;
+        } else {
+            if (g->tail)
+                g->tail->next = &job;
+            else
+                g->head = &job;
+            g->tail = &job;
+            while (!job.done && !job.become_leader)
+                pthread_cond_wait(&job.cv, &g->mu);
+            lead = job.become_leader;
+        }
+        pthread_mutex_unlock(&g->mu);
+
+        if (lead)
+            p2_run_batch(db, g, &job);
+
+        pthread_cond_destroy(&job.cv);
+        lw_fence_free(&job.fence); /* free __thread fence table on the owning thread */
+        rc = job.rc;
+        retry = job.retry;
+    } else {
+        /* Fallback when p2_grp is absent or insert spans > P2_MAX_PARTS partitions. */
+        lw_fence f;
+        if ((rc = lw_fence_rows(&f, series, cs, ts, n)) != 0) {
+            jr_stage_abort(db, &staged);
+            parts_discard(db, mine.p, mine.n);
+            free(partitions);
+            free(mine.p);
+            return rc;
+        }
+        rc = lw_enter(db, &f) ? leader_unappended(mt_flush(db)) : 0;
+        if (rc == 0) {
+            cls_freeze(db);
+            if (db->cls_on && cls_gen_now(db) != snap_gen) {
+                retry = true;
+            } else {
+                bool pub = false;
+                rc = parts_publish_ex(db, mine.p, mine.n, staged.files ? &staged : NULL, false);
+                pub = (rc == 0 && mine.n > 0);
+                lw_leave(db, &f);
+                cls_thaw(db);
+                if (pub)
+                    manifest_publish(db);
+                goto finish;
+            }
+            lw_leave(db, &f);
+            cls_thaw(db);
+        } else {
+            lw_leave(db, &f);
+        }
+    }
+
+    if (retry) {
+        /* Rare class switch between Phase 1 and Phase 2: discard staged parts and run standard in-fence insert. */
+        jr_stage_abort(db, &staged);
+        parts_discard(db, mine.p, mine.n);
+        free(partitions);
+        free(mine.p);
+        lw_fence f;
+        if ((rc = lw_fence_rows(&f, series, cs, ts, n)) != 0)
+            return rc;
+        rc = lw_enter(db, &f) ? leader_unappended(mt_flush(db)) : 0;
+        if (rc) {
+            lw_leave(db, &f);
+            return rc;
+        }
+        return insert_rows(db, type, series, cs, ts, v, n, 0, NULL, true, -1, NULL, &f);
+    }
+
+finish:
+    jr_stage_abort(db, &staged); /* no-op if leader_commit took ownership */
+    if (rc) {
+        parts_discard(db, mine.p, mine.n);
+    } else {
+        for (size_t i = 0; i < mine.n; i++)
+            db_wait_merges(db, partitions[i]);
+    }
+    free(partitions);
+    free(mine.p);
     return rc;
 }
 

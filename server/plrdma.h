@@ -310,6 +310,9 @@ struct plr_conn_stats {
     uint64_t credits; /* the data credits it holds now (the peer's free data slots as last heard) */
 };
 void plr_conn_stats(const struct pl_transport *t, struct plr_conn_stats *st);
+/* Nonzero if this RDMA transport ended because the peer closed/reset its TCP anchor (process exit/crash)
+ * rather than a fabric/QP or protocol error. */
+int plr_conn_peer_closed(const struct pl_transport *t);
 /* process-wide cumulative counters across all RDMA connections (for Prometheus metrics) */
 struct plr_global_stats {
     uint64_t credit_stalls;

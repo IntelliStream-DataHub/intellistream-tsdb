@@ -98,9 +98,10 @@ void (*peerlink_test_salts)(int dialer, uint64_t out, uint64_t in);
 #define HS_FRAME_MAX 512
 #define HS_TR_MAX (HS_FRAME_MAX + 128)
 #define WIRE_MAX (PL_FRAME_MAX + 128) /* the longest frame after its length field: type, header, payload, check */
-#define WB_HIGH (1u << 20)            /* the link thread encodes no more while this much waits to be written */
-#define READ_BUF (256u << 10)
-#define MAX_JOBS 64
+#define WB_HIGH (2u << 20)            /* the link thread encodes no more while this much waits to be written */
+#define READ_BUF (512u << 10)
+#define MAX_JOBS 2048
+#define PIPE_JOBS_MAX 16 /* max PL_JOB_NO_RESUME bulk files pipelined awaiting PLT_DONE */
 #define MAX_HAND 64 /* connections that may be in their handshake at once, beyond the links' own */
 #define COMPRESS_MIN 128
 enum { F_HELLO = 1, F_HELLO_ACK = 2, F_AUTH = 3, F_HELLO_REJECT = PL_F_HELLO_REJECT };
@@ -2106,6 +2107,11 @@ struct conn {
     int jstate;
     uint64_t jnext, jsent, throttle_until;
     struct pl_xxh jh;
+    struct {
+        struct jobq *q;
+        uint64_t sent;
+    } pipe_done[PIPE_JOBS_MAX];
+    int npipe_done, job_blocked;
 
     /* tracked frames whose bytes are in wb, in order: [start, end) in the bytes this connection handed to wb (every
      * byte appended is at wdone + its distance from wb.off, so no appender needs to count) */
@@ -3114,6 +3120,11 @@ static int conn_msg(void *arg, const struct pl_msg *m)
                 return 0;
             }
             resume = 0;
+        } else {
+            /* If the peer pipelined CHUNK/END behind BEGIN (PL_CAP_BULK_PIPE), skip them until next BEGIN. */
+            c->rx.active = 0;
+            c->rx.file = m->file;
+            c->rx.skip = 1;
         }
         rx_begin_done(c, m->file, rc, resume);
         return 0;
@@ -3156,30 +3167,68 @@ static int conn_msg(void *arg, const struct pl_msg *m)
         return 0;
     }
     case PLT_RESUME: {
-        struct jobq *q = c->job;
-        if (!q || c->jstate != J_WAITRESUME || m->file != q->j.file || !status_known(m->status))
+        if (!status_known(m->status))
             return -1;
-        if (m->status < 0) {
-            c->job = NULL;
-            job_done(pl, q, PL_E_REFUSED, 0);
+        struct jobq *q = c->job;
+        if (q && c->jstate == J_WAITRESUME && m->file == q->j.file) {
+            if (m->status < 0) {
+                c->job = NULL;
+                job_done(pl, q, PL_E_REFUSED, 0);
+                return 0;
+            }
+            uint64_t off = m->a > q->j.length ? 0 : m->a;
+            pl_xxh_init(&c->jh);
+            c->jnext = 0;
+            if (off) { /* SEND starts when the prefix is hashed */
+                c->jstate = J_HASH;
+                hash_start(c, HP_TX, q->j.fd, off, q->j.base, &c->jh);
+                return 0;
+            }
+            c->jstate = J_SEND;
             return 0;
         }
-        uint64_t off = m->a > q->j.length ? 0 : m->a;
-        pl_xxh_init(&c->jh);
-        c->jnext = 0;
-        if (off) { /* SEND starts when the prefix is hashed */
-            c->jstate = J_HASH;
-            hash_start(c, HP_TX, q->j.fd, off, q->j.base, &c->jh);
-            return 0;
+        /* Pipelined PL_JOB_NO_RESUME transfer: sender already streamed from offset 0 without waiting for RESUME. */
+        if (c->keys.peer_caps & PL_CAP_BULK_PIPE) {
+            if (q && c->jstate == J_SEND && (q->j.flags & PL_JOB_NO_RESUME) && m->file == q->j.file) {
+                if (m->status < 0) {
+                    c->job = NULL;
+                    job_done(pl, q, PL_E_REFUSED, 0);
+                }
+                return 0;
+            }
+            for (int i = 0; i < c->npipe_done; i++) {
+                if (c->pipe_done[i].q->j.file == m->file) {
+                    if (m->status < 0) {
+                        struct jobq *pq = c->pipe_done[i].q;
+                        memmove(&c->pipe_done[i], &c->pipe_done[i + 1],
+                                (size_t)(c->npipe_done - 1 - i) * sizeof c->pipe_done[0]);
+                        c->npipe_done--;
+                        job_done(pl, pq, PL_E_REFUSED, 0);
+                    }
+                    return 0;
+                }
+            }
         }
-        c->jstate = J_SEND;
-        return 0;
+        return -1;
     }
     case PLT_DONE: {
+        if (!status_known(m->status))
+            return -1;
+        for (int i = 0; i < c->npipe_done; i++) {
+            if (c->pipe_done[i].q->j.file == m->file) {
+                struct jobq *pq = c->pipe_done[i].q;
+                uint64_t psent = c->pipe_done[i].sent;
+                memmove(&c->pipe_done[i], &c->pipe_done[i + 1],
+                        (size_t)(c->npipe_done - 1 - i) * sizeof c->pipe_done[0]);
+                c->npipe_done--;
+                job_done(pl, pq, m->status, psent);
+                return 0;
+            }
+        }
         struct jobq *q = c->job;
         /* the receiver's verdict; in SEND it is a failure on its side (PL_E_IO): the transfer stops here, whatever
          * chunks are in flight are ignored over there */
-        if (!q || (c->jstate != J_WAITDONE && c->jstate != J_SEND) || m->file != q->j.file || !status_known(m->status))
+        if (!q || (c->jstate != J_WAITDONE && c->jstate != J_SEND) || m->file != q->j.file)
             return -1;
         c->job = NULL;
         job_done(pl, q, m->status, c->jsent);
@@ -3198,16 +3247,30 @@ static int conn_msg(void *arg, const struct pl_msg *m)
     }
 }
 
+static int job_can_pipe(const struct conn *c, const struct jobq *q)
+{
+    return (q->j.flags & PL_JOB_NO_RESUME) && (c->keys.peer_caps & PL_CAP_BULK_PIPE);
+}
+
 /* the next job off the list, when there is none in hand */
 static void job_start(struct conn *c)
 {
     struct plink *l = c->l;
+    c->job_blocked = 0;
     while (!c->job) {
+        if (c->npipe_done >= PIPE_JOBS_MAX)
+            return;
         if (atomic_load_explicit(&l->njobs, memory_order_acquire) == 0)
             return;
         pthread_mutex_lock(&l->mu);
         struct jobq *q = l->jh;
         if (q) {
+            /* Never start a non-pipelined job while pipelined jobs await PLT_DONE (keeps receiver rx state simple). */
+            if (c->npipe_done > 0 && !job_can_pipe(c, q)) {
+                c->job_blocked = 1;
+                pthread_mutex_unlock(&l->mu);
+                return;
+            }
             l->jh = q->next;
             if (!l->jh)
                 l->jt = NULL;
@@ -3223,7 +3286,6 @@ static void job_start(struct conn *c)
             continue;
         }
         c->job = q;
-        c->jstate = J_WAITRESUME;
         c->jsent = 0;
         struct buf b = {0};
         put64(&b, q->j.file);
@@ -3232,18 +3294,25 @@ static void job_start(struct conn *c)
         put(&b, q->meta, q->j.meta_len);
         send_ctl(c, PLT_BEGIN, b.p, b.len);
         buf_free(&b);
+        if (job_can_pipe(c, q)) {
+            pl_xxh_init(&c->jh);
+            c->jnext = 0;
+            c->jstate = J_SEND;
+        } else {
+            c->jstate = J_WAITRESUME;
+        }
     }
 }
 
 /* chunks (or the END) while the write buffer has room; returns the ns to wait for the bucket, 0 when none */
 static uint64_t job_send(struct conn *c)
 {
-    struct jobq *q = c->job;
     struct peerlink *pl = c->pl;
     uint32_t chunk = pl->cfg.bulk_chunk ? pl->cfg.bulk_chunk : PL_BULK_CHUNK;
     if (chunk > PL_FRAME_MAX - 16)
         chunk = PL_FRAME_MAX - 16;
-    while (q && c->jstate == J_SEND && c->wb.len - c->wb.off < WB_HIGH) {
+    while (c->job && c->jstate == J_SEND && c->wb.len - c->wb.off < WB_HIGH) {
+        struct jobq *q = c->job;
         if (c->jnext == q->j.length) {
             struct buf b = {0};
             put64(&b, q->j.file);
@@ -3251,6 +3320,14 @@ static uint64_t job_send(struct conn *c)
             put64(&b, pl_xxh_final(&c->jh));
             send_ctl(c, PLT_END, b.p, b.len);
             buf_free(&b);
+            if (job_can_pipe(c, q) && c->npipe_done < PIPE_JOBS_MAX) {
+                c->pipe_done[c->npipe_done].q = q;
+                c->pipe_done[c->npipe_done].sent = c->jsent;
+                c->npipe_done++;
+                c->job = NULL;
+                job_start(c); /* pack the next queued file directly behind PLT_END with zero RTT gap */
+                continue;
+            }
             c->jstate = J_WAITDONE;
             break;
         }
@@ -3584,7 +3661,9 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
         /* a file with more to send, not held by the bucket, and nothing left to write: fill the buffer again at
          * once (with data in the buffer the POLLOUT below wakes us when the socket drains) */
         if (c.up_state == UP_IDLE && c.settled && c.wb.len == c.wb.off &&
-            (full || qmore || (!bwait && c.job && c.jstate == J_SEND)))
+            (full || qmore || (!bwait && c.job && c.jstate == J_SEND) ||
+             (!c.job && !c.job_blocked && c.npipe_done < PIPE_JOBS_MAX &&
+              atomic_load_explicit(&l->njobs, memory_order_relaxed) > 0)))
             tmo = 0;
         if (c.up_state == UP_IDLE && c.settled && c.hp.active && !c.dead)
             tmo = 0; /* the next megabyte of a prefix */
@@ -3651,7 +3730,8 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
                             (c.up_state == UP_IDLE && c.settled &&
                              ((c.wb.len - c.wb.off < WB_HIGH &&
                                atomic_load_explicit(&l->qbytes, memory_order_seq_cst) > 0) ||
-                              (!c.job && atomic_load_explicit(&l->njobs, memory_order_seq_cst) > 0)));
+                              (!c.job && !c.job_blocked && c.npipe_done < PIPE_JOBS_MAX &&
+                               atomic_load_explicit(&l->njobs, memory_order_seq_cst) > 0)));
             if (need_wake) {
                 tmo = 0;
             } else if (qdl) { /* a queued frame's deadline */
@@ -3746,10 +3826,11 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
         }
     }
 
-    /* If an RDMA connection dropped unexpectedly within stable_ms (60 s) of settling, count against backoff (§5.3). */
+    /* If an RDMA connection dropped unexpectedly within stable_ms (60 s) of settling, count against backoff (§5.3),
+     * unless the peer's TCP anchor also closed/reset (normal process restart or SIGKILL, not a fabric/QP failure). */
     if (c.on_rdma && l->dialed && !atomic_load(&pl->closing) && !atomic_load(&l->stopped) && !reset_seen) {
         uint64_t stab = (uint64_t)(c.rcfg.stable_ms ? c.rcfg.stable_ms : 60000u) * MS;
-        if (!c.rdma_stable_reset && now_ns() - c.rdma_settled_ns < stab)
+        if (!c.rdma_stable_reset && now_ns() - c.rdma_settled_ns < stab && !plr_conn_peer_closed(c.t))
             up_record_fail(&c, PL_RDMA_FB_QP_ERROR);
     }
     up_cleanup(&c);
@@ -3805,6 +3886,22 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
             pthread_mutex_unlock(&l->mu);
         }
     }
+    for (int i = c.npipe_done - 1; i >= 0; i--) {
+        struct jobq *q = c.pipe_done[i].q;
+        if (atomic_load(&pl->closing)) {
+            job_done(pl, q, PL_E_CLOSED, c.pipe_done[i].sent);
+        } else {
+            pthread_mutex_lock(&l->mu);
+            q->next = l->jh;
+            l->jh = q;
+            if (!l->jt)
+                l->jt = q;
+            atomic_store_explicit(&l->njobs, atomic_load_explicit(&l->njobs, memory_order_relaxed) + 1,
+                                  memory_order_release);
+            pthread_mutex_unlock(&l->mu);
+        }
+    }
+    c.npipe_done = 0;
     if (peerlink_mutant == PL_MUT_CLOSEFIRST)
         c.t->ops->close(c.t);
     if (c.settled) {

@@ -252,11 +252,11 @@ static void dev_find_cm_ip(const char *dev_name, uint8_t port, int is_ib, uint8_
                 snprintf(dp, sizeof dp, "/sys/class/net/%s/dev_port", de->d_name);
                 if (read_sysfs_line(dp, dbuf, sizeof dbuf) == 0) {
                     if (port > 0 && atoi(dbuf) == (int)(port - 1)) {
-                        snprintf(ifname, sizeof ifname, "%s", de->d_name);
+                        snprintf(ifname, sizeof ifname, "%.*s", (int)(sizeof ifname - 1), de->d_name);
                         break;
                     }
                 } else if (!fallback[0]) {
-                    snprintf(fallback, sizeof fallback, "%s", de->d_name);
+                    snprintf(fallback, sizeof fallback, "%.*s", (int)(sizeof fallback - 1), de->d_name);
                 }
             }
             closedir(dir);

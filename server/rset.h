@@ -34,5 +34,7 @@ void rset_stamp(struct rvol *rv, struct repl_msg *m);
 void rset_cmd(struct rvol *rv, const struct cluster_volcmd *c, uint32_t from);
 /* 1 while a fast-disk OUT DROP_MEMBER (nomove) is holding repl_leave until set_version advances. rv->mu held. */
 int rset_drop_nomove(const struct rvol *rv);
+/* Appends any peer node IDs present in a pending next replica set (rv->set->next) into keep[*nkeep..cap). rv->mu held. */
+void rset_collect_peers(const struct rvol *rv, uint32_t *keep, uint32_t *nkeep, uint32_t cap, uint32_t self);
 
 #endif

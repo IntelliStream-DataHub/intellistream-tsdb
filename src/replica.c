@@ -1160,42 +1160,96 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
         return TSDB_ERR_INVALID; /* a part, or a COLD's .ec file */
     const bool trunc = eng_test_mutant == MUT_REPLICA_STAGE_TRUNC;
     uint64_t key = stage_key(name), xx = xxh64(buf, len, 0);
-    char sp[40], tp[48];
+    char sp[40], tp[64];
     stage_path(sp, sizeof sp, key);
-    snprintf(tp, sizeof tp, "stage_%016" PRIx64 ".tmp", key);
-    pthread_mutex_lock(&rp->stage_mu);
-    int rc = 0;
-    if (!trunc) {
-        rp_lock(rp);
-        const struct rstg *old = stg_find(rp, key);
-        if (old && old->size == len && old->xxh == xx)
-            rc = 1; /* staged already */
-        else if (old && stage_wanted(rp, key, old->size, old->xxh))
-            rc = TSDB_ERR_INVALID;
-        pthread_mutex_unlock(&rp->mu);
+    if (trunc) {
+        pthread_mutex_lock(&rp->stage_mu);
+        int rc = 0;
+        int fd = openat(db->dirfd, sp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0 || write_full(fd, buf, len) != 0 ||
+            (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC && tsdb_fdatasync(fd) != 0))
+            rc = TSDB_ERR_IO;
+        if (fd >= 0)
+            close(fd);
+        if (rc == 0 && db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC && tsdb_fsync(db->dirfd) != 0)
+            rc = TSDB_ERR_IO;
         if (rc) {
+            unlinkat(db->dirfd, sp, 0);
             pthread_mutex_unlock(&rp->stage_mu);
-            return rc == 1 ? 0 : rc;
+            return rc;
         }
-    }
-    int fd = openat(db->dirfd, trunc ? sp : tp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0 || write_full(fd, buf, len) != 0 ||
-        (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC && tsdb_fdatasync(fd) != 0))
-        rc = TSDB_ERR_IO;
-    if (fd >= 0)
-        close(fd);
-    if (rc == 0 && !trunc && renameat(db->dirfd, tp, db->dirfd, sp) != 0)
-        rc = TSDB_ERR_IO;
-    if (rc == 0 && db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC && tsdb_fsync(db->dirfd) != 0)
-        rc = TSDB_ERR_IO;
-    if (rc) {
-        unlinkat(db->dirfd, trunc ? sp : tp, 0); /* the name that held the old bytes is untouched (not so in place) */
+        rp_lock(rp);
+        rc = stg_put(rp, key, len, xx);
+        pthread_mutex_unlock(&rp->mu);
         pthread_mutex_unlock(&rp->stage_mu);
         return rc;
     }
+
+    /* Fast duplicate/conflict check only when stage_mu is uncontended (so a concurrent commit_prepare holding
+     * stage_mu always blocks replica_stage until prepare finishes, preserving awstage/nostagemu). */
+    if (pthread_mutex_trylock(&rp->stage_mu) == 0) {
+        rp_lock(rp);
+        const struct rstg *old0 = stg_find(rp, key);
+        int pre = 0;
+        if (old0 && old0->size == len && old0->xxh == xx)
+            pre = 1;
+        else if (old0 && stage_wanted(rp, key, old0->size, old0->xxh))
+            pre = TSDB_ERR_INVALID;
+        pthread_mutex_unlock(&rp->mu);
+        pthread_mutex_unlock(&rp->stage_mu);
+        if (pre)
+            return pre == 1 ? 0 : pre;
+    }
+
+    /* Write and fdatasync a unique per-call temp file OUTSIDE rp->stage_mu so concurrent stage workers on the same
+     * volume run full NVMe write/fdatasync I/O in parallel without serializing on one mutex. open_scan() sweeps any
+     * stage_*.tmp left by a crash. */
+    snprintf(tp, sizeof tp, "stage_%016" PRIx64 "_%u.tmp", key, atomic_fetch_add(&db->tmp_counter, 1));
+    int rc = 0;
+    struct stat st_tmp = {0};
+    int fd = openat(db->dirfd, tp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0 || write_full(fd, buf, len) != 0 ||
+        (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC && tsdb_fdatasync(fd) != 0) ||
+        fstat(fd, &st_tmp) != 0)
+        rc = TSDB_ERR_IO;
+    if (fd >= 0)
+        close(fd);
+    if (rc) {
+        unlinkat(db->dirfd, tp, 0);
+        return rc;
+    }
+
+    pthread_mutex_lock(&rp->stage_mu);
     rp_lock(rp);
-    rc = stg_put(rp, key, len, xx);
+    const struct rstg *old = stg_find(rp, key);
+    if (old && old->size == len && old->xxh == xx)
+        rc = 1; /* staged already by a concurrent worker */
+    else if (old && stage_wanted(rp, key, old->size, old->xxh))
+        rc = TSDB_ERR_INVALID;
     pthread_mutex_unlock(&rp->mu);
+    if (rc) {
+        unlinkat(db->dirfd, tp, 0);
+        pthread_mutex_unlock(&rp->stage_mu);
+        return rc == 1 ? 0 : rc;
+    }
+    if (renameat(db->dirfd, tp, db->dirfd, sp) != 0) {
+        unlinkat(db->dirfd, tp, 0);
+        pthread_mutex_unlock(&rp->stage_mu);
+        return TSDB_ERR_IO;
+    }
+    pthread_mutex_unlock(&rp->stage_mu);
+
+    if (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC && eng_sync_dir_nofail(db) != 0)
+        return TSDB_ERR_IO;
+    /* Record in rp->stg only if sp still names the inode we renamed into place (prevents an out-of-order stg_put
+     * if two concurrent callers staged different bytes under the same key). */
+    pthread_mutex_lock(&rp->stage_mu);
+    struct stat st_cur;
+    if (fstatat(db->dirfd, sp, &st_cur, AT_SYMLINK_NOFOLLOW) == 0 && st_cur.st_ino == st_tmp.st_ino) {
+        rp_lock(rp);
+        rc = stg_put(rp, key, len, xx);
+        pthread_mutex_unlock(&rp->mu);
+    }
     pthread_mutex_unlock(&rp->stage_mu);
     return rc;
 }
@@ -3511,27 +3565,37 @@ int eng_leader_file_open(eng *db, uint64_t pos, const char *name)
     return fd >= 0 ? fd : errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
 }
 
-static int leader_commit(eng *db, const struct jr_commit_arg *ja)
+void jr_stage_abort(eng *db, struct jr_staged *st)
 {
+    if (!st)
+        return;
+    if (st->keys)
+        leader_links_unlink(db, st->keys, st->n);
+    free(st->files);
+    free(st->keys);
+    memset(st, 0, sizeof *st);
+}
+
+int jr_stage_prepare(eng *db, part **ps, size_t n, struct jr_staged *out)
+{
+    memset(out, 0, sizeof *out);
     const struct jr_ops *jr = eng_jr(db);
-    if (ja->n == 0)
+    if (!jr || n == 0)
         return 0;
-    if (ja->n > MK_FILES_MAX)
+    if (n > MK_FILES_MAX)
         return TSDB_ERR_INVALID;
-    size_t cap = 0;
-    for (size_t i = 0; i < ja->n; i++)
-        cap += 24 + 8 + 64;
+    size_t cap = n * (24 + 8 + 64);
     uint8_t *files = malloc(cap);
-    uint64_t *keys = calloc(ja->n, sizeof *keys);
+    uint64_t *keys = calloc(n, sizeof *keys);
     if (!files || !keys) {
         free(files);
         free(keys);
         return TSDB_ERR_NOMEM;
     }
-    size_t len = 0;
+    size_t len = 0, linked = 0;
     int rc = 0;
-    for (size_t i = 0; i < ja->n && rc == 0; i++) {
-        part *p = ja->ps[i];
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        part *p = ps[i];
         if (!p->pending || !p->map) {
             rc = TSDB_ERR_INVALID; /* not a pending part */
             break;
@@ -3555,6 +3619,8 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
             unlinkat(db->dirfd, sp, 0); /* left by a marker whose append failed, or an earlier leadership */
             if (linkat(db->dirfd, p->pending, db->dirfd, sp, 0) != 0)
                 rc = TSDB_ERR_IO;
+            else
+                linked = i + 1;
         }
     }
     if (jr->ship_wait) {
@@ -3567,11 +3633,43 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
      * (design-cluster.md 6.3) it applies the marker from these, as any replica does from what it staged. */
     if (rc == 0 && eng_test_mutant != MUT_LEADER_NO_HARDLINK && eng_test_mutant != MUT_LEADER_LINK_NOSYNC /* planted: no sync */)
         rc = eng_sync_dir(db, "the links of a COMMIT's files");
-    if (rc == 0)
-        rc = leader_links_reserve(db, ja->n);
+    if (rc != 0) {
+        free(files);
+        leader_links_unlink(db, keys, linked);
+        free(keys);
+        return rc;
+    }
+    out->files = files;
+    out->files_len = len;
+    out->keys = keys;
+    out->n = linked;
+    return 0;
+}
+
+static int leader_commit(eng *db, const struct jr_commit_arg *ja)
+{
+    if (ja->n == 0)
+        return 0;
+    if (ja->n > MK_FILES_MAX)
+        return TSDB_ERR_INVALID;
+    struct jr_staged local = {0};
+    struct jr_staged *st = ja->staged;
+    if (!st) {
+        int rc = jr_stage_prepare(db, ja->ps, ja->n, &local);
+        if (rc != 0)
+            return rc;
+        st = &local;
+    }
+    uint8_t *files = st->files;
+    size_t len = st->files_len;
+    uint64_t *keys = st->keys;
+    size_t nkeys = st->n;
+    memset(st, 0, sizeof *st); /* leader_commit owns files/keys from here */
+
+    int rc = leader_links_reserve(db, ja->n);
     if (rc) {
         free(files);
-        leader_links_unlink(db, keys, ja->n);
+        leader_links_unlink(db, keys, nkeys);
         free(keys);
         return rc;
     }
@@ -3592,7 +3690,7 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
         leader_links_note(db, fno, &ln);
     if (!fno) {
         leader_links_release(db, ja->n);
-        leader_links_unlink(db, keys, ja->n); /* no marker names them */
+        leader_links_unlink(db, keys, nkeys); /* no marker names them */
     } /* else noted: in the log, they go with its segment */
     free(keys);
     if (rc)

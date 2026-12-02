@@ -946,6 +946,49 @@ size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, cha
     return k;
 }
 
+/* Process-wide cap on concurrent background merge_parts() across all open engines/volumes so a multi-volume
+ * cluster node does not run dozens of simultaneous merges that starve foreground ingest and NVMe I/O.
+ * Single-volume and small-core setups still run at least 4 concurrent merges (above default merge_threads=2). */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int active;
+    int limit;
+} g_merge_sem = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+static bool merge_slot_acquire(eng *db)
+{
+    pthread_mutex_lock(&g_merge_sem.mu);
+    if (!g_merge_sem.limit) {
+        tsdb_cond_init_mono(&g_merge_sem.cv);
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        int lim = (int)(ncpu > 0 ? ncpu / 10 : 4);
+        if (lim < 4)
+            lim = 4;
+        if (lim > 8)
+            lim = 8;
+        g_merge_sem.limit = lim;
+    }
+    while (g_merge_sem.active >= g_merge_sem.limit) {
+        if (atomic_load(&db->stop)) {
+            pthread_mutex_unlock(&g_merge_sem.mu);
+            return false;
+        }
+        tsdb_cond_timedwait_ms(&g_merge_sem.cv, &g_merge_sem.mu, 100);
+    }
+    g_merge_sem.active++;
+    pthread_mutex_unlock(&g_merge_sem.mu);
+    return true;
+}
+
+static void merge_slot_release(void)
+{
+    pthread_mutex_lock(&g_merge_sem.mu);
+    g_merge_sem.active--;
+    pthread_cond_signal(&g_merge_sem.cv);
+    pthread_mutex_unlock(&g_merge_sem.mu);
+}
+
 void *merge_thread_main(void *arg)
 {
     eng *db = arg;
@@ -1012,8 +1055,12 @@ void *merge_thread_main(void *arg)
             usleep(50000);
         if (fault_ms > 0)
             rc = TSDB_ERR_IO;
-        else
+        else if (!merge_slot_acquire(db))
+            rc = TSDB_ERR_STOPPED;
+        else {
             rc = merge_parts(db, sel, k, &out);
+            merge_slot_release();
+        }
         if (rc != 0 && rc != TSDB_ERR_STOPPED)
             fprintf(stderr, "tsdb: merge of %s..%s failed: %s\n", sel[0]->name, sel[k - 1]->name,
                     tsdb_strerror(rc));

@@ -2605,13 +2605,19 @@ static uint64_t ld_last(xport *x)
     return v;
 }
 
+static pthread_mutex_t xp_pump_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static int xp_pump(xport *x, uint64_t commit)
 {
+    pthread_mutex_lock(&xp_pump_mu);
     int rc = x->noship ? 0 : xp_ship_logs(x);
     if (rc == 0 && x->rep && !x->noapply)
         rc = replica_apply(x->rep, commit);
+    pthread_mutex_unlock(&xp_pump_mu);
     return rc;
 }
+
+static pthread_mutex_t xp_ship_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int xp_ship(void *ctx, eng *db, const char *name, const char *mname, uint64_t size)
 {
@@ -2620,13 +2626,16 @@ static int xp_ship(void *ctx, eng *db, const char *name, const char *mname, uint
     size_t len;
     if (read_file(db->dirfd, name, &b, &len) != 0 || len != size)
         return TSDB_ERR_IO;
+    int rc = 0;
+    if (x->rep && !x->withhold)
+        rc = replica_stage(x->rep, mname, b, len);
+    pthread_mutex_lock(&xp_ship_mu);
     free(x->held);
     x->held = b;
     x->held_len = len;
     snprintf(x->held_name, sizeof x->held_name, "%s", mname);
-    if (!x->rep || x->withhold)
-        return 0;
-    return replica_stage(x->rep, mname, b, len);
+    pthread_mutex_unlock(&xp_ship_mu);
+    return rc;
 }
 
 static int xp_wait(void *ctx, eng *db, uint64_t last)
@@ -2641,8 +2650,11 @@ static int xp_wait(void *ctx, eng *db, uint64_t last)
 static void xp_seg_done(void *ctx, eng *db, uint64_t seq)
 {
     (void)db, (void)seq;
-    if (!((xport *)ctx)->noship)
+    if (!((xport *)ctx)->noship) {
+        pthread_mutex_lock(&xp_pump_mu);
         xp_ship_logs(ctx); /* before the file goes */
+        pthread_mutex_unlock(&xp_pump_mu);
+    }
 }
 
 static int xp_admit(void *ctx, eng *db, uint64_t fno, uint32_t span)
@@ -5869,6 +5881,114 @@ static void case_leader_gate(void)
     xp_step(&x, "L1: the replica has what the leader committed");
     xp_stop(&x);
     printf("  a leader shows, acknowledges and flushes rows only up to its commit point\n");
+}
+
+/* Parallel bulk inserts on a replicated leader (Phase 1 outside jr_serial, Phase 2 commit under jr_serial):
+ * exercises concurrent overlapping & disjoint bulk inserts, concurrent small memtable writes, and a mid-flight
+ * partition class switch, verifying leader and replica agree on every single row. */
+struct pbulk_arg {
+    eng *db;
+    int tid;
+    uint32_t s[4];
+    int rc;
+};
+
+static void *pbulk_worker(void *arg)
+{
+    struct pbulk_arg *a = arg;
+    const size_t N = 5000;
+    uint32_t *ser = malloc(N * sizeof *ser);
+    int64_t *ts = malloc(N * sizeof *ts);
+    float *val = malloc(N * sizeof *val);
+    if (!ser || !ts || !val) {
+        free(ser);
+        free(ts);
+        free(val);
+        a->rc = TSDB_ERR_NOMEM;
+        return NULL;
+    }
+    for (int round = 0; round < 4 && a->rc == 0; round++) {
+        for (size_t i = 0; i < N; i++) {
+            /* Half overlapping timestamps across threads on s[0],s[1], half disjoint on s[2],s[3]. */
+            int which = (int)(i & 3u);
+            ser[i] = a->s[which];
+            if (which < 2)
+                ts[i] = T0 + (int64_t)((i / 4) * 1000LL) + (int64_t)round * 2000000LL;
+            else
+                ts[i] = T0 + (int64_t)((a->tid * 2000 + (int)(i / 4)) * 1000LL) + (int64_t)round * 10000000LL;
+            val[i] = (float)(a->tid * 1000 + round * 100 + (int)(i % 97));
+        }
+        a->rc = eng_insert(a->db, TSDB_FLOAT32, ser, ts, val, N);
+    }
+    free(ser);
+    free(ts);
+    free(val);
+    return NULL;
+}
+
+static void *psmall_worker(void *arg)
+{
+    struct pbulk_arg *a = arg;
+    uint32_t ser[8];
+    int64_t ts[8];
+    float val[8];
+    for (int round = 0; round < 40 && a->rc == 0; round++) {
+        for (int i = 0; i < 8; i++) {
+            ser[i] = a->s[i & 1];
+            ts[i] = T0 + (int64_t)((round * 8 + i) * 1000LL);
+            val[i] = -1000.0f - (float)(round * 8 + i);
+        }
+        a->rc = eng_insert(a->db, TSDB_FLOAT32, ser, ts, val, 8);
+    }
+    return NULL;
+}
+
+static void *pclass_worker(void *arg)
+{
+    struct pbulk_arg *a = arg;
+    usleep(5000);
+    a->rc = eng_class_switch(a->db, a->s[3], 2, NULL);
+    return NULL;
+}
+
+static void case_leader_parallel_bulk(void)
+{
+    xport x;
+    xp_start(&x, "lpar");
+    eng *ld = x.ld;
+    uint32_t s[4];
+    for (int i = 0; i < 4; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "pbulk_%d", i);
+        CHECK_EQ(eng_series(ld, nm, TSDB_FLOAT32, &s[i]), 0);
+        int64_t t = T0;
+        float v = 1.0f;
+        CHECK_EQ(eng_insert_series(ld, TSDB_FLOAT32, s[i], &t, &v, 1), 0);
+    }
+    CHECK_EQ(eng_flush(ld), 0);
+    xp_step(&x, "lpar: setup");
+    eng_leader_replay_floor(ld, ld->fno_next);
+
+    struct pbulk_arg args[6];
+    pthread_t th[6];
+    for (int i = 0; i < 6; i++) {
+        memset(&args[i], 0, sizeof args[i]);
+        args[i].db = ld;
+        args[i].tid = i;
+        memcpy(args[i].s, s, sizeof s);
+    }
+    for (int i = 0; i < 4; i++)
+        pthread_create(&th[i], NULL, pbulk_worker, &args[i]);
+    pthread_create(&th[4], NULL, psmall_worker, &args[4]);
+    pthread_create(&th[5], NULL, pclass_worker, &args[5]);
+    for (int i = 0; i < 6; i++) {
+        pthread_join(th[i], NULL);
+        CHECK_EQ(args[i].rc, 0);
+    }
+    CHECK_EQ(eng_check(ld), 0);
+    xp_step(&x, "lpar: concurrent parallel bulk + small writes + class switch agree");
+    xp_stop(&x);
+    printf("  concurrent replicated parallel bulk inserts, small writes and class switch match leader/replica\n");
 }
 
 /* L1b: a dictionary change on a leader (SERIES, STATE, RETENTION, CLASS) is a marker, the commit point, then the
@@ -9499,6 +9619,7 @@ int main(int argc, char **argv)
         case_leader_flusher_deposed();
         case_leader_guards();
         case_leader_abandon();
+        case_leader_parallel_bulk();
         case_delete_reopen_race();
         if (strcmp(getenv("TEST_REPLICA_LEADER_ONLY"), "power") == 0)
             case_leader_power();
@@ -9558,6 +9679,7 @@ int main(int argc, char **argv)
     case_restage();
     case_stage_damage();
     case_leader_gate();
+    case_leader_parallel_bulk();
     case_class_order();
     case_dict_commit();
     case_class_floor(0);

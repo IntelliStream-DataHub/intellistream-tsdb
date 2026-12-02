@@ -1128,6 +1128,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     db->opt.ntenants = 0;
     pthread_mutex_init(&db->fno_lock, NULL);
     pthread_mutex_init(&db->dir_sync_lock, NULL);
+    pthread_cond_init(&db->dir_sync_cv, NULL);
+    db->p2_grp = jr_p2_group_new();
     pthread_mutex_init(&db->feed_lock, NULL);
     tsdb_cond_init_mono(&db->feed_cv);
     db->fs_fd = -1;
@@ -1533,6 +1535,9 @@ int eng_close(eng *db)
     tlist_unref(db->tl);
     pthread_mutex_destroy(&db->fno_lock);
     pthread_mutex_destroy(&db->dir_sync_lock);
+    pthread_cond_destroy(&db->dir_sync_cv);
+    jr_p2_group_free(db->p2_grp);
+    db->p2_grp = NULL;
     pthread_mutex_destroy(&db->feed_lock);
     pthread_cond_destroy(&db->feed_cv);
     pthread_cond_destroy(&db->wal_cv);
@@ -1575,32 +1580,72 @@ static void removed_synced_to(eng *db, uint64_t removed)
     }
 }
 
-int eng_sync_dir(eng *db, const char *what)
+static int eng_sync_dir_impl(eng *db, const char *what, bool fail_on_err)
 {
     uint64_t removed = atomic_load(&db->wal_removed); /* unlinked before the fsync below */
     if (!db->opt.fsync) {
         int rc = eng_check(db);
         if (rc == 0) {
-            removed_synced_to(db, removed);
+            if (fail_on_err)
+                removed_synced_to(db, removed);
             pthread_mutex_lock(&db->dir_sync_lock);
-            atomic_store(&db->dsync_done, atomic_fetch_add(&db->dsync_started, 1) + 1);
+            uint64_t seq = ++db->dsync_want;
+            atomic_store(&db->dsync_started, seq);
+            atomic_store(&db->dsync_done, seq);
             pthread_mutex_unlock(&db->dir_sync_lock);
         }
         return rc;
     }
     pthread_mutex_lock(&db->dir_sync_lock);
-    uint64_t seq = atomic_fetch_add(&db->dsync_started, 1) + 1; /* covers every rename made before this point */
-    int rc = eng_check(db);
-    if (rc == 0 && tsdb_fsync(db->dirfd) != 0) {
-        eng_fail(db, what, errno);
-        rc = TSDB_ERR_IO;
+    uint64_t want = ++db->dsync_want; /* covers every rename/link made before this call */
+    int rc = 0;
+    while (atomic_load_explicit(&db->dsync_done, memory_order_acquire) < want) {
+        if (db->dsync_active) {
+            pthread_cond_wait(&db->dir_sync_cv, &db->dir_sync_lock);
+            if (eng_check(db)) {
+                rc = TSDB_ERR_IO;
+                break;
+            }
+            continue;
+        }
+        if (eng_check(db)) {
+            rc = TSDB_ERR_IO;
+            break;
+        }
+        uint64_t target = db->dsync_want;
+        atomic_store_explicit(&db->dsync_started, target, memory_order_release);
+        db->dsync_active = true;
+        pthread_mutex_unlock(&db->dir_sync_lock);
+
+        int fr = tsdb_fsync(db->dirfd);
+        int ferr = fr != 0 ? errno : 0;
+
+        pthread_mutex_lock(&db->dir_sync_lock);
+        db->dsync_active = false;
+        if (fr != 0) {
+            rc = TSDB_ERR_IO;
+            if (fail_on_err)
+                eng_fail(db, what, ferr);
+            pthread_cond_broadcast(&db->dir_sync_cv);
+            break;
+        }
+        atomic_store_explicit(&db->dsync_done, target, memory_order_release);
+        pthread_cond_broadcast(&db->dir_sync_cv);
     }
-    if (rc == 0)
-        atomic_store(&db->dsync_done, seq); /* in order: dir_sync_lock is held */
     pthread_mutex_unlock(&db->dir_sync_lock);
-    if (rc == 0)
+    if (rc == 0 && fail_on_err)
         removed_synced_to(db, removed);
     return rc;
+}
+
+int eng_sync_dir(eng *db, const char *what)
+{
+    return eng_sync_dir_impl(db, what, true);
+}
+
+int eng_sync_dir_nofail(eng *db)
+{
+    return eng_sync_dir_impl(db, NULL, false);
 }
 
 int eng_failed_msg(eng *db, char *msg, size_t len)
@@ -1739,6 +1784,8 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
             return TSDB_ERR_INVALID;
         return mem_insert(db, series, cs, ts, v, type_width(type), n, type);
     }
+    if (eng_jr(db) && ucls != -2 && !db->test_precommit && !db->test_midplace)
+        return insert_rows_leader_parallel(db, type, series, cs, ts, v, n, ucls, gen);
     /* small writes to these keys wait from here until the parts are published (lw_fence) */
     lw_fence f;
     if ((rc = lw_fence_rows(&f, series, cs, ts, n)) != 0)

@@ -330,3 +330,23 @@ int rset_drop_nomove(const struct rvol *rv)
 {
     return (rv && rv->set && rv->set->drop_nomove && ms_now() < rv->set->drop_nomove_until_ms) ? 1 : 0;
 }
+
+void rset_collect_peers(const struct rvol *rv, uint32_t *keep, uint32_t *nkeep, uint32_t cap, uint32_t self)
+{
+    if (!rv->set || !rv->set->pending)
+        return;
+    const struct cluster_vol_rec *r = &rv->set->next;
+    for (uint32_t k = 0; k < r->nrep && k < META_REPLICAS_MAX; k++) {
+        uint32_t id = r->rep[k].node;
+        if (!id || id == self)
+            continue;
+        int seen = 0;
+        for (uint32_t j = 0; j < *nkeep; j++)
+            if (keep[j] == id) {
+                seen = 1;
+                break;
+            }
+        if (!seen && *nkeep < cap)
+            keep[(*nkeep)++] = id;
+    }
+}

@@ -20774,6 +20774,8 @@ static void scen_removereplica(void)
     rows += set_write(c, id, &t, 2, 1);
     pause_server(R, 0);
     await_log_count(R, "this server's replica was removed from the replica set", 1, 20000);
+    await_log_count(L, "pruned data links to peer", 1, 10000);
+    await_log_count(R, "pruned data links to peer", 1, 10000);
     uint64_t t0 = now_ms();
     while (dir_has(R, "v1"))
         if (now_ms() - t0 > 20000)
@@ -20842,6 +20844,8 @@ static void scen_removesnap(void)
         die("remove: %s", res);
     await_member(0, "plant", R, 0, 2, 10000, &v);
     await_log_count(R, "this server's replica was removed from the replica set", 1, 20000);
+    await_log_count(L, "pruned data links to peer", 1, 10000);
+    await_log_count(R, "pruned data links to peer", 1, 10000);
     if (log_has(R, "snapshot installed"))
         die("server %d installed its snapshot before the removal: the test proves nothing", R);
     uint64_t t0 = now_ms();
@@ -34927,6 +34931,8 @@ static void scen_placeclass(void)
     snprintf(bad_cli, sizeof bad_cli, "health warn=mixed_stripe_class volume=%" PRIu32 " name=pc_samecls", vsame);
     if (!strstr(cli_out, "mixed_class 1") || !strstr(cli_out, want_cli))
         die("placeclass: `tsdb cluster status` missing mixed-class warning (%s):\n%s", want_cli, cli_out);
+    if (strstr(cli_out, "degraded 1"))
+        die("placeclass: mixed_stripe_class warning must not downgrade full-margin volume to degraded:\n%s", cli_out);
     if (strstr(cli_out, bad_cli))
         die("placeclass: `tsdb cluster status` falsely warned mixed-class for pc_samecls");
 

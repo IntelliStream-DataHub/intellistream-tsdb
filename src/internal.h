@@ -1666,11 +1666,19 @@ enum jr_kind {
     JR_RETENTION,  /* a retention limit was appended */
     JR_DICT,       /* a SERIES, STATE or CLASSES record was appended */
 };
+/* Pre-staged COMMIT payload built outside jr_serial (jr_stage_prepare) and consumed by leader_commit. */
+struct jr_staged {
+    uint8_t *files;
+    size_t files_len;
+    uint64_t *keys;
+    size_t n;
+};
 /* JR_COMMIT's `arg`: the pending parts of the insert, replace or delete (op: enum mk_op of marker.h). */
 struct jr_commit_arg {
     struct part **ps;
     size_t n;
     int op;
+    struct jr_staged *staged; /* optional: pre-shipped/hardlinked outside jr_serial; consumed by leader_commit */
 };
 /* The replicated backend (replica.c, "the leader side"; design-cluster.md 5.2): installed on a leader's engine by the
  * driver (tsdbd's cluster thread in R3, tests/test_replica.c here), NULL otherwise (then jr_intent does nothing).
@@ -2439,6 +2447,10 @@ struct eng {
     bool retiring;        /* eng_close keeps the names of the dictionaries (eng_retire) */
     pthread_mutex_t fail_lock; /* innermost; held only to fill fail_msg */
     pthread_mutex_t dir_sync_lock; /* eng_sync_dir; inside every lock but fail_lock */
+    pthread_cond_t dir_sync_cv;    /* group-commit waiters for eng_sync_dir */
+    uint64_t dsync_want;           /* highest dir-sync ticket requested under dir_sync_lock */
+    bool dsync_active;             /* true while one thread is executing tsdb_fsync(db->dirfd) */
+    struct jr_p2_group *p2_grp;    /* Phase 2 group-commit state for parallel leader bulk inserts (insert.c) */
     char fail_msg[256];
 
     latest_hook_fn lt_hook; /* test hook (tests/test_latest.c), NULL otherwise */
@@ -2478,6 +2490,8 @@ void eng_fail(struct eng *db, const char *what, int err);
  * So these fsyncs take turns, and none succeeds once the engine has failed:
  * a 0 means every entry named before the call is durable. */
 int eng_sync_dir(struct eng *db, const char *what);
+/* Group-committed directory fsync that returns TSDB_ERR_IO without calling eng_fail (for replica_stage). */
+int eng_sync_dir_nofail(struct eng *db);
 /* TSDB_ERR_IO once the engine has failed, else 0. */
 static inline int eng_check(struct eng *db)
 {
@@ -2591,6 +2605,12 @@ bool merge_commit_locked(struct eng *db, part **src, size_t k, part *out, int rc
 int insert_rows(struct eng *db, int type, const uint32_t *series, uint32_t const_series, const int64_t *ts,
                 const void *v, size_t n, uint64_t wal_seq, part_list *collect, bool refuse, int ucls,
                 const uint64_t *gen, struct lw_fence *fence);
+/* Replicated leader parallel bulk insert: runs sort/encode/write/ship/stage outside jr_serial, then acquires
+ * lw_enter(jr_serial) only for memtable flush (if pending), MK_COMMIT append+quorum wait, and parts_commit. */
+int insert_rows_leader_parallel(struct eng *db, int type, const uint32_t *series, uint32_t const_series,
+                                const int64_t *ts, const void *v, size_t n, int ucls, uint64_t gen);
+int jr_stage_prepare(struct eng *db, struct part **ps, size_t n, struct jr_staged *out);
+void jr_stage_abort(struct eng *db, struct jr_staged *st);
 
 /* Last write wins in real time (memtable.c). Memtable rows rank above every part, so a small write to a key of a
  * large insert, replace or delete must not be acknowledged while that write is between its memtable flush and its
@@ -2633,6 +2653,13 @@ bool lw_enter(struct eng *db, lw_fence *f); /* returns whether the memtable hold
 void jr_serial_lock(struct eng *db);         /* in the order the callers came (a ticket), never a thread's again first */
 void jr_serial_unlock(struct eng *db);
 void lw_leave(struct eng *db, lw_fence *f);
+/* Batch variants for Phase 2 group commit: caller already holds jr_serial_lock; each thread frees its own fence with
+ * lw_fence_free() after lw_leave_batch() so __thread lw_table_put() runs on the owning thread. */
+bool lw_enter_batch(struct eng *db, lw_fence **fs, size_t n);
+void lw_leave_batch(struct eng *db, lw_fence **fs, size_t n);
+void lw_fence_free(lw_fence *f);
+struct jr_p2_group *jr_p2_group_new(void);
+void jr_p2_group_free(struct jr_p2_group *g);
 int part_list_push(part_list *l, part *p);
 int parts_publish(struct eng *db, part **ps, size_t n);
 

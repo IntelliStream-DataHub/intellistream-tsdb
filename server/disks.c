@@ -100,6 +100,7 @@ struct disk_entry {
     int usage_have;
     uint64_t usage_raw_size;     /* raw statvfs total bytes */
     uint64_t usage_fs_used;      /* raw statvfs (f_blocks - f_bavail) * unit */
+    uint64_t usage_fs_overhead;  /* observed baseline FS overhead (XFS/ext4 AG/journal/reserved) while chunks walked exact */
     uint64_t usage_raw_young;    /* raw pure young data: active WAL, young parts, metadata */
     uint64_t usage_raw_retained; /* raw retained WAL segments (E29) */
     uint64_t usage_raw_retired;  /* raw retired settle parts (settle_keep_s, E26) */
@@ -3727,6 +3728,7 @@ struct raw_disk_uses {
     uint64_t local;
     uint64_t index;
     uint64_t chunks;
+    int chunks_exact; /* 1 when chunks was counted directly (walk_dir_bytes_capped did not hit cap) */
 };
 
 static int has_suffix(const char *s, const char *suf)
@@ -3824,10 +3826,15 @@ static void walk_vol_dir(int parent_fd, const char *dname, struct raw_disk_uses 
         free(wals);
 }
 
-static uint64_t walk_dir_bytes(const char *path, int depth)
+static uint64_t walk_dir_bytes_capped(const char *path, int depth, uint32_t *rem, int *exact)
 {
     if (!path || !*path || depth > 3)
         return 0;
+    if (rem && *rem == 0) {
+        if (exact)
+            *exact = 0;
+        return 0;
+    }
     int dfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0)
         return 0;
@@ -3841,16 +3848,28 @@ static uint64_t walk_dir_bytes(const char *path, int depth)
         const char *nm = e->d_name;
         if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')))
             continue;
+        if (rem) {
+            if (*rem == 0) {
+                if (exact)
+                    *exact = 0;
+                break;
+            }
+            (*rem)--;
+        }
         struct stat st;
         if (fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0)
             continue;
         if (S_ISREG(st.st_mode)) {
+            if (depth == 0 && (strcmp(nm, "META") == 0 || strcmp(nm, "META.tmp") == 0))
+                continue;
             if (st.st_size > 0)
                 sum = sat_add64(sum, (uint64_t)st.st_size);
         } else if (S_ISDIR(st.st_mode) && depth < 3) {
             char sub[PATH_MAX];
             if (snprintf(sub, sizeof sub, "%s/%s", path, nm) < (int)sizeof sub)
-                sum = sat_add64(sum, walk_dir_bytes(sub, depth + 1));
+                sum = sat_add64(sum, walk_dir_bytes_capped(sub, depth + 1, rem, exact));
+            if (exact && !*exact)
+                break;
         }
     }
     closedir(dir);
@@ -3858,7 +3877,7 @@ static uint64_t walk_dir_bytes(const char *path, int depth)
 }
 
 static void walk_disk_raw(const char *path, uint8_t uses, int has_chunks, const char *chunks_path, int allow_shared,
-                          struct raw_disk_uses *u)
+                          uint64_t fs_overhead, struct raw_disk_uses *u)
 {
     memset(u, 0, sizeof *u);
     struct statvfs sv;
@@ -3895,14 +3914,29 @@ static void walk_disk_raw(const char *path, uint8_t uses, int has_chunks, const 
     }
     if (has_chunks && chunks_path && chunks_path[0]) {
         if (!allow_shared) {
-            /* Dedicated disk (production): derive chunk bytes in O(1) from statvfs fs_used minus walked young-tier
-             * bytes instead of walking potentially millions of chunk files every 10 s. */
-            uint64_t non_chunk = sat_add64(sat_add64(u->young, u->retained),
-                                           sat_add64(sat_add64(u->retired, u->local), u->index));
-            u->chunks = u->fs_used > non_chunk ? u->fs_used - non_chunk : 0;
+            /* Dedicated disk (production): walk directly while the chunk store is small (<= 4096 entries, ~1-2 ms)
+             * so empty/small XFS/ext4 disks never attribute filesystem metadata overhead to chunk_bytes. Once a disk
+             * holds > 4096 entries, fall back to O(1) statvfs derivation minus walked young bytes and baseline FS
+             * overhead so we never scan millions of chunk files every 10 s. */
+            uint32_t rem = 4096;
+            int exact = 1;
+            uint64_t cb = walk_dir_bytes_capped(chunks_path, 0, &rem, &exact);
+            if (exact) {
+                u->chunks = cb;
+                u->chunks_exact = 1;
+            } else {
+                uint64_t non_chunk = sat_add64(sat_add64(u->young, u->retained),
+                                               sat_add64(sat_add64(u->retired, u->local), u->index));
+                uint64_t base = sat_add64(non_chunk, fs_overhead);
+                u->chunks = u->fs_used > base ? u->fs_used - base : 0;
+                u->chunks_exact = 0;
+            }
         } else {
-            u->chunks = walk_dir_bytes(chunks_path, 0);
+            u->chunks = walk_dir_bytes_capped(chunks_path, 0, NULL, NULL);
+            u->chunks_exact = 1;
         }
+    } else {
+        u->chunks_exact = 1;
     }
 }
 
@@ -4040,6 +4074,7 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
 #endif
     uint8_t uses = 0;
     uint8_t store_id[16];
+    uint64_t fs_overhead = 0;
     int eligible = 0;
 
     pthread_mutex_lock(&g_mu);
@@ -4050,6 +4085,7 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
             memcmp(d->meta.store_id, w->store_id, 16) == 0) {
             allow_shared = G.allow_shared;
             has_chunks = d->has_chunks;
+            fs_overhead = d->usage_fs_overhead;
 #ifdef TSDB_TEST_HOOKS
             eff_class = d->effective_class;
 #endif
@@ -4064,7 +4100,7 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
 
     /* Walk this single disk off g_mu and off any engine lock. */
     struct raw_disk_uses ru;
-    walk_disk_raw(w->path, uses, has_chunks, w->chunks_path, allow_shared, &ru);
+    walk_disk_raw(w->path, uses, has_chunks, w->chunks_path, allow_shared, fs_overhead, &ru);
 
 #ifdef TSDB_TEST_HOOKS
     uint8_t sids1[1][16];
@@ -4141,31 +4177,42 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
         has_ov = 1;
     }
 #endif
+    /* Record baseline FS overhead (XFS/ext4 AG/journal/reserved blocks) while chunk counts are exact so a later
+     * >4096-entry O(1) fallback subtracts it instead of misattributing FS metadata to chunk_bytes. */
+    if (!allow_shared && !has_ov && ru.chunks_exact) {
+        uint64_t walked = sat_add64(raw_young_total, ru.chunks);
+        d->usage_fs_overhead = ru.fs_used > walked ? ru.fs_used - walked : 0;
+    }
+
     /* On a dedicated real disk (not --allow-shared-device and no test override), include real filesystem overhead
-     * (statvfs fs_used) so ENOSPC can never arrive before young_high_pct. */
+     * (statvfs fs_used) in watermark/FULL enforcement so ENOSPC can never arrive before young_high_pct, while keeping
+     * reported eff_young/eff_chunks equal to actual TSDB data bytes. */
+    uint64_t thr_young = eff_young;
+    uint64_t thr_chunks = eff_chunks;
     if (!allow_shared && !has_ov) {
         if ((d->uses & META_DISK_USE_LOG) && !(d->uses & META_DISK_USE_CHUNK)) {
-            if (ru.fs_used > eff_young)
-                eff_young = ru.fs_used;
+            if (ru.fs_used > thr_young)
+                thr_young = ru.fs_used;
         } else if ((d->uses & META_DISK_USE_LOG) && (d->uses & META_DISK_USE_CHUNK)) {
-            uint64_t non_chunk = ru.fs_used > eff_chunks ? ru.fs_used - eff_chunks : 0;
-            if (non_chunk > eff_young)
-                eff_young = non_chunk;
+            uint64_t non_chunk = ru.fs_used > thr_chunks ? ru.fs_used - thr_chunks : 0;
+            if (non_chunk > thr_young)
+                thr_young = non_chunk;
         } else if (d->uses & META_DISK_USE_CHUNK) {
-            if (ru.fs_used > eff_chunks)
-                eff_chunks = ru.fs_used;
+            if (ru.fs_used > thr_chunks)
+                thr_chunks = ru.fs_used;
         }
     }
 
     uint64_t peak_7d = update_peak_7d_locked(d, eff_young, now_hr);
     int shared = (d->uses & META_DISK_USE_LOG) && (d->uses & META_DISK_USE_CHUNK);
     uint64_t young_room = shared ? (eff_size > eff_chunks ? eff_size - eff_chunks : 0) : eff_size;
+    uint64_t thr_young_room = shared ? (eff_size > thr_chunks ? eff_size - thr_chunks : 0) : eff_size;
     uint64_t ypct = (d->uses & META_DISK_USE_LOG)
-                        ? (young_room > 0 ? (uint64_t)(((__uint128_t)eff_young * 100u) / young_room) : 100u)
+                        ? (thr_young_room > 0 ? (uint64_t)(((__uint128_t)thr_young * 100u) / thr_young_room) : 100u)
                         : 0u;
     if (ypct > 100u)
         ypct = 100u;
-    uint64_t cppm = eff_size > 0 ? (uint64_t)(((__uint128_t)eff_chunks * 1000000ull) / eff_size) : 1000000ull;
+    uint64_t cppm = eff_size > 0 ? (uint64_t)(((__uint128_t)thr_chunks * 1000000ull) / eff_size) : 1000000ull;
     if (cppm > 1000000ull)
         cppm = 1000000ull;
     uint64_t cpct = cppm / 10000ull;
@@ -4194,7 +4241,7 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
             uint64_t p2 = peak_7d > (UINT64_MAX / 2u) ? UINT64_MAX : peak_7d * 2u;
             if (p2 > reserve)
                 reserve = p2;
-            if (eff_size <= eff_chunks || (eff_size - eff_chunks) < reserve)
+            if (eff_size <= thr_chunks || (eff_size - thr_chunks) < reserve)
                 chunk_full = 1;
         }
         if (cppm >= 950000ull)
