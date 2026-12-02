@@ -1748,6 +1748,8 @@ int chunk_wr_commit(chunk_wr *w)
     if (take_oid)
         chunk_be_oid_lock(be, w->id.volume, w->id.oid);
     if (st->raw) {
+        uint8_t pre_hash[32];
+        chunk_raw_hash_img(w->raw_buf, w->raw_cap, pre_hash);
         pthread_mutex_lock(&st->mu);
         vol_state *v;
         if (atomic_load(&st->failed) || chunk_raw_failed(st->raw))
@@ -1756,7 +1758,8 @@ int chunk_wr_commit(chunk_wr *w)
                  chunk_mutant != CHUNK_MUT_NOFENCE)
             rc = CHUNK_ERR_FENCED;
         if (rc == 0)
-            rc = chunk_raw_put_append(st->raw, w->id.volume, &w->h, w->raw_buf, w->raw_cap, w->replace_only);
+            rc = chunk_raw_put_append(st->raw, w->id.volume, &w->h, w->raw_buf, w->raw_cap, pre_hash,
+                                      w->replace_only);
         pthread_mutex_unlock(&st->mu);
         if (rc == 0 && chunk_raw_sync(st->raw) != 0) {
             store_fail(st, "raw sync after a chunk was appended", EIO);
@@ -3039,6 +3042,22 @@ static const char *down_reason(int rc)
     }
 }
 
+typedef struct be_preopen_arg {
+    const char *path;
+    const uint8_t *expect_id;
+    bool ro;
+    chunk_store *st;
+    int rc;
+} be_preopen_arg;
+
+static void *be_preopen_fn(void *vp)
+{
+    be_preopen_arg *a = vp;
+    a->rc = a->ro ? chunk_store_open_ro_quiet(a->path, a->expect_id, &a->st)
+                  : chunk_store_open_quiet(a->path, a->expect_id, &a->st);
+    return NULL;
+}
+
 int chunk_be_open2(chunk_backend **out, const char *const *paths, int n, const uint8_t *ids, const chunk_be_opts *o)
 {
     if (n < 1)
@@ -3079,6 +3098,47 @@ int chunk_be_open2(chunk_backend **out, const char *const *paths, int n, const u
     atomic_init(&be->n, rc == 0 ? n : 0); /* chunk_be_close closes what is open (NULL for the stores not opened) */
     int rcs[64]; /* why a store is down, for the message when too few are up */
     int up = 0;
+
+    /* Pre-open distinct raw stores in parallel so multi-disk startup scales with drive count
+     * while preserving exact sequential validation, deduplication, and error ordering below. */
+    be_preopen_arg pre[64];
+    bool pre_used[64] = {false};
+    bool did_preopen = false;
+    if (rc == 0 && n >= 2 && n <= 64) {
+        int nraw = 0;
+        bool dup_path = false;
+        for (int i = 0; i < n; i++) {
+            if (!paths[i])
+                continue;
+            if (chunk_raw_is_path(paths[i]))
+                nraw++;
+            for (int j = 0; j < i; j++)
+                if (paths[j] && strcmp(paths[i], paths[j]) == 0)
+                    dup_path = true;
+        }
+        if (nraw >= 2 && !dup_path) {
+            pthread_t th[64];
+            bool spawned[64] = {false};
+            for (int i = 0; i < n; i++) {
+                pre[i] = (be_preopen_arg){
+                    .path = paths[i],
+                    .expect_id = ids ? ids + 16 * i : NULL,
+                    .ro = ro,
+                };
+                if (paths[i] && chunk_raw_is_path(paths[i])) {
+                    if (pthread_create(&th[i], NULL, be_preopen_fn, &pre[i]) == 0) {
+                        spawned[i] = true;
+                        pre_used[i] = true;
+                    }
+                }
+            }
+            for (int i = 0; i < n; i++)
+                if (spawned[i])
+                    pthread_join(th[i], NULL);
+            did_preopen = true;
+        }
+    }
+
     for (int i = 0; i < n && rc == 0; i++) {
         if (i < 64)
             rcs[i] = 0;
@@ -3092,8 +3152,16 @@ int chunk_be_open2(chunk_backend **out, const char *const *paths, int n, const u
             continue; /* down: the index stays */
         }
         chunk_store *st = NULL;
-        int r = ro ? chunk_store_open_ro_quiet(paths[i], ids ? ids + 16 * i : NULL, &st)
+        int r;
+        if (did_preopen && pre_used[i]) {
+            st = pre[i].st;
+            r = pre[i].rc;
+            pre[i].st = NULL;
+            pre_used[i] = false;
+        } else {
+            r = ro ? chunk_store_open_ro_quiet(paths[i], ids ? ids + 16 * i : NULL, &st)
                    : chunk_store_open_quiet(paths[i], ids ? ids + 16 * i : NULL, &st);
+        }
         if (r == CHUNK_ERR_STORE_ID && chunk_mutant == CHUNK_MUT_OPEN_ID_UP) /* planted: any disk will do */
             r = ro ? chunk_store_open_ro_quiet(paths[i], NULL, &st) : chunk_store_open_quiet(paths[i], NULL, &st);
         if (r == CHUNK_ERR_BUSY && chunk_mutant == CHUNK_MUT_OPEN_BUSY_DOWN) /* planted: another owner's store is down */
@@ -3126,6 +3194,11 @@ int chunk_be_open2(chunk_backend **out, const char *const *paths, int n, const u
             rcs[i] = r;
         fprintf(stderr, "tsdb: chunk backend: store %d (%s) is %s: %s\n", i, paths[i], chunk_store_state_name(ds),
                 down_reason(r));
+    }
+    if (did_preopen) {
+        for (int i = 0; i < n; i++)
+            if (pre_used[i] && pre[i].st)
+                chunk_store_close(pre[i].st);
     }
     int need = o ? o->min_up : up; /* NULL or strict: every store that was named must open (what chunk_be_open means) */
     if (strict) {
@@ -3826,6 +3899,26 @@ static int put_cell(void *ctx, unsigned pos, uint64_t idx, const uint8_t *data, 
     chunk_wr *w = ((put_ctx *)ctx)->w[pos];
     return w ? chunk_wr_cell_trusted(w, data, len, sum) : 0;
 }
+
+typedef struct put_commit_task {
+    chunk_rjob job;
+    chunk_wr *w;
+    int rc;
+    pthread_mutex_t *mu;
+    pthread_cond_t *cv;
+    unsigned *left;
+} put_commit_task;
+
+static void put_commit_work(void *arg)
+{
+    put_commit_task *t = arg;
+    t->rc = chunk_wr_commit(t->w);
+    pthread_mutex_lock(t->mu);
+    (*t->left)--;
+    if (*t->left == 0)
+        pthread_cond_signal(t->cv);
+    pthread_mutex_unlock(t->mu);
+}
 #endif
 
 int chunk_be_put_stream(chunk_backend *be, uint32_t volume, const uint8_t vuuid[16], const uint8_t oid[16],
@@ -3879,6 +3972,64 @@ int chunk_be_put_stream(chunk_backend *be, uint32_t volume, const uint8_t vuuid[
         free(elig);
     if (rc == 0)
         rc = chunk_encode_stream(g, src, put_cell, &pc, sums_out);
+    /* For multi-store raw puts, commit all positions concurrently through the backend's I/O
+     * worker pool so BLAKE3, O_DIRECT pwrite, and fdatasync overlap across all k+m drives. */
+    unsigned nraw_wr = 0;
+    if (rc == 0 && np >= 2) {
+        for (unsigned p = 0; p < np; p++)
+            if (pc.w[p] && pc.w[p]->st->raw)
+                nraw_wr++;
+    }
+    if (rc == 0 && nraw_wr >= 2) {
+        put_commit_task tasks[CHUNK_POS_MAX];
+        bool inline_run[CHUNK_POS_MAX] = {false};
+        unsigned active[CHUNK_POS_MAX], nact = 0;
+        for (unsigned p = 0; p < np; p++)
+            if (pc.w[p])
+                active[nact++] = p;
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        unsigned left = nact > 0 ? nact - 1 : 0;
+        for (unsigned i = 0; i < nact; i++) {
+            unsigned p = active[i];
+            tasks[i].w = pc.w[p];
+            pc.w[p] = NULL;
+            tasks[i].rc = 0;
+            tasks[i].mu = &mu;
+            tasks[i].cv = &cv;
+            tasks[i].left = &left;
+            tasks[i].job.fn = NULL;
+            tasks[i].job.arg = &tasks[i];
+            tasks[i].job.next = NULL;
+        }
+        inline_run[0] = true;
+        unsigned failed_sub = 0;
+        for (unsigned i = 1; i < nact; i++) {
+            tasks[i].job.fn = put_commit_work;
+            if (chunk_rpool_submit(be, &tasks[i].job) != 0) {
+                inline_run[i] = true;
+                failed_sub++;
+            }
+        }
+        if (failed_sub > 0) {
+            pthread_mutex_lock(&mu);
+            left -= failed_sub;
+            pthread_mutex_unlock(&mu);
+        }
+        for (unsigned i = 0; i < nact; i++)
+            if (inline_run[i])
+                tasks[i].rc = chunk_wr_commit(tasks[i].w);
+        pthread_mutex_lock(&mu);
+        while (left > 0)
+            pthread_cond_wait(&cv, &mu);
+        pthread_mutex_unlock(&mu);
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+        for (unsigned i = 0; i < nact; i++)
+            if (tasks[i].rc != 0 && rc == 0)
+                rc = tasks[i].rc;
+        return rc;
+    }
     for (unsigned p = 0; p < np; p++) {
         if (!pc.w[p])
             continue;

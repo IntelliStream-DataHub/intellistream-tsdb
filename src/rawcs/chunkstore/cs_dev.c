@@ -2041,7 +2041,7 @@ iso_err cs_close(cs_device *dev)
  * trashed chunk, plan 28z-v) write a new record over it, and are counted apart. A retable (plan
  * mf13) is a repair of a record whose sub-block table rotted, written only over the record the
  * read that found the rot read (`expect_blk`, compared under the lock): see cs_retable. */
-enum { STORE_PUT = 0, STORE_REPAIR = 1, STORE_RESTORE = 2, STORE_RETABLE = 3 };
+enum { STORE_PUT = 0, STORE_REPAIR = 1, STORE_RESTORE = 2, STORE_RETABLE = 3, STORE_REPAIR_NOSUBTAB = 4 };
 
 static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
 			   const iso_hash *hash, iso_compress_codec codec, int level, uint32_t ulen,
@@ -2071,23 +2071,17 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 	uint8_t *tab = NULL;
 	size_t tab_len = 0;
 	bool unproven = false;
-	unsigned shift = cs_subtab_shift(len, dev->geom.block_size);
-	if (shift) {
-		tab = iso_xmalloc(cs_subtab_size(len, shift));
-		tab_len = cs_subtab_build(buf, len, shift, hash, tab);
-		unproven = tab_len == 0;
-	} else if (len > (1u << CS_SUBTAB_MIN_SHIFT) && hash != &computed) {
-		/* Over one sub-block, but the record's padding cannot hold the table: about 3 % of
-		 * 64-byte-aligned shard lengths (2 of the 64 residues mod 4096 leave 0 or 64 bytes).
-		 * Proven by a plain hash all the same, at the price its neighbours one length over pay
-		 * for their table, so that every payload over one sub-block is proven or refused, as
-		 * cs.h says (#709, the review of mf13, R3-1). A hash computed just above from
-		 * `buf` proves nothing and is not taken again. A trash restore passes the record's
-		 * own verified hash and so pays this pass once more than it needs; it is rare and
-		 * left as it is (R4-N2). */
-		iso_hash got;
-		iso_hash_buf(&got, buf, len);
-		unproven = !iso_hash_eq(&got, hash);
+	if (kind != STORE_REPAIR_NOSUBTAB) {
+		unsigned shift = cs_subtab_shift(len, dev->geom.block_size);
+		if (shift) {
+			tab = iso_xmalloc(cs_subtab_size(len, shift));
+			tab_len = cs_subtab_build(buf, len, shift, hash, tab);
+			unproven = tab_len == 0;
+		} else if (len > (1u << CS_SUBTAB_MIN_SHIFT) && hash != &computed) {
+			iso_hash got;
+			iso_hash_buf(&got, buf, len);
+			unproven = !iso_hash_eq(&got, hash);
+		}
 	}
 
 	cs_dev_lock(dev);
@@ -2263,7 +2257,7 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 		cs_segtab_add_live(&dev->segtab, seg, (int64_t)len);
 
 	dev->stats.puts++;
-	if (kind == STORE_REPAIR || kind == STORE_RETABLE)
+	if (kind == STORE_REPAIR || kind == STORE_REPAIR_NOSUBTAB || kind == STORE_RETABLE)
 		dev->stats.repairs++;
 	else if (kind == STORE_RESTORE)
 		cs_trash_mark_restore(dev);
@@ -2301,6 +2295,13 @@ iso_err cs_repair(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32
 		  uint64_t *wseq)
 {
 	return store_chunk(dev, id, buf, len, hash, codec, level, ulen, STORE_REPAIR, 0, wseq);
+}
+
+iso_err cs_repair_nosubtab(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
+			   const iso_hash *hash, uint64_t *wseq)
+{
+	return store_chunk(dev, id, buf, len, hash, ISO_COMPRESS_NONE, 0, len,
+			   STORE_REPAIR_NOSUBTAB, 0, wseq);
 }
 
 /* `view` NULL: the payload copied into `buf`, which holds `*len`. Otherwise `*view` is pointed at

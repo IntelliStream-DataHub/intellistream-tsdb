@@ -1557,10 +1557,10 @@ iso_err cs_log_append_tail(cs_device *dev, cs_rec_header *hdr, const void *paylo
 	if (rc != ISO_OK)
 		return rc;
 
-	/* Zero the whole buffer first: the tail past the payload is written to the device and is
-	 * covered by nothing, so leaving it as whatever the last record put there would leak the
-	 * previous chunk's bytes into the padding of this one. */
-	memset(dev->iobuf, 0, padded);
+	/* Zero only the padding bytes not overwritten by hdr/payload/tail so no prior chunk bytes
+	 * leak into on-disk padding without paying a full-payload memset pass. */
+	if (sizeof *hdr < CS_REC_HDR_SIZE)
+		memset(dev->iobuf + sizeof *hdr, 0, CS_REC_HDR_SIZE - sizeof *hdr);
 	memcpy(dev->iobuf, hdr, sizeof *hdr);
 	if (payload_len)
 		memcpy(dev->iobuf + CS_REC_HDR_SIZE, payload, payload_len);
@@ -1568,6 +1568,9 @@ iso_err cs_log_append_tail(cs_device *dev, cs_rec_header *hdr, const void *paylo
 		ISO_ASSERT(CS_REC_HDR_SIZE + (size_t)payload_len + tail_len <= padded);
 		memcpy(dev->iobuf + CS_REC_HDR_SIZE + payload_len, tail, tail_len);
 	}
+	size_t used_end = CS_REC_HDR_SIZE + (size_t)payload_len + tail_len;
+	if (used_end < padded)
+		memset(dev->iobuf + used_end, 0, padded - used_end);
 
 	rc = cs_io_write(dev->io, dev->iobuf, padded, cs_geom_block_off(&dev->geom, at));
 	if (rc != ISO_OK) {

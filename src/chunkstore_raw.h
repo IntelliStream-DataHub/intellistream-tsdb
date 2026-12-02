@@ -77,11 +77,14 @@ bool chunk_raw_exists(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
 bool chunk_raw_cat_lookup(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
                           uint8_t vuuid_out[16], uint64_t *epoch_out, uint64_t *size_out);
 
+/* Precompute the BLAKE3 record digest outside store locks for single-piece chunk_raw_put_append. */
+void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32]);
 /* Append a complete chunk image (header + cells + sums + footer) without final cs_sync.
  * Continuation pieces (when img_len > max_chunk_bytes) are written and synced first so piece 0
- * commits atomically. Caller calls chunk_raw_sync() outside st->mu for group commit. */
+ * commits atomically. pre_hash (optional 32-byte BLAKE3 of img[0..img_len)) avoids hashing under
+ * st->mu. Caller calls chunk_raw_sync() outside st->mu for group commit. */
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
-                         const uint8_t *img, size_t img_len, bool replace_only);
+                         const uint8_t *img, size_t img_len, const uint8_t *pre_hash, bool replace_only);
 /* Make all appended puts/deletes durable. */
 int chunk_raw_sync(chunk_raw_store *rs);
 

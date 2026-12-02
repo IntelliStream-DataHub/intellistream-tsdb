@@ -51,6 +51,12 @@ int chunk_store_test_flip(chunk_store *st, const chunk_ident *id); /* test hook:
 
 /* A backend's lazy joinable I/O worker pool (chunkread.c), torn down in chunk_be_close. */
 typedef struct chunk_rpool chunk_rpool;
+typedef struct chunk_rjob {
+    void (*fn)(void *);
+    void *arg;
+    struct chunk_rjob *next;
+} chunk_rjob;
+int chunk_rpool_submit(chunk_backend *be, chunk_rjob *j);
 void chunk_rpool_destroy(chunk_rpool *p);
 
 /* Local (volume, oid, pos) -> store index entry in chunk_backend (R13 r13-lmove, §15.3). */

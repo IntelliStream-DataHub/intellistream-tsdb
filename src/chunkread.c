@@ -39,19 +39,13 @@
 /* Bounded joinable I/O worker pool owned by chunk_backend (lazily initialized on first multi-chunk parallel read,
  * drained and pthread_join()'d in chunk_be_close()). Never spawns threads for single-chunk reads; falls back inline
  * when saturated, stopping, or forked. */
-#define CR_POOL_MAX 8
+#define CR_POOL_MAX 16
 #define CR_PAR_MIN_BYTES (32u << 10)
-
-typedef struct cr_job {
-    void (*fn)(void *);
-    void *arg;
-    struct cr_job *next;
-} cr_job;
 
 struct chunk_rpool {
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    cr_job *head, *tail;
+    chunk_rjob *head, *tail;
     int busy, queued, nthreads;
     bool stopping;
     pid_t pid;
@@ -66,7 +60,7 @@ static void *cr_pool_worker_main(void *arg)
         while (!p->head && !p->stopping)
             pthread_cond_wait(&p->cv, &p->mu);
         if (p->head) {
-            cr_job *j = p->head;
+            chunk_rjob *j = p->head;
             p->head = j->next;
             if (!p->head)
                 p->tail = NULL;
@@ -107,7 +101,7 @@ static chunk_rpool *cr_pool_get(chunk_backend *be)
     return p;
 }
 
-static int cr_pool_submit(chunk_backend *be, cr_job *j)
+int chunk_rpool_submit(chunk_backend *be, chunk_rjob *j)
 {
     chunk_rpool *p = cr_pool_get(be);
     if (!p || getpid() != p->pid)
@@ -167,6 +161,7 @@ void chunk_rpool_destroy(chunk_rpool *p)
 }
 
 static int obj_read(void *ctx, unsigned pos, uint64_t off, void *buf, size_t len);
+static void obj_ensure_pos(chunk_obj *o, unsigned pos);
 static bool obj_healthy_pos_ready(const chunk_obj *o, unsigned pos);
 static chunk_backend *obj_backend(const chunk_obj *o);
 
@@ -494,7 +489,7 @@ static int degrade(rr *r, uint64_t s, uint64_t off, const bool *bad, const bool 
 }
 
 typedef struct cr_pos_task {
-    cr_job job;
+    chunk_rjob job;
     pthread_mutex_t *mu;
     pthread_cond_t *cv;
     unsigned *left;
@@ -516,6 +511,74 @@ static void cr_pos_run(cr_pos_task *t)
 {
     const chunk_geom *g = t->g;
     unsigned k = g->k, pos = t->pos;
+    const uint64_t *sums = NULL;
+    if (!t->raw && !t->rec) {
+        sums = chunk_obj_pos_sums(t->o, pos);
+        if (!sums) {
+            t->failed = true;
+            return;
+        }
+    }
+    /* Find the actual first/last touched stripes for this position so multi-cell reads can be
+     * coalesced into one contiguous I/O per batch (eliminating O_DIRECT per-cell round-trips). */
+    uint64_t fs = t->s0;
+    while (fs <= t->s1 && fs * k + pos < t->c0)
+        fs++;
+    uint64_t ls = t->s1;
+    while (ls >= fs && ls * k + pos > t->c1) {
+        if (ls == 0)
+            return;
+        ls--;
+    }
+    if (fs > ls)
+        return;
+
+    bool failed = false;
+    if (!t->raw && ls > fs && g->cell > 0) {
+        /* Batch up to 8 MiB of contiguous cells in one obj_read() per batch. */
+        uint64_t max_per_batch = (8u << 20) / g->cell;
+        if (max_per_batch < 2)
+            max_per_batch = 2;
+        uint64_t total_cells = ls - fs + 1;
+        uint64_t bcells = total_cells < max_per_batch ? total_cells : max_per_batch;
+        size_t bcap = (size_t)(bcells * g->cell);
+        uint8_t *batch = malloc(bcap);
+        if (batch) {
+            for (uint64_t sb = fs; sb <= ls && !failed; ) {
+                if (t->abandon && __atomic_load_n(t->abandon, __ATOMIC_ACQUIRE)) {
+                    failed = true;
+                    break;
+                }
+                uint64_t se = sb + bcells - 1;
+                if (se > ls)
+                    se = ls;
+                uint64_t last_cl = chunk_cell_len(g, se * k + pos);
+                size_t span = (size_t)((se - sb) * g->cell + last_cl);
+                if (obj_read((void *)t->o, pos, sb * g->cell, batch, span) != 0) {
+                    failed = true;
+                    break;
+                }
+                for (uint64_t s = sb; s <= se; s++) {
+                    uint64_t c = s * k + pos;
+                    uint64_t cs = c * g->cell, cl = chunk_cell_len(g, c);
+                    const uint8_t *cellp = batch + (size_t)((s - sb) * g->cell);
+                    uint64_t want = t->rec ? t->rec[t->base + s] : sums[s];
+                    if (xxh64(cellp, (size_t)cl, 0) != want && chunk_mutant != CHUNK_MUT_NOSUMS) {
+                        failed = true;
+                        break;
+                    }
+                    uint64_t a = t->off > cs ? t->off : cs;
+                    uint64_t b = t->off + t->len < cs + cl ? t->off + t->len : cs + cl;
+                    copy_out(cellp, a - cs, b - cs, t->buf + (a - t->off));
+                }
+                sb = se + 1;
+            }
+            free(batch);
+            t->failed = failed;
+            return;
+        }
+    }
+
     cr_tls_pool *tls = NULL;
     uint8_t *slot = NULL;
     bool slot_owned = false;
@@ -534,23 +597,8 @@ static void cr_pos_run(cr_pos_task *t)
             return;
         }
     }
-    const uint64_t *sums = NULL;
-    if (!t->raw && !t->rec) {
-        sums = chunk_obj_pos_sums(t->o, pos);
-        if (!sums) {
-            if (slot_owned)
-                free(slot);
-            if (tls)
-                tls->in_use = false;
-            t->failed = true;
-            return;
-        }
-    }
-    bool failed = false;
-    for (uint64_t s = t->s0; s <= t->s1 && !failed; s++) {
+    for (uint64_t s = fs; s <= ls && !failed; s++) {
         uint64_t c = s * k + pos;
-        if (c < t->c0 || c > t->c1)
-            continue;
         if (t->abandon && __atomic_load_n(t->abandon, __ATOMIC_ACQUIRE)) {
             failed = true;
             break;
@@ -655,7 +703,7 @@ static bool try_read_parallel(const chunk_obj *o, const chunk_geom *g, const uin
     unsigned failed_submits = 0;
     chunk_backend *be = obj_backend(o);
     for (unsigned idx = 1; idx < npos; idx++) {
-        if (cr_pool_submit(be, &tasks[idx].job) != 0) {
+        if (chunk_rpool_submit(be, &tasks[idx].job) != 0) {
             inline_run[idx] = true;
             failed_submits++;
         }
@@ -683,6 +731,257 @@ static bool try_read_parallel(const chunk_obj *o, const chunk_geom *g, const uin
     return true;
 }
 
+#ifdef TSDB_EC
+typedef struct cr_deg_task {
+    chunk_rjob job;
+    pthread_mutex_t *mu;
+    pthread_cond_t *cv;
+    unsigned *left;
+    const chunk_obj *o;
+    const chunk_geom *g;
+    const uint64_t *rec;
+    uint64_t base;
+    uint64_t sb, se;
+    uint64_t ncells;
+    unsigned pos;
+    uint8_t *dst;
+    const volatile int *abandon;
+    bool failed;
+} cr_deg_task;
+
+static void cr_deg_run(cr_deg_task *t)
+{
+    const chunk_geom *g = t->g;
+    unsigned k = g->k, pos = t->pos;
+    const uint64_t *sums = NULL;
+    if (!t->rec) {
+        sums = chunk_obj_pos_sums(t->o, pos);
+        if (!sums) {
+            t->failed = true;
+            return;
+        }
+    }
+    if (t->abandon && __atomic_load_n(t->abandon, __ATOMIC_ACQUIRE)) {
+        t->failed = true;
+        return;
+    }
+
+    /* Find the last stripe in [sb, se] that has real on-disk bytes for this position. */
+    uint64_t last_real = t->se;
+    bool has_real = true;
+    if (pos < k) {
+        while (last_real >= t->sb && last_real * k + pos >= t->ncells) {
+            if (last_real == 0) {
+                has_real = false;
+                break;
+            }
+            last_real--;
+        }
+        if (last_real < t->sb)
+            has_real = false;
+    }
+    if (has_real) {
+        uint64_t last_len = (pos < k) ? chunk_cell_len(g, last_real * k + pos) : chunk_stripe_len(g, last_real);
+        size_t span = (size_t)((last_real - t->sb) * g->cell + last_len);
+        if (obj_read((void *)t->o, pos, t->sb * g->cell, t->dst, span) != 0) {
+            t->failed = true;
+            return;
+        }
+    }
+    for (uint64_t s = t->sb; s <= t->se; s++) {
+        uint8_t *cellp = t->dst + (size_t)((s - t->sb) * g->cell);
+        uint64_t Ls = chunk_stripe_len(g, s);
+        if (pos < k && s * k + pos >= t->ncells) {
+            memset(cellp, 0, (size_t)Ls);
+            continue;
+        }
+        uint64_t cl = (pos < k) ? chunk_cell_len(g, s * k + pos) : Ls;
+        uint64_t want = t->rec ? t->rec[t->base + s] : sums[s];
+        if (xxh64(cellp, (size_t)cl, 0) != want && chunk_mutant != CHUNK_MUT_NOSUMS) {
+            t->failed = true;
+            return;
+        }
+        if (cl < Ls)
+            memset(cellp + cl, 0, (size_t)(Ls - cl));
+    }
+}
+
+static void cr_deg_work(void *arg)
+{
+    cr_deg_task *t = arg;
+    cr_deg_run(t);
+    pthread_mutex_lock(t->mu);
+    (*t->left)--;
+    if (*t->left == 0)
+        pthread_cond_signal(t->cv);
+    pthread_mutex_unlock(t->mu);
+}
+
+/* Parallel coalesced fast path for degraded local chunk_obj multi-stripe reads: selects k healthy
+ * surviving positions (data first, then parity), reads each surviving position's contiguous stripe
+ * batch in parallel with one I/O per store, verifies every cell's xxh64 in parallel, and applies
+ * a single RS decode plan across all stripes. Falls back to serial degrade() on any error. */
+static bool try_read_degraded_parallel(const chunk_obj *o, const chunk_geom *g, const uint64_t *rec_sums,
+                                       uint32_t positions, uint64_t off, uint64_t len, uint8_t *buf,
+                                       uint64_t c0, uint64_t c1, chunk_report *rep)
+{
+    unsigned k = g->k, m = g->m;
+    if (m == 0 || k < 2 || g->cell == 0)
+        return false;
+    bool present[CHUNK_POS_MAX] = {false};
+    unsigned sel[CHUNK_K_MAX];
+    unsigned ngood = 0, data_good = 0;
+    for (unsigned p = 0; p < k + m && ngood < k; p++) {
+        if (!pos_written(positions, p))
+            continue;
+        if (p >= k)
+            obj_ensure_pos((chunk_obj *)o, p);
+        if (obj_healthy_pos_ready(o, p)) {
+            sel[ngood++] = p;
+            present[p] = true;
+            if (p < k)
+                data_good++;
+        }
+    }
+    if (ngood < k || data_good == k)
+        return false; /* unrecoverable (let degrade report) or actually healthy */
+
+    void *rs = chunk_rs_get(k, m);
+    if (!rs)
+        return false;
+    iso_rs_plan *plan = iso_rs_plan_new(rs, present, true);
+    if (!plan)
+        return false;
+
+    uint64_t s0 = c0 / k, s1 = c1 / k, ncells = chunk_ncells(g);
+    uint64_t total_stripes = s1 - s0 + 1;
+    uint64_t max_stripes = ((uint64_t)16u << 20) / ((uint64_t)k * g->cell);
+    if (max_stripes < 1)
+        max_stripes = 1;
+    uint64_t bstripes = total_stripes < max_stripes ? total_stripes : max_stripes;
+
+    uint8_t *pos_bufs[CHUNK_K_MAX] = {NULL};
+    uint8_t *out_bufs[CHUNK_K_MAX] = {NULL};
+    unsigned nmiss = k - data_good;
+    bool ok = true;
+    for (unsigned j = 0; j < k; j++) {
+        pos_bufs[j] = malloc((size_t)(bstripes * g->cell));
+        if (!pos_bufs[j])
+            ok = false;
+    }
+    for (unsigned j = 0; j < nmiss; j++) {
+        out_bufs[j] = malloc(g->cell);
+        if (!out_bufs[j])
+            ok = false;
+    }
+
+    chunk_backend *be = obj_backend(o);
+    unsigned decoded_cells = 0, bad_cells = 0;
+    for (uint64_t sb = s0; sb <= s1 && ok; ) {
+        uint64_t se = sb + bstripes - 1;
+        if (se > s1)
+            se = s1;
+
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        unsigned left = k - 1;
+        cr_deg_task tasks[CHUNK_K_MAX];
+        bool inline_run[CHUNK_K_MAX] = {false};
+        for (unsigned j = 0; j < k; j++) {
+            unsigned p = sel[j];
+            tasks[j] = (cr_deg_task){
+                .job = {.fn = cr_deg_work, .arg = &tasks[j]},
+                .mu = &mu,
+                .cv = &cv,
+                .left = &left,
+                .o = o,
+                .g = g,
+                .rec = rec_sums,
+                .base = chunk_sums_base(g, p),
+                .sb = sb,
+                .se = se,
+                .ncells = ncells,
+                .pos = p,
+                .dst = pos_bufs[j],
+                .abandon = cur_abandon,
+            };
+        }
+        inline_run[0] = true;
+        unsigned failed_sub = 0;
+        for (unsigned j = 1; j < k; j++) {
+            if (chunk_rpool_submit(be, &tasks[j].job) != 0) {
+                inline_run[j] = true;
+                failed_sub++;
+            }
+        }
+        if (failed_sub > 0) {
+            pthread_mutex_lock(&mu);
+            left -= failed_sub;
+            pthread_mutex_unlock(&mu);
+        }
+        for (unsigned j = 0; j < k; j++)
+            if (inline_run[j])
+                cr_deg_run(&tasks[j]);
+        pthread_mutex_lock(&mu);
+        while (left > 0)
+            pthread_cond_wait(&cv, &mu);
+        pthread_mutex_unlock(&mu);
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+
+        for (unsigned j = 0; j < k; j++)
+            if (tasks[j].failed)
+                ok = false;
+
+        for (uint64_t s = sb; s <= se && ok; s++) {
+            uint64_t Ls = chunk_stripe_len(g, s);
+            uint8_t *shards[CHUNK_POS_MAX] = {NULL};
+            for (unsigned j = 0; j < k; j++)
+                shards[sel[j]] = pos_bufs[j] + (size_t)((s - sb) * g->cell);
+            unsigned mi = 0;
+            for (unsigned i = 0; i < k; i++)
+                if (!present[i])
+                    shards[i] = out_bufs[mi++];
+            iso_rs_plan_apply(plan, shards, (size_t)Ls);
+            for (unsigned i = 0; i < k; i++) {
+                uint64_t c = s * k + i;
+                if (c < c0 || c > c1)
+                    continue;
+                uint64_t cs = c * g->cell, cl = chunk_cell_len(g, c);
+                if (!present[i]) {
+                    if (rec_sums && xxh64(shards[i], (size_t)cl, 0) != rec_sums[chunk_sums_base(g, i) + s] &&
+                        chunk_mutant != CHUNK_MUT_NOSUMS) {
+                        ok = false;
+                        break;
+                    }
+                    decoded_cells++;
+                    bad_cells++;
+                }
+                uint64_t a = off > cs ? off : cs;
+                uint64_t b = off + len < cs + cl ? off + len : cs + cl;
+                copy_out(shards[i], a - cs, b - cs, buf + (a - off));
+            }
+        }
+        sb = se + 1;
+    }
+
+    if (ok && rep) {
+        rep->decoded_cells = decoded_cells;
+        rep->bad_cells = bad_cells;
+        for (unsigned i = 0; i < k; i++)
+            if (!present[i])
+                rep->st[i] = (uint8_t)(pos_written(positions, i) ? chunk_obj_pos_status(o, i) : CHUNK_ST_UNWRITTEN);
+    }
+
+    iso_rs_plan_free(plan);
+    for (unsigned j = 0; j < k; j++)
+        free(pos_bufs[j]);
+    for (unsigned j = 0; j < nmiss; j++)
+        free(out_bufs[j]);
+    return ok;
+}
+#endif
+
 int chunk_read_range(const chunk_source *src, const chunk_geom *g, const uint64_t *rec_sums, uint64_t off,
                      uint64_t len, void *vbuf, unsigned flags, chunk_report *rep)
 {
@@ -709,6 +1008,16 @@ int chunk_read_range(const chunk_source *src, const chunk_geom *g, const uint64_
         if (eng_abandoned())
             return TSDB_ERR_UNAVAILABLE;
     }
+#ifdef TSDB_EC
+    if (src->read == obj_read && !raw && g->m > 0 && k > 1 && c1 > c0 && len >= CR_PAR_MIN_BYTES &&
+        chunk_fault_read == 0) {
+        if (try_read_degraded_parallel((const chunk_obj *)src->ctx, g, rec_sums, src->positions, off, len, buf,
+                                       c0, c1, rep))
+            return 0;
+        if (eng_abandoned())
+            return TSDB_ERR_UNAVAILABLE;
+    }
+#endif
     rr r;
     memset(&r, 0, sizeof r);
     r.src = src;

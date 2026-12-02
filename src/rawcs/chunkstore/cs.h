@@ -323,6 +323,12 @@ iso_err cs_repair(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32
 		  const iso_hash *hash, iso_compress_codec codec, int level, uint32_t ulen,
 		  uint64_t *wseq);
 
+/* Like cs_repair (uncompressed), preserving the full record BLAKE3 digest in the record header
+ * for GC/scrub/replay, but skipping the second BLAKE3 pass that builds a sub-block table for
+ * callers (such as tsdb) that read ranges via cs_read_range_direct() with their own checksums. */
+iso_err cs_repair_nosubtab(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
+			   const iso_hash *hash, uint64_t *wseq);
+
 /* Read a chunk into `buf`, verifying its digest before returning.
  *
  * `*len` is the buffer size on entry and the chunk length on return. ISO_ERR_RANGE means the
