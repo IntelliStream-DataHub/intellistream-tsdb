@@ -40069,6 +40069,31 @@ static void scen_upgrade(void)
     snprintf(p1, sizeof p1, "127.0.0.1:%d", pports[1]);
     upg_await_builds(p0, 3, 0, 2, 15000, "3 UP members all on level-2");
 
+    /* Stopping nodes 1 & 2 temporarily drops Raft quorum; wait until a Raft leader is elected and
+     * visible on node 1 (the target of upgrade finish) before proposing the version raise. */
+    for (uint64_t t_ld = now_ms();;) {
+        int ld = -1;
+        for (int i = 0; i < 3 && ld < 0; i++) {
+            struct view vi;
+            view(i, &vi);
+            if (p_leader_self(&vi, NULL))
+                ld = i;
+            view_free(&vi);
+        }
+        int ok = 0;
+        if (ld >= 0) {
+            struct view v1;
+            view(1, &v1);
+            ok = (v1.st.leader == ids[ld] && !v1.st.stale);
+            view_free(&v1);
+        }
+        if (ok)
+            break;
+        if (now_ms() - t_ld > 15000)
+            die("upgrade: no Raft leader visible on node 1 after restarting nodes 1 & 2");
+        usleep(100000);
+    }
+
     {
         char mbuf[65536];
         double val = -1.0;

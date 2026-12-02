@@ -477,7 +477,6 @@ static void repld_prune_links(void)
         pthread_mutex_unlock(&vs[i]->mu);
         vol_put(vs[i]);
     }
-    rsnap_collect_peers(keep, &nkeep, MAX_NODES, G.self);
 
     struct plink *stop_list[MAX_NODES * 3];
     uint32_t nstop = 0;

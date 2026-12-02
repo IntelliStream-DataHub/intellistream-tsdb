@@ -46,9 +46,6 @@ void rsnap_quiesce(void);
  * (l, file)); always 0 otherwise */
 int rsnap_owns(struct plink *l, uint64_t file, const void *meta, size_t meta_len);
 
-/* repld_prune_links: appends peer node IDs of active snapshot jobs to out[*n..cap) without duplicates. */
-void rsnap_collect_peers(uint32_t *out, uint32_t *n, uint32_t cap, uint32_t self);
-
 /* struct rsnap_stats and rsnap_get_stats are in repld.h (tsdbd's STATUS and metrics read them) */
 
 #endif

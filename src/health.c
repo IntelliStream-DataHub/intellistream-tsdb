@@ -63,6 +63,7 @@ struct hdomain {
     int64_t since_wall_ms;
     uint64_t outage_id; /* incremented each time the domain leaves UP */
     bool full;
+    bool is_raw; /* cached once detected via ENOTDIR + chunk_raw_is_path (no per-probe stat on dirs) */
     /* probe threads: when the call in flight began (0: none) */
     int64_t inflight_ms[MAX_WORKERS];
     int64_t started_ms[MAX_WORKERS];
@@ -142,9 +143,9 @@ static int probe_raw_sb(const char *path)
     return err;
 }
 
-static int probe_read(const char *dir)
+static int probe_read(const char *dir, bool *is_raw)
 {
-    if (chunk_raw_is_path(dir))
+    if (*is_raw)
         return probe_raw_sb(dir);
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/PROBE", dir);
@@ -162,34 +163,50 @@ static int probe_read(const char *dir)
     if (fd >= 0)
         close(fd);
     free(buf);
+    if (err == ENOTDIR && chunk_raw_is_path(dir)) {
+        *is_raw = true;
+        return probe_raw_sb(dir);
+    }
     return err;
 }
 
 /* Makes PROBE if the directory has none: an existing directory of a volume, so this creates nothing implicitly. */
-static int probe_make(const char *dir)
+static int probe_make(const char *dir, bool *is_raw)
 {
-    if (chunk_raw_is_path(dir))
+    if (*is_raw)
         return 0;
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/PROBE", dir);
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (fd < 0)
-        return errno == EEXIST ? 0 : errno;
+    if (fd < 0) {
+        if (errno == EEXIST)
+            return 0;
+        if (errno == ENOTDIR && chunk_raw_is_path(dir)) {
+            *is_raw = true;
+            return 0;
+        }
+        return errno;
+    }
     char z[PROBE_BYTES] = {0};
     int err = pwrite(fd, z, sizeof z, 0) == (ssize_t)sizeof z && fdatasync(fd) == 0 ? 0 : errno;
     close(fd);
     return err;
 }
 
-static int probe_write(const char *dir, const char *node, uint64_t n)
+static int probe_write(const char *dir, const char *node, uint64_t n, bool *is_raw)
 {
-    if (chunk_raw_is_path(dir))
+    if (*is_raw)
         return probe_raw_sb(dir);
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/PROBE.%s", dir, node);
     int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0)
+    if (fd < 0) {
+        if (errno == ENOTDIR && chunk_raw_is_path(dir)) {
+            *is_raw = true;
+            return probe_raw_sb(dir);
+        }
         return errno;
+    }
     char blk[PROBE_BYTES] = {0};
     snprintf(blk, sizeof blk, "tsdb probe %llu %lld\n", (unsigned long long)n, (long long)wall_ms());
     int err = 0;
@@ -393,9 +410,11 @@ static void *probe_main(void *p)
 
         int err;
         int64_t pstart = now;
+        bool is_raw = __atomic_load_n(&d->is_raw, __ATOMIC_RELAXED);
+        bool was_raw = is_raw;
         if (write) {
             if (!made) {
-                err = probe_make(d->dir);
+                err = probe_make(d->dir, &is_raw);
                 made = err == 0;
                 if (!err)
                     pstart = mono_ms(); /* one-time PROBE creation is not part of steady-state write latency */
@@ -403,16 +422,18 @@ static void *probe_main(void *p)
                 err = 0;
             }
             if (!err)
-                err = probe_write(d->dir, h->node, ++wn);
+                err = probe_write(d->dir, h->node, ++wn, &is_raw);
         } else {
-            err = probe_read(d->dir);
+            err = probe_read(d->dir, &is_raw);
             if (err == ENOENT && !h->read_only) {
                 made = false;
-                err = probe_make(d->dir);
+                err = probe_make(d->dir, &is_raw);
                 if (!err)
-                    err = probe_read(d->dir);
+                    err = probe_read(d->dir, &is_raw);
             }
         }
+        if (is_raw != was_raw)
+            __atomic_store_n(&d->is_raw, is_raw, __ATOMIC_RELAXED);
         probe_done(d, slot, write, err, pstart, mono_ms());
     }
 }

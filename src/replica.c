@@ -1601,7 +1601,14 @@ static int commit_prepare(eng *db, struct replica *rp, const wal_rec *wr, const 
     RP_HOOK(db, RH_COMMIT_FLUSHED);
     if (rc)
         return rc;
+    /* Preserve stage_mu > rp->mu lock order even under the planted applyholdsmu mutant so concurrent
+     * replica_stage() (case_leader_parallel_bulk) cannot AB-BA deadlock and time out the mutant run. */
+    const bool hold = eng_test_mutant == MUT_REPLICA_APPLY_HOLDS_MU;
+    if (hold)
+        pthread_mutex_unlock(&rp->mu);
     pthread_mutex_lock(&rp->stage_mu); /* no replica_stage renames a staged file while it is read and linked */
+    if (hold)
+        pthread_mutex_lock(&rp->mu);
     for (size_t i = 0; i < n && rc == 0; i++) {
         const struct rcf *f = &fs[i];
         char sp[40], tp[64];
