@@ -14,6 +14,7 @@ claude-review.sh --base main
 
 ## Physical Cluster Fixes & 1B+ rows/s Ingest (`phys-fixes`)
 
+- [ ] `b969d2ed` (2026-12-02) — Parallelize raw EC commits/reopens and coalesce multi-cell/degraded reads
 - [ ] `489c7c5d` (2026-12-02) — Optimize raw chunkstore reads, opens, deletes, and S_ISBLK flock reopen
 - [ ] `32af3fc8` (2026-12-02) — Add raw block device and HM-SMR/ZNS zoned drive support for EC chunk stores
 - [ ] `08fd5e82` (2026-12-02) — Optimize peerlink RDMA throughput and add client-to-server RDMA verbs transport
