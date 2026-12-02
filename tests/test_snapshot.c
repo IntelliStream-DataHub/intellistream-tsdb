@@ -96,6 +96,8 @@ typedef struct {
 static pthread_mutex_t bk_mu = PTHREAD_MUTEX_INITIALIZER;
 static cfile *CF;
 static size_t NCF, CAPCF;
+static cfile *SHP;
+static size_t NSHP, CAPSHP;
 typedef struct {
     int kind; /* MK_SERIES, MK_STATE */
     uint32_t id;
@@ -104,11 +106,7 @@ typedef struct {
 static dchange *DC;
 static size_t NDC, CAPDC;
 
-static __thread uint64_t tl_pend_xxh[64], tl_pend_size[64];
-static __thread uint8_t *tl_pend_bytes[64];
-static __thread char tl_pend_name[64][96];
 static atomic_bool REC; /* record the log and the files (the install's reference replica is fed from them) */
-static __thread size_t tl_npend;
 static __thread bool tl_hold;     /* hold this thread in its next wait */
 static __thread uint64_t tl_last; /* the last marker this thread waited for */
 
@@ -133,38 +131,53 @@ static void hold_release(void)
 
 static int t_ship(void *ctx, eng *db, const char *file, const char *mname, uint64_t size)
 {
-    (void)ctx, (void)mname;
+    (void)ctx;
     uint8_t *b;
     size_t len;
     if (read_file(db->dirfd, file, &b, &len) != 0 || len != size)
         return TSDB_ERR_IO;
-    if (tl_npend < 64) {
-        snprintf(tl_pend_name[tl_npend], sizeof tl_pend_name[0], "%s", mname);
-        tl_pend_xxh[tl_npend] = xxh64(b, len, 0), tl_pend_size[tl_npend] = len;
-        tl_pend_bytes[tl_npend++] = atomic_load(&REC) ? b : (free(b), NULL);
-    } else {
-        free(b);
+    uint64_t h = xxh64(b, len, 0);
+    uint8_t *keep = atomic_load(&REC) ? b : (free(b), NULL);
+    pthread_mutex_lock(&bk_mu);
+    if (NSHP == CAPSHP) {
+        CAPSHP = CAPSHP ? CAPSHP * 2 : 256;
+        SHP = realloc(SHP, CAPSHP * sizeof *SHP);
+        if (!SHP)
+            abort();
     }
+    SHP[NSHP] = (cfile){.pos = 0, .size = len, .xxh = h, .bytes = keep};
+    snprintf(SHP[NSHP].name, sizeof SHP[0].name, "%s", mname);
+    NSHP++;
+    pthread_mutex_unlock(&bk_mu);
     return 0;
+}
+
+static void claim_shipped(uint64_t pos, const mk_file *f)
+{
+    pthread_mutex_lock(&bk_mu);
+    for (size_t i = 0; i < NSHP; i++) {
+        if (strlen(SHP[i].name) == f->name_len && memcmp(SHP[i].name, f->name, f->name_len) == 0 &&
+            SHP[i].size == f->size && SHP[i].xxh == f->xxh64) {
+            if (NCF == CAPCF) {
+                CAPCF = CAPCF ? CAPCF * 2 : 256;
+                CF = realloc(CF, CAPCF * sizeof *CF);
+                if (!CF)
+                    abort();
+            }
+            CF[NCF] = SHP[i];
+            CF[NCF].pos = pos;
+            NCF++;
+            SHP[i] = SHP[--NSHP];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&bk_mu);
 }
 
 static int t_wait(void *ctx, eng *db, uint64_t last)
 {
     (void)ctx, (void)db;
     tl_last = last;
-    pthread_mutex_lock(&bk_mu);
-    for (size_t i = 0; i < tl_npend; i++) {
-        if (NCF == CAPCF) {
-            CAPCF = CAPCF ? CAPCF * 2 : 256;
-            CF = realloc(CF, CAPCF * sizeof *CF);
-            if (!CF)
-                abort();
-        }
-        CF[NCF] = (cfile){.pos = last, .size = tl_pend_size[i], .xxh = tl_pend_xxh[i], .bytes = tl_pend_bytes[i]};
-        memcpy(CF[NCF++].name, tl_pend_name[i], sizeof CF[0].name);
-    }
-    pthread_mutex_unlock(&bk_mu);
-    tl_npend = 0;
     if (tl_hold) {
         tl_hold = false;
         pthread_mutex_lock(&hold_mu);
@@ -192,6 +205,30 @@ static void t_bytes(void *ctx, eng *db, uint64_t seq, uint64_t off, const void *
                     uint64_t last)
 {
     (void)ctx;
+    const uint8_t *p = (const uint8_t *)buf;
+    for (size_t o = 0; o < len;) {
+        wal_rec wr;
+        size_t sz = wal_record(p + o, len - o, seq, off + o, &wr);
+        if (!sz)
+            break;
+        if (wr.kind == WAL_KIND_MARKER) {
+            mk mm;
+            if (mk_decode(wr.payload, wr.n, &mm) == 0) {
+                if (mm.type == MK_COMMIT) {
+                    size_t pos = 0;
+                    mk_file f;
+                    while (mk_file_next(&mm.u.commit, &pos, &f))
+                        claim_shipped(wr.fno, &f);
+                } else if (mm.type == MK_COLD) {
+                    size_t pos = 0;
+                    mk_file f;
+                    while (mk_cold_file_next(&mm.u.cold, &pos, &f))
+                        claim_shipped(wr.fno, &f);
+                }
+            }
+        }
+        o += sz;
+    }
     pthread_mutex_lock(&rec_mu);
     if (atomic_load(&REC)) {
         if (NCH == CAPCH) {
@@ -230,7 +267,9 @@ static void bk_reset(void)
     pthread_mutex_lock(&bk_mu);
     for (size_t i = 0; i < NCF; i++)
         free(CF[i].bytes);
-    NCF = NDC = 0;
+    for (size_t i = 0; i < NSHP; i++)
+        free(SHP[i].bytes);
+    NCF = NSHP = NDC = 0;
     pthread_mutex_unlock(&bk_mu);
     pthread_mutex_lock(&rec_mu);
     for (size_t i = 0; i < NCH; i++)
@@ -2239,6 +2278,25 @@ static void case_install_verify(void)
     CHECK(!exists(x));
     CHECK(snap_leftovers(root, 0) == 0 && exists(vd) && !exists(od) && !exists(st));
     n++;
+    /* post-swap v0.old cleanup failure: once v0.snap -> v0 is durable, snap_install still returns 0
+     * (so counters/logs record success) and leaves v0.old for snap_leftovers */
+    if (geteuid() != 0) {
+        struct replfile_state kp2;
+        CHECK(load_repl(vd, &kp2) == 0);
+        sh("mkdir -p '%s/snap_ro' && echo x > '%s/snap_ro/f' && chmod 500 '%s/snap_ro'", vd, vd, vd);
+        CHECK(inst_copy(si.path, root, &is));
+        CHECK(inst_do(root, 0, 777, &kp2) == 0);
+        CHECK(exists(vd) && !exists(st) && exists(od));
+        struct replfile_state rs2;
+        CHECK(load_repl(vd, &rs2) == 0);
+        if (rs2.rid != kp2.rid || rs2.floor != is.p)
+            ifail("install verify: post-swap cleanup failure left wrong REPL: rid %" PRIu64 " floor %" PRIu64,
+                  rs2.rid, rs2.floor);
+        replfile_state_free(&rs2);
+        replfile_state_free(&kp2);
+        sh("chmod 700 '%s/snap_ro'", od);
+        CHECK(snap_leftovers(root, 0) == 0 && exists(vd) && !exists(od));
+    }
 #undef BAD
     printf("  install verify: %d damaged or foreign copies refused, nothing swapped in; FNO P + 1, REPL's log start, "
            "requires=, a fence raised to P's epoch\n", n);

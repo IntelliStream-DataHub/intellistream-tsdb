@@ -3,13 +3,11 @@
 
 #include "common/util.h"
 
-/* The declarations only: the definitions are third_party/xxhash/xxhash.c, built like the rest of
- * third_party. The header is not written to this tree's warning set, so it is read with -Wundef
- * quiet: it tests macros a build is not required to define. */
+/* Inline all xxHash symbols as static (matching server/plcheck.h): tsdb vendors server/xxhash/xxhash.h
+ * header-only with no separate xxhash.c, so libtsdb.so must not emit external XXH3_* references. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wundef"
-/* For XXH3_state_t's definition, so a state lives on the stack rather than behind a malloc a
- * segment; the library is built with the same header, so the layout is the one it was built for. */
+#define XXH_INLINE_ALL
 #define XXH_STATIC_LINKING_ONLY
 #include "xxhash/xxhash.h"
 #pragma GCC diagnostic pop

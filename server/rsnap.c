@@ -347,6 +347,24 @@ uint32_t rsnap_get_progress(struct rsnap_progress *out, uint32_t cap)
     return n;
 }
 
+void rsnap_collect_peers(uint32_t *out, uint32_t *n, uint32_t cap, uint32_t self)
+{
+    pthread_mutex_lock(&S.mu);
+    for (struct rjob *j = S.jobs; j; j = j->next) {
+        if (j->dead || !j->peer || j->peer == self)
+            continue;
+        int seen = 0;
+        for (uint32_t k = 0; k < *n; k++)
+            if (out[k] == j->peer) {
+                seen = 1;
+                break;
+            }
+        if (!seen && *n < cap)
+            out[(*n)++] = j->peer;
+    }
+    pthread_mutex_unlock(&S.mu);
+}
+
 /* ---- links */
 
 /* the kind-5 link this server dialed to `node` (dialed now if not yet), or NULL (G.mu taken inside) */

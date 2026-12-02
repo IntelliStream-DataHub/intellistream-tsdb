@@ -214,7 +214,7 @@ static void test_parse_zerocopy(void)
     CHECK(r->payload == orig_buf + IN_HDR_PAD + 9);
     CHECK(((uintptr_t)r->payload & 15u) == 0);
     CHECK(memcmp(r->payload, big_pl, BIG_PL) == 0);
-    CHECK(c->q_bytes == REQ_COST(r));
+    CHECK(c->q_bytes == PIPE_COST(r));
     CHECK(request_memory_now() == held0 + REQ_COST(r));
     c->q_head = c->q_tail = NULL;
     c->q_bytes = 0;
@@ -253,7 +253,7 @@ static void test_parse_zerocopy(void)
     CHECK(((uintptr_t)r2->payload & 15u) == 0);
     CHECK(memcmp(r2->payload, big_pl, BIG_PL) == 0);
     CHECK(c->in.p == NULL && c->in.len == 0 && c->in_pad == 0 && c->in_charged == 0);
-    CHECK(c->q_bytes == REQ_COST(r) + REQ_COST(r2));
+    CHECK(c->q_bytes == PIPE_COST(r) + PIPE_COST(r2));
     c->q_head = c->q_tail = NULL;
     c->q_bytes = 0;
     req_free(r);

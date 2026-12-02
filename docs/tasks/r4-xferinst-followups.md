@@ -18,12 +18,12 @@ The check after the close compares P with the log end the joined driver left (`r
 with no core (a failed demote) leaves none, and the install is then refused and asked for again. Such a driver does
 not ask again either (a failed replica asks only when DIVERGED), so in practice this ends with the volume's restart.
 
-## A swap that is done but whose cleanup failed counts as failed
+## A swap that is done but whose cleanup failed counts as failed — Done
 
-When `snap_install` fails after the swap (the removal of `v<N>.old` fails), `v<N>` is already the new copy, but the
-install answers an error: `snap.failed` goes up and "snapshot installed" is not logged. The prepare after the hand-back
-finishes it (`snap_leftovers` removes `v<N>.old`). Only the counters are wrong; a fault hook in `inst_swap`'s cleanup
-would let a test see it.
+Fixed in `inst_swap()` (`src/snapshot.c`): once `v<N>.snap -> v<N>` and the parent directory `fsync` succeed, a
+subsequent failure removing `v<N>.old` (or syncing that removal) logs a warning and still returns `0`, so
+`snap.installed` and `"snapshot installed"` reflect the durable swap while `snap_leftovers` cleans up `v<N>.old` on
+prepare. Regression test added in `tests/test_snapshot.c` (`install_verify`).
 
 ## The heartbeat says OK during an install
 
@@ -37,8 +37,6 @@ small volumes (snapcatch: well under a second). An install reads every byte of t
 (D18) and blocks every other transfer of the node for that time; a number for a volume of tens of GB is still to be
 taken (`snaplarge` builds such a copy, and could install it).
 
-## Item 6 cannot be told apart yet
+## Item 6 cannot be told apart yet — Done
 
-`log_start_check` calls `repl_replay_start(rv->core, replica_replay_start(db))`, but `replica_replay_start` is still
-the stub that answers the log start, so no test can tell the call from the old behaviour. r4-replay, which makes it
-real, adds the test.
+`replica_replay_start` is implemented in `src/replica.c` and tested in `tests/test_replica.c`.

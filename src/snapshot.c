@@ -1640,8 +1640,17 @@ static int inst_swap(int rfd, const char *vn, const char *snap, const char *old)
     }
     if (snap_mutant != SNAP_MUT_INSTNODIRSYNC && (rc = fsync_at(rfd)) != 0)
         return rc;
-    if (had && ((rc = rm_dir_at(rfd, old)) != 0 || (snap_mutant != SNAP_MUT_INSTNODIRSYNC && (rc = fsync_at(rfd)) != 0)))
-        return rc;
+    if (had) {
+        /* The swap is durable: v<N> is already the new copy. If removing v<N>.old (or syncing its
+         * removal) fails, do not fail the install: snap_leftovers cleans up v<N>.old on prepare. */
+        int crc = rm_dir_at(rfd, old);
+        if (crc == 0 && snap_mutant != SNAP_MUT_INSTNODIRSYNC)
+            crc = fsync_at(rfd);
+        if (crc != 0)
+            fprintf(stderr,
+                    "tsdb: snapshot installed into %s, but removing %s failed (%d); snap_leftovers will clean up\n",
+                    vn, old, crc);
+    }
     return 0;
 }
 

@@ -88,8 +88,9 @@ static void jv_extra(void)
             pause();
     if ((e = getenv("JV_DBLIP")) && atomic_fetch_add(&blip_n, 1) + 1 == (unsigned)atoi(e) && jv_once_file("JV_ONCEFILE3")) {
         int secs = getenv("JV_DBLIP_S") ? atoi(getenv("JV_DBLIP_S")) : 8;
-        if (vfork() == 0) { /* the parent waits for it in D state; the child ends with the server, never holds its lock for long */
+        if (vfork() == 0) { /* the parent waits for it in D state; the child closes fds so it never holds LOCK past SIGKILL */
             struct timespec ts = {secs, 0};
+            syscall(SYS_close_range, 3, ~0U, 0);
             prctl(PR_SET_PDEATHSIG, SIGKILL);
             syscall(SYS_nanosleep, &ts, NULL);
             _exit(0);
@@ -119,6 +120,7 @@ static void *jv_dthread(void *a)
 {
     (void)a;
     if (vfork() == 0) {
+        syscall(SYS_close_range, 3, ~0U, 0);
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         for (;;)
             pause();
@@ -166,6 +168,7 @@ static void jv_openany(const char *dir)
     if (!strncmp(m, "blip:", 5)) { /* in D state for S seconds (a vfork whose child sleeps), then hangs for ever: a stall that ENDS before the wait does (round 15) */
         if (vfork() == 0) {
             struct timespec ts = {atoi(m + 5), 0};
+            syscall(SYS_close_range, 3, ~0U, 0);
             prctl(PR_SET_PDEATHSIG, SIGKILL);
             syscall(SYS_nanosleep, &ts, NULL);
             _exit(0);

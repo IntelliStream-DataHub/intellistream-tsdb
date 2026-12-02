@@ -477,6 +477,7 @@ static void repld_prune_links(void)
         pthread_mutex_unlock(&vs[i]->mu);
         vol_put(vs[i]);
     }
+    rsnap_collect_peers(keep, &nkeep, MAX_NODES, G.self);
 
     struct plink *stop_list[MAX_NODES * 3];
     uint32_t nstop = 0;
@@ -504,6 +505,8 @@ static void repld_prune_links(void)
                 say("pruned data links to peer %" PRIu32 " (no shared open volumes)", G.nodes[i].node);
             }
         }
+        if (w < G.nn)
+            memset(&G.nodes[w], 0, (size_t)(G.nn - w) * sizeof G.nodes[0]);
         G.nn = w;
     }
     pthread_mutex_unlock(&G.mu);
@@ -3862,6 +3865,7 @@ static int links_up(const struct cluster_vol_rec *r)
         }
         if (G.nn == MAX_NODES)
             continue;
+        memset(&G.nodes[i], 0, sizeof G.nodes[i]);
         G.nodes[i].node = r->rep[k].node;
         snprintf(G.nodes[i].addr, sizeof G.nodes[i].addr, "%s", r->rep[k].peer);
         G.nodes[i].log = peerlink_dial(G.pl, r->rep[k].node, r->rep[k].peer, PL_KIND_LOG);

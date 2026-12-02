@@ -747,12 +747,12 @@ login.user = argc &gt; 3 ? argv[3] : NULL;          /* NULL: no login */
 login.password_file = argc &gt; 4 ? argv[4] : NULL; /* never the password itself: argv is visible in ps */</code></pre>
 <p>and the calls for users are in <code>client/tsdb_client.h</code> (the kinds of selector are
 <code>TSDB_SEL_*</code>, the rights <code>TSDB_RIGHT_*</code> bits):</p>
-<pre><code class="language-c" data-src="client/tsdb_client.h#L85-L90">void tsdbc_users_free(tsdbc_user *u, size_t n);
-int tsdbc_user_create(tsdbc *c, const char *name, const char *password, uint32_t iterations, uint8_t flags);
+<pre><code class="language-c" data-src="client/tsdb_client.h#L93-L98">int tsdbc_user_create(tsdbc *c, const char *name, const char *password, uint32_t iterations, uint8_t flags);
 int tsdbc_user_drop(tsdbc *c, const char *name);
 int tsdbc_user_alter(tsdbc *c, const char *name, uint8_t flags);
 int tsdbc_user_password(tsdbc *c, const char *name, const char *password, uint32_t iterations);
-int tsdbc_grant(tsdbc *c, const char *name, uint8_t kind, const char *selector, uint8_t rights);</code></pre>
+int tsdbc_grant(tsdbc *c, const char *name, uint8_t kind, const char *selector, uint8_t rights);
+int tsdbc_revoke(tsdbc *c, const char *name, uint8_t kind, const char *selector, uint8_t rights);</code></pre>
 <p class="code-source">From examples/client.c and client/tsdb_client.h.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">

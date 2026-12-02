@@ -313,6 +313,13 @@ static inline size_t req_cost(const req *r)
     return (r->owned_buf ? r->owned_cap : r->len) + REQ_OVERHEAD;
 }
 #define REQ_COST(r) req_cost(r)
+/* Payload cost for per-connection PIPE_CAP backpressure: independent of rx_pool slab rounding so
+ * PIPE_CAP always matches queued wire payload bytes (req_mem.held still accounts for full owned_cap). */
+static inline size_t pipe_cost(const req *r)
+{
+    return r->len + REQ_OVERHEAD;
+}
+#define PIPE_COST(r) pipe_cost(r)
 /* What a worker tells the main thread about a connection: output is waiting, or its request finished. */
 typedef struct note {
     struct note *next;
@@ -342,7 +349,7 @@ typedef struct conn {
     req *q_head, *q_tail;
     req *mq_head, *mq_tail; /* the QUERY_MULTIs in q, in order (through mnext), for CANCEL */
     size_t q_multi;         /* how many */
-    size_t q_bytes;         /* REQ_COST of the requests in q */
+    size_t q_bytes;         /* PIPE_COST of the requests in q */
     buf sending;
     size_t sent;
     int64_t tx_t0;      /* start of the progress window of the output (monotonic ms), see on_tick */
@@ -6482,6 +6489,24 @@ static void rdma_activate(conn *c, struct plr_conn *pr)
 
 static size_t pre_queued(const conn *c);
 
+/* Bytes to pass to recv()/io_uring_prep_recv(): cap to the exact remainder of a large (> IN_KEEP) frame
+ * so a larger rx_pool slab never pulls bytes from the next pipelined frame and breaks zero-copy handoff. */
+static size_t recv_room(const conn *c)
+{
+    size_t room = c->in.cap - (size_t)c->in_pad - c->in.len;
+    if (c->in.len >= 4) {
+        uint32_t flen;
+        memcpy(&flen, c->in.p + c->in_pad, 4);
+        size_t need = 4 + (size_t)flen;
+        if (need > IN_KEEP && need > c->in.len) {
+            size_t rest = need - c->in.len;
+            if (rest < room)
+                room = rest;
+        }
+    }
+    return room;
+}
+
 static bool submit_recv(conn *c)
 {
     if (c->recv_inflight || c->closed || c->eof || c->parked)
@@ -6501,18 +6526,12 @@ static bool submit_recv(conn *c)
     }
     in_shrink(c);
     size_t want = RECV_MIN_FREE;
-    bool cap_recv = false;
     uint32_t flen;
     if (c->in.len >= 4 && (memcpy(&flen, c->in.p + c->in_pad, 4), 4 + (size_t)flen > c->in.len)) {
         size_t rest = 4 + (size_t)flen - c->in.len;
         /* a large frame: the rest, into the buffer reserved for it; a small one: room for at least its rest,
          * which parse reserved, so the buffer never grows past IN_KEEP uncounted */
-        if (4 + (size_t)flen > IN_KEEP) {
-            want = rest;
-            cap_recv = true;
-        } else if (rest < want) {
-            want = rest;
-        }
+        want = 4 + (size_t)flen > IN_KEEP || rest < want ? rest : want;
     }
     if (in_reserve(c, want) != 0)
         return true;
@@ -6541,10 +6560,7 @@ static bool submit_recv(conn *c)
         return false;
     }
     atomic_store_explicit(&c->recv_armed, true, memory_order_release);
-    size_t room = c->in.cap - (size_t)c->in_pad - c->in.len;
-    if (cap_recv && want < room)
-        room = want;
-    io_uring_prep_recv(sqe, c->fd, c->in.p + c->in_pad + c->in.len, room, 0);
+    io_uring_prep_recv(sqe, c->fd, c->in.p + c->in_pad + c->in.len, recv_room(c), 0);
     io_uring_sqe_set_data(sqe, &c->recv_ev);
 #endif
     return true;
@@ -6633,7 +6649,7 @@ static void dispatch(conn *c)
     if (!c->q_head)
         c->q_tail = NULL;
     r->next = NULL;
-    c->q_bytes -= REQ_COST(r);
+    c->q_bytes -= PIPE_COST(r);
     if (cancelable(r->op)) { /* the queue's order, so it is the first of them */
         c->mq_head = r->mnext;
         if (!c->mq_head)
@@ -6878,7 +6894,7 @@ static int parse(conn *c)
             else
                 atomic_fetch_sub_explicit(&req_mem.held, c->in_charged - cost, memory_order_relaxed);
             c->in_charged = 0;
-            c->q_bytes += cost;
+            c->q_bytes += PIPE_COST(r);
         } else {
             /* Single allocation with inline 16-byte aligned payload for normal and pipelined frames. */
             r = malloc(sizeof *r + (plen ? plen : 1));
@@ -6889,7 +6905,7 @@ static int parse(conn *c)
                 memcpy(r->payload, base + off + 9, plen);
             size_t cost = REQ_COST(r);
             atomic_fetch_add_explicit(&req_mem.held, cost, memory_order_relaxed);
-            c->q_bytes += cost;
+            c->q_bytes += PIPE_COST(r);
         }
         if (c->q_tail)
             c->q_tail->next = r;
@@ -7439,7 +7455,7 @@ static void ep_round(void)
             ready_tail = NULL;
         nready--;
         for (int iter = 0; iter < EP_DRAIN_MAX && !c->dead && !c->rdma_active && c->recv_inflight && c->readable; iter++) {
-            size_t room = c->in.cap - (size_t)c->in_pad - c->in.len;
+            size_t room = recv_room(c);
             ssize_t r = recv(c->fd, c->in.p + c->in_pad + c->in.len, room, MSG_DONTWAIT);
             int err = errno;
             if (r < 0 && (err == EAGAIN || err == EWOULDBLOCK)) {
