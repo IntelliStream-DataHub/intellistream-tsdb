@@ -5,6 +5,8 @@
 #include "internal.h"
 #include "disk.h"
 #include "chunk.h"
+#include "chunk_priv.h"
+#include "chunkstore_raw.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -662,8 +664,9 @@ int disk_detect(const char *path, const char *sysroot, int *cls_out, char *why, 
         set_why(why, why_cap, "%s: %s", path, strerror(e));
         return e == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
     }
-    unsigned maj = (unsigned)major(st.st_dev);
-    unsigned min = (unsigned)minor(st.st_dev);
+    dev_t dev = S_ISBLK(st.st_mode) ? st.st_rdev : st.st_dev;
+    unsigned maj = (unsigned)major(dev);
+    unsigned min = (unsigned)minor(dev);
     return disk_detect_dev(maj, min, path, sysroot, cls_out, why, why_cap);
 }
 
@@ -1038,6 +1041,95 @@ static int prepare_empty_dir(int dirfd, const char *path, char *why, size_t why_
     return 0;
 }
 
+int disk_init_raw(const char *path, int class_or_0, const char *sysroot, bool force, disk_meta *out, char *why,
+                  size_t why_cap)
+{
+    if (why && why_cap > 0)
+        why[0] = '\0';
+    char *pcopy = NULL;
+    const char *p = NULL;
+    int rc = strip_slashes(path, &pcopy, &p);
+    if (rc != 0) {
+        set_why(why, why_cap, "empty disk path");
+        return rc;
+    }
+    if (class_or_0 != DISK_CLASS_NONE && class_or_0 != DISK_CLASS_NVME && class_or_0 != DISK_CLASS_SSD &&
+        class_or_0 != DISK_CLASS_HDD) {
+        set_why(why, why_cap, "%s: invalid disk class %d", p, class_or_0);
+        free(pcopy);
+        return TSDB_ERR_INVALID;
+    }
+#ifndef TSDB_RAW_DISK
+    (void)sysroot;
+    (void)force;
+    (void)out;
+    set_why(why, why_cap, "%s: raw block device support is disabled in this build", p);
+    free(pcopy);
+    return TSDB_ERR_INVALID;
+#elif !defined(TSDB_EC)
+    (void)sysroot;
+    (void)force;
+    (void)out;
+    set_why(why, why_cap, "%s: raw chunk store requires the erasure codec (built with NO_EC=1)", p);
+    free(pcopy);
+    return TSDB_ERR_INVALID;
+#else
+    struct stat st;
+    if (stat(p, &st) != 0) {
+        int e = errno;
+        set_why(why, why_cap, "%s: %s", p, strerror(e));
+        free(pcopy);
+        return e == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    }
+    if (!S_ISBLK(st.st_mode) && !S_ISREG(st.st_mode)) {
+        set_why(why, why_cap, "%s: not a block device or regular file", p);
+        free(pcopy);
+        return TSDB_ERR_INVALID;
+    }
+    int cls = class_or_0;
+    if (cls == DISK_CLASS_NONE) {
+        dev_t dev = S_ISBLK(st.st_mode) ? st.st_rdev : st.st_dev;
+        rc = disk_detect_dev((unsigned)major(dev), (unsigned)minor(dev), p, sysroot, &cls, why, why_cap);
+        if (rc != 0) {
+            free(pcopy);
+            return rc;
+        }
+    }
+
+    disk_meta d;
+    memset(&d, 0, sizeof d);
+    d.version = DISK_META_VERSION;
+    d.disk_class = cls;
+    d.sync_p50_us = 0;
+    d.bound = false;
+    do {
+        if (chunk_random(d.store_id, sizeof d.store_id) != 0) {
+            set_why(why, why_cap, "%s: failed generating random store id", p);
+            free(pcopy);
+            return TSDB_ERR_IO;
+        }
+    } while (is_zero16(d.store_id));
+
+    uint8_t dimg[DISK_META_BYTES];
+    rc = disk_meta_encode(&d, dimg);
+    if (rc != 0) {
+        set_why(why, why_cap, "%s: failed encoding DISK metadata", p);
+        free(pcopy);
+        return rc;
+    }
+    char mtxt[320];
+    chunk_store_format_meta_text(d.store_id, NULL, mtxt, sizeof mtxt);
+
+    rc = chunk_raw_format(p, d.store_id, mtxt, strlen(mtxt), (const char *)dimg, sizeof dimg, force, why, why_cap);
+    free(pcopy);
+    if (rc != 0)
+        return rc;
+    if (out)
+        *out = d;
+    return 0;
+#endif
+}
+
 int disk_init2(const char *path, int class_or_0, const char *sysroot, bool want_chunks, disk_meta *out, char *why,
                size_t why_cap)
 {
@@ -1048,6 +1140,11 @@ int disk_init2(const char *path, int class_or_0, const char *sysroot, bool want_
     int rc = strip_slashes(path, &pcopy, &p);
     if (rc != 0) {
         set_why(why, why_cap, "empty disk path");
+        return rc;
+    }
+    if (chunk_raw_is_blkdev(p)) {
+        rc = disk_init_raw(p, class_or_0, sysroot, false, out, why, why_cap);
+        free(pcopy);
         return rc;
     }
 
@@ -1219,6 +1316,19 @@ int disk_load(const char *path, disk_meta *out)
     if (rc != 0)
         return rc;
 
+    if (chunk_raw_is_path(p)) {
+        uint8_t buf[DISK_META_BYTES + 16];
+        size_t got = 0;
+        rc = chunk_raw_disk_text_read(p, (char *)buf, sizeof buf, &got);
+        if (rc == 0) {
+            rc = disk_meta_parse(buf, got, out);
+            if (rc == TSDB_ERR_CORRUPT)
+                fprintf(stderr, "tsdb: %s: raw DISK metadata is corrupt\n", p);
+        }
+        free(pcopy);
+        return rc;
+    }
+
     int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) {
         int e = errno;
@@ -1243,6 +1353,48 @@ int disk_bind(const char *path, const uint8_t cluster_uuid[16], uint32_t node_id
     int rc = strip_slashes(path, &pcopy, &p);
     if (rc != 0)
         return rc;
+
+    if (chunk_raw_is_path(p)) {
+        disk_meta cur;
+        rc = disk_load(p, &cur);
+        if (rc != 0) {
+            free(pcopy);
+            return rc;
+        }
+        if (cur.bound) {
+            if (memcmp(cur.cluster_uuid, cluster_uuid, 16) == 0 && cur.node_id == node_id) {
+                free(pcopy);
+                return 0;
+            }
+#ifdef TSDB_TEST_HOOKS
+            if (disk_test_mutant != DISK_MUT_BIND_TWICE)
+#endif
+            {
+                char old_hex[33], new_hex[33];
+                chunk_oid_hex(cur.cluster_uuid, old_hex);
+                chunk_oid_hex(cluster_uuid, new_hex);
+                fprintf(stderr,
+                        "tsdb: %s/%s: already bound to cluster %s node %" PRIu32
+                        ", refusing re-bind to cluster %s node %" PRIu32 "\n",
+                        p, DISK_META_FILE, old_hex, cur.node_id, new_hex, node_id);
+                free(pcopy);
+                return TSDB_ERR_INVALID;
+            }
+        }
+        memcpy(cur.cluster_uuid, cluster_uuid, 16);
+        cur.node_id = node_id;
+        cur.bound = true;
+        uint8_t img[DISK_META_BYTES];
+        rc = disk_meta_encode(&cur, img);
+        if (rc == 0) {
+            char ebuf[256] = {0};
+            rc = chunk_raw_disk_text_write(p, (const char *)img, sizeof img, ebuf, sizeof ebuf);
+            if (rc == CHUNK_ERR_BUSY)
+                rc = TSDB_ERR_LOCKED;
+        }
+        free(pcopy);
+        return rc;
+    }
 
     int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
@@ -1361,6 +1513,52 @@ int disk_rebind(const char *path, const uint8_t cluster_uuid[16], uint32_t old_n
     int rc = strip_slashes(path, &pcopy, &p);
     if (rc != 0)
         return rc;
+
+    if (chunk_raw_is_path(p)) {
+        disk_meta cur;
+        rc = disk_load(p, &cur);
+        if (rc != 0) {
+            free(pcopy);
+            return rc;
+        }
+        if (!cur.bound) {
+            fprintf(stderr, "tsdb: %s/%s: unbound disk cannot be adopted (expected node %" PRIu32 ")\n", p,
+                    DISK_META_FILE, old_node_id);
+            free(pcopy);
+            return TSDB_ERR_INVALID;
+        }
+        if (memcmp(cur.cluster_uuid, cluster_uuid, 16) != 0) {
+            char have_hex[33], want_hex[33];
+            chunk_oid_hex(cur.cluster_uuid, have_hex);
+            chunk_oid_hex(cluster_uuid, want_hex);
+            fprintf(stderr,
+                    "tsdb: %s/%s: belongs to cluster %s node %" PRIu32 ", refusing adoption into cluster %s\n", p,
+                    DISK_META_FILE, have_hex, cur.node_id, want_hex);
+            free(pcopy);
+            return TSDB_ERR_INVALID;
+        }
+        if (cur.node_id == new_node_id) {
+            free(pcopy);
+            return 0;
+        }
+        if (cur.node_id != old_node_id) {
+            fprintf(stderr, "tsdb: %s/%s: bound to node %" PRIu32 ", expected node %" PRIu32 " for adoption\n", p,
+                    DISK_META_FILE, cur.node_id, old_node_id);
+            free(pcopy);
+            return TSDB_ERR_INVALID;
+        }
+        cur.node_id = new_node_id;
+        uint8_t img[DISK_META_BYTES];
+        rc = disk_meta_encode(&cur, img);
+        if (rc == 0) {
+            char ebuf[256] = {0};
+            rc = chunk_raw_disk_text_write(p, (const char *)img, sizeof img, ebuf, sizeof ebuf);
+            if (rc == CHUNK_ERR_BUSY)
+                rc = TSDB_ERR_LOCKED;
+        }
+        free(pcopy);
+        return rc;
+    }
 
     int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {

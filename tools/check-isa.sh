@@ -108,6 +108,7 @@ for b in "$@"; do
         case "$base" in
         *_v3 | *_v4) continue ;;
         HUF_*_bmi2 | FSE_*_bmi2 | ZSTD_*_bmi2 | HUF_*_fast | HUF_*_fast_c_loop | HUF_*_fast_asm_loop) continue ;;
+        blake3_*_avx2 | blake3_*_avx512) continue ;;
         esac
         grep -qx "$base" "$tmp/simd_fns" && continue
         grep -qx "$base" "$tmp/ec_fns" && continue

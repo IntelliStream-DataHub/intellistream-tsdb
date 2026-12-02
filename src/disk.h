@@ -83,6 +83,12 @@ int disk_init2(const char *path, int class_or_0, const char *sysroot, bool want_
                size_t why_cap);
 int disk_init(const char *path, int class_or_0, const char *sysroot, disk_meta *out);
 
+/* Initialise a raw block device (/dev/...) or pre-sized regular file as a raw EC chunk store (no filesystem).
+ * Automatically used by disk_init2() when `path` is a block device; pass force=true to overwrite an existing
+ * chunk store or foreign filesystem/LVM/ZFS/RAID signature. */
+int disk_init_raw(const char *path, int class_or_0, const char *sysroot, bool force, disk_meta *out, char *why,
+                  size_t why_cap);
+
 /* Load and verify <path>/DISK. Returns TSDB_ERR_NOTFOUND if absent, TSDB_ERR_CORRUPT (logging `path` to stderr)
  * on bad format or checksum, TSDB_ERR_IO on I/O error. */
 int disk_load(const char *path, disk_meta *out);

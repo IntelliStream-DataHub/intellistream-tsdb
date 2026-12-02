@@ -26,6 +26,7 @@
 #include "../client/tsdb_crypto.h"
 #include "../src/chunk.h"
 #include "../src/chunk_priv.h"
+#include "../src/chunkstore_raw.h"
 #include "../src/chunkmove.h"
 #include "../src/compat.h"
 #include "../src/cvol.h"
@@ -58,6 +59,7 @@ struct disk_entry {
     int stated_class;
     int from_dir; /* 1: only named by --dir (skips /sys detection, logs --dir warning) */
     int is_dir;   /* 1: engine directory (--dir, even if also named by --disk; missing DISK always refuses) */
+    int is_raw;   /* 1: raw block device / rawcs image (chunk-only; chunks_path == path; no POSIX dirs) */
     int present; /* 1: DISK loaded; 0: known store missing (reported DOWN) */
     disk_meta meta;
     int effective_class;
@@ -271,6 +273,12 @@ static int same_path(const char *a, const char *b)
 
 static uint64_t fs_size_bytes(const char *path)
 {
+    if (chunk_raw_is_path(path)) {
+        chunk_raw_probe_info pi;
+        if (chunk_raw_probe(path, &pi, NULL, 0) == 0 && pi.device_size > 0)
+            return pi.device_size;
+        return 1;
+    }
     struct statvfs sv;
     if (statvfs(path, &sv) != 0)
         return 1;
@@ -324,9 +332,11 @@ static void close_all_locks_locked(void)
 
 static int try_lock_disk(const char *path, int *fd_out, char *err, size_t errlen)
 {
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int flags = chunk_raw_is_path(path) ? (O_RDONLY | O_CLOEXEC) : (O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open(path, flags);
     if (fd < 0) {
-        snprintf(err, errlen, "disk %s: cannot open directory: %s", path, strerror(errno));
+        snprintf(err, errlen, "disk %s: cannot open %s: %s", path,
+                 (flags & O_DIRECTORY) ? "directory" : "raw device", strerror(errno));
         return -1;
     }
     while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -1737,13 +1747,21 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
             pthread_mutex_unlock(&g_mu);
             return -1;
         }
+        d->is_raw = chunk_raw_is_path(d->path) ? 1 : 0;
+        if (d->is_raw && d->is_dir) {
+            snprintf(err, errlen,
+                     "disk %s (--dir): raw block device cannot be used as --dir (engine/WAL requires a filesystem)",
+                     d->path);
+            pthread_mutex_unlock(&g_mu);
+            return -1;
+        }
         d->present = 1;
         d->state = d->pending_adopt ? META_STORE_DOWN : META_STORE_UP;
         d->meta = dm;
         d->effective_class = dm.disk_class;
         d->sync_us = dm.sync_p50_us;
         d->size_bytes = fs_size_bytes(d->path);
-        d->dev = st.st_dev;
+        d->dev = S_ISBLK(st.st_mode) ? st.st_rdev : st.st_dev;
 
         /* E58 st_dev check: refuse /, --state-dir, or another present --disk unless --allow-shared-device. */
         int check_dev = !G.allow_shared;
@@ -1886,7 +1904,9 @@ static void compute_uses_locked(void)
          * chunks on a server without capacity disks. Preserve recorded metadata/DISKS uses for missing (!present)
          * entries so DOWN slots keep their recorded chunk-store assignment. */
         if (d->present || d->uses == 0) {
-            if (d->effective_class == DISK_CLASS_HDD) {
+            if (d->is_raw) {
+                d->uses = META_DISK_USE_CHUNK;
+            } else if (d->effective_class == DISK_CLASS_HDD) {
                 d->uses = META_DISK_USE_CHUNK;
             } else if (has_cap) {
                 d->uses = META_DISK_USE_LOG;
@@ -1894,7 +1914,7 @@ static void compute_uses_locked(void)
                 d->uses = META_DISK_USE_LOG | META_DISK_USE_CHUNK;
             }
         }
-        if (d->present && !has_cap && (d->uses & META_DISK_USE_CHUNK) == 0 && d->effective_class != DISK_CLASS_HDD)
+        if (d->present && !d->is_raw && !has_cap && (d->uses & META_DISK_USE_CHUNK) == 0 && d->effective_class != DISK_CLASS_HDD)
             d->uses = META_DISK_USE_LOG | META_DISK_USE_CHUNK;
         /* Only configured disk paths (d->path[0] != '\0') occupy chunk-backend slots: a temporarily missing --disk
          * keeps a NULL DOWN_MISSING slot at its index, while a retired/replaced metadata-only id (no path) does not
@@ -1902,8 +1922,12 @@ static void compute_uses_locked(void)
         if ((d->uses & META_DISK_USE_CHUNK) && G.role != META_ROLE_COMPUTE && d->state != META_STORE_DESTROYED &&
             d->state != META_STORE_OUT && d->path[0] != '\0')
             d->has_chunks = 1;
-        if (d->has_chunks && d->present)
-            snprintf(d->chunks_path, sizeof d->chunks_path, "%s/chunks", d->path);
+        if (d->has_chunks && d->present) {
+            if (d->is_raw)
+                snprintf(d->chunks_path, sizeof d->chunks_path, "%s", d->path);
+            else
+                snprintf(d->chunks_path, sizeof d->chunks_path, "%s/chunks", d->path);
+        }
         /* R13 r13-lmove (E50): when capacity disks are added to an all-flash server, any fast disk that already holds
          * a `<disk>/chunks/` store is still opened so reads stay whole and start-time dedupe sees both stores, while
          * marked draining (no new puts; background drain moves its chunks locally onto capacity disks). */
@@ -2096,7 +2120,10 @@ int disks_start(char *err, size_t errlen)
                              d->path, have_hex, d->meta.node_id, want_hex, me.id);
                     goto fail;
                 }
-                d->lock_fd = lfd; /* already bound to us: keep the exclusive flock */
+                if (d->is_raw)
+                    close(lfd); /* chunksrv holds the exclusive flock+O_EXCL on d->chunks_path == d->path */
+                else
+                    d->lock_fd = lfd; /* already bound to us: keep the exclusive flock */
             } else {
                 close(lfd); /* release briefly so disk_bind() can lock and atomically update DISK */
             }
@@ -2156,7 +2183,7 @@ int disks_start(char *err, size_t errlen)
             chunk_oid_hex(me.uuid, chex);
             fprintf(stderr, "tsdbd: disks: bound %s (store %s, class %s) to cluster %s node %" PRIu32 "\n", d->path,
                     shex, disk_class_name(d->effective_class), chex, me.id);
-            if (try_lock_disk(d->path, &d->lock_fd, err, errlen) != 0)
+            if (!d->is_raw && try_lock_disk(d->path, &d->lock_fd, err, errlen) != 0)
                 goto fail;
         }
     }
@@ -2273,14 +2300,18 @@ fail:
     return -1;
 }
 
-int disks_bind_late(const uint8_t cluster_uuid[16], uint32_t node_id, char *err, size_t errlen)
+int disks_bind_late_cs(const uint8_t cluster_uuid[16], uint32_t node_id, struct chunksrv *open_cs, char *err,
+                       size_t errlen)
 {
     /* Snapshot unbound present paths under lock, bind off-lock, then update state. */
     struct {
         int idx;
+        int is_raw;
+        int chunk_slot;
         char path[PATH_MAX];
         uint8_t store_id[16];
         int cls;
+        disk_meta meta;
     } todo[DISKS_MAX];
     int ntodo = 0;
 
@@ -2327,9 +2358,12 @@ int disks_bind_late(const uint8_t cluster_uuid[16], uint32_t node_id, char *err,
             continue;
         }
         todo[ntodo].idx = i;
+        todo[ntodo].is_raw = d->is_raw;
+        todo[ntodo].chunk_slot = d->chunk_slot;
         snprintf(todo[ntodo].path, sizeof todo[ntodo].path, "%s", d->path);
         memcpy(todo[ntodo].store_id, d->meta.store_id, 16);
         todo[ntodo].cls = d->effective_class;
+        todo[ntodo].meta = d->meta;
         ntodo++;
     }
     pthread_mutex_unlock(&g_mu);
@@ -2339,7 +2373,30 @@ int disks_bind_late(const uint8_t cluster_uuid[16], uint32_t node_id, char *err,
         lock_fds[t] = -1;
 
     for (int t = 0; t < ntodo; t++) {
-        int rc = disk_bind(todo[t].path, cluster_uuid, node_id);
+        int rc = 0;
+        if (todo[t].is_raw && todo[t].chunk_slot >= 0) {
+            /* Raw disk already open in chunksrv: persist bound DISK metadata through the open raw store. */
+            struct chunksrv *held = open_cs ? NULL : chunksrv_cluster_hold();
+            struct chunksrv *cs = open_cs ? open_cs : held;
+            chunk_store *st = cs ? chunk_be_raw_store_ref(chunksrv_backend(cs), todo[t].chunk_slot) : NULL;
+            if (st) {
+                disk_meta nm = todo[t].meta;
+                memcpy(nm.cluster_uuid, cluster_uuid, 16);
+                nm.node_id = node_id;
+                nm.bound = true;
+                uint8_t img[DISK_META_BYTES];
+                rc = disk_meta_encode(&nm, img);
+                if (rc == 0)
+                    rc = chunk_store_raw_write_disk(st, img, sizeof img);
+                chunk_store_unref(st);
+            } else {
+                rc = disk_bind(todo[t].path, cluster_uuid, node_id);
+            }
+            if (held)
+                chunksrv_cluster_release();
+        } else {
+            rc = disk_bind(todo[t].path, cluster_uuid, node_id);
+        }
         if (rc != 0) {
             for (int k = 0; k < t; k++)
                 if (lock_fds[k] >= 0)
@@ -2348,7 +2405,7 @@ int disks_bind_late(const uint8_t cluster_uuid[16], uint32_t node_id, char *err,
                      tsdb_strerror(rc));
             return -1;
         }
-        if (try_lock_disk(todo[t].path, &lock_fds[t], err, errlen) != 0) {
+        if (!todo[t].is_raw && try_lock_disk(todo[t].path, &lock_fds[t], err, errlen) != 0) {
             for (int k = 0; k < t; k++)
                 if (lock_fds[k] >= 0)
                     close(lock_fds[k]);
@@ -2384,6 +2441,11 @@ int disks_bind_late(const uint8_t cluster_uuid[16], uint32_t node_id, char *err,
     persist_known_from_state();
     cluster_beat_soon();
     return 0;
+}
+
+int disks_bind_late(const uint8_t cluster_uuid[16], uint32_t node_id, char *err, size_t errlen)
+{
+    return disks_bind_late_cs(cluster_uuid, node_id, NULL, err, errlen);
 }
 
 void disks_chunk_layout(const char **paths, int *prefs, bool *draining, int cap, int *n_out)
@@ -3876,10 +3938,36 @@ static uint64_t walk_dir_bytes_capped(const char *path, int depth, uint32_t *rem
     return sum;
 }
 
-static void walk_disk_raw(const char *path, uint8_t uses, int has_chunks, const char *chunks_path, int allow_shared,
-                          uint64_t fs_overhead, struct raw_disk_uses *u)
+static void walk_disk_raw(const char *path, uint8_t uses, int has_chunks, int chunk_slot, const char *chunks_path,
+                          int allow_shared, uint64_t fs_overhead, struct raw_disk_uses *u)
 {
     memset(u, 0, sizeof *u);
+    if (chunk_raw_is_path(path)) {
+        uint64_t used = 0, avail = 0, total = 0;
+        int got = 0;
+        if (chunk_slot >= 0) {
+            struct chunksrv *cs = chunksrv_cluster_hold();
+            chunk_store *st = cs ? chunk_be_raw_store_ref(chunksrv_backend(cs), chunk_slot) : NULL;
+            if (st) {
+                chunk_store_fs_refresh(st);
+                if (chunk_store_fs_bytes_cached(st, &used, &avail, &total) == 0 && total > 0)
+                    got = 1;
+                chunk_store_unref(st);
+            }
+            if (cs)
+                chunksrv_cluster_release();
+        }
+        if (!got) {
+            chunk_raw_probe_info pi;
+            if (chunk_raw_probe(path, &pi, NULL, 0) == 0 && pi.device_size > 0)
+                total = pi.device_size;
+        }
+        u->size_bytes = total > 0 ? total : 1;
+        u->fs_used = used;
+        u->chunks = used;
+        u->chunks_exact = 1;
+        return;
+    }
     struct statvfs sv;
     if (statvfs(path, &sv) == 0 && sv.f_blocks > 0) {
         uint64_t unit = sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
@@ -4068,7 +4156,7 @@ static void usage_worker_unref(struct disk_usage_worker *w)
 
 static void disk_usage_sample_one(struct disk_usage_worker *w)
 {
-    int allow_shared = 0, has_chunks = 0;
+    int allow_shared = 0, has_chunks = 0, chunk_slot = -1;
 #ifdef TSDB_TEST_HOOKS
     int eff_class = 0;
 #endif
@@ -4085,6 +4173,7 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
             memcmp(d->meta.store_id, w->store_id, 16) == 0) {
             allow_shared = G.allow_shared;
             has_chunks = d->has_chunks;
+            chunk_slot = d->chunk_slot;
             fs_overhead = d->usage_fs_overhead;
 #ifdef TSDB_TEST_HOOKS
             eff_class = d->effective_class;
@@ -4100,7 +4189,7 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
 
     /* Walk this single disk off g_mu and off any engine lock. */
     struct raw_disk_uses ru;
-    walk_disk_raw(w->path, uses, has_chunks, w->chunks_path, allow_shared, fs_overhead, &ru);
+    walk_disk_raw(w->path, uses, has_chunks, chunk_slot, w->chunks_path, allow_shared, fs_overhead, &ru);
 
 #ifdef TSDB_TEST_HOOKS
     uint8_t sids1[1][16];
@@ -5320,14 +5409,23 @@ static void *disks_replace_main(void *arg)
                     for (int j = 0; j < G.ndisks; j++)
                         if (G.disks[j].state != META_STORE_DESTROYED && G.disks[j].effective_class == DISK_CLASS_HDD)
                             has_cap = 1;
-                    d->uses = d->effective_class == DISK_CLASS_HDD ? META_DISK_USE_CHUNK
-                              : has_cap                            ? META_DISK_USE_LOG
-                                                                   : (META_DISK_USE_LOG | META_DISK_USE_CHUNK);
+                    d->is_raw = chunk_raw_is_path(todo[a].path) ? 1 : 0;
+                    d->uses = d->is_raw                         ? META_DISK_USE_CHUNK
+                              : d->effective_class == DISK_CLASS_HDD ? META_DISK_USE_CHUNK
+                              : has_cap                              ? META_DISK_USE_LOG
+                                                                     : (META_DISK_USE_LOG | META_DISK_USE_CHUNK);
                     if ((d->uses & META_DISK_USE_CHUNK) && G.role != META_ROLE_COMPUTE && d->chunk_slot >= 0) {
                         d->has_chunks = 1;
-                        snprintf(d->chunks_path, sizeof d->chunks_path, "%s/chunks", todo[a].path);
+                        if (d->is_raw)
+                            snprintf(d->chunks_path, sizeof d->chunks_path, "%s", todo[a].path);
+                        else
+                            snprintf(d->chunks_path, sizeof d->chunks_path, "%s/chunks", todo[a].path);
                         snprintf(cpath, sizeof cpath, "%s", d->chunks_path);
                         attach_slot = d->chunk_slot;
+                    }
+                    if (d->is_raw && d->lock_fd >= 0) {
+                        close(d->lock_fd);
+                        d->lock_fd = -1;
                     }
                     adopted = 1;
                 }
@@ -5741,8 +5839,19 @@ static void disks_try_adopt(const struct cluster_copy *c)
     int need_kick_rec = 0;
     for (int t = 0; t < ntodo; t++) {
         int new_lfd = -1;
+        int is_raw = chunk_raw_is_path(todo[t].path) ? 1 : 0;
+        if (is_raw && todo[t].lock_fd >= 0) {
+            /* Release pending_adopt flock before disk_rebind / chunk_store_prepare_attach open the raw device. */
+            pthread_mutex_lock(&g_mu);
+            if (todo[t].disk_idx >= 0 && todo[t].disk_idx < G.ndisks &&
+                G.disks[todo[t].disk_idx].lock_fd == todo[t].lock_fd)
+                G.disks[todo[t].disk_idx].lock_fd = -1;
+            pthread_mutex_unlock(&g_mu);
+            close(todo[t].lock_fd);
+            todo[t].lock_fd = -1;
+        }
         if (!skip_rebind) {
-            int rc = todo[t].lock_fd >= 0
+            int rc = (!is_raw && todo[t].lock_fd >= 0)
                          ? disk_rebind_locked(todo[t].lock_fd, todo[t].path, me_self.uuid, adopt_old, me_self.id)
                          : disk_rebind(todo[t].path, me_self.uuid, adopt_old, me_self.id);
             if (rc != 0) {
@@ -5762,7 +5871,7 @@ static void disks_try_adopt(const struct cluster_copy *c)
         } else {
             fprintf(stderr, "tsdbd: disks: MUTANT adoptnorebind: skipping DISK rewrite on %s\n", todo[t].path);
         }
-        if (todo[t].lock_fd < 0) {
+        if (!is_raw && todo[t].lock_fd < 0) {
             char lerr[256] = "";
             if (try_lock_disk(todo[t].path, &new_lfd, lerr, sizeof lerr) != 0) {
                 if (adopt_should_log_err())
@@ -5771,10 +5880,12 @@ static void disks_try_adopt(const struct cluster_copy *c)
                 continue;
             }
         }
-        if (!skip_logdir)
-            adopt_setaside_logdirs(todo[t].path, adopt_old, 1);
-        else
-            fprintf(stderr, "tsdbd: disks: MUTANT adoptlogdir: keeping v<N> log directories on %s\n", todo[t].path);
+        if (!is_raw) {
+            if (!skip_logdir)
+                adopt_setaside_logdirs(todo[t].path, adopt_old, 1);
+            else
+                fprintf(stderr, "tsdbd: disks: MUTANT adoptlogdir: keeping v<N> log directories on %s\n", todo[t].path);
+        }
 
         if (todo[t].has_chunks && todo[t].chunk_slot >= 0 && todo[t].cpath[0]) {
             uint8_t cid[16];

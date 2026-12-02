@@ -33,6 +33,7 @@
  */
 #define _GNU_SOURCE
 #include "health_rules.h"
+#include "chunkstore_raw.h"
 #include "internal.h"
 
 #include <errno.h>
@@ -117,8 +118,34 @@ static int64_t wall_ms(void)
 /* ------------------------------------------------------------ probe I/O */
 
 /* Returns 0 or an errno. */
+static int probe_raw_sb(const char *path)
+{
+    void *buf;
+    if (posix_memalign(&buf, PROBE_BYTES, PROBE_BYTES))
+        return ENOMEM;
+    int fd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0 && errno == EINVAL)
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    int err = 0;
+    if (fd < 0)
+        err = errno;
+    else {
+        ssize_t r = pread(fd, buf, PROBE_BYTES, 0);
+        if (r < 0)
+            err = errno;
+        else if (r < 8 || memcmp(buf, "ISOCHNK1", 8) != 0)
+            err = EIO;
+    }
+    if (fd >= 0)
+        close(fd);
+    free(buf);
+    return err;
+}
+
 static int probe_read(const char *dir)
 {
+    if (chunk_raw_is_path(dir))
+        return probe_raw_sb(dir);
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/PROBE", dir);
     void *buf;
@@ -141,6 +168,8 @@ static int probe_read(const char *dir)
 /* Makes PROBE if the directory has none: an existing directory of a volume, so this creates nothing implicitly. */
 static int probe_make(const char *dir)
 {
+    if (chunk_raw_is_path(dir))
+        return 0;
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/PROBE", dir);
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
@@ -154,6 +183,8 @@ static int probe_make(const char *dir)
 
 static int probe_write(const char *dir, const char *node, uint64_t n)
 {
+    if (chunk_raw_is_path(dir))
+        return probe_raw_sb(dir);
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/PROBE.%s", dir, node);
     int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);

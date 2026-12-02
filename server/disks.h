@@ -116,6 +116,8 @@ int disks_creport_register(void);
  * chunk-store path selection, HBS_DISKS and metrics registration. */
 int disks_start(char *err, size_t errlen);
 /* Late binding once a newly-started server joins a cluster (called off the cluster thread). */
+struct chunksrv;
+int disks_bind_late_cs(const uint8_t cluster_uuid[16], uint32_t node_id, struct chunksrv *cs, char *err, size_t errlen);
 int disks_bind_late(const uint8_t cluster_uuid[16], uint32_t node_id, char *err, size_t errlen);
 /* Fill `paths[0..cap)` with the `<disk>/chunks` directories this server serves and store count in `*n_out`. */
 void disks_chunk_paths(const char **paths, int cap, int *n_out);

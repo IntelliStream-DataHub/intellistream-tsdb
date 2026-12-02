@@ -31,6 +31,7 @@
 #include "internal.h"
 #include "chunk.h"
 #include "chunk_priv.h"
+#include "chunkstore_raw.h"
 #include "chunkmove.h"
 #include "chunkscrub.h"
 
@@ -67,6 +68,7 @@ struct chunk_store {
     bool read_only;   /* R15 D13: opened with CHUNK_OPEN_RDONLY (no flock, no EPOCH, no tmp cleanup, no write/del) */
     char *path;
     int dirfd;
+    chunk_raw_store *raw; /* non-NULL when backed by a raw block device / rawcs image (dirfd == -1) */
     uint8_t id[16];
     chunk_store_owner owner; /* what META says (D11); unset for a store made without one */
     pthread_mutex_t mu; /* the epochs, and the instant of a rename or an unlink */
@@ -252,37 +254,18 @@ static bool meta_other_version(const char *buf, size_t got, unsigned *ver_out)
     return true;
 }
 
-static int meta_read_ex(int dirfd, uint8_t id[16], chunk_store_owner *ow, bool *other_ver, unsigned *bad_ver)
+void chunk_store_format_meta_text(const uint8_t id[16], const chunk_store_owner *ow, char *out, size_t cap)
+{
+    meta_text(out, cap, id, ow);
+}
+
+static int meta_parse_buf(const char *buf, size_t got, uint8_t id[16], chunk_store_owner *ow, bool *other_ver,
+                          unsigned *bad_ver)
 {
     if (other_ver)
         *other_ver = false;
     if (bad_ver)
         *bad_ver = 0;
-    int fd = openat(dirfd, "META", O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
-    char buf[320];
-    size_t got = 0;
-    int rc = 0;
-    for (;;) {
-        ssize_t r = read(fd, buf + got, sizeof buf - got);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r < 0) {
-            rc = TSDB_ERR_IO;
-            break;
-        }
-        if (r == 0)
-            break;
-        got += (size_t)r;
-        if (got == sizeof buf) {
-            rc = TSDB_ERR_CORRUPT; /* longer than any META */
-            break;
-        }
-    }
-    close(fd);
-    if (rc)
-        return rc;
     unsigned ov = 0;
     if (meta_other_version(buf, got, &ov)) {
         if (other_ver)
@@ -332,10 +315,68 @@ static int meta_read_ex(int dirfd, uint8_t id[16], chunk_store_owner *ow, bool *
     return 0;
 }
 
+static int meta_read_ex(int dirfd, uint8_t id[16], chunk_store_owner *ow, bool *other_ver, unsigned *bad_ver)
+{
+    if (other_ver)
+        *other_ver = false;
+    if (bad_ver)
+        *bad_ver = 0;
+    int fd = openat(dirfd, "META", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    char buf[320];
+    size_t got = 0;
+    int rc = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf + got, sizeof buf - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            rc = TSDB_ERR_IO;
+            break;
+        }
+        if (r == 0)
+            break;
+        got += (size_t)r;
+        if (got == sizeof buf) {
+            rc = TSDB_ERR_CORRUPT; /* longer than any META */
+            break;
+        }
+    }
+    close(fd);
+    if (rc)
+        return rc;
+    return meta_parse_buf(buf, got, id, ow, other_ver, bad_ver);
+}
+
 int chunk_store_meta_read(const char *path, uint8_t id_out[16], chunk_store_owner *ow_out)
 {
     if (!path || !*path)
         return TSDB_ERR_INVALID;
+    if (chunk_raw_is_path(path)) {
+        char buf[320];
+        size_t got = 0;
+        int rc = chunk_raw_meta_text_read(path, buf, sizeof buf, &got);
+        uint8_t id[16];
+        chunk_store_owner ow = {0};
+        bool other_ver = false;
+        unsigned bad_ver = 0;
+        if (rc == 0)
+            rc = meta_parse_buf(buf, got, id, &ow, &other_ver, &bad_ver);
+        if (rc == TSDB_ERR_CORRUPT && other_ver) {
+            fprintf(stderr,
+                    "tsdb: %s/META: chunk store version %u, this build reads %d — this release needs a maintenance window: "
+                    "see its CHANGELOG (docs/release.md)\n",
+                    path, bad_ver, CHUNK_STORE_VERSION);
+        }
+        if (rc == 0) {
+            if (id_out)
+                memcpy(id_out, id, 16);
+            if (ow_out)
+                *ow_out = ow;
+        }
+        return rc;
+    }
     int dirfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0)
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
@@ -381,6 +422,24 @@ static int sync_dir_path_parent(const char *path)
     return rc;
 }
 
+int chunk_store_init_raw(const char *path, const uint8_t *id, const chunk_store_owner *owner, bool force,
+                         uint8_t id_out[16], char *err, size_t errlen)
+{
+    if (!path || !*path)
+        return TSDB_ERR_INVALID;
+    uint8_t sid[16];
+    if (id)
+        memcpy(sid, id, 16);
+    else if (chunk_random(sid, 16) != 0)
+        return TSDB_ERR_IO;
+    char text[320];
+    meta_text(text, sizeof text, sid, owner);
+    int rc = chunk_raw_format(path, sid, text, strlen(text), NULL, 0, force, err, errlen);
+    if (rc == 0 && id_out)
+        memcpy(id_out, sid, 16);
+    return rc;
+}
+
 int chunk_store_init(const char *path, const uint8_t *id, uint8_t id_out[16])
 {
     return chunk_store_init2(path, id, NULL, id_out);
@@ -390,6 +449,13 @@ int chunk_store_init2(const char *path, const uint8_t *id, const chunk_store_own
 {
     if (!path || !*path)
         return TSDB_ERR_INVALID;
+    if (chunk_raw_is_path(path)) {
+        char ebuf[256] = {0};
+        int rc = chunk_store_init_raw(path, id, owner, false, id_out, ebuf, sizeof ebuf);
+        if (rc != 0 && ebuf[0])
+            fprintf(stderr, "tsdb: raw chunk store init %s: %s\n", path, ebuf);
+        return rc;
+    }
     /* Strip trailing slashes (except "/") so O_NOFOLLOW catches symlinked target directories too. */
     size_t plen = strlen(path);
     while (plen > 1 && path[plen - 1] == '/')
@@ -541,6 +607,29 @@ static int vol_get(chunk_store *st, uint32_t vol, bool create, vol_state **out)
             *out = &st->v[i];
             return 0;
         }
+    if (st->raw) {
+        if (!create)
+            return TSDB_ERR_NOTFOUND;
+        if (st->read_only)
+            return TSDB_ERR_READONLY;
+        int erc = chunk_raw_epoch_store(st->raw, vol, 0);
+        if (erc != 0) {
+            store_fail(st, "raw EPOCH init", EIO);
+            return erc;
+        }
+        if (st->nv == st->capv) {
+            size_t nc = st->capv ? 2 * st->capv : 4;
+            vol_state *nv = realloc(st->v, nc * sizeof *nv);
+            if (!nv)
+                return TSDB_ERR_NOMEM;
+            st->v = nv;
+            st->capv = nc;
+        }
+        vol_state *v = &st->v[st->nv++];
+        *v = (vol_state){.vol = vol, .dirfd = -1, .efd = -1, .epoch = 0, .gen = 1, .slot = 0, .unsure = false};
+        *out = v;
+        return 0;
+    }
     if (st->read_only) {
         if (create)
             return TSDB_ERR_READONLY;
@@ -692,6 +781,16 @@ static int vol_get(chunk_store *st, uint32_t vol, bool create, vol_state **out)
 /* Raises the volume's EPOCH to e and syncs it; mu held. Fail-stop on any failure. */
 static int epoch_store(chunk_store *st, vol_state *v, uint64_t e)
 {
+    if (st->raw) {
+        int rc = chunk_raw_epoch_store(st->raw, v->vol, e);
+        if (rc != 0) {
+            store_fail(st, "raw EPOCH write", EIO);
+            return TSDB_ERR_IO;
+        }
+        v->gen++;
+        v->epoch = e;
+        return 0;
+    }
     uint8_t page[EPOCH_PAGE];
     int target = 1 - v->slot; /* the older generation */
     epoch_fill(page, e, v->gen + 1);
@@ -743,6 +842,26 @@ int chunk_store_check_versions(const char *store_path, char *err, size_t errlen)
 {
     if (!store_path || !*store_path)
         return 0;
+    if (chunk_raw_is_path(store_path)) {
+        char buf[320];
+        size_t got = 0;
+        if (chunk_raw_meta_text_read(store_path, buf, sizeof buf, &got) != 0)
+            return 0;
+        uint8_t id[16];
+        chunk_store_owner ow = {0};
+        bool other_ver = false;
+        unsigned bad_ver = 0;
+        int rc = meta_parse_buf(buf, got, id, &ow, &other_ver, &bad_ver);
+        if (rc == TSDB_ERR_CORRUPT && other_ver) {
+            if (err && errlen)
+                snprintf(err, errlen,
+                         "%s/META: chunk store version %u, this build reads %d — this release needs a maintenance window: "
+                         "see its CHANGELOG (docs/release.md)",
+                         store_path, bad_ver, CHUNK_STORE_VERSION);
+            return -1;
+        }
+        return 0;
+    }
     int dirfd = open(store_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0)
         return 0;
@@ -814,10 +933,116 @@ int chunk_store_check_versions(const char *store_path, char *err, size_t errlen)
     return bad ? -1 : 0;
 }
 
+static int store_open_raw(const char *path, const uint8_t *expect_id, const uint8_t *expect_db, bool read_only,
+                          bool quiet, chunk_store **out)
+{
+    char mbuf[320];
+    size_t mlen = 0;
+    uint32_t *vols = NULL;
+    uint64_t *epochs = NULL;
+    size_t nvols = 0;
+    chunk_raw_store *raw = NULL;
+    int rc = chunk_raw_open(path, read_only, quiet, &raw, mbuf, sizeof mbuf, &mlen, &vols, &epochs, &nvols);
+    if (rc != 0)
+        return rc;
+
+    uint8_t id[16];
+    chunk_store_owner ow = {0};
+    bool other_ver = false;
+    unsigned bad_ver = 0;
+    rc = meta_parse_buf(mbuf, mlen, id, &ow, &other_ver, &bad_ver);
+    if (rc == TSDB_ERR_CORRUPT && !quiet) {
+        if (other_ver)
+            fprintf(stderr,
+                    "tsdb: %s/META: chunk store version %u, this build reads %d — this release needs a maintenance "
+                    "window: see its CHANGELOG (docs/release.md)\n",
+                    path, bad_ver, CHUNK_STORE_VERSION);
+        else
+            fprintf(stderr, "tsdb: raw chunk store %s: META is damaged: the open fails\n", path);
+    }
+    if (rc == 0 && expect_id && memcmp(expect_id, id, 16) != 0) {
+        char a[33], b[33];
+        chunk_oid_hex(id, a);
+        chunk_oid_hex(expect_id, b);
+        if (!quiet)
+            fprintf(stderr, "tsdb: chunk store %s: its META says store %s, but it should be %s: not that disk (lost)\n",
+                    path, a, b);
+        rc = CHUNK_ERR_STORE_ID;
+    }
+    if (rc == 0 && expect_db) {
+        if (!ow.db_set) {
+            char b[33];
+            chunk_oid_hex(expect_db, b);
+            if (!quiet)
+                fprintf(stderr, "tsdb: chunk store %s: its META has no db= binding, but expected database %s: refused\n",
+                        path, b);
+            rc = CHUNK_ERR_STORE_ID;
+        } else if (memcmp(ow.db_id, expect_db, 16) != 0) {
+            char a[33], b[33];
+            chunk_oid_hex(ow.db_id, a);
+            chunk_oid_hex(expect_db, b);
+            if (!quiet)
+                fprintf(stderr, "tsdb: chunk store %s: its META binds it to database %s, not %s: refused\n",
+                        path, a, b);
+            rc = CHUNK_ERR_STORE_ID;
+        }
+    }
+    if (rc != 0) {
+        free(vols);
+        free(epochs);
+        chunk_raw_close(raw);
+        return rc;
+    }
+
+    chunk_store *st = calloc(1, sizeof *st);
+    if (!st) {
+        free(vols);
+        free(epochs);
+        chunk_raw_close(raw);
+        return TSDB_ERR_NOMEM;
+    }
+    atomic_init(&st->refs, 1);
+    st->read_only = read_only;
+    st->path = strdup(path);
+    st->dirfd = -1;
+    st->raw = raw;
+    memcpy(st->id, id, 16);
+    st->owner = ow;
+    pthread_mutex_init(&st->mu, NULL);
+    if (!st->path) {
+        free(vols);
+        free(epochs);
+        chunk_store_close(st);
+        return TSDB_ERR_NOMEM;
+    }
+    if (nvols > 0) {
+        st->v = calloc(nvols, sizeof *st->v);
+        if (!st->v) {
+            free(vols);
+            free(epochs);
+            chunk_store_close(st);
+            return TSDB_ERR_NOMEM;
+        }
+        st->nv = nvols;
+        st->capv = nvols;
+        for (size_t i = 0; i < nvols; i++) {
+            st->v[i] = (vol_state){.vol = vols[i], .dirfd = -1, .efd = -1, .epoch = epochs[i], .gen = 1,
+                                   .slot = 0, .unsure = false};
+        }
+    }
+    free(vols);
+    free(epochs);
+    chunk_store_fs_refresh(st);
+    *out = st;
+    return 0;
+}
+
 static int store_open(const char *path, const uint8_t *expect_id, const uint8_t *expect_db, bool read_only, bool quiet,
                       chunk_store **out)
 {
     *out = NULL;
+    if (chunk_raw_is_path(path))
+        return store_open_raw(path, expect_id, expect_db, read_only, quiet, out);
     int dirfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0)
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
@@ -938,11 +1163,14 @@ int chunk_store_open_ro_quiet(const char *path, const uint8_t *expect_id, chunk_
 static void store_destroy(chunk_store *st)
 {
     for (size_t i = 0; i < st->nv; i++) {
-        close(st->v[i].dirfd);
+        if (st->v[i].dirfd >= 0)
+            close(st->v[i].dirfd);
         if (st->v[i].efd >= 0)
             close(st->v[i].efd);
     }
     free(st->v);
+    if (st->raw)
+        chunk_raw_close(st->raw);
     if (st->dirfd >= 0)
         close(st->dirfd);
     pthread_mutex_destroy(&st->mu);
@@ -968,12 +1196,21 @@ void chunk_store_close(chunk_store *st) { chunk_store_unref(st); }
 const uint8_t *chunk_store_id(const chunk_store *st) { return st->id; }
 int chunk_store_dirfd(const chunk_store *st) { return st ? st->dirfd : -1; }
 const char *chunk_store_path(const chunk_store *st) { return st && st->path ? st->path : ""; }
+bool chunk_store_is_raw(const chunk_store *st) { return st && st->raw != NULL; }
+int chunk_store_raw_write_disk(chunk_store *st, const void *buf, size_t len)
+{
+    if (!st || !st->raw)
+        return TSDB_ERR_INVALID;
+    return chunk_raw_disk_write_open(st->raw, buf, len);
+}
 /* Test hooks (tests/test_chunk_heal.c): a store that failed in service, as an EIO on a directory fsync makes it (that path
  * is test_chunk.c's), and one flipped byte in the first cell of a chunk, as a write that landed wrong. */
 void chunk_store_test_fail(chunk_store *st) { store_fail(st, "test hook", EIO); }
 
 int chunk_store_test_flip(chunk_store *st, const chunk_ident *id)
 {
+    if (st->raw)
+        return chunk_raw_test_flip(st->raw, id);
     char name[80];
     chunk_name(name, sizeof name, id->oid, id->pos);
     pthread_mutex_lock(&st->mu);
@@ -994,7 +1231,10 @@ int chunk_store_test_flip(chunk_store *st, const chunk_ident *id)
     return rc;
 }
 
-bool chunk_store_failed(const chunk_store *st) { return atomic_load(&((chunk_store *)st)->failed) != 0; }
+bool chunk_store_failed(const chunk_store *st)
+{
+    return atomic_load(&((chunk_store *)st)->failed) != 0 || (st->raw && chunk_raw_failed(st->raw));
+}
 
 uint64_t chunk_store_epoch(chunk_store *st, uint32_t volume)
 {
@@ -1149,20 +1389,34 @@ static uint32_t store_sample_fs(chunk_store *st)
     if (last != 0 && mono >= last && mono - last < 1000)
         return atomic_load_explicit(&st->fill_pct, memory_order_relaxed);
     uint32_t pct = atomic_load_explicit(&st->fill_pct, memory_order_relaxed);
-    struct statvfs sv;
-    if (st->dirfd >= 0 && fstatvfs(st->dirfd, &sv) == 0 && sv.f_blocks > 0) {
-        uint64_t total_blks = (uint64_t)sv.f_blocks;
-        uint64_t avail_blks = (uint64_t)sv.f_bavail < total_blks ? (uint64_t)sv.f_bavail : total_blks;
-        uint64_t used_blks = total_blks - avail_blks;
-        pct = used_blks > UINT64_MAX / 100u ? (uint32_t)(used_blks / (total_blks / 100u))
-                                            : (uint32_t)((used_blks * 100u) / total_blks);
-        if (pct > 100u)
-            pct = 100u;
-        uint64_t bsz = sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
-        atomic_store_explicit(&st->fill_total_bytes, total_blks * bsz, memory_order_relaxed);
-        atomic_store_explicit(&st->fill_used_bytes, used_blks * bsz, memory_order_relaxed);
-        atomic_store_explicit(&st->fill_free_bytes, avail_blks * bsz, memory_order_relaxed);
-        atomic_fetch_add_explicit(&chunk_store_fill_samples, 1, memory_order_relaxed);
+    if (st->raw) {
+        uint64_t used = 0, avail = 0, total = 0;
+        if (chunk_raw_fs_stats(st->raw, &used, &avail, &total) == 0 && total > 0) {
+            pct = used > UINT64_MAX / 100u ? (uint32_t)(used / (total / 100u))
+                                           : (uint32_t)((used * 100u) / total);
+            if (pct > 100u)
+                pct = 100u;
+            atomic_store_explicit(&st->fill_total_bytes, total, memory_order_relaxed);
+            atomic_store_explicit(&st->fill_used_bytes, used, memory_order_relaxed);
+            atomic_store_explicit(&st->fill_free_bytes, avail, memory_order_relaxed);
+            atomic_fetch_add_explicit(&chunk_store_fill_samples, 1, memory_order_relaxed);
+        }
+    } else {
+        struct statvfs sv;
+        if (st->dirfd >= 0 && fstatvfs(st->dirfd, &sv) == 0 && sv.f_blocks > 0) {
+            uint64_t total_blks = (uint64_t)sv.f_blocks;
+            uint64_t avail_blks = (uint64_t)sv.f_bavail < total_blks ? (uint64_t)sv.f_bavail : total_blks;
+            uint64_t used_blks = total_blks - avail_blks;
+            pct = used_blks > UINT64_MAX / 100u ? (uint32_t)(used_blks / (total_blks / 100u))
+                                                : (uint32_t)((used_blks * 100u) / total_blks);
+            if (pct > 100u)
+                pct = 100u;
+            uint64_t bsz = sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
+            atomic_store_explicit(&st->fill_total_bytes, total_blks * bsz, memory_order_relaxed);
+            atomic_store_explicit(&st->fill_used_bytes, used_blks * bsz, memory_order_relaxed);
+            atomic_store_explicit(&st->fill_free_bytes, avail_blks * bsz, memory_order_relaxed);
+            atomic_fetch_add_explicit(&chunk_store_fill_samples, 1, memory_order_relaxed);
+        }
     }
     atomic_store_explicit(&st->fill_pct, pct, memory_order_relaxed);
     atomic_store_explicit(&st->fill_sample_ms, mono ? mono : 1, memory_order_relaxed);
@@ -1171,7 +1425,7 @@ static uint32_t store_sample_fs(chunk_store *st)
 
 void chunk_store_fs_refresh(chunk_store *st)
 {
-    if (!st || st->dirfd < 0)
+    if (!st || (st->dirfd < 0 && !st->raw))
         return;
     (void)store_sample_fs(st);
 }
@@ -1256,6 +1510,9 @@ struct chunk_wr {
     int vdirfd, fd;
     char tmp[96], name[80];
     uint8_t hdr[CHUNK_HDR_BYTES];
+    uint8_t *raw_buf; /* non-NULL for raw stores: complete chunk image buffered until commit */
+    size_t raw_cap;
+    chunk_hdr h;
     uint64_t ncells, next, written;
     uint64_t *sums;
     int err;          /* a failed cell poisons the writer: commit refuses */
@@ -1296,8 +1553,14 @@ static int wr_open(chunk_store *st, const chunk_ident *id, const chunk_geom *g, 
         rc = CHUNK_ERR_FULL;
     if (rc == 0 && fence > v->epoch && !(heal && chunk_mutant == CHUNK_MUT_REPLACE_LATE)) /* planted: raised later */
         rc = epoch_store(st, v, fence); /* before it acts on a higher one (E14) */
-    if (rc == 0 && replace_only && faccessat(v->dirfd, target_name, F_OK, 0) != 0)
-        rc = errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    if (rc == 0 && replace_only) {
+        if (st->raw) {
+            if (!chunk_raw_exists(st->raw, id->volume, id->oid, id->pos))
+                rc = TSDB_ERR_NOTFOUND;
+        } else if (faccessat(v->dirfd, target_name, F_OK, 0) != 0) {
+            rc = errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+        }
+    }
     int vdirfd = rc == 0 ? v->dirfd : -1;
     pthread_mutex_unlock(&st->mu);
     if (rc)
@@ -1320,15 +1583,34 @@ static int wr_open(chunk_store *st, const chunk_ident *id, const chunk_geom *g, 
         free(w);
         return TSDB_ERR_NOMEM;
     }
-    chunk_hdr h;
-    memset(&h, 0, sizeof h);
-    memcpy(h.vuuid, id->vuuid, 16);
-    memcpy(h.oid, id->oid, 16);
-    h.epoch = epoch;
-    h.g = *g;
-    h.pos = id->pos;
-    h.chunk_len = chunk_pos_len(g, id->pos);
-    chunk_hdr_encode(&h, w->hdr);
+    memset(&w->h, 0, sizeof w->h);
+    memcpy(w->h.vuuid, id->vuuid, 16);
+    memcpy(w->h.oid, id->oid, 16);
+    w->h.epoch = epoch;
+    w->h.g = *g;
+    w->h.pos = id->pos;
+    w->h.chunk_len = chunk_pos_len(g, id->pos);
+    chunk_hdr_encode(&w->h, w->hdr);
+    if (st->raw) {
+        uint64_t fsz = chunk_file_size(g, id->pos);
+        if (fsz > SIZE_MAX) {
+            chunk_store_unref(w->st);
+            free(w->sums);
+            free(w);
+            return TSDB_ERR_NOMEM;
+        }
+        w->raw_buf = malloc((size_t)fsz);
+        if (!w->raw_buf) {
+            chunk_store_unref(w->st);
+            free(w->sums);
+            free(w);
+            return TSDB_ERR_NOMEM;
+        }
+        w->raw_cap = (size_t)fsz;
+        memcpy(w->raw_buf, w->hdr, CHUNK_HDR_BYTES);
+        *out = w;
+        return 0;
+    }
     chunk_name(w->name, sizeof w->name, id->oid, id->pos);
     char hex[33];
     chunk_oid_hex(id->oid, hex);
@@ -1373,9 +1655,13 @@ static int wr_cell(chunk_wr *w, const void *data, size_t len, uint64_t sum)
         return w->err = TSDB_ERR_INVALID;
     if (chunk_fault_write > 0 && --chunk_fault_write == 0) /* test hook: the write fails the way a bad disk's does */
         return w->err = TSDB_ERR_IO;
-    int rc = wr_full(w->fd, data, len);
-    if (rc)
-        return w->err = rc;
+    if (w->raw_buf) {
+        memcpy(w->raw_buf + CHUNK_HDR_BYTES + w->written, data, len);
+    } else {
+        int rc = wr_full(w->fd, data, len);
+        if (rc)
+            return w->err = rc;
+    }
     w->sums[w->next++] = sum;
     w->written += len;
     return 0;
@@ -1403,6 +1689,7 @@ void chunk_wr_abort(chunk_wr *w)
         unlinkat(w->vdirfd, w->tmp, 0);
     }
     chunk_store_unref(w->st);
+    free(w->raw_buf);
     free(w->sums);
     free(w);
 }
@@ -1418,6 +1705,14 @@ int chunk_wr_sync(chunk_wr *w)
         rc = TSDB_ERR_INVALID; /* cells missing */
     if (rc == 0) {
         size_t tl = 8 * (size_t)w->ncells + CHUNK_FTR_BYTES;
+        if (w->raw_buf) {
+            uint8_t *tail = w->raw_buf + CHUNK_HDR_BYTES + w->written;
+            for (uint64_t i = 0; i < w->ncells; i++)
+                chunk_put_le64(tail + 8 * i, w->sums[i]);
+            chunk_ftr_make(tail + 8 * w->ncells, w->hdr, tail, w->ncells);
+            w->synced = true;
+            return 0;
+        }
         uint8_t *tail = malloc(tl);
         if (!tail)
             rc = TSDB_ERR_NOMEM;
@@ -1452,6 +1747,36 @@ int chunk_wr_commit(chunk_wr *w)
     bool take_oid = w->replace_only && be != NULL;
     if (take_oid)
         chunk_be_oid_lock(be, w->id.volume, w->id.oid);
+    if (st->raw) {
+        pthread_mutex_lock(&st->mu);
+        vol_state *v;
+        if (atomic_load(&st->failed) || chunk_raw_failed(st->raw))
+            rc = TSDB_ERR_IO;
+        else if ((rc = vol_get(st, w->id.volume, true, &v)) == 0 && w->fence < v->epoch &&
+                 chunk_mutant != CHUNK_MUT_NOFENCE)
+            rc = CHUNK_ERR_FENCED;
+        if (rc == 0)
+            rc = chunk_raw_put_append(st->raw, w->id.volume, &w->h, w->raw_buf, w->raw_cap, w->replace_only);
+        pthread_mutex_unlock(&st->mu);
+        if (rc == 0 && chunk_raw_sync(st->raw) != 0) {
+            store_fail(st, "raw sync after a chunk was appended", EIO);
+            rc = TSDB_ERR_IO;
+        }
+        if (rc == 0 && be && !w->defer_loc) {
+            int primary = chunk_be_place(be, w->id.oid, w->id.pos);
+            if (st->owner_idx != primary)
+                chunk_be_loc_set(be, w->id.volume, w->id.oid, w->id.pos, st->owner_idx);
+            else if (atomic_load_explicit(&be->loc_cnt, memory_order_acquire) > 0)
+                chunk_be_loc_del(be, w->id.volume, w->id.oid, w->id.pos);
+        }
+        if (take_oid)
+            chunk_be_oid_unlock(be, w->id.volume, w->id.oid);
+        chunk_store_unref(st);
+        free(w->raw_buf);
+        free(w->sums);
+        free(w);
+        return rc;
+    }
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     if (atomic_load(&st->failed))
@@ -1515,6 +1840,41 @@ int chunk_store_del(chunk_store *st, const chunk_ident *id, uint64_t epoch)
 {
     if (st->read_only)
         return TSDB_ERR_READONLY;
+    if (st->raw) {
+        pthread_mutex_lock(&st->mu);
+        vol_state *v;
+        int rc = (atomic_load(&st->failed) || chunk_raw_failed(st->raw)) ? TSDB_ERR_IO
+                                                                         : vol_get(st, id->volume, false, &v);
+        if (rc == 0 && epoch < v->epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
+            rc = CHUNK_ERR_FENCED;
+        if (rc == 0 && v->unsure)
+            rc = CHUNK_ERR_EPOCH_UNSURE;
+        if (rc == 0 && epoch > v->epoch)
+            rc = epoch_store(st, v, epoch);
+        if (rc == 0) {
+            chunk_hdr h;
+            int pr = chunk_raw_peek(st->raw, id->volume, id->oid, id->pos, &h, NULL, NULL);
+            if (pr == TSDB_ERR_NOTFOUND)
+                rc = TSDB_ERR_NOTFOUND;
+            else if (pr == TSDB_ERR_IO)
+                rc = TSDB_ERR_IO;
+            else if (pr == 0) {
+                if (memcmp(h.vuuid, id->vuuid, 16) != 0)
+                    rc = TSDB_ERR_NOTFOUND;
+                else if (epoch < h.epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
+                    rc = CHUNK_ERR_FENCED;
+            }
+            /* pr == TSDB_ERR_CORRUPT: an unparseable chunk may be deleted (it is an erasure) */
+        }
+        if (rc == 0)
+            rc = chunk_raw_del_chunk(st->raw, id->volume, id->oid, id->pos);
+        pthread_mutex_unlock(&st->mu);
+        if (rc == 0 && chunk_raw_sync(st->raw) != 0) {
+            store_fail(st, "raw sync after a chunk was removed", EIO);
+            rc = TSDB_ERR_IO;
+        }
+        return rc;
+    }
     char name[80];
     chunk_name(name, sizeof name, id->oid, id->pos);
     pthread_mutex_lock(&st->mu);
@@ -1564,6 +1924,8 @@ int chunk_store_del(chunk_store *st, const chunk_ident *id, uint64_t epoch)
 /* ---------------------------------------------------------------- reading */
 struct chunk_rd {
     int fd;
+    chunk_raw_rd *raw;
+    chunk_store *raw_st; /* holds a ref on st while raw reader is open */
     chunk_hdr h;
     uint64_t *sums;
     uint64_t ncells;
@@ -1638,6 +2000,29 @@ static int rd_open_impl(chunk_store *st, uint32_t volume, const uint8_t oid[16],
 {
     if (real_io)
         *real_io = false;
+    if (st->raw) {
+        chunk_hdr h;
+        uint64_t *sums = NULL;
+        uint64_t nc = 0;
+        chunk_raw_rd *rrd = NULL;
+        int rc = chunk_raw_rd_open(st->raw, volume, oid, pos, want_vuuid, &h, &sums, &nc, &rrd, real_io);
+        if (rc != 0)
+            return rc;
+        chunk_rd *r = calloc(1, sizeof *r);
+        if (!r) {
+            chunk_raw_rd_close(rrd);
+            free(sums);
+            return TSDB_ERR_NOMEM;
+        }
+        r->fd = -1;
+        r->raw = rrd;
+        r->raw_st = chunk_store_ref(st);
+        r->h = h;
+        r->sums = sums;
+        r->ncells = nc;
+        *out = r;
+        return 0;
+    }
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     int rc = vol_get(st, volume, false, &v);
@@ -1683,7 +2068,12 @@ void chunk_rd_close(chunk_rd *r)
 {
     if (!r)
         return;
-    close(r->fd);
+    if (r->raw) {
+        chunk_raw_rd_close(r->raw);
+        chunk_store_unref(r->raw_st);
+    } else if (r->fd >= 0) {
+        close(r->fd);
+    }
     free(r->sums);
     free(r);
 }
@@ -1693,7 +2083,11 @@ const uint64_t *chunk_rd_sums(const chunk_rd *r) { return r->sums; }
 
 int chunk_rd_stat(const chunk_rd *r, dev_t *dev_out, ino_t *ino_out)
 {
-    if (!r || r->fd < 0)
+    if (!r)
+        return TSDB_ERR_INVALID;
+    if (r->raw)
+        return chunk_raw_rd_stat(r->raw, dev_out, ino_out);
+    if (r->fd < 0)
         return TSDB_ERR_INVALID;
     struct stat sb;
     if (fstat(r->fd, &sb) != 0)
@@ -1710,6 +2104,11 @@ int chunk_store_stat_chunk(chunk_store *st, uint32_t volume, const uint8_t oid[1
 {
     if (!st || pos >= CHUNK_POS_MAX)
         return TSDB_ERR_INVALID;
+    if (st->raw) {
+        if (atomic_load(&st->failed) || chunk_raw_failed(st->raw))
+            return TSDB_ERR_IO;
+        return chunk_raw_stat_chunk(st->raw, volume, oid, pos, dev_out, ino_out);
+    }
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     int rc = atomic_load(&st->failed) ? TSDB_ERR_IO : vol_get(st, volume, false, &v);
@@ -1735,6 +2134,8 @@ int chunk_rd_read_ex(chunk_rd *r, uint64_t off, void *buf, size_t len, bool *rea
         *real_io = false;
     if (off > r->h.chunk_len || len > r->h.chunk_len - off)
         return TSDB_ERR_INVALID;
+    if (r->raw)
+        return chunk_raw_rd_read(r->raw, off, buf, len, real_io);
     return rd_full_ex(r->fd, buf, len, CHUNK_HDR_BYTES + off, real_io);
 }
 
@@ -1820,6 +2221,8 @@ static int list_stat(int vfd, const char *n, bool verify, chunk_listed *c)
  * only for an object that nothing names, so that an open costs one readdir per store, not one open per chunk */
 static int store_list(chunk_store *st, uint32_t volume, bool verify, bool names_only, chunk_list_fn fn, void *ctx)
 {
+    if (st->raw)
+        return chunk_raw_list(st->raw, volume, verify, names_only, fn, ctx);
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     int rc = vol_get(st, volume, false, &v);
@@ -1873,6 +2276,8 @@ int chunk_store_list_one(chunk_store *st, uint32_t volume, const uint8_t oid[16]
     memset(out, 0, sizeof *out);
     if (pos >= CHUNK_POS_MAX)
         return TSDB_ERR_INVALID;
+    if (st->raw)
+        return chunk_raw_list_one(st->raw, volume, oid, pos, verify, out);
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     int rc = vol_get(st, volume, false, &v);
@@ -1890,6 +2295,8 @@ int chunk_store_list_one(chunk_store *st, uint32_t volume, const uint8_t oid[16]
 /* ---------------------------------------------------------------- the directory backend */
 int chunk_store_peek(chunk_store *st, uint32_t volume, const uint8_t oid[16], unsigned pos, chunk_hdr *h)
 {
+    if (st->raw)
+        return chunk_raw_peek(st->raw, volume, oid, pos, h, NULL, NULL);
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     int rc = vol_get(st, volume, false, &v);

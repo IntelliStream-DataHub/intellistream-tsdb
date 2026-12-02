@@ -187,8 +187,44 @@ $(B)/ec_%.o: src/ec/%.c $(EC_HDR) src/internal.h | $(B)
 # Objects, chunk files and stores (src/chunk*.c, docs/design-cluster-data.md R6): not part of the codec copy, but chunk.c and
 # chunkread.c include its rs.h, which wants the one-line headers of src/ec/compat.
 $(B)/chunk.o $(B)/chunkread.o: override CFLAGS += -Isrc/ec/compat
-$(B)/chunk.o $(B)/chunkstore.o $(B)/chunkread.o $(B)/chunkheal.o $(B)/chunkscrub.o $(B)/chunkmove.o: src/chunk.h src/chunk_priv.h src/chunkscrub.h src/chunkmove.h $(EC_HDR)
+$(B)/chunk.o $(B)/chunkstore.o $(B)/chunkstore_raw.o $(B)/chunkread.o $(B)/chunkheal.o $(B)/chunkscrub.o $(B)/chunkmove.o: src/chunk.h src/chunk_priv.h src/chunkstore_raw.h src/chunkscrub.h src/chunkmove.h $(EC_HDR)
 $(B)/fuzz-ec: override CFLAGS += -Isrc/ec/compat
+
+# Raw block device chunk store (src/rawcs, vendored from intellistream-objects' AGPL-3.0-only chunkstore):
+# Linux only (uses O_DIRECT, BLKGETSIZE64, BLKZONE ioctls). Disabled on macOS or when NO_RAW_DISK=1.
+# Objects live in $(B)/rawcs/ and $(B)/b3/ so tools/check-isa.sh on $(B)/*.o sees only baseline objects.
+ifeq ($(UNAME_S),Darwin)
+NO_RAW_DISK ?= 1
+endif
+ifeq ($(filter 1,$(NO_RAW_DISK)),)
+override CFLAGS += -DTSDB_RAW_DISK
+RAWCS_CS_SRC  := $(wildcard src/rawcs/chunkstore/*.c)
+RAWCS_COM_SRC := $(wildcard src/rawcs/common/*.c)
+RAWCS_CRY_SRC := $(wildcard src/rawcs/crypto/*.c)
+RAWCS_HDR     := src/rawcs/rawcs_ns.h $(wildcard src/rawcs/chunkstore/*.h src/rawcs/common/*.h src/rawcs/crypto/*.h src/rawcs/codec/*.h src/rawcs/vdev/*.h)
+RAWCS_B3_CORE := $(B)/b3/blake3.o $(B)/b3/blake3_dispatch.o $(B)/b3/blake3_portable.o
+ifeq ($(shell uname -m),x86_64)
+RAWCS_B3_SIMD := $(B)/b3/blake3_sse2.o $(B)/b3/blake3_sse41.o $(B)/b3/blake3_avx2.o $(B)/b3/blake3_avx512.o
+RAWCS_B3_DEF  :=
+else
+RAWCS_B3_SIMD :=
+RAWCS_B3_DEF  := -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0
+endif
+RAWCS_OBJ := $(RAWCS_CS_SRC:src/rawcs/%.c=$(B)/rawcs/%.o) \
+             $(RAWCS_COM_SRC:src/rawcs/%.c=$(B)/rawcs/%.o) \
+             $(RAWCS_CRY_SRC:src/rawcs/%.c=$(B)/rawcs/%.o) \
+             $(RAWCS_B3_CORE) $(RAWCS_B3_SIMD)
+OBJ += $(RAWCS_OBJ)
+RAWCS_DEBUG_FLAGS := $(if $(filter 1,$(TSDB_TEST_HOOKS)),-DISO_DEBUG,)
+$(B)/rawcs/%.o: src/rawcs/%.c $(RAWCS_HDR) | $(B)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(RAWCS_DEBUG_FLAGS) -D_GNU_SOURCE -Isrc/rawcs -Itools -Iserver -include src/rawcs/rawcs_ns.h -DTSDB_RAWCS_NO_URING -c -o $@ $<
+$(B)/b3/blake3.o $(B)/b3/blake3_dispatch.o $(B)/b3/blake3_portable.o: $(B)/b3/%.o: tools/blake3/%.c tools/blake3/blake3.h tools/blake3/blake3_impl.h | $(B)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(RAWCS_B3_DEF) -c -o $@ $<
+$(B)/chunkstore_raw.o: $(RAWCS_HDR)
+$(B)/chunkstore_raw.o: override CFLAGS += -Isrc/rawcs -Itools -Iserver -include src/rawcs/rawcs_ns.h
+endif
 LIB  := $(B)/libtsdb.a
 # defined here, before any rule names it: a rule's prerequisites are expanded when it is read, so a later definition left
 # them empty (test_readonly linked a client library that nothing had built yet after make clean)
@@ -406,9 +442,11 @@ $(B)/test_cvol: tests/test_cvol.c src/cvol.h src/replica.h src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 # disk class detection (/sys), durable DISK metadata, CLI and crashfs power loss (design-cluster-data.md §15.1, D11)
-$(B)/disk.o: src/disk.h src/chunk.h
+$(B)/disk.o: src/disk.h src/chunk.h src/chunkstore_raw.h
 $(B)/test_disks: tests/test_disks.c src/disk.h src/chunk.h src/internal.h $(LIB) $(CRASHFS_SO) $(B)/tsdb
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+$(B)/test_rawdisk: tests/test_rawdisk.c tests/harness.h tests/watchdog.h src/disk.h src/chunk.h src/chunk_priv.h src/chunkstore_raw.h src/internal.h client/tsdb_client.h $(CLIB) $(LIB) $(B)/tsdb $(B)/tsdbd
+	$(CC) $(CFLAGS) -Isrc -Itests -Iclient -o $@ $< $(CLIB) $(LIB) $(LDLIBS)
 
 # TIERS catalog, root META db_id, store META db= binding, tsdb_tier_add and crashfs power loss (R15 D2, D3, D18)
 $(B)/tiers.o: src/tiers.h src/chunk.h
@@ -443,7 +481,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -580,6 +618,7 @@ test-units-g:
 	./$(B)/test_cvolfs $(SCRATCH)
 	$(MUT) --name test_cvolfs --list "nosync nodirsync nononce trustunsure tornstale samerid removenodirsync cvolfirstdisk cvoldupok" -- ./$(B)/test_cvolfs --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_disks $(SCRATCH)
+	./$(B)/test_rawdisk $(SCRATCH)
 	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync" -- ./$(B)/test_disks --mutant @M@ @D@ # each planted bug must fail it
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever $(SCRATCH)
 	$(MUT) --name test_statever --list "nodeversionskip" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever @D@ # planted bug must fail it
@@ -1720,16 +1759,16 @@ B3_DEF = -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 
 endif
 $(B)/b3/blake3_sse2.o: tools/blake3/blake3_sse2.c tools/blake3/blake3_impl.h | $(B)
 	@mkdir -p $(@D)
-	$(CC) -O3 -msse2 -c -o $@ $<
+	$(CC) -O3 -fPIC $(filter -g -fsanitize=%,$(CFLAGS)) -msse2 -c -o $@ $<
 $(B)/b3/blake3_sse41.o: tools/blake3/blake3_sse41.c tools/blake3/blake3_impl.h | $(B)
 	@mkdir -p $(@D)
-	$(CC) -O3 -msse4.1 -c -o $@ $<
+	$(CC) -O3 -fPIC $(filter -g -fsanitize=%,$(CFLAGS)) -msse4.1 -c -o $@ $<
 $(B)/b3/blake3_avx2.o: tools/blake3/blake3_avx2.c tools/blake3/blake3_impl.h | $(B)
 	@mkdir -p $(@D)
-	$(CC) -O3 -mavx2 -c -o $@ $<
+	$(CC) -O3 -fPIC $(filter -g -fsanitize=%,$(CFLAGS)) -mavx2 -c -o $@ $<
 $(B)/b3/blake3_avx512.o: tools/blake3/blake3_avx512.c tools/blake3/blake3_impl.h | $(B)
 	@mkdir -p $(@D)
-	$(CC) -O3 -mavx512f -mavx512vl -c -o $@ $<
+	$(CC) -O3 -fPIC $(filter -g -fsanitize=%,$(CFLAGS)) -mavx512f -mavx512vl -c -o $@ $<
 # the replication driver's messages, encode + decode, and its check (tools/rw-bench.c, docs/design-rdma.md 6)
 $(B)/rw-bench: tools/rw-bench.c $(B)/replwire.o server/replwire.h $(PLCHECK_HDR) | $(B)
 	$(CC) $(CFLAGS) -Iserver -Isrc -o $@ $< $(B)/replwire.o

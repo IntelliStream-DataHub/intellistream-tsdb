@@ -392,7 +392,7 @@ static void set_peers(struct chunksrv *cs, const struct cluster_copy *c, uint32_
 static void check_late(const struct cluster_self *me)
 {
     char err[512];
-    if (disks_bind_late(me->uuid, me->id, err, sizeof err) == 0)
+    if (disks_bind_late_cs(me->uuid, me->id, G.cs, err, sizeof err) == 0)
         return;
     fprintf(stderr, "tsdbd: %s; serving no chunk store\n", err);
     chunksrv_close(G.cs);

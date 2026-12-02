@@ -24,6 +24,11 @@ int chunk_wr_cell_trusted(chunk_wr *w, const void *data, size_t len, uint64_t su
 int chunk_store_volumes(chunk_store *st, uint32_t **vols, uint64_t **epochs, size_t *n);
 int chunk_store_dirfd(const chunk_store *st);
 const char *chunk_store_path(const chunk_store *st);
+bool chunk_store_is_raw(const chunk_store *st);
+int chunk_store_raw_write_disk(chunk_store *st, const void *buf, size_t len);
+void chunk_store_format_meta_text(const uint8_t id[16], const chunk_store_owner *ow, char *out, size_t cap);
+int chunk_store_init_raw(const char *path, const uint8_t *id, const chunk_store_owner *owner, bool force,
+                         uint8_t id_out[16], char *err, size_t errlen);
 
 /* Opens a chunk for reading without requiring a specific vuuid (for per-store scrub, which walks names). Checks
  * header, size, sums table, and footer. */

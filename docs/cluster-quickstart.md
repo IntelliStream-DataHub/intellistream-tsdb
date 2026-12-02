@@ -18,8 +18,8 @@ On every server (Linux x86-64):
    - `7071/tcp`: cluster peer/Raft traffic (`--peer-port`)
    - `9170/tcp`: Prometheus `/metrics` (`--metrics-port`, optional)
 4. **Disks**:
-   - `--state-dir` (e.g. `/var/lib/tsdb/state`): local boot SSD/NVMe — **never** NFS, never shared with data disks.
-   - `--disk PATH[:nvme|ssd|hdd]`: one or more dedicated data disks. Fast disks (`nvme`/`ssd`) hold WAL + young parts; `hdd` (or `nvme`/`ssd`) disks hold settled EC chunk stores.
+   - `--state-dir` (e.g. `/var/lib/tsdb/state`): local POSIX filesystem on a boot SSD/NVMe — **never** NFS, never shared with data disks.
+   - `--disk PATH[:nvme|ssd|hdd]`: one or more dedicated data disks. Fast disks (`nvme`/`ssd`, mounted POSIX filesystem) hold WAL + young parts; EC chunk stores (`hdd`, `ssd`, or `nvme`) can use either a mounted filesystem directory or a **raw block device** (`/dev/sdX`, `/dev/nvmeXn1`, including **HM-SMR / ZNS zoned drives**) with no filesystem overhead.
 5. **RDMA (optional)**: install `libibverbs` (`rdma-core`) and set `LimitMEMLOCK=infinity` (in systemd or `/etc/security/limits.conf`). IPoIB is **not** required.
 
 ---
@@ -45,16 +45,25 @@ printf 'choose-a-strong-password\n' > /etc/tsdb/admin.pw
 
 ## 3. Initialize Data Disks on Every Node
 
-Initialize each data disk once before first start (omit `:CLASS` on bare block-backed mounts to auto-detect `nvme`/`ssd`/`hdd`):
+Initialize each data disk once before first start (omit `:CLASS` on block devices or bare block-backed mounts to auto-detect `nvme`/`ssd`/`hdd`):
 
 ```sh
-# Example on a node with one NVMe (WAL + young parts) and two HDDs (EC chunk stores):
+# Option A: mounted filesystems (WAL/young NVMe + filesystem HDDs)
 tsdb disk init /srv/tsdb/nvme0:nvme
 tsdb disk init /srv/tsdb/hdd0:hdd
 tsdb disk init /srv/tsdb/hdd1:hdd
+
+# Option B: mounted NVMe (WAL/young) + raw block devices for EC chunk stores
+# (supports CMR HDDs, raw NVMe chunk disks, and HM-SMR / ZNS zoned drives directly)
+tsdb disk init /srv/tsdb/nvme0:nvme
+tsdb disk init /dev/disk/by-id/ata-ST20000NM007D-...:hdd
+tsdb disk init /dev/disk/by-id/ata-WDC-WSH722020ALE6L4-...:hdd
 ```
 
-> On a single-disk test server where multiple paths share one filesystem, pass `--allow-shared-device` to `tsdbd` (omit in production).
+- **Raw block devices (including HM-SMR / ZNS):** `tsdb disk init` automatically formats block devices as raw append-only EC chunk stores (direct I/O, BLAKE3 integrity, zone-aware sequential writes and `BLKRESETZONE` GC on host-managed SMR/ZNS drives). It refuses to overwrite a device with an existing filesystem or chunkstore signature unless `--force` is passed. Inspect any disk with `tsdb disk show PATH` (shows `mode: raw`, capacity, block size, and `zoned: host-managed|host-aware|none`).
+- **Permissions:** grant the `tsdbd` service user read/write access to each raw `/dev/...` device (e.g. via a udev rule setting group `tsdb` and mode `0660`). Always reference raw drives by persistent `/dev/disk/by-id/...` paths so kernel device letters cannot shift across reboots.
+- **WAL / young tier:** `--dir` (NVMe/SSD WAL and young `.part` files) and `--state-dir` (Raft log) always use a mounted POSIX filesystem.
+- On a single-disk test server where multiple paths share one filesystem, pass `--allow-shared-device` to `tsdbd` (omit in production).
 
 ---
 
@@ -186,9 +195,10 @@ You can expand storage capacity online at any time without downtime.
 For pure cold/EC capacity expansion, you can add dedicated **storage-only** nodes (`--role storage`, which hold EC chunk stores only and take no write leaders or WAL replicas) or standard `--role both` nodes:
 
 ```sh
-# 1. On the new node (e.g. 192.0.2.18), copy /etc/tsdb/cluster.secret (0600) and initialize its disks:
-tsdb disk init /srv/tsdb/hdd0:hdd
-tsdb disk init /srv/tsdb/hdd1:hdd
+# 1. On the new node (e.g. 192.0.2.18), copy /etc/tsdb/cluster.secret (0600) and initialize its disks
+#    (filesystem directories OR raw block devices / HM-SMR drives via /dev/disk/by-id/...):
+tsdb disk init /dev/disk/by-id/ata-...-disk0:hdd
+tsdb disk init /dev/disk/by-id/ata-...-disk1:hdd
 
 # 2. Start tsdbd with an empty --state-dir (--role storage for EC-only capacity, or --role both):
 tsdbd \
@@ -196,8 +206,8 @@ tsdbd \
   --role storage \
   --cluster-secret-file /etc/tsdb/cluster.secret \
   --state-dir /var/lib/tsdb/state \
-  --disk /srv/tsdb/hdd0:hdd \
-  --disk /srv/tsdb/hdd1:hdd \
+  --disk /dev/disk/by-id/ata-...-disk0:hdd \
+  --disk /dev/disk/by-id/ata-...-disk1:hdd \
   --listen 192.0.2.18 --port 7070 \
   --peer-listen 192.0.2.18 --peer-port 7071 \
   --rack rack4
