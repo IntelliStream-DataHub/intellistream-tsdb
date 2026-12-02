@@ -338,7 +338,8 @@
     X(STATS_SERIES, 46, stats_series)                      \
     X(STATS_TENANTS, 47, stats_tenants)                    \
     X(TOPOLOGY, 48, topology)                              \
-    X(STATUS, 49, status)
+    X(STATUS, 49, status)                                  \
+    X(RDMA_UPGRADE, 50, rdma_upgrade)
 
 #define TSDB_OP_ENUM_(name, num, metric) TSDB_OP_##name = num,
 enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
@@ -346,6 +347,11 @@ enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
 
 /* Version 12: login and access control */
 #define TSDB_HELLO_AUTH 1          /* HELLO reply flags: login is required */
+#define TSDB_HELLO_RDMA 2          /* HELLO reply flags: server accepts TSDB_OP_RDMA_UPGRADE */
+#define TSDB_RDMA_EP_LEN 40        /* encoded RC QP endpoint (matches server/plrdma.h PLR_EP_LEN) */
+#define TSDB_RDMA_TOKEN_LEN 16     /* server-generated random token echoed on the QP to prove identity */
+#define TSDB_RDMA_PROBE_LEN 24     /* u32 magic ("TRDM") + u32 kind (0=HELLO, 1=READY) + u8 token[16] */
+#define TSDB_RDMA_PROBE_MAGIC 0x4d445254u /* "TRDM" */
 #define TSDB_PRELOGIN_MAX 4096     /* the largest frame (with its length field) before login */
 #define TSDB_SCRAM_SHA256 "SCRAM-SHA-256"
 #define TSDB_USER_SUPERUSER 1      /* user flags */

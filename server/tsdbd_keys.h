@@ -143,6 +143,16 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_B("cluster.peer.allow_ipoib", "peer-allow-ipoib", "false",
          "true lets the TCP peer address bind or dial through an IPoIB interface (ARPHRD_INFINIBAND); off by default "
          "so no TCP runs over IPoIB."),
+    CK_E("client.rdma.mode", "client-rdma", "off|auto|on", "off",
+         "Allow client connections to upgrade from TCP to RDMA verbs after HELLO/login: off (TCP only), auto "
+         "(enable when an RDMA pool opens, else TCP), or on (refuse to start without a client RDMA pool)."),
+    CK_L("client.rdma.device", "client-rdma-device", "",
+         "RDMA device and port for client connections (NAME[:PORT], comma-separated). Default: first active "
+         "InfiniBand port."),
+    CK_Z("client.rdma.pool_mb", "client-rdma-pool-mb", "MB", "256",
+         "Registered RDMA pool memory per device for client connections (default 256 MiB; needs LimitMEMLOCK)."),
+    CK_I("client.rdma.poll_us", "client-rdma-poll-us", "0",
+         "Microseconds to busy-poll client RDMA completion queues (0 to 10000; 0 = event-driven)."),
     CK_E("cluster.forward", "forward", "on|off", "on",
          "Whether a request for a volume another member leads is forwarded there (on) or answered MOVED to it (off)."),
     CK_D("cluster.fwd.wait", "fwd-wait-ms", "ms", "2s",

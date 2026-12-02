@@ -4,7 +4,7 @@
 # #! line), and the licence must be the one of its directory (LICENSING.md):
 #
 #   Apache-2.0      the client libraries and what only they use: include/tsdb.h, tsdb_protocol.h, tsdb_wire.h,
-#                   tsdb_calendar.h; client/tsdb_{client,crypto,calendar,pack}.{c,h}; client/rust, client/python,
+#                   tsdb_calendar.h; client/tsdb_{client,crypto,calendar,pack,rdma}.{c,h}; client/rust, client/python,
 #                   client/python-common, client/java, connectors/pulsar; examples/client.c
 #   AGPL-3.0-only   everything else (src/, server/, tools/, tests/, bench/, the embedded bindings, ...)
 #
@@ -24,6 +24,7 @@ expected() {
     case $1 in
     include/tsdb.h | include/tsdb_protocol.h | include/tsdb_wire.h | include/tsdb_calendar.h | examples/client.c \
         | client/tsdb_client.[ch] | client/tsdb_crypto.[ch] | client/tsdb_calendar.[ch] | client/tsdb_pack.[ch] \
+        | client/tsdb_rdma.[ch] \
         | client/rust/* | client/python/* | client/python-common/* | client/java/* | connectors/pulsar/*)
         echo Apache-2.0 ;;
     *) echo AGPL-3.0-only ;;

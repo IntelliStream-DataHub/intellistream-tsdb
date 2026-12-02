@@ -89,7 +89,7 @@ static int cmp_u32(const void *a, const void *b)
 
 static int bench_connect(const char *h, int p, tsdbc **out)
 {
-    return login.user ? tsdbc_connect_opts(h, p, &login, out) : tsdbc_connect(h, p, out);
+    return (login.user || login.rdma) ? tsdbc_connect_opts(h, p, &login, out) : tsdbc_connect(h, p, out);
 }
 #define tsdbc_connect bench_connect /* every connection below, with the login when one is given */
 
@@ -1269,6 +1269,8 @@ int main(int argc, char **argv)
                                    {"pids", required_argument, 0, 0x104},
                                    {"lat", no_argument, 0, 0x105}, {"class", required_argument, 0, 0x106},
                                    {"stop-file", required_argument, 0, 0x107}, {"retry-unavail", no_argument, 0, 0x108},
+                                   {"rdma", required_argument, 0, 0x109}, {"rdma-dev", required_argument, 0, 0x10a},
+                                   {"rdma-poll-us", required_argument, 0, 0x10b},
                                    {"user", required_argument, 0, 'u'},  {"password-file", required_argument, 0, 'w'},
                                    {0, 0, 0, 0}};
     int ch;
@@ -1298,6 +1300,20 @@ int main(int argc, char **argv)
         case 0x106: query_class = optarg; break;
         case 0x107: stop_file = optarg; break;
         case 0x108: retry_unavail = 1; break;
+        case 0x109:
+            if (strcmp(optarg, "off") == 0)
+                login.rdma = TSDBC_RDMA_OFF;
+            else if (strcmp(optarg, "auto") == 0)
+                login.rdma = TSDBC_RDMA_AUTO;
+            else if (strcmp(optarg, "on") == 0)
+                login.rdma = TSDBC_RDMA_ON;
+            else {
+                fprintf(stderr, "tsdbc-bench: --rdma %s: expected off, auto or on\n", optarg);
+                return 2;
+            }
+            break;
+        case 0x10a: login.rdma_dev = optarg; break;
+        case 0x10b: login.rdma_poll_us = atoi(optarg); break;
         case 'u': login.user = optarg; break;
         case 'w': login.password_file = optarg; break;
         default: return 2;

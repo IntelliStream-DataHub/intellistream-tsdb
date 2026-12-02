@@ -1680,21 +1680,24 @@ fuzz-frames:
 	    ./build-fuzz-frames/fuzz_frames fuzz --seconds $(FUZZ_SECONDS) --out build-fuzz-frames/frames-new \
 	    tests/fuzz/frames $$(test -d build-fuzz-frames/frames-new && echo build-fuzz-frames/frames-new)
 
-$(B)/tsdb_client.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_crypto.h include/tsdb_protocol.h \
-                    include/tsdb.h include/tsdb_wire.h | $(B)
+$(B)/tsdb_client.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_crypto.h client/tsdb_rdma.h \
+                    include/tsdb_protocol.h include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(B)/tsdb_rdma.o: client/tsdb_rdma.c client/tsdb_rdma.h client/tsdb_crypto.h include/tsdb_protocol.h | $(B)
+	$(CC) $(CFLAGS) $(RDMA_FLAGS) -c -o $@ $<
 
 $(B)/tsdb_pack.o: client/tsdb_pack.c client/tsdb_pack.h include/tsdb_protocol.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(CLIB): $(B)/tsdb_client.o $(B)/tsdb_pack.o $(B)/tsdb_calendar.o $(B)/tsdb_crypto.o
+$(CLIB): $(B)/tsdb_client.o $(B)/tsdb_rdma.o $(B)/tsdb_pack.o $(B)/tsdb_calendar.o $(B)/tsdb_crypto.o
 	$(AR) rcs $@ $^
 
 $(B)/tsdbc-bench: tools/tsdbc-bench.c client/tsdb_client.h tools/common.h tools/datasets.h tools/cbench.h $(CLIB)
-	$(CC) $(CFLAGS) -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
 
 $(B)/outage-load: tools/outage-load.c client/tsdb_client.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
 
 $(B)/type-bench: tools/type-bench.c tools/common.h tools/datasets.h src/internal.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)

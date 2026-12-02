@@ -39,6 +39,7 @@ static const spec specs[] = {
     {TSDB_OP_WHOAMI, K_LOGIN, 0, BY_NONE, 0},
     {TSDB_OP_TOPOLOGY, K_LOGIN, 0, BY_NONE, 0},
     {TSDB_OP_STATUS, K_SUPER, 0, BY_NONE, 0},
+    {TSDB_OP_RDMA_UPGRADE, K_LOGIN, 0, BY_NONE, 0},
     {TSDB_OP_SERIES, K_SERIES, N_ANY, BY_NAME, 0},
     {TSDB_OP_SERIES, K_SERIES, N_I, BY_NAME, 1},
     {TSDB_OP_SERIES_CREATE, K_SERIES, N_I, BY_NAME, 0},
@@ -298,7 +299,9 @@ static void every_op(void)
             switch (s->kind) {
             case K_ANY: want = 0; break;
             case K_PRE: want = TSDB_ERR_INVALID; break; /* logged in already */
-            case K_LOGIN: want = s->op == TSDB_OP_CANCEL ? NOREPLY : 0; break;
+            case K_LOGIN:
+                want = s->op == TSDB_OP_CANCEL ? NOREPLY : s->op == TSDB_OP_RDMA_UPGRADE ? TSDB_ERR_INVALID : 0;
+                break;
             case K_SUPER: want = t->super ? 0 : TSDB_ERR_DENIED; break;
             case K_STATS: want = t->stats ? 0 : TSDB_ERR_DENIED; break;
             case K_COMMIT: want = t->commit ? 0 : TSDB_ERR_DENIED; break;

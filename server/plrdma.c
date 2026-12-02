@@ -743,7 +743,17 @@ static ssize_t rd_read(struct pl_transport *t, void *out, size_t n)
     uint16_t rx_repost[PLR_BATCH_MAX];
     int nrx = 0;
     size_t got = 0;
-    while (got < n && c->rq_n) {
+    while (got < n) {
+        if (!c->rq_n) {
+            if (nrx > 0 && !c->err) {
+                repost_batch(c, rx_repost, nrx);
+                nrx = 0;
+            }
+            if (!c->err)
+                pump(c, 0);
+            if (!c->rq_n)
+                break;
+        }
         uint16_t i = c->rq[c->rq_head];
         struct rslot *s = &c->rs[i];
         size_t k = s->len - s->off;
@@ -813,11 +823,17 @@ static ssize_t rd_writev(struct pl_transport *t, const struct iovec *iov, int n)
 #endif
     while (pos < total && !c->err) {
         if ((c->cr_data <= 0 && plrdma_mutant != PLR_MUT_NOCREDIT) || c->s_n >= c->S) {
-            if (c->cr_data <= 0) {
-                ST_ADD(c, stalls, 1);
-                GST_INC(g_credit_stalls);
+            /* Reap any credits or send completions that landed while copying/posting the previous batch. */
+            pump(c, 0);
+            if (c->err)
+                break;
+            if ((c->cr_data <= 0 && plrdma_mutant != PLR_MUT_NOCREDIT) || c->s_n >= c->S) {
+                if (c->cr_data <= 0) {
+                    ST_ADD(c, stalls, 1);
+                    GST_INC(g_credit_stalls);
+                }
+                break;
             }
-            break;
         }
         if (force_single) {
             uint32_t k = (uint32_t)(total - pos < c->room ? total - pos : c->room);
@@ -954,9 +970,9 @@ static int rd_poll_fds(struct pl_transport *t, int want, struct pollfd *pf, int 
     c->want = want;
     if (!c->err) {
         pump(c, 0);
-        if (c->poll_us && (want & PL_TR_IN) && !c->rq_n && !c->err && !c->ended) {
+        if (c->poll_us && !ready_mask(c, want) && !c->err && !c->ended) {
             uint64_t until = mono_ns_rdma() + (uint64_t)c->poll_us * 1000ull;
-            while (!c->rq_n && !c->err && !c->ended && mono_ns_rdma() < until)
+            while (!ready_mask(c, want) && !c->err && !c->ended && mono_ns_rdma() < until)
                 pump(c, 0);
         }
         maybe_credit(c);
@@ -1680,4 +1696,45 @@ int plr_conn_peer_closed(const struct pl_transport *t)
         return 0;
     const struct plr_conn *c = (const struct plr_conn *)t;
     return c->ended && !c->err;
+}
+
+int plr_conn_fd(const struct plr_conn *c)
+{
+    if (!c || !c->qp)
+        return -1;
+    return c->ops->fd(c->qp);
+}
+
+int plr_conn_take_events(struct plr_conn *c)
+{
+    if (!c || c->err || !c->qp)
+        return -1;
+    if (c->ops->take_events(c->qp) < 0) {
+        fail(c, errno);
+        return -1;
+    }
+    pump(c, 0);
+    maybe_credit(c);
+    return c->err ? -1 : 0;
+}
+
+int plr_conn_arm(struct plr_conn *c, int want)
+{
+    if (!c || !c->qp)
+        return -1;
+    if (!c->err) {
+        pump(c, 0);
+        maybe_credit(c);
+        if (!c->err && ready_mask(c, want) == 0) {
+            if (c->ops->arm(c->qp) < 0)
+                fail(c, errno);
+            if (!c->err && plrdma_mutant != PLR_MUT_NOREARM) {
+                pump(c, 0);
+                maybe_credit(c);
+            }
+        }
+    }
+    if (c->err)
+        return -1;
+    return ready_mask(c, want);
 }

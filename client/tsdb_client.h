@@ -54,16 +54,23 @@ int tsdbc_connect_timeout(const char *host, int port, int connect_ms, tsdbc **ou
  * or holds none, is TSDB_ERR_INVALID (a file's path and the reason go to stderr), never retried as a network error;
  * so is a user with neither password nor password_file. */
 #define TSDBC_PASSWORD_MAX 1023
+enum { TSDBC_RDMA_OFF = 0, TSDBC_RDMA_AUTO = 1, TSDBC_RDMA_ON = 2 };
+
 typedef struct tsdbc_options {
     const char *user;          /* NULL: no login (a tsdbd with --no-auth) */
     const char *password;      /* the password's bytes (UTF-8, no normalization), or */
     const char *password_file; /* the first line of this file */
     int connect_ms;            /* 0: TSDBC_CONNECT_TIMEOUT_MS; below 0 waits as long as the kernel does */
     int require_auth;          /* refuse (TSDB_ERR_AUTH) a server that does not ask for a login */
+    int rdma;                  /* TSDBC_RDMA_OFF (default), _AUTO (upgrade if advertised), _ON (require RDMA) */
+    const char *rdma_dev;      /* NULL: first active InfiniBand port; else "DEV" or "DEV:PORT" */
+    int rdma_poll_us;          /* busy-poll CQ duration in us before blocking (0: default 25 us) */
 } tsdbc_options;
 /* With credentials, a server that does not ask for a login (--no-auth) is used without one unless require_auth. */
 int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc **out);
 int tsdbc_connect_auth(const char *host, int port, const char *user, const char *password, tsdbc **out);
+/* Nonzero if the connection is currently running over RDMA verbs. */
+int tsdbc_is_rdma(const tsdbc *c);
 
 /* Users and grants (tsdbd's USERS, managed over the wire by a superuser or a user with admin on a selector; a
  * tsdbd with --no-auth refuses these with TSDB_ERR_DENIED: use `tsdb <dir> user` there). Flags: TSDB_USER_SUPERUSER.

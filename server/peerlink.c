@@ -3762,7 +3762,7 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
         int tr = ready | (pr > 0 ? c.t->ops->poll_ready(c.t, pf, nt) : 0);
         int utr = c.up_t ? (uready | (pr > 0 && nu > 0 ? c.up_t->ops->poll_ready(c.up_t, pf + nt, nu) : 0)) : 0;
         if (tr & PL_TR_IN) {
-            int is_tcp = c.t->ops == &tcp_ops;
+            int can_drain = c.t->ops == &tcp_ops || c.on_rdma;
             size_t budget = READ_BUF * 4, total = 0;
             int rdead = 0;
             for (;;) {
@@ -3781,11 +3781,11 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
                         break;
                     }
                     total += (size_t)r;
-                    /* On TCP, keep draining directly into rb while the read filled avail (up to budget); a short
-                     * read (< avail) already drained the kernel socket buffer, avoiding a guaranteed EAGAIN syscall.
-                     * Non-TCP transports (verbs, edge-mode fake) keep one read per poll turn so *ready stays exact. */
-                    if (!is_tcp || (size_t)r < avail || c.dead || c.t->ops != &tcp_ops || c.up_state != UP_IDLE ||
-                        total >= budget || c.wb.len > c.wb.off ||
+                    /* On TCP and RDMA, keep draining directly into rb while the read filled avail (up to budget);
+                     * a short read (< avail) already drained the buffer/CQ. Edge-mode fake transports keep one read
+                     * per poll turn so *ready stays exact. */
+                    if (!can_drain || (size_t)r < avail || c.dead || (c.t->ops != &tcp_ops && !c.on_rdma) ||
+                        c.up_state != UP_IDLE || total >= budget || c.wb.len > c.wb.off ||
                         atomic_load_explicit(&l->paused, memory_order_relaxed) ||
                         atomic_load_explicit(&pl->closing, memory_order_relaxed) ||
                         atomic_load_explicit(&l->stopped, memory_order_relaxed))

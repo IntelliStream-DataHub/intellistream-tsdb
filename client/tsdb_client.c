@@ -6,6 +6,7 @@
 #include "tsdb_crypto.h"
 #include "tsdb_pack.h"
 #include "tsdb_protocol.h"
+#include "tsdb_rdma.h"
 #include "tsdb_wire.h"
 
 #include <errno.h>
@@ -84,6 +85,9 @@ struct tsdbc {
     size_t nnodes, node_at;
     char *user, *password, *password_file;
     int connect_ms, require_auth;
+    int rdma_mode, rdma_poll_us;
+    char *rdma_dev;
+    tsdbc_rdma *rdma;
     /* tsdbc_latest_by_name: names already resolved to ids (an id never changes meaning, so it is never stale) */
     struct name_ent {
         char *name;
@@ -144,6 +148,7 @@ int tsdbc_connect(const char *host, int port, tsdbc **out)
 
 static int check_server_version(tsdbc *c);
 static int login(tsdbc *c, const tsdbc_options *o);
+static int maybe_upgrade_rdma(tsdbc *c, int timeout_ms);
 
 int tsdbc_connect_timeout(const char *host, int port, int connect_ms, tsdbc **out)
 {
@@ -220,8 +225,11 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
     c->retry_ms = TSDB_BUDGET_MS;
     c->connect_ms = o->connect_ms;
     c->require_auth = o->require_auth;
+    c->rdma_mode = o->rdma;
+    c->rdma_poll_us = o->rdma_poll_us;
     if ((o->user && !(c->user = strdup(o->user))) || (o->password && !(c->password = strdup(o->password))) ||
-        (o->password_file && !(c->password_file = strdup(o->password_file)))) {
+        (o->password_file && !(c->password_file = strdup(o->password_file))) ||
+        (o->rdma_dev && !(c->rdma_dev = strdup(o->rdma_dev)))) {
         tsdbc_close(c);
         return TSDB_ERR_NOMEM;
     }
@@ -235,6 +243,8 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
     int rc = check_server_version(c);
     if (rc == 0)
         rc = login(c, o);
+    if (rc == 0)
+        rc = maybe_upgrade_rdma(c, connect_ms);
     if (connect_ms > 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
     if (rc) {
@@ -244,6 +254,8 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
     *out = c;
     return 0;
 }
+
+int tsdbc_is_rdma(const tsdbc *c) { return c && c->rdma != NULL; }
 
 const char *tsdbc_strerror(int err)
 {
@@ -276,6 +288,10 @@ void tsdbc_close(tsdbc *c)
      * which discards requests the server has not read yet: collect them first. */
     if (c->pending && !c->broken)
         tsdbc_wait(c);
+    if (c->rdma) {
+        tsdbc_rdma_close(c->rdma);
+        c->rdma = NULL;
+    }
     close(c->fd);
     for (size_t i = 0; i < c->qlen; i++)
         if (c->q[c->qhead + i].p != c->kbuf)
@@ -291,6 +307,7 @@ void tsdbc_close(tsdbc *c)
         free(c->password);
     }
     free(c->password_file);
+    free(c->rdma_dev);
     for (size_t i = 0; i < c->nc_cap; i++)
         free(c->nc[i].name);
     free(c->nc);
@@ -308,6 +325,15 @@ static int send_iov(tsdbc *c, struct iovec *iov, int n)
 {
     if (c->broken)
         return TSDB_ERR_IO;
+    if (c->rdma) {
+        ssize_t w = tsdbc_rdma_writev(c->rdma, iov, n, c->fd, c->timeout_ms);
+        if (w < 0) {
+            c->broken = true;
+            return TSDB_ERR_IO;
+        }
+        c->sent += (uint64_t)w;
+        return 0;
+    }
     while (n) {
         /* sendmsg with MSG_NOSIGNAL, not writev: a peer that closed the connection must not kill the
          * host process with SIGPIPE; the send fails with EPIPE and the connection is broken. */
@@ -355,7 +381,7 @@ static void q_trim(tsdbc *c)
 static bool retained_op(uint8_t op)
 {
     return op != TSDB_OP_HELLO && op != TSDB_OP_AUTH_START && op != TSDB_OP_AUTH_CONTINUE &&
-           op != TSDB_OP_QUERY_MULTI && op != TSDB_OP_CANCEL;
+           op != TSDB_OP_QUERY_MULTI && op != TSDB_OP_CANCEL && op != TSDB_OP_RDMA_UPGRADE;
 }
 
 static struct sent *q_find(tsdbc *c, uint32_t id)
@@ -501,7 +527,8 @@ static int read_exact(tsdbc *c, void *dst, size_t n)
     while (n) {
         if (c->roff == c->rlen) {
             if (n >= c->rcap) { /* large bodies straight into place */
-                ssize_t r = recv(c->fd, o, n, 0);
+                ssize_t r = c->rdma ? tsdbc_rdma_read(c->rdma, o, n, c->fd, c->timeout_ms)
+                                    : recv(c->fd, o, n, 0);
                 if (r <= 0) {
                     if (r < 0 && errno == EINTR)
                         continue;
@@ -512,7 +539,8 @@ static int read_exact(tsdbc *c, void *dst, size_t n)
                 n -= (size_t)r;
                 continue;
             }
-            ssize_t r = recv(c->fd, c->rbuf, c->rcap, 0);
+            ssize_t r = c->rdma ? tsdbc_rdma_read(c->rdma, c->rbuf, c->rcap, c->fd, c->timeout_ms)
+                                : recv(c->fd, c->rbuf, c->rcap, 0);
             if (r <= 0) {
                 if (r < 0 && errno == EINTR)
                     continue;
@@ -760,6 +788,60 @@ static int parse_node(const char *s, char *host, size_t cap, int *port)
     return 0;
 }
 
+static int maybe_upgrade_rdma(tsdbc *c, int timeout_ms)
+{
+    if (c->rdma_mode == TSDBC_RDMA_OFF)
+        return 0;
+    if (!(c->hello_flags & TSDB_HELLO_RDMA)) {
+        if (c->rdma_mode == TSDBC_RDMA_ON) {
+            fprintf(stderr, "tsdbc: server does not advertise client RDMA support\n");
+            return TSDB_ERR_INVALID;
+        }
+        return 0;
+    }
+    uint8_t my_ep[TSDB_RDMA_EP_LEN];
+    char rerr[256];
+    tsdbc_rdma *rc = tsdbc_rdma_create(c->rdma_dev, my_ep, rerr, sizeof rerr);
+    if (!rc) {
+        if (c->rdma_mode == TSDBC_RDMA_ON) {
+            fprintf(stderr, "tsdbc: %s\n", rerr);
+            return TSDB_ERR_IO;
+        }
+        return 0;
+    }
+    int err = send_req(c, TSDB_OP_RDMA_UPGRADE, my_ep, sizeof my_ep, NULL, 0, NULL, 0, NULL, 0);
+    if (err != 0) {
+        tsdbc_rdma_close(rc);
+        return err;
+    }
+    int32_t st = 0;
+    const uint8_t *body = NULL;
+    size_t blen = 0;
+    err = read_reply_raw(c, &st, &body, &blen);
+    if (err != 0) {
+        tsdbc_rdma_close(rc);
+        return err;
+    }
+    if (st != 0 || blen != TSDB_RDMA_EP_LEN + TSDB_RDMA_TOKEN_LEN) {
+        tsdbc_rdma_close(rc);
+        if (c->rdma_mode == TSDBC_RDMA_ON) {
+            fprintf(stderr, "tsdbc: server refused RDMA upgrade (status %d)\n", st);
+            return st ? st : TSDB_ERR_CORRUPT;
+        }
+        return 0;
+    }
+    if (tsdbc_rdma_connect(rc, body, body + TSDB_RDMA_EP_LEN, c->fd, c->rdma_poll_us, timeout_ms, rerr, sizeof rerr) !=
+        0) {
+        fprintf(stderr, "tsdbc: %s\n", rerr);
+        tsdbc_rdma_close(rc);
+        c->broken = true;
+        return TSDB_ERR_IO;
+    }
+    c->rdma = rc;
+    c->rlen = c->roff = 0;
+    return 0;
+}
+
 static int handshake(tsdbc *c, int connect_ms)
 {
     tsdbc_options o = {.user = c->user, .password = c->password, .password_file = c->password_file,
@@ -770,6 +852,8 @@ static int handshake(tsdbc *c, int connect_ms)
     int rc = check_server_version(c);
     if (rc == 0)
         rc = login(c, &o);
+    if (rc == 0)
+        rc = maybe_upgrade_rdma(c, connect_ms);
     if (connect_ms > 0)
         setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
     return rc;
@@ -790,7 +874,9 @@ static int reconnect_to(tsdbc *c, const char *host, int port, int64_t deadline)
     if (fd < 0)
         return TSDB_ERR_IO;
     int old = c->fd;
+    tsdbc_rdma *old_rdma = c->rdma;
     c->fd = fd;
+    c->rdma = NULL;
     size_t pending = c->pending;
     uint32_t next = c->next_id, expect = c->expect;
     c->pending = 0;
@@ -816,12 +902,19 @@ static int reconnect_to(tsdbc *c, const char *host, int port, int64_t deadline)
     c->pending = pending;
     c->next_id = next;
     if (rc) {
+        if (c->rdma) {
+            tsdbc_rdma_close(c->rdma);
+            c->rdma = NULL;
+        }
         close(fd);
         c->fd = old;
+        c->rdma = old_rdma;
         c->broken = false;
         c->expect = expect;
         return rc;
     }
+    if (old_rdma)
+        tsdbc_rdma_close(old_rdma);
     close(old);
     if (c->timeout_ms > 0)
         tsdbc_set_timeout(c, c->timeout_ms);

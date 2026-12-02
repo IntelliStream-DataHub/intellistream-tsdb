@@ -313,6 +313,14 @@ void plr_conn_stats(const struct pl_transport *t, struct plr_conn_stats *st);
 /* Nonzero if this RDMA transport ended because the peer closed/reset its TCP anchor (process exit/crash)
  * rather than a fabric/QP or protocol error. */
 int plr_conn_peer_closed(const struct pl_transport *t);
+/* Direct event-loop helpers for non-peerlink callers (e.g. tsdbd client RDMA connections):
+ * - plr_conn_fd: returns the non-blocking CQ completion-channel descriptor.
+ * - plr_conn_take_events: drains and acknowledges CQ events and pumps completions.
+ * - plr_conn_arm: pumps completions, sends owed credits, and arms CQ notification only if ready_mask(want) == 0
+ *   (then re-pumps once so no completion between drain and arm is lost). Returns ready_mask(want), or -1 on error. */
+int plr_conn_fd(const struct plr_conn *c);
+int plr_conn_take_events(struct plr_conn *c);
+int plr_conn_arm(struct plr_conn *c, int want);
 /* process-wide cumulative counters across all RDMA connections (for Prometheus metrics) */
 struct plr_global_stats {
     uint64_t credit_stalls;

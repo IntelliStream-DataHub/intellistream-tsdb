@@ -93,6 +93,7 @@ const auth_op auth_ops[256] = {
     [TSDB_OP_STATS] = {P_STATS, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_TOPOLOGY] = {P_LOGIN, W_NONE, S_STATUS, 0, 0}, /* ids and health for every client; paths go to a superuser */
     [TSDB_OP_STATUS] = {P_SUPER, W_NONE, S_STATUS, 0, 0},
+    [TSDB_OP_RDMA_UPGRADE] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_USER_CREATE] = {P_ADMIN, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_USER_DROP] = {P_ADMIN, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_USER_ALTER] = {P_ADMIN, W_NONE, S_STATUS, 0, 0},

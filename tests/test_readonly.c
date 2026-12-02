@@ -65,6 +65,7 @@ static const row rows[] = {
     {TSDB_OP_CANCEL, Q, 0, "cancel"},
     {TSDB_OP_TOPOLOGY, R, 0, "topology"},
     {TSDB_OP_STATUS, R, 0, "status"},
+    {TSDB_OP_RDMA_UPGRADE, X, 0, "rdma_upgrade"},
     {TSDB_OP_WHOAMI, R, 0, "whoami"},
     {TSDB_OP_AUTH_START, X, 0, "auth_start"},
     {TSDB_OP_AUTH_CONTINUE, X, 0, "auth_continue"},
