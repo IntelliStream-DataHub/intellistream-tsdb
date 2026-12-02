@@ -111,6 +111,17 @@ bool chunk_raw_cat_lookup(chunk_raw_store *rs, uint32_t volume, const uint8_t oi
     (void)rs; (void)volume; (void)oid; (void)pos; (void)vuuid_out; (void)epoch_out; (void)size_out;
     return false;
 }
+uint8_t *chunk_raw_buf_get(chunk_raw_store *rs, size_t payload_len, size_t *alloc_out)
+{
+    (void)rs; (void)payload_len;
+    if (alloc_out)
+        *alloc_out = 0;
+    return NULL;
+}
+void chunk_raw_buf_put(chunk_raw_store *rs, uint8_t *payload_ptr, size_t alloc_cap)
+{
+    (void)rs; (void)payload_ptr; (void)alloc_cap;
+}
 void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32])
 {
     (void)img; (void)img_len;
@@ -118,9 +129,10 @@ void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32]
         memset(hash_out, 0, 32);
 }
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
-                         const uint8_t *img, size_t img_len, const uint8_t *pre_hash, bool replace_only)
+                         uint8_t *img, size_t img_len, const uint8_t *pre_hash,
+                         bool framed, bool replace_only)
 {
-    (void)rs; (void)volume; (void)h; (void)img; (void)img_len; (void)pre_hash; (void)replace_only;
+    (void)rs; (void)volume; (void)h; (void)img; (void)img_len; (void)pre_hash; (void)framed; (void)replace_only;
     return TSDB_ERR_INVALID;
 }
 int chunk_raw_sync(chunk_raw_store *rs) { (void)rs; return TSDB_ERR_INVALID; }
@@ -147,6 +159,11 @@ void chunk_raw_rd_close(chunk_raw_rd *rd) { (void)rd; }
 int chunk_raw_rd_read(chunk_raw_rd *rd, uint64_t off, void *buf, size_t len, bool *real_io)
 {
     (void)rd; (void)off; (void)buf; (void)len; (void)real_io;
+    return TSDB_ERR_INVALID;
+}
+int chunk_raw_rd_read_view(chunk_raw_rd *rd, uint64_t off, size_t len, const uint8_t **view_out, bool *real_io)
+{
+    (void)rd; (void)off; (void)len; (void)view_out; (void)real_io;
     return TSDB_ERR_INVALID;
 }
 int chunk_raw_rd_stat(const chunk_raw_rd *rd, dev_t *dev_out, ino_t *ino_out)
@@ -400,6 +417,9 @@ typedef struct raw_cat_ent {
     cs_chunk_id cid;
 } raw_cat_ent;
 
+#define RAW_WBUF_POOL_MAX 8
+#define RAW_WBUF_POOL_CAP ((size_t)8u << 20) /* pool aligned buffers up to 8 MiB */
+
 struct chunk_raw_store {
     cs_device *dev;
     int lock_fd;
@@ -407,6 +427,7 @@ struct chunk_raw_store {
     bool read_only;
     bool gc_started;
     uint32_t max_chunk_bytes;
+    uint32_t block_size;
     char *path;
 
     pthread_mutex_t cat_mu;
@@ -415,6 +436,11 @@ struct chunk_raw_store {
     size_t cat_n;    /* occupied */
     size_t cat_used; /* occupied + tombstones */
     bool cat_dirty;
+
+    pthread_mutex_t wbuf_mu;
+    uint8_t *wbuf_ptrs[RAW_WBUF_POOL_MAX];
+    size_t wbuf_caps[RAW_WBUF_POOL_MAX];
+    int wbuf_n;
 };
 
 struct chunk_raw_rd {
@@ -691,9 +717,10 @@ static int raw_read_slice(cs_device *dev, const cs_chunk_id *cid0, uint32_t volu
 }
 
 static iso_err raw_repair_with_gc_ex(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
-                                     const iso_hash *pre_hash, bool nosubtab)
+                                     const iso_hash *pre_hash, bool nosubtab, bool framed)
 {
-    iso_err rc = nosubtab ? cs_repair_nosubtab(dev, id, buf, len, pre_hash, NULL)
+    iso_err rc = framed   ? cs_repair_nosubtab_framed(dev, id, (uint8_t *)(uintptr_t)buf, len, pre_hash, NULL)
+               : nosubtab ? cs_repair_nosubtab(dev, id, buf, len, pre_hash, NULL)
                           : cs_repair(dev, id, buf, len, pre_hash, ISO_COMPRESS_NONE, 0, len, NULL);
     for (int tries = 0; rc == ISO_ERR_FULL && tries < 4 && cs_gc_needed(dev); tries++) {
         uint64_t freed = 0;
@@ -702,7 +729,8 @@ static iso_err raw_repair_with_gc_ex(cs_device *dev, const cs_chunk_id *id, cons
             break;
         if (freed == 0 && grc == ISO_ERR_NOTFOUND)
             break;
-        rc = nosubtab ? cs_repair_nosubtab(dev, id, buf, len, pre_hash, NULL)
+        rc = framed   ? cs_repair_nosubtab_framed(dev, id, (uint8_t *)(uintptr_t)buf, len, pre_hash, NULL)
+           : nosubtab ? cs_repair_nosubtab(dev, id, buf, len, pre_hash, NULL)
                       : cs_repair(dev, id, buf, len, pre_hash, ISO_COMPRESS_NONE, 0, len, NULL);
     }
     return rc;
@@ -710,7 +738,7 @@ static iso_err raw_repair_with_gc_ex(cs_device *dev, const cs_chunk_id *id, cons
 
 static iso_err raw_repair_with_gc(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len)
 {
-    return raw_repair_with_gc_ex(dev, id, buf, len, NULL, false);
+    return raw_repair_with_gc_ex(dev, id, buf, len, NULL, false, false);
 }
 
 /* ---------------------------------------------------------------- format & offline META/DISK */
@@ -1153,8 +1181,10 @@ int chunk_raw_open(const char *path, bool read_only, bool quiet, chunk_raw_store
     rs->dev_id = st.st_dev ^ (dev_t)st.st_ino;
     rs->read_only = read_only;
     rs->max_chunk_bytes = cs_max_chunk_bytes(dev);
+    rs->block_size = cs_block_size(dev);
     rs->path = strdup(path);
     pthread_mutex_init(&rs->cat_mu, NULL);
+    pthread_mutex_init(&rs->wbuf_mu, NULL);
     if (!rs->path) {
         chunk_raw_close(rs);
         return TSDB_ERR_NOMEM;
@@ -1289,6 +1319,9 @@ void chunk_raw_close(chunk_raw_store *rs)
         rs->lock_fd = -1;
     }
     pthread_mutex_destroy(&rs->cat_mu);
+    for (int i = 0; i < rs->wbuf_n; i++)
+        free(rs->wbuf_ptrs[i]);
+    pthread_mutex_destroy(&rs->wbuf_mu);
     free(rs->cat);
     free(rs->path);
     free(rs);
@@ -1386,6 +1419,79 @@ bool chunk_raw_cat_lookup(chunk_raw_store *rs, uint32_t volume, const uint8_t oi
     return found;
 }
 
+uint8_t *chunk_raw_buf_get(chunk_raw_store *rs, size_t payload_len, size_t *alloc_out)
+{
+    if (alloc_out)
+        *alloc_out = 0;
+    if (!rs)
+        return NULL;
+    size_t bs = rs->block_size ? rs->block_size : CS_DEFAULT_BLOCK_SIZE;
+    if (payload_len > SIZE_MAX - CS_REC_HDR_SIZE - bs)
+        return NULL;
+    size_t need = (CS_REC_HDR_SIZE + payload_len + bs - 1) & ~(bs - 1);
+
+    uint8_t *base = NULL;
+    size_t cap = 0;
+    if (need <= RAW_WBUF_POOL_CAP) {
+        pthread_mutex_lock(&rs->wbuf_mu);
+        int best = -1;
+        for (int i = 0; i < rs->wbuf_n; i++) {
+            if (rs->wbuf_caps[i] >= need && (best < 0 || rs->wbuf_caps[i] < rs->wbuf_caps[best]))
+                best = i;
+        }
+        if (best >= 0) {
+            base = rs->wbuf_ptrs[best];
+            cap = rs->wbuf_caps[best];
+            rs->wbuf_n--;
+            rs->wbuf_ptrs[best] = rs->wbuf_ptrs[rs->wbuf_n];
+            rs->wbuf_caps[best] = rs->wbuf_caps[rs->wbuf_n];
+        }
+        pthread_mutex_unlock(&rs->wbuf_mu);
+    }
+    if (!base) {
+        void *p = NULL;
+        if (posix_memalign(&p, bs, need) != 0)
+            return NULL;
+        base = p;
+        cap = need;
+    }
+    if (alloc_out)
+        *alloc_out = cap;
+    return base + CS_REC_HDR_SIZE;
+}
+
+void chunk_raw_buf_put(chunk_raw_store *rs, uint8_t *payload_ptr, size_t alloc_cap)
+{
+    if (!payload_ptr)
+        return;
+    uint8_t *base = payload_ptr - CS_REC_HDR_SIZE;
+    if (rs && alloc_cap > 0 && alloc_cap <= RAW_WBUF_POOL_CAP) {
+        pthread_mutex_lock(&rs->wbuf_mu);
+        if (rs->wbuf_n < RAW_WBUF_POOL_MAX) {
+            rs->wbuf_ptrs[rs->wbuf_n] = base;
+            rs->wbuf_caps[rs->wbuf_n] = alloc_cap;
+            rs->wbuf_n++;
+            pthread_mutex_unlock(&rs->wbuf_mu);
+            return;
+        }
+        /* Replace a smaller pooled buffer so the pool adapts up to the working set size. */
+        int smallest = 0;
+        for (int i = 1; i < rs->wbuf_n; i++)
+            if (rs->wbuf_caps[i] < rs->wbuf_caps[smallest])
+                smallest = i;
+        if (alloc_cap > rs->wbuf_caps[smallest]) {
+            uint8_t *evict = rs->wbuf_ptrs[smallest];
+            rs->wbuf_ptrs[smallest] = base;
+            rs->wbuf_caps[smallest] = alloc_cap;
+            pthread_mutex_unlock(&rs->wbuf_mu);
+            free(evict);
+            return;
+        }
+        pthread_mutex_unlock(&rs->wbuf_mu);
+    }
+    free(base);
+}
+
 void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32])
 {
     if (!hash_out)
@@ -1396,7 +1502,8 @@ void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32]
 }
 
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
-                         const uint8_t *img, size_t img_len, const uint8_t *pre_hash, bool replace_only)
+                         uint8_t *img, size_t img_len, const uint8_t *pre_hash,
+                         bool framed, bool replace_only)
 {
     if (!rs || !rs->dev || !h || !img || img_len < CHUNK_HDR_BYTES + CHUNK_FTR_BYTES)
         return TSDB_ERR_INVALID;
@@ -1417,7 +1524,8 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
             memcpy(ph.b, pre_hash, 32);
             hp = &ph;
         }
-        iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, img, (uint32_t)img_len, hp, true);
+        const void *arg = framed ? (const void *)(img - CS_REC_HDR_SIZE) : (const void *)img;
+        iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, arg, (uint32_t)img_len, hp, true, framed);
         if (rc != ISO_OK)
             return map_iso_err(rc);
     } else {
@@ -1428,7 +1536,7 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
             size_t off = (size_t)p * cap;
             uint32_t plen = (uint32_t)(img_len - off < cap ? img_len - off : cap);
             cs_chunk_id pid = raw_data_id(volume, h->oid, h->pos, p);
-            iso_err rc = raw_repair_with_gc_ex(rs->dev, &pid, img + off, plen, NULL, true);
+            iso_err rc = raw_repair_with_gc_ex(rs->dev, &pid, img + off, plen, NULL, true, false);
             if (rc != ISO_OK) {
                 for (uint32_t q = 1; q < p; q++) {
                     cs_chunk_id qid = raw_data_id(volume, h->oid, h->pos, q);
@@ -1440,7 +1548,7 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
         iso_err ssrc = cs_sync(rs->dev, NULL);
         if (ssrc != ISO_OK)
             return map_iso_err(ssrc);
-        iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, img, cap, NULL, true);
+        iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, img, cap, NULL, true, false);
         if (rc != ISO_OK) {
             for (uint32_t q = 1; q < np; q++) {
                 cs_chunk_id qid = raw_data_id(volume, h->oid, h->pos, q);
@@ -1661,6 +1769,30 @@ int chunk_raw_rd_read(chunk_raw_rd *rd, uint64_t off, void *buf, size_t len, boo
         return TSDB_ERR_INVALID;
     return raw_read_slice(rd->rs->dev, &rd->cid0, rd->volume, rd->oid, rd->pos,
                           rd->total_size, rd->piece_cap, CHUNK_HDR_BYTES + off, buf, len, real_io);
+}
+
+int chunk_raw_rd_read_view(chunk_raw_rd *rd, uint64_t off, size_t len, const uint8_t **view_out, bool *real_io)
+{
+    if (real_io)
+        *real_io = false;
+    if (view_out)
+        *view_out = NULL;
+    if (!rd || !rd->rs || !rd->rs->dev || !view_out)
+        return TSDB_ERR_INVALID;
+    if (rd->piece_cap < rd->total_size)
+        return TSDB_ERR_INVALID; /* multi-piece: caller falls back to chunk_raw_rd_read */
+    uint64_t file_off = CHUNK_HDR_BYTES + off;
+    if (file_off > rd->total_size || len > rd->total_size - file_off)
+        return TSDB_ERR_INVALID;
+    cs_chunk_info info;
+    iso_err rc = cs_read_range_view_direct(rd->rs->dev, &rd->cid0, (uint32_t)file_off, (uint32_t)len,
+                                           view_out, &info);
+    if (rc != ISO_OK) {
+        if (rc == ISO_ERR_IO && real_io)
+            *real_io = true;
+        return map_iso_err(rc);
+    }
+    return 0;
 }
 
 int chunk_raw_rd_stat(const chunk_raw_rd *rd, dev_t *dev_out, ino_t *ino_out)

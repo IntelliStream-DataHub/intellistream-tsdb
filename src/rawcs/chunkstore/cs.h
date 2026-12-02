@@ -329,6 +329,13 @@ iso_err cs_repair(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32
 iso_err cs_repair_nosubtab(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
 			   const iso_hash *hash, uint64_t *wseq);
 
+/* Zero-copy framed variant of cs_repair_nosubtab: `frame` is block-size aligned,
+ * `frame + CS_REC_HDR_SIZE` already holds `len` bytes of payload, and `frame` has at least
+ * `((CS_REC_HDR_SIZE + len + bs - 1) & ~(bs - 1))` bytes. Writes directly via O_DIRECT with zero
+ * payload memcpy. */
+iso_err cs_repair_nosubtab_framed(cs_device *dev, const cs_chunk_id *id, uint8_t *frame,
+				  uint32_t len, const iso_hash *hash, uint64_t *wseq);
+
 /* Read a chunk into `buf`, verifying its digest before returning.
  *
  * `*len` is the buffer size on entry and the chunk length on return. ISO_ERR_RANGE means the
@@ -401,6 +408,11 @@ iso_err cs_get_range_view(cs_device *dev, const cs_chunk_id *id, uint32_t off, u
  * and footer blocks. */
 iso_err cs_read_range_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off, uint32_t len,
 			     void *dst, cs_chunk_info *info);
+
+/* Zero-copy variant of cs_read_range_direct: points `*view_out` directly into this thread's
+ * aligned scratch buffer (valid until the thread's next chunkstore read). */
+iso_err cs_read_range_view_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off,
+				  uint32_t len, const uint8_t **view_out, cs_chunk_info *info);
 
 /* Rewrite the record a ranged read found with a bad sub-block table (`info->retable`), if the
  * index still names `block` and no sweep trashed it. Contract at the definition in cs_dev.c. */

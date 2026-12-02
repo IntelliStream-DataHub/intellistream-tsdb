@@ -1512,6 +1512,7 @@ struct chunk_wr {
     uint8_t hdr[CHUNK_HDR_BYTES];
     uint8_t *raw_buf; /* non-NULL for raw stores: complete chunk image buffered until commit */
     size_t raw_cap;
+    size_t raw_alloc; /* non-zero when raw_buf came from chunk_raw_buf_get() (framed + pooled) */
     chunk_hdr h;
     uint64_t ncells, next, written;
     uint64_t *sums;
@@ -1599,7 +1600,7 @@ static int wr_open(chunk_store *st, const chunk_ident *id, const chunk_geom *g, 
             free(w);
             return TSDB_ERR_NOMEM;
         }
-        w->raw_buf = malloc((size_t)fsz);
+        w->raw_buf = chunk_raw_buf_get(st->raw, (size_t)fsz, &w->raw_alloc);
         if (!w->raw_buf) {
             chunk_store_unref(w->st);
             free(w->sums);
@@ -1688,8 +1689,13 @@ void chunk_wr_abort(chunk_wr *w)
         close(w->fd);
         unlinkat(w->vdirfd, w->tmp, 0);
     }
+    if (w->raw_buf) {
+        if (w->raw_alloc)
+            chunk_raw_buf_put(w->st->raw, w->raw_buf, w->raw_alloc);
+        else
+            free(w->raw_buf);
+    }
     chunk_store_unref(w->st);
-    free(w->raw_buf);
     free(w->sums);
     free(w);
 }
@@ -1759,7 +1765,7 @@ int chunk_wr_commit(chunk_wr *w)
             rc = CHUNK_ERR_FENCED;
         if (rc == 0)
             rc = chunk_raw_put_append(st->raw, w->id.volume, &w->h, w->raw_buf, w->raw_cap, pre_hash,
-                                      w->replace_only);
+                                      w->raw_alloc != 0, w->replace_only);
         pthread_mutex_unlock(&st->mu);
         if (rc == 0 && chunk_raw_sync(st->raw) != 0) {
             store_fail(st, "raw sync after a chunk was appended", EIO);
@@ -1774,8 +1780,11 @@ int chunk_wr_commit(chunk_wr *w)
         }
         if (take_oid)
             chunk_be_oid_unlock(be, w->id.volume, w->id.oid);
+        if (w->raw_alloc)
+            chunk_raw_buf_put(st->raw, w->raw_buf, w->raw_alloc);
+        else
+            free(w->raw_buf);
         chunk_store_unref(st);
-        free(w->raw_buf);
         free(w->sums);
         free(w);
         return rc;
@@ -2149,6 +2158,31 @@ int chunk_rd_read_ex(chunk_rd *r, uint64_t off, void *buf, size_t len, bool *rea
     if (r->raw)
         return chunk_raw_rd_read(r->raw, off, buf, len, real_io);
     return rd_full_ex(r->fd, buf, len, CHUNK_HDR_BYTES + off, real_io);
+}
+
+int chunk_rd_read_view_ex(chunk_rd *r, uint64_t off, size_t len, const uint8_t **view_out, bool *real_io)
+{
+    if (real_io)
+        *real_io = false;
+    if (view_out)
+        *view_out = NULL;
+    if (!r || !r->raw || off > r->h.chunk_len || len > r->h.chunk_len - off)
+        return TSDB_ERR_INVALID;
+    return chunk_raw_rd_read_view(r->raw, off, len, view_out, real_io);
+}
+
+int chunk_be_raw_store_count(const chunk_backend *be)
+{
+    if (!be)
+        return 0;
+    int n = atomic_load_explicit(&be->n, memory_order_acquire);
+    int cnt = 0;
+    for (int i = 0; i < n; i++) {
+        chunk_store *st = atomic_load_explicit(&be->st[i], memory_order_acquire);
+        if (st && st->raw)
+            cnt++;
+    }
+    return cnt;
 }
 
 int chunk_rd_read(chunk_rd *r, uint64_t off, void *buf, size_t len)

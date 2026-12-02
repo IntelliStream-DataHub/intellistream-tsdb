@@ -77,14 +77,20 @@ bool chunk_raw_exists(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
 bool chunk_raw_cat_lookup(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
                           uint8_t vuuid_out[16], uint64_t *epoch_out, uint64_t *size_out);
 
+/* Allocate/return a pooled block-aligned write buffer with CS_REC_HDR_SIZE (128 B) leading
+ * headroom and trailing block-size padding for zero-copy O_DIRECT writes. Returns payload pointer
+ * (base + 128); caller releases via chunk_raw_buf_put(). */
+uint8_t *chunk_raw_buf_get(chunk_raw_store *rs, size_t payload_len, size_t *alloc_out);
+void chunk_raw_buf_put(chunk_raw_store *rs, uint8_t *payload_ptr, size_t alloc_cap);
 /* Precompute the BLAKE3 record digest outside store locks for single-piece chunk_raw_put_append. */
 void chunk_raw_hash_img(const uint8_t *img, size_t img_len, uint8_t hash_out[32]);
 /* Append a complete chunk image (header + cells + sums + footer) without final cs_sync.
  * Continuation pieces (when img_len > max_chunk_bytes) are written and synced first so piece 0
- * commits atomically. pre_hash (optional 32-byte BLAKE3 of img[0..img_len)) avoids hashing under
- * st->mu. Caller calls chunk_raw_sync() outside st->mu for group commit. */
+ * commits atomically. When `framed` is true, `img` came from chunk_raw_buf_get() (128-byte leading
+ * headroom + block-aligned padded buffer) and writes zero-copy via O_DIRECT. */
 int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *h,
-                         const uint8_t *img, size_t img_len, const uint8_t *pre_hash, bool replace_only);
+                         uint8_t *img, size_t img_len, const uint8_t *pre_hash,
+                         bool framed, bool replace_only);
 /* Make all appended puts/deletes durable. */
 int chunk_raw_sync(chunk_raw_store *rs);
 
@@ -101,6 +107,10 @@ int chunk_raw_rd_open(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
                       uint64_t *ncells_out, chunk_raw_rd **rd_out, bool *real_io);
 void chunk_raw_rd_close(chunk_raw_rd *rd);
 int chunk_raw_rd_read(chunk_raw_rd *rd, uint64_t off, void *buf, size_t len, bool *real_io);
+/* Zero-copy single-piece view read: returns 0 with *view_out pointing into the thread's aligned
+ * scratch buffer (valid until this thread's next raw read), or TSDB_ERR_INVALID for multi-piece
+ * chunks (caller falls back to chunk_raw_rd_read). */
+int chunk_raw_rd_read_view(chunk_raw_rd *rd, uint64_t off, size_t len, const uint8_t **view_out, bool *real_io);
 int chunk_raw_rd_stat(const chunk_raw_rd *rd, dev_t *dev_out, ino_t *ino_out);
 int chunk_raw_stat_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
                          dev_t *dev_out, ino_t *ino_out);

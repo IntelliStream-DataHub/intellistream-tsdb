@@ -1447,9 +1447,9 @@ iso_err cs_log_append(cs_device *dev, cs_rec_header *hdr, const void *payload,
  * cannot prove anything either: it must reduce to the header's digest, which a torn payload
  * does not hash to. Caller holds dev->lock, as for cs_log_append.
  */
-iso_err cs_log_append_tail(cs_device *dev, cs_rec_header *hdr, const void *payload,
-			   uint32_t payload_len, const void *tail, size_t tail_len,
-			   uint64_t *block)
+static iso_err log_append_impl(cs_device *dev, cs_rec_header *hdr, const void *payload,
+			       uint32_t payload_len, const void *tail, size_t tail_len,
+			       uint8_t *framed, uint64_t *block)
 {
 	if (dev->failed)
 		return dev->fail_reason;
@@ -1553,26 +1553,30 @@ iso_err cs_log_append_tail(cs_device *dev, cs_rec_header *hdr, const void *paylo
 	cs_rec_hdr_seal(hdr);
 
 	size_t padded = (size_t)need * dev->geom.block_size;
-	iso_err rc = cs_iobuf_reserve(dev, padded);
-	if (rc != ISO_OK)
-		return rc;
+	uint8_t *wbuf = framed;
+	if (!wbuf) {
+		iso_err rc = cs_iobuf_reserve(dev, padded);
+		if (rc != ISO_OK)
+			return rc;
+		wbuf = dev->iobuf;
+	}
 
 	/* Zero only the padding bytes not overwritten by hdr/payload/tail so no prior chunk bytes
 	 * leak into on-disk padding without paying a full-payload memset pass. */
 	if (sizeof *hdr < CS_REC_HDR_SIZE)
-		memset(dev->iobuf + sizeof *hdr, 0, CS_REC_HDR_SIZE - sizeof *hdr);
-	memcpy(dev->iobuf, hdr, sizeof *hdr);
-	if (payload_len)
-		memcpy(dev->iobuf + CS_REC_HDR_SIZE, payload, payload_len);
-	if (tail_len) {
+		memset(wbuf + sizeof *hdr, 0, CS_REC_HDR_SIZE - sizeof *hdr);
+	memcpy(wbuf, hdr, sizeof *hdr);
+	if (!framed && payload_len)
+		memcpy(wbuf + CS_REC_HDR_SIZE, payload, payload_len);
+	if (!framed && tail_len) {
 		ISO_ASSERT(CS_REC_HDR_SIZE + (size_t)payload_len + tail_len <= padded);
-		memcpy(dev->iobuf + CS_REC_HDR_SIZE + payload_len, tail, tail_len);
+		memcpy(wbuf + CS_REC_HDR_SIZE + payload_len, tail, tail_len);
 	}
-	size_t used_end = CS_REC_HDR_SIZE + (size_t)payload_len + tail_len;
+	size_t used_end = CS_REC_HDR_SIZE + (size_t)payload_len + (framed ? 0 : tail_len);
 	if (used_end < padded)
-		memset(dev->iobuf + used_end, 0, padded - used_end);
+		memset(wbuf + used_end, 0, padded - used_end);
 
-	rc = cs_io_write(dev->io, dev->iobuf, padded, cs_geom_block_off(&dev->geom, at));
+	iso_err rc = cs_io_write(dev->io, wbuf, padded, cs_geom_block_off(&dev->geom, at));
 	if (rc != ISO_OK) {
 		/* A zone the drive gave up on under the head costs this write and not the device:
 		 * the re-report retires it, and the next append leaves it (head_leave_bad_zone).
@@ -1605,6 +1609,19 @@ iso_err cs_log_append_tail(cs_device *dev, cs_rec_header *hdr, const void *paylo
 		test_cut_here(dev, CS_TEST_CUT_MID_RECORD, cs_geom_block_off(&dev->geom, at),
 			      cs_geom_block_off(&dev->geom, at) + padded);
 	return ISO_OK;
+}
+
+iso_err cs_log_append_tail(cs_device *dev, cs_rec_header *hdr, const void *payload,
+			   uint32_t payload_len, const void *tail, size_t tail_len,
+			   uint64_t *block)
+{
+	return log_append_impl(dev, hdr, payload, payload_len, tail, tail_len, NULL, block);
+}
+
+iso_err cs_log_append_framed(cs_device *dev, cs_rec_header *hdr, uint8_t *frame,
+			     uint32_t payload_len, uint64_t *block)
+{
+	return log_append_impl(dev, hdr, NULL, payload_len, NULL, 0, frame, block);
 }
 
 /*

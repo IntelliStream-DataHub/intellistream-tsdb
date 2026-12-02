@@ -1212,6 +1212,10 @@ iso_err cs_log_append(cs_device *dev, cs_rec_header *hdr, const void *payload,
 iso_err cs_log_append_tail(cs_device *dev, cs_rec_header *hdr, const void *payload,
 			   uint32_t payload_len, const void *tail, size_t tail_len,
 			   uint64_t *block);
+/* Zero-copy variant: `frame` is block-size aligned, `frame + CS_REC_HDR_SIZE` already holds
+ * `payload_len` bytes, and `frame` has at least `cs_rec_blocks(payload_len, bs) * bs` bytes. */
+iso_err cs_log_append_framed(cs_device *dev, cs_rec_header *hdr, uint8_t *frame,
+			     uint32_t payload_len, uint64_t *block);
 
 /* Put one record of this open's epoch in the log unless one is there (plan 3b-9, #1132). */
 iso_err cs_log_mark_epoch(cs_device *dev);

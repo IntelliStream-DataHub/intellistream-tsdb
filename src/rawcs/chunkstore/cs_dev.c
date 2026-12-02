@@ -2041,13 +2041,22 @@ iso_err cs_close(cs_device *dev)
  * trashed chunk, plan 28z-v) write a new record over it, and are counted apart. A retable (plan
  * mf13) is a repair of a record whose sub-block table rotted, written only over the record the
  * read that found the rot read (`expect_blk`, compared under the lock): see cs_retable. */
-enum { STORE_PUT = 0, STORE_REPAIR = 1, STORE_RESTORE = 2, STORE_RETABLE = 3, STORE_REPAIR_NOSUBTAB = 4 };
+enum {
+	STORE_PUT = 0,
+	STORE_REPAIR = 1,
+	STORE_RESTORE = 2,
+	STORE_RETABLE = 3,
+	STORE_REPAIR_NOSUBTAB = 4,
+	STORE_REPAIR_NOSUBTAB_FRAMED = 5,
+};
 
 static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
 			   const iso_hash *hash, iso_compress_codec codec, int level, uint32_t ulen,
 			   int kind, uint64_t expect_blk, uint64_t *wseq)
 {
 	bool repair = kind != STORE_PUT;
+	bool framed = kind == STORE_REPAIR_NOSUBTAB_FRAMED;
+	const void *payload = framed ? (const uint8_t *)buf + CS_REC_HDR_SIZE : buf;
 	if (cs_chunk_id_is_zero(id))
 		return ISO_ERR_INVAL;
 	if (len == 0)
@@ -2059,7 +2068,7 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 
 	iso_hash computed;
 	if (!hash) {
-		iso_hash_buf(&computed, buf, len);
+		iso_hash_buf(&computed, payload, len);
 		hash = &computed;
 	}
 
@@ -2071,15 +2080,15 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 	uint8_t *tab = NULL;
 	size_t tab_len = 0;
 	bool unproven = false;
-	if (kind != STORE_REPAIR_NOSUBTAB) {
+	if (kind != STORE_REPAIR_NOSUBTAB && kind != STORE_REPAIR_NOSUBTAB_FRAMED) {
 		unsigned shift = cs_subtab_shift(len, dev->geom.block_size);
 		if (shift) {
 			tab = iso_xmalloc(cs_subtab_size(len, shift));
-			tab_len = cs_subtab_build(buf, len, shift, hash, tab);
+			tab_len = cs_subtab_build(payload, len, shift, hash, tab);
 			unproven = tab_len == 0;
 		} else if (len > (1u << CS_SUBTAB_MIN_SHIFT) && hash != &computed) {
 			iso_hash got;
-			iso_hash_buf(&got, buf, len);
+			iso_hash_buf(&got, payload, len);
 			unproven = !iso_hash_eq(&got, hash);
 		}
 	}
@@ -2214,7 +2223,10 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 		hdr.flags |= CS_REC_FLAG_SUBTAB;
 
 	uint64_t block;
-	rc = cs_log_append_tail(dev, &hdr, buf, len, tab, tab_len, &block);
+	if (framed)
+		rc = cs_log_append_framed(dev, &hdr, (uint8_t *)(uintptr_t)buf, len, &block);
+	else
+		rc = cs_log_append_tail(dev, &hdr, payload, len, tab, tab_len, &block);
 	if (rc != ISO_OK)
 		goto out;
 	at_block = block;
@@ -2257,7 +2269,8 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 		cs_segtab_add_live(&dev->segtab, seg, (int64_t)len);
 
 	dev->stats.puts++;
-	if (kind == STORE_REPAIR || kind == STORE_REPAIR_NOSUBTAB || kind == STORE_RETABLE)
+	if (kind == STORE_REPAIR || kind == STORE_REPAIR_NOSUBTAB ||
+	    kind == STORE_REPAIR_NOSUBTAB_FRAMED || kind == STORE_RETABLE)
 		dev->stats.repairs++;
 	else if (kind == STORE_RESTORE)
 		cs_trash_mark_restore(dev);
@@ -2302,6 +2315,13 @@ iso_err cs_repair_nosubtab(cs_device *dev, const cs_chunk_id *id, const void *bu
 {
 	return store_chunk(dev, id, buf, len, hash, ISO_COMPRESS_NONE, 0, len,
 			   STORE_REPAIR_NOSUBTAB, 0, wseq);
+}
+
+iso_err cs_repair_nosubtab_framed(cs_device *dev, const cs_chunk_id *id, uint8_t *frame,
+				  uint32_t len, const iso_hash *hash, uint64_t *wseq)
+{
+	return store_chunk(dev, id, frame, len, hash, ISO_COMPRESS_NONE, 0, len,
+			   STORE_REPAIR_NOSUBTAB_FRAMED, 0, wseq);
 }
 
 /* `view` NULL: the payload copied into `buf`, which holds `*len`. Otherwise `*view` is pointed at
@@ -2686,10 +2706,11 @@ served:
 	return ISO_OK;
 }
 
-iso_err cs_read_range_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off, uint32_t len,
-			     void *dst, cs_chunk_info *info)
+iso_err cs_read_range_view_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off,
+				  uint32_t len, const uint8_t **view_out, cs_chunk_info *info)
 {
-	ISO_ASSERT(dev && id && info);
+	ISO_ASSERT(dev && id && view_out && info);
+	*view_out = NULL;
 	uint32_t bs = dev->geom.block_size;
 	uint64_t blk = 0;
 	uint32_t stored_len = 0;
@@ -2716,6 +2737,7 @@ iso_err cs_read_range_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off
 	cs_dev_unlock(dev);
 
 	iso_err rc = ISO_OK;
+	const uint8_t *vptr = NULL;
 	if (len > 0) {
 		uint64_t byte_off = cs_geom_block_off(&dev->geom, blk) + CS_REC_HDR_SIZE + off;
 		uint64_t align_mask = (uint64_t)bs - 1;
@@ -2726,11 +2748,9 @@ iso_err cs_read_range_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off
 		if (!buf) {
 			rc = ISO_ERR_NOMEM;
 		} else {
-			/* Call the lock-free backend pread directly without dev->lock so all
-			 * concurrent reader threads execute O_DIRECT I/O in parallel. */
 			rc = dev->io->ops->read(dev->io, buf, align_len, align_start);
 			if (rc == ISO_OK)
-				memcpy(dst, buf + (byte_off - align_start), len);
+				vptr = buf + (byte_off - align_start);
 		}
 	}
 
@@ -2738,12 +2758,23 @@ iso_err cs_read_range_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off
 		atomic_fetch_sub_explicit(&dev->seg_readers[seg], 1, memory_order_release);
 
 	if (rc == ISO_OK) {
+		*view_out = vptr;
 		memset(info, 0, sizeof *info);
 		info->len = stored_len;
 		info->block = blk;
 		atomic_fetch_add_explicit(&dev->gets_served, 1, memory_order_relaxed);
 		atomic_fetch_add_explicit(&dev->bytes_served, len, memory_order_relaxed);
 	}
+	return rc;
+}
+
+iso_err cs_read_range_direct(cs_device *dev, const cs_chunk_id *id, uint32_t off, uint32_t len,
+			     void *dst, cs_chunk_info *info)
+{
+	const uint8_t *v = NULL;
+	iso_err rc = cs_read_range_view_direct(dev, id, off, len, &v, info);
+	if (rc == ISO_OK && len > 0)
+		memcpy(dst, v, len);
 	return rc;
 }
 

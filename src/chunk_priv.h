@@ -166,6 +166,11 @@ chunk_store *chunk_be_raw_store_ref(const chunk_backend *be, int i);
 void chunk_be_release_down(chunk_backend *be, int i);
 /* Reads chunk bytes and sets *real_io = true only on a real kernel storage I/O error (not truncated file or EINVAL). */
 int chunk_rd_read_ex(chunk_rd *r, uint64_t off, void *buf, size_t len, bool *real_io);
+/* Zero-copy single-piece raw view read (returns 0 with *view_out pointing into thread scratch,
+ * or TSDB_ERR_INVALID for non-raw / multi-piece chunks so caller falls back to chunk_rd_read_ex). */
+int chunk_rd_read_view_ex(chunk_rd *r, uint64_t off, size_t len, const uint8_t **view_out, bool *real_io);
+/* Count of currently UP raw stores in a backend (for parallel raw open heuristics). */
+int chunk_be_raw_store_count(const chunk_backend *be);
 /* Thread-safe copy of backend store i's current path under st_mu. Returns false when out of range or unset. */
 bool chunk_be_store_path_copy(const chunk_backend *be, int i, char *buf, size_t cap);
 /* Registers/clears the runtime I/O error callback (called outside any lock when a read hits TSDB_ERR_IO). */
