@@ -644,6 +644,10 @@ static void saved_cat_load(cs_device *dev, saved_cat *sc)
         e.pos = get_le16(p + 52);
         e.epoch = chunk_le64(p + 56);
         e.size = chunk_le64(p + 64);
+        const uint64_t max_csz = (uint64_t)CHUNK_OBJ_MAX + CHUNK_CELL_LIMIT + 8ull * CHUNK_NCELLS_MAX +
+                                 CHUNK_HDR_BYTES + CHUNK_FTR_BYTES;
+        if (e.size < CHUNK_HDR_BYTES + CHUNK_FTR_BYTES || e.size > max_csz)
+            continue;
         size_t idx = (size_t)cid_hash(&e.cid) & mask;
         while (sc->tab[idx].state == 1)
             idx = (idx + 1) & mask;
@@ -1536,7 +1540,10 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
     } else {
         /* Write continuation pieces 1..np-1 first and sync them before committing piece 0 so
          * piece 0 never becomes visible with missing tail pieces after a crash. */
-        uint32_t np = (uint32_t)((img_len + cap - 1) / cap);
+        uint64_t np64 = 1ull + ((uint64_t)img_len - 1ull) / cap;
+        if (np64 > 65536ull)
+            return TSDB_ERR_INVALID;
+        uint32_t np = (uint32_t)np64;
         for (uint32_t p = 1; p < np; p++) {
             size_t off = (size_t)p * cap;
             uint32_t plen = (uint32_t)(img_len - off < cap ? img_len - off : cap);
@@ -1611,8 +1618,10 @@ int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[
         return TSDB_ERR_NOTFOUND;
     if (info.len >= rs->max_chunk_bytes && info.len > 0) {
         uint64_t fsz = 0;
-        if (chunk_raw_cat_lookup(rs, volume, oid, pos, NULL, NULL, &fsz) && fsz > info.len) {
-            npieces = (uint32_t)((fsz + info.len - 1) / info.len);
+        uint64_t piece_len = info.len;
+        if (chunk_raw_cat_lookup(rs, volume, oid, pos, NULL, NULL, &fsz) && fsz > piece_len) {
+            uint64_t np64 = 1ull + (fsz - 1ull) / piece_len;
+            npieces = np64 > 65536ull ? 65536u : (uint32_t)np64;
         } else {
             uint8_t hb[CHUNK_HDR_BYTES];
             cs_chunk_info hinfo;
@@ -1620,8 +1629,10 @@ int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[
                 chunk_hdr h;
                 if (chunk_hdr_decode(hb, &h) == 0 && hinfo.len > 0) {
                     fsz = chunk_file_size(&h.g, h.pos);
-                    if (fsz > hinfo.len)
-                        npieces = (uint32_t)((fsz + hinfo.len - 1) / hinfo.len);
+                    if (fsz > hinfo.len) {
+                        uint64_t np64 = 1ull + (fsz - 1ull) / hinfo.len;
+                        npieces = np64 > 65536ull ? 65536u : (uint32_t)np64;
+                    }
                 }
             }
         }
@@ -1709,7 +1720,10 @@ int chunk_raw_rd_open(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
 
     /* For multi-piece chunks, verify the last piece has the exact expected trailing length. */
     if (info.len < total_size) {
-        uint32_t last_p = (uint32_t)((total_size - 1) / info.len);
+        uint64_t last_p64 = (total_size - 1ull) / info.len;
+        if (last_p64 > UINT32_MAX)
+            return TSDB_ERR_CORRUPT;
+        uint32_t last_p = (uint32_t)last_p64;
         uint64_t want_last = total_size - (uint64_t)last_p * info.len;
         cs_chunk_id lpid = raw_data_id(volume, oid, pos, last_p);
         cs_chunk_info linfo;

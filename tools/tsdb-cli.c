@@ -37,6 +37,9 @@
 
 static void drop_root(const char *dir);
 
+/* Forward declaration: defined below after helpers; drops root once across all disk paths before mutating any disk. */
+static void drop_root_multi(const char *const *paths, int npaths);
+
 static void fmt_disk_size(uint64_t b, char *buf, size_t cap)
 {
     if (b == 0) {
@@ -128,19 +131,19 @@ static int disk_cli(int argc, char **argv)
             fprintf(stderr, "usage: tsdb disk init [--chunks] [--raw] [--force] PATH[:CLASS]...\n");
             return 2;
         }
-        /* Validate all PATH[:CLASS] specs before touching disk so a typo does not half-init a batch. */
+        /* Validate all PATH[:CLASS] specs and resolve privilege drop before touching any disk. */
+        static char parsed_paths[256][PATH_MAX];
+        const char *path_ptrs[256];
+        int parsed_cls[256];
         for (int s = 0; s < nspecs; s++) {
-            char tmp[PATH_MAX];
-            int cls = DISK_CLASS_NONE;
-            if (disk_parse_spec(specs[s], tmp, sizeof tmp, &cls) != 0)
+            if (disk_parse_spec(specs[s], parsed_paths[s], sizeof parsed_paths[s], &parsed_cls[s]) != 0)
                 return 2;
+            path_ptrs[s] = parsed_paths[s];
         }
+        drop_root_multi(path_ptrs, nspecs);
         for (int s = 0; s < nspecs; s++) {
-            char pathbuf[PATH_MAX];
-            int cls = DISK_CLASS_NONE;
-            if (disk_parse_spec(specs[s], pathbuf, sizeof pathbuf, &cls) != 0)
-                return 2;
-            drop_root(pathbuf);
+            const char *pathbuf = parsed_paths[s];
+            int cls = parsed_cls[s];
             disk_meta d;
             char why[512];
             bool is_raw = want_raw || chunk_raw_is_blkdev(pathbuf);
@@ -172,16 +175,23 @@ static int disk_cli(int argc, char **argv)
             fprintf(stderr, "usage: tsdb disk show PATH...\n");
             return 2;
         }
+        const char *paths[256];
+        int npaths = 0;
         for (int i = 2; i < argc; i++) {
             if (!argv[i][0] || argv[i][0] == '-') {
                 fprintf(stderr, "usage: tsdb disk show PATH...\n");
                 return 2;
             }
+            if (npaths >= (int)(sizeof paths / sizeof paths[0])) {
+                fprintf(stderr, "tsdb disk show: too many disks (max %zu)\n", sizeof paths / sizeof paths[0]);
+                return 2;
+            }
+            paths[npaths++] = argv[i];
         }
+        drop_root_multi(paths, npaths);
         int had_err = 0;
-        for (int i = 2; i < argc; i++) {
-            const char *path = argv[i];
-            drop_root(path);
+        for (int i = 0; i < npaths; i++) {
+            const char *path = paths[i];
             disk_meta d;
             int rc = disk_load(path, &d);
             if (rc != 0) {
@@ -192,7 +202,7 @@ static int disk_cli(int argc, char **argv)
                 had_err = 1;
                 continue;
             }
-            if (i > 2)
+            if (i > 0)
                 putchar('\n');
             char shex[33], chex[33];
             chunk_oid_hex(d.store_id, shex);
@@ -246,11 +256,11 @@ static int disk_cli(int argc, char **argv)
             fprintf(stderr, "usage: tsdb disk list [-H] PATH...\n");
             return 2;
         }
+        drop_root_multi(paths, npaths);
         int had_err = 0;
         int printed_hdr = 0;
         for (int i = 0; i < npaths; i++) {
             const char *path = paths[i];
-            drop_root(path);
             disk_meta d;
             int rc = disk_load(path, &d);
             if (rc != 0) {
@@ -1016,58 +1026,158 @@ static int print_series(void *ctx, tsdb_sid id)
  * owner can, and what it makes belongs to the owner, as when tsdbd makes it. A directory that does not exist yet
  * counts as its nearest existing parent's (a new database, an import built beside it). A directory of root's: root
  * stays root (nothing to drop to). Exits when the change does not take, or root could come back. */
-static void drop_root(const char *dir)
+/* Walk `dir` top-down component-by-component with lstat() so an intermediate non-root symlink
+ * cannot redirect privilege checks to a root-owned target. */
+static void drop_root_probe(const char *dir, uid_t *uid_out, gid_t *gid_out, char *who, size_t who_cap)
 {
-    if (geteuid() != 0)
-        return;
+    *uid_out = 0;
+    *gid_out = 0;
+    who[0] = '\0';
+    if (!dir || !*dir || strlen(dir) >= PATH_MAX)
+        die(dir ? dir : "", TSDB_ERR_INVALID);
+
     char p[PATH_MAX];
-    if (strlen(dir) >= sizeof p)
-        die(dir, TSDB_ERR_INVALID);
     snprintf(p, sizeof p, "%s", dir);
-    struct stat st;
     size_t pl = strlen(p);
     while (pl > 1 && p[pl - 1] == '/')
         p[--pl] = '\0';
-    while (lstat(p, &st) != 0) {
-        if (errno != ENOENT || strcmp(p, ".") == 0 || strcmp(p, "/") == 0) {
-            fprintf(stderr, "tsdb: %s: %s\n", p, strerror(errno));
+
+    char cur[PATH_MAX];
+    size_t cur_len = 0;
+    const char *s = p;
+    /* Inside a rootless user namespace (e.g. `podman unshare`), host-root system directories such as / and /tmp
+     * appear owned by overflowuid (65534) rather than 0. Treat the owner of "/" as a trusted system owner alongside
+     * uid 0 (on a normal host, "/" is uid 0 so only uid 0 is trusted). */
+    uid_t root_uid = 0;
+    struct stat st, root_st;
+    if (lstat("/", &root_st) == 0)
+        root_uid = root_st.st_uid;
+#define IS_SYS_UID(u) ((u) == 0 || (root_uid != 0 && (u) == root_uid))
+
+    if (s[0] == '/') {
+        cur[0] = '/';
+        cur[1] = '\0';
+        cur_len = 1;
+        while (*s == '/')
+            s++;
+    } else {
+        if (lstat(".", &st) != 0) {
+            fprintf(stderr, "tsdb: .: %s\n", strerror(errno));
             exit(1);
         }
-        char *s = strrchr(p, '/');
-        if (!s) {
-            snprintf(p, sizeof p, ".");
-        } else {
-            while (s > p && s[-1] == '/')
-                s--;
-            if (s == p)
-                p[1] = '\0';
-            else
-                *s = '\0';
+        if (!IS_SYS_UID(st.st_uid)) {
+            *uid_out = st.st_uid;
+            *gid_out = st.st_gid;
+            snprintf(who, who_cap, ".");
+            return;
         }
     }
-    if (st.st_uid == 0 && S_ISLNK(st.st_mode)) {
-        struct stat tst;
-        if (stat(p, &tst) != 0) {
-            fprintf(stderr, "tsdb: %s: %s\n", p, strerror(errno));
-            exit(1);
+
+    while (*s) {
+        const char *slash = strchr(s, '/');
+        size_t clen = slash ? (size_t)(slash - s) : strlen(s);
+        if (clen > 0) {
+            size_t need = cur_len + (cur_len > 1 || (cur_len == 1 && cur[0] != '/') ? 1 : 0) + clen;
+            if (need >= sizeof cur)
+                die(dir, TSDB_ERR_INVALID);
+            if (cur_len > 0 && cur[cur_len - 1] != '/')
+                cur[cur_len++] = '/';
+            memcpy(cur + cur_len, s, clen);
+            cur_len += clen;
+            cur[cur_len] = '\0';
+
+            if (lstat(cur, &st) != 0) {
+                if (errno == ENOENT)
+                    break;
+                fprintf(stderr, "tsdb: %s: %s\n", cur, strerror(errno));
+                exit(1);
+            }
+            if (!IS_SYS_UID(st.st_uid)) {
+                *uid_out = st.st_uid;
+                *gid_out = st.st_gid;
+                snprintf(who, who_cap, "%s", cur);
+                return;
+            }
+            if (S_ISLNK(st.st_mode)) {
+                struct stat tst;
+                if (stat(cur, &tst) != 0) {
+                    if (errno == ENOENT)
+                        break;
+                    fprintf(stderr, "tsdb: %s: %s\n", cur, strerror(errno));
+                    exit(1);
+                }
+                if (!IS_SYS_UID(tst.st_uid)) {
+                    *uid_out = tst.st_uid;
+                    *gid_out = tst.st_gid;
+                    snprintf(who, who_cap, "%s", cur);
+                    return;
+                }
+            }
         }
-        st = tst;
+        if (!slash)
+            break;
+        s = slash + 1;
+        while (*s == '/')
+            s++;
     }
-    if (st.st_uid == 0)
+#undef IS_SYS_UID
+}
+
+static void drop_root_multi(const char *const *paths, int npaths)
+{
+    if (geteuid() != 0 || npaths <= 0)
         return;
-    uid_t uid = st.st_uid;
-    gid_t gid = st.st_gid;
-    const struct passwd *pw = getpwuid(uid);
-    char name[64];
-    snprintf(name, sizeof name, "%s", pw && pw->pw_name ? pw->pw_name : "no name");
-    if (setgroups(1, &gid) != 0 || setgid(gid) != 0 || setuid(uid) != 0 || getuid() != uid || geteuid() != uid ||
-        getgid() != gid || getegid() != gid || setuid(0) == 0 || seteuid(0) == 0) {
-        fprintf(stderr, "tsdb: %s belongs to uid %u (%s): running as root, this must become that user and cannot "
-                        "(%s); refused\n", p, (unsigned)uid, name, strerror(errno));
+    uid_t target_uid = 0;
+    gid_t target_gid = 0;
+    char target_who[PATH_MAX] = "";
+    int have_nonroot = 0;
+    int have_root = 0;
+    for (int i = 0; i < npaths; i++) {
+        uid_t u = 0;
+        gid_t g = 0;
+        char w[PATH_MAX];
+        drop_root_probe(paths[i], &u, &g, w, sizeof w);
+        if (u == 0) {
+            have_root = 1;
+        } else if (!have_nonroot) {
+            have_nonroot = 1;
+            target_uid = u;
+            target_gid = g;
+            snprintf(target_who, sizeof target_who, "%s", w);
+        } else if (u != target_uid || g != target_gid) {
+            fprintf(stderr,
+                    "tsdb: refusing mixed-owner paths as root (%s belongs to uid %u, %s belongs to uid %u); "
+                    "run separately per owner\n",
+                    target_who, (unsigned)target_uid, w, (unsigned)u);
+            exit(1);
+        }
+    }
+    if (!have_nonroot)
+        return;
+    if (have_root) {
+        fprintf(stderr,
+                "tsdb: refusing mixed root-owned and non-root (%s, uid %u) paths in one invocation; "
+                "run separately\n",
+                target_who, (unsigned)target_uid);
         exit(1);
     }
-    fprintf(stderr, "tsdb: running as uid %u (%s), gid %u, the owner of %s, not as root\n", (unsigned)uid, name,
-            (unsigned)gid, p);
+    const struct passwd *pw = getpwuid(target_uid);
+    char name[64];
+    snprintf(name, sizeof name, "%s", pw && pw->pw_name ? pw->pw_name : "no name");
+    if (setgroups(1, &target_gid) != 0 || setgid(target_gid) != 0 || setuid(target_uid) != 0 ||
+        getuid() != target_uid || geteuid() != target_uid || getgid() != target_gid || getegid() != target_gid ||
+        setuid(0) == 0 || seteuid(0) == 0) {
+        fprintf(stderr, "tsdb: %s belongs to uid %u (%s): running as root, this must become that user and cannot "
+                        "(%s); refused\n", target_who, (unsigned)target_uid, name, strerror(errno));
+        exit(1);
+    }
+    fprintf(stderr, "tsdb: running as uid %u (%s), gid %u, the owner of %s, not as root\n", (unsigned)target_uid, name,
+            (unsigned)target_gid, target_who);
+}
+
+static void drop_root(const char *dir)
+{
+    drop_root_multi(&dir, 1);
 }
 
 /* `tsdb DIR stats`: the rows and parts as stored, and where the bytes go. The sweeper counts what the granule

@@ -376,6 +376,16 @@ static int ex_states(exporter *x)
         memcpy(&code, v + 4 * i, 4);
         if (code < x->named_cap && x->named[code >> 3] >> (code & 7) & 1)
             continue;
+        const char *name = tsdb_state_name(x->db, x->series, code);
+        if (!name) {
+            fprintf(stderr, "tsdb: export: series %" PRIu64 ": state code %u has no name\n", x->series, code);
+            return TSDB_ERR_CORRUPT;
+        }
+        if (strlen(name) > DUMP_NAME_MAX) {
+            fprintf(stderr, "tsdb: export: series %" PRIu64 ": state code %u has a name longer than the format allows\n",
+                    x->series, code);
+            return TSDB_ERR_INVALID;
+        }
         if (code >= x->named_cap) {
             size_t cap = x->named_cap ? x->named_cap : 1024;
             while (cap <= code)
@@ -386,16 +396,6 @@ static int ex_states(exporter *x)
             memset(p + x->named_cap / 8, 0, (cap - x->named_cap) / 8);
             x->named = p;
             x->named_cap = cap;
-        }
-        const char *name = tsdb_state_name(x->db, x->series, code);
-        if (!name) {
-            fprintf(stderr, "tsdb: export: series %" PRIu64 ": state code %u has no name\n", x->series, code);
-            return TSDB_ERR_CORRUPT;
-        }
-        if (strlen(name) > DUMP_NAME_MAX) {
-            fprintf(stderr, "tsdb: export: series %" PRIu64 ": state code %u has a name longer than the format allows\n",
-                    x->series, code);
-            return TSDB_ERR_INVALID;
         }
         if (count && x->rec.n + 8 + strlen(name) > DUMP_STATES_SPLIT) {
             ex_states_flush(x, count);

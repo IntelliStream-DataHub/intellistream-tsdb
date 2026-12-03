@@ -225,7 +225,8 @@ enum {
 #define N_NVMEFILL (1ULL << 31) /* bit 31: defined outside enum so all enumerators fit in ISO C int */
 #define N_UPGRADE  (1ULL << 32) /* P2 rolling upgrade nemesis (cluster_upgrade.h) */
 #define N_BACKUP   (1ULL << 33) /* P3 cluster backup + end-of-run restore oracle (cluster_backup.h) */
-#define NNEM 34
+#define N_CLOCKJUMP (1ULL << 34) /* P6 clockjump nemesis (cluster_clockjump.h) */
+#define NNEM 35
 #define N_R12_EC (N_ROTPARITY | N_ROTCOLD | N_ROTTHENM)
 #define N_R12 (N_R12_EC | N_ROTYOUNG)
 #define N_EC_ROT (N_ROT | N_R12_EC)
@@ -257,6 +258,9 @@ static int retain_eff;            /* the repl_retain_s the cluster is made with 
 static int cls_defer_s;           /* how long a promoted writer's class switches wait for the members' log start */
 static const char *outagefs_so;   /* --outagefs: the shim under every server (the slow nemesis) */
 static int use_outagefs;
+static const char *clockjump_so;  /* --clockjump: the clock-jump shim (the clockjump nemesis) */
+static int use_clockjump;
+static char clockjump_auto_buf[PATH_MAX];
 static uint64_t nemeses = N_KILL | N_PARTITION | N_PAUSE | N_MIDCOMMIT;
 
 static int64_t now_ns(void)
@@ -351,6 +355,9 @@ struct node {
     char usage_file[PATH_MAX + 32]; /* R13 nvmefill: TSDB_DISK_USAGE_FILE */
     int mport;                    /* its metrics port (--ec), from its port file */
     char octl[PATH_MAX + 32]; /* the outagefs shim's control socket of this node (--outagefs: the slow nemesis) */
+    char cjctl[PATH_MAX + 32]; /* the clockjump shim's mmap control file (--clockjump: the clockjump nemesis) */
+    struct clockjump_shm *cjshm;
+    int64_t cj_boot_off_ns;   /* cumulative monotonic CLOCK_BOOTTIME forward offset for this node */
     int dead_for_good;        /* R9: killed permanently by `out` or declared DESTROYED by `m1` */
     int sfill_pause_override; /* R9: >= 0 overrides default pause_after for TSDB_SFILL_TEST (-1: default) */
     _Atomic uint64_t peak_rss_kb; /* highest VmHWM/VmRSS seen for this node across the run */
@@ -851,7 +858,7 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
         argv[na++] = "1";
     }
     int need_ec = want_ec_k || r10_need_ec || (soak_on && ec_settles);
-    if (need_ec || rdma_metrics || (nemeses & (N_ROTYOUNG | N_R9 | N_R13)) || opt_geometry[0] || r13_disks_on || soak_on) {
+    if (need_ec || rdma_metrics || (nemeses & (N_ROTYOUNG | N_R9 | N_R13 | N_CLOCKJUMP)) || opt_geometry[0] || r13_disks_on || soak_on) {
         argv[na++] = "--metrics-port";
         argv[na++] = "auto";
     }
@@ -903,12 +910,12 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
     const char *orig_plrdma_test = getenv("TSDB_PLRDMA_TEST");
     for (char **e = environ; *e && ne < 490; e++)
         if (strncmp(*e, "TSDB_CLUSTER_TEST=", 18) && strncmp(*e, "TSDB_CRASH_AT=", 14) && strncmp(*e, "LD_PRELOAD=", 11) &&
-            strncmp(*e, "CRASHFS_", 8) && strncmp(*e, "OUTAGEFS_", 9) && strncmp(*e, "TSDB_CLUSTER_WRITES=", 20) &&
-            strncmp(*e, "TSDBD_TEST_FWD_STALL=", 21) &&
+            strncmp(*e, "CRASHFS_", 8) && strncmp(*e, "OUTAGEFS_", 9) && strncmp(*e, "CLOCKJUMP_CTL=", 14) &&
+            strncmp(*e, "TSDB_CLUSTER_WRITES=", 20) && strncmp(*e, "TSDBD_TEST_FWD_STALL=", 21) &&
             (!(nemeses & N_RDMA_QPERR) || strncmp(*e, "TSDB_PLRDMA_TEST=", 17)))
             envp[ne++] = *e;
-    char e1[256], e2[2 * PATH_MAX + 64], e3[PATH_MAX + 64], e4[64], e5[PATH_MAX + 64], e6[PATH_MAX + 64], e7[PATH_MAX + 64],
-         e8[PATH_MAX + 256], e9[PATH_MAX + 96], e10[256], e11[PATH_MAX + 128], e12[PATH_MAX + 64];
+    char e1[256], e2[3 * PATH_MAX + 96], e3[PATH_MAX + 64], e4[64], e5[PATH_MAX + 64], e6[PATH_MAX + 64], e7[PATH_MAX + 64],
+         e8[PATH_MAX + 256], e9[PATH_MAX + 96], e10[256], e11[PATH_MAX + 128], e12[PATH_MAX + 64], e13[PATH_MAX + 64];
     char *e6_dyn = NULL;
     if ((r13_disks_on || (nemeses & N_R13)) && !getenv("TSDBD_TEST_HEALTH"))
         envp[ne++] = "TSDBD_TEST_HEALTH=read=250,write=350,recover=800,fast=400";
@@ -982,9 +989,23 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
         snprintf(e7, sizeof e7, "OUTAGEFS_CTL=%s", n->octl);
         envp[ne++] = e7;
     }
-    if (use_outagefs || use_crashfs) {
-        snprintf(e2, sizeof e2, "LD_PRELOAD=%s%s%s", use_outagefs ? outagefs_so : "", use_outagefs && use_crashfs ? ":" : "",
-                 use_crashfs ? crashfs_so : "");
+    if (use_clockjump && n->cjctl[0]) {
+        snprintf(e13, sizeof e13, "CLOCKJUMP_CTL=%s", n->cjctl);
+        envp[ne++] = e13;
+    }
+    if (use_outagefs || use_crashfs || use_clockjump) {
+        size_t off = (size_t)snprintf(e2, sizeof e2, "LD_PRELOAD=");
+        int first = 1;
+        if (use_outagefs) {
+            off += (size_t)snprintf(e2 + off, sizeof e2 - off, "%s%s", first ? "" : ":", outagefs_so);
+            first = 0;
+        }
+        if (use_crashfs) {
+            off += (size_t)snprintf(e2 + off, sizeof e2 - off, "%s%s", first ? "" : ":", crashfs_so);
+            first = 0;
+        }
+        if (use_clockjump)
+            (void)snprintf(e2 + off, sizeof e2 - off, "%s%s", first ? "" : ":", clockjump_so);
         envp[ne++] = e2;
     }
     if (use_crashfs) {
@@ -4597,6 +4618,7 @@ static int r4_leftovers_check(void)
 static void nem_partition(void);
 #include "cluster_upgrade.h"
 #include "cluster_backup.h"
+#include "cluster_clockjump.h"
 
 /* ---- RDMA metrics probe and rdma-qperr nemesis (design-rdma.md §8, rd-hw) */
 
@@ -5003,6 +5025,7 @@ static const struct nem_entry nem_dispatch[] = {
     {"nvmefill",   N_NVMEFILL,   31, nem_nvmefill,          "an NVMe fill"},
     {"upgrade",    N_UPGRADE,    32, nem_upgrade,           "a rolling upgrade"},
     {"backup",     N_BACKUP,     33, nem_backup,            "a cluster backup"},
+    {"clockjump",  N_CLOCKJUMP,  34, nem_clockjump,         "a clock jump"},
 };
 #define NNEM_DISPATCH ((int)(sizeof nem_dispatch / sizeof nem_dispatch[0]))
 
@@ -5088,7 +5111,7 @@ static const struct release_nem release_set[] = {
     {"diskback",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R13",    1, 0},
     {"nvmefill",   "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R13",    1, 0},
     {"convert",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "R10",    1, 1},
-    {"clockjump",  "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P6",     0, 0},
+    {"clockjump",  "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P6",     1, 0},
     {"upgrade",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P2",     1, 0},
     {"backup",     "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P3",     1, 0},
 };
@@ -6671,6 +6694,8 @@ static int soak_pick_fault_idx(int *out_idx, int ncap)
             ok = crashfs_so != NULL;
         } else if (!strcmp(e->name, "slow")) {
             ok = outagefs_so != NULL;
+        } else if (!strcmp(e->name, "clockjump")) {
+            ok = clockjump_so != NULL;
         } else if (seconds >= 120 &&
                    (!strcmp(e->name, "longdown") || !strcmp(e->name, "rebuild") || !strcmp(e->name, "two") ||
                     !strcmp(e->name, "hold"))) {
@@ -8144,7 +8169,7 @@ static void usage(void)
     fprintf(stderr, "usage: jepsen_cluster --dir DIR [--nodes 5] [--geometry 4+2|8+2|8+4|16+4|r3] [--seconds 30] [--seed N]\n"
                     "         [--nemesis kill,partition,pause,midcommit,power,fwdstall,kill2,slow,longdown,rebuild,churn,\n"
                     "                    partial,diskloss,rot,rotparity,rotcold,rotthenm,mfail,m1,stripeset (with --ec),\n"
-                    "                    rotyoung,rdma-qperr,out,back,two,slowloss,hold,full,backup,\n"
+                    "                    rotyoung,rdma-qperr,out,back,two,slowloss,hold,full,backup,clockjump,\n"
                     "                    hddeio,nvmestuck,diskback,nvmefill (with --disks),upgrade] [--ec K+M]\n"
                     "         [--bin-for N PATH] (0-based node N, default build/tsdbd)\n"
                     "         [--upgrade-bin PATH] [--upgrade-cli PATH]\n"
@@ -8153,7 +8178,8 @@ static void usage(void)
                     "         [--convert A:B] [--convert-at 30] [--convert-timeout-s 90]\n"
                     "         [--workload meta,kv-local|kv|kv-via|classes|users] [--auth] [--retain-s S]\n"
                     "         [--peer-rdma auto|on|off] [--peer-rdma-pool-mb N] [--peer-rdma-device DEV[:PORT]]\n"
-                    "         [--crashfs build/libcrashfs.so] [--outagefs build/liboutagefs.so] [--mutant NAME]\n"
+                    "         [--crashfs build/libcrashfs.so] [--outagefs build/liboutagefs.so]\n"
+                    "         [--clockjump build/libclockjump.so] [--mutant NAME]\n"
                     "         [--soak HOURS] [--soak-seconds S] [--soak-nodes N] [--rate R]\n"
                     "         [--soak-fault-s S] [--soak-sample-s S] [--soak-log-s S]\n"
                     "         [--soak-prepare-s S] [--soak-backup-s S] [--soak-restore-s S] [--soak-redund-s S]\n"
@@ -8299,6 +8325,8 @@ int main(int argc, char **argv)
             crashfs_so = argv[++a];
         else if (!strcmp(k, "--outagefs"))
             outagefs_so = argv[++a];
+        else if (!strcmp(k, "--clockjump"))
+            clockjump_so = argv[++a];
         else if (!strcmp(k, "--retain-s"))
             opt_retain_s = atoi(argv[++a]);
         else if (!strcmp(k, "--mutant"))
@@ -8717,6 +8745,24 @@ int main(int argc, char **argv)
         fprintf(stderr, "jepsen-cluster: the slow, slowloss, hddeio, nvmestuck and diskback nemeses need --outagefs build/liboutagefs.so\n");
         return 2;
     }
+    if (!clockjump_so) {
+        const char *env_cj = getenv("CLOCKJUMP_LIB");
+        if (env_cj && *env_cj) {
+            clockjump_so = env_cj;
+        } else if ((nemeses & N_CLOCKJUMP) || soak_on) {
+            const char *sl = argv[0] ? strrchr(argv[0], '/') : NULL;
+            if (sl)
+                snprintf(clockjump_auto_buf, sizeof clockjump_auto_buf, "%.*s/libclockjump.so", (int)(sl - argv[0]), argv[0]);
+            else
+                snprintf(clockjump_auto_buf, sizeof clockjump_auto_buf, "./build/libclockjump.so");
+            if (access(clockjump_auto_buf, R_OK) == 0)
+                clockjump_so = clockjump_auto_buf;
+        }
+    }
+    if ((nemeses & N_CLOCKJUMP) && (!clockjump_so || access(clockjump_so, R_OK) != 0)) {
+        fprintf(stderr, "jepsen-cluster: the clockjump nemesis needs --clockjump build/libclockjump.so\n");
+        return 2;
+    }
     if (opt_retain_s == 0 || opt_retain_s > 100000) {
         fprintf(stderr, "jepsen-cluster: --retain-s is 1 to 100000\n");
         return 2;
@@ -8724,6 +8770,7 @@ int main(int argc, char **argv)
     use_crashfs = (nemeses & N_POWER) != 0;
     use_outagefs = (nemeses & (N_SLOW | N_SLOWLOSS | N_HDDEIO | N_NVMESTUCK | N_DISKBACK)) != 0 ||
                    (r13_disks_on && outagefs_so != NULL);
+    use_clockjump = (nemeses & N_CLOCKJUMP) != 0 || (soak_on && clockjump_so != NULL && access(clockjump_so, R_OK) == 0);
     r4_dynamic = (nemeses & (N_CHURN | N_OUT | N_BACK | N_TWO | N_SLOWLOSS | N_M1 | N_R13)) != 0 || r13_disks_on ||
                  r10_convert_on || soak_on;
     /* repl_retain_s: --retain-s; longdown 3 s (a replica down for longer needs a snapshot); a classes run until r4-replay
@@ -8837,12 +8884,16 @@ int main(int argc, char **argv)
         snprintf(term_trigger, sizeof term_trigger, "%s/terminal.trigger", rundir);
         snprintf(term_spec, sizeof term_spec, "%s:1@%s", cps[term_cp].name, term_trigger);
     }
+    cj_init_nodes();
     start_nodes_par(term_cp >= 0 ? term_spec : NULL);
     cluster_form();
     settle("the formation");
     bk_record_src_uuid();
-    if (soak_on)
-        return run_soak();
+    if (soak_on) {
+        int sr = run_soak();
+        cj_cleanup_nodes();
+        return sr;
+    }
     if (want_ec_k || r10_need_ec)
         ec_form_stores();
     else {
@@ -9329,6 +9380,8 @@ int main(int argc, char **argv)
                nn ? (double)rss_sum / (1024.0 * nn) : 0.0, (double)rss_sum / 1024.0, fd_max,
                nn ? (double)fd_sum / nn : 0.0, (unsigned)atomic_load(&harness_peak_fds));
     }
+    if (cj_end_check())
+        rc = 1;
     if (atomic_load(&unmapped_links)) {
         fprintf(stderr, "jepsen-cluster: FAIL: %" PRIu64 " proxied link(s) came from a member id that the node table lacks: "
                 "they were neither cut nor counted\n", (uint64_t)atomic_load(&unmapped_links));
@@ -9337,6 +9390,7 @@ int main(int argc, char **argv)
     if (!rc && (r12_harness_err || bk_rc == 2 || bk_harness_err))
         rc = 2;
     printf("jepsen-cluster: %s (seed %" PRIu64 ")\n", rc == 2 ? "HARNESS ERROR" : rc ? "FAILED" : "ok", seed);
+    cj_cleanup_nodes();
     if (!rc && !getenv("JEPSEN_KEEP")) {
         rmtree(rundir);
         if (opt_hdd_dir && hdd_rundir[0])

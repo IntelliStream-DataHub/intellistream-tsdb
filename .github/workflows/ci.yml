@@ -57,8 +57,9 @@ jobs:
           - { name: units, goals: "test TEST_GROUPS=", timeout: 45 }
           - { name: groups 1, goals: "test-groups-1", timeout: 60 }
           - { name: groups 2, goals: "test-groups-2", timeout: 50 }
-          - { name: groups 3, goals: "test-groups-3", timeout: 95, watchdog_scale: 2 }
+          - { name: groups 3, goals: "test-groups-3", timeout: 90, watchdog_scale: 2 }
           - { name: groups 4, goals: "test-groups-4", timeout: 80 }
+          - { name: groups 5, goals: "test-groups-5", timeout: 75, watchdog_scale: 2 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install packages

@@ -1236,7 +1236,7 @@ static int read_cut_file_nofollow(int dfd, uint8_t **out, size_t *len_out)
         close(fd);
         return TSDB_ERR_IO;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20)) {
         close(fd);
         return TSDB_ERR_CORRUPT;
     }

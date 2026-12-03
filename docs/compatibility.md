@@ -19,7 +19,7 @@ protocol** (what tsdbd and its clients say to each other). Both have a version n
 
 | release | reads disk format | wire protocol (floor) | embedded C ABI | clients it talks to |
 |---|---|---|---|---|
-| 0.11.0 | 9 | 15 (12) | 7 | clients and servers of protocol 12, 13, 14 and 15 |
+| 0.11.0 | 10 | 15 (12) | 7 | clients and servers of protocol 12, 13, 14 and 15 |
 | 0.10.1 | 9 (a format-8 database after `tsdb <dir> upgrade`, below) | 14 (12) | 7 | clients and servers of protocol 12, 13 and 14 |
 | 0.10.0 | 9 (a format-8 database after `tsdb <dir> upgrade`, below) | 14 (12) | 7 | clients and servers of protocol 12, 13 and 14 |
 | 0.9.1 | 8 | 12 (12) | 3 | protocol 12 only |

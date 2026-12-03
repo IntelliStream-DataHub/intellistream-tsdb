@@ -1470,6 +1470,11 @@ static int statever_check_all(const struct disks_cfg *cfg, char *err, size_t err
         }
         if (sv_check_meta_file(dpath, err, errlen) != 0)
             return -1;
+        if (chunk_raw_is_path(dpath)) {
+            if (chunk_store_check_versions(dpath, err, errlen) != 0)
+                return -1;
+            continue;
+        }
         char cpath[PATH_MAX + 32];
         if (snprintf(cpath, sizeof cpath, "%s/chunks", dpath) < (int)sizeof cpath &&
             chunk_store_check_versions(cpath, err, errlen) != 0)
@@ -5840,15 +5845,20 @@ static void disks_try_adopt(const struct cluster_copy *c)
     for (int t = 0; t < ntodo; t++) {
         int new_lfd = -1;
         int is_raw = chunk_raw_is_path(todo[t].path) ? 1 : 0;
-        if (is_raw && todo[t].lock_fd >= 0) {
-            /* Release pending_adopt flock before disk_rebind / chunk_store_prepare_attach open the raw device. */
+        if (is_raw) {
+            /* Release pending_adopt flock before disk_rebind / chunk_store_prepare_attach open the raw device.
+             * Close G.disks[di].lock_fd unconditionally because todo[t].lock_fd is a dup of it. */
             pthread_mutex_lock(&g_mu);
-            if (todo[t].disk_idx >= 0 && todo[t].disk_idx < G.ndisks &&
-                G.disks[todo[t].disk_idx].lock_fd == todo[t].lock_fd)
-                G.disks[todo[t].disk_idx].lock_fd = -1;
+            int di = todo[t].disk_idx;
+            if (di >= 0 && di < G.ndisks && G.disks[di].lock_fd >= 0) {
+                close(G.disks[di].lock_fd);
+                G.disks[di].lock_fd = -1;
+            }
             pthread_mutex_unlock(&g_mu);
-            close(todo[t].lock_fd);
-            todo[t].lock_fd = -1;
+            if (todo[t].lock_fd >= 0) {
+                close(todo[t].lock_fd);
+                todo[t].lock_fd = -1;
+            }
         }
         if (!skip_rebind) {
             int rc = (!is_raw && todo[t].lock_fd >= 0)

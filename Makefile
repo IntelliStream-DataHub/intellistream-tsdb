@@ -25,7 +25,7 @@ CRASHFS_SO :=
 OUTAGE_SERVER :=
 else
 SOEXT   := so
-CRASHFS_SO = $(B)/libcrashfs.so $(B)/liboutagefs.so
+CRASHFS_SO = $(B)/libcrashfs.so $(B)/liboutagefs.so $(B)/libclockjump.so
 # tests/outage_server.c: tsdbd on a storage domain that can be taken away, for the Rust, Python and Java client tests
 OUTAGE_SERVER = $(B)/outage_server $(B)/liboutagefs.so
 endif
@@ -475,9 +475,9 @@ $(B)/test_abandon: tests/test_abandon.c $(LIB)
 $(B)/test_recover: tests/test_recover.c $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
-# CI's plain-build job runs TEST_GROUPS as four runners (test-groups-1 .. 4: BT_GROUPS_N, about equal by their ASan times);
-# tests/check_ci_groups.sh requires the four to be exactly TEST_GROUPS, each once
-BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4
+# CI's plain-build job runs TEST_GROUPS as five runners (test-groups-1 .. 5: BT_GROUPS_N);
+# tests/check_ci_groups.sh requires them to be exactly TEST_GROUPS, each once
+BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-groups-5
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
@@ -573,8 +573,9 @@ test-groups:
 	$(MAKE) -j1 $(TEST_GROUPS)
 BT_GROUPS_1 := test-units-h3 test-units-h4 test-units-h5 test-units-b test-units-c test-units-d
 BT_GROUPS_2 := test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-b6 test-units-b7
-BT_GROUPS_3 := test-cluster-4 test-cluster-3 test-cluster-2 test-cluster-1 test-links test-net test-units-i
+BT_GROUPS_3 := test-cluster-4 test-cluster-3
 BT_GROUPS_4 := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b8 test-units-b9 test-meta-1 test-meta-2 test-meta-mutants-1 test-meta-mutants-2
+BT_GROUPS_5 := test-cluster-2 test-cluster-1 test-links test-net test-units-i
 $(BT_TARGETS): test-groups-%:
 	$(MAKE) -j1 $(BT_GROUPS_$*)
 
@@ -2085,6 +2086,13 @@ $(B)/libcrashfs.so: tests/jepsen/crashfs.c | $(B)
 $(B)/liboutagefs.so: tests/jepsen/outagefs.c | $(B)
 	$(CC) -O2 -g -std=gnu11 -Wall $(ARCH) -fPIC -shared -o $@ $< -ldl -lpthread
 
+# the clock-jump shim (wall-clock jumps and boottime suspend jumps/rate skew; stacks with crashfs and outagefs)
+$(B)/libclockjump.so: tests/jepsen/clockjump.c tests/jepsen/clockjump_ctl.h | $(B)
+	$(CC) -O2 -g -std=gnu11 -Wall $(ARCH) -fPIC -shared -o $@ $< -ldl -lpthread
+
+$(B)/test_clockjump: tests/test_clockjump.c tests/jepsen/clockjump_ctl.h tests/watchdog.h | $(B)
+	$(CC) $(CFLAGS) -Itests -o $@ $< -lpthread
+
 # a reader of a mapping that the shim's power loss cuts: the process must end with the loss's status (jepsen-selftest)
 $(B)/test_crashfs_bus: tests/test_crashfs_bus.c | $(B)
 	$(CC) $(CFLAGS) -o $@ $< -lpthread
@@ -2445,7 +2453,7 @@ jepsen-selftest-5:
 # front of every peer port, nemeses kill, partition, pause, midcommit (crash points, server/crashpt.h) and power
 # (crashfs), workloads meta and kv-local, a checker. One run per nemesis and backend; JEPSEN_SECONDS is the length of
 # each (default 30), JEPSEN_SEED the seed, JEPSEN_NODES the size (default 5). Its directory is per tree, like jepsen's.
-$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/jepsen/cluster_upgrade.h tests/jepsen/cluster_backup.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h server/cupgrade.h server/cprepare.h \
+$(B)/jepsen_cluster: tests/jepsen/jepsen_cluster.c tests/jepsen/cluster_users.h tests/jepsen/cluster_ec.h tests/jepsen/cluster_r9.h tests/jepsen/cluster_r13.h tests/jepsen/cluster_r10.h tests/jepsen/cluster_upgrade.h tests/jepsen/cluster_backup.h tests/jepsen/cluster_clockjump.h tests/jepsen/clockjump_ctl.h tests/harness.h tests/cvol_check.h server/cluster.h server/meta.h server/cupgrade.h server/cprepare.h \
     server/crashpt.h server/users.h src/bkstore.h src/chunk.h src/disk.h $(CLUSTER_OBJ) $(B)/cvol_check.o $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB)
 	$(CC) $(CFLAGS) -Iclient -Iserver -Isrc -Isrc/raft/compat -Itests -o $@ $< $(CLUSTER_OBJ) $(B)/cvol_check.o \
 	    $(B)/users.o $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
@@ -2642,11 +2650,12 @@ jepsen-release-set-selftest: $(B)/jepsen_cluster
 	        { echo "jepsen-release-set-selftest: --release-set --check-built failed"; exit 1; }; \
 	    if ! echo "$$out" | grep -qE '^backup[[:space:]].*[[:space:]]built$$'; then \
 	        echo "jepsen-release-set-selftest: backup is not marked built in --release-set"; exit 1; fi; \
-	    err=$$(./$(B)/jepsen_cluster --release-set --check 2>&1 >/dev/null); rc=$$?; \
 	    if ! echo "$$out" | grep -qE '^upgrade[[:space:]].*[[:space:]]built$$'; then \
 	        echo "jepsen-release-set-selftest: upgrade is not marked built in --release-set"; exit 1; fi; \
-	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing clockjump'; then \
-	        echo "jepsen-release-set-selftest: --release-set --check did not fail naming clockjump on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
+	    if ! echo "$$out" | grep -qE '^clockjump[[:space:]].*[[:space:]]built$$'; then \
+	        echo "jepsen-release-set-selftest: clockjump is not marked built in --release-set"; exit 1; fi; \
+	    ./$(B)/jepsen_cluster --release-set --check >/dev/null || \
+	        { echo "jepsen-release-set-selftest: --release-set --check failed (expected complete matrix)"; exit 1; }; \
 	    err=$$(TSDB_JEPSEN_MUTANT=dropnemesis ./$(B)/jepsen_cluster --release-set --check-built 2>&1 >/dev/null); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'built entry mfail'; then \
 	        echo "jepsen-release-set-selftest: TSDB_JEPSEN_MUTANT=dropnemesis --check-built did not fail naming mfail on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
@@ -2654,6 +2663,24 @@ jepsen-release-set-selftest: $(B)/jepsen_cluster
 	    if [ $$rc -ne 1 ] || ! echo "$$err" | grep -q 'missing mfail'; then \
 	        echo "jepsen-release-set-selftest: --mutant dropnemesis --check did not fail naming mfail on stderr (rc $$rc)"; echo "$$err"; exit 1; fi; \
 	    echo "jepsen-release-set-selftest: ok"
+
+jepsen-clockjump-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libclockjump.so
+	@d=$(SCRATCH)/jepsen-clockjump-selftest; \
+	if [ "$(SCRATCH)" = "/tmp" ]; then d=$(JEPSEN_CLUSTER_DIR)-clockjump-selftest; fi; \
+	mkdir -p "$$d"; \
+	j="env TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb ./$(B)/jepsen_cluster --dir $$d --clockjump $(B)/libclockjump.so"; \
+	echo "== jepsen-clockjump-selftest: honest replicas=3 (25 s)"; \
+	$$j --nodes 5 --workload meta,kv --nemesis clockjump --seconds 25 --seed $(JEPSEN_SEED) || { rm -rf "$$d"; exit 1; }; \
+	if [ -n "$(EC_OBJ)" ]; then \
+	    echo "== jepsen-clockjump-selftest: honest --ec 4+2 (30 s)"; \
+	    $$j --nodes 7 --ec 4+2 --workload meta,kv --nemesis clockjump --seconds 30 --seed $(JEPSEN_SEED) || { rm -rf "$$d"; exit 1; }; \
+	else echo "jepsen-clockjump-selftest: honest --ec 4+2 skipped (NO_EC=1)"; fi; \
+	echo "== jepsen-clockjump-selftest: mutant noclockjump (must fail exit 1)"; \
+	out=$$($$j --nodes 5 --workload meta,kv --nemesis clockjump --mutant noclockjump --seconds 25 --seed $(JEPSEN_SEED) 2>&1); rc=$$?; \
+	if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'clockjump nemesis (round .*had no effect'; then \
+	    echo "jepsen-clockjump-selftest: noclockjump went unnoticed (rc $$rc)"; echo "$$out" | tail -n 25; rm -rf "$$d"; exit 1; fi; \
+	rm -rf "$$d"; \
+	echo "jepsen-clockjump-selftest: ok"
 
 jepsen-backup-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
 	@d=$(SCRATCH)/jepsen-backup-selftest; \
@@ -2683,8 +2710,9 @@ soak-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
 soakops-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
 	bash tests/test_soakops.sh $(SCRATCH)
 
-jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so
+jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so $(B)/libclockjump.so
 	@$(MAKE) --no-print-directory jepsen-release-set-selftest
+	@$(MAKE) --no-print-directory jepsen-clockjump-selftest
 	@d=$(JEPSEN_CLUSTER_DIR)-selftest; j="env TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb ./$(B)/jepsen_cluster --dir $$d"; \
 	out=$$($$j --mutant foreign-pid --seconds 5 --nemesis kill 2>&1); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'names pid'; then \
@@ -2942,8 +2970,9 @@ test-quickstart: $(B)/tsdb $(B)/tsdbd $(B)/embedded-example $(B)/client-example
 # The outage shim's own test (Linux only: LD_PRELOAD)
 ifneq ($(UNAME_S),Darwin)
 test: test-outagefs
-test-outagefs: $(B)/test_outagefs $(B)/test_health $(B)/test_outage $(B)/test_unavailable $(B)/liboutagefs.so $(B)/tsdbd $(B)/tsdb
+test-outagefs: $(B)/test_outagefs $(B)/test_clockjump $(B)/test_health $(B)/test_outage $(B)/test_unavailable $(B)/liboutagefs.so $(B)/libclockjump.so $(B)/tsdbd $(B)/tsdb
 	OUTAGEFS_LIB=$(B)/liboutagefs.so ./$(B)/test_outagefs $(SCRATCH)
+	CLOCKJUMP_LIB=$(B)/libclockjump.so ./$(B)/test_clockjump $(SCRATCH)
 	OUTAGEFS_LIB=$(B)/liboutagefs.so ./$(B)/test_health $(SCRATCH)
 	for io in $(IO); do echo "== outage, tsdbd --io $$io"; \
 	    OUTAGEFS_LIB=$(B)/liboutagefs.so TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_outage $(SCRATCH) || exit 1; \
@@ -3168,4 +3197,4 @@ alert-selftest: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
 
 upgrade-test: upgrade-builds-test upgrade-test-window upgrade-test-roll
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest jepsen-backup-selftest jepsen-cluster-backup release-gates test-release-gates soak-selftest soakops-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test upgrade-test upgrade-test-window upgrade-window-selftest upgrade-test-roll upgrade-test-long upgrade-roll-selftest alert-e2e alert-test alert-selftest
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest jepsen-backup-selftest jepsen-clockjump-selftest jepsen-cluster-backup release-gates test-release-gates soak-selftest soakops-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test upgrade-test upgrade-test-window upgrade-window-selftest upgrade-test-roll upgrade-test-long upgrade-roll-selftest alert-e2e alert-test alert-selftest

@@ -376,7 +376,7 @@ static int read_file_size_xxh(const char *path, uint64_t *size_out, uint64_t *xx
     if (fd < 0)
         return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 || (uint64_t)sb.st_size > (64ull << 20)) {
         close(fd);
         return TSDB_ERR_CORRUPT;
     }

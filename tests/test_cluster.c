@@ -34689,7 +34689,7 @@ static void await_disk_section(int leader, uint32_t node_id, const char *needle,
     die("placeclass: timed out waiting for %s on node %" PRIu32, what, node_id);
 }
 
-static void run_cli_status(int server_idx, char *out, size_t cap)
+static void run_cli_status_arg(int server_idx, const char *vol, char *out, size_t cap)
 {
     const char *cli = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
     char addr[64];
@@ -34705,7 +34705,10 @@ static void run_cli_status(int server_idx, char *out, size_t cap)
         dup2(pfd[1], 1);
         dup2(pfd[1], 2);
         close(pfd[1]);
-        execl(cli, "tsdb", "cluster", "status", addr, "--secret-file", secret_path, (char *)NULL);
+        if (vol)
+            execl(cli, "tsdb", "cluster", "status", "volume", vol, addr, "--secret-file", secret_path, (char *)NULL);
+        else
+            execl(cli, "tsdb", "cluster", "status", addr, "--secret-file", secret_path, (char *)NULL);
         _exit(127);
     }
     close(pfd[1]);
@@ -34724,7 +34727,12 @@ static void run_cli_status(int server_idx, char *out, size_t cap)
     while (waitpid(pid, &wst, 0) < 0 && errno == EINTR)
         ;
     if (!WIFEXITED(wst) || WEXITSTATUS(wst) != 0)
-        die("placeclass: tsdb cluster status exited 0x%x:\n%s", wst, out);
+        die("placeclass: tsdb cluster status%s%s exited 0x%x:\n%s", vol ? " volume " : "", vol ? vol : "", wst, out);
+}
+
+static void run_cli_status(int server_idx, char *out, size_t cap)
+{
+    run_cli_status_arg(server_idx, NULL, out, cap);
 }
 
 static void scen_placeclass(void)
@@ -34991,10 +34999,13 @@ static void scen_placeclass(void)
     snprintf(bad_cli, sizeof bad_cli, "health warn=mixed_stripe_class volume=%" PRIu32 " name=pc_samecls", vsame);
     if (!strstr(cli_out, "mixed_class 1") || !strstr(cli_out, want_cli))
         die("placeclass: `tsdb cluster status` missing mixed-class warning (%s):\n%s", want_cli, cli_out);
-    if (strstr(cli_out, "degraded 1"))
-        die("placeclass: mixed_stripe_class warning must not downgrade full-margin volume to degraded:\n%s", cli_out);
     if (strstr(cli_out, bad_cli))
         die("placeclass: `tsdb cluster status` falsely warned mixed-class for pc_samecls");
+
+    char vol_out[8192];
+    run_cli_status_arg(0, "pc_mixed", vol_out, sizeof vol_out);
+    if (!strstr(vol_out, " health ok ") || !strstr(vol_out, "mixed_stripe_class"))
+        die("placeclass: mixed_stripe_class warning must not downgrade full-margin volume to degraded:\n%s", vol_out);
 
     /* Verify mixed-class warning in client protocol TSDB_OP_STATUS on the volume leader. */
     tsdbc *c = client(mix_leader);

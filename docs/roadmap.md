@@ -11,12 +11,16 @@ series store underneath; tsdb does not duplicate it.
 
 ## Done
 
-- 0.11.0 (in progress, CHANGELOG.md): statistics over the wire (protocol 15: `STATS_SERIES`, `STATS_TENANTS`,
+- 0.11.0 (2026-12-03, CHANGELOG.md): statistics over the wire (protocol 15: `STATS_SERIES`, `STATS_TENANTS`,
   `tsdbd --tenants`, `tsdb stats ... --server`, in all four clients and the embedded bindings; docs/design-stats.md step 5),
   replicated cluster volumes with data replication, failover, leadership transfers, copy moves, and snapshot rebuilds
   (R1–R4, docs/design-cluster.md), erasure-coded cluster volumes (`--redundancy ec=K+M`, `tsdb disk init`,
-  `tsdbd --disk PATH[:CLASS]`, settled-part EC, re-encode, and tiering, R5–R8/R10, docs/design-cluster-data.md), and RDMA peer links
-  (`server/plrdma.c`, `dlopen` of libibverbs, `--peer-check`, `--peer-rdma` TCP-to-verbs upgrade, docs/design-rdma.md).
+  `tsdbd --disk PATH[:CLASS]`, settled-part EC, online redundancy conversion, raw block devices & HM-SMR/ZNS zoned
+  drives, single-server local tiering, R5–R15, docs/design-cluster-data.md), peer and client RDMA verbs transport
+  (`server/plrdma.c`, `client/tsdb_rdma.c`, `dlopen` of libibverbs, `--peer-rdma`, `--client-rdma`, docs/design-rdma.md),
+  rolling upgrades (`compat 10 14 12`), physical incremental backups & disaster-recovery restore, 30 cluster alert rules
+  & 14 live runbooks (P1–P6, docs/cluster-operations.md), and `zpool`-style cluster/disk CLI + EC cluster tutorial
+  (docs/cluster-ec-tutorial.md).
 - 0.10.1 (2026-11-17, CHANGELOG.md): patch release fixing refused-write recovery, flusher backpressure, dropped-user
   connection handling, and C client `UNAVAILABLE` handling in raw/values queries.
 - 0.10.0 (2026-11-08), a minor release that changes the disk format (9: a log number in every WAL record, a 48-byte

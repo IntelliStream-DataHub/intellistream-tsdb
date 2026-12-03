@@ -764,39 +764,52 @@ static int validate_wal_segment(int dfd, const char *name, uint64_t p_bound, uin
         snprintf(err, err_cap, "staged WAL %s is not a regular file", name);
         return TSDB_ERR_CORRUPT;
     }
-    size_t len = (size_t)st.st_size;
+    uint64_t len = (uint64_t)st.st_size;
     if (len == 0) {
         close(fd);
         return 0;
     }
-    uint8_t *buf = malloc(len);
+    size_t cap = 1u << 20;
+    const size_t max_rec_cap = 64u << 20;
+    uint8_t *buf = malloc(cap);
     if (!buf) {
         close(fd);
         return TSDB_ERR_NOMEM;
     }
-    int rc = pread_all_fd(fd, buf, len, 0);
-    close(fd);
-    if (rc == 0) {
-        size_t pos = 0;
-        wal_rec wr;
-        while (pos < len) {
-            size_t sz = wal_record(buf + pos, len - pos, seq, pos, &wr);
-            if (!sz) {
-                snprintf(err, err_cap, "staged WAL %s has truncated or corrupt tail at offset %zu (len %zu)", name,
-                         pos, len);
-                rc = TSDB_ERR_CORRUPT;
+    int rc = 0;
+    uint64_t base = 0;
+    size_t have = 0;
+    bool eof = false;
+    while (rc == 0) {
+        if (!eof && have < cap) {
+            ssize_t got = pread(fd, buf + have, cap - have, (off_t)(base + have));
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got < 0) {
+                snprintf(err, err_cap, "cannot read staged WAL %s: %s", name, strerror(errno));
+                rc = TSDB_ERR_IO;
                 break;
             }
+            eof = (got == 0);
+            have += (size_t)got;
+        }
+        size_t pos = 0;
+        wal_rec wr;
+        while (pos < have) {
+            size_t sz = wal_record(buf + pos, have - pos, seq, base + pos, &wr);
+            if (!sz)
+                break;
             if (wr.span > 0 && wr.fno > UINT64_MAX - (wr.span - 1)) {
-                snprintf(err, err_cap, "staged WAL %s record fno/span overflow at offset %zu", name, pos);
+                snprintf(err, err_cap, "staged WAL %s record fno/span overflow at offset %" PRIu64, name,
+                         base + pos);
                 rc = TSDB_ERR_CORRUPT;
                 break;
             }
             uint64_t last = wr.fno + (wr.span ? wr.span - 1 : 0);
             if (last > p_bound) {
                 snprintf(err, err_cap,
-                         "staged WAL %s record at offset %zu exceeds backup cut P (%" PRIu64 " > %" PRIu64 ")", name,
-                         pos, last, p_bound);
+                         "staged WAL %s record at offset %" PRIu64 " exceeds backup cut P (%" PRIu64 " > %" PRIu64 ")",
+                         name, base + pos, last, p_bound);
                 rc = TSDB_ERR_CORRUPT;
                 break;
             }
@@ -806,10 +819,42 @@ static int validate_wal_segment(int dfd, const char *name, uint64_t p_bound, uin
                 *has_ec_mk = true;
             pos += sz;
         }
-        if (rc == 0 && pos != len) {
-            snprintf(err, err_cap, "staged WAL %s trailing unparsed bytes (%zu != %zu)", name, pos, len);
-            rc = TSDB_ERR_CORRUPT;
+        if (rc != 0)
+            break;
+        if (pos > 0) {
+            memmove(buf, buf + pos, have - pos);
+            base += pos;
+            have -= pos;
+            continue;
         }
+        if (have == 0 && eof)
+            break;
+        if (eof) {
+            snprintf(err, err_cap, "staged WAL %s has truncated or corrupt tail at offset %" PRIu64 " (len %" PRIu64 ")",
+                     name, base, len);
+            rc = TSDB_ERR_CORRUPT;
+            break;
+        }
+        if (cap >= max_rec_cap) {
+            snprintf(err, err_cap, "staged WAL %s record exceeds max size at offset %" PRIu64, name, base);
+            rc = TSDB_ERR_CORRUPT;
+            break;
+        }
+        size_t ncap = cap * 2;
+        if (ncap > max_rec_cap)
+            ncap = max_rec_cap;
+        uint8_t *nb = realloc(buf, ncap);
+        if (!nb) {
+            rc = TSDB_ERR_NOMEM;
+            break;
+        }
+        buf = nb;
+        cap = ncap;
+    }
+    close(fd);
+    if (rc == 0 && base != len) {
+        snprintf(err, err_cap, "staged WAL %s trailing unparsed bytes (%" PRIu64 " != %" PRIu64 ")", name, base, len);
+        rc = TSDB_ERR_CORRUPT;
     }
     free(buf);
     return rc;
@@ -861,10 +906,6 @@ static int normalize_part_file(int dfd, const char *name, uint64_t *max_fno, cha
         if (h.fno_hi > *max_fno)
             *max_fno = h.fno_hi;
     }
-    if (h.wal_seq == 0) {
-        close(fd);
-        return 0;
-    }
     if (f.index_off < hlen || f.index_off > size - sizeof f || f.index_len > size - sizeof f - f.index_off) {
         close(fd);
         snprintf(err, err_cap, "part %s invalid index offsets", name);
@@ -878,7 +919,7 @@ static int normalize_part_file(int dfd, const char *name, uint64_t *max_fno, cha
     }
     int rc = tail_len ? pread_all_fd(fd, tail, tail_len, f.index_off) : 0;
     if (rc == 0) {
-        /* Verify existing index_hash before modifying h.wal_seq. */
+        /* Verify existing index_hash before returning early or modifying h.wal_seq. */
         uint64_t chk = xxh64(&h, hlen, 0);
         if (f.index_len)
             chk = xxh64(tail, (size_t)f.index_len, chk);
@@ -889,6 +930,11 @@ static int normalize_part_file(int dfd, const char *name, uint64_t *max_fno, cha
             snprintf(err, err_cap, "part %s index checksum mismatch before normalize", name);
             rc = TSDB_ERR_CORRUPT;
         }
+    }
+    if (rc == 0 && h.wal_seq == 0) {
+        free(tail);
+        close(fd);
+        return 0;
     }
     if (rc == 0) {
         h.wal_seq = 0;
@@ -1809,10 +1855,11 @@ static void *verify_worker(void *arg)
         goto done;
     }
     struct stat mst;
-    if (fstat(mfd, &mst) != 0 || !S_ISREG(mst.st_mode) || (uint64_t)mst.st_size != res.man.meta_snap_size) {
+    if (fstat(mfd, &mst) != 0 || !S_ISREG(mst.st_mode) || mst.st_size < 0 ||
+        (uint64_t)mst.st_size != res.man.meta_snap_size || res.man.meta_snap_size > (64ull << 20)) {
         close(mfd);
         res.rc = TSDB_ERR_CORRUPT;
-        snprintf(res.err, sizeof res.err, "backup %" PRIu64 " meta.snap size mismatch", bid);
+        snprintf(res.err, sizeof res.err, "backup %" PRIu64 " meta.snap size invalid or mismatch", bid);
         goto done;
     }
     uint8_t *mbuf = malloc((size_t)res.man.meta_snap_size);

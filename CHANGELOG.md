@@ -6,9 +6,42 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-03
 
-- **Rolling upgrades, compat triple, and maintenance-window preflight (`P1`, `P2` partial; `src/compat_triple.h`,
+**Compat triple & maintenance window:** `0.11.0` sets the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`,
+`PL_CL_VERSION`) to **`10 14 12`** (`level 1`; wire protocol `15`, floor `12`; embedded C ABI `7`). Because disk
+format (`9 -> 10`), metadata snapshot (`14`), and peer protocol (`12`) moved since `0.10.x`, rolling upgrades from
+`0.10.x` are refused at `HELLO`, `upgrade check`, `node prepare`, and startup state-file preflight (naming both
+triples/versions). Carry data over in a maintenance window: export standalone databases with `0.10.x` (`tsdb DIR export
+-o FILE`) and import with `0.11.0` (`tsdb NEWDIR import FILE`), or for clusters run `tsdb cluster backup` -> stop all
+`tsdbd` -> install `0.11.0` -> carry data over (`tsdb cluster backup export` + `tsdb import --server`) -> start ->
+`tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
+
+- **Raw block devices and HM-SMR / ZNS zoned drives for EC chunk stores (`src/chunkstore_raw.[ch]`, `src/rawcs/`,
+  `src/disk.c`, `tools/tsdb-cli.c`).** EC chunk stores now run directly on raw block devices (`/dev/sdX`,
+  `/dev/nvmeXn1`, `/dev/disk/by-id/...`) and host-managed SMR / ZNS zoned drives with direct I/O, BLAKE3 integrity,
+  foreign-signature protection (`--force` to override), zone-aware sequential writes with `BLKRESETZONE` GC, raw group
+  commit, zero-copy pooled I/O, parallel direct encode, and parallel degraded decode.
+
+- **Client-to-server & peer RDMA verbs transport (`client/tsdb_rdma.[ch]`, `server/plrdma.[ch]`, `server/tsdbd.c`).**
+  Adds optional InfiniBand / RoCE RDMA verbs transport for both peer replication (`--peer-rdma auto`, `--peer-rdma-pool-mb`,
+  `--peer-rdma-poll-us`, `--peer-rdma-device`) and client ingest (`--client-rdma auto`, `--client-rdma-pool-mb`,
+  `--client-rdma-device`, `tsdbc_options.rdma`), dynamically loading `libibverbs` via `dlopen` (no link-time dependency)
+  and scaling replicated bulk cluster ingest past 1B rows/s.
+
+- **`zpool`-style cluster & multi-disk CLI and EC cluster tutorial (`tools/cluster-cli.c`, `tools/tsdb-cli.c`,
+  `docs/cluster-ec-tutorial.md`, `tests/test_ec_tutorial.sh`).** Adds multi-disk `tsdb disk init` (with pre-validation),
+  multi-disk `tsdb disk show`, `tsdb disk list [-H]`, and `zpool`-style cluster verbs (`create` with `-n` dry-run,
+  `-o KEY=VAL`, `--volume`, and `mirror`/`replicasN`/`raidz*`/`ecK+M` aliases; `add`; `list [-H|--json]`;
+  `status --tree|-t`; `offline`/`online`; unified node/disk `replace`; `get`/`set`) while keeping all existing commands
+  unchanged. Adds a runnable 6-to-7-node `ec=4+2` tutorial (`docs/cluster-ec-tutorial.md`, verified word-for-word by
+  `tests/test_ec_tutorial.sh`).
+
+- **Chunked memtable for large series (`src/memtable.c`, `src/ltab.c`, `src/stats.c`, `src/classes.c`).** Series above
+  4,096 rows in an active memtable now grow in 96 KiB chunks (`MT_CHUNKED_LG`) instead of doubling a single contiguous
+  allocation, cutting worst-case `mt_add` tail latency from 298.5 ms to 0.19 ms.
+
+- **Rolling upgrades, compat triple, and maintenance-window preflight (`P1`, `P2`; `src/compat_triple.h`,
   `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/bkexport.[ch]`, `tools/dump.c`,
   `tools/check-compat.sh`).**
   - **Compat triple & cluster version (`p1-triple`, `p1-meta`, `p1-cli`):** folds all disk, metadata snapshot, and
@@ -24,33 +57,35 @@ disk format and the wire protocol.
     checks across `NODE` (`version=1`), Raft logs/snapshots, `DISK`, `REPL`, `FNO`, and chunk-store `META`/`EPOCH`,
     refusing mismatches naming both versions and the maintenance-window message (`STATEVER_WINDOW_MSG`). Adds golden
     metadata snapshots `tests/data/meta-snap-v13.bin` and `tests/data/meta-snap-v14.bin` verified by `test_meta`.
-  - **Upgrade builds & window carry-over tools (`p2-bump`, `p2-netimp`, `p2-bkexp`):** adds `make upgrade-builds-test`
-    (`TSDB_TEST_BUMP` and `TSDB_TEST_BUMP_FORMAT=disk|meta|peer`), offline `tsdb cluster backup export DIR -o FILE`,
-    and `tsdb import --server HOST:PORT FILE --volume OLD=NAME` (`p2-roll` / `p2-window` Jepsen rolling and window
-    suites remain).
+  - **Upgrade builds, window carry-over tools & Jepsen upgrade suites (`p2-bump`, `p2-netimp`, `p2-bkexp`, `p2-roll`,
+    `p2-window`):** adds `make upgrade-builds-test` (`TSDB_TEST_BUMP` and `TSDB_TEST_BUMP_FORMAT=disk|meta|peer`),
+    offline `tsdb cluster backup export DIR -o FILE`, `tsdb import --server HOST:PORT FILE --volume OLD=NAME`,
+    rolling upgrade Jepsen nemesis + selftest, and maintenance-window refusal/carry-over verification.
 
-- **Physical incremental backups and disaster-recovery restore (`P3` core; `src/bkcut.[ch]`, `src/bkstore.[ch]`,
-  `src/bkrenc.[ch]`, `server/bkcopy.[ch]`, `server/cbackup.[ch]`, `server/restore.[ch]`).**
+- **Physical incremental backups, disaster-recovery restore, and backup salvage (`P3`; `src/bkcut.[ch]`,
+  `src/bkstore.[ch]`, `src/bkrenc.[ch]`, `server/bkcopy.[ch]`, `server/cbackup.[ch]`, `server/restore.[ch]`,
+  `server/csalvage.[ch]`).**
   - **Hard-linked cuts, EC pins, and content-keyed store (`p3-cut`, `p3-copy`, `p3-meta`):** `bk_cut()` captures commit
     point `P` under `flush_lock`/`publish_lock` and hard-links young `.part`/`.ec` files into `<vol_dir>.bk-<id>/` with
     checksummed `CUT`. `META_OP_BACKUP_PIN` (`CBACKUP_PIN_MAX_S` (86400 s)) and `ecgc_set_pinned_cb()` hold EC `MK_GC`
     and sweeps while pinned. `server/bkcopy.c` copies at `backup_max = 1` / `backup_mb_s = 100` into `<dir>/<cluster_uuid>/`
     (`TARGET`, `LOCK`, deduplicated `files/<xx>/<xxh64>-<size>`, decoded `objects/<oid>.part` verified against cell
     sums, `v<N>.man`, `meta.snap`, and `MANIFEST` written last).
-  - **Backup CLI, orchestrator, and restore with EC re-encode (`p3-orch`, `p3-rvol`, `p3-renc`):** adds `tsdb cluster
-    backup`, `backup list`, `backup verify`, `backup delete`, and `restore-data` (`META_OP_RESTORE_BEGIN`,
-    `VOLUME_RESTORE`, `RESTORE_END`), preserving volume numbers and names under a new cluster UUID (`restored_from`),
-    importing users (init superuser wins clashes), renewing feed ids, raising `FNO`, setting `gc_suspended = 1`, and
-    re-encoding `objects/<oid>.part` into the target stripe geometry via `bkrenc_restore_vol()` before epoch-1 install
-    (`p3-jc` `backup` nemesis and `p3-salvage` `--from-backup` remain).
+  - **Backup CLI, orchestrator, restore with EC re-encode, salvage & Jepsen (`p3-orch`, `p3-rvol`, `p3-renc`,
+    `p3-salvage`, `p3-jc`):** adds `tsdb cluster backup`, `backup list`, `backup verify`, `backup delete`,
+    `restore-data` (`META_OP_RESTORE_BEGIN`, `VOLUME_RESTORE`, `RESTORE_END`), and `volume salvage --from-backup DIR`
+    preserving volume numbers and names under a new cluster UUID (`restored_from`), importing users (init superuser wins
+    clashes), renewing feed ids, raising `FNO`, setting `gc_suspended = 1`, and re-encoding `objects/<oid>.part` into
+    the target stripe geometry via `bkrenc_restore_vol()` before epoch-1 install, verified with Jepsen backup/restore
+    oracle tests.
 
 - **Cluster alerts, production operator guide, release gates, and R11 benchmarks (`P4`–`P6`, `R11`;
   `dist/alerts/tsdb-cluster.rules.yml`, `dist/tsdbd-cluster@.service`, `docs/cluster-operations.md`,
-  `docs/benchmarks-cluster.md`, `docs/sizing.md`, `tools/check-alerts.sh`, `tools/release-gates.sh`).** Ships 28
+  `docs/benchmarks-cluster.md`, `docs/sizing.md`, `tools/check-alerts.sh`, `tools/release-gates.sh`).** Ships 30
   Prometheus cluster alert rules + clock metrics (`server/clockinfo.[ch]`, `HBS_CLOCK` section `14`,
   `tsdb_clock_unsynchronized`, `tsdb_clock_max_error_seconds`, `tsdb_cluster_peer_clock_offset_seconds`) and PromQL/e2e
   fault verification (`tests/alerts/`), systemd unit + `cluster.properties` + chrony drop-in + unit tests
-  (`tests/distro/units.sh`), `docs/cluster-operations.md` with live runbook scripts (`tests/cluster/runbooks/`),
+  (`tests/distro/units.sh`), `docs/cluster-operations.md` with 14 live runbook scripts (`tests/cluster/runbooks/`),
   `tools/release-gates.sh` + 72-hour soak harness (`tests/cluster/soak.sh`) + `jepsen_cluster --release-set` across
   `4+2`, `8+2`, `8+4`, `16+4`, and `replicas=3`, and R11 cluster benchmarks and sizing tables (`docs/benchmarks-cluster.md`,
   `docs/sizing.md`).

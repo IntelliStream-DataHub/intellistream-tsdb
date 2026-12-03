@@ -192,7 +192,7 @@ if [ "$NO_ARCHIVE" = "1" ]; then
 fi
 
 if [ -z "$GATE_DIR" ]; then
-    GATE_DIR="/var/tmp/tsdb-release-gates-$SHORT_COMMIT"
+    GATE_DIR="$REPO_ROOT/build-release/gates-$SHORT_COMMIT"
 fi
 case "$GATE_DIR" in
     /*) ;;
@@ -403,7 +403,11 @@ fi
 
 if [ "$MODE_SOAK" -eq 0 ]; then
     mkdir -p "$(dirname "$BUILD_LOCK")"
-    run_with_lock "$BUILD_LOCK" build_bins_locked tsdbd tsdb jepsen_cluster libcrashfs.so liboutagefs.so
+    _rg_bins=(tsdbd tsdb jepsen_cluster libcrashfs.so liboutagefs.so)
+    if [ -f "$SRC_DIR/tests/jepsen/clockjump.c" ]; then
+        _rg_bins+=(libclockjump.so)
+    fi
+    run_with_lock "$BUILD_LOCK" build_bins_locked "${_rg_bins[@]}"
 fi
 
 TSDBD_BIN=${TSDBD:-"$BUILD_BIN_DIR/tsdbd"}
@@ -411,6 +415,7 @@ TSDB_CLI_BIN=${TSDB_CLI:-"$BUILD_BIN_DIR/tsdb"}
 JEPSEN_BIN="$BUILD_BIN_DIR/jepsen_cluster"
 CRASHFS_SO="$BUILD_BIN_DIR/libcrashfs.so"
 OUTAGEFS_SO="$BUILD_BIN_DIR/liboutagefs.so"
+CLOCKJUMP_SO="$BUILD_BIN_DIR/libclockjump.so"
 
 # Decide if this is a full run (no subset filters and not --soak).
 IS_SUBSET=0
@@ -519,6 +524,7 @@ R9_NEMS = {"out", "back", "two", "mfail", "m1", "slowloss", "hold", "stripeset",
 R13_NEMS = {"hddeio", "nvmestuck", "diskback", "nvmefill"}
 CRASHFS_NEMS = {"power"}
 OUTAGEFS_NEMS = {"slow", "slowloss", "hddeio", "nvmestuck", "diskback"}
+CLOCKJUMP_NEMS = {"clockjump"}
 
 CONVERT_SPECS = {
     "replicas=3": "replicas=3:4+2",
@@ -577,6 +583,8 @@ def build_args(nem, geom, wl, sec):
         args.append("@CRASHFS@")
     if nem in OUTAGEFS_NEMS or (nem == "diskloss" and geom == "replicas=3"):
         args.append("@OUTAGEFS@")
+    if nem in CLOCKJUMP_NEMS:
+        args.append("@CLOCKJUMP@")
     return args
 
 with open(rset_path, "r", encoding="utf-8") as rfh:
@@ -749,8 +757,20 @@ if [ "$MODE_DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
-# Initialize gate directory and bind commit metadata.
-mkdir -p "$GATE_DIR" "$LOGS_DIR" "$RUNS_DIR"
+# Initialize gate directory securely (private mode 0700, refuse symlinks or foreign ownership) and bind commit metadata.
+(
+    umask 077
+    mkdir -p "$GATE_DIR" "$LOGS_DIR" "$RUNS_DIR"
+)
+my_uid=$(id -u)
+for _gd in "$GATE_DIR" "$LOGS_DIR" "$RUNS_DIR"; do
+    [ -d "$_gd" ] && [ ! -L "$_gd" ] || die "gate directory $_gd must be a real directory (not a symlink)"
+    _gd_uid=$(stat -c %u "$_gd" 2>/dev/null || stat -f %u "$_gd" 2>/dev/null || echo "")
+    [ "$_gd_uid" = "$my_uid" ] || die "gate directory $_gd is owned by uid '${_gd_uid}', expected uid $my_uid"
+done
+for _gf in "$META_FILE" "$MANIFEST_FILE" "$MANIFEST_LOCK"; do
+    [ ! -L "$_gf" ] || die "gate state file $_gf must not be a symlink"
+done
 if [ ! -f "$META_FILE" ]; then
     tmp_meta="$META_FILE.tmp.$$"
     {
@@ -911,6 +931,10 @@ run_jepsen_lane() {
             @OUTAGEFS@)
                 cmd+=(--outagefs "$OUTAGEFS_SO")
                 disp_args="${disp_args:+$disp_args }--outagefs $OUTAGEFS_SO"
+                ;;
+            @CLOCKJUMP@)
+                cmd+=(--clockjump "$CLOCKJUMP_SO")
+                disp_args="${disp_args:+$disp_args }--clockjump $CLOCKJUMP_SO"
                 ;;
             *)
                 cmd+=("$tok")

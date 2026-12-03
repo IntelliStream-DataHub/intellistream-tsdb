@@ -325,7 +325,7 @@ static int read_whole_fd(int fd, uint8_t **out, size_t *len_out)
     struct stat st;
     if (fstat(fd, &st) != 0)
         return TSDB_ERR_IO;
-    if (!S_ISREG(st.st_mode) || st.st_size < 0)
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20))
         return TSDB_ERR_CORRUPT;
     size_t sz = (size_t)st.st_size;
     uint8_t *buf = malloc(sz ? sz : 1);
@@ -361,7 +361,7 @@ static int hash_fd_pread(int fd, uint64_t *size_out, uint64_t *xxh_out)
     struct stat st;
     if (fstat(fd, &st) != 0)
         return TSDB_ERR_IO;
-    if (!S_ISREG(st.st_mode) || st.st_size < 0)
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20))
         return TSDB_ERR_CORRUPT;
     uint64_t sz = (uint64_t)st.st_size;
     uint8_t *buf = malloc(BKS_IO_CHUNK);
@@ -1564,6 +1564,35 @@ static int vol_man_encode(const struct bks_vol_man *m, uint8_t **buf_out, size_t
     return 0;
 }
 
+static bool bks_kind_name_ok(uint8_t kind, const char *name)
+{
+    if (!bks_valid_name(name, 96))
+        return false;
+    if (!strncmp(name, "retired_", 8) || !strncmp(name, "settled_", 8))
+        return false;
+    switch (kind) {
+    case BK_FILE_PART:
+        return part_file_name(name);
+    case BK_FILE_WAL:
+        return wal_file_name(name);
+    case BK_FILE_DICT:
+        return !strcmp(name, "SERIES") || !strcmp(name, "STATES") || !strcmp(name, "RETENTION") ||
+               !strcmp(name, "CLASSES");
+    case BK_FILE_FNO:
+        return !strcmp(name, FNO_FILE);
+    case BK_FILE_MANIFEST:
+        return !strcmp(name, "MANIFEST");
+    case BK_FILE_META:
+        return !strcmp(name, "META");
+    case BK_FILE_RSTATE:
+        return !strcmp(name, "RSTATE");
+    case BK_FILE_PPOS:
+        return !strcmp(name, "PPOS");
+    default:
+        return false;
+    }
+}
+
 static int vol_man_decode(const uint8_t *b, size_t len, bool skip_sum, struct bks_vol_man *m)
 {
     memset(m, 0, sizeof *m);
@@ -1628,8 +1657,7 @@ static int vol_man_decode(const uint8_t *b, size_t len, bool skip_sum, struct bk
         f->size = get64(b + o), o += 8;
         f->xxh64 = get64(b + o), o += 8;
         f->ppos = get64(b + o), o += 8;
-        ok = bks_valid_name(f->name, sizeof f->name) && f->kind >= BK_FILE_PART && f->kind <= BK_FILE_PPOS &&
-             f->kind != BK_FILE_EC;
+        ok = bks_kind_name_ok(f->kind, f->name);
         m->nfiles++;
     }
     for (uint32_t i = 0; ok && i < no; i++) {
@@ -1650,7 +1678,8 @@ static int vol_man_decode(const uint8_t *b, size_t len, bool skip_sum, struct bk
         ob->size = get64(b + o), o += 8;
         ob->xxh64 = get64(b + o), o += 8;
         ob->ppos = get64(b + o), o += 8;
-        ok = bks_valid_name(ob->name, sizeof ob->name);
+        ok = bks_valid_name(ob->name, sizeof ob->name) && ec_file_name(ob->name) &&
+             strncmp(ob->name, "retired_", 8) != 0 && strncmp(ob->name, "settled_", 8) != 0;
         m->nobjs++;
     }
     if (ok && o != len - 8)

@@ -207,7 +207,7 @@ static int read_whole_fd(int fd, uint8_t **out, size_t *len_out)
     struct stat st;
     if (fstat(fd, &st) != 0)
         return TSDB_ERR_IO;
-    if (!S_ISREG(st.st_mode) || st.st_size < 0)
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20))
         return TSDB_ERR_CORRUPT;
     size_t sz = (size_t)st.st_size;
     uint8_t *buf = malloc(sz + 1);

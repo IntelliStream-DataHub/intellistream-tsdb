@@ -750,27 +750,34 @@ int disk_check_version(const char *path, uint32_t *got_ver, uint32_t *want_ver)
     const char *p = NULL;
     if (strip_slashes(path, &copy, &p) != 0)
         return 0;
-    int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    free(copy);
-    if (dirfd < 0)
-        return 0;
-    int fd = openat(dirfd, DISK_META_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    close(dirfd);
-    if (fd < 0)
-        return 0;
-    uint8_t buf[DISK_META_BYTES + 1];
+    uint8_t buf[DISK_META_BYTES + 16];
     size_t got = 0;
-    for (;;) {
-        ssize_t r = read(fd, buf + got, sizeof buf - got);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r <= 0)
-            break;
-        got += (size_t)r;
-        if (got == sizeof buf)
-            break;
+    if (chunk_raw_is_path(p)) {
+        int rrc = chunk_raw_disk_text_read(p, (char *)buf, sizeof buf, &got);
+        free(copy);
+        if (rrc != 0)
+            return 0;
+    } else {
+        int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        free(copy);
+        if (dirfd < 0)
+            return 0;
+        int fd = openat(dirfd, DISK_META_FILE, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        close(dirfd);
+        if (fd < 0)
+            return 0;
+        for (;;) {
+            ssize_t r = read(fd, buf + got, (DISK_META_BYTES + 1) - got);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            got += (size_t)r;
+            if (got == DISK_META_BYTES + 1)
+                break;
+        }
+        close(fd);
     }
-    close(fd);
     uint32_t ver = 0;
     if (!disk_raw_other_version(buf, got, &ver))
         return 0;
@@ -1329,13 +1336,13 @@ int disk_load(const char *path, disk_meta *out)
         return rc;
     }
 
-    int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         int e = errno;
         free(pcopy);
         if (e == ENOENT)
             return TSDB_ERR_NOTFOUND;
-        return e == ENOTDIR ? TSDB_ERR_INVALID : TSDB_ERR_IO;
+        return (e == ENOTDIR || e == ELOOP) ? TSDB_ERR_INVALID : TSDB_ERR_IO;
     }
     rc = disk_load_fd(dirfd, p, out);
     close(dirfd);
