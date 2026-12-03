@@ -14,6 +14,7 @@ claude-review.sh --base main
 
 ## Physical Cluster Fixes & 1B+ rows/s Ingest (`phys-fixes`)
 
+- [ ] `528b937c` (2026-12-03) — Fix CI, 0.11.0 docs, security audit findings, and implement P6 clockjump
 - [ ] `b5d16255` (2026-12-02) — Add zpool-style cluster/disk CLI, EC cluster tutorial, and ecslow TSan fix
 - [ ] `89f9fc46` (2026-12-02) — Fix remaining CI failures in health probes, applyholdsmu, removesnap, and upgrade
 - [ ] `990e75d7` (2026-12-02) — Chunk large memtable series and close open margin and cut_move follow-ups
