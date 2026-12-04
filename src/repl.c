@@ -662,6 +662,14 @@ static void join_end(struct repl *r, int gave_up)
         r->join_retry = r->now + 4 * (uint64_t)r->cfg.isr_lag_ticks;
 }
 
+/* A member not heard for isr_lag leaves the ISR and does not come back on what it said before: while nothing is written
+ * its last match stays at the commit point, so a dead replica of an idle volume would join and be dropped again for
+ * ever, and each time it is in, the writes wait for it. Its next ACK makes it one to ask for again. */
+static int peer_silent(const struct repl *r, const struct peer *p)
+{
+    return r->now - p->last_heard >= r->cfg.isr_lag_ticks && !MUT(67);
+}
+
 /* One ISR change at a time: drop a member that lags or answers as another instance, else add a caught-up one.
  *
  * Joining (§8.1 step 5) needs the learner's log at the commit point. Under writes that never pause the commit point
@@ -721,6 +729,8 @@ static void isr_check(struct repl *r)
         if (i == r->cfg.self || (isr & (1u << i)) || (i == r->leave && !MUT(48)) || (r->nojoin & (1u << i)))
             continue;
         const struct peer *p = &r->peer[i];
+        if (peer_silent(r, p))
+            continue;
         /* Its log must also reach the start of this epoch (Kafka's leaderEpochStartOffset): a new leader's commit
          * point starts at what it had applied, below what its predecessor may have committed, and every position
          * up to its EPOCH marker may be committed already. */
@@ -1180,7 +1190,7 @@ uint32_t repl_next_tick(const struct repl *r)
                 if (i == r->cfg.self || (isr & (1u << i)) || (i == r->leave && !MUT(48)) || (r->nojoin & (1u << i)))
                     continue;
                 const struct peer *p = &r->peer[i];
-                if (!p->rid)
+                if (!p->rid || peer_silent(r, p))
                     continue;
                 if (p->match >= r->commit && (p->match >= start || MUT(12)))
                     return 1;

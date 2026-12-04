@@ -21,9 +21,11 @@
  *               position it holds (MUT(59): judged them by the history and stopped).
  *   idle_shrink a member that stops acknowledging leaves the ISR after isr_lag although nothing is written (MUT(40):
  *               only a member behind the log end isr_lag ago went, so an idle volume kept a dead member, and min_isr
- *               never refused).
+ *               never refused), and stays out until it answers again (MUT(67): its last match was enough, so it
+ *               joined and was dropped again for ever).
  *   round       a cut can fall inside a record: a replica whose last epoch the leader lacks cuts at the end of the
  *               leader's epoch before it, inside an older epoch's record that only the replica has.
+ *   stale_answer an ANSWER of an earlier epoch, or of a member that does not lead, never cuts the log (MUT(20)).
  *   replay_floor the leader's replay floor: the lowest log start of itself and every member, unknown until each has
  *               ACKed in the current epoch (MUT(39): members not heard from were left out).
  *   steady_join a learner that keeps up with writes that never pause, a few ticks behind, joins the ISR: the commit
@@ -652,6 +654,7 @@ static void idle_shrink(void)
     struct repl_epoch h[1] = {{.epoch = 1, .start = 1}};
     struct repl_config c = config(0, &d);
     c.isr_lag_ticks = 50;
+    c.idle_heartbeat_ticks = 20;
     struct repl_durable du = {.rid = 11, .fence = 1, .floor = 100, .log_end = 100, .hist = h, .nhist = 1};
     struct repl *r = repl_open(&c, &du);
     struct repl_msg m = meta_msg(0, 2, 0, 0x7, 0);
@@ -682,6 +685,42 @@ static void idle_shrink(void)
     CHECK(q && q->msg.meta.isr == 0x5, "a silent member of an idle volume stayed in the ISR for %d ticks (isr_lag %u)",
           t, c.isr_lag_ticks);
     CHECK(!q || t <= (int)c.isr_lag_ticks + 3, "dropped only after %d ticks (isr_lag %u)", t, c.isr_lag_ticks);
+    if (q) {
+        /* recorded: it stays out while it is silent, although its last match is the commit point */
+        struct repl_msg rec = meta_msg(0, 2, 0, 0x5, 0);
+        rec.meta.isr_version = q->msg.meta.isr_version + 1;
+        rec.meta.rid[1] = 0;
+        repl_recv(r, &rec);
+        drain(r, &d, NULL);
+        const struct repl_action *back = NULL;
+        for (t = 1; t <= 4 * (int)c.isr_lag_ticks && !back; t++) {
+            repl_recv(r, &k2);
+            repl_tick(r);
+            drain(r, &d, NULL);
+            back = find_act(&d, REPL_A_SEND, REPL_M_ISR_REQ);
+        }
+        CHECK(!back, "a member not heard since it was dropped was asked for again after %d ticks (ISR %#x)", t,
+              back ? back->msg.meta.isr : 0);
+        /* nor does it keep an idle leader awake: without the rule in repl_next_tick every tick is due */
+        uint32_t sleep = 0;
+        for (t = 0; t < 2 * (int)c.idle_heartbeat_ticks; t++) {
+            uint32_t n = repl_next_tick(r);
+            sleep = n > sleep ? n : sleep;
+            repl_recv(r, &k2);
+            repl_tick(r);
+            drain(r, &d, NULL);
+        }
+        CHECK(sleep > 1, "an idle leader with a silent learner has work at every tick");
+        /* and is asked for as soon as it answers */
+        if (!back) {
+            repl_recv(r, &k1);
+            CHECK(repl_next_tick(r) == 1, "a member that answers again waits %u ticks", repl_next_tick(r));
+            repl_tick(r);
+            drain(r, &d, NULL);
+            back = find_act(&d, REPL_A_SEND, REPL_M_ISR_REQ);
+            CHECK(back && back->msg.meta.isr == 0x7, "a member that answers again was not asked for");
+        }
+    }
     repl_free(r);
 }
 
@@ -892,6 +931,40 @@ static void round_cut(void)
     repl_recv(r, &an);
     drain(r, &d, NULL);
     CHECK(find_act(&d, REPL_A_SEND, REPL_M_ACK) && repl_written(r) == 48, "does not follow at 48");
+    repl_free(r);
+}
+
+/* An ANSWER counts only from the leader of the current epoch: one of the epoch before, still on its way, or one of a
+ * member that does not lead, is about another log, and its end would cut records the leader has (MUT(20)). */
+static void stale_answer(void)
+{
+    static struct drv d;
+    memset(&d, 0, sizeof d);
+    fill(&d, 1, 100, 1, 1);
+    fill(&d, 101, 101, 3, 1);
+    struct repl_epoch h[2] = {{.epoch = 1, .start = 1}, {.epoch = 3, .start = 101}};
+    struct repl_config c = config(1, &d);
+    struct repl_durable du = {.rid = 22, .fence = 3, .floor = 0, .log_end = 101, .hist = h, .nhist = 2};
+    struct repl *r = repl_open(&c, &du);
+    struct repl_msg m = meta_msg(1, 4, 0, 0x7, 0);
+    repl_recv(r, &m);
+    drain(r, &d, NULL);
+    struct repl_msg an = {.type = REPL_M_ANSWER, .from = 0, .to = 1, .epoch = 3, .leader = 0, .last_epoch = 1,
+                          .written = 50, .prev_epoch = 3, .prev_pos = 101, .end = 1};
+    repl_recv(r, &an);
+    drain(r, &d, NULL);
+    CHECK(repl_written(r) == 101, "an answer of the epoch before cut the log to %" PRIu64, repl_written(r));
+    an.epoch = 4;
+    an.from = an.leader = 2;
+    repl_recv(r, &an);
+    drain(r, &d, NULL);
+    CHECK(repl_written(r) == 101, "an answer of a member that does not lead cut the log to %" PRIu64, repl_written(r));
+    an.from = an.leader = 0;
+    an.last_epoch = 3;
+    an.written = 101;
+    repl_recv(r, &an);
+    drain(r, &d, NULL);
+    CHECK(!repl_failed(r) && repl_written(r) == 101 && find_act(&d, REPL_A_SEND, REPL_M_ACK), "does not follow at 101");
     repl_free(r);
 }
 
@@ -2120,6 +2193,7 @@ int main(int argc, char **argv)
     idle_shrink();
     idle_heartbeat();
     round_cut();
+    stale_answer();
     replay_floor();
     steady_join();
     join_giveup();

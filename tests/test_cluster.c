@@ -9513,6 +9513,7 @@ static void scen_reopenhold(void)
     init_isr_lag_ms = 3000;
 #endif
 #endif
+    uint32_t lag_ms = init_isr_lag_ms ? init_isr_lag_ms : 1000;
     init_cluster(0, 600);
     init_isr_lag_ms = 0;
     node_add(0, 1);
@@ -9619,6 +9620,14 @@ static void scen_reopenhold(void)
      * missed wake), staging must wake do_sync() promptly (well below the 1 s retry timer) without spinning WAL syncs */
     stop(R, SIGKILL);
     await_isr(0, "plant", 2, 10000, "a replica killed for wake check");
+    /* nothing is written: the dead replica's last position is the commit point, and it must stay out all the same (it was
+     * taken back and dropped again every isr_lag_ms, and the wait for three members below could end on such a join) */
+    uint64_t isr_v0, isr_v1;
+    isr_of(0, "plant", &isr_v0);
+    struct timespec dead = {2 * lag_ms / 1000, 500000000};
+    nanosleep(&dead, NULL);
+    if (isr_of(0, "plant", &isr_v1) != 2 || isr_v1 != isr_v0)
+        die("the ISR changed %" PRIu64 " times while nothing was written and the replica it lost was dead", isr_v1 - isr_v0);
     penv[R] = "TSDB_REPLD_TEST=noclock,dropbulk";
     xargs[R] = "--metrics-port auto";
     start(R);
@@ -33586,6 +33595,8 @@ static void diskout_read(tsdbc **c, const char *vol, tsdb_sid id, struct ecb_sum
 static void scen_diskout(void)
 {
     scenario("diskout");
+    strict_reads = 1; /* as in production: reads are the leader's (no replica that is being built again answers one), */
+    fwd_on = 1;       /* and any member forwards them */
 #ifndef TSDB_EC
     printf("  skipped: no erasure codec in this build\n");
     return;

@@ -40,8 +40,8 @@
  *     resignations of another version. Checked: a peer message of another set version is never taken (the core's
  *     drop counter moves); a move's shrink (the ISR request the core made for the leave, REPL_WHY_LEAVE) never leaves
  *     the ISR below the move's min_isr (a lag drop during a move may, as it must be able to); a leader that knows a
- *     member is leaving never gets it into the ISR again; a removed member's copies count toward check 7 only when
- *     it was removed after the write (it may have been counted while it was a member).
+ *     member is leaving never gets it into the ISR again by a request it made since; a removed member's copies count
+ *     toward check 7 only when it was removed after the write (it may have been counted while it was a member).
  * 10. Replay starts (D17; per run): replicas raise their replay start to their floor before they move the log start
  *     up to it, and a snapshot installs the source's segments from its replay start (D3: log start S <= P + 1). The
  *     replay floor of the leader of the metadata's epoch is never above the first position at or above its replay
@@ -143,6 +143,10 @@ struct node {
         int on, ready, tnid;
         uint64_t xid, epoch, at, ready_at, end;
     } xf;
+    struct {                  /* its last ISR request made while it knew of no leaving member */
+        uint64_t epoch, version;
+        uint32_t isr;
+    } asked;
     uint64_t xf_cancelled;    /* the highest transfer a CANCEL named (a TRANSFER it overtook is ignored) */
     struct {                  /* the checker's view of D14's hold, from the messages alone; never read by the driver */
         int on, ready, tnid;
@@ -502,7 +506,7 @@ static void enqueue(struct smsg *m, int from, int to)
 
 static void send_from(int i, const struct repl_action *a)
 {
-    const struct node *nd = &S.node[i];
+    struct node *nd = &S.node[i];
     int t = a->msg.type;
     if (t == REPL_M_REFUSE)
         S.st.refuses++;
@@ -520,6 +524,11 @@ static void send_from(int i, const struct repl_action *a)
         violation("node %d answers fence %" PRIu64 " before saving it (saved %" PRIu64 ")", i, a->msg.epoch,
                   nd->fence);
     /* Check 9: a move's shrink (D11) never leaves fewer than the move's min_isr members. */
+    if (t == REPL_M_ISR_REQ && repl_leaving(nd->r) < 0) {
+        nd->asked.epoch = a->msg.meta.epoch;
+        nd->asked.version = a->msg.meta.isr_version;
+        nd->asked.isr = a->msg.meta.isr;
+    }
     if (t == REPL_M_ISR_REQ && repl_isr_why(nd->r) == REPL_WHY_LEAVE) {
         S.st.leavereq++;
         if (S.mv.phase == 2 && (uint32_t)popcount32(a->msg.meta.isr) < S.mv.min)
@@ -1412,7 +1421,10 @@ static void meta_recv(const struct smsg *sm)
             }
             const struct node *snd = &S.node[m->from];
             if (S.mv.phase == 2 && a >= 0 && !(old & (1u << a)) && (S.vm.isr & (1u << a)) && snd->r &&
-                repl_leaving(snd->r) == a)
+                repl_leaving(snd->r) == a &&
+                /* a request on its way when the leader was told is not taken back (seed 248126); A leaves again */
+                !(snd->asked.epoch == m->meta.epoch && snd->asked.version == m->meta.isr_version &&
+                  snd->asked.isr == m->meta.isr))
                 violation("node %d got leaving member %d into the ISR again (%#x -> %#x)", m->from, a, old,
                           S.vm.isr);
             meta_isr_changed(old, oldrid);

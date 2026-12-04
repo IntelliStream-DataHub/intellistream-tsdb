@@ -81,6 +81,9 @@ position `P` are not carried over, so nothing may write after it; keep the old d
   leave.
 - **A stop beside a hung disk keeps the RDMA memory that is in use.** The chunk server's links are left running then, and their
   memory pool was freed under them (a use after free at the very end of the process).
+- **A dead replica of an idle volume stays out of the ISR.** The leader dropped a replica it had not heard for `isr_lag_ms`, and
+  took it back at once on its last known position while nothing was written, then dropped it again, several times a second. Each
+  time writes could wait for the dead replica up to `isr_lag_ms`, and the ISR shown was wrong. It joins again once it answers.
 - **Rolling upgrades, compat triple, and maintenance-window preflight (`P1`, `P2`; `src/compat_triple.h`,
   `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/bkexport.[ch]`, `tools/dump.c`,
   `tools/check-compat.sh`).**
