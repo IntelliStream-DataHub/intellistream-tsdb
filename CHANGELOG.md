@@ -53,7 +53,10 @@ triples/versions). Carry data over in a maintenance window: export standalone da
     `META_OP_CLUSTER_VERSION`), exporting `tsdb_cluster_builds_mixed_seconds`.
   - **Rolling node preparation & state-file preflight (`p1-prepare`, `p1-files`):** `tsdb cluster node prepare PEER N
     --to FILE [--for 30m] [--cancel]` runs as a resumable Raft-leader duty checking triple, margin `>= 1` in both
-    tiers, and single-node exclusion, draining volume and Raft leaderships off `N`. Startup runs read-only version
+    tiers, the voter majority of the metadata group, and single-node exclusion, draining volume and Raft leaderships off `N`;
+    `upgrade status` withdraws READY ("not safe") when a replica or voter dies after the prepare was accepted, and
+    `upgrade finish` records the new compat triple after an in-place window (peer-protocol-only changes) so that
+    `upgrade check` and later rolling upgrades work against it. Startup runs read-only version
     checks across `NODE` (`version=1`), Raft logs/snapshots, `DISK`, `REPL`, `FNO`, and chunk-store `META`/`EPOCH`,
     refusing mismatches naming both versions and the maintenance-window message (`STATEVER_WINDOW_MSG`). Adds golden
     metadata snapshots `tests/data/meta-snap-v13.bin` and `tests/data/meta-snap-v14.bin` verified by `test_meta`.

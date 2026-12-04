@@ -12477,6 +12477,52 @@ int cl_raft_transfer_best(uint64_t now, uint32_t *to_out)
     return 0;
 }
 
+int cl_raft_quorum_without(uint32_t node, uint64_t now, char *why, size_t wn)
+{
+    if (!C.r || raft_get_role(C.r) != RAFT_LEADER)
+        return 0;
+    const raft_config *cfg = raft_get_config(C.r);
+    unsigned nvoters = 0, live = 0;
+    int node_is_voter = 0;
+    uint32_t down = 0;
+    uint64_t to = (uint64_t)settings()->node_timeout_ms * MS;
+    for (unsigned i = 0; cfg && i < cfg->n; i++) {
+        if (cfg->m[i].learner)
+            continue;
+        uint32_t vid = (uint32_t)cfg->m[i].id;
+        nvoters++;
+        if (vid == node) {
+            node_is_voter = 1;
+            continue;
+        }
+        int ok = 0;
+        if (vid == C.id) {
+            ok = 1;
+        } else {
+            /* A voter counts as live by the core's own progress too: a node whose core was dropped still heartbeats. */
+            raft_progress pr;
+            const struct meta_member *mb = meta_member(&C.sm, vid);
+            const struct heard *vh = heard_get(vid);
+            ok = mb && mb->state == META_UP && (mb->flags & META_MF_VOTER_OK) && !(vh && vh->core_dropped) &&
+                 heard_fresh(vid, now) && raft_get_progress(C.r, vid, &pr) && pr.silence_ns < to;
+        }
+        if (ok)
+            live++;
+        else if (!down)
+            down = vid;
+    }
+    if (!node_is_voter)
+        return 0;
+    if (live < nvoters / 2 + 1) {
+        snprintf(why, wn,
+                 "the metadata group would have %u of %u voters without node %" PRIu32 " (voter %" PRIu32
+                 " is down or not heard)",
+                 live, nvoters, node, down);
+        return -1;
+    }
+    return 0;
+}
+
 const struct meta_state *cl_meta(void) { return &C.sm; }
 
 const char *cl_state_dir(void) { return C.metadir; }

@@ -40293,6 +40293,26 @@ static int prep_find_live_server(int n_nodes, int skip)
     return -1;
 }
 
+/* Poll UPGRADE_STATUS until node `nid` is prepared, its READY flag is `want` and, unless `unsafe` is -1, its not-safe flag
+ * is `unsafe` (a condition wait, bounded). */
+static void prep_await_ready(int n_nodes, uint32_t nid, int want, int unsafe, int ms, const char *what)
+{
+    uint64_t t0 = now_ms();
+    for (;;) {
+        struct cluster_upgrade_status st;
+        if (prep_fetch_upgrade_status(n_nodes, &st) == 0) {
+            int ok = st.prepared_node == nid && (st.prepared_ready ? 1 : 0) == want &&
+                     (unsafe < 0 || (st.prepared_unsafe ? 1 : 0) == unsafe);
+            cupgrade_status_free(&st);
+            if (ok)
+                return;
+        }
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("prepare: timed out: %s", what);
+        usleep(100000);
+    }
+}
+
 static int prep_try_view(int i, struct view *v)
 {
     if (pids[i] <= 0 || stopped[i] || pports[i] <= 0)
@@ -40792,10 +40812,15 @@ static void scen_prepare(void)
         /* Immediately kill the Raft leader! */
         stop(cur_rl, SIGKILL);
 
-        /* Wait for a new Raft leader to take over and finish draining cand to READY. */
+        /* Wait for a new Raft leader to take over and finish draining cand to READY. The killed server comes back first:
+         * it holds replicas beside cand's, and READY is withheld while stopping cand would leave a volume at margin 0. */
         int new_rl = prep_find_raft_leader(5, 15000);
         if (new_rl == cur_rl)
             die("prepare: killed Raft leader still reported as leader");
+        start(cur_rl);
+        await_member_state(new_rl, ids[cur_rl], META_UP, 15000);
+        for (int k = 0; k < 6; k++)
+            await_isr(new_rl, vnames[k], 3, 20000, "full ISR after the Raft leader's restart");
         uint64_t t0 = now_ms();
         int ready = 0;
         while (now_ms() - t0 < 15000) {
@@ -40824,9 +40849,63 @@ static void scen_prepare(void)
                               NULL};
         if (compat_run_capture(av_c, out, sizeof out, err, sizeof err) != 0)
             die("prepare: phase 8 --cancel failed: %s", err);
-        start(cur_rl);
-        await_member_state(new_rl, ids[cur_rl], META_UP, 15000);
         printf("  phase 8 (Raft leader killed mid-prepare -> new leader resumes to READY): ok\n");
+    }
+
+    /* 8b. READY is withdrawn when a replica of one of N's volumes dies after the prepare was accepted: stopping N then
+     * would leave that volume at margin 0, which a fresh prepare refuses. It comes back with the replica. */
+    {
+        int cur_rl = prep_find_raft_leader(5, 10000);
+        int cand = (cur_rl + 1) % 5;
+        char pa[64], cid[32], out[1024] = {0}, err[1024] = {0};
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[cur_rl]);
+        snprintf(cid, sizeof cid, "%" PRIu32, ids[cand]);
+        const char *av_p[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--to", tsdbd_bin, "--for", "10m",
+                              "--secret-file", secret_path, NULL};
+        if (compat_run_capture(av_p, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: phase 8b prepare node %s failed: %s", cid, err);
+        prep_await_ready(5, ids[cand], 1, 0, 30000, "phase 8b: READY before the replica dies");
+
+        uint32_t victim = 0;
+        {
+            struct view v;
+            view(cur_rl, &v);
+            for (uint32_t i = 0; i < v.m.nvolumes && !victim; i++) {
+                const struct meta_volume *mv = &v.m.volumes[i];
+                if (!meta_replica(mv, ids[cand]))
+                    continue;
+                for (uint32_t j = 0; j < mv->nrep; j++)
+                    if (mv->rep[j].node != ids[cand] && mv->rep[j].node != ids[cur_rl]) {
+                        victim = mv->rep[j].node;
+                        break;
+                    }
+            }
+            view_free(&v);
+        }
+        if (!victim)
+            die("prepare: phase 8b found no volume of node %" PRIu32 " with a third replica", ids[cand]);
+        int vsrv = server_of(victim);
+        stop(vsrv, SIGTERM);
+        await_member_state(cur_rl, victim, META_DOWN, 20000);
+        /* A volume the dead replica led may move its leadership onto cand first; the duty drains it again, then the
+         * drained node reads not safe: a condition wait, never READY meanwhile. */
+        prep_await_ready(5, ids[cand], 0, 1, 40000, "phase 8b: READY withdrawn (not safe) with a replica down");
+
+        start(vsrv);
+        cur_rl = prep_find_raft_leader(5, 10000);
+        await_member_state(cur_rl, victim, META_UP, 15000);
+        for (int k = 0; k < 6; k++)
+            await_isr(cur_rl, vnames[k], 3, 20000, "full ISR after phase 8b restart");
+        prep_await_ready(5, ids[cand], 1, 0, 30000, "phase 8b: READY again with the replica back");
+
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[cur_rl]);
+        const char *av_c[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--cancel", "--secret-file", secret_path,
+                              NULL};
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        if (compat_run_capture(av_c, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: phase 8b --cancel failed: %s", err);
+        printf("  phase 8b (READY withdrawn while a replica of N's volume is down, back with it): ok\n");
     }
 
 #ifdef TSDB_EC
@@ -40911,6 +40990,86 @@ static void scen_prepare(void)
 /* P1 (E39, E40, §14.2): 3-node cluster, stop one node, bump its meta/NODE version (and separately strip version=),
  * restart -> refused with exit 1 naming path, both versions, and the maintenance window message (leaving NODE
  * byte-identical), while the remaining 2 nodes keep serving reads and writes cleanly; restoring NODE rejoins. */
+/* node prepare and the metadata group's voter majority: three servers, three voters, no volume. A voter that is down
+ * leaves two, so stopping another takes the group below a majority and no volume anywhere could change its ISR or renew a
+ * lease: the prepare is refused, naming the voter. With every voter up it is accepted and reaches READY; a voter that
+ * dies afterwards takes READY back, and it returns when the voter does. No volume exists, so the margins of the volumes
+ * cannot be what refuses (they would pass: the margin check of a node with no volume is empty). */
+static void scen_preparequorum(void)
+{
+    const char *cli_bin = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+    const char *tsdbd_bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+    scenario("preparequorum");
+    epoll_after_two = 1;
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned three = 3;
+    await_view(0, p_voters, &three, "three voters in preparequorum");
+
+    int rl = prep_find_raft_leader(3, 10000);
+    int cand = (rl + 1) % 3, victim = (rl + 2) % 3;
+    char pa[64], cid[32], out[1024] = {0}, err[1024] = {0};
+    snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[rl]);
+    snprintf(cid, sizeof cid, "%" PRIu32, ids[cand]);
+
+    stop(victim, SIGKILL);
+    await_member_state(rl, ids[victim], META_DOWN, 20000);
+    const char *av_p[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--to", tsdbd_bin, "--for", "10m",
+                          "--secret-file", secret_path, NULL};
+    int rc = compat_run_capture(av_p, out, sizeof out, err, sizeof err);
+    if (rc == 0)
+        die("preparequorum: prepare of voter %s succeeded with voter %" PRIu32 " down (2 of 3 would stop the group)",
+            cid, ids[victim]);
+    if (!strstr(out, "voters") && !strstr(err, "voters"))
+        die("preparequorum: the refusal does not name the voter majority: %s%s", out, err);
+    struct cluster_upgrade_status st;
+    if (prep_fetch_upgrade_status(3, &st) != 0)
+        die("preparequorum: UPGRADE_STATUS failed after the refusal");
+    uint32_t pn = st.prepared_node;
+    cupgrade_status_free(&st);
+    if (pn != 0)
+        die("preparequorum: the refusal left prepared_node=%" PRIu32, pn);
+    printf("  a prepare that would take the voters below a majority is refused\n");
+
+    start(victim);
+    rl = prep_find_raft_leader(3, 10000);
+    await_member_state(rl, ids[victim], META_UP, 20000);
+    /* the prepared node must not be the Raft leader for READY, so the roles follow the leader of this moment */
+    cand = (rl + 1) % 3;
+    victim = (rl + 2) % 3;
+    snprintf(cid, sizeof cid, "%" PRIu32, ids[cand]);
+    snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[rl]);
+    memset(out, 0, sizeof out);
+    memset(err, 0, sizeof err);
+    const char *av_q[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--to", tsdbd_bin, "--for", "10m",
+                          "--secret-file", secret_path, NULL};
+    rc = compat_run_capture(av_q, out, sizeof out, err, sizeof err);
+    if (rc != 0)
+        die("preparequorum: prepare of voter %s with every voter up failed: %s%s", cid, out, err);
+    prep_await_ready(3, ids[cand], 1, 0, 30000, "preparequorum: READY with every voter up");
+
+    stop(victim, SIGKILL);
+    await_member_state(rl, ids[victim], META_DOWN, 20000);
+    prep_await_ready(3, ids[cand], 0, 1, 10000, "preparequorum: READY withdrawn (not safe) with a voter down");
+    printf("  READY is withdrawn when a voter dies after the prepare was accepted\n");
+
+    start(victim);
+    rl = prep_find_raft_leader(3, 10000);
+    await_member_state(rl, ids[victim], META_UP, 20000);
+    prep_await_ready(3, ids[cand], 1, 0, 30000, "preparequorum: READY again with the voter back");
+    snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[rl]);
+    const char *av_c[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--cancel", "--secret-file", secret_path,
+                          NULL};
+    memset(out, 0, sizeof out);
+    memset(err, 0, sizeof err);
+    if (compat_run_capture(av_c, out, sizeof out, err, sizeof err) != 0)
+        die("preparequorum: --cancel failed: %s", err);
+    printf("  READY returns with the voter\n");
+}
+
 static void scen_statever(void)
 {
     scenario("statever");
@@ -45219,7 +45378,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"restore", scen_restore}, {"restoreec", scen_restoreec}, {"salvagebackup", scen_salvagebackup}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"restore", scen_restore}, {"restoreec", scen_restoreec}, {"salvagebackup", scen_salvagebackup}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

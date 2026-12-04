@@ -37,6 +37,10 @@ void cprepare_observe(const struct meta_state *sm);
 void cprepare_state_replaced(const struct meta_state *sm);
 void cprepare_duty(uint64_t now);
 void cprepare_reset(void);
-int cprepare_is_ready(const struct meta_state *sm, uint32_t raft_leader);
+/* State of the prepared member (Raft leader, cluster thread): CPREP_READY when it leads no volume, is not the Raft leader and
+ * stopping it keeps every margin and the voter majority; CPREP_UNSAFE when it is drained but that no longer holds (why[]
+ * says what: a replica or voter died after the prepare was accepted); CPREP_NONE otherwise or when none is prepared. */
+enum { CPREP_NONE = 0, CPREP_READY = 1, CPREP_UNSAFE = 2 };
+int cprepare_ready_state(const struct meta_state *sm, uint32_t raft_leader, uint64_t now, char *why, size_t wn);
 
 #endif /* TSDBD_CPREPARE_H */

@@ -1274,9 +1274,16 @@ a fresh heartbeat, fails stop on apply if `META_LEVEL < target`, and refuses sna
 `cluster_builds_mixed()` drives `tsdb_cluster_builds_mixed_seconds` (and `cluster_versions_mixed()` pauses R10
 conversions). `tsdb cluster node prepare PEER N --to FILE [--for 30m] [--cancel]` is a resumable Raft-leader duty
 (`server/cprepare.c`): it verifies `FILE --compat` (5 s timeout), checks no other node is prepared and every volume
-holding `N` retains margin `>= 1` in both tiers without `N`, drains `N`'s volume leaderships via R4 planned transfers,
+holding `N` retains margin `>= 1` in both tiers without `N` and, when `N` is a metadata voter, that the other voters (UP, `voter_ok`, core not dropped, heard fresh and answering the Raft leader) are still a majority (`cl_raft_quorum_without`), drains `N`'s volume leaderships via R4 planned transfers,
 hands off Raft leadership via `raft_transfer()`, keeps R4 leader balance (`server/balance.c`) off `N`, and clears
-automatically once `N` rejoins with a higher incarnation and returns to every ISR and stripe group (or at `until_ms`).
+automatically once `N` rejoins with a higher incarnation and returns to every ISR and stripe group (or at `until_ms`). READY
+(`UPGRADE_STATUS` byte 2) is re-evaluated at every status: while `N` still runs the incarnation the prepare began with, the
+margin and voter-majority checks of the admission must still pass, else it reads not-safe (byte 3, `prepared_unsafe`; byte 2
+stays 0 so an older CLI never prints READY). After a maintenance window (E39) `upgrade finish` records the triple the members
+run with `META_OP_COMPAT` (appended to the op list: no snapshot or entry magic change, proposed only once every non-`OUT`
+member has reported the new triple from its current incarnation; it ends any prepare, because a prepare is bound to the triple
+it was made under), and `upgrade check` / `node prepare` refuse with "window not finished" while an UP member runs another
+triple than the record.
 
 ### 14.2 A format change: the maintenance window (E39, E40)
 

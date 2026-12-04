@@ -760,7 +760,7 @@ CLUSTER_SCEN_3 := ecbasic ecslow ec16 ec8 ecgc ecdegraded unsettle reencode redu
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr ecrebuild ecwhole \
     nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
-    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade prepare statever clock backup restore restoreec salvagebackup
+    ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade prepare preparequorum statever clock backup restore restoreec salvagebackup
 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4: test-cluster-%: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO) $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
 	CRASHFS_SO=$(B)/libcrashfs.so OUTAGEFS_LIB=$(B)/liboutagefs.so TSDBD=$(TSDBD) $(if $(filter 4,$*),$(if $(filter 1,$(TSDB_TEST_HOOKS)),TSDBD_L2=$(or $(TSDBD_L2),$(B)/tsdbd-l2) ,),)TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) $(CLUSTER_SCEN_$*)
 test-cluster-4: $(if $(filter 1,$(TSDB_TEST_HOOKS)),$(B)/tsdbd-l2)
@@ -1667,8 +1667,10 @@ upgrade-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdbd-l2 $(B)/tsdb
 	$(MUT) --name upgrade-finish --uring --list "finishnocheck" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(TSDBD) \
 	    TSDBD_L2=$(B)/tsdbd-l2 TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ upgrade
 prepare-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
-	$(MUT) --name prepare --uring --list "preparenomargin preparetwo preparestayleader" -- env TSDB_CLUSTER_MUTANT=@M@ \
+	$(MUT) --name prepare --uring --list "preparenomargin preparetwo preparestayleader preparereadystale" -- env TSDB_CLUSTER_MUTANT=@M@ \
 	    TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ prepare
+	$(MUT) --name preparequorum --uring --list "preparenoquorum" -- env TSDB_CLUSTER_MUTANT=@M@ \
+	    TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ preparequorum
 
 # A server with a bug planted in the Raft log (the copy in src/raft is upstream's and stays unedited, so the mutant is
 # made here, from it, by sed): C2, the hard state (term and vote) saved without its fdatasync. test_cluster's powervote
@@ -3115,6 +3117,7 @@ upgrade-builds-test: upgrade-base upgrade-builds
 	tests/upgrade/builds.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
 upgrade-test-window: upgrade-base upgrade-builds $(B)/libtsdbclient.a
 	tests/upgrade/refuse.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
+	tests/upgrade/inplace.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
 	B=$(B) CC="$(CC)" LDLIBS="$(LDLIBS)" LIBTSDBCLIENT="$(B)/libtsdbclient.a" tests/upgrade/window.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
 upgrade-window-selftest: upgrade-base upgrade-builds $(B)/libtsdbclient.a
 	B=$(B) CC="$(CC)" LDLIBS="$(LDLIBS)" LIBTSDBCLIENT="$(B)/libtsdbclient.a" tests/upgrade/window_selftest.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"

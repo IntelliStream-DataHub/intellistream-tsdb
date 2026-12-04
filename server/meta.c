@@ -2077,6 +2077,15 @@ void meta_op_cluster_version(struct meta_entry *e, uint32_t level)
     op_end(e, st);
 }
 
+void meta_op_compat(struct meta_entry *e, const uint32_t triple[3])
+{
+    struct wr w;
+    size_t st = op_begin(e, &w, META_OP_COMPAT);
+    for (int i = 0; i < 3; i++)
+        put32(&w, triple[i]);
+    op_end(e, st);
+}
+
 void meta_op_node_prepare(struct meta_entry *e, uint32_t node_id, uint64_t until_ms, const uint32_t triple[3],
                           uint32_t by_node)
 {
@@ -3980,6 +3989,25 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
         m->level = v;
         return META_OK;
     }
+    case META_OP_COMPAT: {
+        uint32_t t[3];
+        for (int i = 0; i < 3; i++)
+            t[i] = get32(r);
+        if (r->bad)
+            return META_ERR_FORMAT;
+        if (!t[0] || !t[1] || !t[2])
+            return META_ERR_INVALID;
+        if (!memcmp(t, m->triple, sizeof t))
+            return META_ERR_STALE;
+        memcpy(m->triple, t, sizeof t);
+        /* A prepare is bound to the triple it was made under (the snapshot decoder and meta_check_step require
+         * prepared_triple == triple), and after a window no member is still being prepared for a rolling upgrade. */
+        m->prepared_node = 0;
+        m->prepared_until_ms = 0;
+        memset(m->prepared_triple, 0, sizeof m->prepared_triple);
+        m->prepared_by = 0;
+        return META_OK;
+    }
     case META_OP_NODE_PREPARE: {
         uint32_t node_id = get32(r);
         uint64_t until_ms = get64(r);
@@ -5380,8 +5408,10 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
     if (next->restore_gen < prev->restore_gen)
         FAIL("the restore generation went down");
     if (prev->initialised) {
-        if (next->triple[0] != prev->triple[0] || next->triple[1] != prev->triple[1] ||
-            next->triple[2] != prev->triple[2])
+        /* Only META_OP_COMPAT (`upgrade finish` after a maintenance window) changes it, and it ends any prepare. */
+        if ((next->triple[0] != prev->triple[0] || next->triple[1] != prev->triple[1] ||
+             next->triple[2] != prev->triple[2]) &&
+            (next->prepared_node || !next->triple[0] || !next->triple[1] || !next->triple[2]))
             FAIL("compat triple changed after INIT (%u/%u/%u -> %u/%u/%u)", prev->triple[0], prev->triple[1],
                  prev->triple[2], next->triple[0], next->triple[1], next->triple[2]);
     }
