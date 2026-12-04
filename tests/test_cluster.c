@@ -45162,7 +45162,9 @@ static void scen_salvagebackup(void)
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
-    th_watchdog("test_cluster", 1800);
+    /* For a whole group (make test-cluster-N): groups 3 and 4 take about 2000 s on the slowest test server, all honest.
+     * Below the limit of every CI job that runs one, so that a hang is reported here. */
+    th_watchdog("test_cluster", 3600);
     if (argc == 3 && !strcmp(argv[1], "hardslot-child"))
         return hardslot_child(argv[2]);
 #ifdef __linux__
