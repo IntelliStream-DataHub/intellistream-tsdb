@@ -33181,7 +33181,7 @@ static void scen_diskout(void)
              n0_nv0, n0_nv1, n0_h0, n0_h1);
     snprintf(pe0, sizeof pe0,
              "LD_PRELOAD=%s OUTAGEFS_ROOTS=%s OUTAGEFS_CTL=%s "
-             "TSDBD_TEST_HEALTH=read=250,write=350,recover=800,fast=400",
+             "TSDBD_TEST_HEALTH=read=250,write=350,recover=800,fast=400 TSDB_DRAIN_RATE_BPS=262144",
              so, n0_h0, ctl);
     xargs[0] = xa[0];
     penv[0] = pe0;
@@ -33193,6 +33193,8 @@ static void scen_diskout(void)
         xargs[i] = xa[i];
         if (i == 1)
             penv[i] = "TSDB_CHUNKSCRUB_TEST=interval_ms=200,mb_s=50";
+        if (i == 2) /* a drain that cannot finish in this test: `disk replace` must refuse it, `--force` must not */
+            penv[i] = "TSDB_DRAIN_RATE_BPS=4096";
     }
 
     int mports[ND] = {0};
@@ -33460,6 +33462,15 @@ static void scen_diskout(void)
     if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked out"))
         die("diskout: disk out h1 failed:\n%s", out);
 
+    /* The drain is paced (256 KiB/s) and has just begun: the store is OUT but still holds chunks nobody has copied.
+     * `disk replace` would destroy them (one margin lost on every object here), so it must refuse, and leave h1 OUT. */
+    snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --secret-file %s", p0, ids[0], hex_h1,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0 || !strstr(out, "disk replace: store") || !strstr(out, "still"))
+        die("diskout: `disk replace` of h1 while it drains was not refused (or not with the reason):\n%s", out);
+    if (disk_meta_state(0, ids[0], dm_h1.store_id) == META_STORE_DESTROYED)
+        die("diskout: h1 was destroyed by a refused `disk replace` (replacenodrain!)");
+
     for (uint64_t t0 = now_ms();
          count_chunk_files_in(n0_h1, ec_num) > 0 || count_chunk_files_in(n0_h0, ec_num) < h1_before_drain;
          usleep(200000)) {
@@ -33472,6 +33483,19 @@ static void scen_diskout(void)
         die("diskout: readable `disk out` h1 read %" PRId64 " peer bytes (expected 0 local drain)",
             peer_rd_after_drain - peer_rd_before_drain);
     printf("  5. CLI `disk out` on readable h1 drained %d chunks locally to new h0 (0 peer bytes)\n", h1_before_drain);
+
+    /* Once the node reports the drain done (a heartbeat after the last chunk moved), the same command goes through. */
+    for (uint64_t t0 = now_ms();; usleep(250000)) {
+        snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --secret-file %s", p0, ids[0], hex_h1,
+                 secret_path);
+        if (cli_run(args, NULL, out, sizeof out) == 0 && strstr(out, "marked destroyed for replacement"))
+            break;
+        if (now_ms() - t0 > 30000)
+            die("diskout: `disk replace` of the drained h1 was still refused after 30 s:\n%s", out);
+    }
+    if (count_chunk_files_in(n0_h1, ec_num) != 0)
+        die("diskout: `disk replace` of h1 was accepted with chunks left on it");
+    printf("  5b. `disk replace` refused h1 while it drained, accepted it once drained\n");
 
     /* ---- 6. Fast disk OUT rebuilds log replicas onto sibling NVMe while HDD chunk store serves reads ---- */
     /* Find a volume replicated on node 0 (pick whichever of do42 / dotwin sits on nv0 or nv1). */
@@ -33563,6 +33587,27 @@ static void scen_diskout(void)
              secret_path);
     if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "class set to hdd"))
         die("diskout: disk class restore hdd failed:\n%s", out);
+
+    /* `disk replace --force` destroys an OUT store that is still draining (the operator's call: the drain cannot
+     * finish, or the disk is going anyway). n2's drain is held at 4 KiB/s, so it cannot finish. */
+    if (count_chunk_files_in(peer_hd[2], ec_num) == 0)
+        die("diskout: no chunks on n2 hd to drain");
+    snprintf(args, sizeof args, "cluster disk out %s %" PRIu32 " %s --secret-file %s", p0, ids[2], hex_n2_hd,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked out"))
+        die("diskout: disk out n2 hd failed:\n%s", out);
+    snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --secret-file %s", p0, ids[2], hex_n2_hd,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) == 0 || !strstr(out, "--force"))
+        die("diskout: `disk replace` of n2 hd while it drains was not refused with the --force hint:\n%s", out);
+    snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --force --secret-file %s", p0, ids[2],
+             hex_n2_hd, secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked destroyed for replacement"))
+        die("diskout: `disk replace --force` of the draining n2 hd failed:\n%s", out);
+    for (uint64_t t0 = now_ms(); disk_meta_state(0, ids[2], dm_n2_hd.store_id) != META_STORE_DESTROYED; usleep(100000))
+        if (now_ms() - t0 > 15000)
+            die("diskout: n2 hd did not become META_STORE_DESTROYED after --force");
+    printf("  7b. `disk replace` refused n2 hd while it drained; --force destroyed it\n");
 
     /* Replace OUT fast disk nv_old_path with a fresh NVMe, then change active fast disk nv_new_path to hdd:
      * target_vol's log replica must be set aside from the newly-HDD disk and rebuilt onto the fresh NVMe. */

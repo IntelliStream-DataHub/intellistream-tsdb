@@ -1462,6 +1462,8 @@ diskout-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/liboutagefs.so
 	@$(if $(EC_OBJ),true,echo "diskout-mutants: this build has no erasure codec (NO_EC=1): diskout skips, nothing to plant"; false)
 	$(MUT) --name diskout --uring --list "devoutnohold rebuildtofast damagenoout" -- env TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb OUTAGEFS_LIB=$(B)/liboutagefs.so ./$(B)/test_cluster @D@ diskout
+	$(MUT) --name diskout_replace --uring --list "replacenodrain" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb OUTAGEFS_LIB=$(B)/liboutagefs.so ./$(B)/test_cluster @D@ diskout
 # R13 (r13-adopt) server disk adoption mutants (TSDB_DISKS_MUTANT): adoptheard, adoptlogdir, adoptnorebind
 adopt-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
 	@$(if $(EC_OBJ),true,echo "adopt-mutants: this build has no erasure codec (NO_EC=1): adopt skips, nothing to plant"; false)

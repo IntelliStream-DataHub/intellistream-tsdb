@@ -135,8 +135,9 @@ static const char cl_help[] =
     "                      rejoins every ISR and stripe group, on --cancel, or at expiry.\n"
     "  disk out PEER NODE STORE  mark store STORE (32 hex chars) on NODE out immediately; readable chunk stores\n"
     "                      drain locally onto sibling capacity stores, failed stores rebuild locally or elsewhere.\n"
-    "  disk replace PEER NODE STORE  mark an OUT or DOWN store destroyed so a newly initialised replacement disk\n"
-    "                      at the same path takes its uses (a disk with a new path: restart tsdbd with it).\n"
+    "  disk replace PEER NODE STORE [--force]  mark an OUT or DOWN store destroyed so a newly initialised\n"
+    "                      replacement disk at the same path takes its uses (a disk with a new path: restart tsdbd\n"
+    "                      with it). Refused while the store is still draining its chunks (--force: destroy it anyway).\n"
     "  disk class PEER NODE STORE nvme|ssd|hdd  change store STORE's recorded class and drain/move data that no\n"
     "                      longer belongs on that class.\n"
     "  volume add PEER NAME  a replicated volume called NAME on N servers (the cluster's --replication by default).\n"
@@ -313,8 +314,11 @@ static const char help_disk_out[] =
     "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
 
 static const char help_disk_replace[] =
-    "usage: tsdb cluster disk replace PEER NODE STORE --secret-file F\n"
+    "usage: tsdb cluster disk replace PEER NODE STORE [--force] --secret-file F\n"
     "\n"
+    "  Wait until a readable store that `disk out` is emptying has finished (the node logs `local drain of OUT store\n"
+    "  ... complete; store retired`): destroying it earlier loses the chunks that are not copied yet, one margin of\n"
+    "  every object on it. The command refuses an OUT store that is still draining; --force destroys it anyway.\n"
     "  Mark an OUT or DOWN store STORE (32 hex chars) on NODE destroyed so a newly initialised disk at that path\n"
     "  is adopted and takes its uses. A running tsdbd adopts a disk only at the same configured --disk path;\n"
     "  a replacement with another path (a /dev/disk/by-id name holds the drive's serial) is put in service by\n"
@@ -613,12 +617,13 @@ static const char help_online[] =
 static const char help_replace[] =
     "usage: tsdb cluster replace PEER OLD NEW --secret-file F\n"
     "       tsdb cluster replace PEER OLD --cancel --secret-file F\n"
-    "       tsdb cluster replace PEER NODE STORE --secret-file F\n"
+    "       tsdb cluster replace PEER NODE STORE [--force] --secret-file F\n"
     "\n"
     "  zpool-style unified replacement for nodes and disks:\n"
     "    OLD NEW      move all log replicas and stripe positions of OLD directly onto NEW (`node replace`).\n"
     "    OLD --cancel cancel an in-progress node replacement (`node replace --cancel`).\n"
-    "    NODE STORE   mark an OUT or DOWN disk store (32 hex chars) on NODE destroyed for adoption (`disk replace`).\n"
+    "    NODE STORE   mark an OUT or DOWN disk store (32 hex chars) on NODE destroyed for adoption (`disk replace`);\n"
+    "                 refused while the store still drains its chunks, unless --force.\n"
     "                 A running tsdbd adopts the new disk only at the same --disk path; with another path, change the\n"
     "                 --disk entry and restart tsdbd.\n"
     "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
@@ -3041,6 +3046,7 @@ struct cl_ctx {
     int have_set_ver;
     uint32_t bal_flags;
     uint32_t salvage_flags;
+    uint32_t disk_replace_flags;
     char salvage_dir[META_BACKUP_DIR_MAX];
     uint8_t salvage_has_uuid;
     uint8_t salvage_uuid[16];
@@ -4369,6 +4375,31 @@ static int enc_disk_op(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req
     if (parse_store_hex(ctx->pos[2], sid) != 0)
         return 2;
     *req_len = cluster_disk_op_encode(node, sid, req);
+    return 0;
+}
+
+static int parse_flag_disk_replace(struct cl_ctx *ctx, int argc, char **argv, int *idx)
+{
+    (void)argc;
+    if (strcmp(argv[*idx], "--force") == 0) {
+        ctx->disk_replace_flags |= CLUSTER_DISK_REPLACE_FORCE;
+        return 1;
+    }
+    return 0;
+}
+
+static int enc_disk_replace(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    if (cap < 24)
+        return 1;
+    ctx->peer = ctx->pos[0];
+    uint32_t node = 0;
+    uint8_t sid[16];
+    if (num("NODE", ctx->pos[1], &node) != 0)
+        return 2;
+    if (parse_store_hex(ctx->pos[2], sid) != 0)
+        return 2;
+    *req_len = cluster_disk_replace_encode(node, sid, ctx->disk_replace_flags, req);
     return 0;
 }
 
@@ -6469,7 +6500,7 @@ static int enc_replace(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unuse
     int argc = ctx->raw_argc;
     char **argv = ctx->raw_argv;
     const char *secret_file = NULL;
-    int cancel = 0;
+    int cancel = 0, disk_force = 0;
     const char *pos[4];
     int npos = 0;
 
@@ -6480,6 +6511,8 @@ static int enc_replace(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unuse
             secret_file = argv[++i];
         } else if (!strcmp(argv[i], "--cancel")) {
             cancel = 1;
+        } else if (!strcmp(argv[i], "--force")) {
+            disk_force = 1;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "tsdb cluster replace: unknown option '%s'\n", argv[i]);
             return 2;
@@ -6514,7 +6547,7 @@ static int enc_replace(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unuse
         uint8_t sid[16];
         if (strlen(pos[2]) == 32 && parse_hex16(pos[2], sid) == 0) {
             op = CLUSTER_OP_DISK_REPLACE;
-            rlen = cluster_disk_op_encode(node_a, sid, req);
+            rlen = cluster_disk_replace_encode(node_a, sid, disk_force ? CLUSTER_DISK_REPLACE_FORCE : 0, req);
         } else {
             uint32_t node_b = 0;
             if (num("NEW", pos[2], &node_b) != 0) {
@@ -6594,7 +6627,8 @@ static const struct cl_verb cl_verbs[] = {
      parse_flag_node_prepare, enc_node_prepare, prt_text_reply, help_node_prepare},
     {{"disk", "out", NULL}, 2, 3, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_DISK_OUT, 30000, NULL, enc_disk_op,
      prt_text_reply, help_disk_out},
-    {{"disk", "replace", NULL}, 2, 3, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_DISK_REPLACE, 30000, NULL, enc_disk_op,
+    {{"disk", "replace", NULL}, 2, 3, 3, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_DISK_REPLACE, 30000, parse_flag_disk_replace,
+     enc_disk_replace,
      prt_text_reply, help_disk_replace},
     {{"disk", "class", NULL}, 2, 4, 4, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_DISK_CLASS, 30000, NULL, enc_disk_class,
      prt_text_reply, help_disk_class},

@@ -282,6 +282,8 @@ tsdb cluster online  192.0.2.11:7071 4 --secret-file /etc/tsdb/cluster.secret
 
 # Replace a dead HDD on node 4 (find its 32-hex STORE id from `status disks --json` or `disk show`):
 tsdb cluster disk out 192.0.2.11:7071 4 <32-hex-STORE> --secret-file /etc/tsdb/cluster.secret
+# If the old drive still reads, it is now being copied to the node's other disks. Wait for the node's log line
+# "local drain of OUT store ... complete; store retired" before the next steps ("replace" refuses until then).
 # Swap the physical drive, initialize it on node 4:
 #   tsdb disk init /dev/disk/by-id/ata-NEW-DRIVE:hdd
 tsdb cluster replace 192.0.2.11:7071 4 <32-hex-STORE> --secret-file /etc/tsdb/cluster.secret

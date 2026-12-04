@@ -6462,6 +6462,26 @@ int cluster_disk_op_decode(const uint8_t *p, size_t n, uint32_t *node, uint8_t s
     return 0;
 }
 
+size_t cluster_disk_replace_encode(uint32_t node, const uint8_t store_id[16], uint32_t flags, uint8_t *out)
+{
+    size_t n = cluster_disk_op_encode(node, store_id, out);
+    if (flags == 0)
+        return n;
+    for (int j = 0; j < 4; j++)
+        out[n + j] = (uint8_t)(flags >> (8 * j));
+    return n + 4;
+}
+
+int cluster_disk_replace_decode(const uint8_t *p, size_t n, uint32_t *node, uint8_t store_id[16], uint32_t *flags)
+{
+    if (!p || (n != 20 && n != 24))
+        return -1;
+    *flags = n == 24 ? le32(p + 20) : 0;
+    if (*flags & ~(uint32_t)CLUSTER_DISK_REPLACE_FORCE)
+        return -1;
+    return cluster_disk_op_decode(p, 20, node, store_id);
+}
+
 size_t cluster_disk_class_encode(uint32_t node, const uint8_t store_id[16], uint8_t disk_class, uint8_t *out)
 {
     cluster_disk_op_encode(node, store_id, out);
@@ -12611,6 +12631,27 @@ static int cl_vol_store_id(uint32_t node, uint32_t vol, uint64_t now, uint8_t st
 }
 
 int cl_heard_fresh(uint32_t id, uint64_t now) { return heard_fresh(id, now); }
+
+/* Whether NODE, heard fresh, still reports STORE as being emptied locally (1) or has not yet reported it as OUT (2),
+ * which is the moment right after `disk out`: the node takes the new state from the metadata a heartbeat later. A
+ * node that is not heard, or reports no such store, has nothing to drain that the leader could know of. */
+int cl_disk_drain_busy(uint32_t node, const uint8_t store_id[16], uint64_t now)
+{
+    if (!heard_fresh(node, now))
+        return 0;
+    struct heard *h = heard_get(node);
+    const struct hbs_disks *hd = h ? creport_heard_get(&h->ext, HBS_DISKS) : NULL;
+    if (!hd)
+        return 0;
+    for (uint32_t j = 0; j < hd->ndisks; j++) {
+        if (memcmp(hd->disks[j].store_id, store_id, 16) != 0)
+            continue;
+        if (hd->disks[j].state != META_STORE_OUT)
+            return 2;
+        return (hd->disks[j].dev_flags & HBS_DISK_DF_DRAINING) ? 1 : 0;
+    }
+    return 0;
+}
 
 const struct meta_state *cl_view_meta(void) { return view_state(); }
 

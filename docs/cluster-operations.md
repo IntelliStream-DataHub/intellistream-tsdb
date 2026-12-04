@@ -378,8 +378,8 @@ To decommission a healthy server permanently:
 Every `--disk` is its own fault domain. A failed data disk stops only what lives on that disk — the `tsdbd` process keeps serving its other disks and volumes. Only a failure of `--state-dir` (or process-wide files) exits `tsdbd`.
 
 - **Capacity disk (`hdd`)**: an I/O error, `ENOSPC`, or an `O_DIRECT` probe stalled past `disk_stall_s` (`10 s` default) marks only that store `down`. Puts go to the server's other healthy HDDs, reads decode missing shards from surviving stripe positions, and the server continues leading volumes. After `failstop_out_s` (`60 s`) or `tsdb cluster disk out`, its chunks rebuild locally onto sibling HDDs below their fill mark (never onto NVMe), or its stripe positions move elsewhere if sibling HDDs are full.
-  - When a store is still readable (for example, preemptive replacement on SMART errors), `tsdb cluster disk out PEER NODE STORE --secret-file F` drains its chunks locally onto sibling HDDs (`0` peer decode bytes).
-  - Run `tsdb cluster disk replace PEER NODE STORE --secret-file F` to mark the old `out`/`down` store `destroyed`, swap in the replacement drive, format and run `tsdb disk init PATH:hdd` as the `tsdb` user, and restart `tsdbd` (or let `tsdbd` adopt the new disk automatically if already running at the same path).
+  - When a store is still readable (for example, preemptive replacement on SMART errors), `tsdb cluster disk out PEER NODE STORE --secret-file F` drains its chunks locally onto sibling HDDs (`0` peer decode bytes). **Wait until the drain has finished** before you replace the disk. It copies the whole disk at the paced `balance_mb_s` rate, so a big disk takes hours or a day. The server tells you when it is done: the log line `local drain of OUT store ... complete; store retired` on that node (`journalctl -u tsdbd-cluster@NODE`), after which no `*.chunk` file is left in the disk's `chunks/` directory. A chunk that is not copied yet exists nowhere else on that server: replacing early drops one margin of every object on the disk, and where that margin is gone, the object becomes unreadable.
+  - Run `tsdb cluster disk replace PEER NODE STORE --secret-file F` to mark the old `out`/`down` store `destroyed`, swap in the replacement drive, format and run `tsdb disk init PATH:hdd` as the `tsdb` user, and restart `tsdbd` (or let `tsdbd` adopt the new disk automatically if already running at the same path). The command refuses a readable `out` store that is still draining and says so; `--force` destroys it anyway, for when the drain cannot finish (no room on the sibling disks) or the drive is dying faster than it drains. A store that is `down` (unreadable) has nothing to drain and is replaced at once.
 - **Fast disk (`nvme`, `ssd`)**: an error fail-stops only the log replicas on that disk (or resigns after `disk_stall_s` on a hang). Leaders fail over immediately, followers leave their ISRs, and **the server's HDD chunk stores keep serving** reads, puts, scrubs, and rebuild sources. After `rebuild_after_s` (or `tsdb cluster disk out`), the lost log replicas rebuild as learners onto another fast disk of the same server (if room below `young_move_pct` = `80%`) or another compute-capable server. If it was the server's last fast disk, the server becomes storage-only until you run `disk replace` and initialize a new fast disk.
 - **Adding hard drives to all-flash servers**: initialize the new drives with `tsdb disk init /hddN/tsdb:hdd`, add them to `storage.disks` (and `ReadWritePaths=`), and restart `tsdbd` one server at a time. Existing chunks on NVMe drain locally onto the new hard drives (paced by `balance_mb_s`). Volumes show `mixed_stripe_class` until all servers in the stripe finish draining.
 - **Changing a disk's recorded class**: use `tsdb cluster disk class PEER NODE STORE (nvme|ssd|hdd) --secret-file F` to update a store's class in metadata and drain/move any data that no longer belongs on that class.
@@ -389,7 +389,7 @@ Every `--disk` is its own fault domain. A failed data disk stops only what lives
   3. Run `tsdb cluster node replace PEER OLD NEW --secret-file F`. `NEW` rewrites each adopted disk's `DISK` metadata to its own identity, reconciles chunk stores via two-way `CHUNK_LIST` without copying intact chunks, and rebuilds log replicas (`v<N>.stale-<rid>` is set aside).
   4. Once `NEW` is healthy and `OLD` is `out`, declare `OLD` `destroyed` (`tsdb cluster node destroyed PEER OLD --secret-file F`) and remove `--adopt` (`cluster.adopt`) from `NEW`'s configuration before the next restart.
 
-The runnable block below marks a healthy chunk-holding HDD `out` (draining its chunks locally to a sibling HDD), retires it with `disk replace`, wipes and re-initializes the disk with `tsdb disk init`, and restarts `tsdbd` to adopt the replacement drive:
+The runnable block below marks a healthy chunk-holding HDD `out` (draining its chunks locally to a sibling HDD), waits until the drain has finished, retires it with `disk replace`, wipes and re-initializes the disk with `tsdb disk init`, and restarts `tsdbd` to adopt the replacement drive:
 
 <!-- runbook dead-disk -->
 ```sh
@@ -433,12 +433,19 @@ for cand in "$D/n1/hdd0" "$D/n1/hdd1"; do
 done
 
 build/tsdb cluster disk out "$(peer 1)" 1 "$store" --secret-file "$D/secret"
-for _ in $(seq 150); do
-    if [ "$(find "$disk_dir/chunks" -type f 2>/dev/null | wc -l)" -eq 0 ]; then
+
+# Wait for the drain to finish: no .chunk file is left and the server says the store is retired.
+# (On a real disk this takes as long as copying it: hours for a big one. Never replace before it is done.)
+drained=0
+for _ in $(seq 300); do
+    if [ "$(find "$disk_dir/chunks" -name '*.chunk' -type f 2>/dev/null | wc -l)" -eq 0 ] && \
+       grep -q 'complete; store retired' "$D/n1/log"; then
+        drained=1
         break
     fi
     sleep 0.2
 done
+[ "$drained" = 1 ] || { echo "the drain of $disk_dir did not finish" >&2; false; }
 
 build/tsdb cluster disk replace "$(peer 2)" 1 "$store" --secret-file "$D/secret"
 wait_for 2 "disk node 1 store $store .* state destroyed"
@@ -723,12 +730,15 @@ order="$order $raft_lead"
 for n in $order; do
     ctl=$(for k in 1 2 3; do [ "$k" != "$n" ] && { echo "$k"; break; }; done)
     build/tsdb cluster node prepare "$(peer "$ctl")" "$n" --to build/tsdbd --for 30m --secret-file "$D/secret"
+    ready=0
     for _ in $(seq 150); do
         if build/tsdb cluster upgrade status "$(peer "$ctl")" --secret-file "$D/secret" | grep -q 'READY'; then
+            ready=1
             break
         fi
         sleep 0.2
     done
+    [ "$ready" = 1 ] || { echo "node $n did not become READY for the upgrade" >&2; false; }
     build/tsdb cluster upgrade status "$(peer "$ctl")" --secret-file "$D/secret"
 
     pid=$(cat "$D/n$n/pid")
@@ -746,16 +756,19 @@ for n in $order; do
     echo $! > "$D/n$n/pid"
     wait_port "$n"
 
+    rejoined=0
     for _ in $(seq 150); do
         st=$(status "$ctl" 2>/dev/null || true)
         ust=$(build/tsdb cluster upgrade status "$(peer "$ctl")" --secret-file "$D/secret" 2>/dev/null || true)
         if printf '%s\n' "$st" | grep -qE "^member $n up " && \
            printf '%s\n' "$st" | grep -q '^volume 1 name plant .* isr 1,2,3 ' && \
            printf '%s\n' "$ust" | grep -q '^prepared:        -$'; then
+            rejoined=1
             break
         fi
         sleep 0.2
     done
+    [ "$rejoined" = 1 ] || { echo "node $n did not rejoin every volume after the upgrade" >&2; false; }
 done
 
 build/tsdb cluster upgrade finish "$(peer 1)" --secret-file "$D/secret"

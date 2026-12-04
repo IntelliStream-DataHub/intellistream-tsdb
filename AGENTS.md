@@ -840,7 +840,10 @@ cgroup, so `nice` does not keep your work out of its way.
   `min_isr`); operator admin ops `CLUSTER_OP_DISK_OUT=23` (readable chunk stores drain locally via `r13-lmove`),
   `CLUSTER_OP_DISK_REPLACE=24` (marks `DESTROYED` and adopts newly initialised replacement disk on a background worker),
   `CLUSTER_OP_DISK_CLASS=25` (`STORE_CLASS`, triggering drains/rebuilds) exposed as `tsdb cluster disk out|replace|class`
-  in `tools/cluster-cli.c`. Tests: `test_cluster diskout`, `test_sreconcile` (`test_out_no_room_parking`),
+  in `tools/cluster-cli.c`. `disk replace` refuses an OUT store whose node, heard fresh, still reports a local drain (`HBS_DISK_DF_DRAINING`) or
+  has not yet reported the store OUT (`cl_disk_drain_busy`): destroying it would drop the chunks not copied yet; `--force`
+  (a flags word, body 24 bytes; `cluster_disk_replace_encode`) destroys it anyway, a DOWN or unheard store is replaced at
+  once; `test_cluster diskout` (steps 5b, 7b, mutant `replacenodrain` in `make diskout-mutants`). Tests: `test_cluster diskout`, `test_sreconcile` (`test_out_no_room_parking`),
   `test-cluster-cli`, `make diskout-mutants` (`TSDB_DISKS_MUTANT`: `devoutnohold rebuildtofast damagenoout`).
   R13 `r13-adopt` (E54, `docs/design-cluster-data.md` §15.6, `PLAN.md` D20): `tsdbd --adopt OLD` (`cluster.adopt` in
   `server/tsdbd_keys.h` and `docs/config.md`) accepts `OLD`'s disks at startup as pending adoption (holding their

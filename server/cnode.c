@@ -570,10 +570,10 @@ void cnode_disk_out_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, si
 
 void cnode_disk_replace_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
 {
-    uint32_t node = 0;
+    uint32_t node = 0, flags = 0;
     uint8_t sid[16];
-    if (cluster_disk_op_decode(body, n, &node, sid) != 0) {
-        reply(conn, reqid, META_ERR_INVALID, "disk replace: a body of 20 bytes is expected (got %zu)", n);
+    if (cluster_disk_replace_decode(body, n, &node, sid, &flags) != 0) {
+        reply(conn, reqid, META_ERR_INVALID, "disk replace: a body of 20 or 24 bytes is expected (got %zu)", n);
         return;
     }
     const struct meta_state *sm = cl_meta();
@@ -601,6 +601,19 @@ void cnode_disk_replace_admin(uint64_t conn, uint32_t reqid, const uint8_t *body
         reply(conn, reqid, META_ERR_STATE,
               "disk replace: store %s on node %" PRIu32 " is up (mark it out first with `disk out`)", hex, node);
         return;
+    }
+    /* A readable store that is still being emptied holds chunks nobody else has copied yet: destroying it now drops
+     * one margin of every object on it (and loses the object where the margin is gone). Wait for the drain, or
+     * --force. A store that is down or not heard has no drain the leader could wait for. */
+    if (d->state == META_STORE_OUT && !(flags & CLUSTER_DISK_REPLACE_FORCE) && !cnode_mutant("replacenodrain")) {
+        int busy = cl_disk_drain_busy(node, sid, cl_now_ns());
+        if (busy) {
+            reply(conn, reqid, META_ERR_STATE,
+                  "disk replace: store %s on node %" PRIu32 " is still %s: wait for the log line \"local drain of OUT "
+                  "store ... complete; store retired\" on that node, or pass --force to destroy it now",
+                  hex, node, busy == 1 ? "draining its chunks onto the other disks" : "being marked out by the node");
+            return;
+        }
     }
     struct meta_entry e;
     meta_entry_init(&e);
