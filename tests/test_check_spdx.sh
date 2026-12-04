@@ -109,5 +109,57 @@ expect "an Apache Python file importing the embedded wheel by name" 1 "depends o
 fresh; printf '/* %s */\n#include "tsdb_client.h"\n#include "tsdb.h"\n' "$G" > "$t/src/uses_client.c"; restage
 expect "AGPL code including Apache headers" 0
 
+# a copy of the tree inside an ignored directory of another repository (tools/release-gates.sh extracts one into
+# build-release/): git lists nothing there, which made the check say "ok" about no file at all
+fresh
+nest=$scratch/nest
+rm -rf "$nest"; mkdir -p "$nest"
+(cd "$nest" && git init -q . && printf 'sub/\n' > .gitignore && git add -A) > /dev/null 2>&1
+mkdir -p "$nest/sub"; cp -a "$t/." "$nest/sub/"; rm -rf "$nest/sub/.git"
+printf 'int x;\n' > "$nest/sub/src/nolic.c"
+(cd "$nest/sub" && bash tools/check-spdx.sh) > "$scratch/out" 2>&1
+[ $? != 0 ] || bad "a tree with a file without a line, inside an ignored directory of another repository: passed"
+grep -q "src/nolic.c: no SPDX" "$scratch/out" || bad "nested ignored tree: no message about src/nolic.c: $(head -n 3 "$scratch/out")"
+rm "$nest/sub/src/nolic.c"
+(cd "$nest/sub" && bash tools/check-spdx.sh) > "$scratch/out" 2>&1 || bad "the nested ignored tree, correct: $(head -n 3 "$scratch/out")"
+
+# a repository that lists no file at all is a failure, never "ok"
+fresh; printf '*\n' > "$t/.gitignore"
+(cd "$t" && git rm -rq --cached . && git add -A) > /dev/null 2>&1
+(cd "$t" && bash tools/check-spdx.sh) > "$scratch/out" 2>&1
+[ $? != 0 ] || bad "a repository with nothing to check passed"
+grep -q "no files to check" "$scratch/out" || bad "nothing to check: no message: $(head -n 3 "$scratch/out")"
+
+# tools/check-version.sh has the same listing of the Cargo.lock files
+vt=$scratch/vt
+rm -rf "$vt"; mkdir -p "$vt"
+# (a copy of the files, not git archive: inside the gate's own archive copy git would answer for the outer repository)
+if (cd "$top" && tar -c --exclude=target --exclude=node_modules --exclude=.git \
+    VERSION include/tsdb.h client connectors tools/check-version.sh tests/integration/rust/Cargo.lock) \
+    2> /dev/null | tar -x -C "$vt" 2> /dev/null; then
+    cp "$top/tools/check-version.sh" "$vt/tools/check-version.sh"
+    mkdir -p "$vt/build"
+    v=$(tr -d ' \n' < "$vt/VERSION")
+    for b in tsdbd tsdb; do printf '#!/bin/sh\necho "%s %s (stub)"\n' "$b" "$v" > "$vt/build/$b"; chmod +x "$vt/build/$b"; done
+    vnest=$scratch/vnest
+    rm -rf "$vnest"; mkdir -p "$vnest"
+    (cd "$vnest" && git init -q . && printf 'sub/\n' > .gitignore) > /dev/null 2>&1
+    cp -a "$vt" "$vnest/sub"
+    (cd "$vnest/sub" && sh tools/check-version.sh build) > "$scratch/out" 2>&1 || bad "check-version, nested correct tree: $(head -n 3 "$scratch/out")"
+    python3 -I - "$vnest/sub/client/rust/Cargo.lock" <<'PY'
+import re, sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+t2 = re.sub(r'(name = "intellistream-tsdb-client"\nversion = )"[^"]*"', r'\1"0.0.1"', t)
+assert t != t2
+open(p, "w", encoding="utf-8").write(t2)
+PY
+    (cd "$vnest/sub" && sh tools/check-version.sh build) > "$scratch/out" 2>&1
+    [ $? != 0 ] || bad "check-version: a stale Cargo.lock in an ignored nested copy of the tree passed"
+    grep -q "client/rust/Cargo.lock" "$scratch/out" || bad "check-version: no message about the stale lock: $(head -n 3 "$scratch/out")"
+else
+    echo "test_check_spdx: skipped the check-version part (the files are not there)"
+fi
+
 [ $fail = 0 ] && echo "ok: check-spdx finds what it must"
 exit $fail

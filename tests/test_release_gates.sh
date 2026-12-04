@@ -1,13 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Self-test for tools/release-gates.sh and tools/check-release-ops.sh:
+# Self-test for tools/release-gates.sh and tools/check-release-ops.sh, with real runs (make test-release-gates; minutes):
 #   (a) Short real run via git archive writes a valid 9-column manifest line.
 #   (b) --status same commit vs different commit refusal, dropnemesis --check refusal,
 #       missing soak.sh refusal, --no-archive commit/dirty checks, and missing make target refusal.
-#   (c) Double failure (seed 1 -> seed 2 -> seed 3) + --resume skips passed and reruns failed;
+#   (c) An exit 1 stays failed and is never rerun, --waive, --resume skips passed and runs the waived one again;
 #       parallel LANES=2 URING_LANES=1 with 3 runs; SIGTERM cleanup leaves zero orphan processes.
 #   (d) tools/check-release-ops.sh on a synthetic --root passes when complete, fails naming
 #       missing alert rule (p4-rules) and missing runbook + owning step when removed.
+# The rules of the runner on a stub repository (what counts as a pass, never rerunning an exit 1, waivers, attempts,
+# paths, stale binaries, the soak) are tests/test_release_gates_rules.sh, which `make test` runs in seconds.
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -104,8 +106,13 @@ echo "test_release_gates: (a) ok"
 
 echo "=== (b) --status, commit mismatch refusal, dropnemesis, soak, missing target, --no-archive ==="
 STATUS_A=$(RELEASE_SET=kill RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
-    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_A" --status)
+    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_A" --seconds 15 --status)
 printf '%s\n' "$STATUS_A"
+# the run was 15 s long: against the full 300 s plan it does not count (a short run must not pass for a long one)
+STATUS_A_FULL=$(RELEASE_SET=kill RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
+    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_A" --status)
+printf '%s\n' "$STATUS_A_FULL" | grep -q "0 passed, 0 failed, 1 remaining" \
+    || fail "(b) a 15 s run counted against the plan of the release set's own duration: $STATUS_A_FULL"
 printf '%s\n' "$STATUS_A" | grep -q "1 passed, 0 failed, 0 remaining" \
     || fail "(b) --status did not show '1 passed, 0 failed, 0 remaining': $STATUS_A"
 
@@ -183,34 +190,60 @@ if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
 fi
 echo "test_release_gates: (b) ok"
 
-echo "=== (c1) double failure (seed 1 -> 2 -> 3) + --resume skips passed ==="
+echo "=== (c1) an exit 1 stays failed (never rerun), --waive, --resume skips passed and runs the waived one again ==="
 GATE_C="$WORK_DIR/gate-c"
 cp -a "$GATE_A" "$GATE_C"
+c_run() { # args of release-gates: kill and partition, one lane
+    env RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta SECONDS=10 LANES=1 GATE_MACHINE=test \
+        bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" "$@"
+}
+c_rows() { grep -c "jc:partition:replicas=3:meta" "$GATE_C/manifest.tsv" || true; }
 
-for attempt in 1 2; do
-    set +e
-    TSDBD=/bin/false RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta SECONDS=10 \
-        LANES=1 GATE_MACHINE=test \
-        bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" --resume \
-        >"$WORK_DIR/fail_run_${attempt}.out" 2>&1
-    FAIL_RC=$?
-    set -e
-    [ "$FAIL_RC" -ne 0 ] || fail "(c1) simulated failure attempt $attempt should exit non-zero"
+# A server that never listens makes jepsen_cluster exit 1 (a failed run is a violation as far as the gate can tell).
+set +e
+TSDBD=/bin/false c_run --resume >"$WORK_DIR/fail_run.out" 2>&1
+FAIL_RC=$?
+set -e
+[ "$FAIL_RC" -ne 0 ] || fail "(c1) simulated failure should exit non-zero"
+[ "$(c_rows)" -eq 1 ] || fail "(c1) expected 1 partition row after the failed run, got $(c_rows)"
+python3 -I - "$GATE_C/manifest.tsv" <<'PY'
+import sys
+rows = [ln.rstrip("\n").split("\t") for ln in open(sys.argv[1], encoding="utf-8") if ln.strip() and not ln.startswith("#")]
+part = [r for r in rows if r[2] == "jc:partition:replicas=3:meta"]
+assert len(part) == 1 and int(part[0][6]) == 1, f"expected one partition row with exit 1: {part}"
+assert "env:TSDBD=/bin/false" in part[0][4], f"a TSDBD override must be recorded in the args: {part[0][4]}"
+PY
 
-    set +e
-    STATUS_C_FAIL=$(RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
-        bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" --status 2>&1)
-    STATUS_C_RC=$?
-    set -e
-    [ "$STATUS_C_RC" -ne 0 ] || fail "(c1) --status after attempt $attempt should exit non-zero"
-    printf '%s\n' "$STATUS_C_FAIL" | grep -q "1 passed, 1 failed, 0 remaining" \
-        || fail "(c1) --status did not show '1 passed, 1 failed, 0 remaining': $STATUS_C_FAIL"
-done
+set +e
+STATUS_C_FAIL=$(c_run --status 2>&1)
+STATUS_C_RC=$?
+set -e
+[ "$STATUS_C_RC" -ne 0 ] || fail "(c1) --status after an exit 1 should exit non-zero"
+printf '%s\n' "$STATUS_C_FAIL" | grep -q "1 passed, 1 failed, 0 remaining" \
+    || fail "(c1) --status did not show '1 passed, 1 failed, 0 remaining': $STATUS_C_FAIL"
 
-# Third attempt with real tsdbd: must skip `kill` and rerun ONLY `partition` with seed_3 > seed_2 > seed_1.
-RESUME_OUT=$(RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta SECONDS=10 \
-    LANES=1 GATE_MACHINE=test \
-    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" --resume)
+# --resume with the real tsdbd must NOT start the failed run again: that would turn a violation green.
+set +e
+RESUME_FAIL=$(c_run --resume 2>&1)
+RESUME_FAIL_RC=$?
+set -e
+[ "$RESUME_FAIL_RC" -ne 0 ] || fail "(c1) --resume of an exit 1 run exited 0: $RESUME_FAIL"
+[ "$(c_rows)" -eq 1 ] || fail "(c1) --resume started the exit 1 run again ($(c_rows) partition rows): $RESUME_FAIL"
+printf '%s\n' "$RESUME_FAIL" | grep -q "not running again: jc:partition:replicas=3:meta" \
+    || fail "(c1) --resume did not say it keeps the exit 1 run: $RESUME_FAIL"
+
+# Waive the attempt: it is then run again with the next seed and must pass; the waiver is shown.
+set +e
+c_run --waive "jc:partition:replicas=3:meta:99" "not an attempt" >"$WORK_DIR/waive_bad.out" 2>&1
+WAIVE_BAD_RC=$?
+c_run --waive "jc:partition:replicas=3:meta:1" "   " >"$WORK_DIR/waive_empty.out" 2>&1
+WAIVE_EMPTY_RC=$?
+set -e
+[ "$WAIVE_BAD_RC" -ne 0 ] || fail "(c1) --waive of an attempt that is not in the manifest passed"
+[ "$WAIVE_EMPTY_RC" -ne 0 ] || fail "(c1) --waive without a reason passed"
+c_run --waive "jc:partition:replicas=3:meta:1" "the server binary was a stub" || fail "(c1) --waive failed"
+
+RESUME_OUT=$(c_run --resume)
 printf '%s\n' "$RESUME_OUT"
 printf '%s\n' "$RESUME_OUT" | grep -q "skip (already passed): jc:kill:replicas=3:meta" \
     || fail "(c1) --resume did not skip already-passed run"
@@ -224,17 +257,17 @@ part_rows = [r for r in rows if r[2] == "jc:partition:replicas=3:meta"]
 
 assert len(kill_rows) == 1, f"passed run should NOT be rerun; got {len(kill_rows)} kill rows"
 assert int(kill_rows[0][6]) == 0
-assert len(part_rows) == 3, f"expected 2 failed + 1 resumed attempt for partition; got {len(part_rows)} rows"
-seeds = [int(r[3]) for r in part_rows]
-rcs = [int(r[6]) for r in part_rows]
-assert rcs[0] != 0 and rcs[1] != 0 and rcs[2] == 0, f"unexpected rc sequence: {rcs}"
-assert seeds[0] < seeds[1] < seeds[2], f"expected strictly increasing seeds across retries, got {seeds}"
+assert len(part_rows) == 3, f"expected the failed attempt, its waiver and one resumed attempt; got {len(part_rows)} rows"
+assert part_rows[1][6] == "waive" and "the server binary was a stub" in part_rows[1][4], part_rows[1]
+assert int(part_rows[0][6]) == 1 and int(part_rows[2][6]) == 0, f"unexpected rc sequence: {[r[6] for r in part_rows]}"
+assert int(part_rows[0][3]) < int(part_rows[2][3]), f"expected a higher seed for the resumed attempt: {[r[3] for r in part_rows]}"
 PY
 
-STATUS_C_OK=$(RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
-    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" --status)
+STATUS_C_OK=$(c_run --status)
 printf '%s\n' "$STATUS_C_OK" | grep -q "2 passed, 0 failed, 0 remaining" \
     || fail "(c1) final --status did not show '2 passed, 0 failed, 0 remaining': $STATUS_C_OK"
+printf '%s\n' "$STATUS_C_OK" | grep -q "waived: jc:partition:replicas=3:meta seed 1: the server binary was a stub" \
+    || fail "(c1) --status did not list the waiver: $STATUS_C_OK"
 echo "test_release_gates: (c1) ok"
 
 echo "=== (c2) parallel LANES=2 URING_LANES=1 with 3 runs ==="
@@ -471,4 +504,5 @@ printf '%s\n' "$RB_ERR" | grep -q "rolling-upgrade" || fail "(d) missing runbook
 printf '%s\n' "$RB_ERR" | grep -q "p1-prepare" || fail "(d) missing runbook output did not name owning step p1-prepare: $RB_ERR"
 
 echo "test_release_gates: (d) ok"
+
 echo "test_release_gates: ALL PASSED"

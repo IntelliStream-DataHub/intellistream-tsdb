@@ -42,7 +42,14 @@ want "client/python-embedded/pyproject.toml (intellistream-tsdb-client pin)" \
     "$(sed -n 's/^dependencies = \["intellistream-tsdb-client==\([^"]*\)"\].*/\1/p' client/python-embedded/pyproject.toml)"
 # every Cargo.lock in the tree that names one of our crates (a lock file of a test crate that depends on the client
 # too): cargo build --locked refuses a lock file that still names the previous version
-for f in $(git ls-files '*Cargo.lock' 2>/dev/null || find . -name Cargo.lock -not -path '*/target/*'); do
+# (git only at the top of the repository: a copy inside an ignored directory of another one, as release-gates.sh makes,
+# would list nothing)
+if [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ]; then
+    locks=$(git ls-files '*Cargo.lock')
+else
+    locks=$(find . -name Cargo.lock -not -path '*/target/*')
+fi
+for f in $locks; do
     for c in intellistream-tsdb-client intellistream-tsdb-sys intellistream-tsdb-embedded tsdb-client-python-common; do
         for lv in $(sed -n "/^name = \"$c\"\$/{n;s/^version = \"\(.*\)\"\$/\1/p;}" "$f"); do
             want "$f ($c)" "$lv"

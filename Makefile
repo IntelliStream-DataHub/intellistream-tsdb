@@ -3014,11 +3014,13 @@ check-site:
 	python3 tests/check_site.py
 
 # The release workflow's scripts (.github/workflows/release.yml): the release text (tools/release-notes.sh), and the
-# GitHub API calls of .github/scripts/release-publish.sh against a local mock of the API (needs curl and jq).
+# GitHub API calls of .github/scripts/release-publish.sh against a local mock of the API (needs curl and jq), and the rules of
+# tools/release-gates.sh (what counts as a pass, an exit 1 never rerun, waivers) on a stub repository, with no build: seconds.
 test: test-release
 test-release:
 	tests/test_release_notes.sh
 	python3 -I tests/test_release_publish.py
+	tests/test_release_gates_rules.sh $(SCRATCH)
 
 # The build fleet of the subagent-economy scripts (SE_REMOTES: bgrun.sh picks a host with a free slot, rx.sh, await.sh and
 # watchdog.sh use the job's host) against two fake hosts, and the planted bugs it must catch (se-fleet-mutants, weekly).

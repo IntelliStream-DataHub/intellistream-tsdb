@@ -7,6 +7,7 @@
 /build-fuzz-v3/
 /build-fuzz-v4/
 /build-dist/
+/build-release/
 *.o
 *.a
 *.so
