@@ -6,8 +6,12 @@
 # the make targets of the gate, and tools/check-alerts.sh --release without promtool. `make test` runs it;
 # tests/test_release_gates.sh is the same runner with real cluster runs (minutes, by hand).
 set -eu
-# run from `make test`: the stub repositories' own make must not inherit its jobserver or command-line variables
-unset MAKEFLAGS MFLAGS MAKEOVERRIDES MAKELEVEL
+# run from `make test` / `make tsan`: the stub repositories' own make and tools/release-gates.sh must not inherit the
+# parent make's jobserver, command-line variables, or binary/duration overrides (e.g. `make tsan` sets TSDBD=build-tsan/tsdbd,
+# which release-gates.sh records as an uncounted override and ignores exit-0 runs).
+unset MAKEFLAGS MFLAGS MAKEOVERRIDES MAKELEVEL \
+      TSDBD TSDB_CLI B SECONDS RELEASE_SECONDS JEPSEN_SECONDS JEPSEN_SEED SEED NO_ARCHIVE \
+      RELEASE_SET RELEASE_GEOMS RELEASE_WORKLOADS RELEASE_BUILD_DIR RELEASE_RUNS_ROOT LANES URING_LANES GATE_MACHINE
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)

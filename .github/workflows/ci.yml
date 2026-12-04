@@ -277,7 +277,23 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: maven
+      - name: Configure Maven mirror and HTTP retries
+        run: .github/scripts/configure-maven.sh
+      - name: Cache Maven downloads
+        # Own key separate from integration: setup-java's shared `cache: maven` let integration save an incomplete
+        # ~/.m2/repository (without surefire) that prevented clients from updating the cache. Also cache build/m2
+        # (excluding this tree's own artifacts) because test-java-embedded and test-licenses use JAVA_M2 with
+        # ~/.m2/repository only as a read-through tail.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            build/m2/*
+            !build/m2/ai
+            build/m2/ai/*
+            !build/m2/ai/intellistream
+          key: maven-clients-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-clients-${{ runner.os }}-
       - name: Cache cargo downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -363,7 +379,14 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: maven
+      - name: Configure Maven mirror and HTTP retries
+        run: .github/scripts/configure-maven.sh
+      - name: Cache Maven downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-integration-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-integration-${{ runner.os }}-
       - name: Cache cargo downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -424,7 +447,14 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: maven
+      - name: Configure Maven mirror and HTTP retries
+        run: .github/scripts/configure-maven.sh
+      - name: Cache Maven downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-integration-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-integration-${{ runner.os }}-
       - name: make integration-mutants
         run: |
           ulimit -n 65536 || true

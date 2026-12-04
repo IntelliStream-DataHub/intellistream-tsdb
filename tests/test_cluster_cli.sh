@@ -682,7 +682,22 @@ case $out in
     *) fail "cluster create live output unexpected: $out" ;;
 esac
 
-# 9d. `tsdb cluster add` (join 4th node via follower).
+# 9d. `tsdb cluster offline` / `online` (hold + release, drain + cancel) on the 3-node cluster before adding node 4:
+# node 3 holds a replica of `sensors` (replicas=3) with no spare node to move it to, so it stays DRAINING until
+# `online` cancels the drain instead of racing to OUT (an empty 4th node can finish draining in one duty tick).
+out=$("$T" cluster offline "$zp2" 3 --for 10m --secret-file "$zsec") || fail "cluster offline --for failed"
+case $out in *"held"*|*"hold"*) ;; *) fail "cluster offline --for unexpected: $out" ;; esac
+
+out=$("$T" cluster online "$zp2" 3 --secret-file "$zsec") || fail "cluster online (release hold) failed"
+case $out in *"released"*|*"hold"*) ;; *) fail "cluster online (release hold) unexpected: $out" ;; esac
+
+out=$("$T" cluster offline "$zp2" 3 --drain --secret-file "$zsec") || fail "cluster offline --drain failed"
+case $out in *"drain"*|*"draining"*) ;; *) fail "cluster offline --drain unexpected: $out" ;; esac
+
+out=$("$T" cluster online "$zp2" 3 --secret-file "$zsec") || fail "cluster online (cancel drain) failed"
+case $out in *"up"*|*"cancel"*|*"drain"*) ;; *) fail "cluster online (cancel drain) unexpected: $out" ;; esac
+
+# 9e. `tsdb cluster add` (join 4th node via follower).
 out=$("$T" cluster add "$zp2" "$zp4" --secret-file "$zsec") || fail "cluster add 4th node failed"
 case $out in *"added $zp4"*) ;; *) fail "cluster add output unexpected: $out" ;; esac
 
@@ -701,7 +716,7 @@ sys.exit(0 if d["nodes_up"] == 4 and d["nodes_total"] == 4 and d["disks_up"] == 
 done
 [ "$n4_up" -eq 1 ] || fail "node 4 (and its disks) did not become UP after cluster add"
 
-# 9e. `tsdb cluster list` (table, -H, --json) and `status --tree` / `-t`.
+# 9f. `tsdb cluster list` (table, -H, --json) and `status --tree` / `-t`.
 out=$("$T" cluster list "$zp2" --secret-file "$zsec") || fail "cluster list failed"
 case $out in *CLUSTER*NODES*DISKS*VOLUMES*HEALTH*"4/4"*"8/8"*"1/1"*"ONLINE"*) ;; *) fail "cluster list unexpected: $out" ;; esac
 
@@ -727,7 +742,7 @@ for tflag in "--tree" "-t"; do
     esac
 done
 
-# 9f. `tsdb cluster get` / `set`.
+# 9g. `tsdb cluster get` / `set`.
 out=$("$T" cluster get "$zp2" rebuild_mb_s,balance --secret-file "$zsec") || fail "cluster get failed"
 case $out in *PROPERTY*VALUE*SOURCE*rebuild_mb_s*300*live*balance*on*live*) ;; *) fail "cluster get unexpected: $out" ;; esac
 
@@ -748,20 +763,7 @@ case $out in *"rebuild_mb_s 300->350"*) ;; *) fail "cluster set unexpected: $out
 out=$("$T" cluster get -H "$zp1" rebuild_mb_s --secret-file "$zsec") || fail "cluster get -H failed"
 [ "$out" = "$(printf 'rebuild_mb_s\t350\tlive')" ] || fail "cluster get -H mismatch: '$out'"
 
-# 9g. `tsdb cluster offline` / `online` (hold + release, drain + cancel).
-out=$("$T" cluster offline "$zp2" 4 --for 10m --secret-file "$zsec") || fail "cluster offline --for failed"
-case $out in *"held"*|*"hold"*) ;; *) fail "cluster offline --for unexpected: $out" ;; esac
-
-out=$("$T" cluster online "$zp2" 4 --secret-file "$zsec") || fail "cluster online (release hold) failed"
-case $out in *"released"*|*"hold"*) ;; *) fail "cluster online (release hold) unexpected: $out" ;; esac
-
-out=$("$T" cluster offline "$zp2" 4 --drain --secret-file "$zsec") || fail "cluster offline --drain failed"
-case $out in *"drain"*|*"draining"*) ;; *) fail "cluster offline --drain unexpected: $out" ;; esac
-
 # 9h. `tsdb cluster replace` (node replace + cancel).
-out=$("$T" cluster online "$zp2" 4 --secret-file "$zsec") || fail "cluster online (cancel drain) failed"
-case $out in *"up"*|*"cancel"*|*"drain"*) ;; *) fail "cluster online (cancel drain) unexpected: $out" ;; esac
-
 # --force is for a disk STORE: on a node replace or a cancel it is refused, never dropped without a word.
 "$T" cluster replace "$zp2" 3 4 --force --secret-file "$zsec" >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 2 ] || fail "cluster replace 3 4 --force: exit $rc, want 2"

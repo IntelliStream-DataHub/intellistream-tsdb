@@ -17890,6 +17890,10 @@ static void scen_reencode(void)
     unlink(pause_dig);
     touch_file(hold_path); /* hold re-encode until 5 objects are settled on day0 */
 
+    /* Keep every series on day0/day1 in the same base partition key: reenc_write_round writes 0.5 rows/s per batch
+     * (1.0 rows/s across two batches), which straddles the 0.76 rows/s class 0/1 threshold; under ASan a flush
+     * mid-round can split series across two partition keys so Phase 1 settles 6 objects across two keys and only 5
+     * retire in one re-encode. Must be passed before the first start so root META records partition_classes=0. */
     for (int i = 0; i < 6; i++) {
         snprintf(crash_mid[i], sizeof crash_mid[i], "%s/crash_reenc_mid_%d", base, i);
         unlink(crash_mid[i]);
@@ -17898,6 +17902,7 @@ static void scen_reencode(void)
                  "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 TSDB_CRASH_AT=cold-mid-reencode:1@%s",
                  hold_path, pause_dig, crash_mid[i]);
         penv[i] = penv_buf[i];
+        xargs[i] = "--partition-classes 0";
         start(i);
     }
     init_cluster(0, 600);
@@ -17912,7 +17917,7 @@ static void scen_reencode(void)
         snprintf(sd, sizeof sd, "%s/ecs%d", base, i);
         disk_make(sd, "hdd");
         snprintf(xa[i], sizeof xa[i],
-                 "--disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 "
+                 "--partition-classes 0 --disk %s:hdd --ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 "
                  "--flush-interval-ms 200 --ec-settle-keep-s 1",
                  sd);
         restart_xargs(i, xa[i]);
@@ -33290,6 +33295,24 @@ static int rm_tree_cb(const char *p, const struct stat *sb, int tf, struct FTW *
     return remove(p);
 }
 
+#ifdef TSDB_EC
+/* Read a series across brief leader failover (UNAVAILABLE/MOVED) after a node-0 fast disk goes OUT or changes class,
+ * re-following the volume leader on MOVED. */
+static void diskout_read(tsdbc **c, const char *vol, tsdb_sid id, struct ecb_sum *s, const char *what, int ser)
+{
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = ecb_read(*c, id, s)) != 0; usleep(100000)) {
+        if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+            die("diskout: %s failed (series %d: %s)", what, ser, ers(rc));
+        struct meta_volume mv;
+        if (rc == TSDB_ERR_MOVED && vol_rec(0, vol, &mv) && mv.leader && server_of(mv.leader) >= 0) {
+            tsdbc_close(*c);
+            *c = client(server_of(mv.leader));
+        }
+    }
+}
+#endif
+
 /* R13 (r13-dev; E12, E27, E54, §5.5, §15.6): per-disk DOWN/OUT timers respecting member holds & r12-chunk scrub
  * damage count, clean attach without rebuild on return before OUT, capacity-store OUT local rebuild onto sibling HDD
  * (NEVER onto NVMe; exact k * lost peer bytes read), fast-disk OUT log replica rebuild while HDD serves reads, and
@@ -33727,11 +33750,15 @@ static void scen_diskout(void)
     if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked out"))
         die("diskout: disk out fast disk failed:\n%s", out);
 
-    /* While fast disk is OUT, HDD chunk store on node 0 keeps serving do42 reads cleanly. */
+    /* While fast disk is OUT, HDD chunk store on node 0 keeps serving do42 reads cleanly. Taking node 0's NVMe OUT
+     * closes the log replica on it and fails over leadership if node 0 led do42 or dotwin, so retry across the brief
+     * failover UNAVAILABLE/MOVED window (re-following leader on MOVED). */
     for (int s = 0; s < ECB_SERIES; s++) {
         struct ecb_sum a, b;
-        if ((rc = ecb_read(ct, idt[s], &b)) != 0 || (rc = ecb_read(ce, ide[s], &a)) != 0 || a.n != b.n || a.h != b.h)
-            die("diskout: read failed while node 0 NVMe was OUT (series %d rc=%d)", s, rc);
+        diskout_read(&ct, "dotwin", idt[s], &b, "twin read while node 0 NVMe was OUT", s);
+        diskout_read(&ce, "do42", ide[s], &a, "read while node 0 NVMe was OUT", s);
+        if (a.n != b.n || a.h != b.h)
+            die("diskout: read mismatch while node 0 NVMe was OUT (series %d)", s);
     }
 
     /* Wait for target_vol's log replica on node 0 to be rebuilt onto sibling NVMe nv_new_path and return to full ISR. */
@@ -33753,8 +33780,10 @@ static void scen_diskout(void)
             sv_before, cur_after.set_version);
     for (int s = 0; s < ECB_SERIES; s++) {
         struct ecb_sum a, b;
-        if ((rc = ecb_read(ct, idt[s], &b)) != 0 || (rc = ecb_read(ce, ide[s], &a)) != 0 || a.n != b.n || a.h != b.h)
-            die("diskout: post-NVMe-OUT read mismatch series %d (rc=%d)", s, rc);
+        diskout_read(&ct, "dotwin", idt[s], &b, "post-NVMe-OUT twin read", s);
+        diskout_read(&ce, "do42", ide[s], &a, "post-NVMe-OUT read", s);
+        if (a.n != b.n || a.h != b.h)
+            die("diskout: post-NVMe-OUT read mismatch series %d", s);
     }
     (void)nv_old_path;
     printf("  6. fast disk OUT rebuilt %s (v%" PRIu32 ", set_version +1) onto sibling NVMe, reads bit-exact while HDD served\n",
@@ -33855,8 +33884,10 @@ static void scen_diskout(void)
             cur_cls.set_version);
     for (int s = 0; s < ECB_SERIES; s++) {
         struct ecb_sum a, b;
-        if ((rc = ecb_read(ct, idt[s], &b)) != 0 || (rc = ecb_read(ce, ide[s], &a)) != 0 || a.n != b.n || a.h != b.h)
-            die("diskout: post-disk-class read mismatch series %d (rc=%d)", s, rc);
+        diskout_read(&ct, "dotwin", idt[s], &b, "post-disk-class twin read", s);
+        diskout_read(&ce, "do42", ide[s], &a, "post-disk-class read", s);
+        if (a.n != b.n || a.h != b.h)
+            die("diskout: post-disk-class read mismatch series %d", s);
     }
     printf("  7. CLI `disk class` updated HDD class AND rebuilt %s (v%" PRIu32 ", set_version +1) off fast->hdd disk\n",
            target_vname, target_vol);
