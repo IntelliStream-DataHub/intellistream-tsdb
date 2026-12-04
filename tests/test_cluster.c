@@ -66,6 +66,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <ftw.h>
 #include <inttypes.h>
 #include <netinet/in.h>
@@ -42099,6 +42100,106 @@ static void scen_backup(void)
             if ((rc = bks_verify(bkdir, NULL, id4, &vrep)) != 0)
                 die("backup (7 concurrent delete): verify %" PRIu64 " failed: %s", id4, tsdb_strerror(rc));
             printf("  7. preconditions rejected & concurrent bks_delete serialized cleanly (id5=%" PRIu64 ")\n", id5);
+        }
+
+        /* 7f. A backup that cannot start because the target has an entry it cannot open (a symlink in backups/) is
+         * refused with its reason, and lets go of the target's session lock: a `backup delete` right after the
+         * repair must not wait for ever on a lock that no backup holds. */
+        {
+            struct bks_manifest rmf;
+            memset(&rmf, 0, sizeof rmf);
+            if ((rc = bks_read_manifest(bkdir, NULL, id4, &rmf)) != 0)
+                die("backup (7 unopenable entry): manifest %" PRIu64 ": %s", id4, tsdb_strerror(rc));
+            bks_store *qs = NULL;
+            if ((rc = bks_open(bkdir, rmf.cluster_uuid, &qs)) != 0)
+                die("backup (7 unopenable entry): bks_open: %s", tsdb_strerror(rc));
+            bks_manifest_free(&rmf);
+            char root[PATH_MAX + 64], lnk[PATH_MAX + 128], lockp[PATH_MAX + 128];
+            snprintf(root, sizeof root, "%s", bks_root_path(qs));
+            bks_close(qs);
+            snprintf(lnk, sizeof lnk, "%s/backups/7777", root);
+            snprintf(lockp, sizeof lockp, "%s/LOCK", root);
+            /* The previous backup's session lock goes at the next duty tick: wait until an exclusive lock is free. */
+            int released = 0;
+            for (uint64_t t0 = now_ms(); now_ms() - t0 < 30000 && !released; usleep(100000)) {
+                int lf = open(lockp, O_RDWR | O_CLOEXEC);
+                if (lf < 0)
+                    die("backup (7 unopenable entry): open %s: %s", lockp, strerror(errno));
+                if (flock(lf, LOCK_EX | LOCK_NB) == 0)
+                    released = 1;
+                close(lf);
+            }
+            if (!released)
+                die("backup (7 unopenable entry): the session lock of the previous backup was not released in 30 s");
+            if (symlink("nowhere", lnk) != 0)
+                die("backup (7 unopenable entry): symlink %s: %s", lnk, strerror(errno));
+            char pr[64];
+            peer_of(0, pr, sizeof pr);
+            char *argv[] = {(char *)cli, "cluster", "backup", pr, "--to", bkdir, "--secret-file", secret_path, NULL};
+            int crc = bk_run_cli_capture(argv, cli_out, sizeof cli_out);
+            if (crc == 0)
+                die("backup (7 unopenable entry): a backup started although backups/7777 cannot be opened:\n%s", cli_out);
+            if (!strstr(cli_out, "cannot list backups"))
+                die("backup (7 unopenable entry): the refusal does not say why:\n%s", cli_out);
+            if (unlink(lnk) != 0)
+                die("backup (7 unopenable entry): unlink %s: %s", lnk, strerror(errno));
+            static struct bk_del_ctx dc;
+            dc.dir = bkdir;
+            dc.id = 12345; /* no such backup: the delete takes the exclusive lock first and then says so */
+            dc.done = 0;
+            dc.rc = -1;
+            pthread_t dt;
+            if (pthread_create(&dt, NULL, bk_del_thread, &dc) != 0)
+                die("backup (7 unopenable entry): pthread_create failed");
+            uint64_t d0 = now_ms();
+            while (!atomic_load(&dc.done) && now_ms() - d0 < 45000)
+                usleep(50000);
+            if (!atomic_load(&dc.done))
+                die("backup (7 unopenable entry): bks_delete still blocked after 45 s: the failed start kept the "
+                    "target's session lock");
+            pthread_join(dt, NULL);
+            if (dc.rc != TSDB_ERR_NOTFOUND)
+                die("backup (7 unopenable entry): bks_delete of an unknown id answered %d", dc.rc);
+            printf("  7f. a backup refused for an unopenable target entry leaves the target unlocked\n");
+        }
+
+        /* 7g. A crashed backup's cut of a volume (`v<N>.bkwork.bk-<id>[.tmp]`, left in the server's directory by a
+         * kill) is removed when tsdbd opens the volume again, and only that: nothing else that merely looks alike
+         * goes (`.bk-old`). The engine's open no longer cleans beside the volume. */
+        {
+            char keep_p[3][PATH_MAX + 160], gone_a[3][PATH_MAX + 160], gone_b[3][PATH_MAX + 160];
+            for (int i = 0; i < 3; i++) {
+                char sd[PATH_MAX + 64];
+                server_dir(i, sd, sizeof sd);
+                snprintf(gone_a[i], sizeof gone_a[i], "%s/v%" PRIu32 ".bkwork.bk-77", sd, v1);
+                snprintf(gone_b[i], sizeof gone_b[i], "%s/v%" PRIu32 ".bkwork.bk-78.tmp", sd, v1);
+                snprintf(keep_p[i], sizeof keep_p[i], "%s/v%" PRIu32 ".bkwork.bk-old", sd, v1);
+                char f[PATH_MAX + 200];
+                const char *dirs[3] = {gone_a[i], gone_b[i], keep_p[i]};
+                for (int k = 0; k < 3; k++) {
+                    if (mkdir(dirs[k], 0755) != 0)
+                        die("backup (7 stale cut): mkdir %s: %s", dirs[k], strerror(errno));
+                    snprintf(f, sizeof f, "%s/CUT", dirs[k]);
+                    int ff = open(f, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (ff < 0)
+                        die("backup (7 stale cut): create %s: %s", f, strerror(errno));
+                    close(ff);
+                }
+            }
+            for (int i = 0; i < 3; i++)
+                restart_xargs(i, xargs[i]);
+            bk_await_all_up(0, "after the restart with stale cuts");
+            for (int i = 0; i < 3; i++) {
+                int gone = 0;
+                for (uint64_t t0 = now_ms(); now_ms() - t0 < 30000 && !gone; usleep(100000))
+                    gone = access(gone_a[i], F_OK) != 0 && access(gone_b[i], F_OK) != 0;
+                if (!gone)
+                    die("backup (7 stale cut): node %d still has a crashed cut after the volume opened: %s / %s", i,
+                        gone_a[i], gone_b[i]);
+                if (access(keep_p[i], F_OK) != 0)
+                    die("backup (7 stale cut): node %d removed %s, which is no cut of ours", i, keep_p[i]);
+            }
+            printf("  7g. crashed cuts beside the volumes are removed at the volume's first open, nothing else\n");
         }
     }
 

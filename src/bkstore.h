@@ -245,6 +245,7 @@ enum bks_mutant {
 
 extern int bks_mutant;
 int bks_mutant_parse(const char *name);
+void bks_test_tmp_name(char out[64]); /* test hook, see bkstore.c */
 void bks_env_init(void);
 
 #endif

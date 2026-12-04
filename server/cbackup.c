@@ -483,13 +483,21 @@ static void run_init_target(struct cb_task *t)
     uint64_t id = t->id;
     struct bks_backup_info *list = NULL;
     size_t nlist = 0;
-    if (bks_list(t->dir, t->cluster_uuid, &list, &nlist) == 0) {
-        for (size_t i = 0; i < nlist; i++) {
-            if (list[i].backup_id >= id)
-                id = list[i].backup_id + 1;
-        }
-        free(list);
+    rc = bks_list(t->dir, t->cluster_uuid, &list, &nlist);
+    if (rc != 0) {
+        /* The next id comes from this list: one that cannot be read must not become an id that is taken. The session
+         * lock is ours alone here (the worker's done handler only records it for rc == 0): let go of it, or a
+         * `backup delete` on this target waits for ever. */
+        cb_sess_release();
+        t->rc = rc;
+        snprintf(t->err, sizeof t->err, "cannot list backups on target (%.64s): rc=%d", t->dir, rc);
+        return;
     }
+    for (size_t i = 0; i < nlist; i++) {
+        if (list[i].backup_id >= id)
+            id = list[i].backup_id + 1;
+    }
+    free(list);
     t->adjusted_id = id;
     t->rc = 0;
 }

@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -361,7 +362,9 @@ static int hash_fd_pread(int fd, uint64_t *size_out, uint64_t *xxh_out)
     struct stat st;
     if (fstat(fd, &st) != 0)
         return TSDB_ERR_IO;
-    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20))
+    /* No size cap: this streams in BKS_IO_CHUNK pieces (a merged part or a decoded object is far above 64 MiB);
+     * the cap belongs to read_whole_fd, which holds the whole file in memory. */
+    if (!S_ISREG(st.st_mode) || st.st_size < 0)
         return TSDB_ERR_CORRUPT;
     uint64_t sz = (uint64_t)st.st_size;
     uint8_t *buf = malloc(BKS_IO_CHUNK);
@@ -388,11 +391,45 @@ static int hash_fd_pread(int fd, uint64_t *size_out, uint64_t *xxh_out)
 }
 
 static atomic_uint_fast64_t bks_tmp_seq = 1;
+static pthread_once_t bks_tmp_once = PTHREAD_ONCE_INIT;
+static uint64_t bks_tmp_tag;
 
+/* The target is shared by every node, and in containers every tsdbd is pid 1: a name made of the pid and a counter
+ * that starts at 1 meets another node's (or a crashed earlier life's) leftover at O_EXCL. A random 64-bit tag per
+ * process life keeps them apart; without getrandom the pid and the clock still differ between lives. */
+static void bks_tmp_tag_init(void)
+{
+    uint64_t t = 0;
+    size_t got = 0;
+    while (got < sizeof t) {
+        ssize_t r = getrandom((char *)&t + got, sizeof t - got, 0);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    if (got < sizeof t) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        t = ((uint64_t)ts.tv_sec << 30) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 40);
+        t *= 0x9e3779b97f4a7c15ull;
+    }
+    bks_tmp_tag = t;
+}
+
+/* ".tmp." must stay the prefix: bks_delete's orphan sweep matches it. */
 static void make_tmp_name(char out[64], const char *tag)
 {
+    pthread_once(&bks_tmp_once, bks_tmp_tag_init);
     uint64_t seq = atomic_fetch_add_explicit(&bks_tmp_seq, 1, memory_order_relaxed);
-    snprintf(out, 64, ".tmp.%s.%lu.%" PRIu64, tag, (unsigned long)getpid(), seq);
+    snprintf(out, 64, ".tmp.%s.%016" PRIx64 ".%" PRIu64, tag, bks_tmp_tag, seq);
+}
+
+/* Test hook: the name the next temporary would get, for a test that compares two processes' tags. */
+void bks_test_tmp_name(char out[64])
+{
+    make_tmp_name(out, "w");
 }
 
 /* Atomically writes `data[0..len)` into `dirfd/name` via unique `.tmp` -> fdatasync -> rename -> fsync(dirfd). */
@@ -2240,6 +2277,27 @@ static int cmp_bk_info(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* Opens `backups/<name>` for the mark phase of bks_delete and for bks_list. 0: `*fd` is the directory. TSDB_ERR_NOTFOUND:
+ * nothing to look at (gone since the listing, or a plain file that is no backup). Anything else is an error the caller
+ * must not read as "no such backup": a backup whose directory cannot be opened may still be complete, and bks_delete
+ * would sweep its files (EIO or ESTALE on NFS, EMFILE, EACCES; a symlink is no directory tsdb made). */
+static int open_backup_dir(int backups_fd, const char *name, int *fd)
+{
+    *fd = openat(backups_fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (*fd >= 0)
+        return 0;
+    int e = errno;
+    if (e == ENOENT)
+        return TSDB_ERR_NOTFOUND;
+    if (e == ENOTDIR || e == ELOOP) {
+        struct stat st;
+        if (fstatat(backups_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+        return S_ISLNK(st.st_mode) ? TSDB_ERR_CORRUPT : TSDB_ERR_NOTFOUND;
+    }
+    return TSDB_ERR_IO;
+}
+
 int bks_list(const char *target_dir, const uint8_t *cluster_uuid, struct bks_backup_info **out, size_t *count_out)
 {
     if (!out || !count_out)
@@ -2273,9 +2331,15 @@ int bks_list(const char *target_dir, const uint8_t *cluster_uuid, struct bks_bac
         uint64_t bid = 0;
         if (parse_u64_dec_exact(e->d_name, &bid) != 0)
             continue;
-        int bk_fd = openat(bfd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (bk_fd < 0)
+        int bk_fd;
+        int orc = open_backup_dir(bfd, e->d_name, &bk_fd);
+        if (orc == TSDB_ERR_NOTFOUND)
             continue;
+        if (orc != 0) {
+            fprintf(stderr, "tsdb: bkstore: list: cannot open backups/%s (rc=%d)\n", e->d_name, orc);
+            rc = orc;
+            break;
+        }
         if (n == cap) {
             size_t nc = cap ? cap * 2 : 16;
             void *p = realloc(list, nc * sizeof *list);
@@ -2584,9 +2648,17 @@ int bks_delete(const char *target_dir, const uint8_t *cluster_uuid, uint64_t bac
             uint64_t bid = 0;
             if (parse_u64_dec_exact(e->d_name, &bid) != 0)
                 continue;
-            int bk_fd = openat(backups_fd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-            if (bk_fd < 0)
+            int bk_fd;
+            int orc = open_backup_dir(backups_fd, e->d_name, &bk_fd);
+            if (orc == TSDB_ERR_NOTFOUND)
                 continue;
+            if (orc != 0) {
+                /* Same rule as an unreadable MANIFEST below: not knowing what a backup holds must not sweep it. */
+                fprintf(stderr, "tsdb: bkstore: delete mark aborted: cannot open backups/%s (rc=%d)\n", e->d_name,
+                        orc);
+                rc = orc;
+                break;
+            }
             struct bks_manifest man;
             int mrc = read_manifest_at(bk_fd, bid, uuid, false, &man);
             if (mrc == TSDB_ERR_NOTFOUND) {
@@ -2635,6 +2707,9 @@ int bks_delete(const char *target_dir, const uint8_t *cluster_uuid, uint64_t bac
         closedir(bd);
     }
     close(backups_fd);
+    if (rc)
+        fprintf(stderr, "tsdb: bkstore: backup %" PRIu64 " is removed, but nothing was swept: its files stay on the target"
+                        " until the next successful delete\n", backup_id);
 
     /* Sweep `files/<xx>/<xxh64>-<size>`. */
     if (rc == 0) {
