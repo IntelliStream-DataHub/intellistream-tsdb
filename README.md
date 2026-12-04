@@ -551,7 +551,8 @@ put links in it, and root would follow them to files anywhere on the machine; as
 the owner can, and the files it makes belong to the owner. Files named on the command line (`--password-file`,
 `export -o`, `import FILE`) are then read and written as the owner too: give the owner access to them, or use
 `TSDB_PASSWORD`, `<` and `>` instead. A directory that does not exist yet counts as its parent's; a directory that
-belongs to root keeps the command root. `USERS` itself is never opened through a link: a `USERS` that is a symbolic
+belongs to root keeps the command root, as long as no directory above it belongs to another user (then the command
+becomes that user, as the owner of that parent could swap the directory). `USERS` itself is never opened through a link: a `USERS` that is a symbolic
 link, or has a second name (a hard link), is refused.
 
 A user with `admin` on a prefix manages the users whose names start with it. It does that over the network, so it
