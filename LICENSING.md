@@ -64,8 +64,12 @@ dependencies): [`docs/licenses.md`](docs/licenses.md) lists each one, and the pa
 (`THIRD-PARTY-NOTICES`).
 
 `server/xxhash/` is an unchanged copy of xxHash's `xxhash.h` (BSD-2-Clause, `server/xxhash/LICENSE` and `UPSTREAM`),
-compiled inline into tsdbd and the CLI (the data links' frame check, `server/plcheck.h`); its notice travels in the
-tarball's `THIRD-PARTY-NOTICES`.
+compiled inline into tsdbd and the CLI (the data links' frame check, `server/plcheck.h`) and into libtsdb
+(`src/rawcs/crypto/xxh128.c`, the raw chunk stores); its notice travels in the tarball's `THIRD-PARTY-NOTICES`.
 
-`tools/blake3/` is an unchanged copy of BLAKE3's reference C (CC0-1.0 OR Apache-2.0, `tools/blake3/UPSTREAM`), built
-only into the benchmark `link-bench` (`link-bench mac`), never into tsdbd, the engine or a package.
+`tools/blake3/` is an unchanged copy of BLAKE3's reference C (CC0-1.0 OR Apache-2.0, `tools/blake3/UPSTREAM`; tsdb uses
+the CC0-1.0 terms). On Linux it is compiled into `libtsdb.a`, `libtsdb.so`, `tsdbd` and `tsdb` for the raw block-device
+chunk stores (`src/rawcs/`, `Makefile`: `RAWCS_B3_*`), and into the benchmark `link-bench`; the client libraries and the
+Rust, Python and Java client packages do not contain it. `src/rawcs/UPSTREAM` says where the raw chunk store code comes
+from. `tools/check-third-party.sh` (in `make test`) fails when `libtsdb.a` holds BLAKE3 code and `THIRD-PARTY-NOTICES`
+does not name it.

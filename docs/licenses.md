@@ -63,19 +63,20 @@ data of `tools/datasets.h`) is ours.
 |---|---|---|---|
 | zstd (libzstd) | 1.5.7 | BSD-3-Clause (the Zstandard license is a "BSD License"; it is also offered under GPL-2.0, tsdb uses the BSD terms) | `make`: linked from the system, dynamically. `make dist`: **linked statically** into `tsdbd`, `tsdb`, the benchmarks and the tests (`ZSTD_LIB=-l:libzstd.a`). |
 | liburing | 2.14 | MIT (dual licensed LGPL-2.1 or MIT; tsdb uses the MIT terms) | the server only. `make`: dynamically. `make dist`: **linked statically** (`URING_LIB=-l:liburing.a`). Not used with `NO_URING=1`. |
-| xxHash (`xxhash.h`) | 0.8.3 | BSD-2-Clause | an unchanged copy in `server/xxhash/` (`UPSTREAM`), compiled inline (`XXH_INLINE_ALL`) into `tsdbd`, `tsdb` and the tests: XXH3-128, the cluster's data-link frame check (`server/plcheck.h`). Its notice is in `THIRD-PARTY-NOTICES`. |
+| xxHash (`xxhash.h`) | 0.8.3 | BSD-2-Clause | an unchanged copy in `server/xxhash/` (`UPSTREAM`), compiled inline (`XXH_INLINE_ALL`) into `libtsdb`, `tsdbd`, `tsdb` and the tests: XXH3-128, the cluster's data-link frame check (`server/plcheck.h`) and the raw chunk stores (`src/rawcs/crypto/xxh128.c`). Its notice is in `THIRD-PARTY-NOTICES`. |
+| BLAKE3 (reference C, `blake3*.c`) | 1.8.2 | CC0-1.0 OR Apache-2.0 (the authors' choice of either; tsdb uses the CC0-1.0 terms, which need no notice) | an unchanged copy in `tools/blake3/` (`UPSTREAM`), compiled into `libtsdb.a`, `libtsdb.so`, `tsdbd` and `tsdb` on Linux (the raw block-device chunk stores in `src/rawcs/`) and into the benchmark `link-bench`. Named in `THIRD-PARTY-NOTICES`. |
 | libgcc | the compiler's | GPL-3.0 with the GCC Runtime Library Exception | `make dist` links it statically (`-static-libgcc`). The exception allows this for programs under any license. |
 | glibc | 2.34 or newer | LGPL-2.1-or-later | linked dynamically, taken from the machine the program runs on; not shipped. |
 | Linux kernel headers (`io_uring.h` via liburing) | | GPL-2.0 with the Linux-syscall-note, or MIT | the syscall note allows user programs under any license. |
 
 `libtsdb.a` (AGPL-3.0-only, with the Apache-2.0 `tsdb_calendar.o` inside) and `libtsdbclient.a` (the C client,
-Apache-2.0) in the tarball contain tsdb code only. A program that links them also links its own libzstd, so it
+Apache-2.0) in the tarball contain tsdb code only, except that `libtsdb.a` also holds the BLAKE3 code above (and xxHash, inline). A program that links them also links its own libzstd, so it
 carries zstd's notice itself. License combinations: zstd is taken under its BSD terms (it is also offered under
 GPL-2.0, which would not combine with the AGPL-3.0; the BSD terms do), liburing under MIT, libgcc under the Runtime
 Library Exception and glibc by dynamic linking, so each can be linked into AGPL and Apache-2.0 programs alike.
 
 **What ships with the tarball** (`make dist`, `tools/mkdist.sh`): `LICENSE` (the AGPL-3.0), `LICENSES/Apache-2.0.txt`,
-`LICENSING.md`, `NOTICE` and `THIRD-PARTY-NOTICES` (the texts of the zstd, liburing and xxHash licenses and the libgcc
+`LICENSING.md`, `NOTICE` and `THIRD-PARTY-NOTICES` (the texts of the zstd, liburing and xxHash licenses, the BLAKE3 licence choice and the libgcc
 remark)
 at its top level. `tests/distro/dist-check.sh` checks that they are there.
 
