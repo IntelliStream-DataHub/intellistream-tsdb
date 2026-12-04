@@ -99,15 +99,39 @@ tools/release-gates.sh COMMIT --dry-run       # verify matrix completeness and s
 tools/release-gates.sh COMMIT                 # full suite gates + jepsen_cluster matrix (LANES=2, URING_LANES=1)
 tools/release-gates.sh COMMIT --soak          # 72-hour soak (tests/cluster/soak.sh)
 tools/release-gates.sh COMMIT --status        # passed / failed / remaining summary
-tools/release-gates.sh COMMIT --resume        # rerun only failed/missing runs with seed = prev_seed + 1
+tools/release-gates.sh COMMIT --resume        # run only missing runs and harness errors (exit 2) with seed = prev_seed + 1
+tools/release-gates.sh COMMIT --waive RUN_ID:SEED "reason"   # clear an exit-1 attempt that was not a wrong answer
 ```
 
 By default `tools/release-gates.sh` extracts `COMMIT` with `git archive` into
-`build-release/<full-commit>/` (use `NO_ARCHIVE=1` only when testing uncommitted work), reads the
+`build-release/<full-commit>/` (use `NO_ARCHIVE=1` only when testing uncommitted work: it uses the binaries of
+`build/` after asking `make` for them, and its manifest is bound to its own tree hash, never taken for an archive
+run's), reads the
 matrix from `jepsen_cluster --release-set`, and records one tab-separated manifest line per completed
 attempt (`commit`, `tree`, `run_id`, `seed`, `args`, `machine`, `exit_code`, `wall_s`, `log_path`).
 On a full release run it also runs `tools/check-release-ops.sh`, `make test`, `make upgrade-test`,
-`make runbook-test`, and `make alert-test`, failing if any matrix entry or make target is missing.
+`make runbook-test`, and `make alert-test`, failing if any matrix entry or make target is missing. The two alert
+gates fail when neither `promtool` nor the local Prometheus image (`docker.io/prom/prometheus:v3.15.0`, named in
+`tests/alerts/image.txt`; `podman pull` it once on the gate machine) is there, because the PromQL unit tests are the
+point of them.
+
+- **A violation is never rerun.** A jepsen or soak run that exits 1 (a wrong answer, or a coverage check of the run
+  itself: `jepsen_cluster` does not tell them apart) stays failed for this commit however a later attempt ends:
+  `--status` and the final exit code say so, naming the first such seed and its log, and neither `--resume` nor a
+  plain run starts it again. Fix the bug and gate the new commit. If the log shows that the run itself failed (its
+  nemesis too slow, a server that never listened) and tsdb gave no wrong answer, `--waive RUN_ID:SEED "why"` records
+  that in the manifest (`--status` prints every waiver); the run is then run again and has to pass. Only exit 2 and
+  other non-zero codes of the harness (a lane that was interrupted) are rerun by themselves, with the next seed, at
+  most 3 attempts.
+- **What counts as a pass.** Exit 0, at least the planned `--seconds`, and no `TSDBD`/`TSDB_CLI` override (a binary
+  named in the environment is recorded in the manifest's args and the attempt is not counted). A smoke run of a few
+  seconds therefore never satisfies a 300 s entry, and `--status` says `NOT A SIGN-OFF` while the plan is shorter than
+  the release set; a full unfiltered run at shortened durations exits 1. Run smoke tests in a scratch `--dir`: an
+  exit 1 of a short run is a failure of that directory's commit like any other.
+- **Where the files go.** The manifest and logs are in `build-release/gates-<commit>/`; the run scratch of every
+  `jepsen_cluster` run is under `/var/tmp/tsdb-rg-<uid>/` (`RELEASE_RUNS_ROOT`), because the outagefs control sockets
+  need a path below 108 bytes. With `--dir` the scratch is `DIR/runs`, and a `--dir` too long for those sockets is
+  refused before the first run. `build-release/` is ignored by git.
 
 - **Concurrency**: `LANES` (default `2`) caps parallel `jepsen_cluster` runs; `URING_LANES` (default
   `1` per machine) caps concurrent `io_uring` lanes so memlock stays within limits, running extra

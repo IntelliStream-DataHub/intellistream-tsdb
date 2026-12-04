@@ -6,9 +6,18 @@
 #   tools/release-gates.sh COMMIT [options]
 #
 # Options:
-#   --dir DIR            Manifest, logs, and scratch directory
+#   --dir DIR            Manifest, logs, and scratch directory (without it: manifest and logs in
+#                        <repo>/build-release/gates-<commit>, run scratch under a short /var/tmp path, because
+#                        the outagefs control sockets need paths below 108 bytes)
 #   --status             Show passed/failed/remaining counts for COMMIT
-#   --resume             Rerun only failed/missing runs with seed = max_seed + 1
+#   --resume             Run only missing runs and harness errors (exit 2, at most 3 attempts) with seed =
+#                        max_seed + 1. A jepsen or soak run that exited 1 (a violation, or a failed coverage
+#                        check) is never run again: it stays failed for this commit, --status names its first
+#                        seed and log
+#   --waive RUN_ID:SEED REASON
+#                        Record that attempt SEED of RUN_ID (exit 1) is understood and not a wrong answer of
+#                        tsdb (a coverage check of the run itself); it is then run again and must pass. The
+#                        reason is stored in the manifest and printed by --status
 #   --soak               Run the 72-hour soak (tests/cluster/soak.sh)
 #   --dry-run            Print planned runs and gates without executing
 #   --no-archive         Use the current working tree instead of git archive COMMIT
@@ -29,11 +38,19 @@
 #   GATE_MACHINE         Machine label recorded in manifest (default: local)
 #   NO_ARCHIVE           1 to use working tree instead of git archive COMMIT
 #   RELEASE_BUILD_DIR    Archive build root (default: <repo>/build-release)
+#   RELEASE_RUNS_ROOT    Run scratch root without --dir (default: /var/tmp/tsdb-rg-<uid>)
+#   TSDBD, TSDB_CLI      Binaries to use instead of the build's: recorded in the manifest, and such a pass
+#                        does not count (a stale binary must never pass for COMMIT)
 #   SEED / JEPSEN_SEED   Base seed (default: 1)
 #   BUILD_JOBS           Parallelism for make build (default: nproc or 4)
 #
+# A run counts as passed only when its exit code is 0, it ran at least the planned --seconds and used no
+# TSDBD/TSDB_CLI override. A duration override (--seconds, SECONDS, JEPSEN_SECONDS) is not a release sign-off:
+# --status says so, and a full (unfiltered) run with shortened runs exits 1.
+#
 # Manifest columns (tab-separated):
 #   commit  tree  run_id  seed  args  machine  exit_code  wall_s  log_path
+# (exit_code `waive` is a --waive row: args holds the reason)
 
 # Read caller's SECONDS from the environment (never bash's auto-incrementing $SECONDS).
 _RG_ENV_SECONDS=$(printenv SECONDS 2>/dev/null || true)
@@ -44,7 +61,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 usage() {
-    sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,53p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -80,6 +97,8 @@ MODE_DRY_RUN=0
 NO_ARCHIVE=${NO_ARCHIVE:-0}
 SUITE_GATES=""
 CLI_SECONDS=""
+WAIVE_SPEC=""
+WAIVE_REASON=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -107,6 +126,12 @@ while [ $# -gt 0 ]; do
         --no-archive)
             NO_ARCHIVE=1
             shift
+            ;;
+        --waive)
+            [ $# -ge 3 ] || { echo "release-gates: --waive requires RUN_ID:SEED and a reason" >&2; exit 2; }
+            WAIVE_SPEC=$2
+            WAIVE_REASON=$3
+            shift 3
             ;;
         --suite-gates)
             SUITE_GATES=1
@@ -186,12 +211,21 @@ if [ "$NO_ARCHIVE" = "1" ]; then
     if [ "$FULL_COMMIT" != "$HEAD_COMMIT" ]; then
         die "--no-archive / NO_ARCHIVE=1 requires COMMIT ($FULL_COMMIT) to match working tree HEAD ($HEAD_COMMIT)"
     fi
+    # The binaries come from the working tree's build directory, never from a checked-out archive of COMMIT: a manifest
+    # of this mode must not be taken for one of an archive run (--status and --resume refuse across the two).
+    TREE_HASH="${TREE_HASH}-noarchive"
     if [ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]; then
         TREE_HASH="${TREE_HASH}-dirty"
     fi
 fi
 
+short_hash() {
+    printf '%s' "$1" | { sha1sum 2>/dev/null || shasum 2>/dev/null || cksum; } | cut -c1-10
+}
+
+GATE_DIR_GIVEN=1
 if [ -z "$GATE_DIR" ]; then
+    GATE_DIR_GIVEN=0
     GATE_DIR="$REPO_ROOT/build-release/gates-$SHORT_COMMIT"
 fi
 case "$GATE_DIR" in
@@ -202,7 +236,17 @@ esac
 META_FILE="$GATE_DIR/meta.env"
 MANIFEST_FILE="$GATE_DIR/manifest.tsv"
 LOGS_DIR="$GATE_DIR/logs"
-RUNS_DIR="$GATE_DIR/runs"
+# The run scratch holds the outagefs control sockets of every node (<runs>/<id>.seedN/run.XXXXXX/nN.octl), and a unix
+# socket path stays below 108 bytes: a checkout under $HOME made every outagefs nemesis exit 2. Without --dir the
+# scratch therefore lives under a short path of its own (per repository and commit, so two checkouts of one commit
+# never clean each other's runs); the manifest and the logs stay in the gate directory.
+if [ "$GATE_DIR_GIVEN" = 1 ]; then
+    RUNS_DIR="$GATE_DIR/runs"
+    RUNS_PARENT=""
+else
+    RUNS_PARENT=${RELEASE_RUNS_ROOT:-"/var/tmp/tsdb-rg-$(id -u)"}
+    RUNS_DIR="$RUNS_PARENT/$(short_hash "$REPO_ROOT $FULL_COMMIT")"
+fi
 MANIFEST_LOCK="$GATE_DIR/.manifest.lock"
 PLAN_FILE=""
 RSET_FILE=""
@@ -343,6 +387,40 @@ run_with_lock() {
     ) 9>"$lock_file"
 }
 
+safe_id_name() {
+    printf '%s' "$1" | tr '/:=,+' '_____'
+}
+
+# Attempt SEED of RUN_ID exited 1 and a person has understood why (a coverage check of the run itself, not a wrong
+# answer of tsdb): the row lets the run be run again. It stays in the manifest with its reason.
+waive_attempt() {
+    local rid=${WAIVE_SPEC%:*} seed=${WAIVE_SPEC##*:}
+    case "$WAIVE_SPEC" in *:*) ;; *) die "--waive wants RUN_ID:SEED (got '$WAIVE_SPEC')" ;; esac
+    case "$seed" in ''|*[!0-9]*) die "--waive: seed '$seed' is not a number" ;; esac
+    [ -n "$(printf '%s' "$WAIVE_REASON" | tr -d '[:space:]')" ] || die "--waive needs a reason"
+    [ -f "$MANIFEST_FILE" ] || die "--waive: no manifest in $GATE_DIR"
+    [ ! -L "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_LOCK" ] || die "gate state file must not be a symlink"
+    awk -F'\t' -v r="$rid" -v s="$seed" '$3 == r && $4 == s && $7 == 1 { f = 1 } END { exit !f }' "$MANIFEST_FILE" \
+        || die "--waive: the manifest has no attempt $rid seed $seed with exit 1"
+    local reason
+    reason=$(printf 'waive: %s' "$WAIVE_REASON" | tr '\t\r\n' '   ')
+    local row
+    row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+        "$FULL_COMMIT" "$TREE_HASH" "$rid" "$seed" "$reason" "$GATE_MACHINE" waive 0 -)
+    run_with_lock "$MANIFEST_LOCK" append_manifest_locked "$row"
+    echo "release-gates: waived $rid seed $seed: $WAIVE_REASON"
+}
+
+append_manifest_locked() {
+    local row="$1"
+    printf '%s\n' "$row" >> "$MANIFEST_FILE"
+}
+
+if [ -n "$WAIVE_SPEC" ]; then
+    waive_attempt
+    exit 0
+fi
+
 extract_archive_locked() {
     local need=0
     if [ ! -f "$ARCHIVE_DIR/.tree" ] || [ "$(cat "$ARCHIVE_DIR/.tree" 2>/dev/null || true)" != "$TREE_HASH" ]; then
@@ -365,19 +443,16 @@ extract_archive_locked() {
     fi
 }
 
+# Always ask make: it does nothing for a current binary, and a binary left from another commit (a --no-archive run
+# on a tree that moved on) is rebuilt, or its compile error stops the run, instead of passing for COMMIT.
 build_bins_locked() {
-    local bins=("$@")
-    local missing=()
+    local targets=()
     local f
-    for f in "${bins[@]}"; do
-        if [ ! -e "$BUILD_BIN_DIR/$f" ]; then
-            missing+=("$MAKE_B/$f")
-        fi
+    for f in "$@"; do
+        targets+=("$MAKE_B/$f")
     done
-    if [ ${#missing[@]} -gt 0 ]; then
-        echo "release-gates: building ${missing[*]} in $SRC_DIR"
-        make -C "$SRC_DIR" -j"$BUILD_JOBS" B="$MAKE_B" "${missing[@]}" >/dev/null
-    fi
+    echo "release-gates: make ${targets[*]} in $SRC_DIR"
+    make -C "$SRC_DIR" -j"$BUILD_JOBS" B="$MAKE_B" "${targets[@]}" >/dev/null
 }
 
 # Prepare source tree & build artifacts (default: git archive COMMIT -> build-release/<full-commit>/).
@@ -410,6 +485,10 @@ if [ "$MODE_SOAK" -eq 0 ]; then
     run_with_lock "$BUILD_LOCK" build_bins_locked "${_rg_bins[@]}"
 fi
 
+# A binary named in the environment is recorded with every attempt (args column) and such an attempt does not count.
+OVERRIDE_NOTE=""
+[ -z "${TSDBD:-}" ] || OVERRIDE_NOTE="env:TSDBD=$TSDBD"
+[ -z "${TSDB_CLI:-}" ] || OVERRIDE_NOTE="${OVERRIDE_NOTE:+$OVERRIDE_NOTE }env:TSDB_CLI=$TSDB_CLI"
 TSDBD_BIN=${TSDBD:-"$BUILD_BIN_DIR/tsdbd"}
 TSDB_CLI_BIN=${TSDB_CLI:-"$BUILD_BIN_DIR/tsdb"}
 JEPSEN_BIN="$BUILD_BIN_DIR/jepsen_cluster"
@@ -455,7 +534,7 @@ if [ "$MODE_SOAK" -eq 1 ]; then
         mkdir -p "$(dirname "$BUILD_LOCK")"
         run_with_lock "$BUILD_LOCK" build_bins_locked tsdbd tsdb
     fi
-    printf 'soak:72h\tsoak\tbash %s\tsoak\tall\tall\t259200\tbuilt\n' "$SOAK_SCRIPT" > "$PLAN_FILE"
+    printf 'soak:72h\tsoak\tbash %s\tsoak\tall\tall\t259200\tbuilt\t0\n' "$SOAK_SCRIPT" > "$PLAN_FILE"
 else
     # Always verify built release-set entries are intact.
     if ! built_err=$("$JEPSEN_BIN" --release-set --check-built 2>&1 >/dev/null); then
@@ -477,11 +556,11 @@ else
 
     if [ "$SUITE_GATES" = "1" ]; then
         {
-            printf 'gate:check-release-ops\tgate\ttools/check-release-ops.sh --root %s\tgate\tall\tall\t0\tbuilt\n' "$SRC_DIR"
-            printf 'gate:make-test\tgate\tmake test\tgate\tall\tall\t0\tbuilt\n'
-            printf 'gate:make-upgrade-test\tgate\tmake upgrade-test\tgate\tall\tall\t0\tbuilt\n'
-            printf 'gate:make-runbook-test\tgate\tmake runbook-test\tgate\tall\tall\t0\tbuilt\n'
-            printf 'gate:make-alert-test\tgate\tmake alert-test\tgate\tall\tall\t0\tbuilt\n'
+            printf 'gate:check-release-ops\tgate\ttools/check-release-ops.sh --root %s\tgate\tall\tall\t0\tbuilt\t0\n' "$SRC_DIR"
+            printf 'gate:make-test\tgate\tmake test\tgate\tall\tall\t0\tbuilt\t0\n'
+            printf 'gate:make-upgrade-test\tgate\tmake upgrade-test\tgate\tall\tall\t0\tbuilt\t0\n'
+            printf 'gate:make-runbook-test\tgate\tmake runbook-test\tgate\tall\tall\t0\tbuilt\t0\n'
+            printf 'gate:make-alert-test\tgate\tmake alert-test\tgate\tall\tall\t0\tbuilt\t0\n'
         } >> "$PLAN_FILE"
     fi
 
@@ -615,7 +694,7 @@ for ln in rows:
             run_id = f"jc:{nem}:{geom}:{wl}"
             args = build_args(nem, geom, wl, sec)
             args_str = " ".join(args)
-            print(f"{run_id}\tjepsen\t{args_str}\t{nem}\t{geom}\t{wl}\t{sec}\t{status}")
+            print(f"{run_id}\tjepsen\t{args_str}\t{nem}\t{geom}\t{wl}\t{sec}\t{status}\t{int(sec_col)}")
             emitted += 1
 
 if missing_selected and not mode_status:
@@ -636,13 +715,24 @@ PY
 fi
 
 # Compute status summary and per-run seed/skip plan from manifest.tsv.
+#
+# What counts (a run is one plan entry; its attempts are the manifest rows of its run_id):
+#   - A jepsen or soak attempt that exited 1 is a violation or a failed coverage check of the run: AGENTS.md says a
+#     violation is never repeated. It stays a failure of the run for this commit however a later attempt ends, and the
+#     run is never started again (VIOLATION), until a person waives that attempt (--waive).
+#   - Exit 2 and every other non-zero code (a harness error, an interrupted lane) is run again with the next seed, at
+#     most 3 attempts (GIVEUP: failed, not run again), as tests/jepsen/rerun.sh does.
+#   - A pass needs exit 0, at least the planned --seconds (the run id has no duration, a short smoke run must not
+#     satisfy the 300 s entry) and no TSDBD/TSDB_CLI override recorded in the args. Other exit-0 attempts say nothing.
 summarize_manifest() {
     python3 -I - "$PLAN_FILE" "$MANIFEST_FILE" "$BASE_SEED" "$FULL_COMMIT" "$TREE_HASH" <<'PY'
 import os
+import re
 import sys
 
 plan_path, manifest_path, base_seed_str, full_commit, tree_hash = sys.argv[1:6]
 base_seed = int(base_seed_str)
+MAX_HARNESS_ATTEMPTS = 3
 
 planned = []
 with open(plan_path, "r", encoding="utf-8") as fh:
@@ -653,7 +743,8 @@ with open(plan_path, "r", encoding="utf-8") as fh:
         cols = ln.split("\t")
         planned.append(cols)
 
-records = {}
+attempts = {}   # run_id -> [dict(seed, rc, args, log, secs, override)]
+waived = {}     # run_id -> {seed: reason}
 if os.path.isfile(manifest_path):
     with open(manifest_path, "r", encoding="utf-8") as fh:
         for lno, ln in enumerate(fh, 1):
@@ -665,7 +756,7 @@ if os.path.isfile(manifest_path):
                     f"release-gates: FAIL: malformed manifest line {lno} in {manifest_path}: expected 9 fields, got {len(cols)}\n"
                 )
                 sys.exit(1)
-            c, t, rid, seed_s, _args, _mach, rc_s, _wall, logp = cols[:9]
+            c, t, rid, seed_s, args, _mach, rc_s, _wall, logp = cols[:9]
             if c != full_commit or t != tree_hash:
                 sys.stderr.write(
                     f"release-gates: FAIL: manifest entry for {rid} has commit {c} / tree {t} "
@@ -674,54 +765,83 @@ if os.path.isfile(manifest_path):
                 sys.exit(1)
             try:
                 seed_v = int(seed_s)
-                rc_v = int(rc_s)
+                rc_v = 0 if rc_s == "waive" else int(rc_s)
             except ValueError as exc:
                 sys.stderr.write(f"release-gates: FAIL: invalid integer in manifest line {lno}: {exc}\n")
                 sys.exit(1)
-            rec = records.get(rid)
-            if rec is None:
-                rec = {"passed": False, "max_seed": seed_v, "last_seed": seed_v, "last_rc": rc_v, "last_log": logp}
-                records[rid] = rec
-            else:
-                if seed_v > rec["max_seed"]:
-                    rec["max_seed"] = seed_v
-                rec["last_seed"] = seed_v
-                rec["last_rc"] = rc_v
-                rec["last_log"] = logp
-            # Latest attempt determines current passed/failed state.
-            rec["passed"] = (rc_v == 0)
+            if rc_s == "waive":
+                waived.setdefault(rid, {})[seed_v] = re.sub(r"^waive: ?", "", args)
+                continue
+            m = re.search(r"--seconds (\d+)", args)
+            attempts.setdefault(rid, []).append({
+                "seed": seed_v, "rc": rc_v, "args": args, "log": logp,
+                "secs": int(m.group(1)) if m else None,
+                "override": "env:TSDBD=" in args or "env:TSDB_CLI=" in args,
+            })
 
-passed = 0
-failed = 0
-remaining = 0
+passed = failed = remaining = 0
+short_runs = 0
+ignored = 0     # exit-0 attempts that do not count (too short, or with a binary override)
+earlier = 0     # failed attempts of runs that passed since
 failed_details = []
+items = []
 for cols in planned:
-    rid = cols[0]
-    rec = records.get(rid)
-    if rec is None:
-        remaining += 1
-    elif rec["passed"]:
-        passed += 1
-    else:
+    rid, kind = cols[0], cols[1]
+    strict = kind in ("jepsen", "soak")
+    planned_sec = int(cols[6]) if kind == "jepsen" else 0
+    rel_sec = int(cols[8]) if kind == "jepsen" and len(cols) > 8 else planned_sec
+    if planned_sec < rel_sec:
+        short_runs += 1
+    att = attempts.get(rid, [])
+    wv = waived.get(rid, {})
+
+    def valid_pass(a):
+        if a["rc"] != 0 or a["override"]:
+            return False
+        return kind != "jepsen" or (a["secs"] is not None and a["secs"] >= planned_sec)
+
+    # exit-0 attempts that are no pass (short or overridden) are no evidence either way
+    eff = [a for a in att if a["rc"] != 0 or valid_pass(a)]
+    ignored += len(att) - len(eff)
+    bad = [a for a in att if strict and a["rc"] == 1 and a["seed"] not in wv]
+    max_seed = max((a["seed"] for a in att), default=base_seed - 1)
+    if bad:
+        state, action, note = "failed", "VIOLATION", "exit 1: not run again, waive it or fix and start a new commit"
+        first = bad[0]
+        failed_details.append((rid, first["seed"], first["rc"], first["log"], note))
         failed += 1
-        failed_details.append((rid, rec["last_seed"], rec["last_rc"], rec["last_log"]))
+    elif eff and valid_pass(eff[-1]):
+        passed += 1
+        action = "SKIP"
+        earlier += sum(1 for a in eff if a["rc"] != 0)
+    elif eff:
+        last = eff[-1]
+        nfail = sum(1 for a in eff if a["rc"] != 0 and a["seed"] not in wv)
+        failed += 1
+        if strict and nfail >= MAX_HARNESS_ATTEMPTS:
+            action = "GIVEUP"
+            note = f"failed {nfail} attempts, not run again"
+        else:
+            action = "RERUN"
+            note = f"exit {last['rc']}"
+        failed_details.append((rid, last["seed"], last["rc"], last["log"], note))
+    else:
+        remaining += 1
+        action = "RERUN" if att else "RUN"
+    next_seed = max_seed + 1 if att else base_seed
+    items.append("ITEM\t" + action + "\t" + str(next_seed) + "\t" + "\t".join(cols))
 
 print(f"SUMMARY\t{passed}\t{failed}\t{remaining}\t{len(planned)}")
-for rid, lseed, lrc, llog in failed_details:
-    print(f"FAILED_ITEM\t{rid}\t{lseed}\t{lrc}\t{llog}")
-for cols in planned:
-    rid = cols[0]
-    rec = records.get(rid)
-    if rec is not None and rec["passed"]:
-        action = "SKIP"
-        next_seed = rec["max_seed"] + 1
-    elif rec is not None:
-        action = "RERUN"
-        next_seed = rec["max_seed"] + 1
-    else:
-        action = "RUN"
-        next_seed = base_seed
-    print("ITEM\t" + action + "\t" + str(next_seed) + "\t" + "\t".join(cols))
+print(f"SHORT\t{short_runs}")
+print(f"IGNORED\t{ignored}")
+print(f"EARLIER\t{earlier}")
+for rid, lseed, lrc, llog, note in failed_details:
+    print(f"FAILED_ITEM\t{rid}\t{lseed}\t{lrc}\t{llog}\t{note}")
+for rid in sorted(waived):
+    for seed_v in sorted(waived[rid]):
+        print(f"WAIVER\t{rid}\t{seed_v}\t{waived[rid][seed_v]}")
+for it in items:
+    print(it)
 PY
 }
 
@@ -730,13 +850,41 @@ PASSED_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SUMMARY" { print 
 FAILED_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SUMMARY" { print $3; exit }')
 REMAINING_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SUMMARY" { print $4; exit }')
 TOTAL_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SUMMARY" { print $5; exit }')
+SHORT_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SHORT" { print $2; exit }')
+IGNORED_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "IGNORED" { print $2; exit }')
+EARLIER_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "EARLIER" { print $2; exit }')
 
 print_status_line() {
     echo "release-gates: status for $FULL_COMMIT (tree $TREE_HASH): $PASSED_CNT passed, $FAILED_CNT failed, $REMAINING_CNT remaining (total $TOTAL_CNT)"
     printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "FAILED_ITEM" {
-        printf "  failed: %s (seed %s, exit %s, log %s)\n", $2, $3, $4, $5
+        printf "  failed: %s (seed %s, exit %s, log %s): %s\n", $2, $3, $4, $5, $6
     }'
+    printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "WAIVER" {
+        printf "  waived: %s seed %s: %s\n", $2, $3, $4
+    }'
+    if [ "${EARLIER_CNT:-0}" -gt 0 ]; then
+        echo "  note: $EARLIER_CNT earlier failed attempt(s) of runs that passed since are in the manifest"
+    fi
+    if [ "${IGNORED_CNT:-0}" -gt 0 ]; then
+        echo "  note: $IGNORED_CNT exit-0 attempt(s) not counted (shorter than planned, or with a TSDBD/TSDB_CLI override)"
+    fi
+    if [ "${SHORT_CNT:-0}" -gt 0 ]; then
+        echo "  NOT A SIGN-OFF: $SHORT_CNT planned run(s) are shorter than the release set's (--seconds/SECONDS/JEPSEN_SECONDS)"
+    fi
 }
+
+# jepsen_cluster dies with exit 2 when an outagefs control socket path does not fit sun_path (108 bytes with the NUL):
+# the longest planned one, with a 2-digit node number, must fit, so a long --dir fails now and not 20 runs in.
+SOCK_MAX=107
+SOCK_LONGEST=0
+while IFS=$'\t' read -r _tag _action _seed _rid _kind _args _rest; do
+    case "$_args" in *@OUTAGEFS@*) ;; *) continue ;; esac
+    _sock="$RUNS_DIR/$(safe_id_name "$_rid").seed${_seed}/run.XXXXXX/n21.octl"
+    [ "${#_sock}" -le "$SOCK_LONGEST" ] || SOCK_LONGEST=${#_sock}
+done < <(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "ITEM"')
+if [ "$MODE_STATUS" -eq 0 ] && [ "$SOCK_LONGEST" -gt "$SOCK_MAX" ]; then
+    die "the outagefs control sockets would be up to $SOCK_LONGEST bytes long under $RUNS_DIR (limit $SOCK_MAX): use a shorter --dir"
+fi
 
 if [ "$MODE_STATUS" -eq 1 ]; then
     print_status_line
@@ -750,6 +898,8 @@ if [ "$MODE_DRY_RUN" -eq 1 ]; then
     echo "release-gates: dry-run for $FULL_COMMIT (tree $TREE_HASH)"
     echo "  src:      $SRC_DIR"
     echo "  gate dir: $GATE_DIR"
+    echo "  runs dir: $RUNS_DIR"
+    echo "  longest outagefs socket path: $SOCK_LONGEST (limit $SOCK_MAX)"
     echo "  machine:  $GATE_MACHINE (lanes=$LANES, uring_lanes=$URING_LANES)"
     printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "ITEM" {
         printf "  %-5s %-36s seed=%s  %s\n", $2, $4, $3, $6
@@ -763,7 +913,7 @@ fi
     mkdir -p "$GATE_DIR" "$LOGS_DIR" "$RUNS_DIR"
 )
 my_uid=$(id -u)
-for _gd in "$GATE_DIR" "$LOGS_DIR" "$RUNS_DIR"; do
+for _gd in "$GATE_DIR" "$LOGS_DIR" ${RUNS_PARENT:+"$RUNS_PARENT"} "$RUNS_DIR"; do
     [ -d "$_gd" ] && [ ! -L "$_gd" ] || die "gate directory $_gd must be a real directory (not a symlink)"
     _gd_uid=$(stat -c %u "$_gd" 2>/dev/null || stat -f %u "$_gd" 2>/dev/null || echo "")
     [ "$_gd_uid" = "$my_uid" ] || die "gate directory $_gd is owned by uid '${_gd_uid}', expected uid $my_uid"
@@ -783,11 +933,6 @@ if [ ! -f "$MANIFEST_FILE" ]; then
     printf '# commit\ttree\trun_id\tseed\targs\tmachine\texit_code\twall_s\tlog_path\n' > "$MANIFEST_FILE"
 fi
 
-append_manifest_locked() {
-    local row="$1"
-    printf '%s\n' "$row" >> "$MANIFEST_FILE"
-}
-
 append_manifest() {
     local run_id=$1
     local seed=$2
@@ -803,17 +948,22 @@ append_manifest() {
     run_with_lock "$MANIFEST_LOCK" append_manifest_locked "$row"
 }
 
-safe_id_name() {
-    printf '%s' "$1" | tr '/:=,+' '_____'
-}
-
+# A VIOLATION or GIVEUP run is never started, resumed or not.
 EXEC_LIST=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' -v resume="$MODE_RESUME" '
     $1 == "ITEM" {
         action = $2
+        if (action == "VIOLATION" || action == "GIVEUP") next
         if (resume == 1 && action == "SKIP") next
         print $0
     }
 ')
+
+while IFS=$'\t' read -r _tag action _seed rid _rest; do
+    case "$action" in
+        VIOLATION) echo "release-gates: not running again: $rid (an attempt exited 1; --status names it, --waive clears a coverage failure)" >&2 ;;
+        GIVEUP) echo "release-gates: not running again: $rid (3 failed attempts)" >&2 ;;
+    esac
+done < <(printf '%s\n' "$SUMMARY_OUT")
 
 if [ "$MODE_RESUME" -eq 1 ]; then
     while IFS=$'\t' read -r _tag action _seed rid _rest; do
@@ -827,7 +977,7 @@ SUITE_FAILED=0
 LANE_FAILED=0
 JEPSEN_QUEUE=()
 
-while IFS=$'\t' read -r _tag action run_seed run_id kind args_disp nem geom wl sec status; do
+while IFS=$'\t' read -r _tag action run_seed run_id kind args_disp nem geom wl sec status rel_sec; do
     [ -n "${run_id:-}" ] || continue
     safe_id=$(safe_id_name "$run_id")
     log_path="$LOGS_DIR/${safe_id}.seed${run_seed}.log"
@@ -862,7 +1012,8 @@ while IFS=$'\t' read -r _tag action run_seed run_id kind args_disp nem geom wl s
                 SEQ_CHILD_PID=""
                 ;;
             gate:make-alert-test)
-                make -C "$SRC_DIR" B="$MAKE_B" alert-test >"$log_path" 2>&1 &
+                # the PromQL unit tests must run (promtool or the local Prometheus image): never a skipped pass
+                REQUIRE_PROMETHEUS=1 make -C "$SRC_DIR" B="$MAKE_B" alert-test >"$log_path" 2>&1 &
                 SEQ_CHILD_PID=$!
                 wait "$SEQ_CHILD_PID" || rc=$?
                 SEQ_CHILD_PID=""
@@ -895,7 +1046,7 @@ while IFS=$'\t' read -r _tag action run_seed run_id kind args_disp nem geom wl s
         t1=$(date +%s)
         wall_s=$((t1 - t0))
         [ "$rc" -eq 0 ] && rm -rf "$SOAK_DIR"
-        append_manifest "$run_id" "$run_seed" "$args_disp" "$rc" "$wall_s" "$log_path"
+        append_manifest "$run_id" "$run_seed" "$args_disp${OVERRIDE_NOTE:+ $OVERRIDE_NOTE}" "$rc" "$wall_s" "$log_path"
         if [ "$rc" -ne 0 ]; then
             echo "release-gates: FAIL: $run_id exited $rc (log $log_path)" >&2
             SUITE_FAILED=1
@@ -943,7 +1094,7 @@ run_jepsen_lane() {
         esac
     done
 
-    local disp_with_io="$disp_args --seed $run_seed --io $io_mode"
+    local disp_with_io="$disp_args --seed $run_seed --io $io_mode${OVERRIDE_NOTE:+ $OVERRIDE_NOTE}"
     local jc_pid=""
     lane_term() {
         if [ -n "$jc_pid" ]; then
@@ -1070,10 +1221,18 @@ PASSED_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SUMMARY" { print 
 FAILED_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SUMMARY" { print $3; exit }')
 REMAINING_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SUMMARY" { print $4; exit }')
 TOTAL_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SUMMARY" { print $5; exit }')
+SHORT_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "SHORT" { print $2; exit }')
+IGNORED_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "IGNORED" { print $2; exit }')
+EARLIER_CNT=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' '$1 == "EARLIER" { print $2; exit }')
 
 print_status_line
 
 if [ "$SUITE_FAILED" -ne 0 ] || [ "$LANE_FAILED" -ne 0 ] || [ "$FAILED_CNT" -gt 0 ] || [ "$REMAINING_CNT" -gt 0 ]; then
+    exit 1
+fi
+# A full matrix at shortened durations is complete but no release sign-off; filtered runs are targeted checks.
+if [ "$IS_SUBSET" -eq 0 ] && [ "${SHORT_CNT:-0}" -gt 0 ]; then
+    echo "release-gates: FAIL: the full matrix ran with shortened durations, not a sign-off" >&2
     exit 1
 fi
 exit 0

@@ -104,8 +104,13 @@ echo "test_release_gates: (a) ok"
 
 echo "=== (b) --status, commit mismatch refusal, dropnemesis, soak, missing target, --no-archive ==="
 STATUS_A=$(RELEASE_SET=kill RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
-    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_A" --status)
+    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_A" --seconds 15 --status)
 printf '%s\n' "$STATUS_A"
+# the run was 15 s long: against the full 300 s plan it does not count (a short run must not pass for a long one)
+STATUS_A_FULL=$(RELEASE_SET=kill RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
+    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_A" --status)
+printf '%s\n' "$STATUS_A_FULL" | grep -q "0 passed, 0 failed, 1 remaining" \
+    || fail "(b) a 15 s run counted against the plan of the release set's own duration: $STATUS_A_FULL"
 printf '%s\n' "$STATUS_A" | grep -q "1 passed, 0 failed, 0 remaining" \
     || fail "(b) --status did not show '1 passed, 0 failed, 0 remaining': $STATUS_A"
 
@@ -183,34 +188,60 @@ if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
 fi
 echo "test_release_gates: (b) ok"
 
-echo "=== (c1) double failure (seed 1 -> 2 -> 3) + --resume skips passed ==="
+echo "=== (c1) an exit 1 stays failed (never rerun), --waive, --resume skips passed and runs the waived one again ==="
 GATE_C="$WORK_DIR/gate-c"
 cp -a "$GATE_A" "$GATE_C"
+c_run() { # args of release-gates: kill and partition, one lane
+    env RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta SECONDS=10 LANES=1 GATE_MACHINE=test \
+        bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" "$@"
+}
+c_rows() { grep -c "jc:partition:replicas=3:meta" "$GATE_C/manifest.tsv" || true; }
 
-for attempt in 1 2; do
-    set +e
-    TSDBD=/bin/false RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta SECONDS=10 \
-        LANES=1 GATE_MACHINE=test \
-        bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" --resume \
-        >"$WORK_DIR/fail_run_${attempt}.out" 2>&1
-    FAIL_RC=$?
-    set -e
-    [ "$FAIL_RC" -ne 0 ] || fail "(c1) simulated failure attempt $attempt should exit non-zero"
+# A server that never listens makes jepsen_cluster exit 1 (a failed run is a violation as far as the gate can tell).
+set +e
+TSDBD=/bin/false c_run --resume >"$WORK_DIR/fail_run.out" 2>&1
+FAIL_RC=$?
+set -e
+[ "$FAIL_RC" -ne 0 ] || fail "(c1) simulated failure should exit non-zero"
+[ "$(c_rows)" -eq 1 ] || fail "(c1) expected 1 partition row after the failed run, got $(c_rows)"
+python3 -I - "$GATE_C/manifest.tsv" <<'PY'
+import sys
+rows = [ln.rstrip("\n").split("\t") for ln in open(sys.argv[1], encoding="utf-8") if ln.strip() and not ln.startswith("#")]
+part = [r for r in rows if r[2] == "jc:partition:replicas=3:meta"]
+assert len(part) == 1 and int(part[0][6]) == 1, f"expected one partition row with exit 1: {part}"
+assert "env:TSDBD=/bin/false" in part[0][4], f"a TSDBD override must be recorded in the args: {part[0][4]}"
+PY
 
-    set +e
-    STATUS_C_FAIL=$(RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
-        bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" --status 2>&1)
-    STATUS_C_RC=$?
-    set -e
-    [ "$STATUS_C_RC" -ne 0 ] || fail "(c1) --status after attempt $attempt should exit non-zero"
-    printf '%s\n' "$STATUS_C_FAIL" | grep -q "1 passed, 1 failed, 0 remaining" \
-        || fail "(c1) --status did not show '1 passed, 1 failed, 0 remaining': $STATUS_C_FAIL"
-done
+set +e
+STATUS_C_FAIL=$(c_run --status 2>&1)
+STATUS_C_RC=$?
+set -e
+[ "$STATUS_C_RC" -ne 0 ] || fail "(c1) --status after an exit 1 should exit non-zero"
+printf '%s\n' "$STATUS_C_FAIL" | grep -q "1 passed, 1 failed, 0 remaining" \
+    || fail "(c1) --status did not show '1 passed, 1 failed, 0 remaining': $STATUS_C_FAIL"
 
-# Third attempt with real tsdbd: must skip `kill` and rerun ONLY `partition` with seed_3 > seed_2 > seed_1.
-RESUME_OUT=$(RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta SECONDS=10 \
-    LANES=1 GATE_MACHINE=test \
-    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" --resume)
+# --resume with the real tsdbd must NOT start the failed run again: that would turn a violation green.
+set +e
+RESUME_FAIL=$(c_run --resume 2>&1)
+RESUME_FAIL_RC=$?
+set -e
+[ "$RESUME_FAIL_RC" -ne 0 ] || fail "(c1) --resume of an exit 1 run exited 0: $RESUME_FAIL"
+[ "$(c_rows)" -eq 1 ] || fail "(c1) --resume started the exit 1 run again ($(c_rows) partition rows): $RESUME_FAIL"
+printf '%s\n' "$RESUME_FAIL" | grep -q "not running again: jc:partition:replicas=3:meta" \
+    || fail "(c1) --resume did not say it keeps the exit 1 run: $RESUME_FAIL"
+
+# Waive the attempt: it is then run again with the next seed and must pass; the waiver is shown.
+set +e
+c_run --waive "jc:partition:replicas=3:meta:99" "not an attempt" >"$WORK_DIR/waive_bad.out" 2>&1
+WAIVE_BAD_RC=$?
+c_run --waive "jc:partition:replicas=3:meta:1" "   " >"$WORK_DIR/waive_empty.out" 2>&1
+WAIVE_EMPTY_RC=$?
+set -e
+[ "$WAIVE_BAD_RC" -ne 0 ] || fail "(c1) --waive of an attempt that is not in the manifest passed"
+[ "$WAIVE_EMPTY_RC" -ne 0 ] || fail "(c1) --waive without a reason passed"
+c_run --waive "jc:partition:replicas=3:meta:1" "the server binary was a stub" || fail "(c1) --waive failed"
+
+RESUME_OUT=$(c_run --resume)
 printf '%s\n' "$RESUME_OUT"
 printf '%s\n' "$RESUME_OUT" | grep -q "skip (already passed): jc:kill:replicas=3:meta" \
     || fail "(c1) --resume did not skip already-passed run"
@@ -224,17 +255,17 @@ part_rows = [r for r in rows if r[2] == "jc:partition:replicas=3:meta"]
 
 assert len(kill_rows) == 1, f"passed run should NOT be rerun; got {len(kill_rows)} kill rows"
 assert int(kill_rows[0][6]) == 0
-assert len(part_rows) == 3, f"expected 2 failed + 1 resumed attempt for partition; got {len(part_rows)} rows"
-seeds = [int(r[3]) for r in part_rows]
-rcs = [int(r[6]) for r in part_rows]
-assert rcs[0] != 0 and rcs[1] != 0 and rcs[2] == 0, f"unexpected rc sequence: {rcs}"
-assert seeds[0] < seeds[1] < seeds[2], f"expected strictly increasing seeds across retries, got {seeds}"
+assert len(part_rows) == 3, f"expected the failed attempt, its waiver and one resumed attempt; got {len(part_rows)} rows"
+assert part_rows[1][6] == "waive" and "the server binary was a stub" in part_rows[1][4], part_rows[1]
+assert int(part_rows[0][6]) == 1 and int(part_rows[2][6]) == 0, f"unexpected rc sequence: {[r[6] for r in part_rows]}"
+assert int(part_rows[0][3]) < int(part_rows[2][3]), f"expected a higher seed for the resumed attempt: {[r[3] for r in part_rows]}"
 PY
 
-STATUS_C_OK=$(RELEASE_SET=kill,partition RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta \
-    bash "$REPO_ROOT/tools/release-gates.sh" "$TARGET_REF" --dir "$GATE_C" --status)
+STATUS_C_OK=$(c_run --status)
 printf '%s\n' "$STATUS_C_OK" | grep -q "2 passed, 0 failed, 0 remaining" \
     || fail "(c1) final --status did not show '2 passed, 0 failed, 0 remaining': $STATUS_C_OK"
+printf '%s\n' "$STATUS_C_OK" | grep -q "waived: jc:partition:replicas=3:meta seed 1: the server binary was a stub" \
+    || fail "(c1) --status did not list the waiver: $STATUS_C_OK"
 echo "test_release_gates: (c1) ok"
 
 echo "=== (c2) parallel LANES=2 URING_LANES=1 with 3 runs ==="
@@ -471,4 +502,205 @@ printf '%s\n' "$RB_ERR" | grep -q "rolling-upgrade" || fail "(d) missing runbook
 printf '%s\n' "$RB_ERR" | grep -q "p1-prepare" || fail "(d) missing runbook output did not name owning step p1-prepare: $RB_ERR"
 
 echo "test_release_gates: (d) ok"
+echo "=== (e) a stub repository: what counts as a pass, never rerunning an exit 1, paths, stale binaries ==="
+# A scratch git repository holds a copy of the runner, a Makefile that "builds" shell stubs and a stub jepsen_cluster
+# that exits with the code the test names (STUB_RC="nemesis=rc,..."), checks the length of the outagefs socket path
+# like the real one (exit 2) and logs every run it starts (STUB_LOG): the rules of the runner run for real, in seconds.
+STUB_RELEASE_SET=$'kill\treplicas=3\tmeta\t300\tp1\tbuilt\nslow\treplicas=3\tmeta\t300\tp1\tbuilt\npartition\treplicas=3\tmeta\t300\tp1\tbuilt'
+make_stub_repo() { # dir
+    local d=$1
+    mkdir -p "$d/tools" "$d/stub"
+    cp "$REPO_ROOT/tools/release-gates.sh" "$d/tools/"
+    cp "$REPO_ROOT/.gitignore" "$d/.gitignore"
+    cat > "$d/Makefile" <<'MK'
+B ?= build
+$(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so: stub/plain.sh
+	@mkdir -p $(B) && ! grep -q '#error' $< && cp $< $@ && chmod +x $@
+$(B)/jepsen_cluster: stub/jepsen.sh
+	@mkdir -p $(B) && cp $< $@ && chmod +x $@
+MK
+    printf '#!/bin/sh\nexit 0\n' > "$d/stub/plain.sh"
+    {
+        printf '#!/bin/bash\n'
+        printf 'case " $* " in *" --release-set "*)\n'
+        printf '    case " $* " in *" --check-built "*|*" --check "*) exit 0 ;; esac\n'
+        printf '    printf "%%s\\n" %q; exit 0 ;;\n' "$STUB_RELEASE_SET"
+        printf 'esac\n'
+        cat <<'JS'
+dir="" nem="" outage=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dir) dir=$2; shift 2 ;;
+        --nemesis) nem=$2; shift 2 ;;
+        --outagefs) outage=1; shift 2 ;;
+        *) shift ;;
+    esac
+done
+echo "run $nem" >> "$STUB_LOG"
+if [ "$outage" = 1 ] && [ ${#dir} -ge 90 ]; then
+    sock="$dir/run.XXXXXX/n0.octl"
+    [ ${#sock} -lt 108 ] || { echo "the outagefs control socket path $sock is too long" >&2; exit 2; }
+fi
+rc=0
+for kv in ${STUB_RC//,/ }; do [ "${kv%%=*}" != "$nem" ] || rc=${kv#*=}; done
+exit "$rc"
+JS
+    } > "$d/stub/jepsen.sh"
+    (cd "$d" && git init -q . && git add -A && git -c user.name=t -c user.email=t@t commit -q -m stub)
+}
+STUB=$WORK_DIR/stub
+make_stub_repo "$STUB"
+export STUB_LOG=$WORK_DIR/stub.log
+: > "$STUB_LOG"
+stub_rg() { # extra args of the runner; the stub repo's copy of it, gate dir $SG, SECONDS from STUB_SECONDS
+    (cd "$STUB" && env ${STUB_SECONDS:+SECONDS=$STUB_SECONDS} LANES=1 GATE_MACHINE=stub \
+        RELEASE_RUNS_ROOT="$WORK_DIR/stub-runs" bash "$STUB/tools/release-gates.sh" HEAD --dir "$SG" "$@")
+}
+nrows() { grep -cvE '^(#|[[:space:]]*$)' "$1" || true; }
+nruns() { wc -l < "$STUB_LOG" | tr -d ' '; }
+want_rc() { # NAME WANT_NONZERO(0|1) RC
+    if [ "$2" = 1 ] && [ "$3" -eq 0 ]; then fail "(e) $1: exit 0, wanted non-zero"; fi
+    if [ "$2" = 0 ] && [ "$3" -ne 0 ]; then fail "(e) $1: exit $3, wanted 0"; fi
+    return 0
+}
+
+# (e1) an exit 1 is never run again and no later attempt clears it
+SG=$WORK_DIR/sg-e1
+set +e
+STUB_RC=partition=1 RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --seconds 300 >"$WORK_DIR/e1.out" 2>&1
+want_rc "e1 first run" 1 $?
+RUNS_BEFORE=$(nruns)
+STUB_RC= RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --resume --seconds 300 >"$WORK_DIR/e1.out" 2>&1
+want_rc "e1 --resume of an exit 1" 1 $?
+[ "$(nruns)" -eq "$RUNS_BEFORE" ] || fail "(e1) --resume started a run that had exited 1"
+grep -q "not running again: jc:partition:replicas=3:meta" "$WORK_DIR/e1.out" || fail "(e1) no 'not running again' line: $(cat "$WORK_DIR/e1.out")"
+# a plain run (without --resume) does not start it either
+RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --seconds 300 >"$WORK_DIR/e1.out" 2>&1
+want_rc "e1 plain run of an exit 1" 1 $?
+[ "$(nruns)" -eq "$RUNS_BEFORE" ] || fail "(e1) a plain run started a run that had exited 1"
+# a later passing row (what an old --resume produced) does not clear it
+printf '%s\t%s\t%s\t2\t--seconds 300 --seed 2 --io auto\tstub\t0\t5\t-\n' \
+    "$(git -C "$STUB" rev-parse HEAD)" "$(git -C "$STUB" rev-parse 'HEAD^{tree}')" jc:partition:replicas=3:meta >> "$SG/manifest.tsv"
+OUT=$(RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --status 2>&1)
+want_rc "e1 --status after a later pass" 1 $?
+printf '%s\n' "$OUT" | grep -q "0 passed, 1 failed, 0 remaining" || fail "(e1) status: $OUT"
+printf '%s\n' "$OUT" | grep -q "seed 1, exit 1" || fail "(e1) status does not name the seed of the exit 1: $OUT"
+set -e
+echo "test_release_gates: (e1) ok"
+
+# (e2) harness errors (exit 2) are rerun with the next seed, three attempts at most
+SG=$WORK_DIR/sg-e2
+: > "$STUB_LOG"
+set +e
+STUB_RC=partition=2 RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --seconds 300 >"$WORK_DIR/e2.out" 2>&1
+want_rc "e2 attempt 1" 1 $?
+for n in 2 3; do
+    STUB_RC=partition=2 RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --resume --seconds 300 >"$WORK_DIR/e2.out" 2>&1
+    want_rc "e2 attempt $n" 1 $?
+done
+[ "$(nruns)" -eq 3 ] || fail "(e2) expected 3 attempts, got $(nruns)"
+STUB_RC= RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --resume --seconds 300 >"$WORK_DIR/e2.out" 2>&1
+want_rc "e2 attempt 4" 1 $?
+[ "$(nruns)" -eq 3 ] || fail "(e2) a fourth attempt was started after three harness errors"
+grep -q "3 failed attempts\|failed 3 attempts" "$WORK_DIR/e2.out" || fail "(e2) no give-up line: $(cat "$WORK_DIR/e2.out")"
+python3 -I - "$SG/manifest.tsv" <<'PY'
+import sys
+rows = [ln.rstrip("\n").split("\t") for ln in open(sys.argv[1], encoding="utf-8") if ln.strip() and not ln.startswith("#")]
+assert [int(r[3]) for r in rows] == [1, 2, 3] and all(r[6] == "2" for r in rows), rows
+PY
+# two harness errors and then a pass: green, with a note of the earlier failures
+SG=$WORK_DIR/sg-e2b
+STUB_RC=partition=2 RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --seconds 300 >/dev/null 2>&1
+STUB_RC=partition=2 RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --resume --seconds 300 >/dev/null 2>&1
+STUB_RC= RELEASE_SET=partition RELEASE_WORKLOADS=meta stub_rg --resume --seconds 300 >"$WORK_DIR/e2.out" 2>&1
+want_rc "e2 pass after two harness errors" 0 $?
+grep -q "1 passed, 0 failed, 0 remaining" "$WORK_DIR/e2.out" || fail "(e2) final status: $(cat "$WORK_DIR/e2.out")"
+grep -q "2 earlier failed attempt" "$WORK_DIR/e2.out" || fail "(e2) no note of the earlier failures: $(cat "$WORK_DIR/e2.out")"
+set -e
+echo "test_release_gates: (e2) ok"
+
+# (e3) a short run does not satisfy the full duration; a binary override does not count; shortened full matrix is no sign-off
+SG=$WORK_DIR/sg-e3
+set +e
+RELEASE_SET=kill RELEASE_WORKLOADS=meta stub_rg --seconds 8 >"$WORK_DIR/e3.out" 2>&1
+want_rc "e3 subset smoke run" 0 $?
+grep -q "1 passed, 0 failed, 0 remaining" "$WORK_DIR/e3.out" || fail "(e3) smoke run status: $(cat "$WORK_DIR/e3.out")"
+grep -q "NOT A SIGN-OFF" "$WORK_DIR/e3.out" || fail "(e3) a duration override is not marked as no sign-off: $(cat "$WORK_DIR/e3.out")"
+OUT=$(stub_rg --status --no-suite-gates 2>&1)
+printf '%s\n' "$OUT" | grep -q "0 passed, 0 failed, 3 remaining" || fail "(e3) the 8 s run satisfied the 300 s entry: $OUT"
+OUT=$(stub_rg --resume --dry-run --no-suite-gates 2>&1)
+printf '%s\n' "$OUT" | grep -E "jc:kill:replicas=3:meta" | grep -q "^  RERUN" || fail "(e3) --resume would skip the 8 s run: $OUT"
+# the same 3 entries at SECONDS=8, unfiltered: runs, but is no sign-off
+SG=$WORK_DIR/sg-e3b
+STUB_SECONDS=8 stub_rg --no-suite-gates >"$WORK_DIR/e3.out" 2>&1
+want_rc "e3 full matrix at 8 s" 1 $?
+grep -q "NOT A SIGN-OFF" "$WORK_DIR/e3.out" || fail "(e3) full 8 s matrix: no NOT A SIGN-OFF: $(cat "$WORK_DIR/e3.out")"
+# a binary named in the environment: recorded, not counted
+SG=$WORK_DIR/sg-e3c
+TSDBD=/bin/true RELEASE_SET=kill RELEASE_WORKLOADS=meta stub_rg --seconds 300 >"$WORK_DIR/e3.out" 2>&1
+grep -q "env:TSDBD=/bin/true" "$SG/manifest.tsv" || fail "(e3) the TSDBD override is not in the manifest"
+grep -q "0 passed, 0 failed, 1 remaining" "$WORK_DIR/e3.out" || fail "(e3) a run with a TSDBD override counted: $(cat "$WORK_DIR/e3.out")"
+RELEASE_SET=kill RELEASE_WORKLOADS=meta stub_rg --resume --seconds 300 >"$WORK_DIR/e3.out" 2>&1
+want_rc "e3 resume with the real binary" 0 $?
+grep -q "1 passed, 0 failed, 0 remaining" "$WORK_DIR/e3.out" || fail "(e3) status after the real run: $(cat "$WORK_DIR/e3.out")"
+set -e
+echo "test_release_gates: (e3) ok"
+
+# (e4) --no-archive: make is always asked, so a binary of an older commit is not taken for this one
+SG=$WORK_DIR/sg-e4
+STUB4=$WORK_DIR/stub4
+make_stub_repo "$STUB4"
+set +e
+(cd "$STUB4" && NO_ARCHIVE=1 RELEASE_SET=kill RELEASE_WORKLOADS=meta bash tools/release-gates.sh HEAD --dir "$SG" --dry-run >/dev/null 2>&1)
+want_rc "e4 build at the first commit" 0 $?
+printf '#!/bin/sh\n#error this commit does not compile\n' > "$STUB4/stub/plain.sh"
+(cd "$STUB4" && git add -A && git -c user.name=t -c user.email=t@t commit -q -m broken)
+(cd "$STUB4" && NO_ARCHIVE=1 RELEASE_SET=kill RELEASE_WORKLOADS=meta bash tools/release-gates.sh HEAD --dir "$WORK_DIR/sg-e4b" --dry-run >"$WORK_DIR/e4.out" 2>&1)
+want_rc "e4 a commit that does not compile, with old binaries in build/" 1 $?
+set -e
+echo "test_release_gates: (e4) ok"
+
+# (e5) the default gate directory: ignored by git, a --no-archive manifest still usable, sockets short enough
+git -C "$REPO_ROOT" check-ignore -q build-release/x || fail "(e5) build-release/ is not in .gitignore"
+LONGROOT=$WORK_DIR/$(printf 'r%.0s' $(seq 1 45))
+mkdir -p "$LONGROOT"
+STUB5=$LONGROOT/tsdb
+make_stub_repo "$STUB5"
+stub5() { (cd "$STUB5" && LANES=1 GATE_MACHINE=stub RELEASE_BUILD_DIR="$WORK_DIR/build-release" \
+    RELEASE_SET=slow RELEASE_WORKLOADS=meta SECONDS=300 bash tools/release-gates.sh HEAD "$@"); }
+set +e
+OUT=$(stub5 --dry-run 2>&1)
+want_rc "e5 dry run without --dir" 0 $?
+LONGEST=$(printf '%s\n' "$OUT" | sed -n 's/^  longest outagefs socket path: \([0-9]*\) .*/\1/p')
+[ -n "$LONGEST" ] && [ "$LONGEST" -le 107 ] || fail "(e5) the default run scratch makes outagefs sockets of '$LONGEST' bytes: $OUT"
+RUNS5=$(printf '%s\n' "$OUT" | sed -n 's/^  runs dir: //p')
+case "$RUNS5" in "$STUB5"*) fail "(e5) the run scratch is inside the long checkout: $RUNS5" ;; esac
+# the real thing: an outagefs entry without --dir runs (the stub exits 2 on a socket path that is too long)
+: > "$STUB_LOG"
+stub5 >"$WORK_DIR/e5.out" 2>&1
+want_rc "e5 outagefs entry with the default directories" 0 $?
+grep -q "1 passed, 0 failed, 0 remaining" "$WORK_DIR/e5.out" || fail "(e5) status: $(cat "$WORK_DIR/e5.out")"
+# a --dir that is too long for the sockets is refused before the first run
+LONGDIR=$WORK_DIR/$(printf 'd%.0s' $(seq 1 100))
+: > "$STUB_LOG"
+(cd "$STUB5" && RELEASE_BUILD_DIR="$WORK_DIR/build-release" RELEASE_SET=slow RELEASE_WORKLOADS=meta \
+    bash tools/release-gates.sh HEAD --dir "$LONGDIR" >"$WORK_DIR/e5.out" 2>&1)
+want_rc "e5 a --dir too long for the sockets" 1 $?
+grep -q -- "--dir" "$WORK_DIR/e5.out" || fail "(e5) the refusal does not name --dir: $(cat "$WORK_DIR/e5.out")"
+[ "$(nruns)" -eq 0 ] || fail "(e5) a run started under a --dir that is too long"
+# --no-archive on a clean tree: the first run must not make the tree dirty (its manifest is then refused)
+STUB6=$WORK_DIR/stub6
+make_stub_repo "$STUB6"
+stub6() { (cd "$STUB6" && NO_ARCHIVE=1 LANES=1 GATE_MACHINE=stub RELEASE_SET=kill RELEASE_WORKLOADS=meta \
+    RELEASE_RUNS_ROOT="$WORK_DIR/stub-runs" bash tools/release-gates.sh HEAD --seconds 300 "$@"); }
+stub6 --no-suite-gates >"$WORK_DIR/e6.out" 2>&1
+want_rc "e5 no-archive run, default directory" 0 $?
+[ -z "$(git -C "$STUB6" status --porcelain)" ] || fail "(e5) the gate run left the tree dirty: $(git -C "$STUB6" status --porcelain)"
+OUT=$(stub6 --status 2>&1)
+want_rc "e5 no-archive --status on its own manifest" 0 $?
+printf '%s\n' "$OUT" | grep -q "1 passed, 0 failed, 0 remaining" || fail "(e5) no-archive status: $OUT"
+set -e
+case "$RUNS5" in /var/tmp/tsdb-rg-*) rm -rf "$RUNS5"; rmdir "$(dirname "$RUNS5")" 2>/dev/null || true ;; esac
+echo "test_release_gates: (e5) ok"
+
 echo "test_release_gates: ALL PASSED"
