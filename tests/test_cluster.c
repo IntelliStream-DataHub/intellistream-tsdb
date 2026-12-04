@@ -34615,6 +34615,23 @@ static int sr_count_oid_chunks(char sdirs[7][PATH_MAX + 96], uint32_t vol, const
     }
     return cnt;
 }
+/* How many parts server i's log says it settled; a line comes when the swap is over and the digest of its parts is queued. */
+static int sr_settled(int i)
+{
+    char path[PATH_MAX + 80], line[4096];
+    snprintf(path, sizeof path, "%s/n%d.log", base, i);
+    FILE *f = fopen(path, "r");
+    int n = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        const char *p = strstr(line, ": settled ");
+        if (p && strstr(p, "into the tier"))
+            n += atoi(p + strlen(": settled "));
+    }
+    if (f)
+        fclose(f);
+    return n;
+}
+
 #endif
 
 /* scrubrepair (R12, r12-repair; E11, E14, E25, E26, §5.9; PLAN.md D5, D9):
@@ -34815,13 +34832,31 @@ static void scen_scrubrepair(void)
     printf("  step 2 passed: two simultaneous bad data positions repaired bit-exact\n");
 
     /* ---- Step 3: Write day1 -> flip m+1=3 positions (0, 1, 2) -> unrecoverable, health log, nothing written. */
+    int tier0 = sr_settled(L), ec0 = ecb_ec_parts(L, num);
     ecb_write_day(c, ide, day0 + 2 * 86400000LL);
+    if ((rc = tsdbc_flush(c)) != 0)
+        die("scrubrepair: flush of day1: %s", ers(rc));
+    /* The leader reads a new object back and compares it with its source; one that is past repair by then makes it DIVERGED
+     * and another server the leader, and an object's chunks are on disk well before that (TSan). So the damage comes after
+     * all of the day is settled (its two batches may be two objects) and compared, and the object is chosen then. */
+    char dk[48], dv[16];
+    snprintf(dk, sizeof dk, "vol.%" PRIu32 ".digest_pending", num);
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        /* in this order: nothing is left to settle, every .ec part that is there has been logged, all are compared */
+        if (ecb_live_parts(L, num, live, sizeof live) == 0) {
+            int ec = ecb_ec_parts(L, num) - ec0;
+            if (ec > 0 && sr_settled(L) - tier0 >= ec && status_key(L, dk, dv, sizeof dv) && strcmp(dv, "0") == 0)
+                break;
+        }
+        if (now_ms() - t0 > 120000)
+            die("scrubrepair: day1 is not settled and compared with its source on leader %d in 120 s", L);
+    }
     char oid2[33] = "";
     char p2[6][PATH_MAX + 128];
     int s2[6];
     for (uint64_t t0 = now_ms(); !sr_find_obj(sdirs, num, oid1, oid2, p2, s2); usleep(200000))
-        if (now_ms() - t0 > 120000)
-            die("scrubrepair: day1 did not settle within 120 s");
+        if (now_ms() - t0 > 30000)
+            die("scrubrepair: no object of day1 on the stores");
 
     sr_flip_byte(p2[0], CHUNK_HDR_BYTES + 32);
     sr_flip_byte(p2[1], CHUNK_HDR_BYTES + 32);

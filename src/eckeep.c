@@ -1150,7 +1150,7 @@ int eckeep_status(eng *db, const char *name)
     return st;
 }
 
-bool eckeep_key_pending(eng *db, int64_t key)
+static bool pending_of(eng *db, int64_t key, bool any)
 {
     struct eckeep_eng *k = keep_of(db);
     if (!k)
@@ -1161,7 +1161,7 @@ bool eckeep_key_pending(eng *db, int64_t key)
     for (size_t i = 0; i < k->n && !pending; i++) {
         const kent *e = &k->e[i];
         int64_t ek;
-        if ((e->status == ECKEEP_PENDING || e->busy) && name_key(e->name, &ek) && ek == key) {
+        if ((e->status == ECKEEP_PENDING || e->busy) && name_key(e->name, &ek) && (any || ek == key)) {
             if (is_leader && e->bound) {
                 kjob *x = e->job[0] ? find_job(k, e->job) : NULL;
                 if (!x || !(x->j.flags & ECDJ_ARMED))
@@ -1172,7 +1172,7 @@ bool eckeep_key_pending(eng *db, int64_t key)
     }
     for (size_t i = 0; i < k->nj && !pending; i++) {
         const kjob *x = &k->jobs[i];
-        if (x->j.key == key && (x->status == ECKEEP_PENDING || x->busy)) {
+        if ((any || x->j.key == key) && (x->status == ECKEEP_PENDING || x->busy)) {
             if (is_leader && !(x->j.flags & ECDJ_ARMED))
                 continue;
             pending = true;
@@ -1181,6 +1181,9 @@ bool eckeep_key_pending(eng *db, int64_t key)
     pthread_mutex_unlock(&k->mu);
     return pending;
 }
+
+bool eckeep_key_pending(eng *db, int64_t key) { return pending_of(db, key, false); }
+bool eckeep_any_pending(eng *db) { return pending_of(db, 0, true); }
 
 int eckeep_test_wait(eng *db, const char *name, int64_t timeout_ms)
 {

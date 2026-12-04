@@ -129,6 +129,7 @@
 #include "../src/tiers.h"
 #include "../src/tier.h"
 #include "../src/eccache.h"
+#include "../src/eckeep.h"
 #include "../src/tiersalv.h"
 #include "../src/tierscrub.h"
 #include "../src/settle.h"
@@ -3648,6 +3649,8 @@ static void handle_status(req *r)
                 ST_PUT("vol.%u.early_releases=%llu\nvol.%u.merges_held=%llu\n", (unsigned)v->number,
                        (unsigned long long)eng_early_releases(vdb), (unsigned)v->number,
                        (unsigned long long)eng_merges_held(vdb));
+                if (v->redundancy == META_RED_EC) /* settled objects not yet compared with the parts they came from */
+                    ST_PUT("vol.%u.digest_pending=%d\n", (unsigned)v->number, eckeep_any_pending(vdb));
                 tsdb_cvol_unref(&vdb);
             }
         }

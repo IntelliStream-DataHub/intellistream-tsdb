@@ -85,6 +85,7 @@ int eckeep_status(eng *db, const char *name);
 /* R10 (src/ecpolicy.c): whether `key` has any settled_ file or digest job still ECKEEP_PENDING (or busy). Safe to
  * call under db->lock (k->mu is a leaf). */
 bool eckeep_key_pending(eng *db, int64_t key);
+bool eckeep_any_pending(eng *db); /* the same for any key: not every settled object has been read back and compared yet */
 /* tests: waits up to timeout_ms for `name` to leave ECKEEP_PENDING; its state (or TSDB_ERR_NOTFOUND). */
 int eckeep_test_wait(eng *db, const char *name, int64_t timeout_ms);
 /* tests: digests started since the open (each try counts, a store that was not UP included) */
