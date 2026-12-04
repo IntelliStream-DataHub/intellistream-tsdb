@@ -110,6 +110,13 @@ int bk_release(const char *vol_dir, uint64_t backup_id);
  * `v<N>.bkwork` cuts, never by an engine open: a database's neighbours are not the engine's to delete. */
 int bk_cleanup_stale(const char *parent_dir, const char *vol_name);
 
+/* Removes every `v<u32>.bkwork.bk-<u64>[.tmp]` directory under `parent_dir` whatever volume it names (parsed to the end;
+ * `v77.bkwork.bk-old` stays), except those for which `keep(volume, backup_id, ctx)` is true (a running cut), and fsyncs
+ * `parent_dir`. A crash during a cut leaves hard links to every part: when the replica is moved while the server is
+ * down, no open of that volume comes back to remove them and the space stays allocated. */
+typedef int (*bk_keep_fn)(uint32_t volume, uint64_t backup_id, void *ctx);
+int bk_sweep_orphan_cuts(const char *parent_dir, bk_keep_fn keep, void *ctx);
+
 /* Reads and validates `<cut_dir>/CUT` (magic, version, checksum, file names/kinds, no duplicates). */
 int bk_cut_man_read(const char *cut_dir, struct bk_cut_man *m);
 void bk_cut_man_free(struct bk_cut_man *m);

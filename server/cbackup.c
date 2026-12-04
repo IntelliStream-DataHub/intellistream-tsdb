@@ -27,6 +27,7 @@
 #define CB_SEC 1000000000ULL
 #define CB_RESEND_NS (2000ULL * CB_MS)
 #define CB_RETRY_BACKOFF_NS (500ULL * CB_MS)
+#define CB_SUPERSEDE_NS (10ULL * CB_SEC) /* a worker of a volume another node leads now, whose copy made no step this long, is replaced */
 #define CB_PROP_RETRY_NS (1500ULL * CB_MS)
 
 /* ---- little-endian wire helpers ---- */
@@ -300,6 +301,15 @@ void cbackup_status_free(struct cbackup_status *st)
 /* ---- metrics (lock-free) ---- */
 
 static _Atomic uint64_t g_bytes_total = 0;
+/* The backup id the operator aborted (set once the proposal is taken): the finalizer writes no MANIFEST for it. It belongs
+ * to the proposal, not to the active backup this server tracks, so adopting that very backup must not clear it. */
+static _Atomic uint64_t g_abort_req = 0;
+/* The Raft term this server orchestrates backups in (0: it does not lead): a finalizer begun in another term writes no
+ * MANIFEST, the Raft leader of now decides about that backup. */
+static _Atomic uint64_t g_lead_term = 0;
+#ifdef TSDB_TEST_HOOKS
+void (*cbackup_test_pre_manifest)(void);
+#endif
 static _Atomic uint64_t g_vols_failed_total = 0;
 
 void cbackup_metrics_get(struct cbackup_metrics *out)
@@ -370,41 +380,6 @@ static void cb_task_clear(struct cb_task *t)
     memset(t, 0, sizeof *t);
 }
 
-static int read_file_size_xxh(const char *path, uint64_t *size_out, uint64_t *xxh_out)
-{
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0)
-        return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 || (uint64_t)sb.st_size > (64ull << 20)) {
-        close(fd);
-        return TSDB_ERR_CORRUPT;
-    }
-    size_t len = (size_t)sb.st_size;
-    uint8_t *buf = len ? malloc(len) : NULL;
-    if (len && !buf) {
-        close(fd);
-        return TSDB_ERR_NOMEM;
-    }
-    size_t got = 0;
-    while (got < len) {
-        ssize_t r = read(fd, buf + got, len - got);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r <= 0) {
-            free(buf);
-            close(fd);
-            return TSDB_ERR_IO;
-        }
-        got += (size_t)r;
-    }
-    close(fd);
-    *size_out = (uint64_t)len;
-    *xxh_out = xxh64(buf ? buf : (const uint8_t *)"", len, 0);
-    free(buf);
-    return 0;
-}
-
 static void cb_sess_release(void)
 {
     if (W.sess_lfd >= 0) {
@@ -466,6 +441,12 @@ static int cb_verify_vol_man_refs(const bks_store *st, const struct bks_vol_man 
     return 0;
 }
 
+/* bks_find_vol_man's filter: a manifest of this target whose files and objects are all still there. */
+static bool cb_vol_man_refs_ok(const struct bks_vol_man *vm, void *ctx)
+{
+    return cb_verify_vol_man_refs((const bks_store *)ctx, vm) == 0;
+}
+
 static void run_init_target(struct cb_task *t)
 {
     int rc = cb_sess_acquire(t->dir, t->cluster_uuid);
@@ -521,11 +502,12 @@ static void run_scan_resume(struct cb_task *t)
         for (uint32_t i = 0; i < t->nvols; i++) {
             struct bks_vol_man vm;
             memset(&vm, 0, sizeof vm);
-            if (bks_read_vol_man(t->dir, t->cluster_uuid, t->id, (int64_t)t->vols[i], &vm) == 0) {
-                /* Verify every file/object referenced by v<N>.man is still on target (in case bks_delete swept
-                 * during the Raft failover gap while no leader held LOCK_SH). */
-                if (cb_verify_vol_man_refs(W.sess_st, &vm) == 0)
-                    t->vol_done[i] = 1;
+            /* A volume is done when an intact manifest of this backup is on the target and every file and object it
+             * names is still there (bks_delete may have swept during the Raft failover gap while no leader held
+             * LOCK_SH). Several attempts may have left a manifest each: the newest that passes counts. */
+            if (bks_find_vol_man(t->dir, t->cluster_uuid, t->id, (int64_t)t->vols[i], cb_vol_man_refs_ok, W.sess_st,
+                                 &vm, NULL, NULL) == 0) {
+                t->vol_done[i] = 1;
                 bks_vol_man_free(&vm);
             }
         }
@@ -560,29 +542,19 @@ static void run_finalize(struct cb_task *t)
         }
     }
 
-    const char *root = bks_root_path(st);
     for (uint32_t i = 0; i < t->nvols; i++) {
         uint32_t vol = t->vols[i];
         struct bks_vol_man vm;
         memset(&vm, 0, sizeof vm);
-        rc = bks_read_vol_man(t->dir, t->cluster_uuid, t->id, (int64_t)vol, &vm);
-        if (rc != 0) {
-            snprintf(t->err, sizeof t->err, "missing or invalid v%" PRIu32 ".man at finalize: rc=%d", vol, rc);
-            goto out;
-        }
-        char mpath[PATH_MAX];
-        int pn = snprintf(mpath, sizeof mpath, "%s/backups/%" PRIu64 "/v%" PRIu32 ".man", root, t->id, vol);
-        if (pn <= 0 || (size_t)pn >= sizeof mpath) {
-            bks_vol_man_free(&vm);
-            rc = TSDB_ERR_INVALID;
-            snprintf(t->err, sizeof t->err, "manifest path too long for v%" PRIu32, vol);
-            goto out;
-        }
         uint64_t msz = 0, mxxh = 0;
-        rc = read_file_size_xxh(mpath, &msz, &mxxh);
+        /* The session lock is held from here to the MANIFEST: no sweep can take a file away after this check. A volume
+         * whose files are gone (swept while no leader held the lock) has no manifest that passes it. */
+        rc = bks_find_vol_man(t->dir, t->cluster_uuid, t->id, (int64_t)vol, cb_vol_man_refs_ok, st, &vm, &msz, &mxxh);
         if (rc != 0) {
-            bks_vol_man_free(&vm);
-            snprintf(t->err, sizeof t->err, "cannot hash v%" PRIu32 ".man at finalize: rc=%d", vol, rc);
+            snprintf(t->err, sizeof t->err,
+                     "no intact v%" PRIu32 ".*.man with all its files on the target at finalize: rc=%d", vol, rc);
+            if (rc == TSDB_ERR_NOTFOUND)
+                rc = TSDB_ERR_CORRUPT;
             goto out;
         }
         mf.vols[i].volume = (int64_t)vol;
@@ -603,6 +575,22 @@ static void run_finalize(struct cb_task *t)
         mf.flags |= BKS_MF_HAS_META_SNAP;
     }
 
+#ifdef TSDB_TEST_HOOKS
+    if (cbackup_test_pre_manifest)
+        cbackup_test_pre_manifest();
+#endif
+    /* The operator's abort is refused while this runs (finalize_inflight); should one have been taken all the same, no
+     * MANIFEST: `backup list` would call complete a backup the operator was told is aborted. */
+    if (atomic_load_explicit(&g_abort_req, memory_order_acquire) == t->id) {
+        snprintf(t->err, sizeof t->err, "backup %" PRIu64 " was aborted while it was being finished", t->id);
+        rc = TSDB_ERR_ABANDONED;
+        goto out;
+    }
+    if (atomic_load_explicit(&g_lead_term, memory_order_acquire) != t->term) {
+        snprintf(t->err, sizeof t->err, "this server stopped leading the metadata group before the MANIFEST was written");
+        rc = TSDB_ERR_ABANDONED;
+        goto out;
+    }
     rc = bks_write_manifest(st, &mf);
     if (rc != 0)
         snprintf(t->err, sizeof t->err, "failed to write MANIFEST: rc=%d", rc);
@@ -706,11 +694,18 @@ struct cb_vol {
     int pin_pending;
     int cut_started;
     int needs_unpin;
+    int swept; /* the scan of a new Raft leader found no usable manifest of this volume: whatever any node cached before
+                * that scan is void, and stays so for a node that gets the volume only at a later attempt */
+    int fresh; /* every command of the running attempt says "copy again" (set from `swept` at each dispatch) until its PIN */
     uint64_t pin_prop_ns;
     uint64_t unpin_prop_ns;
     uint64_t last_cmd_ns;
     uint64_t retry_after_ns;
     uint64_t leaderless_since_ns;
+    uint64_t other_leader_since_ns; /* since when the record names a live leader other than the assigned worker */
+    uint64_t prog_ticks;            /* the worker's step counter as its last PIN carried it */
+    uint64_t prog_since_ns;         /* when that counter last moved (or the worker was taken on) */
+    uint64_t bytes_live;            /* bytes the running copy has moved, from the same PIN (status only) */
 };
 
 struct cb_exp_track {
@@ -748,6 +743,8 @@ static struct {
     uint64_t done_proposed_ns;
     uint64_t abort_proposed_ns;
 
+    uint64_t abort_req_term; /* the term in which g_abort_req's proposal was taken */
+
     /* last abort diagnostic & last completed bytes for CLI status poll */
     uint64_t last_abort_id;
     char last_abort_reason[META_BACKUP_REASON_MAX];
@@ -782,10 +779,18 @@ static void cb_clear_active(void)
     CB.wait_s = 0;
     CB.dir[0] = '\0';
     CB.scanned = 0;
-    CB.scan_inflight = 0;
-    CB.finalize_inflight = 0;
     CB.done_proposed_ns = 0;
     CB.abort_proposed_ns = 0;
+    /* scan_inflight and finalize_inflight stay: they say what the worker thread runs, whoever leads, and go when its result
+     * is taken (cb_handle_worker_done). Nor is g_abort_req cleared here (cb_drop_abort_req). */
+}
+
+/* The operator's abort is decided (the backup is gone) or cannot be ours any more (the term ended: the entry is either
+ * lost or committed by a later leader, which a leader applies before it acts on the backup again). */
+static void cb_drop_abort_req(void)
+{
+    atomic_store_explicit(&g_abort_req, 0, memory_order_release);
+    CB.abort_req_term = 0;
 }
 
 static struct cb_vol *cb_find_vol(uint32_t vol)
@@ -912,6 +917,10 @@ void cbackup_stop(void)
     pthread_mutex_unlock(&W.mu);
 
     cb_clear_active();
+    CB.scan_inflight = 0;
+    CB.finalize_inflight = 0;
+    cb_drop_abort_req();
+    atomic_store_explicit(&g_lead_term, 0, memory_order_release);
     free(CB.exp);
     CB.exp = NULL;
     CB.nexp = CB.capexp = 0;
@@ -1038,6 +1047,45 @@ void cbackup_admin_start(uint64_t conn, uint32_t reqid, const uint8_t *body, siz
     CB.init_wait_s = wait_s;
 }
 
+void cbackup_admin_abort(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
+{
+    (void)body;
+    (void)n;
+    const struct meta_state *sm = cl_meta();
+    if (!sm || !sm->initialised || sm->backup_id == 0) {
+        const char *msg = "no backup is running";
+        cl_admin_reply(conn, reqid, META_ERR_STATE, msg, strlen(msg));
+        return;
+    }
+    /* Once the finalizer has begun (it checks g_abort_req before it writes MANIFEST) or has written it, BACKUP_DONE is on
+     * its way: an abort proposed now could commit first and leave a MANIFEST for a backup the operator was told is
+     * aborted. Refused, the operator asks again after DONE (then "no backup is running"). */
+    if (CB.finalize_inflight || CB.last_done_id == sm->backup_id) { /* also when this leader has not adopted it again yet */
+        const char *msg = "the backup is being finished (MANIFEST); it completes in a moment, not abortable now";
+        cl_admin_reply(conn, reqid, CLUSTER_ERR_RETRY, msg, strlen(msg));
+        return;
+    }
+    /* Answered once the abort has committed (a proposal the leader cannot take is the CLI's error), so a backup started
+     * right after `backup abort` finds none running. */
+    char msg[96];
+    snprintf(msg, sizeof msg, "aborted backup %" PRIu64, sm->backup_id);
+    uint64_t id = sm->backup_id;
+    static const char reason[] = "aborted by the operator";
+    cl_say("backup %" PRIu64 ": aborting: %s", id, reason);
+    struct meta_entry e;
+    meta_entry_init(&e);
+    meta_op_backup_abort(&e, id, reason);
+    /* Recorded only once the proposal is taken: `backup status` must not say "aborted" of a backup that goes on
+     * (a proposal the leader refused) or that completed first. */
+    if (cl_propose_reply(&e, conn, reqid, 0, msg) == 0) {
+        CB.last_abort_id = id;
+        snprintf(CB.last_abort_reason, sizeof CB.last_abort_reason, "%s", reason);
+        atomic_store_explicit(&g_abort_req, id, memory_order_release);
+        CB.abort_req_term = cl_term();
+    }
+    meta_entry_free(&e);
+}
+
 void cbackup_admin_status(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
 {
     (void)body;
@@ -1051,8 +1099,11 @@ void cbackup_admin_status(uint64_t conn, uint32_t reqid, const uint8_t *body, si
         snprintf(st.dir, sizeof st.dir, "%s", sm->backup_dir);
         st.last_backup_id = sm->last_backup_id;
         st.last_backup_ms = sm->last_backup_ms;
-        st.last_abort_id = CB.last_abort_id;
-        snprintf(st.last_abort_reason, sizeof st.last_abort_reason, "%s", CB.last_abort_reason);
+        /* an abort that has not committed (the backup runs) or that lost the race with the backup's own DONE is not one */
+        if (CB.last_abort_id != sm->last_backup_id && CB.last_abort_id != sm->backup_id) {
+            st.last_abort_id = CB.last_abort_id;
+            snprintf(st.last_abort_reason, sizeof st.last_abort_reason, "%s", CB.last_abort_reason);
+        }
         if (sm->backup_id == 0 && sm->last_backup_id != 0 && sm->last_backup_id == CB.last_done_id)
             st.total_bytes_copied = CB.last_done_bytes;
         if (sm->backup_id != 0) {
@@ -1069,11 +1120,11 @@ void cbackup_admin_status(uint64_t conn, uint32_t reqid, const uint8_t *body, si
                             st.vols[i].state = v->state;
                             st.vols[i].node = v->assigned_node;
                             st.vols[i].attempts = v->attempts;
-                            st.vols[i].bytes_copied = v->bytes_copied;
+                            st.vols[i].bytes_copied = v->state == CBACKUP_VOL_COPYING ? v->bytes_live : v->bytes_copied;
                             st.vols[i].bytes_skipped = v->bytes_skipped;
                             st.vols[i].pin_pos =
                                 (mv && mv->backup_pin_id == sm->backup_id) ? mv->backup_pin_pos : v->pin_pos;
-                            st.total_bytes_copied += v->bytes_copied;
+                            st.total_bytes_copied += st.vols[i].bytes_copied;
                         }
                     } else {
                         st.nvols = 0;
@@ -1127,14 +1178,27 @@ void cbackup_on_vmsg(uint32_t from, const struct cluster_vmsg *m)
     uint64_t now = cl_now_ns();
     if (m->kind == CL_VMSG_BACKUP_PIN) {
         if (vi->state == CBACKUP_VOL_PENDING) {
+            /* A PIN adopts the sender only when it is the volume's leader now and no unpin is owed: the replayed PIN of
+             * a worker that was superseded (stuck on its disk, or no longer the writer) must not take the volume back. */
+            const struct meta_volume *pv = meta_volume(sm, vi->volume);
+            if (vi->needs_unpin || !pv || pv->leader != from)
+                return;
             vi->state = CBACKUP_VOL_COPYING;
             vi->assigned_node = from;
             vi->last_cmd_ns = now;
+            vi->prog_ticks = m->rid;
+            vi->prog_since_ns = now;
         }
         if (vi->assigned_node != from)
             return;
+        if (m->rid != vi->prog_ticks) {
+            vi->prog_ticks = m->rid;
+            vi->prog_since_ns = now;
+        }
+        vi->bytes_live = m->start;
         vi->cut_started = 1;
         vi->needs_unpin = 0;
+        vi->fresh = 0; /* a new cut is made: the worker has forgotten its cached result, no command says "again" any more */
         vi->pin_pos = m->durable;
         const struct meta_volume *mv = meta_volume(sm, vi->volume);
         if (mv && mv->backup_pin_id == bid && mv->backup_pin_pos == vi->pin_pos) {
@@ -1156,6 +1220,10 @@ void cbackup_on_vmsg(uint32_t from, const struct cluster_vmsg *m)
         if (vi->state != CBACKUP_VOL_COPYING || vi->assigned_node != from)
             return; /* reject stale result from non-assigned node */
         int32_t rc = (int32_t)(int64_t)m->start;
+        /* "Copied" from a node that has not answered "copy again" with a PIN yet is its result of before the scan (its
+         * answer to the former Raft leader, still on its way): the files it speaks of are gone. */
+        if (rc == 0 && vi->fresh)
+            return;
         if (rc == 0) {
             vi->state = CBACKUP_VOL_DONE;
             vi->assigned_node = from;
@@ -1282,6 +1350,10 @@ static void cb_handle_worker_done(uint64_t now)
                             vi->state = CBACKUP_VOL_DONE;
                             already++;
                         }
+                    } else {
+                        struct cb_vol *vi = cb_find_vol(done.vols[i]);
+                        if (vi)
+                            vi->swept = 1;
                     }
                 }
                 cl_say("backup %" PRIu64 ": resumed on new Raft leader (%" PRIu32 "/%" PRIu32 " volumes already on target)",
@@ -1296,6 +1368,12 @@ static void cb_handle_worker_done(uint64_t now)
 
     if (done.kind == CB_TASK_FINALIZE) {
         CB.finalize_inflight = 0;
+        if (done.rc == 0 && CB.last_done_id != done.id) {
+            /* Whoever leads now: this server wrote the backup's MANIFEST. Should it lead again before BACKUP_DONE has
+             * committed, it refuses an abort. (The copied bytes are known only to the leader of that term, below.) */
+            CB.last_done_id = done.id;
+            CB.last_done_bytes = 0;
+        }
         if (leading && done.term == cl_term() && sm && sm->backup_id == done.id && CB.active_id == done.id) {
             if (done.rc != 0) {
                 cb_propose_abort(done.id, done.err, now);
@@ -1303,7 +1381,6 @@ static void cb_handle_worker_done(uint64_t now)
                 uint64_t sum_copied = 0;
                 for (uint32_t i = 0; i < CB.nvols; i++)
                     sum_copied += CB.vols[i].bytes_copied;
-                CB.last_done_id = done.id;
                 CB.last_done_bytes = sum_copied;
                 struct meta_entry e;
                 meta_entry_init(&e);
@@ -1322,9 +1399,32 @@ static void cb_handle_worker_done(uint64_t now)
     cb_task_clear(&done);
 }
 
+/* The Raft role or term of this server changed. Called at once, not only at the next duty (100 ms): the server elected
+ * after us can take an abort within that time, and a finalizer still running here must not write its MANIFEST then. */
+void cbackup_on_role(void)
+{
+    atomic_store_explicit(&g_lead_term, cl_leading() ? cl_term() : 0, memory_order_release);
+}
+
+/* The cluster thread has ended: this server sends no more heartbeats, so whatever its role says it stops leading. Before
+ * cbackup_stop, which waits for a finalizer that may be at work on a slow target. */
+void cbackup_quit_role(void)
+{
+    atomic_store_explicit(&g_lead_term, 0, memory_order_release);
+}
+
 void cbackup_duty(uint64_t now)
 {
+    cbackup_on_role();
     cb_handle_worker_done(now);
+    if (atomic_load_explicit(&g_abort_req, memory_order_relaxed) != 0 && (!cl_leading() || cl_term() != CB.abort_req_term))
+        cb_drop_abort_req();
+
+    const struct meta_state *sm = cl_meta();
+    /* This abort's backup completed first, or an abort that was lost with its term let it complete: forget it, or it would
+     * be shown as aborted once another backup is the last one. */
+    if (sm && CB.last_abort_id != 0 && CB.last_abort_id == sm->last_backup_id)
+        CB.last_abort_id = 0;
 
     if (!cl_leading()) {
         if (CB.active_id != 0)
@@ -1336,7 +1436,6 @@ void cbackup_duty(uint64_t now)
         return;
     }
 
-    const struct meta_state *sm = cl_meta();
     if (!sm || !sm->initialised)
         return;
 
@@ -1346,8 +1445,16 @@ void cbackup_duty(uint64_t now)
         CB.pending_wait_s = 0;
     }
 
+    /* An abort (or DONE) of an earlier term may stand in this new leader's log and not be applied yet: nothing is resumed
+     * or finished from a state that may be about to change. An applied entry of this term has every earlier one before it. */
+    if (sm->applied_term != cl_term())
+        return;
+
     /* Expire any backup pins past expires_ms. */
     cb_expire_pins(sm, now);
+
+    if (atomic_load_explicit(&g_abort_req, memory_order_relaxed) != sm->backup_id)
+        cb_drop_abort_req(); /* none, or it has been applied */
 
     if (sm->backup_id == 0) {
         if (CB.active_id != 0)
@@ -1388,6 +1495,11 @@ void cbackup_duty(uint64_t now)
             CB.scanned = 0; /* Raft leader failover: scan target for already-completed v<N>.man */
         }
     }
+
+    /* The operator's abort of this backup is in our log (taken in this term: it commits, or we stop leading): no scan, no
+     * copy and above all no MANIFEST for it any more. */
+    if (atomic_load_explicit(&g_abort_req, memory_order_relaxed) == CB.active_id)
+        return;
 
     if (!CB.scanned) {
         if (!CB.scan_inflight && cb_worker_idle()) {
@@ -1455,6 +1567,39 @@ void cbackup_duty(uint64_t now)
         }
 
         const struct meta_volume *mv = meta_volume(sm, vi->volume);
+        /* A worker that is heard but is no longer the volume's leader, and whose copy has made no step for
+         * CB_SUPERSEDE_NS (its disk hangs, or it was deposed and restarted and no longer has a worker: its command is
+         * dropped without an answer, no PIN comes back), is replaced like a lost one, without burning an attempt. A
+         * worker that goes on is left alone: it copies from hard links of its own cut and outlives a leader change
+         * (a planned transfer, a failover and back), and a copy of another replica would start over. The unpin
+         * makes a live old worker cancel itself. */
+        if (vi->cut_started && mv && mv->leader && mv->leader != vi->assigned_node) {
+            const struct meta_member *lm2 = meta_member(sm, mv->leader);
+            if (lm2 && lm2->state == META_UP && cl_heard_fresh(mv->leader, now)) {
+                if (vi->other_leader_since_ns == 0)
+                    vi->other_leader_since_ns = now;
+                uint64_t quiet_since = vi->other_leader_since_ns > vi->prog_since_ns ? vi->other_leader_since_ns
+                                                                                     : vi->prog_since_ns;
+                if (now >= quiet_since + CB_SUPERSEDE_NS) {
+                    cl_say("backup %" PRIu64 ": volume %" PRIu32 " is led by node %" PRIu32 " now; worker node %" PRIu32
+                           " made no step for %u s: copying it again",
+                           CB.active_id, vi->volume, mv->leader, vi->assigned_node, (unsigned)(CB_SUPERSEDE_NS / CB_SEC));
+                    vi->state = CBACKUP_VOL_PENDING;
+                    vi->assigned_node = 0;
+                    vi->pin_pending = 0;
+                    vi->cut_started = 0;
+                    vi->needs_unpin = 1;
+                    vi->unpin_prop_ns = 0;
+                    vi->other_leader_since_ns = 0;
+                    vi->retry_after_ns = now + CB_RETRY_BACKOFF_NS;
+                    continue;
+                }
+            } else {
+                vi->other_leader_since_ns = 0;
+            }
+        } else {
+            vi->other_leader_since_ns = 0;
+        }
         /* If volume leadership changed before this worker ever started a cut, re-dispatch to the new leader without
          * burning an attempt (the old node ignored the stale-epoch command). */
         if (!vi->cut_started && mv && mv->leader != vi->assigned_node && now >= vi->last_cmd_ns + CB_RETRY_BACKOFF_NS) {
@@ -1484,7 +1629,7 @@ void cbackup_duty(uint64_t now)
             cmd.volume = vi->volume;
             cmd.epoch = mv ? mv->epoch : 0;
             cmd.node = cl_self();
-            cmd.arg = CB.active_id;
+            cmd.arg = CB.active_id | (vi->fresh ? CL_VOLCMD_BACKUP_FRESH : 0);
             snprintf(cmd.dir, sizeof cmd.dir, "%s", CB.dir);
             if (cl_volcmd_send(vi->assigned_node, &cmd) == 0)
                 vi->last_cmd_ns = now;
@@ -1600,13 +1745,14 @@ void cbackup_duty(uint64_t now)
             continue;
 #endif
 
+        vi->fresh = vi->swept;
         struct cluster_volcmd cmd;
         memset(&cmd, 0, sizeof cmd);
         cmd.kind = CL_VOLCMD_BACKUP;
         cmd.volume = vi->volume;
         cmd.epoch = mv->epoch;
         cmd.node = cl_self();
-        cmd.arg = CB.active_id;
+        cmd.arg = CB.active_id | (vi->fresh ? CL_VOLCMD_BACKUP_FRESH : 0);
         snprintf(cmd.dir, sizeof cmd.dir, "%s", CB.dir);
         if (cl_volcmd_send(ldr, &cmd) == 0) {
             cl_say("backup %" PRIu64 ": dispatched volume %" PRIu32 " to leader node %" PRIu32 " (epoch %" PRIu64 ")",
@@ -1616,6 +1762,9 @@ void cbackup_duty(uint64_t now)
             vi->last_cmd_ns = now;
             vi->pin_pending = 0;
             vi->cut_started = (mv->backup_pin_id == CB.active_id && !vi->needs_unpin) ? 1 : 0;
+            vi->prog_ticks = 0;
+            vi->prog_since_ns = now;
+            vi->bytes_live = 0;
             vi->retry_after_ns = 0;
         }
     }

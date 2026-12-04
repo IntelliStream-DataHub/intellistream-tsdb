@@ -38,6 +38,9 @@
 #define RESTORE_DISPATCH_RETRY_NS (2000ull * 1000000ull)
 #define RESTORE_PROPOSE_RETRY_NS (2000ull * 1000000ull)
 #define RESTORE_IOBUF (256u << 10)
+/* An install that answers UNAVAILABLE (its node's metadata copy lags, a stripe member is away) is dispatched again, this
+ * many attempts in all per volume and restore job; then the restore fails and restore-data may be given again. */
+#define RESTORE_INSTALL_TRIES 5u
 
 /* ---- mutants & test hooks (TSDB_TEST_HOOKS only) ---- */
 
@@ -46,6 +49,7 @@ static int g_mutant;
 #ifdef TSDB_TEST_HOOKS
 static char g_stall_file[PATH_MAX];
 static char g_renc_stall_file[PATH_MAX];
+static char g_unavail_file[PATH_MAX];
 #endif
 
 static void restore_env_init_fn(void)
@@ -61,6 +65,8 @@ static void restore_env_init_fn(void)
             g_mutant = RESTORE_MUT_FNOLOW;
         else if (strcmp(m, "rencnosum") == 0)
             g_mutant = RESTORE_MUT_RENCNOSUM;
+        else if (strcmp(m, "restoreresumenewest") == 0)
+            g_mutant = RESTORE_MUT_RESUMENEWEST;
     }
     const char *t = getenv("TSDB_RESTORE_TEST");
     if (t && *t) {
@@ -72,6 +78,8 @@ static void restore_env_init_fn(void)
                 snprintf(g_stall_file, sizeof g_stall_file, "%s", tok + 11);
             else if (strncmp(tok, "renc_stall_file=", 16) == 0 && tok[16])
                 snprintf(g_renc_stall_file, sizeof g_renc_stall_file, "%s", tok + 16);
+            else if (strncmp(tok, "unavail_file=", 13) == 0 && tok[13])
+                snprintf(g_unavail_file, sizeof g_unavail_file, "%s", tok + 13);
         }
     }
 #endif
@@ -562,8 +570,8 @@ static int open_key_file_nofollow(int broot_fd, uint64_t xxh, uint64_t sz, int *
     return 0;
 }
 
-/* Step-by-step O_NOFOLLOW open of `<broot_fd>/backups/<bid>/meta.snap`, verifying S_ISREG. */
-static int open_meta_snap_nofollow(int broot_fd, uint64_t bid, int *fd_out)
+/* Step-by-step O_NOFOLLOW open of `<broot_fd>/backups/<bid>/meta.<hash>.snap`, verifying S_ISREG. */
+static int open_meta_snap_nofollow(int broot_fd, uint64_t bid, uint64_t snap_xxh64, int *fd_out)
 {
     *fd_out = -1;
     int bfd = openat(broot_fd, "backups", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -576,7 +584,9 @@ static int open_meta_snap_nofollow(int broot_fd, uint64_t bid, int *fd_out)
     close(bfd);
     if (bkfd < 0)
         return (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
-    int fd = openat(bkfd, BKS_META_SNAP_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    char sname[BKS_META_SNAP_NAME_MAX];
+    (void)bks_meta_snap_name(snap_xxh64, sname, sizeof sname);
+    int fd = openat(bkfd, sname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     e = errno;
     close(bkfd);
     if (fd < 0)
@@ -605,11 +615,9 @@ static uint64_t parse_part_max_block(const char *name)
 
 /* Copies content-keyed file `(want_xxh, want_size)` from `broot_fd` into `dst_dfd/dst_name`, verifies size and xxh64,
  * and runs `bks_verify_part_fd` when `is_part` is true. */
-static int copy_verified_file(int broot_fd, int dst_dfd, const char *dst_name, uint64_t want_size, uint64_t want_xxh,
-                              bool is_part, char *err, size_t err_cap)
+static int copy_verified_fd(int sfd, int rc, int dst_dfd, const char *dst_name, uint64_t want_size, uint64_t want_xxh,
+                            bool is_part, char *err, size_t err_cap)
 {
-    int sfd = -1;
-    int rc = open_key_file_nofollow(broot_fd, want_xxh, want_size, &sfd);
     if (rc != 0) {
         snprintf(err, err_cap, "cannot open backup content file for %s (%s)", dst_name, tsdb_strerror(rc));
         return rc;
@@ -669,6 +677,49 @@ static int copy_verified_file(int broot_fd, int dst_dfd, const char *dst_name, u
     }
     close(dfd);
     return rc;
+}
+
+static int copy_verified_file(int broot_fd, int dst_dfd, const char *dst_name, uint64_t want_size, uint64_t want_xxh,
+                              bool is_part, char *err, size_t err_cap)
+{
+    int sfd = -1;
+    int rc = open_key_file_nofollow(broot_fd, want_xxh, want_size, &sfd);
+    return copy_verified_fd(sfd, rc, dst_dfd, dst_name, want_size, want_xxh, is_part, err, err_cap);
+}
+
+/* Copies the decoded settled object `objects/<oid>.part` as a plain part file (size, xxh64 and part checksums checked). */
+static int copy_verified_obj(int broot_fd, int dst_dfd, const char *dst_name, const uint8_t oid[16], uint64_t want_size,
+                             uint64_t want_xxh, char *err, size_t err_cap)
+{
+    /* step by step O_NOFOLLOW like open_key_file_nofollow: the backup target is not trusted to be what it names */
+    char rel[64];
+    bks_obj_relpath(oid, rel, sizeof rel); /* "objects/<hex>.part" */
+    const char *slash = strchr(rel, '/');
+    int sfd = -1, rc = TSDB_ERR_CORRUPT;
+    if (slash) {
+        char dname[32];
+        snprintf(dname, sizeof dname, "%.*s", (int)(slash - rel), rel);
+        int ofd = openat(broot_fd, dname, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int e = errno;
+        if (ofd < 0) {
+            rc = (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
+        } else {
+            sfd = openat(ofd, slash + 1, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            e = errno;
+            close(ofd);
+            struct stat st;
+            if (sfd < 0) {
+                rc = (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
+            } else if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                close(sfd);
+                sfd = -1;
+                rc = TSDB_ERR_CORRUPT;
+            } else {
+                rc = 0;
+            }
+        }
+    }
+    return copy_verified_fd(sfd, rc, dst_dfd, dst_name, want_size, want_xxh, true, err, err_cap);
 }
 
 /* Parses and checksum-verifies staged backup `MANIFEST` (using `memrchr` last-line checksum lookup)
@@ -1222,9 +1273,24 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
         return rc;
     }
 
+    /* The manifest MANIFEST names for this volume (its name is its hash). */
+    struct bks_manifest bman;
+    memset(&bman, 0, sizeof bman);
+    uint64_t vman_xxh = 0;
+    rc = bks_read_manifest(backup_dir, from_uuid, backup_id, &bman);
+    if (rc == 0) {
+        rc = TSDB_ERR_CORRUPT;
+        for (size_t mi = 0; mi < bman.nvols; mi++)
+            if (bman.vols[mi].volume == (int64_t)volume) {
+                vman_xxh = bman.vols[mi].man_xxh64;
+                rc = 0;
+            }
+    }
+    bks_manifest_free(&bman);
     struct bks_vol_man vm;
     memset(&vm, 0, sizeof vm);
-    rc = bks_read_vol_man(backup_dir, from_uuid, backup_id, (int64_t)volume, &vm);
+    if (rc == 0)
+        rc = bks_read_vol_man(backup_dir, from_uuid, backup_id, (int64_t)volume, vman_xxh, &vm);
     if (rc != 0) {
         if (lock_fd >= 0)
             close(lock_fd);
@@ -1234,9 +1300,51 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
         return rc;
     }
 
-    /* Fail fast if settled .ec objects exist and p3-renc hook is not registered. */
+    /* The volume's committed redundancy decides what becomes of the backup's settled objects. A volume that an EC to
+     * replicas conversion had already switched to replicas when the backup was taken (the old objects are live until its
+     * REENCODE step ends) is committed here as a replicas volume with no stripe group: its objects go back as plain
+     * parts and no erasure coding takes part. The record has committed before this runs, but this node's metadata copy
+     * may lag: wait for it, and report UNAVAILABLE when it does not appear (restore_on_vmsg: dispatched again, a bounded
+     * number of times). */
+    int plain = 0, held = 0;
+#ifdef TSDB_TEST_HOOKS
+    pthread_once(&g_env_once, restore_env_init_fn);
+    if (g_unavail_file[0] && access(g_unavail_file, F_OK) == 0) { /* this copy never gets the record: one byte a try */
+        char hit[PATH_MAX + 8];
+        snprintf(hit, sizeof hit, "%s.hit", g_unavail_file);
+        int hfd = open(hit, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (hfd >= 0) {
+            (void)write_all_fd(hfd, "x", 1);
+            close(hfd);
+        }
+        held = 1;
+    }
+#endif
+    if (vm.nobjs > 0 || held) {
+        int have = 0;
+        for (int t = 0; t < 100 && !have && !held; t++) {
+            const struct cluster_copy *c = cluster_copy_get();
+            const struct cluster_copy_vol *cv = c ? cluster_copy_vol(c, volume) : NULL;
+            have = cv != NULL;
+            plain = cv && cv->redundancy == META_RED_REPLICAS;
+            if (c)
+                cluster_copy_put(c);
+            if (!have)
+                usleep(50000);
+        }
+        if (!have) {
+            if (lock_fd >= 0)
+                close(lock_fd);
+            close(broot_fd);
+            snprintf(err, err_cap, "volume %" PRIu32 " is not in the metadata copy yet", volume);
+            bks_vol_man_free(&vm);
+            return TSDB_ERR_UNAVAILABLE;
+        }
+    }
+
+    /* Fail fast if settled .ec objects exist, the volume is erasure coded and p3-renc hook is not registered. */
     restore_ec_hook_fn ec_hook = NULL;
-    if (vm.nobjs > 0) {
+    if (vm.nobjs > 0 && !plain) {
         ec_hook = restore_get_ec_hook();
         if (!ec_hook) {
             if (lock_fd >= 0)
@@ -1436,6 +1544,11 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
 
     /* 4. If the backup contains settled .ec objects, invoke extensible EC hook (p3-renc) while still holding LOCK_SH. */
     bool has_ec = false;
+    for (size_t i = 0; rc == 0 && plain && i < vm.nobjs; i++) {
+        char nm[160];
+        snprintf(nm, sizeof nm, "%.*s.part", (int)strlen(vm.objs[i].name) - 3, vm.objs[i].name);
+        rc = copy_verified_obj(broot_fd, tfd, nm, vm.objs[i].oid, vm.objs[i].size, vm.objs[i].xxh64, err, err_cap);
+    }
     if (rc == 0 && vm.nobjs > 0 && ec_hook) {
         rc = ec_hook(broot, &vm, tmp_path, volume, id, err, err_cap);
         if (rc == 0)
@@ -1598,16 +1711,20 @@ struct restore_vol_job {
     uint64_t last_send_ns;
     uint64_t last_send_inc;
     int installed_ack;
+    uint32_t unavail_tries; /* installs that answered UNAVAILABLE (RESTORE_INSTALL_TRIES) */
 };
 
 struct verify_res {
     int ready;
     int rc;
-    char err[256];
+    char err[512];
     uint64_t backup_id;
     struct bks_manifest man;
     struct meta_state src_meta;
     int have_src_meta;
+    char left_out[200]; /* "name (N), ..." of the volumes of meta.snap the backup does not hold */
+    uint32_t nleft;
+    uint32_t nlisted; /* how many of them left_out names (the rest is "and N more") */
 };
 
 static struct {
@@ -1625,7 +1742,7 @@ static struct {
     uint8_t from_uuid[16];
     uint64_t backup_id;
     int32_t err_code;
-    char err[256];
+    char err[512];
     struct bks_manifest man;
     int have_man;
     struct meta_state src_meta;
@@ -1848,7 +1965,7 @@ static void *verify_worker(void *arg)
     }
 
     int mfd = -1;
-    rc = open_meta_snap_nofollow(broot_fd, bid, &mfd);
+    rc = open_meta_snap_nofollow(broot_fd, bid, res.man.meta_snap_xxh64, &mfd);
     if (rc != 0) {
         res.rc = rc;
         snprintf(res.err, sizeof res.err, "cannot open backup %" PRIu64 " meta.snap (%s)", bid, tsdb_strerror(rc));
@@ -1897,19 +2014,55 @@ static void *verify_worker(void *arg)
         snprintf(res.err, sizeof res.err, "backup %" PRIu64 " meta.snap UUID disagrees with MANIFEST", bid);
         goto done;
     }
-    /* Every volume in meta.snap must have a manifest entry in MANIFEST. */
+    /* A backup taken with --volumes, or during which a volume was added, holds fewer volumes than meta.snap (which is
+     * the metadata at finalize). Restore what MANIFEST holds: leave the others out of src_meta, so that placement, the
+     * proposals and the RESTORE_END guard all see the same set, and say which are missing. A MANIFEST volume that
+     * meta.snap does not know is damage. */
+    uint32_t keep = 0;
     for (uint32_t i = 0; i < res.src_meta.nvolumes; i++) {
-        uint32_t vn = res.src_meta.volumes[i].number;
+        struct meta_volume *sv = &res.src_meta.volumes[i];
         int found = 0;
-        for (size_t j = 0; j < res.man.nvols; j++) {
-            if (res.man.vols[j].volume == (int64_t)vn) {
-                found = 1;
-                break;
-            }
-        }
+        for (size_t j = 0; j < res.man.nvols && !found; j++)
+            found = res.man.vols[j].volume == (int64_t)sv->number;
         if (!found) {
-            res.rc = TSDB_ERR_CORRUPT;
-            snprintf(res.err, sizeof res.err, "backup %" PRIu64 " MANIFEST is missing volume %" PRIu32, bid, vn);
+            char one[96];
+            int need = snprintf(one, sizeof one, "%s%s (%" PRIu32 ")", res.nlisted ? ", " : "", sv->name, sv->number);
+            size_t ll = strlen(res.left_out);
+            /* a list that does not fit says how many more there are, never ends silently */
+            if (need > 0 && (size_t)need < sizeof one && res.nleft == res.nlisted &&
+                ll + (size_t)need + 24 < sizeof res.left_out) {
+                memcpy(res.left_out + ll, one, (size_t)need + 1);
+                res.nlisted++;
+            }
+            res.nleft++;
+            free(sv->hist);
+            sv->hist = NULL;
+            continue;
+        }
+        if (keep != i)
+            res.src_meta.volumes[keep] = *sv;
+        keep++;
+    }
+    res.src_meta.nvolumes = keep;
+    if (res.nlisted < res.nleft) {
+        size_t ll = strlen(res.left_out);
+        snprintf(res.left_out + ll, sizeof res.left_out - ll, " and %" PRIu32 " more", res.nleft - res.nlisted);
+    }
+    if (keep != res.man.nvols) {
+        res.rc = TSDB_ERR_CORRUPT;
+        snprintf(res.err, sizeof res.err, "backup %" PRIu64 " MANIFEST holds a volume that its meta.snap does not know", bid);
+        goto done;
+    }
+    if (res.nleft) {
+        fprintf(stderr, "tsdbd: restore-data: backup %" PRIu64 " does not hold volume(s) %s: left out\n", bid,
+                res.left_out);
+        if (req.backup_id == 0) {
+            res.rc = META_ERR_INVALID;
+            snprintf(res.err, sizeof res.err,
+                     "the newest complete backup %" PRIu64 " does not hold volume(s) %s (taken with --volumes, or "
+                     "volumes were added meanwhile): pass --id %" PRIu64 " to restore it without them, or the id of "
+                     "an older backup",
+                     bid, res.left_out, bid);
             goto done;
         }
     }
@@ -2199,6 +2352,7 @@ static void sync_vols_from_meta(const struct meta_state *sm)
                 nv[i].last_send_ns = R.vols[k].last_send_ns;
                 nv[i].last_send_inc = R.vols[k].last_send_inc;
                 nv[i].installed_ack = R.vols[k].installed_ack;
+                nv[i].unavail_tries = R.vols[k].unavail_tries;
                 if (!nv[i].p)
                     nv[i].p = R.vols[k].p;
                 break;
@@ -2523,7 +2677,7 @@ void restore_duty(uint64_t now)
 
         struct meta_entry e;
         meta_entry_init(&e);
-        meta_op_restore_begin(&e, R.from_uuid, R.backup_id);
+        meta_op_restore_begin(&e, R.from_uuid, R.backup_id, R.src_meta.next_volume);
         int prop_rc = cl_propose(&e);
         meta_entry_free(&e);
         if (prop_rc != 0) {
@@ -2539,10 +2693,12 @@ void restore_duty(uint64_t now)
         R.commit_sig = commit_progress_sig(sm);
         R.commit_stalls = 0;
 
-        char hex[33], reply[256];
+        char hex[33], reply[512];
         bks_hex_encode(R.from_uuid, 16, hex);
         int rl = snprintf(reply, sizeof reply, "restore started: backup %" PRIu64 " from %s (%" PRIu32 " volume(s))",
                           R.backup_id, hex, R.src_meta.nvolumes);
+        if (rl > 0 && (size_t)rl < sizeof reply && vr.nleft)
+            rl += snprintf(reply + rl, sizeof reply - (size_t)rl, "; left out, the backup does not hold: %s", vr.left_out);
         cl_say("%s", reply);
         if (conn)
             cl_admin_reply(conn, reqid, 0, reply, rl > 0 ? (size_t)rl : 0);
@@ -2556,6 +2712,11 @@ void restore_duty(uint64_t now)
         uint64_t pid = 0;
         if (restore_persist_load(&saved_req, puuid, &pid) == 0 && pid == sm->restored_from_id &&
             memcmp(puuid, sm->restored_from_uuid, 16) == 0) {
+            saved_req.backup_id = pid; /* the active restore's backup, never "the newest" (it may have left volumes out) */
+#ifdef TSDB_TEST_HOOKS
+            if (restore_mutant_get() == RESTORE_MUT_RESUMENEWEST)
+                saved_req.backup_id = 0;
+#endif
             if (spawn_verify_worker(&saved_req, 1, 0, 0) == 0) {
                 cl_say("reloading backup %" PRIu64 " to resume active restore from local RESTORE state", pid);
                 return;
@@ -2589,7 +2750,7 @@ void restore_duty(uint64_t now)
                 }
                 struct meta_entry e;
                 meta_entry_init(&e);
-                meta_op_restore_begin(&e, R.from_uuid, R.backup_id);
+                meta_op_restore_begin(&e, R.from_uuid, R.backup_id, R.src_meta.next_volume);
                 if (cl_propose(&e) == 0)
                     R.last_prop_ns = now;
                 meta_entry_free(&e);
@@ -2751,6 +2912,14 @@ void restore_on_vmsg(uint32_t from, const struct cluster_vmsg *m)
             vj->installed_ack = 1;
             if (vj->vstate == RESTORE_VOL_PENDING || vj->vstate == RESTORE_VOL_INSTALLING)
                 vj->vstate = RESTORE_VOL_OPENING;
+        } else if (rc == TSDB_ERR_UNAVAILABLE && ++vj->unavail_tries < RESTORE_INSTALL_TRIES) {
+            /* nothing was installed and nothing is wrong with the backup: restore_duty dispatches it again after
+             * RESTORE_DISPATCH_RETRY_NS */
+            vj->last_send_ns = cl_now_ns();
+            cl_say("restore volume %" PRIu32 " (%s): node %" PRIu32 " cannot install it now (attempt %" PRIu32
+                   " of %u); again in %u s",
+                   vj->number, vj->name, from, vj->unavail_tries, RESTORE_INSTALL_TRIES,
+                   (unsigned)(RESTORE_DISPATCH_RETRY_NS / 1000000000ull));
         } else {
             vj->vstate = RESTORE_VOL_FAILED;
             vj->err = rc;

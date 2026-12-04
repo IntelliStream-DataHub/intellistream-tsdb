@@ -598,6 +598,18 @@ static int forget(uint32_t number, int st)
     return MV_NONE;
 }
 
+static int cvol_bk_cut_running(uint32_t vol, uint64_t backup_id, void *ctx); /* below, with BK */
+
+/* A cut left by a crash holds hard links to every part of its volume. open_engine removes it only when this node opens
+ * that same volume on that same disk again; one whose replica moved away while the server was down would keep its
+ * bytes for good. So every root is swept for the names bk_cut makes, whether or not the volume is held here. */
+static void sweep_orphan_cuts(const char *root)
+{
+    int rc = bk_sweep_orphan_cuts(root, cvol_bk_cut_running, NULL);
+    if (rc != 0)
+        say("sweep of stale backup cuts in %s failed: %s", root, tsdb_strerror(rc));
+}
+
 static void sweep_all_disks(void)
 {
     int log_on_hdd = 0;
@@ -621,6 +633,8 @@ static void sweep_all_disks(void)
         roots[0] = M.dir;
         nroots = 1;
     }
+    for (int i = 0; i < nroots; i++)
+        sweep_orphan_cuts(roots[i]);
     if (nroots > 0)
         cvolset_sweep_disks(roots, nroots);
     free(di);
@@ -1057,6 +1071,12 @@ int cvol_start(tsdb *t, const char *dir)
             M.backup_hold_file = 1;
             say("TSDB_CVOL_TEST: holding volume backup mid-copy while <dir>/backup_hold exists (tests only)");
         }
+        if (strstr(cv, "backup_slow_file=1")) {
+            char sp[4200];
+            snprintf(sp, sizeof sp, "%s/backup_slow", dir);
+            bkcopy_test_slow_file(sp);
+            say("TSDB_CVOL_TEST: every step of a volume backup copy takes 2 s while <dir>/backup_slow exists (tests only)");
+        }
     }
     if (M.writes)
         say("TSDB_CLUSTER_WRITES=1: a volume's leader takes writes before replication is wired (tests only)");
@@ -1158,7 +1178,10 @@ int cvol_disk_reopen(uint32_t v)
         return 0;
     }
     m->state = MV_INSTALL; /* requests get UNAVAILABLE RECOVERING; mgr_main skips until hand-back */
+    char sweep_root[PATH_MAX];
+    snprintf(sweep_root, sizeof sweep_root, "%s", m->disk_root[0] ? m->disk_root : M.dir);
     pthread_mutex_unlock(&M.mu);
+    sweep_orphan_cuts(sweep_root); /* a disk that comes back later may hold cuts of a crash while it was away */
     if (st == MV_OPEN)
         repld_close(v); /* stops & joins driver, waits for refs, closes engine retiring=true (no retried fsync) */
     pthread_mutex_lock(&M.mu);
@@ -1838,13 +1861,24 @@ static struct {
     unsigned recent_next;
 } BK = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 
+static int cvol_bk_cut_running(uint32_t vol, uint64_t backup_id, void *ctx)
+{
+    (void)ctx;
+    int running = 0;
+    pthread_mutex_lock(&BK.mu);
+    for (struct cvol_bk_active *a = BK.active; a; a = a->next)
+        if (a->vol == vol && a->backup_id == backup_id)
+            running = 1;
+    pthread_mutex_unlock(&BK.mu);
+    return running;
+}
+
 struct cvol_bk_work {
     uint32_t vol;
     uint64_t backup_id;
     char target_dir[META_BACKUP_DIR_MAX];
     char vol_dir[PATH_MAX];
     uint8_t cluster_uuid[16];
-    bool cluster_ec;
     uint64_t epoch;
     struct snap_epoch *hist;
     size_t nhist;
@@ -1871,7 +1905,10 @@ static void cvol_bk_done_cb(void *ctx, const struct bkcopy_result *res)
     pthread_mutex_unlock(&c->mu);
 }
 
-static void cvol_bk_send_pin(uint32_t vol, uint64_t backup_id, uint64_t p)
+/* The PIN doubles as the worker's sign of life: `start` carries the bytes its copy has moved, `rid` a counter that
+ * moves with every step of it (a skipped file too). The Raft leader replaces a worker whose counter stands still
+ * while another node leads the volume, and shows the bytes in `backup status`. */
+static void cvol_bk_send_pin(uint32_t vol, uint64_t backup_id, uint64_t p, uint64_t bytes, uint64_t ticks)
 {
     struct cluster_vmsg vm;
     memset(&vm, 0, sizeof vm);
@@ -1879,6 +1916,8 @@ static void cvol_bk_send_pin(uint32_t vol, uint64_t backup_id, uint64_t p)
     vm.volume = vol;
     vm.epoch = backup_id;
     vm.durable = p;
+    vm.start = bytes;
+    vm.rid = ticks;
     vm.to = 0; /* current Raft leader */
     cluster_vol_msg(&vm);
 }
@@ -1937,6 +1976,10 @@ static void *cvol_backup_worker(void *arg)
     ci.hist = w->hist;
     ci.nhist = w->nhist;
     ci.epoch = w->epoch;
+    /* Whether the cut can hold settled (.ec) parts is the engine's to say (META requires=cluster,ec), never the volume
+     * record's redundancy: an EC volume under conversion to replicas is a replicas volume in the record from RECORD on,
+     * while its .ec parts stay live until REENCODE has rewritten them. */
+    bool cluster_ec = db->ec_cluster;
     int rc = bk_cut(db, cut_base, w->backup_id, &ci);
     tsdb_cvol_unref(&db);
     if (rc != 0) {
@@ -1953,7 +1996,7 @@ static void *cvol_backup_worker(void *arg)
     pthread_mutex_unlock(&BK.mu);
 
     /* Step 2: Request and await committed META_OP_BACKUP_PIN(vol, backup_id, P). */
-    cvol_bk_send_pin(w->vol, w->backup_id, ci.p);
+    cvol_bk_send_pin(w->vol, w->backup_id, ci.p, 0, 0);
     int pinned = 0;
     for (int iter = 0; iter < 400; iter++) { /* up to 20 s */
         pthread_mutex_lock(&BK.mu);
@@ -1979,7 +2022,7 @@ static void *cvol_backup_worker(void *arg)
         if (pinned)
             break;
         if (iter > 0 && (iter % 20) == 0)
-            cvol_bk_send_pin(w->vol, w->backup_id, ci.p);
+            cvol_bk_send_pin(w->vol, w->backup_id, ci.p, 0, 0);
         struct timespec ts = {0, 50 * 1000000L};
         nanosleep(&ts, NULL);
     }
@@ -2050,8 +2093,8 @@ static void *cvol_backup_worker(void *arg)
     bjob.backup_id = w->backup_id;
     snprintf(bjob.vol_dir, sizeof bjob.vol_dir, "%s", cut_base);
     snprintf(bjob.cut_dir, sizeof bjob.cut_dir, "%s", ci.path);
-    bjob.cluster_ec = w->cluster_ec;
-    if (w->cluster_ec && chunkpeer_cluster()) {
+    bjob.cluster_ec = cluster_ec;
+    if (cluster_ec && chunkpeer_cluster()) {
         bjob.has_chunk_ops = true;
         bjob.chunk_ops.open_source = cp_bk_open_source;
         bjob.chunk_ops.close_source = cp_bk_close_source;
@@ -2164,7 +2207,7 @@ int cvol_backup_check_replay(uint32_t vol, uint64_t backup_id)
 {
     int found = 0;
     int resend_pin = 0;
-    uint64_t pin_p = 0;
+    uint64_t pin_p = 0, pin_bytes = 0, pin_ticks = 0;
     int resend_done = 0;
     struct cvol_bk_done_rec rec;
     memset(&rec, 0, sizeof rec);
@@ -2176,6 +2219,8 @@ int cvol_backup_check_replay(uint32_t vol, uint64_t backup_id)
             if (a->cut_p_ready) {
                 resend_pin = 1;
                 pin_p = a->cut_p;
+                if (a->bkcopy_job_id && M.bkcopy)
+                    (void)bkcopy_progress(M.bkcopy, a->bkcopy_job_id, &pin_bytes, &pin_ticks);
             }
             break;
         }
@@ -2193,15 +2238,23 @@ int cvol_backup_check_replay(uint32_t vol, uint64_t backup_id)
     pthread_mutex_unlock(&BK.mu);
 
     if (resend_pin)
-        cvol_bk_send_pin(vol, backup_id, pin_p);
+        cvol_bk_send_pin(vol, backup_id, pin_p, pin_bytes, pin_ticks);
     else if (resend_done)
         cvol_bk_send_result(rec.vol, rec.backup_id, rec.status, rec.bytes_copied, rec.bytes_skipped);
     return found;
 }
 
+void cvol_backup_forget_recent(uint32_t vol, uint64_t backup_id)
+{
+    pthread_mutex_lock(&BK.mu);
+    for (unsigned i = 0; i < CVOL_BK_RECENT; i++)
+        if (BK.recent[i].backup_id == backup_id && BK.recent[i].vol == vol)
+            memset(&BK.recent[i], 0, sizeof BK.recent[i]);
+    pthread_mutex_unlock(&BK.mu);
+}
+
 void cvol_backup_start(uint32_t vol, uint64_t backup_id, const char *target_dir, const char *vol_dir,
-                       const uint8_t cluster_uuid[16], bool cluster_ec, uint64_t epoch, struct snap_epoch *hist,
-                       size_t nhist)
+                       const uint8_t cluster_uuid[16], uint64_t epoch, struct snap_epoch *hist, size_t nhist)
 {
     if (!backup_id || !target_dir || !target_dir[0] || !vol_dir || !vol_dir[0]) {
         free(hist);
@@ -2228,7 +2281,6 @@ void cvol_backup_start(uint32_t vol, uint64_t backup_id, const char *target_dir,
     snprintf(w->target_dir, sizeof w->target_dir, "%s", target_dir);
     snprintf(w->vol_dir, sizeof w->vol_dir, "%s", vol_dir);
     memcpy(w->cluster_uuid, cluster_uuid, 16);
-    w->cluster_ec = cluster_ec;
     w->epoch = epoch;
     w->hist = hist;
     w->nhist = nhist;

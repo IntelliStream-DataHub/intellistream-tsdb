@@ -872,7 +872,7 @@ void meta_op_backup_pin(struct meta_entry *e, uint32_t volume, uint64_t id, uint
 void meta_op_backup_unpin(struct meta_entry *e, uint32_t volume, uint64_t id);
 void meta_op_backup_done(struct meta_entry *e, uint64_t id, uint64_t completed_ms);
 void meta_op_backup_abort(struct meta_entry *e, uint64_t id, const char *reason);
-void meta_op_restore_begin(struct meta_entry *e, const uint8_t from_uuid[16], uint64_t backup_id);
+void meta_op_restore_begin(struct meta_entry *e, const uint8_t from_uuid[16], uint64_t backup_id, uint32_t next_volume);
 void meta_op_volume_restore(struct meta_entry *e, const struct meta_volume_add *a);
 void meta_op_restore_end(struct meta_entry *e);
 /* force-leader's operations for replicated volume v (design-cluster.md 6.2, design-cluster-data.md §5.7): for an EC

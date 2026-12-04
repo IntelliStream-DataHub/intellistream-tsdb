@@ -14,7 +14,7 @@
  *      - Dispatches `CL_VOLCMD_RESTORE` to each restored volume's `rep[0]` (resumed across restarts/failovers until
  *        every volume is installed and leading at epoch 1), then commits `META_OP_RESTORE_END`.
  *   2. Volume image builder & install on each restored volume's `rep[0]` (`restore_install_vol`):
- *      - Builds `<root>/v<N>.snap/` from the verified backup (`v<N>.man`, content-keyed files).
+ *      - Builds `<root>/v<N>.snap/` from the verified backup (`v<N>.<xxh64>.man`, content-keyed files).
  *      - Replays WAL tail up to P, renews `FEED`/`FEEDSLOTS` if present (`feed_dir_new_id` + `FNO_BELT`), rebases
  *        part `wal_seq` below epoch 1, raises `FNO` strictly past every log/block number present in the image,
  *        writes fresh format-2 `RSTATE`, writes `SNAPMAN`, and installs via R4's `snap_install` (writes `REPL`
@@ -26,6 +26,7 @@
  *   - restorekeepuuid:    overwrites cluster UUID with source cluster UUID after restore (caught by old-peer refusal)
  *   - restorenogcsuspend: clears gc_suspended on restored volumes (caught by gc_suspended check)
  *   - restorefnolow:      does not raise FNO past restored numbers (caught by FNO / post-restore write check)
+ *   - restoreresumenewest: a restore resumed from the local RESTORE file takes the newest backup, not its own (restore2)
  *   - rencnosum:          corrupts encoded chunk sums in .ec records during restore (caught by first EC read)
  */
 #ifndef TSDB_RESTORE_H
@@ -137,6 +138,7 @@ enum restore_mutant {
     RESTORE_MUT_NOGCSUSPEND = 2, /* restorenogcsuspend */
     RESTORE_MUT_FNOLOW = 3,      /* restorefnolow */
     RESTORE_MUT_RENCNOSUM = 4,   /* rencnosum */
+    RESTORE_MUT_RESUMENEWEST = 5, /* restoreresumenewest */
 };
 int restore_mutant_get(void);
 #ifdef TSDB_TEST_HOOKS

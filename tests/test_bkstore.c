@@ -459,8 +459,20 @@ static void case_roundtrip(void)
         uint64_t jid1 = 0;
         CHECK(bkcopy_submit(sbc, &job, &jid1) == 0);
         usleep(40000);
+        {
+            /* live progress of the active job: what the worker reports to the Raft leader with its PIN */
+            uint64_t pb = 0, pt = 0, pb2 = 0, pt2 = 0;
+            CHECK(bkcopy_progress(sbc, jid1, &pb, &pt) == 0 && pt > 0);
+            usleep(300000);
+            CHECK(bkcopy_progress(sbc, jid1, &pb2, &pt2) == 0 && pt2 >= pt && pb2 >= pb && (pt2 > pt || pb2 > pb));
+            CHECK(bkcopy_progress(sbc, jid1 + 1000, &pb, &pt) == -1 && pb == 0 && pt == 0); /* not the active job */
+        }
         CHECK(bkcopy_cancel(sbc, jid1) == 0);
         CHECK(bkcopy_wait(sbc, jid1) == 0);
+        {
+            uint64_t pb = 1, pt = 1;
+            CHECK(bkcopy_progress(sbc, jid1, &pb, &pt) == -1 && pb == 0 && pt == 0); /* finished */
+        }
         clock_gettime(CLOCK_MONOTONIC, &t1);
         int64_t ms1 = (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
         CHECK(ccap1.called && ccap1.res.status == TSDB_ERR_ABANDONED);
@@ -824,8 +836,8 @@ static void case_incremental(void)
 
     /* Verify EVERY file in Backup 2's v0.man matches Cut 2's exact size and xxh64 (kills skipbyname!). */
     struct bks_vol_man vm1 = {0}, vm2 = {0};
-    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, &vm1) == 0);
-    CHECK(bks_read_vol_man(tdir, UUID_A, 2, 0, &vm2) == 0);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, NULL, NULL, &vm1, NULL, NULL) == 0);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 2, 0, NULL, NULL, &vm2, NULL, NULL) == 0);
     CHECK(vm2.nfiles == cm2.nfiles);
 
     bool manifest_changed = false, fno_changed = false, series_changed = false;
@@ -947,7 +959,7 @@ static void case_corrupt(void)
     CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0);
 
     struct bks_vol_man vm = {0};
-    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, &vm) == 0);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, NULL, NULL, &vm, NULL, NULL) == 0);
 
     char p[PATH_MAX + 128];
     /* 1. TARGET: flip 1 byte in checksum hex (format remains valid hex -> only checksum catches it!). */
@@ -975,11 +987,18 @@ static void case_corrupt(void)
     check_flip_detected(tdir, 1, p, (uint64_t)mst.st_size - 2, "MANIFEST");
 
     /* 3. backups/1/meta.snap: flip 1 byte. */
-    snprintf(p, sizeof p, "%s/backups/1/meta.snap", bks_root_path(st));
+    struct bks_manifest bm;
+    CHECK(bks_read_manifest(tdir, UUID_A, 1, &bm) == 0);
+    char nm[BKS_VOL_MAN_NAME_MAX + BKS_META_SNAP_NAME_MAX];
+    CHECK(bks_meta_snap_name(bm.meta_snap_xxh64, nm, sizeof nm) == 0);
+    snprintf(p, sizeof p, "%s/backups/1/%s", bks_root_path(st), nm);
     check_flip_detected(tdir, 1, p, 4, "meta.snap");
 
     /* 4. backups/1/v0.man: flip 1 byte in trailing checksum. */
-    snprintf(p, sizeof p, "%s/backups/1/v0.man", bks_root_path(st));
+    CHECK(bm.nvols >= 1 && bm.vols[0].volume == 0);
+    CHECK(bks_vol_man_name(0, bm.vols[0].man_xxh64, nm, sizeof nm) == 0);
+    bks_manifest_free(&bm);
+    snprintf(p, sizeof p, "%s/backups/1/%s", bks_root_path(st), nm);
     struct stat vst;
     CHECK(stat(p, &vst) == 0 && vst.st_size > 16);
     check_flip_detected(tdir, 1, p, (uint64_t)vst.st_size - 2, "v0.man");
@@ -1577,6 +1596,74 @@ static void write_small(const char *path, const char *text)
     }
 }
 
+static bool accept_p_below_5(const struct bks_vol_man *vm, void *ctx)
+{
+    (void)ctx;
+    return vm->p < 5;
+}
+
+/* A worker of an earlier attempt that finishes after the backup completed writes its own v<N>.man and meta snapshot
+ * under other names: what MANIFEST names stays as it was (the fix is that the names are the content's hash). */
+static void case_late_attempt(void)
+{
+    char dir[1024], tdir[1100], fa[1100], fb[1100];
+    snprintf(dir, sizeof dir, "%s/lateattempt", S);
+    snprintf(tdir, sizeof tdir, "%s/target", dir);
+    snprintf(fa, sizeof fa, "%s/a.txt", dir);
+    snprintf(fb, sizeof fb, "%s/b.txt", dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", dir, dir);
+    write_small(fa, "series of backup one\n");
+    write_small(fb, "series of backup two\n");
+    bks_store *st = NULL;
+    CHECK(bks_open(tdir, UUID_A, &st) == 0 && st != NULL);
+    if (!st)
+        return;
+    CHECK(make_min_backup(st, 1, fa, NULL, NULL) == 0);
+    CHECK(make_min_backup(st, 2, fb, NULL, NULL) == 0);
+    CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0);
+
+    /* The late worker's attempt: the same volume of the same backup, another cut (P 9), another content. */
+    struct bks_vol_man cur;
+    memset(&cur, 0, sizeof cur);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, NULL, NULL, &cur, NULL, NULL) == 0);
+    struct bks_vol_man late = cur;
+    late.p = 9;
+    late.epoch = 3;
+    CHECK(bks_write_vol_man(st, &late, NULL, NULL) == 0);
+    const char meta_late[] = "a metadata snapshot of the late attempt";
+    CHECK(bks_put_meta_snap(st, 1, meta_late, sizeof meta_late - 1, NULL, NULL) == 0);
+
+    CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0); /* unfixed code: v<N>.man header/checksum mismatch */
+    struct bks_delete_report dr;
+    memset(&dr, 0, sizeof dr);
+    CHECK(bks_delete(tdir, UUID_A, 2, &dr) == 0); /* unfixed code: the mark phase aborts on backup 1 */
+    CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0);
+
+    /* Before a MANIFEST exists the newest intact attempt that the caller accepts counts. */
+    struct bks_vol_man found;
+    memset(&found, 0, sizeof found);
+    uint64_t fsz = 0, fxx = 0;
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, NULL, NULL, &found, &fsz, &fxx) == 0 && found.p == 9 && found.epoch == 3);
+    CHECK(fsz > 0 && fxx != 0);
+    bks_vol_man_free(&found);
+    memset(&found, 0, sizeof found);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, accept_p_below_5, NULL, &found, NULL, NULL) == 0 && found.p == 1);
+    bks_vol_man_free(&found);
+    memset(&found, 0, sizeof found);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 7, NULL, NULL, &found, NULL, NULL) == TSDB_ERR_NOTFOUND);
+    /* Read by the hash MANIFEST holds: that one, not the newer attempt. */
+    struct bks_manifest bm;
+    CHECK(bks_read_manifest(tdir, UUID_A, 1, &bm) == 0 && bm.nvols == 1);
+    memset(&found, 0, sizeof found);
+    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, bm.vols[0].man_xxh64, &found) == 0 && found.p == 1);
+    bks_vol_man_free(&found);
+    bks_manifest_free(&bm);
+    bks_vol_man_free(&cur);
+    bks_close(st);
+    sh("rm -rf '%s'", dir);
+    printf("  late_attempt: a late worker's v<N>.man and meta snapshot leave the completed backup verifiable OK\n");
+}
+
 /* A data file above 64 MiB (a merged part, a decoded object, a SERIES file) is stored, deduplicated and verified:
  * only the files read whole into memory are bounded by 64 MiB, never the streaming hash. */
 static void case_big_file(void)
@@ -1886,6 +1973,8 @@ int main(int argc, char **argv)
         case_delete_unopenable();
     if (!only || strcmp(only, "tmp_names") == 0)
         case_tmp_names();
+    if (!only || strcmp(only, "late_attempt") == 0)
+        case_late_attempt();
 
     if (fails == 0)
         sh("rm -rf '%s'", S);

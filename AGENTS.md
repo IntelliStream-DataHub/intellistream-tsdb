@@ -934,11 +934,25 @@ cgroup, so `nice` does not keep your work out of its way.
   read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v14.bin`.
 - `src/bkcut.[ch]`, `src/bkstore.[ch]`, `src/bkrenc.[ch]`, `server/bkcopy.[ch]`, `server/cbackup.[ch]`,
   `server/restore.[ch]`, `tools/bkexport.[ch]` (`tests/test_bkcut.c`, `tests/test_bkstore.c`, `tests/test_bkexport.c`,
-  `tests/test_netimport.sh`; P2/P3): hard-linked cuts at commit point `P` (`CUT`), `BACKUP_PIN` + `ecgc_set_pinned_cb`
+  `tests/test_cbackup.c`: the Raft leader's side alone, the cluster around it faked; `tests/test_netimport.sh`; P2/P3): hard-linked cuts at commit point `P` (`CUT`), `BACKUP_PIN` + `ecgc_set_pinned_cb`
   suppressing `MK_GC` while pinned, content-keyed target store (`files/<xx>/<xxh64>-<size>` + decoded
   `objects/<oid>.part`, `MANIFEST` last), paced copy worker (`backup_max = 1`, `backup_mb_s = 100`), Raft-leader
   orchestrator (`backup`, `list`, `verify`, `delete`), disaster-recovery `restore-data` + `bkrenc_restore_vol`
   re-encoding into the target EC stripe before epoch-1 install, offline `backup export`, and `tsdb import --server`.
+  Target format `BKS_VERSION` 2: every volume manifest and the metadata snapshot are content-named
+  (`v<N>.<xxh64>.man`, `meta.<xxh64>.snap`, hash in `MANIFEST`), never overwritten, so a late attempt of a replaced worker
+  cannot damage a finished backup (no lock on NFS); `bks_find_vol_man` picks the newest intact one whose files are on the
+  target. A worker whose volume another node leads and whose copy made no step for `CB_SUPERSEDE_NS` is superseded (its PIN, resent
+  with every command, carries bytes and a step counter from `bkcopy_progress`; one that goes on is left alone; `tsdb cluster backup status|abort PEER`); the CLI gives up only on 300 s of silence.
+  An abort taken belongs to its proposal, not to the active backup: adopting that backup never clears it, a Raft
+  leader acts on a backup only once an entry of its own term is applied, and only the finalizer of the current term
+  writes `MANIFEST` (an abort is refused while one runs). Whether a cut can hold settled parts is `db->ec_cluster`,
+  never the record's redundancy (an EC volume in REENCODE to replicas still has them; `test_cluster backupconv`). An
+  install that answers UNAVAILABLE is dispatched again, `RESTORE_INSTALL_TRIES` in all (`test_cluster restore2`).
+  `restore-data` takes volumes from
+  the backup's `MANIFEST` (a partial backup needs `--id`; the others are named; `RESTORE_BEGIN` carries the source's
+  `next_volume`, so a left-out number is never reused), and restores objects of a volume that is
+  a replicas volume in the metadata as plain parts. Stale `v<N>.bkwork.bk-<id>` cut directories are swept at start.
 - `server/clockinfo.[ch]` (`HBS_CLOCK` section `14`, read-only `adjtimex`, min-RTT 60 s peer offset estimator;
   `tests/test_clock.c`; P4), `tools/check-alerts.sh` (`dist/alerts/tsdb-cluster.rules.yml`, `tests/alerts/`), and
   `tools/release-gates.sh` (single-commit manifest runner + `--soak`; P6).
@@ -1416,7 +1430,7 @@ cgroup, so `nice` does not keep your work out of its way.
     (retiring named `.ec` parts as `retired_*.ec` and own non-`.ec` parts `<= Z` as `settled_*` under intent v5, diverging
     on parts `> Z`, with `ecapply_cold_decide_ex` handling empty-output recovery) and verify `MK_DIGEST` synchronously on
     jobs with `retired_*.ec` before advancing `applied` (with bounded transient-`UNAVAILABLE` retry, never acknowledging on
-    read failure or mismatch). Test hooks `TSDB_REENCODE_HOLD`, `TSDB_ECCOLD_TEST=pause_before_digest=<path>`,
+    read failure or mismatch). Test hooks `TSDB_REENCODE_HOLD` (a conversion's REENCODE too), `TSDB_ECCOLD_TEST=pause_before_digest=<path>`,
     `TSDB_ECCOLD_MUTANT=retiredunnamed`, `TSDB_ECGC_MUTANT=gcbeforedigest`; tests `test_ecapply --case reencode`,
     `test_cluster reencode` (in `CLUSTER_SCEN_3`), and `make reencode-mutants` (`retiredunnamed`, `gcbeforedigest`).
     Cluster unsettle (`r10-unsettle`, `MK_UNSETTLE = 14`, §6.4, D14, D27) converts settled keys back to plain `.part`

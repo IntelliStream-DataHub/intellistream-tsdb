@@ -443,6 +443,68 @@ static void unlock_root_shared(int lock_fd)
 }
 
 /* Step-by-step O_NOFOLLOW open of `files/<xx>` directory + content-keyed base name. */
+static int read_meta_snap(int root_fd, uint64_t backup_id, uint64_t snap_xxh64, uint64_t expected_size, uint8_t **out,
+                          size_t *len_out);
+
+/* The volumes that the backup's metadata snapshot names and its MANIFEST does not hold (a backup taken with --volumes, or
+ * during which a volume was added): "name (N), ..." in `out`, their count in `*nmissing`. Informational: any error is
+ * returned and the caller prints nothing. */
+int bkexport_missing_volumes(const char *dir, const uint8_t *want_uuid, uint64_t id, char *out, size_t cap,
+                             uint32_t *nmissing)
+{
+    out[0] = '\0';
+    *nmissing = 0;
+    int root_fd = -1;
+    uint8_t uuid[16];
+    int rc = resolve_cluster_root(dir, want_uuid, &root_fd, uuid);
+    if (rc != 0)
+        return rc;
+    struct bks_manifest man;
+    memset(&man, 0, sizeof man);
+    rc = bks_read_manifest(dir, uuid, id, &man);
+    if (rc == 0 && (man.flags & BKS_MF_HAS_META_SNAP)) {
+        uint8_t *sbuf = NULL;
+        size_t slen = 0;
+        rc = read_meta_snap(root_fd, id, man.meta_snap_xxh64, man.meta_snap_size, &sbuf, &slen);
+        if (rc == 0) {
+            struct meta_state ms;
+            meta_init(&ms);
+            if (meta_snapshot_decode(&ms, sbuf, slen) == META_OK) {
+                uint32_t listed = 0;
+                for (uint32_t i = 0; i < ms.nvolumes; i++) {
+                    int found = 0;
+                    for (size_t j = 0; j < man.nvols && !found; j++)
+                        found = man.vols[j].volume == (int64_t)ms.volumes[i].number;
+                    if (found)
+                        continue;
+                    char one[96];
+                    int need = snprintf(one, sizeof one, "%s%s (%" PRIu32 ")", listed ? ", " : "",
+                                        ms.volumes[i].name, ms.volumes[i].number);
+                    size_t l = strlen(out);
+                    /* keep room for the "and N more" that says the list is cut */
+                    if (need > 0 && (size_t)need < sizeof one && *nmissing == listed &&
+                        l + (size_t)need + 24 < cap) {
+                        memcpy(out + l, one, (size_t)need + 1);
+                        listed++;
+                    }
+                    (*nmissing)++;
+                }
+                if (listed < *nmissing) {
+                    size_t l = strlen(out);
+                    snprintf(out + l, cap - l, " and %" PRIu32 " more", *nmissing - listed);
+                }
+            } else {
+                rc = TSDB_ERR_CORRUPT;
+            }
+            meta_free(&ms);
+            free(sbuf);
+        }
+    }
+    bks_manifest_free(&man);
+    close(root_fd);
+    return rc;
+}
+
 static int open_key_parent(int root_fd, uint64_t xxh64_val, uint64_t size, int *dir_out, char base_out[64])
 {
     *dir_out = -1;
@@ -483,7 +545,8 @@ static int read_key_file(int root_fd, uint64_t xxh64_val, uint64_t size, uint64_
     return rc;
 }
 
-static int read_meta_snap(int root_fd, uint64_t backup_id, uint64_t expected_size, uint8_t **out, size_t *len_out)
+static int read_meta_snap(int root_fd, uint64_t backup_id, uint64_t snap_xxh64, uint64_t expected_size, uint8_t **out,
+                          size_t *len_out)
 {
     int bfd = openat(root_fd, "backups", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (bfd < 0)
@@ -494,7 +557,9 @@ static int read_meta_snap(int root_fd, uint64_t backup_id, uint64_t expected_siz
     close(bfd);
     if (bk_fd < 0)
         return TSDB_ERR_CORRUPT;
-    int fd = openat(bk_fd, BKS_META_SNAP_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    char sname[BKS_META_SNAP_NAME_MAX];
+    (void)bks_meta_snap_name(snap_xxh64, sname, sizeof sname);
+    int fd = openat(bk_fd, sname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     close(bk_fd);
     if (fd < 0)
         return (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
@@ -1185,7 +1250,7 @@ int bkexport_run(const struct bkexport_opts *opts, struct bkexport_stats *stats_
     if (man.flags & BKS_MF_HAS_META_SNAP) {
         uint8_t *sbuf = NULL;
         size_t slen = 0;
-        rc = read_meta_snap(root_fd, bid, man.meta_snap_size, &sbuf, &slen);
+        rc = read_meta_snap(root_fd, bid, man.meta_snap_xxh64, man.meta_snap_size, &sbuf, &slen);
         if (rc != 0) {
             fprintf(stderr, "tsdb cluster backup export: reading backup %" PRIu64 " meta.snap failed: %s\n", bid,
                     tsdb_strerror(rc));
@@ -1221,7 +1286,11 @@ int bkexport_run(const struct bkexport_opts *opts, struct bkexport_stats *stats_
 
     /* Pre-load and validate every selected volume's v<N>.man, META version, and MANIFEST version before opening output. */
     for (size_t i = 0; i < nvols; i++) {
-        rc = bks_read_vol_man(opts->dir, man.cluster_uuid, bid, vols[i].volume, &vols[i].vm);
+        uint64_t vman_xxh = 0;
+        for (size_t mi = 0; mi < man.nvols; mi++)
+            if (man.vols[mi].volume == vols[i].volume)
+                vman_xxh = man.vols[mi].man_xxh64;
+        rc = bks_read_vol_man(opts->dir, man.cluster_uuid, bid, vols[i].volume, vman_xxh, &vols[i].vm);
         if (rc != 0) {
             fprintf(stderr, "tsdb cluster backup export: reading volume %" PRId64 " manifest failed: %s\n",
                     vols[i].volume, tsdb_strerror(rc));

@@ -1332,19 +1332,26 @@ backup's P in those partitions are gone (objects the backup lacks are dropped by
 `server/bkcopy.[ch]`, `server/cbackup.[ch]`, `server/restore.[ch]`, `server/meta.[ch]`):* `bk_cut()` captures commit
 point `P` under `flush_lock > publish_lock` without I/O, hard-links young `.part` and `.ec` files into
 `<vol_dir>.bk-<id>/` with checksummed `CUT` (retried on concurrent merge/eviction; tsdbd's volume manager removes the
-leftover `v<N>.bkwork.bk-<id>[.tmp]` cuts of its own work directory when it first opens a volume, and an engine open
-never removes a neighbouring directory).
+leftover `v<N>.bkwork.bk-<id>[.tmp]` cuts of its own work directory when it first opens a volume, sweeps every fast disk root
+for such names whatever volume they name (at the first sync, and when a disk comes back; a cut that a running worker owns
+stays), so a replica that moved away while the server was down does not keep the links' bytes, and an engine open never
+removes a neighbouring directory).
 `META_OP_BACKUP_PIN(volume, id, P, expires_ms)` pins EC volumes on the metadata state machine (`CBACKUP_PIN_MAX_S`
 (86400 s)), and `ecgc_set_pinned_cb()` / `ecgc_volume_pinned()` in `src/ecgc.c`/`src/ecgcmk.c` suppress `MK_GC` emission, chunk
 deletes, and orphan/release sweeps while pinned. `server/bkcopy.c` copies one volume at a time (`backup_max = 1`,
 paced by `backup_mb_s = 100`) into `src/bkstore.c`'s target layout under `<dir>/<cluster_uuid>/` (`TARGET`, `LOCK`,
 content-keyed `files/<xx>/<xxh64>-<size>`, immutable decoded `objects/<oid>.part` verified against encode-time cell
-sums and `object_xxh64`, `backups/<id>/v<N>.man`, `meta.snap`, and checksummed `MANIFEST` written last; offline
+sums and `object_xxh64`, `backups/<id>/v<N>.<xxh64>.man` and `meta.<xxh64>.snap` (named by the xxh64 of their bytes, so a late or superseded
+worker's write never replaces a name another attempt's `MANIFEST` already vouches for; a reader takes the file whose hash
+`MANIFEST` records, and a scan resumes from the newest intact one whose files are all on the target), and checksummed
+`MANIFEST` (target format version `BKS_VERSION` 2) written last; offline
 `backup list`, `backup verify`, and mark-and-sweep `backup delete`). The Raft-leader duty (`server/cbackup.c`) sends
 `CL_VOLCMD_BACKUP`, retries lost workers with fresh cuts, resumes across Raft failovers, expires pins, and exports
 `tsdb_cluster_backup_{last_complete_seconds,bytes_total,volumes_failed_total}`. `tsdb cluster restore-data --from DIR`
 (`server/restore.c`) verifies offline first, requires a freshly initialized cluster with 0 volumes, preserves volume
-numbers and names under the new cluster UUID (`restored_from`, keeping init superuser on user clash), sets
+numbers and names under the new cluster UUID (`restored_from`, keeping init superuser on user clash; `RESTORE_BEGIN`
+carries the source's `next_volume`, which the new cluster never goes below, so the number of a volume the backup does not
+hold is not given to a new volume: ids that clients keep stay unambiguous), sets
 `gc_suspended = 1`, renews `FEED`/`FEEDSLOTS` ids, raises `FNO`, and installs epoch-1 images via `snap_install` while
 `src/bkrenc.c` (`bkrenc_restore_vol`) re-encodes `objects/<oid>.part` across all `k'+m` target stripe positions with
 fences and cell sums before install. `jepsen-cluster --nemesis backup` (`p3-jc`) and `volume salvage --from-backup`

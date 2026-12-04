@@ -938,8 +938,10 @@ file says `PORT PID MPORT PEER_PORT` (`MPORT` is 0 without metrics). Start serve
 | `tsdb cluster upgrade finish PEER [--without NODE]... --secret-file F` | Raise the committed cluster version (`META_LEVEL`) once every non-`OUT`/non-`DESTROYED` member (except `--without` `DOWN` nodes) reports the target level. |
 | `tsdb cluster node prepare PEER NODE (--to FILE [--for 30m] \| --cancel) --secret-file F` | Prepare `NODE` one at a time for a rolling upgrade (compat triple check, margin >= 1 check without `NODE`, hold from `OUT`, volume and Raft leadership transfer off `NODE`). |
 | `tsdb cluster backup PEER --to DIR [--volumes L] [--wait S] --secret-file F` | Take a physical, incremental per-volume backup into `DIR` and wait until `BACKUP_DONE` commits. |
+| `tsdb cluster backup status PEER --secret-file F` | Show the running backup per volume, or the last complete or aborted one. |
+| `tsdb cluster backup abort PEER --secret-file F` | Abort the running backup and release its pins. |
 | `tsdb cluster backup list DIR [--cluster-uuid UUID]` | List backups recorded under `DIR` (offline). |
-| `tsdb cluster backup verify DIR [ID] [--cluster-uuid UUID]` | Verify `TARGET`, `MANIFEST`, `meta.snap`, volume manifests, content keys, and decoded parts in `DIR` (offline). |
+| `tsdb cluster backup verify DIR [ID] [--cluster-uuid UUID]` | Verify `TARGET`, `MANIFEST`, the metadata snapshot, volume manifests, content keys, and decoded parts in `DIR` (offline). |
 | `tsdb cluster backup delete DIR ID [--cluster-uuid UUID]` | Remove backup `ID`'s manifest and mark-and-sweep unreferenced files and objects under `LOCK` (offline). |
 | `tsdb cluster backup export DIR [--cluster-uuid UUID] [--id ID] [--volumes L] -o FILE` | Verify an offline backup in `DIR` and export selected volumes as a portable `TSDBDUMP` stream. |
 | `tsdb cluster restore-data PEER --from DIR [--cluster-uuid UUID] [--id ID] [--redundancy R] --secret-file F` | Restore a verified backup into a freshly initialised empty cluster under a new cluster UUID, keeping volume numbers and names and re-encoding EC objects into the target geometry. |

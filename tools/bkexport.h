@@ -46,6 +46,11 @@ struct bkexport_stats {
 /* Runs backup export. Returns 0 on success, 1 on refusal/error, 2 on usage/argument error. */
 int bkexport_run(const struct bkexport_opts *opts, struct bkexport_stats *stats_out);
 
+/* The volumes of the backup's metadata snapshot that the backup does not hold: "name (N), ..." in `out`, their number in
+ * `*nmissing` (0 for a full backup). Returns 0, or an error when the target cannot be read. */
+int bkexport_missing_volumes(const char *dir, const uint8_t *want_uuid, uint64_t id, char *out, size_t cap,
+                             uint32_t *nmissing);
+
 /* CLI entry point for `tsdb cluster backup export ...` (`argv[0..argc-1]` are args after `export`). */
 int bkexport_cli(int argc, char **argv);
 

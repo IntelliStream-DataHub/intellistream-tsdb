@@ -1113,7 +1113,7 @@ static void case_wal_past_p(void)
     CHECK(bks_put_file(st, live_wal, false, 0, 0, &new_wal_sz, &new_wal_xxh, NULL, NULL, NULL) == 0);
 
     struct bks_vol_man vm;
-    CHECK(bks_read_vol_man(target, UUID_A, 1, mv.volume, &vm) == 0);
+    CHECK(bks_find_vol_man(target, UUID_A, 1, mv.volume, NULL, NULL, &vm, NULL, NULL) == 0);
     bool patched = false;
     for (size_t i = 0; i < vm.nfiles; i++) {
         if (vm.files[i].kind == BK_FILE_WAL && strcmp(vm.files[i].name, walname) == 0) {
@@ -1477,7 +1477,7 @@ static void case_version_mismatch(void)
     uint64_t bmsz = 0, bmxxh = 0;
     CHECK(bks_put_file(st, bad_meta_path, false, 0, 0, &bmsz, &bmxxh, NULL, NULL, NULL) == 0);
     struct bks_vol_man vm;
-    CHECK(bks_read_vol_man(target, UUID_A, 2, mv.volume, &vm) == 0);
+    CHECK(bks_find_vol_man(target, UUID_A, 2, mv.volume, NULL, NULL, &vm, NULL, NULL) == 0);
     for (size_t i = 0; i < vm.nfiles; i++) {
         if (vm.files[i].kind == BK_FILE_META) {
             vm.files[i].size = bmsz;
@@ -1582,7 +1582,17 @@ static void case_refusals(const test_fixture *F)
 
     /* 4c: corrupt backup (flip 1 byte in v0.man): must refuse before writing anything. */
     char v0man[768];
-    snprintf(v0man, sizeof v0man, "%s/%s/backups/10/v0.man", work, hex_a);
+    {
+        struct bks_manifest m10;
+        char nm[BKS_VOL_MAN_NAME_MAX];
+        CHECK(bks_read_manifest(work, UUID_A, 10, &m10) == 0);
+        CHECK(m10.nvols >= 1);
+        for (size_t mi = 0; mi < m10.nvols; mi++)
+            if (m10.vols[mi].volume == 0)
+                CHECK(bks_vol_man_name(0, m10.vols[mi].man_xxh64, nm, sizeof nm) == 0);
+        bks_manifest_free(&m10);
+        snprintf(v0man, sizeof v0man, "%s/%s/backups/10/%s", work, hex_a, nm);
+    }
     int fd = open(v0man, O_RDWR);
     CHECK(fd >= 0);
     if (fd >= 0) {
@@ -1735,7 +1745,7 @@ static void case_wal_straddle_p(void)
 
     /* Rewrite v0.man and MANIFEST with P = ci.p - 5 so the single 10-row WAL record straddles P! */
     struct bks_vol_man vm;
-    CHECK(bks_read_vol_man(target, UUID_A, 1, mv.volume, &vm) == 0);
+    CHECK(bks_find_vol_man(target, UUID_A, 1, mv.volume, NULL, NULL, &vm, NULL, NULL) == 0);
     vm.p = ci.p - 5;
     mv.p = vm.p;
     CHECK(bks_write_vol_man(st, &vm, &mv.man_size, &mv.man_xxh64) == 0);
@@ -1823,7 +1833,7 @@ static void case_flushed_wal_no_resurrect(void)
     CHECK(bks_put_file(st, saved_wal, false, 0, 0, &wsz, &wxxh, NULL, NULL, NULL) == 0);
 
     struct bks_vol_man vm;
-    CHECK(bks_read_vol_man(target, UUID_A, 1, mv.volume, &vm) == 0);
+    CHECK(bks_find_vol_man(target, UUID_A, 1, mv.volume, NULL, NULL, &vm, NULL, NULL) == 0);
     struct bks_file_entry *nf = realloc(vm.files, (vm.nfiles + 1) * sizeof *nf);
     CHECK(nf != NULL);
     if (nf) {

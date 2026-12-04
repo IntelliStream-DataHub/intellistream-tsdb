@@ -75,11 +75,13 @@ int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, i
  * `hist` (optional, malloc'd) ownership transfers to cvol_backup_start. */
 struct snap_epoch;
 void cvol_backup_start(uint32_t vol, uint64_t backup_id, const char *target_dir, const char *vol_dir,
-                       const uint8_t cluster_uuid[16], bool cluster_ec, uint64_t epoch, struct snap_epoch *hist,
-                       size_t nhist);
+                       const uint8_t cluster_uuid[16], uint64_t epoch, struct snap_epoch *hist, size_t nhist);
 /* Re-sends cached completion or active pin when a duplicate CL_VOLCMD_BACKUP arrives on a non-writer; returns 1 if
  * this server owns (active or recently completed) `(vol, backup_id)`, else 0. */
 int cvol_backup_check_replay(uint32_t vol, uint64_t backup_id);
+/* Forgets the cached completion of `(vol, backup_id)` (not an active worker): the Raft leader found its files gone from
+ * the target, so the next start copies again instead of repeating "copied". */
+void cvol_backup_forget_recent(uint32_t vol, uint64_t backup_id);
 /* Returns true while a local backup worker is between pre-cut and committed META_OP_BACKUP_PIN (pure leaf lock;
  * safe to call from EC GC / merge threads). */
 bool cvol_backup_local_pinned(uint32_t vol);

@@ -311,6 +311,8 @@ struct bkcopy {
     uint64_t next_id;
     uint64_t active_id;
     bool active_cancelled;
+    uint64_t act_bytes; /* bytes the active job has put through the pacer so far (live progress, bkcopy_progress) */
+    uint64_t act_ticks; /* pacer calls of the active job: also files that move no bytes (a skipped one) */
 
     /* Aggregate stats (guarded by mu). */
     uint64_t jobs_done;
@@ -343,17 +345,35 @@ static double calc_burst(uint32_t mb_s)
     return b;
 }
 
+#ifdef TSDB_TEST_HOOKS
+static char g_slow_file[4200];
+
+void bkcopy_test_slow_file(const char *path)
+{
+    snprintf(g_slow_file, sizeof g_slow_file, "%s", path ? path : "");
+}
+#endif
+
 static int bkcopy_pace_cb(void *ctx, size_t bytes)
 {
     struct bkcopy *bc = ctx;
     if (!bc)
         return 0;
+#ifdef TSDB_TEST_HOOKS
+    /* tests (2 s a call): a copy that takes long but never stands still, while <dir>/backup_slow exists */
+    if (g_slow_file[0] && access(g_slow_file, F_OK) == 0) {
+        struct timespec ts = {2, 0};
+        nanosleep(&ts, NULL);
+    }
+#endif
 
     pthread_mutex_lock(&bc->mu);
     if (bc->stop || bc->active_cancelled) {
         pthread_mutex_unlock(&bc->mu);
         return TSDB_ERR_ABANDONED;
     }
+    bc->act_ticks++;
+    bc->act_bytes += bytes;
     if (bytes == 0 || bc->unpaced) {
         pthread_mutex_unlock(&bc->mu);
         return 0;
@@ -500,6 +520,8 @@ static void *worker_main(void *arg)
             bc->tail = NULL;
         bc->queued--;
         bc->active_id = n->id;
+        bc->act_bytes = 0;
+        bc->act_ticks = 0;
         bc->active_cancelled = n->cancelled || bc->stop;
         if (bc->stop)
             n->cancelled = true;
@@ -677,6 +699,22 @@ void bkcopy_wait_all(struct bkcopy *bc)
     while (bc->active_id != 0 || bc->head != NULL)
         pthread_cond_wait(&bc->done_cv, &bc->mu);
     pthread_mutex_unlock(&bc->mu);
+}
+
+int bkcopy_progress(struct bkcopy *bc, uint64_t job_id, uint64_t *bytes, uint64_t *ticks)
+{
+    *bytes = *ticks = 0;
+    if (!bc)
+        return -1;
+    int rc = -1;
+    pthread_mutex_lock(&bc->mu);
+    if (job_id && bc->active_id == job_id) {
+        *bytes = bc->act_bytes;
+        *ticks = bc->act_ticks;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&bc->mu);
+    return rc;
 }
 
 void bkcopy_stats(struct bkcopy *bc, struct bkcopy_stats *out)

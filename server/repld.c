@@ -3062,6 +3062,10 @@ static void handle(struct rvol *rv, struct item *it)
             /* P3 (E42, §14.3): non-blocking handoff to cvol's background backup worker (`rv->mu` is already held by
              * vol_main across handle()). */
             int mode = rv->mode, failed = rv->failed;
+            const bool bk_fresh = (c.arg & CL_VOLCMD_BACKUP_FRESH) != 0;
+            c.arg &= ~CL_VOLCMD_BACKUP_FRESH;
+            if (bk_fresh) /* before any answer from the cache below: that answer is the stale one this bit is about */
+                cvol_backup_forget_recent(rv->number, c.arg);
             uint64_t epoch = rv->epoch;
             if (mode == M_PROMOTING)
                 return; /* Raft leader will retry once promotion completes */
@@ -3084,7 +3088,6 @@ static void handle(struct rvol *rv, struct item *it)
             }
             char vdir[sizeof rv->dir];
             uint8_t cluster_uuid[16];
-            bool cluster_ec = rv->rec.redundancy == META_RED_EC;
             struct snap_epoch *hist = NULL;
             size_t nhist = 0;
             snprintf(vdir, sizeof vdir, "%s", rv->dir);
@@ -3099,7 +3102,7 @@ static void handle(struct rvol *rv, struct item *it)
                     nhist = rv->nhist;
                 }
             }
-            cvol_backup_start(rv->number, c.arg, c.dir, vdir, cluster_uuid, cluster_ec, epoch, hist, nhist);
+            cvol_backup_start(rv->number, c.arg, c.dir, vdir, cluster_uuid, epoch, hist, nhist);
         }
         return;
     }

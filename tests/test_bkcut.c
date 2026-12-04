@@ -1993,6 +1993,52 @@ static void apply_mutant(const char *name)
     exit(2);
 }
 
+/* A cut left by a crash while the replica moved away is nobody's volume any more: bk_sweep_orphan_cuts removes the names
+ * bk_cut makes for ANY volume number, except a cut that keep() names (a running one) and every name that is not exactly
+ * `v<u32>.bkwork.bk-<u64>[.tmp]`. */
+static int keep_v7_9(uint32_t vol, uint64_t id, void *ctx)
+{
+    (void)ctx;
+    return vol == 7 && id == 9;
+}
+
+static void case_orphans(void)
+{
+    char root[PATH_MAX + 16];
+    snprintf(root, sizeof root, "%s/orphans", S);
+    sh("rm -rf '%s' && mkdir -p '%s'", root, root);
+    const char *gone[] = {"v77.bkwork.bk-5", "v77.bkwork.bk-6.tmp", "v4294967295.bkwork.bk-18446744073709551615", "v3.bkwork.bk-1"};
+    const char *stay[] = {"v77.bkwork.bk-old", "v77.bkwork.bk-", "v77.bkwork.bk-5x", "v77.bkwork.bk-5.tmp.x", "v77.bkwork", "v.bkwork.bk-5",
+                          "v4294967296.bkwork.bk-5", "w77.bkwork.bk-5", "v77x.bkwork.bk-5", "v7.bkwork.bk-9"};
+    char p[2 * PATH_MAX];
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++)
+        sh("mkdir -p '%s/%s/sub' && echo x > '%s/%s/f'", root, gone[i], root, gone[i]);
+    for (size_t i = 0; i < sizeof stay / sizeof stay[0]; i++)
+        sh("mkdir -p '%s/%s' && echo x > '%s/%s/f'", root, stay[i], root, stay[i]);
+    sh("echo x > '%s/v78.bkwork.bk-5'", root); /* a file of the right name is not a cut directory */
+    CHECK(bk_sweep_orphan_cuts(root, keep_v7_9, NULL) == 0);
+    struct stat st;
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) {
+        snprintf(p, sizeof p, "%s/%s", root, gone[i]);
+        if (stat(p, &st) == 0) {
+            fprintf(stderr, "orphan cut %s was not removed\n", gone[i]);
+            CHECK(0);
+        }
+    }
+    for (size_t i = 0; i < sizeof stay / sizeof stay[0]; i++) {
+        snprintf(p, sizeof p, "%s/%s/f", root, stay[i]);
+        if (stat(p, &st) != 0) {
+            fprintf(stderr, "%s must stay\n", stay[i]);
+            CHECK(0);
+        }
+    }
+    snprintf(p, sizeof p, "%s/v78.bkwork.bk-5", root);
+    CHECK(stat(p, &st) == 0);
+    CHECK(bk_sweep_orphan_cuts(root, keep_v7_9, NULL) == 0); /* idempotent */
+    CHECK(bk_sweep_orphan_cuts("/nonexistent-dir-for-test", NULL, NULL) == 0);
+    sh("rm -rf '%s'", root);
+}
+
 int main(int argc, char **argv)
 {
     T0 = ((int64_t)time(NULL) * 1000LL / 3600000LL - 24) * 3600000LL;
@@ -2038,6 +2084,8 @@ int main(int argc, char **argv)
         case_ec_cut();
     if (!only || !strcmp(only, "ec_pin"))
         case_ec_pin();
+    if (!only || !strcmp(only, "orphans"))
+        case_orphans();
     if (!only || !strcmp(only, "power"))
         case_power();
 

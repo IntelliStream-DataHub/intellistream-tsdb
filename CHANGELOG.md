@@ -70,7 +70,7 @@ triples/versions). Carry data over in a maintenance window: export standalone da
     checksummed `CUT`. `META_OP_BACKUP_PIN` (`CBACKUP_PIN_MAX_S` (86400 s)) and `ecgc_set_pinned_cb()` hold EC `MK_GC`
     and sweeps while pinned. `server/bkcopy.c` copies at `backup_max = 1` / `backup_mb_s = 100` into `<dir>/<cluster_uuid>/`
     (`TARGET`, `LOCK`, deduplicated `files/<xx>/<xxh64>-<size>`, decoded `objects/<oid>.part` verified against cell
-    sums, `v<N>.man`, `meta.snap`, and `MANIFEST` written last).
+    sums, `v<N>.<hash>.man`, `meta.<hash>.snap` (named by the xxh64 of their bytes, so a late worker cannot overwrite a committed one), and `MANIFEST` written last).
   - **Backup CLI, orchestrator, restore with EC re-encode, salvage & Jepsen (`p3-orch`, `p3-rvol`, `p3-renc`,
     `p3-salvage`, `p3-jc`):** adds `tsdb cluster backup`, `backup list`, `backup verify`, `backup delete`,
     `restore-data` (`META_OP_RESTORE_BEGIN`, `VOLUME_RESTORE`, `RESTORE_END`), and `volume salvage --from-backup DIR`
