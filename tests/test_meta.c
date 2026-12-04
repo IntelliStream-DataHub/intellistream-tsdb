@@ -3511,6 +3511,54 @@ static void test_p1_meta(void)
     meta_op_node_prepare_end(&e, 2, META_PREP_END_LAST + 1); /* invalid reason -> FORMAT */
     CHECK(apply1(&m, &e, res, 8) == META_ERR_FORMAT);
 
+    /* COMPAT (on a copy: the tests below go on with m): `upgrade finish` after a maintenance window records the triple the members run. A zero member is
+     * invalid, the recorded triple again is STALE, a new one is applied and ends any prepare (a prepare is bound to the
+     * triple it was made under); a snapshot of the result keeps it, and the step check refuses a zero triple. */
+    {
+        struct meta_state c;
+        meta_copy(&c, &m);
+        uint32_t cur_tr[3], zero_tr[3], new_tr[3];
+        meta_triple(&c, cur_tr);
+        zero_tr[0] = cur_tr[0], zero_tr[1] = 0, zero_tr[2] = cur_tr[2];
+        new_tr[0] = cur_tr[0], new_tr[1] = cur_tr[1], new_tr[2] = cur_tr[2] + 1;
+        meta_op_node_prepare(&e, 2, 888ull, cur_tr, 1);
+        CHECK(apply1(&c, &e, res, 8) == META_OK && res[0] == META_OK);
+        CHECK(meta_prepared(&c, &pnode, &puntil, ptr) == 1);
+        meta_copy(&prev, &c);
+        meta_op_compat(&e, zero_tr);
+        meta_op_compat(&e, cur_tr);
+        meta_op_compat(&e, new_tr);
+        CHECK(apply1(&c, &e, res, 8) == META_OK && res[0] == META_ERR_INVALID && res[1] == META_ERR_STALE &&
+              res[2] == META_OK);
+        meta_triple(&c, tr);
+        CHECK(tr[0] == new_tr[0] && tr[1] == new_tr[1] && tr[2] == new_tr[2]);
+        CHECK(meta_prepared(&c, &pnode, &puntil, ptr) == 0 && c.prepared_by == 0 && c.prepared_until_ms == 0);
+        CHECK(meta_check_step(&prev, &c, why, sizeof why) == 0);
+        {
+            struct meta_state bad;
+            meta_copy(&bad, &c);
+            bad.triple[1] = 0;
+            CHECK(meta_check_step(&c, &bad, why, sizeof why) == -1);
+            meta_free(&bad);
+        }
+        uint8_t *img = NULL;
+        size_t len = 0;
+        struct meta_state back;
+        meta_init(&back);
+        meta_set_max_level(&back, meta_cluster_version(&c));
+        CHECK(meta_snapshot_encode(&c, &img, &len) == META_OK && meta_snapshot_decode(&back, img, len) == META_OK);
+        meta_triple(&back, tr);
+        CHECK(tr[2] == new_tr[2] && meta_hash(&back) == meta_hash(&c));
+        meta_free(&back);
+        free(img);
+        /* with the new triple on record a prepare under the old one is refused, under the new one accepted */
+        meta_op_node_prepare(&e, 2, 777ull, cur_tr, 1);
+        meta_op_node_prepare(&e, 2, 777ull, new_tr, 1);
+        CHECK(apply1(&c, &e, res, 8) == META_OK && res[0] == META_ERR_INVALID && res[1] == META_OK);
+        meta_free(&prev);
+        meta_free(&c);
+    }
+
     /* Snapshot v13 round-trip preserves prepared state and triple; v12 refused naming both */
     {
         uint8_t *img = NULL;
@@ -3565,7 +3613,11 @@ static void test_p1_meta(void)
         meta_free(&bad);
 
         meta_copy(&bad, &m);
-        bad.triple[2]++; /* triple changed after INIT */
+        bad.triple[2]++; /* the triple moves only with META_OP_COMPAT, which ends every prepare (COMPAT test) */
+        CHECK(meta_check_step(&m, &bad, why, sizeof why) == 0);
+        bad.prepared_node = 2; /* a prepare that survives a changed triple (or is made under another) is refused */
+        bad.prepared_until_ms = 1000;
+        memcpy(bad.prepared_triple, bad.triple, sizeof bad.triple);
         CHECK(meta_check_step(&m, &bad, why, sizeof why) == -1);
         meta_free(&bad);
 
@@ -5700,6 +5752,11 @@ static void check_one_op(struct msim *s, struct snode *nd, uint64_t index, uint3
 {
     int setop = kind == META_OP_REPLICA_ADD || kind == META_OP_REPLICA_REMOVE || kind == META_OP_REPLICA_RESET;
     uint32_t number = n >= 4 ? rd32(b) : UINT32_MAX;
+    /* The recorded compat triple moves only by COMPAT (E39): no other op, a prepare or a level raise included. */
+    if (pre->initialised && at->initialised && kind != META_OP_COMPAT && memcmp(pre->triple, at->triple, sizeof pre->triple))
+        sim_fail(s, "node %u, index %" PRIu64 ": op %u (kind %u) changed the compat triple (%u/%u/%u -> %u/%u/%u)", nd->id,
+                 index, k, kind, pre->triple[0], pre->triple[1], pre->triple[2], at->triple[0], at->triple[1],
+                 at->triple[2]);
     for (uint32_t i = 0; i < pre->nvolumes; i++) {
         const struct meta_volume *a = &pre->volumes[i], *v = meta_volume(at, a->number);
         uint64_t want = a->set_version + (setop && a->number == number);
@@ -5789,7 +5846,8 @@ static void check_one_op(struct msim *s, struct snode *nd, uint64_t index, uint3
          kind == META_OP_VOLUME_CONV_STEP || kind == META_OP_VOLUME_CONV_CANCEL || kind == META_OP_VOLUME_LIVE_OBJS ||
          kind == META_OP_STORE_ADD || kind == META_OP_STORE_CLASS || kind == META_OP_STORE_STATE ||
          kind == META_OP_MEMBER_ROLE || kind == META_OP_SETTINGS || kind == META_OP_CLUSTER_VERSION ||
-         kind == META_OP_NODE_PREPARE || kind == META_OP_NODE_PREPARE_END || kind == META_OP_BACKUP_START ||
+         kind == META_OP_COMPAT || kind == META_OP_NODE_PREPARE || kind == META_OP_NODE_PREPARE_END ||
+         kind == META_OP_BACKUP_START ||
          kind == META_OP_BACKUP_PIN || kind == META_OP_BACKUP_UNPIN || kind == META_OP_BACKUP_DONE ||
          kind == META_OP_BACKUP_ABORT || kind == META_OP_RESTORE_BEGIN || kind == META_OP_VOLUME_RESTORE ||
          kind == META_OP_RESTORE_END) &&

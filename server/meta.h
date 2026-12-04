@@ -519,7 +519,7 @@ struct meta_state {
     uint8_t uuid[16];
     uint8_t mode;       /* enum meta_mode, set once by INIT */
     uint32_t level;     /* the cluster version in force (INIT, raised by CLUSTER_VERSION; never lowers, E37) */
-    uint32_t triple[3]; /* compat triple recorded at INIT: {disk, meta, peer} (E37; never changes after INIT) */
+    uint32_t triple[3]; /* compat triple recorded at INIT: {disk, meta, peer} (E37; changes only by META_OP_COMPAT after a window) */
     /* P1 (snapshot version 13; E38): at most one member prepared for rolling upgrade at a time */
     uint32_t prepared_node;      /* 0 when none; else id of the prepared member */
     uint64_t prepared_until_ms;  /* proposer's wall clock (ms) until which prepare holds (recorded, never judged) */
@@ -669,7 +669,8 @@ enum meta_op_kind {
     META_OP_RESTORE_BEGIN,      /* begin restore-data on an empty cluster (nvolumes == 0); records restored_from_* */
     META_OP_VOLUME_RESTORE,     /* restore a volume with its given number while restore_active == 1; sets gc_suspended */
     META_OP_RESTORE_END,        /* finish restore-data (restore_active = 0; keeps restored_from_* permanently) */
-    META_OP_LAST = META_OP_RESTORE_END,
+    META_OP_COMPAT,             /* record the compat triple every member runs after a maintenance window (E39) */
+    META_OP_LAST = META_OP_COMPAT,
 };
 
 /* Why a volume got a new leader (grant reasons of §5.5, in its order; 7 is the replicated mode's RESIGN). */
@@ -858,6 +859,8 @@ void meta_op_store_state(struct meta_entry *e, uint32_t node, const uint8_t stor
 void meta_op_member_role(struct meta_entry *e, uint32_t node, uint8_t role);
 /* P1 (E37, E38): raise cluster version; mark/clear the one prepared member for rolling upgrade */
 void meta_op_cluster_version(struct meta_entry *e, uint32_t level);
+/* `upgrade finish` after a window: the recorded triple becomes the one every member runs; clears any prepared member */
+void meta_op_compat(struct meta_entry *e, const uint32_t triple[3]);
 void meta_op_node_prepare(struct meta_entry *e, uint32_t node_id, uint64_t until_ms, const uint32_t triple[3],
                           uint32_t by_node);
 void meta_op_node_prepare_end(struct meta_entry *e, uint32_t node_id, uint8_t reason);

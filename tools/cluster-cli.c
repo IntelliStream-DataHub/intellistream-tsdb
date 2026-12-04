@@ -300,8 +300,10 @@ static const char help_node_prepare[] =
     "\n"
     "  Prepare NODE for a rolling upgrade or restart (one server at a time).\n"
     "  Runs FILE --compat first; if the compat triple differs, refuses with exit 3 and holds nothing.\n"
-    "  Refuses if target level < cluster version, another node is prepared, or any volume NODE is in would drop\n"
-    "  below margin 1 without NODE. Holds NODE from automatic OUT for DUR (default 30m, max 1d), drains its volume\n"
+    "  Refuses if target level < cluster version, another node is prepared, any volume NODE is in would drop\n"
+    "  below margin 1 without NODE, or NODE is a metadata voter and the other voters would not be a majority.\n"
+    "  `tsdb cluster upgrade status` shows READY only while that still holds: a replica or voter that dies after\n"
+    "  the prepare takes READY back (\"not safe\"; run node prepare again for the reason). Holds NODE from automatic OUT for DUR (default 30m, max 1d), drains its volume\n"
     "  leaderships and Raft leadership, and ends automatically once NODE restarts and rejoins every ISR and stripe\n"
     "  group, on --cancel, or upon expiry. Exit codes: 0 ok, 1 refused/failed, 2 usage, 3 maintenance window needed.\n";
 
@@ -4597,6 +4599,23 @@ static int check_compat_against_status(const struct cluster_upgrade_status *st, 
                                        uint32_t target_level, const char *target_build, int print_ok)
 {
     struct tsdb_compat_triple ct = {st->cluster_triple[0], st->cluster_triple[1], st->cluster_triple[2]};
+    /* The members run what they run: a window that was not closed by `upgrade finish` leaves the record behind, and a
+     * build of the recorded triple is then refused at HELLO by the running peers. */
+    for (uint32_t i = 0; i < st->nmembers; i++) {
+        const struct cluster_upgrade_member *m = &st->members[i];
+        if (m->state != META_UP || !m->have_build)
+            continue;
+        struct tsdb_compat_triple mt = {m->triple[0], m->triple[1], m->triple[2]};
+        if (tsdb_compat_equal(&mt, &ct))
+            continue;
+        fprintf(stderr,
+                "cluster compat: %" PRIu32 " %" PRIu32 " %" PRIu32 " (recorded)\n"
+                "node %" PRIu32 " runs compat %" PRIu32 " %" PRIu32 " %" PRIu32 "\n"
+                "a maintenance window was not finished: install the same build on every member, then run "
+                "tsdb cluster upgrade finish\n",
+                ct.disk, ct.meta, ct.peer, m->id, mt.disk, mt.meta, mt.peer);
+        return 1;
+    }
     if (tsdb_compat_equal(&ct, tt)) {
         if (target_level < st->cluster_version) {
             fprintf(stderr,
@@ -4794,9 +4813,10 @@ static int prt_upgrade_status(struct cl_ctx *ctx, const uint8_t *reply, size_t l
         printf("  \"mixed_builds\": %s,\n", st.mixed ? "true" : "false");
         printf("  \"mixed_seconds\": %" PRIu64 ",\n", st.mixed_seconds);
         if (st.prepared_node) {
-            printf("  \"prepared\": {\"node\": %" PRIu32 ", \"ready\": %s, \"until_ms\": %" PRIu64
+            printf("  \"prepared\": {\"node\": %" PRIu32 ", \"ready\": %s, \"unsafe\": %s, \"until_ms\": %" PRIu64
                    ", \"triple\": {\"disk\": %" PRIu32 ", \"meta\": %" PRIu32 ", \"peer\": %" PRIu32 "}},\n",
-                   st.prepared_node, st.prepared_ready ? "true" : "false", st.prepared_until_ms,
+                   st.prepared_node, st.prepared_ready ? "true" : "false", st.prepared_unsafe ? "true" : "false",
+                   st.prepared_until_ms,
                    st.prepared_triple[0], st.prepared_triple[1], st.prepared_triple[2]);
         } else {
             printf("  \"prepared\": null,\n");
@@ -4833,7 +4853,11 @@ static int prt_upgrade_status(struct cl_ctx *ctx, const uint8_t *reply, size_t l
     if (st.prepared_node) {
         printf("prepared:        node %" PRIu32 " (%s) until %" PRIu64 " ms (compat %" PRIu32 " %" PRIu32 " %" PRIu32
                ")\n",
-               st.prepared_node, st.prepared_ready ? "READY" : "draining", st.prepared_until_ms,
+               st.prepared_node,
+               st.prepared_ready    ? "READY"
+               : st.prepared_unsafe ? "not safe: run node prepare again for the reason"
+                                    : "draining",
+               st.prepared_until_ms,
                st.prepared_triple[0], st.prepared_triple[1], st.prepared_triple[2]);
     } else {
         printf("prepared:        -\n");

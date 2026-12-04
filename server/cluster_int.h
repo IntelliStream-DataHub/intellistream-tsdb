@@ -30,6 +30,10 @@ uint32_t cl_leader_id(void);
 int cl_member_opening(uint32_t id);
 /* Hand Raft leadership to the most caught-up live voter: 0 initiated (voter id in *to_out), 1 already in flight, -1 none */
 int cl_raft_transfer_best(uint64_t now, uint32_t *to_out);
+/* Raft leader only: 0 if the metadata group keeps a voter majority when `node` stops (or `node` is no voter), -1 with a
+ * line in why[] when it would not: a voter counts as live when it is UP, voter_ok, its core not dropped, heard fresh and
+ * answering the leader's Raft traffic. */
+int cl_raft_quorum_without(uint32_t node, uint64_t now, char *why, size_t wn);
 /* the applied metadata state (meta_volume, meta_member and the rest of meta.h read it) */
 const struct meta_state *cl_meta(void);
 /* the freshest metadata view (C.sm, or C.cpy when a restarted voter's persisted copy is ahead) */

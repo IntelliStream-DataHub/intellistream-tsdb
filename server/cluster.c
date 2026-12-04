@@ -1819,7 +1819,8 @@ enum cl_mutant {
     CLM_NODEVERSIONSKIP = 42, /* node_check_file skips meta/NODE version= check (test_statever / test_cluster statever) */
     CLM_NOHBLOG = 43,         /* P1: omits HBS_BUILD from heartbeats (test_cluster compat) */
     CLM_DONEBEFOREALL = 44,   /* cbackup writes MANIFEST + commits BACKUP_DONE after first volume (test_cluster backup) */
-    CLM_BUMPEARLY = 45        /* P2: test_bump_rules_mask applies rule bit 0 at cluster version 1 (before finish) */
+    CLM_BUMPEARLY = 45,       /* P2: test_bump_rules_mask applies rule bit 0 at cluster version 1 (before finish) */
+    CLM_PREPARENOHEARD = 46   /* cl_raft_quorum_without counts a voter that never answered this leader (test_cluster preparequorum) */
 };
 
 static int cl_mutant(void);
@@ -2432,6 +2433,7 @@ static int cl_mutant(void)
             : !strcmp(e, "nodeversionskip") ? CLM_NODEVERSIONSKIP
             : !strcmp(e, "donebeforeall")   ? CLM_DONEBEFOREALL
             : !strcmp(e, "bumpearly")       ? CLM_BUMPEARLY
+            : !strcmp(e, "preparenoheard")  ? CLM_PREPARENOHEARD
                                             : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -12474,6 +12476,59 @@ int cl_raft_transfer_best(uint64_t now, uint32_t *to_out)
     pump();
     if (to_out)
         *to_out = (uint32_t)best;
+    return 0;
+}
+
+int cl_raft_quorum_without(uint32_t node, uint64_t now, char *why, size_t wn)
+{
+    if (!C.r || raft_get_role(C.r) != RAFT_LEADER)
+        return 0;
+    const raft_config *cfg = raft_get_config(C.r);
+    unsigned nvoters = 0, live = 0;
+    int node_is_voter = 0;
+    uint32_t down = 0;
+    uint64_t to = (uint64_t)settings()->node_timeout_ms * MS;
+    for (unsigned i = 0; cfg && i < cfg->n; i++) {
+        if (cfg->m[i].learner)
+            continue;
+        uint32_t vid = (uint32_t)cfg->m[i].id;
+        nvoters++;
+        if (vid == node) {
+            node_is_voter = 1;
+            continue;
+        }
+        int ok = 0;
+        if (vid == C.id) {
+            ok = 1;
+        } else {
+            /* A voter counts as live by the core's own progress too: a node whose core was dropped still heartbeats.
+             * last_heard_ns != 0: silence_ns of a voter that never answered THIS leader runs from the election, so
+             * after a failover it is small for a dead old leader, whose last heartbeat is still fresh in `heard`. */
+            raft_progress pr;
+            const struct meta_member *mb = meta_member(&C.sm, vid);
+            const struct heard *vh = heard_get(vid);
+            ok = mb && mb->state == META_UP && (mb->flags & META_MF_VOTER_OK) && !(vh && vh->core_dropped) &&
+                 heard_fresh(vid, now) && raft_get_progress(C.r, vid, &pr) &&
+                 (pr.last_heard_ns != 0 || cl_mutant() == CLM_PREPARENOHEARD) && pr.silence_ns < to;
+        }
+        if (ok)
+            live++;
+        else if (!down)
+            down = vid;
+    }
+    if (!node_is_voter)
+        return 0;
+    if (live < nvoters / 2 + 1) {
+        if (down)
+            snprintf(why, wn,
+                     "the metadata group would have %u of %u voters without node %" PRIu32 " (voter %" PRIu32
+                     " is down or not heard)",
+                     live, nvoters, node, down);
+        else
+            snprintf(why, wn, "the metadata group has only %u voter%s: without node %" PRIu32 " it has no majority",
+                     nvoters, nvoters == 1 ? "" : "s", node);
+        return -1;
+    }
     return 0;
 }
 

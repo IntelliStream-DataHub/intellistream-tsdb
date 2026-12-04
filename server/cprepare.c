@@ -5,7 +5,9 @@
  * Runs on the cluster thread only (like ctransfer.c, cmove.c, cnode.c, cupgrade.c).
  *
  * Planted mutants (TSDB_CLUSTER_MUTANT under TSDB_TEST_HOOKS):
- *   - preparenomargin:   skips the margin < 1 without N refusal check in NODE_PREPARE.
+ *   - preparenomargin:   skips the margin < 1 without N refusal check in NODE_PREPARE and READY's re-check.
+ *   - preparenoquorum:   skips the Raft voter-majority check (admission and READY's re-check).
+ *   - preparereadystale: READY is not re-checked once the prepare was accepted (a replica or voter that died since).
  *   - preparetwo:        allows preparing a second node while another is already prepared (paired with meta.c).
  *   - preparestayleader: reports READY while the prepared node still leads volumes or Raft (and skips draining).
  */
@@ -352,19 +354,47 @@ static int check_margins_without(const struct meta_state *sm, uint32_t node_id, 
 
 /* ---- READY predicate (shared with cupgrade_status_admin) ---- */
 
-int cprepare_is_ready(const struct meta_state *sm, uint32_t raft_leader)
+/* Is it still safe to stop N? Margins of every volume N holds and the voter majority of the metadata group, both
+ * evaluated without N. The same predicate admits a prepare and keeps its READY. */
+static int prepare_unsafe(const struct meta_state *sm, uint32_t node, uint64_t now, char *why, size_t wn)
 {
+    if (!cprepare_mutant("preparenoquorum") && cl_raft_quorum_without(node, now, why, wn) != 0)
+        return -1;
+    if (!cprepare_mutant("preparenomargin") && check_margins_without(sm, node, now, why, wn) != 0)
+        return -1;
+    return 0;
+}
+
+int cprepare_ready_state(const struct meta_state *sm, uint32_t raft_leader, uint64_t now, char *why, size_t wn)
+{
+    if (why && wn)
+        why[0] = '\0';
     if (!sm || !sm->initialised || sm->prepared_node == 0)
-        return 0;
+        return CPREP_NONE;
     if (cprepare_mutant("preparestayleader"))
-        return 1;
+        return CPREP_READY;
     uint32_t node = sm->prepared_node;
     if (raft_leader == 0 || raft_leader == node)
-        return 0;
+        return CPREP_NONE;
     for (uint32_t i = 0; i < sm->nvolumes; i++)
         if (sm->volumes[i].kind == META_VOL_REPLICATED && sm->volumes[i].leader == node)
-            return 0;
-    return 1;
+            return CPREP_NONE;
+    /* Drained. READY is said only while N is up, heard and still on the incarnation the prepare began with: an N that
+     * is stopped, not heard or back and catching up (out of an ISR) is not a node the caller may stop, so it reads as
+     * "draining", never READY (a caller that needs READY after the stop remembers it from before). A replica or voter
+     * that died after the prepare was accepted takes READY back, as a fresh prepare would be refused. */
+    const struct meta_member *mb = meta_member(sm, node);
+    char buf[256];
+    if (!why) {
+        why = buf;
+        wn = sizeof buf;
+    }
+    if (!mb || mb->state != META_UP || g_obs_node != node || mb->incarnation > g_obs_start_inc ||
+        !cl_heard_fresh(node, now))
+        return CPREP_NONE;
+    if (!cprepare_mutant("preparereadystale") && prepare_unsafe(sm, node, now, why, wn) != 0)
+        return CPREP_UNSAFE;
+    return CPREP_READY;
 }
 
 /* ---- admin handler (CLUSTER_OP_NODE_PREPARE = 30, Raft leader only via r4_admin) ---- */
@@ -442,6 +472,25 @@ void cprepare_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n
 
     uint32_t ctriple[3] = {0, 0, 0};
     meta_triple(sm, ctriple);
+    /* Members that run another triple than the record: a window that `upgrade finish` has not closed yet. */
+    for (uint32_t i = 0; i < sm->nmembers; i++) {
+        const struct meta_member *um = &sm->members[i];
+        struct cluster_build_info bi;
+        if (um->state != META_UP)
+            continue;
+        if (um->id == cl_self()) /* no heartbeat of this node arrives here: its own build is read directly */
+            cl_self_build_info(&bi);
+        else if (!cluster_member_build(um->id, &bi) || bi.incarnation < um->incarnation)
+            continue;
+        if (bi.triple[0] != ctriple[0] || bi.triple[1] != ctriple[1] || bi.triple[2] != ctriple[2]) {
+            reply_text(conn, reqid, META_ERR_STATE,
+                       "node prepare: node %" PRIu32 " runs compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                       " but the cluster records %" PRIu32 " %" PRIu32 " %" PRIu32
+                       ": a maintenance window is not finished; run tsdb cluster upgrade finish",
+                       um->id, bi.triple[0], bi.triple[1], bi.triple[2], ctriple[0], ctriple[1], ctriple[2]);
+            return;
+        }
+    }
     if (triple[0] != ctriple[0] || triple[1] != ctriple[1] || triple[2] != ctriple[2]) {
         reply_text(conn, reqid, META_ERR_INVALID,
                    "node prepare: target compat %" PRIu32 " %" PRIu32 " %" PRIu32 " differs from cluster compat %" PRIu32
@@ -465,9 +514,9 @@ void cprepare_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n
     }
 
     uint64_t now = cl_now_ns();
-    if (!cprepare_mutant("preparenomargin")) {
+    {
         char why[384] = {0};
-        if (check_margins_without(sm, node_id, now, why, sizeof why) != 0) {
+        if (prepare_unsafe(sm, node_id, now, why, sizeof why) != 0) {
             reply_text(conn, reqid, META_ERR_STATE, "node prepare: refused: %s", why);
             return;
         }
@@ -728,7 +777,18 @@ void cprepare_duty(uint64_t now)
         return;
     }
 
-    /* 6. N leads zero volumes and is not Raft leader: READY. Log once per prepared node. */
+    /* 6. N leads zero volumes and is not Raft leader: READY, unless stopping it is no longer safe. Log once per
+     *    prepared node. */
+    char why[256];
+    int st = cprepare_ready_state(sm, cl_leader_id(), now, why, sizeof why);
+    if (st == CPREP_NONE)
+        return;
+    if (st == CPREP_UNSAFE) {
+        if (g_logged_ready_node == node)
+            cl_say("node prepare: node %" PRIu32 " is no longer safe to stop: %s", node, why);
+        g_logged_ready_node = 0;
+        return;
+    }
     if (g_logged_ready_node != node) {
         g_logged_ready_node = node;
         cl_say("node prepare: node %" PRIu32 " is READY for restart/upgrade (leads 0 volumes, not Raft leader)", node);

@@ -6,6 +6,7 @@
 #   3. Passing when both RW_VERSION and PL_CL_VERSION bump.
 #   4. Failing when CHUNK_VERSION changes alone (must name disk / FORMAT_VERSION), passing when FORMAT_VERSION also bumps.
 #   5. Failing when SEG_VERSION changes alone (must name meta / META_SNAP_VERSION), passing when META_SNAP_VERSION also bumps.
+#   5b. The same for NODE_FILE_VERSION, DISKS_FILE_VERSION and the raw-disk format versions (startup refusals).
 set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,6 +62,31 @@ cur_disk=$(awk '/^#define FORMAT_VERSION /{print $3; exit}' "$t4/src/internal.h"
 sed_inplace "s/^#define FORMAT_VERSION ${cur_disk}/#define FORMAT_VERSION $((cur_disk + 1))/" "$t4/src/internal.h"
 "$repo/tools/check-compat.sh" --root "$t4" >/dev/null \
     || fail "CHUNK_VERSION + FORMAT_VERSION bump unexpectedly failed"
+
+# 5b. The per-server state-file versions of the rolling-upgrade preflight (a startup refusal when they change): each
+#    alone must fail naming its triple member, and pass once that member bumps.
+for spec in "server/cluster.c NODE_FILE_VERSION meta META_SNAP_VERSION server/meta.h" \
+            "server/disks.c DISKS_FILE_VERSION disk FORMAT_VERSION src/internal.h" \
+            "src/rawcs/chunkstore/cs_format.h CS_FORMAT_VERSION disk FORMAT_VERSION src/internal.h" \
+            "src/rawcs/chunkstore/cs_format.h CS_SUBTAB_VERSION disk FORMAT_VERSION src/internal.h" \
+            "src/rawcs/chunkstore/cs_format.h CS_DEFECT_VERSION disk FORMAT_VERSION src/internal.h" \
+            "src/rawcs/vdev/vdev_format.h VDEV_FORMAT_VERSION disk FORMAT_VERSION src/internal.h"; do
+    set -- $spec
+    file=$1 macro=$2 member=$3 tmacro=$4 tfile=$5
+    t6="$tmp/state-$macro"
+    copy_tree "$t6"
+    cur=$(awk -v m="$macro" '$1 == "#define" && $2 == m { print $3; exit }' "$t6/$file")
+    [ -n "$cur" ] || fail "$macro not found in $file"
+    num=${cur%u}
+    suffix=${cur#"$num"}
+    sed_inplace "s/^#define $macro $cur/#define $macro $((num + 1))$suffix/" "$t6/$file"
+    out=$("$repo/tools/check-compat.sh" --root "$t6" 2>&1) && fail "$macro alone unexpectedly passed: $out"
+    echo "$out" | grep -q "$macro" || fail "$macro alone output lacked $macro: $out"
+    echo "$out" | grep -q "$tmacro" || fail "$macro alone output lacked '$tmacro': $out"
+    tcur=$(awk -v m="$tmacro" '$1 == "#define" && $2 == m { print $3; exit }' "$t6/$tfile")
+    sed_inplace "s/^#define $tmacro $tcur/#define $tmacro $((tcur + 1))/" "$t6/$tfile"
+    "$repo/tools/check-compat.sh" --root "$t6" >/dev/null || fail "$macro + $tmacro bump unexpectedly failed"
+done
 
 # 5. SEG_VERSION changes alone -> must fail naming meta / META_SNAP_VERSION; with META_SNAP_VERSION bump -> must pass
 t5="$tmp/meta-alone"

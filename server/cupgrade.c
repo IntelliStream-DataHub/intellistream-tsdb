@@ -127,6 +127,7 @@ int cupgrade_status_decode(const uint8_t *buf, size_t len, struct cluster_upgrad
         return -1;
     out->mixed = buf[1] ? 1u : 0u;
     out->prepared_ready = buf[2] ? 1u : 0u;
+    out->prepared_unsafe = buf[3] ? 1u : 0u;
     out->cluster_triple[0] = get_le32(buf + 4);
     out->cluster_triple[1] = get_le32(buf + 8);
     out->cluster_triple[2] = get_le32(buf + 12);
@@ -290,7 +291,10 @@ void cupgrade_status_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, s
     memset(hdr, 0, UPGRADE_STATUS_HDR_LEN);
     hdr[0] = (uint8_t)CLUSTER_UPGRADE_STATUS_WIRE_VER;
     hdr[1] = mixed ? 1u : 0u;
-    hdr[2] = (pnode != 0 && cprepare_is_ready(sm, cl_leader_id())) ? 1u : 0u;
+    /* hdr[2] stays 1 only for READY: an older CLI reads it as a flag, so "drained but no longer safe" goes in hdr[3]. */
+    int pst = pnode != 0 ? cprepare_ready_state(sm, cl_leader_id(), now, NULL, 0) : CPREP_NONE;
+    hdr[2] = pst == CPREP_READY ? 1u : 0u;
+    hdr[3] = pst == CPREP_UNSAFE ? 1u : 0u;
     put_le32(hdr + 4, ctriple[0]);
     put_le32(hdr + 8, ctriple[1]);
     put_le32(hdr + 12, ctriple[2]);
@@ -414,6 +418,29 @@ void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, s
     uint32_t ctriple[3] = {0, 0, 0};
     meta_triple(sm, ctriple);
     uint32_t cur = meta_cluster_version(sm);
+    /* After a maintenance window (E39: a peer-protocol or in-place disk change) every member runs another triple than
+     * the one INIT recorded; links refuse a mix, so members that all report this server's triple prove the window
+     * happened. Unheard members refuse here: this is the one place that moves the record. */
+    struct cluster_build_info self;
+    cl_self_build_info(&self);
+    int newtriple = !triple_eq3(self.triple, ctriple);
+    if (newtriple && !cupgrade_mutant("finishnounheard")) {
+        for (uint32_t i = 0; i < sm->nmembers; i++) {
+            const struct meta_member *mb = &sm->members[i];
+            struct cluster_build_info bi;
+            if (mb->state >= META_OUT || id_in_list(mb->id, without, nwithout))
+                continue;
+            if (!member_build_current(mb, &bi) || !triple_eq3(bi.triple, self.triple)) {
+                reply_text(conn, reqid, META_ERR_STATE,
+                           "upgrade finish: node %" PRIu32 " has not reported compat %" PRIu32 " %" PRIu32 " %" PRIu32
+                           " (the cluster records %" PRIu32 " %" PRIu32 " %" PRIu32 ")",
+                           mb->id, self.triple[0], self.triple[1], self.triple[2], ctriple[0], ctriple[1], ctriple[2]);
+                return;
+            }
+        }
+    }
+    if (newtriple)
+        memcpy(ctriple, self.triple, sizeof ctriple);
     if (cur >= (uint32_t)META_LEVEL) {
         /* If another non-OUT/non-DESTROYED member already reports a higher level than this Raft leader, refuse
          * clearly instead of claiming nothing to do: the Raft leader itself must be upgraded first. */
@@ -475,6 +502,18 @@ void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, s
                 return;
             }
         }
+        if (newtriple) {
+            struct meta_entry te;
+            meta_entry_init(&te);
+            meta_op_compat(&te, ctriple);
+            char tok[160];
+            snprintf(tok, sizeof tok, "cluster compat recorded as %" PRIu32 " %" PRIu32 " %" PRIu32, ctriple[0],
+                     ctriple[1], ctriple[2]);
+            if (cl_propose_reply(&te, conn, reqid, 0, tok) == 0)
+                cl_say("cluster compat record proposed: %" PRIu32 " %" PRIu32 " %" PRIu32, ctriple[0], ctriple[1],
+                       ctriple[2]);
+            return;
+        }
         reply_text(conn, reqid, META_OK, "cluster version is already %" PRIu32 " (max level %u): nothing to do", cur,
                    (unsigned)META_LEVEL);
         return;
@@ -514,7 +553,11 @@ void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, s
 
     struct meta_entry e;
     meta_entry_init(&e);
+    /* The reply carries the first op's result: the version raise, which can be refused; the record of the triple cannot
+     * fail here (checked above, and a concurrent finish only makes it STALE). */
     meta_op_cluster_version(&e, target);
+    if (newtriple && !cupgrade_mutant("finishnocompat"))
+        meta_op_compat(&e, ctriple);
     char ok[160];
     snprintf(ok, sizeof ok, "cluster version raised from %" PRIu32 " to %" PRIu32, cur, target);
     if (cl_propose_reply(&e, conn, reqid, 0, ok) == 0)
