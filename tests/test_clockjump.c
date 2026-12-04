@@ -181,6 +181,10 @@ int main(int argc, char **argv)
     }
     if (pid == 0) {
         setenv("LD_PRELOAD", lib, 1);
+        /* make asan: the shim comes before the ASan runtime in the library list, which the runtime refuses by default */
+        char asan[512];
+        snprintf(asan, sizeof asan, "%s:verify_asan_link_order=0", getenv("ASAN_OPTIONS") ? getenv("ASAN_OPTIONS") : "");
+        setenv("ASAN_OPTIONS", asan, 1);
         setenv("CLOCKJUMP_CTL", ctl_path, 1);
         setenv("TEST_CLOCKJUMP_CHILD", "1", 1);
         execv(argv[0], argv);
