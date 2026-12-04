@@ -28,6 +28,10 @@ BIN="${JEPSEN_CLUSTER_BIN:-./build/jepsen_cluster}"
 SOAK_SH="./tests/cluster/soak.sh"
 
 [ -x "$BIN" ] || { echo "test_soak_harness: missing $BIN (build first)" >&2; exit 2; }
+SHIMS="$(dirname "$BIN")" # make builds them beside the binary (soak.sh looks for them there as well)
+for so in libcrashfs.so liboutagefs.so libclockjump.so; do
+    [ -r "$SHIMS/$so" ] || { echo "test_soak_harness: missing $SHIMS/$so (build first)" >&2; exit 2; }
+done
 [ -x "$SOAK_SH" ] || { echo "test_soak_harness: $SOAK_SH not executable" >&2; exit 2; }
 
 echo "=== 1. soak.sh preflight refusal (--budget-gb 999999999 and invalid --budget-gb abc) ==="
@@ -326,5 +330,145 @@ echo "$out" | grep -qi "lost write\|oracle" || {
     exit 1
 }
 echo "ok: live mini-soak caught mutant lostwrite"
+
+echo "=== 10. Mini-soak, server drops acknowledged inserts (TSDBD_TEST_DROP_INSERTS): the rows check must name the loss ==="
+# The oracle (32 keys) cannot see this: tsdbd acknowledges every insert frame of 16 rows or more after the 30th and
+# writes nothing. Only the check of the stream and bulk series (and the arch series) can.
+DROP_DIR="$SCRATCH/mut-dropinserts"
+rm -rf "$DROP_DIR"
+mkdir -p "$DROP_DIR"
+set +e
+out=$(TSDBD_TEST_DROP_INSERTS=30 "$BIN" --dir "$DROP_DIR" --soak-nodes 5 --soak-seconds 30 --soak-sample-s 3 --soak-fault-s 0 --rate 1000 2>&1)
+rc=$?
+set -e
+if [ "$rc" -ne 1 ]; then
+    echo "FAIL: a tsdbd that drops acknowledged inserts ended with exit $rc, not 1 (the rows check missed it): $out" >&2
+    exit 1
+fi
+echo "$out" | grep -q "acked row missing" || {
+    echo "FAIL: the soak failed but did not name the missing rows: $out" >&2
+    exit 1
+}
+echo "$out" | grep -q "soak rows check:" || { echo "FAIL: no rows-check summary line: $out" >&2; exit 1; }
+echo "ok: live mini-soak caught a server that drops acknowledged inserts ($(echo "$out" | grep 'acked row missing' | head -1))"
+
+echo "=== 11. soak.sh passes the fault shims; a soak with faults and no crashfs/outagefs is refused ==="
+out=$("$SOAK_SH" --dir "$SCRATCH/shims" --nodes 5 --seconds 30 --budget-gb 0 --dry-run 2>&1)
+for f in "--crashfs " "--outagefs " "--clockjump "; do
+    echo "$out" | grep -q -- "$f" || { echo "FAIL: soak.sh --dry-run command lacks $f: $out" >&2; exit 1; }
+done
+set +e
+out=$("$BIN" --dir "$SCRATCH/noshims" --soak-nodes 5 --soak-seconds 20 --soak-fault-s 5 --rate 1000 2>&1)
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then
+    echo "FAIL: a soak with faults and without crashfs/outagefs passed: $out" >&2
+    exit 1
+fi
+echo "$out" | grep -q "eligible faults lack power and slow" || {
+    echo "FAIL: the soak without shims did not say that power and slow are missing: $out" >&2
+    exit 1
+}
+echo "ok: soak.sh passes crashfs, outagefs and clockjump; a shimless soak with faults is refused"
+
+echo "=== 12. a leak with the shims preloaded (what soak.sh passes): the RSS check must still name it ==="
+# crashfs used to keep 16 KB of memory per directory operation for ever, so the RSS check was switched off whenever it was
+# preloaded and the 72 h soak, which always has it, never looked for a leak; the shim's memory is bounded now
+LEAKSH_DIR="$SCRATCH/mut-leakseries-shims"
+rm -rf "$LEAKSH_DIR"
+mkdir -p "$LEAKSH_DIR"
+set +e
+out=$("$BIN" --dir "$LEAKSH_DIR" --soak-nodes 5 --soak-seconds 40 --soak-sample-s 2 --soak-fault-s 0 --rate 1000 \
+    --crashfs "$SHIMS/libcrashfs.so" --outagefs "$SHIMS/liboutagefs.so" --clockjump "$SHIMS/libclockjump.so" \
+    --soak-mutant leakseries 2>&1)
+rc=$?
+set -e
+if [ "$rc" -ne 1 ]; then
+    echo "FAIL: --soak-mutant leakseries with the shims ended with exit $rc, not 1: $out" >&2
+    exit 1
+fi
+echo "$out" | grep -q "RSS drift" || {
+    echo "FAIL: --soak-mutant leakseries with the shims did not fail naming 'RSS drift': $out" >&2
+    exit 1
+}
+echo "ok: the RSS check names a leak with the shims preloaded"
+
+echo "=== 13. honest soaks with a slow read (retention moves under the window) and a slow write (the tick's later calls) ==="
+# slowread: 0.6 s between the cut of the records and the first read, retention 3 s. slowwrite: 2.5 s between a tick's insert
+# and its bulk insert, delete and replace, which then land below the window the verifier chose. Neither is a fault of tsdb.
+for m in slowread slowwrite,slowread; do
+    HONEST_DIR="$SCRATCH/honest-$m"
+    rm -rf "$HONEST_DIR"
+    mkdir -p "$HONEST_DIR"
+    set +e
+    out=$("$BIN" --dir "$HONEST_DIR" --soak-nodes 5 --soak-seconds 60 --soak-sample-s 3 --soak-fault-s 0 --rate 1000 \
+        --soak-mutant "$m" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        echo "FAIL: an honest soak ($m) ended with exit $rc: $(echo "$out" | grep -E 'FAIL' | head -3)" >&2
+        exit 1
+    fi
+    echo "$out" | grep -q "soak rows check: [1-9]" || { echo "FAIL: ($m) the rows check read no window: $out" >&2; exit 1; }
+done
+echo "ok: slow reads and slow writes are not violations"
+
+echo "=== 13b. an honest soak whose record ring forgets operations while the rows check looks for the volume's leader ==="
+# smallring: the ring holds about 2 s of the worker's operations and the check waits 0.4 s between choosing its window and
+# taking the records. The check chose the window above what was forgotten, but by then more was: it reported rows whose
+# inserts it had forgotten as "row ... that the operations on it rule out".
+RING_DIR="$SCRATCH/honest-smallring"
+rm -rf "$RING_DIR"
+mkdir -p "$RING_DIR"
+set +e
+out=$("$BIN" --dir "$RING_DIR" --soak-nodes 5 --soak-seconds 20 --soak-sample-s 3 --soak-fault-s 0 --rate 1000 \
+    --soak-mutant smallring 2>&1)
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+    echo "FAIL: an honest soak (smallring) ended with exit $rc: $(echo "$out" | grep -E 'FAIL' | head -3)" >&2
+    exit 1
+fi
+echo "$out" | grep -q "soak rows check: [1-9]" || { echo "FAIL: (smallring) the rows check read no window: $out" >&2; exit 1; }
+echo "ok: operations the ring forgot are not violations"
+
+echo "=== 14. a rows check that read no window is a failure, not a pass ==="
+# the arch rows count into the rows total, so a run whose every window was skipped used to end "soak ok" with 124800 rows verified
+NOWIN_DIR="$SCRATCH/mut-nowindow"
+rm -rf "$NOWIN_DIR"
+mkdir -p "$NOWIN_DIR"
+set +e
+out=$("$BIN" --dir "$NOWIN_DIR" --soak-nodes 5 --soak-seconds 20 --soak-sample-s 3 --soak-fault-s 0 --rate 1000 \
+    --soak-mutant nowindow 2>&1)
+rc=$?
+set -e
+if [ "$rc" -ne 1 ]; then
+    echo "FAIL: a soak that read no window ended with exit $rc, not 1: $out" >&2
+    exit 1
+fi
+echo "$out" | grep -q "rows check read no window" || { echo "FAIL: the soak did not name the unread windows: $out" >&2; exit 1; }
+echo "ok: a rows check that read no window fails"
+
+echo "=== 15. the rebuild fault in a soak: the refused volume of the member whose directory was removed is not a replica that stopped ==="
+# nem_rebuild makes the member refuse its volume until `replica reset`; the LOCAL_FAULT check of the soak (ec_div_check) used
+# to fail every run that drew it (13 eligible faults, about 140 faults in 72 h)
+REB_DIR="$SCRATCH/honest-rebuild"
+rm -rf "$REB_DIR"
+mkdir -p "$REB_DIR"
+set +e
+out=$("$BIN" --dir "$REB_DIR" --soak-nodes 5 --soak-seconds 100 --soak-sample-s 5 --soak-fault-s 20 --rate 1000 \
+    --soak-mutant onlyrebuild 2>&1)
+rc=$?
+set -e
+echo "$out" | grep -q "fault #[0-9]*: rebuild" || { echo "FAIL: the soak drew no rebuild fault: $out" >&2; exit 1; }
+# 100 s, not 150: the settle backlog bound is 120 s for runs up to 300 s and a soak without any fault already shows 118 s
+# of oldest wait at 150 s (a key waits for its grace), which is not what this section tests. Nothing else is excused: the run is
+# honest and must end with 0 (its descriptor counts too: they drifted only while tsdbd kept the files queued for a dead replica open).
+if [ "$rc" -ne 0 ] || echo "$out" | grep -q 'LOCAL_FAULT'; then
+    echo "FAIL: an honest soak with the rebuild fault ended with exit $rc: $(echo "$out" | grep -E 'FAIL|LOCAL_FAULT' | head -3)" >&2
+    echo "$out" | tail -n 15 >&2
+    exit 1
+fi
+echo "ok: the rebuild fault passes in a soak"
 
 echo "test_soak_harness: ALL PASSED"

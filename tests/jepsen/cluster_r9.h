@@ -1353,9 +1353,18 @@ static void nem_hold(void)
         return;
     uint32_t fid = atomic_load(&nodes[F].id);
 
-    /* Hold F for 120 s (D24 scaled hold) and wait until metadata reflects hold_until_ms > 0 before killing F. */
+    /* How long F is down: past repl_retain_s (3 s), ec.settle_wait_max_s (5 s), and rebuild_after_s (15 s; a soak
+     * of hours scales it to minutes). */
+    int hold_dur_ms = (int)S.rebuild_after_s * 1000 + 4000;
+    if (seconds >= 300 && hold_dur_ms < 30000)
+        hold_dur_ms = 30000;
+    if (seconds >= 1800 && hold_dur_ms < 60000)
+        hold_dur_ms = 60000;
+    /* The hold outlasts that by 120 s, for the restart and the catch-up: one that ran out while F was down would let the
+     * cluster take F OUT, as it should, and the check below would call it a violation. Wait until the metadata has
+     * hold_until_ms > 0 before killing F. */
     uint8_t hbody[16];
-    size_t hl = cluster_node_hold_encode(fid, 120, 0, hbody);
+    size_t hl = cluster_node_hold_encode(fid, (uint32_t)(hold_dur_ms / 1000 + 120), 0, hbody);
     int rc = admin_any(CLUSTER_OP_NODE_HOLD, hbody, hl, 15000);
     if (rc != 0)
         die(1, "r9: hold: node hold on node %d (member %" PRIu32 ") failed: %s", F, fid, cluster_strerror(rc));
@@ -1375,12 +1384,6 @@ static void nem_hold(void)
         return;
     }
 
-    /* Hold past repl_retain_s (3 s), ec.settle_wait_max_s (5 s), and rebuild_after_s (15 s). */
-    int hold_dur_ms = (int)S.rebuild_after_s * 1000 + 4000;
-    if (seconds >= 300 && hold_dur_ms < 30000)
-        hold_dur_ms = 30000;
-    if (seconds >= 1800 && hold_dur_ms < 60000)
-        hold_dur_ms = 60000;
     ev("r9: hold: node %d (member %" PRIu32 ") held and killed for %d ms (ino %llu)", F, fid, hold_dur_ms, ino0);
     hold_ms(hold_dur_ms);
 

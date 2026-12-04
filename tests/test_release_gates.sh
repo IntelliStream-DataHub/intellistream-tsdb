@@ -181,6 +181,15 @@ if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
     printf '%s\n' "$NOARCH_DRY" | grep -q -- "-dirty" \
         || fail "(b) --no-archive on dirty working tree did not taint tree hash with -dirty: $NOARCH_DRY"
 fi
+# the release set runs backup twice: plain (two complete incremental backups) and with kill, pause and partition (a fault
+# in a volume copy); a release set that runs only one of them loses the floor of the other
+BK_PLAN=$(RELEASE_SET=backup RELEASE_GEOMS=replicas=3 RELEASE_WORKLOADS=meta,kv \
+    bash "$REPO_ROOT/tools/release-gates.sh" HEAD --no-archive --dir "$WORK_DIR/gate-bk" --dry-run 2>&1) \
+    || fail "(b) backup --dry-run failed: $BK_PLAN"
+printf '%s\n' "$BK_PLAN" | grep -q -- "--nemesis backup --workload" \
+    || fail "(b) the release set does not run a plain backup: $BK_PLAN"
+printf '%s\n' "$BK_PLAN" | grep -q -- "--nemesis backup,kill,pause,partition --workload" \
+    || fail "(b) the release set does not run backup with kill, pause and partition: $BK_PLAN"
 echo "test_release_gates: (b) ok"
 
 echo "=== (c1) double failure (seed 1 -> 2 -> 3) + --resume skips passed ==="

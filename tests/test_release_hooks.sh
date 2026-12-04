@@ -33,6 +33,16 @@ if tools/check-release-hooks.sh "$B/tsdb" >/dev/null 2>&1; then
     exit 1
 fi
 
+# A binary that carries one hook alone must be refused too: the list of names has to have it (the retry budget of `tsdb import
+# --server` was missing).
+for hook in TSDB_TEST_NET_RETRY_BUDGET_MS TSDBD_TEST_DROP_INSERTS; do
+    printf 'x\0%s\0x' "$hook" >"$tmp/one-hook"
+    if tools/check-release-hooks.sh "$tmp/one-hook" >/dev/null 2>&1; then
+        echo "test_release_hooks: FAIL: check-release-hooks.sh does not know $hook" >&2
+        exit 1
+    fi
+done
+
 # 2. Build release binaries with TSDB_TEST_HOOKS=0 and require zero unused warnings.
 rel="$tmp/build-rel"
 jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)

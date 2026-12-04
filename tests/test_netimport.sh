@@ -301,6 +301,36 @@ static int cmd_seed_slice(const char *dir)
     return 0;
 }
 
+/* Many small float64 series (name.NNNNN), n rows each: an import of them creates every series long before its rows
+ * go out, because a batch holds 65,536 rows. */
+static int cmd_seed_many(const char *dir, size_t nser, size_t n)
+{
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.fsync = 0;
+    o.merge_threads = 0;
+    tsdb *db;
+    int rc = tsdb_open(dir, &o, &db);
+    if (rc) die_rc("open", rc);
+    int64_t base = wall_ms() - 3600000;
+    for (size_t s = 0; s < nser; s++) {
+        char name[32];
+        snprintf(name, sizeof name, "g.%05zu", s);
+        tsdb_sid id;
+        if ((rc = tsdb_series_create(db, name, TSDB_FLOAT64, NULL, &id)) != 0) die_rc("create", rc);
+        int64_t ts[16];
+        double v[16];
+        for (size_t i = 0; i < n && i < 16; i++) {
+            ts[i] = base + (int64_t)i * 1000;
+            v[i] = (double)s + (double)i * 0.25;
+        }
+        tsdb_values col = {TSDB_FLOAT64, v, NULL};
+        if ((rc = tsdb_insert_series_values(db, id, ts, &col, n)) != 0) die_rc("insert", rc);
+    }
+    if ((rc = tsdb_close(db)) != 0) die_rc("close", rc);
+    return 0;
+}
+
 /* Cross-volume same-type flush: two consecutive TSDB_FLOAT64 series in two different volumes. */
 static int cmd_seed_xvol(const char *dir, const char *vol2)
 {
@@ -589,6 +619,8 @@ int main(int argc, char **argv)
         return 2;
     if (strcmp(argv[1], "seed") == 0 && argc == 7)
         return cmd_seed(argv[2], argv[3], argv[4], argv[5], (size_t)strtoull(argv[6], NULL, 10));
+    if (strcmp(argv[1], "seed-many") == 0 && argc == 5)
+        return cmd_seed_many(argv[2], (size_t)strtoull(argv[3], NULL, 10), (size_t)strtoull(argv[4], NULL, 10));
     if (strcmp(argv[1], "seed-mismatch") == 0 && argc == 3)
         return cmd_seed_mismatch(argv[2]);
     if (strcmp(argv[1], "seed-slice") == 0 && argc == 3)
@@ -923,6 +955,72 @@ done
 cmp -s "$scratch/big_emb.dump" "$scratch/big_srv.dump" \
     || { diff -u "$scratch/big_emb.dump" "$scratch/big_srv.dump" | head -n 40 >&2; fail "post-kill cluster data != embedded DB"; }
 
+stop_all
+
+# 2f. An import cut off by a server outage longer than its retry budget (TSDB_TEST_NET_RETRY_BUDGET_MS): the series
+# of the unsent batch exist on the server with no rows. The tool must say so and name --merge, the plain rerun's
+# message must offer --merge for resuming, and --merge must end with every row there. --skip-existing, the option a
+# rerun would try, would report success with the rows missing.
+many_n=12000
+many_db="$scratch/many_db"
+many_dump="$scratch/many.tsdbdump"
+"$H" seed-many "$many_db" "$many_n" 5 || fail "seed-many failed"
+"$T" "$many_db" export -o "$many_dump" 2>"$scratch/many_exp.err" || fail "many export failed"
+MANY_SERIES=()
+for i in $(seq 0 $((many_n - 1))); do MANY_SERIES+=("$(printf 'g.%05d' "$i")"); done
+"$H" dump-embedded "$many_db" "${MANY_SERIES[@]}" > "$scratch/many_emb.dump" || fail "dump many embedded failed"
+
+start_standalone() {
+    local sdb="$scratch/sa_db" pf="$scratch/sa.port"
+    rm -f "$pf"
+    local me=${BASHPID:-$(exec sh -c 'echo $PPID')}
+    "$D_BIN" --dir "$sdb" --no-auth --io epoll --port 0 --port-file "$pf" --exit-with-parent="$me" \
+        >>"$scratch/standalone.log" 2>&1 &
+    SA_PID=$!
+    PIDS+=("$SA_PID")
+    local ready=0 cport fpid
+    for _ in $(seq 150); do
+        if [ -s "$pf" ]; then
+            read -r cport fpid _ < "$pf"
+            if [ "$fpid" = "$SA_PID" ] && [ -n "${cport:-}" ]; then
+                ready=1
+                break
+            fi
+        fi
+        kill -0 "$SA_PID" 2>/dev/null || fail "standalone tsdbd exited before writing $pf"
+        sleep 0.1
+    done
+    [ "$ready" -eq 1 ] || fail "timed out waiting for port file $pf"
+    SA_ADDR="127.0.0.1:$cport"
+}
+
+mkdir -p "$scratch/sa_db"
+start_standalone
+TSDB_TEST_NET_RETRY_BUDGET_MS=3000 "$T" import --server "$SA_ADDR" "$many_dump" 2>"$scratch/imp_cut.err" &
+imp_pid=$!
+PIDS+=("$imp_pid")
+"$H" wait-series "$SA_ADDR" - - g.00100 15000 || fail "g.00100 did not appear during the many-series import"
+kill -0 "$imp_pid" 2>/dev/null || fail "import finished before the server was killed; increase the series count"
+kill9_pid "$SA_PID"
+wait "$imp_pid"
+rc=$?
+[ "$rc" -eq 1 ] || fail "cut-off import: exit $rc, want 1 (err: $(tail -n 5 "$scratch/imp_cut.err"))"
+grep -q -- "--merge" "$scratch/imp_cut.err" \
+    || fail "cut-off import did not tell the operator to rerun with --merge: $(tail -n 5 "$scratch/imp_cut.err")"
+grep -q -- "empty or partly written" "$scratch/imp_cut.err" \
+    || fail "cut-off import did not say its series may be empty: $(tail -n 5 "$scratch/imp_cut.err")"
+
+start_standalone
+"$T" import --server "$SA_ADDR" "$many_dump" 2>"$scratch/imp_cut2.err"
+rc=$?
+[ "$rc" -eq 1 ] || fail "plain rerun: exit $rc, want 1"
+grep -q -- "pass --merge (also to resume an interrupted import)" "$scratch/imp_cut2.err" \
+    || fail "the 'exists' message does not offer --merge to resume: $(tail -n 3 "$scratch/imp_cut2.err")"
+"$T" import --server "$SA_ADDR" "$many_dump" --merge 2>"$scratch/imp_cut3.err" \
+    || fail "--merge rerun failed: $(tail -n 5 "$scratch/imp_cut3.err")"
+"$H" dump-server "$SA_ADDR" - - "${MANY_SERIES[@]}" > "$scratch/many_srv.dump" || fail "dump-server many failed"
+cmp -s "$scratch/many_emb.dump" "$scratch/many_srv.dump" \
+    || { diff "$scratch/many_emb.dump" "$scratch/many_srv.dump" | head -n 10 >&2; fail "rows missing after the --merge rerun"; }
 stop_all
 
 # ---- 3. 3-node cluster WITH auth/login enabled ----

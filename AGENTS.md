@@ -941,7 +941,22 @@ cgroup, so `nice` does not keep your work out of its way.
   re-encoding into the target EC stripe before epoch-1 install, offline `backup export`, and `tsdb import --server`.
 - `server/clockinfo.[ch]` (`HBS_CLOCK` section `14`, read-only `adjtimex`, min-RTT 60 s peer offset estimator;
   `tests/test_clock.c`; P4), `tools/check-alerts.sh` (`dist/alerts/tsdb-cluster.rules.yml`, `tests/alerts/`), and
-  `tools/release-gates.sh` (single-commit manifest runner + `--soak`; P6).
+  `tools/release-gates.sh` (single-commit manifest runner + `--soak`; P6). The soak (`jepsen_cluster --soak`, `tests/cluster/soak.sh`, `make soak-selftest`) checks more than its 32-key oracle: stream and bulk
+  rows have values that are a function of (seed, series, ts) and the worker's ring of operations (acked, failed, in flight)
+  says what a window of them may hold (`soak_rows_verify_vol`; windows stay above the retention cutoff and above what a
+  forward clock jump raised `soak_clock_ceiling_ms` to), the `arch` series (no retention, written once) is read back whole
+  and is what the restore comparison compares, and `TSDBD_TEST_DROP_INSERTS=N` (tsdbd drops acknowledged insert frames of 16
+  rows or more) must fail it; the soak refuses to run with faults unless power and slow are eligible (`--crashfs`,
+  `--outagefs`; soak.sh passes them). The rows check reads below the worker's `tick_floor`, requires only rows above the
+  retention cutoff of the end of the read, keeps a ring for the whole retention window and fails when a volume's check
+  read no window; the soak's RSS check runs under crashfs too, whose directory-operation records are an arena compacted by
+  `compact_dops` (its comment argues which records a power loss can still need: a durable rename only where an operation
+  that is not durable, or a truncation not yet synced, lies behind it; `tests/test_crashfs.c` `manyops-rss`, and
+  `differential`: random sequences must leave the same tree with compaction at every operation and with none, mutants
+  `dropdir dropfile nochain droptsave droplive` via `CRASHFS_MUTANT`; TSDB_CRASHFS_SEQS=N for a longer run), its file
+  records are reused, and a full table aborts the process loudly; the `rebuild` fault's refused volume is excused
+  for its member and volume only (`rebuild_excuse_*`); a member held down 10 minutes or more must be OUT and then UP.
+  Soak mutants: `leakseries`, `lostwrite`, `noretention`, `nowindow`, honest `slowwrite`, `slowread`, `smallring`, `onlyrebuild`.
 - `tools/`: CLI and benchmarks. `tests/`: tests; `tests/jepsen/`: the
   fault-injection harness and the `crashfs` LD_PRELOAD power-loss simulator.
 

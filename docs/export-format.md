@@ -160,6 +160,13 @@ are deleted first, and their retention set to the stream's). A series of another
 of a volume is created in the same path, which must be a volume of the target (`tsdb DIR volume add PATH`), unless
 `--volume OLD=NEW` moves it (`--volume OLD=` into the database directory) or `--create-volumes` adds it.
 
+`tsdb import --server` creates each series on the server as it reads the series' record, while the rows go out in
+batches of 65,536. An import that is cut off (the server or a quorum away for longer than its 60 s retry budget) may
+therefore leave series that exist with no rows, and one that is partly written. It says so and exits 1. Resume it with
+`--merge` only: `--skip-existing` skips every series that exists, empty ones too, and then ends with exit 0 and the
+rows missing. `--merge` keeps a series' existing retention, so check the retention of the series whose creation was
+the call that failed.
+
 ## Compatibility rules
 
 For whoever changes the format:

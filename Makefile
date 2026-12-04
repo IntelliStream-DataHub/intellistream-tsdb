@@ -2515,9 +2515,13 @@ jepsen-cluster: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)
 	$(MAKE) --no-print-directory jepsen-cluster-backup
 
 # P3 backup & restore-data Jepsen runs (tests/jepsen/cluster_backup.h, docs/design-cluster-data.md §14.3, E42):
-# Runs `--nemesis backup` on replicas=3 (5 nodes, 30 s) and --ec 4+2 (7 nodes, 45 s, when TSDB_EC is built).
+# Runs `--nemesis backup` on replicas=3 (5 nodes, 30 s) and --ec 4+2 (7 nodes, 45 s, when TSDB_EC is built), and both
+# again with `backup,kill,pause,partition` (JEPSEN_BACKUP_FAULT_S, 90 s).
 # Set JEPSEN_BACKUP=none to skip in `make jepsen-cluster`.
 JEPSEN_BACKUP ?=
+# the runs with `backup,kill,pause,partition` (every second backup meets a fault in its volume copy) need time for
+# several backups, each with a failover and its holds
+JEPSEN_BACKUP_FAULT_S ?= 90
 .PHONY: jepsen-cluster-backup
 jepsen-cluster-backup: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
 	@if [ "$(JEPSEN_BACKUP)" = none ]; then echo "jepsen-cluster-backup: off (JEPSEN_BACKUP=none)"; exit 0; fi; \
@@ -2526,11 +2530,19 @@ jepsen-cluster-backup: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
 	    TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb TSDBD_IO=$$io ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR) \
 	        --nodes $(JEPSEN_NODES) --nemesis backup --workload meta,kv --seconds $(call jsec,30) \
 	        --seed $(JEPSEN_SEED) || exit 1; \
+	    echo "== tsdbd --io $$io, replicas=3, nemesis backup,kill,pause,partition (a fault in a volume copy)"; \
+	    TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb TSDBD_IO=$$io ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR) \
+	        --nodes $(JEPSEN_NODES) --nemesis backup,kill,pause,partition --workload meta,kv --seconds $(call jsec,$(JEPSEN_BACKUP_FAULT_S)) \
+	        --seed $(JEPSEN_SEED) || exit 1; \
 	    if [ -n "$(EC_OBJ)" ]; then \
 	        echo "== tsdbd --io $$io, --ec $(JEPSEN_EC), nemesis backup (P3)"; \
 	        TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb TSDBD_IO=$$io ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR) \
 	            --nodes $(JEPSEN_EC_NODES) --ec $(JEPSEN_EC) --nemesis backup --workload meta,kv --seconds $(call jsec,45) \
 	            --seed $(JEPSEN_SEED) || exit 1; \
+	        echo "== tsdbd --io $$io, --ec $(JEPSEN_EC), nemesis backup,kill,pause,partition (a fault in a volume copy)"; \
+	        TSDBD=./$(B)/tsdbd TSDB_CLI=./$(B)/tsdb TSDBD_IO=$$io ./$(B)/jepsen_cluster --dir $(JEPSEN_CLUSTER_DIR) \
+	            --nodes $(JEPSEN_EC_NODES) --ec $(JEPSEN_EC) --nemesis backup,kill,pause,partition --workload meta,kv \
+	            --seconds $(call jsec,$(JEPSEN_BACKUP_FAULT_S)) --seed $(JEPSEN_SEED) || exit 1; \
 	    fi; \
 	done
 
@@ -2693,6 +2705,16 @@ jepsen-backup-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
 	    echo "== jepsen-backup-selftest: honest --ec 4+2 (45 s)"; \
 	    $$j --nodes 7 --ec 4+2 --workload meta,kv --nemesis backup --seconds 45 --seed $(JEPSEN_SEED) || { rm -rf "$$d"; exit 1; }; \
 	else echo "jepsen-backup-selftest: honest --ec 4+2 skipped (NO_EC=1)"; fi; \
+	echo "== jepsen-backup-selftest: honest replicas=3 with kill, pause and partition in a volume copy (90 s)"; \
+	$$j --nodes 5 --workload meta,kv --nemesis backup,kill,pause,partition --seconds 90 --seed $(JEPSEN_SEED) || { rm -rf "$$d"; exit 1; }; \
+	echo "== jepsen-backup-selftest: mutant nobkfault, no fault ever hits a copy (must fail exit 1)"; \
+	out=$$($$j --mutant nobkfault --nodes 5 --workload meta,kv --nemesis backup,kill --seconds 60 --seed $(JEPSEN_SEED) 2>&1); rc=$$?; \
+	if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'no fault hit a volume copy'; then \
+	    echo "jepsen-backup-selftest: a run with backup,kill and no fault in a copy went unnoticed (rc $$rc)"; echo "$$out" | tail -n 25; rm -rf "$$d"; exit 1; fi; \
+	echo "== jepsen-backup-selftest: mutant bkvolnotready, a restored cluster that never gets whole is exit 3, never a violation"; \
+	out=$$($$j --mutant bkvolnotready --nodes 5 --workload meta,kv --nemesis backup --seconds 30 --seed $(JEPSEN_SEED) 2>&1); rc=$$?; \
+	if [ $$rc -ne 3 ] || ! echo "$$out" | grep -q 'INCONCLUSIVE: the restored volumes did not reach a full ISR'; then \
+	    echo "jepsen-backup-selftest: a restored cluster that never got whole was not exit 3 (rc $$rc)"; echo "$$out" | tail -n 25; rm -rf "$$d"; exit 1; fi; \
 	echo "== jepsen-backup-selftest: mutant cutpastp (must fail exit 1)"; \
 	out=$$(TSDB_BKCUT_MUTANT=cutpastp $$j --nodes 5 --workload meta,kv --nemesis backup --seconds 30 --seed $(JEPSEN_SEED) 2>&1); rc=$$?; \
 	if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'FAIL: backup '; then \
@@ -2704,10 +2726,11 @@ jepsen-backup-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
 	rm -rf "$$d"; \
 	echo "jepsen-backup-selftest: ok"
 
-soak-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
+# the shims: soak.sh passes them and refuses to run a soak with faults without them
+soak-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO)
 	bash tests/test_soak_harness.sh $(SCRATCH)
 
-soakops-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb
+soakops-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO)
 	bash tests/test_soakops.sh $(SCRATCH)
 
 jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so $(B)/libclockjump.so

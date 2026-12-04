@@ -847,6 +847,11 @@ imported 1 series (1 created, 0 skipped), 2 rows in 0.97 s (0.0 M rows/s)
 export` streams carrying bare cluster volume names currently import into an embedded directory with
 `tsdb DIR import --volume metrics=/path` while network import support for cluster volume names is pending.)
 
+An `import --server` that is cut off (the cluster out of quorum for longer than its 60 s retry budget) leaves the series
+of its last unsent batch created and empty, and one possibly partly written. Rerun the same command with `--merge`,
+never with `--skip-existing`: that skips the empty series and still ends with exit 0. The tool prints this when it
+stops.
+
 ## If something goes wrong
 
 - **`cannot connect to ...: Connection refused`**: the server is not running (yet), or the address is wrong. Look at

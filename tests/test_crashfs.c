@@ -15,25 +15,42 @@
  * and `reuse-close` each leave one of the shim's three belts alone in the way (crashfs.c, its head). On tmpfs (/tmp here)
  * no inode is reused: the cases then run under /var/tmp, and say SKIPPED where no inode comes back.
  *
+ * `differential`: the shim gives back the directory operations that no power loss can ask for any more (compact_dops). One
+ * retired too many makes a power loss undo less than a real one could, and every crash test that runs under the shim would
+ * go on passing. So random sequences of file and directory calls run twice, once with a shim that compacts at every operation
+ * and once with one that never does, with the same seed for the power loss: the trees that are left must be the same.
+ *
  *   test_crashfs [scratch dir]        (needs build/libcrashfs.so beside the binary)
+ *   TSDB_CRASHFS_SEQS=N: sequences per mode of `differential` (default 1500)
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* syncfs */
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/magic.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
+#endif
+
+#ifdef __linux__
+#define SYNC_DATA(fd) fdatasync(fd)
+#else /* macOS declares no fdatasync */
+#define SYNC_DATA(fd) fsync(fd)
 #endif
 
 static char SELF[PATH_MAX], SHIM[PATH_MAX + 32];
@@ -54,6 +71,12 @@ static int child_rmdir(const char *dir, const char *how);
 static int child_tear_link(const char *dir, const char *how);
 static int child_rename_hl(const char *dir, const char *how);
 static int child_unlink_append(const char *dir, const char *how);
+static int child_manyops(const char *dir);
+static int child_manyops_rss(const char *dir, bool sibling);
+static int child_random(const char *dir, unsigned long seed);
+static int child_manyfiles(const char *dir);
+static int child_oldname(const char *dir);
+static int child_manyops_undo(const char *dir);
 static int child(const char *file, const char *how)
 {
     if (!strncmp(how, "reuse", 5))
@@ -66,6 +89,18 @@ static int child(const char *file, const char *how)
         return child_rename_hl(file, how);
     if (!strncmp(how, "ul-", 3))
         return child_unlink_append(file, how);
+    if (!strcmp(how, "manyops"))
+        return child_manyops(file);
+    if (!strcmp(how, "manyops-rss") || !strcmp(how, "manyops-rss-sibling"))
+        return child_manyops_rss(file, strcmp(how, "manyops-rss") != 0);
+    if (!strncmp(how, "random:", 7))
+        return child_random(file, strtoul(how + 7, NULL, 10));
+    if (!strcmp(how, "oldname"))
+        return child_oldname(file);
+    if (!strcmp(how, "manyfiles"))
+        return child_manyfiles(file);
+    if (!strcmp(how, "manyops-undo"))
+        return child_manyops_undo(file);
     int fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return 3;
@@ -372,13 +407,54 @@ static int child_unlink_append(const char *dir, const char *how)
     return 7;
 }
 
+/* A directory fsync asks the shim for the present name of every pending directory operation, and each answer walked the
+ * renames after it: with a long run's tens of thousands of pending creates and file renames the sync held the shim's lock
+ * for seconds, and every thread of the process that touched a file waited behind it (a soak looked hung). Only a rename
+ * of a directory can move a recorded path, so only those are walked. 20000 files made and renamed, then one fsync of the
+ * directory; the walk now costs milliseconds (the old one 3 s on a fast CPU, growing with the square of the count), the bound is 1 s.
+ * 7: done, 8: the sync took longer than the bound. */
+static int child_manyops(const char *dir)
+{
+    enum { N = 20000, BOUND_MS = 1000 };
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0)
+        return 3;
+    char a[PATH_MAX + 32], b[PATH_MAX + 32];
+    for (int i = 0; i < N; i++) {
+        snprintf(a, sizeof a, "%s/f%d", dir, i);
+        snprintf(b, sizeof b, "%s/g%d", dir, i);
+        int fd = open(a, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0)
+            return 4;
+        close(fd);
+        if (rename(a, b) != 0)
+            return 5;
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (fsync(dfd) != 0)
+        return 6;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    fprintf(stdout, "manyops: fsync of the directory %ld ms\n", ms);
+    return ms < BOUND_MS ? 7 : 8;
+}
+
+/* More of the shim's environment for the next runs ("NAME=value", up to the first NULL). */
+static const char *more_env[6];
+
+/* The wait status of a child that did not exit (a signal) is in run_signal. */
+static int run_signal;
+
 static int run_ext(const char *dir, const char *file, const char *how, const char *prob, int warmup, bool tear,
                    unsigned long seed, int undo_one, bool at_exit)
 {
     pid_t pid = fork();
     if (pid == 0) {
         char asan[512], w[16], sd[32], u[16];
-        snprintf(asan, sizeof asan, "%s:verify_asan_link_order=0", getenv("ASAN_OPTIONS") ? getenv("ASAN_OPTIONS") : "");
+        /* no quarantine: the shim's own frees go through the sanitizer, and manyops-rss measures what the process holds */
+        snprintf(asan, sizeof asan, "%s:verify_asan_link_order=0:quarantine_size_mb=0:thread_local_quarantine_size_kb=0",
+                 getenv("ASAN_OPTIONS") ? getenv("ASAN_OPTIONS") : "");
         setenv("ASAN_OPTIONS", asan, 1);
         snprintf(w, sizeof w, "%d", warmup);
         snprintf(sd, sizeof sd, "%lu", seed);
@@ -407,6 +483,8 @@ static int run_ext(const char *dir, const char *file, const char *how, const cha
             if (o >= 0)
                 dup2(o, 1);
         }
+        for (size_t i = 0; i < sizeof more_env / sizeof *more_env && more_env[i]; i++)
+            putenv((char *)more_env[i]);
         int null = open("/dev/null", O_WRONLY);
         if (null >= 0)
             dup2(null, 2);
@@ -414,8 +492,13 @@ static int run_ext(const char *dir, const char *file, const char *how, const cha
         _exit(127);
     }
     int st = -1;
-    if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st))
+    run_signal = 0;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid)
         return -1;
+    if (!WIFEXITED(st)) {
+        run_signal = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+        return -1;
+    }
     return WEXITSTATUS(st);
 }
 
@@ -731,6 +814,575 @@ static void unlink_first_append(const char *top)
     }
 }
 
+static long anon_kb(void)
+{
+    long kb = -1;
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "RssAnon: %ld kB", &kb) == 1)
+            break;
+    if (f)
+        fclose(f);
+    return kb;
+}
+
+/* The shim kept a record of every directory operation for ever, 16 KB of memory each, durable or not: a soak (72 h)
+ * under it grew by gigabytes an hour, tsdbd of every node. A directory fsync retires the operations it made durable.
+ * 60000 files made, renamed and unlinked with a directory fsync every 100 (180000 operations), and the process's own
+ * anonymous memory read after the first 10000 files and at the end: it must not have grown by 1 MB.
+ * With `sibling`, a file made before all of them in a directory that is never synced, as a server's probe files are
+ * (disk<i>/PROBE): its operation is never durable, and for as long as that held back every rename after it the memory grew
+ * with them (by 11 MB here, and without an end in a soak).
+ * 7: done, 8: it grew. */
+static int child_manyops_rss(const char *dir, bool sibling)
+{
+    enum { WARM = 10000, N = 60000, LIMIT_KB = 1024 };
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0)
+        return 3;
+    char a[PATH_MAX + 32], b[PATH_MAX + 32];
+    if (sibling) {
+        snprintf(a, sizeof a, "%s/disk1", dir);
+        snprintf(b, sizeof b, "%s/disk1/PROBE", dir);
+        int fd = mkdir(a, 0755) == 0 && fsync(dfd) == 0 ? open(b, O_RDWR | O_CREAT | O_EXCL, 0644) : -1;
+        if (fd < 0)
+            return 3;
+        close(fd);
+    }
+    long warm = -1;
+    for (int i = 0; i < N; i++) {
+        snprintf(a, sizeof a, "%s/f%d", dir, i);
+        snprintf(b, sizeof b, "%s/g%d", dir, i);
+        int fd = open(a, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0)
+            return 4;
+        close(fd);
+        if (rename(a, b) != 0 || unlink(b) != 0)
+            return 5;
+        if (i % 100 == 99 && fsync(dfd) != 0)
+            return 6;
+        if (i == WARM)
+            warm = anon_kb();
+    }
+    long kb = anon_kb();
+    fprintf(stdout, "manyops-rss%s: %ld kB of anonymous memory after %d directory operations, %ld kB after %d\n",
+            sibling ? "-sibling" : "", warm, 3 * WARM, kb, 3 * N);
+    return warm >= 0 && kb >= 0 && kb - warm < LIMIT_KB ? 7 : 8;
+}
+
+/* A file made in directory z, not synced; z is renamed to sub/z, not synced; a file takes the name z and is renamed to c, which is
+ * synced. The power loss puts the directory back to z and then takes its new file away: the rename of the file z moved no
+ * path inside the directory z. (The shim took it for one, looked for c/new and left z/new, which no sync ever covered.) */
+static int child_oldname(const char *dir)
+{
+    char z[PATH_MAX + 32], p[PATH_MAX + 32];
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    snprintf(z, sizeof z, "%s/z", dir);
+    snprintf(p, sizeof p, "%s/sub", dir);
+    if (dfd < 0 || mkdir(z, 0755) != 0 || mkdir(p, 0755) != 0 || fsync(dfd) != 0)
+        return 3;
+    snprintf(p, sizeof p, "%s/z/new", dir);
+    int fd = open(p, O_RDWR | O_CREAT, 0644);
+    snprintf(p, sizeof p, "%s/sub/z", dir);
+    if (fd < 0 || close(fd) != 0 || rename(z, p) != 0)
+        return 4;
+    fd = open(z, O_RDWR | O_CREAT, 0644);
+    snprintf(p, sizeof p, "%s/c", dir);
+    if (fd < 0 || close(fd) != 0 || rename(z, p) != 0 || fsync(dfd) != 0)
+        return 5;
+    return 7;
+}
+
+/* 100 files made and kept, each written, not synced; with the shim's table limited to 64 (CRASHFS_MAX_FILES). */
+static int child_manyfiles(const char *dir)
+{
+    char a[PATH_MAX + 32];
+    for (int i = 0; i < 100; i++) {
+        snprintf(a, sizeof a, "%s/f%d", dir, i);
+        int fd = open(a, O_RDWR | O_CREAT, 0644);
+        if (fd < 0 || write(fd, "x", 1) != 1)
+            return 3;
+        close(fd);
+    }
+    return 7;
+}
+
+/* Retiring the durable operations must not change what a power loss undoes: 12000 durable file creates and renames (the
+ * record is compacted several times), beside one create in the directory `sub` that is never synced (its operation stays
+ * the oldest not durable one, and every rename after it stays on the list), then one create and a rename that no
+ * fsync made durable. The power loss at exit must take those back and keep the 12000. */
+static int child_manyops_undo(const char *dir)
+{
+    enum { N = 12000 };
+    char a[PATH_MAX + 32], b[PATH_MAX + 32];
+    snprintf(a, sizeof a, "%s/sub/u0", dir);
+    int fd = open(a, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return 3;
+    close(fd);
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0)
+        return 3;
+    snprintf(a, sizeof a, "%s/sub", dir); /* the rename of the directory is durable, the create inside it is not: the record */
+    snprintf(b, sizeof b, "%s/sub2", dir); /* of that create must follow the rename for as long as the create is not durable */
+    if (rename(a, b) != 0 || fsync(dfd) != 0)
+        return 5;
+    for (int i = 0; i < N; i++) {
+        snprintf(a, sizeof a, "%s/f%d", dir, i);
+        snprintf(b, sizeof b, "%s/g%d", dir, i);
+        fd = open(a, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0)
+            return 4;
+        close(fd);
+        if (rename(a, b) != 0)
+            return 5;
+        if (i % 100 == 99 && fsync(dfd) != 0)
+            return 6;
+    }
+    snprintf(a, sizeof a, "%s/u1", dir);
+    snprintf(b, sizeof b, "%s/u2", dir);
+    fd = open(a, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return 9;
+    close(fd);
+    if (rename(a, b) != 0)
+        return 5;
+    return 7;
+}
+
+static void old_name(const char *top)
+{
+    char dir[PATH_MAX + 16], p[PATH_MAX + 32];
+    snprintf(dir, sizeof dir, "%s/oldname", top);
+    CHECK(mkdir(dir, 0755) == 0);
+    CHECK(run_ext(dir, dir, "oldname", "0", 0, false, 1, -1, true) == 7);
+    snprintf(p, sizeof p, "%s/z", dir);
+    CHECK(access(p, F_OK) == 0);
+    snprintf(p, sizeof p, "%s/z/new", dir);
+    CHECK(access(p, F_OK) != 0);
+    snprintf(p, sizeof p, "%s/c", dir);
+    CHECK(access(p, F_OK) == 0);
+}
+
+static void many_ops(const char *top)
+{
+    char dir[PATH_MAX + 16];
+    snprintf(dir, sizeof dir, "%s/manyops", top);
+    CHECK(mkdir(dir, 0755) == 0);
+    CHECK(run_ext(dir, dir, "manyops", "0", 0, false, 1, -1, false) == 7);
+
+    for (int k = 0; k < 4; k++) { /* with and without CRASHFS_TEAR, which asks for more of the records */
+        const char *how = k & 1 ? "manyops-rss-sibling" : "manyops-rss";
+        char rd[PATH_MAX + 64];
+        snprintf(rd, sizeof rd, "%s/%s%s", top, how, k & 2 ? "-tear" : "");
+        CHECK(mkdir(rd, 0755) == 0);
+        int rc = run_ext(rd, rd, how, "0", 0, (k & 2) != 0, 1, -1, false);
+        if (rc != 7) {
+            fprintf(stderr, "%s%s: ended with %d (8: the shim's memory grows with the operations)\n", how,
+                    k & 2 ? ", CRASHFS_TEAR" : "", rc);
+            failures++;
+        }
+    }
+
+    char p[PATH_MAX + 32];
+    snprintf(dir, sizeof dir, "%s/manyops-undo", top);
+    CHECK(mkdir(dir, 0755) == 0);
+    snprintf(p, sizeof p, "%s/sub", dir);
+    CHECK(mkdir(p, 0755) == 0);
+    CHECK(run_ext(dir, dir, "manyops-undo", "0", 0, false, 1, -1, true) == 7);
+    snprintf(p, sizeof p, "%s/g0", dir);
+    CHECK(access(p, F_OK) == 0);
+    snprintf(p, sizeof p, "%s/g11999", dir);
+    CHECK(access(p, F_OK) == 0);
+    snprintf(p, sizeof p, "%s/u1", dir);
+    CHECK(access(p, F_OK) != 0);
+    snprintf(p, sizeof p, "%s/u2", dir);
+    CHECK(access(p, F_OK) != 0);
+    snprintf(p, sizeof p, "%s/sub2", dir); /* the durable directory rename stays, the create inside it never was durable */
+    CHECK(access(p, F_OK) == 0);
+    snprintf(p, sizeof p, "%s/sub2/u0", dir);
+    CHECK(access(p, F_OK) != 0);
+}
+
+/* At its limits the shim ends the process loudly: one that went on and tracked no more files would undo nothing of them at a
+ * power loss, and the test on top of it would prove nothing. Before it gives up for want of room for the paths it gives
+ * back what it can. */
+static void at_the_limits(const char *top)
+{
+    char dir[PATH_MAX + 32];
+    snprintf(dir, sizeof dir, "%s/manyfiles", top);
+    CHECK(mkdir(dir, 0755) == 0);
+    CHECK(run_ext(dir, dir, "manyfiles", "0", 0, false, 1, -1, true) == 7); /* the limit is what ends it below */
+    for (int i = 0; i < 100; i++) {
+        char p[PATH_MAX + 64];
+        snprintf(p, sizeof p, "%s/f%d", dir, i);
+        CHECK(access(p, F_OK) != 0);
+    }
+    more_env[0] = "CRASHFS_MAX_FILES=64";
+    snprintf(dir, sizeof dir, "%s/manyfiles-64", top);
+    CHECK(mkdir(dir, 0755) == 0);
+    int rc = run_ext(dir, dir, "manyfiles", "0", 0, false, 1, -1, true);
+    if (rc != -1 || run_signal != SIGABRT) {
+        fprintf(stderr, "manyfiles: 100 files with room for 64 ended with status %d, signal %d, not by an abort: the files "
+                        "past the limit were not tracked\n", rc, run_signal);
+        failures++;
+    }
+    /* 180000 operations, all soon durable, with room for the paths of about 1000: fewer than start a compaction */
+    more_env[0] = "CRASHFS_ARENA_MAX=262144";
+    snprintf(dir, sizeof dir, "%s/arena", top);
+    CHECK(mkdir(dir, 0755) == 0);
+    rc = run_ext(dir, dir, "manyops-rss", "0", 0, false, 1, -1, false);
+    if (rc != 7) {
+        fprintf(stderr, "arena: ended with status %d, signal %d: the shim gave up without giving back the durable "
+                        "operations\n", rc, run_signal);
+        failures++;
+    }
+    more_env[0] = NULL;
+}
+
+/* ---------------------------------------------------------- differential */
+
+static uint64_t rnd_state;
+static unsigned rnd(unsigned n)
+{
+    rnd_state ^= rnd_state << 13;
+    rnd_state ^= rnd_state >> 7;
+    rnd_state ^= rnd_state << 17;
+    return (unsigned)((rnd_state >> 20) % n);
+}
+
+/* A random path: few names, used for files and directories alike, up to three deep, so that names are taken again, moved along
+ * by the rename of a directory above them, and lie in a directory that has gone. */
+static void rnd_path(const char *dir, char *out, size_t n)
+{
+    static const char *const names[] = {"a", "b", "c", "x", "y", "z"};
+    int depth = rnd(8) < 4 ? 1 : rnd(4) < 3 ? 2 : 3;
+    size_t at = (size_t)snprintf(out, n, "%s", dir);
+    for (int i = 0; i < depth; i++) /* directories are mostly x, y and z, files mostly a, b and c */
+        at += (size_t)snprintf(out + at, n - at, "/%s", names[i < depth - 1 ? 3 + rnd(3) : rnd(6) ? rnd(3) : 3 + rnd(3)]);
+}
+
+static void rnd_dir(const char *dir, char *out, size_t n)
+{
+    int depth = (int)rnd(3);
+    size_t at = (size_t)snprintf(out, n, "%s", dir);
+    for (int i = 0; i < depth; i++)
+        at += (size_t)snprintf(out + at, n - at, "/%c", (char)('x' + rnd(3)));
+}
+
+static void rnd_sync_dir(const char *p)
+{
+    int d = open(p, O_RDONLY | O_DIRECTORY);
+    if (d >= 0) {
+        fsync(d);
+        close(d);
+    }
+}
+
+/* Calls that chance does not put together: a synced file with a second name is truncated, renamed and used through the other
+ * name; then the directory of the first is synced, which makes the rename durable but (the shim knows the file by its other
+ * name) not the truncation. What is left of the sequence may move or remove any of these names. */
+static void rnd_trunc_linked(const char *dir)
+{
+    char d1[PATH_MAX], d2[PATH_MAX], p[PATH_MAX + 64], q[PATH_MAX + 64], r[PATH_MAX + 64];
+    rnd_dir(dir, d1, sizeof d1);
+    rnd_dir(dir, d2, sizeof d2);
+    snprintf(p, sizeof p, "%s/%c", d1, (char)('a' + rnd(3)));
+    snprintf(r, sizeof r, "%s/%c", d1, (char)('a' + rnd(3)));
+    snprintf(q, sizeof q, "%s/%c", d2, (char)('a' + rnd(3)));
+    char buf[700];
+    memset(buf, '1', sizeof buf);
+    int fd = open(p, O_RDWR | O_CREAT, 0644);
+    if (fd < 0)
+        return;
+    if (write(fd, buf, sizeof buf) > 0)
+        fsync(fd);
+    close(fd);
+    unlink(q);
+    if (link(p, q) != 0)
+        return;
+    rnd_sync_dir(d1);
+    rnd_sync_dir(d2);
+    memset(buf, '2', sizeof buf);
+    fd = open(p, O_RDWR | O_TRUNC);
+    if (fd >= 0 && write(fd, buf, 1 + rnd(sizeof buf)) < 0) {
+    }
+    close(fd);
+    if (rename(p, r) == 0 && (fd = open(q, O_RDONLY)) >= 0)
+        close(fd);
+    rnd_sync_dir(d1);
+    if (rnd(2))
+        unlink(q);
+}
+
+/* A random sequence of the calls the shim tracks, drawn from `seed` alone; many of them fail, which is the same in every run.
+ * The power is lost at exit. */
+static int child_random(const char *dir, unsigned long seed)
+{
+    rnd_state = (seed + 1) * 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < 8; i++)
+        rnd(2);
+    int fds[6] = {-1, -1, -1, -1, -1, -1};
+    char p[PATH_MAX + 64], q[PATH_MAX + 64], buf[1536];
+    int nops = 30 + (int)rnd(170);
+    /* a sequence that syncs its directories often has few operations that are not durable, one that does it seldom has many */
+    unsigned dsync = 4 + rnd(24);
+    for (int i = 0; i < nops; i++) {
+        memset(buf, 'A' + (int)rnd(26), sizeof buf);
+        int *fd = &fds[rnd(6)];
+        unsigned k = rnd(100);
+        if (k < dsync) {
+            rnd_dir(dir, p, sizeof p);
+            rnd_sync_dir(p);
+        } else if (k < 45) {
+            static const int flags[] = {O_CREAT, O_CREAT, O_CREAT | O_TRUNC, O_CREAT | O_TRUNC,
+                                        O_TRUNC, 0,       O_CREAT | O_EXCL,  O_CREAT | O_APPEND};
+            rnd_path(dir, p, sizeof p);
+            if (*fd >= 0)
+                close(*fd);
+            *fd = open(p, O_RDWR | flags[rnd(sizeof flags / sizeof *flags)], 0644);
+            if (*fd >= 0 && rnd(3) && write(*fd, buf, 1 + rnd(sizeof buf)) > 0 && rnd(2))
+                fsync(*fd);
+        } else if (k < 50) {
+            if (*fd >= 0 && write(*fd, buf, 1 + rnd(sizeof buf)) < 0) {
+            }
+        } else if (k < 55) {
+            if (*fd >= 0 && pwrite(*fd, buf, 1 + rnd(sizeof buf), rnd(2048)) < 0) {
+            }
+        } else if (k < 57) {
+            if (*fd >= 0 && ftruncate(*fd, rnd(2048)) != 0) {
+            }
+        } else if (k < 62) {
+            if (*fd >= 0 && (rnd(2) ? fsync(*fd) : SYNC_DATA(*fd)) != 0) {
+            }
+        } else if (k < 77) {
+            rnd_path(dir, p, sizeof p);
+            rnd_path(dir, q, sizeof q);
+            if (rename(p, q) != 0) {
+            }
+        } else if (k < 82) { /* a directory, mostly */
+            rnd_dir(dir, p, sizeof p);
+            rnd_dir(dir, q, sizeof q);
+            if (strcmp(p, dir) && strcmp(q, dir) && rename(p, q) != 0) {
+            }
+        } else if (k < 87) {
+            rnd_path(dir, p, sizeof p);
+            unlink(p);
+        } else if (k < 89) {
+            rnd_dir(dir, p, sizeof p);
+            if (strcmp(p, dir))
+                rmdir(p);
+        } else if (k < 95) {
+            rnd_dir(dir, p, sizeof p);
+            if (strcmp(p, dir))
+                mkdir(p, 0755);
+        } else if (k < 98) {
+            rnd_path(dir, p, sizeof p);
+            rnd_path(dir, q, sizeof q);
+            if (link(p, q) != 0) {
+            }
+        } else if (k < 99) {
+            rnd_trunc_linked(dir);
+        } else if (rnd(4) == 0 && *fd >= 0) {
+#ifdef __linux__
+            syncfs(*fd);
+#endif
+        }
+    }
+    return 7;
+}
+
+/* One line for everything below `dir`: name, kind, number of links, and the bytes (as a hash and their number). */
+struct tree {
+    char *s;
+    size_t n, cap;
+};
+
+static void tree_add(struct tree *t, const char *line)
+{
+    size_t n = strlen(line);
+    if (t->n + n + 1 > t->cap) {
+        t->cap = 2 * (t->cap + n + 1);
+        t->s = realloc(t->s, t->cap);
+        if (!t->s)
+            abort();
+    }
+    memcpy(t->s + t->n, line, n + 1);
+    t->n += n;
+}
+
+static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static void tree_of(const char *top, const char *rel, struct tree *t)
+{
+    char dir[2 * PATH_MAX], path[3 * PATH_MAX], line[4 * PATH_MAX];
+    snprintf(dir, sizeof dir, "%s%s", top, rel);
+    DIR *d = opendir(dir);
+    char *names[1024];
+    size_t n = 0;
+    struct dirent *e;
+    while (d && n < 1024 && (e = readdir(d)) != NULL)
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            names[n++] = strdup(e->d_name);
+    if (d)
+        closedir(d);
+    qsort(names, n, sizeof *names, by_name);
+    for (size_t i = 0; i < n; i++) {
+        struct stat st = {0};
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        lstat(path, &st);
+        uint64_t h = 0xcbf29ce484222325ull;
+        int fd = S_ISREG(st.st_mode) ? open(path, O_RDONLY) : -1;
+        unsigned char buf[4096];
+        ssize_t r;
+        while (fd >= 0 && (r = read(fd, buf, sizeof buf)) > 0)
+            for (ssize_t k = 0; k < r; k++)
+                h = (h ^ buf[k]) * 0x100000001b3ull;
+        if (fd >= 0)
+            close(fd);
+        int pid;
+        unsigned id;
+        if (sscanf(names[i], ".crashfs_saved_%d_%u", &pid, &id) == 2) /* the two runs have their own pids */
+            snprintf(line, sizeof line, "%s/.crashfs_saved_PID_%u", rel, id);
+        else
+            snprintf(line, sizeof line, "%s/%s", rel, names[i]);
+        size_t at = strlen(line);
+        bool isdir = S_ISDIR(st.st_mode);
+        snprintf(line + at, sizeof line - at, "%s %lld bytes, %d links, %016llx\n", isdir ? " dir" : "",
+                 isdir ? 0 : (long long)st.st_size, isdir ? 0 : (int)st.st_nlink, (unsigned long long)h);
+        tree_add(t, line);
+        if (S_ISDIR(st.st_mode)) {
+            char sub[PATH_MAX];
+            if (snprintf(sub, sizeof sub, "%s/%s", rel, names[i]) < (int)sizeof sub)
+                tree_of(top, sub, t);
+        }
+        free(names[i]);
+    }
+}
+
+static void remove_tree(const char *dir)
+{
+    char cmd[3 * PATH_MAX];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    if (system(cmd) != 0) {
+    }
+}
+
+static const char *const diff_modes[] = {"plain", "CRASHFS_TEAR", "CRASHFS_TEAR with an EIO"};
+enum { DIFF_MODES = 3 };
+
+/* Sequence `seed` in mode `m` under the shim that compacts at every operation (with the bug `mutant`, if any) and under the one
+ * that never does. True: the same tree is left. */
+static bool differential_one(const char *top, int m, unsigned long seed, const char *mutant, bool show)
+{
+    struct tree t[2] = {{0}, {0}};
+    char dir[2][PATH_MAX + 64], how[40], mut[64];
+    snprintf(how, sizeof how, "random:%lu", seed);
+    snprintf(mut, sizeof mut, "CRASHFS_MUTANT=%s", mutant);
+    bool ok = true;
+    for (int v = 0; v < 2; v++) {
+        int k = 0;
+        snprintf(dir[v], sizeof dir[v], "%s/%d-%lu-%s", top, m, seed, v ? "all" : "cmp");
+        ok = ok && mkdir(dir[v], 0755) == 0;
+        more_env[k++] = v ? "CRASHFS_COMPACT_AT=0" : "CRASHFS_COMPACT_AT=1";
+        if (!v)
+            more_env[k++] = mut;
+        if (m == 2)
+            more_env[k++] = "CRASHFS_MODE=eio";
+        more_env[k] = NULL;
+        int rc = run_ext(dir[v], dir[v], how, m == 2 ? "0.02" : "0", 0, m > 0, seed, -1, true);
+        if (rc != 7)
+            fprintf(stderr, "differential: %s, sequence %lu: the child ended with status %d, signal %d\n", diff_modes[m], seed, rc,
+                    run_signal);
+        ok = ok && rc == 7;
+        tree_of(dir[v], "", &t[v]);
+        more_env[0] = NULL;
+    }
+    ok = ok && t[0].n == t[1].n && (t[0].n == 0 || !strcmp(t[0].s, t[1].s));
+    if (!ok && show)
+        fprintf(stderr, "differential: %s, sequence %lu: a power loss leaves another tree when the shim gives records back.\n"
+                        "-- it does:\n%s-- it never does (what a disk may leave):\n%s",
+                diff_modes[m], seed, t[0].s ? t[0].s : "", t[1].s ? t[1].s : "");
+    for (int v = 0; v < 2; v++) {
+        remove_tree(dir[v]);
+        free(t[v].s);
+    }
+    return ok;
+}
+
+/* Sequences first, first + step, ... below n in mode m, in a process of their own. Its status: 0 all the same, 1 not. */
+static pid_t differential_run(const char *top, int m, unsigned long first, unsigned long step, unsigned long n, const char *mutant)
+{
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (unsigned long s = first; s < n; s += step)
+            if (!differential_one(top, m, s, mutant, !*mutant))
+                _exit(1);
+        _exit(0);
+    }
+    return pid;
+}
+
+/* In memory where there is a tmpfs: what is durable is the shim's business alone here, and some ten thousand runs of a few dozen
+ * fsyncs each would wait minutes for a disk. */
+static void differential(const char *scratch)
+{
+    enum { WORKERS = 4 };
+    char shm[] = "/dev/shm/test_crashfs.XXXXXX";
+    const char *top = mkdtemp(shm) ? shm : scratch;
+    unsigned long n = getenv("TSDB_CRASHFS_SEQS") ? strtoul(getenv("TSDB_CRASHFS_SEQS"), NULL, 10) : 1500;
+    for (int m = 0; m < DIFF_MODES; m++) {
+        pid_t pid[WORKERS];
+        for (int w = 0; w < WORKERS; w++)
+            pid[w] = differential_run(top, m, (unsigned long)w, WORKERS, n, "");
+        for (int w = 0; w < WORKERS; w++) {
+            int st = -1;
+            CHECK(pid[w] > 0 && waitpid(pid[w], &st, 0) == pid[w]);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        printf("differential: %s: %lu sequences\n", diff_modes[m], n);
+    }
+    /* each of these retires one kind of record too many (compact_dops): the same sequences must tell */
+    static const struct {
+        const char *name;
+        int mode;
+    } mutants[] = {{"dropdir", 0}, {"dropdir", 1},   {"dropfile", 1}, {"nochain", 0},
+                   {"nochain", 1}, {"droptsave", 1}, {"droplive", 0}};
+    enum { NMUT = sizeof mutants / sizeof *mutants };
+    const unsigned long most = n > 1500 ? 4 * n : 6000;
+    pid_t pid[NMUT];
+    fflush(stdout);
+    for (size_t i = 0; i < NMUT; i++) {
+        char sub[PATH_MAX + 32];
+        snprintf(sub, sizeof sub, "%s/mut%zu", top, i);
+        CHECK(mkdir(sub, 0755) == 0);
+        pid[i] = fork();
+        if (pid[i] != 0)
+            continue;
+        unsigned long s = 0;
+        while (s < most && differential_one(sub, mutants[i].mode, s, mutants[i].name, false))
+            s++;
+        if (s == most)
+            fprintf(stderr, "differential: the planted bug %s went unnoticed in %lu sequences (%s)\n", mutants[i].name, s,
+                    diff_modes[mutants[i].mode]);
+        else
+            printf("differential: the planted bug %s is noticed at sequence %lu (%s)\n", mutants[i].name, s,
+                   diff_modes[mutants[i].mode]);
+        fflush(stdout);
+        _exit(s == most);
+    }
+    for (size_t i = 0; i < NMUT; i++) {
+        int st = -1;
+        CHECK(pid[i] > 0 && waitpid(pid[i], &st, 0) == pid[i]);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    if (top == shm)
+        remove_tree(shm);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--child"))
@@ -764,6 +1416,10 @@ int main(int argc, char **argv)
     tear_link_unlink(dir);
     rename_hardlink(dir);
     unlink_first_append(dir);
+    old_name(dir);
+    many_ops(dir);
+    at_the_limits(dir);
+    differential(dir);
     char cmd[PATH_MAX + 16];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
     if (system(cmd) != 0) {

@@ -197,6 +197,12 @@ static _Atomic uint64_t kv_why_full;
 static _Atomic unsigned r9_local_faults;
 static char r9_local_fault_msg[256];
 static int r9_loss_expected;
+/* nem_rebuild removes a member's volume directory and restarts it: that member refuses the volume (LOCAL_FAULT, reason
+ * refused) until `replica reset` made it again. Only that member and volume, only while the round runs and for a few
+ * seconds of heartbeats after it, are not counted as a replica that stopped by itself. */
+static _Atomic uint32_t rebuild_excuse_node, rebuild_excuse_vol;
+static _Atomic int64_t rebuild_excuse_until_ms; /* 0: none; INT64_MAX: the round is running */
+static _Atomic unsigned rebuild_excused;
 static int want_auth, want_users; /* --auth: every tsdbd requires a login (a superuser from the init); workload users */
 static const char *opt_peer_rdma; /* --peer-rdma auto|on|off (NULL: tsdbd default) */
 static int opt_peer_rdma_pool_mb; /* --peer-rdma-pool-mb N (0: tsdbd default) */
@@ -332,10 +338,23 @@ static int soak_prepare_s = -1;         /* --soak-prepare-s S (-1: 43200s = 12h;
 static int soak_backup_s = -1;          /* --soak-backup-s S (-1: 21600s = 6h; 0: off) */
 static int soak_restore_s = -1;         /* --soak-restore-s S (-1: 86400s = 24h; 0: off) */
 static int soak_redund_s = -1;          /* --soak-redund-s S (-1: random hour in 72h; 0: off) */
-static const char *soak_mutant = "";    /* --soak-mutant leakseries|lostwrite|noretention */
+static const char *soak_mutant = "";    /* --soak-mutant leakseries|lostwrite|noretention; slowwrite and slowread are honest runs with a slow write and a slow read, smallring one whose record ring forgets while the check looks for the leader; nowindow reads no window; onlyrebuild draws only the rebuild fault */
 static const char *soak_check_csv;      /* --soak-check-csv FILE (standalone drift checker) */
 static int64_t soak_partition_ms = 60000;
 static int64_t soak_retain_ms = 300000;
+/* Wall time (ms) up to which a forward clock jump may have moved some tsdbd's retention clock, which never goes back:
+ * rows of the soak's stream and bulk series younger than the retention may legitimately be gone until real time has
+ * caught up, so the soak's rows check stays out of that window (nem_clockjump raises it; the rows check reads it). */
+static _Atomic int64_t soak_clock_ceiling_ms;
+static void soak_clock_ceiling_raise(int64_t forward_ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t to = (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL + forward_ms + 10000; /* + the hold and slack */
+    int64_t cur = atomic_load(&soak_clock_ceiling_ms);
+    while (to > cur && !atomic_compare_exchange_weak(&soak_clock_ceiling_ms, &cur, to)) {
+    }
+}
 
 struct node {
     pid_t pid;      /* 0: not running */
@@ -934,6 +953,8 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
         snprintf(e5, sizeof e5, "TSDBD_TEST_FWD_STALL=%s/fwd-stall", n->dir);
         envp[ne++] = e5;
     }
+    if ((nemeses & N_BACKUP) && (nemeses & (N_KILL | N_PAUSE | N_PARTITION)) && !getenv("TSDB_CVOL_TEST")) /* nem_backup: hold a copy */
+        envp[ne++] = "TSDB_CVOL_TEST=backup_hold_file=1";
     if (!want_rep) /* the leader of a 1-replica cluster volume takes writes without the driver (kv-local) */
         envp[ne++] = "TSDB_CLUSTER_WRITES=1";
     {
@@ -996,16 +1017,18 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
     if (use_outagefs || use_crashfs || use_clockjump) {
         size_t off = (size_t)snprintf(e2, sizeof e2, "LD_PRELOAD=");
         int first = 1;
+        /* Constructors run in the reverse of this order, and clockjump's opens a file: listed after the file shims it
+         * ran before theirs had found the libc functions they call (a null call at startup with crashfs). */
+        if (use_clockjump) {
+            off += (size_t)snprintf(e2 + off, sizeof e2 - off, "%s", clockjump_so);
+            first = 0;
+        }
         if (use_outagefs) {
             off += (size_t)snprintf(e2 + off, sizeof e2 - off, "%s%s", first ? "" : ":", outagefs_so);
             first = 0;
         }
-        if (use_crashfs) {
-            off += (size_t)snprintf(e2 + off, sizeof e2 - off, "%s%s", first ? "" : ":", crashfs_so);
-            first = 0;
-        }
-        if (use_clockjump)
-            (void)snprintf(e2 + off, sizeof e2 - off, "%s%s", first ? "" : ":", clockjump_so);
+        if (use_crashfs)
+            (void)snprintf(e2 + off, sizeof e2 - off, "%s%s", first ? "" : ":", crashfs_so);
         envp[ne++] = e2;
     }
     if (use_crashfs) {
@@ -1760,6 +1783,12 @@ static void *sampler(void *arg)
                     const struct cluster_heard *h = &v.st.heard[hi];
                     for (uint32_t vi = 0; vi < h->nvols; vi++)
                         if (h->vols[vi].v.health == CL_HEALTH_LOCAL_FAULT) {
+                            if (h->vols[vi].v.fault_reason == CL_FAULT_REFUSED && h->id == atomic_load(&rebuild_excuse_node) &&
+                                h->vols[vi].v.volume == atomic_load(&rebuild_excuse_vol) &&
+                                now_ms() < atomic_load(&rebuild_excuse_until_ms)) {
+                                atomic_fetch_add(&rebuild_excused, 1);
+                                continue;
+                            }
                             if (atomic_fetch_add(&r9_local_faults, 1) == 0)
                                 snprintf(r9_local_fault_msg, sizeof r9_local_fault_msg,
                                          "member %u volume %u reported LOCAL_FAULT (%s)", (unsigned)h->id,
@@ -3903,6 +3932,9 @@ static void nem_rebuild(void)
     uint32_t id = atomic_load(&nodes[i].id);
     char vd[PATH_MAX + 64];
     node_vol_dir(i, rep_number, vd, sizeof vd);
+    atomic_store(&rebuild_excuse_node, id);
+    atomic_store(&rebuild_excuse_vol, rep_number);
+    atomic_store(&rebuild_excuse_until_ms, INT64_MAX);
     int st = stop_node(i, SIGKILL);
     effect_seen = WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL;
     rmtree(vd);
@@ -3947,6 +3979,7 @@ static void nem_rebuild(void)
             rep_number, i, id, cluster_strerror(rc));
     if (!rep_wait_whole(180000))
         die(1, "rebuild: kvr was not whole again 180 s after the reset of node %d", i);
+    atomic_store(&rebuild_excuse_until_ms, now_ms() + 5000); /* the heartbeats that still carry the refusal */
     struct stat sb;
     char repl[PATH_MAX + 80];
     snprintf(repl, sizeof repl, "%s/REPL", vd);
@@ -5426,6 +5459,26 @@ static int selftest_checker(void)
 #define SOAK_MAX_VOLS 6
 #define SOAK_STREAM_SERIES 16
 #define SOAK_ORACLE_KEYS 32
+/* The ring of the worker's operations holds the retention window it checks: the worker issues at most 15 records a second
+ * (a stream insert per tick of 100 ms, and every sixth tick a bulk insert, a delete and a replace), 20 are counted. The
+ * short soaks (retention 3 s or 10 s) keep 16384; the 72 h soak (1 h) 76,000 of 24 B. Rows older than the ring are not
+ * read, and rows that have settled, been scrubbed and rebuilt are the old ones. */
+static size_t soak_rec_max = 16384;
+#define SOAK_REC_MAX soak_rec_max
+#define SOAK_ARCH_ROWS 4000
+#define SOAK_ARCH_STEP_MS 20
+#define SOAK_ROWS_MARGIN_MS 30000 /* stay this far above the retention cutoff (a tenth of a short retention) */
+#define SOAK_ROWS_SKEW_MS 200     /* the engine's retention clock may run this far ahead of the harness's reading of it */
+#define SOAK_ROWS_LAG_MS 1000     /* and this far below now: a tick that starts later issues from 600 ms below its own now (tick_floor covers the one in progress) */
+
+/* One operation of the worker on the stream series (all SOAK_STREAM_SERIES at every ts of [lo, hi)), the bulk series,
+ * or a delete of [lo, hi) on stream series 0, a replace of the one ts lo on stream series 1. */
+enum { SR_STREAM, SR_BULK, SR_DELETE, SR_REPLACE };
+enum { SS_INFLIGHT, SS_ACKED, SS_FAILED }; /* in flight and failed are both "may have been applied, now or later" */
+struct soak_rec {
+    int64_t lo, hi;
+    uint8_t kind, state;
+};
 
 struct soak_vol {
     char name[META_NAME_MAX];
@@ -5437,6 +5490,14 @@ struct soak_vol {
     tsdb_sid sid_stream[SOAK_STREAM_SERIES];
     tsdb_sid sid_bulk;
     tsdb_sid sid_oracle;
+    tsdb_sid sid_arch; /* no retention, written once at setup (soak_arch_load), compared in full by soak_arch_verify */
+    /* The rows check (soak_rows_verify_vol): what the worker did to the stream and bulk series, in the order it did it,
+     * under omu. The ring forgets the oldest; rec_lost_ts is the newest ts a forgotten record covered. */
+    struct soak_rec *rec;
+    uint64_t nrec;
+    int64_t rec_lost_ts;
+    int64_t tick_floor; /* under omu: the lowest ts of what the worker's tick in progress may still issue (0: no tick) */
+    _Atomic uint64_t rows_checks, rows_skipped; /* the window reads of this volume that read, and that did not */
     _Atomic uint64_t ingested_rows;
     _Atomic uint64_t ingested_bytes;
     _Atomic uint64_t deletes_ok;
@@ -5460,6 +5521,7 @@ struct soak_vol {
 
 static struct soak_vol soak_vols[SOAK_MAX_VOLS];
 static int soak_nvols;
+static _Atomic uint64_t soak_rows_checks, soak_rows_rows, soak_rows_skipped;
 static _Atomic int soak_run;
 static pthread_t soak_threads[SOAK_MAX_VOLS];
 static int soak_nthreads;
@@ -5468,6 +5530,7 @@ static FILE *soak_csv_fp, *soak_csv_opt_fp;
 static char soak_csv_path[PATH_MAX], soak_csv_opt_path[PATH_MAX];
 static int64_t soak_t0_ms;
 static int64_t soak_oracle_base_ts;
+static int64_t soak_arch_base_ts; /* the arch series' rows start here, at the start of the run (see soak_arch_row) */
 static _Atomic unsigned soak_oracle_bad;
 static _Atomic uint64_t soak_oracle_checks;
 static char soak_oracle_msg[256];
@@ -6095,14 +6158,16 @@ static void soak_add_vol(const char *name, uint8_t ec_k, uint8_t ec_m, uint8_t r
 
     /* Create stream, bulk, and oracle series; apply short retention unless mutant=noretention. */
     int noret = !strcmp(soak_mutant, "noretention");
-    for (int s = 0; s < SOAK_STREAM_SERIES + 2; s++) {
+    for (int s = 0; s < SOAK_STREAM_SERIES + 3; s++) {
         char sname[96];
         if (s < SOAK_STREAM_SERIES)
             snprintf(sname, sizeof sname, "%s.s%d", sv->name, s);
         else if (s == SOAK_STREAM_SERIES)
             snprintf(sname, sizeof sname, "%s.bulk", sv->name);
-        else
+        else if (s == SOAK_STREAM_SERIES + 1)
             snprintf(sname, sizeof sname, "%s.oracle", sv->name);
+        else
+            snprintf(sname, sizeof sname, "%s.arch", sv->name);
 
         tsdb_sid sid = 0;
         for (int64_t t0 = now_ms();; usleep(100000)) {
@@ -6123,8 +6188,10 @@ static void soak_add_vol(const char *name, uint8_t ec_k, uint8_t ec_m, uint8_t r
             sv->sid_stream[s] = sid;
         else if (s == SOAK_STREAM_SERIES)
             sv->sid_bulk = sid;
-        else
+        else if (s == SOAK_STREAM_SERIES + 1)
             sv->sid_oracle = sid;
+        else
+            sv->sid_arch = sid;
     }
     soak_nvols++;
     printf("jepsen-cluster: soak volume %s (number %" PRIu32 ", %s, leader node %d, retain %" PRId64 " ms%s)\n",
@@ -6216,6 +6283,374 @@ static void soak_oracle_verify_vol(int vi, int is_final)
     atomic_fetch_add(&soak_oracle_checks, 1);
 }
 
+/* ---- the rows check (design §10.5: queries checked against an oracle) ----
+ * The oracle above is 32 keys. Everything else the worker writes is checked here: the values of the stream, bulk and
+ * arch series are functions of (seed, series, ts), so a read can say which write a row came from, and the worker keeps
+ * what it did (soak_rec). A row of a series at a ts may be, by what the worker did to it in order: an acknowledged
+ * operation sets what it leaves (absent, F, R) for certain; one that failed or is still in flight may have been
+ * applied, now or later, and only widens what is allowed. Acknowledged rows must be there, deleted ones absent, and a
+ * row of any other value, or one nobody wrote, is a violation. Windows lie above the retention cutoff (and above what a
+ * forward clock jump may have moved it to) and below now, so that nothing later in the run can touch them. */
+#define SB_ABSENT 1
+#define SB_F 2
+#define SB_R 4
+
+/* F is what an insert writes, R what a replace puts in its place; idx 0..15 stream, 16 bulk, 17 arch. */
+static float soak_val(int idx, int64_t ts, int replaced)
+{
+    uint64_t h = mix(seed * 0x9E3779B97F4A7C15ULL + (uint64_t)idx * 7919u + (uint64_t)ts * 0xC2B2AE3D27D4EB4FULL);
+    return replaced ? (float)(10000 + h % 7919) : (float)(1.0 + (double)(h % 10000) * 0.01);
+}
+
+static uint64_t soak_rec_begin(struct soak_vol *sv, int kind, int64_t lo, int64_t hi)
+{
+    pthread_mutex_lock(&sv->omu);
+    if (!sv->rec && !(sv->rec = calloc(SOAK_REC_MAX, sizeof *sv->rec)))
+        die(2, "out of memory");
+    uint64_t at = sv->nrec++;
+    struct soak_rec *r = &sv->rec[at % SOAK_REC_MAX];
+    if (at >= SOAK_REC_MAX && r->hi > sv->rec_lost_ts)
+        sv->rec_lost_ts = r->hi;
+    r->lo = lo;
+    r->hi = hi;
+    r->kind = (uint8_t)kind;
+    r->state = SS_INFLIGHT;
+    pthread_mutex_unlock(&sv->omu);
+    return at;
+}
+
+static void soak_rec_end(struct soak_vol *sv, uint64_t at, int ok)
+{
+    pthread_mutex_lock(&sv->omu);
+    if (sv->nrec - at <= SOAK_REC_MAX)
+        sv->rec[at % SOAK_REC_MAX].state = ok ? SS_ACKED : SS_FAILED;
+    pthread_mutex_unlock(&sv->omu);
+}
+
+static void soak_rows_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void soak_rows_fail(const char *fmt, ...)
+{
+    if (atomic_fetch_add(&soak_oracle_bad, 1) != 0)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(soak_oracle_msg, sizeof soak_oracle_msg, fmt, ap);
+    va_end(ap);
+}
+
+/* Compares what the server returned for [w0, w0 + W) with what the series may hold; S is what acknowledged operations
+ * left, E what the others may have. 0 ok, 1 violation (reported), -1 the read failed. */
+static int soak_rows_compare(tsdbc *c, const char *vol, int idx, tsdb_sid sid, int64_t w0, int64_t W, const uint8_t *S,
+                             const uint8_t *E, uint64_t *must)
+{
+    tsdbc_set_timeout(c, 15000);
+    tsdb_points p;
+    memset(&p, 0, sizeof p);
+    int rc = tsdbc_query_points(c, sid, w0, w0 + W, &p);
+    if (rc != 0)
+        return -1;
+    /* Retention moved while the window was picked, the leader looked for and 17 series read (each read may retry through a
+     * failover): a row below the cutoff as it stands now may have expired since the window was chosen, so only rows at or
+     * above the cutoff of THIS moment (the later of the wall clock and what a forward clock jump moved it to) must be there.
+     * No margin is tuned against it: whatever the margin, a read can take longer. */
+    int64_t clk_after = soak_wall_ms();
+    if (atomic_load(&soak_clock_ceiling_ms) > clk_after)
+        clk_after = atomic_load(&soak_clock_ceiling_ms);
+    int64_t must_from = clk_after - soak_retain_ms + SOAK_ROWS_SKEW_MS;
+    uint8_t *seen = calloc((size_t)W, 1);
+    if (!seen)
+        die(2, "out of memory");
+    int bad = 0;
+    for (size_t i = 0; i < p.n && !bad; i++) {
+        int64_t k = p.ts[i] - w0;
+        if (k < 0 || k >= W || seen[k]) {
+            soak_rows_fail("soak rows check on %s series %d: row at ts %" PRId64 " outside the window or twice", vol, idx,
+                           p.ts[i]);
+            bad = 1;
+            break;
+        }
+        seen[k] = 1;
+        float v = (float)p.values[i];
+        int bit = v == soak_val(idx, p.ts[i], 0) ? SB_F : v == soak_val(idx, p.ts[i], 1) ? SB_R : 0;
+        if (!bit) {
+            soak_rows_fail("soak rows check on %s series %d: wrong value %g at ts %" PRId64 " (a row nobody wrote)", vol, idx,
+                           (double)p.values[i], p.ts[i]);
+            bad = 1;
+        } else if (!((S[k] | E[k]) & bit)) {
+            soak_rows_fail("soak rows check on %s series %d: %s at ts %" PRId64 " that the operations on it rule out", vol,
+                           idx, bit == SB_F ? "row" : "replaced row", p.ts[i]);
+            bad = 1;
+        }
+    }
+    for (int64_t k = 0; k < W && !bad; k++) {
+        if ((S[k] | E[k]) & SB_ABSENT)
+            continue;
+        if (w0 + k < must_from) /* maybe expired by now: neither required nor wrong */
+            continue;
+        if (!seen[k]) {
+            soak_rows_fail("soak rows check on %s: acked row missing: series %d ts %" PRId64 " (window %" PRId64 " + %" PRId64
+                           " ms)", vol, idx, w0 + k, w0, W);
+            bad = 1;
+        } else {
+            (*must)++;
+        }
+    }
+    free(seen);
+    free(p.ts);
+    free(p.values);
+    return bad;
+}
+
+static int soak_rows_effect(int kind)
+{
+    return kind == SR_DELETE ? SB_ABSENT : kind == SR_REPLACE ? SB_R : SB_F;
+}
+
+/* One window of one volume: the records are taken first (under omu) and the read follows, so whatever the worker does in
+ * between is above the window; operations in flight at the cut are "may have been applied". */
+static int soak_rows_window(struct soak_vol *sv, tsdbc *c, int64_t w0, int64_t W, struct soak_rec *snap)
+{
+    uint64_t first, n;
+    if (!strcmp(soak_mutant, "smallring")) /* honest: the worker goes on while the caller looks for the leader */
+        usleep(400000);
+    pthread_mutex_lock(&sv->omu);
+    first = sv->nrec > SOAK_REC_MAX ? sv->nrec - SOAK_REC_MAX : 0;
+    n = sv->nrec - first;
+    for (uint64_t i = 0; i < n; i++)
+        snap[i] = sv->rec[(first + i) % SOAK_REC_MAX];
+    int64_t floor_ts = sv->tick_floor; /* the same cut as the records: what the worker issues from now on lies above it */
+    int64_t lost_ts = sv->rec_lost_ts; /* and what the ring has forgotten: the caller's window may have begun above it, but
+                                        * the ring went on while it looked for the leader (and, at the end, read the
+                                        * windows before this one), and a forgotten insert reads as a row nobody wrote */
+    pthread_mutex_unlock(&sv->omu);
+    if (!strcmp(soak_mutant, "nowindow")) /* planted: the check never reads, the coverage floor must say so */
+        return 2;
+    if (w0 <= lost_ts) {
+        W -= lost_ts + 1 - w0;
+        w0 = lost_ts + 1;
+    }
+    if (floor_ts > 0 && w0 + W > floor_ts)
+        W = floor_ts - w0;
+    if (W < 1)
+        return 2;
+    if (strstr(soak_mutant, "slowread")) /* honest: the worker goes on between the cut and the first read */
+        usleep(600000);
+
+    const int nser = SOAK_STREAM_SERIES + 1; /* 16 stream + the bulk */
+    uint8_t *S = malloc((size_t)nser * (size_t)W), *E = calloc((size_t)nser, (size_t)W);
+    if (!S || !E)
+        die(2, "out of memory");
+    memset(S, SB_ABSENT, (size_t)nser * (size_t)W);
+    for (uint64_t i = 0; i < n; i++) {
+        const struct soak_rec *r = &snap[i];
+        int64_t a = r->lo > w0 ? r->lo : w0, b = r->hi < w0 + W ? r->hi : w0 + W;
+        if (a >= b)
+            continue;
+        int bit = soak_rows_effect(r->kind);
+        int s0 = 0, s1 = SOAK_STREAM_SERIES;
+        if (r->kind == SR_BULK)
+            s0 = SOAK_STREAM_SERIES, s1 = nser;
+        else if (r->kind == SR_DELETE)
+            s1 = 1;
+        else if (r->kind == SR_REPLACE)
+            s0 = 1, s1 = 2;
+        for (int s = s0; s < s1; s++)
+            for (int64_t t = a; t < b; t++) {
+                if (r->state == SS_ACKED)
+                    S[(size_t)s * (size_t)W + (size_t)(t - w0)] = (uint8_t)bit;
+                else
+                    E[(size_t)s * (size_t)W + (size_t)(t - w0)] |= (uint8_t)bit;
+            }
+    }
+    int rc = 0;
+    uint64_t must = 0;
+    for (int s = 0; s < nser && rc == 0; s++) {
+        tsdb_sid sid = s < SOAK_STREAM_SERIES ? sv->sid_stream[s] : sv->sid_bulk;
+        rc = soak_rows_compare(c, sv->name, s, sid, w0, W, S + (size_t)s * (size_t)W, E + (size_t)s * (size_t)W, &must);
+    }
+    free(S);
+    free(E);
+    atomic_fetch_add(&soak_rows_rows, must);
+    return rc;
+}
+
+static void soak_rows_verify_vol(int vi, int is_final)
+{
+    struct soak_vol *sv = &soak_vols[vi];
+    int64_t now_w = soak_wall_ms();
+    int64_t clk = now_w > atomic_load(&soak_clock_ceiling_ms) ? now_w : atomic_load(&soak_clock_ceiling_ms);
+    int64_t margin = soak_retain_ms / 10 < SOAK_ROWS_MARGIN_MS ? soak_retain_ms / 10 : SOAK_ROWS_MARGIN_MS;
+    int64_t lo = clk - soak_retain_ms + margin;
+    int64_t hi = is_final ? now_w : now_w - SOAK_ROWS_LAG_MS;
+    pthread_mutex_lock(&sv->omu);
+    if (lo <= sv->rec_lost_ts) /* where to look; what counts is what is forgotten by the time the records are taken */
+        lo = sv->rec_lost_ts + 1;
+    pthread_mutex_unlock(&sv->omu);
+    if (hi - lo < 500) {
+        atomic_fetch_add(&soak_rows_skipped, 1);
+        atomic_fetch_add(&sv->rows_skipped, 1);
+        return;
+    }
+    struct soak_rec *snap = malloc(SOAK_REC_MAX * sizeof *snap);
+    if (!snap)
+        die(2, "out of memory");
+    tsdbc *c = NULL;
+    int rc = soak_connect_vol_leader(sv, &c);
+    if (rc == 0) {
+        if (is_final) {
+            for (int64_t w0 = lo; w0 < hi && (rc == 0 || rc == 2); w0 += 60000)
+                rc = soak_rows_window(sv, c, w0, hi - w0 < 60000 ? hi - w0 : 60000, snap);
+        } else {
+            int64_t W = hi - lo < 20000 ? hi - lo : 20000;
+            int64_t span = hi - lo - W;
+            int64_t w0 = lo + (span > 0 ? (int64_t)(mix((uint64_t)now_ms() + (uint64_t)vi) % (uint64_t)span) : 0);
+            rc = soak_rows_window(sv, c, w0, W, snap);
+        }
+        tsdbc_close(c);
+    }
+    free(snap);
+    if (rc < 0 && is_final)
+        soak_rows_fail("final rows check on %s: cannot read the volume", sv->name);
+    else if (rc < 0 || rc == 2) {
+        atomic_fetch_add(&soak_rows_skipped, 1); /* an outage of the moment: the next sample reads again */
+        atomic_fetch_add(&sv->rows_skipped, 1);
+    } else if (rc == 0) {
+        atomic_fetch_add(&soak_rows_checks, 1);
+        atomic_fetch_add(&sv->rows_checks, 1);
+    }
+}
+
+/* The arch series has no retention and is written once, before the worker starts: 4,000 rows 20 ms apart from the start
+ * of the run on (80 s: partitions that settle and merge, are scrubbed, moved, backed up; never a day old, which the
+ * settle backlog bound would count as a backlog), a range deleted and one row replaced.
+ * It is read back whole by every sample, at the end and in the restore comparison (the stream rows are gone by
+ * retention long before a backup is restored). */
+static int soak_arch_row(int i, float *val)
+{
+    if (i >= 1800 && i < 1900)
+        return 0;
+    *val = soak_val(SOAK_STREAM_SERIES + 1, soak_arch_base_ts + (int64_t)i * SOAK_ARCH_STEP_MS, i == 2500);
+    return 1;
+}
+
+static void soak_arch_load(struct soak_vol *sv)
+{
+    int64_t ts[500];
+    float v[500];
+    tsdbc *c = NULL;
+    int rc = 0;
+    int64_t t0 = now_ms();
+    for (int i = 0; i < SOAK_ARCH_ROWS;) {
+        if (!c && (rc = soak_connect_vol_leader(sv, &c)) != 0) {
+            if (now_ms() - t0 > 60000)
+                die(2, "soak: arch load on %s: no leader: %s", sv->name, tsdbc_strerror(rc));
+            usleep(200000);
+            continue;
+        }
+        int n = 0;
+        for (; n < 500 && i + n < SOAK_ARCH_ROWS; n++) {
+            ts[n] = soak_arch_base_ts + (int64_t)(i + n) * SOAK_ARCH_STEP_MS;
+            v[n] = soak_val(SOAK_STREAM_SERIES + 1, ts[n], 0);
+        }
+        rc = tsdbc_insert_series(c, sv->sid_arch, ts, v, (size_t)n);
+        if (rc != 0) {
+            tsdbc_close(c);
+            c = NULL;
+            if (now_ms() - t0 > 60000)
+                die(2, "soak: arch load on %s failed: %s", sv->name, tsdbc_strerror(rc));
+            usleep(200000);
+            continue;
+        }
+        i += n;
+    }
+    if (!c && soak_connect_vol_leader(sv, &c) != 0)
+        die(2, "soak: arch load on %s: no leader", sv->name);
+    int64_t d0 = soak_arch_base_ts + 1800LL * SOAK_ARCH_STEP_MS, d1 = soak_arch_base_ts + 1900LL * SOAK_ARCH_STEP_MS;
+    if ((rc = tsdbc_delete_range(c, sv->sid_arch, d0, d1)) != 0)
+        die(2, "soak: arch delete on %s failed: %s", sv->name, tsdbc_strerror(rc));
+    int64_t rts = soak_arch_base_ts + 2500LL * SOAK_ARCH_STEP_MS;
+    float rv = soak_val(SOAK_STREAM_SERIES + 1, rts, 1);
+    tsdb_values rtv = {TSDB_FLOAT32, &rv, NULL};
+    if ((rc = tsdbc_replace_range(c, sv->sid_arch, rts, rts + 1, &rts, &rtv, 1)) != 0)
+        die(2, "soak: arch replace on %s failed: %s", sv->name, tsdbc_strerror(rc));
+    tsdbc_close(c);
+}
+
+/* 0 all rows as written, 1 a violation (err says which), -1 the read failed. Counts the rows it saw as right. */
+static int soak_arch_verify(tsdbc *c, tsdb_sid sid, const char *vol, char *err, size_t cap, uint64_t *rows)
+{
+    tsdbc_set_timeout(c, 15000);
+    tsdb_points p;
+    memset(&p, 0, sizeof p);
+    int rc = tsdbc_query_points(c, sid, soak_arch_base_ts, soak_arch_base_ts + (int64_t)SOAK_ARCH_ROWS * SOAK_ARCH_STEP_MS,
+                                &p);
+    if (rc != 0)
+        return -1;
+    size_t k = 0;
+    int bad = 0;
+    for (int i = 0; i < SOAK_ARCH_ROWS && !bad; i++) {
+        float want;
+        int64_t ts = soak_arch_base_ts + (int64_t)i * SOAK_ARCH_STEP_MS;
+        if (!soak_arch_row(i, &want)) {
+            if (k < p.n && p.ts[k] == ts) {
+                snprintf(err, cap, "arch series of %s: deleted row at ts %" PRId64 " is back", vol, ts);
+                bad = 1;
+            }
+            continue;
+        }
+        if (k >= p.n || p.ts[k] != ts) {
+            snprintf(err, cap, "arch series of %s: acked row missing at ts %" PRId64 " (row %d of %d)", vol, ts, i,
+                     SOAK_ARCH_ROWS);
+            bad = 1;
+        } else if ((float)p.values[k] != want) {
+            snprintf(err, cap, "arch series of %s: wrong value %g at ts %" PRId64 ", wanted %g", vol, (double)p.values[k], ts,
+                     (double)want);
+            bad = 1;
+        } else {
+            k++;
+            (*rows)++;
+        }
+    }
+    if (!bad && k != p.n) {
+        snprintf(err, cap, "arch series of %s: %zu rows nobody wrote", vol, p.n - k);
+        bad = 1;
+    }
+    free(p.ts);
+    free(p.values);
+    return bad;
+}
+
+static void soak_arch_verify_vol(int vi, int is_final)
+{
+    struct soak_vol *sv = &soak_vols[vi];
+    tsdbc *c = NULL;
+    char err[256] = "";
+    uint64_t rows = 0;
+    int rc = soak_connect_vol_leader(sv, &c) == 0 ? soak_arch_verify(c, sv->sid_arch, sv->name, err, sizeof err, &rows) : -1;
+    if (c)
+        tsdbc_close(c);
+    if (rc == 1)
+        soak_rows_fail("soak %s", err);
+    else if (rc < 0 && is_final)
+        soak_rows_fail("final arch check on %s: cannot read the volume", sv->name);
+    else if (rc == 0)
+        atomic_fetch_add(&soak_rows_rows, rows);
+}
+
+static void soak_verify_vol(int vi, int is_final)
+{
+    soak_oracle_verify_vol(vi, is_final);
+    soak_rows_verify_vol(vi, is_final);
+    soak_arch_verify_vol(vi, is_final);
+}
+
+static void soak_tick_floor(struct soak_vol *sv, int64_t floor_ts)
+{
+    pthread_mutex_lock(&sv->omu);
+    sv->tick_floor = floor_ts;
+    pthread_mutex_unlock(&sv->omu);
+}
+
 static void *soak_ingest_worker(void *arg)
 {
     int vi = (int)(intptr_t)arg;
@@ -6246,17 +6681,22 @@ static void *soak_ingest_worker(void *arg)
     uint64_t leak_seq = 0;
 
     tsdbc *c = NULL;
-    uint64_t rng = mix(seed * 911 + (uint64_t)vi * 131);
     int64_t last_stream_ts = 0, last_bulk_ts = 0;
     uint64_t tick = 0;
     int lost_planted = 0;
 
     while (atomic_load(&soak_run)) {
+        soak_tick_floor(sv, 0); /* the tick before is over (it may have left by a continue) */
         if (!c && soak_connect_vol_leader(sv, &c) != 0) {
             usleep(50000);
             continue;
         }
         int64_t now_w = soak_wall_ms();
+        /* This tick issues rows from now_w - 600 up (the bulk insert from now_w - 511, the delete at now_w - 300, the
+         * replace at now_w - 150), and any of those calls may block for seconds (a failover, the client's retries):
+         * the rows check must not read a window that reaches below that floor while the tick is still going to write
+         * there, so the floor is published (soak_tick_floor) and the verifier caps its window at it. */
+        soak_tick_floor(sv, now_w - 600);
         /* 1. Steady mixed sensor insert across SOAK_STREAM_SERIES with unique (series, ts) <= now_w. */
         size_t max_slots = SOAK_STREAM_SERIES * 80;
         size_t n = batch <= max_slots ? batch : max_slots;
@@ -6264,19 +6704,24 @@ static void *soak_ingest_worker(void *arg)
         if (t_base <= last_stream_ts)
             t_base = last_stream_ts + 1;
         size_t actual_n = 0;
-        for (size_t j = 0; j < n; j++) {
+        /* Whole timestamps only (every stream series at each ts of [t_base, t_base + k)), with the values of
+         * soak_val: the rows check knows what a read must return. */
+        for (size_t j = 0; j < n - n % SOAK_STREAM_SERIES; j++) {
             int64_t t_row = t_base + (int64_t)(j / SOAK_STREAM_SERIES);
             if (t_row > now_w)
                 break;
             sids[actual_n] = sv->sid_stream[j % SOAK_STREAM_SERIES];
             ts[actual_n] = t_row;
-            uint64_t h = mix(rng += 1);
-            val[actual_n] = (float)((double)(h % 10000) * 0.01 + sin((double)(h & 255)) * 10.0);
+            val[actual_n] = soak_val((int)(j % SOAK_STREAM_SERIES), t_row, 0);
             actual_n++;
         }
         int rc = 0;
         if (actual_n > 0) {
+            uint64_t rec = soak_rec_begin(sv, SR_STREAM, ts[0], ts[actual_n - 1] + 1);
             rc = tsdbc_insert(c, sids, ts, val, actual_n);
+            if (strstr(soak_mutant, "slowwrite")) /* honest: a write that comes back late, the rest of the tick after it */
+                usleep(2500000);
+            soak_rec_end(sv, rec, rc == 0);
             if (rc == 0) {
                 last_stream_ts = ts[actual_n - 1];
                 atomic_fetch_add(&sv->ingested_rows, actual_n);
@@ -6316,24 +6761,32 @@ static void *soak_ingest_worker(void *arg)
             size_t bn = 0;
             for (int64_t bt = b0; bt <= now_w && bn < 512; bt++) {
                 bts[bn] = bt;
-                uint64_t h = mix(rng += 1);
-                bval[bn] = (float)((double)(h % 10000) * 0.02);
+                bval[bn] = soak_val(SOAK_STREAM_SERIES, bt, 0);
                 bn++;
             }
             if (bn >= 500) {
-                if (tsdbc_insert_series(c, sv->sid_bulk, bts, bval, bn) == 0) {
+                uint64_t brec = soak_rec_begin(sv, SR_BULK, bts[0], bts[bn - 1] + 1);
+                int brc = tsdbc_insert_series(c, sv->sid_bulk, bts, bval, bn);
+                soak_rec_end(sv, brec, brc == 0);
+                if (brc == 0) {
                     last_bulk_ts = bts[bn - 1];
                     atomic_fetch_add(&sv->ingested_rows, bn);
                     atomic_fetch_add(&sv->ingested_bytes, bn * 12ULL);
                     atomic_fetch_add(&sv->bulk_ok, 1);
                 }
             }
-            if (tsdbc_delete_range(c, sv->sid_stream[0], now_w - 300, now_w - 250) == 0)
+            uint64_t drec = soak_rec_begin(sv, SR_DELETE, now_w - 300, now_w - 250);
+            int drc = tsdbc_delete_range(c, sv->sid_stream[0], now_w - 300, now_w - 250);
+            soak_rec_end(sv, drec, drc == 0);
+            if (drc == 0)
                 atomic_fetch_add(&sv->deletes_ok, 1);
             int64_t rts = now_w - 150;
-            float rval = (float)(tick % 1000);
+            float rval = soak_val(1, rts, 1);
             tsdb_values rtv = {TSDB_FLOAT32, &rval, NULL};
-            if (tsdbc_replace_range(c, sv->sid_stream[1], rts, rts + 1, &rts, &rtv, 1) == 0)
+            uint64_t rrec = soak_rec_begin(sv, SR_REPLACE, rts, rts + 1);
+            int rrc = tsdbc_replace_range(c, sv->sid_stream[1], rts, rts + 1, &rts, &rtv, 1);
+            soak_rec_end(sv, rrec, rrc == 0);
+            if (rrc == 0)
                 atomic_fetch_add(&sv->replaces_ok, 1);
         }
 
@@ -6370,8 +6823,10 @@ static void *soak_ingest_worker(void *arg)
             }
         }
         tick++;
+        soak_tick_floor(sv, 0);
         usleep(100000);
     }
+    soak_tick_floor(sv, 0);
     if (c)
         tsdbc_close(c);
     free(sids);
@@ -6678,6 +7133,8 @@ static int soak_pick_fault_idx(int *out_idx, int ncap)
             continue;
         if (!nem_dispatch_find(e->name))
             continue;
+        if (!strcmp(soak_mutant, "onlyrebuild") && strcmp(e->name, "rebuild")) /* honest test run: the one fault that needs an excuse */
+            continue;
         int dup = 0;
         for (int j = 0; j < n; j++)
             if (!strcmp(release_set[out_idx[j]].name, e->name))
@@ -6696,6 +7153,8 @@ static int soak_pick_fault_idx(int *out_idx, int ncap)
             ok = outagefs_so != NULL;
         } else if (!strcmp(e->name, "clockjump")) {
             ok = clockjump_so != NULL;
+        } else if (!strcmp(e->name, "rebuild") && !strcmp(soak_mutant, "onlyrebuild")) {
+            ok = 1; /* the test run of tests/test_soak_harness.sh section 15: 100 s, under the settle backlog bound of 120 s */
         } else if (seconds >= 120 &&
                    (!strcmp(e->name, "longdown") || !strcmp(e->name, "rebuild") || !strcmp(e->name, "two") ||
                     !strcmp(e->name, "hold"))) {
@@ -6835,7 +7294,7 @@ static void soak_maybe_sample(void)
     if (soak_sample_next_ms > 0 && now >= soak_sample_next_ms) {
         soak_sample_once();
         for (int vi = 0; vi < soak_nvols; vi++)
-            soak_oracle_verify_vol(vi, 0);
+            soak_verify_vol(vi, 0);
         soak_sample_next_ms = now_ms() + (int64_t)soak_sample_s * 1000LL;
     }
 }
@@ -7018,6 +7477,13 @@ static int soak_upgrade_status(int avoid_idx, struct cluster_upgrade_status *st)
     return drc;
 }
 
+/* How long the sustained member kill lasts: past rebuild_after_s from 10 minutes on (design §10.5: the soak must see a
+ * member go OUT, its chunks rebuilt elsewhere and the member come back), a few seconds in the short soaks. */
+static int64_t soak_nodedown_hold_ms(void)
+{
+    return seconds >= 600 ? ((int64_t)S.rebuild_after_s + 90) * 1000LL : 9000;
+}
+
 static void soak_nem_nodedown(void)
 {
     int rl = r9_find_raft_leader();
@@ -7045,15 +7511,43 @@ static void soak_nem_nodedown(void)
     if (!(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL))
         return;
     effect_seen = 1;
-    int hold_ms_dur = seconds >= 1800 ? 450000 : 9000;
+    int hold_ms_dur = (int)soak_nodedown_hold_ms();
     for (int64_t t0 = now_ms(); now_ms() - t0 < hold_ms_dur; usleep(200000)) {
         check_unexpected_exits();
         soak_maybe_sample();
+    }
+    uint32_t tid = atomic_load(&nodes[target].id);
+    if (seconds >= 600) {
+        /* design 10.5: the soak sees a member go OUT. The hold lasts past rebuild_after_s, the member must be OUT by now
+         * (a minute more for the leader's tick and the mass-OUT guard); one that never goes OUT means the timer, the guard
+         * or the rebuild is broken, or the run did not see what it claims to. */
+        uint8_t mst = META_UP;
+        int64_t t0 = now_ms();
+        while (now_ms() - t0 < 60000 && !(r9_member_state(tid, &mst, NULL) == 0 && mst == META_OUT)) {
+            check_unexpected_exits();
+            soak_maybe_sample();
+            usleep(500000);
+        }
+        if (mst != META_OUT)
+            die(1, "soak: member %" PRIu32 " (node %d) was down for %d s and is not OUT (state %s): rebuild_after_s %u", tid,
+                target, hold_ms_dur / 1000 + 60, meta_member_state_name(mst), (unsigned)S.rebuild_after_s);
     }
     restart_node(target);
     settle("nodedown");
     (void)soak_wait_all_vols_healthy(30000);
     (void)rep_sync_members();
+    if (seconds >= 600) { /* and it comes back: OUT -> UP is on a higher incarnation, which the restart brings */
+        uint8_t mst = META_OUT;
+        int64_t t0 = now_ms();
+        while (now_ms() - t0 < 120000 && !(r9_member_state(tid, &mst, NULL) == 0 && mst == META_UP)) {
+            check_unexpected_exits();
+            soak_maybe_sample();
+            usleep(500000);
+        }
+        if (mst != META_UP)
+            die(1, "soak: member %" PRIu32 " (node %d), restarted after it went OUT, is not UP again in 120 s (state %s)", tid,
+                target, meta_member_state_name(mst));
+    }
 }
 
 static void soak_op_prepare(int64_t t_start)
@@ -7591,6 +8085,7 @@ static void soak_op_restore(int64_t t_start)
     }
 
     int keys_verified = 0;
+    uint64_t arch_rows = 0;
     if (ok) {
         uint32_t vol_leader_id[SOAK_MAX_VOLS] = {0};
         int vols_ready = 0;
@@ -7720,6 +8215,34 @@ static void soak_op_restore(int64_t t_start)
                 if (fl > 0)
                     keys_verified++;
             }
+            if (!ok)
+                break;
+            /* The arch series, whole: it has no retention, so it is what the backup must hold of settled, merged,
+             * deleted and replaced rows (the stream rows of that day are long gone by retention). */
+            char aname[96], aerr[256] = "";
+            snprintf(aname, sizeof aname, "%.64s.arch", soak_bk_vols[vi].name);
+            int arc = -1;
+            for (int attempt = 0; attempt < 25 && arc < 0; attempt++) {
+                tsdbc *c = NULL;
+                if (tsdbc_connect("127.0.0.1", r_cports[(lidx + attempt) % r_nn], &c) != 0) {
+                    usleep(100000);
+                    continue;
+                }
+                tsdb_sid asid = 0;
+                uint64_t got = 0;
+                if (tsdbc_series_at(c, aname, soak_bk_vols[vi].name, &asid) == 0)
+                    arc = soak_arch_verify(c, asid, soak_bk_vols[vi].name, aerr, sizeof aerr, &got);
+                tsdbc_close(c);
+                if (arc == 0)
+                    arch_rows += got;
+                else if (arc < 0)
+                    usleep(150000);
+            }
+            if (arc != 0) {
+                snprintf(detail, sizeof detail, "restore %s", arc == 1 ? aerr : "arch query failed");
+                ok = 0;
+                break;
+            }
         }
         if (ok && keys_verified == 0) {
             snprintf(detail, sizeof detail, "restore oracle verified 0 acked keys");
@@ -7731,7 +8254,8 @@ static void soak_op_restore(int64_t t_start)
     rmtree(rdir);
 
     if (ok)
-        snprintf(detail, sizeof detail, "id=%" PRIu64 ",vols=%d,keys=%d", soak_bk_id, soak_bk_nvols, keys_verified);
+        snprintf(detail, sizeof detail, "id=%" PRIu64 ",vols=%d,keys=%d,arch_rows=%" PRIu64, soak_bk_id, soak_bk_nvols,
+                 keys_verified, arch_rows);
     int64_t dur_s = (now_ms() - op_t0) / 1000;
     soak_emit_event("op", "restore-compare", "end", detail);
     soak_record_op("restore-compare", start_s, dur_s, ok, detail);
@@ -7887,6 +8411,7 @@ static int run_soak(void)
 {
     soak_t0_ms = now_ms();
     soak_oracle_base_ts = soak_wall_ms();
+    soak_arch_base_ts = soak_oracle_base_ts;
     snprintf(soak_csv_path, sizeof soak_csv_path, "%s/resources.csv", rundir);
     snprintf(soak_csv_opt_path, sizeof soak_csv_opt_path, "%s/resources.csv", opt_dir);
     snprintf(soak_events_path, sizeof soak_events_path, "%s/events.jsonl", opt_dir);
@@ -7927,6 +8452,8 @@ static int run_soak(void)
     ec_poller_start();
     rep_setup();
     soak_setup_vols();
+    for (int vi = 0; vi < soak_nvols; vi++)
+        soak_arch_load(&soak_vols[vi]);
     (void)soak_wait_all_vols_healthy(30000);
     snprintf(soak_targets_path, sizeof soak_targets_path, "%s/targets.json", opt_dir);
     soak_write_targets_json();
@@ -7938,7 +8465,19 @@ static int run_soak(void)
         pthread_create(&soak_threads[soak_nthreads++], NULL, soak_ingest_worker, (void *)(intptr_t)vi);
 
     int elig[NRELEASE_SET];
+    unsigned char elig_ran[NRELEASE_SET] = {0};
     int nelig = soak_pick_fault_idx(elig, NRELEASE_SET);
+    if (soak_fault_s != 0 && strcmp(soak_mutant, "onlyrebuild")) { /* a soak without power and slow faults is not the one the design asks for: say so, never pass */
+        int has_power = 0, has_slow = 0;
+        for (int i = 0; i < nelig; i++) {
+            has_power |= !strcmp(release_set[elig[i]].name, "power");
+            has_slow |= !strcmp(release_set[elig[i]].name, "slow");
+        }
+        if (!has_power || !has_slow)
+            die(2, "soak: the eligible faults lack %s%s%s: pass --crashfs build/libcrashfs.so and --outagefs "
+                   "build/liboutagefs.so (tests/cluster/soak.sh does), or --soak-fault-s 0 for a run without faults",
+                has_power ? "" : "power", !has_power && !has_slow ? " and " : "", has_slow ? "" : "slow");
+    }
     char tbuf[32];
     soak_fmt_wall(tbuf, sizeof tbuf);
     printf("[%s] jepsen-cluster soak started: %d nodes (epoll), %d volumes, %d s, rate %d rows/s, "
@@ -7991,7 +8530,7 @@ static int run_soak(void)
             continue;
         }
         if (soak_fault_s != 0 && now >= next_fault && (t_end - now) >= 3000) {
-            int64_t nd_need = seconds >= 1800 ? 400000LL : 11000LL;
+            int64_t nd_need = soak_nodedown_hold_ms() + 2000LL;
             int do_nodedown = (soak_faults_run == 0 && (t_end - now) >= nd_need) ||
                               (nelig == 0 && (t_end - now) >= nd_need) ||
                               ((t_end - now) >= nd_need && (rnd() % (uint64_t)(nelig + 1)) == 0);
@@ -8008,7 +8547,22 @@ static int run_soak(void)
                 if (!effect_seen)
                     die(1, "soak: fault nodedown had no effect");
             } else if (nelig > 0) {
-                int ridx = elig[rnd() % (uint64_t)nelig];
+                /* a first pass over the eligible faults, each once, in random order: a long soak draws every one of them
+                 * (a draw with replacement from 13 over the 72 h would too, a short one would not), then it draws freely */
+                int unran = 0;
+                for (int q = 0; q < nelig; q++)
+                    unran += !elig_ran[q];
+                int pick = (int)(rnd() % (uint64_t)nelig);
+                if (unran > 0) {
+                    int want = (int)(rnd() % (uint64_t)unran);
+                    for (int q = 0; q < nelig; q++)
+                        if (!elig_ran[q] && want-- == 0) {
+                            pick = q;
+                            break;
+                        }
+                }
+                elig_ran[pick] = 1;
+                int ridx = elig[pick];
                 const struct release_nem *e = &release_set[ridx];
                 const struct nem_entry *ne = nem_dispatch_find(e->name);
                 if (ne) {
@@ -8058,7 +8612,7 @@ static int run_soak(void)
     hold_ms(1000);
     soak_sample_once();
     for (int vi = 0; vi < soak_nvols; vi++)
-        soak_oracle_verify_vol(vi, 1);
+        soak_verify_vol(vi, 1);
     soak_log_state((now_ms() - t_start) / 1000);
 
     atomic_store(&sampler_run, 0);
@@ -8085,6 +8639,22 @@ static int run_soak(void)
     }
     if (atomic_load(&soak_oracle_checks) == 0) {
         fprintf(stderr, "jepsen-cluster: FAIL: soak performed 0 oracle verifications\n");
+        rc = 1;
+    }
+    printf("jepsen-cluster: soak rows check: %" PRIu64 " window reads, %" PRIu64 " rows verified, %" PRIu64
+           " skipped (clock ceiling %s)\n",
+           atomic_load(&soak_rows_checks), atomic_load(&soak_rows_rows), atomic_load(&soak_rows_skipped),
+           atomic_load(&soak_clock_ceiling_ms) ? "raised by a forward clock jump" : "not raised");
+    for (int vi = 0; vi < soak_nvols; vi++)
+        if (atomic_load(&soak_vols[vi].rows_checks) == 0 && !atomic_load(&soak_clock_ceiling_ms)) {
+            /* a window that was never read is a rows check that never ran (the arch rows count into the total below):
+             * with a forward clock jump the stream is out of the check for as long as the retention clock is ahead */
+            fprintf(stderr, "jepsen-cluster: FAIL: soak rows check read no window of volume %s (%" PRIu64 " skipped)\n",
+                    soak_vols[vi].name, (uint64_t)atomic_load(&soak_vols[vi].rows_skipped));
+            rc = 1;
+        }
+    if (atomic_load(&soak_rows_rows) == 0) {
+        fprintf(stderr, "jepsen-cluster: FAIL: soak rows check verified 0 rows (stream, bulk and arch series)\n");
         rc = 1;
     }
     if (soak_metrics_scrapes_ok == 0) {
@@ -8183,7 +8753,7 @@ static void usage(void)
                     "         [--soak HOURS] [--soak-seconds S] [--soak-nodes N] [--rate R]\n"
                     "         [--soak-fault-s S] [--soak-sample-s S] [--soak-log-s S]\n"
                     "         [--soak-prepare-s S] [--soak-backup-s S] [--soak-restore-s S] [--soak-redund-s S]\n"
-                    "         [--soak-mutant leakseries|lostwrite|noretention] [--soak-check-csv FILE]\n"
+                    "         [--soak-mutant leakseries|lostwrite|noretention|slowwrite|slowread|slowwrite,slowread|nowindow|onlyrebuild] [--soak-check-csv FILE]\n"
                     "         | --selftest-replicas | --selftest-checker | --built-nemeses\n"
                     "         | --release-set [--check] [--check-built]\n");
     exit(2);
@@ -8556,8 +9126,11 @@ int main(int argc, char **argv)
     if (!soak_mutant[0] && getenv("TSDB_SOAK_MUTANT"))
         soak_mutant = getenv("TSDB_SOAK_MUTANT");
     if (soak_mutant[0] && strcmp(soak_mutant, "leakseries") && strcmp(soak_mutant, "lostwrite") &&
-        strcmp(soak_mutant, "noretention")) {
-        fprintf(stderr, "jepsen-cluster: --soak-mutant %s: expected leakseries, lostwrite or noretention\n", soak_mutant);
+        strcmp(soak_mutant, "noretention") && strcmp(soak_mutant, "slowwrite") && strcmp(soak_mutant, "slowread") &&
+        strcmp(soak_mutant, "slowwrite,slowread") && strcmp(soak_mutant, "smallring") && strcmp(soak_mutant, "nowindow") &&
+        strcmp(soak_mutant, "onlyrebuild")) {
+        fprintf(stderr, "jepsen-cluster: --soak-mutant %s: expected leakseries, lostwrite, noretention, slowwrite, slowread, "
+                "slowwrite,slowread, smallring, nowindow or onlyrebuild\n", soak_mutant);
         return 2;
     }
     if (soak_check_csv)
@@ -8592,6 +9165,10 @@ int main(int argc, char **argv)
             soak_partition_ms = 600000;
             soak_retain_ms = 3600000;
         }
+        if (soak_retain_ms / 1000 * 20 + 4096 > (int64_t)soak_rec_max)
+            soak_rec_max = (size_t)(soak_retain_ms / 1000 * 20 + 4096);
+        if (!strcmp(soak_mutant, "smallring"))
+            soak_rec_max = 24; /* about 2 s of a worker's records, less than the shortest retention (3 s) */
         want_meta = 1;
         want_rep = 1;
         want_kv = 0;
@@ -8767,9 +9344,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "jepsen-cluster: --retain-s is 1 to 100000\n");
         return 2;
     }
-    use_crashfs = (nemeses & N_POWER) != 0;
+    /* the soak draws power and slow faults from the release set (soak_pick_fault_idx) when the shims are given, so the
+     * servers must run under them from the start: a power fault on a server without crashfs kills it with SIGUSR2 */
+    use_crashfs = (nemeses & N_POWER) != 0 || (soak_on && crashfs_so != NULL);
     use_outagefs = (nemeses & (N_SLOW | N_SLOWLOSS | N_HDDEIO | N_NVMESTUCK | N_DISKBACK)) != 0 ||
-                   (r13_disks_on && outagefs_so != NULL);
+                   (r13_disks_on && outagefs_so != NULL) || (soak_on && outagefs_so != NULL);
     use_clockjump = (nemeses & N_CLOCKJUMP) != 0 || (soak_on && clockjump_so != NULL && access(clockjump_so, R_OK) == 0);
     r4_dynamic = (nemeses & (N_CHURN | N_OUT | N_BACK | N_TWO | N_SLOWLOSS | N_M1 | N_R13)) != 0 || r13_disks_on ||
                  r10_convert_on || soak_on;
@@ -9389,7 +9968,10 @@ int main(int argc, char **argv)
     }
     if (!rc && (r12_harness_err || bk_rc == 2 || bk_harness_err))
         rc = 2;
-    printf("jepsen-cluster: %s (seed %" PRIu64 ")\n", rc == 2 ? "HARNESS ERROR" : rc ? "FAILED" : "ok", seed);
+    if (!rc && bk_inconclusive)
+        rc = 3; /* a liveness bound of a restored cluster ran out: says nothing about tsdb (the rerun takes the next seed) */
+    printf("jepsen-cluster: %s (seed %" PRIu64 ")\n",
+           rc == 2 ? "HARNESS ERROR" : rc == 3 ? "INCONCLUSIVE" : rc ? "FAILED" : "ok", seed);
     cj_cleanup_nodes();
     if (!rc && !getenv("JEPSEN_KEEP")) {
         rmtree(rundir);

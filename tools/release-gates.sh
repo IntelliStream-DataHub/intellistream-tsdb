@@ -560,7 +560,7 @@ def expand_row_workloads(wl_col, geom):
             res.append(w_str)
     return res
 
-def build_args(nem, geom, wl, sec):
+def build_args(nem, geom, wl, sec, variant=""):
     args = []
     if nem == "convert":
         conv = CONVERT_SPECS[geom]
@@ -578,7 +578,11 @@ def build_args(nem, geom, wl, sec):
     if nem in R13_NEMS or (nem == "diskloss" and geom == "replicas=3"):
         args.extend(["--disks", "nvme,nvme,hdd,hdd"])
 
-    args.extend(["--nemesis", nem, "--workload", wl, "--seconds", str(sec)])
+    # backup also runs with kill, pause and partition: a failover during a volume copy (nem_backup), which `backup`
+    # alone never has. That is a run of its own (variant "faults") beside the plain one, whose floor is two complete
+    # incremental backups (a faulted backup may abort)
+    nem_arg = "backup,kill,pause,partition" if variant == "faults" else nem
+    args.extend(["--nemesis", nem_arg, "--workload", wl, "--seconds", str(sec)])
     if nem in CRASHFS_NEMS:
         args.append("@CRASHFS@")
     if nem in OUTAGEFS_NEMS or (nem == "diskloss" and geom == "replicas=3"):
@@ -612,11 +616,12 @@ for ln in rows:
             continue
         sec = int(sec_override) if sec_override else int(sec_col)
         for wl in wls:
-            run_id = f"jc:{nem}:{geom}:{wl}"
-            args = build_args(nem, geom, wl, sec)
-            args_str = " ".join(args)
-            print(f"{run_id}\tjepsen\t{args_str}\t{nem}\t{geom}\t{wl}\t{sec}\t{status}")
-            emitted += 1
+            for variant in ("", "faults") if nem == "backup" else ("",):
+                run_id = f"jc:{nem}:{geom}:{wl}" if not variant else f"jc:{nem}-{variant}:{geom}:{wl}"
+                args = build_args(nem, geom, wl, sec, variant)
+                args_str = " ".join(args)
+                print(f"{run_id}\tjepsen\t{args_str}\t{nem}\t{geom}\t{wl}\t{sec}\t{status}")
+                emitted += 1
 
 if missing_selected and not mode_status:
     for nem, geom, step, status in missing_selected:

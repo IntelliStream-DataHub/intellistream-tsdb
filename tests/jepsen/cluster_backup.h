@@ -4,7 +4,8 @@
  *
  * Included by jepsen_cluster.c after cluster_r10.h; uses its node table, views, admin calls, and histories.
  *
- * What it tests (`--nemesis backup`, combinable with kill/partition/pause/etc.):
+ * What it tests (`--nemesis backup`; with kill, pause or partition added every second backup meets that fault in its
+ * volume copy: bk_mid_fault; a run that combined them and met none fails):
  *  1. Periodically invokes `tsdb cluster backup PEER --to <rundir>/bktarget --secret-file F`, recording the
  *     exact monotonic watermarks [t_before_ns, t_after_ns] around each invocation and whether it completed
  *     (`BACKUP_DONE`) or aborted (`BACKUP_ABORT`).
@@ -55,7 +56,7 @@ static struct bk_record bk_records[BK_MAX_RECORDS];
 static int bk_nrecords;
 static struct bk_inc_series bk_inc[BK_MAX_INC_SERIES];
 static int bk_ninc;
-static unsigned bk_attempts, bk_complete_cnt, bk_abort_cnt;
+static unsigned bk_attempts, bk_complete_cnt, bk_abort_cnt, bk_mid_faults, bk_inconclusive;
 static unsigned bk_verify_bad, bk_restore_bad, bk_oracle_bad, bk_abort_manifest_bad, bk_harness_err;
 static int64_t bk_last_end_ms;
 static uint64_t bk_last_kv_ok;
@@ -235,6 +236,73 @@ static void bk_create_inc_series(unsigned seq)
     }
 }
 
+/* Faults in the middle of a backup's copy (`backup` combined with kill, pause or partition). Every node's tsdbd runs with
+ * TSDB_CVOL_TEST=backup_hold_file=1 then: a volume leader that has cut and pinned its volume waits, while
+ * <dir>/backup_hold exists, and says so by creating <dir>/backup_in_copy. The fault hits that node, a leader of a volume
+ * being copied, so its volume really fails over mid-backup, and the holds are lifted right after. */
+static void bk_hold_arm(int on)
+{
+    for (int i = 0; i < nn; i++) {
+        char h[PATH_MAX + 64], m[PATH_MAX + 64];
+        snprintf(h, sizeof h, "%s/backup_hold", nodes[i].dir);
+        snprintf(m, sizeof m, "%s/backup_in_copy", nodes[i].dir);
+        if (on) {
+            unlink(m);
+            int fd = open(h, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0)
+                close(fd);
+        } else {
+            unlink(h);
+        }
+    }
+}
+
+/* a node whose volume copy waits at the hold, or -1 */
+static int bk_in_copy_node(void)
+{
+    for (int i = 0; i < nn; i++) {
+        char m[PATH_MAX + 64];
+        snprintf(m, sizeof m, "%s/backup_in_copy", nodes[i].dir);
+        if (!nodes[i].dead_for_good && access(m, F_OK) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* The fault `kind` (N_KILL, N_PAUSE or N_PARTITION) at node v, past the node timeout so that its volumes fail over, and
+ * its undoing. The holds are lifted once it is in effect: the new leaders copy, the old one meets a revoked pin. */
+static void bk_mid_fault(int v, uint64_t kind)
+{
+    int ms = (int)S.node_timeout_ms + rnd_range(400, 1200);
+    ev("backup: mid-copy %s of node %d (leader of a volume being copied)",
+       kind == N_KILL ? "kill" : kind == N_PAUSE ? "pause" : "partition", v);
+    if (kind == N_KILL) {
+        (void)stop_node(v, SIGKILL);
+        bk_hold_arm(0);
+        hold_ms(ms);
+        restart_node(v);
+    } else if (kind == N_PAUSE) {
+        pid_t pid;
+        node_snap(v, &pid, NULL, NULL);
+        pause_node(v, 1);
+        (void)await_stopped(pid, 1, 2000);
+        bk_hold_arm(0);
+        hold_ms(ms);
+        pause_node(v, 0);
+        if (!await_stopped(pid, 0, 2000))
+            die(1, "node %d is still stopped after SIGCONT", v);
+    } else {
+        for (int j = 0; j < nn; j++)
+            if (j != v)
+                net_cut(v, j, 1);
+        net_cut_done();
+        bk_hold_arm(0);
+        hold_ms(ms);
+        net_heal();
+    }
+    bk_mid_faults++;
+}
+
 static void nem_backup(void)
 {
     if (!bk_target[0]) {
@@ -299,6 +367,24 @@ static void nem_backup(void)
     argv[na++] = "60";
     argv[na] = NULL;
 
+    /* every other backup meets a fault in its copy, in turn those of kill, pause and partition that the run has */
+    uint64_t mid_kind = 0;
+    if (idx % 2 == 1) {
+        uint64_t kinds[3];
+        int nkinds = 0;
+        if (nemeses & N_KILL)
+            kinds[nkinds++] = N_KILL;
+        if (nemeses & N_PAUSE)
+            kinds[nkinds++] = N_PAUSE;
+        if (nemeses & N_PARTITION)
+            kinds[nkinds++] = N_PARTITION;
+        if (nkinds)
+            mid_kind = kinds[(idx / 2) % (unsigned)nkinds];
+    }
+    if (!strcmp(mutant, "nobkfault")) /* planted: the fault is never injected, the coverage check must say so */
+        mid_kind = 0;
+    if (mid_kind)
+        bk_hold_arm(1);
     rec.ok_before = atomic_load(&kv_ok);
     rec.t_before_ns = now_ns();
     pid_t pid = fork();
@@ -328,17 +414,19 @@ static void nem_backup(void)
             die(2, "backup: waitpid: %s", strerror(errno));
         if (rec.id == 0)
             rec.id = bk_parse_id_from_log(log_path);
-        /* When combined with kill, inject a mid-backup node kill/restart on alternate rounds. */
-        if ((nemeses & N_KILL) && (idx % 2 == 1) && !did_mid_fault && rec.id > 0) {
-            did_mid_fault = 1;
-            int v = pick_node(1);
-            if (v >= 0 && !nodes[v].dead_for_good) {
-                (void)stop_node(v, SIGKILL);
-                hold_ms(rnd_range(200, 600));
-                restart_node(v);
+        if (mid_kind && !did_mid_fault) {
+            int v = bk_in_copy_node();
+            if (v >= 0) {
+                did_mid_fault = 1;
+                bk_mid_fault(v, mid_kind);
+            } else if (now_ms() - t0 > 30000) { /* no volume leader reached its copy: nothing to fault */
+                did_mid_fault = 1;
+                bk_hold_arm(0);
+                ev("backup: #%u no volume copy reached the hold in 30 s, no mid-copy fault", idx);
             }
         }
         if (now_ms() - t0 > 90000) {
+            bk_hold_arm(0);
             signal_child(pid, SIGKILL);
             waitpid(pid, &st, 0);
             die(1, "backup: `tsdb cluster backup` timed out after 90 s (log %s)", log_path);
@@ -346,6 +434,8 @@ static void nem_backup(void)
         usleep(50000);
     }
     rec.t_after_ns = now_ns();
+    if (mid_kind)
+        bk_hold_arm(0);
     if (rec.id == 0)
         rec.id = bk_parse_id_from_log(log_path);
 
@@ -937,7 +1027,8 @@ static int bk_verify_second_cluster(const struct bk_record *rec)
     /* Wait briefly for restored volume ISR/open state to settle before querying. */
     if (want_kv || want_rep) {
         int vol_ready = 0;
-        for (int64_t t0 = now_ms(); now_ms() - t0 < 30000 && !vol_ready; usleep(200000)) {
+        /* bkvolnotready: planted, the restored volumes are never found whole (the selftest wants exit 3, not 1) */
+        for (int64_t t0 = now_ms(); now_ms() - t0 < 30000 && !vol_ready && strcmp(mutant, "bkvolnotready"); usleep(200000)) {
             struct view v;
             if (bk_rcluster_view(rn[0].pport, rsec, rslen, &v, 2000) == 0) {
                 int ok = (v.m.nvolumes > 0);
@@ -949,6 +1040,12 @@ static int bk_verify_second_cluster(const struct bk_record *rec)
                 vol_ready = ok;
                 view_free(&v);
             }
+        }
+        if (!vol_ready) { /* a liveness bound of the restored cluster, not a wrong answer: exit 3, as jepsen's liveness checks */
+            fprintf(stderr, "jepsen-cluster: backup %" PRIu64 ": INCONCLUSIVE: the restored volumes did not reach a full ISR in "
+                    "30 s (the restore was not read)\n", rec->id);
+            bk_inconclusive++;
+            goto cleanup;
         }
     }
 
@@ -1123,11 +1220,22 @@ static int bk_end_check(void)
                 bk_attempts, bk_abort_cnt);
         return 1;
     }
-    if (seconds >= 25 && nemeses == N_BACKUP && bk_complete_cnt < 2) {
+    /* a faulted backup may abort, the others complete: two complete ones whatever the run combines the backups with */
+    if (seconds >= ((nemeses & (N_KILL | N_PAUSE | N_PARTITION)) ? 60 : 25) && bk_complete_cnt < 2) {
         fprintf(stderr,
                 "jepsen-cluster: FAIL: backup: only %u complete backup(s) in %d s (expected at least 2 incremental "
                 "backups)\n",
                 bk_complete_cnt, seconds);
+        bad = 1;
+    }
+
+    /* a run of a minute or more that combines backup with kill, pause or partition must have met a fault in a copy,
+     * whatever the number of attempts: else it only ran backups (the second backup is the first to get one) */
+    if ((nemeses & (N_KILL | N_PAUSE | N_PARTITION)) && seconds >= 60 && bk_mid_faults == 0) {
+        fprintf(stderr,
+                "jepsen-cluster: FAIL: backup: %u attempts combined with kill, pause or partition and no fault hit a volume "
+                "copy (the nemesis was idle)\n",
+                bk_attempts);
         bad = 1;
     }
 
@@ -1198,9 +1306,9 @@ static void bk_summary(void)
 {
     if (!(nemeses & N_BACKUP))
         return;
-    printf("backup: %u attempt(s), %u complete, %u aborted, verify_bad %u, restore_bad %u, oracle_bad %u, "
-           "abort_manifest_bad %u\n",
-           bk_attempts, bk_complete_cnt, bk_abort_cnt, bk_verify_bad, bk_restore_bad, bk_oracle_bad,
+    printf("backup: %u attempt(s), %u complete, %u aborted, %u mid-copy fault(s), verify_bad %u, restore_bad %u, "
+           "oracle_bad %u, abort_manifest_bad %u\n",
+           bk_attempts, bk_complete_cnt, bk_abort_cnt, bk_mid_faults, bk_verify_bad, bk_restore_bad, bk_oracle_bad,
            bk_abort_manifest_bad);
 }
 

@@ -1443,6 +1443,20 @@ static void codes_clear(importer *im)
 #define NET_BATCH_ROWS 65536u
 #define NET_RETRY_BUDGET_MS 60000
 
+/* The time budget of one call's retries; a test shortens it to cut a server off for longer than the budget. */
+static int64_t net_retry_budget_ms(void)
+{
+#ifdef TSDB_TEST_HOOKS
+    const char *e = getenv("TSDB_TEST_NET_RETRY_BUDGET_MS");
+    if (e && *e) {
+        long v = strtol(e, NULL, 10);
+        if (v > 0)
+            return v;
+    }
+#endif
+    return NET_RETRY_BUDGET_MS;
+}
+
 static int64_t net_mono_ms(void)
 {
     struct timespec ts;
@@ -1584,7 +1598,7 @@ static bool net_should_retry(importer *im, int rc, int64_t deadline, int64_t *ba
 
 #define CLI_RETRY(im, call_expr)                                          \
     ({                                                                    \
-        int64_t dl_ = net_mono_ms() + NET_RETRY_BUDGET_MS, bo_ = 100;     \
+        int64_t dl_ = net_mono_ms() + net_retry_budget_ms(), bo_ = 100;     \
         int rc_;                                                          \
         for (;;) {                                                        \
             rc_ = (im)->cli ? (call_expr) : TSDB_ERR_IO;                  \
@@ -1784,7 +1798,9 @@ static int im_series(importer *im, cur *c)
                 return IFAIL(im, "series %s exists as %s; the stream has it as %s", name, type_name[t],
                              type_name[im->type]);
             if (im->existing == EXIST_ERROR)
-                return IFAIL(im, "series %s exists; pass --skip-existing or --merge", name);
+                return IFAIL(im, "series %s exists; pass --merge (also to resume an interrupted import) or "
+                                 "--skip-existing (leaves it as it is, also when an interrupted import left it "
+                                 "empty)", name);
             im->id = id;
             im->skip = im->existing == EXIST_SKIP;
             if (im->skip) {
@@ -3031,6 +3047,17 @@ static int import_run(const char *dir, int argc, char **argv, FILE **csv, import
             } else if (keep && !can_flush) {
                 whole = 0;
             }
+#ifndef TSDB_FUZZ_H /* the fuzzer builds this file without the client */
+            if (im->server) {
+                /* the series are created as their records are read, their rows go out in batches: the ones of the
+                 * unsent batch exist on the server with no rows, and one may be partly written */
+                if (im->t_created || im->t_written_rows || im->write_failed)
+                    fprintf(stderr, "tsdb: import: series this import created may be empty or partly written: rerun "
+                                    "the same import with --merge (--skip-existing would leave them without their "
+                                    "rows); a series whose retention could not be set keeps none under --merge: "
+                                    "check it\n");
+            } else
+#endif
             if (db && im->in_series && im->created) {
                 const char *name = esc(im->name, e, sizeof e);
                 int drc = im->written ? tsdb_delete_range(db, im->id, im->min_written, im->max_written + 1) : 0;

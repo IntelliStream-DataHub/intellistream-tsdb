@@ -199,6 +199,8 @@ static void nem_clockjump(void)
         /* Wall-clock backward (0) or forward (2) jump. */
         int64_t mag = wall_mag_s[rnd() % 4] * NS;
         int64_t off = (mode == 0) ? -mag : mag;
+        if (off > 0) /* the retention clock of the node's tsdbd may now run ahead until real time is there (soak rows check) */
+            soak_clock_ceiling_raise(off / NS * 1000);
         cj_wall_rounds++;
         if (mode == 0)
             cj_wall_back++;
@@ -282,6 +284,7 @@ static void nem_clockjump(void)
             if (j >= 0 && nodes[j].cjshm) {
                 ju_fault(j);
                 clockjump_ctl_set(nodes[j].cjshm, +3600LL * NS, nodes[j].cj_boot_off_ns, 0, 0);
+                soak_clock_ceiling_raise(3600000);
             }
         }
         ev("clockjump: dual node %d (wall -3600s, boot +8s) + node %d (wall +3600s) for %d ms", i, j, hold_dur);
