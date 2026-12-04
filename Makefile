@@ -1174,7 +1174,7 @@ integration-tests-dist: dist integ-rust integ-python integ-java
 	    $(ZSTD_LIB) -lpthread -lm
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
-.PHONY: test-rdma check-rdma-syms arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
+.PHONY: test-rdma check-rdma-syms arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
 
 $(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
@@ -2910,7 +2910,7 @@ $(B)/client-example: examples/client.c client/tsdb_client.h include/tsdb_calenda
 all: $(B)/embedded-example $(B)/client-example
 
 # Runs the README's quick start, word for word, in a scratch directory.
-test: test-quickstart test-seeds-selftest test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-cli test-netimport test-cluster-tutorial
+test: test-quickstart test-seeds-selftest test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-cli test-netimport test-cluster-tutorial test-ec-tutorial
 # The random-heavy tests under a seed that is not their constant (tests/seed.h): `make test-seeds` picks one and prints it,
 # `make test-seeds TSDB_TEST_SEED=N` repeats a run. A failure is rerun with the same N on the one test.
 SEED_TESTS = test_users test_latest test_buckets test_delete test_limits
@@ -2937,6 +2937,10 @@ netimp-mutants: $(B)/tsdb $(B)/tsdbd $(CLIB) $(LIB)
 # The cluster tutorial's command block, word for word (docs/cluster-preview.md), on ports the kernel picks.
 test-cluster-tutorial: $(B)/tsdb $(B)/tsdbd $(B)/client-example
 	B=$(B) tests/test_cluster_tutorial.sh
+# The erasure-coded tutorial's command block, word for word (docs/cluster-ec-tutorial.md); skips itself on NO_EC=1.
+# IO=epoll (make test IO=epoll) reaches it through the environment.
+test-ec-tutorial: $(B)/tsdb $(B)/tsdbd $(B)/tsdbc-bench
+	B=$(B) tests/test_ec_tutorial.sh $(TMPDIR)
 # Executable operator guide runbooks (docs/cluster-operations.md, tests/cluster/runbooks/).
 runbook-test: $(B)/tsdb $(B)/tsdbd $(B)/client-example $(B)/tsdb-bench $(B)/tsdbc-bench
 	B=$(B) RUNBOOKS='$(RUNBOOKS)' bash tests/cluster/runbooks/run.sh
@@ -3029,9 +3033,10 @@ test-link-bench: $(B)/link-bench
 
 # The licence of every source file (tools/check-spdx.sh) and the test of that check (it must fail on each kind of slip).
 test: test-spdx
-test-spdx:
+test-spdx: $(LIB)
 	tools/check-spdx.sh
 	tests/test_check_spdx.sh
+	B=$(B) tests/test_check_third_party.sh
 
 # The helper that runs a test binary's planted bugs in parallel (tools/mutants.sh), with fake programs: seconds.
 test: test-mutants-helper
