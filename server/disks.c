@@ -125,6 +125,10 @@ struct disk_entry {
     int usage_chunk_rb_full;  /* 1 while chunk store >= 95% (rebuild hard cap) */
 };
 
+/* The version of <state-dir>/DISKS: written by disks_save_known, read by the loader and by the startup preflight. Tracked
+ * by tests/data/compat.txt, so that the format cannot move without the compat triple. */
+#define DISKS_FILE_VERSION 1u
+
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_probe_cv = PTHREAD_COND_INITIALIZER; /* waited on by disk_probe_stop until probe_users == 0 */
 static atomic_int g_disks_started; /* fast-path guard so heartbeat/metrics never block on disks_start() I/O */
@@ -369,7 +373,8 @@ static void known_load(const char *state_dir)
     if (!f)
         return;
     char line[PATH_MAX + 160];
-    if (!fgets(line, sizeof line, f) || strncmp(line, "tsdb disks 1", 12) != 0) {
+    unsigned hdr_ver = 0;
+    if (!fgets(line, sizeof line, f) || sscanf(line, "tsdb disks %u", &hdr_ver) != 1 || hdr_ver != DISKS_FILE_VERSION) {
         fclose(f);
         return;
     }
@@ -447,7 +452,7 @@ static void known_save_snapshot(const char *state_dir, const struct known_disk *
         unlink(tmp);
         return;
     }
-    int werr = (fprintf(f, "tsdb disks 1\n") < 0);
+    int werr = (fprintf(f, "tsdb disks %u\n", DISKS_FILE_VERSION) < 0);
     if (!werr && primary_in_state) {
         if (fprintf(f, "primary state-engine\n") < 0)
             werr = 1;
@@ -1290,8 +1295,6 @@ static void run_detect_check(struct disk_entry *d)
 }
 
 /* ---------------------------------------------------------------- read-only startup version preflight */
-
-#define DISKS_FILE_VERSION 1u
 
 static uint64_t sv_get64(const uint8_t *p)
 {

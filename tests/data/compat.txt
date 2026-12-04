@@ -18,6 +18,11 @@ comp disk src/internal.h FORMAT_VERSION 10
 comp disk src/chunk.h CHUNK_VERSION 1u
 comp disk src/chunk.h CHUNK_STORE_VERSION 1
 comp disk src/disk.h DISK_META_VERSION 1u
+comp disk server/disks.c DISKS_FILE_VERSION 1u
+comp disk src/rawcs/chunkstore/cs_format.h CS_FORMAT_VERSION 1
+comp disk src/rawcs/chunkstore/cs_format.h CS_SUBTAB_VERSION 1u
+comp disk src/rawcs/chunkstore/cs_format.h CS_DEFECT_VERSION 1u
+comp disk src/rawcs/vdev/vdev_format.h VDEV_FORMAT_VERSION 1
 comp disk src/ecpart.h EC_RECORD_VERSION 1u
 comp disk src/ecpart.h EC_TRAILER_VERSION 1u
 comp disk src/snapshot.h SNAP_MAN_VERSION 3u
@@ -39,6 +44,7 @@ comp meta src/raft/raft_log.c REG_VERSION 1
 comp meta src/raft/raft_log.c SEG_MAGIC "ISORAFT1"
 comp meta src/raft/raft_log.c HARD_MAGIC "ISOHARD1"
 comp meta server/cluster.c CC_MAGIC 0x43435059u
+comp meta server/cluster.c NODE_FILE_VERSION 1u
 
 # peer (PL_CL_VERSION; E41: client protocol counts as peer protocol because forwarding carries client ops)
 comp peer server/peerlink.h PL_CL_VERSION 12
