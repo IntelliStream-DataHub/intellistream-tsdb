@@ -774,6 +774,25 @@ live in their own packages, so that the network clients can stay Apache-2.0 with
   volume itself stays refused as DIVERGED (only a restart accepts the loss); the domain is UP when the storage works.
   New option `flap_recover_ms` of `tsdb_health_options` (60000, the wait after a third DOWN in ten minutes, which was
   fixed in the code).
+- **A hung disk or NFS server no longer stops the merges, drops and inserts of the volumes on other devices.** The cap
+  on concurrent background merges (ncpu / 10, 4 to 8) was one count for the whole process: merges hung in write or
+  fdatasync on a dead device held their slots, after which no volume merged, `tsdb_drop_before` on a healthy volume
+  waited behind parts marked as merging, and its inserts waited behind the part-count backpressure for as long as the
+  outage lasted. The cap is now per device (`st_dev` of the volume's directory), and a merge that finds its device
+  full gives its sources back and queues for a slot of the device in arrival order, so it never holds parts as merging
+  while it waits and a quiet volume of a busy device is not starved by its neighbours' merges.
+- **A replica no longer acknowledges staged files after a failed directory fsync.** The stage workers of a replica
+  named their files with one group-committed directory fsync that did not fail the engine: the callers queued behind
+  a failed one fsynced again, got 0 (the kernel reports the error once) and the replica acknowledged COMMITs whose
+  staged names a power loss could take. A failed group-committed directory fsync is now fail-stop for every caller (the volume stops
+  and reports LOCAL_FAULT, as for any other failed fsync of its directory), also for files staged from a spill file,
+  for the creation of RETENTION and for a replica's save of RSTATE.
+- **The follower's stage workers are per disk.** One pool of 32 workers served every volume of the server; a disk that
+  hung took all 32, and the COMMIT files of volumes on healthy disks waited unstaged behind them with their FETCH
+  suppressed, so those replicas could not acknowledge. Each disk now has its own workers and bounds; a full pool
+  refuses the file after at most 2 s (and at once for 10 s after that) instead of staging on the link thread, and the
+  replica fetches it again. The bounds are per disk (32 workers, 1024 files, 512 MB of queued files), and a file above
+  16 MB, which goes to a spill file, is still staged by the link thread.
 
 ## [0.10.1] - 2026-11-17
 

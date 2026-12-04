@@ -283,7 +283,12 @@ cgroup, so `nice` does not keep your work out of its way.
   (`tsdb_query_totals`), the event ring and sweeper thread behind `tsdb_volume_stats`' column totals, and the
   per-series walk of `tsdb_series_stats`. `tests/test_stats.c` is its oracle (`stats_ring_cap`, `stats_pause` and
   `sstats_budget` are its hooks).
-- `src/merge.c`: merge selection and execution. `src/query.c`: snapshots, raw
+- `src/merge.c`: merge selection and execution; the cap on concurrent background merges is per device (`st_dev` of
+  the volume's directory, `merge_slot_limit()`, never one count for the process: a merge hung on a dead disk keeps its
+  slot; a merge that finds its device full gives its sources back and queues for the device in arrival order, holding no
+  part marked `merging`, and is handed the slot by the release: never a retry loop, which starved a quiet volume of a
+  busy device; `test_failstop`, hook `merge_test_dev`, `merge_dev_of`).
+  `src/query.c`: snapshots, raw
   queries, aggregation, bucketing. `src/manifest.c`: MANIFEST, retired parts, followers.
 - `src/sched.c`: the query scheduler, one per `tsdb` handle (`query_threads - 1` helpers): fork/join jobs, one
   group per outermost query or multi-series call capped at `request_threads`, the caller always works.
@@ -416,7 +421,9 @@ cgroup, so `nice` does not keep your work out of its way.
   ownership and flushes a failed queue pair asynchronously, as an HCA does. `tests/test_plrdma.c` (mutants `writtencqe
   noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte`;
   `--verbs-listen`/`--verbs-dial` run two hosts on real InfiniBand with `rnr_retry` 0, the numbers of design-rdma.md §3.6).
-  `server/repld.c`: the replication driver, one thread and one `repl` core per replicated volume
+  `server/stagepool.[ch]`: the follower's stage workers of `repld.c`, one bounded pool per disk (a hung disk fills only
+  its own; a full pool refuses the file and never stages it on the link thread; `tests/test_stagepool.c`, mutant
+  `onepool nosignal drainactive nobytes nogive noexpire noclear`, `make stagepool-mutants`). `server/repld.c`: the replication driver, one thread and one `repl` core per replicated volume
   (log records on the peer data links, `server/replwire.[ch]` their encoding, fuzzed by `fuzz-replframe`; part files
   over the bulk link; commit point; promotion of the record's leader); a leader's WAL record stays below
   `jr_rec_max_rows` so that it fits one peer frame; its index of record starts (`idx_*`, rec_find) is sorted and is
@@ -1038,7 +1045,12 @@ cgroup, so `nice` does not keep your work out of its way.
   dropped the dirty pages, so it proves nothing; only a reopen, which replays
   from what is on disk, is safe. Every directory fsync goes through
   `eng_sync_dir`: they share one fd, which reports a writeback error once, so
-  they take turns and none succeeds after the engine failed. Errors on files nothing relies on yet (a
+  they take turns and none succeeds after the engine failed. That covers a replica's stage workers
+  (`replica_stage`, `replica_stage_spilled`), RETENTION's creation (`tsdb_set_retention`) and a replica's RSTATE save
+  (`rs_save`) too: a failed one fails the engine and the callers queued behind it return `TSDB_ERR_IO`, never a 0 from
+  their own next fsync (`test_failstop`). Older callers that still fsync `db->dirfd` themselves (the intent and swap
+  paths of `part.c`, `ecswap.c`, `snapshot.c`) are not converted yet and can take the one report of a failed
+  group-committed fsync. Errors on files nothing relies on yet (a
   `tmp_*` part, a merge output before it is named) fail just the call; the
   directory fsync after naming a merged part is fail-stop. A dictionary marks
   itself `broken` under its own lock before the engine fails, so a creator

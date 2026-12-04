@@ -1239,7 +1239,11 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
     }
     pthread_mutex_unlock(&rp->stage_mu);
 
-    if (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC && eng_sync_dir_nofail(db) != 0)
+    /* fail-stop like every other directory fsync of the engine: a replica that only returned the error would let the
+     * stagers queued behind this fsync get 0 from the next one (the kernel reports the failure once) and acknowledge
+     * names that may never reach the disk. A replicated volume's driver then stops just this volume (LOCAL_FAULT). */
+    if (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC &&
+        eng_sync_dir(db, "fsync of the directory after naming a staged file") != 0)
         return TSDB_ERR_IO;
     /* Record in rp->stg only if sp still names the inode we renamed into place (prevents an out-of-order stg_put
      * if two concurrent callers staged different bytes under the same key). */
@@ -1307,8 +1311,8 @@ int replica_stage_spilled(eng *db, const char *name, int fd, const char *tmp, si
         rc = TSDB_ERR_IO;
     if (rc == 0 && renameat(db->dirfd, tmp, db->dirfd, sp) != 0)
         rc = TSDB_ERR_IO;
-    if (rc == 0 && sync && tsdb_fsync(db->dirfd) != 0)
-        rc = TSDB_ERR_IO;
+    if (rc == 0 && sync && eng_sync_dir(db, "fsync of the directory after naming a spilled staged file") != 0)
+        rc = TSDB_ERR_IO; /* a raw fsync of the shared fd could swallow the error the others are waiting on */
     if (rc) {
         unlinkat(db->dirfd, tmp, 0);
         pthread_mutex_unlock(&rp->stage_mu);
@@ -1384,10 +1388,14 @@ static int rs_save(eng *db, struct rstate *rs)
     free(b);
     if (rc == 0 && renameat(db->dirfd, RS_FILE ".tmp", db->dirfd, RS_FILE) != 0)
         rc = TSDB_ERR_IO;
-    if (rc == 0 && db->opt.fsync && tsdb_fsync(db->dirfd) != 0)
-        rc = TSDB_ERR_IO;
-    if (rc)
+    if (rc) {
         eng_fail(db, "saving RSTATE", errno);
+        return rc;
+    }
+    /* the shared directory fd reports a failed fsync once: through eng_sync_dir (which fails the engine itself), so
+     * that this save cannot take the report from a stage worker queued on the same fsync, or the other way round */
+    if (db->opt.fsync)
+        rc = eng_sync_dir(db, "fsync of the directory after saving RSTATE");
     return rc;
 }
 

@@ -2548,8 +2548,6 @@ void eng_fail(struct eng *db, const char *what, int err);
  * So these fsyncs take turns, and none succeeds once the engine has failed:
  * a 0 means every entry named before the call is durable. */
 int eng_sync_dir(struct eng *db, const char *what);
-/* Group-committed directory fsync that returns TSDB_ERR_IO without calling eng_fail (for replica_stage). */
-int eng_sync_dir_nofail(struct eng *db);
 /* TSDB_ERR_IO once the engine has failed, else 0. */
 static inline int eng_check(struct eng *db)
 {
@@ -2641,6 +2639,11 @@ extern atomic_int wait_stall_ms;
 /* test hook: the merge thread's merges sleep this many ms (0: off) and then fail with TSDB_ERR_IO, like a merge
  * output that cannot be written (ENOSPC, EIO before it has a name): nothing is marked, the sources stay */
 extern atomic_int merge_fault_ms;
+/* the background merges' cap is per device (src/merge.c): its size, and a test hook that gives a volume a fake device */
+int merge_slot_limit(void);
+dev_t merge_dev_of(struct eng *db); /* the device a volume's merges are counted on (its directory's st_dev) */
+extern dev_t (*merge_test_dev)(struct eng *db);
+extern void (*_Atomic merge_test_busy)(void); /* test hook: called between a refused slot and the queue for one */
 size_t partition_part_count_locked(struct eng *db, int64_t partition);
 void db_parts_insert_locked(struct eng *db, part *p);
 void db_parts_remove_locked(struct eng *db, part *p);

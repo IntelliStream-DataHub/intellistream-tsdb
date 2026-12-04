@@ -279,6 +279,13 @@ static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint6
     if (rc)
         return rc;
     pthread_mutex_lock(&db->ret_lock);
+    /* again under the lock: the call this one waited for may have failed the engine (the directory fsync below), with
+     * ret_fd open and the name RETENTION not durable; a record written after that would be found by the next open
+     * although no call acknowledged it */
+    if ((rc = eng_check(db)) != 0) {
+        pthread_mutex_unlock(&db->ret_lock);
+        return rc;
+    }
     if (apply && eng_test_mutant != MUT_REPLICA_NO_POS /* planted: a replay appends again */ && record_off != db->ret_off) {
         pthread_mutex_unlock(&db->ret_lock);
         if (record_off > db->ret_off) {
@@ -303,7 +310,16 @@ static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint6
     if (db->ret_fd < 0) {
         bool existed = faccessat(db->dirfd, RET_FILE, F_OK, 0) == 0;
         db->ret_fd = openat(db->dirfd, RET_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-        if (db->ret_fd < 0 || (!existed && db->opt.fsync && tsdb_fsync(db->dirfd) != 0)) {
+        if (db->ret_fd < 0) {
+            pthread_mutex_unlock(&db->ret_lock);
+            return TSDB_ERR_IO;
+        }
+        /* The file's name must be durable before a record in it is acknowledged. The directory is shared with every
+         * other group-committed fsync of the engine, and the kernel reports a failed one once: a raw fsync here could
+         * take the report from another caller, or fail with nobody told (and the next call, finding ret_fd open,
+         * would skip the fsync and call the name durable). eng_sync_dir fails the engine and orders the callers. */
+        if (!existed && db->opt.fsync &&
+            eng_sync_dir(db, "fsync of the directory after making RETENTION") != 0) {
             pthread_mutex_unlock(&db->ret_lock);
             return TSDB_ERR_IO;
         }
