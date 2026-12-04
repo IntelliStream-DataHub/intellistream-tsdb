@@ -9876,15 +9876,19 @@ int main(int argc, char **argv)
     }
     /* a round of the older nemeses is 3 to 8 s. A longdown round holds the node down repl_retain_s + 4 to 10 s and then
      * waits for the snapshot, a rebuild round for the reset and the snapshot (measured: about 17 s at the default
-     * retain of 3 and about 12 s). The rounds pick a nemesis at random, so the honest round is the mean of the chosen
-     * ones, and the floor, as everywhere, a third of the honest rate (never below one fault). A list without these two
-     * keeps its 10 s. */
+     * retain of 3 and about 12 s). A kill2 round holds both nodes down for 5 s to a fifth of the run (60 s at most) and
+     * waits for the whole ISR (measured: 12 s in a run of 60 s), a slow one the same up to 30 s. The rounds pick a nemesis
+     * at random, so the honest round is the mean of the chosen ones, and the floor, as everywhere, a third of the honest
+     * rate (never below one fault). A list without these keeps its 10 s. */
     int per_round = 10;
-    if (nemeses & (N_LONGDOWN | N_REBUILD | N_R12 | N_R9 | N_R13 | N_BACKUP) || (r13_disks_on && (nemeses & N_DISKLOSS))) {
+    if (nemeses & (N_KILL2 | N_SLOW | N_LONGDOWN | N_REBUILD | N_R12 | N_R9 | N_R13 | N_BACKUP) ||
+        (r13_disks_on && (nemeses & N_DISKLOSS))) {
         int sum = 0, n = 0;
         for (int k = 0; k < nk; k++) {
             sum += kinds[k] == N_LONGDOWN ? (retain_eff > 0 ? retain_eff : 3) + 14
                  : kinds[k] == N_REBUILD  ? 12
+                 : kinds[k] == N_KILL2    ? (5000 + hold_hi(60000)) / 2000 + 5
+                 : kinds[k] == N_SLOW     ? (5000 + hold_hi(30000)) / 2000 + 3
                  : kinds[k] == N_ROTTHENM ? 15
                  : kinds[k] == N_ROTYOUNG ? 12
                  : (kinds[k] & (N_ROTPARITY | N_ROTCOLD)) ? 8
