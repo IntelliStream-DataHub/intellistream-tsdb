@@ -200,14 +200,18 @@ static int write_exact_fd(int fd, const void *buf, size_t len)
     return 0;
 }
 
-static int read_whole_fd(int fd, uint8_t **out, size_t *len_out)
+#define BKEXP_META_MAX (64ull << 20) /* TARGET, MANIFEST, v<N>.man, meta.snap: read whole, so bounded */
+
+/* Reads a whole regular file of at most `max` bytes. A WAL segment is bounded by its own manifest entry (`max` =
+ * its size, which bks_verify checked), never by the metadata cap: with a large flush.buffer.rows it is above 64 MiB. */
+static int read_whole_fd(int fd, uint64_t max, uint8_t **out, size_t *len_out)
 {
     *out = NULL;
     *len_out = 0;
     struct stat st;
     if (fstat(fd, &st) != 0)
         return TSDB_ERR_IO;
-    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20))
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max)
         return TSDB_ERR_CORRUPT;
     size_t sz = (size_t)st.st_size;
     uint8_t *buf = malloc(sz + 1);
@@ -259,7 +263,7 @@ static int target_read_at(int dirfd, uint8_t uuid_out[16])
     }
     uint8_t *buf = NULL;
     size_t len = 0;
-    int rc = read_whole_fd(fd, &buf, &len);
+    int rc = read_whole_fd(fd, BKEXP_META_MAX, &buf, &len);
     close(fd);
     if (rc)
         return rc;
@@ -456,7 +460,8 @@ static int open_key_parent(int root_fd, uint64_t xxh64_val, uint64_t size, int *
     return 0;
 }
 
-static int read_key_file(int root_fd, uint64_t xxh64_val, uint64_t size, uint8_t **out, size_t *len_out)
+static int read_key_file(int root_fd, uint64_t xxh64_val, uint64_t size, uint64_t max, uint8_t **out,
+                         size_t *len_out)
 {
     int pfd = -1;
     char base[64];
@@ -467,7 +472,7 @@ static int read_key_file(int root_fd, uint64_t xxh64_val, uint64_t size, uint8_t
     close(pfd);
     if (fd < 0)
         return (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
-    rc = read_whole_fd(fd, out, len_out);
+    rc = read_whole_fd(fd, max, out, len_out);
     close(fd);
     if (rc == 0 && (uint64_t)*len_out != size) {
         free(*out);
@@ -493,7 +498,7 @@ static int read_meta_snap(int root_fd, uint64_t backup_id, uint64_t expected_siz
     close(bk_fd);
     if (fd < 0)
         return (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
-    int rc = read_whole_fd(fd, out, len_out);
+    int rc = read_whole_fd(fd, BKEXP_META_MAX, out, len_out);
     close(fd);
     if (rc == 0 && (uint64_t)*len_out != expected_size) {
         free(*out);
@@ -840,7 +845,7 @@ static int materialize_wal_upto_p(int root_fd, int sfd, const struct bks_file_en
 
     uint8_t *buf = NULL;
     size_t len = 0;
-    int rc = read_key_file(root_fd, fe->xxh64, fe->size, &buf, &len);
+    int rc = read_key_file(root_fd, fe->xxh64, fe->size, fe->size, &buf, &len);
     if (rc)
         return rc;
 
@@ -1237,7 +1242,7 @@ int bkexport_run(const struct bkexport_opts *opts, struct bkexport_stats *stats_
 
         uint8_t *mtxt = NULL;
         size_t mlen = 0;
-        rc = read_key_file(root_fd, meta_fe->xxh64, meta_fe->size, &mtxt, &mlen);
+        rc = read_key_file(root_fd, meta_fe->xxh64, meta_fe->size, BKEXP_META_MAX, &mtxt, &mlen);
         if (rc != 0) {
             fprintf(stderr, "tsdb cluster backup export: reading volume %" PRId64 " META failed: %s\n", vols[i].volume,
                     tsdb_strerror(rc));
@@ -1250,7 +1255,7 @@ int bkexport_run(const struct bkexport_opts *opts, struct bkexport_stats *stats_
 
         uint8_t *mantxt = NULL;
         size_t manlen = 0;
-        rc = read_key_file(root_fd, man_fe->xxh64, man_fe->size, &mantxt, &manlen);
+        rc = read_key_file(root_fd, man_fe->xxh64, man_fe->size, BKEXP_META_MAX, &mantxt, &manlen);
         if (rc != 0) {
             fprintf(stderr, "tsdb cluster backup export: reading volume %" PRId64 " MANIFEST failed: %s\n",
                     vols[i].volume, tsdb_strerror(rc));
