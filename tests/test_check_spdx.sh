@@ -133,7 +133,9 @@ grep -q "no files to check" "$scratch/out" || bad "nothing to check: no message:
 # tools/check-version.sh has the same listing of the Cargo.lock files
 vt=$scratch/vt
 rm -rf "$vt"; mkdir -p "$vt"
-if (cd "$top" && git archive HEAD VERSION include/tsdb.h client connectors tools/check-version.sh tests/integration/rust/Cargo.lock) \
+# (a copy of the files, not git archive: inside the gate's own archive copy git would answer for the outer repository)
+if (cd "$top" && tar -c --exclude=target --exclude=node_modules --exclude=.git \
+    VERSION include/tsdb.h client connectors tools/check-version.sh tests/integration/rust/Cargo.lock) \
     2> /dev/null | tar -x -C "$vt" 2> /dev/null; then
     cp "$top/tools/check-version.sh" "$vt/tools/check-version.sh"
     mkdir -p "$vt/build"
@@ -156,7 +158,7 @@ PY
     [ $? != 0 ] || bad "check-version: a stale Cargo.lock in an ignored nested copy of the tree passed"
     grep -q "client/rust/Cargo.lock" "$scratch/out" || bad "check-version: no message about the stale lock: $(head -n 3 "$scratch/out")"
 else
-    echo "test_check_spdx: skipped the check-version part (git archive of the tree is not possible here)"
+    echo "test_check_spdx: skipped the check-version part (the files are not there)"
 fi
 
 [ $fail = 0 ] && echo "ok: check-spdx finds what it must"

@@ -226,26 +226,32 @@ short_hash() {
 GATE_DIR_GIVEN=1
 if [ -z "$GATE_DIR" ]; then
     GATE_DIR_GIVEN=0
+    # a --no-archive run (binaries of the working tree) has a directory of its own: an archive run refuses its manifest
     GATE_DIR="$REPO_ROOT/build-release/gates-$SHORT_COMMIT"
+    [ "$NO_ARCHIVE" != "1" ] || GATE_DIR="$GATE_DIR-noarchive"
 fi
 case "$GATE_DIR" in
     /*) ;;
     *) GATE_DIR="$(pwd)/$GATE_DIR" ;;
 esac
+# no trailing slash: `[ -L link/ ]` is false, and the check below that refuses a symlink would pass one
+strip_slashes() { local p=$1; while [ "${p%/}" != "$p" ] && [ "$p" != / ]; do p=${p%/}; done; printf '%s' "$p"; }
+GATE_DIR=$(strip_slashes "$GATE_DIR")
 
 META_FILE="$GATE_DIR/meta.env"
 MANIFEST_FILE="$GATE_DIR/manifest.tsv"
 LOGS_DIR="$GATE_DIR/logs"
 # The run scratch holds the outagefs control sockets of every node (<runs>/<id>.seedN/run.XXXXXX/nN.octl), and a unix
 # socket path stays below 108 bytes: a checkout under $HOME made every outagefs nemesis exit 2. Without --dir the
-# scratch therefore lives under a short path of its own (per repository and commit, so two checkouts of one commit
+# scratch therefore lives under a short path of its own (per repository, commit and gate directory, so two checkouts of one commit
 # never clean each other's runs); the manifest and the logs stay in the gate directory.
 if [ "$GATE_DIR_GIVEN" = 1 ]; then
     RUNS_DIR="$GATE_DIR/runs"
     RUNS_PARENT=""
 else
-    RUNS_PARENT=${RELEASE_RUNS_ROOT:-"/var/tmp/tsdb-rg-$(id -u)"}
-    RUNS_DIR="$RUNS_PARENT/$(short_hash "$REPO_ROOT $FULL_COMMIT")"
+    RUNS_PARENT=$(strip_slashes "${RELEASE_RUNS_ROOT:-"/var/tmp/tsdb-rg-$(id -u)"}")
+    # $GATE_DIR too: a --no-archive run beside an archive run of the same commit would clean the other's live runs
+    RUNS_DIR="$RUNS_PARENT/$(short_hash "$REPO_ROOT $FULL_COMMIT $GATE_DIR")"
 fi
 MANIFEST_LOCK="$GATE_DIR/.manifest.lock"
 PLAN_FILE=""
@@ -391,8 +397,9 @@ safe_id_name() {
     printf '%s' "$1" | tr '/:=,+' '_____'
 }
 
-# Attempt SEED of RUN_ID exited 1 and a person has understood why (a coverage check of the run itself, not a wrong
-# answer of tsdb): the row lets the run be run again. It stays in the manifest with its reason.
+# Attempt SEED of RUN_ID ended with a non-zero code and a person has understood why (exit 1: a coverage check of the run
+# itself, not a wrong answer of tsdb; exit 2 or another: the machine, repaired since): the row lets the run be run again,
+# also after three harness errors. It stays in the manifest with its reason.
 waive_attempt() {
     local rid=${WAIVE_SPEC%:*} seed=${WAIVE_SPEC##*:}
     case "$WAIVE_SPEC" in *:*) ;; *) die "--waive wants RUN_ID:SEED (got '$WAIVE_SPEC')" ;; esac
@@ -400,8 +407,8 @@ waive_attempt() {
     [ -n "$(printf '%s' "$WAIVE_REASON" | tr -d '[:space:]')" ] || die "--waive needs a reason"
     [ -f "$MANIFEST_FILE" ] || die "--waive: no manifest in $GATE_DIR"
     [ ! -L "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_LOCK" ] || die "gate state file must not be a symlink"
-    awk -F'\t' -v r="$rid" -v s="$seed" '$3 == r && $4 == s && $7 == 1 { f = 1 } END { exit !f }' "$MANIFEST_FILE" \
-        || die "--waive: the manifest has no attempt $rid seed $seed with exit 1"
+    awk -F'\t' -v r="$rid" -v s="$seed" '$3 == r && $4 == s && $7 ~ /^[0-9]+$/ && $7 != 0 { f = 1 } END { exit !f }' "$MANIFEST_FILE" \
+        || die "--waive: the manifest has no failed attempt (non-zero exit) $rid seed $seed"
     local reason
     reason=$(printf 'waive: %s' "$WAIVE_REASON" | tr '\t\r\n' '   ')
     local row
@@ -476,13 +483,21 @@ else
     BUILD_LOCK="$ARCHIVE_LOCK"
 fi
 
+# What every run needs: the soak's workload and checker is jepsen_cluster too (soak.sh refuses without it), so a stale or
+# missing one is made here for both.
+_rg_bins=(tsdbd tsdb jepsen_cluster libcrashfs.so liboutagefs.so)
+if [ -f "$SRC_DIR/tests/jepsen/clockjump.c" ]; then
+    _rg_bins+=(libclockjump.so)
+fi
 if [ "$MODE_SOAK" -eq 0 ]; then
     mkdir -p "$(dirname "$BUILD_LOCK")"
-    _rg_bins=(tsdbd tsdb jepsen_cluster libcrashfs.so liboutagefs.so)
-    if [ -f "$SRC_DIR/tests/jepsen/clockjump.c" ]; then
-        _rg_bins+=(libclockjump.so)
+    if [ "$MODE_STATUS" -eq 1 ]; then
+        # --status may run beside a running matrix and only needs jepsen_cluster for the plan: it never rebuilds a binary
+        # that exists (a lane may be running it); make is asked only where runs start
+        [ -x "$BUILD_BIN_DIR/jepsen_cluster" ] || run_with_lock "$BUILD_LOCK" build_bins_locked jepsen_cluster
+    else
+        run_with_lock "$BUILD_LOCK" build_bins_locked "${_rg_bins[@]}"
     fi
-    run_with_lock "$BUILD_LOCK" build_bins_locked "${_rg_bins[@]}"
 fi
 
 # A binary named in the environment is recorded with every attempt (args column) and such an attempt does not count.
@@ -532,7 +547,7 @@ if [ "$MODE_SOAK" -eq 1 ]; then
     fi
     if [ "$MODE_DRY_RUN" -eq 0 ] && [ "$MODE_STATUS" -eq 0 ]; then
         mkdir -p "$(dirname "$BUILD_LOCK")"
-        run_with_lock "$BUILD_LOCK" build_bins_locked tsdbd tsdb
+        run_with_lock "$BUILD_LOCK" build_bins_locked "${_rg_bins[@]}"
     fi
     printf 'soak:72h\tsoak\tbash %s\tsoak\tall\tall\t259200\tbuilt\t0\n' "$SOAK_SCRIPT" > "$PLAN_FILE"
 else
@@ -831,6 +846,20 @@ for cols in planned:
     next_seed = max_seed + 1 if att else base_seed
     items.append("ITEM\t" + action + "\t" + str(next_seed) + "\t" + "\t".join(cols))
 
+# An exit 1 of a jepsen or soak run that is no entry of this plan (recorded under a subset filter, whose run ids differ from
+# the full matrix's, or by --soak when this is the matrix and the other way round) is as much a failure of this commit:
+# the manifest is the commit's, not the plan's.
+planned_ids = {c[0] for c in planned}
+for rid in sorted(attempts):
+    if rid in planned_ids or not rid.startswith(("jc:", "soak:")):
+        continue
+    wv = waived.get(rid, {})
+    bad = [a for a in attempts[rid] if a["rc"] == 1 and a["seed"] not in wv]
+    if bad:
+        failed += 1
+        failed_details.append((rid, bad[0]["seed"], 1, bad[0]["log"],
+                               "exit 1 under another plan (a subset filter or --soak): waive it or fix and start a new commit"))
+
 print(f"SUMMARY\t{passed}\t{failed}\t{remaining}\t{len(planned)}")
 print(f"SHORT\t{short_runs}")
 print(f"IGNORED\t{ignored}")
@@ -908,16 +937,22 @@ if [ "$MODE_DRY_RUN" -eq 1 ]; then
 fi
 
 # Initialize gate directory securely (private mode 0700, refuse symlinks or foreign ownership) and bind commit metadata.
+my_uid=$(id -u)
+check_gate_dirs() { # checks those that exist; with "all" each must
+    local _gd _gd_uid
+    for _gd in "$GATE_DIR" "$LOGS_DIR" ${RUNS_PARENT:+"$RUNS_PARENT"} "$RUNS_DIR"; do
+        [ "${1:-}" = all ] || [ -e "$_gd" ] || [ -L "$_gd" ] || continue
+        [ -d "$_gd" ] && [ ! -L "$_gd" ] || die "gate directory $_gd must be a real directory (not a symlink)"
+        _gd_uid=$(stat -c %u "$_gd" 2>/dev/null || stat -f %u "$_gd" 2>/dev/null || echo "")
+        [ "$_gd_uid" = "$my_uid" ] || die "gate directory $_gd is owned by uid '${_gd_uid}', expected uid $my_uid"
+    done
+}
+check_gate_dirs # before anything is made in one of them
 (
     umask 077
     mkdir -p "$GATE_DIR" "$LOGS_DIR" "$RUNS_DIR"
 )
-my_uid=$(id -u)
-for _gd in "$GATE_DIR" "$LOGS_DIR" ${RUNS_PARENT:+"$RUNS_PARENT"} "$RUNS_DIR"; do
-    [ -d "$_gd" ] && [ ! -L "$_gd" ] || die "gate directory $_gd must be a real directory (not a symlink)"
-    _gd_uid=$(stat -c %u "$_gd" 2>/dev/null || stat -f %u "$_gd" 2>/dev/null || echo "")
-    [ "$_gd_uid" = "$my_uid" ] || die "gate directory $_gd is owned by uid '${_gd_uid}', expected uid $my_uid"
-done
+check_gate_dirs all
 for _gf in "$META_FILE" "$MANIFEST_FILE" "$MANIFEST_LOCK"; do
     [ ! -L "$_gf" ] || die "gate state file $_gf must not be a symlink"
 done
@@ -961,7 +996,7 @@ EXEC_LIST=$(printf '%s\n' "$SUMMARY_OUT" | awk -F'\t' -v resume="$MODE_RESUME" '
 while IFS=$'\t' read -r _tag action _seed rid _rest; do
     case "$action" in
         VIOLATION) echo "release-gates: not running again: $rid (an attempt exited 1; --status names it, --waive clears a coverage failure)" >&2 ;;
-        GIVEUP) echo "release-gates: not running again: $rid (3 failed attempts)" >&2 ;;
+        GIVEUP) echo "release-gates: not running again: $rid (3 failed attempts; after repairing the cause: --waive $rid:SEED \"why\")" >&2 ;;
     esac
 done < <(printf '%s\n' "$SUMMARY_OUT")
 
@@ -971,6 +1006,20 @@ if [ "$MODE_RESUME" -eq 1 ]; then
         echo "release-gates: skip (already passed): $rid"
     done < <(printf '%s\n' "$SUMMARY_OUT")
 fi
+
+# A suite gate's make, for a background job (it execs). The targets take the server, the CLI and the length of their jepsen
+# runs from the environment, and the manifest records a suite gate as a pass of the commit without any of them: they run
+# on the binaries they build and at their own length, whatever this runner was given for its jepsen runs.
+suite_make() { # TARGET
+    local v
+    for v in $(compgen -e); do
+        case "$v" in
+            JEPSEN_DIR|JEPSEN_CLUSTER_DIR) ;; # where they write
+            TSDBD|TSDBD_L2|TSDB_CLI|SECONDS|RELEASE_SECONDS|JEPSEN_*|ORACLE_*) unset "$v" ;;
+        esac
+    done
+    exec make -C "$SRC_DIR" B="$MAKE_B" "$1"
+}
 
 # Run suite gates and soak sequentially first; queue jepsen runs in parallel lanes.
 SUITE_FAILED=0
@@ -994,26 +1043,26 @@ while IFS=$'\t' read -r _tag action run_seed run_id kind args_disp nem geom wl s
                 SEQ_CHILD_PID=""
                 ;;
             gate:make-test)
-                make -C "$SRC_DIR" B="$MAKE_B" test >"$log_path" 2>&1 &
+                suite_make test >"$log_path" 2>&1 &
                 SEQ_CHILD_PID=$!
                 wait "$SEQ_CHILD_PID" || rc=$?
                 SEQ_CHILD_PID=""
                 ;;
             gate:make-upgrade-test)
-                make -C "$SRC_DIR" B="$MAKE_B" upgrade-test >"$log_path" 2>&1 &
+                suite_make upgrade-test >"$log_path" 2>&1 &
                 SEQ_CHILD_PID=$!
                 wait "$SEQ_CHILD_PID" || rc=$?
                 SEQ_CHILD_PID=""
                 ;;
             gate:make-runbook-test)
-                make -C "$SRC_DIR" B="$MAKE_B" runbook-test >"$log_path" 2>&1 &
+                suite_make runbook-test >"$log_path" 2>&1 &
                 SEQ_CHILD_PID=$!
                 wait "$SEQ_CHILD_PID" || rc=$?
                 SEQ_CHILD_PID=""
                 ;;
             gate:make-alert-test)
                 # the PromQL unit tests must run (promtool or the local Prometheus image): never a skipped pass
-                REQUIRE_PROMETHEUS=1 make -C "$SRC_DIR" B="$MAKE_B" alert-test >"$log_path" 2>&1 &
+                REQUIRE_PROMETHEUS=1 suite_make alert-test >"$log_path" 2>&1 &
                 SEQ_CHILD_PID=$!
                 wait "$SEQ_CHILD_PID" || rc=$?
                 SEQ_CHILD_PID=""
@@ -1039,7 +1088,7 @@ while IFS=$'\t' read -r _tag action run_seed run_id kind args_disp nem geom wl s
         mkdir -p "$SOAK_DIR"
         env B="$BUILD_BIN_DIR" TSDBD="$TSDBD_BIN" TSDB_CLI="$TSDB_CLI_BIN" \
             SOAK_DIR="$SOAK_DIR" SOAK_SEED="$run_seed" \
-            bash "$SRC_DIR/tests/cluster/soak.sh" >"$log_path" 2>&1 &
+            bash "$SRC_DIR/tests/cluster/soak.sh" --dir "$SOAK_DIR" --bin "$JEPSEN_BIN" >"$log_path" 2>&1 &
         SEQ_CHILD_PID=$!
         wait "$SEQ_CHILD_PID" || rc=$?
         SEQ_CHILD_PID=""

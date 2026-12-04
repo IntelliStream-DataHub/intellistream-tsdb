@@ -943,7 +943,8 @@ cgroup, so `nice` does not keep your work out of its way.
   `tests/test_clock.c`; P4), `tools/check-alerts.sh` (`dist/alerts/tsdb-cluster.rules.yml`, `tests/alerts/`), and
   `tools/release-gates.sh` (single-commit manifest runner + `--soak`; P6; an exit 1 of a jepsen or soak run is never rerun and
   stays failed until `--waive`d, a pass needs the planned `--seconds` and no `TSDBD`/`TSDB_CLI` override, run scratch under a short
-  `/var/tmp/tsdb-rg-<uid>` path for the outagefs sockets; `tests/test_release_gates.sh`, section (e) on a stub repository).
+  `/var/tmp/tsdb-rg-<uid>` path for the outagefs sockets, an exit 1 under any run id of the manifest fails every later `--status`, three harness
+  errors lock a run until `--waive`; `tests/test_release_gates_rules.sh` (in `make test`) on a stub repository, `tests/test_release_gates.sh` the real runs).
 - `tools/`: CLI and benchmarks. `tests/`: tests; `tests/jepsen/`: the
   fault-injection harness and the `crashfs` LD_PRELOAD power-loss simulator.
 
