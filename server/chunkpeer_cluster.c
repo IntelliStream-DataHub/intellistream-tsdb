@@ -1742,12 +1742,13 @@ static bool rec_op_local_exists(void *arg, uint32_t volume, const uint8_t oid[16
     if (be) {
         int nst = chunk_be_nstores(be);
         for (int i = 0; i < nst && !exists; i++) {
-            chunk_store *st = chunk_be_store(be, i);
+            chunk_store *st = chunk_be_store_ref(be, i);
             if (!st)
                 continue;
             chunk_listed cl;
             if (chunk_store_list_one(st, volume, oid, pos, false, &cl) == 0)
                 exists = true;
+            chunk_store_unref(st);
         }
     }
     chunksrv_cluster_release();

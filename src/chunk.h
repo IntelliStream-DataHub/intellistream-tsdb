@@ -266,7 +266,9 @@ int chunk_be_open2(chunk_backend **out, const char *const *paths, int n, const u
 int chunk_be_open(chunk_backend **out, const char *const *paths, int n, const uint8_t *ids);
 void chunk_be_close(chunk_backend *be);
 int chunk_be_nstores(const chunk_backend *be);
-chunk_store *chunk_be_store(chunk_backend *be, int i); /* NULL while DOWN */
+/* NULL while DOWN. No reference: only where no disk can go meanwhile (an open, a test). A server's thread takes
+ * chunk_be_store_ref: a disk that is taken out or replaced has its store freed once nobody holds it. */
+chunk_store *chunk_be_store(chunk_backend *be, int i);
 int chunk_be_store_state(const chunk_backend *be, int i); /* CHUNK_STORE_*; -1 for an index out of range */
 uint64_t chunk_be_stall_gen(const chunk_backend *be);     /* monotonic counter incremented on DOWN_STALLED transitions */
 /* Transitions store i from UP or REPLACING to DOWN_IOERR or DOWN_STALLED at runtime (R15 D8). Safe against concurrent

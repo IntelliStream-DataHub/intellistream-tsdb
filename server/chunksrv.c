@@ -752,11 +752,12 @@ chunk_backend *chunksrv_backend(struct chunksrv *cs) { return cs->be; }
 int chunksrv_check_owner(struct chunksrv *cs, const uint8_t cluster[16], uint32_t node, char *err, size_t errlen)
 {
     for (int i = 0; cs->be && i < cs->n; i++) {
-        chunk_store *st = chunk_be_store(cs->be, i);
+        chunk_store *st = chunk_be_store_ref(cs->be, i);
         if (!st)
             continue;
         chunk_store_owner o;
         chunk_store_get_owner(st, &o);
+        chunk_store_unref(st);
         if (chunksrv_mutant == CS_MUT_STOREFOREIGN) /* planted: any store is taken */
             continue;
         char want[33], have[33];
@@ -1145,8 +1146,10 @@ void chunksrv_get_stats(struct chunksrv *cs, struct chunksrv_stats *st)
 static bool any_unsure(struct chunksrv *cs, uint32_t volume)
 {
     for (int i = 0; i < cs->n; i++) {
-        chunk_store *st = chunk_be_store(cs->be, i);
-        if (st && chunk_store_epoch_unsure(st, volume))
+        chunk_store *st = chunk_be_store_ref(cs->be, i); /* a disk may be replaced meanwhile */
+        bool unsure = st && chunk_store_epoch_unsure(st, volume);
+        chunk_store_unref(st);
+        if (unsure)
             return true;
     }
     return false;
@@ -1464,8 +1467,9 @@ static void do_list(struct chunksrv *cs, const struct cs_req *r, cs_reply_fn rep
             for (size_t j = 0; j < k; j++) {
                 const chunk_listed *nm = &lv.v[i + j];
                 chunk_listed full, *c = &full;
-                chunk_store *st = chunk_be_store(cs->be, nm->store);
+                chunk_store *st = chunk_be_store_ref(cs->be, nm->store);
                 int lr = st ? chunk_store_list_one(st, r->volume, nm->oid, nm->pos, false, c) : TSDB_ERR_UNAVAILABLE;
+                chunk_store_unref(st);
                 if (lr != 0) { /* removed since the names were read (ABSENT), or the store went */
                     memset(c, 0, sizeof *c);
                     memcpy(c->oid, nm->oid, 16);

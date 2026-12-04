@@ -2267,11 +2267,14 @@ int chunk_be_raw_store_count(const chunk_backend *be)
         return 0;
     int n = atomic_load_explicit(&be->n, memory_order_acquire);
     int cnt = 0;
+    pthread_mutex_t *mu = &((chunk_backend *)be)->st_mu; /* a store leaves its slot under it, and is freed after that */
+    pthread_mutex_lock(mu);
     for (int i = 0; i < n; i++) {
-        chunk_store *st = atomic_load_explicit(&be->st[i], memory_order_acquire);
+        chunk_store *st = atomic_load_explicit(&be->st[i], memory_order_relaxed);
         if (st && st->raw)
             cnt++;
     }
+    pthread_mutex_unlock(mu);
     return cnt;
 }
 

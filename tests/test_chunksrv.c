@@ -49,7 +49,7 @@ int main(void)
 #include "chunksrv.h"
 #include "peerlink.h"
 
-static int fails;
+static atomic_int fails; /* test threads check too */
 static bool quick;
 static bool net_only;          /* --net: test_net alone */
 static const char *check_name; /* --check LEVEL */
@@ -484,6 +484,85 @@ static void test_put_read(void)
     struct chunksrv_stats sst;
     chunksrv_get_stats(cs, &sst);
     CHECK(sst.puts_ok == 4 && sst.malformed == sizeof junk);
+    chunksrv_close(cs);
+}
+
+/* A disk is taken out and comes back while requests run: each holds the store it works on, so none works on a freed one (it
+ * did: TSan, test_cluster diskout, and here; a plain run or ASan hardly ever sees it), and at the end every chunk is listed. */
+static struct {
+    struct chunksrv *cs;
+    atomic_int stop;
+    atomic_long reqs;
+} churn;
+
+static void *churn_main(void *arg)
+{
+    const cdata *c = arg;
+    cap cp = {0};
+    while (!atomic_load(&churn.stop)) {
+        struct cs_req r = {.rid = 1, .op = CS_OP_LIST, .volume = c->m.volume, .epoch = 3, .len = 50};
+        CHECK(fake_req(churn.cs, &r, &cp) == 0);
+        req_of(&r, CS_OP_READ, c, 3);
+        r.len = 100;
+        int rc = fake_req(churn.cs, &r, &cp); /* its store may be away right now */
+        CHECK(rc == 0 || rc == TSDB_ERR_UNAVAILABLE || rc == TSDB_ERR_NOTFOUND);
+        atomic_fetch_add(&churn.reqs, 1);
+    }
+    free(cp.body);
+    return NULL;
+}
+
+static void test_store_churn(void)
+{
+    char dir[PATH_MAX], s0[PATH_MAX + 16], s1[PATH_MAX + 16], err[256];
+    fresh("churn", dir, sizeof dir);
+    mkstore(dir, 0, 7, true, s0, sizeof s0);
+    mkstore(dir, 1, 7, true, s1, sizeof s1);
+    const char *pp[2] = {s0, s1};
+    struct chunksrv *cs = churn.cs = chunksrv_open(pp, 2, err, sizeof err);
+    CHECK(cs != NULL);
+    if (!cs)
+        return;
+    chunk_backend *be = chunksrv_backend(cs);
+    cdata c;
+    enum { NC = 20 };
+    for (int i = 0; i < NC; i++) {
+        if (i)
+            cdata_free(&c);
+        cdata_make(&c, 3, (unsigned)i % 5, 4096, 30000, 900 + (uint64_t)i);
+        chunk_ident id = {.volume = c.m.volume, .pos = c.m.pos};
+        memcpy(id.vuuid, c.m.vuuid, 16);
+        memcpy(id.oid, c.m.oid, 16);
+        CHECK(chunk_be_put(be, i & 1, &id, &c.m.g, 3, c.cells, c.sums) == 0);
+    }
+    pthread_t th[3];
+    for (int i = 0; i < 3; i++)
+        CHECK(pthread_create(&th[i], NULL, churn_main, &c) == 0);
+    int rounds = 0;
+    for (; rounds < 150; rounds++) {
+        CHECK(chunk_be_mark_lost(be, 1) == 0);
+        chunk_be_release_down(be, 1);
+        chunk_store *ns = NULL;
+        int rc = CHUNK_ERR_BUSY;
+        for (int k = 0; k < 20000 && rc == CHUNK_ERR_BUSY; k++) /* held by a request for a moment */
+            if ((rc = chunk_store_prepare_attach(s1, NULL, NULL, NULL, 0, &ns)) == CHUNK_ERR_BUSY)
+                usleep(500);
+        CHECK(rc == 0);
+        if (rc != 0 || chunk_be_install_attached(be, 1, s1, ns) != 0)
+            break;
+        chunk_be_set_lost(be, 1, false);
+        usleep(1000);
+    }
+    CHECK(rounds == 150);
+    atomic_store(&churn.stop, 1);
+    for (int i = 0; i < 3; i++)
+        pthread_join(th[i], NULL);
+    cap cp = {0};
+    struct cs_req r = {.rid = 1, .op = CS_OP_LIST, .volume = c.m.volume, .epoch = 3, .len = 50};
+    CHECK(fake_req(cs, &r, &cp) == 0 && cp.body_len >= 5 && (cp.body[0] | cp.body[1] << 8) == NC);
+    free(cp.body);
+    cdata_free(&c);
+    printf("  churn: %ld rounds of requests while a store went and came %d times\n", atomic_load(&churn.reqs), rounds);
     chunksrv_close(cs);
 }
 
@@ -2723,6 +2802,7 @@ int main(int argc, char **argv)
     test_unsure();
     test_unsure_two();
     test_list_copies();
+    test_store_churn();
     test_bounds();
     test_owner();
     test_crashfs();

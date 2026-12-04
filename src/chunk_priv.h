@@ -213,7 +213,7 @@ int chunk_be_pos_store(const chunk_backend *be, const uint8_t oid[16], unsigned 
 /* The fence before a put, a delete or a heal at epoch e (refused below it, raised above it). */
 int chunk_be_prepare(chunk_backend *be, uint32_t volume, uint64_t e);
 /* The store i if it is open (UP or REPLACING), else NULL. */
-chunk_store *chunk_be_open_store(const chunk_backend *be, int i);
+chunk_store *chunk_be_open_store(const chunk_backend *be, int i); /* as chunk_be_store: no reference */
 /* The raw store pointer at index i regardless of state (NULL only if never opened); for replace/scrub checks. */
 chunk_store *chunk_be_raw_store(const chunk_backend *be, int i);
 /* Opens a store as chunk_store_open does, without the log lines of its refusals (the backend logs one line). */

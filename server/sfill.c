@@ -327,6 +327,9 @@ void sfill_set_store_allow(sfill_store_allow_fn fn)
 }
 
 /* Open a local chunk writer for `(id, obj)` at `obj->writer_epoch`, fenced at `fence_epoch`. */
+/* *st_out is the caller's reference (SF_STORE): the read-back after the commit, when the writer's own is gone, needs it. */
+static void sf_store_drop(chunk_store **st) { chunk_store_unref(*st); }
+#define SF_STORE __attribute__((cleanup(sf_store_drop)))
 static int open_local_writer(chunk_backend *be, const chunk_ident *id, const struct sfill_obj *obj,
                              uint64_t fence_epoch, int target_store, chunk_store **st_out, chunk_wr **w_out)
 {
@@ -374,12 +377,14 @@ static int open_local_writer(chunk_backend *be, const chunk_ident *id, const str
             idx = base; /* preserve original fallback to base store when no non-draining UP/REPLACING store exists */
         }
     }
-    chunk_store *st = chunk_be_open_store(be, idx);
+    chunk_store *st = chunk_be_store_ref(be, idx);
     if (!st)
         return TSDB_ERR_UNAVAILABLE;
     rc = chunk_wr_open_heal(st, id, &obj->g, obj->writer_epoch, fe, w_out);
-    if (rc != 0)
+    if (rc != 0) {
+        chunk_store_unref(st);
         return rc;
+    }
     *st_out = st;
     return 0;
 }
@@ -402,7 +407,7 @@ static int try_copy_from_prev(struct sfill *sf, struct sfill_task *t, chunk_back
     if (!buf)
         return SFILL_OBJ_FAILED;
 
-    chunk_store *st = NULL;
+    chunk_store *st SF_STORE = NULL;
     chunk_wr *w = NULL;
     int rc = open_local_writer(be, id, obj, vol_epoch, t->target_store, &st, &w);
     if (rc != 0) {
@@ -495,7 +500,7 @@ static int decode_from_survivors(struct sfill *sf, struct sfill_task *t, chunk_b
     if (target_cells == 0 || target_base + target_cells > obj->nsums)
         return SFILL_OBJ_CORRUPT;
 
-    chunk_store *st = NULL;
+    chunk_store *st SF_STORE = NULL;
     chunk_wr *w = NULL;
     int orc = open_local_writer(be, id, obj, vol_epoch, t->target_store, &st, &w);
     if (orc != 0)
