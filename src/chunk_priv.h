@@ -53,6 +53,26 @@ bool chunk_store_epoch_unsure(chunk_store *st, uint32_t volume);
  * D9); else EPOCH is at least e, durably, when it returns 0. */
 int chunk_store_see(chunk_store *st, uint32_t volume, uint64_t e);
 void chunk_store_test_fail(chunk_store *st);                    /* test hook: the store failed in service */
+/* raw: byte offset of piece 0's record header */
+int chunk_store_test_rec_offset(chunk_store *st, const chunk_ident *id, uint64_t *off_out);
+/* raw: where a fence copy's record lies, and deleting it alone */
+int chunk_store_test_epoch_offset(chunk_store *st, uint32_t volume, unsigned copy, uint64_t *off_out);
+int chunk_store_test_epoch_cut(chunk_store *st, uint32_t volume, unsigned copy);
+int chunk_store_test_put_other_epoch(chunk_store *st, uint32_t volume, unsigned ver);
+/* Test hook: the next open of a raw store runs out of memory after the device is open, at its struct (1), its path (2)
+ * or its volumes (3); once. */
+void chunk_store_test_raw_nomem(int step);
+/* raw: the device's live payload bytes, measured now */
+int chunk_store_test_live_bytes(chunk_store *st, uint64_t *live_out);
+/* raw: collect segments now (the collector drops records that fail their digest); damaged = how many it dropped */
+int chunk_store_test_gc(chunk_store *st, uint64_t *damaged_out);
+/* raw: the saved catalog: delete a part (-1: all) and do not save it at close; how many parts are on the device */
+int chunk_store_test_cat_drop(chunk_store *st, int part);
+int chunk_store_test_cat_parts(chunk_store *st, unsigned *n_out);
+/* raw: device reads since the open */
+int chunk_store_test_device_reads(chunk_store *st, uint64_t *reads_out);
+/* raw: deletes one piece of a chunk alone */
+int chunk_store_test_cut_piece(chunk_store *st, const chunk_ident *id, uint32_t piece);
 int chunk_store_test_flip(chunk_store *st, const chunk_ident *id); /* test hook: one byte of the first cell flipped */
 
 /* A backend's lazy joinable I/O worker pool (chunkread.c), torn down in chunk_be_close. */
@@ -132,6 +152,9 @@ int chunk_be_add_store(chunk_backend *be, const char *path, const uint8_t *expec
                        bool replacing);
 int chunk_be_add_lost(chunk_backend *be, const char *path);
 int chunk_be_fence_store(chunk_backend *be, int index);
+/* chunk_be_see_epoch(), which returns the first error of any store, with what each store said: rcs[i] for i < nrcs, 0 for
+ * a store that is not open or had failed before. A caller that judges the stores must not take the one for the other. */
+int chunk_be_see_epoch_each(chunk_backend *be, uint32_t volume, uint64_t e, int *rcs, int nrcs);
 /* Like chunk_be_see_epoch(), for chunk_be_install_attached(): `ns` already holds `(volume, e)` durably on disk, so
  * having zero other open healthy stores in `be` (e.g. first adopted store into an all-NULL backend) still raises the
  * in-memory fence without returning TSDB_ERR_IO; any real error on an existing open healthy store still fails. */

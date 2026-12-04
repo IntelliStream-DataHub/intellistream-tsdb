@@ -339,7 +339,10 @@ static int try_lock_disk(const char *path, int *fd_out, char *err, size_t errlen
                  (flags & O_DIRECTORY) ? "directory" : "raw device", strerror(errno));
         return -1;
     }
-    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    /* A raw device or image: udevd holds a shared flock for a moment on a device it probes after a close (a restart of
+     * tsdbd, a fresh `tsdb disk init`), so the same bounded retry as the store's own open (half a second at most, and
+     * only a lock that stays is "open elsewhere"). A directory is locked once. */
+    while ((flags & O_DIRECTORY) ? flock(fd, LOCK_EX | LOCK_NB) != 0 : chunk_raw_flock_ex(fd, true) != 0) {
         if (errno == EINTR)
             continue;
         int e = errno;
@@ -1609,7 +1612,24 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
 
         disk_meta dm;
         int rc = disk_load(d->path, &dm);
-        if (rc == TSDB_ERR_NOTFOUND) {
+        /* A known raw store whose superblocks or DISK record cannot be read (a wiped drive that enumerates, both
+         * copies damaged, a drive that returns EIO) is that store missing, as a path that is gone is: its replicas and
+         * the vote of this server must not go with it (E57, E58). Not when the device cannot be opened for a reason
+         * that is the operator's (permissions, held by another program): that stays a refusal to start. Any other
+         * failure of the open (ENXIO, EIO, ENODEV: a drive the kernel took offline keeps its node for a while) is the
+         * drive dying, which is what the DOWN state is for. */
+        bool raw_unreadable = false;
+        if ((rc == TSDB_ERR_CORRUPT || rc == TSDB_ERR_IO) && !dedup_is_dir[i] && chunk_raw_is_path(d->path) &&
+            known_find_path(d->path)) {
+            int ofd = open(d->path, O_RDONLY | O_CLOEXEC);
+            if (ofd >= 0) {
+                close(ofd);
+                raw_unreadable = true;
+            } else if (errno != EACCES && errno != EPERM && errno != EBUSY) {
+                raw_unreadable = true;
+            }
+        }
+        if (rc == TSDB_ERR_NOTFOUND || raw_unreadable) {
             if (d->is_dir) {
                 /* E58: never let tsdb_open() create a fresh root database on an unmounted --dir mount point. */
                 snprintf(err, errlen,
@@ -1627,7 +1647,7 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
                 return -1;
             }
 #ifdef TSDB_TEST_HOOKS
-            if (G.mutant == DISKS_MUT_MISSINGASNEW) {
+            if (G.mutant == DISKS_MUT_MISSINGASNEW && !raw_unreadable) {
                 /* Planted bug: treat a known missing store as brand new by re-initialising DISK. */
                 char why[256];
                 if (disk_init2(d->path, kd->disk_class, NULL, (kd->uses & META_DISK_USE_CHUNK) != 0, &dm, why,
@@ -1651,8 +1671,12 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
             d->sync_us = kd->sync_us;
             char hex[33];
             chunk_oid_hex(kd->store_id, hex);
-            fprintf(stderr, "tsdbd: disks: %s: known store %s is missing (no %s), reporting DOWN\n", d->path, hex,
-                    DISK_META_FILE);
+            if (raw_unreadable)
+                fprintf(stderr, "tsdbd: disks: %s: known store %s cannot be read (%s), reporting DOWN\n", d->path,
+                        hex, tsdb_strerror(rc));
+            else
+                fprintf(stderr, "tsdbd: disks: %s: known store %s is missing (no %s), reporting DOWN\n", d->path,
+                        hex, DISK_META_FILE);
             G.ndisks++;
             continue;
         }

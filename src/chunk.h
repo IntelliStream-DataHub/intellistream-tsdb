@@ -280,6 +280,8 @@ int chunk_be_set_down(chunk_backend *be, int i, int reason);
  * Returns 1 if it transitioned from UP, 0 otherwise. */
 int chunk_be_mark_down(chunk_backend *be, int i, const chunk_store *expected, int state);
 uint64_t chunk_be_epoch(chunk_backend *be, uint32_t volume);
+/* A live store holds a fence of the volume below e (a raise refused for room): see_epoch must be asked again. */
+bool chunk_be_epoch_lags(chunk_backend *be, uint32_t volume, uint64_t e);
 /* A request showed epoch e: the fence is at least e, durable in every store before it returns. If a store fails to
  * store it, the first such error is returned even though the others hold it (the fence is in memory and in the stores
  * that succeeded; the caller retries or reopens: a failed store acknowledges nothing, so it is skipped from then on).

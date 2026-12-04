@@ -21,7 +21,23 @@ triples/versions). Carry data over in a maintenance window: export standalone da
   `src/disk.c`, `tools/tsdb-cli.c`).** EC chunk stores now run directly on raw block devices (`/dev/sdX`,
   `/dev/nvmeXn1`, `/dev/disk/by-id/...`) and host-managed SMR / ZNS zoned drives with direct I/O, BLAKE3 integrity,
   foreign-signature protection (`--force` to override), zone-aware sequential writes with `BLKRESETZONE` GC, raw group
-  commit, zero-copy pooled I/O, parallel direct encode, and parallel degraded decode.
+  commit, zero-copy pooled I/O, parallel direct encode, and parallel degraded decode. A raw store keeps each volume's
+  epoch fence as two records, both written at every raise (one missing, damaged or out of step opens the volume unsure
+  and refuses puts and deletes until the metadata group's epoch is given, so a crash that loses the newest record never
+  gives an older fence back, also after a clean close and a reopen: a log walk that dropped a record writes a store mark
+  that every volume must be raised past; a store with the single-record fences of an earlier build is refused with a line naming
+  both versions), writes fences past the put
+  line so that a full store can still raise one before the delete that frees space, reports itself full where puts
+  stop (a refused put leaves the disk UP), repairs damaged cells (replace-puts), and keeps the pieces of a chunk above
+  64 MiB when a rewrite fails. A record that the store's own segment collector drops for failing its digest is reported
+  to the scrub as damaged, so that it is repaired from parity (it used to vanish from the store's view and wait for a
+  restart). The open reads no chunk header after a clean close (the saved catalog is kept in as many parts as it needs, also on a store that has
+  reached its put line, and the headers it misses are read in disk order): a restart of a server with millions of chunks on an HDD no longer
+  waits for one random read per chunk. One unreadable chunk header is one chunk to refill, not a store that refuses
+  to open. A known raw disk that came back blank or with damaged superblocks is reported DOWN, and the server starts and
+  serves (it refused to start); `tsdb disk init --raw --force` refuses an image that a process has open; a short
+  shared lock of udevd on a device no longer fails the start with "open elsewhere". A raw disk that the open refuses (another
+  store or database, another version, a damaged META) is not written to at all.
 
 - **Client-to-server & peer RDMA verbs transport (`client/tsdb_rdma.[ch]`, `server/plrdma.[ch]`, `server/tsdbd.c`).**
   Adds optional InfiniBand / RoCE RDMA verbs transport for both peer replication (`--peer-rdma auto`, `--peer-rdma-pool-mb`,

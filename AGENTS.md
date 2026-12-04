@@ -500,6 +500,73 @@ cgroup, so `nice` does not keep your work out of its way.
   path for a store known to be down (its index stays; named stores must open). `tests/test_chunk.c` (exhaustive damage patterns for every geometry, power loss and EIO under crashfs, mutants
   via `--mutant nosums|nofence|eof|settings|nosync|epochnosync`), `tests/fuzz/fuzz_chunk.c`, `tests/fuzz/fuzz_ec.c`.
   The embedded bindings copy `src/*.c`: the files build without `TSDB_EC` (`chunk_encode` then says `TSDB_ERR_INVALID`).
+- `src/chunkstore_raw.[ch]`, `src/rawcs/` (raw block-device and image chunk stores; the rawcs log is vendored from
+  intellistream-objects and edited here only for `cs_repair_system`, `cs_repair_catalog` and `cs_iterate_index` in `cs.h` and `cs_dev.c`: a re-copy from upstream
+  must carry it over, or `chunkstore_raw.c` stops linking): a volume's fence is two records (`TSDBEPO2`, ids
+  `TSDB_EPO2` + copy, a generation each; records of another version are refused at open, naming both), and EVERY
+  raise writes both, the older copy first and each synced: replay takes a record with a bad payload at the end of the log
+  for an ordinary torn tail and reports nothing, so with one record per raise the newest fence could be lost silently
+  (a crash image with rot in it). The volume opens sure only with two valid copies of one epoch; one copy missing or
+  damaged, the two apart, no fence at all beside data, or a log walk that dropped a record opens it unsure
+  (`CHUNK_ERR_EPOCH_UNSURE` until `chunk_store_raise` writes both copies), and a failed open never follows from one bad
+  copy (an unreadable sector is a bad copy). "A log walk dropped a record" lasts: that open writes the store's unsure
+  mark (`TSDBUNS1`, a sequence one above any it can see, before anything else is done) and every fence record carries
+  the mark in force when a raise wrote it, so a volume is sure only with two valid copies of one epoch that carry the
+  current mark (a clean close and a reopen walk nothing and change none of this); a volume the index does not name
+  (its records went with the damage) is unsure too while a mark is in force (`chunk_store_epoch_unsure`, and `vol_get`
+  creates it without the mark), until `chunk_store_raise`. Open: a crash between the walk and the mark's record, and
+  the mark's own record rotted at the very end of the log with no volume raised since. A refusal for room leaves the
+  volume's epoch as it was in memory (at most the first copy on disk): `chunk_be_see_epoch` and `cs_see` ask again
+  while a live store's epoch is below the one asked (`chunk_be_epoch_lags`), the backend's own memory proves nothing
+  about the disks. The start's preflight looks for fence records of another version in a raw store
+  (`chunk_raw_check_epoch_versions`), as for a directory store's EPOCH. A store is judged before anything is written: META
+  and the fence versions lie in the log, and a writable `cs_open` writes by itself (its epoch's root, a superblock, a
+  segment header, a collection), so `chunk_raw_open` opens the device read-only first (`raw_check_store`, the caller's
+  `accept` on META: version, store id, database id), under the flock, and only then for writing; a refused store keeps
+  every byte (`test_rawdisk` 6i, 6p), and an open given up later (out of memory) is `chunk_raw_abandon`, never a close, which
+  saves a catalog and a checkpoint. Any other writable open of the device (`raw_sys_write`: the DISK record of a disk
+  that is bound or adopted) walks the log in the store's place and must write the unsure mark for what it finds
+  (`raw_mark_if_hurt`, 6r). Where one call raises several stores, each is judged by its own answer and state
+  (`chunk_be_see_epoch_each`, `cs_see_raise`, `cs_report_failed`), never by the call's one code, and a store still unsure
+  at the epoch asked has refused the raise. Fences, META and DISK records are written with `cs_repair_system` (past the put line, like a
+  tombstone): a full store must still raise a fence before the delete that frees space; a refusal for room
+  (`CHUNK_ERR_FULL`) wrote nothing and never calls `store_fail`, and `cs_store_fault` never takes a raw disk DOWN for
+  FULL (`chunk_raw_fs_stats` reports full where puts stop). A chunk above `max_chunk_bytes` is several pieces whose ids
+  do not depend on the write: a failed rewrite deletes pieces only when piece 0 was not there before, a delete takes
+  the piece count from the index when the record header is unreadable (never NOTFOUND for a chunk that stays), and a
+  writable open removes continuation pieces no live piece 0 names (not when a piece-0 header was unreadable, not after
+  a log walk that dropped or could not read a record, and never failing the open for a delete: housekeeping). The scrub
+  asks `chunk_store_stat_chunk` again before it calls a CORRUPT chunk damaged (a delete takes the pieces of a raw chunk
+  under a reader, which holds nothing open): a deleted chunk is skipped, never reported.
+  `store_has_chunk_file` asks the raw index (a repair replace-put). The adapter's catalog is the authority for which
+  chunks exist: a name in it that the device index lacks is a record the collector dropped for a bad digest (cs_gc.c
+  `drop_damaged`, which tells nobody), so reads, `stat_chunk`, peek and listing say CORRUPT for it (the scrub reports it,
+  the repair's replace-put and `chunk_raw_exists` accept it), and only a name in neither is NOTFOUND; a delete takes the
+  name out of the catalog BEFORE the record (a scrub in between must not see a deleted chunk as damaged) and puts it
+  back when the delete fails. The open walks the index alone (`cs_iterate_index`, no header read per chunk: a header
+  read is a random read), reads only the headers the saved catalog misses, in block order, and a header that cannot be
+  read or decoded is one chunk left out of the catalog and logged (the metadata group's reconcile refills it; a device that
+  fails more than `RAW_OPEN_IO_HDR_MAX` (16) of those reads with EIO, or has `cs_failed`, fails the open: a dead drive
+  is DOWN, never an empty store that is UP). The catalog is `TSDBCAT2`: numbered parts (ids `TSDB_CAT_V1` with the part in bytes 12-13,
+  each at most `max_chunk_bytes`, one nonce, `nparts` and `total` in every header), loaded only when every part is there
+  with that nonce (a save that stopped halfway is no catalog), so it is saved at a clean close however many chunks there are, past the put line like a fence (`cs_repair_catalog`: a store at the line holds the most chunks; only a device with no segment left refuses it, and that is one log line, part 0 is taken away and the next open reads the headers, never a stale catalog); `TSDBCAT1`, the
+  single record, is still read. `chunk_raw_format` takes `LOCK_EX` on the path like the open (`--force` does not
+  override a store open in another process), `chunk_raw_flock_ex` is the bounded udev retry that `server/disks.c`
+  `try_lock_disk` uses too, `raw_sys_read` maps a device without our superblock anywhere to NOTFOUND and a damaged one
+  to CORRUPT, and `disks_prepare` takes a known raw disk with CORRUPT or IO as that store DOWN instead of
+  refusing the start (unless its open fails with EACCES, EPERM or EBUSY, the operator's; ENXIO and the like are the
+  drive dying). A reader that misses the device index and finds the name in the catalog asks the index again before
+  it says CORRUPT (a put writes index first, catalog second), and only calls the chunk damaged when the catalog still holds the
+  same entry (every put of a name gives its entry a new number: a put and delete in between made it another one). A chunk
+  left out of the catalog for an unreadable header can still be deleted (`chunk_store_del` does not need the header: the
+  fence was checked, and the object's MK_GC must not stop at one bad sector); nothing counts such a chunk but the log
+  line at each open until reconcile refills it. `raw_no_superblock` does not call a host-managed drive
+  blank (its backup lies at the end of the conventional zones, untested here: no zoned drive). Start-time dedupe removes raw copies through `chunk_raw_del_chunk` + sync. Tests: `test_rawdisk`
+  (`6a`-`6o` (the refusal hook `chunk_raw_test_refuse` makes 6b deterministic), `7a` gcdrop, `8a` openreads, `8b` catparts, `8c` hdreio with `tests/jepsen/sectoreio.c` (which also fakes S_IFBLK and an ENXIO open), `8d` cathalf
+  (`chunk_raw_test_cat_save_stop`), `8e` race, `8f` mpdrop (`CHUNK_RAW_CUT_KEEP_NAME`), `9a` fmtbusy, `9b` blank, `10`
+  and `10b` srvdisks; `test_rawdisk DIR NAME` runs the tests whose name contains NAME), `test_chunkscrub`
+  `raw_missing_piece` `raw_delete_during_scrub` `raw_gc_drops_rotted`, `test_chunkmove` raw dedupe, `test_chunksrv`
+  `raw_full_stays_up`.
 - `src/chunk*.c` (objects, chunk files, stores, the directory backend; R6): `chunkstore.c` (files, EPOCH, `chunk_be_open2` with
   `min_up`: a store that is missing, has another id, a damaged META or EIO is DOWN and read around, BUSY and one store twice
   always fail the open), `chunkread.c` (decode; UNAVAILABLE while stores are down, CORRUPT only when lost), `chunkheal.c`

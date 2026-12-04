@@ -21,6 +21,9 @@
 #include "internal.h"
 #include "chunk.h"
 #include "chunk_priv.h"
+#ifdef TSDB_RAW_DISK
+#include "chunkstore_raw.h"
+#endif
 
 #ifndef TSDB_EC
 #include <stdio.h>
@@ -2296,6 +2299,232 @@ static void test_fill_mark(void)
     chunksrv_close(cs);
 }
 
+#ifdef TSDB_RAW_DISK
+/* A raw store whose log refuses a put (its put line, the free-segment reserve) is a healthy disk that is full: the put
+ * is answered FULL and the store stays UP, no store fault is reported (a fault takes the disk DOWN, then OUT, and its
+ * data is rebuilt onto siblings that are about equally full). */
+static void test_raw_full_stays_up(void)
+{
+    char d[PATH_MAX], img[PATH_MAX + 32];
+    fresh("rawfull", d, sizeof d);
+    snprintf(img, sizeof img, "%s/raw0.img", d);
+    int fd = open(img, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    CHECK(fd >= 0 && ftruncate(fd, 64ll << 20) == 0);
+    if (fd >= 0)
+        close(fd);
+    chunk_store_owner o = {.set = true, .node = 7};
+    memcpy(o.cluster, CLUSTER, 16);
+    char err[256] = "";
+    uint8_t sid[16];
+    CHECK(chunk_store_init_raw(img, NULL, &o, false, sid, err, sizeof err) == 0);
+    struct chunksrv *cs = open1(img);
+    if (!cs)
+        return;
+    struct mock_fault_ctx fctx = {.mu = PTHREAD_MUTEX_INITIALIZER, .last_store = -1};
+    chunksrv_set_store_fault(cs, mock_store_fault, &fctx);
+    int rc = 0, n = 0;
+    for (; n < 200; n++) {
+        cdata c;
+        cdata_make(&c, 3, 0, 65536, 6ull << 20, 500 + (uint64_t)n); /* a 2 MiB chunk each */
+        bool ok = false;
+        rc = fake_put(cs, &c, 10 + (uint64_t)n, &ok, NULL);
+        cdata_free(&c);
+        if (rc != 0)
+            break;
+    }
+    CHECK(rc == CHUNK_ERR_FULL && n > 5);
+    int up = 0;
+    CHECK(chunksrv_stores(cs, &up, false) == 1 && up == 1);
+    CHECK(fctx.calls == 0);
+    chunksrv_close(cs);
+    printf("  raw_full_stays_up: ok (%d chunks, then FULL; the store stays UP, no fault reported)\n", n);
+}
+
+/* Two raw stores on a node; one cannot take a fence raise for room while the other does. The fence is then not on every
+ * disk, and the node must not answer the raise as done (a restart would bring the old fence back on that store): it
+ * answers FULL, the store stays UP, and the same request again, with room, is answered 0. */
+static void test_raw_raise_lags_one_store(void)
+{
+    char d[PATH_MAX], img[2][PATH_MAX + 32];
+    fresh("rawlag", d, sizeof d);
+    chunk_store_owner o = {.set = true, .node = 7};
+    memcpy(o.cluster, CLUSTER, 16);
+    for (int i = 0; i < 2; i++) {
+        snprintf(img[i], sizeof img[i], "%s/raw%d.img", d, i);
+        int fd = open(img[i], O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd >= 0 && ftruncate(fd, 64ll << 20) == 0);
+        if (fd >= 0)
+            close(fd);
+        char err[256] = "";
+        uint8_t sid[16];
+        CHECK(chunk_store_init_raw(img[i], NULL, &o, false, sid, err, sizeof err) == 0);
+    }
+    char err[512] = "";
+    const char *pp[2] = {img[0], img[1]};
+    struct chunksrv *cs = chunksrv_open(pp, 2, err, sizeof err);
+    CHECK(cs != NULL);
+    if (!cs)
+        return;
+    cap cp = {0};
+    struct cs_req r = {.op = CS_OP_EPOCH, .volume = 3, .epoch = 5};
+    r.rid = rnd();
+    CHECK(fake_req(cs, &r, &cp) == 0);
+    chunk_raw_test_refuse(0, CHUNK_ERR_FULL); /* the first append of the raise: store 0's */
+    r.epoch = 9;
+    r.rid = rnd();
+    CHECK(fake_req(cs, &r, &cp) == CHUNK_ERR_FULL);
+    int up = 0;
+    CHECK(chunksrv_stores(cs, &up, false) == 2 && up == 2); /* a full disk stays UP */
+    r.rid = rnd();
+    CHECK(fake_req(cs, &r, &cp) == 0); /* asked again, room now */
+    free(cp.body);
+    chunksrv_close(cs);
+    printf("  raw_raise_lags_one_store: ok (FULL while one store lacks the fence, then 0)\n");
+}
+
+static void raw_stores(const char *d, int n, char img[][PATH_MAX + 32])
+{
+    chunk_store_owner o = {.set = true, .node = 7};
+    memcpy(o.cluster, CLUSTER, 16);
+    for (int i = 0; i < n; i++) {
+        snprintf(img[i], PATH_MAX + 32, "%s/raw%d.img", d, i);
+        int fd = open(img[i], O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd >= 0 && ftruncate(fd, 64ll << 20) == 0);
+        if (fd >= 0)
+            close(fd);
+        char err[256] = "";
+        uint8_t sid[16];
+        CHECK(chunk_store_init_raw(img[i], NULL, &o, false, sid, err, sizeof err) == 0);
+    }
+}
+
+/* One raise, two raw stores, two answers: one disk fails with EIO while the other has no room. The first error of the
+ * raise speaks for neither: the failed disk goes DOWN and is reported (once, as an I/O error), the full one stays UP, is
+ * not reported, and the request is refused until it takes the fence. */
+static void test_raw_raise_full_and_eio(void)
+{
+    for (int eio = 0; eio < 2; eio++) { /* which store fails; the other is full. The raise goes to store 0 first */
+        char d[PATH_MAX], img[2][PATH_MAX + 32], err[512] = "";
+        fresh(eio ? "rawmix1" : "rawmix0", d, sizeof d);
+        raw_stores(d, 2, img);
+        const char *pp[2] = {img[0], img[1]};
+        struct chunksrv *cs = chunksrv_open(pp, 2, err, sizeof err);
+        CHECK(cs != NULL);
+        if (!cs)
+            return;
+        struct mock_fault_ctx fctx = {.mu = PTHREAD_MUTEX_INITIALIZER, .last_store = -1};
+        chunksrv_set_store_fault(cs, mock_store_fault, &fctx);
+        cap cp = {0};
+        struct cs_req r = {.op = CS_OP_EPOCH, .volume = 3, .epoch = 5, .rid = rnd()};
+        CHECK(fake_req(cs, &r, &cp) == 0);
+        chunk_raw_test_refuse(0, eio == 0 ? TSDB_ERR_IO : CHUNK_ERR_FULL); /* store 0's first record */
+        chunk_raw_test_refuse_next(eio == 0 ? CHUNK_ERR_FULL : TSDB_ERR_IO); /* then store 1's */
+        r.epoch = 9;
+        r.rid = rnd();
+        int rc = fake_req(cs, &r, &cp);
+        chunk_backend *be = chunksrv_backend(cs);
+        int s0 = chunk_be_store_state(be, 0), s1 = chunk_be_store_state(be, 1);
+        if (rc != CHUNK_ERR_FULL || s0 != (eio == 0 ? CHUNK_STORE_DOWN_IOERR : CHUNK_STORE_UP) ||
+            s1 != (eio == 1 ? CHUNK_STORE_DOWN_IOERR : CHUNK_STORE_UP) || fctx.calls != 1 || fctx.last_store != eio)
+            fprintf(stderr, "FAIL store %d EIO, store %d FULL: answer %d, states %s %s, %d fault(s), the last of store %d\n",
+                    eio, 1 - eio, rc, chunk_store_state_name(s0), chunk_store_state_name(s1), fctx.calls,
+                    fctx.last_store);
+        CHECK(rc == CHUNK_ERR_FULL);
+        CHECK(chunk_be_store_state(be, eio) == CHUNK_STORE_DOWN_IOERR);
+        CHECK(chunk_be_store(be, eio) == NULL); /* taken down, not only failed in place: a new open may attach it */
+        CHECK(chunk_be_store_state(be, 1 - eio) == CHUNK_STORE_UP);
+        CHECK(fctx.calls == 1 && fctx.last_store == eio && fctx.last_err == TSDB_ERR_IO);
+        r.rid = rnd();
+        CHECK(fake_req(cs, &r, &cp) == 0); /* asked again, room now: the store that is left holds the fence */
+        chunk_store *left = chunk_be_store(be, 1 - eio);
+        CHECK(left && chunk_store_epoch(left, 3) == 9 && fctx.calls == 1);
+        free(cp.body);
+        chunksrv_close(cs);
+        pthread_mutex_destroy(&fctx.mu);
+    }
+    printf("  raw_raise_full_and_eio: ok (the failed disk DOWN and reported, the full one UP, in both orders)\n");
+}
+
+static int src_twelve(void *arg, uint32_t volume, uint64_t *epoch)
+{
+    (void)arg;
+    (void)volume;
+    *epoch = 12;
+    return 1;
+}
+
+/* A raw store that opened unsure at the very epoch the metadata group gives (one copy of the fence damaged): a raise
+ * refused for room leaves it unsure at that epoch, which is not a raise that was made. FULL to what fences or writes,
+ * no source raise counted, reads go on; with room it is sure. */
+static void test_raw_raise_unsure_full(void)
+{
+    char d[PATH_MAX], img[1][PATH_MAX + 32];
+    fresh("rawunsure", d, sizeof d);
+    raw_stores(d, 1, img);
+    cdata c, c2;
+    cdata_make(&c, 3, 0, 4096, 40000, 900);
+    cdata_make(&c2, 3, 1, 4096, 40000, 901);
+    c.m.epoch = c2.m.epoch = 12;
+    const uint32_t vol = c.m.volume;
+    struct chunksrv *cs = open1(img[0]);
+    if (!cs)
+        return;
+    bool ok = false;
+    CHECK(fake_put(cs, &c, 1, &ok, NULL) == 0 && ok);
+    uint64_t off = 0;
+    CHECK(chunk_store_test_epoch_offset(chunk_be_store(chunksrv_backend(cs), 0), vol, 0, &off) == 0);
+    chunksrv_close(cs);
+    int fd = open(img[0], O_RDWR | O_CLOEXEC);
+    uint8_t b = 0;
+    CHECK(fd >= 0 && pread(fd, &b, 1, (off_t)off + 128 + 17) == 1); /* a byte of copy 0's payload */
+    b ^= 0x5a;
+    CHECK(pwrite(fd, &b, 1, (off_t)off + 128 + 17) == 1);
+    close(fd);
+    cs = open1(img[0]);
+    if (!cs)
+        return;
+    chunk_backend *be = chunksrv_backend(cs);
+    chunk_store *st = chunk_be_store(be, 0);
+    CHECK(st && chunk_store_epoch(st, vol) == 12 && chunk_store_epoch_unsure(st, vol));
+    chunksrv_epoch_source(cs, src_twelve, NULL);
+    cap cp = {0};
+    struct cs_req r = {.op = CS_OP_EPOCH, .volume = vol, .epoch = 12, .rid = rnd()};
+    chunk_raw_test_refuse(0, CHUNK_ERR_FULL);
+    int rc = fake_req(cs, &r, &cp);
+    if (rc != CHUNK_ERR_FULL)
+        fprintf(stderr, "FAIL EPOCH whose raise of an unsure store was refused for room: %d, want FULL\n", rc);
+    CHECK(rc == CHUNK_ERR_FULL && chunk_store_epoch_unsure(st, vol));
+    chunk_raw_test_refuse(0, CHUNK_ERR_FULL);
+    ok = false;
+    rc = fake_put(cs, &c2, 2, &ok, NULL);
+    if (rc != CHUNK_ERR_FULL)
+        fprintf(stderr, "FAIL put whose raise of an unsure store was refused for room: %d, want FULL\n", rc);
+    CHECK(rc == CHUNK_ERR_FULL && !ok);
+    req_of(&r, CS_OP_DEL, &c, 12);
+    chunk_raw_test_refuse(0, CHUNK_ERR_FULL);
+    CHECK(fake_req(cs, &r, &cp) == CHUNK_ERR_FULL);
+    req_of(&r, CS_OP_SUMS, &c, 12);
+    r.len = (uint32_t)c.ncells;
+    chunk_raw_test_refuse(0, CHUNK_ERR_FULL);
+    CHECK(fake_req(cs, &r, &cp) == 0); /* a read needs no certain fence */
+    chunk_raw_test_refuse(-1, 0);
+    struct chunksrv_stats ss;
+    chunksrv_get_stats(cs, &ss);
+    CHECK(ss.source_raises == 0 && ss.unsure_refused == 0);
+    int up = 0;
+    CHECK(chunksrv_stores(cs, &up, false) == 1 && up == 1);
+    CHECK(fake_put(cs, &c2, 3, &ok, NULL) == 0 && ok); /* room: raised, sure, taken */
+    CHECK(!chunk_store_epoch_unsure(st, vol));
+    chunksrv_get_stats(cs, &ss);
+    CHECK(ss.source_raises == 1);
+    free(cp.body);
+    cdata_free(&c);
+    cdata_free(&c2);
+    chunksrv_close(cs);
+    printf("  raw_raise_unsure_full: ok (FULL until the unsure store takes the raise, reads go on)\n");
+}
+#endif
+
 /* Foreground CS_OP_READ and CS_OP_SUMS on a peer whose link dropped must fail fast instead of spinning for the full
  * RPC timeout (which stalls degraded parity fallback and outlives E31's 30 s read-avoid window). */
 static void test_read_down_fastfail(void)
@@ -2506,6 +2735,12 @@ int main(int argc, char **argv)
     test_spool_fallback();
     test_slow_disk();
     test_fill_mark();
+#ifdef TSDB_RAW_DISK
+    test_raw_full_stays_up();
+    test_raw_raise_lags_one_store();
+    test_raw_raise_full_and_eio();
+    test_raw_raise_unsure_full();
+#endif
     test_read_down_fastfail();
 out:
     if (fails == 0) {

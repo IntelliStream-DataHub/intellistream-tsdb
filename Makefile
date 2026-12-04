@@ -445,7 +445,7 @@ $(B)/test_cvol: tests/test_cvol.c src/cvol.h src/replica.h src/internal.h $(LIB)
 $(B)/disk.o: src/disk.h src/chunk.h src/chunkstore_raw.h
 $(B)/test_disks: tests/test_disks.c src/disk.h src/chunk.h src/internal.h $(LIB) $(CRASHFS_SO) $(B)/tsdb
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
-$(B)/test_rawdisk: tests/test_rawdisk.c tests/harness.h tests/watchdog.h src/disk.h src/chunk.h src/chunk_priv.h src/chunkstore_raw.h src/internal.h client/tsdb_client.h $(CLIB) $(LIB) $(B)/tsdb $(B)/tsdbd
+$(B)/test_rawdisk: tests/test_rawdisk.c tests/harness.h tests/watchdog.h src/disk.h src/chunk.h src/chunk_priv.h src/chunkstore_raw.h src/internal.h client/tsdb_client.h $(CLIB) $(LIB) $(B)/tsdb $(B)/tsdbd $(if $(filter Darwin,$(UNAME_S)),,$(B)/libsectoreio.so)
 	$(CC) $(CFLAGS) -Isrc -Itests -Iclient -o $@ $< $(CLIB) $(LIB) $(LDLIBS)
 
 # TIERS catalog, root META db_id, store META db= binding, tsdb_tier_add and crashfs power loss (R15 D2, D3, D18)
@@ -619,7 +619,7 @@ test-units-g:
 	./$(B)/test_cvolfs $(SCRATCH)
 	$(MUT) --name test_cvolfs --list "nosync nodirsync nononce trustunsure tornstale samerid removenodirsync cvolfirstdisk cvoldupok" -- ./$(B)/test_cvolfs --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_disks $(SCRATCH)
-	./$(B)/test_rawdisk $(SCRATCH)
+	$(if $(filter Darwin,$(UNAME_S)),,SECTOREIO_LIB=$(B)/libsectoreio.so )./$(B)/test_rawdisk $(SCRATCH)
 	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync" -- ./$(B)/test_disks --mutant @M@ @D@ # each planted bug must fail it
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever $(SCRATCH)
 	$(MUT) --name test_statever --list "nodeversionskip" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever @D@ # planted bug must fail it
@@ -2089,6 +2089,10 @@ $(B)/liboutagefs.so: tests/jepsen/outagefs.c | $(B)
 # the clock-jump shim (wall-clock jumps and boottime suspend jumps/rate skew; stacks with crashfs and outagefs)
 $(B)/libclockjump.so: tests/jepsen/clockjump.c tests/jepsen/clockjump_ctl.h | $(B)
 	$(CC) -O2 -g -std=gnu11 -Wall $(ARCH) -fPIC -shared -o $@ $< -ldl -lpthread
+
+# a latent sector error: one range of one file unreadable (tests/test_rawdisk.c, a raw chunk store's open)
+$(B)/libsectoreio.so: tests/jepsen/sectoreio.c | $(B)
+	$(CC) -O2 -g -std=gnu11 -Wall $(ARCH) -fPIC -shared -o $@ $< -ldl
 
 $(B)/test_clockjump: tests/test_clockjump.c tests/jepsen/clockjump_ctl.h tests/watchdog.h | $(B)
 	$(CC) $(CFLAGS) -Itests -o $@ $< -lpthread

@@ -505,6 +505,13 @@ static void retry_flush(chunk_scrub *sc)
     }
 }
 
+/* A chunk that a read called CORRUPT may be one a delete removed meanwhile (a raw store maps the missing continuation
+ * piece of a chunk to CORRUPT, and a delete takes piece 0 first): ask again whether it is there before it is damage. */
+static bool chunk_gone(chunk_store *st, uint32_t vol, const uint8_t oid[16], uint16_t pos)
+{
+    return chunk_store_stat_chunk(st, vol, oid, pos, NULL, NULL) == TSDB_ERR_NOTFOUND;
+}
+
 static void record_damage(chunk_scrub *sc, uint32_t vol, const uint8_t oid[16], uint16_t pos, uint64_t bad_cells,
                           int err, uint32_t *pass_failed_vols, size_t *npass_failed, size_t pass_failed_cap)
 {
@@ -830,6 +837,8 @@ static void *scrub_main(void *arg)
 
                 if (orc == TSDB_ERR_NOTFOUND) {
                     skip_deleted = true;
+                } else if (orc == TSDB_ERR_CORRUPT && chunk_gone(sc->st, vol, oid, pos)) {
+                    skip_deleted = true; /* a delete took the pieces while the chunk was opened */
                 } else if (orc == TSDB_ERR_CORRUPT) {
                     chunk_bytes = CHUNK_HDR_BYTES + CHUNK_FTR_BYTES;
                     damaged = true;
@@ -884,7 +893,14 @@ static void *scrub_main(void *arg)
                             damaged = true;
                             dmg_err = TSDB_ERR_IO;
                         }
-                    } else if (sr == 0 && nbad > 0) {
+                    } else if (sr == TSDB_ERR_NOTFOUND ||
+                               (sr == TSDB_ERR_CORRUPT && chunk_gone(sc->st, vol, oid, pos))) {
+                        /* a delete (MK_GC) removed the chunk under the scrub: a raw reader holds nothing open (a
+                         * single-piece chunk reads as NOTFOUND, a multi-piece one as CORRUPT with a piece gone) */
+                        skip_deleted = true;
+                    } else if ((sr == 0 && nbad > 0) || sr == TSDB_ERR_CORRUPT) {
+                        /* CORRUPT from the scrub itself is a chunk that lost more than a cell (a missing
+                         * continuation piece of a raw store): report it and go on, never retry the chunk for ever */
                         damaged = true;
                         dmg_err = TSDB_ERR_CORRUPT;
                     } else if (sr != 0) {
