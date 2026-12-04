@@ -1472,7 +1472,10 @@ static size_t reload_series(tsdb *t, size_t from)
  * tsdb_series_at with any path, tsdb_series_lookup) gives the same id. Names are unique in the whole database, but
  * a name in two volumes (a SERIES copied or edited by hand, damage) would otherwise get a different id from each
  * path asked for. When `hint` (the volume a creation names) comes after the volume the name was found in, it is
- * probed too, and a duplicate found there is reported, once per open. */
+ * probed too, and a duplicate found there is reported, once per open.
+ * A cluster volume whose engine is being swapped (a promotion, a demotion) has no engine in the table for a moment:
+ * the name may be in it, so the answer is UNAVAILABLE, never NOTFOUND (a client would take the series for missing and
+ * create it) and never a later volume's series of the same name. */
 static int lookup_from(tsdb *t, const char *name, size_t hint, tsdb_sid *id)
 {
     pthread_rwlock_rdlock(&t->lock);
@@ -1480,7 +1483,10 @@ static int lookup_from(tsdb *t, const char *name, size_t hint, tsdb_sid *id)
     size_t n = t->nvols, v;
     uint32_t local, other;
     for (v = 0; v < n && rc == TSDB_ERR_NOTFOUND; v++) {
-        rc = t->vols[v] ? eng_series_lookup(t->vols[v], name, &local) : TSDB_ERR_NOTFOUND;
+        if (t->vols[v])
+            rc = eng_series_lookup(t->vols[v], name, &local);
+        else if (t->cluster && t->crole[v] == CVOL_SWAP)
+            rc = TSDB_ERR_UNAVAILABLE;
         if (rc == 0)
             *id = TSDB_SID(v, local);
     }

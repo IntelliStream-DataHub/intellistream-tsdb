@@ -12847,7 +12847,7 @@ static void scen_fwdload(void)
 
 /* promoteslow (review F3): a promotion that takes longer than the 3 s after which the Raft leader takes a record leader
  * whose driver does not lead for deposed (leader_deposed: a fence nobody followed up). Every server's swap to the writer
- * waits 5 s first (TSDB_REPLD_TEST=promoteslow: a reopen of a large volume or on a loaded host; jepsen saw 7.7 s). The
+ * waits 5 s first, and 1 s in the swap (TSDB_REPLD_TEST=promoteslow: a reopen of a large volume or on a loaded host; jepsen saw 7.7 s). The
  * new leader reports PROMOTING to the record's epoch meanwhile, so the record stays at e0 + 1 and that leader takes
  * writes; mutant promotenone (role NONE while promoting) fences it again and the record moves on to e0 + 2 and beyond
  * (the volume's first promotion is as slow, so under the mutant it may get no writer at all). The swap's 5 s in the
@@ -13010,9 +13010,29 @@ static void scen_promoteslow(void)
     uint64_t tr = now_ms();
     char lead[64];
     snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", e0 + 1);
-    await_log_count(Nw, lead, 1, 30000);
+    /* lookups by name alone beside the promotion, the second without an engine in the table included: the series or
+     * UNAVAILABLE, never NOTFOUND (a client would create it again; restoreec met it, src/volumes.c lookup_from) */
+    tsdbc *lk = client(Nw);
+    tsdbc_set_retry(lk, 0);
+    int nfound = 0, nunav = 0;
+    for (uint64_t t0 = now_ms(); log_count(Nw, lead) < 1; usleep(20000)) {
+        tsdb_sid got = 0;
+        rc = tsdbc_series(lk, rep_names[0], 0, &got);
+        if (rc == 0 && got == id)
+            nfound++;
+        else if (rc == TSDB_ERR_UNAVAILABLE)
+            nunav++;
+        else
+            die("a lookup by name during the promotion: %s, id %" PRIu64 " (%" PRIu64 " ms after the record)", ers(rc),
+                (uint64_t)got, now_ms() - tr);
+        if (now_ms() - t0 > 30000)
+            die("server %d did not lead epoch %" PRIu64 " in 30 s", Nw, e0 + 1);
+    }
+    tsdbc_close(lk);
+    if (nunav < 10)
+        die("only %d of %d lookups met the swap of a second", nunav, nunav + nfound);
     uint64_t tl = now_ms();
-    /* past the 5 s of the swap and the 3 s of leader_deposed, with margin: the record must not have moved on */
+    /* past the 6 s of the swap and the 3 s of leader_deposed, with margin: the record must not have moved on */
     while (now_ms() - tr < 12000) {
         struct meta_volume w;
         if (vol_rec(via, "ps", &w) && (w.epoch != e0 + 1 || w.leader != v.leader))
@@ -13027,8 +13047,9 @@ static void scen_promoteslow(void)
     if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
         die("a write to the slowly promoted leader %d: %s", Nw, ers(rc));
     tsdbc_close(c);
-    printf("  a promotion of %" PRIu64 " ms (5 s of it before the swap): the record stayed at epoch %" PRIu64
-           " and server %d took writes\n", tl - tr, e0 + 1, Nw);
+    printf("  a promotion of %" PRIu64 " ms (5 s of it before the swap, 1 s in it): the record stayed at epoch %" PRIu64
+           ", server %d took writes, and %d lookups by name alone found the series, %d were refused, none said NOTFOUND\n",
+           tl - tr, e0 + 1, Nw, nfound, nunav);
 }
 
 

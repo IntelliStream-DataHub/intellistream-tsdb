@@ -172,6 +172,30 @@ static void replace_pause(void *arg)
     usleep(20000); /* readers meet the empty slot */
 }
 
+/* What lookups by name alone answer while a volume's engine is out of the table */
+struct swap_look {
+    tsdb *t;
+    int rc_known, rc_missing;
+    tsdb_sid known;
+    int runs;
+};
+
+static void swap_lookup(void *arg)
+{
+    struct swap_look *l = arg;
+    tsdb_sid id;
+    l->known = 0;
+    l->rc_known = tsdb_series_lookup(l->t, "s0", &l->known);
+    l->rc_missing = tsdb_series_lookup(l->t, "nowhere", &id);
+    l->runs++;
+}
+
+static int swap_refuse(void *ctx, struct eng **old, struct eng **neu)
+{
+    (void)ctx; (void)old; (void)neu;
+    return TSDB_ERR_IO; /* the old engine goes on */
+}
+
 static void test_cluster(void)
 {
     char root[PATH_MAX], v3[PATH_MAX], v5[PATH_MAX], v9[PATH_MAX];
@@ -295,6 +319,27 @@ static void test_cluster(void)
     CHECK_EQ(n, NR + 1);
     CHECK_EQ(tsdb_series_create(t, "new", TSDB_FLOAT32, "rep", &id), 0);
     CHECK_EQ(id, TSDB_SID(5, 2));
+
+    /* A name that may be in the volume being swapped is UNAVAILABLE: not NOTFOUND (test_cluster restoreec asked the new
+     * leader for a series during its promotion, and it was "not there"), and not volume 5's series of the name that
+     * volume 3 holds too. One that an earlier volume holds is found. */
+    struct swap_look l = {.t = t};
+    tsdb_cvol_test_replace_arg = &l;
+    tsdb_cvol_test_replace_hook = swap_lookup;
+    CHECK_EQ(tsdb_cvol_replace(t, 5, swap_refuse, NULL, CVOL_WRITER), TSDB_ERR_IO);
+    CHECK_EQ(l.runs, 1);
+    CHECK_EQ(l.rc_known, 0);
+    CHECK_EQ(l.known, a0);
+    CHECK_EQ(l.rc_missing, TSDB_ERR_UNAVAILABLE);
+    CHECK_EQ(tsdb_cvol_replace(t, 3, swap_refuse, NULL, CVOL_WRITER), TSDB_ERR_IO);
+    CHECK_EQ(l.runs, 2);
+    CHECK_EQ(l.rc_known, TSDB_ERR_UNAVAILABLE);
+    CHECK_EQ(l.rc_missing, TSDB_ERR_UNAVAILABLE);
+    tsdb_cvol_test_replace_hook = NULL;
+    tsdb_cvol_test_replace_arg = NULL;
+    CHECK_EQ(tsdb_series_lookup(t, "s0", &id), 0);
+    CHECK_EQ(id, a0);
+    CHECK_EQ(tsdb_series_lookup(t, "nowhere", &id), TSDB_ERR_NOTFOUND);
     CHECK_EQ(tsdb_close(t), 0);
 }
 

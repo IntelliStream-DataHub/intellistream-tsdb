@@ -2121,6 +2121,8 @@ static void plant_diverge(struct rvol *rv)
 static int promote_fn(void *ctx, struct eng **old, struct eng **neu)
 {
     struct rvol *rv = ctx;
+    if (G.promote_slow) /* a fault for tests: the volume has no engine in the table for as long as this */
+        nanosleep(&(struct timespec){1, 0}, NULL);
     int prc = chunkpeer_cluster_prepare(rv->number, rv->dir);
     if (prc != 0)
         say("volume %" PRIu32 ": promote EC prepare failed (%s)", rv->number, tsdb_strerror(prc));

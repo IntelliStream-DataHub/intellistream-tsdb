@@ -15,6 +15,13 @@ Known and left as it is:
 - A Raft leader that dies after it wrote a backup's `MANIFEST` and before `BACKUP_DONE` committed: an abort given to its
   successor succeeds, and `backup list` shows a complete, valid backup (`docs/cluster-operations.md`).
 
+- A lookup by name alone (`tsdbc_series` with no volume) in a cluster asks only the volumes that are open on the server it
+  reaches: a series of a volume held elsewhere is "not found" there. A client names the volume.
+
+Found by the full suite on the merged fixes, older than the commits below, and fixed: while a cluster volume's leadership
+moved, a lookup by name alone on the server taking over said "not found" for a few milliseconds (now UNAVAILABLE, which
+clients retry).
+
 What this review did not cover, and somebody should:
 
 - [ ] `src/rawcs/` (the raw-disk chunk store copied from intellistream-objects): its replay, checkpoint, collector, quarantine
