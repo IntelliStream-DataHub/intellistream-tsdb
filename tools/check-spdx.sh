@@ -31,10 +31,16 @@ expected() {
     esac
 }
 
-if git rev-parse --git-dir > /dev/null 2>&1; then
+# git only where this directory is the top of the repository: a copy of the tree inside an ignored directory of another
+# repository (tools/release-gates.sh extracts one into build-release/) would list nothing, and nothing checked is "ok"
+if [ "$(git rev-parse --show-toplevel 2> /dev/null)" = "$(pwd -P)" ]; then
     files=$(git ls-files -co --exclude-standard | sort -u)
 else
     files=$(find . -type f -not -path './build*' -not -path '*/target/*' -not -path './.git/*' | sed 's|^\./||' | sort)
+fi
+if [ -z "$files" ]; then
+    echo "check-spdx: no files to check in $(pwd -P)" >&2
+    exit 1
 fi
 
 # the source files: by extension, or a script with a #! line; fixtures and fuzz corpora are data
