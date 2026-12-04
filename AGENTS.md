@@ -1338,7 +1338,7 @@ cgroup, so `nice` does not keep your work out of its way.
     rolls back DIVERGED; the directory is synced before the intent is unlinked. A v5 intent torn into its head line is
     reported by the generic path with insert wording. `ecapply_cold_decide` (RSTATE `doing` at a replay, on a leader too:
     its swap records the COLD): every oid listed is done, none is not, some or one twice is damage. Crash points
-    `cold-before-apply`, `cold-mid-intent` (after the `.ec` renames). `tests/test_ecapply.c` (power loss at every step
+    `cold-before-apply`, `cold-mid-intent` (after the `.ec` renames), `cold-mid-reencode` (the same step, only for a COLD that retires objects). `tests/test_ecapply.c` (power loss at every step
     of the apply and of the recovering open, a tampered marker, several objects, a second COLD of a key; 17 mutants in the
     Makefile: `recnodirsync v5nodirsync coldnoflushthrough ycold ecabovey pposignored leaderswapnors pposafterswap
     mergekept notfoundzero noorder checkz seenskip noyhcheck decidesome recrollmissing recnodiverge`).

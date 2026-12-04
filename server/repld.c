@@ -3890,7 +3890,9 @@ static void cold_marker_crash(struct eng *db, uint64_t pos)
 static void cold_apply_crash(struct eng *db, int which)
 {
     (void)db;
-    crash_point(which == ECAPPLY_CRASH_BEFORE_APPLY ? CP_COLD_BEFORE_APPLY : CP_COLD_MID_INTENT);
+    crash_point(which == ECAPPLY_CRASH_BEFORE_APPLY ? CP_COLD_BEFORE_APPLY
+                : which == ECAPPLY_CRASH_MID_REENCODE ? CP_COLD_MID_REENCODE
+                                                      : CP_COLD_MID_INTENT);
 }
 
 /* a replica's apply of MK_UNSETTLE (src/ecunsettle.c) */
@@ -4157,7 +4159,7 @@ void repld_init(tsdb *t, const char *dir)
     G.meta_in = te && strstr(te, "metain");
     G.bulk_frame = te && strstr(te, "bulkframe");
     atomic_store(&eccold_marker_hook, cold_marker_crash); /* r8l's midcommit: cold-after-marker */
-    atomic_store(&ecapply_crash_hook, cold_apply_crash);  /* cold-before-apply, cold-mid-intent */
+    atomic_store(&ecapply_crash_hook, cold_apply_crash);  /* cold-before-apply, cold-mid-intent, cold-mid-reencode */
     atomic_store(&ecunsettle_crash_hook, unsettle_apply_crash); /* r10-unsettle: unsettle-mid-apply */
     atomic_store(&ecunsettle_leader_crash_hook, unsettle_leader_crash); /* r10-unsettle: unsettle-after-marker */
     atomic_store(&ecsalvage_leader_crash_hook, salvage_leader_crash);   /* r14-salvage: salvage-after-marker */

@@ -64,10 +64,12 @@ enum {
     ECAPPLY_MUT_RECNODIRSYNC,       /* recnodirsync: v5 recovery does not sync the directory before the intent goes */
 };
 extern int ecapply_mutant;
-/* Crash points of a replica's apply (tsdbd's server/crashpt.h installs the hook: cold-before-apply, cold-mid-intent):
+/* Crash points of a replica's apply (tsdbd's server/crashpt.h installs the hook: cold-before-apply, cold-mid-intent,
+ * cold-mid-reencode):
  * BEFORE_APPLY once the marker is checked, nothing done; MID_INTENT with the intent durable and the .ec renames done,
- * Y and R not (db->lock held: the hook only ends the process). */
-enum { ECAPPLY_CRASH_BEFORE_APPLY = 1, ECAPPLY_CRASH_MID_INTENT = 2 };
+ * Y and R not (db->lock held: the hook only ends the process); MID_REENCODE right after it, only for a marker that retires
+ * objects (a re-encode; cold-mid-reencode): a settle of new rows passes MID_INTENT too. */
+enum { ECAPPLY_CRASH_BEFORE_APPLY = 1, ECAPPLY_CRASH_MID_INTENT = 2, ECAPPLY_CRASH_MID_REENCODE = 3 };
 extern void (*_Atomic ecapply_crash_hook)(struct eng *db, int which);
 int ecapply_mutant_parse(const char *name); /* -1 when unknown */
 /* test hook (tests/test_ecapply.c): STAGED once the marker's files are read and checked, before the step that decides

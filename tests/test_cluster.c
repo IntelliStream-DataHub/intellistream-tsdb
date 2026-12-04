@@ -17841,7 +17841,7 @@ static void *reenc_writer_fn(void *arg)
 
 /* reencode (R10 r10-crepl, E6, D24): 3 log replicas, 4+2 stripe; a key with 5 objects and late rows re-encoded
  * under 4 concurrent writers; rows equal on every member and against oracle; replica restarted mid-apply
- * (cold-mid-intent) and leader killed between MK_COLD and its commit (cold-after-marker).
+ * (cold-mid-reencode) and leader killed between MK_COLD and its commit (cold-after-marker).
  * Planted bugs: TSDB_ECCOLD_MUTANT=retiredunnamed and TSDB_ECGC_MUTANT=gcbeforedigest must fail this scenario. */
 static void scen_reencode(void)
 {
@@ -17864,7 +17864,7 @@ static void scen_reencode(void)
         unlink(crash_mid[i]);
         snprintf(penv_buf[i], sizeof penv_buf[i],
                  "TSDB_REENCODE_HOLD=%s TSDB_ECCOLD_TEST=pause_before_digest=%s "
-                 "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 TSDB_CRASH_AT=cold-mid-intent:1@%s",
+                 "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 TSDB_CRASH_AT=cold-mid-reencode:1@%s",
                  hold_path, pause_dig, crash_mid[i]);
         penv[i] = penv_buf[i];
         start(i);
@@ -17983,7 +17983,9 @@ static void scen_reencode(void)
         if (now_ms() - t0 > 30000)
             die("reencode: 4 writers produced only %d batches in 30 s", atomic_load(&w_batches));
 
-    /* Arm pause_before_digest on leader and cold-mid-intent on replica R2 ONLY, then release TSDB_REENCODE_HOLD. */
+    /* Arm pause_before_digest on leader and cold-mid-reencode on replica R2 ONLY, then release TSDB_REENCODE_HOLD. The
+     * point must not be cold-mid-intent: the writers' rows settle meanwhile, the apply of that plain settle would kill R2
+     * first, and with a stripe position down the leader rightly never starts the re-encode this phase waits for. */
     int pd0 = log_count(L, "pause_before_digest: paused");
     touch_file(pause_dig);
     touch_file(crash_mid[R2]);
@@ -17999,13 +18001,14 @@ static void scen_reencode(void)
             break;
         }
         if (now_ms() - t0 > 30000)
-            die("reencode: replica %d did not hit cold-mid-intent in 30 s", R2);
+            die("reencode: replica %d did not hit cold-mid-reencode in 30 s", R2);
     }
-    if (!log_has(R2, "cold-mid-intent"))
-        die("reencode: replica %d exited without hitting cold-mid-intent", R2);
+    if (!log_has(R2, "cold-mid-reencode"))
+        die("reencode: replica %d exited without hitting cold-mid-reencode", R2);
     unlink(crash_mid[R2]);
 
-    /* Verify R1 applied MK_COLD and retired the ec_d0 named .ec objects (kills retiredunnamed!). */
+    /* Verify R1 applied MK_COLD and retired the ec_d0 named .ec objects. (The mutant retiredunnamed dies above: its
+     * COLD names no retired object, so cold-mid-reencode never fires.) */
     for (uint64_t t0 = now_ms();; usleep(100000)) {
         if (ecb_retired_ec(R1, num) >= ec_d0 && ecb_ec_parts(R1, num) < ec_d0)
             break;
@@ -18014,11 +18017,11 @@ static void scen_reencode(void)
                 ecb_ec_parts(R1, num), ecb_retired_ec(R1, num));
     }
 
-    /* Restart R2 (recovers cold-mid-intent v5 intent) and wait for ISR=3 so all 6 stripe members are UP while leader
+    /* Restart R2 (recovers cold-mid-reencode v5 intent) and wait for ISR=3 so all 6 stripe members are UP while leader
      * is STILL paused at pause_before_digest. Poll for 5 s across multiple GC poll_ms (200 ms) cycles: all retired
      * objects' chunks and retired_*.ec files MUST stay alive before MK_DIGEST (kills gcbeforedigest!). */
     start(R2);
-    await_isr(L, "e42", 3, 60000, "ISR=3 after R2 cold-mid-intent recovery");
+    await_isr(L, "e42", 3, 60000, "ISR=3 after R2 cold-mid-reencode recovery");
     int ch_before_dig = ecb_chunks(num);
     for (int t = 0; t < 25; t++) {
         usleep(200000);

@@ -57,6 +57,13 @@ static void crash_at(struct eng *db, int which)
         h(db, which);
 }
 
+static void crash_mid(struct eng *db, const struct mk_cold *c)
+{
+    crash_at(db, ECAPPLY_CRASH_MID_INTENT);
+    if (c->nretired)
+        crash_at(db, ECAPPLY_CRASH_MID_REENCODE);
+}
+
 /* one file of the marker */
 typedef struct {
     char name[128]; /* the leader's name */
@@ -547,7 +554,7 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
         renamed = rc == 0;
         for (size_t i = 0; renamed && i < ntot; i++) {
             if (i == nec)
-                crash_at(db, ECAPPLY_CRASH_MID_INTENT);
+                crash_mid(db, c);
             const char *from, *to;
             char st[160];
             if (i < n) {
@@ -572,7 +579,7 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
             }
         }
         if (renamed && nec == ntot) /* nothing followed the .ec renames: the point is after them all the same */
-            crash_at(db, ECAPPLY_CRASH_MID_INTENT);
+            crash_mid(db, c);
         if (renamed) {
             if (nret_ec) {
                 lt_merge_marks(db, &lsec, ret_ec, nret_ec);
