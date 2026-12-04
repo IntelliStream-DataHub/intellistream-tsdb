@@ -693,7 +693,38 @@ PY
         fi
         echo "check-alerts: selftest ok (structural + promtool mutants caught)"
     else
+        if [ "$NO_PROMTOOL" != "1" ] && [ "${REQUIRE_PROMETHEUS:-0}" = "1" ]; then
+            echo "check-alerts: selftest FAIL: no promtool and no local Prometheus image, REQUIRE_PROMETHEUS=1" >&2
+            exit 1
+        fi
         echo "check-alerts: promtool/podman prometheus image unavailable, skipping promtool mutant selftests (structural selftests ok)"
+    fi
+
+    echo "check-alerts: selftest (e): --release without promtool or podman must fail, --no-promtool must pass"
+    local stub="$tmp/nopromtool-bin" tool
+    mkdir -p "$stub"
+    for tool in bash sh python3 env grep sed awk find sort head tail cat dirname mktemp rm cp mkdir tr cut wc ls basename \
+        uniq xargs date sleep; do
+        if command -v "$tool" >/dev/null 2>&1; then ln -sf "$(command -v "$tool")" "$stub/$tool"; fi
+    done
+    local rel_out rel_rc=0
+    rel_out=$(env PATH="$stub" REQUIRE_PROMETHEUS= bash "$(pwd)/tools/check-alerts.sh" --release --rules "$RULES" --metrics "$METRICS" --ops "$OPS" \
+        --tests-dir "$TESTS_DIR" 2>&1) || rel_rc=$?
+    if [ "$rel_rc" = 0 ]; then
+        echo "check-alerts: selftest FAIL: --release passed without promtool and without podman: $rel_out" >&2
+        exit 1
+    fi
+    case "$rel_out" in
+        *"PromQL unit tests did not run"*) ;;
+        *)
+            echo "check-alerts: selftest FAIL: --release without promtool failed for another reason: $rel_out" >&2
+            exit 1
+            ;;
+    esac
+    if ! rel_out=$(env PATH="$stub" bash "$(pwd)/tools/check-alerts.sh" --release --no-promtool --rules "$RULES" --metrics "$METRICS" --ops "$OPS" \
+        --tests-dir "$TESTS_DIR" 2>&1); then
+        echo "check-alerts: selftest FAIL: --release --no-promtool did not pass: $rel_out" >&2
+        exit 1
     fi
 }
 
@@ -714,5 +745,12 @@ if runner=$(find_promtool_runner); then
     run_promtool "$runner" "$RULES" "${test_files[@]}"
     echo "check-alerts: promtool check/test ok ($runner)"
 else
+    # --release (the release gates) and REQUIRE_PROMETHEUS=1 want the PromQL unit tests to have run: a rule with an
+    # expression error or wrong vector matching passes every structural check. --no-promtool is the deliberate opt-out.
+    if [ "$NO_PROMTOOL" != "1" ] && { [ "$RELEASE" = "1" ] || [ "${REQUIRE_PROMETHEUS:-0}" = "1" ]; }; then
+        echo "check-alerts: FAIL: no promtool and no local Prometheus image (see $IMAGE_FILE; podman pull it once), so the" \
+            "PromQL unit tests did not run; --no-promtool skips them on purpose" >&2
+        exit 1
+    fi
     echo "check-alerts: promtool/podman prometheus image unavailable, skipping promtool check/test (structural checks ok)"
 fi
