@@ -481,7 +481,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-group
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -758,7 +758,7 @@ CLUSTER_SCEN_3 := ecbasic ecslow ec16 ec8 ecgc ecdegraded unsettle reencode redu
     snapcatch snapkill snappower snapfence snapdiverged addsnap classfailover removesnap move movelag \
     moveleader moverep0 moveraft movekill movecancel moveold ackdurable writerfail writerfailq diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
-CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr ecrebuild ecwhole \
+CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr shipdown ecrebuild ecwhole \
     nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
     ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade prepare statever clock backup restore restoreec salvagebackup
 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4: test-cluster-%: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO) $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
@@ -768,7 +768,7 @@ test-cluster-4: $(if $(filter 1,$(TSDB_TEST_HOOKS)),$(B)/tsdbd-l2)
 test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_sfill $(B)/test_sreconcile $(B)/test_plrdma $(B)/test_clock $(B)/tsdbd $(B)/tsdb
 	./$(B)/test_peerlink $(SCRATCH)
 	for c in header full; do ./$(B)/test_peerlink $(SCRATCH) --quick --check $$c --only $(PL_KINDS_TESTS) || exit 1; done # every link kind at the other check levels
-	$(MUT) --name test_peerlink --list "notag noseq nosalt checktype samesalt notranscript dialanytype notype halfcmp seq8 sharedsocket nobackpressure accauth uuid endhash nothrottle zstdsize chunkoff resumebound nokick queuedasunsent kindshared lateclose nocredit inboxwait inboxdrop chunkfirst wbwritten pausedead kindbucket noready closefirst wnoshort nhandall donestatus statusneg updownleak noidcheck helloignorever" -- ./$(B)/test_peerlink @D@ --quick --mutant @M@ # each planted bug must fail it
+	$(MUT) --name test_peerlink --list "notag noseq nosalt checktype samesalt notranscript dialanytype notype halfcmp seq8 sharedsocket nobackpressure accauth uuid endhash nothrottle zstdsize chunkoff resumebound nokick stopjobs queuedasunsent kindshared lateclose nocredit inboxwait inboxdrop chunkfirst wbwritten pausedead kindbucket noready closefirst wnoshort nhandall donestatus statusneg updownleak noidcheck helloignorever" -- ./$(B)/test_peerlink @D@ --quick --mutant @M@ # each planted bug must fail it
 	./$(B)/test_margins
 	$(MUT) --name test_margins --list "marginoff youngrep lostasdown sharedcopies corruptfirst jepsenlost" -- ./$(B)/test_margins --mutant @M@ # each planted bug must fail it
 	./$(B)/test_pout
@@ -782,7 +782,7 @@ test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margin
 	./$(B)/test_sreconcile $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_sreconcile --list "backfullcopy backskipmissing" -- ./$(B)/test_sreconcile --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_plrdma $(SCRATCH)
-	$(MUT) --name test_plrdma --list "writtencqe noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte settleready noauth keepqueue seqbump nobackoff noipoib cmnoauth cmnofallback" -- ./$(B)/test_plrdma @D@ --quick --mutant @M@ # each planted bug must fail it
+	$(MUT) --name test_plrdma --list "writtencqe noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte settleready noauth keepqueue seqbump nobackoff noipoib cmnoauth cmnofallback nofailbyte failbytealways" -- ./$(B)/test_plrdma @D@ --quick --mutant @M@ # each planted bug must fail it
 	./$(B)/test_replwire
 	$(MUT) --name test_replwire --list "checknocmp checkshort" -- ./$(B)/test_replwire --mutant @M@ # each planted bug must fail it
 	./$(B)/test_clock
@@ -794,8 +794,9 @@ test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margin
 # Real-verbs RDMA tests (docs/design-rdma.md §8, track rd-rxe): runs test_peerlink --rdma and test_cluster rdma
 # over an active InfiniBand HCA or Soft-RoCE (rxe*) device (tools/setup-rxe.sh). Skips cleanly when no device is
 # present or built with NO_RDMA=1; set TSDB_RDMA_REQUIRED=1 to fail instead of skipping.
-test-rdma: $(B)/test_peerlink $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
+test-rdma: $(B)/test_peerlink $(B)/test_cluster $(B)/test_client_rdma $(B)/tsdbd $(B)/tsdb
 	./$(B)/test_peerlink $(SCRATCH) --rdma
+	TSDBD=$(TSDBD) ./$(B)/test_client_rdma $(SCRATCH)
 	TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster $(SCRATCH) rdma
 
 # all of them, one after the other (what `make test` runs as its test-meta groups, and what a hand run wants)
@@ -806,9 +807,12 @@ test-meta:
 test-meta-mutants-1 test-meta-mutants-2: test-meta-mutants-%: $(B)/test_meta_mut
 	tests/meta_mutants.sh --part $*/2 $(B)/test_meta_mut
 
-test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_stability $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO)
+RDMAFAKE_ON := $(and $(filter 1,$(TSDB_TEST_HOOKS)),$(filter Linux,$(UNAME_S)))
+test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_stability $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
 	TSDBD=$(TSDBD) ./$(B)/test_ports
 	./$(B)/test_client
+	./$(B)/test_client_rdma_fallback
+	./$(B)/test_client_rdma_dev
 	./$(B)/test_wire tests/data/wire13-vectors.txt
 	for io in $(IO); do echo "== tsdbd --io $$io"; \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_server && \
@@ -817,6 +821,7 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_wire $(B
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_auth_ops && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_readonly $(SCRATCH) && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_stats_net && \
+	    $(if $(RDMAFAKE_ON),TSDBD_RDMAFAKE=$(B)/tsdbd-rdmafake TSDBD_IO=$$io tests/test_rdma_server.sh $(SCRATCH) &&) \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_stability || exit 1; done
 
 # the portability headers (macOS shims) are part of these tests and of the server
@@ -1432,7 +1437,7 @@ repld-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb $(B)/libcrashfs.so
 	    snapnodonebits snapmakedown snapnowaitdone snapnostale snapnostall snapnosrcdown \
 	    snapstalekeep snapinstallstale snapservebeforeopen snapkeepdiverged snapsetnodefer snapclosekeep \
 	    snapdropafter snapnoendafter snapnofence snapdivlogend snapnoleftovers replaystartlog nomsgcheck nometarefuse bulkframes \
-	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout
+	    metafenceonly noepochbound nodescepoch nodesccmp checknocmp checkshort checklate downnocap keepafterout shipdead
 # r9-retain: DOWN/held retention budget mutants (server/retain.c, server/repld.c; tests/repld_mutants.sh)
 retain-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) downnocap keepafterout
@@ -1663,6 +1668,11 @@ $(B)/tsdbd-l2: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/crep
 	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
 	    $(filter-out $(B)/meta.o $(B)/cluster.o $(B)/cupgrade.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
 	    $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB) $(LDLIBS) $(URING_LIBS)
+# tsdbd's client RDMA path on the fake fabric (tests/tsdbd_rdmafake.h, tests/test_rdma_server.sh); not built without
+# TSDB_TEST_HOOKS (it builds and runs with NO_RDMA=1 too: the fake fabric stands in for the verbs)
+$(B)/tsdbd-rdmafake: server/tsdbd.c tests/tsdbd_rdmafake.h tests/plr_fake.h $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
+	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_TEST_RDMAFAKE -Iserver -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
+	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
 upgrade-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdbd-l2 $(B)/tsdb
 	$(MUT) --name upgrade-finish --uring --list "finishnocheck" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(TSDBD) \
 	    TSDBD_L2=$(B)/tsdbd-l2 TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ upgrade
@@ -1810,6 +1820,19 @@ $(B)/test_ports: tests/test_ports.c tests/harness.h $(CLIB)
 
 $(B)/test_client: tests/test_client.c $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+
+# AUTO and ON against a server that accepts the RDMA upgrade while the queue pair never connects (stubs of the
+# tsdbc_rdma_* calls ahead of $(CLIB): no device needed)
+$(B)/test_client_rdma_fallback: tests/test_client_rdma_fallback.c client/tsdb_rdma.h include/tsdb_wire.h $(CLIB)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+
+# the client's cache of opened devices on a fake HCA (includes client/tsdb_rdma.c; no device needed)
+$(B)/test_client_rdma_dev: tests/test_client_rdma_dev.c client/tsdb_rdma.c client/tsdb_rdma.h include/tsdb_wire.h $(B)/tsdb_crypto.o $(B)/rdma.flags
+	$(CC) $(CFLAGS) $(RDMA_FLAGS) -Iclient -o $@ $< $(B)/tsdb_crypto.o -ldl -lpthread
+
+# a pipelining client over a real RDMA connection to tsdbd (skips without a verbs device; test-rdma)
+$(B)/test_client_rdma: tests/test_client_rdma.c tests/rdma_dev.h tests/harness.h server/plrdma.h $(B)/plrdma.o $(B)/plrdma_dl.o $(CLIB) $(B)/rdma.flags
+	$(CC) $(CFLAGS) $(RDMA_FLAGS) -Iclient -Iserver -Isrc -o $@ $< $(B)/plrdma.o $(B)/plrdma_dl.o $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 
 $(B)/test_wire: tests/test_wire.c include/tsdb_wire.h $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)

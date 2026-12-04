@@ -269,7 +269,8 @@ enum {
     RM_DOWNNOCAP,        /* r9-retain: ignores the repl_retain_down_gb server budget (downbudget) */
     RM_KEEPAFTEROUT,     /* r9-retain: keeps extending retention even after a member is META_OUT (holdkeep) */
     RM_FULLAFTERADMIT,   /* r9-full: refuses FULL after WAL append/commit instead of before (full) */
-    RM_YOUNGLB           /* r12-young: damaged follower leaves ISR even when (nisr - 1) < min_isr (youngscrub) */
+    RM_YOUNGLB,          /* r12-young: damaged follower leaves ISR even when (nisr - 1) < min_isr (youngscrub) */
+    RM_SHIPDEAD          /* bulk_out queues part files to a non-ISR replica whose link is down (shipdown) */
 };
 
 enum { FI_REC = 1, FI_EPOCH, FI_DESC }; /* TSDB_REPLD_TEST=flipin[=epoch|desc] (repld.c flip_received) */

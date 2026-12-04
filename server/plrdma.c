@@ -958,7 +958,8 @@ static void anchor_check(struct plr_conn *c)
     else if (r > 0) {
         if (plrdma_mutant == PLR_MUT_ANCHORBYTE)
             return;
-        fprintf(stderr, "peerlink: rdma: a byte on the TCP anchor of a link on RDMA: connection ended\n");
+        fprintf(stderr, "peerlink: rdma: a byte on the TCP anchor of a link on RDMA (the peer's queue pair failed, "
+                        "or a stray byte): connection ended\n");
         fail(c, EPROTO);
     } else if (errno != EAGAIN && errno != EINTR)
         fail(c, errno);
@@ -1145,6 +1146,15 @@ static void rd_close(struct pl_transport *t)
 {
     struct plr_conn *c = (struct plr_conn *)t;
     struct pl_transport *a = c->anchor;
+    /* This end's queue pair failed: say so on the anchor before closing it, so that the peer counts a failure (its
+     * anchor_check fails the connection with EPROTO). A bare EOF stays what a process exit looks like, which the
+     * dialer does not count (plr_conn_peer_closed): without the byte an acceptor with a bad queue pair is redialed
+     * on RDMA for ever instead of being left on TCP after three failures (design-rdma.md 5.3). */
+    if (a && ((c->err && !c->ended) || plrdma_mutant == PLR_MUT_FAILBYTEALWAYS) &&
+        plrdma_mutant != PLR_MUT_NOFAILBYTE) {
+        struct iovec iv = {(char[1]){0}, 1};
+        (void)!a->ops->writev(a, &iv, 1);
+    }
     conn_release(c);
     if (a)
         a->ops->close(a);

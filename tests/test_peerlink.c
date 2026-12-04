@@ -1118,6 +1118,66 @@ static void test_bulk(void)
     unlink(dst);
 }
 
+/* repld_prune_links stops the link of a member that left the set. Its queued part-file jobs each hold an open
+ * descriptor that only the done callback closes (and with it the inode, long after the file was merged away): a
+ * stopped link must complete them at once, and refuse new ones. */
+static void test_stopjobs(void)
+{
+    enum { NJ = 300 };
+    char src[600];
+    pathf(src, sizeof src, "stopjobs-src");
+    int sfd = (int)make_file(src, 4096, 3);
+    struct pl_cfg bc;
+    memset(&bc, 0, sizeof bc);
+    bc.bulk_rate = PL_RATE_UNLIMITED;
+    bc.ping_ms = 100;
+    bc.dead_ms = 1000;
+    struct node *a = node_new(1, SECRET, &bc, 1), *b = node_new(2, SECRET, &bc, 0);
+    a->discard = 1;
+    struct plink *l = dial(b, 1, a->port, PL_KIND_BULK);
+    CHECK(WAIT_FOR(plink_up(l), 3000));
+    node_free(a); /* the follower is gone for good */
+    CHECK(WAIT_FOR(!plink_up(l), 3000));
+    static struct jres res[NJ];
+    memset(res, 0, sizeof res);
+    int queued = 0;
+    for (int i = 0; i < NJ; i++) {
+        struct pl_job j;
+        memset(&j, 0, sizeof j);
+        j.file = (uint64_t)(1 + i);
+        j.fd = sfd;
+        j.length = 4096;
+        j.meta = "x";
+        j.meta_len = 1;
+        j.max_attempts = 3;
+        j.flags = PL_JOB_NO_RESUME;
+        j.done = job_done;
+        j.arg = &res[i];
+        if (plink_bulk_send(l, &j) == PL_OK)
+            queued++;
+    }
+    CHECK(queued == NJ);
+    plink_stop(l);
+    int ndone = 0;
+    for (int ms = 0; ms < 10000 && ndone < NJ; ms += 10) {
+        ndone = 0;
+        for (int i = 0; i < NJ; i++)
+            ndone += atomic_load(&res[i].done);
+        if (ndone < NJ)
+            usleep(10000);
+    }
+    printf("  stopjobs: %d of %d queued jobs completed after plink_stop\n", ndone, queued);
+    CHECK(ndone == NJ);
+    for (int i = 0; i < NJ; i++)
+        CHECK(!atomic_load(&res[i].done) || res[i].status == PL_E_CLOSED);
+    struct jres late = {0};
+    CHECK(bulk_send_id(l, 999, sfd, 4096, "late", &late) == PL_E_CLOSED);
+    node_free(b);
+    CHECK(!atomic_load(&late.done)); /* a refused job never calls done */
+    close(sfd);
+    unlink(src);
+}
+
 static void test_bulkpipe(void)
 {
     char src[600];
@@ -4085,6 +4145,9 @@ int main(int argc, char **argv)
             } else if (!strcmp(m, "kindbucket")) {
                 peerlink_mutant = PL_MUT_KINDBUCKET;
                 only = "kindrate";
+            } else if (!strcmp(m, "stopjobs")) {
+                peerlink_mutant = PL_MUT_STOPJOBS;
+                only = "stopjobs";
             } else if (!strcmp(m, "helloignorever")) {
                 peerlink_mutant = PL_MUT_HELLOIGNOREVER;
                 only = "compat";
@@ -4149,7 +4212,7 @@ int main(int argc, char **argv)
             only = "log,bulk,resume,levels,backpressure,latency,kinds,chunk,written,fwd,fwdstream,rdma";
     }
     static const struct tcase cases[] = {
-        {"codec", test_codec},   {"log", test_log},         {"bulk", test_bulk}, {"bulkpipe", test_bulkpipe},
+        {"codec", test_codec},   {"log", test_log},         {"bulk", test_bulk}, {"bulkpipe", test_bulkpipe}, {"stopjobs", test_stopjobs},
         {"resume", test_resume}, {"secret", test_secret},   {"flip", test_flip}, {"levels", test_levels},
         {"blackhole", test_blackhole}, {"backpressure", test_backpressure}, {"backlog", test_backlog}, {"latency", test_latency}, {"kick", test_kick}, {"dataerr", test_dataerr}, {"slowcb", test_slowcb}, {"chain", test_chain}, {"rawauth", test_rawauth}, {"compat", test_compat}, {"salts", test_salts}, {"dialtype", test_dialtype}, {"endhash", test_endhash}, {"donestatus", test_donestatus},
         {"throttle", test_throttle}, {"kindrate", test_kindrate}, {"badchunk", test_badchunk}, {"replace", test_replace}, {"freehs", test_freehs},

@@ -639,7 +639,9 @@ A failure of the RDMA path ends the connection; the redial upgrades again. **Bac
 fails within 60 s of settling, each count as a failure of that peer and kind; three in a row and no offer is made to
 it for a minute (doubling to 10), logged once per change; a link that stays on RDMA for 60 s resets the count. So a
 port that flaps after READY puts the link on TCP for a while instead of taking it down every few seconds (each time
-a resume of repld). **Way back**: a link that settled on TCP because of a failure re-offers on the live link after
+a resume of repld). Only the dialer counts, so the accepting side says it: a connection whose queue pair failed
+writes one byte on its TCP anchor before closing it, which the dialer reads as a failure (EPROTO); a bare EOF is a
+process that ended or restarted, which is not counted. **Way back**: a link that settled on TCP because of a failure re-offers on the live link after
 `cluster.peer.rdma.retry_s` (600 s) once the backoff allows it (§5.1 step 8: no `on_link` change); a decline for
 `not_built`, `off` or `kind` is final for the connection. The link's drivers see the same `on_link` down and up they see after a TCP failure today, so every resume path
 already tested for TCP is the one RDMA uses.
@@ -1027,5 +1029,6 @@ the cluster gate and `make jepsen-cluster` once rd-upgrade is in, and a weekly r
   registered cell cache) and RDMA WRITE for bulk files: after the 0.11.0 numbers show the copy matters.
 - NFS over RDMA is the kernel's (docs/nfs-server.md) and this design does not change it, but the peer links share
   its fabric and port: §4 "Sharing the port", D11, D13.
-- Clients over RDMA: clients talk to tsdbd over TCP; out of scope.
+- Clients over RDMA beyond the opt-in `--client-rdma` path (built; AGENTS.md has it under `tsdbd's client RDMA path`): a connection
+  that upgrades keeps its TCP socket as the anchor, and an AUTO client whose queue pair does not connect redials on TCP.
 - Configuring IPoIB connected mode, the SM, PFC/ECN for RoCE: operations, not tsdb.

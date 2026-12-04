@@ -1418,6 +1418,64 @@ static void test_backoff(void)
     free(b);
 }
 
+/* The accepting side's queue pair fails (a path that drops its large frames, a flapping port) while the dialer's does
+ * not: the acceptor ends the connection and closes its TCP anchor. The dialer must count that as a QP failure like one
+ * of its own and, after three in a row, stay on TCP (design-rdma.md 5.3): it must not take the bare anchor EOF for a
+ * peer restart and redial on RDMA for ever (catches the missing failure report in rd_close). */
+static void test_backoff_acceptor(void)
+{
+    char err[256];
+    struct pfk_fab *f = pfk_new();
+    struct plr_pool_cfg pc = small_cfg();
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &pc, err, sizeof err); /* the acceptor's: lid 7 */
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &pc, err, sizeof err);
+    struct pl_rdma_cfg rca = fast_rcfg(pa, PL_RDMA_AUTO), rcb = fast_rcfg(pb, PL_RDMA_AUTO);
+    rcb.retry_ms = 80;
+    rcb.backoff_min_ms = 60000;
+    rcb.backoff_max_ms = 600000;
+    rca.stable_ms = rcb.stable_ms = 60000;
+    struct node *a = node_new_rdma(1, 100, 2000, PL_CHECK_NONE, &rca);
+    struct node *b = node_new_rdma(2, 100, 2000, PL_CHECK_NONE, &rcb);
+    int port = peerlink_listen(a->pl, 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+    struct plink *lb = peerlink_dial(b->pl, 1, addr, PL_KIND_LOG);
+    int settles = 0;
+    for (int k = 0; k < 8; k++) {
+        /* settled on RDMA on both sides, or on TCP: the backoff took */
+        int up = 0;
+        for (int ms = 0; ms < 5000 && !up; ms += 5) {
+            struct plink *la = peerlink_find(a->pl, 2, PL_KIND_LOG);
+            up = plink_up(lb) && (!plink_is_rdma(lb) || (la && plink_is_rdma(la)));
+            if (!up)
+                usleep(5000);
+        }
+        CHECK(up);
+        if (!plink_is_rdma(lb))
+            break;
+        settles++;
+        int d0 = atomic_load(&b->downs);
+        /* the acceptor's send fails: only its queue pairs (lid 7) go to the error state */
+        pthread_mutex_lock(&f->mu);
+        for (int i = 0; i < PFK_QPS; i++)
+            if (f->qp[i].used && f->qp[i].state == 1 && f->qp[i].d->port.lid == 7)
+                pfk_qp_err_locked(&f->qp[i]);
+        pthread_mutex_unlock(&f->mu);
+        CHECK(WAIT_FOR(atomic_load(&b->downs) > d0, 3000));
+    }
+    printf("  backoff_acceptor: %d RDMA settles before the link stayed on TCP (link now %s)\n", settles,
+           plink_is_rdma(lb) ? "rdma" : "tcp");
+    CHECK(settles == 3);
+    CHECK(plink_up(lb) && !plink_is_rdma(lb));
+    peerlink_free(b->pl);
+    peerlink_free(a->pl);
+    plr_pool_close(pa);
+    plr_pool_close(pb);
+    pfk_free(f);
+    free(a);
+    free(b);
+}
+
 /* Clean peer restarts (TCP anchor EOF/RST) within stable_ms must NOT count as QP errors and must NOT trigger RDMA
  * backoff to TCP. Also verifies rd_read() returns credits mid-burst on D=16 connections without stalling. */
 static void test_peer_closed(void)
@@ -1438,6 +1496,10 @@ static void test_peer_closed(void)
     struct pl_rdma_cfg rca = fast_rcfg(pa, PL_RDMA_AUTO), rcb = fast_rcfg(pb, PL_RDMA_AUTO);
     rca.stable_ms = 60000;
     rcb.stable_ms = 60000;
+    /* a failure the dialer counts keeps the link on TCP for this long: well past the wait for RDMA below, so that a
+     * restart counted as a failure (the exemption of a bare EOF gone) shows as a link that never comes back */
+    rcb.backoff_min_ms = 60000;
+    rcb.backoff_max_ms = 600000;
     struct node *a = node_new_rdma(1, 100, 2000, PL_CHECK_FULL, &rca);
     struct node *b = node_new_rdma(2, 100, 2000, PL_CHECK_FULL, &rcb);
     int port = peerlink_listen(a->pl, 0);
@@ -3025,7 +3087,8 @@ static const struct {
                {"noauth", PL_MUT_RDMA_NOAUTH, 1},       {"keepqueue", PL_MUT_RDMA_KEEPQUEUE, 1},
                {"seqbump", PL_MUT_RDMA_SEQBUMP, 1},     {"nobackoff", PL_MUT_RDMA_NOBACKOFF, 1},
                {"noipoib", PL_MUT_NOIPOIB, 1},          {"cmnoauth", PLR_MUT_CM_NOAUTH, 0},
-               {"cmnofallback", PL_MUT_RDMA_CM_NOFALLBACK, 1}};
+               {"cmnofallback", PL_MUT_RDMA_CM_NOFALLBACK, 1}, {"nofailbyte", PLR_MUT_NOFAILBYTE, 0},
+               {"failbytealways", PLR_MUT_FAILBYTEALWAYS, 0}};
 
 int main(int argc, char **argv)
 {
@@ -3103,7 +3166,7 @@ int main(int argc, char **argv)
                  {"wakeup", test_wakeup},     {"errors", test_errors},     {"upgrade", test_upgrade},
                  {"lateready", test_lateready}, {"abortseq", test_abortseq}, {"golost", test_golost},
                  {"declines", test_declines}, {"badauth", test_badauth},   {"backoff", test_backoff},
-                 {"peerclosed", test_peer_closed},
+                 {"peerclosed", test_peer_closed}, {"backoffacc", test_backoff_acceptor},
                  {"keepqueue", test_keepqueue}, {"ipoib", test_ipoib},     {"upframes", test_upframes},
                  {"testhook", test_testhook}, {"batch", test_batch},
                  {"cmupgrade", test_cm_upgrade}, {"cmbadauth", test_cm_badauth}, {"cmfallback", test_cm_fallback}};

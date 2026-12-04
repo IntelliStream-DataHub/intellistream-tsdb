@@ -60,9 +60,18 @@ typedef struct tsdbc_options {
     const char *user;          /* NULL: no login (a tsdbd with --no-auth) */
     const char *password;      /* the password's bytes (UTF-8, no normalization), or */
     const char *password_file; /* the first line of this file */
-    int connect_ms;            /* 0: TSDBC_CONNECT_TIMEOUT_MS; below 0 waits as long as the kernel does */
+    int connect_ms;            /* 0: TSDBC_CONNECT_TIMEOUT_MS; below 0 waits as long as the kernel does. With rdma =
+                                  TSDBC_RDMA_AUTO each of the two dials of a fallback (below) gets it: up to twice as long */
     int require_auth;          /* refuse (TSDB_ERR_AUTH) a server that does not ask for a login */
-    int rdma;                  /* TSDBC_RDMA_OFF (default), _AUTO (upgrade if advertised), _ON (require RDMA) */
+    int rdma;                  /* TSDBC_RDMA_OFF (default), _AUTO (upgrade if advertised), _ON (require RDMA).
+                                  AUTO: when the server accepts the upgrade but the queue pair does not connect, the
+                                  client dials again over TCP and, for the next 5 minutes, no AUTO connection of the
+                                  process to ANY node tries RDMA (one timer for the process, not one per node); ON fails.
+                                  Over RDMA the receive slots (8, or 4 with a small memlock) hold the replies the
+                                  application has not read, and a pipeline that sends or waits (tsdbc_insert_async,
+                                  tsdbc_wait) keeps taking them off the slots. tsdbd does not count up to 256 KiB of
+                                  unread replies against --send-timeout, as a TCP socket buffer would absorb them; a
+                                  larger backlog left unread for that long gets the connection closed, as over TCP. */
     const char *rdma_dev;      /* NULL: first active InfiniBand port; else "DEV" or "DEV:PORT" */
     int rdma_poll_us;          /* busy-poll CQ duration in us before blocking (0: default 25 us) */
 } tsdbc_options;

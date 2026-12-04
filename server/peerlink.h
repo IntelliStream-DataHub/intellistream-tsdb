@@ -343,7 +343,8 @@ struct pl_job {
     void *arg;
 };
 /* Queues a file for the link's receiver. Asynchronous; `done` runs once, on the link's thread. A call that returns
- * PL_E_FULL, PL_E_CLOSED or PL_E_INVALID did not queue the job and never calls `done`. One file at a time per link, in
+ * PL_E_FULL, PL_E_CLOSED (also: the link was stopped by plink_stop, whose queued jobs are completed with PL_E_CLOSED)
+ * or PL_E_INVALID did not queue the job and never calls `done`. One file at a time per link, in
  * order. A failure of the receiver's data callback is PL_E_IO to `done` at once (the job is not retried: the receiver's
  * disk is not a link fault); a lost link retries the job from the receiver's offset, max_attempts times. */
 int plink_bulk_send(struct plink *l, const struct pl_job *job);
@@ -476,6 +477,7 @@ enum {
     PL_MUT_NOIPOIB = 38,          /* IPoIB interface check is skipped */
     PL_MUT_RDMA_CM_NOFALLBACK = 39, /* rdma_cm failure fails to fall back to TCP in auto mode */
     PL_MUT_HELLOIGNOREVER = 40,   /* acceptor ignores HELLO cluster version and compat triple mismatch (P1) */
+    PL_MUT_STOPJOBS = 41,         /* a stopped link keeps its queued bulk jobs (and their files) and takes new ones */
 };
 /* Queues any frame type (a link's own ones too) on an open link, for the tests that play a peer that holds the secret
  * and misbehaves. */

@@ -27293,6 +27293,113 @@ static void scen_full(void)
 /* fullnonisr (r9-full; E30, D17): a non-ISR replica with fill_pct=95 pauses its own catch-up and logs once, while
  * small and large writes to the volume continue succeeding on the healthy ISR; once fill_pct drops to 87, it resumes
  * catch-up and rejoins the ISR. */
+#ifdef __linux__
+/* Open descriptors of server i that name a file in its volume directory v1 (a part file queued for shipping holds one
+ * until its job is done). */
+static int open_vol_files(int i)
+{
+    char sdir[PATH_MAX + 80], fddir[64];
+    server_dir(i, sdir, sizeof sdir);
+    snprintf(fddir, sizeof fddir, "/proc/%d/fd", (int)pids[i]);
+    DIR *d = opendir(fddir);
+    if (!d)
+        die("open_vol_files: opendir %s: %s", fddir, strerror(errno));
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        char lp[PATH_MAX + 80], tgt[PATH_MAX + 256];
+        snprintf(lp, sizeof lp, "%s/%s", fddir, de->d_name);
+        ssize_t r = readlink(lp, tgt, sizeof tgt - 1);
+        if (r <= 0)
+            continue;
+        tgt[r] = 0;
+        char pre[PATH_MAX + 90];
+        snprintf(pre, sizeof pre, "%s/v1/", sdir);
+        if (!strncmp(tgt, pre, strlen(pre)) && strstr(tgt, ".part"))
+            n++;
+    }
+    closedir(d);
+    return n;
+}
+
+/* A replica that is down and out of the ISR must not pin the leader's part files: bulk_out ships a COMMIT's files only
+ * to replicas that can take them (it fetches the rest through replica_missing when it returns), so the queue of a
+ * dead peer's link does not grow by a descriptor per file for as long as it is away. */
+static void scen_shipdown(void)
+{
+    scenario("shipdown");
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num = 0;
+    int rc;
+    if ((rc = vol_add(0, "sdn", 3, &num)) != 0 || num != 1)
+        die("shipdown: volume add sdn: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "sdn", i, 1, 0);
+    struct meta_volume v = {0};
+    if (!vol_rec(0, "sdn", &v))
+        die("shipdown: no record of sdn");
+    int L = server_of(v.leader);
+    int R = (L + 1) % 3;
+    tsdbc *c = client(L);
+    tsdbc_set_retry(c, 0);
+    tsdb_sid id = rep_series(c, "sdn.s1", "sdn", 30000);
+    await_isr(0, "sdn", 3, 10000, "all 3 replicas in ISR");
+    stop(R, SIGKILL);
+    await_isr(L, "sdn", 2, 20000, "stopped replica R dropped from ISR");
+    int base = open_vol_files(L);
+    const size_t large_n = 70000;
+    int64_t *lts = malloc(large_n * sizeof *lts);
+    float *lv = malloc(large_n * sizeof *lv);
+    if (!lts || !lv)
+        die("shipdown: malloc");
+    uint64_t expected_rows = 0;
+    for (int k = 0; k < 8; k++) {
+        for (size_t j = 0; j < large_n; j++) {
+            lts[j] = 100000 + (int64_t)k * 1000000 + (int64_t)j;
+            lv[j] = (float)k;
+        }
+        if ((rc = tsdbc_insert_series(c, id, lts, lv, large_n)) != 0)
+            die("shipdown: large write %d with R down: %s", k, ers(rc));
+        expected_rows += large_n;
+    }
+    free(lts);
+    free(lv);
+    int held = open_vol_files(L) - base;
+    if (held > 2)
+        die("shipdown: the leader holds %d part files open for the dead out-of-ISR replica after 8 large writes "
+            "(base %d)", held, base);
+    start(R);
+    await_isr(L, "sdn", 3, 30000, "replica R fetched what it missed and rejoined the ISR");
+    if ((uint64_t)rows_of(c, id) != expected_rows)
+        die("shipdown: leader has %d rows, expected %" PRIu64, rows_of(c, id), expected_rows);
+    /* The claim is that R fetched what was not shipped to it: count what R itself holds (replica reads are on). */
+    tsdbc *cr = client(R);
+    int r_rows = -1;
+    for (uint64_t t0 = now_ms(); (r_rows = rows_of(cr, id)) != (int)expected_rows && now_ms() - t0 < 30000;)
+        usleep(50000);
+    if ((uint64_t)r_rows != expected_rows)
+        die("shipdown: the replica that was down holds %d rows after it rejoined, the leader %" PRIu64, r_rows,
+            expected_rows);
+    tsdbc_close(cr);
+    tsdbc_close(c);
+    stop_all();
+    printf("  shipdown: %d extra part files held by the leader for a dead out-of-ISR replica (8 large writes); the "
+           "replica rejoined\n", held);
+}
+#else
+static void scen_shipdown(void)
+{
+    scenario("shipdown");
+    printf("  skipped: counts the server's open files in /proc/PID/fd (Linux only)\n");
+}
+#endif
+
 static void scen_fullnonisr(void)
 {
     scenario("fullnonisr");
@@ -45208,7 +45315,7 @@ int main(int argc, char **argv)
                {"replfault", scen_replfault}, {"pace", scen_pace},
                {"downkeep", scen_downkeep}, {"downbudget", scen_downbudget}, {"holdkeep", scen_holdkeep},
                {"outmove", scen_outmove}, {"ecout", scen_ecout}, {"metrics", scen_metrics}, {"progress", scen_progress},
-               {"full", scen_full}, {"fullnonisr", scen_fullnonisr}, {"ecrebuild", scen_ecrebuild},
+               {"full", scen_full}, {"fullnonisr", scen_fullnonisr}, {"shipdown", scen_shipdown}, {"ecrebuild", scen_ecrebuild},
                {"ecwhole", scen_ecwhole},
                {"nodehold", scen_nodehold}, {"nodeout", scen_nodeout}, {"nodedrain", scen_nodedrain},
                {"nodereplace", scen_nodereplace}, {"nodedestroyed", scen_nodedestroyed}, {"posmove", scen_posmove},

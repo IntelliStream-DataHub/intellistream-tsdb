@@ -346,6 +346,8 @@ enum {
     PLR_MUT_NOREARM,    /* poll_fds does not look again after arming: a completion in between is a lost wakeup */
     PLR_MUT_ANCHORBYTE, /* a byte on the anchor is ignored */
     PLR_MUT_CM_NOAUTH,  /* rdma_cm listener skips private_data nonce/HMAC verification before rdma_accept */
+    PLR_MUT_NOFAILBYTE, /* a failed queue pair closes its anchor without the byte that reports the failure */
+    PLR_MUT_FAILBYTEALWAYS, /* every close writes that byte: a clean restart of the peer counts as a failure */
 };
 extern int plrdma_mutant;
 extern int plrdma_drain_ms; /* tests: PLR_DRAIN_MS */
