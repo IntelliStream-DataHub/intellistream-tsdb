@@ -6,8 +6,32 @@ runbook_setup() {
     rb_setup_cluster 3
 }
 
+# A producer that keeps writing while the window opens: round i sends an oracle of i series (the first i-1 series
+# are the same rows again, series i is new) and, once the cluster acknowledged it, records i in "acked". It stops
+# when the block says so ("writers-stop": the operator's "stop your producers"), after the round that is running,
+# and then writes "writers-done". A round that fails (the servers were stopped under it) is never recorded, so
+# "acked" is only ever what a client was told is on disk. The new cluster must hold all of it.
+rb_format_writer() {
+    local d="$RUNBOOK_CLUSTER_DIR" o="$RUNBOOK_ORACLE_DIR" lead i=3
+    lead=$(rb_vol_leader "$(rb_peer 1)" "$d/secret" plant)
+    echo 3 > "$d/acked"
+    while [ ! -e "$d/writers-stop" ]; do
+        i=$((i + 1))
+        "$B/tsdb-bench" --export "$o/w$i.rowbinary" --series "$i" --points 500 >/dev/null || return 1
+        if "$B/tsdbc-bench" load "$o/w$i.rowbinary" --host 127.0.0.1 --port "$(rb_cport "$lead")" \
+            --volume plant --conns 1 >/dev/null 2>&1; then
+            echo "$i" > "$d/acked.tmp" && mv "$d/acked.tmp" "$d/acked"
+        else
+            return 1
+        fi
+        sleep 0.5
+    done
+    : > "$d/writers-done"
+}
+
 runbook_fault() {
-    return 0
+    ( rb_format_writer ) &
+    RB_PIDS+=("$!")
 }
 
 runbook_check() {
@@ -35,7 +59,12 @@ assert d["health"]["volumes_ok"] == 1, d["health"]
     local lead
     lead=$(rb_vol_leader "$new_peer1" "$new_sec" plant)
     new_cport1=$(cut -d' ' -f1 "$RUNBOOK_CLUSTER_DIR/new/n$lead/port")
-    rb_check_data 127.0.0.1 "$new_cport1" "$RUNBOOK_ORACLE_DIR/data.rowbinary"
+    # Everything the writer was told is on disk, down to the last round before it stopped.
+    local acked
+    acked=$(cat "$RUNBOOK_CLUSTER_DIR/acked")
+    [ "$acked" -ge 5 ] || rb_die "the writer acknowledged only $acked series: too little to prove anything"
+    rb_check_data 127.0.0.1 "$new_cport1" "$RUNBOOK_ORACLE_DIR/w$acked.rowbinary"
+    [ -e "$RUNBOOK_CLUSTER_DIR/writers-done" ] || rb_die "the writer did not stop cleanly"
 
     local pf pid
     for pf in "$RUNBOOK_CLUSTER_DIR"/new/n*/pid; do

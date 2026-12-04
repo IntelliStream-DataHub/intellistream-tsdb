@@ -50,8 +50,10 @@ and `build/tsdb --version` print; `make test` runs it too.
   `META_SNAP_VERSION`, or `PL_CL_VERSION`) moved since the previous release, add an explicit maintenance-window
   paragraph under the release heading stating which member(s) changed, that rolling upgrades are refused across the
   mismatch (`upgrade check`, `node prepare`, and peer `HELLO` name both triples), and the exact carry-over procedure
-  (`tsdb cluster backup` -> stop all `tsdbd` -> install -> carry data over / converter or `backup export` + `import`
-  -> start -> `tsdb cluster upgrade finish`).
+  (full `tsdb cluster backup` while serving -> stop every writer -> final `tsdb cluster backup` + `backup verify` ->
+  stop all `tsdbd` -> install -> carry data over / converter or `backup export --id` of the final backup + `import`
+  -> start -> `tsdb cluster upgrade finish`; the paragraph must say that rows acknowledged after the final backup's
+  `P` are not carried over).
 - Check every line of the changelog entry against the code, not against plans: e.g. each client's protocol
   version (`include/tsdb_protocol.h`, `client/rust/src/protocol.rs`, `client/java/.../Protocol.java`), and
   features the roadmap still lists as to do.

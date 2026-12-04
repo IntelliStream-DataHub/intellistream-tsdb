@@ -13,9 +13,12 @@ disk format and the wire protocol.
 format (`9 -> 10`), metadata snapshot (`14`), and peer protocol (`12`) moved since `0.10.x`, rolling upgrades from
 `0.10.x` are refused at `HELLO`, `upgrade check`, `node prepare`, and startup state-file preflight (naming both
 triples/versions). Carry data over in a maintenance window: export standalone databases with `0.10.x` (`tsdb DIR export
--o FILE`) and import with `0.11.0` (`tsdb NEWDIR import FILE`), or for clusters run `tsdb cluster backup` -> stop all
-`tsdbd` -> install `0.11.0` -> carry data over (`tsdb cluster backup export` + `tsdb import --server`) -> start ->
-`tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
+-o FILE`) and import with `0.11.0` (`tsdb NEWDIR import FILE`), or for clusters (a `0.10.x` cluster has no `tsdb cluster backup`: treat it as a development cluster to initialise again, or copy
+its series out through a client) run a full `tsdb cluster backup` while serving -> stop every writer -> a final
+`tsdb cluster backup` and `backup verify` -> stop all `tsdbd` -> install `0.11.0` -> carry that final backup over
+(`tsdb cluster backup export --id ID` + `tsdb import --server ... --volume NAME=NAME`; rows acknowledged after its
+position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
+-> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
 - **Raw block devices and HM-SMR / ZNS zoned drives for EC chunk stores (`src/chunkstore_raw.[ch]`, `src/rawcs/`,
   `src/disk.c`, `tools/tsdb-cli.c`).** EC chunk stores now run directly on raw block devices (`/dev/sdX`,

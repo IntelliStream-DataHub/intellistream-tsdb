@@ -1094,10 +1094,9 @@ bit 0 gated on `cluster_version() >= 2`, and `TSDB_TEST_BUMP_FORMAT=disk|meta|pe
 (`tests/upgrade/builds.sh`, verifying compat triples, link/open/`upgrade check`/`node prepare` refusals naming both
 triples and `STATEVER_WINDOW_MSG`, and same-triple `bump` cluster join). Offline export (`tools/bkexport.[ch]`,
 `tsdb cluster backup export`) and network import (`tools/dump.c`, `tsdb import --server`, tested in
-`tests/test_bkexport.c` and `tests/test_netimport.sh`) are built; note that `add_map_net()` in `tools/dump.c`
-currently requires `--volume OLD=NAME` `OLD` to be empty or an absolute path (bare cluster volume names from `backup
-export` work in embedded `tsdb import` via `add_map()` and need `vname_cluster_valid()` in `add_map_net()` for direct
-`--server` carry-over). `jepsen_cluster --nemesis upgrade` (`built=0` in `tests/jepsen/jepsen_cluster.c`), `make
+`tests/test_bkexport.c` and `tests/test_netimport.sh`) are built; `add_map_net()` in `tools/dump.c` takes
+`--volume OLD=NAME` with `OLD` empty, an absolute path, or a bare cluster volume name (`vname_cluster_valid()`), so a
+`backup export` stream imports directly with `--server`. `jepsen_cluster --nemesis upgrade` (`built=0` in `tests/jepsen/jepsen_cluster.c`), `make
 upgrade-test` / `make upgrade-test-long` (`tools/release-gates.sh` expects `upgrade-test`), and the scripted window
 test remain for `p2-roll` and `p2-window`.
 
@@ -1311,9 +1310,8 @@ each volume read-only at `P` into a private `mkdtemp` scratch dir with decoded `
 and streams `TSDBDUMP`) and the new CLI runs `tsdb import --server HOST:PORT FILE --volume OLD=NAME` (`tools/dump.c`,
 `SERIES_CREATE`, `INSERT_VALUES`, `STATE`, `SET_RETENTION`). Because `TSDBDUMP` is logical (~10 M rows/s, with ~80 G
 rows per TB of node data, or days to weeks at 10–100 TB/node), export/import is suited to test and small clusters;
-production format changes in 0.12+ will ship offline converters. (On `v0.11-int`, `add_map_net()` in `tools/dump.c`
-still checks `vpath_valid()` without `vname_cluster_valid()`, so direct `import --server` of `backup export` streams
-needs that one-line fix before `p2-window`.)
+production format changes in 0.12+ will ship offline converters. (`add_map_net()` in `tools/dump.c` accepts the bare cluster volume names that `backup export`
+streams carry, so no staging database is needed.)
 
 ### 14.3 Backup and restore (E42)
 

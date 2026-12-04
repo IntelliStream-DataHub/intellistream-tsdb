@@ -661,8 +661,9 @@ vol_status 1
 
 When an erasure-coded volume loses more than `M` stripe holders permanently (`tsdb cluster node destroyed`), `status volume V` reports `health lost` and `settled_state lost`. Reads of affected settled partitions return `TSDB_ERR_IO` (while stats-only queries and young parts still answer), and new writes fail with `UNAVAILABLE (TSDB_WHY_LOST)` so an operator checks whether a backup exists before retiring the lost settled objects.
 
-- **If you have a physical cluster backup**: restore the cluster into a new cluster with `tsdb cluster restore-data` ([Backup and restore](#backup-and-restore)), or export the affected series from the backup (`tsdb cluster backup export DIR --volumes V -o FILE`) and import them into a healthy volume with `tsdb import --server`.
-- **If no backup covers the lost settled objects**: run `tsdb cluster volume salvage PEER VOLUME [--force] --secret-file F` to drop only the unrecoverable settled `.ec` objects (fewer than `K` non-`destroyed` positions). `volume salvage` refuses while an `out` stripe holder could still return unless you pass `--force`. Young parts, surviving settled objects, and healthy writes resume once `MK_DROP_OBJ` commits.
+- **If you have a physical cluster backup, put the lost objects back in place first**: run `tsdb cluster volume salvage PEER VOLUME --from-backup DIR [--cluster-uuid UUID] [--force] --secret-file F`. For every lost settled object it looks for the newest complete, verified backup in `DIR` that holds it, writes it back across the stripe group, and drops only the lost objects that no backup holds. Healthy objects are never touched. It prints how many objects it restored, dropped and left alone, and for each restored partition the backup position `P`: rows written to that partition after `P` are not in the backup and are gone. The volume serves again once it has finished. This needs no second cluster.
+- **Or restore everything into a new cluster**: `tsdb cluster restore-data` ([Backup and restore](#backup-and-restore)), or export the affected series from the backup (`tsdb cluster backup export DIR --volumes V -o FILE`) and import them into a healthy volume with `tsdb import --server`. Slower, but it leaves the damaged cluster untouched.
+- **If no backup covers the lost settled objects**: run `tsdb cluster volume salvage PEER VOLUME [--force] --secret-file F` (without `--from-backup`) to drop only the unrecoverable settled `.ec` objects (fewer than `K` non-`destroyed` positions). **Those objects, and the rows in them, are gone for good**, so look for a backup first. `volume salvage` refuses while an `out` stripe holder could still return unless you pass `--force`. Young parts, surviving settled objects, and healthy writes resume once `MK_DROP_OBJ` commits.
 
 <!-- runbook salvage -->
 ```sh
@@ -765,11 +766,18 @@ build/tsdb cluster upgrade status "$(peer 1)" --secret-file "$D/secret"
 
 When `tsdb cluster upgrade check` (or `node prepare`) exits `3`, the new release changes the disk format, metadata snapshot version, or peer protocol version, so nodes running the old and new builds cannot mix. Use a maintenance window:
 
-1. **Take and verify a physical backup**: run `tsdb cluster backup PEER --to DIR --secret-file F` and `tsdb cluster backup verify DIR` so you can roll back to the previous release if needed.
-2. **Stop every `tsdbd`**: clients receive `UNAVAILABLE` and retry (or connectors such as Pulsar buffer) during the window.
-3. **Upgrade the binaries and carry the data forward**:
+The window has one rule that is easy to get wrong: **only rows that are in the backup you carry over arrive in the new cluster.** A backup is a copy at one moment (each volume's cut `P`). Anything a client wrote and the cluster acknowledged after that moment lives only in the old cluster's directories. A first backup takes hours on a big cluster, so taking it, stopping the servers and carrying that backup over would silently drop everything written in between, and clients would never know (they got "ok", so they do not retry and a connector such as Pulsar does not send the rows again). So the last backup must be taken **after** the writers have stopped:
+
+1. **Take a full backup while the cluster still serves**: `tsdb cluster backup PEER --to DIR --secret-file F`, then `tsdb cluster backup verify DIR`. It is the long one; the next one only copies what changed, so it is short.
+2. **Stop every writer.** Every member accepts writes for every volume (it forwards them), so stop the producers or close the client port on every server. Check that nothing is writing any more. Clients that only read may stay.
+3. **Take a final backup and verify it**: run `tsdb cluster backup PEER --to DIR --secret-file F` again (it is incremental, so it is quick) and note its ID from the line `backup ID complete`; then `tsdb cluster backup verify DIR ID`. Rows acknowledged after this backup's `P` are **not** carried over, which is why nothing may write between this step and step 4.
+4. **Stop every `tsdbd`**: clients receive `UNAVAILABLE` and retry (or connectors such as Pulsar buffer) during the window.
+5. **Upgrade the binaries and carry the data forward**:
    - If the release ships an in-place converter (`tsdb DIR upgrade` or metadata converter, or when only the peer protocol changed), install the new binaries, run the documented converter, start every `tsdbd`, and run `tsdb cluster upgrade finish`.
-   - Otherwise, export the verified backup into a portable `TSDBDUMP` stream (`tsdb cluster backup export DIR -o cluster.tsdbdump`) with the **old** release's `tsdb`, initialize a fresh cluster with the **new** release (`tsdb cluster init`, `node add`, `volume add`), and import the stream (`tsdb import --server HOST:PORT,...`). (Note: in v0.11.0, `tsdb import --server --volume` maps exported root/path volumes such as `=plant`; stage a named cluster volume through a local `tsdb DIR import --volume plant=` and `tsdb DIR export` first so `import --server --volume =plant` accepts it cleanly.)
+   - Otherwise, export exactly the final backup into a portable `TSDBDUMP` stream (`tsdb cluster backup export DIR --id ID -o cluster.tsdbdump`) with the **old** release's `tsdb`, initialize a fresh cluster with the **new** release (`tsdb cluster init`, `node add`, `volume add`), and import the stream straight into it (`tsdb import --server HOST:PORT,... cluster.tsdbdump --volume NAME=NAME` for every cluster volume: the first name is the volume the rows came from, the second the volume they go to).
+6. **Keep the old disks and the backup untouched until the new cluster has been checked** (read some series from every volume and compare them with what you expect). Nothing else holds the rows of a failed carry-over.
+
+A 0.10.x cluster has no `tsdb cluster backup` (it arrives in 0.11.0), so steps 1 to 3 do not exist for it: treat those as development clusters you initialise again, or copy the series out through a client.
 
 <!-- runbook format-change -->
 ```sh
@@ -804,18 +812,35 @@ wait_new_for() {
 }
 
 build/tsdb cluster upgrade check "$(peer 1)" --to build/tsdbd --secret-file "$D/secret"
+
+# 1. A full backup while the cluster serves.
 build/tsdb cluster backup "$(peer 1)" --to "$D/backup" --secret-file "$D/secret"
 build/tsdb cluster backup verify "$D/backup"
 
+# 2. Stop every writer. Here, the stand-in for "stop your producers" is a file the test's writer watches;
+#    wait until it says that it has stopped and that everything it sent was acknowledged.
+touch "$D/writers-stop"
+for _ in $(seq 300); do
+    [ -e "$D/writers-done" ] && break
+    sleep 0.1
+done
+[ -e "$D/writers-done" ] || { echo "the writers did not stop" >&2; false; }
+
+# 3. The final backup, after the last write. Its ID is on the line "backup ID complete".
+final=$(build/tsdb cluster backup "$(peer 1)" --to "$D/backup" --secret-file "$D/secret" \
+        | sed -n 's/^backup \([0-9][0-9]*\) complete.*/\1/p')
+[ -n "$final" ] || { echo "no backup ID in the output of cluster backup" >&2; false; }
+build/tsdb cluster backup verify "$D/backup" "$final"
+
+# 4. Stop every tsdbd.
 for n in 1 2 3; do
     pid=$(cat "$D/n$n/pid")
     kill "$pid"
     wait "$pid" 2>/dev/null || true
 done
 
-build/tsdb cluster backup export "$D/backup" -o "$D/cluster.tsdbdump"
-build/tsdb "$D/stage" import "$D/cluster.tsdbdump" --volume plant=
-build/tsdb "$D/stage" export -o "$D/net.tsdbdump"
+# 5. Export exactly that backup, with the old release's tsdb.
+build/tsdb cluster backup export "$D/backup" --id "$final" -o "$D/cluster.tsdbdump"
 
 mkdir -p "$D/new"
 build/tsdb cluster secret "$D/new/secret"
@@ -849,7 +874,7 @@ for _ in $(seq 150); do
 done
 
 servers="127.0.0.1:$(new_cport 1),127.0.0.1:$(new_cport 2),127.0.0.1:$(new_cport 3)"
-build/tsdb import --server "$servers" "$D/net.tsdbdump" --volume =plant
+build/tsdb import --server "$servers" "$D/cluster.tsdbdump" --volume plant=plant
 build/tsdb cluster upgrade finish "$(new_peer 1)" --secret-file "$D/new/secret"
 ```
 
@@ -1025,7 +1050,7 @@ Prometheus alert rules ship in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 - **Rules**: `TsdbVolumeLost` (`page`, settled state `lost` / `why="lost"`) and `TsdbChunkRepairUnrecoverable` (`page`, chunk repair found fewer than `K` valid shards).
 - **Meaning**: More than `M` stripe holders of an EC volume are declared `destroyed` (or fewer than `K` valid shards remain for an object), so affected settled partitions cannot be reconstructed from surviving chunks.
 - **First command**: `tsdb cluster status volume V PEER --secret-file /etc/tsdb/cluster.secret` and `tsdb cluster status PEER --secret-file /etc/tsdb/cluster.secret`.
-- **Follow**: [Backup and restore](#backup-and-restore) to restore lost data, or [Salvage](#salvage) (`tsdb cluster volume salvage`) to drop unrecoverable `.ec` objects and resume serving.
+- **Follow**: [Salvage](#salvage): with a backup, `tsdb cluster volume salvage PEER VOLUME --from-backup DIR` puts the lost objects back in place; a full restore into a new cluster is in [Backup and restore](#backup-and-restore). Plain `volume salvage` without a backup drops the unrecoverable `.ec` objects for good and resumes serving.
 
 ### Alert: Member down
 
