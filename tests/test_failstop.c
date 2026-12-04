@@ -32,10 +32,16 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
 #include "portable.h"
+#include "internal.h" /* the replica stage and the group-committed directory fsync (test_stage_dir_fsync) */
+#include "replica.h"
+#include "ecapply.h" /* rs_cold_begin, rs_cold_done: saves of RSTATE */
 
 static int failures;
 
@@ -193,7 +199,41 @@ static int sync_call(int op, long sysno, int fd)
 }
 
 int fsync(int fd) { return sync_call(F_FSYNC, SYS_fsync, fd); }
-int fdatasync(int fd) { return sync_call(F_FDATASYNC, SYS_fdatasync, fd); }
+/* mb_on: an fdatasync of a merge thread on a path with mb_match does not return until mb_on is cleared (a hung device) */
+static atomic_int mb_on, mb_hung;
+static char mb_match[32];
+/* mb_delay_ms: the same fdatasync takes this long instead (a slow device), and mb_total counts them */
+static atomic_int mb_delay_ms, mb_total;
+
+static void merge_block(int fd)
+{
+#ifdef __linux__
+    char nm[32] = "", path[512];
+    if (prctl(PR_GET_NAME, nm) != 0 || strcmp(nm, "tsdb-merge") != 0)
+        return;
+    path_of(fd, path, sizeof path);
+    if (!strstr(path, mb_match))
+        return;
+    if (atomic_load(&mb_delay_ms) > 0) {
+        atomic_fetch_add(&mb_total, 1);
+        usleep((useconds_t)atomic_load(&mb_delay_ms) * 1000);
+        return;
+    }
+    atomic_fetch_add(&mb_hung, 1);
+    while (atomic_load(&mb_on))
+        usleep(10000);
+    atomic_fetch_sub(&mb_hung, 1);
+#else
+    (void)fd;
+#endif
+}
+
+int fdatasync(int fd)
+{
+    if (atomic_load(&mb_on) || atomic_load(&mb_delay_ms) > 0)
+        merge_block(fd);
+    return sync_call(F_FDATASYNC, SYS_fdatasync, fd);
+}
 
 static ssize_t real_write(int fd, const void *buf, size_t n)
 {
@@ -1573,6 +1613,404 @@ static void test_merge(const char *base)
     printf("  failed merges, and a merge in flight when the engine fails\n");
 }
 
+/* The background merges' cap is per device. Merges hung in fdatasync on one device (a dead disk or NFS server: the
+ * call does not return) hold the slots of that device only: the merges of a volume on another device go on, a drop on
+ * it returns, and its inserts are not held by backpressure behind parts that merely wait for a slot. With one
+ * process-wide cap, two such volumes held every slot and the healthy volume's parts stayed `merging` for the whole
+ * outage. Linux only (the hang is made in fdatasync of the threads named tsdb-merge). */
+#ifdef __linux__
+static dev_t merge_fake_dev(eng *e) { return strstr(e->dir, "-dead") || strstr(e->dir, "mergefair") ? 2 : 1; }
+
+typedef struct {
+    tsdb *db;
+    tsdb_sid id;
+    int n;
+    int64_t t0;
+    atomic_int done;
+    int rc;
+} burst;
+
+static void *burst_main(void *arg)
+{
+    burst *b = arg;
+    int64_t ts[100];
+    float v[100];
+    for (int k = 0; k < b->n && b->rc == 0; k++) {
+        for (int i = 0; i < 100; i++) {
+            ts[i] = b->t0 + (int64_t)k * 1000 + i;
+            v[i] = (float)i;
+        }
+        b->rc = tsdb_insert_series(b->db, b->id, ts, v, 100);
+    }
+    atomic_store(&b->done, 1);
+    return NULL;
+}
+
+typedef struct {
+    eng *e;
+    atomic_int *done;
+    int rc;
+} merge_dropper;
+
+static void *merge_drop_main(void *arg)
+{
+    merge_dropper *d = arg;
+    d->rc = eng_drop_before(d->e, 1000000); /* everything the bursts wrote */
+    atomic_store(d->done, 1);
+    return NULL;
+}
+
+static bool wait_until(atomic_int *flag, int want, int ms)
+{
+    for (int i = 0; i < ms; i++) {
+        if (atomic_load(flag) >= want)
+            return true;
+        sleep_ms(1);
+    }
+    return atomic_load(flag) >= want;
+}
+
+static void test_merge_slots_per_device(const char *base)
+{
+    char name[600], dead[8][700], cmd[1100];
+    snprintf(name, sizeof name, "%s/failstop-mergedev", base);
+    int limit = merge_slot_limit();
+    int ndead = limit / 2 + 1; /* two merge threads each: more than the cap's slots */
+    for (int i = 0; i < ndead; i++) {
+        snprintf(dead[i], sizeof dead[i], "%s-dead%d", name, i);
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", dead[i]);
+        if (system(cmd) != 0)
+            failures++;
+    }
+    merge_test_dev = merge_fake_dev;
+    tsdb_options o = opts();
+    o.merge_threads = 2;
+    o.partition_classes = 0;
+    tsdb *db = open_fresh(name, o);
+    tsdb_sid live, did[8];
+    OK(tsdb_series(db, "live", &live));
+    for (int i = 0; i < ndead; i++) {
+        uint32_t ix;
+        char sn[16];
+        snprintf(sn, sizeof sn, "dead%d", i);
+        OK(tsdb_volume_add(db, dead[i], &ix));
+        OK(tsdb_series_at(db, sn, dead[i], &did[i]));
+    }
+    strcpy(mb_match, "-dead");
+    atomic_store(&mb_on, 1);
+    burst bd[8];
+    pthread_t th[8], tl, td;
+    for (int i = 0; i < ndead; i++) {
+        bd[i] = (burst){.db = db, .id = did[i], .n = 16, .t0 = 0};
+        pthread_create(&th[i], NULL, burst_main, &bd[i]);
+    }
+    for (int i = 0; i < ndead; i++)
+        pthread_join(th[i], NULL);
+    /* every slot of the dead device is taken by a merge that does not return */
+    CHECK(wait_until(&mb_hung, limit, 60000));
+    /* the cap holds: no more merges than slots hang on the device, though 2 * ndead threads want one */
+    sleep_ms(300);
+    CHECK(atomic_load(&mb_hung) == limit);
+    /* a volume on the full device: its threads are refused and wait with nothing marked `merging`, so its drop
+     * returns (parts that wait for a slot are never `merging`) */
+    char extra[700];
+    snprintf(extra, sizeof extra, "%s-deadx", name);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", extra);
+    if (system(cmd) != 0)
+        failures++;
+    uint32_t xix;
+    tsdb_sid xid;
+    OK(tsdb_volume_add(db, extra, &xix));
+    OK(tsdb_series_at(db, "deadx", extra, &xid));
+    burst bx = {.db = db, .id = xid, .n = 16, .t0 = 0};
+    burst_main(&bx);
+    CHECK(bx.rc == 0);
+    sleep_ms(300); /* its threads have asked for a slot by now */
+    eng *xe = tsdb_test_engine(db, xix);
+    atomic_int xdropped = 0;
+    merge_dropper xd = {xe, &xdropped, 0};
+    pthread_t txd;
+    pthread_create(&txd, NULL, merge_drop_main, &xd);
+    CHECK(wait_until(&xdropped, 1, 60000));
+    CHECK(atomic_load(&mb_hung) == limit);
+    /* the healthy volume: its merges go on and bring its parts down */
+    burst bl = {.db = db, .id = live, .n = 16, .t0 = 0};
+    pthread_create(&tl, NULL, burst_main, &bl);
+    pthread_join(tl, NULL);
+    CHECK(bl.rc == 0);
+    bool merged = false;
+    for (int i = 0; i < 60000 && !merged; i++) {
+        tsdb_volume_stats st;
+        OK(tsdb_get_volume_stats(db, 0, &st));
+        merged = st.parts <= 4;
+        if (!merged)
+            sleep_ms(1);
+    }
+    CHECK(merged);
+    /* more inserts into one partition than the backpressure's 300 parts: they return, merges keep up */
+    burst bm = {.db = db, .id = live, .n = 400, .t0 = 100000};
+    pthread_create(&td, NULL, burst_main, &bm);
+    CHECK(wait_until(&bm.done, 1, 60000));
+    CHECK(bm.rc == 0);
+    /* a drop on the healthy volume returns: no part of it waits `merging` for a slot */
+    eng *e = tsdb_test_engine(db, 0);
+    atomic_int dropped = 0;
+    merge_dropper da = {e, &dropped, 0};
+    pthread_t tdrop;
+    pthread_create(&tdrop, NULL, merge_drop_main, &da);
+    CHECK(wait_until(&dropped, 1, 60000));
+    atomic_store(&mb_on, 0); /* the dead device answers again */
+    pthread_join(txd, NULL);
+    CHECK(xd.rc == 0);
+    pthread_join(tdrop, NULL);
+    pthread_join(td, NULL);
+    CHECK(da.rc == 0);
+    tsdb_close(db);
+    merge_test_dev = NULL;
+    printf("  merge slots are per device: a hung device leaves the others merging\n");
+}
+
+/* The key of the cap is the st_dev of the volume's directory (no test hook): two directories on one file system share
+ * their merges' slots, and one on another file system does not. */
+static void test_merge_dev_key(const char *base)
+{
+    char name[600], other[600];
+    snprintf(name, sizeof name, "%s/failstop-mergekey", base);
+    merge_test_dev = NULL;
+    tsdb *db = open_fresh(name, opts());
+    eng *e = tsdb_test_engine(db, 0);
+    struct stat sb;
+    CHECK(stat(name, &sb) == 0);
+    CHECK(merge_dev_of(e) == sb.st_dev);
+    struct stat shm;
+    if (stat("/dev/shm", &shm) == 0 && shm.st_dev != sb.st_dev && access("/dev/shm", W_OK) == 0) {
+        snprintf(other, sizeof other, "/dev/shm/tsdb-failstop-mergekey-%d", (int)getpid());
+        char cmd[800];
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", other);
+        if (system(cmd) != 0)
+            failures++;
+        uint32_t ix;
+        if (tsdb_volume_add(db, other, &ix) == 0) {
+            eng *e2 = tsdb_test_engine(db, ix);
+            CHECK(merge_dev_of(e2) == shm.st_dev);
+            CHECK(merge_dev_of(e2) != merge_dev_of(e));
+        } else {
+            failures++;
+        }
+        tsdb_close(db);
+        if (system(cmd) != 0)
+            failures++;
+    } else {
+        tsdb_close(db);
+    }
+    printf("  merge slots are counted per st_dev of the volume's directory\n");
+}
+
+typedef struct {
+    tsdb *db;
+    tsdb_sid id;
+    atomic_int *stop;
+    int rc;
+} hog;
+
+static void *hog_main(void *arg)
+{
+    hog *h = arg;
+    int64_t t = 0;
+    int64_t ts[100];
+    float v[100];
+    while (!atomic_load(h->stop) && h->rc == 0) {
+        for (int i = 0; i < 100; i++) {
+            ts[i] = t++;
+            v[i] = (float)i;
+        }
+        h->rc = tsdb_insert_series(h->db, h->id, ts, v, 100);
+        sleep_ms(5);
+    }
+    return NULL;
+}
+
+/* Fair queue: more volumes than slots want to merge on one (slow) device, and one more volume on that device (the
+ * root) has to get its turn in a bounded number of the others' merges, counted, never timed. A thread that gave its
+ * sources back and polled for a free slot never found one while the others released and re-took theirs at once:
+ * the quiet volume's first merge came after 28 s to never, its parts piled up and its inserts were held by the
+ * backpressure. Merges of the dead volumes take 100 ms (the hook counts them: a merge has at most two syncs). */
+static void test_merge_slots_fair(const char *base)
+{
+    char name[600], dead[8][700], cmd[1100];
+    snprintf(name, sizeof name, "%s/failstop-mergefair", base);
+    int limit = merge_slot_limit();
+    int ndead = limit / 2 + 1;
+    for (int i = 0; i < ndead; i++) {
+        snprintf(dead[i], sizeof dead[i], "%s-dead%d", name, i);
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", dead[i]);
+        if (system(cmd) != 0)
+            failures++;
+    }
+    merge_test_dev = merge_fake_dev;
+    tsdb_options o = opts();
+    o.merge_threads = 2;
+    o.partition_classes = 0;
+    tsdb *db = open_fresh(name, o);
+    tsdb_sid live, did[8];
+    OK(tsdb_series(db, "live", &live));
+    for (int i = 0; i < ndead; i++) {
+        uint32_t ix;
+        char sn[16];
+        snprintf(sn, sizeof sn, "dead%d", i);
+        OK(tsdb_volume_add(db, dead[i], &ix));
+        OK(tsdb_series_at(db, sn, dead[i], &did[i]));
+    }
+    strcpy(mb_match, "-dead");
+    atomic_store(&mb_total, 0);
+    atomic_store(&mb_delay_ms, 100);
+    atomic_int stop = 0;
+    hog hg[8];
+    pthread_t th[8];
+    for (int i = 0; i < ndead; i++) {
+        hg[i] = (hog){.db = db, .id = did[i], .stop = &stop};
+        pthread_create(&th[i], NULL, hog_main, &hg[i]);
+    }
+    /* the hogs' backlog is there: their merges keep every slot of the device busy */
+    for (int i = 0; i < 60000 && atomic_load(&mb_total) < 4 * limit; i++)
+        sleep_ms(1);
+    CHECK(atomic_load(&mb_total) >= 4 * limit);
+    /* the quiet volume writes parts that need merging, and the hogs go on */
+    burst bl = {.db = db, .id = live, .n = 16, .t0 = 0};
+    burst_main(&bl);
+    CHECK(bl.rc == 0);
+    int at_start = atomic_load(&mb_total);
+    bool merged = false;
+    for (int i = 0; i < 120000 && !merged; i++) {
+        tsdb_volume_stats st;
+        OK(tsdb_get_volume_stats(db, 0, &st));
+        merged = st.parts <= 4;
+        if (!merged)
+            sleep_ms(1);
+    }
+    int waited = atomic_load(&mb_total) - at_start;
+    CHECK(merged);
+    /* its turn comes after the merges of the queue ahead of it: every merge thread of the device once, and the
+     * slots in flight; a merge has at most two syncs */
+    int bound = 2 * (2 * (ndead + 1) + limit);
+    if (waited > bound) {
+        printf("  the quiet volume waited for %d syncs of the others, bound %d\n", waited, bound);
+        failures++;
+    }
+    atomic_store(&stop, 1);
+    for (int i = 0; i < ndead; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(hg[i].rc == 0);
+    }
+    atomic_store(&mb_delay_ms, 0);
+    tsdb_close(db);
+    merge_test_dev = NULL;
+    printf("  merge slots are handed on in arrival order: a quiet volume of a busy device merges (waited for %d syncs)\n",
+           waited);
+}
+
+static atomic_int mbusy_hold, mbusy_in;
+
+static void merge_busy_hold(void)
+{
+    atomic_fetch_add(&mbusy_in, 1);
+    while (atomic_load(&mbusy_hold))
+        usleep(1000);
+}
+
+/* A thread that was refused a slot queues for one only after it gave its sources back. When every merge of the device
+ * ends in between, no release is left to hand it a slot: it must take a free one itself. It used to queue
+ * unconditionally and waited for ever, and as its place in the queue refused everybody else, no merge of any volume on
+ * the device ran again until a close. */
+static void test_merge_slot_late_waiter(const char *base)
+{
+    char name[600], dead[8][700], cmd[1100];
+    snprintf(name, sizeof name, "%s/failstop-mergelate", base);
+    int limit = merge_slot_limit();
+    int ndead = limit / 2 + 1;
+    for (int i = 0; i < ndead; i++) {
+        snprintf(dead[i], sizeof dead[i], "%s-dead%d", name, i);
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", dead[i]);
+        if (system(cmd) != 0)
+            failures++;
+    }
+    merge_test_dev = merge_fake_dev;
+    tsdb_options o = opts();
+    o.merge_threads = 2;
+    o.partition_classes = 0;
+    tsdb *db = open_fresh(name, o);
+    tsdb_sid did[8];
+    uint32_t ix[8];
+    for (int i = 0; i < ndead; i++) {
+        char sn[16];
+        snprintf(sn, sizeof sn, "dead%d", i);
+        OK(tsdb_volume_add(db, dead[i], &ix[i]));
+        OK(tsdb_series_at(db, sn, dead[i], &did[i]));
+    }
+    strcpy(mb_match, "-dead");
+    atomic_store(&mbusy_in, 0);
+    atomic_store(&mbusy_hold, 1);
+    atomic_store(&merge_test_busy, merge_busy_hold);
+    atomic_store(&mb_on, 1);
+    /* two partitions of each volume, one for each of its merge threads: a merge can claim all parts of a partition */
+    for (int i = 0; i < 2 * ndead; i++) {
+        burst b = {.db = db, .id = did[i / 2], .n = 16, .t0 = i % 2 * 86400000LL};
+        burst_main(&b);
+        CHECK(b.rc == 0);
+    }
+    /* the slots are taken by merges that hang, and the threads left over were refused and stand before the queue */
+    CHECK(wait_until(&mb_hung, limit, 60000));
+    CHECK(wait_until(&mbusy_in, 2 * ndead - limit, 60000));
+    atomic_store(&mb_on, 0); /* every merge ends, with nobody in the queue */
+    for (int i = 0; i < 60000 && atomic_load(&mb_hung) > 0; i++)
+        sleep_ms(1);
+    /* The merges and what they select next run out: the part counts stand still for a second. */
+    for (size_t last = 0, now = 1, still = 0; still < 10; last = now) {
+        sleep_ms(100);
+        now = 0;
+        for (int i = 0; i < ndead; i++) {
+            tsdb_volume_stats st;
+            OK(tsdb_get_volume_stats(db, ix[i], &st));
+            now += st.parts;
+        }
+        still = now == last ? still + 1 : 0;
+    }
+    atomic_store(&mbusy_hold, 0); /* now they queue */
+    for (int i = 0; i < ndead; i++) { /* new work for every volume: each still merges */
+        burst b = {.db = db, .id = did[i], .n = 16, .t0 = 100000};
+        burst_main(&b);
+        CHECK(b.rc == 0);
+    }
+    int stuck = ndead;
+    for (int i = 0; i < 60000 && stuck; i++) {
+        stuck = 0;
+        for (int k = 0; k < ndead; k++) {
+            tsdb_volume_stats st;
+            OK(tsdb_get_volume_stats(db, ix[k], &st));
+            stuck += st.parts > 8; /* 4 in each of two partitions */
+        }
+        if (stuck)
+            sleep_ms(1);
+    }
+    if (stuck)
+        printf("  %d of %d volumes of the device do not merge any more\n", stuck, ndead);
+    CHECK(stuck == 0);
+    tsdb_close(db);
+    atomic_store(&merge_test_busy, NULL);
+    merge_test_dev = NULL;
+    printf("  a thread that queues for a merge slot after the last merge ended takes a free one\n");
+}
+#else
+static void test_merge_slot_late_waiter(const char *base) { (void)base; }
+static void test_merge_slots_per_device(const char *base)
+{
+    (void)base;
+    printf("  merge slots per device: skipped (Linux only)\n");
+}
+static void test_merge_dev_key(const char *base) { (void)base; }
+static void test_merge_slots_fair(const char *base) { (void)base; }
+#endif
+
 /* A failed merge backs off for a second before it tries again. tsdbd closes the database right after a storage
  * failure, often with a merge failed by it, and has to be gone within a second: close must not wait it out. */
 static void test_merge_backoff(const char *base)
@@ -1689,6 +2127,233 @@ static void *insert_main(void *arg)
     inserter *a = arg;
     a->rc = insert_n(a->db, a->id, 0, 100, false);
     return NULL;
+}
+
+/* A replica stages the files of a COMMIT (replica_stage, replica_stage_spilled) and names them with a directory fsync
+ * on the volume's one directory fd. The kernel reports a failed fsync once, to the caller that ran it: group-committed
+ * callers queued behind it would fsync again, get 0, and the replica would acknowledge a COMMIT whose staged names may
+ * never reach the disk. So a failed directory fsync fails the engine whoever runs it, and every caller it did not cover
+ * gets the error. */
+static eng *open_stage_replica(const char *base, const char *label)
+{
+    char d[700], cmd[1100];
+    snprintf(d, sizeof d, "%.300s/%s", base, label);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", d);
+    if (system(cmd) != 0)
+        failures++;
+    tsdb_options o = opts();
+    tsdb *t = NULL;
+    OK(tsdb_open(d, &o, &t)); /* makes the directory and its META; the replica open wants requires=replica in it */
+    if (!t)
+        return NULL;
+    OK(tsdb_close(t));
+    snprintf(cmd, sizeof cmd, "echo requires=replica >> '%s/META'", d);
+    if (system(cmd) != 0)
+        failures++;
+    o.create_volumes = 0;
+    eng *db = NULL;
+    OK(eng_open_replica(d, &o, 0, &db));
+    char real[PATH_MAX];
+    pthread_mutex_lock(&f_lock);
+    free(f_dir);
+    f_dir = realpath(d, real) ? strdup(real) : NULL;
+    nsynced = 0;
+    pthread_mutex_unlock(&f_lock);
+    return db;
+}
+
+typedef struct {
+    eng *db;
+    char name[40];
+    char body[64];
+    int rc;
+} stager;
+
+static void *stage_main(void *arg)
+{
+    stager *s = arg;
+    s->rc = replica_stage(s->db, s->name, s->body, sizeof s->body);
+    return NULL;
+}
+
+static void test_stage_dir_fsync(const char *base)
+{
+    eng *db = open_stage_replica(base, "failstop-stage");
+    if (!db)
+        return;
+    enum { N = 4 };
+    stager st[N];
+    pthread_t th[N];
+    for (int i = 0; i < N; i++) {
+        st[i].db = db;
+        snprintf(st[i].name, sizeof st[i].name, "p%d_1_1_0.part", i + 1);
+        memset(st[i].body, 'a' + i, sizeof st[i].body);
+        st[i].rc = -1000;
+    }
+    hold(F_FSYNC, "failstop-stage"); /* the first directory fsync, which is to succeed */
+    pthread_create(&th[0], NULL, stage_main, &st[0]);
+    wait_held();
+    for (int i = 1; i < N; i++) /* each renames its file and queues for the next directory fsync */
+        pthread_create(&th[i], NULL, stage_main, &st[i]);
+    for (int waited = 0;; waited++) {
+        pthread_mutex_lock(&db->dir_sync_lock);
+        uint64_t want = db->dsync_want;
+        pthread_mutex_unlock(&db->dir_sync_lock);
+        if (want >= N)
+            break;
+        if (waited > 60000) { /* generous: they only have to write and rename a 64-byte file */
+            fprintf(stderr, "the stagers did not queue for the directory fsync\n");
+            failures++;
+            break;
+        }
+        sleep_ms(1);
+    }
+    arm(F_FSYNC, "/", false, false); /* the next directory fsync, the one that covers all three, fails once */
+    release();
+    for (int i = 0; i < N; i++)
+        pthread_join(th[i], NULL);
+    CHECK(st[0].rc == 0); /* the first fsync succeeded */
+    for (int i = 1; i < N; i++) {
+        if (st[i].rc != TSDB_ERR_IO)
+            fprintf(stderr, "stager %d: rc %d, want TSDB_ERR_IO\n", i, st[i].rc);
+        CHECK(st[i].rc == TSDB_ERR_IO);
+    }
+    CHECK(fired() == 1);
+    CHECK(eng_check(db) != 0); /* fail-stop: the engine acknowledges nothing more */
+    (void)eng_close(db);
+    printf("  failed directory fsync under queued replica stages\n");
+}
+
+static void test_stage_spilled_dir_fsync(const char *base)
+{
+    eng *db = open_stage_replica(base, "failstop-spilled");
+    if (!db)
+        return;
+    char tmp[64];
+    int fd = replica_spill_open(db, tmp, sizeof tmp);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        char body[64];
+        memset(body, 'z', sizeof body);
+        CHECK(write(fd, body, sizeof body) == (ssize_t)sizeof body);
+        arm(F_FSYNC, "/", false, false);
+        CHECK(replica_stage_spilled(db, "p9_1_1_0.part", fd, tmp, sizeof body) == TSDB_ERR_IO);
+        CHECK(fired() == 1);
+        CHECK(eng_check(db) != 0); /* a raw fsync of the shared fd would have swallowed the error for the others */
+        close(fd);
+    }
+    (void)eng_close(db);
+    printf("  failed directory fsync after a spilled stage\n");
+}
+
+/* Two more directory fsyncs of the shared fd that ran raw: tsdb_set_retention making RETENTION (its failure told only
+ * its caller: the engine went on, and the next call, finding the file open, skipped the fsync and called the name
+ * durable) and a replica's save of RSTATE (it failed the engine, but could take the one report of a failed
+ * group-committed fsync from the callers queued on it). Both go through eng_sync_dir now. */
+static void test_retention_dir_fsync(const char *base)
+{
+    char name[600];
+    snprintf(name, sizeof name, "%s/failstop-retdir", base);
+    tsdb *db = open_fresh(name, opts());
+    tsdb_sid id;
+    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_append(db, id, 1, 1));
+    arm(F_FSYNC, "/", false, false); /* the directory fsync that makes the name RETENTION durable */
+    CHECK(tsdb_set_retention(db, id, 86400000) == TSDB_ERR_IO);
+    CHECK(fired() == 1);
+    CHECK(is_failed(db, "RETENTION")); /* fail-stop: nothing may call the new name durable */
+    CHECK(tsdb_set_retention(db, id, 2 * 86400000) == TSDB_ERR_IO);
+    CHECK(tsdb_append(db, id, 2, 2) == TSDB_ERR_IO);
+    db = reopen(db);
+    OK(tsdb_series_lookup(db, "s", &id));
+    int64_t lim = -1;
+    OK(tsdb_get_retention(db, id, &lim));
+    CHECK(lim == 0); /* never acknowledged */
+    OK(tsdb_set_retention(db, id, 86400000));
+    tsdb_close(db);
+    printf("  failed directory fsync after making RETENTION\n");
+}
+
+typedef struct {
+    tsdb *db;
+    tsdb_sid id;
+    int64_t limit;
+    int rc;
+} ret_setter;
+
+static void *ret_setter_main(void *arg)
+{
+    ret_setter *r = arg;
+    r->rc = tsdb_set_retention(r->db, r->id, r->limit);
+    return NULL;
+}
+
+/* A second tsdb_set_retention that passed its check and waits for ret_lock while the first one's directory fsync of the
+ * new RETENTION fails: it must find the engine failed once it has the lock. It wrote its record into the open file (no
+ * call acknowledged it, and the next open applied it: an unacknowledged limit that merges then drop rows by). */
+static void test_retention_dir_fsync_waiter(const char *base)
+{
+    char name[600], path[700];
+    snprintf(name, sizeof name, "%s/failstop-retdir2", base);
+    tsdb *db = open_fresh(name, opts());
+    tsdb_sid id;
+    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_append(db, id, 1, 1));
+    ret_setter a = {db, id, 86400000, 0}, b = {db, id, 2 * 86400000, 0};
+    pthread_t ta, tb;
+    arm(F_FSYNC, "/", false, false);
+    pthread_mutex_lock(&f_lock);
+    h_op = F_FSYNC; /* the same fsync is held before it fails */
+    snprintf(h_match, sizeof h_match, "failstop-retdir2");
+    int begun = h_begun;
+    pthread_mutex_unlock(&f_lock);
+    pthread_create(&ta, NULL, ret_setter_main, &a);
+    pthread_mutex_lock(&f_lock);
+    while (h_begun == begun)
+        pthread_cond_wait(&f_cv, &f_lock);
+    pthread_mutex_unlock(&f_lock);
+    pthread_create(&tb, NULL, ret_setter_main, &b);
+    sleep_ms(300); /* b passed the first check and waits for ret_lock */
+    pthread_mutex_lock(&f_lock);
+    h_go = h_begun;
+    pthread_cond_broadcast(&f_cv);
+    pthread_mutex_unlock(&f_lock);
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    CHECK(a.rc == TSDB_ERR_IO);
+    CHECK(b.rc == TSDB_ERR_IO);
+    CHECK(is_failed(db, "RETENTION"));
+    snprintf(path, sizeof path, "%s/RETENTION", name);
+    struct stat st;
+    CHECK(stat(path, &st) != 0 || st.st_size == 0); /* nothing was written after the failure */
+    db = reopen(db);
+    OK(tsdb_series_lookup(db, "s", &id));
+    int64_t lim = -1;
+    OK(tsdb_get_retention(db, id, &lim));
+    CHECK(lim == 0);
+    tsdb_close(db);
+    printf("  a caller waiting behind the failed directory fsync of RETENTION writes nothing\n");
+}
+
+static void test_rstate_dir_fsync(const char *base)
+{
+    eng *db = open_stage_replica(base, "failstop-rstate");
+    if (!db)
+        return;
+    pthread_mutex_lock(&db->dir_sync_lock);
+    uint64_t w0 = db->dsync_want;
+    pthread_mutex_unlock(&db->dir_sync_lock);
+    CHECK(rs_cold_begin(db, 1, 5) == 0);
+    pthread_mutex_lock(&db->dir_sync_lock);
+    uint64_t w1 = db->dsync_want;
+    pthread_mutex_unlock(&db->dir_sync_lock);
+    CHECK(w1 > w0); /* its directory fsync is one of the engine's group-committed ones */
+    arm(F_FSYNC, "/", false, false);
+    CHECK(rs_cold_done(db, 1) == TSDB_ERR_IO);
+    CHECK(fired() == 1);
+    CHECK(eng_check(db) != 0);
+    (void)eng_close(db);
+    printf("  failed directory fsync after saving RSTATE\n");
 }
 
 static void test_dir_fsync_race(const char *base)
@@ -2692,10 +3357,19 @@ int main(int argc, char **argv)
     test_classes_file(root);
     test_merge(root);
     test_merge_backoff(root);
+    test_merge_slots_per_device(root);
+    test_merge_dev_key(root);
+    test_merge_slots_fair(root);
+    test_merge_slot_late_waiter(root);
     test_wal_segment(root);
     test_wal_unlink(root);
     test_drop_before(root);
     test_dir_fsync_race(root);
+    test_stage_dir_fsync(root);
+    test_stage_spilled_dir_fsync(root);
+    test_retention_dir_fsync(root);
+    test_retention_dir_fsync_waiter(root);
+    test_rstate_dir_fsync(root);
     test_partial_insert(root);
     test_manifest_truncate_close(root);
     test_tail_cut_fails(root);

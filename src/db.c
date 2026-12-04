@@ -1580,14 +1580,13 @@ static void removed_synced_to(eng *db, uint64_t removed)
     }
 }
 
-static int eng_sync_dir_impl(eng *db, const char *what, bool fail_on_err)
+int eng_sync_dir(eng *db, const char *what)
 {
     uint64_t removed = atomic_load(&db->wal_removed); /* unlinked before the fsync below */
     if (!db->opt.fsync) {
         int rc = eng_check(db);
         if (rc == 0) {
-            if (fail_on_err)
-                removed_synced_to(db, removed);
+            removed_synced_to(db, removed);
             pthread_mutex_lock(&db->dir_sync_lock);
             uint64_t seq = ++db->dsync_want;
             atomic_store(&db->dsync_started, seq);
@@ -1623,9 +1622,12 @@ static int eng_sync_dir_impl(eng *db, const char *what, bool fail_on_err)
         pthread_mutex_lock(&db->dir_sync_lock);
         db->dsync_active = false;
         if (fr != 0) {
+            /* Fail-stop for every caller, never just the one that ran this fsync: the kernel reports the error once,
+             * and a caller it covered (its entries named before this fsync began) would run the next fsync, get 0 and
+             * report durable names that may never reach the disk. The waiters see the failed engine and return
+             * TSDB_ERR_IO. */
             rc = TSDB_ERR_IO;
-            if (fail_on_err)
-                eng_fail(db, what, ferr);
+            eng_fail(db, what, ferr);
             pthread_cond_broadcast(&db->dir_sync_cv);
             break;
         }
@@ -1633,19 +1635,9 @@ static int eng_sync_dir_impl(eng *db, const char *what, bool fail_on_err)
         pthread_cond_broadcast(&db->dir_sync_cv);
     }
     pthread_mutex_unlock(&db->dir_sync_lock);
-    if (rc == 0 && fail_on_err)
+    if (rc == 0)
         removed_synced_to(db, removed);
     return rc;
-}
-
-int eng_sync_dir(eng *db, const char *what)
-{
-    return eng_sync_dir_impl(db, what, true);
-}
-
-int eng_sync_dir_nofail(eng *db)
-{
-    return eng_sync_dir_impl(db, NULL, false);
 }
 
 int eng_failed_msg(eng *db, char *msg, size_t len)

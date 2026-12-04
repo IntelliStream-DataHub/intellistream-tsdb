@@ -39,6 +39,7 @@
 #include "settle.h"
 
 #include <math.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 
 #define MERGE_BASE 5.0
@@ -946,47 +947,130 @@ size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, cha
     return k;
 }
 
-/* Process-wide cap on concurrent background merge_parts() across all open engines/volumes so a multi-volume
- * cluster node does not run dozens of simultaneous merges that starve foreground ingest and NVMe I/O.
- * Single-volume and small-core setups still run at least 4 concurrent merges (above default merge_threads=2). */
-static struct {
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+/* Cap on concurrent background merge_parts() per device (st_dev of the volume's directory: a disk, or an NFS mount), so
+ * a multi-volume node does not run dozens of simultaneous merges against one device and starve foreground ingest and
+ * its I/O. The cap is per device, never per process: a merge hung in write, fdatasync or a page fault on a dead disk
+ * or NFS server holds its slot until the call returns, and a process-wide cap let two such volumes take every slot,
+ * after which no healthy volume merged and its drops and large writes waited behind parts marked `merging` (ha.md 15,
+ * R13 E57: the other volumes must go on). A thread never waits for a slot with parts marked `merging`: a merge that
+ * finds its device full gives its sources back (merge_commit_locked_ex clears `merging`, counts no failure), and the
+ * thread queues on the device, holding nothing, and is handed a slot in arrival order (a release gives the slot to the
+ * first waiter, and a thread that has just released may not pass one: a plain retry loop starved a quiet volume for the
+ * whole time busier volumes of its device had merges to do). The woken thread selects only then, and gives the slot
+ * on at once when nothing is left to merge. Small and single-volume setups run at least 4 merges at once (above the
+ * default merge_threads of 2). */
+struct merge_waiter {
+    struct merge_waiter *next;
+    bool granted;
+};
+struct merge_dev {
+    struct merge_dev *next;
+    dev_t dev;
     int active;
-    int limit;
-} g_merge_sem = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    pthread_cond_t cv;
+    struct merge_waiter *head, *tail; /* FIFO; a non-empty queue means the device is at its cap */
+};
+static struct merge_dev *g_merge_devs;
+static pthread_mutex_t g_merge_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static bool merge_slot_acquire(eng *db)
+dev_t (*merge_test_dev)(struct eng *db); /* tests: a fake device number per volume */
+void (*_Atomic merge_test_busy)(void); /* tests: a thread refused a slot is here before it queues for one */
+
+int merge_slot_limit(void)
 {
-    pthread_mutex_lock(&g_merge_sem.mu);
-    if (!g_merge_sem.limit) {
-        tsdb_cond_init_mono(&g_merge_sem.cv);
-        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        int lim = (int)(ncpu > 0 ? ncpu / 10 : 4);
-        if (lim < 4)
-            lim = 4;
-        if (lim > 8)
-            lim = 8;
-        g_merge_sem.limit = lim;
-    }
-    while (g_merge_sem.active >= g_merge_sem.limit) {
-        if (atomic_load(&db->stop)) {
-            pthread_mutex_unlock(&g_merge_sem.mu);
-            return false;
-        }
-        tsdb_cond_timedwait_ms(&g_merge_sem.cv, &g_merge_sem.mu, 100);
-    }
-    g_merge_sem.active++;
-    pthread_mutex_unlock(&g_merge_sem.mu);
-    return true;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int lim = (int)(ncpu > 0 ? ncpu / 10 : 4);
+    return lim < 4 ? 4 : lim > 8 ? 8 : lim;
 }
 
-static void merge_slot_release(void)
+/* the device a volume's merges are counted on: the st_dev of its directory (one number when it cannot be asked) */
+dev_t merge_dev_of(struct eng *db)
 {
-    pthread_mutex_lock(&g_merge_sem.mu);
-    g_merge_sem.active--;
-    pthread_cond_signal(&g_merge_sem.cv);
-    pthread_mutex_unlock(&g_merge_sem.mu);
+    if (merge_test_dev)
+        return merge_test_dev(db);
+    struct stat sb;
+    return fstat(db->dirfd, &sb) == 0 ? sb.st_dev : 0;
+}
+
+static struct merge_dev *merge_dev_get_locked(dev_t dev)
+{
+    struct merge_dev *d = g_merge_devs;
+    while (d && d->dev != dev)
+        d = d->next;
+    if (!d && (d = calloc(1, sizeof *d)) != NULL) {
+        d->dev = dev;
+        tsdb_cond_init_mono(&d->cv);
+        d->next = g_merge_devs;
+        g_merge_devs = d;
+    }
+    return d;
+}
+
+/* a slot on dev, or NULL when its merges are at the cap or a thread is queued before this one (no memory for the
+ * device's entry: the same answer, the caller then polls like a waiter without a queue place) */
+static struct merge_dev *merge_slot_try(dev_t dev, struct merge_dev **devp)
+{
+    pthread_mutex_lock(&g_merge_mu);
+    struct merge_dev *d = merge_dev_get_locked(dev);
+    *devp = d;
+    if (d && (d->head || d->active >= merge_slot_limit()))
+        d = NULL;
+    else if (d)
+        d->active++;
+    pthread_mutex_unlock(&g_merge_mu);
+    return d;
+}
+
+/* hands the slot to the first waiter, or frees it */
+static void merge_slot_release(struct merge_dev *d)
+{
+    pthread_mutex_lock(&g_merge_mu);
+    struct merge_waiter *w = d->head;
+    if (w) {
+        d->head = w->next;
+        if (!d->head)
+            d->tail = NULL;
+        w->granted = true; /* the slot stays counted in active: it is the waiter's now */
+        pthread_cond_broadcast(&d->cv);
+    } else {
+        d->active--;
+    }
+    pthread_mutex_unlock(&g_merge_mu);
+}
+
+/* queues for a slot of d (never called holding db->lock or any part marked merging) and waits in slices of 100 ms
+ * until it is handed one; false when the engine is closing (the place in the queue is given up) */
+static bool merge_slot_wait(struct merge_dev *d, eng *db)
+{
+    struct merge_waiter w = {0};
+    pthread_mutex_lock(&g_merge_mu);
+    /* The refusal (merge_slot_try) is old by now: the caller gave its sources back since. If every merge ended
+     * meanwhile nobody is left to hand a slot on, and a thread that queued here would wait for ever, with every later
+     * one behind it. So whoever queues does it with the cap reached or others ahead: a head implies `active` at the cap. */
+    if (!d->head && d->active < merge_slot_limit()) {
+        d->active++;
+        pthread_mutex_unlock(&g_merge_mu);
+        return true;
+    }
+    if (d->tail)
+        d->tail->next = &w;
+    else
+        d->head = &w;
+    d->tail = &w;
+    while (!w.granted && !atomic_load(&db->stop))
+        tsdb_cond_timedwait_ms(&d->cv, &g_merge_mu, 100);
+    if (!w.granted) {
+        struct merge_waiter **pp = &d->head, *prev = NULL;
+        while (*pp != &w) {
+            prev = *pp;
+            pp = &prev->next;
+        }
+        *pp = w.next;
+        if (d->tail == &w)
+            d->tail = prev;
+    }
+    pthread_mutex_unlock(&g_merge_mu);
+    return w.granted;
 }
 
 void *merge_thread_main(void *arg)
@@ -994,6 +1078,9 @@ void *merge_thread_main(void *arg)
     eng *db = arg;
     part *sel[MAX_MERGE_PARTS];
     tsdb_thread_name("tsdb-merge");
+    dev_t dev = merge_dev_of(db);
+    struct merge_dev *dv = NULL; /* the device's entry, once the thread has asked for a slot */
+    bool held = false; /* a slot of dv was handed to this thread while it waited, and it has not used it yet */
     pthread_mutex_lock(&db->lock);
     while (!atomic_load(&db->stop)) {
         bool full_hold = atomic_load_explicit(&db->disk_full, memory_order_acquire) && !eng_disk_fill_merge_on();
@@ -1027,6 +1114,10 @@ void *merge_thread_main(void *arg)
             if (has_work)
                 atomic_fetch_add_explicit(&db->st_merges_held, 1, memory_order_relaxed);
         }
+        if ((dropped || sync_wal) && held) {
+            merge_slot_release(dv); /* the sync below may hang: the slot goes to the next waiter */
+            held = false;
+        }
         if (dropped || sync_wal) {
             pthread_mutex_unlock(&db->lock);
             if (drop_test_mutant == DROP_MUT_TTL_UNLINK_FIRST && dropped)
@@ -1042,6 +1133,10 @@ void *merge_thread_main(void *arg)
             dropped |= sync_wal && src == 0; /* look again at once */
         }
         if (!k) {
+            if (held) {
+                merge_slot_release(dv); /* nothing left to merge: the next waiter gets the slot */
+                held = false;
+            }
             if (dropped)
                 continue;
             tsdb_cond_timedwait_ms(&db->merge_cv, &db->lock, 1000);
@@ -1051,15 +1146,23 @@ void *merge_thread_main(void *arg)
         part *out = NULL;
         int fault_ms = atomic_load(&merge_fault_ms);
         int rc = 0;
+        bool busy = false; /* the device is at its cap: nothing was done, the sources are given back below */
+        struct merge_dev *slot = NULL;
         for (int slept = 0; slept < fault_ms && !atomic_load(&db->stop); slept += 50)
             usleep(50000);
-        if (fault_ms > 0)
+        if (fault_ms > 0) {
             rc = TSDB_ERR_IO;
-        else if (!merge_slot_acquire(db))
+            if (held) {
+                merge_slot_release(dv);
+                held = false;
+            }
+        } else if (!(held ? (slot = dv) : (slot = merge_slot_try(dev, &dv)))) {
             rc = TSDB_ERR_STOPPED;
-        else {
+            busy = true;
+        } else {
+            held = false;
             rc = merge_parts(db, sel, k, &out);
-            merge_slot_release();
+            merge_slot_release(slot);
         }
         if (rc != 0 && rc != TSDB_ERR_STOPPED)
             fprintf(stderr, "tsdb: merge of %s..%s failed: %s\n", sel[0]->name, sel[k - 1]->name,
@@ -1085,6 +1188,18 @@ void *merge_thread_main(void *arg)
                 fprintf(stderr, "tsdb: measuring the series of %s failed: %s\n", watch->name, tsdb_strerror(crc));
             part_unref(watch);
         }
+        if (busy) {
+            /* the device is at its cap and the sources are given back: wait for a slot in the device's queue, holding
+             * nothing (no part `merging`, no engine lock), then select again with the slot in hand. Without an entry
+             * for the device (no memory) look again in 100 ms. */
+            void (*hook)(void) = atomic_load(&merge_test_busy);
+            if (hook)
+                hook();
+            if (dv)
+                held = merge_slot_wait(dv, db);
+            else
+                usleep(100000);
+        }
         pthread_mutex_lock(&db->lock);
         if (rc != 0 && rc != TSDB_ERR_STOPPED) {
             /* back off instead of retrying a failing merge in a tight loop, but on the condition variable:
@@ -1096,6 +1211,8 @@ void *merge_thread_main(void *arg)
         }
     }
     pthread_mutex_unlock(&db->lock);
+    if (held)
+        merge_slot_release(dv);
     return NULL;
 }
 
