@@ -1115,6 +1115,262 @@ static void test_live_update_cfg(void)
            dt_ms);
 }
 
+#ifdef TSDB_RAW_DISK
+/* A raw store's chunk of three pieces that lost its middle piece (a damaged record the collector dropped: the open of
+ * the chunk reads only the header, the sums and the footer, so it succeeds) must be reported
+ * as damaged and the pass must go on to the chunks after it. The scrub used to take the CORRUPT answer of the cell
+ * read for a transient error: the cursor stayed before that chunk and the pass retried it for ever. */
+static void test_raw_missing_piece(void)
+{
+    char dir[PATH_MAX];
+    mk_fresh("rawpiece", dir, sizeof dir);
+    char paths[3][PATH_MAX + 32];
+    const char *pp[3];
+    for (int i = 0; i < 3; i++) {
+        snprintf(paths[i], sizeof paths[i], "%s/st%d.img", dir, i);
+        int fd = open(paths[i], O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd >= 0 && ftruncate(fd, 256ll << 20) == 0, "image %d", i);
+        if (fd >= 0)
+            close(fd);
+        uint8_t id[16];
+        char err[256];
+        CHECK(chunk_store_init_raw(paths[i], NULL, NULL, false, id, err, sizeof err) == 0, "init raw %d: %s", i, err);
+        pp[i] = paths[i];
+    }
+    chunk_backend *be = NULL;
+    CHECK(chunk_be_open(&be, pp, 3, NULL) == 0, "open raw backend");
+    enum { NOBJ = 2 };
+    uint64_t obj_len = 80ull << 20; /* a 2+1 position holds 40 MiB: three pieces of at most 16 MiB on a 256 MiB image */
+    uint8_t *data = malloc((size_t)obj_len);
+    CHECK(data != NULL, "malloc");
+    uint8_t oid[NOBJ][16];
+    chunk_geom g;
+    CHECK(chunk_geom_make(&g, 2, 1, 1u << 20, obj_len) == 0, "geom");
+    for (int i = 0; i < NOBJ; i++) {
+        memset(oid[i], 0, 16);
+        oid[i][0] = (uint8_t)(0x30 + i);
+        for (uint64_t j = 0; j < obj_len; j++)
+            data[j] = (uint8_t)(j * 131 + (uint64_t)i * 7 + (j >> 20));
+        CHECK(chunk_be_put_object(be, TEST_VOL, TEST_VUUID, oid[i], &g, 1, data, ~0u, NULL) == 0, "put object %d", i);
+    }
+    free(data);
+    /* Cut the middle piece of the chunk the first object has on store 0. */
+    chunk_ident cut = {.volume = TEST_VOL, .pos = 0};
+    memcpy(cut.vuuid, TEST_VUUID, 16);
+    memcpy(cut.oid, oid[0], 16);
+    for (unsigned p = 0; p < chunk_npos(&g); p++)
+        if (chunk_be_pos_store(be, oid[0], p) == 0)
+            cut.pos = (uint16_t)p;
+    CHECK(chunk_store_test_cut_piece(chunk_be_store(be, 0), &cut, 1) == 0, "cut the middle piece");
+
+    struct rep_log rl = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    chunk_scrub_cfg cfg = {
+        .store_idx = 0,
+        .scrub_days = 14,
+        .scrub_mb_s = 500,
+        .scrub_out_count = 8,
+        .pass_interval_ms = 60000,
+        .be = be,
+        .on_damage = on_damage_rec,
+        .on_out = on_out_rec,
+        .ctx = &rl,
+    };
+    chunk_scrub *sc = chunk_scrub_start(chunk_be_store(be, 0), &cfg);
+    CHECK(sc != NULL, "chunk_scrub_start");
+    CHECK(wait_passes(sc, 1, 60000), "the pass completed past the chunk with a missing piece");
+    chunk_scrub_stats st;
+    chunk_scrub_get_stats(sc, &st);
+    chunk_scrub_stop(sc);
+    int err = 0;
+    int n = count_reports_for(&rl, oid[0], cut.pos, NULL, &err);
+    CHECK(n == 1 && err == TSDB_ERR_CORRUPT, "reported once as CORRUPT: n=%d err=%d", n, err);
+    CHECK(st.chunks_total == NOBJ && st.damaged_total == 1, "chunks=%" PRIu64 " damaged=%" PRIu64, st.chunks_total,
+          st.damaged_total);
+    chunk_be_close(be);
+    rm_rf(dir);
+    printf("  raw_missing_piece: ok (a chunk without its middle piece is reported, the pass goes on)\n");
+}
+
+/* The segment collector of a raw store drops a live record that fails its digest from the device index and tells
+ * nobody. The scrub must still report that chunk (damaged, for repair), not skip it as deleted: before, it answered
+ * NOTFOUND for the name, no damage was reported, and the position stayed missing until the server restarted. */
+static void test_raw_gc_drops_rotted(void)
+{
+    char dir[PATH_MAX];
+    mk_fresh("rawgcdrop", dir, sizeof dir);
+    char path[PATH_MAX + 32];
+    snprintf(path, sizeof path, "%s/st0.img", dir);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    CHECK(fd >= 0 && ftruncate(fd, 64ll << 20) == 0, "image");
+    if (fd >= 0)
+        close(fd);
+    uint8_t sid[16];
+    char err[256];
+    CHECK(chunk_store_init_raw(path, NULL, NULL, false, sid, err, sizeof err) == 0, "init raw: %s", err);
+    const char *pp[1] = {path};
+    chunk_backend *be = NULL;
+    CHECK(chunk_be_open(&be, pp, 1, NULL) == 0, "open raw backend");
+    enum { N = 24, VICT = 2 };
+    uint8_t oid[N][16];
+    chunk_geom g;
+    CHECK(chunk_geom_make(&g, 1, 0, 1u << 20, 1u << 20) == 0, "geom");
+    uint8_t *data = malloc(1u << 20);
+    CHECK(data != NULL, "malloc");
+    for (int i = 0; i < N; i++) {
+        memset(oid[i], 0, 16);
+        oid[i][0] = (uint8_t)(0x50 + i);
+        for (uint64_t j = 0; j < (1u << 20); j++)
+            data[j] = (uint8_t)(j * 131 + (uint64_t)i * 7);
+        CHECK(chunk_be_put_object(be, TEST_VOL, TEST_VUUID, oid[i], &g, 1, data, ~0u, NULL) == 0, "put object %d", i);
+    }
+    free(data);
+    chunk_store *st = chunk_be_store(be, 0);
+    int kept = N;
+    for (int i = VICT; i < N; i++) { /* garbage around the rotted records: their segments are worth collecting */
+        if (i % 4 == 0)
+            continue;
+        chunk_ident id = {.volume = TEST_VOL, .pos = 0};
+        memcpy(id.vuuid, TEST_VUUID, 16);
+        memcpy(id.oid, oid[i], 16);
+        CHECK(chunk_store_del(st, &id, 1) == 0, "delete %d", i);
+        kept--;
+    }
+    for (int v = 0; v < VICT; v++) {
+        chunk_ident id = {.volume = TEST_VOL, .pos = 0};
+        memcpy(id.vuuid, TEST_VUUID, 16);
+        memcpy(id.oid, oid[v], 16);
+        uint64_t off = 0;
+        CHECK(chunk_store_test_rec_offset(st, &id, &off) == 0, "offset %d", v);
+        CHECK(flip_file_byte(path, off + (512u << 10)) == 0, "rot %d", v);
+    }
+    uint64_t dropped = 0;
+    CHECK(chunk_store_test_gc(st, &dropped) == 0 && dropped == VICT, "the collector dropped %" PRIu64, dropped);
+
+    struct rep_log rl = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    chunk_scrub_cfg cfg = {
+        .store_idx = 0,
+        .scrub_days = 14,
+        .scrub_mb_s = 500,
+        .scrub_out_count = 8,
+        .pass_interval_ms = 60000,
+        .be = be,
+        .on_damage = on_damage_rec,
+        .on_out = on_out_rec,
+        .ctx = &rl,
+    };
+    chunk_scrub *sc = chunk_scrub_start(st, &cfg);
+    CHECK(sc != NULL, "chunk_scrub_start");
+    CHECK(wait_passes(sc, 1, 60000), "the pass completed");
+    chunk_scrub_stats stt;
+    chunk_scrub_get_stats(sc, &stt);
+    chunk_scrub_stop(sc);
+    for (int v = 0; v < VICT; v++) {
+        int e = 0;
+        int n = count_reports_for(&rl, oid[v], 0, NULL, &e);
+        CHECK(n == 1 && e == TSDB_ERR_CORRUPT, "chunk %d reported once as CORRUPT: n=%d err=%d", v, n, e);
+    }
+    CHECK(stt.chunks_total == (uint64_t)kept && stt.damaged_total == VICT, "chunks=%" PRIu64 " (want %d) damaged=%" PRIu64,
+          stt.chunks_total, kept, stt.damaged_total);
+    chunk_be_close(be);
+    rm_rf(dir);
+    printf("  raw_gc_drops_rotted: ok (chunks the collector dropped are reported damaged, the pass counts every chunk)\n");
+}
+
+/* The delete of a chunk (MK_GC) that a pass is reading: a raw reader holds nothing open, so the delete takes its pieces
+ * under the scrub, whose read of a later piece then says CORRUPT. That is not damage: reported, it would reach the
+ * volume leader as a repair of a deleted chunk and count towards `scrub_out_count`, past which the whole store goes DOWN. */
+static void raw_delete_during_scrub_one(const char *name, uint64_t obj_len)
+{
+    char dir[PATH_MAX];
+    mk_fresh(name, dir, sizeof dir);
+    char paths[3][PATH_MAX + 32];
+    const char *pp[3];
+    for (int i = 0; i < 3; i++) {
+        snprintf(paths[i], sizeof paths[i], "%s/st%d.img", dir, i);
+        int fd = open(paths[i], O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd >= 0 && ftruncate(fd, 256ll << 20) == 0, "image %d", i);
+        if (fd >= 0)
+            close(fd);
+        uint8_t id[16];
+        char err[256];
+        CHECK(chunk_store_init_raw(paths[i], NULL, NULL, false, id, err, sizeof err) == 0, "init raw %d: %s", i, err);
+        pp[i] = paths[i];
+    }
+    chunk_backend *be = NULL;
+    CHECK(chunk_be_open(&be, pp, 3, NULL) == 0, "open raw backend");
+    enum { NOBJ = 2 };
+    /* 80 MiB: a position holds 40 MiB in three pieces (two seconds of reading at 20 MB/s); 12 MiB: one piece, whose
+     * reader answers NOTFOUND, not CORRUPT, once the delete has run */
+    uint8_t *data = malloc((size_t)obj_len);
+    CHECK(data != NULL, "malloc");
+    uint8_t oid[NOBJ][16];
+    chunk_geom g;
+    CHECK(chunk_geom_make(&g, 2, 1, 1u << 20, obj_len) == 0, "geom");
+    for (int i = 0; i < NOBJ; i++) {
+        memset(oid[i], 0, 16);
+        oid[i][0] = (uint8_t)(0x30 + i);
+        for (uint64_t j = 0; j < obj_len; j++)
+            data[j] = (uint8_t)(j * 131 + (uint64_t)i * 7 + (j >> 20));
+        CHECK(chunk_be_put_object(be, TEST_VOL, TEST_VUUID, oid[i], &g, 1, data, ~0u, NULL) == 0, "put object %d", i);
+    }
+    free(data);
+    /* the scrub verifies this store's chunks in id order: object 0's first, object 1's (the victim) second */
+    chunk_ident victim = {.volume = TEST_VOL, .pos = 0};
+    memcpy(victim.vuuid, TEST_VUUID, 16);
+    memcpy(victim.oid, oid[1], 16);
+    for (unsigned p = 0; p < chunk_npos(&g); p++)
+        if (chunk_be_pos_store(be, oid[1], p) == 0)
+            victim.pos = (uint16_t)p;
+
+    struct rep_log rl = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    chunk_scrub_cfg cfg = {
+        .store_idx = 0,
+        .scrub_days = 14,
+        .scrub_mb_s = 20,
+        .scrub_out_count = 8,
+        .pass_interval_ms = 60000,
+        .be = be,
+        .on_damage = on_damage_rec,
+        .on_out = on_out_rec,
+        .ctx = &rl,
+    };
+    chunk_scrub *sc = chunk_scrub_start(chunk_be_store(be, 0), &cfg);
+    CHECK(sc != NULL, "chunk_scrub_start");
+    /* The first chunk is verified when chunks_total reads 1; the victim, the second, then takes about two seconds of
+     * pacing: a delete made as soon as that is seen lands inside its scrub. No sleep: if the pass had got past the
+     * victim already, chunks_total would read 2 below and the test fail, never pass without testing. */
+    chunk_scrub_stats st;
+    bool first_done = false;
+    for (int i = 0; i < 12000 && !first_done; i++) {
+        chunk_scrub_get_stats(sc, &st);
+        first_done = st.chunks_total >= 1;
+        if (!first_done) {
+            struct timespec ts = {0, 5 * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+    }
+    CHECK(first_done, "the first chunk was verified");
+    CHECK(chunk_store_del(chunk_be_store(be, 0), &victim, 1) == 0, "delete the chunk under the scrub");
+    CHECK(wait_passes(sc, 1, 60000), "the pass completed");
+    chunk_scrub_get_stats(sc, &st);
+    chunk_scrub_stop(sc);
+    CHECK(st.chunks_total == 1, "the deleted chunk was not counted as verified: chunks_total=%" PRIu64, st.chunks_total);
+    int err = 0;
+    int n = count_reports_for(&rl, oid[1], victim.pos, NULL, &err);
+    CHECK(n == 0, "a chunk deleted under the scrub was reported as damaged: n=%d err=%d", n, err);
+    CHECK(st.damaged_total == 0, "damaged_total=%" PRIu64, st.damaged_total);
+    chunk_be_close(be);
+    rm_rf(dir);
+    printf("  raw_delete_during_scrub %s: ok (a chunk deleted under the scrub is skipped, not damage)\n", name);
+}
+
+static void test_raw_delete_during_scrub(void)
+{
+    raw_delete_during_scrub_one("rawdelrace", 80ull << 20);
+    raw_delete_during_scrub_one("rawdelrace1", 12ull << 20);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     g_self_exe = argv[0];
@@ -1189,6 +1445,11 @@ int main(int argc, char **argv)
     test_schedule_and_age();
     test_fd_exhaustion_e15();
     test_live_update_cfg();
+#ifdef TSDB_RAW_DISK
+    test_raw_missing_piece();
+    test_raw_delete_during_scrub();
+    test_raw_gc_drops_rotted();
+#endif
 
     rm_rf(scratch_base);
 #ifdef __linux__

@@ -612,9 +612,17 @@ static int vol_get(chunk_store *st, uint32_t vol, bool create, vol_state **out)
             return TSDB_ERR_NOTFOUND;
         if (st->read_only)
             return TSDB_ERR_READONLY;
-        int erc = chunk_raw_epoch_store(st->raw, vol, 0);
+        /* both copies of the fence, so that the volume opens sure; a refusal for room fails nothing. While the store's
+         * unsure mark is in force a volume it does not name may be one whose fences a damaged log took (nothing
+         * says it is new): it is made unsure, copies without the mark, until chunk_store_raise (the metadata group's
+         * epoch) */
+        bool marked = chunk_raw_mark_seq(st->raw) > 0;
+        int erc = chunk_raw_epoch_store(st->raw, vol, 0, 1, 0, !marked);
+        if (erc == 0)
+            erc = chunk_raw_epoch_store(st->raw, vol, 0, 2, 1, !marked);
         if (erc != 0) {
-            store_fail(st, "raw EPOCH init", EIO);
+            if (erc != CHUNK_ERR_FULL)
+                store_fail(st, "raw EPOCH init", EIO);
             return erc;
         }
         if (st->nv == st->capv) {
@@ -626,7 +634,7 @@ static int vol_get(chunk_store *st, uint32_t vol, bool create, vol_state **out)
             st->capv = nc;
         }
         vol_state *v = &st->v[st->nv++];
-        *v = (vol_state){.vol = vol, .dirfd = -1, .efd = -1, .epoch = 0, .gen = 1, .slot = 0, .unsure = false};
+        *v = (vol_state){.vol = vol, .dirfd = -1, .efd = -1, .epoch = 0, .gen = 2, .slot = 1, .unsure = marked};
         *out = v;
         return 0;
     }
@@ -782,12 +790,26 @@ static int vol_get(chunk_store *st, uint32_t vol, bool create, vol_state **out)
 static int epoch_store(chunk_store *st, vol_state *v, uint64_t e)
 {
     if (st->raw) {
-        int rc = chunk_raw_epoch_store(st->raw, v->vol, e);
+        /* Both copies at every raise: the older one first (generation + 1), then the one that was newer (+ 2), each
+         * synced. One record of the newest fence is then never all there is of it: if a crash and rot take the
+         * last record (which replay cannot tell from an ordinary torn tail) the other still holds the new epoch, and
+         * the open sees the two disagree and opens the volume unsure. A refusal for room leaves the volume's epoch
+         * as it was in memory (and the first copy, at most, on disk: a higher generation, a reopen opens unsure): the
+         * caller must raise again, which see_epoch_impl and cs_see do while a store's epoch is below the one asked
+         * (chunk_be_epoch_lags), never taking the epoch for durable because the backend remembers it. */
+        int target = 1 - v->slot;
+        int rc = chunk_raw_epoch_store(st->raw, v->vol, e, v->gen + 1, (unsigned)target, true);
+        if (rc == 0)
+            rc = chunk_raw_epoch_store(st->raw, v->vol, e, v->gen + 2, (unsigned)v->slot, true);
         if (rc != 0) {
+            /* FULL: a fence is written past the put line, so only a device with no segment left says it: the volume
+             * keeps its epoch and the store goes on reading and deleting at the old one */
+            if (rc == CHUNK_ERR_FULL)
+                return rc;
             store_fail(st, "raw EPOCH write", EIO);
             return TSDB_ERR_IO;
         }
-        v->gen++;
+        v->gen += 2;
         v->epoch = e;
         return 0;
     }
@@ -847,6 +869,8 @@ int chunk_store_check_versions(const char *store_path, char *err, size_t errlen)
         size_t got = 0;
         if (chunk_raw_meta_text_read(store_path, buf, sizeof buf, &got) != 0)
             return 0;
+        if (chunk_raw_check_epoch_versions(store_path, err, errlen) != 0)
+            return -1;
         uint8_t id[16];
         chunk_store_owner ow = {0};
         bool other_ver = false;
@@ -933,105 +957,108 @@ int chunk_store_check_versions(const char *store_path, char *err, size_t errlen)
     return bad ? -1 : 0;
 }
 
-static int store_open_raw(const char *path, const uint8_t *expect_id, const uint8_t *expect_db, bool read_only,
-                          bool quiet, chunk_store **out)
-{
-    char mbuf[320];
-    size_t mlen = 0;
-    uint32_t *vols = NULL;
-    uint64_t *epochs = NULL;
-    size_t nvols = 0;
-    chunk_raw_store *raw = NULL;
-    int rc = chunk_raw_open(path, read_only, quiet, &raw, mbuf, sizeof mbuf, &mlen, &vols, &epochs, &nvols);
-    if (rc != 0)
-        return rc;
+/* What a raw store's META must be for the caller, judged by chunk_raw_open before anything is written. */
+struct raw_want {
+    const char *path;
+    const uint8_t *expect_id, *expect_db;
+    bool quiet;
+    uint8_t id[16]; /* out: what META says */
+    chunk_store_owner ow;
+};
 
-    uint8_t id[16];
-    chunk_store_owner ow = {0};
+static int raw_meta_accept(void *arg, const char *meta, size_t len)
+{
+    struct raw_want *w = arg;
     bool other_ver = false;
     unsigned bad_ver = 0;
-    rc = meta_parse_buf(mbuf, mlen, id, &ow, &other_ver, &bad_ver);
-    if (rc == TSDB_ERR_CORRUPT && !quiet) {
+    int rc = meta_parse_buf(meta, len, w->id, &w->ow, &other_ver, &bad_ver);
+    if (rc == TSDB_ERR_CORRUPT && !w->quiet) {
         if (other_ver)
             fprintf(stderr,
                     "tsdb: %s/META: chunk store version %u, this build reads %d — this release needs a maintenance "
                     "window: see its CHANGELOG (docs/release.md)\n",
-                    path, bad_ver, CHUNK_STORE_VERSION);
+                    w->path, bad_ver, CHUNK_STORE_VERSION);
         else
-            fprintf(stderr, "tsdb: raw chunk store %s: META is damaged: the open fails\n", path);
+            fprintf(stderr, "tsdb: raw chunk store %s: META is damaged: the open fails\n", w->path);
     }
-    if (rc == 0 && expect_id && memcmp(expect_id, id, 16) != 0) {
-        char a[33], b[33];
-        chunk_oid_hex(id, a);
-        chunk_oid_hex(expect_id, b);
-        if (!quiet)
-            fprintf(stderr, "tsdb: chunk store %s: its META says store %s, but it should be %s: not that disk (lost)\n",
-                    path, a, b);
-        rc = CHUNK_ERR_STORE_ID;
-    }
-    if (rc == 0 && expect_db) {
-        if (!ow.db_set) {
-            char b[33];
-            chunk_oid_hex(expect_db, b);
-            if (!quiet)
-                fprintf(stderr, "tsdb: chunk store %s: its META has no db= binding, but expected database %s: refused\n",
-                        path, b);
-            rc = CHUNK_ERR_STORE_ID;
-        } else if (memcmp(ow.db_id, expect_db, 16) != 0) {
-            char a[33], b[33];
-            chunk_oid_hex(ow.db_id, a);
-            chunk_oid_hex(expect_db, b);
-            if (!quiet)
-                fprintf(stderr, "tsdb: chunk store %s: its META binds it to database %s, not %s: refused\n",
-                        path, a, b);
-            rc = CHUNK_ERR_STORE_ID;
-        }
-    }
-    if (rc != 0) {
-        free(vols);
-        free(epochs);
-        chunk_raw_close(raw);
+    if (rc != 0)
         return rc;
+    if (w->expect_id && memcmp(w->expect_id, w->id, 16) != 0) {
+        char a[33], b[33];
+        chunk_oid_hex(w->id, a);
+        chunk_oid_hex(w->expect_id, b);
+        if (!w->quiet)
+            fprintf(stderr, "tsdb: chunk store %s: its META says store %s, but it should be %s: not that disk (lost)\n",
+                    w->path, a, b);
+        return CHUNK_ERR_STORE_ID;
     }
+    if (w->expect_db && !w->ow.db_set) {
+        char b[33];
+        chunk_oid_hex(w->expect_db, b);
+        if (!w->quiet)
+            fprintf(stderr, "tsdb: chunk store %s: its META has no db= binding, but expected database %s: refused\n",
+                    w->path, b);
+        return CHUNK_ERR_STORE_ID;
+    }
+    if (w->expect_db && memcmp(w->ow.db_id, w->expect_db, 16) != 0) {
+        char a[33], b[33];
+        chunk_oid_hex(w->ow.db_id, a);
+        chunk_oid_hex(w->expect_db, b);
+        if (!w->quiet)
+            fprintf(stderr, "tsdb: chunk store %s: its META binds it to database %s, not %s: refused\n", w->path, a, b);
+        return CHUNK_ERR_STORE_ID;
+    }
+    return 0;
+}
 
-    chunk_store *st = calloc(1, sizeof *st);
+static atomic_int raw_nomem_step; /* chunk_store_test_raw_nomem */
+
+void chunk_store_test_raw_nomem(int step) { atomic_store(&raw_nomem_step, step); }
+
+static bool raw_nomem_at(int step)
+{
+    return atomic_compare_exchange_strong(&raw_nomem_step, &step, 0);
+}
+
+static int store_open_raw(const char *path, const uint8_t *expect_id, const uint8_t *expect_db, bool read_only,
+                          bool quiet, chunk_store **out)
+{
+    struct raw_want w = {.path = path, .expect_id = expect_id, .expect_db = expect_db, .quiet = quiet};
+    chunk_raw_vol *vols = NULL;
+    size_t nvols = 0;
+    chunk_raw_store *raw = NULL;
+    int rc = chunk_raw_open(path, read_only, quiet, raw_meta_accept, &w, &raw, &vols, &nvols);
+    if (rc != 0)
+        return rc;
+
+    chunk_store *st = raw_nomem_at(1) ? NULL : calloc(1, sizeof *st);
     if (!st) {
         free(vols);
-        free(epochs);
-        chunk_raw_close(raw);
+        chunk_raw_abandon(raw);
         return TSDB_ERR_NOMEM;
     }
     atomic_init(&st->refs, 1);
     st->read_only = read_only;
-    st->path = strdup(path);
+    st->path = raw_nomem_at(2) ? NULL : strdup(path);
     st->dirfd = -1;
-    st->raw = raw;
-    memcpy(st->id, id, 16);
-    st->owner = ow;
+    memcpy(st->id, w.id, 16);
+    st->owner = w.ow;
     pthread_mutex_init(&st->mu, NULL);
-    if (!st->path) {
+    if (nvols > 0)
+        st->v = raw_nomem_at(3) ? NULL : calloc(nvols, sizeof *st->v);
+    if (!st->path || (nvols > 0 && !st->v)) {
         free(vols);
-        free(epochs);
+        chunk_raw_abandon(raw); /* before st has it: closing the store would save a catalog and a checkpoint */
         chunk_store_close(st);
         return TSDB_ERR_NOMEM;
     }
-    if (nvols > 0) {
-        st->v = calloc(nvols, sizeof *st->v);
-        if (!st->v) {
-            free(vols);
-            free(epochs);
-            chunk_store_close(st);
-            return TSDB_ERR_NOMEM;
-        }
-        st->nv = nvols;
-        st->capv = nvols;
-        for (size_t i = 0; i < nvols; i++) {
-            st->v[i] = (vol_state){.vol = vols[i], .dirfd = -1, .efd = -1, .epoch = epochs[i], .gen = 1,
-                                   .slot = 0, .unsure = false};
-        }
-    }
+    st->raw = raw;
+    st->nv = nvols;
+    st->capv = nvols;
+    for (size_t i = 0; i < nvols; i++)
+        st->v[i] = (vol_state){.vol = vols[i].vol, .dirfd = -1, .efd = -1, .epoch = vols[i].epoch,
+                               .gen = vols[i].gen, .slot = vols[i].slot, .unsure = vols[i].unsure};
     free(vols);
-    free(epochs);
     chunk_store_fs_refresh(st);
     *out = st;
     return 0;
@@ -1231,6 +1258,57 @@ int chunk_store_test_flip(chunk_store *st, const chunk_ident *id)
     return rc;
 }
 
+/* Test hook: where on the device or image a raw store's piece-0 record header of `id` lies. */
+int chunk_store_test_rec_offset(chunk_store *st, const chunk_ident *id, uint64_t *off_out)
+{
+    return st->raw ? chunk_raw_test_rec_offset(st->raw, id, off_out) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_cut_piece(chunk_store *st, const chunk_ident *id, uint32_t piece)
+{
+    return st->raw ? chunk_raw_test_cut_piece(st->raw, id, piece) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_epoch_offset(chunk_store *st, uint32_t volume, unsigned copy, uint64_t *off_out)
+{
+    return st->raw ? chunk_raw_test_epoch_offset(st->raw, volume, copy, off_out) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_epoch_cut(chunk_store *st, uint32_t volume, unsigned copy)
+{
+    return st->raw ? chunk_raw_test_epoch_cut(st->raw, volume, copy) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_put_other_epoch(chunk_store *st, uint32_t volume, unsigned ver)
+{
+    return st->raw ? chunk_raw_test_put_other_epoch(st->raw, volume, ver) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_gc(chunk_store *st, uint64_t *damaged_out)
+{
+    return st->raw ? chunk_raw_test_gc(st->raw, damaged_out) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_cat_drop(chunk_store *st, int part)
+{
+    return st->raw ? chunk_raw_test_cat_drop(st->raw, part) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_cat_parts(chunk_store *st, unsigned *n_out)
+{
+    return st->raw ? chunk_raw_test_cat_parts(st->raw, n_out) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_device_reads(chunk_store *st, uint64_t *reads_out)
+{
+    return st->raw ? chunk_raw_test_device_reads(st->raw, reads_out) : TSDB_ERR_INVALID;
+}
+
+int chunk_store_test_live_bytes(chunk_store *st, uint64_t *live_out)
+{
+    return st->raw ? chunk_raw_test_live_bytes(st->raw, live_out) : TSDB_ERR_INVALID;
+}
+
 bool chunk_store_failed(const chunk_store *st)
 {
     return atomic_load(&((chunk_store *)st)->failed) != 0 || (st->raw && chunk_raw_failed(st->raw));
@@ -1282,7 +1360,9 @@ bool chunk_store_epoch_unsure(chunk_store *st, uint32_t volume)
 {
     pthread_mutex_lock(&st->mu);
     vol_state *v;
-    bool u = vol_get(st, volume, false, &v) == 0 && v->unsure;
+    int rc = vol_get(st, volume, false, &v);
+    /* a raw store whose log was damaged knows no volume's fence for certain, the ones it does not name included */
+    bool u = rc == 0 ? v->unsure : (rc == TSDB_ERR_NOTFOUND && st->raw && chunk_raw_mark_seq(st->raw) > 0);
     pthread_mutex_unlock(&st->mu);
     return u;
 }
@@ -1877,15 +1957,16 @@ int chunk_store_del(chunk_store *st, const chunk_ident *id, uint64_t epoch)
                 int pr = chunk_raw_peek(st->raw, id->volume, id->oid, id->pos, &h, NULL, NULL);
                 if (pr == TSDB_ERR_NOTFOUND)
                     rc = TSDB_ERR_NOTFOUND;
-                else if (pr == TSDB_ERR_IO)
-                    rc = TSDB_ERR_IO;
                 else if (pr == 0) {
                     if (memcmp(h.vuuid, id->vuuid, 16) != 0)
                         rc = TSDB_ERR_NOTFOUND;
                     else if (epoch < h.epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
                         rc = CHUNK_ERR_FENCED;
                 }
-                /* pr == TSDB_ERR_CORRUPT: an unparseable chunk may be deleted (it is an erasure) */
+                /* pr == TSDB_ERR_CORRUPT or TSDB_ERR_IO: the header cannot be read (the open left such a chunk out of
+                 * the catalog for a bad sector): an erasure, and it may be deleted. The store has not failed (checked
+                 * above, and the device refuses a delete once it has), the volume's fence was checked, and a delete
+                 * that answered IO for ever would hold the MK_GC of the object's other positions back with it. */
             }
         }
         if (rc == 0)
@@ -2840,6 +2921,19 @@ void chunk_be_loc_del(chunk_backend *be, uint32_t volume, const uint8_t oid[16],
  * volume). Fail-stops the store if directory fsync fails. */
 static int store_unlink_dedupe(chunk_store *st, uint32_t vol, const uint8_t oid[16], unsigned pos)
 {
+    if (st->raw) { /* no directory on a raw store: the copy leaves it by a delete record, made durable at once */
+        pthread_mutex_lock(&st->mu);
+        int rrc = (atomic_load(&st->failed) || chunk_raw_failed(st->raw)) ? TSDB_ERR_IO
+                                                                          : chunk_raw_del_chunk(st->raw, vol, oid, pos);
+        pthread_mutex_unlock(&st->mu);
+        if (rrc == TSDB_ERR_NOTFOUND)
+            rrc = 0;
+        if (rrc == 0 && chunk_raw_sync(st->raw) != 0) {
+            store_fail(st, "raw sync after start-time dedupe delete", EIO);
+            rrc = TSDB_ERR_IO;
+        }
+        return rrc;
+    }
     char name[80];
     chunk_name(name, sizeof name, oid, pos);
     pthread_mutex_lock(&st->mu);
@@ -3032,11 +3126,17 @@ static void be_open_dedupe(chunk_backend *be)
                     chunk_store *st = atomic_load(&be->st[kstore]);
                     if (!st)
                         continue;
-                    if (store_unlink_dedupe(st, vol, dv.v[a].oid, dv.v[a].pos) == 0) {
+                    int urc = store_unlink_dedupe(st, vol, dv.v[a].oid, dv.v[a].pos);
+                    if (urc == 0) {
                         fprintf(stderr, "tsdb: chunk dedupe: vol %" PRIu32 " oid %s pos %u: kept store %d, unlinked %s "
                                         "copy on store %d\n",
                                 vol, hex, (unsigned)dv.v[a].pos, wstore,
                                 cls[k] == DEDUPE_DAMAGED ? "damaged" : "duplicate", kstore);
+                    } else {
+                        fprintf(stderr, "tsdb: chunk dedupe: vol %" PRIu32 " oid %s pos %u: could not remove the %s "
+                                        "copy on store %d (%s), left\n",
+                                vol, hex, (unsigned)dv.v[a].pos,
+                                cls[k] == DEDUPE_DAMAGED ? "damaged" : "duplicate", kstore, tsdb_strerror(urc));
                     }
                 }
                 if (wstore != chunk_be_place(be, dv.v[a].oid, dv.v[a].pos))
@@ -3431,8 +3531,28 @@ uint64_t chunk_be_epoch(chunk_backend *be, uint32_t volume)
     return e;
 }
 
-static int see_epoch_impl(chunk_backend *be, uint32_t volume, uint64_t e, bool allow_zero_open)
+/* True when a store that acknowledges (not failed, not down) holds a fence for `volume` below e: a raise it was refused
+ * for room, or one that has not reached it yet. The backend remembers e in memory the moment it is asked, so
+ * "e is not above the backend's epoch" proves nothing about the disks; this does. */
+bool chunk_be_epoch_lags(chunk_backend *be, uint32_t volume, uint64_t e)
 {
+    bool lag = false;
+    int bn = atomic_load_explicit(&be->n, memory_order_acquire);
+    for (int i = 0; !lag && i < bn; i++) {
+        chunk_store *st = chunk_be_store_ref(be, i);
+        lag = st && !chunk_store_failed(st) && chunk_store_epoch(st, volume) < e;
+        if (chunk_mutant == CHUNK_MUT_REPLACE_LATE && chunk_be_store_state(be, i) == CHUNK_STORE_REPLACING)
+            lag = false; /* planted: the raise before the next put would repair the late fence of a new store */
+        chunk_store_unref(st);
+    }
+    return lag;
+}
+
+/* rcs[i] (i < nrcs): what store i answered to its raise; 0 for one that is not open, or had failed before. */
+static int see_epoch_impl(chunk_backend *be, uint32_t volume, uint64_t e, bool allow_zero_open, int *rcs, int nrcs)
+{
+    for (int i = 0; i < nrcs; i++)
+        rcs[i] = 0;
     if (be->read_only)
         return TSDB_ERR_READONLY;
     pthread_mutex_lock(&be->mu);
@@ -3442,7 +3562,8 @@ static int see_epoch_impl(chunk_backend *be, uint32_t volume, uint64_t e, bool a
     bool unsure = false; /* a store whose EPOCH lost a slot needs this call even at the epoch it already holds */
     for (int i = 0; f && i < bn; i++) {
         chunk_store *st = chunk_be_store_ref(be, i);
-        unsure |= st && chunk_store_epoch_unsure(st, volume);
+        unsure |= st && (chunk_store_epoch_unsure(st, volume) ||
+                         (!chunk_store_failed(st) && chunk_store_epoch(st, volume) < e)); /* a refused raise */
         chunk_store_unref(st);
     }
     if (f && (e > f->epoch || unsure)) {
@@ -3457,6 +3578,8 @@ static int see_epoch_impl(chunk_backend *be, uint32_t volume, uint64_t e, bool a
             }
             int r = chunk_store_raise(st, volume, e);
             chunk_store_unref(st);
+            if (i < nrcs)
+                rcs[i] = r;
             if (r == 0)
                 ok++;
             else if (rc == 0)
@@ -3471,12 +3594,17 @@ static int see_epoch_impl(chunk_backend *be, uint32_t volume, uint64_t e, bool a
 
 int chunk_be_see_epoch(chunk_backend *be, uint32_t volume, uint64_t e)
 {
-    return see_epoch_impl(be, volume, e, false);
+    return see_epoch_impl(be, volume, e, false, NULL, 0);
+}
+
+int chunk_be_see_epoch_each(chunk_backend *be, uint32_t volume, uint64_t e, int *rcs, int nrcs)
+{
+    return see_epoch_impl(be, volume, e, false, rcs, nrcs);
 }
 
 int chunk_be_see_epoch_for_attach(chunk_backend *be, uint32_t volume, uint64_t e)
 {
-    return see_epoch_impl(be, volume, e, true);
+    return see_epoch_impl(be, volume, e, true, NULL, 0);
 }
 
 /* The fence before a put or delete at epoch e: refused below it, raised (in every store) above it. A store whose EPOCH
@@ -3497,7 +3625,9 @@ int chunk_be_prepare(chunk_backend *be, uint32_t volume, uint64_t e)
         if (u)
             return CHUNK_ERR_EPOCH_UNSURE;
     }
-    return e > cur ? chunk_be_see_epoch(be, volume, e) : 0;
+    /* e <= cur is not "every disk holds it": a raise a store refused for room leaves it below, and the backend already
+     * remembers e in memory (chunk_be_epoch_lags), so ask again here as chunksrv's cs_see does. */
+    return e > cur || chunk_be_epoch_lags(be, volume, e) ? chunk_be_see_epoch(be, volume, e) : 0;
 }
 
 static chunk_store *be_target_ref(chunk_backend *be, int store, const chunk_ident *id, int *err)
@@ -3648,6 +3778,9 @@ static int store_has_chunk_file(chunk_store *st, const chunk_ident *id)
         return 0;
     if (rc != 0)
         return rc;
+    if (st->raw) /* no directory fd on a raw store: ask its index (a replace-put of a repair needs this answer) */
+        return chunk_raw_failed(st->raw) ? TSDB_ERR_IO
+                                         : (chunk_raw_exists(st->raw, id->volume, id->oid, id->pos) ? 1 : 0);
     char name[80];
     chunk_name(name, sizeof name, id->oid, id->pos);
     if (faccessat(vfd, name, F_OK, 0) == 0)

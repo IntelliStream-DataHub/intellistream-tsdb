@@ -336,6 +336,20 @@ iso_err cs_repair_nosubtab(cs_device *dev, const cs_chunk_id *id, const void *bu
 iso_err cs_repair_nosubtab_framed(cs_device *dev, const cs_chunk_id *id, uint8_t *frame,
 				  uint32_t len, const iso_hash *hash, uint64_t *wseq);
 
+/* A small system record (at most CS_SYSTEM_MAX bytes) of the embedding program -- a fence, a name, a disk's
+ * metadata -- written like cs_repair but past the two refusals a put meets (the host file system's line and the
+ * put line, the free-segment reserve), as a tombstone passes them: such a record is what lets a full store go on
+ * freeing space (a fence raised before a delete), and the few bytes of it are bounded by CS_SYSTEM_MAX. It still
+ * keeps the last segment for the collector (cs_log_append): FULL then only when the device has none left. */
+#define CS_SYSTEM_MAX 4096u
+iso_err cs_repair_system(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len, uint64_t *wseq);
+
+/* A record of up to max_chunk_bytes of the embedding program's own bookkeeping that a store holds for its restart (a
+ * part of its catalog, 72 bytes a chunk): written like cs_repair but past the put line only, so that a store that has
+ * reached the line (the one with the most chunks) still saves it at a clean close. The host file system's refusal
+ * stands, and the last segment stays the collector's (cs_log_append): FULL when the device has none left. */
+iso_err cs_repair_catalog(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len, uint64_t *wseq);
+
 /* Read a chunk into `buf`, verifying its digest before returning.
  *
  * `*len` is the buffer size on entry and the chunk length on return. ISO_ERR_RANGE means the
@@ -551,6 +565,9 @@ typedef bool (*cs_iter_fn)(void *user, const cs_chunk_id *id, const cs_chunk_inf
 
 /* Returns the number of chunks visited. A callback returning false stops the walk. */
 uint64_t cs_iterate(cs_device *dev, cs_iter_fn fn, void *user);
+/* The same walk from the index alone: `info` carries `len` and `block` only (cs_iterate reads each record's header
+ * for the rest, a random read per chunk). */
+uint64_t cs_iterate_index(cs_device *dev, cs_iter_fn fn, void *user);
 
 /* ------------------------------------------------------------------ resumable listing
  *

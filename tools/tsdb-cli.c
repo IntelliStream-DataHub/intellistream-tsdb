@@ -197,7 +197,8 @@ static int disk_cli(int argc, char **argv)
             if (rc != 0) {
                 if (rc == TSDB_ERR_NOTFOUND)
                     fprintf(stderr, "tsdb disk show: %s: no %s metadata file\n", path, DISK_META_FILE);
-                else if (rc != TSDB_ERR_CORRUPT) /* disk_load already logged the corrupt path */
+                else if (rc != TSDB_ERR_CORRUPT || chunk_raw_is_path(path)) /* a corrupt directory's DISK is logged by
+                                                                              * disk_load; a raw device's records may not be */
                     fprintf(stderr, "tsdb disk show: %s: %s\n", path, tsdb_strerror(rc));
                 had_err = 1;
                 continue;
@@ -266,7 +267,7 @@ static int disk_cli(int argc, char **argv)
             if (rc != 0) {
                 if (rc == TSDB_ERR_NOTFOUND)
                     fprintf(stderr, "tsdb disk list: %s: no %s metadata file\n", path, DISK_META_FILE);
-                else if (rc != TSDB_ERR_CORRUPT)
+                else if (rc != TSDB_ERR_CORRUPT || chunk_raw_is_path(path))
                     fprintf(stderr, "tsdb disk list: %s: %s\n", path, tsdb_strerror(rc));
                 had_err = 1;
                 continue;

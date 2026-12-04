@@ -2048,6 +2048,8 @@ enum {
 	STORE_RETABLE = 3,
 	STORE_REPAIR_NOSUBTAB = 4,
 	STORE_REPAIR_NOSUBTAB_FRAMED = 5,
+	STORE_SYSTEM = 6, /* a small record of the embedder: written past the host and put-line refusals */
+	STORE_CATALOG = 7, /* a part of the embedder's catalog: written past the put line only (the host's refusal stands) */
 };
 
 static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
@@ -2061,7 +2063,7 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 		return ISO_ERR_INVAL;
 	if (len == 0)
 		return ISO_ERR_INVAL;
-	if (len > dev->geom.max_chunk_bytes)
+	if (len > dev->geom.max_chunk_bytes || (kind == STORE_SYSTEM && len > CS_SYSTEM_MAX))
 		return ISO_ERR_TOOBIG;
 	if (!iso_compress_valid(codec))
 		return ISO_ERR_INVAL;
@@ -2196,14 +2198,15 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 			     dev->host_written + need + line > dev->host_avail))
 			cs_host_measure(dev, iso_now_ns());
 	}
-	if (dev->host_full) {
+	if (dev->host_full && kind != STORE_SYSTEM) {
 		dev->stats.host_refused++;
 		rc = ISO_ERR_FULL;
 		goto out;
 	}
 
 	/* The put line: the reserve, the victim of a collection midway counted free (plan 28m). */
-	if (cs_free_for_puts(dev) <= cs_segtab_reserve(&dev->segtab)) {
+	if (kind != STORE_SYSTEM && kind != STORE_CATALOG &&
+	    cs_free_for_puts(dev) <= cs_segtab_reserve(&dev->segtab)) {
 		rc = ISO_ERR_FULL;
 		goto out;
 	}
@@ -2270,7 +2273,8 @@ static iso_err store_chunk(cs_device *dev, const cs_chunk_id *id, const void *bu
 
 	dev->stats.puts++;
 	if (kind == STORE_REPAIR || kind == STORE_REPAIR_NOSUBTAB ||
-	    kind == STORE_REPAIR_NOSUBTAB_FRAMED || kind == STORE_RETABLE)
+	    kind == STORE_REPAIR_NOSUBTAB_FRAMED || kind == STORE_RETABLE || kind == STORE_SYSTEM ||
+	    kind == STORE_CATALOG)
 		dev->stats.repairs++;
 	else if (kind == STORE_RESTORE)
 		cs_trash_mark_restore(dev);
@@ -2308,6 +2312,16 @@ iso_err cs_repair(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32
 		  uint64_t *wseq)
 {
 	return store_chunk(dev, id, buf, len, hash, codec, level, ulen, STORE_REPAIR, 0, wseq);
+}
+
+iso_err cs_repair_system(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len, uint64_t *wseq)
+{
+	return store_chunk(dev, id, buf, len, NULL, ISO_COMPRESS_NONE, 0, len, STORE_SYSTEM, 0, wseq);
+}
+
+iso_err cs_repair_catalog(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len, uint64_t *wseq)
+{
+	return store_chunk(dev, id, buf, len, NULL, ISO_COMPRESS_NONE, 0, len, STORE_CATALOG, 0, wseq);
 }
 
 iso_err cs_repair_nosubtab(cs_device *dev, const cs_chunk_id *id, const void *buf, uint32_t len,
@@ -3558,6 +3572,39 @@ uint64_t cs_iterate(cs_device *dev, cs_iter_fn fn, void *user)
 				info.written_ns = hdr.written_ns;
 				info.wseq = hdr.wseq;
 			}
+
+			visited++;
+			go = fn(user, &id, &info);
+		}
+	}
+
+	cs_dev_unlock(dev);
+	return visited;
+}
+
+/* cs_iterate without the header read: the id, the stored length and the block, all from the index in memory. A caller
+ * that needs more asks for it where it needs it (a header read is a random read: one per chunk is hours on a disk of
+ * a few million). */
+uint64_t cs_iterate_index(cs_device *dev, cs_iter_fn fn, void *user)
+{
+	cs_dev_lock(dev);
+
+	cs_index_iter it;
+	cs_index_iter_init(&it, &dev->index);
+	cs_index_item batch[128];
+	uint64_t visited = 0;
+	bool go = true;
+	size_t n;
+
+	while (go && (n = cs_index_iter_next(&dev->index, &it, batch, ISO_ARRAY_LEN(batch))) > 0) {
+		for (size_t i = 0; i < n && go; i++) {
+			cs_chunk_id id;
+			cs_id_from_parts(&id, batch[i].id_hi, batch[i].id_lo);
+
+			cs_chunk_info info;
+			memset(&info, 0, sizeof info);
+			info.len = batch[i].len;
+			info.block = batch[i].blk;
 
 			visited++;
 			go = fn(user, &id, &info);

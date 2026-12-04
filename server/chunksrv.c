@@ -1109,6 +1109,18 @@ static void cs_store_fault(struct chunksrv *cs, int store_idx, int rc)
         return;
     if (rc != TSDB_ERR_IO && rc != CHUNK_ERR_FULL)
         return;
+    if (rc == CHUNK_ERR_FULL) {
+        /* A raw store's log refuses a put at its put line, with the disk healthy: an ordinary refusal, answered
+         * FULL, and the store stays UP (a directory store's ENOSPC is the disk's fault: the fill marks keep
+         * it from coming, so it is one). Taking the raw disk DOWN made it OUT and rebuilt it onto its siblings,
+         * which are about equally full. */
+        chunk_store *rst = chunk_be_raw_store_ref(cs->be, store_idx);
+        bool rawdisk = rst && chunk_store_is_raw(rst);
+        if (rst)
+            chunk_store_unref(rst);
+        if (rawdisk)
+            return;
+    }
     (void)chunk_be_set_down(cs->be, store_idx, CHUNK_STORE_DOWN_IOERR);
     chunksrv_store_fault_fn fn = atomic_load_explicit(&cs->store_fault, memory_order_acquire);
     if (fn)
@@ -1134,42 +1146,77 @@ static bool any_unsure(struct chunksrv *cs, uint32_t volume)
     return false;
 }
 
-/* Raises epoch across open stores; if a store fails with EIO/ENOSPC it is marked DOWN_IOERR and notified, and if at
- * least one surviving UP store durably holds the fence >= e, returns 0 so puts/reads proceed on the healthy stores. */
-static int cs_see_raise(struct chunksrv *cs, uint32_t volume, uint64_t e)
+/* Which stores are in service (a REPLACING one takes puts too), taken before a call that may fail some of them. */
+static void cs_up_snapshot(struct chunksrv *cs, bool was_up[CHUNKSRV_DIRS_MAX])
 {
-    bool was_up[CHUNKSRV_DIRS_MAX] = {0};
-    for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++)
-        was_up[i] = chunk_be_store_state(cs->be, i) == CHUNK_STORE_UP;
-    int rc = chunk_be_see_epoch(cs->be, volume, e);
-    if (rc != TSDB_ERR_IO && rc != CHUNK_ERR_FULL)
-        return rc;
-    int up_ok = 0;
-    for (int i = 0; i < cs->n; i++) {
-        int st_state = chunk_be_store_state(cs->be, i);
-        if (st_state == CHUNK_STORE_DOWN_IOERR) {
-            if (i < CHUNKSRV_DIRS_MAX && was_up[i])
-                cs_store_fault(cs, i, rc);
-            continue;
-        }
-        if (st_state != CHUNK_STORE_UP && st_state != CHUNK_STORE_REPLACING)
-            continue;
-        chunk_store *st = chunk_be_store_ref(cs->be, i);
-        bool bad = !st || chunk_store_failed(st) || chunk_store_epoch(st, volume) < e;
-        chunk_store_unref(st);
-        if (bad) {
-            cs_store_fault(cs, i, rc);
-            continue;
-        }
-        up_ok++;
+    memset(was_up, 0, CHUNKSRV_DIRS_MAX * sizeof *was_up);
+    for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++) {
+        int s = chunk_be_store_state(cs->be, i);
+        was_up[i] = s == CHUNK_STORE_UP || s == CHUNK_STORE_REPLACING;
     }
-    return up_ok > 0 ? 0 : rc;
+}
+
+/* The stores that failed since the snapshot (store_fail: an I/O error, DOWN_IOERR in place) are taken down and
+ * reported, whatever the call over all of them returned: its one code is the first store's that had one, and another
+ * store's FULL in its place would leave the failed disk unreported for good (it is no longer UP at the next look). */
+static void cs_report_failed(struct chunksrv *cs, const bool was_up[CHUNKSRV_DIRS_MAX])
+{
+    for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++)
+        if (was_up[i] && chunk_be_store_state(cs->be, i) == CHUNK_STORE_DOWN_IOERR)
+            cs_store_fault(cs, i, TSDB_ERR_IO);
+}
+
+/* Raises epoch across open stores; if a store fails with EIO/ENOSPC it is marked DOWN_IOERR and notified, and if at
+ * least one surviving UP store durably holds the fence >= e, returns 0 so puts/reads proceed on the healthy stores.
+ * Each store is judged by what it said itself and by the state it is in, never by the code of the whole raise. */
+static int cs_see_raise(struct chunksrv *cs, uint32_t volume, uint64_t e, bool strict)
+{
+    bool was_up[CHUNKSRV_DIRS_MAX];
+    int rcs[CHUNKSRV_DIRS_MAX];
+    cs_up_snapshot(cs, was_up);
+    int rc = chunk_be_see_epoch_each(cs->be, volume, e, rcs, CHUNKSRV_DIRS_MAX);
+    if (rc == 0)
+        return 0;
+    cs_report_failed(cs, was_up);
+    if (rc != TSDB_ERR_IO && rc != CHUNK_ERR_FULL)
+        return rc; /* no memory: the backend itself may not have taken the epoch */
+    int up_ok = 0, lag_rc = 0; /* lag_rc: an UP store refused the raise: the fence is not on every disk */
+    bool readable = false;     /* such a store holds e all the same, and is only unsure of it */
+    for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++) {
+        int state = chunk_be_store_state(cs->be, i);
+        chunk_store *st = state == CHUNK_STORE_UP || state == CHUNK_STORE_REPLACING ? chunk_be_store_ref(cs->be, i) : NULL;
+        if (!st)
+            continue; /* DOWN: no request reaches it */
+        bool holds = chunk_store_epoch(st, volume) >= e;
+        /* at e and unsure is a raise that was refused too (a raw store writes both copies of its fence again to become
+         * sure): a put or delete there is refused until it is made */
+        bool sure = holds && !chunk_store_epoch_unsure(st, volume);
+        chunk_store_unref(st);
+        if (sure) {
+            up_ok++;
+            continue;
+        }
+        if (rcs[i] == TSDB_ERR_IO || rcs[i] == CHUNK_ERR_FULL)
+            cs_store_fault(cs, i, rcs[i]); /* a directory store that could not make its EPOCH; FULL takes no raw disk down */
+        state = chunk_be_store_state(cs->be, i);
+        if (state != CHUNK_STORE_UP && state != CHUNK_STORE_REPLACING)
+            continue;
+        if (lag_rc == 0)
+            lag_rc = rcs[i] != 0 ? rcs[i] : TSDB_ERR_UNAVAILABLE; /* put in between: ask again */
+        readable |= holds;
+    }
+    /* A store that is still UP but below e would act at a fence older than the one acknowledged after a restart: a
+     * request that fences or writes (`strict`) is refused (FULL) until the store takes it, as chunk_be_prepare does for
+     * every other path; a read goes on, the retry stays on the lag check of cs_see. */
+    if (lag_rc != 0 && strict)
+        return lag_rc;
+    return up_ok > 0 || (!strict && readable) ? 0 : rc;
 }
 
 /* E14: a request raises the fence of its volume to its epoch first. An unsure store only from the authoritative source
  * (D9); the stores that are sure are raised all the same. 0, CHUNK_ERR_EPOCH_UNSURE (only for a put or a delete: a read
  * goes on), or the error of a store that could not store it. */
-static int cs_see(struct chunksrv *cs, uint32_t volume, uint64_t e, bool mutating)
+static int cs_see(struct chunksrv *cs, uint32_t volume, uint64_t e, bool mutating, bool strict)
 {
     if (any_unsure(cs, volume)) {
         chunksrv_epoch_fn fn = atomic_load(&cs->src);
@@ -1185,12 +1232,13 @@ static int cs_see(struct chunksrv *cs, uint32_t volume, uint64_t e, bool mutatin
                 chunk_store_unref(st);
                 to = se > to ? se : to;
             }
-            int rc = cs_see_raise(cs, volume, to);
+            int rc = cs_see_raise(cs, volume, to, strict);
             if (rc != 0)
                 return rc;
-            STAT(cs, source_raises);
+            if (!any_unsure(cs, volume)) /* (a read goes on past a raise that was refused for room) */
+                STAT(cs, source_raises);
         } else if (chunksrv_mutant == CS_MUT_SELFRAISE) { /* planted: a request's epoch taken as authoritative */
-            int rc = cs_see_raise(cs, volume, e);
+            int rc = cs_see_raise(cs, volume, e, strict);
             if (rc != 0)
                 return rc;
         }
@@ -1210,7 +1258,7 @@ static int cs_see(struct chunksrv *cs, uint32_t volume, uint64_t e, bool mutatin
         }
         return rc;
     }
-    return e > chunk_be_epoch(cs->be, volume) ? cs_see_raise(cs, volume, e) : 0;
+    return e > chunk_be_epoch(cs->be, volume) || chunk_be_epoch_lags(cs->be, volume, e) ? cs_see_raise(cs, volume, e, strict) : 0;
 }
 
 /* the epoch a put or a delete is made at */
@@ -1607,21 +1655,16 @@ static int chunksrv_handle_req(struct chunksrv *cs, int kind, uint32_t peer, con
         void *garg = atomic_load_explicit(&cs->rel_guard_arg, memory_order_relaxed);
         int rc = guard(garg, r->volume, r->pos, r->off);
         if (rc == 0)
-            rc = cs_see(cs, r->volume, r->epoch, true);
+            rc = cs_see(cs, r->volume, r->epoch, true, true);
         if (rc == 0) {
-            bool was_up[CHUNKSRV_DIRS_MAX] = {0};
-            for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++)
-                was_up[i] = chunk_be_store_state(cs->be, i) == CHUNK_STORE_UP;
+            bool was_up[CHUNKSRV_DIRS_MAX];
+            cs_up_snapshot(cs, was_up);
             chunk_ident id;
             ident_of(r, &id);
             rc = chunk_be_del(cs->be, &id, act_epoch(cs, r->volume, r->epoch));
             if (rc == CHUNK_ERR_FENCED)
                 STAT(cs, fenced);
-            else if (rc == TSDB_ERR_IO || rc == CHUNK_ERR_FULL) {
-                for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++)
-                    if (was_up[i] && chunk_be_store_state(cs->be, i) == CHUNK_STORE_DOWN_IOERR)
-                        cs_store_fault(cs, i, rc);
-            }
+            cs_report_failed(cs, was_up);
         }
         pthread_mutex_unlock(rmu);
         reply_rc(reply, arg, r->rid, CS_OP_DEL_REL, rc, NULL, 0);
@@ -1629,7 +1672,7 @@ static int chunksrv_handle_req(struct chunksrv *cs, int kind, uint32_t peer, con
     }
     bool mutating = r->op == CS_OP_DEL;
     /* Read-only CS_OP_LIST at epoch 0 (sent by sreconcile and ecgc) skips cs_see so listing never raises unsure EPOCH. */
-    int rc = (r->op == CS_OP_LIST && r->epoch == 0) ? 0 : cs_see(cs, r->volume, r->epoch, mutating);
+    int rc = (r->op == CS_OP_LIST && r->epoch == 0) ? 0 : cs_see(cs, r->volume, r->epoch, mutating, mutating || r->op == CS_OP_EPOCH);
     if (rc != 0) {
         reply_rc(reply, arg, r->rid, r->op, rc, NULL, 0);
         return 0;
@@ -1639,19 +1682,14 @@ static int chunksrv_handle_req(struct chunksrv *cs, int kind, uint32_t peer, con
     case CS_OP_SUMS: do_sums(cs, r, reply, arg); break;
     case CS_OP_LIST: do_list(cs, r, reply, arg); break;
     case CS_OP_DEL: {
-        bool was_up[CHUNKSRV_DIRS_MAX] = {0};
-        for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++)
-            was_up[i] = chunk_be_store_state(cs->be, i) == CHUNK_STORE_UP;
+        bool was_up[CHUNKSRV_DIRS_MAX];
+        cs_up_snapshot(cs, was_up);
         chunk_ident id;
         ident_of(r, &id);
         rc = chunk_be_del(cs->be, &id, act_epoch(cs, r->volume, r->epoch));
         if (rc == CHUNK_ERR_FENCED)
             STAT(cs, fenced);
-        else if (rc == TSDB_ERR_IO || rc == CHUNK_ERR_FULL) {
-            for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++)
-                if (was_up[i] && chunk_be_store_state(cs->be, i) == CHUNK_STORE_DOWN_IOERR)
-                    cs_store_fault(cs, i, rc);
-        }
+        cs_report_failed(cs, was_up);
         reply_rc(reply, arg, r->rid, CS_OP_DEL, rc, NULL, 0);
         break;
     }
@@ -1756,7 +1794,7 @@ int chunksrv_put_begin(struct chunksrv *cs, uint32_t peer, uint64_t file, const 
             rc = TSDB_ERR_NOMEM;
     }
     if (rc == 0)
-        rc = cs_see(cs, p->m.volume, p->m.epoch, true);
+        rc = cs_see(cs, p->m.volume, p->m.epoch, true, true);
     if (rc == 0) {
         chunk_ident id = {.volume = p->m.volume, .pos = p->m.pos};
         memcpy(id.vuuid, p->m.vuuid, 16);
@@ -1775,10 +1813,10 @@ int chunksrv_put_begin(struct chunksrv *cs, uint32_t peer, uint64_t file, const 
             if (allow_fn && !rb_ok) {
                 rc = CHUNK_ERR_FULL;
             } else {
-                bool was_up[CHUNKSRV_DIRS_MAX] = {0};
-                for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++)
-                    was_up[i] = chunk_be_store_state(cs->be, i) == CHUNK_STORE_UP;
+                bool was_up[CHUNKSRV_DIRS_MAX];
+                cs_up_snapshot(cs, was_up);
                 rc = chunk_be_wr_open_replace(cs->be, &id, &p->m.g, p->m.hdr_epoch, fence, &p->w, &p->st);
+                cs_report_failed(cs, was_up);
                 if (rc == 0 && p->st) {
                     for (int i = 0; i < cs->n; i++) {
                         if (chunk_be_raw_store(cs->be, i) == p->st) {
@@ -1794,10 +1832,6 @@ int chunksrv_put_begin(struct chunksrv *cs, uint32_t peer, uint64_t file, const 
                         p->store_idx = -1;
                         rc = CHUNK_ERR_FULL;
                     }
-                } else if (rc == TSDB_ERR_IO || rc == CHUNK_ERR_FULL) {
-                    for (int i = 0; i < cs->n && i < CHUNKSRV_DIRS_MAX; i++)
-                        if (was_up[i] && chunk_be_store_state(cs->be, i) == CHUNK_STORE_DOWN_IOERR)
-                            cs_store_fault(cs, i, rc);
                 } else if (rc == TSDB_ERR_NOTFOUND) {
                     char hex[33];
                     chunk_oid_hex(p->m.oid, hex);

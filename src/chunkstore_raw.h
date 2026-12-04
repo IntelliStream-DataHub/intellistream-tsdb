@@ -61,19 +61,48 @@ int chunk_raw_disk_text_write(const char *path, const char *buf, size_t len, cha
 /* Write DISK metadata through an already-open raw store (for late binding while chunksrv holds it open). */
 int chunk_raw_disk_write_open(chunk_raw_store *rs, const void *buf, size_t len);
 
-/* Open/close a raw store for chunk_store.
- * meta_buf receives the stored META text; vols_out/epochs_out receive all persisted volume epochs
- * (caller frees both arrays). */
-int chunk_raw_open(const char *path, bool read_only, bool quiet, chunk_raw_store **out,
-                   char *meta_buf, size_t meta_cap, size_t *meta_len,
-                   uint32_t **vols_out, uint64_t **epochs_out, size_t *nvols_out);
+/* One volume's fence as the open found it. A fence is two records (copies 0 and 1, each with a generation),
+ * both written at every raise (the older copy first), so that one lost record never loses the newest fence:
+ * `epoch`/`gen` are the newer valid copy's, `slot` its copy number, and `unsure` says a copy was missing, damaged or
+ * unreadable, the two disagree, or a log walk since the volume's last raise dropped a record (the store's unsure mark
+ * is above what its copies carry), so that the epoch may be lower than the fence this store once held: puts and
+ * deletes wait for chunk_store_raise. */
+typedef struct chunk_raw_vol {
+    uint32_t vol;
+    uint64_t epoch;
+    uint64_t gen;
+    uint8_t slot;
+    bool unsure;
+} chunk_raw_vol;
+
+/* LOCK_EX|LOCK_NB on an open raw path, retrying for half a second (50 x 10 ms) when `retry`: udevd takes a short shared
+ * flock on a device it probes after a close. -1 with errno EWOULDBLOCK when held. The caller keeps the descriptor. */
+int chunk_raw_flock_ex(int fd, bool retry);
+
+/* The caller's judgement of the store's META text: 0 takes the store, anything else is what the open returns. */
+typedef int (*chunk_raw_accept_fn)(void *arg, const char *meta, size_t len);
+/* Open/close a raw store for chunk_store. `accept` sees the META text before anything is written: a store it refuses,
+ * one without a readable META and one with fences of another version (TSDB_ERR_CORRUPT, one line) keep every byte as
+ * it was, for a writable open too. vols_out receives every volume the store holds (a fence record or data; caller frees
+ * the array). */
+int chunk_raw_open(const char *path, bool read_only, bool quiet, chunk_raw_accept_fn accept, void *arg,
+                   chunk_raw_store **out, chunk_raw_vol **vols_out, size_t *nvols_out);
 void chunk_raw_close(chunk_raw_store *rs);
+/* Releases a store whose open its caller gives up (out of memory): no catalog, no checkpoint, as a killed process. */
+void chunk_raw_abandon(chunk_raw_store *rs);
 bool chunk_raw_failed(const chunk_raw_store *rs);
 int chunk_raw_probe_alive(chunk_raw_store *rs);
 int chunk_raw_fs_stats(chunk_raw_store *rs, uint64_t *used_out, uint64_t *avail_out, uint64_t *total_out);
 
-/* Persist a volume's epoch fence durably (append + sync). */
-int chunk_raw_epoch_store(chunk_raw_store *rs, uint32_t volume, uint64_t epoch);
+/* Persist one copy (0 or 1) of a volume's epoch fence, generation `gen`, durably (append + sync). A full store takes
+ * it (cs_repair_system); CHUNK_ERR_FULL only when the device has no segment left at all, and nothing was written. */
+int chunk_raw_epoch_store(chunk_raw_store *rs, uint32_t volume, uint64_t epoch, uint64_t gen, unsigned copy,
+                          bool sure);
+/* The store's unsure mark in force (0: none). A fence written with `sure` carries it; one written without (a volume
+ * created while a mark is in force, where nothing says what its fence was) does not, and opens unsure. */
+uint64_t chunk_raw_mark_seq(const chunk_raw_store *rs);
+/* The start's preflight: -1 with a line in err when the store holds fence records of another version. */
+int chunk_raw_check_epoch_versions(const char *path, char *err, size_t errlen);
 
 /* True when (volume, oid, pos) is currently live in the raw store. */
 bool chunk_raw_exists(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos);
@@ -129,5 +158,45 @@ int chunk_raw_list_one(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[1
 /* Test hook: flip 1 byte in cell 0 of the chunk and rewrite it via cs_repair so tsdb's cell-level
  * xxh64 scrubber sees the cell mismatch. */
 int chunk_raw_test_flip(chunk_raw_store *rs, const chunk_ident *id);
+/* Test hook: the byte offset in the device or image of piece 0's record header (a test damages it by hand). */
+int chunk_raw_test_rec_offset(chunk_raw_store *rs, const chunk_ident *id, uint64_t *off_out);
+/* Test hook: delete one piece of a chunk alone: piece 0 leaves the continuation pieces (a crash in the middle of a
+ * delete), another piece leaves a chunk whose tail is missing (a damaged record the collector dropped). */
+/* or'ed into `piece` 0: leave the catalog name, as the collector's drop of a damaged chunk does */
+#define CHUNK_RAW_CUT_KEEP_NAME 0x80000000u
+int chunk_raw_test_cut_piece(chunk_raw_store *rs, const chunk_ident *id, uint32_t piece);
+/* Test hooks on a volume's fence copy (0 or 1): where its record lies (a test damages it by hand), and deleting it
+ * alone (what the collector does to a record it finds damaged). */
+int chunk_raw_test_epoch_offset(chunk_raw_store *rs, uint32_t volume, unsigned copy, uint64_t *off_out);
+int chunk_raw_test_epoch_cut(chunk_raw_store *rs, uint32_t volume, unsigned copy);
+/* Test hook: a fence record as an earlier build of version `ver` (0-9, not this build's) wrote it (the id differs). */
+int chunk_raw_test_put_other_epoch(chunk_raw_store *rs, uint32_t volume, unsigned ver);
+/* Test hooks: the append that comes `after` appends from now (0: the next) is refused once, with CHUNK_ERR_FULL (room)
+ * or anything else (the disk: an I/O error); and the read of one fence copy at open fails as a bad sector does. */
+void chunk_raw_test_refuse(int after, int err);
+/* The append after the one chunk_raw_test_refuse refuses is refused too, with `err` (0: off). Call it after that one. */
+void chunk_raw_test_refuse_next(int err);
+void chunk_raw_test_epoch_eio(uint32_t volume, unsigned copy_mask, bool on); /* bit c of the mask: copy c fails */
+/* Test hook: the device's live payload bytes, measured now (chunk_raw_fs_stats answers with the last measurement). */
+int chunk_raw_test_live_bytes(chunk_raw_store *rs, uint64_t *live_out);
+
+/* Test hook: collects segments (cs_gc_run) until none is worth it; *damaged_out: live records the collector dropped as
+ * failing their digest (cs gc_damaged) since the open. */
+int chunk_raw_test_gc(chunk_raw_store *rs, uint64_t *damaged_out);
+/* Test hook: device reads (cs device_reads) since the store was opened, the open's own included. */
+int chunk_raw_test_device_reads(chunk_raw_store *rs, uint64_t *reads_out);
+
+/* Test hooks on the saved catalog: entries per part (0: as many as a chunk holds), for stores with a few hundred
+ * chunks; deleting part `part` (-1: every part) and keeping the store from saving it again at close; how many parts
+ * lie on the device (consecutive from 0). */
+void chunk_raw_test_cat_part_entries(size_t n);
+void chunk_raw_test_cat_save_stop(size_t parts); /* 0: off; else a catalog save writes that many parts and stops */
+void chunk_raw_test_cat_save_full(size_t parts); /* 0: off; else the part after that many is refused for room */
+/* Run fn(arg) at a step of the store: 0 in a delete between taking the name out of the catalog and deleting the
+ * record, 1 at the start of the answer to a read that missed the device index, 2 in that answer after the catalog
+ * named the chunk, 3 in the open of a reader between its header and its sums. NULL fn: off. */
+void chunk_raw_test_step_hook(int where, void (*fn)(void *), void *arg);
+int chunk_raw_test_cat_drop(chunk_raw_store *rs, int part);
+int chunk_raw_test_cat_parts(chunk_raw_store *rs, unsigned *n_out);
 
 #endif /* TSDB_CHUNKSTORE_RAW_H */

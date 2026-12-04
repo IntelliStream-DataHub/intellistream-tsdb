@@ -300,6 +300,73 @@ static void test_pacing_and_cancel(void)
     printf("  pacing (%" PRIu64 " ms for 64 KiB @ 256 KiB/s) and cancellation: ok\n", dt);
 }
 
+#ifdef TSDB_RAW_DISK
+/* The same start-time dedupe on raw stores: a crash between the commit on the target and the delete on the source of a
+ * drain leaves the chunk on two raw stores. The loser (the duplicate, or the damaged copy) must go: before, the removal
+ * was a directory unlink on a raw store (EBADF), ignored, and both copies stayed, silently, at every start. */
+static void test_open_dedupe_raw(void)
+{
+    char d[PATH_MAX + 32], s0[PATH_MAX + 64], s1[PATH_MAX + 64];
+    snprintf(d, sizeof d, "%s/dedupe_raw", ROOT);
+    snprintf(s0, sizeof s0, "%s/fast.img", d);
+    snprintf(s1, sizeof s1, "%s/cap.img", d);
+    CHECK(mkdir(d, 0755) == 0, "mkdir dedupe_raw");
+    const char *paths[2] = {s0, s1};
+    for (int i = 0; i < 2; i++) {
+        int fd = open(paths[i], O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd >= 0 && ftruncate(fd, 32ll << 20) == 0, "image %d", i);
+        if (fd >= 0)
+            close(fd);
+        char err[256] = "";
+        CHECK(chunk_store_init_raw(paths[i], NULL, NULL, false, NULL, err, sizeof err) == 0, "init raw %d: %s", i, err);
+    }
+    chunk_geom g;
+    CHECK(chunk_geom_make(&g, 2, 1, 4096, 4096 * 4 + 99) == 0, "geom");
+    chunk_ident id_both, id_dmg_cap, id_dmg_fast;
+    make_id(&id_both, 3, 20, 0);
+    make_id(&id_dmg_cap, 3, 21, 0);
+    make_id(&id_dmg_fast, 3, 22, 0);
+    size_t clen = (size_t)chunk_pos_len(&g, 0);
+    uint8_t *cells = malloc(clen);
+    fill_pattern(cells, clen, 4004);
+    chunk_store *st0 = NULL, *st1 = NULL;
+    CHECK(chunk_store_open(s0, NULL, &st0) == 0 && chunk_store_open(s1, NULL, &st1) == 0, "open solo raw stores");
+    chunk_ident *all_ids[3] = {&id_both, &id_dmg_cap, &id_dmg_fast};
+    for (int i = 0; i < 3; i++) {
+        CHECK(chunk_store_put(st0, all_ids[i], &g, 4, cells, NULL) == 0, "put fast %d", i);
+        CHECK(chunk_store_put(st1, all_ids[i], &g, 4, cells, NULL) == 0, "put cap %d", i);
+    }
+    CHECK(chunk_store_test_flip(st1, &id_dmg_cap) == 0, "flip cap copy");
+    CHECK(chunk_store_test_flip(st0, &id_dmg_fast) == 0, "flip fast copy");
+    chunk_store_close(st0);
+    chunk_store_close(st1);
+
+    int pref[2] = {0, 30};
+    chunk_be_opts bo = {.min_up = 2, .strict = true, .store_pref = pref};
+    chunk_backend *be = NULL;
+    CHECK(chunk_be_open2(&be, paths, 2, NULL, &bo) == 0, "open raw be with dedupe");
+    CHECK(verify_store_chunk(chunk_be_store(be, 1), &id_both, cells, clen, NULL) == 0, "raw dedupe kept the capacity copy");
+    CHECK(verify_store_chunk(chunk_be_store(be, 0), &id_both, NULL, 0, NULL) == TSDB_ERR_NOTFOUND,
+          "raw dedupe removed the fast duplicate");
+    CHECK(verify_store_chunk(chunk_be_store(be, 0), &id_dmg_cap, cells, clen, NULL) == 0,
+          "raw dedupe kept the whole fast copy over the damaged capacity one");
+    CHECK(verify_store_chunk(chunk_be_store(be, 1), &id_dmg_cap, NULL, 0, NULL) == TSDB_ERR_NOTFOUND,
+          "raw dedupe removed the damaged capacity copy");
+    CHECK(verify_store_chunk(chunk_be_store(be, 1), &id_dmg_fast, cells, clen, NULL) == 0,
+          "raw dedupe kept the whole capacity copy over the damaged fast one");
+    CHECK(verify_store_chunk(chunk_be_store(be, 0), &id_dmg_fast, NULL, 0, NULL) == TSDB_ERR_NOTFOUND,
+          "raw dedupe removed the damaged fast copy");
+    chunk_be_close(be);
+    /* and they stay gone after a clean close and reopen (a power cut between the delete and its sync is not tested here) */
+    CHECK(chunk_be_open2(&be, paths, 2, NULL, &bo) == 0, "reopen raw be");
+    CHECK(chunk_store_stat_chunk(chunk_be_store(be, 0), 3, id_both.oid, 0, NULL, NULL) == TSDB_ERR_NOTFOUND,
+          "the removed duplicate stays removed");
+    chunk_be_close(be);
+    free(cells);
+    printf("  start-time dedupe on raw stores (duplicate and damaged copies removed): ok\n");
+}
+#endif
+
 /* ---------------------------------------------------------------- 3. start-time dedupe */
 static void test_open_dedupe(void)
 {
@@ -938,6 +1005,9 @@ int main(int argc, char **argv)
     test_basic_move();
     test_pacing_and_cancel();
     test_open_dedupe();
+#ifdef TSDB_RAW_DISK
+    test_open_dedupe_raw();
+#endif
     test_concurrent_races();
     test_unsure_and_scoping();
     test_crashfs(mut_name);
