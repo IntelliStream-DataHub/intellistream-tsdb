@@ -1666,10 +1666,17 @@ $(B)/tsdbd-l2: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/crep
 upgrade-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdbd-l2 $(B)/tsdb
 	$(MUT) --name upgrade-finish --uring --list "finishnocheck" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(TSDBD) \
 	    TSDBD_L2=$(B)/tsdbd-l2 TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ upgrade
+# Planted bugs in `upgrade finish` after an in-place window (peer build, then one that raises the level too): the servers of
+# tests/upgrade/inplace.sh read TSDB_CLUSTER_MUTANT themselves. Needs the upgrade builds (a few minutes).
+upgrade-window-mutants: upgrade-base upgrade-builds upgrade-build-levelpeer
+	$(MUT) --name inplace-peer --list "finishnounheard" -- env TSDB_CLUSTER_MUTANT=@M@ \
+	    tests/upgrade/inplace.sh @D@ "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)" peer
+	$(MUT) --name inplace-levelpeer --list "finishnocompat" -- env TSDB_CLUSTER_MUTANT=@M@ \
+	    tests/upgrade/inplace.sh @D@ "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)" levelpeer
 prepare-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
 	$(MUT) --name prepare --uring --list "preparenomargin preparetwo preparestayleader preparereadystale" -- env TSDB_CLUSTER_MUTANT=@M@ \
 	    TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ prepare
-	$(MUT) --name preparequorum --uring --list "preparenoquorum" -- env TSDB_CLUSTER_MUTANT=@M@ \
+	$(MUT) --name preparequorum --uring --list "preparenoquorum preparenoheard" -- env TSDB_CLUSTER_MUTANT=@M@ \
 	    TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ preparequorum
 
 # A server with a bug planted in the Raft log (the copy in src/raft is upstream's and stays unedited, so the mutant is
@@ -3064,6 +3071,7 @@ check-ci-groups:
 #                 UPGRADE_ARCHIVE=0), never touching build/.
 #   upgrade-builds: builds the 4 test-only bump variants (bump, disk, meta, peer) into build-upgrade/<kind>/,
 #                   never touching build/.
+#   upgrade-build-levelpeer: a fifth, for upgrade-test-window only: TSDB_TEST_BUMP=1 and TSDB_TEST_BUMP_FORMAT=peer together.
 #   upgrade-builds-test: smoke test verifying compat triples, refusals, and same-triple bump join.
 UPGRADE_BASE ?= HEAD
 UPGRADE_ARCHIVE ?= 1
@@ -3112,12 +3120,16 @@ upgrade-build-meta:
 upgrade-build-peer:
 	$(MAKE) B="$(UPGRADE_DIR)/peer" TSDB_TEST_BUMP= TSDB_TEST_BUMP_FORMAT=peer TSDB_VERSION="$(TSDB_VERSION)-peer" \
 		$(UPGRADE_MAKE_OPTS) "$(UPGRADE_DIR)/peer/tsdbd" "$(UPGRADE_DIR)/peer/tsdb"
+upgrade-build-levelpeer:
+	$(MAKE) B="$(UPGRADE_DIR)/levelpeer" TSDB_TEST_BUMP=1 TSDB_TEST_BUMP_FORMAT=peer TSDB_VERSION="$(TSDB_VERSION)-levelpeer" \
+		$(UPGRADE_MAKE_OPTS) "$(UPGRADE_DIR)/levelpeer/tsdbd" "$(UPGRADE_DIR)/levelpeer/tsdb"
 upgrade-builds: upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer
 upgrade-builds-test: upgrade-base upgrade-builds
 	tests/upgrade/builds.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
-upgrade-test-window: upgrade-base upgrade-builds $(B)/libtsdbclient.a
+upgrade-test-window: upgrade-base upgrade-builds upgrade-build-levelpeer $(B)/libtsdbclient.a
 	tests/upgrade/refuse.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
-	tests/upgrade/inplace.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
+	tests/upgrade/inplace.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)" peer
+	tests/upgrade/inplace.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)" levelpeer
 	B=$(B) CC="$(CC)" LDLIBS="$(LDLIBS)" LIBTSDBCLIENT="$(B)/libtsdbclient.a" tests/upgrade/window.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
 upgrade-window-selftest: upgrade-base upgrade-builds $(B)/libtsdbclient.a
 	B=$(B) CC="$(CC)" LDLIBS="$(LDLIBS)" LIBTSDBCLIENT="$(B)/libtsdbclient.a" tests/upgrade/window_selftest.sh "$(SCRATCH)" "$(UPGRADE_BASE_DIR)" "$(UPGRADE_DIR)"
@@ -3200,4 +3212,4 @@ alert-selftest: $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
 
 upgrade-test: upgrade-builds-test upgrade-test-window upgrade-test-roll
 
-.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest jepsen-backup-selftest jepsen-clockjump-selftest jepsen-cluster-backup release-gates test-release-gates soak-selftest soakops-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-builds-test upgrade-test upgrade-test-window upgrade-window-selftest upgrade-test-roll upgrade-test-long upgrade-roll-selftest alert-e2e alert-test alert-selftest
+.PHONY: test-quickstart check-site check-compat test-release test-spdx check-ci-groups test-mutants-helper test-release-hooks tsan-par test-cluster-cli test-netimport netimp-mutants runbook-test runbook-selftest settings-mutants upgrade-mutants upgrade-window-mutants prepare-mutants jepsen-cluster-r9 jepsen-cluster-r13 jepsen-cluster-r13-diskback-long jepsen-release-set-selftest jepsen-backup-selftest jepsen-clockjump-selftest jepsen-cluster-backup release-gates test-release-gates soak-selftest soakops-selftest upgrade-base upgrade-builds upgrade-build-bump upgrade-build-disk upgrade-build-meta upgrade-build-peer upgrade-build-levelpeer upgrade-builds-test upgrade-test upgrade-test-window upgrade-window-selftest upgrade-test-roll upgrade-test-long upgrade-roll-selftest alert-e2e alert-test alert-selftest

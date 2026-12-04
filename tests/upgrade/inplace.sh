@@ -4,26 +4,33 @@
 # bullet; docs/design-cluster-data.md 14.2): the same state directories and peer ports, every server stopped and started
 # again on the build that moved the compat triple, then `tsdb cluster upgrade finish`.
 #
-#   1. Three witnesses form a cluster on the base build; all are stopped and started on the bump build (kind `peer`).
+#   1. Three witnesses form a cluster on the base build; all are stopped and started on the bump build (kind `peer`,
+#      or `levelpeer`, which raises META_LEVEL as well: the entry of finish then carries both ops). Node 3 is started
+#      last, after finish was tried.
 #   2. Before finish: the members run the new triple, the cluster still records the old one. `upgrade check` against
 #      the old build must not say "rolling upgrade possible" (the running peers would refuse that build at HELLO), and
-#      `node prepare` must not be held for a build of the recorded triple.
-#   3. `upgrade finish` exits 0 and records the new triple; a second finish has nothing to do.
+#      `node prepare` must not be held for a build of the recorded triple (the CLI says so before it asks the server:
+#      the server's own refusal of the same is a second line of defence that this script does not reach).
+#   3. `upgrade finish` while node 3 has not reported the new triple exits 1 naming node 3 and records nothing (a
+#      member that is not heard must not let the record move); `--without 3` is not tried. Once node 3 runs the new
+#      build, finish exits 0 and records the new triple; a second finish has nothing to do.
 #   4. `upgrade check --to` the running build exits 0, `node prepare --to` the running build is accepted (and
 #      cancelled), `upgrade check --to` the old build exits 3 (a maintenance window).
 #
-# Usage: tests/upgrade/inplace.sh [SCRATCH_DIR] [BASE_DIR] [UPGRADE_DIR]
+# Usage: tests/upgrade/inplace.sh [SCRATCH_DIR] [BASE_DIR] [UPGRADE_DIR] [KIND]   (KIND: peer, the default, or levelpeer)
 set -u
 cd "$(dirname "$0")/../.."
 
 SCRATCH_ROOT=${1:-${TMPDIR:-/tmp}}
 BASE_DIR=${2:-build-upgrade-base}
 UPGRADE_DIR=${3:-build-upgrade}
-NEW=$UPGRADE_DIR/peer
+KIND=${4:-peer}
+NEW=$UPGRADE_DIR/$KIND
 S=$(mktemp -d "$SCRATCH_ROOT/upgrade-inplace.XXXXXX")
-me=$BASHPID
+me=${BASHPID:-$(exec sh -c 'echo $PPID')}
 declare -a P PP
 fails=0
+LIVE='1 2 3' # the members leader_cmd asks
 
 cleanup() {
     for i in 1 2 3; do [ -n "${P[$i]:-}" ] && kill "${P[$i]}" 2>/dev/null; done
@@ -35,7 +42,7 @@ trap cleanup EXIT
 fail() { echo "inplace: FAIL: $*" >&2; fails=$((fails + 1)); }
 
 for b in "$BASE_DIR/tsdbd" "$BASE_DIR/tsdb" "$NEW/tsdbd" "$NEW/tsdb"; do
-    [ -x "$b" ] || { echo "inplace: missing $b (make upgrade-base upgrade-build-peer)" >&2; exit 2; }
+    [ -x "$b" ] || { echo "inplace: missing $b (make upgrade-base upgrade-build-peer upgrade-build-levelpeer)" >&2; exit 2; }
 done
 "$BASE_DIR/tsdb" cluster secret "$S/sec" >/dev/null || { echo "inplace: cannot make a secret" >&2; exit 2; }
 
@@ -61,7 +68,7 @@ start() { # binary index peer-port
 leader_cmd() {
     local i k
     for k in $(seq 100); do # a condition wait: a restarted group needs a moment to elect its leader
-        for i in 1 2 3; do
+        for i in $LIVE; do
             out=$("$NEW/tsdb" cluster "$1" "$2" "127.0.0.1:${PP[$i]}" "${@:3}" --secret-file "$S/sec" 2>&1)
             rc=$?
             printf '%s' "$out" | grep -q "not the Raft leader" || return 0
@@ -101,8 +108,9 @@ new_t=$(triple_of "$NEW/tsdbd")
 echo "== window: stop all, start all on $new_t (was $old_t)"
 for i in 1 2 3; do kill "${P[$i]}"; done
 for i in 1 2 3; do wait "${P[$i]}"; done
-for i in 1 2 3; do start "$NEW/tsdbd" $i "${PP[$i]}"; done
-await_members "$NEW/tsdb" 3 "$new_t" || { echo "inplace: the members did not report $new_t" >&2; exit 2; }
+LIVE='1 2'
+for i in 1 2; do start "$NEW/tsdbd" $i "${PP[$i]}"; done
+await_members "$NEW/tsdb" 2 "$new_t" || { echo "inplace: the members did not report $new_t" >&2; exit 2; }
 
 # 2. members run the new triple, the record is still the old one
 out=$("$NEW/tsdb" cluster upgrade check "$A" --to "$BASE_DIR/tsdbd" --secret-file "$S/sec" 2>&1)
@@ -111,7 +119,20 @@ rc=$?
 printf '%s' "$out" | grep -q "rolling upgrade possible" && fail "before finish, upgrade check --to the old build says rolling upgrade possible"
 printf '%s' "$out" | grep -q "upgrade finish" || fail "before finish, upgrade check does not point at upgrade finish: $out"
 
-# 3. finish records it
+# node prepare for a build of the recorded triple is held back with the pointer to finish
+leader_cmd node prepare 2 --to "$BASE_DIR/tsdbd" --for 1m
+[ $rc -ne 0 ] || fail "before finish, node prepare --to the old build exited 0: $out"
+printf '%s' "$out" | grep -q "upgrade finish" || fail "before finish, node prepare does not point at upgrade finish: $out"
+
+# 3. finish refuses while node 3 has not reported the new triple, then records it
+leader_cmd upgrade finish
+[ $rc -eq 1 ] || fail "upgrade finish with node 3 not started exited $rc, expected 1: $out"
+printf '%s' "$out" | grep -q "node 3 has not reported" || fail "upgrade finish does not name node 3: $out"
+out=$("$NEW/tsdb" cluster upgrade status "$A" --secret-file "$S/sec" 2>&1)
+printf '%s\n' "$out" | grep -q "^cluster compat: *$old_t\$" || fail "the refused finish moved the record: $out"
+LIVE='1 2 3'
+start "$NEW/tsdbd" 3 "${PP[3]}"
+await_members "$NEW/tsdb" 3 "$new_t" || { echo "inplace: node 3 did not report $new_t" >&2; exit 2; }
 leader_cmd upgrade finish
 [ $rc -eq 0 ] || fail "upgrade finish exited $rc: $out"
 out=$("$NEW/tsdb" cluster upgrade status "$A" --secret-file "$S/sec" 2>&1)
@@ -140,4 +161,4 @@ if [ $fails -ne 0 ]; then
     wait 2>/dev/null
     exit 1
 fi
-echo "inplace: ok (peer window: finish records $new_t, check/prepare follow it)"
+echo "inplace: ok ($KIND window: finish records $new_t, check/prepare follow it)"

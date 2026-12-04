@@ -379,17 +379,20 @@ int cprepare_ready_state(const struct meta_state *sm, uint32_t raft_leader, uint
     for (uint32_t i = 0; i < sm->nvolumes; i++)
         if (sm->volumes[i].kind == META_VOL_REPLICATED && sm->volumes[i].leader == node)
             return CPREP_NONE;
-    /* Drained. A replica that died after the prepare was accepted takes READY back, as a fresh prepare would be refused.
-     * Only while N still runs the incarnation the prepare began with: once it is stopped its own absence from an ISR
-     * would fail the check. */
+    /* Drained. READY is said only while N is up, heard and still on the incarnation the prepare began with: an N that
+     * is stopped, not heard or back and catching up (out of an ISR) is not a node the caller may stop, so it reads as
+     * "draining", never READY (a caller that needs READY after the stop remembers it from before). A replica or voter
+     * that died after the prepare was accepted takes READY back, as a fresh prepare would be refused. */
     const struct meta_member *mb = meta_member(sm, node);
     char buf[256];
     if (!why) {
         why = buf;
         wn = sizeof buf;
     }
-    if (!cprepare_mutant("preparereadystale") && mb && mb->state == META_UP && (g_obs_node != node || mb->incarnation <= g_obs_start_inc) &&
-        cl_heard_fresh(node, now) && prepare_unsafe(sm, node, now, why, wn) != 0)
+    if (!mb || mb->state != META_UP || g_obs_node != node || mb->incarnation > g_obs_start_inc ||
+        !cl_heard_fresh(node, now))
+        return CPREP_NONE;
+    if (!cprepare_mutant("preparereadystale") && prepare_unsafe(sm, node, now, why, wn) != 0)
         return CPREP_UNSAFE;
     return CPREP_READY;
 }
@@ -473,7 +476,11 @@ void cprepare_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n
     for (uint32_t i = 0; i < sm->nmembers; i++) {
         const struct meta_member *um = &sm->members[i];
         struct cluster_build_info bi;
-        if (um->state != META_UP || !cluster_member_build(um->id, &bi) || bi.incarnation < um->incarnation)
+        if (um->state != META_UP)
+            continue;
+        if (um->id == cl_self()) /* no heartbeat of this node arrives here: its own build is read directly */
+            cl_self_build_info(&bi);
+        else if (!cluster_member_build(um->id, &bi) || bi.incarnation < um->incarnation)
             continue;
         if (bi.triple[0] != ctriple[0] || bi.triple[1] != ctriple[1] || bi.triple[2] != ctriple[2]) {
             reply_text(conn, reqid, META_ERR_STATE,
@@ -774,6 +781,8 @@ void cprepare_duty(uint64_t now)
      *    prepared node. */
     char why[256];
     int st = cprepare_ready_state(sm, cl_leader_id(), now, why, sizeof why);
+    if (st == CPREP_NONE)
+        return;
     if (st == CPREP_UNSAFE) {
         if (g_logged_ready_node == node)
             cl_say("node prepare: node %" PRIu32 " is no longer safe to stop: %s", node, why);

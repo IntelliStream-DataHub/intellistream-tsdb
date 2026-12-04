@@ -40884,6 +40884,15 @@ static void scen_prepare(void)
         }
         if (!victim)
             die("prepare: phase 8b found no volume of node %" PRIu32 " with a third replica", ids[cand]);
+        /* Phase 4 needed a short rebuild_after_s. Here the victim must stay DOWN: once OUT its replicas are rebuilt on
+         * the other nodes, every ISR is whole again and the state this phase waits for never comes. */
+        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[cur_rl]);
+        const char *av_s[] = {cli_bin, "cluster", "settings", "set", pa, "rebuild_after_s=600", "--secret-file",
+                              secret_path, NULL};
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        if (compat_run_capture(av_s, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: phase 8b: settings set rebuild_after_s=600 failed: %s", err);
         int vsrv = server_of(victim);
         stop(vsrv, SIGTERM);
         await_member_state(cur_rl, victim, META_DOWN, 20000);
@@ -40987,9 +40996,6 @@ static void scen_prepare(void)
     stop_all();
 }
 
-/* P1 (E39, E40, §14.2): 3-node cluster, stop one node, bump its meta/NODE version (and separately strip version=),
- * restart -> refused with exit 1 naming path, both versions, and the maintenance window message (leaving NODE
- * byte-identical), while the remaining 2 nodes keep serving reads and writes cleanly; restoring NODE rejoins. */
 /* node prepare and the metadata group's voter majority: three servers, three voters, no volume. A voter that is down
  * leaves two, so stopping another takes the group below a majority and no volume anywhere could change its ISR or renew a
  * lease: the prepare is refused, naming the voter. With every voter up it is accepted and reaches READY; a voter that
@@ -41004,6 +41010,21 @@ static void scen_preparequorum(void)
     for (int i = 0; i < 3; i++)
         start(i);
     init_cluster(0, 600);
+    {
+        /* One voter: stopping it stops the group, and no voter is down: the refusal says so, never "voter 0". */
+        char o1[1024] = {0}, e1[1024] = {0}, pa1[64], id1[32];
+        snprintf(pa1, sizeof pa1, "127.0.0.1:%d", pports[0]);
+        snprintf(id1, sizeof id1, "%" PRIu32, ids[0]);
+        const char *av_1[] = {cli_bin, "cluster", "node", "prepare", pa1, id1, "--to", tsdbd_bin, "--for", "10m",
+                              "--secret-file", secret_path, NULL};
+        if (compat_run_capture(av_1, o1, sizeof o1, e1, sizeof e1) == 0)
+            die("preparequorum: prepare of the only voter succeeded");
+        if (!strstr(o1, "only 1 voter") && !strstr(e1, "only 1 voter"))
+            die("preparequorum: the refusal for a one-voter group does not say so: %s%s", o1, e1);
+        if (strstr(o1, "voter 0") || strstr(e1, "voter 0"))
+            die("preparequorum: the refusal names a voter 0 that does not exist: %s%s", o1, e1);
+        printf("  the only voter of a group cannot be prepared (and the refusal says why)\n");
+    }
     node_add(0, 1);
     node_add(0, 2);
     unsigned three = 3;
@@ -41060,6 +41081,51 @@ static void scen_preparequorum(void)
     rl = prep_find_raft_leader(3, 10000);
     await_member_state(rl, ids[victim], META_UP, 20000);
     prep_await_ready(3, ids[cand], 1, 0, 30000, "preparequorum: READY again with the voter back");
+    /* The Raft leader dies. Its successor has never heard from it: the silence of a voter that never answered this
+     * leader runs from the election, so it must not count the dead leader as live. Two voters are up, and stopping the
+     * prepared one would leave one of three: from the kill on no reply may say READY (not even for a moment: polled
+     * without sleeping) until the old leader is back. The window is the old leader's last heartbeat staying fresh for
+     * node_timeout, and only a leader other than the prepared server shows it (the prepared one, elected, hands the
+     * leadership on first): rounds go on, each killing the current leader, until one had another voter win. */
+    int qualified = 0;
+    uint64_t k0;
+    for (int round = 0; round < 10 && !qualified; round++) {
+        int old = rl, cand_led = 0, nread = 0;
+        stop(old, SIGKILL);
+        uint64_t next_view = 0;
+        k0 = now_ms();
+        while (now_ms() - k0 < 6000) {
+            struct cluster_upgrade_status q;
+            if (prep_fetch_upgrade_status(3, &q) == 0) {
+                nread++;
+                if (q.prepared_node == ids[cand] && q.prepared_ready)
+                    die("preparequorum: READY %" PRIu64 " ms after the Raft leader died (2 of 3 voters up)",
+                        now_ms() - k0);
+                cupgrade_status_free(&q);
+            }
+            if (now_ms() >= next_view) {
+                struct view v;
+                if (prep_try_view(cand, &v) == 0) {
+                    cand_led |= v.st.role == RAFT_LEADER;
+                    view_free(&v);
+                }
+                next_view = now_ms() + 100;
+            }
+            usleep(1000);
+        }
+        if (nread == 0)
+            die("preparequorum: no UPGRADE_STATUS answer after the Raft leader died");
+        qualified = !cand_led;
+        printf("  READY is not said with the old Raft leader dead (%d replies, %s)\n", nread,
+               cand_led ? "the prepared server led meanwhile" : "another voter led");
+        start(old);
+        rl = prep_find_raft_leader(3, 20000);
+        await_member_state(rl, ids[old], META_UP, 20000);
+        prep_await_ready(3, ids[cand], 1, 0, 60000, "preparequorum: READY again with the old leader back");
+        rl = prep_find_raft_leader(3, 20000);
+    }
+    if (!qualified)
+        die("preparequorum: in 10 rounds the prepared server won every election: the failover case did not run");
     snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[rl]);
     const char *av_c[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--cancel", "--secret-file", secret_path,
                           NULL};
@@ -41068,8 +41134,37 @@ static void scen_preparequorum(void)
     if (compat_run_capture(av_c, out, sizeof out, err, sizeof err) != 0)
         die("preparequorum: --cancel failed: %s", err);
     printf("  READY returns with the voter\n");
+
+    /* Once the prepared server is stopped (what READY is for) it reads as draining, never READY: the check cannot be
+     * made on a member that is not there, and a caller that stops a node on a stale READY must not be told again. */
+    memset(out, 0, sizeof out);
+    memset(err, 0, sizeof err);
+    rc = compat_run_capture(av_q, out, sizeof out, err, sizeof err);
+    if (rc != 0)
+        die("preparequorum: second prepare failed: %s%s", out, err);
+    prep_await_ready(3, ids[cand], 1, 0, 30000, "preparequorum: READY again for the stop");
+    stop(cand, SIGKILL);
+    await_member_state(rl, ids[cand], META_DOWN, 20000);
+    k0 = now_ms();
+    int nread2 = 0;
+    while (now_ms() - k0 < 3000) {
+        struct cluster_upgrade_status q;
+        if (prep_fetch_upgrade_status(3, &q) == 0) {
+            nread2++;
+            if (q.prepared_node == ids[cand] && q.prepared_ready)
+                die("preparequorum: READY for node %" PRIu32 " after it was stopped", ids[cand]);
+            cupgrade_status_free(&q);
+        }
+        usleep(1000);
+    }
+    if (nread2 == 0)
+        die("preparequorum: no UPGRADE_STATUS answer with the prepared server stopped");
+    printf("  a stopped prepared server is not READY (%d replies)\n", nread2);
 }
 
+/* P1 (E39, E40, §14.2): 3-node cluster, stop one node, bump its meta/NODE version (and separately strip version=),
+ * restart -> refused with exit 1 naming path, both versions, and the maintenance window message (leaving NODE
+ * byte-identical), while the remaining 2 nodes keep serving reads and writes cleanly; restoring NODE rejoins. */
 static void scen_statever(void)
 {
     scenario("statever");

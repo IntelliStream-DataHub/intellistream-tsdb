@@ -424,7 +424,7 @@ void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, s
     struct cluster_build_info self;
     cl_self_build_info(&self);
     int newtriple = !triple_eq3(self.triple, ctriple);
-    if (newtriple) {
+    if (newtriple && !cupgrade_mutant("finishnounheard")) {
         for (uint32_t i = 0; i < sm->nmembers; i++) {
             const struct meta_member *mb = &sm->members[i];
             struct cluster_build_info bi;
@@ -438,8 +438,9 @@ void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, s
                 return;
             }
         }
-        memcpy(ctriple, self.triple, sizeof ctriple);
     }
+    if (newtriple)
+        memcpy(ctriple, self.triple, sizeof ctriple);
     if (cur >= (uint32_t)META_LEVEL) {
         /* If another non-OUT/non-DESTROYED member already reports a higher level than this Raft leader, refuse
          * clearly instead of claiming nothing to do: the Raft leader itself must be upgraded first. */
@@ -555,7 +556,7 @@ void cupgrade_finish_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, s
     /* The reply carries the first op's result: the version raise, which can be refused; the record of the triple cannot
      * fail here (checked above, and a concurrent finish only makes it STALE). */
     meta_op_cluster_version(&e, target);
-    if (newtriple)
+    if (newtriple && !cupgrade_mutant("finishnocompat"))
         meta_op_compat(&e, ctriple);
     char ok[160];
     snprintf(ok, sizeof ok, "cluster version raised from %" PRIu32 " to %" PRIu32, cur, target);

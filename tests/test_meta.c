@@ -5752,6 +5752,11 @@ static void check_one_op(struct msim *s, struct snode *nd, uint64_t index, uint3
 {
     int setop = kind == META_OP_REPLICA_ADD || kind == META_OP_REPLICA_REMOVE || kind == META_OP_REPLICA_RESET;
     uint32_t number = n >= 4 ? rd32(b) : UINT32_MAX;
+    /* The recorded compat triple moves only by COMPAT (E39): no other op, a prepare or a level raise included. */
+    if (pre->initialised && at->initialised && kind != META_OP_COMPAT && memcmp(pre->triple, at->triple, sizeof pre->triple))
+        sim_fail(s, "node %u, index %" PRIu64 ": op %u (kind %u) changed the compat triple (%u/%u/%u -> %u/%u/%u)", nd->id,
+                 index, k, kind, pre->triple[0], pre->triple[1], pre->triple[2], at->triple[0], at->triple[1],
+                 at->triple[2]);
     for (uint32_t i = 0; i < pre->nvolumes; i++) {
         const struct meta_volume *a = &pre->volumes[i], *v = meta_volume(at, a->number);
         uint64_t want = a->set_version + (setop && a->number == number);
