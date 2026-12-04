@@ -910,8 +910,22 @@ static int raw_sys_read(const char *path, const cs_chunk_id *sys_id, char *buf, 
     cs_device *dev = NULL;
     char ebuf[256] = {0};
     iso_err rc = raw_open_cs_maybe_zoned(path, &oopts, &dev, ebuf, sizeof ebuf);
-    if (rc != ISO_OK)
+    if (rc != ISO_OK) {
+        /* The error text of the open names the path and the reason; without it a refused open (EACCES: the file
+         * mode, a systemd DevicePolicy, a cgroup device filter) reads as a broken drive ("I/O error"). */
+        int e = 0; /* asked again: errno does not survive the open's own cleanup */
+        int pfd = open(path, O_RDONLY | O_CLOEXEC);
+        if (pfd < 0)
+            e = errno;
+        else
+            close(pfd);
+        if (e == EACCES || e == EPERM)
+            fprintf(stderr, "tsdb: %s: %s (the service user needs read and write access to the device)\n", path,
+                    strerror(e));
+        else if (ebuf[0])
+            fprintf(stderr, "tsdb: %s\n", ebuf);
         return rc == ISO_ERR_INVAL ? TSDB_ERR_NOTFOUND : map_iso_err(rc);
+    }
 
     uint32_t len = (uint32_t)cap;
     rc = cs_get(dev, sys_id, buf, &len);

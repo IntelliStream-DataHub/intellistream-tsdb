@@ -136,7 +136,7 @@ static const char cl_help[] =
     "  disk out PEER NODE STORE  mark store STORE (32 hex chars) on NODE out immediately; readable chunk stores\n"
     "                      drain locally onto sibling capacity stores, failed stores rebuild locally or elsewhere.\n"
     "  disk replace PEER NODE STORE  mark an OUT or DOWN store destroyed so a newly initialised replacement disk\n"
-    "                      at the same path takes its uses.\n"
+    "                      at the same path takes its uses (a disk with a new path: restart tsdbd with it).\n"
     "  disk class PEER NODE STORE nvme|ssd|hdd  change store STORE's recorded class and drain/move data that no\n"
     "                      longer belongs on that class.\n"
     "  volume add PEER NAME  a replicated volume called NAME on N servers (the cluster's --replication by default).\n"
@@ -316,7 +316,9 @@ static const char help_disk_replace[] =
     "usage: tsdb cluster disk replace PEER NODE STORE --secret-file F\n"
     "\n"
     "  Mark an OUT or DOWN store STORE (32 hex chars) on NODE destroyed so a newly initialised disk at that path\n"
-    "  is adopted and takes its uses. Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
+    "  is adopted and takes its uses. A running tsdbd adopts a disk only at the same configured --disk path;\n"
+    "  a replacement with another path (a /dev/disk/by-id name holds the drive's serial) is put in service by\n"
+    "  changing that --disk entry (storage.disks) and restarting tsdbd. Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
 
 static const char help_disk_class[] =
     "usage: tsdb cluster disk class PEER NODE STORE (nvme | ssd | hdd) --secret-file F\n"
@@ -617,6 +619,8 @@ static const char help_replace[] =
     "    OLD NEW      move all log replicas and stripe positions of OLD directly onto NEW (`node replace`).\n"
     "    OLD --cancel cancel an in-progress node replacement (`node replace --cancel`).\n"
     "    NODE STORE   mark an OUT or DOWN disk store (32 hex chars) on NODE destroyed for adoption (`disk replace`).\n"
+    "                 A running tsdbd adopts the new disk only at the same --disk path; with another path, change the\n"
+    "                 --disk entry and restart tsdbd.\n"
     "  Exit codes: 0 ok, 1 refused/failed, 2 usage.\n";
 
 static const char help_get[] =

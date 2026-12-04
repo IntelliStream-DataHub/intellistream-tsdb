@@ -205,6 +205,19 @@ static void test_disk_meta_and_cli(void)
     CHECK(run_cmd_capture(cmd, out, sizeof out) == 0);
     CHECK(strstr(out, "class nvme") != NULL);
 
+    /* A raw store this user may not open (the file mode here; a systemd DevicePolicy or a udev group on a device)
+     * says "Permission denied" and is an I/O error, never "invalid argument" (a directory that is none). */
+    if (geteuid() != 0) {
+        CHECK(chmod(img2, 0) == 0);
+        CHECK(disk_load(img2, &loaded) == TSDB_ERR_IO);
+        snprintf(cmd, sizeof cmd, "'%s' disk show '%s' 2>&1", CLI, img2);
+        CHECK(run_cmd_capture(cmd, out, sizeof out) != 0);
+        CHECK(strstr(out, "Permission denied") != NULL);
+        CHECK(chmod(img2, 0600) == 0);
+        CHECK(disk_load(img2, &loaded) == 0);
+    } else
+        printf("  (permission case skipped: running as root)\n");
+
     printf("  1. disk_init_raw, foreign signature guard, bind/rebind, and CLI ok\n");
 }
 

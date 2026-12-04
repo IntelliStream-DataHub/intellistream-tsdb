@@ -1339,6 +1339,19 @@ int disk_load(const char *path, disk_meta *out)
     int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         int e = errno;
+        if (e == ENOTDIR) {
+            /* A raw image or device this user may not open is not "a directory that is not one": say so (a unit
+             * with DevicePolicy=closed, a udev mode, a wrong group all end here). */
+            int rfd = open(p, O_RDONLY | O_CLOEXEC);
+            if (rfd < 0 && (errno == EACCES || errno == EPERM)) {
+                fprintf(stderr, "tsdb: %s: %s (the service user needs read and write access to the device)\n", p,
+                        strerror(errno));
+                free(pcopy);
+                return TSDB_ERR_IO;
+            }
+            if (rfd >= 0)
+                close(rfd);
+        }
         free(pcopy);
         if (e == ENOENT)
             return TSDB_ERR_NOTFOUND;

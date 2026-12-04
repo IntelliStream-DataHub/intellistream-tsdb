@@ -69,6 +69,10 @@ for line in \
     '^DevicePolicy=closed$' \
     '^DeviceAllow=char-infiniband_verbs rw$' \
     '^DeviceAllow=/dev/infiniband/rdma_cm rw$' \
+    '^DeviceAllow=block-sd rw$' \
+    '^DeviceAllow=block-blkext rw$' \
+    '^DeviceAllow=block-device-mapper rw$' \
+    '^DeviceAllow=block-virtblk rw$' \
     '^ProtectKernelModules=yes$'; do
     grep -q "$line" dist/tsdbd-cluster@.service \
         || fail "dist/tsdbd-cluster@.service missing directive: $line"
