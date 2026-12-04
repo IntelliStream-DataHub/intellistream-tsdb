@@ -38,8 +38,9 @@ What the preview does **not** do yet. Please do not skip this list:
 - **Compatibility and upgrades.** The compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) is
   `10 14 12` (`tsdbd --compat`). Builds with the exact same triple interoperate and can upgrade rolling one server at a
   time (`upgrade check`, `node prepare`, `upgrade finish`). Before 1.0, any change to the disk format (`10`), metadata
-  snapshot (`14`, entry magic `TMEB`), or peer protocol (`12`) requires a maintenance window (`backup`, stop all nodes,
-  install, carry data over, start, `upgrade finish`); mismatched peers refuse each other at `HELLO` and mismatched state
+  snapshot (`14`, entry magic `TMEB`), or peer protocol (`12`) requires a maintenance window (a full `backup`, stop every
+  writer, a final `backup`, stop all nodes, install, carry data over from the final backup, start, `upgrade finish`; rows
+  written after the final backup are not carried over: [Format change](cluster-operations.md#format-change)); mismatched peers refuse each other at `HELLO` and mismatched state
   directories refuse at startup, naming both versions.
 
 Why ship it then? The group is the part everything else stands on, and it is the part that is hardest to get right.
@@ -843,9 +844,10 @@ exported backup 1796130977069: 2 volumes, 2 series, 4 rows, 406 bytes in 0.00 s
 imported 1 series (1 created, 0 skipped), 2 rows in 0.97 s (0.0 M rows/s)
 ```
 
-(`tsdb import --server` maps standalone export streams whose source volume is empty (`""`) or an absolute path; `backup
-export` streams carrying bare cluster volume names currently import into an embedded directory with
-`tsdb DIR import --volume metrics=/path` while network import support for cluster volume names is pending.)
+(`tsdb import --server` maps standalone export streams whose source volume is empty (`""`) or an absolute path, and the
+bare cluster volume names that `backup export` streams carry: `tsdb import --server HOST:PORT FILE --volume NAME=NAME`
+puts the rows of volume `NAME` into cluster volume `NAME`. The same stream also imports into an embedded directory with
+`tsdb DIR import --volume metrics=/path`.)
 
 ## If something goes wrong
 
@@ -926,7 +928,7 @@ file says `PORT PID MPORT PEER_PORT` (`MPORT` is 0 without metrics). Start serve
 | `tsdb cluster node replace PEER OLD (NEW \| --cancel) --secret-file F` | Move every log replica and EC stripe position of `OLD` directly onto `NEW` (which must be `up`, accept volumes, have chunk stores if `OLD` holds stripe positions, and hold none of `OLD`'s volumes); `OLD` is held while the replace runs and marked `out` once empty. `--cancel` clears the replace and releases `OLD`'s hold. |
 | `tsdb cluster node destroyed PEER NODE --secret-file F` | Declare an `out` node permanently `destroyed` (final; refused while still heard; frees its peer address and identity; more than `M` destroyed stripe holders mark an EC volume `LOST`). |
 | `tsdb cluster disk out PEER NODE STORE --secret-file F` | Mark store `STORE` (32 hex chars) on `NODE` `out` immediately: readable chunk stores drain locally onto sibling capacity stores (0 peer decode bytes); failed/down stores rebuild onto sibling capacity stores or other nodes. |
-| `tsdb cluster disk replace PEER NODE STORE --secret-file F` | Mark an `out` or `down` store `STORE` on `NODE` `destroyed` so a newly initialised replacement disk at that path is adopted and takes its uses. |
+| `tsdb cluster disk replace PEER NODE STORE [--force] --secret-file F` | Mark an `out` or `down` store `STORE` on `NODE` `destroyed` so a newly initialised replacement disk at that path is adopted and takes its uses. Refused while the store is still draining its chunks locally (wait for `local drain ... complete; store retired` in the node's log); `--force` destroys it anyway. |
 | `tsdb cluster disk class PEER NODE STORE (nvme \| ssd \| hdd) --secret-file F` | Change store `STORE`'s recorded class on `NODE` (`STORE_CLASS`) and drain or rebuild data that no longer belongs on that class. |
 | `tsdb cluster volume add PEER NAME [--replicas N] --secret-file F` | Add a cluster volume called `NAME` on `N` servers (default: the cluster's `--replication`), in different racks where it can. Answers with its number. Refused when fewer than `N` members are up and may hold volumes. A name is never used twice. |
 | `tsdb cluster volume add PEER NAME --redundancy ec=K+M --secret-file F` | An erasure-coded volume (K 1 to 16, M 1 to 4): its settled parts are coded K+M across a stripe group of K+M members, each with a chunk store up (`tsdbd --disk PATH[:CLASS]`), which the leader picks once; positions are never renumbered. Its log is kept on M+1 servers and `min_isr` is M. Refused, naming how many members qualify, when fewer than K+M do. `--redundancy replicas=N` is `--replicas N`. `tsdb cluster status` shows `redundancy ec=K+M stripe A,B,... stripe_version V gc_suspended 0\|1`. |
@@ -1008,7 +1010,7 @@ and `--read-barrier` are stored only, and `--mode shared` and `--failover` (the 
 | `--leader-balance-s S` | 0 | 0: off. Otherwise a volume whose first copy (`preferred`) is not its leader is handed back to that copy, by a transfer, once the copy has been in the in-sync set for this long (at most 86400). One transfer at a time on a server and one a second in the cluster; after a failed one the copy is left alone for `S`, doubling up to 10 minutes. Off by default until the pause of a transfer on a busy volume has been measured on real servers (the test-machine figures are in design-cluster.md 3.2). |
 
 `tsdb cluster` with no arguments prints the full command list (including `upgrade`, `node prepare`, `backup`, and
-`restore-data`; restoring individual lost objects via `volume salvage --from-backup` is not yet wired).
+`restore-data`; `volume salvage --from-backup DIR` puts lost objects of an erasure-coded volume back from a backup).
 
 ### Changing volume redundancy online
 

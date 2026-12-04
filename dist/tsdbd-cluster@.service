@@ -57,10 +57,19 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# Close device access except RDMA verbs and rdma_cm devices needed when cluster.peer.rdma=auto|on.
+# Close device access except RDMA verbs and rdma_cm devices needed when cluster.peer.rdma=auto|on, and block devices:
+# a raw drive in storage.disks (`tsdb disk init /dev/disk/by-id/...:hdd`) is opened by tsdbd itself, and `closed` would
+# refuse that open with "Operation not permitted" whatever the file mode. These are the kinds of disk in
+# /proc/devices (SATA/SAS/USB `sd`, NVMe namespaces `blkext`, LVM and dm `device-mapper`, virtio `virtblk`); the udev
+# mode and group (0660, tsdb) still decide which disks tsdbd may open. Another kind (md, loop for a test): add its
+# `DeviceAllow=block-NAME rw` in a drop-in, or name the one device: `DeviceAllow=/dev/disk/by-id/ata-... rw`.
 DevicePolicy=closed
 DeviceAllow=char-infiniband_verbs rw
 DeviceAllow=/dev/infiniband/rdma_cm rw
+DeviceAllow=block-sd rw
+DeviceAllow=block-blkext rw
+DeviceAllow=block-device-mapper rw
+DeviceAllow=block-virtblk rw
 ProtectKernelModules=yes
 # ProtectSystem=strict mounts the filesystem read-only except StateDirectory= above.
 # List every path from storage.disks (and storage.dir if set) in a drop-in (`systemctl edit tsdbd-cluster@%i`):

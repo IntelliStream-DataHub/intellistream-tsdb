@@ -811,6 +811,11 @@ int cluster_balance_decode(const uint8_t *p, size_t n, uint32_t *flags);
 /* R13 (D19, r13-dev): DISK_OUT/DISK_REPLACE (20 bytes: u32 node + store_id[16]) and DISK_CLASS (21 bytes: + u8 cls). */
 size_t cluster_disk_op_encode(uint32_t node, const uint8_t store_id[16], uint8_t *out);
 int cluster_disk_op_decode(const uint8_t *p, size_t n, uint32_t *node, uint8_t store_id[16]);
+/* DISK_REPLACE's body is DISK_OUT's, plus an optional u32 flags (24 bytes): CLUSTER_DISK_REPLACE_FORCE replaces an OUT store
+ * whose node still reports a local drain; without the flags word (20 bytes) it is refused until the drain is done. */
+enum { CLUSTER_DISK_REPLACE_FORCE = 1 };
+size_t cluster_disk_replace_encode(uint32_t node, const uint8_t store_id[16], uint32_t flags, uint8_t *out);
+int cluster_disk_replace_decode(const uint8_t *p, size_t n, uint32_t *node, uint8_t store_id[16], uint32_t *flags);
 size_t cluster_disk_class_encode(uint32_t node, const uint8_t store_id[16], uint8_t disk_class, uint8_t *out);
 int cluster_disk_class_decode(const uint8_t *p, size_t n, uint32_t *node, uint8_t store_id[16], uint8_t *disk_class);
 /* R10 (r10-driver; E2, §6.4, D26): VOLUME_REDUNDANCY body (16 bytes). */

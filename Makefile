@@ -624,7 +624,7 @@ test-units-g:
 	$(MUT) --name test_cvolfs --list "nosync nodirsync nononce trustunsure tornstale samerid removenodirsync cvolfirstdisk cvoldupok" -- ./$(B)/test_cvolfs --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_disks $(SCRATCH)
 	./$(B)/test_rawdisk $(SCRATCH)
-	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync" -- ./$(B)/test_disks --mutant @M@ @D@ # each planted bug must fail it
+	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync marknoreserve" -- ./$(B)/test_disks --mutant @M@ @D@ # each planted bug must fail it
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever $(SCRATCH)
 	$(MUT) --name test_statever --list "nodeversionskip" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever @D@ # planted bug must fail it
 	./$(B)/test_tiers $(SCRATCH)
@@ -1185,7 +1185,7 @@ integration-tests-dist: dist integ-rust integ-python integ-java
 	    $(ZSTD_LIB) -lpthread -lm
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
-.PHONY: test-rdma check-rdma-syms arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
+.PHONY: test-rdma check-rdma-syms arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
 
 $(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
@@ -1456,7 +1456,7 @@ retain-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) downnocap keepafterout
 # disk class detection, DISK metadata and crashfs mutants (src/disk.c, tests/test_disks.c)
 disk-mutants: $(B)/test_disks $(CRASHFS_SO) $(B)/tsdb
-	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync" -- ./$(B)/test_disks --mutant @M@ @D@
+	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync marknoreserve" -- ./$(B)/test_disks --mutant @M@ @D@
 # P1 (E39, E40, §14.2): startup refusal for every versioned per-server state file, byte-identical dirs, nodeversionskip mutant
 $(B)/test_statever: tests/test_statever.c tests/harness.h tests/watchdog.h server/statever.h server/cluster.h server/disks.h server/meta.h src/disk.h src/chunk.h src/replfile.h src/internal.h $(CLUSTER_OBJ) $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(B)/tsdbd $(B)/tsdb | $(B)
 	$(CC) $(CFLAGS) -Iinclude -Iserver -Isrc -Isrc/raft/compat -Itests -Iclient -o $@ tests/test_statever.c $(CLUSTER_OBJ) $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
@@ -1479,6 +1479,8 @@ diskfault-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/liboutagefs.so
 diskout-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/liboutagefs.so
 	@$(if $(EC_OBJ),true,echo "diskout-mutants: this build has no erasure codec (NO_EC=1): diskout skips, nothing to plant"; false)
 	$(MUT) --name diskout --uring --list "devoutnohold rebuildtofast damagenoout" -- env TSDB_DISKS_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	    TSDB_CLI=$(B)/tsdb OUTAGEFS_LIB=$(B)/liboutagefs.so ./$(B)/test_cluster @D@ diskout
+	$(MUT) --name diskout_replace --uring --list "replacenodrain" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb OUTAGEFS_LIB=$(B)/liboutagefs.so ./$(B)/test_cluster @D@ diskout
 # R13 (r13-adopt) server disk adoption mutants (TSDB_DISKS_MUTANT): adoptheard, adoptlogdir, adoptnorebind
 adopt-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb
@@ -2957,7 +2959,7 @@ $(B)/client-example: examples/client.c client/tsdb_client.h include/tsdb_calenda
 all: $(B)/embedded-example $(B)/client-example
 
 # Runs the README's quick start, word for word, in a scratch directory.
-test: test-quickstart test-seeds-selftest test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-cli test-netimport test-cluster-tutorial
+test: test-quickstart test-seeds-selftest test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-cli test-netimport test-cluster-tutorial test-ec-tutorial
 # The random-heavy tests under a seed that is not their constant (tests/seed.h): `make test-seeds` picks one and prints it,
 # `make test-seeds TSDB_TEST_SEED=N` repeats a run. A failure is rerun with the same N on the one test.
 SEED_TESTS = test_users test_latest test_buckets test_delete test_limits
@@ -2984,6 +2986,10 @@ netimp-mutants: $(B)/tsdb $(B)/tsdbd $(CLIB) $(LIB)
 # The cluster tutorial's command block, word for word (docs/cluster-preview.md), on ports the kernel picks.
 test-cluster-tutorial: $(B)/tsdb $(B)/tsdbd $(B)/client-example
 	B=$(B) tests/test_cluster_tutorial.sh
+# The erasure-coded tutorial's command block, word for word (docs/cluster-ec-tutorial.md); needs the erasure codec.
+# IO=epoll (make test IO=epoll) reaches it through the environment.
+test-ec-tutorial: $(B)/tsdb $(B)/tsdbd $(B)/tsdbc-bench
+	$(if $(EC_OBJ),B=$(B) tests/test_ec_tutorial.sh $(TMPDIR),@echo "test_ec_tutorial: skipped (built without the erasure codec)")
 # Executable operator guide runbooks (docs/cluster-operations.md, tests/cluster/runbooks/).
 runbook-test: $(B)/tsdb $(B)/tsdbd $(B)/client-example $(B)/tsdb-bench $(B)/tsdbc-bench
 	B=$(B) RUNBOOKS='$(RUNBOOKS)' bash tests/cluster/runbooks/run.sh
@@ -3078,9 +3084,10 @@ test-link-bench: $(B)/link-bench
 
 # The licence of every source file (tools/check-spdx.sh) and the test of that check (it must fail on each kind of slip).
 test: test-spdx
-test-spdx:
+test-spdx: $(LIB)
 	tools/check-spdx.sh
 	tests/test_check_spdx.sh
+	B=$(B) tests/test_check_third_party.sh
 
 # The helper that runs a test binary's planted bugs in parallel (tools/mutants.sh), with fake programs: seconds.
 test: test-mutants-helper

@@ -1661,6 +1661,7 @@ void ecsettle_eng_close(eng *db)
     if (!db->ecstate || !db->ecstate->settle)
         return;
     ecsettle_eng_stop(db);
+    free(db->ecstate->settle->pol.seen);
     pthread_mutex_destroy(&db->ecstate->settle->pol.pmu);
     free(db->ecstate->settle);
     db->ecstate->settle = NULL;

@@ -681,8 +681,8 @@ PY
 import sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     text = fh.read()
-old = "      - alert: TsdbMemberDown\n        expr: (tsdb_cluster_member_state == 1) and ignoring(node) (tsdb_cluster_raft_leader == 1)\n        for: 5m"
-new = "      - alert: TsdbMemberDown\n        expr: (tsdb_cluster_member_state == 1) and ignoring(node) (tsdb_cluster_raft_leader == 1)\n        for: 30m"
+old = "      - alert: TsdbMemberDown\n        expr: (tsdb_cluster_member_state == 1 or tsdb_cluster_member_state == 3) and ignoring(node) (tsdb_cluster_raft_leader == 1)\n        for: 5m"
+new = "      - alert: TsdbMemberDown\n        expr: (tsdb_cluster_member_state == 1 or tsdb_cluster_member_state == 3) and ignoring(node) (tsdb_cluster_raft_leader == 1)\n        for: 30m"
 assert old in text
 with open(sys.argv[2], "w", encoding="utf-8") as fh:
     fh.write(text.replace(old, new, 1))

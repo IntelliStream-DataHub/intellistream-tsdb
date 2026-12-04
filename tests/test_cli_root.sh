@@ -131,6 +131,24 @@ grep -q "running as uid $O" "$S/d11.err" || fail "root-owned symlink to owner di
 grep -q "running as uid $O" "$S/d11sub.err" || fail "new db under root-owned symlink did not drop to uid $O"
 [ -z "$(find "$S/d11/sub" ! -user $O)" ] || fail "new db under root-owned symlink made non-owner files: $(find "$S/d11/sub" ! -user $O)"
 
+# 11. a parent of another user's above the database's own directory: the database's owner decides, not the parent's
+# (a parent that belongs to root is the common case; here /data belongs to an administrator, /data/tsdb to the service
+# account). Mode 750 leaf, then a 777 one (where the wrong user could even write there).
+mkdir "$S/d12" && chown 4343:4343 "$S/d12" && chmod 755 "$S/d12"
+mkdir "$S/d12/db" && chown $O:$O "$S/d12/db" && chmod 750 "$S/d12/db"
+"$T" "$S/d12/db" create s1 > /dev/null 2> "$S/d12.err" || fail "create below another user's parent: $(cat "$S/d12.err")"
+grep -q "running as uid $O" "$S/d12.err" || fail "below another user's parent: did not drop to the database's owner $O"
+add "$T" "$S/d12/db" > /dev/null 2>&1 || fail "user add below another user's parent"
+[ -z "$(find "$S/d12/db" ! -user $O)" ] || fail "below another user's parent: files not the owner's: $(find "$S/d12/db" ! -user $O)"
+mkdir "$S/d12/open" && chown $O:$O "$S/d12/open" && chmod 777 "$S/d12/open"
+"$T" "$S/d12/open" create s1 > /dev/null 2> "$S/d12o.err" || fail "create in a 777 directory below another user's parent"
+[ -z "$(find "$S/d12/open" ! -user $O)" ] || fail "777 leaf: files not the owner's: $(find "$S/d12/open" ! -user $O)"
+# a link of the parent's owner leads to a database of the service account: the link's owner decides (the walk ends)
+mkdir "$S/d12/real" && chown $O:$O "$S/d12/real"
+ln -s "$S/d12/real" "$S/d12/rlink" && chown -h 4343:4343 "$S/d12/rlink"
+"$T" "$S/d12/rlink" create s1 > /dev/null 2> "$S/d12l.err"
+grep -q "running as uid 4343" "$S/d12l.err" || fail "a link of another user's: did not stop at the link's owner"
+
 [ "$before" = "$(snapshot)" ] || fail "files outside the database changed: $(diff <(echo "$before") <(snapshot))"
 [ "$(ls "$out" | wc -l)" = 3 ] || fail "files outside the database were made: $(ls "$out")"
 [ "$errors" = 0 ] && echo "test_cli_root: ok" || { echo "test_cli_root: $errors failures" >&2; exit 1; }

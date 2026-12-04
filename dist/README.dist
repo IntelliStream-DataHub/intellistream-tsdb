@@ -108,7 +108,8 @@ Cluster install
     runuser -u tsdb -- /usr/local/bin/tsdb disk init /mnt/hdd0:hdd
     install -m 644 systemd/cluster.properties /etc/tsdb/node1.properties   # edit addresses and storage.disks
     install -m 644 systemd/tsdbd-cluster@.service /etc/systemd/system/
-    # Add ReadWritePaths= for storage.disks (`systemctl edit tsdbd-cluster@node1`):
+    # Add ReadWritePaths= for storage.disks (`systemctl edit tsdbd-cluster@node1`). A raw /dev/disk/by-id disk of a
+    # kind the unit does not allow (it allows sd, NVMe, device-mapper, virtio) needs DeviceAllow=/dev/disk/by-id/... rw:
     systemctl daemon-reload && systemctl enable --now tsdbd-cluster@node1
 
   The templated unit keeps the metadata state directory on the local OS disk

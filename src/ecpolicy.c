@@ -52,6 +52,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 atomic_uint ecpolicy_objects_max = ECPOLICY_OBJECTS_MAX_DEFAULT;
 
@@ -459,6 +460,55 @@ size_t ecpolicy_pick_locked(eng *db, int64_t now, int64_t *key, part **sel, size
     return 0;
 }
 
+static int64_t backlog_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int seen_cmp(const void *a, const void *b)
+{
+    int64_t x = ((const struct ecpolicy_seen *)a)->key, y = ((const struct ecpolicy_seen *)b)->key;
+    return x < y ? -1 : x > y;
+}
+
+/* A pass that does not run (not the leader, diverged) forgets when the keys were first seen: a later one starts over.
+ * The settle thread does not get here while its engine is not the leader (settle_engine returns first) and a deposed
+ * leader's engine is closed, so this is the backstop for a caller that asks anyway. */
+static void backlog_forget(eng *db)
+{
+    ecpolicy_state *ps = ecpolicy_of(db);
+    if (!ps)
+        return;
+    pthread_mutex_lock(&ps->pmu);
+    free(ps->seen);
+    ps->seen = NULL;
+    ps->nseen = 0;
+    pthread_mutex_unlock(&ps->pmu);
+}
+
+/* When this pass first saw key waiting (now_mono for a key new to the list); ps->pmu held. */
+static int64_t backlog_first_seen(const ecpolicy_state *ps, int64_t key, int64_t now_mono)
+{
+    size_t lo = 0, hi = ps->nseen;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (ps->seen[mid].key < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < ps->nseen && ps->seen[lo].key == key && ps->seen[lo].first_ms <= now_mono)
+        return ps->seen[lo].first_ms;
+    return now_mono;
+}
+
+/* The keys waiting to settle and the longest wait. A key is waiting once its partition is past its end plus the grace
+ * and it holds young parts; but how long it has WAITED counts from the first pass that found it waiting at most: rows
+ * written late into an old day (a backfill) are past that bound at once and settle in their turn, and the age of
+ * the partition would call every one of them a stalled settle. A leader change or restart starts the count over, which
+ * delays the alert by at most its own limit. */
 void ecpolicy_backlog(eng *db, uint32_t *keys_waiting, uint64_t *oldest_wait_s)
 {
     if (keys_waiting)
@@ -467,11 +517,15 @@ void ecpolicy_backlog(eng *db, uint32_t *keys_waiting, uint64_t *oldest_wait_s)
         *oldest_wait_s = 0;
     if (!db || !db->tier || !ecpolicy_of(db))
         return;
-    if (db->cluster_req && !eccold_leader(db))
+    if (db->cluster_req && !eccold_leader(db)) {
+        backlog_forget(db);
         return;
+    }
     bool cluster = db->ec_cluster;
-    if (cluster && atomic_load(&db->diverged))
+    if (cluster && atomic_load(&db->diverged)) {
+        backlog_forget(db);
         return;
+    }
     const tier_settings *cfg = tier_eng_settings(db);
     if (!cfg)
         return;
@@ -483,7 +537,12 @@ void ecpolicy_backlog(eng *db, uint32_t *keys_waiting, uint64_t *oldest_wait_s)
 
     uint32_t keys = 0;
     uint64_t oldest_s = 0;
+    ecpolicy_state *ps = ecpolicy_of(db);
+    int64_t now_mono = backlog_mono_ms();
+    struct ecpolicy_seen *next = NULL; /* the keys found waiting in this pass, in the order of the part list */
+    size_t nnext = 0, capnext = 0;
     pthread_mutex_lock(&db->lock);
+    pthread_mutex_lock(&ps->pmu); /* a leaf, as in ecpolicy_pick_locked: never held across I/O */
     for (size_t a = 0; a < db->nparts;) {
         size_t b = a + 1;
         int64_t k = db->parts[a]->partition;
@@ -559,12 +618,35 @@ void ecpolicy_backlog(eng *db, uint32_t *keys_waiting, uint64_t *oldest_wait_s)
             }
         }
         if (waiting) {
+            int64_t first = backlog_first_seen(ps, k, now_mono);
+            if (nnext == capnext) {
+                size_t ncap = capnext ? capnext * 2 : 64;
+                struct ecpolicy_seen *g = realloc(next, ncap * sizeof *next);
+                if (g) {
+                    next = g;
+                    capnext = ncap;
+                }
+            }
+            if (nnext < capnext) { /* no room: the key is not remembered and starts over at the next pass, counting 0 */
+                next[nnext].key = k;
+                next[nnext].first_ms = first;
+                nnext++;
+            }
+            uint64_t seen_ms = (uint64_t)(now_mono - first);
+            if (seen_ms < wait_ms)
+                wait_ms = seen_ms;
             keys++;
             uint64_t ws = wait_ms / 1000ull;
             if (ws > oldest_s)
                 oldest_s = ws;
         }
     }
+    if (nnext > 1)
+        qsort(next, nnext, sizeof *next, seen_cmp);
+    free(ps->seen);
+    ps->seen = next;
+    ps->nseen = nnext;
+    pthread_mutex_unlock(&ps->pmu);
     pthread_mutex_unlock(&db->lock);
     if (keys_waiting)
         *keys_waiting = keys;

@@ -110,6 +110,11 @@ int disk_rebind(const char *path, const uint8_t cluster_uuid[16], uint32_t old_n
 int disk_rebind_locked(int dirfd, const char *path, const uint8_t cluster_uuid[16], uint32_t old_node_id,
                        uint32_t new_node_id);
 
+/* Chunk bytes at which regular chunk puts stop on a store of SIZE bytes: SIZE x MARK_PPM / 10^6 (the cluster fill mark)
+ * and, on a disk shared with young data (SHARED), at most SIZE less the young reserve, max(10% of SIZE, 2 x the 7-day
+ * young peak) (design-cluster-data.md E50, §15.4). The alert on "chunk stores full within 7 days" compares with it. */
+uint64_t disk_chunk_mark_bytes(uint64_t size, uint64_t mark_ppm, int shared, uint64_t peak_7d);
+
 #ifdef TSDB_TEST_HOOKS
 /* Planted mutants, which tests/test_disks.c requires to fail it. */
 enum {
@@ -117,6 +122,7 @@ enum {
     DISK_MUT_ROTATIONAL_FLIP, /* rotational read inverted: fake-sys SSD/HDD cases fail */
     DISK_MUT_BIND_TWICE,      /* second bind to a different identity accepted */
     DISK_MUT_NOSYNC,          /* directory fsync omitted after rename: crashfs case fails */
+    DISK_MUT_MARK_NORESERVE,  /* chunk mark of a shared disk ignores the young reserve */
 };
 extern int disk_test_mutant;
 extern unsigned disk_test_sync_samples; /* 0 = default (DISK_SYNC_SAMPLES = 100) */

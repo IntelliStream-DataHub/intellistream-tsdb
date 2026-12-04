@@ -192,16 +192,17 @@ groups:
   - name: tsdb-cluster-ticket
     rules:
       - alert: TsdbMemberDown
-        expr: (tsdb_cluster_member_state == 1) and ignoring(node) (tsdb_cluster_raft_leader == 1)
+        expr: (tsdb_cluster_member_state == 1 or tsdb_cluster_member_state == 3) and ignoring(node) (tsdb_cluster_raft_leader == 1)
         for: 5m
         labels:
           severity: ticket
         annotations:
-          summary: "tsdb cluster member {{ $labels.node }} is DOWN"
+          summary: "tsdb cluster member {{ $labels.node }} is DOWN or OUT"
           description: >-
-            Cluster member {{ $labels.node }} has been in state DOWN (1) in the metadata Raft
-            leader view for 5 minutes. Automatic OUT and rebuilds start after rebuild_after_s
-            (1800s default) unless held.
+            Cluster member {{ $labels.node }} has been in state DOWN (1) or OUT (3) in the metadata
+            Raft leader view for 5 minutes. A server that fail-stopped goes OUT after failstop_out_s
+            (60s default), any other after rebuild_after_s (1800s default) unless held; the alert
+            keeps firing through that change and stays until the member is replaced or destroyed.
           runbook: "docs/cluster-operations.md#alert-member-down"
 
       - alert: TsdbDiskDown
@@ -259,12 +260,16 @@ groups:
             deriv(sum by (job, class) (tsdb_disk_bytes{store=~".+",use="chunks"})[1d:5m]) > 0
             and
             predict_linear(sum by (job, class) (tsdb_disk_bytes{store=~".+",use="chunks"})[1d:5m], 7 * 86400)
-              >= 0.90 * sum by (job, class) (tsdb_disk_size_bytes)
+              >= sum by (job, class) (tsdb_chunk_fill_mark_bytes)
           )
           or
           (
             sum by (job, class) (tsdb_disk_bytes{store=~".+",use="chunks"})
-              >= 0.90 * sum by (job, class) (tsdb_disk_size_bytes)
+              >= sum by (job, class) (tsdb_chunk_fill_mark_bytes)
+          )
+          or
+          (
+            max by (job, class) (tsdb_chunk_store_full) == 1
           )
         for: 15m
         labels:
@@ -273,8 +278,12 @@ groups:
           summary: "tsdb {{ $labels.class }} chunk stores projected to reach fill mark within 7 days"
           description: >-
             Chunk storage for device class {{ $labels.class }} is projected from its 1-day growth
-            slope to reach 90% capacity within 7 days (or is already >= 90%). Add storage disks or
-            nodes, or tighten retention before settles stall and young-tier disks fill.
+            slope to reach the fill mark within 7 days, or is already there, or one chunk store has
+            reached its mark and refuses new chunks. The mark is the cluster fill mark of each
+            store's size (95% less the share of the largest rack or server, so 81% on seven equal
+            servers) and at most the size less the young-tier reserve on a shared disk
+            (tsdb_chunk_fill_mark_bytes). Add storage disks or nodes, or tighten retention before
+            settles stall and young-tier disks fill.
           runbook: "docs/cluster-operations.md#alert-disk-filling"
 
       - alert: TsdbRebuildStalled

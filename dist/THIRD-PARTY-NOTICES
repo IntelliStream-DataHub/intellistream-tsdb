@@ -15,16 +15,21 @@ text travel with the binaries; they are reproduced here.
   liburing  MIT License. liburing is dual licensed LGPL-2.1 and MIT; tsdb
             uses it under MIT.                       https://github.com/axboe/liburing
   xxHash    BSD 2-Clause License. Its XXH3 hash (xxhash.h 0.8.3) is compiled
-            into tsdbd, tsdb and the tests: the check of the cluster's data
-            links.                                   https://github.com/Cyan4973/xxHash
+            into libtsdb, tsdbd, tsdb and the tests: the check of the cluster's
+            data links and of the raw chunk stores (src/rawcs/crypto/xxh128.c).                                   https://github.com/Cyan4973/xxHash
+  BLAKE3    CC0-1.0 or Apache-2.0 (the authors offer either); tsdb uses it under
+            CC0-1.0, which asks for no notice. Its reference C code is compiled
+            into libtsdb, tsdbd and tsdb (the raw block-device chunk stores'
+            checksums).                              https://github.com/BLAKE3-team/BLAKE3
   libgcc    linked statically (-static-libgcc) under the GCC Runtime Library
             Exception, which allows this without carrying the GPL text.
 
 The C library (glibc) is not part of the tarball: the binaries use the one of
 the machine they run on.
 
-The libraries in lib/ (libtsdb.a, libtsdbclient.a) contain tsdb code only. A
-program that links them also links its own libzstd.
+libtsdb.a in lib/ contains tsdb code and the BLAKE3 and xxHash code named above;
+libtsdbclient.a contains tsdb code only. A program that links them also links
+its own libzstd.
 
 docs/licenses.md in the source repository lists every dependency of tsdb, its
 clients and the Pulsar connector.

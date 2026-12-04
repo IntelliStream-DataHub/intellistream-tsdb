@@ -123,6 +123,7 @@ struct disk_entry {
     int usage_full;           /* 1 while in FULL hysteresis state (>= young_high_pct until < young_high_pct - 2) */
     int usage_chunk_full;     /* 1 while past cluster chunk fill mark or shared young reserve */
     int usage_chunk_rb_full;  /* 1 while chunk store >= 95% (rebuild hard cap) */
+    uint64_t usage_chunk_mark; /* bytes of chunks at which regular puts stop (0: no chunk use or no usage yet) */
 };
 
 /* The version of <state-dir>/DISKS: written by disks_save_known, read by the loader and by the startup preflight. Tracked
@@ -865,7 +866,11 @@ static ssize_t disks_sec_encode(uint8_t *buf, size_t cap)
         r->state = d->state;
         r->dev_flags = (uint8_t)((d->fail_down ? HBS_DISK_DF_FAILED : 0u) |
                                  (d->damage_out ? HBS_DISK_DF_DAMAGED : 0u) |
-                                 (d->draining ? HBS_DISK_DF_DRAINING : 0u) |
+                                 /* A drain that cannot go on (the drive failed or its probe is down: the drain loop skips
+                                  * it) is no drain: claiming it would make `disk replace` wait for a log line that
+                                  * never comes. */
+                                 ((d->draining && !d->io_down && !d->fail_down && !d->probe_down) ? HBS_DISK_DF_DRAINING
+                                                                                                  : 0u) |
                                  ((d->out_no_local_room || (d->out_draining && d->drain_no_space))
                                       ? HBS_DISK_DF_NO_LOCAL_ROOM
                                       : 0u));
@@ -1193,6 +1198,11 @@ static void disks_collect_state(void *ctx, struct creport_sink *sink)
     }
 }
 
+static uint8_t disk_entry_retired(const struct disk_entry *d)
+{
+    return (d->meta_out || d->state == META_STORE_OUT || d->state == META_STORE_DESTROYED) ? 1 : 0;
+}
+
 static void disks_collect_bytes(void *ctx, struct creport_sink *sink)
 {
     (void)ctx;
@@ -1202,6 +1212,8 @@ static void disks_collect_bytes(void *ctx, struct creport_sink *sink)
     int n = disks_usage_snapshot(snap, DISKS_MAX);
     static const char *const use_names[6] = {"young", "retained", "retired", "local", "index", "chunks"};
     for (int i = 0; i < n; i++) {
+        if (snap[i].retired)
+            continue;
         char hex[33];
         chunk_oid_hex(snap[i].store_id, hex);
         const char *cls = meta_disk_class_name(snap[i].disk_class);
@@ -1218,6 +1230,60 @@ static void disks_collect_bytes(void *ctx, struct creport_sink *sink)
             creport_sink_put_u64(sink, lbl, 3, vals[u]);
         }
     }
+}
+
+/* tsdb_chunk_fill_mark_bytes and tsdb_chunk_store_full: where regular chunk puts stop on each chunk-serving store. */
+static void disks_collect_chunk_mark_impl(struct creport_sink *sink, int want_full)
+{
+    if (!atomic_load_explicit(&g_disks_started, memory_order_acquire))
+        return;
+    struct {
+        uint8_t store_id[16];
+        int disk_class;
+        uint64_t mark;
+        int full;
+    } snap[DISKS_MAX];
+    int n = 0;
+    pthread_mutex_lock(&g_mu);
+    if (G.started) {
+        for (int i = 0; i < G.ndisks && n < DISKS_MAX; i++) {
+            const struct disk_entry *d = &G.disks[i];
+            int nz = 0;
+            for (int b = 0; b < 16; b++)
+                nz |= d->meta.store_id[b];
+            /* An OUT or DESTROYED store takes no puts and its last sample is stale: counting it would hold
+             * `tsdb_chunk_store_full` at 1 after the operator took the full disk out. */
+            if (!nz || !d->usage_have || !(d->uses & META_DISK_USE_CHUNK) || disk_entry_retired(d))
+                continue;
+            memcpy(snap[n].store_id, d->meta.store_id, 16);
+            snap[n].disk_class = d->effective_class;
+            snap[n].mark = d->usage_chunk_mark;
+            snap[n].full = d->usage_chunk_full ? 1 : 0;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    for (int i = 0; i < n; i++) {
+        char hex[33];
+        chunk_oid_hex(snap[i].store_id, hex);
+        struct creport_label lbl[2] = {
+            {"store", hex},
+            {"class", meta_disk_class_name(snap[i].disk_class)},
+        };
+        creport_sink_put_u64(sink, lbl, 2, want_full ? (uint64_t)snap[i].full : snap[i].mark);
+    }
+}
+
+static void disks_collect_chunk_mark(void *ctx, struct creport_sink *sink)
+{
+    (void)ctx;
+    disks_collect_chunk_mark_impl(sink, 0);
+}
+
+static void disks_collect_chunk_full(void *ctx, struct creport_sink *sink)
+{
+    (void)ctx;
+    disks_collect_chunk_mark_impl(sink, 1);
 }
 
 static void disks_collect_size(void *ctx, struct creport_sink *sink)
@@ -2294,6 +2360,13 @@ int disks_start(char *err, size_t errlen)
     (void)creport_metric_collector("tsdb_disk_size_bytes", CREPORT_GAUGE,
                                    "Total capacity in bytes of each local cluster disk.",
                                    disks_collect_size, NULL);
+    (void)creport_metric_collector("tsdb_chunk_fill_mark_bytes", CREPORT_GAUGE,
+                                   "Bytes of chunks at which regular puts stop on each chunk-serving local disk "
+                                   "(cluster fill mark of its size, at most size minus the young reserve).",
+                                   disks_collect_chunk_mark, NULL);
+    (void)creport_metric_collector("tsdb_chunk_store_full", CREPORT_GAUGE,
+                                   "1 while a local chunk-serving disk is at its fill mark and refuses regular puts.",
+                                   disks_collect_chunk_full, NULL);
     if (have_self)
         cluster_beat_soon();
     return 0;
@@ -4329,16 +4402,20 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
 
     int chunk_full = 0;
     int chunk_rb_full = 0;
+    uint64_t chunk_mark_bytes = 0;
     if (d->uses & META_DISK_USE_CHUNK) {
+        /* The mark in bytes is what the alert on "chunk stores full within 7 days" compares with: the cluster mark of
+         * this store's size, and on a shared disk at most size minus the young reserve. */
+        chunk_mark_bytes = disk_chunk_mark_bytes(eff_size, chunk_mark_ppm, shared, peak_7d);
         if (cppm >= chunk_mark_ppm)
             chunk_full = 1;
-        if (!chunk_full && shared) {
+        if (shared) {
             /* E50 / §15.4: young reserve on a shared disk = max(10% of size, 2 * 7-day peak). */
             uint64_t reserve = eff_size / 10u;
             uint64_t p2 = peak_7d > (UINT64_MAX / 2u) ? UINT64_MAX : peak_7d * 2u;
             if (p2 > reserve)
                 reserve = p2;
-            if (eff_size <= thr_chunks || (eff_size - thr_chunks) < reserve)
+            if (!chunk_full && (eff_size <= thr_chunks || (eff_size - thr_chunks) < reserve))
                 chunk_full = 1;
         }
         if (cppm >= 950000ull)
@@ -4375,6 +4452,7 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
     d->usage_full = next_full;
     d->usage_chunk_full = chunk_full;
     d->usage_chunk_rb_full = chunk_rb_full;
+    d->usage_chunk_mark = chunk_mark_bytes;
 
     int any_full = 0;
     for (int i = 0; i < G.ndisks; i++)
@@ -4755,6 +4833,7 @@ int disks_usage_snapshot(struct disk_fill_snap *out, int cap)
             s->index_bytes = d->usage_raw_index;
             s->chunk_bytes = d->usage_eff_chunks;
             s->young_peak_7d = d->usage_peak_7d;
+            s->retired = disk_entry_retired(d);
         }
     }
     pthread_mutex_unlock(&g_mu);
@@ -6270,5 +6349,7 @@ void disks_stop(void)
         creport_metric_collector_del("tsdb_disk_state");
         creport_metric_collector_del("tsdb_disk_bytes");
         creport_metric_collector_del("tsdb_disk_size_bytes");
+        creport_metric_collector_del("tsdb_chunk_fill_mark_bytes");
+        creport_metric_collector_del("tsdb_chunk_store_full");
     }
 }

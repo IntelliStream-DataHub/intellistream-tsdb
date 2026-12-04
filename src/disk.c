@@ -1339,6 +1339,22 @@ int disk_load(const char *path, disk_meta *out)
     int dirfd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         int e = errno;
+        if (e == ENOTDIR) {
+            /* A raw image or device this user may not open is not "a directory that is not one": say so (a unit
+             * with DevicePolicy=closed, a udev mode, a wrong group all end here). */
+            /* O_NONBLOCK, O_NOCTTY: a FIFO or a terminal named here must not hang the call. */
+            int rfd = open(p, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+            int re = rfd < 0 ? errno : 0;
+            if (re == EACCES || re == EPERM) {
+                if (chunk_raw_say_once(p, re))
+                    fprintf(stderr, "tsdb: %s: %s (the service user needs read and write access to the device)\n", p,
+                            strerror(re));
+                free(pcopy);
+                return TSDB_ERR_IO;
+            }
+            if (rfd >= 0)
+                close(rfd);
+        }
         free(pcopy);
         if (e == ENOENT)
             return TSDB_ERR_NOTFOUND;
@@ -1589,4 +1605,23 @@ done:
     close(dirfd);
     free(pcopy);
     return rc;
+}
+
+uint64_t disk_chunk_mark_bytes(uint64_t size, uint64_t mark_ppm, int shared, uint64_t peak_7d)
+{
+    uint64_t mark = (uint64_t)(((__uint128_t)size * mark_ppm) / 1000000ull);
+    if (shared) {
+        uint64_t reserve = size / 10u;
+        uint64_t p2 = peak_7d > (UINT64_MAX / 2u) ? UINT64_MAX : peak_7d * 2u;
+        if (p2 > reserve)
+            reserve = p2;
+        uint64_t room = size > reserve ? size - reserve : 0;
+#ifdef TSDB_TEST_HOOKS
+        if (disk_test_mutant == DISK_MUT_MARK_NORESERVE)
+            room = size;
+#endif
+        if (room < mark)
+            mark = room;
+    }
+    return mark;
 }

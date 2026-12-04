@@ -762,6 +762,12 @@ case $out in *"drain"*|*"draining"*) ;; *) fail "cluster offline --drain unexpec
 out=$("$T" cluster online "$zp2" 4 --secret-file "$zsec") || fail "cluster online (cancel drain) failed"
 case $out in *"up"*|*"cancel"*|*"drain"*) ;; *) fail "cluster online (cancel drain) unexpected: $out" ;; esac
 
+# --force is for a disk STORE: on a node replace or a cancel it is refused, never dropped without a word.
+"$T" cluster replace "$zp2" 3 4 --force --secret-file "$zsec" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] || fail "cluster replace 3 4 --force: exit $rc, want 2"
+"$T" cluster replace "$zp2" 3 --cancel --force --secret-file "$zsec" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] || fail "cluster replace 3 --cancel --force: exit $rc, want 2"
+
 out=$("$T" cluster replace "$zp2" 3 4 --secret-file "$zsec") || fail "cluster replace 3 4 failed"
 case $out in *"replacing"*|*"replace"*) ;; *) fail "cluster replace 3 4 unexpected: $out" ;; esac
 

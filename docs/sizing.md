@@ -16,7 +16,7 @@ Each mode trades cluster width and disk overhead against how many failed servers
 | `ec=8+4` | 12 | 13–14 | 5 | 4 | 9 | 4 losses |
 | `ec=16+4` | 20 | 21–22 | 5 | 4 | 9 | 4 losses |
 
-- **`tsdb cluster init`** picks `ec=4+2` automatically when it sees at least 7 storage-capable servers, otherwise `replicas=3`.
+- **`tsdb cluster init`** sets only the default replication (`replicas=3`). It never picks erasure coding by itself: ask for it per volume with `tsdb cluster volume add PEER NAME --redundancy ec=K+M` (`ec=4+2` is recommended from 7 storage-capable servers), or convert a volume later with `tsdb cluster volume redundancy`.
 - **When to use `m = 4` (`8+4` or `16+4`):** choose `m = 4` once chunk storage exceeds **20–30 TB per node** (Section 6 below), or whenever you want writes and reads to keep running through two simultaneous server losses without losing availability.
 - **What `min_isr = m` means for writes:** `replicas=3` keeps writing down to 1 replica (`min_isr = 1`). An EC volume defaults to `min_isr = m` (`2` for `m=2`, `4` for `m=4`), so writes pause if more than one log replica lags out of the ISR.
 

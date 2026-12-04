@@ -1027,7 +1027,9 @@ static int print_series(void *ctx, tsdb_sid id)
  * counts as its nearest existing parent's (a new database, an import built beside it). A directory of root's: root
  * stays root (nothing to drop to). Exits when the change does not take, or root could come back. */
 /* Walk `dir` top-down component-by-component with lstat() so an intermediate non-root symlink
- * cannot redirect privilege checks to a root-owned target. */
+ * cannot redirect privilege checks to a root-owned target. The deepest component whose owner is not root's decides
+ * (a non-root user's symlink ends the walk with its owner), so a database directory below another user's parent is
+ * the database owner's, not the parent's. */
 static void drop_root_probe(const char *dir, uid_t *uid_out, gid_t *gid_out, char *who, size_t who_cap)
 {
     *uid_out = 0;
@@ -1069,7 +1071,6 @@ static void drop_root_probe(const char *dir, uid_t *uid_out, gid_t *gid_out, cha
             *uid_out = st.st_uid;
             *gid_out = st.st_gid;
             snprintf(who, who_cap, ".");
-            return;
         }
     }
 
@@ -1096,7 +1097,10 @@ static void drop_root_probe(const char *dir, uid_t *uid_out, gid_t *gid_out, cha
                 *uid_out = st.st_uid;
                 *gid_out = st.st_gid;
                 snprintf(who, who_cap, "%s", cur);
-                return;
+                /* its owner chose where the rest of the path leads: a link ends the walk, a directory does not
+                 * (the deepest component that is not root's wins: the database's own owner, not a parent's) */
+                if (S_ISLNK(st.st_mode))
+                    return;
             }
             if (S_ISLNK(st.st_mode)) {
                 struct stat tst;
@@ -1110,7 +1114,6 @@ static void drop_root_probe(const char *dir, uid_t *uid_out, gid_t *gid_out, cha
                     *uid_out = tst.st_uid;
                     *gid_out = tst.st_gid;
                     snprintf(who, who_cap, "%s", cur);
-                    return;
                 }
             }
         }

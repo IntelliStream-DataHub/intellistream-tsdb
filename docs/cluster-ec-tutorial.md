@@ -198,7 +198,7 @@ tsdb disk list /srv/tsdb/nvme0 \
 ```
 
 - Raw block devices are auto-detected (no `--raw` flag needed for `/dev/...` block devices) and refuse to overwrite an existing filesystem or chunkstore signature unless `--force` is passed.
-- Always reference raw drives via persistent `/dev/disk/by-id/...` paths and grant the `tsdb` service user read/write permission (mode `0660` via udev).
+- Always reference raw drives via persistent `/dev/disk/by-id/...` paths and grant the `tsdb` service user read/write permission (mode `0660` via udev). The shipped systemd unit lets `tsdbd` open SATA/SAS, NVMe, LVM and virtio disks (`DeviceAllow=block-sd`, `block-blkext`, `block-device-mapper`, `block-virtblk`); for another kind of device add `DeviceAllow=/dev/disk/by-id/... rw` in a drop-in. A refused open shows up as `Operation not permitted` (or `Permission denied` when the file mode refuses it) in the `tsdbd` log.
 
 ### 2. Distribute the Cluster Secret & Start `tsdbd`
 
@@ -282,9 +282,16 @@ tsdb cluster online  192.0.2.11:7071 4 --secret-file /etc/tsdb/cluster.secret
 
 # Replace a dead HDD on node 4 (find its 32-hex STORE id from `status disks --json` or `disk show`):
 tsdb cluster disk out 192.0.2.11:7071 4 <32-hex-STORE> --secret-file /etc/tsdb/cluster.secret
+# If the old drive still reads, it is now being copied to the node's other disks. Wait for the node's log line
+# "local drain of OUT store ... complete; store retired" before the next steps ("replace" refuses until then).
 # Swap the physical drive, initialize it on node 4:
 #   tsdb disk init /dev/disk/by-id/ata-NEW-DRIVE:hdd
 tsdb cluster replace 192.0.2.11:7071 4 <32-hex-STORE> --secret-file /etc/tsdb/cluster.secret
+# The new drive has a new /dev/disk/by-id name (it holds the serial number). On node 4, replace the old entry in
+# --disk / storage.disks with /dev/disk/by-id/ata-NEW-DRIVE:hdd and restart tsdbd. tsdbd picks up a new disk
+# without a restart only when it appears at the path that is already configured (for example a mount point such
+# as /srv/tsdb/hdd0). Check that the new store is up:
+tsdb cluster status disks 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret
 
 # Replace an entire node (direct replica + stripe handoff from OLD node 4 to NEW node 8):
 tsdb cluster replace 192.0.2.11:7071 4 8 --secret-file /etc/tsdb/cluster.secret

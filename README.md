@@ -551,7 +551,8 @@ put links in it, and root would follow them to files anywhere on the machine; as
 the owner can, and the files it makes belong to the owner. Files named on the command line (`--password-file`,
 `export -o`, `import FILE`) are then read and written as the owner too: give the owner access to them, or use
 `TSDB_PASSWORD`, `<` and `>` instead. A directory that does not exist yet counts as its parent's; a directory that
-belongs to root keeps the command root. `USERS` itself is never opened through a link: a `USERS` that is a symbolic
+belongs to root keeps the command root, as long as no directory above it belongs to another user (then the command
+becomes that user, as the owner of that parent could swap the directory). `USERS` itself is never opened through a link: a `USERS` that is a symbolic
 link, or has a second name (a hard link), is refused.
 
 A user with `admin` on a prefix manages the users whose names start with it. It does that over the network, so it
@@ -586,8 +587,9 @@ prints the commands.
 #### Redundancy modes and sizing
 
 Cluster volumes choose between 3-way replication (`replicas=3`) and Reed-Solomon erasure coding (`ec=4+2`, `ec=8+2`,
-`ec=8+4`, `ec=16+4`; `tsdb cluster init` picks `ec=4+2` automatically at 7+ storage-capable servers, otherwise
-`replicas=3`). Settled steady-state disk usage on the 100M-row mixed 7-sensor cluster benchmark (`1.407 B/row` single-copy
+`ec=8+4`, `ec=16+4`). `tsdb cluster init` sets only the default replication (3); an erasure-coded volume is asked for
+per volume with `tsdb cluster volume add PEER NAME --redundancy ec=K+M` (`ec=4+2` is recommended from 7 storage-capable
+servers). Settled steady-state disk usage on the 100M-row mixed 7-sensor cluster benchmark (`1.407 B/row` single-copy
 compressed `.part`, vs `12 B/row` raw):
 
 - **`replicas=3`** (min 3 / recommended 4 servers, survives 2 losses): **4.22 B/row** (**1.00x** of `replicas=3`, **2.84x** vs 12 B raw).

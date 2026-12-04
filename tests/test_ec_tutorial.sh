@@ -9,11 +9,7 @@ cd "$(dirname "$0")/.."
 B=${B:-build}
 DOC=${DOC:-docs/cluster-ec-tutorial.md}
 
-# Skip cleanly on NO_EC=1 builds (where erasure coding is not compiled in).
-if ! grep -q 'TSDB_EC' "$B/tsdbd" 2>/dev/null && ! strings "$B/tsdbd" 2>/dev/null | grep -q 'ec-settle-grace-s'; then
-    echo "test_ec_tutorial: skipped (built without TSDB_EC)"
-    exit 0
-fi
+# Needs a tsdbd with the erasure codec: the Makefile skips this test without one (NO_EC=1, other CPUs than x86-64).
 
 scratch=$(mktemp -d "${1:-${TMPDIR:-/tmp}}/tsdb-ect.XXXXXX") || exit 1
 D=$scratch/c
@@ -89,7 +85,6 @@ for want in \
     "6 nodes, ec=4+2" \
     "created volume archive (number 1, ec=4+2)" \
     "state: ONLINE" \
-    ".ec" \
     "killing two EC stripe nodes:" \
     "state: DEGRADED" \
     "2 node(s) down" \
@@ -99,5 +94,8 @@ for want in \
     "hold released"; do
     case $out in *"$want"*) ;; *) fail "tutorial output missing expected '$want'" ;; esac
 done
+
+# a settled part's file, not the tutorial's own words about .ec parts
+printf '%s\n' "$out" | grep -Eq '/v1/p[0-9_]+\.ec$' || fail "no .ec part was listed on the leader"
 
 echo "test_ec_tutorial: ok"

@@ -1,0 +1,10 @@
+repository: intellistream-objects (git@repo.intellistream.ai:olavgg/intellistream-objects.git), the raw block-device chunk store
+  (append-only O_DIRECT chunk store with zoned-drive support), brought in by the commit "Add raw block device and HM-SMR/ZNS
+  zoned drive support for EC chunk stores" (32af3fc8) and changed since in this repository (the commits that touch src/rawcs)
+commit: 32af3fc8 (the import into this repository; the files have been edited here since)
+files: every file under src/rawcs/ (chunkstore/, common/, crypto/, vdev/, rawcs_ns.h)
+license: AGPL-3.0-only, as intellistream-objects; the owner is IntelliStream AS, as tsdb's, so no grant is needed.
+local: src/rawcs/rawcs_ns.h (symbol names prefixed against src/raft/compat.c), crypto/xxh128.c (XXH3-128 through
+  server/xxhash/xxhash.h compiled inline, not a separate xxhash.c), and every change made to the files after the import
+  (`git log -- src/rawcs`); unlike src/raft and src/ec this copy is edited here and has no sync script or hashes.
+third-party: BLAKE3 (tools/blake3/, UPSTREAM there) is linked with it; xxHash (server/xxhash/) is included inline.

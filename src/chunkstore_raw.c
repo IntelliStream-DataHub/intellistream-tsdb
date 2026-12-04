@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,33 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* Whether (PATH, WHY) has not been written to stderr yet: a table of the last few, so a poll that meets the same refusal
+ * every second writes one line and a path whose reason changes writes again. */
+int chunk_raw_say_once(const char *path, int why)
+{
+    enum { SEEN = 16 };
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static struct {
+        char path[PATH_MAX];
+        int why;
+    } seen[SEEN];
+    static unsigned next;
+    int fresh = 1;
+    pthread_mutex_lock(&mu);
+    for (unsigned i = 0; i < SEEN; i++)
+        if (seen[i].why == why && strncmp(seen[i].path, path, PATH_MAX - 1) == 0) {
+            fresh = 0;
+            break;
+        }
+    if (fresh) {
+        snprintf(seen[next % SEEN].path, PATH_MAX, "%s", path);
+        seen[next % SEEN].why = why;
+        next++;
+    }
+    pthread_mutex_unlock(&mu);
+    return fresh;
+}
 
 #ifndef TSDB_RAW_DISK
 
@@ -910,8 +938,33 @@ static int raw_sys_read(const char *path, const cs_chunk_id *sys_id, char *buf, 
     cs_device *dev = NULL;
     char ebuf[256] = {0};
     iso_err rc = raw_open_cs_maybe_zoned(path, &oopts, &dev, ebuf, sizeof ebuf);
-    if (rc != ISO_OK)
+    if (rc != ISO_OK) {
+        /* A drive that is not a store yet (ISO_ERR_INVAL) is the normal answer for a blank new drive and says nothing:
+         * tsdbd asks every second while it waits for a replacement. The other errors name the path and the reason;
+         * without it a refused open (EACCES: the file mode, a systemd DevicePolicy, a cgroup device filter) reads as a
+         * broken drive ("I/O error"). Once per path and reason: a poll must not write a line a second. */
+        if (rc != ISO_ERR_INVAL) {
+            int e = 0; /* asked again: errno does not survive the open's own cleanup */
+            int pfd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+            if (pfd < 0)
+                e = errno;
+            else
+                close(pfd);
+            if (e == EACCES || e == EPERM) {
+                if (chunk_raw_say_once(path, e))
+                    fprintf(stderr, "tsdb: %s: %s (the service user needs read and write access to the device)\n",
+                            path, strerror(e));
+            } else if (ebuf[0] && chunk_raw_say_once(path, (int)rc) /* negative: never an errno */) {
+                /* The library's text for a blank or foreign drive ends in the advice of another product's tool
+                 * (`isod device init`, which erases the drive); ours is `tsdb disk init`. */
+                char *adv = strstr(ebuf, " Use `isod");
+                if (adv)
+                    *adv = 0;
+                fprintf(stderr, "tsdb: %s%s\n", ebuf, adv ? " (`tsdb disk init` formats a new drive)" : "");
+            }
+        }
         return rc == ISO_ERR_INVAL ? TSDB_ERR_NOTFOUND : map_iso_err(rc);
+    }
 
     uint32_t len = (uint32_t)cap;
     rc = cs_get(dev, sys_id, buf, &len);

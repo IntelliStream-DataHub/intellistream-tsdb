@@ -57,6 +57,7 @@ done
 grep -q "github.com/IntelliStream-DataHub/intellistream-tsdb" "$stage/README.dist" \
     || { echo "mkdist: README.dist does not say where the source is" >&2; exit 1; }
 "$(dirname "$0")/check-release-hooks.sh" "$b/tsdbd" "$b/tsdb" "$b/libtsdb.a" "$b/libtsdbclient.a"
+"$(dirname "$0")/check-third-party.sh" "$b/libtsdb.a" "$stage/THIRD-PARTY-NOTICES"
 if [ -f "$b/libtsdb.so" ]; then
     "$(dirname "$0")/check-release-hooks.sh" "$b/libtsdb.so"
 fi

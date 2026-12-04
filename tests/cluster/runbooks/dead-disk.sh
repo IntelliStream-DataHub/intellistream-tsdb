@@ -68,6 +68,9 @@ runbook_check() {
     grep -q 'marked destroyed for replacement' "$RUNBOOK_BLOCK_OUT" \
         || rb_die "missing 'marked destroyed for replacement' output in block"
 
+    grep -q 'complete; store retired' "$RUNBOOK_CLUSTER_DIR/n1/log" \
+        || rb_die "the server never logged that the drain finished ('store retired') before the disk was replaced"
+
     new_sid=$("$B/tsdb" disk show "$old_dir" | awk '$1 == "store_id:" { print $2 }')
     [ -n "$new_sid" ] && [ "$new_sid" != "$old_sid" ] \
         || rb_die "expected new store_id on $old_dir after disk replace (old=$old_sid new=${new_sid:-})"
