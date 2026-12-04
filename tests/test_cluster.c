@@ -19553,8 +19553,8 @@ static void scen_ecdegraded(void)
     int checked = ecd_check_ec_positions(L, num, 4, 2, want_pos);
     if (checked != nec)
         die("checked %d .ec files on leader, expected %d", checked, nec);
-    if (!log_has(L, "reconcile noted missing position"))
-        die("leader %d did not log sreconcile_note_missing after degraded settle", L);
+    /* the names are visible before the swap's directory sync, the note comes after it */
+    await_log(L, "reconcile noted missing position", 30000, "sreconcile_note_missing after a degraded settle");
     /* Verify a follower replica also applied the degraded .ec record with identical positions bitmap */
     int frep = -1;
     for (uint32_t k = 0; k < e.nrep && frep < 0; k++) {
@@ -31154,8 +31154,8 @@ static void scen_ecback(void)
             ntot);
     if (ecd_chunks_of(H, num) != n0_h)
         die("ecback: paused holder H has %d chunks (expected %d)", ecd_chunks_of(H, num), n0_h);
-    if (!log_has(L, "reconcile noted missing position"))
-        die("ecback: leader %d did not log sreconcile_note_missing", L);
+    /* the names are visible before the swap's directory sync, the note comes after it */
+    await_log(L, "reconcile noted missing position", 30000, "ecback: sreconcile_note_missing after a degraded settle");
 
     /* Record reconcile log baseline before SIGCONT. */
     uint64_t filled_before = 0, bytes_before = 0;
