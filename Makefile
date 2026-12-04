@@ -310,7 +310,7 @@ $(B)/test_crypto: tests/test_crypto.c tests/rfc7677.h $(B)/tsdb_crypto.o
 
 # The C client with its test hooks (tests/client_hooks.h), which libtsdbclient.a does not have; linked before
 # $(CLIB), so the archive's own tsdb_client.o is not pulled in.
-$(B)/tsdb_client_hooks.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_crypto.h include/tsdb_protocol.h \
+$(B)/tsdb_client_hooks.o: client/tsdb_client.c client/tsdb_client.h client/tsdb_crypto.h client/tsdb_rdma.h include/tsdb_protocol.h \
                           include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -DTSDBC_TEST_HOOKS -c -o $@ $<
 
@@ -1823,8 +1823,8 @@ $(B)/test_client: tests/test_client.c $(CLIB)
 
 # AUTO and ON against a server that accepts the RDMA upgrade while the queue pair never connects (stubs of the
 # tsdbc_rdma_* calls ahead of $(CLIB): no device needed)
-$(B)/test_client_rdma_fallback: tests/test_client_rdma_fallback.c client/tsdb_rdma.h include/tsdb_wire.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+$(B)/test_client_rdma_fallback: tests/test_client_rdma_fallback.c tests/client_hooks.h client/tsdb_rdma.h include/tsdb_wire.h $(B)/tsdb_client_hooks.o $(CLIB)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/tsdb_client_hooks.o $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 
 # the client's cache of opened devices on a fake HCA (includes client/tsdb_rdma.c; no device needed)
 $(B)/test_client_rdma_dev: tests/test_client_rdma_dev.c client/tsdb_rdma.c client/tsdb_rdma.h include/tsdb_wire.h $(B)/tsdb_crypto.o $(B)/rdma.flags

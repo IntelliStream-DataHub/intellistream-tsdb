@@ -32,9 +32,7 @@
 #endif
 #endif
 
-#ifdef TSDB_TEST_HOOKS
-extern int64_t tsdbc_test_rdma_retry_ms;
-#endif
+#include "client_hooks.h"
 
 static int failures;
 #define CHECK(c)                                                                                                       \
@@ -279,7 +277,6 @@ static void case_moved(void)
     CHECK(b.hellos == 2);
 }
 
-#ifdef TSDB_TEST_HOOKS
 /* AUTO, fell back at the connect, and once the pause is over a MOVED reconnect tries RDMA again: the connection that fell
  * back is a plain socket, but still an AUTO connection. */
 static void case_retry_later(void)
@@ -302,7 +299,6 @@ static void case_retry_later(void)
     }
     CHECK(c.upgrades == 1); /* the reconnect asked for the upgrade again (an OFF connection would not have) */
 }
-#endif
 
 static int run_child(const char *name, void (*fn)(void))
 {
@@ -332,9 +328,7 @@ int main(void)
     bad += run_child("rdma on: a fabric that fails is an error", case_on);
     bad += run_child("rdma auto: falls back to TCP", case_auto);
     bad += run_child("rdma auto: falls back after MOVED", case_moved);
-#ifdef TSDB_TEST_HOOKS
     bad += run_child("rdma auto: tries again after the pause", case_retry_later);
-#endif
     if (bad) {
         fprintf(stderr, "test_client_rdma_fallback: %d case(s) failed\n", bad);
         return 1;

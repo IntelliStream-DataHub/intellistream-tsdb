@@ -805,7 +805,7 @@ static int parse_node(const char *s, char *host, size_t cap, int *port)
  * queue pair fails to connect, no AUTO connection of this process tries RDMA for this long. mono_ms() value; 0 = no. */
 #define TSDBC_RDMA_RETRY_MS (5 * 60 * 1000)
 static int64_t g_rdma_off_until;
-#ifdef TSDB_TEST_HOOKS
+#ifdef TSDBC_TEST_HOOKS /* the tests' build of this file only, never libtsdbclient.a (tests/client_hooks.h) */
 int64_t tsdbc_test_rdma_retry_ms; /* tests/test_client_rdma_fallback.c: a short pause instead of five minutes */
 #define RDMA_RETRY_MS() (tsdbc_test_rdma_retry_ms ? tsdbc_test_rdma_retry_ms : (int64_t)TSDBC_RDMA_RETRY_MS)
 #else
