@@ -513,6 +513,49 @@ static void test_eio_damage(void)
     printf("  eio_damage (fault hook): ok\n");
 }
 
+/* 2b. A store that goes while the scrubber is inside it (a disk taken out, replaced or marked lost) stays until the scrubber
+ * has left it: it held no reference, so the backend freed the store under its reads (TSan: test_cluster diskout). The
+ * store's lock tells: still held while the scrubber is inside, free soon after it looked around. */
+static atomic_int gone_in, gone_go;
+static bool gone_pause(void *ctx, int store_idx)
+{
+    (void)ctx, (void)store_idx;
+    if (!atomic_exchange(&gone_in, 1))
+        while (!atomic_load(&gone_go))
+            usleep(1000);
+    return false;
+}
+
+static void test_store_gone(void)
+{
+    struct test_world w;
+    world_make(&w, "gone", 6, 16384, 2 * 16384 * 2);
+    struct rep_log rl = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    chunk_scrub_cfg cfg = {.store_idx = 0, .scrub_mb_s = 200, .scrub_out_count = 100, .pass_interval_ms = 50, .be = w.be,
+                           .on_damage = on_damage_rec, .is_paused = gone_pause, .ctx = &rl};
+    chunk_scrub *sc = chunk_scrub_start(chunk_be_store(w.be, 0), &cfg);
+    CHECK(sc != NULL, "gone: start");
+    for (int i = 0; i < 10000 && !atomic_load(&gone_in); i++)
+        usleep(1000);
+    CHECK(atomic_load(&gone_in), "gone: the scrubber did not get there");
+    CHECK(chunk_be_mark_lost(w.be, 0) == 0, "gone: mark_lost");
+    chunk_be_release_down(w.be, 0);
+    chunk_store *st = NULL;
+    int rc = chunk_store_open(w.spaths[0], NULL, &st);
+    CHECK(rc == CHUNK_ERR_BUSY, "gone: the store was let go of under the scrubber (open: %d, want BUSY)", rc);
+    atomic_store(&gone_go, 1);
+    for (int i = 0; i < 10000 && (rc = chunk_store_open(w.spaths[0], NULL, &st)) == CHUNK_ERR_BUSY; i++)
+        usleep(1000);
+    CHECK(rc == 0, "gone: the scrubber keeps the store it lost (open: %d)", rc);
+    chunk_store_close(st);
+    chunk_scrub_stats ss;
+    chunk_scrub_get_stats(sc, &ss);
+    CHECK(!ss.running && rl.count == 0, "gone: running=%d reports=%d", (int)ss.running, rl.count);
+    chunk_scrub_stop(sc);
+    world_free(&w);
+    printf("  store_gone: ok\n");
+}
+
 /* 3. Pace holds within 20% of scrub_mb_s, and pause halts scrubbing without post-pause burst. */
 static void test_pace_and_pause(void)
 {
@@ -1441,6 +1484,7 @@ int main(int argc, char **argv)
 
     test_flips_and_once();
     test_eio_damage();
+    test_store_gone();
     test_pace_and_pause();
     test_restart_resume();
     test_out_count_and_retry();

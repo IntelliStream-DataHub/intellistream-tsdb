@@ -9653,12 +9653,14 @@ int main(int argc, char **argv)
     if (cluster_on) {
         fwd_join(); /* the reserved workers of forwarded requests */
         fwd_cluster_free(); /* no worker can call into the forwarding links any more */
-        chunksrv_cluster_free(); /* nor into the chunk server; its stores are closed (the flocks released) */
+        bool links_ended = chunksrv_cluster_free(); /* nor into the chunk server; its stores are closed (the flocks released) */
         peerlink_set_rdma(NULL);
-        plr_cm_listener_close(rdma_cm_lis);
-        rdma_cm_lis = NULL;
-        for (int i = 0; i < rdma_npools; i++)
-            plr_pool_close(rdma_pools[i]);
+        if (links_ended) { /* beside a hung disk its links run on, and may be using the listener and the pools, or about to */
+            plr_cm_listener_close(rdma_cm_lis);
+            rdma_cm_lis = NULL;
+            for (int i = 0; i < rdma_npools; i++)
+                plr_pool_close(rdma_pools[i]);
+        }
         fwdr_tab_free(fwd_tab);
         fwd_tab = NULL;
     }

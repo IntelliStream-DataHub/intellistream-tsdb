@@ -161,7 +161,8 @@ struct chunksrv *chunksrv_open(const char *const *paths, int n, char *err, size_
  * flags (R13 r13-lmove: draining stores stay readable/deletable while new puts skip them). */
 struct chunksrv *chunksrv_open_ex(const char *const *paths, const int *prefs, const bool *draining, int n, char *err,
                                   size_t errlen);
-void chunksrv_close(struct chunksrv *cs); /* after chunksrv_unlisten */
+/* (close) false: a disk hangs, so its workers, the backend and the links were left running until the process ends. */
+bool chunksrv_close(struct chunksrv *cs); /* after chunksrv_unlisten */
 /* D11: every store that is open must name this cluster and node in its META; one that names another one, or none,
  * is refused with a line naming both (a disk moved between members or clusters): -1. */
 int chunksrv_check_owner(struct chunksrv *cs, const uint8_t cluster[16], uint32_t node, char *err, size_t errlen);
@@ -343,7 +344,7 @@ int chunksrv_cluster_start(const char *const *paths, int n, uint64_t rate, char 
 int chunksrv_cluster_start_ex(const char *const *paths, const int *prefs, const bool *draining, int n, uint64_t rate,
                               char *err, size_t errlen);
 void chunksrv_cluster_stop(void);         /* after cluster_stop: no socket is handed to the links any more */
-void chunksrv_cluster_free(void);         /* once tsdbd's workers are joined */
+bool chunksrv_cluster_free(void); /* once tsdbd's workers are joined; as chunksrv_close */
 struct chunksrv *chunksrv_cluster(void);  /* NULL until it serves */
 /* chunksrv_cluster() for a caller that is not one of tsdbd's workers (the engines' threads): held until
  * chunksrv_cluster_release, which chunksrv_cluster_free waits for; NULL (nothing held) until it serves and once freed */

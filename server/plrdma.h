@@ -180,7 +180,8 @@ struct plr_pool;
 /* Opens the device, checks RLIMIT_MEMLOCK against pool_bytes (a line naming both, ENOMEM), maps and registers the
  * region. NULL with a line in err on failure. */
 struct plr_pool *plr_pool_open(const struct plr_ops *ops, const struct plr_pool_cfg *cfg, char *err, size_t errlen);
-/* Every connection of the pool must be closed. */
+/* With a connection of the pool still open it does nothing but say so: the connection's thread goes on using the region
+ * and the slots. The call can be made again once it is closed. */
 void plr_pool_close(struct plr_pool *p);
 struct plr_pool_stats {
     uint32_t slots, free, lost; /* lost: kept out for good after a drain that did not finish */

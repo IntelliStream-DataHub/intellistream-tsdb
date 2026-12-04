@@ -33155,6 +33155,27 @@ static void scen_diskeio(void)
 }
 
 /* Helpers for R13 r13-dev (`diskout` scenario). */
+/* Server i measures how full the disk with this store id is (STATUS lists a disk once it has): without it there is no
+ * warning and no refusal of writes before the disk is full. */
+static void await_disk_measured(int i, const uint8_t store_id[16], const char *what)
+{
+    char hex[33], key[64];
+    chunk_oid_hex(store_id, hex);
+    snprintf(key, sizeof key, "\ndisk.%s.size_bytes=", hex);
+    tsdbc *c = client(i);
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        char *text = NULL;
+        int rc = tsdbc_status(c, &text);
+        bool ok = rc == 0 && strstr(text, key);
+        free(text);
+        if (ok)
+            break;
+        if (now_ms() - t0 > 20000)
+            die("%s: server %d has not measured disk %s 20 s after it was UP", what, i, hex);
+    }
+    tsdbc_close(c);
+}
+
 static int disk_meta_state(int srv, uint32_t node_id, const uint8_t store_id[16])
 {
     struct view vw;
@@ -33856,6 +33877,7 @@ static void scen_diskout(void)
     for (uint64_t t0 = now_ms(); disk_meta_state(0, ids[0], dm_nv_new.store_id) != META_STORE_UP; usleep(200000))
         if (now_ms() - t0 > 20000)
             die("diskout: replacement NVMe was not adopted UP within 20 s");
+    await_disk_measured(0, dm_nv_new.store_id, "diskout: the replacement NVMe");
 
     const uint8_t *nv_cur_sid = (nv_new_path == n0_nv0) ? dm_nv0.store_id : dm_nv1.store_id;
     char hex_nv_cur[33];

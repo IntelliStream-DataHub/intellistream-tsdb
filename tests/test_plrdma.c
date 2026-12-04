@@ -348,6 +348,27 @@ static void test_basic(void)
     rig_down(&r, "basic");
 }
 
+/* A pool closed under its connections stays: they go on, and the close after them works (TSan: a server that stopped beside
+ * a hung disk closed the pools and left the links' threads to hand slots back into freed memory). */
+static void test_poolbusy(void)
+{
+    struct rig r;
+    rig_up(&r, 100, 2000);
+    struct plink *la = link_of(r.a, 2), *lb = link_of(r.b, 1);
+    CHECK(la && lb);
+    plr_pool_close(r.pa);
+    plr_pool_close(r.pb);
+    if (la && lb) {
+        uint64_t na = 0, nb = 0, s1 = 7, s2 = 11;
+        send_frames(la, &na, 100, &s1);
+        send_frames(lb, &nb, 100, &s2);
+        CHECK(WAIT_FOR(atomic_load(&r.a->in) == 100 && atomic_load(&r.b->in) == 100, 20000));
+        CHECK(atomic_load(&r.a->bad) == 0 && atomic_load(&r.b->bad) == 0);
+    }
+    rig_down(&r, "poolbusy"); /* closes the pools for good */
+    printf("  poolbusy: ok\n");
+}
+
 /* b reads nothing; a sends until held back. For 10 x dead_ms neither side counts the other dead: b PINGs on data
  * credits a returns by CREDIT, on control credits b posts again although paused. Then everything arrives. */
 static void test_pause(void)
@@ -3160,7 +3181,7 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*fn)(void);
-    } cases[] = {{"ep", test_ep},             {"pool", test_pool},         {"basic", test_basic},
+    } cases[] = {{"ep", test_ep},             {"pool", test_pool},         {"basic", test_basic}, {"poolbusy", test_poolbusy},
                  {"pause", test_pause},       {"storm", test_storm},       {"written", test_written},
                  {"qperr", test_qperr},       {"asym", test_asym},         {"anchor", test_anchor},
                  {"wakeup", test_wakeup},     {"errors", test_errors},     {"upgrade", test_upgrade},

@@ -721,15 +721,15 @@ struct chunksrv *chunksrv_open(const char *const *paths, int n, char *err, size_
     return chunksrv_open_ex(paths, NULL, NULL, n, err, errlen);
 }
 
-void chunksrv_close(struct chunksrv *cs)
+bool chunksrv_close(struct chunksrv *cs)
 {
     if (!cs)
-        return;
+        return true;
     chunksrv_scrub_stop(cs);
     if (cs->listening)
         chunksrv_unlisten(cs);
     if (cs->leaked_stalled)
-        return; /* detached hung-disk workers still reference cs/be/pl until process exit */
+        return false; /* detached hung-disk workers still reference cs/be/pl until process exit */
     if (cs->be)
         chunk_be_close(cs->be);
     for (int i = 0; cs->paths && i < cs->n; i++)
@@ -744,6 +744,7 @@ void chunksrv_close(struct chunksrv *cs)
     for (size_t i = 0; i < 64; i++)
         pthread_mutex_destroy(&cs->rel_mu[i]);
     free(cs);
+    return true;
 }
 
 chunk_backend *chunksrv_backend(struct chunksrv *cs) { return cs->be; }
@@ -930,15 +931,17 @@ void chunksrv_scrub_reconcile(struct chunksrv *cs)
 
     for (int i = 0; i < ns; i++) {
         chunk_store *raw = chunk_be_raw_store(cs->be, i);
-        chunk_store *open_st = chunk_be_store(cs->be, i);
+        chunk_store *open_st = chunk_be_store_ref(cs->be, i); /* kept until the scrubber has its own */
 
         pthread_mutex_lock(&cs->smu);
         if (!cs->scrub_enabled) {
             pthread_mutex_unlock(&cs->smu);
+            chunk_store_unref(open_st);
             return;
         }
         chunk_store *cur_st = cs->scrub_st[i];
-        bool retired = cur_st != NULL && raw != cur_st;
+        /* An exited scrubber holds its store no longer, so another store may have the same address: its exit says it as well */
+        bool retired = cur_st != NULL && (raw != cur_st || (cs->scrubs[i] && chunk_scrub_exited(cs->scrubs[i])));
         bool need_start = (cur_st == NULL || retired) && open_st != NULL;
         chunk_scrub *old_sc = NULL;
         struct chunksrv_scrub_cfg cfg_copy = cs->scrub_cfg;
@@ -965,8 +968,10 @@ void chunksrv_scrub_reconcile(struct chunksrv *cs)
                 .ctx = cs,
             };
             chunk_scrub *nsc = chunk_scrub_start(open_st, &scfg);
-            if (!nsc)
+            if (!nsc) {
+                chunk_store_unref(open_st);
                 continue;
+            }
             pthread_mutex_lock(&cs->smu);
             if (cs->scrub_enabled && cs->scrub_st[i] == NULL && chunk_be_raw_store(cs->be, i) == open_st) {
                 cs->scrubs[i] = nsc;
@@ -979,6 +984,7 @@ void chunksrv_scrub_reconcile(struct chunksrv *cs)
             if (nsc)
                 chunk_scrub_stop(nsc);
         }
+        chunk_store_unref(open_st);
     }
 }
 

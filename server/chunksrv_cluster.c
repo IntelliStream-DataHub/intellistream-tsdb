@@ -853,7 +853,7 @@ struct chunksrv *chunksrv_cluster_hold(void)
 
 void chunksrv_cluster_release(void) { atomic_fetch_sub(&holders, 1); }
 
-void chunksrv_cluster_free(void)
+bool chunksrv_cluster_free(void)
 {
     atomic_store(&G.pub, NULL);
     while (atomic_load(&holders) > 0) { /* a call in flight ends by its deadline at the latest */
@@ -866,9 +866,10 @@ void chunksrv_cluster_free(void)
         if (chunksrv_backend(G.cs))
             chunk_be_set_ioerr_cb(chunksrv_backend(G.cs), NULL, NULL);
     }
-    chunksrv_close(G.cs); /* tsdbd's workers are joined, and no holder is left; unlistens first */
+    bool ended = chunksrv_close(G.cs); /* tsdbd's workers are joined, and no holder is left; unlistens first */
     G.cs = NULL;
     G.checked = 0;
+    return ended;
 }
 
 int chunksrv_cluster_closes(void) { return atomic_load(&closes); }

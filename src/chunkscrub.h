@@ -105,8 +105,11 @@ typedef struct chunk_scrub_stats {
 
 typedef struct chunk_scrub chunk_scrub;
 
-/* Starts a background scrub thread for `st` (st must outlive chunk_scrub_stop). Returns NULL on failure. */
+/* Starts a background scrub thread for `st`, which it takes a reference on (the caller's must hold until this returns) and
+ * drops when the thread ends: at the stop, or once cfg->be has another store, or none, in the slot. NULL on failure. */
 chunk_scrub *chunk_scrub_start(chunk_store *st, const chunk_scrub_cfg *cfg);
+/* The thread has ended by itself: its store is gone from the backend, or about to be. */
+bool chunk_scrub_exited(chunk_scrub *sc);
 
 /* Stops and joins the scrub thread, persisting final advisory SCRUB progress, and frees `sc`. Safe on NULL. */
 void chunk_scrub_stop(chunk_scrub *sc);

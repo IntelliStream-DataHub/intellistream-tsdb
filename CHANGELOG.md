@@ -60,6 +60,15 @@ position `P` are not carried over, so nothing may write after it; keep the old d
   4,096 rows in an active memtable now grow in 96 KiB chunks (`MT_CHUNKED_LG`) instead of doubling a single contiguous
   allocation, cutting worst-case `mt_add` tail latency from 298.5 ms to 0.19 ms.
 
+- **A replaced disk is measured at once.** After `tsdb cluster disk replace` the server kept looking for the old disk and did
+  not measure how full the new one was until a restart: no `filling` or `move_needed` warning, and no refusal of writes at
+  `young_high_pct`, so that a volume on it could run into a full disk, which stops its engine. A disk that was missing at the
+  start of the server and came later was not measured either.
+- **The chunk scrubber holds the store it reads.** A disk taken out, replaced or declared destroyed while its scrubber was
+  reading had its store freed under it (a use after free). A replacement on the same raw device now waits for the scrubber to
+  leave.
+- **A stop beside a hung disk keeps the RDMA memory that is in use.** The chunk server's links are left running then, and their
+  memory pool was freed under them (a use after free at the very end of the process).
 - **Rolling upgrades, compat triple, and maintenance-window preflight (`P1`, `P2`; `src/compat_triple.h`,
   `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/bkexport.[ch]`, `tools/dump.c`,
   `tools/check-compat.sh`).**

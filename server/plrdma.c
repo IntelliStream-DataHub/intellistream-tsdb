@@ -344,8 +344,13 @@ void plr_pool_close(struct plr_pool *p)
 {
     if (!p)
         return;
-    if (p->conns)
-        fprintf(stderr, "peerlink: rdma: the pool closed with %u connections open\n", (unsigned)p->conns);
+    pthread_mutex_lock(&p->mu);
+    uint32_t open = (uint32_t)p->conns;
+    pthread_mutex_unlock(&p->mu);
+    if (open) { /* a server that stops beside a hung disk leaves the chunk server's links running (chunksrv_close) */
+        fprintf(stderr, "peerlink: rdma: %u connections are still open: their pool stays until the process ends\n", open);
+        return;
+    }
     p->ops->dereg(p->mr);
     p->ops->dev_close(p->dev);
     munmap(p->base, p->bytes);

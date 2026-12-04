@@ -59,7 +59,8 @@ struct scrub_vec {
 };
 
 struct chunk_scrub {
-    chunk_store *st;
+    chunk_store *st; /* a reference of its own (the thread drops it when it ends): the backend may let go of a store that went
+                      * down, is replaced or marked lost while the thread reads it */
     int dirfd; /* independent open file description of store root so SCRUB fsync never consumes st->dirfd errors */
     chunk_scrub_cfg cfg;
 
@@ -1005,9 +1006,13 @@ static void *scrub_main(void *arg)
             scrub_wait_until_due(sc, lp);
         }
     }
+    chunk_store *st = sc->st;
+    sc->st = NULL;
     pthread_mutex_lock(&sc->mu);
-    sc->exited = true;
+    sc->exited = true; /* before the store goes: its address may be another store's right after (chunksrv_scrub_reconcile) */
     pthread_mutex_unlock(&sc->mu);
+    chunk_store_unref(st); /* here, not in chunk_scrub_stop: a disk that comes back is opened again, and the store's lock is
+                            * free only once its last user is gone */
     return NULL;
 }
 
@@ -1020,7 +1025,7 @@ chunk_scrub *chunk_scrub_start(chunk_store *st, const chunk_scrub_cfg *cfg)
     chunk_scrub *sc = calloc(1, sizeof *sc);
     if (!sc)
         return NULL;
-    sc->st = st;
+    sc->st = chunk_store_ref(st);
     sc->dirfd = -1;
     int sfd = chunk_store_dirfd(st);
     if (sfd >= 0) {
@@ -1049,6 +1054,7 @@ chunk_scrub *chunk_scrub_start(chunk_store *st, const chunk_scrub_cfg *cfg)
             close(sc->dirfd);
         pthread_cond_destroy(&sc->cv);
         pthread_mutex_destroy(&sc->mu);
+        chunk_store_unref(sc->st);
         free(sc);
         return NULL;
     }
@@ -1076,6 +1082,14 @@ void chunk_scrub_stop(chunk_scrub *sc)
     pthread_cond_destroy(&sc->cv);
     pthread_mutex_destroy(&sc->mu);
     free(sc);
+}
+
+bool chunk_scrub_exited(chunk_scrub *sc)
+{
+    pthread_mutex_lock(&sc->mu);
+    bool r = sc->exited;
+    pthread_mutex_unlock(&sc->mu);
+    return r;
 }
 
 void chunk_scrub_pause_begin(chunk_scrub *sc)

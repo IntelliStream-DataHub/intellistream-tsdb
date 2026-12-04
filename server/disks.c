@@ -4274,8 +4274,13 @@ static void disk_usage_sample_one(struct disk_usage_worker *w)
     if (G.started && w->disk_idx >= 0 && w->disk_idx < G.ndisks) {
         const struct disk_entry *d = &G.disks[w->disk_idx];
         /* E57 / r13-fault: NEVER touch a missing, DOWN, probe-down, or io-down disk. */
-        if (d->present && d->path[0] && d->state == META_STORE_UP && !d->io_down && !d->probe_down &&
-            memcmp(d->meta.store_id, w->store_id, 16) == 0) {
+        if (d->present && d->path[0] && d->state == META_STORE_UP && !d->io_down && !d->probe_down) {
+            /* whichever disk is there now: one adopted in the place of another (disk replace) has an id, and maybe a kind,
+             * of its own. A sampler that kept to the first one left it unmeasured until a restart: no warning, and no
+             * refusal of writes before it was full. */
+            memcpy(w->store_id, d->meta.store_id, 16);
+            snprintf(w->path, sizeof w->path, "%s", d->path);
+            snprintf(w->chunks_path, sizeof w->chunks_path, "%s", d->chunks_path);
             allow_shared = G.allow_shared;
             has_chunks = d->has_chunks;
             chunk_slot = d->chunk_slot;
@@ -4616,7 +4621,7 @@ int disk_usage_start(tsdb *db, const struct disk_usage_hooks *hooks)
 
     for (int i = 0; i < G.ndisks && G.nusage_workers < DISKS_MAX; i++) {
         const struct disk_entry *d = &G.disks[i];
-        if (!d->present || !d->path[0])
+        if (!d->path[0]) /* one that is away now as well: it may come back, or another in its place */
             continue;
         struct disk_usage_worker *w = calloc(1, sizeof *w);
         if (!w)
@@ -5516,6 +5521,14 @@ static void *disks_replace_main(void *arg)
                     d->usage_full = 0;
                     d->usage_chunk_full = 0;
                     d->usage_chunk_rb_full = 0;
+                    /* what was seen of the old disk says nothing about this one: its 7-day peak is a reserve kept free of
+                     * chunks, which can be all of a smaller disk */
+                    d->usage_fs_overhead = 0;
+                    d->usage_peak_7d = 0;
+                    memset(d->peak_hour_val, 0, sizeof d->peak_hour_val);
+                    memset(d->peak_hour_stamp, 0, sizeof d->peak_hour_stamp);
+                    d->has_chunks = 0;
+                    d->chunks_path[0] = '\0';
                     int has_cap = 0;
                     for (int j = 0; j < G.ndisks; j++)
                         if (G.disks[j].state != META_STORE_DESTROYED && G.disks[j].effective_class == DISK_CLASS_HDD)
@@ -5559,7 +5572,24 @@ static void *disks_replace_main(void *arg)
                     }
                     /* Open and raise fences OFF chunksrv_cluster_hold(), then take hold only to install. */
                     chunk_store *ns = NULL;
-                    if (chunk_store_prepare_attach(cpath, new_dm.store_id, vols, eps, nv, &ns) == 0) {
+                    int arc = 0;
+                    /* BUSY: on the same raw device the old store's last user (its scrubber) is on its way out; nothing
+                     * tries this again later, as the disk counts as adopted */
+                    for (int tries = 0; tries < 200; tries++) {
+                        if ((arc = chunk_store_prepare_attach(cpath, new_dm.store_id, vols, eps, nv, &ns)) != CHUNK_ERR_BUSY)
+                            break;
+                        struct timespec ts = {0, 50 * 1000000L};
+                        nanosleep(&ts, NULL);
+                        pthread_mutex_lock(&g_mu);
+                        bool live = G.started && G.worker_gen == my_gen;
+                        pthread_mutex_unlock(&g_mu);
+                        if (!live)
+                            break;
+                    }
+                    if (arc != 0)
+                        fprintf(stderr, "tsdbd: disks: the chunk store of replacement disk %s does not open: %s\n", todo[a].path,
+                                arc == CHUNK_ERR_BUSY ? "it is open elsewhere" : tsdb_strerror(arc));
+                    if (arc == 0) {
                         struct chunksrv *cs = chunksrv_cluster_hold();
                         if (cs) {
                             chunk_backend *be = chunksrv_backend(cs);
@@ -5581,6 +5611,7 @@ static void *disks_replace_main(void *arg)
                     free(eps);
                 }
                 disk_probe_set_up(di);
+                disk_usage_kick(); /* where it has room is known before the first volume is placed there */
                 char nhex[33];
                 chunk_oid_hex(new_dm.store_id, nhex);
                 fprintf(stderr, "tsdbd: disks: adopted replacement disk %s (new store %s, class %s)\n", todo[a].path,
