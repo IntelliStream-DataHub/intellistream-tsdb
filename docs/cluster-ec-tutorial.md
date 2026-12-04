@@ -198,7 +198,7 @@ tsdb disk list /srv/tsdb/nvme0 \
 ```
 
 - Raw block devices are auto-detected (no `--raw` flag needed for `/dev/...` block devices) and refuse to overwrite an existing filesystem or chunkstore signature unless `--force` is passed.
-- Always reference raw drives via persistent `/dev/disk/by-id/...` paths and grant the `tsdb` service user read/write permission (mode `0660` via udev). The shipped systemd unit lets `tsdbd` open SATA/SAS, NVMe, LVM and virtio disks (`DeviceAllow=block-sd`, `block-blkext`, `block-device-mapper`, `block-virtblk`); for another kind of device add `DeviceAllow=/dev/disk/by-id/... rw` in a drop-in. A refused open shows up as `Permission denied` in the `tsdbd` log.
+- Always reference raw drives via persistent `/dev/disk/by-id/...` paths and grant the `tsdb` service user read/write permission (mode `0660` via udev). The shipped systemd unit lets `tsdbd` open SATA/SAS, NVMe, LVM and virtio disks (`DeviceAllow=block-sd`, `block-blkext`, `block-device-mapper`, `block-virtblk`); for another kind of device add `DeviceAllow=/dev/disk/by-id/... rw` in a drop-in. A refused open shows up as `Operation not permitted` (or `Permission denied` when the file mode refuses it) in the `tsdbd` log.
 
 ### 2. Distribute the Cluster Secret & Start `tsdbd`
 

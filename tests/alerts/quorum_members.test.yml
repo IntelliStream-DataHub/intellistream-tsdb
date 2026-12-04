@@ -34,6 +34,9 @@ tests:
         values: '0x1 1x12'
       - series: 'tsdb_cluster_member_state{job="tsdb",instance="db1",node="3"}'
         values: '0x14'
+      # A fail-stopped server: DOWN for 2 minutes (failstop_out_s), then OUT (3) for good.
+      - series: 'tsdb_cluster_member_state{job="tsdb",instance="db1",node="4"}'
+        values: '0x4 1x1 3x9'
 
     alert_rule_test:
       # TsdbClusterQuorumLost (for: 1m): quiet at 4m and 5m (before for:), fires at 6m on db1 only.
@@ -106,6 +109,28 @@ tests:
               instance: db1
               node: "2"
             exp_annotations:
-              summary: "tsdb cluster member 2 is DOWN"
-              description: "Cluster member 2 has been in state DOWN (1) in the metadata Raft leader view for 5 minutes. Automatic OUT and rebuilds start after rebuild_after_s (1800s default) unless held."
+              summary: "tsdb cluster member 2 is DOWN or OUT"
+              description: "Cluster member 2 has been in state DOWN (1) or OUT (3) in the metadata Raft leader view for 5 minutes. A server that fail-stopped goes OUT after failstop_out_s (60s default), any other after rebuild_after_s (1800s default) unless held; the alert keeps firing through that change and stays until the member is replaced or destroyed."
+              runbook: "docs/cluster-operations.md#alert-member-down"
+      # Node 4 was DOWN for 2 minutes and OUT afterwards: the alert keeps firing over the change and has fired at 13m.
+      - eval_time: 13m
+        alertname: TsdbMemberDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              node: "2"
+            exp_annotations:
+              summary: "tsdb cluster member 2 is DOWN or OUT"
+              description: "Cluster member 2 has been in state DOWN (1) or OUT (3) in the metadata Raft leader view for 5 minutes. A server that fail-stopped goes OUT after failstop_out_s (60s default), any other after rebuild_after_s (1800s default) unless held; the alert keeps firing through that change and stays until the member is replaced or destroyed."
+              runbook: "docs/cluster-operations.md#alert-member-down"
+          - exp_labels:
+              severity: ticket
+              job: tsdb
+              instance: db1
+              node: "4"
+            exp_annotations:
+              summary: "tsdb cluster member 4 is DOWN or OUT"
+              description: "Cluster member 4 has been in state DOWN (1) or OUT (3) in the metadata Raft leader view for 5 minutes. A server that fail-stopped goes OUT after failstop_out_s (60s default), any other after rebuild_after_s (1800s default) unless held; the alert keeps firing through that change and stays until the member is replaced or destroyed."
               runbook: "docs/cluster-operations.md#alert-member-down"

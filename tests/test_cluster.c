@@ -26807,6 +26807,12 @@ static void scen_progress(void)
         view_free(&v);
         if (sk < 2 || so == 0)
             continue;
+        /* The rows went into days of 2024: the keys have been waiting for seconds, never as long as the partitions are
+         * old (a backfill must not read as a settle stalled for two years). */
+        if (so >= 600)
+            die("progress: settle backlog says the oldest key waited %" PRIu64
+                " s after seconds of waiting: it counts the age of the partition, not the wait",
+                so);
         metrics_get(mports[EL], mbuf, sizeof mbuf);
         int64_t mk = -1, mo = -1;
         if (metrics_find_i64(mbuf, k_skeys, &mk) && metrics_find_i64(mbuf, k_sold, &mo) && mk >= 2 && mo > 0) {
@@ -33169,6 +33175,15 @@ static void scen_diskout(void)
     }
     unlink(ctl);
 
+    char ctl3[104];
+    int unlink_ctl3 = 0;
+    if ((size_t)snprintf(ctl3, sizeof ctl3, "%s/ofs3.ctl", base) >= sizeof ctl3 - 4) {
+        snprintf(ctl3, sizeof ctl3, "/tmp/tsdb-do3-%d.ctl", (int)getpid());
+        unlink_ctl3 = 1;
+    }
+    unlink(ctl3);
+    static char pe3[PATH_MAX * 2 + 256];
+
     static char xa[ND][PATH_MAX * 4 + 256];
     static char pe0[PATH_MAX * 2 + 256];
     for (int i = 0; i < ND; i++) {
@@ -33195,6 +33210,13 @@ static void scen_diskout(void)
             penv[i] = "TSDB_CHUNKSCRUB_TEST=interval_ms=200,mb_s=50";
         if (i == 2) /* a drain that cannot finish in this test: `disk replace` must refuse it, `--force` must not */
             penv[i] = "TSDB_DRAIN_RATE_BPS=4096";
+        if (i == 3) { /* a drain that cannot finish, and a drive that then fails (outagefs eio) in the last step */
+            snprintf(pe3, sizeof pe3,
+                     "LD_PRELOAD=%s OUTAGEFS_ROOTS=%s OUTAGEFS_CTL=%s "
+                     "TSDBD_TEST_HEALTH=read=250,write=350,recover=800,fast=400 TSDB_DRAIN_RATE_BPS=4096",
+                     so, peer_hd[3], ctl3);
+            penv[i] = pe3;
+        }
     }
 
     int mports[ND] = {0};
@@ -33219,6 +33241,9 @@ static void scen_diskout(void)
     for (uint64_t t0 = now_ms(); outagefs_cmd(ctl, "state", cout, sizeof cout) != 0; usleep(50000))
         if (now_ms() - t0 > 10000)
             die("diskout: outagefs control socket %s not ready", ctl);
+    for (uint64_t t0 = now_ms(); outagefs_cmd(ctl3, "state", cout, sizeof cout) != 0; usleep(50000))
+        if (now_ms() - t0 > 10000)
+            die("diskout: outagefs control socket %s not ready", ctl3);
 
     char p0[META_ADDR_MAX], args[1024], out[4096];
     peer_of(0, p0, sizeof p0);
@@ -33690,11 +33715,52 @@ static void scen_diskout(void)
     }
     printf("  8. r12-chunk damage (%d > scrub_out_count=1) triggered immediate STORE_STATE OUT on n1\n", corrupted);
 
+    /* ---- 9. A drive that fails while its OUT store drains has nothing left to drain: `disk replace` must go through
+     *         without --force (it refused for ever, naming a log line that cannot come) ---- */
+    char hex_n3_hd[33];
+    disk_meta dm_n3_hd;
+    if (disk_load(peer_hd[3], &dm_n3_hd) != 0)
+        die("diskout: disk_load n3 hd failed");
+    chunk_oid_hex(dm_n3_hd.store_id, hex_n3_hd);
+    if (count_chunk_files_in(peer_hd[3], ec_num) == 0)
+        die("diskout: no chunks on n3 hd to drain");
+    snprintf(args, sizeof args, "cluster disk out %s %" PRIu32 " %s --secret-file %s", p0, ids[3], hex_n3_hd,
+             secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked out"))
+        die("diskout: disk out n3 hd failed:\n%s", out);
+    snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --secret-file %s", p0, ids[3], hex_n3_hd,
+             secret_path);
+    /* Only once the node drains: a drive that fails before the node applied the OUT is never marked draining, and that
+     * is not the case this step is about. */
+    for (uint64_t t0 = now_ms();; usleep(20000)) {
+        if (cli_run(args, NULL, out, sizeof out) == 0 || !strstr(out, "--force"))
+            die("diskout: `disk replace` of n3 hd while it drains was not refused:\n%s", out);
+        if (strstr(out, "draining its chunks"))
+            break;
+        if (now_ms() - t0 > 30000)
+            die("diskout: n3 did not report its OUT store as draining in 30 s:\n%s", out);
+    }
+    snprintf(cmd, sizeof cmd, "eio %s", peer_hd[3]);
+    if (outagefs_cmd(ctl3, cmd, cout, sizeof cout) != 0)
+        die("diskout: outagefs '%s' failed: %s", cmd, cout);
+    snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --secret-file %s", p0, ids[3], hex_n3_hd,
+             secret_path);
+    for (uint64_t t0 = now_ms();; usleep(1000000)) {
+        if (cli_run(args, NULL, out, sizeof out) == 0 && strstr(out, "marked destroyed for replacement"))
+            break;
+        if (now_ms() - t0 > 60000)
+            die("diskout: 60 s after the drive of n3 hd failed `disk replace` still refuses it (no drain can go on):\n%s",
+                out);
+    }
+    printf("  9. n3 hd failed while it drained: `disk replace` accepted it without --force\n");
+
     tsdbc_close(ce);
     tsdbc_close(ct);
     stop_all();
     if (unlink_ctl)
         unlink(ctl);
+    if (unlink_ctl3)
+        unlink(ctl3);
 #endif
 }
 
@@ -36831,6 +36897,30 @@ static void scen_diskfill(void)
     snprintf(ubuf, sizeof ubuf, "%s phantom 0 %" PRIu64 "\n", hex_h, ph_ch80);
     write_usage_file(u0, ubuf);
     await_disk_section(0, ids[0], "warn=chunk_full", 1, 10000, "diskfill d0h warn=chunk_full");
+    {
+        /* The alert on "chunk stores full within 7 days" compares with the mark, so /metrics must carry it: the 3-node
+         * mark is 95% x (1 - 1/3) = 63.3% of the disk, and the store is full now. */
+        char key_mark[160], key_full[160];
+        snprintf(key_mark, sizeof key_mark, "\ntsdb_chunk_fill_mark_bytes{store=\"%s\",class=\"hdd\"} ", hex_h);
+        snprintf(key_full, sizeof key_full, "\ntsdb_chunk_store_full{store=\"%s\",class=\"hdd\"} ", hex_h);
+        int64_t mark_b = -1, full_g = -1;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(100000)) {
+            metrics_get(mport0, mbuf, sizeof mbuf);
+            if (metrics_find_i64(mbuf, key_mark, &mark_b) && metrics_find_i64(mbuf, key_full, &full_g) && full_g == 1)
+                break;
+        }
+        if (full_g != 1)
+            die("diskfill: tsdb_chunk_store_full of d0h is %" PRId64 " past the fill mark, want 1", full_g);
+        if (mark_b < hdd_size * 55 / 100 || mark_b > hdd_size * 70 / 100)
+            die("diskfill: tsdb_chunk_fill_mark_bytes of d0h is %" PRId64 " of a %" PRId64
+                " byte disk, want about 63.3%%",
+                mark_b, hdd_size);
+        /* A disk that serves no chunks has no mark. */
+        char key_nomark[160];
+        snprintf(key_nomark, sizeof key_nomark, "\ntsdb_chunk_fill_mark_bytes{store=\"%s\",class=\"nvme\"} ", full_hex);
+        if (strstr(mbuf, key_nomark))
+            die("diskfill: a log-only nvme disk exports tsdb_chunk_fill_mark_bytes");
+    }
 
     const int64_t day_cf = day0 + 5 * part_step;
     {
@@ -36917,6 +37007,49 @@ static void scen_diskfill(void)
     }
     printf("  real fill: %" PRIu64 " real rows hit TSDB_WHY_FULL before %" PRIu64 " B cap (0 ENOSPC), all read back\n",
            real_acked, cap_bytes);
+
+#ifdef TSDB_EC
+    /* 6. A full chunk store the operator took out must stop counting: `tsdb_chunk_store_full` stays 1 otherwise and the
+     *    7-day capacity alert holds its ticket open although the disk is gone. d0h is full again, then out and replaced. */
+    {
+        char p0[META_ADDR_MAX], args[PATH_MAX * 2 + 512], out[4096];
+        peer_of(0, p0, sizeof p0);
+        snprintf(ubuf, sizeof ubuf, "%s phantom 0 %" PRIu64 "\n", hex_h, ph_ch80);
+        write_usage_file(u0, ubuf);
+        char key_full[160], key_mark[160], key_chunks[160];
+        snprintf(key_full, sizeof key_full, "\ntsdb_chunk_store_full{store=\"%s\",class=\"hdd\"} ", hex_h);
+        snprintf(key_mark, sizeof key_mark, "\ntsdb_chunk_fill_mark_bytes{store=\"%s\",class=\"hdd\"} ", hex_h);
+        snprintf(key_chunks, sizeof key_chunks, "\ntsdb_disk_bytes{store=\"%s\",class=\"hdd\",use=\"chunks\"} ", hex_h);
+        int64_t full_g = -1, tmp = -1;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(100000)) {
+            metrics_get(mport0, mbuf, sizeof mbuf);
+            if (metrics_find_i64(mbuf, key_full, &full_g) && full_g == 1)
+                break;
+        }
+        if (full_g != 1)
+            die("diskfill: d0h is not reported full again before it is taken out (%" PRId64 ")", full_g);
+        snprintf(args, sizeof args, "cluster disk out %s %" PRIu32 " %s --secret-file %s", p0, ids[0], hex_h,
+                 secret_path);
+        if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked out"))
+            die("diskfill: disk out d0h failed:\n%s", out);
+        snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --force --secret-file %s", p0, ids[0],
+                 hex_h, secret_path);
+        if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked destroyed for replacement"))
+            die("diskfill: disk replace d0h failed:\n%s", out);
+        for (uint64_t t0 = now_ms();; usleep(250000)) {
+            metrics_get(mport0, mbuf, sizeof mbuf);
+            if (!metrics_find_i64(mbuf, key_full, &tmp) && !metrics_find_i64(mbuf, key_mark, &tmp) &&
+                !metrics_find_i64(mbuf, key_chunks, &tmp))
+                break;
+            if (now_ms() - t0 > 20000)
+                die("diskfill: 20 s after d0h was destroyed /metrics still has it as a chunk store: %s%s%s",
+                    metrics_find_i64(mbuf, key_full, &tmp) ? "tsdb_chunk_store_full " : "",
+                    metrics_find_i64(mbuf, key_mark, &tmp) ? "tsdb_chunk_fill_mark_bytes " : "",
+                    metrics_find_i64(mbuf, key_chunks, &tmp) ? "tsdb_disk_bytes{use=chunks}" : "");
+        }
+        printf("  a full chunk store taken out and destroyed left /metrics (store_full, fill mark, chunk bytes)\n");
+    }
+#endif
 
     tsdbc_close(c1);
     tsdbc_close(c2);

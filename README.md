@@ -587,8 +587,9 @@ prints the commands.
 #### Redundancy modes and sizing
 
 Cluster volumes choose between 3-way replication (`replicas=3`) and Reed-Solomon erasure coding (`ec=4+2`, `ec=8+2`,
-`ec=8+4`, `ec=16+4`; `tsdb cluster init` picks `ec=4+2` automatically at 7+ storage-capable servers, otherwise
-`replicas=3`). Settled steady-state disk usage on the 100M-row mixed 7-sensor cluster benchmark (`1.407 B/row` single-copy
+`ec=8+4`, `ec=16+4`). `tsdb cluster init` sets only the default replication (3); an erasure-coded volume is asked for
+per volume with `tsdb cluster volume add PEER NAME --redundancy ec=K+M` (`ec=4+2` is recommended from 7 storage-capable
+servers). Settled steady-state disk usage on the 100M-row mixed 7-sensor cluster benchmark (`1.407 B/row` single-copy
 compressed `.part`, vs `12 B/row` raw):
 
 - **`replicas=3`** (min 3 / recommended 4 servers, survives 2 losses): **4.22 B/row** (**1.00x** of `replicas=3`, **2.84x** vs 12 B raw).

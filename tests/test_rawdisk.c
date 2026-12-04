@@ -114,6 +114,46 @@ static int run_cmd_capture(const char *cmd, char *out, size_t cap)
 
 /* ---------------------------------------------------------------- 1. disk_init_raw, bind, rebind, CLI */
 
+static int copy_file(const char *from, const char *to)
+{
+    char cmd[2 * PATH_MAX + 32], out[256];
+    snprintf(cmd, sizeof cmd, "cp '%s' '%s' 2>&1", from, to);
+    return run_cmd_capture(cmd, out, sizeof out);
+}
+
+/* stderr into a file for a call, to see what the library writes. */
+static int stderr_to_file(const char *path)
+{
+    fflush(stderr);
+    int saved = dup(2);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK(saved >= 0 && fd >= 0);
+    dup2(fd, 2);
+    close(fd);
+    return saved;
+}
+
+static void stderr_restore(int saved)
+{
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+}
+
+/* Bytes of PATH read into BUF (NUL-terminated), -1 when it cannot be read. */
+static long read_whole(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n < 0)
+        return -1;
+    buf[n] = 0;
+    return (long)n;
+}
+
 static void test_disk_meta_and_cli(void)
 {
     char img[PATH_MAX + 64];
@@ -215,8 +255,46 @@ static void test_disk_meta_and_cli(void)
         CHECK(strstr(out, "Permission denied") != NULL);
         CHECK(chmod(img2, 0600) == 0);
         CHECK(disk_load(img2, &loaded) == 0);
+        /* tsdbd polls a destroyed store's path once a second until its replacement is initialised: the refusal is
+         * written once, not on every poll. */
+        char img3[PATH_MAX + 64], err_path[PATH_MAX + 64];
+        snprintf(img3, sizeof img3, "%s/raw_poll.img", S);
+        snprintf(err_path, sizeof err_path, "%s/poll_err.txt", S);
+        CHECK(copy_file(img2, img3) == 0);
+        CHECK(chmod(img3, 0) == 0);
+        char first[4096], later[4096];
+        int saved = stderr_to_file(err_path);
+        CHECK(disk_load(img3, &loaded) == TSDB_ERR_IO);
+        stderr_restore(saved);
+        CHECK(read_whole(err_path, first, sizeof first) > 0 && strstr(first, "Permission denied") != NULL);
+        saved = stderr_to_file(err_path);
+        for (int i = 0; i < 5; i++)
+            CHECK(disk_load(img3, &loaded) == TSDB_ERR_IO);
+        stderr_restore(saved);
+        CHECK(read_whole(err_path, later, sizeof later) == 0);
+        CHECK(chmod(img3, 0600) == 0);
     } else
         printf("  (permission case skipped: running as root)\n");
+
+    /* A blank new drive: tsdbd asks about a destroyed store's path every second until its replacement is initialised.
+     * The refusal is written once, and does not send the operator to another product's tool (`isod device init`). */
+    {
+        char blank[PATH_MAX + 64], err_path[PATH_MAX + 64], text[4096], buf[512];
+        size_t got = 0;
+        snprintf(blank, sizeof blank, "%s/raw_blank.img", S);
+        snprintf(err_path, sizeof err_path, "%s/blank_err.txt", S);
+        CHECK(make_raw_file(blank, 32ull << 20) == 0);
+        int saved = stderr_to_file(err_path);
+        CHECK(chunk_raw_disk_text_read(blank, buf, sizeof buf, &got) == TSDB_ERR_CORRUPT);
+        stderr_restore(saved);
+        CHECK(read_whole(err_path, text, sizeof text) > 0);
+        CHECK(strstr(text, "isod") == NULL && strstr(text, "tsdb disk init") != NULL);
+        saved = stderr_to_file(err_path);
+        for (int i = 0; i < 5; i++)
+            CHECK(chunk_raw_disk_text_read(blank, buf, sizeof buf, &got) == TSDB_ERR_CORRUPT);
+        stderr_restore(saved);
+        CHECK(read_whole(err_path, text, sizeof text) == 0);
+    }
 
     printf("  1. disk_init_raw, foreign signature guard, bind/rebind, and CLI ok\n");
 }

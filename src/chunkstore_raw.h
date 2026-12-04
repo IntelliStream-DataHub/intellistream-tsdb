@@ -51,6 +51,10 @@ int chunk_raw_format(const char *path, const uint8_t store_id[16], const char *m
 int chunk_raw_meta_text_read(const char *path, char *buf, size_t cap, size_t *got_out);
 int chunk_raw_meta_text_write(const char *path, const char *buf, size_t len, char *err, size_t errlen);
 
+/* Whether a refusal named by (PATH, WHY) has not been written to stderr yet (the last 16 are remembered): a poll that meets
+ * the same refusal every second writes one line. */
+int chunk_raw_say_once(const char *path, int why);
+
 /* Read/write the raw disk's DISK metadata text (exact same format as <disk>/DISK). */
 int chunk_raw_disk_text_read(const char *path, char *buf, size_t cap, size_t *got_out);
 int chunk_raw_disk_text_write(const char *path, const char *buf, size_t len, char *err, size_t errlen);

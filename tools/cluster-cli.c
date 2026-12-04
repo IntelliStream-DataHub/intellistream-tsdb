@@ -6535,6 +6535,10 @@ static int enc_replace(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unuse
         uint32_t old_node = 0;
         if (num("OLD", pos[1], &old_node) != 0)
             return 2;
+        if (disk_force) {
+            fprintf(stderr, "tsdb cluster replace: --force belongs to the replace of a disk STORE\n");
+            return 2;
+        }
         rlen = cluster_node_replace_cancel_encode(old_node, req);
     } else {
         if (npos != 3) {
@@ -6557,6 +6561,10 @@ static int enc_replace(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unuse
             }
             if (node_a == node_b) {
                 fprintf(stderr, "tsdb cluster replace: OLD and NEW must be different nodes\n");
+                return 2;
+            }
+            if (disk_force) {
+                fprintf(stderr, "tsdb cluster replace: --force belongs to the replace of a disk STORE\n");
                 return 2;
             }
             op = CLUSTER_OP_NODE_REPLACE;

@@ -148,6 +148,10 @@ typedef struct ecpolicy_state {
     int eager_n;
     int64_t eager_rwin_ms; /* eager: the minute being counted for re-encodes */
     int eager_rn;
+    /* ecpolicy_backlog: the keys found waiting by the last pass, sorted by key, with the monotonic time (ms) each was
+     * first seen waiting (a backfill into an old day is "waiting" by the partition's age at once, never by its wait). */
+    struct ecpolicy_seen { int64_t key, first_ms; } *seen;
+    size_t nseen;
 } ecpolicy_state;
 ecpolicy_state *ecpolicy_of(eng *db);
 

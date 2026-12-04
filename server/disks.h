@@ -183,6 +183,7 @@ struct disk_fill_snap {
     uint64_t index_bytes;
     uint64_t chunk_bytes;
     uint64_t young_peak_7d;
+    uint8_t retired; /* 1 for a store that is OUT or DESTROYED: its last sample is stale and no longer capacity */
 };
 int disks_usage_snapshot(struct disk_fill_snap *out, int cap);
 

@@ -14,11 +14,12 @@ notices=${2:?usage: $0 libtsdb.a THIRD-PARTY-NOTICES}
 syms=$(nm "$lib" 2> /dev/null) || { echo "check-third-party: cannot read the symbols of $lib" >&2; exit 2; }
 fail=0
 # symbol prefix : name the notices must contain
-for row in "blake3_:BLAKE3" "ZSTD_:zstd"; do
+for row in "blake3_:BLAKE3" "ZSTD_:zstd" "XXH:xxHash"; do
     prefix=${row%%:*}
     name=${row#*:}
-    # only symbols this archive defines (T, t, D, d, R, r, B, b), never the ones it asks for (U)
-    if printf '%s\n' "$syms" | grep -Eq " [TtDdRrBb] ${prefix}"; then
+    # only symbols this archive defines (T, t, D, d, R, r, B, b; S, s in Mach-O), never the ones it asks for (U); C names
+    # have a leading underscore in Mach-O
+    if printf '%s\n' "$syms" | grep -Eq " [TtDdRrBbSs] _?${prefix}"; then
         grep -qi "$name" "$notices" || { echo "check-third-party: $lib defines ${prefix}* code but $notices does not name $name" >&2; fail=1; }
     fi
 done

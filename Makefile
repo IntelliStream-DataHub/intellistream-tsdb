@@ -620,7 +620,7 @@ test-units-g:
 	$(MUT) --name test_cvolfs --list "nosync nodirsync nononce trustunsure tornstale samerid removenodirsync cvolfirstdisk cvoldupok" -- ./$(B)/test_cvolfs --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_disks $(SCRATCH)
 	./$(B)/test_rawdisk $(SCRATCH)
-	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync" -- ./$(B)/test_disks --mutant @M@ @D@ # each planted bug must fail it
+	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync marknoreserve" -- ./$(B)/test_disks --mutant @M@ @D@ # each planted bug must fail it
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever $(SCRATCH)
 	$(MUT) --name test_statever --list "nodeversionskip" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb ./$(B)/test_statever @D@ # planted bug must fail it
 	./$(B)/test_tiers $(SCRATCH)
@@ -1438,7 +1438,7 @@ retain-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 	TSDBD=$(B)/tsdbd TSDB_CLI=$(B)/tsdb tests/repld_mutants.sh $(SCRATCH) downnocap keepafterout
 # disk class detection, DISK metadata and crashfs mutants (src/disk.c, tests/test_disks.c)
 disk-mutants: $(B)/test_disks $(CRASHFS_SO) $(B)/tsdb
-	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync" -- ./$(B)/test_disks --mutant @M@ @D@
+	$(MUT) --name test_disks --list "rotationalflip bindtwice disknosync marknoreserve" -- ./$(B)/test_disks --mutant @M@ @D@
 # P1 (E39, E40, §14.2): startup refusal for every versioned per-server state file, byte-identical dirs, nodeversionskip mutant
 $(B)/test_statever: tests/test_statever.c tests/harness.h tests/watchdog.h server/statever.h server/cluster.h server/disks.h server/meta.h src/disk.h src/chunk.h src/replfile.h src/internal.h $(CLUSTER_OBJ) $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(B)/tsdbd $(B)/tsdb | $(B)
 	$(CC) $(CFLAGS) -Iinclude -Iserver -Isrc -Isrc/raft/compat -Itests -Iclient -o $@ tests/test_statever.c $(CLUSTER_OBJ) $(B)/tsdb_crypto.o $(CLIB) $(LIB) $(LDLIBS)
@@ -2939,10 +2939,10 @@ netimp-mutants: $(B)/tsdb $(B)/tsdbd $(CLIB) $(LIB)
 # The cluster tutorial's command block, word for word (docs/cluster-preview.md), on ports the kernel picks.
 test-cluster-tutorial: $(B)/tsdb $(B)/tsdbd $(B)/client-example
 	B=$(B) tests/test_cluster_tutorial.sh
-# The erasure-coded tutorial's command block, word for word (docs/cluster-ec-tutorial.md); skips itself on NO_EC=1.
+# The erasure-coded tutorial's command block, word for word (docs/cluster-ec-tutorial.md); needs the erasure codec.
 # IO=epoll (make test IO=epoll) reaches it through the environment.
 test-ec-tutorial: $(B)/tsdb $(B)/tsdbd $(B)/tsdbc-bench
-	B=$(B) tests/test_ec_tutorial.sh $(TMPDIR)
+	$(if $(EC_OBJ),B=$(B) tests/test_ec_tutorial.sh $(TMPDIR),@echo "test_ec_tutorial: skipped (built without the erasure codec)")
 # Executable operator guide runbooks (docs/cluster-operations.md, tests/cluster/runbooks/).
 runbook-test: $(B)/tsdb $(B)/tsdbd $(B)/client-example $(B)/tsdb-bench $(B)/tsdbc-bench
 	B=$(B) RUNBOOKS='$(RUNBOOKS)' bash tests/cluster/runbooks/run.sh

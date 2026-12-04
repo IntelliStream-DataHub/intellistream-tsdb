@@ -4,7 +4,7 @@
  * `tsdb disk init|show` CLI, and crashfs power-loss durability (docs/design-cluster-data.md §15.1, D11).
  *
  *   ./build/test_disks [scratch dir]
- *   ./build/test_disks --mutant rotationalflip|bindtwice|disknosync [scratch dir]
+ *   ./build/test_disks --mutant rotationalflip|bindtwice|disknosync|marknoreserve [scratch dir]
  *   ./build/test_disks --child init-hdd|init-nvme|bind DIR ACKFILE [--mutant NAME]
  */
 #define _GNU_SOURCE
@@ -153,6 +153,10 @@ static int apply_mutant(const char *name)
         disk_test_mutant = DISK_MUT_NOSYNC;
         return 0;
     }
+    if (strcmp(name, "marknoreserve") == 0) {
+        disk_test_mutant = DISK_MUT_MARK_NORESERVE;
+        return 0;
+    }
 #else
     (void)name;
 #endif
@@ -160,6 +164,40 @@ static int apply_mutant(const char *name)
 }
 
 /* ---------------------------------------------------------------- 1. /sys detection */
+
+/* The chunk mark the capacity alert compares with: the fill mark of the size, and on a disk shared with young data at most
+ * the size less the young reserve (the larger of 10% and twice the 7-day peak). */
+static void test_chunk_mark(void)
+{
+    const uint64_t sz = 1000000000ull;
+    /* a chunk-only disk: the cluster mark alone, whatever the young peak says */
+    CHECK(disk_chunk_mark_bytes(sz, 810000, 0, 400000000ull) == 810000000ull);
+    /* shared, small peak: the reserve is 10%, so the mark is the lower of the fill mark and 90% */
+    CHECK(disk_chunk_mark_bytes(sz, 810000, 1, 10000000ull) == 810000000ull);
+    CHECK(disk_chunk_mark_bytes(sz, 950000, 1, 10000000ull) == 900000000ull);
+    /* shared, a 7-day peak of 40%: twice the peak is reserved, only 20% is left for chunks */
+    CHECK(disk_chunk_mark_bytes(sz, 810000, 1, 400000000ull) == 200000000ull);
+    /* a reserve larger than the disk leaves no room */
+    CHECK(disk_chunk_mark_bytes(sz, 810000, 1, 900000000ull) == 0);
+    CHECK(disk_chunk_mark_bytes(sz, 810000, 1, UINT64_MAX) == 0);
+}
+
+/* `tsdb disk show FIFO` once hung for ever: the open that tells a device the user may not read from a directory that is
+ * none had no O_NONBLOCK. The alarm turns a hang into a failure. */
+static void test_fifo_path(void)
+{
+    char fifo[PATH_MAX];
+    snprintf(fifo, sizeof fifo, "%s/fifo", S);
+    sh("mkdir -p '%s'", S);
+    unlink(fifo);
+    CHECK(mkfifo(fifo, 0600) == 0);
+    disk_meta dm;
+    alarm(30);
+    int rc = disk_load(fifo, &dm);
+    alarm(0);
+    CHECK(rc == TSDB_ERR_INVALID);
+    unlink(fifo);
+}
 
 static void test_detect(void)
 {
@@ -1190,7 +1228,7 @@ int main(int argc, char **argv)
         } else if (argv[i][0] != '-') {
             base = argv[i];
         } else {
-            fprintf(stderr, "usage: %s [--mutant rotationalflip|bindtwice|disknosync] [scratch]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--mutant rotationalflip|bindtwice|disknosync|marknoreserve] [scratch]\n", argv[0]);
             return 2;
         }
     }
@@ -1215,6 +1253,8 @@ int main(int argc, char **argv)
     }
 
     printf("test_disks%s%s:\n", mutant_name ? " --mutant " : "", mutant_name ? mutant_name : "");
+    test_chunk_mark();
+    test_fifo_path();
     test_detect();
     test_init_load_bind();
     test_cli();
