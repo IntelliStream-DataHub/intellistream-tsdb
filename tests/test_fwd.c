@@ -292,6 +292,12 @@ static void t_tail(struct fwdr_tab *tab)
     memset(&d, 0, sizeof d);
     CHECK(fwdr_tail_decode(b, 100 + FWDR_TAIL, &d) == 0);
     CHECK(d.flags == (FWDR_T_STATS | FWDR_T_CLOSE) && d.st.rows == 1 && d.st.rows_decoded == 2);
+    /* the owner's status travels in the flags, apart from their bits */
+    static const int32_t sts[] = {0, TSDB_ERR_INVALID, TSDB_ERR_DENIED, TSDB_ERR_UNAVAILABLE, -110, -255};
+    for (size_t i = 0; i < sizeof sts / sizeof sts[0]; i++) {
+        uint32_t f = FWDR_T_STATS | FWDR_T_NOBODY | FWDR_T_STATUS(sts[i]);
+        CHECK(FWDR_T_STATUS_OF(f) == sts[i] && (f & 0xff) == (FWDR_T_STATS | FWDR_T_NOBODY));
+    }
     CHECK(d.st.rows_from_stats == 3 && d.st.memtable_rows == 4 && d.st.bytes == 5 && d.st.bytes_read == 6);
     CHECK(d.st.parts == 7 && d.st.granules == 8 && d.st.granules_from_stats == 9 && d.st.result_rows == 10);
     CHECK(d.st.elapsed_s == 1.5);

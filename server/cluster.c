@@ -3408,6 +3408,16 @@ int cluster_self(struct cluster_self *out)
     return out->have_node ? 0 : -1;
 }
 
+bool cluster_self_id(uint8_t uuid[16], uint32_t *id)
+{
+    pthread_mutex_lock(&self_mu);
+    bool have = C.have_node;
+    memcpy(uuid, C.uuid, 16);
+    *id = C.id;
+    pthread_mutex_unlock(&self_mu);
+    return have;
+}
+
 static uint64_t g_vwatch_applied = UINT64_MAX; /* the metadata index last pushed (UINT64_MAX: none yet) */
 
 void cluster_set_volume_watch(cluster_vol_watch_fn fn, void *arg)

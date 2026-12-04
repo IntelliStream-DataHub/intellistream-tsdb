@@ -355,6 +355,8 @@ struct cluster_self {
     char advertise[128]; /* the peer address this server advertises */
 };
 int cluster_self(struct cluster_self *out);
+/* This server's cluster and member id alone: false while it is in none (any thread, after cluster_start). */
+bool cluster_self_id(uint8_t uuid[16], uint32_t *id);
 /* Read-only peek of <state_dir>/NODE before cluster_start() (used by disks_prepare() to refuse foreign disks before
  * tsdb_open). Returns 1 if NODE exists with valid (cluster, node), 0 otherwise. */
 int cluster_peek_node(const char *state_dir, uint8_t uuid_out[16], uint32_t *id_out);

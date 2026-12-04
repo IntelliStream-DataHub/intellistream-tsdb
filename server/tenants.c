@@ -63,9 +63,11 @@ static void blk_end(void *arg)
         if (!p)
             continue;
         tpage *q = atomic_load_explicit(&retired.pg[i], memory_order_relaxed);
-        if (!q && (q = calloc(1, sizeof *q)))
-            atomic_store_explicit(&retired.pg[i], q, memory_order_release);
-        for (size_t s = 0; q && s < PAGE_SLOTS; s++)
+        if (!q) { /* the thread's own page becomes the retired one: nothing to allocate, so no count is ever lost */
+            atomic_store_explicit(&retired.pg[i], p, memory_order_release);
+            continue;
+        }
+        for (size_t s = 0; s < PAGE_SLOTS; s++)
             for (int k = 0; k < TN_NC; k++)
                 atomic_fetch_add_explicit(&q->c[s][k], atomic_load_explicit(&p->c[s][k], memory_order_relaxed),
                                           memory_order_relaxed);
@@ -123,6 +125,59 @@ void tn_read(uint16_t slot, uint64_t out[TN_NC])
                 out[k] += atomic_load_explicit(&p->c[slot % PAGE_SLOTS][k], memory_order_relaxed);
         }
     pthread_mutex_unlock(&blk_mu);
+}
+
+/* Connections: a gauge and its peak, so plain shared atomics (one step per login or close, never per request). */
+typedef struct tconn_page {
+    _Atomic int64_t cur[PAGE_SLOTS];
+    _Atomic int64_t peak[PAGE_SLOTS];
+} tconn_page;
+
+static _Atomic(tconn_page *) conn_pg[NPAGES];
+static pthread_mutex_t conn_mu = PTHREAD_MUTEX_INITIALIZER; /* a leaf: the making of a page */
+
+static tconn_page *conn_page(uint16_t slot, bool create)
+{
+    _Atomic(tconn_page *) *pp = &conn_pg[slot / PAGE_SLOTS];
+    tconn_page *p = atomic_load_explicit(pp, memory_order_acquire);
+    if (p || !create)
+        return p;
+    pthread_mutex_lock(&conn_mu);
+    p = atomic_load_explicit(pp, memory_order_relaxed);
+    if (!p && (p = calloc(1, sizeof *p)))
+        atomic_store_explicit(pp, p, memory_order_release);
+    pthread_mutex_unlock(&conn_mu);
+    return p;
+}
+
+void tn_conn_open(uint16_t slot)
+{
+    tconn_page *p = conn_page(slot, true);
+    if (!p)
+        return;
+    int64_t v = atomic_fetch_add_explicit(&p->cur[slot % PAGE_SLOTS], 1, memory_order_relaxed) + 1;
+    _Atomic int64_t *peak = &p->peak[slot % PAGE_SLOTS];
+    int64_t pk = atomic_load_explicit(peak, memory_order_relaxed);
+    while (v > pk && !atomic_compare_exchange_weak_explicit(peak, &pk, v, memory_order_relaxed, memory_order_relaxed))
+        ;
+}
+
+void tn_conn_close(uint16_t slot)
+{
+    tconn_page *p = conn_page(slot, false);
+    if (p)
+        atomic_fetch_sub_explicit(&p->cur[slot % PAGE_SLOTS], 1, memory_order_relaxed);
+}
+
+void tn_conn_take_peak(uint16_t slot, uint64_t *cur_out, uint64_t *peak_out)
+{
+    tconn_page *p = conn_page(slot, false);
+    int64_t c = p ? atomic_load_explicit(&p->cur[slot % PAGE_SLOTS], memory_order_relaxed) : 0;
+    if (c < 0)
+        c = 0; /* an open whose page could not be made */
+    int64_t pk = p ? atomic_exchange_explicit(&p->peak[slot % PAGE_SLOTS], c, memory_order_relaxed) : 0;
+    *cur_out = (uint64_t)c;
+    *peak_out = (uint64_t)(pk > c ? pk : c);
 }
 
 /* ------------------------------------------------------------ the list and the slots */
@@ -658,4 +713,25 @@ void tn_stop(void)
     pthread_mutex_unlock(&tn_mu);
     pthread_join(tn_thread, NULL);
     tn_running = false;
+}
+
+int tn_slot_names(char ***names, size_t *n)
+{
+    int rc = 0;
+    pthread_mutex_lock(&tn_mu);
+    if (nslots > *n) {
+        char **v = realloc(*names, nslots * sizeof *v);
+        if (v)
+            *names = v;
+        else
+            rc = TSDB_ERR_NOMEM;
+        while (rc == 0 && *n < nslots) {
+            if ((v[*n] = strdup(*n && slot_str ? slot_str[*n] : "")))
+                (*n)++;
+            else
+                rc = TSDB_ERR_NOMEM;
+        }
+    }
+    pthread_mutex_unlock(&tn_mu);
+    return rc;
 }

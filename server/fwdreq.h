@@ -46,7 +46,15 @@
 #define FWDR_TAIL 96
 
 enum { FWDR_F_USER = 1 };
-enum { FWDR_T_STATS = 1, FWDR_T_CLOSE = 2 };
+enum {
+    FWDR_T_STATS = 1,
+    FWDR_T_CLOSE = 2,
+    FWDR_T_NOBODY = 4 /* refused before the owner knew the user: the entry node counts the error for the tenant */
+};
+/* and in the bits 8 to 15 the status the owner answered, negated (a QUERY_MULTI's END frame, not its series'): the entry
+ * node relays the frames unread. An older owner leaves them 0. */
+#define FWDR_T_STATUS(st) ((uint32_t)((st) < 0 && (st) > -256 ? -(st) : 0) << 8)
+#define FWDR_T_STATUS_OF(flags) (-(int32_t)((flags) >> 8 & 0xff))
 
 struct fwdr_env {
     uint32_t epoch;

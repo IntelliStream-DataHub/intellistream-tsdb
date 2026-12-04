@@ -950,6 +950,11 @@ int auth_check_as(auth_conn *a, uint32_t uid)
 
 uint32_t auth_uid(const auth_conn *a) { return a->au ? a->au->uid : 0; }
 
+const char *auth_username(const auth_conn *a)
+{
+    return (a && a->au && a->au->u) ? a->au->u->name : "";
+}
+
 uint64_t auth_users_applied(void) { return atomic_load_explicit(&group_applied_pub, memory_order_relaxed); }
 
 static bool enough(uint8_t have, uint8_t need) { return need == NEED_ANY ? (have & R_EVERY) != 0 : (have & need) == need; }

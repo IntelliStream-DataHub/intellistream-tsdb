@@ -17,13 +17,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The by-caller counters, in the order of the wire block (design-stats.md 5.1). */
+/* The by-caller counters; the first TN_WIRE_NC entries match the wire block order (design-stats.md 5.1). */
 enum {
     TN_REQ_QUERY, TN_REQ_INSERT, TN_REQ_DELETE, TN_REQ_ADMIN, TN_REQ_OTHER,
     TN_ROWS_DECODED, TN_ROWS_STATS, TN_ROWS_MEMTABLE, TN_BYTES_READ, TN_RESULT_ROWS, TN_QUERY_US,
     TN_INSERTED_ROWS, TN_INSERTED_BYTES,
     TN_ERR_INVALID, TN_ERR_NOTFOUND, TN_ERR_IO, TN_ERR_OTHER,
     TN_DENIED_REQUESTS, TN_DENIED_SERIES, TN_FAILED_LOGINS,
+    TN_WIRE_NC,
+    /* The usage log's own (server/usagelog.c, counted only while it is on; not in the wire block). REQ_LATEST to
+     * REQ_MULTI are part of REQ_QUERY, not next to it. */
+    TN_NET_RX_BYTES = TN_WIRE_NC,
+    TN_NET_TX_BYTES,
+    TN_REQ_LATEST,
+    TN_REQ_LTTB,
+    TN_REQ_TWA,
+    TN_REQ_MULTI,
+    TN_MULTI_SUBQUERIES,
+    TN_REPLACE_ROWS,
+    TN_REPLACE_BYTES,
+    TN_EVENTS_DROPPED,
     TN_NC
 };
 
@@ -32,6 +45,13 @@ enum {
 void tn_count(uint16_t slot, int counter, uint64_t n);
 /* The sums over every thread (those that have ended too) for the tenant with this slot. */
 void tn_read(uint16_t slot, uint64_t out[TN_NC]);
+/* The connections whose user is in the tenant, now and at most since the last take (the usage log's). */
+void tn_conn_open(uint16_t slot);
+void tn_conn_close(uint16_t slot);
+void tn_conn_take_peak(uint16_t slot, uint64_t *cur_out, uint64_t *peak_out);
+/* The prefixes by slot ([0] is ""), for a reader that keeps them: adds the slots from *n on to *names (NULL and 0 at
+ * first), since a slot never changes its prefix and is never reused. 0, or TSDB_ERR_NOMEM (what was added stays). */
+int tn_slot_names(char ***names, size_t *n);
 
 /* The slot of a prefix of the list (0: "(none)", the empty prefix); slots are never reused within a process.
  * tn_slot_find returns -1 for a prefix that never had one. */

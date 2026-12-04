@@ -121,6 +121,7 @@
 #include "creport.h"
 #include "auth.h"
 #include "tenants.h"
+#include "usagelog.h"
 #include "cluster.h"
 #include "cbackup.h"
 #include "disks.h"
@@ -145,6 +146,7 @@ _Static_assert(METRICS_RDMA_FB_MAX == PL_RDMA_FB_MAX, "metrics RDMA fallback tab
 #include "snapinst.h"
 #include "sfill.h"
 #include "../src/cvol.h"
+#include "../src/qstats.h"
 #include "crashpt.h"
 #include "margins.h"
 #include "pace.h"
@@ -413,6 +415,8 @@ typedef struct conn {
     struct plr_conn *pending_rdma; /* created by worker in TSDB_OP_RDMA_UPGRADE, activated by main loop after TCP reply */
     uint8_t pending_rdma_token[TSDB_RDMA_TOKEN_LEN];
     atomic_bool no_direct_send; /* once RDMA_UPGRADE succeeds, workers never send directly on c->fd */
+    bool tn_conn_on;            /* counted in tn_conn_open() (usage log) as a connection of tn_conn_slot */
+    uint16_t tn_conn_slot;
 } conn;
 _Static_assert(offsetof(conn, prev) >= offsetof(conn, t_open) + sizeof(int64_t) + 64,
                "conn read-mostly and event-loop sections must be separated by a cache line");
@@ -1425,6 +1429,17 @@ static bool out_send(conn *c)
 static atomic_int streaming_conns;
 #define HANDOFF_MIN (64u << 10)
 
+/* What the request that this worker runs has come to, for its tenant's counters and its event (usage_count). Zeroed
+ * before each request; a forwarded one's come from its owner, in the tail of the reply (fwd_serve, fwd_entry). */
+static __thread struct {
+    uint64_t tx;         /* reply bytes given to the connection */
+    uint32_t rows;       /* inserted or replaced */
+    int32_t status;      /* of the last reply frame that was not one series' of many; 0 */
+    bool nobody;         /* on an owner: refused before it knew the user, not counted yet */
+    bool lat;            /* QUERY_LATEST ran: the sum over its calls into the engine (tsdb_last_query_stats has the last) */
+    tsdb_query_stats st;
+} req_acc;
+
 static bool out_put(conn *c, const struct iovec *iov, int n)
 {
     if (c->fwdo) /* a forwarded request's owner: its replies go back over the link */
@@ -1466,6 +1481,7 @@ static bool out_put(conn *c, const struct iovec *iov, int n)
                     at = 0;
                 }
             }
+            req_acc.tx += total; /* here, so that what a closed connection never got is not counted */
             direct = !c->tx_loop && !c->tx_worker && c->fd >= 0 &&
                      !atomic_load_explicit(&c->no_direct_send, memory_order_acquire);
             if (direct && c->streaming && c->out.len >= HANDOFF_MIN &&
@@ -1486,8 +1502,11 @@ static bool out_put(conn *c, const struct iovec *iov, int n)
             wake = out_send(c);
         if (wake)
             notify(c, false);
-        if (!ok)
+        if (!ok) {
+            if (!req_acc.status)
+                req_acc.status = TSDB_ERR_STOPPED; /* the client went before the whole answer was out */
             return false;
+        }
     }
 }
 
@@ -1515,10 +1534,37 @@ static bool ob_flush(obatch *ob)
  * while a worker still sets the login up). */
 static __thread bool tn_worker;
 
+static int tn_group(uint8_t op);
+static const char *usage_op(uint8_t op)
+{
+    switch (op) {
+    case TSDB_OP_QUERY_RAW: case TSDB_OP_QUERY_VALUES: case TSDB_OP_QUERY_BUCKETS: case TSDB_OP_QUERY_BOUNDS:
+        return "QUERY";
+    case TSDB_OP_QUERY_LATEST: return "QUERY_LATEST";
+    case TSDB_OP_QUERY_LTTB: return "QUERY_LTTB";
+    case TSDB_OP_QUERY_TWA: return "QUERY_TWA";
+    case TSDB_OP_QUERY_MULTI: return "QUERY_MULTI";
+    case TSDB_OP_REPLACE_RANGE: return "REPLACE";
+    case TSDB_OP_SET_RETENTION: return "RETENTION";
+    }
+    switch (tn_group(op)) {
+    case TN_REQ_INSERT: return "INSERT";
+    case TN_REQ_DELETE: return "DELETE";
+    case TN_REQ_ADMIN: return "ADMIN";
+    default: return "OTHER";
+    }
+}
+
 static void tn_error(conn *c, int32_t status, bool per_series)
 {
     if (!tn_worker)
         return;
+    if (!per_series)
+        req_acc.status = status;
+    if (c->fwdo && auth_enabled() && !auth_uid(&c->auth)) {
+        req_acc.nobody = true; /* the entry node knows whose request it is (fwd_entry) */
+        return;
+    }
     int k = TN_ERR_OTHER;
     switch (status) {
     case TSDB_ERR_DENIED: k = per_series ? TN_DENIED_SERIES : TN_DENIED_REQUESTS; break;
@@ -1643,6 +1689,7 @@ static bool frame_put(conn *c, obatch *ob, uint32_t id, int32_t status, const ui
     if (status == TSDB_ERR_INDETERMINATE && test_depose_moved)
         status = TSDB_ERR_UNAVAILABLE;
     if (status == TSDB_ERR_INDETERMINATE) {
+        req_acc.status = status;
         atomic_store(&c->closing, true);
         shutdown(c->fd, SHUT_RDWR);
         return false;
@@ -1697,7 +1744,7 @@ static bool frame_put(conn *c, obatch *ob, uint32_t id, int32_t status, const ui
     }
     if (status) {
         metrics_error(status);
-        tn_error(c, status, ix != NULL);
+        tn_error(c, status, ix && *ix != TSDB_MULTI_END);
     }
     uint8_t hdr[17];
     put32(hdr, (uint32_t)body);
@@ -2435,6 +2482,8 @@ static void handle_multi(conn *c, req *r)
     uint16_t threads = 0;
     uint64_t max_rows = 0;
     int rc = multi_parse(r->payload, r->len, &q, &qr, &series, &n, &m.op, &threads, &max_rows);
+    if (rc == 0 && !c->fwdo && usagelog_enabled()) /* on the member the client asked, as the request itself is */
+        tn_count(auth_tenant(&c->auth), TN_MULTI_SUBQUERIES, n);
     if (rc == 0) /* before the rights: an id of a volume led elsewhere is not resolved here */
         rc = route_ids(c, series, n, true);
     tsdb_sid *own = NULL;
@@ -2528,6 +2577,19 @@ static bool latest_frame(conn *c, uint32_t id, int32_t status, uint32_t first, u
     return frame_put(c, NULL, id, status, NULL, h, sizeof h, rec, (size_t)m * TSDB_LATEST_REC, NULL, 0);
 }
 
+static void latest_acc(void)
+{
+    tsdb_query_stats s, *t = &req_acc.st;
+    tsdb_last_query_stats(&s);
+    query_stats_forget();
+    req_acc.lat = true;
+    t->elapsed_s += s.elapsed_s;
+    t->rows += s.rows, t->rows_decoded += s.rows_decoded, t->rows_from_stats += s.rows_from_stats;
+    t->memtable_rows += s.memtable_rows, t->bytes += s.bytes, t->bytes_read += s.bytes_read;
+    t->parts += s.parts, t->granules += s.granules, t->granules_from_stats += s.granules_from_stats;
+    t->result_rows += s.result_rows;
+}
+
 static void handle_latest(conn *c, req *r)
 {
     const uint8_t *p = r->payload;
@@ -2597,6 +2659,7 @@ static void handle_latest(conn *c, req *r)
                                .with_nulls = (flags & TSDB_LATEST_WITH_NULLS) != 0,
                                .threads = threads};
         int lrc = tsdb_latest(db, ids + first, m, &lo, res);
+        latest_acc();
         if (lrc != 0) {
             rc = lrc;
             break;
@@ -2786,7 +2849,7 @@ static void tenant_row(sbuf *b, conn *c, int32_t status, uint32_t volume, uint32
             uint64_t cb[TN_NC] = {0};
             if (slot >= 0 && status == 0)
                 tn_read((uint16_t)slot, cb);
-            sb_put(b, cb, sizeof cb);
+            sb_put(b, cb, (size_t)TN_WIRE_NC * sizeof cb[0]);
         }
         if ((want & TSDB_TSTATS_HOT) && status == 0 && slot >= 0)
             hot_put(b, c, hs, (uint16_t)slot, k, full, &nhot);
@@ -2801,7 +2864,7 @@ static size_t tenant_group_max(size_t plen, uint32_t want, uint32_t k)
 {
     size_t row = TSDB_TSTATS_ROW_HEAD + ((plen + 7) & ~(size_t)7) + TSDB_TSTATS_DATA_FIELDS * 8;
     size_t rows = 1 + ((want & TSDB_TSTATS_VOLUMES) ? tsdb_volume_count(db) : 0);
-    size_t extra = ((want & TSDB_TSTATS_CALLER) ? (size_t)TN_NC * 8 : 0) +
+    size_t extra = ((want & TSDB_TSTATS_CALLER) ? (size_t)TN_WIRE_NC * 8 : 0) +
                    ((want & TSDB_TSTATS_HOT) ? 3 * ((size_t)k + 1) * TSDB_TSTATS_HOT_REC : 0);
     return rows * row + extra;
 }
@@ -4556,6 +4619,15 @@ static void handle_op(req *r)
         uint16_t ts = auth_tenant(&c->auth);
         tn_count(ts, TN_INSERTED_ROWS, n);
         tn_count(ts, TN_INSERTED_BYTES, len);
+        req_acc.rows = n;
+    } else if (rc == 0 && r->op == TSDB_OP_REPLACE_RANGE) { /* where it ran, as the inserts */
+        uint32_t n;
+        memcpy(&n, p, 4);
+        req_acc.rows = n;
+        if (usagelog_enabled()) {
+            tn_count(auth_tenant(&c->auth), TN_REPLACE_ROWS, n);
+            tn_count(auth_tenant(&c->auth), TN_REPLACE_BYTES, len);
+        }
     }
     reply_status(c, r->id, rc);
 }
@@ -4565,6 +4637,48 @@ static bool query_op(uint8_t op)
     return op == TSDB_OP_QUERY_RAW || op == TSDB_OP_QUERY_VALUES || op == TSDB_OP_QUERY_BUCKETS ||
            op == TSDB_OP_QUERY_BOUNDS || op == TSDB_OP_QUERY_LTTB || op == TSDB_OP_QUERY_TWA ||
            op == TSDB_OP_QUERY_MULTI;
+}
+
+/* A request that this server ran, or had forwarded, for the usage log (docs/usage-log.md): once, on the member its
+ * client is connected to. */
+__attribute__((noinline)) static void usage_count(req *r, uint16_t slot, const tsdb_query_stats *st, uint64_t us)
+{
+    conn *c = r->c;
+    if (auth_uid(&c->auth) || !auth_enabled()) { /* one that has not logged in is nobody's yet */
+        if (c->tn_conn_on && c->tn_conn_slot != slot)
+            tn_conn_close(c->tn_conn_slot);
+        if (!c->tn_conn_on || c->tn_conn_slot != slot)
+            tn_conn_open(slot);
+        c->tn_conn_on = true;
+        c->tn_conn_slot = slot;
+    }
+    uint64_t rx = (uint64_t)r->len + 9; /* the frame's head: u32 length, u32 id, u8 op */
+    tn_count(slot, TN_NET_RX_BYTES, rx);
+    tn_count(slot, TN_NET_TX_BYTES, req_acc.tx);
+    switch (r->op) {
+    case TSDB_OP_QUERY_LATEST: tn_count(slot, TN_REQ_LATEST, 1); break;
+    case TSDB_OP_QUERY_LTTB: tn_count(slot, TN_REQ_LTTB, 1); break;
+    case TSDB_OP_QUERY_TWA: tn_count(slot, TN_REQ_TWA, 1); break;
+    case TSDB_OP_QUERY_MULTI: tn_count(slot, TN_REQ_MULTI, 1); break;
+    case TSDB_OP_HELLO: case TSDB_OP_AUTH_START: case TSDB_OP_AUTH_CONTINUE: return; /* counted, but no event */
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    const char *user = auth_username(&c->auth);
+    size_t ul = strlen(user);
+    struct usagelog_event e = {.ts_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000,
+                               .elapsed_us = us,
+                               .bytes_read = st->bytes_read,
+                               .rows_decoded = st->rows_decoded,
+                               .result_rows = st->result_rows,
+                               .ingested_rows = req_acc.rows,
+                               .net_rx_bytes = rx,
+                               .net_tx_bytes = req_acc.tx,
+                               .op = usage_op(r->op),
+                               .status = req_acc.status || req_acc.tx ? req_acc.status : TSDB_ERR_STOPPED,
+                               .slot = slot};
+    memcpy(e.user, user, ul < sizeof e.user ? ul : sizeof e.user - 1);
+    usagelog_event(&e);
 }
 
 static void *worker_main(void *arg)
@@ -4589,27 +4703,37 @@ static void *worker_main(void *arg)
             workq.tail = NULL;
         pthread_mutex_unlock(&workq.lock);
         int64_t began = metrics_request_begin(r->op);
+        bool usage = usagelog_enabled();
+        int64_t t0 = usage ? now_ns() : 0;
         fwd_st.on = false;
+        query_stats_forget(); /* the query before this one was someone else's */
+        memset(&req_acc, 0, sizeof req_acc);
         handle(r); /* even for a closed connection: the client sent it, and replies are dropped */
         metrics_request_end(r->op, began);
-        tn_count(auth_tenant(&r->c->auth), tn_group(r->op), 1);
-        if (query_op(r->op)) {
-            tsdb_query_stats st;
+        uint16_t ts = auth_tenant(&r->c->auth);
+        tn_count(ts, tn_group(r->op), 1);
+        tsdb_query_stats st = {0};
+        if (query_op(r->op) || r->op == TSDB_OP_QUERY_LATEST) {
             if (fwd_st.on)
                 st = fwd_st.st; /* forwarded: the owner ran it, and its reply carried these (LAST_STATS stays here) */
+            else if (req_acc.lat)
+                st = req_acc.st;
             else
-                tsdb_last_query_stats(&st); /* this worker ran it */
-            uint16_t ts = auth_tenant(&r->c->auth);
+                tsdb_last_query_stats(&st); /* this worker ran it, or nothing did */
             tn_count(ts, TN_ROWS_DECODED, st.rows_decoded);
             tn_count(ts, TN_ROWS_STATS, st.rows_from_stats);
             tn_count(ts, TN_ROWS_MEMTABLE, st.memtable_rows);
             tn_count(ts, TN_BYTES_READ, st.bytes_read);
             tn_count(ts, TN_RESULT_ROWS, st.result_rows);
             tn_count(ts, TN_QUERY_US, (uint64_t)(st.elapsed_s * 1e6));
+        }
+        if (query_op(r->op)) {
             pthread_mutex_lock(&r->c->lock);
             r->c->last_stats = st;
             pthread_mutex_unlock(&r->c->lock);
         }
+        if (usage)
+            usage_count(r, ts, &st, (uint64_t)(now_ns() - t0) / 1000);
         conn *c = r->c;
         req_free(r);
         notify(c, true);
@@ -5627,6 +5751,12 @@ static int fwd_entry(req *r, uint32_t v)
             fwd_st.on = true;
             fwd_st.st = tl.st;
         }
+        req_acc.status = tl.flags & FWDR_T_CLOSE ? TSDB_ERR_INDETERMINATE : FWDR_T_STATUS_OF(tl.flags);
+        if (tl.flags & FWDR_T_NOBODY && req_acc.status)
+            tn_error(c, req_acc.status, false);
+        if (req_acc.status == 0 && r->len >= 4 &&
+            (r->op == TSDB_OP_INSERT || r->op == TSDB_OP_INSERT_VALUES || r->op == TSDB_OP_REPLACE_RANGE))
+            memcpy(&req_acc.rows, r->payload, 4); /* for the event: the owner checked them, and counted them */
         if ((tl.flags & FWDR_T_CLOSE) && fwdx_mutant != FWM_TAILCLOSE)
             fwd_close_client(c);
         break;
@@ -5641,6 +5771,7 @@ static int fwd_entry(req *r, uint32_t v)
     case FWDR_GONE: /* nobody to answer */
         break;
     default: /* FWDR_INDET */
+        req_acc.status = TSDB_ERR_INDETERMINATE;
         fwd_close_client(c);
     }
     return 1;
@@ -5834,6 +5965,8 @@ static void fwd_serve(struct fjob *j)
     memset(&pc, 0, sizeof pc);
     pc.fd = -1;
     auth_conn_init(&pc.auth);
+    query_stats_forget();
+    memset(&req_acc, 0, sizeof req_acc);
     struct fwdo o = {.f = fwd_cluster(), .from = j->from, .frame_id = j->frame_id, .kind = j->kind};
     pc.fwdo = &o; /* pc.lock/pc.cv are never used when pc.fwdo != NULL */
     struct fwdr_tail tl = {0};
@@ -5890,12 +6023,16 @@ static void fwd_serve(struct fjob *j)
                 pc.auth.state = AS_IN; /* --no-auth: nothing is checked (a->au NULL) */
             handle(&r);
             if (query_op(r.op)) {
-                tsdb_last_query_stats(&tl.st); /* this worker ran it */
+                tsdb_last_query_stats(&tl.st); /* this worker ran it, or nothing did */
+                tl.flags |= FWDR_T_STATS;
+            } else if (req_acc.lat) {
+                tl.st = req_acc.st;
                 tl.flags |= FWDR_T_STATS;
             }
         }
     }
 done:
+    tl.flags |= FWDR_T_STATUS(req_acc.status) | (req_acc.nobody ? FWDR_T_NOBODY : 0);
     if (o.f)
         fwdo_finish(&pc, &tl);
     auth_conn_free(&pc.auth);
@@ -6723,6 +6860,10 @@ static void conn_free(conn *c)
 {
     nconns--;
     metrics_conn_closed();
+    if (c->tn_conn_on) {
+        tn_conn_close(c->tn_conn_slot);
+        c->tn_conn_on = false;
+    }
     if (c->prev)
         c->prev->next = c->next;
     else
@@ -8228,6 +8369,20 @@ static int check_storage_tiers(const char *dir, const struct tier_cfg_entry *ent
     return err;
 }
 
+/* <dir>/ID's text (one short line) into out, or nothing. */
+static void usage_db_id(const char *dir, char *out, size_t cap)
+{
+    char p[PATH_MAX + 8];
+    snprintf(p, sizeof p, "%s/ID", dir);
+    FILE *f = fopen(p, "re");
+    if (!f)
+        return;
+    if (!fgets(out, (int)cap, f))
+        out[0] = '\0';
+    out[strcspn(out, "\r\n \t")] = '\0';
+    fclose(f);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = NULL, *addr = "127.0.0.1", *port_file = NULL;
@@ -8272,6 +8427,9 @@ int main(int argc, char **argv)
                                    {"latest-cache", required_argument, 0, 0x107},
                                    {"tenants", required_argument, 0, 0x10c},
                                    {"tenants-settle", required_argument, 0, 0x10d},
+                                   {"usage-log", required_argument, 0, 0x135},
+                                   {"usage-log-interval-s", required_argument, 0, 0x136},
+                                   {"no-usage-log-events", no_argument, 0, 0x137},
                                    {"cluster", no_argument, 0, 'c'},
                                    {"peer-port", required_argument, 0, 'y'},
                                    {"peer-listen", required_argument, 0, 'Y'},
@@ -8347,8 +8505,9 @@ int main(int argc, char **argv)
     uint64_t chunk_rate = 0; /* bytes/s; 0: the peerlink's default */
     const char *peer_addr = NULL, *advertise = NULL, *peer_advertise = NULL, *rack = "", *secret_file = NULL;
     const char *state_dir = NULL, *power_feed = "", *bmc = "";
-    const char *metrics_addr = NULL, *tenants_file = NULL;
-    int tenants_settle = 30;
+    const char *metrics_addr = NULL, *tenants_file = NULL, *usage_log_dir = NULL;
+    int tenants_settle = 30, usage_log_interval_s = 0;
+    bool usage_log_events = true;
     long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page > 0 && (size_t)pages / 8 * (size_t)page > req_budget)
         req_budget = (size_t)pages / 8 * (size_t)page; /* 1024 MB slowed 32 connections loading at full speed */
@@ -8519,6 +8678,9 @@ int main(int argc, char **argv)
         case 0x101: o.stats = -1; break;
         case 0x10c: tenants_file = optarg; break;
         case 0x10d: tenants_settle = (int)num_arg("tenants-settle", optarg, 0, 86400); break;
+        case 0x135: usage_log_dir = optarg; break;
+        case 0x136: usage_log_interval_s = (int)num_arg("usage-log-interval-s", optarg, 1, 86400); break;
+        case 0x137: usage_log_events = false; break;
         case 0x107: o.latest_cache = (size_t)num_arg("latest-cache", optarg, 0, LLONG_MAX); break;
         case 'c': cluster_on = 1; break;
         case 'y': peer_port = (int)num_arg("peer-port", optarg, 0, 65535); cluster_opts = 1; break;
@@ -8834,6 +8996,7 @@ int main(int argc, char **argv)
                         "             [--no-auth] [--login-timeout 10] [--exit-with-parent[=PID]]\n"
                         "             [--health-domain PREFIX]... [--no-stats] [--latest-cache BYTES]\n"
                         "             [--tenants FILE] [--tenants-settle 30]\n"
+                        "             [--usage-log DIR [--usage-log-interval-s 60] [--no-usage-log-events]]\n"
                         "             [--cluster --cluster-secret-file F --state-dir DIR [--peer-port %d|0]\n"
                         "              [--peer-listen ADDR] [--advertise HOST] [--peer-advertise HOST:PORT] [--rack NAME]\n"
                         "              [--power-feed NAME]\n"
@@ -8854,6 +9017,20 @@ int main(int argc, char **argv)
                         "             [--power-feed NAME] [--bmc ADDR] [--peer-check none|header|full]\n"
                         "             [--port-file FILE] [--exit-with-parent[=PID]]\n",
                 TSDB_DEFAULT_PORT, TSDB_DEFAULT_PORT + 1, TSDB_DEFAULT_PORT + 1);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (usage_log_dir && !*usage_log_dir)
+        usage_log_dir = NULL;
+    if (usage_log_dir && o.stats < 0) {
+        fprintf(stderr, "tsdbd: --usage-log says what tenants store, which --no-stats does not count\n");
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (!usage_log_dir && usage_log_interval_s) {
+        fprintf(stderr, "tsdbd: --usage-log-interval-s needs --usage-log DIR\n");
         free(disk_specs);
         free(tier_cfg_entries);
         return 2;
@@ -9099,6 +9276,29 @@ int main(int argc, char **argv)
     if (tn_start(db) != 0) {
         tsdb_close(db);
         return 1;
+    }
+    if (usage_log_dir) {
+        struct usagelog_cfg uc = {.dir = usage_log_dir,
+                                  .interval_s = usage_log_interval_s ? usage_log_interval_s : 60,
+                                  .events = usage_log_events,
+                                  .role = cluster_on ? UL_MEMBER : o.read_only || o.follow ? UL_READER : UL_WRITER};
+        /* who writes: the cluster's uuid and the member, else the database's id (ID, made by its first open) */
+        char id[33] = "";
+        uint8_t raw[16];
+        if (cluster_on && state_dir && cluster_peek_node(state_dir, raw, &uc.node_id)) {
+            for (int k = 0; k < 16; k++)
+                snprintf(id + k * 2, 3, "%02x", raw[k]);
+        } else if (!cluster_on) {
+            usage_db_id(dir, id, sizeof id);
+        }
+        uc.cluster_id = *id ? id : cluster_on ? "none" : "standalone";
+        if (usagelog_open(&uc) != 0) {
+            tn_stop();
+            tsdb_close(db);
+            return 1;
+        }
+        if (no_auth)
+            fprintf(stderr, "tsdbd: --usage-log with --no-auth: every request is the tenant \"(none)\"'s, as nobody logs in\n");
     }
     /* A13: login unless --no-auth, and then a superuser must exist; USERS is read before anyone connects */
     if (no_auth) {
@@ -9592,6 +9792,10 @@ int main(int argc, char **argv)
                 fprintf(stderr, "tsdbd: no client RDMA pool opened; client connections stay on TCP\n");
         }
     }
+    if (usagelog_enabled() && usagelog_start(db) != 0) { /* all it reads runs now, and no request has come yet */
+        fprintf(stderr, "tsdbd: cannot start the usage log\n");
+        return 1;
+    }
     fs_warn(db, o.verify_checksums);
     /* io stays last: scripts read it from the end of this line (bench-tsdb.sh, test_stability) */
     fprintf(stderr, "tsdbd: serving %s%s on %s:%d, %d workers, up to %zu connections, %s, simd %s, io %s\n", dir,
@@ -9612,6 +9816,7 @@ int main(int argc, char **argv)
         ep_loop();
 
     fprintf(stderr, "tsdbd: shutting down\n");
+    usagelog_closing();
     shutdown(lfd, SHUT_RDWR); /* stops listening, and ends the accept thread's accept() */
     pthread_join(acceptor, NULL);
     pthread_join(failwatch, NULL);
@@ -9694,6 +9899,7 @@ int main(int argc, char **argv)
     }
     free(fd_conn);
     auth_shutdown(); /* after the connections, whose states it frees */
+    usagelog_stop(); /* after the last request; before what it reads goes */
     tn_stop(); /* before the engine it sets tenants on */
     for (size_t i = 0; i < new_conns.n; i++)
         close(new_conns.fds[i]);

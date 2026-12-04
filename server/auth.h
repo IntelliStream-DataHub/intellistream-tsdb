@@ -128,6 +128,7 @@ int auth_check_as(auth_conn *a, uint32_t uid);
 /* The user a connection is logged in as (0: none, --no-auth), and the applied index of the cluster's users this
  * server's logins read (0: not a cluster server, or no push yet): what a forwarded request's envelope carries. */
 uint32_t auth_uid(const auth_conn *a);
+const char *auth_username(const auth_conn *a);
 uint64_t auth_users_applied(void);
 /* Whether the connection holds `need` on every series (no per-id checks needed). */
 bool auth_all(const auth_conn *a, uint8_t need);

@@ -44,6 +44,7 @@
  * read again later.
  */
 #include "internal.h"
+#include "qstats.h"
 #include "cvol.h"
 #include "replica.h"
 #include "ecpart.h"
@@ -3608,6 +3609,8 @@ void query_run_end(qrun *r, int type, uint64_t result_rows) { qs_end(r, type, re
 
 void tsdb_last_query_stats(tsdb_query_stats *out) { *out = last_stats; }
 
+void query_stats_forget(void) { memset(&last_stats, 0, sizeof last_stats); }
+
 int tsdb_query_totals_get(tsdb *t, tsdb_query_totals *out)
 {
     memset(out, 0, sizeof *out);
@@ -4612,27 +4615,30 @@ int tsdb_tenant_stats_get(tsdb *t, const char *prefix, uint32_t volume, tsdb_ten
         rc = TSDB_ERR_NOTFOUND;
     if (rc == 0) {
         uint64_t sum[17] = {0};
-        pthread_rwlock_rdlock(&t->lock);
-        size_t lo = 0, hi = t->nvols;
-        if (volume != TSDB_TENANT_VOLUME_SUM) {
-            if (volume >= t->nvols || !t->vols[volume])
-                rc = TSDB_ERR_INVALID;
-            lo = volume;
-            hi = (size_t)volume + 1;
-        }
-        for (size_t v = lo; rc == 0 && v < hi; v++) {
+        bool one = volume != TSDB_TENANT_VOLUME_SUM;
+        for (size_t v = one ? volume : 0; rc == 0; v++) {
             uint64_t x[17], stale;
             uint32_t fl;
-            if (!t->vols[v])
+            /* a reference, not the read lock across the fill, which takes db->lock: tsdb_get_volume_stats says why */
+            pthread_rwlock_rdlock(&t->lock);
+            bool past = v >= t->nvols;
+            eng *e EREFM = !past && t->vols[v] ? eng_ref_meta(t->vols[v]) : NULL;
+            pthread_rwlock_unlock(&t->lock);
+            if (one && !e)
+                rc = TSDB_ERR_INVALID;
+            if (past || rc)
+                break;
+            if (!e)
                 continue;
-            if ((rc = eng_tenant_fill(t->vols[v], no, x, &fl, &stale)) != 0)
+            if ((rc = eng_tenant_fill(e, no, x, &fl, &stale)) != 0)
                 break;
             for (int i = 0; i < 17; i++)
                 sum[i] += x[i];
             out->flags |= fl;
             out->stale_s = MAX(out->stale_s, stale);
+            if (one)
+                break;
         }
-        pthread_rwlock_unlock(&t->lock);
         if (rc == 0)
             memcpy(&out->series, sum, sizeof sum);
     }
