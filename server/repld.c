@@ -1393,9 +1393,11 @@ static void bulk_out(struct rvol *rv, int fd, uint64_t size, const char *mname, 
     for (int i = 0; i < (int)rv->rec.nrep && i < META_REPLICAS_MAX; i++) {
         if (i == rv->self || (to >= 0 && i != to))
             continue;
-        if (to < 0 && !peer_in_isr_locked(rv, i) && rv->peer[i].full)
-            continue; /* E30 (D17): do not ship part files to a FULL non-ISR replica; it FETCHes once FULL clears */
         struct plink *l = link_of(rv->rec.rep[i].node, 1);
+        if (to < 0 && !peer_in_isr_locked(rv, i) && (rv->peer[i].full || (l && !plink_up(l) && G.mutant != RM_SHIPDEAD)))
+            continue; /* E30 (D17): do not ship part files to a FULL non-ISR replica; it FETCHes once FULL clears.
+                       * Nor to one whose link is down: each queued job holds the file open until the peer is back
+                       * or its link is pruned, and the replica fetches what it missed at its apply anyway. */
         struct shipjob *sj = l ? malloc(sizeof *sj) : NULL;
         if (!sj)
             continue;
@@ -3984,6 +3986,7 @@ void repld_init(tsdb *t, const char *dir)
                : !strcmp(mu, "keepafterout")   ? RM_KEEPAFTEROUT
                : !strcmp(mu, "fullafteradmit") ? RM_FULLAFTERADMIT
                : !strcmp(mu, "youngleavebelow") ? RM_YOUNGLB
+               : !strcmp(mu, "shipdead")       ? RM_SHIPDEAD
                                                : RM_NONE;
     rw_mutant = !mu                         ? RW_MUT_NONE
                 : !strcmp(mu, "checknocmp") ? RW_MUT_NOCMP

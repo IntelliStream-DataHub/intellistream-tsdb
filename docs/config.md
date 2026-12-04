@@ -184,7 +184,6 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `client.rdma.mode` | `--client-rdma` | off,auto,on | off | Allow client connections to upgrade from TCP to RDMA verbs after HELLO/login: off (TCP only), auto (enable when an RDMA pool opens, else TCP), or on (refuse to start without a client RDMA pool). |
 | `client.rdma.device` | `--client-rdma-device` | list | unset | RDMA device and port for client connections (NAME[:PORT], comma-separated). Default: first active InfiniBand port. |
 | `client.rdma.pool_mb` | `--client-rdma-pool-mb` | size (plain: MiB) | 256 | Registered RDMA pool memory per device for client connections (default 256 MiB; needs LimitMEMLOCK). |
-| `client.rdma.poll_us` | `--client-rdma-poll-us` | integer | 0 | Microseconds to busy-poll client RDMA completion queues (0 to 10000; 0 = event-driven). |
 | `cluster.forward` | `--forward` | on,off | on | Whether a request for a volume another member leads is forwarded there (on) or answered MOVED to it (off). |
 | `cluster.fwd.wait` | `--fwd-wait-ms` | duration (plain: ms) | 2s | How long a request for a volume another member leads may wait to be sent there (forwarded) before it is answered UNAVAILABLE (definite: nothing reached the leader). |
 | `cluster.fwd.max.age` | `--fwd-max-age-ms` | duration (plain: ms) | 1s | A request older than this since it was read is never forwarded, and its leader refuses it (UNAVAILABLE). At most 2 s: clients resend no earlier than 3 s after sending. |

@@ -418,12 +418,41 @@ cgroup, so `nice` does not keep your work out of its way.
   the link's poll, the drain (error state, a marker, then destroy) before any slot goes back; `plr_ep_encode/decode` are
   the numbers the upgrade exchanges over the TCP link. Every verb goes through `struct plr_ops`: `server/plrdma_dl.c`
   fills it by dlopen of libibverbs (`NO_RDMA=1` leaves it out), `tests/plr_fake.h` is a fake fabric that checks
-  ownership and flushes a failed queue pair asynchronously, as an HCA does. `tests/test_plrdma.c` (mutants `writtencqe
-  noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte`;
+  ownership and flushes a failed queue pair asynchronously, as an HCA does. A connection whose queue pair failed
+  writes one byte on its TCP anchor before closing it (`rd_close`): the dialer counts only failures, a bare EOF is a
+  restart, so without the byte an acceptor with a bad queue pair is redialed on RDMA for ever (`backoffacc`).
+  A stopped dialed link (`plink_stop`, `repld_prune_links`) completes its queued bulk jobs with `PL_E_CLOSED` and
+  refuses new ones (each job holds an open part file until its done runs; mutant `stopjobs`), and `bulk_out` ships a
+  COMMIT's files to a non-ISR replica only while its link is up (`test_cluster shipdown`, mutant `shipdead`).
+  `tests/test_plrdma.c` (mutants `writtencqe
+  noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte nofailbyte
+  failbytealways`;
   `--verbs-listen`/`--verbs-dial` run two hosts on real InfiniBand with `rnr_retry` 0, the numbers of design-rdma.md §3.6).
   `server/stagepool.[ch]`: the follower's stage workers of `repld.c`, one bounded pool per disk (a hung disk fills only
   its own; a full pool refuses the file and never stages it on the link thread; `tests/test_stagepool.c`, mutant
-  `onepool nosignal drainactive nobytes nogive noexpire noclear`, `make stagepool-mutants`). `server/repld.c`: the replication driver, one thread and one `repl` core per replicated volume
+  `onepool nosignal drainactive nobytes nogive noexpire noclear`, `make stagepool-mutants`).
+  tsdbd's client RDMA path (`RDMA_UPGRADE`, `rdma_activate`, `rdma_run`) is tested on the fake fabric by
+  `build/tsdbd-rdmafake` (tsdbd with `-DTSDB_TEST_RDMAFAKE`, `tests/tsdbd_rdmafake.h`: a client thread of the same
+  process) and `tests/test_rdma_server.sh` (part of `test-net`; the run under `make asan` is what finds a connection
+  freed twice or used after its free): a close of a connection inside `rdma_step` only marks it dead
+  (`rdma_in_step`), and `rdma_activate` never closes it (its caller does, once).
+  The C client's side (`client/tsdb_rdma.c`, `client/tsdb_client.c` `maybe_upgrade_rdma`): the server can send only as many
+  replies as the client has data slots, and a slot goes back when its bytes are read, so a client that pipelines
+  (`tsdbc_insert_async`) takes the arrived replies off the slots into a spill buffer (`crd_spill`, up to 4 MiB, read
+  first by `tsdbc_rdma_read`) while it sends or waits to send: otherwise tsdbd's output froze and, past `--send-timeout`,
+  it closed the connection (`tests/test_client_rdma.c`, real device, skips without one; the spill inside `crd_wait` has
+  no test, see the comment there). Nothing takes the replies off the slots between the application's calls, so tsdbd's
+  tick (`on_tick`, `rdma_unread_small`) leaves the send window of an rdma-active connection alone while no more than
+  `RDMA_UNREAD_SLACK` (256 KiB, what a TCP socket buffer would have absorbed) of replies wait; a larger backlog is closed
+  by the window as ever (`test_rdma_server.sh` modes `unread` and `unreadbig`). `TSDBC_RDMA_AUTO` that finds the
+  upgrade accepted and the queue pair not connecting (a port that is up on another fabric) redials on a new socket
+  without RDMA (`rdma_fell_back`; in `reconnect_to` as well) and skips RDMA for 5 minutes process-wide
+  (`g_rdma_off_until`: one timer for every node, not one per node; the fallback connection keeps its AUTO mode for a later
+  reconnect); `TSDBC_RDMA_ON` stays a hard error. A cached device and port are asked again at each connect
+  (`crd_get_dev`: a fixed port that is not ACTIVE is TCP's business, one without a fixed port goes on to the search; LID,
+  GID and MTU are refreshed and copied under `g_crd_mu` into the connection, `struct crd_snap`). `tests/test_client_rdma_fallback.c`
+  (stubs of the `tsdbc_rdma_*` calls ahead of the library, a fake server; in `test-net`).
+  `server/repld.c`: the replication driver, one thread and one `repl` core per replicated volume
   (log records on the peer data links, `server/replwire.[ch]` their encoding, fuzzed by `fuzz-replframe`; part files
   over the bulk link; commit point; promotion of the record's leader); a leader's WAL record stays below
   `jr_rec_max_rows` so that it fits one peer frame; its index of record starts (`idx_*`, rec_find) is sorted and is

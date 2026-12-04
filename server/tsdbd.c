@@ -374,6 +374,7 @@ typedef struct conn {
     bool rdma_ready;    /* 24-byte RDMA_HELLO/RDMA_READY token probe completed on the QP */
     bool rdma_poll_armed;   /* io_uring: EV_RDMA POLL_ADD is in flight on rdma_fd */
     bool anchor_poll_armed; /* io_uring: EV_ANCHOR POLL_ADD is in flight on c->fd */
+    bool rdma_in_step;      /* rdma_step runs on it: a close inside it only marks the connection dead */
     bool rdma_in_ready;     /* queued in rdma_ready_head for another drain turn */
     struct conn *rdma_ready_next;
     struct plr_conn *rdma;
@@ -485,7 +486,6 @@ static ev wake_ev = {EV_WAKE, NULL}, tick_ev = {EV_TICK, NULL}, nop_ev = {EV_NOP
 #endif
 static struct plr_pool *client_rdma_pools[PL_RDMA_POOLS_MAX];
 static int client_rdma_npools;
-static uint32_t client_rdma_poll_us;
 static conn *rdma_ready_head, *rdma_ready_tail;
 static size_t nrdma_ready;
 static conn *conns;
@@ -4470,7 +4470,7 @@ static void handle_op(req *r)
             rc = errno == ENOBUFS ? TSDB_ERR_NOMEM : TSDB_ERR_IO;
             break;
         }
-        if (plr_conn_start_opt(rconn, &peer_ep, 0, client_rdma_poll_us, rerr, sizeof rerr) != 0) {
+        if (plr_conn_start_opt(rconn, &peer_ep, 0, 0, rerr, sizeof rerr) != 0) {
             fprintf(stderr, "tsdbd: client rdma: %s\n", rerr);
             plr_conn_free(rconn);
             rc = TSDB_ERR_IO;
@@ -6420,6 +6420,17 @@ static void rdma_step(conn *c)
     rdma_rearm(c);
 }
 
+/* rdma_step with the connection pinned: a close inside it (a bad frame, a queue pair error, the last send drained)
+ * leaves the memory to this function, as ep_round keeps in_ready set; the step reads the connection after the close. */
+static void rdma_run(conn *c)
+{
+    c->rdma_in_step = true;
+    rdma_step(c);
+    c->rdma_in_step = false;
+    if (c->dead && !c->in_ready && !c->rdma_in_ready)
+        free(c);
+}
+
 static void rdma_drain_ready(void)
 {
     for (size_t n = nrdma_ready; n > 0 && rdma_ready_head; n--) {
@@ -6435,17 +6446,18 @@ static void rdma_drain_ready(void)
             continue;
         }
         if (!c->closed && c->rdma_active)
-            rdma_step(c);
+            rdma_run(c);
     }
 }
 
-static void rdma_activate(conn *c, struct plr_conn *pr)
+/* Switches the connection to the queue pair. False: it could not (pr is freed); the caller closes the connection, once:
+ * closing it here as well freed it twice (a byte pipelined behind RDMA_UPGRADE, tests/test_rdma_server.sh). */
+static bool rdma_activate(conn *c, struct plr_conn *pr)
 {
     int rfd = plr_conn_fd(pr);
     if (rfd < 0 || c->in.len > 0 || c->closed) {
         plr_conn_free(pr);
-        conn_close(c);
-        return;
+        return false;
     }
     if (io == IO_EPOLL) {
         if ((size_t)rfd >= fd_conn_cap) {
@@ -6455,8 +6467,7 @@ static void rdma_activate(conn *c, struct plr_conn *pr)
             conn **t = realloc(fd_conn, cap * sizeof *t);
             if (!t) {
                 plr_conn_free(pr);
-                conn_close(c);
-                return;
+                return false;
             }
             memset(t + fd_conn_cap, 0, (cap - fd_conn_cap) * sizeof *t);
             fd_conn = t;
@@ -6465,8 +6476,7 @@ static void rdma_activate(conn *c, struct plr_conn *pr)
         struct epoll_event e = {.events = EPOLLIN, .data.fd = rfd};
         if (epoll_ctl(epfd, EPOLL_CTL_ADD, rfd, &e) != 0) {
             plr_conn_free(pr);
-            conn_close(c);
-            return;
+            return false;
         }
         fd_conn[rfd] = c;
     }
@@ -6480,11 +6490,10 @@ static void rdma_activate(conn *c, struct plr_conn *pr)
     c->recv_inflight = false;
     c->send_inflight = false;
     atomic_store_explicit(&c->recv_armed, false, memory_order_release);
-    if (!rdma_arm_anchor(c)) {
-        conn_close(c);
-        return;
-    }
+    if (!rdma_arm_anchor(c))
+        return false;
     rdma_queue_ready(c);
+    return true;
 }
 
 static size_t pre_queued(const conn *c);
@@ -6605,8 +6614,7 @@ static bool submit_send(conn *c)
         if (activate_rdma) {
             buf_shrink(&c->sending);
             c->rdma_hold = false;
-            rdma_activate(c, activate_rdma);
-            return !c->closed;
+            return rdma_activate(c, activate_rdma); /* false: the caller closes, once */
         }
         if (c->sending.len == 0) {
             buf_shrink(&c->sending);
@@ -6720,7 +6728,7 @@ static void conn_free(conn *c)
     auth_conn_free(&c->auth); /* no lock: the event loop never waits for auth_mu */
     pthread_mutex_destroy(&c->lock);
     pthread_cond_destroy(&c->cv);
-    if (c->in_ready || c->rdma_in_ready)
+    if (c->in_ready || c->rdma_in_ready || c->rdma_in_step)
         c->dead = true;
     else
         free(c);
@@ -7035,6 +7043,19 @@ static void unpark_some(void)
     }
 }
 
+/* Bytes a TCP connection's socket buffers would have taken without a reader; an RDMA connection has no such buffer
+ * (its credits are a few receive slots), so on_tick leaves its output unwatched while no more than this waits. */
+#define RDMA_UNREAD_SLACK (256u << 10)
+
+/* The reply bytes waiting on rdma-active c: what is being sent and what the workers queued. Event loop thread. */
+static bool rdma_unread_small(conn *c)
+{
+    pthread_mutex_lock(&c->lock);
+    size_t pending = (c->sending.len - c->sent) + c->out.len;
+    pthread_mutex_unlock(&c->lock);
+    return pending <= RDMA_UNREAD_SLACK;
+}
+
 /* Once a second: closes connections whose frame was started frame_timeout_s ago and is still incomplete while
  * the server waits for its bytes (not one parked or held back by its own pipeline), and those whose output has
  * not moved for send_timeout_s. Run after the events that came with it (ep_loop, uring_loop). */
@@ -7099,7 +7120,13 @@ static void on_tick(void)
          * must see at least SEND_MIN_RATE bytes a second consumed, else the connection is closed; a window that
          * has seen that starts again. Any change of the queue used to count, so a client reading a few bytes a
          * minute held a worker (and up to 18 MB of buffers) as long as it liked (review m1). */
-        if (c->send_inflight && !c->closed) {
+        if (c->send_inflight && !c->closed && c->rdma_active && rdma_unread_small(c)) {
+            /* A client over RDMA holds at most its receive slots (4 to 8 replies), where a TCP socket buffer absorbs
+             * hundreds of kilobytes: one that pipelined a batch and works on before it reads it must not lose its
+             * connection for that. The window starts again when the backlog grows past a socket buffer's worth. */
+            c->tx_t0 = now_ms;
+            c->tx_base = -1;
+        } else if (c->send_inflight && !c->closed) {
             int q;
             if (sock_outq(c->fd, &q) == 0) {
                 int64_t acked = atomic_load_explicit(&c->tx_total, memory_order_relaxed) - q;
@@ -7394,7 +7421,7 @@ static void uring_loop(void)
                 } else if (plr_conn_take_events(rc_c->rdma) < 0) {
                     conn_close(rc_c);
                 } else {
-                    rdma_step(rc_c);
+                    rdma_run(rc_c);
                 }
                 break;
             }
@@ -7666,6 +7693,18 @@ static void on_signal(int sig)
     stopping = 1;
     wake_signal();
 }
+
+#ifdef TSDB_TEST_RDMAFAKE
+/* build/tsdbd-rdmafake: the client RDMA path on the fake fabric, with a client thread of the same process
+ * (tests/test_rdma_server.sh) */
+#ifndef TSDB_TEST_HOOKS
+#error "TSDB_TEST_RDMAFAKE requires TSDB_TEST_HOOKS (never allowed in release builds)"
+#endif
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../tests/tsdbd_rdmafake.h"
+#pragma GCC diagnostic pop
+#endif
 
 #ifdef TSDB_TEST_HOOKS
 static int apply_plrdma_test(struct plr_pool_cfg *pc, int verbose)
@@ -8220,7 +8259,6 @@ int main(int argc, char **argv)
                                    {"client-rdma", required_argument, 0, 0x131},
                                    {"client-rdma-device", required_argument, 0, 0x132},
                                    {"client-rdma-pool-mb", required_argument, 0, 0x133},
-                                   {"client-rdma-poll-us", required_argument, 0, 0x134},
                                    {"disk", required_argument, 0, 0x129},
                                    {"role", required_argument, 0, 0x12a},
                                    {"allow-shared-device", no_argument, 0, 0x12b},
@@ -8556,9 +8594,6 @@ int main(int argc, char **argv)
             break;
         case 0x133:
             crdma_pool_mb = (uint64_t)num_arg("client-rdma-pool-mb", optarg, 1, 16384);
-            break;
-        case 0x134:
-            client_rdma_poll_us = (uint32_t)num_arg("client-rdma-poll-us", optarg, 0, 10000);
             break;
         case 0x129: {
             if (ndisks >= DISKS_MAX) {
@@ -9456,7 +9491,11 @@ int main(int argc, char **argv)
     }
     if (crdma_mode != PL_RDMA_OFF) {
         char rerr[256];
+#ifdef TSDB_TEST_RDMAFAKE
+        const struct plr_ops *crops = rdmafake_start(port);
+#else
         const struct plr_ops *crops = plrdma_verbs(rerr, sizeof rerr);
+#endif
         if (!crops) {
             if (crdma_mode == PL_RDMA_ON) {
                 fprintf(stderr, "tsdbd: --client-rdma on: %s\n", rerr);

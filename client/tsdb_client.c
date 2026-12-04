@@ -88,6 +88,7 @@ struct tsdbc {
     int rdma_mode, rdma_poll_us;
     char *rdma_dev;
     tsdbc_rdma *rdma;
+    bool rdma_fell_back;     /* AUTO: the upgrade was accepted but the queue pair did not connect; this socket is spent */
     /* tsdbc_latest_by_name: names already resolved to ids (an id never changes meaning, so it is never stale) */
     struct name_ent {
         char *name;
@@ -248,7 +249,19 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
     if (connect_ms > 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
     if (rc) {
+        bool fell_back = c->rdma_fell_back;
         tsdbc_close(c);
+        if (fell_back) {
+            /* AUTO: the fabric failed after the server accepted the upgrade. TCP works, so use it, on a new socket. */
+            tsdbc_options plain = *o;
+            plain.rdma = TSDBC_RDMA_OFF;
+            int prc = tsdbc_connect_opts(host, port, &plain, out);
+            /* The socket is plain, the connection is not: a later reconnect (MOVED, a failover) tries RDMA again once
+             * the pause is over, as the caller asked. */
+            if (prc == 0)
+                (*out)->rdma_mode = o->rdma;
+            return prc;
+        }
         return rc;
     }
     *out = c;
@@ -788,10 +801,23 @@ static int parse_node(const char *s, char *host, size_t cap, int *port)
     return 0;
 }
 
+/* AUTO mode and a fabric that does not work (the port is up but not on a fabric the server shares, a partition): when a
+ * queue pair fails to connect, no AUTO connection of this process tries RDMA for this long. mono_ms() value; 0 = no. */
+#define TSDBC_RDMA_RETRY_MS (5 * 60 * 1000)
+static int64_t g_rdma_off_until;
+#ifdef TSDBC_TEST_HOOKS /* the tests' build of this file only, never libtsdbclient.a (tests/client_hooks.h) */
+int64_t tsdbc_test_rdma_retry_ms; /* tests/test_client_rdma_fallback.c: a short pause instead of five minutes */
+#define RDMA_RETRY_MS() (tsdbc_test_rdma_retry_ms ? tsdbc_test_rdma_retry_ms : (int64_t)TSDBC_RDMA_RETRY_MS)
+#else
+#define RDMA_RETRY_MS() ((int64_t)TSDBC_RDMA_RETRY_MS)
+#endif
+
 static int maybe_upgrade_rdma(tsdbc *c, int timeout_ms)
 {
     if (c->rdma_mode == TSDBC_RDMA_OFF)
         return 0;
+    if (c->rdma_mode == TSDBC_RDMA_AUTO && mono_ms() < __atomic_load_n(&g_rdma_off_until, __ATOMIC_RELAXED))
+        return 0; /* the fabric failed a moment ago: TCP, without paying the probe's timeout again */
     if (!(c->hello_flags & TSDB_HELLO_RDMA)) {
         if (c->rdma_mode == TSDBC_RDMA_ON) {
             fprintf(stderr, "tsdbc: server does not advertise client RDMA support\n");
@@ -835,6 +861,12 @@ static int maybe_upgrade_rdma(tsdbc *c, int timeout_ms)
         fprintf(stderr, "tsdbc: %s\n", rerr);
         tsdbc_rdma_close(rc);
         c->broken = true;
+        if (c->rdma_mode == TSDBC_RDMA_AUTO) {
+            /* The server already holds this socket as the anchor of a queue pair that never came up, so it cannot
+             * carry TCP any more: the caller dials again, and the next connections skip RDMA for a while. */
+            __atomic_store_n(&g_rdma_off_until, mono_ms() + RDMA_RETRY_MS(), __ATOMIC_RELAXED);
+            c->rdma_fell_back = true;
+        }
         return TSDB_ERR_IO;
     }
     c->rdma = rc;
@@ -862,7 +894,7 @@ static int handshake(tsdbc *c, int connect_ms)
 /* Moves the connection to host:port (the requests kept stay kept: the caller sends them again). On failure the
  * old connection is as it was. The connect and the handshake take at most the time left of the retry budget
  * (deadline, a mono_ms value), so a followed MOVED cannot spend a connect timeout per node past it. */
-static int reconnect_to(tsdbc *c, const char *host, int port, int64_t deadline)
+static int reconnect_once(tsdbc *c, const char *host, int port, int64_t deadline)
 {
     int connect_ms = c->connect_ms == 0 ? TSDBC_CONNECT_TIMEOUT_MS : c->connect_ms < 0 ? 0 : c->connect_ms;
     int64_t left = deadline - mono_ms();
@@ -919,6 +951,19 @@ static int reconnect_to(tsdbc *c, const char *host, int port, int64_t deadline)
     if (c->timeout_ms > 0)
         tsdbc_set_timeout(c, c->timeout_ms);
     return 0;
+}
+
+static int reconnect_to(tsdbc *c, const char *host, int port, int64_t deadline)
+{
+    c->rdma_fell_back = false;
+    int rc = reconnect_once(c, host, port, deadline);
+    if (rc && c->rdma_fell_back) {
+        /* AUTO and a queue pair that did not connect: the old connection is as it was; once more, now without RDMA
+         * (the failure started the timer that makes AUTO skip it). */
+        c->rdma_fell_back = false;
+        rc = reconnect_once(c, host, port, deadline);
+    }
+    return rc;
 }
 
 /* After MOVED: to the address it names, else to another node of the connect string. 0 when connected somewhere

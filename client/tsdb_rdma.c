@@ -87,6 +87,14 @@ struct crd_dev {
 };
 static struct crd_dev *g_crd_devs;
 
+/* What a connection reads of a device after crd_get_dev let go of g_crd_mu: a copy made under the lock, because a
+ * later lookup refreshes the cached entry's LID, MTU and GID there while this connection is being made. */
+struct crd_snap {
+    uint8_t mtu;
+    uint16_t lid;
+    uint8_t gid[16];
+};
+
 static void put16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)v;
@@ -179,7 +187,7 @@ static int crd_load_verbs(char *err, size_t errlen)
     return 0;
 }
 
-static struct crd_dev *crd_get_dev(const char *dev_spec, char *err, size_t errlen)
+static struct crd_dev *crd_get_dev(const char *dev_spec, struct crd_snap *sn, char *err, size_t errlen)
 {
     char want_name[64] = {0};
     int want_port = 0;
@@ -209,6 +217,30 @@ static struct crd_dev *crd_get_dev(const char *dev_spec, char *err, size_t errle
     }
     for (struct crd_dev *d = g_crd_devs; d; d = d->next) {
         if (strcmp(d->req_name, want_name) == 0 && d->req_port == want_port) {
+            /* The device and port are kept for the life of the process, but a port goes down (a cable, a switch) and
+             * a subnet manager may give it another LID: ask again, so that a dead port is TCP's business (NULL) and a
+             * moved one is advertised as it is now. */
+            struct ibv_port_attr pa;
+            if (crd_port_query(d->ctx, d->port, &pa) != 0 || pa.state != IBV_PORT_ACTIVE) {
+                if (want_port) { /* a fixed port that is down: TCP's business */
+                    snprintf(err, errlen, "client rdma: port %s:%d is not active",
+                             d->req_name[0] ? d->req_name : "device", d->port);
+                    pthread_mutex_unlock(&g_crd_mu);
+                    return NULL;
+                }
+                /* No port named: another port or HCA may be active. One used before is further down this list (a port
+                 * that came back must not open the device again: entries are never closed); a new one is found by
+                 * the search below, which puts it in front of this entry. */
+                continue;
+            }
+            d->lid = pa.lid;
+            d->mtu = (uint8_t)pa.active_mtu;
+            union ibv_gid gid;
+            if (V.query_gid(d->ctx, d->port, d->gid_index, &gid) == 0)
+                memcpy(d->gid, gid.raw, 16);
+            sn->mtu = d->mtu;
+            sn->lid = d->lid;
+            memcpy(sn->gid, d->gid, 16);
             pthread_mutex_unlock(&g_crd_mu);
             return d;
         }
@@ -284,6 +316,11 @@ static struct crd_dev *crd_get_dev(const char *dev_spec, char *err, size_t errle
             V.close_device(ctx);
     }
     V.free_device_list(list);
+    if (found) {
+        sn->mtu = found->mtu;
+        sn->lid = found->lid;
+        memcpy(sn->gid, found->gid, 16);
+    }
     pthread_mutex_unlock(&g_crd_mu);
     return found;
 }
@@ -294,6 +331,7 @@ struct crd_rslot {
 
 struct tsdbc_rdma {
     struct crd_dev *dev;
+    struct crd_snap dsnap; /* the device's MTU, LID and GID as they were when this connection was made */
     struct ibv_comp_channel *ch;
     struct ibv_cq *cq;
     struct ibv_qp *qp;
@@ -312,7 +350,13 @@ struct tsdbc_rdma {
     int poll_us;
     int err, ended;
     unsigned marks;
+    uint8_t *spill; /* replies taken off the receive slots while the application sends (crd_spill), read first */
+    size_t spill_len, spill_off, spill_cap;
 };
+
+/* What may wait in the spill buffer: past it a client that only sends is held back by its credits, as it is by a full
+ * socket buffer on TCP. */
+#define CRD_SPILL_MAX ((size_t)4 << 20)
 
 static inline uint8_t *crd_slot(const tsdbc_rdma *r, uint32_t idx) { return r->base + (size_t)idx * r->slot; }
 
@@ -415,6 +459,53 @@ static void crd_pump(tsdbc_rdma *r, int closing)
         crd_repost_batch(r, rx_rep, nrx);
 }
 
+/* The server can send only as many replies as this side has data slots, and a slot goes back (a credit to the server)
+ * only when its bytes are read. A client that pipelines (tsdbc_insert_async) reads nothing for as long as it sends, so
+ * after D replies the server's output stopped moving and, past --send-timeout, it closed the connection. While the
+ * application sends or waits to send, the arrived replies are copied to the spill buffer and their slots are posted
+ * again: the credits go back, and tsdbc_rdma_read returns the copy first. On TCP the kernel buffers do this. */
+static void crd_spill(tsdbc_rdma *r)
+{
+    uint16_t rep[CRD_BATCH_MAX];
+    int nrep = 0;
+    while (r->rq_n > 0 && !r->err && r->spill_len - r->spill_off < CRD_SPILL_MAX) {
+        uint16_t idx = r->rq[r->rq_head];
+        struct crd_rslot *s = &r->rs[idx];
+        size_t k = s->len - s->off;
+        if (r->spill_off == r->spill_len)
+            r->spill_off = r->spill_len = 0;
+        if (r->spill_len + k > r->spill_cap) {
+            if (r->spill_off > 0) {
+                memmove(r->spill, r->spill + r->spill_off, r->spill_len - r->spill_off);
+                r->spill_len -= r->spill_off;
+                r->spill_off = 0;
+            }
+            if (r->spill_len + k > r->spill_cap) {
+                size_t cap = r->spill_cap ? r->spill_cap * 2 : (size_t)64 << 10;
+                while (cap < r->spill_len + k)
+                    cap *= 2;
+                uint8_t *nb = realloc(r->spill, cap);
+                if (!nb)
+                    break; /* the slot stays where it is: the application's read takes it */
+                r->spill = nb;
+                r->spill_cap = cap;
+            }
+        }
+        memcpy(r->spill + r->spill_len, crd_slot(r, idx) + CRD_HDR + s->off, k);
+        r->spill_len += k;
+        r->rq_head = (uint16_t)((r->rq_head + 1) % r->R);
+        r->rq_n--;
+        rep[nrep++] = idx;
+        r->owed_data++;
+        if (nrep == CRD_BATCH_MAX) {
+            crd_repost_batch(r, rep, nrep);
+            nrep = 0;
+        }
+    }
+    if (nrep > 0 && !r->err)
+        crd_repost_batch(r, rep, nrep);
+}
+
 static void crd_maybe_credit(tsdbc_rdma *r)
 {
     if (r->err || r->ended)
@@ -478,6 +569,11 @@ static int crd_take_events(tsdbc_rdma *r)
     return 0;
 }
 
+/* want_out also spills (crd_spill): a sender that waits for send credits while replies sit unread is the deadlock the
+ * spill exists for, because the server stops reading its requests once its output is held (out_wait), so it grants no
+ * credit until this side gives the reply slots back. No test: it needs a server that stops reading at the moment the
+ * client blocks, which neither the real HCA nor the fake fabric can be made to do on cue here (test_client_rdma's
+ * pipelines never block on credits); it is covered by the argument, not by an assertion. */
 static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
 {
     uint64_t t0 = crd_mono_ns();
@@ -486,6 +582,8 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
     uint64_t spin_until = t0 + (uint64_t)spin_us * 1000ull;
     for (;;) {
         crd_pump(r, 0);
+        if (want_out)
+            crd_spill(r);
         crd_maybe_credit(r);
         if (r->err) {
             errno = r->err;
@@ -511,6 +609,8 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
             return -1;
         }
         crd_pump(r, 0);
+        if (want_out)
+            crd_spill(r);
         crd_maybe_credit(r);
         if (r->err) {
             errno = r->err;
@@ -572,7 +672,8 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
 
 tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_LEN], char *err, size_t errlen)
 {
-    struct crd_dev *dev = crd_get_dev(dev_spec, err, errlen);
+    struct crd_snap dsnap;
+    struct crd_dev *dev = crd_get_dev(dev_spec, &dsnap, err, errlen);
     if (!dev)
         return NULL;
     /* Pick slot geometry based on RLIMIT_MEMLOCK: 256 KiB x (8+4+16) = 7 MiB when memlock allows,
@@ -600,6 +701,7 @@ tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_
         return NULL;
     }
     r->dev = dev;
+    r->dsnap = dsnap;
     r->slot = slot;
     r->D = D;
     r->K = K;
@@ -671,11 +773,11 @@ tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_
     }
     memset(ep_out, 0, TSDB_RDMA_EP_LEN);
     ep_out[0] = 1;
-    ep_out[1] = dev->mtu;
+    ep_out[1] = r->dsnap.mtu;
     ep_out[2] = dev->link_layer;
     ep_out[3] = dev->port;
-    put16(ep_out + 4, dev->lid);
-    memcpy(ep_out + 6, dev->gid, 16);
+    put16(ep_out + 4, r->dsnap.lid);
+    memcpy(ep_out + 6, r->dsnap.gid, 16);
     put32(ep_out + 22, r->qpn);
     put32(ep_out + 26, r->psn);
     put32(ep_out + 30, r->slot);
@@ -709,7 +811,7 @@ int tsdbc_rdma_connect(tsdbc_rdma *r, const uint8_t peer_ep[TSDB_RDMA_EP_LEN],
     struct ibv_qp_attr a;
     memset(&a, 0, sizeof a);
     a.qp_state = IBV_QPS_RTR;
-    a.path_mtu = (enum ibv_mtu)(p_mtu < r->dev->mtu ? p_mtu : r->dev->mtu);
+    a.path_mtu = (enum ibv_mtu)(p_mtu < r->dsnap.mtu ? p_mtu : r->dsnap.mtu);
     a.dest_qp_num = p_qpn;
     a.rq_psn = p_psn;
     a.max_dest_rd_atomic = 1;
@@ -717,7 +819,7 @@ int tsdbc_rdma_connect(tsdbc_rdma *r, const uint8_t peer_ep[TSDB_RDMA_EP_LEN],
     a.ah_attr.dlid = p_lid;
     a.ah_attr.sl = 0;
     a.ah_attr.port_num = r->dev->port;
-    if (r->dev->link_layer == CRD_LL_ETH || memcmp(p_gid, r->dev->gid, 8) != 0) {
+    if (r->dev->link_layer == CRD_LL_ETH || memcmp(p_gid, r->dsnap.gid, 8) != 0) {
         a.ah_attr.is_global = 1;
         memcpy(a.ah_attr.grh.dgid.raw, p_gid, 16);
         a.ah_attr.grh.sgid_index = (uint8_t)r->dev->gid_index;
@@ -789,6 +891,13 @@ ssize_t tsdbc_rdma_writev(tsdbc_rdma *r, const struct iovec *iov, int n, int tcp
     size_t total = 0;
     for (int i = 0; i < n; i++)
         total += iov[i].iov_len;
+    crd_pump(r, 0);
+    crd_spill(r);
+    crd_maybe_credit(r);
+    if (r->err) {
+        errno = r->err;
+        return -1;
+    }
     size_t pos = 0, vo = 0;
     int vi = 0;
     while (vi < n && iov[vi].iov_len == 0)
@@ -872,6 +981,14 @@ ssize_t tsdbc_rdma_read(tsdbc_rdma *r, void *dst, size_t n, int tcp_fd, int time
     if (!r || r->err) {
         errno = r && r->err ? r->err : EIO;
         return -1;
+    }
+    if (r->spill_off < r->spill_len) {
+        size_t k = r->spill_len - r->spill_off;
+        if (k > n)
+            k = n;
+        memcpy(dst, r->spill + r->spill_off, k);
+        r->spill_off += k;
+        return (ssize_t)k;
     }
     if (!r->rq_n) {
         crd_pump(r, 0);
@@ -984,6 +1101,7 @@ void tsdbc_rdma_close(tsdbc_rdma *r)
         munmap(r->base, r->bytes);
     free(r->rs);
     free(r->rq);
+    free(r->spill);
     free(r);
 }
 

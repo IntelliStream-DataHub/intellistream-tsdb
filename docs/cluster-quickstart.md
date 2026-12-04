@@ -98,6 +98,7 @@ Add these flags to `tsdbd` to accelerate peer replication (`--peer-rdma`) and/or
 ```
 
 - Use `--peer-rdma-device DEV[:PORT]` / `--client-rdma-device DEV[:PORT]` to pin a specific HCA (required for RoCE/iWARP; InfiniBand ports are auto-detected).
+- A client with `TSDBC_RDMA_AUTO` whose RDMA connection does not come up (the port is up but on another fabric) connects over TCP instead, and leaves RDMA alone for 5 minutes (for every node it connects to: the pause is one timer of the process, not one per node); `TSDBC_RDMA_ON` fails.
 - On hosts where `io_uring` is disabled by policy, add `--io epoll`.
 - For production deployments, manage `tsdbd` via `dist/cluster.properties` and `dist/tsdbd-cluster@.service` ([cluster-operations.md](cluster-operations.md#install)).
 

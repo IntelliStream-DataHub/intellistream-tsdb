@@ -1096,7 +1096,7 @@ int plink_bulk_send(struct plink *l, const struct pl_job *job)
     int rc = PL_OK;
     pthread_mutex_lock(&l->mu);
     int nj = atomic_load_explicit(&l->njobs, memory_order_relaxed);
-    if (atomic_load(&l->pl->closing))
+    if (atomic_load(&l->pl->closing) || (atomic_load(&l->stopped) && peerlink_mutant != PL_MUT_STOPJOBS)) /* stopped: no thread finishes a job */
         rc = PL_E_CLOSED;
     else if (nj >= MAX_JOBS)
         rc = PL_E_FULL;
@@ -3978,6 +3978,22 @@ static void *dial_main(void *arg)
             }
         }
         gap = reset_gap ? lo : (gap * 2 > hi ? hi : gap * 2);
+    }
+    /* Stopped (repld_prune_links: the member left the set): no connection will ever carry what is queued, and every
+     * job holds an open file that only its done callback closes. peerlink_free completes the jobs of a link it
+     * closes; here they are completed at once, outside l->mu. plink_stop set `stopped` before this point and
+     * plink_bulk_send checks it under l->mu, so no job is added after this drain. */
+    if (atomic_load(&l->stopped) && !atomic_load(&pl->closing) && peerlink_mutant != PL_MUT_STOPJOBS) {
+        pthread_mutex_lock(&l->mu);
+        struct jobq *q = l->jh;
+        l->jh = l->jt = NULL;
+        atomic_store_explicit(&l->njobs, 0, memory_order_release);
+        pthread_mutex_unlock(&l->mu);
+        while (q) {
+            struct jobq *n = q->next;
+            job_done(pl, q, PL_E_CLOSED, 0);
+            q = n;
+        }
     }
     return NULL;
 }

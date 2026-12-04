@@ -4,7 +4,10 @@
 #ifndef TSDB_CLIENT_HOOKS_H
 #define TSDB_CLIENT_HOOKS_H
 
+#include <stdint.h>
+
 extern const char *tsdbc_test_nonce;    /* the client nonce of every later login when set */
+extern int64_t tsdbc_test_rdma_retry_ms; /* the pause of AUTO's RDMA after a queue pair failed (0: five minutes) */
 extern unsigned tsdbc_test_pbkdf2_runs; /* PBKDF2 runs of the key cache so far */
 
 #endif

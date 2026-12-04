@@ -8,7 +8,7 @@
 # the build machine; too close for make test under TSan, where it only prints them).
 # The ISR, keep, ship and backpressure mutants (r3d-isr) are pinned the same way: commitpastremoved (META handed to the
 # core before the metadata group committed it) isr; nominisr (the core without min_isr) and ackbelowminisr (APPLY not
-# held below min_isr) minisr; shipperfile (30 s for each file of a COMMIT) and shipnoisr (the ship wait ignores a
+# held below min_isr) minisr; shipdead (part files queued to a dead replica outside the ISR) shipdown; shipperfile (30 s for each file of a COMMIT) and shipnoisr (the ship wait ignores a
 # replica's exit from the ISR) shipstall; nocap (no keep caps) and nologstartcheck (the core never hears the log start
 # moved) keepcap; noseal (no idle flush) idleseal; noinboxbound (an unbounded inbox) and nospill (every bulk file whole
 # in memory) backpressure; keepignorespeers (the keep bound ignores what the replicas acked) keepfloor; keepwritten (the
@@ -76,6 +76,7 @@ table=(
     "ackbelowminisr|minisr|a write committed only after the ISR shrank below min_isr was answered"
     "shipperfile|shipstall|a large write over ten partitions with a replica stopped took [0-9]+ ms"
     "shipnoisr|shipstall|a large write over ten partitions with a replica stopped took [0-9]+ ms"
+    "shipdead|shipdown|the leader holds [0-9]+ part files open for the dead out-of-ISR replica"
     "nocap|keepcap|the leader keeps [0-9]+ WAL segments for a replica away longer than repl_retain_s"
     "nologstartcheck|keepcap|the replica back past the keep cap never heard it needs a snapshot"
     "noseal|idleseal|an idle volume's rows were not in parts on every server"
