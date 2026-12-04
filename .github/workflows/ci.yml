@@ -87,6 +87,9 @@ jobs:
               echo "::warning::podman unshare does not work on this runner: test_cli_users skips the root cases"
           fi
           make -j"$(nproc)" $GOALS IO="$IO_LIST" 2>&1 | tee ci-logs/make-test.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -169,6 +172,9 @@ jobs:
           fi
           mkdir -p ci-logs
           make asan TEST_TARGET="$TARGET" TEST_GROUPS= IO="$io" 2>&1 | tee ci-logs/make-asan.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -248,6 +254,9 @@ jobs:
           fi
           mkdir -p ci-logs
           make tsan TEST_TARGET="$TARGET" TEST_GROUPS= IO="$io" 2>&1 | tee ci-logs/make-tsan.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -317,6 +326,9 @@ jobs:
         run: |
           mkdir -p ci-logs
           make test-clients-epoll 2>&1 | tee ci-logs/make-test-clients-epoll.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -351,6 +363,9 @@ jobs:
         run: |
           ulimit -n 65536 || true
           make dist-test 2>&1 | tee ci-logs/make-dist-test.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -415,6 +430,9 @@ jobs:
           ulimit -n 65536 || true
           mkdir -p ci-logs
           make integration-tests 2>&1 | tee ci-logs/make-integration-tests.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -462,6 +480,9 @@ jobs:
           set -o pipefail
           make -j"$(nproc)" build/tsdbd build/tsdb
           make integration-mutants MUTATE_ARGS="--logs $PWD/ci-logs/mutants" 2>&1 | tee ci-logs/make-integration-mutants.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -502,6 +523,9 @@ jobs:
           TSDB_V090_CLI="$RUNNER_TEMP/tsdb-v090/build/tsdb" TSDB_REQUIRE_V090_CLI=1 \
               build/test_upgrade "$RUNNER_TEMP" 2>&1 | tee ci-logs/test-upgrade-v090.log
           grep -q 'the 0.9.0 binary refuses an upgraded database' ci-logs/test-upgrade-v090.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -541,6 +565,9 @@ jobs:
           TSDB_V010_CLI="$RUNNER_TEMP/tsdb-v010/build/tsdb" TSDB_REQUIRE_V010_CLI=1 \
               build/test_upgrade "$RUNNER_TEMP" 2>&1 | tee ci-logs/test-upgrade-v010.log
           grep -q 'the 0.10.1 binary refuses a format-10 database' ci-logs/test-upgrade-v010.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -601,6 +628,9 @@ jobs:
           fi
           mkdir -p ci-logs
           make "$TARGET" IO="$io" JEPSEN_DIR="$JEPSEN_DIR" 2>&1 | tee ci-logs/make-jepsen.log
+      - name: Say what failed
+        if: failure()
+        run: .github/scripts/ci-why.sh ci-logs/*.log
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

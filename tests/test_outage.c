@@ -766,6 +766,15 @@ int main(int argc, char **argv)
         CHECK(tsdb_tier_add_dir(troot, tst0, "hdd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
         CHECK(tsdb_tier_add_dir(troot, tst1, "hdd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
         CHECK(tsdb_tier_add_dir(troot, tst2, "hdd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
+        {
+            /* The scratch disk may be nearly full (a CI runner, a build machine): at the default mark of 90% the volume is
+             * FULL and refuses every insert, whatever the domain does. (Above 95% the stores take no chunk either.) */
+            const char *d = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd", *slash = strrchr(d, '/');
+            char cmd[2 * PATH_MAX + 80];
+            snprintf(cmd, sizeof cmd, "%.*stsdb '%s' tier set --young-high-pct 100 </dev/null >/dev/null",
+                     slash ? (int)(slash - d + 1) : 0, d, troot);
+            CHECK(system(cmd) == 0);
+        }
 
         /* Populate & settle a partition before starting tsdbd so queries hit the tier immediately. */
         setenv("TSDB_TEST_TIER", "grace_s=0,keep_s=0", 1);
