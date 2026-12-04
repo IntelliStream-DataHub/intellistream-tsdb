@@ -264,6 +264,7 @@ int chunk_raw_test_gc(chunk_raw_store *rs, uint64_t *damaged_out)
     (void)rs; (void)damaged_out;
     return TSDB_ERR_INVALID;
 }
+void chunk_raw_test_gc_stop(chunk_raw_store *rs) { (void)rs; }
 void chunk_raw_test_cat_part_entries(size_t n) { (void)n; }
 void chunk_raw_test_cat_save_stop(size_t parts) { (void)parts; }
 void chunk_raw_test_cat_save_full(size_t parts) { (void)parts; }
@@ -3055,6 +3056,14 @@ int chunk_raw_test_cat_parts(chunk_raw_store *rs, unsigned *n_out)
     }
     *n_out = n;
     return 0;
+}
+
+void chunk_raw_test_gc_stop(chunk_raw_store *rs)
+{
+    if (rs && rs->dev && rs->gc_started) {
+        cs_gc_stop(rs->dev);
+        rs->gc_started = false;
+    }
 }
 
 int chunk_raw_test_gc(chunk_raw_store *rs, uint64_t *damaged_out)

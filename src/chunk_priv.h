@@ -66,6 +66,7 @@ void chunk_store_test_raw_nomem(int step);
 int chunk_store_test_live_bytes(chunk_store *st, uint64_t *live_out);
 /* raw: collect segments now (the collector drops records that fail their digest); damaged = how many it dropped */
 int chunk_store_test_gc(chunk_store *st, uint64_t *damaged_out);
+int chunk_store_test_gc_stop(chunk_store *st); /* a raw store's background collector ends: only test_gc collects */
 /* raw: the saved catalog: delete a part (-1: all) and do not save it at close; how many parts are on the device */
 int chunk_store_test_cat_drop(chunk_store *st, int part);
 int chunk_store_test_cat_parts(chunk_store *st, unsigned *n_out);

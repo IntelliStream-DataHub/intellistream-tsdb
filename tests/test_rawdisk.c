@@ -2163,6 +2163,9 @@ static void test_raw_gc_drops_rotted(void)
     fill_pattern(vuuid, 16, 61);
     chunk_backend *be = open_one_raw(img, 64ull << 20, sid);
     chunk_store *st = chunk_be_store(be, 0);
+    /* The store's own collector would now and then (one run in 60) move a victim before it is rotted: into the segment
+     * still being written, which the collection below passes over. Only that one collects here. */
+    CHECK(chunk_store_test_gc_stop(st) == 0);
     chunk_geom g;
     CHECK(chunk_geom_make(&g, 1, 0, 1u << 20, 1u << 20) == 0);
     uint8_t *buf = malloc(1u << 20);

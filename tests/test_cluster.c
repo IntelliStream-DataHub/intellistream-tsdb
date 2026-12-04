@@ -685,7 +685,10 @@ static void peer_of(int i, char *out, size_t n) { snprintf(out, n, "127.0.0.1:%d
 /* One admin op to server i; follows NOTLEADER once when `follow`. Returns the op's result; dies when unreachable.
  * The deadline is 30 s: the five servers of a scenario under AddressSanitizer on a machine that other gates keep busy
  * answered a STATUS after more than 10 s (test-trust gate tt4-asan: "closed the connection" at [feed], the deadline
- * of the handshake passing between its two halves); a hung server is the watchdog's to end, not this deadline's. */
+ * of the handshake passing between its two halves); a hung server is the watchdog's to end, not this deadline's.
+ * The leader a NOTLEADER names may have restarted since (a new port, which server i's copy does not have yet): nothing
+ * was sent to it then, and the answer stays server i's NOTLEADER, which the callers that expect a change of leader
+ * repeat. A server i that refuses the connection is a failure as before. */
 static int admin(int i, int op, const void *req, size_t rl, int follow, uint8_t **reply, size_t *len)
 {
     char target[META_ADDR_MAX + 1], err[1024];
@@ -694,8 +697,14 @@ static int admin(int i, int op, const void *req, size_t rl, int follow, uint8_t 
         int rc;
         *reply = NULL;
         *len = 0;
-        if (cluster_admin(target, secret, secret_len, op, req, rl, 30000, &rc, reply, len, err, sizeof err) != 0)
+        if (cluster_admin(target, secret, secret_len, op, req, rl, 30000, &rc, reply, len, err, sizeof err) != 0) {
+            if (hop > 0 && strstr(err, "cannot connect")) {
+                *reply = NULL;
+                *len = 0;
+                return CLUSTER_ERR_NOTLEADER;
+            }
             die("admin op %d to %s: %s", op, target, err);
+        }
         if (rc == CLUSTER_ERR_NOTLEADER && follow && hop == 0 && *len > 0 && *len < sizeof target) {
             memcpy(target, *reply, *len);
             target[*len] = 0;
@@ -20325,7 +20334,7 @@ static int set_setup(int nserv, struct meta_volume *v, int keepall)
     for (int i = 0; i < nserv; i++) {
         envs[i] = set_cenv ? set_cenv : "setop_file=1";
         if (keepall)
-            penv[i] = "TSDB_REPLD_TEST=keepall";
+            penv[i] = "TSDB_REPLD_TEST=keepall,stallinbox"; /* stallinbox: addswitch holds the learner with it */
         start(i);
     }
     init_cluster(0, 600);
@@ -20578,31 +20587,36 @@ static off_t classes_size(int i)
     return stat(p, &st) == 0 ? st.st_size : 0;
 }
 
+/* a day of the slow series in two parts: the idle merge makes one and measures it */
+static void slow_day(tsdbc *c, tsdb_sid id, int64_t *day, uint64_t *rows)
+{
+    for (int half = 0; half < 2; half++) {
+        int64_t tv[12];
+        float vv[12];
+        for (int h = 0; h < 12; h++)
+            tv[h] = *day * 86400000LL + 3600000LL * (12 * half + h), vv[h] = (float)h;
+        int rc = tsdbc_insert_series(c, id, tv, vv, 12);
+        if (rc != 0)
+            die("a write of the slow series: %s", ers(rc));
+        *rows += 12;
+        if ((rc = tsdbc_flush(c)) != 0)
+            die("flush: %s", ers(rc));
+    }
+    (*day)++;
+}
+
 /* a slow series (24 rows a day, one day per round, in two flushed parts: with --merge-idle-s 1 the idle merge makes
  * one part of them at once and measures its series, src/merge.c; fewer than 64 rows at its first flush leave a fresh
- * series in class 0, src/classes.c) written until the leader's CLASSES grows (the series' class switch); ms from the first batch. *join: when the ISR of plant
+ * series in class 0, src/classes.c) written until the leader's CLASSES is larger than s0 (the series' class switch); ms from the first batch. *join: when the ISR of plant
  * first had `nisr` members, ms from the same start (0: not while this ran) */
-static uint64_t slow_until_switch(tsdbc *c, tsdb_sid id, int64_t *day, uint64_t *rows, int L, uint32_t nisr,
+static uint64_t slow_until_switch(tsdbc *c, tsdb_sid id, int64_t *day, uint64_t *rows, int L, off_t s0, uint32_t nisr,
                                   uint64_t *join, int ms)
 {
-    off_t s0 = classes_size(L);
     uint64_t t0 = now_ms();
     if (join)
         *join = 0;
     for (;;) {
-        for (int half = 0; half < 2; half++) { /* two parts: the idle merge makes one and measures it */
-            int64_t tv[12];
-            float vv[12];
-            for (int h = 0; h < 12; h++)
-                tv[h] = *day * 86400000LL + 3600000LL * (12 * half + h), vv[h] = (float)h;
-            int rc = tsdbc_insert_series(c, id, tv, vv, 12);
-            if (rc != 0)
-                die("a write of the slow series: %s", ers(rc));
-            *rows += 12;
-            if ((rc = tsdbc_flush(c)) != 0)
-                die("flush: %s", ers(rc));
-        }
-        (*day)++;
+        slow_day(c, id, day, rows);
         if (join && !*join && isr_of(0, "plant", NULL) == nisr)
             *join = now_ms() - t0 + !(now_ms() - t0);
         if (classes_size(L) > s0)
@@ -20618,7 +20632,9 @@ static uint64_t slow_until_switch(tsdbc *c, tsdb_sid id, int64_t *day, uint64_t 
  * waits") while the members' replay floor is below wtail_from; a learner counts with the lowest position sent to it
  * until its replay start passes, so a switch is deferred while it fills. keepall keeps position 1 for the learner but
  * also pins the leader's log start, and with it the floor, at 1: it is lifted (keepoff) once the leader's driver has
- * the learner in its set, whose ack then holds the log. A member's log start counts too (repl_replay_floor): the
+ * the learner in its set, whose ack then holds the log. The learner's volume thread is held (stallinbox) from before
+ * the add until the leader has said that a switch waits, with no class written: on a fast machine the learner filled
+ * and joined before the first switch was due, and nothing waited. A member's log start counts too (repl_replay_floor): the
  * replicas keep their own segments for repl_retain_s past their commit floor, 5 s here (1800 by default, and then
  * every switch of a young volume waits that long). Measured: the switch's latency while the learner fills, beside
  * the time it took to join, and a switch on the four members after the join (the control); at the end every member's
@@ -20649,6 +20665,13 @@ static void scen_addswitch(void)
     await_batches(&w, 200, 60000); /* a log for the learner to fill */
     char res[512], op[64], line[128];
     uint64_t sv0 = v.set_version, join = 0;
+    char held[PATH_MAX + 96];
+    server_dir(X, held, sizeof held);
+    strcat(held, "/stallinbox");
+    FILE *hf = fopen(held, "w");
+    if (!hf)
+        die("%s: %s", held, strerror(errno));
+    fclose(hf);
     snprintf(op, sizeof op, "add 1 %" PRIu32, ids[X]);
     set_op(4, op, res, sizeof res);
     if (!strstr(res, "proposed"))
@@ -20659,6 +20682,21 @@ static void scen_addswitch(void)
         die("the add moved set_version %" PRIu64 " -> %" PRIu64, sv0, v.set_version);
     snprintf(line, sizeof line, "replica set version %" PRIu64 " -> %" PRIu64, sv0, v.set_version);
     await_log_count(L, line, 1, 20000);
+    /* the switch is deferred while the learner holds nothing (CLS_DEFER): a leader that switched at once (the defer
+     * skipped) writes the class and never says the line */
+    off_t cls0 = classes_size(L);
+    for (uint64_t t0 = now_ms(); log_count(L, "a class switch waits") < 1; usleep(250000)) {
+        if (classes_size(L) > cls0)
+            die("the leader switched the slow series' class with no \"a class switch waits\" line");
+        if (now_ms() - t0 > 60000)
+            die("no switch of the slow series was due in 60 s");
+        slow_day(c, slow, &day, &nslow);
+    }
+    if (classes_size(L) > cls0)
+        die("the leader wrote a class while the learner held nothing");
+    uint64_t wait_ms = now_ms() - t_add;
+    if (unlink(held) != 0)
+        die("%s: %s", held, strerror(errno));
     for (int i = 0; i < 4; i++) { /* the learner's ack holds the log from here on */
         char f[PATH_MAX + 96];
         server_dir(i, f, sizeof f);
@@ -20669,18 +20707,12 @@ static void scen_addswitch(void)
         fclose(k);
     }
     uint64_t lead = now_ms() - t_add;
-    uint64_t sw_ms = slow_until_switch(c, slow, &day, &nslow, L, 4, &join, 120000);
+    uint64_t sw_ms = slow_until_switch(c, slow, &day, &nslow, L, cls0, 4, &join, 120000);
     if (!join) {
         await_isr(0, "plant", 4, 120000, "the learner filled from the log and joined");
         join = now_ms() - t_add - lead;
     }
-    /* the switch was deferred at least once on the way (CLS_DEFER: the floor below wtail_from, held there by the
-     * learner's lowest position or the members' retained segments): a leader that switched at once (the defer skipped)
-     * never says it. Which of the two held it is not told apart here. */
-    int waits = log_count(L, "a class switch waits");
-    if (waits < 1)
-        die("the leader switched the slow series' class with no \"a class switch waits\" line (%" PRIu64 " ms)", sw_ms);
-    uint64_t ctl_ms = slow_until_switch(c, ctl, &day, &nctl, L, 0, NULL, 60000);
+    uint64_t ctl_ms = slow_until_switch(c, ctl, &day, &nctl, L, classes_size(L), 0, NULL, 60000);
     await_batches(&w, 20, 20000);
     __atomic_store_n(&w.stop, 1, __ATOMIC_RELEASE);
     pthread_join(th, NULL);
@@ -20696,11 +20728,11 @@ static void scen_addswitch(void)
     int s[4] = {0, 1, 2, 3};
     rep_same_on(s, 4, want, "after a clean stop");
     init_retain_s = 0;
-    printf("  server %d added (in the leader's set %" PRIu64 " ms after the add): a class switch took %" PRIu64
-           " ms (%d \"waits\" lines, one per 10 s at most), the learner joined after %" PRIu64 " ms (%s the switch); "
+    printf("  server %d added and held: the leader said that a class switch waits and wrote no class (%" PRIu64
+           " ms after the add); let go: the switch took %" PRIu64 " ms, the learner joined after %" PRIu64 " ms (%s the switch); "
            "a switch on the four after the join: %" PRIu64 " ms; %" PRIu64 " rows equal on all four, every member "
            "opens\n",
-           X, lead, sw_ms, waits, join, join <= sw_ms ? "before" : "after", ctl_ms, rows);
+           X, wait_ms, sw_ms, join, join <= sw_ms ? "before" : "after", ctl_ms, rows);
 }
 
 /* setchurn: replica set changes under 4 writers with the volume leader SIGKILLed in the middle. 5 servers, plant on 3;

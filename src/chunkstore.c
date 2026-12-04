@@ -1289,6 +1289,14 @@ int chunk_store_test_gc(chunk_store *st, uint64_t *damaged_out)
     return st->raw ? chunk_raw_test_gc(st->raw, damaged_out) : TSDB_ERR_INVALID;
 }
 
+int chunk_store_test_gc_stop(chunk_store *st)
+{
+    if (!st->raw)
+        return TSDB_ERR_INVALID;
+    chunk_raw_test_gc_stop(st->raw);
+    return 0;
+}
+
 int chunk_store_test_cat_drop(chunk_store *st, int part)
 {
     return st->raw ? chunk_raw_test_cat_drop(st->raw, part) : TSDB_ERR_INVALID;

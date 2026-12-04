@@ -183,6 +183,7 @@ int chunk_raw_test_live_bytes(chunk_raw_store *rs, uint64_t *live_out);
 /* Test hook: collects segments (cs_gc_run) until none is worth it; *damaged_out: live records the collector dropped as
  * failing their digest (cs gc_damaged) since the open. */
 int chunk_raw_test_gc(chunk_raw_store *rs, uint64_t *damaged_out);
+void chunk_raw_test_gc_stop(chunk_raw_store *rs); /* no background collector from here on */
 /* Test hook: device reads (cs device_reads) since the store was opened, the open's own included. */
 int chunk_raw_test_device_reads(chunk_raw_store *rs, uint64_t *reads_out);
 

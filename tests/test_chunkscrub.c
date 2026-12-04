@@ -1210,6 +1210,9 @@ static void test_raw_gc_drops_rotted(void)
     const char *pp[1] = {path};
     chunk_backend *be = NULL;
     CHECK(chunk_be_open(&be, pp, 1, NULL) == 0, "open raw backend");
+    /* the store's own collector could move a victim before it is rotted, into the segment still being written, which
+     * the collection below passes over (test_rawdisk's twin of this test failed so) */
+    CHECK(chunk_store_test_gc_stop(chunk_be_store(be, 0)) == 0, "stop the collector");
     enum { N = 24, VICT = 2 };
     uint8_t oid[N][16];
     chunk_geom g;
