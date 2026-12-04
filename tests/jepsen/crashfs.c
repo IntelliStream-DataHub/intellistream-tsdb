@@ -146,19 +146,22 @@
 #include <unistd.h>
 
 #define MAX_FDS 65536
-#define MAX_FILES 65536
-#define MAX_OPS 1000000
+#define MAX_FILES (1 << 18)   /* live files (a server of the soak holds 25000: retired parts wait for their lifetime) */
+#define MAX_OPS 4000000       /* live directory operations (a directory fsync retires the durable ones: compact_dops) */
+#define ARENA_MAX ((size_t)1 << 31) /* their paths (an array of PATH_MAX each was 16 KB an operation) */
 
 typedef struct file {
     dev_t dev;
     ino_t ino;
-    char path[PATH_MAX];
+    const char *path; /* never NULL; set by file_path_set only (an array of PATH_MAX here was 4 KB of memory per file) */
+    int pcls;         /* its size class in the path pool, -1: none */
     off_t durable;
     struct dirty_ext {
         off_t off, len;
     } *dirty; /* CRASHFS_REWRITE=zero only: the regions rewritten in place (or cut) since the last sync */
     int ndirty, capdirty;
     bool used;
+    unsigned next; /* the next record (index + 1) of the same bucket of file_tab */
     bool lying; /* after an injected EIO: syncs succeed without making anything durable */
     struct old_sector *old; /* CRASHFS_TEAR or the old-bytes default: durable sectors rewritten since the last sync, as they were */
     size_t nold, capold;
@@ -175,14 +178,20 @@ struct old_sector {
 
 typedef enum { OP_CREATE, OP_RENAME, OP_UNLINK, OP_MKDIR, OP_LINK, OP_RMDIR } op_kind;
 
+/* The paths of an operation live in one arena (offsets, 0: none): an operation used to carry four PATH_MAX arrays, 16 KB
+ * each, never freed, and a soak under the shim grew by 2 to 5 MB/s per server (rv-harn). compact_dops gives back what a
+ * directory fsync made durable. */
 typedef struct dirop {
     op_kind kind;
-    char dir[PATH_MAX];   /* the directory whose fsync makes it durable */
-    char a[PATH_MAX];     /* created / renamed from / removed */
-    char b[PATH_MAX];     /* renamed to */
-    char saved[PATH_MAX]; /* a file this op replaced or removed, kept aside */
+    size_t dir;   /* the directory whose fsync makes it durable */
+    size_t a;     /* created / renamed from / removed */
+    size_t b;     /* renamed to */
+    size_t saved; /* a file this op replaced or removed, kept aside */
     bool done;            /* made durable */
     bool undone;          /* rolled back by the power loss */
+    bool isdir;           /* a RENAME of a directory (or of something that could not be told): only these move other paths */
+    dev_t dev;            /* a RENAME: the file that was moved (tsave_carried) */
+    ino_t ino;
 } dirop;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -217,9 +226,26 @@ static dev_t fddev[MAX_FDS];
 static ino_t fdino[MAX_FDS];
 static int max_fd;
 static file *files;
-static size_t nfiles;
+static size_t nfiles, files_free; /* no record below files_free is free */
+#define FILE_TAB (1 << 16)
+static unsigned *file_tab; /* records by inode (index + 1, 0: none): a write, a sync and an open each ask for theirs under the lock */
 static dirop *dops;
 static size_t ndops;
+static char *arena;
+#define COMPACT_MIN 4096
+static size_t arena_used = 8, compact_at = COMPACT_MIN;
+/* For tests/test_crashfs.c, whose random sequences compare a shim that compacts all the time with one that never does:
+ * CRASHFS_COMPACT_AT=N compacts at every operation once N are recorded (0: never), CRASHFS_MAX_FILES and CRASHFS_ARENA_MAX
+ * lower the limits, and CRASHFS_MUTANT plants a bug that retires one record too many (compact_dops). */
+static long compact_fixed = -1;
+static size_t max_files = MAX_FILES, arena_max = ARENA_MAX;
+static const char *mutant = "";
+#define PA(off) ((off) ? arena + (off) : "")
+#define OP_A(d) PA((d)->a)
+#define OP_B(d) PA((d)->b)
+#define OP_SAVED(d) PA((d)->saved)
+#define OP_DIR(d) PA((d)->dir)
+static size_t *dren, ndren, capdren; /* the indexes in dops of the RENAMEs of directories, in order (op_now walks only these) */
 static unsigned saved_counter;
 
 #define REAL(name) static __typeof__(name) *real_##name
@@ -300,12 +326,54 @@ static void on_usr2(int sig)
     errno = saved;
 }
 
-/* 16 GB of address space, touched only as far as used. Not calloc: a sanitizer's allocator
+/* Gigabytes of address space, touched only as far as used. Not calloc: a sanitizer's allocator
  * clears it all, which takes seconds when the shim is preloaded into a sanitizer build. */
 static void *zeroed(size_t size)
 {
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return p == MAP_FAILED ? NULL : p;
+}
+
+/* The paths of the file records, in size classes of 64 bytes to PATH_MAX, each with a list of the free ones: a class never
+ * holds more than MAX_FILES, so the pool (address space, touched only as far as used) cannot run out. Not the heap, for
+ * the reason at regrow. */
+#define PATH_CLASSES 7
+#define PATH_POOL ((size_t)MAX_FILES * (64 + 128 + 256 + 512 + 1024 + 2048 + 4096))
+_Static_assert(PATH_MAX == 64 << (PATH_CLASSES - 1), "the largest class holds any path");
+static char *path_pool, *path_free[PATH_CLASSES];
+static size_t path_used;
+
+static void file_path_free(file *f)
+{
+    if (f->path && f->pcls >= 0) {
+        char *p = (char *)f->path;
+        memcpy(p, &path_free[f->pcls], sizeof p);
+        path_free[f->pcls] = p;
+    }
+    f->path = "";
+    f->pcls = -1;
+}
+
+static void file_path_set(file *f, const char *path)
+{
+    if (f->path && !strcmp(f->path, path))
+        return;
+    size_t n = strlen(path) + 1;
+    int c = 0;
+    while (((size_t)64 << c) < n && c < PATH_CLASSES - 1)
+        c++;
+    if (!f->path || f->pcls != c) {
+        file_path_free(f);
+        if (path_free[c]) {
+            f->path = path_free[c];
+            memcpy(&path_free[c], f->path, sizeof path_free[c]);
+        } else {
+            f->path = path_pool + path_used;
+            path_used += (size_t)64 << c;
+        }
+        f->pcls = c;
+    }
+    snprintf((char *)f->path, (size_t)64 << c, "%s", path);
 }
 
 /* A list that grows (the dirty extents, the kept old sectors) lives in its own mapping, never in the heap: a sanitizer's leak
@@ -362,6 +430,23 @@ __attribute__((constructor)) static void init(void)
     rng = rng * 6364136223846793005ull + 1;
     files = zeroed(MAX_FILES * sizeof *files);
     dops = zeroed(MAX_OPS * sizeof *dops);
+    arena = zeroed(ARENA_MAX);
+    path_pool = zeroed(PATH_POOL);
+    file_tab = zeroed(FILE_TAB * sizeof *file_tab);
+    if (!files || !dops || !arena || !path_pool || !file_tab) { /* a shim that tracks nothing undoes nothing: all would pass */
+        fprintf(stderr, "crashfs: no address space for the shim's tables: no power loss can be judged\n");
+        abort();
+    }
+    if (getenv("CRASHFS_COMPACT_AT")) {
+        compact_fixed = atol(getenv("CRASHFS_COMPACT_AT"));
+        compact_at = compact_fixed > 0 ? (size_t)compact_fixed : SIZE_MAX;
+    }
+    if (getenv("CRASHFS_MAX_FILES") && strtoul(getenv("CRASHFS_MAX_FILES"), NULL, 10) < MAX_FILES)
+        max_files = strtoul(getenv("CRASHFS_MAX_FILES"), NULL, 10);
+    if (getenv("CRASHFS_ARENA_MAX") && strtoul(getenv("CRASHFS_ARENA_MAX"), NULL, 10) < ARENA_MAX)
+        arena_max = strtoul(getenv("CRASHFS_ARENA_MAX"), NULL, 10);
+    if (getenv("CRASHFS_MUTANT"))
+        mutant = strdup(getenv("CRASHFS_MUTANT"));
     eio_mode = getenv("CRASHFS_MODE") && !strcmp(getenv("CRASHFS_MODE"), "eio");
     if (getenv("CRASHFS_EIO_ONLY"))
         snprintf(eio_only, sizeof eio_only, "%s", getenv("CRASHFS_EIO_ONLY"));
@@ -399,7 +484,7 @@ __attribute__((constructor)) static void init(void)
     signal(SIGUSR2, on_usr2);
     signal(SIGBUS, on_bus);
     init_pid = getpid();
-    active = files && dops;
+    active = true;
 }
 
 static double urand(void)
@@ -462,14 +547,72 @@ static void file_renew(file *f, off_t durable)
     f->lying = false;
 }
 
-/* The inode (dev, ino) is free now, or will be at its last close: its records go (see the head of the file). */
+static size_t inode_hash(dev_t dev, ino_t ino)
+{
+    uint64_t h = ((uint64_t)dev * 0x9e3779b97f4a7c15ull) ^ (uint64_t)ino;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    return (size_t)h;
+}
+
+static file *file_find(dev_t dev, ino_t ino)
+{
+    for (unsigned i = file_tab[inode_hash(dev, ino) % FILE_TAB]; i; i = files[i - 1].next)
+        if (files[i - 1].dev == dev && files[i - 1].ino == ino)
+            return &files[i - 1];
+    return NULL;
+}
+
+/* The inode (dev, ino) is free now, or will be at its last close: its record goes (see the head of the file). */
 static void record_drop(dev_t dev, ino_t ino)
 {
-    for (size_t j = 0; j < nfiles; j++)
-        if (files[j].used && files[j].dev == dev && files[j].ino == ino) {
-            file_renew(&files[j], 0);
-            files[j].used = false;
+    file *f = file_find(dev, ino);
+    if (!f)
+        return;
+    unsigned *at = &file_tab[inode_hash(dev, ino) % FILE_TAB];
+    while (*at != (unsigned)(f - files) + 1)
+        at = &files[*at - 1].next;
+    *at = f->next;
+    file_renew(f, 0);
+    file_path_free(f);
+    if (f->dirty)
+        munmap(f->dirty, (size_t)f->capdirty * sizeof *f->dirty);
+    if (f->old)
+        munmap(f->old, f->capold * sizeof *f->old);
+    memset(f, 0, sizeof *f); /* not used */
+    if ((size_t)(f - files) < files_free)
+        files_free = (size_t)(f - files);
+}
+
+/* A new record for the inode (dev, ino), which has none: the first one a dropped file left, else one more (a long run makes
+ * and removes far more files than MAX_FILES, and a table that only grew stopped tracking every file made after it was full: a
+ * power loss then undid nothing of them). More live files than records end the process for the same reason: never
+ * "nothing to undo". */
+static file *file_new(dev_t dev, ino_t ino, const char *path)
+{
+    while (files_free < nfiles && files[files_free].used)
+        files_free++;
+    if (files_free == nfiles) {
+        if (nfiles >= max_files) {
+            fprintf(stderr, "crashfs: more than %zu files are tracked: no power loss can be judged now\n", max_files);
+            abort();
         }
+        nfiles++;
+    }
+    file *f = &files[files_free++];
+    memset(f, 0, sizeof *f);
+    f->used = true;
+    f->dev = dev;
+    f->ino = ino;
+    f->pcls = -1;
+    file_path_set(f, path);
+    unsigned *head = &file_tab[inode_hash(dev, ino) % FILE_TAB];
+    f->next = *head;
+    *head = (unsigned)(f - files) + 1;
+    return f;
 }
 
 /* The record of the file at `path`, found by its inode, made if there is none. create_new: the caller just created the
@@ -479,21 +622,16 @@ static file *file_get(const char *path, bool create_new)
     struct stat st;
     if (stat(path, &st) != 0)
         return NULL;
-    for (size_t i = 0; i < nfiles; i++)
-        if (files[i].used && files[i].dev == st.st_dev && files[i].ino == st.st_ino) {
-            snprintf(files[i].path, PATH_MAX, "%s", path);
-            if (create_new)
-                file_renew(&files[i], 0);
-            return &files[i];
-        }
-    if (nfiles == MAX_FILES || !S_ISREG(st.st_mode))
+    file *f = file_find(st.st_dev, st.st_ino);
+    if (f) {
+        file_path_set(f, path);
+        if (create_new)
+            file_renew(f, 0);
+        return f;
+    }
+    if (!S_ISREG(st.st_mode))
         return NULL;
-    file *f = &files[nfiles++];
-    memset(f, 0, sizeof *f);
-    f->used = true;
-    f->dev = st.st_dev;
-    f->ino = st.st_ino;
-    snprintf(f->path, PATH_MAX, "%s", path);
+    f = file_new(st.st_dev, st.st_ino, path);
     f->durable = create_new ? 0 : st.st_size; /* files from before we started are durable */
     return f;
 }
@@ -509,17 +647,6 @@ struct inode_scan {
     size_t mask;
     size_t remaining;
 };
-
-static size_t inode_hash(dev_t dev, ino_t ino)
-{
-    uint64_t h = ((uint64_t)dev * 0x9e3779b97f4a7c15ull) ^ (uint64_t)ino;
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ull;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebull;
-    h ^= h >> 31;
-    return (size_t)h;
-}
 
 static struct stale_file *inode_scan_find(struct inode_scan *sc, dev_t dev, ino_t ino)
 {
@@ -565,7 +692,7 @@ static void scan_inodes_dir(char *path, size_t len, struct inode_scan *sc, int d
             if (S_ISREG(st.st_mode)) {
                 struct stale_file *sf = inode_scan_find(sc, st.st_dev, st.st_ino);
                 if (sf && !sf->done) {
-                    memcpy(sf->f->path, path, nlen + 1);
+                    file_path_set(sf->f, path);
                     sf->done = true;
                     sc->remaining--;
                 }
@@ -638,7 +765,7 @@ static void relocate_stale_files(bool only_tsave, bool skip_lying)
             continue;
         }
         if (stat(fdpath[fd], &st) == 0 && st.st_dev == sf->f->dev && st.st_ino == sf->f->ino) {
-            snprintf(sf->f->path, PATH_MAX, "%s", fdpath[fd]);
+            file_path_set(sf->f, fdpath[fd]);
             sf->done = true;
             sc.remaining--;
         }
@@ -662,17 +789,10 @@ static file *file_of_fd(int fd)
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         return NULL;
-    for (size_t i = 0; i < nfiles; i++)
-        if (files[i].used && files[i].dev == st.st_dev && files[i].ino == st.st_ino)
-            return &files[i];
-    if (nfiles == MAX_FILES)
-        return NULL;
-    file *f = &files[nfiles++];
-    memset(f, 0, sizeof *f);
-    f->used = true;
-    f->dev = st.st_dev;
-    f->ino = st.st_ino;
-    snprintf(f->path, PATH_MAX, "%s", fdpath[fd] ? fdpath[fd] : "");
+    file *f = file_find(st.st_dev, st.st_ino);
+    if (f)
+        return f;
+    f = file_new(st.st_dev, st.st_ino, fdpath[fd] ? fdpath[fd] : "");
     f->durable = st.st_size;
     return f;
 }
@@ -785,25 +905,319 @@ static void op_now(size_t i, const char *p, char *out)
 {
     char t[PATH_MAX];
     snprintf(t, sizeof t, "%s", p);
-    for (size_t j = i + 1; j < ndops; j++)
-        if (dops[j].kind == OP_RENAME && !dops[j].undone)
-            rekey(t, dops[j].a, dops[j].b);
+    /* the rename of a file moves no recorded path (nothing lies inside it): a long run has ten thousands of those
+     * and a directory fsync asks for every pending operation, so only directory renames are walked (rv-harn: a
+     * soak's fsync of a directory took seconds under the lock and every other thread of tsdbd waited for it) */
+    for (size_t k = 0; k < ndren; k++) {
+        size_t j = dren[k];
+        if (j > i && !dops[j].undone)
+            rekey(t, OP_A(&dops[j]), OP_B(&dops[j]));
+    }
     memcpy(out, t, strlen(t) + 1);
 }
 
-static void add_dirop(op_kind k, const char *a, const char *b, const char *saved)
+static void compact_dops(void);
+
+static size_t arena_put(const char *str) /* add_dirop has made the room */
 {
-    if (ndops == MAX_OPS)
-        return;
+    size_t n = strlen(str) + 1, off = arena_used;
+    memcpy(arena + off, str, n);
+    arena_used += n;
+    return off;
+}
+
+static size_t add_dirop(op_kind k, const char *a, const char *b, const char *saved)
+{
+    char dir[PATH_MAX];
+    dir_of(k == OP_RENAME ? b : a, dir);
+    size_t need = strlen(a) + 1 + (b ? strlen(b) + 1 : 0) + (saved ? strlen(saved) + 1 : 0) + strlen(dir) + 1;
+    if (ndops >= compact_at || ndops == MAX_OPS || arena_used + need > arena_max)
+        compact_dops();
+    /* never "nothing to undo": a power loss that undoes less than it promises proves nothing */
+    if (ndops == MAX_OPS || arena_used + need > arena_max) {
+        fprintf(stderr, "crashfs: %zu directory operations with %zu bytes of paths are kept for a power loss, no room "
+                        "for more: no power loss can be judged now\n", ndops, arena_used);
+        abort();
+    }
     dirop *d = &dops[ndops++];
     memset(d, 0, sizeof *d);
     d->kind = k;
-    dir_of(k == OP_RENAME ? b : a, d->dir);
-    snprintf(d->a, PATH_MAX, "%s", a);
+    d->a = arena_put(a);
     if (b)
-        snprintf(d->b, PATH_MAX, "%s", b);
+        d->b = arena_put(b);
     if (saved)
-        snprintf(d->saved, PATH_MAX, "%s", saved);
+        d->saved = arena_put(saved);
+    d->dir = arena_put(dir);
+    return ndops - 1;
+}
+
+/* A set of names, for compact_dops: which names are in it, and which directories have one of them inside. It is made in
+ * mappings of its own, given back at the end: taken from the heap, the set's memory stayed in the heap of every thread that ever
+ * came to compact (tsdbd has hundreds). */
+struct name_ent {
+    const char *s; /* its first len bytes */
+    size_t len;
+    bool name, inside;
+};
+
+#define NS_CHUNKS 64
+#define NS_CHUNK ((size_t)1 << 22)
+struct nameset {
+    struct name_ent *e;
+    size_t n, cap;
+    size_t *tab; /* index + 1 into e, 0: empty; a power of two, at least 2 * cap */
+    char *own[NS_CHUNKS]; /* names made here (ns_moved) */
+    size_t nown, own_used;
+    bool failed; /* out of memory: the set lacks names, nothing may be concluded from it */
+};
+
+static uint64_t ns_hash(const char *s, size_t len)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < len; i++)
+        h = (h ^ (unsigned char)s[i]) * 0x100000001b3ull;
+    return h ^ (h >> 32);
+}
+
+/* The entry of the first len bytes of s, or where it goes in the table. */
+static struct name_ent *ns_find(const struct nameset *ns, const char *s, size_t len, size_t *slot)
+{
+    size_t mask = 2 * ns->cap - 1;
+    for (size_t i = ns->cap ? ns_hash(s, len) & mask : 0; ns->cap; i = (i + 1) & mask) {
+        *slot = i;
+        if (!ns->tab[i])
+            return NULL;
+        struct name_ent *e = &ns->e[ns->tab[i] - 1];
+        if (e->len == len && !memcmp(e->s, s, len))
+            return e;
+    }
+    return NULL;
+}
+
+static struct name_ent *ns_get(struct nameset *ns, const char *s, size_t len)
+{
+    size_t slot = 0;
+    struct name_ent *e = ns_find(ns, s, len, &slot);
+    if (e || ns->failed)
+        return e;
+    if (ns->n == ns->cap) {
+        size_t cap = ns->cap ? 2 * ns->cap : 1024;
+        size_t *nt = zeroed(2 * cap * sizeof *nt);
+        struct name_ent *ne = nt ? regrow(ns->e, ns->cap * sizeof *ne, cap * sizeof *ne) : NULL;
+        if (!ne) {
+            if (nt)
+                munmap(nt, 2 * cap * sizeof *nt);
+            ns->failed = true;
+            return NULL;
+        }
+        if (ns->tab)
+            munmap(ns->tab, 2 * ns->cap * sizeof *nt);
+        ns->e = ne;
+        ns->tab = nt;
+        ns->cap = cap;
+        for (size_t i = 0; i < ns->n; i++) {
+            ns_find(ns, ns->e[i].s, ns->e[i].len, &slot);
+            ns->tab[slot] = i + 1;
+        }
+        ns_find(ns, s, len, &slot);
+    }
+    ns->e[ns->n] = (struct name_ent){s, len, false, false};
+    ns->tab[slot] = ++ns->n;
+    return &ns->e[ns->n - 1];
+}
+
+/* s stays where it is while the set is used. */
+static void ns_add(struct nameset *ns, const char *s)
+{
+    size_t len = strlen(s);
+    struct name_ent *e = len ? ns_get(ns, s, len) : NULL;
+    if (!e || e->name)
+        return;
+    e->name = true;
+    while (len-- > 1)
+        if (s[len] == '/') {
+            e = ns_get(ns, s, len);
+            if (!e || e->inside)
+                return; /* the directories above it are marked too */
+            e->inside = true;
+        }
+}
+
+/* A rename of `from` to `to` was made: what the set's names may be called after it, in addition to what they were (a
+ * rename that is not durable may or may not be in effect when the power is lost). */
+static void ns_moved(struct nameset *ns, const char *from, const char *to)
+{
+    size_t slot = 0, flen = strlen(from), n = ns->n;
+    const struct name_ent *f = ns_find(ns, from, flen, &slot);
+    if (!f)
+        return;
+    bool inside = f->inside;
+    if (f->name)
+        ns_add(ns, to);
+    for (size_t i = 0; inside && i < n && !ns->failed; i++) {
+        struct name_ent e = ns->e[i];
+        if (!e.name || e.len <= flen || e.s[flen] != '/' || memcmp(e.s, from, flen) != 0)
+            continue;
+        char t[PATH_MAX];
+        if (snprintf(t, sizeof t, "%s%.*s", to, (int)(e.len - flen), e.s + flen) >= (int)sizeof t)
+            continue; /* rekey leaves such a path alone */
+        size_t tlen = strlen(t);
+        const struct name_ent *have = ns_find(ns, t, tlen, &slot);
+        if (have && have->name)
+            continue;
+        if (ns->nown == 0 || ns->own_used + tlen + 1 > NS_CHUNK) {
+            char *c = ns->nown < NS_CHUNKS ? zeroed(NS_CHUNK) : NULL;
+            if (!c) {
+                ns->failed = true;
+                return;
+            }
+            ns->own[ns->nown++] = c;
+            ns->own_used = 0;
+        }
+        char *c = ns->own[ns->nown - 1] + ns->own_used;
+        memcpy(c, t, tlen + 1);
+        ns->own_used += tlen + 1;
+        ns_add(ns, c);
+    }
+}
+
+static void ns_free(struct nameset *ns)
+{
+    for (size_t i = 0; i < ns->nown; i++)
+        munmap(ns->own[i], NS_CHUNK);
+    if (ns->cap) {
+        munmap(ns->e, ns->cap * sizeof *ns->e);
+        munmap(ns->tab, 2 * ns->cap * sizeof *ns->tab);
+    }
+}
+
+static bool mut(const char *name) { return !strcmp(mutant, name); }
+
+/* The done operation d (index i) may still be asked for by a power loss (the argument is at compact_dops). `live` has every
+ * name that an operation before it which is not durable saw, under every name a rename in between may have given it. */
+static bool dop_needed(const dirop *d, size_t i, const struct nameset *live, file *const *tsaved, size_t ntsaved)
+{
+    if (d->kind != OP_RENAME)
+        return false;
+    size_t slot = 0;
+    const struct name_ent *e = ns_find(live, OP_A(d), strlen(OP_A(d)), &slot);
+    if (e && e->inside && (d->isdir || tear) && !mut("dropdir"))
+        return true;
+    if (e && e->name && tear && !mut("dropfile"))
+        return true;
+    for (size_t k = 0; tear && k < ntsaved && !mut("droptsave"); k++)
+        if (i >= tsaved[k]->tsave_ndops && d->ino == tsaved[k]->ino && d->dev == tsaved[k]->dev)
+            return true;
+    return false;
+}
+
+/* Gives back the operations no power loss can ask for any more, so that a process that runs for days keeps as many as are
+ * not durable, not as many as it ever made. Which ones those are is the whole worth of the shim, so the argument:
+ *
+ * An operation that is not done stays, whatever it is. A done one is never undone, and its kept-aside file went when it
+ * became durable (drop_saved_op), so rollback() passes over it, and it counts only by what it says about other records.
+ * A CREATE, MKDIR, LINK, UNLINK or RMDIR says nothing (op_now, tear_dirops and tsave_carried look at RENAMEs only). A done
+ * RENAME a -> b is looked at in three places:
+ *  1. op_now(i): it moves the paths that an earlier operation i, not durable, recorded: those INSIDE a, so only where a is a
+ *     directory (dren). The paths of i that are asked for are its a, its b, its directory and its kept-aside file; the last
+ *     two lie inside a directory exactly where a or b of i does.
+ *  2. tear_dirops, with CRASHFS_TEAR only: it renames the names cut by an earlier operation that is undone: a itself, and
+ *     those inside a. The names cut are the a and b of operations that are not durable.
+ *  3. tsave_carried, with CRASHFS_TEAR only: it carried the truncation of the file it moved, when that came before it and is
+ *     not yet durable (the file has a tsave, with tsave_ndops at or below the rename).
+ * In 1 and 2 the earlier name may have been moved by the renames in between (a -> b -> c: an undone create of a is cut as a,
+ * then as b, then as c; a directory's contents likewise), each of them in effect or not as the draws go. So the names are
+ * followed through them: `live` is the set of all names that the not durable operations before this one saw, and of every
+ * name that a rename in between may have given them, the old name staying beside the new one. A RENAME whose a is not in the
+ * set and has none of it inside changes no path in 1 and no cut in 2, whatever the draws. An operation only ever turns from
+ * not durable to done, so the set for a given RENAME only shrinks: what is dropped now would not be needed later. The names
+ * of operations after it do not matter (1 and 2 look forward from the older one).
+ * So a file whose directory is never synced (PROBE of a disk: its operation is not durable for as long as the server runs)
+ * holds back the renames of that name and no others. Every done rename after it used to stay, and the servers of a soak grew
+ * for that reason.
+ *
+ * Without memory for the set nothing is retired. tests/test_crashfs.c `differential` compares this with a shim that retires
+ * nothing over random sequences, and plants the mutants named here.
+ *
+ * The paths are moved down in the arena in operation order (they were put in that order), and the pages above the end are
+ * given back. */
+static void compact_dops(void)
+{
+    if (compact_fixed == 0)
+        return;
+    size_t ntsaved = 0, n = 0;
+    for (size_t i = 0; i < nfiles; i++)
+        ntsaved += files[i].used && files[i].tsave;
+    /* the new index of each old operation (what is kept before it), the files with a tsave, what is kept */
+    const size_t tmp_size = (ndops + 1) * sizeof(size_t) + (ntsaved + 1) * sizeof(file *) + ndops + 1;
+    char *tmp = zeroed(tmp_size);
+    if (!tmp)
+        return;
+    size_t *map = (size_t *)(void *)tmp;
+    file **tsaved = (file **)(void *)(map + ndops + 1);
+    bool *keep = (bool *)(tsaved + ntsaved + 1);
+    for (size_t i = 0; i < nfiles; i++)
+        if (files[i].used && files[i].tsave)
+            tsaved[n++] = &files[i];
+    struct nameset live = {0};
+    bool ok = true;
+    for (size_t i = 0; ok && i < ndops; i++) {
+        const dirop *d = &dops[i];
+        keep[i] = (!d->done && !(mut("droplive") && d->kind == OP_UNLINK)) || dop_needed(d, i, &live, tsaved, ntsaved);
+        if (keep[i] && d->kind == OP_RENAME && !mut("nochain"))
+            ns_moved(&live, OP_A(d), OP_B(d));
+        if (!d->done) {
+            ns_add(&live, OP_A(d));
+            ns_add(&live, OP_B(d));
+        }
+        ok = !live.failed;
+    }
+    ns_free(&live);
+    if (!ok) {
+        munmap(tmp, tmp_size);
+        return;
+    }
+    size_t w = 0, aw = 8;
+    for (size_t i = 0; i < ndops; i++) {
+        map[i] = w;
+        if (!keep[i])
+            continue;
+        dirop moved = dops[i];
+        size_t *src[4] = {&moved.a, &moved.b, &moved.saved, &moved.dir};
+        for (int k = 0; k < 4; k++)
+            if (*src[k]) {
+                size_t len = strlen(arena + *src[k]) + 1;
+                memmove(arena + aw, arena + *src[k], len);
+                *src[k] = aw;
+                aw += len;
+            }
+        dops[w++] = moved;
+    }
+    map[ndops] = w;
+    for (size_t i = 0; i < nfiles; i++)
+        if (files[i].used && files[i].tsave)
+            files[i].tsave_ndops = map[files[i].tsave_ndops <= ndops ? files[i].tsave_ndops : ndops];
+    size_t nd = 0;
+    for (size_t k = 0; k < ndren; k++) {
+        size_t j = dren[k];
+        if (map[j + 1] > map[j]) /* kept */
+            dren[nd++] = map[j];
+    }
+    ndren = nd;
+    munmap(tmp, tmp_size);
+    size_t oldw = ndops, olda = arena_used;
+    ndops = w;
+    arena_used = aw;
+    if (compact_fixed < 0)
+        compact_at = 2 * ndops > COMPACT_MIN ? 2 * ndops : COMPACT_MIN;
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    size_t lo = (aw + pg - 1) / pg * pg, hi = olda / pg * pg;
+    if (hi > lo)
+        madvise(arena + lo, hi - lo, MADV_DONTNEED);
+    lo = (w * sizeof *dops + pg - 1) / pg * pg;
+    hi = oldw * sizeof *dops / pg * pg;
+    if (hi > lo)
+        madvise((char *)dops + lo, hi - lo, MADV_DONTNEED);
 }
 
 /* Moves an existing file aside so that undoing can bring it back. */
@@ -899,7 +1313,7 @@ static off_t tsave_make(file *f, const char *path, const char *sv)
         real_close(rfd);
         return -1;
     }
-    static __thread char buf[1 << 16];
+    static char buf[1 << 16]; /* under the lock */
     off_t at = 0;
     bool ok = true;
     while (ok && at < f->durable) {
@@ -969,7 +1383,7 @@ static void tsave_restore(file *f, int fd)
     int rfd = real_open(sv, O_RDONLY | O_CLOEXEC, 0);
     if (rfd < 0)
         return;
-    static __thread char buf[1 << 16];
+    static char buf[1 << 16]; /* under the lock */
     off_t at = 0;
     while (at < f->tsave_len) {
         ssize_t r = real_pread(rfd, buf, (size_t)(f->tsave_len - at < (off_t)sizeof buf ? f->tsave_len - at : (off_t)sizeof buf), at);
@@ -1107,27 +1521,27 @@ static void tear_dirops(void)
         dirop *d = &dops[i];
         if (d->done) {
             if (d->kind == OP_RENAME)
-                rekey_cut(cut, ncut, d->a, d->b);
+                rekey_cut(cut, ncut, OP_A(d), OP_B(d));
             continue;
         }
         char srcdir[PATH_MAX];
-        dir_of(d->a, srcdir);
-        bool forced = name_cut(cut, ncut, d->a) || name_cut(cut, ncut, d->b) || name_cut(cut, ncut, srcdir) ||
-                      name_cut(cut, ncut, d->dir) || (d->kind == OP_RMDIR && name_inside_cut(cut, ncut, d->a));
+        dir_of(OP_A(d), srcdir);
+        bool forced = name_cut(cut, ncut, OP_A(d)) || name_cut(cut, ncut, OP_B(d)) || name_cut(cut, ncut, srcdir) ||
+                      name_cut(cut, ncut, OP_DIR(d)) || (d->kind == OP_RMDIR && name_inside_cut(cut, ncut, OP_A(d)));
         bool keep = undo_one >= 0 ? nth != undo_one : urand() < 0.5;
         nth++;
         if (!forced && keep) {
             d->done = true; /* reached the disk after all */
             tear_kept++;
             if (d->kind == OP_RENAME)
-                rekey_cut(cut, ncut, d->a, d->b);
+                rekey_cut(cut, ncut, OP_A(d), OP_B(d));
             continue;
         }
-        char *ca = strdup(d->a);
+        char *ca = strdup(OP_A(d));
         if (ca)
             cut[ncut++] = ca;
-        if (d->b[0]) {
-            char *cb = strdup(d->b);
+        if (d->b) {
+            char *cb = strdup(OP_B(d));
             if (cb)
                 cut[ncut++] = cb;
         }
@@ -1150,11 +1564,14 @@ static void tear_dirops(void)
 /* Rolls the tracked tree back to what was made durable. Called with the lock held. */
 /* CRASHFS_TEAR: a rename of the file (after its O_TRUNC) that reached the disk took the truncation, which came before it, along: a journalled file system
  * commits its metadata operations in order, so the old content is not back in a file that was renamed over its target (round 15, VERIFY14: the
- * old tmp's content in the target). Only the file's last rename is looked at (its current name is the destination). */
+ * old tmp's content in the target). Only the file's last rename is looked at (its current name is the destination), and only
+ * renames of this very file: one of another file to the same name, earlier, says nothing of the truncation (and compact_dops,
+ * which cannot know the names a file will have, can tell by the inode which renames may still be asked for here). */
 static bool tsave_carried(const file *f)
 {
     for (size_t i = f->tsave_ndops; i < ndops; i++)
-        if (dops[i].kind == OP_RENAME && dops[i].done && !strcmp(dops[i].b, f->path))
+        if (dops[i].kind == OP_RENAME && dops[i].done && dops[i].dev == f->dev && dops[i].ino == f->ino &&
+            !strcmp(OP_B(&dops[i]), f->path))
             return true;
     return false;
 }
@@ -1211,33 +1628,34 @@ static void rollback(void)
         dirop *d = &dops[i];
         if (d->done)
             continue;
-        op_now(i, d->a, d->a);
-        op_now(i, d->b, d->b);
-        op_now(i, d->saved, d->saved);
+        char ra[PATH_MAX], rb[PATH_MAX], rs[PATH_MAX];
+        op_now(i, OP_A(d), ra);
+        op_now(i, OP_B(d), rb);
+        op_now(i, OP_SAVED(d), rs);
         d->undone = true;
         switch (d->kind) {
         case OP_CREATE:
         case OP_LINK:
-            real_unlink(d->a);
+            real_unlink(ra);
             break;
-        case OP_MKDIR: rm_tree(d->a); break;
+        case OP_MKDIR: rm_tree(ra); break;
         case OP_RENAME:
-            real_rename(d->b, d->a);
-            if (d->saved[0])
-                real_rename(d->saved, d->b);
+            real_rename(rb, ra);
+            if (d->saved)
+                real_rename(rs, rb);
             break;
         case OP_UNLINK:
         case OP_RMDIR:
-            if (d->saved[0])
-                real_rename(d->saved, d->a);
+            if (d->saved)
+                real_rename(rs, ra);
             break;
         }
     }
     /* entries made durable that were kept aside: really gone now */
     for (size_t i = 0; i < ndops; i++)
-        if (dops[i].done && dops[i].saved[0]) {
+        if (dops[i].done && dops[i].saved) {
             char snow[PATH_MAX];
-            op_now(i, dops[i].saved, snow);
+            op_now(i, OP_SAVED(&dops[i]), snow);
             rm_tree(snow);
         }
     for (size_t i = 0; i < nfiles; i++)
@@ -1406,11 +1824,11 @@ __attribute__((destructor)) static void fini(void)
             tsave_drop(&files[i]);
         if (getpid() == init_pid) {
             for (size_t i = 0; active && i < ndops; i++)
-                if (!dops[i].done && dops[i].saved[0]) {
+                if (!dops[i].done && dops[i].saved) {
                     char snow[PATH_MAX];
-                    op_now(i, dops[i].saved, snow);
+                    op_now(i, OP_SAVED(&dops[i]), snow);
                     rm_tree(snow);
-                    dops[i].saved[0] = 0;
+                    dops[i].saved = 0;
                 }
         }
         return;
@@ -1980,7 +2398,7 @@ void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off) __a
 
 static void drop_saved_op(size_t i)
 {
-    if ((dops[i].kind != OP_UNLINK && dops[i].kind != OP_RMDIR && dops[i].kind != OP_RENAME) || !dops[i].saved[0])
+    if ((dops[i].kind != OP_UNLINK && dops[i].kind != OP_RMDIR && dops[i].kind != OP_RENAME) || !dops[i].saved)
         return;
     /* the unlink/rename/rmdir is durable: the copy kept aside goes now, not at the power loss, so the directory
      * can be emptied and removed in the process (test_snapshot: an install removes v<N>.old). Its
@@ -1988,11 +2406,11 @@ static void drop_saved_op(size_t i)
      * still open, or linked elsewhere, gets a new record, durable as it is, at its next use) */
     struct stat sst;
     char snow[PATH_MAX];
-    op_now(i, dops[i].saved, snow);
+    op_now(i, OP_SAVED(&dops[i]), snow);
     if (lstat(snow, &sst) == 0 && S_ISREG(sst.st_mode) && sst.st_nlink == 1)
         record_drop(sst.st_dev, sst.st_ino);
     rm_tree(snow);
-    dops[i].saved[0] = 0;
+    dops[i].saved = 0;
 }
 
 static int do_sync(int fd, bool data_only)
@@ -2017,7 +2435,7 @@ static int do_sync(int fd, bool data_only)
             /* the directory's entries are durable now */
             char now[PATH_MAX];
             for (size_t i = 0; i < ndops; i++)
-                if (!dops[i].done && (op_now(i, dops[i].dir, now), !strcmp(now, fdpath[fd]))) {
+                if (!dops[i].done && (op_now(i, OP_DIR(&dops[i]), now), !strcmp(now, fdpath[fd]))) {
                     dops[i].done = true;
                     drop_saved_op(i);
                 }
@@ -2075,8 +2493,8 @@ int syncfs(int fd)
         }
         for (size_t i = 0; i < ndops; i++) {
             struct stat st;
-            if (!dops[i].done && !(lying_dir[0] && !strcmp(lying_dir, dops[i].dir)) &&
-                (stat(dops[i].dir, &st) != 0 || st.st_dev == fs.st_dev)) {
+            if (!dops[i].done && !(lying_dir[0] && !strcmp(lying_dir, OP_DIR(&dops[i]))) &&
+                (stat(OP_DIR(&dops[i]), &st) != 0 || st.st_dev == fs.st_dev)) {
                 dops[i].done = true;
                 drop_saved_op(i);
             }
@@ -2115,7 +2533,32 @@ static int do_rename(int ofd, const char *oldp, int nfd, const char *newp, bool 
     }
     int r = at ? real_renameat(ofd, oldp, nfd, newp) : real_rename(oldp, newp);
     if (r == 0) {
-        add_dirop(OP_RENAME, a, b, saved[0] ? saved : NULL);
+        size_t opi = add_dirop(OP_RENAME, a, b, saved[0] ? saved : NULL);
+        {
+            struct stat ds;
+            bool known = lstat(b, &ds) == 0;
+            dops[opi].isdir = !known || S_ISDIR(ds.st_mode);
+            if (known) {
+                dops[opi].dev = ds.st_dev;
+                dops[opi].ino = ds.st_ino;
+            }
+            if (dops[opi].isdir) {
+                if (ndren == capdren) {
+                    size_t nc = capdren ? 2 * capdren : 64;
+                    size_t *nd = realloc(dren, nc * sizeof *dren);
+                    if (nd) {
+                        dren = nd;
+                        capdren = nc;
+                    }
+                }
+                if (ndren < capdren)
+                    dren[ndren++] = opi;
+                else {
+                    fprintf(stderr, "crashfs: out of memory: a directory rename is not tracked\n");
+                    abort();
+                }
+            }
+        }
         file_get(b, false);
         if (stat(b, &st) == 0 && S_ISREG(st.st_mode)) { /* a descriptor still open on the file is the file under its new name */
             for (int fd = 0; fd < max_fd; fd++)
@@ -2128,8 +2571,14 @@ static int do_rename(int ofd, const char *oldp, int nfd, const char *newp, bool 
                 }
         }
         if (stat(b, &st) == 0 && S_ISDIR(st.st_mode)) { /* what is inside moved with it */
-            for (size_t i = 0; i < nfiles; i++)
-                rekey(files[i].path, a, b);
+            for (size_t i = 0; i < nfiles; i++) {
+                char p[PATH_MAX];
+                if (!files[i].used)
+                    continue;
+                snprintf(p, sizeof p, "%s", files[i].path);
+                rekey(p, a, b);
+                file_path_set(&files[i], p);
+            }
             for (int fd = 0; fd < max_fd; fd++) {
                 char p[PATH_MAX];
                 if (!fdpath[fd])

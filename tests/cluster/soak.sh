@@ -224,7 +224,21 @@ if [ "$ALERT_WATCH" -eq 1 ] && [ ! -f "$RULES_FILE" ]; then
     exit 2
 fi
 
-CMD=("$BIN" --dir "$DIR" --soak "$HOURS" --soak-nodes "$NODES" --rate "$RATE")
+# The fault shims sit beside the binary (make builds them with it). Power loss (crashfs), slow disks (outagefs) and clock
+# jumps need them, and a soak without them leaves those faults out of the 72 hours: refuse, unless the run has no faults.
+SHIM_DIR="$(dirname "$BIN")"
+SHIMS=()
+for shim in "crashfs:libcrashfs.so" "outagefs:liboutagefs.so" "clockjump:libclockjump.so"; do
+    flag="${shim%%:*}"; so="$SHIM_DIR/${shim#*:}"
+    if [ -r "$so" ]; then
+        SHIMS+=("--$flag" "$so")
+    elif [ "${FAULT_S:-}" != "0" ] && [ "$DRY_RUN" -eq 0 ]; then
+        echo "soak.sh: refused: $so not found (make builds it): without it the soak never injects the $flag faults; use --fault-s 0 for a run without faults" >&2
+        exit 2
+    fi
+done
+
+CMD=("$BIN" --dir "$DIR" --soak "$HOURS" --soak-nodes "$NODES" --rate "$RATE" ${SHIMS[@]+"${SHIMS[@]}"})
 [ -n "$SECONDS_OPT" ] && CMD+=(--soak-seconds "$SECONDS_OPT")
 [ -n "$FAULT_S" ]     && CMD+=(--soak-fault-s "$FAULT_S")
 [ -n "$SAMPLE_S" ]    && CMD+=(--soak-sample-s "$SAMPLE_S")

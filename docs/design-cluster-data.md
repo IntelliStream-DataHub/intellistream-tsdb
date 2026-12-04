@@ -1068,6 +1068,40 @@ follows ingest minus retention (GC, retired parts and retained segments converge
 oldest unscrubbed object stay bounded; the alerts fire for the injected faults and for nothing else. With servers with
 disks available, a 24-hour run on them before the release notes claim hardware numbers.
 
+*As built (`jepsen_cluster --soak`, `tests/cluster/soak.sh`):* the 32-key oracle is only part of "queries checked against
+an oracle". Every row the worker writes to the stream and bulk series has a value that is a function of
+(seed, series, ts), and the worker records what it did to them in order (inserts, the delete of a range, the replace of
+a row), acknowledged, failed or still in flight. At every sample (a random 20 s window per volume) and at the end (the
+whole span above the retention cutoff) the soak reads the windows back: an acknowledged row must be there with its value,
+a deleted one absent, and a row that failed or was in flight may be either, but never another value and never one nobody
+wrote (`soak rows check ... acked row missing`). The windows stay above the retention cutoff and below now, and above
+what a forward clock jump may have moved a server's retention clock to (the jump's size raises a ceiling: while it is
+above the window the rows check pauses and the summary line says so). A third series, `arch`, has no retention and is
+written once at the start (4,000 rows, a range deleted, a row replaced): it is read back whole at every sample and at the
+end, and it is what the daily restore comparison compares (the stream rows are gone by retention long before a backup is
+restored). `tests/test_soak_harness.sh` plants `TSDBD_TEST_DROP_INSERTS=N` (tsdbd acknowledges and drops every insert
+frame of 16 rows or more after the Nth) and requires exit 1 naming the missing rows. `soak.sh` passes `--crashfs`,
+`--outagefs` and `--clockjump`, and `jepsen_cluster --soak` with faults refuses to run when its eligible set lacks power
+or slow. The first fault of a soak of 10 minutes or more is the sustained member kill, held `rebuild_after_s` plus 90 s,
+so the 72 hours see a member go OUT, its chunks rebuilt elsewhere and the member come back (`out` and `back` of R9 stay
+outside the soak: they use the legacy directory layout). The soak checks that: after the hold the member must be OUT, and
+after the restart UP again (otherwise it fails, naming the state).
+The rows check is sound against slow calls: a window is read only below what the worker's tick in progress may still
+write (the worker publishes the floor of the tick, `tick_floor`, now - 600 ms), and a row that a read may find expired
+(below the retention cutoff at the end of that read, never at the time the window was picked) is neither required nor
+wrong. Its ring of operations covers the whole retention window (20 records a second; 76,000 in the 72 h soak), so
+settled rows are read too. A run in which a volume's rows check read no window fails (unless a forward clock jump took
+the stream out of the check). The soak's `rebuild` fault leaves that member refusing its volume until `replica reset`;
+that member's refusal, for that volume and the few seconds around it, is not counted as a replica that stopped by itself,
+and the faults of a soak are drawn in a first pass over the eligible set (each once) before they are drawn freely. The RSS,
+descriptor and thread check runs with the shims preloaded too: crashfs keeps its records of directory operations in an
+arena, gives back those a directory fsync made durable, and reuses the records of files that are gone, so its memory is
+bounded by the operations that are not yet durable (`tests/test_crashfs.c` `manyops-rss`, `manyops-undo`; a shim that
+grows without end ran a node out of memory within hours). `make release-gates` runs backup twice, plain (two complete
+incremental backups) and with kill, pause and partition (every second backup meets one in its volume copy: a run of a
+minute or more that met none fails); a restored cluster whose volumes do not reach a full ISR in 30 s is exit 3, a liveness
+bound, never a violation.
+
 ### 10.6 Upgrade test (E37-E41, E45)
 
 `make upgrade-test` builds the base (the previous release tag, from `git archive`; before 0.11.0 is tagged, this

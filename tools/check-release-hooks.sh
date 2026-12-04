@@ -79,6 +79,7 @@ FORBIDDEN_STRINGS=(
     "rule test-bump applied"
     TSDB_TEST_BUMP
     donebeforeall
+    TSDB_TEST_NET_RETRY_BUDGET_MS
     bumpearly
 )
 

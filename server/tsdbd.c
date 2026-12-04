@@ -1213,6 +1213,25 @@ found:
  * before it publishes them, so a test can write into its keys while it is in flight. */
 void tsdb_test_precommit(tsdb *t, void (*fn)(void *), void *arg); /* the library's test hook (src/internal.h) */
 static int hold_large_ms;
+/* Planted bug of the soak (TSDBD_TEST_DROP_INSERTS=N): true once N insert frames of 16 rows or more went by. */
+static bool test_drop_insert_hit(void)
+{
+    static _Atomic long seen;
+    static _Atomic long limit = -2;
+    long lim = atomic_load(&limit);
+    if (lim == -2) { /* every worker computes the same value */
+        const char *e = getenv("TSDBD_TEST_DROP_INSERTS");
+        lim = e && *e ? atol(e) : -1;
+        atomic_store(&limit, lim);
+    }
+    if (lim < 0)
+        return false;
+    long k = atomic_fetch_add(&seen, 1);
+    if (k == lim)
+        fprintf(stderr, "tsdbd: TEST HOOK TSDBD_TEST_DROP_INSERTS: from now on insert frames of 16 rows or more are "
+                        "acknowledged and dropped\n");
+    return k >= lim;
+}
 static void hold_large(void *arg)
 {
     (void)arg;
@@ -1990,6 +2009,9 @@ static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb
         } else if (many && ((rc = route_ids(c, series, n, false)) != 0 || (rc = auth_ids(a, series, n, R_INSERT)) != 0)) {
             /* one row of a series the user may not insert into refuses the whole frame (A16) */
         } else if (many && (rc = cvol_refuse_ids(series, n)) != 0) {
+#ifdef TSDB_TEST_HOOKS
+        } else if (n >= 16 && test_drop_insert_hit()) { /* the planted bug of TSDB_OP_INSERT's case, for packed frames */
+#endif
         } else {
             tsdb_values col = {(tsdb_type)type, vals, valid ? bits : NULL};
             uint16_t list[DOM_MAX_VOLS];
@@ -4114,6 +4136,13 @@ static void handle_op(req *r)
             break; /* all or nothing (A16) */
         if (many && (rc = cvol_refuse_ids(ids, n)) != 0)
             break;
+#ifdef TSDB_TEST_HOOKS
+        /* Planted bug for the soak's row check (TSDBD_TEST_DROP_INSERTS=N): after N insert frames of 16 rows or more
+         * the server acknowledges and writes nothing. Only the soak's rows check (jepsen_cluster --soak, stream and
+         * bulk series) can see it; `make soak-selftest` requires it to. */
+        if (n >= 16 && test_drop_insert_hit())
+            break;
+#endif
         const int64_t *ts = (const int64_t *)(const void *)(p + 16); /* the payload is malloc'd: 16-aligned */
         const float *v = (const float *)(const void *)(p + 16 + (size_t)n * 8);
         rc = many ? tsdb_insert(db, ids, ts, v, n) : tsdb_insert_series(db, s, ts, v, n);
@@ -4226,6 +4255,10 @@ static void handle_op(req *r)
             break; /* all or nothing (A16) */
         if (many && (rc = cvol_refuse_ids(ids, n)) != 0)
             break;
+#ifdef TSDB_TEST_HOOKS
+        if (n >= 16 && test_drop_insert_hit()) /* the planted bug of TSDB_OP_INSERT's case, for typed frames */
+            break;
+#endif
         const int64_t *ts = (const int64_t *)(const void *)(p + TSDB_VALUES_HEADER); /* the payload is 8-aligned */
         const uint8_t *vals = p + TSDB_VALUES_HEADER + (size_t)n * 8;
         tsdb_values col = {(tsdb_type)p[4], vals, valid ? vals + vb : NULL};

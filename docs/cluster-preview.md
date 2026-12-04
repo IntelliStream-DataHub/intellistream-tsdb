@@ -849,6 +849,11 @@ bare cluster volume names that `backup export` streams carry: `tsdb import --ser
 puts the rows of volume `NAME` into cluster volume `NAME`. The same stream also imports into an embedded directory with
 `tsdb DIR import --volume metrics=/path`.)
 
+An `import --server` that is cut off (the cluster out of quorum for longer than its 60 s retry budget) leaves the series
+of its last unsent batch created and empty, and one possibly partly written. Rerun the same command with `--merge`,
+never with `--skip-existing`: that skips the empty series and still ends with exit 0. The tool prints this when it
+stops.
+
 ## If something goes wrong
 
 - **`cannot connect to ...: Connection refused`**: the server is not running (yet), or the address is wrong. Look at
