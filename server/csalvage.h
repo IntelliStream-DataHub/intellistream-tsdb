@@ -7,7 +7,7 @@
  *   1. Validates `DIR`, resolves `<DIR>/<cluster_uuid>/` step-by-step with `O_NOFOLLOW`, verifies `TARGET`, and
  *      holds `LOCK_SH` on `<root>/LOCK` across the entire scan and re-encode.
  *   2. Scans complete verified backups in `DIR` (newest first), verifying `MANIFEST`, `format_version`, and each
- *      volume manifest (`v<N>.man`) size and `xxh64` against `MANIFEST`.
+ *      volume manifest (`v<N>.<xxh64>.man`) size and `xxh64` against `MANIFEST`.
  *   3. Calls `ec_salvage_from_backup_leader` (probing `k'` good chunks first so healthy objects are never touched,
  *      re-encoding confirmed-lost objects from the newest complete backup at `V`'s live EC geometry and epoch via
  *      `bkrenc_reencode_one`, replacing them atomically across all ISR replicas via `MK_COLD`, and dropping only

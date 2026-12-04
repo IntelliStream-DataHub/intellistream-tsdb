@@ -11,15 +11,15 @@
  *     cluster=<32-lowercase-hex>\n
  *     end <16-lowercase-hex-xxh64-of-preceding-lines>\n
  *
- *   backups/<id>/v<N>.man:
- *     "TSDBBVM1" (8) | u32 version (1) | u32 flags (0) | u64 backup_id | i64 volume | u8 vuuid[16] |
+ *   backups/<id>/v<N>.<16 hex xxh64 of the whole file>.man (so that a file MANIFEST names is never written again):
+ *     "TSDBBVM1" (8) | u32 version (2) | u32 flags (0) | u64 backup_id | i64 volume | u8 vuuid[16] |
  *     u64 p | u64 epoch | u64 p_seq | u64 s_seq | u64 s_first | u64 done | u32 nfiles | u32 nobjs |
  *     nfiles x (u16 name_len, name[name_len], u8 kind, u64 size, u64 xxh64, u64 ppos) |
  *     nobjs  x (u16 name_len, name[name_len], u8 oid[16], u64 size, u64 xxh64, u64 ppos) |
  *     u64 xxh64 of all preceding bytes.
  *
  *   backups/<id>/MANIFEST:
- *     "TSDBBMN1" (8) | u32 version (1) | u32 flags | u64 backup_id | u8 cluster_uuid[16] |
+ *     "TSDBBMN1" (8) | u32 version (2) | u32 flags | u64 backup_id | u8 cluster_uuid[16] |
  *     i64 created_ms | u32 format_version | u32 nvols | u64 meta_snap_size | u64 meta_snap_xxh64 |
  *     nvols x (i64 volume, u8 vuuid[16], u64 p, u64 epoch, u64 man_size, u64 man_xxh64) |
  *     u64 xxh64 of all preceding bytes.
@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -361,7 +362,9 @@ static int hash_fd_pread(int fd, uint64_t *size_out, uint64_t *xxh_out)
     struct stat st;
     if (fstat(fd, &st) != 0)
         return TSDB_ERR_IO;
-    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20))
+    /* No size cap: this streams in BKS_IO_CHUNK pieces (a merged part or a decoded object is far above 64 MiB);
+     * the cap belongs to read_whole_fd, which holds the whole file in memory. */
+    if (!S_ISREG(st.st_mode) || st.st_size < 0)
         return TSDB_ERR_CORRUPT;
     uint64_t sz = (uint64_t)st.st_size;
     uint8_t *buf = malloc(BKS_IO_CHUNK);
@@ -388,11 +391,45 @@ static int hash_fd_pread(int fd, uint64_t *size_out, uint64_t *xxh_out)
 }
 
 static atomic_uint_fast64_t bks_tmp_seq = 1;
+static pthread_once_t bks_tmp_once = PTHREAD_ONCE_INIT;
+static uint64_t bks_tmp_tag;
 
+/* The target is shared by every node, and in containers every tsdbd is pid 1: a name made of the pid and a counter
+ * that starts at 1 meets another node's (or a crashed earlier life's) leftover at O_EXCL. A random 64-bit tag per
+ * process life keeps them apart; without getrandom the pid and the clock still differ between lives. */
+static void bks_tmp_tag_init(void)
+{
+    uint64_t t = 0;
+    size_t got = 0;
+    while (got < sizeof t) {
+        ssize_t r = getrandom((char *)&t + got, sizeof t - got, 0);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    if (got < sizeof t) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        t = ((uint64_t)ts.tv_sec << 30) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 40);
+        t *= 0x9e3779b97f4a7c15ull;
+    }
+    bks_tmp_tag = t;
+}
+
+/* ".tmp." must stay the prefix: bks_delete's orphan sweep matches it. */
 static void make_tmp_name(char out[64], const char *tag)
 {
+    pthread_once(&bks_tmp_once, bks_tmp_tag_init);
     uint64_t seq = atomic_fetch_add_explicit(&bks_tmp_seq, 1, memory_order_relaxed);
-    snprintf(out, 64, ".tmp.%s.%lu.%" PRIu64, tag, (unsigned long)getpid(), seq);
+    snprintf(out, 64, ".tmp.%s.%016" PRIx64 ".%" PRIu64, tag, bks_tmp_tag, seq);
+}
+
+/* Test hook: the name the next temporary would get, for a test that compares two processes' tags. */
+void bks_test_tmp_name(char out[64])
+{
+    make_tmp_name(out, "w");
 }
 
 /* Atomically writes `data[0..len)` into `dirfd/name` via unique `.tmp` -> fdatasync -> rename -> fsync(dirfd). */
@@ -1737,8 +1774,11 @@ int bks_write_vol_man(bks_store *st, const struct bks_vol_man *m, uint64_t *size
     int bk_fd = -1;
     rc = ensure_backup_dir(st, m->backup_id, &bk_fd);
     if (rc == 0) {
-        char vname[48];
-        snprintf(vname, sizeof vname, "v%" PRId64 ".man", m->volume);
+        /* Named by its own hash: a file MANIFEST names can never be replaced by a slower worker of an earlier
+         * attempt, which writes another name (a pause between a check and the rename could not be closed otherwise,
+         * and an NFS target has no lock that stops it). */
+        char vname[BKS_VOL_MAN_NAME_MAX];
+        bks_vol_man_name(m->volume, xxh64(buf, len, 0), vname, sizeof vname);
         rc = atomic_write_at(bk_fd, vname, buf, len);
         close(bk_fd);
     }
@@ -1753,11 +1793,24 @@ int bks_write_vol_man(bks_store *st, const struct bks_vol_man *m, uint64_t *size
     return rc;
 }
 
-static int read_vol_man_at(int bk_fd, int64_t volume, bool skip_sum, struct bks_vol_man *out, uint64_t *raw_size,
-                           uint64_t *raw_xxh)
+int bks_vol_man_name(int64_t volume, uint64_t man_xxh64, char *buf, size_t cap)
 {
-    char vname[48];
-    snprintf(vname, sizeof vname, "v%" PRId64 ".man", volume);
+    int n = snprintf(buf, cap, "v%" PRId64 ".%016" PRIx64 ".man", volume, man_xxh64);
+    return (n > 0 && (size_t)n < cap) ? 0 : TSDB_ERR_INVALID;
+}
+
+int bks_meta_snap_name(uint64_t snap_xxh64, char *buf, size_t cap)
+{
+    int n = snprintf(buf, cap, "meta.%016" PRIx64 ".snap", snap_xxh64);
+    return (n > 0 && (size_t)n < cap) ? 0 : TSDB_ERR_INVALID;
+}
+
+static int read_vol_man_at(int bk_fd, int64_t volume, uint64_t man_xxh64, bool skip_sum, struct bks_vol_man *out,
+                           uint64_t *raw_size, uint64_t *raw_xxh)
+{
+    char vname[BKS_VOL_MAN_NAME_MAX];
+    if (bks_vol_man_name(volume, man_xxh64, vname, sizeof vname) != 0)
+        return TSDB_ERR_INVALID;
     uint8_t *buf = NULL;
     size_t len = 0;
     int rc = read_whole_at(bk_fd, vname, &buf, &len);
@@ -1765,8 +1818,13 @@ static int read_vol_man_at(int bk_fd, int64_t volume, bool skip_sum, struct bks_
         return rc;
     if (raw_size)
         *raw_size = (uint64_t)len;
+    uint64_t hx = xxh64(buf, len, 0);
     if (raw_xxh)
-        *raw_xxh = xxh64(buf, len, 0);
+        *raw_xxh = hx;
+    if (!skip_sum && hx != man_xxh64) { /* the name is the hash: a file that does not match it is damaged */
+        free(buf);
+        return TSDB_ERR_CORRUPT;
+    }
     rc = vol_man_decode(buf, len, skip_sum, out);
     free(buf);
     if (rc == 0 && out->volume != volume) {
@@ -1777,7 +1835,7 @@ static int read_vol_man_at(int bk_fd, int64_t volume, bool skip_sum, struct bks_
 }
 
 int bks_read_vol_man(const char *target_dir, const uint8_t *cluster_uuid, uint64_t backup_id, int64_t volume,
-                     struct bks_vol_man *out)
+                     uint64_t man_xxh64, struct bks_vol_man *out)
 {
     if (!out || volume < 0)
         return TSDB_ERR_INVALID;
@@ -1791,13 +1849,91 @@ int bks_read_vol_man(const char *target_dir, const uint8_t *cluster_uuid, uint64
     close(rfd);
     if (rc)
         return rc;
-    rc = read_vol_man_at(bk_fd, volume, false, out, NULL, NULL);
+    rc = read_vol_man_at(bk_fd, volume, man_xxh64, false, out, NULL, NULL);
     close(bk_fd);
     if (rc == 0 && out->backup_id != backup_id) {
         bks_vol_man_free(out);
         return TSDB_ERR_CORRUPT;
     }
     return rc;
+}
+
+/* `v<volume>.<16 hex>.man` -> the hash, else false. */
+static bool parse_vol_man_name(const char *name, int64_t volume, uint64_t *hash)
+{
+    char pre[32];
+    int n = snprintf(pre, sizeof pre, "v%" PRId64 ".", volume);
+    if (n <= 0 || strncmp(name, pre, (size_t)n) != 0)
+        return false;
+    const char *h = name + n;
+    for (int i = 0; i < 16; i++)
+        if (!((h[i] >= '0' && h[i] <= '9') || (h[i] >= 'a' && h[i] <= 'f')))
+            return false;
+    if (strcmp(h + 16, ".man") != 0)
+        return false;
+    *hash = strtoull(h, NULL, 16);
+    return true;
+}
+
+int bks_find_vol_man(const char *target_dir, const uint8_t *cluster_uuid, uint64_t backup_id, int64_t volume,
+                     bks_vol_man_accept_fn accept, void *ctx, struct bks_vol_man *out, uint64_t *size_out,
+                     uint64_t *xxh64_out)
+{
+    if (!out || volume < 0)
+        return TSDB_ERR_INVALID;
+    int rfd = -1;
+    uint8_t uuid[16];
+    int rc = resolve_root_ro(target_dir, cluster_uuid, false, &rfd, uuid, NULL);
+    if (rc)
+        return rc;
+    int bk_fd = -1;
+    rc = open_backup_dir_nofollow(rfd, backup_id, &bk_fd);
+    close(rfd);
+    if (rc)
+        return rc;
+    DIR *d = dir_open_own(bk_fd);
+    if (!d) {
+        close(bk_fd);
+        return TSDB_ERR_IO;
+    }
+    bool have = false;
+    uint64_t best_size = 0, best_hash = 0;
+    struct dirent *e;
+    for (errno = 0; (e = readdir(d)); errno = 0) {
+        uint64_t h;
+        if (!parse_vol_man_name(e->d_name, volume, &h))
+            continue;
+        struct bks_vol_man vm;
+        uint64_t sz = 0;
+        if (read_vol_man_at(bk_fd, volume, h, false, &vm, &sz, NULL) != 0)
+            continue; /* a torn or foreign file is not an attempt that finished */
+        if (vm.backup_id != backup_id || (accept && !accept(&vm, ctx))) {
+            bks_vol_man_free(&vm);
+            continue;
+        }
+        if (have && (vm.epoch < out->epoch || (vm.epoch == out->epoch && vm.p <= out->p))) {
+            bks_vol_man_free(&vm);
+            continue;
+        }
+        if (have)
+            bks_vol_man_free(out);
+        *out = vm;
+        best_size = sz;
+        best_hash = h;
+        have = true;
+    }
+    int ierr = errno;
+    closedir(d);
+    close(bk_fd);
+    if (ierr != 0 && !have)
+        return TSDB_ERR_IO;
+    if (!have)
+        return TSDB_ERR_NOTFOUND;
+    if (size_out)
+        *size_out = best_size;
+    if (xxh64_out)
+        *xxh64_out = best_hash;
+    return 0;
 }
 
 /* ---- meta.snap ---- */
@@ -1813,7 +1949,9 @@ int bks_put_meta_snap(bks_store *st, uint64_t backup_id, const void *data, size_
     int bk_fd = -1;
     int rc = ensure_backup_dir(st, backup_id, &bk_fd);
     if (rc == 0) {
-        rc = atomic_write_at(bk_fd, BKS_META_SNAP_FILE, data ? data : "", len);
+        char sname[BKS_META_SNAP_NAME_MAX]; /* named by its hash, like v<N>.man: immutable once MANIFEST names it */
+        bks_meta_snap_name(xxh64(data ? data : "", len, 0), sname, sizeof sname);
+        rc = atomic_write_at(bk_fd, sname, data ? data : "", len);
         close(bk_fd);
     }
     close(lfd);
@@ -2077,7 +2215,9 @@ int bks_verify(const char *target_dir, const uint8_t *cluster_uuid, uint64_t bac
 
     /* Check meta.snap if flagged. */
     if (man.flags & BKS_MF_HAS_META_SNAP) {
-        int mfd = openat(bk_fd, BKS_META_SNAP_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        char sname[BKS_META_SNAP_NAME_MAX];
+        (void)bks_meta_snap_name(man.meta_snap_xxh64, sname, sizeof sname);
+        int mfd = openat(bk_fd, sname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (mfd < 0) {
             fprintf(stderr, "tsdb: bkstore: verify backup %" PRIu64 ": missing or unreadable meta.snap\n", backup_id);
             rc = (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
@@ -2107,7 +2247,7 @@ int bks_verify(const char *target_dir, const uint8_t *cluster_uuid, uint64_t bac
         const struct bks_man_vol *mv = &man.vols[vi];
         struct bks_vol_man vm;
         uint64_t vraw_sz = 0, vraw_xxh = 0;
-        rc = read_vol_man_at(bk_fd, mv->volume, skip_sum, &vm, &vraw_sz, &vraw_xxh);
+        rc = read_vol_man_at(bk_fd, mv->volume, mv->man_xxh64, skip_sum, &vm, &vraw_sz, &vraw_xxh);
         if (rc) {
             fprintf(stderr, "tsdb: bkstore: verify backup %" PRIu64 " v%" PRId64 ": manifest unreadable/corrupt (rc=%d)\n",
                     backup_id, mv->volume, rc);
@@ -2240,6 +2380,27 @@ static int cmp_bk_info(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* Opens `backups/<name>` for the mark phase of bks_delete and for bks_list. 0: `*fd` is the directory. TSDB_ERR_NOTFOUND:
+ * nothing to look at (gone since the listing, or a plain file that is no backup). Anything else is an error the caller
+ * must not read as "no such backup": a backup whose directory cannot be opened may still be complete, and bks_delete
+ * would sweep its files (EIO or ESTALE on NFS, EMFILE, EACCES; a symlink is no directory tsdb made). */
+static int open_backup_dir(int backups_fd, const char *name, int *fd)
+{
+    *fd = openat(backups_fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (*fd >= 0)
+        return 0;
+    int e = errno;
+    if (e == ENOENT)
+        return TSDB_ERR_NOTFOUND;
+    if (e == ENOTDIR || e == ELOOP) {
+        struct stat st;
+        if (fstatat(backups_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            return errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+        return S_ISLNK(st.st_mode) ? TSDB_ERR_CORRUPT : TSDB_ERR_NOTFOUND;
+    }
+    return TSDB_ERR_IO;
+}
+
 int bks_list(const char *target_dir, const uint8_t *cluster_uuid, struct bks_backup_info **out, size_t *count_out)
 {
     if (!out || !count_out)
@@ -2273,9 +2434,15 @@ int bks_list(const char *target_dir, const uint8_t *cluster_uuid, struct bks_bac
         uint64_t bid = 0;
         if (parse_u64_dec_exact(e->d_name, &bid) != 0)
             continue;
-        int bk_fd = openat(bfd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (bk_fd < 0)
+        int bk_fd;
+        int orc = open_backup_dir(bfd, e->d_name, &bk_fd);
+        if (orc == TSDB_ERR_NOTFOUND)
             continue;
+        if (orc != 0) {
+            fprintf(stderr, "tsdb: bkstore: list: cannot open backups/%s (rc=%d)\n", e->d_name, orc);
+            rc = orc;
+            break;
+        }
         if (n == cap) {
             size_t nc = cap ? cap * 2 : 16;
             void *p = realloc(list, nc * sizeof *list);
@@ -2584,9 +2751,17 @@ int bks_delete(const char *target_dir, const uint8_t *cluster_uuid, uint64_t bac
             uint64_t bid = 0;
             if (parse_u64_dec_exact(e->d_name, &bid) != 0)
                 continue;
-            int bk_fd = openat(backups_fd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-            if (bk_fd < 0)
+            int bk_fd;
+            int orc = open_backup_dir(backups_fd, e->d_name, &bk_fd);
+            if (orc == TSDB_ERR_NOTFOUND)
                 continue;
+            if (orc != 0) {
+                /* Same rule as an unreadable MANIFEST below: not knowing what a backup holds must not sweep it. */
+                fprintf(stderr, "tsdb: bkstore: delete mark aborted: cannot open backups/%s (rc=%d)\n", e->d_name,
+                        orc);
+                rc = orc;
+                break;
+            }
             struct bks_manifest man;
             int mrc = read_manifest_at(bk_fd, bid, uuid, false, &man);
             if (mrc == TSDB_ERR_NOTFOUND) {
@@ -2605,7 +2780,7 @@ int bks_delete(const char *target_dir, const uint8_t *cluster_uuid, uint64_t bac
             for (size_t vi = 0; rc == 0 && vi < man.nvols; vi++) {
                 struct bks_vol_man vm;
                 uint64_t vraw_sz = 0, vraw_xxh = 0;
-                int vrc = read_vol_man_at(bk_fd, man.vols[vi].volume, false, &vm, &vraw_sz, &vraw_xxh);
+                int vrc = read_vol_man_at(bk_fd, man.vols[vi].volume, man.vols[vi].man_xxh64, false, &vm, &vraw_sz, &vraw_xxh);
                 if (vrc != 0) {
                     fprintf(stderr, "tsdb: bkstore: delete mark aborted: backup %" PRIu64 " v%" PRId64
                                     ".man unreadable (rc=%d)\n",
@@ -2635,6 +2810,9 @@ int bks_delete(const char *target_dir, const uint8_t *cluster_uuid, uint64_t bac
         closedir(bd);
     }
     close(backups_fd);
+    if (rc)
+        fprintf(stderr, "tsdb: bkstore: backup %" PRIu64 " is removed, but nothing was swept: its files stay on the target"
+                        " until the next successful delete\n", backup_id);
 
     /* Sweep `files/<xx>/<xxh64>-<size>`. */
     if (rc == 0) {
@@ -2836,10 +3014,13 @@ static bool load_prev_vol_man_for_mutant(bks_store *st, uint64_t cur_backup_id, 
             continue;
         struct bks_manifest man;
         if (read_manifest_at(bk_fd, bid, st->cluster_uuid, false, &man) == 0) {
-            bks_manifest_free(&man);
             if (!have || bid > best_id) {
                 struct bks_vol_man tmp;
-                if (read_vol_man_at(bk_fd, volume, false, &tmp, NULL, NULL) == 0) {
+                uint64_t mx = 0;
+                for (size_t mi = 0; mi < man.nvols; mi++)
+                    if (man.vols[mi].volume == volume)
+                        mx = man.vols[mi].man_xxh64;
+                if (read_vol_man_at(bk_fd, volume, mx, false, &tmp, NULL, NULL) == 0) {
                     if (have)
                         bks_vol_man_free(out);
                     *out = tmp;
@@ -2847,6 +3028,7 @@ static bool load_prev_vol_man_for_mutant(bks_store *st, uint64_t cur_backup_id, 
                     have = true;
                 }
             }
+            bks_manifest_free(&man);
         }
         close(bk_fd);
     }

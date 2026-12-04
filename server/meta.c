@@ -2162,13 +2162,15 @@ void meta_op_backup_abort(struct meta_entry *e, uint64_t id, const char *reason)
     op_end(e, st);
 }
 
-void meta_op_restore_begin(struct meta_entry *e, const uint8_t from_uuid[16], uint64_t backup_id)
+void meta_op_restore_begin(struct meta_entry *e, const uint8_t from_uuid[16], uint64_t backup_id,
+                           uint32_t next_volume)
 {
     struct wr w;
     uint8_t zero[16] = {0};
     size_t st = op_begin(e, &w, META_OP_RESTORE_BEGIN);
     put(&w, from_uuid ? from_uuid : zero, 16);
     put64(&w, backup_id);
+    put32(&w, next_volume);
     op_end(e, st);
 }
 
@@ -4188,14 +4190,21 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
         uint8_t from_uuid[16];
         get(r, from_uuid, 16);
         uint64_t backup_id = get64(r);
+        uint32_t src_next = get32(r);
         if (r->bad)
             return META_ERR_FORMAT;
-        if (!backup_id || uuid_is_zero(from_uuid) || memcmp(from_uuid, m->uuid, 16) == 0)
+        if (!backup_id || uuid_is_zero(from_uuid) || memcmp(from_uuid, m->uuid, 16) == 0 ||
+            src_next > (uint32_t)META_VOLUME_MAX + 1)
             return META_ERR_INVALID;
         if (m->restore_active || m->backup_id || m->restored_from_id)
             return META_ERR_STATE;
         if (m->nvolumes != 0 && !(MUT(79) || meta_env_mutant(79))) /* restorenonempty */
             return META_ERR_STATE;
+        /* The ids of the source's volumes stay valid in the new cluster (restore keeps volume numbers): a volume the
+         * backup does not hold (left out of a partial restore, or added after its cut) must not get its number
+         * handed to a new volume, whose series would then answer to the ids clients still hold. */
+        if (src_next > m->next_volume)
+            m->next_volume = src_next;
         m->restore_active = 1;
         memcpy(m->restored_from_uuid, from_uuid, 16);
         m->restored_from_id = backup_id;

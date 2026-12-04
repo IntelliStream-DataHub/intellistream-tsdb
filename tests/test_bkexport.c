@@ -11,6 +11,8 @@
  *                       filtering and zero leftover scratch directories.
  *   wal_past_p          valid backup whose WAL segment contains records past P: proves bkexport truncates
  *                       strictly at P (post-P WAL records NEVER exported) and kills mutant `bkexppastp`.
+ *   big_part / big_wal  a data file (one part of about 80 MB) and an unflushed WAL segment above 64 MiB go through
+ *                       cut, copy, verify, export and import (only metadata read whole into memory is capped).
  *   version_mismatch    refuses meta.snap version mismatch and volume META / MANIFEST format version mismatch,
  *                       naming BOTH versions on stderr and writing no output file.
  *   refusals            refuses corrupt backup, incomplete backup (auto-picks newest complete when --id omitted),
@@ -229,9 +231,21 @@ typedef struct gt_series {
     char vol[128];
     tsdb_type type;
     int64_t retention;
-    gt_row *rows;
+    gt_row *rows;    /* NULL when the set was captured with gt_digest */
     size_t n, cap;
+    uint64_t digest; /* with gt_digest: every row folded in, in order */
 } gt_series;
+
+/* Keep a digest of the rows instead of the rows (the cases of many million rows: a gt_row is 88 bytes, so two sets of 16
+ * million of them took 3 GB). No states: their codes differ between databases. */
+static bool gt_digest;
+
+static void gt_fold(gt_series *gs, int64_t ts, bool valid, uint64_t bits)
+{
+    uint64_t w[3] = {(uint64_t)ts, valid, valid ? bits : 0};
+    gs->digest = xxh64(w, sizeof w, gs->digest);
+    gs->n++;
+}
 
 typedef struct gt_set {
     gt_series *s;
@@ -265,6 +279,15 @@ static int gt_rows_cb(void *arg, const int64_t *ts, const tsdb_values *v, size_t
     struct gt_cb_ctx *c = arg;
     gt_series *gs = c->gs;
     unsigned w = type_width_of(gs->type);
+    if (gt_digest) {
+        CHECK(gs->type != TSDB_STATE);
+        for (size_t i = 0; i < n; i++) {
+            uint64_t bits = 0;
+            memcpy(&bits, (const uint8_t *)v->values + i * w, w);
+            gt_fold(gs, ts[i], !v->valid || ((v->valid[i >> 3] >> (i & 7)) & 1), bits);
+        }
+        return 0;
+    }
     if (gs->n + n > gs->cap) {
         size_t nc = gs->cap ? gs->cap * 2 : 128;
         while (nc < gs->n + n)
@@ -300,6 +323,14 @@ static int gt_eng_slot_cb(void *arg, const int64_t *ts, const void *v, size_t n)
     gt_series *gs = c->gs;
     size_t sw = type_width(gs->type);
     uint64_t nullv = type_null(gs->type);
+    if (gt_digest) {
+        CHECK(gs->type != TSDB_STATE);
+        for (size_t i = 0; i < n; i++) {
+            uint64_t slot = slot_get(v, sw, i);
+            gt_fold(gs, ts[i], slot != nullv, gs->type == TSDB_BOOL ? (slot & 0xffu) : slot);
+        }
+        return 0;
+    }
     if (gs->n + n > gs->cap) {
         size_t nc = gs->cap ? gs->cap * 2 : 128;
         while (nc < gs->n + n)
@@ -428,6 +459,13 @@ static void gt_compare(const gt_set *want, const gt_set *got, bool check_vol_suf
         if (g->n != w->n) {
             fprintf(stderr, "series %s: row count mismatch: want=%zu got=%zu\n", w->name, w->n, g->n);
             fails++;
+            continue;
+        }
+        if (gt_digest) {
+            if (g->digest != w->digest) {
+                fprintf(stderr, "series %s: the digest of its %zu rows differs\n", w->name, w->n);
+                fails++;
+            }
             continue;
         }
         for (size_t r = 0; r < w->n; r++) {
@@ -1075,7 +1113,7 @@ static void case_wal_past_p(void)
     CHECK(bks_put_file(st, live_wal, false, 0, 0, &new_wal_sz, &new_wal_xxh, NULL, NULL, NULL) == 0);
 
     struct bks_vol_man vm;
-    CHECK(bks_read_vol_man(target, UUID_A, 1, mv.volume, &vm) == 0);
+    CHECK(bks_find_vol_man(target, UUID_A, 1, mv.volume, NULL, NULL, &vm, NULL, NULL) == 0);
     bool patched = false;
     for (size_t i = 0; i < vm.nfiles; i++) {
         if (vm.files[i].kind == BK_FILE_WAL && strcmp(vm.files[i].name, walname) == 0) {
@@ -1153,6 +1191,203 @@ static void case_wal_past_p(void)
     }
     gt_free(&gt);
     printf("  wal_past_p: WAL tail past P strictly excluded (kills bkexppastp) OK\n");
+}
+
+/* ------------------------------------------------------------------ case: files above 64 MiB */
+
+/* Cut, copy, verify, export and import `db`'s volume (as vol0) and compare every row with `gt`: the whole path a
+ * backup takes, for data files bigger than the 64 MiB that only metadata read into memory may be bounded by. */
+static void backup_export_compare(const char *root, eng *db, const char *vdir, const gt_set *gt, uint64_t *bytes_out)
+{
+    char target[640], scratch[640], out_file[640], imp_dir[640];
+    snprintf(target, sizeof target, "%s/target", root);
+    snprintf(scratch, sizeof scratch, "%s/scratch", root);
+    snprintf(out_file, sizeof out_file, "%s/big.tsdbdump", root);
+    snprintf(imp_dir, sizeof imp_dir, "%s/imp", root);
+    sh("mkdir -p '%s' '%s'", target, scratch);
+
+    struct bk_cut_info ci = {0};
+    CHECK(bk_cut(db, vdir, 1, &ci) == 0);
+    bks_store *st = NULL;
+    CHECK(bks_open(target, UUID_A, &st) == 0 && st != NULL);
+    if (!st)
+        return;
+    struct bks_man_vol mv;
+    memset(&mv, 0, sizeof mv);
+    int crc = bks_copy_cut(st, 1, ci.path, false, NULL, NULL, NULL, NULL, &mv, NULL);
+    CHECK(crc == 0);
+    CHECK(bk_release(vdir, 1) == 0);
+    if (crc != 0) {
+        bks_close(st);
+        return;
+    }
+    const uint32_t vnums[1] = {0};
+    const char *const vnames[1] = {"vol0"};
+    uint8_t *msnap = NULL;
+    size_t mlen = 0;
+    make_meta_snap(UUID_A, vnums, vnames, 1, &msnap, &mlen);
+    uint64_t ms_sz = 0, ms_xxh = 0;
+    CHECK(bks_put_meta_snap(st, 1, msnap, mlen, &ms_sz, &ms_xxh) == 0);
+    free(msnap);
+    struct bks_manifest man;
+    memset(&man, 0, sizeof man);
+    man.version = BKS_VERSION;
+    man.flags = BKS_MF_HAS_META_SNAP;
+    man.backup_id = 1;
+    memcpy(man.cluster_uuid, UUID_A, 16);
+    man.created_ms = T0;
+    man.format_version = FORMAT_VERSION;
+    man.meta_snap_size = ms_sz;
+    man.meta_snap_xxh64 = ms_xxh;
+    man.vols = &mv;
+    man.nvols = 1;
+    CHECK(bks_write_manifest(st, &man) == 0);
+    bks_close(st);
+
+    struct bks_verify_report vrep = {0};
+    CHECK(bks_verify(target, UUID_A, 1, &vrep) == 0);
+    if (bytes_out)
+        *bytes_out = vrep.bytes_checked;
+
+    struct bkexport_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.dir = target;
+    opts.has_backup_id = true;
+    opts.backup_id = 1;
+    opts.out_file = out_file;
+    opts.zstd_level = 1;
+    opts.scratch_root = scratch;
+    CHECK(bkexport_run(&opts, NULL) == 0);
+    CHECK(count_scratch_leftovers(scratch) == 0);
+
+    char *iargv[] = {out_file, "--volume", "vol0="};
+    FILE *csv = NULL;
+    CHECK(dump_import_main(imp_dir, 3, iargv, &csv) == 0);
+    tsdb_options ro;
+    tsdb_options_init(&ro);
+    ro.read_only = 1;
+    ro.merge_threads = 0;
+    tsdb *idb = NULL;
+    CHECK(tsdb_open(imp_dir, &ro, &idb) == 0 && idb != NULL);
+    if (idb) {
+        gt_set got = {0};
+        gt_capture_tsdb(&got, idb);
+        gt_compare(gt, &got, false);
+        gt_free(&got);
+        tsdb_close(idb);
+    }
+}
+
+static uint64_t file_size_of(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? (uint64_t)st.st_size : 0;
+}
+
+/* One part of about 83 MB: the backup of a volume must not fail (CORRUPT) because a data file is above the
+ * 64 MiB that bounds a file read whole into memory. */
+static void case_big_part(void)
+{
+    gt_digest = true;
+    char root[560], vdir[640];
+    snprintf(root, sizeof root, "%s/big_part", S);
+    snprintf(vdir, sizeof vdir, "%s/v0", root);
+    sh("rm -rf '%s' && mkdir -p '%s'", root, vdir);
+
+    tsdb_options o;
+    opts_of(&o);
+    eng *db = NULL;
+    CHECK(eng_open(vdir, &o, &db) == 0 && db != NULL);
+    uint32_t s0 = 0;
+    CHECK(eng_series(db, "big.s0", TSDB_FLOAT64, &s0) == 0);
+    CHECK(put_f64_noisy(db, s0, T0, 1, 16000000, 0x5eed1234ULL) == 0);
+    CHECK(eng_flush(db) == 0);
+
+    /* The part really is above the old cap, else this case would test nothing. */
+    DIR *d = opendir(vdir);
+    uint64_t biggest = 0;
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        size_t nl = strlen(e->d_name);
+        if (nl > 5 && strcmp(e->d_name + nl - 5, ".part") == 0 && e->d_name[0] == 'p') {
+            char pp[1100];
+            snprintf(pp, sizeof pp, "%s/%s", vdir, e->d_name);
+            uint64_t sz = file_size_of(pp);
+            if (sz > biggest)
+                biggest = sz;
+        }
+    }
+    if (d)
+        closedir(d);
+    CHECK(biggest > (64ull << 20));
+
+    gt_set gt = {0};
+    gt_capture_eng(&gt, db, "vol0");
+    uint64_t checked = 0;
+    backup_export_compare(root, db, vdir, &gt, &checked);
+    CHECK(checked > (64ull << 20));
+    gt_free(&gt);
+    gt_digest = false;
+    eng_close(db);
+    sh("rm -rf '%s'", root);
+    printf("  big_part: part of %" PRIu64 " bytes backed up, verified, exported and imported OK\n", biggest);
+}
+
+/* An unflushed WAL segment above 64 MiB (a large buffer_rows, or a flush that is behind): export reads a WAL segment
+ * bounded by its manifest entry, not by the cap of the metadata files. */
+static void case_big_wal(void)
+{
+    gt_digest = true;
+    char root[560], vdir[640];
+    snprintf(root, sizeof root, "%s/big_wal", S);
+    snprintf(vdir, sizeof vdir, "%s/v0", root);
+    sh("rm -rf '%s' && mkdir -p '%s'", root, vdir);
+
+    tsdb_options o;
+    opts_of(&o);
+    o.fsync = 0; /* 18000 calls: no fsync of each (the WAL is still written and visible at once) */
+    o.buffer_rows = 4000000;
+    o.flush_interval_ms = 3600000;
+    eng *db = NULL;
+    CHECK(eng_open(vdir, &o, &db) == 0 && db != NULL);
+    uint32_t s0 = 0;
+    CHECK(eng_series(db, "bigwal.s0", TSDB_INT64, &s0) == 0);
+    int64_t ts[200], vs[200];
+    for (size_t b = 0; b < 18000; b++) {
+        for (size_t i = 0; i < 200; i++) {
+            ts[i] = T0 + (int64_t)(b * 200 + i);
+            vs[i] = (int64_t)((b * 200 + i) * 7919u) % 100003;
+        }
+        if (eng_insert_series(db, TSDB_INT64, s0, ts, vs, 200) != 0) {
+            CHECK(0 && "insert");
+            break;
+        }
+    }
+    gt_set gt = {0};
+    gt_capture_eng(&gt, db, "vol0");
+
+    uint64_t wal_max = 0;
+    DIR *d = opendir(vdir);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (strncmp(e->d_name, "wal_", 4) == 0) {
+            char pp[1100];
+            snprintf(pp, sizeof pp, "%s/%s", vdir, e->d_name);
+            uint64_t sz = file_size_of(pp);
+            if (sz > wal_max)
+                wal_max = sz;
+        }
+    }
+    if (d)
+        closedir(d);
+    CHECK(wal_max > (64ull << 20));
+
+    backup_export_compare(root, db, vdir, &gt, NULL);
+    gt_free(&gt);
+    gt_digest = false;
+    eng_close(db);
+    sh("rm -rf '%s'", root);
+    printf("  big_wal: WAL segment of %" PRIu64 " bytes backed up, verified, exported and imported OK\n", wal_max);
 }
 
 /* ------------------------------------------------------------------ case 3: format & snapshot version mismatch */
@@ -1242,7 +1477,7 @@ static void case_version_mismatch(void)
     uint64_t bmsz = 0, bmxxh = 0;
     CHECK(bks_put_file(st, bad_meta_path, false, 0, 0, &bmsz, &bmxxh, NULL, NULL, NULL) == 0);
     struct bks_vol_man vm;
-    CHECK(bks_read_vol_man(target, UUID_A, 2, mv.volume, &vm) == 0);
+    CHECK(bks_find_vol_man(target, UUID_A, 2, mv.volume, NULL, NULL, &vm, NULL, NULL) == 0);
     for (size_t i = 0; i < vm.nfiles; i++) {
         if (vm.files[i].kind == BK_FILE_META) {
             vm.files[i].size = bmsz;
@@ -1347,7 +1582,17 @@ static void case_refusals(const test_fixture *F)
 
     /* 4c: corrupt backup (flip 1 byte in v0.man): must refuse before writing anything. */
     char v0man[768];
-    snprintf(v0man, sizeof v0man, "%s/%s/backups/10/v0.man", work, hex_a);
+    {
+        struct bks_manifest m10;
+        char nm[BKS_VOL_MAN_NAME_MAX];
+        CHECK(bks_read_manifest(work, UUID_A, 10, &m10) == 0);
+        CHECK(m10.nvols >= 1);
+        for (size_t mi = 0; mi < m10.nvols; mi++)
+            if (m10.vols[mi].volume == 0)
+                CHECK(bks_vol_man_name(0, m10.vols[mi].man_xxh64, nm, sizeof nm) == 0);
+        bks_manifest_free(&m10);
+        snprintf(v0man, sizeof v0man, "%s/%s/backups/10/%s", work, hex_a, nm);
+    }
     int fd = open(v0man, O_RDWR);
     CHECK(fd >= 0);
     if (fd >= 0) {
@@ -1500,7 +1745,7 @@ static void case_wal_straddle_p(void)
 
     /* Rewrite v0.man and MANIFEST with P = ci.p - 5 so the single 10-row WAL record straddles P! */
     struct bks_vol_man vm;
-    CHECK(bks_read_vol_man(target, UUID_A, 1, mv.volume, &vm) == 0);
+    CHECK(bks_find_vol_man(target, UUID_A, 1, mv.volume, NULL, NULL, &vm, NULL, NULL) == 0);
     vm.p = ci.p - 5;
     mv.p = vm.p;
     CHECK(bks_write_vol_man(st, &vm, &mv.man_size, &mv.man_xxh64) == 0);
@@ -1588,7 +1833,7 @@ static void case_flushed_wal_no_resurrect(void)
     CHECK(bks_put_file(st, saved_wal, false, 0, 0, &wsz, &wxxh, NULL, NULL, NULL) == 0);
 
     struct bks_vol_man vm;
-    CHECK(bks_read_vol_man(target, UUID_A, 1, mv.volume, &vm) == 0);
+    CHECK(bks_find_vol_man(target, UUID_A, 1, mv.volume, NULL, NULL, &vm, NULL, NULL) == 0);
     struct bks_file_entry *nf = realloc(vm.files, (vm.nfiles + 1) * sizeof *nf);
     CHECK(nf != NULL);
     if (nf) {
@@ -1731,6 +1976,8 @@ int main(int argc, char **argv)
 
     case_multivol_roundtrip(&F);
     case_wal_past_p();
+    case_big_part();
+    case_big_wal();
     case_wal_straddle_p();
     case_flushed_wal_no_resurrect();
     case_version_mismatch();

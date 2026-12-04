@@ -4,7 +4,7 @@
  *
  * Drives CLUSTER_OP_BACKUP (31) and CLUSTER_OP_BACKUP_STATUS (32), coordinates per-volume cuts and
  * background copies across volume leaders (CL_VOLCMD_BACKUP / CL_VMSG_BACKUP_PIN / CL_VMSG_BACKUP_RESULT),
- * resumes automatically across Raft leader changes by inspecting committed meta_state and backups/<id>/v<N>.man,
+ * resumes automatically across Raft leader changes by inspecting committed meta_state and backups/<id>/v<N>.<xxh64>.man,
  * expires stale backup pins, writes meta.snap and MANIFEST LAST before committing META_OP_BACKUP_DONE, and
  * exports cluster backup metrics.
  */
@@ -66,8 +66,17 @@ void cbackup_start(void);
 void cbackup_stop(void);
 void cbackup_admin_start(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
 void cbackup_admin_status(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
+void cbackup_admin_abort(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n);
 void cbackup_duty(uint64_t now);
+void cbackup_on_role(void); /* on every change of the Raft role or term */
+void cbackup_quit_role(void); /* the cluster thread has ended (before cbackup_stop) */
 void cbackup_on_vmsg(uint32_t from, const struct cluster_vmsg *m);
+
+#ifdef TSDB_TEST_HOOKS
+/* Called by the finalizer's thread when all is checked, right before it decides whether it still may write MANIFEST
+ * (tests/test_cbackup.c holds it there). */
+extern void (*cbackup_test_pre_manifest)(void);
+#endif
 
 /* Lock-free metrics snapshot for /metrics (server/tsdbd.c). */
 struct cbackup_metrics {

@@ -1103,17 +1103,63 @@ int bk_release(const char *vol_dir, uint64_t backup_id)
     return rc;
 }
 
-int bk_cleanup_stale(const char *parent_dir, const char *vol_name)
+/* The rest of a name after "<base>.bk-" that bk_cut makes: a decimal backup id (no sign, no leading space, at most
+ * 20 digits and below 2^64) and optionally ".tmp". Anything else is somebody else's directory. */
+static bool stale_cut_suffix_ok(const char *s)
 {
-    if (!parent_dir || !parent_dir[0] || !vol_name || !vol_name[0] || strchr(vol_name, '/') ||
-        strcmp(vol_name, ".") == 0 || strcmp(vol_name, "..") == 0)
+    size_t nd = 0;
+    uint64_t v = 0;
+    for (; s[nd] >= '0' && s[nd] <= '9'; nd++) {
+        unsigned dgt = (unsigned)(s[nd] - '0');
+        if (nd >= 20 || v > (UINT64_MAX - dgt) / 10)
+            return false;
+        v = v * 10 + dgt;
+    }
+    if (nd == 0)
+        return false;
+    return s[nd] == '\0' || strcmp(s + nd, ".tmp") == 0;
+}
+
+/* `v<u32>.bkwork.bk-<u64>[.tmp]` exactly: true with the volume and the backup id. */
+static bool orphan_cut_name(const char *name, uint32_t *vol, uint64_t *id)
+{
+    if (name[0] != 'v')
+        return false;
+    size_t i = 1;
+    uint64_t v = 0;
+    for (; name[i] >= '0' && name[i] <= '9'; i++) {
+        if (i > 10)
+            return false;
+        v = v * 10 + (uint64_t)(name[i] - '0');
+    }
+    if (i == 1 || v > UINT32_MAX || strncmp(name + i, ".bkwork.bk-", 11) != 0)
+        return false;
+    const char *s = name + i + 11;
+    if (!stale_cut_suffix_ok(s))
+        return false;
+    uint64_t x = 0;
+    for (; *s >= '0' && *s <= '9'; s++)
+        x = x * 10 + (uint64_t)(*s - '0');
+    *vol = (uint32_t)v;
+    *id = x;
+    return true;
+}
+
+static int sweep_cuts(const char *parent_dir, const char *vol_name, bk_keep_fn keep, void *kctx)
+{
+    if (!parent_dir || !parent_dir[0])
+        return TSDB_ERR_INVALID;
+    if (vol_name && (!vol_name[0] || strchr(vol_name, '/') || strcmp(vol_name, ".") == 0 || strcmp(vol_name, "..") == 0))
         return TSDB_ERR_INVALID;
 
-    char prefix[256];
-    int pn = snprintf(prefix, sizeof prefix, "%s.bk-", vol_name);
-    if (pn <= 0 || (size_t)pn >= sizeof prefix)
-        return TSDB_ERR_INVALID;
-    size_t plen = (size_t)pn;
+    char prefix[256] = "";
+    size_t plen = 0;
+    if (vol_name) {
+        int pn = snprintf(prefix, sizeof prefix, "%s.bk-", vol_name);
+        if (pn <= 0 || (size_t)pn >= sizeof prefix)
+            return TSDB_ERR_INVALID;
+        plen = (size_t)pn;
+    }
 
     int pfd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (pfd < 0)
@@ -1130,8 +1176,15 @@ int bk_cleanup_stale(const char *parent_dir, const char *vol_name)
     int rc = 0;
     struct dirent *e;
     for (errno = 0; (e = readdir(d)); errno = 0) {
-        if (strncmp(e->d_name, prefix, plen) != 0 || !e->d_name[plen])
-            continue;
+        if (vol_name) {
+            if (strncmp(e->d_name, prefix, plen) != 0 || !stale_cut_suffix_ok(e->d_name + plen))
+                continue; /* only names bk_cut makes: a hand-made copy such as <vol>.bk-old is never ours to remove */
+        } else {
+            uint32_t ov = 0;
+            uint64_t oid = 0;
+            if (!orphan_cut_name(e->d_name, &ov, &oid) || (keep && keep(ov, oid, kctx)))
+                continue;
+        }
         struct stat st;
         if (fstatat(pfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode))
             continue;
@@ -1156,7 +1209,8 @@ int bk_cleanup_stale(const char *parent_dir, const char *vol_name)
         rc = rm_dir_at(pfd, v[i]);
         if (rc == 0) {
             removed++;
-            fprintf(stderr, "tsdb: %s/%s: removed stale backup cut directory %s\n", parent_dir, vol_name, v[i]);
+            fprintf(stderr, "tsdb: %s/%s: removed stale backup cut directory %s\n", parent_dir, vol_name ? vol_name : "",
+                    v[i]);
         }
     }
     if (rc == 0 && removed > 0 && tsdb_fsync(pfd) != 0)
@@ -1166,16 +1220,14 @@ int bk_cleanup_stale(const char *parent_dir, const char *vol_name)
     return rc;
 }
 
-int bk_cleanup_vol_dir(const char *vol_dir)
+int bk_cleanup_stale(const char *parent_dir, const char *vol_name)
 {
-    char parent[PATH_MAX], base[256];
-    if (split_vol_path(vol_dir, parent, base) != 0)
-        return 0; /* e.g. root "/" has no sibling backup cuts */
-    /* On systems where parent_dir is non-readable to an unprivileged process (e.g. /mnt), skip silently if
-     * parent cannot be listed; real cleanup/unlink/fsync I/O errors still fail the open. */
-    if (access(parent, R_OK | X_OK) != 0 && (errno == EACCES || errno == EPERM))
-        return 0;
-    return bk_cleanup_stale(parent, base);
+    return vol_name ? sweep_cuts(parent_dir, vol_name, NULL, NULL) : TSDB_ERR_INVALID;
+}
+
+int bk_sweep_orphan_cuts(const char *parent_dir, bk_keep_fn keep, void *ctx)
+{
+    return sweep_cuts(parent_dir, NULL, keep, ctx);
 }
 
 /* ---- CUT manifest reader and verifier ---- */

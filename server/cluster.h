@@ -121,6 +121,9 @@ enum cluster_admin_op {
     CLUSTER_OP_BACKUP_STATUS = 32,
     CLUSTER_OP_RESTORE = 33,
     CLUSTER_OP_RESTORE_STATUS = 34,
+    /* abort the running backup on the Raft leader (META_OP_BACKUP_ABORT: pins cleared, no last_backup_* change);
+     * no body; the reply body is a line of text. META_ERR_STATE when no backup runs. */
+    CLUSTER_OP_BACKUP_ABORT = 35,
 };
 enum { CLUSTER_MOVE_LOG = 1, CLUSTER_MOVE_CANCEL = 2 }; /* CLUSTER_OP_VOLUME_MOVE's flags */
 enum { CLUSTER_HOLD_RELEASE = 1 };                      /* CLUSTER_OP_NODE_HOLD's flags */
@@ -313,6 +316,11 @@ void cluster_set_fence_handler(cluster_fence_fn fn, void *arg);
  * (the connection's member, or this server for its own) is all a receiver knows of the sender, and a deposed Raft
  * leader's TRANSFER or CANCEL at the volume's current epoch looks like the new one's. The receiving track (r4-transfer,
  * r4-move) must check `from` against the Raft leader it knows, or carry the term or a transfer id in `arg`. */
+/* CL_VOLCMD_BACKUP's `arg` is the backup id; this top bit says "copy again whatever you answered before": the Raft
+ * leader that found the volume's files gone from the target (a delete swept them in the failover gap) sets it on every
+ * command of every attempt until that attempt's PIN (any node may hold an answer of before), and the worker drops its
+ * cached "copied" answer for (volume, backup) instead of repeating it. */
+#define CL_VOLCMD_BACKUP_FRESH (1ULL << 63)
 enum {
     CL_VOLCMD_TRANSFER = 1,
     CL_VOLCMD_DROP_MEMBER = 2,

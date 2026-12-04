@@ -218,7 +218,7 @@ static uint64_t csalv_xs_digest(const csalv_xs *s)
     return h;
 }
 
-/* Verifies `backups/<bid>/v<vol>.man` step-by-step with O_NOFOLLOW + S_ISREG + exact size & streaming xxh64. */
+/* Verifies `backups/<bid>/v<vol>.<xxh64>.man` step-by-step with O_NOFOLLOW + S_ISREG + exact size & streaming xxh64. */
 static int verify_vol_man_file(int root_fd, uint64_t bid, uint32_t vol, uint64_t want_size, uint64_t want_xxh)
 {
     int bfd = openat(root_fd, "backups", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -230,8 +230,8 @@ static int verify_vol_man_file(int root_fd, uint64_t bid, uint32_t vol, uint64_t
     close(bfd);
     if (bkfd < 0)
         return (errno == ENOENT || errno == ELOOP || errno == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
-    char vname[32];
-    snprintf(vname, sizeof vname, "v%" PRIu32 ".man", vol);
+    char vname[BKS_VOL_MAN_NAME_MAX];
+    (void)bks_vol_man_name((int64_t)vol, want_xxh, vname, sizeof vname);
     int fd = openat(bkfd, vname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     close(bkfd);
     if (fd < 0)
@@ -442,7 +442,7 @@ void csalvage_from_backup(struct eng *db, const struct cluster_copy *cp, const s
 
         struct bks_vol_man vm;
         memset(&vm, 0, sizeof vm);
-        mrc = bks_read_vol_man(req->backup_dir, use_uuid, bi->backup_id, (int64_t)cv->number, &vm);
+        mrc = bks_read_vol_man(req->backup_dir, use_uuid, bi->backup_id, (int64_t)cv->number, mv->man_xxh64, &vm);
         bks_manifest_free(&man);
         if (mrc != 0) {
             rc = mrc;

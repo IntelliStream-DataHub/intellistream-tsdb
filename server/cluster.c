@@ -5070,6 +5070,7 @@ static void pump(void)
                 say("node %" PRIu32 " leads the metadata group (term %" PRIu64 ")", C.id, a.u.state.term);
             }
             C.role = a.u.state.role;
+            cbackup_on_role();
             if (a.u.state.leader)
                 C.leader_seen = now;
             /* at once, not at the next duty: a server elected a moment ago would otherwise send its own users'
@@ -5629,6 +5630,7 @@ static void core_stop(struct meta_state *next)
     raft_log_close(C.log);
     C.log = NULL;
     C.role = RAFT_FOLLOWER;
+    cbackup_on_role(); /* no RAFT_ACT_STATE comes for this one */
     C.probe_at_start = 0;
     if (next) {
         meta_free(&C.sm);
@@ -8157,6 +8159,7 @@ static void on_admin(struct conn *c, struct rd *r)
     case CLUSTER_OP_BACKUP: r4_admin(c, reqid, r, cbackup_admin_start); break;
     case CLUSTER_OP_BACKUP_STATUS: r4_admin(c, reqid, r, cbackup_admin_status); break;
     case CLUSTER_OP_RESTORE: r4_admin(c, reqid, r, restore_admin); break;
+    case CLUSTER_OP_BACKUP_ABORT: r4_admin(c, reqid, r, cbackup_admin_abort); break;
     case CLUSTER_OP_RESTORE_STATUS: r4_admin(c, reqid, r, restore_status_admin); break;
     case CLUSTER_OP_STATUS: {
         struct buf b = {0};
@@ -12299,6 +12302,7 @@ void cluster_stop(void)
     ssize_t w = write(C.stop_pipe[1], "x", 1);
     (void)w;
     pthread_join(C.th, NULL);
+    cbackup_quit_role();
     cbackup_stop();
     restore_stop();
     cheal_stop();

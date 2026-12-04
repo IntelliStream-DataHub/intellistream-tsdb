@@ -13,7 +13,7 @@
  *      (allowing degraded reads when <= m stripe positions are down), verifying every cell sum against the
  *      object record's encode-time sums, verifying `object_xxh64`, and running full `.part` checksum
  *      verification before publishing `objects/<oid_hex>.part`.
- *   3. Atomically writes `backups/<id>/v<N>.man`.
+ *   3. Atomically writes `backups/<id>/v<N>.<xxh64>.man`.
  *   4. Calls `bk_release()` on the live volume's cut directory (on both success and failure/cancel so cuts
  *      never leak).
  *   5. Reports completion or exact error via the job's callback (with no bkcopy lock held).
@@ -112,6 +112,15 @@ int bkcopy_wait(struct bkcopy *bc, uint64_t job_id);
 void bkcopy_wait_all(struct bkcopy *bc);
 
 void bkcopy_stats(struct bkcopy *bc, struct bkcopy_stats *out);
+
+/* Live progress of the ACTIVE job `job_id`: bytes through the pacer so far and the number of pacer calls (a file that
+ * moves no bytes counts too, so a long run of skips is progress). 0 when it is the active job; -1 (zeros) when it is
+ * queued, finished or unknown. Takes the bkcopy lock only (a leaf below cvol's BK.mu). */
+#ifdef TSDB_TEST_HOOKS
+/* Tests: every pacer call sleeps 2 s while the file `path` exists (empty path: off). */
+void bkcopy_test_slow_file(const char *path);
+#endif
+int bkcopy_progress(struct bkcopy *bc, uint64_t job_id, uint64_t *bytes, uint64_t *ticks);
 
 /* Synchronous EC object decode helper using `chunk_ops` + `chunk_read_range` (verifies cell sums and
  * `rec->object_xxh64`, writes `rec->object_len` bytes to `out_fd`). Suitable as `bks_obj_decode_fn`. */

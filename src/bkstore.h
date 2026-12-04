@@ -11,8 +11,9 @@
  *   files/<xx>/<xxh64>-<size>  content-keyed immutable storage for young .part, WAL, dicts, FNO, MANIFEST,
  *                              META, RSTATE, PPOS (incremental dedup by content key)
  *   objects/<oid_hex>.part     immutable decoded .part files for settled .ec objects (geometry-independent)
- *   backups/<id>/v<N>.man      checksummed volume manifest (volume, P, epoch, file -> key, .ec -> oid)
- *   backups/<id>/meta.snap     optional cluster metadata snapshot copy
+ *   backups/<id>/v<N>.<xxh64>.man  checksummed volume manifest (volume, P, epoch, file -> key, .ec -> oid), named by
+ *                              the hash of its bytes: MANIFEST names it, and nobody writes that name again
+ *   backups/<id>/meta.<xxh64>.snap  optional cluster metadata snapshot copy, named the same way
  *   backups/<id>/MANIFEST      checksummed backup manifest written LAST (backup is complete iff valid)
  *
  * Internal: engine, CLI, and tsdbd only, never exported from libtsdb.so.
@@ -30,11 +31,12 @@
 
 struct ec_record;
 
-#define BKS_VERSION 1u
+#define BKS_VERSION 2u /* 2: v<N>.<hash>.man and meta.<hash>.snap, named by their content */
 #define BKS_TARGET_FILE "TARGET"
 #define BKS_LOCK_FILE "LOCK"
 #define BKS_MANIFEST_FILE "MANIFEST"
-#define BKS_META_SNAP_FILE "meta.snap"
+#define BKS_VOL_MAN_NAME_MAX 48     /* "v<N>.<16 hex>.man" */
+#define BKS_META_SNAP_NAME_MAX 40   /* "meta.<16 hex>.snap" */
 
 /* Formatting helpers (lowercase hex). */
 void bks_hex_encode(const uint8_t *in, size_t n, char *out); /* out must have >= 2*n + 1 bytes */
@@ -129,10 +131,21 @@ struct bks_vol_man {
 
 void bks_vol_man_free(struct bks_vol_man *m);
 int bks_write_vol_man(bks_store *st, const struct bks_vol_man *m, uint64_t *size_out, uint64_t *xxh64_out);
+/* Names are the content's xxh64 (the one MANIFEST keeps as `man_xxh64` / `meta_snap_xxh64`), so a file a MANIFEST names
+ * is never written again: a worker of an earlier attempt that finishes late writes a name of its own. */
+int bks_vol_man_name(int64_t volume, uint64_t man_xxh64, char *buf, size_t cap);
+int bks_meta_snap_name(uint64_t snap_xxh64, char *buf, size_t cap);
+/* Reads the manifest MANIFEST names (`man_xxh64`); the file must hash to it. */
 int bks_read_vol_man(const char *target_dir, const uint8_t *cluster_uuid, uint64_t backup_id, int64_t volume,
-                     struct bks_vol_man *out);
+                     uint64_t man_xxh64, struct bks_vol_man *out);
+/* Before MANIFEST exists: the newest (epoch, then P) intact `v<N>.*.man` of the backup for which `accept` (optional)
+ * says yes. NOTFOUND when there is none. */
+typedef bool (*bks_vol_man_accept_fn)(const struct bks_vol_man *vm, void *ctx);
+int bks_find_vol_man(const char *target_dir, const uint8_t *cluster_uuid, uint64_t backup_id, int64_t volume,
+                     bks_vol_man_accept_fn accept, void *ctx, struct bks_vol_man *out, uint64_t *size_out,
+                     uint64_t *xxh64_out);
 
-/* Writes `backups/<id>/meta.snap` atomically (`.tmp` -> `fdatasync` -> `rename` -> `fsync`). */
+/* Writes `backups/<id>/meta.<xxh64>.snap` atomically (`.tmp` -> `fdatasync` -> `rename` -> `fsync`). */
 int bks_put_meta_snap(bks_store *st, uint64_t backup_id, const void *data, size_t len, uint64_t *size_out,
                       uint64_t *xxh64_out);
 
@@ -245,6 +258,7 @@ enum bks_mutant {
 
 extern int bks_mutant;
 int bks_mutant_parse(const char *name);
+void bks_test_tmp_name(char out[64]); /* test hook, see bkstore.c */
 void bks_env_init(void);
 
 #endif

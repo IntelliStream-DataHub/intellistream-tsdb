@@ -14,6 +14,7 @@
  *   tsdb cluster status volume V [--json] PEER --secret-file F
  *   tsdb cluster status disks [--json] PEER --secret-file F
  */
+#include "bkexport.h"
 #include "cbackup.h"
 #include "bkstore.h"
 #include "tsdb.h"
@@ -188,6 +189,8 @@ static const char cl_help[] =
     "                      reports the new level (`--without NODE` may skip DOWN members).\n"
     "  backup PEER --to DIR [--volumes L] [--wait S]  take a physical incremental cluster backup into DIR and wait\n"
     "                      until BACKUP_DONE commits (`help backup`).\n"
+    "  backup status PEER                             show the running backup, per-volume progress, the last ones.\n"
+    "  backup abort PEER                              abort the running backup (refused once it is being finished).\n"
     "  backup list DIR [--cluster-uuid UUID]          list backups recorded in DIR (offline).\n"
     "  backup verify DIR [ID] [--cluster-uuid UUID]   verify MANIFEST, manifests, files, and decoded parts (offline).\n"
     "  backup delete DIR ID [--cluster-uuid UUID]     delete backup ID and sweep unreferenced files/objects (offline).\n"
@@ -517,9 +520,27 @@ static const char help_backup[] =
     "usage: tsdb cluster backup PEER --to DIR [--volumes L] [--wait S] --secret-file F\n"
     "\n"
     "  Start a physical, incremental cluster backup into target directory DIR and poll until BACKUP_DONE commits.\n"
-    "  --volumes L  comma-separated volume numbers or names (default: all volumes).\n"
+    "  --volumes L  comma-separated volume numbers or names (default: all volumes). A backup of some volumes is\n"
+    "               partial: restore-data takes it only with --id, and leaves the other volumes out.\n"
     "  --wait S     seconds to wait for a leaderless volume before aborting [3600].\n"
-    "  Exit codes: 0 complete (BACKUP_DONE), 1 refused/aborted/failed, 2 usage.\n";
+    "  The command waits as long as the Raft leader keeps answering (a large first backup takes hours); it gives\n"
+    "  up only after 300 s without an answer, and then the backup may still be running: see `backup status`.\n"
+    "  Exit codes: 0 complete (BACKUP_DONE), 1 refused/aborted/failed/no answer, 2 usage.\n";
+
+static const char help_backup_status[] =
+    "usage: tsdb cluster backup status PEER --secret-file F\n"
+    "\n"
+    "  Show the running backup (its directory, each volume's state, node, attempts and bytes copied) or, when none\n"
+    "  runs, the last complete or aborted one. Asks the Raft leader.\n"
+    "  Exit codes: 0 ok, 1 failed, 2 usage.\n";
+
+static const char help_backup_abort[] =
+    "usage: tsdb cluster backup abort PEER --secret-file F\n"
+    "\n"
+    "  Abort the running backup: its volume pins are released (garbage collection resumes) and a new backup may start.\n"
+    "  Needed when every worker hangs on the target, where no leader change replaces them.\n"
+    "  Refused (\"being finished\") once every volume is copied: the backup's MANIFEST is under way then.\n"
+    "  Exit codes: 0 aborted (committed), 1 no backup runs or failed, 2 usage.\n";
 
 static const char help_backup_list[] =
     "usage: tsdb cluster backup list DIR [--cluster-uuid UUID]\n"
@@ -530,7 +551,7 @@ static const char help_backup_list[] =
 static const char help_backup_verify[] =
     "usage: tsdb cluster backup verify DIR [ID] [--cluster-uuid UUID]\n"
     "\n"
-    "  Verify backup ID (or the newest complete backup if ID is omitted) offline: TARGET, MANIFEST, meta.snap,\n"
+    "  Verify backup ID (or the newest complete backup if ID is omitted) offline: TARGET, MANIFEST, the metadata snapshot,\n"
     "  every v<N>.man, and every referenced file and decoded .part checksum.\n"
     "  Exit codes: 0 valid, 1 corrupt/missing/failed, 2 usage.\n";
 
@@ -5028,6 +5049,41 @@ static const char *backup_vol_state_name(uint8_t st)
     }
 }
 
+static int enc_backup_peer(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
+{
+    (void)req;
+    (void)cap;
+    ctx->peer = ctx->pos[0];
+    *req_len = 0;
+    return 0;
+}
+
+static int prt_backup_status(struct cl_ctx *ctx, const uint8_t *reply, size_t len)
+{
+    (void)ctx;
+    struct cbackup_status st;
+    if (cbackup_status_decode(reply, len, &st) != 0) {
+        fprintf(stderr, "tsdb cluster backup status: malformed status reply\n");
+        return 1;
+    }
+    if (st.active_id) {
+        printf("backup %" PRIu64 " running -> %s (bytes_copied=%" PRIu64 ")\n", st.active_id, st.dir,
+               st.total_bytes_copied);
+        for (uint32_t i = 0; i < st.nvols; i++)
+            printf("  v%" PRIu32 ": %s (node %" PRIu32 ", attempts=%" PRIu32 ", bytes_copied=%" PRIu64 ")\n",
+                   st.vols[i].volume, backup_vol_state_name(st.vols[i].state), st.vols[i].node, st.vols[i].attempts,
+                   st.vols[i].bytes_copied);
+    } else {
+        printf("no backup is running\n");
+    }
+    if (st.last_backup_id)
+        printf("last complete backup: %" PRIu64 "\n", st.last_backup_id);
+    if (st.last_abort_id)
+        printf("last aborted backup: %" PRIu64 ": %s\n", st.last_abort_id, st.last_abort_reason);
+    cbackup_status_free(&st);
+    return 0;
+}
+
 static int enc_backup_list(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *req_len)
 {
     (void)req;
@@ -5051,6 +5107,11 @@ static int enc_backup_list(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t 
         printf("id=%" PRIu64 " complete=%s volumes=%" PRIu32 " created_ms=%" PRId64 " format=%" PRIu32 "\n",
                list[i].backup_id, list[i].complete ? "yes" : "no", list[i].nvols, list[i].created_ms,
                list[i].format_version);
+        char missing[200];
+        uint32_t nmissing = 0;
+        if (list[i].complete && bkexport_missing_volumes(dir, uuid, list[i].backup_id, missing, sizeof missing,
+                                                         &nmissing) == 0 && nmissing)
+            printf("  partial: does not hold volume(s) %s\n", missing);
     }
     free(list);
     return 0;
@@ -5100,6 +5161,12 @@ static int enc_backup_verify(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_
     printf("backup %" PRIu64 " ok: volumes=%" PRIu64 " files=%" PRIu64 " parts=%" PRIu64 " objects=%" PRIu64
            " bytes=%" PRIu64 "\n",
            id, rep.volumes, rep.files_checked, rep.parts_checked, rep.objects_checked, rep.bytes_checked);
+    char missing[200];
+    uint32_t nmissing = 0;
+    if (bkexport_missing_volumes(dir, uuid, id, missing, sizeof missing, &nmissing) == 0 && nmissing)
+        printf("note: the metadata names volume(s) this backup does not hold (taken with --volumes, or added while it "
+               "ran): %s; restore-data needs --id %" PRIu64 " to restore it without them\n",
+               missing, id);
     return 0;
 }
 
@@ -5299,7 +5366,17 @@ static int enc_backup_run(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_un
     /* Poll CLUSTER_OP_BACKUP_STATUS until BACKUP_DONE commits or backup aborts/times out. */
     struct timespec start_ts;
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
-    uint64_t deadline_s = (uint64_t)wait_s + 300ULL;
+    /* The limit is on silence, never on the length of the backup: a first full backup of many TB runs for hours at
+     * 100 MiB/s per server. wait_s is the server's own bound for a leaderless volume, so it plays no part here. */
+    uint64_t silence_s = 300ULL;
+#ifdef TSDB_TEST_HOOKS
+    {
+        const char *e = getenv("TSDB_BACKUP_SILENCE_S");
+        if (e && *e)
+            silence_s = strtoull(e, NULL, 10);
+    }
+#endif
+    uint64_t last_heard_s = (uint64_t)start_ts.tv_sec;
     uint8_t prev_st[256];
     memset(prev_st, 0xff, sizeof prev_st);
     uint64_t last_total_bytes = 0;
@@ -5307,8 +5384,11 @@ static int enc_backup_run(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_un
     for (;;) {
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        if ((uint64_t)(now_ts.tv_sec - start_ts.tv_sec) >= deadline_s) {
-            fprintf(stderr, "tsdb cluster backup: timed out waiting for backup %" PRIu64 "\n", backup_id);
+        if ((uint64_t)now_ts.tv_sec - last_heard_s >= silence_s) {
+            fprintf(stderr,
+                    "tsdb cluster backup: no answer from the Raft leader for %" PRIu64 " s; backup %" PRIu64
+                    " may still be running (`tsdb cluster backup status PEER` shows it, `backup abort PEER` stops it)\n",
+                    silence_s, backup_id);
             return 1;
         }
         int rc = 0;
@@ -5352,6 +5432,11 @@ static int enc_backup_run(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_un
             fprintf(stderr, "tsdb cluster backup: malformed status reply\n");
             return 1;
         }
+        {
+            struct timespec hts;
+            clock_gettime(CLOCK_MONOTONIC, &hts);
+            last_heard_s = (uint64_t)hts.tv_sec;
+        }
 
         if (st.active_id == backup_id) {
             last_total_bytes = st.total_bytes_copied;
@@ -5364,12 +5449,6 @@ static int enc_backup_run(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_un
                 }
             }
             cbackup_status_free(&st);
-            struct timespec now_ts;
-            clock_gettime(CLOCK_MONOTONIC, &now_ts);
-            if ((uint64_t)(now_ts.tv_sec - start_ts.tv_sec) >= deadline_s) {
-                fprintf(stderr, "tsdb cluster backup: timed out waiting for backup %" PRIu64 "\n", backup_id);
-                return 1;
-            }
             struct timespec sl = {0, 250 * 1000000L};
             nanosleep(&sl, NULL);
             continue;
@@ -5399,6 +5478,8 @@ static const char help_restore_data[] =
     "                                 [--redundancy replicas=N|ec=K+M] --secret-file F\n"
     "\n"
     "  Restore a verified physical backup from DIR into a newly initialised empty cluster (0 volumes).\n"
+    "  Without --id the newest complete backup is used, and refused when it is partial (taken with --volumes, or\n"
+    "  a volume was added meanwhile); with --id it restores the volumes the backup holds and names the others.\n"
     "  Preserves volume numbers and names (keeping 64-bit series IDs intact), keeps the new cluster's\n"
     "  identity, leaves orphan collection suspended until `volume gc resume`, and waits until every\n"
     "  volume is installed on its epoch-1 leader and RESTORE_END commits.\n";
@@ -6590,6 +6671,10 @@ static const struct cl_verb cl_verbs[] = {
      parse_flag_settings_set, enc_settings_set, prt_text_reply, help_set},
     {{"backup", "export", NULL}, 2, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_backup_export, NULL,
      help_backup_export},
+    {{"backup", "status", NULL}, 2, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_BACKUP_STATUS, 30000, NULL,
+     enc_backup_peer, prt_backup_status, help_backup_status},
+    {{"backup", "abort", NULL}, 2, 1, 1, CL_VF_PRINT_ERR_BODY, CLUSTER_OP_BACKUP_ABORT, 30000, NULL,
+     enc_backup_peer, prt_text_reply, help_backup_abort},
     {{"backup", "list", NULL}, 2, 1, 1, CL_VF_LOCAL, 0, 0, parse_flag_backup_offline, enc_backup_list, NULL,
      help_backup_list},
     {{"backup", "verify", NULL}, 2, 1, 2, CL_VF_LOCAL, 0, 0, parse_flag_backup_offline, enc_backup_verify, NULL,

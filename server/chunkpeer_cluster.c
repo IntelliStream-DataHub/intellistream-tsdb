@@ -2513,6 +2513,19 @@ static bool conv_req_still_valid(const struct conv_req *req, uint8_t *k_out, uin
     return ok;
 }
 
+/* Test hook (TSDB_REENCODE_HOLD=<file>, as for the settle policy's re-encodes in src/settle.c): a conversion's REENCODE
+ * does nothing while the file exists, so its old objects stay live under the new redundancy. The Raft leader sends the
+ * work again. */
+static bool conv_test_held(void)
+{
+#ifdef TSDB_TEST_HOOKS
+    const char *h = getenv("TSDB_REENCODE_HOLD");
+    return h && *h && access(h, F_OK) == 0;
+#else
+    return false;
+#endif
+}
+
 static void conv_run_one(const struct conv_req *req)
 {
     tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
@@ -2524,7 +2537,7 @@ static void conv_run_one(const struct conv_req *req)
         pthread_mutex_lock(&CONV.mu);
         bool stop = CONV.stop;
         pthread_mutex_unlock(&CONV.mu);
-        if (stop)
+        if (stop || conv_test_held())
             return;
 
         uint8_t ck = 0, cm = 0;

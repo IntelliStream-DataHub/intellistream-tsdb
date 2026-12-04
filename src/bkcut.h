@@ -104,12 +104,18 @@ int bk_cut(struct eng *db, const char *vol_dir, uint64_t backup_id, struct bk_cu
 /* Removes `<vol_dir>.bk-<backup_id>/` (and any `<vol_dir>.bk-<backup_id>.tmp/`) cleanly and fsyncs parent dir. */
 int bk_release(const char *vol_dir, uint64_t backup_id);
 
-/* Removes any leftover `<vol_name>.bk-*` directories (including `.tmp`) under `parent_dir`, fsyncs `parent_dir`,
- * and logs a clear line for what was cleaned. */
+/* Removes any leftover `<vol_name>.bk-<decimal id>` and `<vol_name>.bk-<decimal id>.tmp` directories under
+ * `parent_dir` (the names bk_cut makes, parsed to the end: `<vol_name>.bk-old` or a hand-made copy stays), fsyncs
+ * `parent_dir`, and logs a clear line for what was cleaned. Called by tsdbd's volume manager for its own
+ * `v<N>.bkwork` cuts, never by an engine open: a database's neighbours are not the engine's to delete. */
 int bk_cleanup_stale(const char *parent_dir, const char *vol_name);
 
-/* Convenience wrapper for volume open: splits `vol_dir` into parent and basename and calls bk_cleanup_stale. */
-int bk_cleanup_vol_dir(const char *vol_dir);
+/* Removes every `v<u32>.bkwork.bk-<u64>[.tmp]` directory under `parent_dir` whatever volume it names (parsed to the end;
+ * `v77.bkwork.bk-old` stays), except those for which `keep(volume, backup_id, ctx)` is true (a running cut), and fsyncs
+ * `parent_dir`. A crash during a cut leaves hard links to every part: when the replica is moved while the server is
+ * down, no open of that volume comes back to remove them and the space stays allocated. */
+typedef int (*bk_keep_fn)(uint32_t volume, uint64_t backup_id, void *ctx);
+int bk_sweep_orphan_cuts(const char *parent_dir, bk_keep_fn keep, void *ctx);
 
 /* Reads and validates `<cut_dir>/CUT` (magic, version, checksum, file names/kinds, no duplicates). */
 int bk_cut_man_read(const char *cut_dir, struct bk_cut_man *m);

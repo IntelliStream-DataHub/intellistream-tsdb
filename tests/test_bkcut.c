@@ -4,7 +4,7 @@
  *
  * Cases:
  *   basic      empty and populated cuts, CUT manifest verification, hard-link inode check, bk_release,
- *              bk_cleanup_stale + volume-open cleanup hook, corrupt CUT/file rejection, standalone volume.
+ *              bk_cleanup_stale (strict names; an open removes nothing), corrupt CUT/file rejection, standalone volume.
  *   isolation  deterministic hard-link survival under immediate merge + drop (kills cutnolink),
  *              deterministic post-cut WAL write + part flush isolation (kills cutpastp),
  *              and merge during link window (retired_ fallback).
@@ -596,20 +596,55 @@ static void case_basic(void)
     }
     CHECK(bk_cut_man_read(ci.path, &man) == TSDB_ERR_CORRUPT);
 
-    /* Startup cleanup via volume open hook: leave stale .bk-7, .bk-8.tmp, and sibling basic_vol2.bk-7 */
-    char stale_tmp[PATH_MAX + 32], other_cut[PATH_MAX + 32];
+    /* A writer open never touches directories beside the database, whatever they are called: hand-made copies
+     * (`cp -a db db.bk-2026-12-01`), `<db>.bk-old`, and even tsdb's own naming (`.bk-8.tmp`, `.bk-9`) survive. */
+    char stale_tmp[PATH_MAX + 32], other_cut[PATH_MAX + 32], stale_id[PATH_MAX + 32];
     snprintf(stale_tmp, sizeof stale_tmp, "%s.bk-8.tmp", dir);
+    snprintf(stale_id, sizeof stale_id, "%s.bk-9", dir);
     snprintf(other_cut, sizeof other_cut, "%s2.bk-7", dir);
     CHECK(mkdir(stale_tmp, 0755) == 0);
+    CHECK(mkdir(stale_id, 0755) == 0);
     CHECK(mkdir(other_cut, 0755) == 0);
+    static const char *const foreign[] = {"old", "2026-12-01", "7x", "-5", "+5", "007.tmp.tmp", "8.tmp.", "",
+                                          "18446744073709551616", "123456789012345678901"};
+    char fpath[sizeof foreign / sizeof foreign[0]][PATH_MAX + 64];
+    char fpath_file[sizeof foreign / sizeof foreign[0]][PATH_MAX + 64];
+    for (size_t k = 0; k < sizeof foreign / sizeof foreign[0]; k++) {
+        snprintf(fpath[k], sizeof fpath[k], "%s.bk-%s", dir, foreign[k]);
+        snprintf(fpath_file[k], sizeof fpath_file[k], "%s/photos/keep", fpath[k]);
+        sh("mkdir -p '%s/photos' && echo x > '%s'", fpath[k], fpath_file[k]);
+    }
     eng_close(db);
 
     db = open_leader(dir, 0, 480, NULL);
-    CHECK(!exists(ci.path));
-    CHECK(!exists(stale_tmp));
-    CHECK(exists(other_cut)); /* other volume's cut must NOT be touched */
-    rmdir(other_cut);
+    CHECK(exists(ci.path));
+    CHECK(exists(stale_tmp));
+    CHECK(exists(stale_id));
+    CHECK(exists(other_cut));
+    for (size_t k = 0; k < sizeof foreign / sizeof foreign[0]; k++)
+        CHECK(exists(fpath_file[k]));
     eng_close(db);
+
+    /* bk_cleanup_stale (what tsdbd's volume manager calls for its own `v<N>.bkwork`) removes exactly the names
+     * bk_cut makes: `<base>.bk-<decimal id>` and the same with `.tmp`. */
+    {
+        char parent[PATH_MAX], base[256];
+        const char *slash = strrchr(dir, '/');
+        CHECK(slash != NULL);
+        snprintf(parent, sizeof parent, "%.*s", (int)(slash - dir), dir);
+        snprintf(base, sizeof base, "%s", slash + 1);
+        CHECK(bk_cleanup_stale(parent, base) == 0);
+        CHECK(!exists(ci.path));
+        CHECK(!exists(stale_tmp));
+        CHECK(!exists(stale_id));
+        CHECK(exists(other_cut)); /* other volume's cut must NOT be touched */
+        for (size_t k = 0; k < sizeof foreign / sizeof foreign[0]; k++)
+            CHECK(exists(fpath_file[k]));
+        CHECK(bk_cleanup_stale(parent, base) == 0); /* idempotent */
+    }
+    for (size_t k = 0; k < sizeof foreign / sizeof foreign[0]; k++)
+        sh("rm -rf '%s'", fpath[k]);
+    rmdir(other_cut);
 
     /* Standalone (non-leader) volume cut */
     char sdir[PATH_MAX + 32];
@@ -1847,14 +1882,17 @@ static void case_power(void)
         }
 
         bool had_leftover = exists(cut_final) || exists(cut_tmp);
-        /* Reopen live volume: MUST clean up any leftover .bk-42 / .bk-42.tmp and keep live data intact! */
+        /* Reopen live volume: keeps live data intact and leaves the neighbouring .bk-42 / .bk-42.tmp alone (an open
+         * deletes nothing beside the database); bk_cleanup_stale, which tsdbd's volume manager runs, removes them. */
         tsdb_options o;
         opts_of(&o, 0, 480);
         eng *db = NULL;
         CHECK(eng_open(work_vdir, &o, &db) == 0 && db != NULL);
+        CHECK(!had_leftover || exists(cut_final) || exists(cut_tmp)); /* the open removed nothing */
+        CHECK(bk_cleanup_stale(work_root, "v1") == 0);
+        CHECK(!exists(cut_final));
+        CHECK(!exists(cut_tmp));
         if (db) {
-            CHECK(!exists(cut_final));
-            CHECK(!exists(cut_tmp));
             if (had_leftover)
                 cut_cleaned++;
             row_vec rv;
@@ -1912,9 +1950,10 @@ static void case_power(void)
         opts_of(&o, 0, 480);
         eng *db = NULL;
         CHECK(eng_open(work_vdir, &o, &db) == 0 && db != NULL);
+        CHECK(bk_cleanup_stale(work_root, "v1") == 0);
+        CHECK(!exists(cut_final));
+        CHECK(!exists(cut_tmp));
         if (db) {
-            CHECK(!exists(cut_final));
-            CHECK(!exists(cut_tmp));
             row_vec rv;
             CHECK(query_all(db, 0, &rv) == 0 && rv.n == 10);
             rv_free(&rv);
@@ -1952,6 +1991,52 @@ static void apply_mutant(const char *name)
     }
     fprintf(stderr, "test_bkcut: unknown mutant '%s'\n", name);
     exit(2);
+}
+
+/* A cut left by a crash while the replica moved away is nobody's volume any more: bk_sweep_orphan_cuts removes the names
+ * bk_cut makes for ANY volume number, except a cut that keep() names (a running one) and every name that is not exactly
+ * `v<u32>.bkwork.bk-<u64>[.tmp]`. */
+static int keep_v7_9(uint32_t vol, uint64_t id, void *ctx)
+{
+    (void)ctx;
+    return vol == 7 && id == 9;
+}
+
+static void case_orphans(void)
+{
+    char root[PATH_MAX + 16];
+    snprintf(root, sizeof root, "%s/orphans", S);
+    sh("rm -rf '%s' && mkdir -p '%s'", root, root);
+    const char *gone[] = {"v77.bkwork.bk-5", "v77.bkwork.bk-6.tmp", "v4294967295.bkwork.bk-18446744073709551615", "v3.bkwork.bk-1"};
+    const char *stay[] = {"v77.bkwork.bk-old", "v77.bkwork.bk-", "v77.bkwork.bk-5x", "v77.bkwork.bk-5.tmp.x", "v77.bkwork", "v.bkwork.bk-5",
+                          "v4294967296.bkwork.bk-5", "w77.bkwork.bk-5", "v77x.bkwork.bk-5", "v7.bkwork.bk-9"};
+    char p[2 * PATH_MAX];
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++)
+        sh("mkdir -p '%s/%s/sub' && echo x > '%s/%s/f'", root, gone[i], root, gone[i]);
+    for (size_t i = 0; i < sizeof stay / sizeof stay[0]; i++)
+        sh("mkdir -p '%s/%s' && echo x > '%s/%s/f'", root, stay[i], root, stay[i]);
+    sh("echo x > '%s/v78.bkwork.bk-5'", root); /* a file of the right name is not a cut directory */
+    CHECK(bk_sweep_orphan_cuts(root, keep_v7_9, NULL) == 0);
+    struct stat st;
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) {
+        snprintf(p, sizeof p, "%s/%s", root, gone[i]);
+        if (stat(p, &st) == 0) {
+            fprintf(stderr, "orphan cut %s was not removed\n", gone[i]);
+            CHECK(0);
+        }
+    }
+    for (size_t i = 0; i < sizeof stay / sizeof stay[0]; i++) {
+        snprintf(p, sizeof p, "%s/%s/f", root, stay[i]);
+        if (stat(p, &st) != 0) {
+            fprintf(stderr, "%s must stay\n", stay[i]);
+            CHECK(0);
+        }
+    }
+    snprintf(p, sizeof p, "%s/v78.bkwork.bk-5", root);
+    CHECK(stat(p, &st) == 0);
+    CHECK(bk_sweep_orphan_cuts(root, keep_v7_9, NULL) == 0); /* idempotent */
+    CHECK(bk_sweep_orphan_cuts("/nonexistent-dir-for-test", NULL, NULL) == 0);
+    sh("rm -rf '%s'", root);
 }
 
 int main(int argc, char **argv)
@@ -1999,6 +2084,8 @@ int main(int argc, char **argv)
         case_ec_cut();
     if (!only || !strcmp(only, "ec_pin"))
         case_ec_pin();
+    if (!only || !strcmp(only, "orphans"))
+        case_orphans();
     if (!only || !strcmp(only, "power"))
         case_power();
 

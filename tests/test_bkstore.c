@@ -15,6 +15,11 @@
  *                 one (kills nosumcheck).
  *   delete_sweep  bks_list and bks_delete mark-and-sweep: deleting backup 1 keeps shared keys and backup 2
  *                 verifies; deleting backup 2 sweeps all remaining files and objects.
+ *   big_file      a data file above 64 MiB is put, deduplicated, verified and swept (the streaming hash has no cap).
+ *   delete_unopenable  bks_delete and bks_list with a backup directory that cannot be opened (symlink, mode 0):
+ *                 an error, nothing swept.
+ *   tmp_names     a write beside leftover `.tmp.w.<same pid>.<n>` names succeeds, and fresh processes pick different
+ *                 name tags (temporary names are random per process).
  *   power         crashfs power-loss sweep (CRASHFS_TEAR=1) on target dir at every step of backup:
  *                 backup is complete iff MANIFEST exists and validates, and every complete backup passes
  *                 bks_verify (kills manifestfirst).
@@ -454,8 +459,20 @@ static void case_roundtrip(void)
         uint64_t jid1 = 0;
         CHECK(bkcopy_submit(sbc, &job, &jid1) == 0);
         usleep(40000);
+        {
+            /* live progress of the active job: what the worker reports to the Raft leader with its PIN */
+            uint64_t pb = 0, pt = 0, pb2 = 0, pt2 = 0;
+            CHECK(bkcopy_progress(sbc, jid1, &pb, &pt) == 0 && pt > 0);
+            usleep(300000);
+            CHECK(bkcopy_progress(sbc, jid1, &pb2, &pt2) == 0 && pt2 >= pt && pb2 >= pb && (pt2 > pt || pb2 > pb));
+            CHECK(bkcopy_progress(sbc, jid1 + 1000, &pb, &pt) == -1 && pb == 0 && pt == 0); /* not the active job */
+        }
         CHECK(bkcopy_cancel(sbc, jid1) == 0);
         CHECK(bkcopy_wait(sbc, jid1) == 0);
+        {
+            uint64_t pb = 1, pt = 1;
+            CHECK(bkcopy_progress(sbc, jid1, &pb, &pt) == -1 && pb == 0 && pt == 0); /* finished */
+        }
         clock_gettime(CLOCK_MONOTONIC, &t1);
         int64_t ms1 = (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000LL;
         CHECK(ccap1.called && ccap1.res.status == TSDB_ERR_ABANDONED);
@@ -819,8 +836,8 @@ static void case_incremental(void)
 
     /* Verify EVERY file in Backup 2's v0.man matches Cut 2's exact size and xxh64 (kills skipbyname!). */
     struct bks_vol_man vm1 = {0}, vm2 = {0};
-    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, &vm1) == 0);
-    CHECK(bks_read_vol_man(tdir, UUID_A, 2, 0, &vm2) == 0);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, NULL, NULL, &vm1, NULL, NULL) == 0);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 2, 0, NULL, NULL, &vm2, NULL, NULL) == 0);
     CHECK(vm2.nfiles == cm2.nfiles);
 
     bool manifest_changed = false, fno_changed = false, series_changed = false;
@@ -942,7 +959,7 @@ static void case_corrupt(void)
     CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0);
 
     struct bks_vol_man vm = {0};
-    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, &vm) == 0);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, NULL, NULL, &vm, NULL, NULL) == 0);
 
     char p[PATH_MAX + 128];
     /* 1. TARGET: flip 1 byte in checksum hex (format remains valid hex -> only checksum catches it!). */
@@ -970,11 +987,18 @@ static void case_corrupt(void)
     check_flip_detected(tdir, 1, p, (uint64_t)mst.st_size - 2, "MANIFEST");
 
     /* 3. backups/1/meta.snap: flip 1 byte. */
-    snprintf(p, sizeof p, "%s/backups/1/meta.snap", bks_root_path(st));
+    struct bks_manifest bm;
+    CHECK(bks_read_manifest(tdir, UUID_A, 1, &bm) == 0);
+    char nm[BKS_VOL_MAN_NAME_MAX + BKS_META_SNAP_NAME_MAX];
+    CHECK(bks_meta_snap_name(bm.meta_snap_xxh64, nm, sizeof nm) == 0);
+    snprintf(p, sizeof p, "%s/backups/1/%s", bks_root_path(st), nm);
     check_flip_detected(tdir, 1, p, 4, "meta.snap");
 
     /* 4. backups/1/v0.man: flip 1 byte in trailing checksum. */
-    snprintf(p, sizeof p, "%s/backups/1/v0.man", bks_root_path(st));
+    CHECK(bm.nvols >= 1 && bm.vols[0].volume == 0);
+    CHECK(bks_vol_man_name(0, bm.vols[0].man_xxh64, nm, sizeof nm) == 0);
+    bks_manifest_free(&bm);
+    snprintf(p, sizeof p, "%s/backups/1/%s", bks_root_path(st), nm);
     struct stat vst;
     CHECK(stat(p, &vst) == 0 && vst.st_size > 16);
     check_flip_detected(tdir, 1, p, (uint64_t)vst.st_size - 2, "v0.man");
@@ -1512,6 +1536,373 @@ static void apply_mutant(const char *name)
     bks_mutant = m;
 }
 
+/* ---- case 8: regressions found in review (big files, delete with an unreadable backup, temp names) ---- */
+
+/* One complete backup of one volume that holds `src` as its SERIES file (kind DICT). */
+static int make_min_backup(bks_store *st, uint64_t id, const char *src, uint64_t *size_out, bool *skipped_out)
+{
+    uint64_t sz = 0, xxh = 0;
+    bool skipped = false;
+    int rc = bks_put_file(st, src, false, 0, 0, &sz, &xxh, &skipped, NULL, NULL);
+    if (size_out)
+        *size_out = sz;
+    if (skipped_out)
+        *skipped_out = skipped;
+    if (rc)
+        return rc;
+    struct bks_file_entry fe;
+    memset(&fe, 0, sizeof fe);
+    snprintf(fe.name, sizeof fe.name, "SERIES");
+    fe.kind = BK_FILE_DICT;
+    fe.size = sz;
+    fe.xxh64 = xxh;
+    struct bks_vol_man vm;
+    memset(&vm, 0, sizeof vm);
+    vm.version = BKS_VERSION;
+    vm.backup_id = id;
+    vm.volume = 0;
+    vm.p = 1;
+    vm.files = &fe;
+    vm.nfiles = 1;
+    uint64_t msz = 0, mxxh = 0;
+    rc = bks_write_vol_man(st, &vm, &msz, &mxxh);
+    if (rc)
+        return rc;
+    struct bks_man_vol mv;
+    memset(&mv, 0, sizeof mv);
+    mv.volume = 0;
+    mv.p = 1;
+    mv.man_size = msz;
+    mv.man_xxh64 = mxxh;
+    struct bks_manifest man;
+    memset(&man, 0, sizeof man);
+    man.version = BKS_VERSION;
+    man.backup_id = id;
+    memcpy(man.cluster_uuid, UUID_A, 16);
+    man.created_ms = 1700000000000LL + (int64_t)id;
+    man.format_version = FORMAT_VERSION;
+    man.vols = &mv;
+    man.nvols = 1;
+    return bks_write_manifest(st, &man);
+}
+
+static void write_small(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static bool accept_p_below_5(const struct bks_vol_man *vm, void *ctx)
+{
+    (void)ctx;
+    return vm->p < 5;
+}
+
+/* A worker of an earlier attempt that finishes after the backup completed writes its own v<N>.man and meta snapshot
+ * under other names: what MANIFEST names stays as it was (the fix is that the names are the content's hash). */
+static void case_late_attempt(void)
+{
+    char dir[1024], tdir[1100], fa[1100], fb[1100];
+    snprintf(dir, sizeof dir, "%s/lateattempt", S);
+    snprintf(tdir, sizeof tdir, "%s/target", dir);
+    snprintf(fa, sizeof fa, "%s/a.txt", dir);
+    snprintf(fb, sizeof fb, "%s/b.txt", dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", dir, dir);
+    write_small(fa, "series of backup one\n");
+    write_small(fb, "series of backup two\n");
+    bks_store *st = NULL;
+    CHECK(bks_open(tdir, UUID_A, &st) == 0 && st != NULL);
+    if (!st)
+        return;
+    CHECK(make_min_backup(st, 1, fa, NULL, NULL) == 0);
+    CHECK(make_min_backup(st, 2, fb, NULL, NULL) == 0);
+    CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0);
+
+    /* The late worker's attempt: the same volume of the same backup, another cut (P 9), another content. */
+    struct bks_vol_man cur;
+    memset(&cur, 0, sizeof cur);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, NULL, NULL, &cur, NULL, NULL) == 0);
+    struct bks_vol_man late = cur;
+    late.p = 9;
+    late.epoch = 3;
+    CHECK(bks_write_vol_man(st, &late, NULL, NULL) == 0);
+    const char meta_late[] = "a metadata snapshot of the late attempt";
+    CHECK(bks_put_meta_snap(st, 1, meta_late, sizeof meta_late - 1, NULL, NULL) == 0);
+
+    CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0); /* unfixed code: v<N>.man header/checksum mismatch */
+    struct bks_delete_report dr;
+    memset(&dr, 0, sizeof dr);
+    CHECK(bks_delete(tdir, UUID_A, 2, &dr) == 0); /* unfixed code: the mark phase aborts on backup 1 */
+    CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0);
+
+    /* Before a MANIFEST exists the newest intact attempt that the caller accepts counts. */
+    struct bks_vol_man found;
+    memset(&found, 0, sizeof found);
+    uint64_t fsz = 0, fxx = 0;
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, NULL, NULL, &found, &fsz, &fxx) == 0 && found.p == 9 && found.epoch == 3);
+    CHECK(fsz > 0 && fxx != 0);
+    bks_vol_man_free(&found);
+    memset(&found, 0, sizeof found);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 0, accept_p_below_5, NULL, &found, NULL, NULL) == 0 && found.p == 1);
+    bks_vol_man_free(&found);
+    memset(&found, 0, sizeof found);
+    CHECK(bks_find_vol_man(tdir, UUID_A, 1, 7, NULL, NULL, &found, NULL, NULL) == TSDB_ERR_NOTFOUND);
+    /* Read by the hash MANIFEST holds: that one, not the newer attempt. */
+    struct bks_manifest bm;
+    CHECK(bks_read_manifest(tdir, UUID_A, 1, &bm) == 0 && bm.nvols == 1);
+    memset(&found, 0, sizeof found);
+    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, bm.vols[0].man_xxh64, &found) == 0 && found.p == 1);
+    bks_vol_man_free(&found);
+    bks_manifest_free(&bm);
+    bks_vol_man_free(&cur);
+    bks_close(st);
+    sh("rm -rf '%s'", dir);
+    printf("  late_attempt: a late worker's v<N>.man and meta snapshot leave the completed backup verifiable OK\n");
+}
+
+/* A data file above 64 MiB (a merged part, a decoded object, a SERIES file) is stored, deduplicated and verified:
+ * only the files read whole into memory are bounded by 64 MiB, never the streaming hash. */
+static void case_big_file(void)
+{
+    char dir[1024], tdir[1100], big[1100];
+    snprintf(dir, sizeof dir, "%s/bigfile", S);
+    snprintf(tdir, sizeof tdir, "%s/target", dir);
+    snprintf(big, sizeof big, "%s/SERIES.big", dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", dir, dir);
+    int fd = open(big, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(ftruncate(fd, (off_t)((64ull << 20) + 4096)) == 0); /* sparse: costs no time here */
+        CHECK(pwrite(fd, "tail", 4, (off_t)((64ull << 20) + 100)) == 4);
+        close(fd);
+    }
+    bks_store *st = NULL;
+    CHECK(bks_open(tdir, UUID_A, &st) == 0 && st != NULL);
+    if (!st)
+        return;
+    uint64_t sz1 = 0, sz2 = 0;
+    bool sk1 = true, sk2 = false;
+    CHECK(make_min_backup(st, 1, big, &sz1, &sk1) == 0);
+    CHECK(sz1 == (64ull << 20) + 4096 && !sk1);
+    CHECK(make_min_backup(st, 2, big, &sz2, &sk2) == 0); /* the same content key: skipped, verified */
+    CHECK(sz2 == sz1 && sk2);
+    CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0);
+    CHECK(bks_verify(tdir, UUID_A, 2, NULL) == 0);
+    struct bks_delete_report dr;
+    memset(&dr, 0, sizeof dr);
+    CHECK(bks_delete(tdir, UUID_A, 1, &dr) == 0 && dr.files_kept == 1 && dr.files_swept == 0);
+    CHECK(bks_verify(tdir, UUID_A, 2, NULL) == 0);
+    CHECK(bks_delete(tdir, UUID_A, 2, &dr) == 0 && dr.files_swept == 1);
+    bks_close(st);
+    sh("rm -rf '%s'", dir);
+    printf("  big_file: %" PRIu64 " byte file put, deduplicated, verified and swept OK\n", sz1);
+}
+
+/* bks_delete must not sweep the files of a backup whose directory it cannot open: that backup may be complete. The
+ * delete's own backup is removed before the mark phase, so each part below gives it a backup of its own to delete. */
+static void case_delete_unopenable(void)
+{
+    char dir[1024], tdir[1100], fa[1100], fb[1100], fc[1100], bdir[1400], moved[1400], plain[1400];
+    snprintf(dir, sizeof dir, "%s/delunopen", S);
+    snprintf(tdir, sizeof tdir, "%s/target", dir);
+    snprintf(fa, sizeof fa, "%s/a.txt", dir);
+    snprintf(fb, sizeof fb, "%s/b.txt", dir);
+    snprintf(fc, sizeof fc, "%s/c.txt", dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", dir, dir);
+    write_small(fa, "series of backup one only\n");
+    write_small(fb, "series of backup three only\n");
+    write_small(fc, "series of backup two only\n");
+    bks_store *st = NULL;
+    CHECK(bks_open(tdir, UUID_A, &st) == 0 && st != NULL);
+    if (!st)
+        return;
+    CHECK(make_min_backup(st, 1, fa, NULL, NULL) == 0);
+    CHECK(make_min_backup(st, 3, fb, NULL, NULL) == 0);
+    snprintf(bdir, sizeof bdir, "%s/backups/3", bks_root_path(st));
+    snprintf(moved, sizeof moved, "%s/backups/3.real", bks_root_path(st));
+    snprintf(plain, sizeof plain, "%s/backups/9", bks_root_path(st));
+    char fdir[1400];
+    snprintf(fdir, sizeof fdir, "%s/files", bks_root_path(st));
+    size_t nfiles = count_files_rec(fdir);
+    CHECK(nfiles == 2 && bks_verify(tdir, UUID_A, 3, NULL) == 0);
+    struct bks_backup_info *list = NULL;
+    size_t nlist = 7;
+
+    /* (a) backups/3 is a symlink (not a directory tsdb made): CORRUPT from the mark phase and from the list. Backup 1
+     * is removed by that delete before its mark phase; its file stays on the target. */
+    CHECK(rename(bdir, moved) == 0);
+    CHECK(symlink("3.real", bdir) == 0);
+    CHECK(bks_delete(tdir, UUID_A, 1, NULL) == TSDB_ERR_CORRUPT);
+    CHECK(bks_list(tdir, UUID_A, &list, &nlist) == TSDB_ERR_CORRUPT && list == NULL && nlist == 0);
+    CHECK(count_files_rec(fdir) == nfiles); /* nothing swept, backup 1's file included */
+    CHECK(unlink(bdir) == 0 && rename(moved, bdir) == 0);
+    CHECK(bks_verify(tdir, UUID_A, 3, NULL) == 0);
+
+    /* (b) a plain file named like a backup is no backup and no error: lists and deletes go on around it */
+    write_small(plain, "not a directory\n");
+    CHECK(bks_list(tdir, UUID_A, &list, &nlist) == 0 && nlist == 1 && list[0].backup_id == 3 && list[0].complete);
+    free(list);
+    list = NULL;
+    CHECK(make_min_backup(st, 2, fc, NULL, NULL) == 0);
+    struct bks_delete_report dr;
+    memset(&dr, 0, sizeof dr);
+    CHECK(bks_delete(tdir, UUID_A, 2, &dr) == 0 && dr.files_swept == 2 && dr.files_kept == 1);
+    CHECK(unlink(plain) == 0);
+    CHECK(bks_verify(tdir, UUID_A, 3, NULL) == 0);
+
+    /* (c) backups/3 has mode 0 (EACCES; as root the mode is ignored, so only the symlink case runs there): an I/O
+     * error, never "not found", from the mark phase of a delete of a backup 2 that exists and from the list */
+    if (geteuid() != 0) {
+        CHECK(make_min_backup(st, 2, fc, NULL, NULL) == 0);
+        size_t before = count_files_rec(fdir);
+        CHECK(before == 2);
+        CHECK(chmod(bdir, 0) == 0);
+        CHECK(bks_delete(tdir, UUID_A, 2, NULL) == TSDB_ERR_IO);
+        CHECK(bks_list(tdir, UUID_A, &list, &nlist) == TSDB_ERR_IO && list == NULL);
+        CHECK(count_files_rec(fdir) == before); /* nothing swept, though backup 2 is gone: its files stay */
+        CHECK(chmod(bdir, 0755) == 0);
+        CHECK(bks_verify(tdir, UUID_A, 3, NULL) == 0);
+        /* the next delete sweeps what no backup keeps any more (the files of 2 and 4), and keeps backup 3's */
+        CHECK(make_min_backup(st, 4, fa, NULL, NULL) == 0);
+        memset(&dr, 0, sizeof dr);
+        CHECK(bks_delete(tdir, UUID_A, 4, &dr) == 0 && dr.files_kept == 1 && dr.files_swept == 2);
+        CHECK(count_files_rec(fdir) == 1);
+    }
+    CHECK(bks_verify(tdir, UUID_A, 3, NULL) == 0);
+    bks_close(st);
+    sh("rm -rf '%s'", dir);
+    printf("  delete_unopenable: unopenable backup dir aborts the delete and the list, nothing swept OK\n");
+}
+
+#ifdef __linux__
+/* Child of case_tmp_names: opens the target, tells the parent it is ready, waits, then writes one volume manifest. */
+static int child_tmpname(const char *tdir, int up, int down)
+{
+    bks_store *cs = NULL;
+    char c = 0;
+    if (bks_open(tdir, UUID_A, &cs) != 0)
+        return 10;
+    if (write(up, "r", 1) != 1 || read(down, &c, 1) != 1)
+        return 11;
+    struct bks_vol_man vm;
+    memset(&vm, 0, sizeof vm);
+    vm.version = BKS_VERSION;
+    vm.backup_id = 5;
+    int rc = bks_write_vol_man(cs, &vm, NULL, NULL);
+    bks_close(cs);
+    return rc == 0 ? 0 : 12;
+}
+
+/* Child of case_tmp_names: sends the temporary name its first write would get. */
+static int child_tmptag(int out)
+{
+    char name[64];
+    memset(name, 0, sizeof name);
+    bks_test_tmp_name(name);
+    return write(out, name, sizeof name) == (ssize_t)sizeof name ? 0 : 14;
+}
+
+/* The temporary name a fresh process of this test binary would pick first, without its `.<n>` counter. */
+static bool fresh_process_tag(char tag[64])
+{
+    int p[2];
+    if (pipe(p) != 0)
+        return false;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char fdn[16];
+        snprintf(fdn, sizeof fdn, "%d", p[1]);
+        execl(SELF, SELF, "--child-tmptag", fdn, (char *)NULL);
+        _exit(13);
+    }
+    close(p[1]);
+    char name[64];
+    ssize_t n = pid > 0 ? read(p[0], name, sizeof name) : -1;
+    close(p[0]);
+    int status = 0;
+    bool ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+              n == (ssize_t)sizeof name;
+    if (!ok)
+        return false;
+    name[63] = '\0';
+    char *dot = strrchr(name, '.');
+    if (!dot)
+        return false;
+    *dot = '\0';
+    snprintf(tag, 64, "%s", name);
+    return true;
+}
+
+/* Temporary names must differ between processes that share a target even when their pids and counters are equal
+ * (every tsdbd is pid 1 in a container): a leftover or another node's `.tmp.w.<pid>.<n>` must not fail a write. */
+static void case_tmp_names(void)
+{
+    char dir[1024], tdir[1100], fa[1100];
+    snprintf(dir, sizeof dir, "%s/tmpnames", S);
+    snprintf(tdir, sizeof tdir, "%s/target", dir);
+    snprintf(fa, sizeof fa, "%s/a.txt", dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", dir, dir);
+    write_small(fa, "x\n");
+    bks_store *st = NULL;
+    CHECK(bks_open(tdir, UUID_A, &st) == 0 && st != NULL);
+    if (!st)
+        return;
+    char bk[1400];
+    snprintf(bk, sizeof bk, "%s/backups/5", bks_root_path(st));
+    sh("mkdir -p '%s'", bk);
+    bks_close(st);
+
+    int up[2], down[2];
+    CHECK(pipe(up) == 0 && pipe(down) == 0);
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* exec, not just fork: a forked child would carry the parent's counter; a new process starts it at 1, like
+         * the first write of a restarted tsdbd. */
+        char ufd[16], dfd[16];
+        snprintf(ufd, sizeof ufd, "%d", up[1]);
+        snprintf(dfd, sizeof dfd, "%d", down[0]);
+        close(up[0]);
+        close(down[1]);
+        execl(SELF, SELF, "--child-tmpname", tdir, ufd, dfd, (char *)NULL);
+        _exit(13);
+    }
+    CHECK(pid > 0);
+    close(up[1]); /* a child that ends before it is ready is an EOF below, not a wait for ever */
+    close(down[0]);
+    char c = 0;
+    CHECK(read(up[0], &c, 1) == 1);
+    /* Everything the old naming scheme would pick for the child's first writes. */
+    for (unsigned n = 1; n <= 64; n++) {
+        char p[1600];
+        snprintf(p, sizeof p, "%s/.tmp.w.%ld.%u", bk, (long)pid, n);
+        int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        CHECK(fd >= 0);
+        if (fd >= 0)
+            close(fd);
+    }
+    CHECK(write(down[1], "g", 1) == 1);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(up[0]);
+    close(down[1]);
+    /* Two fresh processes (each starts its counter at 1 and may have any pid) must not share a name prefix: the tag. */
+    char t1[64] = "", t2[64] = "", t3[64] = "";
+    CHECK(fresh_process_tag(t1) && fresh_process_tag(t2) && fresh_process_tag(t3));
+    CHECK(strncmp(t1, ".tmp.w.", 7) == 0 && strcmp(t1, t2) != 0 && strcmp(t1, t3) != 0 && strcmp(t2, t3) != 0);
+    sh("rm -rf '%s'", dir);
+    printf("  tmp_names: a write beside same-pid leftover temporary names succeeds, fresh processes differ OK\n");
+}
+#else
+static void case_tmp_names(void) { printf("  tmp_names: skipped (Linux only)\n"); }
+#endif
+
 int main(int argc, char **argv)
 {
 #ifdef __linux__
@@ -1520,6 +1911,10 @@ int main(int argc, char **argv)
             apply_mutant(argv[5]);
         return child_backup(argv[2], argv[3], argv[4]);
     }
+    if (argc >= 3 && strcmp(argv[1], "--child-tmptag") == 0)
+        return child_tmptag(atoi(argv[2]));
+    if (argc >= 5 && strcmp(argv[1], "--child-tmpname") == 0)
+        return child_tmpname(argv[2], atoi(argv[3]), atoi(argv[4]));
     if (argc >= 5 && strcmp(argv[1], "--child-delete") == 0) {
         if (argc >= 6 && argv[5] && argv[5][0])
             apply_mutant(argv[5]);
@@ -1572,6 +1967,14 @@ int main(int argc, char **argv)
         case_concurrent_delete();
     if (!only || strcmp(only, "power") == 0)
         case_power();
+    if (!only || strcmp(only, "big_file") == 0)
+        case_big_file();
+    if (!only || strcmp(only, "delete_unopenable") == 0)
+        case_delete_unopenable();
+    if (!only || strcmp(only, "tmp_names") == 0)
+        case_tmp_names();
+    if (!only || strcmp(only, "late_attempt") == 0)
+        case_late_attempt();
 
     if (fails == 0)
         sh("rm -rf '%s'", S);
