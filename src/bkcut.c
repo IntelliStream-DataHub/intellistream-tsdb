@@ -1103,6 +1103,23 @@ int bk_release(const char *vol_dir, uint64_t backup_id)
     return rc;
 }
 
+/* The rest of a name after "<base>.bk-" that bk_cut makes: a decimal backup id (no sign, no leading space, at most
+ * 20 digits and below 2^64) and optionally ".tmp". Anything else is somebody else's directory. */
+static bool stale_cut_suffix_ok(const char *s)
+{
+    size_t nd = 0;
+    uint64_t v = 0;
+    for (; s[nd] >= '0' && s[nd] <= '9'; nd++) {
+        unsigned dgt = (unsigned)(s[nd] - '0');
+        if (nd >= 20 || v > (UINT64_MAX - dgt) / 10)
+            return false;
+        v = v * 10 + dgt;
+    }
+    if (nd == 0)
+        return false;
+    return s[nd] == '\0' || strcmp(s + nd, ".tmp") == 0;
+}
+
 int bk_cleanup_stale(const char *parent_dir, const char *vol_name)
 {
     if (!parent_dir || !parent_dir[0] || !vol_name || !vol_name[0] || strchr(vol_name, '/') ||
@@ -1130,8 +1147,8 @@ int bk_cleanup_stale(const char *parent_dir, const char *vol_name)
     int rc = 0;
     struct dirent *e;
     for (errno = 0; (e = readdir(d)); errno = 0) {
-        if (strncmp(e->d_name, prefix, plen) != 0 || !e->d_name[plen])
-            continue;
+        if (strncmp(e->d_name, prefix, plen) != 0 || !stale_cut_suffix_ok(e->d_name + plen))
+            continue; /* only names bk_cut makes: a hand-made copy such as <vol>.bk-old is never ours to remove */
         struct stat st;
         if (fstatat(pfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode))
             continue;
@@ -1164,18 +1181,6 @@ int bk_cleanup_stale(const char *parent_dir, const char *vol_name)
     free(v);
     close(pfd);
     return rc;
-}
-
-int bk_cleanup_vol_dir(const char *vol_dir)
-{
-    char parent[PATH_MAX], base[256];
-    if (split_vol_path(vol_dir, parent, base) != 0)
-        return 0; /* e.g. root "/" has no sibling backup cuts */
-    /* On systems where parent_dir is non-readable to an unprivileged process (e.g. /mnt), skip silently if
-     * parent cannot be listed; real cleanup/unlink/fsync I/O errors still fail the open. */
-    if (access(parent, R_OK | X_OK) != 0 && (errno == EACCES || errno == EPERM))
-        return 0;
-    return bk_cleanup_stale(parent, base);
 }
 
 /* ---- CUT manifest reader and verifier ---- */

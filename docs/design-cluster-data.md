@@ -1331,7 +1331,9 @@ backup's P in those partitions are gone (objects the backup lacks are dropped by
 *As built (2026-12-01, P3: `src/bkcut.[ch]`, `src/bkstore.[ch]`, `src/bkrenc.[ch]`, `src/ecgc.c`, `src/ecgcmk.c`,
 `server/bkcopy.[ch]`, `server/cbackup.[ch]`, `server/restore.[ch]`, `server/meta.[ch]`):* `bk_cut()` captures commit
 point `P` under `flush_lock > publish_lock` without I/O, hard-links young `.part` and `.ec` files into
-`<vol_dir>.bk-<id>/` with checksummed `CUT` (retried on concurrent merge/eviction, stale cuts cleaned at open).
+`<vol_dir>.bk-<id>/` with checksummed `CUT` (retried on concurrent merge/eviction; tsdbd's volume manager removes the
+leftover `v<N>.bkwork.bk-<id>[.tmp]` cuts of its own work directory when it first opens a volume, and an engine open
+never removes a neighbouring directory).
 `META_OP_BACKUP_PIN(volume, id, P, expires_ms)` pins EC volumes on the metadata state machine (`CBACKUP_PIN_MAX_S`
 (86400 s)), and `ecgc_set_pinned_cb()` / `ecgc_volume_pinned()` in `src/ecgc.c`/`src/ecgcmk.c` suppress `MK_GC` emission, chunk
 deletes, and orphan/release sweeps while pinned. `server/bkcopy.c` copies one volume at a time (`backup_max = 1`,
