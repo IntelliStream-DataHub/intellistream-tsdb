@@ -1075,7 +1075,7 @@ PYVENV ?= build/pyvenv
 
 # client/rust is the network client (Apache-2.0) and links no engine; client/rust-embedded (AGPL-3.0-only) is the
 # embedded Db over client/rust-sys.
-test-rust: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER)
+test-rust: check-cargo-locks $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER)
 	cd client/rust && cargo test
 	cd client/rust && cargo build --all-targets
 	cd client/rust-embedded && cargo test
@@ -1086,7 +1086,7 @@ test-rust: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER)
 # PBKDF2 count), which wheels never have.
 # tsdb_client (client/python, Apache-2.0) is tested alone, then tsdb_embedded (client/python-embedded, AGPL-3.0-only)
 # next to it: its tests also run tsdb_client's against a Db, and check that one `except tsdb_client.TsdbError` catches both.
-test-python: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER)
+test-python: check-cargo-locks $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER)
 	test -x $(PYVENV)/bin/maturin || (python3 -m venv $(PYVENV) && $(PYVENV)/bin/pip install -q maturin pytest)
 	$(PYVENV)/bin/python -c 'import numpy' 2>/dev/null || $(PYVENV)/bin/pip install -q numpy
 	cd client/python && VIRTUAL_ENV=$(abspath $(PYVENV)) $(abspath $(PYVENV))/bin/maturin develop --release \
@@ -1098,7 +1098,7 @@ test-python: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER)
 # intellistream-tsdb-embedded (module tsdb_embedded, AGPL-3.0-only). The second carries intellistream-tsdb-sys as a
 # path dependency, so the engine's C sources travel in it as the copy client/rust-sys/vendor.sh makes (csrc/).
 # test-python-sdist builds a wheel from each sdist and imports them together; the file names follow the distribution names.
-python-sdist:
+python-sdist: check-cargo-locks
 	test -x $(PYVENV)/bin/maturin || (python3 -m venv $(PYVENV) && $(PYVENV)/bin/pip install -q maturin pytest)
 	client/rust-sys/vendor.sh
 	rm -rf $(B)/sdist
@@ -1132,7 +1132,7 @@ test-java-embedded: $(B)/tsdbd $(B)/tsdb $(B)/libtsdb.$(SOEXT)
 # their tests, and tools/check-spdx.sh (the SPDX line of every source file and the licence fields of the manifests).
 # The Python sdists and wheels are checked by test-python-sdist. The Pulsar NAR needs build/m2 of
 # test-java-embedded's way (the tsdb-client jar) and the Maven plugins of connectors/pulsar.
-test-licenses:
+test-licenses: check-cargo-locks
 	tools/check-spdx.sh
 	tools/check-package-licenses.sh sources
 	tools/check-package-licenses.sh crate client/rust apache
@@ -1157,6 +1157,12 @@ test-clients-java: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER) $(B)/libtsdb.$(SOEXT)
 	$(MAKE) test-pulsar
 
 test-clients: test-rust test-python test-python-sdist test-clients-java
+
+# Every Cargo.lock complete for its Cargo.toml (a crate that reaches client/rust by path keeps a lock of its own). A
+# prerequisite of every target that runs cargo or maturin: those resolve without --locked and would rewrite a stale lock
+# before a check that ran beside them under make -j read it.
+check-cargo-locks:
+	tools/check-cargo-locks.sh
 
 # The same suites against tsdbd on epoll (production on AlmaLinux 10 runs it; make test-clients takes io_uring where
 # there is one). TSDBD_TEST_IO is read by tsdbd when a start names no --io, and by nothing else.
@@ -1186,10 +1192,10 @@ $(INTEG)/itc: tests/integration/c/itc.c client/tsdb_client.h $(B)/libtsdbclient.
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/libtsdbclient.a $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 
-integ-rust:
+integ-rust: check-cargo-locks
 	cd tests/integration/rust && cargo build --release --locked --target-dir $(abspath $(INTEG))/rust
 
-integ-python:
+integ-python: check-cargo-locks
 	test -x $(PYVENV)/bin/maturin || (python3 -m venv $(PYVENV) && $(PYVENV)/bin/pip install -q maturin pytest)
 	cd client/python && VIRTUAL_ENV=$(abspath $(PYVENV)) $(abspath $(PYVENV))/bin/maturin develop --release
 
@@ -1219,7 +1225,7 @@ integration-tests-dist: dist integ-rust integ-python integ-java
 	    $(ZSTD_LIB) -lpthread -lm
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
-.PHONY: test-rdma check-rdma-syms arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
+.PHONY: test-rdma check-rdma-syms check-cargo-locks arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
 
 $(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
