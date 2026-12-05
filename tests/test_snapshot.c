@@ -2045,6 +2045,8 @@ static void flip_at(const char *path, int64_t off) /* off < 0: from the end */
     close(fd);
 }
 
+static long manb_find(const uint8_t *b, size_t len, const char *name, size_t *off, size_t *nfiles);
+
 /* SNAPMAN's entry of `name` made to say the file's bytes as they are now (or, with `ppos`, to carry that ppos), and
  * SNAPMAN's own hash again: a copy whose damage only the deeper checks can see */
 static void man_edit(const char *dir, const char *name, const uint64_t *ppos)
@@ -2057,30 +2059,37 @@ static void man_edit(const char *dir, const char *name, const uint64_t *ppos)
     size_t len = f ? fread(b, 1, sizeof b, f) : 0;
     if (f)
         fclose(f);
-    size_t nl = strlen(name);
-    bool found = false;
-    for (size_t o = 0; !found && len > 8 && o + 2 + nl + 21 <= len - 8; o++) {
-        uint16_t l;
-        memcpy(&l, b + o, 2);
-        if (l != nl || memcmp(b + o + 2, name, nl) != 0 || b[o + 2 + nl] < SNAP_PART || b[o + 2 + nl] > SNAP_EC)
-            continue;
-        found = true;
-        if (ppos) {
-            memcpy(b + o + 2 + nl + 1 + 8 + 8 + 4, ppos, 8);
-            continue;
-        }
+    size_t nl = strlen(name), o = 0, nf = 0;
+    long idx = manb_find(b, len, name, &o, &nf);
+    if (idx < 0 || len >= sizeof b) {
+        ifail("man_fix: no entry %s in %s", name, mp);
+        return;
+    }
+    uint8_t *e = b + o + 2 + nl; /* kind, size, xxh64, link, ppos */
+    if (ppos)
+        memcpy(e + 1 + 8 + 8 + 4, ppos, 8);
+    else {
         int fd = open(fp, O_RDONLY | O_CLOEXEC);
         uint64_t sz = 0, x = 0;
         if (fd < 0 || snap_xxh64_fd(fd, &sz, &x) != 0)
             ifail("man_fix: %s", fp);
         if (fd >= 0)
             close(fd);
-        memcpy(b + o + 2 + nl + 1, &sz, 8);
-        memcpy(b + o + 2 + nl + 9, &x, 8);
-    }
-    if (!found) {
-        ifail("man_fix: no entry %s in %s", name, mp);
-        return;
+        memcpy(e + 1, &sz, 8);
+        memcpy(e + 9, &x, 8);
+        /* a keep_ entry that links to this one is the same inode: it says the same bytes (snap_man_read requires it) */
+        uint32_t nh0 = 0;
+        memcpy(&nh0, b + 12, 4);
+        size_t q = 24 + 8 + 16 + 6 * 8 + 16 * (size_t)nh0;
+        for (size_t i = 0; i < nf; i++) {
+            uint16_t l;
+            uint32_t lk;
+            memcpy(&l, b + q, 2);
+            memcpy(&lk, b + q + 2 + l + 1 + 8 + 8, 4);
+            if (lk == (uint32_t)idx + 1)
+                memcpy(b + q + 2 + l + 1, &sz, 8), memcpy(b + q + 2 + l + 9, &x, 8);
+            q += 2 + l + 29;
+        }
     }
     uint64_t h = xxh64(b, len - 8, 0);
     memcpy(b + len - 8, &h, 8);
@@ -2093,6 +2102,96 @@ static void man_edit(const char *dir, const char *name, const uint64_t *ppos)
 
 static void man_fix(const char *dir, const char *name) { man_edit(dir, name, NULL); }
 static void man_ppos(const char *dir, const char *name, uint64_t ppos) { man_edit(dir, name, &ppos); }
+
+/* The layout of snap_man_read: the entry of `name` (its index and offset) and the entry count, or -1 */
+static long manb_find(const uint8_t *b, size_t len, const char *name, size_t *off, size_t *nfiles)
+{
+    uint32_t nh = 0, nf = 0;
+    if (len < 8 + 16 + 8 + 16 + 6 * 8 + 8)
+        return -1;
+    memcpy(&nh, b + 12, 4);
+    memcpy(&nf, b + 16, 4);
+    size_t o = 24 + 8 + 16 + 6 * 8 + 16 * (size_t)nh, nl = strlen(name);
+    long at = -1;
+    for (uint32_t i = 0; i < nf; i++) {
+        uint16_t l;
+        if (o + 2 > len - 8)
+            return -1;
+        memcpy(&l, b + o, 2);
+        if (o + 2 + l + 29 > len - 8)
+            return -1;
+        if (l == nl && memcmp(b + o + 2, name, nl) == 0)
+            at = (long)i, *off = o;
+        o += 2 + l + 29;
+    }
+    *nfiles = nf;
+    return at;
+}
+#ifdef TSDB_EC
+
+/* The file `name` of the snapshot at `dir` given a second name, keep_<pos>_<pos>.part (pos: a marker's position), that SNAPMAN lists as a link to
+ * it (the entry repeats its size and hash), unless one is there already. A snapshot has one when a COMMIT or COLD
+ * marker at or below RSTATE's `done` published the file, which depends on how far the writers got before the cut: a
+ * case about SNAPMAN's edits cannot leave the layout to the cut */
+static void man_link_to(const char *dir, const char *name, uint64_t pos)
+{
+    char mp[PATH_MAX + 16], fp[PATH_MAX + 128], lp[PATH_MAX + 128], ln[64];
+    snprintf(ln, sizeof ln, "keep_%016" PRIx64 "_%016" PRIx64 ".part", pos, pos);
+    PJ(mp, "%s/%s", dir, SNAP_MAN);
+    FILE *f = fopen(mp, "rb");
+    /* the new SNAPMAN is the old one plus one entry of at most 2 + 64 + 29 bytes: len < 1 MiB bounds both */
+    uint8_t *b = malloc(1 << 20), *n = malloc((1 << 20) + 256);
+    size_t len = f && b ? fread(b, 1, 1 << 20, f) : 0, o = 0, nf = 0;
+    if (f)
+        fclose(f);
+    long idx = b && n && len < (1 << 20) ? manb_find(b, len, name, &o, &nf) : -1;
+    if (idx < 0) {
+        ifail("man_link_to: no entry %s in %s", name, mp);
+        goto out;
+    }
+    uint32_t nh0 = 0;
+    memcpy(&nh0, b + 12, 4);
+    size_t q = 24 + 8 + 16 + 6 * 8 + 16 * (size_t)nh0;
+    for (size_t i = 0; i < nf; i++) { /* a link to it already */
+        uint16_t l;
+        uint32_t lk;
+        memcpy(&l, b + q, 2);
+        memcpy(&lk, b + q + 2 + l + 1 + 8 + 8, 4);
+        if (lk == (uint32_t)idx + 1)
+            goto out;
+        q += 2 + l + 29;
+    }
+    PJ(fp, "%s/%s", dir, name);
+    PJ(lp, "%s/%s", dir, ln);
+    if (link(fp, lp) != 0) {
+        ifail("man_link_to: link %s: %s", lp, strerror(errno));
+        goto out;
+    }
+    /* the entry goes in last (a link names an entry before it); SNAPMAN's count and hash made right */
+    size_t at = len - 8, nl = strlen(name);
+    uint16_t ll = (uint16_t)strlen(ln);
+    uint32_t link_no = (uint32_t)idx + 1, nf1 = (uint32_t)nf + 1;
+    memcpy(n, b, at);
+    memcpy(n + 16, &nf1, 4);
+    memcpy(n + at, &ll, 2);
+    memcpy(n + at + 2, ln, ll);
+    n[at + 2 + ll] = SNAP_KEEP;
+    memcpy(n + at + 3 + ll, b + o + 2 + nl + 1, 16); /* the linked entry's size and xxh64 */
+    memcpy(n + at + 19 + ll, &link_no, 4);
+    memset(n + at + 23 + ll, 0, 8);
+    at += 2 + ll + 29;
+    uint64_t h = xxh64(n, at, 0);
+    memcpy(n + at, &h, 8);
+    f = fopen(mp, "wb");
+    if (!f || fwrite(n, 1, at + 8, f) != at + 8)
+        ifail("man_link_to: write %s", mp);
+    if (f)
+        fclose(f);
+out:
+    free(n);
+    free(b);
+}
+#endif
 
 static bool meta_requires_both(const char *vd)
 {
@@ -2665,6 +2764,22 @@ static void *ec_writer(void *a)
     return NULL;
 }
 
+/* wait until a part that is not an .ec is listed (the writers' flushes publish them; the settled day A has none left) */
+static void ec_wait_part(eng *db)
+{
+    for (int i = 0; i < 60000; i++) { /* 60 s: a promised state, not a tuned number */
+        size_t n = 0;
+        pthread_mutex_lock(&db->lock);
+        for (size_t j = 0; j < db->nparts; j++)
+            n += !part_is_ec(db->parts[j]);
+        pthread_mutex_unlock(&db->lock);
+        if (n)
+            return;
+        usleep(1000);
+    }
+    ifail("ec: no writer part listed within 60 s");
+}
+
 /* SNAPMAN of an ec volume: a ppos on every part, at or below P; `want_ec` .ec entries at least */
 static void ec_man_check(const char *sp, size_t want_ec)
 {
@@ -2777,6 +2892,7 @@ static int ec_verify(const ecl *L, const char *tpl, const char *root)
         return ifail("ec verify: %s has no .ec (%s, ppos %" PRIu64 ", P %" PRIu64 ") or no part", tpl, ecn, z, p), 0;
     PJ(st, "%s/v%d.snap", root, vol);
     PJ(vd, "%s/v%d", root, vol);
+    man_link_to(tpl, ecn, z); /* named by a position at or below P, as a published marker's file is */
     struct inst_snap is;
     int n = 0;
 #define EBAD(what, code, ...)                                                                                          \
@@ -2913,8 +3029,12 @@ static void case_ec(void)
     PJ(tpl, "%s_vtpl", L.dir);
     for (int i = 2; i < NEC; i++) {
         usleep(20000 + 15000 * (useconds_t)i);
-        if (i == 2)
+        if (i == 2) {
+            /* the template needs a listed .part beside the .ec (ec_verify edits its entry): a writer's flush
+             * publishes one when it has run, which depends on the load, so wait for the state itself */
+            ec_wait_part(db);
             eng_leader_keep(db, atomic_load(&db->lead_commit));
+        }
         eng_leader_replay_floor(db, eng_wal_durable_fno(db) + 1);
         char name[32];
         snprintf(name, sizeof name, "snap_ec%d", i);
