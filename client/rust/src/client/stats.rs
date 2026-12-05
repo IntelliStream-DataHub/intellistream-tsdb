@@ -37,7 +37,7 @@ impl Client {
     /// # Ok::<(), tsdb_client::Error>(())
     /// ```
     pub fn series_stats(&mut self, ids: &[SeriesId], resident: bool) -> Result<Vec<SeriesStat>> {
-        self.run(|c| {
+        self.run_read(|c| {
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
@@ -79,7 +79,7 @@ impl Client {
         if prefixes.len() > 65_535 || opts.hot as u32 > TSTATS_MAX_K || prefixes.iter().any(|p| p.len() > 65_535) {
             return Err(Error::InvalidArgument("too many prefixes, a prefix too long, or hot above 256".into()));
         }
-        self.run(|c| {
+        self.run_read(|c| {
             c.stats_version()?;
             let flags = (if opts.volumes { TSTATS_VOLUMES } else { 0 })
                 | (if opts.hot > 0 { TSTATS_HOT } else { 0 })

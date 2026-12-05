@@ -539,13 +539,32 @@ fn refused(why: &str) -> Error {
 pub(crate) struct Scram {
     user: String,
     nonce: String,
-    /// client-first-message with its gs2 header "n,,"
+    mech: &'static str,
+    gs2_len: usize,
+    /// Base64 of `gs2-header || cbind-data` (the `c=` value in client-final-message).
+    c_attr: String,
+    /// client-first-message with its gs2 header
     first: String,
 }
 
 impl Scram {
-    /// Starts a login of `user`: the client-first-message, sent in AUTH_START.
+    /// Starts a plain `SCRAM-SHA-256` login of `user` with GS2 header `"n,,"`.
     pub(crate) fn start(user: &str) -> Result<Scram> {
+        Self::start_with(user, crate::protocol::SCRAM_SHA256, "n,,", None)
+    }
+
+    /// Starts a `SCRAM-SHA-256-PLUS` login bound to RFC 5929 `tls-server-end-point` channel binding data.
+    pub(crate) fn start_plus(user: &str, cb_data: &[u8]) -> Result<Scram> {
+        Self::start_with(user, crate::protocol::SCRAM_SHA256_PLUS, "p=tls-server-end-point,,", Some(cb_data))
+    }
+
+    /// Starts a `SCRAM-SHA-256` login over TLS with GS2 header `"y,,"` (RFC 5802 §6 downgrade detection when the
+    /// client supports channel binding but the server did not advertise `SCRAM-SHA-256-PLUS`).
+    pub(crate) fn start_downgrade_check(user: &str) -> Result<Scram> {
+        Self::start_with(user, crate::protocol::SCRAM_SHA256, "y,,", None)
+    }
+
+    fn start_with(user: &str, mech: &'static str, gs2: &str, cb_data: Option<&[u8]>) -> Result<Scram> {
         // user names never hold ',' or '=' (USERS refuses them), so n= needs no escaping
         if user.is_empty() || user.len() > 255 || user.contains([',', '=', '\0']) {
             return Err(Error::InvalidArgument(format!("user name {user:?}: 1 to 255 bytes without , = or NUL")));
@@ -562,13 +581,19 @@ impl Scram {
                 base64(&r)
             }
         };
-        let first = format!("n,,n={user},r={nonce}");
-        Ok(Scram { user: user.to_string(), nonce, first })
+        let mut c_raw = Vec::with_capacity(gs2.len() + cb_data.map_or(0, <[u8]>::len));
+        c_raw.extend_from_slice(gs2.as_bytes());
+        if let Some(cb) = cb_data {
+            c_raw.extend_from_slice(cb);
+        }
+        let c_attr = base64(&c_raw);
+        let first = format!("{gs2}n={user},r={nonce}");
+        Ok(Scram { user: user.to_string(), nonce, mech, gs2_len: gs2.len(), c_attr, first })
     }
 
     /// AUTH_START's payload: u8 len, mechanism, u16 len, client-first-message.
     pub(crate) fn start_body(&self) -> Vec<u8> {
-        let mech = crate::protocol::SCRAM_SHA256.as_bytes();
+        let mech = self.mech.as_bytes();
         let mut b = vec![mech.len() as u8];
         b.extend_from_slice(mech);
         b.extend_from_slice(&(self.first.len() as u16).to_le_bytes());
@@ -601,8 +626,8 @@ impl Scram {
         };
         let (mut ck, mut sk) = keys_cached(&self.user, password, &salt, iterations);
         // AuthMessage = client-first-message-bare "," server-first-message "," client-final-message-without-proof
-        let without_proof = format!("c=biws,r={nonce}");
-        let am = [&self.first.as_bytes()[3..], b",", server_first, b",", without_proof.as_bytes()];
+        let without_proof = format!("c={},r={nonce}", self.c_attr);
+        let am = [&self.first.as_bytes()[self.gs2_len..], b",", server_first, b",", without_proof.as_bytes()];
         let sig = hmac(&sha256(&ck), &am);
         let mut proof = [0u8; 32];
         for i in 0..32 {

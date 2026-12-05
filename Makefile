@@ -143,6 +143,25 @@ RDMA_FLAGS := $(if $(filter 1,$(NO_RDMA)),,-DTSDB_RDMA $(if $(filter 1,$(NO_RDMA
 # links where libc has them (check-glibc.sh allows libdl either way)
 LDLIBS += $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state)
 
+# Server-side TLS (server/tls.c): built where OpenSSL's headers are (libssl-dev / openssl-devel; TLS_CFLAGS=-I...
+# for headers elsewhere), else NO_TLS=1. Like RDMA, no OpenSSL library is linked: server/tls.c loads libssl and
+# libcrypto with dlopen only when --tls-cert is configured, keeping check-glibc.sh clean for portable builds.
+TLS_CFLAGS ?=
+ifeq ($(NO_TLS),)
+NO_TLS := $(shell echo 'int x;' | $(CC) $(TLS_CFLAGS) -include openssl/ssl.h -E -x c - >/dev/null 2>&1 && echo 0 || echo 1)
+ifeq ($(NO_TLS),1)
+$(warning TLS: OpenSSL headers (openssl/ssl.h) not found: tsdbd is built without TLS (NO_TLS=1))
+endif
+endif
+TLS_FLAGS := $(if $(filter 1,$(NO_TLS)),,-DTSDB_TLS $(TLS_CFLAGS))
+ifneq ($(UNAME_S),Darwin)
+ifeq ($(filter 1,$(NO_TLS)),)
+ifeq ($(filter 1,$(NO_RDMA)),1)
+LDLIBS += -Wl,--push-state,--as-needed -ldl -Wl,--pop-state
+endif
+endif
+endif
+
 comma := ,
 
 SRC  := $(wildcard src/*.c)
@@ -541,6 +560,9 @@ test-units-b: $(if $(filter Linux,$(UNAME_S)),$(B)/libtsdb.so)
 test-units-b: $(TEST_B_BINS_1) $(TEST_B_BINS_2)
 	./$(B)/test_props $(SCRATCH)
 	B=$(B) tests/test_config.sh $(TMPDIR)
+ifeq ($(filter 1,$(NO_TLS)),)
+	B=$(B) tests/test_tls.sh $(TMPDIR)
+endif
 	./$(B)/test_watchdog
 	./$(B)/test_group $(SCRATCH)
 	./$(B)/test_lttb $(SCRATCH)
@@ -1003,7 +1025,7 @@ DIST_BINS   = tsdbd tsdb codec-bench type-bench twa-bench fold-bench tsdb-bench 
 DIST_TESTS  = test_tsdb test_types test_levels test_rs test_group test_lttb test_twa test_spread test_limits test_follow test_volumes test_server test_stability test_ports
 DIST_FILES  = $(addprefix $(DIST_B)/,$(DIST_BINS) $(DIST_TESTS) libcrashfs.so)
 
-DIST_SIG    = $$($(CC) --version | head -n 1) | $(CC) | $(CFLAGS) | $(subst ",,$(DIST_VARS)) | $(RDMA_FLAGS) | $(LV_FLAGS_v3) | $(LV_FLAGS_v4) \
+DIST_SIG    = $$($(CC) --version | head -n 1) | $(CC) | $(CFLAGS) | $(subst ",,$(DIST_VARS)) | $(RDMA_FLAGS) | $(TLS_FLAGS) | $(LV_FLAGS_v3) | $(LV_FLAGS_v4) \
               | $$(cksum <tools/glibc-compat.h)
 
 # The release carries the verbs transport (docs/design-rdma.md §5.4): without rdma-core's headers `make dist` stops,
@@ -1016,6 +1038,10 @@ dist:
 	@if [ "$(NO_RDMA)" != 1 ] && [ "$(NO_RDMA_CM)" = 1 ] && [ "$(origin NO_RDMA_CM)" = file ]; then \
 	    echo "dist: rdma-core's CM header (rdma/rdma_cma.h) not found: install librdmacm-dev or rdma-core-devel," \
 	         "or give RDMA_CFLAGS=-I<dir>, or NO_RDMA_CM=1 for a tarball without rdma_cm" >&2; exit 1; \
+	fi
+	@if [ "$(NO_TLS)" = 1 ] && [ "$(origin NO_TLS)" = file ]; then \
+	    echo "dist: OpenSSL headers (openssl/ssl.h) not found: install libssl-dev or openssl-devel," \
+	         "or give TLS_CFLAGS=-I<dir>, or NO_TLS=1 for a tarball without TLS" >&2; exit 1; \
 	fi
 	@sig="$(DIST_SIG)"; \
 	if [ "$$(cat $(DIST_B)/.flags 2>/dev/null)" != "$$sig" ]; then \
@@ -1674,11 +1700,15 @@ R4_HDR := server/repld_int.h server/rsnap.h server/rset.h server/rtransfer.h ser
           server/margins.h server/pace.h
 # r8f: the peer cold ops and their cluster instance (server/chunkpeer.h), compiled with tsdbd (g_ec_cfg is tsdbd.c's)
 CP_SRC := server/chunkpeer.c server/chunkpeer_cluster.c server/csalvage.c
-TSDBD_SRC := $(CP_SRC) server/chunkpeer.h server/csalvage.h server/chunkrepair.h server/sfill.h server/sreconcile.h server/place.h $(R4_SRC) $(R4_HDR) server/cbackup.h server/bkcopy.h server/scrubd.h server/stagepool.h server/clockinfo.h server/creport.h server/disks.h server/fwd.h server/fwdreq.h server/plrdma.h server/tsdbd_keys.h tools/cfg.h server/tsdbd.c server/stbuf.h server/metrics.c server/metrics.h server/auth.c server/auth.h server/tenants.c server/tenants.h server/usagelog.h server/usagelog.c server/users.h \
+$(B)/tls.flags: FORCE | $(B)
+	@printf '%s\n' '$(TLS_FLAGS)' | cmp -s - $@ 2>/dev/null || printf '%s\n' '$(TLS_FLAGS)' > $@
+$(B)/tls.o: server/tls.c server/tls.h $(B)/tls.flags | $(B)
+	$(CC) $(CFLAGS) $(TLS_FLAGS) -c -o $@ $<
+TSDBD_SRC := $(CP_SRC) server/tls.h server/chunkpeer.h server/csalvage.h server/chunkrepair.h server/sfill.h server/sreconcile.h server/place.h $(R4_SRC) $(R4_HDR) server/cbackup.h server/bkcopy.h server/scrubd.h server/stagepool.h server/clockinfo.h server/creport.h server/disks.h server/fwd.h server/fwdreq.h server/plrdma.h server/tsdbd_keys.h tools/cfg.h server/tsdbd.c server/stbuf.h server/metrics.c server/metrics.h server/auth.c server/auth.h server/tenants.c server/tenants.h server/usagelog.h server/usagelog.c server/users.h \
              server/cluster.h server/restore.h server/cvol.h server/cvol.c server/cvolfs.h server/cvolfs.c server/statever.h server/repld.h server/repld.c server/replwire.h src/cvol.h src/replica.h src/repl.h src/replfile.h src/tiers.h src/tier.h src/tierfill.h src/settle.h src/bkrenc.h src/compat_triple.h server/meta.h server/domains.h server/epoll_compat.h include/tsdb_protocol.h include/tsdb_wire.h client/tsdb_pack.h client/tsdb_crypto.h
-$(B)/tsdbd: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
+$(B)/tsdbd: server/tsdbd.c $(TSDBD_SRC) $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ $< server/metrics.c server/auth.c server/tenants.c server/usagelog.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
+	    $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
 
 # P1 rolling-upgrade level-2 test binary (-DTSDB_TEST_LEVEL2, TSDB_TEST_HOOKS=1 only) and finishnocheck mutant.
 $(B)/meta_l2.o: server/meta.c server/meta.h src/repl.h src/internal.h server/peerlink.h | $(B)
@@ -1687,17 +1717,17 @@ $(B)/cluster_l2.o: server/cluster.c server/cluster.h server/cluster_int.h server
 	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Isrc -Isrc/raft/compat -Iclient -c -o $@ $<
 $(B)/cupgrade_l2.o: server/cupgrade.c server/cupgrade.h server/cprepare.h $(R4_CL_HDR) src/compat_triple.h | $(B)
 	$(CC) $(CFLAGS) -DTSDB_TEST_LEVEL2 -Isrc -c -o $@ $<
-$(B)/tsdbd-l2: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
+$(B)/tsdbd-l2: server/tsdbd.c $(TSDBD_SRC) $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
                $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_TEST_LEVEL2 -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/usagelog.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
+	    $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
 	    $(filter-out $(B)/meta.o $(B)/cluster.o $(B)/cupgrade.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
 	    $(B)/meta_l2.o $(B)/cluster_l2.o $(B)/cupgrade_l2.o $(LIB) $(LDLIBS) $(URING_LIBS)
 # tsdbd's client RDMA path on the fake fabric (tests/tsdbd_rdmafake.h, tests/test_rdma_server.sh); not built without
 # TSDB_TEST_HOOKS (it builds and runs with NO_RDMA=1 too: the fake fabric stands in for the verbs)
-$(B)/tsdbd-rdmafake: server/tsdbd.c tests/tsdbd_rdmafake.h tests/plr_fake.h $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
+$(B)/tsdbd-rdmafake: server/tsdbd.c tests/tsdbd_rdmafake.h tests/plr_fake.h $(TSDBD_SRC) $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_TEST_RDMAFAKE -Iserver -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/usagelog.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
+	    $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(URING_LIBS)
 upgrade-mutants: $(B)/test_cluster $(B)/tsdbd $(B)/tsdbd-l2 $(B)/tsdb
 	$(MUT) --name upgrade-finish --uring --list "finishnocheck" -- env TSDB_CLUSTER_MUTANT=@M@ TSDBD=$(TSDBD) \
 	    TSDBD_L2=$(B)/tsdbd-l2 TSDB_CLI=$(B)/tsdb ./$(B)/test_cluster @D@ upgrade
@@ -1724,10 +1754,10 @@ $(B)/raft_log_c2.c: src/raft/raft_log.c | $(B)
 	! cmp -s $< $@
 $(B)/raft_log_c2.o: $(B)/raft_log_c2.c $(RAFT_HDR) | $(B)
 	$(CC) $(CFLAGS) -Wno-stringop-overflow -Isrc -Isrc/raft -Isrc/raft/compat -c -o $@ $<
-$(B)/tsdbd-mut-c2: server/tsdbd.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
+$(B)/tsdbd-mut-c2: server/tsdbd.c $(TSDBD_SRC) $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) \
                    $(B)/raft_log_c2.o $(LIB)
 	$(CC) $(CFLAGS) $(URING_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -o $@ server/tsdbd.c server/metrics.c server/auth.c server/tenants.c server/usagelog.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) \
-	    $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(filter-out $(B)/raft_raft_log.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
+	    $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o $(filter-out $(B)/raft_raft_log.o,$(CLUSTER_OBJ)) $(CFG_OBJ) \
 	    $(B)/raft_log_c2.o $(LIB) $(LDLIBS) $(URING_LIBS)
 # Under AddressSanitizer crashfs cannot be preloaded (test_cluster's powervote prints "skipped" and passes, so the planted
 # bug would not fail anything): the target says so and does not run, instead of reporting a mutant that nothing caught.
@@ -1743,9 +1773,9 @@ endif
 # -fsanitize-coverage=trace-pc in `make fuzz-frames`, which feeds its coverage-guided driver (auth.c, the login and
 # the checks, is compiled with it too); empty in `make test` (FUZZ_COV is the on-disk harnesses' coverage flag and
 # is always set).
-$(B)/fuzz_frames: tests/fuzz/fuzz_frames.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
+$(B)/fuzz_frames: tests/fuzz/fuzz_frames.c $(TSDBD_SRC) $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
                   $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
-	$(CC) $(CFLAGS) $(FRAMES_COV) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/usagelog.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o \
+	$(CC) $(CFLAGS) $(FRAMES_COV) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/usagelog.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o \
 	    $(B)/users.o $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS) $(PLAT_FUZZ_LDFLAGS)
 
 # Mutates the request corpus for FUZZ_SECONDS (shared with `make fuzz`, default 60) under ASan and UBSan, in
@@ -1872,9 +1902,9 @@ $(B)/test_wire: tests/test_wire.c include/tsdb_wire.h $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 
 # includes server/tsdbd.c, as fuzz_frames does (epoll only)
-$(B)/test_out_send: tests/test_out_send.c $(TSDBD_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
+$(B)/test_out_send: tests/test_out_send.c $(TSDBD_SRC) $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o $(B)/tsdb_crypto.o \
                     $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB)
-	$(CC) $(CFLAGS) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/usagelog.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o \
+	$(CC) $(CFLAGS) -DTSDBD_NO_URING -o $@ $< server/metrics.c server/auth.c server/tenants.c server/usagelog.c server/cvol.c server/cvolfs.c server/repld.c $(CP_SRC) $(R4_SRC) $(B)/tls.o $(B)/scrubd.o $(B)/bkcopy.o $(B)/creport_drv.o $(B)/tsdb_pack.o $(B)/users.o \
 	    $(B)/tsdb_crypto.o $(CLUSTER_OBJ) $(CFG_OBJ) $(LIB) $(LDLIBS)
 
 $(B)/test_server_multi: tests/test_server_multi.c tests/harness.h $(CLIB)

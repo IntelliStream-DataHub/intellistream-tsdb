@@ -140,12 +140,39 @@ macro_rules! native {
                 }
             }
             fn put(v: &[Self], out: &mut Vec<u8>) {
+                #[cfg(target_endian = "little")]
+                if $width > 1 {
+                    // SAFETY: f32/f64/i64/u32 have no padding and little-endian matches wire order.
+                    let raw = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * $width) };
+                    out.extend_from_slice(raw);
+                    return;
+                }
                 out.reserve(v.len() * $width);
                 for &$x in v {
                     out.extend_from_slice(&$enc);
                 }
             }
             fn extend(out: &mut Vec<Self>, b: &[u8]) {
+                #[cfg(target_endian = "little")]
+                if $width > 1 {
+                    let n = b.len() / $width;
+                    if n == 0 {
+                        return;
+                    }
+                    out.reserve(n);
+                    let start = out.len();
+                    // SAFETY: `out` has capacity for `n` elements of `Self`, `b` holds `n * $width` bytes,
+                    // and `copy_nonoverlapping` handles arbitrary source alignment.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            b.as_ptr(),
+                            out.as_mut_ptr().add(start).cast::<u8>(),
+                            n * $width,
+                        );
+                        out.set_len(start + n);
+                    }
+                    return;
+                }
                 out.extend(b.chunks_exact($width).map(|$c| $dec));
             }
         }

@@ -27,12 +27,56 @@ fn zigzag(x: i64) -> u64 {
     ((x as u64) << 1) ^ ((x >> 63) as u64)
 }
 
-fn put_varint(out: &mut Vec<u8>, mut x: u64) {
+#[inline]
+unsafe fn write_varint_unchecked(mut dst: *mut u8, mut x: u64) -> *mut u8 {
+    // Fast path for regular sensor deltas (< 128 -> 1 byte, < 16384 -> 2 bytes)
     while x >= 0x80 {
-        out.push(x as u8 | 0x80);
+        unsafe {
+            *dst = (x as u8) | 0x80;
+            dst = dst.add(1);
+        }
         x >>= 7;
     }
-    out.push(x as u8);
+    unsafe {
+        *dst = x as u8;
+        dst.add(1)
+    }
+}
+
+fn encode_varints_i64(ts: &[i64], out: &mut Vec<u8>) {
+    let mut prev = 0i64;
+    for chunk in ts.chunks(1024) {
+        out.reserve(chunk.len() * 10);
+        let start = out.len();
+        // SAFETY: `out` has at least `chunk.len() * 10` spare bytes, and each LEB128 u64 is at most 10 bytes.
+        unsafe {
+            let base = out.as_mut_ptr().add(start);
+            let mut p = base;
+            for &t in chunk {
+                p = write_varint_unchecked(p, zigzag(t.wrapping_sub(prev)));
+                prev = t;
+            }
+            out.set_len(start + p.offset_from(base) as usize);
+        }
+    }
+}
+
+fn encode_varints_u64(ids: &[u64], out: &mut Vec<u8>) {
+    let mut prev = 0u64;
+    for chunk in ids.chunks(1024) {
+        out.reserve(chunk.len() * 10);
+        let start = out.len();
+        // SAFETY: `out` has at least `chunk.len() * 10` spare bytes, and each LEB128 u64 is at most 10 bytes.
+        unsafe {
+            let base = out.as_mut_ptr().add(start);
+            let mut p = base;
+            for &x in chunk {
+                p = write_varint_unchecked(p, zigzag(x.wrapping_sub(prev) as i64));
+                prev = x;
+            }
+            out.set_len(start + p.offset_from(base) as usize);
+        }
+    }
 }
 
 /// Tile width for L1D-resident byte-plane transpose: 1024 values * 8 planes = 8 KiB, with a 64-byte pad per row so
@@ -40,7 +84,7 @@ fn put_varint(out: &mut Vec<u8>, mut x: u64) {
 const TILE: usize = 1024;
 const TILE_STRIDE: usize = TILE + 64;
 
-fn transpose4<T: Copy>(src: &[T], out: &mut [u8], to_le: impl Fn(T) -> [u8; 4]) {
+fn transpose4<T: Copy>(src: &[T], out: &mut [std::mem::MaybeUninit<u8>], to_le: impl Fn(T) -> [u8; 4]) {
     let n = src.len();
     let mut tile = [[0u8; TILE_STRIDE]; 4];
     let mut i0 = 0;
@@ -56,13 +100,16 @@ fn transpose4<T: Copy>(src: &[T], out: &mut [u8], to_le: impl Fn(T) -> [u8; 4]) 
             t3[j] = b[3];
         }
         for (plane, row) in tile.iter().enumerate() {
-            out[plane * n + i0..plane * n + i0 + m].copy_from_slice(&row[..m]);
+            let dst = &mut out[plane * n + i0..plane * n + i0 + m];
+            for (d, &b) in dst.iter_mut().zip(&row[..m]) {
+                d.write(b);
+            }
         }
         i0 += m;
     }
 }
 
-fn transpose8<T: Copy>(src: &[T], out: &mut [u8], to_le: impl Fn(T) -> [u8; 8]) {
+fn transpose8<T: Copy>(src: &[T], out: &mut [std::mem::MaybeUninit<u8>], to_le: impl Fn(T) -> [u8; 8]) {
     let n = src.len();
     let mut tile = [[0u8; TILE_STRIDE]; 8];
     let mut i0 = 0;
@@ -82,7 +129,10 @@ fn transpose8<T: Copy>(src: &[T], out: &mut [u8], to_le: impl Fn(T) -> [u8; 8]) 
             t7[j] = b[7];
         }
         for (plane, row) in tile.iter().enumerate() {
-            out[plane * n + i0..plane * n + i0 + m].copy_from_slice(&row[..m]);
+            let dst = &mut out[plane * n + i0..plane * n + i0 + m];
+            for (d, &b) in dst.iter_mut().zip(&row[..m]) {
+                d.write(b);
+            }
         }
         i0 += m;
     }
@@ -101,20 +151,17 @@ pub(crate) fn reshape(
     out: &mut Vec<u8>,
 ) {
     let n = end - start;
-    let mut prev = 0i64;
-    for &t in &ts[start..end] {
-        put_varint(out, zigzag(t.wrapping_sub(prev)));
-        prev = t;
-    }
+    encode_varints_i64(&ts[start..end], out);
     if n > 0 {
         let w = values.value_type().wire_width();
+        let bytes = n * w;
         let base = out.len();
-        out.resize(base + n * w, 0);
-        let dst = &mut out[base..base + n * w];
+        out.reserve(bytes);
+        let dst = &mut out.spare_capacity_mut()[..bytes];
         match values {
             ValuesRef::Bool(v) => {
                 for (d, &x) in dst.iter_mut().zip(&v[start..end]) {
-                    *d = x as u8;
+                    d.write(x as u8);
                 }
             }
             ValuesRef::Float32(v) => transpose4(&v[start..end], dst, f32::to_le_bytes),
@@ -122,6 +169,8 @@ pub(crate) fn reshape(
             ValuesRef::Float64(v) => transpose8(&v[start..end], dst, f64::to_le_bytes),
             ValuesRef::Int64(v) => transpose8(&v[start..end], dst, i64::to_le_bytes),
         }
+        // SAFETY: every element of `dst[..bytes]` was initialized above via `MaybeUninit::write`.
+        unsafe { out.set_len(base + bytes) };
     }
     if let Some(v) = valid {
         debug_assert_eq!(start % 8, 0);
@@ -130,17 +179,21 @@ pub(crate) fn reshape(
     if let Some(s) = series {
         // protocol 11: the wrapping 64-bit difference, so a jump across 2^32 or from 0 to u64::MAX - 1 stays
         // a delta of at most 10 varint bytes
-        let mut prev = 0u64;
-        for &x in &s[start..end] {
-            put_varint(out, zigzag(x.wrapping_sub(prev) as i64));
-            prev = x;
-        }
+        encode_varints_u64(&s[start..end], out);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn put_varint(out: &mut Vec<u8>, mut x: u64) {
+        while x >= 0x80 {
+            out.push(x as u8 | 0x80);
+            x >>= 7;
+        }
+        out.push(x as u8);
+    }
 
     fn unzigzag(z: u64) -> i64 {
         (z >> 1) as i64 ^ -((z & 1) as i64)

@@ -131,7 +131,7 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `storage.disks` | `--disk` | list | unset | The disks of a cluster node, PATH[:CLASS] each (nvme, ssd or hdd; comma-separated; each initialised with tsdb disk init; ':' in the final path component separates :CLASS). |
 | `storage.tiers` | `--tier` | list | unset | The stores of the single-server tier, PATH[:CLASS] each: checked against TIERS at start (never adds a store; a mismatch refuses to start). |
 | `storage.tier.cache` | `--tier-cache-mb` | size (plain: MiB) | unset | Memory of the single-server tier's decoded granule cache. Default: a tenth of the RAM. |
-| `server.listen` | `--listen` | string | 127.0.0.1 | The address clients connect to (there is no TLS: a trusted interface). |
+| `server.listen` | `--listen` | string | 127.0.0.1 | The address clients connect to. Without TLS configured, bind to a trusted interface only. |
 | `server.port` | `--port` | integer | 7070 | The client port; 0 lets the kernel choose (see server.port.file). |
 | `server.port.file` | `--port-file` | string | unset | A file that tsdbd writes, once it serves, with "PORT PID" (and the metrics port), for a launcher to read. |
 | `server.workers` | `--workers` | integer | unset | Worker threads. Default: the number of CPUs. |
@@ -140,6 +140,12 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `server.send.timeout` | `--send-timeout` | duration (plain: s) | 60s | Close a connection whose reader takes no reply for this long. |
 | `server.frame.timeout` | `--frame-timeout` | duration (plain: s) | 60s | Close a connection that stops in the middle of a request. |
 | `server.max.request.memory` | `--max-request-memory` | size (plain: MiB) | unset | Memory all requests in flight may hold. Default: an eighth of the RAM, at least 1G. |
+| `tls.cert` | `--tls-cert` | string | unset | Server certificate chain PEM file. Enables TLS on server.port (requires tls.key). |
+| `tls.key` | `--tls-key` | string | unset | Server private key PEM file (requires tls.cert). |
+| `tls.ca` | `--tls-ca` | string | unset | CA bundle PEM file for verifying client certificates (mTLS; required when tls.client.auth is optional or require). |
+| `tls.client.auth` | `--tls-client-auth` | none,optional,require | none | Client certificate verification mode on TLS connections: none, optional, or require (strict mTLS). |
+| `tls.sni` | `--tls-sni` | list | unset | Additional SNI certificates as HOST=CERT:KEY entries (exact host or *.suffix wildcard; comma-separated). |
+| `tls.min.version` | `--tls-min-version` | 1.2,1.3 | 1.2 | Minimum TLS protocol version on the client port: 1.2 or 1.3. |
 | `auth.enabled` | `--no-auth` (when false) | boolean | true | false: no login, every client may read and write every series, the user admin operations are refused. A trusted network only. |
 | `auth.login.timeout` | `--login-timeout` | duration (plain: s) | 10s | Close a connection that has not logged in within this time. |
 | `wal.sync` | `--wal-sync-ms` | duration (plain: ms) | 0 | 0: every write returns after its own fsync (shared by concurrent writers); a time: sync that often and bound the loss of a power cut to it; -1: no WAL. |

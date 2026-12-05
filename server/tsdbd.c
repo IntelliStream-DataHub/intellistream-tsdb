@@ -120,6 +120,7 @@
 #include "metrics.h"
 #include "creport.h"
 #include "auth.h"
+#include "tls.h"
 #include "tenants.h"
 #include "usagelog.h"
 #include "cluster.h"
@@ -383,6 +384,7 @@ typedef struct conn {
     struct plr_conn *rdma;
     struct pl_transport *rdma_tr;
     int rdma_fd;
+    tsdb_tls_conn *tls; /* non-NULL on TLS-enabled client port (event-loop thread only) */
     uint8_t rdma_token[TSDB_RDMA_TOKEN_LEN];
     uint8_t rdma_probe[TSDB_RDMA_PROBE_LEN];
     uint8_t rdma_ready_buf[TSDB_RDMA_PROBE_LEN];
@@ -4068,10 +4070,10 @@ static void handle_op(req *r)
                 v = theirs;
         }
         atomic_store(&c->proto, v);
-        uint8_t h[64]; /* the version, then whether login is required and how (version 12) */
+        uint8_t h[96]; /* the version, then whether login is required and how (version 12) */
         memcpy(h, &v, 4);
-        size_t hl = 4 + auth_hello(h + 4);
-        if (client_rdma_npools > 0) {
+        size_t hl = 4 + auth_hello_ex(h + 4, a->tls_plus);
+        if (client_rdma_npools > 0 && !a->tls_plus) {
             uint16_t hf;
             memcpy(&hf, h + 4, 2);
             hf |= TSDB_HELLO_RDMA;
@@ -6492,7 +6494,7 @@ static void rdma_rearm(conn *c)
 #endif
 }
 
-static bool submit_recv(conn *c);
+static int submit_recv(conn *c);
 
 #define RDMA_DRAIN_MAX 16
 static void rdma_step(conn *c)
@@ -6536,10 +6538,13 @@ static void rdma_step(conn *c)
                 c->rdma_ready_off += (uint8_t)w;
                 if (c->rdma_ready_off == TSDB_RDMA_PROBE_LEN) {
                     c->rdma_ready = true;
-                    if (!submit_recv(c)) {
+                    int sr = submit_recv(c);
+                    if (sr == 0) {
                         conn_close(c);
                         return;
                     }
+                    if (sr < 0)
+                        return;
                 }
             } else if (w < 0 && errno == EINTR) {
                 continue;
@@ -6670,6 +6675,8 @@ static bool rdma_activate(conn *c, struct plr_conn *pr)
 }
 
 static size_t pre_queued(const conn *c);
+static tsdb_tls_ctx *g_tls;
+static bool tls_pump_in(conn *c);
 
 /* Bytes to pass to recv()/io_uring_prep_recv(): cap to the exact remainder of a large (> IN_KEEP) frame
  * so a larger rx_pool slab never pulls bytes from the next pipelined frame and breaks zero-copy handoff. */
@@ -6689,22 +6696,68 @@ static size_t recv_room(const conn *c)
     return room;
 }
 
-static bool submit_recv(conn *c)
+/* Arms the next recv (or drains buffered TLS plaintext first).
+ * Returns: 1 = ok (c is alive), 0 = error (c is alive; caller must call conn_close(c)),
+ * -1 = c was already closed (and possibly freed) or marked eof-draining by tls_pump_in; caller MUST NOT touch c. */
+static int submit_recv(conn *c)
 {
     if (c->recv_inflight || c->closed || c->eof || c->parked)
-        return true;
+        return 1;
     if (c->rdma_hold || (c->rdma_active && !c->rdma_ready)) {
         c->held = true;
-        return true;
+        return 1;
     }
     if (c->q_bytes > PIPE_CAP || c->q_multi >= MULTI_QUEUED ||
         (!atomic_load(&c->authed) && (c->auth_hold || pre_queued(c) >= 2))) {
         c->held = true;
-        return true; /* on_wake resumes it as its requests run */
+        return 1; /* on_wake resumes it as its requests run */
     }
     if (c->q_head && atomic_load_explicit(&req_mem.held, memory_order_relaxed) > req_budget) {
         park(c, false); /* its requests waiting are memory enough: read again once memory frees */
-        return true;
+        return 1;
+    }
+    if (__builtin_expect(c->tls != NULL, 0)) {
+        /* Drain any records already buffered inside OpenSSL before arming another raw socket recv. */
+        if (tsdb_tls_handshake_done(c->tls) && tsdb_tls_has_pending_in(c->tls)) {
+            if (!tls_pump_in(c))
+                return -1; /* tls_pump_in already closed (and may have freed) c or marked eof-draining */
+            if (c->recv_inflight || c->closed || c->eof || c->parked)
+                return 1;
+            if (c->q_bytes > PIPE_CAP || c->q_multi >= MULTI_QUEUED ||
+                (!atomic_load(&c->authed) && (c->auth_hold || pre_queued(c) >= 2))) {
+                c->held = true;
+                return 1;
+            }
+            if (c->q_head && atomic_load_explicit(&req_mem.held, memory_order_relaxed) > req_budget) {
+                park(c, false);
+                return 1;
+            }
+        }
+        if (c->held) {
+            c->held = false;
+            if (c->frame_t0)
+                c->frame_t0 = mono_s();
+        }
+        c->recv_inflight = true;
+        if (io == IO_EPOLL) {
+            atomic_store_explicit(&c->recv_armed, true, memory_order_release);
+            ep_want(c);
+            return 1;
+        }
+#ifndef TSDBD_NO_URING
+        struct io_uring_sqe *sqe = sqe_get();
+        if (!sqe) {
+            c->recv_inflight = false;
+            sqe_log_exhausted("recv");
+            return 0;
+        }
+        size_t enc_cap = 0;
+        uint8_t *enc_buf = tsdb_tls_enc_in_buf(c->tls, &enc_cap);
+        atomic_store_explicit(&c->recv_armed, true, memory_order_release);
+        io_uring_prep_recv(sqe, c->fd, enc_buf, enc_cap, 0);
+        io_uring_sqe_set_data(sqe, &c->recv_ev);
+#endif
+        return 1;
     }
     in_shrink(c);
     size_t want = RECV_MIN_FREE;
@@ -6716,7 +6769,7 @@ static bool submit_recv(conn *c)
         want = 4 + (size_t)flen > IN_KEEP || rest < want ? rest : want;
     }
     if (in_reserve(c, want) != 0)
-        return true;
+        return 1;
     in_account(c);
     if (c->held) { /* the wait was the server's: the client gets the whole deadline again */
         c->held = false;
@@ -6727,31 +6780,94 @@ static bool submit_recv(conn *c)
     if (c->rdma_active) {
         atomic_store_explicit(&c->recv_armed, true, memory_order_release);
         rdma_queue_ready(c);
-        return true;
+        return 1;
     }
     if (io == IO_EPOLL) {
         atomic_store_explicit(&c->recv_armed, true, memory_order_release);
         ep_want(c);
-        return true;
+        return 1;
     }
 #ifndef TSDBD_NO_URING
     struct io_uring_sqe *sqe = sqe_get();
     if (!sqe) {
         c->recv_inflight = false;
         sqe_log_exhausted("recv");
-        return false;
+        return 0;
     }
     atomic_store_explicit(&c->recv_armed, true, memory_order_release);
     io_uring_prep_recv(sqe, c->fd, c->in.p + c->in_pad + c->in.len, recv_room(c), 0);
     io_uring_sqe_set_data(sqe, &c->recv_ev);
 #endif
-    return true;
+    return 1;
 }
 
 static bool submit_send(conn *c)
 {
     if (c->send_inflight || c->closed)
         return true;
+    if (__builtin_expect(c->tls != NULL, 0)) {
+        if (tsdb_tls_handshake_done(c->tls) && !tsdb_tls_has_pending_out(c->tls)) {
+            if (c->sent == c->sending.len) {
+                pthread_mutex_lock(&c->lock);
+                if (c->out.len > 0) {
+                    buf t = c->sending;
+                    c->sending = c->out;
+                    c->out = t;
+                    c->out.len = 0;
+                } else {
+                    c->sending.len = 0;
+                }
+                c->notified = false;
+                c->tx_loop = c->sending.len > 0;
+                atomic_store_explicit(&c->out_pending, false, memory_order_relaxed);
+                if (c->out_waiters > 0)
+                    pthread_cond_broadcast(&c->cv);
+                pthread_mutex_unlock(&c->lock);
+                c->sent = 0;
+            }
+            if (c->sent < c->sending.len) {
+                /* Encrypt up to 256 KiB per send batch so huge replies stream with bounded ciphertext memory. */
+                size_t left = c->sending.len - c->sent;
+                size_t chunk = left > (256u << 10) ? (256u << 10) : left;
+                ssize_t w = tsdb_tls_write(c->tls, c->sending.p + c->sent, chunk);
+                if (w > 0)
+                    c->sent += (size_t)w;
+                else if (w == TSDB_TLS_ERR)
+                    return false;
+            }
+        }
+        if (tsdb_tls_drain_wbio(c->tls) != 0)
+            return false;
+        size_t out_len = 0;
+        const uint8_t *out_ptr = tsdb_tls_enc_out_ptr(c->tls, &out_len);
+        (void)out_ptr; /* unused when TSDBD_NO_URING */
+        if (out_len == 0) {
+            if (c->sent == c->sending.len)
+                buf_shrink(&c->sending);
+            return true;
+        }
+        c->send_inflight = true;
+        if (!c->tx_win) {
+            c->tx_win = true;
+            c->tx_t0 = mono_ms();
+            c->tx_base = -1;
+        }
+        if (io == IO_EPOLL) {
+            ep_want(c);
+            return true;
+        }
+#ifndef TSDBD_NO_URING
+        struct io_uring_sqe *sqe = sqe_get();
+        if (!sqe) {
+            c->send_inflight = false;
+            sqe_log_exhausted("send");
+            return false;
+        }
+        io_uring_prep_send(sqe, c->fd, out_ptr, out_len, MSG_NOSIGNAL);
+        io_uring_sqe_set_data(sqe, &c->send_ev);
+#endif
+        return true;
+    }
     if (c->sent == c->sending.len) {
         struct plr_conn *activate_rdma = NULL;
         /* take whatever the worker produced since the last send */
@@ -6897,6 +7013,10 @@ static void conn_free(conn *c)
         plr_conn_free(c->pending_rdma);
         c->pending_rdma = NULL;
     }
+    if (c->tls) {
+        tsdb_tls_conn_free(c->tls);
+        c->tls = NULL;
+    }
     if (io == IO_EPOLL && (size_t)c->fd < fd_conn_cap)
         fd_conn[c->fd] = NULL; /* before close: the number may come back for the next connection */
     close(c->fd);
@@ -6951,7 +7071,8 @@ static void conn_close(conn *c)
 /* After the client's end of stream: close once every request has been answered. */
 static void finish_if_drained(conn *c)
 {
-    if (c->eof && !c->closed && !c->busy && !c->q_head && !c->send_inflight)
+    if (c->eof && !c->closed && !c->busy && !c->q_head && !c->send_inflight &&
+        (!c->tls || (c->sent == c->sending.len && !tsdb_tls_has_pending_out(c->tls))))
         conn_close(c);
 }
 
@@ -7121,7 +7242,7 @@ static int parse(conn *c)
             c->auth_hold = true; /* what follows is read as the login's outcome allows */
             break;
         }
-        if (r->op == TSDB_OP_RDMA_UPGRADE && !c->rdma_active) {
+        if (r->op == TSDB_OP_RDMA_UPGRADE && !c->rdma_active && !c->tls) {
             c->rdma_hold = true; /* hold TCP recv until RDMA_UPGRADE reply finishes or fails */
             break;
         }
@@ -7157,6 +7278,113 @@ static int pre_reparse(conn *c)
     return pr;
 }
 
+/* Pumps TLS handshake and decrypted plaintext from c->tls into c->in / parse() / dispatch().
+ * Returns true if the connection remains open, false if it was closed or marked eof-draining for an alert. */
+static bool tls_pump_in(conn *c)
+{
+    if (!tsdb_tls_handshake_done(c->tls)) {
+        int hr = tsdb_tls_handshake(c->tls);
+        if (hr == TSDB_TLS_ERR) {
+            if (getenv("TSDBD_DEBUG")) {
+                char te[256];
+                tsdb_tls_last_error(te, sizeof te);
+                fprintf(stderr, "tsdbd: connection %d: TLS handshake failed: %s\n", c->fd, te);
+            }
+            /* Flush any TLS alert OpenSSL queued into wbio before closing. */
+            c->eof = true;
+            atomic_store_explicit(&c->peer_eof, true, memory_order_release);
+            if (!submit_send(c)) {
+                conn_close(c);
+                return false;
+            }
+            finish_if_drained(c);
+            return false;
+        }
+        if (!submit_send(c)) {
+            conn_close(c);
+            return false;
+        }
+        if (hr != TSDB_TLS_OK)
+            return true;
+        const uint8_t *cb = NULL;
+        size_t cbl = tsdb_tls_channel_binding(c->tls, &cb);
+        auth_conn_set_tls_cb(&c->auth, cb, cbl);
+    }
+    while (!c->closed && !c->eof && !c->parked) {
+        if (c->q_bytes > PIPE_CAP || c->q_multi >= MULTI_QUEUED ||
+            (!atomic_load(&c->authed) && (c->auth_hold || pre_queued(c) >= 2))) {
+            c->held = true;
+            break;
+        }
+        if (c->q_head && atomic_load_explicit(&req_mem.held, memory_order_relaxed) > req_budget) {
+            park(c, false);
+            break;
+        }
+        in_shrink(c);
+        size_t want = RECV_MIN_FREE;
+        uint32_t flen;
+        if (c->in.len >= 4 && (memcpy(&flen, c->in.p + c->in_pad, 4), 4 + (size_t)flen > c->in.len)) {
+            size_t rest = 4 + (size_t)flen - c->in.len;
+            want = 4 + (size_t)flen > IN_KEEP || rest < want ? rest : want;
+        }
+        if (in_reserve(c, want) != 0)
+            break;
+        in_account(c);
+        size_t room = recv_room(c);
+        ssize_t n = tsdb_tls_read(c->tls, c->in.p + c->in_pad + c->in.len, room);
+        if (!c->send_inflight && tsdb_tls_has_pending_out(c->tls)) {
+            if (!submit_send(c)) {
+                conn_close(c);
+                return false;
+            }
+        }
+        if (n > 0) {
+            c->in.len += (size_t)n;
+            int pr = parse(c);
+            if (pr < 0) {
+                if (getenv("TSDBD_DEBUG"))
+                    fprintf(stderr, "tsdbd: connection %d: protocol error\n", c->fd);
+                conn_close(c);
+                return false;
+            }
+            if (pr > 0) {
+                park(c, true);
+                break;
+            }
+            in_shrink(c);
+            dispatch(c);
+            if (pre_reparse(c) < 0) {
+                conn_close(c);
+                return false;
+            }
+            continue;
+        }
+        if (n == 0) {
+            c->eof = true;
+            atomic_store_explicit(&c->peer_eof, true, memory_order_release);
+            finish_if_drained(c);
+            return false; /* c may have been freed by finish_if_drained; never read c after this */
+        }
+        if (n == TSDB_TLS_WANT_READ || n == TSDB_TLS_WANT_WRITE)
+            break;
+        /* TLS record / protocol error: flush any alert and close. */
+        if (getenv("TSDBD_DEBUG")) {
+            char te[256];
+            tsdb_tls_last_error(te, sizeof te);
+            fprintf(stderr, "tsdbd: connection %d: TLS read error: %s\n", c->fd, te);
+        }
+        c->eof = true;
+        atomic_store_explicit(&c->peer_eof, true, memory_order_release);
+        if (!submit_send(c)) {
+            conn_close(c);
+            return false;
+        }
+        finish_if_drained(c);
+        return false;
+    }
+    return true;
+}
+
 /* A recv finished: res bytes arrived (0: end of stream), or -errno. */
 static void on_recv(conn *c, ssize_t res)
 {
@@ -7176,6 +7404,17 @@ static void on_recv(conn *c, ssize_t res)
         conn_close(c);
         return;
     }
+    if (__builtin_expect(c->tls != NULL, 0)) {
+        if (tsdb_tls_feed_enc_in(c->tls, (size_t)res) != 0) {
+            conn_close(c);
+            return;
+        }
+        if (!tls_pump_in(c))
+            return;
+        if (submit_recv(c) == 0)
+            conn_close(c);
+        return;
+    }
     c->in.len += (size_t)res;
     int pr = parse(c);
     if (pr < 0) {
@@ -7192,7 +7431,7 @@ static void on_recv(conn *c, ssize_t res)
         conn_close(c);
         return;
     }
-    if (!submit_recv(c))
+    if (submit_recv(c) == 0)
         conn_close(c);
 }
 
@@ -7212,7 +7451,7 @@ static void unpark_some(void)
             if (pr > 0)
                 park(c, true);
             dispatch(c);
-            if (!submit_recv(c))
+            if (submit_recv(c) == 0)
                 conn_close(c);
         }
         if (end)
@@ -7270,7 +7509,8 @@ static void on_tick(void)
             if (c->frame_t0)
                 c->frame_t0 += stall;
         }
-        if (!c->closed && !atomic_load(&c->authed) && now - c->t_open >= login_timeout_s) {
+        if (!c->closed && (!atomic_load(&c->authed) || (c->tls && !tsdb_tls_handshake_done(c->tls))) &&
+            now - c->t_open >= login_timeout_s) {
             if (login_logged != now) {
                 login_logged = now;
                 fprintf(stderr, "tsdbd: connection closed: not logged in after %d s\n", login_timeout_s);
@@ -7332,7 +7572,10 @@ static void on_send(conn *c, ssize_t res)
         conn_close(c);
         return;
     }
-    c->sent += (size_t)res;
+    if (__builtin_expect(c->tls != NULL, 0))
+        tsdb_tls_enc_out_advance(c->tls, (size_t)res);
+    else
+        c->sent += (size_t)res;
     atomic_fetch_add_explicit(&c->tx_total, (int64_t)res, memory_order_relaxed);
     if (!submit_send(c)) {
         conn_close(c);
@@ -7408,13 +7651,27 @@ static void on_accept(int fd)
     auth_conn_init(&c->auth);
     atomic_store(&c->authed, c->auth.state == AS_IN); /* --no-auth: logged in from the start */
     c->t_open = mono_s();
+    if (g_tls) {
+        c->tls = tsdb_tls_conn_new(g_tls);
+        if (!c->tls) {
+            pthread_mutex_destroy(&c->lock);
+            pthread_cond_destroy(&c->cv);
+            auth_conn_free(&c->auth);
+            if (io == IO_EPOLL && (size_t)fd < fd_conn_cap)
+                fd_conn[fd] = NULL;
+            free(c);
+            drop_new_conn(fd, "TLS connection", ENOMEM);
+            return;
+        }
+        atomic_store_explicit(&c->no_direct_send, true, memory_order_release);
+    }
     c->next = conns;
     if (conns)
         conns->prev = c;
     conns = c;
     nconns++;
     metrics_conn_opened();
-    if (!submit_recv(c))
+    if (submit_recv(c) == 0)
         conn_close(c);
 }
 
@@ -7491,10 +7748,13 @@ static void take_notes(void)
                 conn_close(c);
                 continue;
             }
-            if (!submit_recv(c)) { /* its pipeline may have room again */
+            int sr = submit_recv(c); /* its pipeline may have room again */
+            if (sr == 0) {
                 conn_close(c);
                 continue;
             }
+            if (sr < 0)
+                continue; /* tls_pump_in already closed (and possibly freed) or marked eof-draining */
         }
         finish_if_drained(c);
     }
@@ -7659,8 +7919,15 @@ static void ep_round(void)
             ready_tail = NULL;
         nready--;
         for (int iter = 0; iter < EP_DRAIN_MAX && !c->dead && !c->rdma_active && c->recv_inflight && c->readable; iter++) {
-            size_t room = recv_room(c);
-            ssize_t r = recv(c->fd, c->in.p + c->in_pad + c->in.len, room, MSG_DONTWAIT);
+            size_t room;
+            uint8_t *dst;
+            if (__builtin_expect(c->tls != NULL, 0)) {
+                dst = tsdb_tls_enc_in_buf(c->tls, &room);
+            } else {
+                room = recv_room(c);
+                dst = c->in.p + c->in_pad + c->in.len;
+            }
+            ssize_t r = recv(c->fd, dst, room, MSG_DONTWAIT);
             int err = errno;
             if (r < 0 && (err == EAGAIN || err == EWOULDBLOCK)) {
                 c->readable = false;
@@ -7673,7 +7940,15 @@ static void ep_round(void)
             on_recv(c, r < 0 ? -err : r);
         }
         for (int iter = 0; iter < EP_DRAIN_MAX && !c->dead && !c->rdma_active && c->send_inflight && c->writable; iter++) {
-            ssize_t r = send(c->fd, c->sending.p + c->sent, c->sending.len - c->sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+            size_t slen;
+            const uint8_t *src;
+            if (__builtin_expect(c->tls != NULL, 0)) {
+                src = tsdb_tls_enc_out_ptr(c->tls, &slen);
+            } else {
+                src = c->sending.p + c->sent;
+                slen = c->sending.len - c->sent;
+            }
+            ssize_t r = send(c->fd, src, slen, MSG_NOSIGNAL | MSG_DONTWAIT);
             int err = errno;
             if (r < 0 && (err == EAGAIN || err == EWOULDBLOCK)) {
                 c->writable = false;
@@ -8421,6 +8696,12 @@ int main(int argc, char **argv)
                                    {"compat", no_argument, 0, 0x12d},
                                    {"no-auth", no_argument, 0, 'A'},
                                    {"login-timeout", required_argument, 0, 'O'},
+                                   {"tls-cert", required_argument, 0, 0x138},
+                                   {"tls-key", required_argument, 0, 0x139},
+                                   {"tls-ca", required_argument, 0, 0x13a},
+                                   {"tls-client-auth", required_argument, 0, 0x13b},
+                                   {"tls-sni", required_argument, 0, 0x13c},
+                                   {"tls-min-version", required_argument, 0, 0x13d},
                                    {"exit-with-parent", optional_argument, 0, 'E'},
                                    {"health-domain", required_argument, 0, 0x100},
                                    {"no-stats", no_argument, 0, 0x101},
@@ -8508,6 +8789,12 @@ int main(int argc, char **argv)
     const char *metrics_addr = NULL, *tenants_file = NULL, *usage_log_dir = NULL;
     int tenants_settle = 30, usage_log_interval_s = 0;
     bool usage_log_events = true;
+    const char *tls_cert = NULL, *tls_key = NULL, *tls_ca = NULL;
+    int tls_client_auth = TSDB_TLS_CLIENT_NONE, tls_min_version = TSDB_TLS_MIN_1_2;
+    int tls_client_auth_set = 0, tls_min_version_set = 0;
+    tsdb_tls_sni_spec *tls_sni = NULL;
+    char **tls_sni_bufs = NULL;
+    size_t tls_nsni = 0, tls_sni_cap = 0;
     long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page > 0 && (size_t)pages / 8 * (size_t)page > req_budget)
         req_budget = (size_t)pages / 8 * (size_t)page; /* 1024 MB slowed 32 connections loading at full speed */
@@ -8897,6 +9184,63 @@ int main(int argc, char **argv)
             }
             break;
         case 'O': login_timeout_s = (int)num_arg("login-timeout", optarg, 1, 86400); break;
+        case 0x138: tls_cert = optarg; break;
+        case 0x139: tls_key = optarg; break;
+        case 0x13a: tls_ca = optarg; break;
+        case 0x13b:
+            if (!strcmp(optarg, "none"))
+                tls_client_auth = TSDB_TLS_CLIENT_NONE;
+            else if (!strcmp(optarg, "optional"))
+                tls_client_auth = TSDB_TLS_CLIENT_OPTIONAL;
+            else if (!strcmp(optarg, "require"))
+                tls_client_auth = TSDB_TLS_CLIENT_REQUIRE;
+            else {
+                fprintf(stderr, "tsdbd: --tls-client-auth %s: expected none, optional or require\n", optarg);
+                return 2;
+            }
+            tls_client_auth_set = 1;
+            break;
+        case 0x13c: {
+            char *copy = strdup(optarg);
+            char *eq = copy ? strchr(copy, '=') : NULL;
+            char *colon = eq ? strrchr(eq + 1, ':') : NULL;
+            if (!copy || !eq || !colon || eq == copy || colon == eq + 1 || colon[1] == 0) {
+                fprintf(stderr, "tsdbd: --tls-sni '%s': expected HOST=CERT:KEY\n", optarg);
+                free(copy);
+                return 2;
+            }
+            *eq = 0;
+            *colon = 0;
+            if (tls_nsni == tls_sni_cap) {
+                size_t nc = tls_sni_cap ? tls_sni_cap * 2 : 8;
+                tsdb_tls_sni_spec *ns = realloc(tls_sni, nc * sizeof *ns);
+                char **nb = realloc(tls_sni_bufs, nc * sizeof *nb);
+                if (!ns || !nb) {
+                    free(copy);
+                    free(ns ? ns : tls_sni);
+                    free(nb ? nb : tls_sni_bufs);
+                    fprintf(stderr, "tsdbd: out of memory\n");
+                    return 1;
+                }
+                tls_sni = ns;
+                tls_sni_bufs = nb;
+                tls_sni_cap = nc;
+            }
+            tls_sni_bufs[tls_nsni] = copy;
+            tls_sni[tls_nsni++] = (tsdb_tls_sni_spec){.host = copy, .cert = eq + 1, .key = colon + 1};
+            break;
+        }
+        case 0x13d:
+            if (!strcmp(optarg, "1.2"))
+                tls_min_version = TSDB_TLS_MIN_1_2;
+            else if (!strcmp(optarg, "1.3"))
+                tls_min_version = TSDB_TLS_MIN_1_3;
+            else {
+                fprintf(stderr, "tsdbd: --tls-min-version %s: expected 1.2 or 1.3\n", optarg);
+                return 2;
+            }
+            tls_min_version_set = 1;
+            break;
         case 'X': req_budget = (size_t)num_arg("max-request-memory", optarg, 1, (long long)1 << 24) << 20; break;
         case 'I':
             if (strcmp(optarg, "auto") == 0)
@@ -8994,6 +9338,8 @@ int main(int argc, char **argv)
                         "             [--lttb-max-threshold 16777216]\n"
                         "             [--merge-idle-s 300|-1] [--flush-interval-ms 5000] [--buffer-rows 1048576] [--insert-zstd-level 0|-1|N]\n"
                         "             [--no-auth] [--login-timeout 10] [--exit-with-parent[=PID]]\n"
+                        "             [--tls-cert CERT --tls-key KEY [--tls-ca CA] [--tls-client-auth none|optional|require]\n"
+                        "              [--tls-sni HOST=CERT:KEY]... [--tls-min-version 1.2|1.3]]\n"
                         "             [--health-domain PREFIX]... [--no-stats] [--latest-cache BYTES]\n"
                         "             [--tenants FILE] [--tenants-settle 30]\n"
                         "             [--usage-log DIR [--usage-log-interval-s 60] [--no-usage-log-events]]\n"
@@ -9035,12 +9381,99 @@ int main(int argc, char **argv)
         free(tier_cfg_entries);
         return 2;
     }
+    if (tls_cert && !*tls_cert)
+        tls_cert = NULL;
+    if (tls_key && !*tls_key)
+        tls_key = NULL;
+    if (tls_ca && !*tls_ca)
+        tls_ca = NULL;
+    if ((tls_cert != NULL) != (tls_key != NULL)) {
+        fprintf(stderr, "tsdbd: --tls-cert and --tls-key must be given together\n");
+        free(disk_specs);
+        free(tier_cfg_entries);
+        for (size_t i = 0; i < tls_nsni; i++)
+            free(tls_sni_bufs[i]);
+        free(tls_sni_bufs);
+        free(tls_sni);
+        return 2;
+    }
+    if (!tls_cert && (tls_ca || tls_nsni > 0 || (tls_client_auth_set && tls_client_auth != TSDB_TLS_CLIENT_NONE) ||
+                      tls_min_version_set)) {
+        fprintf(stderr, "tsdbd: TLS options require --tls-cert and --tls-key\n");
+        free(disk_specs);
+        free(tier_cfg_entries);
+        for (size_t i = 0; i < tls_nsni; i++)
+            free(tls_sni_bufs[i]);
+        free(tls_sni_bufs);
+        free(tls_sni);
+        return 2;
+    }
+    if (tls_client_auth != TSDB_TLS_CLIENT_NONE && !tls_ca) {
+        fprintf(stderr, "tsdbd: --tls-client-auth %s requires --tls-ca\n",
+                tls_client_auth == TSDB_TLS_CLIENT_REQUIRE ? "require" : "optional");
+        free(disk_specs);
+        free(tier_cfg_entries);
+        for (size_t i = 0; i < tls_nsni; i++)
+            free(tls_sni_bufs[i]);
+        free(tls_sni_bufs);
+        free(tls_sni);
+        return 2;
+    }
+    if (tls_ca && !tls_client_auth_set) {
+        fprintf(stderr, "tsdbd: --tls-ca requires --tls-client-auth optional|require (or explicit --tls-client-auth none)\n");
+        free(disk_specs);
+        free(tier_cfg_entries);
+        for (size_t i = 0; i < tls_nsni; i++)
+            free(tls_sni_bufs[i]);
+        free(tls_sni_bufs);
+        free(tls_sni);
+        return 2;
+    }
     if (check_config) { /* the file and the command line are well-formed: what tsdbd would run with */
         cfg_print_effective(stdout, g_cfg.path ? &g_cfg : NULL, tsdbd_keys, TSDBD_NKEYS, orig_argc, orig_argv);
         free(disk_specs);
         free(tier_cfg_entries);
+        for (size_t i = 0; i < tls_nsni; i++)
+            free(tls_sni_bufs[i]);
+        free(tls_sni_bufs);
+        free(tls_sni);
         return 0;
     }
+    if (tls_cert) {
+        char terr[512];
+        tsdb_tls_config tcfg = {
+            .cert = tls_cert,
+            .key = tls_key,
+            .ca = tls_ca,
+            .client_auth = tls_client_auth,
+            .min_version = tls_min_version,
+            .sni = tls_sni,
+            .nsni = tls_nsni,
+        };
+        g_tls = tsdb_tls_ctx_new(&tcfg, terr, sizeof terr);
+        if (!g_tls) {
+            fprintf(stderr, "tsdbd: %s\n", terr);
+            free(disk_specs);
+            free(tier_cfg_entries);
+            for (size_t i = 0; i < tls_nsni; i++)
+                free(tls_sni_bufs[i]);
+            free(tls_sni_bufs);
+            free(tls_sni);
+            return 1;
+        }
+        fprintf(stderr, "tsdbd: TLS enabled (min TLS %s, client auth %s, %zu SNI cert%s)\n",
+                tls_min_version == TSDB_TLS_MIN_1_3 ? "1.3" : "1.2",
+                tls_client_auth == TSDB_TLS_CLIENT_REQUIRE ? "require" :
+                tls_client_auth == TSDB_TLS_CLIENT_OPTIONAL ? "optional" : "none",
+                tls_nsni, tls_nsni == 1 ? "" : "s");
+    }
+    for (size_t i = 0; i < tls_nsni; i++)
+        free(tls_sni_bufs[i]);
+    free(tls_sni_bufs);
+    free(tls_sni);
+    tls_sni_bufs = NULL;
+    tls_sni = NULL;
+    tls_nsni = 0;
 #ifdef TSDB_TEST_HOOKS
     /* Parse and validate mutant / test env hooks before opening the database or spawning background threads so an
      * unknown mutant name exits cleanly with status 2 under ASan/LSan and TSan. */
@@ -9880,6 +10313,10 @@ int main(int argc, char **argv)
         close(epfd);
     while (conns)
         conn_free(conns);
+    if (g_tls) {
+        tsdb_tls_ctx_free(g_tls);
+        g_tls = NULL;
+    }
     for (int i = 0; i < client_rdma_npools; i++)
         plr_pool_close(client_rdma_pools[i]);
     client_rdma_npools = 0;

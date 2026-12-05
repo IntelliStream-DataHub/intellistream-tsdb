@@ -17,9 +17,16 @@ import json, os, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # file names to take, in order of preference; the dual-licensed crates are used under MIT
-PREFER = ["LICENSE-MIT", "LICENSE.BSD-3-Clause", "LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"]
-# extra files inside a package: zstd-sys carries the C library, whose license is its own file
-EXTRA = {"zstd-sys": [("zstd/LICENSE", "the zstd C library inside zstd-sys")]}
+PREFER = ["LICENSE-MIT", "license-mit", "LICENSE-ISC", "LICENSE.BSD-3-Clause", "LICENSE", "LICENSE.md", "LICENSE.txt",
+          "LICENSE-APACHE", "license-apache-2.0", "COPYING"]
+# extra files inside a package: zstd-sys carries the C library, ring carries BoringSSL and other bits
+EXTRA = {
+    "zstd-sys": [("zstd/LICENSE", "the zstd C library inside zstd-sys")],
+    "ring": [
+        ("LICENSE-BoringSSL", "BoringSSL code inside ring"),
+        ("LICENSE-other-bits", "additional code inside ring"),
+    ],
+}
 
 HEADER_NETWORK = """\
 Third-party software in the tsdb Python wheel and source distribution
@@ -88,7 +95,7 @@ def linked(md):
             normal = any(k["kind"] is None for k in d["dep_kinds"])
             if normal and d["pkg"] not in proc:
                 todo.append(d["pkg"])
-    return sorted((pk[i] for i in seen if pk[i].get("source")), key=lambda p: p["name"])
+    return sorted((pk[i] for i in seen if pk[i].get("source")), key=lambda p: (p["name"], p["version"]))
 
 
 def text_of(path):

@@ -678,6 +678,18 @@ void auth_conn_init(auth_conn *a)
     a->last_id = TSDB_SID_NONE;
 }
 
+void auth_conn_set_tls_cb(auth_conn *a, const uint8_t *cb, size_t len)
+{
+    if (cb && len > 0 && len <= sizeof a->tls_cb) {
+        memcpy(a->tls_cb, cb, len);
+        a->tls_cb_len = (uint8_t)len;
+        a->tls_plus = true;
+    } else {
+        a->tls_plus = false;
+        a->tls_cb_len = 0;
+    }
+}
+
 static void scram_clear(auth_conn *a)
 {
     free(a->msg);
@@ -696,15 +708,28 @@ void auth_conn_free(auth_conn *a)
 
 /* ------------------------------------------------------------ SCRAM */
 
-size_t auth_hello(uint8_t *out)
+size_t auth_hello_ex(uint8_t *out, bool tls_plus)
 {
-    uint16_t flags = enabled ? TSDB_HELLO_AUTH : 0, n = 1;
-    size_t ml = strlen(TSDB_SCRAM_SHA256);
+    uint16_t flags = enabled ? TSDB_HELLO_AUTH : 0;
+    uint16_t n = tls_plus ? 2 : 1;
     memcpy(out, &flags, 2);
     memcpy(out + 2, &n, 2);
-    out[4] = (uint8_t)ml;
-    memcpy(out + 5, TSDB_SCRAM_SHA256, ml);
-    return 5 + ml;
+    size_t off = 4;
+    if (tls_plus) {
+        size_t pl = strlen(TSDB_SCRAM_SHA256_PLUS);
+        out[off++] = (uint8_t)pl;
+        memcpy(out + off, TSDB_SCRAM_SHA256_PLUS, pl);
+        off += pl;
+    }
+    size_t ml = strlen(TSDB_SCRAM_SHA256);
+    out[off++] = (uint8_t)ml;
+    memcpy(out + off, TSDB_SCRAM_SHA256, ml);
+    return off + ml;
+}
+
+size_t auth_hello(uint8_t *out)
+{
+    return auth_hello_ex(out, false);
 }
 
 /* A failed login: one log line a second at most, naming the user (if the name is one) and the peer; never a
@@ -775,13 +800,38 @@ int auth_scram_start(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out, s
     uint16_t cl;
     if (len < 3 || len < 1 + ml + 2 || (memcpy(&cl, p + 1 + ml, 2), len != 3 + ml + cl))
         return login_failed(a, peer, "malformed AUTH_START");
-    if (ml != strlen(TSDB_SCRAM_SHA256) || memcmp(p + 1, TSDB_SCRAM_SHA256, ml) != 0)
+    bool is_plus = ml == strlen(TSDB_SCRAM_SHA256_PLUS) && memcmp(p + 1, TSDB_SCRAM_SHA256_PLUS, ml) == 0;
+    bool is_plain = ml == strlen(TSDB_SCRAM_SHA256) && memcmp(p + 1, TSDB_SCRAM_SHA256, ml) == 0;
+    if (!is_plus && !is_plain)
         return login_failed(a, peer, "unknown mechanism");
+    if (is_plus && !a->tls_plus)
+        return login_failed(a, peer, "SCRAM-SHA-256-PLUS requires TLS");
     const char *m = (const char *)p + 3 + ml;
-    /* "n,," then client-first-message-bare "n=NAME,r=NONCE", nothing else (no a=, no extensions, no binding) */
-    if (cl < 8 || memcmp(m, "n,,n=", 5) != 0)
-        return login_failed(a, peer, "unsupported gs2 header");
-    const char *name = m + 5, *end = m + cl;
+    size_t gs2_len;
+    if (is_plus) {
+        /* RFC 5802 / RFC 5929: "p=tls-server-end-point,," then client-first-message-bare "n=NAME,r=NONCE" */
+        if (cl < 29 || memcmp(m, "p=tls-server-end-point,,n=", 26) != 0)
+            return login_failed(a, peer, "unsupported gs2 header");
+        gs2_len = 24;
+        a->using_plus = true;
+        a->gs2_y = false;
+    } else {
+        /* RFC 5802 §6: "n,," is always allowed; "y,," (client supports channel binding, believes server does not)
+         * MUST be refused when this server offered PLUS (downgrade attack), and accepted when it did not (e.g. a
+         * TLS-terminating proxy in front of a plaintext tsdbd). */
+        if (cl >= 8 && memcmp(m, "n,,n=", 5) == 0) {
+            gs2_len = 3;
+            a->using_plus = false;
+            a->gs2_y = false;
+        } else if (!a->tls_plus && cl >= 8 && memcmp(m, "y,,n=", 5) == 0) {
+            gs2_len = 3;
+            a->using_plus = false;
+            a->gs2_y = true;
+        } else {
+            return login_failed(a, peer, "unsupported gs2 header");
+        }
+    }
+    const char *name = m + gs2_len + 2, *end = m + cl;
     const char *comma = memchr(name, ',', (size_t)(end - name));
     if (!comma || !user_name_valid(name, (size_t)(comma - name)))
         return login_failed(a, peer, "malformed user name");
@@ -842,11 +892,11 @@ int auth_scram_start(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out, s
     memcpy(a->nonce + cnl, snb, strlen(snb));
     char sf[512];
     int sfl = snprintf(sf, sizeof sf, "r=%.*s,s=%s,i=%u", (int)a->nonce_len, a->nonce, b64salt, iter);
-    size_t bare = (size_t)cl - 3;
+    size_t bare = (size_t)cl - gs2_len;
     a->msg_len = bare + 1 + (size_t)sfl;
     if (sfl < 0 || (size_t)sfl >= sizeof sf || 2 + (size_t)sfl > cap || !(a->msg = malloc(a->msg_len)))
         return login_failed(a, peer, "out of memory");
-    memcpy(a->msg, m + 3, bare);
+    memcpy(a->msg, m + gs2_len, bare);
     a->msg[bare] = ',';
     memcpy(a->msg + bare + 1, sf, (size_t)sfl);
     *out_len = put_msg(out, sf, (size_t)sfl);
@@ -865,9 +915,24 @@ int auth_scram_continue(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out
     if (len < 2 || (memcpy(&fl, p, 2), len != 2u + fl))
         return login_failed(a, peer, "malformed AUTH_CONTINUE");
     const char *f = (const char *)p + 2, *end = f + fl;
-    /* c=biws (base64 of "n,,"), r=<both nonces>, p=<proof>: in that order, nothing else */
-    size_t pre = 9 + a->nonce_len;
-    if (fl < pre + 3 || memcmp(f, "c=biws,r=", 9) != 0 || memcmp(f + 9, a->nonce, a->nonce_len) != 0 ||
+    /* c=<base64(gs2-header || cb-data)>, r=<both nonces>, p=<proof>: in that order, nothing else */
+    char exp_c[tsdb_base64_len(24 + sizeof a->tls_cb) + 1];
+    if (a->using_plus) {
+        uint8_t raw[24 + sizeof a->tls_cb];
+        memcpy(raw, "p=tls-server-end-point,,", 24);
+        memcpy(raw + 24, a->tls_cb, a->tls_cb_len);
+        tsdb_base64_encode(raw, 24u + a->tls_cb_len, exp_c);
+    } else if (a->gs2_y) {
+        memcpy(exp_c, "eSws", 5); /* base64("y,,") */
+    } else {
+        memcpy(exp_c, "biws", 5); /* base64("n,,") */
+    }
+    size_t exp_cl = strlen(exp_c);
+    size_t pre = 2 + exp_cl + 3 + a->nonce_len;
+    if (fl < pre + 3 || memcmp(f, "c=", 2) != 0 ||
+        !tsdb_ct_equal((const uint8_t *)(f + 2), (const uint8_t *)exp_c, exp_cl) ||
+        memcmp(f + 2 + exp_cl, ",r=", 3) != 0 ||
+        memcmp(f + 2 + exp_cl + 3, a->nonce, a->nonce_len) != 0 ||
         memcmp(f + pre, ",p=", 3) != 0)
         return login_failed(a, peer, "malformed client-final-message");
     uint8_t proof[32];

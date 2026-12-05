@@ -24,9 +24,14 @@ test-hooks = []
 zstd = { version = "0.13", default-features = false }
 # batch calls (Pool, Db::*_many) run their queries and inserts on a thread pool
 rayon = "1"
-# login (SCRAM-SHA-256, design-auth.md A19): SHA-256 and HMAC; PBKDF2 is a loop over them in auth.rs
+# login (SCRAM-SHA-256 / SCRAM-SHA-256-PLUS, design-auth.md A19): SHA-256/384/512 and HMAC
 sha2 = { version = "0.10", default-features = false }
 hmac = "0.12"
+# TLS 1.2/1.3, mTLS and SNI (pure Rust, self-contained for Rust and Python wheels, Apache-2.0/MIT/ISC)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 
 # TCP keepalive options, which std does not expose
 [target.'cfg(unix)'.dependencies]

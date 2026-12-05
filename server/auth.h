@@ -52,6 +52,11 @@ typedef struct auth_conn {
     char nonce[320];
     size_t nonce_len;
     char name[USER_NAME_MAX + 1];
+    bool tls_plus;          /* connection carries TLS channel binding (tls-server-end-point) */
+    bool using_plus;        /* login in progress selected SCRAM-SHA-256-PLUS */
+    bool gs2_y;             /* login in progress sent GS2 header "y,," (valid only when !tls_plus) */
+    uint8_t tls_cb[64];     /* RFC 5929 tls-server-end-point digest of server leaf certificate */
+    uint8_t tls_cb_len;     /* 32 (SHA-256), 48 (SHA-384), or 64 (SHA-512) */
 } auth_conn;
 
 /* Opens USERS in dir. enabled: login is required (A13: no superuser refuses the start, with the message the design
@@ -84,10 +89,12 @@ void auth_shutdown(void);
 void auth_reload(void);
 
 void auth_conn_init(auth_conn *a);
+void auth_conn_set_tls_cb(auth_conn *a, const uint8_t *cb, size_t len);
 void auth_conn_free(auth_conn *a);
 
-/* HELLO's reply after the version: u16 flags, u16 n, n x (u8 len, mechanism). Returns its length (out >= 32). */
+/* HELLO's reply after the version: u16 flags, u16 n, n x (u8 len, mechanism). Returns its length (out >= 64). */
 size_t auth_hello(uint8_t *out);
+size_t auth_hello_ex(uint8_t *out, bool tls_plus);
 /* The SCRAM steps. 0 and the reply body (u16 len, message) in out, or TSDB_ERR_AUTH / TSDB_ERR_INVALID (the login
  * failed: state AS_FAILED). peer names the client in the log line of a failure. */
 int auth_scram_start(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out, size_t cap, size_t *out_len,

@@ -103,6 +103,9 @@ public final class TsdbClient implements AutoCloseable {
     private static final int KEEPALIVE_COUNT = 3;
 
     private SocketChannel ch;                    /* replaced when a MOVED sends the client to another node */
+    private TlsChannel tls;                      /* non-null when TLS is enabled */
+    private String targetHost;
+    private int targetPort;
     /* waits for the socket with a timeout; the channel is non-blocking (Selector here is the grant's) */
     private java.nio.channels.Selector selector;
     private SelectionKey key;
@@ -123,10 +126,12 @@ public final class TsdbClient implements AutoCloseable {
     private int zlevel = 1;                      /* zstd level of packed inserts; 0: plain arrays */
     private int serverVersion;                   /* from HELLO at connect */
     private final java.util.HashMap<String, Long> latestNames = new java.util.HashMap<>(); /* name -> id, latestByName */
-    private boolean loginRequired, scram;        /* from HELLO: the server asks for a login, and offers SCRAM */
+    private boolean loginRequired, scram, scramPlus; /* from HELLO: login required, SCRAM-SHA-256 / PLUS */
     private Compressor zstd;                     /* created at the first packed insert */
     private boolean noZstd;                      /* zstd-jni could not be loaded: send plain arrays */
     private byte[] raw = new byte[0];            /* the reshaped body of a packed frame */
+    private final Pack.Scratch packScratch = new Pack.Scratch();
+    private static final byte[] ZEROS = new byte[8];
     private long bytesSent;
 
     /* protocol 13: retry after UNAVAILABLE and MOVED. Every request frame is kept (copied as it is sent) until its
@@ -152,6 +157,7 @@ public final class TsdbClient implements AutoCloseable {
     private ConnectOptions opts = ConnectOptions.defaults();
     private List<String> nodes = List.of();
     private int nodeAt;
+    private int unackedLost; /* pipelined inserts lost when auto-reconnect replaced a broken socket */
 
     /** A request frame kept for a resend. */
     private static final class Kept {
@@ -177,8 +183,9 @@ public final class TsdbClient implements AutoCloseable {
         }
     }
 
-    private TsdbClient(SocketChannel ch, Duration requestTimeout) throws IOException {
+    private TsdbClient(SocketChannel ch, Duration requestTimeout, TlsChannel tls) throws IOException {
         this.ch = ch;
+        this.tls = tls;
         this.selector = java.nio.channels.Selector.open();
         try {
             ch.configureBlocking(false);
@@ -327,12 +334,22 @@ public final class TsdbClient implements AutoCloseable {
                 ch.socket().connect(new InetSocketAddress(a, port), ms);
                 /* before the client exists: its selector is opened last, and only a built client owns it */
                 setKeepAlive(ch, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_COUNT);
-                TsdbClient c = new TsdbClient(ch, handshake);
+                TlsChannel tlsCh = options.tlsOptions() != null ? new TlsChannel(options.tlsOptions(), host, port) : null;
+                TsdbClient c = new TsdbClient(ch, handshake, tlsCh);
                 try {
+                    if (tlsCh != null) {
+                        try {
+                            tlsCh.handshake(ch, c::awaitSocket);
+                        } catch (IOException e) {
+                            throw new TsdbException(Status.ERR_IO, "TLS handshake failed: " + e.getMessage(), e);
+                        }
+                    }
                     c.hello(); /* before any request: a server older than protocol 12 reads the new frames wrongly */
                     c.login(options, pw);
                     c.setRequestTimeout(options.requestTimeout());
                     c.opts = options;
+                    c.targetHost = host;
+                    c.targetPort = port;
                 } catch (TsdbException | RuntimeException e) {
                     closeQuietly(c.ch);
                     closeQuietly(c.selector);
@@ -577,16 +594,18 @@ public final class TsdbClient implements AutoCloseable {
      * @throws TsdbException with {@link Status#ERR_INVALID} from a server older than 13
      */
     public Topology topology() throws TsdbException {
-        request();
-        begin(Protocol.OP_TOPOLOGY, 0);
-        send();
-        int st = frame();
-        Topology t = null;
-        if (st == 0 && (t = Topology.decode(in.slice(in.position(), bodyLen))) == null)
-            throw lost(Status.ERR_CORRUPT, "TOPOLOGY reply of " + bodyLen + " bytes");
-        endReply();
-        check(st);
-        return t;
+        return readWithReconnect(() -> {
+            request();
+            begin(Protocol.OP_TOPOLOGY, 0);
+            send();
+            int st = frame();
+            Topology t = null;
+            if (st == 0 && (t = Topology.decode(in.slice(in.position(), bodyLen))) == null)
+                throw lost(Status.ERR_CORRUPT, "TOPOLOGY reply of " + bodyLen + " bytes");
+            endReply();
+            check(st);
+            return t;
+        });
     }
 
     /**
@@ -613,6 +632,117 @@ public final class TsdbClient implements AutoCloseable {
         endReply();
         check(st);
         return text;
+    }
+
+    /**
+     * Whether this connection is encrypted with TLS.
+     *
+     * @return {@code true} if TLS is active
+     */
+    public boolean isTls() {
+        return tls != null;
+    }
+
+    /**
+     * Re-establishes the underlying connection (including TLS handshake and SCRAM login) using the configured
+     * address(es) and {@link ReconnectOptions} exponential backoff with jitter. Clears any broken state from an
+     * earlier I/O error.
+     *
+     * @throws TsdbException if reconnection fails after all configured attempts, or if authentication fails
+     */
+    public void reconnect() throws TsdbException {
+        reconnectInternal(false);
+    }
+
+    private void reconnectInternal(boolean preserveLost) throws TsdbException {
+        if (closed)
+            throw new IllegalStateException("client is closed");
+        List<String> candidates = new ArrayList<>();
+        if (targetHost != null && targetPort > 0) {
+            candidates.add(targetHost.indexOf(':') >= 0 ? "[" + targetHost + "]:" + targetPort
+                    : targetHost + ":" + targetPort);
+        }
+        for (String n : nodes) {
+            if (!candidates.contains(n))
+                candidates.add(n);
+        }
+        if (candidates.isEmpty())
+            throw new TsdbException(Status.ERR_INVALID, "no target address available for reconnect", null);
+        int lostPending = preserveLost ? unackedLost + pending : 0;
+        int carriedStatus = preserveLost ? pendingStatus : 0;
+        ErrorInfo carriedInfo = preserveLost ? pendingInfo : null;
+        ReconnectOptions ro = opts.reconnectOptions();
+        int maxAttempts = ro.maxAttempts();
+        TsdbException lastErr = new TsdbException(Status.ERR_IO, "reconnect failed", null);
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            if (attempt > 0) {
+                long delay = ro.delayMillis(attempt - 1);
+                if (delay > 0) {
+                    try {
+                        Thread.sleep(delay);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new TsdbException(Status.ERR_IO, "interrupted during reconnect", ie);
+                    }
+                }
+            }
+            for (String addr : candidates) {
+                int colon = addr.lastIndexOf(':');
+                String h = addr.substring(0, colon);
+                if (h.startsWith("[") && h.endsWith("]"))
+                    h = h.substring(1, h.length() - 1);
+                int p = Integer.parseInt(addr.substring(colon + 1));
+                byte[] pw = null;
+                try {
+                    pw = opts.user() != null ? opts.passwordBytes() : null;
+                    int connectMs = millis(opts.connectTimeout());
+                    Duration hs = opts.connectTimeout().isZero() ? opts.requestTimeout() : opts.connectTimeout();
+                    TsdbClient fresh = connectEach(h, p, connectMs, hs, opts, pw);
+                    SocketChannel oldCh = ch;
+                    java.nio.channels.Selector oldSel = selector;
+                    ch = fresh.ch;
+                    selector = fresh.selector;
+                    key = fresh.key;
+                    tls = fresh.tls;
+                    targetHost = fresh.targetHost;
+                    targetPort = fresh.targetPort;
+                    fresh.closed = true;
+                    broken = false;
+                    pending = 0;
+                    unackedLost = lostPending;
+                    pendingStatus = carriedStatus;
+                    pendingInfo = carriedInfo;
+                    refused = false;
+                    delivered = false;
+                    kept.clear();
+                    keptBytes = 0;
+                    cur = null;
+                    keptReuseBusy = false;
+                    nextId = fresh.nextId;
+                    ackId = fresh.ackId;
+                    if (in.capacity() > IN_KEEP)
+                        in = inBase;
+                    in.clear().flip();
+                    out.clear();
+                    serverVersion = fresh.serverVersion;
+                    loginRequired = fresh.loginRequired;
+                    scram = fresh.scram;
+                    scramPlus = fresh.scramPlus;
+                    setRequestTimeout(Duration.ofNanos(timeoutNanos));
+                    closeQuietly(oldCh);
+                    closeQuietly(oldSel);
+                    return;
+                } catch (TsdbException e) {
+                    if (e.status() == Status.ERR_AUTH || e.status() == Status.ERR_INVALID)
+                        throw e;
+                    lastErr = e;
+                } finally {
+                    if (pw != null)
+                        Arrays.fill(pw, (byte) 0);
+                }
+            }
+        }
+        throw lastErr;
     }
 
     /**
@@ -643,7 +773,7 @@ public final class TsdbClient implements AutoCloseable {
         if (st == 0 && v >= Protocol.MIN_VERSION) {
             /* version 12: u16 flags, u16 n, n x (u8 len, mechanism); a server that does not say whether it wants a
              * login is not talked to */
-            boolean ok = bodyEnd - in.position() >= 4, auth = false, sha = false;
+            boolean ok = bodyEnd - in.position() >= 4, auth = false, sha = false, plus = false;
             if (ok) {
                 auth = (in.getShort() & Protocol.HELLO_AUTH) != 0;
                 for (int n = in.getShort() & 0xffff; ok && n > 0; n--) {
@@ -652,7 +782,9 @@ public final class TsdbClient implements AutoCloseable {
                     if (ok) {
                         byte[] m = new byte[len];
                         in.get(m);
-                        sha |= new String(m, StandardCharsets.ISO_8859_1).equals(Protocol.SCRAM_SHA256);
+                        String mech = new String(m, StandardCharsets.ISO_8859_1);
+                        sha |= mech.equals(Protocol.SCRAM_SHA256);
+                        plus |= mech.equals(Protocol.SCRAM_SHA256_PLUS);
                     }
                 }
             }
@@ -660,6 +792,7 @@ public final class TsdbClient implements AutoCloseable {
                 throw lost(Status.ERR_CORRUPT, "HELLO reply of " + bodyLen + " bytes");
             loginRequired = auth;
             scram = sha;
+            scramPlus = plus;
         }
         endReply();
         check(st);
@@ -679,9 +812,15 @@ public final class TsdbClient implements AutoCloseable {
         }
         if (o.user() == null)
             throw Scram.refused("tsdbd requires a login: give a user and a password (ConnectOptions)");
-        if (!scram)
+        byte[] cb = tls != null ? tls.channelBinding() : null;
+        Scram s;
+        if (scramPlus && cb != null) {
+            s = Scram.plus(o.user(), cb);
+        } else if (scram) {
+            s = cb != null ? Scram.downgradeCheck(o.user()) : new Scram(o.user());
+        } else {
             throw Scram.refused("tsdbd offers no login mechanism this client speaks (SCRAM-SHA-256)");
-        Scram s = new Scram(o.user());
+        }
         byte[] start = s.startBody();
         request();
         begin(Protocol.OP_AUTH_START, start.length);
@@ -974,6 +1113,17 @@ public final class TsdbClient implements AutoCloseable {
      * @throws TsdbException the first error among them (the rest were still applied, each on its own)
      */
     public void await() throws TsdbException {
+        if (unackedLost > 0) {
+            throw new TsdbException(Status.ERR_IO,
+                    "connection broke with " + unackedLost + " pipelined insert(s) unacknowledged; outcome unknown",
+                    new IOException("unacknowledged pipelined inserts lost on disconnect"));
+        }
+        if (broken && (pending > 0 || pendingStatus != 0)) {
+            int n = Math.max(pending, 1);
+            throw new TsdbException(Status.ERR_IO,
+                    "connection broke with " + n + " pipelined insert(s) unacknowledged; outcome unknown",
+                    new IOException("unacknowledged pipelined inserts lost on disconnect"));
+        }
         ready();
         drain();
         int st = pendingStatus;
@@ -1118,12 +1268,14 @@ public final class TsdbClient implements AutoCloseable {
      * @throws TsdbException if the query fails, or {@link Status#ERR_NOMEM} if the result does not fit in one array
      */
     public Points queryPoints(long series, long start, long end, Order order, long limit) throws TsdbException {
-        Collector c = new Collector();
-        raw(series, start, end, order, limit, c);
-        if (c.overflow)
-            throw new TsdbException(Status.ERR_NOMEM, "more points than one array holds; stream them with queryRaw",
-                    null);
-        return c.result();
+        return readWithReconnect(() -> {
+            Collector c = new Collector();
+            raw(series, start, end, order, limit, c);
+            if (c.overflow)
+                throw new TsdbException(Status.ERR_NOMEM, "more points than one array holds; stream them with queryRaw",
+                        null);
+            return c.result();
+        });
     }
 
     /**
@@ -1266,7 +1418,7 @@ public final class TsdbClient implements AutoCloseable {
      *     {@link Status#ERR_TOO_MANY_BUCKETS} if the range holds too many, and so on
      */
     public List<Bucket> queryAgg(long series, long start, long end, long intervalMs) throws TsdbException {
-        return buckets(series, start, end, intervalMs, null, "", Order.ASC, 0);
+        return readWithReconnect(() -> buckets(series, start, end, intervalMs, null, "", Order.ASC, 0));
     }
 
     /**
@@ -1284,7 +1436,7 @@ public final class TsdbClient implements AutoCloseable {
      */
     public List<Bucket> queryAgg(long series, long start, long end, long intervalMs, Order order, long limit)
             throws TsdbException {
-        return buckets(series, start, end, intervalMs, null, "", order, limit);
+        return readWithReconnect(() -> buckets(series, start, end, intervalMs, null, "", order, limit));
     }
 
     /**
@@ -1325,11 +1477,16 @@ public final class TsdbClient implements AutoCloseable {
         Objects.requireNonNull(order, "order");
         if (limit < 0)
             throw new IllegalArgumentException("negative limit");
-        request();
-        if (group == null || group.utc())
-            return buckets(series, start, end, 0, group, "", order, limit);
-        long[] bounds = localBounds(series, start, end, group, false);
-        return bounds == null ? Collections.emptyList() : queryBounds(series, start, end, bounds, order, limit);
+        return readWithReconnect(() -> {
+            request();
+            if (group == null || group.utc())
+                return buckets(series, start, end, 0, group, "", order, limit);
+            long[] bounds = localBounds(series, start, end, group, false);
+            if (bounds == null)
+                return Collections.emptyList();
+            boundsSend(series, start, end, bounds, order, limit, 0);
+            return bucketsReply("QUERY_BOUNDS");
+        });
     }
 
     /**
@@ -1412,9 +1569,11 @@ public final class TsdbClient implements AutoCloseable {
             throw new IllegalArgumentException("negative limit");
         if (bounds.length == 0 || bounds.length > MAX_BOUNDS)
             throw new IllegalArgumentException(bounds.length + " bounds: 1 to " + MAX_BOUNDS + " fit in a request");
-        request();
-        boundsSend(series, start, end, bounds, order, limit, 0);
-        return bucketsReply("QUERY_BOUNDS");
+        return readWithReconnect(() -> {
+            request();
+            boundsSend(series, start, end, bounds, order, limit, 0);
+            return bucketsReply("QUERY_BOUNDS");
+        });
     }
 
     /** Sends QUERY_BOUNDS, with the {@code fields} byte when it is not 0. */
@@ -1531,9 +1690,11 @@ public final class TsdbClient implements AutoCloseable {
         checkOpts(order, limit);
         if (intervalMs < 0) /* as the C and Rust clients: the server's status, without asking it */
             throw new TsdbException(Status.ERR_INVALID, "negative interval", null);
-        request();
-        bucketsSend(series, start, end, intervalMs, null, new byte[0], order, limit, Protocol.SPREAD);
-        return spreadReply("QUERY_BUCKETS");
+        return readWithReconnect(() -> {
+            request();
+            bucketsSend(series, start, end, intervalMs, null, new byte[0], order, limit, Protocol.SPREAD);
+            return spreadReply("QUERY_BUCKETS");
+        });
     }
 
     /**
@@ -1553,13 +1714,18 @@ public final class TsdbClient implements AutoCloseable {
     public List<SpreadBucket> querySpreadGroup(long series, long start, long end, Group group, Order order,
                                                long limit) throws TsdbException {
         checkOpts(order, limit);
-        request();
-        if (group == null || group.utc()) {
-            bucketsSend(series, start, end, 0, group, new byte[0], order, limit, Protocol.SPREAD);
-            return spreadReply("QUERY_BUCKETS");
-        }
-        long[] bounds = localBounds(series, start, end, group, false);
-        return bounds == null ? Collections.emptyList() : querySpreadBounds(series, start, end, bounds, order, limit);
+        return readWithReconnect(() -> {
+            request();
+            if (group == null || group.utc()) {
+                bucketsSend(series, start, end, 0, group, new byte[0], order, limit, Protocol.SPREAD);
+                return spreadReply("QUERY_BUCKETS");
+            }
+            long[] bounds = localBounds(series, start, end, group, false);
+            if (bounds == null)
+                return Collections.emptyList();
+            boundsSend(series, start, end, bounds, order, limit, Protocol.SPREAD);
+            return spreadReply("QUERY_BOUNDS");
+        });
     }
 
     /**
@@ -1580,9 +1746,11 @@ public final class TsdbClient implements AutoCloseable {
                                                 long limit) throws TsdbException {
         checkBounds(bounds);
         checkOpts(order, limit);
-        request();
-        boundsSend(series, start, end, bounds, order, limit, Protocol.SPREAD);
-        return spreadReply("QUERY_BOUNDS");
+        return readWithReconnect(() -> {
+            request();
+            boundsSend(series, start, end, bounds, order, limit, Protocol.SPREAD);
+            return spreadReply("QUERY_BOUNDS");
+        });
     }
 
     // ------------------------------------------------- time-weighted averages
@@ -1605,7 +1773,7 @@ public final class TsdbClient implements AutoCloseable {
         Objects.requireNonNull(opts, "opts");
         if (intervalMs < 0)
             throw new TsdbException(Status.ERR_INVALID, "negative interval", null);
-        return twa(series, start, end, intervalMs, 0, 0, new long[0], opts);
+        return readWithReconnect(() -> twa(series, start, end, intervalMs, 0, 0, new long[0], opts));
     }
 
     /**
@@ -1624,13 +1792,15 @@ public final class TsdbClient implements AutoCloseable {
     public List<TwaBucket> queryTwaGroup(long series, long start, long end, Group group, TwaOptions opts)
             throws TsdbException {
         Objects.requireNonNull(opts, "opts");
-        if (group == null)
-            return twa(series, start, end, 0, 0, 0, new long[0], opts);
-        if (group.utc())
-            return twa(series, start, end, 0, group.unit().code, group.count(), new long[0], opts);
-        request();
-        long[] bounds = localBounds(series, start, end, group, true);
-        return bounds == null ? Collections.emptyList() : twa(series, start, end, 0, 0, 0, bounds, opts);
+        return readWithReconnect(() -> {
+            if (group == null)
+                return twa(series, start, end, 0, 0, 0, new long[0], opts);
+            if (group.utc())
+                return twa(series, start, end, 0, group.unit().code, group.count(), new long[0], opts);
+            request();
+            long[] bounds = localBounds(series, start, end, group, true);
+            return bounds == null ? Collections.emptyList() : twa(series, start, end, 0, 0, 0, bounds, opts);
+        });
     }
 
     /**
@@ -1649,7 +1819,7 @@ public final class TsdbClient implements AutoCloseable {
             throws TsdbException {
         Objects.requireNonNull(opts, "opts");
         checkBounds(bounds, MAX_TWA_BOUNDS);
-        return twa(series, start, end, 0, 0, 0, bounds, opts);
+        return readWithReconnect(() -> twa(series, start, end, 0, 0, 0, bounds, opts));
     }
 
     /** QUERY_TWA and its reply: u32 n, n buckets of 40 bytes. */
@@ -1730,12 +1900,14 @@ public final class TsdbClient implements AutoCloseable {
     public ValuePoints queryLttb(long series, long start, long end, long threshold, Order order, long limit)
             throws TsdbException {
         checkOpts(order, limit);
-        request();
-        ValueCollector c = new ValueCollector();
-        valuesStream(Protocol.OP_QUERY_LTTB, series, start, end, order, limit, threshold, c);
-        if (c.overflow || c.mixed)
-            throw new TsdbException(c.mixed ? Status.ERR_CORRUPT : Status.ERR_NOMEM, "QUERY_LTTB reply", null);
-        return c.result();
+        return readWithReconnect(() -> {
+            request();
+            ValueCollector c = new ValueCollector();
+            valuesStream(Protocol.OP_QUERY_LTTB, series, start, end, order, limit, threshold, c);
+            if (c.overflow || c.mixed)
+                throw new TsdbException(c.mixed ? Status.ERR_CORRUPT : Status.ERR_NOMEM, "QUERY_LTTB reply", null);
+            return c.result();
+        });
     }
 
     // ------------------------------------------------------------- value types
@@ -2066,7 +2238,7 @@ public final class TsdbClient implements AutoCloseable {
         long bound = Pack.rawBound(m, col.type(), valid != null, many != null);
         if (raw.length < bound)
             raw = new byte[(int) bound];
-        int len = Pack.reshape(ts, col, many, off, m, valid, raw);
+        int len = Pack.reshape(ts, col, many, off, m, valid, raw, packScratch);
         int z;
         try {
             z = zstd.compress(raw, len, zlevel);
@@ -2106,14 +2278,16 @@ public final class TsdbClient implements AutoCloseable {
      * @throws TsdbException if the query fails, or {@link Status#ERR_NOMEM} if the result does not fit in one array
      */
     public ValuePoints queryValues(long series, long start, long end, Order order, long limit) throws TsdbException {
-        ValueCollector c = new ValueCollector();
-        values(series, start, end, order, limit, c);
-        if (c.overflow)
-            throw new TsdbException(Status.ERR_NOMEM, "more points than one array holds; stream them with queryValues",
-                    null);
-        if (c.mixed)
-            throw new TsdbException(Status.ERR_CORRUPT, "chunks of different value types", null);
-        return c.result();
+        return readWithReconnect(() -> {
+            ValueCollector c = new ValueCollector();
+            values(series, start, end, order, limit, c);
+            if (c.overflow)
+                throw new TsdbException(Status.ERR_NOMEM, "more points than one array holds; stream them with queryValues",
+                        null);
+            if (c.mixed)
+                throw new TsdbException(Status.ERR_CORRUPT, "chunks of different value types", null);
+            return c.result();
+        });
     }
 
     /**
@@ -3048,17 +3222,19 @@ public final class TsdbClient implements AutoCloseable {
      */
     public long retention(long series) throws TsdbException {
         checkId(series);
-        request();
-        begin(Protocol.OP_GET_RETENTION, 8);
-        out.putLong(series);
-        send();
-        int st = frame();
-        if (st == 0 && bodyLen != 8)
-            throw lost(Status.ERR_CORRUPT, "GET_RETENTION reply");
-        long v = st == 0 ? in.getLong() : 0;
-        endReply();
-        check(st);
-        return v;
+        return readWithReconnect(() -> {
+            request();
+            begin(Protocol.OP_GET_RETENTION, 8);
+            out.putLong(series);
+            send();
+            int st = frame();
+            if (st == 0 && bodyLen != 8)
+                throw lost(Status.ERR_CORRUPT, "GET_RETENTION reply");
+            long v = st == 0 ? in.getLong() : 0;
+            endReply();
+            check(st);
+            return v;
+        });
     }
 
     // ------------------------------------------------------------- maintenance
@@ -3097,19 +3273,21 @@ public final class TsdbClient implements AutoCloseable {
      * @throws TsdbException on a connection failure
      */
     public Stats stats() throws TsdbException {
-        request();
-        begin(Protocol.OP_STATS, 0);
-        send();
-        int st = frame();
-        if (st == 0 && bodyLen != 64)
-            throw lost(Status.ERR_CORRUPT, "STATS reply of " + bodyLen + " bytes");
-        Stats s = st == 0
-                ? new Stats(in.getLong(), in.getLong(), in.getLong(), in.getLong(), in.getLong(), in.getLong(),
-                        in.getLong(), in.getLong())
-                : null;
-        endReply();
-        check(st);
-        return s;
+        return readWithReconnect(() -> {
+            request();
+            begin(Protocol.OP_STATS, 0);
+            send();
+            int st = frame();
+            if (st == 0 && bodyLen != 64)
+                throw lost(Status.ERR_CORRUPT, "STATS reply of " + bodyLen + " bytes");
+            Stats s = st == 0
+                    ? new Stats(in.getLong(), in.getLong(), in.getLong(), in.getLong(), in.getLong(), in.getLong(),
+                            in.getLong(), in.getLong())
+                    : null;
+            endReply();
+            check(st);
+            return s;
+        });
     }
 
     /**
@@ -3448,11 +3626,36 @@ public final class TsdbClient implements AutoCloseable {
         }
     }
 
+    @FunctionalInterface
+    private interface ReadCall<T> {
+        T call() throws TsdbException;
+    }
+
+    private <T> T readWithReconnect(ReadCall<T> fn) throws TsdbException {
+        boolean canRetry = opts.reconnectOptions().isEnabled() && pending == 0 && unackedLost == 0;
+        int startId = ackId;
+        try {
+            return fn.call();
+        } catch (TsdbException e) {
+            if (canRetry && e.status() == Status.ERR_IO && broken && !closed
+                    && !(delivered && deliveredId == startId)) {
+                reconnectInternal(true);
+                return fn.call();
+            }
+            throw e;
+        }
+    }
+
     private void ready() throws TsdbException {
         if (closed)
             throw new IllegalStateException("client is closed");
-        if (broken)
-            throw new TsdbException(Status.ERR_IO, "connection lost by an earlier error", null);
+        if (broken) {
+            if (opts.reconnectOptions().isEnabled()) {
+                reconnectInternal(true);
+            } else {
+                throw new TsdbException(Status.ERR_IO, "connection lost by an earlier error", null);
+            }
+        }
     }
 
     /** Before a request that reads its reply at once: collects pipelined acknowledgements first. */
@@ -3678,7 +3881,7 @@ public final class TsdbClient implements AutoCloseable {
         if (n == 0)
             return List.of();
         latestVersion();
-        return latestRequest(ids, o);
+        return readWithReconnect(() -> latestRequest(ids, o));
     }
 
     /**
@@ -4034,11 +4237,15 @@ public final class TsdbClient implements AutoCloseable {
             keptBytes += out.remaining();
         }
         try {
-            while (out.hasRemaining()) {
-                int w = ch.write(out);
-                bytesSent += w;
-                if (w == 0)
-                    awaitSocket(SelectionKey.OP_WRITE);
+            if (tls != null) {
+                bytesSent += tls.writeAll(ch, out, this::awaitSocket);
+            } else {
+                while (out.hasRemaining()) {
+                    int w = ch.write(out);
+                    bytesSent += w;
+                    if (w == 0)
+                        awaitSocket(SelectionKey.OP_WRITE);
+                }
             }
         } catch (IOException e) {
             throw lost(Status.ERR_IO, e instanceof SocketTimeoutException ? "timed out sending to the server"
@@ -4084,7 +4291,7 @@ public final class TsdbClient implements AutoCloseable {
     /** Zero bytes: the padding that brings an id array to a multiple of 8. */
     private void putZeros(int n) throws TsdbException {
         if (n > 0)
-            putBytes(new byte[n]);
+            putBytes(ZEROS, n);
     }
 
     private void putInts(int[] a, int off, int n) throws TsdbException {
@@ -4155,9 +4362,13 @@ public final class TsdbClient implements AutoCloseable {
         while (in.position() < n) {
             int r;
             try {
-                r = ch.read(in);
-                if (r == 0)
-                    awaitSocket(SelectionKey.OP_READ);
+                if (tls != null) {
+                    r = tls.read(ch, in, this::awaitSocket);
+                } else {
+                    r = ch.read(in);
+                    if (r == 0)
+                        awaitSocket(SelectionKey.OP_READ);
+                }
             } catch (IOException e) {
                 throw lost(Status.ERR_IO, e instanceof SocketTimeoutException ? "timed out waiting for the server"
                         : "receive failed", e);
@@ -4180,7 +4391,7 @@ public final class TsdbClient implements AutoCloseable {
 
     /** Reads the header of the next reply frame, of at most {@code max} bytes (a QUERY_MULTI frame: 4 more). */
     private int frame(int max) throws TsdbException {
-        Retry r = new Retry();
+        Retry r = null;
         for (;;) {
             int st = frameRaw(max);
             /* a request the server refused before doing anything is sent again, after what the reply says, while
@@ -4191,6 +4402,8 @@ public final class TsdbClient implements AutoCloseable {
                 return st;
             }
             Kept k = findKept(ackId);
+            if (r == null)
+                r = new Retry();
             if (k == null || !retryStep(err, r)) {
                 delivered = true;
                 deliveredId = ackId;
@@ -4331,6 +4544,9 @@ public final class TsdbClient implements AutoCloseable {
         ch = t.ch;
         selector = t.selector;
         key = t.key;
+        tls = t.tls;
+        targetHost = t.targetHost;
+        targetPort = t.targetPort;
         t.closed = true; /* its channel is ours now */
         if (in.capacity() > IN_KEEP)
             in = inBase;
@@ -4338,6 +4554,7 @@ public final class TsdbClient implements AutoCloseable {
         serverVersion = t.serverVersion;
         loginRequired = t.loginRequired;
         scram = t.scram;
+        scramPlus = t.scramPlus;
         closeQuietly(oldCh);
         closeQuietly(oldSel);
         return true;

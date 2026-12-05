@@ -31,6 +31,7 @@ use tc::{ColumnRef, ValueType};
 
 // What the embedded extension shares with this one lives in tsdb-client-python-common (Apache-2.0 as well).
 pub(crate) use tsdb_client_python_common::*;
+mod cluster;
 mod pool;
 
 create_exception!(
@@ -147,6 +148,7 @@ impl Inner {
 struct Client {
     inner: Mutex<Inner>,
     addr: String,
+    auto_reconnect: bool,
 }
 
 impl Client {
@@ -170,8 +172,8 @@ impl Client {
                 Err(e) if matches!(e.code(), -13..=-10) => inner.conn.as_ref().map(|c| c.last_error().clone()),
                 _ => None,
             };
-            // after an I/O error (a timeout included) the stream is out of step: close it
-            if inner.conn.as_ref().is_some_and(tc::Client::is_broken) {
+            // after an I/O error (a timeout included) the stream is out of step: close it unless auto_reconnect is on
+            if !self.auto_reconnect && inner.conn.as_ref().is_some_and(tc::Client::is_broken) {
                 inner.conn = None;
             }
             r.map_err(|e| (e, info))
@@ -255,7 +257,12 @@ fn connect(
     keepalive: bool,
     retry: Option<Duration>,
 ) -> tc::Result<tc::Client> {
-    let mut c = tc::Client::connect_opts((host, port), opts)?;
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut c = tc::Client::connect_addr(&addr, opts)?;
     if !keepalive {
         c.set_keepalive(None)?;
     }
@@ -307,18 +314,39 @@ fn topology_dict<'py>(py: Python<'py>, t: &tc::Topology) -> PyResult<Bound<'py, 
 /// The keyword arguments of Client and Pool as the Rust client's options. They live as long as the Client or
 /// Pool: a Pool replaces a broken connection with a new login, from the password kept here (wiped when the Pool
 /// goes) or the password file read again.
-fn connect_options(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn connect_options_full(
     timeout: Option<f64>,
     user: Option<String>,
     password: Option<String>,
     password_file: Option<std::path::PathBuf>,
     require_auth: bool,
+    tls: bool,
+    ca_file: Option<std::path::PathBuf>,
+    ca_pem: Option<Vec<u8>>,
+    cert_file: Option<std::path::PathBuf>,
+    key_file: Option<std::path::PathBuf>,
+    cert_pem: Option<Vec<u8>>,
+    key_pem: Option<Vec<u8>>,
+    sni_host: Option<String>,
+    tls_verify: bool,
+    tls_insecure: bool,
+    auto_reconnect: bool,
+    reconnect_initial_ms: Option<u64>,
+    reconnect_max_ms: Option<u64>,
+    reconnect_max_attempts: Option<usize>,
 ) -> PyResult<tc::ConnectOptions> {
     if user.is_some() && password.is_none() && password_file.is_none() {
         return Err(PyValueError::new_err("a user needs a password or a password_file"));
     }
     if let Some(p) = &password {
         check_password(p)?;
+    }
+    if cert_file.is_some() != key_file.is_some() {
+        return Err(PyValueError::new_err("cert_file and key_file must be given together"));
+    }
+    if cert_pem.is_some() != key_pem.is_some() {
+        return Err(PyValueError::new_err("cert_pem and key_pem must be given together"));
     }
     let mut o = tc::ConnectOptions::new().timeout(seconds(timeout)?).require_auth(require_auth);
     if let Some(u) = user {
@@ -329,6 +357,46 @@ fn connect_options(
     }
     if let Some(f) = password_file {
         o = o.password_file(f);
+    }
+    let want_tls = tls
+        || ca_file.is_some()
+        || ca_pem.is_some()
+        || cert_file.is_some()
+        || cert_pem.is_some()
+        || sni_host.is_some()
+        || tls_insecure
+        || !tls_verify;
+    if want_tls {
+        let mut t = tc::TlsOptions::new()
+            .verify_hostname(tls_verify)
+            .insecure_skip_verify(tls_insecure);
+        if let Some(f) = ca_file {
+            t = t.ca_file(f);
+        } else if let Some(pem) = ca_pem {
+            t = t.ca_pem(pem);
+        }
+        if let (Some(cf), Some(kf)) = (cert_file, key_file) {
+            t = t.client_cert_file(cf, kf);
+        } else if let (Some(cp), Some(kp)) = (cert_pem, key_pem) {
+            t = t.client_cert_pem(cp, kp);
+        }
+        if let Some(sni) = sni_host {
+            t = t.sni_host(sni);
+        }
+        o = o.tls(t);
+    }
+    if auto_reconnect {
+        let mut r = tc::ReconnectOptions::enabled();
+        if let Some(ms) = reconnect_initial_ms {
+            r = r.initial_backoff(Duration::from_millis(ms));
+        }
+        if let Some(ms) = reconnect_max_ms {
+            r = r.max_backoff(Duration::from_millis(ms));
+        }
+        if let Some(n) = reconnect_max_attempts {
+            r = r.max_attempts(n);
+        }
+        o = o.reconnect(r);
     }
     Ok(o)
 }
@@ -418,8 +486,32 @@ fn seconds(t: Option<f64>) -> PyResult<Option<Duration>> {
 #[pymethods]
 impl Client {
     #[new]
-    #[pyo3(signature = (host = "127.0.0.1", port = 7070, timeout = None, keepalive = true, *, user = None,
-                        password = None, password_file = None, require_auth = false, retry = 30.0))]
+    #[pyo3(signature = (
+        host = "127.0.0.1",
+        port = 7070,
+        timeout = None,
+        keepalive = true,
+        *,
+        user = None,
+        password = None,
+        password_file = None,
+        require_auth = false,
+        retry = 30.0,
+        tls = false,
+        ca_file = None,
+        ca_pem = None,
+        cert_file = None,
+        key_file = None,
+        cert_pem = None,
+        key_pem = None,
+        sni_host = None,
+        tls_verify = true,
+        tls_insecure = false,
+        auto_reconnect = false,
+        reconnect_initial_ms = None,
+        reconnect_max_ms = None,
+        reconnect_max_attempts = None,
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -432,11 +524,33 @@ impl Client {
         password_file: Option<std::path::PathBuf>,
         require_auth: bool,
         retry: f64,
+        tls: bool,
+        ca_file: Option<std::path::PathBuf>,
+        ca_pem: Option<Vec<u8>>,
+        cert_file: Option<std::path::PathBuf>,
+        key_file: Option<std::path::PathBuf>,
+        cert_pem: Option<Vec<u8>>,
+        key_pem: Option<Vec<u8>>,
+        sni_host: Option<String>,
+        tls_verify: bool,
+        tls_insecure: bool,
+        auto_reconnect: bool,
+        reconnect_initial_ms: Option<u64>,
+        reconnect_max_ms: Option<u64>,
+        reconnect_max_attempts: Option<usize>,
     ) -> PyResult<Self> {
-        let opts = connect_options(timeout, user, password, password_file, require_auth)?;
+        let opts = connect_options_full(
+            timeout, user, password, password_file, require_auth, tls, ca_file, ca_pem, cert_file, key_file,
+            cert_pem, key_pem, sni_host, tls_verify, tls_insecure, auto_reconnect, reconnect_initial_ms,
+            reconnect_max_ms, reconnect_max_attempts,
+        )?;
         let retry = retry_budget(retry)?;
         let c = py.detach(|| connect(host, port, &opts, keepalive, retry)).map_err(|e| to_pyerr(py, e))?;
-        Ok(Client { inner: Mutex::new(Inner { conn: Some(c), ..Inner::default() }), addr: format!("{host}:{port}") })
+        Ok(Client {
+            inner: Mutex::new(Inner { conn: Some(c), ..Inner::default() }),
+            addr: format!("{host}:{port}"),
+            auto_reconnect,
+        })
     }
 
     /// Connects to the first of several nodes that answers.
@@ -447,13 +561,39 @@ impl Client {
     ///         keeps it: a MOVED reply without an address, or an address that cannot be reached,
     ///         goes on to the next node.
     ///     timeout, keepalive, user, password, password_file, require_auth, retry: As for Client().
+    ///     tls, ca_file, ca_pem, cert_file, key_file, cert_pem, key_pem, sni_host, tls_verify,
+    ///         tls_insecure, auto_reconnect, reconnect_initial_ms, reconnect_max_ms,
+    ///         reconnect_max_attempts: TLS/mTLS/SNI and automatic reconnect options, as for Client().
     ///
     /// Raises:
     ///     TsdbError: No node answered (the last error), or the login failed (ERR_AUTH).
     ///     ValueError: The list is empty or a node is not a host:port.
     #[staticmethod]
-    #[pyo3(signature = (nodes, timeout = None, keepalive = true, *, user = None, password = None,
-                        password_file = None, require_auth = false, retry = 30.0))]
+    #[pyo3(signature = (
+        nodes,
+        timeout = None,
+        keepalive = true,
+        *,
+        user = None,
+        password = None,
+        password_file = None,
+        require_auth = false,
+        retry = 30.0,
+        tls = false,
+        ca_file = None,
+        ca_pem = None,
+        cert_file = None,
+        key_file = None,
+        cert_pem = None,
+        key_pem = None,
+        sni_host = None,
+        tls_verify = true,
+        tls_insecure = false,
+        auto_reconnect = false,
+        reconnect_initial_ms = None,
+        reconnect_max_ms = None,
+        reconnect_max_attempts = None,
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn connect_nodes(
         py: Python<'_>,
@@ -465,8 +605,26 @@ impl Client {
         password_file: Option<std::path::PathBuf>,
         require_auth: bool,
         retry: f64,
+        tls: bool,
+        ca_file: Option<std::path::PathBuf>,
+        ca_pem: Option<Vec<u8>>,
+        cert_file: Option<std::path::PathBuf>,
+        key_file: Option<std::path::PathBuf>,
+        cert_pem: Option<Vec<u8>>,
+        key_pem: Option<Vec<u8>>,
+        sni_host: Option<String>,
+        tls_verify: bool,
+        tls_insecure: bool,
+        auto_reconnect: bool,
+        reconnect_initial_ms: Option<u64>,
+        reconnect_max_ms: Option<u64>,
+        reconnect_max_attempts: Option<usize>,
     ) -> PyResult<Self> {
-        let opts = connect_options(timeout, user, password, password_file, require_auth)?;
+        let opts = connect_options_full(
+            timeout, user, password, password_file, require_auth, tls, ca_file, ca_pem, cert_file, key_file,
+            cert_pem, key_pem, sni_host, tls_verify, tls_insecure, auto_reconnect, reconnect_initial_ms,
+            reconnect_max_ms, reconnect_max_attempts,
+        )?;
         let retry = retry_budget(retry)?;
         let c = py.detach(|| tc::Client::connect_nodes(nodes, &opts)).map_err(|e| match e {
             tc::Error::InvalidArgument(m) => PyValueError::new_err(m),
@@ -477,7 +635,22 @@ impl Client {
             c.set_keepalive(None).map_err(|e| to_pyerr(py, e))?;
         }
         c.set_retry(retry);
-        Ok(Client { inner: Mutex::new(Inner { conn: Some(c), ..Inner::default() }), addr: nodes.to_string() })
+        Ok(Client {
+            inner: Mutex::new(Inner { conn: Some(c), ..Inner::default() }),
+            addr: nodes.to_string(),
+            auto_reconnect,
+        })
+    }
+
+    /// Whether this connection is encrypted with TLS.
+    #[getter]
+    fn is_tls(&self, py: Python<'_>) -> PyResult<bool> {
+        self.with(py, |c| Ok(c.is_tls()))
+    }
+
+    /// Re-establishes the underlying connection (and TLS + SCRAM login) using the configured address(es).
+    fn reconnect(&self, py: Python<'_>) -> PyResult<()> {
+        self.with(py, tc::Client::reconnect)
     }
 
     /// Sets the time budget of one request's retries, in seconds; 0 turns retries off.
@@ -1880,6 +2053,7 @@ fn calendar_bounds(
 fn tsdb_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Client>()?;
     m.add_class::<pool::Pool>()?;
+    m.add_class::<cluster::ClusterClient>()?;
     add_result_classes(m)?;
     m.add("TsdbError", m.py().get_type::<TsdbError>())?;
     m.add("TsdbUnavailable", m.py().get_type::<TsdbUnavailable>())?;

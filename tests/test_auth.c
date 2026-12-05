@@ -255,12 +255,12 @@ static void test_mock_salt(char *mock, size_t cap)
     printf("  unknown user: the mock salt (%s), failure bytes as a wrong password's\n", mock);
 }
 
-/* Anything but "n,,n=NAME,r=NONCE" and SCRAM-SHA-256 fails the login and closes the connection. */
+/* Anything but "n,,n=NAME,r=NONCE" (or "y,," when PLUS was not offered, per RFC 5802 §6; refused on TLS in
+ * tests/test_tls.sh) and SCRAM-SHA-256 fails the login and closes the connection. */
 static void test_malformed(void)
 {
     static const char *bad[] = {
         "n,a=root,n=root,r=abc",   /* an authzid */
-        "y,,n=root,r=abc",         /* "the client supports binding, the server does not" */
         "p=tls-unique,,n=root,r=abc", /* channel binding */
         "n,,n=root,r=abc,x=ext",   /* an extension */
         "n,,m=ext,n=root,r=abc",   /* a mandatory extension */

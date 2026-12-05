@@ -14,7 +14,7 @@ On every server (Linux x86-64):
 
 1. **Install binaries**: unpack a `make dist` release tarball (or build with `make`) so `tsdbd` and `tsdb` are on `PATH` (e.g. `/usr/local/bin/`).
 2. **Clock sync**: run `chronyd` with `maxslewrate 500` (`dist/chrony/tsdb.conf` -> `/etc/chrony.d/tsdb.conf`) so clocks never step backward and stay inside the default `500 ppm` lease bound.
-3. **Ports** (bind to a trusted cluster network; `tsdbd` has no built-in TLS):
+3. **Ports** (bind peer and metrics ports to a trusted cluster network; enable `--tls-cert`/`--tls-key` for client-port TLS 1.2/1.3 + mTLS + SNI in Rust/Python/Java clients, as peer, metrics, and the C client remain plaintext):
    - `7070/tcp`: client API (`--port`)
    - `7071/tcp`: cluster peer/Raft traffic (`--peer-port`)
    - `9170/tcp`: Prometheus `/metrics` (`--metrics-port`, optional)

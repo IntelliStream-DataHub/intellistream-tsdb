@@ -14,7 +14,7 @@
 # and the Python headers PyO3 looks for. Rust, Java and Maven come from their own steps in the workflow
 # (rust-toolchain, setup-java; Maven is preinstalled on the runner).
 set -eu
-pkgs="build-essential binutils libzstd-dev liburing-dev libibverbs-dev librdmacm-dev pkg-config python3 curl jq"
+pkgs="build-essential binutils libzstd-dev liburing-dev libibverbs-dev librdmacm-dev libssl-dev pkg-config python3 curl jq"
 for g in "$@"; do
     case $g in
     clients) pkgs="$pkgs python3-venv python3-dev python3-pip" ;;

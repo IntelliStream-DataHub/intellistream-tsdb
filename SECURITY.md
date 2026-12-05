@@ -39,8 +39,13 @@ leaves out what would cost speed and is not needed behind isolation.
 
 What logins do not protect against:
 
-- **Someone who can read or change the network.** There is no TLS yet ([roadmap](docs/roadmap.md)). Data and
-  queries travel in the clear. A recorded login does not show the password, but:
+- **Someone who can read or change the network (when TLS is off).** By default `tsdbd` serves plaintext on the
+  client port (`--listen 127.0.0.1`). Enable TLS 1.2/1.3 (and optional or required mTLS + SNI) on the client port
+  with `--tls-cert` and `--tls-key` (plus `--tls-ca` / `--tls-client-auth` / `--tls-sni`): over TLS, `tsdbd`
+  advertises `SCRAM-SHA-256-PLUS` (RFC 5929 `tls-server-end-point` channel binding) and refuses downgrade probes,
+  which closes eavesdropping, offline guessing, and active MITM takeover for the Rust, Python, and Java clients.
+  Without TLS enabled on the client port (or when using the plaintext-only C client / `tsdb` CLI), data and queries
+  travel in the clear and a recorded login does not show the password, but:
   - it lets the eavesdropper guess passwords offline at their own speed: use long random passwords;
   - a recorded password change plus one later recorded login of the same user is enough to log in as that user,
     with no guessing: `user add` and `user passwd` through the server send the value that `USERS` keeps, and that
@@ -48,10 +53,10 @@ What logins do not protect against:
     `USERS` and records one login of the user;
   - someone who can change traffic, not only read it, can take over a connection after it has logged in.
 
-  So on a network you do not trust, a login protects nothing until TLS is there. Keep the backend network
-  isolated, protect `USERS` like the data, and run password changes on the server host where you can
-  (`tsdb <dir> user ...` changes the file there and sends nothing over the network). TLS, which is planned,
-  closes all three.
+  On a network you do not trust, enable TLS on the client port, keep the cluster peer port (`--peer-port`, which
+  remains plaintext authenticated with `--cluster-secret-file`) and backend network isolated, protect `USERS` like
+  the data, and run password changes on the server host where you can (`tsdb <dir> user ...` changes the file there
+  and sends nothing over the network).
 - **The metrics port** (`--metrics-port`) is plain HTTP without a login. It shows counts for the whole server, and
   per volume its directory path with its rows and bytes on disk; no series names or values. Where a volume is
   named after a tenant, anyone who reaches the port sees that name and how much the tenant stores. Bind it to a

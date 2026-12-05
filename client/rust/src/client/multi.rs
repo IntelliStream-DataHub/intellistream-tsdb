@@ -125,7 +125,7 @@ impl Client {
         m: MultiOpts<'_>,
     ) -> Result<Vec<Result<Rows>>> {
         let q = MultiQ::new(Kind::Values, &range, opts);
-        self.run(|c| c.rows_multi(&q, series, m))
+        self.run_read(|c| c.rows_multi(&q, series, m))
     }
 
     /// LTTB downsampling of every series in `series`, as [`query_lttb`](Client::query_lttb) for
@@ -140,7 +140,7 @@ impl Client {
     ) -> Result<Vec<Result<Rows>>> {
         let mut q = MultiQ::new(Kind::Lttb, &range, opts);
         q.threshold = threshold;
-        self.run(|c| c.rows_multi(&q, series, m))
+        self.run_read(|c| c.rows_multi(&q, series, m))
     }
 
     /// Streams the rows of every series in `series` to `f`, a chunk at a time, in the order of
@@ -165,7 +165,7 @@ impl Client {
     {
         let q = MultiQ::new(Kind::Values, &range, opts);
         let drop_rows = opts.wire_limit().is_none();
-        self.run(|c| {
+        self.run_read(|c| {
             c.wait_inner()?;
             check_multi(series, &m)?;
             let (mut ts, mut col) = (Vec::new(), Column::empty(ValueType::Float32));
@@ -209,7 +209,7 @@ impl Client {
     ) -> Result<Vec<Result<Vec<Bucket>>>> {
         let mut q = MultiQ::new(Kind::Buckets, &range, opts);
         q.buckets = b;
-        self.run(|c| c.bucket_multi(&q, series, m))
+        self.run_read(|c| c.bucket_multi(&q, series, m))
     }
 
     /// The spread of every series in `series`, as [`query_spread`](Client::query_spread) and its
@@ -224,7 +224,7 @@ impl Client {
     ) -> Result<Vec<Result<Vec<SpreadBucket>>>> {
         let mut q = MultiQ::new(Kind::Spread, &range, opts);
         q.buckets = b;
-        self.run(|c| c.bucket_multi(&q, series, m))
+        self.run_read(|c| c.bucket_multi(&q, series, m))
     }
 
     /// Time-weighted averages of every series in `series`, as [`query_twa`](Client::query_twa) and
@@ -240,7 +240,7 @@ impl Client {
         let mut q = MultiQ::new(Kind::Twa, &range, QueryOpts::default());
         q.twa = opts;
         q.buckets = b;
-        self.run(|c| c.bucket_multi(&q, series, m))
+        self.run_read(|c| c.bucket_multi(&q, series, m))
     }
 
     fn rows_multi(&mut self, q: &MultiQ<'_>, series: &[SeriesId], m: MultiOpts<'_>) -> Result<Vec<Result<Rows>>> {
@@ -580,8 +580,7 @@ impl Client {
         f[4..8].copy_from_slice(&id.to_le_bytes());
         f[8] = Op::Cancel as u8;
         f[9..].copy_from_slice(&id.to_le_bytes());
-        let mut s: &TcpStream = self.stream.get_ref();
-        s.write_all(&f)?;
+        self.stream.get_mut().write_all(&f)?;
         self.bytes_sent += f.len() as u64;
         Ok(())
     }

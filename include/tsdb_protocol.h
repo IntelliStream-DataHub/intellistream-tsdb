@@ -354,6 +354,7 @@ enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
 #define TSDB_RDMA_PROBE_MAGIC 0x4d445254u /* "TRDM" */
 #define TSDB_PRELOGIN_MAX 4096     /* the largest frame (with its length field) before login */
 #define TSDB_SCRAM_SHA256 "SCRAM-SHA-256"
+#define TSDB_SCRAM_SHA256_PLUS "SCRAM-SHA-256-PLUS"
 #define TSDB_USER_SUPERUSER 1      /* user flags */
 enum { TSDB_SEL_ALL = 0, TSDB_SEL_PREFIX = 1, TSDB_SEL_NAME = 2, TSDB_SEL_GLOB = 3 };
 enum { TSDB_RIGHT_READ = 1, TSDB_RIGHT_INSERT = 2, TSDB_RIGHT_DELETE = 4, TSDB_RIGHT_ADMIN = 8 };

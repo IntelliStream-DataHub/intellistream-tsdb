@@ -20,6 +20,23 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **Client-port TLS 1.2/1.3, mTLS, SNI & `SCRAM-SHA-256-PLUS` (`server/tls.[ch]`, `server/auth.[ch]`, `server/tsdbd.c`,
+  `tests/test_tls.sh`).** `tsdbd` now supports optional TLS 1.2/1.3 on the client port (`--tls-cert`, `--tls-key`,
+  `--tls-ca`, `--tls-client-auth none|optional|require`, `--tls-sni HOST=CERT:KEY` exact and RFC 6125 wildcard,
+  `--tls-min-version 1.2|1.3`) via lazily `dlopen`-loaded OpenSSL over memory BIOs (working identically on both
+  `io_uring` and `epoll` with zero `NEEDED` OpenSSL libs and `NO_TLS=1` stub support; `make dist` refuses missing
+  OpenSSL headers unless `NO_TLS=1` is passed). Over TLS, `tsdbd` advertises RFC 5929 `SCRAM-SHA-256-PLUS`
+  (`tls-server-end-point` channel binding) and enforces RFC 5802 §6 downgrade protection (`y,,` refused when PLUS was
+  offered, accepted on plaintext behind TLS-terminating proxies). Plaintext remains the default; the cluster peer port,
+  Prometheus metrics port, and C client (`libtsdbclient` / `tsdb` CLI) remain plaintext.
+- **Rust, Python, and Java clients: TLS/mTLS/SNI, cluster-aware smart routing, background topology refresh,
+  automatic reconnect, and hot-path optimizations (`client/rust`, `client/python`, `client/java`).** Added pure-Rust
+  `rustls` (Rust & Python) and pure-JDK `SSLEngine` (Java) TLS 1.2/1.3 + mTLS + SNI + `SCRAM-SHA-256-PLUS`,
+  `ClusterClient` / `TsdbClusterClient` with per-node connection pools, direct volume-leader routing, multi-volume batch
+  partitioning, periodic + reactive (`MOVED`/`UNAVAILABLE`/disconnect) background topology refresh, configurable
+  exponential-backoff + jitter automatic reconnect (preserving sticky error reporting for any lost pipelined inserts),
+  and hot-path serialization/packing optimizations (bulk LE `memcpy` and zero-fill-free `MaybeUninit` byte-plane
+  transpose in Rust; reusable tile scratch buffers and fast-path varints in Java).
 - **Raw block devices and HM-SMR / ZNS zoned drives for EC chunk stores (`src/chunkstore_raw.[ch]`, `src/rawcs/`,
   `src/disk.c`, `tools/tsdb-cli.c`).** EC chunk stores now run directly on raw block devices (`/dev/sdX`,
   `/dev/nvmeXn1`, `/dev/disk/by-id/...`) and host-managed SMR / ZNS zoned drives with direct I/O, BLAKE3 integrity,

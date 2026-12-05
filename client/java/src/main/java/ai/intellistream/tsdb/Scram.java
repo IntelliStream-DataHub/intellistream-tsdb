@@ -38,7 +38,10 @@ final class Scram {
 
     private final String user;
     private final String nonce;
-    private final String first; /* client-first-message with its gs2 header "n,," */
+    private final String mech;
+    private final int gs2Len;
+    private final String cAttr; /* base64(gs2-header || channel-binding-data) */
+    private final String first; /* client-first-message with its gs2 header */
 
     /** Test hook: every later login of this process uses {@code nonce} as its client nonce; null: random ones. */
     static void setClientNonce(String nonce) {
@@ -50,8 +53,22 @@ final class Scram {
         return PBKDF2_RUNS.get();
     }
 
-    /** Starts a login of {@code user}: the client-first-message, sent in AUTH_START. */
+    /** Starts a plain SCRAM-SHA-256 login of {@code user}: the client-first-message, sent in AUTH_START. */
     Scram(String user) {
+        this(user, Protocol.SCRAM_SHA256, "n,,", null);
+    }
+
+    /** Starts a SCRAM-SHA-256-PLUS login bound to RFC 5929 {@code tls-server-end-point} channel binding bytes. */
+    static Scram plus(String user, byte[] channelBinding) {
+        return new Scram(user, Protocol.SCRAM_SHA256_PLUS, "p=tls-server-end-point,,", channelBinding);
+    }
+
+    /** Starts a SCRAM-SHA-256 login over TLS with GS2 header {@code y,,} (RFC 5802 §6 downgrade detection). */
+    static Scram downgradeCheck(String user) {
+        return new Scram(user, Protocol.SCRAM_SHA256, "y,,", null);
+    }
+
+    private Scram(String user, String mech, String gs2, byte[] cbData) {
         /* user names never hold ',' or '=' (USERS refuses them), so n= needs no escaping */
         int len = user.getBytes(StandardCharsets.UTF_8).length;
         if (len == 0 || len > 255 || user.indexOf(',') >= 0 || user.indexOf('=') >= 0 || user.indexOf('\0') >= 0)
@@ -64,19 +81,31 @@ final class Scram {
         }
         this.user = user;
         this.nonce = n;
-        this.first = "n,,n=" + user + ",r=" + n;
+        this.mech = mech;
+        this.gs2Len = gs2.length();
+        byte[] gs2Bytes = gs2.getBytes(StandardCharsets.US_ASCII);
+        byte[] cRaw;
+        if (cbData != null) {
+            cRaw = new byte[gs2Bytes.length + cbData.length];
+            System.arraycopy(gs2Bytes, 0, cRaw, 0, gs2Bytes.length);
+            System.arraycopy(cbData, 0, cRaw, gs2Bytes.length, cbData.length);
+        } else {
+            cRaw = gs2Bytes;
+        }
+        this.cAttr = Base64.getEncoder().encodeToString(cRaw);
+        this.first = gs2 + "n=" + user + ",r=" + n;
     }
 
     /** AUTH_START's payload: u8 len, mechanism, u16 len, client-first-message. */
     byte[] startBody() {
-        byte[] mech = Protocol.SCRAM_SHA256.getBytes(StandardCharsets.US_ASCII);
+        byte[] mechBytes = mech.getBytes(StandardCharsets.US_ASCII);
         byte[] f = first.getBytes(StandardCharsets.UTF_8);
-        byte[] b = new byte[1 + mech.length + 2 + f.length];
-        b[0] = (byte) mech.length;
-        System.arraycopy(mech, 0, b, 1, mech.length);
-        b[1 + mech.length] = (byte) f.length;
-        b[2 + mech.length] = (byte) (f.length >>> 8);
-        System.arraycopy(f, 0, b, 3 + mech.length, f.length);
+        byte[] b = new byte[1 + mechBytes.length + 2 + f.length];
+        b[0] = (byte) mechBytes.length;
+        System.arraycopy(mechBytes, 0, b, 1, mechBytes.length);
+        b[1 + mechBytes.length] = (byte) f.length;
+        b[2 + mechBytes.length] = (byte) (f.length >>> 8);
+        System.arraycopy(f, 0, b, 3 + mechBytes.length, f.length);
         return b;
     }
 
@@ -113,8 +142,8 @@ final class Scram {
         byte[][] k = keysCached(user, password, salt, (int) it);
         byte[] ck = k[0], sk = k[1];
         /* AuthMessage = client-first-message-bare "," server-first-message "," client-final-message-without-proof */
-        String withoutProof = "c=biws,r=" + snonce;
-        byte[] am = (first.substring(3) + "," + sf + "," + withoutProof).getBytes(StandardCharsets.UTF_8);
+        String withoutProof = "c=" + cAttr + ",r=" + snonce;
+        byte[] am = (first.substring(gs2Len) + "," + sf + "," + withoutProof).getBytes(StandardCharsets.UTF_8);
         byte[] sig = hmac(sha256(ck), am);
         byte[] proof = new byte[32];
         for (int j = 0; j < 32; j++)

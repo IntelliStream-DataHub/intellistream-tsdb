@@ -1,6 +1,8 @@
 # Login and access control for tsdbd
 
-Status: implemented on main (protocol 12; TLS / `SCRAM-SHA-256-PLUS` channel binding remains unbuilt). Design written on
+Status: implemented on main (protocol 12; TLS 1.2/1.3, mTLS, SNI, and `SCRAM-SHA-256-PLUS` channel binding are
+implemented on `tsdbd`'s client port and in the Rust, Python, and Java clients; the C client, peer port, and metrics
+port remain plaintext). Design written on
 branch `auth-design` on 2026-11-04 from main at 3bd4e96 and revised the
 same day with the user's answers to its open questions (A9, A13, A23-A27). Code references are `file:line` at that commit.
 

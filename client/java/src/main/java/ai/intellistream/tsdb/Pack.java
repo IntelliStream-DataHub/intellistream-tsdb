@@ -25,6 +25,12 @@ final class Pack {
         return (long) n * (10 + type.width) + (valid ? (n + 7) / 8 : 0) + (many ? (long) n * 10 : 0);
     }
 
+    /** Reusable L1D-resident byte-plane tile buffers (8 KiB total), eliminating per-insert heap allocations. */
+    static final class Scratch {
+        final byte[] p0 = new byte[TILE], p1 = new byte[TILE], p2 = new byte[TILE], p3 = new byte[TILE];
+        final byte[] p4 = new byte[TILE], p5 = new byte[TILE], p6 = new byte[TILE], p7 = new byte[TILE];
+    }
+
     /**
      * Reshapes rows {@code [off, off + n)} into {@code out} (at least {@link #rawBound} bytes) and returns the
      * length written.
@@ -33,14 +39,26 @@ final class Pack {
      * @param series the series id of every row (indexed like ts; any u64, the differences wrap), or null
      */
     static int reshape(long[] ts, Column col, long[] series, int off, int n, byte[] valid, byte[] out) {
+        return reshape(ts, col, series, off, n, valid, out, new Scratch());
+    }
+
+    static int reshape(long[] ts, Column col, long[] series, int off, int n, byte[] valid, byte[] out, Scratch sc) {
         int o = 0;
         long prev = 0;
         for (int i = off, end = off + n; i < end; i++) {
             long t = ts[i];
-            o = putVarint(out, o, zigzag(t - prev)); /* wraps like the C code's unsigned subtraction */
+            long z = zigzag(t - prev);
+            if ((z & ~0x7fL) == 0L) {
+                out[o++] = (byte) z;
+            } else if ((z & ~0x3fffL) == 0L) {
+                out[o++] = (byte) (z | 0x80);
+                out[o++] = (byte) (z >>> 7);
+            } else {
+                o = putVarint(out, o, z);
+            }
             prev = t;
         }
-        o = planes(col, off, n, out, o);
+        o = planes(col, off, n, out, o, sc);
         if (valid != null) {
             System.arraycopy(valid, 0, out, o, valid.length);
             o += valid.length;
@@ -49,7 +67,12 @@ final class Pack {
             long ps = 0;
             for (int i = off, end = off + n; i < end; i++) {
                 long s = series[i];
-                o = putVarint(out, o, zigzag(s - ps)); /* wraps like the C code's unsigned subtraction */
+                long z = zigzag(s - ps);
+                if ((z & ~0x7fL) == 0L) {
+                    out[o++] = (byte) z;
+                } else {
+                    o = putVarint(out, o, z);
+                }
                 ps = s;
             }
         }
@@ -60,14 +83,13 @@ final class Pack {
     private static final int TILE = 1024;
 
     /** Byte planes of the little-endian wire values: plane b holds byte b of every value. */
-    private static int planes(Column c, int off, int n, byte[] out, int o) {
+    private static int planes(Column c, int off, int n, byte[] out, int o, Scratch sc) {
         if (n == 0)
             return o;
-        int tileLen = Math.min(n, TILE);
         switch (c.type()) {
         case FLOAT32: {
             float[] v = c.floats;
-            byte[] p0 = new byte[tileLen], p1 = new byte[tileLen], p2 = new byte[tileLen], p3 = new byte[tileLen];
+            byte[] p0 = sc.p0, p1 = sc.p1, p2 = sc.p2, p3 = sc.p3;
             for (int i0 = 0; i0 < n; i0 += TILE) {
                 int m = Math.min(TILE, n - i0);
                 int base = off + i0;
@@ -87,7 +109,7 @@ final class Pack {
         }
         case STATE: {
             int[] v = c.states;
-            byte[] p0 = new byte[tileLen], p1 = new byte[tileLen], p2 = new byte[tileLen], p3 = new byte[tileLen];
+            byte[] p0 = sc.p0, p1 = sc.p1, p2 = sc.p2, p3 = sc.p3;
             for (int i0 = 0; i0 < n; i0 += TILE) {
                 int m = Math.min(TILE, n - i0);
                 int base = off + i0;
@@ -107,8 +129,8 @@ final class Pack {
         }
         case FLOAT64: {
             double[] v = c.doubles;
-            byte[] p0 = new byte[tileLen], p1 = new byte[tileLen], p2 = new byte[tileLen], p3 = new byte[tileLen];
-            byte[] p4 = new byte[tileLen], p5 = new byte[tileLen], p6 = new byte[tileLen], p7 = new byte[tileLen];
+            byte[] p0 = sc.p0, p1 = sc.p1, p2 = sc.p2, p3 = sc.p3;
+            byte[] p4 = sc.p4, p5 = sc.p5, p6 = sc.p6, p7 = sc.p7;
             for (int i0 = 0; i0 < n; i0 += TILE) {
                 int m = Math.min(TILE, n - i0);
                 int base = off + i0;
@@ -136,8 +158,8 @@ final class Pack {
         }
         case INT64: {
             long[] v = c.longs;
-            byte[] p0 = new byte[tileLen], p1 = new byte[tileLen], p2 = new byte[tileLen], p3 = new byte[tileLen];
-            byte[] p4 = new byte[tileLen], p5 = new byte[tileLen], p6 = new byte[tileLen], p7 = new byte[tileLen];
+            byte[] p0 = sc.p0, p1 = sc.p1, p2 = sc.p2, p3 = sc.p3;
+            byte[] p4 = sc.p4, p5 = sc.p5, p6 = sc.p6, p7 = sc.p7;
             for (int i0 = 0; i0 < n; i0 += TILE) {
                 int m = Math.min(TILE, n - i0);
                 int base = off + i0;

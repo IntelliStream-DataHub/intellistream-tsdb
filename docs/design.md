@@ -1787,8 +1787,11 @@ bit-parallel matcher linear in the name); ids are checked through their names,
 with a map of rights by id that all connections of one user share. A series
 the user holds no right on answers like a missing one. tsdbd does not start
 without a superuser unless `--no-auth`, which lets every client do everything
-and refuses the user admin requests. There is no TLS yet: listen on loopback or
-a trusted network.
+and refuses the user admin requests. Client-port TLS 1.2/1.3 (with mTLS, SNI,
+and `SCRAM-SHA-256-PLUS` channel binding) is enabled via `--tls-cert` / `--tls-key`
+for the Rust, Python, and Java clients; plaintext remains the default (listen on
+loopback or a trusted network when TLS is off, and note that the peer port,
+metrics port, and C client remain plaintext).
 
 The client library (`build/libtsdbclient.a`, [`client/tsdb_client.h`](client/tsdb_client.h))
 mirrors the embedded API and does not link the storage engine:

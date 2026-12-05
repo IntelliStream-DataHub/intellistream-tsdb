@@ -752,6 +752,20 @@ class Client:
         password_file: str | os.PathLike[str] | None = None,
         require_auth: bool = False,
         retry: float = 30.0,
+        tls: bool = False,
+        ca_file: str | os.PathLike[str] | None = None,
+        ca_pem: bytes | None = None,
+        cert_file: str | os.PathLike[str] | None = None,
+        key_file: str | os.PathLike[str] | None = None,
+        cert_pem: bytes | None = None,
+        key_pem: bytes | None = None,
+        sni_host: str | None = None,
+        tls_verify: bool = True,
+        tls_insecure: bool = False,
+        auto_reconnect: bool = False,
+        reconnect_initial_ms: int | None = None,
+        reconnect_max_ms: int | None = None,
+        reconnect_max_attempts: int | None = None,
     ) -> Client: ...
     @staticmethod
     def connect_nodes(
@@ -764,6 +778,20 @@ class Client:
         password_file: str | os.PathLike[str] | None = None,
         require_auth: bool = False,
         retry: float = 30.0,
+        tls: bool = False,
+        ca_file: str | os.PathLike[str] | None = None,
+        ca_pem: bytes | None = None,
+        cert_file: str | os.PathLike[str] | None = None,
+        key_file: str | os.PathLike[str] | None = None,
+        cert_pem: bytes | None = None,
+        key_pem: bytes | None = None,
+        sni_host: str | None = None,
+        tls_verify: bool = True,
+        tls_insecure: bool = False,
+        auto_reconnect: bool = False,
+        reconnect_initial_ms: int | None = None,
+        reconnect_max_ms: int | None = None,
+        reconnect_max_attempts: int | None = None,
     ) -> Client:
         """Connects to the first of several nodes that answers.
 
@@ -773,11 +801,19 @@ class Client:
                 keeps it: a MOVED reply without an address, or an address that cannot be reached,
                 goes on to the next node.
             timeout, keepalive, user, password, password_file, require_auth, retry: As for Client().
+            tls, ca_file, ca_pem, cert_file, key_file, cert_pem, key_pem, sni_host, tls_verify,
+                tls_insecure, auto_reconnect, reconnect_initial_ms, reconnect_max_ms,
+                reconnect_max_attempts: TLS/mTLS/SNI and automatic reconnect options, as for Client().
 
         Raises:
             TsdbError: No node answered (the last error), or the login failed (ERR_AUTH).
             ValueError: The list is empty or a node is not a host:port.
         """
+    @property
+    def is_tls(self) -> bool:
+        """Whether this connection is encrypted with TLS."""
+    def reconnect(self) -> None:
+        """Re-establishes the underlying connection (and TLS + SCRAM login) using the configured address(es)."""
     def set_retry(self, retry: float) -> None:
         """Sets the time budget of one request's retries, in seconds; 0 turns retries off.
 
@@ -1792,6 +1828,16 @@ class Pool:
         password_file: str | os.PathLike[str] | None = None,
         require_auth: bool = False,
         retry: float = 30.0,
+        tls: bool = False,
+        ca_file: str | os.PathLike[str] | None = None,
+        ca_pem: bytes | None = None,
+        cert_file: str | os.PathLike[str] | None = None,
+        key_file: str | os.PathLike[str] | None = None,
+        cert_pem: bytes | None = None,
+        key_pem: bytes | None = None,
+        sni_host: str | None = None,
+        tls_verify: bool = True,
+        tls_insecure: bool = False,
     ) -> Pool: ...
     @property
     def connections(self) -> int:
@@ -1986,3 +2032,90 @@ class Pool:
         numpy: bool | None = None,
     ) -> Many:
         """As Client.query_lttb_multi() (on one of the connections)."""
+
+@final
+class ClusterClient:
+    """Thread-safe, cluster-aware smart-routing client with background topology refresh and automatic reconnect.
+
+    Routes requests directly to each volume's owning leader using cached `TOPOLOGY` state and per-node
+    connection pools. Refreshes topology in the background periodically (`topology_refresh_s`) and reactively
+    on any `MOVED`, `UNAVAILABLE`, or disconnect. Releases the GIL during all network operations.
+    """
+
+    def __new__(
+        cls,
+        nodes: str,
+        *,
+        connections_per_node: int = 4,
+        topology_refresh_s: float = 30.0,
+        timeout: float | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        password_file: str | os.PathLike[str] | None = None,
+        require_auth: bool = False,
+        retry: float = 30.0,
+        compression: int = DEFAULT_COMPRESSION,
+        tls: bool = False,
+        ca_file: str | os.PathLike[str] | None = None,
+        ca_pem: bytes | None = None,
+        cert_file: str | os.PathLike[str] | None = None,
+        key_file: str | os.PathLike[str] | None = None,
+        cert_pem: bytes | None = None,
+        key_pem: bytes | None = None,
+        sni_host: str | None = None,
+        tls_verify: bool = True,
+        tls_insecure: bool = False,
+    ) -> ClusterClient: ...
+    def close(self) -> None:
+        """Stops the background topology refresh thread and closes all pooled connections."""
+    def __enter__(self) -> ClusterClient:
+        """Returns the cluster client itself, to use in a with statement."""
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool:
+        """Closes the cluster client at the end of a with block."""
+    def topology(self) -> dict[str, Any]:
+        """Returns the cached cluster topology dict without issuing a network request."""
+    def refresh_topology(self) -> dict[str, Any]:
+        """Forces an immediate topology refresh from the cluster and returns the updated topology dict."""
+    @property
+    def topology_generation(self) -> int:
+        """Current cached topology generation number."""
+    @property
+    def refresh_count(self) -> int:
+        """Number of completed topology refreshes since connect (initial + periodic + reactive)."""
+    def route_for_series(self, series: int) -> str | None:
+        """Returns the cached leader node address for `series`, or None if unknown."""
+    def route_for_volume(self, volume: int) -> str | None:
+        """Returns the cached leader node address for `volume`, or None if unknown."""
+    def series(self, name: str) -> int:
+        """Creates or looks up a float32 series."""
+    def series_lookup(self, name: str) -> int:
+        """Looks up an existing series by name."""
+    def series_at(self, name: str, path: str) -> int:
+        """Creates or looks up a float32 series in volume `path`, routed directly to its leader."""
+    def series_create(self, name: str, value_type: _ValueType = "float32", path: str | None = None) -> int:
+        """Creates or looks up a typed series, routed directly to its volume leader if `path` is known."""
+    def series_name(self, series: int) -> str:
+        """Returns the name of `series`, routed directly to its volume leader."""
+    def series_type(self, series: int) -> str:
+        """Returns the value type name of `series`."""
+    def insert_series(self, series: int, ts: _Timestamps, values: _TypedValues, *, value_type: _ValueType | None = None) -> None:
+        """Inserts rows into one series, routed directly to its volume leader."""
+    def insert(self, series: _SeriesIds, ts: _Timestamps, values: _TypedValues, *, value_type: _ValueType | None = None) -> None:
+        """Inserts rows into many series, automatically grouping multi-volume rows by volume leader (not atomic across volumes)."""
+    def query_raw(self, series: int, start: int | None = None, end: int | None = None, *, order: _Order = "asc", limit: int | None = None, numpy: bool | None = None) -> tuple[Any, Any]:
+        """Queries float32 rows directly from `series`'s volume leader."""
+    def query_values(self, series: int, start: int | None = None, end: int | None = None, *, order: _Order = "asc", limit: int | None = None, numpy: bool | None = None) -> tuple[Any, Any]:
+        """Queries typed rows (with nulls) directly from `series`'s volume leader."""
+    def query_agg(self, series: int, start: int | None = None, end: int | None = None, interval_ms: int = 0) -> Buckets:
+        """Queries aggregated buckets directly from `series`'s volume leader."""
+    def delete_range(self, series: int, start: int | None = None, end: int | None = None) -> None:
+        """Deletes `[start, end)` from `series`, routed directly to its volume leader."""
+    def set_retention(self, series: int, limit_ms: int) -> None:
+        """Sets retention on `series`, routed directly to its volume leader."""
+    def retention(self, series: int) -> int:
+        """Gets retention on `series`, routed directly to its volume leader."""

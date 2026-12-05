@@ -39,7 +39,7 @@ impl Client {
     /// # Ok::<(), tsdb_client::Error>(())
     /// ```
     pub fn latest(&mut self, ids: &[SeriesId], opts: &LatestOpts) -> Result<Vec<Latest>> {
-        self.run(|c| c.latest_req(ids, opts))
+        self.run_read(|c| c.latest_req(ids, opts))
     }
 
     /// [`latest`](Client::latest) by name. A name is resolved once per connection (`series_lookup`) and its id
@@ -50,7 +50,7 @@ impl Client {
     ///
     /// As [`latest`](Client::latest).
     pub fn latest_by_name(&mut self, names: &[&str], opts: &LatestOpts) -> Result<Vec<Latest>> {
-        self.run(|c| {
+        self.run_read(|c| {
             if names.len() > LATEST_MAX_IDS {
                 return Err(Error::InvalidArgument(format!("{} names (at most {LATEST_MAX_IDS})", names.len())));
             }
@@ -153,8 +153,7 @@ impl Client {
                 // Coalesce the window's SERIES frames into one contiguous write (no per-name write_all or kept
                 // copy: any UNAVAILABLE/MOVED reply is retried individually below via series_req).
                 self.last_op = Op::Series as u8;
-                let mut s: &TcpStream = self.stream.get_ref();
-                s.write_all(&batch)?;
+                self.stream.get_mut().write_all(&batch)?;
                 self.bytes_sent += batch.len() as u64;
             }
             let (mut again, mut first) = (Vec::new(), None);

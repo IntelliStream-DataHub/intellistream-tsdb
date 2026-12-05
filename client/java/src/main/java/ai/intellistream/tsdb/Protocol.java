@@ -104,6 +104,7 @@ final class Protocol {
 
     static final int HELLO_AUTH = 1;          /* HELLO reply flags: login is required */
     static final String SCRAM_SHA256 = "SCRAM-SHA-256";
+    static final String SCRAM_SHA256_PLUS = "SCRAM-SHA-256-PLUS";
     static final int USER_SUPERUSER = 1;      /* user flags */
 
     private Protocol() {

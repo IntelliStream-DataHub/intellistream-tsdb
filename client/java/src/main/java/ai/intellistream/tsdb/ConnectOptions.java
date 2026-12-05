@@ -24,7 +24,8 @@ import java.util.Objects;
 public final class ConnectOptions {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final ConnectOptions DEFAULTS =
-            new ConnectOptions(null, null, null, false, CONNECT_TIMEOUT, Duration.ZERO);
+            new ConnectOptions(null, null, null, false, CONNECT_TIMEOUT, Duration.ZERO, null,
+                    ReconnectOptions.disabled());
 
     private final String user;
     private final byte[] password;
@@ -32,15 +33,19 @@ public final class ConnectOptions {
     private final boolean requireAuth;
     private final Duration connectTimeout;
     private final Duration requestTimeout;
+    private final TlsOptions tls;
+    private final ReconnectOptions reconnect;
 
     private ConnectOptions(String user, byte[] password, Path passwordFile, boolean requireAuth,
-            Duration connectTimeout, Duration requestTimeout) {
+            Duration connectTimeout, Duration requestTimeout, TlsOptions tls, ReconnectOptions reconnect) {
         this.user = user;
         this.password = password;
         this.passwordFile = passwordFile;
         this.requireAuth = requireAuth;
         this.connectTimeout = connectTimeout;
         this.requestTimeout = requestTimeout;
+        this.tls = tls;
+        this.reconnect = reconnect;
     }
 
     /**
@@ -61,7 +66,7 @@ public final class ConnectOptions {
      */
     public ConnectOptions user(String name) {
         return new ConnectOptions(Objects.requireNonNull(name, "user"), password, passwordFile, requireAuth,
-                connectTimeout, requestTimeout);
+                connectTimeout, requestTimeout, tls, reconnect);
     }
 
     /**
@@ -91,7 +96,7 @@ public final class ConnectOptions {
             Arrays.fill(pw, (byte) 0);
             throw e;
         }
-        return new ConnectOptions(user, pw, passwordFile, requireAuth, connectTimeout, requestTimeout);
+        return new ConnectOptions(user, pw, passwordFile, requireAuth, connectTimeout, requestTimeout, tls, reconnect);
     }
 
     /**
@@ -111,7 +116,7 @@ public final class ConnectOptions {
      */
     public ConnectOptions passwordFile(Path file) {
         return new ConnectOptions(user, password, Objects.requireNonNull(file, "file"), requireAuth, connectTimeout,
-                requestTimeout);
+                requestTimeout, tls, reconnect);
     }
 
     /**
@@ -122,7 +127,7 @@ public final class ConnectOptions {
      * @return the options
      */
     public ConnectOptions requireAuth(boolean require) {
-        return new ConnectOptions(user, password, passwordFile, require, connectTimeout, requestTimeout);
+        return new ConnectOptions(user, password, passwordFile, require, connectTimeout, requestTimeout, tls, reconnect);
     }
 
     /**
@@ -134,7 +139,8 @@ public final class ConnectOptions {
      * @return the options
      */
     public ConnectOptions connectTimeout(Duration timeout) {
-        return new ConnectOptions(user, password, passwordFile, requireAuth, check(timeout), requestTimeout);
+        return new ConnectOptions(user, password, passwordFile, requireAuth, check(timeout), requestTimeout, tls,
+                reconnect);
     }
 
     /**
@@ -145,7 +151,48 @@ public final class ConnectOptions {
      * @return the options
      */
     public ConnectOptions requestTimeout(Duration timeout) {
-        return new ConnectOptions(user, password, passwordFile, requireAuth, connectTimeout, check(timeout));
+        return new ConnectOptions(user, password, passwordFile, requireAuth, connectTimeout, check(timeout), tls,
+                reconnect);
+    }
+
+    /**
+     * Enables TLS (and optional mTLS / SNI) on this connection.
+     *
+     * @param tls TLS options, or {@code null} for plaintext TCP
+     * @return updated options
+     */
+    public ConnectOptions tls(TlsOptions tls) {
+        return new ConnectOptions(user, password, passwordFile, requireAuth, connectTimeout, requestTimeout, tls,
+                reconnect);
+    }
+
+    /**
+     * Configures automatic reconnect with exponential backoff and jitter.
+     *
+     * @param reconnect reconnect options
+     * @return updated options
+     */
+    public ConnectOptions reconnect(ReconnectOptions reconnect) {
+        return new ConnectOptions(user, password, passwordFile, requireAuth, connectTimeout, requestTimeout, tls,
+                Objects.requireNonNull(reconnect, "reconnect"));
+    }
+
+    /**
+     * Returns the configured TLS options, or {@code null} for plaintext TCP.
+     *
+     * @return TLS options or {@code null}
+     */
+    public TlsOptions tlsOptions() {
+        return tls;
+    }
+
+    /**
+     * Returns the configured reconnect policy.
+     *
+     * @return reconnect options
+     */
+    public ReconnectOptions reconnectOptions() {
+        return reconnect;
     }
 
     private static Duration check(Duration d) {
@@ -212,6 +259,7 @@ public final class ConnectOptions {
     public String toString() {
         return "ConnectOptions[user=" + user + ", password=" + (password != null ? "(hidden)" : "null")
                 + ", passwordFile=" + passwordFile + ", requireAuth=" + requireAuth + ", connectTimeout="
-                + connectTimeout + ", requestTimeout=" + requestTimeout + "]";
+                + connectTimeout + ", requestTimeout=" + requestTimeout + ", tls=" + tls
+                + ", reconnect=" + reconnect + "]";
     }
 }

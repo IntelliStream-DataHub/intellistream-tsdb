@@ -30,9 +30,10 @@ use crate::pack;
 use crate::protocol::extend_i64s;
 use crate::protocol::{
     BUCKET_ROW, Cursor, FrameBuf, HELLO_AUTH, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN,
-    PROTOCOL_VERSION, REPLACE_HEADER, REPLY_HEADER, SCRAM_SHA256, SPREAD, SPREAD_ROW, TWA_HEADER, TWA_ROW,
-    USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
+    PROTOCOL_VERSION, REPLACE_HEADER, REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SPREAD, SPREAD_ROW, TWA_HEADER,
+    TWA_ROW, USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
 };
+use crate::tls::{self, ReconnectOptions, TlsOptions, Transport};
 use crate::types::{
     Bucket, Group, Order, Points, QueryOpts, QueryStats, Rows, SpreadBucket, Stats, TwaBucket, TwaOpts,
 };
@@ -95,7 +96,7 @@ impl Packer {
 /// # Ok::<(), tsdb_client::Error>(())
 /// ```
 pub struct Client {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<Transport>,
     req: FrameBuf,
     /// The payload of the last reply, after its status.
     body: Vec<u8>,
@@ -113,9 +114,10 @@ pub struct Client {
     level: i32,
     /// The server's protocol version, once asked.
     server_version: Option<u32>,
-    /// From HELLO: the server requires a login, and offers SCRAM-SHA-256.
+    /// From HELLO: the server requires a login, and offers SCRAM-SHA-256 / SCRAM-SHA-256-PLUS.
     login_required: bool,
     scram: bool,
+    scram_plus: bool,
     packer: Option<Packer>,
     bytes_sent: u64,
     /// Protocol 13: the time budget of one request's retries (UNAVAILABLE, MOVED); `None`: no retry.
@@ -138,10 +140,15 @@ pub struct Client {
     /// The connect string's nodes, shuffled once, for the reconnect after MOVED; `node_at` is the one in use.
     nodes: Vec<String>,
     node_at: usize,
-    /// The login, for the reconnects.
+    /// The address this client originally connected to (for explicit or automatic reconnect).
+    target: Option<String>,
+    /// The login, TLS, timeout, and reconnect options.
     opts: ConnectOptions,
     /// Names `latest_by_name` has resolved: an id never changes meaning, so an entry is never stale.
     names: std::collections::HashMap<String, SeriesId>,
+    /// Count of pipelined inserts whose outcome became unknown when an auto-reconnect replaced a broken socket.
+    /// Reported on the next `wait()` until an explicit `reconnect()` resets it.
+    unacked_lost: usize,
 }
 
 /// A request kept for a resend.
@@ -157,7 +164,8 @@ const KEEP_BYTES: usize = 128 << 20;
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("peer", &self.stream.get_ref().peer_addr().ok())
+            .field("peer", &self.stream.get_ref().as_tcp().peer_addr().ok())
+            .field("tls", &self.stream.get_ref().is_tls())
             .field("pending", &self.pending)
             .field("broken", &self.broken)
             .field("compression", &self.level)
@@ -184,6 +192,8 @@ pub struct ConnectOptions {
     password_file: Option<std::path::PathBuf>,
     require_auth: bool,
     timeout: Option<Duration>,
+    tls: Option<TlsOptions>,
+    pub(crate) reconnect: ReconnectOptions,
 }
 
 /// Password bytes, wiped when dropped.
@@ -207,6 +217,8 @@ impl fmt::Debug for ConnectOptions {
             .field("password_file", &self.password_file)
             .field("require_auth", &self.require_auth)
             .field("timeout", &self.timeout)
+            .field("tls", &self.tls)
+            .field("reconnect", &self.reconnect)
             .finish()
     }
 }
@@ -256,6 +268,28 @@ impl ConnectOptions {
         self
     }
 
+    /// Enables TLS (and optional mTLS / SNI) on this connection.
+    pub fn tls(mut self, tls: TlsOptions) -> ConnectOptions {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Configures automatic reconnect with exponential backoff and jitter.
+    pub fn reconnect(mut self, reconnect: ReconnectOptions) -> ConnectOptions {
+        self.reconnect = reconnect;
+        self
+    }
+
+    /// Returns the configured TLS options, if any.
+    pub fn tls_options(&self) -> Option<&TlsOptions> {
+        self.tls.as_ref()
+    }
+
+    /// Returns the configured reconnect policy.
+    pub fn reconnect_options(&self) -> &ReconnectOptions {
+        &self.reconnect
+    }
+
     /// The password: given, or the first line of the password file.
     fn password_bytes(&self) -> Result<Secret> {
         if let Some(p) = &self.password {
@@ -296,6 +330,9 @@ impl ConnectOptions {
     fn check(&self) -> Result<()> {
         if self.user.is_some() && self.password.is_none() && self.password_file.is_none() {
             return Err(Error::InvalidArgument("a user without a password or a password file".into()));
+        }
+        if let Some(t) = &self.tls {
+            let _ = t.client_config()?;
         }
         match &self.password {
             Some(p) => check_password(&p.0),
@@ -390,6 +427,10 @@ impl Client {
     /// # Ok::<(), tsdb_client::Error>(())
     /// ```
     ///
+    /// Note: `addr` is resolved to socket addresses before the TLS handshake. When connecting with TLS to a
+    /// DNS-named server certificate, either set [`TlsOptions::sni_host`](crate::TlsOptions::sni_host) or use
+    /// [`Client::connect_addr`].
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for a user without a password or password file, or a password file without
@@ -399,11 +440,49 @@ impl Client {
     pub fn connect_opts(addr: impl ToSocketAddrs, opts: &ConnectOptions) -> Result<Client> {
         opts.check()?;
         let t = opts.timeout.unwrap_or(CONNECT_TIMEOUT);
-        let mut c = Client::new(connect_each(addr, t)?)?;
-        c.set_timeout(Some(t))?;
+        let tcp = connect_each(addr, t)?;
+        let peer_target = tcp.peer_addr().ok().map(|a| a.to_string());
+        Client::finish_connect(tcp, None, peer_target, t, opts)
+    }
+
+    /// Connects to an address string `"host:port"` (or `"[::1]:port"` / `"host"`), automatically using the
+    /// hostname for TLS Server Name Indication (SNI) and certificate verification unless overridden in
+    /// [`TlsOptions::sni_host`]. Also remembers the original hostname for DNS re-resolution on reconnect.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `addr` is not a valid `host[:port]` string; otherwise as
+    /// [`connect_opts`](Client::connect_opts).
+    pub fn connect_addr(addr: &str, opts: &ConnectOptions) -> Result<Client> {
+        opts.check()?;
+        let parsed = ha::parse_node(addr)
+            .ok_or_else(|| Error::InvalidArgument(format!("{addr:?} is not a host:port")))?;
+        let host_hint = tls::extract_host(&parsed).map(str::to_string);
+        let t = opts.timeout.unwrap_or(CONNECT_TIMEOUT);
+        let tcp = connect_each(parsed.as_str(), t)?;
+        Client::finish_connect(tcp, host_hint.as_deref(), Some(parsed), t, opts)
+    }
+
+    fn finish_connect(
+        tcp: TcpStream,
+        host_hint: Option<&str>,
+        target: Option<String>,
+        connect_t: Duration,
+        opts: &ConnectOptions,
+    ) -> Result<Client> {
+        tcp.set_nodelay(true)?;
+        let _ = keepalive::apply(&tcp, Some(KeepAlive::default()));
+        tcp.set_read_timeout(Some(connect_t))?;
+        tcp.set_write_timeout(Some(connect_t))?;
+        let transport = match &opts.tls {
+            Some(tls_opts) => tls::wrap_tls(tcp, host_hint, tls_opts)?,
+            None => Transport::Tcp(tcp),
+        };
+        let mut c = Client::from_transport(transport);
         c.handshake(opts)?;
         c.set_timeout(opts.timeout)?;
         c.opts = opts.clone();
+        c.target = target;
         Ok(c)
     }
 
@@ -436,15 +515,23 @@ impl Client {
     /// As [`from_stream`](Client::from_stream) and [`connect_opts`](Client::connect_opts).
     pub fn from_stream_opts(stream: TcpStream, opts: &ConnectOptions) -> Result<Client> {
         opts.check()?;
-        let mut c = Client::new(stream)?;
+        let peer_target = stream.peer_addr().ok().map(|a| a.to_string());
+        stream.set_nodelay(true)?;
+        let _ = keepalive::apply(&stream, Some(KeepAlive::default()));
+        let transport = match &opts.tls {
+            Some(tls_opts) => tls::wrap_tls(stream, None, tls_opts)?,
+            None => Transport::Tcp(stream),
+        };
+        let mut c = Client::from_transport(transport);
         c.handshake(opts)?;
         c.opts = opts.clone();
+        c.target = peer_target;
         Ok(c)
     }
 
     /// The first HELLO of a connection (the server's version must be at least [`PROTOCOL_MIN`]), then the login.
     fn handshake(&mut self, opts: &ConnectOptions) -> Result<()> {
-        self.run(|c| {
+        self.run_raw(|c| {
             c.hello()?;
             c.login(opts)
         })
@@ -453,8 +540,15 @@ impl Client {
     fn new(stream: TcpStream) -> Result<Client> {
         stream.set_nodelay(true)?;
         let _ = keepalive::apply(&stream, Some(KeepAlive::default()));
-        Ok(Client {
-            stream: BufReader::with_capacity(READ_BUF, stream),
+        let target = stream.peer_addr().ok().map(|a| a.to_string());
+        let mut c = Client::from_transport(Transport::Tcp(stream));
+        c.target = target;
+        Ok(c)
+    }
+
+    fn from_transport(transport: Transport) -> Client {
+        Client {
+            stream: BufReader::with_capacity(READ_BUF, transport),
             req: FrameBuf::default(),
             body: Vec::new(),
             next_id: 0,
@@ -467,6 +561,7 @@ impl Client {
             server_version: None,
             login_required: false,
             scram: false,
+            scram_plus: false,
             packer: None,
             bytes_sent: 0,
             retry: Some(DEFAULT_RETRY_BUDGET),
@@ -479,9 +574,89 @@ impl Client {
             delivered: None,
             nodes: Vec::new(),
             node_at: 0,
+            target: None,
             opts: ConnectOptions::default(),
             names: std::collections::HashMap::new(),
-        })
+            unacked_lost: 0,
+        }
+    }
+
+    /// Whether this connection is encrypted with TLS.
+    pub fn is_tls(&self) -> bool {
+        self.stream.get_ref().is_tls()
+    }
+
+    /// Re-establishes the underlying connection (and TLS + SCRAM login) using the configured address(es) and
+    /// [`ReconnectOptions`] backoff. Clears [`is_broken`](Client::is_broken) on success and resets any pending
+    /// pipelined state from the dead socket.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if no reconnect target is known; [`Error::Auth`] if authentication fails;
+    /// otherwise the last [`Error::Io`] encountered.
+    pub fn reconnect(&mut self) -> Result<()> {
+        self.reconnect_with_backoff(false)
+    }
+
+    fn reconnect_with_backoff(&mut self, preserve_lost: bool) -> Result<()> {
+        let mut candidates = Vec::new();
+        if let Some(t) = &self.target {
+            candidates.push(t.clone());
+        }
+        for n in &self.nodes {
+            if !candidates.contains(n) {
+                candidates.push(n.clone());
+            }
+        }
+        if candidates.is_empty() {
+            return Err(Error::InvalidArgument("no target address available for reconnect".into()));
+        }
+        let max_attempts = self.opts.reconnect.attempts();
+        let old_timeout = self.timeout();
+        let old_level = self.level;
+        let old_retry = self.retry;
+        let lost_pending = if preserve_lost {
+            self.unacked_lost.saturating_add(self.pending)
+        } else {
+            0
+        };
+        let carried_status = if preserve_lost { self.pending_status } else { 0 };
+        let carried_err = if preserve_lost && self.pending_status != 0 {
+            Some(self.refused_err.clone())
+        } else {
+            None
+        };
+        let opts = self.opts.clone();
+        let mut last_err = Error::Io(io::Error::new(io::ErrorKind::NotConnected, "reconnect failed"));
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                std::thread::sleep(self.opts.reconnect.delay_for(attempt - 1));
+            }
+            for addr in &candidates {
+                match Client::connect_addr(addr, &opts) {
+                    Ok(mut fresh) => {
+                        let _ = fresh.set_timeout(old_timeout);
+                        fresh.level = old_level;
+                        fresh.retry = old_retry;
+                        fresh.nodes = self.nodes.clone();
+                        if let Some(idx) = fresh.nodes.iter().position(|n| n == addr) {
+                            fresh.node_at = idx;
+                        }
+                        fresh.names = std::mem::take(&mut self.names);
+                        fresh.unacked_lost = lost_pending;
+                        if let Some(ei) = carried_err {
+                            fresh.pending_status = carried_status;
+                            fresh.refused_err = ei;
+                        }
+                        *self = fresh;
+                        return Ok(());
+                    }
+                    Err(e @ Error::Auth(_)) => return Err(e),
+                    Err(e) => last_err = e,
+                }
+            }
+        }
+        Err(last_err)
     }
 
     /// Sets how much inserts are compressed (the zstd level).
@@ -533,7 +708,7 @@ impl Client {
     ///
     /// [`Error::Io`] if the socket refuses the timeout (a zero duration).
     pub fn set_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        let s = self.stream.get_ref();
+        let s = self.stream.get_ref().as_tcp();
         s.set_read_timeout(timeout)?;
         s.set_write_timeout(timeout)?;
         Ok(())
@@ -541,7 +716,7 @@ impl Client {
 
     /// The timeout set by [`set_timeout`](Client::set_timeout); `None` waits forever.
     pub fn timeout(&self) -> Option<Duration> {
-        self.stream.get_ref().read_timeout().ok().flatten()
+        self.stream.get_ref().as_tcp().read_timeout().ok().flatten()
     }
 
     /// Whether an earlier I/O or protocol error (a timeout included) made the
@@ -562,7 +737,7 @@ impl Client {
     ///
     /// [`Error::Io`] if the socket refuses the option.
     pub fn set_keepalive(&self, keepalive: Option<KeepAlive>) -> Result<()> {
-        keepalive::apply(self.stream.get_ref(), keepalive)?;
+        keepalive::apply(self.stream.get_ref().as_tcp(), keepalive)?;
         Ok(())
     }
 
@@ -594,19 +769,24 @@ impl Client {
         // login is not talked to
         let flags = r.u16()?;
         let mut scram = false;
+        let mut scram_plus = false;
         for _ in 0..r.u16()? {
             let n = r.u8()? as usize;
-            scram |= r.take(n)? == SCRAM_SHA256.as_bytes();
+            let m = r.take(n)?;
+            scram |= m == SCRAM_SHA256.as_bytes();
+            scram_plus |= m == SCRAM_SHA256_PLUS.as_bytes();
         }
         end(&r)?;
         self.login_required = flags & HELLO_AUTH != 0;
         self.scram = scram;
+        self.scram_plus = scram_plus;
         self.server_version = Some(v);
         Ok(v)
     }
 
     /// After HELLO: logs in when the server asks for it, and refuses a server that does not when the options
-    /// require a login.
+    /// require a login. Uses `SCRAM-SHA-256-PLUS` with RFC 5929 `tls-server-end-point` channel binding when on
+    /// TLS and offered by the server, and sends GS2 `"y,,"` downgrade detection if on TLS without PLUS.
     fn login(&mut self, o: &ConnectOptions) -> Result<()> {
         if !self.login_required {
             if o.require_auth {
@@ -619,11 +799,19 @@ impl Client {
         let Some(user) = o.user.as_deref() else {
             return Err(Error::Auth("tsdbd requires a login: give a user and a password (ConnectOptions)".into()));
         };
-        if !self.scram {
+        let cb = self.stream.get_ref().channel_binding();
+        let s = if self.scram_plus && cb.is_some() {
+            Scram::start_plus(user, cb.as_deref().expect("checked"))?
+        } else if self.scram {
+            if cb.is_some() {
+                Scram::start_downgrade_check(user)?
+            } else {
+                Scram::start(user)?
+            }
+        } else {
             return Err(Error::Auth("tsdbd offers no login mechanism this client speaks (SCRAM-SHA-256)".into()));
-        }
+        };
         let pw = o.password_bytes()?;
-        let s = Scram::start(user)?;
         let body = s.start_body();
         login_status(self.request(Op::AuthStart, |f| {
             f.bytes(&body);
@@ -649,7 +837,7 @@ impl Client {
     /// The first error among the pending inserts.
     pub fn close(mut self) -> Result<()> {
         let r = if self.broken { Ok(()) } else { self.wait() };
-        let _ = self.stream.get_ref().shutdown(Shutdown::Both);
+        let _ = self.stream.get_ref().as_tcp().shutdown(Shutdown::Both);
         r
     }
 
@@ -676,7 +864,7 @@ impl Client {
     /// [`Status::NotFound`] if there is no series `name`; otherwise as
     /// [`series`](Client::series).
     pub fn series_lookup(&mut self, name: &str) -> Result<SeriesId> {
-        self.run(|c| c.series_req(name, false, None))
+        self.run_read(|c| c.series_req(name, false, None))
     }
 
     /// Returns the id of series `name`, creating it (float32) in the volume
@@ -704,7 +892,7 @@ impl Client {
     /// [`Status::NotFound`] if there is no such series; [`Error::Io`] if the connection fails, [`Error::Protocol`] if the reply makes no sense;
     /// after either the client refuses further calls.
     pub fn series_name(&mut self, id: SeriesId) -> Result<String> {
-        self.run(|c| {
+        self.run_read(|c| {
             c.request(Op::SeriesName, |f| {
                 f.u64(id);
             })?;
@@ -785,7 +973,7 @@ impl Client {
     /// [`Status::NotFound`] if there is no such series; [`Error::Io`] if the connection fails, [`Error::Protocol`] if the reply makes no sense;
     /// after either the client refuses further calls.
     pub fn series_type(&mut self, id: SeriesId) -> Result<ValueType> {
-        self.run(|c| {
+        self.run_read(|c| {
             c.request(Op::SeriesType, |f| {
                 f.u64(id);
             })?;
@@ -817,7 +1005,7 @@ impl Client {
     /// [`Status::NotFound`] if `name` has no code; as [`state`](Client::state)
     /// otherwise.
     pub fn state_lookup(&mut self, series: SeriesId, name: &str) -> Result<u32> {
-        self.run(|c| c.state_req(series, name, false))
+        self.run_read(|c| c.state_req(series, name, false))
     }
 
     /// Returns the name of state `code` in the dictionary of `series`'s volume.
@@ -827,7 +1015,7 @@ impl Client {
     /// [`Status::NotFound`] for an unknown code; [`Error::Io`] if the connection fails, [`Error::Protocol`] if the reply makes no sense;
     /// after either the client refuses further calls.
     pub fn state_name(&mut self, series: SeriesId, code: u32) -> Result<String> {
-        self.run(|c| {
+        self.run_read(|c| {
             c.request(Op::StateName, |f| {
                 f.u64(series).u32(code);
             })?;
@@ -1011,6 +1199,20 @@ impl Client {
     /// The first error among them; [`Error::Io`] if the connection fails, [`Error::Protocol`] if the reply makes no sense;
     /// after either the client refuses further calls.
     pub fn wait(&mut self) -> Result<()> {
+        if self.unacked_lost > 0 {
+            let n = self.unacked_lost;
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                format!("connection broke with {n} pipelined insert(s) unacknowledged; outcome unknown"),
+            )));
+        }
+        if self.broken && (self.pending > 0 || self.pending_status != 0) {
+            let n = self.pending.max(1);
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                format!("connection broke with {n} pipelined insert(s) unacknowledged; outcome unknown"),
+            )));
+        }
         self.run(|c| c.wait_inner())
     }
 
@@ -1234,7 +1436,7 @@ impl Client {
     /// ```
     pub fn query_points(&mut self, series: SeriesId, range: impl RangeBounds<i64>, opts: QueryOpts) -> Result<Points> {
         let (start, end) = bounds(&range);
-        self.run(|c| {
+        self.run_read(|c| {
             let mut p = Points::default();
             c.raw_stream(series, start, end, opts, |ts, v| {
                 extend_i64s(&mut p.ts, ts);
@@ -1265,7 +1467,7 @@ impl Client {
         F: FnMut(&[i64], &[Value]) -> ControlFlow<()>,
     {
         let (start, end) = bounds(&range);
-        self.run(|c| {
+        self.run_read(|c| {
             let (mut ts, mut vs) = (Vec::new(), Vec::new());
             c.raw_stream(series, start, end, opts, |tb, vb| {
                 ts.clear();
@@ -1335,7 +1537,7 @@ impl Client {
     /// ```
     pub fn query_rows(&mut self, series: SeriesId, range: impl RangeBounds<i64>, opts: QueryOpts) -> Result<Rows> {
         let (start, end) = bounds(&range);
-        self.run(|c| c.rows_stream(series, start, end, opts, None))
+        self.run_read(|c| c.rows_stream(series, start, end, opts, None))
     }
 
     /// LTTB downsampling: at most `threshold` points of `series` in
@@ -1362,7 +1564,7 @@ impl Client {
         opts: QueryOpts,
     ) -> Result<Rows> {
         let (start, end) = bounds(&range);
-        self.run(|c| {
+        self.run_read(|c| {
             c.rows_stream(series, start, end, opts, Some(threshold))
         })
     }
@@ -1426,7 +1628,7 @@ impl Client {
         F: FnMut(&[i64], &Column) -> ControlFlow<()>,
     {
         let (start, end) = bounds(&range);
-        self.run(|c| {
+        self.run_read(|c| {
             let (mut ts, mut col) = (Vec::new(), Column::empty(ValueType::Float32));
             c.values_stream(series, start, end, opts, |chunk| {
                 if chunk.n == 0 {
@@ -1589,7 +1791,7 @@ impl Client {
         if interval_ms < 0 {
             return Err(Error::Server(Status::Invalid));
         }
-        self.run(|c| c.buckets(series, start, end, interval_ms, None, opts))
+        self.run_read(|c| c.buckets(series, start, end, interval_ms, None, opts))
     }
 
     /// Aggregates `series` over `range` by calendar periods, such as days in a
@@ -1628,7 +1830,7 @@ impl Client {
         opts: QueryOpts,
     ) -> Result<Vec<Bucket>> {
         let (start, end) = bounds(&range);
-        self.run(|c| match group {
+        self.run_read(|c| match group {
             Some(g) if g.timezone.as_deref().is_some_and(|z| z != "UTC") => {
                 if !c.group_local(series, start, end, g, opts, 0)? {
                     return Ok(Vec::new());
@@ -1717,7 +1919,7 @@ impl Client {
         opts: QueryOpts,
     ) -> Result<Vec<Bucket>> {
         let (start, end) = self::bounds(&range);
-        self.run(
+        self.run_read(
             |c| if c.bounds_send(series, start, end, bounds, opts, 0)? { c.read_buckets() } else { Ok(Vec::new()) },
         )
     }
@@ -1848,7 +2050,7 @@ impl Client {
         if interval_ms < 0 {
             return Err(Error::Server(Status::Invalid));
         }
-        self.run(|c| {
+        self.run_read(|c| {
             if c.buckets_send(series, start, end, interval_ms, None, opts, SPREAD)? {
                 c.read_spread()
             } else {
@@ -1867,7 +2069,7 @@ impl Client {
         opts: QueryOpts,
     ) -> Result<Vec<SpreadBucket>> {
         let (start, end) = bounds(&range);
-        self.run(|c| {
+        self.run_read(|c| {
             let sent = match group {
                 Some(g) if g.timezone.as_deref().is_some_and(|z| z != "UTC") => {
                     c.group_local(series, start, end, g, opts, SPREAD)?
@@ -1887,7 +2089,7 @@ impl Client {
         opts: QueryOpts,
     ) -> Result<Vec<SpreadBucket>> {
         let (start, end) = self::bounds(&range);
-        self.run(|c| {
+        self.run_read(|c| {
             if c.bounds_send(series, start, end, bounds, opts, SPREAD)? { c.read_spread() } else { Ok(Vec::new()) }
         })
     }
@@ -1922,7 +2124,7 @@ impl Client {
         if interval_ms < 0 {
             return Err(Error::Server(Status::Invalid));
         }
-        self.run(|c| c.twa_req(series, start, end, interval_ms, 0, 0, &[], opts))
+        self.run_read(|c| c.twa_req(series, start, end, interval_ms, 0, 0, &[], opts))
     }
 
     /// Time-weighted averages by calendar periods (`None`: one bucket). Periods in a time
@@ -1936,7 +2138,7 @@ impl Client {
         opts: TwaOpts,
     ) -> Result<Vec<TwaBucket>> {
         let (start, end) = bounds(&range);
-        self.run(|c| {
+        self.run_read(|c| {
             let Some(g) = group else {
                 return c.twa_req(series, start, end, 0, 0, 0, &[], opts);
             };
@@ -1984,7 +2186,7 @@ impl Client {
     ) -> Result<Vec<TwaBucket>> {
         let (start, end) = self::bounds(&range);
         check_bounds(bounds)?;
-        self.run(|c| c.twa_req(series, start, end, 0, 0, 0, bounds, opts))
+        self.run_read(|c| c.twa_req(series, start, end, 0, 0, 0, bounds, opts))
     }
 
     /// QUERY_TWA.
@@ -2137,7 +2339,7 @@ impl Client {
     ///
     /// As [`set_retention`](Client::set_retention).
     pub fn retention(&mut self, series: SeriesId) -> Result<i64> {
-        self.run(|c| {
+        self.run_read(|c| {
             c.request(Op::GetRetention, |f| {
                 f.u64(series);
             })?;
@@ -2188,7 +2390,7 @@ impl Client {
     /// [`Error::Io`] if the connection fails, [`Error::Protocol`] if the reply makes no sense;
     /// after either the client refuses further calls.
     pub fn stats(&mut self) -> Result<Stats> {
-        self.run(|c| {
+        self.run_read(|c| {
             c.request(Op::Stats, |_| {})?;
             let mut r = Cursor::new(&c.body);
             Ok(Stats {
@@ -2245,7 +2447,7 @@ impl Client {
     ///
     /// [`Error::Io`] and [`Error::Protocol`] as any call.
     pub fn whoami(&mut self) -> Result<User> {
-        self.run(|c| {
+        self.run_read(|c| {
             c.request(Op::Whoami, |_| {})?;
             let mut r = Cursor::new(&c.body);
             let u = auth::read_user(&mut r)?;
@@ -2385,8 +2587,8 @@ impl Client {
 
     // ---------------------------------------------------------------- I/O
 
-    /// Runs one public call; an I/O or protocol error leaves the client unusable.
-    fn run<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    /// Runs one public call without auto-reconnect (used by handshake).
+    fn run_raw<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.broken {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -2397,7 +2599,6 @@ impl Client {
         match r {
             Err(Error::Io(e)) => {
                 self.broken = true;
-                // a socket timeout is WouldBlock on Unix, TimedOut on Windows
                 Err(Error::Io(if e.kind() == io::ErrorKind::WouldBlock {
                     io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for the server")
                 } else {
@@ -2407,6 +2608,44 @@ impl Client {
             Err(Error::Protocol(_)) => {
                 self.broken = true;
                 r
+            }
+            r => r,
+        }
+    }
+
+    /// Runs one public call; when [`ReconnectOptions`] is enabled and the connection was already broken
+    /// before sending, reconnects transparently first. Never silently duplicates an in-flight write whose
+    /// outcome became uncertain after an I/O break.
+    fn run<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.broken && self.opts.reconnect.is_enabled() {
+            self.reconnect_with_backoff(true)?;
+        }
+        self.run_raw(f)
+    }
+
+    /// Runs an idempotent read call; when [`ReconnectOptions`] is enabled, reconnects with backoff and retries
+    /// once on I/O failure if no pending writes were in flight and no reply chunk (of any request in this call)
+    /// had been delivered yet.
+    fn run_read<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        if self.broken && self.opts.reconnect.is_enabled() {
+            self.reconnect_with_backoff(true)?;
+        }
+        let had_pending = self.pending > 0;
+        let start_id = self.reply_id;
+        self.delivered = None;
+        match self.run_raw(&mut f) {
+            Err(Error::Io(e))
+                if self.opts.reconnect.is_enabled()
+                    && !had_pending
+                    && self.delivered.is_none()
+                    && self.reply_id == start_id =>
+            {
+                if self.reconnect_with_backoff(true).is_ok() {
+                    self.delivered = None;
+                    self.run_raw(&mut f)
+                } else {
+                    Err(Error::Io(e))
+                }
             }
             r => r,
         }
@@ -2469,8 +2708,7 @@ impl Client {
             }
         }
         let frame = self.req.finish();
-        let mut s: &TcpStream = self.stream.get_ref();
-        s.write_all(frame)?;
+        self.stream.get_mut().write_all(frame)?;
         self.bytes_sent += frame.len() as u64;
         self.next_id = self.next_id.wrapping_add(1);
         Ok(())
@@ -2500,18 +2738,16 @@ impl Client {
 
     /// Sends the kept frame number `i` again (same id).
     fn write_kept(&mut self, i: usize) -> Result<()> {
-        let mut s: &TcpStream = self.stream.get_ref();
         let frame = &self.kept[i].frame;
-        s.write_all(frame)?;
+        self.stream.get_mut().write_all(frame)?;
         self.bytes_sent += frame.len() as u64;
         Ok(())
     }
 
     /// Sends the single-flight kept frame in `self.req` again (same id).
     fn write_req_kept(&mut self) -> Result<()> {
-        let mut s: &TcpStream = self.stream.get_ref();
         let frame = self.req.as_bytes();
-        s.write_all(frame)?;
+        self.stream.get_mut().write_all(frame)?;
         self.bytes_sent += frame.len() as u64;
         Ok(())
     }
@@ -2551,7 +2787,7 @@ impl Client {
     ///
     /// [`Status::Invalid`] from a server older than 13; otherwise as every call.
     pub fn topology(&mut self) -> Result<Topology> {
-        self.run(|c| {
+        self.run_read(|c| {
             c.request(Op::Topology, |_| {})?;
             ha::decode_topology(&c.body)
         })
@@ -2563,7 +2799,7 @@ impl Client {
     ///
     /// [`Status::Denied`] for a user who is no superuser; [`Status::Invalid`] from a server older than 13.
     pub fn server_status(&mut self) -> Result<String> {
-        self.run(|c| {
+        self.run_read(|c| {
             c.request(Op::Status, |_| {})?;
             // u32 length of the text, then the text: the length must be exactly what follows it
             match c.body.split_first_chunk::<4>() {
@@ -2608,7 +2844,7 @@ impl Client {
         }
         let mut last = Error::InvalidArgument("no nodes".into());
         for (i, a) in list.iter().enumerate() {
-            match Client::connect_opts(a.as_str(), opts) {
+            match Client::connect_addr(a.as_str(), opts) {
                 Ok(mut c) => {
                     c.nodes = list;
                     c.node_at = i;
@@ -2630,11 +2866,18 @@ impl Client {
             return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         let connect_t = self.opts.timeout.unwrap_or(CONNECT_TIMEOUT).min(left);
-        let stream = connect_each(addr, connect_t)?;
-        stream.set_nodelay(true)?;
-        let _ = keepalive::apply(&stream, Some(KeepAlive::default()));
+        let tcp = connect_each(addr, connect_t)?;
+        tcp.set_nodelay(true)?;
+        let _ = keepalive::apply(&tcp, Some(KeepAlive::default()));
+        tcp.set_read_timeout(Some(connect_t))?;
+        tcp.set_write_timeout(Some(connect_t))?;
+        let host_hint = tls::extract_host(addr);
+        let transport = match &self.opts.tls {
+            Some(tls_opts) => tls::wrap_tls(tcp, host_hint, tls_opts)?,
+            None => Transport::Tcp(tcp),
+        };
         let old_timeout = self.timeout();
-        let old = std::mem::replace(&mut self.stream, BufReader::with_capacity(READ_BUF, stream));
+        let old = std::mem::replace(&mut self.stream, BufReader::with_capacity(READ_BUF, transport));
         // the handshake's own ids: the server only echoes them; its calls trim the kept frames: hide them meanwhile
         self.promote_req_kept();
         let (saved_reply, saved_pending, saved_next) = (self.reply_id, self.pending, self.next_id);
@@ -2658,6 +2901,7 @@ impl Client {
         match r {
             Ok(()) => {
                 let _ = self.set_timeout(old_timeout);
+                self.target = Some(addr.to_string());
                 Ok(())
             }
             Err(e) => {
@@ -2782,9 +3026,9 @@ impl Client {
             rem -= take;
         }
         #[cfg(unix)]
-        if rem >= READ_BUF {
+        if rem >= READ_BUF && !self.stream.get_ref().is_tls() {
             debug_assert!(self.stream.buffer().is_empty());
-            return read_exact_uninit_unix(self.stream.get_ref(), &mut self.body, rem);
+            return read_exact_uninit_unix(self.stream.get_ref().as_tcp(), &mut self.body, rem);
         }
         while rem > 0 {
             let buf = match self.stream.fill_buf() {

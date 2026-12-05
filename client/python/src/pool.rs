@@ -17,7 +17,7 @@ use ::tsdb_client as tc;
 use tc::ValueType;
 
 use crate::arrays::{BucketsMany, agg_queries, inserts, many_cols, points_list, range_queries, with_batches};
-use crate::{closed, connect, connect_options, latest, multi, opts, retry_budget, stats, to_pyerr};
+use crate::{closed, connect, connect_options_full, latest, multi, opts, retry_budget, stats, to_pyerr};
 
 /// A pool of connections to tsdbd for batch calls that use them all at once.
 ///
@@ -111,9 +111,29 @@ impl Pool {
 #[pymethods]
 impl Pool {
     #[new]
-    #[pyo3(signature = (host = "127.0.0.1", port = tc::DEFAULT_PORT, connections = None, *, timeout = None,
-                        keepalive = true, user = None, password = None, password_file = None, require_auth = false,
-                        retry = 30.0))]
+    #[pyo3(signature = (
+        host = "127.0.0.1",
+        port = tc::DEFAULT_PORT,
+        connections = None,
+        *,
+        timeout = None,
+        keepalive = true,
+        user = None,
+        password = None,
+        password_file = None,
+        require_auth = false,
+        retry = 30.0,
+        tls = false,
+        ca_file = None,
+        ca_pem = None,
+        cert_file = None,
+        key_file = None,
+        cert_pem = None,
+        key_pem = None,
+        sni_host = None,
+        tls_verify = true,
+        tls_insecure = false,
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -127,6 +147,16 @@ impl Pool {
         password_file: Option<std::path::PathBuf>,
         require_auth: bool,
         retry: f64,
+        tls: bool,
+        ca_file: Option<std::path::PathBuf>,
+        ca_pem: Option<Vec<u8>>,
+        cert_file: Option<std::path::PathBuf>,
+        key_file: Option<std::path::PathBuf>,
+        cert_pem: Option<Vec<u8>>,
+        key_pem: Option<Vec<u8>>,
+        sni_host: Option<String>,
+        tls_verify: bool,
+        tls_insecure: bool,
     ) -> PyResult<Self> {
         let retry = retry_budget(retry)?;
         let n = connections.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -135,7 +165,10 @@ impl Pool {
         }
         // every connection, and every one that replaces a broken one, logs in with these; PBKDF2 runs once, as
         // the Rust client caches the keys per process
-        let opts = connect_options(timeout, user, password, password_file, require_auth)?;
+        let opts = connect_options_full(
+            timeout, user, password, password_file, require_auth, tls, ca_file, ca_pem, cert_file, key_file,
+            cert_pem, key_pem, sni_host, tls_verify, tls_insecure, false, None, None, None,
+        )?;
         let h = host.to_string();
         let pool = py
             .detach(|| tc::Pool::with_connector(n, move || connect(&h, port, &opts, keepalive, retry)))

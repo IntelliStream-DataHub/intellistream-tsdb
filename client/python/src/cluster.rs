@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `tsdb_client.ClusterClient`: cluster-aware smart-routing client with background topology refresh,
+//! per-node connection pooling, automatic reconnect, and TLS/mTLS/SNI support.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::RwLock;
+use std::time::Duration;
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
+
+use ::tsdb_client as tc;
+use tc::{ColumnRef, ValueType};
+
+use crate::{
+    Buckets, buckets, closed, column_to_py, connect_options_full, numpy_module, opts, points_to_py, range,
+    retry_budget, seconds, series_column, to_pyerr, topology_dict, ts_column, ts_to_py, value_type, values_column,
+};
+
+/// Thread-safe, cluster-aware smart-routing client with background topology refresh and automatic reconnect.
+///
+/// Routes requests directly to each volume's owning leader using cached `TOPOLOGY` state and per-node
+/// connection pools. Refreshes topology in the background periodically (`topology_refresh_s`) and reactively
+/// on any `MOVED`, `UNAVAILABLE`, or disconnect. Releases the GIL during all network operations.
+#[pyclass(module = "tsdb_client")]
+pub(crate) struct ClusterClient {
+    cluster: RwLock<Option<tc::ClusterClient>>,
+    seeds: String,
+    types: RwLock<HashMap<u64, ValueType>>,
+}
+
+impl ClusterClient {
+    fn with<T, F>(&self, py: Python<'_>, f: F) -> PyResult<T>
+    where
+        T: Send,
+        F: FnOnce(&tc::ClusterClient) -> tc::Result<T> + Send,
+    {
+        py.detach(|| f(self.cluster.read().unwrap_or_else(|e| e.into_inner()).as_ref().ok_or_else(closed)?))
+            .map_err(|e| to_pyerr(py, e))
+    }
+
+    fn cached_type(&self, py: Python<'_>, id: u64) -> PyResult<ValueType> {
+        if let Some(&t) = self.types.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            return Ok(t);
+        }
+        let t = self.with(py, |c| c.series_type(id))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, t);
+        Ok(t)
+    }
+}
+
+#[pymethods]
+impl ClusterClient {
+    #[new]
+    #[pyo3(signature = (
+        nodes,
+        *,
+        connections_per_node = 4,
+        topology_refresh_s = 30.0,
+        timeout = None,
+        user = None,
+        password = None,
+        password_file = None,
+        require_auth = false,
+        retry = 30.0,
+        compression = tc::DEFAULT_COMPRESSION,
+        tls = false,
+        ca_file = None,
+        ca_pem = None,
+        cert_file = None,
+        key_file = None,
+        cert_pem = None,
+        key_pem = None,
+        sni_host = None,
+        tls_verify = true,
+        tls_insecure = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        nodes: &str,
+        connections_per_node: usize,
+        topology_refresh_s: f64,
+        timeout: Option<f64>,
+        user: Option<String>,
+        password: Option<String>,
+        password_file: Option<PathBuf>,
+        require_auth: bool,
+        retry: f64,
+        compression: i32,
+        tls: bool,
+        ca_file: Option<PathBuf>,
+        ca_pem: Option<Vec<u8>>,
+        cert_file: Option<PathBuf>,
+        key_file: Option<PathBuf>,
+        cert_pem: Option<Vec<u8>>,
+        key_pem: Option<Vec<u8>>,
+        sni_host: Option<String>,
+        tls_verify: bool,
+        tls_insecure: bool,
+    ) -> PyResult<Self> {
+        if connections_per_node == 0 {
+            return Err(PyValueError::new_err("connections_per_node must be at least 1"));
+        }
+        let refresh = if topology_refresh_s == 0.0 {
+            Duration::ZERO
+        } else {
+            seconds(Some(topology_refresh_s))
+                .map_err(|_| PyValueError::new_err("topology_refresh_s must be >= 0 and finite"))?
+                .unwrap_or(Duration::ZERO)
+        };
+        let retry = retry_budget(retry)?;
+        let conn_opts = connect_options_full(
+            timeout,
+            user,
+            password,
+            password_file,
+            require_auth,
+            tls,
+            ca_file,
+            ca_pem,
+            cert_file,
+            key_file,
+            cert_pem,
+            key_pem,
+            sni_host,
+            tls_verify,
+            tls_insecure,
+            true,
+            None,
+            None,
+            None,
+        )?;
+        let copts = tc::ClusterOptions::new()
+            .connect(conn_opts)
+            .connections_per_node(connections_per_node)
+            .topology_refresh(refresh)
+            .compression(compression)
+            .retry(retry);
+        let seeds = nodes.to_string();
+        let cluster = py.detach(|| tc::ClusterClient::connect(&seeds, copts)).map_err(|e| match e {
+            tc::Error::InvalidArgument(m) => PyValueError::new_err(m),
+            e => to_pyerr(py, e),
+        })?;
+        Ok(ClusterClient {
+            cluster: RwLock::new(Some(cluster)),
+            seeds,
+            types: RwLock::default(),
+        })
+    }
+
+    /// Stops the background topology refresh thread and closes all pooled connections.
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| {
+            if let Some(c) = self.cluster.write().unwrap_or_else(|e| e.into_inner()).take() {
+                c.close();
+            }
+        });
+    }
+
+    /// Returns the cluster client itself, to use in a with statement.
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    /// Closes the cluster client at the end of a with block.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, PyTuple>) -> bool {
+        self.close(py);
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ClusterClient({:?})", self.seeds)
+    }
+
+    /// Returns the cached cluster topology dict without issuing a network request.
+    fn topology<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let t = self.with(py, |c| Ok(c.topology()))?;
+        topology_dict(py, &t)
+    }
+
+    /// Forces an immediate topology refresh from the cluster and returns the updated topology dict.
+    fn refresh_topology<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let t = self.with(py, tc::ClusterClient::refresh_topology)?;
+        topology_dict(py, &t)
+    }
+
+    /// Current cached topology generation number.
+    #[getter]
+    fn topology_generation(&self, py: Python<'_>) -> PyResult<u64> {
+        self.with(py, |c| Ok(c.topology_generation()))
+    }
+
+    /// Number of completed topology refreshes since connect (initial + periodic + reactive).
+    #[getter]
+    fn refresh_count(&self, py: Python<'_>) -> PyResult<u64> {
+        self.with(py, |c| Ok(c.refresh_count()))
+    }
+
+    /// Returns the cached leader node address for `series`, or None if unknown.
+    fn route_for_series(&self, py: Python<'_>, series: u64) -> PyResult<Option<String>> {
+        self.with(py, |c| Ok(c.route_for_series(series)))
+    }
+
+    /// Returns the cached leader node address for `volume`, or None if unknown.
+    fn route_for_volume(&self, py: Python<'_>, volume: u16) -> PyResult<Option<String>> {
+        self.with(py, |c| Ok(c.route_for_volume(volume)))
+    }
+
+    /// Creates or looks up a float32 series.
+    fn series(&self, py: Python<'_>, name: &str) -> PyResult<u64> {
+        let id = self.with(py, |c| c.series(name))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ValueType::Float32);
+        Ok(id)
+    }
+
+    /// Looks up an existing series by name.
+    fn series_lookup(&self, py: Python<'_>, name: &str) -> PyResult<u64> {
+        self.with(py, |c| c.series_lookup(name))
+    }
+
+    /// Creates or looks up a float32 series in volume `path`, routed directly to its leader.
+    fn series_at(&self, py: Python<'_>, name: &str, path: &str) -> PyResult<u64> {
+        let id = self.with(py, |c| c.series_at(name, path))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ValueType::Float32);
+        Ok(id)
+    }
+
+    /// Creates or looks up a typed series, routed directly to its volume leader if `path` is known.
+    #[pyo3(signature = (name, value_type = "float32", path = None))]
+    fn series_create(&self, py: Python<'_>, name: &str, value_type: &str, path: Option<&str>) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let id = self.with(py, |c| c.series_create(name, ty, path))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ty);
+        Ok(id)
+    }
+
+    /// Returns the name of `series`, routed directly to its volume leader.
+    fn series_name(&self, py: Python<'_>, series: u64) -> PyResult<String> {
+        self.with(py, |c| c.series_name(series))
+    }
+
+    /// Returns the value type name of `series`.
+    fn series_type(&self, py: Python<'_>, series: u64) -> PyResult<&'static str> {
+        Ok(self.cached_type(py, series)?.name())
+    }
+
+    /// Inserts rows into one series, routed directly to its volume leader.
+    #[pyo3(signature = (series, ts, values, *, value_type = None))]
+    fn insert_series(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(t) => self::value_type(t)?,
+            None => self.cached_type(py, series)?,
+        };
+        let col = values_column(values, ty)?;
+        self.with(py, |c| {
+            let (ts, col) = (ts.snap(), col.snap());
+            c.insert_series_values(series, &ts, ColumnRef::from(&col))
+        })
+    }
+
+    /// Inserts rows into many series, automatically grouping multi-volume rows by volume leader (not atomic across volumes).
+    #[pyo3(signature = (series, ts, values, *, value_type = None))]
+    fn insert(
+        &self,
+        py: Python<'_>,
+        series: &Bound<'_, PyAny>,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let sids = series_column(series)?;
+        let ty = match (value_type, sids.first()) {
+            (Some(t), _) => self::value_type(t)?,
+            (None, Some(id)) => self.cached_type(py, id)?,
+            (None, None) => ValueType::Float32,
+        };
+        let col = values_column(values, ty)?;
+        self.with(py, |c| {
+            let (ts, col, sids) = (ts.snap(), col.snap(), sids.snap());
+            c.insert_values(&sids, &ts, ColumnRef::from(&col))
+        })
+    }
+
+    /// Queries float32 rows directly from `series`'s volume leader.
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, numpy = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_raw<'py>(
+        &self,
+        py: Python<'py>,
+        series: u64,
+        start: Option<i64>,
+        end: Option<i64>,
+        order: &str,
+        limit: Option<u64>,
+        numpy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let o = opts(order, limit)?;
+        let p = self.with(py, |c| c.query_points(series, range(start, end), o))?;
+        points_to_py(py, p, numpy)
+    }
+
+    /// Queries typed rows (with nulls) directly from `series`'s volume leader.
+    #[pyo3(signature = (series, start = None, end = None, *, order = "asc", limit = None, numpy = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_values<'py>(
+        &self,
+        py: Python<'py>,
+        series: u64,
+        start: Option<i64>,
+        end: Option<i64>,
+        order: &str,
+        limit: Option<u64>,
+        numpy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let o = opts(order, limit)?;
+        let rows = self.with(py, |c| c.query_rows(series, range(start, end), o))?;
+        let np = numpy_module(py, numpy)?;
+        PyTuple::new(py, [ts_to_py(py, np, rows.ts)?, column_to_py(py, np, rows.values)?])
+    }
+
+    /// Queries aggregated buckets directly from `series`'s volume leader.
+    #[pyo3(signature = (series, start = None, end = None, interval_ms = 0))]
+    fn query_agg(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: Option<i64>,
+        end: Option<i64>,
+        interval_ms: i64,
+    ) -> PyResult<Buckets> {
+        self.with(py, |c| c.query_agg(series, range(start, end), interval_ms).map(buckets))
+    }
+
+    /// Deletes `[start, end)` from `series`, routed directly to its volume leader.
+    #[pyo3(signature = (series, start = None, end = None))]
+    fn delete_range(&self, py: Python<'_>, series: u64, start: Option<i64>, end: Option<i64>) -> PyResult<()> {
+        self.with(py, |c| c.delete_range(series, range(start, end)))
+    }
+
+    /// Sets retention on `series`, routed directly to its volume leader.
+    fn set_retention(&self, py: Python<'_>, series: u64, limit_ms: i64) -> PyResult<()> {
+        self.with(py, |c| c.set_retention(series, limit_ms))
+    }
+
+    /// Gets retention on `series`, routed directly to its volume leader.
+    fn retention(&self, py: Python<'_>, series: u64) -> PyResult<i64> {
+        self.with(py, |c| c.retention(series))
+    }
+}

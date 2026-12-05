@@ -51,7 +51,8 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_Z("storage.tier.cache", "tier-cache-mb", "MB", "",
          "Memory of the single-server tier's decoded granule cache. Default: a tenth of the RAM."),
     /* server */
-    CK_S("server.listen", "listen", "127.0.0.1", "The address clients connect to (there is no TLS: a trusted interface)."),
+    CK_S("server.listen", "listen", "127.0.0.1",
+         "The address clients connect to. Without TLS configured, bind to a trusted interface only."),
     CK_I("server.port", "port", "7070", "The client port; 0 lets the kernel choose (see server.port.file)."),
     CK_S("server.port.file", "port-file", "",
        "A file that tsdbd writes, once it serves, with \"PORT PID\" (and the metrics port), for a launcher to read."),
@@ -62,6 +63,18 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_D("server.frame.timeout", "frame-timeout", "s", "60s", "Close a connection that stops in the middle of a request."),
     CK_Z("server.max.request.memory", "max-request-memory", "MB", "",
        "Memory all requests in flight may hold. Default: an eighth of the RAM, at least 1G."),
+    /* tls */
+    CK_S("tls.cert", "tls-cert", "",
+         "Server certificate chain PEM file. Enables TLS on server.port (requires tls.key)."),
+    CK_S("tls.key", "tls-key", "", "Server private key PEM file (requires tls.cert)."),
+    CK_S("tls.ca", "tls-ca", "",
+         "CA bundle PEM file for verifying client certificates (mTLS; required when tls.client.auth is optional or require)."),
+    CK_E("tls.client.auth", "tls-client-auth", "none|optional|require", "none",
+         "Client certificate verification mode on TLS connections: none, optional, or require (strict mTLS)."),
+    CK_L("tls.sni", "tls-sni", "",
+         "Additional SNI certificates as HOST=CERT:KEY entries (exact host or *.suffix wildcard; comma-separated)."),
+    CK_E("tls.min.version", "tls-min-version", "1.2|1.3", "1.2",
+         "Minimum TLS protocol version on the client port: 1.2 or 1.3."),
     /* auth */
     CK_N("auth.enabled", "no-auth", "true",
        "false: no login, every client may read and write every series, the user admin operations are refused. A "

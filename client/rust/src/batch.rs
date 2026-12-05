@@ -283,6 +283,10 @@ impl Pool {
     /// connections that broke. Every connection logs in; PBKDF2 runs once per process for the user and
     /// password, not once per connection (the keys are cached).
     ///
+    /// Note: `addr` is resolved to socket addresses up front. When connecting with TLS to a DNS-named
+    /// certificate, set [`TlsOptions::sni_host`](crate::TlsOptions::sni_host) on `opts` (or use
+    /// [`Pool::with_connector`] with [`Client::connect_addr`]).
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for `n == 0`; the first connection's error ([`Error::Auth`] for a failed

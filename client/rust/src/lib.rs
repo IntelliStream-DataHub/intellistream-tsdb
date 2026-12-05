@@ -77,6 +77,7 @@ mod auth;
 mod batch;
 mod calendar;
 mod client;
+mod cluster;
 mod database;
 mod error;
 mod ha;
@@ -85,6 +86,7 @@ mod latest;
 mod pack;
 mod protocol;
 mod stats;
+mod tls;
 mod types;
 mod value;
 
@@ -95,6 +97,9 @@ pub use auth::{Grant, PASSWORD_MAX, Rights, SCRAM_ITERATIONS, Selector, User};
 pub use batch::{AggQuery, InsertBatch, Pool, RangeQuery, Target};
 pub use calendar::calendar_bounds;
 pub use client::{CONNECT_TIMEOUT, Client, ConnectOptions, DEFAULT_COMPRESSION};
+pub use cluster::{
+    ClusterClient, ClusterOptions, DEFAULT_CONNECTIONS_PER_NODE, DEFAULT_TOPOLOGY_REFRESH, volume_of,
+};
 pub use database::Database;
 pub use error::{Error, Result, Status, strerror};
 pub use ha::{
@@ -108,6 +113,7 @@ pub use stats::{
     Hot, HotKind, SSTAT_NO_BOUND, SSTAT_NO_RANGE, SSTAT_WRITE_FROM_MTIME, SeriesStat, TenantCaller, TenantNumbers,
     TenantOpts, TenantRow, TenantStats,
 };
+pub use tls::{ReconnectOptions, TlsOptions};
 pub use types::{
     Bucket, Buckets, Group, MultiOpts, Order, Points, QueryOpts, QueryStats, Rows, SpreadBucket, Stats, TwaBucket,
     TwaMethod, TwaOpts, Unit,

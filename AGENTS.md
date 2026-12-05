@@ -319,14 +319,20 @@ cgroup, so `nice` does not keep your work out of its way.
   `TSDBD_TEST_USAGE`: short writes, a hang, a full disk, a stepped clock), `test_cluster usagelog`, `tests/usagelog_read.h`.
   `server/metrics.c`: the `--metrics-port` thread (Prometheus text format, own poll loop, counters
   the server bumps through small hooks); `tsdb_get_volume_stats` feeds it. `docs/metrics.md` lists the metrics.
-  `server/auth.c`: login (SCRAM-SHA-256) and the rights checks: `auth_ops`, one row per op of `TSDB_OPS`
+  `server/auth.c`: login (SCRAM-SHA-256 and RFC 5929 `SCRAM-SHA-256-PLUS` over TLS) and the rights checks: `auth_ops`, one row per op of `TSDB_OPS`
   (who may send it, where its series are, the rights it needs), which `handle()` consults before its switch, and
-  the per-user rights maps. `server/users.c`: the USERS file, shared with `tools/users-cli.c` (`tsdb DIR user ...`,
+  the per-user rights maps. `server/tls.[ch]`: optional client-port TLS 1.2/1.3, mTLS (`--tls-ca`,
+  `--tls-client-auth none|optional|require`), SNI (`--tls-sni HOST=CERT:KEY`, exact and RFC 6125 wildcard), and
+  `tls-server-end-point` channel binding over OpenSSL memory BIOs loaded lazily via `dlopen` (zero `NEEDED` OpenSSL
+  libs; `NO_TLS=1` stub; `make dist` refuses missing OpenSSL headers unless `NO_TLS=1`; tested by `tests/test_tls.sh`).
+  `server/users.c`: the USERS file, shared with `tools/users-cli.c` (`tsdb DIR user ...`,
   which edits it beside a running tsdbd). `client/tsdb_crypto.c`: SHA-256, HMAC, PBKDF2 and base64 for SCRAM, used
   by tsdbd, the C client and the CLI. `docs/design-auth.md` is the design (decisions A1-A33).
-  `client/`: C client library (does not link the engine);
+  `client/`: C client library (does not link the engine; plaintext only);
   `client/rust`, `client/python` (PyO3 over the Rust crate; its shared glue is `client/python-common`), `client/java`:
-  the other clients, network only and Apache-2.0. The embedded bindings, which contain the engine and are AGPL-3.0:
+  the other clients, network only and Apache-2.0, with TLS/mTLS/SNI + `SCRAM-SHA-256-PLUS`, automatic reconnect with
+  backoff/jitter, and cluster-aware smart-routing (`ClusterClient` / `TsdbClusterClient`) with background topology
+  refresh. The embedded bindings, which contain the engine and are AGPL-3.0:
   `client/rust-embedded` (`tsdb_embedded::Db`; it uses the client crate's `#[doc(hidden)] __private` module and
   `client/rust-sys`), `client/python-embedded` (the wheel `intellistream-tsdb-embedded`, module `tsdb_embedded`) and
   `client/java-embedded`. A protocol change has to reach all four clients; `make test-clients` runs their tests.

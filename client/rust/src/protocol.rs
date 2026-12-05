@@ -31,8 +31,9 @@ pub const PROTOCOL_VERSION: u32 = 15;
 pub(crate) const PROTOCOL_MIN: u32 = 12;
 /// HELLO reply flags: the server requires a login (`TSDB_HELLO_AUTH`).
 pub(crate) const HELLO_AUTH: u16 = 1;
-/// The one mechanism this client speaks (`TSDB_SCRAM_SHA256`).
+/// The mechanisms this client speaks (`TSDB_SCRAM_SHA256`, `TSDB_SCRAM_SHA256_PLUS`).
 pub(crate) const SCRAM_SHA256: &str = "SCRAM-SHA-256";
+pub(crate) const SCRAM_SHA256_PLUS: &str = "SCRAM-SHA-256-PLUS";
 /// User flags (`TSDB_USER_SUPERUSER`).
 pub(crate) const USER_SUPERUSER: u8 = 1;
 /// The port tsdbd listens on by default (`TSDB_DEFAULT_PORT`).
@@ -194,17 +195,35 @@ impl FrameBuf {
 
     /// Series ids as an array of u64 (protocol 11).
     pub(crate) fn sids(&mut self, v: &[u64]) -> &mut Self {
-        self.buf.reserve(v.len() * 8);
-        for &x in v {
-            self.buf.extend_from_slice(&x.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: u64 has no padding and little-endian matches wire byte order.
+            let raw = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) };
+            self.buf.extend_from_slice(raw);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.buf.reserve(v.len() * 8);
+            for &x in v {
+                self.buf.extend_from_slice(&x.to_le_bytes());
+            }
         }
         self
     }
 
     pub(crate) fn i64s(&mut self, v: &[i64]) -> &mut Self {
-        self.buf.reserve(v.len() * 8);
-        for x in v {
-            self.buf.extend_from_slice(&x.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: i64 has no padding and little-endian matches wire byte order.
+            let raw = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) };
+            self.buf.extend_from_slice(raw);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.buf.reserve(v.len() * 8);
+            for x in v {
+                self.buf.extend_from_slice(&x.to_le_bytes());
+            }
         }
         self
     }
@@ -310,5 +329,23 @@ impl<'a> Cursor<'a> {
 
 /// Decodes a column of i64 (`b.len()` is a multiple of 8) onto `out`.
 pub(crate) fn extend_i64s(out: &mut Vec<i64>, b: &[u8]) {
-    out.extend(b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().expect("8 bytes"))));
+    #[cfg(target_endian = "little")]
+    {
+        let n = b.len() / 8;
+        if n == 0 {
+            return;
+        }
+        out.reserve(n);
+        let start = out.len();
+        // SAFETY: `out` has capacity for `n` more `i64`s, `b` has at least `n * 8` bytes, and
+        // `copy_nonoverlapping` copies raw bytes safely regardless of `b`'s alignment.
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr().add(start).cast::<u8>(), n * 8);
+            out.set_len(start + n);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        out.extend(b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().expect("8 bytes"))));
+    }
 }
