@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -87,6 +88,8 @@ struct plr_conn {
     uint32_t *s_len;
     int cr_data, cr_ctl, owed_data, owed_ctl;
     int err, ended, want, ak;
+    int wc_err;      /* err came from a completion in error: what a peer's exit can look like before its anchor's EOF */
+    int anchor_byte; /* the peer said on the anchor that its queue pair failed */
 #ifdef TSDB_TEST_HOOKS
     int test_qperr_arm, test_qperr_fired;
 #endif
@@ -575,6 +578,7 @@ static void complete(struct plr_conn *c, const struct plr_wc *w, int closing, ui
                 GST_INC(g_rnr_retries);
             fprintf(stderr, "peerlink: rdma: a send completed with status %d (provider %d): connection ended\n",
                     w->status, w->vendor);
+            c->wc_err = 1;
             fail(c, w->status == PLR_WC_FLUSH ? ECONNRESET : EIO);
         }
         return;
@@ -594,6 +598,7 @@ static void complete(struct plr_conn *c, const struct plr_wc *w, int closing, ui
                 GST_INC(g_rnr_retries);
             fprintf(stderr, "peerlink: rdma: a receive completed with status %d (provider %d): connection ended\n",
                     w->status, w->vendor);
+            c->wc_err = 1;
         }
         fail(c, w->status == PLR_WC_FLUSH ? ECONNRESET : EIO);
         return;
@@ -965,6 +970,7 @@ static void anchor_check(struct plr_conn *c)
             return;
         fprintf(stderr, "peerlink: rdma: a byte on the TCP anchor of a link on RDMA (the peer's queue pair failed, "
                         "or a stray byte): connection ended\n");
+        c->anchor_byte = 1;
         fail(c, EPROTO);
     } else if (errno != EAGAIN && errno != EINTR)
         fail(c, errno);
@@ -1159,6 +1165,13 @@ static void rd_close(struct pl_transport *t)
         plrdma_mutant != PLR_MUT_NOFAILBYTE) {
         struct iovec iv = {(char[1]){0}, 1};
         (void)!a->ops->writev(a, &iv, 1);
+    } else if (a) {
+        /* A clean end: the peer's anchor reads EOF before the drain below puts this queue pair into error, so a send
+         * of the peer that fails on it meanwhile finds that EOF already there (plr_conn_peer_closed) */
+        struct pollfd apf[PL_TR_POLL_MAX];
+        int ar = 0;
+        if (plrdma_mutant != PLR_MUT_CLOSENOEOF && a->ops->poll_fds(a, PL_TR_IN, apf, &ar) >= 1)
+            (void)shutdown(apf[0].fd, SHUT_WR);
     }
     conn_release(c);
     if (a)
@@ -1705,12 +1718,21 @@ void plr_global_stats(struct plr_global_stats *st)
     st->qp_errors = __atomic_load_n(&g_qp_errors, __ATOMIC_RELAXED);
 }
 
-int plr_conn_peer_closed(const struct pl_transport *t)
+int plr_conn_peer_closed(struct pl_transport *t)
 {
     if (!t)
         return 0;
-    const struct plr_conn *c = (const struct plr_conn *)t;
-    return c->ended && !c->err;
+    struct plr_conn *c = (struct plr_conn *)t;
+    /* A peer that exits takes its queue pair down too, and a send or receive of ours can fail on it before the
+     * event loop has read the EOF of its anchor: the anchor decides (EOF or reset: an exit; a byte: its queue pair
+     * failed, EPROTO). One last look that does not wait: its EOF is sent before its queue pair fails (rd_close). */
+    if (plrdma_mutant == PLR_MUT_ERRASEXIT)
+        return (c->ended || c->wc_err) && !c->anchor_byte;
+    if (c->anchor && !c->ended && !c->anchor_byte && (!c->err || c->wc_err) && plrdma_mutant != PLR_MUT_NOLOOK)
+        anchor_check(c);
+    if (plrdma_mutant == PLR_MUT_NOLOOK)
+        return c->ended && !c->err;
+    return c->ended && !c->anchor_byte && (!c->err || c->wc_err);
 }
 
 int plr_conn_fd(const struct plr_conn *c)

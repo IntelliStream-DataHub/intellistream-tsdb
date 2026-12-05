@@ -18,7 +18,9 @@
  * the anchor ends the connection on both sides), wakeup (with PINGs far apart, a completion that lands between a poll
  * of the CQ and the arm must not wait for the next timer), errors (a device, a queue pair and its connect that fail;
  * a drain that never finishes keeps its slots out of the pool). The rigs' fabric flushes a failed queue pair
- * asynchronously, one work request per queue and tick, as an HCA does.
+ * asynchronously, one work request per queue and tick, as an HCA does. gorestart, gofail and peerlook: what a dialer
+ * on RDMA counts when its acceptor ends (a restart never, a failed upgrade always), which the anchor decides before the
+ * acceptor's drain.
  *
  * --mutant NAME plants a bug of plrdma.h's list; each must fail this test.
  */
@@ -1560,6 +1562,257 @@ static void test_peer_closed(void)
     free(b);
 }
 
+/* ----------------------------------------------------------------------------------------------- the dialer's count */
+
+/* An acceptor's link thread stopped between the drain of its queue pair and the close of its TCP connection (the
+ * last step of a stop, conn_run's end and rd_close): its pool's slots go back there (pool_give, after the drain), and
+ * the hook holds it until the dialer has gone down. Whatever the dialer counts is then decided by what the anchor said
+ * before the drain: the window that a loaded machine opens by chance (CI, 2026-12) held open on purpose. It also
+ * lets the fabric go on (a hold of the test's), so the dialer's sends run into the drained queue pair. */
+static struct {
+    _Atomic int armed, fired;
+    struct pfk_fab *f;
+    struct node *b;
+    int d0;
+} gstop;
+
+static void on_free_stop(void *arg, const void *slot, size_t n)
+{
+    on_free(arg, slot, n);
+    if (!atomic_exchange(&gstop.armed, 0))
+        return;
+    atomic_store(&gstop.f->hold, 0);
+    atomic_store(&gstop.fired, WAIT_FOR(atomic_load(&gstop.b->downs) > gstop.d0, 10000) ? 1 : 2);
+}
+
+static uint64_t fb_qp_errors(void)
+{
+    uint64_t fb[PL_RDMA_FB_MAX];
+    peerlink_rdma_fallbacks(fb);
+    return fb[PL_RDMA_FB_QP_ERROR];
+}
+
+/* the pool of test_peer_closed: 16 data slots, so that no CREDIT goes before an upgrade's READY or GO (the fabric's
+ * hold_nth counts sends of a queue pair) */
+static struct plr_pool_cfg go_cfg(void)
+{
+    struct plr_pool_cfg pc = small_cfg();
+    pc.slot = 16384u;
+    pc.pool_bytes = 256u * 16384u;
+    pc.data_slots = 16;
+    pc.send_slots = 16;
+    return pc;
+}
+
+static struct pl_rdma_cfg go_rcfg(struct plr_pool *pool, int dialer)
+{
+    struct pl_rdma_cfg rc = fast_rcfg(pool, PL_RDMA_AUTO);
+    rc.stable_ms = 60000;
+    rc.accept_timeout_ms = 60000; /* an acceptor held in UP_A_WAIT_GO must not give up by itself */
+    rc.offer_timeout_ms = 10000;  /* nor a dialer whose HELLO the fabric holds while the test thread is slow */
+    if (dialer) {
+        /* one failure counted would keep the link on TCP past every wait below */
+        rc.backoff_min_ms = 60000;
+        rc.backoff_max_ms = 600000;
+    }
+    return rc;
+}
+
+/* Clean restarts of the acceptor never count as queue pair failures on the dialer, wherever the restart finds the
+ * upgrade: (A) the acceptor in UP_A_WAIT_GO (the dialer got READY, sent GO and runs on RDMA, its GO not delivered
+ * yet), (B) both settled on RDMA. Each restart is stopped between the acceptor's drain and the close of its TCP
+ * connection, and the dialer's next send (GO, a PING) fails on the drained queue pair before that close: the dialer
+ * must have the EOF on its anchor by then. Four of them, one above the backoff's three, and the count of
+ * PL_RDMA_FB_QP_ERROR must not move. Before the fix, (A) counted every restart (the CI failure of peerclosed, in 0.3 to
+ * 0.7% of loaded runs: catches gonoeof) and so did (B) (closenoeof). */
+static void test_go_restart(void)
+{
+    char err[256];
+    struct pfk_fab *f = pfk_new();
+    f->slow_flush = 1;
+    struct plr_pool_cfg pc = go_cfg();
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &pc, err, sizeof err); /* the acceptor's: lid 7 */
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &pc, err, sizeof err);
+    CHECK(pa && pb);
+    plr_pool_test_on_free(pa, on_free_stop, f);
+    plr_pool_test_on_free(pb, on_free, f);
+    gstop.f = f;
+
+    struct pl_rdma_cfg rca = go_rcfg(pa, 0), rcb = go_rcfg(pb, 1);
+    struct node *a = node_new_rdma(1, 100, 2000, PL_CHECK_FULL, &rca);
+    struct node *b = node_new_rdma(2, 100, 2000, PL_CHECK_FULL, &rcb);
+    gstop.b = b;
+    struct plink *lb = NULL;
+    for (int phase = 0; phase < 2; phase++) {
+        /* (A): the fabric stops once the acceptor's queue pair has sent its READY, so GO waits in the dialer's */
+        pthread_mutex_lock(&f->mu);
+        f->hold_lid = phase == 0 ? 7 : 0;
+        f->hold_nth = 1;
+        pthread_mutex_unlock(&f->mu);
+        for (int k = 0; k < 4; k++) {
+            int port = peerlink_listen(a->pl, 0);
+            CHECK(port > 0);
+            char addr[64];
+            snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+            if (!lb)
+                lb = peerlink_dial(b->pl, 1, addr, PL_KIND_LOG);
+            else
+                plink_set_addr(lb, addr);
+            CHECK(lb != NULL);
+            if (!lb)
+                break;
+            struct plink *la = NULL;
+            if (phase == 0) {
+                CHECK(WAIT_FOR(atomic_load(&f->hold) && plink_up(lb) && plink_is_rdma(lb), 5000));
+                la = peerlink_find(a->pl, 2, PL_KIND_LOG);
+                CHECK(!la || !plink_up(la)); /* the acceptor still waits for GO */
+            } else {
+                CHECK(WAIT_FOR(plink_up(lb) && plink_is_rdma(lb) && (la = peerlink_find(a->pl, 2, PL_KIND_LOG)) &&
+                                   plink_up(la) && plink_is_rdma(la),
+                               5000));
+            }
+            uint64_t q0 = fb_qp_errors();
+            gstop.d0 = atomic_load(&b->downs);
+            atomic_store(&gstop.fired, 0);
+            atomic_store(&gstop.armed, 1);
+            peerlink_free(a->pl);
+            free(a);
+            CHECK(atomic_load(&gstop.fired) == 1);
+            CHECK(atomic_load(&b->downs) > gstop.d0);
+            uint64_t q1 = fb_qp_errors();
+            printf("  go_restart: %s, restart %d: QP_ERROR fallbacks %" PRIu64 " -> %" PRIu64 "\n",
+                   phase == 0 ? "acceptor in UP_A_WAIT_GO" : "settled", k + 1, q0, q1);
+            CHECK(q1 == q0);
+            atomic_store(&gstop.armed, 0);
+            rca = go_rcfg(pa, 0);
+            a = node_new_rdma(1, 100, 2000, PL_CHECK_FULL, &rca);
+        }
+        if (phase == 0) {
+            /* the last restart's new acceptor: let its upgrade through, then (B) starts from a settled link */
+            pthread_mutex_lock(&f->mu);
+            f->hold_lid = 0;
+            pthread_mutex_unlock(&f->mu);
+            atomic_store(&f->hold, 0);
+        }
+    }
+    /* the dialer comes back on RDMA once more and carries frames */
+    int port = peerlink_listen(a->pl, 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+    if (lb) {
+        plink_set_addr(lb, addr);
+        CHECK(WAIT_FOR(plink_up(lb) && plink_is_rdma(lb), 5000));
+        uint64_t na = 0, s1 = 23;
+        send_frames(lb, &na, 50, &s1);
+        CHECK(WAIT_FOR(atomic_load(&a->in) == 50, 5000));
+        CHECK(atomic_load(&a->bad) == 0);
+    }
+    peerlink_free(b->pl);
+    peerlink_free(a->pl);
+    check_pools_clean(f, pa, pb, "go_restart");
+    plr_pool_close(pa);
+    plr_pool_close(pb);
+    pfk_free(f);
+    free(a);
+    free(b);
+}
+
+/* An upgrade that fails at the acceptor in UP_A_WAIT_GO, with the dialer on RDMA already, counts on the dialer, and
+ * after three in a row the dialer stays on TCP (design-rdma.md 5.3), however it failed: (fabric) the acceptor's queue
+ * pair fails, the dialer's GO with it, and the acceptor's TCP connection stays open (catches errasexit); (badgo) a
+ * frame on the queue pair that is not GO, and (timeout) no GO in time (accept_timeout_ms): the acceptor ends the
+ * connection with the failure byte, before its drain, while the fabric holds every send of the dialer, so that the
+ * dialer learns it from its anchor alone (catches gonobyte; an EOF there is a restart, which test_go_restart wants
+ * uncounted); (qpthentimeout) the acceptor's queue pair fails first (its upgrade transport cleaned up, the state
+ * still UP_A_WAIT_GO) and the wait for GO then times out, while every send of the dialer stays held: the byte must
+ * go out without the upgrade transport too. */
+static void go_fail_run(const char *name, int mode)
+{
+    char err[256];
+    struct pfk_fab *f = pfk_new();
+    f->slow_flush = 1;
+    struct plr_pool_cfg pc = go_cfg();
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &pc, err, sizeof err); /* the acceptor's: lid 7 */
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &pc, err, sizeof err); /* the dialer's: lid 8 */
+    CHECK(pa && pb);
+    plr_pool_test_on_free(pa, on_free, f);
+    plr_pool_test_on_free(pb, on_free, f);
+    /* the hold: after the acceptor's READY (fabric, timeout: GO waits), after the dialer's GO (badgo: what the dialer
+     * sends next waits) */
+    pthread_mutex_lock(&f->mu);
+    f->hold_lid = mode == 1 ? 8 : 7;
+    f->hold_nth = mode == 1 ? 2 : 1;
+    pthread_mutex_unlock(&f->mu);
+    if (mode == 1)
+        __atomic_store_n(&peerlink_test_rdma_bad_auth, 5, __ATOMIC_RELAXED);
+    struct pl_rdma_cfg rca = go_rcfg(pa, 0), rcb = go_rcfg(pb, 1);
+    if (mode == 2 || mode == 3)
+        rca.accept_timeout_ms = 1000;
+    struct node *a = node_new_rdma(1, 100, 2000, PL_CHECK_FULL, &rca);
+    struct node *b = node_new_rdma(2, 100, 2000, PL_CHECK_FULL, &rcb);
+    int port = peerlink_listen(a->pl, 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+    uint64_t q0 = fb_qp_errors();
+    int d0 = atomic_load(&b->downs);
+    struct plink *lb = peerlink_dial(b->pl, 1, addr, PL_KIND_LOG);
+    int rounds = 0;
+    for (int k = 0; k < 8; k++) {
+        /* an upgrade held by the fabric, or the dialer settled on TCP: the backoff took */
+        CHECK(WAIT_FOR(atomic_load(&f->hold) || (plink_up(lb) && !plink_is_rdma(lb)), 8000));
+        if (!atomic_load(&f->hold))
+            break;
+        rounds++;
+        if (mode == 0 || mode == 3) {
+            /* the dialer runs on RDMA once it has READY: then the acceptor's queue pair fails (lid 7 only) */
+            CHECK(WAIT_FOR(plink_up(lb) && plink_is_rdma(lb), 5000));
+            pthread_mutex_lock(&f->mu);
+            for (int i = 0; i < PFK_QPS; i++)
+                if (f->qp[i].used && f->qp[i].state == 1 && f->qp[i].d->port.lid == 7)
+                    pfk_qp_err_locked(&f->qp[i]);
+            pthread_mutex_unlock(&f->mu);
+            if (mode == 3) /* the dialer's sends stay held: it learns of the failure from its anchor alone */
+                CHECK(WAIT_FOR(atomic_load(&b->downs) > d0, 5000));
+            atomic_store(&f->hold, 0);
+            CHECK(WAIT_FOR(atomic_load(&b->downs) > d0, 5000));
+            d0 = atomic_load(&b->downs);
+        } else {
+            CHECK(WAIT_FOR(atomic_load(&b->downs) > d0, 5000));
+            d0 = atomic_load(&b->downs);
+            atomic_store(&f->hold, 0);
+        }
+    }
+    uint64_t q1 = fb_qp_errors();
+    printf("  go_fail %s: %d upgrades on RDMA failed at the acceptor, QP_ERROR fallbacks +%" PRIu64
+           ", the link now %s\n",
+           name, rounds, q1 - q0, lb && plink_up(lb) ? (plink_is_rdma(lb) ? "rdma" : "tcp") : "down");
+    CHECK(rounds == 3 && q1 - q0 == 3);
+    CHECK(lb && plink_up(lb) && !plink_is_rdma(lb));
+    struct plink *la = NULL;
+    CHECK(WAIT_FOR((la = peerlink_find(a->pl, 2, PL_KIND_LOG)) != NULL && plink_up(la) && !plink_is_rdma(la), 5000));
+    pthread_mutex_lock(&f->mu);
+    f->hold_lid = 0;
+    pthread_mutex_unlock(&f->mu);
+    atomic_store(&f->hold, 0);
+    __atomic_store_n(&peerlink_test_rdma_bad_auth, 0, __ATOMIC_RELAXED);
+    peerlink_free(b->pl);
+    peerlink_free(a->pl);
+    check_pools_clean(f, pa, pb, name);
+    plr_pool_close(pa);
+    plr_pool_close(pb);
+    pfk_free(f);
+    free(a);
+    free(b);
+}
+
+static void test_go_fail(void)
+{
+    go_fail_run("fabric", 0);
+    go_fail_run("badgo", 1);
+    go_fail_run("timeout", 2);
+    go_fail_run("qpthentimeout", 3);
+}
+
 /* Fallback after a failed RDMA connection must drop the old connection's send queue. Catches PL_MUT_RDMA_KEEPQUEUE. */
 static void test_keepqueue(void)
 {
@@ -2742,6 +2995,79 @@ static struct pl_transport *ttcp_new(int fd)
     return &t->t;
 }
 
+/* plr_conn_peer_closed, the dialer's question at the end of a link on RDMA (a restart, or a failure to count?), when
+ * a send of its own failed on the peer's drained queue pair before its link thread polled the anchor: the peer said
+ * its end on the anchor before the drain, (eof) an EOF: an exit, not counted (catches nolook: it went by what the
+ * link thread had read, nothing); (byte) the failure byte: counted; (none) nothing, the anchor open: a failure of the
+ * fabric, counted (catches errasexit). */
+static void peerlook_one(const char *name, int how)
+{
+    char err[256];
+    struct plr_pool_cfg pc = small_cfg();
+    struct pfk_fab *f = pfk_new();
+    f->slow_flush = 1;
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &pc, err, sizeof err);
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &pc, err, sizeof err);
+    CHECK(pa && pb);
+    if (!pa || !pb)
+        exit(2);
+    plr_pool_test_on_free(pa, on_free, f);
+    plr_pool_test_on_free(pb, on_free, f);
+    struct plr_conn *ca = plr_conn_new(pa, err, sizeof err), *cb = ca ? plr_conn_new(pb, err, sizeof err) : NULL;
+    int sv[2];
+    if (!ca || !cb || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        fprintf(stderr, "peerlook: %s\n", err);
+        exit(2);
+    }
+    struct plr_ep ea, eb;
+    plr_conn_ep(ca, &ea);
+    plr_conn_ep(cb, &eb);
+    CHECK(plr_conn_start(cb, &ea, err, sizeof err) == 0);
+    CHECK(plr_conn_start(ca, &eb, err, sizeof err) == 0);
+    struct pl_transport *ta = plr_conn_transport(ca, ttcp_new(sv[0])), *tb = plr_conn_transport(cb, ttcp_new(sv[1]));
+    /* b ends: its word on the anchor first, then its queue pair to the error state (rd_close's order) */
+    if (how == 0)
+        CHECK(shutdown(sv[1], SHUT_WR) == 0);
+    else if (how == 1)
+        CHECK(write(sv[1], "", 1) == 1);
+    pfk_fail_qp(f, eb.qpn);
+    /* a sends and its send fails there; a's reads see the error, and nothing of a has looked at the anchor */
+    uint8_t buf[256];
+    memset(buf, 7, sizeof buf);
+    struct iovec v = {buf, 100};
+    CHECK(ta->ops->writev(ta, &v, 1) == 100);
+    ssize_t r = -1;
+    int e = EAGAIN;
+    for (uint64_t end = now_ms() + 5000; now_ms() < end; usleep(1000)) {
+        r = ta->ops->read(ta, buf, sizeof buf);
+        e = errno;
+        if (r >= 0 || e != EAGAIN)
+            break;
+    }
+    int closed = plr_conn_peer_closed(ta);
+    printf("  peerlook %s: a's read %zd (%s), plr_conn_peer_closed %d\n", name, r, r < 0 ? strerror(e) : "-", closed);
+    CHECK(r < 0 && e == EIO);
+    CHECK(closed == (how == 0));
+    ta->ops->close(ta);
+    tb->ops->close(tb);
+    struct plr_pool_stats sa, sb;
+    plr_pool_stats(pa, &sa);
+    plr_pool_stats(pb, &sb);
+    CHECK(sa.free == sa.slots && sb.free == sb.slots && sa.lost == 0 && sb.lost == 0);
+    CHECK(pfk_live_qps(f) == 0 && atomic_load(&f->violations) == 0 && atomic_load(&early_frees) == 0);
+    atomic_store(&early_frees, 0);
+    plr_pool_close(pa);
+    plr_pool_close(pb);
+    pfk_free(f);
+}
+
+static void test_peerlook(void)
+{
+    peerlook_one("eof", 0);
+    peerlook_one("byte", 1);
+    peerlook_one("none", 2);
+}
+
 static int full_io(int fd, void *p, size_t n, int wr)
 {
     for (size_t k = 0; k < n;) {
@@ -3109,7 +3435,9 @@ static const struct {
                {"seqbump", PL_MUT_RDMA_SEQBUMP, 1},     {"nobackoff", PL_MUT_RDMA_NOBACKOFF, 1},
                {"noipoib", PL_MUT_NOIPOIB, 1},          {"cmnoauth", PLR_MUT_CM_NOAUTH, 0},
                {"cmnofallback", PL_MUT_RDMA_CM_NOFALLBACK, 1}, {"nofailbyte", PLR_MUT_NOFAILBYTE, 0},
-               {"failbytealways", PLR_MUT_FAILBYTEALWAYS, 0}};
+               {"failbytealways", PLR_MUT_FAILBYTEALWAYS, 0}, {"closenoeof", PLR_MUT_CLOSENOEOF, 0},
+               {"nolook", PLR_MUT_NOLOOK, 0},           {"errasexit", PLR_MUT_ERRASEXIT, 0},
+               {"gonoeof", PL_MUT_RDMA_GONOEOF, 1},     {"gonobyte", PL_MUT_RDMA_GONOBYTE, 1}};
 
 int main(int argc, char **argv)
 {
@@ -3187,7 +3515,8 @@ int main(int argc, char **argv)
                  {"wakeup", test_wakeup},     {"errors", test_errors},     {"upgrade", test_upgrade},
                  {"lateready", test_lateready}, {"abortseq", test_abortseq}, {"golost", test_golost},
                  {"declines", test_declines}, {"badauth", test_badauth},   {"backoff", test_backoff},
-                 {"peerclosed", test_peer_closed}, {"backoffacc", test_backoff_acceptor},
+                 {"peerclosed", test_peer_closed}, {"gorestart", test_go_restart}, {"gofail", test_go_fail},
+                 {"peerlook", test_peerlook},  {"backoffacc", test_backoff_acceptor},
                  {"keepqueue", test_keepqueue}, {"ipoib", test_ipoib},     {"upframes", test_upframes},
                  {"testhook", test_testhook}, {"batch", test_batch},
                  {"cmupgrade", test_cm_upgrade}, {"cmbadauth", test_cm_badauth}, {"cmfallback", test_cm_fallback}};

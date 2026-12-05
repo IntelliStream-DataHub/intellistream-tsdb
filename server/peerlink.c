@@ -2559,8 +2559,10 @@ static int up_switch_to_rdma(struct conn *c, int send_go)
     if (c->up_wb.len > c->up_wb.off)
         put(&c->wb, c->up_wb.p + c->up_wb.off, c->up_wb.len - c->up_wb.off);
     buf_free(&c->up_wb);
-    if (send_go)
-        send_ctl_now(c, PLT_RDMA_GO, "", 0);
+    if (send_go) {
+        int bad = __atomic_load_n(&peerlink_test_rdma_bad_auth, __ATOMIC_RELAXED) == 5; /* test: no GO where GO goes */
+        send_ctl_now(c, bad ? PLT_RDMA_READY : PLT_RDMA_GO, "", 0);
+    }
     conn_settle(c, 1);
     if (c->up_rb.len > c->up_rb.off) {
         size_t nl = c->up_rb.len - c->up_rb.off;
@@ -3422,6 +3424,7 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
     if (poll_cap < 10)
         poll_cap = 10;
     int reset_seen = 0;
+    int up_failed = 0; /* the acceptor's upgrade failed (a bad frame on its queue pair, no GO in time) */
 
     while (!c.dead && !atomic_load(&pl->closing) && !atomic_load(&l->stopped)) {
         if (!l->dialed && atomic_load_explicit(&l->adopt_seq, memory_order_acquire) != my_seq)
@@ -3506,6 +3509,7 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
                 fprintf(stderr, "peerlink: rdma: acceptor timed out waiting for peer %" PRIu32 " kind %s: closing\n",
                         c.keys.peer, kname_tab[l->kind]);
                 c.dead = 1;
+                up_failed = 1;
             }
             if (c.dead)
                 break;
@@ -3814,6 +3818,7 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
                         up_dial_abort(&c, PL_RDMA_FB_QP_ERROR, 1);
                     else {
                         ST(pl, drops, 1);
+                        up_failed = 1;
                         break;
                     }
                 }
@@ -3832,6 +3837,23 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
         uint64_t stab = (uint64_t)(c.rcfg.stable_ms ? c.rcfg.stable_ms : 60000u) * MS;
         if (!c.rdma_stable_reset && now_ns() - c.rdma_settled_ns < stab && !plr_conn_peer_closed(c.t))
             up_record_fail(&c, PL_RDMA_FB_QP_ERROR);
+    }
+    /* An acceptor in UP_A_WAIT_GO: the dialer may have sent GO and run on RDMA already, with this
+     * TCP connection as its anchor. Tell it how this end went the way rd_close tells a link on RDMA, and before
+     * up_cleanup's drain puts the queue pair into error (a send of the dialer that fails on it must find the answer on
+     * the anchor already, plr_conn_peer_closed): the upgrade failed here, a byte (the dialer counts a failure, EPROTO);
+     * else (a restart, a stop, a newer connection) the EOF of a process exit, which it does not count. A bare close
+     * after the drain let the dialer count a clean restart as a queue pair failure: three of them left it on TCP (CI,
+     * test_plrdma peerclosed) */
+    if (!l->dialed && c.up_state == UP_A_WAIT_GO && c.t->ops == &tcp_ops) {
+        /* no upgrade transport left in UP_A_WAIT_GO: its queue pair failed earlier (up_cleanup) and the end waited for
+         * GO or the deadline; that is a failure too, however this end comes */
+        if (up_failed || !c.up_t) {
+            struct iovec iv = {(char[1]){0}, 1};
+            if (peerlink_mutant != PL_MUT_RDMA_GONOBYTE)
+                (void)!c.t->ops->writev(c.t, &iv, 1);
+        } else if (peerlink_mutant != PL_MUT_RDMA_GONOEOF)
+            (void)shutdown(((struct pl_tcp *)c.t)->fd, SHUT_WR);
     }
     up_cleanup(&c);
     dctl_free(&c);

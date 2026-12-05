@@ -71,6 +71,7 @@ struct plr_qp {
     struct plr_wc late[PFK_CQ]; /* arm_race: made while not armed, into cq at the next arm */
     int late_n;
     int ev[2]; /* the completion channel */
+    long nsent; /* its sends executed */
 };
 
 struct plr_cm_id {
@@ -99,6 +100,10 @@ struct pfk_fab {
     long err_send_at;      /* > 0: the send executed as number err_send_at (from 1) completes with status ERR */
     long hold_after_sends; /* > 0: set hold=1 as soon as sends reaches this count (deterministic mid-exchange hold) */
     long sends;            /* sends executed */
+    /* > 0: set hold=1 as soon as a queue pair of port lid hold_lid has its hold_nth-th send executed, on every queue
+     * pair of that lid (an upgrade's own message, whatever ran on the fabric before: an acceptor's READY is the first
+     * send of its queue pair, a dialer's GO the second) */
+    int hold_lid, hold_nth;
     int fail_reg, fail_qp_new, fail_dev;
     union { _Atomic int fail_rts; uint64_t fail_rts_word_; };
     _Atomic int fail_cm_listen, fail_cm_dial, fail_cm_addr, fail_cm_route, fail_cm_connect, fail_cm_accept;
@@ -248,6 +253,7 @@ static void pfk_step_locked(struct pfk_fab *f)
             struct pfk_wr w = pfk_pop(&q->sq);
             struct plr_qp *r = pfk_find_locked(f, q->a.qpn);
             f->sends++;
+            q->nsent++;
             if (f->err_send_at > 0 && f->sends == f->err_send_at) {
                 pfk_wc_locked(q, w.id, PLR_WC_SEND, PLR_WC_ERR, 0);
                 pfk_qp_err_locked(q);
@@ -286,7 +292,8 @@ static void pfk_step_locked(struct pfk_fab *f)
                 pfk_wc_locked(q, w.id, PLR_WC_SEND, PLR_WC_OK, 0);
             } else
                 pfk_push(&q->held, w);
-            if (f->hold_after_sends > 0 && f->sends == f->hold_after_sends) {
+            if ((f->hold_after_sends > 0 && f->sends == f->hold_after_sends) ||
+                (f->hold_lid > 0 && q->d->port.lid == f->hold_lid && q->nsent == f->hold_nth)) {
                 atomic_store(&f->hold, 1);
                 return;
             }

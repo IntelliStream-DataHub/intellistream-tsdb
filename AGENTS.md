@@ -435,13 +435,18 @@ cgroup, so `nice` does not keep your work out of its way.
   fills it by dlopen of libibverbs (`NO_RDMA=1` leaves it out), `tests/plr_fake.h` is a fake fabric that checks
   ownership and flushes a failed queue pair asynchronously, as an HCA does. A connection whose queue pair failed
   writes one byte on its TCP anchor before closing it (`rd_close`): the dialer counts only failures, a bare EOF is a
-  restart, so without the byte an acceptor with a bad queue pair is redialed on RDMA for ever (`backoffacc`).
+  restart, so without the byte an acceptor with a bad queue pair is redialed on RDMA for ever (`backoffacc`). The
+  answer goes on the anchor before the drain puts the queue pair into error (a clean close half-closes it first, and
+  an acceptor in UP_A_WAIT_GO, whose TCP connection is a dialer's anchor already, sends the EOF, or the byte when its
+  upgrade failed, before `up_cleanup`), and `plr_conn_peer_closed` takes one last look at the anchor when a completion
+  failed: a dialer's send that fails on the drained queue pair must find the EOF there, or a restart counts as a failure
+  (`gorestart`, `gofail`, `peerlook`).
   A stopped dialed link (`plink_stop`, `repld_prune_links`) completes its queued bulk jobs with `PL_E_CLOSED` and
   refuses new ones (each job holds an open part file until its done runs; mutant `stopjobs`), and `bulk_out` ships a
   COMMIT's files to a non-ISR replica only while its link is up (`test_cluster shipdown`, mutant `shipdead`).
   `tests/test_plrdma.c` (mutants `writtencqe
   noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte nofailbyte
-  failbytealways`;
+  failbytealways closenoeof nolook errasexit gonoeof gonobyte`;
   `--verbs-listen`/`--verbs-dial` run two hosts on real InfiniBand with `rnr_retry` 0, the numbers of design-rdma.md §3.6).
   `server/stagepool.[ch]`: the follower's stage workers of `repld.c`, one bounded pool per disk (a hung disk fills only
   its own; a full pool refuses the file and never stages it on the link thread; `tests/test_stagepool.c`, mutant

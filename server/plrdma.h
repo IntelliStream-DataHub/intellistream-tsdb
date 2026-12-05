@@ -312,8 +312,9 @@ struct plr_conn_stats {
 };
 void plr_conn_stats(const struct pl_transport *t, struct plr_conn_stats *st);
 /* Nonzero if this RDMA transport ended because the peer closed/reset its TCP anchor (process exit/crash)
- * rather than a fabric/QP or protocol error. */
-int plr_conn_peer_closed(const struct pl_transport *t);
+ * rather than a fabric/QP or protocol error. When a completion failed and the anchor has said nothing yet, it reads the
+ * anchor once more without waiting (one byte at most): call it only once the link is done with the transport. */
+int plr_conn_peer_closed(struct pl_transport *t);
 /* Direct event-loop helpers for non-peerlink callers (e.g. tsdbd client RDMA connections):
  * - plr_conn_fd: returns the non-blocking CQ completion-channel descriptor.
  * - plr_conn_take_events: drains and acknowledges CQ events and pumps completions.
@@ -349,6 +350,10 @@ enum {
     PLR_MUT_CM_NOAUTH,  /* rdma_cm listener skips private_data nonce/HMAC verification before rdma_accept */
     PLR_MUT_NOFAILBYTE, /* a failed queue pair closes its anchor without the byte that reports the failure */
     PLR_MUT_FAILBYTEALWAYS, /* every close writes that byte: a clean restart of the peer counts as a failure */
+    PLR_MUT_CLOSENOEOF, /* a clean close drains its queue pair before its anchor's EOF: a peer's send that fails on it
+                         * meanwhile takes the restart for a queue pair failure */
+    PLR_MUT_NOLOOK,     /* plr_conn_peer_closed decides on what the link thread last read of the anchor, no last look */
+    PLR_MUT_ERRASEXIT,  /* a completion in error counts as the peer's exit, its anchor neither ended nor spoke */
 };
 extern int plrdma_mutant;
 extern int plrdma_drain_ms; /* tests: PLR_DRAIN_MS */

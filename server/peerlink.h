@@ -478,6 +478,8 @@ enum {
     PL_MUT_RDMA_CM_NOFALLBACK = 39, /* rdma_cm failure fails to fall back to TCP in auto mode */
     PL_MUT_HELLOIGNOREVER = 40,   /* acceptor ignores HELLO cluster version and compat triple mismatch (P1) */
     PL_MUT_STOPJOBS = 41,         /* a stopped link keeps its queued bulk jobs (and their files) and takes new ones */
+    PL_MUT_RDMA_GONOEOF = 42,     /* an acceptor in UP_A_WAIT_GO that stops drains its queue pair before the EOF */
+    PL_MUT_RDMA_GONOBYTE = 43,    /* an acceptor whose upgrade failed in UP_A_WAIT_GO closes without the failure byte */
 };
 /* Queues any frame type (a link's own ones too) on an open link, for the tests that play a peer that holds the secret
  * and misbehaves. */
@@ -490,7 +492,8 @@ extern int peerlink_test_rdma_hold_ready_ms;   /* acceptor delays sending READY 
 extern int peerlink_test_rdma_abort_before_hello; /* dialer sends ABORT right after ACCEPT without posting HELLO */
 extern int peerlink_test_rdma_fail_after_hello;   /* dialer posts HELLO on QP then sends ABORT on TCP */
 extern int peerlink_test_rdma_skip_go;            /* dialer neither sends GO nor ABORT after READY (tests acceptor timeout) */
-extern int peerlink_test_rdma_bad_auth;           /* 1: bad HELLO mac, 2: bad READY mac, 3: bad HELLO nonce, 4: bad READY nonce */
+extern int peerlink_test_rdma_bad_auth; /* 1: bad HELLO mac, 2: bad READY mac, 3: bad HELLO nonce, 4: bad READY nonce,
+                                        * 5: the dialer sends a READY where GO belongs */
 extern int peerlink_test_rdma_cm_bad_pd;          /* 1: bad CM private_data tag, 2: bad nonce, 3: empty private_data */
 extern uint64_t peerlink_test_rdma_offers;        /* atomic counter of RDMA_OFFER frames sent */
 /* Test hook (rsnap's TSDB_REPLD_TEST=snapcutdone): > 0 cuts the connection of a kind-5 link once, at the n-th file
