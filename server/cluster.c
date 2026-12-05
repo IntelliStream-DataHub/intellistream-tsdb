@@ -175,6 +175,7 @@ _Static_assert(CLUSTER_BUILD_MAX == TSDB_COMPAT_BUILD_MAX, "CLUSTER_BUILD_MAX an
                                   * grant puts it again): the oldest go first, a watcher behind them gets a snapshot */
 #define SNAP_EVERY 1000
 #define SYNC_STALL_NS (2000ull * 1000000) /* M11: a leader whose own sync is outstanding this long hands leadership on */
+#define LOOP_STOP_NS (250ull * 1000000) /* a loop pass this late: the thread did not run (SIGSTOP, a VM pause, a stall) */
 #define MS 1000000ull
 #define HANDSHAKE_NS (5000 * MS)
 #define DIAL_GAP_NS (250 * MS)
@@ -1244,6 +1245,7 @@ struct ring_e {
 struct heard {
     uint32_t id;
     uint64_t ns, inc, applied;
+    uint64_t stop_at; /* C.stopped_ns when `ns` was set: the stops of this thread since are not the member's silence */
     char addr[META_ADDR_MAX], peer[META_ADDR_MAX]; /* as the member's heartbeat advertises them */
     uint64_t moved_ns; /* when the leader last proposed these addresses for the record */
     /* the heartbeat's sections (item 1) */
@@ -1453,6 +1455,9 @@ static struct {
     uint64_t sync_since; /* core thread: when the sync round now outstanding was handed to the worker; 0: none */
     int snap_out;        /* core thread: a snapshot write is outstanding */
     uint64_t stall_ns, xfer_for, xfer_next; /* a leader whose sync is outstanding this long hands leadership on */
+    uint64_t stopped_ns; /* cluster thread: the time it did not run (loop_check; heard_at, leader_settled) */
+    uint64_t loop_due;   /* cluster thread: when it is due to run on (its poll's deadline, else its last check) */
+    uint64_t leader_stop_at; /* C.stopped_ns when leader_since was set */
     int hold_opens;      /* TSDB_CLUSTER_TEST hold_opens_file=1: no REPLICA_OPEN proposed while <state-dir>/holdopens is */
     int hold_isr;        /* TSDB_CLUSTER_TEST hold_isr_file=1: no ISR_CHANGE proposed while <state-dir>/holdisr is */
     int isr_replay;      /* TSDB_CLUSTER_TEST isr_replay=1: every ISR request proposed once is proposed again, with its
@@ -1820,7 +1825,9 @@ enum cl_mutant {
     CLM_NOHBLOG = 43,         /* P1: omits HBS_BUILD from heartbeats (test_cluster compat) */
     CLM_DONEBEFOREALL = 44,   /* cbackup writes MANIFEST + commits BACKUP_DONE after first volume (test_cluster backup) */
     CLM_BUMPEARLY = 45,       /* P2: test_bump_rules_mask applies rule bit 0 at cluster version 1 (before finish) */
-    CLM_PREPARENOHEARD = 46   /* cl_raft_quorum_without counts a voter that never answered this leader (test_cluster preparequorum) */
+    CLM_PREPARENOHEARD = 46,  /* cl_raft_quorum_without counts a voter that never answered this leader (test_cluster preparequorum) */
+    CLM_STOPSILENCE = 47      /* the time the cluster loop did not run counts as the members' silence (loopstall) and
+                               * as the new leader's time to hear them (leader_settled) */
 };
 
 static int cl_mutant(void);
@@ -2353,8 +2360,23 @@ static struct heard *heard_get(uint32_t id)
 }
 
 /* addr, peer: what the member advertises now (NULL: not said here, keep what was heard) */
+/* The cluster thread at time t: a check LOOP_STOP_NS or more past C.loop_due means it did not run meanwhile (a stop of
+ * the process, a VM pause, a stall), which C.stopped_ns adds up for heard_at and leader_settled. It runs at every
+ * point where the thread goes on: the loop's top, before and right after its poll, and as a heartbeat is recorded, so
+ * a stop is counted before anything heard after it (counted later, a heartbeat read at the resume was credited the
+ * stop again: a member that died right after it looked alive for as long again; test_cluster loopstall), and a stop in
+ * the work half of a pass is not lost to the poll's new deadline. `next`: when it is due again. */
+static void loop_check(uint64_t t, uint64_t next)
+{
+    if (C.loop_due && t > C.loop_due + LOOP_STOP_NS)
+        C.stopped_ns += t - C.loop_due;
+    C.loop_due = next;
+}
+
 static void heard_set(uint32_t id, uint64_t now, uint64_t inc, uint64_t applied, const char *addr, const char *peer)
 {
+    uint64_t t = iso_now_ns();
+    loop_check(t, t);
     struct heard *h = heard_get(id);
     if (!h) {
         if (C.nheard == C.capheard) {
@@ -2366,7 +2388,8 @@ static void heard_set(uint32_t id, uint64_t now, uint64_t inc, uint64_t applied,
         h = &C.heard[C.nheard++];
         *h = (struct heard){.id = id, .fill_pct = 0xff};
     }
-    h->ns = now;
+    h->ns = t > now ? t : now; /* after loop_check: a stop between the caller's clock read and t is not silence */
+    h->stop_at = C.stopped_ns;
     h->inc = inc;
     h->applied = applied;
     if (addr && peer) {
@@ -2434,6 +2457,7 @@ static int cl_mutant(void)
             : !strcmp(e, "donebeforeall")   ? CLM_DONEBEFOREALL
             : !strcmp(e, "bumpearly")       ? CLM_BUMPEARLY
             : !strcmp(e, "preparenoheard")  ? CLM_PREPARENOHEARD
+            : !strcmp(e, "stopsilence")     ? CLM_STOPSILENCE
                                             : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -4227,13 +4251,28 @@ static void heard_sections(struct heard *h, struct rd *r, uint64_t now)
     }
 }
 
-/* when this server last heard `id` (now for itself), 0 never */
+/* when this server last heard `h`, 0 never, moved later by the time this thread did not run since (C.stopped_ns): a
+ * stop of the process (a VM pause, SIGSTOP) or a stall of its loop is no silence of the members, whose heartbeats wait
+ * unread in its sockets. Without it a Raft leader stopped for longer than node_timeout ran member_states on the first
+ * pass after it, before its poll read a heartbeat, and proposed every member down: a failover for a stop of every
+ * server (test_cluster jointpause, CI under TSan, 2026-12-05). Only liveness moves: a member's lease runs on its own
+ * clock and promote_safe_ns still counts from the last grant (test_cluster loopstall, mutant stopsilence). */
+static uint64_t heard_at(const struct heard *h, uint64_t now)
+{
+    if (!h || !h->ns)
+        return 0;
+    uint64_t t = h->ns;
+    if (cl_mutant() != CLM_STOPSILENCE)
+        t += C.stopped_ns - h->stop_at;
+    return t < now ? t : now;
+}
+
+/* when this server last heard `id` (now for itself), 0 never (heard_at) */
 static uint64_t heard_ns(uint32_t id, uint64_t now)
 {
     if (id == C.id)
         return now;
-    struct heard *h = heard_get(id);
-    return h ? h->ns : 0;
+    return heard_at(heard_get(id), now);
 }
 
 static void pend_add(uint64_t conn, uint32_t reqid, uint32_t member, uint64_t index, uint64_t term, int is_out)
@@ -5075,7 +5114,9 @@ static void pump(void)
         case RAFT_ACT_STATE: {
             uint64_t now = iso_now_ns();
             if (a.u.state.role == RAFT_LEADER && C.role != RAFT_LEADER) {
+                loop_check(now, now); /* a stop before the election is no part of the leadership (leader_settled) */
                 C.leader_since = now;
+                C.leader_stop_at = C.stopped_ns;
                 C.reserved_id = 0;
                 say("node %" PRIu32 " leads the metadata group (term %" PRIu64 ")", C.id, a.u.state.term);
             }
@@ -9205,7 +9246,14 @@ static int leader_settled(uint64_t now)
     uint64_t wait = cluster_lease_safe(0, s->lease_ms, s->drift_ppm);
     if (cl_mutant() == CLM_NOPROMOTEWAIT)
         wait = 0;
-    return since(now, C.leader_since) >= (wait > to ? wait : to);
+    /* the leases run on the members' clocks, so their wait is wall time; hearing from every live member takes
+     * node_timeout of time this thread ran (a new leader stopped right after its election has heard nobody: heard_at) */
+    uint64_t led = since(now, C.leader_since), ran = led;
+    if (cl_mutant() != CLM_STOPSILENCE) {
+        uint64_t stopped = C.stopped_ns - C.leader_stop_at;
+        ran = led > stopped ? led - stopped : 0;
+    }
+    return led >= wait && ran >= to;
 }
 
 static void member_states(uint64_t now)
@@ -10766,10 +10814,7 @@ static void promote_duty(uint64_t now)
         }
     }
     g_npromo = k;
-    const struct meta_settings *ps = settings();
-    uint64_t pto = (uint64_t)ps->node_timeout_ms * MS;
-    uint64_t pwait = cluster_lease_safe(0, ps->lease_ms, ps->drift_ppm);
-    int psettled = since(now, C.leader_since) >= (pwait > pto ? pwait : pto);
+    int psettled = leader_settled(now);
     for (uint32_t i = 0; i < C.sm.nvolumes; i++) {
         const struct meta_volume *v = &C.sm.volumes[i];
         if (v->kind != META_VOL_REPLICATED || !v->nhist || !v->leader)
@@ -11842,6 +11887,7 @@ static void *cluster_main(void *arg)
         while (C.stall_loop && access(C.stallloopfile, F_OK) == 0 && !atomic_load(&C.stop))
             usleep(10000); /* tests: a stalled cluster loop (stall_loop_file) */
         uint64_t now = iso_now_ns();
+        loop_check(now, now);
         dw_collect();
         vmsg_flush();
         if (C.r) {
@@ -11922,9 +11968,13 @@ static void *cluster_main(void *arg)
             if (rem < timeout)
                 timeout = rem;
         }
+        uint64_t pt = iso_now_ns();
+        loop_check(pt, pt + (uint64_t)timeout * MS);
         int rc = poll(pf, n0 + 3, timeout);
         if (rc < 0 && errno != EINTR)
             fail_stop("poll: %s", strerror(errno));
+        pt = iso_now_ns();
+        loop_check(pt, pt); /* a stop in the poll is counted before conn_read records what came meanwhile */
         if (rc > 0 && (pf[1].revents & POLLIN)) {
             char drain[32];
             while (read(C.stop_pipe[0], drain, sizeof drain) > 0)
@@ -12742,10 +12792,10 @@ uint64_t cl_heard_age_ms(uint32_t id, uint64_t now)
 {
     if (C.have_node && id == C.id)
         return 0;
-    struct heard *h = heard_get(id);
-    if (!h || !h->ns)
+    uint64_t last = heard_at(heard_get(id), now);
+    if (!last)
         return UINT64_MAX;
-    return since(now, h->ns) / MS;
+    return since(now, last) / MS;
 }
 
 int cl_propose(struct meta_entry *e) { return propose(e, 0, 0, 0) == ISO_OK ? 0 : CLUSTER_ERR_RETRY; }

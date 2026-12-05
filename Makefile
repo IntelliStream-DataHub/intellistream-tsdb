@@ -758,7 +758,7 @@ CLUSTER_SCEN_1 := secret relay initcrash dirsync exitthreads install reseed torn
     powersnap life copyback voterstale snapmove dirsyncshared installshared powervote pendshared copyfault volumes \
     volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverkeep fencecrash \
     promotecrash deposecrash pause promoteslow openread openreadlead
-CLUSTER_SCEN_2 := jointpause leasestale resign refused cut cuthold deposetail readdepose oneway oneway2 cutstuck manystuck \
+CLUSTER_SCEN_2 := jointpause loopstall leasestale resign refused cut cuthold deposetail readdepose oneway oneway2 cutstuck manystuck \
     noowner isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
     fwdload usagelog viabench ccstress minisr closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \

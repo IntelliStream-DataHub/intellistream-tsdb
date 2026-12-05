@@ -795,6 +795,12 @@ live in their own packages, so that the network clients can stay Apache-2.0 with
   and then fails with `TSDB_ERR_CORRUPT` naming the part. A running follower keeps its previous view as before, but
   once listed parts stay missing past the patience its `tsdb_refresh` now returns `TSDB_ERR_CORRUPT`, logs it once and
   counts it in `broken_parts` (before, it returned 0 and said nothing).
+- **A pause of every server of a cluster could cause a needless failover.** When the metadata group's leader was
+  stopped longer than `node_timeout` (a VM pause, `SIGSTOP`, a stalled cluster thread), its first check after the
+  pause ran before it had read the heartbeats that came meanwhile, so it proposed the other members down and the
+  replicated volumes they led moved to a new epoch. The time a server's cluster thread did not run no longer counts as
+  silence of the other members; a member's lease still ends on time, so only the down timer waits
+  (`test_cluster loopstall`, `jointpause`).
 - **A power cut during recovery could leave a multi-partition insert half applied (every database).** The open's
   roll-forward of an intent unlinked it before the directory was synced, so a power loss could keep the unlink and lose
   a rename. The directory is synced first now (`tests/test_intents.c`, crashfs with `CRASHFS_TEAR`).
