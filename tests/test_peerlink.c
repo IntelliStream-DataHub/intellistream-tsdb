@@ -2678,7 +2678,10 @@ static void test_kindrate(void)
 }
 
 /* a peer that holds the secret and sends what no honest sender does: a CHUNK that is not at the next offset ends the
- * link, and nothing of it reaches the data callback */
+ * link, and nothing of it reaches the data callback (mutant chunkoff). The dialer does not read meanwhile: the
+ * receiver answers the BEGIN with a RESUME for a file the dialer never queued, which the dialer refuses by ending the
+ * connection, so a dialer that read it could end the link before the CHUNK went out (the test thread preempted between
+ * the two frames) and the link's end would prove nothing about the CHUNK (the mutant survived under load, CI) */
 static void test_badchunk(void)
 {
     char dst[600];
@@ -2687,6 +2690,7 @@ static void test_badchunk(void)
     snprintf(a->path, sizeof a->path, "%s", dst);
     struct plink *l = dial(b, 1, a->port, PL_KIND_BULK);
     CHECK(WAIT_FOR(plink_up(l) && a->ups >= 1, 3000));
+    plink_pause(l, 1); /* only the receiver can end the link now: by refusing the CHUNK */
     uint8_t begin[20 + 1] = {0}, chunk[16 + 10] = {0};
     uint64_t file = 5, total = 100, off = 50;
     memcpy(begin, &file, 8);
@@ -2697,8 +2701,9 @@ static void test_badchunk(void)
     memcpy(chunk + 8, &off, 8); /* the receiver expects 0 */
     CHECK(plink_test_ctl(l, PLT_BEGIN, begin, sizeof begin) == PL_OK);
     CHECK(plink_test_ctl(l, PLT_CHUNK, chunk, sizeof chunk) == PL_OK);
-    CHECK(WAIT_FOR(a->downs >= 1, 3000));
-    CHECK(a->data_bytes == 0);
+    CHECK(WAIT_FOR(a->downs >= 1 || atomic_load(&a->data_bytes) > 0, 3000));
+    CHECK(a->downs >= 1);
+    CHECK(atomic_load(&a->data_bytes) == 0);
     node_free(b);
     node_free(a);
     unlink(dst);
