@@ -422,7 +422,9 @@ jobs:
           make -j"$(nproc)"
           make check-version
       - name: The harness's own tests
-        run: make integration-selftest
+        run: |
+          mkdir -p ci-logs
+          make integration-selftest 2>&1 | tee ci-logs/make-integration-selftest.log
       - name: make integration-tests (tsdbd, the CLI and the C, Rust, Python and Java clients, uring and epoll)
         # tests/integration/run.py probes io_uring itself and skips the uring runs, with a line in its summary, on a
         # runner that does not offer it.

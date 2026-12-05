@@ -63,9 +63,8 @@ mut("M2", "Rust client: a local midnight near a clock change is one hour off (wr
     ["rust"], "matrix")
 mut("M3", "server loses the acknowledgement of every 61st values insert (a dropped ack)",
     "server/tsdbd.c",
-    "        tn_count(ts, TN_INSERTED_BYTES, len);\n    }\n    reply_status(c, r->id, rc);\n}",
-    "        tn_count(ts, TN_INSERTED_BYTES, len);\n    }\n"
-    "    static unsigned dropped;\n"
+    "\n    reply_status(c, r->id, rc);\n}",  # the end of handle_op
+    "\n    static unsigned dropped;\n"
     "    if (!(r->op == TSDB_OP_INSERT_VALUES && rc == 0 && ++dropped % 61 == 0))\n"
     "        reply_status(c, r->id, rc);\n}",
     ["c"], "matrix", hang=True)

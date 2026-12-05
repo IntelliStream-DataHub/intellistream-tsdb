@@ -7,7 +7,7 @@ esc() { printf '%s' "$1" | cut -c1-600 | sed 's/%/%25/g' | tr -d '\r\n'; }
 # what a test or tool of this tree prints when it fails; a planted bug that was caught is no failure
 fails() {
     grep -aE '(^|[^A-Za-z_])(FAIL|FAILED|SURVIVED|VIOLATION)([^A-Za-z_]|$)|CHECK failed|(ERROR|WARNING): [A-Za-z]+Sanitizer|runtime error:' "$1" |
-        grep -avE ': caught \(|^make'
+        grep -avE ': caught \(|^make|^ *ok '
 }
 for f in "$@"; do
     [ -f "$f" ] || continue
