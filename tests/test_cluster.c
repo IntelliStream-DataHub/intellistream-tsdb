@@ -108,6 +108,8 @@ static const char *penv[N];  /* environment of server i: NAME=VALUE, separated b
 static const char *bins[N];  /* override tsdbd executable path of server i (NULL: TSDBD env / ./build/tsdbd) */
 static int is_witness[N];    /* server i runs --witness: no --dir, no volumes */
 static uint32_t ids[N];     /* member id of server i (0 until it is a member) */
+static int log_mark[N];     /* lines of server i's log (appended across restarts) before its current start */
+static int log_count(int i, const char *needle);
 
 static void die(const char *fmt, ...)
 {
@@ -350,6 +352,7 @@ static void auto_disk_init(const char *dir)
 static pid_t spawn_server(int i, char *pf, size_t pfn)
 {
     char dir[PATH_MAX + 80], log[PATH_MAX + 80], flag[64];
+    log_mark[i] = log_count(i, "");
     server_dir(i, dir, sizeof dir);
     if (!is_witness[i] && !omit_dir[i] && !no_auto_disk[i])
         auto_disk_init(dir);
@@ -41160,6 +41163,136 @@ static uint32_t prep_vols_led_by(int view_srv, uint32_t nid)
     return c;
 }
 
+/* The largest number that follows `key` (NULL: `needle` itself) on a line of server i's log, since its current start,
+ * that holds `needle` (0: none). */
+static uint64_t prep_log_max(int i, const char *needle, const char *key)
+{
+    char path[PATH_MAX + 80], line[4096];
+    snprintf(path, sizeof path, "%s/n%d.log", base, i);
+    FILE *f = fopen(path, "r");
+    uint64_t best = 0;
+    for (int n = 0; f && fgets(line, sizeof line, f); n++) {
+        const char *at = n >= log_mark[i] ? strstr(line, needle) : NULL;
+        const char *from = key ? (at ? strstr(at, key) : NULL) : at;
+        if (from) {
+            uint64_t x = strtoull(from + strlen(key ? key : needle), NULL, 10);
+            if (x > best)
+                best = x;
+        }
+    }
+    if (f)
+        fclose(f);
+    return best;
+}
+
+/* Waits until a fresh prepare of any node can only be judged on the cluster's steady state: every member UP and, for
+ * every replicated volume, a full ISR with no learner or move, a leader that leads its epoch and is where leader balance
+ * wants it, no ISR change its leader asked for and the metadata group has not applied, and no deposed leader still
+ * reopening. A prepare refuses a node one of whose volumes has a
+ * short ISR (cprepare.c check_margins_without), and an earlier phase leaves two windows where that is right:
+ *   - a drop of a member that was killed is asked for by its volume's leader and committed once there is a Raft leader
+ *     again, possibly after the member was restarted and after an await_isr read the record that still named it;
+ *   - after a planned transfer (the prepare's drain, or leader balance after a cancel or an expiry) the old leader
+ *     reopens as a replica, and one that has not acknowledged the new leader within isr_lag_ms is dropped until it
+ *     catches up again (src/repl.c isr_check).
+ * Both end in a rejoin the leader asks for as soon as the member's log reaches the commit point (src/repl.c). The asks
+ * are read from the leader's lines "volume N: asks for an ISR of K members (ISR version V)": V is the version the change
+ * applies to, so V >= the record's isr_version is one not yet applied. A deposal ends in one line, "volume N: deposed at
+ * epoch Y" (a replica again, or its reopen failed): a server that led volume N at epoch X in its current incarnation and
+ * no longer leads it has not finished until that line says Y >= X. A condition wait on states the server promises. */
+static int prep_quiet_now(char *why, size_t whyn)
+{
+    int rl = prep_find_raft_leader(5, 10000);
+    struct view v;
+    view(rl, &v);
+    int ok = 1;
+    for (uint32_t m = 0; ok && m < v.m.nmembers; m++)
+        if (v.m.members[m].state != META_UP) {
+            snprintf(why, whyn, "node %" PRIu32 " is %s", v.m.members[m].id,
+                     meta_member_state_name(v.m.members[m].state));
+            ok = 0;
+        }
+    for (uint32_t k = 0; ok && k < v.m.nvolumes; k++) {
+        const struct meta_volume *mv = &v.m.volumes[k];
+        if (mv->kind != META_VOL_REPLICATED)
+            continue;
+        for (uint32_t j = 0; ok && j < mv->nrep; j++)
+            if (mv->rep[j].learner || mv->rep[j].replaces) {
+                snprintf(why, whyn, "volume %" PRIu32 " has a learner or a move", mv->number);
+                ok = 0;
+            }
+        if (ok && mv->nisr < mv->nrep) {
+            snprintf(why, whyn, "volume %" PRIu32 " ISR %" PRIu32 "/%" PRIu32, mv->number, mv->nisr,
+                     mv->nrep);
+            ok = 0;
+        }
+        if (ok && !mv->leader) {
+            snprintf(why, whyn, "volume %" PRIu32 " has no leader", mv->number);
+            ok = 0;
+        }
+        /* leader balance (leader_balance_s, 1 s here) moves a volume back to rep[0]: a transfer to come, whose old
+         * leader may be dropped as above. Quiet only once none is left (ctransfer.c balance; none moves to a prepared
+         * node) */
+        if (ok && v.m.set.leader_balance_s && !v.m.prepared_node && mv->nrep && mv->leader != mv->rep[0].node) {
+            snprintf(why, whyn, "volume %" PRIu32 ": led by node %" PRIu32 ", leader balance moves it to node %" PRIu32,
+                     mv->number, mv->leader, mv->rep[0].node);
+            ok = 0;
+        }
+        char nd[96];
+        int leader_seen = 0;
+        for (int i = 0; ok && i < 5; i++) {
+            if (pids[i] <= 0 || stopped[i])
+                continue;
+            snprintf(nd, sizeof nd, "volume %" PRIu32 ": leads epoch ", mv->number);
+            uint64_t led = prep_log_max(i, nd, NULL);
+            if (ids[i] == mv->leader) {
+                /* "leads epoch E" is logged once the epoch's EPOCH marker has committed across the ISR (each member
+                 * acknowledged it, or was dropped: an ask below); until then a member slow to answer epoch E may still
+                 * be dropped */
+                leader_seen = 1;
+                if (led < mv->epoch) {
+                    snprintf(why, whyn, "volume %" PRIu32 ": node %" PRIu32 " does not lead epoch %" PRIu64 " yet",
+                             mv->number, mv->leader, mv->epoch);
+                    ok = 0;
+                    continue;
+                }
+                snprintf(nd, sizeof nd, "volume %" PRIu32 ": asks for an ISR of ", mv->number);
+                uint64_t asked = prep_log_max(i, nd, "(ISR version ");
+                if (asked && asked >= mv->isr_version) {
+                    snprintf(why, whyn, "volume %" PRIu32 ": an ISR change at version %" PRIu64
+                             " is not applied yet", mv->number, asked);
+                    ok = 0;
+                }
+            } else if (led) {
+                snprintf(nd, sizeof nd, "volume %" PRIu32 ": deposed at epoch ", mv->number);
+                if (prep_log_max(i, nd, NULL) < led) {
+                    snprintf(why, whyn, "volume %" PRIu32 ": server %d (led epoch %" PRIu64
+                             ") is still reopening as a replica", mv->number, i, led);
+                    ok = 0;
+                }
+            }
+        }
+        if (ok && !leader_seen) {
+            snprintf(why, whyn, "volume %" PRIu32 ": its leader, node %" PRIu32 ", is not running", mv->number,
+                     mv->leader);
+            ok = 0;
+        }
+    }
+    view_free(&v);
+    return ok;
+}
+
+static void prep_await_quiet(int ms, const char *what)
+{
+    uint64_t t0 = now_ms();
+    char why[256] = "";
+    while (!prep_quiet_now(why, sizeof why)) {
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("prepare: %s: the cluster is not quiet after %d ms: %s", what, ms, why);
+        usleep(50000);
+    }
+}
+
 struct prep_writer {
     int via_srv;
     tsdb_sid sid;
@@ -41219,8 +41352,10 @@ static void scen_prepare(void)
     init_out_guard_pct = 25; /* 1 of 5 = 20% <= 25%: mass-OUT guard does not fire for a single DOWN node */
     init_leader_balance_s = 1;
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 5; i++) {
+        envs[i] = "hold_isr_file=1"; /* phase 8b holds a rejoin */
         start(i);
+    }
     init_cluster(0, 600);
     init_rebuild_after_s = 0;
     init_out_guard_pct = 0;
@@ -41496,6 +41631,7 @@ static void scen_prepare(void)
 
     /* 6. --cancel test (wrong node refused, right node clears prepared_node). */
     {
+        prep_await_quiet(60000, "before phase 6's prepare");
         int cur_rl = prep_find_raft_leader(5, 10000);
         int cand = (cur_rl + 1) % 5;
         int wrong = (cur_rl + 2) % 5;
@@ -41535,6 +41671,7 @@ static void scen_prepare(void)
 
     /* 7. Short --for expiry test (expires cleanly and logs expiry). */
     {
+        prep_await_quiet(60000, "before phase 7's prepare");
         int cur_rl = prep_find_raft_leader(5, 10000);
         int cand = (cur_rl + 1) % 5;
         char pa[64], cid[32], out[1024] = {0}, err[1024] = {0};
@@ -41573,6 +41710,7 @@ static void scen_prepare(void)
 
     /* 8. Raft leader killed during prepare: new Raft leader resumes and finishes draining to READY. */
     {
+        prep_await_quiet(60000, "before phase 8's prepare");
         int cur_rl = prep_find_raft_leader(5, 10000);
         int cand = -1;
         for (int i = 0; i < 5; i++) {
@@ -41636,15 +41774,104 @@ static void scen_prepare(void)
     }
 
     /* 8b. READY is withdrawn when a replica of one of N's volumes dies after the prepare was accepted: stopping N then
-     * would leave that volume at margin 0, which a fresh prepare refuses. It comes back with the replica. */
+     * would leave that volume at margin 0, which a fresh prepare refuses. It comes back with the replica.
+     * First the window a fresh prepare must wait out (CI, dd77524c: "refused: volume 2 (pv1) ISR is not full (2/3)",
+     * after phase 8's kill and transfers): a member M of a volume V of N is paused until V's leader drops it, and its
+     * rejoin is held (hold_isr_file on every server: the Raft leader proposes every ISR change, and the Raft leadership
+     * may move meanwhile) after it is resumed. The
+     * prepare of N is refused then, and prep_quiet_now says why; released, the prepare waits for a quiet cluster
+     * (prep_await_quiet) and is accepted. */
     {
+        prep_await_quiet(60000, "before phase 8b");
         int cur_rl = prep_find_raft_leader(5, 10000);
-        int cand = (cur_rl + 1) % 5;
         char pa[64], cid[32], out[1024] = {0}, err[1024] = {0};
         snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[cur_rl]);
+        /* Phase 4 needed a short rebuild_after_s. Here the paused M and the victim below must stay DOWN at most: once
+         * OUT their replicas are rebuilt on the other nodes, every ISR is whole again and the states this phase waits
+         * for never come. */
+        const char *av_s[] = {cli_bin, "cluster", "settings", "set", pa, "rebuild_after_s=600", "--secret-file",
+                              secret_path, NULL};
+        if (compat_run_capture(av_s, out, sizeof out, err, sizeof err) != 0)
+            die("prepare: phase 8b: settings set rebuild_after_s=600 failed: %s", err);
+
+        /* V: any replicated volume. M: a member of V that neither leads it nor the group (one that leads no volume when
+         * there is one: pausing it then moves no leadership); N (cand): another member of V that is not the Raft leader
+         * (it may lead V). Every volume of 3 replicas has both. */
+        int cand = -1, msrv = -1;
+        uint32_t vnum = 0;
+        char vname[META_NAME_MAX] = "";
+        for (int pass = 0; pass < 2 && cand < 0; pass++) {
+            struct view v;
+            view(cur_rl, &v);
+            for (uint32_t i = 0; i < v.m.nvolumes && cand < 0; i++) {
+                const struct meta_volume *mv = &v.m.volumes[i];
+                if (mv->kind != META_VOL_REPLICATED || mv->nrep != 3 || !mv->leader)
+                    continue;
+                uint32_t m = 0, n = 0;
+                for (uint32_t j = 0; j < mv->nrep && !m; j++)
+                    if (mv->rep[j].node != mv->leader && mv->rep[j].node != ids[cur_rl] &&
+                        (pass || prep_vols_led_by(cur_rl, mv->rep[j].node) == 0))
+                        m = mv->rep[j].node;
+                for (uint32_t j = 0; j < mv->nrep && !n; j++)
+                    if (mv->rep[j].node != m && mv->rep[j].node != ids[cur_rl])
+                        n = mv->rep[j].node;
+                if (m && n) {
+                    msrv = server_of(m);
+                    cand = server_of(n);
+                    vnum = mv->number;
+                    snprintf(vname, sizeof vname, "%s", mv->name);
+                }
+            }
+            view_free(&v);
+        }
+        if (cand < 0)
+            die("prepare: phase 8b found no volume with a member to pause");
         snprintf(cid, sizeof cid, "%" PRIu32, ids[cand]);
+        char hold[5][PATH_MAX + 96], asked[96];
+        for (int i = 0; i < 5; i++) {
+            server_dir(i, hold[i], sizeof hold[i]);
+            strcat(hold[i], "/state/holdisr");
+        }
+        snprintf(asked, sizeof asked, "volume %" PRIu32 ": asks for an ISR of 3 members", vnum);
+        pause_server(msrv, 1);
+        await_isr(cur_rl, vname, 2, 20000, "phase 8b: the paused member out of the ISR");
+        for (int i = 0; i < 5; i++) {
+            FILE *h = fopen(hold[i], "w");
+            if (!h || fclose(h) != 0)
+                die("%s: %s", hold[i], strerror(errno));
+        }
+        /* M caught up: its rejoin asked for by V's leader and held. Counted on every server, wherever V's leader is
+         * when it asks. */
+        int asks = 0, now_asks = 0;
+        for (int i = 0; i < 5; i++)
+            asks += log_count(i, asked);
+        pause_server(msrv, 0);
+        for (uint64_t ta = now_ms(); now_asks <= asks; usleep(50000)) {
+            if (now_ms() - ta > 60000)
+                die("prepare: phase 8b: no \"%s\" on any server in 60 s after node %" PRIu32 " was resumed", asked,
+                    ids[msrv]);
+            now_asks = 0;
+            for (int i = 0; i < 5; i++)
+                now_asks += log_count(i, asked);
+        }
+        await_member_state(cur_rl, ids[msrv], META_UP, 15000); /* refused for the ISR, not for a member DOWN */
+        char why[256] = "";
+        if (prep_quiet_now(why, sizeof why))
+            die("prepare: phase 8b: the cluster reads quiet while the rejoin of node %" PRIu32 " to %s is held",
+                ids[msrv], vname);
         const char *av_p[] = {cli_bin, "cluster", "node", "prepare", pa, cid, "--to", tsdbd_bin, "--for", "10m",
                               "--secret-file", secret_path, NULL};
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
+        if (compat_run_capture(av_p, out, sizeof out, err, sizeof err) == 0 || !strstr(err, "ISR is not full"))
+            die("prepare: phase 8b: prepare of node %s with %s's ISR short (%s) was not refused for it: %s", cid,
+                vname, why, err);
+        for (int i = 0; i < 5; i++)
+            if (unlink(hold[i]) != 0)
+                die("%s: %s", hold[i], strerror(errno));
+        prep_await_quiet(60000, "phase 8b: once the rejoin is released");
+        memset(out, 0, sizeof out);
+        memset(err, 0, sizeof err);
         if (compat_run_capture(av_p, out, sizeof out, err, sizeof err) != 0)
             die("prepare: phase 8b prepare node %s failed: %s", cid, err);
         prep_await_ready(5, ids[cand], 1, 0, 30000, "phase 8b: READY before the replica dies");
@@ -41667,15 +41894,6 @@ static void scen_prepare(void)
         }
         if (!victim)
             die("prepare: phase 8b found no volume of node %" PRIu32 " with a third replica", ids[cand]);
-        /* Phase 4 needed a short rebuild_after_s. Here the victim must stay DOWN: once OUT its replicas are rebuilt on
-         * the other nodes, every ISR is whole again and the state this phase waits for never comes. */
-        snprintf(pa, sizeof pa, "127.0.0.1:%d", pports[cur_rl]);
-        const char *av_s[] = {cli_bin, "cluster", "settings", "set", pa, "rebuild_after_s=600", "--secret-file",
-                              secret_path, NULL};
-        memset(out, 0, sizeof out);
-        memset(err, 0, sizeof err);
-        if (compat_run_capture(av_s, out, sizeof out, err, sizeof err) != 0)
-            die("prepare: phase 8b: settings set rebuild_after_s=600 failed: %s", err);
         int vsrv = server_of(victim);
         stop(vsrv, SIGTERM);
         await_member_state(cur_rl, victim, META_DOWN, 20000);
