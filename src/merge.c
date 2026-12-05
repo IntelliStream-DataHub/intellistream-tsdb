@@ -975,6 +975,15 @@ static pthread_mutex_t g_merge_mu = PTHREAD_MUTEX_INITIALIZER;
 
 dev_t (*merge_test_dev)(struct eng *db); /* tests: a fake device number per volume */
 void (*_Atomic merge_test_busy)(void); /* tests: a thread refused a slot is here before it queues for one */
+void (*_Atomic merge_test_slot)(int ev, struct eng *db, const void *w, int arg); /* tests: see internal.h */
+int merge_test_mutant;
+
+static void merge_ev(int ev, eng *db, const void *w, int arg)
+{
+    void (*h)(int, struct eng *, const void *, int) = atomic_load(&merge_test_slot);
+    if (h)
+        h(ev, db, w, arg);
+}
 
 int merge_slot_limit(void)
 {
@@ -1008,15 +1017,18 @@ static struct merge_dev *merge_dev_get_locked(dev_t dev)
 
 /* a slot on dev, or NULL when its merges are at the cap or a thread is queued before this one (no memory for the
  * device's entry: the same answer, the caller then polls like a waiter without a queue place) */
-static struct merge_dev *merge_slot_try(dev_t dev, struct merge_dev **devp)
+static struct merge_dev *merge_slot_try(eng *db, dev_t dev, struct merge_dev **devp)
 {
     pthread_mutex_lock(&g_merge_mu);
     struct merge_dev *d = merge_dev_get_locked(dev);
     *devp = d;
-    if (d && (d->head || d->active >= merge_slot_limit()))
+    if (d && (d->head || d->active >= merge_slot_limit())) {
         d = NULL;
-    else if (d)
+        merge_ev(MERGE_EV_REFUSED, db, NULL, 0);
+    } else if (d) {
         d->active++;
+        merge_ev(MERGE_EV_TAKEN, db, NULL, 0);
+    }
     pthread_mutex_unlock(&g_merge_mu);
     return d;
 }
@@ -1031,6 +1043,7 @@ static void merge_slot_release(struct merge_dev *d)
         if (!d->head)
             d->tail = NULL;
         w->granted = true; /* the slot stays counted in active: it is the waiter's now */
+        merge_ev(MERGE_EV_HANDOFF, NULL, w, 0);
         pthread_cond_broadcast(&d->cv);
     } else {
         d->active--;
@@ -1049,16 +1062,29 @@ static bool merge_slot_wait(struct merge_dev *d, eng *db)
      * one behind it. So whoever queues does it with the cap reached or others ahead: a head implies `active` at the cap. */
     if (!d->head && d->active < merge_slot_limit()) {
         d->active++;
+        merge_ev(MERGE_EV_LATE, db, NULL, 0);
         pthread_mutex_unlock(&g_merge_mu);
         return true;
     }
-    if (d->tail)
-        d->tail->next = &w;
-    else
+    int ahead = 0; /* for the test hook only: no walk of the queue without it */
+    if (atomic_load(&merge_test_slot))
+        for (struct merge_waiter *q = d->head; q; q = q->next)
+            ahead++;
+    if (merge_test_mutant == MERGE_MUT_LIFO) { /* planted: the newest waiter is served first */
+        w.next = d->head;
         d->head = &w;
-    d->tail = &w;
+        if (!d->tail)
+            d->tail = &w;
+    } else if (d->tail) {
+        d->tail->next = &w;
+        d->tail = &w;
+    } else {
+        d->head = d->tail = &w;
+    }
+    merge_ev(MERGE_EV_QUEUED, db, &w, ahead);
     while (!w.granted && !atomic_load(&db->stop))
         tsdb_cond_timedwait_ms(&d->cv, &g_merge_mu, 100);
+    merge_ev(w.granted ? MERGE_EV_GRANTED : MERGE_EV_GAVEUP, db, &w, 0);
     if (!w.granted) {
         struct merge_waiter **pp = &d->head, *prev = NULL;
         while (*pp != &w) {
@@ -1156,7 +1182,7 @@ void *merge_thread_main(void *arg)
                 merge_slot_release(dv);
                 held = false;
             }
-        } else if (!(held ? (slot = dv) : (slot = merge_slot_try(dev, &dv)))) {
+        } else if (!(held ? (slot = dv) : (slot = merge_slot_try(db, dev, &dv)))) {
             rc = TSDB_ERR_STOPPED;
             busy = true;
         } else {
@@ -1195,7 +1221,7 @@ void *merge_thread_main(void *arg)
             void (*hook)(void) = atomic_load(&merge_test_busy);
             if (hook)
                 hook();
-            if (dv)
+            if (dv && merge_test_mutant != MERGE_MUT_POLL) /* planted: no queue, look again in 100 ms */
                 held = merge_slot_wait(dv, db);
             else
                 usleep(100000);

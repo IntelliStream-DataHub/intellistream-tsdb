@@ -2659,6 +2659,16 @@ int merge_slot_limit(void);
 dev_t merge_dev_of(struct eng *db); /* the device a volume's merges are counted on (its directory's st_dev) */
 extern dev_t (*merge_test_dev)(struct eng *db);
 extern void (*_Atomic merge_test_busy)(void); /* test hook: called between a refused slot and the queue for one */
+/* test hook on the slot queue, called with the device's mutex held (so the events are in one order, and the hook takes
+ * no engine lock): what happened to a thread's request for a slot. `w` names the queue place (a waiter), `arg` is the
+ * number of waiters ahead at MERGE_EV_QUEUED. test_failstop merge_slots_fair judges the order of the hand-offs by them. */
+enum { MERGE_EV_REFUSED = 1, MERGE_EV_TAKEN, MERGE_EV_LATE, MERGE_EV_QUEUED, MERGE_EV_HANDOFF, MERGE_EV_GRANTED,
+       MERGE_EV_GAVEUP };
+extern void (*_Atomic merge_test_slot)(int ev, struct eng *db, const void *w, int arg);
+/* planted bugs of the queue (tests: test_failstop --only-merge-fair --mutant): MERGE_MUT_POLL no queue, a refused
+ * thread polls for a free slot again; MERGE_MUT_LIFO a waiter queues before the others instead of behind them */
+enum { MERGE_MUT_NONE, MERGE_MUT_POLL, MERGE_MUT_LIFO };
+extern int merge_test_mutant;
 size_t partition_part_count_locked(struct eng *db, int64_t partition);
 void db_parts_insert_locked(struct eng *db, part *p);
 void db_parts_remove_locked(struct eng *db, part *p);

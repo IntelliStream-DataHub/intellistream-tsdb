@@ -202,8 +202,6 @@ int fsync(int fd) { return sync_call(F_FSYNC, SYS_fsync, fd); }
 /* mb_on: an fdatasync of a merge thread on a path with mb_match does not return until mb_on is cleared (a hung device) */
 static atomic_int mb_on, mb_hung;
 static char mb_match[32];
-/* mb_delay_ms: the same fdatasync takes this long instead (a slow device), and mb_total counts them */
-static atomic_int mb_delay_ms, mb_total;
 
 static void merge_block(int fd)
 {
@@ -214,11 +212,6 @@ static void merge_block(int fd)
     path_of(fd, path, sizeof path);
     if (!strstr(path, mb_match))
         return;
-    if (atomic_load(&mb_delay_ms) > 0) {
-        atomic_fetch_add(&mb_total, 1);
-        usleep((useconds_t)atomic_load(&mb_delay_ms) * 1000);
-        return;
-    }
     atomic_fetch_add(&mb_hung, 1);
     while (atomic_load(&mb_on))
         usleep(10000);
@@ -230,7 +223,7 @@ static void merge_block(int fd)
 
 int fdatasync(int fd)
 {
-    if (atomic_load(&mb_on) || atomic_load(&mb_delay_ms) > 0)
+    if (atomic_load(&mb_on))
         merge_block(fd);
     return sync_call(F_FDATASYNC, SYS_fdatasync, fd);
 }
@@ -1806,41 +1799,97 @@ static void test_merge_dev_key(const char *base)
     printf("  merge slots are counted per st_dev of the volume's directory\n");
 }
 
-typedef struct {
-    tsdb *db;
-    tsdb_sid id;
-    atomic_int *stop;
-    int rc;
-} hog;
+/* Fair queue: more merge threads than slots want to merge on one device, and one more volume on that device (the
+ * root) has to get its turn. A thread that gave its sources back and polled for a free slot never found one while the
+ * others released and re-took theirs at once: the quiet volume's first merge came after 28 s to never, its parts piled
+ * up and its inserts were held by the backpressure.
+ *
+ * What is promised is an order, so the check counts hand-offs and never measures a time (the first version counted the
+ * syncs of the busy volumes until the quiet one had merged down to a few parts: that depends on how long its inserts
+ * take and on the merge policy's ageing of parts, so a loaded machine failed it with no fault in the queue). The hung
+ * merges of the other volumes hold every slot; the threads left over, and then the quiet volume's, are refused and
+ * queue (the hook sees each queue place and how many stood ahead of it); the hung merges end, and every hand-off to a
+ * waiter must be the (ahead + 1)th since it queued: arrival order, nobody passed, nobody left out. A thread that was
+ * refused must also never take a slot except through the queue (merge_slot_late_waiter covers the one legal
+ * exception, the last merge having ended). The waits below are conditions with a generous bound. Planted:
+ * `mergepoll` (refused threads poll again, as the old code did) and `mergelifo` (the newest waiter is served first). */
+#define FAIR_MAX_W 32
+static struct {
+    const void *w;
+    int ahead;
+    long ho; /* hand-offs counted when the waiter queued */
+    bool quiet;
+} fair_rec[FAIR_MAX_W];
+static long fair_handoffs;
+static eng *fair_quiet;
+static atomic_int fair_queued, fair_granted, fair_quiet_refused, fair_quiet_queued, fair_quiet_granted, fair_bad;
+static __thread bool fair_refused;
 
-static void *hog_main(void *arg)
+/* called with the device's mutex held: one order for all events, and no lock of the engine taken */
+static void fair_event(int ev, struct eng *e, const void *w, int arg)
 {
-    hog *h = arg;
-    int64_t t = 0;
-    int64_t ts[100];
-    float v[100];
-    while (!atomic_load(h->stop) && h->rc == 0) {
-        for (int i = 0; i < 100; i++) {
-            ts[i] = t++;
-            v[i] = (float)i;
+    int i;
+    switch (ev) {
+    case MERGE_EV_REFUSED:
+        fair_refused = true;
+        if (e == fair_quiet)
+            atomic_fetch_add(&fair_quiet_refused, 1);
+        break;
+    case MERGE_EV_TAKEN:
+        if (fair_refused) {
+            printf("  a thread that was refused a slot took one without queueing for it\n");
+            atomic_fetch_add(&fair_bad, 1);
         }
-        h->rc = tsdb_insert_series(h->db, h->id, ts, v, 100);
-        sleep_ms(5);
+        break;
+    case MERGE_EV_LATE:
+        fair_refused = false;
+        break;
+    case MERGE_EV_QUEUED:
+        fair_refused = false;
+        for (i = 0; i < FAIR_MAX_W && fair_rec[i].w; i++)
+            ;
+        if (i == FAIR_MAX_W) {
+            atomic_fetch_add(&fair_bad, 1);
+            break;
+        }
+        fair_rec[i].w = w;
+        fair_rec[i].ahead = arg;
+        fair_rec[i].ho = fair_handoffs;
+        fair_rec[i].quiet = e == fair_quiet;
+        atomic_fetch_add(&fair_queued, 1);
+        if (e == fair_quiet)
+            atomic_fetch_add(&fair_quiet_queued, 1);
+        break;
+    case MERGE_EV_HANDOFF:
+        fair_handoffs++;
+        for (i = 0; i < FAIR_MAX_W && fair_rec[i].w != w; i++)
+            ;
+        if (i == FAIR_MAX_W) {
+            atomic_fetch_add(&fair_bad, 1);
+            break;
+        }
+        if (fair_handoffs - fair_rec[i].ho != fair_rec[i].ahead + 1) {
+            printf("  a waiter that queued behind %d others was handed a slot at hand-off %ld since it queued\n",
+                   fair_rec[i].ahead, fair_handoffs - fair_rec[i].ho);
+            atomic_fetch_add(&fair_bad, 1);
+        }
+        atomic_fetch_add(&fair_granted, 1);
+        if (fair_rec[i].quiet)
+            atomic_fetch_add(&fair_quiet_granted, 1);
+        fair_rec[i].w = NULL;
+        break;
+    default:
+        break;
     }
-    return NULL;
 }
 
-/* Fair queue: more volumes than slots want to merge on one (slow) device, and one more volume on that device (the
- * root) has to get its turn in a bounded number of the others' merges, counted, never timed. A thread that gave its
- * sources back and polled for a free slot never found one while the others released and re-took theirs at once:
- * the quiet volume's first merge came after 28 s to never, its parts piled up and its inserts were held by the
- * backpressure. Merges of the dead volumes take 100 ms (the hook counts them: a merge has at most two syncs). */
 static void test_merge_slots_fair(const char *base)
 {
+    int failures0 = failures;
     char name[600], dead[8][700], cmd[1100];
     snprintf(name, sizeof name, "%s/failstop-mergefair", base);
     int limit = merge_slot_limit();
-    int ndead = limit / 2 + 1;
+    int ndead = limit / 2 + 1; /* two merge threads each: more than the cap's slots */
     for (int i = 0; i < ndead; i++) {
         snprintf(dead[i], sizeof dead[i], "%s-dead%d", name, i);
         snprintf(cmd, sizeof cmd, "rm -rf '%s'", dead[i]);
@@ -1861,52 +1910,56 @@ static void test_merge_slots_fair(const char *base)
         OK(tsdb_volume_add(db, dead[i], &ix));
         OK(tsdb_series_at(db, sn, dead[i], &did[i]));
     }
+    memset(fair_rec, 0, sizeof fair_rec);
+    fair_handoffs = 0;
+    fair_quiet = tsdb_test_engine(db, 0);
+    atomic_store(&fair_queued, 0);
+    atomic_store(&fair_granted, 0);
+    atomic_store(&fair_quiet_refused, 0);
+    atomic_store(&fair_quiet_queued, 0);
+    atomic_store(&fair_quiet_granted, 0);
+    atomic_store(&fair_bad, 0);
     strcpy(mb_match, "-dead");
-    atomic_store(&mb_total, 0);
-    atomic_store(&mb_delay_ms, 100);
-    atomic_int stop = 0;
-    hog hg[8];
-    pthread_t th[8];
-    for (int i = 0; i < ndead; i++) {
-        hg[i] = (hog){.db = db, .id = did[i], .stop = &stop};
-        pthread_create(&th[i], NULL, hog_main, &hg[i]);
+    atomic_store(&mb_on, 1);
+    atomic_store(&merge_test_slot, fair_event);
+    /* two partitions of each dead volume, one for each of its merge threads */
+    for (int i = 0; i < 2 * ndead; i++) {
+        burst b = {.db = db, .id = did[i / 2], .n = 16, .t0 = i % 2 * 86400000LL};
+        burst_main(&b);
+        CHECK(b.rc == 0);
     }
-    /* the hogs' backlog is there: their merges keep every slot of the device busy */
-    for (int i = 0; i < 60000 && atomic_load(&mb_total) < 4 * limit; i++)
-        sleep_ms(1);
-    CHECK(atomic_load(&mb_total) >= 4 * limit);
-    /* the quiet volume writes parts that need merging, and the hogs go on */
+    /* every slot is held by a merge that hangs, and the threads left over are refused and queue */
+    CHECK(wait_until(&mb_hung, limit, 60000));
+    /* a refused thread queues at once (it holds nothing a slot's holder waits for): the bound is only a guard for a
+     * queue that is not there (planted `mergepoll`), which then fails the run without waiting for every step */
+    bool queued = wait_until(&fair_queued, 2 * ndead - limit, 30000);
+    if (!queued) {
+        printf("  the threads refused a slot did not queue for one\n");
+        failures++;
+    }
+    /* the quiet volume's parts: its merge thread is refused too and queues behind them */
     burst bl = {.db = db, .id = live, .n = 16, .t0 = 0};
     burst_main(&bl);
     CHECK(bl.rc == 0);
-    int at_start = atomic_load(&mb_total);
-    bool merged = false;
-    for (int i = 0; i < 120000 && !merged; i++) {
-        tsdb_volume_stats st;
-        OK(tsdb_get_volume_stats(db, 0, &st));
-        merged = st.parts <= 4;
-        if (!merged)
-            sleep_ms(1);
+    CHECK(wait_until(&fair_quiet_refused, 1, 60000));
+    if (queued && !wait_until(&fair_quiet_queued, 1, 30000)) {
+        printf("  the quiet volume was refused a slot and did not queue for one\n");
+        failures++;
+        queued = false;
     }
-    int waited = atomic_load(&mb_total) - at_start;
-    CHECK(merged);
-    /* its turn comes after the merges of the queue ahead of it: every merge thread of the device once, and the
-     * slots in flight; a merge has at most two syncs */
-    int bound = 2 * (2 * (ndead + 1) + limit);
-    if (waited > bound) {
-        printf("  the quiet volume waited for %d syncs of the others, bound %d\n", waited, bound);
+    atomic_store(&mb_on, 0); /* the hung merges end: the slots are handed on */
+    if (queued && !wait_until(&fair_quiet_granted, 1, 60000)) {
+        printf("  the quiet volume queued for a slot and was never handed one\n");
         failures++;
     }
-    atomic_store(&stop, 1);
-    for (int i = 0; i < ndead; i++) {
-        pthread_join(th[i], NULL);
-        CHECK(hg[i].rc == 0);
-    }
-    atomic_store(&mb_delay_ms, 0);
+    CHECK(wait_until(&fair_granted, atomic_load(&fair_queued), 60000));
+    CHECK(atomic_load(&fair_bad) == 0);
+    atomic_store(&merge_test_slot, NULL);
     tsdb_close(db);
     merge_test_dev = NULL;
-    printf("  merge slots are handed on in arrival order: a quiet volume of a busy device merges (waited for %d syncs)\n",
-           waited);
+    if (failures == failures0)
+        printf("  merge slots are handed on in arrival order: %d waiters served, the quiet volume of a busy device merges\n",
+               atomic_load(&fair_granted));
 }
 
 static atomic_int mbusy_hold, mbusy_in;
@@ -3330,14 +3383,8 @@ static void test_fsync_results(const char *base)
     printf("  every failed fsync while a database is created or opened reaches the open\n");
 }
 
-int main(int argc, char **argv)
+static void run_all(const char *root)
 {
-    th_watchdog("test_failstop", 1200);
-    const char *base = argc > 1 ? argv[1] : "/tmp";
-    char root[300];
-    snprintf(root, sizeof root, "%s/tsdb-failstop-%d", base, (int)getpid());
-    mkdir(root, 0755);
-    printf("fail-stop after storage errors\n");
     test_group_commit(root);
     test_torn_write(root);
     test_dir_fsync(root);
@@ -3384,6 +3431,38 @@ int main(int argc, char **argv)
     test_backpressure_guards(root);
     test_fsync_results(root);
     test_short_writes(root);
+}
+
+int main(int argc, char **argv)
+{
+    th_watchdog("test_failstop", 1200);
+    const char *base = "/tmp";
+    bool only_fair = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--only-merge-fair") == 0) {
+            only_fair = true; /* the fairness check alone, for the planted bugs and for a run under load */
+        } else if (strcmp(argv[i], "--mutant") == 0) {
+            const char *m = i + 1 < argc ? argv[++i] : "";
+            merge_test_mutant = !strcmp(m, "mergepoll") ? MERGE_MUT_POLL : !strcmp(m, "mergelifo") ? MERGE_MUT_LIFO : 0;
+            if (!merge_test_mutant) {
+                fprintf(stderr, "unknown mutant '%s'\n", m);
+                return 2;
+            }
+        } else if (strncmp(argv[i], "--", 2) == 0) {
+            fprintf(stderr, "unknown option %s\n", argv[i]);
+            return 2;
+        } else {
+            base = argv[i];
+        }
+    }
+    char root[300];
+    snprintf(root, sizeof root, "%s/tsdb-failstop-%d", base, (int)getpid());
+    mkdir(root, 0755);
+    printf("fail-stop after storage errors\n");
+    if (only_fair)
+        test_merge_slots_fair(root);
+    else
+        run_all(root);
     if (!failures) {
         char cmd[512];
         snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);

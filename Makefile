@@ -521,6 +521,8 @@ test: $(TEST_BINS)
 	./$(B)/test_compat $(SCRATCH)
 	TSDB_FAST_FSYNC=1 ./$(B)/test_compat $(SCRATCH)
 	./$(B)/test_failstop $(SCRATCH)
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_failstop --stdout-only --rc 1 --grep 'the threads refused a slot did not queue for one' --list "mergepoll" -- ./$(B)/test_failstop @D@ --only-merge-fair --mutant @M@) # each planted bug of the merge slot queue must fail the fairness check (Linux only), with its own line
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_failstop --stdout-only --rc 1 --grep 'was handed a slot at hand-off' --list "mergelifo" -- ./$(B)/test_failstop @D@ --only-merge-fair --mutant @M@)
 	./$(B)/test_graveyard $(SCRATCH)
 	./$(B)/test_abandon $(SCRATCH)
 	./$(B)/test_recover $(SCRATCH)

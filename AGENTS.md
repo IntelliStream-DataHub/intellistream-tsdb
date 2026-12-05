@@ -287,7 +287,10 @@ cgroup, so `nice` does not keep your work out of its way.
   the volume's directory, `merge_slot_limit()`, never one count for the process: a merge hung on a dead disk keeps its
   slot; a merge that finds its device full gives its sources back and queues for the device in arrival order, holding no
   part marked `merging`, and is handed the slot by the release: never a retry loop, which starved a quiet volume of a
-  busy device; `test_failstop`, hook `merge_test_dev`, `merge_dev_of`).
+  busy device; `test_failstop`, hook `merge_test_dev`, `merge_dev_of`;
+  the fairness check counts hand-offs through `merge_test_slot` (each waiter is handed its slot at the (ahead + 1)th hand-off
+  since it queued, a refused thread takes none except through the queue), never a time; `make test` plants `mergepoll` and
+  `mergelifo` via `test_failstop --only-merge-fair --mutant`).
   `src/query.c`: snapshots, raw
   queries, aggregation, bucketing. `src/manifest.c`: MANIFEST, retired parts, followers.
 - `src/sched.c`: the query scheduler, one per `tsdb` handle (`query_threads - 1` helpers): fork/join jobs, one
