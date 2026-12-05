@@ -32703,12 +32703,19 @@ static void scen_twodisks(void)
         if (stat(vbp, &st_before) != 0)
             die("twodisks: stat %s before snapshot: %s", vbp, strerror(errno));
 
-        /* Write an initial row on kb's leader so the series exists across all 3 replicas. */
+        /* Write an initial row on kb's leader so the series exists across all 3 replicas. These writes only feed the
+         * snapshot; this step checks no UNAVAILABLE, so they take the client's retry budget, as production clients do:
+         * node 0 may be the Raft leader (it ran INIT, and step 2's restart may have kept it so) and may lead kb (the
+         * balancer gives leaders back to it after step 2). Killing it below then leaves the surviving volume leader
+         * without a lease until the new Raft leader's first grant (UNREACHABLE, cluster.c), or has kb promoted
+         * (PROMOTING): "not applied, retry after", which a client with no budget turned into a failed write (CI,
+         * groups 3, ec644126). */
         struct meta_volume mv;
         if (!vol_rec(1, vnames[kb], &mv))
             die("twodisks: no record of %s", vnames[kb]);
         int L = server_of(mv.leader);
         tsdbc *c = client(L);
+        tsdbc_set_retry(c, TSDB_BUDGET_MS);
         uint64_t sid = rep_series(c, rep_names[0], vnames[kb], 30000);
         int64_t t = 1000;
         snap_rows(c, sid, &t, 10);
@@ -32731,6 +32738,7 @@ static void scen_twodisks(void)
         if (newL < 0)
             die("twodisks: kb did not elect a leader among nodes 1/2 while node 0 was down");
         c = client(newL);
+        tsdbc_set_retry(c, TSDB_BUDGET_MS); /* the lease gap or the promotion after the kill (above) */
         struct timespec s1 = {1, 0};
         for (int r = 0; r < 6; r++) {
             snap_rows(c, sid, &t, 100);
