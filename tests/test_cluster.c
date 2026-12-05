@@ -18795,26 +18795,31 @@ static int redund_try_view(int i, struct view *v)
     return 0;
 }
 
+/* the record of volume `name` in server i's metadata state; 0 when i does not answer or has no such volume */
+static int redund_vol_rec_at(int i, const char *name, struct meta_volume *out)
+{
+    struct view v;
+    if (redund_try_view(i, &v) != 0)
+        return 0;
+    int found = 0;
+    for (uint32_t k = 0; k < v.m.nvolumes; k++) {
+        if (!strcmp(v.m.volumes[k].name, name)) {
+            *out = v.m.volumes[k];
+            out->hist = NULL;
+            out->nhist = 0;
+            found = 1;
+            break;
+        }
+    }
+    view_free(&v);
+    return found;
+}
+
 static int redund_vol_rec(int nsrv, const char *name, struct meta_volume *out)
 {
-    for (int i = 0; i < nsrv; i++) {
-        struct view v;
-        if (redund_try_view(i, &v) != 0)
-            continue;
-        int found = 0;
-        for (uint32_t k = 0; k < v.m.nvolumes; k++) {
-            if (!strcmp(v.m.volumes[k].name, name)) {
-                *out = v.m.volumes[k];
-                out->hist = NULL;
-                out->nhist = 0;
-                found = 1;
-                break;
-            }
-        }
-        view_free(&v);
-        if (found)
+    for (int i = 0; i < nsrv; i++)
+        if (redund_vol_rec_at(i, name, out))
             return 1;
-    }
     return 0;
 }
 
@@ -19241,17 +19246,26 @@ static void scen_redund(void)
     touch_file(grow_trig);
     {
         char cmd[PATH_MAX + 512], out[1024];
-        int via = redund_find_up_srv(NS);
-        snprintf(cmd, sizeof cmd, "%s cluster volume redundancy 127.0.0.1:%d cv ec=4+3 --secret-file %s 2>&1", cli,
-                 pports[via], secret_path);
-        FILE *fp = popen(cmd, "r");
-        if (!fp)
-            die("redund: popen cli failed");
-        size_t nr = fread(out, 1, sizeof out - 1, fp);
-        out[nr] = '\0';
-        int pst = pclose(fp);
-        if (pst != 0 || !strstr(out, "redundancy conversion to ec=4+3 started"))
-            die("redund: cli volume redundancy ec=4+3 failed (rc=%d): %s", pst, out);
+        /* refusals that propose nothing are retried, as conversion 1's call does: right after redund_arm_crash's
+         * restarts the Raft leader may not have heard every member fresh yet ("only 6 live storage members available
+         * (need 7)"), or there is no Raft leader */
+        for (uint64_t t0 = now_ms();; usleep(200000)) {
+            int via = redund_find_up_srv(NS);
+            snprintf(cmd, sizeof cmd, "%s cluster volume redundancy 127.0.0.1:%d cv ec=4+3 --secret-file %s 2>&1", cli,
+                     pports[via], secret_path);
+            FILE *fp = popen(cmd, "r");
+            if (!fp)
+                die("redund: popen cli failed");
+            size_t nr = fread(out, 1, sizeof out - 1, fp);
+            out[nr] = '\0';
+            int pst = pclose(fp);
+            if (pst == 0 && strstr(out, "redundancy conversion to ec=4+3 started"))
+                break;
+            int transient = strstr(out, "live storage members available") || strstr(out, "fewer live members") ||
+                            strstr(out, "not the Raft leader");
+            if (!transient || now_ms() - t0 > 30000)
+                die("redund: cli volume redundancy ec=4+3 failed (rc=%d): %s", pst, out);
+        }
     }
     int crashed_grow = redund_await_crash(NS, "conv-grow", grow_trig, penv_buf, xa);
     printf("  conv 2 (4+2 -> 4+3): Raft leader %d hit conv-grow, restarted; new leader resuming\n", crashed_grow);
@@ -19264,7 +19278,15 @@ static void scen_redund(void)
         if (mv.conv.phase == META_CONV_REENCODE || mv.conv.phase == META_CONV_DROP) {
             char sm_buf[32] = "", ks[64];
             snprintf(ks, sizeof ks, "vol.%u.settled_margin", (unsigned)num);
-            if (status_key(via, ks, sm_buf, sizeof sm_buf)) {
+            /* STATUS's margin comes from via's published copy at the moment it answers, which may be later than mv
+             * (another read, maybe of another server): the conversion goes REENCODE -> DROP -> SHRINK -> NONE in well
+             * under a second once the last key is re-encoded, and from SHRINK on 3 is the right margin of 4+3. A copy
+             * is published from its server's own metadata state and never runs ahead of it, so a margin judged only
+             * when via's state still says REENCODE or DROP after STATUS answered was computed in one of those phases
+             * (or before them, under 4+2: at most 2 as well). */
+            struct meta_volume after;
+            if (status_key(via, ks, sm_buf, sizeof sm_buf) && redund_vol_rec_at(via, "cv", &after) &&
+                (after.conv.phase == META_CONV_REENCODE || after.conv.phase == META_CONV_DROP)) {
                 int sm = atoi(sm_buf);
                 if (sm > 2)
                     die("redund: settled margin during 4+2 -> 4+3 REENCODE/DROP was %d, must be <= 2", sm);
