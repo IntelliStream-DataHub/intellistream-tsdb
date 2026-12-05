@@ -52,6 +52,40 @@ static atomic_int g_test_ok_need;
 static atomic_int g_test_fast_ms;
 atomic_uint_fast64_t tier_health_attach_attempts;
 
+#ifdef TSDB_TEST_HOOKS
+/* tier_health_test_hold: a probe that decided to take its store DOWN (or to queue an attach) waits here, after its
+ * last check of th->closing and before it uses `t`, until the test lets it go; held counts the probes that arrived,
+ * gone those that then left probe_main (tests/test_tier.c probeclose). */
+static pthread_mutex_t g_hold_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_hold_cv = PTHREAD_COND_INITIALIZER;
+static bool g_hold_on;
+static int g_hold_held, g_hold_gone;
+
+static bool th_test_hold_point(void)
+{
+    pthread_mutex_lock(&g_hold_mu);
+    bool held = g_hold_on;
+    if (held) {
+        g_hold_held++;
+        pthread_cond_broadcast(&g_hold_cv);
+        while (g_hold_on)
+            pthread_cond_wait(&g_hold_cv, &g_hold_mu);
+    }
+    pthread_mutex_unlock(&g_hold_mu);
+    return held;
+}
+
+static void th_test_hold_gone(bool held)
+{
+    if (!held)
+        return;
+    pthread_mutex_lock(&g_hold_mu);
+    g_hold_gone++;
+    pthread_cond_broadcast(&g_hold_cv);
+    pthread_mutex_unlock(&g_hold_mu);
+}
+#endif
+
 typedef struct th_opts {
     int stall_ms;
     int every_ms;
@@ -94,12 +128,16 @@ struct tier_health {
     pthread_mutex_t mu;
     pthread_cond_t cv;        /* wakes probe workers and quiesce */
     th_store *stores[TIERS_STORES_MAX]; /* individually allocated slots: safe across runtime store additions */
-    th_store *retired;        /* old th_store instances retired on replacement; freed at close when !stuck */
+    th_store *retired;        /* old th_store instances retired on replacement; freed with th (th_free) */
     int nstores;
     bool closing;
     union { atomic_bool closing_atomic; uint64_t closing_atomic_word_; }; /* lock-free mirror of closing for chunk_heal_opts.cancel */
     bool quiesced;
-    bool stuck;        /* a detached probe thread was still running after deadline (leak th only) */
+    /* Probes between a check of !closing under mu and their last use of `t` (window C of probe_main). None enters it
+     * once closing is set, so after tier_health_quiesce() the count only goes down. */
+    int t_users;
+    bool abandoned; /* tier_health_close() returned with probes still running: the last one to leave frees th */
+    bool t_orphan;  /* ... and with t_users > 0: the last of those finishes tier_put() (tier_free_after_health) */
     bool need_reopen; /* off-thread eccache_reopen_all request from tier_store_set_down */
     void (*wake_fn)(void *); /* wakes tierctl's single tier worker */
     void *wake_ctx;
@@ -256,6 +294,49 @@ static bool th_is_storage_err(int err)
     return err != 0 && err != ENOSPC && err != EDQUOT && err != ENOMEM && err != ENAMETOOLONG;
 }
 
+/* True when no probe thread of th (current or retired slots) is running; th->mu held. */
+static bool th_idle_locked(const struct tier_health *th)
+{
+    for (int i = 0; i < TIERS_STORES_MAX; i++)
+        if (th->stores[i] && th->stores[i]->running > 0)
+            return false;
+    for (const th_store *r = th->retired; r; r = r->next_retired)
+        if (r->running > 0)
+            return false;
+    return true;
+}
+
+static void th_free(struct tier_health *th)
+{
+    for (int i = 0; i < TIERS_STORES_MAX; i++) {
+        if (th->stores[i]) {
+            free(th->stores[i]->path);
+            free(th->stores[i]);
+        }
+    }
+    for (th_store *r = th->retired, *nr; r; r = nr) {
+        nr = r->next_retired;
+        free(r->path);
+        free(r);
+    }
+    pthread_cond_destroy(&th->cv);
+    pthread_mutex_destroy(&th->mu);
+    free(th);
+}
+
+/* A probe thread ends; th->mu held, released here. When tier_health_close() already returned (a probe outlived its
+ * bound, stuck in the kernel), the last probe to leave frees th: nothing else refers to it any more. */
+static void probe_leave_locked(struct tier_health *th, th_store *st, int slot)
+{
+    st->running--;
+    st->alive[slot] = false;
+    pthread_cond_broadcast(&th->cv);
+    bool last = th->abandoned && th->t_users == 0 && th_idle_locked(th);
+    pthread_mutex_unlock(&th->mu);
+    if (last)
+        th_free(th);
+}
+
 static void *probe_main(void *arg)
 {
     probe_arg *pa = arg;
@@ -264,6 +345,9 @@ static void *probe_main(void *arg)
     free(pa);
     struct tier_health *th = st->th;
     uint64_t seq = 0;
+#ifdef TSDB_TEST_HOOKS
+    bool held = false; /* tier_health_test_hold */
+#endif
 
     for (;;) {
         pthread_mutex_lock(&th->mu);
@@ -277,10 +361,10 @@ static void *probe_main(void *arg)
         bool surplus = st->running > 1 && st->started_ms[slot] <= st->started_ms[1 - slot] && st->alive[1 - slot];
         st->probe_now = false;
         if (closing || surplus) {
-            st->running--;
-            st->alive[slot] = false;
-            pthread_cond_broadcast(&th->cv);
-            pthread_mutex_unlock(&th->mu);
+            probe_leave_locked(th, st, slot);
+#ifdef TSDB_TEST_HOOKS
+            th_test_hold_gone(held);
+#endif
             return NULL;
         }
         st->next_probe_ms = now + th->o.every_ms;
@@ -316,13 +400,17 @@ static void *probe_main(void *arg)
         pthread_mutex_lock(&th->mu);
         st->inflight_ms[slot] = 0;
         if (th->closing || !st->active) {
-            st->running--;
-            st->alive[slot] = false;
-            pthread_cond_broadcast(&th->cv);
-            pthread_mutex_unlock(&th->mu);
+            probe_leave_locked(th, st, slot);
+#ifdef TSDB_TEST_HOOKS
+            th_test_hold_gone(held);
+#endif
             return NULL;
         }
-        /* Safe to use `t` below: !th->closing while st->running > 0 keeps tier_health_quiesce() waiting before tier_free. */
+        /* From here to the end of the iteration this probe uses `t` (its backend, its halt flag, its health) with no
+         * lock held, and fprintf()s on the way (chunk_be_set_down, tier_pause_store), which can block on a full stderr.
+         * The close waits for it only 2 s, so `t_users` is what keeps `t` alive: tier_health_close() hands the rest
+         * of tier_put() to the last t_user when one is still here (t_orphan), never frees `t` under it. */
+        th->t_users++;
         tier *t = th->t;
         if (err != 0) {
             st->ok_streak = 0;
@@ -347,6 +435,10 @@ static void *probe_main(void *arg)
                 queue_attach = true;
         }
         pthread_mutex_unlock(&th->mu);
+#ifdef TSDB_TEST_HOOKS
+        if (need_down || queue_attach)
+            held = th_test_hold_point() || held;
+#endif
 
         if (need_down) {
             int cur = chunk_be_store_state(t->be, idx);
@@ -365,6 +457,19 @@ static void *probe_main(void *arg)
                 pthread_mutex_unlock(&th->mu);
             }
         }
+
+        tier *orphan = NULL;
+        pthread_mutex_lock(&th->mu);
+        if (--th->t_users == 0) {
+            if (th->t_orphan) {
+                orphan = t;
+                th->t_orphan = false;
+            }
+            pthread_cond_broadcast(&th->cv);
+        }
+        pthread_mutex_unlock(&th->mu);
+        if (orphan)
+            tier_free_after_health(orphan); /* tier_put() returned without freeing it: this was its last user */
     }
 }
 
@@ -1344,8 +1449,7 @@ int tier_health_open(tier *t)
     for (int i = 0; i < n; i++) {
         th_store *st = calloc(1, sizeof *st);
         if (!st) {
-            atomic_store_explicit(&t->health, th, memory_order_release);
-            tier_health_close(t);
+            atomic_store_explicit(&t->health, th, memory_order_release); /* the caller's tier_put() closes it */
             return TSDB_ERR_NOMEM;
         }
         th->stores[i] = st;
@@ -1354,7 +1458,6 @@ int tier_health_open(tier *t)
         st->path = t->cfg.dirs[i] ? strdup(t->cfg.dirs[i]) : NULL;
         if (t->cfg.dirs[i] && !st->path) {
             atomic_store_explicit(&t->health, th, memory_order_release);
-            tier_health_close(t);
             return TSDB_ERR_NOMEM;
         }
         chunk_store *cs = chunk_be_store_ref(t->be, i);
@@ -1369,10 +1472,8 @@ int tier_health_open(tier *t)
     if (th->o.disabled)
         return 0;
     chunk_be_set_ioerr_cb(t->be, th_on_ioerr, th);
-    if (tsdb_thread_create(&th->monitor_th, monitor_main, th) != 0) {
-        tier_health_close(t);
-        return TSDB_ERR_NOMEM;
-    }
+    if (tsdb_thread_create(&th->monitor_th, monitor_main, th) != 0)
+        return TSDB_ERR_NOMEM; /* the caller's tier_put() closes th: a second close there would decide t's fate twice */
     th->monitor_started = true;
     pthread_mutex_lock(&th->mu);
     for (int i = 0; i < n; i++) {
@@ -1380,7 +1481,6 @@ int tier_health_open(tier *t)
             int rc = start_probe_worker(th, th->stores[i]);
             if (rc != 0) {
                 pthread_mutex_unlock(&th->mu);
-                tier_health_close(t);
                 return rc;
             }
         }
@@ -1418,6 +1518,8 @@ void tier_health_quiesce(tier *t)
         th->monitor_started = false;
     }
 
+    /* At most 2 s for the probes: one stuck in the kernel on a hung store must not hold the close. Those still running
+     * then are left to tier_health_close(): th stays until the last of them leaves, `t` while one still uses it. */
     struct timespec dl_prb;
     tsdb_cond_deadline_ms(&dl_prb, 2000);
     bool probe_stuck = false;
@@ -1440,11 +1542,16 @@ void tier_health_quiesce(tier *t)
             }
         }
     }
-    th->stuck = probe_stuck;
     pthread_mutex_unlock(&th->mu);
 }
 
-/* Called only from tier_put() when the last reference to t is dropped (or on tier_health_open() error). */
+/* Called only from tier_put() when the last reference to t is dropped (tier_health_open() leaves a failed th to it).
+ * Returns true when a probe still uses t past the bound: the caller must then leave t alone, that probe frees it
+ * (tier_free_after_health) once it is done. A probe stuck in the kernel before its use of t (its I/O, a store's
+ * fstatvfs on its own store reference) never touches t again once it sees closing: only th waits for it. When t is
+ * left to such a probe, its chunk backend (the stores' flocks and fds) is closed only once the probe is done, after
+ * tsdb_close() has returned: an open of the same stores in this process meanwhile is refused (CHUNK_ERR_BUSY), never
+ * served by two owners. */
 bool tier_health_close(tier *t)
 {
     if (!t)
@@ -1453,24 +1560,26 @@ bool tier_health_close(tier *t)
     struct tier_health *th = atomic_load_explicit(&t->health, memory_order_acquire);
     if (!th)
         return false;
+    pthread_mutex_lock(&th->mu);
+    if (th->t_users > 0) {
+        /* the quiesce may have been long ago (tsdb_close() quiesces before it closes the engines): a fresh bound */
+        struct timespec dl;
+        tsdb_cond_deadline_ms(&dl, 2000);
+        while (th->t_users > 0)
+            if (pthread_cond_timedwait(&th->cv, &th->mu, &dl) != 0)
+                break;
+    }
+    bool keep_t = th->t_users > 0;
+    bool idle = !keep_t && th_idle_locked(th);
+    if (!idle) {
+        th->abandoned = true;
+        th->t_orphan = keep_t;
+    }
     atomic_store_explicit(&t->health, NULL, memory_order_release);
-    if (th->stuck)
-        return false; /* only a probe thread is still stuck in the kernel: leave th allocated, free t */
-    for (int i = 0; i < TIERS_STORES_MAX; i++) {
-        if (th->stores[i]) {
-            free(th->stores[i]->path);
-            free(th->stores[i]);
-        }
-    }
-    for (th_store *r = th->retired, *nr; r; r = nr) {
-        nr = r->next_retired;
-        free(r->path);
-        free(r);
-    }
-    pthread_cond_destroy(&th->cv);
-    pthread_mutex_destroy(&th->mu);
-    free(th);
-    return false;
+    pthread_mutex_unlock(&th->mu);
+    if (idle)
+        th_free(th);
+    return keep_t;
 }
 
 void tier_health_kick_reopen(tier *t)
@@ -1524,6 +1633,48 @@ void tier_health_domain_state(tier *t, int store, bool down)
     pthread_mutex_unlock(&th->mu);
 }
 
+bool tier_health_test_hold(bool on)
+{
+#ifdef TSDB_TEST_HOOKS
+    pthread_mutex_lock(&g_hold_mu);
+    g_hold_on = on;
+    if (on)
+        g_hold_held = g_hold_gone = 0;
+    pthread_cond_broadcast(&g_hold_cv);
+    pthread_mutex_unlock(&g_hold_mu);
+    return true;
+#else
+    (void)on;
+    return false;
+#endif
+}
+
+bool tier_health_test_hold_wait(bool gone, int n, int timeout_ms)
+{
+#ifdef TSDB_TEST_HOOKS
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += timeout_ms / 1000;
+    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) {
+        dl.tv_sec++;
+        dl.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&g_hold_mu);
+#define HOLD_WANT (gone && n < 0 ? g_hold_held : n)
+    while ((gone ? g_hold_gone : g_hold_held) < HOLD_WANT)
+        if (pthread_cond_timedwait(&g_hold_cv, &g_hold_mu, &dl) != 0)
+            break;
+    bool ok = (gone ? g_hold_gone : g_hold_held) >= HOLD_WANT;
+#undef HOLD_WANT
+    pthread_mutex_unlock(&g_hold_mu);
+    return ok;
+#else
+    (void)gone, (void)n, (void)timeout_ms;
+    return false;
+#endif
+}
+
 void tier_health_test_opts(int stall_ms, int every_ms, int ok_need, int fast_ms)
 {
     atomic_store_explicit(&g_test_stall_ms, stall_ms > 0 ? stall_ms : 0, memory_order_relaxed);
@@ -1553,6 +1704,16 @@ void tier_health_domain_state(tier *t, int store, bool down)
     (void)t;
     (void)store;
     (void)down;
+}
+bool tier_health_test_hold(bool on)
+{
+    (void)on;
+    return false;
+}
+bool tier_health_test_hold_wait(bool gone, int n, int timeout_ms)
+{
+    (void)gone, (void)n, (void)timeout_ms;
+    return false;
 }
 void tier_health_test_opts(int stall_ms, int every_ms, int ok_need, int fast_ms)
 {

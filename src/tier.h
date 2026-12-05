@@ -172,7 +172,8 @@ int tier_mutant_env_init(void);
 /* R15 (r15-health): per-store probes, runtime store DOWN, queued attach/heal worker, and tsdbd --health-domain hooks. */
 int tier_health_open(tier *t);
 void tier_health_quiesce(tier *t);
-bool tier_health_close(tier *t); /* returns true if a detached attach worker still references t */
+bool tier_health_close(tier *t); /* true: a probe still uses t and frees it itself (tier_free_after_health) */
+void tier_free_after_health(tier *t);
 void tier_health_kick_reopen(tier *t);
 tier *tier_find_by_dir(const char *dir);
 int tier_store_count(const tier *t);
@@ -183,6 +184,12 @@ void tier_ensure_paused(tier *t, int store, const char *why);
 void tier_resume_if_all_up(tier *t);
 void tier_health_domain_state(tier *t, int store, bool down);
 void tier_health_test_opts(int stall_ms, int every_ms, int ok_need, int fast_ms);
+/* Test hook (TSDB_TEST_HOOKS; false without): a probe that decided to take its store DOWN or queue an attach waits,
+ * past its last check of closing and before it uses the tier, until tier_health_test_hold(false). _wait: until n probes
+ * were held (gone = false) or have left their thread after it (gone = true; n < 0: every probe that was held), at most
+ * timeout_ms. */
+bool tier_health_test_hold(bool on);
+bool tier_health_test_hold_wait(bool gone, int n, int timeout_ms);
 extern atomic_uint_fast64_t tier_health_attach_attempts;
 /* R15 (r15-lost): tier_health <-> tierctl single-worker coordination */
 struct chunk_heal_opts;

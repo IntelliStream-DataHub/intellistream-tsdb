@@ -26,10 +26,13 @@
  *            uuid never changes once an open with the tier returned; then with the stores under crashfs too: every
  *            store is UP after the next open (made, or found)
  *   eio      a store fails in service (crashfs, EIO on its files): the tier halts with one line, reads go on
+ *   probeclose a probe held (tier_health_test_hold) between its last check of closing and its use of the tier, past
+ *            the 2 s bound of the close: the last tier_put returns, the probe then takes its store DOWN on a tier
+ *            that is still there and frees it itself (a use after free under ASan before the fix)
  *
  * Mutants (--mutant NAME, src/tier.h): tierperengine, tierunsure, tierstrict, tierfresh, tierfence, selfepoch (each must fail
  * here: selfepoch in fence), tiernoec (must fail in a NO_EC build); rosettledfallback, roemptyview, rogonereset
- * (src/manifest.c, must fail rosettle). Usage: test_tier [--mutant NAME] [--only rosettle] [SCRATCH]
+ * (src/manifest.c, must fail rosettle). Usage: test_tier [--mutant NAME] [--only rosettle|probeclose] [SCRATCH]
  */
 #define _GNU_SOURCE
 #include "chunk.h"
@@ -406,6 +409,59 @@ static void t_down(void)
         direct_close(&d);
     }
     printf("  down: a missing store is DOWN and read around, the tier halts once; too few stores fail the open\n");
+}
+
+/* ------------------------------------------------------------------------------------------------------ probeclose */
+
+/* A probe whose I/O failed decides to take its store DOWN under th->mu with closing false, lets go of the mutex and
+ * then uses the tier. The close waits only 2 s for a probe (a hung NFS store must not hold it): a probe that is still
+ * between that check and its use of the tier when the bound passes must find the tier (and its backend) alive, and the
+ * tier must still be freed, by the probe once it is done (no leak under LeakSanitizer). The hook holds the probe in
+ * that window across the whole close; PROBE.tier as a directory makes every probe of st0 fail (EISDIR). */
+static void t_probeclose(void)
+{
+    if (!tier_health_test_hold(false)) { /* asked before TSDB_TEST_TIER, which such a build ignores too */
+        printf("  probeclose: skipped (no TSDB_TEST_HOOKS in this build)\n");
+        return;
+    }
+    char dir[PATH_MAX + 32], stores[PATH_MAX + 32], p[PATH_MAX + 64];
+    snprintf(p, sizeof p, "%s/probeclose", S);
+    fresh(p);
+    snprintf(dir, sizeof dir, "%s/probeclose/db", S);
+    snprintf(stores, sizeof stores, "%s/probeclose/stores", S);
+    mkdir(stores, 0755);
+    tier_env(stores, 3, 2, 1);
+    tier_health_test_opts(0, -1, 0, 0); /* no probes while the database is made */
+    direct d;
+    CHECK(direct_open(dir, 0, &d) == 0);
+    if (!d.db) {
+        tier_health_test_opts(0, 0, 0, 0);
+        no_tier_env();
+        return;
+    }
+    CHECK(put_obj(&d, OID) == 0);
+    direct_close(&d);
+    snprintf(p, sizeof p, "%s/st0/PROBE.tier", stores);
+    unlink(p);
+    CHECK(mkdir(p, 0755) == 0);
+
+    tier_health_test_opts(0, 100, 0, 0);
+    tier_health_test_hold(true);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    tier *t = NULL;
+    CHECK(tier_open(dir, &o, &t) == 0 && t != NULL);
+    if (t) {
+        CHECK(tier_health_test_hold_wait(false, 1, 30000)); /* the probe of st0 failed and waits in the window */
+        tier_put(t); /* the last reference: the close gives the held probe its 2 s and goes on */
+    }
+    tier_health_test_hold(false);
+    /* the probe goes on with the tier: before the fix, ASan stops here (heap-use-after-free in probe_main) */
+    CHECK(!t || tier_health_test_hold_wait(true, -1, 30000)); /* every probe held (a healthy store's attach too) */
+    rmdir(p);
+    tier_health_test_opts(0, 0, 0, 0);
+    no_tier_env();
+    printf("  probeclose: a probe held past the close's bound uses a tier that is still there, and frees it\n");
 }
 
 /* ------------------------------------------------------------------------------------------------------------ lost */
@@ -4185,7 +4241,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    const char *only = NULL; /* --only rosettle: that case alone (its planted bugs' runs) */
+    const char *only = NULL; /* --only rosettle|probeclose: that case alone (rosettle: its planted bugs' runs) */
     if (argc > ai + 1 && strcmp(argv[ai], "--only") == 0) {
         only = argv[ai + 1];
         ai += 2;
@@ -4201,14 +4257,17 @@ int main(int argc, char **argv)
     fresh(S);
     printf("test_tier%s%s\n", mutant ? " --mutant " : "", mutant ? mutant : "");
     if (only) {
-        if (strcmp(only, "rosettle") != 0) {
+        if (strcmp(only, "rosettle") != 0 && strcmp(only, "probeclose") != 0) {
             fprintf(stderr, "unknown case %s\n", only);
             return 2;
         }
 #ifdef TSDB_EC
-        t_rosettle();
+        if (strcmp(only, "probeclose") == 0)
+            t_probeclose();
+        else
+            t_rosettle();
 #else
-        printf("  rosettle: skipped (no TSDB_EC in this build)\n");
+        printf("  %s: skipped (no TSDB_EC in this build)\n", only);
 #endif
         if (!fails)
             sh("rm -rf '%s'", S);
@@ -4233,10 +4292,11 @@ int main(int argc, char **argv)
     t_tiers_settings();
     t_follower();
     t_runtime_health();
+    t_probeclose();
     t_full();
 #else
     printf("  volumes, down, lost, fence, unsure, ops, refuse, reval, power, eio, tiers_open, tiers_defaults, "
-           "tiers_settings, follower, runtime_health, full: skipped (no TSDB_EC in this build)\n");
+           "tiers_settings, follower, runtime_health, probeclose, full: skipped (no TSDB_EC in this build)\n");
 #endif
     t_follow();
 #ifdef TSDB_EC

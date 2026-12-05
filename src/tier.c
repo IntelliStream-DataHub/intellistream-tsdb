@@ -1176,7 +1176,14 @@ void tier_put(tier *t)
     if (tierctl_close(t))
         return; /* a detached tier worker is still stuck in the kernel using t/be/cache: leave allocated */
     if (tier_health_close(t))
-        return; /* a detached health worker is still stuck in the kernel using t/be/cache: leave allocated */
+        return; /* a health probe past the close's bound still uses t: it calls tier_free_after_health when done */
+    tier_free_after_health(t);
+}
+
+/* The rest of tier_put() once the tier worker and the health probes are done with t: from tier_put(), or from the
+ * last health probe that still used t when tier_put() ran (tier_health_close() returned true). */
+void tier_free_after_health(tier *t)
+{
     ecsettle_tier_close(t);
     ecgc_tier_close(t);
     eccache_tier_close(t);
