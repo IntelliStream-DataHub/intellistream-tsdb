@@ -89,7 +89,7 @@ struct srv {
     int lfd, port;
     bool rdma_flag;     /* HELLO says the server accepts the upgrade */
     int moved_port;     /* nonzero: SERIES is answered MOVED to 127.0.0.1:moved_port */
-    _Atomic int hellos, upgrades, series;
+    union { struct { _Atomic int hellos, upgrades, series; }; uint64_t hellos_word_; };
 };
 
 static bool read_all(int fd, void *p, size_t n)

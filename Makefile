@@ -1225,7 +1225,7 @@ integration-tests-dist: dist integ-rust integ-python integ-java
 	    $(ZSTD_LIB) -lpthread -lm
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
-.PHONY: test-rdma check-rdma-syms check-cargo-locks arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
+.PHONY: test-rdma check-rdma-syms check-cargo-locks arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
 
 $(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
@@ -3142,6 +3142,24 @@ test-release:
 test: test-ci-why
 test-ci-why:
 	tests/test_ci_why.sh
+
+# No atomic member under 8 bytes shares an 8-byte word with a plain member, in any struct or union of these binaries
+# (tests/check_atomic_words.py over their DWARF, with binutils' readelf): GCC 13 and 14 tested two plain bools beside the
+# atomic eng.feed_on with one 8-byte load, which TSan reported as a race (CI units 2f, 2026-12-05). AW_FULL whole, the
+# other test binaries for the structs of their own tests/ units. About 20 s; Linux only (readelf reads ELF).
+test: check-atomic-words
+AW_FULL := $(B)/tsdbd $(B)/test_tier $(B)/test_cluster $(B)/tsdb
+AW_EXTRA := $(B)/test_stagepool $(B)/test_sfill $(B)/test_sreconcile $(B)/test_outagefs \
+    $(B)/test_clockjump $(B)/test_health $(B)/test_outage $(B)/test_unavailable
+AW_TESTS := $(filter-out $(AW_FULL),$(sort $(filter $(B)/test_%,$(TEST_BINS) $(TEST_B_BINS_1) $(TEST_B_BINS_2) $(AW_EXTRA))))
+ifeq ($(UNAME_S),Darwin)
+check-atomic-words:
+	@echo "check-atomic-words: skipped on macOS (ELF and readelf only)"
+else
+check-atomic-words: $(AW_FULL) $(AW_TESTS)
+	python3 -I tests/check_atomic_words.py --selftest
+	python3 -I tests/check_atomic_words.py $(AW_FULL) --tests $(AW_TESTS)
+endif
 
 # The build fleet of the subagent-economy scripts (SE_REMOTES: bgrun.sh picks a host with a free slot, rx.sh, await.sh and
 # watchdog.sh use the job's host) against two fake hosts, and the planted bugs it must catch (se-fleet-mutants, weekly).

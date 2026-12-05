@@ -389,7 +389,7 @@ struct drop_arg {
     eng *db;
     int64_t ts;
     int rc;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
 };
 
 static void *drop_thread(void *arg)

@@ -286,7 +286,7 @@ struct ecsettle_eng {
     atomic_uint_fast32_t fill_pct;        /* R15 D6: last sampled volume fs used % (0..100) */
     atomic_int_fast64_t fill_sample_ms;   /* R15 D6: eng_mono_ms() of last fstatvfs sample (0: none yet) */
     atomic_uint_fast64_t settles_waiting; /* R15 D6: rounds with a due settle deferred (stores down or tier halted) */
-    atomic_bool is_waiting;               /* R15 D6: gauge flag, true while most recent round had a waiting settle */
+    union { atomic_bool is_waiting; uint64_t is_waiting_word_; };               /* R15 D6: gauge flag, true while most recent round had a waiting settle */
     int wait_state;                       /* SETTLE_WAIT_* (settle thread only: log once per transition) */
 };
 

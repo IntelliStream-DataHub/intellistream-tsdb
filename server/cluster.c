@@ -1360,8 +1360,8 @@ static struct {
     int lfd, stop_pipe[2];
     pthread_t th;
     int running;
-    atomic_int stop;
-    atomic_int claim_bad; /* cluster_set_claim_ok(0) */
+    union { atomic_int stop; uint64_t stop_word_; };
+    union { atomic_int claim_bad; uint64_t claim_bad_word_; }; /* cluster_set_claim_ok(0) */
     int loop_gated;       /* cfg.loop_gated */
     int mutant;           /* TSDB_CLUSTER_MUTANT (tests only): enum cl_mutant */
 
@@ -1554,7 +1554,7 @@ static struct {
     int nogasp;            /* TSDB_CLUSTER_TEST nogasp=1: planted mutant skipping fail-stop last-gasp beat */
     pthread_t fill_th;     /* dedicated background thread polling statvfs(C.dir) once/s (off cluster loop) */
     int fill_th_on;
-    atomic_int gasp_req;   /* 1 when cluster_failstop_beat asked for an immediate failstop beat */
+    union { atomic_int gasp_req; uint64_t gasp_req_word_; };   /* 1 when cluster_failstop_beat asked for an immediate failstop beat */
     int gasp_done;         /* protected by g_gasp_mu */
     int in_failstop;       /* cluster thread is sending its last-gasp beat inside fail_stop() */
     uint64_t gasp_wait_ns, gasp_wait_deadline;

@@ -757,7 +757,7 @@ typedef struct race_ctx {
     tsdb *db;
     const tsdb_sid *ids;
     int n;
-    atomic_bool stop;
+    union { atomic_bool stop; uint64_t stop_word_; };
     atomic_int errs;
 } race_ctx;
 

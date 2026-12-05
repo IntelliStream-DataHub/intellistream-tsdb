@@ -119,8 +119,8 @@ typedef struct map_vlo {
 struct auth_user {
     uint32_t uid;
     uint64_t batch; /* of the user copy it was made from: another batch is another state */
-    atomic_int refs; /* connections holding it: taken under auth_mu (au_get), dropped anywhere (au_put) */
-    atomic_bool stale;
+    union { atomic_int refs; uint64_t refs_word_; }; /* connections holding it: taken under auth_mu (au_get), dropped anywhere (au_put) */
+    union { atomic_bool stale; uint64_t stale_word_; };
     uint8_t all;      /* rights on every series (R_EVERY for a superuser), admin expanded */
     bool superuser;
     bool writer;      /* insert or delete on some selector (COMMIT) */

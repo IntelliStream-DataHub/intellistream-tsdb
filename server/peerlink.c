@@ -691,7 +691,7 @@ struct plink {
     int kind, dialed;
     uint32_t want_id;
     char addr[160];
-    _Atomic uint32_t peer;
+    union { _Atomic uint32_t peer; uint64_t peer_word_; };
     _Atomic int check;     /* the frame check type its connection runs (plcheck.h), 0 while down */
     _Atomic int transport; /* 0: down, 1: tcp, 2: rdma */
     void *arg;

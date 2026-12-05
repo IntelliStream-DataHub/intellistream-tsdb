@@ -348,7 +348,7 @@ struct sreconcile {
 
     pthread_t thr;
     bool thr_started;
-    atomic_bool stopping;
+    union { atomic_bool stopping; uint64_t stopping_word_; };
     bool trigger_all_pending; /* on_start / on_return queued for reconcile_main (off watch thread) */
     uint64_t trigger_all_at_ms; /* earliest mono_ms to run trigger_all_pending (retry delay when copy not caught up) */
     bool drain_kicked;

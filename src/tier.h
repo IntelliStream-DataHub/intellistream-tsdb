@@ -287,7 +287,7 @@ void tier_set_cluster(tier_cluster_fn fn, void *arg, uint64_t cache_mb);
  * one tier (META's vuuid= is made once), so a delete through the latest entry's context carries the vuuid the item was
  * queued with. */
 typedef struct coldvol {
-    atomic_uint refs;
+    union { atomic_uint refs; uint64_t refs_word_; };
     uint32_t volume;
     uint8_t vuuid[16];
     const struct cold_ops *ops;

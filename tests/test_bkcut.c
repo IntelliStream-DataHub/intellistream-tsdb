@@ -1315,7 +1315,7 @@ typedef struct drain_ctx {
     pthread_cond_t cv;
     bool entered;
     bool release;
-    atomic_bool exited;
+    union { atomic_bool exited; uint64_t exited_word_; };
 } drain_ctx;
 
 static bool drain_pinned_cb(void *ctx, uint32_t volume)

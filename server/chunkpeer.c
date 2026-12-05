@@ -125,8 +125,8 @@ typedef struct pctx {
     struct chunkpeer *cp;
     uint32_t volume;
     uint8_t vuuid[16];
-    atomic_bool unfenced;  /* a member did not hold the epoch when last asked: no put or delete (writable false) */
-    atomic_bool del_said;  /* the refusal of deletes was logged */
+    union { atomic_bool unfenced; uint64_t unfenced_word_; };  /* a member did not hold the epoch when last asked: no put or delete (writable false) */
+    union { atomic_bool del_said; uint64_t del_said_word_; };  /* the refusal of deletes was logged */
     _Atomic uint64_t seen; /* the highest fence a member answered */
     _Atomic int64_t asked_ms; /* when the members were last asked again while unfenced (one asker a second) */
 } pctx;

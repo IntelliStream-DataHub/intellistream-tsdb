@@ -996,7 +996,7 @@ typedef struct {
     eng *db;
     uint32_t sid;
     int64_t t0, t1;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
     int rc;
     rh_sum got;
 } rh_qarg;
@@ -1013,7 +1013,7 @@ static void *rh_query_thread(void *arg)
 typedef struct {
     direct *d;
     uint32_t sid;
-    atomic_bool stop;
+    union { atomic_bool stop; uint64_t stop_word_; };
     atomic_int errs;
     atomic_int reads;
 } rh_stress_arg;

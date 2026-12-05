@@ -320,10 +320,10 @@ struct repld_g {
     int late_wal; /* TSDB_REPLD_TEST=latewal (tests only): repld_stop leaves its writers in place and waits 2.5 s after
                    * freeing the links, and a stopped driver admits records whatever its lease, so the engine's NOW
                    * markers reach the WAL hooks of a stopped driver (op_bytes says so once) */
-    _Atomic int said_late; /* latewal's line, once */
+    union { _Atomic int said_late; uint64_t said_late_word_; }; /* latewal's line, once; alone in its 8-byte word: tests/check_atomic_words.py */
     int late_bytes;   /* TSDB_REPLD_TEST=latebytes: the writer's first rows record written while <dir>/latebytes exists
                        * is held in op_bytes (written, not yet indexed or shipped) until a demote has begun (deposetail) */
-    _Atomic int late_bytes_done;
+    union { _Atomic int late_bytes_done; uint64_t late_bytes_done_word_; }; /* alone in its 8-byte word: tests/check_atomic_words.py */
     int sync_by_hook; /* TSDB_REPLD_TEST=syncbyhook: a writer's SYNC compares what op_synced reported, not the engine */
     int fetch_late;   /* TSDB_REPLD_TEST=fetchlate: a replica's first FETCH of a name waits FETCH_LATE_MS */
     int no_fetch;     /* TSDB_REPLD_TEST=nofetch: a replica sends no FETCH and says once per name that it withholds it */

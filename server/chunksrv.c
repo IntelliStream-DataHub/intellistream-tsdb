@@ -629,7 +629,7 @@ struct chunksrv {
     size_t qbytes;
     struct plink **paused;
     size_t npaused, cpaused;
-    atomic_bool closing;
+    union { atomic_bool closing; uint64_t closing_word_; };
     bool leaked_stalled; /* true when a hung-disk worker was detached on unlisten: leave cs/be/pl until exit */
     pthread_t *workers;
     int nworkers;

@@ -64,7 +64,7 @@ typedef struct vol_state {
 } vol_state;
 
 struct chunk_store {
-    atomic_uint refs; /* 1 from store_open; chunk_store_ref/unref; last unref closes fds and frees */
+    union { atomic_uint refs; uint64_t refs_word_; }; /* 1 from store_open; chunk_store_ref/unref; last unref closes fds and frees */
     bool read_only;   /* R15 D13: opened with CHUNK_OPEN_RDONLY (no flock, no EPOCH, no tmp cleanup, no write/del) */
     char *path;
     int dirfd;

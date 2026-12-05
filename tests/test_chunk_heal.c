@@ -1467,7 +1467,7 @@ typedef struct th {
     atomic_long errors, reads;
     obj *extra;
     int nextra;
-    atomic_int written;
+    union { atomic_int written; uint64_t written_word_; };
 } th;
 
 static void *th_reader(void *arg)

@@ -454,7 +454,7 @@ static void test_eio_no_sigbus(void)
 struct conc_ctx {
     eng *db;
     uint32_t sid;
-    atomic_bool stop;
+    union { atomic_bool stop; uint64_t stop_word_; };
     atomic_uint_fast64_t scrub_parts;
     atomic_uint_fast64_t scrub_skipped;
     atomic_uint_fast64_t scrub_damaged;

@@ -43,13 +43,13 @@ extern void cluster_set_chunk_stores(uint32_t n) __attribute__((weak));
 static struct {
     pthread_t thr;
     int started;
-    _Atomic int stop;
+    union { _Atomic int stop; uint64_t stop_word_; };
     struct chunksrv *cs; /* owned by the thread until it listens, then published in `pub` */
     _Atomic(struct chunksrv *) pub;
     uint64_t rate;
     int checked; /* the owner check ran */
     int last_up; /* stores up last reported (-1: never) */
-    _Atomic uint32_t scrub_days;
+    union { _Atomic uint32_t scrub_days; uint64_t scrub_days_word_; };
     uint32_t scrub_mb_s;
     uint32_t scrub_out_count;
     uint32_t scrub_interval_ms;

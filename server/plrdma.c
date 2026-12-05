@@ -1468,7 +1468,7 @@ struct plr_cm_listener {
     struct plr_cm_id *id;
     struct plr_cm_addr addr;
     int stop_pipe[2];
-    _Atomic int stop;
+    union { _Atomic int stop; uint64_t stop_word_; };
     _Atomic uint64_t rejected;
     pthread_mutex_t mu;
     struct plr_cm_token *tokens;

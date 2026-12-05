@@ -1720,7 +1720,7 @@ static void wal_writer_in_between(void *arg)
 struct series_maker {
     tsdb *w;
     int n;
-    atomic_int done;
+    union { atomic_int done; uint64_t done_word_; };
 };
 
 static void *series_maker_main(void *arg)
@@ -2627,7 +2627,7 @@ struct mw_insert {
     tsdb *db;
     tsdb_sid id;
     int rc;
-    atomic_int done;
+    union { atomic_int done; uint64_t done_word_; };
 };
 
 static void *mw_insert_main(void *arg)

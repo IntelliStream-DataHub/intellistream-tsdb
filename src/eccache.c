@@ -73,7 +73,7 @@ typedef struct ce {
     uint32_t crc;
     uint32_t pins;
     int state;
-    _Atomic bool listed; /* in the shard's hash table */
+    union { _Atomic bool listed; uint64_t listed_word_; }; /* in the shard's hash table; alone in its 8-byte word: tests/check_atomic_words.py */
     bool pf;             /* read ahead and not yet hit: its cost is in c->pf_bytes */
     uint8_t shard;       /* stripe index in c->shards[] */
     uint8_t *data;      /* owned buffer (slab == NULL) or direct slice into slab->buf */

@@ -891,11 +891,19 @@ typedef struct part {
                       * the swap lists its .ec or the settle is abandoned */
     bool reencoding; /* R10: a re-encode has taken it (db->lock, with settling set too): counted as a merge in
                       * db_wait_merges backpressure while normal merges still treat it as a barrier */
-    atomic_bool damaged;     /* its index no longer matches the open's checksum, or a merge could not decode one of its
-                              * granules: out of merges and drops (part_checked, part_mark_payload) */
-    atomic_bool wait_logged; /* db_wait_merges said once that inserts no longer wait for this damaged part's partition */
-    atomic_bool obsolete;    /* delete the file when the last reference goes */
-    bool retired;            /* set before obsolete: the file is retired_<name> (db_retire_locked), not <name> */
+    bool retired;    /* set before obsolete: the file is retired_<name> (db_retire_locked), not <name> */
+    /* the atomic flags, together in a word of their own (tests/check_atomic_words.py: a plain flag beside them can be
+     * tested with one load of their word, which TSan takes for a race with their stores) */
+    union {
+        struct {
+            atomic_bool damaged;     /* its index no longer matches the open's checksum, or a merge could not decode one
+                                      * of its granules: out of merges and drops (part_checked, part_mark_payload) */
+            atomic_bool wait_logged; /* db_wait_merges said once that inserts no longer wait for this damaged part's
+                                      * partition */
+            atomic_bool obsolete;    /* delete the file when the last reference goes */
+        };
+        uint64_t flags_word_;
+    };
 } part;
 _Static_assert(sizeof(part) <= 1280, "struct part layout regression");
 _Static_assert(offsetof(part, verify) < 64, "query-hot part fields must sit in cache line 0");
@@ -1359,7 +1367,7 @@ typedef struct sgroup {
     uint64_t seq;
     bool linked;
     bool counted; /* an outermost group: counted in the scheduler's live requests */
-    atomic_int cancel;
+    union { atomic_int cancel; uint64_t cancel_word_; };
 } sgroup;
 struct sjob {
     sched *s;
@@ -2192,7 +2200,7 @@ struct eng {
     /* ms per series id, 0 = keep: read without a lock (every query does); grown by a copy under ret_lock, the
      * replaced tables stay valid until close */
     _Atomic(struct ret_table *) ret_tab;
-    atomic_bool has_retention; /* some series has a limit: queries and merges look it up */
+    union { atomic_bool has_retention; uint64_t has_retention_word_; }; /* some series has a limit: queries and merges look it up */
     int ret_fd;
     uint64_t ret_off;
     uint64_t ret_size; /* a writer's open: RETENTION's size, cut back to ret_off once the open's checks passed */
@@ -2254,7 +2262,10 @@ struct eng {
     uint64_t wal_open_removed; /* wal_open: the segments up to this are gone (a failed unlink or rename at open stops it) */
     /* the change feed (feed.h, feedfile.c, feedclean.c). Lock order: feed_lock is a leaf, never held while an engine
      * lock is taken or across I/O; the cleaner never takes flush_lock. */
-    _Atomic bool feed_on;     /* FEED exists and the word is in META: segments are renamed to fwal_, not unlinked */
+    /* FEED exists and the word is in META: segments are renamed to fwal_, not unlinked. Alone in its 8-byte word
+     * (tests/check_atomic_words.py): GCC 13 tested replica_req || cluster_req below with one 8-byte load over it, which
+     * TSan reported as a race with eng_feed_enable's store (CI units 2f, 2026-12-05) */
+    union { _Atomic bool feed_on; uint64_t feed_on_word_; };
     bool feed_req;            /* META said requires=feed at the open */
     bool replica_req;         /* META said requires=replica: only such a directory opens as a replica or a leader */
     bool leader_open;         /* opened by eng_open_leader (a promotion): until eng_leader_attach it is a writer with no

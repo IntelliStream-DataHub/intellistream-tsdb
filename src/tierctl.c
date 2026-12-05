@@ -129,7 +129,7 @@ struct tierctl {
     pthread_cond_t shrink_cv;
     eng *shrink_cur; /* single engine pinned during eng_reencode (unrelated volumes never wait) */
     bool closing;
-    atomic_bool closing_atomic;
+    union { atomic_bool closing_atomic; uint64_t closing_atomic_word_; };
     bool quiesced;
     bool worker_started;
     bool worker_done;

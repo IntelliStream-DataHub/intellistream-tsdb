@@ -1626,7 +1626,7 @@ typedef struct {
     tsdb_sid id;
     int n;
     int64_t t0;
-    atomic_int done;
+    union { atomic_int done; uint64_t done_word_; };
     int rc;
 } burst;
 

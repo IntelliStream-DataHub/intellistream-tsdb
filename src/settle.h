@@ -72,7 +72,8 @@ typedef struct eccold_deg_wait {
     bool settled;          /* true after down_mask already waited wait_max_s and settled degraded */
     bool one_logged;       /* logged the wait for 1 position down */
     bool two_logged;       /* logged that >= 2 positions are down (never degraded) */
-    _Atomic bool waiting;  /* last eccold_settle returned UNAVAILABLE only to wait: do not 1-hour backoff */
+    /* last eccold_settle returned UNAVAILABLE only to wait: do not 1-hour backoff; alone in its 8-byte word: tests/check_atomic_words.py */
+    union { _Atomic bool waiting; uint64_t waiting_word_; };
 } eccold_deg_wait;
 eccold_deg_wait *ecsettle_deg_wait(eng *db);
 

@@ -48,7 +48,10 @@ static void spin_us(int us)
 
 /* a job of n items, each spinning us microseconds; counts who did what */
 typedef struct job {
-    atomic_int next, done, inside, max_inside, helper_items, stopped, released;
+    union {
+        struct { atomic_int next, done, inside, max_inside, helper_items, stopped, released; };
+        uint64_t next_word_;
+    };
     int n, us;
     int wait_inside; /* >0: a thread that enters waits (10 s at most) until this many are inside: "more than one
                       * thread worked" is then a fact of the run, not a race against the machine's load */
@@ -270,7 +273,7 @@ static void test_newcomer(void)
 typedef struct nest {
     sched *s;
     int depth;
-    atomic_int next;
+    union { atomic_int next; uint64_t next_word_; };
     int n;
     atomic_long *leaves;
 } nest;
@@ -337,7 +340,7 @@ static void test_nesting(void)
  * were dropped (a series aggregate in a multi call lost granules). */
 typedef struct outer {
     sched *s;
-    atomic_int next, inner_runs, short_runs;
+    union { struct { atomic_int next, inner_runs, short_runs; }; uint64_t next_word_; };
     int n;
 } outer;
 
@@ -467,7 +470,7 @@ static void test_cancel(void)
 
 /* reopen: a job whose items appear over time (the multi conductor's use) */
 typedef struct feed {
-    atomic_int avail, next, done;
+    union { struct { atomic_int avail, next, done; }; uint64_t avail_word_; };
     int n;
 } feed;
 

@@ -2719,7 +2719,7 @@ static void *mshard_worker(void *arg)
 
 typedef struct {
     int waves, nw, iters;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
     int bad;
 } mshard_churn_arg;
 

@@ -653,7 +653,7 @@ struct cs_device {
 	pthread_cond_t gc_wake_cv;
 	bool gc_running;
 	bool gc_kicked;
-	atomic_bool gc_stop;
+	union { atomic_bool gc_stop; uint64_t gc_stop_word_; };
 	cs_gc_opts gc_opts;
 
 	/* Fail-stop. A write that returns EIO stops all further writes: continuing would append to
@@ -668,8 +668,9 @@ struct cs_device {
 	 * cleared by the next probe that decides -- the
 	 * superblock answering as this device (the media refused the write) or two probes failing
 	 * running, or another drive at the path (the device is absent). Written under `lock`;
-	 * read without it by cs_verdict_pending, from the home loop, so atomic. */
-	_Atomic bool verdict_pending;
+	 * read without it by cs_verdict_pending, from the home loop, so atomic, and alone in its 8-byte
+	 * word (tests/check_atomic_words.py). */
+	union { _Atomic bool verdict_pending; uint64_t verdict_pending_word_; };
 	uint32_t read_errors;         /* OS-level read failures in the current window */
 	uint32_t probe_failures_run;  /* liveness probes failed in a row (#48) */
 	/* When cs_dev_still_there last read this device's own superblock back (iso_now_ns; 0

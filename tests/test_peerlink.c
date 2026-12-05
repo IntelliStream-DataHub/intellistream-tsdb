@@ -477,11 +477,11 @@ struct node {
     _Atomic uint64_t frames_in, bad_frames, order_bad;
     uint64_t last_seq;
     int have_seq;
-    _Atomic int strict; /* seq must be last + 1 */
-    _Atomic int echo;   /* a type 2 frame is answered with type 3 */
+    union { _Atomic int strict; uint64_t strict_word_; }; /* seq must be last + 1 */
+    union { _Atomic int echo; uint64_t echo_word_; };   /* a type 2 frame is answered with type 3 */
     int gate_closed;  /* on_frame blocks while set */
     int gate_kind;    /* ...on links of this kind only (0: every link) */
-    _Atomic int t6;   /* type 6 frames seen */
+    union { _Atomic int t6; uint64_t t6_word_; };   /* type 6 frames seen */
     _Atomic int sent_out[64]; /* on_sent by token: 0 none yet, 1 unwritten, 2 written; +10 per extra call */
     _Atomic uint64_t sent_gen[64];
     /* rtt */
@@ -491,12 +491,14 @@ struct node {
     _Atomic int ups, downs;
     struct plf_pair *_Atomic fp; /* a fake transport's pair this node's end is on (fend), checked at each down */
     int fend;
-    _Atomic int close_early; /* downs seen after the transport of the connection was closed */
+    /* downs seen after the transport of the connection was closed */
+    union { _Atomic int close_early; uint64_t close_early_word_; };
     /* bulk in */
     char path[600];
-    _Atomic int fd; /* the receiver's file: its link thread opens it, a test thread polls its size */
+    /* the receiver's file: its link thread opens it, a test thread polls its size */
+    union { _Atomic int fd; uint64_t fd_word_; };
     int discard; /* bench: the bytes go nowhere and a resume starts over */
-    _Atomic unsigned delay_us;
+    union { _Atomic unsigned delay_us; uint64_t delay_us_word_; };
     _Atomic uint64_t opens, last_resume, data_bytes, ends;
     _Atomic int last_end;
     _Atomic int meta_bad;
@@ -505,7 +507,8 @@ struct node {
     int fake_pfd;          /* b_open answers with this resume prefix (another file's bytes) when >= 0... */
     uint64_t fake_resume;  /* ...of this many bytes */
     int link_hello;        /* on_link(up) sends a type 7 frame from inside the callback */
-    _Atomic int first_type; /* the first driver frame type since the link last came up */
+    /* the first driver frame type since the link last came up */
+    union { _Atomic int first_type; uint64_t first_type_word_; };
 };
 
 static void gen_payload(uint8_t type, uint8_t *p, size_t n, uint64_t seq)
@@ -966,7 +969,7 @@ static int same_file(int fd_a, int fd_b, size_t size)
 }
 
 struct jres {
-    _Atomic int done;
+    union { _Atomic int done; uint64_t done_word_; };
     int status;
     uint64_t sent, file;
 };
@@ -2015,7 +2018,7 @@ static int raw_read_body(int fd, int ms, uint8_t *body, size_t cap, size_t *out_
 
 struct reject_srv {
     int lfd;
-    _Atomic int stop;
+    union { _Atomic int stop; uint64_t stop_word_; };
     _Atomic int hits;
     _Atomic int hello_ok;
     uint32_t fake_disk, fake_meta, fake_peer;

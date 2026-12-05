@@ -3833,7 +3833,7 @@ static void join_within(pthread_t t, atomic_bool *done, const char *what);
 static struct {
     xport *x;
     bool fired, ok;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
     pthread_t t;
     int rc;
     uint64_t dur, want;
@@ -4151,7 +4151,7 @@ static struct {
     eng *rep, *out;
     uint64_t pos;
     int rc;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
     pthread_t t;
     bool early;
 } PA;
@@ -5770,7 +5770,7 @@ typedef struct ljob {
     uint32_t s;
     int t0, n;
     int rc;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
 } ljob;
 
 static void *ljob_main(void *a)
@@ -6740,7 +6740,7 @@ static void case_leader_bytes(void)
 typedef struct plw {
     eng *db;
     const char *ack;
-    atomic_int done;
+    union { atomic_int done; uint64_t done_word_; };
     int rc;
 } plw;
 
@@ -6894,7 +6894,7 @@ typedef struct dropjob {
     eng *db;
     int64_t ts;
     int rc;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
 } dropjob;
 static void *drop_main(void *a)
 {
@@ -7228,7 +7228,7 @@ static uint64_t uncommitted_now(xport *x, int64_t now)
 typedef struct swjob {
     eng *db;
     int rc;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
 } swjob;
 
 static void *swjob_main(void *a)

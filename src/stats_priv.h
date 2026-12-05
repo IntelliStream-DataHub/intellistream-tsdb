@@ -70,7 +70,7 @@ void qreg_hot_collect(qreg *r, hagg *a);
 /* ---------------------------------------------------------------------------- tenants (stats_tenant.c) */
 
 typedef struct tlist {
-    atomic_int refs;
+    union { atomic_int refs; uint64_t refs_word_; };
     uint32_t n;         /* prefixes, sorted bytewise */
     char **s;
     uint32_t *len;

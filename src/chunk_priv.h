@@ -100,7 +100,7 @@ typedef struct chunk_loc_ent {
 
 /* A backend's stores (chunkstore.c) as the heal code (chunkheal.c) needs them. */
 struct chunk_backend {
-    atomic_int n;
+    union { atomic_int n; uint64_t n_word_; };
     int cap;                     /* allocated slots (>= n; fixed across runtime store additions for lock-free reads) */
     _Atomic uint64_t stall_gen;  /* incremented on each UP/REPLACING -> DOWN_STALLED transition (eccache stall-detach) */
     bool read_only;              /* R15 D13: opened read-only (no flock, no EPOCH write, no put/del) */

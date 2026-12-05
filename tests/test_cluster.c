@@ -4292,7 +4292,7 @@ static void scen_userstale(void)
 struct promo_probe {
     int i;
     tsdbc *s;
-    atomic_int stop;
+    union { atomic_int stop; uint64_t stop_word_; };
     int refused, ended, logins;
     char why[160];
 };
@@ -4379,7 +4379,7 @@ static void scen_userpromote(void)
 }
 
 struct replay_probe {
-    atomic_int stop;
+    union { atomic_int stop; uint64_t stop_word_; };
     int n, wrong;
     char why[160];
 };
@@ -39947,7 +39947,7 @@ static void scen_salvage(void)
 
 struct compat_fake_srv {
     int lfd;
-    _Atomic int stop;
+    union { _Atomic int stop; uint64_t stop_word_; }; /* alone in its 8-byte word: tests/check_atomic_words.py */
     _Atomic int hits;
     _Atomic int hello_ok;
     uint8_t fake_ver;
@@ -42350,7 +42350,7 @@ static void scen_clock(void)
 struct bk_writer_ctx {
     const char *vname[2];
     int npeers;
-    atomic_int stop;
+    union { atomic_int stop; uint64_t stop_word_; };
     atomic_uint_fast64_t written;
 };
 
@@ -42557,7 +42557,7 @@ static void bk_await_all_up(int query_srv, const char *what)
 struct bk_del_ctx {
     const char *dir;
     uint64_t id;
-    _Atomic int done;
+    union { _Atomic int done; uint64_t done_word_; }; /* alone in its 8-byte word: tests/check_atomic_words.py */
     int rc;
 };
 

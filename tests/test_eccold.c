@@ -576,7 +576,7 @@ typedef struct st {
     eng *db;
     int64_t key;
     int rc;
-    _Atomic bool done;
+    union { _Atomic bool done; uint64_t done_word_; };
 } st;
 static void *st_run(void *a)
 {
@@ -1679,7 +1679,7 @@ typedef struct tw {
     eng *db;
     uint32_t s;
     _Atomic bool *stop;
-    _Atomic int n;
+    union { _Atomic int n; uint64_t n_word_; };
     int errs;
 } tw;
 static void *tw_run(void *a)

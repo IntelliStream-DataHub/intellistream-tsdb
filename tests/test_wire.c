@@ -318,7 +318,7 @@ struct fake {
     void (*script)(struct fake *f, int fd);
     pthread_t th;
     int nconn;              /* connections to accept before the thread ends */
-    _Atomic int nreq;       /* requests (not HELLO) seen */
+    union { _Atomic int nreq; uint64_t nreq_word_; };       /* requests (not HELLO) seen */
     int ts_seen[32], nts;   /* INSERT_VALUES / INSERT first timestamps in the order they arrived */
     double req_at[32];      /* when each request arrived */
     uint32_t req_id[32];

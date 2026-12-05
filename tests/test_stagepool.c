@@ -116,7 +116,7 @@ typedef struct {
     uint32_t volume;
     size_t n;
     int rc;
-    atomic_int done;
+    union { atomic_int done; uint64_t done_word_; };
 } putter;
 
 static void *put_main(void *arg)
@@ -143,7 +143,7 @@ static void test_disk_hang(void)
     CHECK(mono() - t0 >= 2.5);
     /* a pool found full refuses at once for a while: the link thread is not held for every file of the dead disk */
     stagepool_test_config(2, 60000, 4); /* a refusal that is not at once would take a minute: the test gives it 20 s */
-    putter held = {"/disk/a", A2, 16, -1, 0};
+    putter held = {"/disk/a", A2, 16, -1, {0}};
     pthread_t hth;
     pthread_create(&hth, NULL, put_main, &held);
     CHECK(wait_for(&held.done, 1, 20000));
@@ -195,7 +195,7 @@ static void test_room_comes(void)
     stagepool_test_config(1, 60000, 1);
     CHECK(put("/disk/c", C1, 16) == STAGEPOOL_QUEUED);
     CHECK(wait_for(&ran[C1], 1, 30000));
-    putter p = {"/disk/c", C1, 16, -1, 0};
+    putter p = {"/disk/c", C1, 16, -1, {0}};
     pthread_t th;
     pthread_create(&th, NULL, put_main, &p);
     usleep(200000); /* it is waiting for room by now (it only has to be there: the wait is a minute) */
@@ -213,7 +213,7 @@ static void test_room_comes(void)
 typedef struct {
     uint32_t volume;
     int ended_at_return;
-    atomic_int done;
+    union { atomic_int done; uint64_t done_word_; };
 } drainer;
 
 static void *drain_main(void *arg)
@@ -230,7 +230,7 @@ static void test_drain_running(void)
     stagepool_test_config(1, 100, 4);
     CHECK(put("/disk/d", C2, 16) == STAGEPOOL_QUEUED);
     CHECK(wait_for(&ran[C2], 1, 30000)); /* running, held on its gate */
-    drainer d = {C2, -1, 0};
+    drainer d = {C2, -1, {0}};
     pthread_t th;
     pthread_create(&th, NULL, drain_main, &d);
     usleep(50000); /* lets a drain that does not wait return first (it is no bound for the right one) */
@@ -277,7 +277,7 @@ static void test_full_hold(void)
     CHECK(put("/disk/f", C5, 16) == STAGEPOOL_FULL); /* waited 20 ms in vain: found full, refuses for 30 ms */
     usleep(300000);                                   /* the hold is over (this sleep only has to be longer) */
     stagepool_test_config(1, 60000, 1);
-    putter p = {"/disk/f", C5, 16, -1, 0};
+    putter p = {"/disk/f", C5, 16, -1, {0}};
     pthread_t th;
     pthread_create(&th, NULL, put_main, &p);
     usleep(200000); /* it is waiting for room by now (it only has to be there: the wait is a minute) */
@@ -310,7 +310,7 @@ static void test_full_cleared(void)
     stagepool_test_config(1, 60000, 1);
     CHECK(put("/disk/g", C7, 16) == STAGEPOOL_QUEUED);
     CHECK(wait_for(&ran[C7], 3, 30000));
-    putter p = {"/disk/g", C7, 16, -1, 0};
+    putter p = {"/disk/g", C7, 16, -1, {0}};
     pthread_t th;
     pthread_create(&th, NULL, put_main, &p);
     usleep(200000); /* it is waiting for room by now (it only has to be there: the wait is a minute) */

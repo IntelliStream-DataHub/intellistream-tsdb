@@ -824,7 +824,7 @@ typedef struct {
     int what; /* 0 large insert, 1 series, 2 state, 3 retention, 4 class switch */
     int rc;
     uint32_t id;
-    atomic_int done;
+    union { atomic_int done; uint64_t done_word_; };
 } wjob;
 
 static void *writer_held(void *a)

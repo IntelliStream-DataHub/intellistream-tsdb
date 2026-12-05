@@ -21,7 +21,7 @@
 static struct {
     pthread_t thr;
     int started;
-    _Atomic int stop;
+    union { _Atomic int stop; uint64_t stop_word_; };
     _Atomic(struct fwd *) f;
     void (*on_event)(void *arg, const struct fwd_ev *ev);
     void *arg;

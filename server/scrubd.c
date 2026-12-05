@@ -77,7 +77,7 @@ static struct {
     struct scrub_vol vols[CLUSTER_REPORT_VOLS];
     uint32_t nvols;
     /* Lock-free O(1) maps indexed by volume number (< SCRUBD_VOL_MAP_MAX) for hot/cross-lock callers. */
-    _Atomic uint8_t dmg_map[SCRUBD_VOL_MAP_MAX];
+    union { _Atomic uint8_t dmg_map[SCRUBD_VOL_MAP_MAX]; uint64_t dmg_map_word_[(SCRUBD_VOL_MAP_MAX + 7) / 8]; };
     _Atomic uint8_t min_isr_held[SCRUBD_VOL_MAP_MAX];
 } S = {.mu = PTHREAD_MUTEX_INITIALIZER};
 

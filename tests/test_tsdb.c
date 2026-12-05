@@ -2777,7 +2777,7 @@ typedef struct drop_job {
     tsdb *db;
     const char *dir, *copy;
     int64_t ts;
-    atomic_bool done;
+    union { atomic_bool done; uint64_t done_word_; };
     int rc;
 } drop_job;
 
@@ -2843,7 +2843,7 @@ static void drop_vs_merge(const char *base, int point, int lifetime)
     pthread_t opt, dropper;
     pthread_create(&opt, NULL, mh_optimize_thread, db);
     mh_wait_held();
-    drop_job j = {db, dir, copy, t0 + 30LL * 86400000, false, -1};
+    drop_job j = {db, dir, copy, t0 + 30LL * 86400000, {false}, -1};
     pthread_create(&dropper, NULL, drop_thread, &j);
     usleep(300000); /* the old code acknowledged within this time, with the merge still held */
     atomic_store(&mh_state, 2);
@@ -2896,7 +2896,7 @@ static void drop_vs_merge_child(const char *dir, int point, int lifetime, const 
     pthread_t opt, dropper;
     pthread_create(&opt, NULL, mh_optimize_thread, db);
     mh_wait_held();
-    drop_job j = {db, dir, NULL, t0 + 30LL * 86400000, false, -1};
+    drop_job j = {db, dir, NULL, t0 + 30LL * 86400000, {false}, -1};
     pthread_create(&dropper, NULL, drop_thread, &j);
     usleep(300000);
     atomic_store(&mh_state, 2);
@@ -3078,7 +3078,7 @@ static void drop_blocks_new_merges(const char *base)
     }
     pthread_create(&b, NULL, plain_optimize_thread, db); /* waits: the partition is busy */
     usleep(300000);
-    drop_job j = {db, dir, NULL, t0 + 30LL * 86400000, false, -1};
+    drop_job j = {db, dir, NULL, t0 + 30LL * 86400000, {false}, -1};
     pthread_create(&dropper, NULL, drop_thread, &j); /* waits for merge 1 */
     usleep(300000);
     CHECK(!atomic_load(&j.done));

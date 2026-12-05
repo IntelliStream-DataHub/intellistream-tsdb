@@ -32,11 +32,11 @@
 #define DOM_MAX_STORES 64 /* single-server tier stores (matches TIER_DIRS_MAX) */
 
 typedef struct dom_vol {
-    atomic_int dom;          /* domain index, -1 outside every domain, -2 not decided yet; workers decide it
+    union { atomic_int dom; uint64_t dom_word_; };          /* domain index, -1 outside every domain, -2 not decided yet; workers decide it
                                 concurrently (to the same value), and others read it in dom_enter (review m4) */
     int inflight, counted;   /* under dom_mu: requests inside, and how many of them count as waiting workers */
-    atomic_bool recovering;  /* a recovery thread runs */
-    atomic_bool diverged;    /* the reopen found lost data: quiesced until tsdbd restarts (sticky) */
+    union { atomic_bool recovering; uint64_t recovering_word_; };  /* a recovery thread runs */
+    union { atomic_bool diverged; uint64_t diverged_word_; };    /* the reopen found lost data: quiesced until tsdbd restarts (sticky) */
     atomic_int div_logged;   /* vol_diverged's log-once bits: 1 the engine's DIVERGED file, 2 the reopen's report */
 } dom_vol;
 
@@ -44,7 +44,7 @@ typedef struct dom_disk_state {
     uint8_t store_id[16];
     uint32_t vols[CLUSTER_REPORT_VOLS];
     uint32_t nvols;
-    atomic_bool recovering;
+    union { atomic_bool recovering; uint64_t recovering_word_; };
 } dom_disk_state;
 
 static struct {

@@ -552,7 +552,7 @@ cgroup, so `nice` does not keep your work out of its way.
   via `--mutant nosums|nofence|eof|settings|nosync|epochnosync`), `tests/fuzz/fuzz_chunk.c`, `tests/fuzz/fuzz_ec.c`.
   The embedded bindings copy `src/*.c`: the files build without `TSDB_EC` (`chunk_encode` then says `TSDB_ERR_INVALID`).
 - `src/chunkstore_raw.[ch]`, `src/rawcs/` (raw block-device and image chunk stores; the rawcs log is vendored from
-  intellistream-objects and edited here only for `cs_repair_system`, `cs_repair_catalog` and `cs_iterate_index` in `cs.h` and `cs_dev.c`: a re-copy from upstream
+  intellistream-objects and edited here only for `cs_repair_system`, `cs_repair_catalog` and `cs_iterate_index` in `cs.h` and `cs_dev.c`, and for `verdict_pending` and `gc_stop` alone in their words in `cs_internal.h` (`check-atomic-words`): a re-copy from upstream
   must carry it over, or `chunkstore_raw.c` stops linking): a volume's fence is two records (`TSDBEPO2`, ids
   `TSDB_EPO2` + copy, a generation each; records of another version are refused at open, naming both), and EVERY
   raise writes both, the older copy first and each synced: replay takes a record with a bad payload at the end of the log
@@ -1983,6 +1983,14 @@ cgroup, so `nice` does not keep your work out of its way.
 
 ## Conventions
 
+- **An atomic member under 8 bytes (`_Atomic T`, `atomic_bool`, ...) shares its 8-byte word with no plain member**:
+  `union { atomic_bool x; uint64_t x_word_; };` (accesses stay `p->x`), or several atomics together in a struct inside
+  such a union (`struct part`'s flags). A compiler may test plain members beside it with one load of the word: GCC 13
+  and 14 read `cluster_req || replica_req` as one 8-byte load over `eng.feed_on`, and TSan reported a race with its
+  atomic store (CI units 2f, 2026-12-05; GCC 15 does not, so only the runner saw it). `make check-atomic-words`
+  (tests/check_atomic_words.py: readelf over the DWARF of tsdbd, tsdb, test_tier and test_cluster, every struct and
+  union of every unit, and of every other test binary, the structs of its own tests/ units; in `make test`) names any
+  that breaks it; a byte array named `pad...` and a union's `..._word_` are padding.
 - Match the surrounding code: 4-space indent, lines up to about 120
   characters, `snake_case`, errors as negative `TSDB_ERR_*` codes.
 - Comments say why, not what; file headers describe the design of the file.

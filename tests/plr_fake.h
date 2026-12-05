@@ -100,7 +100,7 @@ struct pfk_fab {
     long hold_after_sends; /* > 0: set hold=1 as soon as sends reaches this count (deterministic mid-exchange hold) */
     long sends;            /* sends executed */
     int fail_reg, fail_qp_new, fail_dev;
-    _Atomic int fail_rts;
+    union { _Atomic int fail_rts; uint64_t fail_rts_word_; };
     _Atomic int fail_cm_listen, fail_cm_dial, fail_cm_addr, fail_cm_route, fail_cm_connect, fail_cm_accept;
     /* slow_flush: a queue pair in error flushes one work request per queue and tick, in order (as an HCA does:
      * asynchronously), so a drain that waits for less than both markers returns while the receive queue still holds
@@ -109,11 +109,11 @@ struct pfk_fab {
      * that lands after the last poll of the CQ and before the arm. */
     int slow_flush, no_flush, arm_race;
     /* findings */
-    _Atomic int violations, cm_live;
+    union { struct { _Atomic int violations, cm_live; }; uint64_t violations_word_; };
     long rnr, delivered;
     uint8_t gid_prefix[8]; /* if use_gid_prefix: override default fe80::0 subnet prefix for next dev_open */
     int use_gid_prefix;
-    _Atomic uint8_t last_sl;  /* SL passed to most recent qp_rts */
+    union { _Atomic uint8_t last_sl; uint64_t last_sl_word_; };  /* SL passed to most recent qp_rts */
     _Atomic uint32_t last_qpn; /* QPN of most recent qp_new */
 };
 

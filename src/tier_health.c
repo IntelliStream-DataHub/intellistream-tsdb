@@ -97,7 +97,7 @@ struct tier_health {
     th_store *retired;        /* old th_store instances retired on replacement; freed at close when !stuck */
     int nstores;
     bool closing;
-    atomic_bool closing_atomic; /* lock-free mirror of closing for chunk_heal_opts.cancel */
+    union { atomic_bool closing_atomic; uint64_t closing_atomic_word_; }; /* lock-free mirror of closing for chunk_heal_opts.cancel */
     bool quiesced;
     bool stuck;        /* a detached probe thread was still running after deadline (leak th only) */
     bool need_reopen; /* off-thread eccache_reopen_all request from tier_store_set_down */

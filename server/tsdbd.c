@@ -389,8 +389,8 @@ typedef struct conn {
     uint8_t rdma_probe[TSDB_RDMA_PROBE_LEN];
     uint8_t rdma_ready_buf[TSDB_RDMA_PROBE_LEN];
     uint8_t rdma_probe_len, rdma_ready_off;
-    atomic_bool recv_armed;     /* mirrors recv_inflight for workers: fe_gone falls back to poll(0) only while false */
-    atomic_bool cancel_running; /* CANCEL named the running QUERY_MULTI */
+    union { atomic_bool recv_armed; uint64_t recv_armed_word_; };     /* mirrors recv_inflight for workers: fe_gone falls back to poll(0) only while false */
+    union { atomic_bool cancel_running; uint64_t cancel_running_word_; }; /* CANCEL named the running QUERY_MULTI */
 
     char pad_loop_worker[64];
 
@@ -405,7 +405,7 @@ typedef struct conn {
                            drained it all */
     bool tx_worker;     /* the worker sends from the front of `out` itself (out_send): nobody else touches `out` */
     bool streaming;     /* the worker runs a QUERY_MULTI, whose batches go out while it computes (worker only) */
-    atomic_bool out_pending;  /* true whenever c->out has bytes the event loop has not yet taken (set/cleared under lock) */
+    union { atomic_bool out_pending; uint64_t out_pending_word_; };  /* true whenever c->out has bytes the event loop has not yet taken (set/cleared under lock) */
     _Atomic int64_t tx_total; /* bytes handed to the socket so far, by the loop or by a worker (out_send) */
     atomic_int dom_v;   /* the volume the request now running is inside (handle), -1: any (it names none), 0: none */
     _Atomic int64_t nonup_since; /* when this request first waited for output inside a domain that is not UP
@@ -416,7 +416,7 @@ typedef struct conn {
     auth_conn auth;       /* the worker running this connection's request (one at a time) */
     struct plr_conn *pending_rdma; /* created by worker in TSDB_OP_RDMA_UPGRADE, activated by main loop after TCP reply */
     uint8_t pending_rdma_token[TSDB_RDMA_TOKEN_LEN];
-    atomic_bool no_direct_send; /* once RDMA_UPGRADE succeeds, workers never send directly on c->fd */
+    union { atomic_bool no_direct_send; uint64_t no_direct_send_word_; }; /* once RDMA_UPGRADE succeeds, workers never send directly on c->fd */
     bool tn_conn_on;            /* counted in tn_conn_open() (usage log) as a connection of tn_conn_slot */
     uint16_t tn_conn_slot;
 } conn;
