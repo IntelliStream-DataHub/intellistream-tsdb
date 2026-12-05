@@ -142,6 +142,34 @@ static struct cvolfs_rec rec(uint32_t number, uint64_t open_gen, uint64_t open_n
     return r;
 }
 
+/* Every disk of this test reports a fixed fill, 10% of 1 MB, unless a scenario is about fill and sets its own: with
+ * have_usage clear, cvolfs_pick_disk reads statvfs of the scratch directory, so a test machine whose disk is above
+ * young_move_pct (80) refused every placement and failed the test for a reason that is nobody's bug. */
+static struct cvolfs_disk mk_disk(const char *path, int cls, uint8_t tag)
+{
+    struct cvolfs_disk d;
+    memset(&d, 0, sizeof d);
+    snprintf(d.path, sizeof d.path, "%s", path);
+    for (int i = 0; i < 16; i++)
+        d.store_id[i] = (uint8_t)(tag + i);
+    d.disk_class = cls;
+    d.state = META_STORE_UP;
+    d.present = 1;
+    d.have_usage = 1;
+    d.size_bytes = 1000000;
+    d.used_bytes = 100000;
+    return d;
+}
+
+/* cvolfs_prepare's single disk (an SSD at the root, no store id) with the fixed fill of mk_disk instead of the real
+ * one: cvolfs_prepare itself would ask statvfs about the scratch directory. */
+static int prep(const char *root, const struct cvolfs_rec *r, struct cvolfs_open *out)
+{
+    struct cvolfs_disk d = mk_disk(root, DISK_CLASS_SSD, 0);
+    memset(d.store_id, 0, sizeof d.store_id);
+    return cvolfs_prepare_disks(root, &d, 1, r, out);
+}
+
 /* REPL of root/v<N> as a load gives it */
 static int load_repl(const char *root, uint32_t n, struct replfile_state *st, bool *torn)
 {
@@ -199,7 +227,7 @@ static void test_basic(void)
     struct cvolfs_open o1, o2;
     struct cvolfs_rec r = rec(1, 0, 0);
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o1) == 0);
+    CHECK(prep(root, &r, &o1) == 0);
     cap_end(log, sizeof log);
     CHECK(o1.gen == 1 && o1.nonce != 0 && o1.rid == r.rid && !o1.unsure);
     CHECK(exists(root, "v1/META") && exists(root, "v1/REPL") && exists(root, "v1/FNO") && !exists(root, "v1.tmp"));
@@ -227,7 +255,7 @@ static void test_basic(void)
     r = rec(1, 1, o1.nonce);
     r.incarnation = 78;
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o2) == 0);
+    CHECK(prep(root, &r, &o2) == 0);
     cap_end(log, sizeof log);
     CHECK(o2.gen == 2 && o2.nonce != 0 && o2.nonce != o1.nonce && o2.rid == o1.rid);
     CHECK(strstr(log, "made ") == NULL);
@@ -237,7 +265,7 @@ static void test_basic(void)
     /* a record that is ahead of the directory by one open of this very copy (the test switch's lowered push) */
     r = rec(1, 2, 0x1111);
     r.stale_first = 1;
-    CHECK(cvolfs_prepare(root, &r, &o1) == 0 && o1.gen == 3);
+    CHECK(prep(root, &r, &o1) == 0 && o1.gen == 3);
     printf("  a new volume is made whole and every open saves its generation and nonce\n");
 }
 
@@ -246,7 +274,7 @@ static int refused(const char *root, const struct cvolfs_rec *r, const char *nee
     struct cvolfs_open o;
     char log[8192];
     cap_begin();
-    int rc = cvolfs_prepare(root, r, &o);
+    int rc = prep(root, r, &o);
     cap_end(log, sizeof log);
     if (rc == 0) {
         fprintf(stderr, "expected a refusal naming \"%s\"\n", needle);
@@ -265,7 +293,7 @@ static void test_refusals(void)
     struct cvolfs_open o, o2;
     fresh("refuse", root, sizeof root);
     struct cvolfs_rec r = rec(1, 0, 0);
-    CHECK(cvolfs_prepare(root, &r, &o) == 0);
+    CHECK(prep(root, &r, &o) == 0);
     /* the directory is at generation 1; copy it to start each case from it (never under v1.snap or v1.old: the
      * prepare's snapinst_leftovers takes those for what an install left and removes them) */
     char snap[PATH_MAX + 32];
@@ -290,7 +318,7 @@ static void test_refusals(void)
     CHECK(refused(root, &r, "another volume, cluster or node"));
     /* nothing above wrote: the same record as the directory's own opens it */
     r = rec(1, 1, o.nonce);
-    CHECK(cvolfs_prepare(root, &r, &o2) == 0 && o2.gen == 2);
+    CHECK(prep(root, &r, &o2) == 0 && o2.gen == 2);
     RESTORE();
     /* another rid that the group never saw opened (an ADD after a REMOVE while this server was down): the old directory
      * is set aside as stale and a fresh one made; the refusal above holds only for a rid recorded as opened here */
@@ -299,7 +327,7 @@ static void test_refusals(void)
         char aside[64];
         snprintf(aside, sizeof aside, "v1.stale-%016" PRIx64, n.rid);
         n.rid++;
-        CHECK(cvolfs_prepare(root, &n, &o2) == 0 && o2.gen == 1);
+        CHECK(prep(root, &n, &o2) == 0 && o2.gen == 1);
         CHECK(exists(root, aside));
         CHECK(sh("rm -rf '%s/%s'", root, aside) == 0);
         RESTORE();
@@ -337,7 +365,7 @@ static void test_refusals(void)
     bool torn;
     CHECK(load_repl(root, 1, &st, &torn) == 0 && !torn && st.open_gen == 1 && st.open_nonce == o.nonce);
     replfile_state_free(&st);
-    CHECK(cvolfs_prepare(root, &r, &o2) == 0 && o2.gen == 2);
+    CHECK(prep(root, &r, &o2) == 0 && o2.gen == 2);
 
     /* a v<N>.tmp left by a crash, with any of the files, is removed and the volume made */
     fresh("refuse2", root, sizeof root);
@@ -355,7 +383,7 @@ static void test_refusals(void)
     }
     r = rec(2, 0, 0);
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o) == 0);
+    CHECK(prep(root, &r, &o) == 0);
     cap_end(log, sizeof log);
     CHECK(o.gen == 1 && !exists(root, "v2.tmp") && exists(root, "v2/FNO"));
     printf("  refusals name the path: older copy, another open, another instance or identity, REPL missing, stub or "
@@ -369,16 +397,16 @@ static void test_unsure(void)
     fresh("unsure", root, sizeof root);
     struct cvolfs_open o1, o2, o3;
     struct cvolfs_rec r = rec(1, 0, 0);
-    CHECK(cvolfs_prepare(root, &r, &o1) == 0); /* generation 1: the slot of the first save is the newest */
+    CHECK(prep(root, &r, &o1) == 0); /* generation 1: the slot of the first save is the newest */
     r = rec(1, 1, o1.nonce);
-    CHECK(cvolfs_prepare(root, &r, &o2) == 0 && o2.gen == 2 && !o2.unsure);
+    CHECK(prep(root, &r, &o2) == 0 && o2.gen == 2 && !o2.unsure);
     int newest = newest_slot(root, 1);
     poke_slot(root, 1, newest, 80); /* generation 2's slot is damaged: the load falls back to generation 1 */
     /* the group recorded generation 2 (this open's, which the damage hides): the open that follows must not be
      * taken for it, and must not reach a generation the lost save may have carried */
     r = rec(1, 2, o2.nonce);
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o3) == 0);
+    CHECK(prep(root, &r, &o3) == 0);
     cap_end(log, sizeof log);
     CHECK(o3.unsure && strstr(log, "was damaged") != NULL && strstr(log, root) != NULL);
     CHECK(o3.gen >= 2 + REPLFILE_OPEN_GEN_BELT && o3.nonce != o2.nonce && o3.nonce != 0);
@@ -392,7 +420,7 @@ static void test_unsure(void)
     replfile_state_free(&st);
     r = rec(1, o3.gen, o3.nonce);
     struct cvolfs_open o4;
-    CHECK(cvolfs_prepare(root, &r, &o4) == 0 && o4.gen == o3.gen + 1 && o4.unsure);
+    CHECK(prep(root, &r, &o4) == 0 && o4.gen == o3.gen + 1 && o4.unsure);
     CHECK(load_repl(root, 1, &st, &torn) == 0 && !torn && st.unsure);
     replfile_state_free(&st);
 
@@ -400,25 +428,25 @@ static void test_unsure(void)
      * behind the record. The current copy: accepted, and reported above the record */
     fresh("unsure3", root, sizeof root);
     r = rec(1, 0, 0);
-    CHECK(cvolfs_prepare(root, &r, &o1) == 0);
+    CHECK(prep(root, &r, &o1) == 0);
     r = rec(1, 1, o1.nonce);
-    CHECK(cvolfs_prepare(root, &r, &o2) == 0);
+    CHECK(prep(root, &r, &o2) == 0);
     poke_slot(root, 1, newest_slot(root, 1), 80);
     r = rec(1, 2, o2.nonce);
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o3) == 0 && o3.unsure); /* saved o3.gen = 1 + belt + 1 over the damaged slot */
+    CHECK(prep(root, &r, &o3) == 0 && o3.unsure); /* saved o3.gen = 1 + belt + 1 over the damaged slot */
     cap_end(NULL, 0);
     poke_slot(root, 1, newest_slot(root, 1), 80);
     r = rec(1, o3.gen, o3.nonce);
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o4) == 0 && o4.unsure && o4.gen == o3.gen + 1);
+    CHECK(prep(root, &r, &o4) == 0 && o4.unsure && o4.gen == o3.gen + 1);
     cap_end(NULL, 0);
 
     /* the older copy is still refused beside it: a directory at generation 1 (both slots whole) under a record at 2,
      * and the same generation under another nonce */
     fresh("unsure2", root, sizeof root);
     r = rec(1, 0, 0);
-    CHECK(cvolfs_prepare(root, &r, &o1) == 0);
+    CHECK(prep(root, &r, &o1) == 0);
     r = rec(1, 2, 0x77);
     CHECK(refused(root, &r, "older copy of the directory"));
     r = rec(1, 1, o1.nonce ^ 8);
@@ -434,7 +462,7 @@ static void test_unsure(void)
     struct cvolfs_open o;
     for (int i = 1; i <= 10; i++) {
         r = rec(1, g, n);
-        CHECK(cvolfs_prepare(root, &r, &o) == 0);
+        CHECK(prep(root, &r, &o) == 0);
         g = o.gen, n = o.nonce;
         if (i == 3)
             sh("rm -rf '%s'; cp -a '%s/v1' '%s'", copy, root, copy);
@@ -448,7 +476,7 @@ static void test_unsure(void)
     poke_slot(root, 1, newest_slot(root, 1), 80);
     r = rec(1, 3, 0);
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o) == 0 && o.unsure && o.gen == 3 + REPLFILE_OPEN_GEN_BELT);
+    CHECK(prep(root, &r, &o) == 0 && o.unsure && o.gen == 3 + REPLFILE_OPEN_GEN_BELT);
     cap_end(NULL, 0);
     /* a torn slot at the record's generation under another nonce: refused */
     sh("rm -rf '%s/v1'; cp -a '%s' '%s/v1'", root, copy, root);
@@ -499,7 +527,7 @@ static void child_run(const char *dir, const char *ackfile)
     for (int k = 0; k < NOPENS; k++) {
         struct cvolfs_rec r = rec(1, gen, nonce);
         struct cvolfs_open o;
-        if (cvolfs_prepare(dir, &r, &o) != 0)
+        if (prep(dir, &r, &o) != 0)
             _exit(4);
         ack(ackfile, o.gen, o.nonce);
         gen = o.gen, nonce = o.nonce;
@@ -599,7 +627,7 @@ static void check_after(const char *dir, const char *ackfile, int k)
     struct cvolfs_rec r = rec(1, agen, anonce);
     struct cvolfs_open o;
     cap_begin();
-    int rc = cvolfs_prepare(dir, &r, &o);
+    int rc = prep(dir, &r, &o);
     cap_end(NULL, 0);
     if (rc != 0) {
         snprintf(m, sizeof m, "step %d: the next prepare under the acknowledged open (%" PRIu64 ") was refused", k, agen);
@@ -679,7 +707,7 @@ static void set_child(const char *dir, const char *ackfile, const char *kind)
         if (!strcmp(kind, "lost"))
             cvolset_note(1, CVS_RESET, r.rid); /* the push that names the new rid, again at every start */
         struct cvolfs_open o;
-        if (cvolfs_prepare(dir, &r, &o) != 0)
+        if (prep(dir, &r, &o) != 0)
             _exit(4);
         ack(ackfile, o.gen, o.nonce);
         gen = o.gen, nonce = o.nonce;
@@ -740,7 +768,7 @@ static void check_set_after(const char *dir, const char *ackfile, const char *ki
         cvolset_note(1, CVS_RESET, r.rid);
     struct cvolfs_open o;
     cap_begin();
-    int rc = cvolfs_prepare(dir, &r, &o);
+    int rc = prep(dir, &r, &o);
     cap_end(NULL, 0);
     if (rc != 0) {
         snprintf(m, sizeof m, "%s, step %d: the next start's prepare under the acknowledged open was refused", kind, k);
@@ -775,7 +803,7 @@ static void test_set_power(void)
             ra.rid = RID_A;
             struct cvolfs_open o;
             cap_begin();
-            int rc = cvolfs_prepare(dir, &ra, &o);
+            int rc = prep(dir, &ra, &o);
             cap_end(NULL, 0);
             CHECK(rc == 0);
             int code = run_child(dir, ackf, warm, k + 1, kinds[i]);
@@ -827,19 +855,6 @@ static void fresh_empty(const char *name, char *dir, size_t cap)
 {
     snprintf(dir, cap, "%s/%s", S, name);
     sh("rm -rf '%s'; mkdir -p '%s'", dir, dir);
-}
-
-static struct cvolfs_disk mk_disk(const char *path, int cls, uint8_t tag)
-{
-    struct cvolfs_disk d;
-    memset(&d, 0, sizeof d);
-    snprintf(d.path, sizeof d.path, "%s", path);
-    for (int i = 0; i < 16; i++)
-        d.store_id[i] = (uint8_t)(tag + i);
-    d.disk_class = cls;
-    d.state = META_STORE_UP;
-    d.present = 1;
-    return d;
 }
 
 static void test_two_disks(void)
@@ -1154,7 +1169,7 @@ static void test_fault_aside(void)
     struct cvolfs_rec r = rec(1, 0, 0);
     struct cvolfs_open o;
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o) == 0);
+    CHECK(prep(root, &r, &o) == 0);
     cap_end(log, sizeof log);
     CHECK(o.gen == 1 && exists(root, "v1/REPL"));
     CHECK(exists(root, "v1.fault-0123456789abcdef") && exists(root, "v1.fault-0123456789abcdef/evidence.txt"));
@@ -1162,7 +1177,7 @@ static void test_fault_aside(void)
     /* A second prepare of v1 must not log the same v1.fault-<rid> path a second time. */
     r = rec(1, o.gen, o.nonce);
     cap_begin();
-    CHECK(cvolfs_prepare(root, &r, &o) == 0);
+    CHECK(prep(root, &r, &o) == 0);
     cap_end(log, sizeof log);
     CHECK(strstr(log, fdir) == NULL);
     CHECK(exists(root, "v1.fault-0123456789abcdef/evidence.txt"));
