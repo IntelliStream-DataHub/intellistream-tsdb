@@ -353,24 +353,32 @@ static int cmp_part_order(const void *x, const void *y)
     return (a->max_block < b->max_block) - (a->max_block > b->max_block);
 }
 
-/* Opens a part by its active name or, if the writer has just retired it, by its retired name. */
+/* Planted mutations for tests/test_replica.c (0 = none, 1 = old sequential tail walk, 2 = one tail past 2^40) and
+ * tests/test_tier.c (3 = rosettledfallback: a listed .part is not looked for under settled_; 4 = roemptyview: a listed
+ * part under no name is taken for a newer MANIFEST to come, for as long as it lasts, and an open returns with no view;
+ * 5 = rogonereset: the patience for a missing part starts again at every other name that goes missing). */
+int follow_test_mutant;
+
+/* Opens a part by the name MANIFEST lists or, when the writer renamed it after publishing that MANIFEST and before
+ * publishing the next, by the name it took (the same file, the same rows): retired_ (a merge, a drop) or settled_ (a
+ * settle's or a re-encode's .part source, src/ecswap.c, or a replica's own part in a cold apply, src/ecapply.c; kept
+ * for keep_s past the swap). A listed .ec part's other name is retired_ (ecpart_follower_open). */
 static int open_listed_part(eng *db, const char *name, part **out)
 {
     if (ec_file_name(name))
         return ecpart_follower_open(db, name, out); /* R15 D13: read-only tier reads via eccache; without a tier, stops (D7) */
     int rc = part_open_as(db->dirfd, name, name, db->opt.pin_index, db->parts_v8, out);
-    if (rc == TSDB_ERR_NOTFOUND) {
-        char retired[256];
-        snprintf(retired, sizeof retired, RETIRED_PREFIX "%s", name);
-        rc = part_open_as(db->dirfd, retired, name, db->opt.pin_index, db->parts_v8, out);
+    static const char *const other[] = {RETIRED_PREFIX, "settled_"};
+    size_t nother = follow_test_mutant == 3 ? 1 : 2;
+    for (size_t i = 0; rc == TSDB_ERR_NOTFOUND && i < nother; i++) {
+        char alt[256];
+        snprintf(alt, sizeof alt, "%s%s", other[i], name);
+        rc = part_open_as(db->dirfd, alt, name, db->opt.pin_index, db->parts_v8, out);
     }
     if (rc == 0)
         (*out)->verify = db->opt.verify_checksums;
     return rc;
 }
-
-/* Planted mutations for tests/test_replica.c (0 = none, 1 = old sequential tail walk, 2 = one tail past 2^40). */
-int follow_test_mutant;
 
 /* Reads new records of one WAL segment from an already-open fd into its memtable; closes fd. */
 static int tail_segment_fd(eng *db, wal_tail *t, int fd, const char *name)
@@ -659,6 +667,58 @@ static void series_gap_note(eng *db, uint32_t nser, uint32_t need, int64_t now)
     db->series_gap_since = db->nsgap ? db->sgap[0].since : now;
 }
 
+/* A part MANIFEST lists is under none of its names (open_listed_part). The writer renamed it and removed it after
+ * publishing that MANIFEST (a merge with obsolete_part_lifetime_s 0, a settled_ copy past keep_s): the next MANIFEST
+ * does not list it, so the previous view stays (STOPPED) and the next refresh reads MANIFEST again. Listed parts
+ * missing at every attempt past the patience are reported, never an empty or partial view: once, the previous view
+ * kept (TSDB_ERR_CORRUPT; an open waits for it, db.c, and then fails). The patience runs from the first attempt that
+ * missed a part and ends only at one that found every listed part, whichever names went missing meanwhile: a writer
+ * that removes each part before this reader opens it would otherwise keep an open waiting for ever. Caller holds
+ * refresh_lock. */
+static int follow_part_gone(eng *db, const char *name)
+{
+    if (follow_test_mutant == 4)
+        return TSDB_ERR_STOPPED; /* planted (roemptyview): taken for a newer MANIFEST, however long it lasts */
+    int64_t now = mono_ms();
+    bool other = strncmp(db->part_gone, name, sizeof db->part_gone - 1) != 0;
+    if (!db->part_gone_since || (other && follow_test_mutant == 5)) { /* 5 = rogonereset: each name starts again */
+        db->part_gone_since = now;
+        db->part_gone_names = 0;
+        db->part_gone_reported = false;
+    }
+    if (!db->part_gone_names || other) {
+        db->part_gone_names++;
+        snprintf(db->part_gone, sizeof db->part_gone, "%s", name);
+    }
+    if (now - db->part_gone_since < follow_patience_ms(db))
+        return TSDB_ERR_STOPPED;
+    if (!db->part_gone_reported) {
+        bool ec = ec_file_name(name);
+        if (db->part_gone_names == 1)
+            fprintf(stderr, "tsdb: follower: part %s, which MANIFEST lists, has been missing for %" PRId64 " ms (under "
+                            "that name, as " RETIRED_PREFIX "%s%s%s); keeping the previous view\n",
+                    name, now - db->part_gone_since, name, ec ? "" : " and as settled_", ec ? "" : name);
+        else
+            fprintf(stderr, "tsdb: follower: for %" PRId64 " ms every MANIFEST read has listed a part missing under "
+                            "all its names (the missing part changed %" PRIu32 " times, the last %s): the writer "
+                            "removes parts before this reader can open them (obsolete_part_lifetime_s?), or they are "
+                            "damaged; keeping the previous view\n",
+                    now - db->part_gone_since, db->part_gone_names - 1, name);
+        db->part_gone_reported = true;
+        atomic_fetch_add(&db->st_broken_parts, 1);
+    }
+    return TSDB_ERR_CORRUPT;
+}
+
+/* An attempt found every part MANIFEST lists: whatever went missing before is over. */
+static void follow_parts_found(eng *db)
+{
+    db->part_gone_since = 0;
+    db->part_gone_names = 0;
+    db->part_gone_reported = false;
+    db->part_gone[0] = '\0';
+}
+
 int follow_refresh(eng *db)
 {
     if (!db->opt.read_only)
@@ -763,7 +823,7 @@ int follow_refresh(eng *db)
                 if (r == 0)
                     part_unref(p);
                 if (r == TSDB_ERR_NOTFOUND) {
-                    rc = TSDB_ERR_STOPPED; /* gone before we opened it: newer manifest next time */
+                    rc = follow_part_gone(db, m.parts[i]); /* gone before we opened it: newer manifest next time */
                 } else if (r == 0 || r == TSDB_ERR_CORRUPT || r == TSDB_ERR_INVALID) {
                     /* the previous view stays: better older than with rows missing */
                     if (strcmp(db->broken_reported, m.parts[i]) != 0) {
@@ -777,6 +837,8 @@ int follow_refresh(eng *db)
                 }
             }
         }
+        if (rc == 0)
+            follow_parts_found(db);
         if (rc == 0 && gap_part) {
             /* A syncing writer's: the previous view stays, as for a broken part; reported once the first series
              * SERIES lacks has been missing longer than the patience. A writer without fsync that creates series

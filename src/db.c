@@ -1206,16 +1206,21 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         /* a reader follows what the writer published, not the directory */
         /* a MANIFEST caught mid-rewrite is read again, but a damaged one is not an empty database */
         /* and parts naming series SERIES lacks are not an empty view either: the open waits as a follower would,
-           then fails (follow_refresh) */
+           then fails (follow_refresh); nor is a listed part under no name (follow_part_gone): the writer renamed or
+           removed it after that MANIFEST, so the open reads the next one, and fails past the patience */
         while ((rc = follow_refresh(db)) == 0 && !db->follow_version &&
-               (db->manifest_bad_since || db->series_gap_since || db->series_bad_since))
+               (db->manifest_bad_since || db->series_gap_since || db->series_bad_since || db->part_gone_since))
             usleep(10000);
-        if (rc == 0) /* CLASSES was read again after MANIFEST: its records come before the parts that use them */
+        bool cls_bad = false;
+        if (rc == 0) { /* CLASSES was read again after MANIFEST: its records come before the parts that use them */
             rc = cls_check_parts(db);
+            cls_bad = rc != 0;
+        }
         /* CLASSES can also be newer than this MANIFEST: a merge after it may have deleted a series' newest rows,
          * and a switch then put its class change below rows this MANIFEST still lists. The writer published the
-         * merge's MANIFEST before that switch, so a MANIFEST read again passes; on damage it stays the same. */
-        for (int i = 0; rc == TSDB_ERR_CORRUPT && i < 100; i++) {
+         * merge's MANIFEST before that switch, so a MANIFEST read again passes; on damage it stays the same. Only
+         * then: a follow_refresh that failed past its patience above has waited already. */
+        for (int i = 0; cls_bad && rc == TSDB_ERR_CORRUPT && i < 100; i++) {
             uint64_t seen = db->follow_check;
             usleep(10000);
             if ((rc = follow_refresh(db)) == 0)

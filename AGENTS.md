@@ -805,7 +805,10 @@ cgroup, so `nice` does not keep your work out of its way.
   (D5). `tests/test_tier.c`, `test_seam.c`, `test_ecskip.c`, `test_ecswap.c`, `test_keep.c`, `test_ecnames.c` (every R7
   file name against every predicate, `make NO_EC=1`), `test_settle.c`, `test_settle_oracle.c`, `test_ecgc.c`, each with
   its planted bugs (`--mutant NAME`, a Makefile loop that requires each to fail). A test that cannot run without the codec
-  prints that it is skipped.
+  prints that it is skipped. A reader resolves a listed name (`open_listed_part`, `src/manifest.c`) as itself, `retired_` or, for a
+  `.part`, `settled_` (a swap renames before it publishes MANIFEST); listed parts under no name at every attempt for one
+  follower patience are `TSDB_ERR_CORRUPT` (an open fails, a follower keeps its view), never an empty view
+  (`test_tier --only rosettle`, mutants `rosettledfallback roemptyview rogonereset`).
 - `src/scrub.[ch]`, `server/scrubd.[ch]` (R12 `r12-young`; E25, §5.9, D4, D7, D27): cluster-only young-part and `.ec`
   scrubber. `eng_scrub_step` (`src/scrub.c`) verifies every granule checksum, index hash, footer hash, and `.ec` object
   record/trailer via `pread` (never touching `p->map`, so EIO never raises `SIGBUS`), holding a part reference and no

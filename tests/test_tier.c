@@ -17,6 +17,10 @@
  *   refuse   requires=tier without a tier, without TSDB_TEST_TIER_I_KNOW=1, read-only and following; a tier on a
  *            cluster volume; a running follower that meets an .ec name stops
  *   follow   a follower whose writer's MANIFEST names an .ec part, through eng_refresh: one line, the engine failed
+ *   rosettle a read-only open and a follower beside a settle's and a re-encode's swap, between its renames and its
+ *            MANIFEST: every row (listed names found as settled_ and retired_); a listed part under no name: the open
+ *            waits for a newer MANIFEST, then fails naming it, an open handle keeps its view; listed parts missing
+ *            in turn: the open fails past one patience
  *   reval    revalidation counts an .ec part and its .part as one, settled_ and retired_ files as none
  *   power    power loss (crashfs) at every step of the first open with a tier: META has both lines or neither, and the
  *            uuid never changes once an open with the tier returned; then with the stores under crashfs too: every
@@ -24,7 +28,8 @@
  *   eio      a store fails in service (crashfs, EIO on its files): the tier halts with one line, reads go on
  *
  * Mutants (--mutant NAME, src/tier.h): tierperengine, tierunsure, tierstrict, tierfresh, tierfence, selfepoch (each must fail
- * here: selfepoch in fence), tiernoec (must fail in a NO_EC build). Usage: test_tier [--mutant NAME] [SCRATCH]
+ * here: selfepoch in fence), tiernoec (must fail in a NO_EC build); rosettledfallback, roemptyview, rogonereset
+ * (src/manifest.c, must fail rosettle). Usage: test_tier [--mutant NAME] [--only rosettle] [SCRATCH]
  */
 #define _GNU_SOURCE
 #include "chunk.h"
@@ -33,6 +38,7 @@
 #include "eccache.h"
 #include "ecgc.h"
 #include "ecpart.h"
+#include "ecswap.h"
 #include "feed.h"
 #include "outagefs_ctl.h"
 #include "settle.h"
@@ -3794,6 +3800,318 @@ static void t_follow(void)
     printf("  follow: a follower meeting an .ec name in MANIFEST stops with one line, its engine failed\n");
 }
 
+#ifdef TSDB_EC
+/* ------------------------------------------------------------------------------------------------------- rosettle */
+
+/* manifest.c's planted bugs (3 rosettledfallback: a listed .part is not looked for under settled_; 4 roemptyview: a
+ * listed part found under no name ends the open, or a refresh, with 0 and no view, as before; 5 rogonereset: the
+ * patience starts again whenever another listed name is the missing one) */
+extern int follow_test_mutant;
+
+static const char *RS_DIR;
+static int64_t RS_T0; /* an hour ago, on a second: rows younger than tier_after_s, so no settle of the tier's own */
+static size_t rs_want;
+static int rs_hooked;
+static tsdb *rs_follower;
+
+static int rs_count_fn(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
+{
+    (void)ts, (void)v;
+    *(size_t *)ctx += n;
+    return 0;
+}
+
+static size_t rs_count(tsdb *t)
+{
+    tsdb_sid s = 0;
+    size_t n = 0;
+    if (tsdb_series_lookup(t, "s0", &s) != 0 || tsdb_query_values(t, s, RS_T0, RS_T0 + 100000, NULL, rs_count_fn, &n) != 0)
+        return (size_t)-1;
+    return n;
+}
+
+/* a plain read-only open (follow 0) or a follower's (follow 1): its rows, or -1 when it fails */
+static size_t rs_open_count(int follow, tsdb **keep)
+{
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.read_only = 1;
+    o.follow = follow;
+    o.refresh_ms = 100; /* the patience of an open: 2 s */
+    tsdb *ro = NULL;
+    if (tsdb_open(RS_DIR, &o, &ro) != 0)
+        return (size_t)-1;
+    size_t n = rs_count(ro);
+    if (keep)
+        *keep = ro;
+    else
+        tsdb_close(ro);
+    return n;
+}
+
+static int rs_names(const char *dir, const char *prefix, const char *suffix)
+{
+    int n = 0;
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while (d && (e = readdir(d)) != NULL) {
+        size_t l = strlen(e->d_name), sl = strlen(suffix);
+        n += strncmp(e->d_name, prefix, strlen(prefix)) == 0 && l >= sl && strcmp(e->d_name + l - sl, suffix) == 0;
+    }
+    if (d)
+        closedir(d);
+    return n;
+}
+
+/* the window: the swap's renames are done (a listed name is gone, renamed settled_ or retired_) and its MANIFEST is
+ * not yet published; whoever opens now reads the MANIFEST before the swap */
+static int rs_hook(eng *db)
+{
+    if (!rs_hooked++) {
+        CHECK(rs_names(RS_DIR, "settled_", ".part") > 0);
+        CHECK(rs_open_count(0, NULL) == rs_want);
+        CHECK(rs_open_count(1, &rs_follower) == rs_want);
+    }
+    return manifest_publish(db);
+}
+
+static bool rs_pick_all(void *c, uint32_t v, int64_t p, uint32_t l, uint64_t r)
+{
+    (void)c, (void)v, (void)p, (void)l, (void)r;
+    return true;
+}
+
+static void rs_insert(tsdb *w, tsdb_sid s, int64_t t0, int n, int64_t step)
+{
+    int64_t ts[200];
+    float vals[200];
+    for (int i = 0; i < n; i++)
+        ts[i] = t0 + i * step, vals[i] = (float)(t0 + i);
+    CHECK(tsdb_insert_series(w, s, ts, vals, (size_t)n) == 0);
+    CHECK(tsdb_flush(w) == 0);
+}
+
+static void rs_follower_after(size_t want)
+{
+    if (!rs_follower)
+        return;
+    CHECK(rs_count(rs_follower) == want); /* the view from the window, or a newer one */
+    CHECK(tsdb_refresh(rs_follower) == 0);
+    CHECK(rs_count(rs_follower) == want);
+    tsdb_close(rs_follower);
+    rs_follower = NULL;
+}
+
+/* (4)'s renames: listed parts go missing in turn, key 3's and key 4's, one at least at every instant (the next goes
+ * before the last comes back), every 30 ms, for 20 s at most or until stopped. Starts with key 3's missing. */
+static struct {
+    char from[2][PATH_MAX + 320], to[2][PATH_MAX + 320];
+    atomic_int stop;
+} rs_tog;
+
+static void *rs_toggler(void *arg)
+{
+    (void)arg;
+    int cur = 0; /* the one aside */
+    for (int k = 0; k < 666 && !atomic_load(&rs_tog.stop); k++) {
+        usleep(30000);
+        int nxt = 1 - cur;
+        if (rename(rs_tog.from[nxt], rs_tog.to[nxt]) != 0 || rename(rs_tog.to[cur], rs_tog.from[cur]) != 0)
+            break; /* the test's checks of the names afterwards find it */
+        cur = nxt;
+    }
+    return NULL;
+}
+
+/* A read-only open (plain or a follower's) beside a writer whose settle swap, or re-encode swap, has renamed its
+ * sources (P.part -> settled_P.part, P.ec -> retired_P.ec) and not yet published MANIFEST (ec_swap_publish): it reads
+ * the MANIFEST before the swap, finds each listed part under the name the swap gave it, and sees every row (it saw
+ * none, with no error, until a tsdb_refresh: rosettledfallback). Then MANIFEST names a part that is under no name: a
+ * read-only open waits for a newer MANIFEST and fails naming the part, an open handle keeps its previous view and its
+ * refresh fails the same way past the patience, and both see the part again once it is back (roemptyview). */
+static void t_rosettle(void)
+{
+    char base[PATH_MAX + 32], dir[PATH_MAX + 48], st[3][PATH_MAX + 64];
+    snprintf(base, sizeof base, "%s/rosettle", S);
+    fresh(base);
+    no_tier_env();
+    snprintf(dir, sizeof dir, "%s/db", base);
+    RS_DIR = dir;
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.merge_threads = 0;
+    o.partition_ms = 1000;
+    o.partition_classes = 0;
+    tsdb *w = NULL;
+    CHECK(tsdb_open(dir, &o, &w) == 0);
+    if (w)
+        tsdb_close(w);
+    for (int i = 0; i < 3; i++) {
+        snprintf(st[i], sizeof st[i], "%s/st%d", base, i);
+        CHECK(tsdb_tier_add_dir(dir, st[i], "hdd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
+    }
+    /* only this test settles and re-encodes, and inserts pass, however full the scratch file system is: no settle
+     * of the tier's own above tier_high_pct, no FULL above young_high_pct */
+    tiers_settings gs;
+    memset(&gs, 0, sizeof gs);
+    gs.set_mask = TSDB_TIER_SET_HIGH_PCT | TSDB_TIER_SET_YOUNG_HIGH_PCT;
+    gs.tier_high_pct = 100;
+    gs.young_high_pct = 100;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dfd >= 0 && tiers_append_settings(dfd, true, TIERS_VOL_ALL, &gs) == 0);
+    if (dfd >= 0)
+        close(dfd);
+    w = NULL;
+    CHECK(tsdb_open(dir, &o, &w) == 0);
+    if (!w)
+        return;
+    tsdb_sid s0 = 0;
+    CHECK(tsdb_series_create(w, "s0", TSDB_FLOAT32, NULL, &s0) == 0);
+    RS_T0 = ((int64_t)time(NULL) - 3600) * 1000;
+    for (int p = 0; p < 3; p++)
+        rs_insert(w, s0, RS_T0 + (int64_t)p * 1000, 200, 4);
+    rs_want = 600;
+    CHECK(rs_open_count(0, NULL) == 600);
+
+    /* (1) a settle: P.part -> settled_P.part for three keys */
+    rs_hooked = 0;
+    ec_swap_publish = rs_hook;
+    size_t settled = 0;
+    CHECK(tsdb_test_settle(w, rs_pick_all, NULL, &settled) == 0 && settled == 3);
+    ec_swap_publish = manifest_publish;
+    CHECK(rs_hooked > 0);
+    rs_follower_after(600);
+    CHECK(rs_names(dir, "", ".ec") == 3);
+    CHECK(rs_open_count(0, NULL) == 600);
+
+    /* (2) a re-encode of key 0's .ec part and a late .part: P.ec -> retired_P.ec, Q.part -> settled_Q.part */
+    rs_insert(w, s0, RS_T0 + 2, 50, 4);
+    rs_want = 650;
+    rs_hooked = 0;
+    ec_swap_publish = rs_hook;
+    size_t reenc = 0;
+    CHECK(tsdb_test_reencode(w, false, &reenc) == 0 && reenc == 1);
+    ec_swap_publish = manifest_publish;
+    CHECK(rs_hooked > 0);
+    CHECK(rs_names(dir, "retired_", ".ec") > 0);
+    rs_follower_after(650);
+    CHECK(rs_open_count(0, NULL) == 650);
+
+    /* (3) MANIFEST names a part that is under no name */
+    tsdb_options ro;
+    tsdb_options_init(&ro);
+    ro.read_only = 1;
+    tsdb *h = NULL;
+    CHECK(tsdb_open(dir, &ro, &h) == 0); /* opened before: its view stays */
+    rs_insert(w, s0, RS_T0 + 3000, 100, 4);
+    tsdb_close(w); /* its MANIFEST lists key 3's part; nothing renames or settles it from here on */
+    char gone[256] = "", key3[32];
+    snprintf(key3, sizeof key3, "p%lld_", (long long)(RS_T0 / 1000 + 3));
+    {
+        DIR *d = opendir(dir);
+        struct dirent *e;
+        while (d && (e = readdir(d)) != NULL) /* the one .part of key 3 */
+            if (strncmp(e->d_name, key3, strlen(key3)) == 0 && strstr(e->d_name, ".part"))
+                snprintf(gone, sizeof gone, "%s", e->d_name);
+        if (d)
+            closedir(d);
+    }
+    CHECK(gone[0] != '\0');
+    char from[PATH_MAX + 320], to[PATH_MAX + 320];
+    snprintf(from, sizeof from, "%s/%s", dir, gone);
+    snprintf(to, sizeof to, "%s/aside_%s", base, gone);
+    CHECK(gone[0] && rename(from, to) == 0);
+    if (h) {
+        CHECK(tsdb_refresh(h) == 0); /* inside the patience: the previous view, no word */
+        CHECK(rs_count(h) == 650);
+    }
+    cap_begin();
+    int64_t t0 = eng_mono_ms();
+    tsdb_options o2 = ro;
+    tsdb *bad = NULL;
+    int rc = tsdb_open(dir, &o2, &bad);
+    int64_t waited = eng_mono_ms() - t0;
+    int rr = h ? tsdb_refresh(h) : -1; /* past the patience now */
+    const char *err = cap_end();
+    CHECK(rc != 0 && bad == NULL);
+    CHECK(waited >= 2000); /* it waited for a newer MANIFEST */
+    CHECK(gone[0] && strstr(err, gone) != NULL);
+    if (h) { /* the follower reports the episode once: one line, one broken part, however often it refreshes */
+        cap_begin();
+        int rr2 = tsdb_refresh(h);
+        const char *err2 = cap_end();
+        CHECK(rr2 == TSDB_ERR_CORRUPT);
+        CHECK(gone[0] && strstr(err2, gone) == NULL);
+        tsdb_stats st;
+        CHECK(tsdb_get_stats(h, &st) == 0 && st.broken_parts == 1);
+    }
+    if (bad)
+        tsdb_close(bad);
+    CHECK(rr == TSDB_ERR_CORRUPT);
+    if (h)
+        CHECK(rs_count(h) == 650);
+    CHECK(gone[0] && rename(to, from) == 0);
+    if (h) {
+        CHECK(tsdb_refresh(h) == 0);
+        CHECK(rs_count(h) == 750);
+        tsdb_close(h);
+    }
+    CHECK(rs_open_count(0, NULL) == 750);
+
+    /* (4) listed parts go missing one after another, never all there at once: the patience runs from the first,
+     * whatever names follow, and the open fails past it (before, every other name started it again, and the open
+     * waited for as long as that went on: rogonereset) */
+    w = NULL;
+    CHECK(tsdb_open(dir, &o, &w) == 0);
+    if (!w)
+        return;
+    rs_insert(w, s0, RS_T0 + 4000, 100, 4);
+    tsdb_close(w);
+    char gone4[256] = "", key4[32];
+    snprintf(key4, sizeof key4, "p%lld_", (long long)(RS_T0 / 1000 + 4));
+    {
+        DIR *d = opendir(dir);
+        struct dirent *e;
+        while (d && (e = readdir(d)) != NULL)
+            if (strncmp(e->d_name, key4, strlen(key4)) == 0 && strstr(e->d_name, ".part"))
+                snprintf(gone4, sizeof gone4, "%s", e->d_name);
+        if (d)
+            closedir(d);
+    }
+    CHECK(gone4[0] != '\0');
+    if (gone[0] && gone4[0]) {
+        snprintf(rs_tog.from[0], sizeof rs_tog.from[0], "%s", from);
+        snprintf(rs_tog.to[0], sizeof rs_tog.to[0], "%s", to);
+        snprintf(rs_tog.from[1], sizeof rs_tog.from[1], "%s/%s", dir, gone4);
+        snprintf(rs_tog.to[1], sizeof rs_tog.to[1], "%s/aside_%s", base, gone4);
+        atomic_store(&rs_tog.stop, 0);
+        CHECK(rename(rs_tog.from[0], rs_tog.to[0]) == 0); /* the first missing: key 3's */
+        pthread_t tt;
+        bool started = pthread_create(&tt, NULL, rs_toggler, NULL) == 0;
+        CHECK(started);
+        cap_begin();
+        int64_t t2 = eng_mono_ms();
+        tsdb *bad2 = NULL;
+        int rc2 = tsdb_open(dir, &o2, &bad2);
+        int64_t waited2 = eng_mono_ms() - t2;
+        atomic_store(&rs_tog.stop, 1);
+        if (started)
+            pthread_join(tt, NULL);
+        const char *err2 = cap_end();
+        CHECK(rc2 != 0 && waited2 < 10000); /* one patience (2 s), not as long as it lasts (20 s) */
+        CHECK(strstr(err2, "missing") != NULL);
+        if (bad2)
+            tsdb_close(bad2);
+        for (int i = 0; i < 2; i++) /* both back where they were */
+            if (access(rs_tog.to[i], F_OK) == 0)
+                CHECK(rename(rs_tog.to[i], rs_tog.from[i]) == 0);
+        CHECK(rs_open_count(0, NULL) == 850);
+    }
+    printf("  rosettle: read-only opens and followers in a swap's window see every row; a listed part under no name "
+           "fails the open, naming it, and keeps a refreshed view\n");
+}
+#endif
+
 int main(int argc, char **argv)
 {
     /* the objects here are put straight into the stores, named by no .ec file: a reopen's sweep (R7 D6) would delete
@@ -3851,10 +4169,23 @@ int main(int argc, char **argv)
         } else if (strcmp(mutant, "followdel") == 0) {
             tier_mutant = TIER_MUT_FOLLOWDEL;
             ecgc_mutant = GC_MUT_FOLLOWDEL;
+#ifdef TSDB_EC
+        } else if (strcmp(mutant, "rosettledfallback") == 0) {
+            follow_test_mutant = 3;
+        } else if (strcmp(mutant, "roemptyview") == 0) {
+            follow_test_mutant = 4;
+        } else if (strcmp(mutant, "rogonereset") == 0) {
+            follow_test_mutant = 5;
+#endif
         } else {
             fprintf(stderr, "unknown mutant %s\n", mutant);
             return 2;
         }
+    }
+    const char *only = NULL; /* --only rosettle: that case alone (its planted bugs' runs) */
+    if (argc > ai + 1 && strcmp(argv[ai], "--only") == 0) {
+        only = argv[ai + 1];
+        ai += 2;
     }
     const char *scratch = argc > ai ? argv[ai] : "/tmp";
     snprintf(S, sizeof S, "%s/test_tier.%d", scratch, (int)getpid());
@@ -3866,6 +4197,21 @@ int main(int argc, char **argv)
              slash ? SELF : ".");
     fresh(S);
     printf("test_tier%s%s\n", mutant ? " --mutant " : "", mutant ? mutant : "");
+    if (only) {
+        if (strcmp(only, "rosettle") != 0) {
+            fprintf(stderr, "unknown case %s\n", only);
+            return 2;
+        }
+#ifdef TSDB_EC
+        t_rosettle();
+#else
+        printf("  rosettle: skipped (no TSDB_EC in this build)\n");
+#endif
+        if (!fails)
+            sh("rm -rf '%s'", S);
+        printf("%s\n", fails ? "test_tier: FAILED" : "test_tier: ok");
+        return fails ? 1 : 0;
+    }
     t_noec();
 #ifdef TSDB_EC
     t_volumes();
@@ -3890,6 +4236,9 @@ int main(int argc, char **argv)
            "tiers_settings, follower, runtime_health, full: skipped (no TSDB_EC in this build)\n");
 #endif
     t_follow();
+#ifdef TSDB_EC
+    t_rosettle();
+#endif
     if (!fails)
         sh("rm -rf '%s'", S);
     printf("%s\n", fails ? "test_tier: FAILED" : "test_tier: ok");

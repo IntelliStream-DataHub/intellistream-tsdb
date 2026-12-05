@@ -786,6 +786,15 @@ live in their own packages, so that the network clients can stay Apache-2.0 with
 
 ### Fixed
 
+- **A read-only open beside a settling writer could see no rows, with no error.** A settle or re-encode renames its
+  sources (`P.part` to `settled_P.part`, `P.ec` to `retired_P.ec`) before the writer publishes the new `MANIFEST`. A
+  read-only open (`tsdb_options.read_only`, `--read-only`, `--follow`) in that window read the old `MANIFEST`, did not
+  find the listed part, and returned success with an empty view until the next `tsdb_refresh`. Readers now also look for
+  a listed `.part` under its `settled_` name. A listed part that is under no name is no longer taken as an empty
+  view: the open reads `MANIFEST` again for up to the follower patience (2 s, or 20 refresh periods if that is longer)
+  and then fails with `TSDB_ERR_CORRUPT` naming the part. A running follower keeps its previous view as before, but
+  once listed parts stay missing past the patience its `tsdb_refresh` now returns `TSDB_ERR_CORRUPT`, logs it once and
+  counts it in `broken_parts` (before, it returned 0 and said nothing).
 - **A power cut during recovery could leave a multi-partition insert half applied (every database).** The open's
   roll-forward of an intent unlinked it before the directory was synced, so a power loss could keep the unlink and lose
   a rename. The directory is synced first now (`tests/test_intents.c`, crashfs with `CRASHFS_TEAR`).

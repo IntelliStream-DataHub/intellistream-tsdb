@@ -2451,6 +2451,10 @@ struct eng {
     int64_t manifest_bad_since; /* follower: MANIFEST failed its checks since (monotonic ms), else 0 */
     bool manifest_reported;     /* follower: and that was logged */
     char broken_reported[96];   /* follower: the last broken part logged */
+    int64_t part_gone_since;    /* follower: every attempt has met a listed part under no name since (monotonic ms) */
+    char part_gone[256];        /* follower: the last such part's name (follow_part_gone) */
+    uint32_t part_gone_names;   /* follower: how many names went missing in turn since part_gone_since */
+    bool part_gone_reported;    /* follower: and that was logged */
     int64_t series_bad_since;   /* follower: SERIES has failed series_reload's checks since (monotonic ms), else 0 */
     bool series_bad_reported;
     int64_t series_gap_since;   /* follower: the oldest series SERIES lacks is missing since (monotonic ms), else 0 */

@@ -303,6 +303,12 @@ read-only tier automatically:
   reads safely.
 - A follower keeps the store set loaded at open: if a store is replaced later or encounters a runtime I/O error, the
   follower decodes around it while `k'` positions remain and picks up the replacement when reopened/restarted.
+- A settle or re-encode renames its sources (`P.part` to `settled_P.part`, `P.ec` to `retired_P.ec`) just before the
+  writer publishes the new `MANIFEST`. A reader that opens or refreshes in between finds each listed part under its new
+  name and sees every row. A part that `MANIFEST` lists and that is under none of its names makes the reader read
+  `MANIFEST` again; if listed parts stay missing for the follower patience (2 s, or 20 refresh periods if that is
+  longer), a read-only open fails with `TSDB_ERR_CORRUPT` naming the part, and a running follower keeps its previous
+  view, logs the part once, counts it in `broken_parts` and its refresh returns `TSDB_ERR_CORRUPT` until the part is back.
 
 ## Embedded bindings and limits
 
