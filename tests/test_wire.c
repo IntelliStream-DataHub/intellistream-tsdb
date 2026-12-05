@@ -596,6 +596,30 @@ static void script_ok(struct fake *f, int fd)
     }
 }
 
+/* One script for two nodes: the first request that reaches either of them (moved_once_n counts both) is answered
+ * MOVED naming no address, and the node that did so is noted; every later one is answered. */
+static _Atomic int moved_once_n;
+static _Atomic(struct fake *) moved_once_by;
+
+static void script_moved_once(struct fake *f, int fd)
+{
+    uint8_t body[512], op, mb[128];
+    size_t n;
+    uint32_t id;
+    while (read_req(fd, &id, &op, body, sizeof body, &n)) {
+        note_req(f, id);
+        if (atomic_fetch_add(&moved_once_n, 1) == 0) {
+            atomic_store(&moved_once_by, f);
+            tsdb_moved m = {.vol = 1, .epoch = 12, .flags = 0, .node_id = 2, .addr = "", .addr_len = 0};
+            size_t k = tsdb_wire_put_moved(mb, sizeof mb, &m, 1);
+            reply(fd, id, TSDB_ERR_MOVED, mb, k);
+        } else {
+            uint64_t sid = TSDB_SID(1, 9);
+            reply(fd, id, 0, &sid, 8);
+        }
+    }
+}
+
 static int moved_port; /* what script_moved names */
 static int moved_mode; /* 0: names the port, 1: names no address */
 
@@ -671,25 +695,42 @@ static void test_moved(void)
     tsdbc_close(c);
     fake_stop(&a);
 
-    /* no address, but another node in the connect string: it goes there. The list is shuffled, so the client
-     * starts at a (MOVED, then b) or at b (answers at once): over a few rounds both happen. */
-    int via_moved = 0;
-    for (int rep = 0; rep < 12; rep++) {
-        fake_start(&b, 1, script_ok);
-        fake_start(&a, 1, script_moved);
-        moved_mode = 1;
+    /* no address, but another node in the connect string: it goes there. The list is shuffled once at connect (its
+     * seed is the clock, the pid and an address), so which node the client starts at is not ours to choose. Both
+     * nodes therefore run one script: the first request that reaches either of them is answered MOVED without an
+     * address, every later one is answered. Whichever node the client starts at, it must be moved to the OTHER
+     * one, each node seeing exactly one request: a client that does not follow MOVED ends with rc MOVED, one that
+     * asks the same node again gives that node two requests and the other none. That holds in every round, with no
+     * chance in it. That the shuffle really spreads clients over the nodes is a condition wait: rounds until the
+     * client has started at each node, bounded by time, not by a count of rounds. The shuffle's seed takes the clock
+     * in ms, so every round that starts in the same ms makes the same choice (the list's address and the pid are the
+     * same each round); with two nodes the choice is never the same for three ms values in a row (a scan of 10^5 of
+     * them), so a fair shuffle has started at both nodes once the rounds span a few ms. A client that never shuffles
+     * never starts at the second node and fails at the bound. */
+    int started_at[2] = {0, 0}; /* [0]: at the node listed first, [1]: at the one listed second */
+    double spread_until = now_ms() + 10000;
+    while (!(started_at[0] && started_at[1]) && now_ms() < spread_until) {
+        fake_start(&b, 1, script_moved_once);
+        fake_start(&a, 1, script_moved_once);
+        atomic_store(&moved_once_n, 0);
+        atomic_store(&moved_once_by, NULL);
         char nodes[128];
         snprintf(nodes, sizeof nodes, "127.0.0.1:%d,127.0.0.1:%d", a.port, b.port);
         CHECK(tsdbc_connect_nodes(nodes, NULL, &c) == 0);
         rc = tsdbc_series(c, "pump1.flow", 1, &sid);
         CHECK(rc == 0 && sid == TSDB_SID(1, 9));
-        if (atomic_load(&a.nreq) == 1)
-            via_moved++;
+        CHECK(atomic_load(&a.nreq) == 1 && atomic_load(&b.nreq) == 1 && atomic_load(&moved_once_n) == 2);
+        struct fake *first = atomic_load(&moved_once_by);
+        CHECK(first == &a || first == &b);
+        if (first == &a || first == &b)
+            started_at[first == &b] = 1;
         tsdbc_close(c);
         fake_stop(&a);
         fake_stop(&b);
+        if (!(started_at[0] && started_at[1]))
+            usleep(2000); /* the next round in another ms: rounds of one ms choose alike, and spin no ports away */
     }
-    CHECK(via_moved > 0 && via_moved < 12);
+    CHECK(started_at[0] && started_at[1]);
 }
 
 static void script_unavail_then_moved(struct fake *f, int fd)
