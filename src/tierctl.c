@@ -43,6 +43,8 @@ static atomic_int g_poll_ms = 1000;
 static pthread_mutex_t g_hook_mu = PTHREAD_MUTEX_INITIALIZER;
 static void (*g_rebuild_hook)(void *ctx, int store, uint64_t bytes_done);
 static void *g_rebuild_hook_ctx;
+/* The pace clock of tierctl_set_test_pace_clock: 0 off, else virtual ns that only the pacer's own waits move. */
+static _Atomic int64_t g_pace_vclock_ns;
 
 static inline int tierctl_mut(void) { return tierctl_mutant; }
 #else
@@ -55,6 +57,24 @@ void tierctl_set_poll_ms(int ms)
     atomic_store_explicit(&g_poll_ms, ms > 0 ? ms : 1000, memory_order_relaxed);
 #else
     (void)ms;
+#endif
+}
+
+void tierctl_set_test_pace_clock(bool on)
+{
+#ifdef TSDB_TEST_HOOKS
+    atomic_store_explicit(&g_pace_vclock_ns, on ? 1000000000LL : 0, memory_order_relaxed);
+#else
+    (void)on;
+#endif
+}
+
+int64_t tierctl_test_pace_clock_ns(void)
+{
+#ifdef TSDB_TEST_HOOKS
+    return atomic_load_explicit(&g_pace_vclock_ns, memory_order_relaxed);
+#else
+    return 0;
 #endif
 }
 
@@ -354,8 +374,14 @@ static void ctl_pace_cb(void *ctx, uint64_t bytes_done)
     if (tierctl_mut() == TIERCTL_MUT_REBUILDFAST)
         return; /* planted mutant: ignores rebuild_mb_s pacing */
 
+#ifdef TSDB_TEST_HOOKS
+    /* a store's rebuild only: a heal of the health worker's attach (store -1) must not move the test's clock */
+    int64_t vnow = p->store >= 0 ? atomic_load_explicit(&g_pace_vclock_ns, memory_order_relaxed) : 0;
+#else
+    int64_t vnow = 0;
+#endif
     if (p->start_ns == 0 || p->rate_mb_s != mb_s) {
-        p->start_ns = ctl_mono_ns();
+        p->start_ns = vnow ? vnow : ctl_mono_ns();
         p->bytes_since = 0;
         p->rate_mb_s = mb_s;
     }
@@ -365,6 +391,15 @@ static void ctl_pace_cb(void *ctx, uint64_t bytes_done)
     uint64_t target_ns = (uint64_t)(((__uint128_t)p->bytes_since * 1000000000ull) / rate_bps);
     int64_t want_ns = p->start_ns + (int64_t)target_ns;
 
+#ifdef TSDB_TEST_HOOKS
+    /* Test pace clock: the wait advances the virtual clock instead of sleeping, so a test reads what the pacer
+     * held the rebuild to whatever the machine's speed (test_tierctl pace_vclock; mutant rebuildfast). */
+    if (vnow) {
+        if (want_ns > vnow)
+            atomic_store_explicit(&g_pace_vclock_ns, want_ns, memory_order_relaxed);
+        return;
+    }
+#endif
     int64_t now = ctl_mono_ns();
     if (now >= want_ns)
         return;

@@ -834,6 +834,90 @@ static void t_pace_50_mb_s(void)
            mb, elapsed_ms, mb_s, pace_rate);
 }
 
+/* ------------------------------------------------------------ 4b. Pace on the virtual pace clock */
+
+/* pace_50_mb_s measures wall time, so it catches an unpaced rebuild only where the rebuild runs faster than the cap:
+ * on a loaded runner the fixed costs (TIERS fsync, the worker's wake, the chunk fsyncs) alone can exceed the paced
+ * time, and `rebuildfast` passed it (CI, 2026-12-05). Here the pacer's waits move a virtual clock instead of
+ * sleeping, so what the pacer held the rebuild to is read back exactly, whatever the machine's speed. */
+static void t_pace_vclock(void)
+{
+    char base[PATH_MAX], dbdir[PATH_MAX], stores[6][PATH_MAX], s0_new[PATH_MAX + 32];
+    fresh_dir("pacevclock", base, sizeof base);
+    tsdb *db = NULL;
+    setup_6store_db(base, dbdir, stores, &db);
+
+    const uint32_t pace_rate = 50;
+    const int n_objs = 8;
+    int dfd = open(dbdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dfd >= 0);
+    tiers_settings ts;
+    memset(&ts, 0, sizeof ts);
+    ts.set_mask = TSDB_TIER_SET_REBUILD_MB_S;
+    ts.rebuild_mb_s = pace_rate;
+    CHECK(tiers_append_settings(dfd, true, TIERS_VOL_ALL, &ts) == 0);
+    close(dfd);
+
+    tier *t = tier_find_by_dir(dbdir);
+    CHECK(t != NULL);
+    tierctl_wake(t);
+    CHECK(tierctl_wait_idle(t, 5000) == 0);
+
+    atomic_store(&ecgc_test_nosweep, true);
+    chunk_backend *be = tier_backend(t);
+    eng *e0 = tsdb_test_engine(db, 0);
+    CHECK(be != NULL && e0 != NULL);
+    const uint8_t *vuuid = tier_vuuid(e0);
+    CHECK(vuuid != NULL);
+    const size_t obj_len = 4u << 20;
+    uint8_t *payload = malloc(obj_len);
+    CHECK(payload != NULL);
+    for (size_t i = 0; i < obj_len; i++)
+        payload[i] = (uint8_t)((i * 131u) ^ (i >> 7));
+    chunk_geom g;
+    CHECK(chunk_geom_derive(&g, 4, 2, obj_len) == 0);
+    for (int oi = 0; oi < n_objs; oi++) {
+        uint8_t oid[16];
+        memset(oid, 0, sizeof oid);
+        oid[0] = (uint8_t)(oi + 1);
+        oid[1] = 0x5b;
+        oid[15] = (uint8_t)(oi * 7 + 3);
+        CHECK(chunk_be_put_object(be, 0, vuuid, oid, &g, 1, payload, ~0u, NULL) == 0);
+    }
+    free(payload);
+    uint64_t s0_bytes = 0;
+    int orig_chunks = count_and_scrub_store_chunks(stores[0], &s0_bytes, false);
+    CHECK(orig_chunks >= n_objs && s0_bytes >= (uint64_t)n_objs << 20);
+
+    CHECK(sh("rm -rf '%s'", stores[0]) == 0);
+    snprintf(s0_new, sizeof s0_new, "%s/st0_new", base);
+    tierctl_set_test_pace_clock(true);
+    int64_t v0 = tierctl_test_pace_clock_ns();
+    CHECK(tsdb_tier_lost(db, "s0", s0_new, TSDB_TIER_ALLOW_SHARED_DEV) == 0);
+    CHECK(tierctl_wait_idle(t, 30000) == 0);
+    CHECK(wait_store_state(t, 0, CHUNK_STORE_UP, 10000));
+    int64_t vns = tierctl_test_pace_clock_ns() - v0;
+    tierctl_set_test_pace_clock(false);
+
+    uint64_t rebuilt_bytes = 0;
+    CHECK(count_and_scrub_store_chunks(s0_new, &rebuilt_bytes, false) == orig_chunks && rebuilt_bytes == s0_bytes);
+
+    /* The pacer holds the rebuild to rebuilt_bytes / pace_rate on its own clock: all of it (an unpaced rebuild moves
+     * the clock by nothing), and not much more. */
+    double want_ms = (double)rebuilt_bytes / ((double)pace_rate * 1024.0 * 1024.0) * 1000.0;
+    double got_ms = (double)vns / 1e6;
+    if (got_ms < want_ms * 0.95 || got_ms > want_ms * 1.2)
+        fprintf(stderr, "test_tierctl: pace_vclock: %.1f MiB rebuilt in %.1f virtual ms, want %.1f ms (%u MiB/s)\n",
+                (double)rebuilt_bytes / (1024.0 * 1024.0), got_ms, want_ms, pace_rate);
+    CHECK(got_ms >= want_ms * 0.95 && got_ms <= want_ms * 1.2);
+
+    tier_put(t);
+    CHECK(tsdb_close(db) == 0);
+    atomic_store(&ecgc_test_nosweep, false);
+    printf("  pace_vclock: ok (%.1f MiB paced to %.1f virtual ms, want %.1f ms at %u MiB/s)\n",
+           (double)rebuilt_bytes / (1024.0 * 1024.0), got_ms, want_ms, pace_rate);
+}
+
 /* ------------------------------------------------------------ 5. Running writer picks up CLI tier changes */
 
 static int run_cli(const char *dbdir, char *const extra_args[])
@@ -2079,6 +2163,7 @@ int main(int argc, char **argv)
     t_power_loss_crashfs();
     t_lost_cmd_crashfs();
     t_pace_50_mb_s();
+    t_pace_vclock();
     t_live_cli_pickup();
     t_e15_lost_vs_down();
     t_add_then_lost();

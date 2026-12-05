@@ -82,6 +82,9 @@ int tierctl_lost_dir(const char *dir, const char *store, const char *replace_pat
 /* Test hooks (active only under TSDB_TEST_HOOKS). */
 void tierctl_set_poll_ms(int ms);
 void tierctl_set_rebuild_hook(void (*fn)(void *ctx, int store, uint64_t bytes_done), void *ctx);
+/* A virtual clock for the rebuild pacer: on, its waits move the clock instead of sleeping; read it back in ns. */
+void tierctl_set_test_pace_clock(bool on);
+int64_t tierctl_test_pace_clock_ns(void);
 
 enum {
     TIERCTL_MUT_NONE = 0,
