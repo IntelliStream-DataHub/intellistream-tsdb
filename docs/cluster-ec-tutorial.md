@@ -112,13 +112,14 @@ leads=$(status 1 | awk '$1 == "volume" && $4 == "archive" { print $8 }')
 echo "node $leads leads volume archive"
 build/tsdbc-bench load $D/sample.rowbinary --host 127.0.0.1 --port $(port $leads) --volume archive --conns 2
 
-# Wait until settled .ec parts appear on the leader and chunk files land on the HDD stores.
+# Wait until settled .ec parts appear on the leader and chunk files land on the HDD stores
+# (p*.ec: a settle first writes a temporary file, tmp_*.ec, and renames it once the part is committed).
 for _ in $(seq 150); do
-    [ -n "$(find $D/n$leads/nvme/v1 -name '*.ec' 2>/dev/null)" ] && break
+    [ -n "$(find $D/n$leads/nvme/v1 -name 'p*.ec' 2>/dev/null)" ] && break
     sleep 0.2
 done
 echo "settled .ec parts on leader (node $leads):"
-find $D/n$leads/nvme/v1 -name '*.ec' | sort
+find $D/n$leads/nvme/v1 -name 'p*.ec' | sort
 echo "erasure-coded chunk files across the 6 nodes:"
 find $D/n[1-6]/hdd*/chunks -name '*.chunk' | wc -l
 

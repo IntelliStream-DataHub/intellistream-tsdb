@@ -65,8 +65,12 @@ sed -e 's#^make$#: already built#' \
     -e 's#^pport() { echo 1719\$1; }#pport() { cut -d" " -f4 $D/n$1/port 2>/dev/null; }#' \
     -e 's#^port() { echo 1718\$1; }#port() { cut -d" " -f1 $D/n$1/port; }#' \
     -e "$io_rewrite" \
+    -e 's#^build/tsdbc-bench load .*$#&; : > $D/n$leads/nvme/v1/tmp_0_0.ec#' \
     -e "s#^\\(build/\\)#$B/#" \
     -e "s#\\([ <(]\\)build/#\\1$B/#g" "$scratch/block.orig" > "$scratch/block.sh"
+
+# The line above leaves a settle's temporary file in the leader's directory: the block's wait must not take it for a part.
+grep -qF 'nvme/v1/tmp_0_0.ec' "$scratch/block.sh" || fail "block has no line to plant the temporary .ec file after"
 
 ! grep -q '1718\$1\|1719\$1\|/tmp/tsdb-ec-tutorial' "$scratch/block.sh" \
     || fail "block still names a fixed port or /tmp/tsdb-ec-tutorial after rewrite"
