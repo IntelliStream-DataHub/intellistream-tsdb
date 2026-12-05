@@ -60,6 +60,7 @@ struct rtr {
     int blind; /* past the hard cap: admitting, every record counted */
     int crashed;
     uint64_t handed_ms; /* when a READY transfer lost its epoch (0: none): HANDOVER_MS of short retries */
+    int held_said;      /* drainhold: "drain held" logged (once the drain is done but for the hold) */
 };
 
 /* STATUS's counters (rtr_counts) */
@@ -242,8 +243,18 @@ void rtr_tick(struct rvol *rv)
         int ti = tr_index(rv, t->target);
         /* the commit point alone is not enough: the target may have left the ISR during the drain (test_cluster
          * transferlag; mutant transfernotarget) */
-        int done = repl_commit(rv->core) >= written && ti >= 0 &&
-                   (repl_peer_match(rv->core, ti) >= written || rtr_mutant() == RTM_NOTARGET) && !drain_held();
+        int drained = repl_commit(rv->core) >= written && ti >= 0 &&
+                      (repl_peer_match(rv->core, ti) >= written || rtr_mutant() == RTM_NOTARGET);
+        int held = drained && drain_held();
+        if (held && !t->held_said) {
+            /* the test's sign that every ISR member has the drain's end: a member stopped from now on cannot hold the
+             * commit point below it (test_cluster transferraftkill stops the Raft leader, a member, only then) */
+            t->held_said = 1;
+            say("volume %" PRIu32 ": transfer to node %" PRIu32 " at epoch %" PRIu64 ": drained at %" PRIu64
+                ", held (drainhold)",
+                rv->number, t->target, t->epoch, written);
+        }
+        int done = drained && !held;
         if (done || rtr_mutant() == RTM_NODRAIN) {
             t->state = RT_READY;
             t->end = written;

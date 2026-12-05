@@ -23235,7 +23235,10 @@ static void scen_transferkill(void)
 static void scen_transferraftkill(void)
 {
     scenario("transferraftkill");
-    for (int i = 0; i < 3; i++)
+    /* slowack on server 0: its ACKs trail its durable end by 100 ms, so at the drain's start it has not acknowledged
+     * the drain's end (on a loaded machine its ACK was merely late): the stop of server 0 must wait for the drain */
+    penv[0] = "TSDB_REPLD_TEST=drainhold,slowack";
+    for (int i = 1; i < 3; i++)
         penv[i] = "TSDB_REPLD_TEST=drainhold";
     init_transfer_wait_ms = 5000;
     struct tr_run x;
@@ -23264,12 +23267,18 @@ static void scen_transferraftkill(void)
     if (!fp || fclose(fp) != 0)
         die("write %s: %s", f, strerror(errno));
     int drains = log_count(L, ": drains (written");
+    int held = log_count(L, ", held (drainhold)");
     int readys = log_count(L, ": READY at");
     struct tr_async ta = {x.num, ids[T], 0, ""};
     pthread_t th;
     if (pthread_create(&th, NULL, tr_transfer_thread, &ta) != 0)
         die("pthread_create");
     await_log_count(L, ": drains (written", drains + 1, 30000);
+    /* server 0 is in tv's ISR: stopped before it acknowledged the drain's end (the writes up to the drain, a loaded
+     * machine, TSan) it holds the commit point below that end, and only the Raft leader it is could take it out of the
+     * ISR: the next Raft leader's CANCEL ends the drain without READY. So it is stopped once the drain is done but for
+     * the hold. */
+    await_log_count(L, ", held (drainhold)", held + 1, 30000);
     pause_server(0, 1);
     if (unlink(f) != 0)
         die("unlink %s: %s", f, strerror(errno));
