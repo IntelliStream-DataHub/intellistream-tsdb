@@ -3902,25 +3902,29 @@ static void rs_follower_after(size_t want)
     rs_follower = NULL;
 }
 
-/* (4)'s renames: listed parts go missing in turn, key 3's and key 4's, one at least at every instant (the next goes
- * before the last comes back), every 30 ms, for 20 s at most or until stopped. Starts with key 3's missing. */
+/* (4)'s renames: listed parts go missing in turn, key 3's and key 4's, one at every attempt of the open, from the open's
+ * own thread (follow_test_gone_hook: between two attempts, never inside one, where a timer's toggle let an attempt find
+ * each part at its own moment), for 20 s at most. Starts with key 3's missing; ends with one of them missing. */
 static struct {
     char from[2][PATH_MAX + 320], to[2][PATH_MAX + 320];
-    atomic_int stop;
+    int cur; /* the one aside */
+    int64_t t0;
+    int toggles;
 } rs_tog;
+extern void (*_Atomic follow_test_gone_hook)(const char *name);
 
-static void *rs_toggler(void *arg)
+static void rs_gone_hook(const char *name)
 {
-    (void)arg;
-    int cur = 0; /* the one aside */
-    for (int k = 0; k < 666 && !atomic_load(&rs_tog.stop); k++) {
-        usleep(30000);
-        int nxt = 1 - cur;
-        if (rename(rs_tog.from[nxt], rs_tog.to[nxt]) != 0 || rename(rs_tog.to[cur], rs_tog.from[cur]) != 0)
-            break; /* the test's checks of the names afterwards find it */
-        cur = nxt;
-    }
-    return NULL;
+    (void)name;
+    if (!rs_tog.t0)
+        rs_tog.t0 = eng_mono_ms();
+    if (eng_mono_ms() - rs_tog.t0 > 20000)
+        return; /* one stays missing: the patience runs from here on even where each name started it again */
+    int nxt = 1 - rs_tog.cur;
+    if (rename(rs_tog.from[nxt], rs_tog.to[nxt]) != 0 || rename(rs_tog.to[rs_tog.cur], rs_tog.from[rs_tog.cur]) != 0)
+        return; /* the test's checks of the names afterwards find it */
+    rs_tog.cur = nxt;
+    rs_tog.toggles++;
 }
 
 /* A read-only open (plain or a follower's) beside a writer whose settle swap, or re-encode swap, has renamed its
@@ -4084,22 +4088,21 @@ static void t_rosettle(void)
         snprintf(rs_tog.to[0], sizeof rs_tog.to[0], "%s", to);
         snprintf(rs_tog.from[1], sizeof rs_tog.from[1], "%s/%s", dir, gone4);
         snprintf(rs_tog.to[1], sizeof rs_tog.to[1], "%s/aside_%s", base, gone4);
-        atomic_store(&rs_tog.stop, 0);
+        rs_tog.cur = 0;
+        rs_tog.t0 = 0;
+        rs_tog.toggles = 0;
         CHECK(rename(rs_tog.from[0], rs_tog.to[0]) == 0); /* the first missing: key 3's */
-        pthread_t tt;
-        bool started = pthread_create(&tt, NULL, rs_toggler, NULL) == 0;
-        CHECK(started);
+        atomic_store(&follow_test_gone_hook, rs_gone_hook);
         cap_begin();
         int64_t t2 = eng_mono_ms();
         tsdb *bad2 = NULL;
         int rc2 = tsdb_open(dir, &o2, &bad2);
         int64_t waited2 = eng_mono_ms() - t2;
-        atomic_store(&rs_tog.stop, 1);
-        if (started)
-            pthread_join(tt, NULL);
+        atomic_store(&follow_test_gone_hook, NULL);
         const char *err2 = cap_end();
         CHECK(rc2 != 0 && waited2 < 10000); /* one patience (2 s), not as long as it lasts (20 s) */
         CHECK(strstr(err2, "missing") != NULL);
+        CHECK(rs_tog.toggles >= 2); /* the missing part changed: the patience ran across names */
         if (bad2)
             tsdb_close(bad2);
         for (int i = 0; i < 2; i++) /* both back where they were */

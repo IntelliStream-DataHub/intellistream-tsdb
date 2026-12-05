@@ -358,6 +358,10 @@ static int cmp_part_order(const void *x, const void *y)
  * part under no name is taken for a newer MANIFEST to come, for as long as it lasts, and an open returns with no view;
  * 5 = rogonereset: the patience for a missing part starts again at every other name that goes missing). */
 int follow_test_mutant;
+/* tests/test_tier.c rosettle (4): called on the reader's thread at each attempt that misses a listed part, before it
+ * is judged, so the test changes which part is missing between two attempts, never inside one (a toggle on a timer
+ * let a slow attempt find each part at its own moment, and the open succeeded: TSan on 4 busy CPUs, 2026-12-05) */
+void (*_Atomic follow_test_gone_hook)(const char *name);
 
 /* Opens a part by the name MANIFEST lists or, when the writer renamed it after publishing that MANIFEST and before
  * publishing the next, by the name it took (the same file, the same rows): retired_ (a merge, a drop) or settled_ (a
@@ -677,6 +681,9 @@ static void series_gap_note(eng *db, uint32_t nser, uint32_t need, int64_t now)
  * refresh_lock. */
 static int follow_part_gone(eng *db, const char *name)
 {
+    void (*hook)(const char *) = atomic_load(&follow_test_gone_hook);
+    if (hook)
+        hook(name);
     if (follow_test_mutant == 4)
         return TSDB_ERR_STOPPED; /* planted (roemptyview): taken for a newer MANIFEST, however long it lasts */
     int64_t now = mono_ms();
