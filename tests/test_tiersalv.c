@@ -29,6 +29,7 @@
 #include "ecswap.h"
 #include "internal.h"
 #include "tier.h"
+#include "tier_settle_all.h"
 #include "tierctl.h"
 #include "tiers.h"
 #include "tiersalv.h"
@@ -90,6 +91,21 @@ static int sh(const char *fmt, ...)
         return -1;
     int st = system(cmd);
     return (st >= 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : -1;
+}
+
+/* --mutant noquiet (the test's own planted bug): the tier's settle thread polls every 5 ms instead of staying
+ * asleep and every flush is followed by a nap, so the thread settles each part before the case's next step: a case
+ * that expects a young part to stay .part, or only the heavy parts settled, must fail (a loaded machine does it too) */
+static bool noquiet;
+
+static int flush_t(tsdb *db)
+{
+    int rc = tsdb_flush(db);
+    if (noquiet) {
+        struct timespec nap = {0, 30 * 1000000L};
+        nanosleep(&nap, NULL);
+    }
+    return rc;
 }
 
 static void fresh_dir(const char *tag, char *out, size_t cap)
@@ -378,6 +394,8 @@ static void setup_6store_db(const char *base, char dbdir[PATH_MAX], char stores[
 
     tierctl_set_poll_ms(50);
     CHECK(tsdb_open(dbdir, &o, out_db) == 0 && *out_db);
+    if (*out_db && !noquiet)
+        tier_settle_stop(*out_db);
 }
 
 static void declare_stores_lost(const char *dbdir, tier *t, const int *indices, size_t n)
@@ -457,9 +475,9 @@ static void case_e15_and_salvage(void)
     write_f64_varied(db, s1, 0, 1000, 20000, 100.0);
     write_f64_varied(db, s0, day_ms, 1000, 20000, 20.0);
     write_f64_varied(db, s1, day_ms, 1000, 20000, 200.0);
-    CHECK(tsdb_flush(db) == 0);
-    size_t nset = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &nset) == 0 && nset >= 2);
+    CHECK(flush_t(db) == 0);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, 2, &have) == 0);
     int p0_ec = count_names(dbdir, "p0_", ".ec");
     int p1_ec = count_names(dbdir, "p1_", ".ec");
     CHECK(p0_ec >= 1 && p1_ec >= 1);
@@ -468,7 +486,7 @@ static void case_e15_and_salvage(void)
     /* Write a young .part in partition 0 ABOVE the settled .ec object (must survive salvage untouched!). */
     write_f64(db, s0, 40000000LL, 1000, 10, 5000.0);
     write_f64(db, s1, 40000000LL, 1000, 10, 6000.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     CHECK(count_names(dbdir, "p0_", ".part") == 1);
 
     int chunks_before = count_store_chunks(stores[3]) + count_store_chunks(stores[4]) + count_store_chunks(stores[5]);
@@ -646,10 +664,10 @@ static void case_latest_and_warmer(void)
      * tombstone loop when both partition 0 .ec parts are retired together). */
     write_f64(db, s_older, 1000, 1000, 5, 11.0);
     write_f64_varied(db, s_tomb, 1000, 1000, 40000, 22.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     CHECK(tsdb_delete_range(db, s_tomb, 1000, 50000000LL) == 0);
     write_f64_varied(db, s_only, 0, 1000, 40000, 12.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     merge_last_two_in_partition(db, 0);
 
     /* Partition 1 (settled into .ec): heavy varied payload -> k'=4, m=2 across all 6 stores. */
@@ -658,9 +676,9 @@ static void case_latest_and_warmer(void)
     write_f64_varied(db, s_young, day_ms, 1000, 20000, 55.0);
     /* For s_race: two non-null rows in partition 1's .ec part. */
     write_f64(db, s_race, day_ms + 1000, 1000, 2, 123.0);
-    CHECK(tsdb_flush(db) == 0);
-    size_t nset = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &nset) == 0 && nset >= 2);
+    CHECK(flush_t(db) == 0);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, 2, &have) == 0);
     remove_settled_files(dbdir);
 
     /* Now write young .parts AFTER settle so they remain local .part files (not .ec):
@@ -668,7 +686,7 @@ static void case_latest_and_warmer(void)
      * - s_young gets a surviving row in partition 1 ABOVE the lost .ec! */
     write_f64(db, s_older, 50000, 1000, 3, 77.0);
     write_f64(db, s_young, day_ms + 40000000LL, 1000, 5, 888.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
 
     /* Drain any earlier warmer work (e.g. from s_tomb's delete) so ONLY s_race triggers race_hook below. */
     wait_warmer_settled(db, 10000);
@@ -685,7 +703,7 @@ static void case_latest_and_warmer(void)
     uint8_t valid0 = 0;
     tsdb_values ncol = {.type = TSDB_FLOAT64, .values = &dummy, .valid = &valid0};
     CHECK(tsdb_insert_values(db, &s_race, &null_ts, &ncol, 1) == 0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
 
     /* Wait until warmer pauses right before storing the pre-salvage value from partition 1's .ec part. */
     pthread_mutex_lock(&rctx.mu);
@@ -954,19 +972,19 @@ static void case_crashfs_sweep(void)
      * plus ONE surviving young .part above them! */
     write_f64_varied(db, s0, 0, 1000, 20000, 1.0);
     write_f64_varied(db, s1, 0, 1000, 20000, 2.0);
-    CHECK(tsdb_flush(db) == 0);
-    size_t nset = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &nset) == 0 && nset >= 1);
+    CHECK(flush_t(db) == 0);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, 1, &have) == 0);
 
     write_f64_varied(db, s0, 20000000LL, 1000, 20000, 3.0);
     write_f64_varied(db, s1, 20000000LL, 1000, 20000, 4.0);
-    CHECK(tsdb_flush(db) == 0);
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &nset) == 0 && nset >= 1);
+    CHECK(flush_t(db) == 0);
+    CHECK(tier_settle_all(db, pick_all, NULL, 2, &have) == 0); /* the first one and this */
 
     /* Young .part above both .ec parts */
     write_f64(db, s0, 50000000LL, 1000, 8, 900.0);
     write_f64(db, s1, 50000000LL, 1000, 8, 950.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     int orig_ec = count_names(dbdir, "p0_", ".ec");
     CHECK(orig_ec >= 2 && count_names(dbdir, "p0_", ".part") == 1);
 
@@ -1064,9 +1082,9 @@ static void case_small_k_selective(void)
     const int nparts = 24;
     for (int p = 0; p < nparts; p++)
         write_f64(db, s0, (int64_t)p * day_ms, 1000, 5, (double)(p * 100));
-    CHECK(tsdb_flush(db) == 0);
-    size_t nset = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &nset) == 0 && nset == (size_t)nparts);
+    CHECK(flush_t(db) == 0);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, (size_t)nparts, &have) == 0 && have == (size_t)nparts);
     remove_settled_files(dbdir);
 
     tier *t = tier_find_by_dir(dbdir);
@@ -1130,12 +1148,12 @@ static void case_cli_salvage(void)
     CHECK(tsdb_series_create(db, "cli_s1", TSDB_FLOAT64, NULL, &s1) == 0);
     write_f64_varied(db, s0, 0, 1000, 20000, 1.0);
     write_f64_varied(db, s1, 0, 1000, 20000, 2.0);
-    CHECK(tsdb_flush(db) == 0);
-    size_t nset = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &nset) == 0 && nset >= 1);
+    CHECK(flush_t(db) == 0);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, 1, &have) == 0);
     /* Add young part above .ec */
     write_f64(db, s0, 40000000LL, 1000, 5, 777.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     int p0_ec = count_names(dbdir, "p0_", ".ec");
     CHECK(p0_ec >= 1);
     CHECK(tsdb_close(db) == 0);
@@ -1208,9 +1226,9 @@ static void case_settled_restore(void)
     write_f64_varied(db, s1, 0, 1000, 20000, 20.0);
     write_f64_varied(db, s0, day_ms, 1000, 20000, 30.0);
     write_f64_varied(db, s1, day_ms, 1000, 20000, 40.0);
-    CHECK(tsdb_flush(db) == 0);
-    size_t nset = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &nset) == 0 && nset >= 2);
+    CHECK(flush_t(db) == 0);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, 2, &have) == 0);
     CHECK(count_names(dbdir, "settled_p0_", ".part") >= 1);
     CHECK(count_names(dbdir, "settled_p1_", ".part") >= 1);
 
@@ -1281,31 +1299,31 @@ static void case_shadow_refusal(void)
      * BOTH tombstone deleting [1500, 2500) AND 40k filler rows (settled into a 4+2 .ec). Retiring the .ec would
      * resurrect ts=2000 -> MUST be refused! */
     write_f64(db, s_del, 1000, 1000, 3, 10.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     CHECK(tsdb_delete_range(db, s_del, 1500, 2500) == 0);
     write_f64_varied(db, s_fill, 0, 1000, 40000, 1.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     merge_last_two_in_partition(db, 0);
 
     /* Partition 1: lower-block local .part with s_ov(day_ms + 1000) = 111.0, then higher-block .ec overwriting
      * s_ov(day_ms + 1000) = 222.0. Retiring the .ec would resurrect 111.0 -> MUST be refused! */
     write_f64(db, s_ov, day_ms + 1000, 1000, 1, 111.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     write_f64(db, s_ov, day_ms + 1000, 1000, 1, 222.0);
     write_f64_varied(db, s_fill, day_ms, 1000, 40000, 2.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
 
     /* Partition 2: lower-block local .part with s_disj at [1000..5000], then higher-block .ec with s_disj at
      * disjoint timestamps [20000000..]. Retiring the .ec cannot resurrect anything -> MUST succeed! */
     write_f64(db, s_disj, 2 * day_ms + 1000, 1000, 5, 30.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
     write_f64(db, s_disj, 2 * day_ms + 20000000LL, 1000, 5, 40.0);
     write_f64_varied(db, s_fill, 2 * day_ms, 1000, 40000, 3.0);
-    CHECK(tsdb_flush(db) == 0);
+    CHECK(flush_t(db) == 0);
 
     /* Settle ONLY the heavy higher-block parts (rows >= 10000), leaving all 3 lower-block parts local. */
-    size_t nset = 0;
-    CHECK(tsdb_test_settle(db, pick_heavy, NULL, &nset) == 0 && nset == 3);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_heavy, NULL, 3, &have) == 0 && have == 3);
     CHECK(count_names(dbdir, "p0_", ".part") == 1 && count_names(dbdir, "p0_", ".ec") == 1);
     CHECK(count_names(dbdir, "p1_", ".part") == 1 && count_names(dbdir, "p1_", ".ec") == 1);
     CHECK(count_names(dbdir, "p2_", ".part") == 1 && count_names(dbdir, "p2_", ".ec") == 1);
@@ -1367,9 +1385,9 @@ static void case_cli_extra_volume(void)
     CHECK(tsdb_series_create(db, "cv_v1", TSDB_FLOAT64, v1dir, &s_v1) == 0);
     write_f64_varied(db, s_root, 0, 1000, 40000, 1.0);
     write_f64_varied(db, s_v1, 0, 1000, 40000, 2.0);
-    CHECK(tsdb_flush(db) == 0);
-    size_t nset = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &nset) == 0 && nset == 2);
+    CHECK(flush_t(db) == 0);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, 2, &have) == 0 && have == 2);
     CHECK(count_names(dbdir, "p0_", ".ec") == 1);
     CHECK(count_names(v1dir, "p0_", ".ec") == 1);
     CHECK(tsdb_close(db) == 0);
@@ -1441,6 +1459,10 @@ int main(int argc, char **argv)
             quick = true;
         } else if (strcmp(argv[i], "--mutant") == 0 && i + 1 < argc) {
             mut_name = argv[++i];
+            if (strcmp(mut_name, "noquiet") == 0) {
+                noquiet = true;
+                continue;
+            }
             int m = tiersalv_mutant_parse(mut_name);
             if (m < 0) {
                 fprintf(stderr, "test_tiersalv: unknown mutant '%s'\n", mut_name);
@@ -1467,6 +1489,12 @@ int main(int argc, char **argv)
     CHECK(sh("rm -rf '%s' && mkdir -p '%s'", S, S) == 0);
 
     printf("test_tiersalv (mutant=%s%s):\n", mut_name, quick ? ", quick" : "");
+    /* Every case settles by hand and several expect the young parts written after that to stay .part, or only the heavy
+     * parts settled (shadow_refusal): the tier's own settle thread, which settles every part of an old key at its next
+     * poll, stays asleep for the whole run (before any tsdb_open: tests/tier_settle_all.h). */
+    int prev_poll = tier_settle_quiet();
+    if (noquiet)
+        atomic_store(&settle_poll_ms, 5);
     case_e15_and_salvage();
     case_latest_and_warmer();
     case_recover_hand();
@@ -1476,6 +1504,7 @@ int main(int argc, char **argv)
     case_settled_restore();
     case_shadow_refusal();
     case_cli_extra_volume();
+    tier_settle_unquiet(prev_poll);
 
     CHECK(sh("rm -rf '%s'", S) == 0);
     printf("test_tiersalv: ok\n");

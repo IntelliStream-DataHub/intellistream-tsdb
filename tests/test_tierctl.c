@@ -15,6 +15,7 @@
 #include "ecpart.h"
 #include "internal.h"
 #include "settle.h"
+#include "tier_settle_all.h"
 #include "tier.h"
 #include "tierctl.h"
 #include "tiers.h"
@@ -241,9 +242,8 @@ static void populate_and_settle(tsdb *db, int nparts, int rows_per_part, tsdb_si
     free(ts);
     free(va);
     free(vb);
-    size_t settled = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &settled) == 0);
-    CHECK(settled >= (size_t)nparts);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, (size_t)nparts, &have) == 0);
     *s0_out = s0;
     *s1_out = s1;
 }
@@ -392,8 +392,8 @@ static int populate_and_settle_on_store(tsdb *db, int min_parts, int rows_per_pa
             CHECK(tsdb_insert_series_values(db, s1, ts, &val_b, (size_t)rows_per_part) == 0);
             CHECK(tsdb_flush(db) == 0);
         }
-        size_t settled = 0;
-        CHECK(tsdb_test_settle(db, pick_all, NULL, &settled) == 0);
+        size_t have = 0;
+        CHECK(tier_settle_all(db, pick_all, NULL, (size_t)nparts, &have) == 0);
         if (count_and_scrub_store_chunks(target_store, NULL, false) >= min_chunks)
             break;
     }
@@ -1213,8 +1213,8 @@ static void t_add_then_lost(void)
     free(ts);
     free(va);
     free(vb);
-    size_t settled = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &settled) == 0 && settled >= 4);
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, 6 + 4, &have) == 0); /* the 6 settled days above, and these 4 */
 
     /* Record exact chunk count & bytes on store 2 BEFORE losing it (mix of N=6 and N=7 objects!). */
     uint64_t orig_bytes = 0;

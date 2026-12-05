@@ -6,7 +6,10 @@
  * read-only follower skip, tier status (text + JSON), Prometheus /metrics, and mutants `scrubnorepair` and
  * `scrubnopace` (docs/design-cluster-data.md E25, §15.7; PLAN.md D12, D20).
  *
- *   ./build/test_tierscrub [--mutant scrubnorepair|scrubnopace] [scratch dir]
+ *   ./build/test_tierscrub [--mutant scrubnorepair|scrubnopace|settleoldcheck] [scratch dir]
+ *
+ * `settleoldcheck` is the test's own planted bug: the settle_race case with the check the tests used to make (the count
+ * tsdb_test_settle returns, which falls short when the tier's settle thread settled parts first); it must fail.
  */
 #define _GNU_SOURCE
 #include "chunk.h"
@@ -20,6 +23,7 @@
 #include "tier.h"
 #include "tierctl.h"
 #include "tiers.h"
+#include "tier_settle_all.h"
 #include "tierscrub.h"
 #include "tsdb.h"
 
@@ -185,8 +189,29 @@ static int f64_collect_cb(void *vctx, const int64_t *ts, const tsdb_values *valu
     return 0;
 }
 
+/* settle_race: the tier's settle thread polls every 5 ms and each flush is followed by a nap, so the thread settles
+ * the parts while the test is still inserting (what a loaded machine does by itself); see tests/tier_settle_all.h */
+static bool slow_flush;
+/* --mutant settleoldcheck: the check the tests had (the count tsdb_test_settle itself returns): settle_race must fail */
+static bool settle_old_check;
+
+/* Settles every part by hand and requires them all listed as .ec: `already` .ec parts the database held before (the
+ * helper counts across all volumes and series) and nparts new ones, one per flush. */
+static void settle_all_parts(tsdb *db, size_t already, int nparts)
+{
+    if (settle_old_check) {
+        size_t settled = 0;
+        CHECK(tsdb_test_settle(db, pick_all, NULL, &settled) == 0);
+        CHECK(settled >= (size_t)nparts);
+        return;
+    }
+    size_t have = 0;
+    CHECK(tier_settle_all(db, pick_all, NULL, already + (size_t)nparts, &have) == 0);
+}
+
 static void insert_and_settle(tsdb *db, tsdb_sid sid, int nparts, int rows_per_part)
 {
+    size_t inflight = 0, already = tier_settle_count_ec(db, pick_all, NULL, &inflight);
     int64_t *ts = malloc((size_t)rows_per_part * sizeof *ts);
     double *vs = malloc((size_t)rows_per_part * sizeof *vs);
     CHECK(ts != NULL && vs != NULL);
@@ -199,13 +224,15 @@ static void insert_and_settle(tsdb *db, tsdb_sid sid, int nparts, int rows_per_p
         tsdb_values val = {.type = TSDB_FLOAT64, .values = vs, .valid = NULL};
         CHECK(tsdb_insert_series_values(db, sid, ts, &val, (size_t)rows_per_part) == 0);
         CHECK(tsdb_flush(db) == 0);
+        if (slow_flush) {
+            struct timespec nap = {0, 30 * 1000000L};
+            nanosleep(&nap, NULL);
+        }
     }
     free(ts);
     free(vs);
 
-    size_t settled = 0;
-    CHECK(tsdb_test_settle(db, pick_all, NULL, &settled) == 0);
-    CHECK(settled >= (size_t)nparts);
+    settle_all_parts(db, already, nparts);
 }
 
 static void verify_all_rows(tsdb *db, tsdb_sid sid, int nparts, int rows_per_part)
@@ -1501,6 +1528,40 @@ static void test_unavailable_peer_counts_and_logs(void)
     printf("test_tierscrub: unavailable_peer_counts_and_logs ok\n");
 }
 
+/* ---------------------------------------------------------------- settle_race: the thread settles first */
+static void test_settle_race(void)
+{
+    reset_test_hooks();
+    char base[PATH_MAX], dbdir[PATH_MAX], stores[6][PATH_MAX];
+    fresh_dir("settle_race", base, sizeof base);
+    tierscrub_set_test_pause(true);
+    tierscrub_set_test_opts(50, 0, 1);
+
+    int prev_poll = atomic_exchange(&settle_poll_ms, 5);
+    slow_flush = true;
+    tsdb *db = NULL;
+    setup_6store_db(base, dbdir, stores, &db);
+    tsdb_sid sid = 0;
+    CHECK(tsdb_series_create(db, "race.s0", TSDB_FLOAT64, NULL, &sid) == 0);
+    insert_and_settle(db, sid, 5, 20000);
+    /* a second call in the same database: its want counts the five .ec parts of the first, or it would pass at once */
+    tsdb_sid sid2 = 0;
+    CHECK(tsdb_series_create(db, "race.s1", TSDB_FLOAT64, NULL, &sid2) == 0);
+    insert_and_settle(db, sid2, 3, 20000);
+    slow_flush = false;
+    atomic_store(&settle_poll_ms, prev_poll);
+
+    /* however the parts were settled, all eight are listed as .ec now, and every row reads back */
+    eng *e = tsdb_test_engine(db, 0);
+    ec_info ecs[16];
+    CHECK(list_live_ec(e, ecs, 16) == 8);
+    verify_all_rows(db, sid, 5, 20000);
+    verify_all_rows(db, sid2, 3, 20000);
+    CHECK(tsdb_close(db) == 0);
+    reset_test_hooks();
+    printf("test_tierscrub: settle_race ok\n");
+}
+
 #endif /* TSDB_EC */
 
 int main(int argc, char **argv)
@@ -1519,6 +1580,10 @@ int main(int argc, char **argv)
     printf("test_tierscrub: skipped (NO_EC=1)\n");
     return 0;
 #else
+    if (mutant_name && strcmp(mutant_name, "settleoldcheck") == 0) {
+        settle_old_check = true;
+        mutant_name = NULL; /* a test mutant, not one of tierscrub.c's */
+    }
     if (mutant_name) {
         int m = tierscrub_mutant_parse(mutant_name);
         if (m < 0) {
@@ -1546,6 +1611,11 @@ int main(int argc, char **argv)
     if (sh("rm -rf '%s' && mkdir -p '%s'", S, S) != 0)
         return 2;
 
+    if (settle_old_check) { /* the one case that plants it: settle_race */
+        test_settle_race();
+        sh("rm -rf '%s'", S);
+        return fails != 0;
+    }
     test_data_and_parity_rot();
     if (mutant_name && strcmp(mutant_name, "scrubnorepair") == 0) {
         /* Early exit once scrubnorepair has been exercised (faster mutant loop). */
@@ -1557,6 +1627,7 @@ int main(int argc, char **argv)
         sh("rm -rf '%s'", S);
         return fails != 0;
     }
+    test_settle_race();
     test_single_copy_report_only();
     test_nonlive_not_repaired();
     test_midpass_gc_no_false_damage();

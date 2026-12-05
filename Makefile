@@ -718,9 +718,9 @@ test-units-b6:
 	./$(B)/test_tierctl $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_tierctl --list "lostnoreplace rebuildfast shrinkearly" -- ./$(B)/test_tierctl --mutant @M@ @D@) # r15-lost + r15-shrink planted bugs must fail it
 	./$(B)/test_tiersalv $(SCRATCH)
-	$(if $(EC_OBJ),$(MUT) --name test_tiersalv --list "salvagedown salvagelatest" -- ./$(B)/test_tiersalv --quick --mutant @M@ @D@) # r15-salvage planted bugs must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_tiersalv --list "salvagedown salvagelatest noquiet" -- ./$(B)/test_tiersalv --quick --mutant @M@ @D@) # r15-salvage planted bugs must fail it
 	./$(B)/test_tierscrub $(SCRATCH)
-	$(if $(EC_OBJ),$(MUT) --name test_tierscrub --list "scrubnorepair scrubnopace" -- ./$(B)/test_tierscrub --mutant @M@ @D@) # r15-scrub planted bugs must fail it
+	$(if $(EC_OBJ),$(MUT) --name test_tierscrub --list "scrubnorepair scrubnopace settleoldcheck" -- ./$(B)/test_tierscrub --mutant @M@ @D@) # r15-scrub planted bugs must fail it
 	$(if $(filter x86_64,$(shell uname -m)),test "$$($(MAKE) -s --no-print-directory NO_EC=0 print-ec)" = ec && test "$$($(MAKE) -s --no-print-directory NO_EC=1 print-ec)" = noec) # only NO_EC=1 turns the codec off
 	$(if $(EC_OBJ),$(MUT) --name test_chunk_heal --list "heal_noverify heal_epoch0 replace_late open_busy_down open_id_up heal_kminus1 heal_resurrect heal_count_target settle_up_always" -- ./$(B)/test_chunk_heal --quick --mutant @M@ @D@) # each planted bug must fail it
 test-units-b7:
@@ -1525,11 +1525,11 @@ tierctl-mutants: $(B)/test_tierctl $(B)/tsdb $(CRASHFS_SO)
 
 # Tier salvage past m LOST stores mutants (src/tiersalv.c, src/ecswap.c, src/ltab.c, tests/test_tiersalv.c)
 tiersalv-mutants: $(B)/test_tiersalv $(CRASHFS_SO)
-	$(if $(EC_OBJ),$(MUT) --name test_tiersalv --list "salvagedown salvagelatest" -- ./$(B)/test_tiersalv --quick --mutant @M@ @D@)
+	$(if $(EC_OBJ),$(MUT) --name test_tiersalv --list "salvagedown salvagelatest noquiet" -- ./$(B)/test_tiersalv --quick --mutant @M@ @D@)
 
 # Tier background chunk scrub and repair mutants (src/tierscrub.c, tests/test_tierscrub.c)
 tierscrub-mutants: $(B)/test_tierscrub $(B)/tsdb $(B)/tsdbd
-	$(if $(EC_OBJ),$(MUT) --name test_tierscrub --list "scrubnorepair scrubnopace" -- ./$(B)/test_tierscrub --mutant @M@ @D@)
+	$(if $(EC_OBJ),$(MUT) --name test_tierscrub --list "scrubnorepair scrubnopace settleoldcheck" -- ./$(B)/test_tierscrub --mutant @M@ @D@)
 
 # R15 settle policy mutants (src/ecpolicy.c, src/settle.c, tests/test_settle.c)
 settle-policy-mutants: $(B)/test_settle
@@ -2063,15 +2063,15 @@ $(B)/test_tier: tests/test_tier.c tests/outagefs_ctl.h src/internal.h src/ecgc.h
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 # r15-lost: tier worker, TIERS re-read, paced replacement rebuild, kill/crashfs resume, E15 LOST vs DOWN; mutants must fail
-$(B)/test_tierctl: tests/test_tierctl.c src/internal.h src/ecgc.h src/eccache.h src/tier.h src/tierctl.h src/tiers.h src/chunk.h src/chunk_priv.h $(LIB) $(CRASHFS_SO)
+$(B)/test_tierctl: tests/test_tierctl.c tests/tier_settle_all.h src/internal.h src/ecgc.h src/eccache.h src/tier.h src/tierctl.h src/tiers.h src/chunk.h src/chunk_priv.h $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 # r15-salvage: tier salvage past m LOST stores, intent v5 X lines & crashfs recovery, ltab/warmer/stats; mutants must fail
-$(B)/test_tiersalv: tests/test_tiersalv.c src/internal.h src/ecgc.h src/eccache.h src/ecpart.h src/ecswap.h src/tier.h src/tierctl.h src/tiersalv.h src/tiers.h src/chunk.h src/chunk_priv.h $(LIB) $(CRASHFS_SO)
+$(B)/test_tiersalv: tests/test_tiersalv.c tests/tier_settle_all.h src/internal.h src/ecgc.h src/eccache.h src/ecpart.h src/ecswap.h src/tier.h src/tierctl.h src/tiersalv.h src/tiers.h src/chunk.h src/chunk_priv.h $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 # r15-scrub: single-server tier chunk scrub & repair, persisted cursor, single-copy report-only, pacing, rebuild-yield; mutants must fail
-$(B)/test_tierscrub: tests/test_tierscrub.c tests/harness.h src/internal.h src/ecgc.h src/eccache.h src/ecpart.h src/tier.h src/tierctl.h src/tierscrub.h src/tiers.h src/chunk.h src/chunk_priv.h $(LIB)
+$(B)/test_tierscrub: tests/test_tierscrub.c tests/tier_settle_all.h tests/harness.h src/internal.h src/ecgc.h src/eccache.h src/ecpart.h src/tier.h src/tierctl.h src/tierscrub.h src/tiers.h src/chunk.h src/chunk_priv.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 # the chunk server through a fake link and two real peerlinks: puts, reads, fences, unsure stores, store binding, power
