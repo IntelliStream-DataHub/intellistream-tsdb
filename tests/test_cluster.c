@@ -34675,10 +34675,15 @@ static void scen_diskout(void)
     char hex_h0[33], hex_h1[33], hex_h0_new[33];
     chunk_oid_hex(dm_h0.store_id, hex_h0);
     chunk_oid_hex(dm_h1.store_id, hex_h1);
+    /* Wait for node 0's HBS_DISKS heartbeat to report h0 OUT with draining=0 before replacing without --force. */
     snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --secret-file %s", p0, ids[0], hex_h0,
              secret_path);
-    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked destroyed for replacement"))
-        die("diskout: disk replace failed:\n%s", out);
+    for (uint64_t t0 = now_ms();; usleep(250000)) {
+        if (cli_run(args, NULL, out, sizeof out) == 0 && strstr(out, "marked destroyed for replacement"))
+            break;
+        if (!strstr(out, "is still ") || now_ms() - t0 > 30000)
+            die("diskout: disk replace failed:\n%s", out);
+    }
     for (uint64_t t0 = now_ms(); disk_meta_state(0, ids[0], dm_h0.store_id) != META_STORE_DESTROYED; usleep(100000))
         if (now_ms() - t0 > 15000)
             die("diskout: old h0 did not become META_STORE_DESTROYED");
@@ -34881,8 +34886,12 @@ static void scen_diskout(void)
      * target_vol's log replica must be set aside from the newly-HDD disk and rebuilt onto the fresh NVMe. */
     snprintf(args, sizeof args, "cluster disk replace %s %" PRIu32 " %s --secret-file %s", p0, ids[0], hex_nv,
              secret_path);
-    if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked destroyed for replacement"))
-        die("diskout: disk replace fast disk failed:\n%s", out);
+    for (uint64_t t0 = now_ms();; usleep(250000)) {
+        if (cli_run(args, NULL, out, sizeof out) == 0 && strstr(out, "marked destroyed for replacement"))
+            break;
+        if (!strstr(out, "is still ") || now_ms() - t0 > 30000)
+            die("diskout: disk replace fast disk failed:\n%s", out);
+    }
     for (uint64_t t0 = now_ms(); disk_meta_state(0, ids[0], nv_old_sid) != META_STORE_DESTROYED; usleep(100000))
         if (now_ms() - t0 > 15000)
             die("diskout: old NVMe did not become META_STORE_DESTROYED");
