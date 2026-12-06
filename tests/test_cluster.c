@@ -885,6 +885,7 @@ static uint32_t init_isr_lag_ms; /* nonzero: INIT's isr_lag_ms */
 static uint32_t init_rebuild_mb_s, init_rebuild_max; /* nonzero: INIT's rebuild_mb_s, rebuild_max */
 
 static uint32_t init_transfer_wait_ms, init_leader_balance_s; /* r4-transfer's scenarios (0: the default) */
+static int init_balance_off; /* nonzero: INIT with balance=0 so automatic balancing does not race a scenario */
 
 /* INIT on server i with fast timings (down after 1.5 s, a dead voter replaced after replace_s); it leads */
 static void init_mode(int i, uint32_t replace_s, int mode)
@@ -928,6 +929,8 @@ static void init_mode(int i, uint32_t replace_s, int mode)
         s.voters = init_voters;
     if (init_disk_stall_s)
         s.disk_stall_s = init_disk_stall_s;
+    if (init_balance_off)
+        s.balance = 0;
     if (init_r4_set) {
         s.rebuild_mb_s = 300;
         s.rebuild_max = 3;
@@ -19046,6 +19049,26 @@ static int redund_raft_leader(int n)
     return -1;
 }
 
+static int redund_vol_has_move(const struct meta_volume *mv)
+{
+    if (!mv)
+        return 0;
+    for (uint32_t k = 0; k < mv->nrep; k++)
+        if (mv->rep[k].learner || mv->rep[k].replaces)
+            return 1;
+    return 0;
+}
+
+static int redund_start_transient(int rc, const char *why)
+{
+    if (rc == CLUSTER_ERR_NOTLEADER || rc == CLUSTER_ERR_RETRY)
+        return 1;
+    /* Defense-in-depth if a REPLICA_ADD with `replaces` is ever in flight when a conversion starts. */
+    if (rc == META_ERR_STATE && why && strstr(why, "replica move or learner in flight"))
+        return 1;
+    return 0;
+}
+
 static void redund_arm_crash(int n, const char *vol_name, const char *cp_name, const char *trig_path,
                              char penv_buf[7][4 * PATH_MAX + 512], char xa[7][PATH_MAX + 256])
 {
@@ -19074,25 +19097,35 @@ static void redund_arm_crash(int n, const char *vol_name, const char *cp_name, c
                      "TSDB_ECGC_TEST=poll_ms=200,lifetime_s=2 TSDB_CLUSTER_TEST=versions_mixed_file=1");
         penv[s] = penv_buf[s];
         restart_xargs(s, xa[s]);
-        /* Wait until restarted voter is UP and (if a replica of vol_name) back in ISR before moving to next voter. */
+        /* Wait until restarted voter is UP and (if a replica of vol_name) back in ISR with no move in flight. */
         int probe = (s == 0) ? 1 : 0;
         for (uint64_t t0 = now_ms();; usleep(100000)) {
             struct view v;
-            int ok = 0;
+            int ok = 0, last_st = -1, last_hm = -1;
+            uint32_t last_isr = 0, last_rep = 0;
             if (redund_try_view(probe, &v) == 0) {
                 const struct meta_member *mb = meta_member(&v.m, ids[s]);
                 const struct meta_volume *mv = NULL;
                 for (uint32_t j = 0; j < v.m.nvolumes; j++)
                     if (!strcmp(v.m.volumes[j].name, vol_name))
                         mv = &v.m.volumes[j];
-                if (mb && mb->state == META_UP && (mb->flags & META_MF_VOLUMES_OK) && mv && mv->nisr == mv->nrep)
+                if (mb)
+                    last_st = (int)mb->state;
+                if (mv) {
+                    last_isr = mv->nisr;
+                    last_rep = mv->nrep;
+                    last_hm = redund_vol_has_move(mv);
+                }
+                if (mb && mb->state == META_UP && (mb->flags & META_MF_VOLUMES_OK) && mv && mv->nisr == mv->nrep &&
+                    !last_hm)
                     ok = 1;
                 view_free(&v);
             }
             if (ok)
                 break;
             if (now_ms() - t0 > 30000)
-                die("redund: server %d did not rejoin cleanly after arming %s", s, cp_name ? cp_name : "none");
+                die("redund: server %d did not rejoin cleanly after arming %s (state=%d isr=%u/%u has_move=%d)", s,
+                    cp_name ? cp_name : "none", last_st, last_isr, last_rep, last_hm);
         }
     }
 }
@@ -19304,7 +19337,11 @@ static void scen_redund(void)
         xargs[i] = xa[i];
         start(i);
     }
+    /* Disable automatic balancing: voter restarts in redund_arm_crash can briefly mark a node DOWN under TSan and
+     * arm the balancer, whose background log-replica move (REPLICA_ADD with replaces) races vol_redundancy starts. */
+    init_balance_off = 1;
     init_cluster(0, 600);
+    init_balance_off = 0;
     for (int i = 1; i < NS; i++)
         node_add(0, i);
     unsigned want_v = 5, want_n = 7;
@@ -19398,8 +19435,7 @@ static void scen_redund(void)
         char why[256];
         for (uint64_t t0 = now_ms(); (rc = vol_redundancy(redund_find_up_srv(NS), num, &tgt, 0, why, sizeof why)) != 0;
              usleep(100000))
-            if ((rc != CLUSTER_ERR_NOTLEADER && rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_RETRY) ||
-                now_ms() - t0 > 30000)
+            if ((!redund_start_transient(rc, why) && rc != CLUSTER_ERR_FEW) || now_ms() - t0 > 30000)
                 die("redund: replicas=3 -> ec=4+2 start failed: %s (%s)", cluster_strerror(rc), why);
     }
     int crashed_rec = redund_await_crash(NS, "conv-record", rec_trig, penv_buf, xa);
@@ -19451,7 +19487,7 @@ static void scen_redund(void)
             if (pst == 0 && strstr(out, "redundancy conversion to ec=4+3 started"))
                 break;
             int transient = strstr(out, "live storage members available") || strstr(out, "fewer live members") ||
-                            strstr(out, "not the Raft leader");
+                            strstr(out, "not the Raft leader") || strstr(out, "replica move or learner in flight");
             if (!transient || now_ms() - t0 > 30000)
                 die("redund: cli volume redundancy ec=4+3 failed (rc=%d): %s", pst, out);
         }
@@ -19524,7 +19560,7 @@ static void scen_redund(void)
         char why[256];
         for (uint64_t t0 = now_ms(); (rc = vol_redundancy(redund_find_up_srv(NS), num, &tgt, 0, why, sizeof why)) != 0;
              usleep(100000))
-            if ((rc != CLUSTER_ERR_NOTLEADER && rc != CLUSTER_ERR_RETRY) || now_ms() - t0 > 30000)
+            if (!redund_start_transient(rc, why) || now_ms() - t0 > 30000)
                 die("redund: cancel-test start failed: %s (%s)", cluster_strerror(rc), why);
         for (uint64_t t0 = now_ms();; usleep(50000)) {
             if (redund_vol_rec(NS, "cv", &mv) && mv.conv.phase == META_CONV_REENCODE)
@@ -19566,7 +19602,7 @@ static void scen_redund(void)
         char why[256];
         for (uint64_t t0 = now_ms(); (rc = vol_redundancy(redund_find_up_srv(NS), num, &tgt, 0, why, sizeof why)) != 0;
              usleep(100000))
-            if ((rc != CLUSTER_ERR_NOTLEADER && rc != CLUSTER_ERR_RETRY) || now_ms() - t0 > 30000)
+            if (!redund_start_transient(rc, why) || now_ms() - t0 > 30000)
                 die("redund: 4+3 -> 4+2 start failed: %s (%s)", cluster_strerror(rc), why);
     }
     int crashed_drop = -1;
@@ -19648,7 +19684,7 @@ static void scen_redund(void)
         char why[256];
         for (uint64_t t0 = now_ms(); (rc = vol_redundancy(redund_find_up_srv(NS), num, &tgt, 0, why, sizeof why)) != 0;
              usleep(100000))
-            if ((rc != CLUSTER_ERR_NOTLEADER && rc != CLUSTER_ERR_RETRY) || now_ms() - t0 > 30000)
+            if (!redund_start_transient(rc, why) || now_ms() - t0 > 30000)
                 die("redund: 4+2 -> replicas=3 start failed: %s (%s)", cluster_strerror(rc), why);
     }
     for (uint64_t t0 = now_ms();; usleep(200000)) {
