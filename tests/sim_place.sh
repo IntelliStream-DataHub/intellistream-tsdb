@@ -113,6 +113,22 @@ case $mode in
 quick)
     "$B"/sim_place --seeds 200 || exit 1
     "$B"/sim_place --classes --seeds 200 || exit 1
+    # Regression seeds past the first 200: a delayed STRIPE_WHOLE committed after an m+1 fault took its new holder
+    # down (the volume below k by the faults; allow_below_k at the commit). Each must still take that path
+    # (wdead > 0): a change to the simulator moves its random stream, and a seed that no longer reaches the path
+    # guards nothing, so pick new ones (sim_place --seed N, wdead=) when this fails. --classes 3 and 5 (a destroyed
+    # node's disks DESTROYED in the model) are in the 200 above.
+    for s in 1241 1694 2729 2932; do
+        out=$("$B"/sim_place --seed "$s") || { echo "$out"; exit 1; }
+        echo "$out"
+        case $out in
+        *" wdead=0 "*)
+            echo "sim_place.sh: seed $s no longer commits a STRIPE_WHOLE onto a dead holder; pick new regression seeds" >&2
+            exit 1 ;;
+        *" wdead="*) ;;
+        *) echo "sim_place.sh: no wdead= in the output of seed $s" >&2; exit 1 ;;
+        esac
+    done
     run_mutants "$PLACE_MUTANT_SEEDS"
     run_class_mutants "$PLACE_MUTANT_SEEDS"
     ;;

@@ -205,6 +205,7 @@ struct sim_cov {
     uint64_t objs_settled;
     uint64_t deg_settled;
     uint64_t fills_done;
+    uint64_t whole_dead; /* STRIPE_WHOLE committed onto a holder a fault took down meanwhile (allow_below_k) */
     uint64_t gc_releases;
     uint64_t log_moves;
     uint64_t guards_active;
@@ -3574,6 +3575,9 @@ static void sim_step_ec_data(struct sim *s)
 
 /* ------------------------------------------------------------------ proposal queue & delivery */
 
+static int vol_any_obj_below_k(const struct sim *s, const struct meta_volume *v, uint32_t extra_down);
+static uint32_t count_down_in_vol_stripe(const struct sim *s, const struct meta_volume *v);
+
 static void enqueue_prop(struct sim *s, const struct place_prop *p, uint8_t from_balance)
 {
     /* Modelled proposal loss (12% drop rate; pure planner will re-propose on the next tick). */
@@ -3756,6 +3760,30 @@ static void deliver_inflight(struct sim *s)
                           p->other_node, p->node);
             } else if (p->kind == PLACE_PROP_STRIPE_WHOLE) {
                 s->cov.fills_done++;
+                /* The planner proposed WHOLE from the holder's fill report while it was healthy; a fault since
+                 * then (delivery is delayed, as a commit is) took it down or lost the disk with its chunks. From
+                 * the commit on, the position is read from that holder only (§5.4: B's partial or A's old chunks
+                 * are kept until a committed MK_GC release, but not read), so an outage that left the volume at k
+                 * before may now leave it below k: unavailable by the faults, which the planner could not see
+                 * (E15, §5.8). Only with more than m positions down: a volume at m or fewer down must stay
+                 * readable whatever was committed. The flag clears with the outage, as the fault injection's own.
+                 * whole_dead counts only the commits that raise it, the path sim_place.sh's regression seeds must
+                 * take. */
+                const struct sim_node *wh = sim_node_by_id_c(s, p->node);
+                const struct meta_volume *wv = meta_volume(&s->sm, p->volume);
+                struct sim_vol *wsv = sim_vol_by_num(s, p->volume);
+                int wh_faulted = !wh || !wh->alive || wh->destroyed || node_healthy_disks(wh) == 0;
+                if (!wh_faulted && wsv && p->pos < META_STRIPE_MAX && p->node >= 1 && p->node <= SIM_MAX_NODES) {
+                    /* Alive, but a disk loss (R13 disk OUT, a lost disk) took the chunks it had filled. */
+                    for (uint32_t oi = 0; oi < wsv->nobjs && !wh_faulted; oi++)
+                        if (wsv->objs[oi].state == OBJ_LIVE && wsv->objs[oi].disk_lost[p->pos][p->node - 1])
+                            wh_faulted = 1;
+                }
+                if (wh_faulted && wv && wsv && !wsv->allow_below_k && s->mutant != SIM_MUT_BELOW_K &&
+                    count_down_in_vol_stripe(s, wv) > wv->ec_m && vol_any_obj_below_k(s, wv, 0)) {
+                    wsv->allow_below_k = 1;
+                    s->cov.whole_dead++;
+                }
                 sim_trace(s, "applied STRIPE_WHOLE vol=%" PRIu32 " pos=%" PRIu32 " ver=%" PRIu64, p->volume, p->pos,
                           p->version);
             } else if (p->kind == PLACE_PROP_MEMBER_STATE) {
@@ -4820,6 +4848,11 @@ static void sim_step_events(struct sim *s, uint32_t total_ticks)
             int res[4] = {0};
             sim_apply_entry(s, &e, res, 4);
             if (res[0] == META_OK) {
+                /* A destroyed server's disks are destroyed with it: META_OP_MEMBER_STATE -> META_DESTROYED marks
+                 * every disk META_STORE_DESTROYED (server/meta.c, r14-salvage; meta_check_step requires it), so a
+                 * store of a destroyed server is never taken for a live one (E15, E58). The model follows. */
+                for (int d = 0; d < n->ndisks; d++)
+                    n->disks[d].state = META_STORE_DESTROYED;
                 s->cov.op_destroyed++;
                 sim_trace(s, "OP node destroyed id=%" PRIu32, mid);
             }
@@ -4915,6 +4948,7 @@ static int run_seed(uint64_t seed, uint32_t ticks, int mutant, const char *mutan
         total_cov->objs_settled += s->cov.objs_settled;
         total_cov->deg_settled += s->cov.deg_settled;
         total_cov->fills_done += s->cov.fills_done;
+        total_cov->whole_dead += s->cov.whole_dead;
         total_cov->gc_releases += s->cov.gc_releases;
         total_cov->log_moves += s->cov.log_moves;
         total_cov->guards_active += s->cov.guards_active;
@@ -5705,13 +5739,13 @@ int main(int argc, char **argv)
         }
     }
     printf("sim_place%s: %" PRIu64 " seeds ok (first=%" PRIu64 " ticks=%" PRIu32
-           " settled=%" PRIu64 " deg=%" PRIu64 " fills=%" PRIu64 " gc=%" PRIu64 " logmoves=%" PRIu64
+           " settled=%" PRIu64 " deg=%" PRIu64 " fills=%" PRIu64 " wdead=%" PRIu64 " gc=%" PRIu64 " logmoves=%" PRIu64
            " guards=%" PRIu64 "/%" PRIu64 " holds=%" PRIu64 " returns=%" PRIu64 " sret=%" PRIu64 " lcan=%" PRIu64
            " ops[rep=%" PRIu64 " drn=%" PRIu64 " dst=%" PRIu64 " mov=%" PRIu64 " add=%" PRIu64 "]"
            " faults[m=%" PRIu64 " m1=%" PRIu64 " fs=%" PRIu64 " rf=%" PRIu64 " dk=%" PRIu64 " op=%" PRIu64 "]"
            " net[lost=%" PRIu64 " dly=%" PRIu64 "]",
            use_classes ? " --classes" : "", seeds, first, ticks, cov.objs_settled, cov.deg_settled, cov.fills_done,
-           cov.gc_releases, cov.log_moves, cov.guards_active, cov.guards_passed, cov.holds_applied,
+           cov.whole_dead, cov.gc_releases, cov.log_moves, cov.guards_active, cov.guards_passed, cov.holds_applied,
            cov.returns_after_out, cov.stripe_returns, cov.log_cancels, cov.op_replace, cov.op_drain, cov.op_destroyed,
            cov.op_move_pos, cov.op_node_add, cov.m_faults, cov.mplus1_faults, cov.failstops, cov.repl_faults,
            cov.disk_losses, cov.slow_opens, cov.props_lost, cov.props_delayed);
