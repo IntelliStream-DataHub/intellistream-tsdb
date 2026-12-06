@@ -45,6 +45,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -1609,6 +1610,82 @@ static void case_refusals(const test_fixture *F)
     printf("  refusals: corrupt, incomplete, newest-complete selection, and multi-cluster UUID refusals OK\n");
 }
 
+/* ------------------------------------------------------------------ case: a target file that grows after the verify */
+#ifdef TSDB_TEST_HOOKS
+/* nftw callback: a regular file above 2 KiB under files/ or objects/ grows by 64 MiB (truncate(2), not truncate(1),
+ * which macOS lacks) */
+static int grow_one(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+    (void)ftw;
+    if (type == FTW_F && S_ISREG(st->st_mode) && st->st_size > 2048 &&
+        (strstr(path, "/files/") || strstr(path, "/objects/"))) {
+        if (truncate(path, st->st_size + (off_t)(64ll << 20)) != 0) {
+            fprintf(stderr, "FAIL: grow %s: %s\n", path, strerror(errno));
+            exit(2);
+        }
+    }
+    return 0;
+}
+
+/* Someone who can write to the backup target extends every large content file and decoded object by 64 MiB (sparse: free
+ * on the target, real zeros if the export copies it) in the window between the export's verify and its copy. */
+static void grow_after_verify(const char *dir)
+{
+    if (nftw(dir, grow_one, 16, FTW_PHYS) != 0) {
+        fprintf(stderr, "FAIL: walk %s: %s\n", dir, strerror(errno));
+        exit(2);
+    }
+}
+#endif
+
+static void case_grow_after_verify(const test_fixture *F)
+{
+#ifndef TSDB_TEST_HOOKS
+    (void)F;
+    printf("  grow: skipped (built without TSDB_TEST_HOOKS)\n");
+#else
+    char grow_dir[768], out_file[768], errbuf[1024];
+    snprintf(grow_dir, sizeof grow_dir, "%s/grow_target", S);
+    snprintf(out_file, sizeof out_file, "%s/grow_out.tsdbdump", S);
+    sh("rm -rf '%s' '%s' && cp -a '%s' '%s'", grow_dir, out_file, F->target, grow_dir);
+
+    struct bkexport_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.dir = grow_dir;
+    opts.out_file = out_file;
+    opts.zstd_level = 1;
+    opts.scratch_root = F->scratch;
+
+    /* Control: the honest target exports by the copy path (the target and the scratch directory on different file
+     * systems), so the counter below counts copies. */
+    setenv("TSDB_BKEXPORT_TEST", "nolink", 1);
+    bkexport_test_copied = 0;
+    CHECK(capture_stderr(run_bkexport_cb, &opts, errbuf, sizeof errbuf) == 0);
+    if (bkexport_test_copied == 0)
+        fprintf(stderr, "FAIL: nothing copied: TSDB_BKEXPORT_TEST=nolink did not take the copy path\n");
+    CHECK(bkexport_test_copied > 0);
+    CHECK(path_exists(out_file));
+    unlink(out_file);
+    CHECK(count_scratch_leftovers(F->scratch) == 0);
+
+    /* Copy path, files grown after the verify: refused before any of the extra bytes is copied (a counter in bkexport,
+     * not a time), nothing left behind. */
+    bkexport_test_after_verify = grow_after_verify;
+    bkexport_test_copied = 0;
+    CHECK(capture_stderr(run_bkexport_cb, &opts, errbuf, sizeof errbuf) == 1);
+    bkexport_test_after_verify = NULL;
+    unsetenv("TSDB_BKEXPORT_TEST");
+    CHECK(!path_exists(out_file));
+    CHECK(count_scratch_leftovers(F->scratch) == 0);
+    /* a grown file's extra bytes are never taken: a grown file is refused before it is opened for copying */
+    if (bkexport_test_copied >= (64ull << 20))
+        fprintf(stderr, "FAIL: %llu bytes copied from grown files\n", (unsigned long long)bkexport_test_copied);
+    CHECK(bkexport_test_copied < (64ull << 20));
+
+    printf("  grow: files grown between verify and copy are refused OK\n");
+#endif
+}
+
 /* ------------------------------------------------------------------ case 5: end-to-end CLI */
 
 static void case_cli_e2e(const test_fixture *F)
@@ -1982,6 +2059,7 @@ int main(int argc, char **argv)
     case_flushed_wal_no_resurrect();
     case_version_mismatch();
     case_refusals(&F);
+    case_grow_after_verify(&F);
     case_cli_e2e(&F);
 
     free_fixture(&F);

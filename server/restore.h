@@ -143,6 +143,8 @@ enum restore_mutant {
 int restore_mutant_get(void);
 #ifdef TSDB_TEST_HOOKS
 const char *restore_renc_stall_file(void);
+int restore_test_copy_verified_fd(int sfd, int dst_dfd, const char *dst_name, uint64_t want_size, uint64_t want_xxh,
+                                  bool skip_fstat, char *err, size_t err_cap);
 #endif
 
 #endif

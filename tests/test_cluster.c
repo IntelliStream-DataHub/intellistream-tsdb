@@ -43716,6 +43716,94 @@ static void wal_checks_manifest(bks_store *bst, const struct bks_vol_man *vm, co
         die("wal_checks write MANIFEST backup %" PRIu64 " failed", vm->backup_id);
 }
 
+/* Helper (f): the restore's copy of a backup content file reads at most the size the manifest names (+1 byte to see
+ * growth), whatever the target holds by now (someone writes there between bks_verify and the install): a file of
+ * another size is refused before the local disk gets a byte, and the read loop itself stops at want_size + 1 even when
+ * fstat said nothing. Checked by the bytes the copy took off the source (its file offset) and the destination's size. */
+#ifdef TSDB_TEST_HOOKS
+static void restore_test_copy_bound(void)
+{
+    char croot[PATH_MAX], spath[PATH_MAX], dpath[PATH_MAX], err[256];
+    snprintf(croot, sizeof croot, "%s/copy_bound", base);
+    snprintf(spath, sizeof spath, "%s/src.bin", croot);
+    snprintf(dpath, sizeof dpath, "%s/dst.bin", croot);
+    if (mkdir(croot, 0755) != 0)
+        die("copy_bound mkdir: %s", strerror(errno));
+    const uint64_t want = 5000, big = 3u << 20;
+    uint8_t *data = malloc(big);
+    if (!data)
+        die("oom");
+    for (uint64_t i = 0; i < big; i++)
+        data[i] = (uint8_t)(i * 131 + (i >> 8));
+    int dd = open(croot, O_RDONLY | O_DIRECTORY);
+    if (dd < 0)
+        die("copy_bound open dir: %s", strerror(errno));
+
+    for (int pass = 0; pass < 5; pass++) {
+        /* 0: exact size (control); 1: larger; 2: smaller; 3: larger, fstat skipped; 4: larger by one, fstat skipped */
+        uint64_t have = pass == 0 ? want : pass == 2 ? want - 1 : pass == 4 ? want + 1 : big;
+        int fd = open(spath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0 || write(fd, data, have) != (ssize_t)have || close(fd) != 0)
+            die("copy_bound write source: %s", strerror(errno));
+        uint64_t wsz = 0, wxxh = 0;
+        int hf = open(spath, O_RDONLY);
+        if (hf < 0 || snap_xxh64_fd(hf, &wsz, &wxxh) != 0)
+            die("copy_bound hash source");
+        close(hf);
+        uint64_t want_xxh = wxxh;
+        if (pass == 0 || pass == 2) {
+            /* the hash the manifest names: that of the first `want` bytes */
+            int th = open(dpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (th < 0 || write(th, data, want) != (ssize_t)want || close(th) != 0)
+                die("copy_bound write hash file");
+            th = open(dpath, O_RDONLY);
+            if (th < 0 || snap_xxh64_fd(th, &wsz, &want_xxh) != 0)
+                die("copy_bound hash prefix");
+            close(th);
+        } else if (pass >= 3) {
+            int th = open(dpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (th < 0 || write(th, data, want) != (ssize_t)want || close(th) != 0)
+                die("copy_bound write hash file");
+            th = open(dpath, O_RDONLY);
+            if (th < 0 || snap_xxh64_fd(th, &wsz, &want_xxh) != 0)
+                die("copy_bound hash prefix");
+            close(th);
+        }
+        unlink(dpath);
+        int sfd = open(spath, O_RDONLY);
+        if (sfd < 0)
+            die("copy_bound open source");
+        int sdup = dup(sfd); /* the copy closes sfd; the dup shares its offset: how far the copy read */
+        if (sdup < 0)
+            die("copy_bound dup");
+        int rc = restore_test_copy_verified_fd(sfd, dd, "dst.bin", want, want_xxh, pass >= 3, err, sizeof err);
+        off_t read_to = lseek(sdup, 0, SEEK_CUR);
+        close(sdup);
+        struct stat dst;
+        uint64_t dsize = stat(dpath, &dst) == 0 ? (uint64_t)dst.st_size : 0;
+        if (pass == 0) {
+            if (rc != 0 || dsize != want)
+                die("copy_bound: an exact file was refused or short (rc %d size %" PRIu64 ": %s)", rc, dsize, err);
+            continue;
+        }
+        if (rc != TSDB_ERR_CORRUPT)
+            die("copy_bound pass %d: a source of %" PRIu64 " bytes for want %" PRIu64 " was not refused as CORRUPT "
+                "(rc %d)", pass, have, want, rc);
+        if (dsize > want + 1)
+            die("copy_bound pass %d: %" PRIu64 " bytes written to the local disk for want %" PRIu64
+                " (source holds %" PRIu64 ")", pass, dsize, want, have);
+        if (pass == 1 && read_to > 0)
+            die("copy_bound pass 1: read %lld bytes of a source fstat refuses", (long long)read_to);
+        if (pass >= 3 && (uint64_t)read_to > want + 1)
+            die("copy_bound pass %d: read %lld bytes of a growing source for want %" PRIu64, pass, (long long)read_to,
+                want);
+    }
+    close(dd);
+    free(data);
+    printf("  restore copy bound verified: a content file of another size is refused, the copy reads at most want + 1\n");
+}
+#endif
+
 /* Helper (e): standalone unit/integration verification of restore_install_vol() WAL safety:
  *   1. MANIFEST wal_flushed: already-flushed WAL segment (seq <= wal_flushed) is unlinked before eng_open() so
  *      deleted rows are never resurrected.
@@ -46589,6 +46677,17 @@ static void bkc_same(int srv, const char *name, const struct restore_qacc *want,
  *    times, then the restore fails and says so; restore-data given again goes on, and an install that can be done at last is;
  * 2. while the installs run, a newer backup that holds rv1 only lands in the same directory and the Raft leader is killed:
  *    back up, it resumes from its RESTORE file the backup it was restoring, not the newest one. */
+/* the restore's copy of a backup content file reads at most the manifest's size + 1 (no cluster needed) */
+static void scen_restorecopy(void)
+{
+    scenario("restorecopy");
+#ifndef TSDB_TEST_HOOKS
+    printf("  skipped: built without TSDB_TEST_HOOKS\n");
+#else
+    restore_test_copy_bound();
+#endif
+}
+
 static void scen_restore2(void)
 {
     scenario("restore2");
@@ -47622,7 +47721,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

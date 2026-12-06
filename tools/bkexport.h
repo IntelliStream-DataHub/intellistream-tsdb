@@ -61,6 +61,13 @@ enum bkexport_mutant {
 };
 
 extern int bkexport_mutant;
+#ifdef TSDB_TEST_HOOKS
+/* Test hook: called with the target directory right after the backup verified, before anything is copied (a writer of
+ * the target can change a file in that window). */
+extern void (*bkexport_test_after_verify)(const char *dir);
+/* Test hook: bytes materialize_file_at wrote by copying (not by hard link). */
+extern uint64_t bkexport_test_copied;
+#endif
 int bkexport_mutant_parse(const char *name);
 void bkexport_env_init(void);
 

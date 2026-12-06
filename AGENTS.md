@@ -1081,6 +1081,9 @@ cgroup, so `nice` does not keep your work out of its way.
   writes `MANIFEST` (an abort is refused while one runs). Whether a cut can hold settled parts is `db->ec_cluster`,
   never the record's redundancy (an EC volume in REENCODE to replicas still has them; `test_cluster backupconv`). An
   install that answers UNAVAILABLE is dispatched again, `RESTORE_INSTALL_TRIES` in all (`test_cluster restore2`).
+  A content file is copied only if it is a regular file of exactly the manifest's size, and the copy never reads past that
+  size + 1 byte (the target may be written to after its verify; `test_cluster restorecopy`; `TSDB_BKEXPORT_TEST=nolink`
+  makes `bkexport` copy instead of hard link; `bkexport_test_after_verify` grows target files between verify and copy, `test_bkexport` `grow`).
   `restore-data` takes volumes from
   the backup's `MANIFEST` (a partial backup needs `--id`; the others are named; `RESTORE_BEGIN` carries the source's
   `next_volume`, so a left-out number is never reused), and restores objects of a volume that is

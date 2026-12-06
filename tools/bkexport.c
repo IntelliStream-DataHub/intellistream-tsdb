@@ -36,6 +36,10 @@
 /* ------------------------------------------------------------------ test hooks / mutants */
 
 int bkexport_mutant;
+#ifdef TSDB_TEST_HOOKS
+void (*bkexport_test_after_verify)(const char *dir);
+uint64_t bkexport_test_copied;
+#endif
 
 int bkexport_mutant_parse(const char *name)
 {
@@ -574,18 +578,27 @@ static int read_meta_snap(int root_fd, uint64_t backup_id, uint64_t snap_xxh64, 
     return rc;
 }
 
-/* Hard-links `src_dirfd/src_name` into `dst_dirfd/dst_name`, falling back to streaming copy on EXDEV/EPERM/etc. */
-static int materialize_file_at(int src_dirfd, const char *src_name, int dst_dirfd, const char *dst_name)
+/* Hard-links `src_dirfd/src_name` into `dst_dirfd/dst_name`, falling back to streaming copy on EXDEV/EPERM/etc. The
+ * file must be a regular file of exactly `want` bytes (the manifest's size): whoever can write to the backup target may
+ * have grown or truncated it since bks_verify, and the copy must not fill the export's disk with it. */
+static int materialize_file_at(int src_dirfd, const char *src_name, int dst_dirfd, const char *dst_name, uint64_t want)
 {
     struct stat st;
     if (fstatat(src_dirfd, src_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
         return errno == ENOENT ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
-    if (!S_ISREG(st.st_mode))
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != want)
         return TSDB_ERR_CORRUPT;
 
-    if (linkat(src_dirfd, src_name, dst_dirfd, dst_name, 0) == 0)
+#ifdef TSDB_TEST_HOOKS
+    /* TSDB_BKEXPORT_TEST=nolink: every file takes the copy below, as on a scratch directory of another file system */
+    const char *th = getenv("TSDB_BKEXPORT_TEST");
+    bool nolink = th && strcmp(th, "nolink") == 0;
+#else
+    const bool nolink = false;
+#endif
+    if (!nolink && linkat(src_dirfd, src_name, dst_dirfd, dst_name, 0) == 0)
         return 0;
-    int lerr = errno;
+    int lerr = nolink ? EXDEV : errno;
     if (lerr == EEXIST)
         return TSDB_ERR_CORRUPT;
     if (lerr != EXDEV && lerr != EPERM && lerr != EACCES && lerr != EMLINK && lerr != ENOSYS && lerr != EROFS)
@@ -594,7 +607,7 @@ static int materialize_file_at(int src_dirfd, const char *src_name, int dst_dirf
     int in = openat(src_dirfd, src_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (in < 0)
         return (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
-    if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != want) {
         close(in);
         return TSDB_ERR_CORRUPT;
     }
@@ -610,8 +623,11 @@ static int materialize_file_at(int src_dirfd, const char *src_name, int dst_dirf
         return TSDB_ERR_NOMEM;
     }
     int rc = 0;
+    /* The target may be written to while we copy: stop at the manifest's size (+1 byte to see growth), never at EOF. */
+    uint64_t total = 0;
     for (;;) {
-        ssize_t r = read(in, buf, BKEXP_IO_CHUNK);
+        uint64_t room = want + 1 - total;
+        ssize_t r = read(in, buf, room < BKEXP_IO_CHUNK ? (size_t)room : BKEXP_IO_CHUNK);
         if (r < 0 && errno == EINTR)
             continue;
         if (r < 0) {
@@ -620,9 +636,19 @@ static int materialize_file_at(int src_dirfd, const char *src_name, int dst_dirf
         }
         if (r == 0)
             break;
+        if (total + (uint64_t)r > want) {
+            rc = TSDB_ERR_CORRUPT;
+            break;
+        }
         if ((rc = write_exact_fd(out, buf, (size_t)r)) != 0)
             break;
+        total += (uint64_t)r;
+#ifdef TSDB_TEST_HOOKS
+        bkexport_test_copied += (uint64_t)r;
+#endif
     }
+    if (rc == 0 && total != want)
+        rc = TSDB_ERR_CORRUPT;
     free(buf);
     close(in);
     if (close(out) != 0 && rc == 0)
@@ -1038,7 +1064,7 @@ static int materialize_volume(int root_fd, const struct exp_vol *ev, const char 
             char base[64];
             rc = open_key_parent(root_fd, fe->xxh64, fe->size, &pfd, base);
             if (rc == 0) {
-                rc = materialize_file_at(pfd, base, sfd, fe->name);
+                rc = materialize_file_at(pfd, base, sfd, fe->name, fe->size);
                 close(pfd);
             }
             if (rc == 0)
@@ -1052,7 +1078,7 @@ static int materialize_volume(int root_fd, const struct exp_vol *ev, const char 
             char base[64];
             rc = open_key_parent(root_fd, fe->xxh64, fe->size, &pfd, base);
             if (rc == 0) {
-                rc = materialize_file_at(pfd, base, sfd, fe->name);
+                rc = materialize_file_at(pfd, base, sfd, fe->name, fe->size);
                 close(pfd);
             }
             break;
@@ -1118,7 +1144,7 @@ static int materialize_volume(int root_fd, const struct exp_vol *ev, const char 
                 char hex[33], obase[48];
                 bks_hex_encode(oe->oid, 16, hex);
                 snprintf(obase, sizeof obase, "%s.part", hex);
-                rc = materialize_file_at(obj_fd, obase, sfd, pname);
+                rc = materialize_file_at(obj_fd, obase, sfd, pname, oe->size);
                 if (rc == 0)
                     snprintf(mat_parts[nmat_parts++], sizeof mat_parts[0], "%s", pname);
             }
@@ -1230,6 +1256,10 @@ int bkexport_run(const struct bkexport_opts *opts, struct bkexport_stats *stats_
                 bid, tsdb_strerror(rc));
         goto cleanup;
     }
+#ifdef TSDB_TEST_HOOKS
+    if (bkexport_test_after_verify)
+        bkexport_test_after_verify(opts->dir);
+#endif
 
     /* Step 2: read MANIFEST, verify disk format version and meta.snap version, and pre-validate every selected volume. */
     rc = bks_read_manifest(opts->dir, resolved_uuid, bid, &man);

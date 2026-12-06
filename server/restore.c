@@ -615,12 +615,24 @@ static uint64_t parse_part_max_block(const char *name)
 
 /* Copies content-keyed file `(want_xxh, want_size)` from `broot_fd` into `dst_dfd/dst_name`, verifies size and xxh64,
  * and runs `bks_verify_part_fd` when `is_part` is true. */
-static int copy_verified_fd(int sfd, int rc, int dst_dfd, const char *dst_name, uint64_t want_size, uint64_t want_xxh,
-                            bool is_part, char *err, size_t err_cap)
+static int copy_verified_fd_ex(int sfd, int rc, int dst_dfd, const char *dst_name, uint64_t want_size,
+                               uint64_t want_xxh, bool is_part, bool skip_fstat, char *err, size_t err_cap)
 {
     if (rc != 0) {
         snprintf(err, err_cap, "cannot open backup content file for %s (%s)", dst_name, tsdb_strerror(rc));
         return rc;
+    }
+    /* The backup target is not trusted to stay what bks_verify saw (someone may write to it meanwhile): a source that
+     * is not a regular file of exactly want_size is refused before a byte is written to the local disk, and the loop
+     * below never reads past want_size + 1 whatever fstat said (skip_fstat is for the test of that bound alone). */
+    struct stat sst;
+    memset(&sst, 0, sizeof sst);
+    if (!skip_fstat && (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) || sst.st_size < 0 ||
+                        (uint64_t)sst.st_size != want_size)) {
+        snprintf(err, err_cap, "backup file %s checksum/size mismatch (got %" PRIu64 ", expected %" PRIu64 ")", dst_name,
+                 (uint64_t)sst.st_size, want_size);
+        close(sfd);
+        return TSDB_ERR_CORRUPT;
     }
     int dfd = openat(dst_dfd, dst_name, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (dfd < 0) {
@@ -637,7 +649,8 @@ static int copy_verified_fd(int sfd, int rc, int dst_dfd, const char *dst_name, 
     }
     uint64_t total = 0;
     for (;;) {
-        ssize_t n = read(sfd, buf, RESTORE_IOBUF);
+        uint64_t room = want_size + 1 - total; /* the one byte past want_size only detects growth */
+        ssize_t n = read(sfd, buf, room < RESTORE_IOBUF ? (size_t)room : RESTORE_IOBUF);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -647,6 +660,10 @@ static int copy_verified_fd(int sfd, int rc, int dst_dfd, const char *dst_name, 
         }
         if (n == 0)
             break;
+        if (total + (uint64_t)n > want_size) { /* grew past what was verified: nothing of it is written */
+            total += (uint64_t)n;
+            break;
+        }
         if (write_all_fd(dfd, buf, (size_t)n) != 0) {
             rc = TSDB_ERR_IO;
             snprintf(err, err_cap, "write %s: %s", dst_name, strerror(errno));
@@ -656,6 +673,11 @@ static int copy_verified_fd(int sfd, int rc, int dst_dfd, const char *dst_name, 
     }
     free(buf);
     close(sfd);
+    if (rc == 0 && total != want_size) {
+        snprintf(err, err_cap, "backup file %s checksum/size mismatch (read %" PRIu64 ", expected %" PRIu64 ")",
+                 dst_name, total, want_size);
+        rc = TSDB_ERR_CORRUPT;
+    }
     if (rc == 0) {
         uint64_t got_sz = 0, got_xxh = 0;
         rc = snap_xxh64_fd(dfd, &got_sz, &got_xxh);
@@ -678,6 +700,21 @@ static int copy_verified_fd(int sfd, int rc, int dst_dfd, const char *dst_name, 
     close(dfd);
     return rc;
 }
+
+static int copy_verified_fd(int sfd, int rc, int dst_dfd, const char *dst_name, uint64_t want_size, uint64_t want_xxh,
+                            bool is_part, char *err, size_t err_cap)
+{
+    return copy_verified_fd_ex(sfd, rc, dst_dfd, dst_name, want_size, want_xxh, is_part, false, err, err_cap);
+}
+
+#ifdef TSDB_TEST_HOOKS
+/* Test entry (test_cluster restore): skip_fstat reaches the read bound alone, with a source fstat would refuse. */
+int restore_test_copy_verified_fd(int sfd, int dst_dfd, const char *dst_name, uint64_t want_size, uint64_t want_xxh,
+                                  bool skip_fstat, char *err, size_t err_cap)
+{
+    return copy_verified_fd_ex(sfd, 0, dst_dfd, dst_name, want_size, want_xxh, false, skip_fstat, err, err_cap);
+}
+#endif
 
 static int copy_verified_file(int broot_fd, int dst_dfd, const char *dst_name, uint64_t want_size, uint64_t want_xxh,
                               bool is_part, char *err, size_t err_cap)
