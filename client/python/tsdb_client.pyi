@@ -2119,3 +2119,69 @@ class ClusterClient:
         """Sets retention on `series`, routed directly to its volume leader."""
     def retention(self, series: int) -> int:
         """Gets retention on `series`, routed directly to its volume leader."""
+
+@final
+class Spool:
+    """Opt-in store-and-forward offline write queue (`spool`) backed by a bounded in-memory ring and a
+    CRC32C-framed local disk spool directory.
+
+    Writes append without blocking on the network and spill in FIFO order to `spool_dir`, then drain in order
+    on reconnect (resolving series names on every fresh connection without relying on stale session state).
+    Releases the GIL during all disk/blocking/network operations.
+    """
+
+    def __new__(
+        cls,
+        nodes: str,
+        spool_dir: str | os.PathLike[str],
+        *,
+        max_bytes: int = 67108864,
+        mem_bytes: int | None = None,
+        segment_bytes: int | None = None,
+        full_policy: Literal["drop_oldest", "block"] = "drop_oldest",
+        fsync: bool = False,
+        initial_backoff_s: float = 0.1,
+        max_backoff_s: float = 10.0,
+        retry: float = 2.0,
+        compression: int = DEFAULT_COMPRESSION,
+        timeout: float | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        password_file: str | os.PathLike[str] | None = None,
+        require_auth: bool = False,
+        tls: bool = False,
+        ca_file: str | os.PathLike[str] | None = None,
+        ca_pem: bytes | None = None,
+        cert_file: str | os.PathLike[str] | None = None,
+        key_file: str | os.PathLike[str] | None = None,
+        cert_pem: bytes | None = None,
+        key_pem: bytes | None = None,
+        sni_host: str | None = None,
+        tls_verify: bool = True,
+        tls_insecure: bool = False,
+    ) -> Spool: ...
+    def write(
+        self,
+        series: str,
+        ts: _Timestamps,
+        values: _TypedValues,
+        *,
+        value_type: _ValueType = "float32",
+        path: str | None = None,
+    ) -> None:
+        """Enqueues rows for `series` into the spool without blocking on the network."""
+    def flush(self, timeout: float | None = None) -> None:
+        """Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected)."""
+    def stats(self) -> dict[str, Any]:
+        """Returns a snapshot dict of the spool's queue depth, counters, and connection state."""
+    def close(self) -> None:
+        """Stops accepting new writes, spills any in-memory ring records to disk with fsync, and stops the drainer."""
+    def __enter__(self) -> Spool:
+        """Returns the spool itself, to use in a with statement."""
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool:
+        """Closes the spool at the end of a with block."""

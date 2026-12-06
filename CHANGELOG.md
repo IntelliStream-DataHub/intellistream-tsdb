@@ -20,6 +20,14 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **Client-side offline write queue / disk spool (`client/tsdb_spool.{c,h}`, `client/rust/src/spool.rs`,
+  `client/python/src/spool.rs`, `client/java/.../TsdbSpool.java`).** Added an opt-in store-and-forward buffered writer
+  (`tsdbc_spool`, `tsdb_client::Spool`, `tsdb_client.Spool`, `TsdbSpool`) across all four clients (Apache-2.0, no engine
+  or wire protocol change): writes append without blocking on the network to a bounded in-memory ring and spill in FIFO
+  order to a shared, interoperable CRC32C-framed local disk spool directory (`spool_dir`, `max_bytes`, configurable
+  `DropOldest` or `Block` policy, cross-client POSIX/OFD advisory `spool.lock`, atomic `cursor.spool`, corrupt-tail
+  truncation on recovery), then coalesce and drain in order on reconnect (clearing and re-resolving series names on
+  every fresh connection without relying on stale session state).
 - **Client-port TLS 1.2/1.3, mTLS, SNI & `SCRAM-SHA-256-PLUS` (`server/tls.[ch]`, `server/auth.[ch]`, `server/tsdbd.c`,
   `tests/test_tls.sh`).** `tsdbd` now supports optional TLS 1.2/1.3 on the client port (`--tls-cert`, `--tls-key`,
   `--tls-ca`, `--tls-client-auth none|optional|require`, `--tls-sni HOST=CERT:KEY` exact and RFC 6125 wildcard,

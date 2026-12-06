@@ -33,6 +33,7 @@ use tc::{ColumnRef, ValueType};
 pub(crate) use tsdb_client_python_common::*;
 mod cluster;
 mod pool;
+mod spool;
 
 create_exception!(
     tsdb_client,
@@ -2054,6 +2055,7 @@ fn tsdb_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Client>()?;
     m.add_class::<pool::Pool>()?;
     m.add_class::<cluster::ClusterClient>()?;
+    m.add_class::<spool::Spool>()?;
     add_result_classes(m)?;
     m.add("TsdbError", m.py().get_type::<TsdbError>())?;
     m.add("TsdbUnavailable", m.py().get_type::<TsdbUnavailable>())?;

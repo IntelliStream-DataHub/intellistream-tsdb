@@ -10,7 +10,7 @@ Contents
   bench/               codec-bench, type-bench, tsdb-bench, insert-bench, tsdbc-bench, scale-bench
   lib/libtsdb.a        the embedded engine; link with -lzstd -lpthread -lm
   lib/libtsdbclient.a  the C client of tsdbd; link with -lzstd -lpthread -lm
-  include/             tsdb.h, tsdb_protocol.h, tsdb_wire.h, tsdb_calendar.h, tsdb_client.h
+  include/             tsdb.h, tsdb_protocol.h, tsdb_wire.h, tsdb_calendar.h, tsdb_client.h, tsdb_spool.h
   tests/               the test suite of this build; tests/run-tests.sh runs it (libcrashfs.so there is a
                        test-only shim that fails a write on purpose; nothing else loads it)
   systemd/tsdbd.service

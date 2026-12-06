@@ -85,6 +85,7 @@ mod keepalive;
 mod latest;
 mod pack;
 mod protocol;
+mod spool;
 mod stats;
 mod tls;
 mod types;
@@ -109,6 +110,10 @@ pub use ha::{
 pub use keepalive::KeepAlive;
 pub use latest::{Latest, LatestKind, LatestOpts, LatestValue};
 pub use protocol::{DEFAULT_PORT, PROTOCOL_VERSION};
+pub use spool::{
+    DEFAULT_SPOOL_INITIAL_BACKOFF, DEFAULT_SPOOL_MAX_BACKOFF, DEFAULT_SPOOL_MAX_BYTES, DEFAULT_SPOOL_MEM_BYTES,
+    DEFAULT_SPOOL_RETRY_BUDGET, FullPolicy, Spool, SpoolOptions, SpoolStats,
+};
 pub use stats::{
     Hot, HotKind, SSTAT_NO_BOUND, SSTAT_NO_RANGE, SSTAT_WRITE_FROM_MTIME, SeriesStat, TenantCaller, TenantNumbers,
     TenantOpts, TenantRow, TenantStats,

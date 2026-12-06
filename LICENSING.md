@@ -26,7 +26,7 @@ licensed under the Apache License, Version 2.0 (SPDX: `Apache-2.0`, text in
 
 | what | where |
 |---|---|
-| the C client | `client/tsdb_client.{c,h}`, `client/tsdb_crypto.{c,h}`, `client/tsdb_calendar.c`, `client/tsdb_pack.{c,h}` |
+| the C client | `client/tsdb_client.{c,h}`, `client/tsdb_crypto.{c,h}`, `client/tsdb_calendar.c`, `client/tsdb_pack.{c,h}`, `client/tsdb_spool.{c,h}` |
 | the headers the C client needs | `include/tsdb.h`, `include/tsdb_protocol.h`, `include/tsdb_wire.h`, `include/tsdb_calendar.h` |
 | the Rust network client | `client/rust` (`intellistream-tsdb-client`) |
 | the Python network client | `client/python` (`intellistream-tsdb-client`, module `tsdb_client`) and `client/python-common` |
