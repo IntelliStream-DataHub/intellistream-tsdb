@@ -1136,6 +1136,61 @@ static void case_man_bad(void)
     printf("  SNAPMAN: \".\", \"..\", its own names, the install's names, a name twice, unknown kinds, bad links, a "
            "huge count, a name its kind does not take (settled_, retired_) and a ppos on a non-part refused\n");
 }
+/* the install's check of the directory against SNAPMAN (a restored backup's v<N>.man can name a million files) is
+ * n log n: the comparisons of names are counted (snap_test_cmps), never timed. A scan of the entries per file made
+ * n^2 / 2 (mutant snaplinear: millions here against the bound of 42,000) */
+static void case_man_scale(void)
+{
+    enum { N = 3000 };
+    char dir[PATH_MAX + 16], path[PATH_MAX + 16 + 1 + sizeof ((struct snap_file *)0)->name];
+    snprintf(dir, sizeof dir, "%s/manscale", S);
+    sh("rm -rf '%s'; mkdir -p '%s'", dir, dir);
+    struct snap_man m = {0};
+    m.files = calloc(N, sizeof *m.files);
+    CHECK(m.files != NULL);
+    if (!m.files)
+        return;
+    m.nfiles = N;
+    for (size_t i = 0; i < N; i++) {
+        /* an order unlike the names' sorted one */
+        snprintf(m.files[i].name, sizeof m.files[i].name, "wal_%08zx.log", (i * 2654435761u) % 0x7fffffffu);
+        m.files[i].kind = SNAP_SEG;
+        m.files[i].xxh64 = xxh64("", 0, 0);
+        snprintf(path, sizeof path, "%s/%s", dir, m.files[i].name);
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        CHECK(fd >= 0);
+        if (fd >= 0)
+            close(fd);
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dfd >= 0);
+    if (dfd >= 0) {
+        atomic_store(&snap_test_cmps, 0);
+        CHECK(inst_verify_files(dfd, 0, &m, dir) == 0);
+        uint64_t cmps = atomic_load(&snap_test_cmps), bound = (uint64_t)N * (12 + 2); /* log2(3000) < 12 */
+        if (cmps > bound) {
+            fprintf(stderr, "  install verify of %d entries compared %" PRIu64 " names (at most %" PRIu64 " for a binary search)\n",
+                    N, cmps, bound);
+            fails++;
+        }
+        /* a file SNAPMAN does not name is still refused, wherever it sorts */
+        const char *const stray[] = {"A", "wal_40000000.mid", "zzz"}; /* first, between two entries, last */
+        for (size_t k = 0; k < 3; k++) {
+            snprintf(path, sizeof path, "%s/%s", dir, stray[k]);
+            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            CHECK(fd >= 0);
+            if (fd >= 0)
+                close(fd);
+            CHECK(inst_verify_files(dfd, 0, &m, dir) == TSDB_ERR_CORRUPT);
+            unlink(path);
+        }
+        close(dfd);
+        printf("  install verify: %d entries, %" PRIu64 " name comparisons\n", N, cmps);
+    }
+    free(m.files);
+    sh("rm -rf '%s'", dir);
+}
+
 static void hook_write_after_cut(eng *db, int at, const char *arg)
 {
     (void)arg;
@@ -3230,7 +3285,7 @@ static void set_mutant(const char *m)
              {"snapskipec", SNAP_MUT_SKIPEC},           {"snapecnoverify", SNAP_MUT_ECNOVERIFY},
              {"snapecnozeq", SNAP_MUT_ECNOZEQ},         {"snapecnozp", SNAP_MUT_ECNOZP},
              {"snapecnoppos", SNAP_MUT_ECNOPPOS},       {"snapnoreserved", SNAP_MUT_NORESERVED},
-             {"snapdroppart", SNAP_MUT_DROPPART}};
+             {"snapdroppart", SNAP_MUT_DROPPART},       {"snaplinear", SNAP_MUT_LINEAR}};
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
         if (strcmp(m, t[i].name) == 0) {
             snap_mutant = t[i].v;
@@ -3411,6 +3466,7 @@ int main(int argc, char **argv)
     }
     if (only && strcmp(only, "man") == 0) { /* --only man: SNAPMAN's refusals alone */
         case_man_bad();
+        case_man_scale();
         goto out;
     }
     if (only && strcmp(only, "install") == 0) {
@@ -3429,6 +3485,7 @@ int main(int argc, char **argv)
     case_segment_gone(SNAP_AT_SEGLIST);
     case_link_first();
     case_man_bad();
+    case_man_scale();
     case_merge(480);
     case_merge(0);
     case_random();

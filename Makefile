@@ -623,7 +623,7 @@ test-units-d:
 	$(MUT) --name test_replfile --list "nosync sameslot nochecksum" -- ./$(B)/test_replfile --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_crashfs $(SCRATCH)
 	./$(B)/test_snapshot $(SCRATCH)
-	$(MUT) --name test_snapshot --list "snapafterp snapdictshort snapnokeep snapnostage snapnoretired snapnodirsync snapnoneedseq snapnosegretry snaplowerfence snapraiseled snapkeepunsure snapswapfirst snapinstnodirsync snapnoreserved snapdroppart" -- ./$(B)/test_snapshot --mutant @M@ @D@ # each planted bug must fail it
+	$(MUT) --name test_snapshot --list "snapafterp snapdictshort snapnokeep snapnostage snapnoretired snapnodirsync snapnoneedseq snapnosegretry snaplowerfence snapraiseled snapkeepunsure snapswapfirst snapinstnodirsync snapnoreserved snapdroppart snaplinear" -- ./$(B)/test_snapshot --mutant @M@ @D@ # each planted bug must fail it
 	$(if $(EC_OBJ),$(MUT) --name test_snapshot_ec --list "snapinstnoppos snappposafter snapcarrysettled snapskipec snapecnoverify snapecnozeq snapecnozp snapecnoppos" -- ./$(B)/test_snapshot --only ec --mutant @M@ @D@) # snap-ec: each planted bug of an ec volume's snapshot must fail it
 	./$(B)/test_bkcut $(SCRATCH)
 	$(MUT) --name test_bkcut --list "cutnolink cutpastp" -- ./$(B)/test_bkcut --mutant @M@ @D@ # p3-cut: planted cut bugs must fail it

@@ -704,7 +704,7 @@ cgroup, so `nice` does not keep your work out of its way.
   swap, installed, read back from the stores, fed on, no chunk removed by the receiver's open; each install check of an
   ec copy alone on a damaged or foreign copy; `ec power`: crashfs at every step of such an install); mutants
   `snapinstnoppos snappposafter snapcarrysettled snapskipec snapecnoverify snapecnozeq snapecnozp snapecnoppos` (their
-  own Makefile loop, built only with `TSDB_EC`); `--only man` runs SNAPMAN's refusals (mutant `snapnoreserved`).
+  own Makefile loop, built only with `TSDB_EC`); `--only man` runs SNAPMAN's refusals (mutant `snapnoreserved`) and the install check's name comparisons, counted (n log n, mutant `snaplinear`).
 - `server/rsnap.c`, `server/snapinst.c`, `server/snapinst_run.c` (R4 r4-xferlink, r4-xferinst; D2, D7, D16, D18;
   design-cluster.md 8.1 "Built in R4"): a snapshot's transfer and install. The receiver's driver calls `rsnap_need` at the
   core's `REPL_A_SNAPSHOT` (the notice names the leader); frames REQ, BUSY, GO, DONE, ABORT and the files go on the

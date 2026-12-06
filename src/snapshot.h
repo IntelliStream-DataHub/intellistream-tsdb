@@ -115,8 +115,15 @@ enum snap_mutant { SNAP_MUT_NONE = 0, SNAP_MUT_AFTERP, SNAP_MUT_DICTSHORT, SNAP_
                     * an ec volume nor refused elsewhere; the install's own names not reserved */
                    SNAP_MUT_ECNOVERIFY, SNAP_MUT_ECNOZEQ, SNAP_MUT_ECNOZP, SNAP_MUT_ECNOPPOS, SNAP_MUT_NORESERVED,
                    /* a leader's snapshot that lists one part fewer (tsdbd: TSDB_REPLD_MUTANT=snapdroppart; jepsen-cluster-selftest) */
-                   SNAP_MUT_DROPPART };
+                   SNAP_MUT_DROPPART,
+                   /* the install's check for a file SNAPMAN does not name scans the entries for each file (n^2) */
+                   SNAP_MUT_LINEAR };
 extern int snap_mutant;
+/* comparisons of names the install's check of the directory against SNAPMAN made (tests/test_snapshot.c: n log n) */
+extern _Atomic uint64_t snap_test_cmps;
+/* the install's check of a staged directory against `m` (every file there with its size and xxh64, nothing else);
+ * part of snap_install, public only so that tests/test_snapshot.c can run it on a manifest of any size */
+int inst_verify_files(int sdfd, uint32_t number, const struct snap_man *m, const char *staged);
 
 /* ---- the install (r4-snapinst; snapshot.c's second half has the design) ----
  *

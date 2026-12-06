@@ -116,6 +116,7 @@ void (*snap_test_cut)(struct eng *db, uint64_t p, const char (*parts)[96], size_
 void (*snap_inst_hook)(int at);
 void (*snap_inst_progress_hook)(uint32_t volume, uint64_t bytes_done);
 int snap_mutant;
+_Atomic uint64_t snap_test_cmps;
 
 static void hook(eng *db, int at, const char *arg)
 {
@@ -1093,6 +1094,34 @@ static int cmp_fname(const void *a, const void *b)
     return strcmp((*(const struct snap_file *const *)a)->name, (*(const struct snap_file *const *)b)->name);
 }
 
+/* the entry of a name-sorted index (cmp_fname's order) that has `name`, or NULL: a binary search, so a directory of
+ * n files is checked against n entries in n log n steps, never n^2 (a restored backup's v<N>.man is not our own).
+ * snap_test_cmps counts the comparisons for tests/test_snapshot.c; SNAP_MUT_LINEAR plants the scan it replaced. */
+static const struct snap_file *man_find(const struct snap_file *const *idx, size_t n, const char *name)
+{
+    if (snap_mutant == SNAP_MUT_LINEAR) {
+        for (size_t i = 0; i < n; i++) {
+            atomic_fetch_add_explicit(&snap_test_cmps, 1, memory_order_relaxed);
+            if (!strcmp(idx[i]->name, name))
+                return idx[i];
+        }
+        return NULL;
+    }
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        atomic_fetch_add_explicit(&snap_test_cmps, 1, memory_order_relaxed);
+        int c = strcmp(idx[mid]->name, name);
+        if (c == 0)
+            return idx[mid];
+        if (c < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return NULL;
+}
+
 /* The names the install writes itself: a SNAPMAN that lists one is refused, so a received copy never carries the mark
  * that the install finished (SNAPDONE, which snap_leftovers trusts by its name) or a REPL, FNO, LOCK, PPOS or GCMK of
  * the sender (the install writes PPOS from SNAPMAN's ppos fields) */
@@ -1268,7 +1297,7 @@ static void inst_progress(uint32_t volume, uint64_t bytes_done)
 
 /* every file of the manifest is there with its size and xxh64 (a link entry may be missing: it is made here from the
  * entry it names, the receiver got the file once), nothing else is, every file is synced */
-static int inst_verify_files(int sdfd, uint32_t number, const struct snap_man *m, const char *staged)
+int inst_verify_files(int sdfd, uint32_t number, const struct snap_man *m, const char *staged)
 {
     struct stat *sts = calloc(m->nfiles ? m->nfiles : 1, sizeof *sts);
     if (!sts)
@@ -1314,6 +1343,17 @@ static int inst_verify_files(int sdfd, uint32_t number, const struct snap_man *m
     }
     free(sts);
     /* nothing else: a file the manifest does not name would be taken for the volume's own by the open */
+    const struct snap_file **idx = NULL; /* the entries by name: snap_man_read refused a name twice */
+    if (rc == 0 && m->nfiles) {
+        idx = malloc(m->nfiles * sizeof *idx);
+        if (!idx)
+            rc = TSDB_ERR_NOMEM;
+        else {
+            for (size_t i = 0; i < m->nfiles; i++)
+                idx[i] = &m->files[i];
+            qsort(idx, m->nfiles, sizeof *idx, cmp_fname);
+        }
+    }
     DIR *d = rc == 0 ? dir_open_own(sdfd) : NULL;
     if (rc == 0 && !d)
         rc = TSDB_ERR_IO;
@@ -1322,10 +1362,7 @@ static int inst_verify_files(int sdfd, uint32_t number, const struct snap_man *m
         for (errno = 0; rc == 0 && (e = readdir(d)); errno = 0) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, SNAP_MAN))
                 continue;
-            bool named = false;
-            for (size_t i = 0; i < m->nfiles && !named; i++)
-                named = !strcmp(m->files[i].name, e->d_name);
-            if (!named) {
+            if (!man_find(idx, m->nfiles, e->d_name)) {
                 fprintf(stderr, "tsdb: %s: %s is not the snapshot's (SNAPMAN does not name it)\n", staged, e->d_name);
                 rc = TSDB_ERR_CORRUPT;
             }
@@ -1334,6 +1371,7 @@ static int inst_verify_files(int sdfd, uint32_t number, const struct snap_man *m
             rc = TSDB_ERR_IO; /* a readdir error is an error, never the end of the directory */
         closedir(d);
     }
+    free(idx);
     return rc;
 }
 
