@@ -1142,6 +1142,7 @@ static int delete_cluster_object_locked(eng *db, coldvol *cv, const uint8_t oid[
         if (atomic_compare_exchange_weak(&ecgc_test_del_fail, &f, f - 1))
             return TSDB_ERR_UNAVAILABLE;
     eccache_forget(db->tier, db->tier_vol, oid);
+    int first_err = 0;
     for (unsigned pos = 0; pos < npos; pos++) {
         if (atomic_load(&g->stop) || eng_check(db) || ecgc_volume_pinned(db->tier_vol))
             return TSDB_ERR_STOPPED;
@@ -1171,11 +1172,20 @@ static int delete_cluster_object_locked(eng *db, coldvol *cv, const uint8_t oid[
             atomic_store(&g->fenced, true);
             return CHUNK_ERR_FENCED;
         }
-        if (rc != 0 && rc != TSDB_ERR_NOTFOUND)
+        if (rc == TSDB_ERR_STOPPED)
             return rc;
+        if (rc != 0 && rc != TSDB_ERR_NOTFOUND) {
+            /* Keep deleting the remaining UP stripe positions while one member is away; first_err still withholds
+             * MK_GC_DONE so this oid stays pending in GCMK until every position succeeds. */
+            if (!first_err)
+                first_err = rc;
+            continue;
+        }
         if (ecgc_test_after_del)
             ecgc_test_after_del(db->tier, pos);
     }
+    if (first_err)
+        return first_err;
     if (!cv->ops->writable(cv->ctx))
         return TSDB_ERR_UNAVAILABLE;
     return 0;

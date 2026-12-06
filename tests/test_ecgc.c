@@ -1205,6 +1205,7 @@ static int mj_ship(void *ctx, eng *db, const char *s, const char *n, uint64_t sz
 
 typedef struct mock_cops_state {
     atomic_bool suspended;
+    atomic_int down_pos; /* >=0: mc_del_gc returns TSDB_ERR_UNAVAILABLE for this stripe position */
     _Atomic uint64_t copy_epoch;
     bool rel_enable;
     cold_release rel_cand;
@@ -1233,6 +1234,8 @@ static int mc_del_gc(void *ctx, const uint8_t oid[16], unsigned pos, uint64_t ep
 {
     if (mk_pos == 0 || epoch == 0)
         return TSDB_ERR_INVALID;
+    if (atomic_load(&MC.down_pos) == (int)pos)
+        return TSDB_ERR_UNAVAILABLE;
     return coldops_dir.del(ctx, oid, pos, epoch, COLD_DEL_MKGC);
 }
 static unsigned mc_release_candidates(void *ctx, cold_release *out, unsigned cap)
@@ -1300,6 +1303,7 @@ static int open_cluster_leader(h *x, const char *dir, uint64_t lead_epoch, mock_
     MC_OPS.release_verify = mc_release_verify;
     MC_OPS.release_pos = mc_release_pos;
     atomic_store(&MC.copy_epoch, lead_epoch);
+    atomic_store(&MC.down_pos, -1);
     char dbp[PATH_MAX + 8], spec[8192];
     snprintf(dbp, sizeof dbp, "%s/db", dir);
     int n = snprintf(spec, sizeof spec, "k=%d,m=%d,cache_mb=64,dirs=", K, M);
@@ -1569,6 +1573,35 @@ static void cluster_gc_case(void)
             CHECK(ecgcmk_is_fenced(x.db));
             CHECK(chunks(dir, oid) == npos(oid)); /* refused FENCED, chunks intact */
             CHECK(ecgcmk_pending_has(x.db, oid)); /* kept on pending list */
+            h_close(&x);
+        }
+    }
+
+    /* 5b. One unavailable holder at pos 0 must not block deletion of UP holders at pos 1..npos-1, and must keep oid
+     * pending in GCMK until pos 0 returns. */
+    {
+        char dir[PATH_MAX];
+        uint8_t oid[16];
+        fresh("cg_partial", dir, sizeof dir);
+        make_cluster_dir(dir);
+        mock_jr mj = {0};
+        struct jr_ops jops = {0};
+        h x = {0};
+        atomic_store(&MC.suspended, false);
+        CHECK(open_cluster_leader(&x, dir, 2, &mj, &jops) == 0);
+        if (x.db) {
+            put_object_epoch(&x, 2, junk, sizeof junk, oid);
+            CHECK(chunks(dir, oid) == npos(oid));
+            mk gm = {.type = MK_GC, .span = 1, .u.gc = {.reason = MK_GC_ORPHAN, .noids = 1, .oids = oid}};
+            CHECK(ecgcmk_apply(x.db, 88, &gm) == 0);
+            atomic_store(&MC.down_pos, 0);
+            ecgc_tier_work(x.t);
+            CHECK(chunks(dir, oid) == 1);         /* pos 1..npos-1 deleted despite pos 0 UNAVAILABLE */
+            CHECK(ecgcmk_pending_has(x.db, oid)); /* MK_GC_DONE withheld until pos 0 is deleted */
+            atomic_store(&MC.down_pos, -1);
+            ecgc_tier_work(x.t);
+            CHECK(chunks(dir, oid) == 0);
+            CHECK(!ecgcmk_pending_has(x.db, oid));
             h_close(&x);
         }
     }

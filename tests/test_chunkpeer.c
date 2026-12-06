@@ -68,6 +68,7 @@ struct fake {
     atomic_int read_fail_stripe[NM + 1]; /* >=0: fail CS_OP_READ on this stripe index (cell_off / fail_cell) */
     atomic_int read_delay_stripe[NM + 1]; /* >=0: apply read_delay_ms only on this stripe index; <0: all stripes */
     atomic_uint fail_cell;               /* cell size used with read_fail_stripe / read_delay_stripe */
+    atomic_int net_calls;
     void (*after_del_rel)(uint32_t node, const struct cs_req *r);
     pthread_cond_t hcv;
     struct chunkpeer_view view;
@@ -90,6 +91,7 @@ static uint64_t mono_ms(void)
 static int f_call(void *arg, uint32_t node, const struct cs_req *r, int tmo, int32_t *rc, uint8_t **body, size_t *n)
 {
     (void)arg, (void)tmo;
+    atomic_fetch_add(&F.net_calls, 1);
     *body = NULL;
     if (node == 0 || node > NM || (atomic_load(&F.down) >> node & 1))
         return TSDB_ERR_UNAVAILABLE;
@@ -223,6 +225,7 @@ static void cluster_up(const char *name, char *dir, size_t cap)
     atomic_store(&F.flip_byte, 0);
     atomic_store(&F.read_timeout, 0);
     atomic_store(&F.fail_cell, 0);
+    atomic_store(&F.net_calls, 0);
     for (uint32_t i = 0; i <= NM; i++) {
         atomic_store(&F.read_delay_ms[i], 0);
         atomic_store(&F.put_delay_ms[i], 0);
@@ -1575,18 +1578,26 @@ static void test_filling_reads_and_release(void)
     CHECK(coldops_peer.release_pos(ctx, 0, 1, 2, 5, 42) == TSDB_ERR_UNAVAILABLE);
     CHECK(coldops_peer.release_verify(ctx, 0, 1, 2, live, 3) == 1);
 
-    /* 5d. Former holder DOWN skips without network call; DESTROYED retires with 0 without network call. */
+    /* 5d. Former holder or stripe member DOWN skips without network call; DESTROYED retires without network call. */
     atomic_store(&g_rel_guard_rc, 0);
     CP.node_state = mock_node_state;
     atomic_store(&g_mock_node_state, CP_NODE_DOWN);
     atomic_store(&g_del_rel_calls, 0);
+    atomic_store(&F.net_calls, 0);
     CHECK(coldops_peer.release_pos(ctx, 0, 1, 2, 5, 42) == TSDB_ERR_UNAVAILABLE);
+    CHECK(coldops_peer.release_verify(ctx, 0, 1, 2, live, 3) == -1);
+    CHECK(coldops_peer.del_gc(ctx, old_o.oid, 0, 5, 42) == TSDB_ERR_UNAVAILABLE);
+    CHECK(coldops_peer.list_names(ctx, count_fn, NULL) == TSDB_ERR_UNAVAILABLE);
     CHECK(atomic_load(&g_del_rel_calls) == 0);
+    CHECK(atomic_load(&F.net_calls) == 0);
     atomic_store(&g_mock_node_state, CP_NODE_DESTROYED);
     CHECK(coldops_peer.release_pos(ctx, 0, 1, 2, 5, 42) == 0);
+    CHECK(coldops_peer.del_gc(ctx, old_o.oid, 0, 5, 42) == TSDB_ERR_NOTFOUND);
+    CHECK(coldops_peer.list_names(ctx, count_fn, NULL) == TSDB_ERR_UNAVAILABLE);
     CHECK(atomic_load(&g_del_rel_calls) == 0);
-    CHECK(coldops_peer.release_verify(ctx, 0, 1, 2, live, 3) == 1); /* chunk still on disk */
+    CHECK(atomic_load(&F.net_calls) == 0);
     CP.node_state = NULL;
+    CHECK(coldops_peer.release_verify(ctx, 0, 1, 2, live, 3) == 1); /* chunk still on disk */
 
     /* 5e. Chain move A(1)->B(6) at V=2, then B(6)->C(6, whole) at V=3 (set_ver > ver, stripe[0] != 1):
      *     pending release for A at V=2 MUST STILL delete A's remaining chunk instead of leaking it! */

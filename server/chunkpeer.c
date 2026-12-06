@@ -2128,8 +2128,13 @@ static int p_del(void *ctx, const uint8_t oid[16], unsigned pos, uint64_t epoch,
         return rc;
     if (pos >= v.nstripe)
         return TSDB_ERR_NOTFOUND;
-    if (p->cp->node_state && p->cp->node_state(p->cp->view_arg, v.stripe[pos]) == CP_NODE_DESTROYED)
-        return TSDB_ERR_NOTFOUND;
+    if (p->cp->node_state) {
+        int nst = p->cp->node_state(p->cp->view_arg, v.stripe[pos]);
+        if (nst == CP_NODE_DESTROYED)
+            return TSDB_ERR_NOTFOUND;
+        if (nst == CP_NODE_DOWN)
+            return TSDB_ERR_UNAVAILABLE;
+    }
     struct cs_req r;
     req_init(&r, CS_OP_DEL, p->volume, epoch, p->vuuid, oid, pos);
     int32_t arc = 0;
@@ -2153,8 +2158,13 @@ static int p_del_gc(void *ctx, const uint8_t oid[16], unsigned pos, uint64_t epo
         return rc;
     if (pos >= v.nstripe)
         return TSDB_ERR_NOTFOUND;
-    if (p->cp->node_state && p->cp->node_state(p->cp->view_arg, v.stripe[pos]) == CP_NODE_DESTROYED)
-        return TSDB_ERR_NOTFOUND;
+    if (p->cp->node_state) {
+        int nst = p->cp->node_state(p->cp->view_arg, v.stripe[pos]);
+        if (nst == CP_NODE_DESTROYED)
+            return TSDB_ERR_NOTFOUND;
+        if (nst == CP_NODE_DOWN)
+            return TSDB_ERR_UNAVAILABLE;
+    }
     struct cs_req r;
     req_init(&r, CS_OP_DEL, p->volume, epoch, p->vuuid, oid, pos);
     int32_t arc = 0;
@@ -2187,12 +2197,14 @@ static int list_entry(const uint8_t *e, chunk_listed *c, uint8_t vuuid[16])
 static int list_page(pctx *p, uint32_t node, bool has_cursor, const uint8_t coid[16], unsigned cpos, uint32_t max,
                      uint8_t **body, size_t *bn, uint32_t *n, bool *more)
 {
+    *body = NULL;
+    if (p->cp->node_state && p->cp->node_state(p->cp->view_arg, node) != CP_NODE_UP)
+        return TSDB_ERR_UNAVAILABLE;
     struct cs_req r;
     req_init(&r, CS_OP_LIST, p->volume, 0, NULL, has_cursor ? coid : NULL, has_cursor ? cpos : 0);
     r.has_cursor = has_cursor;
     r.len = max;
     int32_t arc = 0;
-    *body = NULL;
     int rc = p->cp->net.call(p->cp->net.arg, node, &r, timeout_of(p->cp), &arc, body, bn);
     if (rc == 0 && arc != 0)
         rc = arc;
