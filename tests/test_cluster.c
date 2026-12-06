@@ -14837,16 +14837,54 @@ static void scen_drvcheck(void)
 /* replbulk (rd-nocheck, AUDIT item 8): nothing sends a driver frame on a bulk link, so one there is a frame type a
  * flipped bit turned into a user type: the receiver closes the bulk link (the files on it begin again on the next).
  * TSDB_REPLD_TEST=bulkframe makes the leader send every 16th APPEND on the replica's bulk link as well; the rows all
- * arrive on the log links. TSDB_REPLD_MUTANT=bulkframes takes the frame as one of the log link. */
+ * arrive on the log links. TSDB_REPLD_MUTANT=bulkframes takes the frame as one of the log link.
+ * The hook's frame goes out only while the leader's bulk link to that replica is open (plink_sendv says PL_E_DOWN
+ * otherwise, and the hook drops it), and nothing waits for that link: the ISR needs the log link only, the first dials
+ * of both kinds are refused until the replica knows the leader (the backoff grows towards 2 s), and every refusal
+ * closes the bulk link again until the redial. So all 200 rows can go with one replica's bulk link down at each 16th
+ * APPEND (CI, 2026-12-06). The rows go on, 16 at a time, until both replicas logged a refusal; 30 s is many redials. */
 static void scen_replbulk(void)
 {
     int L = repl_hook_run("replbulk", "TSDB_REPLD_TEST=bulkframe");
-    int seen = 0;
-    for (int i = 0; i < 3; i++)
-        seen += i != L && log_has(i, "on a bulk link: the link is closed");
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], "rf", 30000);
+    int seen = 0, more = 0;
+    for (uint64_t t0 = now_ms();;) {
+        seen = 0;
+        for (int i = 0; i < 3; i++)
+            seen += i != L && log_has(i, "on a bulk link: the link is closed");
+        if (seen == 2 || now_ms() - t0 > 30000)
+            break;
+        for (int k = 0; k < 16; k++, more++) {
+            int64_t ts = 3000000 + 1000LL * more;
+            float val = (float)more;
+            int rc = tsdbc_insert_series(c, id, &ts, &val, 1);
+            if (rc != 0)
+                die("write %d after the first 200: %s", more, ers(rc));
+        }
+        usleep(50000); /* a redial takes 25 ms to 2 s (jittered backoff): no need to fill the log meanwhile */
+    }
+    tsdbc_close(c);
     if (seen != 2)
-        die("no driver frame on a bulk link was refused on %d of the two replicas", 2 - seen);
-    printf("  replbulk: 200 rows, every 16th APPEND also on the bulk link, refused there, all in both replicas' logs\n");
+        die("no driver frame on a bulk link was refused on %d of the two replicas (200 rows and %d more in 30 s)",
+            2 - seen, more);
+    if (more > 0) {
+        /* the refusals may have come during these rows only: they too must reach both replicas' logs */
+        int64_t last = 3000000 + 1000LL * (more - 1);
+        for (int i = 0; i < 3; i++) {
+            if (i == L)
+                continue;
+            uint64_t t0 = now_ms();
+            while (!wal_holds_ts(i, last)) {
+                if (now_ms() - t0 > 20000)
+                    die("the last of %d more rows did not reach replica %d's log in 20 s", more, i);
+                usleep(5000);
+            }
+        }
+        await_isr(L, "rf", 3, 10000, "every replica in the ISR after the refused bulk frames");
+    }
+    printf("  replbulk: 200 rows and %d more, every 16th APPEND also on the bulk link, refused there by both "
+           "replicas, all in both replicas' logs\n", more);
     stop_all();
 }
 
