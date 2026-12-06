@@ -261,13 +261,28 @@ static void nap_ms(int ms)
         CHECK(cond);                                                                                               \
     } while (0)
 
+static size_t tcp_buf_max(const char *path, size_t fallback)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return fallback;
+    unsigned long long a = 0, b = 0, c = 0;
+    int got = fscanf(f, "%llu %llu %llu", &a, &b, &c);
+    fclose(f);
+    return got == 3 && c > 0 ? (size_t)c : fallback;
+}
+
 static int slow_raw_cb(void *ctx, const int64_t *ts, const float *vals, size_t n)
 {
     (void)ts;
     (void)vals;
     size_t *cnt = ctx;
+    bool first = (*cnt == 0);
     *cnt += n;
-    nap_ms(200); /* pace client reads so the server's 1 s tick fires query_deadline_ms mid-stream */
+    /* Pause once on the first chunk for 2 s (> server's 1 s event-loop tick) so the server fills its
+     * output + loopback TCP buffers, blocks in out_wait, and fires query_deadline_ms; then drain at full speed. */
+    if (first)
+        nap_ms(2000);
     return 0;
 }
 
@@ -276,8 +291,11 @@ static int slow_values_cb(void *ctx, const int64_t *ts, const tsdb_values *col, 
     (void)ts;
     (void)col;
     size_t *cnt = ctx;
+    bool first = (*cnt == 0);
     *cnt += n;
-    nap_ms(200); /* pace client reads so the server's 1 s tick fires query_deadline_ms mid-stream */
+    /* Same one-shot 2 s pause as slow_raw_cb. */
+    if (first)
+        nap_ms(2000);
     return 0;
 }
 
@@ -574,14 +592,26 @@ int main(int argc, char **argv)
     CHECK(mrc == TSDB_ERR_STOPPED);
     CHECK(mcnt >= 1);
 
-    /* 8. Query deadline actually fires on a large multi-chunk QUERY_VALUES when client reads slowly. */
+    /* 8. Query deadline actually fires mid-stream on a large multi-chunk QUERY_VALUES when the client pauses
+     *    on the first chunk. Size the result past 2 * (OUT_CAP + OUT_PIECE) (18 MiB) + loopback TCP autotuned
+     *    buffers so the worker is forced into out_wait across the 1 s event-loop tick. */
     tsdb_sid sl = 0;
     CHECK(tsdbc_series_create(rc, "t_a/slow", TSDB_FLOAT64, NULL, &sl) == 0);
-    enum { BIG_N = 100000 };
+    enum { BIG_N = 100000, CHUNK_ROWS = 16384 };
+    size_t rmem = tcp_buf_max("/proc/sys/net/ipv4/tcp_rmem", 6u << 20);
+    size_t wmem = tcp_buf_max("/proc/sys/net/ipv4/tcp_wmem", 4u << 20);
+    size_t pipe_bytes = (18u << 20) + rmem + wmem;
+    if (pipe_bytes > (128u << 20))
+        pipe_bytes = 128u << 20;
+    size_t target_bytes = pipe_bytes + (32u << 20);
+    if (target_bytes < (72u << 20))
+        target_bytes = 72u << 20;
+    int slow_val_batches = (int)((target_bytes + (size_t)BIG_N * 16 - 1) / ((size_t)BIG_N * 16));
+    int slow_raw_batches = (int)((target_bytes + (size_t)BIG_N * 12 - 1) / ((size_t)BIG_N * 12));
     int64_t *bts = malloc(BIG_N * sizeof *bts);
     double *bv = malloc(BIG_N * sizeof *bv);
     CHECK(bts && bv);
-    for (int j = 0; j < 20; j++) {
+    for (int j = 0; j < slow_val_batches; j++) {
         for (int i = 0; i < BIG_N; i++) {
             bts[i] = 1700000000000LL + ((int64_t)j * BIG_N + i) * 10;
             bv[i] = (double)(i & 1023);
@@ -595,6 +625,7 @@ int main(int argc, char **argv)
     size_t scnt = 0;
     int s_rc = tsdbc_query_values(rc, sl, 0, 1800000000000LL, NULL, slow_values_cb, &scnt);
     CHECK(s_rc == TSDB_ERR_STOPPED);
+    CHECK(scnt + CHUNK_ROWS < (size_t)slow_val_batches * BIG_N);
 
     /* Same deadline check for QUERY_RAW (covers raw_cb cancellation & STOPPED mapping). */
     tsdb_sid sl_f32 = 0;
@@ -603,7 +634,7 @@ int main(int argc, char **argv)
     float *rv = malloc(BIG_N * sizeof *rv);
     CHECK(rts && rv);
     atomic_store(&g_st->query_timeout_ms, 0);
-    for (int j = 0; j < 20; j++) {
+    for (int j = 0; j < slow_raw_batches; j++) {
         for (int i = 0; i < BIG_N; i++) {
             rts[i] = 1700000000000LL + ((int64_t)j * BIG_N + i) * 10;
             rv[i] = (float)(i & 1023);
@@ -616,6 +647,7 @@ int main(int argc, char **argv)
     scnt = 0;
     s_rc = tsdbc_query_raw(rc, sl_f32, 0, 1800000000000LL, slow_raw_cb, &scnt);
     CHECK(s_rc == TSDB_ERR_STOPPED);
+    CHECK(scnt + CHUNK_ROWS < (size_t)slow_raw_batches * BIG_N);
     atomic_store(&g_st->query_timeout_ms, 0);
 
     /* Connection MUST remain usable after both CANCEL and deadline cancellation. */
