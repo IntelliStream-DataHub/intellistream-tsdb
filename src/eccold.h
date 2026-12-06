@@ -113,11 +113,12 @@ extern void (*_Atomic eccold_test_hook)(struct eng *db, int step);
  * the key's memtable rows in no part); fencekeyonly: the fence covers only the buckets of the series in the settled
  * parts; stripewaitfenced: the wait for the positions runs under the fence; degtwo: allows degraded settle with 2
  * positions down; degnoupcheck: skips the pre-MK_COLD UP verification; degnopositions: writes full positions bitmap
- * instead of k+m-1 on a degraded settle. */
+ * instead of k+m-1 on a degraded settle; noadmitprobe: the settle puts its objects without asking whether the volume
+ * would admit the COLD marker now (eng_leader_admits), so a refusal below min_isr leaves orphans behind. */
 enum { ECCOLD_MUT_NONE = 0, ECCOLD_MUT_CUTNOGATE, ECCOLD_MUT_CUTNOWAIT, ECCOLD_MUT_TTLSETTLING,
        ECCOLD_MUT_CUTNOROTATE, ECCOLD_MUT_FENCEKEYONLY, ECCOLD_MUT_STRIPEWAITFENCED,
        ECCOLD_MUT_DEGTWO, ECCOLD_MUT_DEGNOUPCHECK, ECCOLD_MUT_DEGNOPOSITIONS,
-       ECCOLD_MUT_RETIREDUNNAMED };
+       ECCOLD_MUT_RETIREDUNNAMED, ECCOLD_MUT_NOADMITPROBE };
 extern int eccold_mutant;
 /* the number of files one marker may name in place of MK_FILES_MAX (0: MK_FILES_MAX), for test_eccold's toomany */
 extern _Atomic size_t eccold_test_files_max;

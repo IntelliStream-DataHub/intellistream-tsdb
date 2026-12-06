@@ -135,16 +135,27 @@ static void tr_end(struct rvol *rv, struct rtr *t, const char *why)
     t->blind = 0;
 }
 
-int rtr_admit_ok(struct rvol *rv)
+static int admit_ok(struct rvol *rv, bool count)
 {
     struct rtr *t = rv->tr;
     if (!t || t->state == RT_IDLE)
         return 1;
     if (t->blind) {
-        atomic_fetch_add_explicit(&n_blind, 1, memory_order_relaxed);
+        if (count)
+            atomic_fetch_add_explicit(&n_blind, 1, memory_order_relaxed);
         return 1;
     }
     return t->state == RT_DRAIN && rtr_mutant() == RTM_ADMIT;
+}
+
+int rtr_admit_ok(struct rvol *rv)
+{
+    return admit_ok(rv, true);
+}
+
+int rtr_admit_would(struct rvol *rv)
+{
+    return admit_ok(rv, false);
 }
 
 int rtr_draining(struct rvol *rv)

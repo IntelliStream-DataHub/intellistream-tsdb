@@ -217,6 +217,9 @@ void repl_free(struct repl *r);
 /* Leader: append a record of n positions written by a client; *pos gets its first position. REPL_OK, or
  * REPL_E_NOTLEADER / REPL_E_ISR / REPL_E_FAILED with nothing written. The REPLY for it comes later. */
 int repl_write(struct repl *r, uint32_t n, uint64_t *pos);
+/* Leader: what repl_write would answer now (REPL_OK, REPL_E_NOTLEADER, REPL_E_ISR, REPL_E_FAILED; a failed allocation
+ * aside), with nothing written: a settle asks it before it puts objects that only an admitted marker would name. */
+int repl_can_write(const struct repl *r);
 /* The last SYNC finished: every position up to `end` is durable. The core takes no more than the written end the
  * SYNC was issued for, lowered by every cut since: a sync issued before a cut does not cover records written again
  * after it (a driver that reports the end it asked for is right). */

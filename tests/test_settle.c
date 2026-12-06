@@ -31,7 +31,8 @@
  *
  * Mutants (--mutant NAME, src/settle.h; each must fail it): ecrankdown (basic), settlenocheck (corrupt), settletwopass
  * (flip), settlebusy (policy), coarsewhole (coarse); gcskipput gcskipindex gcskipopen gcskipelse gcskipswap
- * gcskipdiscard gccommitted gcdouble (gcpaths), gcearly nullnosync syncfailgo (gcpower), nohaltstop (halt). Usage: test_settle [--quick] [--case NAME]
+ * gcskipdiscard gccommitted gcdouble (gcpaths), gcearly nullnosync syncfailgo (gcpower), nohaltstop (halt),
+ * backoffhour (backoff). Usage: test_settle [--quick] [--case NAME]
  * [--mutant NAME] [SCRATCH]
  */
 #include "internal.h"
@@ -1049,6 +1050,7 @@ static void backoff_case(void)
     for (int i = 0; i < 2000 && atomic_load(&settle_failed) == f0; i++)
         sleep_ms(10);
     CHECK(atomic_load(&settle_failed) == f0 + 1);
+    wait_rounds(1); /* the round that failed has stamped its wait (at its end) before the clock moves */
     for (int i = 0; have && i < 3; i++)
         CHECK(chmod(vd[i], sb[i].st_mode & 07777) == 0);
     atomic_store(&NOW, 3 * DAY + HOUR - 1000); /* within the hour: left alone */
@@ -1058,8 +1060,60 @@ static void backoff_case(void)
     CHECK(ec == 0 && atomic_load(&settle_failed) == f0 + 1);
     atomic_store(&NOW, 3 * DAY + HOUR + 1000);
     CHECK(wait_settled(d.db, 0, 20000));
+    /* a transient refusal (a store or position not UP, the ISR below min_isr, deposed: UNAVAILABLE) is no fault of the
+     * key: it is tried again after ECPOLICY_RETRY_MS, never an hour later (backoffhour: the hour) */
+    atomic_store(&settle_test_fail_rc, TSDB_ERR_UNAVAILABLE);
+    atomic_store(&settle_test_fail_skip, 0);
+    atomic_store(&settle_test_fail_at, SETTLE_FAIL_PUT);
+    f0 = atomic_load(&settle_failed);
+    write_rows(d.db, s, DAY + 1000, 5000, 2000, 0);
+    CHECK(eng_flush(d.db) == 0);
+    CHECK(eng_optimize(d.db) == 0);
+    for (int i = 0; i < 2000 && atomic_load(&settle_failed) == f0; i++)
+        sleep_ms(10);
+    CHECK(atomic_load(&settle_failed) == f0 + 1);
+    CHECK(atomic_load(&settle_test_fail_at) == SETTLE_FAIL_NONE); /* taken */
+    wait_rounds(5); /* the clock stands: not yet */
+    key_count(d.db, 1, &all, &ec);
+    CHECK(all > 0 && ec == 0 && atomic_load(&settle_failed) == f0 + 1);
+    /* refused again in a row: the wait doubles (2 x ECPOLICY_RETRY_MS from the second refusal) */
+    atomic_store(&settle_test_fail_at, SETTLE_FAIL_PUT);
+    int64_t t1 = atomic_load(&NOW) + ECPOLICY_RETRY_MS + 1000;
+    atomic_store(&NOW, t1);
+    for (int i = 0; i < 2000 && atomic_load(&settle_failed) == f0 + 1; i++)
+        sleep_ms(10);
+    CHECK(atomic_load(&settle_failed) == f0 + 2);
+    CHECK(atomic_load(&settle_test_fail_at) == SETTLE_FAIL_NONE);
+    wait_rounds(1);
+    atomic_store(&NOW, t1 + ECPOLICY_RETRY_MS + 1000); /* past the first wait, not the doubled one */
+    wait_rounds(5);
+    key_count(d.db, 1, &all, &ec);
+    CHECK(all > 0 && ec == 0 && atomic_load(&settle_failed) == f0 + 2);
+    atomic_store(&NOW, t1 + 2 * ECPOLICY_RETRY_MS + 1000);
+    CHECK(wait_settled(d.db, 1, 20000));
+    /* a real failure (CORRUPT) keeps the hour, past the transient cap too */
+    atomic_store(&settle_test_fail_rc, TSDB_ERR_CORRUPT);
+    atomic_store(&settle_test_fail_at, SETTLE_FAIL_PUT);
+    f0 = atomic_load(&settle_failed);
+    int64_t t2 = atomic_load(&NOW);
+    write_rows(d.db, s, 2 * DAY + 1000, 5000, 2000, 0);
+    CHECK(eng_flush(d.db) == 0);
+    CHECK(eng_optimize(d.db) == 0);
+    for (int i = 0; i < 2000 && atomic_load(&settle_failed) == f0; i++)
+        sleep_ms(10);
+    CHECK(atomic_load(&settle_failed) == f0 + 1);
+    wait_rounds(1);
+    atomic_store(&NOW, t2 + ECPOLICY_RETRY_MAX_MS + 1000);
+    wait_rounds(5);
+    key_count(d.db, 2, &all, &ec);
+    CHECK(all > 0 && ec == 0 && atomic_load(&settle_failed) == f0 + 1);
+    atomic_store(&NOW, t2 + HOUR + 1000);
+    CHECK(wait_settled(d.db, 2, 20000));
+    atomic_store(&settle_test_fail_rc, 0);
+    atomic_store(&settle_test_fail_at, SETTLE_FAIL_NONE);
     t_close(&d);
-    printf("  backoff: a failed settle is not retried within the hour, then is\n");
+    printf("  backoff: a failed settle (IO, CORRUPT) is not retried within the hour, then is; a transient refusal "
+           "(UNAVAILABLE) is retried after seconds, the wait doubling while it is refused\n");
 }
 
 static void eager_case(void)

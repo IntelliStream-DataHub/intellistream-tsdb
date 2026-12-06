@@ -19,7 +19,8 @@
  * leader reopens with a PPOS record for every listed part, the .ec included (src/ppos.h; the swap's records, written
  * by ecapply_swap_pre before its intent).
  *
- * Planted bugs (--mutant NAME, eccold.h): cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced;
+ * Planted bugs (--mutant NAME, eccold.h): cutnogate cutnowait ttlsettling cutnorotate fencekeyonly stripewaitfenced
+ * noadmitprobe (down);
  * ppos.h's pposswapnone (the swap records nothing for its .ec parts) and pposswapafter (only after its renames: only
  * a power loss sees it); jrbarge (eng_test_mutant: jr_serial a plain mutex again, ticket); the Makefile requires each
  * to fail this test. An alarm ends a hung run with status 3 (a hang must not survive).
@@ -138,10 +139,19 @@ static int xp_ship(void *ctx, eng *db, const char *name, const char *mname, uint
 }
 static int xp_wait(void *ctx, eng *db, uint64_t last) { return (void)ctx, (void)db, (void)last, 0; }
 static void xp_seg_done(void *ctx, eng *db, uint64_t seq) { (void)ctx, (void)db, (void)seq; }
+/* the driver would refuse a marker (the ISR below min_isr, say): its admit and its probe answer UNAVAILABLE */
+static _Atomic bool REFUSE;
+static int xp_admit_probe(void *ctx, eng *db)
+{
+    (void)ctx, (void)db;
+    return atomic_load(&REFUSE) ? TSDB_ERR_UNAVAILABLE : 0;
+}
 static int xp_admit(void *ctx, eng *db, uint64_t fno, uint32_t span)
 {
     xport *x = ctx;
     (void)db;
+    if (eng_admit_marker && atomic_load(&REFUSE))
+        return TSDB_ERR_UNAVAILABLE;
     pthread_mutex_lock(&x->mu);
     if (x->nadm < 1024)
         x->adm_fno[x->nadm] = fno, x->adm_span[x->nadm++] = span;
@@ -296,7 +306,8 @@ static int lopen(lt *L)
         return rc;
     }
     L->ops = (struct jr_ops){.ctx = &L->x, .ship = xp_ship, .wait = xp_wait, .seg_done = xp_seg_done,
-                             .admit = xp_admit, .bytes = xp_bytes, .synced = xp_synced};
+                             .admit = xp_admit, .admit_probe = xp_admit_probe, .bytes = xp_bytes,
+                             .synced = xp_synced};
     rc = eng_leader_attach(L->db, &L->ops);
     if (rc == 0) /* the replicas hold what an earlier open wrote: the commit point at the log's end */
         eng_leader_commit(L->db, ld_last(L->db));
@@ -845,6 +856,15 @@ static void test_down(void)
     eccold_test_last(&c);
     CHECK(!c.gated && c.nobjs == 0);
     atomic_store(&DOWN, false);
+    /* the volume would not admit the COLD marker (below min_isr, not leading): refused before any put, so a retry
+     * within seconds (ecpolicy_settle_refused) leaves no orphans behind (noadmitprobe: put, then refused at the
+     * marker) */
+    atomic_store(&REFUSE, true);
+    CHECK(settle_key(L.db, KEY) == TSDB_ERR_UNAVAILABLE && chunks(&L) == 0);
+    eccold_test_last(&c);
+    CHECK(!c.gated && c.nobjs == 0 && c.rc == TSDB_ERR_UNAVAILABLE);
+    atomic_store(&REFUSE, false);
+    CHECK(chunks_go(&L, 0));
     /* DOWN after the puts: waited for wait_max_s without a fence */
     atomic_store(&CASE_HOOK, putdown_hook);
     st s;

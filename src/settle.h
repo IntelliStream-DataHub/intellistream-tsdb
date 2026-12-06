@@ -119,8 +119,22 @@ extern bool ecpolicy_test_cap_hit;
 void ecpolicy_set_test_fill_pct(int pct);
 /* tests: count of real fstatvfs() calls performed by ecpolicy_sample_fill (proves <= 1/s rate limit). */
 extern atomic_uint_fast64_t ecpolicy_fill_samples;
-/* A settle of key failed (not STOPPED): the policy leaves the key alone for an hour. */
+/* A settle of key failed for good (not STOPPED; a check that failed, CORRUPT, IO, more parts than a marker names): the
+ * policy leaves the key alone for an hour (ECPOLICY_BACKOFF_MS). */
 void ecpolicy_failed(eng *db, int64_t key, int64_t now_ms);
+/* A settle of key was refused with rc. A transient refusal (ecpolicy_transient: the ISR below min_isr, the epoch moved,
+ * a store or stripe position not UP, deposed, fenced) says nothing about the key: it is tried again after
+ * ECPOLICY_RETRY_MS, doubled at each refusal in a row up to ECPOLICY_RETRY_MAX_MS. Anything else (a full store too) is
+ * ecpolicy_failed's hour. Returns the wait chosen (ms); *again (may be NULL) is set when the wait was at its cap
+ * already (the caller logged the key's refusals up to the cap and says no more while they go on). */
+int64_t ecpolicy_settle_refused(eng *db, int64_t key, int64_t now_ms, int rc, bool *again);
+/* The reason the settle running on this thread gave up, for the settle thread's one log line about the key (a
+ * string constant; src/eccold.c and eng_settle name the refusals that say nothing else). Cleared per settle. */
+void settle_note_why(const char *why);
+/* rc refuses a settle for now, not for good (see ecpolicy_settle_refused) */
+bool ecpolicy_transient(int rc);
+/* key settled: its failure entry, if any, goes (the next transient refusal starts at ECPOLICY_RETRY_MS again) */
+void ecpolicy_forget(eng *db, int64_t key);
 /* A settle happened (eager mode counts them: at most ECPOLICY_EAGER_PER_MIN a minute per engine). */
 void ecpolicy_settled(eng *db, int64_t now_ms);
 /* A re-encode of key failed (not STOPPED): per-key backoff for ECPOLICY_BACKOFF_MS. */
@@ -128,6 +142,8 @@ void ecpolicy_reencode_failed(eng *db, int64_t key, int64_t now_ms);
 /* A re-encode happened (eager mode counts them: at most ECPOLICY_EAGER_REENCODE_PER_MIN a minute per engine). */
 void ecpolicy_reencoded(eng *db, int64_t now_ms);
 #define ECPOLICY_BACKOFF_MS (3600 * 1000LL)
+#define ECPOLICY_RETRY_MS (5 * 1000LL)        /* the first wait after a transient refusal */
+#define ECPOLICY_RETRY_MAX_MS (300 * 1000LL)  /* the cap of its doubling */
 #define ECPOLICY_FILL_SAMPLE_MS 1000LL
 #define ECPOLICY_EAGER_PER_MIN 30
 #define ECPOLICY_EAGER_REENCODE_PER_MIN 15
@@ -141,7 +157,7 @@ extern atomic_uint ecpolicy_objects_max;
 /* The policy's per-engine state (db->ecstate->settle; src/settle.c makes it, src/ecpolicy.c uses it under pmu) */
 typedef struct ecpolicy_state {
     pthread_mutex_t pmu; /* a leaf */
-    struct { int64_t key, at_ms; } fail[ECPOLICY_FAILS];
+    struct { int64_t key, at_ms, wait_ms; } fail[ECPOLICY_FAILS]; /* wait_ms: the key is left alone that long */
     size_t nfail;
     struct { int64_t key, at_ms; } rfail[ECPOLICY_FAILS];
     size_t nrfail;
@@ -177,6 +193,9 @@ extern atomic_uint_fast64_t reencode_done, reencode_failed, reencode_abandoned;
  * part_open_ec (the tmp .ec written). 0: none. */
 enum { SETTLE_FAIL_NONE = 0, SETTLE_FAIL_PUT, SETTLE_FAIL_INDEX, SETTLE_FAIL_OPEN };
 extern atomic_int settle_test_fail_at, settle_test_fail_skip;
+/* the code a planted PUT failure returns in place of TSDB_ERR_IO (0: IO), e.g. TSDB_ERR_UNAVAILABLE as a put that a
+ * store not UP or a deposed leader refused */
+extern atomic_int settle_test_fail_rc;
 
 /* planted bugs (tests/test_settle.c --mutant NAME, or TSDB_SETTLE_MUTANT=NAME in the environment; the Makefile requires
  * each to fail the test): ecrankdown: in memory only, an .ec part ranks below every other part of its partition (its
@@ -207,7 +226,10 @@ enum { SETTLE_MUT_NONE = 0, SETTLE_MUT_RANKDOWN, SETTLE_MUT_NOCHECK, SETTLE_MUT_
        /* R15 settle policy mutants (tests/test_settle.c --case r15policy --mutant NAME): afterignored: uses grace_s
         * instead of tier_after_s on a TIERS-opened tier; highnotoldest: picks the newest eligible key instead of the
         * oldest under tier_high_pct; settledegraded: settles on a single-server tier while a store is DOWN/REPLACING */
-       SETTLE_MUT_AFTERIGNORED, SETTLE_MUT_HIGHNOTOLDEST, SETTLE_MUT_SETTLEDEGRADED };
+       SETTLE_MUT_AFTERIGNORED, SETTLE_MUT_HIGHNOTOLDEST, SETTLE_MUT_SETTLEDEGRADED,
+       /* backoffhour (test_settle --case backoff): a transient refusal (UNAVAILABLE) backs the key off for the hour of
+        * a real failure, as before ecpolicy_settle_refused */
+       SETTLE_MUT_BACKOFFHOUR };
 extern int settle_mutant;
 int settle_mutant_parse(const char *name); /* -1 when unknown */
 /* For tests: the streaming xxh64 the fill hashes the object with, fed lens[0..n) bytes of buf in turn (it must equal

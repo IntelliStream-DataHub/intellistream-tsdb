@@ -11,9 +11,10 @@
  *     write into the key's days for as long): every position UP and writable, the epoch and the stripe version the
  *     ops say now are those the objects were put under. A settle that finds a position not UP before its first put
  *     gives up at once (UNAVAILABLE, nothing put): the one settle thread of the tier never waits for an outage that
- *     was there before it began, so every other volume's settle goes on and the key is tried again an hour later.
+ *     was there before it began, so every other volume's settle goes on and the key is tried again seconds later,
+ *     then minutes (a transient refusal: ecpolicy_settle_refused, never the hour of a real failure).
  *     Only a position that drops during the puts is waited for, at most settle_wait_max_s (polled), then given up:
- *     the objects go to r7-gc as orphans, the policy tries the key again an hour later.
+ *     the objects go to r7-gc as orphans, and the policy tries the key again as above.
  *  3. The gate: lw_enter with a fence over every bucket of series and the key's whole time range (D3: a row of any
  *     series, of any class, into those days waits, which is cheap because a settled key's days are at rest), taking
  *     jr_serial (D4: every large write and drop of the volume waits, so marker order is effect order). L = the log end
@@ -88,7 +89,7 @@ int eccold_mutant_parse(const char *name)
 {
     static const char *const names[] = {"",            "cutnogate",      "cutnowait",        "ttlsettling",
                                         "cutnorotate", "fencekeyonly",   "stripewaitfenced", "degtwo",
-                                        "degnoupcheck", "degnopositions", "retiredunnamed"};
+                                        "degnoupcheck", "degnopositions", "retiredunnamed", "noadmitprobe"};
     for (int i = 1; i < (int)(sizeof names / sizeof *names); i++)
         if (strcmp(name, names[i]) == 0)
             return i;
@@ -581,8 +582,10 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
     if (dw)
         atomic_store_explicit(&dw->waiting, false, memory_order_relaxed);
     coldvol *cv = tier_cold(db);
-    if (!cv)
+    if (!cv) {
+        settle_note_why("no cold volume attached");
         return TSDB_ERR_UNAVAILABLE;
+    }
     if (!np || np > MK_FILES_MAX)
         return TSDB_ERR_INVALID;
     eccold_cut cut;
@@ -610,10 +613,18 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
     bool put_counted = false;
     uint32_t posmask = 0;
     uint32_t written_union = 0;
+    /* a volume that would not admit the COLD marker now (below min_isr, not leading, draining, no lease) refuses the
+     * settle before anything: before the stripe's degraded wait (which would start, say so and restart its clock each
+     * time the policy asks again) and, asked again below, before any put */
+    if (eccold_mutant != ECCOLD_MUT_NOADMITPROBE && (rc = eng_leader_admits(db)) != 0) {
+        settle_note_why("the volume admits no marker now (not leading, the ISR below min_isr, draining or no lease)");
+        goto out;
+    }
     if (cv->ops->stripe_up_mask) {
         /* Note: after a leader change while a stripe member is down, chunkpeer's p_writable() requires every stripe
          * member to hold the new epoch before puts resume (fail-safe: no degraded settle until the epoch is fenced). */
         if ((cv->ops->writable && !cv->ops->writable(cv->ctx)) || coldvol_epoch(cv) == 0) {
+            settle_note_why("the stripe is not writable at this leader's epoch");
             rc = TSDB_ERR_UNAVAILABLE;
             goto out;
         }
@@ -621,6 +632,7 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
         unsigned nstripe = 0;
         if (cv->ops->stripe_up_mask(cv->ctx, 0, 0, &up_mask, &nstripe) != 0 || nstripe == 0 ||
             nstripe > CHUNK_POS_MAX) {
+            settle_note_why("the stripe's positions are not known");
             rc = TSDB_ERR_UNAVAILABLE;
             goto out;
         }
@@ -658,6 +670,7 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
                         atomic_store_explicit(&dw->waiting, true, memory_order_relaxed);
                     }
                 }
+                settle_note_why("stripe positions are down");
                 rc = TSDB_ERR_UNAVAILABLE;
                 goto out;
             }
@@ -697,7 +710,15 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
         }
     } else if (!stripe_ok(cv, coldvol_epoch(cv), sv)) {
         /* a position already not UP: no put, no wait on the tier's thread */
+        settle_note_why("a stripe position is not UP");
         rc = TSDB_ERR_UNAVAILABLE;
+        goto out;
+    }
+    /* asked again right before the puts (the stripe checks above may have waited): objects put while the volume would
+     * refuse the marker are orphans that no MK_GC can collect while that lasts, and the policy asks again within
+     * seconds (ecpolicy_settle_refused) */
+    if (eccold_mutant != ECCOLD_MUT_NOADMITPROBE && (rc = eng_leader_admits(db)) != 0) {
+        settle_note_why("the volume admits no marker now (not leading, the ISR below min_isr, draining or no lease)");
         goto out;
     }
     /* 1: the objects, no engine lock held (total_us covers encode + chunk puts + write fence + MK_COLD commit + swap,
@@ -727,6 +748,7 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
             epoch = e;
         } else if (e != epoch) { /* the epoch moved between two puts: the earlier ones are under an older fence */
             nput++;
+            settle_note_why("the epoch moved between two puts");
             rc = TSDB_ERR_UNAVAILABLE;
             break;
         }
@@ -765,10 +787,13 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
     pthread_mutex_lock(&db->lock);
     cut.f = db->wal_flushed;
     pthread_mutex_unlock(&db->lock);
-    if (eccold_mutant != ECCOLD_MUT_CUTNOWAIT && (rc = eng_leader_wait(db, cut.l, false)) != 0)
+    if (eccold_mutant != ECCOLD_MUT_CUTNOWAIT && (rc = eng_leader_wait(db, cut.l, false)) != 0) {
+        settle_note_why("the commit point did not reach the cut");
         goto out;
+    }
     cut.z = log_end(db);
     if (eccold_mutant != ECCOLD_MUT_DEGNOUPCHECK && !stripe_written_ok(cv, epoch, sv, check_mask)) {
+        settle_note_why("a written stripe position dropped or the epoch moved at the cut");
         rc = TSDB_ERR_UNAVAILABLE;
         goto out;
     }
@@ -782,10 +807,11 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
     rc = y ? take_y_locked(db, key, pin, np, y, &ny, &nlate) : TSDB_ERR_NOMEM;
     pthread_mutex_unlock(&db->lock);
     if (rc == TSDB_ERR_INVALID) { /* the policy tries the key again in an hour (settle_engine: ecpolicy_failed) */
+        static __thread char why[128];
         size_t max = atomic_load(&eccold_test_files_max);
-        fprintf(stderr, "tsdb: %s: settle: key %lld had %zu parts to settle and %zu late ones at the cut, more than "
-                        "one marker names (%zu): given up, the objects go to r7-gc, tried again in an hour\n",
-                db->dir, (long long)key, np, nlate, max ? max : (size_t)MK_FILES_MAX);
+        snprintf(why, sizeof why, "%zu parts to settle and %zu late ones at the cut, more than one marker names (%zu)",
+                 np, nlate, max ? max : (size_t)MK_FILES_MAX);
+        settle_note_why(why); /* settle_engine's line about the key says it: given up, the objects go to r7-gc */
     }
     cut.ny = ny;
     for (size_t i = 0; i < ny && i < ECCOLD_TEST_Y_MAX; i++)
@@ -825,6 +851,8 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
     rc = cold_marker(db, &cut, recs, ec, np, y, ny, &pos);
     cut.pos = pos;
     if (rc) {
+        settle_note_why(rc == TSDB_ERR_INDETERMINATE ? "deposed after the COLD marker went out"
+                                                     : "the COLD marker was not appended or committed");
         /* INDETERMINATE (deposed), or the engine failed: a marker may name the objects, so nothing is removed (the
          * reopen as a replica, or the next open, decides); refused before the append: no marker names them */
         drop_ec(db, ec, np, rc != TSDB_ERR_INDETERMINATE && !eng_check(db));
@@ -962,6 +990,8 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     cut.stripe_version = sv;
     if (!stripe_ok(cv, coldvol_epoch(cv), sv))
         return TSDB_ERR_UNAVAILABLE;
+    if (eng_leader_admits(db) != 0) /* no marker now: no reads, merge and digests for nothing (asked again at the put) */
+        return TSDB_ERR_UNAVAILABLE;
 
     /* 1. Freeze cutoffs & below-listed decision, then merge I outside locks (no engine lock across chunk reads). */
     ecd_cut *cuts = NULL;
@@ -1017,7 +1047,10 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     if (rc != 0 || !merged)
         goto out;
 
-    /* 2. Put the combined object onto the stripe group outside every engine lock (full stripe group, no degraded). */
+    /* 2. Put the combined object onto the stripe group outside every engine lock (full stripe group, no degraded);
+     * not while the volume would refuse the marker that names it (eccold_settle's admit probe) */
+    if (merged->ng > 0 && (rc = eng_leader_admits(db)) != 0)
+        goto out;
     if (merged->ng > 0) {
         atomic_fetch_add_explicit(&db->cold_put_active, 1, memory_order_seq_cst);
         put_counted = true;

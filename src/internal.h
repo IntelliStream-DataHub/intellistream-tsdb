@@ -1775,6 +1775,10 @@ struct jr_ops {
      * eng_leader_commit, eng_leader_depose and eng_fail, never anything that takes an engine lock above them), and
      * fails the volume if they are not `fno`. Must not block. May be NULL. */
     int (*admit)(void *ctx, struct eng *db, uint64_t fno, uint32_t span);
+    /* May be NULL. What admit would answer for a marker now (0 or its code), with nothing handed out and no lock of
+     * the engine held: a cluster settle asks before it puts the objects that only an admitted COLD marker names, so a
+     * volume below min_isr, not leading or draining refuses it before a byte goes to the stripe (eng_leader_admits). */
+    int (*admit_probe)(void *ctx, struct eng *db);
     /* the bytes of records just written to segment `seq` at offset `off` (whole records, sealed: byte for byte what the
      * segment holds), positions first .. last, called by the WAL writer role after its write() and before its
      * fdatasync (5.1 step 2), so the sender ships them while the leader syncs. Must not block (copy or queue); the
@@ -1870,6 +1874,10 @@ int wal_commit(struct eng *db, uint64_t target);
  * directory opens as a replica (eng_open_replica) whose replica_cut drops the uncommitted tail (design-cluster.md 6.3).
  * A halt (eng_halt) stops the flusher, whose flush waits for the commit point: depose first where it may not move. */
 int eng_leader_attach(struct eng *db, const struct jr_ops *ops);
+/* 0 when a leader would admit a marker now (jr_ops.admit_probe; 0 too without a driver or a probe), else the code its
+ * admit would refuse it with (TSDB_ERR_UNAVAILABLE): a deposed leader, the ISR below min_isr, a transfer draining, no
+ * lease. A hint only (the admit itself decides); takes no engine lock. */
+int eng_leader_admits(struct eng *db);
 void eng_leader_commit(struct eng *db, uint64_t pos);
 uint64_t eng_wal_durable_fno(struct eng *db);
 void eng_leader_depose(struct eng *db);

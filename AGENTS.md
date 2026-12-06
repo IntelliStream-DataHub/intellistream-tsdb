@@ -749,7 +749,11 @@ cgroup, so `nice` does not keep your work out of its way.
   `cls_rw`); `eng_halt` and `eng_close` stop and wait for a settle of their engine. The policy (`ecpolicy_pick_locked`,
   ages from `eng_now_ms`): class 0 a key after `grace_s` once no merge of it is selectable; classes 1-3 part by part, at
   most once per `coarse_s` from the newest `.ec` record's settle time; `eager` (jepsen) after a merge round or above
-  1 MiB, 30 a minute; a failed key waits an hour. `tests/test_settle.c` (mutants `ecrankdown settlenocheck
+  1 MiB, 30 a minute; a failed key (a full store too) waits an hour, a key refused for now (`ecpolicy_transient`:
+  UNAVAILABLE, deposed, fenced) 5 s doubling to 5 min (`ecpolicy_settle_refused`), said in the log with the key and the
+  code up to the cap (`test_settle --case backoff`, mutant `backoffhour`); a cluster settle asks the driver whether the
+  volume would admit its COLD marker before any put (`eng_leader_admits`, `jr_ops.admit_probe`: below min_isr no
+  orphans; `test_eccold --case down`, mutant `noadmitprobe`). `tests/test_settle.c` (mutants `ecrankdown settlenocheck
   settletwopass settlebusy coarsewhole`; the failure paths' handoffs `gcskip* gccommitted gcdouble` (gcpaths), `gcearly
   nullnosync syncfailgo` (gcpower, crashfs), `nohaltstop` (halt)); `tests/test_settle_oracle.c` against an unsettled
   twin (`tests/oracle_mutants.sh`: a mutant counts as caught only by its own line).

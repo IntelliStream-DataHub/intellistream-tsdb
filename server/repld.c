@@ -1305,6 +1305,21 @@ static int op_admit(void *ctx, struct eng *db, uint64_t fno, uint32_t span)
     return rc == REPL_OK ? 0 : TSDB_ERR_UNAVAILABLE;
 }
 
+/* jr_ops.admit_probe: what op_admit would answer for a marker now (MK_COLD: FULL does not refuse it), nothing handed
+ * out, no deposal (the admit itself does that). A settle asks before its chunk puts: below min_isr its objects would
+ * only become orphans that no MK_GC can collect until the ISR is back. */
+static int op_admit_probe(void *ctx, struct eng *db)
+{
+    (void)db;
+    struct rvol *rv = ctx;
+    pthread_mutex_lock(&rv->mu);
+    int rc = REPL_E_NOTLEADER;
+    if (rv->mode == M_WRITER && rtr_admit_would(rv) && (cluster_lease_valid() || (G.late_wal && rv->stop)) && rv->core)
+        rc = repl_can_write(rv->core);
+    pthread_mutex_unlock(&rv->mu);
+    return rc == REPL_OK ? 0 : TSDB_ERR_UNAVAILABLE;
+}
+
 /* The writer's durable end to the core (rv->mu held); db NULL for synclate's held report */
 static void synced_locked(struct rvol *rv, struct eng *db, uint64_t last)
 {
@@ -4232,7 +4247,7 @@ int repld_open(const struct cluster_vol_rec *r, const char *disk_root)
     tsdb_cond_init_mono(&rv->cv);
     tsdb_cond_init_mono(&rv->in_space);
     rv->ops = (struct jr_ops){.ctx = rv, .ship = op_ship, .ship_wait = op_ship_wait, .admit = op_admit,
-                              .bytes = op_bytes, .synced = op_synced};
+                              .admit_probe = op_admit_probe, .bytes = op_bytes, .synced = op_synced};
     int dfd = open(rv->dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     bool torn = false;
     int rc = dfd < 0 ? TSDB_ERR_IO : replfile_load(dfd, &rv->rf, &rv->st, &torn);

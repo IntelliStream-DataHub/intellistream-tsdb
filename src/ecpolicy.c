@@ -24,8 +24,9 @@
  *    has run on it (level > 0) or above ECPOLICY_EAGER_MIN_BYTES, and at most ECPOLICY_EAGER_PER_MIN settles a minute
  *    per engine, so that a jepsen run settles often without settling every flush.
  * Never: a key a drop is retiring (drop_pending: partition_dropping), a key with a settling or damaged part, a key
- * whose settle failed in the last hour (ECPOLICY_BACKOFF_MS; STOPPED is not a failure), a part that is merging, has no
- * granules or was carried over from format 8 (it is rewritten alone first: src/merge.c rewrite_alone).
+ * whose settle failed in the last hour (ECPOLICY_BACKOFF_MS; STOPPED is not a failure) or was refused for now a moment
+ * ago (a transient refusal, ecpolicy_transient: ECPOLICY_RETRY_MS doubling up to ECPOLICY_RETRY_MAX_MS), a part that
+ * is merging, has no granules or was carried over from format 8 (it is rewritten alone first: src/merge.c rewrite_alone).
  *
  * Memtable rows do not block a settle on one server: a row that arrives for a settled key later is flushed into a
  * new .part above the .ec parts (block numbers grow, and the .ec part keeps its source's: D2), and last write wins
@@ -39,10 +40,15 @@
  * first); never a key some row of which expires within keep_s + repl_retain_s + 1 h (a replica lagging up to
  * repl_retain_s must not cross the expiry; repl_retain_s is the leader's keep cap, eng_leader_keep_cap, else 1800 s);
  * never on a diverged engine; and while the memtable may still hold rows of the key, not before the key's end is
- * grace_s + force_s old (the gate then flushes it). A settle that gave up (a position not UP) counts as failed: the
- * key waits an hour.
+ * grace_s + force_s old (the gate then flushes it). A settle refused for now (a position not UP, the ISR below
+ * min_isr, the epoch moved, deposed) is no fault of the key: it is tried again after seconds, then minutes
+ * (ecpolicy_settle_refused); one that failed for good (a check, CORRUPT, IO, a full store) waits an hour. A refusal or
+ * failure is a log line with the key and the code (src/settle.c settle_engine; a refusal that goes on is said up to the
+ * cap of its wait). A re-encode that failed, refused for now or not, waits an hour (ecpolicy_reencode_failed), said
+ * once with the key and the code: the keys it combines are settled and readable meanwhile.
  */
 #include "settle.h"
+#include "chunk.h"
 #include "eccold.h"
 #include "eckeep.h"
 #include "ecpart.h"
@@ -59,7 +65,7 @@ atomic_uint ecpolicy_objects_max = ECPOLICY_OBJECTS_MAX_DEFAULT;
 static bool failed_recently(const ecpolicy_state *ps, int64_t key, int64_t now)
 {
     for (size_t i = 0; i < ps->nfail; i++)
-        if (ps->fail[i].key == key && now - ps->fail[i].at_ms < ECPOLICY_BACKOFF_MS)
+        if (ps->fail[i].key == key && now - ps->fail[i].at_ms < ps->fail[i].wait_ms)
             return true;
     return false;
 }
@@ -72,15 +78,30 @@ static bool rfailed_recently(const ecpolicy_state *ps, int64_t key, int64_t now)
     return false;
 }
 
-void ecpolicy_failed(eng *db, int64_t key, int64_t now_ms)
+bool ecpolicy_transient(int rc)
 {
-    ecpolicy_state *ps = ecpolicy_of(db);
-    if (!ps)
-        return;
-    pthread_mutex_lock(&ps->pmu);
+    switch (rc) {
+    case TSDB_ERR_UNAVAILABLE:   /* the ISR below min_isr (admit), a store or stripe position not UP, the epoch moved */
+    case TSDB_ERR_INDETERMINATE: /* deposed: a new leader decides */
+    case TSDB_ERR_MOVED:
+    case CHUNK_ERR_FENCED:       /* a newer epoch fenced the put: the leadership moved */
+    case CHUNK_ERR_EPOCH_UNSURE: /* until the metadata group's epoch is seen */
+        return true;
+    /* not CHUNK_ERR_FULL: a full store refuses after some positions took their chunks, and those orphans wait for an
+     * MK_GC; a retry every few minutes would pile more on the stores that are not full (a single server's store cap
+     * is settle_mark_store_full's) */
+    default:
+        return false;
+    }
+}
+
+/* under pmu: the entry of key, made (the oldest forgotten when the table is full) */
+static size_t fail_slot_locked(ecpolicy_state *ps, int64_t key, bool *found)
+{
     size_t i = 0;
     while (i < ps->nfail && ps->fail[i].key != key)
         i++;
+    *found = i < ps->nfail;
     if (i == ps->nfail) {
         if (ps->nfail == ECPOLICY_FAILS) { /* forget the oldest */
             size_t o = 0;
@@ -92,8 +113,56 @@ void ecpolicy_failed(eng *db, int64_t key, int64_t now_ms)
             ps->nfail++;
         }
     }
+    return i;
+}
+
+static int64_t note_fail(eng *db, int64_t key, int64_t now_ms, bool transient, bool *again)
+{
+    if (again)
+        *again = false;
+    ecpolicy_state *ps = ecpolicy_of(db);
+    if (!ps)
+        return 0;
+    pthread_mutex_lock(&ps->pmu);
+    bool found;
+    size_t i = fail_slot_locked(ps, key, &found);
+    int64_t wait = ECPOLICY_BACKOFF_MS;
+    if (transient) { /* refused again in a row: wait twice as long, up to the cap */
+        int64_t prev = found ? ps->fail[i].wait_ms : 0;
+        if (again)
+            *again = prev == ECPOLICY_RETRY_MAX_MS;
+        wait = prev >= ECPOLICY_RETRY_MS && prev < ECPOLICY_BACKOFF_MS ? prev * 2 : ECPOLICY_RETRY_MS;
+        if (wait > ECPOLICY_RETRY_MAX_MS)
+            wait = ECPOLICY_RETRY_MAX_MS;
+    }
     ps->fail[i].key = key;
     ps->fail[i].at_ms = now_ms;
+    ps->fail[i].wait_ms = wait;
+    pthread_mutex_unlock(&ps->pmu);
+    return wait;
+}
+
+void ecpolicy_failed(eng *db, int64_t key, int64_t now_ms)
+{
+    note_fail(db, key, now_ms, false, NULL);
+}
+
+int64_t ecpolicy_settle_refused(eng *db, int64_t key, int64_t now_ms, int rc, bool *again)
+{
+    return note_fail(db, key, now_ms, ecpolicy_transient(rc), again);
+}
+
+void ecpolicy_forget(eng *db, int64_t key)
+{
+    ecpolicy_state *ps = ecpolicy_of(db);
+    if (!ps)
+        return;
+    pthread_mutex_lock(&ps->pmu);
+    for (size_t i = 0; i < ps->nfail; i++)
+        if (ps->fail[i].key == key) {
+            ps->fail[i] = ps->fail[--ps->nfail];
+            break;
+        }
     pthread_mutex_unlock(&ps->pmu);
 }
 

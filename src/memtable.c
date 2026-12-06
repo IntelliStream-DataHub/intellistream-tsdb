@@ -1400,6 +1400,16 @@ static int leader_admit(eng *db, uint64_t fno, uint32_t span)
     return jr->admit ? jr->admit(jr->ctx, db, fno, span) : 0;
 }
 
+int eng_leader_admits(eng *db)
+{
+    const struct jr_ops *jr = eng_jr(db);
+    if (!jr)
+        return 0;
+    if (atomic_load(&db->lead_deposed))
+        return TSDB_ERR_UNAVAILABLE;
+    return jr->admit_probe ? jr->admit_probe(jr->ctx, db) : 0;
+}
+
 /* Reusable encoder scratch for building WAL_KIND_COL records outside buf_lock. */
 static struct wal_enc_slot *wal_enc_acquire(eng *db)
 {

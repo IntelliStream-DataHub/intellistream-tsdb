@@ -77,6 +77,13 @@ atomic_uint_fast64_t settle_done, settle_failed, settle_abandoned, settle_rounds
 atomic_uint_fast64_t reencode_done, reencode_failed, reencode_abandoned;
 atomic_uint_fast64_t ecpolicy_fill_samples;
 atomic_int settle_test_fail_at, settle_test_fail_skip;
+atomic_int settle_test_fail_rc;
+
+static __thread const char *settle_why;
+void settle_note_why(const char *why)
+{
+    settle_why = why;
+}
 int settle_mutant;
 
 static inline int settle_mut(void)
@@ -95,7 +102,7 @@ int settle_mutant_parse(const char *name)
                                         "gcskipswap", "gcskipdiscard", "gccommitted", "gcdouble", "gcearly",
                                         "nullnosync",  "syncfailgo",  "nohaltstop",
                                         "reencodedroptomb", "reencoderankdown", "reencodemarkunavail",
-                                        "afterignored", "highnotoldest", "settledegraded"};
+                                        "afterignored", "highnotoldest", "settledegraded", "backoffhour"};
     if (strcmp(name, "droptomb") == 0)
         return SETTLE_MUT_DROPTOMB;
     for (int i = 0; i < (int)(sizeof names / sizeof *names); i++)
@@ -788,8 +795,10 @@ static int settle_put_as(eng *db, part *p, ec_record *r, uint64_t *epoch_out, ui
         rc = TSDB_ERR_UNAVAILABLE;
     else
         rc = cv->ops->put_stream(cv->ctx, r->oid, &g, r->writer_epoch, &src, r->sums);
-    if (rc == 0 && fail_at == SETTLE_FAIL_PUT)
-        rc = TSDB_ERR_IO;
+    if (rc == 0 && fail_at == SETTLE_FAIL_PUT) {
+        int frc = atomic_load(&settle_test_fail_rc);
+        rc = frc ? frc : TSDB_ERR_IO;
+    }
     if (rc) {
         if (!f.aborted) {
             if (rc != CHUNK_ERR_FULL || !settle_hit_store_cap(db))
@@ -897,10 +906,14 @@ int eng_settle(eng *db, int64_t partition, part **sel, size_t n, size_t *settled
         return TSDB_ERR_READONLY;
     if (eng_check(db))
         return TSDB_ERR_IO;
-    if (!cold && !stores_ready_for_settle(db, NULL, NULL, NULL) && settle_mut() != SETTLE_MUT_SETTLEDEGRADED)
+    if (!cold && !stores_ready_for_settle(db, NULL, NULL, NULL) && settle_mut() != SETTLE_MUT_SETTLEDEGRADED) {
+        settle_note_why("a tier store is not UP");
         return TSDB_ERR_UNAVAILABLE;
-    if (!tier_cold_writable(db) && settle_mut() != SETTLE_MUT_SETTLEDEGRADED)
+    }
+    if (!tier_cold_writable(db) && settle_mut() != SETTLE_MUT_SETTLEDEGRADED) {
+        settle_note_why("the cold backend is not writable");
         return TSDB_ERR_UNAVAILABLE;
+    }
     if (eng_stopping(db))
         return TSDB_ERR_STOPPED;
     part **pin = calloc(n ? n : 1, sizeof *pin), **ec = calloc(n ? n : 1, sizeof *ec);
@@ -1465,8 +1478,11 @@ static bool settle_engine(eng *db)
                 ecpolicy_reencoded(db, now);
             else if (rc == CHUNK_ERR_FULL && settle_hit_store_cap(db))
                 settle_mark_store_full(db);
-            else if (rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INDETERMINATE)
+            else if (rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INDETERMINATE) {
                 ecpolicy_reencode_failed(db, key, now);
+                fprintf(stderr, "tsdb: %s: settle: the re-encode of key %lld failed (%d): tried again in %lld s\n",
+                        db->dir, (long long)key, rc, (long long)(ECPOLICY_BACKOFF_MS / 1000));
+            }
             if (db->ec_cluster) {
                 uint32_t bk = 0;
                 uint64_t bo = 0;
@@ -1490,6 +1506,7 @@ static bool settle_engine(eng *db)
     eccold_deg_wait *dw = ecsettle_deg_wait(db);
     if (dw)
         atomic_store_explicit(&dw->waiting, false, memory_order_relaxed);
+    settle_why = NULL;
     int rc = n ? eng_settle(db, key, sel, n, NULL) : 0;
     for (size_t i = 0; i < n; i++)
         part_unref(sel[i]);
@@ -1497,8 +1514,12 @@ static bool settle_engine(eng *db)
         free(sel);
     if (!n)
         return false;
+    /* the refusal's wait counts from its end, not from the round's start: a settle that took longer than the wait (a
+     * slow store, a stripe wait) would otherwise be asked again at once */
+    int64_t done = eng_now_ms(db);
     if (rc == 0) {
         ecpolicy_settled(db, now);
+        ecpolicy_forget(db, key);
         if (!db->ec_cluster) {
             const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
             if (cfg && cfg->from_tiers && cfg->young_high_pct > 0)
@@ -1507,9 +1528,23 @@ static bool settle_engine(eng *db)
     } else if (rc == CHUNK_ERR_FULL && settle_hit_store_cap(db)) {
         settle_mark_store_full(db);
     } else if (rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND) {
-        if (!dw || !atomic_load_explicit(&dw->waiting, memory_order_relaxed))
-            ecpolicy_failed(db, key, now);
+        /* a degraded settle's wait (eccold.c) is no refusal: it logged once and the key is asked again next round */
+        if (!dw || !atomic_load_explicit(&dw->waiting, memory_order_relaxed)) {
+            /* a transient refusal is no fault of the key: seconds, then minutes, never the hour of a real failure */
+            bool transient = ecpolicy_transient(rc) && settle_mut() != SETTLE_MUT_BACKOFFHOUR, again = false;
+            int64_t wait = transient ? ecpolicy_settle_refused(db, key, done, rc, &again) : ECPOLICY_BACKOFF_MS;
+            if (!transient)
+                ecpolicy_failed(db, key, done);
+            /* a refusal that goes on is said while its wait doubles and once at the cap, not every few minutes */
+            if (!again)
+                fprintf(stderr, "tsdb: %s: settle: key %lld %s (%d%s%s): tried again %s %lld s%s\n", db->dir,
+                        (long long)key, transient ? "refused for now" : "failed", rc, settle_why ? ", " : "",
+                        settle_why ? settle_why : "", transient && wait == ECPOLICY_RETRY_MAX_MS ? "every" : "in",
+                        (long long)(wait / 1000),
+                        transient && wait == ECPOLICY_RETRY_MAX_MS ? " while it is refused (said once)" : "");
+        }
     }
+    settle_why = NULL;
     if (db->ec_cluster) {
         uint32_t bk = 0;
         uint64_t bo = 0;

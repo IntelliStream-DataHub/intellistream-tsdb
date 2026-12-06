@@ -1025,7 +1025,7 @@ void repl_recv(struct repl *r, const struct repl_msg *m)
     }
 }
 
-int repl_write(struct repl *r, uint32_t n, uint64_t *pos)
+int repl_can_write(const struct repl *r)
 {
     if (r->failed)
         return REPL_E_FAILED;
@@ -1033,6 +1033,14 @@ int repl_write(struct repl *r, uint32_t n, uint64_t *pos)
         return REPL_E_NOTLEADER;
     if (popcount32(r->meta.isr) < r->cfg.min_isr && !MUT(31))
         return REPL_E_ISR;
+    return REPL_OK;
+}
+
+int repl_write(struct repl *r, uint32_t n, uint64_t *pos)
+{
+    int crc = repl_can_write(r);
+    if (crc != REPL_OK)
+        return crc;
     if (n == 0)
         n = 1;
     if (r->npend == r->cpend) {
