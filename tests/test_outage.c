@@ -135,6 +135,22 @@ static pid_t start_server(const char *dir_a, const char *dir_b, const char *dir_
     return pid;
 }
 
+#ifdef TSDB_EC
+static void count_ec(void *ctx, const tsdb_part_info *info)
+{
+    size_t n = strlen(info->name);
+    if (n > 3 && strcmp(info->name + n - 3, ".ec") == 0)
+        ++*(int *)ctx;
+}
+
+/* the settled parts listed in db (-1: the listing failed) */
+static int listed_ec(tsdb *db)
+{
+    int n = 0;
+    return tsdb_foreach_part(db, count_ec, &n) == 0 ? n : -1;
+}
+#endif
+
 /* The CLI beside tsdbd makes the users: root (superuser) and weak (read on pump.b only). */
 static void make_users(const char *dir)
 {
@@ -776,6 +792,11 @@ int main(int argc, char **argv)
             CHECK(system(cmd) == 0);
         }
 
+        /* The stores share that disk too, and above 95% a single-server tier takes no regular put: the settle waits
+         * ("settle waiting: tier store above 95% full") and no .ec part ever appears (a scratch disk 97% full failed so). The
+         * stores' fill is not what this part tests: they count as empty, here and in tsdbd, which inherits the variable. */
+        setenv("TSDB_TEST_STORE_FILL_PCT", "0", 1);
+
         /* Populate & settle a partition before starting tsdbd so queries hit the tier immediately. */
         setenv("TSDB_TEST_TIER", "grace_s=0,keep_s=0", 1);
         setenv("TSDB_TEST_TIER_I_KNOW", "1", 1);
@@ -789,12 +810,13 @@ int main(int argc, char **argv)
                 ts[i] = i * 5, v[i] = (float)i;
             CHECK(tsdb_insert_series(tdb, tsid, ts, v, 128) == 0);
             CHECK(tsdb_flush(tdb) == 0);
-            /* Wait up to 5 s for the settle thread to move the flushed part to the tier. */
-            char ec_check[PATH_MAX + 64];
-            snprintf(ec_check, sizeof ec_check, "ls '%s'/*.ec >/dev/null 2>&1", troot);
-            for (int w = 0; w < 50 && system(ec_check) != 0; w++)
+            /* The settle thread (nice 19, grace_s=0) moves the flushed part to the tier: a state promised to come, so
+             * a generous bound, not a tuned one. Settled means an .ec part in the list: never a file name in the
+             * directory, where the settle writes its .ec as tmp_<pid>_<n>.ec first (an `ls *.ec` saw that one, and the
+             * next `ls` failed when the swap renamed it between the shell's glob and ls's stat). */
+            for (int w = 0; w < 600 && listed_ec(tdb) == 0; w++)
                 msleep(100);
-            CHECK(system(ec_check) == 0);
+            CHECK(listed_ec(tdb) == 1);
             CHECK(tsdb_close(tdb) == 0);
         }
         unsetenv("TSDB_TEST_TIER");
