@@ -672,6 +672,7 @@ test-units-h3:
 	$(MUT) --name test_replica --list "rscommittedtrue rscommittedfalse nohardlink readgap cursoranyway tailoksealed closewait keepignored promotenocarry keptreplayed leaderkeptnosave applyholdsmu" -- ./$(B)/test_replica --mutant @M@ @D@
 test-units-h4:
 	$(MUT) --name test_replica --list "b0off leaderlinknosync notfoundsealed nosweep linkbyname leadernoprune nocutgen dropunheld rowsholdmu promotenoapplymu replicadropsfloor replaykeptearly" -- ./$(B)/test_replica --mutant @M@ @D@
+	TEST_REPLICA_ATOMIC_ONLY=1 $(MUT) --name test_replica --rc 1 --grep 'CHECK failed: atomic_load\(&r\.bad\)' --list "applysplit" -- ./$(B)/test_replica --mutant @M@ @D@ # case N: a row record made visible in two steps must be seen half
 test-units-h5:
 	$(MUT) --name test_replica --list "leaderpruneall notelate switchunattached freshunattached replicadropsfiles replaystartlog replaystarthigh replaystartunsaved replayleadnofloor replayopennone replayopennofloor roseqtails roonetail" -- ./$(B)/test_replica --mutant @M@ @D@
 test-units-i:

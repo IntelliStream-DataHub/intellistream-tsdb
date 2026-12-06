@@ -94,8 +94,9 @@ extern void (*replica_test_sync_hook)(struct eng *db); /* test hook: between a s
 /* test hook: the applier's windows. RH_COMMIT_FLUSHED (a COMMIT's prepare after its flush), RH_COMMIT_PREPARED (after
  * its staging) RH_DROP (after a DROP's flush), RH_CLASS (after a CLASS purge), RH_ROWS_YIELD (between records): rp->mu
  * free. RH_COMMIT_OPEN (a staged file linked, before its open; stage_mu held; nonzero refuses the open), RH_ROWS_HELD
- * (before a row record's apply): rp->mu held. Returns 0 except to refuse at RH_COMMIT_OPEN. */
-enum { RH_COMMIT_FLUSHED, RH_COMMIT_OPEN, RH_COMMIT_PREPARED, RH_DROP, RH_CLASS, RH_ROWS_HELD, RH_ROWS_YIELD };
+ * (before a row record's apply): rp->mu held. RH_ROWS_SPLIT (only under the planted mutant applysplit: half of a row
+ * record visible, buf_lock free, rp->mu held). Returns 0 except to refuse at RH_COMMIT_OPEN. */
+enum { RH_COMMIT_FLUSHED, RH_COMMIT_OPEN, RH_COMMIT_PREPARED, RH_DROP, RH_CLASS, RH_ROWS_HELD, RH_ROWS_YIELD, RH_ROWS_SPLIT };
 extern int (*replica_test_apply_hook)(struct eng *db, int at);
 extern void (*leader_test_marker_hook)(struct eng *db, uint64_t fno); /* test hook: a COMMIT's marker appended and
                                                                          * synced, before leader_commit goes on */

@@ -2067,7 +2067,11 @@ static void case_clock_source(void)
     leader_free(&l);
 }
 
-/* N: a committed record is visible whole or not at all. */
+/* N: a committed record is visible whole or not at all. A reader queries in a loop while the records are applied: each
+ * apply waits until the reader has finished a query since the one before it (so the reader runs during the applies,
+ * whatever the scheduler does, and the check cannot pass with no query made), and a query that saw two records' values
+ * at once is counted bad. The mutant applysplit makes a record visible in two steps; the hook waits, between them, for
+ * two more queries of the reader (the second begun inside the window), so the planted bug is caught at every run. */
 typedef struct rd {
     eng *db;
     _Atomic int stop;
@@ -2095,7 +2099,7 @@ static int rd_fn(void *c, const int64_t *ts, const void *vals, size_t n)
 static void *rd_thread(void *a)
 {
     rd *r = a;
-    while (!atomic_load(&r->stop)) {
+    do { /* at least once, even should stop come first */
         struct {
             float first;
             int have;
@@ -2103,8 +2107,26 @@ static void *rd_thread(void *a)
         } x = {0, 0, r};
         eng_query_raw_ex(r->db, 0, T0, T0 + 10000000, false, 0, rd_fn, &x);
         atomic_fetch_add(&r->seen, 1);
-    }
+    } while (!atomic_load(&r->stop));
     return NULL;
+}
+
+/* Waits until the reader has finished more than `than` queries; false after a generous bound (a reader that stopped). */
+static bool rd_wait_seen(rd *r, int than)
+{
+    for (int i = 0; i < 600000 && atomic_load(&r->seen) <= than; i++)
+        usleep(100);
+    return atomic_load(&r->seen) > than;
+}
+
+static rd *atomic_rd; /* the reader of case_atomic, for its hook */
+
+static int atomic_hook(eng *db, int at)
+{
+    (void)db;
+    if (at == RH_ROWS_SPLIT && atomic_rd) /* (only the mutant applysplit gets here) */
+        CHECK(rd_wait_seen(atomic_rd, atomic_load(&atomic_rd->seen) + 1));
+    return 0;
 }
 
 static void case_atomic(void)
@@ -2149,13 +2171,21 @@ static void case_atomic(void)
     CHECK_EQ(replica_sync(db), 0);
     rd r = {.db = db};
     pthread_t th;
+    atomic_rd = &r;
+    if (eng_test_mutant == MUT_REPLICA_APPLY_SPLIT) /* only there: a hook makes the applier yield rp->mu between records */
+        replica_test_apply_hook = atomic_hook;
     CHECK_EQ(pthread_create(&th, NULL, rd_thread, &r), 0);
-    for (size_t i = 0; i < l.n; i++)
+    int seen = 0;
+    for (size_t i = 0; i < l.n; i++) {
+        CHECK(rd_wait_seen(&r, seen)); /* a query finished since the last apply: the reader runs while they happen */
         CHECK_EQ(replica_apply(db, l.r[i].last), 0);
+        seen = atomic_load(&r.seen);
+    }
     atomic_store(&r.stop, 1);
     pthread_join(th, NULL);
-    CHECK_EQ(atomic_load(&r.bad), 0);
-    CHECK(atomic_load(&r.seen) > 0);
+    replica_test_apply_hook = NULL;
+    atomic_rd = NULL;
+    CHECK_EQ(atomic_load(&r.bad), 0); /* (that the reader ran during the applies, rd_wait_seen checked before each) */
     eng_close(db);
     leader_free(&l);
 }
@@ -8170,6 +8200,7 @@ static int mutant_of(const char *m)
                         : strcmp(m, "linkbyname") == 0 ? MUT_LEADER_LINK_BY_NAME
                         : strcmp(m, "notelate") == 0 ? MUT_LEADER_NOTE_LATE
                         : strcmp(m, "rowsholdmu") == 0 ? MUT_REPLICA_ROWS_HOLD_MU
+                        : strcmp(m, "applysplit") == 0 ? MUT_REPLICA_APPLY_SPLIT
                         : strcmp(m, "promotenoapplymu") == 0 ? MUT_REPLICA_PROMOTE_NO_APPLY_MU
                         : strcmp(m, "leadernoprune") == 0 ? MUT_LEADER_RS_NO_PRUNE
                         : strcmp(m, "leaderpruneall") == 0 ? MUT_LEADER_RS_PRUNE_ALL
@@ -9532,6 +9563,13 @@ int main(int argc, char **argv)
                                             * must report the race of a rotation's wal_seq with the flusher's MANIFEST */
         case_ro_open();
         case_ro_epoch_jump();
+        sh("rm -rf '%s'", S);
+        printf("test_replica: %s\n", failures ? "FAILED" : "ok");
+        return failures != 0;
+    }
+    if (getenv("TEST_REPLICA_ATOMIC_ONLY")) { /* case N alone: the loop that shows it never passes vacuously, and the
+                                                * quick run of its mutant applysplit */
+        case_atomic();
         sh("rm -rf '%s'", S);
         printf("test_replica: %s\n", failures ? "FAILED" : "ok");
         return failures != 0;
