@@ -6,6 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +21,8 @@ import java.time.Duration;
 import java.util.BitSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -126,8 +136,7 @@ class SpoolTest {
                 SpoolStats st = sp.stats();
                 assertEquals(200, st.queuedRecords());
                 assertTrue(st.diskBytes() > 0);
-                assertTrue(st.diskSegments() >= 2);
-                assertEquals(0, st.memBytes());
+                assertTrue(st.diskSegments() >= 1);
 
                 TsdbException te = assertThrows(TsdbException.class, () -> sp.flush(Duration.ofMillis(100)));
                 assertEquals(Status.ERR_IO, te.status());
@@ -169,6 +178,7 @@ class SpoolTest {
                 .memBytes(512)
                 .segmentBytes(4096)
                 .fullPolicy(SpoolPolicy.DROP_OLDEST)
+                .compression(0)
                 .initialBackoff(Duration.ofSeconds(5))
                 .maxBackoff(Duration.ofSeconds(5));
         try {
@@ -225,6 +235,7 @@ class SpoolTest {
                     .maxBytes(300)
                     .memBytes(300)
                     .fullPolicy(SpoolPolicy.BLOCK)
+                    .compression(0)
                     .initialBackoff(Duration.ofSeconds(5))
                     .maxBackoff(Duration.ofSeconds(5));
 
@@ -306,6 +317,7 @@ class SpoolTest {
                 .memBytes(0)
                 .maxBytes(256 * 1024)
                 .segmentBytes(4096)
+                .compression(0)
                 .initialBackoff(Duration.ofSeconds(5))
                 .maxBackoff(Duration.ofSeconds(5));
         try {
@@ -362,6 +374,370 @@ class SpoolTest {
                     assertEquals(99_999L, pts.timestamp(pts.size() - 1));
                     assertEquals(42.0f, pts.value(pts.size() - 1));
                 }
+            }
+        } finally {
+            TsdbServer.delete(root);
+        }
+    }
+
+    @Test
+    void compressionRatiosAndBatchSpill() throws Exception {
+        Path root = TsdbServer.scratch("tsdb-java-spool-cmp");
+        Path sdirRaw = root.resolve("raw");
+        Path sdirCmp = root.resolve("cmp");
+        try {
+            SpoolOptions oraw = SpoolOptions.of(sdirRaw).memBytes(16_384).compression(0)
+                    .initialBackoff(Duration.ofSeconds(5)).maxBackoff(Duration.ofSeconds(5));
+            SpoolOptions ocmp = SpoolOptions.of(sdirCmp).memBytes(16_384).compression(1)
+                    .initialBackoff(Duration.ofSeconds(5)).maxBackoff(Duration.ofSeconds(5));
+
+            int n = 2000;
+            long[] ts = new long[n];
+            float[] f32 = new float[n];
+            long[] i64 = new long[n];
+            BitSet nulls = new BitSet(n);
+            for (int i = 0; i < n; i++) {
+                ts[i] = 1_700_000_000_000L + (long) i * 1000L + ((i * 7) % 5) - 2;
+                f32[i] = 4.20f + 0.01f * (i % 10);
+                i64[i] = 1_000_000L + (long) i * 5L;
+                if (i % 17 == 0)
+                    nulls.set(i);
+            }
+            Column i64Col = Column.ofLongs(i64).withNulls(nulls);
+
+            try (TsdbSpool spRaw = TsdbSpool.open("127.0.0.1:1", oraw);
+                 TsdbSpool spCmp = TsdbSpool.open("127.0.0.1:1", ocmp)) {
+                spRaw.write("bulk.f32", ts, f32);
+                spRaw.write("bulk.i64", ts, i64Col);
+                spCmp.write("bulk.f32", ts, f32);
+                spCmp.write("bulk.i64", ts, i64Col);
+
+                for (int i = 0; i < 1000; i++) {
+                    String name = "edge.sensor_" + (i % 10);
+                    long t1 = 1_700_000_000_000L + (long) (i / 10) * 1000L;
+                    float v1 = 20.0f + 0.25f * (i % 10) + 0.01f * ((i / 10) % 4);
+                    spRaw.write(name, new long[] { t1 }, new float[] { v1 });
+                    spCmp.write(name, new long[] { t1 }, new float[] { v1 });
+                }
+            }
+
+            long rawBytes;
+            try (TsdbSpool spRaw2 = TsdbSpool.open("127.0.0.1:1", oraw)) {
+                rawBytes = spRaw2.stats().diskBytes();
+            }
+
+            try (TsdbServer s = TsdbServer.start(root.resolve("db"))) {
+                long cmpBytes;
+                try (TsdbSpool spCmpCheck = TsdbSpool.open("127.0.0.1:1", ocmp)) {
+                    SpoolStats before = spCmpCheck.stats();
+                    assertEquals(1002, before.queuedRecords());
+                    cmpBytes = before.diskBytes();
+                }
+                assertTrue(cmpBytes * 5 < rawBytes,
+                        "expected >=5x compression: raw=" + rawBytes + " cmp=" + cmpBytes);
+
+                SpoolOptions ocmp2 = ocmp.initialBackoff(Duration.ofMillis(20)).maxBackoff(Duration.ofMillis(80));
+                try (TsdbSpool spCmp2 = TsdbSpool.open("127.0.0.1:" + s.port, ocmp2)) {
+                    spCmp2.flush(Duration.ofSeconds(10));
+                    SpoolStats after = spCmp2.stats();
+                    assertEquals(1002, after.drainedRecords());
+                    assertEquals(0, after.queuedRecords());
+                }
+
+                try (TsdbClient c = TsdbClient.connect("127.0.0.1", s.port)) {
+                    ValuePoints vp = c.queryValues(c.series("bulk.i64", false), Long.MIN_VALUE, Long.MAX_VALUE);
+                    assertEquals(n, vp.size());
+                    assertTrue(vp.values().isNull(0));
+                    assertFalse(vp.values().isNull(1));
+                    assertEquals(1_000_005L, vp.values().longs()[1]);
+
+                    Points ep = c.queryPoints(c.series("edge.sensor_7", false), Long.MIN_VALUE, Long.MAX_VALUE);
+                    assertEquals(100, ep.size());
+                }
+            }
+        } finally {
+            TsdbServer.delete(root);
+        }
+    }
+
+    @Test
+    void serverCorruptErrorDoesNotDropSegment() throws Exception {
+        Path root = TsdbServer.scratch("tsdb-java-spool-srv-corrupt");
+        try {
+            Path sdir = root.resolve("spool");
+            SpoolOptions offline = SpoolOptions.of(sdir)
+                    .memBytes(4096)
+                    .initialBackoff(Duration.ofSeconds(5))
+                    .maxBackoff(Duration.ofSeconds(5));
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", offline)) {
+                long[] ts20 = new long[20];
+                float[] fv20 = new float[20];
+                for (int i = 0; i < 20; i++) {
+                    ts20[i] = 1000L + i;
+                    fv20[i] = i;
+                }
+                sp.write("stub.packed", ts20, fv20);
+                for (int i = 0; i < 10; i++)
+                    sp.write((i & 1) == 0 ? "stub.b1" : "stub.b2", new long[] { 2000L + i }, new float[] { i });
+            }
+
+            AtomicBoolean stop = new AtomicBoolean(false);
+            AtomicInteger failed = new AtomicInteger(0);
+            AtomicInteger ok = new AtomicInteger(0);
+            try (ServerSocket srv = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+                int port = srv.getLocalPort();
+                Thread th = new Thread(() -> {
+                    while (!stop.get()) {
+                        try (Socket sock = srv.accept()) {
+                            sock.setSoTimeout(1000);
+                            DataInputStream in = new DataInputStream(sock.getInputStream());
+                            OutputStream out = sock.getOutputStream();
+                            byte[] hdr = new byte[9];
+                            while (!stop.get()) {
+                                in.readFully(hdr);
+                                ByteBuffer hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
+                                int flen = hb.getInt();
+                                int rid = hb.getInt();
+                                int op = hb.get() & 0xff;
+                                if (flen < 5)
+                                    break;
+                                byte[] body = new byte[flen - 5];
+                                in.readFully(body);
+                                ByteBuffer rep = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+                                if (op == 1) { // HELLO
+                                    rep.putInt(17).putInt(rid).put((byte) 0).putInt(0).putInt(12).putInt(0);
+                                } else if (op == 2 || op == 12) { // SERIES / SERIES_CREATE
+                                    rep.putInt(17).putInt(rid).put((byte) 0).putInt(0).putLong(42L);
+                                } else if (op == 4 || op == 14) { // INSERT / INSERT_VALUES
+                                    int status = failed.getAndIncrement() < 2 ? Status.ERR_CORRUPT : 0;
+                                    if (status == 0)
+                                        ok.incrementAndGet();
+                                    rep.putInt(9).putInt(rid).put((byte) 0).putInt(status);
+                                } else {
+                                    rep.putInt(9).putInt(rid).put((byte) 0).putInt(Status.ERR_INVALID);
+                                }
+                                out.write(rep.array(), 0, rep.position());
+                                out.flush();
+                            }
+                        } catch (IOException ignored) {
+                            // reconnect or shutdown
+                        }
+                    }
+                });
+                th.setDaemon(true);
+                th.start();
+
+                SpoolOptions live = SpoolOptions.of(sdir)
+                        .initialBackoff(Duration.ofMillis(20))
+                        .maxBackoff(Duration.ofMillis(60));
+                try (TsdbSpool sp2 = TsdbSpool.open("127.0.0.1:" + port, live)) {
+                    sp2.flush(Duration.ofSeconds(10));
+                    SpoolStats st = sp2.stats();
+                    assertEquals(0, st.corruptFrames());
+                    assertEquals(0, st.droppedRecords());
+                    assertEquals(0, st.rejectedRecords());
+                    assertEquals(11, st.drainedRecords());
+                    assertEquals(0, st.queuedRecords());
+                    assertTrue(st.reconnects() >= 3);
+                }
+                stop.set(true);
+                srv.close();
+                th.join(5000);
+                assertTrue(ok.get() >= 3);
+            }
+        } finally {
+            TsdbServer.delete(root);
+        }
+    }
+
+    @Test
+    void batchMixedValidAndRejectedAndDropOldestCompressed() throws Exception {
+        Path root = TsdbServer.scratch("tsdb-java-spool-batch-mix");
+        try (TsdbServer s = TsdbServer.start(root.resolve("db"))) {
+            try (TsdbClient c = TsdbClient.connect("127.0.0.1", s.port)) {
+                c.seriesCreate("bad.typed", ValueType.INT64);
+            }
+            Path sdir = root.resolve("spool_mix");
+            SpoolOptions offline = SpoolOptions.of(sdir)
+                    .memBytes(16_384)
+                    .initialBackoff(Duration.ofSeconds(5))
+                    .maxBackoff(Duration.ofSeconds(5));
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", offline)) {
+                for (int i = 0; i < 5; i++)
+                    sp.write("good.a", new long[] { 1000L + i }, new float[] { i });
+                for (int i = 0; i < 3; i++)
+                    sp.write("bad.typed", new long[] { 2000L + i }, new float[] { i });
+                for (int i = 0; i < 4; i++)
+                    sp.write("good.b", null, new long[] { 3000L + i }, Column.ofLongs(100L + i));
+            }
+            SpoolOptions live = SpoolOptions.of(sdir)
+                    .initialBackoff(Duration.ofMillis(20))
+                    .maxBackoff(Duration.ofMillis(80));
+            try (TsdbSpool sp2 = TsdbSpool.open("127.0.0.1:" + s.port, live)) {
+                sp2.flush(Duration.ofSeconds(10));
+                SpoolStats st = sp2.stats();
+                assertEquals(9, st.drainedRecords());
+                assertEquals(3, st.rejectedRecords());
+                assertEquals(0, st.queuedRecords());
+            }
+
+            // DropOldest with default compression = 1
+            Path sdir2 = root.resolve("spool_drop");
+            SpoolOptions dropOpts = SpoolOptions.of(sdir2)
+                    .maxBytes(2048)
+                    .memBytes(512)
+                    .fullPolicy(SpoolPolicy.DROP_OLDEST)
+                    .initialBackoff(Duration.ofSeconds(5))
+                    .maxBackoff(Duration.ofSeconds(5));
+            long kept;
+            try (TsdbSpool sp3 = TsdbSpool.open("127.0.0.1:1", dropOpts)) {
+                long rng = 0x123456789abcdef1L;
+                for (int i = 0; i < 60; i++) {
+                    long[] ts = new long[16];
+                    long[] iv = new long[16];
+                    for (int j = 0; j < 16; j++) {
+                        rng ^= rng << 13;
+                        rng ^= rng >>> 7;
+                        rng ^= rng << 17;
+                        ts[j] = 10_000L + i * 100L + j * 3L;
+                        iv[j] = rng;
+                    }
+                    sp3.write("drop.cmp", null, ts, Column.ofLongs(iv));
+                }
+                SpoolStats st3 = sp3.stats();
+                assertTrue(st3.queuedBytes() <= 2048);
+                assertTrue(st3.droppedRecords() > 0);
+                assertEquals(60, st3.queuedRecords() + st3.droppedRecords());
+                kept = st3.queuedRecords();
+            }
+            SpoolOptions dropLive = dropOpts.initialBackoff(Duration.ofMillis(20)).maxBackoff(Duration.ofMillis(80));
+            try (TsdbSpool sp4 = TsdbSpool.open("127.0.0.1:" + s.port, dropLive)) {
+                sp4.flush(Duration.ofSeconds(10));
+                assertEquals(kept, sp4.stats().drainedRecords());
+            }
+        } finally {
+            TsdbServer.delete(root);
+        }
+    }
+
+    private static void corruptNthFrameWithValidCrc(Path seg, int targetIdx) throws IOException {
+        byte[] raw = Files.readAllBytes(seg);
+        int off = 16;
+        for (int idx = 0; idx <= targetIdx; idx++) {
+            int plen = ByteBuffer.wrap(raw, off, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+            if (idx == targetIdx) {
+                raw[off + 8 + plen - 1] ^= (byte) 0xff;
+                raw[off + 8 + plen - 2] ^= (byte) 0x55;
+                byte[] crcIn = new byte[4 + plen];
+                System.arraycopy(raw, off, crcIn, 0, 4);
+                System.arraycopy(raw, off + 8, crcIn, 4, plen);
+                int crc = TsdbSpool.crc32c(crcIn, 0, crcIn.length);
+                ByteBuffer.wrap(raw, off + 4, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(crc);
+                break;
+            }
+            off += 8 + plen;
+        }
+        Files.write(seg, raw);
+    }
+
+    @Test
+    void corruptCompressedPayloadValidCrcSkipsOnlyBadFrame() throws Exception {
+        Path root = TsdbServer.scratch("tsdb-java-spool-bad-zstd");
+        try (TsdbServer s = TsdbServer.start(root.resolve("db"))) {
+            // Case A: 3 coalesced FLAG_PACKED frames in ONE segment; corrupt ONLY middle frame 1
+            Path sdirA = root.resolve("spool_a");
+            SpoolOptions offlineA = SpoolOptions.of(sdirA)
+                    .memBytes(0)
+                    .segmentBytes(16_384)
+                    .initialBackoff(Duration.ofSeconds(5))
+                    .maxBackoff(Duration.ofSeconds(5));
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", offlineA)) {
+                for (int r = 0; r < 3; r++) {
+                    long[] ts = new long[20];
+                    float[] fv = new float[20];
+                    for (int j = 0; j < 20; j++) {
+                        ts[j] = 1000L + r * 20 + j;
+                        fv[j] = r * 100 + j;
+                    }
+                    sp.write("same.s", ts, fv);
+                }
+            }
+            corruptNthFrameWithValidCrc(sdirA.resolve("seg-0000000000000001.spool"), 1);
+
+            SpoolOptions liveA = SpoolOptions.of(sdirA)
+                    .memBytes(0)
+                    .initialBackoff(Duration.ofMillis(20))
+                    .maxBackoff(Duration.ofMillis(80));
+            try (TsdbSpool sp2 = TsdbSpool.open("127.0.0.1:" + s.port, liveA)) {
+                sp2.flush(Duration.ofSeconds(10));
+                SpoolStats st = sp2.stats();
+                assertEquals(1, st.corruptFrames());
+                assertEquals(1, st.droppedRecords());
+                assertEquals(2, st.drainedRecords());
+                assertEquals(0, st.queuedRecords());
+            }
+            try (TsdbClient c = TsdbClient.connect("127.0.0.1", s.port)) {
+                Points pts = c.queryPoints(c.series("same.s", false), Long.MIN_VALUE, Long.MAX_VALUE);
+                assertEquals(40, pts.size());
+                assertEquals(1000L, pts.timestamps()[0]);
+                assertEquals(1059L, pts.timestamps()[39]);
+            }
+
+            // Case B: 2 FLAG_BATCH frames in ONE segment; corrupt ONLY batch 0 -> batch 1 still drains
+            Path sdirB = root.resolve("spool_b");
+            SpoolOptions offlineB = SpoolOptions.of(sdirB)
+                    .memBytes(4096)
+                    .segmentBytes(16_384)
+                    .initialBackoff(Duration.ofSeconds(5))
+                    .maxBackoff(Duration.ofSeconds(5));
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", offlineB)) {
+                for (int i = 0; i < 10; i++)
+                    sp.write((i & 1) == 0 ? "b.a" : "b.b", new long[] { 1000L + i }, new float[] { i });
+            }
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", offlineB)) {
+                for (int i = 10; i < 20; i++)
+                    sp.write("b.ok", new long[] { 1000L + i }, new float[] { i });
+            }
+            corruptNthFrameWithValidCrc(sdirB.resolve("seg-0000000000000001.spool"), 0);
+
+            SpoolOptions liveB = SpoolOptions.of(sdirB)
+                    .initialBackoff(Duration.ofMillis(20))
+                    .maxBackoff(Duration.ofMillis(80));
+            try (TsdbSpool sp2 = TsdbSpool.open("127.0.0.1:" + s.port, liveB)) {
+                sp2.flush(Duration.ofSeconds(10));
+                SpoolStats st = sp2.stats();
+                assertEquals(1, st.corruptFrames());
+                assertEquals(10, st.droppedRecords());
+                assertEquals(10, st.drainedRecords());
+                assertEquals(0, st.queuedRecords());
+            }
+
+            // Case C: Same series name with interleaved path=null and path="/other/vol" in one ring spill
+            // must preserve last-write-wins order (final value 3.0f, never reordered to 2.0f).
+            Path sdirC = root.resolve("spool_lww");
+            SpoolOptions offlineC = SpoolOptions.of(sdirC)
+                    .memBytes(16_384)
+                    .initialBackoff(Duration.ofSeconds(5))
+                    .maxBackoff(Duration.ofSeconds(5));
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", offlineC)) {
+                sp.write("lww.path", null, new long[] { 100L }, Column.ofFloats(1.0f));
+                sp.write("lww.path", "/other/vol", new long[] { 100L }, Column.ofFloats(2.0f));
+                sp.write("lww.path", null, new long[] { 100L }, Column.ofFloats(3.0f));
+                for (int i = 0; i < 10; i++)
+                    sp.write("lww.filler", new long[] { 1000L + i }, new float[] { i });
+            }
+            SpoolOptions liveC = SpoolOptions.of(sdirC)
+                    .initialBackoff(Duration.ofMillis(20))
+                    .maxBackoff(Duration.ofMillis(80));
+            try (TsdbSpool sp2 = TsdbSpool.open("127.0.0.1:" + s.port, liveC)) {
+                sp2.flush(Duration.ofSeconds(10));
+                assertEquals(13, sp2.stats().drainedRecords());
+            }
+            try (TsdbClient c = TsdbClient.connect("127.0.0.1", s.port)) {
+                Points pts = c.queryPoints(c.series("lww.path", false), Long.MIN_VALUE, Long.MAX_VALUE);
+                assertEquals(1, pts.size());
+                assertEquals(100L, pts.timestamps()[0]);
+                assertEquals(3.0f, pts.values()[0]);
             }
         } finally {
             TsdbServer.delete(root);

@@ -76,8 +76,7 @@ def test_offline_spill_reopen_and_fresh_server(tmp_path):
     st = sp.stats()
     assert st["queued_records"] == 150
     assert st["disk_bytes"] > 0
-    assert st["disk_segments"] >= 2
-    assert st["mem_bytes"] == 0
+    assert st["disk_segments"] >= 1
 
     with pytest.raises(tc.TsdbError) as ei:
         sp.flush(0.1)
@@ -124,6 +123,7 @@ def test_drop_oldest_and_corrupt_tail(tmp_path):
         mem_bytes=512,
         segment_bytes=4096,
         full_policy="drop_oldest",
+        compression=0,
         initial_backoff_s=5.0,
         max_backoff_s=5.0,
     )
@@ -177,6 +177,7 @@ def test_block_policy_and_validation_and_lock(tmp_path):
         max_bytes=300,
         mem_bytes=300,
         full_policy="block",
+        compression=0,
         initial_backoff_s=5.0,
         max_backoff_s=5.0,
     )
@@ -241,5 +242,61 @@ def test_auth_and_permanent_rejection(tmp_path):
         with tc.Client("127.0.0.1", s.port, user="root", password="secret", require_auth=True) as c:
             ts, vals = c.query_values(sid, numpy=False)
             assert ts == [2000] and vals == [77]
+    finally:
+        s.stop()
+
+
+def test_compression_ratios_and_batch_spill(tmp_path):
+    sdir_raw = tmp_path / "spool_raw"
+    sdir_cmp = tmp_path / "spool_cmp"
+
+    sp_raw = tc.Spool("127.0.0.1:1", sdir_raw, mem_bytes=16_384, compression=0, initial_backoff_s=5.0, max_backoff_s=5.0)
+    sp_cmp = tc.Spool("127.0.0.1:1", sdir_cmp, mem_bytes=16_384, compression=1, initial_backoff_s=5.0, max_backoff_s=5.0)
+
+    n = 1000
+    ts = [1_700_000_000_000 + i * 1000 + ((i * 7) % 5) - 2 for i in range(n)]
+    f32s = [4.20 + 0.01 * (i % 10) for i in range(n)]
+    i64s = [None if i % 17 == 0 else 1_000_000 + i * 5 for i in range(n)]
+
+    sp_raw.write("bulk.f32", ts, f32s)
+    sp_raw.write("bulk.i64", ts, i64s, value_type="int64")
+    sp_cmp.write("bulk.f32", ts, f32s)
+    sp_cmp.write("bulk.i64", ts, i64s, value_type="int64")
+
+    for i in range(500):
+        name = f"edge.sensor_{i % 10}"
+        t1 = 1_700_000_000_000 + (i // 10) * 1000
+        v1 = 20.0 + 0.25 * (i % 10) + 0.01 * ((i // 10) % 4)
+        sp_raw.write(name, [t1], [v1])
+        sp_cmp.write(name, [t1], [v1])
+
+    sp_raw.close()
+    sp_cmp.close()
+
+    sp_raw2 = tc.Spool("127.0.0.1:1", sdir_raw, compression=0, initial_backoff_s=5.0, max_backoff_s=5.0)
+    raw_bytes = sp_raw2.stats()["disk_bytes"]
+    sp_raw2.close()
+
+    sp_cmp_check = tc.Spool("127.0.0.1:1", sdir_cmp, compression=1, initial_backoff_s=5.0, max_backoff_s=5.0)
+    before = sp_cmp_check.stats()
+    sp_cmp_check.close()
+    assert before["queued_records"] == 502
+    assert before["disk_bytes"] * 5 < raw_bytes
+
+    s = Server(tmp_path)
+    try:
+        with tc.Spool(
+            f"127.0.0.1:{s.port}", sdir_cmp, compression=1, initial_backoff_s=0.02, max_backoff_s=0.08
+        ) as sp2:
+            sp2.flush(10.0)
+            after = sp2.stats()
+            assert after["drained_records"] == 502
+            assert after["queued_records"] == 0
+
+        with tc.Client("127.0.0.1", s.port) as c:
+            _, vals = c.query_values(c.series("bulk.i64", create=False), numpy=False)
+            assert len(vals) == n and vals[0] is None and vals[1] == 1_000_005
+            ts_e, _ = c.query_raw(c.series("edge.sensor_3", create=False), numpy=False)
+            assert len(ts_e) == 50
     finally:
         s.stop()

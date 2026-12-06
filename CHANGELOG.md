@@ -26,8 +26,11 @@ position `P` are not carried over, so nothing may write after it; keep the old d
   or wire protocol change): writes append without blocking on the network to a bounded in-memory ring and spill in FIFO
   order to a shared, interoperable CRC32C-framed local disk spool directory (`spool_dir`, `max_bytes`, configurable
   `DropOldest` or `Block` policy, cross-client POSIX/OFD advisory `spool.lock`, atomic `cursor.spool`, corrupt-tail
-  truncation on recovery), then coalesce and drain in order on reconnect (clearing and re-resolving series names on
-  every fresh connection without relying on stale session state).
+  truncation on recovery). On-disk frames and multi-series ring spills compress with a lossless time-series reshape
+  (delta-of-delta zigzag varint timestamps + XOR/delta byte-plane values) and ZSTD (`compression` level, 1 by default;
+  0 disables), then coalesce and drain in order on reconnect (clearing and re-resolving series names on every fresh
+  connection without relying on stale session state). As with the database disk format, the on-disk spool format is not
+  frozen before 1.0.
 - **Client-port TLS 1.2/1.3, mTLS, SNI & `SCRAM-SHA-256-PLUS` (`server/tls.[ch]`, `server/auth.[ch]`, `server/tsdbd.c`,
   `tests/test_tls.sh`).** `tsdbd` now supports optional TLS 1.2/1.3 on the client port (`--tls-cert`, `--tls-key`,
   `--tls-ca`, `--tls-client-auth none|optional|require`, `--tls-sni HOST=CERT:KEY` exact and RFC 6125 wildcard,

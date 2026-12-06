@@ -2,11 +2,14 @@
 //! Opt-in store-and-forward offline write queue (disk spool).
 //!
 //! [`Spool`] accepts writes without blocking on the network, buffering them in a bounded in-memory ring
-//! and spilling in FIFO order to a CRC32C-framed local disk spool directory (`spool_dir`). A background
-//! drainer thread connects to `nodes`, resolves series names on every fresh connection (never relying on
-//! stale session state), and drains queued writes in order (safe under tsdb's last-write-wins semantics).
+//! and spilling in FIFO order to a CRC32C-framed, ZSTD-compressed local disk spool directory (`spool_dir`).
+//! A background drainer thread connects to `nodes`, resolves series names on every fresh connection
+//! (never relying on stale session state), and drains queued writes in order (safe under tsdb's
+//! last-write-wins semantics).
 //!
-//! The on-disk format is identical across the C, Rust, Python, and Java clients.
+//! The on-disk format (uncompressed, `FLAG_PACKED` single-series, and `FLAG_BATCH` multi-series spill
+//! frames with delta-of-delta timestamps, XOR/delta byte-plane values, and ZSTD) is identical across the
+//! C, Rust, Python, and Java clients.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -31,9 +34,15 @@ const CUR_MAGIC: &[u8; 8] = b"TSDBCUR1";
 const SEG_HDR_LEN: u64 = 16;
 const FRAME_HDR_LEN: usize = 8;
 const PAYLOAD_HDR_LEN: usize = 20;
+const BATCH_SER_HDR_LEN: usize = 20;
 const CUR_LEN: usize = 24;
 const FLAG_VALID: u8 = 0x01;
+const FLAG_PACKED: u8 = 0x02;
+const FLAG_BATCH: u8 = 0x04;
+const FLAGS_MASK: u8 = 0x07;
 const MAX_RECORD_PAYLOAD: usize = 64 << 20;
+const MAX_RAW_PAYLOAD: usize = 128 << 20;
+const MAX_BATCH_RAW_BYTES: usize = 16 << 20;
 const MIN_SEG_BYTES: u64 = 4096;
 const AUTO_SEG_MIN: u64 = 64 << 10;
 const AUTO_SEG_MAX: u64 = 16 << 20;
@@ -148,7 +157,8 @@ impl SpoolOptions {
         self
     }
 
-    /// Zstd compression level for drained inserts (default [`DEFAULT_COMPRESSION`]; 0 sends plain arrays).
+    /// Zstd compression level for on-disk spool frames/batches and drained inserts (default [`DEFAULT_COMPRESSION`];
+    /// 0 disables compression on disk and on the wire).
     pub fn compression(mut self, level: i32) -> SpoolOptions {
         self.compression = level;
         self
@@ -232,7 +242,216 @@ fn frame_crc32c(payload_len: u32, payload: &[u8]) -> u32 {
     crc32c_update(c, payload)
 }
 
-// ------------------------------------------------------------------ file I/O helpers
+// ------------------------------------------------------------------ time-series reshape / unshape
+
+#[inline]
+fn zigzag_enc(u: u64) -> u64 {
+    (u << 1) ^ ((u as i64 >> 63) as u64)
+}
+
+#[inline]
+fn zigzag_dec(z: u64) -> u64 {
+    (z >> 1) ^ (0u64.wrapping_sub(z & 1))
+}
+
+#[inline]
+fn put_varint(out: &mut Vec<u8>, mut x: u64) {
+    while x >= 0x80 {
+        out.push(((x & 0x7f) as u8) | 0x80);
+        x >>= 7;
+    }
+    out.push(x as u8);
+}
+
+#[inline]
+fn get_varint(src: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    for i in 0..10 {
+        let &b = src.get(*pos)?;
+        *pos += 1;
+        if i == 9 && b > 1 {
+            return None;
+        }
+        v |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn reshape_min(n: usize, vt: ValueType, has_valid: bool) -> Option<usize> {
+    let a = n.checked_mul(1 + vt.wire_width())?;
+    let b = if has_valid { n.div_ceil(8) } else { 0 };
+    a.checked_add(b)
+}
+
+fn reshape_bound(n: usize, vt: ValueType, has_valid: bool) -> Option<usize> {
+    let a = n.checked_mul(10 + vt.wire_width())?;
+    let b = if has_valid { n.div_ceil(8) } else { 0 };
+    a.checked_add(b)
+}
+
+fn reshape_from_le(n: usize, vt: ValueType, ts: &[i64], vals_le: &[u8], valid: Option<&[u8]>, out: &mut Vec<u8>) {
+    let mut prev_ts = 0u64;
+    let mut prev_delta = 0u64;
+    for &t in ts {
+        let tu = t as u64;
+        let d = tu.wrapping_sub(prev_ts);
+        let dd = d.wrapping_sub(prev_delta);
+        put_varint(out, zigzag_enc(dd));
+        prev_ts = tu;
+        prev_delta = d;
+    }
+
+    let base = out.len();
+    let w = vt.wire_width();
+    out.resize(base + n * w, 0);
+    let planes = &mut out[base..base + n * w];
+
+    match vt {
+        ValueType::Float32 | ValueType::State => {
+            let mut prev = 0u32;
+            for i in 0..n {
+                let x = u32::from_le_bytes(vals_le[i * 4..i * 4 + 4].try_into().unwrap());
+                let d = x ^ prev;
+                prev = x;
+                let b = d.to_le_bytes();
+                planes[i] = b[0];
+                planes[n + i] = b[1];
+                planes[2 * n + i] = b[2];
+                planes[3 * n + i] = b[3];
+            }
+        }
+        ValueType::Float64 => {
+            let mut prev = 0u64;
+            for i in 0..n {
+                let x = u64::from_le_bytes(vals_le[i * 8..i * 8 + 8].try_into().unwrap());
+                let d = x ^ prev;
+                prev = x;
+                let b = d.to_le_bytes();
+                for p in 0..8 {
+                    planes[p * n + i] = b[p];
+                }
+            }
+        }
+        ValueType::Int64 => {
+            let mut prev = 0u64;
+            for i in 0..n {
+                let x = u64::from_le_bytes(vals_le[i * 8..i * 8 + 8].try_into().unwrap());
+                let z = zigzag_enc(x.wrapping_sub(prev));
+                prev = x;
+                let b = z.to_le_bytes();
+                for p in 0..8 {
+                    planes[p * n + i] = b[p];
+                }
+            }
+        }
+        ValueType::Bool => {
+            planes.copy_from_slice(&vals_le[..n]);
+        }
+    }
+
+    if let Some(v) = valid {
+        let vb = n.div_ceil(8);
+        out.extend_from_slice(&v[..vb]);
+        let rem = n & 7;
+        if rem != 0 {
+            let last = out.len() - 1;
+            out[last] &= (1u8 << rem) - 1;
+        }
+    }
+}
+
+fn unshape_to_le(
+    src: &[u8],
+    n: usize,
+    vt: ValueType,
+    has_valid: bool,
+) -> Option<(Vec<i64>, Vec<u8>, Option<Vec<u8>>)> {
+    let mut pos = 0usize;
+    let mut ts = Vec::with_capacity(n);
+    let mut prev_ts = 0u64;
+    let mut prev_delta = 0u64;
+    for _ in 0..n {
+        let z = get_varint(src, &mut pos)?;
+        let dd = zigzag_dec(z);
+        let d = prev_delta.wrapping_add(dd);
+        let t = prev_ts.wrapping_add(d);
+        ts.push(t as i64);
+        prev_ts = t;
+        prev_delta = d;
+    }
+
+    let w = vt.wire_width();
+    let val_bytes = n.checked_mul(w)?;
+    let vb = if has_valid { n.div_ceil(8) } else { 0 };
+    if pos.checked_add(val_bytes)?.checked_add(vb)? != src.len() {
+        return None;
+    }
+
+    let planes = &src[pos..pos + val_bytes];
+    let mut vals = vec![0u8; val_bytes];
+    match vt {
+        ValueType::Float32 | ValueType::State => {
+            let mut prev = 0u32;
+            for i in 0..n {
+                let d = u32::from_le_bytes([planes[i], planes[n + i], planes[2 * n + i], planes[3 * n + i]]);
+                let x = d ^ prev;
+                prev = x;
+                vals[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        ValueType::Float64 => {
+            let mut prev = 0u64;
+            for i in 0..n {
+                let mut b = [0u8; 8];
+                for p in 0..8 {
+                    b[p] = planes[p * n + i];
+                }
+                let x = u64::from_le_bytes(b) ^ prev;
+                prev = x;
+                vals[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        ValueType::Int64 => {
+            let mut prev = 0u64;
+            for i in 0..n {
+                let mut b = [0u8; 8];
+                for p in 0..8 {
+                    b[p] = planes[p * n + i];
+                }
+                let x = prev.wrapping_add(zigzag_dec(u64::from_le_bytes(b)));
+                prev = x;
+                vals[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        ValueType::Bool => {
+            for i in 0..n {
+                vals[i] = u8::from(planes[i] != 0);
+            }
+        }
+    }
+    pos += val_bytes;
+
+    let valid = if has_valid {
+        let mut v = src[pos..pos + vb].to_vec();
+        let rem = n & 7;
+        if rem != 0 {
+            let last = v.len() - 1;
+            v[last] &= (1u8 << rem) - 1;
+        }
+        Some(v)
+    } else {
+        None
+    };
+
+    Some((ts, vals, valid))
+}
+
+// ------------------------------------------------------------------ file I/O & lock helpers
 
 fn pread_exact_or_eof(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<usize> {
     let mut total = 0usize;
@@ -371,47 +590,74 @@ fn try_lock_exclusive(f: File) -> Result<DirLock> {
 struct ParsedHeader {
     seq: u64,
     value_type: ValueType,
-    has_valid: bool,
+    flags: u8,
     name_range: (usize, usize),
     path_range: (usize, usize),
-    row_count: usize,
-    ts_off: usize,
-    vals_off: usize,
-    valid_off: usize,
+    row_count: usize, // for FLAG_BATCH: orig_records
+    body_off: usize,
 }
 
-fn parse_payload(payload: &[u8]) -> Option<ParsedHeader> {
+impl ParsedHeader {
+    fn orig_records(&self) -> u64 {
+        if self.flags & FLAG_BATCH != 0 { self.row_count as u64 } else { 1 }
+    }
+}
+
+fn orig_records_from_hdr28(hdr28: &[u8; FRAME_HDR_LEN + PAYLOAD_HDR_LEN]) -> u64 {
+    let flags = hdr28[FRAME_HDR_LEN + 9];
+    let rc = u32::from_le_bytes(hdr28[FRAME_HDR_LEN + 16..FRAME_HDR_LEN + 20].try_into().unwrap());
+    if flags & FLAG_BATCH != 0 { u64::from(rc) } else { 1 }
+}
+
+fn parse_payload_hdr(payload: &[u8]) -> Option<ParsedHeader> {
     if payload.len() < PAYLOAD_HDR_LEN {
         return None;
     }
     let seq = u64::from_le_bytes(payload[0..8].try_into().ok()?);
-    let vt = ValueType::from_code(payload[8])?;
+    let vt_code = payload[8];
     let flags = payload[9];
     let name_len = u16::from_le_bytes(payload[10..12].try_into().ok()?) as usize;
     let path_len = u16::from_le_bytes(payload[12..14].try_into().ok()?) as usize;
     let reserved = u16::from_le_bytes(payload[14..16].try_into().ok()?);
     let row_count = u32::from_le_bytes(payload[16..20].try_into().ok()?) as usize;
 
-    if seq == 0 || (flags & !FLAG_VALID) != 0 || reserved != 0 || name_len == 0 || row_count == 0 {
+    if seq == 0 || (flags & !FLAGS_MASK) != 0 || reserved != 0 || row_count == 0 {
         return None;
     }
-    let has_valid = (flags & FLAG_VALID) != 0;
-    let ts_bytes = row_count.checked_mul(8)?;
-    let val_bytes = row_count.checked_mul(vt.wire_width())?;
-    let valid_bytes = if has_valid { row_count.div_ceil(8) } else { 0 };
-    let need = PAYLOAD_HDR_LEN
-        .checked_add(name_len)?
-        .checked_add(path_len)?
-        .checked_add(ts_bytes)?
-        .checked_add(val_bytes)?
-        .checked_add(valid_bytes)?;
-    if need != payload.len() {
+
+    if flags & FLAG_BATCH != 0 {
+        if flags != FLAG_BATCH || vt_code != 0 || name_len != 0 || path_len != 0 {
+            return None;
+        }
+        if payload.len() < PAYLOAD_HDR_LEN + 5 {
+            return None;
+        }
+        let raw_len = u32::from_le_bytes(payload[PAYLOAD_HDR_LEN..PAYLOAD_HDR_LEN + 4].try_into().ok()?) as usize;
+        if !(4..=MAX_RAW_PAYLOAD).contains(&raw_len) {
+            return None;
+        }
+        return Some(ParsedHeader {
+            seq,
+            value_type: ValueType::Float32,
+            flags,
+            name_range: (0, 0),
+            path_range: (0, 0),
+            row_count,
+            body_off: PAYLOAD_HDR_LEN,
+        });
+    }
+
+    let vt = ValueType::from_code(vt_code)?;
+    if name_len == 0 {
         return None;
     }
     let name_start = PAYLOAD_HDR_LEN;
-    let name_end = name_start + name_len;
+    let name_end = name_start.checked_add(name_len)?;
     let path_start = name_end;
-    let path_end = path_start + path_len;
+    let path_end = path_start.checked_add(path_len)?;
+    if path_end > payload.len() {
+        return None;
+    }
     let name_bytes = &payload[name_start..name_end];
     if name_bytes.contains(&0) || std::str::from_utf8(name_bytes).is_err() {
         return None;
@@ -420,23 +666,70 @@ fn parse_payload(payload: &[u8]) -> Option<ParsedHeader> {
     if path_bytes.contains(&0) || std::str::from_utf8(path_bytes).is_err() {
         return None;
     }
-    let ts_off = path_end;
-    let vals_off = ts_off + ts_bytes;
-    let valid_off = vals_off + val_bytes;
+    let body = &payload[path_end..];
+    let has_valid = flags & FLAG_VALID != 0;
+
+    if flags & FLAG_PACKED != 0 {
+        if body.len() < 5 {
+            return None;
+        }
+        let raw_len = u32::from_le_bytes(body[0..4].try_into().ok()?) as usize;
+        let min_len = reshape_min(row_count, vt, has_valid)?;
+        let bound = reshape_bound(row_count, vt, has_valid)?;
+        if raw_len == 0 || raw_len > MAX_RAW_PAYLOAD || raw_len < min_len || raw_len > bound {
+            return None;
+        }
+    } else {
+        let ts_bytes = row_count.checked_mul(8)?;
+        let val_bytes = row_count.checked_mul(vt.wire_width())?;
+        let valid_bytes = if has_valid { row_count.div_ceil(8) } else { 0 };
+        if ts_bytes.checked_add(val_bytes)?.checked_add(valid_bytes)? != body.len() {
+            return None;
+        }
+    }
+
     Some(ParsedHeader {
         seq,
         value_type: vt,
-        has_valid,
+        flags,
         name_range: (name_start, name_end),
         path_range: (path_start, path_end),
         row_count,
-        ts_off,
-        vals_off,
-        valid_off,
+        body_off: path_end,
     })
 }
 
-fn encode_frame_unseq(series: &str, path: Option<&str>, ts: &[i64], col: ColumnRef<'_>) -> Result<Vec<u8>> {
+fn unpack_single_payload(payload: &[u8], hdr: &ParsedHeader) -> Option<(Vec<i64>, Vec<u8>, Option<Vec<u8>>)> {
+    let body = &payload[hdr.body_off..];
+    let has_valid = hdr.flags & FLAG_VALID != 0;
+    let n = hdr.row_count;
+    if hdr.flags & FLAG_PACKED != 0 {
+        let raw_len = u32::from_le_bytes(body[0..4].try_into().ok()?) as usize;
+        let decomp = zstd::bulk::decompress(&body[4..], raw_len).ok()?;
+        if decomp.len() != raw_len {
+            return None;
+        }
+        unshape_to_le(&decomp, n, hdr.value_type, has_valid)
+    } else {
+        let ts_bytes = n * 8;
+        let val_bytes = n * hdr.value_type.wire_width();
+        let mut ts = Vec::with_capacity(n);
+        for c in body[..ts_bytes].chunks_exact(8) {
+            ts.push(i64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let vals = body[ts_bytes..ts_bytes + val_bytes].to_vec();
+        let valid = if has_valid { Some(body[ts_bytes + val_bytes..].to_vec()) } else { None };
+        Some((ts, vals, valid))
+    }
+}
+
+fn encode_frame_unseq(
+    series: &str,
+    path: Option<&str>,
+    ts: &[i64],
+    col: ColumnRef<'_>,
+    compression: i32,
+) -> Result<Vec<u8>> {
     let n = ts.len();
     let vt = col.values.value_type();
     let name_bytes = series.as_bytes();
@@ -446,21 +739,60 @@ fn encode_frame_unseq(series: &str, path: Option<&str>, ts: &[i64], col: ColumnR
     let val_bytes =
         n.checked_mul(vt.wire_width()).ok_or_else(|| Error::InvalidArgument("record too large".into()))?;
     let valid_bytes = if has_valid { n.div_ceil(8) } else { 0 };
+    let raw_data_len = ts_bytes
+        .checked_add(val_bytes)
+        .and_then(|v| v.checked_add(valid_bytes))
+        .ok_or_else(|| Error::InvalidArgument("record too large".into()))?;
+    if n > u32::MAX as usize {
+        return Err(Error::InvalidArgument("record row count exceeds u32::MAX".into()));
+    }
+
     let payload_len = PAYLOAD_HDR_LEN
         .checked_add(name_bytes.len())
         .and_then(|v| v.checked_add(path_bytes.len()))
-        .and_then(|v| v.checked_add(ts_bytes))
-        .and_then(|v| v.checked_add(val_bytes))
-        .and_then(|v| v.checked_add(valid_bytes))
+        .and_then(|v| v.checked_add(raw_data_len))
         .ok_or_else(|| Error::InvalidArgument("record too large".into()))?;
-    if payload_len > MAX_RECORD_PAYLOAD || n > u32::MAX as usize {
+    if payload_len > MAX_RECORD_PAYLOAD {
         return Err(Error::InvalidArgument(format!("record payload {payload_len} exceeds limit")));
+    }
+
+    let mut vals_le = Vec::with_capacity(val_bytes);
+    col.values.put(&mut vals_le, 0, n);
+    let valid_slice = col.valid.map(|bm| &bm.as_bytes()[..valid_bytes]);
+
+    if compression != 0 && (n >= 4 || raw_data_len >= 64) {
+        if let Some(bound) = reshape_bound(n, vt, has_valid).filter(|&b| b <= MAX_RAW_PAYLOAD) {
+            let mut shaped = Vec::with_capacity(bound.min(raw_data_len + 64));
+            reshape_from_le(n, vt, ts, &vals_le, valid_slice, &mut shaped);
+            if let Ok(zbuf) = zstd::bulk::compress(&shaped, compression) {
+                if 4 + zbuf.len() < raw_data_len {
+                    let plen = PAYLOAD_HDR_LEN + name_bytes.len() + path_bytes.len() + 4 + zbuf.len();
+                    if plen <= MAX_RECORD_PAYLOAD {
+                        let mut frame = Vec::with_capacity(FRAME_HDR_LEN + plen);
+                        frame.extend_from_slice(&(plen as u32).to_le_bytes());
+                        frame.extend_from_slice(&0u32.to_le_bytes());
+                        frame.extend_from_slice(&0u64.to_le_bytes());
+                        frame.push(vt.code());
+                        frame.push((if has_valid { FLAG_VALID } else { 0 }) | FLAG_PACKED);
+                        frame.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                        frame.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+                        frame.extend_from_slice(&0u16.to_le_bytes());
+                        frame.extend_from_slice(&(n as u32).to_le_bytes());
+                        frame.extend_from_slice(name_bytes);
+                        frame.extend_from_slice(path_bytes);
+                        frame.extend_from_slice(&(shaped.len() as u32).to_le_bytes());
+                        frame.extend_from_slice(&zbuf);
+                        return Ok(frame);
+                    }
+                }
+            }
+        }
     }
 
     let mut frame = Vec::with_capacity(FRAME_HDR_LEN + payload_len);
     frame.extend_from_slice(&(payload_len as u32).to_le_bytes());
-    frame.extend_from_slice(&0u32.to_le_bytes()); // crc32c placeholder
-    frame.extend_from_slice(&0u64.to_le_bytes()); // seq placeholder
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    frame.extend_from_slice(&0u64.to_le_bytes());
     frame.push(vt.code());
     frame.push(if has_valid { FLAG_VALID } else { 0 });
     frame.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
@@ -472,10 +804,9 @@ fn encode_frame_unseq(series: &str, path: Option<&str>, ts: &[i64], col: ColumnR
     for &t in ts {
         frame.extend_from_slice(&t.to_le_bytes());
     }
-    col.values.put(&mut frame, 0, n);
-    if let Some(bm) = col.valid {
-        let b = bm.as_bytes();
-        frame.extend_from_slice(&b[..valid_bytes]);
+    frame.extend_from_slice(&vals_le);
+    if let Some(v) = valid_slice {
+        frame.extend_from_slice(v);
         let rem = n & 7;
         if rem != 0 {
             let last = frame.len() - 1;
@@ -506,13 +837,13 @@ struct DiskSeg {
     records: u64,
 }
 
-struct PeekRec {
+struct PeekFrame {
     seq: u64,
     payload: Vec<u8>,
     hdr: ParsedHeader,
 }
 
-impl PeekRec {
+impl PeekFrame {
     fn name(&self) -> &str {
         std::str::from_utf8(&self.payload[self.hdr.name_range.0..self.hdr.name_range.1]).unwrap_or("")
     }
@@ -521,7 +852,7 @@ impl PeekRec {
         std::str::from_utf8(&self.payload[self.hdr.path_range.0..self.hdr.path_range.1]).unwrap_or("")
     }
 
-    fn same_series(&self, other: &PeekRec) -> bool {
+    fn same_series(&self, other: &PeekFrame) -> bool {
         self.hdr.value_type == other.hdr.value_type && self.name() == other.name() && self.path() == other.path()
     }
 }
@@ -634,8 +965,6 @@ impl SpoolInner {
     }
 
     fn create_new_segment(&self, st: &mut SpoolState) -> io::Result<()> {
-        // Create and initialize the new segment BEFORE releasing st.write_file so a failure (e.g. ENOSPC)
-        // leaves the existing active segment handle intact and usable.
         let id = st.next_seg_id;
         let p = self.seg_path(id);
         let f = OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&p)?;
@@ -674,7 +1003,7 @@ impl SpoolInner {
         let _ = fs::remove_file(self.seg_path(seg.id));
     }
 
-    fn append_frame_to_disk(&self, st: &mut SpoolState, frame: &[u8]) -> io::Result<()> {
+    fn append_frame_to_disk(&self, st: &mut SpoolState, frame: &[u8], orig_records: u64) -> io::Result<()> {
         let need_new = match st.segs.back() {
             None => true,
             Some(cur) => cur.records > 0 && cur.write_off + frame.len() as u64 > self.segment_bytes,
@@ -696,17 +1025,175 @@ impl SpoolInner {
         }
         let cur = st.segs.back_mut().unwrap();
         cur.write_off += frame.len() as u64;
-        cur.records += 1;
+        cur.records += orig_records;
         st.disk_bytes += frame.len() as u64;
         Ok(())
     }
 
+    fn build_spill_batch(&self, st: &SpoolState) -> Option<(Vec<u8>, u64)> {
+        if self.compression == 0 || st.ring.len() < 2 {
+            return None;
+        }
+        struct Grp {
+            name: Vec<u8>,
+            path: Vec<u8>,
+            vt: ValueType,
+            any_nulls: bool,
+            orig_records: u32,
+            ts: Vec<i64>,
+            vals: Vec<u8>,
+            valid: Vec<u8>,
+            row_count: usize,
+        }
+        let mut grps: Vec<Grp> = Vec::new();
+        // Group strictly by series name (tsdb names are database-wide unique); fall back to raw FIFO
+        // frames if the same name appears with a differing path or type so last-write-wins is preserved.
+        let mut idx_map: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut total_orig = 0u64;
+
+        let batch_raw_cap = (self.mem_limit.saturating_mul(4) as usize).clamp(4 << 20, MAX_BATCH_RAW_BYTES);
+        let mut est_raw = 4usize;
+
+        for mr in &st.ring {
+            let payload = &mr.frame[FRAME_HDR_LEN..];
+            let hdr = parse_payload_hdr(payload)?;
+            if hdr.flags & FLAG_BATCH != 0 {
+                return None;
+            }
+            let row_est = hdr.row_count.checked_mul(8 + hdr.value_type.wire_width())?;
+            est_raw = est_raw
+                .checked_add(BATCH_SER_HDR_LEN + (hdr.name_range.1 - hdr.name_range.0) + (hdr.path_range.1 - hdr.path_range.0))?
+                .checked_add(row_est)?;
+            if est_raw > batch_raw_cap {
+                return None;
+            }
+            let (rts, rvals, rvalid) = unpack_single_payload(payload, &hdr)?;
+            let name = payload[hdr.name_range.0..hdr.name_range.1].to_vec();
+            let path = payload[hdr.path_range.0..hdr.path_range.1].to_vec();
+            let gi = match idx_map.get(&name) {
+                Some(&i) => {
+                    if grps[i].vt != hdr.value_type || grps[i].path != path {
+                        return None;
+                    }
+                    i
+                }
+                None => {
+                    let i = grps.len();
+                    idx_map.insert(name.clone(), i);
+                    grps.push(Grp {
+                        name,
+                        path,
+                        vt: hdr.value_type,
+                        any_nulls: false,
+                        orig_records: 0,
+                        ts: Vec::new(),
+                        vals: Vec::new(),
+                        valid: Vec::new(),
+                        row_count: 0,
+                    });
+                    i
+                }
+            };
+            let g = &mut grps[gi];
+            let nr = hdr.row_count;
+            let prev_rows = g.row_count;
+            if prev_rows.checked_add(nr).is_none_or(|v| v > u32::MAX as usize) {
+                return None;
+            }
+            if rvalid.is_some() && !g.any_nulls {
+                g.any_nulls = true;
+                g.valid.resize(prev_rows.div_ceil(8), 0);
+                for j in 0..prev_rows {
+                    g.valid[j >> 3] |= 1u8 << (j & 7);
+                }
+            }
+            g.ts.extend_from_slice(&rts);
+            g.vals.extend_from_slice(&rvals);
+            if g.any_nulls {
+                let new_rows = prev_rows + nr;
+                g.valid.resize(new_rows.div_ceil(8), 0);
+                for j in 0..nr {
+                    let is_v = match &rvalid {
+                        Some(rv) => (rv[j >> 3] >> (j & 7)) & 1 != 0,
+                        None => true,
+                    };
+                    if is_v {
+                        let k = prev_rows + j;
+                        g.valid[k >> 3] |= 1u8 << (k & 7);
+                    }
+                }
+            }
+            g.row_count += nr;
+            g.orig_records = g.orig_records.checked_add(1)?;
+            total_orig += 1;
+        }
+
+        if total_orig == 0 || total_orig > u32::MAX as u64 || grps.is_empty() {
+            return None;
+        }
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&(grps.len() as u32).to_le_bytes());
+        let mut shaped = Vec::new();
+        for g in &grps {
+            shaped.clear();
+            let valid_slice = if g.any_nulls { Some(g.valid.as_slice()) } else { None };
+            reshape_from_le(g.row_count, g.vt, &g.ts, &g.vals, valid_slice, &mut shaped);
+            body.push(g.vt.code());
+            body.push(if g.any_nulls { FLAG_VALID } else { 0 });
+            body.extend_from_slice(&(g.name.len() as u16).to_le_bytes());
+            body.extend_from_slice(&(g.path.len() as u16).to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&g.orig_records.to_le_bytes());
+            body.extend_from_slice(&(g.row_count as u32).to_le_bytes());
+            body.extend_from_slice(&(shaped.len() as u32).to_le_bytes());
+            body.extend_from_slice(&g.name);
+            body.extend_from_slice(&g.path);
+            body.extend_from_slice(&shaped);
+            if body.len() > batch_raw_cap {
+                return None;
+            }
+        }
+
+        let spill_level = self.compression.min(3);
+        let zbuf = zstd::bulk::compress(&body, spill_level).ok()?;
+        let plen = PAYLOAD_HDR_LEN + 4 + zbuf.len();
+        let flen = FRAME_HDR_LEN + plen;
+        if plen > MAX_RECORD_PAYLOAD || flen as u64 >= st.mem_bytes || flen as u64 > self.max_bytes {
+            return None;
+        }
+
+        let last_seq = st.ring.back()?.seq;
+        let mut frame = Vec::with_capacity(flen);
+        frame.extend_from_slice(&(plen as u32).to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&last_seq.to_le_bytes());
+        frame.push(0);
+        frame.push(FLAG_BATCH);
+        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame.extend_from_slice(&(total_orig as u32).to_le_bytes());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&zbuf);
+        stamp_frame_seq(&mut frame, last_seq);
+        Some((frame, total_orig))
+    }
+
     fn spill_ring_to_disk(&self, st: &mut SpoolState, force_fsync: bool) -> io::Result<()> {
-        while let Some(rec) = st.ring.front() {
-            let frame = rec.frame.clone();
-            self.append_frame_to_disk(st, &frame)?;
-            let popped = st.ring.pop_front().unwrap();
-            st.mem_bytes -= popped.frame.len() as u64;
+        if !st.ring.is_empty() {
+            if let Some((bframe, borig)) = self.build_spill_batch(st) {
+                self.append_frame_to_disk(st, &bframe, borig)?;
+                st.ring.clear();
+                st.mem_bytes = 0;
+            } else {
+                while let Some(rec) = st.ring.front() {
+                    let frame = rec.frame.clone();
+                    self.append_frame_to_disk(st, &frame, 1)?;
+                    let popped = st.ring.pop_front().unwrap();
+                    st.mem_bytes -= popped.frame.len() as u64;
+                }
+            }
         }
         if force_fsync {
             if let Some(wf) = st.write_file.as_ref() {
@@ -736,12 +1223,12 @@ impl SpoolInner {
                 continue;
             }
             let read_off = st.segs[0].read_off;
-            let mut hdr16 = [0u8; FRAME_HDR_LEN + 8];
+            let mut hdr28 = [0u8; FRAME_HDR_LEN + PAYLOAD_HDR_LEN];
             let got = match self.ensure_read_file(st)? {
-                Some(f) => pread_exact_or_eof(f, &mut hdr16, read_off).unwrap_or(0),
+                Some(f) => pread_exact_or_eof(f, &mut hdr28, read_off).unwrap_or(0),
                 None => 0,
             };
-            if got != hdr16.len() {
+            if got != hdr28.len() {
                 st.disk_bytes -= seg_rem;
                 st.queued_records -= seg_recs;
                 st.dropped_records += seg_recs;
@@ -750,14 +1237,15 @@ impl SpoolInner {
                 self.unlink_oldest_segment(st);
                 continue;
             }
-            let plen = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as u64;
-            let rseq = u64::from_le_bytes(hdr16[FRAME_HDR_LEN..FRAME_HDR_LEN + 8].try_into().unwrap());
+            let plen = u32::from_le_bytes(hdr28[0..4].try_into().unwrap()) as u64;
+            let rseq = u64::from_le_bytes(hdr28[FRAME_HDR_LEN..FRAME_HDR_LEN + 8].try_into().unwrap());
+            let rorig = orig_records_from_hdr28(&hdr28).min(seg_recs);
             let flen = (FRAME_HDR_LEN as u64 + plen).min(seg_rem);
             st.segs[0].read_off += flen;
-            st.segs[0].records -= 1;
+            st.segs[0].records -= rorig;
             st.disk_bytes -= flen;
-            st.queued_records -= 1;
-            st.dropped_records += 1;
+            st.queued_records -= rorig;
+            st.dropped_records += rorig;
             st.dropped_bytes += flen;
             if rseq > st.acked_seq {
                 st.acked_seq = rseq;
@@ -789,8 +1277,8 @@ impl SpoolInner {
         Ok(())
     }
 
-    fn peek_batch(&self, st: &mut SpoolState) -> std::result::Result<Vec<PeekRec>, Status> {
-        let mut batch: Vec<PeekRec> = Vec::new();
+    fn peek_frames(&self, st: &mut SpoolState) -> std::result::Result<Vec<PeekFrame>, Status> {
+        let mut batch: Vec<PeekFrame> = Vec::new();
         let mut total_rows = 0usize;
         let mut total_bytes = 0usize;
 
@@ -829,10 +1317,17 @@ impl SpoolInner {
                 if frame_crc32c(plen as u32, &payload) != want_crc {
                     return if !batch.is_empty() { Ok(batch) } else { Err(Status::Corrupt) };
                 }
-                let Some(hdr) = parse_payload(&payload) else {
+                let Some(hdr) = parse_payload_hdr(&payload) else {
                     return if !batch.is_empty() { Ok(batch) } else { Err(Status::Corrupt) };
                 };
-                let rec = PeekRec { seq: hdr.seq, payload, hdr };
+                if hdr.flags & FLAG_BATCH != 0 {
+                    if !batch.is_empty() {
+                        break;
+                    }
+                    batch.push(PeekFrame { seq: hdr.seq, payload, hdr });
+                    return Ok(batch);
+                }
+                let rec = PeekFrame { seq: hdr.seq, payload, hdr };
                 if let Some(first) = batch.first() {
                     if !first.same_series(&rec) || total_rows + rec.hdr.row_count > COALESCE_ROWS {
                         break;
@@ -852,10 +1347,10 @@ impl SpoolInner {
                 if !batch.is_empty() && total_bytes + payload.len() > COALESCE_BYTES {
                     break;
                 }
-                let Some(hdr) = parse_payload(payload) else {
+                let Some(hdr) = parse_payload_hdr(payload) else {
                     return if !batch.is_empty() { Ok(batch) } else { Err(Status::Corrupt) };
                 };
-                let rec = PeekRec { seq: hdr.seq, payload: payload.to_vec(), hdr };
+                let rec = PeekFrame { seq: hdr.seq, payload: payload.to_vec(), hdr };
                 if let Some(first) = batch.first() {
                     if !first.same_series(&rec) || total_rows + rec.hdr.row_count > COALESCE_ROWS {
                         break;
@@ -869,7 +1364,7 @@ impl SpoolInner {
         Ok(batch)
     }
 
-    fn ack_up_to(&self, st: &mut SpoolState, up_to_seq: u64, rejected: bool) {
+    fn ack_up_to(&self, st: &mut SpoolState, up_to_seq: u64, rejected: bool, split_batch: Option<(u64, u64)>) {
         if up_to_seq > st.acked_seq {
             st.acked_seq = up_to_seq;
         }
@@ -885,32 +1380,40 @@ impl SpoolInner {
             }
             let read_off = st.segs[0].read_off;
             let write_off = st.segs[0].write_off;
-            let mut hdr16 = [0u8; FRAME_HDR_LEN + 8];
+            let seg_recs = st.segs[0].records;
+            let mut hdr28 = [0u8; FRAME_HDR_LEN + PAYLOAD_HDR_LEN];
             let ok = match self.ensure_read_file(st) {
-                Ok(Some(f)) => pread_exact_or_eof(f, &mut hdr16, read_off).map(|n| n == hdr16.len()).unwrap_or(false),
+                Ok(Some(f)) => pread_exact_or_eof(f, &mut hdr28, read_off).map(|n| n == hdr28.len()).unwrap_or(false),
                 _ => false,
             };
             if !ok {
                 break;
             }
-            let plen = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as u64;
-            let rseq = u64::from_le_bytes(hdr16[FRAME_HDR_LEN..FRAME_HDR_LEN + 8].try_into().unwrap());
+            let plen = u32::from_le_bytes(hdr28[0..4].try_into().unwrap()) as u64;
+            let rseq = u64::from_le_bytes(hdr28[FRAME_HDR_LEN..FRAME_HDR_LEN + 8].try_into().unwrap());
             if rseq > st.acked_seq {
                 break;
             }
+            let rorig = orig_records_from_hdr28(&hdr28).min(seg_recs);
             let flen = (FRAME_HDR_LEN as u64 + plen).min(write_off - read_off);
             st.segs[0].read_off += flen;
-            st.segs[0].records -= 1;
+            st.segs[0].records -= rorig;
             st.disk_bytes -= flen;
-            st.queued_records -= 1;
-            if rejected {
-                st.rejected_records += 1;
+            st.queued_records -= rorig;
+            if let Some((bd, br)) = split_batch.filter(|&(bd, br)| rseq == up_to_seq && bd + br == rorig) {
+                st.drained_records += bd;
+                st.rejected_records += br;
+                if bd > 0 {
+                    st.drained_bytes += flen;
+                }
+            } else if rejected {
+                st.rejected_records += rorig;
             } else {
-                st.drained_records += 1;
+                st.drained_records += rorig;
                 st.drained_bytes += flen;
             }
-            disk_popped += 1;
-            popped += 1;
+            disk_popped += rorig;
+            popped += rorig;
             if st.segs[0].read_off >= st.segs[0].write_off || st.segs[0].records == 0 {
                 self.unlink_oldest_segment(st);
                 unlinked = true;
@@ -953,6 +1456,104 @@ impl SpoolInner {
         }
     }
 
+    fn drop_corrupt_head(&self, st: &mut SpoolState) {
+        if !st.segs.is_empty() {
+            let seg_rem = st.segs[0].write_off - st.segs[0].read_off;
+            let seg_recs = st.segs[0].records;
+            st.disk_bytes -= seg_rem;
+            st.queued_records -= seg_recs;
+            st.dropped_records += seg_recs;
+            st.dropped_bytes += seg_rem;
+            st.corrupt_frames += 1;
+            self.unlink_oldest_segment(st);
+            self.space_cv.notify_all();
+            if st.queued_records == 0 {
+                self.flush_cv.notify_all();
+            }
+        } else if let Some(rec) = st.ring.pop_front() {
+            let flen = rec.frame.len() as u64;
+            st.mem_bytes -= flen;
+            st.queued_records -= 1;
+            st.dropped_records += 1;
+            st.dropped_bytes += flen;
+            st.corrupt_frames += 1;
+            if rec.seq > st.acked_seq {
+                st.acked_seq = rec.seq;
+            }
+            self.space_cv.notify_all();
+            self.flush_cv.notify_all();
+        }
+    }
+
+    /// Skips ONLY the single corrupt frame whose `seq == bad_seq` after decompression/unshape
+    /// failed outside the mutex. If concurrent DropOldest eviction already removed `bad_seq`,
+    /// this is a no-op so we never drop an unrelated valid segment or later valid frames.
+    fn skip_corrupt_frame(&self, st: &mut SpoolState, bad_seq: u64) {
+        while st.segs.front().is_some_and(|s| s.records == 0 || s.read_off >= s.write_off) {
+            self.unlink_oldest_segment(st);
+        }
+        if !st.segs.is_empty() {
+            let read_off = st.segs[0].read_off;
+            let write_off = st.segs[0].write_off;
+            let seg_recs = st.segs[0].records;
+            let mut hdr28 = [0u8; FRAME_HDR_LEN + PAYLOAD_HDR_LEN];
+            let ok = match self.ensure_read_file(st) {
+                Ok(Some(f)) => pread_exact_or_eof(f, &mut hdr28, read_off).map(|n| n == hdr28.len()).unwrap_or(false),
+                _ => false,
+            };
+            if !ok {
+                return;
+            }
+            let plen = u32::from_le_bytes(hdr28[0..4].try_into().unwrap()) as u64;
+            let rseq = u64::from_le_bytes(hdr28[FRAME_HDR_LEN..FRAME_HDR_LEN + 8].try_into().unwrap());
+            if rseq != bad_seq {
+                return;
+            }
+            let rorig = orig_records_from_hdr28(&hdr28).min(seg_recs);
+            let flen = (FRAME_HDR_LEN as u64 + plen).min(write_off - read_off);
+            st.segs[0].read_off += flen;
+            st.segs[0].records -= rorig;
+            st.disk_bytes -= flen;
+            st.queued_records -= rorig;
+            st.dropped_records += rorig;
+            st.dropped_bytes += flen;
+            st.corrupt_frames += 1;
+            if rseq > st.acked_seq {
+                st.acked_seq = rseq;
+            }
+            let mut unlinked = false;
+            if st.segs[0].read_off >= st.segs[0].write_off || st.segs[0].records == 0 {
+                self.unlink_oldest_segment(st);
+                unlinked = true;
+            }
+            st.cursor_dirty = true;
+            st.acks_since_cursor += rorig;
+            if st.acked_seq > st.persisted_acked_seq
+                && (unlinked || st.segs.is_empty() || st.acks_since_cursor >= CURSOR_EVERY)
+                && self.write_cursor(st.acked_seq).is_ok()
+            {
+                st.persisted_acked_seq = st.acked_seq;
+                st.acks_since_cursor = 0;
+                st.cursor_dirty = false;
+            }
+            self.space_cv.notify_all();
+            self.flush_cv.notify_all();
+        } else if st.ring.front().is_some_and(|r| r.seq == bad_seq) {
+            let rec = st.ring.pop_front().unwrap();
+            let flen = rec.frame.len() as u64;
+            st.mem_bytes -= flen;
+            st.queued_records -= 1;
+            st.dropped_records += 1;
+            st.dropped_bytes += flen;
+            st.corrupt_frames += 1;
+            if bad_seq > st.acked_seq {
+                st.acked_seq = bad_seq;
+            }
+            self.space_cv.notify_all();
+            self.flush_cv.notify_all();
+        }
+    }
+
     fn recover(&self, st: &mut SpoolState) -> Result<()> {
         let _ = fs::remove_file(self.spool_dir.join("cursor.spool.tmp"));
         st.acked_seq = self.read_cursor();
@@ -980,7 +1581,8 @@ impl SpoolInner {
                 continue;
             };
             let mut hdr = [0u8; SEG_HDR_LEN as usize];
-            let hdr_ok = pread_exact_or_eof(&f, &mut hdr, 0).map(|n| n == hdr.len()).unwrap_or(false)
+            let hgot = pread_exact_or_eof(&f, &mut hdr, 0)?;
+            let hdr_ok = hgot == hdr.len()
                 && &hdr[0..8] == SEG_MAGIC
                 && u32::from_le_bytes(hdr[8..12].try_into().unwrap()) == 0
                 && u32::from_le_bytes(hdr[12..16].try_into().unwrap()) == crc32c(&hdr[0..12]);
@@ -1021,7 +1623,7 @@ impl SpoolInner {
                     st.corrupt_frames += 1;
                     break;
                 }
-                let Some(parsed) = parse_payload(&payload) else {
+                let Some(parsed) = parse_payload_hdr(&payload) else {
                     let _ = f.set_len(off);
                     st.corrupt_frames += 1;
                     break;
@@ -1033,7 +1635,7 @@ impl SpoolInner {
                     read_off = off + flen;
                 } else {
                     seen_unacked = true;
-                    valid_records += 1;
+                    valid_records += parsed.orig_records();
                 }
                 off += flen;
             }
@@ -1082,17 +1684,17 @@ fn parse_seg_filename(name: &str) -> Option<u64> {
 
 // ------------------------------------------------------------------ drainer thread
 
-fn send_batch(
+fn send_rows(
     conn: &mut Client,
     cache: &mut HashMap<(String, ValueType, String), SeriesId>,
-    batch: &[PeekRec],
+    name: &str,
+    path: &str,
+    vt: ValueType,
+    ts: &[i64],
+    vals_le: &[u8],
+    valid: Option<&[u8]>,
 ) -> Result<()> {
-    let first = &batch[0];
-    let name = first.name();
-    let path = first.path();
-    let vt = first.hdr.value_type;
     let key = (name.to_owned(), vt, path.to_owned());
-
     let sid = if let Some(&id) = cache.get(&key) {
         id
     } else {
@@ -1102,40 +1704,159 @@ fn send_batch(
         id
     };
 
+    let mut vals = Values::new(vt);
+    vals.extend_wire(vals_le);
+    let bm = valid.and_then(|b| Bitmap::from_bytes(b.to_vec(), ts.len()));
+
+    if let (Values::Float32(fv), None) = (&vals, &bm) {
+        conn.insert_series(sid, ts, fv)
+    } else {
+        let col = ColumnRef { values: vals.as_ref(), valid: bm.as_ref() };
+        conn.insert_series_values(sid, ts, col)
+    }
+}
+
+enum DrainError {
+    /// Local spool payload failed decompression, layout validation, or unshaping.
+    LocalCorrupt,
+    /// Network, protocol, or server error (including server-returned Status::Corrupt).
+    Remote(Error),
+}
+
+fn send_single_frames(
+    conn: &mut Client,
+    cache: &mut HashMap<(String, ValueType, String), SeriesId>,
+    batch: &[PeekFrame],
+) -> std::result::Result<(), DrainError> {
+    let first = &batch[0];
+    let name = first.name();
+    let path = first.path();
+    let vt = first.hdr.value_type;
+
     let total_rows: usize = batch.iter().map(|r| r.hdr.row_count).sum();
-    let any_nulls = batch.iter().any(|r| r.hdr.has_valid);
+    let any_nulls = batch.iter().any(|r| r.hdr.flags & FLAG_VALID != 0);
 
     let mut ts_all = Vec::with_capacity(total_rows);
-    let mut vals_all = Values::new(vt);
+    let mut vals_all = Vec::with_capacity(total_rows * vt.wire_width());
     let mut valid_all = if any_nulls { Some(Bitmap::default()) } else { None };
 
     for r in batch {
-        let n = r.hdr.row_count;
-        let ts_slice = &r.payload[r.hdr.ts_off..r.hdr.vals_off];
-        for c in ts_slice.chunks_exact(8) {
-            ts_all.push(i64::from_le_bytes(c.try_into().unwrap()));
-        }
-        let val_slice = &r.payload[r.hdr.vals_off..r.hdr.valid_off];
-        vals_all.extend_wire(val_slice);
+        let Some((rts, rvals, rvalid)) = unpack_single_payload(&r.payload, &r.hdr) else {
+            return Err(DrainError::LocalCorrupt);
+        };
+        ts_all.extend_from_slice(&rts);
+        vals_all.extend_from_slice(&rvals);
         if let Some(bm) = valid_all.as_mut() {
-            if r.hdr.has_valid {
-                bm.extend_from_wire(&r.payload[r.hdr.valid_off..], n);
+            if let Some(rv) = rvalid {
+                bm.extend_from_wire(&rv, r.hdr.row_count);
             } else {
-                bm.extend_valid(n);
+                bm.extend_valid(r.hdr.row_count);
             }
         }
     }
 
-    if let (Values::Float32(fv), None) = (&vals_all, &valid_all) {
-        conn.insert_series(sid, &ts_all, fv)
-    } else {
-        let col = ColumnRef { values: vals_all.as_ref(), valid: valid_all.as_ref() };
-        conn.insert_series_values(sid, &ts_all, col)
-    }
+    send_rows(conn, cache, name, path, vt, &ts_all, &vals_all, valid_all.as_ref().map(Bitmap::as_bytes))
+        .map_err(DrainError::Remote)
 }
 
 fn is_permanent_record_error(e: &Error) -> bool {
     matches!(e, Error::Server(Status::Dropped | Status::Invalid))
+}
+
+fn send_batch_frame(
+    conn: &mut Client,
+    cache: &mut HashMap<(String, ValueType, String), SeriesId>,
+    frame: &PeekFrame,
+) -> std::result::Result<(u64, u64, Option<(i32, String)>), DrainError> {
+    let body_slice = &frame.payload[frame.hdr.body_off..];
+    let raw_len = u32::from_le_bytes(body_slice[0..4].try_into().unwrap()) as usize;
+    let body = zstd::bulk::decompress(&body_slice[4..], raw_len).map_err(|_| DrainError::LocalCorrupt)?;
+    if body.len() != raw_len || raw_len < 4 {
+        return Err(DrainError::LocalCorrupt);
+    }
+    let nseries = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+    if nseries == 0 {
+        return Err(DrainError::LocalCorrupt);
+    }
+
+    // Pre-validate batch layout and reshape bounds before allocating or sending any series.
+    let mut off = 4usize;
+    let mut sum_orig = 0u64;
+    for _ in 0..nseries {
+        if off + BATCH_SER_HDR_LEN > raw_len {
+            return Err(DrainError::LocalCorrupt);
+        }
+        let sh = &body[off..off + BATCH_SER_HDR_LEN];
+        let vt = ValueType::from_code(sh[0]).ok_or(DrainError::LocalCorrupt)?;
+        let sf = sh[1];
+        let nlen = u16::from_le_bytes(sh[2..4].try_into().unwrap()) as usize;
+        let plen = u16::from_le_bytes(sh[4..6].try_into().unwrap()) as usize;
+        let resv = u16::from_le_bytes(sh[6..8].try_into().unwrap());
+        let orig_recs = u32::from_le_bytes(sh[8..12].try_into().unwrap()) as u64;
+        let nrows = u32::from_le_bytes(sh[12..16].try_into().unwrap()) as usize;
+        let slen = u32::from_le_bytes(sh[16..20].try_into().unwrap()) as usize;
+        if (sf & !FLAG_VALID) != 0 || resv != 0 || nlen == 0 || orig_recs == 0 || nrows == 0 {
+            return Err(DrainError::LocalCorrupt);
+        }
+        let has_valid = sf & FLAG_VALID != 0;
+        let min_slen = reshape_min(nrows, vt, has_valid).ok_or(DrainError::LocalCorrupt)?;
+        let max_slen = reshape_bound(nrows, vt, has_valid).ok_or(DrainError::LocalCorrupt)?;
+        if slen < min_slen || slen > max_slen {
+            return Err(DrainError::LocalCorrupt);
+        }
+        let next = off
+            .checked_add(BATCH_SER_HDR_LEN)
+            .and_then(|v| v.checked_add(nlen))
+            .and_then(|v| v.checked_add(plen))
+            .and_then(|v| v.checked_add(slen))
+            .ok_or(DrainError::LocalCorrupt)?;
+        if next > raw_len {
+            return Err(DrainError::LocalCorrupt);
+        }
+        let nm = &body[off + BATCH_SER_HDR_LEN..off + BATCH_SER_HDR_LEN + nlen];
+        let pt = &body[off + BATCH_SER_HDR_LEN + nlen..off + BATCH_SER_HDR_LEN + nlen + plen];
+        if nm.contains(&0) || std::str::from_utf8(nm).is_err() || pt.contains(&0) || std::str::from_utf8(pt).is_err() {
+            return Err(DrainError::LocalCorrupt);
+        }
+        sum_orig += orig_recs;
+        off = next;
+    }
+    if off != raw_len || sum_orig != frame.hdr.row_count as u64 {
+        return Err(DrainError::LocalCorrupt);
+    }
+
+    let mut drained = 0u64;
+    let mut rejected = 0u64;
+    let mut last_perm: Option<(i32, String)> = None;
+    off = 4;
+    for _ in 0..nseries {
+        let sh = &body[off..off + BATCH_SER_HDR_LEN];
+        let vt = ValueType::from_code(sh[0]).unwrap();
+        let has_valid = sh[1] & FLAG_VALID != 0;
+        let nlen = u16::from_le_bytes(sh[2..4].try_into().unwrap()) as usize;
+        let plen = u16::from_le_bytes(sh[4..6].try_into().unwrap()) as usize;
+        let orig_recs = u32::from_le_bytes(sh[8..12].try_into().unwrap()) as u64;
+        let nrows = u32::from_le_bytes(sh[12..16].try_into().unwrap()) as usize;
+        let slen = u32::from_le_bytes(sh[16..20].try_into().unwrap()) as usize;
+        let nm_start = off + BATCH_SER_HDR_LEN;
+        let pt_start = nm_start + nlen;
+        let sd_start = pt_start + plen;
+        let nm = std::str::from_utf8(&body[nm_start..pt_start]).unwrap();
+        let pt = std::str::from_utf8(&body[pt_start..sd_start]).unwrap();
+        let sd = &body[sd_start..sd_start + slen];
+        off = sd_start + slen;
+
+        let (ts, vals, valid) = unshape_to_le(sd, nrows, vt, has_valid).ok_or(DrainError::LocalCorrupt)?;
+        match send_rows(conn, cache, nm, pt, vt, &ts, &vals, valid.as_deref()) {
+            Ok(()) => drained += orig_recs,
+            Err(e) if is_permanent_record_error(&e) => {
+                rejected += orig_recs;
+                last_perm = Some((e.code(), e.to_string()));
+            }
+            Err(e) => return Err(DrainError::Remote(e)),
+        }
+    }
+    Ok((drained, rejected, last_perm))
 }
 
 fn jitter_duration(base: Duration, rng: &mut u64) -> Duration {
@@ -1193,20 +1914,9 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
             if st.closed {
                 break;
             }
-            let r = inner.peek_batch(&mut st);
-            if r.as_ref().is_err_and(|&s| s == Status::Corrupt) && !st.segs.is_empty() {
-                let seg_rem = st.segs[0].write_off - st.segs[0].read_off;
-                let seg_recs = st.segs[0].records;
-                st.disk_bytes -= seg_rem;
-                st.queued_records -= seg_recs;
-                st.dropped_records += seg_recs;
-                st.dropped_bytes += seg_rem;
-                st.corrupt_frames += 1;
-                inner.unlink_oldest_segment(&mut st);
-                inner.space_cv.notify_all();
-                if st.queued_records == 0 {
-                    inner.flush_cv.notify_all();
-                }
+            let r = inner.peek_frames(&mut st);
+            if r.as_ref().is_err_and(|&s| s == Status::Corrupt) {
+                inner.drop_corrupt_head(&mut st);
             }
             r
         };
@@ -1250,41 +1960,99 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
         }
 
         let c = conn.as_mut().unwrap();
-        match send_batch(c, &mut cache, &batch) {
+        if batch.len() == 1 && (batch[0].hdr.flags & FLAG_BATCH) != 0 {
+            match send_batch_frame(c, &mut cache, &batch[0]) {
+                Ok((bd, br, perm)) => {
+                    let bseq = batch[0].seq;
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((code, msg)) = perm {
+                        st.last_error_code = code;
+                        st.last_error = Some(msg);
+                    } else {
+                        st.last_error_code = 0;
+                        st.last_error = None;
+                    }
+                    inner.ack_up_to(&mut st, bseq, false, Some((bd, br)));
+                    backoff = inner.initial_backoff;
+                    continue;
+                }
+                Err(DrainError::LocalCorrupt) => {
+                    let bseq = batch[0].seq;
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.skip_corrupt_frame(&mut st, bseq);
+                    continue;
+                }
+                Err(DrainError::Remote(e)) => {
+                    conn = None;
+                    cache.clear();
+                    {
+                        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.connected = false;
+                        st.last_error_code = e.code();
+                        st.last_error = Some(e.to_string());
+                    }
+                    let wait = jitter_duration(backoff, &mut rng);
+                    backoff = backoff.saturating_mul(2).min(inner.max_backoff);
+                    sleep_backoff(&inner, wait);
+                    continue;
+                }
+            }
+        }
+
+        match send_single_frames(c, &mut cache, &batch) {
             Ok(()) => {
                 let last_seq = batch.last().unwrap().seq;
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.last_error_code = 0;
                 st.last_error = None;
-                inner.ack_up_to(&mut st, last_seq, false);
+                inner.ack_up_to(&mut st, last_seq, false, None);
                 backoff = inner.initial_backoff;
                 continue;
             }
-            Err(e) if is_permanent_record_error(&e) => {
+            Err(DrainError::Remote(e)) if !is_permanent_record_error(&e) => {
+                conn = None;
+                cache.clear();
+                {
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.connected = false;
+                    st.last_error_code = e.code();
+                    st.last_error = Some(e.to_string());
+                }
+            }
+            Err(err) => {
                 if batch.len() == 1 {
                     let seq = batch[0].seq;
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.last_error_code = e.code();
-                    st.last_error = Some(e.to_string());
-                    inner.ack_up_to(&mut st, seq, true);
+                    match err {
+                        DrainError::LocalCorrupt => inner.skip_corrupt_frame(&mut st, seq),
+                        DrainError::Remote(e) => {
+                            st.last_error_code = e.code();
+                            st.last_error = Some(e.to_string());
+                            inner.ack_up_to(&mut st, seq, true, None);
+                        }
+                    }
                     continue;
                 }
                 let mut transient: Option<Error> = None;
                 for rec in &batch {
-                    match send_batch(c, &mut cache, std::slice::from_ref(rec)) {
+                    match send_single_frames(c, &mut cache, std::slice::from_ref(rec)) {
                         Ok(()) => {
                             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.last_error_code = 0;
                             st.last_error = None;
-                            inner.ack_up_to(&mut st, rec.seq, false);
+                            inner.ack_up_to(&mut st, rec.seq, false, None);
                         }
-                        Err(ie) if is_permanent_record_error(&ie) => {
+                        Err(DrainError::LocalCorrupt) => {
+                            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.skip_corrupt_frame(&mut st, rec.seq);
+                        }
+                        Err(DrainError::Remote(ie)) if is_permanent_record_error(&ie) => {
                             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.last_error_code = ie.code();
                             st.last_error = Some(ie.to_string());
-                            inner.ack_up_to(&mut st, rec.seq, true);
+                            inner.ack_up_to(&mut st, rec.seq, true, None);
                         }
-                        Err(ie) => {
+                        Err(DrainError::Remote(ie)) => {
                             transient = Some(ie);
                             break;
                         }
@@ -1302,16 +2070,6 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     st.last_error = Some(te.to_string());
                 }
             }
-            Err(e) => {
-                conn = None;
-                cache.clear();
-                {
-                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.connected = false;
-                    st.last_error_code = e.code();
-                    st.last_error = Some(e.to_string());
-                }
-            }
         }
 
         let wait = jitter_duration(backoff, &mut rng);
@@ -1327,9 +2085,9 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
 
 /// Thread-safe, store-and-forward offline write spool.
 ///
-/// Writes append to a bounded in-memory ring and spill to CRC32C-framed segment files in `spool_dir`
-/// while the server is unreachable or slow, then drain in FIFO order on reconnect. Series names are
-/// resolved on every fresh connection so stale session state is never relied upon.
+/// Writes append to a bounded in-memory ring and spill to CRC32C-framed, ZSTD-compressed segment files
+/// in `spool_dir` while the server is unreachable or slow, then drain in FIFO order on reconnect.
+/// Series names are resolved on every fresh connection so stale session state is never relied upon.
 pub struct Spool {
     inner: Arc<SpoolInner>,
     drainer: Mutex<Option<JoinHandle<()>>>,
@@ -1478,7 +2236,7 @@ impl Spool {
             return Err(Error::InvalidArgument("timestamp i64::MAX is reserved".into()));
         }
 
-        let mut frame = encode_frame_unseq(series, path, ts, values)?;
+        let mut frame = encode_frame_unseq(series, path, ts, values, self.inner.compression)?;
         let flen = frame.len() as u64;
         if flen > self.inner.max_bytes {
             return Err(Error::InvalidArgument(format!(
@@ -1490,6 +2248,13 @@ impl Spool {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return Err(Error::Server(Status::Stopped));
+        }
+
+        if !st.ring.is_empty()
+            && (st.mem_bytes + flen > self.inner.mem_limit
+                || st.mem_bytes + st.disk_bytes + flen > self.inner.max_bytes)
+        {
+            self.inner.spill_ring_to_disk(&mut st, false)?;
         }
 
         match self.inner.full_policy {
@@ -1514,14 +2279,14 @@ impl Spool {
         stamp_frame_seq(&mut frame, seq);
 
         let was_empty = st.queued_records == 0;
-        if st.segs.is_empty() && self.inner.mem_limit > 0 && st.mem_bytes + flen <= self.inner.mem_limit {
+        if self.inner.mem_limit > 0 && st.mem_bytes + flen <= self.inner.mem_limit {
             st.mem_bytes += flen;
             st.ring.push_back(MemRec { seq, frame });
         } else {
             if !st.ring.is_empty() {
                 self.inner.spill_ring_to_disk(&mut st, false)?;
             }
-            self.inner.append_frame_to_disk(&mut st, &frame)?;
+            self.inner.append_frame_to_disk(&mut st, &frame, 1)?;
         }
 
         st.queued_records += 1;
@@ -1662,5 +2427,44 @@ mod tests {
     fn crc32c_standard_vector() {
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
         assert_eq!(crc32c(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn reshape_round_trips_all_types() {
+        let ts = [1_700_000_000_000i64, 1_700_000_001_003, 1_700_000_001_998, i64::MIN, i64::MAX - 1];
+        let valid = [0b10101u8];
+
+        for vt in ValueType::ALL {
+            let mut vals = Vec::new();
+            match vt {
+                ValueType::Float32 => {
+                    for x in [1.5f32, -0.0, f32::from_bits(0x7fc0_1234), 4.2, 4.2] {
+                        vals.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                ValueType::Float64 => {
+                    for x in [1.25f64, -0.0, f64::from_bits(0x7ff8_0000_0000_1234), 9.5, 9.5] {
+                        vals.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                ValueType::Int64 => {
+                    for x in [i64::MIN, -1, 0, 1, i64::MAX] {
+                        vals.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                ValueType::Bool => vals.extend_from_slice(&[1, 0, 1, 1, 0]),
+                ValueType::State => {
+                    for x in [1u32, 2, 2, 100, 1] {
+                        vals.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+            let mut shaped = Vec::new();
+            reshape_from_le(ts.len(), vt, &ts, &vals, Some(&valid), &mut shaped);
+            let (dts, dvals, dvalid) = unshape_to_le(&shaped, ts.len(), vt, true).unwrap();
+            assert_eq!(dts, ts);
+            assert_eq!(dvals, vals);
+            assert_eq!(dvalid.unwrap(), valid);
+        }
     }
 }

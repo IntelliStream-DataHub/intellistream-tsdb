@@ -176,7 +176,8 @@ public final class SpoolOptions {
     }
 
     /**
-     * Sets the zstd compression level for drained inserts (default {@code 1}; {@code 0} sends plain arrays).
+     * Sets the zstd compression level for on-disk spool frames/batches and drained inserts (default {@code 1};
+     * {@code 0} disables compression on disk and on the wire).
      *
      * @param level zstd compression level
      * @return updated options

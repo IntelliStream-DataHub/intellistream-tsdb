@@ -3,20 +3,35 @@
  * Store-and-forward offline write spool for the C client.
  *
  * On-disk format (little-endian, shared across the C, Rust, Python and Java clients):
- *   spool.lock               exclusive flock held while the spool is open
+ *   spool.lock               exclusive POSIX/OFD lock held while the spool is open
  *   cursor.spool             24 bytes: "TSDBCUR1" | acked_seq(u64) | 0(u32) | crc32c(u32)
  *   seg-<16-hex-id>.spool    16-byte header ("TSDBSPL1" | 0(u32) | crc32c(u32)) followed by frames:
  *     frame:  payload_len(u32) | crc32c(u32 over payload_len || payload) | payload
- *     payload:
+ *     payload header (20 bytes):
  *       seq(u64) | value_type(u8) | flags(u8) | name_len(u16) | path_len(u16) | reserved(u16) | row_count(u32)
- *       series_name[name_len] | volume_path[path_len]
- *       timestamps[row_count * 8] | values[row_count * wire_width] | [valid[(row_count + 7) / 8]]
+ *     flags:
+ *       0x01 (FLAG_VALID):  single-series frame carries a validity bitmap
+ *       0x02 (FLAG_PACKED): single-series body is raw_len(u32) | zstd(spool_reshape(ts, values, valid))
+ *       0x04 (FLAG_BATCH):  multi-series compressed spill batch: row_count holds orig_records,
+ *                           body is raw_len(u32) | zstd(nseries(u32) | series_block[nseries])
+ *
+ *   spool_reshape (lossless time-series transform before ZSTD):
+ *     timestamps: 2nd-order wrapping delta (delta-of-delta), zigzag LEB128 varints
+ *     values:     Float32/State -> u32 XOR delta, 4 byte-planes;
+ *                 Float64       -> u64 XOR delta, 8 byte-planes;
+ *                 Int64         -> wrapping u64 delta + zigzag, 8 byte-planes;
+ *                 Bool          -> 1 byte-plane (0/1)
+ *     valid:      LSB-first validity bitmap ((n + 7) / 8 bytes), if FLAG_VALID
  *
  * Ordering invariant: on-disk segments always hold strictly older records than the in-memory ring.
- * Whenever the memory ring fills up (or close() runs), the entire memory ring is spilled to disk in
- * FIFO order; while disk is non-empty, new writes append straight to disk. Every record carries a
- * monotonic sequence number `seq`, so concurrent spilling, DropOldest eviction, and in-flight draining
- * stay consistent without holding the spool mutex across network I/O.
+ * New writes append to the bounded in-memory ring; when the ring fills up (or close() runs), it
+ * spills to disk as a compressed FLAG_BATCH frame (or raw frames when compression is off/not smaller).
+ * Every frame carries a monotonic sequence number `seq`, keeping concurrent spilling, DropOldest
+ * eviction, and in-flight draining consistent without holding the spool mutex across network I/O
+ * or drainer ZSTD decompression (per-record compression runs outside the mutex; ring-spill batch
+ * compression runs under the mutex in O(N) time with ZSTD level capped at 3 to preserve FIFO
+ * segment order). If the ring spills into a FLAG_BATCH while the drainer has older ring records
+ * in flight, those records may be sent again inside the batch (safe under last-write-wins).
  */
 #define _GNU_SOURCE
 
@@ -36,6 +51,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <zstd.h>
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -47,8 +63,14 @@
 #define SPOOL_FRAME_HDR_LEN 8u
 #define SPOOL_PAYLOAD_HDR_LEN 20u
 #define SPOOL_CUR_LEN 24u
+#define SPOOL_BATCH_SER_HDR_LEN 20u
 #define SPOOL_FLAG_VALID 0x01u
+#define SPOOL_FLAG_PACKED 0x02u
+#define SPOOL_FLAG_BATCH 0x04u
+#define SPOOL_FLAGS_MASK 0x07u
 #define SPOOL_MAX_RECORD_PAYLOAD ((uint32_t)64 << 20)
+#define SPOOL_MAX_RAW_PAYLOAD ((uint32_t)128 << 20)
+#define SPOOL_MAX_BATCH_RAW_BYTES ((uint64_t)16 << 20)
 #define SPOOL_MIN_SEG_BYTES ((uint64_t)4096)
 #define SPOOL_AUTO_SEG_MIN ((uint64_t)64 << 10)
 #define SPOOL_AUTO_SEG_MAX ((uint64_t)16 << 20)
@@ -56,6 +78,10 @@
 #define SPOOL_COALESCE_ROWS 65536u
 #define SPOOL_COALESCE_BYTES ((size_t)4 << 20)
 #define SPOOL_CURSOR_EVERY 64u
+
+/* Internal sentinel distinct from all wire TSDB_ERR_* codes (including server TSDB_ERR_CORRUPT = -3),
+ * so only genuine local spool framing/decompression/unshape failures drop a spool segment. */
+#define SPOOL_ERR_LOCAL_CORRUPT (-1000)
 
 /* ------------------------------------------------------------------ LE helpers */
 
@@ -131,7 +157,7 @@ static uint32_t frame_crc32c(uint32_t payload_len, const uint8_t *payload)
     return crc32c_update(c, payload, payload_len);
 }
 
-/* ------------------------------------------------------------------ time & fs helpers */
+/* ------------------------------------------------------------------ time, lock & fs helpers */
 
 static int64_t mono_ms(void)
 {
@@ -168,9 +194,9 @@ static void init_timed_cond(pthread_cond_t *cv)
 #endif
 }
 
-/* Process-local (dev, ino) lock table used only when F_OFD_SETLK is unavailable (e.g. macOS) so two
- * opens in the same process still fail with TSDB_ERR_LOCKED while POSIX F_SETLK interoperates across
- * processes (including Java's FileChannel.tryLock). */
+/* Process-local (dev, ino) lock table used only on platforms without F_OFD_SETLK: POSIX F_SETLK
+ * locks are per-process and released on any close() of the same inode, so we also track open
+ * spool directories in-process to prevent two handles in the same process opening one directory. */
 typedef struct local_lock_node {
     dev_t dev;
     ino_t ino;
@@ -372,23 +398,233 @@ static bool valid_value_type(uint8_t t)
     return t <= (uint8_t)TSDB_STATE;
 }
 
-/* ------------------------------------------------------------------ record encoding / decoding */
+/* ------------------------------------------------------------------ time-series reshape / unshape */
 
-typedef struct parsed_rec {
+static inline uint64_t zigzag_enc(uint64_t u)
+{
+    return (u << 1) ^ (uint64_t)((int64_t)u >> 63);
+}
+
+static inline uint64_t zigzag_dec(uint64_t z)
+{
+    return (z >> 1) ^ (0ull - (z & 1ull));
+}
+
+static inline size_t put_varint(uint8_t *dst, uint64_t x)
+{
+    size_t n = 0;
+    while (x >= 0x80u) {
+        dst[n++] = (uint8_t)((x & 0x7fu) | 0x80u);
+        x >>= 7;
+    }
+    dst[n++] = (uint8_t)x;
+    return n;
+}
+
+static inline bool get_varint(const uint8_t *src, size_t len, size_t *pos, uint64_t *out)
+{
+    uint64_t v = 0;
+    unsigned shift = 0;
+    for (int i = 0; i < 10; i++) {
+        if (*pos >= len)
+            return false;
+        uint8_t b = src[(*pos)++];
+        if (i == 9 && b > 1)
+            return false;
+        v |= (uint64_t)(b & 0x7fu) << shift;
+        if ((b & 0x80u) == 0) {
+            *out = v;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+static uint64_t spool_reshape_min(size_t n, tsdb_type type, bool has_valid)
+{
+    uint64_t w = (uint64_t)value_wire_width(type);
+    return (uint64_t)n * (1u + w) + (has_valid ? (((uint64_t)n + 7u) / 8u) : 0u);
+}
+
+static uint64_t spool_reshape_bound(size_t n, tsdb_type type, bool has_valid)
+{
+    uint64_t w = (uint64_t)value_wire_width(type);
+    return (uint64_t)n * (10u + w) + (has_valid ? (((uint64_t)n + 7u) / 8u) : 0u);
+}
+
+/* Reshapes wire-LE timestamps + wire-LE values + optional validity bitmap into `out`.
+ * `ts` is host int64_t[n], `vals_le` is wire little-endian bytes[n * w]. */
+static size_t spool_reshape_from_le(size_t n, tsdb_type type, const int64_t *ts, const uint8_t *vals_le,
+                                    const uint8_t *valid, uint8_t *out)
+{
+    size_t o = 0;
+    uint64_t prev_ts = 0, prev_delta = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t t = (uint64_t)ts[i];
+        uint64_t d = t - prev_ts;
+        uint64_t dd = d - prev_delta;
+        o += put_varint(out + o, zigzag_enc(dd));
+        prev_ts = t;
+        prev_delta = d;
+    }
+
+    switch (type) {
+    case TSDB_FLOAT32:
+    case TSDB_STATE: {
+        uint32_t prev = 0;
+        uint8_t *p0 = out + o;
+        uint8_t *p1 = p0 + n;
+        uint8_t *p2 = p1 + n;
+        uint8_t *p3 = p2 + n;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t x = get_u32_le(vals_le + i * 4u);
+            uint32_t d = x ^ prev;
+            prev = x;
+            p0[i] = (uint8_t)(d & 0xffu);
+            p1[i] = (uint8_t)((d >> 8) & 0xffu);
+            p2[i] = (uint8_t)((d >> 16) & 0xffu);
+            p3[i] = (uint8_t)((d >> 24) & 0xffu);
+        }
+        o += n * 4u;
+        break;
+    }
+    case TSDB_FLOAT64: {
+        uint64_t prev = 0;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t x = get_u64_le(vals_le + i * 8u);
+            uint64_t d = x ^ prev;
+            prev = x;
+            for (size_t b = 0; b < 8; b++)
+                out[o + b * n + i] = (uint8_t)((d >> (b * 8u)) & 0xffu);
+        }
+        o += n * 8u;
+        break;
+    }
+    case TSDB_INT64: {
+        uint64_t prev = 0;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t x = get_u64_le(vals_le + i * 8u);
+            uint64_t z = zigzag_enc(x - prev);
+            prev = x;
+            for (size_t b = 0; b < 8; b++)
+                out[o + b * n + i] = (uint8_t)((z >> (b * 8u)) & 0xffu);
+        }
+        o += n * 8u;
+        break;
+    }
+    case TSDB_BOOL:
+        memcpy(out + o, vals_le, n);
+        o += n;
+        break;
+    }
+
+    if (valid) {
+        size_t vb = (n + 7u) / 8u;
+        memcpy(out + o, valid, vb);
+        unsigned rem = (unsigned)(n & 7u);
+        if (rem != 0)
+            out[o + vb - 1] &= (uint8_t)((1u << rem) - 1u);
+        o += vb;
+    }
+    return o;
+}
+
+static bool spool_unshape_to_le(const uint8_t *in, size_t len, size_t n, tsdb_type type, bool has_valid,
+                                int64_t *ts_out, uint8_t *vals_le_out, uint8_t *valid_out)
+{
+    size_t pos = 0;
+    uint64_t prev_ts = 0, prev_delta = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t z = 0;
+        if (!get_varint(in, len, &pos, &z))
+            return false;
+        uint64_t dd = zigzag_dec(z);
+        uint64_t d = prev_delta + dd;
+        uint64_t t = prev_ts + d;
+        ts_out[i] = (int64_t)t;
+        prev_ts = t;
+        prev_delta = d;
+    }
+
+    size_t w = value_wire_width(type);
+    size_t vb = has_valid ? ((n + 7u) / 8u) : 0u;
+    if (w == 0 || n > (SIZE_MAX - vb) / w)
+        return false;
+    size_t val_bytes = n * w;
+    if (pos + val_bytes + vb != len)
+        return false;
+
+    const uint8_t *planes = in + pos;
+    switch (type) {
+    case TSDB_FLOAT32:
+    case TSDB_STATE: {
+        uint32_t prev = 0;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t d = (uint32_t)planes[i] | ((uint32_t)planes[n + i] << 8) | ((uint32_t)planes[2 * n + i] << 16) |
+                         ((uint32_t)planes[3 * n + i] << 24);
+            uint32_t x = d ^ prev;
+            prev = x;
+            put_u32_le(vals_le_out + i * 4u, x);
+        }
+        break;
+    }
+    case TSDB_FLOAT64: {
+        uint64_t prev = 0;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t d = 0;
+            for (size_t b = 0; b < 8; b++)
+                d |= (uint64_t)planes[b * n + i] << (b * 8u);
+            uint64_t x = d ^ prev;
+            prev = x;
+            put_u64_le(vals_le_out + i * 8u, x);
+        }
+        break;
+    }
+    case TSDB_INT64: {
+        uint64_t prev = 0;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t z = 0;
+            for (size_t b = 0; b < 8; b++)
+                z |= (uint64_t)planes[b * n + i] << (b * 8u);
+            uint64_t x = prev + zigzag_dec(z);
+            prev = x;
+            put_u64_le(vals_le_out + i * 8u, x);
+        }
+        break;
+    }
+    case TSDB_BOOL:
+        for (size_t i = 0; i < n; i++)
+            vals_le_out[i] = planes[i] ? 1u : 0u;
+        break;
+    }
+    pos += val_bytes;
+
+    if (has_valid) {
+        memcpy(valid_out, in + pos, vb);
+        unsigned rem = (unsigned)(n & 7u);
+        if (rem != 0)
+            valid_out[vb - 1] &= (uint8_t)((1u << rem) - 1u);
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ record parsing & encoding */
+
+typedef struct parsed_hdr {
     uint64_t seq;
     tsdb_type type;
     uint8_t flags;
     uint16_t name_len;
     uint16_t path_len;
-    uint32_t row_count;
+    uint32_t row_count; /* for FLAG_BATCH: orig_records */
     const uint8_t *name;
     const uint8_t *path;
-    const uint8_t *ts_le;
-    const uint8_t *vals_le;
-    const uint8_t *valid; /* NULL if no bitmap */
-} parsed_rec;
+    const uint8_t *body;
+    size_t body_len;
+} parsed_hdr;
 
-static bool parse_payload(const uint8_t *payload, uint32_t payload_len, parsed_rec *out)
+static bool parse_payload_hdr(const uint8_t *payload, uint32_t payload_len, parsed_hdr *out)
 {
     if (payload_len < SPOOL_PAYLOAD_HDR_LEN)
         return false;
@@ -400,24 +636,65 @@ static bool parse_payload(const uint8_t *payload, uint32_t payload_len, parsed_r
     uint16_t reserved = get_u16_le(payload + 14);
     uint32_t row_count = get_u32_le(payload + 16);
 
-    if (seq == 0 || !valid_value_type(vt) || (flags & ~SPOOL_FLAG_VALID) != 0 || reserved != 0 || name_len == 0 ||
-        row_count == 0)
+    if (seq == 0 || (flags & ~SPOOL_FLAGS_MASK) != 0 || reserved != 0 || row_count == 0)
         return false;
 
-    size_t w = value_wire_width((tsdb_type)vt);
-    uint64_t ts_bytes = (uint64_t)row_count * 8u;
-    uint64_t val_bytes = (uint64_t)row_count * (uint64_t)w;
-    uint64_t valid_bytes = (flags & SPOOL_FLAG_VALID) ? (((uint64_t)row_count + 7u) / 8u) : 0u;
-    uint64_t need = (uint64_t)SPOOL_PAYLOAD_HDR_LEN + name_len + path_len + ts_bytes + val_bytes + valid_bytes;
-    if (need != (uint64_t)payload_len)
-        return false;
+    if (flags & SPOOL_FLAG_BATCH) {
+        if (flags != SPOOL_FLAG_BATCH || vt != 0 || name_len != 0 || path_len != 0)
+            return false;
+        if (payload_len < SPOOL_PAYLOAD_HDR_LEN + 5u) /* 4B raw_len + >=1B zstd */
+            return false;
+        uint32_t raw_len = get_u32_le(payload + SPOOL_PAYLOAD_HDR_LEN);
+        if (raw_len < 4u || raw_len > SPOOL_MAX_RAW_PAYLOAD)
+            return false;
+        if (out) {
+            out->seq = seq;
+            out->type = TSDB_FLOAT32;
+            out->flags = flags;
+            out->name_len = 0;
+            out->path_len = 0;
+            out->row_count = row_count;
+            out->name = NULL;
+            out->path = NULL;
+            out->body = payload + SPOOL_PAYLOAD_HDR_LEN;
+            out->body_len = payload_len - SPOOL_PAYLOAD_HDR_LEN;
+        }
+        return true;
+    }
 
+    if (!valid_value_type(vt) || name_len == 0)
+        return false;
+    uint64_t hdr_end = (uint64_t)SPOOL_PAYLOAD_HDR_LEN + name_len + path_len;
+    if (hdr_end > payload_len)
+        return false;
     const uint8_t *name = payload + SPOOL_PAYLOAD_HDR_LEN;
     if (memchr(name, 0, name_len) != NULL)
         return false;
     const uint8_t *path = name + name_len;
     if (path_len > 0 && memchr(path, 0, path_len) != NULL)
         return false;
+
+    size_t body_len = (size_t)(payload_len - hdr_end);
+    const uint8_t *body = payload + hdr_end;
+
+    if (flags & SPOOL_FLAG_PACKED) {
+        if (body_len < 5u) /* 4B raw_len + >=1B zstd */
+            return false;
+        uint32_t raw_len = get_u32_le(body);
+        bool has_valid = (flags & SPOOL_FLAG_VALID) != 0;
+        uint64_t min_len = spool_reshape_min(row_count, (tsdb_type)vt, has_valid);
+        uint64_t bound = spool_reshape_bound(row_count, (tsdb_type)vt, has_valid);
+        if (raw_len == 0 || raw_len > SPOOL_MAX_RAW_PAYLOAD || (uint64_t)raw_len < min_len ||
+            (uint64_t)raw_len > bound)
+            return false;
+    } else {
+        size_t w = value_wire_width((tsdb_type)vt);
+        uint64_t ts_bytes = (uint64_t)row_count * 8u;
+        uint64_t val_bytes = (uint64_t)row_count * (uint64_t)w;
+        uint64_t valid_bytes = (flags & SPOOL_FLAG_VALID) ? (((uint64_t)row_count + 7u) / 8u) : 0u;
+        if (ts_bytes + val_bytes + valid_bytes != (uint64_t)body_len)
+            return false;
+    }
 
     if (out) {
         out->seq = seq;
@@ -428,41 +705,165 @@ static bool parse_payload(const uint8_t *payload, uint32_t payload_len, parsed_r
         out->row_count = row_count;
         out->name = name;
         out->path = path;
-        out->ts_le = path + path_len;
-        out->vals_le = out->ts_le + ts_bytes;
-        out->valid = (flags & SPOOL_FLAG_VALID) ? (out->vals_le + val_bytes) : NULL;
+        out->body = body;
+        out->body_len = body_len;
     }
     return true;
 }
 
-/* Encodes a frame with seq=0 placeholder; seq and CRC32C are stamped once seq is assigned under s->mu. */
+static uint64_t orig_records_of_hdr(const parsed_hdr *h)
+{
+    return (h->flags & SPOOL_FLAG_BATCH) ? (uint64_t)h->row_count : 1u;
+}
+
+static uint64_t orig_records_from_hdr28(const uint8_t *hdr28)
+{
+    uint8_t flags = hdr28[SPOOL_FRAME_HDR_LEN + 9];
+    uint32_t rc = get_u32_le(hdr28 + SPOOL_FRAME_HDR_LEN + 16);
+    return (flags & SPOOL_FLAG_BATCH) ? (uint64_t)rc : 1u;
+}
+
+static void stamp_frame_seq(uint8_t *frame, uint32_t frame_len, uint64_t seq)
+{
+    uint32_t payload_len = frame_len - SPOOL_FRAME_HDR_LEN;
+    put_u64_le(frame + SPOOL_FRAME_HDR_LEN, seq);
+    uint32_t crc = frame_crc32c(payload_len, frame + SPOOL_FRAME_HDR_LEN);
+    put_u32_le(frame + 4, crc);
+}
+
+/* Converts host tsdb_values into wire-LE bytes. */
+static void values_to_le(const tsdb_values *values, size_t n, uint8_t *dst)
+{
+    switch (values->type) {
+    case TSDB_FLOAT32: {
+        const float *fv = values->values;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t bits;
+            memcpy(&bits, &fv[i], 4);
+            put_u32_le(dst + i * 4u, bits);
+        }
+        break;
+    }
+    case TSDB_FLOAT64: {
+        const double *dv = values->values;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t bits;
+            memcpy(&bits, &dv[i], 8);
+            put_u64_le(dst + i * 8u, bits);
+        }
+        break;
+    }
+    case TSDB_INT64: {
+        const int64_t *iv = values->values;
+        for (size_t i = 0; i < n; i++)
+            put_u64_le(dst + i * 8u, (uint64_t)iv[i]);
+        break;
+    }
+    case TSDB_BOOL: {
+        const uint8_t *bv = values->values;
+        for (size_t i = 0; i < n; i++)
+            dst[i] = bv[i] ? 1u : 0u;
+        break;
+    }
+    case TSDB_STATE: {
+        const uint32_t *sv = values->values;
+        for (size_t i = 0; i < n; i++)
+            put_u32_le(dst + i * 4u, sv[i]);
+        break;
+    }
+    }
+}
+
+/* Encodes a single-series frame (with seq=0 placeholder). When compression != 0 and raw data is large
+ * enough, tries spool_reshape + ZSTD and emits FLAG_PACKED iff strictly smaller than raw. */
 static int encode_frame_unseq(const char *series, size_t name_len, const char *path, size_t path_len,
-                              const int64_t *ts, const tsdb_values *values, size_t n, uint8_t **frame_out,
-                              uint32_t *frame_len_out)
+                              const int64_t *ts, const tsdb_values *values, size_t n, int compression,
+                              uint8_t **frame_out, uint32_t *frame_len_out)
 {
     size_t w = value_wire_width(values->type);
-    if (w == 0)
-        return TSDB_ERR_INVALID;
-    if (n > UINT32_MAX)
-        return TSDB_ERR_INVALID;
-    uint8_t flags = values->valid ? SPOOL_FLAG_VALID : 0;
-    uint64_t ts_bytes = (uint64_t)n * 8u;
-    uint64_t val_bytes = (uint64_t)n * (uint64_t)w;
-    uint64_t valid_bytes = values->valid ? (((uint64_t)n + 7u) / 8u) : 0u;
-    uint64_t payload_len = (uint64_t)SPOOL_PAYLOAD_HDR_LEN + name_len + path_len + ts_bytes + val_bytes + valid_bytes;
-    if (payload_len > SPOOL_MAX_RECORD_PAYLOAD)
+    if (w == 0 || n > UINT32_MAX)
         return TSDB_ERR_INVALID;
 
-    uint32_t flen = (uint32_t)(SPOOL_FRAME_HDR_LEN + payload_len);
+    bool has_valid = values->valid != NULL;
+    uint8_t flags = has_valid ? SPOOL_FLAG_VALID : 0;
+    uint64_t ts_bytes = (uint64_t)n * 8u;
+    uint64_t val_bytes = (uint64_t)n * (uint64_t)w;
+    uint64_t valid_bytes = has_valid ? (((uint64_t)n + 7u) / 8u) : 0u;
+    uint64_t raw_data_len = ts_bytes + val_bytes + valid_bytes;
+    uint64_t raw_payload_len = (uint64_t)SPOOL_PAYLOAD_HDR_LEN + name_len + path_len + raw_data_len;
+    if (raw_payload_len > SPOOL_MAX_RECORD_PAYLOAD)
+        return TSDB_ERR_INVALID;
+
+    /* Try per-record packed+ZSTD compression when worthwhile (never expands tiny records). */
+    if (compression != 0 && (n >= 4 || raw_data_len >= 64)) {
+        uint64_t bound = spool_reshape_bound(n, values->type, has_valid);
+        if (bound <= SPOOL_MAX_RAW_PAYLOAD) {
+            uint8_t *vals_le = malloc((size_t)val_bytes);
+            uint8_t *shaped = malloc((size_t)bound);
+            if (vals_le && shaped) {
+                values_to_le(values, n, vals_le);
+                size_t slen = spool_reshape_from_le(n, values->type, ts, vals_le, values->valid, shaped);
+                size_t zbound = ZSTD_compressBound(slen);
+                uint8_t *zbuf = malloc(zbound);
+                if (zbuf) {
+                    size_t zlen = ZSTD_compress(zbuf, zbound, shaped, slen, compression);
+                    if (!ZSTD_isError(zlen) && 4u + (uint64_t)zlen < raw_data_len) {
+                        uint64_t packed_payload_len =
+                            (uint64_t)SPOOL_PAYLOAD_HDR_LEN + name_len + path_len + 4u + (uint64_t)zlen;
+                        if (packed_payload_len <= SPOOL_MAX_RECORD_PAYLOAD) {
+                            uint32_t flen = (uint32_t)(SPOOL_FRAME_HDR_LEN + packed_payload_len);
+                            uint8_t *buf = malloc(flen);
+                            if (!buf) {
+                                free(zbuf);
+                                free(shaped);
+                                free(vals_le);
+                                return TSDB_ERR_NOMEM;
+                            }
+                            put_u32_le(buf, (uint32_t)packed_payload_len);
+                            put_u32_le(buf + 4, 0);
+                            uint8_t *p = buf + SPOOL_FRAME_HDR_LEN;
+                            put_u64_le(p, 0);
+                            p[8] = (uint8_t)values->type;
+                            p[9] = (uint8_t)(flags | SPOOL_FLAG_PACKED);
+                            put_u16_le(p + 10, (uint16_t)name_len);
+                            put_u16_le(p + 12, (uint16_t)path_len);
+                            put_u16_le(p + 14, 0);
+                            put_u32_le(p + 16, (uint32_t)n);
+                            p += SPOOL_PAYLOAD_HDR_LEN;
+                            memcpy(p, series, name_len);
+                            p += name_len;
+                            if (path_len > 0) {
+                                memcpy(p, path, path_len);
+                                p += path_len;
+                            }
+                            put_u32_le(p, (uint32_t)slen);
+                            memcpy(p + 4, zbuf, zlen);
+                            free(zbuf);
+                            free(shaped);
+                            free(vals_le);
+                            *frame_out = buf;
+                            *frame_len_out = flen;
+                            return 0;
+                        }
+                    }
+                    free(zbuf);
+                }
+            }
+            free(shaped);
+            free(vals_le);
+        }
+    }
+
+    uint32_t flen = (uint32_t)(SPOOL_FRAME_HDR_LEN + raw_payload_len);
     uint8_t *buf = malloc(flen);
     if (!buf)
         return TSDB_ERR_NOMEM;
 
-    put_u32_le(buf, (uint32_t)payload_len);
-    put_u32_le(buf + 4, 0); /* crc32c stamped with seq */
+    put_u32_le(buf, (uint32_t)raw_payload_len);
+    put_u32_le(buf + 4, 0);
 
     uint8_t *p = buf + SPOOL_FRAME_HDR_LEN;
-    put_u64_le(p, 0); /* seq stamped under lock */
+    put_u64_le(p, 0);
     p[8] = (uint8_t)values->type;
     p[9] = flags;
     put_u16_le(p + 10, (uint16_t)name_len);
@@ -481,53 +882,10 @@ static int encode_frame_unseq(const char *series, size_t name_len, const char *p
         put_u64_le(p, (uint64_t)ts[i]);
         p += 8;
     }
-    switch (values->type) {
-    case TSDB_FLOAT32: {
-        const float *fv = values->values;
-        for (size_t i = 0; i < n; i++) {
-            uint32_t bits;
-            memcpy(&bits, &fv[i], 4);
-            put_u32_le(p, bits);
-            p += 4;
-        }
-        break;
-    }
-    case TSDB_FLOAT64: {
-        const double *dv = values->values;
-        for (size_t i = 0; i < n; i++) {
-            uint64_t bits;
-            memcpy(&bits, &dv[i], 8);
-            put_u64_le(p, bits);
-            p += 8;
-        }
-        break;
-    }
-    case TSDB_INT64: {
-        const int64_t *iv = values->values;
-        for (size_t i = 0; i < n; i++) {
-            put_u64_le(p, (uint64_t)iv[i]);
-            p += 8;
-        }
-        break;
-    }
-    case TSDB_BOOL: {
-        const uint8_t *bv = values->values;
-        for (size_t i = 0; i < n; i++)
-            *p++ = bv[i] ? 1u : 0u;
-        break;
-    }
-    case TSDB_STATE: {
-        const uint32_t *sv = values->values;
-        for (size_t i = 0; i < n; i++) {
-            put_u32_le(p, sv[i]);
-            p += 4;
-        }
-        break;
-    }
-    }
-    if (values->valid) {
+    values_to_le(values, n, p);
+    p += val_bytes;
+    if (has_valid) {
         memcpy(p, values->valid, (size_t)valid_bytes);
-        /* mask trailing unused bits in the last byte for canonical framing */
         unsigned rem = (unsigned)(n & 7u);
         if (rem != 0)
             p[valid_bytes - 1] &= (uint8_t)((1u << rem) - 1u);
@@ -538,12 +896,59 @@ static int encode_frame_unseq(const char *series, size_t name_len, const char *p
     return 0;
 }
 
-static void stamp_frame_seq(uint8_t *frame, uint32_t frame_len, uint64_t seq)
+/* Unpacks a single-series payload (either raw or FLAG_PACKED) into owned ts, vals_le, and optional valid. */
+static int unpack_single_payload(const parsed_hdr *h, int64_t **ts_out, uint8_t **vals_le_out, uint8_t **valid_out)
 {
-    uint32_t payload_len = frame_len - SPOOL_FRAME_HDR_LEN;
-    put_u64_le(frame + SPOOL_FRAME_HDR_LEN, seq);
-    uint32_t crc = frame_crc32c(payload_len, frame + SPOOL_FRAME_HDR_LEN);
-    put_u32_le(frame + 4, crc);
+    size_t n = h->row_count;
+    size_t w = value_wire_width(h->type);
+    bool has_valid = (h->flags & SPOOL_FLAG_VALID) != 0;
+    size_t vb = has_valid ? ((n + 7u) / 8u) : 0u;
+
+    int64_t *ts = malloc(n * sizeof *ts);
+    uint8_t *vals = malloc(n * w);
+    uint8_t *valid = has_valid ? malloc(vb) : NULL;
+    if (!ts || !vals || (has_valid && !valid)) {
+        free(ts);
+        free(vals);
+        free(valid);
+        return TSDB_ERR_NOMEM;
+    }
+
+    if (h->flags & SPOOL_FLAG_PACKED) {
+        uint32_t raw_len = get_u32_le(h->body);
+        uint8_t *shaped = malloc(raw_len);
+        if (!shaped) {
+            free(ts);
+            free(vals);
+            free(valid);
+            return TSDB_ERR_NOMEM;
+        }
+        size_t dlen = ZSTD_decompress(shaped, raw_len, h->body + 4, h->body_len - 4);
+        bool ok = !ZSTD_isError(dlen) && dlen == raw_len &&
+                  spool_unshape_to_le(shaped, raw_len, n, h->type, has_valid, ts, vals, valid);
+        free(shaped);
+        if (!ok) {
+            free(ts);
+            free(vals);
+            free(valid);
+            return SPOOL_ERR_LOCAL_CORRUPT;
+        }
+    } else {
+        const uint8_t *p = h->body;
+        for (size_t i = 0; i < n; i++) {
+            ts[i] = (int64_t)get_u64_le(p);
+            p += 8;
+        }
+        memcpy(vals, p, n * w);
+        p += n * w;
+        if (has_valid)
+            memcpy(valid, p, vb);
+    }
+
+    *ts_out = ts;
+    *vals_le_out = vals;
+    *valid_out = valid;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ data structures */
@@ -558,7 +963,7 @@ typedef struct disk_seg {
     uint64_t id;
     uint64_t read_off;
     uint64_t write_off;
-    uint64_t records;
+    uint64_t records; /* sum of logical user records in unread frames */
 } disk_seg;
 
 typedef struct sid_entry {
@@ -576,6 +981,7 @@ typedef struct sid_cache {
 } sid_cache;
 
 struct tsdbc_spool {
+    /* immutable configuration (set on open) */
     char *nodes;
     char *spool_dir;
     int lock_fd;
@@ -583,14 +989,12 @@ struct tsdbc_spool {
     dev_t lock_dev;
     ino_t lock_ino;
 
-    /* Owned copy of connect options */
     char *opt_user;
     char *opt_password;
     char *opt_password_file;
     char *opt_rdma_dev;
     tsdbc_options conn_opts;
 
-    /* Policy & tuning */
     uint64_t max_bytes;
     uint64_t mem_limit;
     uint64_t segment_bytes;
@@ -601,7 +1005,7 @@ struct tsdbc_spool {
     int retry_budget_ms;
     int compression;
 
-    /* Synchronized queue & state (all fields below protected by mu) */
+    /* synchronization */
     pthread_mutex_t mu;
     pthread_cond_t drain_cv;
     pthread_cond_t space_cv;
@@ -612,30 +1016,30 @@ struct tsdbc_spool {
     bool flush_nudge;
     size_t active_waiters;
 
-    /* In-memory ring */
+    /* bounded in-memory ring (strictly newer than all disk segments) */
     mem_rec *ring;
     size_t ring_head;
     size_t ring_count;
     size_t ring_cap;
     uint64_t mem_bytes;
 
-    /* On-disk segments (oldest at segs[0], active writer at segs[nsegs - 1]) */
+    /* on-disk segments in ascending id / FIFO order */
     disk_seg *segs;
     size_t nsegs;
     size_t seg_cap;
-    int read_fd;  /* fd for segs[0] when nsegs > 1 (or -1 if lazy) */
-    int write_fd; /* fd for segs[nsegs - 1] when nsegs > 0 */
+    int read_fd;
+    int write_fd;
     uint64_t disk_bytes;
     uint64_t next_seg_id;
 
-    /* Sequences & cursor */
+    /* sequence numbers & durable ack cursor */
     uint64_t next_seq;
     uint64_t acked_seq;
     uint64_t persisted_acked_seq;
     uint64_t acks_since_cursor;
     bool cursor_dirty;
 
-    /* Stats */
+    /* live statistics */
     uint64_t queued_records;
     uint64_t drained_records;
     uint64_t drained_bytes;
@@ -647,6 +1051,7 @@ struct tsdbc_spool {
     int connected;
     int last_error;
 
+    /* background drainer */
     pthread_t drainer;
     bool drainer_started;
 };
@@ -744,7 +1149,6 @@ static void seg_path(const tsdbc_spool *s, uint64_t id, char *buf, size_t cap)
 
 static bool parse_seg_filename(const char *name, uint64_t *id_out)
 {
-    /* Exact form: "seg-" + 16 lowercase hex digits + ".spool" (length 26) */
     if (strlen(name) != 26)
         return false;
     if (memcmp(name, "seg-", 4) != 0 || memcmp(name + 20, ".spool", 6) != 0)
@@ -855,8 +1259,6 @@ static int create_new_segment_locked(tsdbc_spool *s)
         s->seg_cap = ncap;
     }
 
-    /* Create and initialize the new segment BEFORE closing the current write_fd so a failure
-     * (e.g. ENOSPC) leaves the existing active segment handle intact and usable. */
     uint64_t id = s->next_seg_id;
     char p[PATH_MAX];
     seg_path(s, id, p, sizeof p);
@@ -879,7 +1281,8 @@ static int create_new_segment_locked(tsdbc_spool *s)
     if (s->fsync_writes)
         (void)fsync_dir(s->spool_dir);
 
-    /* New segment is ready: flush and close previous write segment, then publish the new one. */
+    /* Open and initialize the new segment before closing s->write_fd so a failed rotation
+     * leaves the previously active segment untouched and usable. */
     if (s->write_fd >= 0) {
         (void)fsync(s->write_fd);
         close(s->write_fd);
@@ -915,7 +1318,7 @@ static void unlink_oldest_segment_locked(tsdbc_spool *s)
     s->nsegs--;
 }
 
-static int append_frame_to_disk_locked(tsdbc_spool *s, const uint8_t *frame, uint32_t frame_len)
+static int append_frame_to_disk_locked(tsdbc_spool *s, const uint8_t *frame, uint32_t frame_len, uint64_t orig_records)
 {
     if (s->nsegs == 0) {
         int rc = create_new_segment_locked(s);
@@ -938,12 +1341,12 @@ static int append_frame_to_disk_locked(tsdbc_spool *s, const uint8_t *frame, uin
         return rc;
     }
     cur->write_off += frame_len;
-    cur->records += 1;
+    cur->records += orig_records;
     s->disk_bytes += frame_len;
     return 0;
 }
 
-/* ------------------------------------------------------------------ memory ring helpers */
+/* ------------------------------------------------------------------ memory ring & compressed spill */
 
 static int ring_push_locked(tsdbc_spool *s, uint64_t seq, uint8_t *frame, uint32_t frame_len)
 {
@@ -980,15 +1383,316 @@ static void ring_pop_head_locked(tsdbc_spool *s)
     s->ring_count--;
 }
 
-/* Spills all records in the memory ring to disk in FIFO order. */
+typedef struct spill_series_grp {
+    const uint8_t *name;
+    uint16_t name_len;
+    const uint8_t *path;
+    uint16_t path_len;
+    tsdb_type type;
+    bool any_nulls;
+    uint32_t orig_records;
+    size_t total_rows;
+    size_t *rec_indices;
+    size_t nrec;
+    size_t cap;
+} spill_series_grp;
+
+static uint64_t series_name_hash(const uint8_t *name, size_t nlen)
+{
+    return fnv1a_bytes(14695981039346656037ull, name, nlen);
+}
+
+/* Packs all records currently in s->ring into one ZSTD-compressed FLAG_BATCH frame if strictly smaller
+ * than s->mem_bytes. Returns 0 with *frame_out != NULL on success, 0 with *frame_out == NULL to fall back. */
+static int build_spill_batch_locked(const tsdbc_spool *s, uint8_t **frame_out, uint32_t *frame_len_out,
+                                    uint64_t *orig_recs_out)
+{
+    *frame_out = NULL;
+    *frame_len_out = 0;
+    *orig_recs_out = 0;
+
+    if (s->compression == 0 || s->ring_count < 2)
+        return 0;
+
+    size_t nring = s->ring_count;
+    parsed_hdr *hdrs = calloc(nring, sizeof *hdrs);
+    if (!hdrs)
+        return 0;
+
+    /* Open-addressing hash table sized >= 2 * nring (power of 2) for O(1) expected group lookup. */
+    size_t ht_cap = 16;
+    while (ht_cap < nring * 2 && ht_cap <= (SIZE_MAX >> 1))
+        ht_cap <<= 1;
+    size_t *ht = malloc(ht_cap * sizeof *ht);
+    if (!ht) {
+        free(hdrs);
+        return 0;
+    }
+    for (size_t i = 0; i < ht_cap; i++)
+        ht[i] = SIZE_MAX;
+
+    spill_series_grp *grps = NULL;
+    size_t ngrps = 0, gcap = 0;
+    uint64_t total_orig = 0;
+    bool ok = true;
+
+    for (size_t i = 0; i < nring; i++) {
+        const mem_rec *mr = &s->ring[(s->ring_head + i) % s->ring_cap];
+        uint32_t plen = mr->frame_len - SPOOL_FRAME_HDR_LEN;
+        if (!parse_payload_hdr(mr->frame + SPOOL_FRAME_HDR_LEN, plen, &hdrs[i]) ||
+            (hdrs[i].flags & SPOOL_FLAG_BATCH)) {
+            ok = false;
+            break;
+        }
+        total_orig += 1;
+        /* Group strictly by series name (tsdb series names are database-wide unique). If the same
+         * name appears with a differing path or type in one ring spill, fall back to raw FIFO frames
+         * so interleaved writes to the same series are never reordered across last-write-wins. */
+        uint64_t kh = series_name_hash(hdrs[i].name, hdrs[i].name_len);
+        size_t slot = (size_t)(kh & (ht_cap - 1));
+        size_t found = SIZE_MAX;
+        while (ht[slot] != SIZE_MAX) {
+            size_t g = ht[slot];
+            if (grps[g].name_len == hdrs[i].name_len && memcmp(grps[g].name, hdrs[i].name, hdrs[i].name_len) == 0) {
+                if (grps[g].type != hdrs[i].type || grps[g].path_len != hdrs[i].path_len ||
+                    (hdrs[i].path_len > 0 && memcmp(grps[g].path, hdrs[i].path, hdrs[i].path_len) != 0)) {
+                    ok = false;
+                }
+                found = g;
+                break;
+            }
+            slot = (slot + 1) & (ht_cap - 1);
+        }
+        if (!ok)
+            break;
+        if (found == SIZE_MAX) {
+            if (ngrps == gcap) {
+                size_t nc = gcap ? gcap * 2 : 16;
+                spill_series_grp *ng = realloc(grps, nc * sizeof *ng);
+                if (!ng) {
+                    ok = false;
+                    break;
+                }
+                grps = ng;
+                gcap = nc;
+            }
+            found = ngrps++;
+            memset(&grps[found], 0, sizeof grps[found]);
+            grps[found].name = hdrs[i].name;
+            grps[found].name_len = hdrs[i].name_len;
+            grps[found].path = hdrs[i].path;
+            grps[found].path_len = hdrs[i].path_len;
+            grps[found].type = hdrs[i].type;
+            ht[slot] = found;
+        }
+        spill_series_grp *g = &grps[found];
+        if (g->nrec == g->cap) {
+            size_t nc = g->cap ? g->cap * 2 : 8;
+            size_t *ni = realloc(g->rec_indices, nc * sizeof *ni);
+            if (!ni) {
+                ok = false;
+                break;
+            }
+            g->rec_indices = ni;
+            g->cap = nc;
+        }
+        g->rec_indices[g->nrec++] = i;
+        g->orig_records += 1;
+        if (g->total_rows > UINT32_MAX - hdrs[i].row_count) {
+            ok = false;
+            break;
+        }
+        g->total_rows += hdrs[i].row_count;
+        if (hdrs[i].flags & SPOOL_FLAG_VALID)
+            g->any_nulls = true;
+    }
+    free(ht);
+
+    if (!ok || total_orig == 0 || total_orig > UINT32_MAX || ngrps == 0 || ngrps > UINT32_MAX) {
+        for (size_t g = 0; g < ngrps; g++)
+            free(grps[g].rec_indices);
+        free(grps);
+        free(hdrs);
+        return 0;
+    }
+
+    /* Cap uncompressed batch body to bound memory and mutex hold time during ring spills;
+     * rings whose unpacked body exceeds the cap fall back to spilling their individual frames. */
+    uint64_t batch_raw_cap =
+        s->mem_limit <= (SPOOL_MAX_BATCH_RAW_BYTES / 4u) ? (s->mem_limit * 4u) : SPOOL_MAX_BATCH_RAW_BYTES;
+    if (batch_raw_cap < ((uint64_t)4 << 20))
+        batch_raw_cap = (uint64_t)4 << 20;
+    if (batch_raw_cap > SPOOL_MAX_BATCH_RAW_BYTES)
+        batch_raw_cap = SPOOL_MAX_BATCH_RAW_BYTES;
+
+    /* Compute upper bound on uncompressed batch body */
+    uint64_t body_cap = 4u;
+    for (size_t g = 0; g < ngrps; g++) {
+        body_cap += (uint64_t)SPOOL_BATCH_SER_HDR_LEN + grps[g].name_len + grps[g].path_len +
+                    spool_reshape_bound(grps[g].total_rows, grps[g].type, grps[g].any_nulls);
+        if (body_cap > batch_raw_cap) {
+            ok = false;
+            break;
+        }
+    }
+
+    uint8_t *body = ok ? malloc((size_t)body_cap) : NULL;
+    if (!body)
+        ok = false;
+
+    size_t boff = 0;
+    if (ok) {
+        put_u32_le(body, (uint32_t)ngrps);
+        boff = 4;
+        for (size_t g = 0; g < ngrps && ok; g++) {
+            const spill_series_grp *sg = &grps[g];
+            size_t nrows = sg->total_rows;
+            size_t w = value_wire_width(sg->type);
+            size_t vb = sg->any_nulls ? ((nrows + 7u) / 8u) : 0u;
+            int64_t *ts_all = malloc(nrows * sizeof *ts_all);
+            uint8_t *vals_all = malloc(nrows * w);
+            uint8_t *valid_all = sg->any_nulls ? calloc(vb, 1) : NULL;
+            if (!ts_all || !vals_all || (sg->any_nulls && !valid_all)) {
+                free(ts_all);
+                free(vals_all);
+                free(valid_all);
+                ok = false;
+                break;
+            }
+            size_t pos = 0;
+            for (size_t k = 0; k < sg->nrec; k++) {
+                const parsed_hdr *h = &hdrs[sg->rec_indices[k]];
+                int64_t *rts = NULL;
+                uint8_t *rvals = NULL;
+                uint8_t *rvalid = NULL;
+                if (unpack_single_payload(h, &rts, &rvals, &rvalid) != 0) {
+                    ok = false;
+                    break;
+                }
+                memcpy(ts_all + pos, rts, (size_t)h->row_count * sizeof *ts_all);
+                memcpy(vals_all + pos * w, rvals, (size_t)h->row_count * w);
+                if (sg->any_nulls) {
+                    for (uint32_t j = 0; j < h->row_count; j++) {
+                        bool is_v = rvalid ? (((rvalid[j >> 3] >> (j & 7u)) & 1u) != 0) : true;
+                        if (is_v)
+                            valid_all[(pos + j) >> 3] |= (uint8_t)(1u << ((pos + j) & 7u));
+                    }
+                }
+                pos += h->row_count;
+                free(rts);
+                free(rvals);
+                free(rvalid);
+            }
+            if (ok) {
+                uint8_t *sh = body + boff;
+                sh[0] = (uint8_t)sg->type;
+                sh[1] = sg->any_nulls ? SPOOL_FLAG_VALID : 0;
+                put_u16_le(sh + 2, sg->name_len);
+                put_u16_le(sh + 4, sg->path_len);
+                put_u16_le(sh + 6, 0);
+                put_u32_le(sh + 8, sg->orig_records);
+                put_u32_le(sh + 12, (uint32_t)nrows);
+                uint8_t *sp = sh + SPOOL_BATCH_SER_HDR_LEN;
+                memcpy(sp, sg->name, sg->name_len);
+                sp += sg->name_len;
+                if (sg->path_len > 0) {
+                    memcpy(sp, sg->path, sg->path_len);
+                    sp += sg->path_len;
+                }
+                size_t slen = spool_reshape_from_le(nrows, sg->type, ts_all, vals_all, valid_all, sp);
+                put_u32_le(sh + 16, (uint32_t)slen);
+                boff = (size_t)(sp - body) + slen;
+            }
+            free(ts_all);
+            free(vals_all);
+            free(valid_all);
+        }
+    }
+
+    for (size_t g = 0; g < ngrps; g++)
+        free(grps[g].rec_indices);
+    free(grps);
+    free(hdrs);
+
+    if (!ok || boff > batch_raw_cap) {
+        free(body);
+        return 0;
+    }
+
+    size_t zbound = ZSTD_compressBound(boff);
+    uint8_t *zbuf = malloc(zbound);
+    if (!zbuf) {
+        free(body);
+        return 0;
+    }
+    /* Cap locked spill ZSTD level at 3 so high user levels (e.g. 19) cannot stall writers under s->mu. */
+    int spill_level = s->compression > 3 ? 3 : s->compression;
+    size_t zlen = ZSTD_compress(zbuf, zbound, body, boff, spill_level);
+    free(body);
+    if (ZSTD_isError(zlen)) {
+        free(zbuf);
+        return 0;
+    }
+
+    uint64_t plen = (uint64_t)SPOOL_PAYLOAD_HDR_LEN + 4u + (uint64_t)zlen;
+    uint64_t flen = (uint64_t)SPOOL_FRAME_HDR_LEN + plen;
+    /* Only emit FLAG_BATCH if strictly smaller than the raw ring frames and within limits. */
+    if (plen > SPOOL_MAX_RECORD_PAYLOAD || flen >= s->mem_bytes || flen > s->max_bytes) {
+        free(zbuf);
+        return 0;
+    }
+
+    uint8_t *frame = malloc((size_t)flen);
+    if (!frame) {
+        free(zbuf);
+        return 0;
+    }
+    const mem_rec *last = &s->ring[(s->ring_head + nring - 1) % s->ring_cap];
+    put_u32_le(frame, (uint32_t)plen);
+    put_u32_le(frame + 4, 0);
+    uint8_t *p = frame + SPOOL_FRAME_HDR_LEN;
+    put_u64_le(p, last->seq);
+    p[8] = 0;
+    p[9] = SPOOL_FLAG_BATCH;
+    put_u16_le(p + 10, 0);
+    put_u16_le(p + 12, 0);
+    put_u16_le(p + 14, 0);
+    put_u32_le(p + 16, (uint32_t)total_orig);
+    put_u32_le(p + SPOOL_PAYLOAD_HDR_LEN, (uint32_t)boff);
+    memcpy(p + SPOOL_PAYLOAD_HDR_LEN + 4, zbuf, zlen);
+    free(zbuf);
+    stamp_frame_seq(frame, (uint32_t)flen, last->seq);
+
+    *frame_out = frame;
+    *frame_len_out = (uint32_t)flen;
+    *orig_recs_out = total_orig;
+    return 0;
+}
+
+/* Spills all records in the memory ring to disk in FIFO order, using compressed FLAG_BATCH when smaller. */
 static int spill_ring_to_disk_locked(tsdbc_spool *s, bool force_fsync)
 {
-    while (s->ring_count > 0) {
-        mem_rec *r = &s->ring[s->ring_head];
-        int rc = append_frame_to_disk_locked(s, r->frame, r->frame_len);
-        if (rc != 0)
-            return rc;
-        ring_pop_head_locked(s);
+    if (s->ring_count > 0) {
+        uint8_t *bframe = NULL;
+        uint32_t bflen = 0;
+        uint64_t borig = 0;
+        (void)build_spill_batch_locked(s, &bframe, &bflen, &borig);
+        if (bframe) {
+            int rc = append_frame_to_disk_locked(s, bframe, bflen, borig);
+            free(bframe);
+            if (rc != 0)
+                return rc;
+            while (s->ring_count > 0)
+                ring_pop_head_locked(s);
+        } else {
+            while (s->ring_count > 0) {
+                mem_rec *r = &s->ring[s->ring_head];
+                int rc = append_frame_to_disk_locked(s, r->frame, r->frame_len, 1);
+                if (rc != 0)
+                    return rc;
+                ring_pop_head_locked(s);
+            }
+        }
     }
     if (force_fsync && s->write_fd >= 0) {
         if (fsync(s->write_fd) != 0)
@@ -1005,7 +1709,8 @@ static uint64_t queued_bytes_locked(const tsdbc_spool *s)
     return s->mem_bytes + s->disk_bytes;
 }
 
-/* Evicts oldest queued records (from disk first, then memory ring) until at least `need` bytes are freed. */
+/* Drops the oldest queued bytes (disk segments first, then memory ring) until at least `need`
+ * bytes are freed, keeping DropOldest within max_bytes. */
 static int evict_oldest_locked(tsdbc_spool *s, uint64_t need)
 {
     uint64_t freed = 0;
@@ -1016,8 +1721,8 @@ static int evict_oldest_locked(tsdbc_spool *s, uint64_t need)
             unlink_oldest_segment_locked(s);
             continue;
         }
-        /* Fast O(1) whole-segment drop when the entire segment needs to go */
         if (seg_rem <= need - freed) {
+            /* Fast O(1) whole-segment drop */
             s->disk_bytes -= seg_rem;
             s->queued_records -= seg->records;
             s->dropped_records += seg->records;
@@ -1026,15 +1731,13 @@ static int evict_oldest_locked(tsdbc_spool *s, uint64_t need)
             unlink_oldest_segment_locked(s);
             continue;
         }
-        /* Otherwise advance frame-by-frame inside segs[0] so we drop the minimum necessary */
         int fd = ensure_read_fd_locked(s);
         if (fd < 0)
             return TSDB_ERR_IO;
-        uint8_t hdr16[SPOOL_FRAME_HDR_LEN + 8];
+        uint8_t hdr28[SPOOL_FRAME_HDR_LEN + SPOOL_PAYLOAD_HDR_LEN];
         size_t got = 0;
-        int rc = pread_full(fd, hdr16, sizeof hdr16, seg->read_off, &got);
-        if (rc != 0 || got != sizeof hdr16) {
-            /* Unexpected short read: drop the rest of this segment */
+        int rc = pread_full(fd, hdr28, sizeof hdr28, seg->read_off, &got);
+        if (rc != 0 || got != sizeof hdr28) {
             s->disk_bytes -= seg_rem;
             s->queued_records -= seg->records;
             s->dropped_records += seg->records;
@@ -1043,16 +1746,19 @@ static int evict_oldest_locked(tsdbc_spool *s, uint64_t need)
             unlink_oldest_segment_locked(s);
             continue;
         }
-        uint32_t plen = get_u32_le(hdr16);
-        uint64_t rseq = get_u64_le(hdr16 + SPOOL_FRAME_HDR_LEN);
+        uint32_t plen = get_u32_le(hdr28);
+        uint64_t rseq = get_u64_le(hdr28 + SPOOL_FRAME_HDR_LEN);
+        uint64_t rorig = orig_records_from_hdr28(hdr28);
+        if (rorig > seg->records)
+            rorig = seg->records;
         uint64_t flen = (uint64_t)SPOOL_FRAME_HDR_LEN + plen;
         if (flen > seg_rem)
             flen = seg_rem;
         seg->read_off += flen;
-        seg->records -= 1;
+        seg->records -= rorig;
         s->disk_bytes -= flen;
-        s->queued_records -= 1;
-        s->dropped_records += 1;
+        s->queued_records -= rorig;
+        s->dropped_records += rorig;
         s->dropped_bytes += flen;
         if (rseq > s->acked_seq) {
             s->acked_seq = rseq;
@@ -1070,10 +1776,8 @@ static int evict_oldest_locked(tsdbc_spool *s, uint64_t need)
         s->queued_records -= 1;
         s->dropped_records += 1;
         s->dropped_bytes += flen;
-        if (rseq > s->acked_seq) {
-            s->acked_seq = rseq;
-            s->cursor_dirty = true;
-        }
+        if (rseq > s->acked_seq)
+            s->acked_seq = rseq; /* ring records never reached disk, so cursor_dirty stays unchanged */
         freed += flen;
     }
 
@@ -1084,31 +1788,31 @@ static int evict_oldest_locked(tsdbc_spool *s, uint64_t need)
     return 0;
 }
 
-/* ------------------------------------------------------------------ drainer batching & acking */
+/* ------------------------------------------------------------------ drainer peeking, unpacking & acking */
 
-typedef struct peek_rec {
+typedef struct peek_frame {
     uint64_t seq;
     uint8_t *payload;
     uint32_t payload_len;
-    parsed_rec parsed;
-} peek_rec;
+    parsed_hdr hdr;
+} peek_frame;
 
-static void free_peek_recs(peek_rec *recs, size_t n)
+static void free_peek_frames(peek_frame *frames, size_t n)
 {
     for (size_t i = 0; i < n; i++)
-        free(recs[i].payload);
+        free(frames[i].payload);
 }
 
-static bool same_series_key(const parsed_rec *a, const parsed_rec *b)
+static bool same_series_hdr(const parsed_hdr *a, const parsed_hdr *b)
 {
     return a->type == b->type && a->name_len == b->name_len && a->path_len == b->path_len &&
            memcmp(a->name, b->name, a->name_len) == 0 &&
            (a->path_len == 0 || memcmp(a->path, b->path, a->path_len) == 0);
 }
 
-/* Peeks 1..SPOOL_COALESCE_RECORDS consecutive records sharing the head's (name, type, path).
- * Caller holds s->mu. Does NOT remove records from the queue. */
-static int peek_batch_locked(tsdbc_spool *s, peek_rec *out, size_t *nout)
+/* Peeks raw framed payloads under s->mu without decompressing: either 1 FLAG_BATCH frame,
+ * or 1..SPOOL_COALESCE_RECORDS consecutive single-series frames sharing (name, type, path). */
+static int peek_frames_locked(tsdbc_spool *s, peek_frame *out, size_t *nout)
 {
     *nout = 0;
     size_t count = 0;
@@ -1134,7 +1838,7 @@ static int peek_batch_locked(tsdbc_spool *s, peek_rec *out, size_t *nout)
             uint32_t want_crc = get_u32_le(fhdr + 4);
             if (plen < SPOOL_PAYLOAD_HDR_LEN || plen > SPOOL_MAX_RECORD_PAYLOAD ||
                 off + SPOOL_FRAME_HDR_LEN + plen > seg->write_off)
-                return count > 0 ? 0 : TSDB_ERR_CORRUPT;
+                return count > 0 ? 0 : SPOOL_ERR_LOCAL_CORRUPT;
 
             if (count > 0 && total_bytes + plen > SPOOL_COALESCE_BYTES)
                 break;
@@ -1147,21 +1851,33 @@ static int peek_batch_locked(tsdbc_spool *s, peek_rec *out, size_t *nout)
                 free(payload);
                 return count > 0 ? 0 : TSDB_ERR_IO;
             }
-            parsed_rec pr;
-            if (frame_crc32c(plen, payload) != want_crc || !parse_payload(payload, plen, &pr)) {
+            parsed_hdr ph;
+            if (frame_crc32c(plen, payload) != want_crc || !parse_payload_hdr(payload, plen, &ph)) {
                 free(payload);
-                return count > 0 ? 0 : TSDB_ERR_CORRUPT;
+                return count > 0 ? 0 : SPOOL_ERR_LOCAL_CORRUPT;
             }
-            if (count > 0 && (!same_series_key(&out[0].parsed, &pr) || total_rows + pr.row_count > SPOOL_COALESCE_ROWS)) {
+            if (ph.flags & SPOOL_FLAG_BATCH) {
+                if (count > 0) {
+                    free(payload);
+                    break;
+                }
+                out[0].seq = ph.seq;
+                out[0].payload = payload;
+                out[0].payload_len = plen;
+                out[0].hdr = ph;
+                *nout = 1;
+                return 0;
+            }
+            if (count > 0 && (!same_series_hdr(&out[0].hdr, &ph) || total_rows + ph.row_count > SPOOL_COALESCE_ROWS)) {
                 free(payload);
                 break;
             }
-            out[count].seq = pr.seq;
+            out[count].seq = ph.seq;
             out[count].payload = payload;
             out[count].payload_len = plen;
-            out[count].parsed = pr;
+            out[count].hdr = ph;
             count++;
-            total_rows += pr.row_count;
+            total_rows += ph.row_count;
             total_bytes += plen;
             off += (uint64_t)SPOOL_FRAME_HDR_LEN + plen;
         }
@@ -1171,22 +1887,22 @@ static int peek_batch_locked(tsdbc_spool *s, peek_rec *out, size_t *nout)
             uint32_t plen = mr->frame_len - SPOOL_FRAME_HDR_LEN;
             if (count > 0 && total_bytes + plen > SPOOL_COALESCE_BYTES)
                 break;
-            parsed_rec pr;
-            if (!parse_payload(mr->frame + SPOOL_FRAME_HDR_LEN, plen, &pr))
-                return count > 0 ? 0 : TSDB_ERR_CORRUPT;
-            if (count > 0 && (!same_series_key(&out[0].parsed, &pr) || total_rows + pr.row_count > SPOOL_COALESCE_ROWS))
+            parsed_hdr ph;
+            if (!parse_payload_hdr(mr->frame + SPOOL_FRAME_HDR_LEN, plen, &ph))
+                return count > 0 ? 0 : SPOOL_ERR_LOCAL_CORRUPT;
+            if (count > 0 && (!same_series_hdr(&out[0].hdr, &ph) || total_rows + ph.row_count > SPOOL_COALESCE_ROWS))
                 break;
             uint8_t *payload = malloc(plen);
             if (!payload)
                 return count > 0 ? 0 : TSDB_ERR_NOMEM;
             memcpy(payload, mr->frame + SPOOL_FRAME_HDR_LEN, plen);
-            parse_payload(payload, plen, &pr);
-            out[count].seq = pr.seq;
+            parse_payload_hdr(payload, plen, &ph);
+            out[count].seq = ph.seq;
             out[count].payload = payload;
             out[count].payload_len = plen;
-            out[count].parsed = pr;
+            out[count].hdr = ph;
             count++;
-            total_rows += pr.row_count;
+            total_rows += ph.row_count;
             total_bytes += plen;
         }
     }
@@ -1195,8 +1911,11 @@ static int peek_batch_locked(tsdbc_spool *s, peek_rec *out, size_t *nout)
     return 0;
 }
 
-/* Advances the queue head past all records with seq <= up_to_seq. Caller holds s->mu. */
-static void ack_up_to_locked(tsdbc_spool *s, uint64_t up_to_seq, bool rejected)
+/* Advances the queue head past all frames with seq <= up_to_seq.
+ * If split_batch is true, credits `batch_drained` to drained_records and `batch_rejected` to rejected_records
+ * when popping a single FLAG_BATCH frame whose orig_records == batch_drained + batch_rejected. */
+static void ack_up_to_locked(tsdbc_spool *s, uint64_t up_to_seq, bool rejected, bool split_batch,
+                             uint64_t batch_drained, uint64_t batch_rejected)
 {
     if (up_to_seq > s->acked_seq)
         s->acked_seq = up_to_seq;
@@ -1215,31 +1934,38 @@ static void ack_up_to_locked(tsdbc_spool *s, uint64_t up_to_seq, bool rejected)
         int fd = ensure_read_fd_locked(s);
         if (fd < 0)
             break;
-        /* Read 8-byte frame header + 8-byte seq at start of payload */
-        uint8_t hdr16[SPOOL_FRAME_HDR_LEN + 8];
+        uint8_t hdr28[SPOOL_FRAME_HDR_LEN + SPOOL_PAYLOAD_HDR_LEN];
         size_t got = 0;
-        if (pread_full(fd, hdr16, sizeof hdr16, seg->read_off, &got) != 0 || got != sizeof hdr16)
+        if (pread_full(fd, hdr28, sizeof hdr28, seg->read_off, &got) != 0 || got != sizeof hdr28)
             break;
-        uint32_t plen = get_u32_le(hdr16);
-        uint64_t rseq = get_u64_le(hdr16 + SPOOL_FRAME_HDR_LEN);
+        uint32_t plen = get_u32_le(hdr28);
+        uint64_t rseq = get_u64_le(hdr28 + SPOOL_FRAME_HDR_LEN);
         if (rseq > s->acked_seq)
             break;
+        uint64_t rorig = orig_records_from_hdr28(hdr28);
+        if (rorig > seg->records)
+            rorig = seg->records;
         uint64_t flen = (uint64_t)SPOOL_FRAME_HDR_LEN + plen;
         uint64_t rem = seg->write_off - seg->read_off;
         if (flen > rem)
             flen = rem;
         seg->read_off += flen;
-        seg->records -= 1;
+        seg->records -= rorig;
         s->disk_bytes -= flen;
-        s->queued_records -= 1;
-        if (rejected) {
-            s->rejected_records += 1;
+        s->queued_records -= rorig;
+        if (split_batch && rseq == up_to_seq && batch_drained + batch_rejected == rorig) {
+            s->drained_records += batch_drained;
+            s->rejected_records += batch_rejected;
+            if (batch_drained > 0)
+                s->drained_bytes += flen;
+        } else if (rejected) {
+            s->rejected_records += rorig;
         } else {
-            s->drained_records += 1;
+            s->drained_records += rorig;
             s->drained_bytes += flen;
         }
-        disk_popped++;
-        popped++;
+        disk_popped += rorig;
+        popped += rorig;
         if (seg->read_off >= seg->write_off || seg->records == 0) {
             unlink_oldest_segment_locked(s);
             unlinked_seg = true;
@@ -1280,122 +2006,145 @@ static void ack_up_to_locked(tsdbc_spool *s, uint64_t up_to_seq, bool rejected)
 
 /* ------------------------------------------------------------------ drainer network send */
 
-static int send_batch(tsdbc *conn, sid_cache *cache, const peek_rec *recs, size_t nrecs)
+static int send_rows_to_conn(tsdbc *conn, sid_cache *cache, const uint8_t *name_bytes, uint16_t name_len,
+                             const uint8_t *path_bytes, uint16_t path_len, tsdb_type type, const int64_t *ts,
+                             const uint8_t *vals_le, const uint8_t *valid, size_t n)
 {
-    const parsed_rec *head = &recs[0].parsed;
-
-    /* Null-terminated copies of series name and optional volume path */
-    char *name = malloc((size_t)head->name_len + 1);
+    char *name = malloc((size_t)name_len + 1);
     if (!name)
         return TSDB_ERR_NOMEM;
-    memcpy(name, head->name, head->name_len);
-    name[head->name_len] = '\0';
+    memcpy(name, name_bytes, name_len);
+    name[name_len] = '\0';
 
     char *path = NULL;
-    if (head->path_len > 0) {
-        path = malloc((size_t)head->path_len + 1);
+    if (path_len > 0) {
+        path = malloc((size_t)path_len + 1);
         if (!path) {
             free(name);
             return TSDB_ERR_NOMEM;
         }
-        memcpy(path, head->path, head->path_len);
-        path[head->path_len] = '\0';
+        memcpy(path, path_bytes, path_len);
+        path[path_len] = '\0';
     }
 
     tsdb_sid sid = TSDB_SID_NONE;
-    if (!sid_cache_get(cache, name, head->name_len, head->type, path ? path : "", head->path_len, &sid)) {
-        int rc = tsdbc_series_create(conn, name, head->type, path, &sid);
+    if (!sid_cache_get(cache, name, name_len, type, path ? path : "", path_len, &sid)) {
+        int rc = tsdbc_series_create(conn, name, type, path, &sid);
         if (rc != 0) {
             free(name);
             free(path);
             return rc;
         }
-        sid_cache_put(cache, name, head->name_len, head->type, path ? path : "", head->path_len, sid);
+        sid_cache_put(cache, name, name_len, type, path ? path : "", path_len, sid);
     }
     free(name);
     free(path);
 
+    size_t w = value_wire_width(type);
+    uint8_t *val_host = malloc(n * w);
+    if (!val_host)
+        return TSDB_ERR_NOMEM;
+
+    switch (type) {
+    case TSDB_FLOAT32: {
+        float *dst = (float *)val_host;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t bits = get_u32_le(vals_le + i * 4u);
+            memcpy(&dst[i], &bits, 4);
+        }
+        break;
+    }
+    case TSDB_FLOAT64: {
+        double *dst = (double *)val_host;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t bits = get_u64_le(vals_le + i * 8u);
+            memcpy(&dst[i], &bits, 8);
+        }
+        break;
+    }
+    case TSDB_INT64: {
+        int64_t *dst = (int64_t *)val_host;
+        for (size_t i = 0; i < n; i++)
+            dst[i] = (int64_t)get_u64_le(vals_le + i * 8u);
+        break;
+    }
+    case TSDB_BOOL:
+        memcpy(val_host, vals_le, n);
+        break;
+    case TSDB_STATE: {
+        uint32_t *dst = (uint32_t *)val_host;
+        for (size_t i = 0; i < n; i++)
+            dst[i] = get_u32_le(vals_le + i * 4u);
+        break;
+    }
+    }
+
+    int rc;
+    if (type == TSDB_FLOAT32 && !valid) {
+        rc = tsdbc_insert_series(conn, sid, ts, (const float *)val_host, n);
+    } else {
+        tsdb_values v = {.type = type, .values = val_host, .valid = valid};
+        rc = tsdbc_insert_series_values(conn, sid, ts, &v, n);
+    }
+    free(val_host);
+    return rc;
+}
+
+static int send_single_frames(tsdbc *conn, sid_cache *cache, const peek_frame *frames, size_t nframes)
+{
+    const parsed_hdr *head = &frames[0].hdr;
     size_t total_rows = 0;
     bool any_nulls = false;
-    for (size_t i = 0; i < nrecs; i++) {
-        total_rows += recs[i].parsed.row_count;
-        if (recs[i].parsed.valid != NULL)
+    for (size_t i = 0; i < nframes; i++) {
+        total_rows += frames[i].hdr.row_count;
+        if (frames[i].hdr.flags & SPOOL_FLAG_VALID)
             any_nulls = true;
     }
 
     size_t w = value_wire_width(head->type);
-    int64_t *ts_buf = malloc(total_rows * sizeof *ts_buf);
-    uint8_t *val_buf = malloc(total_rows * w);
-    uint8_t *valid_buf = any_nulls ? calloc((total_rows + 7u) / 8u, 1) : NULL;
-    if (!ts_buf || !val_buf || (any_nulls && !valid_buf)) {
-        free(ts_buf);
-        free(val_buf);
-        free(valid_buf);
+    int64_t *ts_all = malloc(total_rows * sizeof *ts_all);
+    uint8_t *vals_all = malloc(total_rows * w);
+    uint8_t *valid_all = any_nulls ? calloc((total_rows + 7u) / 8u, 1) : NULL;
+    if (!ts_all || !vals_all || (any_nulls && !valid_all)) {
+        free(ts_all);
+        free(vals_all);
+        free(valid_all);
         return TSDB_ERR_NOMEM;
     }
 
     size_t pos = 0;
-    for (size_t r = 0; r < nrecs; r++) {
-        const parsed_rec *pr = &recs[r].parsed;
-        uint32_t nr = pr->row_count;
-        for (uint32_t i = 0; i < nr; i++)
-            ts_buf[pos + i] = (int64_t)get_u64_le(pr->ts_le + (size_t)i * 8u);
-
-        switch (head->type) {
-        case TSDB_FLOAT32: {
-            float *dst = (float *)val_buf + pos;
-            for (uint32_t i = 0; i < nr; i++) {
-                uint32_t bits = get_u32_le(pr->vals_le + (size_t)i * 4u);
-                memcpy(&dst[i], &bits, 4);
-            }
+    int rc = 0;
+    for (size_t r = 0; r < nframes; r++) {
+        int64_t *rts = NULL;
+        uint8_t *rvals = NULL;
+        uint8_t *rvalid = NULL;
+        rc = unpack_single_payload(&frames[r].hdr, &rts, &rvals, &rvalid);
+        if (rc != 0)
             break;
-        }
-        case TSDB_FLOAT64: {
-            double *dst = (double *)val_buf + pos;
-            for (uint32_t i = 0; i < nr; i++) {
-                uint64_t bits = get_u64_le(pr->vals_le + (size_t)i * 8u);
-                memcpy(&dst[i], &bits, 8);
-            }
-            break;
-        }
-        case TSDB_INT64: {
-            int64_t *dst = (int64_t *)val_buf + pos;
-            for (uint32_t i = 0; i < nr; i++)
-                dst[i] = (int64_t)get_u64_le(pr->vals_le + (size_t)i * 8u);
-            break;
-        }
-        case TSDB_BOOL:
-            memcpy(val_buf + pos, pr->vals_le, nr);
-            break;
-        case TSDB_STATE: {
-            uint32_t *dst = (uint32_t *)val_buf + pos;
-            for (uint32_t i = 0; i < nr; i++)
-                dst[i] = get_u32_le(pr->vals_le + (size_t)i * 4u);
-            break;
-        }
-        }
-
+        uint32_t nr = frames[r].hdr.row_count;
+        memcpy(ts_all + pos, rts, (size_t)nr * sizeof *ts_all);
+        memcpy(vals_all + pos * w, rvals, (size_t)nr * w);
         if (any_nulls) {
             for (uint32_t i = 0; i < nr; i++) {
-                bool is_valid = pr->valid ? (((pr->valid[i >> 3] >> (i & 7u)) & 1u) != 0) : true;
-                if (is_valid)
-                    valid_buf[(pos + i) >> 3] |= (uint8_t)(1u << ((pos + i) & 7u));
+                bool is_v = rvalid ? (((rvalid[i >> 3] >> (i & 7u)) & 1u) != 0) : true;
+                if (is_v)
+                    valid_all[(pos + i) >> 3] |= (uint8_t)(1u << ((pos + i) & 7u));
             }
         }
         pos += nr;
+        free(rts);
+        free(rvals);
+        free(rvalid);
     }
 
-    int rc;
-    if (head->type == TSDB_FLOAT32 && !any_nulls) {
-        rc = tsdbc_insert_series(conn, sid, ts_buf, (const float *)val_buf, total_rows);
-    } else {
-        tsdb_values v = {.type = head->type, .values = val_buf, .valid = valid_buf};
-        rc = tsdbc_insert_series_values(conn, sid, ts_buf, &v, total_rows);
+    if (rc == 0) {
+        rc = send_rows_to_conn(conn, cache, head->name, head->name_len, head->path, head->path_len, head->type, ts_all,
+                               vals_all, valid_all, total_rows);
     }
 
-    free(ts_buf);
-    free(val_buf);
-    free(valid_buf);
+    free(ts_all);
+    free(vals_all);
+    free(valid_all);
     return rc;
 }
 
@@ -1404,6 +2153,141 @@ static bool is_permanent_record_error(int rc)
     return rc == TSDB_ERR_DROPPED || rc == TSDB_ERR_INVALID;
 }
 
+/* Decompresses and drains a FLAG_BATCH frame series by series (permanent errors reject at
+ * series-block granularity within the batch). Returns 0 once every series in the batch either
+ * succeeded or was permanently rejected, setting *drained_out, *rejected_out, and *last_perm_err.
+ * Returns SPOOL_ERR_LOCAL_CORRUPT on corrupt batch payload, or a transient/wire error code if the
+ * connection or server failed mid-batch. */
+static int send_batch_frame(tsdbc *conn, sid_cache *cache, const peek_frame *frame, uint64_t *drained_out,
+                            uint64_t *rejected_out, int *last_perm_err)
+{
+    *drained_out = 0;
+    *rejected_out = 0;
+    *last_perm_err = 0;
+
+    uint32_t raw_len = get_u32_le(frame->hdr.body);
+    uint8_t *body = malloc(raw_len);
+    if (!body)
+        return TSDB_ERR_NOMEM;
+    size_t dlen = ZSTD_decompress(body, raw_len, frame->hdr.body + 4, frame->hdr.body_len - 4);
+    if (ZSTD_isError(dlen) || dlen != raw_len || raw_len < 4u) {
+        free(body);
+        return SPOOL_ERR_LOCAL_CORRUPT;
+    }
+
+    uint32_t nseries = get_u32_le(body);
+    if (nseries == 0) {
+        free(body);
+        return SPOOL_ERR_LOCAL_CORRUPT;
+    }
+
+    /* Pre-validate entire batch layout and reshape bounds before allocating or sending anything. */
+    size_t off = 4;
+    uint64_t sum_orig = 0;
+    for (uint32_t s = 0; s < nseries; s++) {
+        if (off + SPOOL_BATCH_SER_HDR_LEN > raw_len) {
+            free(body);
+            return SPOOL_ERR_LOCAL_CORRUPT;
+        }
+        const uint8_t *sh = body + off;
+        uint8_t vt = sh[0];
+        uint8_t sf = sh[1];
+        uint16_t nlen = get_u16_le(sh + 2);
+        uint16_t plen = get_u16_le(sh + 4);
+        uint16_t resv = get_u16_le(sh + 6);
+        uint32_t orig_recs = get_u32_le(sh + 8);
+        uint32_t nrows = get_u32_le(sh + 12);
+        uint32_t slen = get_u32_le(sh + 16);
+        if (!valid_value_type(vt) || (sf & ~SPOOL_FLAG_VALID) != 0 || resv != 0 || nlen == 0 || orig_recs == 0 ||
+            nrows == 0) {
+            free(body);
+            return SPOOL_ERR_LOCAL_CORRUPT;
+        }
+        bool has_valid = (sf & SPOOL_FLAG_VALID) != 0;
+        uint64_t min_slen = spool_reshape_min(nrows, (tsdb_type)vt, has_valid);
+        uint64_t max_slen = spool_reshape_bound(nrows, (tsdb_type)vt, has_valid);
+        if ((uint64_t)slen < min_slen || (uint64_t)slen > max_slen) {
+            free(body);
+            return SPOOL_ERR_LOCAL_CORRUPT;
+        }
+        uint64_t next = (uint64_t)off + SPOOL_BATCH_SER_HDR_LEN + nlen + plen + slen;
+        if (next > raw_len) {
+            free(body);
+            return SPOOL_ERR_LOCAL_CORRUPT;
+        }
+        const uint8_t *nm = sh + SPOOL_BATCH_SER_HDR_LEN;
+        if (memchr(nm, 0, nlen) != NULL) {
+            free(body);
+            return SPOOL_ERR_LOCAL_CORRUPT;
+        }
+        if (plen > 0 && memchr(nm + nlen, 0, plen) != NULL) {
+            free(body);
+            return SPOOL_ERR_LOCAL_CORRUPT;
+        }
+        sum_orig += orig_recs;
+        off = (size_t)next;
+    }
+    if (off != raw_len || sum_orig != frame->hdr.row_count) {
+        free(body);
+        return SPOOL_ERR_LOCAL_CORRUPT;
+    }
+
+    off = 4;
+    for (uint32_t s = 0; s < nseries; s++) {
+        const uint8_t *sh = body + off;
+        tsdb_type vt = (tsdb_type)sh[0];
+        bool has_valid = (sh[1] & SPOOL_FLAG_VALID) != 0;
+        uint16_t nlen = get_u16_le(sh + 2);
+        uint16_t plen = get_u16_le(sh + 4);
+        uint32_t orig_recs = get_u32_le(sh + 8);
+        uint32_t nrows = get_u32_le(sh + 12);
+        uint32_t slen = get_u32_le(sh + 16);
+        const uint8_t *nm = sh + SPOOL_BATCH_SER_HDR_LEN;
+        const uint8_t *pt = nm + nlen;
+        const uint8_t *shaped = pt + plen;
+        off += SPOOL_BATCH_SER_HDR_LEN + nlen + plen + slen;
+
+        size_t w = value_wire_width(vt);
+        size_t vb = has_valid ? (((size_t)nrows + 7u) / 8u) : 0u;
+        int64_t *ts = malloc((size_t)nrows * sizeof *ts);
+        uint8_t *vals = malloc((size_t)nrows * w);
+        uint8_t *valid = has_valid ? malloc(vb) : NULL;
+        if (!ts || !vals || (has_valid && !valid)) {
+            free(ts);
+            free(vals);
+            free(valid);
+            free(body);
+            return TSDB_ERR_NOMEM;
+        }
+        if (!spool_unshape_to_le(shaped, slen, nrows, vt, has_valid, ts, vals, valid)) {
+            free(ts);
+            free(vals);
+            free(valid);
+            free(body);
+            return SPOOL_ERR_LOCAL_CORRUPT;
+        }
+
+        int rc = send_rows_to_conn(conn, cache, nm, nlen, pt, plen, vt, ts, vals, valid, nrows);
+        free(ts);
+        free(vals);
+        free(valid);
+
+        if (rc == 0) {
+            *drained_out += orig_recs;
+        } else if (is_permanent_record_error(rc)) {
+            *rejected_out += orig_recs;
+            *last_perm_err = rc;
+        } else {
+            free(body);
+            return rc;
+        }
+    }
+
+    free(body);
+    return 0;
+}
+
+/* Applies +-20% pseudo-random jitter to reconnect backoff to avoid thundering herds. */
 static uint64_t jitter_backoff_ms(int base_ms, uint64_t *rng)
 {
     if (base_ms <= 1)
@@ -1411,7 +2295,6 @@ static uint64_t jitter_backoff_ms(int base_ms, uint64_t *rng)
     *rng ^= *rng << 13;
     *rng ^= *rng >> 7;
     *rng ^= *rng << 17;
-    /* +/- 20% symmetric jitter */
     int64_t span = (int64_t)base_ms / 5;
     if (span <= 0)
         return (uint64_t)base_ms;
@@ -1440,12 +2323,111 @@ static void sleep_backoff(tsdbc_spool *s, int64_t wait_ms)
     pthread_mutex_unlock(&s->mu);
 }
 
+/* Called while holding s->mu right after peek_frames_locked detects framing/CRC corruption
+ * (frame length cannot be trusted, so the remainder of the head segment must be dropped). */
+static void drop_corrupt_head_locked(tsdbc_spool *s)
+{
+    if (s->nsegs > 0) {
+        disk_seg *seg = &s->segs[0];
+        uint64_t seg_rem = seg->write_off - seg->read_off;
+        s->disk_bytes -= seg_rem;
+        s->queued_records -= seg->records;
+        s->dropped_records += seg->records;
+        s->dropped_bytes += seg_rem;
+        s->corrupt_frames += 1;
+        unlink_oldest_segment_locked(s);
+        pthread_cond_broadcast(&s->space_cv);
+        if (s->queued_records == 0)
+            pthread_cond_broadcast(&s->flush_cv);
+    } else if (s->ring_count > 0) {
+        uint64_t rseq = s->ring[s->ring_head].seq;
+        uint32_t flen = s->ring[s->ring_head].frame_len;
+        ring_pop_head_locked(s);
+        s->queued_records -= 1;
+        s->dropped_records += 1;
+        s->dropped_bytes += flen;
+        s->corrupt_frames += 1;
+        if (rseq > s->acked_seq)
+            s->acked_seq = rseq;
+        pthread_cond_broadcast(&s->space_cv);
+        pthread_cond_broadcast(&s->flush_cv);
+    }
+}
+
+/* Skips ONLY the single corrupt frame with seq == bad_seq after decompression/unshape failed
+ * outside s->mu. If concurrent DropOldest eviction already removed bad_seq, this is a no-op so
+ * we never drop an unrelated valid segment or valid subsequent frames in the same segment. */
+static void skip_corrupt_frame_locked(tsdbc_spool *s, uint64_t bad_seq)
+{
+    while (s->nsegs > 0 && (s->segs[0].records == 0 || s->segs[0].read_off >= s->segs[0].write_off))
+        unlink_oldest_segment_locked(s);
+
+    if (s->nsegs > 0) {
+        disk_seg *seg = &s->segs[0];
+        int fd = ensure_read_fd_locked(s);
+        if (fd < 0)
+            return;
+        uint8_t hdr28[SPOOL_FRAME_HDR_LEN + SPOOL_PAYLOAD_HDR_LEN];
+        size_t got = 0;
+        if (pread_full(fd, hdr28, sizeof hdr28, seg->read_off, &got) != 0 || got != sizeof hdr28)
+            return;
+        uint32_t plen = get_u32_le(hdr28);
+        uint64_t rseq = get_u64_le(hdr28 + SPOOL_FRAME_HDR_LEN);
+        if (rseq != bad_seq)
+            return;
+        uint64_t rorig = orig_records_from_hdr28(hdr28);
+        if (rorig > seg->records)
+            rorig = seg->records;
+        uint64_t rem = seg->write_off - seg->read_off;
+        uint64_t flen = (uint64_t)SPOOL_FRAME_HDR_LEN + plen;
+        if (flen > rem)
+            flen = rem;
+        seg->read_off += flen;
+        seg->records -= rorig;
+        s->disk_bytes -= flen;
+        s->queued_records -= rorig;
+        s->dropped_records += rorig;
+        s->dropped_bytes += flen;
+        s->corrupt_frames += 1;
+        if (rseq > s->acked_seq)
+            s->acked_seq = rseq;
+        bool unlinked = false;
+        if (seg->read_off >= seg->write_off || seg->records == 0) {
+            unlink_oldest_segment_locked(s);
+            unlinked = true;
+        }
+        s->cursor_dirty = true;
+        s->acks_since_cursor += rorig;
+        if (s->acked_seq > s->persisted_acked_seq &&
+            (unlinked || s->nsegs == 0 || s->acks_since_cursor >= SPOOL_CURSOR_EVERY)) {
+            if (write_cursor_file(s, s->acked_seq) == 0) {
+                s->persisted_acked_seq = s->acked_seq;
+                s->acks_since_cursor = 0;
+                s->cursor_dirty = false;
+            }
+        }
+        pthread_cond_broadcast(&s->space_cv);
+        pthread_cond_broadcast(&s->flush_cv);
+    } else if (s->ring_count > 0 && s->ring[s->ring_head].seq == bad_seq) {
+        uint32_t flen = s->ring[s->ring_head].frame_len;
+        ring_pop_head_locked(s);
+        s->queued_records -= 1;
+        s->dropped_records += 1;
+        s->dropped_bytes += flen;
+        s->corrupt_frames += 1;
+        if (bad_seq > s->acked_seq)
+            s->acked_seq = bad_seq;
+        pthread_cond_broadcast(&s->space_cv);
+        pthread_cond_broadcast(&s->flush_cv);
+    }
+}
+
 static void *drainer_main(void *arg)
 {
     tsdbc_spool *s = arg;
     tsdbc *conn = NULL;
     sid_cache cache = {0};
-    peek_rec batch[SPOOL_COALESCE_RECORDS];
+    peek_frame batch[SPOOL_COALESCE_RECORDS];
     int backoff_ms = s->initial_backoff_ms;
     uint64_t rng = (uint64_t)mono_ms() ^ (uint64_t)(uintptr_t)s ^ 0x9e3779b97f4a7c15ull;
     if (rng == 0)
@@ -1462,27 +2444,13 @@ static void *drainer_main(void *arg)
             pthread_mutex_unlock(&s->mu);
             break;
         }
-        peek_rc = peek_batch_locked(s, batch, &nbatch);
-        if (peek_rc == TSDB_ERR_CORRUPT) {
-            /* Drop the corrupt head segment so the drainer does not spin forever */
-            if (s->nsegs > 0) {
-                disk_seg *seg = &s->segs[0];
-                uint64_t seg_rem = seg->write_off - seg->read_off;
-                s->disk_bytes -= seg_rem;
-                s->queued_records -= seg->records;
-                s->dropped_records += seg->records;
-                s->dropped_bytes += seg_rem;
-                s->corrupt_frames += 1;
-                unlink_oldest_segment_locked(s);
-                pthread_cond_broadcast(&s->space_cv);
-                if (s->queued_records == 0)
-                    pthread_cond_broadcast(&s->flush_cv);
-            }
-        }
+        peek_rc = peek_frames_locked(s, batch, &nbatch);
+        if (peek_rc == SPOOL_ERR_LOCAL_CORRUPT)
+            drop_corrupt_head_locked(s);
         pthread_mutex_unlock(&s->mu);
 
         if (peek_rc != 0 || nbatch == 0) {
-            if (peek_rc != TSDB_ERR_CORRUPT)
+            if (peek_rc != SPOOL_ERR_LOCAL_CORRUPT)
                 sleep_backoff(s, 50);
             continue;
         }
@@ -1490,7 +2458,7 @@ static void *drainer_main(void *arg)
         if (!conn) {
             int rc = tsdbc_connect_nodes(s->nodes, &s->conn_opts, &conn);
             if (rc != 0) {
-                free_peek_recs(batch, nbatch);
+                free_peek_frames(batch, nbatch);
                 pthread_mutex_lock(&s->mu);
                 s->connected = 0;
                 s->last_error = rc;
@@ -1502,7 +2470,6 @@ static void *drainer_main(void *arg)
             }
             (void)tsdbc_set_retry(conn, s->retry_budget_ms);
             (void)tsdbc_set_compression(conn, s->compression);
-            /* Always start with a clean series-name cache on every fresh connection. */
             sid_cache_clear(&cache);
             backoff_ms = s->initial_backoff_ms;
             pthread_mutex_lock(&s->mu);
@@ -1512,41 +2479,83 @@ static void *drainer_main(void *arg)
             pthread_mutex_unlock(&s->mu);
         }
 
-        int rc = send_batch(conn, &cache, batch, nbatch);
+        if (nbatch == 1 && (batch[0].hdr.flags & SPOOL_FLAG_BATCH)) {
+            uint64_t b_drained = 0, b_rejected = 0;
+            int perm_err = 0;
+            int rc = send_batch_frame(conn, &cache, &batch[0], &b_drained, &b_rejected, &perm_err);
+            uint64_t bseq = batch[0].seq;
+            free_peek_frames(batch, nbatch);
+            if (rc == 0) {
+                pthread_mutex_lock(&s->mu);
+                s->last_error = perm_err;
+                ack_up_to_locked(s, bseq, false, true, b_drained, b_rejected);
+                pthread_mutex_unlock(&s->mu);
+                backoff_ms = s->initial_backoff_ms;
+                continue;
+            }
+            if (rc == SPOOL_ERR_LOCAL_CORRUPT) {
+                pthread_mutex_lock(&s->mu);
+                skip_corrupt_frame_locked(s, bseq);
+                pthread_mutex_unlock(&s->mu);
+                continue;
+            }
+            /* Transient error: tear down connection, clear SID cache, and reconnect with backoff */
+        tsdbc_close(conn);
+            conn = NULL;
+            sid_cache_clear(&cache);
+            pthread_mutex_lock(&s->mu);
+            s->connected = 0;
+            s->last_error = rc;
+            pthread_mutex_unlock(&s->mu);
+            uint64_t wait_ms = jitter_backoff_ms(backoff_ms, &rng);
+            backoff_ms = backoff_ms < s->max_backoff_ms / 2 ? backoff_ms * 2 : s->max_backoff_ms;
+            sleep_backoff(s, (int64_t)wait_ms);
+            continue;
+        }
+
+        int rc = send_single_frames(conn, &cache, batch, nbatch);
         if (rc == 0) {
             uint64_t last_seq = batch[nbatch - 1].seq;
-            free_peek_recs(batch, nbatch);
+            free_peek_frames(batch, nbatch);
             pthread_mutex_lock(&s->mu);
             s->last_error = 0;
-            ack_up_to_locked(s, last_seq, false);
+            ack_up_to_locked(s, last_seq, false, false, 0, 0);
             pthread_mutex_unlock(&s->mu);
             backoff_ms = s->initial_backoff_ms;
             continue;
         }
 
-        if (is_permanent_record_error(rc)) {
+        if (rc == SPOOL_ERR_LOCAL_CORRUPT || is_permanent_record_error(rc)) {
             if (nbatch == 1) {
                 uint64_t seq = batch[0].seq;
-                free_peek_recs(batch, nbatch);
+                free_peek_frames(batch, nbatch);
                 pthread_mutex_lock(&s->mu);
-                s->last_error = rc;
-                ack_up_to_locked(s, seq, true);
+                if (rc == SPOOL_ERR_LOCAL_CORRUPT) {
+                    skip_corrupt_frame_locked(s, seq);
+                } else {
+                    s->last_error = rc;
+                    ack_up_to_locked(s, seq, true, false, 0, 0);
+                }
                 pthread_mutex_unlock(&s->mu);
                 continue;
             }
-            /* Coalesced batch hit DROPPED/INVALID: replay one by one to isolate offending record(s). */
+            /* Replay one by one to isolate offending or corrupt record(s) without losing valid siblings */
             bool broke = false;
             for (size_t i = 0; i < nbatch; i++) {
-                int irc = send_batch(conn, &cache, &batch[i], 1);
+                int irc = send_single_frames(conn, &cache, &batch[i], 1);
                 if (irc == 0) {
                     pthread_mutex_lock(&s->mu);
                     s->last_error = 0;
-                    ack_up_to_locked(s, batch[i].seq, false);
+                    ack_up_to_locked(s, batch[i].seq, false, false, 0, 0);
                     pthread_mutex_unlock(&s->mu);
                 } else if (is_permanent_record_error(irc)) {
                     pthread_mutex_lock(&s->mu);
                     s->last_error = irc;
-                    ack_up_to_locked(s, batch[i].seq, true);
+                    ack_up_to_locked(s, batch[i].seq, true, false, 0, 0);
+                    pthread_mutex_unlock(&s->mu);
+                } else if (irc == SPOOL_ERR_LOCAL_CORRUPT) {
+                    pthread_mutex_lock(&s->mu);
+                    skip_corrupt_frame_locked(s, batch[i].seq);
                     pthread_mutex_unlock(&s->mu);
                 } else {
                     rc = irc;
@@ -1554,14 +2563,14 @@ static void *drainer_main(void *arg)
                     break;
                 }
             }
-            free_peek_recs(batch, nbatch);
+            free_peek_frames(batch, nbatch);
             if (!broke)
                 continue;
         } else {
-            free_peek_recs(batch, nbatch);
+            free_peek_frames(batch, nbatch);
         }
 
-        /* Transient error: tear down connection, clear series cache, back off and reconnect. */
+        /* Transient error: tear down connection, clear SID cache, and reconnect with backoff */
         tsdbc_close(conn);
         conn = NULL;
         sid_cache_clear(&cache);
@@ -1575,6 +2584,7 @@ static void *drainer_main(void *arg)
     }
 
     if (conn) {
+        /* Transient error: tear down connection, clear SID cache, and reconnect with backoff */
         tsdbc_close(conn);
         conn = NULL;
     }
@@ -1586,7 +2596,6 @@ static void *drainer_main(void *arg)
 
 static int recover_directory(tsdbc_spool *s)
 {
-    /* Clean up any stale temp cursor file left by an interrupted checkpoint */
     char tmp_cur[PATH_MAX];
     if (snprintf(tmp_cur, sizeof tmp_cur, "%s/cursor.spool.tmp", s->spool_dir) < (int)sizeof tmp_cur)
         unlink(tmp_cur);
@@ -1638,8 +2647,13 @@ static int recover_directory(tsdbc_spool *s)
 
         uint8_t hdr[SPOOL_SEG_HDR_LEN];
         size_t got = 0;
-        bool hdr_ok = pread_full(fd, hdr, sizeof hdr, 0, &got) == 0 && got == sizeof hdr &&
-                      memcmp(hdr, SPOOL_SEG_MAGIC, 8) == 0 && get_u32_le(hdr + 8) == 0 &&
+        int hrc = pread_full(fd, hdr, sizeof hdr, 0, &got);
+        if (hrc != 0) {
+            close(fd);
+            free(ids);
+            return TSDB_ERR_IO;
+        }
+        bool hdr_ok = got == sizeof hdr && memcmp(hdr, SPOOL_SEG_MAGIC, 8) == 0 && get_u32_le(hdr + 8) == 0 &&
                       get_u32_le(hdr + 12) == crc32c_compute(hdr, 12);
         if (!hdr_ok) {
             close(fd);
@@ -1694,8 +2708,8 @@ static int recover_directory(tsdbc_spool *s)
                 s->corrupt_frames += 1;
                 break;
             }
-            parsed_rec pr;
-            if (frame_crc32c(plen, payload) != want_crc || !parse_payload(payload, plen, &pr)) {
+            parsed_hdr ph;
+            if (frame_crc32c(plen, payload) != want_crc || !parse_payload_hdr(payload, plen, &ph)) {
                 free(payload);
                 truncate_quiet(fd, off);
                 s->corrupt_frames += 1;
@@ -1703,14 +2717,14 @@ static int recover_directory(tsdbc_spool *s)
             }
             free(payload);
 
-            if (pr.seq > max_seq)
-                max_seq = pr.seq;
+            if (ph.seq > max_seq)
+                max_seq = ph.seq;
             uint64_t flen = (uint64_t)SPOOL_FRAME_HDR_LEN + plen;
-            if (!seen_unacked && pr.seq <= s->acked_seq) {
+            if (!seen_unacked && ph.seq <= s->acked_seq) {
                 read_off = off + flen;
             } else {
                 seen_unacked = true;
-                valid_records += 1;
+                valid_records += orig_records_of_hdr(&ph);
             }
             off += flen;
         }
@@ -1833,7 +2847,7 @@ int tsdbc_spool_open(const char *nodes, const tsdbc_spool_options *o, tsdbc_spoo
         free_spool_struct(s);
         return TSDB_ERR_NOMEM;
     }
-    /* Strip trailing slashes from spool_dir (except "/") */
+    /* Strip trailing slashes (except root "/") so path joins stay normalized */
     size_t dlen = strlen(s->spool_dir);
     while (dlen > 1 && s->spool_dir[dlen - 1] == '/')
         s->spool_dir[--dlen] = '\0';
@@ -1984,7 +2998,7 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
 
     uint8_t *frame = NULL;
     uint32_t frame_len = 0;
-    int rc = encode_frame_unseq(series, name_len, path, path_len, ts, values, n, &frame, &frame_len);
+    int rc = encode_frame_unseq(series, name_len, path, path_len, ts, values, n, s->compression, &frame, &frame_len);
     if (rc != 0)
         return rc;
 
@@ -1998,6 +3012,18 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
         pthread_mutex_unlock(&s->mu);
         free(frame);
         return TSDB_ERR_STOPPED;
+    }
+
+    /* If the memory ring is non-empty and this write would overflow mem_limit or max_bytes,
+     * spill (and compress) the ring to disk first so we only evict/block if space is truly full. */
+    if (s->ring_count > 0 &&
+        (s->mem_bytes + frame_len > s->mem_limit || queued_bytes_locked(s) + frame_len > s->max_bytes)) {
+        rc = spill_ring_to_disk_locked(s, false);
+        if (rc != 0) {
+            pthread_mutex_unlock(&s->mu);
+            free(frame);
+            return rc;
+        }
     }
 
     if (s->full_policy == TSDBC_SPOOL_BLOCK) {
@@ -2028,16 +3054,15 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
     stamp_frame_seq(frame, frame_len, seq);
 
     bool was_empty = (s->queued_records == 0);
-    if (s->nsegs == 0 && s->mem_limit > 0 && s->mem_bytes + frame_len <= s->mem_limit) {
+    if (s->mem_limit > 0 && s->mem_bytes + frame_len <= s->mem_limit) {
         rc = ring_push_locked(s, seq, frame, frame_len);
         if (rc != 0) {
             pthread_mutex_unlock(&s->mu);
             free(frame);
             return rc;
         }
-        frame = NULL; /* owned by ring */
+        frame = NULL;
     } else {
-        /* Preserve strict FIFO: spill memory ring to disk first, then append new record to disk. */
         if (s->ring_count > 0) {
             rc = spill_ring_to_disk_locked(s, false);
             if (rc != 0) {
@@ -2046,7 +3071,7 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
                 return rc;
             }
         }
-        rc = append_frame_to_disk_locked(s, frame, frame_len);
+        rc = append_frame_to_disk_locked(s, frame, frame_len, 1);
         free(frame);
         frame = NULL;
         if (rc != 0) {
@@ -2140,7 +3165,6 @@ void tsdbc_spool_close(tsdbc_spool *s)
     pthread_mutex_lock(&s->mu);
     if (!s->closed) {
         s->closed = true;
-        /* Spill any remaining in-memory ring records to disk with fsync so nothing is lost across restarts. */
         if (s->ring_count > 0) {
             int src = spill_ring_to_disk_locked(s, true);
             if (src != 0) {
@@ -2167,7 +3191,7 @@ void tsdbc_spool_close(tsdbc_spool *s)
         s->drainer_started = false;
     }
 
-    /* Wait for any blocked write()/flush() waiters to finish waking up before destroying s->mu and freeing s. */
+    /* Wait for any blocked writers/flushers waking from cond_wait before destroying s->mu and freeing s */
     pthread_mutex_lock(&s->mu);
     while (s->active_waiters > 0)
         pthread_cond_wait(&s->waiters_cv, &s->mu);

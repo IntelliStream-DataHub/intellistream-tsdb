@@ -3,19 +3,23 @@
 #define _GNU_SOURCE
 
 #include "tsdb_spool.h"
+#include "tsdb_protocol.h"
 #include "harness.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -143,6 +147,113 @@ static void rm_rf(const char *path)
     } else {
         unlink(path);
     }
+}
+
+static uint32_t test_crc32c(const uint8_t *buf, size_t len)
+{
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < len; i++) {
+        c ^= buf[i];
+        for (int j = 0; j < 8; j++)
+            c = (c & 1u) ? (0x82f63b78u ^ (c >> 1)) : (c >> 1);
+    }
+    return c ^ 0xffffffffu;
+}
+
+static void put_u32_le_t(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t get_u32_le_t(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void put_u64_le_t(uint8_t *p, uint64_t v)
+{
+    put_u32_le_t(p, (uint32_t)(v & 0xffffffffu));
+    put_u32_le_t(p + 4, (uint32_t)(v >> 32));
+}
+
+typedef struct dyn_collect {
+    int64_t *ts;
+    float *f32;
+    double *f64;
+    int64_t *i64;
+    uint8_t *b;
+    uint32_t *st;
+    uint8_t *is_null;
+    size_t n;
+    size_t cap;
+    tsdb_type type;
+} dyn_collect;
+
+static void dyn_collect_free(dyn_collect *c)
+{
+    free(c->ts);
+    free(c->f32);
+    free(c->f64);
+    free(c->i64);
+    free(c->b);
+    free(c->st);
+    free(c->is_null);
+    memset(c, 0, sizeof *c);
+}
+
+static int dyn_collect_cb(void *ctx, const int64_t *ts, const tsdb_values *v, size_t n)
+{
+    dyn_collect *c = ctx;
+    c->type = v->type;
+    if (c->n + n > c->cap) {
+        size_t nc = c->cap ? c->cap * 2 : 256;
+        while (nc < c->n + n)
+            nc *= 2;
+        c->ts = realloc(c->ts, nc * sizeof *c->ts);
+        c->f32 = realloc(c->f32, nc * sizeof *c->f32);
+        c->f64 = realloc(c->f64, nc * sizeof *c->f64);
+        c->i64 = realloc(c->i64, nc * sizeof *c->i64);
+        c->b = realloc(c->b, nc * sizeof *c->b);
+        c->st = realloc(c->st, nc * sizeof *c->st);
+        c->is_null = realloc(c->is_null, nc * sizeof *c->is_null);
+        c->cap = nc;
+    }
+    for (size_t i = 0; i < n; i++) {
+        size_t k = c->n++;
+        c->ts[k] = ts[i];
+        c->is_null[k] = (v->valid && !((v->valid[i >> 3] >> (i & 7)) & 1u)) ? 1u : 0u;
+        switch (v->type) {
+        case TSDB_FLOAT32:
+            c->f32[k] = ((const float *)v->values)[i];
+            break;
+        case TSDB_FLOAT64:
+            c->f64[k] = ((const double *)v->values)[i];
+            break;
+        case TSDB_INT64:
+            c->i64[k] = ((const int64_t *)v->values)[i];
+            break;
+        case TSDB_BOOL:
+            c->b[k] = ((const uint8_t *)v->values)[i];
+            break;
+        case TSDB_STATE:
+            c->st[k] = ((const uint32_t *)v->values)[i];
+            break;
+        }
+    }
+    return 0;
+}
+
+static uint64_t xorshift64(uint64_t *s)
+{
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
 }
 
 typedef struct val_collect {
@@ -344,8 +455,7 @@ static void test_offline_spill_reopen_and_fresh_server(const char *root)
     OK(tsdbc_spool_stats_get(sp, &st));
     CHECK(st.queued_records == 200);
     CHECK(st.disk_bytes > 0);
-    CHECK(st.disk_segments >= 2);
-    CHECK(st.mem_bytes == 0);
+    CHECK(st.disk_segments >= 1);
 
     /* Flush must time out quickly while server is down */
     CHECK(tsdbc_spool_flush(sp, 100) == TSDB_ERR_IO);
@@ -479,6 +589,8 @@ static void test_drop_oldest_and_no_resurrect(const char *root)
     o.mem_bytes = 512;
     o.segment_bytes = 4096;
     o.full_policy = TSDBC_SPOOL_DROP_OLDEST;
+    o.compression = 0;
+    o.compression_set = 1;
     o.initial_backoff_ms = 5000;
     o.max_backoff_ms = 5000;
 
@@ -579,6 +691,8 @@ static void test_block_policy_unblocks_on_close_and_drain(const char *root)
     o.max_bytes = 300;
     o.mem_bytes = 300;
     o.full_policy = TSDBC_SPOOL_BLOCK;
+    o.compression = 0;
+    o.compression_set = 1;
     o.initial_backoff_ms = 5000;
     o.max_backoff_ms = 5000;
 
@@ -631,6 +745,8 @@ static void test_block_policy_unblocks_on_close_and_drain(const char *root)
     o2.max_bytes = 300;
     o2.mem_bytes = 300;
     o2.full_policy = TSDBC_SPOOL_BLOCK;
+    o2.compression = 0;
+    o2.compression_set = 1;
     o2.initial_backoff_ms = 20;
     o2.max_backoff_ms = 80;
     o2.connect.connect_ms = 200;
@@ -834,6 +950,8 @@ static void test_failed_rotation_recovers(const char *root)
     o.no_mem = 1;
     o.max_bytes = 256 * 1024;
     o.segment_bytes = 4096;
+    o.compression = 0;
+    o.compression_set = 1;
     o.initial_backoff_ms = 5000;
     o.max_backoff_ms = 5000;
 
@@ -905,6 +1023,1244 @@ static void test_failed_rotation_recovers(const char *root)
     printf("PASS: test_failed_rotation_recovers\n");
 }
 
+static void test_compression_ratios_and_batch_spill(const char *root)
+{
+    char dbdir[PATH_MAX], sdir_raw[PATH_MAX], sdir_cmp[PATH_MAX], addr[64];
+    join_path(dbdir, sizeof dbdir, root, "t9_db");
+    join_path(sdir_raw, sizeof sdir_raw, root, "t9_raw");
+    join_path(sdir_cmp, sizeof sdir_cmp, root, "t9_cmp");
+
+    /* Compare uncompressed vs compressed disk footprint across all 5 types + nulls for:
+     *  (A) bulk writes (FLAG_PACKED): float32, float64+nulls, int64+nulls, bool+nulls, state
+     *  (B) 1,000 interleaved 1-row writes across 10 sensors of all 5 types (FLAG_BATCH spill) */
+    tsdbc_spool_options oraw, ocmp;
+    tsdbc_spool_options_init(&oraw);
+    oraw.spool_dir = sdir_raw;
+    oraw.mem_bytes = 16384;
+    oraw.compression = 0;
+    oraw.compression_set = 1;
+    oraw.initial_backoff_ms = 5000;
+    oraw.max_backoff_ms = 5000;
+
+    tsdbc_spool_options_init(&ocmp);
+    ocmp.spool_dir = sdir_cmp;
+    ocmp.mem_bytes = 16384;
+    ocmp.initial_backoff_ms = 5000;
+    ocmp.max_backoff_ms = 5000;
+
+    tsdbc_spool *sp_raw = NULL, *sp_cmp = NULL;
+    OK(tsdbc_spool_open("127.0.0.1:1", &oraw, &sp_raw));
+    OK(tsdbc_spool_open("127.0.0.1:1", &ocmp, &sp_cmp));
+
+    const size_t N = 2000;
+    int64_t *ts = malloc(N * sizeof *ts);
+    float *f32 = malloc(N * sizeof *f32);
+    double *f64 = malloc(N * sizeof *f64);
+    int64_t *i64 = malloc(N * sizeof *i64);
+    uint8_t *b = malloc(N);
+    uint32_t *st_vals = malloc(N * sizeof *st_vals);
+    uint8_t *valid = calloc((N + 7) / 8, 1);
+    for (size_t i = 0; i < N; i++) {
+        ts[i] = 1700000000000LL + (int64_t)i * 1000LL + (int64_t)((i * 7) % 5) - 2; /* jittered 1 Hz clock */
+        f32[i] = 4.20f + 0.01f * (float)(i % 10);
+        f64[i] = -123.456789 + 0.0001 * (double)i;
+        i64[i] = 1000000LL + (int64_t)i * 5LL - ((i % 13 == 0) ? 500LL : 0LL);
+        b[i] = (uint8_t)((i / 50) & 1u);
+        st_vals[i] = (uint32_t)(1u + (i % 4u));
+        if (i % 17 != 0)
+            valid[i >> 3] |= (uint8_t)(1u << (i & 7u));
+    }
+    tsdb_values vf64 = {.type = TSDB_FLOAT64, .values = f64, .valid = valid};
+    tsdb_values vi = {.type = TSDB_INT64, .values = i64, .valid = valid};
+    tsdb_values vb = {.type = TSDB_BOOL, .values = b, .valid = valid};
+    tsdb_values vst = {.type = TSDB_STATE, .values = st_vals, .valid = NULL};
+
+    OK(tsdbc_spool_write(sp_raw, "bulk.f32", ts, f32, N));
+    OK(tsdbc_spool_write_values(sp_raw, "bulk.f64", NULL, ts, &vf64, N));
+    OK(tsdbc_spool_write_values(sp_raw, "bulk.i64", NULL, ts, &vi, N));
+    OK(tsdbc_spool_write_values(sp_raw, "bulk.bool", NULL, ts, &vb, N));
+    OK(tsdbc_spool_write_values(sp_raw, "bulk.state", NULL, ts, &vst, N));
+
+    OK(tsdbc_spool_write(sp_cmp, "bulk.f32", ts, f32, N));
+    OK(tsdbc_spool_write_values(sp_cmp, "bulk.f64", NULL, ts, &vf64, N));
+    OK(tsdbc_spool_write_values(sp_cmp, "bulk.i64", NULL, ts, &vi, N));
+    OK(tsdbc_spool_write_values(sp_cmp, "bulk.bool", NULL, ts, &vb, N));
+    OK(tsdbc_spool_write_values(sp_cmp, "bulk.state", NULL, ts, &vst, N));
+
+    /* Interleaved 1-row writes across 10 series covering all 5 types + nulls -> compressed FLAG_BATCH spills */
+    for (int i = 0; i < 1000; i++) {
+        int sidx = i % 10;
+        int row = i / 10;
+        char nm[32];
+        snprintf(nm, sizeof nm, "edge.sensor_%d", sidx);
+        int64_t t1 = 1700000000000LL + (int64_t)row * 1000LL;
+        uint8_t vbit = (row % 11 == 0) ? 0u : 1u;
+        if (sidx < 2) {
+            float v1 = 20.0f + 0.25f * (float)sidx + 0.01f * (float)(row % 4);
+            OK(tsdbc_spool_write(sp_raw, nm, &t1, &v1, 1));
+            OK(tsdbc_spool_write(sp_cmp, nm, &t1, &v1, 1));
+        } else if (sidx < 4) {
+            double v1 = 100.5 + (double)row * 0.125;
+            tsdb_values vv = {.type = TSDB_FLOAT64, .values = &v1, .valid = &vbit};
+            OK(tsdbc_spool_write_values(sp_raw, nm, NULL, &t1, &vv, 1));
+            OK(tsdbc_spool_write_values(sp_cmp, nm, NULL, &t1, &vv, 1));
+        } else if (sidx < 6) {
+            int64_t v1 = -5000LL + (int64_t)row * 7LL;
+            tsdb_values vv = {.type = TSDB_INT64, .values = &v1, .valid = &vbit};
+            OK(tsdbc_spool_write_values(sp_raw, nm, NULL, &t1, &vv, 1));
+            OK(tsdbc_spool_write_values(sp_cmp, nm, NULL, &t1, &vv, 1));
+        } else if (sidx < 8) {
+            uint8_t v1 = (uint8_t)(row & 1);
+            tsdb_values vv = {.type = TSDB_BOOL, .values = &v1, .valid = &vbit};
+            OK(tsdbc_spool_write_values(sp_raw, nm, NULL, &t1, &vv, 1));
+            OK(tsdbc_spool_write_values(sp_cmp, nm, NULL, &t1, &vv, 1));
+        } else {
+            uint32_t v1 = (uint32_t)(1 + (row % 3));
+            tsdb_values vv = {.type = TSDB_STATE, .values = &v1, .valid = NULL};
+            OK(tsdbc_spool_write_values(sp_raw, nm, NULL, &t1, &vv, 1));
+            OK(tsdbc_spool_write_values(sp_cmp, nm, NULL, &t1, &vv, 1));
+        }
+    }
+
+    tsdbc_spool_close(sp_raw);
+    tsdbc_spool_close(sp_cmp);
+
+    /* Measure actual on-disk bytes offline first so the drainer cannot race with the measurement */
+    OK(tsdbc_spool_open("127.0.0.1:1", &oraw, &sp_raw));
+    tsdbc_spool_stats st_raw;
+    OK(tsdbc_spool_stats_get(sp_raw, &st_raw));
+    tsdbc_spool_close(sp_raw);
+
+    OK(tsdbc_spool_open("127.0.0.1:1", &ocmp, &sp_cmp));
+    tsdbc_spool_stats st_cmp_before;
+    OK(tsdbc_spool_stats_get(sp_cmp, &st_cmp_before));
+    tsdbc_spool_close(sp_cmp);
+
+    printf("  compression: raw=%llu B, compressed=%llu B (%.2fx smaller)\n",
+           (unsigned long long)st_raw.disk_bytes, (unsigned long long)st_cmp_before.disk_bytes,
+           (double)st_raw.disk_bytes / (double)(st_cmp_before.disk_bytes ? st_cmp_before.disk_bytes : 1));
+    CHECK(st_cmp_before.queued_records == 1005);
+    CHECK(st_cmp_before.disk_bytes * 5 < st_raw.disk_bytes); /* at least 5x smaller on disk */
+
+    /* Now drain compressed spool into live tsdbd and verify EVERY row and null of all 5 types */
+    srv s;
+    srv_start(&s, dbdir);
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+    ocmp.initial_backoff_ms = 20;
+    ocmp.max_backoff_ms = 80;
+    OK(tsdbc_spool_open(addr, &ocmp, &sp_cmp));
+    OK(tsdbc_spool_flush(sp_cmp, 10000));
+    tsdbc_spool_stats st_cmp_after;
+    OK(tsdbc_spool_stats_get(sp_cmp, &st_cmp_after));
+    CHECK(st_cmp_after.drained_records == 1005);
+    CHECK(st_cmp_after.queued_records == 0);
+    CHECK(st_cmp_after.corrupt_frames == 0);
+    tsdbc_spool_close(sp_cmp);
+
+    tsdbc *c = NULL;
+    OK(connect_local(s.port, &c));
+    tsdb_sid id;
+    dyn_collect dc = {0};
+
+    /* Verify bulk.f32 (every row) */
+    OK(tsdbc_series(c, "bulk.f32", 0, &id));
+    OK(tsdbc_query_values(c, id, TSDB_TS_MIN, TSDB_TS_MAX, NULL, dyn_collect_cb, &dc));
+    CHECK(dc.n == N);
+    for (size_t i = 0; i < dc.n && i < N; i++)
+        CHECK(dc.ts[i] == ts[i] && !dc.is_null[i] && dc.f32[i] == f32[i]);
+    dyn_collect_free(&dc);
+
+    /* Verify bulk.f64 (every row + null) */
+    OK(tsdbc_series(c, "bulk.f64", 0, &id));
+    OK(tsdbc_query_values(c, id, TSDB_TS_MIN, TSDB_TS_MAX, NULL, dyn_collect_cb, &dc));
+    CHECK(dc.n == N);
+    for (size_t i = 0; i < dc.n && i < N; i++) {
+        bool want_null = (i % 17 == 0);
+        CHECK(dc.ts[i] == ts[i] && (dc.is_null[i] != 0) == want_null);
+        if (!want_null)
+            CHECK(dc.f64[i] == f64[i]);
+    }
+    dyn_collect_free(&dc);
+
+    /* Verify bulk.i64 (every row + null) */
+    OK(tsdbc_series(c, "bulk.i64", 0, &id));
+    OK(tsdbc_query_values(c, id, TSDB_TS_MIN, TSDB_TS_MAX, NULL, dyn_collect_cb, &dc));
+    CHECK(dc.n == N);
+    for (size_t i = 0; i < dc.n && i < N; i++) {
+        bool want_null = (i % 17 == 0);
+        CHECK(dc.ts[i] == ts[i] && (dc.is_null[i] != 0) == want_null);
+        if (!want_null)
+            CHECK(dc.i64[i] == i64[i]);
+    }
+    dyn_collect_free(&dc);
+
+    /* Verify bulk.bool (every row + null) */
+    OK(tsdbc_series(c, "bulk.bool", 0, &id));
+    OK(tsdbc_query_values(c, id, TSDB_TS_MIN, TSDB_TS_MAX, NULL, dyn_collect_cb, &dc));
+    CHECK(dc.n == N);
+    for (size_t i = 0; i < dc.n && i < N; i++) {
+        bool want_null = (i % 17 == 0);
+        CHECK(dc.ts[i] == ts[i] && (dc.is_null[i] != 0) == want_null);
+        if (!want_null)
+            CHECK(dc.b[i] == b[i]);
+    }
+    dyn_collect_free(&dc);
+
+    /* Verify bulk.state (every row) */
+    OK(tsdbc_series(c, "bulk.state", 0, &id));
+    OK(tsdbc_query_values(c, id, TSDB_TS_MIN, TSDB_TS_MAX, NULL, dyn_collect_cb, &dc));
+    CHECK(dc.n == N);
+    for (size_t i = 0; i < dc.n && i < N; i++)
+        CHECK(dc.ts[i] == ts[i] && !dc.is_null[i] && dc.st[i] == st_vals[i]);
+    dyn_collect_free(&dc);
+
+    /* Verify all 5 types through FLAG_BATCH spills (sensors 0, 2, 4, 6, 8) */
+    int check_sidx[] = {0, 2, 4, 6, 8};
+    for (size_t k = 0; k < 5; k++) {
+        int sidx = check_sidx[k];
+        char nm[32];
+        snprintf(nm, sizeof nm, "edge.sensor_%d", sidx);
+        OK(tsdbc_series(c, nm, 0, &id));
+        OK(tsdbc_query_values(c, id, TSDB_TS_MIN, TSDB_TS_MAX, NULL, dyn_collect_cb, &dc));
+        CHECK(dc.n == 100);
+        for (size_t row = 0; row < dc.n && row < 100; row++) {
+            int64_t want_t = 1700000000000LL + (int64_t)row * 1000LL;
+            bool want_null = (sidx >= 2 && sidx < 8 && (row % 11 == 0));
+            CHECK(dc.ts[row] == want_t && (dc.is_null[row] != 0) == want_null);
+            if (!want_null) {
+                if (sidx == 0)
+                    CHECK(dc.f32[row] == 20.0f + 0.01f * (float)(row % 4));
+                else if (sidx == 2)
+                    CHECK(dc.f64[row] == 100.5 + (double)row * 0.125);
+                else if (sidx == 4)
+                    CHECK(dc.i64[row] == -5000LL + (int64_t)row * 7LL);
+                else if (sidx == 6)
+                    CHECK(dc.b[row] == (uint8_t)(row & 1));
+                else
+                    CHECK(dc.st[row] == (uint32_t)(1 + (row % 3)));
+            }
+        }
+        dyn_collect_free(&dc);
+    }
+
+    free(ts);
+    free(f32);
+    free(f64);
+    free(i64);
+    free(b);
+    free(st_vals);
+    free(valid);
+    tsdbc_close(c);
+    srv_stop(&s);
+    printf("PASS: test_compression_ratios_and_batch_spill\n");
+}
+
+static void test_compressed_policies_and_rotation(const char *root)
+{
+    /* Exercises DropOldest, Block, corrupt-tail recovery, and failed rotation with DEFAULT compression = 1. */
+    uint64_t rng = 0x123456789abcdef1ull;
+
+    /* 1. DropOldest with compression = 1 (default) + FLAG_BATCH spills -> no resurrection on reopen */
+    {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, "t10_drop_db");
+        join_path(sdir, sizeof sdir, root, "t10_drop_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o); /* compression defaults to 1 */
+        o.spool_dir = sdir;
+        o.max_bytes = 2048;
+        o.mem_bytes = 512;
+        o.segment_bytes = 4096;
+        o.full_policy = TSDBC_SPOOL_DROP_OLDEST;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        /* Pseudo-random values across 60 records exceed 2048 B even after ZSTD */
+        for (int i = 0; i < 60; i++) {
+            int64_t ts[16];
+            int64_t iv[16];
+            for (int j = 0; j < 16; j++) {
+                ts[j] = 10000 + (int64_t)i * 100 + j * 3 + (int64_t)(xorshift64(&rng) % 2);
+                iv[j] = (int64_t)xorshift64(&rng);
+            }
+            tsdb_values vv = {.type = TSDB_INT64, .values = iv, .valid = NULL};
+            OK(tsdbc_spool_write_values(sp, "drop.cmp", NULL, ts, &vv, 16));
+        }
+        tsdbc_spool_stats st;
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.queued_bytes <= 2048);
+        CHECK(st.dropped_records > 0);
+        CHECK(st.queued_records + st.dropped_records == 60);
+        uint64_t kept = st.queued_records;
+        tsdbc_spool_close(sp);
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.drained_records == kept);
+        CHECK(st.queued_records == 0);
+        tsdbc_spool_close(sp);
+        srv_stop(&s);
+    }
+
+    /* 2. Corrupt tail on compressed FLAG_PACKED segment (default compression = 1) */
+    {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, "t10_ctail_db");
+        join_path(sdir, sizeof sdir, root, "t10_ctail_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.no_mem = 1;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        for (int i = 0; i < 8; i++) {
+            int64_t ts[20];
+            float fv[20];
+            for (int j = 0; j < 20; j++) {
+                ts[j] = 1000 + i * 20 + j;
+                fv[j] = 10.0f + (float)(j % 3);
+            }
+            OK(tsdbc_spool_write(sp, "ctail.cmp", ts, fv, 20));
+        }
+        tsdbc_spool_close(sp);
+
+        char seg[PATH_MAX];
+        join_path(seg, sizeof seg, sdir, "seg-0000000000000001.spool");
+        int fd = open(seg, O_RDWR);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            struct stat st;
+            CHECK(fstat(fd, &st) == 0 && st.st_size > 20);
+            uint8_t b = 0;
+            CHECK(pread(fd, &b, 1, st.st_size - 1) == 1);
+            b ^= 0xffu;
+            CHECK(pwrite(fd, &b, 1, st.st_size - 1) == 1);
+            close(fd);
+        }
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        tsdbc_spool_stats sst;
+        OK(tsdbc_spool_stats_get(sp, &sst));
+        CHECK(sst.corrupt_frames == 1);
+        CHECK(sst.drained_records == 7);
+        CHECK(sst.queued_records == 0);
+        tsdbc_spool_close(sp);
+        srv_stop(&s);
+    }
+
+    /* 3. Block policy wakeup on close() with default compression = 1 (with FLAG_BATCH spills) */
+    {
+        char sdir[PATH_MAX];
+        join_path(sdir, sizeof sdir, root, "t10_blk_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.max_bytes = 350;
+        o.mem_bytes = 120;
+        o.full_policy = TSDBC_SPOOL_BLOCK;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        /* Each 1-row int64 frame is 51 B -> spills as FLAG_BATCH every ~3 writes; never blocks main thread */
+        for (int k = 0; k < 30; k++) {
+            tsdbc_spool_stats sst;
+            OK(tsdbc_spool_stats_get(sp, &sst));
+            if (sst.queued_bytes + 51 > 350)
+                break;
+            int64_t t1 = 5000 + k * 10;
+            int64_t iv1 = (int64_t)xorshift64(&rng);
+            tsdb_values v1 = {.type = TSDB_INT64, .values = &iv1, .valid = NULL};
+            OK(tsdbc_spool_write_values(sp, "blk.cmp", NULL, &t1, &v1, 1));
+        }
+
+        /* block_writer_fn writes 10 float32 rows (~75 B compressed), which exceeds remaining <= 50 B */
+        block_writer_ctx ctx = {.sp = sp, .rc = 0};
+        pthread_mutex_init(&ctx.mu, NULL);
+        pthread_cond_init(&ctx.cv, NULL);
+        pthread_t th;
+        pthread_create(&th, NULL, block_writer_fn, &ctx);
+        pthread_mutex_lock(&ctx.mu);
+        while (!ctx.started)
+            pthread_cond_wait(&ctx.cv, &ctx.mu);
+        pthread_mutex_unlock(&ctx.mu);
+        usleep(50000);
+        pthread_mutex_lock(&ctx.mu);
+        CHECK(!ctx.done);
+        pthread_mutex_unlock(&ctx.mu);
+
+        tsdbc_spool_close(sp);
+        pthread_join(th, NULL);
+        CHECK(ctx.done && ctx.rc == TSDB_ERR_STOPPED);
+        pthread_cond_destroy(&ctx.cv);
+        pthread_mutex_destroy(&ctx.mu);
+    }
+
+    /* 4. Failed rotation recovery with default compression = 1 */
+    if (geteuid() != 0) {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, "t10_rot_db");
+        join_path(sdir, sizeof sdir, root, "t10_rot_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.no_mem = 1;
+        o.max_bytes = 256 * 1024;
+        o.segment_bytes = 4096;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        int64_t rts[32];
+        int64_t riv[32];
+        for (int i = 0; i < 10; i++) {
+            for (int j = 0; j < 32; j++) {
+                rts[j] = 1000 + i * 32 + j;
+                riv[j] = (int64_t)xorshift64(&rng);
+            }
+            tsdb_values rv = {.type = TSDB_INT64, .values = riv, .valid = NULL};
+            OK(tsdbc_spool_write_values(sp, "rot.cmp", NULL, rts, &rv, 32));
+        }
+
+        CHECK(chmod(sdir, 0555) == 0);
+        int saw_io = 0;
+        for (int i = 10; i < 40; i++) {
+            for (int j = 0; j < 32; j++) {
+                rts[j] = 1000 + i * 32 + j;
+                riv[j] = (int64_t)xorshift64(&rng);
+            }
+            tsdb_values rv = {.type = TSDB_INT64, .values = riv, .valid = NULL};
+            int rc = tsdbc_spool_write_values(sp, "rot.cmp", NULL, rts, &rv, 32);
+            if (rc == TSDB_ERR_IO) {
+                saw_io = 1;
+                break;
+            }
+            CHECK(rc == 0);
+        }
+        CHECK(saw_io == 1);
+        CHECK(chmod(sdir, 0755) == 0);
+
+        int64_t ft = 999999;
+        int64_t fv = 123456;
+        tsdb_values fvv = {.type = TSDB_INT64, .values = &fv, .valid = NULL};
+        OK(tsdbc_spool_write_values(sp, "rot.cmp", NULL, &ft, &fvv, 1));
+        tsdbc_spool_stats st;
+        OK(tsdbc_spool_stats_get(sp, &st));
+        uint64_t want_recs = st.queued_records;
+        tsdbc_spool_close(sp);
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.drained_records == want_recs && st.queued_records == 0);
+        tsdbc_spool_close(sp);
+        srv_stop(&s);
+    }
+
+    printf("PASS: test_compressed_policies_and_rotation\n");
+}
+
+/* Minimal TCP stub speaking tsdb protocol v12: returns TSDB_ERR_CORRUPT (-3) for the first
+ * `fail_inserts` INSERT/INSERT_VALUES frames, then accepts all subsequent inserts with status 0. */
+typedef struct stub_corrupt_srv {
+    int listen_fd;
+    int port;
+    int fail_inserts;
+    int inserts_failed;
+    int inserts_ok;
+    int stop;
+    pthread_mutex_t mu;
+    pthread_t th;
+} stub_corrupt_srv;
+
+static bool read_all_sock(int fd, uint8_t *buf, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+static bool write_all_sock(int fd, const uint8_t *buf, size_t n)
+{
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = write(fd, buf + sent, n - sent);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return false;
+        sent += (size_t)w;
+    }
+    return true;
+}
+
+static void *stub_corrupt_fn(void *arg)
+{
+    stub_corrupt_srv *st = arg;
+    for (;;) {
+        int cfd = accept(st->listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        for (;;) {
+            uint8_t hdr[9];
+            if (!read_all_sock(cfd, hdr, 9))
+                break;
+            uint32_t flen = get_u32_le_t(hdr);
+            uint32_t rid = get_u32_le_t(hdr + 4);
+            uint8_t op = hdr[8];
+            if (flen < 5 || flen > (16u << 20))
+                break;
+            size_t plen = (size_t)flen - 5;
+            uint8_t *p = plen ? malloc(plen) : NULL;
+            if (plen && (!p || !read_all_sock(cfd, p, plen))) {
+                free(p);
+                break;
+            }
+            free(p);
+
+            uint8_t rep[32];
+            size_t rlen = 0;
+            if (op == TSDB_OP_HELLO) {
+                put_u32_le_t(rep, 4 + 1 + 4 + 8);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, 0);   /* status = 0 */
+                put_u32_le_t(rep + 13, 12); /* version 12 */
+                put_u32_le_t(rep + 17, 0);  /* flags=0, nmech=0 */
+                rlen = 21;
+            } else if (op == TSDB_OP_SERIES_CREATE || op == TSDB_OP_SERIES) {
+                put_u32_le_t(rep, 4 + 1 + 4 + 8);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, 0);
+                put_u64_le_t(rep + 13, 42); /* sid = 42 */
+                rlen = 21;
+            } else if (op == TSDB_OP_INSERT || op == TSDB_OP_INSERT_VALUES) {
+                int status = 0;
+                pthread_mutex_lock(&st->mu);
+                if (st->inserts_failed < st->fail_inserts) {
+                    st->inserts_failed++;
+                    status = TSDB_ERR_CORRUPT; /* wire -3 */
+                } else {
+                    st->inserts_ok++;
+                }
+                pthread_mutex_unlock(&st->mu);
+                put_u32_le_t(rep, 4 + 1 + 4);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, (uint32_t)status);
+                rlen = 13;
+            } else {
+                put_u32_le_t(rep, 4 + 1 + 4);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, (uint32_t)TSDB_ERR_INVALID);
+                rlen = 13;
+            }
+            if (!write_all_sock(cfd, rep, rlen))
+                break;
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_server_corrupt_error_does_not_drop_segment(const char *root)
+{
+    char sdir[PATH_MAX], addr[64];
+    join_path(sdir, sizeof sdir, root, "t11_srv_corrupt_sp");
+
+    /* Stage offline spool containing both a FLAG_PACKED single frame and a FLAG_BATCH spill frame */
+    tsdbc_spool_options o;
+    tsdbc_spool_options_init(&o);
+    o.spool_dir = sdir;
+    o.mem_bytes = 4096;
+    o.initial_backoff_ms = 5000;
+    o.max_backoff_ms = 5000;
+
+    tsdbc_spool *sp = NULL;
+    OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+    /* Write 20-row FLAG_PACKED single frame + 10 1-row records across 2 series (spilled as FLAG_BATCH on close) */
+    int64_t ts20[20];
+    float fv20[20];
+    for (int i = 0; i < 20; i++) {
+        ts20[i] = 1000 + i;
+        fv20[i] = (float)i;
+    }
+    OK(tsdbc_spool_write(sp, "stub.packed", ts20, fv20, 20));
+    for (int i = 0; i < 10; i++) {
+        int64_t t1 = 2000 + i;
+        float v1 = (float)i;
+        OK(tsdbc_spool_write(sp, (i & 1) ? "stub.b1" : "stub.b2", &t1, &v1, 1));
+    }
+    tsdbc_spool_close(sp);
+
+    /* Start stub server that answers TSDB_ERR_CORRUPT (-3) on the first 2 insert attempts */
+    stub_corrupt_srv st = {0};
+    pthread_mutex_init(&st.mu, NULL);
+    st.fail_inserts = 2;
+    st.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(st.listen_fd >= 0);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    CHECK(bind(st.listen_fd, (struct sockaddr *)&sa, sizeof sa) == 0);
+    socklen_t slen = sizeof sa;
+    CHECK(getsockname(st.listen_fd, (struct sockaddr *)&sa, &slen) == 0);
+    st.port = ntohs(sa.sin_port);
+    CHECK(listen(st.listen_fd, 8) == 0);
+    pthread_create(&st.th, NULL, stub_corrupt_fn, &st);
+
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", st.port);
+    o.initial_backoff_ms = 20;
+    o.max_backoff_ms = 60;
+    OK(tsdbc_spool_open(addr, &o, &sp));
+    OK(tsdbc_spool_flush(sp, 10000));
+
+    tsdbc_spool_stats sst;
+    OK(tsdbc_spool_stats_get(sp, &sst));
+    CHECK(sst.corrupt_frames == 0);
+    CHECK(sst.dropped_records == 0);
+    CHECK(sst.rejected_records == 0);
+    CHECK(sst.drained_records == 11);
+    CHECK(sst.queued_records == 0);
+    CHECK(sst.reconnects >= 3); /* initial + reconnect after each of the 2 server ERR_CORRUPT replies */
+    tsdbc_spool_close(sp);
+
+    shutdown(st.listen_fd, SHUT_RDWR);
+    close(st.listen_fd);
+    pthread_join(st.th, NULL);
+    pthread_mutex_lock(&st.mu);
+    CHECK(st.inserts_failed == 2);
+    CHECK(st.inserts_ok >= 3);
+    pthread_mutex_unlock(&st.mu);
+    pthread_mutex_destroy(&st.mu);
+    printf("PASS: test_server_corrupt_error_does_not_drop_segment\n");
+}
+
+/* Corrupts the last 2 bytes of the `target_idx`-th (0-based) frame in `seg_path` and recomputes its
+ * CRC32C so recovery accepts the frame header + CRC, forcing local ZSTD decompression failure on drain. */
+static void corrupt_nth_frame_with_valid_crc(const char *seg_path, int target_idx)
+{
+    int fd = open(seg_path, O_RDWR);
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return;
+    uint64_t off = 16;
+    for (int idx = 0; idx <= target_idx; idx++) {
+        uint8_t fhdr[8];
+        CHECK(pread(fd, fhdr, 8, (off_t)off) == 8);
+        uint32_t plen = get_u32_le_t(fhdr);
+        CHECK(plen >= 25);
+        if (idx == target_idx) {
+            uint8_t *buf = malloc(4 + plen);
+            CHECK(buf != NULL);
+            if (buf) {
+                put_u32_le_t(buf, plen);
+                CHECK(pread(fd, buf + 4, plen, (off_t)(off + 8)) == (ssize_t)plen);
+                buf[4 + plen - 1] ^= 0xffu;
+                buf[4 + plen - 2] ^= 0x55u;
+                uint32_t new_crc = test_crc32c(buf, 4 + plen);
+                uint8_t crc_le[4];
+                put_u32_le_t(crc_le, new_crc);
+                CHECK(pwrite(fd, crc_le, 4, (off_t)(off + 4)) == 4);
+                CHECK(pwrite(fd, buf + 4, plen, (off_t)(off + 8)) == (ssize_t)plen);
+                free(buf);
+            }
+            break;
+        }
+        off += 8u + plen;
+    }
+    close(fd);
+}
+
+/* Stub TCP server that pauses the first INSERT until the test signals release, deterministically
+ * opening the exact window for concurrent DropOldest eviction while a corrupt frame is in flight. */
+typedef struct stub_pause_srv {
+    int listen_fd;
+    int port;
+    int paused_once;
+    int in_insert;
+    int release_insert;
+    int inserts_ok;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t th;
+} stub_pause_srv;
+
+static void *stub_pause_fn(void *arg)
+{
+    stub_pause_srv *st = arg;
+    for (;;) {
+        int cfd = accept(st->listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        for (;;) {
+            uint8_t hdr[9];
+            if (!read_all_sock(cfd, hdr, 9))
+                break;
+            uint32_t flen = get_u32_le_t(hdr);
+            uint32_t rid = get_u32_le_t(hdr + 4);
+            uint8_t op = hdr[8];
+            if (flen < 5 || flen > (16u << 20))
+                break;
+            size_t plen = (size_t)flen - 5;
+            uint8_t *p = plen ? malloc(plen) : NULL;
+            if (plen && (!p || !read_all_sock(cfd, p, plen))) {
+                free(p);
+                break;
+            }
+            free(p);
+
+            uint8_t rep[32];
+            size_t rlen = 0;
+            if (op == TSDB_OP_HELLO) {
+                put_u32_le_t(rep, 4 + 1 + 4 + 8);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, 0);
+                put_u32_le_t(rep + 13, 12);
+                put_u32_le_t(rep + 17, 0);
+                rlen = 21;
+            } else if (op == TSDB_OP_SERIES_CREATE || op == TSDB_OP_SERIES) {
+                put_u32_le_t(rep, 4 + 1 + 4 + 8);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, 0);
+                put_u64_le_t(rep + 13, 77);
+                rlen = 21;
+            } else if (op == TSDB_OP_INSERT || op == TSDB_OP_INSERT_VALUES) {
+                pthread_mutex_lock(&st->mu);
+                if (!st->paused_once) {
+                    st->paused_once = 1;
+                    st->in_insert = 1;
+                    pthread_cond_broadcast(&st->cv);
+                    while (!st->release_insert)
+                        pthread_cond_wait(&st->cv, &st->mu);
+                }
+                st->inserts_ok++;
+                pthread_mutex_unlock(&st->mu);
+                put_u32_le_t(rep, 4 + 1 + 4);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, 0);
+                rlen = 13;
+            } else {
+                put_u32_le_t(rep, 4 + 1 + 4);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, (uint32_t)TSDB_ERR_INVALID);
+                rlen = 13;
+            }
+            if (!write_all_sock(cfd, rep, rlen))
+                break;
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_corrupt_compressed_payload_valid_crc(const char *root)
+{
+    /* Case A: Coalesced single-series FLAG_PACKED frames in ONE segment:
+     * frame 0 valid, frame 1 corrupt ZSTD (valid CRC), frame 2 valid -> ONLY frame 1 is skipped;
+     * frames 0 and 2 BOTH drain intact from the same segment! */
+    {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, "t12a_db");
+        join_path(sdir, sizeof sdir, root, "t12a_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.no_mem = 1;
+        o.segment_bytes = 16384;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        for (int r = 0; r < 3; r++) {
+            int64_t ts20[20];
+            float fv20[20];
+            for (int j = 0; j < 20; j++) {
+                ts20[j] = 1000 + r * 20 + j;
+                fv20[j] = (float)(r * 100 + j);
+            }
+            OK(tsdbc_spool_write(sp, "same.s", ts20, fv20, 20));
+        }
+        tsdbc_spool_close(sp);
+
+        char seg1[PATH_MAX];
+        join_path(seg1, sizeof seg1, sdir, "seg-0000000000000001.spool");
+        corrupt_nth_frame_with_valid_crc(seg1, 1); /* corrupt ONLY middle frame 1 */
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        tsdbc_spool_stats st;
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.corrupt_frames == 1);
+        CHECK(st.dropped_records == 1);
+        CHECK(st.drained_records == 2); /* frames 0 and 2 from the same segment */
+        CHECK(st.queued_records == 0);
+        tsdbc_spool_close(sp);
+
+        tsdbc *c = NULL;
+        OK(connect_local(s.port, &c));
+        tsdb_sid id;
+        OK(tsdbc_series(c, "same.s", 0, &id));
+        tsdb_points pts = {0};
+        OK(tsdbc_query_points(c, id, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+        CHECK(pts.n == 40);
+        if (pts.n == 40) {
+            CHECK(pts.ts[0] == 1000 && pts.values[0] == 0.0f);     /* frame 0 */
+            CHECK(pts.ts[19] == 1019 && pts.values[19] == 19.0f);  /* frame 0 */
+            CHECK(pts.ts[20] == 1040 && pts.values[20] == 200.0f); /* frame 2 */
+            CHECK(pts.ts[39] == 1059 && pts.values[39] == 219.0f); /* frame 2 */
+        }
+        free(pts.ts);
+        free(pts.values);
+        tsdbc_close(c);
+        srv_stop(&s);
+    }
+
+    /* Case B: Two FLAG_BATCH frames in ONE segment: batch 0 corrupt ZSTD (valid CRC), batch 1 valid
+     * -> ONLY batch 0 is skipped (10 records); batch 1 in the SAME segment drains completely! */
+    {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, "t12b_db");
+        join_path(sdir, sizeof sdir, root, "t12b_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.mem_bytes = 4096;
+        o.segment_bytes = 16384;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        /* Batch 0 (10 records -> FLAG_BATCH frame 0 in seg 1) */
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        for (int i = 0; i < 10; i++) {
+            int64_t t1 = 1000 + i;
+            float v1 = (float)i;
+            OK(tsdbc_spool_write(sp, (i & 1) ? "batch.a" : "batch.b", &t1, &v1, 1));
+        }
+        tsdbc_spool_close(sp);
+
+        /* Batch 1 (10 records -> FLAG_BATCH frame 1 appended to SAME seg 1) */
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        for (int i = 10; i < 20; i++) {
+            int64_t t1 = 1000 + i;
+            float v1 = (float)i;
+            OK(tsdbc_spool_write(sp, "batch.ok", &t1, &v1, 1));
+        }
+        tsdbc_spool_close(sp);
+
+        char seg1[PATH_MAX];
+        join_path(seg1, sizeof seg1, sdir, "seg-0000000000000001.spool");
+        corrupt_nth_frame_with_valid_crc(seg1, 0);
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        tsdbc_spool_stats st;
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.corrupt_frames == 1);
+        CHECK(st.dropped_records == 10);
+        CHECK(st.drained_records == 10);
+        CHECK(st.queued_records == 0);
+        tsdbc_spool_close(sp);
+
+        tsdbc *c = NULL;
+        OK(connect_local(s.port, &c));
+        tsdb_sid id;
+        OK(tsdbc_series(c, "batch.ok", 0, &id));
+        tsdb_points pts = {0};
+        OK(tsdbc_query_points(c, id, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+        CHECK(pts.n == 10 && pts.ts[0] == 1010 && pts.ts[9] == 1019);
+        free(pts.ts);
+        free(pts.values);
+        tsdbc_close(c);
+        srv_stop(&s);
+    }
+
+    /* Case C: Deterministic race between DropOldest eviction and out-of-lock LocalCorrupt decode.
+     * Frame 0 (valid) + Frame 1 (corrupt ZSTD, valid CRC) are coalesced in seg 1. While the drainer
+     * is paused sending frame 0 (outside s->mu), DropOldest evicts seg 1 completely and writes fresh
+     * valid records. When frame 1 subsequently fails local decode, skip_corrupt_frame_locked MUST see
+     * that head seq != frame 1's seq and MUST NOT drop the fresh valid segment! */
+    {
+        char sdir[PATH_MAX], addr[64];
+        join_path(sdir, sizeof sdir, root, "t12c_race_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.no_mem = 1;
+        o.max_bytes = 512;
+        o.segment_bytes = 4096;
+        o.full_policy = TSDBC_SPOOL_DROP_OLDEST;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        int64_t ts20[20];
+        float fv20[20];
+        for (int r = 0; r < 2; r++) {
+            for (int j = 0; j < 20; j++) {
+                ts20[j] = 1000 + r * 20 + j;
+                fv20[j] = (float)(r * 100 + j);
+            }
+            OK(tsdbc_spool_write(sp, "race.s", ts20, fv20, 20));
+        }
+        tsdbc_spool_close(sp);
+
+        char seg1[PATH_MAX];
+        join_path(seg1, sizeof seg1, sdir, "seg-0000000000000001.spool");
+        corrupt_nth_frame_with_valid_crc(seg1, 1);
+
+        stub_pause_srv ps = {0};
+        pthread_mutex_init(&ps.mu, NULL);
+        pthread_cond_init(&ps.cv, NULL);
+        ps.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(ps.listen_fd >= 0);
+        struct sockaddr_in sa = {0};
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = 0;
+        CHECK(bind(ps.listen_fd, (struct sockaddr *)&sa, sizeof sa) == 0);
+        socklen_t slen = sizeof sa;
+        CHECK(getsockname(ps.listen_fd, (struct sockaddr *)&sa, &slen) == 0);
+        ps.port = ntohs(sa.sin_port);
+        CHECK(listen(ps.listen_fd, 8) == 0);
+        pthread_create(&ps.th, NULL, stub_pause_fn, &ps);
+
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", ps.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 60;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+
+        /* Wait until drainer is paused inside frame 0's INSERT (s->mu released, frame 1 corrupt pending) */
+        pthread_mutex_lock(&ps.mu);
+        while (!ps.in_insert)
+            pthread_cond_wait(&ps.cv, &ps.mu);
+        pthread_mutex_unlock(&ps.mu);
+
+        /* Write fresh records totaling > 512 B so DropOldest evicts seg 1 (both frame 0 and frame 1) */
+        uint64_t rng = 0xfeedface12345678ull;
+        int64_t rts[12];
+        int64_t riv[12];
+        for (int k = 0; k < 6; k++) {
+            for (int j = 0; j < 12; j++) {
+                rts[j] = 50000 + k * 100 + j;
+                riv[j] = (int64_t)xorshift64(&rng);
+            }
+            tsdb_values rv = {.type = TSDB_INT64, .values = riv, .valid = NULL};
+            OK(tsdbc_spool_write_values(sp, "fresh.valid", NULL, rts, &rv, 12));
+        }
+        tsdbc_spool_stats st_mid;
+        OK(tsdbc_spool_stats_get(sp, &st_mid));
+        uint64_t fresh_queued = st_mid.queued_records;
+        CHECK(fresh_queued > 0);
+        CHECK(st_mid.dropped_records >= 2); /* frame 0 & frame 1 already evicted by DropOldest */
+
+        /* Release frame 0's INSERT -> drainer tries frame 1 -> LocalCorrupt -> skip_corrupt_frame_locked
+         * MUST NOT drop any of the fresh_queued valid records! */
+        pthread_mutex_lock(&ps.mu);
+        ps.release_insert = 1;
+        pthread_cond_broadcast(&ps.cv);
+        pthread_mutex_unlock(&ps.mu);
+
+        OK(tsdbc_spool_flush(sp, 10000));
+        tsdbc_spool_stats st_end;
+        OK(tsdbc_spool_stats_get(sp, &st_end));
+        CHECK(st_end.corrupt_frames == 0);
+        CHECK(st_end.drained_records == fresh_queued);
+        CHECK(st_end.queued_records == 0);
+        tsdbc_spool_close(sp);
+
+        shutdown(ps.listen_fd, SHUT_RDWR);
+        close(ps.listen_fd);
+        pthread_join(ps.th, NULL);
+        pthread_cond_destroy(&ps.cv);
+        pthread_mutex_destroy(&ps.mu);
+    }
+
+    printf("PASS: test_corrupt_compressed_payload_valid_crc\n");
+}
+
+static void write_test_cursor(const char *sdir, uint64_t acked_seq)
+{
+    char p[PATH_MAX];
+    join_path(p, sizeof p, sdir, "cursor.spool");
+    uint8_t buf[24];
+    memcpy(buf, "TSDBCUR1", 8);
+    put_u64_le_t(buf + 8, acked_seq);
+    put_u32_le_t(buf + 16, 0);
+    put_u32_le_t(buf + 20, test_crc32c(buf, 20));
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(write(fd, buf, sizeof buf) == (ssize_t)sizeof buf);
+        close(fd);
+    }
+}
+
+static void test_batch_mixed_valid_and_rejected_and_cursor_recovery(const char *root)
+{
+    /* Part A: FLAG_BATCH mixing valid series + permanently rejected series (ERR_INVALID type mismatch) */
+    {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, "t13a_db");
+        join_path(sdir, sizeof sdir, root, "t13a_sp");
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+
+        tsdbc *c = NULL;
+        OK(connect_local(s.port, &c));
+        tsdb_sid bad_id;
+        OK(tsdbc_series_create(c, "bad.typed", TSDB_INT64, NULL, &bad_id));
+        tsdbc_close(c);
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.mem_bytes = 16384;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        /* Stage offline so all 12 records pack into one FLAG_BATCH frame on close */
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        for (int i = 0; i < 5; i++) {
+            int64_t t = 1000 + i;
+            float v = (float)i;
+            OK(tsdbc_spool_write(sp, "good.a", &t, &v, 1));
+        }
+        for (int i = 0; i < 3; i++) {
+            int64_t t = 2000 + i;
+            float v = (float)i; /* wrong type for INT64 series bad.typed -> ERR_INVALID */
+            OK(tsdbc_spool_write(sp, "bad.typed", &t, &v, 1));
+        }
+        for (int i = 0; i < 4; i++) {
+            int64_t t = 3000 + i;
+            int64_t v = 100 + i;
+            tsdb_values vv = {.type = TSDB_INT64, .values = &v, .valid = NULL};
+            OK(tsdbc_spool_write_values(sp, "good.b", NULL, &t, &vv, 1));
+        }
+        tsdbc_spool_close(sp);
+
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        tsdbc_spool_stats st;
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.drained_records == 9);
+        CHECK(st.rejected_records == 3);
+        CHECK(st.queued_records == 0);
+        CHECK(st.corrupt_frames == 0);
+        tsdbc_spool_close(sp);
+
+        OK(connect_local(s.port, &c));
+        tsdb_sid id;
+        OK(tsdbc_series(c, "good.a", 0, &id));
+        tsdb_points pts = {0};
+        OK(tsdbc_query_points(c, id, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+        CHECK(pts.n == 5);
+        free(pts.ts);
+        free(pts.values);
+
+        OK(tsdbc_series(c, "good.b", 0, &id));
+        dyn_collect dc = {0};
+        OK(tsdbc_query_values(c, id, TSDB_TS_MIN, TSDB_TS_MAX, NULL, dyn_collect_cb, &dc));
+        CHECK(dc.n == 4 && dc.i64[0] == 100 && dc.i64[3] == 103);
+        dyn_collect_free(&dc);
+        tsdbc_close(c);
+        srv_stop(&s);
+    }
+
+    /* Part B: cursor.spool recovery with acked_seq strictly inside vs equal to a FLAG_BATCH frame's seq range */
+    for (int mode = 0; mode < 2; mode++) {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, mode == 0 ? "t13b_0_db" : "t13b_1_db");
+        join_path(sdir, sizeof sdir, root, mode == 0 ? "t13b_0_sp" : "t13b_1_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.mem_bytes = 16384;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        /* Batch 1: seq 1..10 (spilled on close as FLAG_BATCH with frame seq = 10) */
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        for (int i = 0; i < 10; i++) {
+            int64_t t = 1000 + i;
+            float v = (float)i;
+            OK(tsdbc_spool_write(sp, "cur.batch", &t, &v, 1));
+        }
+        tsdbc_spool_close(sp);
+
+        /* Batch 2: seq 11..20 (appended to same segment as FLAG_BATCH with frame seq = 20) */
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        for (int i = 10; i < 20; i++) {
+            int64_t t = 1000 + i;
+            float v = (float)i;
+            OK(tsdbc_spool_write(sp, "cur.batch", &t, &v, 1));
+        }
+        tsdbc_spool_close(sp);
+
+        /* mode 0: acked_seq = 5 (strictly inside batch 1's 1..10) -> must replay batch 1 + batch 2 (20 recs)
+         * mode 1: acked_seq = 10 (equal to batch 1's seq) -> must skip batch 1, drain batch 2 (10 recs) */
+        write_test_cursor(sdir, mode == 0 ? 5u : 10u);
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        tsdbc_spool_stats st;
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.drained_records == (mode == 0 ? 20u : 10u));
+        CHECK(st.queued_records == 0);
+        tsdbc_spool_close(sp);
+
+        tsdbc *c = NULL;
+        OK(connect_local(s.port, &c));
+        tsdb_sid id;
+        OK(tsdbc_series(c, "cur.batch", 0, &id));
+        tsdb_points pts = {0};
+        OK(tsdbc_query_points(c, id, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+        if (mode == 0) {
+            CHECK(pts.n == 20 && pts.ts[0] == 1000 && pts.ts[19] == 1019);
+        } else {
+            CHECK(pts.n == 10 && pts.ts[0] == 1010 && pts.ts[9] == 1019);
+        }
+        free(pts.ts);
+        free(pts.values);
+        tsdbc_close(c);
+        srv_stop(&s);
+    }
+
+    /* Part C: Same series name written with interleaved path=NULL and path="/other/vol" in one ring spill
+     * MUST preserve last-write-wins order (final value 3.0f, never reordered to 2.0f). */
+    {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, "t13c_lww_db");
+        join_path(sdir, sizeof sdir, root, "t13c_lww_sp");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.mem_bytes = 16384;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        int64_t t100 = 100;
+        float v1 = 1.0f, v2 = 2.0f, v3 = 3.0f;
+        tsdb_values tv1 = {.type = TSDB_FLOAT32, .values = &v1, .valid = NULL};
+        tsdb_values tv2 = {.type = TSDB_FLOAT32, .values = &v2, .valid = NULL};
+        tsdb_values tv3 = {.type = TSDB_FLOAT32, .values = &v3, .valid = NULL};
+        OK(tsdbc_spool_write_values(sp, "lww.path", NULL, &t100, &tv1, 1));
+        OK(tsdbc_spool_write_values(sp, "lww.path", "/other/vol", &t100, &tv2, 1));
+        OK(tsdbc_spool_write_values(sp, "lww.path", NULL, &t100, &tv3, 1));
+        for (int i = 0; i < 10; i++) {
+            int64_t tf = 1000 + i;
+            float vf = (float)i;
+            OK(tsdbc_spool_write(sp, "lww.filler", &tf, &vf, 1));
+        }
+        tsdbc_spool_close(sp);
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        tsdbc_spool_stats st;
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.drained_records == 13 && st.queued_records == 0);
+        tsdbc_spool_close(sp);
+
+        tsdbc *c = NULL;
+        OK(connect_local(s.port, &c));
+        tsdb_sid id;
+        OK(tsdbc_series(c, "lww.path", 0, &id));
+        tsdb_points pts = {0};
+        OK(tsdbc_query_points(c, id, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+        CHECK(pts.n == 1 && pts.ts[0] == 100 && pts.values[0] == 3.0f);
+        free(pts.ts);
+        free(pts.values);
+        tsdbc_close(c);
+        srv_stop(&s);
+    }
+
+    printf("PASS: test_batch_mixed_valid_and_rejected_and_cursor_recovery\n");
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_spool", 120);
@@ -922,6 +2278,11 @@ int main(int argc, char **argv)
     test_permanent_error_rejection_and_lock_and_validation(root);
     test_multithreaded_writers(root);
     test_failed_rotation_recovers(root);
+    test_compression_ratios_and_batch_spill(root);
+    test_compressed_policies_and_rotation(root);
+    test_server_corrupt_error_does_not_drop_segment(root);
+    test_corrupt_compressed_payload_valid_crc(root);
+    test_batch_mixed_valid_and_rejected_and_cursor_recovery(root);
 
     rm_rf(root);
     if (failures) {

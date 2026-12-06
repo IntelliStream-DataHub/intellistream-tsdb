@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package ai.intellistream.tsdb;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -21,6 +22,7 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -33,12 +35,14 @@ import java.util.zip.CRC32C;
  * Opt-in store-and-forward offline write queue (disk spool) for the Java client.
  *
  * <p>Writes append without blocking on the network to a bounded in-memory ring and spill in FIFO order to
- * CRC32C-framed segment files in {@link SpoolOptions#spoolDir()}. A background drainer thread connects to
- * {@code nodes}, resolves series names on every fresh connection (never relying on stale session state), and
- * drains queued writes in order (safe under tsdb's last-write-wins semantics).
+ * CRC32C-framed, ZSTD-compressed segment files in {@link SpoolOptions#spoolDir()}. A background drainer
+ * thread connects to {@code nodes}, resolves series names on every fresh connection (never relying on stale
+ * session state), and drains queued writes in order (safe under tsdb's last-write-wins semantics).
  *
- * <p>The on-disk format is identical across the C, Rust, Python, and Java clients. Thread-safe: multiple
- * threads may call {@code write}, {@link #flush}, and {@link #stats} concurrently.
+ * <p>The on-disk format (uncompressed, {@code FLAG_PACKED} single-series, and {@code FLAG_BATCH} multi-series
+ * spill frames with delta-of-delta timestamps, XOR/delta byte-plane values, and ZSTD) is identical across the
+ * C, Rust, Python, and Java clients. Thread-safe: multiple threads may call {@code write}, {@link #flush}, and
+ * {@link #stats} concurrently.
  */
 public final class TsdbSpool implements AutoCloseable {
     private static final byte[] SEG_MAGIC = "TSDBSPL1".getBytes(StandardCharsets.US_ASCII);
@@ -46,9 +50,15 @@ public final class TsdbSpool implements AutoCloseable {
     private static final int SEG_HDR_LEN = 16;
     private static final int FRAME_HDR_LEN = 8;
     private static final int PAYLOAD_HDR_LEN = 20;
+    private static final int BATCH_SER_HDR_LEN = 20;
     private static final int CUR_LEN = 24;
     private static final int FLAG_VALID = 0x01;
+    private static final int FLAG_PACKED = 0x02;
+    private static final int FLAG_BATCH = 0x04;
+    private static final int FLAGS_MASK = 0x07;
     private static final int MAX_RECORD_PAYLOAD = 64 << 20;
+    private static final int MAX_RAW_PAYLOAD = 128 << 20;
+    private static final int MAX_BATCH_RAW_BYTES = 16 << 20;
     private static final long MIN_SEG_BYTES = 4096L;
     private static final long AUTO_SEG_MIN = 64L << 10;
     private static final long AUTO_SEG_MAX = 16L << 20;
@@ -134,34 +144,46 @@ public final class TsdbSpool implements AutoCloseable {
         }
     }
 
-    private static final class ParsedPayload {
+    private static final class ParsedHeader {
         final long seq;
         final ValueType type;
-        final boolean hasValid;
+        final int flags;
         final String name;
         final String path;
-        final int rowCount;
-        final int tsOff;
-        final int valsOff;
-        final int validOff;
+        final int rowCount; // for FLAG_BATCH: origRecords
+        final int bodyOff;
         final byte[] payload;
 
-        ParsedPayload(long seq, ValueType type, boolean hasValid, String name, String path, int rowCount,
-                int tsOff, int valsOff, int validOff, byte[] payload) {
+        ParsedHeader(long seq, ValueType type, int flags, String name, String path, int rowCount, int bodyOff,
+                byte[] payload) {
             this.seq = seq;
             this.type = type;
-            this.hasValid = hasValid;
+            this.flags = flags;
             this.name = name;
             this.path = path;
             this.rowCount = rowCount;
-            this.tsOff = tsOff;
-            this.valsOff = valsOff;
-            this.validOff = validOff;
+            this.bodyOff = bodyOff;
             this.payload = payload;
         }
 
-        boolean sameSeries(ParsedPayload other) {
+        long origRecords() {
+            return (flags & FLAG_BATCH) != 0 ? (rowCount & 0xffffffffL) : 1L;
+        }
+
+        boolean sameSeries(ParsedHeader other) {
             return type == other.type && name.equals(other.name) && path.equals(other.path);
+        }
+    }
+
+    private static final class UnpackedRows {
+        final long[] ts;
+        final byte[] valsLe;
+        final byte[] valid; // null if no bitmap
+
+        UnpackedRows(long[] ts, byte[] valsLe, byte[] valid) {
+            this.ts = ts;
+            this.valsLe = valsLe;
+            this.valid = valid;
         }
     }
 
@@ -298,7 +320,7 @@ public final class TsdbSpool implements AutoCloseable {
                 throw new IllegalArgumentException("timestamp Long.MAX_VALUE is reserved");
         }
 
-        byte[] frame = encodeFrameUnseq(nameBytes, pathBytes, timestamps, values);
+        byte[] frame = encodeFrameUnseq(nameBytes, pathBytes, timestamps, values, compression);
         long flen = frame.length;
         if (flen > maxBytes) {
             throw new TsdbException(Status.ERR_INVALID,
@@ -309,6 +331,10 @@ public final class TsdbSpool implements AutoCloseable {
         try {
             if (closed)
                 throw new TsdbException(Status.ERR_STOPPED, "spool is closed", null);
+
+            if (!ring.isEmpty() && (memBytes + flen > memLimit || memBytes + diskBytes + flen > maxBytes)) {
+                spillRingToDiskLocked(false);
+            }
 
             if (fullPolicy == SpoolPolicy.BLOCK) {
                 while (!closed && memBytes + diskBytes + flen > maxBytes) {
@@ -332,13 +358,13 @@ public final class TsdbSpool implements AutoCloseable {
             stampFrameSeq(frame, seq);
 
             boolean wasEmpty = (queuedRecords == 0);
-            if (segs.isEmpty() && memLimit > 0 && memBytes + flen <= memLimit) {
+            if (memLimit > 0 && memBytes + flen <= memLimit) {
                 ring.addLast(new MemRec(seq, frame));
                 memBytes += flen;
             } else {
                 if (!ring.isEmpty())
                     spillRingToDiskLocked(false);
-                appendFrameToDiskLocked(frame);
+                appendFrameToDiskLocked(frame, 1L);
             }
 
             queuedRecords++;
@@ -496,7 +522,7 @@ public final class TsdbSpool implements AutoCloseable {
         }
     }
 
-    // ------------------------------------------------------------------ CRC32C & framing
+    // ------------------------------------------------------------------ CRC32C & LE helpers
 
     static int crc32c(byte[] data, int off, int len) {
         CRC32C c = new CRC32C();
@@ -550,7 +576,238 @@ public final class TsdbSpool implements AutoCloseable {
         putIntLe(b, o + 4, (int) (v >>> 32));
     }
 
-    private static byte[] encodeFrameUnseq(byte[] nameBytes, byte[] pathBytes, long[] ts, Column col)
+    private static long origRecordsFromHdr28(byte[] hdr28) {
+        int flags = hdr28[FRAME_HDR_LEN + 9] & 0xff;
+        long rc = getIntLe(hdr28, FRAME_HDR_LEN + 16) & 0xffffffffL;
+        return (flags & FLAG_BATCH) != 0 ? rc : 1L;
+    }
+
+    // ------------------------------------------------------------------ time-series reshape / unshape
+
+    private static long zigzagEnc(long u) {
+        return (u << 1) ^ (u >> 63);
+    }
+
+    private static long zigzagDec(long z) {
+        return (z >>> 1) ^ -(z & 1L);
+    }
+
+    private static int putVarint(byte[] dst, int o, long x) {
+        while ((x & ~0x7fL) != 0L) {
+            dst[o++] = (byte) ((x & 0x7fL) | 0x80L);
+            x >>>= 7;
+        }
+        dst[o++] = (byte) x;
+        return o;
+    }
+
+    private static long reshapeMin(int n, ValueType vt, boolean hasValid) {
+        return (long) n * (1 + vt.width) + (hasValid ? ((long) n + 7L) / 8L : 0L);
+    }
+
+    private static long reshapeBound(int n, ValueType vt, boolean hasValid) {
+        return (long) n * (10 + vt.width) + (hasValid ? ((long) n + 7L) / 8L : 0L);
+    }
+
+    private static int reshapeFromLe(int n, ValueType vt, long[] ts, byte[] valsLe, byte[] valid, byte[] out) {
+        int o = 0;
+        long prevTs = 0L;
+        long prevDelta = 0L;
+        for (int i = 0; i < n; i++) {
+            long t = ts[i];
+            long d = t - prevTs;
+            long dd = d - prevDelta;
+            o = putVarint(out, o, zigzagEnc(dd));
+            prevTs = t;
+            prevDelta = d;
+        }
+
+        switch (vt) {
+            case FLOAT32, STATE -> {
+                int prev = 0;
+                for (int i = 0; i < n; i++) {
+                    int x = getIntLe(valsLe, i * 4);
+                    int d = x ^ prev;
+                    prev = x;
+                    out[o + i] = (byte) (d & 0xff);
+                    out[o + n + i] = (byte) ((d >>> 8) & 0xff);
+                    out[o + 2 * n + i] = (byte) ((d >>> 16) & 0xff);
+                    out[o + 3 * n + i] = (byte) ((d >>> 24) & 0xff);
+                }
+                o += n * 4;
+            }
+            case FLOAT64 -> {
+                long prev = 0L;
+                for (int i = 0; i < n; i++) {
+                    long x = getLongLe(valsLe, i * 8);
+                    long d = x ^ prev;
+                    prev = x;
+                    for (int p = 0; p < 8; p++)
+                        out[o + p * n + i] = (byte) ((d >>> (p * 8)) & 0xffL);
+                }
+                o += n * 8;
+            }
+            case INT64 -> {
+                long prev = 0L;
+                for (int i = 0; i < n; i++) {
+                    long x = getLongLe(valsLe, i * 8);
+                    long z = zigzagEnc(x - prev);
+                    prev = x;
+                    for (int p = 0; p < 8; p++)
+                        out[o + p * n + i] = (byte) ((z >>> (p * 8)) & 0xffL);
+                }
+                o += n * 8;
+            }
+            case BOOL -> {
+                System.arraycopy(valsLe, 0, out, o, n);
+                o += n;
+            }
+        }
+
+        if (valid != null) {
+            int vb = (n + 7) >>> 3;
+            System.arraycopy(valid, 0, out, o, vb);
+            int rem = n & 7;
+            if (rem != 0)
+                out[o + vb - 1] &= (byte) ((1 << rem) - 1);
+            o += vb;
+        }
+        return o;
+    }
+
+    private static UnpackedRows unshapeToLe(byte[] src, int srcOff, int srcLen, int n, ValueType vt,
+            boolean hasValid) {
+        int pos = srcOff;
+        int end = srcOff + srcLen;
+        long[] ts = new long[n];
+        long prevTs = 0L;
+        long prevDelta = 0L;
+        for (int i = 0; i < n; i++) {
+            long z = 0L;
+            int shift = 0;
+            boolean done = false;
+            for (int k = 0; k < 10; k++) {
+                if (pos >= end)
+                    return null;
+                int b = src[pos++] & 0xff;
+                if (k == 9 && b > 1)
+                    return null;
+                z |= (long) (b & 0x7f) << shift;
+                if ((b & 0x80) == 0) {
+                    done = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if (!done)
+                return null;
+            long dd = zigzagDec(z);
+            long d = prevDelta + dd;
+            long t = prevTs + d;
+            ts[i] = t;
+            prevTs = t;
+            prevDelta = d;
+        }
+
+        long valBytesL = (long) n * vt.width;
+        int vb = hasValid ? ((n + 7) >>> 3) : 0;
+        if (valBytesL > Integer.MAX_VALUE || (long) pos + valBytesL + vb != end)
+            return null;
+        int valBytes = (int) valBytesL;
+        byte[] vals = new byte[valBytes];
+
+        switch (vt) {
+            case FLOAT32, STATE -> {
+                int prev = 0;
+                for (int i = 0; i < n; i++) {
+                    int d = (src[pos + i] & 0xff)
+                            | ((src[pos + n + i] & 0xff) << 8)
+                            | ((src[pos + 2 * n + i] & 0xff) << 16)
+                            | ((src[pos + 3 * n + i] & 0xff) << 24);
+                    int x = d ^ prev;
+                    prev = x;
+                    putIntLe(vals, i * 4, x);
+                }
+            }
+            case FLOAT64 -> {
+                long prev = 0L;
+                for (int i = 0; i < n; i++) {
+                    long d = 0L;
+                    for (int p = 0; p < 8; p++)
+                        d |= (long) (src[pos + p * n + i] & 0xff) << (p * 8);
+                    long x = d ^ prev;
+                    prev = x;
+                    putLongLe(vals, i * 8, x);
+                }
+            }
+            case INT64 -> {
+                long prev = 0L;
+                for (int i = 0; i < n; i++) {
+                    long z = 0L;
+                    for (int p = 0; p < 8; p++)
+                        z |= (long) (src[pos + p * n + i] & 0xff) << (p * 8);
+                    long x = prev + zigzagDec(z);
+                    prev = x;
+                    putLongLe(vals, i * 8, x);
+                }
+            }
+            case BOOL -> {
+                for (int i = 0; i < n; i++)
+                    vals[i] = (byte) (src[pos + i] != 0 ? 1 : 0);
+            }
+        }
+        pos += valBytes;
+
+        byte[] valid = null;
+        if (hasValid) {
+            valid = Arrays.copyOfRange(src, pos, pos + vb);
+            int rem = n & 7;
+            if (rem != 0)
+                valid[vb - 1] &= (byte) ((1 << rem) - 1);
+        }
+        return new UnpackedRows(ts, vals, valid);
+    }
+
+    // ------------------------------------------------------------------ record encoding / decoding
+
+    private static void writeColumnToLe(Column col, int n, byte[] out, int off) {
+        switch (col.type()) {
+            case FLOAT32 -> {
+                float[] a = col.floats;
+                for (int i = 0; i < n; i++)
+                    putIntLe(out, off + i * 4, Float.floatToRawIntBits(a[i]));
+            }
+            case FLOAT64 -> {
+                double[] a = col.doubles;
+                for (int i = 0; i < n; i++)
+                    putLongLe(out, off + i * 8, Double.doubleToRawLongBits(a[i]));
+            }
+            case INT64 -> {
+                long[] a = col.longs;
+                for (int i = 0; i < n; i++)
+                    putLongLe(out, off + i * 8, a[i]);
+            }
+            case BOOL -> {
+                boolean[] a = col.bools;
+                for (int i = 0; i < n; i++)
+                    out[off + i] = (byte) (a[i] ? 1 : 0);
+            }
+            case STATE -> {
+                int[] a = col.states;
+                for (int i = 0; i < n; i++)
+                    putIntLe(out, off + i * 4, a[i]);
+            }
+        }
+    }
+
+    private static void writeValidBitmap(BitSet nulls, int n, byte[] out, int off) {
+        for (int i = 0; i < n; i++) {
+            if (!nulls.get(i))
+                out[off + (i >>> 3)] |= (byte) (1 << (i & 7));
+        }
+    }
+
+    private static byte[] encodeFrameUnseq(byte[] nameBytes, byte[] pathBytes, long[] ts, Column col, int compression)
             throws TsdbException {
         int n = ts.length;
         ValueType vt = col.type();
@@ -558,16 +815,60 @@ public final class TsdbSpool implements AutoCloseable {
         long tsBytes = (long) n * 8L;
         long valBytes = (long) n * vt.width;
         long validBytes = hasValid ? ((long) n + 7L) / 8L : 0L;
-        long payloadLenL = (long) PAYLOAD_HDR_LEN + nameBytes.length + pathBytes.length + tsBytes + valBytes
-                + validBytes;
-        if (payloadLenL > MAX_RECORD_PAYLOAD)
+        long rawDataLen = tsBytes + valBytes + validBytes;
+        long payloadLenL = (long) PAYLOAD_HDR_LEN + nameBytes.length + pathBytes.length + rawDataLen;
+        if (rawDataLen > Integer.MAX_VALUE || payloadLenL > MAX_RECORD_PAYLOAD)
             throw new TsdbException(Status.ERR_INVALID, "record payload too large: " + payloadLenL, null);
+
+        byte[] valsLe = null;
+        byte[] valid = null;
+        if (compression != 0 && (n >= 4 || rawDataLen >= 64)) {
+            long bound = reshapeBound(n, vt, hasValid);
+            if (bound <= MAX_RAW_PAYLOAD) {
+                valsLe = new byte[(int) valBytes];
+                writeColumnToLe(col, n, valsLe, 0);
+                if (hasValid) {
+                    valid = new byte[(int) validBytes];
+                    writeValidBitmap(col.nulls, n, valid, 0);
+                }
+                byte[] shaped = new byte[(int) bound];
+                int slen = reshapeFromLe(n, vt, ts, valsLe, valid, shaped);
+                byte[] zbuf = Compressor.compressBlock(shaped, slen, compression);
+                if (zbuf != null && 4L + zbuf.length < rawDataLen) {
+                    long plenL = (long) PAYLOAD_HDR_LEN + nameBytes.length + pathBytes.length + 4L + zbuf.length;
+                    if (plenL <= MAX_RECORD_PAYLOAD) {
+                        int plen = (int) plenL;
+                        byte[] frame = new byte[FRAME_HDR_LEN + plen];
+                        putIntLe(frame, 0, plen);
+                        int p = FRAME_HDR_LEN;
+                        putLongLe(frame, p, 0L);
+                        frame[p + 8] = (byte) vt.code;
+                        frame[p + 9] = (byte) ((hasValid ? FLAG_VALID : 0) | FLAG_PACKED);
+                        putU16Le(frame, p + 10, nameBytes.length);
+                        putU16Le(frame, p + 12, pathBytes.length);
+                        putU16Le(frame, p + 14, 0);
+                        putIntLe(frame, p + 16, n);
+                        p += PAYLOAD_HDR_LEN;
+                        System.arraycopy(nameBytes, 0, frame, p, nameBytes.length);
+                        p += nameBytes.length;
+                        if (pathBytes.length > 0) {
+                            System.arraycopy(pathBytes, 0, frame, p, pathBytes.length);
+                            p += pathBytes.length;
+                        }
+                        putIntLe(frame, p, slen);
+                        System.arraycopy(zbuf, 0, frame, p + 4, zbuf.length);
+                        return frame;
+                    }
+                }
+            }
+        }
+
         int payloadLen = (int) payloadLenL;
 
         byte[] frame = new byte[FRAME_HDR_LEN + payloadLen];
         putIntLe(frame, 0, payloadLen);
         int p = FRAME_HDR_LEN;
-        putLongLe(frame, p, 0L); // seq placeholder
+        putLongLe(frame, p, 0L);
         frame[p + 8] = (byte) vt.code;
         frame[p + 9] = (byte) (hasValid ? FLAG_VALID : 0);
         putU16Le(frame, p + 10, nameBytes.length);
@@ -586,46 +887,17 @@ public final class TsdbSpool implements AutoCloseable {
             putLongLe(frame, p, ts[i]);
             p += 8;
         }
-        switch (vt) {
-            case FLOAT32 -> {
-                float[] a = col.floats;
-                for (int i = 0; i < n; i++) {
-                    putIntLe(frame, p, Float.floatToRawIntBits(a[i]));
-                    p += 4;
-                }
-            }
-            case FLOAT64 -> {
-                double[] a = col.doubles;
-                for (int i = 0; i < n; i++) {
-                    putLongLe(frame, p, Double.doubleToRawLongBits(a[i]));
-                    p += 8;
-                }
-            }
-            case INT64 -> {
-                long[] a = col.longs;
-                for (int i = 0; i < n; i++) {
-                    putLongLe(frame, p, a[i]);
-                    p += 8;
-                }
-            }
-            case BOOL -> {
-                boolean[] a = col.bools;
-                for (int i = 0; i < n; i++)
-                    frame[p++] = (byte) (a[i] ? 1 : 0);
-            }
-            case STATE -> {
-                int[] a = col.states;
-                for (int i = 0; i < n; i++) {
-                    putIntLe(frame, p, a[i]);
-                    p += 4;
-                }
-            }
+        if (valsLe != null) {
+            System.arraycopy(valsLe, 0, frame, p, valsLe.length);
+        } else {
+            writeColumnToLe(col, n, frame, p);
         }
+        p += (int) valBytes;
         if (hasValid) {
-            BitSet nulls = col.nulls;
-            for (int i = 0; i < n; i++) {
-                if (!nulls.get(i))
-                    frame[p + (i >>> 3)] |= (byte) (1 << (i & 7));
+            if (valid != null) {
+                System.arraycopy(valid, 0, frame, p, valid.length);
+            } else {
+                writeValidBitmap(col.nulls, n, frame, p);
             }
         }
         return frame;
@@ -638,45 +910,104 @@ public final class TsdbSpool implements AutoCloseable {
         putIntLe(frame, 4, crc);
     }
 
-    private static ParsedPayload parsePayload(byte[] payload) {
+    private static ParsedHeader parsePayloadHdr(byte[] payload) {
         if (payload.length < PAYLOAD_HDR_LEN)
             return null;
         long seq = getLongLe(payload, 0);
-        ValueType vt = ValueType.of(payload[8] & 0xff);
+        int vtCode = payload[8] & 0xff;
         int flags = payload[9] & 0xff;
         int nameLen = getU16Le(payload, 10);
         int pathLen = getU16Le(payload, 12);
         int reserved = getU16Le(payload, 14);
         long rowCountL = getIntLe(payload, 16) & 0xffffffffL;
 
-        if (seq <= 0 || vt == null || (flags & ~FLAG_VALID) != 0 || reserved != 0 || nameLen == 0
-                || rowCountL == 0 || rowCountL > Integer.MAX_VALUE)
+        if (seq <= 0 || (flags & ~FLAGS_MASK) != 0 || reserved != 0 || rowCountL == 0 || rowCountL > Integer.MAX_VALUE)
             return null;
         int rowCount = (int) rowCountL;
-        boolean hasValid = (flags & FLAG_VALID) != 0;
-        long tsBytes = rowCountL * 8L;
-        long valBytes = rowCountL * vt.width;
-        long validBytes = hasValid ? (rowCountL + 7L) / 8L : 0L;
-        long need = (long) PAYLOAD_HDR_LEN + nameLen + pathLen + tsBytes + valBytes + validBytes;
-        if (need != payload.length)
-            return null;
 
+        if ((flags & FLAG_BATCH) != 0) {
+            if (flags != FLAG_BATCH || vtCode != 0 || nameLen != 0 || pathLen != 0)
+                return null;
+            if (payload.length < PAYLOAD_HDR_LEN + 5)
+                return null;
+            long rawLenL = getIntLe(payload, PAYLOAD_HDR_LEN) & 0xffffffffL;
+            if (rawLenL < 4L || rawLenL > MAX_RAW_PAYLOAD)
+                return null;
+            return new ParsedHeader(seq, ValueType.FLOAT32, flags, "", "", rowCount, PAYLOAD_HDR_LEN, payload);
+        }
+
+        ValueType vt = ValueType.of(vtCode);
+        if (vt == null || nameLen == 0)
+            return null;
         int nameStart = PAYLOAD_HDR_LEN;
         int pathStart = nameStart + nameLen;
+        int bodyOff = pathStart + pathLen;
+        if (bodyOff > payload.length)
+            return null;
         for (int i = nameStart; i < pathStart; i++) {
             if (payload[i] == 0)
                 return null;
         }
-        int tsOff = pathStart + pathLen;
-        for (int i = pathStart; i < tsOff; i++) {
+        for (int i = pathStart; i < bodyOff; i++) {
             if (payload[i] == 0)
                 return null;
         }
+        int bodyLen = payload.length - bodyOff;
+        boolean hasValid = (flags & FLAG_VALID) != 0;
+
+        if ((flags & FLAG_PACKED) != 0) {
+            if (bodyLen < 5)
+                return null;
+            long rawLenL = getIntLe(payload, bodyOff) & 0xffffffffL;
+            long minLen = reshapeMin(rowCount, vt, hasValid);
+            long bound = reshapeBound(rowCount, vt, hasValid);
+            if (rawLenL == 0 || rawLenL > MAX_RAW_PAYLOAD || rawLenL < minLen || rawLenL > bound)
+                return null;
+        } else {
+            long tsBytes = rowCountL * 8L;
+            long valBytes = rowCountL * vt.width;
+            long validBytes = hasValid ? (rowCountL + 7L) / 8L : 0L;
+            if (tsBytes + valBytes + validBytes != bodyLen)
+                return null;
+        }
+
         String name = new String(payload, nameStart, nameLen, StandardCharsets.UTF_8);
         String path = pathLen > 0 ? new String(payload, pathStart, pathLen, StandardCharsets.UTF_8) : "";
-        int valsOff = (int) (tsOff + tsBytes);
-        int validOff = (int) (valsOff + valBytes);
-        return new ParsedPayload(seq, vt, hasValid, name, path, rowCount, tsOff, valsOff, validOff, payload);
+        return new ParsedHeader(seq, vt, flags, name, path, rowCount, bodyOff, payload);
+    }
+
+    /** Internal sentinel thrown only on genuine local spool decode/decompression corruption. */
+    @SuppressWarnings("serial")
+    private static final class LocalCorruptException extends Exception {
+        LocalCorruptException(String message) {
+            super(message);
+        }
+    }
+
+    private static UnpackedRows unpackSinglePayload(ParsedHeader h)
+            throws LocalCorruptException, Compressor.UnavailableException {
+        byte[] p = h.payload;
+        int n = h.rowCount;
+        boolean hasValid = (h.flags & FLAG_VALID) != 0;
+        if ((h.flags & FLAG_PACKED) != 0) {
+            int rawLen = getIntLe(p, h.bodyOff);
+            byte[] decomp = Compressor.decompressBlock(p, h.bodyOff + 4, p.length - h.bodyOff - 4, rawLen);
+            if (decomp == null)
+                throw new LocalCorruptException("corrupt zstd payload in single spool frame");
+            UnpackedRows u = unshapeToLe(decomp, 0, decomp.length, n, h.type, hasValid);
+            if (u == null)
+                throw new LocalCorruptException("corrupt reshaped payload in single spool frame");
+            return u;
+        }
+        int tsOff = h.bodyOff;
+        long[] ts = new long[n];
+        for (int i = 0; i < n; i++)
+            ts[i] = getLongLe(p, tsOff + i * 8);
+        int valsOff = tsOff + n * 8;
+        int valBytes = n * h.type.width;
+        byte[] vals = Arrays.copyOfRange(p, valsOff, valsOff + valBytes);
+        byte[] valid = hasValid ? Arrays.copyOfRange(p, valsOff + valBytes, p.length) : null;
+        return new UnpackedRows(ts, vals, valid);
     }
 
     // ------------------------------------------------------------------ disk segment helpers
@@ -787,8 +1118,6 @@ public final class TsdbSpool implements AutoCloseable {
     }
 
     private void createNewSegmentLocked() throws IOException {
-        // Create and initialize the new segment BEFORE closing writeChannel so a failure (e.g. ENOSPC)
-        // leaves the existing active segment handle intact and usable.
         long id = nextSegId;
         Path p = segPath(id);
         FileChannel ch = FileChannel.open(p, StandardOpenOption.CREATE, StandardOpenOption.READ,
@@ -816,7 +1145,7 @@ public final class TsdbSpool implements AutoCloseable {
             try {
                 writeChannel.force(true);
             } catch (IOException ignored) {
-                // best-effort sync of closed segment
+                // best-effort sync
             } finally {
                 try {
                     writeChannel.close();
@@ -857,7 +1186,7 @@ public final class TsdbSpool implements AutoCloseable {
         }
     }
 
-    private void appendFrameToDiskLocked(byte[] frame) throws IOException {
+    private void appendFrameToDiskLocked(byte[] frame, long origRecords) throws IOException {
         DiskSeg cur = segs.peekLast();
         if (cur == null || (cur.records > 0 && cur.writeOff + frame.length > segmentBytes)) {
             createNewSegmentLocked();
@@ -876,16 +1205,174 @@ public final class TsdbSpool implements AutoCloseable {
             throw e;
         }
         cur.writeOff += frame.length;
-        cur.records++;
+        cur.records += origRecords;
         diskBytes += frame.length;
     }
 
+    private static final class BatchFrameResult {
+        final byte[] frame;
+        final long origRecords;
+
+        BatchFrameResult(byte[] frame, long origRecords) {
+            this.frame = frame;
+            this.origRecords = origRecords;
+        }
+    }
+
+    private static final class SpillGroup {
+        final byte[] name;
+        final byte[] path;
+        final ValueType type;
+        boolean anyNulls;
+        int origRecords;
+        int totalRows;
+        final List<UnpackedRows> parts = new ArrayList<>();
+
+        SpillGroup(byte[] name, byte[] path, ValueType type) {
+            this.name = name;
+            this.path = path;
+            this.type = type;
+        }
+    }
+
+    private BatchFrameResult buildSpillBatchLocked() {
+        if (compression == 0 || ring.size() < 2)
+            return null;
+        long batchRawCapL = memLimit <= (MAX_BATCH_RAW_BYTES / 4L) ? memLimit * 4L : MAX_BATCH_RAW_BYTES;
+        int batchRawCap = (int) Math.max(4L << 20, Math.min(MAX_BATCH_RAW_BYTES, batchRawCapL));
+        long estRaw = 4L;
+        // Group strictly by series name (tsdb names are database-wide unique); fall back to raw FIFO
+        // frames if the same name appears with a differing path or type so last-write-wins is preserved.
+        Map<String, SpillGroup> grps = new LinkedHashMap<>();
+        long totalOrig = 0;
+
+        for (MemRec mr : ring) {
+            byte[] payload = Arrays.copyOfRange(mr.frame, FRAME_HDR_LEN, mr.frame.length);
+            ParsedHeader hdr = parsePayloadHdr(payload);
+            if (hdr == null || (hdr.flags & FLAG_BATCH) != 0)
+                return null;
+            byte[] nameBytes = hdr.name.getBytes(StandardCharsets.UTF_8);
+            byte[] pathBytes = hdr.path.getBytes(StandardCharsets.UTF_8);
+            estRaw += (long) BATCH_SER_HDR_LEN + nameBytes.length + pathBytes.length
+                    + (long) hdr.rowCount * (8 + hdr.type.width);
+            if (estRaw > batchRawCap)
+                return null;
+            UnpackedRows rows;
+            try {
+                rows = unpackSinglePayload(hdr);
+            } catch (LocalCorruptException | Compressor.UnavailableException e) {
+                return null;
+            }
+            SpillGroup g = grps.get(hdr.name);
+            if (g == null) {
+                g = new SpillGroup(nameBytes, pathBytes, hdr.type);
+                grps.put(hdr.name, g);
+            } else if (g.type != hdr.type || !Arrays.equals(g.path, pathBytes)) {
+                return null;
+            }
+            if ((long) g.totalRows + hdr.rowCount > Integer.MAX_VALUE)
+                return null;
+            g.parts.add(rows);
+            g.totalRows += hdr.rowCount;
+            g.origRecords++;
+            if (rows.valid != null)
+                g.anyNulls = true;
+            totalOrig++;
+        }
+        if (totalOrig == 0 || totalOrig > Integer.MAX_VALUE || grps.isEmpty())
+            return null;
+
+        ByteArrayOutputStream bodyOut = new ByteArrayOutputStream();
+        byte[] tmp4 = new byte[4];
+        putIntLe(tmp4, 0, grps.size());
+        bodyOut.write(tmp4, 0, 4);
+
+        byte[] sh = new byte[BATCH_SER_HDR_LEN];
+        for (SpillGroup g : grps.values()) {
+            int nrows = g.totalRows;
+            int w = g.type.width;
+            long[] tsAll = new long[nrows];
+            byte[] valsAll = new byte[nrows * w];
+            byte[] validAll = g.anyNulls ? new byte[(nrows + 7) >>> 3] : null;
+            int pos = 0;
+            for (UnpackedRows r : g.parts) {
+                int nr = r.ts.length;
+                System.arraycopy(r.ts, 0, tsAll, pos, nr);
+                System.arraycopy(r.valsLe, 0, valsAll, pos * w, nr * w);
+                if (g.anyNulls) {
+                    for (int i = 0; i < nr; i++) {
+                        boolean isV = r.valid == null || (((r.valid[i >>> 3] >>> (i & 7)) & 1) != 0);
+                        if (isV)
+                            validAll[(pos + i) >>> 3] |= (byte) (1 << ((pos + i) & 7));
+                    }
+                }
+                pos += nr;
+            }
+            long bound = reshapeBound(nrows, g.type, g.anyNulls);
+            if (bound > batchRawCap)
+                return null;
+            byte[] shaped = new byte[(int) bound];
+            int slen = reshapeFromLe(nrows, g.type, tsAll, valsAll, validAll, shaped);
+
+            sh[0] = (byte) g.type.code;
+            sh[1] = (byte) (g.anyNulls ? FLAG_VALID : 0);
+            putU16Le(sh, 2, g.name.length);
+            putU16Le(sh, 4, g.path.length);
+            putU16Le(sh, 6, 0);
+            putIntLe(sh, 8, g.origRecords);
+            putIntLe(sh, 12, nrows);
+            putIntLe(sh, 16, slen);
+            bodyOut.write(sh, 0, sh.length);
+            bodyOut.write(g.name, 0, g.name.length);
+            if (g.path.length > 0)
+                bodyOut.write(g.path, 0, g.path.length);
+            bodyOut.write(shaped, 0, slen);
+            if (bodyOut.size() > batchRawCap)
+                return null;
+        }
+
+        byte[] body = bodyOut.toByteArray();
+        int spillLevel = Math.min(compression, 3);
+        byte[] zbuf = Compressor.compressBlock(body, body.length, spillLevel);
+        if (zbuf == null)
+            return null;
+        long plenL = (long) PAYLOAD_HDR_LEN + 4L + zbuf.length;
+        long flenL = (long) FRAME_HDR_LEN + plenL;
+        if (plenL > MAX_RECORD_PAYLOAD || flenL >= memBytes || flenL > maxBytes)
+            return null;
+
+        long lastSeq = ring.peekLast().seq;
+        byte[] frame = new byte[(int) flenL];
+        putIntLe(frame, 0, (int) plenL);
+        int p = FRAME_HDR_LEN;
+        putLongLe(frame, p, lastSeq);
+        frame[p + 8] = 0;
+        frame[p + 9] = (byte) FLAG_BATCH;
+        putU16Le(frame, p + 10, 0);
+        putU16Le(frame, p + 12, 0);
+        putU16Le(frame, p + 14, 0);
+        putIntLe(frame, p + 16, (int) totalOrig);
+        putIntLe(frame, p + PAYLOAD_HDR_LEN, body.length);
+        System.arraycopy(zbuf, 0, frame, p + PAYLOAD_HDR_LEN + 4, zbuf.length);
+        stampFrameSeq(frame, lastSeq);
+        return new BatchFrameResult(frame, totalOrig);
+    }
+
     private void spillRingToDiskLocked(boolean forceFsync) throws IOException {
-        while (!ring.isEmpty()) {
-            MemRec r = ring.peekFirst();
-            appendFrameToDiskLocked(r.frame);
-            ring.pollFirst();
-            memBytes -= r.frame.length;
+        if (!ring.isEmpty()) {
+            BatchFrameResult bf = buildSpillBatchLocked();
+            if (bf != null) {
+                appendFrameToDiskLocked(bf.frame, bf.origRecords);
+                ring.clear();
+                memBytes = 0;
+            } else {
+                while (!ring.isEmpty()) {
+                    MemRec r = ring.peekFirst();
+                    appendFrameToDiskLocked(r.frame, 1L);
+                    ring.pollFirst();
+                    memBytes -= r.frame.length;
+                }
+            }
         }
         if (forceFsync && writeChannel != null) {
             writeChannel.force(true);
@@ -912,9 +1399,9 @@ public final class TsdbSpool implements AutoCloseable {
                 continue;
             }
             FileChannel ch = ensureReadChannelLocked();
-            byte[] hdr16 = new byte[FRAME_HDR_LEN + 8];
-            int got = ch != null ? readFullyAt(ch, hdr16, 0, hdr16.length, seg.readOff) : 0;
-            if (got != hdr16.length) {
+            byte[] hdr28 = new byte[FRAME_HDR_LEN + PAYLOAD_HDR_LEN];
+            int got = ch != null ? readFullyAt(ch, hdr28, 0, hdr28.length, seg.readOff) : 0;
+            if (got != hdr28.length) {
                 diskBytes -= segRem;
                 queuedRecords -= seg.records;
                 droppedRecords += seg.records;
@@ -923,14 +1410,15 @@ public final class TsdbSpool implements AutoCloseable {
                 unlinkOldestSegmentLocked();
                 continue;
             }
-            long plen = getIntLe(hdr16, 0) & 0xffffffffL;
-            long rseq = getLongLe(hdr16, FRAME_HDR_LEN);
+            long plen = getIntLe(hdr28, 0) & 0xffffffffL;
+            long rseq = getLongLe(hdr28, FRAME_HDR_LEN);
+            long rorig = Math.min(origRecordsFromHdr28(hdr28), seg.records);
             long flen = Math.min(FRAME_HDR_LEN + plen, segRem);
             seg.readOff += flen;
-            seg.records--;
+            seg.records -= rorig;
             diskBytes -= flen;
-            queuedRecords--;
-            droppedRecords++;
+            queuedRecords -= rorig;
+            droppedRecords += rorig;
             droppedBytes += flen;
             if (rseq > ackedSeq) {
                 ackedSeq = rseq;
@@ -1028,7 +1516,7 @@ public final class TsdbSpool implements AutoCloseable {
                         corruptFrames++;
                         break;
                     }
-                    ParsedPayload parsed = parsePayload(payload);
+                    ParsedHeader parsed = parsePayloadHdr(payload);
                     if (parsed == null) {
                         ch.truncate(off);
                         corruptFrames++;
@@ -1041,7 +1529,7 @@ public final class TsdbSpool implements AutoCloseable {
                         readOff = off + flen;
                     } else {
                         seenUnacked = true;
-                        validRecords++;
+                        validRecords += parsed.origRecords();
                     }
                     off += flen;
                 }
@@ -1113,17 +1601,17 @@ public final class TsdbSpool implements AutoCloseable {
     // ------------------------------------------------------------------ drainer batching & acking
 
     private static final class PeekResult {
-        final List<ParsedPayload> batch;
+        final List<ParsedHeader> batch;
         final int errorStatus;
 
-        PeekResult(List<ParsedPayload> batch, int errorStatus) {
+        PeekResult(List<ParsedHeader> batch, int errorStatus) {
             this.batch = batch;
             this.errorStatus = errorStatus;
         }
     }
 
-    private PeekResult peekBatchLocked() {
-        List<ParsedPayload> batch = new ArrayList<>();
+    private PeekResult peekFramesLocked() {
+        List<ParsedHeader> batch = new ArrayList<>();
         int totalRows = 0;
         int totalBytes = 0;
 
@@ -1171,9 +1659,15 @@ public final class TsdbSpool implements AutoCloseable {
                     return batch.isEmpty() ? new PeekResult(batch, Status.ERR_IO) : new PeekResult(batch, 0);
                 if (frameCrc32c(plen, payload, 0, plen) != wantCrc)
                     return batch.isEmpty() ? new PeekResult(batch, Status.ERR_CORRUPT) : new PeekResult(batch, 0);
-                ParsedPayload pr = parsePayload(payload);
+                ParsedHeader pr = parsePayloadHdr(payload);
                 if (pr == null)
                     return batch.isEmpty() ? new PeekResult(batch, Status.ERR_CORRUPT) : new PeekResult(batch, 0);
+                if ((pr.flags & FLAG_BATCH) != 0) {
+                    if (!batch.isEmpty())
+                        break;
+                    batch.add(pr);
+                    return new PeekResult(batch, 0);
+                }
                 if (!batch.isEmpty() && (!batch.get(0).sameSeries(pr) || totalRows + pr.rowCount > COALESCE_ROWS))
                     break;
                 batch.add(pr);
@@ -1189,7 +1683,7 @@ public final class TsdbSpool implements AutoCloseable {
                 if (!batch.isEmpty() && totalBytes + plen > COALESCE_BYTES)
                     break;
                 byte[] payload = Arrays.copyOfRange(mr.frame, FRAME_HDR_LEN, mr.frame.length);
-                ParsedPayload pr = parsePayload(payload);
+                ParsedHeader pr = parsePayloadHdr(payload);
                 if (pr == null)
                     return batch.isEmpty() ? new PeekResult(batch, Status.ERR_CORRUPT) : new PeekResult(batch, 0);
                 if (!batch.isEmpty() && (!batch.get(0).sameSeries(pr) || totalRows + pr.rowCount > COALESCE_ROWS))
@@ -1202,7 +1696,8 @@ public final class TsdbSpool implements AutoCloseable {
         return new PeekResult(batch, 0);
     }
 
-    private void ackUpToLocked(long upToSeq, boolean rejected) {
+    private void ackUpToLocked(long upToSeq, boolean rejected, boolean splitBatch, long batchDrained,
+            long batchRejected) {
         if (upToSeq > ackedSeq)
             ackedSeq = upToSeq;
         boolean unlinked = false;
@@ -1216,33 +1711,39 @@ public final class TsdbSpool implements AutoCloseable {
                 unlinked = true;
                 continue;
             }
-            byte[] hdr16 = new byte[FRAME_HDR_LEN + 8];
+            byte[] hdr28 = new byte[FRAME_HDR_LEN + PAYLOAD_HDR_LEN];
             int got;
             try {
                 FileChannel ch = ensureReadChannelLocked();
-                got = ch != null ? readFullyAt(ch, hdr16, 0, hdr16.length, seg.readOff) : 0;
+                got = ch != null ? readFullyAt(ch, hdr28, 0, hdr28.length, seg.readOff) : 0;
             } catch (IOException e) {
                 break;
             }
-            if (got != hdr16.length)
+            if (got != hdr28.length)
                 break;
-            long plen = getIntLe(hdr16, 0) & 0xffffffffL;
-            long rseq = getLongLe(hdr16, FRAME_HDR_LEN);
+            long plen = getIntLe(hdr28, 0) & 0xffffffffL;
+            long rseq = getLongLe(hdr28, FRAME_HDR_LEN);
             if (rseq > ackedSeq)
                 break;
+            long rorig = Math.min(origRecordsFromHdr28(hdr28), seg.records);
             long flen = Math.min(FRAME_HDR_LEN + plen, seg.writeOff - seg.readOff);
             seg.readOff += flen;
-            seg.records--;
+            seg.records -= rorig;
             diskBytes -= flen;
-            queuedRecords--;
-            if (rejected) {
-                rejectedRecords++;
+            queuedRecords -= rorig;
+            if (splitBatch && rseq == upToSeq && batchDrained + batchRejected == rorig) {
+                drainedRecords += batchDrained;
+                rejectedRecords += batchRejected;
+                if (batchDrained > 0)
+                    drainedBytes += flen;
+            } else if (rejected) {
+                rejectedRecords += rorig;
             } else {
-                drainedRecords++;
+                drainedRecords += rorig;
                 drainedBytes += flen;
             }
-            diskPopped++;
-            popped++;
+            diskPopped += rorig;
+            popped += rorig;
             if (seg.readOff >= seg.writeOff || seg.records == 0) {
                 unlinkOldestSegmentLocked();
                 unlinked = true;
@@ -1285,93 +1786,310 @@ public final class TsdbSpool implements AutoCloseable {
         }
     }
 
-    // ------------------------------------------------------------------ drainer loop
+    private void dropCorruptHeadLocked() {
+        if (!segs.isEmpty()) {
+            DiskSeg seg = segs.peekFirst();
+            long segRem = seg.writeOff - seg.readOff;
+            diskBytes -= segRem;
+            queuedRecords -= seg.records;
+            droppedRecords += seg.records;
+            droppedBytes += segRem;
+            corruptFrames++;
+            unlinkOldestSegmentLocked();
+            spaceCv.signalAll();
+            if (queuedRecords == 0)
+                flushCv.signalAll();
+        } else if (!ring.isEmpty()) {
+            MemRec r = ring.pollFirst();
+            long flen = r.frame.length;
+            memBytes -= flen;
+            queuedRecords--;
+            droppedRecords++;
+            droppedBytes += flen;
+            corruptFrames++;
+            if (r.seq > ackedSeq)
+                ackedSeq = r.seq;
+            spaceCv.signalAll();
+            flushCv.signalAll();
+        }
+    }
 
-    private static void sendBatch(TsdbClient conn, Map<SeriesKey, Long> cache, List<ParsedPayload> batch)
-            throws TsdbException {
-        ParsedPayload first = batch.get(0);
-        SeriesKey key = new SeriesKey(first.name, first.type, first.path);
+    /**
+     * Skips ONLY the single corrupt frame whose {@code seq == badSeq} after decompression/unshape failed
+     * outside {@code lock}. If concurrent DropOldest eviction already removed {@code badSeq}, this is a no-op
+     * so an unrelated valid segment or later valid frames in the same segment are never dropped.
+     */
+    private void skipCorruptFrameLocked(long badSeq) {
+        while (!segs.isEmpty()
+                && (segs.peekFirst().records == 0 || segs.peekFirst().readOff >= segs.peekFirst().writeOff)) {
+            unlinkOldestSegmentLocked();
+        }
+        if (!segs.isEmpty()) {
+            DiskSeg seg = segs.peekFirst();
+            byte[] hdr28 = new byte[FRAME_HDR_LEN + PAYLOAD_HDR_LEN];
+            int got;
+            try {
+                FileChannel ch = ensureReadChannelLocked();
+                got = ch != null ? readFullyAt(ch, hdr28, 0, hdr28.length, seg.readOff) : 0;
+            } catch (IOException e) {
+                return;
+            }
+            if (got != hdr28.length)
+                return;
+            long plen = getIntLe(hdr28, 0) & 0xffffffffL;
+            long rseq = getLongLe(hdr28, FRAME_HDR_LEN);
+            if (rseq != badSeq)
+                return;
+            long rorig = Math.min(origRecordsFromHdr28(hdr28), seg.records);
+            long flen = Math.min(FRAME_HDR_LEN + plen, seg.writeOff - seg.readOff);
+            seg.readOff += flen;
+            seg.records -= rorig;
+            diskBytes -= flen;
+            queuedRecords -= rorig;
+            droppedRecords += rorig;
+            droppedBytes += flen;
+            corruptFrames++;
+            if (rseq > ackedSeq)
+                ackedSeq = rseq;
+            boolean unlinked = false;
+            if (seg.readOff >= seg.writeOff || seg.records == 0) {
+                unlinkOldestSegmentLocked();
+                unlinked = true;
+            }
+            cursorDirty = true;
+            acksSinceCursor += rorig;
+            if (ackedSeq > persistedAckedSeq
+                    && (unlinked || segs.isEmpty() || acksSinceCursor >= CURSOR_EVERY)) {
+                try {
+                    writeCursor(ackedSeq);
+                    persistedAckedSeq = ackedSeq;
+                    acksSinceCursor = 0;
+                    cursorDirty = false;
+                } catch (IOException ignored) {
+                    // will retry next checkpoint
+                }
+            }
+            spaceCv.signalAll();
+            flushCv.signalAll();
+        } else if (!ring.isEmpty() && ring.peekFirst().seq == badSeq) {
+            MemRec r = ring.pollFirst();
+            long flen = r.frame.length;
+            memBytes -= flen;
+            queuedRecords--;
+            droppedRecords++;
+            droppedBytes += flen;
+            corruptFrames++;
+            if (badSeq > ackedSeq)
+                ackedSeq = badSeq;
+            spaceCv.signalAll();
+            flushCv.signalAll();
+        }
+    }
+
+    // ------------------------------------------------------------------ drainer network send
+
+    private static void sendRows(TsdbClient conn, Map<SeriesKey, Long> cache, String name, String path, ValueType vt,
+            long[] ts, byte[] valsLe, byte[] valid) throws TsdbException {
+        SeriesKey key = new SeriesKey(name, vt, path);
         Long sidObj = cache.get(key);
         long sid;
         if (sidObj != null) {
             sid = sidObj;
         } else {
-            String pathArg = first.path.isEmpty() ? null : first.path;
-            sid = conn.seriesCreate(first.name, first.type, pathArg);
+            String pathArg = path.isEmpty() ? null : path;
+            sid = conn.seriesCreate(name, vt, pathArg);
             cache.put(key, sid);
         }
 
-        int totalRows = 0;
-        boolean anyNulls = false;
-        for (ParsedPayload r : batch) {
-            totalRows += r.rowCount;
-            if (r.hasValid)
-                anyNulls = true;
+        int n = ts.length;
+        BitSet nulls = null;
+        if (valid != null) {
+            nulls = new BitSet(n);
+            for (int i = 0; i < n; i++) {
+                boolean isV = ((valid[i >>> 3] >>> (i & 7)) & 1) != 0;
+                if (!isV)
+                    nulls.set(i);
+            }
+            if (nulls.isEmpty())
+                nulls = null;
         }
 
-        long[] tsAll = new long[totalRows];
-        BitSet nulls = anyNulls ? new BitSet(totalRows) : null;
+        if (vt == ValueType.FLOAT32 && nulls == null) {
+            float[] floats = new float[n];
+            for (int i = 0; i < n; i++)
+                floats[i] = Float.intBitsToFloat(getIntLe(valsLe, i * 4));
+            conn.insert(sid, ts, floats);
+            return;
+        }
 
-        float[] floats = first.type == ValueType.FLOAT32 ? new float[totalRows] : null;
-        double[] doubles = first.type == ValueType.FLOAT64 ? new double[totalRows] : null;
-        long[] longs = first.type == ValueType.INT64 ? new long[totalRows] : null;
-        boolean[] bools = first.type == ValueType.BOOL ? new boolean[totalRows] : null;
-        int[] states = first.type == ValueType.STATE ? new int[totalRows] : null;
+        Column col = switch (vt) {
+            case FLOAT32 -> {
+                float[] a = new float[n];
+                for (int i = 0; i < n; i++)
+                    a[i] = Float.intBitsToFloat(getIntLe(valsLe, i * 4));
+                yield Column.ofFloats(a);
+            }
+            case FLOAT64 -> {
+                double[] a = new double[n];
+                for (int i = 0; i < n; i++)
+                    a[i] = Double.longBitsToDouble(getLongLe(valsLe, i * 8));
+                yield Column.ofDoubles(a);
+            }
+            case INT64 -> {
+                long[] a = new long[n];
+                for (int i = 0; i < n; i++)
+                    a[i] = getLongLe(valsLe, i * 8);
+                yield Column.ofLongs(a);
+            }
+            case BOOL -> {
+                boolean[] a = new boolean[n];
+                for (int i = 0; i < n; i++)
+                    a[i] = valsLe[i] != 0;
+                yield Column.ofBools(a);
+            }
+            case STATE -> {
+                int[] a = new int[n];
+                for (int i = 0; i < n; i++)
+                    a[i] = getIntLe(valsLe, i * 4);
+                yield Column.ofStates(a);
+            }
+        };
+        if (nulls != null)
+            col = col.withNulls(nulls);
+        conn.insertSeriesValues(sid, ts, col);
+    }
+
+    private static void sendSingleFrames(TsdbClient conn, Map<SeriesKey, Long> cache, List<ParsedHeader> batch)
+            throws TsdbException, LocalCorruptException, Compressor.UnavailableException {
+        ParsedHeader first = batch.get(0);
+        int totalRows = 0;
+        boolean anyNulls = false;
+        for (ParsedHeader r : batch) {
+            totalRows += r.rowCount;
+            if ((r.flags & FLAG_VALID) != 0)
+                anyNulls = true;
+        }
+        int w = first.type.width;
+        long[] tsAll = new long[totalRows];
+        byte[] valsAll = new byte[totalRows * w];
+        byte[] validAll = anyNulls ? new byte[(totalRows + 7) >>> 3] : null;
 
         int pos = 0;
-        for (ParsedPayload r : batch) {
-            byte[] p = r.payload;
+        for (ParsedHeader r : batch) {
+            UnpackedRows u = unpackSinglePayload(r);
             int nr = r.rowCount;
-            for (int i = 0; i < nr; i++)
-                tsAll[pos + i] = getLongLe(p, r.tsOff + i * 8);
-
-            switch (first.type) {
-                case FLOAT32 -> {
-                    for (int i = 0; i < nr; i++)
-                        floats[pos + i] = Float.intBitsToFloat(getIntLe(p, r.valsOff + i * 4));
-                }
-                case FLOAT64 -> {
-                    for (int i = 0; i < nr; i++)
-                        doubles[pos + i] = Double.longBitsToDouble(getLongLe(p, r.valsOff + i * 8));
-                }
-                case INT64 -> {
-                    for (int i = 0; i < nr; i++)
-                        longs[pos + i] = getLongLe(p, r.valsOff + i * 8);
-                }
-                case BOOL -> {
-                    for (int i = 0; i < nr; i++)
-                        bools[pos + i] = p[r.valsOff + i] != 0;
-                }
-                case STATE -> {
-                    for (int i = 0; i < nr; i++)
-                        states[pos + i] = getIntLe(p, r.valsOff + i * 4);
-                }
-            }
-
-            if (anyNulls && r.hasValid) {
+            System.arraycopy(u.ts, 0, tsAll, pos, nr);
+            System.arraycopy(u.valsLe, 0, valsAll, pos * w, nr * w);
+            if (anyNulls) {
                 for (int i = 0; i < nr; i++) {
-                    boolean valid = ((p[r.validOff + (i >>> 3)] >>> (i & 7)) & 1) != 0;
-                    if (!valid)
-                        nulls.set(pos + i);
+                    boolean isV = u.valid == null || (((u.valid[i >>> 3] >>> (i & 7)) & 1) != 0);
+                    if (isV)
+                        validAll[(pos + i) >>> 3] |= (byte) (1 << ((pos + i) & 7));
                 }
             }
             pos += nr;
         }
+        sendRows(conn, cache, first.name, first.path, first.type, tsAll, valsAll, validAll);
+    }
 
-        if (first.type == ValueType.FLOAT32 && !anyNulls) {
-            conn.insert(sid, tsAll, floats);
-            return;
+    private static final class BatchDrainResult {
+        final long drained;
+        final long rejected;
+        final int lastPermCode;
+        final String lastPermMsg;
+
+        BatchDrainResult(long drained, long rejected, int lastPermCode, String lastPermMsg) {
+            this.drained = drained;
+            this.rejected = rejected;
+            this.lastPermCode = lastPermCode;
+            this.lastPermMsg = lastPermMsg;
         }
-        Column col = switch (first.type) {
-            case FLOAT32 -> Column.ofFloats(floats);
-            case FLOAT64 -> Column.ofDoubles(doubles);
-            case INT64 -> Column.ofLongs(longs);
-            case BOOL -> Column.ofBools(bools);
-            case STATE -> Column.ofStates(states);
-        };
-        if (anyNulls && !nulls.isEmpty())
-            col = col.withNulls(nulls);
-        conn.insertSeriesValues(sid, tsAll, col);
+    }
+
+    private static BatchDrainResult sendBatchFrame(TsdbClient conn, Map<SeriesKey, Long> cache, ParsedHeader frame)
+            throws TsdbException, LocalCorruptException, Compressor.UnavailableException {
+        byte[] p = frame.payload;
+        int rawLen = getIntLe(p, frame.bodyOff);
+        byte[] body = Compressor.decompressBlock(p, frame.bodyOff + 4, p.length - frame.bodyOff - 4, rawLen);
+        if (body == null || rawLen < 4)
+            throw new LocalCorruptException("corrupt compressed spool batch");
+        long nseriesL = getIntLe(body, 0) & 0xffffffffL;
+        if (nseriesL == 0 || nseriesL > Integer.MAX_VALUE)
+            throw new LocalCorruptException("invalid batch series count");
+        int nseries = (int) nseriesL;
+
+        // Pre-validate batch layout and reshape bounds before allocating or sending any series
+        int off = 4;
+        long sumOrig = 0;
+        for (int s = 0; s < nseries; s++) {
+            if (off + BATCH_SER_HDR_LEN > rawLen)
+                throw new LocalCorruptException("truncated batch header");
+            ValueType vt = ValueType.of(body[off] & 0xff);
+            int sf = body[off + 1] & 0xff;
+            int nlen = getU16Le(body, off + 2);
+            int plen = getU16Le(body, off + 4);
+            int resv = getU16Le(body, off + 6);
+            long origRecs = getIntLe(body, off + 8) & 0xffffffffL;
+            long nrows = getIntLe(body, off + 12) & 0xffffffffL;
+            long slen = getIntLe(body, off + 16) & 0xffffffffL;
+            if (vt == null || (sf & ~FLAG_VALID) != 0 || resv != 0 || nlen == 0 || origRecs == 0
+                    || nrows == 0 || nrows > Integer.MAX_VALUE || slen > Integer.MAX_VALUE)
+                throw new LocalCorruptException("invalid batch series header");
+            boolean hasValid = (sf & FLAG_VALID) != 0;
+            long minSlen = reshapeMin((int) nrows, vt, hasValid);
+            long maxSlen = reshapeBound((int) nrows, vt, hasValid);
+            if (slen < minSlen || slen > maxSlen)
+                throw new LocalCorruptException("batch series reshape length out of bounds");
+            long next = (long) off + BATCH_SER_HDR_LEN + nlen + plen + slen;
+            if (next > rawLen)
+                throw new LocalCorruptException("batch series exceeds rawLen");
+            for (int i = off + BATCH_SER_HDR_LEN; i < off + BATCH_SER_HDR_LEN + nlen + plen; i++) {
+                if (body[i] == 0)
+                    throw new LocalCorruptException("NUL in batch series name/path");
+            }
+            sumOrig += origRecs;
+            off = (int) next;
+        }
+        if (off != rawLen || sumOrig != frame.origRecords())
+            throw new LocalCorruptException("batch length/count mismatch");
+
+        long drained = 0;
+        long rejected = 0;
+        int lastPermCode = 0;
+        String lastPermMsg = null;
+        off = 4;
+        for (int s = 0; s < nseries; s++) {
+            ValueType vt = ValueType.of(body[off] & 0xff);
+            boolean hasValid = (body[off + 1] & FLAG_VALID) != 0;
+            int nlen = getU16Le(body, off + 2);
+            int plen = getU16Le(body, off + 4);
+            long origRecs = getIntLe(body, off + 8) & 0xffffffffL;
+            int nrows = getIntLe(body, off + 12);
+            int slen = getIntLe(body, off + 16);
+            int nmStart = off + BATCH_SER_HDR_LEN;
+            int ptStart = nmStart + nlen;
+            int sdStart = ptStart + plen;
+            String nm = new String(body, nmStart, nlen, StandardCharsets.UTF_8);
+            String pt = plen > 0 ? new String(body, ptStart, plen, StandardCharsets.UTF_8) : "";
+            off = sdStart + slen;
+
+            UnpackedRows u = unshapeToLe(body, sdStart, slen, nrows, vt, hasValid);
+            if (u == null)
+                throw new LocalCorruptException("corrupt reshaped series in batch");
+            try {
+                sendRows(conn, cache, nm, pt, vt, u.ts, u.valsLe, u.valid);
+                drained += origRecs;
+            } catch (TsdbException e) {
+                if (isPermanentRecordError(e)) {
+                    rejected += origRecs;
+                    lastPermCode = e.status();
+                    lastPermMsg = e.getMessage();
+                } else {
+                    throw e;
+                }
+            }
+        }
+        return new BatchDrainResult(drained, rejected, lastPermCode, lastPermMsg);
     }
 
     private static boolean isPermanentRecordError(TsdbException e) {
@@ -1440,20 +2158,9 @@ public final class TsdbSpool implements AutoCloseable {
                     }
                     if (closed)
                         return;
-                    peek = peekBatchLocked();
-                    if (peek.errorStatus == Status.ERR_CORRUPT && !segs.isEmpty()) {
-                        DiskSeg seg = segs.peekFirst();
-                        long segRem = seg.writeOff - seg.readOff;
-                        diskBytes -= segRem;
-                        queuedRecords -= seg.records;
-                        droppedRecords += seg.records;
-                        droppedBytes += segRem;
-                        corruptFrames++;
-                        unlinkOldestSegmentLocked();
-                        spaceCv.signalAll();
-                        if (queuedRecords == 0)
-                            flushCv.signalAll();
-                    }
+                    peek = peekFramesLocked();
+                    if (peek.errorStatus == Status.ERR_CORRUPT)
+                        dropCorruptHeadLocked();
                 } finally {
                     lock.unlock();
                 }
@@ -1497,19 +2204,165 @@ public final class TsdbSpool implements AutoCloseable {
                     }
                 }
 
-                List<ParsedPayload> batch = peek.batch;
+                List<ParsedHeader> batch = peek.batch;
+                if (batch.size() == 1 && (batch.get(0).flags & FLAG_BATCH) != 0) {
+                    try {
+                        BatchDrainResult res = sendBatchFrame(conn, cache, batch.get(0));
+                        long bseq = batch.get(0).seq;
+                        lock.lock();
+                        try {
+                            lastErrorCode = res.lastPermCode;
+                            lastError = res.lastPermMsg;
+                            ackUpToLocked(bseq, false, true, res.drained, res.rejected);
+                        } finally {
+                            lock.unlock();
+                        }
+                        backoffMs = initialBackoffMs;
+                        continue;
+                    } catch (LocalCorruptException e) {
+                        long bseq = batch.get(0).seq;
+                        lock.lock();
+                        try {
+                            skipCorruptFrameLocked(bseq);
+                        } finally {
+                            lock.unlock();
+                        }
+                        continue;
+                    } catch (Compressor.UnavailableException e) {
+                        lock.lock();
+                        try {
+                            lastErrorCode = Status.ERR_IO;
+                            lastError = e.getMessage();
+                        } finally {
+                            lock.unlock();
+                        }
+                        long wait = jitterBackoffMs(backoffMs, rng);
+                        backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+                        sleepBackoff(wait);
+                        continue;
+                    } catch (TsdbException e) {
+                        closeQuietly(conn);
+                        conn = null;
+                        cache.clear();
+                        lock.lock();
+                        try {
+                            connected = false;
+                            lastErrorCode = e.status();
+                            lastError = e.getMessage();
+                        } finally {
+                            lock.unlock();
+                        }
+                        long wait = jitterBackoffMs(backoffMs, rng);
+                        backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+                        sleepBackoff(wait);
+                        continue;
+                    }
+                }
+
                 try {
-                    sendBatch(conn, cache, batch);
+                    sendSingleFrames(conn, cache, batch);
                     long lastSeq = batch.get(batch.size() - 1).seq;
                     lock.lock();
                     try {
                         lastErrorCode = 0;
                         lastError = null;
-                        ackUpToLocked(lastSeq, false);
+                        ackUpToLocked(lastSeq, false, false, 0, 0);
                     } finally {
                         lock.unlock();
                     }
                     backoffMs = initialBackoffMs;
+                    continue;
+                } catch (LocalCorruptException e) {
+                    if (batch.size() == 1) {
+                        long seq = batch.get(0).seq;
+                        lock.lock();
+                        try {
+                            skipCorruptFrameLocked(seq);
+                        } finally {
+                            lock.unlock();
+                        }
+                        continue;
+                    }
+                    TsdbException transientErr = null;
+                    Compressor.UnavailableException unavailErr = null;
+                    for (ParsedHeader rec : batch) {
+                        try {
+                            sendSingleFrames(conn, cache, List.of(rec));
+                            lock.lock();
+                            try {
+                                lastErrorCode = 0;
+                                lastError = null;
+                                ackUpToLocked(rec.seq, false, false, 0, 0);
+                            } finally {
+                                lock.unlock();
+                            }
+                        } catch (LocalCorruptException lce) {
+                            lock.lock();
+                            try {
+                                skipCorruptFrameLocked(rec.seq);
+                            } finally {
+                                lock.unlock();
+                            }
+                        } catch (Compressor.UnavailableException ue) {
+                            unavailErr = ue;
+                            break;
+                        } catch (TsdbException ie) {
+                            if (isPermanentRecordError(ie)) {
+                                lock.lock();
+                                try {
+                                    lastErrorCode = ie.status();
+                                    lastError = ie.getMessage();
+                                    ackUpToLocked(rec.seq, true, false, 0, 0);
+                                } finally {
+                                    lock.unlock();
+                                }
+                            } else {
+                                transientErr = ie;
+                                break;
+                            }
+                        }
+                    }
+                    if (unavailErr != null) {
+                        lock.lock();
+                        try {
+                            lastErrorCode = Status.ERR_IO;
+                            lastError = unavailErr.getMessage();
+                        } finally {
+                            lock.unlock();
+                        }
+                        long wait = jitterBackoffMs(backoffMs, rng);
+                        backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+                        sleepBackoff(wait);
+                        continue;
+                    }
+                    if (transientErr == null)
+                        continue;
+                    closeQuietly(conn);
+                    conn = null;
+                    cache.clear();
+                    lock.lock();
+                    try {
+                        connected = false;
+                        lastErrorCode = transientErr.status();
+                        lastError = transientErr.getMessage();
+                    } finally {
+                        lock.unlock();
+                    }
+                    long wait = jitterBackoffMs(backoffMs, rng);
+                    backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+                    sleepBackoff(wait);
+                    continue;
+                } catch (Compressor.UnavailableException e) {
+                    lock.lock();
+                    try {
+                        lastErrorCode = Status.ERR_IO;
+                        lastError = e.getMessage();
+                    } finally {
+                        lock.unlock();
+                    }
+                    long wait = jitterBackoffMs(backoffMs, rng);
+                    backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+                    sleepBackoff(wait);
                     continue;
                 } catch (TsdbException e) {
                     if (isPermanentRecordError(e)) {
@@ -1519,31 +2372,42 @@ public final class TsdbSpool implements AutoCloseable {
                             try {
                                 lastErrorCode = e.status();
                                 lastError = e.getMessage();
-                                ackUpToLocked(seq, true);
+                                ackUpToLocked(seq, true, false, 0, 0);
                             } finally {
                                 lock.unlock();
                             }
                             continue;
                         }
                         TsdbException transientErr = null;
-                        for (ParsedPayload rec : batch) {
+                        Compressor.UnavailableException unavailErr = null;
+                        for (ParsedHeader rec : batch) {
                             try {
-                                sendBatch(conn, cache, List.of(rec));
+                                sendSingleFrames(conn, cache, List.of(rec));
                                 lock.lock();
                                 try {
                                     lastErrorCode = 0;
                                     lastError = null;
-                                    ackUpToLocked(rec.seq, false);
+                                    ackUpToLocked(rec.seq, false, false, 0, 0);
                                 } finally {
                                     lock.unlock();
                                 }
+                            } catch (LocalCorruptException lce) {
+                                lock.lock();
+                                try {
+                                    skipCorruptFrameLocked(rec.seq);
+                                } finally {
+                                    lock.unlock();
+                                }
+                            } catch (Compressor.UnavailableException ue) {
+                                unavailErr = ue;
+                                break;
                             } catch (TsdbException ie) {
                                 if (isPermanentRecordError(ie)) {
                                     lock.lock();
                                     try {
                                         lastErrorCode = ie.status();
                                         lastError = ie.getMessage();
-                                        ackUpToLocked(rec.seq, true);
+                                        ackUpToLocked(rec.seq, true, false, 0, 0);
                                     } finally {
                                         lock.unlock();
                                     }
@@ -1552,6 +2416,19 @@ public final class TsdbSpool implements AutoCloseable {
                                     break;
                                 }
                             }
+                        }
+                        if (unavailErr != null) {
+                            lock.lock();
+                            try {
+                                lastErrorCode = Status.ERR_IO;
+                                lastError = unavailErr.getMessage();
+                            } finally {
+                                lock.unlock();
+                            }
+                            long wait = jitterBackoffMs(backoffMs, rng);
+                            backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+                            sleepBackoff(wait);
+                            continue;
                         }
                         if (transientErr == null)
                             continue;
