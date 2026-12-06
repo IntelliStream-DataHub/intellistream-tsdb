@@ -20057,7 +20057,9 @@ static void scen_ecadd(void)
     uint8_t req[8], *reply = NULL;
     size_t len = 0, rl = cluster_volume_force_encode(num, ids[Cs], req);
     for (uint64_t t0 = now_ms(); (rc = admin(via, CLUSTER_OP_VOLUME_FORCE, req, rl, 1, &reply, &len)) != 0;
-         usleep(200000)) { /* refused while the group still has the killed leader UP */
+         usleep(200000)) { /* "try again" while the group still has the killed leader UP, and while a new Raft
+                             * leader has not applied an entry of its term (its record may still have Cs in the ISR:
+                             * forcestale) */
         if (rc != CLUSTER_ERR_STATE || now_ms() - t0 > 30000)
             die("force-leader of e42 to server %d: %s (%.*s)", Cs, cluster_strerror(rc), (int)len,
                 reply ? (const char *)reply : "");
@@ -20297,6 +20299,143 @@ static void scen_noowner(void)
     printf("  the old members returned: server %d %s, server %d %s (a cut below the applied end stops; a member that "
            "had not applied past the forced leader's start cuts and rejoins without the lost rows)\n",
            L, stopped[0] ? "stopped" : "rejoined", B, stopped[1] ? "stopped" : "rejoined");
+    stop_all();
+}
+
+static void hold_apply_file(int i, int on)
+{
+    char path[PATH_MAX + 96];
+    server_dir(i, path, sizeof path);
+    strcat(path, "/state/holdapply");
+    if (on) {
+        FILE *h = fopen(path, "w");
+        if (!h || fclose(h) != 0)
+            die("%s: %s", path, strerror(errno));
+    } else if (unlink(path) != 0 && errno != ENOENT) {
+        die("%s: %s", path, strerror(errno));
+    }
+}
+
+/* A new Raft leader's record is behind its log until it applies an entry of its own term: what the old leader
+ * committed reaches the others with its next append, so one killed before it is applied there only with the new
+ * leader's first entry. force-leader decided on that record (ecadd, 2026-12-06: "node 2 is not an up replica of
+ * volume 1 outside its ISR" from a leader elected an instant before, whose record still had the ISR from before the
+ * shrink). Here every server that survives keeps what its core hands it to apply (hold_apply_file) from before the
+ * cut on, so the new leader's record has the old ISR for as long as the hold lasts: force-leader must say "try again"
+ * (STATE) all that time, never refuse it, and go through once the hold is gone. */
+static void scen_forcestale(void)
+{
+    scenario("forcestale");
+    for (int i = 0; i < 3; i++)
+        penv[i] = "TSDB_REPLD_TEST=cutlinks";
+    for (int i = 0; i < 5; i++)
+        envs[i] = "hold_apply_file=1";
+    for (int i = 3; i < 5; i++) {
+        is_witness[i] = 1;
+        xargs[i] = "--peer-port 0";
+        char wdir[PATH_MAX + 80];
+        server_dir(i, wdir, sizeof wdir);
+        if (mkdir(wdir, 0755) != 0)
+            die("mkdir %s: %s", wdir, strerror(errno));
+    }
+    for (int i = 0; i < 5; i++)
+        start(i);
+    init_cluster(0, 600);
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned want = 5;
+    await_view(0, p_voters, &want, "five voters, two of them witnesses");
+    uint32_t num;
+    int rc;
+    if ((rc = vol_add(0, "nw", 3, &num)) != 0 || num != 1)
+        die("volume add nw: %s, number %" PRIu32, cluster_strerror(rc), num);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "nw", i, 1, 0);
+    struct meta_volume v;
+    if (!vol_rec(0, "nw", &v))
+        die("no record of nw");
+    int L = server_of(v.leader);
+    if (L < 0 || L > 2)
+        die("the leader of nw is node %u", v.leader);
+    /* the Raft leader dies with the ISR: server 0 made the group and nothing has moved it since */
+    int M = meta_leader_of(5);
+    if (M > 2)
+        die("the metadata group is led by witness %d, not by a data server", M);
+    int B = M != L ? M : (L + 2) % 3, Cs = 3 - L - B;
+    uint32_t old = v.leader;
+    int surv[3] = {Cs, 3, 4};
+    for (int k = 0; k < 3; k++) {
+        /* a witness may not have applied the volume's add yet: the data servers made the majority */
+        uint64_t t0 = now_ms();
+        struct meta_volume sv;
+        while (!vol_rec(surv[k], "nw", &sv)) {
+            if (now_ms() - t0 > 30000)
+                die("server %d has no record of nw after 30 s", surv[k]);
+            struct timespec w = {0, 50000000};
+            nanosleep(&w, NULL);
+        }
+        await_isr(surv[k], "nw", 3, 30000, "every replica of nw in the ISR, as each survivor's record has it");
+    }
+    for (int k = 0; k < 3; k++)
+        hold_apply_file(surv[k], 1);
+    cut_file(L, Cs, 1);
+    cut_file(Cs, L, 1);
+    await_isr(L, "nw", 2, 30000, "the cut replica out of the ISR");
+    if (!vol_rec(L, "nw", &v))
+        die("no record of nw");
+    uint64_t e0 = v.epoch;
+    for (int k = 0; k < 3; k++)
+        if (isr_of(surv[k], "nw", NULL) != 3)
+            die("server %d applied the ISR shrink while holding what it is handed to apply", surv[k]);
+    stop(L, SIGKILL);
+    stop(B, SIGKILL);
+    int Nl = -1;
+    for (uint64_t t0 = now_ms(); Nl < 0; usleep(50000)) {
+        for (int k = 0; k < 3 && Nl < 0; k++) {
+            struct view w;
+            view(surv[k], &w);
+            if (w.st.mode == CLUSTER_MODE_CORE && w.st.role == RAFT_LEADER)
+                Nl = surv[k];
+            view_free(&w);
+        }
+        if (Nl < 0 && now_ms() - t0 > 30000)
+            die("no survivor leads the metadata group 30 s after servers %d and %d were killed", L, B);
+    }
+    uint8_t req[8], *reply = NULL;
+    size_t len = 0, rl = cluster_volume_force_encode(num, ids[Cs], req);
+    int asked = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 2000; usleep(100000), asked++) {
+        rc = admin(Nl, CLUSTER_OP_VOLUME_FORCE, req, rl, 1, &reply, &len);
+        /* the text too: "an ISR member is up" is CLUSTER_ERR_STATE as well, and a leader whose hold failed would
+         * answer that from a record with the shrink applied */
+        static const char why[] = "has not applied an entry of its term";
+        if (rc != CLUSTER_ERR_STATE || !reply || !memmem(reply, len, why, sizeof why - 1) ||
+            isr_of(Nl, "nw", NULL) != 3)
+            die("force-leader of nw to server %d asked of a new Raft leader (server %d) that has applied nothing of "
+                "its term: %s (%.*s), not \"try again\"", Cs, Nl, cluster_strerror(rc), (int)len,
+                reply ? (const char *)reply : "");
+        if (!asked)
+            printf("  force-leader asked of the new Raft leader (server %d) before it applied its term: %.*s\n", Nl,
+                   (int)len, reply ? (const char *)reply : "");
+        free(reply);
+        reply = NULL;
+    }
+    for (int k = 0; k < 3; k++)
+        hold_apply_file(surv[k], 0);
+    for (uint64_t t0 = now_ms(); (rc = admin(Nl, CLUSTER_OP_VOLUME_FORCE, req, rl, 1, &reply, &len)) != 0;
+         usleep(200000)) { /* refused while the group still has the killed leader UP */
+        if (rc != CLUSTER_ERR_STATE || now_ms() - t0 > 30000)
+            die("force-leader of nw to server %d once applied: %s (%.*s)", Cs, cluster_strerror(rc), (int)len,
+                reply ? (const char *)reply : "");
+        free(reply);
+        reply = NULL;
+    }
+    free(reply);
+    struct meta_volume f;
+    if (await_promoted(Nl, "nw", old, e0, &f) != Cs)
+        die("after force-leader: nw led by node %u", f.leader);
+    printf("  %d answers \"try again\" while the new leader's record was behind its log; force-leader made server %d "
+           "leader at epoch %" PRIu64 " once it caught up\n", asked, Cs, f.epoch);
     stop_all();
 }
 
@@ -47778,7 +47917,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

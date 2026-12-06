@@ -1515,6 +1515,13 @@ static struct {
     int hold_raft;       /* TSDB_CLUSTER_TEST hold_raft_file=1: the Raft core is neither ticked nor given a message while
                           * <state-dir>/holdraft exists (heartbeats go on: test_cluster users widens a catch-up with it) */
     char holdraftfile[1100];
+    int hold_apply;      /* TSDB_CLUSTER_TEST hold_apply_file=1: the entries the core hands out to apply are kept, not
+                          * applied, while <state-dir>/holdapply exists (the log goes on: test_cluster forcestale makes
+                          * a new Raft leader whose state machine is behind its log with it) */
+    char holdapplyfile[1100];
+    raft_entry *held;    /* hold_apply: the batch kept, data copied (held_data), applied once the file is gone */
+    unsigned nheld;
+    uint8_t **held_data;
     int hold_copy;       /* TSDB_CLUSTER_TEST hold_copy_file=1: no new metadata copy is published while <state-dir>/holdcopy
                           * exists (test_cluster fwddepose: an entry node's copy names a leader deposed since) */
     char holdcopyfile[1100];
@@ -2011,6 +2018,8 @@ static void test_knobs(void)
             C.hold_opens = v != 0;
         else if (sscanf(p, "hold_raft_file=%llu", &v) == 1)
             C.hold_raft = v != 0;
+        else if (sscanf(p, "hold_apply_file=%llu", &v) == 1)
+            C.hold_apply = v != 0;
         else if (sscanf(p, "hold_copy_file=%llu", &v) == 1)
             C.hold_copy = v != 0;
         else if (sscanf(p, "copy_lag_ms=%llu", &v) == 1)
@@ -5079,9 +5088,60 @@ static void restore(const raft_action *a)
 
 static void ul_addr_refresh(int tick);
 
+/* TSDB_CLUSTER_TEST hold_apply_file: the core hands out no other batch until raft_applied, so one is kept at most */
+static int apply_held(void) { return C.hold_apply && access(C.holdapplyfile, F_OK) == 0; }
+
+static void held_keep(const raft_entry *es, unsigned n)
+{
+    C.held = calloc(n ? n : 1, sizeof *C.held);
+    C.held_data = calloc(n ? n : 1, sizeof *C.held_data);
+    if (!C.held || !C.held_data)
+        oom();
+    for (unsigned i = 0; i < n; i++) {
+        C.held[i] = es[i];
+        C.held_data[i] = malloc(es[i].len ? es[i].len : 1);
+        if (!C.held_data[i])
+            oom();
+        if (es[i].len)
+            memcpy(C.held_data[i], es[i].data, es[i].len);
+        C.held[i].data = C.held_data[i];
+    }
+    C.nheld = n;
+}
+
+static void held_drop(void)
+{
+    for (unsigned i = 0; i < C.nheld; i++)
+        free(C.held_data[i]);
+    free(C.held);
+    free(C.held_data);
+    C.held = NULL;
+    C.held_data = NULL;
+    C.nheld = 0;
+}
+
+static void held_release(void)
+{
+    raft_index last = 0;
+    for (unsigned i = 0; i < C.nheld; i++) {
+        const raft_entry *e = &C.held[i];
+        if (e->index != C.sm.applied + 1)
+            fail_stop("the core applies %" PRIu64 " after %" PRIu64, e->index, C.sm.applied);
+        apply_entry(&C.sm, 1, e->index, e->term, e->type, e->data, e->len);
+        last = e->index;
+    }
+    held_drop();
+    if (last) {
+        C.copy_dirty = 1;
+        raft_applied(C.r, last);
+    }
+}
+
 static void pump(void)
 {
     raft_action a;
+    if (C.nheld && C.r && !apply_held())
+        held_release();
     while (C.r && raft_next_action(C.r, &a)) {
         switch (a.type) {
         case RAFT_ACT_SAVE_HARD: {
@@ -5097,6 +5157,10 @@ static void pump(void)
         case RAFT_ACT_SEND: send_raft(&a.u.msg); break;
         case RAFT_ACT_APPLY: {
             raft_index last = 0;
+            if (a.u.apply.n && apply_held()) {
+                held_keep(a.u.apply.entries, a.u.apply.n);
+                break;
+            }
             for (unsigned i = 0; i < a.u.apply.n; i++) {
                 const raft_entry *e = &a.u.apply.entries[i];
                 if (e->index != C.sm.applied + 1)
@@ -5110,7 +5174,10 @@ static void pump(void)
             }
             break;
         }
-        case RAFT_ACT_RESTORE: restore(&a); break;
+        case RAFT_ACT_RESTORE:
+            held_drop(); /* hold_apply_file: the core starts from the snapshot, a held batch is behind it */
+            restore(&a);
+            break;
         case RAFT_ACT_STATE: {
             uint64_t now = iso_now_ns();
             if (a.u.state.role == RAFT_LEADER && C.role != RAFT_LEADER) {
@@ -5676,6 +5743,7 @@ static int log_fault(const char *fmt, ...)
 static void core_stop(struct meta_state *next)
 {
     dw_forget();
+    held_drop(); /* hold_apply_file: the batch was this core's */
     raft_free(C.r);
     C.r = NULL;
     raft_log_close(C.log);
@@ -7829,6 +7897,16 @@ static void admin_volume_force(struct conn *c, uint32_t reqid, struct rd *r)
         const char *lp = leader_peer();
         admin_reply(c->serial, reqid, C.sm.initialised || C.have_node ? CLUSTER_ERR_NOTLEADER : CLUSTER_ERR_STATE,
                     lp, strlen(lp));
+        return;
+    }
+    /* A new Raft leader's state machine may lack entries its log holds: what the old leader committed, followers
+     * learn with its next append, and one killed before it is applied here only with the first entry of this term.
+     * Until then the record says nothing current (the ISR before a shrink, a dead member still UP): a refusal from it
+     * would be wrong, and the operator is told to try again (test_cluster forcestale, ecadd). */
+    if (C.sm.applied_term != raft_get_term(C.r)) {
+        int n = snprintf(text, sizeof text, "the leader of the metadata group has not applied an entry of its term "
+                         "(%" PRIu64 ") yet: try again", (uint64_t)raft_get_term(C.r));
+        admin_reply(c->serial, reqid, CLUSTER_ERR_STATE, text, (size_t)n);
         return;
     }
     const struct meta_volume *v = meta_volume(&C.sm, number);
@@ -12109,6 +12187,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     snprintf(C.stallfile, sizeof C.stallfile, "%s/stall", C.metadir);
     snprintf(C.holdopensfile, sizeof C.holdopensfile, "%s/holdopens", C.metadir);
     snprintf(C.holdraftfile, sizeof C.holdraftfile, "%s/holdraft", C.metadir);
+    snprintf(C.holdapplyfile, sizeof C.holdapplyfile, "%s/holdapply", C.metadir);
     snprintf(C.holdcopyfile, sizeof C.holdcopyfile, "%s/holdcopy", C.metadir);
     snprintf(C.faildirsyncfile, sizeof C.faildirsyncfile, "%s/faildirsync", C.metadir);
     snprintf(C.stallloopfile, sizeof C.stallloopfile, "%s/stallloop", C.metadir);
@@ -12431,6 +12510,7 @@ void cluster_stop(void)
     for (size_t i = 0; i < C.nconns; i++)
         conn_free(C.conns[i]);
     free(C.conns);
+    held_drop(); /* hold_apply_file: a batch still held at the stop */
     if (C.r)
         raft_free(C.r);
     if (C.log)
