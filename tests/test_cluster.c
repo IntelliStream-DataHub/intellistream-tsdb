@@ -35583,9 +35583,12 @@ static void scen_placeclass(void)
  * pause spare S mid-fill (3 chunks) while settling 2 new days onto S. Arm CP_RETURN_SET on voters and pause V's fill.
  * Bring V back UP -> Raft leader proposes return STRIPE_SET and hits CP_RETURN_SET -> restart voter -> return STRIPE_SET
  * commits (V FILLING, prev=S). Verify S's partial fill chunks stay intact while V is FILLING (kills partialdelnow!),
- * old pre-outage days remain readable while V is FILLING with partial prev=S, unpause V -> V reaches WHOLE with all 10
- * pre-existing chunk inodes untouched and ONLY the 2 new days copied, MK_GC_RELEASE cleans S to 0 chunks, and all 12
- * days match twin oracle t42. */
+ * old pre-outage days remain readable while V is FILLING with partial prev=S, unpause V -> V reaches WHOLE with all
+ * pre-existing chunk inodes untouched and ONLY the objects of the 2 new days copied, MK_GC_RELEASE cleans S to 0
+ * chunks, and all 12 days match twin oracle t42. A day is one object or more: with --ec-settle-grace-s 0 its first
+ * batch can settle before ecw_write_days sends the second, which then settles as a further object of the key (E6),
+ * and an object below 4 cells has k' < 4 and fewer positions (E7), so it may leave V's position out. The test counts
+ * the listed objects whose geometry covers V's position (nvp before V stops, nnew while V was away), never the days. */
 static void scen_ecbackduring(void)
 {
     scenario("ecbackduring");
@@ -35712,10 +35715,15 @@ static void scen_ecbackduring(void)
     if (V < 0)
         die("ecbackduring: could not pick victim holder");
 
+    /* V holds one chunk of every object whose geometry covers vpos (E7: a small object has fewer positions). */
+    int nvp = ecb_ec_parts_for_pos(L, num, vpos, NULL);
+    if (nvp >= 32)
+        die("ecbackduring: %d chunks expected on V before stop, more than the scan holds", nvp);
     struct rec_chunk_ino before[32];
     int nbef = rec_scan_chunks(sdirs[V], num, before, 32, false);
-    if (nbef != nec)
-        die("ecbackduring: victim srv %d holds %d chunks before stop, want %d", V, nbef, nec);
+    if (nvp < 1 || nbef != nvp)
+        die("ecbackduring: victim srv %d (pos %" PRIu32 ") holds %d chunks before stop, want %d (of %d .ec parts)", V,
+            vpos, nbef, nvp, nec);
 
     char pause_s[PATH_MAX + 96], pause_v[PATH_MAX + 96], ret_arm[PATH_MAX + 96];
     snprintf(pause_s, sizeof pause_s, "%s/ecbackduring.pause_s", base);
@@ -35788,9 +35796,15 @@ static void scen_ecbackduring(void)
     for (uint64_t t0 = now_ms(); ecb_live_parts(L, num, live, sizeof live) != 0; usleep(200000))
         if (now_ms() - t0 > 60000)
             die("ecbackduring: live .part files remain after new days: %s", live);
+    /* No live .part is left and nothing more is written: the objects settled while V was away are final now. Only
+     * those whose geometry covers vpos put a chunk on S (and later on V). */
+    int nnew = ecb_ec_parts_for_pos(L, num, vpos, NULL) - nvp;
+    if (nnew < 1)
+        die("ecbackduring: no object covering pos %" PRIu32 " settled while V was away (.ec parts %d -> %d)", vpos, nec,
+            ecb_ec_parts(L, num));
     int n_s_partial = ecw_count_vol_chunks(sdirs[S], num);
-    if (n_s_partial < 3 + NEW_DAYS || !vol_rec(L, "e42", &e2) || e2.stripe_pos[vpos].state != META_STRIPE_FILLING)
-        die("ecbackduring: expected S FILLING with >= %d chunks (got %d, state %u)", 3 + NEW_DAYS, n_s_partial,
+    if (n_s_partial < 3 + nnew || !vol_rec(L, "e42", &e2) || e2.stripe_pos[vpos].state != META_STRIPE_FILLING)
+        die("ecbackduring: expected S FILLING with >= %d chunks (got %d, state %u)", 3 + nnew, n_s_partial,
             e2.stripe_pos[vpos].state);
 
     /* Arm CP_RETURN_SET and restart V (with V's own fill paused at 0 so V stays FILLING while we check S). */
@@ -35872,7 +35886,7 @@ static void scen_ecbackduring(void)
             die("ecbackduring: mid-return read day %d mismatch (rc=%s, %" PRIu64 "/%" PRIu64 ")", d, ers(rc), a.n, b.n);
     }
 
-    /* Unpause V (and S) -> V copies ONLY the 2 new days from S, reaches WHOLE, and MK_GC_RELEASE cleans S to 0! */
+    /* Unpause V (and S) -> V copies ONLY the new days' objects from S, reaches WHOLE, MK_GC_RELEASE cleans S to 0. */
     unlink(pause_v);
     unlink(pause_s);
     for (uint64_t t0 = now_ms();; usleep(100000)) {
@@ -35880,14 +35894,17 @@ static void scen_ecbackduring(void)
             break;
         if (now_ms() - t0 > 60000)
             die("ecbackduring: returning V did not reach META_STRIPE_WHOLE within 60 s (state=%u, chunks=%d/%d)",
-                e3.stripe_pos[vpos].state, ecw_count_vol_chunks(sdirs[V], num), nec + NEW_DAYS);
+                e3.stripe_pos[vpos].state, ecw_count_vol_chunks(sdirs[V], num), nbef + nnew);
     }
 
-    /* Verify every pre-existing chunk on V kept its exact original inode (only the 2 new days were written). */
+    /* Verify every pre-existing chunk on V kept its exact original inode (only the new days' objects were written). */
     struct rec_chunk_ino after[32];
+    if (nbef + nnew >= 32)
+        die("ecbackduring: %d chunks expected on V, more than the scan holds", nbef + nnew);
     int naft = rec_scan_chunks(sdirs[V], num, after, 32, true);
-    if (naft != nbef + NEW_DAYS)
-        die("ecbackduring: V holds %d chunks after WHOLE, expected %d", naft, nbef + NEW_DAYS);
+    if (naft != nbef + nnew)
+        die("ecbackduring: V holds %d chunks after WHOLE, expected %d (%d before, %d objects settled while away)", naft,
+            nbef + nnew, nbef, nnew);
     int new_found = 0;
     for (int i = 0; i < naft; i++) {
         int old_idx = -1;
@@ -35904,8 +35921,8 @@ static void scen_ecbackduring(void)
             new_found++;
         }
     }
-    if (new_found != NEW_DAYS)
-        die("ecbackduring: found %d new chunks on V, expected %d", new_found, NEW_DAYS);
+    if (new_found != nnew)
+        die("ecbackduring: found %d new chunks on V, expected %d", new_found, nnew);
 
     /* Wait for committed MK_GC_RELEASE to clean S's partial fill chunks to 0. */
     for (uint64_t t0 = now_ms(); ecw_count_vol_chunks(sdirs[S], num) != 0; usleep(100000))
@@ -35930,9 +35947,9 @@ static void scen_ecbackduring(void)
     epoll_after_two = 0;
     stop_all();
     printf("  ecbackduring: 4+2 on 7 -> V (srv %d, pos %" PRIu32 ") returned during S (srv %d) fill; hit CP_RETURN_SET, "
-           "S kept %d partial chunks while V FILLING, V kept all %d original chunk inodes + copied ONLY %d new days, "
-           "MK_GC cleaned S to 0, all %d days matched oracle\n",
-           V, vpos, S, n_s_partial, nbef, NEW_DAYS, INIT_DAYS + NEW_DAYS);
+           "S kept %d partial chunks while V FILLING, V kept all %d original chunk inodes + copied ONLY the %d objects "
+           "of %d new days, MK_GC cleaned S to 0, all %d days matched oracle\n",
+           V, vpos, S, n_s_partial, nbef, nnew, NEW_DAYS, INIT_DAYS + NEW_DAYS);
 #endif
 }
 
