@@ -355,7 +355,12 @@ static int damaged_want_leave_locked(struct rvol *rv)
 
 /* R12 (D7): on the volume leader, keeps every damaged follower out of ISR joins via repl_set_nojoin() and shrinks
  * one in-ISR damaged follower at a time through repl_leave() (respecting min_isr, unless planted mutant
- * youngleavebelow is active). Never interferes with an active replica move's repl_leave slot. */
+ * youngleavebelow is active). Never interferes with an active replica move's repl_leave slot.
+ * The join side keeps the same min_isr guard as the leave: while the ISR is below min_isr (a healthy member was away
+ * past isr_lag) a damaged follower may join, as it would have stayed had it been in the ISR. Kept out, it left the
+ * volume refusing every write for good: no healthy member to join, and r12-heal resets a damaged replica only while
+ * healthy ISR >= min_isr (test_cluster youngscrub, step 4b). Joins go one at a time, and once the ISR is back at
+ * min_isr the others are kept out again. */
 static void damaged_leader_sync_locked(struct rvol *rv)
 {
     if (rv->mode != M_WRITER || rv->failed || !rv->core || !repl_is_leader(rv->core))
@@ -369,7 +374,16 @@ static void damaged_leader_sync_locked(struct rvol *rv)
         if (pick_in < 0 && peer_in_isr_locked(rv, k))
             pick_in = k;
     }
-    repl_set_nojoin(rv->core, dmg_mask);
+    uint32_t min_isr = rv->rec.min_isr ? rv->rec.min_isr : 1;
+    int below = rv->rec.nisr < min_isr;
+    if (below && dmg_mask && !rv->dmg_below_said) {
+        say("volume %" PRIu32 ": ISR of %" PRIu32 " below min_isr %" PRIu32 ": damaged followers may join it",
+            rv->number, rv->rec.nisr, min_isr);
+        rv->dmg_below_said = 1;
+    } else if (!below) {
+        rv->dmg_below_said = 0;
+    }
+    repl_set_nojoin(rv->core, below ? 0 : dmg_mask);
 
     int move_active = 0;
     for (uint32_t k = 0; k < rv->rec.nrep && k < META_REPLICAS_MAX; k++)
@@ -389,7 +403,6 @@ static void damaged_leader_sync_locked(struct rvol *rv)
     if (lv >= 0 || pick_in < 0)
         return;
 
-    uint32_t min_isr = rv->rec.min_isr ? rv->rec.min_isr : 1;
     uint32_t leave_min = min_isr;
 #ifdef TSDB_TEST_HOOKS
     if (G.mutant == RM_YOUNGLB)
@@ -2906,6 +2919,10 @@ static void handle(struct rvol *rv, struct item *it)
         repl_recv(rv->core, &m);
         drain(rv);
         isr_meta(rv);
+        /* the damaged mask follows the new ISR at once: one join below min_isr must not leave nojoin open to a
+         * second damaged follower at the next tick's isr_check */
+        damaged_leader_sync_locked(rv);
+        drain(rv);
         if (applied == 2) {
             pthread_mutex_unlock(&rv->mu);
             repld_prune_links();
@@ -3335,7 +3352,7 @@ static void demote(struct rvol *rv)
     rv->isr_want = 0;
     rv->synced_rep = rv->held_commit = rv->epoch_pos = 0;
     rv->cstall_at = rv->cstall_ms = 0;
-    rv->cstall_said = rv->short_said = rv->snap_said = 0;
+    rv->cstall_said = rv->short_said = rv->snap_said = rv->dmg_below_said = 0;
     for (int i = 0; i < REPL_MAX_NODES; i++) {
         struct rpeer *p = &rv->peer[i];
         p->sent = p->want = p->sent_ms = p->acked = p->acked_ms = p->gen = p->wrote = p->wrote_ms = p->ahead_ms = 0;
@@ -3548,6 +3565,7 @@ static void *vol_main(void *arg)
             if (G.snap_ask)
                 rsnap_rebuild(rv); /* TSDB_REPLD_TEST=snapask */
             last_tick_ms = now;
+            damaged_leader_sync_locked(rv); /* before the tick: its isr_check reads the nojoin mask */
             repl_tick(rv->core);
             commit_watch(rv, now);
             next_tick += TICK_MS;
@@ -3578,7 +3596,6 @@ static void *vol_main(void *arg)
             }
             if (rv->mode == M_WRITER) {
                 full_sync_locked(rv);
-                damaged_leader_sync_locked(rv);
                 if (rv->floor_clamped) {
                     struct eng *udb = tsdb_cvol_ref(G.t, rv->number);
                     if (udb && eng_unsettle_hold_pos(udb) == 0) {

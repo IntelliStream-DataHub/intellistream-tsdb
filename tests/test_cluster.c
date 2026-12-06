@@ -27885,12 +27885,39 @@ static int node_in_isr(int srv, const char *vname, uint32_t node_id, uint32_t *n
     return 0;
 }
 
+static int ys_isr_has(const struct meta_volume *v, uint32_t node_id)
+{
+    for (uint32_t i = 0; i < v->nisr && i < META_REPLICAS_MAX; i++)
+        if (v->isr[i] == node_id)
+            return 1;
+    return 0;
+}
+
+/* youngscrub step 4b: the ISR {L, R1} that damaged R1 joined below min_isr 2, at version vj, holds: R1 never leaves it
+ * below min_isr and damaged R2a never joins it (the damaged mask is back once the ISR is at min_isr). */
+static void ys_isr_held(int L, uint64_t vj, int R1, uint32_t r1, uint32_t r2, const char *where)
+{
+    struct meta_volume v;
+    if (!vol_rec(L, "ys", &v))
+        die("youngscrub: no record of ys on server %d", L);
+    if (v.isr_version == vj)
+        return;
+    if (!ys_isr_has(&v, r1) || v.nisr < 2)
+        die("youngscrub: damaged follower %d left ISR below min_isr=2 %s (ISR version %" PRIu64 " -> %" PRIu64
+            ", nisr=%" PRIu32 ")", R1, where, vj, v.isr_version, v.nisr);
+    die("youngscrub: the ISR at min_isr 2 changed %s (version %" PRIu64 " -> %" PRIu64 ", nisr=%" PRIu32
+        ", damaged R2a in it: %d): a damaged follower left ISR below min_isr and joined again, or one joined above it",
+        where, vj, v.isr_version, v.nisr, ys_isr_has(&v, r2));
+}
+
 /* youngscrub (R12, r12-young; D4, D7, D10):
  * Part A (3 replicas, min_isr = 2):
  *   - Flip a granule payload byte on follower R1 -> scrubd detects damage, reports CL_HEALTH_DAMAGED in HBS_VOLUMES,
  *     /metrics (tsdb_cluster_volume_health=3, tsdb_young_scrub_*), and TOPOLOGY (DEGRADED/SUSPECT).
  *   - R1 asks to leave the ISR through the core; ISR drops 3 -> 2; writes continue on leader L.
  *   - v1/SCRUB persists damaged state; restarting R1 re-scrubs the damaged part first and stays DAMAGED & out of ISR.
+ *   - R2 away past isr_lag drops the ISR below min_isr: damaged R1 joins it (D7's guard on the join side); R2 back
+ *     with a vanished damaged part stays DAMAGED and out of the ISR, now at min_isr again.
  *   - Flip a granule payload byte on leader L -> leader reports CL_HEALTH_DAMAGED and keeps leading cleanly.
  * Part B (3 replicas, min_isr = 3):
  *   - Flip a granule payload byte on follower R1 -> reports CL_HEALTH_DAMAGED, stays in ISR (nisr == 3), logs clearly,
@@ -28064,6 +28091,36 @@ static void scen_youngscrub(void)
     server_dir(R2a, r2dir, sizeof r2dir);
     snprintf(r2scrub, sizeof r2scrub, "%s/v1/SCRUB", r2dir);
     stop(R2a, SIGTERM);
+    /* 4a'. R2a away past isr_lag: the ISR drops to {L}, below min_isr 2, and writes are refused. The only other
+     * member is damaged R1: it must join (the join keeps the leave's min_isr guard, D7), or the volume refuses every
+     * write for good (R2a comes back damaged as well, below). Waited for here, not left to how long R2a's restart
+     * takes: whether R2a was still in the ISR when it came back damaged was the dice of this step. */
+    for (t0 = now_ms();; usleep(50000)) {
+        if (!vol_rec(L, "ys", &v))
+            die("youngscrub: no record of ys on server %d", L);
+        if (!ys_isr_has(&v, ids[R2a]))
+            break;
+        if (now_ms() - t0 > 30000)
+            die("youngscrub: R2a (%d) down did not leave the ISR (nisr=%" PRIu32 ")", R2a, v.nisr);
+    }
+    /* With R2a out, the one ISR change honestly left is damaged R1 joining {L}; read as R2a was seen out, it may have
+     * joined already. Any further change (R1 leaving below min_isr, a join above it) is caught by ys_isr_held. */
+    if (v.nisr == 1) {
+        uint64_t v_drop = v.isr_version;
+        for (t0 = now_ms();; usleep(20000)) {
+            if (!vol_rec(L, "ys", &v))
+                die("youngscrub: no record of ys on server %d", L);
+            if (v.isr_version != v_drop)
+                break;
+            if (now_ms() - t0 > 30000)
+                die("youngscrub: damaged follower %d did not join an ISR below min_isr (nisr=%" PRIu32 ")", R1,
+                    v.nisr);
+        }
+    }
+    if (!ys_isr_has(&v, ids[R1]) || v.nisr != 2 || ys_isr_has(&v, ids[R2a]))
+        die("youngscrub: damaged follower %d left ISR below min_isr=2 after it joined (ISR version %" PRIu64
+            ", nisr=%" PRIu32 ")", R1, v.isr_version, v.nisr);
+    uint64_t v_join = v.isr_version;
     {
         const char *body = "tsdb-scrub 1\n"
                            "pass_start_s 1000\n"
@@ -28084,6 +28141,7 @@ static void scen_youngscrub(void)
             die("youngscrub: write end to %s", r2scrub);
         close(sfd);
     }
+    ys_isr_held(L, v_join, R1, ids[R1], ids[R2a], "before R2a's restart");
     start(R2a);
     mports[R2a] = th_mport;
     await_open_gen(0, "ys", R2a, 2, 0);
@@ -28101,8 +28159,9 @@ static void scen_youngscrub(void)
     if (!r2_kept_dmg)
         die("youngscrub: R2 cleared CL_HEALTH_DAMAGED after priority part vanished");
 
-    /* Confirm L accepts writes stably after R2a's restart before flipping L's part (avoids racing R2a's
-     * reconnect window; L MUST stay leader — a false depose of L fails the test immediately). */
+    /* R2a came back damaged to an ISR at min_isr ({L, R1}): it stays out, and R1 stays in. Confirm L accepts writes
+     * stably before flipping L's part (L MUST stay leader — a false depose of L fails the test immediately). */
+    ys_isr_held(L, v_join, R1, ids[R1], ids[R2a], "after R2a's restart");
     for (t0 = now_ms();; usleep(100000)) {
         if (vol_rec(0, "ys", &v) && v.leader != ids[L])
             die("youngscrub: leader %d was falsely deposed to node %" PRIu32 " after R2a restart", L, v.leader);
@@ -28116,6 +28175,27 @@ static void scen_youngscrub(void)
         tsdbc_close(c);
         c = client(L);
     }
+    /* R2a serving every row L holds (a replica read, TSDB_REPLICA_READS) has applied that write: a member the leader
+     * would join but for the damaged mask */
+    {
+        int want_rows = rows_of(c, id);
+        tsdbc *c2 = client(R2a);
+        for (t0 = now_ms();; usleep(50000)) {
+            nrows = 0;
+            int qrc = tsdbc_query_raw(c2, id, 0, INT64_MAX / 2, count_rows, NULL);
+            if (qrc == 0 && nrows == want_rows)
+                break;
+            if (now_ms() - t0 > 15000)
+                die("youngscrub: restarted R2a (%d) did not catch up (%d of %d rows: %s)", R2a, nrows, want_rows,
+                    ers(qrc));
+            if (qrc != 0) {
+                tsdbc_close(c2);
+                c2 = client(R2a);
+            }
+        }
+        tsdbc_close(c2);
+    }
+    ys_isr_held(L, v_join, R1, ids[R1], ids[R2a], "once R2a caught up");
 
     /* 5. Flip a granule byte on leader L: leader reports CL_HEALTH_DAMAGED and keeps leading cleanly. */
     char ldir[PATH_MAX + 80], lvdir[PATH_MAX + 128], lpname[128] = "";
@@ -28139,6 +28219,7 @@ static void scen_youngscrub(void)
         if ((rc = tsdbc_insert_series(c, id, &wts, &wv, 1)) != 0)
             die("youngscrub: damaged leader %d stopped taking writes: %s", L, ers(rc));
     }
+    ys_isr_held(L, v_join, R1, ids[R1], ids[R2a], "after the damaged leader's writes");
 
     tsdbc_close(c);
     stop_all();

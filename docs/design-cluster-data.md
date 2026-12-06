@@ -804,7 +804,10 @@ destroyed and the highest known log position whose unsettled writes cannot be ac
   drives `src/scrub.c` `eng_scrub_step` via `pread` (never the mmap, so EIO never raises `SIGBUS`), checking every
   granule checksum, index hash, footer hash, and `.ec` object record/trailer with no engine lock held across reads and
   advisory progress in `v<N>/SCRUB`. Damage calls `part_mark_payload`, marks the replica `CL_HEALTH_DAMAGED`, and leaves
-  the ISR only while remaining ISR `>= min_isr` (else stays and sets `tsdb_young_scrub_min_isr_held=1`). On the Raft
+  the ISR only while remaining ISR `>= min_isr` (else stays and sets `tsdb_young_scrub_min_isr_held=1`). The volume
+  leader keeps a damaged follower out of ISR joins under the same guard: while the ISR is below `min_isr` (a healthy
+  member away past `isr_lag`) a damaged follower may join, one at a time, else the volume would refuse every write
+  with nothing able to heal it (cheal needs healthy ISR `>= min_isr`; `test_cluster youngscrub` step 4b). On the Raft
   leader, `server/cheal.c` (`cheal_duty`, D8) heals `DAMAGED` replicas automatically — planned transfer via `ctransfer`
   if the damaged replica leads, then `REPLICA_RESET` once out of the ISR while healthy non-DAMAGED ISR `>= min_isr`
   (setting the old directory aside as `v<N>.lost-<rid>`, never deleted automatically, with 10 min per-volume cooldown

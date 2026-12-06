@@ -136,6 +136,7 @@ struct rvol {
     int full_pause_said; /* non-ISR replica logged catch-up pause for FULL (cleared once resumed) */
     int dmg_leave_said;  /* R12 D7: damaged follower logged its ISR-leave request */
     int dmg_minisr_said; /* R12 D7: damaged follower logged staying in ISR at min_isr */
+    int dmg_below_said;  /* R12 D7: leader logged letting damaged followers join an ISR below min_isr */
     _Atomic uint64_t full_refusals; /* R9 E30: writes refused with TSDB_WHY_FULL on this volume */
     int sync_said;       /* noclock's line, once */
     uint64_t sync_late;  /* synclate: a report op_synced held back for the next tick (0: none) */
