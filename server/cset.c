@@ -16,6 +16,9 @@
  * before r4-move, so test_cluster's set* scenarios write them, one per line ("add V NODE [REPLACES]", "remove V NODE",
  * "reset V NODE"), into <state-dir>/setop; the Raft leader proposes each line once, appends what it did to setop.out
  * ("OP V NODE: proposed|refused RID REASON") and removes the file. Whether the entry applied is the record's to say.
+ * The leader takes the file by renaming it to setop.taken before it reads it: a line written (by rename) after it
+ * read the last one stays for the next duty, where an unlink by name removed it unread. A writer renames the whole
+ * file into place, so the leader never reads one half written.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -115,9 +118,15 @@ void cset_admin(uint64_t conn, uint32_t reqid, const uint8_t *body, size_t n)
 
 void cset_setop_file(const char *path)
 {
-    FILE *f = fopen(path, "r");
-    if (!f)
+    char taken[1200];
+    snprintf(taken, sizeof taken, "%s.taken", path);
+    if (rename(path, taken) != 0)
         return;
+    FILE *f = fopen(taken, "r");
+    if (!f) {
+        unlink(taken);
+        return;
+    }
     char out[1200];
     snprintf(out, sizeof out, "%s.out", path);
     FILE *o = fopen(out, "a");
@@ -237,5 +246,5 @@ void cset_setop_file(const char *path)
         fsync(fileno(o));
         fclose(o);
     }
-    unlink(path);
+    unlink(taken);
 }

@@ -20462,11 +20462,14 @@ static void set_op(int nserv, const char *line, char *res, size_t rn)
     for (int i = 0; i < nserv; i++) {
         if (stopped[i] || !pids[i])
             continue;
-        char p[PATH_MAX + 96];
+        /* written aside and renamed: the Raft leader reads the file and unlinks it at any 100 ms duty, so a file
+         * it finds empty or half written loses the line (cset_setop_file) */
+        char p[PATH_MAX + 96], tmp[PATH_MAX + 104];
         server_dir(i, p, sizeof p);
         strcat(p, "/state/setop");
-        FILE *f = fopen(p, "w");
-        if (!f || fprintf(f, "%s\n", line) < 0 || fclose(f) != 0)
+        snprintf(tmp, sizeof tmp, "%s.tmp", p);
+        FILE *f = fopen(tmp, "w");
+        if (!f || fprintf(f, "%s\n", line) < 0 || fclose(f) != 0 || rename(tmp, p) != 0)
             die("%s: %s", p, strerror(errno));
     }
     uint64_t t0 = now_ms();
@@ -32307,6 +32310,20 @@ static int p_member_disks(const struct view *v, void *a)
     return mb->ndisks == w->ndisks && mb->role == w->role && meta_member_effective_cap(mb) == w->cap;
 }
 
+/* polls server metrics on port until key is there (within ms) and returns its value: for a metric that a thread
+ * publishes some time after the event the scenario waited for */
+static int64_t await_metric_i64(int port, char *buf, size_t n, const char *key, int ms, const char *what)
+{
+    int64_t v = -1;
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        metrics_get(port, buf, n);
+        if (metrics_find_i64(buf, key, &v))
+            return v;
+        if (now_ms() - t0 > (uint64_t)ms)
+            die("%s: no %s in %d ms", what, key + (key[0] == '\n'), ms);
+    }
+}
+
 static void scen_disks(void)
 {
     scenario("disks");
@@ -32538,9 +32555,11 @@ static void scen_disks(void)
         die("disks: missing known store not logged as DOWN");
     if (!log_has(1, "chunk store (missing): DOWN_MISSING"))
         die("disks: missing chunk disk did not keep a DOWN_MISSING slot in chunksrv");
-    metrics_get(mport1, mbuf, sizeof mbuf);
-    int64_t cst = -1;
-    if (!metrics_find_i64(mbuf, "\ntsdb_chunk_store_state{store=\"0\"} ", &cst) || cst != 1)
+    /* the chunk server publishes its stores (and the metric) only once it listens as a member, after the open
+     * logged the slot */
+    int64_t cst = await_metric_i64(mport1, mbuf, sizeof mbuf, "\ntsdb_chunk_store_state{store=\"0\"} ", 30000,
+                                   "disks: node 1's chunk server up with the missing store");
+    if (cst != 1)
         die("disks: expected tsdb_chunk_store_state{store=\"0\"} == 1 (DOWN_MISSING), got %" PRId64, cst);
     char id1b_hex[33], want_down[160];
     chunk_oid_hex(dm1b.store_id, id1b_hex);
@@ -32568,17 +32587,14 @@ static void scen_disks(void)
     {
         uint8_t states[3] = {META_STORE_DOWN, META_STORE_OUT, META_STORE_DESTROYED};
         for (int s = 0; s < 3; s++) {
-            int rl = leader_of(0);
-            if (rl < 0)
-                die("disks: no leader for store_state %u", (unsigned)states[s]);
-            char spath[PATH_MAX + 64];
-            server_dir(rl, spath, sizeof spath);
-            strcat(spath, "/state/setop");
-            FILE *sf = fopen(spath, "w");
-            if (!sf)
-                die("disks: write %s: %s", spath, strerror(errno));
-            fprintf(sf, "store_state %" PRIu32 " %s %u\n", ids[1], id1b_hex, (unsigned)states[s]);
-            fclose(sf);
+            /* through set_op: it waits until a Raft leader took the line. The store is DOWN before the first line
+             * (node 1 reports it so), so the DOWN state is seen at once; a next line written into the setop file
+             * while the leader still read the last one was lost with the file it unlinks (CI, 2026-12-06). */
+            char op[128], res[512];
+            snprintf(op, sizeof op, "store_state %" PRIu32 " %s %u", ids[1], id1b_hex, (unsigned)states[s]);
+            set_op(3, op, res, sizeof res);
+            if (!strstr(res, ": proposed"))
+                die("disks: setop \"%s\" not proposed: %s", op, res);
             int reached = 0;
             for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000 && !reached; usleep(100000)) {
                 view(1, &v);
@@ -32617,9 +32633,11 @@ static void scen_disks(void)
         start(0);
         mport0 = th_mport;
         await_view(2, p_member_state, &up0, "disks: node 0 restarted with replaced chunk disk");
-        metrics_get(mport0, mbuf, sizeof mbuf);
-        int64_t cst0 = -1, cst1 = -1;
-        if (!metrics_find_i64(mbuf, "\ntsdb_chunk_store_state{store=\"0\"} ", &cst0) || cst0 != 0)
+        /* every slot is published at once, when the chunk server listens */
+        int64_t cst0 = await_metric_i64(mport0, mbuf, sizeof mbuf, "\ntsdb_chunk_store_state{store=\"0\"} ", 30000,
+                                        "disks: node 0's chunk server up with the replaced disk"),
+                cst1 = -1;
+        if (cst0 != 0)
             die("disks: expected replaced chunk disk store=\"0\" == 0 (UP), got %" PRId64, cst0);
         if (metrics_find_i64(mbuf, "\ntsdb_chunk_store_state{store=\"1\"} ", &cst1))
             die("disks: replaced chunk disk leaked a second chunk store slot (store=\"1\"=%" PRId64 ")", cst1);
