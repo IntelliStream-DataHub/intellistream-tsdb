@@ -21,10 +21,13 @@
  *
  * Leader balance (D15, ctr_duty): leader_balance_s > 0, a volume led by another member than rep[0], rep[0] UP and in
  * the ISR without a break for leader_balance_s (from when this Raft leader saw it join, not from its last heartbeat),
- * no learner (a move), no promotion and no transfer of the volume: transferred back. At most one transfer per server
- * (as target or as old leader) and one start per second cluster-wide; after a failed transfer to a member none goes to
- * it for a backoff doubling from leader_balance_s up to BACKOFF_MAX_S. Never while the Raft leader is younger than its
- * lease (its view of who is UP is not yet its own).
+ * no learner (a move), no promotion and no transfer of the volume: transferred back. A break is any duty round in
+ * which this Raft leader sees rep[0] outside the ISR or not up (not UP, or not heard within node_timeout): a member
+ * whose heartbeats flap stays in the ISR (its data links work), and a hold counted from its ISR join alone sent the
+ * volume back to it in every healed window, after each failover that the next cut made (test_cluster balancehb).
+ * At most one transfer per server (as target or as old leader) and one start per second cluster-wide; after a failed
+ * transfer to a member none goes to it for a backoff doubling from leader_balance_s up to BACKOFF_MAX_S. Never while
+ * the Raft leader is younger than its lease (its view of who is UP is not yet its own).
  */
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -56,7 +59,8 @@ struct ctr {
 
 static struct ctr g_tr[64];
 static uint32_t g_ntr;
-/* per volume: when rep[0] was seen to join the ISR (0: not in it) and the CANCEL still owed after an election */
+/* per volume: since when rep[0] was seen up and in the ISR without a break (0: not now; the balance's hold) and the
+ * CANCEL still owed after an election */
 struct cvs {
     uint32_t vol, node;
     uint64_t isr_since;
@@ -79,7 +83,7 @@ static uint64_t g_last_balance; /* the last balance start */
 static atomic_ulong n_started, n_done, n_timedout, n_cancelled, n_fallback, n_balance;
 
 enum { CTM_NONE, CTM_ANYCAND, CTM_FEWREPLIES, CTM_BALANCEFLAP, CTM_NOCANCEL, CTM_READYNOCANCEL, CTM_DROPPROPOSED,
-       CTM_ADMINSELF, CTM_ADMINISR, CTM_ADMINUP, CTM_ADMINBUSY, CTM_NOBUSY, CTM_NOGAP };
+       CTM_ADMINSELF, CTM_ADMINISR, CTM_ADMINUP, CTM_ADMINBUSY, CTM_NOBUSY, CTM_NOGAP, CTM_UPBREAK };
 /* TSDB_CLUSTER_MUTANT's names of this file (cluster.c's parser knows none of them) */
 static int ctr_mutant(void)
 {
@@ -100,6 +104,7 @@ static int ctr_mutant(void)
             : !strcmp(e, "adminbusy")          ? CTM_ADMINBUSY
             : !strcmp(e, "balancenobusy")      ? CTM_NOBUSY
             : !strcmp(e, "balancenogap")       ? CTM_NOGAP
+            : !strcmp(e, "balanceupbreak")     ? CTM_UPBREAK
                                                : CTM_NONE;
         if (m != CTM_NONE)
             cl_say("MUTANT %s (tests only)", e);
@@ -350,6 +355,10 @@ static void cancels(uint64_t now)
     uint64_t term = cl_term();
     if (term != g_term_led) {
         g_term_led = term;
+        /* a hold is what this Raft leader saw in this term: a server that leads again later starts every hold anew
+         * (leader_duties runs no duty while it does not lead, so the term is where a gap in its view shows) */
+        for (uint32_t i = 0; i < g_ncv; i++)
+            g_cv[i].isr_since = 0;
         for (uint32_t i = 0; i < sm->nvolumes; i++)
             if (sm->volumes[i].kind == META_VOL_REPLICATED && sm->volumes[i].leader)
                 cv_get(sm->volumes[i].number)->cancel_owed = ctr_mutant() != CTM_NOCANCEL;
@@ -456,19 +465,21 @@ static void balance(uint64_t now)
     const struct meta_state *sm = cl_meta();
     uint32_t hold_s = sm->set.leader_balance_s;
     int flap = ctr_mutant() == CTM_BALANCEFLAP;
-    for (uint32_t i = 0; i < sm->nvolumes; i++) { /* the hold: from rep[0]'s join, as this Raft leader saw it */
+    for (uint32_t i = 0; i < sm->nvolumes; i++) { /* the hold: rep[0] up and in the ISR, as this Raft leader saw it */
         const struct meta_volume *v = &sm->volumes[i];
         if (v->kind != META_VOL_REPLICATED || !v->nrep)
             continue;
         struct cvs *c = cv_get(v->number);
         uint32_t pref = v->rep[0].node;
-        if (c->node != pref || !meta_volume_in_isr(v, pref))
+        /* MUT balanceupbreak: a round that sees rep[0] not up is no break (the hold from its ISR join alone) */
+        int ok = meta_volume_in_isr(v, pref) && (member_up(pref, now) || ctr_mutant() == CTM_UPBREAK);
+        if (c->node != pref || !ok)
             c->isr_since = 0;
         c->node = pref;
-        if (meta_volume_in_isr(v, pref) && !c->isr_since) {
+        if (ok && !c->isr_since) {
             c->isr_since = now;
             if (hold_s && v->leader && v->leader != pref)
-                cl_say("leader balance: volume %" PRIu32 ": node %" PRIu32 " in the ISR (version %" PRIu64
+                cl_say("leader balance: volume %" PRIu32 ": node %" PRIu32 " up and in the ISR (version %" PRIu64
                        "), led by node %" PRIu32 ": moves back after %" PRIu32 " s", v->number, pref,
                        (uint64_t)v->isr_version, v->leader, hold_s);
         }

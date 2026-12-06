@@ -507,7 +507,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `fwdstall` (read-your-writes, "old frame"). Planned leader transfer and leader balance (R4 D14, D15;
   design-cluster.md 3.2 "as built"): `server/rtransfer.c` the volume leader's drain, READY and hold (TSDB_REPLD_MUTANT
   `transfernodrain transferadmit transferresume`), `server/ctransfer.c` the Raft leader's TRANSFER, CANCEL, targeted
-  promotion and balance (TSDB_CLUSTER_MUTANT `transferanycand transferfewreplies balanceflap nocancel readynocancel`);
+  promotion and balance (TSDB_CLUSTER_MUTANT `transferanycand transferfewreplies balanceflap balanceupbreak nocancel readynocancel`);
   transfer ids increase across Raft leaders and every VOLCMD of a transfer carries one; `make transfer-mutants`
   (tests/transfer_mutants.sh), `test_cluster transfer|transferslow|transferhold|transferstale|transfermarkers|transferkill|
   transferraftkill|balance|balancetwo|balancecut` (hooks: TSDB_REPLD_TEST `admithold`, TSDB_CLUSTER_TEST `drop_fence_file`,

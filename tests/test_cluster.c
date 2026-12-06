@@ -23712,12 +23712,46 @@ static void scen_balancecut(void)
 }
 
 /* balancehb: leader_balance_s 5, a volume moved away from its preferred leader P, then P's heartbeats to the Raft
- * leader cut and healed again and again (TSDB_CLUSTER_TEST drop_hb_file on the Raft leader: 4 s cut, 3 s healed, or
+ * leader cut and healed again and again (TSDB_CLUSTER_TEST drop_hb_file on the Raft leader: 4 s cut, 2.5 s healed, or
  * BH_CUT_MS, BH_HEAL_MS; P's data links untouched, so it stays in the ISR and answers fences). The Raft leader must see
- * P other than UP in the cuts, and over 60 s at most 2 balance transfers start and P takes the lead at most twice (no
- * back-and-forth every leader_balance_s). A balance never starts while P is not UP, and a cut does not depose a P that
- * leads (its fence answers and data go on), so one transfer in a healed window ends it. balanceflap is caught by
- * balancecut, where every transfer fails. */
+ * P other than UP in the cuts. The rule (ctransfer.c, meta.h leader_balance_s): the balance moves the volume back only
+ * to a P the Raft leader saw up and in the ISR without a break for the hold. P is seen up from the first heartbeat of a
+ * healed window until node_timeout after the last one before the next cut, so a window allows a balance transfer only
+ * when its length + node_timeout + BH_SLACK_MS (a duty round and the test's own steps) reaches the hold; the window
+ * before the first cut counts from the volume's add. In each window and the cut after it, the balance transfers, and the
+ * leader changes to P (P takes the lead only through one: the other leader is never cut), are at most what the window
+ * allows (one or none, measured as the test made it: none when its loop keeps time), and over 60 s at most the windows
+ * that allow one. The bound is no dice: a failover in a cut that P happens to lose
+ * (it is not heard, so the promotion does not wait for its fence answer; CI 5b52e24c: 3 transfers back to it in 60 s)
+ * no longer matters. Mutant balanceupbreak (the hold from P's ISR join alone, blind to its breaks); balanceflap is
+ * caught here and by balancecut, where every transfer fails. */
+/* balancehb's check of one period (an up window and the cut after it), at its end: the balance transfers and the
+ * leader changes to node pn since its start are at most what the window allows; then the next period starts */
+static void bh_period(uint64_t *pb, uint32_t *pled, uint32_t *pallow, uint32_t led, uint32_t window, uint32_t pn)
+{
+    uint64_t b = 0;
+    for (int i = 0; i < 3; i++)
+        b += tr_count(i, CL_TR_BALANCE);
+    if (b - *pb > *pallow || led - *pled > *pallow)
+        die("balancehb: up window %u and the cut after it: %" PRIu64 " balance transfers to node %u and %u leader "
+            "changes to it, where the window allows %u: the volume follows the flap", window, b - *pb, pn,
+            led - *pled, *pallow);
+    *pb = b;
+    *pled = led;
+    *pallow = 0;
+}
+
+/* balancehb's poll of the volume's leader: a change counts in moves, one to node pn in led */
+static void bh_leader(const char *name, uint32_t pn, uint32_t *last, uint32_t *moves, uint32_t *led)
+{
+    struct meta_volume x;
+    if (vol_rec(0, name, &x) && x.leader && x.leader != *last) {
+        (*moves)++;
+        *led += x.leader == pn;
+        *last = x.leader;
+    }
+}
+
 static void scen_balancehb(void)
 {
     scenario("balancehb");
@@ -23734,9 +23768,11 @@ static void scen_balancehb(void)
     await_view(0, p_voters, &want, "three voters");
     static const char *nm[3] = {"bh0", "bh1", "bh2"};
     struct meta_volume v[3];
+    uint64_t added[3];
     int k = -1;
     for (int j = 0; j < 3; j++) {
         uint32_t num;
+        added[j] = now_ms(); /* P can be in the ISR no earlier: the start of the window before the first cut */
         int rc = vol_add(0, nm[j], 3, &num);
         if (rc != 0)
             die("volume add %s: %s", nm[j], cluster_strerror(rc));
@@ -23746,13 +23782,18 @@ static void scen_balancehb(void)
         for (uint64_t t0 = now_ms(); !vol_rec(0, nm[j], &v[j]) || v[j].leader != v[j].rep[0].node; usleep(50000))
             if (now_ms() - t0 > 30000)
                 die("%s is not led by its preferred leader", nm[j]);
-        if (k < 0 && server_of(v[j].rep[0].node) != 0) /* server 0 leads the metadata group: P is another */
-            k = j;
+        if (server_of(v[j].rep[0].node) != 0) { /* server 0 leads the metadata group: P is another */
+            k = j; /* and no more volumes: the window before the first cut stays short of the hold */
+            break;
+        }
     }
     if (k < 0)
         die("balancehb: every volume prefers the Raft leader's node");
     uint32_t pn = v[k].rep[0].node;
     int P = server_of(pn), Q = P == 1 ? 2 : 1;
+    uint64_t b0 = 0; /* before the operator's transfer: a balance right after it counts too */
+    for (int i = 0; i < 3; i++)
+        b0 += tr_count(i, CL_TR_BALANCE);
     char why[256];
     int rc = tr_transfer(v[k].number, ids[Q], why, sizeof why);
     if (rc != 0)
@@ -23760,14 +23801,22 @@ static void scen_balancehb(void)
     char f[PATH_MAX + 64];
     server_dir(0, f, sizeof f);
     strcat(f, "/state/drophb");
-    uint64_t b0 = 0;
-    for (int i = 0; i < 3; i++)
-        b0 += tr_count(i, CL_TR_BALANCE);
+    struct view sv;
+    view(0, &sv);
+    uint64_t hold_ms = (uint64_t)sv.m.set.leader_balance_s * 1000, nt_ms = sv.m.set.node_timeout_ms;
+    view_free(&sv);
     uint64_t t0 = now_ms();
-    uint32_t last = ids[Q], moves = 0, led = 0, downs = 0;
+    uint32_t last = ids[Q], moves = 0, led = 0, downs = 0, allow = 0, windows = 0;
+    /* each up window is judged with the cut after it (a transfer it starts may end there): the balance transfers and
+     * leader changes to P in that period, counted from its start (pb, pled), against what the window allows (pallow);
+     * pooled over the run, one long window would excuse a transfer in a short one */
+    uint64_t pb = b0;
+    uint32_t pled = 0, pallow = 0;
     int cut = 0;
     uint64_t flip = 0, cut_ms = getenv("BH_CUT_MS") ? strtoull(getenv("BH_CUT_MS"), 0, 10) : 4000,
-             heal_ms = getenv("BH_HEAL_MS") ? strtoull(getenv("BH_HEAL_MS"), 0, 10) : 3000;
+             heal_ms = getenv("BH_HEAL_MS") ? strtoull(getenv("BH_HEAL_MS"), 0, 10) : 2500,
+             slack_ms = getenv("BH_SLACK_MS") ? strtoull(getenv("BH_SLACK_MS"), 0, 10) : 500, healed = added[k],
+             longest = 0;
     while (now_ms() - t0 < 60000) {
         if (now_ms() >= flip) {
             cut = !cut;
@@ -23775,8 +23824,19 @@ static void scen_balancehb(void)
                 FILE *fp = fopen(f, "w");
                 if (!fp || fprintf(fp, "%u\n", pn) < 0 || fclose(fp) != 0)
                     die("write %s: %s", f, strerror(errno));
-            } else if (unlink(f) != 0)
-                die("unlink %s: %s", f, strerror(errno));
+                uint64_t w = now_ms() - healed; /* the up window that ends here, as the test made it */
+                windows++;
+                pallow = w + nt_ms + slack_ms >= hold_ms;
+                allow += pallow;
+                if (healed != added[k] && w > longest)
+                    longest = w;
+            } else {
+                bh_leader(nm[k], pn, &last, &moves, &led); /* a change late in the cut is its period's */
+                bh_period(&pb, &pled, &pallow, led, windows, pn);
+                if (unlink(f) != 0)
+                    die("unlink %s: %s", f, strerror(errno));
+                healed = now_ms();
+            }
             flip = now_ms() + (cut ? cut_ms : heal_ms);
         }
         struct view lv;
@@ -23784,28 +23844,34 @@ static void scen_balancehb(void)
         const struct meta_member *mm = meta_member(&lv.m, pn);
         downs += cut && mm && mm->state != META_UP;
         view_free(&lv);
-        struct meta_volume x;
-        if (vol_rec(0, nm[k], &x) && x.leader && x.leader != last) {
-            moves++;
-            led += x.leader == pn;
-            last = x.leader;
-        }
+        bh_leader(nm[k], pn, &last, &moves, &led);
         usleep(100000);
     }
-    if (cut && unlink(f) != 0)
-        die("unlink %s: %s", f, strerror(errno));
+    bh_leader(nm[k], pn, &last, &moves, &led);
+    if (!cut) { /* the last window, healed at the end: a transfer it allows may have started */
+        uint64_t w = now_ms() - healed;
+        windows++;
+        pallow = w + nt_ms + slack_ms >= hold_ms;
+        allow += pallow;
+        if (w > longest)
+            longest = w;
+    }
     uint64_t bal = 0;
     for (int i = 0; i < 3; i++)
         bal += tr_count(i, CL_TR_BALANCE);
     bal -= b0;
     printf("  %s with node %u's heartbeats cut %" PRIu64 " ms of every %" PRIu64 ": seen not UP %u times, %" PRIu64
-           " balance transfers in 60 s, %u leader changes, %u to node %u\n", nm[k], pn, cut_ms, cut_ms + heal_ms, downs,
-           bal, moves, led, pn);
+           " balance transfers in 60 s, %u leader changes, %u to node %u; %u of %u up windows allow one (hold %" PRIu64
+           " ms, node_timeout %" PRIu64 " ms, longest healed window %" PRIu64 " ms)\n", nm[k], pn, cut_ms,
+           cut_ms + heal_ms, downs, bal, moves, led, pn, allow, windows, hold_ms, nt_ms, longest);
     if (!downs)
         die("balancehb: the Raft leader never saw node %u other than UP: the cut did not take", pn);
-    if (bal > 2 || led > 2)
-        die("balancehb: %" PRIu64 " balance transfers to node %u in 60 s and %u leader changes to it: the volume "
-            "follows the flap", bal, pn, led);
+    bh_period(&pb, &pled, &pallow, led, windows, pn); /* before the heal below: the last period ends as it ran */
+    if (cut && unlink(f) != 0)
+        die("unlink %s: %s", f, strerror(errno));
+    if (bal > allow || led > allow)
+        die("balancehb: %" PRIu64 " balance transfers to node %u in 60 s and %u leader changes to it, where its up "
+            "windows allow %u: the volume follows the flap", bal, pn, led, allow);
     stop_all();
 }
 

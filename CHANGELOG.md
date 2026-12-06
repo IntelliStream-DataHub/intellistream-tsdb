@@ -533,7 +533,9 @@ move-mutants`.
 **Planned leader transfer and leader balance (R4, r4-transfer).** `tsdb cluster volume transfer` moves a volume's lead
 to a member of its ISR: the leader drains (writes answer UNAVAILABLE PROMOTING, retry after 50 ms), says READY to the
 metadata group's leader, and a promotion of that member alone follows; with `leader_balance_s` set (it is 0, off, by default: the pause of a transfer is not measured on real servers yet), a volume moves back
-to its preferred leader (its first replica) once that member has been in the ISR that long, one transfer per server
+to its preferred leader (its first replica) once the metadata group's leader has seen that member up and in the ISR
+that long without a break (a member whose heartbeats flap starts the hold again at each break, so the volume does not
+follow it), one transfer per server
 and one start a second, with a backoff after each failed one. The reply of `CLUSTER_OP_STATUS` has, after
 `users_caught_up`, a u32 count and that many u64 transfer counters (`CL_TR_*` in `server/cluster.h`: started, done, timed
 out, cancelled, fallen back to failover, by balance, drains timed out, records admitted blind, READYs, replica cuts), and each volume line of `tsdb cluster status` names its `preferred`

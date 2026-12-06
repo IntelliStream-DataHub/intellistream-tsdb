@@ -362,7 +362,10 @@ leader cancels every earlier term's at its first round, and a READY of a transfe
 with a CANCEL of that id. The write pause measured under 4 writers is p50 about 700 ms, p99 about 1 s (100 transfers,
 mean 310 ms per transfer, 0 refused writes lost or applied, 0 cuts): the drain's 50 ms refusals, the target's 200 ms
 FENCED-to-PROMOTING window and the clients' MOVED delay, not the drain itself. The balance (`leader_balance_s`) moves a
-volume back to rep[0] once it has been in the ISR for the hold, one transfer a second cluster-wide and one per server,
+volume back to rep[0] once the Raft leader has seen it up and in the ISR without a break for the hold (a round that sees
+it not UP, or not heard within `node_timeout`, starts the hold again: a member whose heartbeats flap stays in the ISR,
+and a hold from its ISR join alone sent the volume back to it after every failover a cut made; `test_cluster
+balancehb`, mutant `balanceupbreak`), one transfer a second cluster-wide and one per server,
 with a backoff per target after a failure (from `leader_balance_s`, doubling up to 600 s). `leader_balance_s` is 0, off,
 by default (D15, the default taken on 2026-11-22), until the pause above has been measured on real servers: the figures are from
 one machine's loopback, and a promotion that reads a gigabyte of kept segments is not among them.
