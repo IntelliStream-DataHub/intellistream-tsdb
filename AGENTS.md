@@ -309,17 +309,14 @@ cgroup, so `nice` does not keep your work out of its way.
   bounds of local periods. The engine and the server know UTC only; the
   clients turn local periods into bounds (QUERY_BOUNDS). `src/calendar.c`:
   the same for embedded use (`tsdb_query_group_local`).
-- `server/tsdbd.c`: the server, one event loop on io_uring or epoll (`--io`; epoll where io_uring
-  is disabled, as on RHEL/AlmaLinux 10); `make test` and `make jepsen` run the server tests on both.
-  `server/usagelog.[ch]` (`docs/usage-log.md`): `--usage-log DIR`, a JSON line per tenant and interval (exact: a tenant's
-  baseline moves only when its line is in the file whole, so every count leaves the server once) and one per request (best
-  effort, drops counted per tenant in `TN_EVENTS_DROPPED`). One thread; the counters are `server/tenants.c`'s (those after
-  `TN_WIRE_NC` are the log's own and not on the wire). `worker_main` zeroes `req_acc` and calls `query_stats_forget`
-  (`src/qstats.h`) before every request, `fwd_serve` too: a request refused before the engine must not be given the query
-  that the thread ran before it. A counter belongs where the thing is done once (rows on the volume's leader, requests,
-  bytes and scans on the member the client is connected to; a forward's status and statistics come back in its tail,
-  `FWDR_T_STATUS`). Storage per volume by its leader only. A new op needs `usage_op`. Tests: `tests/test_usagelog.c` (hooks
-  `TSDBD_TEST_USAGE`: short writes, a hang, a full disk, a stepped clock), `test_cluster usagelog`, `tests/usagelog_read.h`.
+- `server/tsdbd.c`: the server core (`tsdbd_run(argc, argv, hooks)` archived into `libtsdbd_core.a`, with
+  `server/tsdbd_main.c` as the thin `tsdbd` wrapper passing `NULL`), one event loop on io_uring or epoll (`--io`;
+  epoll where io_uring is disabled, as on RHEL/AlmaLinux 10); `make test` and `make jepsen` run the server tests on
+  both. `server/tsdbd_hooks.h` defines the optional neutral extension hooks (extra CLI/config keys, lifecycle
+  callbacks, request observer gated on a single relaxed atomic load, admission/deadline callbacks, connection auth/close
+  hooks, and `auth_ext_ops` external credentials). `worker_main` zeroes `req_acc` and calls `query_stats_forget`
+  (`src/qstats.h`) before every request, `fwd_serve` too: a request refused before the engine must not be given the
+  query that the thread ran before it. A new op needs `req_op_name`. Tests: `tests/test_hooks.c`.
   `server/metrics.c`: the `--metrics-port` thread (Prometheus text format, own poll loop, counters
   the server bumps through small hooks); `tsdb_get_volume_stats` feeds it. `docs/metrics.md` lists the metrics.
   `server/auth.c`: login (SCRAM-SHA-256 and RFC 5929 `SCRAM-SHA-256-PLUS` over TLS) and the rights checks: `auth_ops`, one row per op of `TSDB_OPS`
@@ -1887,11 +1884,9 @@ cgroup, so `nice` does not keep your work out of its way.
   users; never held across I/O) > `tn_mu` (`server/tenants.c`: the tenant list, its slots and the pending list; auth_mu takes
   it to find a user's tenant (`tn_slot_user`) and a failed login to count under one, and USERS's publish calls `tn_offer`
   with `users_mu` held; a leaf, never held across I/O or an engine call: the tick thread lets go of it around
-  `tsdb_set_tenants`) and `blk_mu` (the registry of the counter blocks, a leaf that a counting thread never takes). Logins and requests take only `auth_mu`, never `users_mu`, and no engine
+  `tsdb_set_tenants`), `blk_mu` (the registry of the counter blocks, a leaf that a counting thread never takes), and
+  `conn_mu` of `tenants.c`. Logins and requests take only `auth_mu`, never `users_mu`, and no engine
   lock is taken under either; a user's rights index is built before it is shared and read without a lock.
-  The usage log (`server/usagelog.c`): `db_mu` (its thread reading the engine's tenant statistics and the volume manager:
-  before `M.mu` and `es->mu`, never held across I/O on the log's directory, so that `usagelog_stop` can cut off a thread
-  that hangs there) and the leaves `ev_mu` (a worker's one copy into the queue), `ul_mu` and `conn_mu` of `tenants.c`.
 - **Directory scans** of a cached directory fd that another thread may scan too open their own description:
   `fdopendir(openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC))` (`dir_open_own` in src/chunkstore.c). A
   `fdopendir(dup(dirfd))` shares its offset with `dirfd` and every other dup of it (it then needs `rewinddir`), so two

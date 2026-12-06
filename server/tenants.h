@@ -25,8 +25,8 @@ enum {
     TN_ERR_INVALID, TN_ERR_NOTFOUND, TN_ERR_IO, TN_ERR_OTHER,
     TN_DENIED_REQUESTS, TN_DENIED_SERIES, TN_FAILED_LOGINS,
     TN_WIRE_NC,
-    /* The usage log's own (server/usagelog.c, counted only while it is on; not in the wire block). REQ_LATEST to
-     * REQ_MULTI are part of REQ_QUERY, not next to it. */
+    /* Extended per-tenant observer counters (counted while a request observer hook is active; not in the wire block).
+     * REQ_LATEST to REQ_MULTI are part of REQ_QUERY, not next to it. */
     TN_NET_RX_BYTES = TN_WIRE_NC,
     TN_NET_TX_BYTES,
     TN_REQ_LATEST,
@@ -45,7 +45,7 @@ enum {
 void tn_count(uint16_t slot, int counter, uint64_t n);
 /* The sums over every thread (those that have ended too) for the tenant with this slot. */
 void tn_read(uint16_t slot, uint64_t out[TN_NC]);
-/* The connections whose user is in the tenant, now and at most since the last take (the usage log's). */
+/* The connections whose user is in the tenant, now and at most since the last take. */
 void tn_conn_open(uint16_t slot);
 void tn_conn_close(uint16_t slot);
 void tn_conn_take_peak(uint16_t slot, uint64_t *cur_out, uint64_t *peak_out);

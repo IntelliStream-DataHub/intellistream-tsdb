@@ -124,6 +124,8 @@ struct auth_user {
     uint8_t all;      /* rights on every series (R_EVERY for a superuser), admin expanded */
     bool superuser;
     bool writer;      /* insert or delete on some selector (COMMIT) */
+    bool ext;         /* built from auth_ext_ops (per-connection, freed by au_put when refs reaches 0) */
+    char *ext_tpre;   /* heap-allocated tenant prefix for external principals only (NULL for USERS) */
     uint16_t tslot;   /* the user's tenant (ST6), under the tenant list of generation tgen: a state made under
                        * another generation is rebuilt (reg_sync) */
     uint32_t tgen;
@@ -160,6 +162,8 @@ static auth_user **reg, **dead;
 static size_t nreg, reg_cap, ndead, dead_cap;
 static pthread_t reload_thread;
 static bool reload_running;
+static const auth_ext_ops *ext_ops;
+void auth_set_ext(const auth_ext_ops *ops) { ext_ops = ops; }
 static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t stop_cv;
 static pthread_once_t stop_cv_once = PTHREAD_ONCE_INIT;
@@ -231,6 +235,7 @@ static void au_free(auth_user *au)
 {
     map_free(au);
     user_release(au->u);
+    free(au->ext_tpre);
     free(au);
 }
 
@@ -318,11 +323,57 @@ static snapshot *snap_build(const snapshot *old, bool **taken)
     return s;
 }
 
-/* Any thread, no lock: reg_sync frees it once no connection holds it. */
+/* Any thread, no lock: reg_sync frees registry entries once no connection holds them; ext entries free directly. */
 static void au_put(auth_user *au)
 {
-    if (au)
-        atomic_fetch_sub_explicit(&au->refs, 1, memory_order_release);
+    if (!au)
+        return;
+    bool ext = au->ext; /* immutable: read before decrement so reg_sync cannot race a free */
+    if (atomic_fetch_sub_explicit(&au->refs, 1, memory_order_acq_rel) == 1 && ext)
+        au_free(au);
+}
+
+static uint16_t ext_resolve_tslot(const user *u, const char *tenant_prefix, uint32_t *tgen_out)
+{
+    if (tenant_prefix && tenant_prefix[0]) {
+        *tgen_out = tn_gen();
+        int sl = tn_slot_find(tenant_prefix, strlen(tenant_prefix));
+        return sl >= 0 ? (uint16_t)sl : tn_slot_name(tenant_prefix, strlen(tenant_prefix));
+    }
+    return tn_slot_user(u, tgen_out);
+}
+
+static auth_user *au_build_ext(user *u, const char *tenant_prefix)
+{
+    if (!u || !user_index_build(u))
+        return NULL;
+    auth_user *au = calloc(1, sizeof *au);
+    if (!au)
+        return NULL;
+    au->u = u;
+    au->uid = u->uid;
+    au->batch = u->batch;
+    au->ext = true;
+    atomic_init(&au->refs, 1);
+    au->superuser = (u->flags & USER_SUPERUSER) != 0;
+    uint8_t all = 0;
+    for (uint32_t i = 0; i < u->ng; i++) {
+        if (u->g[i].kind == SEL_ALL)
+            all |= u->g[i].rights;
+        if (u->g[i].rights & (R_INSERT | R_DELETE | R_ADMIN))
+            au->writer = true;
+    }
+    au->all = au->superuser || (all & R_ADMIN) ? R_EVERY : all;
+    au->writer |= au->superuser;
+    if (tenant_prefix && tenant_prefix[0]) {
+        au->ext_tpre = strdup(tenant_prefix);
+        if (!au->ext_tpre) {
+            free(au);
+            return NULL;
+        }
+    }
+    au->tslot = ext_resolve_tslot(u, au->ext_tpre, &au->tgen);
+    return au;
 }
 
 static bool unheld(auth_user *au) { return atomic_load_explicit(&au->refs, memory_order_acquire) == 0; }
@@ -858,6 +909,18 @@ int auth_scram_start(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out, s
     if (snap)
         memcpy(key, snap->mock_key, 32);
     pthread_mutex_unlock(&auth_mu);
+    a->ext_login = false;
+    if (!known && ext_ops && ext_ops->lookup) {
+        user *eu = NULL;
+        if (ext_ops->lookup(ext_ops->ctx, a->name, &eu, NULL, 0) == 0 && eu && eu->has_verifier &&
+            eu->uid >= AUTH_EXT_UID_BASE) {
+            known = true;
+            v = eu->v;
+            uid = eu->uid;
+            a->ext_login = true;
+        }
+        user_release(eu);
+    }
     uint8_t h[32], ms[32], mv[32], msg[USER_NAME_MAX + 8];
     hmac(key, 32, a->name, nl, h);
     memcpy(msg, "stored:", 7);
@@ -957,11 +1020,27 @@ int auth_scram_continue(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out
     tsdb_wipe(ck, sizeof ck);
     if (!ok)
         return login_failed(a, peer, "wrong password or unknown user");
-    pthread_mutex_lock(&auth_mu);
-    const user *u = snap_by_uid(snap, a->uid);
-    /* the password may have changed, or the user gone, since AUTH_START: the proof is for that verifier only */
-    auth_user *au = u && u->has_verifier && tsdb_ct_equal(u->v.stored_key, a->stored_key, 32) ? au_get(a->uid) : NULL;
-    pthread_mutex_unlock(&auth_mu);
+    auth_user *au = NULL;
+    if (a->ext_login) {
+        user *eu = NULL;
+        char tpre[256] = "";
+        if (ext_ops && ext_ops->lookup &&
+            ext_ops->lookup(ext_ops->ctx, a->name, &eu, tpre, sizeof tpre) == 0 && eu && eu->uid == a->uid &&
+            eu->has_verifier && tsdb_ct_equal(eu->v.stored_key, a->stored_key, 32)) {
+            tpre[sizeof tpre - 1] = '\0';
+            au = au_build_ext(eu, tpre);
+            if (!au)
+                user_release(eu);
+        } else {
+            user_release(eu);
+        }
+    } else {
+        pthread_mutex_lock(&auth_mu);
+        const user *u = snap_by_uid(snap, a->uid);
+        /* the password may have changed, or the user gone, since AUTH_START: the proof is for that verifier only */
+        au = u && u->has_verifier && tsdb_ct_equal(u->v.stored_key, a->stored_key, 32) ? au_get(a->uid) : NULL;
+        pthread_mutex_unlock(&auth_mu);
+    }
     if (!au)
         return login_failed(a, peer, "the user changed during the login");
     char v[3 + tsdb_base64_len(32) + 1];
@@ -977,6 +1056,8 @@ int auth_scram_continue(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out
     a->au = au;
     a->last_id = TSDB_SID_NONE;
     a->state = AS_IN;
+    if (au->ext && ext_ops && ext_ops->on_login)
+        ext_ops->on_login(ext_ops->ctx, au->uid, au->u->name);
     return 0;
 }
 
@@ -985,7 +1066,22 @@ int auth_scram_continue(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out
 int auth_fresh(auth_conn *a)
 {
     auth_user *old = a->au;
-    if (!old || !atomic_load_explicit(&old->stale, memory_order_relaxed))
+    if (!old)
+        return 0;
+    if (old->ext) {
+        if (!ext_ops || !ext_ops->check_fresh ||
+            ext_ops->check_fresh(ext_ops->ctx, old->uid, old->u->name, old->batch) != 0) {
+            au_put(old);
+            a->au = NULL;
+            a->last_id = TSDB_SID_NONE;
+            a->state = AS_FAILED;
+            return TSDB_ERR_AUTH;
+        }
+        if (old->tgen != tn_gen())
+            old->tslot = ext_resolve_tslot(old->u, old->ext_tpre, &old->tgen);
+        return 0;
+    }
+    if (!atomic_load_explicit(&old->stale, memory_order_relaxed))
         return 0;
     pthread_mutex_lock(&auth_mu);
     a->au = au_get(old->uid);
@@ -1014,6 +1110,8 @@ int auth_check_as(auth_conn *a, uint32_t uid)
 }
 
 uint32_t auth_uid(const auth_conn *a) { return a->au ? a->au->uid : 0; }
+
+bool auth_is_ext(const auth_conn *a) { return a && a->au && a->au->ext; }
 
 const char *auth_username(const auth_conn *a)
 {

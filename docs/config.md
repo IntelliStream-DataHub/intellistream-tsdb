@@ -163,9 +163,6 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `stats.enabled` | `--no-stats` (when false) | boolean | true | false turns the statistics (docs/design-stats.md) off. |
 | `tenants.file` | `--tenants` | string | unset | The tenant list (docs/design-stats.md, section 2.1). Default: the prefix: grants that tenant admins hold admin on. |
 | `tenants.settle` | `--tenants-settle` | duration (plain: s) | 30s | How long a changed tenant list takes to settle before it applies. |
-| `usage.log.dir` | `--usage-log` | string | unset | A directory for the usage log: what every tenant used, as JSON lines (docs/usage-log.md). Off by default. |
-| `usage.log.interval` | `--usage-log-interval-s` | duration (plain: s) | 60s | How often every tenant gets a line of its counters (1s to 1 day). |
-| `usage.log.events` | `--no-usage-log-events` (when false) | boolean | true | One more line per request, with its user (about 300 bytes each); false: only the lines per interval. |
 | `latest.cache` | `--latest-cache` | size (plain: bytes) | unset | Memory of the latest-value table. Default: a sixteenth of the RAM. |
 | `health.domains` | `--health-domain` | list | unset | Path prefixes of storage that can fail alone (an NFS mount each): a volume under one answers UNAVAILABLE while its storage is down and the others go on. A comma-separated list. |
 | `cluster.enabled` | `--cluster` | boolean | false | Join a cluster (needs cluster.secret.file and cluster.state.dir). |
