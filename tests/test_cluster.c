@@ -5647,17 +5647,61 @@ struct rep_writer {
     int big; /* > 0: one insert of this many rows instead of `count` single rows */
     int acked; /* rows acknowledged so far (rows t0, t0 + 1000, ...) */
 };
+/* why a rep_write_thread ended UNAVAILABLE, for await_writer's failure line (a scenario that expects the refusal says
+ * nothing); kept beside the struct, whose positional initializers stay as they are. Diagnostics only: a full table
+ * drops the reason. */
+static pthread_mutex_t rep_why_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    const struct rep_writer *w;
+    unsigned why, vol;
+} rep_why[16];
+
+static void rep_why_set(const struct rep_writer *w, int keep, unsigned why, unsigned vol)
+{
+    pthread_mutex_lock(&rep_why_mu);
+    int free_i = -1;
+    for (int i = 0; i < 16; i++) {
+        if (rep_why[i].w == w)
+            rep_why[i].w = NULL; /* a stale entry of an earlier writer at this address */
+        if (rep_why[i].w == NULL && free_i < 0)
+            free_i = i;
+    }
+    if (keep && free_i >= 0) {
+        rep_why[free_i].w = w;
+        rep_why[free_i].why = why;
+        rep_why[free_i].vol = vol;
+    }
+    pthread_mutex_unlock(&rep_why_mu);
+}
+
+static int rep_why_take(const struct rep_writer *w, unsigned *why, unsigned *vol)
+{
+    int found = 0;
+    pthread_mutex_lock(&rep_why_mu);
+    for (int i = 0; i < 16 && !found; i++)
+        if (rep_why[i].w == w) {
+            *why = rep_why[i].why;
+            *vol = rep_why[i].vol;
+            rep_why[i].w = NULL;
+            found = 1;
+        }
+    pthread_mutex_unlock(&rep_why_mu);
+    return found;
+}
 static int rep_timeout_ms; /* > 0: every answer to a rep_write_thread within this, or the write fails (a hang shows as
                               a failure, not as a test that never ends) */
+static int rep_retry_ms;   /* a rep_write_thread's retry budget for UNAVAILABLE and MOVED (0: none, the default: every
+                              refusal fails the write); set before the thread starts, read only by it */
 
 /* small writes of one row each from another connection, while the main thread kills and restarts a replica */
 static void *rep_write_thread(void *a)
 {
     struct rep_writer *w = a;
     tsdbc *c;
+    rep_why_set(w, 0, 0, 0);
     w->rc = tsdbc_connect("127.0.0.1", w->port, &c);
     if (w->rc == 0) {
-        tsdbc_set_retry(c, 0);
+        tsdbc_set_retry(c, rep_retry_ms);
         if (rep_timeout_ms > 0)
             tsdbc_set_timeout(c, rep_timeout_ms);
         if (w->big > 0) {
@@ -5680,6 +5724,10 @@ static void *rep_write_thread(void *a)
             if (w->rc == 0)
                 __atomic_store_n(&w->acked, j + 1, __ATOMIC_RELEASE);
         }
+        tsdb_unavail e;
+        unsigned ne = 0;
+        if (w->rc == TSDB_ERR_UNAVAILABLE && tsdbc_unavailable(c, &e, 1, &ne) == 0 && ne >= 1)
+            rep_why_set(w, 1, e.reason, e.vol);
         tsdbc_close(c);
     }
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
@@ -5897,6 +5945,9 @@ static void await_writer(struct rep_writer *w, pthread_t th, int ms, const char 
         nanosleep(&w10, NULL);
     }
     pthread_join(th, NULL);
+    unsigned why, vol;
+    if (rep_why_take(w, &why, &vol) && w->rc != 0)
+        die("%s: %s (UNAVAILABLE reason %u, volume %u)", what, ers(w->rc), why, vol);
     if (w->rc != 0)
         die("%s: %s", what, ers(w->rc));
 }
@@ -15234,10 +15285,17 @@ static void scen_margins(void)
     margin_mports[S] = th_mport;
     await_margins(L, num, 2, 2, "ok", 30000, "the stripe member back");
 
-    /* a replica down: it leaves the ISR once the leader has something for it (writes), and both margins drop */
+    /* a replica down: it leaves the ISR once the leader has something for it (writes), and both margins drop. The
+     * writes only give the leader something for R: this step checks margins, not availability, so they take the
+     * client's retry budget, as production clients do. "Not applied, retry after" is the design's answer while the
+     * leader's read lease is not renewed (server/cluster.c, §7.1: UNAVAILABLE, UNREACHABLE), as when the metadata
+     * group stalls past a lease on a loaded host or elects a new Raft leader; a writer with no budget made that a
+     * failed step (CI groups 5, db2aaf7a: "writes with a replica killed: error -11", which the four other servers
+     * paused 2.5 s after the kill also give). An outage past the budget still fails it. */
     tsdbc *c = client(L);
     tsdbc_set_retry(c, 30000);
     tsdb_sid id = rep_series(c, rep_names[0], "m42", 30000);
+    rep_retry_ms = TSDB_BUDGET_MS; /* both writers of this step and the next (back to 0 after them) */
     stop(R, SIGKILL);
     struct rep_writer w = {cports[L], id, 5000, 3, 0, 0, 0, 0};
     pthread_t th;
@@ -15252,6 +15310,7 @@ static void scen_margins(void)
     if (pthread_create(&th, NULL, rep_write_thread, &w) != 0)
         die("pthread_create");
     await_writer(&w, th, 60000, "writes with the replica back");
+    rep_retry_ms = 0;
     await_isr(L, "m42", 3, 60000, "the replica back");
     await_margins(L, num, 2, 2, "ok", 30000, "the replica back");
 
