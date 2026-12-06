@@ -30085,6 +30085,28 @@ static int ecw_flip_unfilled(const char *sdir_target, const char *sdir_filled, u
     closedir(d);
     return n;
 }
+
+/* Holds member `node` against automatic OUT for 3 h (far past the scenario; META_HOLD_MAX_MS is 24 h), through the
+ * Raft leader as seen from server `via`, and waits until `via`'s copy shows the hold. */
+static void ecw_hold(int via, uint32_t node)
+{
+    uint8_t req[12];
+    size_t rl = cluster_node_hold_encode(node, 3 * 3600, 0, req);
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        int l = leader_of(via), rc = CLUSTER_ERR_NOTLEADER;
+        if (l >= 0) {
+            uint8_t *rep = NULL;
+            size_t len = 0;
+            rc = admin(l, CLUSTER_OP_NODE_HOLD, req, rl, 1, &rep, &len);
+            free(rep);
+        }
+        if (rc == 0)
+            break;
+        if ((rc != CLUSTER_ERR_NOTLEADER && rc != CLUSTER_ERR_RETRY) || now_ms() - t0 > WAIT_MS)
+            die("ecwhole: node hold %" PRIu32 ": %s", node, cluster_strerror(rc));
+    }
+    await_member_hold(via, node, 1, WAIT_MS);
+}
 #endif
 
 /* ecwhole (r9-whole): 4+2 on 7 nodes with 30 settled objects paced slowly during fill.
@@ -30275,6 +30297,15 @@ static void scen_ecwhole(void)
         die("ecwhole: victim srv %d holds %d chunks of e42b (expected >= 1)", V, norig_b);
     printf("  ecwhole: %d e42 objects settled; victim srv %d (pos %" PRIu32 ", %d e42 chunks, %d e42b chunks), "
            "spare srv %d, survivors R1=%d R2=%d\n", nec, V, vpos, norig, norig_b, S, R1, R2);
+
+    /* V is the only member this scenario takes OUT. The others are restarted below (to arm crash points, and after
+     * each one fires), and a restart that is slow (a loaded host, a sanitizer) is DOWN for a while: that is no fault
+     * the scenario judges, but past rebuild_after_s (6 s) it would make the member OUT and move its replicas and
+     * stripe positions under the checks. An operator hold (R9 E29) is the production answer to a planned restart:
+     * DOWN stays DOWN, and the member is UP again whenever it is heard, however long the restart took. */
+    for (int i = 0; i < 7; i++)
+        if (i != V)
+            ecw_hold(L, ids[i]);
 
     /* Arm CP_WHOLE_PROPOSED (gated by whole_arm file) on all voters, and pace+pause fill after 5 objects on S. */
     char pause_file[PATH_MAX + 96], whole_arm[PATH_MAX + 96], rel_arm[PATH_MAX + 96];
@@ -30475,67 +30506,66 @@ static void scen_ecwhole(void)
     }
     if (e3.stripe_pos[vpos].set_ver != barrier_ver)
         die("ecwhole: STRIPE_WHOLE set_ver %" PRIu64 " != barrier %" PRIu64, e3.stripe_pos[vpos].set_ver, barrier_ver);
+    /* S holds one chunk of every object of e42: the norig V held and those settled since. A key whose rows did not
+     * all reach one part before it settled (a slow host flushes a day in pieces) settles its late rows as a further
+     * object (E6), so the count is the .ec parts listed now (nothing is written from here on), at least two more;
+     * only those whose geometry reaches vpos (E7 narrows a small object, which then has no chunk at a high position,
+     * as norig counts on V). */
+    int nobj = e3.leader ? ecb_ec_parts_for_pos(server_of(e3.leader), num, vpos, NULL) : 0;
+    if (nobj < norig + ECW_NEW_DAYS)
+        die("ecwhole: e42 lists %d objects at STRIPE_WHOLE (expected at least %d)", nobj, norig + ECW_NEW_DAYS);
     int n_whole = ecw_count_vol_chunks(sdirs[S], num);
-    if (n_whole != norig + ECW_NEW_DAYS)
-        die("ecwhole: S holds %d chunks at STRIPE_WHOLE (expected %d)", n_whole, norig + ECW_NEW_DAYS);
+    if (n_whole != nobj)
+        die("ecwhole: S holds %d chunks at STRIPE_WHOLE (expected %d, one per object)", n_whole, nobj);
 
-    /* Check 6 (kills releasenomark): arm CP_RELEASE_GC on e42's leader (and new leader if leadership moves
-     * during restart) while V is still DOWN, then bring V back UP -> leader commits MK_GC_RELEASE (hits
-     * CP_RELEASE_GC) -> resumes from GCMK -> deletes ONLY V's chunks of (e42, vpos) while keeping both the
-     * other-position sentinel chunk of e42 and V's chunks of sibling e42b! */
+    /* Check 6 (kills releasenomark): arm CP_RELEASE_GC on every replica of e42 while V is still DOWN, then bring V
+     * back UP -> e42's leader commits MK_GC_RELEASE and each replica that applies it hits CP_RELEASE_GC -> restarted,
+     * the leader resumes from GCMK -> deletes ONLY V's chunks of (e42, vpos) while keeping both the other-position
+     * sentinel chunk of e42 and V's chunks of sibling e42b! Every replica is armed, not just the leader of the
+     * moment: each restart may move the leadership, and whoever leads when V returns must be armed. */
     int rfd = open(rel_arm, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (rfd < 0)
         die("ecwhole: create %s: %s", rel_arm, strerror(errno));
     close(rfd);
     for (int i = 0; i < 7; i++)
         penv[i] = NULL;
-    int armed_reps[3] = {-1, -1, -1}, narmed = 0;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        for (uint64_t t0 = now_ms(); !vol_rec(S, "e42", &e3) || !e3.leader; usleep(50000))
+    int armed_reps[META_REPLICAS_MAX], narmed = 0;
+    {
+        /* Asked before anything is restarted, of a member that is up (V is down). */
+        struct meta_volume er;
+        int qp = R1 != S ? R1 : R2;
+        for (uint64_t t0 = now_ms(); !vol_rec(qp, "e42", &er) || !er.leader; usleep(50000))
             if (now_ms() - t0 > 30000)
                 die("ecwhole: e42 has no leader before arming release-gc");
-        int cur_l = server_of(e3.leader);
-        if (cur_l < 0 || cur_l == V)
-            die("ecwhole: bad e42 leader %d before release-gc", cur_l);
-        bool already = false;
-        for (int k = 0; k < narmed; k++)
-            already |= (armed_reps[k] == cur_l);
-        if (already)
-            break;
-        snprintf(pbuf[cur_l], sizeof pbuf[cur_l], "TSDB_CRASH_AT=release-gc:1@%s", rel_arm);
-        penv[cur_l] = pbuf[cur_l];
-        /* SIGKILL + immediate restart keeps downtime (~150 ms) well below node_timeout_ms (1500 ms) and
-         * rebuild_after_s (6 s); retry once if the new incarnation raced an old heartbeat timeout. */
-        int vpeer = cur_l == S ? (R1 != cur_l ? R1 : R2) : S;
-        for (int tries = 0; tries < 2; tries++) {
-            struct view cv;
-            view(vpeer, &cv);
-            const struct meta_member *mb = meta_member(&cv.m, ids[cur_l]);
-            uint64_t next_inc = mb ? mb->incarnation + 1 : 1;
-            view_free(&cv);
-            stop(cur_l, SIGKILL);
-            xargs[cur_l] = xa[cur_l];
-            start(cur_l);
-            bool up_ok = false;
-            for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(100000)) {
-                view(vpeer, &cv);
-                mb = meta_member(&cv.m, ids[cur_l]);
-                bool is_up = mb && mb->state == META_UP && mb->incarnation >= next_inc;
-                bool is_down = mb && mb->state != META_UP && mb->incarnation >= next_inc;
-                view_free(&cv);
-                if (is_up) {
-                    up_ok = true;
-                    break;
-                }
-                if (is_down && now_ms() - t0 > 500)
-                    break;
-            }
-            if (up_ok)
-                break;
-            if (tries == 1)
-                die("ecwhole: e42 leader %d did not return UP with release-gc armed", cur_l);
+        for (uint32_t k = 0; k < er.nrep && narmed < META_REPLICAS_MAX; k++) {
+            int r = server_of(er.rep[k].node);
+            if (r < 0 || r == V || er.rep[k].learner)
+                continue;
+            armed_reps[narmed++] = r;
         }
-        armed_reps[narmed++] = cur_l;
+    }
+    if (narmed == 0)
+        die("ecwhole: e42 has no replica to arm with release-gc");
+    for (int k = 0; k < narmed; k++) {
+        int r = armed_reps[k];
+        snprintf(pbuf[r], sizeof pbuf[r], "TSDB_CRASH_AT=release-gc:1@%s", rel_arm);
+        penv[r] = pbuf[r];
+        /* The restart may take any time: past node_timeout_ms the member is DOWN (with its new incarnation while it
+         * opens its volumes) and comes back UP once heard; the hold above keeps it from going OUT meanwhile. What
+         * this step needs is the armed process UP in the group (its new incarnation recorded), not how fast. */
+        int vpeer = -1;
+        for (int i = 0; i < 7 && vpeer < 0; i++)
+            if (i != V && i != r)
+                vpeer = i;
+        struct view cv;
+        view(vpeer, &cv);
+        const struct meta_member *mb = meta_member(&cv.m, ids[r]);
+        struct state_want back = {ids[r], META_UP, mb ? mb->incarnation + 1 : 1};
+        view_free(&cv);
+        stop(r, SIGKILL);
+        xargs[r] = xa[r];
+        start(r);
+        await_view_ms(vpeer, p_member_state, &back, "ecwhole: e42 replica back UP with release-gc armed", 4 * WAIT_MS);
     }
     tsdbc_close(c);
     tsdbc_close(ct);
@@ -30549,44 +30579,52 @@ static void scen_ecwhole(void)
     /* Bring victim V back UP! */
     penv[V] = NULL;
     start(V);
-    struct state_want vw = {ids[V], META_UP, 1};
-    await_view(S, p_member_state, &vw, "victim V returned META_UP");
 
+    /* Every armed replica applies the committed MK_GC_RELEASE, so each one that passes the point before the first hit
+     * disarms it hits CP_RELEASE_GC (the leader, and followers that apply it in that window). Each one that
+     * hit is restarted without the point while V's chunks of (e42, vpos) are released to 0, completed from the
+     * durable GCMK after CP_RELEASE_GC. The arm file goes at the first hit, before anything else; the loop ends only
+     * on a pass that reaped nobody, begun after that unlink, so no armed replica that hit is left unreaped. */
     int r_hit = -1;
-    cst = 0;
-    for (uint64_t t0 = now_ms(); r_hit < 0;) {
+    for (uint64_t t0 = now_ms(), t_hit = 0;; usleep(50000)) {
+        bool reaped = false;
         for (int k = 0; k < narmed; k++) {
             int rs = armed_reps[k];
             if (pids[rs] <= 0)
                 continue;
-            pid_t w = waitpid(pids[rs], &cst, WNOHANG);
-            if (w == pids[rs]) {
-                pids[rs] = 0;
+            cst = 0;
+            if (waitpid(pids[rs], &cst, WNOHANG) != pids[rs])
+                continue;
+            pids[rs] = 0;
+            reaped = true;
+            if (r_hit < 0) {
                 r_hit = rs;
-                break;
+                t_hit = now_ms();
+                unlink(rel_arm);
             }
+            if (!WIFEXITED(cst) || WEXITSTATUS(cst) != CRASH_EXIT_STATUS)
+                die("ecwhole: e42 replica %d exited with status 0x%x (expected %d from CP_RELEASE_GC)", rs, cst,
+                    CRASH_EXIT_STATUS);
+            if (!log_has(rs, "crash point release-gc"))
+                die("ecwhole: e42 replica %d log missing 'crash point release-gc'", rs);
+            penv[rs] = NULL;
+            start(rs);
         }
-        if (r_hit >= 0)
-            break;
-        if (now_ms() - t0 > 45000)
+        if (r_hit < 0 && now_ms() - t0 > 45000)
             die("ecwhole: no e42 replica hit CP_RELEASE_GC within 45 s (V has %d pos-%" PRIu32 " chunks left)",
                 ecw_count_pos_chunks(sdirs[V], num, vpos), vpos);
-        usleep(50000);
+        if (r_hit < 0 || reaped)
+            continue;
+        int left = ecw_count_pos_chunks(sdirs[V], num, vpos);
+        if (left == 0)
+            break;
+        if (now_ms() - t_hit > 90000)
+            die("ecwhole: victim V still holds %d chunks of (e42, pos %" PRIu32 ") after release (expected 0)", left,
+                vpos);
     }
-    if (!WIFEXITED(cst) || WEXITSTATUS(cst) != CRASH_EXIT_STATUS)
-        die("ecwhole: e42 replica %d exited with status 0x%x (expected %d from CP_RELEASE_GC)",
-            r_hit, cst, CRASH_EXIT_STATUS);
-    if (!log_has(r_hit, "crash point release-gc"))
-        die("ecwhole: e42 replica %d log missing 'crash point release-gc'", r_hit);
-    unlink(rel_arm);
-    penv[r_hit] = NULL;
-    start(r_hit);
-
-    /* Wait for V's chunks of (e42, vpos) to be released to 0 (completed from durable GCMK after CP_RELEASE_GC!). */
-    for (uint64_t t0 = now_ms(); ecw_count_pos_chunks(sdirs[V], num, vpos) != 0; usleep(100000))
-        if (now_ms() - t0 > 45000)
-            die("ecwhole: victim V still holds %d chunks of (e42, pos %" PRIu32 ") after release (expected 0)",
-                ecw_count_pos_chunks(sdirs[V], num, vpos), vpos);
+    /* V is UP (asked only now: until every armed replica that hit is restarted, a quorum of voters may be down). */
+    struct state_want vw = {ids[V], META_UP, 1};
+    await_view(S, p_member_state, &vw, "victim V returned META_UP");
     char sentinel_path[PATH_MAX + 256];
     snprintf(sentinel_path, sizeof sentinel_path, "%s/s%" PRIu32 "/%s", sdirs[V], num, sentinel_name);
     if (access(sentinel_path, F_OK) != 0)
@@ -30595,9 +30633,8 @@ static void scen_ecwhole(void)
     int v_left_b = ecw_count_vol_chunks(sdirs[V], num_b);
     if (v_left_b != norig_b)
         die("ecwhole: release touched sibling volume e42b on V (%d chunks left, expected %d)", v_left_b, norig_b);
-    if (ecw_count_vol_chunks(sdirs[S], num) != norig + ECW_NEW_DAYS)
-        die("ecwhole: S lost chunks after release (%d left, expected %d)",
-            ecw_count_vol_chunks(sdirs[S], num), norig + ECW_NEW_DAYS);
+    if (ecw_count_vol_chunks(sdirs[S], num) != nobj)
+        die("ecwhole: S lost chunks after release (%d left, expected %d)", ecw_count_vol_chunks(sdirs[S], num), nobj);
 
     /* Final oracle verification: all 32 days of e42 match t42, and e42b matches its baseline. */
     for (uint64_t t0 = now_ms(); !vol_rec(S, "e42", &e3) || !e3.leader; usleep(50000))
@@ -30635,9 +30672,9 @@ static void scen_ecwhole(void)
         penv[i] = NULL;
     epoll_after_two = 0;
     stop_all();
-    printf("  ecwhole: 30+2 objects, paced fill, mid-fill settles->B, filling reads->DOWN, whole-proposed & "
+    printf("  ecwhole: %d objects (%d+%d days), paced fill, mid-fill settles->B, filling reads->DOWN, whole-proposed & "
            "STRIPE_WHOLE(ver %" PRIu64 "), release-gc & V released (0 e42 / %d e42b chunks), all %d series match oracle\n",
-           barrier_ver, v_left_b, ECW_SERIES);
+           nobj, norig, ECW_NEW_DAYS, barrier_ver, v_left_b, ECW_SERIES);
 #endif
 }
 
