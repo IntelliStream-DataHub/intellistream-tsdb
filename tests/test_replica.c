@@ -2545,6 +2545,7 @@ typedef struct xport {
     uint32_t max_span;     /* the most rows in one record handed over (jr_rec_max_rows) */
     uint64_t synced_last;  /* the last position jr_ops.synced reported */
     size_t synced_bad;     /* reports that went back, or that were not the durable end at the time */
+    size_t tear;           /* the ship reads the newest segment short by this many bytes (a write still in flight) */
 } xport;
 
 static int cmp_u64(const void *a, const void *b)
@@ -2581,13 +2582,26 @@ static int xp_ship_logs(xport *x)
         wal_name(nm, sizeof nm, seqs[i]);
         if (read_file(dfd, nm, &b, &len) != 0)
             continue; /* unlinked meanwhile */
+        if (i == n - 1)
+            len -= x->tear < len ? x->tear : len;
         uint64_t off = seqs[i] == x->cseq ? x->coff : 0;
-        if (len > off) {
-            rc = replica_append(x->rep, seqs[i], off, b + off, len - off);
+        /* Only whole records, as a driver hands them over (jr_ops.bytes): the file is read while another thread's
+         * WAL write may still be in flight, and a concurrent read can see a prefix of it (a write that crosses a page
+         * is copied page by page, i_size moving after each one), so the tail can end inside a record. Handed to
+         * replica_append, that record fails its checks (TSDB_ERR_CORRUPT, which leader_marker_wait turns into a
+         * failed engine: test_replica lpar under TSan in CI). The rest is shipped by a later pump. */
+        size_t whole = off;
+        wal_rec wr;
+        for (size_t sz; whole < len && (sz = wal_record(b + whole, len - whole, seqs[i], whole, &wr)) != 0;)
+            whole += sz;
+        if (whole > off) {
+            rc = replica_append(x->rep, seqs[i], off, b + off, whole - off);
             x->cseq = seqs[i];
-            x->coff = len;
+            x->coff = whole;
         }
         free(b);
+        if (whole < len)
+            break; /* a later segment's records come after this one's tail */
     }
     close(dfd);
     if (rc == 0)
@@ -5989,6 +6003,25 @@ static void case_leader_parallel_bulk(void)
     xp_step(&x, "lpar: concurrent parallel bulk + small writes + class switch agree");
     xp_stop(&x);
     printf("  concurrent replicated parallel bulk inserts, small writes and class switch match leader/replica\n");
+}
+
+/* The test transport reads the leader's segments while other threads write them (lpar): a concurrent read can end inside
+ * a record whose write is still in flight, and the transport must hand the replica whole records only, the rest at a
+ * later pump (CI: TSan, test_replica lpar failed its inserts with TSDB_ERR_CORRUPT and a failed engine). */
+static void case_ship_torn(void)
+{
+    xport x;
+    xp_start(&x, "shiptorn");
+    for (int k = 0; k < 4; k++)
+        xp_rows(&x, 0, 10 * k, 3, (float)k);
+    x.tear = 5; /* inside the newest segment's last record */
+    CHECK_EQ(xp_pump(&x, ld_last(&x)), 0);
+    CHECK(eng_check(x.rep) == 0);
+    CHECK_EQ(replica_log_end(x.rep), ld_last(&x) - 3); /* the three whole records ahead of the torn one went */
+    x.tear = 0;
+    xp_step(&x, "shiptorn: the rest of the record comes with the next pump");
+    xp_stop(&x);
+    printf("  the test transport ships whole records of a segment read while a write is in flight\n");
 }
 
 /* L1b: a dictionary change on a leader (SERIES, STATE, RETENTION, CLASS) is a marker, the commit point, then the
@@ -9620,6 +9653,7 @@ int main(int argc, char **argv)
         case_leader_guards();
         case_leader_abandon();
         case_leader_parallel_bulk();
+        case_ship_torn();
         case_delete_reopen_race();
         if (strcmp(getenv("TEST_REPLICA_LEADER_ONLY"), "power") == 0)
             case_leader_power();
@@ -9680,6 +9714,7 @@ int main(int argc, char **argv)
     case_stage_damage();
     case_leader_gate();
     case_leader_parallel_bulk();
+    case_ship_torn();
     case_class_order();
     case_dict_commit();
     case_class_floor(0);
