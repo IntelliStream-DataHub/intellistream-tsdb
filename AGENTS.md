@@ -279,6 +279,9 @@ cgroup, so `nice` does not keep your work out of its way.
 - `src/stats_tenant.c`, `src/stats_hot.c` (`src/stats_priv.h`): statistics steps 3-4: the tenant list, map and
   per-partition vectors, the HyperLogLogs of active series, the hot lists (reads, writes, bytes per row) and the
   sampled page-cache residency; `tests/test_tenants.c` is their oracle, `tests/test_cli_stats.sh` the CLI's test.
+  A recount handles the events queued meanwhile (`partition_cut`), which can free any partition's vector
+  (`pv_drop_whole`): `tenants_step` lists its queue by key and looks each up again, never holds a `pvec *` across a
+  recount (`test_tenants` `test_step_drop`, hook `stats_test_step_hook`).
 - `src/stats.c`: statistics (`docs/design-stats.md`, steps 1-2): the per-thread query counters
   (`tsdb_query_totals`), the event ring and sweeper thread behind `tsdb_volume_stats`' column totals, and the
   per-series walk of `tsdb_series_stats`. `tests/test_stats.c` is its oracle (`stats_ring_cap`, `stats_pause` and

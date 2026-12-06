@@ -1441,6 +1441,7 @@ void eng_hot_collect(eng *db, void *writes_agg, void *bpr_agg, uint64_t sid_base
 extern atomic_uint stats_ring_cap;
 extern atomic_uint stats_pause;
 extern atomic_size_t stats_test_alloc_cap; /* tests: the tenant side's big allocations above this many bytes fail (0: off) */
+extern void (*_Atomic stats_test_step_hook)(size_t n, bool forced); /* tests: the sweeper calls it after listing the n queued partitions */
 extern atomic_uint_fast64_t stats_open_reconciles;
 extern atomic_uint_fast64_t sstats_budget;
 extern atomic_int_fast64_t stats_hot_clock_ms; /* tests: nonzero is "now" in ms for the hot-list windows and the HLL hours */

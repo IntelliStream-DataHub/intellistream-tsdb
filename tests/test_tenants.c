@@ -1147,6 +1147,103 @@ static void test_hotl_batch_parity(void)
     hotl_free(b);
 }
 
+/* A recount handles the events queued meanwhile (partition_cut). When those retire another partition that is queued
+ * in the same step, its vector is freed under the step's feet: the step must look each queued partition up again
+ * rather than touch the vector it listed (CI, ASan: heap-use-after-free in tenants_step). The sweeper is held right
+ * after it listed the queue [newer, older]; the older partition is dropped meanwhile; the recount of the newer one then
+ * takes the drop's events and frees the older one's vector before the step reaches it. */
+static pthread_mutex_t hk_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hk_cv = PTHREAD_COND_INITIALIZER;
+static int hk_state; /* 1 armed, 2 the sweeper waits in the hook, 3 released */
+
+static void step_hook(size_t n, bool forced)
+{
+    pthread_mutex_lock(&hk_mu);
+    /* only the settle's forced step: a periodic tick that lists both first counts neither (stats_recompute_s) */
+    if (hk_state == 1 && forced && n >= 2) {
+        hk_state = 2;
+        pthread_cond_broadcast(&hk_cv);
+        while (hk_state == 2)
+            pthread_cond_wait(&hk_cv, &hk_mu);
+    }
+    pthread_mutex_unlock(&hk_mu);
+}
+
+static void *settle_thread(void *arg)
+{
+    OK(tsdb_stats_settle(arg, 60000));
+    return NULL;
+}
+
+static void test_step_drop(const char *base)
+{
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/stepdrop", base);
+    OK(mkdir(dir, 0755));
+    tsdb_options o = base_opts();
+    o.partition_classes = 0;
+    const char *pf[] = {"a/"};
+    o.tenants = pf;
+    o.ntenants = 1;
+    tsdb *db;
+    OK(tsdb_open(dir, &o, &db));
+    ser sv[2];
+    size_t ns = 0;
+    add_series(db, sv, &ns, "a/x", TSDB_FLOAT32, dir);
+    add_series(db, sv, &ns, "b/y", TSDB_FLOAT64, dir);
+    /* two days, two parts each, merged and counted again: both vectors have a recent count */
+    for (int r = 0; r < 2; r++)
+        for (size_t i = 0; i < ns; i++)
+            put_rows(db, sv[i].id, sv[i].type, T0, 60000, (size_t)r * 7, 2 * 1440 - 10);
+    OK(tsdb_optimize(db));
+    check_tenants(db, sv, ns, pf, 1, "step drop: counted");
+
+    eng *e = tsdb_test_engine(db, 0);
+    int64_t keys[2];
+    size_t nk = 0;
+    pthread_mutex_lock(&e->lock);
+    for (size_t i = 0; i < e->nparts; i++)
+        if (!nk || keys[nk - 1] != e->parts[i]->partition) {
+            if (nk < 2)
+                keys[nk] = e->parts[i]->partition;
+            nk++;
+        }
+    pthread_mutex_unlock(&e->lock);
+    CHECK(nk == 2);
+    if (nk != 2) {
+        tsdb_close(db);
+        return;
+    }
+    /* a new part in each, then the newer partition merged before the older one: the queue is [newer, older] */
+    for (size_t i = 0; i < ns; i++)
+        put_rows(db, sv[i].id, sv[i].type, T0, 60000, 3, 2 * 1440 - 10);
+    OK(eng_optimize_keys(e, &keys[1], 1));
+    OK(eng_optimize_keys(e, &keys[0], 1));
+
+    hk_state = 1;
+    atomic_store(&stats_test_step_hook, step_hook);
+    pthread_t th;
+    pthread_create(&th, NULL, settle_thread, db);
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 60;
+    pthread_mutex_lock(&hk_mu);
+    while (hk_state == 1 && pthread_cond_timedwait(&hk_cv, &hk_mu, &dl) == 0)
+        ;
+    bool held = hk_state == 2;
+    pthread_mutex_unlock(&hk_mu);
+    CHECK(held); /* the settle's step listed both partitions */
+    OK(tsdb_drop_before(db, T0 + DAY)); /* the older partition, whole: its vector goes without a walk */
+    pthread_mutex_lock(&hk_mu);
+    hk_state = 3;
+    pthread_cond_broadcast(&hk_cv);
+    pthread_mutex_unlock(&hk_mu);
+    pthread_join(th, NULL);
+    atomic_store(&stats_test_step_hook, NULL);
+    check_tenants(db, sv, ns, pf, 1, "step drop: after the drop");
+    tsdb_close(db);
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_tenants", 1200);
@@ -1164,6 +1261,7 @@ int main(int argc, char **argv)
         rm_rf(base);
         return 0;
     }
+    test_step_drop(base);
     test_oracle(base);
     test_ingest(base);
     test_hll(base);

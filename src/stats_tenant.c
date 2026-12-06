@@ -26,6 +26,8 @@
 
 /* Tests only (test_tenants): makes the tenant side's large allocations fail, as under memory pressure. */
 atomic_size_t stats_test_alloc_cap;
+/* Tests only (test_tenants): called by the sweeper in each tenants_step once it has listed the n queued partitions. */
+void (*_Atomic stats_test_step_hook)(size_t n, bool forced);
 
 static bool alloc_refused(size_t n)
 {
@@ -1304,14 +1306,20 @@ bool tenants_step(struct estats *es, bool forced)
     size_t units = 0, nq = 0;
     for (pvec *q = es->qhead; q; q = q->qnext)
         nq++;
-    pvec **snap = nq ? malloc(nq * sizeof *snap) : NULL;
+    /* The queue's partitions by key, never by pointer: a recount handles the events queued meanwhile (partition_cut),
+     * and a retirement among them frees the vector of another partition of this list (pv_drop_whole), so each is
+     * looked up again before it is touched. */
+    int64_t *snap = nq ? malloc(nq * sizeof *snap) : NULL;
     nq = 0;
     for (pvec *q = es->qhead; snap && q; q = q->qnext)
-        snap[nq++] = q;
+        snap[nq++] = q->key;
+    void (*hook)(size_t, bool) = atomic_load(&stats_test_step_hook);
+    if (hook)
+        hook(nq, forced);
     bool due_left = false;
     for (size_t i = 0; i < nq && !stats_stopping(es); i++) {
-        pvec *pv = snap[i];
-        if (!pv->inq)
+        pvec *pv = pv_lookup(es, snap[i]);
+        if (!pv || !pv->inq)
             continue; /* counted or freed meanwhile */
         if (!(forced || pv->tgen != es->tl_gen || now - pv->last_ns >= es->recompute_ns))
             continue;
