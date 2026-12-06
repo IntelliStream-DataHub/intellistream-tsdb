@@ -346,6 +346,20 @@ static bool wait_settled(eng *db, int64_t key, int ms)
     return false;
 }
 
+/* Fakes the format of a listed part (a v8 header) and returns the old length. The tier's settle thread reads hdr_len
+ * (reencodeable, settleable) under db->lock while a case runs, so the write takes it too; never hold it across the
+ * eng_settle / eng_reencode call that follows, which takes it itself. Nothing in src/ writes hdr_len after the open.
+ * The lock covers only readers that hold it: granule_read_map and sfill_prepare read hdr_len without it, and nothing
+ * runs them on this part while the fake lasts (the clock is faked, nothing is due to settle, no query reads it). */
+static uint32_t set_hdr_len(eng *db, part *p, uint32_t len)
+{
+    pthread_mutex_lock(&db->lock);
+    uint32_t old = p->hdr_len;
+    p->hdr_len = len;
+    pthread_mutex_unlock(&db->lock);
+    return old;
+}
+
 /* waits for `rounds` more rounds of the settle thread */
 static void wait_rounds(int rounds)
 {
@@ -386,10 +400,9 @@ static void basic_case(void)
     if (n == 2) {
         part *a = p[0]->max_block < p[1]->max_block ? p[0] : p[1], *b = a == p[0] ? p[1] : p[0];
         /* a part carried over from format 8 is skipped (rewritten alone first) */
-        uint32_t hl = a->hdr_len;
-        a->hdr_len = 24;
+        uint32_t hl = set_hdr_len(d.db, a, 24);
         CHECK(eng_settle(d.db, 0, &a, 1, NULL) == TSDB_ERR_NOTFOUND);
-        a->hdr_len = hl;
+        set_hdr_len(d.db, a, hl);
         /* the newer part first: as an .ec part it must still rank above A */
         uint64_t bh = xxh64(b->map, b->map_len, 0), bl = b->map_len, bmin = b->min_block, bmax = b->max_block;
         int64_t t0 = eng_now_ms(d.db);
@@ -2666,10 +2679,9 @@ static void reencode_case(void)
             /* Also check v8 .part barrier: a v8 part is refused by eng_reencode */
             n = key_parts(d.db, 0, ps, 8);
             if (n == 2 && !part_is_ec(ps[0])) {
-                uint32_t hl = ps[0]->hdr_len;
-                ps[0]->hdr_len = PART_HDR_V8;
+                uint32_t hl = set_hdr_len(d.db, ps[0], PART_HDR_V8);
                 CHECK(eng_reencode(d.db, 0, ps, 2, NULL) == TSDB_ERR_NOTFOUND);
-                ps[0]->hdr_len = hl;
+                set_hdr_len(d.db, ps[0], hl);
             }
             unref_all(ps, n);
         }
