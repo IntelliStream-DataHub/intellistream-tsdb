@@ -6,7 +6,7 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
-## [0.11.0] - 2026-12-03
+## [0.11.0] - 2026-12-06
 
 **Compat triple & maintenance window:** `0.11.0` sets the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`,
 `PL_CL_VERSION`) to **`10 14 12`** (`level 1`; wire protocol `15`, floor `12`; embedded C ABI `7`). Because disk
@@ -20,6 +20,22 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **Failover under heartbeat-only cuts, bounded owner forward queue, and streaming restore manifests (`server/cluster.c`,
+  `server/tsdbd.c`, `server/fwd.[ch]`, `src/bkstore.[ch]`, `server/restore.c`).**
+  - When a replicated volume leader's heartbeats to the Raft leader are cut while its peer/data links remain up, its
+    lease expires so it cannot serve traffic, yet it still answered `F_FENCE` with the highest durable position and was
+    re-elected without a lease until the cut healed. `promo_step` now excludes the unheard old leader on
+    `META_GR_UNHEARD` and prefers live (`heard_fresh`) ISR replies over unheard/DOWN followers (`test_cluster failoverhb`,
+    mutant `unheardold`).
+  - Bounded the owner's forwarded-request queue (`fq_head`, capped at 4,096 requests / 128 MiB) so a client flood
+    against a stalled leader cannot exhaust RAM; excess requests are refused with a best-effort non-blocking
+    `TSDB_ERR_UNAVAILABLE` reply from the forwarding dispatcher (`test_cluster fwdqcap`).
+  - Streamed backup volume manifest decoding (`src/bkstore.c`) and staged `MANIFEST` checksum verification
+    (`server/restore.c`) in fixed 64–256 KiB buffers, compacted `bks_file_entry`/`bks_obj_entry`, checked duplicates
+    in-place, and freed the volume manifest before post-restore `SNAPMAN` install, eliminating the 64 MiB raw manifest
+    copy and temporary name-index allocation during restore.
+  - Fixed `--tls-sni` startup cleanup on OOM and early-exit paths, and hardened `tsdbd_hooks` option validation and
+    external-principal admin-op refusal.
 - **Client-side offline write queue / disk spool (`client/tsdb_spool.{c,h}`, `client/rust/src/spool.rs`,
   `client/python/src/spool.rs`, `client/java/.../TsdbSpool.java`).** Added an opt-in store-and-forward buffered writer
   (`tsdbc_spool`, `tsdb_client::Spool`, `tsdb_client.Spool`, `TsdbSpool`) across all four clients (Apache-2.0, no engine

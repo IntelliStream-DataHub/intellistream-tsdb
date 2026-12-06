@@ -2036,6 +2036,86 @@ static void case_fifo(void)
     printf("  fifo: a FIFO on the target fails each open at once, none blocks %s\n", fails == fails0 ? "OK" : "FAILED");
 }
 
+/* Large volume manifest (> BKS_IO_CHUNK = 256 KiB): exercises multi-chunk streaming bks_rd_read,
+ * body/trailer hash split across chunks, hash-first corrupt rejection, and in-place duplicate-name detection. */
+static void case_large_vol_man(void)
+{
+    char tdir[PATH_MAX];
+    snprintf(tdir, sizeof tdir, "%s/large_vm", S);
+    bks_store *st = NULL;
+    CHECK(bks_open(tdir, UUID_A, &st) == 0);
+
+    const size_t NF = 6000;
+    struct bks_vol_man vm;
+    memset(&vm, 0, sizeof vm);
+    vm.backup_id = 1;
+    vm.volume = 0;
+    memcpy(vm.vuuid, UUID_B, 16);
+    vm.p = 42;
+    vm.epoch = 2;
+    vm.nfiles = NF;
+    vm.files = calloc(NF, sizeof *vm.files);
+    CHECK(vm.files != NULL);
+    for (size_t i = 0; i < NF; i++) {
+        /* Unsorted input order so in-place sort during decode is exercised too. */
+        size_t idx = NF - 1 - i;
+        snprintf(vm.files[i].name, sizeof vm.files[i].name, "p1704067200000_%06zu_%06zu_0.part", idx + 1, idx + 1);
+        vm.files[i].kind = BK_FILE_PART;
+        vm.files[i].size = 4096 + idx;
+        vm.files[i].xxh64 = 0x1000000000000000ULL + idx;
+        vm.files[i].ppos = idx;
+    }
+
+    uint64_t msz = 0, mxxh = 0;
+    CHECK(bks_write_vol_man(st, &vm, &msz, &mxxh) == 0);
+    CHECK(msz > (256u << 10)); /* must span multiple BKS_IO_CHUNK reads */
+
+    /* 1. Clean multi-chunk decode roundtrip. */
+    struct bks_vol_man got;
+    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, mxxh, &got) == 0);
+    CHECK(got.nfiles == NF && got.nobjs == 0 && got.p == 42 && got.epoch == 2);
+    for (size_t i = 0; i < NF; i++) {
+        char expect[96];
+        snprintf(expect, sizeof expect, "p1704067200000_%06zu_%06zu_0.part", i + 1, i + 1);
+        if (strcmp(got.files[i].name, expect) != 0 || got.files[i].size != 4096 + i ||
+            got.files[i].xxh64 != 0x1000000000000000ULL + i) {
+            fprintf(stderr, "large_vol_man: mismatch at sorted index %zu (got %s, want %s)\n", i, got.files[i].name,
+                    expect);
+            fails++;
+            break;
+        }
+    }
+    bks_vol_man_free(&got);
+
+    char vname[BKS_VOL_MAN_NAME_MAX], mpath[PATH_MAX];
+    CHECK(bks_vol_man_name(0, mxxh, vname, sizeof vname) == 0);
+    snprintf(mpath, sizeof mpath, "%s/backups/1/%s", bks_root_path(st), vname);
+
+    /* 2. Flip a byte right at the 256 KiB chunk boundary -> CORRUPT (caught by hash-first & streaming body hash). */
+    CHECK(flip_byte(mpath, 256u << 10) == 0);
+    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, mxxh, &got) == TSDB_ERR_CORRUPT);
+    CHECK(flip_byte(mpath, 256u << 10) == 0); /* restore */
+
+    /* 3. Flip a byte in the 8-byte trailer -> CORRUPT. */
+    CHECK(flip_byte(mpath, msz - 1) == 0);
+    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, mxxh, &got) == TSDB_ERR_CORRUPT);
+    CHECK(flip_byte(mpath, msz - 1) == 0); /* restore */
+    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, mxxh, &got) == 0);
+    bks_vol_man_free(&got);
+
+    /* 4. Duplicate filename in a valid-checksum >256 KiB manifest -> CORRUPT via in-place duplicate check. */
+    snprintf(vm.files[NF / 2].name, sizeof vm.files[NF / 2].name, "%s", vm.files[0].name);
+    uint64_t dsz = 0, dxxh = 0;
+    CHECK(bks_write_vol_man(st, &vm, &dsz, &dxxh) == 0);
+    CHECK(dsz > (256u << 10));
+    CHECK(bks_read_vol_man(tdir, UUID_A, 1, 0, dxxh, &got) == TSDB_ERR_CORRUPT);
+
+    free(vm.files);
+    bks_close(st);
+    printf("  large_vol_man: %zu-file (%" PRIu64 " B) streaming decode, chunk-edge/trailer rot, and dup reject OK\n",
+           NF, msz);
+}
+
 int main(int argc, char **argv)
 {
 #ifdef __linux__
@@ -2110,6 +2190,8 @@ int main(int argc, char **argv)
         case_late_attempt();
     if (!only || strcmp(only, "fifo") == 0)
         case_fifo();
+    if (!only || strcmp(only, "large_vol_man") == 0)
+        case_large_vol_man();
 
     if (fails == 0)
         sh("rm -rf '%s'", S);

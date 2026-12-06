@@ -153,6 +153,8 @@ int fwd_sendv(struct fwd *f, uint32_t peer, int kind, const void *hdr, size_t hn
               uint64_t frame_id, uint64_t deadline_ns);
 /* The reply to a FWD request, on the connection it came on (FWD_E_DOWN once that connection is gone). Any thread. */
 int fwd_reply(struct fwd *f, const struct fwd_from *from, uint64_t frame_id, const void *p, size_t n);
+/* Non-blocking variant for the dispatcher thread (e.g. refusing a request when the owner queue is full). */
+int fwd_reply_nowait(struct fwd *f, const struct fwd_from *from, uint64_t frame_id, const void *p, size_t n);
 /* A request that must not be served on the connection it came on (a write op on FWDQ, a read on FWD: a flipped op
  * with the link's frame check off): that connection ends, so the entry's frames in flight there are lost (WRITTEN and
  * lost: their clients' connections close) and no reply is sent. Counted as refused. Any thread. */

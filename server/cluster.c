@@ -1833,8 +1833,9 @@ enum cl_mutant {
     CLM_DONEBEFOREALL = 44,   /* cbackup writes MANIFEST + commits BACKUP_DONE after first volume (test_cluster backup) */
     CLM_BUMPEARLY = 45,       /* P2: test_bump_rules_mask applies rule bit 0 at cluster version 1 (before finish) */
     CLM_PREPARENOHEARD = 46,  /* cl_raft_quorum_without counts a voter that never answered this leader (test_cluster preparequorum) */
-    CLM_STOPSILENCE = 47      /* the time the cluster loop did not run counts as the members' silence (loopstall) and
+    CLM_STOPSILENCE = 47,     /* the time the cluster loop did not run counts as the members' silence (loopstall) and
                                * as the new leader's time to hear them (leader_settled) */
+    CLM_UNHEARDOLD = 48       /* promo_step keeps p->old in g.reply[] on META_GR_UNHEARD (failoverhb) */
 };
 
 static int cl_mutant(void);
@@ -2467,6 +2468,7 @@ static int cl_mutant(void)
             : !strcmp(e, "bumpearly")       ? CLM_BUMPEARLY
             : !strcmp(e, "preparenoheard")  ? CLM_PREPARENOHEARD
             : !strcmp(e, "stopsilence")     ? CLM_STOPSILENCE
+            : !strcmp(e, "unheardold")      ? CLM_UNHEARDOLD
                                             : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -10669,21 +10671,60 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
     g.target = p->target;
     g.min_end = p->min_end;
     /* not the failed or the cut-off one; a planned transfer (target) passes every reply, the drained old leader's
-     * included, so that no member is left `unanswered` (ctr_reply_passes, D14). For an OUT/DESTROYED leader, prefer
-     * another ISR member if one replied, else fall back to the old leader so a sole-ISR volume never wedges. */
-    int other_replied = 0;
+     * included, so that no member is left `unanswered` (ctr_reply_passes, D14). For an unheard leader
+     * (META_GR_UNHEARD), exclude p->old while it is still unheard (!heard_fresh) so a leader whose heartbeats are cut
+     * while its data/peer links stay up cannot answer F_FENCE with the highest durable end and be re-elected without
+     * a lease (nor spin epochs if no other ISR member answered); once p->old is heard_fresh again (e.g. a restarted
+     * sole-ISR leader), it becomes eligible immediately without waiting for DEPOSED_HOLD_NS. When any eligible
+     * replying member is live (not DOWN/DESTROYED and heard_fresh), prefer live replying members over unheard/DOWN
+     * followers. For an OUT/DESTROYED leader under other reasons (e.g. RESIGNED), prefer another ISR member if one
+     * replied, else fall back so a sole-ISR volume never wedges. */
+    int other_replied = 0, live_replied = 0;
+    int skip_unheard = cl_mutant() != CLM_UNHEARDOLD;
+    int skip_unheard_old = p->reason == META_GR_UNHEARD && skip_unheard && !heard_fresh(p->old, now);
     for (uint32_t i = 0; i < p->nfenced; i++)
         if (p->replied[i] && p->fenced[i] != p->old)
             other_replied = 1;
-    for (uint32_t i = 0; i < p->nfenced; i++)
-        if (p->replied[i] && (p->target ? ctr_reply_passes(p->target, p->fenced[i])
-                                        : !((p->reason == META_GR_FENCED || p->reason == META_GR_PLANNED ||
-                                             (om && om->state >= META_OUT && other_replied)) &&
-                                            p->fenced[i] == p->old))) {
+    if (!p->target && skip_unheard) {
+        for (uint32_t i = 0; i < p->nfenced; i++) {
+            if (!p->replied[i])
+                continue;
+            int excl_old = (p->reason == META_GR_FENCED || p->reason == META_GR_PLANNED || skip_unheard_old ||
+                            (om && om->state >= META_OUT && other_replied)) &&
+                           p->fenced[i] == p->old;
+            const struct meta_member *rm = meta_member(&C.sm, p->fenced[i]);
+            int rid_ok = 0;
+            for (uint32_t k = 0; k < v->nrep; k++)
+                if (v->rep[k].node == p->fenced[i] && p->reply[i].rid == v->rep[k].rid &&
+                    meta_volume_in_isr(v, p->fenced[i])) {
+                    rid_ok = 1;
+                    break;
+                }
+            if (!excl_old && rid_ok && rm && rm->state != META_DOWN && rm->state != META_DESTROYED &&
+                heard_fresh(p->fenced[i], now))
+                live_replied = 1;
+        }
+    }
+    for (uint32_t i = 0; i < p->nfenced; i++) {
+        if (!p->replied[i])
+            continue;
+        int pass;
+        if (p->target) {
+            pass = ctr_reply_passes(p->target, p->fenced[i]);
+        } else {
+            int excl_old = (p->reason == META_GR_FENCED || p->reason == META_GR_PLANNED || skip_unheard_old ||
+                            (om && om->state >= META_OUT && other_replied)) &&
+                           p->fenced[i] == p->old;
+            const struct meta_member *rm = meta_member(&C.sm, p->fenced[i]);
+            int live = rm && rm->state != META_DOWN && rm->state != META_DESTROYED && heard_fresh(p->fenced[i], now);
+            pass = !excl_old && (!live_replied || live);
+        }
+        if (pass) {
             g.reply[g.nreplies++] = p->reply[i];
             if (p->reply[i].durable > best)
                 best = p->reply[i].durable;
         }
+    }
     int rc = meta_promote_pick(v, &g, &g.leader);
     if (rc != META_OK) {
         if (!p->said)

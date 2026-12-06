@@ -195,18 +195,20 @@ static int ext_lookup(void *ctx, const char *name, user **out_user, char *tenant
     shared_state *s = ctx;
     if (atomic_load(&s->ext_revoked))
         return TSDB_ERR_NOTFOUND;
-    if (strcmp(name, "key:sensor-01") != 0)
+    bool is_admin_ext = strcmp(name, "key:admin-01") == 0;
+    if (strcmp(name, "key:sensor-01") != 0 && !is_admin_ext)
         return TSDB_ERR_NOTFOUND;
     user *u = calloc(1, sizeof *u);
     if (!u)
         return TSDB_ERR_NOMEM;
-    u->uid = AUTH_EXT_UID_BASE + 1;
+    u->uid = AUTH_EXT_UID_BASE + (is_admin_ext ? 2u : 1u);
     u->flags = 0;
     snprintf(u->name, sizeof u->name, "%s", name);
     u->has_verifier = true;
     u->v = s->ext_verifier;
     u->batch = 1;
-    if (user_change_grant(u, SEL_PREFIX, "t_a/", 4, R_READ | R_INSERT, true) != 0) {
+    uint8_t rights = is_admin_ext ? (R_READ | R_INSERT | R_ADMIN) : (R_READ | R_INSERT);
+    if (user_change_grant(u, SEL_PREFIX, "t_a/", 4, rights, true) != 0) {
         user_release(u);
         return TSDB_ERR_NOMEM;
     }
@@ -258,6 +260,16 @@ static void nap_ms(int ms)
         }                                                                                                          \
         CHECK(cond);                                                                                               \
     } while (0)
+
+static int slow_raw_cb(void *ctx, const int64_t *ts, const float *vals, size_t n)
+{
+    (void)ts;
+    (void)vals;
+    size_t *cnt = ctx;
+    *cnt += n;
+    nap_ms(200); /* pace client reads so the server's 1 s tick fires query_deadline_ms mid-stream */
+    return 0;
+}
 
 static int slow_values_cb(void *ctx, const int64_t *ts, const tsdb_values *col, size_t n)
 {
@@ -489,9 +501,24 @@ int main(int argc, char **argv)
     CHECK(tsdbc_connect_auth("127.0.0.1", port, "key:sensor-01", "ext-secret-123", &ec1) == 0 && ec1 != NULL);
     CHECK(atomic_load(&g_st->ext_logins) == 1);
 
-    /* 2nd concurrent connection from ext user must be rejected by on_conn_auth. */
+    /* 2nd concurrent connection from ext user must be rejected by on_conn_auth,
+     * and ext_ops->on_login MUST NOT fire for the rejected login. */
     CHECK(tsdbc_connect_auth("127.0.0.1", port, "key:sensor-01", "ext-secret-123", &ec2) != 0 && ec2 == NULL);
     CHECK(atomic_load(&g_st->conn_rejected) == 1);
+    CHECK(atomic_load(&g_st->ext_logins) == 1);
+
+    /* External principals holding R_ADMIN on their own prefix are still refused user-admin ops with DENIED
+     * (never hitting USERS / disconnecting with AUTH), and the connection stays usable afterwards. */
+    tsdbc_user *ulist = NULL;
+    size_t nulist = 0;
+    atomic_store(&g_st->conn_limit, 0);
+    tsdbc *ec_adm = NULL;
+    CHECK(tsdbc_connect_auth("127.0.0.1", port, "key:admin-01", "ext-secret-123", &ec_adm) == 0 && ec_adm != NULL);
+    CHECK(tsdbc_user_list(ec_adm, &ulist, &nulist) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_user_create(ec_adm, "t_a/ext_sub", "subpass123", 0, 0) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_insert_series_values(ec_adm, sa, ts, &col, 10) == 0);
+    tsdbc_close(ec_adm);
+    atomic_store(&g_st->conn_limit, 1);
 
     /* Scoped access: t_a/ allowed, t_b/ denied. */
     CHECK(tsdbc_insert_series_values(ec1, sa, ts, &col, 10) == 0);
@@ -568,6 +595,27 @@ int main(int argc, char **argv)
     size_t scnt = 0;
     int s_rc = tsdbc_query_values(rc, sl, 0, 1800000000000LL, NULL, slow_values_cb, &scnt);
     CHECK(s_rc == TSDB_ERR_STOPPED);
+
+    /* Same deadline check for QUERY_RAW (covers raw_cb cancellation & STOPPED mapping). */
+    tsdb_sid sl_f32 = 0;
+    CHECK(tsdbc_series_create(rc, "t_a/slow_f32", TSDB_FLOAT32, NULL, &sl_f32) == 0);
+    int64_t *rts = malloc(BIG_N * sizeof *rts);
+    float *rv = malloc(BIG_N * sizeof *rv);
+    CHECK(rts && rv);
+    atomic_store(&g_st->query_timeout_ms, 0);
+    for (int j = 0; j < 20; j++) {
+        for (int i = 0; i < BIG_N; i++) {
+            rts[i] = 1700000000000LL + ((int64_t)j * BIG_N + i) * 10;
+            rv[i] = (float)(i & 1023);
+        }
+        CHECK(tsdbc_insert_series(rc, sl_f32, rts, rv, BIG_N) == 0);
+    }
+    free(rts);
+    free(rv);
+    atomic_store(&g_st->query_timeout_ms, 50);
+    scnt = 0;
+    s_rc = tsdbc_query_raw(rc, sl_f32, 0, 1800000000000LL, slow_raw_cb, &scnt);
+    CHECK(s_rc == TSDB_ERR_STOPPED);
     atomic_store(&g_st->query_timeout_ms, 0);
 
     /* Connection MUST remain usable after both CANCEL and deadline cancellation. */
@@ -637,6 +685,36 @@ int main(int argc, char **argv)
     CHECK(atomic_load(&g_st->closing_calls) == 1);
     CHECK(atomic_load(&g_st->stop_calls) == 1);
     CHECK(atomic_load(&g_st->admit_ok) == atomic_load(&g_st->exit_calls));
+
+    /* 11. Hook extra_opts validation: val < 0x200, flag != NULL, and built-in name collisions must be refused (exit 2). */
+    {
+        static int dummy_flag = 0;
+        static const struct option bad_val_opt[] = {{"bad-val", no_argument, 0, 0x1ff}};
+        static const struct option bad_col_opt[] = {{"port", required_argument, 0, 0x210}};
+        static const struct option bad_flg_opt[] = {{"bad-flag", no_argument, &dummy_flag, 0x211}};
+        const struct option *cases[3] = {bad_val_opt, bad_col_opt, bad_flg_opt};
+        for (int ci = 0; ci < 3; ci++) {
+            pid_t cp = fork();
+            CHECK(cp >= 0);
+            if (cp == 0) {
+                int dn = open("/dev/null", O_WRONLY);
+                if (dn >= 0) {
+                    dup2(dn, STDERR_FILENO);
+                    close(dn);
+                }
+                tsdbd_hooks bh = {0};
+                bh.prog_name = "tsdbd-bad-opt";
+                bh.extra_opts = cases[ci];
+                bh.extra_nopts = 1;
+                char *bargv[] = {"tsdbd-bad-opt", "--no-config", "--version", NULL};
+                _exit(tsdbd_run(3, bargv, &bh));
+            }
+            if (cp > 0) {
+                int st = 0;
+                CHECK(waitpid(cp, &st, 0) == cp && WIFEXITED(st) && WEXITSTATUS(st) == 2);
+            }
+        }
+    }
 
     munmap(g_st, sizeof *g_st);
     unlink(pf);

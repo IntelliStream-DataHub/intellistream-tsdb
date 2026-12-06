@@ -125,17 +125,11 @@ static inline bool mut_is(int m)
 #define BKS_P4 9650029242287828579ULL
 #define BKS_P5 2870177450012600261ULL
 
-typedef struct bks_xs {
-    uint64_t v[4], total;
-    uint8_t buf[32];
-    size_t nbuf;
-} bks_xs;
-
 static inline uint64_t bks_rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
 static inline uint64_t bks_xround(uint64_t acc, uint64_t in) { return bks_rotl64(acc + in * BKS_P2, 31) * BKS_P1; }
 static inline uint64_t bks_xmerge(uint64_t acc, uint64_t v) { return (acc ^ bks_xround(0, v)) * BKS_P1 + BKS_P4; }
 
-static void bks_xs_init(bks_xs *s)
+void bks_xs_init(bks_xs *s)
 {
     memset(s, 0, sizeof *s);
     s->v[0] = BKS_P1 + BKS_P2;
@@ -150,7 +144,7 @@ static void bks_xs_stripe(bks_xs *s, const uint8_t *p)
         s->v[i] = bks_xround(s->v[i], get64(p + 8 * i));
 }
 
-static void bks_xs_update(bks_xs *s, const void *data, size_t len)
+void bks_xs_update(bks_xs *s, const void *data, size_t len)
 {
     const uint8_t *p = data, *end = p + len;
     s->total += len;
@@ -170,7 +164,7 @@ static void bks_xs_update(bks_xs *s, const void *data, size_t len)
     s->nbuf = (size_t)(end - p);
 }
 
-static uint64_t bks_xs_digest(const bks_xs *s)
+uint64_t bks_xs_digest(const bks_xs *s)
 {
     uint64_t h;
     if (s->total >= 32) {
@@ -1526,9 +1520,76 @@ static bool bks_valid_name(const char *s, size_t max_len)
     return true;
 }
 
-static int cmp_str_ptr(const void *a, const void *b)
+static int cmp_file_entry(const void *a, const void *b)
 {
-    return strcmp(*(const char *const *)a, *(const char *const *)b);
+    return strcmp(((const struct bks_file_entry *)a)->name, ((const struct bks_file_entry *)b)->name);
+}
+
+static int cmp_obj_entry(const void *a, const void *b)
+{
+    return strcmp(((const struct bks_obj_entry *)a)->name, ((const struct bks_obj_entry *)b)->name);
+}
+
+/* Buffered streaming reader with dual xxh64 (body [0, len-8) and whole file [0, len)) so large
+ * manifests decode without holding a 64 MiB raw copy alongside the decoded entry arrays. */
+struct bks_rd {
+    int fd;
+    uint64_t off, len;
+    uint8_t *buf;
+    size_t cap, pos, end;
+    bks_xs xs_body;
+    bks_xs xs_all;
+};
+
+static int bks_rd_init(struct bks_rd *r, int fd, uint64_t len)
+{
+    memset(r, 0, sizeof *r);
+    r->fd = fd;
+    r->len = len;
+    r->cap = len < BKS_IO_CHUNK ? (size_t)(len ? len : 1) : BKS_IO_CHUNK;
+    r->buf = malloc(r->cap);
+    if (!r->buf)
+        return TSDB_ERR_NOMEM;
+    bks_xs_init(&r->xs_body);
+    bks_xs_init(&r->xs_all);
+    return 0;
+}
+
+static void bks_rd_free(struct bks_rd *r)
+{
+    free(r->buf);
+    r->buf = NULL;
+}
+
+static int bks_rd_read(struct bks_rd *r, void *dst, size_t n)
+{
+    uint8_t *out = dst;
+    while (n > 0) {
+        if (r->pos == r->end) {
+            if (r->off >= r->len)
+                return TSDB_ERR_CORRUPT;
+            size_t take = r->len - r->off > r->cap ? r->cap : (size_t)(r->len - r->off);
+            int rc = pread_exact(r->fd, r->buf, take, r->off);
+            if (rc)
+                return rc;
+            bks_xs_update(&r->xs_all, r->buf, take);
+            if (r->len >= 8 && r->off < r->len - 8) {
+                uint64_t body_rem = (r->len - 8) - r->off;
+                size_t btake = body_rem > take ? take : (size_t)body_rem;
+                bks_xs_update(&r->xs_body, r->buf, btake);
+            }
+            r->off += take;
+            r->pos = 0;
+            r->end = take;
+        }
+        size_t avail = r->end - r->pos;
+        size_t cp = avail < n ? avail : n;
+        memcpy(out, r->buf + r->pos, cp);
+        r->pos += cp;
+        out += cp;
+        n -= cp;
+    }
+    return 0;
 }
 
 static int vol_man_encode(const struct bks_vol_man *m, uint8_t **buf_out, size_t *len_out)
@@ -1603,7 +1664,7 @@ static int vol_man_encode(const struct bks_vol_man *m, uint8_t **buf_out, size_t
 
 static bool bks_kind_name_ok(uint8_t kind, const char *name)
 {
-    if (!bks_valid_name(name, 96))
+    if (!bks_valid_name(name, sizeof(((struct bks_file_entry *)0)->name)))
         return false;
     if (!strncmp(name, "retired_", 8) || !strncmp(name, "settled_", 8))
         return false;
@@ -1630,121 +1691,188 @@ static bool bks_kind_name_ok(uint8_t kind, const char *name)
     }
 }
 
-static int vol_man_decode(const uint8_t *b, size_t len, bool skip_sum, struct bks_vol_man *m)
+static int vol_man_decode_fd(int fd, uint64_t len, uint64_t expected_xxh, bool skip_sum, struct bks_vol_man *m,
+                             uint64_t *raw_xxh)
 {
     memset(m, 0, sizeof *m);
     const size_t head = 104;
-    if (len < head + 8 || memcmp(b, BKS_VOL_MAGIC, 8) != 0)
+    if (len < head + 8)
         return TSDB_ERR_CORRUPT;
-    if (!skip_sum && get64(b + len - 8) != xxh64(b, len - 8, 0))
-        return TSDB_ERR_CORRUPT;
+    /* For large manifests, verify the whole-file hash first (extra sequential scan, bounded to page cache) so a
+     * corrupt header's nf/no fields cannot trigger a large calloc (~4x len) before failing checksum verification. */
+    if (!skip_sum && len > BKS_IO_CHUNK) {
+        uint64_t sz = 0, hx = 0;
+        int hrc = hash_fd_pread(fd, &sz, &hx);
+        if (hrc)
+            return hrc;
+        if (raw_xxh)
+            *raw_xxh = hx;
+        if (sz != len || hx != expected_xxh)
+            return TSDB_ERR_CORRUPT;
+    }
+    struct bks_rd rd;
+    int rc = bks_rd_init(&rd, fd, len);
+    if (rc)
+        return rc;
 
+    uint8_t hb[104];
+    rc = bks_rd_read(&rd, hb, sizeof hb);
+    if (rc) {
+        bks_rd_free(&rd);
+        return rc;
+    }
+    if (memcmp(hb, BKS_VOL_MAGIC, 8) != 0) {
+        bks_rd_free(&rd);
+        return TSDB_ERR_CORRUPT;
+    }
     size_t o = 8;
-    m->version = get32(b + o), o += 4;
-    m->flags = get32(b + o), o += 4;
-    m->backup_id = get64(b + o), o += 8;
-    m->volume = (int64_t)get64(b + o), o += 8;
-    memcpy(m->vuuid, b + o, 16), o += 16;
-    m->p = get64(b + o), o += 8;
-    m->epoch = get64(b + o), o += 8;
-    m->p_seq = get64(b + o), o += 8;
-    m->s_seq = get64(b + o), o += 8;
-    m->s_first = get64(b + o), o += 8;
-    m->done = get64(b + o), o += 8;
-    uint32_t nf = get32(b + o);
+    m->version = get32(hb + o), o += 4;
+    m->flags = get32(hb + o), o += 4;
+    m->backup_id = get64(hb + o), o += 8;
+    m->volume = (int64_t)get64(hb + o), o += 8;
+    memcpy(m->vuuid, hb + o, 16), o += 16;
+    m->p = get64(hb + o), o += 8;
+    m->epoch = get64(hb + o), o += 8;
+    m->p_seq = get64(hb + o), o += 8;
+    m->s_seq = get64(hb + o), o += 8;
+    m->s_first = get64(hb + o), o += 8;
+    m->done = get64(hb + o), o += 8;
+    uint32_t nf = get32(hb + o);
     o += 4;
-    uint32_t no = get32(b + o);
-    o += 4;
+    uint32_t no = get32(hb + o);
 
-    if (m->version != BKS_VERSION || m->flags != 0 || m->volume < 0)
+    uint64_t body_rem = len - head - 8;
+    if (m->version != BKS_VERSION || m->flags != 0 || m->volume < 0 || (uint64_t)nf * 28 > body_rem ||
+        (uint64_t)no * 43 > body_rem - (uint64_t)nf * 28) {
+        bks_rd_free(&rd);
         return TSDB_ERR_CORRUPT;
-    size_t body_rem = len - head - 8;
-    if ((uint64_t)nf * 28 > body_rem || (uint64_t)no * 43 > body_rem - (uint64_t)nf * 28)
-        return TSDB_ERR_CORRUPT;
+    }
 
     if (nf) {
         m->files = calloc(nf, sizeof *m->files);
-        if (!m->files)
+        if (!m->files) {
+            bks_rd_free(&rd);
             return TSDB_ERR_NOMEM;
+        }
     }
     if (no) {
         m->objs = calloc(no, sizeof *m->objs);
         if (!m->objs) {
+            bks_rd_free(&rd);
             bks_vol_man_free(m);
             return TSDB_ERR_NOMEM;
         }
     }
 
     bool ok = true;
+    uint64_t rem = body_rem;
     for (uint32_t i = 0; ok && i < nf; i++) {
-        if (o + 2 > len - 8) {
+        uint8_t nlb[2], tail[25];
+        if (rem < 2) {
             ok = false;
             break;
         }
+        rc = bks_rd_read(&rd, nlb, 2);
+        if (rc)
+            break;
+        rem -= 2;
         uint16_t nl = 0;
-        memcpy(&nl, b + o, 2), o += 2;
-        if (nl == 0 || nl >= sizeof m->files[i].name || o + nl + 25 > len - 8 || memchr(b + o, 0, nl) ||
-            memchr(b + o, '/', nl)) {
+        memcpy(&nl, nlb, 2);
+        if (nl == 0 || nl >= sizeof m->files[i].name || rem < (uint64_t)nl + 25) {
             ok = false;
             break;
         }
         struct bks_file_entry *f = &m->files[i];
-        memcpy(f->name, b + o, nl), o += nl;
-        f->kind = b[o++];
-        f->size = get64(b + o), o += 8;
-        f->xxh64 = get64(b + o), o += 8;
-        f->ppos = get64(b + o), o += 8;
-        ok = bks_kind_name_ok(f->kind, f->name);
-        m->nfiles++;
-    }
-    for (uint32_t i = 0; ok && i < no; i++) {
-        if (o + 2 > len - 8) {
+        rc = bks_rd_read(&rd, f->name, nl);
+        if (rc == 0)
+            rc = bks_rd_read(&rd, tail, 25);
+        if (rc)
+            break;
+        rem -= (uint64_t)nl + 25;
+        if (memchr(f->name, 0, nl) || memchr(f->name, '/', nl)) {
             ok = false;
             break;
         }
+        f->name[nl] = '\0';
+        f->kind = tail[0];
+        f->size = get64(tail + 1);
+        f->xxh64 = get64(tail + 9);
+        f->ppos = get64(tail + 17);
+        ok = bks_kind_name_ok(f->kind, f->name);
+        m->nfiles++;
+    }
+    for (uint32_t i = 0; rc == 0 && ok && i < no; i++) {
+        uint8_t nlb[2], tail[40];
+        if (rem < 2) {
+            ok = false;
+            break;
+        }
+        rc = bks_rd_read(&rd, nlb, 2);
+        if (rc)
+            break;
+        rem -= 2;
         uint16_t nl = 0;
-        memcpy(&nl, b + o, 2), o += 2;
-        if (nl == 0 || nl >= sizeof m->objs[i].name || o + nl + 40 > len - 8 || memchr(b + o, 0, nl) ||
-            memchr(b + o, '/', nl)) {
+        memcpy(&nl, nlb, 2);
+        if (nl == 0 || nl >= sizeof m->objs[i].name || rem < (uint64_t)nl + 40) {
             ok = false;
             break;
         }
         struct bks_obj_entry *ob = &m->objs[i];
-        memcpy(ob->name, b + o, nl), o += nl;
-        memcpy(ob->oid, b + o, 16), o += 16;
-        ob->size = get64(b + o), o += 8;
-        ob->xxh64 = get64(b + o), o += 8;
-        ob->ppos = get64(b + o), o += 8;
+        rc = bks_rd_read(&rd, ob->name, nl);
+        if (rc == 0)
+            rc = bks_rd_read(&rd, tail, 40);
+        if (rc)
+            break;
+        rem -= (uint64_t)nl + 40;
+        if (memchr(ob->name, 0, nl) || memchr(ob->name, '/', nl)) {
+            ok = false;
+            break;
+        }
+        ob->name[nl] = '\0';
+        memcpy(ob->oid, tail, 16);
+        ob->size = get64(tail + 16);
+        ob->xxh64 = get64(tail + 24);
+        ob->ppos = get64(tail + 32);
         ok = bks_valid_name(ob->name, sizeof ob->name) && ec_file_name(ob->name) &&
              strncmp(ob->name, "retired_", 8) != 0 && strncmp(ob->name, "settled_", 8) != 0;
         m->nobjs++;
     }
-    if (ok && o != len - 8)
+    if (rc == 0 && ok && rem != 0)
         ok = false;
 
-    /* Check duplicate names across files and objs. */
-    if (ok && m->nfiles + m->nobjs > 1) {
-        size_t tot = m->nfiles + m->nobjs;
-        const char **names = malloc(tot * sizeof *names);
-        if (!names) {
-            bks_vol_man_free(m);
-            return TSDB_ERR_NOMEM;
-        }
-        size_t k = 0;
-        for (size_t i = 0; i < m->nfiles; i++)
-            names[k++] = m->files[i].name;
-        for (size_t i = 0; i < m->nobjs; i++)
-            names[k++] = m->objs[i].name;
-        qsort(names, tot, sizeof *names, cmp_str_ptr);
-        for (size_t i = 1; ok && i < tot; i++)
-            if (strcmp(names[i - 1], names[i]) == 0)
-                ok = false;
-        free(names);
+    uint8_t sum_b[8];
+    if (rc == 0 && ok)
+        rc = bks_rd_read(&rd, sum_b, 8);
+    uint64_t got_all = bks_xs_digest(&rd.xs_all);
+    uint64_t got_body = bks_xs_digest(&rd.xs_body);
+    bks_rd_free(&rd);
+    if (rc) {
+        bks_vol_man_free(m);
+        return rc;
     }
-
-    if (!ok) {
+    if (raw_xxh)
+        *raw_xxh = got_all;
+    if (!ok || (!skip_sum && (got_all != expected_xxh || got_body != get64(sum_b)))) {
         bks_vol_man_free(m);
         return TSDB_ERR_CORRUPT;
+    }
+
+    /* Check duplicate names in-place (files hold non-.ec names and objs hold .ec names, so the sets are disjoint). */
+    if (m->nfiles > 1) {
+        qsort(m->files, m->nfiles, sizeof *m->files, cmp_file_entry);
+        for (size_t i = 1; i < m->nfiles; i++)
+            if (strcmp(m->files[i - 1].name, m->files[i].name) == 0) {
+                bks_vol_man_free(m);
+                return TSDB_ERR_CORRUPT;
+            }
+    }
+    if (m->nobjs > 1) {
+        qsort(m->objs, m->nobjs, sizeof *m->objs, cmp_obj_entry);
+        for (size_t i = 1; i < m->nobjs; i++)
+            if (strcmp(m->objs[i - 1].name, m->objs[i].name) == 0) {
+                bks_vol_man_free(m);
+                return TSDB_ERR_CORRUPT;
+            }
     }
     return 0;
 }
@@ -1811,22 +1939,28 @@ static int read_vol_man_at(int bk_fd, int64_t volume, uint64_t man_xxh64, bool s
     char vname[BKS_VOL_MAN_NAME_MAX];
     if (bks_vol_man_name(volume, man_xxh64, vname, sizeof vname) != 0)
         return TSDB_ERR_INVALID;
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    int rc = read_whole_at(bk_fd, vname, &buf, &len);
-    if (rc)
-        return rc;
-    if (raw_size)
-        *raw_size = (uint64_t)len;
-    uint64_t hx = xxh64(buf, len, 0);
-    if (raw_xxh)
-        *raw_xxh = hx;
-    if (!skip_sum && hx != man_xxh64) { /* the name is the hash: a file that does not match it is damaged */
-        free(buf);
+    int fd = bks_open_reg_at(bk_fd, vname);
+    if (fd < 0) {
+        if (errno == ENOENT)
+            return TSDB_ERR_NOTFOUND;
+        if (errno == ELOOP)
+            return TSDB_ERR_CORRUPT;
+        return TSDB_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return TSDB_ERR_IO;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20)) {
+        close(fd);
         return TSDB_ERR_CORRUPT;
     }
-    rc = vol_man_decode(buf, len, skip_sum, out);
-    free(buf);
+    uint64_t len = (uint64_t)st.st_size;
+    if (raw_size)
+        *raw_size = len;
+    int rc = vol_man_decode_fd(fd, len, man_xxh64, skip_sum, out, raw_xxh);
+    close(fd);
     if (rc == 0 && out->volume != volume) {
         bks_vol_man_free(out);
         return TSDB_ERR_CORRUPT;
@@ -3143,8 +3277,13 @@ int bks_copy_cut(bks_store *st, uint64_t backup_id, const char *cut_dir, bool cl
         }
         const struct bk_cut_file *cf = &cm.files[i];
         if (cf->kind != BK_FILE_EC) {
+            size_t nl = strlen(cf->name);
+            if (nl == 0 || nl >= sizeof vm.files[0].name) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
             struct bks_file_entry *fe = &vm.files[vm.nfiles++];
-            snprintf(fe->name, sizeof fe->name, "%s", cf->name);
+            memcpy(fe->name, cf->name, nl + 1);
             fe->kind = cf->kind;
             fe->ppos = cf->ppos;
 
@@ -3210,8 +3349,14 @@ int bks_copy_cut(bks_store *st, uint64_t backup_id, const char *cut_dir, bool cl
                 fprintf(stderr, "tsdb: bkstore: failed to read .ec record %s (rc=%d)\n", cf->name, rc);
                 break;
             }
+            size_t nl = strlen(cf->name);
+            if (nl == 0 || nl >= sizeof vm.objs[0].name) {
+                ec_record_free(&rec);
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
             struct bks_obj_entry *oe = &vm.objs[vm.nobjs++];
-            snprintf(oe->name, sizeof oe->name, "%s", cf->name);
+            memcpy(oe->name, cf->name, nl + 1);
             memcpy(oe->oid, rec.oid, 16);
             oe->size = rec.object_len;
             oe->xxh64 = rec.object_xxh64;
@@ -3362,8 +3507,13 @@ static int preview_cut_vol_man(uint64_t backup_id, const struct bks_cut_src *cs,
     for (size_t i = 0; rc == 0 && i < cm.nfiles; i++) {
         const struct bk_cut_file *cf = &cm.files[i];
         if (cf->kind != BK_FILE_EC) {
+            size_t nl = strlen(cf->name);
+            if (nl == 0 || nl >= sizeof vm.files[0].name) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
             struct bks_file_entry *fe = &vm.files[vm.nfiles++];
-            snprintf(fe->name, sizeof fe->name, "%s", cf->name);
+            memcpy(fe->name, cf->name, nl + 1);
             fe->kind = cf->kind;
             fe->ppos = cf->ppos;
             if (cf->flags & BK_FF_XXH64) {
@@ -3383,12 +3533,17 @@ static int preview_cut_vol_man(uint64_t backup_id, const struct bks_cut_src *cs,
             memset(&rec, 0, sizeof rec);
             rc = open_ec_rec_from_cut(cut_fd, cf->name, cs->cluster_ec, &rec);
             if (rc == 0) {
-                struct bks_obj_entry *oe = &vm.objs[vm.nobjs++];
-                snprintf(oe->name, sizeof oe->name, "%s", cf->name);
-                memcpy(oe->oid, rec.oid, 16);
-                oe->size = rec.object_len;
-                oe->xxh64 = rec.object_xxh64;
-                oe->ppos = cf->ppos ? cf->ppos : rec.ppos;
+                size_t nl = strlen(cf->name);
+                if (nl == 0 || nl >= sizeof vm.objs[0].name) {
+                    rc = TSDB_ERR_CORRUPT;
+                } else {
+                    struct bks_obj_entry *oe = &vm.objs[vm.nobjs++];
+                    memcpy(oe->name, cf->name, nl + 1);
+                    memcpy(oe->oid, rec.oid, 16);
+                    oe->size = rec.object_len;
+                    oe->xxh64 = rec.object_xxh64;
+                    oe->ppos = cf->ppos ? cf->ppos : rec.ppos;
+                }
                 ec_record_free(&rec);
             }
         }

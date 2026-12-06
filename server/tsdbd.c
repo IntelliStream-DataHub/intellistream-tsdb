@@ -4169,6 +4169,7 @@ static void handle_op(req *r)
                     uint16_t hslot = auth_tenant(a);
                     int crc = g_hooks->on_conn_auth(g_hooks->ctx, hslot, auth_username(a));
                     if (crc != 0) {
+                        auth_conn_free(a);
                         a->state = AS_FAILED;
                         metrics_login(METRICS_LOGIN_FAILED);
                         atomic_store(&c->auth_end, true);
@@ -4180,6 +4181,7 @@ static void handle_op(req *r)
                     c->hook_conn_on = true;
                     c->hook_conn_slot = hslot;
                 }
+                auth_notify_login(a);
                 metrics_login(METRICS_LOGIN_OK);
                 atomic_store(&c->authed, true); /* before the reply: parse() takes every op from now on */
             }
@@ -5985,12 +5987,62 @@ struct fjob {
     uint8_t p[];
 };
 _Static_assert((offsetof(struct fjob, p) + FWDR_ENV + FWDR_INNER) % 16 == 0, "fjob payload must be 16-byte aligned");
+#define FWD_Q_MAX_REQS 4096u
+#define FWD_Q_MAX_BYTES ((size_t)128u << 20)
+static size_t fwd_q_max_reqs = FWD_Q_MAX_REQS, fwd_q_max_bytes = FWD_Q_MAX_BYTES;
 static pthread_mutex_t fwd_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fwd_cv = PTHREAD_COND_INITIALIZER, fwd_gone_cv = PTHREAD_COND_INITIALIZER;
 static struct fjob *fq_head, *fq_tail;
+static size_t fq_count, fq_bytes;
 static int fwd_running, fwd_waiting;
 static void *fwd_worker_main(void *arg);
 static void fwd_serve(struct fjob *j);
+
+/* Best-effort non-blocking UNAVAILABLE reply from the forwarding dispatcher thread when the owner queue is full:
+ * when the link send queue has room (and for FWDQ, stream credit), the entry returns retryable UNAVAILABLE without
+ * closing the client connection; if the non-blocking send cannot queue, the entry times out as on OOM. */
+static void fwd_reject_full(const struct fwd_ev *ev)
+{
+    struct fwd *f = fwd_cluster();
+    struct fwdr_env e;
+    if (!f || fwdr_env_decode(ev->p, ev->n, &e) != 0)
+        return;
+    if (((auth_ops[e.op].need & R_WRITE) != 0) != (ev->kind == PL_KIND_FWD) && fwdx_mutant != FWM_OPKIND &&
+        !(fwdx_mutant == FWM_OPKINDREAD && ev->kind == PL_KIND_FWD)) {
+        fwd_refuse(f, &ev->from);
+        return;
+    }
+    conn pc;
+    memset(&pc, 0, sizeof pc);
+    pc.fd = -1;
+    struct fwdo o = {.f = f, .from = ev->from, .frame_id = ev->frame_id, .kind = ev->kind};
+    pc.fwdo = &o;
+    atomic_store(&pc.proto, e.proto);
+    atomic_store(&pc.authed, true);
+    req r = {.c = &pc, .id = e.id, .op = e.op};
+    memset(&req_acc, 0, sizeof req_acc);
+    lguard.on = false;
+    rmv.on = false;
+    unav_full = false;
+    fwd_unav(&pc, &r, e.vol, TSDB_WHY_UNREACHABLE, 200);
+    /* disp_main is not a tenant worker (tn_worker == false), so tn_error did not populate req_acc; stamp the tail
+     * explicitly so the entry node's tenant/status accounting matches fwd_serve's UNAVAILABLE refusals. */
+    struct fwdr_tail tl = {.flags = FWDR_T_STATUS(TSDB_ERR_UNAVAILABLE) | (auth_enabled() ? FWDR_T_NOBODY : 0)};
+    uint8_t t[FWDR_TAIL];
+    fwdr_tail_encode(t, &tl);
+    if (!atomic_load(&pc.closing) && buf_reserve(&pc.out, FWDR_TAIL) == 0) {
+        memcpy(pc.out.p + pc.out.len, t, FWDR_TAIL);
+        pc.out.len += FWDR_TAIL;
+        int src = o.kind == PL_KIND_FWDQ ? fwd_chunk(f, &o.from, o.frame_id, pc.out.p, pc.out.len, 1, 0)
+                                         : fwd_reply_nowait(f, &o.from, o.frame_id, pc.out.p, pc.out.len);
+        if (src != FWD_OK) {
+            static atomic_ulong send_fail_said;
+            if (atomic_fetch_add(&send_fail_said, 1) % 1000 == 0)
+                fprintf(stderr, "tsdbd: fwd: owner queue-full refusal reply not sent (rc=%d)\n", src);
+        }
+    }
+    free(pc.out.p);
+}
 
 static void fwd_spawn(bool extra) /* fwd_lock held */
 {
@@ -6029,26 +6081,49 @@ static void fwd_on_event(void *arg, const struct fwd_ev *ev)
         fwdr_on_event(fwd_tab, ev);
         return;
     }
-    struct fjob *j = malloc(sizeof *j + ev->n);
-    if (!j) { /* no reply: the entry node closes its client's connection when the link times the frame out */
-        fprintf(stderr, "tsdbd: fwd: a forwarded request dropped (out of memory)\n");
-        return;
-    }
-    *j = (struct fjob){.from = ev->from, .frame_id = ev->frame_id, .kind = ev->kind, .t_in = now_ns(), .n = ev->n};
-    memcpy(j->p, ev->p, ev->n);
     if (fwdx_mutant == FWM_INLINE) { /* served on the dispatcher, which also delivers the chunks this node awaits */
+        struct fjob *j = malloc(sizeof *j + ev->n);
+        if (!j) {
+            fprintf(stderr, "tsdbd: fwd: a forwarded request dropped (out of memory)\n");
+            return;
+        }
+        *j = (struct fjob){.from = ev->from, .frame_id = ev->frame_id, .kind = ev->kind, .t_in = now_ns(), .n = ev->n};
+        memcpy(j->p, ev->p, ev->n);
         fwd_owner = true;
         fwd_serve(j);
         fwd_owner = false;
         free(j);
         return;
     }
+    size_t job_bytes = sizeof(struct fjob) + ev->n;
+    pthread_mutex_lock(&fwd_lock);
+    bool full = fq_count > 0 && (fq_count >= fwd_q_max_reqs || job_bytes > fwd_q_max_bytes ||
+                                 fq_bytes > fwd_q_max_bytes - job_bytes);
+    size_t cur_cnt = fq_count, cur_bytes = fq_bytes;
+    pthread_mutex_unlock(&fwd_lock);
+    if (full) {
+        static atomic_ulong qfull_said;
+        if (atomic_fetch_add(&qfull_said, 1) % 1000 == 0)
+            fprintf(stderr, "tsdbd: fwd: owner queue full (%zu reqs, %zu bytes): refusing forwarded request\n",
+                    cur_cnt, cur_bytes);
+        fwd_reject_full(ev);
+        return;
+    }
+    struct fjob *j = malloc(job_bytes);
+    if (!j) { /* no reply: the entry node closes its client's connection when the link times the frame out */
+        fprintf(stderr, "tsdbd: fwd: a forwarded request dropped (out of memory)\n");
+        return;
+    }
+    *j = (struct fjob){.from = ev->from, .frame_id = ev->frame_id, .kind = ev->kind, .t_in = now_ns(), .n = ev->n};
+    memcpy(j->p, ev->p, ev->n);
     pthread_mutex_lock(&fwd_lock);
     if (fq_tail)
         fq_tail->next = j;
     else
         fq_head = j;
     fq_tail = j;
+    fq_count++;
+    fq_bytes += job_bytes;
     pthread_cond_signal(&fwd_cv);
     pthread_mutex_unlock(&fwd_lock);
 }
@@ -6154,6 +6229,8 @@ static void *fwd_worker_main(void *arg)
         struct fjob *j = fq_head;
         if (!(fq_head = j->next))
             fq_tail = NULL;
+        fq_count--;
+        fq_bytes -= sizeof *j + j->n;
         pthread_mutex_unlock(&fwd_lock);
         fwd_serve(j);
         free(j);
@@ -6184,6 +6261,8 @@ static void fwd_join(void)
         free(j);
     }
     fq_head = fq_tail = NULL;
+    fq_count = 0;
+    fq_bytes = 0;
     pthread_mutex_unlock(&fwd_lock);
 }
 
@@ -8760,6 +8839,19 @@ static void read_db_id(const char *dir, char *out, size_t cap)
     fclose(f);
 }
 
+static void free_tls_sni(tsdb_tls_sni_spec **sni, char ***bufs, size_t *n)
+{
+    if (*bufs) {
+        for (size_t i = 0; i < *n; i++)
+            free((*bufs)[i]);
+        free(*bufs);
+        *bufs = NULL;
+    }
+    free(*sni);
+    *sni = NULL;
+    *n = 0;
+}
+
 int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
 {
     g_hooks = hooks;
@@ -8910,6 +9002,27 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     static struct cfg_key *volatile keep_keys;
     if (hooks && hooks->extra_opts && hooks->extra_nopts > 0) {
         size_t base_n = sizeof opts / sizeof opts[0] - 1;
+        for (size_t i = 0; i < hooks->extra_nopts; i++) {
+            const struct option *eo = &hooks->extra_opts[i];
+            if (!eo->name || !eo->name[0] || eo->flag != NULL || eo->val < 0x200) {
+                fprintf(stderr,
+                        "%s: invalid hook extra_opts[%zu] (name='%s', flag=%p, val=0x%x; must have name, flag == NULL, and val >= 0x200)\n",
+                        prog, i, eo->name ? eo->name : "", (void *)eo->flag, eo->val);
+                return 2;
+            }
+            for (size_t j = 0; j < base_n; j++) {
+                if (opts[j].name && strcmp(opts[j].name, eo->name) == 0) {
+                    fprintf(stderr, "%s: hook extra_opts '%s' collides with built-in option\n", prog, eo->name);
+                    return 2;
+                }
+            }
+            for (size_t j = 0; j < i; j++) {
+                if (strcmp(hooks->extra_opts[j].name, eo->name) == 0) {
+                    fprintf(stderr, "%s: duplicate hook extra_opts '%s'\n", prog, eo->name);
+                    return 2;
+                }
+            }
+        }
         struct option *m = calloc(base_n + hooks->extra_nopts + 1, sizeof *m);
         if (!m) {
             fprintf(stderr, "%s: out of memory\n", prog);
@@ -9337,6 +9450,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             if (!copy || !eq || !colon || eq == copy || colon == eq + 1 || colon[1] == 0) {
                 fprintf(stderr, "tsdbd: --tls-sni '%s': expected HOST=CERT:KEY\n", optarg);
                 free(copy);
+                free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+                free(disk_specs);
+                free(tier_cfg_entries);
                 return 2;
             }
             *eq = 0;
@@ -9344,16 +9460,19 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             if (tls_nsni == tls_sni_cap) {
                 size_t nc = tls_sni_cap ? tls_sni_cap * 2 : 8;
                 tsdb_tls_sni_spec *ns = realloc(tls_sni, nc * sizeof *ns);
-                char **nb = realloc(tls_sni_bufs, nc * sizeof *nb);
+                if (ns)
+                    tls_sni = ns;
+                char **nb = ns ? realloc(tls_sni_bufs, nc * sizeof *nb) : NULL;
+                if (nb)
+                    tls_sni_bufs = nb;
                 if (!ns || !nb) {
                     free(copy);
-                    free(ns ? ns : tls_sni);
-                    free(nb ? nb : tls_sni_bufs);
+                    free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+                    free(disk_specs);
+                    free(tier_cfg_entries);
                     fprintf(stderr, "tsdbd: out of memory\n");
                     return 1;
                 }
-                tls_sni = ns;
-                tls_sni_bufs = nb;
                 tls_sni_cap = nc;
             }
             tls_sni_bufs[tls_nsni] = copy;
@@ -9367,6 +9486,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 tls_min_version = TSDB_TLS_MIN_1_3;
             else {
                 fprintf(stderr, "tsdbd: --tls-min-version %s: expected 1.2 or 1.3\n", optarg);
+                free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+                free(disk_specs);
+                free(tier_cfg_entries);
                 return 2;
             }
             tls_min_version_set = 1;
@@ -9381,14 +9503,21 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 io = IO_EPOLL;
             else {
                 fprintf(stderr, "tsdbd: --io %s: expected auto, uring or epoll\n", optarg);
+                free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+                free(disk_specs);
+                free(tier_cfg_entries);
                 return 2;
             }
             break;
         default:
             if (ch >= 0x200 && hooks && hooks->on_opt) {
                 int hrc = hooks->on_opt(hooks->ctx, ch, optarg);
-                if (hrc != 0)
+                if (hrc != 0) {
+                    free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+                    free(disk_specs);
+                    free(tier_cfg_entries);
                     return hrc > 0 ? hrc : 2;
+                }
                 break;
             }
             goto usage;
@@ -9405,6 +9534,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             io = IO_URING;
         else {
             fprintf(stderr, "tsdbd: TSDBD_TEST_IO is epoll or uring\n");
+            free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+            free(disk_specs);
+            free(tier_cfg_entries);
             return 2;
         }
     }
@@ -9425,20 +9557,30 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         }
         fprintf(stderr, "tsdbd: cluster settings are given (%s) but the cluster is off: add --cluster (cluster.enabled "
                         "= true), or remove them\n", list);
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
         return 2;
     }
     if (cluster_on && (!secret_file || !state_dir || o.read_only || o.follow)) {
         fprintf(stderr, "tsdbd: --cluster needs --cluster-secret-file and --state-dir (a local disk, never --dir), "
                         "and a writer (not --read-only or --follow)\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
         return 2;
     }
     if (cluster_on && o.wal_sync_ms != 0) { /* design-cluster.md §5.1: a periodic sync acknowledges before durability */
         fprintf(stderr, "tsdbd: --cluster needs --wal-sync-ms 0 (every write synced before it is acknowledged), not "
                         "%d\n", o.wal_sync_ms);
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
         return 2;
     }
     if (!cluster_on && ndisks > 0) {
         fprintf(stderr, "tsdbd: --disk (storage.disks) is for --cluster\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
         return 2;
@@ -9446,12 +9588,14 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     if (witness && (!cluster_on || dir || ndisks || ntier_cfg || role_set || allow_shared_device || adopt_old)) {
         fprintf(stderr, "tsdbd: --witness is a cluster member without volumes: it needs --cluster, and takes no "
                         "--dir, no --disk, no --role, no --allow-shared-device, no --adopt and no --tier\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
         return 2;
     }
     if (cluster_on && ntier_cfg) {
         fprintf(stderr, "tsdbd: --tier (storage.tiers) is for a single-server tier, not --cluster\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
         return 2;
@@ -9499,6 +9643,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         "             [--power-feed NAME] [--bmc ADDR] [--peer-check none|header|full]\n"
                         "             [--port-file FILE] [--exit-with-parent[=PID]]\n",
                 TSDB_DEFAULT_PORT, TSDB_DEFAULT_PORT + 1, TSDB_DEFAULT_PORT + 1);
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
         return 2;
@@ -9511,54 +9656,39 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         tls_ca = NULL;
     if ((tls_cert != NULL) != (tls_key != NULL)) {
         fprintf(stderr, "tsdbd: --tls-cert and --tls-key must be given together\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
-        for (size_t i = 0; i < tls_nsni; i++)
-            free(tls_sni_bufs[i]);
-        free(tls_sni_bufs);
-        free(tls_sni);
         return 2;
     }
     if (!tls_cert && (tls_ca || tls_nsni > 0 || (tls_client_auth_set && tls_client_auth != TSDB_TLS_CLIENT_NONE) ||
                       tls_min_version_set)) {
         fprintf(stderr, "tsdbd: TLS options require --tls-cert and --tls-key\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
-        for (size_t i = 0; i < tls_nsni; i++)
-            free(tls_sni_bufs[i]);
-        free(tls_sni_bufs);
-        free(tls_sni);
         return 2;
     }
     if (tls_client_auth != TSDB_TLS_CLIENT_NONE && !tls_ca) {
         fprintf(stderr, "tsdbd: --tls-client-auth %s requires --tls-ca\n",
                 tls_client_auth == TSDB_TLS_CLIENT_REQUIRE ? "require" : "optional");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
-        for (size_t i = 0; i < tls_nsni; i++)
-            free(tls_sni_bufs[i]);
-        free(tls_sni_bufs);
-        free(tls_sni);
         return 2;
     }
     if (tls_ca && !tls_client_auth_set) {
         fprintf(stderr, "tsdbd: --tls-ca requires --tls-client-auth optional|require (or explicit --tls-client-auth none)\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
-        for (size_t i = 0; i < tls_nsni; i++)
-            free(tls_sni_bufs[i]);
-        free(tls_sni_bufs);
-        free(tls_sni);
         return 2;
     }
     if (check_config) { /* the file and the command line are well-formed: what tsdbd would run with */
         cfg_print_effective(stdout, g_cfg.path ? &g_cfg : NULL, use_keys, use_nkeys, orig_argc, orig_argv);
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
-        for (size_t i = 0; i < tls_nsni; i++)
-            free(tls_sni_bufs[i]);
-        free(tls_sni_bufs);
-        free(tls_sni);
         return 0;
     }
     if (tls_cert) {
@@ -9575,12 +9705,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         g_tls = tsdb_tls_ctx_new(&tcfg, terr, sizeof terr);
         if (!g_tls) {
             fprintf(stderr, "tsdbd: %s\n", terr);
+            free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
             free(disk_specs);
             free(tier_cfg_entries);
-            for (size_t i = 0; i < tls_nsni; i++)
-                free(tls_sni_bufs[i]);
-            free(tls_sni_bufs);
-            free(tls_sni);
             return 1;
         }
         fprintf(stderr, "tsdbd: TLS enabled (min TLS %s, client auth %s, %zu SNI cert%s)\n",
@@ -9589,13 +9716,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 tls_client_auth == TSDB_TLS_CLIENT_OPTIONAL ? "optional" : "none",
                 tls_nsni, tls_nsni == 1 ? "" : "s");
     }
-    for (size_t i = 0; i < tls_nsni; i++)
-        free(tls_sni_bufs[i]);
-    free(tls_sni_bufs);
-    free(tls_sni);
-    tls_sni_bufs = NULL;
-    tls_sni = NULL;
-    tls_nsni = 0;
+    free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
 #ifdef TSDB_TEST_HOOKS
     /* Parse and validate mutant / test env hooks before opening the database or spawning background threads so an
      * unknown mutant name exits cleanly with status 2 under ASan/LSan and TSan. */
@@ -9643,6 +9764,11 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                                                                           : NULL;
     test_fwd_knobs = getenv("TSDBD_TEST_FWD_KNOBS") && *getenv("TSDBD_TEST_FWD_KNOBS") ? getenv("TSDBD_TEST_FWD_KNOBS")
                                                                                         : NULL;
+    if (getenv("TSDBD_TEST_FWD_Q_MAX") && *getenv("TSDBD_TEST_FWD_Q_MAX")) {
+        unsigned long long v = strtoull(getenv("TSDBD_TEST_FWD_Q_MAX"), NULL, 10);
+        if (v > 0)
+            fwd_q_max_reqs = (size_t)v;
+    }
     /* also as TSDB_REPLD_MUTANT names, so that tests/repld_mutants.sh plants them like the driver's */
     const char *rmu = getenv("TSDB_REPLD_MUTANT");
     test_no_moved = getenv("TSDBD_TEST_NO_MOVED") != NULL || (rmu && !strcmp(rmu, "nomoved"));

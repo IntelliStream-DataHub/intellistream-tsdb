@@ -42,6 +42,17 @@ struct ec_record;
 #define BKS_VOL_MAN_NAME_MAX 48     /* "v<N>.<16 hex>.man" */
 #define BKS_META_SNAP_NAME_MAX 40   /* "meta.<16 hex>.snap" */
 
+/* Streaming xxh64 (seed 0; matches xxh64(data, len, 0)). */
+typedef struct bks_xs {
+    uint64_t v[4], total;
+    uint8_t buf[32];
+    size_t nbuf;
+} bks_xs;
+
+void bks_xs_init(bks_xs *s);
+void bks_xs_update(bks_xs *s, const void *data, size_t len);
+uint64_t bks_xs_digest(const bks_xs *s);
+
 /* Formatting helpers (lowercase hex). */
 void bks_hex_encode(const uint8_t *in, size_t n, char *out); /* out must have >= 2*n + 1 bytes */
 int bks_hex_decode(const char *hex, uint8_t *out, size_t n);
@@ -98,9 +109,10 @@ int bks_put_object_buf(bks_store *st, const uint8_t oid[16], const void *data, s
  * padding before index_off, and footer rows/ts range. */
 int bks_verify_part_fd(int fd, uint64_t expected_size);
 
-/* Volume manifest (`backups/<id>/v<N>.man`). */
+/* Volume manifest (`backups/<id>/v<N>.man`).
+ * Note: decoding sorts `files` and `objs` in place by `name` to validate uniqueness without extra allocations. */
 struct bks_file_entry {
-    char name[128];
+    char name[96];
     uint8_t kind; /* enum bk_file_kind (non-EC) */
     uint64_t size;
     uint64_t xxh64;
@@ -108,7 +120,7 @@ struct bks_file_entry {
 };
 
 struct bks_obj_entry {
-    char name[128]; /* .ec filename in the cut */
+    char name[96]; /* .ec filename in the cut */
     uint8_t oid[16];
     uint64_t size;  /* decoded .part size */
     uint64_t xxh64; /* decoded .part xxh64 */

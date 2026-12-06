@@ -1056,9 +1056,13 @@ int auth_scram_continue(auth_conn *a, const uint8_t *p, size_t len, uint8_t *out
     a->au = au;
     a->last_id = TSDB_SID_NONE;
     a->state = AS_IN;
-    if (au->ext && ext_ops && ext_ops->on_login)
-        ext_ops->on_login(ext_ops->ctx, au->uid, au->u->name);
     return 0;
+}
+
+void auth_notify_login(const auth_conn *a)
+{
+    if (a && a->state == AS_IN && a->au && a->au->ext && ext_ops && ext_ops->on_login)
+        ext_ops->on_login(ext_ops->ctx, a->au->uid, a->au->u->name);
 }
 
 /* ------------------------------------------------------------ checks */
@@ -1691,8 +1695,8 @@ int auth_admin(auth_conn *a, uint8_t op, const uint8_t *p, size_t len, uint8_t *
         *out = b.p, *out_len = b.len;
         return 0;
     }
-    if (!a->au)
-        return TSDB_ERR_DENIED; /* --no-auth: never actor 0 over the network (auth_check refuses first) */
+    if (!a->au || a->au->ext)
+        return TSDB_ERR_DENIED; /* --no-auth or external principal: never mutate USERS */
     uint32_t actor = a->au->uid;
     const uint8_t *q = get_name(p, end, name);
     if (!q)
@@ -1727,8 +1731,8 @@ int auth_user_list(auth_conn *a, int (*emit)(void *ctx, bool last, uint32_t n, c
     wbuf b = {0};
     uint32_t *ends = NULL, n = 0;
     int rc = 0;
-    if (!a->au)
-        return TSDB_ERR_DENIED; /* --no-auth (auth_check refuses first) */
+    if (!a->au || a->au->ext)
+        return TSDB_ERR_DENIED; /* --no-auth or external principal (auth_check refuses first) */
     if (group && mutant != MUT_NOOPLOCAL) {
         int s = group_sync(false);
         if (s != 0)

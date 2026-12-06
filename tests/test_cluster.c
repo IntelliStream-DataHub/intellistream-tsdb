@@ -10169,6 +10169,211 @@ static void scen_failover(void)
            total);
 }
 
+/* failoverhb: a volume leader's heartbeats to the Raft leader are cut while its peer/data links stay up (drop_hb_file).
+ * Its lease expires so it can serve nothing, yet it still receives and answers F_FENCE with its durable end.
+ * The promotion (META_GR_UNHEARD) must exclude the unheard old leader and elect a live ISR follower at e+1 so the
+ * volume resumes reads and writes while the cut persists, then heals cleanly. Mutant unheardold keeps p->old in
+ * g.reply[] and re-elects the heartbeat-cut leader without a lease. */
+static void scen_failoverhb(void)
+{
+    scenario("failoverhb");
+    strict_reads = 1;
+    for (int i = 0; i < 3; i++)
+        envs[i] = "drop_hb_file=1";
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    /* Add volumes until one prefers a non-Raft-leader as rep[0] (lowest replica index), so under the unheardold bug
+     * the heartbeat-cut leader would deterministically win the tie-break in meta_promote_pick and be re-elected. */
+    static const char *const vnames[3] = {"fohb0", "fohb1", "fohb2"};
+    const char *vname = NULL;
+    struct meta_volume v;
+    int rc;
+    for (int j = 0; j < 3; j++) {
+        uint32_t num;
+        if ((rc = vol_add(0, vnames[j], 3, &num)) != 0)
+            die("volume add %s: %s", vnames[j], cluster_strerror(rc));
+        for (int i = 0; i < 3; i++)
+            await_open_gen(0, vnames[j], i, 1, 0);
+        await_isr(0, vnames[j], 3, 30000, "every replica in the ISR before the heartbeat cut");
+        if (!vol_rec(0, vnames[j], &v))
+            die("no record of %s", vnames[j]);
+        if (server_of(v.rep[0].node) != 0 && v.leader == v.rep[0].node) {
+            vname = vnames[j];
+            break;
+        }
+    }
+    if (!vname)
+        die("failoverhb: every volume preferred the Raft leader");
+    int L = server_of(v.leader);
+    if (L != 1 && L != 2)
+        die("failoverhb: unexpected leader server %d (node %u)", L, v.leader);
+    uint64_t e0 = v.epoch;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, rep_names[0], vname, 30000);
+    for (int i = 0; i < 100; i++) {
+        int64_t ts = 1000000 + 1000LL * i;
+        float val = (float)i;
+        tsdbc_set_retry(c, 10000);
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("failoverhb: pre-cut write %d: %s", i, ers(rc));
+    }
+    tsdbc_close(c);
+    char df[PATH_MAX + 64];
+    server_dir(0, df, sizeof df);
+    strcat(df, "/state/drophb");
+    FILE *fp = fopen(df, "w");
+    if (!fp || fprintf(fp, "%u\n", ids[L]) < 0 || fclose(fp) != 0)
+        die("write %s: %s", df, strerror(errno));
+    uint64_t tc = now_ms();
+    int Nw = -1;
+    for (;;) {
+        if (vol_rec(0, vname, &v) && v.epoch > e0) {
+            if (v.leader == ids[L])
+                die("failoverhb: heartbeat-cut leader %u was re-elected at epoch %" PRIu64 " (was %" PRIu64 ")",
+                    ids[L], v.epoch, e0);
+            Nw = server_of(v.leader);
+            break;
+        }
+        if (now_ms() - tc > 20000)
+            die("failoverhb: no failover 20 s after cutting leader %u's heartbeats (epoch %" PRIu64 ", leader %u)",
+                ids[L], v.epoch, v.leader);
+        usleep(20000);
+    }
+    if (v.epoch != e0 + 1 || Nw < 0 || Nw == L)
+        die("failoverhb: unexpected record epoch %" PRIu64 " (was %" PRIu64 "), leader %u", v.epoch, e0, v.leader);
+    char lead[64];
+    snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
+    await_log_count(Nw, lead, 1, 20000);
+    int got = rows_in(Nw, id, 1000000, 1000000 + 1000LL * 100, 20000);
+    if (got != 100)
+        die("failoverhb: new leader (server %d) holds %d of 100 pre-cut rows", Nw, got);
+    /* new leader must take writes and serve strict reads while the old leader's heartbeats are still cut */
+    c = client(Nw);
+    tsdbc_set_retry(c, 10000);
+    for (int i = 100; i < 150; i++) {
+        int64_t ts = 1000000 + 1000LL * i;
+        float val = (float)i;
+        if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+            die("failoverhb: write %d to new leader during cut: %s", i, ers(rc));
+    }
+    tsdbc_close(c);
+    got = rows_in(Nw, id, 1000000, 1000000 + 1000LL * 150, 20000);
+    if (got != 150)
+        die("failoverhb: new leader holds %d of 150 rows during cut", got);
+    printf("  heartbeat-cut leader %d failed over to server %d at epoch %" PRIu64 " in %" PRIu64
+           " ms; reads and writes served during cut\n",
+           L, Nw, v.epoch, now_ms() - tc);
+    /* heal the heartbeat cut and verify full convergence */
+    if (unlink(df) != 0)
+        die("unlink %s: %s", df, strerror(errno));
+    for (uint64_t th = now_ms();;) {
+        struct view lv;
+        view(0, &lv);
+        const struct meta_member *mm = meta_member(&lv.m, ids[L]);
+        int up = mm && mm->state == META_UP;
+        view_free(&lv);
+        if (up)
+            break;
+        if (now_ms() - th > 20000)
+            die("failoverhb: old leader %u did not return UP within 20 s of heal", ids[L]);
+        usleep(50000);
+    }
+    await_isr(0, vname, 3, 30000, "old leader back in ISR after heartbeat heal");
+    /* Part 2: sole-ISR (replicas=1) leader killed until META_DOWN (META_GR_UNHEARD promo active) and restarted
+     * must be re-elected as soon as it is heard_fresh again, without waiting 3 s for leader_deposed. */
+    {
+        uint32_t snum = 0;
+        const char *svname = NULL;
+        static const char *const snames[3] = {"sole0", "sole1", "sole2"};
+        struct meta_volume sv;
+        for (int j = 0; j < 3; j++) {
+            if ((rc = vol_add(0, snames[j], 1, &snum)) != 0)
+                die("failoverhb: volume add %s: %s", snames[j], cluster_strerror(rc));
+            if (!vol_rec(0, snames[j], &sv))
+                die("failoverhb: no record of %s", snames[j]);
+            int sl = server_of(sv.leader);
+            await_open_gen(0, snames[j], sl, 1, 0);
+            if (sl != 0) {
+                svname = snames[j];
+                break;
+            }
+        }
+        if (!svname)
+            die("failoverhb: every sole-ISR volume landed on Raft leader");
+        int SL = server_of(sv.leader);
+        uint64_t se0 = sv.epoch;
+        tsdbc *sc = client(SL);
+        tsdb_sid sid = rep_series(sc, "sole.s0", svname, 30000);
+        int64_t ts = 1000000;
+        float val = 1.0f;
+        if ((rc = tsdbc_insert_series(sc, sid, &ts, &val, 1)) != 0)
+            die("failoverhb: sole pre-kill insert: %s", ers(rc));
+        tsdbc_close(sc);
+
+        int dep_before[3];
+        for (int i = 0; i < 3; i++)
+            dep_before[i] = log_count(i, "deposed by a fence");
+        signal_child(pids[SL], SIGKILL);
+        if (await_exit(SL, 5000) < 0)
+            die("failoverhb: sole leader %d did not die of SIGKILL", SL);
+        for (uint64_t td = now_ms();;) {
+            struct view lv;
+            view(0, &lv);
+            const struct meta_member *mm = meta_member(&lv.m, ids[SL]);
+            int dn = mm && mm->state == META_DOWN;
+            view_free(&lv);
+            if (dn)
+                break;
+            if (now_ms() - td > 20000)
+                die("failoverhb: sole leader %u did not become DOWN within 20 s", ids[SL]);
+            usleep(50000);
+        }
+        uint64_t tr = now_ms();
+        start(SL);
+        for (;;) {
+            if (vol_rec(0, svname, &sv) && sv.epoch > se0 && sv.leader == ids[SL])
+                break;
+            if (now_ms() - tr > 10000)
+                die("failoverhb: restarted sole-ISR leader %u was not re-elected within 10 s (epoch %" PRIu64 ")",
+                    ids[SL], sv.epoch);
+            usleep(25000);
+        }
+        sc = client(SL);
+        tsdbc_set_retry(sc, 5000);
+        ts = 2000000;
+        val = 2.0f;
+        if ((rc = tsdbc_insert_series(sc, sid, &ts, &val, 1)) != 0)
+            die("failoverhb: sole post-restart insert: %s", ers(rc));
+        tsdbc_close(sc);
+        uint64_t rec_ms = now_ms() - tr;
+        for (int i = 0; i < 3; i++)
+            if (log_count(i, "deposed by a fence") > dep_before[i])
+                die("failoverhb: restarted sole-ISR leader waited for leader_deposed on server %d instead of immediate "
+                    "re-election (took %" PRIu64 " ms)", i, rec_ms);
+        printf("  restarted sole-ISR leader %d re-elected at epoch %" PRIu64 " and serving writes in %" PRIu64 " ms\n",
+               SL, sv.epoch, rec_ms);
+    }
+    stop_all();
+    uint64_t rows[3][REP_NAMES], h[3][REP_NAMES];
+    for (int i = 0; i < 3; i++) {
+        char dir[PATH_MAX + 80], vdir[PATH_MAX + 120];
+        server_dir(i, dir, sizeof dir);
+        snprintf(vdir, sizeof vdir, "%s/v%" PRIu32, dir, v.number);
+        if ((rc = cvol_digest(vdir, rep_names, REP_NAMES, rows[i], h[i])) != 0)
+            die("failoverhb: open %s read-only: %s", vdir, ers(rc));
+        if (rows[i][0] != 150)
+            die("failoverhb: server %d holds %" PRIu64 " rows of %s, not 150", i, rows[i][0], rep_names[0]);
+        if (i && h[i][0] != h[0][0])
+            die("failoverhb: server %d's rows of %s differ from server 0's", i, rep_names[0]);
+    }
+    printf("  heartbeat cut healed: all 3 replicas hold the same 150 rows\n");
+}
+
 /* failoverkeep: a replica keeps its flushed segments under the retention caps past its commit floor (design-cluster.md
  * 8.3), so that, promoted, it can serve a member that was away. R is killed, the leader L writes and flushes segments
  * past it (B, the other replica, flushes them too and its floor passes them), L is killed and B leads; R back must catch
@@ -12928,6 +13133,134 @@ static uint64_t metrics_repl_peerlink_out(int port)
     const char *k = "\ntsdb_repl_peerlink_bytes_total{dir=\"out\"} ";
     const char *l = strstr(buf, k);
     return l ? strtoull(l + strlen(k), NULL, 10) : 0;
+}
+
+struct fqc_arg {
+    int srv;
+    tsdb_sid id;
+    int is_read;
+    int idx;
+    int rc;
+    int done;
+};
+
+static void *fqc_worker(void *arg)
+{
+    struct fqc_arg *a = arg;
+    tsdbc *c = client(a->srv);
+    if (!c) {
+        a->rc = TSDB_ERR_IO;
+        __atomic_store_n(&a->done, 1, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    if (a->is_read) {
+        tsdb_points pts = {0};
+        a->rc = tsdbc_query_points(c, a->id, 0, INT64_MAX / 2, &pts);
+        tsdb_points_free(&pts);
+    } else {
+        int64_t ts = 2000000 + 1000LL * a->idx;
+        float v = (float)a->idx;
+        a->rc = tsdbc_insert_series(c, a->id, &ts, &v, 1);
+    }
+    tsdbc_close(c);
+    __atomic_store_n(&a->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* fwdqcap: owner's forwarded-request queue (fq_head) is bounded: under a flood while the owner's forward worker is
+ * stalled (ownerstall), excess forwarded writes and reads are refused immediately with retryable UNAVAILABLE
+ * without blocking disp_main or growing the queue unboundedly, and normal forwarding resumes once the stall clears. */
+static void scen_fwdqcap(void)
+{
+    scenario("fwdqcap");
+    strict_reads = 1;
+    fwd_on = 1;
+    char kdir[PATH_MAX];
+    snprintf(kdir, sizeof kdir, "%s/fqc-knobs", base);
+    if (mkdir(kdir, 0755) != 0 && errno != EEXIST)
+        die("mkdir %s: %s", kdir, strerror(errno));
+    static char pe[PATH_MAX + 96];
+    snprintf(pe, sizeof pe, "TSDBD_TEST_FWD_KNOBS=%s TSDBD_TEST_FWD_Q_MAX=2", kdir);
+    for (int i = 0; i < 3; i++) {
+        penv[i] = pe;
+        xargs[i] = "--workers 8 --fwd-workers 1 --fwd-max-age-ms 2000";
+        start(i);
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t num;
+    struct meta_volume v;
+    int rc;
+    if ((rc = vol_add(0, "fqc", 3, &num)) != 0)
+        die("fwdqcap: volume add fqc: %s", cluster_strerror(rc));
+    if (!vol_rec(0, "fqc", &v))
+        die("fwdqcap: no record of fqc");
+    for (uint32_t k = 0; k < v.nrep; k++)
+        await_open_gen(0, "fqc", server_of(v.rep[k].node), 1, 0);
+    await_isr(0, "fqc", 3, 20000, "fwdqcap: fqc ISR full");
+    int L = server_of(v.leader), E = (L + 1) % 3;
+    tsdbc *cl = client(L);
+    tsdb_sid id = rep_series(cl, "fqc.s0", "fqc", 30000);
+    for (int i = 0; i < 10; i++) {
+        int64_t ts = 1000000 + 1000LL * i;
+        float val = (float)i;
+        if ((rc = tsdbc_insert_series(cl, id, &ts, &val, 1)) != 0)
+            die("fwdqcap: seed insert %d: %s", i, ers(rc));
+    }
+    tsdbc_close(cl);
+
+    /* Stall owner forward worker, then flood concurrent forwarded writes and reads through E. */
+    char kfile[PATH_MAX + 32];
+    snprintf(kfile, sizeof kfile, "%s/ownerstall", kdir);
+    FILE *fp = fopen(kfile, "w");
+    if (!fp || fclose(fp) != 0)
+        die("fwdqcap: create %s: %s", kfile, strerror(errno));
+
+    enum { NW = 8, NR = 6, NT = NW + NR };
+    struct fqc_arg args[NT];
+    pthread_t th[NT];
+    for (int i = 0; i < NT; i++) {
+        args[i] = (struct fqc_arg){.srv = E, .id = id, .is_read = i >= NW, .idx = i, .rc = 0, .done = 0};
+        if (pthread_create(&th[i], NULL, fqc_worker, &args[i]) != 0)
+            die("fwdqcap: pthread_create %d", i);
+    }
+    /* Excess requests past fwd_workers (1) + fwd_q_max_reqs (2) must return UNAVAILABLE promptly while stalled. */
+    int unav_w = 0, unav_r = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 5000; usleep(25000)) {
+        unav_w = unav_r = 0;
+        for (int i = 0; i < NT; i++)
+            if (__atomic_load_n(&args[i].done, __ATOMIC_ACQUIRE) && args[i].rc == TSDB_ERR_UNAVAILABLE) {
+                if (args[i].is_read)
+                    unav_r++;
+                else
+                    unav_w++;
+            }
+        if (unav_w >= 2 && unav_r >= 2)
+            break;
+    }
+    unlink(kfile);
+    for (int i = 0; i < NT; i++)
+        pthread_join(th[i], NULL);
+    if (unav_w < 2 || unav_r < 2)
+        die("fwdqcap: expected prompt UNAVAILABLE under owner queue cap while stalled (got writes=%d reads=%d)",
+            unav_w, unav_r);
+    /* Verify normal forwarded write and read recover cleanly once the stall clears. */
+    tsdbc *ce = client(E);
+    tsdbc_set_retry(ce, 10000);
+    int64_t ts = 9000000;
+    float val = 42.0f;
+    if ((rc = tsdbc_insert_series(ce, id, &ts, &val, 1)) != 0)
+        die("fwdqcap: post-stall forwarded write failed: %s", ers(rc));
+    tsdb_points pts = {0};
+    if ((rc = tsdbc_query_points(ce, id, 8999000, 9001000, &pts)) != 0 || pts.n != 1 || pts.values[0] != 42.0f)
+        die("fwdqcap: post-stall forwarded read failed (rc=%s count=%zu)", ers(rc), pts.n);
+    tsdb_points_free(&pts);
+    tsdbc_close(ce);
+    printf("  owner queue cap refused %d writes and %d reads with prompt UNAVAILABLE while stalled, then recovered\n",
+           unav_w, unav_r);
 }
 
 static void scen_viabench(void)
@@ -33532,9 +33865,11 @@ static void scen_diskeio(void)
     if (outagefs_cmd(ctl, cmd, cout, sizeof cout) != 0)
         die("diskeio: outagefs '%s' failed: %s", cmd, cout);
 
-    /* 1. Write & settle 2 more distinct partitions so puts hit node 0 under EIO on h0 -> h0 goes DOWN, puts fall back
-     * to h1, and node 0 process MUST stay alive (catches storeeioexit). */
-    for (int extra = 0; extra < 2; extra++) {
+    /* 1. Write & settle distinct partitions until at least 2 have landed on h1 AND a put has hit h0 under EIO so h0
+     * transitions DOWN and falls back to h1 (a fixed 2-partition batch has a 25% chance both hash to h1 and never
+     * touch h0). Node 0 process MUST stay alive throughout (catches storeeioexit). */
+    int extra_written = 0;
+    for (int extra = 0; extra < 16; extra++) {
         int st = 0;
         if (waitpid(pids[0], &st, WNOHANG) == pids[0]) {
             pids[0] = 0;
@@ -33557,17 +33892,22 @@ static void scen_diskeio(void)
             }
             usleep(400000);
         }
-    }
-    int want_h1 = h1_chunks_pre + 2;
-    for (uint64_t t0 = now_ms(); count_chunk_files_in(h1, ec_num) < want_h1; usleep(200000)) {
-        int st = 0;
-        if (waitpid(pids[0], &st, WNOHANG) == pids[0]) {
-            pids[0] = 0;
-            die("diskeio: node 0 exited (status 0x%x) while settling post-EIO (storeeioexit!)", st);
+        extra_written = extra + 1;
+        int want_h1 = h1_chunks_pre + extra_written;
+        for (uint64_t t0 = now_ms(); count_chunk_files_in(h1, ec_num) < want_h1; usleep(200000)) {
+            if (waitpid(pids[0], &st, WNOHANG) == pids[0]) {
+                pids[0] = 0;
+                die("diskeio: node 0 exited (status 0x%x) while settling post-EIO (storeeioexit!)", st);
+            }
+            if (now_ms() - t0 > 60000)
+                die("diskeio: post-EIO partition %d did not settle onto surviving UP store h1 (have %d, want >= %d)",
+                    extra, count_chunk_files_in(h1, ec_num), want_h1);
         }
-        if (now_ms() - t0 > 90000)
-            die("diskeio: new settles did not land on surviving UP store h1 (have %d, want >= %d)",
-                count_chunk_files_in(h1, ec_num), want_h1);
+        if (extra_written >= 2) {
+            int64_t cur_h0 = -1;
+            if (disk_metric_state(mport0, dm_h0.store_id, "hdd", &cur_h0) && cur_h0 == 1)
+                break;
+        }
     }
 
     /* 2. Verify node 0 is STILL alive, h0 is DOWN in /metrics, tsdb_chunk_store_state and HBS_DISKS STATUS,
@@ -47935,7 +48275,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

@@ -753,7 +753,7 @@ static int copy_verified_obj(int broot_fd, int dst_dfd, const char *dst_name, co
     return copy_verified_fd(sfd, rc, dst_dfd, dst_name, want_size, want_xxh, true, err, err_cap);
 }
 
-/* Parses and checksum-verifies staged backup `MANIFEST` (using `memrchr` last-line checksum lookup)
+/* Parses and checksum-verifies staged backup `MANIFEST` in a fixed 64 KiB streaming buffer
  * to extract `wal_flushed`, so already-flushed WAL segments are unlinked before `eng_open()` replay. */
 static int parse_staged_manifest_wal_flushed(int dfd, uint64_t *wal_flushed_out, bool *have_manifest_out, char *err,
                                              size_t err_cap)
@@ -774,42 +774,82 @@ static int parse_staged_manifest_wal_flushed(int dfd, uint64_t *wal_flushed_out,
         return TSDB_ERR_CORRUPT;
     }
     size_t size = (size_t)st.st_size;
-    char *text = malloc(size + 1);
-    if (!text) {
-        close(fd);
-        return TSDB_ERR_NOMEM;
-    }
-    int rc = pread_all_fd(fd, text, size, 0);
-    close(fd);
+    char tail[129];
+    size_t tail_len = size < sizeof tail - 1 ? size : sizeof tail - 1;
+    int rc = pread_all_fd(fd, tail, tail_len, (uint64_t)(size - tail_len));
     if (rc != 0) {
-        free(text);
-        snprintf(err, err_cap, "failed to read staged MANIFEST");
+        close(fd);
+        snprintf(err, err_cap, "failed to read staged MANIFEST trailer");
         return rc;
     }
-    text[size] = '\0';
-    char *ck = size > 1 ? memrchr(text, '\n', size - 1) : NULL;
-    char *body_end = ck ? ck + 1 : text;
+    tail[tail_len] = '\0';
+    char *ck = tail_len > 1 ? memrchr(tail, '\n', tail_len - 1) : NULL;
     uint64_t want = 0;
-    if (!ck || sscanf(body_end, "checksum %" SCNx64, &want) != 1 ||
-        xxh64(text, (size_t)(body_end - text), 0) != want) {
-        free(text);
+    if (!ck || sscanf(ck + 1, "checksum %" SCNx64, &want) != 1) {
+        close(fd);
         snprintf(err, err_cap, "staged MANIFEST checksum verification failed");
         return TSDB_ERR_CORRUPT;
     }
-    *body_end = '\0';
-    int format = 0;
-    bool got_fmt = false, got_wf = false;
-    uint64_t wf = 0;
-    for (char *line = text, *next; line && *line; line = next) {
-        next = strchr(line, '\n');
-        if (next)
-            *next++ = '\0';
-        if (!got_fmt && sscanf(line, "tsdb-manifest %d", &format) == 1)
-            got_fmt = true;
-        else if (!got_wf && sscanf(line, "wal_flushed %" SCNu64, &wf) == 1)
-            got_wf = true;
+    size_t body_len = (size - tail_len) + (size_t)(ck + 1 - tail);
+
+    const size_t chunk_sz = 65536;
+    uint8_t *buf = malloc(chunk_sz);
+    if (!buf) {
+        close(fd);
+        return TSDB_ERR_NOMEM;
     }
-    free(text);
+    bks_xs xs;
+    bks_xs_init(&xs);
+    int format = 0;
+    bool got_fmt = false, got_wf = false, saw_nul = false;
+    uint64_t wf = 0;
+    char line[256];
+    size_t llen = 0;
+    bool toolong = false;
+    size_t off = 0;
+    while (off < body_len) {
+        size_t take = body_len - off > chunk_sz ? chunk_sz : body_len - off;
+        rc = pread_all_fd(fd, buf, take, (uint64_t)off);
+        if (rc != 0) {
+            free(buf);
+            close(fd);
+            snprintf(err, err_cap, "failed to read staged MANIFEST");
+            return rc;
+        }
+        bks_xs_update(&xs, buf, take);
+        if (!saw_nul && (!got_fmt || !got_wf)) {
+            for (size_t i = 0; i < take; i++) {
+                uint8_t ch = buf[i];
+                if (ch == '\n' || ch == '\0') {
+                    if (!toolong && llen > 0) {
+                        line[llen] = '\0';
+                        if (!got_fmt && sscanf(line, "tsdb-manifest %d", &format) == 1)
+                            got_fmt = true;
+                        else if (!got_wf && sscanf(line, "wal_flushed %" SCNu64, &wf) == 1)
+                            got_wf = true;
+                    }
+                    llen = 0;
+                    toolong = false;
+                    if (ch == '\0') {
+                        saw_nul = true;
+                        break;
+                    }
+                } else if (!toolong) {
+                    if (llen + 1 < sizeof line)
+                        line[llen++] = (char)ch;
+                    else
+                        toolong = true;
+                }
+            }
+        }
+        off += take;
+    }
+    free(buf);
+    close(fd);
+    if (bks_xs_digest(&xs) != want) {
+        snprintf(err, err_cap, "staged MANIFEST checksum verification failed");
+        return TSDB_ERR_CORRUPT;
+    }
     if (!got_fmt || !got_wf || (format != FORMAT_VERSION && format != PREV_FORMAT_VERSION)) {
         snprintf(err, err_cap, "staged MANIFEST missing valid header or wal_flushed");
         return TSDB_ERR_CORRUPT;
@@ -1586,7 +1626,9 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
             has_ec = true;
     }
 
-    /* Done reading from backup target: release LOCK_SH and broot_fd. */
+    /* Done reading from backup target: release LOCK_SH, broot_fd, and the decoded volume manifest before
+     * normalizing parts, building SNAPMAN, and installing. */
+    bks_vol_man_free(&vm);
     if (lock_fd >= 0) {
         close(lock_fd);
         lock_fd = -1;

@@ -783,11 +783,11 @@ test-meta-1 test-meta-2: test-meta-%: $(B)/test_meta
 CLUSTER_SCEN_1 := secret relay initcrash dirsync exitthreads install reseed torn rebase slowinstall ids watch stall witness users \
     login userimport userstale userpromote userreplay userlease flags hbsections retired feed syncrace power \
     powersnap life copyback voterstale snapmove dirsyncshared installshared powervote pendshared copyfault volumes \
-    volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverkeep fencecrash \
+    volrefuse snapversion links fwdlinks replicate replindet replfail replflip replepoch repldesc drvcheck replmeta replbulk failover failoverhb failoverkeep fencecrash \
     promotecrash deposecrash pause promoteslow openread openreadlead
 CLUSTER_SCEN_2 := jointpause loopstall leasestale resign refused cut cuthold deposetail readdepose oneway oneway2 cutstuck manystuck \
     noowner forcestale isr topology copyhold movedself route forward fwdseries fwdseriesstrict fwdlease fwddepose \
-    fwdload viabench ccstress minisr closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
+    fwdload fwdqcap viabench ccstress minisr closegone writersync shipstall keepcap snapxfer snaplarge snapnospace \
     snapbusy snapsrckill snaplost snapstall rejoin rejoinsteady rejoinslow tickwall rejoinlate keepfloor \
     reopenhold backpressure stallstop inboxshared idleseal chunksrv ecadd margins copycaught
 CLUSTER_SCEN_3 := ecbasic ecslow ec16 ec8 ecgc ecdegraded unsettle reencode redund r4stubs r9stubs opening failgasp faultreason addreplica setnext addswitch removereplica removeindex removedown setstale setchurn resetlost \

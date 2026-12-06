@@ -89,7 +89,8 @@ void auth_set_group(const auth_group_ops *ops);
  * lookup() is called on AUTH_START only for names absent from USERS, and check_fresh() runs before every request of
  * an external connection; providers should perform fast in-memory lookups to preserve A4 login timing and latency.
  * tenant_prefix returned by lookup() is trusted directly (providers must keep grants bounded inside tenant_prefix).
- * External principals authenticate locally on the entry server and receive MOVED rather than forwarding across peers. */
+ * External principals authenticate locally on the entry server and receive MOVED rather than forwarding across peers.
+ * External principals are non-admin: WHOAMI works, while USER_*, GRANT, and REVOKE ops are refused with DENIED. */
 #define AUTH_EXT_UID_BASE 0x80000000u
 typedef struct auth_ext_ops {
     /* Look up external principal `name`. Return 0 with an allocated `*out_user` (ownership transferred to auth.c,
@@ -99,11 +100,13 @@ typedef struct auth_ext_ops {
     /* Verify that an already-authenticated external principal (uid, name, batch/generation) is still active.
      * Return 0 if still valid, or TSDB_ERR_AUTH if revoked/expired/rotated. */
     int (*check_fresh)(void *ctx, uint32_t uid, const char *name, uint64_t gen);
-    /* Optional callback invoked after a successful external authentication (e.g. update last-used timestamp). */
+    /* Optional callback invoked after authentication AND on_conn_auth succeed (e.g. update last-used timestamp). */
     void (*on_login)(void *ctx, uint32_t uid, const char *name);
     void *ctx;
 } auth_ext_ops;
 void auth_set_ext(const auth_ext_ops *ops);
+/* Invoke ext_ops->on_login once the server accepts the authenticated connection (after on_conn_auth). */
+void auth_notify_login(const auth_conn *a);
 /* The reload thread: USERS on a one-second tick (A10), and what it changed reaches the connections. */
 int auth_start_reload(void);
 void auth_shutdown(void);

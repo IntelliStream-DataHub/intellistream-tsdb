@@ -854,6 +854,18 @@ int fwd_reply(struct fwd *f, const struct fwd_from *from, uint64_t frame_id, con
     return pl_err(plink_sendv(from->l, from->gen, FWD_T_REP, h, sizeof h, p, n, 1000, 0, 0, 0));
 }
 
+int fwd_reply_nowait(struct fwd *f, const struct fwd_from *from, uint64_t frame_id, const void *p, size_t n)
+{
+    if (!from || !from->l || !from->gen || from->kind != PL_KIND_FWD || (!p && n))
+        return FWD_E_INVALID;
+    if (n > FWD_MSG_MAX)
+        return FWD_E_TOOBIG;
+    (void)f;
+    uint8_t h[FWD_HDR];
+    fwd_wire_head(h, frame_id);
+    return pl_err(plink_sendv(from->l, from->gen, FWD_T_REP, h, sizeof h, p, n, 0, 0, 0, 0));
+}
+
 void fwd_refuse(struct fwd *f, const struct fwd_from *from)
 {
     if (!f || !from || !from->l || !from->gen)
