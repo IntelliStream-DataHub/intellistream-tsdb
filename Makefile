@@ -90,11 +90,12 @@ endif
 # where the tests make their scratch directories (each run makes its own below it)
 SCRATCH ?= $(or $(TMPDIR),/tmp)
 # the fuzz harnesses (tests/fuzz/fuzz_<name>.c; see `make fuzz`)
-FUZZ_HARNESSES := codec codecx part manifest wal dict volumes tz import users classes marker wire props chunk ec repl replframe ecpart diverge bucketed disk tiers
+FUZZ_HARNESSES := codec codecx part manifest wal dict volumes tz import users classes marker wire props chunk ec repl replframe ecpart diverge bucketed disk tiers metasnap
 # objects a harness links besides the library (in $(B) or build-fuzz/)
 FUZZ_OBJS_users := users.o tsdb_crypto.o
 FUZZ_OBJS_props := props.o cfg.o
 FUZZ_OBJS_replframe := peerlink.o plrdma.o tsdb_crypto.o replwire.o fwd.o chunksrv.o
+FUZZ_OBJS_metasnap := meta.o repl.o raft_compat.o
 # the data links' frame check: inline XXH3 (server/plcheck.h, server/xxhash); whoever includes it depends on both
 PLCHECK_HDR := server/plcheck.h server/xxhash/xxhash.h
 # test_peerlink's cases that carry frames on every link kind, run again at the check levels header and full
@@ -907,6 +908,7 @@ $(B)/fuzz-props: $(CFG_OBJ) server/tsdbd_keys.h tools/cfg.h tools/props.h
 $(B)/fuzz-import: tools/dump.c tools/dump.h tools/common.h
 $(B)/fuzz-disk: src/disk.h
 $(B)/fuzz-tiers: src/tiers.h
+$(B)/fuzz-metasnap: $(B)/meta.o $(B)/repl.o $(B)/raft_compat.o server/meta.h
 
 fuzz-replay: $(FUZZ_HARNESSES:%=$(B)/fuzz-%)
 	for h in $(FUZZ_HARNESSES); do FUZZ_IMPORT_EXPECT_END=1 FUZZ_TMP=$(SCRATCH) ./$(B)/fuzz-$$h -replay tests/fuzz/corpus/$$h || exit 1; done
@@ -922,7 +924,7 @@ $(FUZZ_B)/libtsdb.a: FORCE
 	fi
 	$(MAKE) B=$(FUZZ_B) CC=$(FUZZ_CC) ARCH="$(FUZZ_ARCH)" CFLAGS="$(FUZZ_SAN) $(FUZZ_COV)" $@ \
 	    $(FUZZ_B)/users.o $(FUZZ_B)/tsdb_crypto.o $(FUZZ_B)/props.o $(FUZZ_B)/cfg.o $(FUZZ_B)/peerlink.o $(FUZZ_B)/plrdma.o $(FUZZ_B)/replwire.o $(FUZZ_B)/fwd.o \
-	    $(FUZZ_B)/chunksrv.o
+	    $(FUZZ_B)/chunksrv.o $(FUZZ_B)/meta.o $(FUZZ_B)/repl.o $(FUZZ_B)/raft_compat.o
 
 # the driver is built without coverage: it holds the hook
 $(FUZZ_B)/driver.o: tests/fuzz/driver.c $(FUZZ_B)/libtsdb.a

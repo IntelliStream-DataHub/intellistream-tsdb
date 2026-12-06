@@ -4275,6 +4275,145 @@ static void find_tests_data_dir(const char *argv0, char *out, size_t cap)
     snprintf(out, cap, "tests/data");
 }
 
+/* ================================================================ a decoded snapshot's ranges */
+
+/* m encoded as it stands (encode checks nothing) and decoded again: what meta_snapshot_decode says */
+static int snap_roundtrip(const struct meta_state *m)
+{
+    uint8_t *img = NULL;
+    size_t len = 0;
+    CHECK(meta_snapshot_encode(m, &img, &len) == META_OK);
+    struct meta_state back;
+    meta_init(&back);
+    int rc = meta_snapshot_decode(&back, img, len);
+    meta_free(&back);
+    free(img);
+    return rc;
+}
+
+static struct meta_volume *vol_mut(struct meta_state *m, uint32_t number)
+{
+    for (uint32_t i = 0; i < m->nvolumes; i++)
+        if (m->volumes[i].number == number)
+            return &m->volumes[i];
+    return NULL;
+}
+
+/* A snapshot comes from a peer, from the state directory and from a backup target (restore, bkexport). Its volumes'
+ * min_isr and geometry and its settings are checked as the ops check them (security review 0.11.0: a min_isr of 2^31
+ * overflowed the young margin), and every field patched out of range alone fails the decode. */
+static void test_snapshot_ranges(void)
+{
+    struct meta_state ms;
+    struct meta_entry e;
+    int res[8];
+    meta_entry_init(&e);
+    init_cluster(&ms, &e, META_MODE_REPLICATED, 7);
+    uint32_t r3[3] = {1, 2, 3}, g6[6] = {1, 2, 3, 4, 5, 6};
+    red_add(&e, 1, "rep", 2, r3, 3, META_VOL_REPLICATED, META_RED_REPLICAS, 0, 0, g6, 0);
+    CHECK(apply1(&ms, &e, res, 8) == META_OK && res[0] == META_OK);
+    ec_add(&e, 2, "ec", 2, r3, 3, META_VOL_REPLICATED, 4, 2, g6, 6);
+    CHECK(apply1(&ms, &e, res, 8) == META_OK && res[0] == META_OK);
+    CHECK(snap_roundtrip(&ms) == META_OK);
+    struct meta_volume *rv = vol_mut(&ms, 1), *ev = vol_mut(&ms, 2);
+    CHECK(rv && ev && rv->nisr == 3 && ev->nstripe == 6);
+    if (!rv || !ev) {
+        meta_entry_free(&e);
+        meta_free(&ms);
+        return;
+    }
+
+    /* the young margin in 64 bits: with a min_isr past INT_MAX it went positive or overflowed (UBSan) */
+    int young = 0;
+    uint32_t keep = rv->min_isr;
+    rv->min_isr = UINT32_MAX;
+    meta_vol_margins(&ms, rv, NULL, &young, NULL);
+    CHECK(young == INT_MIN);
+    rv->min_isr = 0x80000000u;
+    rv->nisr = 2;
+    meta_vol_margins(&ms, rv, NULL, &young, NULL);
+    CHECK(young == (int)(2 - 0x80000000ll));
+    rv->nisr = 3;
+    /* min_isr: 1 .. nrep */
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    rv->min_isr = 0;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    rv->min_isr = rv->nrep + 1;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    rv->min_isr = rv->nrep;
+    CHECK(snap_roundtrip(&ms) == META_OK);
+    rv->min_isr = keep;
+
+    /* a replicas volume has no EC geometry */
+    rv->ec_k = 1;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    rv->ec_k = 0;
+    rv->ec_m = 1;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    rv->ec_m = 0;
+
+    /* an EC volume's k and m in range, and its k + m positions held */
+    struct {
+        uint8_t k, m;
+    } geo[] = {{0, 2}, {META_EC_K_MAX + 1, 2}, {255, 2}, {4, 0}, {4, META_EC_M_MAX + 1}, {255, 255}, {5, 2}};
+    for (size_t i = 0; i < sizeof geo / sizeof geo[0]; i++) {
+        ev->ec_k = geo[i].k;
+        ev->ec_m = geo[i].m;
+        CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    }
+    ev->ec_k = 4;
+    ev->ec_m = 2;
+    CHECK(snap_roundtrip(&ms) == META_OK);
+
+    /* a conversion's two ends (4+2 -> 8+2 in GROW) */
+    struct meta_redundancy_target tr = {.redundancy = META_RED_EC, .ec_k = 8, .ec_m = 2, .replicas = 3};
+    meta_op_volume_redundancy(&e, 2, &tr, ev->epoch);
+    CHECK(apply1(&ms, &e, res, 8) == META_OK && res[0] == META_OK);
+    ev = vol_mut(&ms, 2);
+    CHECK(ev->conv.phase == META_CONV_GROW && snap_roundtrip(&ms) == META_OK);
+    struct meta_conv ck = ev->conv;
+    ev->conv.target_k = 0;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ev->conv = ck;
+    ev->conv.target_m = META_EC_M_MAX + 1;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ev->conv = ck;
+    ev->conv.orig_k = META_EC_K_MAX + 1;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ev->conv = ck;
+    ev->conv.target_redundancy = META_RED_REPLICAS; /* replicas with a k and m */
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ev->conv = ck;
+    ev->conv.orig_k = 5; /* 5+2 and 8+2: 7 positions of the lower geometry, 6 held */
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ev->conv = ck;
+    CHECK(snap_roundtrip(&ms) == META_OK);
+
+    /* the settings: every range of the D25 table, and min_isr <= replication */
+    struct meta_settings sk = ms.set;
+    ms.set.replication = 0;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ms.set = sk;
+    ms.set.min_isr = ms.set.replication + 1;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ms.set = sk;
+    ms.set.scrub_days = 0;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ms.set = sk;
+    ms.set.rebuild_concurrency = 1u << 31;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ms.set = sk;
+    ms.set.young_high_pct = 200;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ms.set = sk;
+    ms.set.failover = META_FAILOVER_BMC + 1;
+    CHECK(snap_roundtrip(&ms) == META_ERR_FORMAT);
+    ms.set = sk;
+    CHECK(snap_roundtrip(&ms) == META_OK);
+    meta_entry_free(&e);
+    meta_free(&ms);
+}
+
 static void test_golden_snapshot(const char *argv0)
 {
 #if defined(TSDB_TEST_BUMP) || defined(TSDB_TEST_BUMP_FORMAT_DISK) || defined(TSDB_TEST_BUMP_FORMAT_META) || \
@@ -7491,6 +7630,7 @@ int main(int argc, char **argv)
         test_p1_meta();
         test_p3_meta();
         test_golden_snapshot(argv[0]);
+        test_snapshot_ranges();
         test_shared();
         test_users();
         test_users_limits();

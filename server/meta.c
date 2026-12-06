@@ -24,6 +24,7 @@
 #include "peerlink.h"
 #include "repl.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -971,8 +972,10 @@ static int stripe_margin_for(const struct meta_state *m, const struct meta_volum
 void meta_vol_margins(const struct meta_state *m, const struct meta_volume *v, const struct meta_liveness *liveness,
                       int *young, int *settled)
 {
-    if (young)
-        *young = v->kind == META_VOL_SHARED ? 0 : (int)v->nisr - (int)v->min_isr;
+    if (young) { /* in 64 bits: a min_isr that no decode or op lets past nrep must still not overflow an int */
+        int64_t d = (int64_t)v->nisr - (int64_t)v->min_isr;
+        *young = v->kind == META_VOL_SHARED ? 0 : d < INT_MIN ? INT_MIN : (int)d;
+    }
     if (!settled)
         return;
     int have = 0, best = 0;
@@ -2468,6 +2471,15 @@ static uint32_t vol_active_nstripe(const struct meta_volume *v)
     return v->redundancy == META_RED_EC ? (uint32_t)v->ec_k + v->ec_m : 0;
 }
 
+/* a geometry an op may store: EC with 1..META_EC_K_MAX data and 1..META_EC_M_MAX parity positions, replicas with
+ * none (VOLUME_ADD, VOLUME_RESTORE, VOLUME_REDUNDANCY; a decoded snapshot, whose volumes and conversions carry them) */
+static int geom_valid(uint8_t red, uint8_t k, uint8_t m)
+{
+    if (red == META_RED_EC)
+        return k >= 1 && k <= META_EC_K_MAX && m >= 1 && m <= META_EC_M_MAX;
+    return red == META_RED_REPLICAS && !k && !m;
+}
+
 /* 1 iff all pre-conversion EC objects (stripe_version < conv.new_stripe_version) are proven gone under the volume's
  * current epoch by a non-overflow VOLUME_LIVE_OBJS report (§6.4 step 3, D29). Required before leaving REENCODE when
  * orig_redundancy == META_RED_EC, including grows/reshapes that have no retired positions to drop. */
@@ -2801,14 +2813,15 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
             return META_ERR_STATE;
         if (number > META_VOLUME_MAX || !name[0] || n < 1 || min_isr < 1 || min_isr > n || vk != m->mode)
             return META_ERR_INVALID; /* a volume of the other kind is refused (M7) */
+        if (!geom_valid(red, ek, em))
+            return META_ERR_INVALID;
         if (red == META_RED_REPLICAS) {
-            if (ek || em || ns)
+            if (ns)
                 return META_ERR_INVALID;
         } else if (red == META_RED_EC) {
             /* the group is the proposer's pick (heartbeats are no state); apply only checks it: k + m distinct
              * members, none out. min_isr is at least m (E24, E35), or every replica where there are fewer */
-            if (vk != META_VOL_REPLICATED || ek < 1 || ek > META_EC_K_MAX || em < 1 || em > META_EC_M_MAX ||
-                ns != (uint32_t)ek + em || min_isr < (em < n ? em : n))
+            if (vk != META_VOL_REPLICATED || ns != (uint32_t)ek + em || min_isr < (em < n ? em : n))
                 return META_ERR_INVALID;
             for (uint32_t i = 0; i < ns; i++) {
                 const struct meta_member *sm = meta_member(m, stripe[i]);
@@ -3457,17 +3470,15 @@ static int apply_op(struct meta_state *m, uint8_t kind, struct rd *r, uint32_t *
             if (v->stripe_pos[p].state == META_STRIPE_FILLING)
                 return META_ERR_STATE; /* a stripe position change runs on v */
         uint32_t trep = 0;
+        if (!geom_valid(t.redundancy, t.ec_k, t.ec_m))
+            return META_ERR_INVALID;
         if (t.redundancy == META_RED_EC) {
-            if (t.ec_k < 1 || t.ec_k > META_EC_K_MAX || t.ec_m < 1 || t.ec_m > META_EC_M_MAX)
-                return META_ERR_INVALID;
             trep = t.replicas ? t.replicas : (uint32_t)t.ec_m + 1;
             if (trep != (uint32_t)t.ec_m + 1)
                 return META_ERR_INVALID;
             if (v->redundancy == META_RED_EC && v->ec_k == t.ec_k && v->ec_m == t.ec_m)
                 return META_ERR_INVALID; /* already at this geometry (retired positions drop directly via STRIPE_SET) */
         } else if (t.redundancy == META_RED_REPLICAS) {
-            if (t.ec_k || t.ec_m)
-                return META_ERR_INVALID;
             trep = t.replicas ? t.replicas : m->set.replication;
             if (trep < 1 || trep > META_REPLICAS_MAX)
                 return META_ERR_INVALID;
@@ -4664,6 +4675,22 @@ static int get_volume(struct rd *r, struct meta_volume *v)
                 v->stripe_pos[j].retired_ver > v->stripe_version)
                 return -1;
     }
+    /* What the ops store and meta_check_step holds on every step: a min_isr the replicas can meet (VOLUME_ADD, the
+     * REMOVE that keeps nrep > min_isr, CONV_STEP and CONV_CANCEL cap it at nrep), a geometry geom_valid takes for the
+     * volume and both ends of its conversion, and the positions of its active geometry (and of the lower one while it
+     * converts) held. Later code counts margins, positions and replicas with them. */
+    if (v->min_isr < 1 || v->min_isr > v->nrep || !geom_valid(v->redundancy, v->ec_k, v->ec_m) ||
+        (v->redundancy == META_RED_EC && (v->kind != META_VOL_REPLICATED || v->nstripe < vol_active_nstripe(v))))
+        return -1;
+    if (v->conv.phase != META_CONV_NONE) {
+        if (!geom_valid(v->conv.target_redundancy, v->conv.target_k, v->conv.target_m) ||
+            !geom_valid(v->conv.orig_redundancy, v->conv.orig_k, v->conv.orig_m))
+            return -1;
+        uint32_t orig_ns = (uint32_t)v->conv.orig_k + v->conv.orig_m;
+        uint32_t targ_ns = (uint32_t)v->conv.target_k + v->conv.target_m;
+        if (v->nstripe < (orig_ns < targ_ns ? orig_ns : targ_ns))
+            return -1;
+    }
     v->backup_pin_id = get64(r);
     v->backup_pin_pos = get64(r);
     v->backup_pin_expires_ms = get64(r);
@@ -4706,6 +4733,9 @@ static int decode_body(struct rd *r, struct meta_state *m)
     get_settings(r, &m->set);
     m->settings_version = get64(r);
     if (m->initialised ? m->settings_version == 0 : m->settings_version != 0)
+        return -1;
+    /* the ranges INIT and SETTINGS check at proposer and apply (D25): later code divides and counts with them */
+    if (m->initialised && !r->bad && !settings_valid(&m->set))
         return -1;
     m->next_member = get32(r);
     uint32_t n = get32(r);
