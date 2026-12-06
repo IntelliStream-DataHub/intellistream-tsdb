@@ -3478,7 +3478,7 @@ struct over_owner {
     struct fwd_from from;
     uint64_t id;
     int n;
-    _Atomic int ok;
+    union { _Atomic int ok; uint64_t ok_word_; }; /* alone in its word (AGENTS.md: check-atomic-words) */
 };
 
 static void *over_owner_main(void *arg)
