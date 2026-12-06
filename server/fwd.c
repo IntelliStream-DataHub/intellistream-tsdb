@@ -539,6 +539,21 @@ static void on_frame_in(struct fwd *f, struct plink *l, uint8_t type, const uint
         ST(f, dropped);
         return;
     }
+    if (kind == PL_KIND_FWDQ && !e->owed && fwd_mutant != FWD_MUT_NOCREDITCHECK) {
+        /* a chunk beyond the credit we granted: an honest owner spends a credit before each chunk (fwd_chunk), and
+         * we count a grant before we send it (fwd_credit), so owed covers every chunk in flight. Taken, it would pile
+         * up in the inbox and in the relay's queue behind a slow client without bound. The frame is lost (written:
+         * indeterminate, as when the link goes) and the connection ends, as for a frame id that fails its check */
+        ent_take(f, pp);
+        ST(f, lost);
+        ST(f, refused);
+        enq_ctl(f, &(struct fwd_ev){.type = FWD_EV_LOST, .kind = kind, .peer = e->peer, .gen = gen,
+                                    .frame_id = e->frame_id});
+        pthread_mutex_unlock(&f->mu);
+        free(e);
+        plink_reset_gen(l, gen);
+        return;
+    }
     int done = kind == PL_KIND_FWD || w.last;
     if (done) {
         free(ent_take(f, pp));

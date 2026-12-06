@@ -3462,6 +3462,132 @@ static void test_fwdflip(void)
     fwd_free(B);
 }
 
+/* 1 when r holds an event of its node's dialed FWDQ link going `up` (1) or down (0) on a connection numbered >= gen
+ * (up) or == gen (down) */
+static int fwdq_dialed_link(struct frec *r, int up, uint64_t gen)
+{
+    struct fwd_ev e;
+    for (int k = 0; frec_find(r, FWD_EV_LINK, UINT64_MAX, k, &e) >= 0; k++)
+        if (e.kind == PL_KIND_FWDQ && e.dialed && e.up == up && (up ? e.gen >= gen : e.gen == gen))
+            return 1;
+    return 0;
+}
+
+struct over_owner {
+    struct fwd *B;
+    struct fwd_from from;
+    uint64_t id;
+    int n;
+    _Atomic int ok;
+};
+
+static void *over_owner_main(void *arg)
+{
+    struct over_owner *o = arg;
+    uint8_t b[1000];
+    for (int i = 0; i < o->n; i++) {
+        memset(b, i & 0xff, sizeof b);
+        if (fwd_chunk(o->B, &o->from, o->id, b, sizeof b, i == o->n - 1, 10000) != FWD_OK)
+            break;
+        atomic_fetch_add(&o->ok, 1);
+    }
+    return NULL;
+}
+
+/* An owner that ignores the credit (a bug, or a member gone wrong): the entry takes the chunks it granted, and the
+ * next one ends the connection with the frame LOST, counted refused; nothing beyond the grant is queued (before, every
+ * chunk was, without bound, behind a slow client). An honest owner, whose chunks cross the entry's grants in flight
+ * (credit 4, granted 2 at a time as tsdbd does), is never refused. Mutant nocreditcheck. */
+static void test_fwdover(void)
+{
+    static struct frec ra, rb;
+    memset(&ra, 0, sizeof ra);
+    memset(&rb, 0, sizeof rb);
+    struct fwd_cfg over = {.credit = 4};
+    struct fwd *A, *B;
+    fwd_pair(&A, &ra, &B, &rb, &over);
+    struct fwd_stats st0, st1;
+    fwd_stats(A, &st0);
+    struct fwd_msg mq = {PL_KIND_FWDQ, "q", 1};
+
+    /* honest: 150 chunks through credit 4 */
+    CHECK(fwd_send(A, 2, &mq, 80, 0) == FWD_OK);
+    struct fwd_ev q = {0};
+    CHECK(WAIT_FOR(frec_find(&rb, FWD_EV_REQUEST, 80, 0, &q) >= 0 && frec_find(&ra, FWD_EV_SENT, 80, 0, NULL) >= 0,
+                   3000));
+    static struct over_owner oo;
+    memset(&oo, 0, sizeof oo);
+    oo.B = B, oo.from = q.from, oo.id = 80, oo.n = 150;
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, over_owner_main, &oo) == 0);
+    int granted = 0, c = 0;
+    uint64_t until = now_ms() + 30000; /* a watchdog: the honest run takes milliseconds */
+    while ((c = frec_count(&ra, FWD_EV_CHUNK, 80)) < oo.n && !frec_count(&ra, FWD_EV_LOST, 80) && now_ms() < until) {
+        if (c - granted >= 2 && 4 + granted < oo.n) { /* never past the last chunk: its frame goes at the entry */
+            uint32_t more = (uint32_t)(c - granted < oo.n - 4 - granted ? c - granted : oo.n - 4 - granted);
+            CHECK(fwd_credit(A, 2, 80, more) == FWD_OK);
+            granted += (int)more;
+        } else {
+            usleep(200);
+        }
+    }
+    pthread_join(th, NULL);
+    struct fwd_ev last = {0};
+    fwd_stats(A, &st1);
+    printf("  fwdover: an honest owner, 150 chunks through credit 4: %d sent, %d at the entry, lost %d, refused %" PRIu64
+           "\n",
+           atomic_load(&oo.ok), c, frec_count(&ra, FWD_EV_LOST, 80), st1.refused - st0.refused);
+    CHECK(atomic_load(&oo.ok) == oo.n && c == oo.n);
+    CHECK(frec_find(&ra, FWD_EV_CHUNK, 80, oo.n - 1, &last) >= 0 && last.last);
+    CHECK(frec_count(&ra, FWD_EV_LOST, 80) == 0 && st1.refused == st0.refused);
+
+    /* hostile: 32 chunks sent straight on the link, past the credit of 4 */
+    CHECK(fwd_send(A, 2, &mq, 81, 0) == FWD_OK);
+    struct fwd_ev q2 = {0};
+    CHECK(WAIT_FOR(frec_find(&rb, FWD_EV_REQUEST, 81, 0, &q2) >= 0 && frec_find(&ra, FWD_EV_SENT, 81, 0, NULL) >= 0,
+                   3000));
+    uint8_t h[FWD_HDR + 1], b[4096];
+    fwd_wire_head(h, 81);
+    h[FWD_HDR] = 0;
+    struct fwd_ev up0 = {0}; /* A's dialed FWDQ connection the stream runs on */
+    for (int k = 0; frec_find(&ra, FWD_EV_LINK, UINT64_MAX, k, &up0) >= 0; k++)
+        if (up0.kind == PL_KIND_FWDQ && up0.dialed && up0.up)
+            break;
+    CHECK(up0.kind == PL_KIND_FWDQ && up0.dialed && up0.up);
+    int sent = 0;
+    for (int i = 0; i < 32; i++) {
+        memset(b, i, sizeof b);
+        int rc = plink_sendv(q2.from.l, q2.from.gen, FWDQ_T_CHUNK, h, sizeof h, b, sizeof b, 1000, 0, 0, 0);
+        if (rc == PL_E_DOWN && sent > 4) /* the entry ended the connection already: a refusal, below */
+            break;
+        CHECK(rc == PL_OK);
+        sent += rc == PL_OK;
+    }
+    CHECK(sent > 4);
+    CHECK(WAIT_FOR(frec_count(&ra, FWD_EV_LOST, 81) == 1 || frec_count(&ra, FWD_EV_CHUNK, 81) == sent, 5000));
+    fwd_stats(A, &st1);
+    int got = frec_count(&ra, FWD_EV_CHUNK, 81);
+    printf("  fwdover: an owner past its credit of 4 (%d chunks): %d at the entry, lost %d, refused %" PRIu64 "\n", sent,
+           got, frec_count(&ra, FWD_EV_LOST, 81), st1.refused - st0.refused);
+    CHECK(got == 4 && frec_count(&ra, FWD_EV_LOST, 81) == 1 && st1.refused == st0.refused + 1);
+    CHECK(fwd_credit(A, 2, 81, 1) == FWD_E_INVALID); /* the frame is gone at the entry */
+
+    /* the connection was ended (down, then up again as a new one) and the link serves a stream on the new one */
+    CHECK(WAIT_FOR(fwdq_dialed_link(&ra, 0, up0.gen) && fwdq_dialed_link(&ra, 1, up0.gen + 1) &&
+                       fwd_link_up(A, 2, PL_KIND_FWDQ),
+                   5000));
+    /* sends open once on_link(up) has returned, a moment after the up event: a DOWN send queues nothing */
+    int src = FWD_E_DOWN;
+    CHECK(WAIT_FOR((src = fwd_send(A, 2, &mq, 82, 0)) != FWD_E_DOWN, 3000) && src == FWD_OK);
+    struct fwd_ev q3 = {0};
+    CHECK(WAIT_FOR(frec_find(&rb, FWD_EV_REQUEST, 82, 0, &q3) >= 0, 3000));
+    CHECK(q3.from.gen != q2.from.gen);
+    CHECK(fwd_chunk(B, &q3.from, 82, "end", 3, 1, 2000) == FWD_OK);
+    CHECK(WAIT_FOR(frec_count(&ra, FWD_EV_CHUNK, 82) == 1, 3000));
+    fwd_free(A);
+    fwd_free(B);
+}
+
 static void test_fwdstream(void)
 {
     static struct frec ra, rb;
@@ -4123,6 +4249,9 @@ int main(int argc, char **argv)
             } else if (!strcmp(m, "noidcheck")) {
                 fwd_mutant = FWD_MUT_NOIDCHECK;
                 only = "fwdflip";
+            } else if (!strcmp(m, "nocreditcheck")) {
+                fwd_mutant = FWD_MUT_NOCREDITCHECK;
+                only = "fwdover";
             } else if (!strcmp(m, "wbwritten")) {
                 peerlink_mutant = PL_MUT_WBWRITTEN;
                 only = "wbcut";
@@ -4226,7 +4355,7 @@ int main(int argc, char **argv)
         {"throttle", test_throttle}, {"kindrate", test_kindrate}, {"badchunk", test_badchunk}, {"replace", test_replace}, {"freehs", test_freehs},
         {"gen", test_gen}, {"kinds", test_kinds}, {"chunk", test_chunk}, {"toobig", test_toobig}, {"written", test_written},
         {"fwdstall", test_fwdstall}, {"fwd", test_fwd}, {"fwdgrow", test_fwdgrow}, {"fwdredial", test_fwdredial},
-        {"fwdslow", test_fwdslow}, {"fwdstream", test_fwdstream}, {"fwdflip", test_fwdflip}, {"wbcut", test_wbcut}, {"fake", test_fake},
+        {"fwdslow", test_fwdslow}, {"fwdstream", test_fwdstream}, {"fwdflip", test_fwdflip}, {"fwdover", test_fwdover}, {"wbcut", test_wbcut}, {"fake", test_fake},
         {"fakeready", test_fakeready}, {"fakeend", test_fakeend}, {"rdma", test_rdma},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {

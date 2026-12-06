@@ -29,7 +29,8 @@
  *         CANCEL (4) frame_id              (entry -> owner: the query is given up, its stream goes)
  * A query stream starts with fwd_cfg.credit chunks (default 4 of up to 1 MiB) granted; the owner sends a chunk only
  * within its credit (fwd_chunk waits), and the entry grants more as its client drains (fwd_credit). fwd_cfg.credit
- * must be the same on every node: the entry counts what the owner may still send from it.
+ * must be the same on every node: the entry counts what the owner may still send from it, and a chunk beyond that
+ * ends the connection (the frame LOST, counted refused): it never queues more than it granted.
  *
  * Shutdown: stop what hands sockets to fwd_peerlink() (the acceptor's table entries for PL_KIND_FWD and _FWDQ set
  * NULL and the cluster thread stopped), and every thread that calls into the instance (one waiting in fwd_chunk
@@ -177,7 +178,8 @@ struct fwd_stats {
     uint64_t requests, credits;
     uint64_t canceled; /* fwd_cancel of a frame in flight */
     uint64_t cancels;  /* CANCELs received for the streams this node answers */
-    uint64_t refused;  /* frames that ended their connection: a frame id's check word, an op of the other kind */
+    uint64_t refused;  /* frames that ended their connection: a frame id's check word, an op of the other kind, a chunk
+                        * beyond the credit granted */
 };
 void fwd_stats(struct fwd *f, struct fwd_stats *st);
 
@@ -224,6 +226,7 @@ enum {
     FWD_MUT_INBOXDROP = 4,  /* a message that does not fit the inbox is dropped */
     FWD_MUT_CHUNKFIRST = 5, /* fwd_chunk spends the credit, and the last its stream, before the send that may fail */
     FWD_MUT_NOIDCHECK = 6,  /* a frame id's check word is not compared */
+    FWD_MUT_NOCREDITCHECK = 7, /* the entry takes a chunk beyond the credit it granted */
 };
 extern int fwd_mutant;
 /* tests: XORed into the frame id of the next reply, chunk, cancel or credit this process receives (then 0) */
