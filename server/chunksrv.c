@@ -2225,7 +2225,7 @@ static void *rworker_main(void *arg)
 
 static uint64_t now_ns(void);
 
-/* Records when a member's dialed CHUNK link went down (or clears it when it comes back), so foreground READ/SUMS
+/* Records when a member's dialed CHUNK link went down (or clears it when it comes back), so foreground READ/SUMS/EPOCH
  * calls give a lost link one short reconnect grace counted from the moment it dropped, not a fresh one per call. */
 static void note_lc_state(struct chunksrv *cs, struct plink *l, bool up)
 {
@@ -2829,6 +2829,10 @@ static void wait_until_ns(struct chunksrv *cs, struct cs_pend *pd, uint64_t targ
 
 /* Foreground read/sums RPCs fail fast when a peer's link is down instead of spinning for the full 30 s RPC timeout
  * (which stalls degraded parity fallback, ties up the chunk worker pool, and outlives E31's 30 s read-avoid window).
+ * EPOCH asks too: an attach (a volume's open, a promotion) asks every stripe member and counts one that does not answer
+ * as away (unfenced, asked again every second: chunkpeer.c p_see_epoch), so the full timeout on a dead member only held
+ * the open on the volume manager's thread, which opens a server's volumes one after the other, and kept a restarted
+ * server DOWN (still opening) 30 s per such volume, a promoted leader as long from its writes (test_cluster ecopendown).
  * Allow a short reconnect grace when the link was already up before (gen > 0), counted from when the link dropped
  * (lc_down_ns): a member that stays down costs nothing per call once that grace has passed, so every object open
  * (fan_run, FAN_GRACE_MS) and degraded read does not wait CS_READ_DOWN_MS on it again. A wider startup grace applies
@@ -2873,7 +2877,7 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
     uint64_t now = now_ns();
     uint64_t deadline = now + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000) * 1000000ull;
     uint64_t down_deadline = deadline;
-    if (kind == PL_KIND_CHUNK && (r->op == CS_OP_READ || r->op == CS_OP_SUMS)) {
+    if (kind == PL_KIND_CHUNK && (r->op == CS_OP_READ || r->op == CS_OP_SUMS || r->op == CS_OP_EPOCH)) {
         /* both graces run from an event (the drop, or the peer's addition), never afresh per call */
         uint64_t since = plink_gen(link) ? down_ns : added_ns;
         uint64_t grace = plink_gen(link) ? CS_READ_DOWN_MS : CS_READ_INIT_DOWN_MS;

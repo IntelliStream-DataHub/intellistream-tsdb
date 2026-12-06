@@ -1515,9 +1515,20 @@ static uint64_t net_epoch(struct chunksrv *a)
     uint8_t *body = NULL;
     size_t bl = 0;
     uint64_t e = UINT64_MAX;
-    for (int i = 0; i < 100 && e == UINT64_MAX; i++) /* the link may be coming back after a reset */
-        if (chunksrv_call(a, 2, &r, 10000, &prc, &body, &bl) == 0 && prc == 0 && bl == 9)
+    /* the link may be coming back after a reset: an EPOCH call on a link that is down fails fast (CS_READ_DOWN_MS,
+     * chunksrv_call_kind) instead of waiting out its timeout, so wait here for the redial, up to the call's 10 s */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        if (chunksrv_call(a, 2, &r, 10000, &prc, &body, &bl) == 0 && prc == 0 && bl == 9) {
             e = le64(body);
+            break;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 >= 10000)
+            break;
+        nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+    }
     free(body);
     return e;
 }
@@ -2686,6 +2697,16 @@ static void test_read_down_fastfail(void)
         /* < CS_READ_DOWN_MS / 2 (100 ms): no wait at all, with room for a loaded or TSan machine; the old code waited
          * the full 2000 ms startup grace */
         CHECK(nrc == TSDB_ERR_UNAVAILABLE && nms < 100);
+        /* an EPOCH ask too: an ec volume's attach asks every stripe member and must not wait on one that is away */
+        struct cs_req er = {.op = CS_OP_EPOCH, .volume = 1, .epoch = 0};
+        clock_gettime(CLOCK_MONOTONIC, &s0);
+        nrc = chunksrv_call(a, 3, &er, 10000, &prc, &body, &bl);
+        clock_gettime(CLOCK_MONOTONIC, &s1);
+        free(body);
+        body = NULL;
+        nms = (long)((s1.tv_sec - s0.tv_sec) * 1000 + (s1.tv_nsec - s0.tv_nsec) / 1000000);
+        printf("  read-down never connected: EPOCH took %ld ms\n", nms);
+        CHECK(nrc == TSDB_ERR_UNAVAILABLE && nms < 100);
     }
 
     /* Peer goes down: wait for the link to observe disconnect, then verify READ and SUMS fail fast. */
@@ -2714,8 +2735,20 @@ static void test_read_down_fastfail(void)
     clock_gettime(CLOCK_MONOTONIC, &t1);
     long read_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
     free(body);
+    body = NULL;
     CHECK(rc == TSDB_ERR_UNAVAILABLE && read_ms < 2000);
-    printf("  read-down fastfail: SUMS=%ld ms, READ=%ld ms (timeout 10000 ms)\n", sums_ms, read_ms);
+
+    /* EPOCH: a volume's open (tier attach, chunkpeer.c p_see_epoch) asks every stripe member; on a dead one it waited
+     * the whole timeout on the volume manager's thread (test_cluster ecopendown) */
+    struct cs_req dr = {.op = CS_OP_EPOCH, .volume = 1, .epoch = 0};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    rc = chunksrv_call(a, 2, &dr, 10000, &prc, &body, &bl);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long epoch_ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    free(body);
+    CHECK(rc == TSDB_ERR_UNAVAILABLE && epoch_ms < 2000);
+    printf("  read-down fastfail: SUMS=%ld ms, READ=%ld ms, EPOCH=%ld ms (timeout 10000 ms)\n", sums_ms, read_ms,
+           epoch_ms);
 
     /* A member that stays down past the reconnect grace (counted from when its link dropped, not per call) costs
      * nothing per call: every degraded object open asks it, and must not wait CS_READ_DOWN_MS on it each time. */
