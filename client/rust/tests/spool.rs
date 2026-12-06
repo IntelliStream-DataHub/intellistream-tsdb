@@ -901,3 +901,34 @@ fn corrupt_compressed_payload_valid_crc_skips_only_bad_frame() {
     assert_eq!(pts.values, vec![3.0]);
     let _ = std::fs::remove_dir_all(&sdir_lww);
 }
+
+#[test]
+fn close_and_reopen_under_concurrent_process_spawn_never_sees_locked() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let sdir = test_dir("tsdb-rust-spool-fork-lock");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut spawners = Vec::new();
+    for _ in 0..4 {
+        let stop_c = Arc::clone(&stop);
+        spawners.push(std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                let _ = std::process::Command::new("true").status();
+            }
+        }));
+    }
+    for _ in 0..100 {
+        let sp = Spool::open(
+            "127.0.0.1:1",
+            SpoolOptions::new(&sdir)
+                .initial_backoff(Duration::from_secs(5))
+                .max_backoff(Duration::from_secs(5)),
+        )
+        .unwrap();
+        sp.close().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in spawners {
+        h.join().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&sdir);
+}

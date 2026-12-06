@@ -244,6 +244,33 @@ static void release_local_lock(dev_t dev, ino_t ino)
     pthread_mutex_unlock(&g_local_lock_mu);
 }
 
+static void release_dir_lock(int fd, bool used_local, dev_t dev, ino_t ino)
+{
+    /* Explicitly F_UNLCK before close(fd): on Linux F_OFD_SETLK is tied to the open file description,
+     * so a sibling thread's concurrent fork() keeps the duplicated fd alive in the child until execve
+     * or exit, which would hold the lock past close() unless explicitly unlocked first. */
+    struct flock fl;
+    memset(&fl, 0, sizeof fl);
+    fl.l_type = F_UNLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+#ifdef F_OFD_SETLK
+    if (!used_local) {
+        (void)fcntl(fd, F_OFD_SETLK, &fl);
+        close(fd);
+        return;
+    }
+#endif
+    /* On the POSIX F_SETLK fallback, close(fd) before releasing the process-local slot: closing any fd
+     * on the file drops all POSIX locks held by this process, so releasing the slot first would let
+     * another thread acquire a new lock that our close() would then silently drop. */
+    (void)fcntl(fd, F_SETLK, &fl);
+    close(fd);
+    if (used_local)
+        release_local_lock(dev, ino);
+}
+
 static int acquire_dir_lock(int fd, bool *used_local_out, dev_t *dev_out, ino_t *ino_out)
 {
     *used_local_out = false;
@@ -985,6 +1012,7 @@ struct tsdbc_spool {
     char *nodes;
     char *spool_dir;
     int lock_fd;
+    bool lock_held;
     bool lock_used_local;
     dev_t lock_dev;
     ino_t lock_ino;
@@ -2810,9 +2838,10 @@ static void free_spool_struct(tsdbc_spool *s)
     if (s->write_fd >= 0)
         close(s->write_fd);
     if (s->lock_fd >= 0) {
-        if (s->lock_used_local)
-            release_local_lock(s->lock_dev, s->lock_ino);
-        close(s->lock_fd);
+        if (s->lock_held)
+            release_dir_lock(s->lock_fd, s->lock_used_local, s->lock_dev, s->lock_ino);
+        else
+            close(s->lock_fd);
     }
     wipe_str(s->opt_password);
     free(s->opt_password);
@@ -2942,6 +2971,7 @@ int tsdbc_spool_open(const char *nodes, const tsdbc_spool_options *o, tsdbc_spoo
         free_spool_struct(s);
         return rc;
     }
+    s->lock_held = true;
 
     pthread_mutex_init(&s->mu, NULL);
     init_timed_cond(&s->drain_cv);

@@ -511,7 +511,7 @@ fn fsync_dir(dir: &Path) {
 
 #[cfg(unix)]
 struct DirLock {
-    _file: File,
+    file: Option<File>,
     local_key: Option<(u64, u64)>,
 }
 
@@ -527,8 +527,39 @@ fn local_lock_set() -> &'static Mutex<std::collections::HashSet<(u64, u64)>> {
 }
 
 #[cfg(unix)]
+fn whole_file_flock(l_type: libc::c_int) -> libc::flock {
+    libc::flock {
+        l_type: l_type as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    }
+}
+
+#[cfg(unix)]
 impl Drop for DirLock {
     fn drop(&mut self) {
+        // Explicitly unlock before closing the fd: on Linux F_OFD_SETLK is tied to the open file
+        // description, so a sibling thread's concurrent fork() keeps the duplicated fd alive in
+        // the child until execve or exit, which would hold the lock past close() unless we issue
+        // F_UNLCK first.
+        let fl = whole_file_flock(libc::F_UNLCK);
+        #[cfg(target_os = "linux")]
+        if self.local_key.is_none() {
+            if let Some(f) = self.file.take() {
+                unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_SETLK, &fl) };
+                drop(f);
+            }
+            return;
+        }
+        // On the POSIX F_SETLK fallback, drop (close) the fd before removing the process-local
+        // entry: closing any fd on the file drops all POSIX locks held by this process, so
+        // removing the entry first would let another thread acquire a lock that close() drops.
+        if let Some(f) = self.file.take() {
+            unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &fl) };
+            drop(f);
+        }
         if let Some(key) = self.local_key.take() {
             local_lock_set().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         }
@@ -539,18 +570,12 @@ fn try_lock_exclusive(f: File) -> Result<DirLock> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let fl = libc::flock {
-            l_type: libc::F_WRLCK as libc::c_short,
-            l_whence: libc::SEEK_SET as libc::c_short,
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
-        };
+        let fl = whole_file_flock(libc::F_WRLCK);
         #[cfg(target_os = "linux")]
         {
             let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_SETLK, &fl) };
             if rc == 0 {
-                return Ok(DirLock { _file: f, local_key: None });
+                return Ok(DirLock { file: Some(f), local_key: None });
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EACCES) || err.raw_os_error() == Some(libc::EAGAIN) {
@@ -571,13 +596,14 @@ fn try_lock_exclusive(f: File) -> Result<DirLock> {
         let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &fl) };
         if rc != 0 {
             let err = io::Error::last_os_error();
+            drop(f);
             local_lock_set().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
             if err.raw_os_error() == Some(libc::EACCES) || err.raw_os_error() == Some(libc::EAGAIN) {
                 return Err(Error::Server(Status::Locked));
             }
             return Err(Error::Io(err));
         }
-        Ok(DirLock { _file: f, local_key: Some(key) })
+        Ok(DirLock { file: Some(f), local_key: Some(key) })
     }
     #[cfg(not(unix))]
     {

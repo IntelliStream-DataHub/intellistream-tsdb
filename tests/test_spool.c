@@ -14,6 +14,8 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <spawn.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,7 +23,10 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static int failures;
 #define CHECK(c)                                                                  \
@@ -2261,6 +2266,56 @@ static void test_batch_mixed_valid_and_rejected_and_cursor_recovery(const char *
     printf("PASS: test_batch_mixed_valid_and_rejected_and_cursor_recovery\n");
 }
 
+static void *spawn_true_fn(void *arg)
+{
+    _Atomic int *stop = arg;
+    char *argv[] = {"true", NULL};
+    while (!atomic_load_explicit(stop, memory_order_relaxed)) {
+        pid_t pid = -1;
+        if (posix_spawnp(&pid, "true", NULL, NULL, argv, environ) == 0 && pid > 0) {
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+                ;
+        }
+    }
+    return NULL;
+}
+
+static void test_close_reopen_under_concurrent_spawn(const char *root)
+{
+    char sdir[PATH_MAX];
+    join_path(sdir, sizeof sdir, root, "t14_spawn_lock");
+
+    _Atomic int stop = 0;
+    pthread_t th[4];
+    int n_th = 0;
+    for (int i = 0; i < 4; i++) {
+        int rc = pthread_create(&th[n_th], NULL, spawn_true_fn, &stop);
+        CHECK(rc == 0);
+        if (rc == 0)
+            n_th++;
+    }
+
+    tsdbc_spool_options o;
+    tsdbc_spool_options_init(&o);
+    o.spool_dir = sdir;
+    o.initial_backoff_ms = 5000;
+    o.max_backoff_ms = 5000;
+
+    for (int i = 0; i < 100; i++) {
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+        if (sp)
+            tsdbc_spool_close(sp);
+    }
+
+    atomic_store_explicit(&stop, 1, memory_order_relaxed);
+    for (int i = 0; i < n_th; i++)
+        pthread_join(th[i], NULL);
+
+    printf("PASS: test_close_reopen_under_concurrent_spawn\n");
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_spool", 120);
@@ -2283,6 +2338,7 @@ int main(int argc, char **argv)
     test_server_corrupt_error_does_not_drop_segment(root);
     test_corrupt_compressed_payload_valid_crc(root);
     test_batch_mixed_valid_and_rejected_and_cursor_recovery(root);
+    test_close_reopen_under_concurrent_spawn(root);
 
     rm_rf(root);
     if (failures) {
