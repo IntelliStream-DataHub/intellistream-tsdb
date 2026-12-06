@@ -122,7 +122,7 @@
 #include "auth.h"
 #include "tls.h"
 #include "tenants.h"
-#include "usagelog.h"
+#include "tsdbd_hooks.h"
 #include "cluster.h"
 #include "cbackup.h"
 #include "disks.h"
@@ -417,8 +417,11 @@ typedef struct conn {
     struct plr_conn *pending_rdma; /* created by worker in TSDB_OP_RDMA_UPGRADE, activated by main loop after TCP reply */
     uint8_t pending_rdma_token[TSDB_RDMA_TOKEN_LEN];
     union { atomic_bool no_direct_send; uint64_t no_direct_send_word_; }; /* once RDMA_UPGRADE succeeds, workers never send directly on c->fd */
-    bool tn_conn_on;            /* counted in tn_conn_open() (usage log) as a connection of tn_conn_slot */
+    bool tn_conn_on;            /* counted in tn_conn_open() when request observer is active */
     uint16_t tn_conn_slot;
+    _Atomic int64_t query_deadline_ms; /* monotonic ms deadline for active query, 0 = none */
+    bool hook_conn_on;          /* counted in g_hooks->on_conn_auth */
+    uint16_t hook_conn_slot;
 } conn;
 _Static_assert(offsetof(conn, prev) >= offsetof(conn, t_open) + sizeof(int64_t) + 64,
                "conn read-mostly and event-loop sections must be separated by a cache line");
@@ -1536,8 +1539,20 @@ static bool ob_flush(obatch *ob)
  * while a worker still sets the login up). */
 static __thread bool tn_worker;
 
+static const tsdbd_hooks *g_hooks;
+
+static inline bool req_observer_active(void)
+{
+    if (!g_hooks || !g_hooks->on_req_done)
+        return false;
+    if (!g_hooks->req_observe_flag)
+        return true;
+    return atomic_load_explicit(g_hooks->req_observe_flag, memory_order_relaxed);
+}
+
 static int tn_group(uint8_t op);
-static const char *usage_op(uint8_t op)
+static bool query_op(uint8_t op);
+static const char *req_op_name(uint8_t op)
 {
     switch (op) {
     case TSDB_OP_QUERY_RAW: case TSDB_OP_QUERY_VALUES: case TSDB_OP_QUERY_BUCKETS: case TSDB_OP_QUERY_BOUNDS:
@@ -1832,6 +1847,8 @@ static bool raw_flush(raw_out *o, bool last, int32_t status)
 static int raw_cb(void *ctx, const int64_t *ts, const float *v, size_t n)
 {
     raw_out *o = ctx;
+    if (atomic_load_explicit(&o->c->cancel_running, memory_order_relaxed))
+        return 1;
     while (n) {
         size_t take = RAW_CHUNK_ROWS - o->n < n ? RAW_CHUNK_ROWS - o->n : n;
         memcpy(o->ts + o->n, ts, take * 8);
@@ -1954,6 +1971,8 @@ static bool values_flush(values_out *o, bool last, int32_t status)
 static int values_cb(void *ctx, const int64_t *ts, const tsdb_values *col, size_t n)
 {
     values_out *o = ctx;
+    if (!o->ix && atomic_load_explicit(&o->c->cancel_running, memory_order_relaxed))
+        return 1; /* single-series query cancelled/timed out; QUERY_MULTI polls multi_cancelled and emits END */
     unsigned aw = tsdb_wire_width(o->type);
     uint8_t *bits = o->v + (size_t)RAW_CHUNK_ROWS * 8;
     const uint8_t *src = col->values;
@@ -2484,7 +2503,7 @@ static void handle_multi(conn *c, req *r)
     uint16_t threads = 0;
     uint64_t max_rows = 0;
     int rc = multi_parse(r->payload, r->len, &q, &qr, &series, &n, &m.op, &threads, &max_rows);
-    if (rc == 0 && !c->fwdo && usagelog_enabled()) /* on the member the client asked, as the request itself is */
+    if (rc == 0 && !c->fwdo && req_observer_active()) /* on the member the client asked, as the request itself is */
         tn_count(auth_tenant(&c->auth), TN_MULTI_SUBQUERIES, n);
     if (rc == 0) /* before the rights: an id of a volume led elsewhere is not resolved here */
         rc = route_ids(c, series, n, true);
@@ -3987,17 +4006,66 @@ static void handle_in(req *r)
             }
         }
     }
+    void *admit_tok = NULL;
+    bool admitted = false;
+    bool timed = false;
+    if (g_hooks && g_hooks->on_req_admit && r->op != TSDB_OP_HELLO && r->op != TSDB_OP_AUTH_START &&
+        r->op != TSDB_OP_AUTH_CONTINUE) {
+        uint32_t nrows = 0;
+        if ((r->op == TSDB_OP_INSERT || r->op == TSDB_OP_INSERT_VALUES || r->op == TSDB_OP_REPLACE_RANGE) &&
+            len >= 4)
+            memcpy(&nrows, p, 4);
+        bool is_write = (!(auth_ops[r->op].need & NEED_ANY) && (auth_ops[r->op].need & R_WRITE)) ||
+                        (r->op == TSDB_OP_SERIES && len >= 1 && p[0] != 0) ||
+                        (r->op == TSDB_OP_STATE && len >= 9 && p[8] != 0) || r->op == TSDB_OP_COMMIT ||
+                        r->op == TSDB_OP_FLUSH || r->op == TSDB_OP_OPTIMIZE || auth_ops[r->op].who == P_ADMIN;
+        bool is_query = query_op(r->op) || r->op == TSDB_OP_QUERY_LATEST;
+        tsdbd_admit_info ai = {
+            .tenant_slot = auth_tenant(a),
+            .user = auth_username(a),
+            .op = r->op,
+            .is_write = is_write,
+            .is_query = is_query,
+            .forwarded = c->fwdo != NULL,
+            .payload_len = (uint32_t)len,
+            .row_count = nrows,
+        };
+        uint32_t timeout_ms = 0;
+        int arc = g_hooks->on_req_admit(g_hooks->ctx, &ai, &admit_tok, &timeout_ms);
+        if (arc != 0) {
+            switch (arc) {
+            case TSDB_ERR_DENIED:
+            case TSDB_ERR_READONLY:
+            case TSDB_ERR_UNAVAILABLE:
+            case TSDB_ERR_INVALID:
+            case TSDB_ERR_AUTH:
+            case TSDB_ERR_STOPPED:
+            case TSDB_ERR_TOO_MANY_BUCKETS:
+                break;
+            default:
+                arc = TSDB_ERR_DENIED;
+                break;
+            }
+            reply_error(c, r->id, r->op, arc);
+            return;
+        }
+        admitted = true;
+        if (is_query && timeout_ms > 0) {
+            atomic_store_explicit(&c->query_deadline_ms, mono_ms() + (int64_t)timeout_ms, memory_order_relaxed);
+            timed = true;
+        }
+    }
     int dv = dom_volume_of(r->op, p, len); /* a volume of a storage domain: at most DOM_CAP requests inside */
     if (dv >= 0) {
         if ((rc = dom_enter(dv)) != 0) {
             reply_error(c, r->id, r->op, rc);
-            return;
+            goto admit_done;
         }
         atomic_store(&c->dom_v, dv);
         handle_op(r);
         atomic_store(&c->dom_v, 0);
         dom_exit(dv);
-        return;
+        goto admit_done;
     }
     /* An insert of many series admits itself by the volumes its rows name (a packed one inside insert_packed, once
      * its rows are unpacked); everything else that names no volume counts as a waiting worker while a domain is not
@@ -4010,7 +4078,7 @@ static void handle_in(req *r)
         if (s == TSDB_MANY_SERIES) {
             if (r->op == TSDB_OP_INSERT_VALUES && (p[5] & TSDB_PACKED)) {
                 handle_op(r);
-                return;
+                goto admit_done;
             }
             size_t end = r->op == TSDB_OP_INSERT
                              ? 16 + (size_t)n * 12
@@ -4024,15 +4092,15 @@ static void handle_in(req *r)
                  * answer would tell which volumes exist and are degraded (review m3) */
                 if ((rc = route_ids(c, ids, n, false)) != 0 || (rc = auth_ids(&c->auth, ids, n, R_INSERT)) != 0) {
                     reply_error(c, r->id, r->op, rc);
-                    return;
+                    goto admit_done;
                 }
                 if ((rc = dom_enter_ids(ids, n, list, &nl)) != 0) {
                     reply_error(c, r->id, r->op, rc);
-                    return;
+                    goto admit_done;
                 }
                 handle_op(r);
                 dom_exit_all(list, nl);
-                return;
+                goto admit_done;
             }
         }
     }
@@ -4042,9 +4110,14 @@ static void handle_in(req *r)
         handle_op(r);
         atomic_store(&c->dom_v, 0);
         dom_any_exit();
-        return;
+        goto admit_done;
     }
     handle_op(r);
+admit_done:
+    if (timed)
+        atomic_store_explicit(&c->query_deadline_ms, 0, memory_order_relaxed);
+    if (admitted && g_hooks && g_hooks->on_req_exit)
+        g_hooks->on_req_exit(g_hooks->ctx, admit_tok, req_acc.status);
 }
 
 static void handle_op(req *r)
@@ -4092,6 +4165,21 @@ static void handle_op(req *r)
                                          : auth_scram_continue(a, p, len, out, sizeof out, &ol, peer);
         if (rc == 0) {
             if (a->state == AS_IN) {
+                if (g_hooks && g_hooks->on_conn_auth && !c->hook_conn_on) {
+                    uint16_t hslot = auth_tenant(a);
+                    int crc = g_hooks->on_conn_auth(g_hooks->ctx, hslot, auth_username(a));
+                    if (crc != 0) {
+                        a->state = AS_FAILED;
+                        metrics_login(METRICS_LOGIN_FAILED);
+                        atomic_store(&c->auth_end, true);
+                        rc = (crc == TSDB_ERR_UNAVAILABLE || crc == TSDB_ERR_DENIED || crc == TSDB_ERR_AUTH)
+                                 ? crc
+                                 : TSDB_ERR_UNAVAILABLE;
+                        break;
+                    }
+                    c->hook_conn_on = true;
+                    c->hook_conn_slot = hslot;
+                }
                 metrics_login(METRICS_LOGIN_OK);
                 atomic_store(&c->authed, true); /* before the reply: parse() takes every op from now on */
             }
@@ -4245,6 +4333,8 @@ static void handle_op(req *r)
         }
         o.v = (float *)(void *)qv;
         rc = tsdb_query_raw_ex(db, s, start, end, &q, raw_cb, &o);
+        if (rc == 0 && atomic_load_explicit(&c->cancel_running, memory_order_relaxed))
+            rc = TSDB_ERR_STOPPED;
         if (rc == 0 && test_query_status)
             rc = test_query_status;
         if (!o.gone)
@@ -4358,6 +4448,8 @@ static void handle_op(req *r)
             rc = tsdb_query_values(db, s, qr.start, qr.end, &qr.q, values_cb, &o);
         else
             rc = tsdb_query_lttb_ex(db, s, qr.start, qr.end, (size_t)qr.threshold, &qr.q, values_cb, &o);
+        if (rc == 0 && atomic_load_explicit(&c->cancel_running, memory_order_relaxed))
+            rc = TSDB_ERR_STOPPED;
         if (rc == 0 && test_query_status)
             rc = test_query_status;
         if (!o.gone)
@@ -4626,7 +4718,7 @@ static void handle_op(req *r)
         uint32_t n;
         memcpy(&n, p, 4);
         req_acc.rows = n;
-        if (usagelog_enabled()) {
+        if (req_observer_active()) {
             tn_count(auth_tenant(&c->auth), TN_REPLACE_ROWS, n);
             tn_count(auth_tenant(&c->auth), TN_REPLACE_BYTES, len);
         }
@@ -4641,9 +4733,8 @@ static bool query_op(uint8_t op)
            op == TSDB_OP_QUERY_MULTI;
 }
 
-/* A request that this server ran, or had forwarded, for the usage log (docs/usage-log.md): once, on the member its
- * client is connected to. */
-__attribute__((noinline)) static void usage_count(req *r, uint16_t slot, const tsdb_query_stats *st, uint64_t us)
+/* Observe a completed request on the member its client is connected to (only when a hook observer is active). */
+__attribute__((noinline)) static void observe_req(req *r, uint16_t slot, const tsdb_query_stats *st, uint64_t us)
 {
     conn *c = r->c;
     if (auth_uid(&c->auth) || !auth_enabled()) { /* one that has not logged in is nobody's yet */
@@ -4662,25 +4753,27 @@ __attribute__((noinline)) static void usage_count(req *r, uint16_t slot, const t
     case TSDB_OP_QUERY_LTTB: tn_count(slot, TN_REQ_LTTB, 1); break;
     case TSDB_OP_QUERY_TWA: tn_count(slot, TN_REQ_TWA, 1); break;
     case TSDB_OP_QUERY_MULTI: tn_count(slot, TN_REQ_MULTI, 1); break;
-    case TSDB_OP_HELLO: case TSDB_OP_AUTH_START: case TSDB_OP_AUTH_CONTINUE: return; /* counted, but no event */
+    case TSDB_OP_HELLO: case TSDB_OP_AUTH_START: case TSDB_OP_AUTH_CONTINUE: return; /* counted, no observer event */
     }
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
-    const char *user = auth_username(&c->auth);
-    size_t ul = strlen(user);
-    struct usagelog_event e = {.ts_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000,
-                               .elapsed_us = us,
-                               .bytes_read = st->bytes_read,
-                               .rows_decoded = st->rows_decoded,
-                               .result_rows = st->result_rows,
-                               .ingested_rows = req_acc.rows,
-                               .net_rx_bytes = rx,
-                               .net_tx_bytes = req_acc.tx,
-                               .op = usage_op(r->op),
-                               .status = req_acc.status || req_acc.tx ? req_acc.status : TSDB_ERR_STOPPED,
-                               .slot = slot};
-    memcpy(e.user, user, ul < sizeof e.user ? ul : sizeof e.user - 1);
-    usagelog_event(&e);
+    tsdbd_req_info info = {
+        .ts_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000,
+        .elapsed_us = us,
+        .bytes_read = st->bytes_read,
+        .rows_decoded = st->rows_decoded,
+        .result_rows = st->result_rows,
+        .ingested_rows = req_acc.rows,
+        .net_rx_bytes = rx,
+        .net_tx_bytes = req_acc.tx,
+        .op_name = req_op_name(r->op),
+        .user = auth_username(&c->auth),
+        .status = req_acc.status || req_acc.tx ? req_acc.status : TSDB_ERR_STOPPED,
+        .tenant_slot = slot,
+        .op = r->op,
+        .forwarded = c->fwdo != NULL,
+    };
+    g_hooks->on_req_done(g_hooks->ctx, &info);
 }
 
 static void *worker_main(void *arg)
@@ -4705,8 +4798,8 @@ static void *worker_main(void *arg)
             workq.tail = NULL;
         pthread_mutex_unlock(&workq.lock);
         int64_t began = metrics_request_begin(r->op);
-        bool usage = usagelog_enabled();
-        int64_t t0 = usage ? now_ns() : 0;
+        bool observe = req_observer_active();
+        int64_t t0 = observe ? now_ns() : 0;
         fwd_st.on = false;
         query_stats_forget(); /* the query before this one was someone else's */
         memset(&req_acc, 0, sizeof req_acc);
@@ -4734,8 +4827,8 @@ static void *worker_main(void *arg)
             r->c->last_stats = st;
             pthread_mutex_unlock(&r->c->lock);
         }
-        if (usage)
-            usage_count(r, ts, &st, (uint64_t)(now_ns() - t0) / 1000);
+        if (observe)
+            observe_req(r, ts, &st, (uint64_t)(now_ns() - t0) / 1000);
         conn *c = r->c;
         req_free(r);
         notify(c, true);
@@ -5712,8 +5805,8 @@ static int fwd_entry(req *r, uint32_t v)
         return 0;
     conn *c = r->c;
     size_t n = FWDR_ENV + FWDR_INNER + r->len;
-    if (n > FWD_MSG_MAX)
-        return 0; /* MOVED: the client goes to the leader itself */
+    if (n > FWD_MSG_MAX || auth_is_ext(&c->auth))
+        return 0; /* MOVED: the client goes to the leader itself (ext uids are local to entry) */
     while (fwd_knob("prestall"))
         fe_sleep(NULL, 10);
     if (fwd_knob("epoch"))
@@ -6980,6 +7073,11 @@ static void conn_free(conn *c)
         tn_conn_close(c->tn_conn_slot);
         c->tn_conn_on = false;
     }
+    if (c->hook_conn_on) {
+        if (g_hooks && g_hooks->on_conn_close)
+            g_hooks->on_conn_close(g_hooks->ctx, c->hook_conn_slot);
+        c->hook_conn_on = false;
+    }
     if (c->prev)
         c->prev->next = c->next;
     else
@@ -7557,7 +7655,11 @@ static void on_tick(void)
                 fprintf(stderr, "tsdbd: connection closed: its output did not move for %d s\n", send_timeout_s);
             }
             conn_close(c);
+            continue;
         }
+        int64_t qdl = atomic_load_explicit(&c->query_deadline_ms, memory_order_relaxed);
+        if (qdl > 0 && now_ms >= qdl)
+            atomic_store_explicit(&c->cancel_running, true, memory_order_relaxed);
     }
     unpark_some();
 }
@@ -8645,7 +8747,7 @@ static int check_storage_tiers(const char *dir, const struct tier_cfg_entry *ent
 }
 
 /* <dir>/ID's text (one short line) into out, or nothing. */
-static void usage_db_id(const char *dir, char *out, size_t cap)
+static void read_db_id(const char *dir, char *out, size_t cap)
 {
     char p[PATH_MAX + 8];
     snprintf(p, sizeof p, "%s/ID", dir);
@@ -8658,8 +8760,10 @@ static void usage_db_id(const char *dir, char *out, size_t cap)
     fclose(f);
 }
 
-int main(int argc, char **argv)
+int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
 {
+    g_hooks = hooks;
+    const char *prog = (hooks && hooks->prog_name) ? hooks->prog_name : "tsdbd";
     const char *dir = NULL, *addr = "127.0.0.1", *port_file = NULL;
     int port = TSDB_DEFAULT_PORT, nworkers = (int)sysconf(_SC_NPROCESSORS_ONLN);
     tsdb_options o;
@@ -8708,9 +8812,6 @@ int main(int argc, char **argv)
                                    {"latest-cache", required_argument, 0, 0x107},
                                    {"tenants", required_argument, 0, 0x10c},
                                    {"tenants-settle", required_argument, 0, 0x10d},
-                                   {"usage-log", required_argument, 0, 0x135},
-                                   {"usage-log-interval-s", required_argument, 0, 0x136},
-                                   {"no-usage-log-events", no_argument, 0, 0x137},
                                    {"cluster", no_argument, 0, 'c'},
                                    {"peer-port", required_argument, 0, 'y'},
                                    {"peer-listen", required_argument, 0, 'Y'},
@@ -8786,9 +8887,8 @@ int main(int argc, char **argv)
     uint64_t chunk_rate = 0; /* bytes/s; 0: the peerlink's default */
     const char *peer_addr = NULL, *advertise = NULL, *peer_advertise = NULL, *rack = "", *secret_file = NULL;
     const char *state_dir = NULL, *power_feed = "", *bmc = "";
-    const char *metrics_addr = NULL, *tenants_file = NULL, *usage_log_dir = NULL;
-    int tenants_settle = 30, usage_log_interval_s = 0;
-    bool usage_log_events = true;
+    const char *metrics_addr = NULL, *tenants_file = NULL;
+    int tenants_settle = 30;
     const char *tls_cert = NULL, *tls_key = NULL, *tls_ca = NULL;
     int tls_client_auth = TSDB_TLS_CLIENT_NONE, tls_min_version = TSDB_TLS_MIN_1_2;
     int tls_client_auth_set = 0, tls_min_version_set = 0;
@@ -8802,12 +8902,44 @@ int main(int argc, char **argv)
      * for the options the command line does not carry, so the command line wins by order and by omission. */
     int check_config = 0, orig_argc = argc;
     char **orig_argv = argv;
+    /* Merge base options/keys with optional hook extensions (kept alive for the process lifetime). */
+    const struct option *use_opts = opts;
+    const struct cfg_key *use_keys = tsdbd_keys;
+    size_t use_nkeys = TSDBD_NKEYS;
+    static struct option *volatile keep_opts;
+    static struct cfg_key *volatile keep_keys;
+    if (hooks && hooks->extra_opts && hooks->extra_nopts > 0) {
+        size_t base_n = sizeof opts / sizeof opts[0] - 1;
+        struct option *m = calloc(base_n + hooks->extra_nopts + 1, sizeof *m);
+        if (!m) {
+            fprintf(stderr, "%s: out of memory\n", prog);
+            return 1;
+        }
+        memcpy(m, opts, base_n * sizeof *m);
+        memcpy(m + base_n, hooks->extra_opts, hooks->extra_nopts * sizeof *m);
+        keep_opts = m;
+        use_opts = m;
+    }
+    if (hooks && hooks->extra_keys && hooks->extra_nkeys > 0) {
+        struct cfg_key *mk = calloc(TSDBD_NKEYS + hooks->extra_nkeys, sizeof *mk);
+        if (!mk) {
+            fprintf(stderr, "%s: out of memory\n", prog);
+            return 1;
+        }
+        memcpy(mk, tsdbd_keys, TSDBD_NKEYS * sizeof *mk);
+        memcpy(mk + TSDBD_NKEYS, hooks->extra_keys, hooks->extra_nkeys * sizeof *mk);
+        keep_keys = mk;
+        use_keys = mk;
+        use_nkeys = TSDBD_NKEYS + hooks->extra_nkeys;
+    }
+    (void)keep_opts;
+    (void)keep_keys;
     {
         const char *cfg_path = NULL;
         int no_config = 0, harness = 0;
         for (int i = 1; i < argc && strcmp(argv[i], "--"); i++) {
             if (!strcmp(argv[i], "--config-keys")) {
-                cfg_print_markdown(stdout, tsdbd_keys, TSDBD_NKEYS);
+                cfg_print_markdown(stdout, use_keys, use_nkeys);
                 return 0;
             }
             if (!strcmp(argv[i], "--compat")) {
@@ -8865,16 +8997,16 @@ int main(int argc, char **argv)
             }
         }
         char err[1024];
-        if (cfg_path && cfg_load_file(cfg_path, tsdbd_keys, TSDBD_NKEYS, &g_cfg, err, sizeof err) != 0) {
+        if (cfg_path && cfg_load_file(cfg_path, use_keys, use_nkeys, &g_cfg, err, sizeof err) != 0) {
             fprintf(stderr, "tsdbd: %s\n", err);
             return 2;
         }
         /* --cluster=false turns the cluster off whatever the file says: its other cluster.* settings would be refused
          * (they need the cluster), so they are left out, with a line that names them. */
         const char *cv = NULL;
-        for (size_t i = 0; cfg_path && i < TSDBD_NKEYS; i++) {
-            if (tsdbd_keys[i].key && !strcmp(tsdbd_keys[i].key, "cluster.enabled") &&
-                cfg_on_cmdline(argc, argv, &tsdbd_keys[i], &cv) && !strcmp(cv, "false")) {
+        for (size_t i = 0; cfg_path && i < use_nkeys; i++) {
+            if (use_keys[i].key && !strcmp(use_keys[i].key, "cluster.enabled") &&
+                cfg_on_cmdline(argc, argv, &use_keys[i], &cv) && !strcmp(cv, "false")) {
                 char names[512];
                 if (cfg_drop(&g_cfg, "cluster.", "cluster.enabled", names, sizeof names))
                     fprintf(stderr, "tsdbd: --cluster=false: the cluster settings of %s are ignored (%s)\n",
@@ -8885,7 +9017,7 @@ int main(int argc, char **argv)
          * The strings of the file's options belong to g_cfg, which is never freed. */
         static char **volatile keep_nv;
         int nargc = 0;
-        char **nv = cfg_argv(cfg_path ? &g_cfg : NULL, argc, argv, opts, tsdbd_keys, TSDBD_NKEYS, &nargc, err, sizeof err);
+        char **nv = cfg_argv(cfg_path ? &g_cfg : NULL, argc, argv, use_opts, use_keys, use_nkeys, &nargc, err, sizeof err);
         if (!nv) {
             fprintf(stderr, "tsdbd: %s\n", err);
             return 2;
@@ -8895,7 +9027,8 @@ int main(int argc, char **argv)
         argv = nv;
         argc = nargc;
     }
-    while ((ch = getopt_long(argc, argv, "", opts, NULL)) != -1) {
+    optind = 1;
+    while ((ch = getopt_long(argc, argv, "", use_opts, NULL)) != -1) {
         switch (ch) {
         case 0x108: case 0x109: case 0x10b: break; /* read above */
         case 0x10a: check_config = 1; break;
@@ -8909,7 +9042,7 @@ int main(int argc, char **argv)
             printf("%s\n", cbuf);
             return 0;
         }
-        case 'v': printf("tsdbd %s (build %s)\n", tsdb_version(), TSDB_BUILD_VERSION); return 0;
+        case 'v': printf("%s %s (build %s)\n", prog, tsdb_version(), TSDB_BUILD_VERSION); return 0;
         case 'd': dir = optarg; break;
         case 0x100:
             if (nhealth >= DOM_MAX) {
@@ -8965,9 +9098,6 @@ int main(int argc, char **argv)
         case 0x101: o.stats = -1; break;
         case 0x10c: tenants_file = optarg; break;
         case 0x10d: tenants_settle = (int)num_arg("tenants-settle", optarg, 0, 86400); break;
-        case 0x135: usage_log_dir = optarg; break;
-        case 0x136: usage_log_interval_s = (int)num_arg("usage-log-interval-s", optarg, 1, 86400); break;
-        case 0x137: usage_log_events = false; break;
         case 0x107: o.latest_cache = (size_t)num_arg("latest-cache", optarg, 0, LLONG_MAX); break;
         case 'c': cluster_on = 1; break;
         case 'y': peer_port = (int)num_arg("peer-port", optarg, 0, 65535); cluster_opts = 1; break;
@@ -9254,7 +9384,14 @@ int main(int argc, char **argv)
                 return 2;
             }
             break;
-        default: goto usage;
+        default:
+            if (ch >= 0x200 && hooks && hooks->on_opt) {
+                int hrc = hooks->on_opt(hooks->ctx, ch, optarg);
+                if (hrc != 0)
+                    return hrc > 0 ? hrc : 2;
+                break;
+            }
+            goto usage;
         }
     }
 #ifdef TSDB_TEST_HOOKS
@@ -9342,7 +9479,6 @@ int main(int argc, char **argv)
                         "              [--tls-sni HOST=CERT:KEY]... [--tls-min-version 1.2|1.3]]\n"
                         "             [--health-domain PREFIX]... [--no-stats] [--latest-cache BYTES]\n"
                         "             [--tenants FILE] [--tenants-settle 30]\n"
-                        "             [--usage-log DIR [--usage-log-interval-s 60] [--no-usage-log-events]]\n"
                         "             [--cluster --cluster-secret-file F --state-dir DIR [--peer-port %d|0]\n"
                         "              [--peer-listen ADDR] [--advertise HOST] [--peer-advertise HOST:PORT] [--rack NAME]\n"
                         "              [--power-feed NAME]\n"
@@ -9363,20 +9499,6 @@ int main(int argc, char **argv)
                         "             [--power-feed NAME] [--bmc ADDR] [--peer-check none|header|full]\n"
                         "             [--port-file FILE] [--exit-with-parent[=PID]]\n",
                 TSDB_DEFAULT_PORT, TSDB_DEFAULT_PORT + 1, TSDB_DEFAULT_PORT + 1);
-        free(disk_specs);
-        free(tier_cfg_entries);
-        return 2;
-    }
-    if (usage_log_dir && !*usage_log_dir)
-        usage_log_dir = NULL;
-    if (usage_log_dir && o.stats < 0) {
-        fprintf(stderr, "tsdbd: --usage-log says what tenants store, which --no-stats does not count\n");
-        free(disk_specs);
-        free(tier_cfg_entries);
-        return 2;
-    }
-    if (!usage_log_dir && usage_log_interval_s) {
-        fprintf(stderr, "tsdbd: --usage-log-interval-s needs --usage-log DIR\n");
         free(disk_specs);
         free(tier_cfg_entries);
         return 2;
@@ -9430,7 +9552,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (check_config) { /* the file and the command line are well-formed: what tsdbd would run with */
-        cfg_print_effective(stdout, g_cfg.path ? &g_cfg : NULL, tsdbd_keys, TSDBD_NKEYS, orig_argc, orig_argv);
+        cfg_print_effective(stdout, g_cfg.path ? &g_cfg : NULL, use_keys, use_nkeys, orig_argc, orig_argv);
         free(disk_specs);
         free(tier_cfg_entries);
         for (size_t i = 0; i < tls_nsni; i++)
@@ -9710,29 +9832,39 @@ int main(int argc, char **argv)
         tsdb_close(db);
         return 1;
     }
-    if (usage_log_dir) {
-        struct usagelog_cfg uc = {.dir = usage_log_dir,
-                                  .interval_s = usage_log_interval_s ? usage_log_interval_s : 60,
-                                  .events = usage_log_events,
-                                  .role = cluster_on ? UL_MEMBER : o.read_only || o.follow ? UL_READER : UL_WRITER};
-        /* who writes: the cluster's uuid and the member, else the database's id (ID, made by its first open) */
-        char id[33] = "";
+    char start_id[33] = "";
+    uint32_t start_node_id = 0;
+    {
         uint8_t raw[16];
-        if (cluster_on && state_dir && cluster_peek_node(state_dir, raw, &uc.node_id)) {
+        if (cluster_on && state_dir && cluster_peek_node(state_dir, raw, &start_node_id)) {
             for (int k = 0; k < 16; k++)
-                snprintf(id + k * 2, 3, "%02x", raw[k]);
+                snprintf(start_id + k * 2, 3, "%02x", raw[k]);
         } else if (!cluster_on) {
-            usage_db_id(dir, id, sizeof id);
+            read_db_id(dir, start_id, sizeof start_id);
         }
-        uc.cluster_id = *id ? id : cluster_on ? "none" : "standalone";
-        if (usagelog_open(&uc) != 0) {
+    }
+    tsdbd_start_info sinfo = {
+        .db = db,
+        .dir = dir,
+        .state_dir = state_dir,
+        .cluster_id = *start_id ? start_id : cluster_on ? "none" : "standalone",
+        .node_id = start_node_id,
+        .cluster_on = cluster_on != 0,
+        .read_only = o.read_only != 0,
+        .follow = o.follow != 0,
+        .no_auth = no_auth != 0,
+        .stats_enabled = o.stats >= 0,
+    };
+    if (hooks && hooks->on_open) {
+        int hrc = hooks->on_open(hooks->ctx, &sinfo);
+        if (hrc != 0) {
             tn_stop();
             tsdb_close(db);
-            return 1;
+            return hrc > 0 ? hrc : 1;
         }
-        if (no_auth)
-            fprintf(stderr, "tsdbd: --usage-log with --no-auth: every request is the tenant \"(none)\"'s, as nobody logs in\n");
     }
+    if (hooks && hooks->ext_auth)
+        auth_set_ext(hooks->ext_auth);
     /* A13: login unless --no-auth, and then a superuser must exist; USERS is read before anyone connects */
     if (no_auth) {
         char wb[512];
@@ -10225,8 +10357,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, "tsdbd: no client RDMA pool opened; client connections stay on TCP\n");
         }
     }
-    if (usagelog_enabled() && usagelog_start(db) != 0) { /* all it reads runs now, and no request has come yet */
-        fprintf(stderr, "tsdbd: cannot start the usage log\n");
+    if (hooks && hooks->on_start && hooks->on_start(hooks->ctx, &sinfo) != 0) {
+        fprintf(stderr, "%s: extension start failed\n", prog);
         return 1;
     }
     fs_warn(db, o.verify_checksums);
@@ -10249,7 +10381,8 @@ int main(int argc, char **argv)
         ep_loop();
 
     fprintf(stderr, "tsdbd: shutting down\n");
-    usagelog_closing();
+    if (hooks && hooks->on_closing)
+        hooks->on_closing(hooks->ctx);
     shutdown(lfd, SHUT_RDWR); /* stops listening, and ends the accept thread's accept() */
     pthread_join(acceptor, NULL);
     pthread_join(failwatch, NULL);
@@ -10336,7 +10469,9 @@ int main(int argc, char **argv)
     }
     free(fd_conn);
     auth_shutdown(); /* after the connections, whose states it frees */
-    usagelog_stop(); /* after the last request; before what it reads goes */
+    auth_set_ext(NULL);
+    if (hooks && hooks->on_stop)
+        hooks->on_stop(hooks->ctx); /* after the last request; before what it reads goes */
     tn_stop(); /* before the engine it sets tenants on */
     for (size_t i = 0; i < new_conns.n; i++)
         close(new_conns.fds[i]);

@@ -106,11 +106,6 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_S("tenants.file", "tenants", "",
        "The tenant list (docs/design-stats.md, section 2.1). Default: the prefix: grants that tenant admins hold admin on."),
     CK_D("tenants.settle", "tenants-settle", "s", "30s", "How long a changed tenant list takes to settle before it applies."),
-    CK_S("usage.log.dir", "usage-log", "",
-       "A directory for the usage log: what every tenant used, as JSON lines (docs/usage-log.md). Off by default."),
-    CK_D("usage.log.interval", "usage-log-interval-s", "s", "60s", "How often every tenant gets a line of its counters (1s to 1 day)."),
-    CK_N("usage.log.events", "no-usage-log-events", "true",
-       "One more line per request, with its user (about 300 bytes each); false: only the lines per interval."),
     CK_Z("latest.cache", "latest-cache", "B", "", "Memory of the latest-value table. Default: a sixteenth of the RAM."),
     /* health */
     CK_L("health.domains", "health-domain", "",

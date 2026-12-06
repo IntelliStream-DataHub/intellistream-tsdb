@@ -77,14 +77,11 @@ position `P` are not carried over, so nothing may write after it; keep the old d
   4,096 rows in an active memtable now grow in 96 KiB chunks (`MT_CHUNKED_LG`) instead of doubling a single contiguous
   allocation, cutting worst-case `mt_add` tail latency from 298.5 ms to 0.19 ms.
 
-- **Usage log (`tsdbd --usage-log DIR`, `server/usagelog.[ch]`, [docs/usage-log.md](docs/usage-log.md)).** What every tenant
-  used, as JSON lines in one file per UTC day: a line per tenant and interval (`--usage-log-interval-s`, 60 s) with its
-  requests, network bytes, scan and ingest since the line before, its connections and what is stored, and a line per request
-  with the user (`--no-usage-log-events` leaves these out). The intervals are exact: a count moves on only once its line is
-  in the file whole, so a full disk, a failed write or a torn last line loses and repeats nothing, and only a crash costs the
-  time since the last interval. In a cluster every member writes its part: a forwarded request counts once, and a volume's
-  storage is reported by its leader with the leader's epoch. Off by default. Keys `usage.log.dir`, `usage.log.interval` and
-  `usage.log.events`.
+- **Embeddable server core & neutral extension hooks (`libtsdbd_core.a`, `server/tsdbd_hooks.h`, `server/tsdbd_main.c`).**
+  `server/tsdbd.c` now exposes `tsdbd_run(argc, argv, const tsdbd_hooks *hooks)` in `libtsdbd_core.a`, with `tsdbd` as
+  a thin wrapper passing `NULL`. Embedders can register extra CLI/config options, lifecycle
+  callbacks, a request-completion observer, per-request admission/deadline hooks, connection hooks, and an optional
+  external credential provider (`auth_ext_ops`).
 - **A refused query no longer counts as the query before it.** `tsdbd` took the statistics of a query from the thread that
   ran it, also when the query was refused before it reached the engine (no rights, a bad request, a volume led elsewhere):
   the caller's numbers in `STATS_TENANTS`, and `LAST_STATS` on that connection, then held what another connection's query

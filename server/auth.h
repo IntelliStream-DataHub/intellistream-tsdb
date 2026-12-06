@@ -55,6 +55,7 @@ typedef struct auth_conn {
     bool tls_plus;          /* connection carries TLS channel binding (tls-server-end-point) */
     bool using_plus;        /* login in progress selected SCRAM-SHA-256-PLUS */
     bool gs2_y;             /* login in progress sent GS2 header "y,," (valid only when !tls_plus) */
+    bool ext_login;         /* login in progress resolved from auth_ext_ops (not USERS) */
     uint8_t tls_cb[64];     /* RFC 5929 tls-server-end-point digest of server leaf certificate */
     uint8_t tls_cb_len;     /* 32 (SHA-256), 48 (SHA-384), or 64 (SHA-512) */
 } auth_conn;
@@ -82,6 +83,27 @@ typedef struct auth_group_ops {
     uint64_t (*through)(void);
 } auth_group_ops;
 void auth_set_group(const auth_group_ops *ops);
+
+/* Optional external credential provider (neutral hook; NULL = disabled, zero overhead).
+ * External principals use synthetic uids >= AUTH_EXT_UID_BASE so they never collide with USERS uids.
+ * lookup() is called on AUTH_START only for names absent from USERS, and check_fresh() runs before every request of
+ * an external connection; providers should perform fast in-memory lookups to preserve A4 login timing and latency.
+ * tenant_prefix returned by lookup() is trusted directly (providers must keep grants bounded inside tenant_prefix).
+ * External principals authenticate locally on the entry server and receive MOVED rather than forwarding across peers. */
+#define AUTH_EXT_UID_BASE 0x80000000u
+typedef struct auth_ext_ops {
+    /* Look up external principal `name`. Return 0 with an allocated `*out_user` (ownership transferred to auth.c,
+     * released via user_release()) when found and active, or non-zero when unknown/inactive.
+     * Optional `tenant_prefix` (if non-NULL and tp_cap > 0) may be filled with the principal's tenant prefix. */
+    int (*lookup)(void *ctx, const char *name, user **out_user, char *tenant_prefix, size_t tp_cap);
+    /* Verify that an already-authenticated external principal (uid, name, batch/generation) is still active.
+     * Return 0 if still valid, or TSDB_ERR_AUTH if revoked/expired/rotated. */
+    int (*check_fresh)(void *ctx, uint32_t uid, const char *name, uint64_t gen);
+    /* Optional callback invoked after a successful external authentication (e.g. update last-used timestamp). */
+    void (*on_login)(void *ctx, uint32_t uid, const char *name);
+    void *ctx;
+} auth_ext_ops;
+void auth_set_ext(const auth_ext_ops *ops);
 /* The reload thread: USERS on a one-second tick (A10), and what it changed reaches the connections. */
 int auth_start_reload(void);
 void auth_shutdown(void);
@@ -135,6 +157,7 @@ int auth_check_as(auth_conn *a, uint32_t uid);
 /* The user a connection is logged in as (0: none, --no-auth), and the applied index of the cluster's users this
  * server's logins read (0: not a cluster server, or no push yet): what a forwarded request's envelope carries. */
 uint32_t auth_uid(const auth_conn *a);
+bool auth_is_ext(const auth_conn *a);
 const char *auth_username(const auth_conn *a);
 uint64_t auth_users_applied(void);
 /* Whether the connection holds `need` on every series (no per-id checks needed). */

@@ -473,9 +473,6 @@ with many slow series it adds up (a billion series take about 51 GB per partitio
 bytes on disk, parts, merges, WAL, request and error counters, a query latency histogram, connections,
 fail-stop and follower refresh age. See [docs/metrics.md](docs/metrics.md).
 
-**Who used how much?** `tsdbd --usage-log DIR` writes a file per day with what every tenant did: requests, traffic, rows
-read and written, storage, and one line per request. See [docs/usage-log.md](docs/usage-log.md).
-
 Queries run on `--query-threads` threads (default one per CPU). One request uses at most `--request-threads` of
 them (default all), so that a few large requests leave room for the others. A small query runs on one thread; a
 large one, or a request for many series, spreads over more.
