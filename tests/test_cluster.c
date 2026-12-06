@@ -43929,9 +43929,12 @@ static void restore_test_wal_checks(void)
     if (bks_write_vol_man(bst, &vm, &msz, &mxxh) != 0)
         die("wal_checks write v0.man backup 4 failed");
     wal_checks_manifest(bst, &vm, wu, msz, mxxh);
+    char wal_key[PATH_MAX];
+    snprintf(wal_key, sizeof wal_key, "%s/files/%02x/%016" PRIx64 "-%" PRIu64, bks_root_path(bst), (unsigned)(wxxh >> 56),
+             wxxh, wsz);
     bks_close(bst);
 
-    char r1[PATH_MAX], r2[PATH_MAX], r3[PATH_MAX], rerr[256];
+    char r1[PATH_MAX], r2[PATH_MAX], r3[PATH_MAX], r4[PATH_MAX], rerr[256];
     snprintf(r1, sizeof r1, "%s/r1", wroot);
     snprintf(r2, sizeof r2, "%s/r2", wroot);
     snprintf(r3, sizeof r3, "%s/r3", wroot);
@@ -43978,6 +43981,38 @@ static void restore_test_wal_checks(void)
     int rc3 = restore_install_vol(r3, 0, wbk, wu, 4, &sid, rerr, sizeof rerr);
     if (rc3 != TSDB_ERR_CORRUPT)
         die("wal_checks (e3) truncated WAL tail was NOT rejected with CORRUPT (got %d: %s)", rc3, rerr);
+
+    /* (e4) Backup 2 again, with the WAL's key file on the target replaced by a FIFO: the install must refuse it (CORRUPT)
+     * and never block in the open. It runs in a child with a fixed deadline far above its honest time. */
+    snprintf(r4, sizeof r4, "%s/r4", wroot);
+    if (mkdir(r4, 0755) != 0 || unlink(wal_key) != 0 || mkfifo(wal_key, 0600) != 0)
+        die("wal_checks (e4) plant FIFO at %s: %s", wal_key, strerror(errno));
+    pid_t kid = fork();
+    if (kid < 0)
+        die("wal_checks (e4) fork: %s", strerror(errno));
+    if (kid == 0) {
+        char kerr[256];
+        int krc = restore_install_vol(r4, 0, wbk, wu, 2, &sid, kerr, sizeof kerr);
+        _exit(krc == TSDB_ERR_CORRUPT ? 0 : 1);
+    }
+    int kst = -1;
+    bool kdone = false;
+    for (int waited = 0; waited < 30000 && !kdone; waited += 10) {
+        pid_t w = waitpid(kid, &kst, WNOHANG);
+        if (w == kid)
+            kdone = true;
+        else if (w < 0)
+            die("wal_checks (e4) waitpid: %s", strerror(errno));
+        else
+            usleep(10000);
+    }
+    if (!kdone) {
+        signal_child(kid, SIGKILL);
+        waitpid(kid, NULL, 0);
+        die("wal_checks (e4) restore_install_vol blocked on a FIFO planted on the backup target");
+    }
+    if (!WIFEXITED(kst) || WEXITSTATUS(kst) != 0)
+        die("wal_checks (e4) a FIFO on the backup target was NOT rejected with CORRUPT (status 0x%x)", kst);
 
     free(files);
     bks_vol_man_free(&base_vm);
@@ -47295,7 +47330,7 @@ static void scen_salvagebackup(void)
 
     /* Also take a complete verified backup of `othervol` ONLY (same cluster UUID, does NOT contain `sbvol`) into
      * `bk_other_dir` to verify salvage --from-backup refuses it instead of dropping sbvol's lost objects! */
-    char bk_other_dir[PATH_MAX], other_copy[PATH_MAX];
+    char bk_other_dir[PATH_MAX], other_copy[PATH_MAX], bk_other_root[PATH_MAX] = "";
     snprintf(bk_other_dir, sizeof bk_other_dir, "%s/bk_other", base);
     snprintf(other_copy, sizeof other_copy, "%s/v%" PRIu32, stage_dir, vother);
     if (mkdir(bk_other_dir, 0755) != 0)
@@ -47330,6 +47365,7 @@ static void scen_salvagebackup(void)
         struct bks_cut_src osrc = {.cut_dir = oci.path, .cluster_ec = false};
         if ((rc = bks_backup_cuts(obst, 1, &osrc, 1, snap_buf, snap_len, NULL, NULL, NULL)) != 0)
             die("salvagebackup: bks_backup_cuts othervol failed: %d", rc);
+        snprintf(bk_other_root, sizeof bk_other_root, "%s", bks_root_path(obst));
         bks_close(obst);
         struct bks_verify_report orep;
         if ((rc = bks_verify(bk_other_dir, cl_uuid, 1, &orep)) != 0)
@@ -47530,6 +47566,63 @@ static void scen_salvagebackup(void)
         die("salvagebackup: unrelated-volume backup refusal mutated .ec count (%d != 4)",
             salvage_ec_parts(sb_nvme[L], vnum));
     printf("  salvage --from-backup cleanly refused unrelated-volume backup DIR (0 mutations)\n");
+
+    /* Regression check: a FIFO planted at the backup target's LOCK must be refused at once, never block the leader's
+     * salvage worker in open() (it would hold its volume ref and the salvage slot for good). The CLI runs as a child of
+     * its own under a deadline far above its honest time (fork and exec, no `timeout`: macOS has none). */
+    {
+        char lockp[PATH_MAX + 16], fout[PATH_MAX + 16];
+        snprintf(lockp, sizeof lockp, "%s/LOCK", bk_other_root);
+        snprintf(fout, sizeof fout, "%s/fifo_salvage.out", base);
+        if ((unlink(lockp) != 0 && errno != ENOENT) || mkfifo(lockp, 0600) != 0)
+            die("salvagebackup: plant FIFO at %s: %s", lockp, strerror(errno));
+        const char *cli = getenv("TSDB_CLI") ? getenv("TSDB_CLI") : "./build/tsdb";
+        int ofd = open(fout, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (ofd < 0)
+            die("salvagebackup: open %s: %s", fout, strerror(errno));
+        pid_t cpid = fork();
+        if (cpid < 0)
+            die("salvagebackup: fork: %s", strerror(errno));
+        if (cpid == 0) {
+            dup2(ofd, 1);
+            dup2(ofd, 2);
+            execl(cli, cli, "cluster", "volume", "salvage", p_other, "sbvol", "--from-backup", bk_other_dir,
+                  "--secret-file", secret_path, (char *)NULL);
+            _exit(127);
+        }
+        close(ofd);
+        int fst = 0;
+        bool fdone = false;
+        for (int waited = 0; waited < 60000 && !fdone; waited += 10) {
+            pid_t w = waitpid(cpid, &fst, WNOHANG);
+            if (w == cpid)
+                fdone = true;
+            else if (w < 0)
+                die("salvagebackup: waitpid: %s", strerror(errno));
+            else
+                usleep(10000);
+        }
+        if (!fdone) {
+            signal_child(cpid, SIGKILL);
+            waitpid(cpid, NULL, 0);
+            die("salvagebackup: salvage --from-backup blocked on a FIFO planted at the backup target's LOCK");
+        }
+        out[0] = 0;
+        FILE *fp = fopen(fout, "r");
+        if (fp) {
+            size_t got = fread(out, 1, sizeof out - 1, fp);
+            out[got] = 0;
+            fclose(fp);
+        }
+        int fex = WIFEXITED(fst) ? WEXITSTATUS(fst) : 255;
+        if (fex == 0 || !strstr(out, "cannot acquire shared lock"))
+            die("salvagebackup: a FIFO at the backup target's LOCK was not refused (exit %d): %s", fex, out);
+        if (salvage_ec_parts(sb_nvme[L], vnum) != 4)
+            die("salvagebackup: FIFO LOCK refusal mutated .ec count (%d != 4)", salvage_ec_parts(sb_nvme[L], vnum));
+        if (unlink(lockp) != 0)
+            die("salvagebackup: unlink FIFO %s: %s", lockp, strerror(errno));
+        printf("  salvage --from-backup refused a FIFO at the backup target's LOCK at once (0 mutations)\n");
+    }
 
     /* ---- 8. Run `tsdb cluster volume salvage PEER sbvol --from-backup DIR` via non-leader peer! ---- */
     snprintf(args, sizeof args, "cluster volume salvage %s sbvol --from-backup %s --secret-file %s", p_other, bk_dir,

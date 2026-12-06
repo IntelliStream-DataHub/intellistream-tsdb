@@ -446,7 +446,7 @@ static int reencode_one(struct renc_pool *p, const struct bks_obj_entry *oe, cha
     bks_hex_encode(oe->oid, 16, oid_hex);
     snprintf(fname, sizeof fname, "%s.part", oid_hex);
 
-    int fd = openat(p->objs_fd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(p->objs_fd, fname);
     if (fd < 0) {
         int e = errno;
         snprintf(lerr, lerr_cap, "cannot open backup object objects/%s for %s: %s", fname, oe->name, strerror(e));
@@ -847,7 +847,7 @@ int bkrenc_reencode_one(const char *backup_root, const struct bks_obj_entry *oe,
     bks_hex_encode(oe->oid, 16, oid_hex);
     snprintf(fname, sizeof fname, "%s.part", oid_hex);
 
-    int fd = openat(objs_fd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(objs_fd, fname);
     e = errno;
     close(objs_fd);
     if (fd < 0) {

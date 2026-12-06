@@ -50,6 +50,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1903,6 +1904,138 @@ static void case_tmp_names(void)
 static void case_tmp_names(void) { printf("  tmp_names: skipped (Linux only)\n"); }
 #endif
 
+/* ---- fifo: a FIFO planted on the target must fail the call, never hang it ----
+ * Each call runs in a child of its own with a fixed deadline far above its honest time (a call that opens the FIFO
+ * with a blocking open never returns: that is a failure by deadline, not a hung test). */
+#define FIFO_DEADLINE_MS 30000
+
+/* Runs fn in a forked child; returns its exit status (the negated TSDB_ERR_* code, 0 for success), or -1 when the
+ * deadline passed (the child is killed by its pid). */
+static int run_deadline(int (*fn)(void *), void *arg)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return -2;
+    if (pid == 0) {
+        int rc = fn(arg);
+        _exit(rc < 0 ? -rc : (rc > 0 ? 200 : 0));
+    }
+    for (int waited = 0; waited < FIFO_DEADLINE_MS; waited += 10) {
+        int st = 0;
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid)
+            return WIFEXITED(st) ? WEXITSTATUS(st) : -2;
+        if (w < 0)
+            return -2;
+        usleep(10000);
+    }
+    if (pid > 0) /* never 0 or -1: kill(-1) reaches every process of the user */
+        kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    return -1;
+}
+
+struct fifo_args {
+    bks_store *st;
+    const char *tdir;
+    const char *src;
+    uint8_t oid[16];
+    uint64_t size, xxh;
+};
+
+static int fifo_put_existing(void *a)
+{
+    struct fifo_args *f = a;
+    bool skipped = false;
+    return bks_put_file(f->st, f->src, true, f->size, f->xxh, NULL, NULL, &skipped, NULL, NULL);
+}
+
+static int fifo_put_source(void *a)
+{
+    struct fifo_args *f = a;
+    return bks_put_file(f->st, f->src, false, 0, 0, NULL, NULL, NULL, NULL, NULL);
+}
+
+static int fifo_has_object(void *a)
+{
+    struct fifo_args *f = a;
+    return bks_has_object(f->st, f->oid, f->size, f->xxh);
+}
+
+static int fifo_verify(void *a)
+{
+    struct fifo_args *f = a;
+    return bks_verify(f->tdir, UUID_A, 1, NULL);
+}
+
+static void case_fifo(void)
+{
+    int fails0 = fails;
+    char dir[1024], tdir[1100], fa[1100], fifo_src[1100], keyp[1500], objp[1500];
+    snprintf(dir, sizeof dir, "%s/fifo", S);
+    snprintf(tdir, sizeof tdir, "%s/target", dir);
+    snprintf(fa, sizeof fa, "%s/a.txt", dir);
+    snprintf(fifo_src, sizeof fifo_src, "%s/src.fifo", dir);
+    sh("rm -rf '%s' && mkdir -p '%s'", dir, dir);
+    write_small(fa, "series for the fifo case\n");
+    bks_store *st = NULL;
+    CHECK(bks_open(tdir, UUID_A, &st) == 0 && st != NULL);
+    if (!st)
+        return;
+    struct fifo_args f;
+    memset(&f, 0, sizeof f);
+    f.st = st;
+    f.tdir = tdir;
+    f.src = fa;
+    uint64_t sz = 0, xxh = 0;
+    CHECK(make_min_backup(st, 1, fa, &sz, NULL) == 0);
+    CHECK(bks_verify(tdir, UUID_A, 1, NULL) == 0);
+    CHECK(bks_put_file(st, fa, false, 0, 0, &sz, &xxh, NULL, NULL, NULL) == 0);
+    f.size = sz;
+    f.xxh = xxh;
+    snprintf(keyp, sizeof keyp, "%s/files/%02x/%016" PRIx64 "-%" PRIu64, bks_root_path(st), (unsigned)(xxh >> 56), xxh,
+             sz);
+
+    /* the helper itself: regular opens blocking, a FIFO and a link fail at once with ELOOP */
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    CHECK(dfd >= 0);
+    int rfd = bks_open_reg_at(dfd, "a.txt");
+    CHECK(rfd >= 0 && (fcntl(rfd, F_GETFL) & O_NONBLOCK) == 0);
+    if (rfd >= 0)
+        close(rfd);
+    CHECK(mkfifo(fifo_src, 0600) == 0);
+    f.src = fifo_src;
+    CHECK(run_deadline(fifo_put_source, &f) == -TSDB_ERR_CORRUPT); /* the source is a FIFO */
+    f.src = fa;
+    CHECK(unlink(fifo_src) == 0 && symlink("a.txt", fifo_src) == 0);
+    errno = 0;
+    CHECK(bks_open_reg_at(dfd, "src.fifo") < 0 && errno == ELOOP);
+    CHECK(unlink(fifo_src) == 0);
+    close(dfd);
+
+    /* (a) bks_put_file_at, the existing-key branch: the key's file is a FIFO */
+    CHECK(unlink(keyp) == 0 && mkfifo(keyp, 0600) == 0);
+    CHECK(run_deadline(fifo_put_existing, &f) == -TSDB_ERR_CORRUPT);
+
+    /* (b) bks_verify names the key file of the backup's manifest */
+    CHECK(run_deadline(fifo_verify, &f) == -TSDB_ERR_CORRUPT);
+
+    /* (c) bks_has_object and the put that asks it first: objects/<oid>.part is a FIFO */
+    for (int i = 0; i < 16; i++)
+        f.oid[i] = (uint8_t)(0xa0 + i);
+    char hex[33];
+    bks_hex_encode(f.oid, 16, hex);
+    snprintf(objp, sizeof objp, "%s/objects/%s.part", bks_root_path(st), hex);
+    CHECK(mkfifo(objp, 0600) == 0);
+    f.size = 1;
+    f.xxh = 1;
+    CHECK(run_deadline(fifo_has_object, &f) == -TSDB_ERR_CORRUPT);
+    CHECK(unlink(objp) == 0);
+    bks_close(st);
+    sh("rm -rf '%s'", dir);
+    printf("  fifo: a FIFO on the target fails each open at once, none blocks %s\n", fails == fails0 ? "OK" : "FAILED");
+}
+
 int main(int argc, char **argv)
 {
 #ifdef __linux__
@@ -1975,6 +2108,8 @@ int main(int argc, char **argv)
         case_tmp_names();
     if (!only || strcmp(only, "late_attempt") == 0)
         case_late_attempt();
+    if (!only || strcmp(only, "fifo") == 0)
+        case_fifo();
 
     if (fails == 0)
         sh("rm -rf '%s'", S);

@@ -393,7 +393,7 @@ static int rm_tree_at(int pfd, const char *name)
 
 static bool has_reg_file_nofollow(int dfd, const char *name)
 {
-    int fd = openat(dfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(dfd, name);
     if (fd < 0)
         return false;
     struct stat st;
@@ -512,7 +512,7 @@ static int open_backup_root_nofollow(const char *target_dir, const uint8_t *opt_
 static int acquire_bks_lock_sh(int root_fd, int *lock_fd_out)
 {
     *lock_fd_out = -1;
-    int fd = openat(root_fd, BKS_LOCK_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(root_fd, BKS_LOCK_FILE);
     if (fd < 0) {
         if (errno == ELOOP)
             return TSDB_ERR_CORRUPT;
@@ -556,7 +556,7 @@ static int open_key_file_nofollow(int broot_fd, uint64_t xxh, uint64_t sz, int *
         return (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     char key_name[64];
     snprintf(key_name, sizeof key_name, "%016" PRIx64 "-%" PRIu64, xxh, sz);
-    int fd = openat(xxfd, key_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(xxfd, key_name);
     e = errno;
     close(xxfd);
     if (fd < 0)
@@ -586,7 +586,7 @@ static int open_meta_snap_nofollow(int broot_fd, uint64_t bid, uint64_t snap_xxh
         return (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     char sname[BKS_META_SNAP_NAME_MAX];
     (void)bks_meta_snap_name(snap_xxh64, sname, sizeof sname);
-    int fd = openat(bkfd, sname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(bkfd, sname);
     e = errno;
     close(bkfd);
     if (fd < 0)
@@ -741,19 +741,13 @@ static int copy_verified_obj(int broot_fd, int dst_dfd, const char *dst_name, co
         if (ofd < 0) {
             rc = (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
         } else {
-            sfd = openat(ofd, slash + 1, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            sfd = bks_open_reg_at(ofd, slash + 1);
             e = errno;
             close(ofd);
-            struct stat st;
-            if (sfd < 0) {
+            if (sfd < 0)
                 rc = (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
-            } else if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
-                close(sfd);
-                sfd = -1;
-                rc = TSDB_ERR_CORRUPT;
-            } else {
+            else
                 rc = 0;
-            }
         }
     }
     return copy_verified_fd(sfd, rc, dst_dfd, dst_name, want_size, want_xxh, true, err, err_cap);

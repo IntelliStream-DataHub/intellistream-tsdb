@@ -257,7 +257,7 @@ static int parse_u64_hex16(const char *s, uint64_t *out)
 /* Reads and validates `<dirfd>/TARGET` (format, cluster UUID, xxh64 checksum). */
 static int target_read_at(int dirfd, uint8_t uuid_out[16])
 {
-    int fd = openat(dirfd, BKS_TARGET_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(dirfd, BKS_TARGET_FILE);
     if (fd < 0) {
         if (errno == ENOENT)
             return TSDB_ERR_NOTFOUND;
@@ -420,7 +420,7 @@ static int resolve_cluster_root(const char *target_dir, const uint8_t *want_uuid
 static int lock_root_shared(int root_fd, int *lock_fd_out)
 {
     *lock_fd_out = -1;
-    int fd = openat(root_fd, BKS_LOCK_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(root_fd, BKS_LOCK_FILE);
     if (fd < 0 && errno == ENOENT) {
         fd = openat(root_fd, BKS_LOCK_FILE, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
         if (fd < 0 && (errno == EROFS || errno == EACCES))
@@ -534,10 +534,11 @@ static int read_key_file(int root_fd, uint64_t xxh64_val, uint64_t size, uint64_
     int rc = open_key_parent(root_fd, xxh64_val, size, &pfd, base);
     if (rc)
         return rc;
-    int fd = openat(pfd, base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(pfd, base);
+    int e = errno;
     close(pfd);
     if (fd < 0)
-        return (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
+        return (e == ENOENT || e == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     rc = read_whole_fd(fd, max, out, len_out);
     close(fd);
     if (rc == 0 && (uint64_t)*len_out != size) {
@@ -563,10 +564,11 @@ static int read_meta_snap(int root_fd, uint64_t backup_id, uint64_t snap_xxh64, 
         return TSDB_ERR_CORRUPT;
     char sname[BKS_META_SNAP_NAME_MAX];
     (void)bks_meta_snap_name(snap_xxh64, sname, sizeof sname);
-    int fd = openat(bk_fd, sname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(bk_fd, sname);
+    int e = errno;
     close(bk_fd);
     if (fd < 0)
-        return (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
+        return (e == ENOENT || e == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     int rc = read_whole_fd(fd, BKEXP_META_MAX, out, len_out);
     close(fd);
     if (rc == 0 && (uint64_t)*len_out != expected_size) {
@@ -604,7 +606,7 @@ static int materialize_file_at(int src_dirfd, const char *src_name, int dst_dirf
     if (lerr != EXDEV && lerr != EPERM && lerr != EACCES && lerr != EMLINK && lerr != ENOSYS && lerr != EROFS)
         return TSDB_ERR_IO;
 
-    int in = openat(src_dirfd, src_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int in = bks_open_reg_at(src_dirfd, src_name);
     if (in < 0)
         return (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != want) {

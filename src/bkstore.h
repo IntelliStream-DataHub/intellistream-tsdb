@@ -22,10 +22,14 @@
 #ifndef TSDB_BKSTORE_H
 #define TSDB_BKSTORE_H
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "bkcut.h"
 
@@ -260,5 +264,36 @@ extern int bks_mutant;
 int bks_mutant_parse(const char *name);
 void bks_test_tmp_name(char out[64]); /* test hook, see bkstore.c */
 void bks_env_init(void);
+
+/* Opens a file of the backup target for reading: never follows a link, never blocks (a FIFO planted on the target
+ * would hang a plain open in openat while the caller holds the target's LOCK), and is a regular file or nothing: any
+ * other type closes the fd and fails with ELOOP, which every caller already maps to CORRUPT. O_NONBLOCK is cleared
+ * again (a regular file ignores it; the readers are blocking). Returns the fd, or -1 with errno set. */
+static inline int bks_open_reg_at(int dirfd, const char *name)
+{
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = ELOOP;
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
 
 #endif

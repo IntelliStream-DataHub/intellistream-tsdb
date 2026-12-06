@@ -344,7 +344,7 @@ static int read_whole_fd(int fd, uint8_t **out, size_t *len_out)
 
 static int read_whole_at(int dfd, const char *name, uint8_t **out, size_t *len_out)
 {
-    int fd = openat(dfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(dfd, name);
     if (fd < 0) {
         if (errno == ENOENT)
             return TSDB_ERR_NOTFOUND;
@@ -550,7 +550,7 @@ static int open_key_file_nofollow(int root_fd, uint64_t xxh, uint64_t sz, int *f
         return (err == ENOENT || err == ELOOP || err == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     char key_name[64];
     snprintf(key_name, sizeof key_name, "%016" PRIx64 "-%" PRIu64, xxh, sz);
-    int fd = openat(xxfd, key_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(xxfd, key_name);
     err = errno;
     close(xxfd);
     if (fd < 0)
@@ -568,7 +568,7 @@ static int open_obj_file_nofollow(int root_fd, const uint8_t oid[16], int *fd_ou
     char hex[33], name[48];
     bks_hex_encode(oid, 16, hex);
     snprintf(name, sizeof name, "%s.part", hex);
-    int fd = openat(ofd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(ofd, name);
     int err = errno;
     close(ofd);
     if (fd < 0)
@@ -1253,7 +1253,7 @@ int bks_put_file_at(bks_store *st, int src_dirfd, const char *src_name, bool has
     if (skipped_out)
         *skipped_out = false;
 
-    int sfd = openat(src_dirfd, src_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int sfd = bks_open_reg_at(src_dirfd, src_name);
     if (sfd < 0) {
         if (errno == ENOENT)
             return TSDB_ERR_NOTFOUND;
@@ -1307,7 +1307,7 @@ int bks_put_file_at(bks_store *st, int src_dirfd, const char *src_name, bool has
     snprintf(key_name, sizeof key_name, "%016" PRIx64 "-%" PRIu64, xxh, sz);
 
     /* If key already exists on target: verify regular file, exact size, AND full xxh64 checksum! */
-    int dfd = openat(xxfd, key_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int dfd = bks_open_reg_at(xxfd, key_name);
     if (dfd >= 0) {
         uint64_t dsz = 0, dxxh = 0;
         rc = hash_fd_pread(dfd, &dsz, &dxxh);
@@ -1368,7 +1368,7 @@ int bks_has_object(bks_store *st, const uint8_t oid[16], uint64_t expected_size,
     bks_hex_encode(oid, 16, hex);
     snprintf(name, sizeof name, "%s.part", hex);
 
-    int fd = openat(st->objects_fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(st->objects_fd, name);
     if (fd < 0) {
         if (errno == ENOENT)
             return 0;
@@ -2217,10 +2217,11 @@ int bks_verify(const char *target_dir, const uint8_t *cluster_uuid, uint64_t bac
     if (man.flags & BKS_MF_HAS_META_SNAP) {
         char sname[BKS_META_SNAP_NAME_MAX];
         (void)bks_meta_snap_name(man.meta_snap_xxh64, sname, sizeof sname);
-        int mfd = openat(bk_fd, sname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int mfd = bks_open_reg_at(bk_fd, sname);
         if (mfd < 0) {
+            int e = errno;
             fprintf(stderr, "tsdb: bkstore: verify backup %" PRIu64 ": missing or unreadable meta.snap\n", backup_id);
-            rc = (errno == ENOENT || errno == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
+            rc = (e == ENOENT || e == ELOOP) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
         } else {
             struct stat mst;
             if (fstat(mfd, &mst) != 0) {

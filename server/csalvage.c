@@ -98,7 +98,7 @@ static int open_backup_root_nofollow(const char *target_dir, const uint8_t clust
 static int acquire_bks_lock_sh(int root_fd, int *lock_fd_out)
 {
     *lock_fd_out = -1;
-    int fd = openat(root_fd, BKS_LOCK_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(root_fd, BKS_LOCK_FILE);
     if (fd < 0) {
         if (errno == ELOOP)
             return TSDB_ERR_CORRUPT;
@@ -232,10 +232,11 @@ static int verify_vol_man_file(int root_fd, uint64_t bid, uint32_t vol, uint64_t
         return (errno == ENOENT || errno == ELOOP || errno == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     char vname[BKS_VOL_MAN_NAME_MAX];
     (void)bks_vol_man_name((int64_t)vol, want_xxh, vname, sizeof vname);
-    int fd = openat(bkfd, vname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = bks_open_reg_at(bkfd, vname);
+    int e = errno;
     close(bkfd);
     if (fd < 0)
-        return (errno == ENOENT || errno == ELOOP || errno == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
+        return (e == ENOENT || e == ELOOP || e == ENOTDIR) ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != want_size) {
         close(fd);
