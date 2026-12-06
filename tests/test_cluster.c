@@ -38569,7 +38569,12 @@ static void scen_adopt(void)
     if (old_pos == UINT32_MAX)
         die("adopt: OLD not in ad42 stripe");
 
-    /* Write and settle partitions so OLD's two HDD stores hold substantial chunks (both h0 and h1 non-empty). */
+    /* Write and settle partitions so OLD's two HDD stores hold substantial chunks (both h0 and h1 non-empty). Which
+     * of OLD's two capacity stores takes a chunk is (xxh64(oid) + pos) % 2 (chunk_be_place, src/chunkstore.c) of a
+     * random oid (src/settle.c, chunk_random): a fair coin per settled object (a key settles as one or two), so a
+     * fixed 12 keys left one store with fewer than 2 chunks in up to 26 runs of 4096 (CI: h0=11 h1=1). Keep settling
+     * keys until each store holds 2; the bound keeps every key, and the one written after the adoption, in the past
+     * (a key settles only once its partition has ended), and 28 keys miss it with probability at most 58 / 2^28. */
     int L = server_of(mv.leader);
     int Lt = server_of(mt.leader);
     tsdbc *ce = client(L);
@@ -38586,7 +38591,7 @@ static void scen_adopt(void)
     const int64_t day0 = 1704067200000LL;
     const int64_t part_step = 30LL * 86400000LL;
     int days_written = 0;
-    for (int d = 0; d < 12; d++) {
+    for (int d = 0; d < 28; d++) {
         int64_t day = day0 + (int64_t)d * part_step;
         for (int b = 0; b < 2; b++) {
             for (int s = 0; s < ECB_SERIES; s++) {
@@ -38634,8 +38639,8 @@ static void scen_adopt(void)
     uint64_t old_chunk_bytes =
         sum_chunk_k_bounds_in(h0[OLD], ec_num, NULL, NULL) + sum_chunk_k_bounds_in(h1[OLD], ec_num, NULL, NULL);
     if (old_h0_cnt < 2 || old_h1_cnt < 2 || old_chunk_bytes < 4096)
-        die("adopt: expected chunks on OLD h0/h1 (got h0=%d h1=%d bytes=%" PRIu64 ")", old_h0_cnt, old_h1_cnt,
-            old_chunk_bytes);
+        die("adopt: after %d settled keys expected 2 chunks each on OLD h0/h1 (got h0=%d h1=%d bytes=%" PRIu64 ")",
+            days_written, old_h0_cnt, old_h1_cnt, old_chunk_bytes);
 
     /* Record OLD's disk metadata and fast-disk log replica directory inode & rid. */
     disk_meta old_dm_nv, old_dm_h0, old_dm_h1;
@@ -38650,9 +38655,9 @@ static void scen_adopt(void)
     uint64_t old_vrid = 0;
     if (adopt_read_vdir_repl(old_vdir, &old_vnode, &old_vrid) != 0 || old_vnode != ids[OLD] || old_vrid == 0)
         die("adopt: failed reading OLD %s/REPL (node=%u rid=%" PRIu64 ")", old_vdir, old_vnode, old_vrid);
-    printf("  setup: OLD=node %" PRIu32 " pos=%" PRIu32 " h0=%d h1=%d chunk_bytes=%" PRIu64 " v%" PRIu32
+    printf("  setup: OLD=node %" PRIu32 " pos=%" PRIu32 " keys=%d h0=%d h1=%d chunk_bytes=%" PRIu64 " v%" PRIu32
            " rid=%016" PRIx64 "\n",
-           ids[OLD], old_pos, old_h0_cnt, old_h1_cnt, old_chunk_bytes, ec_num, old_vrid);
+           ids[OLD], old_pos, days_written, old_h0_cnt, old_h1_cnt, old_chunk_bytes, ec_num, old_vrid);
 
     char pF[META_ADDR_MAX], pR[META_ADDR_MAX];
     peer_of(F, pF, sizeof pF);
