@@ -10,6 +10,9 @@
 # per-host SE_REMOTE_OWN, the host recorded in runs/NAME/host and used by se-rjob (the job runs there, in that host's
 # slots), rx.sh (this directory's host, -j, -H), await.sh and watchdog.sh (the job's host; every host asked for orphans),
 # and a one-host config (SE_REMOTE) that behaves as before.
+# No check relies on how long a job runs: a job that must still hold its slot waits for a gate file ($scratch/gate/NAME,
+# bounded at 300 s) that the test creates after the checks that need it, and a check that needs a job finished waits
+# for its rc (wait_rc) or for the state itself (wait_for). A sleep here only paces a poll loop.
 # --mutant NAME plants one bug in a copy of the scripts and runs the same checks: the run must FAIL (exit 1) at the
 # first check that sees it (make test-se-fleet-mutants).
 #
@@ -23,6 +26,14 @@ scratch=$(readlink -f "$scratch")
 fail=0
 cleanup() {
     local d p
+    : > "$scratch/gate/ALL" 2>/dev/null
+    # a fake ssh stub hung on a probe ends at its unhang mark (or once the scratch is gone); hp1's launcher (a process group of
+    # its own), while not yet waited for, is killed with everything it started
+    for p in "$scratch"/hang.*; do [ -e "$p" ] && : > "$scratch/un${p##*/}"; done
+    p=${p1:-}
+    [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ] && { kill -KILL -- "-$p" 2>/dev/null; wait "$p" 2>/dev/null; }
+    p=$(cat "$scratch/rb5.child" 2>/dev/null)
+    [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ] && kill -KILL "$p" 2>/dev/null
     for d in "$scratch"/home/runs/*/; do
         for f in pid rpgid; do
             p=$(cat "$d/$f" 2>/dev/null)
@@ -118,8 +129,15 @@ host=$1; shift
 cmd="$*"
 san=${host//[^A-Za-z0-9]/_}
 [ -e "$FAKE_ROOT/down.$san" ] && exit 255
-# a host that accepts the connection and hangs on the slot probe (a stuck mount); stdout closed so a killed stub leaves no writer
-[ -e "$FAKE_ROOT/hang.$san" ] && [[ "$cmd" == *"flock -n 9"* ]] && sleep 12 > /dev/null 2>&1
+# every try of a rbworker.sh for the host's lock is counted
+[[ "$cmd" == *"echo LOCKED"* ]] && echo x >> "$FAKE_ROOT/lktry.$san"
+# a host that accepts the connection and hangs on the slot probe (a stuck mount) until the test makes unhang.HOST (or the probe's
+# timeout kills this stub); stdout closed so a killed stub leaves no writer
+if [ -e "$FAKE_ROOT/hang.$san" ] && [[ "$cmd" == *"flock -n 9"* ]]; then
+    echo $$ > "$FAKE_ROOT/hanging.$san.tmp" && mv "$FAKE_ROOT/hanging.$san.tmp" "$FAKE_ROOT/hanging.$san"
+    for _ in $(seq 1 1500); do [ -e "$FAKE_ROOT/unhang.$san" ] || [ ! -d "$FAKE_ROOT" ] && break; sleep 0.2; done > /dev/null 2>&1
+    [ -d "$FAKE_ROOT" ] || exit 255
+fi
 hd=$FAKE_ROOT/hosts/$san; mkdir -p "$hd"
 cmd=${cmd//"$SE_REMOTE_RUNS"/$hd/rruns}
 cmd=${cmd//"$SE_REMOTE_GIT"/$hd/rgit}
@@ -142,12 +160,30 @@ A=user@hostA B=user@hostB
 sanA=user_hostA sanB=user_hostB
 
 conf() { printf '%s\n' "$@" > "$SE_HOME/config.sh"; }
-# job NAME DIR CMD: start a detached job in DIR (a job writes where.NAME: its host and start and end times)
-jobcmd() { echo "echo \${FAKE_HOST:-local} \$(date +%s) > where.$1; sleep ${2:-8}; date +%s >> where.$1"; }
-start() { local n=$1 d=$2; shift 2; mkdir -p "$scratch/$d"; (cd "$scratch/$d" && "$S/bgrun.sh" "$n" bash -c "$(jobcmd "$n" "$@")" 2>&1); }
+# A job writes where.NAME (its host and its start time in ns), then holds its slot until the test creates its gate file
+# (release NAME) or ALL (at the end), then appends its end time. start NAME DIR: a job held by its gate; startopen: one
+# whose gate is open (it ends at once); a check that needs a job still running holds its gate until the check is made.
+mkdir -p "$scratch/gate"
+jobcmd() { echo "echo \${FAKE_HOST:-local} \$(date +%s%N) > where.$1; for i in \$(seq 1 1500); do [ -e '$scratch/gate/$1' ] || [ -e '$scratch/gate/ALL' ] || [ ! -d '$scratch/gate' ] && break; sleep 0.2; done; date +%s%N >> where.$1"; }
+# wait_queued NAME DIR: NAME waits for a slot on its host and has not started. A job in the slot loop of se-rjob.sh sleeps between
+# its tries (its process group holds a sleep and has run no command yet); one that took a slot at its first try has no such
+# sleep before it has written its where file.
+queued_now() { local pg; pg=$(cat "$SE_HOME/runs/$1/rpgid" 2>/dev/null); [[ "$pg" =~ ^[0-9]+$ ]] && ps -eo pgid=,comm= | awk -v g="$pg" '$1 == g && $2 == "sleep" { f = 1 } END { exit !f }'; }
+queued_or_started() { queued_now "$1" || [ -e "$scratch/$2/where.$1" ]; }
+wait_queued() {
+    wait_for "$1 to be in the slot loop of its host, or to start" 120 queued_or_started "$1" "$2" || return 1
+    [ ! -e "$scratch/$2/where.$1" ] && ok "$1 waits for its slot" || bad "$1 started although every slot of its host is held"
+}
+release() { local n; for n in "$@"; do : > "$scratch/gate/$n"; done; }
+start() { local n=$1 d=$2; shift 2; mkdir -p "$scratch/$d"; (cd "$scratch/$d" && "$S/bgrun.sh" "$n" bash -c "$(jobcmd "$n")" 2>&1); }
+startopen() { release "$1"; start "$@"; }
+# wait_for WHAT SECONDS CMD...: a state that is promised to come (a condition wait with a generous bound)
+wait_for() { local what=$1 s=$2 i; shift 2; for i in $(seq 1 $((s * 5))); do "$@" && return 0; sleep 0.2; done; bad "timed out after $s s: $what"; return 1; }
 hostof() { cat "$SE_HOME/runs/$1/host" 2>/dev/null; }
 ranon() { head -1 "$scratch/$2/where.$1" 2>/dev/null | cut -d' ' -f1; }
-wait_rc() { local i; for i in $(seq 1 400); do [ -e "$SE_HOME/runs/$1/rc" ] && return 0; sleep 0.5; done; bad "job $1 did not finish in 200 s"; }
+# gone PID: the process has ended (a zombie whose parent does not reap it counts as ended)
+gone() { ! kill -0 "$1" 2>/dev/null || [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" = Z ]; }
+wait_rc() { wait_for "job $1 to finish" 200 test -e "$SE_HOME/runs/$1/rc"; }
 rcof() { cat "$SE_HOME/runs/$1/rc" 2>/dev/null; }
 
 # ---- a fleet: A has 1 slot, B has 2 and the tag nvme ----
@@ -159,9 +195,13 @@ out=$(start j2 job2)
 eq "j2 goes to B (A's last slot is claimed by j1, which has not copied its trees yet)" "$(hostof j2)" "$B"
 start j3 job3 > /dev/null
 eq "j3 goes to B (its second slot)" "$(hostof j3)" "$B"
-out=$(start j4 job4)
+# j4 must queue behind j1: j1's detached launcher takes A's slot first (flock has no FIFO order between launchers)
+wait_for "j1 to hold A's slot" 120 test -s "$scratch/job1/where.j1"
+out=$(startopen j4 job4)
 eq "j4: no host has a slot: the first host's queue" "$(hostof j4)" "$A"
 has "j4 says it waits" "$out" "waits in the queue of $A"
+wait_queued j4 job4
+release j1 j2 j3
 for n in j1 j2 j3 j4; do wait_rc $n; done
 for n in j1 j2 j3 j4; do eq "$n exit code" "$(rcof $n)" 0; done
 eq "j1 ran on A" "$(ranon j1 job1)" "$A"
@@ -169,6 +209,7 @@ eq "j2 ran on B" "$(ranon j2 job2)" "$B"
 eq "j3 ran on B" "$(ranon j3 job3)" "$B"
 eq "j4 ran on A, where it queued, not on B" "$(ranon j4 job4)" "$A"
 # flock has no FIFO guarantee between detached launchers, so verify disjoint intervals rather than submission order
+# (j4's gate was open: it ran as soon as it had a slot, j1 held its own until the checks above were made)
 s1=$(sed -n 1p "$scratch/job1/where.j1" | cut -d' ' -f2); e1=$(sed -n 2p "$scratch/job1/where.j1")
 s4=$(sed -n 1p "$scratch/job4/where.j4" | cut -d' ' -f2); e4=$(sed -n 2p "$scratch/job4/where.j4")
 [ -n "$s1" ] && [ -n "$e1" ] && [ -n "$s4" ] && [ -n "$e4" ] && { [ "$s4" -ge "$e1" ] || [ "$s1" -ge "$e4" ]; } \
@@ -210,11 +251,11 @@ has "j1's end note names its job for rx.sh" "$(cat "$SE_HOME/runs/j1/out")" "rx.
 has "j1's end note names its host" "$(cat "$SE_HOME/runs/j1/out")" "ran on the build machine ($A)"
 
 # tags and hosts
-out=$(BGRUN_TAG=nvme start j5 job5 4)
+out=$(BGRUN_TAG=nvme startopen j5 job5)
 eq "BGRUN_TAG=nvme: B though A is free" "$(hostof j5)" "$B"
-out=$(SE_HOST=$A start j6 job6 4)
+out=$(SE_HOST=$A startopen j6 job6)
 eq "SE_HOST=A" "$(hostof j6)" "$A"
-out=$(BGRUN_TAG=nosuch start j7 job7 4); has "an unknown tag is refused" "$out" "no build host fits tag nosuch"
+out=$(BGRUN_TAG=nosuch startopen j7 job7); has "an unknown tag is refused" "$out" "no build host fits tag nosuch"
 [ ! -s "$scratch/job7/where.j7" ] && ok "nothing ran for the unknown tag" || bad "a job ran for the unknown tag"
 for n in j5 j6; do wait_rc $n; done
 eq "j5 ran on B" "$(ranon j5 job5)" "$B"
@@ -222,7 +263,7 @@ eq "j6 ran on A" "$(ranon j6 job6)" "$A"
 
 # a host that is down is skipped
 touch "$scratch/down.$sanA"
-start j8 job8 3 > /dev/null
+startopen j8 job8 > /dev/null
 eq "A is down: j8 goes to B" "$(hostof j8)" "$B"
 wait_rc j8; eq "j8 ran on B" "$(ranon j8 job8)" "$B"
 rm -f "$scratch/down.$sanA"
@@ -230,9 +271,9 @@ rm -f "$scratch/down.$sanA"
 # SE_REMOTE_OWN per host: a checkout that is A's own is not a place for a job on A, B takes it
 mkdir -p "$scratch/ownA" "$scratch/ownG"
 conf "SE_REMOTES=\"$A:1 $B:2:nvme\"" "SE_REMOTE_OWN=$scratch/ownG" "SE_REMOTE_OWN_user_hostA=\"$scratch/ownA $scratch/ownG\""
-start j9 ownA 3 > /dev/null
+startopen j9 ownA > /dev/null
 eq "j9 in A's own checkout: B" "$(hostof j9)" "$B"
-out=$(start j10 ownG 3); has "j10 in a checkout both hosts own (A's list and the default of B): refused, with the old words" "$out" "own checkout"
+out=$(startopen j10 ownG); has "j10 in a checkout both hosts own (A's list and the default of B): refused, with the old words" "$out" "own checkout"
 wait_rc j9; eq "j9 ran on B" "$(ranon j9 ownA)" "$B"
 
 # watchdog: the job on B is judged on B, every host is asked for orphans
@@ -244,9 +285,10 @@ chmod +x "$scratch/stub/sfo$$"
 conf "SE_REMOTES=\"$A:1 $B:2:nvme\""
 export WATCHDOG_ORPHANS=sfo$$
 ( setsid nohup "$scratch/stub/sfo$$" --dir "$scratch/orph" --port-file "$scratch/pf" > /dev/null 2>&1 & )
-sleep 1
-BGRUN_TAG=nvme start j11 job11 25 > /dev/null
-for i in $(seq 1 60); do [ -s "$SE_HOME/runs/j11/rpgid" ] && break; sleep 0.5; done
+wait_for "the orphan stub to run" 30 bash -c "pgrep -u $(id -u) -x sfo$$ > /dev/null"
+BGRUN_TAG=nvme start j11 job11 > /dev/null
+# the watchdog judges a job on its host once rpgid is written and the pulled out shows the slot it took
+wait_for "j11 to run on B (it holds its slot until released)" 120 bash -c "test -s '$SE_HOME/runs/j11/rpgid' && grep -qs '^== build machine slot' '$SE_HOME/runs/j11/out'"
 wd=$("$S/watchdog.sh" 45 2>&1)
 has "watchdog: j11 judged on its host" "$wd" "^RUNNING  j11  (build machine $B) "
 hasnt "watchdog: not on A" "$wd" "j11  (build machine $A)"
@@ -257,7 +299,7 @@ if grep -q '^LOOK orphan sfo' <<< "$wd"; then
 else
     echo "skipped: the orphan checks (a server that lost its parent is not reparented to init or a user's systemd here)"; orph=
 fi
-wait_rc j11; eq "j11 ran on B" "$(ranon j11 job11)" "$B"
+release j11; wait_rc j11; eq "j11 ran on B" "$(ranon j11 job11)" "$B"
 
 # local overflow: the rule of config.example.sh (se_free_total) sends a job HERE when no host has a free slot
 conf "SE_REMOTES=\"$A:1 $B:1\"" 'SE_LOCAL_LOAD=100000' \
@@ -265,12 +307,13 @@ conf "SE_REMOTES=\"$A:1 $B:1\"" 'SE_LOCAL_LOAD=100000' \
     '    se_fleet_parse; . "$SE_BIN/se-remote.sh"' \
     '    [ "$(se_free_total)" = 0 ] && awk -v m="$SE_LOCAL_LOAD" '"'"'{exit !($1 < m)}'"'"' /proc/loadavg && BGRUN_LOCAL=1' \
     'fi'
-start x1 ov1 4 > /dev/null
-start x2 ov2 4 > /dev/null
-start x3 ov3 2 > /dev/null
+start x1 ov1 > /dev/null
+start x2 ov2 > /dev/null
+startopen x3 ov3 > /dev/null
 eq "overflow: x1 on A" "$(hostof x1)" "$A"
 eq "overflow: x2 on B" "$(hostof x2)" "$B"
 eq "overflow: x3 has no host (it runs here)" "$(hostof x3)" ""
+release x1 x2
 for n in x1 x2 x3; do wait_rc $n; done
 eq "overflow: x3 ran here" "$(ranon x3 ov3)" "local"
 [ -s "$scratch/ov3/where.x3" ] && ok "overflow: x3 ran" || bad "overflow: x3 did not run"
@@ -281,7 +324,7 @@ conf "SE_REMOTES=\"$A:1 $B:2\""
 git init -q "$scratch/repo" && git -C "$scratch/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x &&
     git -C "$scratch/repo" worktree add -q "$scratch/wt" 2>/dev/null
 : > "$scratch/ssh.log"
-SE_HOST=$B start g1 wt 2 > /dev/null; wait_rc g1
+SE_HOST=$B startopen g1 wt > /dev/null; wait_rc g1
 eq "g1 (SE_HOST=B, the second host) ran on B" "$(ranon g1 wt)" "$B"
 eq "the trees were pushed to B only" "$(grep 'rsync --server' "$scratch/ssh.log" | grep -v -- '--sender' | cut -f1 | sort -u)" "$B"
 eq "what the job wrote and its out came back from B only" "$(grep 'rsync --server --sender' "$scratch/ssh.log" | cut -f1 | sort -u)" "$B"
@@ -293,8 +336,9 @@ eq "and not on A" "$(ls "$scratch/hosts/$sanA/rgit" 2>/dev/null | wc -l)" 0
 conf "SE_REMOTES=\"$A:1 $B:1\""
 same=0
 for k in 1 2 3 4; do
-    start c${k}a cc${k}a 2 > /dev/null & start c${k}b cc${k}b 2 > /dev/null & wait
+    start c${k}a cc${k}a > /dev/null & start c${k}b cc${k}b > /dev/null & wait
     [ "$(hostof c${k}a)" != "$(hostof c${k}b)" ] || same=$((same + 1))
+    release c${k}a c${k}b
     wait_rc c${k}a; wait_rc c${k}b
 done
 eq "4 rounds of two concurrent jobs on two 1-slot hosts: none shared a host" "$same" 0
@@ -313,55 +357,74 @@ mkcl other $B; echo $$ > "$cl/other/pid"
 eq "claims on A: the job without a pid yet and the live one, nothing else" "$( ( RUNS=$cl; . "$S/se-env.sh"; . "$S/se-remote.sh"; se_claims $A ) )" 2
 
 # ---- a NOWAIT job takes the first fitting host with no probe and no slot; it is no claim ----
-start w0 nw0 8 > /dev/null
-for i in $(seq 1 60); do grep -q '^== build machine slot' "$SE_HOME/runs/w0/out" 2>/dev/null && break; sleep 0.5; done
+start w0 nw0 > /dev/null
+wait_for "w0 to take A's slot" 120 grep -qs '^== build machine slot' "$SE_HOME/runs/w0/out"
 eq "w0 holds A's slot, and is no claim any more" "$( ( . "$S/se-env.sh"; . "$S/se-remote.sh"; se_claims $A ) )" 0
-BGRUN_NOWAIT=1 start w1 nw1 2 > /dev/null
+BGRUN_NOWAIT=1 startopen w1 nw1 > /dev/null
 eq "NOWAIT: the first fitting host, though A's slot is taken" "$(hostof w1)" "$A"
-start w2 nw2 2 > /dev/null
+startopen w2 nw2 > /dev/null
 eq "a normal job after it: B (A's slot is taken)" "$(hostof w2)" "$B"
+release w0
 for n in w0 w1 w2; do wait_rc $n; done
-BGRUN_NOWAIT=1 start w3 nw3 3 > /dev/null
-start w4 nw4 2 > /dev/null
+BGRUN_NOWAIT=1 start w3 nw3 > /dev/null
+wait_for "w3 to run (it holds no slot)" 120 test -s "$scratch/nw3/where.w3"
+startopen w4 nw4 > /dev/null
 eq "a NOWAIT job holds no slot and claims none: the next job takes A" "$(hostof w4)" "$A"
+release w3
 for n in w3 w4; do wait_rc $n; done
 
 # ---- a host that hangs (not fails) in the probe delays one pick, never the starts of jobs that need no probe ----
-export SE_PROBE_TIMEOUT=6
+# The hung probe stays hung until the test lets it go or the probe's own timeout kills it: a job pinned to B that returns while
+# the pick of hp1 is still stuck in it did not wait behind it, however slow the machine is.
+export SE_PROBE_TIMEOUT=30
 conf "SE_REMOTES=\"$A:1 $B:2\""
 touch "$scratch/hang.$sanA"
-start hp1 hp1 2 > /dev/null &
-sleep 0.5
-t0=$(date +%s.%N); SE_HOST=$B start hp2 hp2 2 > /dev/null; t1=$(date +%s.%N)
-el=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%d", (b - a) * 10 }')
-[ "$el" -lt 40 ] && ok "a job pinned to B started in $el/10 s while the pick of another waits for A's hung probe" || bad "a job pinned to B waited $el/10 s behind a hung probe"
-wait
+release hp1; mkdir -p "$scratch/hp1"
+(cd "$scratch/hp1" && exec setsid "$S/bgrun.sh" hp1 bash -c "$(jobcmd hp1)") > /dev/null 2>&1 &
+p1=$!
+wait_for "the probe of A to hang" 120 test -s "$scratch/hanging.$sanA"
+SE_HOST=$B startopen hp2 hp2 > /dev/null
+# the proof is the hung probe itself: hp2 is back while that very stub still hangs (only the probe's timeout or the test ends it), so
+# hp2 never waited for it; a job queued behind the probe returns only after the timeout killed the stub
+hung=$(cat "$scratch/hanging.$sanA" 2>/dev/null)
+if [ -n "$hung" ] && kill -0 "$hung" 2>/dev/null && [ ! -e "$scratch/unhang.$sanA" ]; then
+    ok "a job pinned to B started while the pick of another waited for A's hung probe"
+else
+    bad "a job pinned to B waited behind a hung probe"
+fi
+# the probe of the hung A ends by its timeout (30 s), never by the test
+wait_for "the probe of the hung A to time out" 150 gone "$p1"
+: > "$scratch/unhang.$sanA"
+wait "$p1"; p1=
 eq "the probe of the hung A timed out: hp1 went to B" "$(hostof hp1)" "$B"
-rm -f "$scratch/hang.$sanA"; unset SE_PROBE_TIMEOUT
+rm -f "$scratch/hang.$sanA" "$scratch/unhang.$sanA" "$scratch/hanging.$sanA"; unset SE_PROBE_TIMEOUT
 wait_rc hp1; wait_rc hp2
 
 # ---- a bad SE_REMOTES never sends a job to run here, un-niced ----
 conf "SE_REMOTES=\"$A:2222\""
-out=$(start b1 bad1 1 2>&1); rc=$(rcof b1)
+out=$(start b1 bad1 2>&1); rc=$(rcof b1)
 has "SE_REMOTES with no valid entry (a port is not slots): refused" "$out" "no valid entry"
 eq "refused with 2" "$rc" 2
 [ ! -s "$scratch/bad1/where.b1" ] && ok "nothing ran" || bad "the job ran although no host is valid"
-out=$(BGRUN_LOCAL=1 start b2 bad2 1 2>&1); wait_rc b2
+out=$(BGRUN_LOCAL=1 startopen b2 bad2 2>&1); wait_rc b2
 eq "BGRUN_LOCAL=1 still runs it here" "$(ranon b2 bad2)" "local"
 
 # ---- one host, a job from the host's own checkout: the old words ----
 conf "SE_REMOTE=$A" "SE_REMOTE_OWN=$scratch/ownA"
-out=$(start o0 ownA 1 2>&1)
+out=$(start o0 ownA 2>&1)
 has "one host, own checkout: says so" "$out" "own checkout"
 eq "refused with 2" "$(rcof o0)" 2
 
 # ---- one host, as before: SE_REMOTE and SE_REMOTE_SLOTS ----
 : > "$scratch/ssh.log"
 conf "SE_REMOTE=$A" "SE_REMOTE_SLOTS=1"
-start o1 one1 6 > /dev/null
-start o2 one2 3 > /dev/null
+start o1 one1 > /dev/null
+wait_for "o1 to hold A's slot" 120 test -s "$scratch/one1/where.o1"
+startopen o2 one2 > /dev/null
 eq "one host: o1 on A" "$(hostof o1)" "$A"
 eq "one host: o2 queues on A" "$(hostof o2)" "$A"
+wait_queued o2 one2
+release o1
 wait_rc o1; wait_rc o2
 eq "one host: o1 ran on A" "$(ranon o1 one1)" "$A"
 eq "one host: o2 ran on A" "$(ranon o2 one2)" "$A"
@@ -402,15 +465,21 @@ EOF
 chmod +x "$scratch/mkshim/mkdir"
 
 export RB_POLL=1
-# Two racing callers on one host under the mkdir=0 shim must never hold the host at the same time
+# Two racing callers on one host under the mkdir=0 shim must never hold the host at the same time. A job counts the jobs
+# active when it starts and when it ends, and holds the host until its gate is released: the test releases them once the
+# caller that lost the lock has tried for it again (so it was refused while the other held the host), or at once when both
+# are active.
 conf "RB_HOSTS=\"$A\""
 rbjob() {
-    local n=$1 d=${2:-2}
-    echo "touch '$scratch/rb_act.$n'; ls '$scratch'/rb_act.* 2>/dev/null | wc -l >> '$scratch/rb_conc.log'; sleep $d; ls '$scratch'/rb_act.* 2>/dev/null | wc -l >> '$scratch/rb_conc.log'; rm -f '$scratch/rb_act.$n'; echo \${FAKE_HOST:-none} > '$scratch/rb_ran.$n'"
+    local n=$1
+    echo "touch '$scratch/rb_act.$n'; ls '$scratch'/rb_act.* 2>/dev/null | wc -l >> '$scratch/rb_conc.log'; for i in \$(seq 1 1500); do [ -e '$scratch/gate/$n' ] || [ -e '$scratch/gate/ALL' ] || [ ! -d '$scratch/gate' ] && break; sleep 0.2; done; ls '$scratch'/rb_act.* 2>/dev/null | wc -l >> '$scratch/rb_conc.log'; rm -f '$scratch/rb_act.$n'; echo \${FAKE_HOST:-none} > '$scratch/rb_ran.$n'"
 }
-PATH=$scratch/mkshim:$PATH "$S/rbgrun.sh" rb1 "$scratch/rbwt" - bash -c "$(rbjob rb1 2)" > /dev/null &
-PATH=$scratch/mkshim:$PATH "$S/rbgrun.sh" rb2 "$scratch/rbwt" - bash -c "$(rbjob rb2 2)" > /dev/null &
+PATH=$scratch/mkshim:$PATH "$S/rbgrun.sh" rb1 "$scratch/rbwt" - bash -c "$(rbjob rb1)" > /dev/null &
+PATH=$scratch/mkshim:$PATH "$S/rbgrun.sh" rb2 "$scratch/rbwt" - bash -c "$(rbjob rb2)" > /dev/null &
 wait
+rb_settled() { [ "$(cat "$scratch/lktry.$sanA" 2>/dev/null | wc -l)" -ge 3 ] || [ "$(ls "$scratch"/rb_act.* 2>/dev/null | wc -l)" -ge 2 ]; }
+wait_for "one rb job to hold A and the other to be refused (3 tries for the lock), or both to run" 120 rb_settled
+release rb1 rb2
 wait_rc rb1; wait_rc rb2
 eq "rb1 exit code" "$(rcof rb1)" 0
 eq "rb2 exit code" "$(rcof rb2)" 0
@@ -419,25 +488,28 @@ eq "rb2 ran on A" "$(cat "$scratch/rb_ran.rb2" 2>/dev/null)" "$A"
 rbmax=$(sort -n "$scratch/rb_conc.log" 2>/dev/null | tail -1)
 eq "rbgrun: two racing callers under mkdir=0 shim never ran at once (max active)" "$rbmax" 1
 
-# Two racing callers on two hosts take different hosts
+# Two racing callers on two hosts take different hosts (each holds its host until both have one)
 conf "RB_HOSTS=\"$A $B\""
-"$S/rbgrun.sh" rb3 "$scratch/rbwt" - bash -c "echo \${FAKE_HOST:-none} > '$scratch/rb_ran.rb3'; sleep 4" > /dev/null &
-"$S/rbgrun.sh" rb4 "$scratch/rbwt" - bash -c "echo \${FAKE_HOST:-none} > '$scratch/rb_ran.rb4'; sleep 4" > /dev/null &
+rbhold() { echo "echo \${FAKE_HOST:-none} > '$scratch/rb_ran.$1'; for i in \$(seq 1 1500); do [ -e '$scratch/gate/$1' ] || [ -e '$scratch/gate/ALL' ] || [ ! -d '$scratch/gate' ] && break; sleep 0.2; done"; }
+"$S/rbgrun.sh" rb3 "$scratch/rbwt" - bash -c "$(rbhold rb3)" > /dev/null &
+"$S/rbgrun.sh" rb4 "$scratch/rbwt" - bash -c "$(rbhold rb4)" > /dev/null &
 wait
+wait_for "rb3 and rb4 to hold a host each" 120 test -s "$SE_HOME/runs/rb3/host" -a -s "$SE_HOME/runs/rb4/host"
+[ "$(hostof rb3)" != "$(hostof rb4)" ] && ok "rb3 and rb4 took different hosts ($(hostof rb3) vs $(hostof rb4))" || bad "rb3 and rb4 shared host $(hostof rb3)"
+release rb3 rb4
 wait_rc rb3; wait_rc rb4
 eq "rb3 exit code" "$(rcof rb3)" 0
 eq "rb4 exit code" "$(rcof rb4)" 0
-[ "$(hostof rb3)" != "$(hostof rb4)" ] && ok "rb3 and rb4 took different hosts ($(hostof rb3) vs $(hostof rb4))" || bad "rb3 and rb4 shared host $(hostof rb3)"
 
 # SIGKILL of rbworker.sh releases the flock immediately (no stale lock)
 conf "RB_HOSTS=\"$A\""
-"$S/rbgrun.sh" rb5 "$scratch/rbwt" - bash -c "echo \$\$ > '$scratch/rb5.child'; touch '$scratch/rb5.up'; exec sleep 60" > /dev/null
-for i in $(seq 1 60); do [ -e "$scratch/rb5.up" ] && break; sleep 0.1; done
+"$S/rbgrun.sh" rb5 "$scratch/rbwt" - bash -c "echo \$\$ > '$scratch/rb5.child'; touch '$scratch/rb5.up'; exec sleep 600" > /dev/null
+wait_for "rb5 to start" 120 test -e "$scratch/rb5.up"
 [ -e "$scratch/rb5.up" ] && ok "rb5 started" || bad "rb5 did not start"
 wp=$(cat "$SE_HOME/runs/rb5/pid" 2>/dev/null)
 if [[ "$wp" =~ ^[0-9]+$ ]] && [ "$wp" -gt 1 ]; then
     kill -KILL "$wp" 2>/dev/null
-    for i in $(seq 1 40); do kill -0 "$wp" 2>/dev/null || break; sleep 0.1; done
+    wait_for "the worker of rb5 to die" 30 gone "$wp"
 else
     bad "rb5 pid invalid: '$wp'"
 fi
@@ -447,7 +519,7 @@ eq "rb6 acquired A after SIGKILL of rb5" "$(rcof rb6)" 0
 eq "rb6 ran" "$(cat "$scratch/rb6.ok" 2>/dev/null)" "ok"
 cp=$(cat "$scratch/rb5.child" 2>/dev/null)
 [[ "$cp" =~ ^[0-9]+$ ]] && [ "$cp" -gt 1 ] && kill -0 "$cp" 2>/dev/null && ok "rb6 acquired lock while rb5 child still alive" || bad "rb5 child '$cp' already dead when rb6 finished (lock was held by leaked fd 7)"
-[[ "$cp" =~ ^[0-9]+$ ]] && [ "$cp" -gt 1 ] && kill -KILL "$cp" 2>/dev/null || true
+[[ "$cp" =~ ^[0-9]+$ ]] && [ "$cp" -gt 1 ] && kill -KILL "$cp" 2>/dev/null; rm -f "$scratch/rb5.child"
 
 if [ $fail = 0 ]; then
     [ -n "$mutant" ] && { echo "mutant $mutant SURVIVED"; exit 0; }
