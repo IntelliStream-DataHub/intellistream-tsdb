@@ -872,6 +872,28 @@ live in their own packages, so that the network clients can stay Apache-2.0 with
   replica fetches it again. The bounds are per disk (32 workers, 1024 files, 512 MB of queued files), and a file above
   16 MB, which goes to a spill file, is still staged by the link thread.
 
+### Security hardening (release security review)
+
+The review found no major issue. These are its minor findings: each needs a cluster member that does not follow the
+protocol or someone who can write to the backup target. No format or protocol change.
+
+- **Forwarded reads:** the entry of a forwarded read stream refuses a chunk that comes beyond the credit it granted:
+  the forward fails as for a lost link and the connection to the owner is reset. An owner that ignored the credit
+  could grow the entry's memory without bound (`test_peerlink fwdover`, mutant `nocreditcheck`).
+- **Restore and `tsdb cluster backup export`:** a content file is copied only up to the size in its manifest. A file that
+  grew on the backup target after the verify (a sparse 1 TiB file costs nothing there) was copied whole to the local
+  disk before the size check refused it (`test_cluster restorecopy`, `test_bkexport` grow).
+- **FIFOs on the backup target:** a FIFO planted in place of a file on the backup target fails the open at once. It
+  blocked the backup, restore, verify or salvage worker (and with it delete and GC of the target) in `open`
+  (`test_bkstore` fifo, `test_cluster restore`, `salvagebackup`).
+- **Snapshot install:** the check for files that SNAPMAN does not name is n log n in the number of entries. It was
+  quadratic: a forged backup manifest of a million names cost the restore worker hours of CPU (`test_snapshot --only
+  man`, mutant `snaplinear`).
+- **Metadata snapshots:** a decoded metadata snapshot (from a peer, the state directory or a backup's
+  `meta.<hash>.snap`) is refused when a volume's `min_isr`, erasure-code geometry or conversion fields, or a setting,
+  lie outside the ranges the ops keep. An out-of-range `min_isr` overflowed a signed computation of the young margin.
+  New fuzz harness `make fuzz FUZZ=metasnap`, its corpus replayed by `make test`.
+
 ## [0.10.1] - 2026-11-17
 
 **A patch release of 0.10.0: disk format 9, wire protocol 14 (floor 12) and embedded C ABI 7, as in 0.10.0.** A
