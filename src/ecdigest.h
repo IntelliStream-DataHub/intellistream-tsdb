@@ -104,8 +104,10 @@ int ecdigest_apply(struct eng *db, uint64_t pos, const mk *m);
 #define ECDJ_MATCHED 4u    /* the copies matched: a restart releases the rest without a second digest */
 #define ECDJ_SUPERSEDED 8u /* unarmed, and a DIGEST of a later Z of the key was applied: released unchecked */
 #define ECDJ_ROT 16u       /* retired copies missing or unreadable at digest time (D25): released unchecked */
+#define ECDJ_LEADER 32u    /* leader re-encode job (eccold.c): settled_ copies without same-stem .ec; matched on DIGEST */
 #define ECD_REFUSED 1      /* ecdigest_job_check: the copies pass their checksums and cannot be digested */
 #define ECD_ARMED 2        /* eckeep_job_names: the job is armed already (its DIGEST is applied again) */
+#define ECD_LEADER 3       /* eckeep_job_names: unarmed ECDJ_LEADER job; committed MK_DIGEST proves leader matched it */
 
 typedef struct ecd_job {
     char file[64]; /* digest_<key>_<z> */
@@ -128,15 +130,30 @@ bool ecdigest_job_file(const char *name); /* digest_<key>_<z>, or its .tmp */
 int ecdigest_job_check(struct eng *db, const ecd_job *j, ec_ldigest *got, size_t *bad);
 /* the job file (tmp, fdatasync, rename, directory fsync: fail-stop), replacing an earlier form of it */
 int ecdigest_job_write(struct eng *db, const ecd_job *j);
-/* A replica's COLD apply after its renames (src/ecapply.c): its retired copies bound to (key, z) in an unarmed job
- * file, so that a restart never binds them to another COLD's DIGEST. A COLD found done at a replay
- * (ecapply_cold_decide) binds the copies of its key that no job names (a crash before the job was durable: earlier
- * COLDs' copies are named by theirs). */
+/* A replica's COLD apply (src/ecapply.c): prebind writes the unarmed digest_<key>_<z> job file durably BEFORE
+ * cold_intent (called under publish_lock/latest_rw/db->lock; takes no engine or eckeep locks itself) so a crash
+ * anywhere from cold_intent onward already binds the exact retired set; register loads it into eckeep after renames
+ * (replacing any stale unarmed entry from a crashed pre-intent attempt); abort drops a pre-written/stale unarmed job
+ * when no intent was written. cold_rebind remains as a fallback for older/unwritten intents. */
+int ecdigest_cold_prebind_ex(struct eng *db, int64_t key, uint64_t z, struct part *const *own, size_t nown,
+                             struct part *const *ret_ec, size_t nret_ec, char *file_out, size_t file_cap);
+void ecdigest_cold_register_ex(struct eng *db, int64_t key, uint64_t z, struct part *const *own, size_t nown,
+                               struct part *const *ret_ec, size_t nret_ec);
+void ecdigest_cold_abort(struct eng *db, int64_t key, uint64_t z, bool written);
 void ecdigest_cold_bind(struct eng *db, int64_t key, uint64_t z, struct part *const *own, size_t nown);
 void ecdigest_cold_bind_ex(struct eng *db, int64_t key, uint64_t z, struct part *const *own, size_t nown,
                            struct part *const *ret_ec, size_t nret_ec);
 void ecdigest_cold_rebind(struct eng *db, int64_t key, uint64_t z);
 void ecdigest_cold_rebind_ex(struct eng *db, int64_t key, uint64_t z, const uint8_t *retired, uint32_t nretired);
+/* Leader re-encode (src/eccold.c): young .part sources merged into a single .ec (and any kept settled_ copies of
+ * retired .ec inputs from an earlier leader settle) have no remaining same-stem .ec, so a restart as a follower would
+ * otherwise treat them as unbound R_HOLD copies. prebind writes an unarmed ECDJ_LEADER job before ec_swap_reencode;
+ * matched marks it ECDJ_ARMED|ECDJ_MATCHED|ECDJ_LEADER once MK_DIGEST commits; register attaches the unarmed job in
+ * memory if leader digest fails or is deposed. */
+int ecdigest_leader_reencode_prebind(struct eng *db, int64_t key, uint64_t z, const char (*names)[256], size_t nnames);
+void ecdigest_leader_reencode_register(struct eng *db, int64_t key, uint64_t z, const char (*names)[256],
+                                       size_t nnames);
+void ecdigest_leader_reencode_matched(struct eng *db, int64_t key, uint64_t z, const char (*names)[256], size_t nnames);
 /* eckeep's thread at its start: every digest_* file of the directory to eckeep_add_job; a damaged one is logged and
  * kept (its files stay held) */
 void ecdigest_load_jobs(struct eng *db);

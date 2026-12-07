@@ -3039,8 +3039,255 @@ static void test_reencode(void)
         }
         lclose(&L);
     }
+
+    /* Part H: regression for leader-reencode settled_ leak + follower cold-apply crash/rebind false DIVERGED:
+     *   H1: leader settles 1 .ec part, then re-encodes that .ec + 2 young .part files into 1 .ec (leaving both the
+     *       prior settled_ copy and the young settled_ copies without a same-stem .ec), then restarts as a follower:
+     *       all settled_ copies are bound to an ECDJ_ARMED|ECDJ_MATCHED|ECDJ_LEADER job (never R_HOLD, never returned
+     *       by eckeep_unbound()) and release cleanly with keep_s = 0.
+     *   H2: replica with a stale unbound settled_ file on disk crashes mid-intent (ECAPPLY_CRASH_MID_INTENT) on a
+     *       later MK_COLD: because ecapply_cold pre-writes digest_<key>_<z> before cold_intent, reopen/rebind keeps
+     *       only the COLD's own retired copies and matches MK_DIGEST without DIVERGED.
+     *   H3: leader crashes after MK_DIGEST commits for a mixed (.ec + .part) re-encode and before marking its
+     *       ECDJ_LEADER job matched: reopening as a follower and replaying MK_DIGEST marks it matched without falsely
+     *       re-hashing only the settled_ copies against the full-set MK_DIGEST. */
+    {
+        /* H1 */
+        lt L;
+        rec_reset();
+        if (!start("reencode-ldrmatch", &L))
+            return;
+        CHECK(rows(L.db, L.s[0], 0, 0, 100, 1.0f) == 0);
+        CHECK(eng_optimize(L.db) == 0);
+        CHECK(settle_key(L.db, KEY) == 0);
+        {
+            char s0[8][256];
+            size_t ns0 = retired_names(L.dir, s0, 8);
+            CHECK(ns0 == 1 && eckeep_test_wait(L.db, s0[0], 20000) == ECKEEP_MATCHED);
+        }
+        CHECK(rows(L.db, L.s[0], 0, 100, 100, 101.0f) == 0);
+        CHECK(rows(L.db, L.s[0], 0, 200, 100, 201.0f) == 0);
+        part *ec[8], *plain[8], *sel[16];
+        size_t ne = parts_of(L.db, KEY, ec, 8, true);
+        size_t np = parts_of(L.db, KEY, plain, 8, false);
+        CHECK(ne == 1 && np >= 2);
+        size_t nsel = 0;
+        for (size_t i = 0; i < ne; i++)
+            sel[nsel++] = ec[i];
+        for (size_t i = 0; i < np; i++)
+            sel[nsel++] = plain[i];
+        CHECK(eng_reencode(L.db, KEY, sel, nsel, NULL) == 0);
+        unref_all(ec, ne);
+        unref_all(plain, np);
+        eccold_cut c;
+        eccold_test_last(&c);
+        char jp[PATH_MAX + 64];
+        snprintf(jp, sizeof jp, "%s/digest_%" PRId64 "_%" PRIu64, L.dir, (int64_t)KEY, c.z);
+        long fl = job_flags(jp);
+        CHECK(fl >= 0 && (fl & (ECDJ_ARMED | ECDJ_MATCHED | ECDJ_LEADER)) == (ECDJ_ARMED | ECDJ_MATCHED | ECDJ_LEADER));
+        CHECK(settled_of_key(L.dir) >= (int)(ne + np));
+        lstop(&L);
+
+        rt R = {0};
+        snprintf(R.dir, sizeof R.dir, "%s", L.dir);
+        if (ropen(&L, &R, 0) == 0) {
+            uint64_t end = replica_log_end(R.db);
+            CHECK(replica_apply(R.db, end) == 0);
+            char (*ub)[256] = NULL;
+            CHECK(eckeep_unbound(R.db, KEY, &ub) == 0);
+            free(ub);
+            CHECK(copies_are(&R, ECKEEP_MATCHED, 20000, "reencode-ldrmatch: follower reopen"));
+            CHECK(!atomic_load(&R.db->diverged));
+            rstop(&R);
+            L.set.keep_s = 0;
+            if (ropen(&L, &R, end) == 0) {
+                char names[8][256];
+                size_t nn = retired_names(R.dir, names, 8);
+                bool gone = false;
+                for (int i = 0; i < 200 && !gone; i++) {
+                    if (nn)
+                        (void)eckeep_test_wait(R.db, names[0], 50);
+                    gone = settled_of_key(R.dir) == 0 && access(jp, F_OK) != 0;
+                    if (!gone)
+                        usleep(50000);
+                }
+                CHECK(gone);
+                CHECK(!atomic_load(&R.db->diverged));
+                rstop(&R);
+            } else {
+                CHECK(0);
+            }
+        } else {
+            CHECK(0);
+        }
+        lclose(&L);
+    }
+    {
+        /* H2: stale unbound settled_ file + follower crash mid-intent during MK_COLD */
+        /* First build a valid part file on KEY with different data in a separate scratch db (before start(&L) so
+         * TSDB_TEST_TIER stays pointed at L's chunk stores). */
+        char stale_tmp[PATH_MAX + 64];
+        snprintf(stale_tmp, sizeof stale_tmp, "%s/stale_part_%d.part", S, (int)getpid());
+        {
+            lt S2;
+            rec_reset();
+            if (start("reencode-stale-src", &S2)) {
+                CHECK(rows(S2.db, S2.s[0], 0, 500, 50, 777.0f) == 0);
+                part *sp[4];
+                size_t nsp = parts_of(S2.db, KEY, sp, 4, false);
+                CHECK(nsp >= 1);
+                if (nsp >= 1) {
+                    char srcp[PATH_MAX + 256];
+                    snprintf(srcp, sizeof srcp, "%s/%s", S2.dir, sp[0]->name);
+                    int in_fd = open(srcp, O_RDONLY), out_fd = open(stale_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    CHECK(in_fd >= 0 && out_fd >= 0);
+                    char buf[4096];
+                    ssize_t r;
+                    while (in_fd >= 0 && out_fd >= 0 && (r = read(in_fd, buf, sizeof buf)) > 0)
+                        CHECK(write(out_fd, buf, (size_t)r) == r);
+                    if (in_fd >= 0)
+                        close(in_fd);
+                    if (out_fd >= 0)
+                        close(out_fd);
+                }
+                unref_all(sp, nsp);
+                lstop(&S2);
+                lclose(&S2);
+            }
+        }
+        lt L;
+        rt R;
+        rec_reset();
+        if (!start("reencode-prebind", &L)) {
+            unlink(stale_tmp);
+            return;
+        }
+        make_replica(&L, &R);
+        CHECK(rows(L.db, L.s[0], 0, 0, 100, 1.0f) == 0);
+        CHECK(eng_optimize(L.db) == 0);
+        CHECK(settle_key(L.db, KEY) == 0);
+        uint64_t cpos = L.x.cold_fno, last = LAST;
+        CHECK(cpos > 0 && last > cpos);
+        lstop(&L);
+
+        /* Feed replica through cpos - 1, then plant the stale unbound settled_ file of KEY into R.dir. */
+        if (ropen(&L, &R, 0) == 0) {
+            CHECK(feed(&R, cpos - 1) == 0);
+            rstop(&R);
+        } else {
+            CHECK(0);
+            unlink(stale_tmp);
+            lclose(&L);
+            return;
+        }
+        {
+            char dstp[PATH_MAX + 256];
+            snprintf(dstp, sizeof dstp, "%s/settled_p%" PRId64 "_99999_99999_0.part", R.dir, (int64_t)KEY);
+            int in_fd = open(stale_tmp, O_RDONLY), out_fd = open(dstp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            CHECK(in_fd >= 0 && out_fd >= 0);
+            char buf[4096];
+            ssize_t r;
+            while (in_fd >= 0 && out_fd >= 0 && (r = read(in_fd, buf, sizeof buf)) > 0)
+                CHECK(write(out_fd, buf, (size_t)r) == r);
+            if (in_fd >= 0)
+                close(in_fd);
+            if (out_fd >= 0) {
+                fsync(out_fd);
+                close(out_fd);
+            }
+            unlink(stale_tmp);
+        }
+        fflush(NULL);
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (ropen(&L, &R, cpos - 1) != 0)
+                _exit(2);
+            atomic_store(&ecapply_crash_hook, reenc_intent_exit);
+            (void)replica_apply(R.db, last);
+            _exit(4);
+        }
+        CHECK(child_status(pid) == 99);
+        if (ropen(&L, &R, cpos - 1) == 0) {
+            CHECK(replica_apply(R.db, last) == 0);
+            char names[8][256];
+            size_t nn = retired_names(R.dir, names, 8);
+            bool found_real = false;
+            for (size_t i = 0; i < nn; i++) {
+                if (strstr(names[i], "_99999_99999_"))
+                    continue;
+                found_real = true;
+                CHECK(eckeep_test_wait(R.db, names[i], 20000) == ECKEEP_MATCHED);
+            }
+            CHECK(found_real);
+            CHECK(!atomic_load(&R.db->diverged));
+            CHECK(eng_check(R.db) == 0);
+            CHECK(holds(R.db, L.s[0], 0, 0, 100, 1.0f));
+            rstop(&R);
+        } else {
+            CHECK(0);
+        }
+        lclose(&L);
+    }
+    {
+        /* H3: mixed leader re-encode crashes between MK_DIGEST commit and writing ECDJ_MATCHED -> follower replay */
+        lt L;
+        rec_reset();
+        if (!start("reencode-ldrreplay", &L))
+            return;
+        CHECK(rows(L.db, L.s[0], 0, 0, 200, 1.0f) == 0);
+        CHECK(eng_optimize(L.db) == 0);
+        CHECK(settle_key(L.db, KEY) == 0);
+        {
+            char s0[8][256];
+            size_t ns0 = retired_names(L.dir, s0, 8);
+            CHECK(ns0 == 1 && eckeep_test_wait(L.db, s0[0], 20000) == ECKEEP_MATCHED);
+        }
+        CHECK(rows(L.db, L.s[0], 0, 200, 100, 201.0f) == 0);
+        part *ec[8], *plain[8], *sel[16];
+        size_t ne = parts_of(L.db, KEY, ec, 8, true);
+        size_t np = parts_of(L.db, KEY, plain, 8, false);
+        CHECK(ne == 1 && np >= 1);
+        size_t nsel = 0;
+        for (size_t i = 0; i < ne; i++)
+            sel[nsel++] = ec[i];
+        for (size_t i = 0; i < np; i++)
+            sel[nsel++] = plain[i];
+        CHECK(eng_reencode(L.db, KEY, sel, nsel, NULL) == 0);
+        unref_all(ec, ne);
+        unref_all(plain, np);
+        eccold_cut c;
+        eccold_test_last(&c);
+        char lnames[8][256];
+        size_t nln = retired_names(L.dir, lnames, 8);
+        CHECK(nln >= 2);
+        /* Rewind digest_<KEY>_<c.z> back to unarmed ECDJ_LEADER (as if crashed right after MK_DIGEST committed). */
+        CHECK(ecdigest_leader_reencode_prebind(L.db, KEY, c.z, (const char (*)[256])lnames, nln) == 0);
+        char jp[PATH_MAX + 64];
+        snprintf(jp, sizeof jp, "%s/digest_%" PRId64 "_%" PRIu64, L.dir, (int64_t)KEY, c.z);
+        CHECK(job_flags(jp) == (long)ECDJ_LEADER);
+        lstop(&L);
+
+        rt R = {0};
+        snprintf(R.dir, sizeof R.dir, "%s", L.dir);
+        if (ropen(&L, &R, 0) == 0) {
+            uint64_t end = replica_log_end(R.db);
+            CHECK(replica_apply(R.db, end) == 0);
+            CHECK(replica_applied_end(R.db) == end);
+            long fl = job_flags(jp);
+            CHECK(fl >= 0 &&
+                  (fl & (ECDJ_ARMED | ECDJ_MATCHED | ECDJ_LEADER)) == (ECDJ_ARMED | ECDJ_MATCHED | ECDJ_LEADER));
+            CHECK(copies_are(&R, ECKEEP_MATCHED, 20000, "reencode-ldrreplay"));
+            CHECK(!atomic_load(&R.db->diverged));
+            CHECK(eng_check(R.db) == 0);
+            CHECK(holds(R.db, L.s[0], 0, 0, 300, 1.0f));
+            rstop(&R);
+        } else {
+            CHECK(0);
+        }
+        lclose(&L);
+    }
     printf("  reencode: leader MK_COLD(nretired) + MK_DIGEST + GC floor gate + replica apply + above-Z DIVERGED + "
-           "mid-intent crash + empty output + digest outage gate + retired chunks gone\n");
+           "mid-intent crash + empty output + digest outage gate + retired chunks gone + prebind/leader-reopen\n");
 }
 
 int main(int argc, char **argv)

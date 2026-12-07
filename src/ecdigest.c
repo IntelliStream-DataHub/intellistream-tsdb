@@ -397,8 +397,13 @@ static int leader_digest_ex(eng *db, int64_t key, uint64_t z, part **set, size_t
         ec_diverge(db, key, noids ? oids : NULL, EC_DIV_DIGEST);
         return TSDB_ERR_CORRUPT;
     }
-    if (rc == 0)
+    if (rc == 0) {
         rc = jr_markers_wait(db, last, what);
+        if (rc == 0 && eckeep_active(db)) {
+            eckeep_jobs_load(db);
+            eckeep_supersede(db, key, z);
+        }
+    }
     if (rc == 0 && pos_out)
         *pos_out = last;
     if (rc && rc != TSDB_ERR_INDETERMINATE)
@@ -645,6 +650,80 @@ static void bind_job(eng *db, int64_t key, uint64_t z, char (*names)[256], size_
     ecd_job_free(&j);
 }
 
+static char (*make_cold_names(part *const *own, size_t nown, part *const *ret_ec, size_t nret_ec))[256]
+{
+    size_t total = nown + nret_ec;
+    char (*names)[256] = malloc(total * sizeof *names);
+    if (!names)
+        return NULL;
+    for (size_t i = 0; i < nown; i++)
+        snprintf(names[i], 256, "settled_%s", own[i]->name);
+    for (size_t i = 0; i < nret_ec; i++)
+        snprintf(names[nown + i], 256, "retired_%s", ret_ec[i]->name);
+    return names;
+}
+
+int ecdigest_cold_prebind_ex(eng *db, int64_t key, uint64_t z, part *const *own, size_t nown, part *const *ret_ec,
+                             size_t nret_ec, char *file_out, size_t file_cap)
+{
+    if (file_out && file_cap)
+        file_out[0] = '\0';
+    size_t total = nown + nret_ec;
+    if (!eckeep_active(db) || total == 0)
+        return 0;
+    char (*names)[256] = make_cold_names(own, nown, ret_ec, nret_ec);
+    if (!names)
+        return TSDB_ERR_NOMEM;
+    ecd_job j;
+    memset(&j, 0, sizeof j);
+    j.key = key;
+    j.z = z;
+    job_name(j.file, sizeof j.file, key, z);
+    j.names = names;
+    j.nnames = total;
+    int rc = ecdigest_job_write(db, &j);
+    if (rc == 0 && file_out && file_cap)
+        snprintf(file_out, file_cap, "%s", j.file);
+    ecd_job_free(&j);
+    return rc;
+}
+
+void ecdigest_cold_register_ex(eng *db, int64_t key, uint64_t z, part *const *own, size_t nown, part *const *ret_ec,
+                               size_t nret_ec)
+{
+    size_t total = nown + nret_ec;
+    if (!eckeep_active(db) || total == 0)
+        return;
+    eckeep_jobs_load(db);
+    char (*names)[256] = make_cold_names(own, nown, ret_ec, nret_ec);
+    if (!names) {
+        fprintf(stderr, "tsdb: %s: the retired copies of the COLD at Z %" PRIu64 " (key %" PRId64 ") could not be "
+                        "registered in memory (out of memory): a restart loads their job file\n", db->dir, z, key);
+        return;
+    }
+    ecd_job j;
+    memset(&j, 0, sizeof j);
+    j.key = key;
+    j.z = z;
+    job_name(j.file, sizeof j.file, key, z);
+    j.names = names;
+    j.nnames = total;
+    (void)eckeep_replace_unarmed_job(db, &j);
+    ecd_job_free(&j);
+}
+
+void ecdigest_cold_abort(eng *db, int64_t key, uint64_t z, bool written)
+{
+    if (!eckeep_active(db))
+        return;
+    eckeep_jobs_load(db);
+    char file[64];
+    job_name(file, sizeof file, key, z);
+    bool dropped = eckeep_drop_unarmed_job(db, file);
+    if (written || dropped)
+        ecdigest_job_remove(db, file);
+}
+
 void ecdigest_cold_bind_ex(eng *db, int64_t key, uint64_t z, part *const *own, size_t nown, part *const *ret_ec,
                            size_t nret_ec)
 {
@@ -652,17 +731,91 @@ void ecdigest_cold_bind_ex(eng *db, int64_t key, uint64_t z, part *const *own, s
     if (!eckeep_active(db) || total == 0)
         return;
     eckeep_jobs_load(db);
-    char (*names)[256] = malloc(total * sizeof *names);
+    char (*names)[256] = make_cold_names(own, nown, ret_ec, nret_ec);
     if (!names) {
         fprintf(stderr, "tsdb: %s: the retired copies of the COLD at Z %" PRIu64 " (key %" PRId64 ") have no job file "
                         "(out of memory): a restart holds them unbound\n", db->dir, z, key);
         return;
     }
-    for (size_t i = 0; i < nown; i++)
-        snprintf(names[i], 256, "settled_%s", own[i]->name);
-    for (size_t i = 0; i < nret_ec; i++)
-        snprintf(names[nown + i], 256, "retired_%s", ret_ec[i]->name);
     bind_job(db, key, z, names, total);
+}
+
+static char (*copy_names(const char (*src)[256], size_t n))[256]
+{
+    char (*names)[256] = malloc(n * sizeof *names);
+    if (names)
+        memcpy(names, src, n * sizeof *names);
+    return names;
+}
+
+int ecdigest_leader_reencode_prebind(eng *db, int64_t key, uint64_t z, const char (*names)[256], size_t nnames)
+{
+    if (!eckeep_active(db) || nnames == 0)
+        return 0;
+    char (*copy)[256] = copy_names(names, nnames);
+    if (!copy) {
+        fprintf(stderr, "tsdb: %s: the leader re-encode job for key %" PRId64 " Z %" PRIu64 " was not written "
+                        "(out of memory)\n", db->dir, key, z);
+        return TSDB_ERR_NOMEM;
+    }
+    ecd_job j;
+    memset(&j, 0, sizeof j);
+    j.key = key;
+    j.z = z;
+    j.flags = ECDJ_LEADER;
+    job_name(j.file, sizeof j.file, key, z);
+    j.names = copy;
+    j.nnames = nnames;
+    int rc = ecdigest_job_write(db, &j);
+    ecd_job_free(&j);
+    return rc;
+}
+
+void ecdigest_leader_reencode_register(eng *db, int64_t key, uint64_t z, const char (*names)[256], size_t nnames)
+{
+    if (!eckeep_active(db) || nnames == 0)
+        return;
+    eckeep_jobs_load(db);
+    char (*copy)[256] = copy_names(names, nnames);
+    if (!copy) {
+        fprintf(stderr, "tsdb: %s: the leader re-encode job for key %" PRId64 " Z %" PRIu64 " could not be registered "
+                        "(out of memory): a restart loads its job file\n", db->dir, key, z);
+        return;
+    }
+    ecd_job j;
+    memset(&j, 0, sizeof j);
+    j.key = key;
+    j.z = z;
+    j.flags = ECDJ_LEADER;
+    job_name(j.file, sizeof j.file, key, z);
+    j.names = copy;
+    j.nnames = nnames;
+    (void)eckeep_replace_unarmed_job(db, &j);
+    ecd_job_free(&j);
+}
+
+void ecdigest_leader_reencode_matched(eng *db, int64_t key, uint64_t z, const char (*names)[256], size_t nnames)
+{
+    if (!eckeep_active(db) || nnames == 0)
+        return;
+    eckeep_jobs_load(db);
+    char (*copy)[256] = copy_names(names, nnames);
+    if (!copy) {
+        fprintf(stderr, "tsdb: %s: the leader re-encode job for key %" PRId64 " Z %" PRIu64 " could not be marked "
+                        "matched (out of memory)\n", db->dir, key, z);
+        return;
+    }
+    ecd_job j;
+    memset(&j, 0, sizeof j);
+    j.key = key;
+    j.z = z;
+    j.flags = ECDJ_ARMED | ECDJ_MATCHED | ECDJ_LEADER;
+    job_name(j.file, sizeof j.file, key, z);
+    j.names = copy;
+    j.nnames = nnames;
+    if (ecdigest_job_write(db, &j) == 0)
+        (void)eckeep_add_job(db, &j);
+    ecd_job_free(&j);
 }
 
 void ecdigest_cold_bind(eng *db, int64_t key, uint64_t z, part *const *own, size_t nown)
@@ -733,6 +886,20 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
         free(j.names);
         eckeep_supersede(db, d->key, d->z);
         return 0;
+    }
+    if (rc == ECD_LEADER) {
+        /* This node ran this re-encode as leader and verified in_set == out_set before appending MK_DIGEST, then
+         * crashed before marking its job file ECDJ_MATCHED. Since MK_DIGEST committed, mark it matched now. */
+        j.flags |= ECDJ_MATCHED | ECDJ_LEADER;
+        rc = ecdigest_job_write(db, &j);
+        if (rc) {
+            ecd_job_free(&j);
+            eckeep_supersede(db, d->key, d->z);
+            return eng_check(db) ? eng_check(db) : 0;
+        }
+        rc = eckeep_add_job(db, &j);
+        eckeep_supersede(db, d->key, d->z);
+        return rc;
     }
     part **set = NULL;
     size_t got = 0;

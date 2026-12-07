@@ -967,6 +967,19 @@ int eckeep_job_names(eng *db, const char *file, int64_t key, char (**names)[256]
     size_t c = 0;
     if (x && (x->j.flags & ECDJ_ARMED))
         rc = ECD_ARMED;
+    else if (x && (x->j.flags & ECDJ_LEADER)) {
+        if (x->j.nnames == 0)
+            rc = TSDB_ERR_NOTFOUND;
+        else if (!(*names = malloc(x->j.nnames * sizeof **names)))
+            rc = TSDB_ERR_NOMEM;
+        else {
+            memcpy(*names, x->j.names, x->j.nnames * sizeof **names);
+            *n = x->j.nnames;
+            rc = ECD_LEADER;
+        }
+        pthread_mutex_unlock(&k->mu);
+        return rc;
+    }
     if (rc == 0 && ecdigest_mutant != ECDIGEST_MUT_ANYZ) {
         /* Use the job's own bound file list (settled_*.part and, for R10 re-encodes, retired_*.ec) so pure-.ec
          * re-encodes and mixed re-encodes both arm their full retired set. */
@@ -1070,7 +1083,7 @@ uint64_t eckeep_copies_undigested(eng *db)
     return n;
 }
 
-int eckeep_add_job(eng *db, ecd_job *j)
+static int add_job(eng *db, ecd_job *j, bool replace_unarmed)
 {
     struct eckeep_eng *k = keep_of(db);
     if (!k) {
@@ -1080,16 +1093,22 @@ int eckeep_add_job(eng *db, ecd_job *j)
     pthread_mutex_lock(&k->mu);
     int rc = 0;
     kjob *x = find_job(k, j->file);
-    if (x && (x->busy || (x->j.flags & ECDJ_ARMED) || !(j->flags & ECDJ_ARMED))) {
-        ecd_job_free(j); /* known: only an unarmed job is replaced, by its armed form */
+    if (x && (x->busy || (x->j.flags & ECDJ_ARMED) || (!replace_unarmed && !(j->flags & ECDJ_ARMED)))) {
+        ecd_job_free(j); /* known: only an unarmed job is replaced, by its armed form (or on explicit re-prebind) */
     } else if (!x && k->nj == k->capj && !realloc_jobs(k)) {
         ecd_job_free(j);
         rc = TSDB_ERR_NOMEM; /* the job file is durable: the next open finds it */
     } else {
-        if (x)
+        if (x) {
+            if (replace_unarmed) {
+                for (size_t i = 0; i < k->n; i++)
+                    if (strcmp(k->e[i].job, x->j.file) == 0)
+                        k->e[i].job[0] = '\0';
+            }
             ecd_job_free(&x->j);
-        else
+        } else {
             x = &k->jobs[k->nj++];
+        }
         memset(x, 0, sizeof *x);
         x->j = *j;
         x->backoff = RETRY_MIN_MS;
@@ -1105,7 +1124,7 @@ int eckeep_add_job(eng *db, ecd_job *j)
                 e->key = j->key;
                 e->z = j->z;
                 snprintf(e->job, sizeof e->job, "%s", j->file);
-                if (x->status != ECKEEP_PENDING) {
+                if (x->status != ECKEEP_PENDING && e->status != ECKEEP_DIVERGED) {
                     e->status = x->status;
                     e->deadline = deadline;
                 }
@@ -1118,6 +1137,30 @@ int eckeep_add_job(eng *db, ecd_job *j)
     }
     pthread_mutex_unlock(&k->mu);
     return rc;
+}
+
+int eckeep_add_job(eng *db, ecd_job *j) { return add_job(db, j, false); }
+
+int eckeep_replace_unarmed_job(eng *db, ecd_job *j) { return add_job(db, j, true); }
+
+bool eckeep_drop_unarmed_job(eng *db, const char *file)
+{
+    struct eckeep_eng *k = keep_of(db);
+    if (!k)
+        return false;
+    bool dropped = false;
+    pthread_mutex_lock(&k->mu);
+    kjob *x = find_job(k, file);
+    if (x && !x->busy && !(x->j.flags & ECDJ_ARMED)) {
+        for (size_t i = 0; i < k->n; i++)
+            if (strcmp(k->e[i].job, x->j.file) == 0)
+                k->e[i].job[0] = '\0';
+        ecd_job_free(&x->j);
+        *x = k->jobs[--k->nj];
+        dropped = true;
+    }
+    pthread_mutex_unlock(&k->mu);
+    return dropped;
 }
 
 static void held(eng *db, part *const *in, size_t n, bool bound, int64_t key, uint64_t z)
@@ -1160,6 +1203,19 @@ int eckeep_status(eng *db, const char *name)
     int st = e ? e->status : TSDB_ERR_NOTFOUND;
     pthread_mutex_unlock(&k->mu);
     return st;
+}
+
+bool eckeep_claimable_leader(eng *db, const char *name)
+{
+    struct eckeep_eng *k = keep_of(db);
+    if (!k)
+        return false;
+    pthread_mutex_lock(&k->mu);
+    kent *e = find(k, name);
+    bool ok = e && !e->busy && !e->job[0] &&
+              (e->status == ECKEEP_MATCHED || e->status == ECKEEP_ORPHAN || e->status == ECKEEP_ROT);
+    pthread_mutex_unlock(&k->mu);
+    return ok;
 }
 
 static bool pending_of(eng *db, int64_t key, bool any)

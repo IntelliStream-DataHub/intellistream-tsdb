@@ -1019,9 +1019,9 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     memset(&rec, 0, sizeof rec);
     bool have_rec = false, put_unindexed = false, put_counted = false;
     part **y = NULL, **part_srcs = NULL;
-    size_t ny = 0, npart_srcs = 0, nret = 0;
+    size_t ny = 0, npart_srcs = 0, nret = 0, nldr_settled = 0;
     uint8_t (*ret_oids)[16] = NULL;
-    char (*pin_names)[256] = NULL;
+    char (*pin_names)[256] = NULL, (*ldr_settled)[256] = NULL;
     bool gated = false;
     lw_fence f;
     memset(&f, 0, sizeof f);
@@ -1104,9 +1104,10 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
 
     /* 4. Collect Y, retired oids, and post-swap filenames under db->lock. */
     pin_names = calloc(np, sizeof *pin_names);
+    ldr_settled = calloc(np, sizeof *ldr_settled);
     ret_oids = calloc(np, sizeof *ret_oids);
     part_srcs = calloc(np, sizeof *part_srcs);
-    if (!pin_names || !ret_oids || !part_srcs) {
+    if (!pin_names || !ldr_settled || !ret_oids || !part_srcs) {
         rc = TSDB_ERR_NOMEM;
         goto out;
     }
@@ -1150,6 +1151,23 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
         snprintf(cut.y[i], sizeof cut.y[i], "%.63s", y[i]->name);
     if (rc)
         goto out;
+    /* Collect all settled_*.part files that will have no same-stem .ec after ec_swap_reencode: the young .part
+     * inputs themselves, plus any kept settled_ copies from earlier 1-to-1 leader settles of the retired .ec inputs. */
+    for (size_t i = 0; i < np; i++) {
+        if (ec_retired_name(pin_names[i])) {
+            const char *ec_base = pin_names[i] + 8; /* "retired_" -> "p<K>_...ec" */
+            size_t el = strlen(ec_base);
+            if (el > 3 && strcmp(ec_base + el - 3, ".ec") == 0) {
+                char sname[256];
+                int sn = snprintf(sname, sizeof sname, "settled_%.*s.part", (int)(el - 3), ec_base);
+                if (sn > 0 && (size_t)sn < sizeof sname && faccessat(db->dirfd, sname, F_OK, 0) == 0 &&
+                    eckeep_claimable_leader(db, sname))
+                    snprintf(ldr_settled[nldr_settled++], 256, "%s", sname);
+            }
+        } else {
+            snprintf(ldr_settled[nldr_settled++], 256, "%s", pin_names[i]);
+        }
+    }
     step(db, ECCOLD_STEP_CUT);
 
     /* 5. Index the new .ec file with ppos = Z and stripe_version, then append/commit MK_COLD with retired oids. */
@@ -1217,7 +1235,15 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     }
     step(db, ECCOLD_STEP_MARKER);
 
-    /* 6. Leader swap (ec_swap_reencode records PPOS, RSTATE doing/done, and retires old .ec with need_digest). */
+    /* 6. Leader swap (ec_swap_reencode records PPOS, RSTATE doing/done, and retires old .ec with need_digest).
+     *    Write an unarmed ECDJ_LEADER job BEFORE the swap for all settled_ copies that will have no same-stem .ec
+     *    after the swap so a restart as a follower never sees them as unbound R_HOLD copies. */
+    if (nldr_settled) {
+        int jrc = ecdigest_leader_reencode_prebind(db, key, cut.z, (const char (*)[256])ldr_settled, nldr_settled);
+        if (jrc != 0)
+            fprintf(stderr, "tsdb: %s: re-encode: key %" PRId64 " Z %" PRIu64 ": pre-swap leader digest job failed (%d)\n",
+                    db->dir, key, cut.z, jrc);
+    }
     struct eccold cur = {.pos = pos, .z = cut.z, .key = key};
     db->cold = &cur;
     rc = ec_swap_reencode(db, pin, np, out);
@@ -1298,13 +1324,24 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
                 if (nret > 0)
                     ecgc_digest_matched(db, ret_oids, nret, digest_pos);
                 if (npart_srcs)
-                    eckeep_swapped(db, part_srcs, npart_srcs);
+                    eckeep_retired(db, part_srcs, npart_srcs, key, cut.z);
+                if (nldr_settled)
+                    ecdigest_leader_reencode_matched(db, key, cut.z, (const char (*)[256])ldr_settled, nldr_settled);
+            } else {
+                if (npart_srcs)
+                    eckeep_retired(db, part_srcs, npart_srcs, key, cut.z);
+                if (nldr_settled)
+                    ecdigest_leader_reencode_register(db, key, cut.z, (const char (*)[256])ldr_settled, nldr_settled);
             }
         } else {
             fprintf(stderr, "tsdb: %s: re-encode: key %" PRId64 ": retired copy could not be reopened for digest (%d); "
                             "retired objects and sources stay held\n", db->dir, key, drc);
             for (size_t i = 0; i < n_opened; i++)
                 part_unref(in_set[i]);
+            if (npart_srcs)
+                eckeep_retired(db, part_srcs, npart_srcs, key, cut.z);
+            if (nldr_settled)
+                ecdigest_leader_reencode_register(db, key, cut.z, (const char (*)[256])ldr_settled, nldr_settled);
         }
         free(in_set);
         free(out_set);
@@ -1331,6 +1368,7 @@ out:
         part_unref(part_srcs[i]);
     free(part_srcs);
     free(pin_names);
+    free(ldr_settled);
     free(ret_oids);
     if (merged) {
         if (merged->pending)

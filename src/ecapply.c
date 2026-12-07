@@ -496,7 +496,7 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
     size_t nown = 0, nret_ec = 0, above = 0;
     const char *above_name = NULL;
     int state = CS_APPLY;
-    bool renamed = false, written = false;
+    bool renamed = false, written = false, job_written = false;
     lt_sec lsec;
     lt_begin(db, &lsec);
     pthread_mutex_lock(&db->lock);
@@ -546,8 +546,15 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
     }
     if (rc == 0 && state == CS_APPLY) {
         size_t ntot = n + nown + nret_ec;
-        rc = cold_intent(db, intent, ord, n, own, nown, ret_ec, nret_ec);
-        written = rc == 0;
+        if (nown || nret_ec) {
+            char jfile[64];
+            rc = ecdigest_cold_prebind_ex(db, c->key, c->z, own, nown, ret_ec, nret_ec, jfile, sizeof jfile);
+            job_written = rc == 0 && jfile[0] != '\0';
+        }
+        if (rc == 0) {
+            rc = cold_intent(db, intent, ord, n, own, nown, ret_ec, nret_ec);
+            written = rc == 0;
+        }
         if (rc == 0 && ecapply_mutant != ECAPPLY_MUT_V5NODIRSYNC &&
             eng_sync_dir(db, "fsync of the directory after writing a cold apply's intent") != 0)
             rc = TSDB_ERR_IO; /* the engine failed; the intent's name is the commit: the next open decides */
@@ -640,8 +647,14 @@ static int cold_apply(struct eng *db, uint64_t pos, const mk_cold *c)
     cf_free(db, f, n, written && !renamed);
     if (renamed && nown)
         eckeep_retired(db, own, nown, c->key, c->z); /* held until the MK_DIGEST of (key, Z) matched (r8j) */
-    if (renamed && (nown || nret_ec))
-        ecdigest_cold_bind_ex(db, c->key, c->z, own, nown, ret_ec, nret_ec); /* durable before RSTATE's done */
+    if (renamed && (nown || nret_ec)) {
+        if (job_written)
+            ecdigest_cold_register_ex(db, c->key, c->z, own, nown, ret_ec, nret_ec);
+        else
+            ecdigest_cold_bind_ex(db, c->key, c->z, own, nown, ret_ec, nret_ec);
+    } else if (!written) {
+        ecdigest_cold_abort(db, c->key, c->z, job_written);
+    }
     for (size_t i = 0; i < nown; i++)
         part_unref(own[i]);
     for (size_t i = 0; i < nret_ec; i++)

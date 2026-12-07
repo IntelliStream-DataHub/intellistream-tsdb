@@ -67,8 +67,12 @@ size_t eckeep_unbound(eng *db, int64_t key, char (**names)[256]);
 void eckeep_supersede(eng *db, int64_t key, uint64_t z);
 uint64_t eckeep_copies_undigested(eng *db);
 /* a durable job (src/ecdigest.c) for the thread; takes *j (emptied); a job of that file already known is dropped
- * unless it is unarmed and j is its armed form */
+ * unless it is unarmed and j is its armed form (replace_unarmed also replaces an existing unarmed entry, used by
+ * ecapply_cold on retry after a pre-intent crash). drop_unarmed removes a non-busy unarmed entry and returns true if
+ * one existed. */
 int eckeep_add_job(eng *db, struct ecd_job *j);
+int eckeep_replace_unarmed_job(eng *db, struct ecd_job *j);
+bool eckeep_drop_unarmed_job(eng *db, const char *file);
 /* kept copies counted lost (D25: a copy that fails its checksums while its object matches) */
 uint64_t eckeep_copies_lost(eng *db);
 void eckeep_note_lost(eng *db, size_t n);
@@ -83,6 +87,9 @@ void eckeep_eng_close(eng *db);
 enum { ECKEEP_PENDING = 0, ECKEEP_MATCHED, ECKEEP_DIVERGED, ECKEEP_ORPHAN, ECKEEP_ROT };
 /* The state of settled_ file `name`, or TSDB_ERR_NOTFOUND (not held: released, or never seen). */
 int eckeep_status(eng *db, const char *name);
+/* True if settled_ file `name` is already verified/terminal (MATCHED/ORPHAN/ROT), not busy, and not bound to a
+ * digest job (safe for eccold_reencode to claim when its same-stem .ec is retired). */
+bool eckeep_claimable_leader(eng *db, const char *name);
 /* R10 (src/ecpolicy.c): whether `key` has any settled_ file or digest job still ECKEEP_PENDING (or busy). Safe to
  * call under db->lock (k->mu is a leaf). */
 bool eckeep_key_pending(eng *db, int64_t key);
