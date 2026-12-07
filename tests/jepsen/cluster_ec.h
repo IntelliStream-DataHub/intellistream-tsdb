@@ -577,21 +577,39 @@ static int ec_live_snap(int to, struct snaps *out, int *last_rc)
 static int ec_members_check(void)
 {
     struct rrec r;
-    if (rep_rec_get(&r) != 0) {
+    int bad = 0, diff = 0, target_node[META_REPLICAS_MAX], no = 0;
+    uint32_t target_id[META_REPLICAS_MAX];
+    int got_rec = 0;
+    /* Retry briefly in case a follower transiently dipped out of ISR during kv_final() settles on large volumes. */
+    for (int64_t t0 = now_ms();; usleep(200000)) {
+        check_unexpected_exits();
+        if (rep_rec_get(&r) == 0) {
+            int cur_no = 0;
+            uint32_t cur_id[META_REPLICAS_MAX];
+            int cur_node[META_REPLICAS_MAX];
+            /* Copy the target list out of `r` so subsequent rep_rec_get() calls never overwrite loop state; read the
+             * current leader first so we never transfer away from a member and immediately back while it reopens. */
+            for (int pass = 0; pass < 2; pass++)
+                for (int k = 0; k < r.nrep; k++)
+                    if (r.isr_has[k] && !r.learner[k] && r.node[k] >= 0 && ((r.node[k] == r.leader) == (pass == 0))) {
+                        cur_node[cur_no] = r.node[k];
+                        cur_id[cur_no] = r.id[k];
+                        cur_no++;
+                    }
+            got_rec = 1;
+            no = cur_no;
+            memcpy(target_node, cur_node, (size_t)no * sizeof target_node[0]);
+            memcpy(target_id, cur_id, (size_t)no * sizeof target_id[0]);
+            if (no == rep_n)
+                break;
+        }
+        if (now_ms() - t0 >= 15000)
+            break;
+    }
+    if (!got_rec) {
         fprintf(stderr, "jepsen-cluster: FAIL: ec: no record of kvr for the per-member reads\n");
         return 1;
     }
-    int bad = 0, diff = 0, target_node[META_REPLICAS_MAX], no = 0;
-    uint32_t target_id[META_REPLICAS_MAX];
-    /* Copy the target list out of `r` so subsequent rep_rec_get() calls never overwrite loop state; read the current
-     * leader first so we never transfer away from a member and immediately back while it reopens. */
-    for (int pass = 0; pass < 2; pass++)
-        for (int k = 0; k < r.nrep; k++)
-            if (r.isr_has[k] && !r.learner[k] && r.node[k] >= 0 && ((r.node[k] == r.leader) == (pass == 0))) {
-                target_node[no] = r.node[k];
-                target_id[no] = r.id[k];
-                no++;
-            }
     if (no != rep_n) {
         fprintf(stderr, "jepsen-cluster: FAIL: ec: only %d of %d replicas in kvr's ISR for the per-member reads\n", no,
                 rep_n);

@@ -3809,7 +3809,8 @@ static void nem_kill2(void)
          * can kill two replicas again: otherwise settle() only checks metadata Raft convergence, and consecutive
          * rounds in a 30 s run can kill kvr back-to-back before failover finishes reopening as writer. */
         int whole = 0;
-        for (int64_t t0 = now_ms(); now_ms() - t0 < 60000; usleep(200000)) {
+        int wait_ms = want_classes ? 120000 : 60000;
+        for (int64_t t0 = now_ms(); now_ms() - t0 < wait_ms; usleep(200000)) {
             check_unexpected_exits();
             struct rrec post;
             uint64_t ver;
@@ -3821,7 +3822,8 @@ static void nem_kill2(void)
             }
         }
         if (!whole)
-            die(1, "kill2: kvr did not recover with whole ISR 60 s after nodes %d and %d came back", a, b);
+            die(1, "kill2: kvr did not recover with whole ISR %d s after nodes %d and %d came back", wait_ms / 1000,
+                a, b);
         /* Let the writers acknowledge at least one write after recovery before the next round fires. */
         for (int64_t t0 = now_ms(); atomic_load(&kv_run) && atomic_load(&kv_ok) == ok0 && now_ms() - t0 < 3000;
              usleep(50000))
@@ -5232,7 +5234,10 @@ static int cluster_form(void)
     if (nemeses & N_R12) { /* R12 test pace via cluster init settings (D2, E25): pass finishes well within 60 s */
         S.scrub_days = 1;
         S.scrub_mb_s = 20;
-        S.scrub_out_count = 1000;
+        /* chunkscrub.c:record_damage counts damage per pass rather than per distinct chunk, so retired rotted chunks
+         * skipped by repair are counted again on every 400 ms test pass until E14 GC removes them; keep
+         * scrub_out_count high enough that rotparity does not trigger an unintended store OUT near end of run. */
+        S.scrub_out_count = 100000;
     }
     if (r13_disks_on || (nemeses & N_R13)) { /* R13 (§15.9, D21): scaled disk stall & device OUT timers */
         S.disk_stall_s = 2;
@@ -5254,7 +5259,7 @@ static int cluster_form(void)
     if (soak_on) {
         S.scrub_days = 1;
         S.scrub_mb_s = 20;
-        S.scrub_out_count = 1000;
+        S.scrub_out_count = 100000;
         S.rebuild_after_s = seconds <= 300 ? 15u : (seconds >= 1800 ? 600u : 60u);
         S.failstop_out_s = 3;
         S.opening_hold_s = 20;

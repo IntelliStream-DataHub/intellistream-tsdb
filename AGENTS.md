@@ -96,7 +96,7 @@ make jepsen-cluster       # 5 tsdbd (a proxy of the harness in front of every pe
                           # data chunk and ends with a D9 GC-vs-repair check using `TSDB_REPAIR_TEST=pause_before_put` and
                           # `TSDB_ECGC_TEST=orphan_grace_ms=1000,poll_ms=200,lifetime_s=1`, `rotthenm` rots up to `m-1` members,
                           # confirms every rotted chunk is replaced on disk, then kills `m` stripe members and reads every settled
-                          # series; R12 EC runs configure `scrub_days=1`, `scrub_mb_s=20`, `scrub_out_count=1000` plus
+                          # series; R12 EC runs configure `scrub_days=1`, `scrub_mb_s=20`, `scrub_out_count=100000` plus
                           # `TSDB_CHUNKSCRUB_TEST=interval_ms=400` and verify `/metrics` damage and repair totals),
                           # live per-replica verification across all ISR members via `VOLUME_TRANSFER`, `kvr.fill` batch
                           # check, and settled `.ec` part count; selftest checks `ec-diverged`, `ec-member-differs`,

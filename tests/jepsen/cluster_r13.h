@@ -1088,6 +1088,43 @@ static void nem_r13_diskloss(void)
     }
 }
 
+/* Parse reconcile completion lines for `vol` on `node` written since `off` (format in server/sreconcile.c:
+ * "tsdbd: reconcile: volume V pos P version X: complete (N/M missing filled, B bytes, ...)").
+ * Returns 1 if any line refilled missing live chunks (N > 0 or B > 0), 0 otherwise. */
+static int r13_reconcile_filled_since(int node, long off, uint32_t vol, uint64_t *filled_out, uint64_t *bytes_out)
+{
+    if (filled_out)
+        *filled_out = 0;
+    if (bytes_out)
+        *bytes_out = 0;
+    FILE *f = fopen(nodes[node].log, "r");
+    if (!f)
+        return 0;
+    char pfx[64], line[4096];
+    snprintf(pfx, sizeof pfx, "tsdbd: reconcile: volume %" PRIu32 " ", vol);
+    uint64_t tot_filled = 0, tot_bytes = 0;
+    if (fseek(f, off, SEEK_SET) == 0) {
+        while (fgets(line, sizeof line, f)) {
+            if (!strstr(line, pfx))
+                continue;
+            const char *cp = strstr(line, ": complete (");
+            if (!cp)
+                continue;
+            unsigned long long n_done = 0, n_tot = 0, n_bytes = 0;
+            if (sscanf(cp, ": complete (%llu/%llu missing filled, %llu bytes,", &n_done, &n_tot, &n_bytes) == 3) {
+                tot_filled += (uint64_t)n_done;
+                tot_bytes += (uint64_t)n_bytes;
+            }
+        }
+    }
+    fclose(f);
+    if (filled_out)
+        *filled_out = tot_filled;
+    if (bytes_out)
+        *bytes_out = tot_bytes;
+    return (tot_filled > 0 || tot_bytes > 0) ? 1 : 0;
+}
+
 /* 4. diskback (§15.9): a disk away (hung) and back within rebuild_after_s; verifies it stays META_STORE_DOWN
  * (never META_STORE_OUT) and attaches cleanly back to META_STORE_UP with 0 rebuild. */
 static void nem_diskback(void)
@@ -1210,11 +1247,21 @@ static void nem_diskback(void)
                 nodes[target].disks[hd].hex);
 
         int chunks_post = r13_count_chunks_in_disk(nodes[target].disks[hd].path, rep_number);
-        if (chunks_post < chunks_pre) {
+        uint64_t rec_filled = 0, rec_bytes = 0;
+        /* Verify directly that reconcile refilled 0 missing live chunks across the return (clean attach, 0 rebuild).
+         * Retired chunks unlinked by E14 orphan GC can shrink total on-disk files without losing any live chunk. */
+        if (r13_reconcile_filled_since(target, loff, rep_number, &rec_filled, &rec_bytes)) {
             r13_diskback_rebuilds++;
-            die(1, "r13: diskback(hdd): node %d HDD chunks shrank across return (%d -> %d)", target, chunks_pre,
+            die(1, "r13: diskback(hdd): node %d HDD rebuilt %" PRIu64 " missing chunk(s) (%" PRIu64
+                " bytes) across return (chunks %d -> %d)", target, rec_filled, rec_bytes, chunks_pre, chunks_post);
+        }
+        if (chunks_pre > 0 && chunks_post == 0) {
+            r13_diskback_rebuilds++;
+            die(1, "r13: diskback(hdd): node %d HDD chunks wiped across return (%d -> %d)", target, chunks_pre,
                 chunks_post);
         }
+        ev("r13: diskback(hdd): node %d HDD returned UP with 0 chunks rebuilt (chunks %d -> %d)", target, chunks_pre,
+           chunks_post);
         if (!log_has_since(target, loff, "attached as REPLACING", NULL) &&
             !log_has_since(target, loff, "reconciled and promoted REPLACING -> UP", NULL))
             ev("r13: diskback(hdd): note: node %d HDD returned UP without REPLACING log (no chunks?)", target);
