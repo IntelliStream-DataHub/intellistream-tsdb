@@ -7,10 +7,12 @@ groups:
       - alert: TsdbTierFull7d
         expr: |
           (
-            deriv(tsdb_tier_bytes{use="used"}[1d]) > 0
-            and
-            predict_linear(tsdb_tier_bytes{use="used"}[1d], 7 * 86400)
-              >= ignoring(use) (0.95 * tsdb_tier_bytes{use="total"})
+            (
+              predict_linear(tsdb_tier_bytes{use="used"}[1d], 7 * 86400)
+                >= ignoring(use) (0.95 * tsdb_tier_bytes{use="total"})
+            )
+            and ignoring(use)
+            (deriv(tsdb_tier_bytes{use="used"}[1d]) > 0)
           )
           or
           (

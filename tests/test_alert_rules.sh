@@ -48,6 +48,7 @@ trap 'rm -rf "$tmp"' EXIT
 # Store 0: 100 GiB total (100000000000 B), growing 5 GiB/day from 70 GiB -> reaches 95 GiB in 5 days (< 7d) -> FIRES.
 # Store 1: 100 GiB total, growing 0.5 GiB/day from 50 GiB -> reaches 95 GiB in 90 days (> 7d) -> QUIET.
 # Store 2: 100 GiB total, flat at 96 GiB (>= 95%) -> FIRES even with 0 slope.
+# Store 3: 100 GiB total, growing 0.5 GiB/day from 95 GiB (both branches match) -> FIRES once (no duplicate).
 cat > "$tmp/test.yml" <<EOF
 rule_files:
   - $(pwd)/$RULES
@@ -55,36 +56,40 @@ rule_files:
 evaluation_interval: 5m
 
 tests:
-  - interval: 1h
+  - interval: 5m
     input_series:
       - series: 'tsdb_tier_bytes{store="0",use="total"}'
-        values: '100000000000x30'
+        values: '100000000000x360'
       - series: 'tsdb_tier_bytes{store="0",use="used"}'
-        values: '70000000000+208333333x30'
+        values: '70000000000+17361111x360'
       - series: 'tsdb_tier_bytes{store="1",use="total"}'
-        values: '100000000000x30'
+        values: '100000000000x360'
       - series: 'tsdb_tier_bytes{store="1",use="used"}'
-        values: '50000000000+20833333x30'
+        values: '50000000000+1736111x360'
       - series: 'tsdb_tier_bytes{store="2",use="total"}'
-        values: '100000000000x30'
+        values: '100000000000x360'
       - series: 'tsdb_tier_bytes{store="2",use="used"}'
-        values: '96000000000x30'
+        values: '96000000000x360'
+      - series: 'tsdb_tier_bytes{store="3",use="total"}'
+        values: '100000000000x360'
+      - series: 'tsdb_tier_bytes{store="3",use="used"}'
+        values: '95000000000+1736111x360'
       - series: 'tsdb_tier_store_state{store="0"}'
-        values: '0x30'
+        values: '0x360'
       - series: 'tsdb_tier_store_state{store="1"}'
-        values: '0x20 4x10'
+        values: '0x240 4x120'
       - series: 'tsdb_tier_store_state{store="2"}'
-        values: '5x30'
+        values: '5x360'
       - series: 'tsdb_volume_full{volume="0"}'
-        values: '0x24 1x6'
+        values: '0x288 1x72'
       - series: 'tsdb_volume_full{volume="1"}'
-        values: '0x30'
+        values: '0x360'
       - series: 'tsdb_tier_scrub_unrepairable_total{store="0"}'
-        values: '0x24 1x6'
+        values: '0x288 1x72'
       - series: 'tsdb_tier_scrub_unrepairable_total{store="1"}'
-        values: '0x30'
+        values: '0x360'
       - series: 'tsdb_tier_scrub_oldest_age_seconds'
-        values: '2500000x30'
+        values: '2500000x360'
 
     alert_rule_test:
       - eval_time: 26h
@@ -93,17 +98,21 @@ tests:
           - exp_labels:
               severity: warning
               store: "0"
-              use: used
             exp_annotations:
               summary: "tsdb tier store 0 projected to reach 95% put cap within 7 days"
               description: "Tier store 0 is projected from its 1-day growth slope to reach the 95% chunk-put cap within 7 days (or is already at or above 95%). Settles wait above 95%, causing young data on the fast disk to fill towards young_high_pct (FULL). Add tier storage or adjust retention before inserts are refused."
           - exp_labels:
               severity: warning
               store: "2"
-              use: used
             exp_annotations:
               summary: "tsdb tier store 2 projected to reach 95% put cap within 7 days"
               description: "Tier store 2 is projected from its 1-day growth slope to reach the 95% chunk-put cap within 7 days (or is already at or above 95%). Settles wait above 95%, causing young data on the fast disk to fill towards young_high_pct (FULL). Add tier storage or adjust retention before inserts are refused."
+          - exp_labels:
+              severity: warning
+              store: "3"
+            exp_annotations:
+              summary: "tsdb tier store 3 projected to reach 95% put cap within 7 days"
+              description: "Tier store 3 is projected from its 1-day growth slope to reach the 95% chunk-put cap within 7 days (or is already at or above 95%). Settles wait above 95%, causing young data on the fast disk to fill towards young_high_pct (FULL). Add tier storage or adjust retention before inserts are refused."
 
       - eval_time: 22h
         alertname: TsdbTierStoreDown
