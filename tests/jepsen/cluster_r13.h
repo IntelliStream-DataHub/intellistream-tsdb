@@ -653,6 +653,30 @@ static int r13_node_stripe_pos(uint32_t nid, uint32_t vnum)
     return -1;
 }
 
+static uint64_t r13_stripe_version(uint32_t vnum)
+{
+    uint64_t best = 0;
+    for (int i = 0; i < nn; i++) {
+        if (nodes[i].dead_for_good)
+            continue;
+        pid_t pid;
+        node_snap(i, &pid, NULL, NULL);
+        struct view v;
+        if (pid <= 0 || node_paused(i) || view_get(i, &v, 2000) != 0)
+            continue;
+        for (uint32_t k = 0; k < v.m.nvolumes; k++) {
+            const struct meta_volume *mv = &v.m.volumes[k];
+            if (mv->number == vnum && mv->redundancy == META_RED_EC) {
+                if (mv->stripe_version > best)
+                    best = mv->stripe_version;
+                break;
+            }
+        }
+        view_free(&v);
+    }
+    return best;
+}
+
 static int r13_stripe_pos_whole(uint32_t vnum, int pos)
 {
     if (pos < 0 || pos >= META_STRIPE_MAX)
@@ -1088,41 +1112,49 @@ static void nem_r13_diskloss(void)
     }
 }
 
-/* Parse reconcile completion lines for `vol` on `node` written since `off` (format in server/sreconcile.c:
- * "tsdbd: reconcile: volume V pos P version X: complete (N/M missing filled, B bytes, ...)").
- * Returns 1 if any line refilled missing live chunks (N > 0 or B > 0), 0 otherwise. */
-static int r13_reconcile_filled_since(int node, long off, uint32_t vol, uint64_t *filled_out, uint64_t *bytes_out)
+struct r13_chunk_ino {
+    char name[80];
+    ino_t ino;
+};
+
+/* Snapshot (name, st_ino) for every o*.chunk file in <disk_path>/chunks/s<vol>. Returns count, or -1 on OOM. */
+static int r13_snap_disk_chunks(const char *disk_path, uint32_t vol, struct r13_chunk_ino **out)
 {
-    if (filled_out)
-        *filled_out = 0;
-    if (bytes_out)
-        *bytes_out = 0;
-    FILE *f = fopen(nodes[node].log, "r");
-    if (!f)
+    *out = NULL;
+    char vdir[PATH_MAX + 96];
+    snprintf(vdir, sizeof vdir, "%s/chunks/s%" PRIu32, disk_path, vol);
+    DIR *dp = opendir(vdir);
+    if (!dp)
         return 0;
-    char pfx[64], line[4096];
-    snprintf(pfx, sizeof pfx, "tsdbd: reconcile: volume %" PRIu32 " ", vol);
-    uint64_t tot_filled = 0, tot_bytes = 0;
-    if (fseek(f, off, SEEK_SET) == 0) {
-        while (fgets(line, sizeof line, f)) {
-            if (!strstr(line, pfx))
-                continue;
-            const char *cp = strstr(line, ": complete (");
-            if (!cp)
-                continue;
-            unsigned long long n_done = 0, n_tot = 0, n_bytes = 0;
-            if (sscanf(cp, ": complete (%llu/%llu missing filled, %llu bytes,", &n_done, &n_tot, &n_bytes) == 3) {
-                tot_filled += (uint64_t)n_done;
-                tot_bytes += (uint64_t)n_bytes;
+    struct r13_chunk_ino *arr = NULL;
+    int cnt = 0, cap = 0;
+    for (struct dirent *e; (e = readdir(dp));) {
+        size_t l = strlen(e->d_name);
+        if (l < 41 || l >= sizeof arr[0].name || e->d_name[0] != 'o' || strcmp(e->d_name + l - 6, ".chunk") != 0)
+            continue;
+        char fp[PATH_MAX + 192];
+        snprintf(fp, sizeof fp, "%s/%s", vdir, e->d_name);
+        struct stat sb;
+        if (lstat(fp, &sb) != 0)
+            continue;
+        if (cnt == cap) {
+            int nc = cap ? cap * 2 : 64;
+            struct r13_chunk_ino *na = realloc(arr, (size_t)nc * sizeof *na);
+            if (!na) {
+                free(arr);
+                closedir(dp);
+                return -1;
             }
+            arr = na;
+            cap = nc;
         }
+        snprintf(arr[cnt].name, sizeof arr[cnt].name, "%s", e->d_name);
+        arr[cnt].ino = sb.st_ino;
+        cnt++;
     }
-    fclose(f);
-    if (filled_out)
-        *filled_out = tot_filled;
-    if (bytes_out)
-        *bytes_out = tot_bytes;
-    return (tot_filled > 0 || tot_bytes > 0) ? 1 : 0;
+    closedir(dp);
+    *out = arr;
+    return cnt;
 }
 
 /* 4. diskback (§15.9): a disk away (hung) and back within rebuild_after_s; verifies it stays META_STORE_DOWN
@@ -1187,7 +1219,11 @@ static void nem_diskback(void)
         node_snap(target, &pid0, NULL, NULL);
         uint32_t nid = atomic_load(&nodes[target].id);
         long loff = log_size(target);
-        int chunks_pre = r13_count_chunks_in_disk(nodes[target].disks[hd].path, rep_number);
+        uint64_t sv_pre = want_ec_k ? r13_stripe_version(rep_number) : 0;
+        struct r13_chunk_ino *pre_chunks = NULL;
+        int chunks_pre = r13_snap_disk_chunks(nodes[target].disks[hd].path, rep_number, &pre_chunks);
+        if (chunks_pre < 0)
+            die(2, "r13: diskback(hdd): out of memory snapshotting chunks on node %d", target);
 
         ev("r13: diskback(hdd): hanging %s on node %d for %d s (rebuild_after_s=%u, chunks=%d)",
            nodes[target].disks[hd].path, target, hold_s, S.rebuild_after_s, chunks_pre);
@@ -1247,21 +1283,54 @@ static void nem_diskback(void)
                 nodes[target].disks[hd].hex);
 
         int chunks_post = r13_count_chunks_in_disk(nodes[target].disks[hd].path, rep_number);
-        uint64_t rec_filled = 0, rec_bytes = 0;
-        /* Verify directly that reconcile refilled 0 missing live chunks across the return (clean attach, 0 rebuild).
-         * Retired chunks unlinked by E14 orphan GC can shrink total on-disk files without losing any live chunk. */
-        if (r13_reconcile_filled_since(target, loff, rep_number, &rec_filled, &rec_bytes)) {
+        uint64_t sv_post = want_ec_k ? r13_stripe_version(rep_number) : 0;
+        /* Verify clean attach on this exact disk without stripe eviction or rebuilding pre-existing chunks:
+         * (1) stripe_version must not advance across the hang/return;
+         * (2) every pre-existing o*.chunk file on the returning HDD must either still hold its original inode
+         *     (untouched on disk; a refill writes a temp file and renames -> new inode) or be absent (legitimate
+         *     E14 orphan GC of retired chunks). Brand-new chunk filenames written while DOWN via degraded settles
+         *     and filled by sreconcile on return are allowed. */
+        if (sv_pre > 0 && sv_post > 0 && sv_post != sv_pre) {
+            free(pre_chunks);
             r13_diskback_rebuilds++;
-            die(1, "r13: diskback(hdd): node %d HDD rebuilt %" PRIu64 " missing chunk(s) (%" PRIu64
-                " bytes) across return (chunks %d -> %d)", target, rec_filled, rec_bytes, chunks_pre, chunks_post);
+            die(1, "r13: diskback(hdd): node %d HDD return triggered stripe eviction/rebuild (stripe_version %" PRIu64
+                " -> %" PRIu64 ")", target, sv_pre, sv_post);
+        }
+        int kept = 0, gced = 0, replaced = 0;
+        char first_rep[80] = "";
+        char vdir[PATH_MAX + 96];
+        snprintf(vdir, sizeof vdir, "%s/chunks/s%" PRIu32, nodes[target].disks[hd].path, rep_number);
+        for (int ci = 0; ci < chunks_pre; ci++) {
+            char fp[PATH_MAX + 192];
+            snprintf(fp, sizeof fp, "%s/%s", vdir, pre_chunks[ci].name);
+            struct stat sb;
+            if (lstat(fp, &sb) != 0) {
+                if (errno == ENOENT)
+                    gced++;
+                continue;
+            }
+            if (sb.st_ino != pre_chunks[ci].ino) {
+                if (!first_rep[0])
+                    snprintf(first_rep, sizeof first_rep, "%s", pre_chunks[ci].name);
+                replaced++;
+            } else {
+                kept++;
+            }
+        }
+        free(pre_chunks);
+        if (replaced > 0) {
+            r13_diskback_rebuilds++;
+            die(1, "r13: diskback(hdd): node %d HDD replaced %d pre-existing chunk(s) with new inodes (first %s; "
+                "kept %d, gced %d, chunks %d -> %d)", target, replaced, first_rep, kept, gced, chunks_pre, chunks_post);
         }
         if (chunks_pre > 0 && chunks_post == 0) {
             r13_diskback_rebuilds++;
             die(1, "r13: diskback(hdd): node %d HDD chunks wiped across return (%d -> %d)", target, chunks_pre,
                 chunks_post);
         }
-        ev("r13: diskback(hdd): node %d HDD returned UP with 0 chunks rebuilt (chunks %d -> %d)", target, chunks_pre,
-           chunks_post);
+        ev("r13: diskback(hdd): node %d HDD returned UP (sv %" PRIu64 " -> %" PRIu64
+           ", kept %d, gced %d, replaced %d, chunks %d -> %d)", target, sv_pre, sv_post, kept, gced, replaced,
+           chunks_pre, chunks_post);
         if (!log_has_since(target, loff, "attached as REPLACING", NULL) &&
             !log_has_since(target, loff, "reconciled and promoted REPLACING -> UP", NULL))
             ev("r13: diskback(hdd): note: node %d HDD returned UP without REPLACING log (no chunks?)", target);
