@@ -143,7 +143,26 @@ PY
         > "$st_tmp/renamed_metric.yml"
     run_mutant_case "renamed metric" "$st_tmp/renamed_metric.yml" "$st_tmp/run2" "$st_tmp/m2.log"
 
-    echo "e2e: selftest ok (broken expression + renamed metric mutants caught)"
+    echo "e2e: selftest (3): lib.sh status helpers must not SIGPIPE under pipefail on large output"
+    bash -c '
+        set -euo pipefail
+        . "$1"
+        cluster_status() {
+            printf "cluster term 1 leader 3\n"
+            printf "volume 1 rep3 ec21 leader 2 replicas 1,2,3 isr 1,2,3 stripe 1,2,3\n"
+            printf "member 2 up\n"
+            # >128 KiB trailing output so any early pipe-reader close triggers SIGPIPE (141)
+            python3 -c "print((\"member 99 up \" + \"x\" * 100 + \"\n\") * 2000, end=\"\")"
+        }
+        v=$(raft_leader_of); [ "$v" = "3" ]
+        v=$(vol_leader_of ec21); [ "$v" = "2" ]
+        v=$(vol_replicas_of ec21); [ "$v" = "1 2 3" ]
+        v=$(vol_stripe_of ec21); [ "$v" = "1 2 3" ]
+        wait_status_grep "^member 2 up" 1
+        wait_vol_isr_count ec21 3 1
+    ' _ "${ROOT_DIR}/tests/alerts/lib.sh"
+
+    echo "e2e: selftest ok (broken expression + renamed metric mutants caught + lib.sh pipefail ok)"
     exit 0
 fi
 

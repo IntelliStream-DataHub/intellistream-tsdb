@@ -3228,8 +3228,8 @@ check-ci-groups:
 	tests/check_ci_groups.sh
 
 # Upgrade test builds (P2, docs/design-cluster-data.md §10.6):
-#   upgrade-base: builds base binaries into build-upgrade-base/ from git archive $(UPGRADE_BASE) (or worktree when
-#                 UPGRADE_ARCHIVE=0), never touching build/.
+#   upgrade-base: builds base binaries into build-upgrade-base/ from git archive $(UPGRADE_BASE) (or the current tree
+#                 when UPGRADE_ARCHIVE=0, as used by release-gates.sh on an extracted archive), never touching build/.
 #   upgrade-builds: builds the 4 test-only bump variants (bump, disk, meta, peer) into build-upgrade/<kind>/,
 #                   never touching build/.
 #   upgrade-build-levelpeer: a fifth, for upgrade-test-window only: TSDB_TEST_BUMP=1 and TSDB_TEST_BUMP_FORMAT=peer together.
@@ -3255,6 +3255,11 @@ ifeq ($(UPGRADE_ARCHIVE),0)
 		$(UPGRADE_MAKE_OPTS) "$$out/tsdbd" "$$out/tsdb"
 else
 	@set -eu; \
+	top=$$(git rev-parse --show-toplevel); \
+	if [ "$$top" != "$$(pwd -P)" ]; then \
+		echo "upgrade-base: not at the top of a git checkout (cwd=$$(pwd -P), repo=$$top); pass UPGRADE_ARCHIVE=0" >&2; \
+		exit 1; \
+	fi; \
 	rev=$$(git rev-parse --verify "$(UPGRADE_BASE)^{commit}"); \
 	ver=$$(git describe --always "$(UPGRADE_BASE)" 2>/dev/null || echo base); \
 	stamp="archive $$rev $(UPGRADE_STAMP_OPTS)"; \

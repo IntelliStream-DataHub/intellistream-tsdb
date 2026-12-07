@@ -57,8 +57,11 @@ $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs.so: stub/plain.sh
 $(B)/jepsen_cluster: stub/jepsen.sh
 	@mkdir -p $(B) && cp $< $@ && chmod +x $@
 # a suite gate is recorded as a pass of the commit: no binary, length or subset of the caller's environment reaches it
-test upgrade-test runbook-test:
+test runbook-test:
 	@! env | grep -E '^(TSDBD|TSDB_CLI|SECONDS|JEPSEN_SECONDS|JEPSEN_SEEDS)='
+upgrade-test:
+	@! env | grep -E '^(TSDBD|TSDB_CLI|SECONDS|JEPSEN_SECONDS|JEPSEN_SEEDS)='
+	@echo "UPGRADE_ARCHIVE=$(UPGRADE_ARCHIVE)"
 # the release gate needs the PromQL unit tests to have run: the runner must say so
 alert-test:
 	@test "$$REQUIRE_PROMETHEUS" = 1
@@ -424,6 +427,14 @@ want_rc "e12 full matrix with suite gates" 0 $?
 for g in check-release-ops make-test make-upgrade-test make-runbook-test make-alert-test; do
     awk -F'\t' -v g="gate:$g" '$3 == g && $7 == 0 { f = 1 } END { exit !f }' "$SG/manifest.tsv" || fail "(e12) gate:$g did not pass: $(cat "$WORK_DIR/e12.out")"
 done
+grep -q "^UPGRADE_ARCHIVE=0$" "$SG"/logs/gate*make-upgrade-test*.log || fail "(e12) archive gate:make-upgrade-test did not pass UPGRADE_ARCHIVE=0"
+# --no-archive runs against the live checkout and must NOT force UPGRADE_ARCHIVE=0
+SG=$WORK_DIR/sg-e12c
+(cd "$STUB" && NO_ARCHIVE=1 LANES=1 GATE_MACHINE=stub RELEASE_RUNS_ROOT="$WORK_DIR/stub-runs" \
+    bash tools/release-gates.sh HEAD --seconds 300 --dir "$SG" >"$WORK_DIR/e12c.out" 2>&1)
+want_rc "e12c --no-archive full matrix with suite gates" 0 $?
+awk -F'\t' '$3 == "gate:make-upgrade-test" && $7 == 0 { f = 1 } END { exit !f }' "$SG/manifest.tsv" || fail "(e12c) gate:make-upgrade-test did not pass"
+grep -q "^UPGRADE_ARCHIVE=$" "$SG"/logs/gate*make-upgrade-test*.log || fail "(e12c) --no-archive gate:make-upgrade-test unexpectedly set UPGRADE_ARCHIVE"
 # the same with a server, a CLI and a length in the environment: the suite gates do not see them
 SG=$WORK_DIR/sg-e12b
 TSDBD=/bin/true TSDB_CLI=/bin/true JEPSEN_SECONDS=5 JEPSEN_SEEDS=1 stub_rg >"$WORK_DIR/e12.out" 2>&1

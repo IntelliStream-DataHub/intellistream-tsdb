@@ -258,7 +258,7 @@ wait_status_grep() {
     local tries=$((timeout_s * 5))
     local i=0
     while [ "$i" -lt "$tries" ]; do
-        if cluster_status | grep -qE -- "$pat"; then
+        if cluster_status | grep -E -- "$pat" >/dev/null; then
             return 0
         fi
         sleep 0.2
@@ -284,12 +284,12 @@ wait_vol_isr_count() {
         st=$(cluster_status || true)
         local ok
         ok=$(printf '%s\n' "$st" | awk -v vn="$volname" -v wn="$want_n" '
-            $1 == "volume" && $4 == vn {
+            !found && $1 == "volume" && $4 == vn {
                 for (i = 1; i <= NF; i++) {
                     if ($i == "isr") {
                         n = split($(i+1), a, ",")
                         if ($(i+1) == "-") n = 0
-                        if (n >= wn) { print "1"; exit }
+                        if (n >= wn) { print "1"; found = 1; break }
                     }
                 }
             }')
@@ -306,8 +306,8 @@ wait_vol_isr_count() {
 vol_leader_of() {
     local volname="$1"
     cluster_status | awk -v vn="$volname" '
-        $1 == "volume" && $4 == vn {
-            for (i = 1; i <= NF; i++) if ($i == "leader") { print $(i+1); exit }
+        !found && $1 == "volume" && $4 == vn {
+            for (i = 1; i <= NF; i++) if ($i == "leader") { print $(i+1); found = 1; break }
         }'
 }
 
@@ -315,9 +315,9 @@ vol_leader_of() {
 vol_replicas_of() {
     local volname="$1"
     cluster_status | awk -v vn="$volname" '
-        $1 == "volume" && $4 == vn {
+        !found && $1 == "volume" && $4 == vn {
             for (i = 1; i <= NF; i++) if ($i == "replicas") {
-                gsub(",", " ", $(i+1)); print $(i+1); exit
+                gsub(",", " ", $(i+1)); print $(i+1); found = 1; break
             }
         }'
 }
@@ -326,16 +326,16 @@ vol_replicas_of() {
 vol_stripe_of() {
     local volname="$1"
     cluster_status | awk -v vn="$volname" '
-        $1 == "volume" && $4 == vn {
+        !found && $1 == "volume" && $4 == vn {
             for (i = 1; i <= NF; i++) if ($i == "stripe") {
-                gsub(",", " ", $(i+1)); print $(i+1); exit
+                gsub(",", " ", $(i+1)); print $(i+1); found = 1; break
             }
         }'
 }
 
 raft_leader_of() {
-    cluster_status | awk 'NR == 1 {
-        for (i = 1; i <= NF; i++) if ($i == "leader") { print $(i+1); exit }
+    cluster_status | awk '!found && NR == 1 {
+        for (i = 1; i <= NF; i++) if ($i == "leader") { print $(i+1); found = 1; break }
     }'
 }
 

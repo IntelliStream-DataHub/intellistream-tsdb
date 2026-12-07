@@ -570,10 +570,12 @@ else
     fi
 
     if [ "$SUITE_GATES" = "1" ]; then
+        UPG_CMD="make upgrade-test"
+        [ "$NO_ARCHIVE" != "1" ] && UPG_CMD="make UPGRADE_ARCHIVE=0 upgrade-test"
         {
             printf 'gate:check-release-ops\tgate\ttools/check-release-ops.sh --root %s\tgate\tall\tall\t0\tbuilt\t0\n' "$SRC_DIR"
             printf 'gate:make-test\tgate\tmake test\tgate\tall\tall\t0\tbuilt\t0\n'
-            printf 'gate:make-upgrade-test\tgate\tmake upgrade-test\tgate\tall\tall\t0\tbuilt\t0\n'
+            printf 'gate:make-upgrade-test\tgate\t%s\tgate\tall\tall\t0\tbuilt\t0\n' "$UPG_CMD"
             printf 'gate:make-runbook-test\tgate\tmake runbook-test\tgate\tall\tall\t0\tbuilt\t0\n'
             printf 'gate:make-alert-test\tgate\tmake alert-test\tgate\tall\tall\t0\tbuilt\t0\n'
         } >> "$PLAN_FILE"
@@ -1015,7 +1017,7 @@ fi
 # A suite gate's make, for a background job (it execs). The targets take the server, the CLI and the length of their jepsen
 # runs from the environment, and the manifest records a suite gate as a pass of the commit without any of them: they run
 # on the binaries they build and at their own length, whatever this runner was given for its jepsen runs.
-suite_make() { # TARGET
+suite_make() { # TARGET [MAKE_ARGS...]
     local v
     for v in $(compgen -e); do
         case "$v" in
@@ -1023,7 +1025,7 @@ suite_make() { # TARGET
             TSDBD|TSDBD_L2|TSDB_CLI|SECONDS|RELEASE_SECONDS|JEPSEN_*|ORACLE_*) unset "$v" ;;
         esac
     done
-    exec make -C "$SRC_DIR" B="$MAKE_B" "$1"
+    exec make -C "$SRC_DIR" B="$MAKE_B" "$@"
 }
 
 # Run suite gates and soak sequentially first; queue jepsen runs in parallel lanes.
@@ -1054,7 +1056,12 @@ while IFS=$'\t' read -r _tag action run_seed run_id kind args_disp nem geom wl s
                 SEQ_CHILD_PID=""
                 ;;
             gate:make-upgrade-test)
-                suite_make upgrade-test >"$log_path" 2>&1 &
+                if [ "$NO_ARCHIVE" != "1" ]; then
+                    # $SRC_DIR is already an exact git archive of $FULL_COMMIT: build the base from it directly.
+                    suite_make UPGRADE_ARCHIVE=0 upgrade-test >"$log_path" 2>&1 &
+                else
+                    suite_make upgrade-test >"$log_path" 2>&1 &
+                fi
                 SEQ_CHILD_PID=$!
                 wait "$SEQ_CHILD_PID" || rc=$?
                 SEQ_CHILD_PID=""
