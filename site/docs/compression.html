@@ -244,9 +244,9 @@ precision, which has fewer misfits than float32 arithmetic; and the choice per g
 temperature drifts over a wide range, but each step is small. In tsdb's measurement on that data (<a
 href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/design.md">docs/design.md</a>, section
 "ALP, and why it fits sensor data"), ALP's groups needed 6 bits a reading and the changes needed 2.</p>
-<p>tsdb also contains ALP itself, as the paper describes it (in float32, as DuckDB does). It is never written to disk. It
-stays in <code>build/codec-bench</code> as a reference, and it was not smaller than the fixed-step codec on any of our
-sensor data sets.</p>
+<p>We also keep a copy of the original ALP algorithm (as used in DuckDB) inside our benchmark tool
+(<code>build/codec-bench</code>) purely as a baseline to compare against. tsdb never uses that baseline format for your
+database files — on every sensor data set we tested, our fixed-step codec produced smaller files.</p>
 
 <h2 id="fallbacks">When values are not fixed steps</h2>
 <p>Not every signal is a decimal. A pressure converted from bar to psi and left unrounded is not a whole number times any
