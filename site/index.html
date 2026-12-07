@@ -104,11 +104,10 @@ inside your own program.</p>
 ClickHouse takes 3.09 ms.</p></div>
 <div class="stat c3"><p class="big">116 MB</p><p>for 100 million readings: about a tenth of the raw size, and a third
 of the disk ClickHouse needs (median over 31 datasets).</p></div>
-<div class="stat c4"><p class="big">190 M/s</p><p>durable 3×-replicated cluster ingest on 4 NVMe nodes over
-InfiniBand RDMA (2.0 GB max single-node memory).</p></div>
+<div class="stat c4"><p class="big">1.5 B/s</p><p>server read throughput over TCP (100 million readings in 66 ms —
+5.7× faster than ClickHouse), using at most 2.0 GB of RAM.</p></div>
 </div>
-<p class="wrap stats-src">tsdb 0.11.0 against ClickHouse on one machine (every answer checked first) and 4-node NVMe
-cluster ingest. All numbers:
+<p class="wrap stats-src">tsdb 0.11.0 against ClickHouse on one machine (every answer checked first). All numbers:
 <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/bench/dbcmp/results/0.11.0.md">the 0.11.0 results</a>.</p>
 </section>
 <section class="section" aria-labelledby="features">
