@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Compression</title>
-<meta name="description" content="tsdb docs|How tsdb packs times and values: blocks of 8,192 readings, delta of deltas, fixed-step values with exceptions, the fallback methods, zstd, block summaries and the numbers.">
+<meta name="description" content="tsdb docs|How tsdb packs 12-byte readings into 0.80 bytes on disk: blocks of 8,192 readings, delta of deltas, fixed-step values with exceptions, fallback codecs, zstd, block summaries and the numbers.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070a17">
 <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
@@ -27,9 +27,57 @@
 <aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html" aria-current="page">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="server.html">The server, tsdbd</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="cluster.html">Cluster (preview)</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
 <main id="main" class="doc">
 <h1>How compression works</h1>
-<p class="lead">tsdb stores a reading in about 1.2 bytes in our benchmarks (see <a href="#numbers">numbers</a>) where the raw reading takes 12: 8 bytes for the time and 4 for a
-float32 value. This page shows how, one step at a time. The short version is on the
-<a href="../index.html#compression">home page</a>.</p>
+<p class="lead">Raw, one sensor reading takes <strong>12 bytes</strong>: 8 bytes for the time and 4 bytes for the value.
+Across our 31 benchmark data sets, tsdb stores the exact same reading — time, value and index together — in a median of
+<strong>0.80 bytes</strong> (about 6.4 bits, less than a single letter of text, and 15× smaller). This page shows how,
+one step at a time. The short version is on the <a href="../index.html#compression">home page</a>.</p>
+
+<h2 id="budget">How 12 bytes fit in 0.80 bytes</h2>
+<p>A byte is 8 bits. How can a full reading — both a 64-bit time and a 32-bit measurement — take fewer than 8 bits on
+disk? Not by rounding anything off: every reading comes back with the exact bits it went in with. Instead, tsdb groups
+up to 8,192 readings of one sensor together, drops repeated labels, and stores only the tiny changes from one reading to
+the next.</p>
+<figure class="fig" id="fig-budget">
+<svg viewBox="0 0 360 218" role="img" aria-labelledby="fig-budget-t fig-budget-d">
+<title id="fig-budget-t">One reading shrinks from 12 raw bytes to 0.80 bytes on disk</title>
+<desc id="fig-budget-d">Top bar: 12 raw bytes (96 bits), split into 8 bytes for time and 4 bytes for value. Bottom bar at
+the same scale: 0.80 bytes (about 6.4 bits), 15 times smaller, made of about 0.03 to 2 bits for time, 1 to 6 bits for
+value, and 0.04 bits for the block summary.</desc>
+<text class="lab" x="9" y="16">Raw reading: 12 bytes (96 bits)</text>
+<rect class="box" x="9" y="24" width="228" height="34" rx="6"/><text x="123" y="46">Time: 8 bytes (64 bits)</text>
+<rect class="box" x="237" y="24" width="114" height="34" rx="6"/><text x="294" y="46">Value: 4 B</text>
+<path class="arrow" d="M21 64v22m-5-5 5 5 5-5"/>
+<text class="lab dim" x="34" y="79">pack 8,192 readings of one sensor, store only changes</text>
+<text class="lab" x="9" y="106">In tsdb on disk (same scale): 0.80 bytes (~6.4 bits)</text>
+<rect class="box hot" x="9" y="114" width="23" height="34" rx="5"/>
+<text class="lab" x="42" y="136">15× smaller (~1.25 billion readings per GB)</text>
+<text class="lab dim" x="9" y="170">Where those ~6.4 bits go on a typical sensor:</text>
+<rect class="box hot" x="9" y="178" width="110" height="30" rx="6"/><text x="64" y="198">Time: 0.03–2 b</text>
+<rect class="box hot" x="125" y="178" width="112" height="30" rx="6"/><text x="181" y="198">Value: 1–6 b</text>
+<rect class="box" x="243" y="178" width="108" height="30" rx="6"/><text x="297" y="198">Index: ~0.04 b</text>
+</svg>
+<figcaption>Both bars are drawn to the same scale. One tiny 0.80-byte slice holds the time, the value and its share of
+the block index — completely lossless.</figcaption>
+</figure>
+<p>Three simple ideas add up to that 15× reduction:</p>
+<ol>
+<li><strong>Times almost disappear (<a href="#times">0.03 to 2 bits</a> instead of 64).</strong> Most sensors report on
+a regular beat — every second, every 10 seconds, every minute. Instead of writing a full date and time over and over,
+tsdb writes the first time and the beat once, then just records how much each tick drifted. For a steady clock, that is
+a row of zeros.</li>
+<li><strong>Values shrink to small steps (<a href="#values">1 to 6 bits</a> instead of 32).</strong> A gauge reading
+<code>1.204, 1.205, 1.205, 1.207</code> only moved by <code>+1, 0, +2</code> thousandths. Writing those tiny jumps takes
+only a few bits per reading. A glitch or missing value is kept on the side so it never spoils the rest of the block, and
+when values are not neat steps tsdb picks the smallest <a href="#fallbacks">fallback method</a> and runs
+<a href="#zstd">zstd</a> if it still helps.</li>
+<li><strong>No repeated labels per reading (<a href="#blocks">~0.04 bits</a>).</strong> Because each block holds readings
+from one sensor only, tsdb never repeats the sensor name or a per-row header on every reading. One ~32-byte
+<a href="#statistics">summary entry</a> covers up to 8,192 readings at once.</li>
+</ol>
+<p>Real sizes follow the signal. Slow, steady sensors shrink well below 0.80 bytes (down to <strong>0.175 bytes</strong>
+for a disk temperature and <strong>0.248 bytes</strong> for a tank pressure gauge). Fast or noisy signals have more
+surprise in every reading and take more space (1.76 bytes for 1,000 Hz vibration, 2.20 bytes for unrounded unit
+conversions, and 3.44 bytes for pure random numbers, which have no pattern to compress).</p>
 
 <h2 id="blocks">Blocks of 8,192 readings of one sensor</h2>
 <p>tsdb keeps the readings of one sensor sorted by time and cuts them into <strong>granules</strong> of up to 8,192
@@ -114,6 +162,34 @@ bits. Most of the bytes of a database are values, so this is where the most work
 <p>A sensor measures in fixed steps: a pressure gauge in steps of 0.001 bar, a thermometer in steps of 0.1 °C, or a
 16-bit converter that counts and multiplies by a constant. Its readings are whole numbers times a step. tsdb finds that
 step, stores the whole numbers, and stores them as changes.</p>
+<figure class="fig" id="fig-values">
+<svg viewBox="0 0 360 226" role="img" aria-labelledby="fig-values-t fig-values-d">
+<title id="fig-values-t">Four float readings turn into tiny changes that fit in 3 bits each</title>
+<desc id="fig-values-d">Row one: the float readings 1.204, 1.205, 1.205 and 1.207. Row two: whole numbers after dividing
+by step 0.001: 1204, 1205, 1205 and 1207. Row three: changes from the reading before: +1, 0 and +2.</desc>
+<text class="lab" x="9" y="14">Float readings (32 bits each)</text>
+<rect class="box" x="9" y="22" width="78" height="30" rx="6"/><text x="48" y="42">1.204</text>
+<rect class="box" x="97" y="22" width="78" height="30" rx="6"/><text x="136" y="42">1.205</text>
+<rect class="box" x="185" y="22" width="78" height="30" rx="6"/><text x="224" y="42">1.205</text>
+<rect class="box" x="273" y="22" width="78" height="30" rx="6"/><text x="312" y="42">1.207</text>
+<path class="arrow" d="M24 58v14m-5-5 5 5 5-5"/>
+<text class="lab dim" x="38" y="68">turn into whole numbers (step 0.001)</text>
+<text class="lab" x="9" y="96">Whole numbers</text>
+<rect class="box" x="9" y="104" width="78" height="30" rx="6"/><text x="48" y="124">1204</text>
+<rect class="box" x="97" y="104" width="78" height="30" rx="6"/><text x="136" y="124">1205</text>
+<rect class="box" x="185" y="104" width="78" height="30" rx="6"/><text x="224" y="124">1205</text>
+<rect class="box" x="273" y="104" width="78" height="30" rx="6"/><text x="312" y="124">1207</text>
+<path class="arrow" d="M24 140v14m-5-5 5 5 5-5"/>
+<text class="lab dim" x="38" y="150">subtract the reading before</text>
+<text class="lab" x="9" y="178">Changes stored (3 bits each instead of 32)</text>
+<rect class="box" x="9" y="186" width="78" height="30" rx="6"/><text class="dim" x="48" y="206">header</text>
+<rect class="box hot" x="97" y="186" width="78" height="30" rx="6"/><text x="136" y="206">+1</text>
+<rect class="box hot" x="185" y="186" width="78" height="30" rx="6"/><text x="224" y="206">0</text>
+<rect class="box hot" x="273" y="186" width="78" height="30" rx="6"/><text x="312" y="206">+2</text>
+</svg>
+<figcaption>The step (0.001) and the first whole number (1204) go in the block header. After that, each reading is just
+the tiny jump from the one before.</figcaption>
+</figure>
 <div class="table-wrap"><table>
 <thead><tr><th scope="col">Reading</th><th scope="col">Whole number (step 0.001)</th><th scope="col">Change</th><th scope="col">Zigzag</th></tr></thead>
 <tbody>
@@ -310,14 +386,25 @@ when values are no longer steps. The "what tsdb used" column is from the section
 <tr><td>coin flips</td><td>bool</td><td class="num">1.29 → <strong>1.01</strong></td><td class="num">10,440 M/s</td><td>bool-pack</td></tr>
 <tr><td>a machine mode of 5 states</td><td>state</td><td class="num">0.13 → <strong>0.06</strong></td><td class="num">9,811 M/s</td><td>bool-pack</td></tr>
 </tbody></table></div>
-<p>All together, on 100 million readings of the seven sensor kinds, each at its own rate: 1.19 bytes per reading in
-all, times and values
-(<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/AGENTS.md">AGENTS.md</a>, "100 million
-rows, seven databases"). On 100 billion readings, 10,000 sensors of the same seven kinds but all at 1 Hz: 1.161 bytes per
-reading, of which the times take 2.00 bits, the values 7.22 bits and the index 0.07 bits (AGENTS.md, "100 billion
-rows"). Both runs are from an earlier build, before 2026-10-24, so they do not include later changes such as the packed
-index, the dictionary method and inserts without zstd. The other
-<a href="benchmarks.html">benchmarks</a> compare tsdb with other databases.</p>
+<p><strong>Full on-disk size (timestamps, values and index combined) at release 0.11.0</strong> after <code>tsdb_optimize</code>
+(source: <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/bench/dbcmp/results/0.11.0.md">bench/dbcmp/results/0.11.0.md</a>,
+disk format 9 with UTC hour-cut granules):</p>
+<ul>
+<li><strong>31 data sets (8 generated sensor kinds + 23 real hydraulic test-rig sensors):</strong> median
+<strong>0.80 bytes per reading</strong> (0.7968 B, 15.1× smaller than 12 B raw), smallest on all 31 data sets — ranging
+from <strong>0.175 B/reading</strong> (disk temperature) and <strong>0.248 B/reading</strong> (tank pressure in bar),
+through <strong>0.64–0.93 B/reading</strong> on real hydraulic temperature and pressure sensors and
+<strong>0.750 B/reading</strong> (flow totalizer), up to <strong>1.76 B/reading</strong> (1 kHz vibration),
+<strong>2.20 B/reading</strong> (unrounded psi) and <strong>3.44 B/reading</strong> (uniform random floats).</li>
+<li><strong>100 million readings (100 sensors across the seven generated kinds, server benchmark):</strong>
+<strong>1.16 bytes per reading</strong> (115.8 MB total) after <code>tsdb_optimize</code>, and
+<strong>1.29 bytes per reading</strong> (129.0 MB) immediately after background merges settle.</li>
+<li><strong>100 billion readings (10,000 sensors of the same seven kinds at 1 Hz, earlier build):</strong>
+1.161 bytes per reading, broken down into 2.00 bits for times, 7.22 bits for values and 0.07 bits for the index
+(<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/AGENTS.md">AGENTS.md</a>, "100 billion rows").</li>
+</ul>
+<p>The <a href="benchmarks.html">benchmarks</a> page compares these sizes against ClickHouse, VictoriaMetrics,
+TimescaleDB, InfluxDB, QuestDB, IoTDB, TDengine and Prometheus.</p>
 
 <h2 id="papers">The papers</h2>
 <ul>
