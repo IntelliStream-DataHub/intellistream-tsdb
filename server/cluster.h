@@ -452,6 +452,7 @@ struct cluster_copy_vol {
         uint32_t node;
         uint8_t learner;
         uint32_t replaces; /* non-zero while replacing another replica during VOLUME_MOVE (D10) */
+        uint64_t rid;      /* replica identity (used by cvolset_rec_stale to skip stale watch pushes) */
     } rep[META_REPLICAS_MAX]; /* in record order */
     uint32_t nisr;
     uint32_t isr[META_REPLICAS_MAX]; /* node ids, ascending */

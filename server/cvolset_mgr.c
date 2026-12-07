@@ -33,22 +33,36 @@
 static char g_roots[META_DISKS_MAX][PATH_MAX];
 static int g_nroots;
 
-/* 1 if the metadata copy holds volume `number` and does not name `self` among its replicas */
-static int removed_here(uint32_t number)
+int cvolset_rec_stale(uint32_t number, uint64_t rid)
 {
     const struct cluster_copy *c = cluster_copy_get();
     if (!c)
         return 0;
-    int gone = 0;
+    int stale = 0;
     const struct cluster_copy_vol *v = cluster_copy_vol(c, number);
     if (v && c->self) {
-        gone = 1;
+        stale = 1;
         for (uint32_t i = 0; i < v->nrep; i++)
-            if (v->rep[i].node == c->self)
-                gone = 0;
+            if (v->rep[i].node == c->self) {
+                stale = (rid && v->rep[i].rid && v->rep[i].rid != rid);
+                break;
+            }
     }
     cluster_copy_put(c);
-    return gone;
+    return stale;
+}
+
+/* 1 if the metadata copy holds volume `number` and does not name `self` among its replicas */
+static int removed_here(uint32_t number) { return cvolset_rec_stale(number, 0); }
+
+static void remove_dir(const char *root, uint32_t number);
+
+void cvolset_remove_unheld(uint32_t number)
+{
+    if (!removed_here(number) || cvolfs_test_mutant == CVOLFS_MUT_STALEOPEN)
+        return;
+    for (int i = 0; i < g_nroots; i++)
+        remove_dir(g_roots[i], number);
 }
 
 static void remove_dir(const char *root, uint32_t number)

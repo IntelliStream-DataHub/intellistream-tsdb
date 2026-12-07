@@ -22003,6 +22003,62 @@ static void scen_removedown(void)
         if (dir_has(R, stale) != pass)
             die("pass %d: server %d %s %s", pass, R, pass ? "has no" : "has", stale);
     }
+    /* Regression: replica removed in the committed metadata copy right between the volume manager snapshotting its
+     * first push and sweep_all_disks() running. sweep_all_disks() sets v1 aside as v1.removed-*; the stale push entry
+     * must be skipped (never calling cvolset_prepare() -> "v1 is missing" -> MV_REFUSED / LOCAL_FAULT). */
+    {
+        stop(R, SIGTERM);
+        await_isr(0, "plant", 2, 20000, "sweep-race: replica stopped");
+        char hold[PATH_MAX + 64], at[PATH_MAX + 64], v1p[PATH_MAX + 64];
+        server_dir(R, hold, sizeof hold);
+        snprintf(at, sizeof at, "%s/sweep_at", hold);
+        snprintf(v1p, sizeof v1p, "%s/v1", hold);
+        strcat(hold, "/sweep_hold");
+        unlink(at);
+        int fd = open(hold, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (fd < 0 || close(fd) != 0)
+            die("sweep-race: create %s: %s", hold, strerror(errno));
+        const char *old_env = penv[R];
+        int opens0 = log_count(R, "volume 1 (plant): open as the");
+        int rem0 = log_count(R, "this server's replica was removed from the replica set");
+        int miss0 = log_count(R, "is missing, while the metadata group recorded open generation");
+        penv[R] = "TSDB_CVOL_TEST=sweep_hold_file=1";
+        start(R);
+        uint64_t t0 = now_ms();
+        while (access(at, F_OK) != 0) {
+            if (now_ms() - t0 > 20000)
+                die("sweep-race: server %d did not reach startup sweep_hold within 20 s", R);
+            usleep(20000);
+        }
+        snprintf(op, sizeof op, "remove 1 %" PRIu32, ids[R]);
+        set_op(3, op, res, sizeof res);
+        if (!strstr(res, "proposed"))
+            die("sweep-race: remove: %s", res);
+        await_member(0, "plant", R, 0, 2, 10000, &v);
+        await_member(R, "plant", R, 0, 2, 10000, &v); /* R's own metadata copy has applied the removal */
+        unlink(hold);
+        t0 = now_ms();
+        while (access(v1p, F_OK) == 0 || dir_has(R, "v1.removed-")) {
+            if (now_ms() - t0 > 20000)
+                die("sweep-race: server %d still has v1 or v1.removed-* 20 s after release", R);
+            usleep(50000);
+        }
+        if (log_count(R, "this server's replica was removed from the replica set") != rem0 + 1)
+            die("sweep-race: server %d startup sweep did not remove v1", R);
+        if (log_count(R, "volume 1 (plant): open as the") != opens0)
+            die("sweep-race: server %d opened v1 instead of skipping the stale startup push", R);
+        if (log_count(R, "is missing, while the metadata group recorded open generation") != miss0)
+            die("sweep-race: server %d falsely refused v1 as missing after startup sweep", R);
+        penv[R] = old_env;
+        unlink(at);
+        snprintf(op, sizeof op, "add 1 %" PRIu32, ids[R]);
+        set_op(3, op, res, sizeof res);
+        if (!strstr(res, "proposed"))
+            die("sweep-race: add: %s", res);
+        await_member(0, "plant", R, 1, 3, 10000, &v);
+        rows += set_write(c, id, &t, 2, 0);
+        await_isr(0, "plant", 3, 60000, "sweep-race: re-added replica joined");
+    }
     if ((uint64_t)rows_of(c, id) != rows)
         die("the leader reads %d rows, not %" PRIu64, rows_of(c, id), rows);
     tsdbc_close(c);

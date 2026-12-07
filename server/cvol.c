@@ -180,6 +180,7 @@ static struct {
     unsigned unreach_ms; /* UNREACH_MS, or TSDB_CVOL_TEST unreach_ms=N (tests only: a report later than the leader's
                           * shrink request, which cluster.c's cut_move holds for, test_cluster cuthold) */
     int backup_hold_file; /* TSDB_CVOL_TEST backup_hold_file=1 (tests only: pause mid-copy while <dir>/backup_hold) */
+    int sweep_hold_file;  /* TSDB_CVOL_TEST sweep_hold_file=1 (tests only: pause before startup sweep) */
     struct bkcopy *bkcopy; /* P3: background volume backup copy worker (backup_max=1, backup_mb_s=100) */
 } M = {.op = PTHREAD_MUTEX_INITIALIZER, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
        .salvage_cv = PTHREAD_COND_INITIALIZER, .restore_cv = PTHREAD_COND_INITIALIZER};
@@ -670,10 +671,29 @@ static void *mgr_main(void *arg)
                 M.init_vols[i] = recs[i].number;
         }
         pthread_mutex_unlock(&M.mu);
-        if (first && !M.writes)
+        if (first && !M.writes) {
+            if (M.sweep_hold_file) {
+                char at[4200], hold[4200];
+                snprintf(at, sizeof at, "%s/sweep_at", M.dir);
+                snprintf(hold, sizeof hold, "%s/sweep_hold", M.dir);
+                int fd = open(at, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+                if (fd >= 0)
+                    close(fd);
+                while (!M.stop && access(hold, F_OK) == 0)
+                    usleep(10000);
+            }
             sweep_all_disks(); /* D12/D14: v<N> of a removal committed while down is set aside per disk */
+        }
         for (uint32_t i = 0; i < n && !M.stop; i++) {
             const struct cluster_vol_rec *r = &recs[i];
+            if (cvolset_rec_stale(r->number, r->rid)) {
+                pthread_mutex_lock(&M.mu);
+                int has_m = mv_get(r->number) != NULL;
+                pthread_mutex_unlock(&M.mu);
+                if (!has_m && !M.writes)
+                    cvolset_remove_unheld(r->number);
+                continue; /* committed copy already removed or reset this replica (e.g. swept during startup) */
+            }
             pthread_mutex_lock(&M.op);
             pthread_mutex_lock(&M.mu);
             struct mvol *m = mv_get(r->number);
@@ -1070,6 +1090,10 @@ int cvol_start(tsdb *t, const char *dir)
         if (strstr(cv, "backup_hold_file=1")) {
             M.backup_hold_file = 1;
             say("TSDB_CVOL_TEST: holding volume backup mid-copy while <dir>/backup_hold exists (tests only)");
+        }
+        if (strstr(cv, "sweep_hold_file=1")) {
+            M.sweep_hold_file = 1;
+            say("TSDB_CVOL_TEST: holding startup sweep while <dir>/sweep_hold exists (tests only)");
         }
         if (strstr(cv, "backup_slow_file=1")) {
             char sp[4200];

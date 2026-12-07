@@ -2979,7 +2979,7 @@ static void copy_publish(void)
         o->epoch = v->epoch;
         o->nrep = v->nrep < META_REPLICAS_MAX ? v->nrep : META_REPLICAS_MAX;
         for (uint32_t k = 0; k < o->nrep; k++)
-            o->rep[k] = (struct cluster_copy_rep){v->rep[k].node, v->rep[k].learner, v->rep[k].replaces};
+            o->rep[k] = (struct cluster_copy_rep){v->rep[k].node, v->rep[k].learner, v->rep[k].replaces, v->rep[k].rid};
         o->nisr = v->nisr < META_REPLICAS_MAX ? v->nisr : META_REPLICAS_MAX;
         memcpy(o->isr, v->isr, o->nisr * sizeof o->isr[0]);
         o->min_isr = v->min_isr;
@@ -9710,8 +9710,9 @@ static void vol_watch_duty(void)
         say("holds replicas of %" PRIu32 " volumes more than the %d this server makes, opens and reports; those past"
             " volume %" PRIu32 " are not opened", over, CLUSTER_REPORT_VOLS, recs[n - 1].number);
     said_over = over > said_over ? over : said_over;
-    /* the copy first: the volume manager judges a push that no longer names a volume by the copy (cvolset_mgr.c's
-     * removed_here, the start sweep), which must hold every entry the push was made from, never the round before */
+    /* the copy first: the volume manager judges a push that no longer names a volume or predates a removal/reset by
+     * the copy (cvolset_mgr.c's removed_here, cvolset_rec_stale, the start sweep), which must hold every entry the
+     * push was made from, never the round before */
     copy_publish();
     C.pushed_ns = mono_ns();
     g_vwatch(g_vwatch_arg, C.id, recs, n);

@@ -60,6 +60,13 @@ void cvolset_sweep(const char *root);
 void cvolset_log_fault_once(uint32_t number, const char *path);
 /* Scan `root` for v<N>.fault-* directories and log each once. */
 void cvolset_log_fault_dir(const char *root, uint32_t number);
+/* 1 if the committed metadata copy holds volume `number` and either does not name this server among its replicas or
+ * names this server with a different rid (meaning a volume-watch push record for (number, rid) is already stale,
+ * e.g. because sweep_all_disks() just set aside v<N> on a newer copy). */
+int cvolset_rec_stale(uint32_t number, uint64_t rid);
+/* Sets aside v<number> as v<number>.removed-<rid> on every known root when the manager has no mvol for it and the
+ * committed metadata copy no longer names this server (no-op if already removed or still named). */
+void cvolset_remove_unheld(uint32_t number);
 /* Multi-disk sweep (R13, r13-cvolfs): sweeps every eligible disk root for removed v<N>, .removed-* and .fault-*. */
 void cvolset_sweep_disks(const char *const *roots, int nroots);
 
