@@ -8378,8 +8378,13 @@ static void scen_keepcap(void)
 {
     scenario("keepcap");
     init_retain_s = 2;
-    for (int i = 0; i < 3; i++)
+    /* Make the snapshot transfer wait 4.5 s AFTER snap_make fixes P (> 2x repl_retain_s = 2 s) while writes +
+     * flushes keep rotating WAL segments at P + 1 onward: without the snapshot WAL pin, repl_retain_s prunes
+     * segments past P before install finishes and the replica livelocks into repeated snapshots. */
+    for (int i = 0; i < 3; i++) {
+        penv[i] = "TSDB_REPLD_TEST=snapslowsend=4500";
         start(i);
+    }
     init_cluster(0, 600);
     init_retain_s = 0;
     node_add(0, 1);
@@ -8436,6 +8441,26 @@ static void scen_keepcap(void)
         struct timespec ms100 = {0, 100000000};
         nanosleep(&ms100, NULL);
     }
+    /* Wait until snap_make has fixed P and entered snapslowsend=4500, then keep writing + flushing 1 segment/s
+     * across 4 s (> repl_retain_s = 2 s) so the WAL pin must hold P + 1 onward until R installs and catches up. */
+    t0 = now_ms();
+    while (!log_has(L, "(snapslowsend)")) {
+        if (now_ms() - t0 > 15000)
+            die("the leader never entered snapslowsend during keepcap");
+        struct timespec ms100 = {0, 100000000};
+        nanosleep(&ms100, NULL);
+    }
+    for (int k = 0; k < 4; k++) {
+        int64_t tv[50];
+        float vv[50];
+        for (int j = 0; j < 50; j++)
+            tv[j] = t++, vv[j] = (float)(1000 + k * 50 + j);
+        if ((rc = tsdbc_insert_series(c, id, tv, vv, 50)) != 0)
+            die("a write during slow snapshot make: %s", ers(rc));
+        if ((rc = tsdbc_flush(c)) != 0)
+            die("flush during slow snapshot make: %s", ers(rc));
+        nanosleep(&s1, NULL);
+    }
     /* r4-xferinst: it fetches a snapshot from the leader, installs it, opens again and joins the ISR */
     t0 = now_ms();
     while (!log_has(R, "snapshot installed")) {
@@ -8445,9 +8470,32 @@ static void scen_keepcap(void)
         nanosleep(&ms100, NULL);
     }
     await_isr(0, "plant", 3, 30000, "the replica that installed a snapshot joins the ISR");
+    /* Verify the replica caught up in a single snapshot (open_gen 3: 1 initial, 2 on restart before install, 3 after
+     * install — never 4+, which would mean a second snapshot livelock). */
+    const struct meta_replica *rr = NULL;
+    if (!vol_rec(0, "plant", &v) || !(rr = rep_of(&v, R)))
+        die("no record of plant after snapshot catch-up");
+    if (rr->open_gen > 3)
+        die("replica %d open_gen is %" PRIu64 ", expected <= 3 (WAL pin should prevent a second snapshot)",
+            R, rr->open_gen);
+    /* Verify the pin cleared once R joined ISR: flushing further segments past repl_retain_s prunes again. */
+    for (int k = 0; k < 4; k++) {
+        int64_t tv[20];
+        float vv[20];
+        for (int j = 0; j < 20; j++)
+            tv[j] = t++, vv[j] = (float)(2000 + k * 20 + j);
+        if ((rc = tsdbc_insert_series(c, id, tv, vv, 20)) != 0)
+            die("a write after ISR rejoin: %s", ers(rc));
+        if ((rc = tsdbc_flush(c)) != 0)
+            die("flush after ISR rejoin: %s", ers(rc));
+        nanosleep(&s1, NULL);
+    }
     t++;
     if ((rc = tsdbc_insert_series(c, id, &t, &val, 1)) != 0)
         die("a write after the replica installed a snapshot: %s", ers(rc));
+    int nw_after = wal_count(L, 1);
+    if (nw_after > 5)
+        die("the leader kept %d WAL segments after R rejoined ISR (stale snapshot pin)", nw_after);
     int want_rows = rows_of(c, id), got_rows = -1;
     tsdbc *cr = client(R);
     for (t0 = now_ms(); (got_rows = rows_of(cr, id)) != want_rows && now_ms() - t0 < 10000;)
@@ -8457,8 +8505,9 @@ static void scen_keepcap(void)
     tsdbc_close(cr);
     tsdbc_close(c);
     stop_all();
-    printf("  past repl_retain_s the leader keeps %d WAL segments, the replica back is told it needs a snapshot,"
-           " installs one, joins the ISR and holds the leader's %d rows\n", nw, want_rows);
+    printf("  past repl_retain_s the leader keeps %d WAL segments, pins WAL across 4.5 s snapslowsend,"
+           " replica installs once (open_gen %" PRIu64 "), joins ISR (WAL back to %d segs) and holds all %d rows\n",
+           nw, rr->open_gen, nw_after, want_rows);
 }
 
 /* ---- snapshot transfer (r4-xferlink; server/rsnap.c, R4 plan D2, D5, D7, D18) */

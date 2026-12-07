@@ -175,7 +175,9 @@ static void fill_state(struct replfile_state *st, const struct cvolfs_rec *r)
 
 int cvolfs_disk_scannable(const struct cvolfs_disk *d, int log_on_hdd)
 {
-    if (!d || !d->present || (d->state != META_STORE_UP && !d->recovering) || !d->path[0])
+    if (!d || !d->present || !d->path[0])
+        return 0;
+    if (d->state != META_STORE_UP && !(d->state == META_STORE_DOWN && d->recovering))
         return 0;
     if (d->disk_class == DISK_CLASS_NVME || d->disk_class == DISK_CLASS_SSD)
         return 1;
@@ -345,6 +347,7 @@ int cvolfs_clean_tmp(const char *root, uint32_t number)
         closedir(d);
         return -1;
     }
+    (void)fsync(dirfd(d)); /* flush unlinks (and crashfs saved entries) before rmdir */
     closedir(d);
     if (rmdir(tmp) != 0 && errno != ENOENT) {
         say("volume %" PRIu32 ": cannot remove the leftover %s: %s", number, tmp, strerror(errno));

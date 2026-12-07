@@ -71,6 +71,7 @@ uint64_t eckeep_copies_undigested(eng *db);
 int eckeep_add_job(eng *db, struct ecd_job *j);
 /* kept copies counted lost (D25: a copy that fails its checksums while its object matches) */
 uint64_t eckeep_copies_lost(eng *db);
+void eckeep_note_lost(eng *db, size_t n);
 
 /* The engine's hooks (src/tier.h): db->ecstate->keep. eckeep_eng_stop (eng_close, eng_halt) joins the digest thread;
  * once stopped it never starts again. Each does nothing without a tier. */

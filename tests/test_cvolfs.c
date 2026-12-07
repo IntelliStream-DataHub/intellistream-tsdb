@@ -929,6 +929,22 @@ static void test_two_disks(void)
     CHECK(down_rc1 != 0 && strstr(log, d1) != NULL && !exists(d0, "v2"));
     disks[1].state = META_STORE_UP;
 
+    /* 3c. OUT / DESTROYED disk with recovering=1 must NOT be scannable and must NOT cause duplicate-dir refusal when
+     * the rebuilt replica sits on an UP sibling disk. */
+    CHECK(sh("cp -a '%s/v2' '%s/v2'", d1, d0) == 0);
+    disks[0].state = META_STORE_OUT;
+    disks[0].recovering = 1;
+    CHECK(!cvolfs_disk_scannable(&disks[0], 0));
+    r2 = rec(2, o2c.gen, o2c.nonce);
+    cap_begin();
+    CHECK(cvolfs_prepare_disks(d0, disks, 2, &r2, &o2c) == 0 && o2c.gen == 4 && strcmp(o2c.disk_root, d1) == 0);
+    cap_end(NULL, 0);
+    disks[0].state = META_STORE_DESTROYED;
+    CHECK(!cvolfs_disk_scannable(&disks[0], 0));
+    disks[0].state = META_STORE_UP;
+    disks[0].recovering = 0;
+    CHECK(sh("rm -rf '%s/v2'", d0) == 0);
+
     /* 4. E51 placement rules: WAL bytes/s weighting, young_move_pct, nvme before ssd, log_on_hdd. */
     /* 4a. WAL bytes/s weighting: 1 hot replica (10 MB/s) on d0 vs 2 idle replicas on d1 -> picks d1. */
     disks[0].nreplicas = 1, disks[0].wal_bps = 10.0 * 1024 * 1024;

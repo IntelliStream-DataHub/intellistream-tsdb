@@ -107,9 +107,9 @@ int cvolset_unnamed(const struct cluster_vol_rec *recs, uint32_t n, uint32_t num
     return !(n >= CLUSTER_REPORT_VOLS && number > recs[n - 1].number);
 }
 
-static int sync_root(const char *root)
+static int sync_dir(const char *path)
 {
-    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
         return -1;
     int rc = fsync(fd);
@@ -120,29 +120,76 @@ static int sync_root(const char *root)
 static int rm_one(const char *p, const struct stat *sb, int flag, struct FTW *f)
 {
     (void)sb, (void)f;
-    return (flag == FTW_DP ? rmdir(p) : unlink(p)) != 0 && errno != ENOENT ? -1 : 0;
+    if (flag == FTW_DP) {
+        (void)sync_dir(p); /* flush unlinks (and crashfs saved entries) before rmdir */
+        return rmdir(p) != 0 && errno != ENOENT ? -1 : 0;
+    }
+    return unlink(p) != 0 && errno != ENOENT ? -1 : 0;
 }
+
+struct rm_job {
+    struct rm_job *next;
+    char *path;
+};
+static pthread_mutex_t rm_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct rm_job *rm_inflight;
 
 static void *rm_main(void *arg)
 {
-    char *p = arg;
-    if (nftw(p, rm_one, 16, FTW_DEPTH | FTW_PHYS) != 0)
-        say("cannot remove %s: %s (left for an operator)", p, strerror(errno));
-    free(p);
+    struct rm_job *j = arg;
+    if (nftw(j->path, rm_one, 16, FTW_DEPTH | FTW_PHYS) != 0 && errno != ENOENT)
+        say("cannot remove %s: %s (left for an operator)", j->path, strerror(errno));
+    pthread_mutex_lock(&rm_mu);
+    for (struct rm_job **pp = &rm_inflight; *pp; pp = &(*pp)->next) {
+        if (*pp == j) {
+            *pp = j->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&rm_mu);
+    free(j->path);
+    free(j);
     return NULL;
 }
 
 void cvolset_delete_bg(const char *path)
 {
-    char *p = strdup(path);
+    struct rm_job *j = calloc(1, sizeof *j);
+    if (!j)
+        return;
+    j->path = strdup(path);
+    if (!j->path) {
+        free(j);
+        return;
+    }
+    pthread_mutex_lock(&rm_mu);
+    for (struct rm_job *cur = rm_inflight; cur; cur = cur->next) {
+        if (!strcmp(cur->path, j->path)) {
+            pthread_mutex_unlock(&rm_mu);
+            free(j->path);
+            free(j);
+            return; /* already being deleted */
+        }
+    }
+    j->next = rm_inflight;
+    rm_inflight = j;
+    pthread_mutex_unlock(&rm_mu);
     pthread_t th;
     pthread_attr_t a;
-    if (!p)
-        return;
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &a, rm_main, p) != 0)
-        free(p); /* left: the next start's prepare finds it */
+    if (pthread_create(&th, &a, rm_main, j) != 0) {
+        pthread_mutex_lock(&rm_mu);
+        for (struct rm_job **pp = &rm_inflight; *pp; pp = &(*pp)->next) {
+            if (*pp == j) {
+                *pp = j->next;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&rm_mu);
+        free(j->path);
+        free(j); /* left: the next start's prepare finds it */
+    }
     pthread_attr_destroy(&a);
 }
 
@@ -164,7 +211,7 @@ int cvolset_setaside(const char *root, uint32_t number, const char *kind, uint64
         return -1;
     }
     int nosync = cvolfs_test_mutant == CVOLFS_MUT_REMOVENODIRSYNC && !strcmp(kind, "removed");
-    if (!nosync && sync_root(root) != 0) {
+    if (!nosync && sync_dir(root) != 0) {
         say("volume %" PRIu32 ": cannot sync %s after renaming %s: %s", number, root, from, strerror(errno));
         return -1;
     }

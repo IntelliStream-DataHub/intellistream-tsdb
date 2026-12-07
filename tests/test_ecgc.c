@@ -1386,20 +1386,22 @@ static void cluster_gc_case(void)
         }
     }
 
-    /* 2. WAL record naming an object (MK_COLD, no listed .ec on disk) protects it from orphan sweep (kills gcnamedorphan). */
+    /* 2. WAL record naming an object (MK_COLD output or retired oid, no listed/retired .ec on disk) protects it from
+     * orphan sweep (kills gcnamedorphan and verifies scan_wal_seg retired-oid protection). */
     {
         char dir[PATH_MAX];
-        uint8_t oid_log[16], oid_orph[16];
+        uint8_t oid_log[16], oid_ret_wal[16], oid_orph[16];
         fresh("cg_wal", dir, sizeof dir);
         make_cluster_dir(dir);
         mock_jr mj = {0};
         struct jr_ops jops = {0};
         h x = {0};
         atomic_store(&MC.suspended, false);
-        /* Epoch 1 writes two objects (no .ec files); then epoch 2 takes over. */
+        /* Epoch 1 writes three objects (no .ec files); then epoch 2 takes over. */
         CHECK(open_cluster_leader(&x, dir, 1, &mj, &jops) == 0);
         if (x.db) {
             put_object_epoch(&x, 1, junk, sizeof junk, oid_log);
+            put_object_epoch(&x, 1, junk, sizeof junk, oid_ret_wal);
             put_object_epoch(&x, 1, junk, sizeof junk, oid_orph);
             h_close(&x);
         }
@@ -1407,19 +1409,20 @@ static void cluster_gc_case(void)
         CHECK(open_cluster_leader(&x, dir, 2, &mj, &jops) == 0);
         if (x.db) {
             CHECK(chunk_be_see_epoch(tier_backend(x.t), x.db->tier_vol, 2) == 0);
-            /* Append an MK_COLD naming oid_log (no .ec file on disk) into the leader's WAL. */
+            /* Append an MK_COLD naming oid_log (output) and oid_ret_wal (retired) with no .ec files on disk. */
             uint8_t obuf[64];
             uint8_t dummy_rec[8] = {1, 2, 3, 4, 5, 6, 7, 8};
             size_t olen = mk_cold_obj_put(obuf, oid_log, dummy_rec, sizeof dummy_rec);
             mk cm = {.type = MK_COLD, .span = 1};
             cm.u.cold = (mk_cold){.z = 1, .flush_through = 0, .stripe_version = 1, .key = 0, .nobjs = 1,
-                                  .objs = obuf, .objs_len = olen};
+                                  .nretired = 1, .objs = obuf, .objs_len = olen, .retired = oid_ret_wal};
             uint64_t cpos = 0;
             CHECK(jr_markers_append(x.db, &cm, 1, "test cold", &cpos) == 0 && cpos > 0);
             CHECK(jr_markers_wait(x.db, cpos, "test cold") == 0);
             ecgc_tier_work(x.t);
             CHECK(chunks(dir, oid_orph) == 0);
-            CHECK(chunks(dir, oid_log) == npos(oid_log)); /* fails with gcnamedorphan! */
+            CHECK(chunks(dir, oid_log) == npos(oid_log));       /* fails with gcnamedorphan! */
+            CHECK(chunks(dir, oid_ret_wal) == npos(oid_ret_wal)); /* retired oid in MK_COLD spared by scan_wal_seg */
             CHECK(ecgcmk_pending_count(x.db) == 0);
             h_close(&x);
         }

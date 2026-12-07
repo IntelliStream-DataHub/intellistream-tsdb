@@ -1320,7 +1320,14 @@ cgroup, so `nice` does not keep your work out of its way.
   `v<N>`, root fsync, remove (`snap_leftovers` decides every crash state; neither release `v<N>.snap` nor open `v<N>`
   before it ran). A rebuilt copy needs twice the volume's space meanwhile: the receiver checks free space first, so a
   rebuild never runs a live volume's WAL into ENOSPC (fail-stop). `src/snapshot.c` is in the embedded bindings' copy of
-  `src/*.c` and builds without `TSDB_EC`. Tests `test_snapshot` (windows, merges during the links, random writers,
+  `src/*.c` and builds without `TSDB_EC`. While a leader builds/sends a snapshot at cut P and the receiver installs it,
+  `server/rsnap.c` pins `eng_leader_snap_pin(db, P + 1)` (immune to `repl_retain_s` and excluded from
+  `eng_leader_keep_excess`, while `repl_retain_mb` stays a hard cap; `RS_PIN_INSTALL_MS` scaled by snapshot size up to
+  `RS_PIN_MAX_MS`, `RS_PIN_STALL_MS`, sliding forward with peer ACKs and cleared on ISR join; `pin_dirty` retries if
+  quiesced). On replica open (`replica_open_log`), trailing empty 0-byte WAL segments above `MAX(parts_seq, kept_seq)`
+  left by a crashed pre-open are unlinked and dir-fsynced so tail appends to the prior segment succeed. Disk replacement
+  adoption (`server/disks.c`) calls internal `tsdb_health_reset_up` (`tools/libtsdb.map` local) to reset a `DOWN` domain
+  to `UP` with fresh flap/raw state. Tests `test_snapshot` (windows, merges during the links, random writers,
   power loss at every step), mutants in the Makefile's `test_snapshot` loops (`snapafterp` ... `snapinstnodirsync`, `snapnoreserved`; `snapinstnoppos` ...
   `snapecnoppos` with `--only ec`).
 - **Replica set versions** (R4; `server/meta.c`, `src/repl.c`, `server/rset.c`). A volume's `set_version` is raised by
@@ -1595,7 +1602,9 @@ cgroup, so `nice` does not keep your work out of its way.
     (retiring named `.ec` parts as `retired_*.ec` and own non-`.ec` parts `<= Z` as `settled_*` under intent v5, diverging
     on parts `> Z`, with `ecapply_cold_decide_ex` handling empty-output recovery) and verify `MK_DIGEST` synchronously on
     jobs with `retired_*.ec` before advancing `applied` (with bounded transient-`UNAVAILABLE` retry, never acknowledging on
-    read failure or mismatch). Test hooks `TSDB_REENCODE_HOLD` (a conversion's REENCODE too), `TSDB_ECCOLD_TEST=pause_before_digest=<path>`,
+    transient unavailability or digest mismatch/`ECD_REFUSED`; per D25, permanent chunk absence or rot across UP stores
+    after bounded retry sets `ECDJ_ROT`/`ECKEEP_ROT`, counts copies lost, and releases unchecked so historical WAL
+    catch-up after GC or stripe rebuild does not fail-stop). Test hooks `TSDB_REENCODE_HOLD` (a conversion's REENCODE too), `TSDB_ECCOLD_TEST=pause_before_digest=<path>`,
     `TSDB_ECCOLD_MUTANT=retiredunnamed`, `TSDB_ECGC_MUTANT=gcbeforedigest`; tests `test_ecapply --case reencode`,
     `test_cluster reencode` (in `CLUSTER_SCEN_3`), and `make reencode-mutants` (`retiredunnamed`, `gcbeforedigest`).
     Cluster unsettle (`r10-unsettle`, `MK_UNSETTLE = 14`, §6.4, D14, D27) converts settled keys back to plain `.part`

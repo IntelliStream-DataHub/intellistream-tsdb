@@ -2975,8 +2975,62 @@ static void test_reencode(void)
         }
         lclose(&L);
     }
+
+    /* Part F: retired .ec object whose chunks were already removed across all UP stores (e.g. a freshly reset replica
+     * catching up through historical WAL after MK_GC/stripe rebuild) MUST NOT fail-stop replica_apply or mark
+     * DIVERGED: per D25, synchronous MK_DIGEST releases the retired copies unchecked and advances applied to last. */
+    {
+        lt L;
+        rt R;
+        rec_reset();
+        if (!start("reencode-diggone", &L))
+            return;
+        make_replica(&L, &R);
+        CHECK(rows(L.db, L.s[0], 0, 0, 200, 1.0f) == 0);
+        CHECK(eng_optimize(L.db) == 0);
+        CHECK(settle_key(L.db, KEY) == 0);
+        CHECK(rows(L.db, L.s[0], 0, 200, 200, 201.0f) == 0);
+        CHECK(eng_optimize(L.db) == 0);
+        CHECK(settle_key(L.db, KEY) == 0);
+        part *ec[8];
+        size_t ne = parts_of(L.db, KEY, ec, 8, true);
+        CHECK(ne == 2);
+        uint8_t gone_oid[16];
+        struct ecpart *ec0 = atomic_load(&ec[0]->ec);
+        CHECK(ec0 != NULL);
+        memcpy(gone_oid, ec0->rec.oid, 16);
+        CHECK(eng_reencode(L.db, KEY, ec, ne, NULL) == 0);
+        unref_all(ec, ne);
+        uint64_t cpos = L.x.cold_fno, last = LAST;
+        CHECK(cpos > 0 && last > cpos);
+        lstop(&L);
+
+        if (ropen(&L, &R, 0) == 0) {
+            CHECK(feed(&R, cpos) == 0);
+            CHECK(replica_applied_end(R.db) == cpos);
+            /* Remove all chunks of one retired .ec object across all UP stores (simulates prior GC/store wipe). */
+            coldvol *cv = tier_cold(R.db);
+            CHECK(cv != NULL);
+            for (unsigned pos = 0; cv && pos < 3; pos++) {
+                int drc = cv->ops->del(cv->ctx, gone_oid, pos, 1, COLD_DEL_GC);
+                CHECK(drc == 0 || drc == TSDB_ERR_NOTFOUND);
+            }
+            /* Synchronous MK_DIGEST sees permanent absence (all stores UP) and completes cleanly per D25. */
+            uint64_t lost0 = eckeep_copies_lost(R.db);
+            CHECK(replica_apply(R.db, last) == 0);
+            CHECK(replica_applied_end(R.db) == last);
+            CHECK(eckeep_copies_lost(R.db) > lost0);
+            CHECK(!atomic_load(&R.db->diverged));
+            CHECK(holds(R.db, L.s[0], 0, 0, 400, 1.0f));
+            CHECK(eng_check(R.db) == 0);
+            rstop(&R);
+        } else {
+            CHECK(0);
+        }
+        lclose(&L);
+    }
     printf("  reencode: leader MK_COLD(nretired) + MK_DIGEST + GC floor gate + replica apply + above-Z DIVERGED + "
-           "mid-intent crash + empty output + digest outage gate\n");
+           "mid-intent crash + empty output + digest outage gate + retired chunks gone\n");
 }
 
 int main(int argc, char **argv)

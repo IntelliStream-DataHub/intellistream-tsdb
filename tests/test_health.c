@@ -6,6 +6,7 @@
 #include "tsdb.h"
 #include "outagefs_ctl.h"
 #include "../src/health_rules.h"
+extern void tsdb_health_reset_up(tsdb_health *h, int dom);
 
 #include <dirent.h>
 #include "watchdog.h"
@@ -407,6 +408,26 @@ int main(int argc, char **argv)
     h = tsdb_health_open(&o);
     int ds = tsdb_health_add_domain(h, "slowboot", da2);
     CHECK(wait_state(ds, TSDB_DOM_DEGRADED, 3000));
+    CHECK(cmd("heal", da2, NULL) == 0);
+    tsdb_health_close(h);
+    h = NULL;
+
+    /* adopted replacement reset: tsdb_health_reset_up transitions a DOWN domain directly back to UP (unlike
+     * tsdb_health_set_up which only transitions RECOVERING -> UP) so a subsequent EIO fires UP -> DOWN again. */
+    o.auto_up = 0;
+    h = tsdb_health_open(&o);
+    int drst = tsdb_health_add_domain(h, "resetup", da2);
+    CHECK(cmd("eio", da2, NULL) == 0);
+    CHECK(wait_state(drst, TSDB_DOM_DOWN, 3000));
+    CHECK(cmd("heal", da2, NULL) == 0);
+    /* Still DOWN (before recover_ms): tsdb_health_set_up is a no-op, tsdb_health_reset_up resets to UP immediately. */
+    tsdb_health_set_up(h, drst);
+    CHECK(tsdb_health_state(h, drst) == TSDB_DOM_DOWN);
+    tsdb_health_reset_up(h, drst);
+    CHECK(tsdb_health_state(h, drst) == TSDB_DOM_UP);
+    /* Second EIO on the adopted slot must fire UP -> DOWN again. */
+    CHECK(cmd("eio", da2, NULL) == 0);
+    CHECK(wait_state(drst, TSDB_DOM_DOWN, 3000));
     CHECK(cmd("heal", da2, NULL) == 0);
     tsdb_health_close(h);
     h = NULL;

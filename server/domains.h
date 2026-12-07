@@ -703,6 +703,13 @@ static void *dom_disk_recover_main(void *arg)
             memcpy(vols, dom.disks[disk_idx].vols, nv * sizeof vols[0]);
         pthread_mutex_unlock(&dom.disk_mu);
 
+        /* Exit cleanly if the disk went OUT/DESTROYED or was replaced by a new blank disk while sleeping. */
+        struct disk_info di[DISKS_MAX];
+        int nd = disks_list(di, DISKS_MAX);
+        if (disk_idx >= nd || memcmp(di[disk_idx].store_id, sid, 16) != 0 ||
+            di[disk_idx].state == META_STORE_OUT || di[disk_idx].state == META_STORE_DESTROYED)
+            break;
+
         /* Also include any currently-failed volume on this disk that may have stopped while disk was DOWN. */
         uint32_t cur[CLUSTER_REPORT_VOLS];
         uint32_t ncur = cvol_vols_on_disk(sid, cur, CLUSTER_REPORT_VOLS);
@@ -731,6 +738,12 @@ static void *dom_disk_recover_main(void *arg)
                 break;
             }
             if (vol_diverged(vols[i], NULL)) {
+                done_v[i] = 1;
+                continue;
+            }
+            /* Skip volumes already rebuilt and running cleanly on another disk (e.g. sibling NVMe after OUT). */
+            uint8_t cur_sid[16];
+            if (!repld_failed(vols[i]) && cvol_vol_disk(vols[i], NULL, 0, cur_sid) == 0 && memcmp(cur_sid, sid, 16) != 0) {
                 done_v[i] = 1;
                 continue;
             }

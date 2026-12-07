@@ -85,6 +85,12 @@ enum { RS_B_PROMOTING = 1, RS_B_MAX = 2, RS_B_STALE = 3, RS_B_MAKE = 4 };
 #define RS_TICK_EVERY_MS 200
 #define RS_MAKE_TRIES 4
 #define RS_SPACE_MIN (1ull << 30)
+/* Post-send WAL pin grace bounds: keep P + 1 onward immune to repl_retain_s while the receiver installs the snapshot,
+ * reopens, and catches up through WAL segments flushed during transfer (prevents snapshot livelock when transfer +
+ * install exceeds repl_retain_s). repl_retain_mb still caps total disk usage. */
+#define RS_PIN_INSTALL_MS 60000
+#define RS_PIN_STALL_MS 30000
+#define RS_PIN_MAX_MS 600000
 
 enum { R_SRC = 1, R_DST };
 /* a receiver: PREP (its directory being made) -> ASKED -> FILES (SNAPMAN in, space checked, GO sent) -> COMPLETE;
@@ -119,6 +125,8 @@ struct rjob {
     struct pl_xxh h;
     struct plink *cur_l;
     uint64_t start_ms, last_ms, progress_ms, down_ms;
+    uint64_t pin_pos; /* source: snapshot cut P pinned in eng->lead_snap_pin (valid when pin_set) */
+    int pin_set;
 };
 
 /* the fd of a file queued on a link: the link's until `done` */
@@ -134,11 +142,25 @@ struct wtask {
     struct rjob *j;
 };
 
+/* per-peer post-send WAL pin on the leader (held from RS_T_DONE(0) until the receiver reopens and joins ISR) */
+struct rsnap_pin {
+    int active;
+    uint32_t peer;
+    uint64_t epoch;
+    uint64_t init_pos;    /* snapshot cut P */
+    uint64_t pin_pos;     /* starts at P, slides forward with peer.acked */
+    uint64_t start_ms;    /* monotonic ms at RS_T_DONE(0) */
+    uint64_t progress_ms; /* monotonic ms of last ack advance */
+    uint64_t install_ms;  /* pre-reopen install grace (scaled with snapshot size, capped at RS_PIN_MAX_MS) */
+    int reopened;         /* 1 once post-DONE ACK with acked >= init_pos observed */
+};
+
 /* per volume: the next request no sooner than this; lines said once; persistent receiver rebuild episode state */
 struct rvs {
     uint32_t vol;
     uint64_t retry_at, tick_ms;
     int said_space, said_wait, said_stale;
+    int pin_dirty; /* 1 if a pin sync ran while the engine was quiesced/absent and must be retried */
     /* Persistent receiver rebuild progress across RS_STALL_MS (30 s) abandon/retry loops (R14, §14.4 15-min stall):
      * stays active from first rsnap_need() until install succeeds, volume joins ISR / leaves M_REPLICA, or closes. */
     int dst_active;
@@ -146,6 +168,7 @@ struct rvs {
     uint64_t dst_progress_ms;
     uint64_t dst_bytes_done;
     uint64_t dst_bytes_total;
+    struct rsnap_pin pins[REPL_MAX_NODES];
 };
 
 static struct {
@@ -161,7 +184,7 @@ static struct {
     struct rsnap_stats st;
     /* test hooks (TSDB_REPLD_TEST) */
     int hold, promoting_hook, flip, flipped, nodone, stalereq, stalesent, srcstall, srcstalled, fakesrc, blind;
-    uint64_t free_hook, slowmake_ms;
+    uint64_t free_hook, slowmake_ms, slowsend_ms;
     /* timers; the hooks shorten them */
     uint64_t stall_ms, down_ms, waitdone_ms;
 } S = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .stall_ms = RS_STALL_MS,
@@ -188,7 +211,9 @@ static void hooks_read(void)
     const char *f = strstr(te, "snapfree=");
     if (f)
         S.free_hook = strtoull(f + 9, NULL, 10);
-    struct { const char *k; uint64_t *v; } ms[] = {{"snapslowmake=", &S.slowmake_ms}, {"snapstallms=", &S.stall_ms},
+    struct { const char *k; uint64_t *v; } ms[] = {{"snapslowmake=", &S.slowmake_ms},
+                                                    {"snapslowsend=", &S.slowsend_ms},
+                                                    {"snapstallms=", &S.stall_ms},
                                                  {"snapdownms=", &S.down_ms}, {"snapwaitdonems=", &S.waitdone_ms}};
     for (size_t i = 0; i < sizeof ms / sizeof ms[0]; i++)
         if ((f = strstr(te, ms[i].k)))
@@ -402,6 +427,50 @@ static struct rvs *vs_get(uint32_t vol)
         return &S.vs[0]; /* never: one driver per volume, at most CLUSTER_REPORT_VOLS of them */
     S.vs[S.nvs].vol = vol;
     return &S.vs[S.nvs++];
+}
+
+/* Minimum active snapshot WAL pin (P + 1, or 0 if none) for volume `vol`; caller holds S.mu. */
+static uint64_t vol_pin_locked(uint32_t vol)
+{
+    uint64_t lo = 0;
+    for (struct rjob *j = S.jobs; j; j = j->next) {
+        if (j->dead || j->role != R_SRC || j->vol != vol || !j->pin_set)
+            continue;
+        uint64_t p1 = j->pin_pos + 1;
+        if (!lo || p1 < lo)
+            lo = p1;
+    }
+    for (uint32_t vi = 0; vi < S.nvs; vi++) {
+        if (S.vs[vi].vol != vol)
+            continue;
+        for (int pi = 0; pi < REPL_MAX_NODES; pi++) {
+            if (!S.vs[vi].pins[pi].active)
+                continue;
+            uint64_t p1 = S.vs[vi].pins[pi].pin_pos + 1;
+            if (!lo || p1 < lo)
+                lo = p1;
+        }
+        break;
+    }
+    return lo;
+}
+
+/* Sync `db->lead_snap_pin` under S.mu so concurrent updates across worker/tick/link threads stay totally ordered.
+ * Caller must NOT hold S.mu or rv->mu (tsdb_cvol_unref may close the last engine ref). */
+static void rs_sync_pin(uint32_t vol)
+{
+    struct eng *db = G.t ? tsdb_cvol_ref(G.t, vol) : NULL;
+    pthread_mutex_lock(&S.mu);
+    struct rvs *v = vs_get(vol);
+    if (!db) {
+        v->pin_dirty = 1; /* engine quiesced or absent: retry on next rsnap_tick once resumed */
+        pthread_mutex_unlock(&S.mu);
+        return;
+    }
+    v->pin_dirty = 0;
+    eng_leader_snap_pin(db, vol_pin_locked(vol));
+    pthread_mutex_unlock(&S.mu);
+    tsdb_cvol_unref(&db);
 }
 
 static struct rjob *job_find(int role, uint32_t vol, uint64_t req)
@@ -920,14 +989,23 @@ static void src_req(struct plink *l, const uint8_t *p, size_t n)
         free(hist);
         return;
     }
-    if (j && j->peer == from)
+    int pin_dropped = 0;
+    if (j && j->peer == from) {
         src_abort(j, "the receiver asked again"); /* it abandoned the old one */
+        pin_dropped = 1;
+    }
+    struct rvs *v = vs_get(vol);
+    for (int pi = 0; pi < REPL_MAX_NODES; pi++) {
+        if (v->pins[pi].active && v->pins[pi].peer == from) {
+            memset(&v->pins[pi], 0, sizeof v->pins[pi]);
+            pin_dropped = 1;
+        }
+    }
     if (!why && ((jobs_alive(R_SRC, fake) >= max && G.mutant != RM_SNAPNOSRCMAX) || S.stopping)) {
         if (fake)
             say("TEST: volume %" PRIu32 ": a source job is counted for <dir>/snapfakesrc (snapfakesrc)", vol);
         why = RS_B_MAX;
     }
-    struct rvs *v = vs_get(vol);
     if (why == RS_B_STALE && !v->said_stale)
         say("volume %" PRIu32 ": a snapshot request from node %" PRIu32 " (set version %" PRIu64 ", epoch %" PRIu64
             ") is refused as stale: this member has set version %" PRIu64 ", epoch %" PRIu64 " (said once until one"
@@ -936,6 +1014,8 @@ static void src_req(struct plink *l, const uint8_t *p, size_t n)
     if (why || !(j = calloc(1, sizeof *j))) {
         STAT(busy, 1);
         pthread_mutex_unlock(&S.mu);
+        if (pin_dropped)
+            rs_sync_pin(vol);
         rs_send(from, RS_T_BUSY, vol, req, why ? why : RS_B_MAX);
         free(hist);
         return;
@@ -948,6 +1028,8 @@ static void src_req(struct plink *l, const uint8_t *p, size_t n)
     S.jobs = j;
     task_add(W_MAKE, j);
     pthread_mutex_unlock(&S.mu);
+    if (pin_dropped)
+        rs_sync_pin(vol);
 }
 
 /* a file of a source left its link (the link's thread) */
@@ -956,12 +1038,15 @@ static void src_done(void *arg, uint64_t file, int status, uint64_t sent)
     (void)file;
     struct stick *t = arg;
     close(t->fd);
+    int sync_pin = 0;
+    uint32_t vnum = t->vol;
     pthread_mutex_lock(&S.mu);
     struct rjob *j = job_find(R_SRC, t->vol, t->req);
     if (j) {
-        if (status != PL_OK)
+        if (status != PL_OK) {
             src_abort(j, status == PL_E_REFUSED ? "the receiver refused a file" : "a file could not be sent");
-        else {
+            sync_pin = 1;
+        } else {
             STAT(bytes_sent, sent);
             uint64_t now = ms_now();
             j->last_ms = now;
@@ -978,6 +1063,8 @@ static void src_done(void *arg, uint64_t file, int status, uint64_t sent)
         }
     }
     pthread_mutex_unlock(&S.mu);
+    if (sync_pin)
+        rs_sync_pin(vnum);
     free(t);
 }
 
@@ -1091,15 +1178,57 @@ void rsnap_frame(struct plink *l, uint8_t type, const uint8_t *p, size_t n)
             task_add(W_NEXT, j);
         }
         break;
-    case RS_T_DONE:
+    case RS_T_DONE: {
+        int sync_pin = 0;
         if (arg == 0) {
             STAT(sent, 1);
+            uint64_t now = ms_now();
             say("volume %" PRIu32 ": snapshot sent to node %" PRIu32 ": %" PRIu64 " bytes in %.1f s", vol, from,
-                j->moved, (double)(ms_now() - j->start_ms) / 1000);
+                j->moved, (double)(now - j->start_ms) / 1000);
+            /* Zero-gap handoff: keep WAL pinned from snapshot P + 1 until the receiver installs, reopens, and joins ISR. */
+            if (j->pin_set) {
+                struct rvs *v = vs_get(vol);
+                int slot = -1;
+                for (int pi = 0; pi < REPL_MAX_NODES; pi++) {
+                    if (v->pins[pi].active && v->pins[pi].peer == j->peer) {
+                        slot = pi;
+                        break;
+                    }
+                    if (slot < 0 && !v->pins[pi].active)
+                        slot = pi;
+                }
+                if (slot >= 0) {
+                    /* Scale pre-reopen install grace with snapshot size (+1 s per 10 MiB, capped at RS_PIN_MAX_MS)
+                     * so checksum verification + reopen on large volumes never outlasts the pin. */
+                    uint64_t ims = RS_PIN_INSTALL_MS + (j->total / (10ull << 20)) * 1000ull;
+                    if (ims > RS_PIN_MAX_MS)
+                        ims = RS_PIN_MAX_MS;
+                    v->pins[slot] = (struct rsnap_pin){
+                        .active = 1,
+                        .peer = j->peer,
+                        .epoch = j->epoch,
+                        .init_pos = j->pin_pos,
+                        .pin_pos = j->pin_pos,
+                        .start_ms = now,
+                        .progress_ms = now,
+                        .install_ms = ims,
+                        .reopened = 0,
+                    };
+                } else {
+                    say("volume %" PRIu32 ": no free snapshot WAL pin slot for node %" PRIu32, vol, j->peer);
+                }
+            }
             job_drop(j);
-        } else
+            sync_pin = 1;
+        } else {
             src_abort(j, arg == -2 ? "the receiver has not the space for it" : "the receiver abandoned it");
-        break;
+            sync_pin = 1;
+        }
+        pthread_mutex_unlock(&S.mu);
+        if (sync_pin)
+            rs_sync_pin(vol);
+        return;
+    }
     }
     pthread_mutex_unlock(&S.mu);
 }
@@ -1122,11 +1251,66 @@ void rsnap_tick(struct rvol *rv)
         v->dst_bytes_done = 0;
         v->dst_bytes_total = 0;
     }
-    if (now - v->tick_ms < RS_TICK_EVERY_MS || !S.jobs) {
+    int any_pins = 0;
+    for (int pi = 0; pi < REPL_MAX_NODES; pi++)
+        if (v->pins[pi].active)
+            any_pins = 1;
+    if (now - v->tick_ms < RS_TICK_EVERY_MS || (!S.jobs && !any_pins && !v->pin_dirty)) {
         pthread_mutex_unlock(&S.mu);
         return;
     }
     v->tick_ms = now;
+    int pin_changed = v->pin_dirty && rv->mode == M_WRITER, pin_loosened = pin_changed;
+    for (int pi = 0; pi < REPL_MAX_NODES; pi++) {
+        struct rsnap_pin *pin = &v->pins[pi];
+        if (!pin->active)
+            continue;
+        int clear = 0;
+        if (rv->mode != M_WRITER || rv->failed || rv->epoch != pin->epoch) {
+            clear = 1;
+        } else {
+            int pslot = -1;
+            for (uint32_t k = 0; k < rv->rec.nrep; k++)
+                if (rv->rec.rep[k].node == pin->peer) {
+                    pslot = (int)k;
+                    break;
+                }
+            int peer_in_isr = 0;
+            for (uint32_t k = 0; k < rv->rec.nisr; k++)
+                if (rv->rec.isr[k] == pin->peer) {
+                    peer_in_isr = 1;
+                    break;
+                }
+            if (pslot < 0 || peer_in_isr) {
+                clear = 1;
+            } else {
+                const struct rpeer *rp = &rv->peer[pslot];
+                if (rp->heard && rp->acked_ms > pin->start_ms && rp->acked >= pin->init_pos) {
+                    pin->reopened = 1;
+                    if (rp->acked > pin->pin_pos) {
+                        pin->pin_pos = rp->acked;
+                        pin->progress_ms = now;
+                        pin_changed = 1;
+                        pin_loosened = 1;
+                    }
+                }
+                if (!pin->reopened) {
+                    uint64_t grace = pin->install_ms ? pin->install_ms : RS_PIN_INSTALL_MS;
+                    if (now > pin->start_ms && now - pin->start_ms >= grace)
+                        clear = 1;
+                } else {
+                    if ((now > pin->progress_ms && now - pin->progress_ms >= RS_PIN_STALL_MS) ||
+                        (now > pin->start_ms && now - pin->start_ms >= RS_PIN_MAX_MS))
+                        clear = 1;
+                }
+            }
+        }
+        if (clear) {
+            memset(pin, 0, sizeof *pin);
+            pin_changed = 1;
+            pin_loosened = 1;
+        }
+    }
     int cur_margin = snap_pace_margin(&rv->rec);
     uint64_t cur_rate = (uint64_t)(rv->rec.rebuild_mb_s ? rv->rec.rebuild_mb_s : 200) << 20;
     int samelink_rate_changed = 0;
@@ -1170,16 +1354,31 @@ void rsnap_tick(struct rvol *rv)
             j->down_ms = 0;
         else if (!j->down_ms)
             j->down_ms = now;
-        if (rv->mode != M_WRITER || rv->failed || rv->epoch != j->epoch)
+        if (rv->mode != M_WRITER || rv->failed || rv->epoch != j->epoch) {
             src_abort(j, "this leader lost the epoch it was made in");
-        else if (j->down_ms && now - j->down_ms >= S.down_ms && G.mutant != RM_SNAPNOSRCDOWN)
+            pin_changed = 1, pin_loosened = 1;
+        } else if (j->down_ms && now - j->down_ms >= S.down_ms && G.mutant != RM_SNAPNOSRCDOWN) {
             src_abort(j, "the link to the receiver stayed down 60 s");
-        else if (j->state == S_WAITDONE && now - j->last_ms >= S.waitdone_ms && G.mutant != RM_SNAPNOWAITDONE) /* its DONE 0 or -1 was lost */
+            pin_changed = 1, pin_loosened = 1;
+        } else if (j->state == S_WAITDONE && now - j->last_ms >= S.waitdone_ms && G.mutant != RM_SNAPNOWAITDONE) { /* its DONE 0 or -1 was lost */
             src_abort(j, "the receiver never said it had the last file (60 s)");
-        else if (now - j->start_ms >= RS_SRC_MAX_MS)
+            pin_changed = 1, pin_loosened = 1;
+        } else if (now - j->start_ms >= RS_SRC_MAX_MS) {
             src_abort(j, "it is 6 hours old");
+            pin_changed = 1, pin_loosened = 1;
+        }
     }
     pthread_mutex_unlock(&S.mu);
+    if (pin_changed) {
+        uint32_t vnum = rv->number;
+        pthread_mutex_unlock(&rv->mu);
+        rs_sync_pin(vnum);
+        pthread_mutex_lock(&rv->mu);
+        if (pin_loosened && !rv->stop) {
+            rv->ret_caps_set = 0;
+            rv->ret_dirty = 1;
+        }
+    }
     if (samelink_rate_changed) {
         peerlink_set_kind_rate(G.pl, PL_KIND_SNAP, cur_rate);
         peerlink_set_kind_rate(G.pl, PL_KIND_BULK, cur_rate);
@@ -1209,9 +1408,11 @@ void rsnap_closed(uint32_t vol)
             S.vs[vi].dst_active = 0;
             S.vs[vi].dst_bytes_done = 0;
             S.vs[vi].dst_bytes_total = 0;
+            memset(S.vs[vi].pins, 0, sizeof S.vs[vi].pins);
         }
     }
     pthread_mutex_unlock(&S.mu);
+    rs_sync_pin(vol);
 }
 
 /* ---- the worker */
@@ -1288,12 +1489,43 @@ static void w_make(struct rjob *j)
         struct eng *db = tsdb_cvol_ref(G.t, j->vol);
         if (!db)
             break;
+        /* Pin WAL from pre_p + 1 BEFORE snap_make reads lead_commit so repl_retain_s cannot prune P + 1 during
+         * snap_make or transfer; snap_make acquires flush_lock after our store, so P >= pre_p is guaranteed. */
+        uint64_t pre_p = eng_leader_commit_pos(db);
+        pthread_mutex_lock(&S.mu);
+        int dead = j->dead;
+        if (!dead) {
+            j->pin_pos = pre_p;
+            j->pin_set = 1;
+            eng_leader_snap_pin(db, vol_pin_locked(j->vol));
+        }
+        pthread_mutex_unlock(&S.mu);
+        if (dead) {
+            tsdb_cvol_unref(&db);
+            break;
+        }
         memset(&info, 0, sizeof info);
         info.hist = j->hist, info.nhist = j->nhist;
         rc = snap_make(db, name, &info);
+        if (rc == 0) {
+            pthread_mutex_lock(&S.mu);
+            if (!j->dead) {
+                j->pin_pos = info.p;
+                eng_leader_snap_pin(db, vol_pin_locked(j->vol));
+            }
+            pthread_mutex_unlock(&S.mu);
+        }
         tsdb_cvol_unref(&db);
         if (rc != SNAP_RETRY)
             break;
+    }
+    if (rc == 0) {
+        uint64_t slow_s = __atomic_exchange_n(&S.slowsend_ms, 0, __ATOMIC_RELAXED);
+        if (slow_s) { /* TSDB_REPLD_TEST=snapslowsend=MS: sleep AFTER snap_make fixed P (simulates slow transfer/install) */
+            say("TEST: volume %" PRIu32 ": the send sleeps %" PRIu64 " ms after make (snapslowsend)", j->vol, slow_s);
+            struct timespec ts = {(time_t)(slow_s / 1000), (long)(slow_s % 1000) * 1000000};
+            nanosleep(&ts, NULL);
+        }
     }
     struct snap_man m;
     memset(&m, 0, sizeof m);
@@ -1303,12 +1535,14 @@ static void w_make(struct rjob *j)
         flip_one(info.path, &m);
     pthread_mutex_lock(&S.mu);
     if (rc != 0) {
+        uint32_t vnum = j->vol;
         say("volume %" PRIu32 ": a snapshot for node %" PRIu32 " could not be made: %s", j->vol, j->peer,
             tsdb_strerror(rc));
         rs_send(j->peer, RS_T_BUSY, j->vol, j->req, RS_B_MAKE);
         STAT(failed, 1);
         job_drop(j);
         pthread_mutex_unlock(&S.mu);
+        rs_sync_pin(vnum);
         return;
     }
     snprintf(j->dir, sizeof j->dir, "%s", info.path);
@@ -1330,9 +1564,12 @@ static void w_make(struct rjob *j)
     pthread_mutex_lock(&S.mu);
     j->busy--;
     pthread_cond_broadcast(&S.cv);
+    uint32_t vnum = j->vol;
     if (why)
         src_abort(j, why);
     pthread_mutex_unlock(&S.mu);
+    if (why)
+        rs_sync_pin(vnum);
 }
 
 static void w_next(struct rjob *j)
@@ -1356,9 +1593,12 @@ static void w_next(struct rjob *j)
     pthread_mutex_lock(&S.mu);
     j->busy--;
     pthread_cond_broadcast(&S.cv);
+    uint32_t vnum = j->vol;
     if (why)
         src_abort(j, why);
     pthread_mutex_unlock(&S.mu);
+    if (why)
+        rs_sync_pin(vnum);
 }
 
 /* removes a dropped job's directory (a source's snapshot, a receiver's partial v<N>.snap) and frees it */
@@ -1624,6 +1864,7 @@ void rsnap_stop(struct rvol *rv)
             S.vs[vi].dst_active = 0;
             S.vs[vi].dst_bytes_done = 0;
             S.vs[vi].dst_bytes_total = 0;
+            memset(S.vs[vi].pins, 0, sizeof S.vs[vi].pins);
         }
     }
     pthread_mutex_unlock(&S.mu);

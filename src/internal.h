@@ -1921,6 +1921,10 @@ void eng_leader_keep_floor(struct eng *db, uint64_t pos, uint64_t floor);
  * than `max_bytes`, or it was flushed more than `max_ms` ago. 0 is no cap. Read at the next eng_leader_keep_floor or
  * flush. */
 void eng_leader_keep_cap(struct eng *db, uint64_t max_bytes, uint64_t max_ms);
+/* Pin leader WAL segments covering `pin_plus1` (snapshot P + 1) and later against repl_retain_s time expiry while a
+ * snapshot is being made, sent, installed, and caught up; 0 clears the pin. max_bytes still acts as a hard disk cap. */
+void eng_leader_snap_pin(struct eng *db, uint64_t pin_plus1);
+uint64_t eng_leader_commit_pos(struct eng *db);
 /* In-memory excess bytes kept on a leader above normal caps (normal_bytes, normal_ms) and at or below min(lead_saved,
  * lead_commit), matching lk_cap_bound without disk I/O. Never blocks on flush_lock: returns 0 with *excess_out set, or
  * 1 if flush_lock is busy (caller reuses its previous measurement). */
@@ -2379,6 +2383,7 @@ struct eng {
     atomic_uint_fast64_t lead_keep; /* with jr: eng_leader_keep's bound */
     atomic_uint_fast64_t lead_saved; /* with jr: the commit floor the driver saved (eng_leader_keep_floor) */
     atomic_uint_fast64_t lead_cap_bytes, lead_cap_ms; /* with jr: eng_leader_keep_cap (0: no cap) */
+    atomic_uint_fast64_t lead_snap_pin; /* with jr: snapshot WAL pin (P + 1; 0: none), immune to lead_cap_ms */
     atomic_uint_fast64_t lead_now_ms, lead_seal_ms; /* with jr: eng_leader_clock (0: off) */
     int64_t lead_now_next;   /* the flusher's: when the next NOW marker is due (mono ms) */
     uint64_t idle_rows, idle_seq; /* the flusher's: the active memtable as it last saw it changed (rows, wal_seq) */
@@ -3176,6 +3181,8 @@ uint64_t tsdb_test_ec_retries(struct tsdb *t, bool drop);
 
 /* R13 (r13-fault): live update of a health monitor's probe stall threshold (down_ms) under leaf h->mu. */
 void tsdb_health_set_down_ms(tsdb_health *h, int down_ms);
+/* R13 (r13-dev): reset a domain unconditionally to UP with cleared failure/flap history after adopting a replacement disk. */
+void tsdb_health_reset_up(tsdb_health *h, int dom);
 
 int ret_open(eng *db, bool read_only);
 int ret_reload(eng *db);

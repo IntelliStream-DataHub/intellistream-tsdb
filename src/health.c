@@ -727,6 +727,41 @@ void tsdb_health_set_down_ms(tsdb_health *h, int down_ms)
     pthread_mutex_unlock(&h->mu);
 }
 
+/* Unconditionally reset domain `dom` to UP with fresh flap/latency/raw state (for disk replacement adoption).
+ * Does not fire on_change because the caller resets its own disk state directly. */
+void tsdb_health_reset_up(tsdb_health *h, int dom)
+{
+    if (!h)
+        return;
+    pthread_mutex_lock(&h->mu);
+    if (dom >= 0 && dom < h->ndoms) {
+        struct hdomain *d = h->doms[dom];
+        int64_t now = mono_ms();
+        d->state = TSDB_DOM_UP;
+        d->since_ms = now;
+        d->since_wall_ms = wall_ms();
+        d->up_since_ms = now;
+        d->below_since_ms = 0;
+        d->good_since_ms = 0;
+        d->fails = 0;
+        d->ndown = 0;
+        memset(d->down_at, 0, sizeof d->down_at);
+        for (int s = 0; s < MAX_WORKERS; s++)
+            if (d->inflight_ms[s])
+                d->inflight_ms[s] = now; /* keep stall tracking alive for any probe still stuck on the old disk */
+        __atomic_store_n(&d->is_raw, false, __ATOMIC_RELAXED);
+        d->nlat = 0;
+        d->nbase = 0;
+        d->base_ms = 0;
+        d->full = false;
+        d->slow_logged_ndown = 0;
+        d->slow_logged_ms = 0;
+        d->probe_now = true;
+        pthread_cond_broadcast(&h->cv);
+    }
+    pthread_mutex_unlock(&h->mu);
+}
+
 void tsdb_health_close(tsdb_health *h)
 {
     if (!h)

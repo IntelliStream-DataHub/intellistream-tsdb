@@ -2778,8 +2778,14 @@ static void disk_on_health_change(void *ctx, int dom_idx, int old_state, int new
                     d->fail_down = 1;
             }
         } else if (new_state == TSDB_DOM_RECOVERING) {
-            d->probe_down = 1;
-            d->probe_recovering = 1;
+            if (d->state == META_STORE_OUT || d->state == META_STORE_DESTROYED) {
+                /* A retired disk is never reopened for log replicas or chunk stores; clear probe_down and leave it OUT. */
+                d->probe_down = 0;
+                d->probe_recovering = 0;
+            } else {
+                d->probe_down = 1;
+                d->probe_recovering = 1;
+            }
         } else if (new_state == TSDB_DOM_UP) {
             d->probe_down = 0;
             d->probe_recovering = 0;
@@ -2828,6 +2834,13 @@ static void disk_on_health_change(void *ctx, int dom_idx, int old_state, int new
 
     if (state_changed)
         cluster_beat_soon();
+
+    if (new_state == TSDB_DOM_RECOVERING &&
+        (new_store_state == META_STORE_OUT || new_store_state == META_STORE_DESTROYED)) {
+        /* Retired disk's probe recovered: return the probe domain to UP without disturbing volumes moved to siblings. */
+        disk_probe_set_up(disk_idx);
+        return;
+    }
 
     if (cb)
         cb(cb_ctx, disk_idx, store_id, path, disk_class, uses, old_state, new_state);
@@ -2991,6 +3004,21 @@ void disk_probe_set_up(int disk_idx)
         return;
     if (dom_idx >= 0)
         tsdb_health_set_up(h, dom_idx);
+    probe_release();
+}
+
+static void disk_probe_reset_up(int disk_idx)
+{
+    int dom_idx = -1;
+    pthread_mutex_lock(&g_mu);
+    tsdb_health *h = probe_hold_locked();
+    if (h && disk_idx >= 0 && disk_idx < G.ndisks)
+        dom_idx = G.disks[disk_idx].dom_idx;
+    pthread_mutex_unlock(&g_mu);
+    if (!h)
+        return;
+    if (dom_idx >= 0)
+        tsdb_health_reset_up(h, dom_idx);
     probe_release();
 }
 
@@ -5610,7 +5638,9 @@ static void *disks_replace_main(void *arg)
                     free(vols);
                     free(eps);
                 }
-                disk_probe_set_up(di);
+                /* Unconditionally reset the health domain to UP without firing on_change (disk flags above were
+                 * already reset by adoption, and tsdb_health_set_up would be a no-op if the old disk was DOWN). */
+                disk_probe_reset_up(di);
                 disk_usage_kick(); /* where it has room is known before the first volume is placed there */
                 char nhex[33];
                 chunk_oid_hex(new_dm.store_id, nhex);

@@ -415,6 +415,18 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
             close(fd);
         cutany = true;
     }
+    /* A trailing empty segment (e.g. a deposed leader's mt_flush pre-opened and dir-fsynced wal_<S+1>.log before
+     * syncing wal_<S>.log and crashed before writing to it, or a torn-only-record tail truncated to 0) holds no
+     * records. Leaving it as db->wal_seq makes replica_append refuse the missing tail of wal_<S>.log forever. */
+    uint64_t high_sealed = MAX(parts_seq, kept_seq);
+    while (rc == 0 && nseg > 0 && segs[nseg - 1].end == 0 && segs[nseg - 1].seq > high_sealed) {
+        if (unlinkat(db->dirfd, segs[nseg - 1].name, 0) != 0 && errno != ENOENT) {
+            rc = TSDB_ERR_IO;
+            break;
+        }
+        nseg--;
+        cutany = true;
+    }
     /* What is read back is the page cache's: after a process kill it holds bytes no power loss would keep. Only what
      * is synced now is durable (the driver acknowledges positions by durable_next): every segment goes to disk before
      * the open claims its positions, and the directory with it. A segment synced already costs a no-op. */

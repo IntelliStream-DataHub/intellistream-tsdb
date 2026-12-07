@@ -835,6 +835,52 @@ static void case_sealed_open(void)
     leader_free(&l2);
 }
 
+/* A trailing empty WAL segment (e.g. a deposed leader's mt_flush pre-opened and dir-fsynced wal_<S+1>.log before
+ * syncing wal_<S>.log and crashed before writing to it) is unlinked on replica open so the new leader can append
+ * the missing tail of wal_<S>.log instead of hitting TSDB_ERR_INVALID forever. */
+static void case_trailing_empty_seg(void)
+{
+    char dir[PATH_MAX];
+    fresh(dir, "tempty");
+    leader l;
+    unsigned rng = 29;
+    leader_init(&l);
+    for (int i = 0; i < 4; i++)
+        leader_rows(&l, 3, &rng);
+    leader_roll(&l);
+    leader_rows(&l, 3, &rng);
+    eng *db;
+    CHECK_EQ(open_replica(dir, 0, &db), 0);
+    if (!db)
+        return;
+    /* Persist only the first 3 records of segment 1; record 4 (still in segment 1) was lost on power loss while
+     * segment 2 was pre-opened empty on disk. */
+    CHECK_EQ(feed(db, &l, 0, 3), 0);
+    CHECK_EQ(replica_sync(db), 0);
+    CHECK_EQ(eng_close(db), 0);
+    char f2[PATH_MAX];
+    seg_file(f2, sizeof f2, dir, 2);
+    int fd = open(f2, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    CHECK(fd >= 0);
+    if (fd >= 0)
+        close(fd);
+    CHECK_EQ(open_replica(dir, 0, &db), 0);
+    if (!db)
+        return;
+    CHECK(access(f2, F_OK) != 0); /* trailing empty segment was unlinked on open */
+    /* Appending the missing tail of segment 1 (seq 1 < 2) and then rolling to segment 2 both succeed. */
+    CHECK_EQ(feed(db, &l, 3, l.n), 0);
+    CHECK_EQ(replica_sync(db), 0);
+    uint64_t end = l.r[l.n - 1].last;
+    CHECK_EQ(replica_apply(db, end), 0);
+    model m;
+    model_at(&l, end, &m);
+    CHECK(same_as(db, &m, "trailing_empty_seg: caught up"));
+    CHECK_EQ(eng_close(db), 0);
+    leader_free(&l);
+    sh("rm -rf '%s'", dir);
+}
+
 /* ------------------------------------------------------------ B */
 
 static void case_cut(void)
@@ -7560,6 +7606,67 @@ static void case_leader_keep(void)
     xp_stop(&x);
     printf("  a leader keeps its flushed segments until the driver's bound passes their end, FNO first\n");
 }
+
+/* Snapshot WAL pin (eng_leader_snap_pin): while a leader builds/transfers a snapshot at P and the target installs it,
+ * segments covering P + 1 and later stay immune to max_ms (repl_retain_s) and a higher lead_keep, while segments at or
+ * below P still go and max_bytes (repl_retain_mb) remains a hard disk cap. */
+static void case_snap_pin(void)
+{
+    xport x;
+    xp_start(&x, "snappin");
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "SP: rows 1");
+    CHECK_EQ(eng_flush(x.ld), 0);
+    xp_rows(&x, 1, 0, 10, 200);
+    xp_step(&x, "SP: rows 2");
+    CHECK_EQ(eng_flush(x.ld), 0);
+    xp_rows(&x, 0, 20, 10, 300);
+    xp_step(&x, "SP: rows 3");
+    CHECK_EQ(eng_flush(x.ld), 0);
+    CHECK_EQ(x.ld->nlk, 3);
+    if (x.ld->nlk != 3) {
+        xp_stop(&x);
+        return;
+    }
+    CHECK(eng_leader_commit_pos(x.ld) >= x.ld->lk[2].fno_end - 1);
+    struct lkseg a = x.ld->lk[0], b = x.ld->lk[1], c = x.ld->lk[2];
+    CHECK(seg_exists(x.ldir, a.seq) && seg_exists(x.ldir, b.seq) && seg_exists(x.ldir, c.seq));
+    /* Pin at P + 1 = b.fno_end - 1 (last position of b): a ends below the pin so max_ms drops a, while b and c stay
+     * even when lead_keep is UINT64_MAX and max_ms has elapsed. */
+    eng_leader_snap_pin(x.ld, b.fno_end - 1);
+    eng_leader_keep_cap(x.ld, 0, 1);
+    nanosleep(&(struct timespec){0, 5000000}, NULL);
+    eng_leader_keep(x.ld, UINT64_MAX);
+    CHECK(!seg_exists(x.ldir, a.seq));
+    CHECK(seg_exists(x.ldir, b.seq) && seg_exists(x.ldir, c.seq));
+    /* Raise the pin to c.fno_end - 1: b is now strictly below the pin and goes, c stays. */
+    eng_leader_snap_pin(x.ld, c.fno_end - 1);
+    eng_leader_keep(x.ld, UINT64_MAX);
+    CHECK(!seg_exists(x.ldir, b.seq));
+    CHECK(seg_exists(x.ldir, c.seq));
+    /* Clear the pin: c goes on the next keep pass. */
+    eng_leader_snap_pin(x.ld, 0);
+    eng_leader_keep(x.ld, UINT64_MAX);
+    CHECK(!seg_exists(x.ldir, c.seq));
+    /* max_bytes remains a hard disk cap even when pinned. */
+    eng_leader_keep_cap(x.ld, 0, 0);
+    eng_leader_keep(x.ld, 0);
+    xp_rows(&x, 1, 20, 10, 400);
+    xp_step(&x, "SP: rows 4");
+    CHECK_EQ(eng_flush(x.ld), 0);
+    CHECK_EQ(x.ld->nlk, 1);
+    if (x.ld->nlk == 1) {
+        struct lkseg d = x.ld->lk[0];
+        eng_leader_snap_pin(x.ld, d.fno_end - 1);
+        eng_leader_keep_cap(x.ld, 1, 1);
+        nanosleep(&(struct timespec){0, 5000000}, NULL);
+        eng_leader_keep(x.ld, UINT64_MAX);
+        CHECK(!seg_exists(x.ldir, d.seq));
+        eng_leader_snap_pin(x.ld, 0);
+    }
+    xp_stop(&x);
+    printf("  snapshot WAL pin preserves segments past repl_retain_s while respecting repl_retain_mb\n");
+}
 struct rcap_arg {
     eng *db;
     uint32_t s;
@@ -8599,6 +8706,81 @@ static void case_power_leader_kept(void)
            "told is never above what its directory replays as a replica\n", crashes);
 }
 
+static int powerte_child(const char *dir)
+{
+    eng *db = NULL;
+    if (open_replica(dir, 0, &db) != 0)
+        return 1;
+    eng_close(db);
+    return 0;
+}
+
+static void case_power_trailing_empty(void)
+{
+    if (access(SHIM, R_OK) != 0) {
+        printf("  power loss during trailing-empty WAL segment cleanup: skipped (no %s)\n", SHIM);
+        return;
+    }
+    char dir[PATH_MAX], ack[PATH_MAX + 16];
+    snprintf(ack, sizeof ack, "%s/acks-of-te.ack", S);
+    leader l;
+    unsigned rng = 31;
+    leader_init(&l);
+    for (int i = 0; i < 4; i++)
+        leader_rows(&l, 3, &rng);
+    leader_roll(&l);
+    leader_rows(&l, 3, &rng);
+    uint64_t end = l.r[l.n - 1].last;
+    model m;
+    model_at(&l, end, &m);
+    int crashes = 0;
+    bool finished = false;
+    for (int k = 0; k < 200 && !finished; k++) {
+        fresh(dir, "pte");
+        eng *db = NULL;
+        CHECK_EQ(open_replica(dir, 0, &db), 0);
+        if (!db)
+            break;
+        CHECK_EQ(feed(db, &l, 0, 3), 0);
+        CHECK_EQ(replica_sync(db), 0);
+        CHECK_EQ(eng_close(db), 0);
+        char f2[PATH_MAX];
+        seg_file(f2, sizeof f2, dir, 2);
+        int fd = open(f2, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            (void)fsync(fd);
+            close(fd);
+        }
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            (void)fsync(dfd);
+            close(dfd);
+        }
+        int code = run_power_child_as("--powerte", dir, dir, ack, k, k + 1);
+        CHECK(code == 99 || code == 0);
+        if (code != 99 && code != 0)
+            break;
+        crashes += code == 99;
+        finished = code == 0;
+        db = NULL;
+        CHECK_EQ(open_replica(dir, 0, &db), 0);
+        if (db) {
+            CHECK(access(f2, F_OK) != 0);
+            CHECK_EQ(feed(db, &l, 3, l.n), 0);
+            CHECK_EQ(replica_sync(db), 0);
+            CHECK_EQ(replica_apply(db, end), 0);
+            CHECK(same_as(db, &m, "power_trailing_empty: caught up"));
+            CHECK_EQ(eng_close(db), 0);
+        }
+    }
+    CHECK(finished && crashes > 0);
+    leader_free(&l);
+    sh("rm -rf '%s'", dir);
+    printf("  power lost at each of %d steps of replica_open_log trailing-empty WAL cleanup: reopen and tail append ok\n",
+           crashes);
+}
+
 /* P-02 regression: replica_apply reuses its RP_CHUNK read buffer across consecutive small WAL records instead of
  * issuing a 1 MiB pread() per record, and invalidates the buffer cleanly across segment switches and replica_cut(). */
 static void case_apply_buffered(void)
@@ -9457,6 +9639,8 @@ int main(int argc, char **argv)
             eng_test_mutant = mutant_of(argv[4]);
         return power_child(argv[2], argv[3]);
     }
+    if (argc >= 4 && strcmp(argv[1], "--powerte") == 0)
+        return powerte_child(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "--powerlk") == 0) {
         if (argc >= 5)
             eng_test_mutant = mutant_of(argv[4]);
@@ -9635,6 +9819,7 @@ int main(int argc, char **argv)
         case_power();
         case_power_kept();
         case_power_leader_kept();
+        case_power_trailing_empty();
         case_power_commit();
         case_rstate_crash();
         case_promote_crash();
@@ -9647,6 +9832,7 @@ int main(int argc, char **argv)
         case_depose();
         case_depose_rejoin();
         case_leader_keep();
+        case_snap_pin();
         case_leader_rec_cap();
         case_hardlink();
         case_link_pos();
@@ -9723,6 +9909,7 @@ int main(int argc, char **argv)
     case_read();
     case_sync_cut();
     case_sealed_open();
+    case_trailing_empty_seg();
     case_commit();
     case_replica_snapshot_isolation();
     case_ro_open();
@@ -9779,6 +9966,7 @@ int main(int argc, char **argv)
     case_depose();
     case_depose_rejoin();
     case_leader_keep();
+    case_snap_pin();
     case_leader_rec_cap();
     case_hardlink();
     case_link_pos();
@@ -9803,6 +9991,7 @@ int main(int argc, char **argv)
     case_power();
     case_power_kept();
     case_power_leader_kept();
+    case_power_trailing_empty();
     case_power_commit();
     case_rstate_crash();
     case_leader_power();

@@ -1940,6 +1940,10 @@ static int flip_raw(struct rvol *rv, uint8_t *p, size_t n, int from)
     case FR_DESC: {
         if (p[1] != REPL_M_APPEND || nrec < 2 || !rw_msg_check_at(p, n))
             return 0;
+        uint64_t prev_pos;
+        memcpy(&prev_pos, p + 28, 8); /* prev_pos (replwire.c: f[1] from byte 20) */
+        if (rv->core && prev_pos > repl_written(rv->core))
+            return 0; /* gap APPEND behind a dropped one: never advance raw_m into a parity lock */
         unsigned k = rv->raw_m++;
         if (k % 2) /* every 2nd with several: never all of them, or the resends never get through */
             return 0;
@@ -3040,6 +3044,12 @@ static void handle(struct rvol *rv, struct item *it)
         return;
     }
     /* IN_MSG */
+    if (G.cut_links) { /* a data link cut both ways when each end has the other's file (the peer port stays) */
+        char f[sizeof G.dir + 32];
+        snprintf(f, sizeof f, "%s/cutfrom.%" PRIu32, G.dir, rv->rec.rep[from].node);
+        if (access(f, F_OK) == 0)
+            return;
+    }
     size_t maxrec = it->n > RW_HEAD + RW_CHECK + RW_APPEND_HEAD ? (it->n - RW_HEAD - RW_CHECK - RW_APPEND_HEAD) / RW_DESC
                                                                  : 0;
     if (maxrec > rv->crec) {
@@ -3081,12 +3091,6 @@ static void handle(struct rvol *rv, struct item *it)
     if (!rset_msg_ok(rv, &rv->cur.m)) {
         rv->cur.m.nrec = 0;
         return; /* another replica set version (rset.c) */
-    }
-    if (G.cut_links) { /* a data link cut both ways when each end has the other's file (the peer port stays) */
-        char f[sizeof G.dir + 32];
-        snprintf(f, sizeof f, "%s/cutfrom.%" PRIu32, G.dir, rv->rec.rep[from].node);
-        if (access(f, F_OK) == 0)
-            return;
     }
     uint64_t o = 0;
     for (uint32_t i = 0; i < rv->cur.m.nrec; i++)

@@ -103,6 +103,7 @@ int ecdigest_apply(struct eng *db, uint64_t pos, const mk *m);
 #define ECDJ_TOMBS 2u      /* the DIGEST's MKD_TOMBS */
 #define ECDJ_MATCHED 4u    /* the copies matched: a restart releases the rest without a second digest */
 #define ECDJ_SUPERSEDED 8u /* unarmed, and a DIGEST of a later Z of the key was applied: released unchecked */
+#define ECDJ_ROT 16u       /* retired copies missing or unreadable at digest time (D25): released unchecked */
 #define ECD_REFUSED 1      /* ecdigest_job_check: the copies pass their checksums and cannot be digested */
 #define ECD_ARMED 2        /* eckeep_job_names: the job is armed already (its DIGEST is applied again) */
 

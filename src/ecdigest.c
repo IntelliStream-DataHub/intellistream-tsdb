@@ -754,6 +754,7 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
             retry_ms = 30000;
         int64_t t0 = eng_mono_ms();
         bool logged_unavail = false;
+        int rot_tries = 0;
         ec_ldigest got_d = {0};
         size_t bad = 0;
         int chk = 0;
@@ -762,11 +763,16 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
             memset(&got_d, 0, sizeof got_d);
             bad = 0;
             chk = ecdigest_job_check(db, &j, &got_d, &bad);
-            if (chk != TSDB_ERR_UNAVAILABLE || atomic_load_explicit(&db->stop, memory_order_acquire) ||
+            bool retry_unavail = chk == TSDB_ERR_UNAVAILABLE;
+            bool retry_rot = (chk == TSDB_ERR_CORRUPT || chk == TSDB_ERR_NOTFOUND) &&
+                             ecdigest_mutant != ECDIGEST_MUT_ROTDIVERGES && rot_tries < 2;
+            if ((!retry_unavail && !retry_rot) || atomic_load_explicit(&db->stop, memory_order_acquire) ||
                 atomic_load_explicit(&db->replica_stop, memory_order_acquire) || eng_check(db) != 0 ||
                 eng_mono_ms() - t0 >= retry_ms)
                 break;
-            if (!logged_unavail) {
+            if (retry_rot)
+                rot_tries++;
+            if (retry_unavail && !logged_unavail) {
                 fprintf(stderr, "tsdb: %s: MK_DIGEST at %" PRIu64 " (key %" PRId64
                                 "): chunk stores unavailable during retired .ec digest; retrying\n",
                         db->dir, pos, d->key);
@@ -783,12 +789,16 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
         bool match = chk == 0 &&
                      ((got_d.rows == j.want.rows && got_d.series == j.want.series && got_d.xxh64 == j.want.xxh64) ||
                       ecdigest_mutant == ECDIGEST_MUT_SKIP);
-        bool mismatched = (chk == 0 && !match) || chk == ECD_REFUSED;
+        bool mismatched = (chk == 0 && !match) || chk == ECD_REFUSED ||
+                          (chk == TSDB_ERR_CORRUPT && ecdigest_mutant == ECDIGEST_MUT_ROTDIVERGES);
+        bool gone = !mismatched && (chk == TSDB_ERR_CORRUPT || chk == TSDB_ERR_NOTFOUND) && rot_tries >= 2 &&
+                    !atomic_load_explicit(&db->stop, memory_order_acquire) &&
+                    !atomic_load_explicit(&db->replica_stop, memory_order_acquire) && eng_check(db) == 0;
         if (match) {
             j.flags |= ECDJ_MATCHED;
             rc = ecdigest_job_write(db, &j);
         } else if (mismatched) {
-            if (chk == ECD_REFUSED)
+            if (chk == ECD_REFUSED || chk == TSDB_ERR_CORRUPT)
                 fprintf(stderr, "tsdb: volume %" PRIu32 " partition %" PRId64 ": the %zu retired copies of the COLD "
                         "at Z %" PRIu64 " cannot be digested: the volume is DIVERGED and the copies are kept\n",
                         db->tier_vol, j.key, j.nnames, j.z);
@@ -800,6 +810,17 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
                         j.want.rows, j.want.series, j.want.xxh64);
             ec_diverge(db, j.key, j.oid, EC_DIV_DIGEST);
             (void)ecdigest_job_write(db, &j);
+        } else if (gone) {
+            /* D25 (matching eckeep.c run_job): the leader verified the pre-put and post-swap digests before
+             * committing MK_DIGEST; if retired .ec chunks are already gone (e.g. historical WAL catch-up after
+             * GC/stripe rebuild) or permanently rotted across UP stores, release the retired copies at their
+             * deadline unchecked (ECDJ_ROT / ECKEEP_ROT) rather than permanently fail-stopping catch-up. */
+            fprintf(stderr, "tsdb: volume %" PRIu32 " partition %" PRId64 ": %zu of the %zu retired copies of the COLD "
+                    "at Z %" PRIu64 " %s during synchronous digest: counted lost and released at their deadline "
+                    "unchecked\n", db->tier_vol, j.key, bad, j.nnames, j.z,
+                    chk == TSDB_ERR_NOTFOUND ? "are missing" : "are unreadable or already removed");
+            j.flags |= ECDJ_ROT;
+            rc = ecdigest_job_write(db, &j);
         }
         if (replica_mu_retake(db, gen)) {
             ecd_job_free(&j);
@@ -809,7 +830,7 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
             (void)eckeep_add_job(db, &j);
             return TSDB_ERR_CORRUPT;
         }
-        if (chk != 0) {
+        if (chk != 0 && !gone) {
             /* Do NOT arm or acknowledge MK_DIGEST: keep applied < pos so lead_applied_floor holds MK_GC back until
              * this replica reopens and verifies the retired set (or an operator intervenes). */
             fprintf(stderr, "tsdb: %s: MK_DIGEST at %" PRIu64 " (key %" PRId64 "): synchronous digest of %zu retired "
@@ -824,6 +845,8 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
             ecd_job_free(&j);
             return eng_check(db) ? eng_check(db) : rc;
         }
+        if (gone)
+            eckeep_note_lost(db, bad ? bad : j.nnames);
     } else {
         if (rc == 0)
             rc = ecdigest_job_write(db, &j);

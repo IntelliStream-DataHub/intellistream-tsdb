@@ -577,10 +577,20 @@ static void *pconn(void *arg)
             if (!th_owns_port(pid, pp)) /* the node may be gone and its port another process's */
                 break;
             fcntl(b, F_SETFL, fcntl(b, F_GETFL) | O_NONBLOCK);
+            /* re-check cut after connect + th_owns_port (which scans /proc and can outlast net_cut_done's settle) */
+            cf = src >= 0 && atomic_load(&cut[src][dst]);
+            cb = src >= 0 && atomic_load(&cut[dst][src]);
+            if (cf || cb) {
+                if (!held)
+                    atomic_fetch_add(&held_links, 1);
+                held = 1;
+            }
         }
         for (int d = 0; d < 2; d++) {
             int blocked = d == 0 ? cf : cb, out = d == 0 ? b : a;
             while (!blocked && out >= 0 && q[d].head < q[d].n && q[d].r[q[d].head].due <= now) {
+                if (src >= 0 && atomic_load(&cut[d == 0 ? src : dst][d == 0 ? dst : src]))
+                    break;
                 struct run *r = &q[d].r[q[d].head];
                 ssize_t n = send(out, r->p + r->off, r->len - r->off, MSG_NOSIGNAL | MSG_DONTWAIT);
                 if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -936,8 +946,14 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
     char e1[256], e2[3 * PATH_MAX + 96], e3[PATH_MAX + 64], e4[64], e5[PATH_MAX + 64], e6[PATH_MAX + 64], e7[PATH_MAX + 64],
          e8[PATH_MAX + 256], e9[PATH_MAX + 96], e10[256], e11[PATH_MAX + 128], e12[PATH_MAX + 64], e13[PATH_MAX + 64];
     char *e6_dyn = NULL;
-    if ((r13_disks_on || (nemeses & N_R13)) && !getenv("TSDBD_TEST_HEALTH"))
-        envp[ne++] = "TSDBD_TEST_HEALTH=read=250,write=350,recover=800,fast=400";
+    if ((r13_disks_on || (nemeses & N_R13)) && !getenv("TSDBD_TEST_HEALTH")) {
+        /* When rebuild_after_s is scaled down for short tests, also scale flap_recover_ms so round 3+ of
+         * nvmestuck/diskback does not hit the 60 s production flap hold and prematurely trigger OUT. */
+        if (S.rebuild_after_s < 120)
+            envp[ne++] = "TSDBD_TEST_HEALTH=read=250,write=350,recover=800,fast=400,flap=1500";
+        else
+            envp[ne++] = "TSDBD_TEST_HEALTH=read=250,write=350,recover=800,fast=400";
+    }
     if ((nemeses & N_NVMEFILL) && n->usage_file[0]) {
         snprintf(e12, sizeof e12, "TSDB_DISK_USAGE_FILE=%s", n->usage_file);
         envp[ne++] = e12;

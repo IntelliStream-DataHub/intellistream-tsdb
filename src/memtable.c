@@ -2571,7 +2571,7 @@ static uint64_t lk_now_ms(void)
 
 /* The last position of the newest kept segment the caps let go (eng_leader_keep_cap), 0 none: the caps count from the
  * newest segment back, so what goes is always a prefix of lk[]. */
-static uint64_t lk_cap_bound(eng *db)
+static uint64_t lk_cap_bound(eng *db, uint64_t spin)
 {
     uint64_t maxb = atomic_load(&db->lead_cap_bytes), maxms = atomic_load(&db->lead_cap_ms);
     if ((!maxb && !maxms) || db->nlk == 0)
@@ -2579,7 +2579,10 @@ static uint64_t lk_cap_bound(eng *db)
     uint64_t now = lk_now_ms(), sum = 0;
     for (size_t i = db->nlk; i-- > 0;) {
         sum += db->lk[i].bytes;
-        if ((maxb && sum > maxb) || (maxms && now > db->lk[i].ms && now - db->lk[i].ms > maxms))
+        if (maxb && sum > maxb)
+            return db->lk[i].fno_end - 1;
+        if (maxms && now > db->lk[i].ms && now - db->lk[i].ms > maxms &&
+            (!spin || db->lk[i].fno_end - 1 < spin))
             return db->lk[i].fno_end - 1;
     }
     return 0;
@@ -2591,7 +2594,10 @@ static uint64_t lk_cap_bound(eng *db)
 static void leader_unlink_due(eng *db)
 {
     uint64_t bound = atomic_load(&db->lead_keep), c = atomic_load(&db->lead_commit);
-    uint64_t cap = lk_cap_bound(db);
+    uint64_t spin = atomic_load_explicit(&db->lead_snap_pin, memory_order_acquire);
+    if (spin && bound > spin - 1)
+        bound = spin - 1;
+    uint64_t cap = lk_cap_bound(db, spin);
     if (cap > bound)
         bound = MIN(cap, MAX(bound, atomic_load(&db->lead_saved)));
     bound = MIN(bound, c);
@@ -2657,12 +2663,13 @@ int eng_leader_keep_excess(eng *db, uint64_t normal_bytes, uint64_t normal_ms, u
         uint64_t now = lk_now_ms(), sum = 0;
         uint64_t saved = atomic_load(&db->lead_saved), commit = atomic_load(&db->lead_commit);
         uint64_t lim = MIN(saved, commit);
+        uint64_t spin = atomic_load_explicit(&db->lead_snap_pin, memory_order_acquire);
         for (size_t i = db->nlk; i-- > 0;) {
             sum += db->lk[i].bytes;
             if ((normal_bytes && sum > normal_bytes) ||
                 (normal_ms && now > db->lk[i].ms && now - db->lk[i].ms > normal_ms)) {
                 for (size_t j = 0; j <= i; j++)
-                    if (db->lk[j].fno_end - 1 <= lim)
+                    if (db->lk[j].fno_end - 1 <= lim && (!spin || db->lk[j].fno_end - 1 < spin))
                         ex += db->lk[j].bytes;
                 break;
             }
@@ -2705,6 +2712,16 @@ void eng_leader_keep_floor(eng *db, uint64_t pos, uint64_t floor)
         return;
     leader_unlink_due(db);
     pthread_mutex_unlock(&db->flush_lock);
+}
+
+void eng_leader_snap_pin(struct eng *db, uint64_t pin_plus1)
+{
+    atomic_store_explicit(&db->lead_snap_pin, pin_plus1, memory_order_release);
+}
+
+uint64_t eng_leader_commit_pos(struct eng *db)
+{
+    return atomic_load_explicit(&db->lead_commit, memory_order_acquire);
 }
 
 /* Writes every memtable waiting to be flushed, oldest first; one whose write

@@ -1003,6 +1003,8 @@ static int scan_wal_seg(eng *db, uint64_t seq, oid_vec *ov)
                     mk_cold_obj o;
                     while (mk_cold_obj_next(&m.u.cold, &at, &o) && rc == 0)
                         rc = ov_push(ov, o.oid);
+                    for (uint32_t i = 0; i < m.u.cold.nretired && rc == 0; i++)
+                        rc = ov_push(ov, mk_oid_at(m.u.cold.retired, i));
                 } else if (m.type == MK_DIGEST) {
                     for (uint32_t i = 0; i < m.u.digest.noids && rc == 0; i++)
                         rc = ov_push(ov, mk_oid_at(m.u.digest.oids, i));

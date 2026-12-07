@@ -515,6 +515,16 @@ uint64_t eckeep_copies_lost(eng *db)
     return n;
 }
 
+void eckeep_note_lost(eng *db, size_t n)
+{
+    struct eckeep_eng *k = keep_of(db);
+    if (!k || !n)
+        return;
+    pthread_mutex_lock(&k->mu);
+    k->lost += n;
+    pthread_mutex_unlock(&k->mu);
+}
+
 static kjob *find_job(struct eckeep_eng *k, const char *file)
 {
     for (size_t i = 0; i < k->nj; i++)
@@ -1083,8 +1093,10 @@ int eckeep_add_job(eng *db, ecd_job *j)
         memset(x, 0, sizeof *x);
         x->j = *j;
         x->backoff = RETRY_MIN_MS;
-        x->status = (j->flags & ECDJ_MATCHED) ? ECKEEP_MATCHED : (j->flags & ECDJ_SUPERSEDED) ? ECKEEP_ORPHAN
-                                                                                             : ECKEEP_PENDING;
+        x->status = (j->flags & ECDJ_MATCHED) ? ECKEEP_MATCHED
+                  : (j->flags & ECDJ_ROT)     ? ECKEEP_ROT
+                  : (j->flags & ECDJ_SUPERSEDED) ? ECKEEP_ORPHAN
+                                                 : ECKEEP_PENDING;
         int64_t deadline = eng_now_ms(db) + k->keep_ms;
         for (size_t i = 0; i < j->nnames; i++) {
             kent *e = find(k, j->names[i]); /* none: released before (its job had matched) */
