@@ -136,6 +136,7 @@ _Static_assert(CLUSTER_BUILD_MAX == TSDB_COMPAT_BUILD_MAX, "CLUSTER_BUILD_MAX an
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -493,7 +494,7 @@ static int dial(const char *addr, int nonblock)
     }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    if (connect(fd, ai->ai_addr, ai->ai_addrlen) != 0 && !(nonblock && errno == EINPROGRESS)) {
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) != 0 && !(nonblock && (errno == EINPROGRESS || errno == EINTR))) {
         int e = errno;
         freeaddrinfo(ai);
         close(fd);
@@ -502,6 +503,46 @@ static int dial(const char *addr, int nonblock)
     }
     freeaddrinfo(ai);
     return fd;
+}
+
+static int dial_deadline(const char *addr, int64_t deadline_ms)
+{
+    int fd = dial(addr, 1);
+    if (fd < 0)
+        return -1;
+    for (;;) {
+        int64_t left = deadline_ms - (int64_t)(iso_now_ns() / MS);
+        if (left <= 0) {
+            close(fd);
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        struct pollfd pf = {fd, POLLOUT, 0};
+        int pr = poll(&pf, 1, left > INT_MAX ? INT_MAX : (int)left);
+        if (pr == 0) {
+            close(fd);
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            int e = errno;
+            close(fd);
+            errno = e;
+            return -1;
+        }
+        int err = 0;
+        socklen_t el = sizeof err;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0)
+            err = errno;
+        if (err != 0) {
+            close(fd);
+            errno = err;
+            return -1;
+        }
+        return fd;
+    }
 }
 
 /* ------------------------------------------------------------------ the shared parts (CLI and server) */
@@ -977,10 +1018,13 @@ static int write_all(int fd, const uint8_t *p, size_t n, int64_t deadline_ms)
             errno = ETIMEDOUT;
             return -1;
         }
-        if (pr < 0)
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
             return -1;
+        }
         ssize_t w = write(fd, p, n);
-        if (w < 0 && (errno == EINTR || errno == EAGAIN))
+        if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
         if (w <= 0)
             return -1;
@@ -1004,10 +1048,13 @@ static int read_all(int fd, uint8_t *p, size_t n, int64_t deadline_ms)
             errno = ETIMEDOUT;
             return -1;
         }
-        if (pr < 0)
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
             return -1;
+        }
         ssize_t got = read(fd, p, n);
-        if (got < 0 && (errno == EINTR || errno == EAGAIN))
+        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
         if (got == 0)
             errno = ECONNRESET;
@@ -1071,8 +1118,8 @@ int cluster_admin(const char *addr, const uint8_t *secret, size_t secret_len, in
                   size_t req_len, int timeout_ms, int *rc, uint8_t **reply, size_t *reply_len, char *err,
                   size_t errn)
 {
-    int64_t deadline = (int64_t)(iso_now_ns() / MS) + timeout_ms;
-    int fd = dial(addr, 0);
+    int64_t deadline = (int64_t)(iso_now_ns() / MS) + (timeout_ms > 0 ? timeout_ms : 0);
+    int fd = dial_deadline(addr, deadline);
     if (fd < 0) {
         snprintf(err, errn, "cannot connect to %s: %s", addr, strerror(errno));
         return -1;

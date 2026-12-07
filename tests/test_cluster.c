@@ -1489,6 +1489,41 @@ static void scen_secret(void)
             waitpid(kid, NULL, 0);
         close(lfd);
     }
+    /* A listener whose accept queue is full so connect() itself stalls in SYN_SENT:
+     * cluster_admin() must honor timeout_ms during connect instead of waiting for the kernel SYN timeout. */
+    {
+        int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in la = {.sin_family = AF_INET};
+        la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t ll = sizeof la;
+        if (lfd < 0 || bind(lfd, (struct sockaddr *)&la, sizeof la) != 0 || listen(lfd, 1) != 0 ||
+            getsockname(lfd, (struct sockaddr *)&la, &ll) != 0)
+            die("listener for the connect-timeout test: %s", strerror(errno));
+        int fill[16];
+        for (int k = 0; k < 16; k++) {
+            fill[k] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (fill[k] >= 0) {
+                int cr = connect(fill[k], (struct sockaddr *)&la, sizeof la);
+                (void)cr;
+            }
+        }
+        char ls[64];
+        snprintf(ls, sizeof ls, "127.0.0.1:%d", (int)ntohs(la.sin_port));
+        uint64_t t0 = now_ms();
+        if (cluster_admin(ls, secret, secret_len, CLUSTER_OP_STATUS, NULL, 0, 350, &rc, &rep, &rl, err, sizeof err) ==
+            0)
+            die("a listener with a full backlog gave an answer");
+        uint64_t took = now_ms() - t0;
+        for (int k = 0; k < 16; k++)
+            if (fill[k] >= 0)
+                close(fill[k]);
+        close(lfd);
+        if (took > 2500)
+            die("cluster_admin with a full backlog took %" PRIu64 " ms (timeout was 350 ms): %s", took, err);
+        if (!strstr(err, strerror(ETIMEDOUT)))
+            die("cluster_admin with a full backlog failed with \"%s\", expected %s", err, strerror(ETIMEDOUT));
+        printf("  connect timeout honored in %" PRIu64 " ms: %s\n", took, err);
+    }
     /* a long frame before the handshake: closed at once, never buffered */
     int fd = dial_peer(0);
     uint8_t h[5] = {0, 0, 0x10, 0, W_HELLO}; /* 1 MiB */
