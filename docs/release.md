@@ -188,17 +188,18 @@ done by hand, and `gh` is not needed. It:
    allowed_signers file, read from `main`, never from the tag); checks that `VERSION` is the tag without its `v`
    (and without a `-rc.N`); and runs `make dist`, `make dist-test`, `make dist-check-sandybridge` and
    `make dist-check-almalinux10` there (`.github/scripts/release-build.sh`; the build id in BUILDINFO and
-   `--version` is the tag). The run's summary names the CPU and the highest level the suite ran (v2, v3 or v4);
+   `--version` is the tag). The run's summary names the CPU and the highest level the suite ran (v2, v3, v4 or zen5);
 2. writes `tsdb-X.Y.Z-x86_64-linux.tar.gz.sha256` beside the tarball and attests the tarball's build provenance;
 3. creates the GitHub release "tsdb X.Y.Z" as a draft (aimed at the commit it built), uploads the two files and only
    then publishes it. The text is `docs/releases/vX.Y.Z.md` as it is at the tag, else as it is on the branch the
    workflow ran from, else the tag's CHANGELOG section. A tag with a suffix (`v1.0.0-rc.1`, on a commit whose
    `VERSION` is `1.0.0`) becomes a prerelease, never "latest", with the tarball `tsdb-1.0.0-rc.1-x86_64-linux.tar.gz`.
 
-**When the runner had no AVX-512** (GitHub's runners often have none), the v4 code of the tarball did not run, and
-the release stays a draft with its files attached. On an AVX-512 machine, download the tarball from the draft
-(the release page; drafts are visible to maintainers), check it against the `.sha256`, unpack it and run
-`tests/run-tests.sh` (`test_levels` must say "this CPU has v4"); then press "Publish release" on the draft. Do not
+**When the runner lacks AVX-512 + VBMI** (GitHub's runners often lack AVX-512 or VBMI), the zen4/zen5 (or v4)
+code of the tarball did not run, and the release stays a draft with its files attached. On an AVX-512 + VBMI
+machine (AMD Zen 4/5 or Intel Ice Lake+), download the tarball from the draft (the release page; drafts are
+visible to maintainers), check it against the `.sha256`, unpack it and run `tests/run-tests.sh` (`test_levels`
+must say "this CPU has zen5"); then press "Publish release" on the draft. Do not
 run the workflow again for this: a new build has another checksum.
 
 The tarball on the release page is CI's build (Ubuntu 24.04's compiler), and builds are not bit-for-bit

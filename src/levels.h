@@ -159,7 +159,7 @@
     XV(agg_from_granule, (int type, const struct granule *g, agg_state *a, agg_dev *x), (type, g, a, x))
 
 /* CPU levels; CPU_BASE is whatever the build's ARCH targets (x86-64-v2 in `make dist`). */
-enum { CPU_BASE, CPU_V3, CPU_V4, CPU_LEVELS };
+enum { CPU_BASE, CPU_V3, CPU_V4, CPU_ZEN4, CPU_ZEN5, CPU_LEVELS };
 
 #if defined(TSDB_LEVELS) && defined(TSDB_LV)
 #define LV_CAT2(a, b) a##_##b

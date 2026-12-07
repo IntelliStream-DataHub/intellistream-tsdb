@@ -14,6 +14,16 @@
 #define BITPACK_AVX2 1
 #include <immintrin.h>
 #endif
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VBMI__)
+#define BITPACK_AVX512 1
+/* Native 512-bit execution (Zen 5, Ice Lake+): 16-wide 512-bit prefix sums halve
+ * vector uops vs 256-bit. On Zen 4 (double-pumped 256-bit), 512-bit cross-lane
+ * vpermd has 2x latency, so keep the prefix-sum step 256-bit there while still
+ * using 512-bit unpack/pack and fused 512-bit widen/convert. */
+#if !defined(__tune_znver4__) && !defined(TSDB_NO_AVX512_PREFIX)
+#define BITPACK_AVX512_PREFIX 1
+#endif
+#endif
 
 
 static inline int bits_for(uint32_t x) { return x ? 32 - __builtin_clz(x) : 0; }
@@ -82,6 +92,16 @@ PACK_W(1) PACK_W(2) PACK_W(3)
 static inline void pack_4(const uint32_t *in, size_t n, uint8_t *out)
 {
     size_t i = 0;
+#ifdef BITPACK_AVX512
+    const __m256i mul = _mm256_set1_epi16(0x1001);
+    for (; i + 32 <= n; i += 32, out += 16) {
+        __m128i b0 = _mm512_cvtepi32_epi8(_mm512_loadu_si512((const void *)(in + i)));
+        __m128i b1 = _mm512_cvtepi32_epi8(_mm512_loadu_si512((const void *)(in + i + 16)));
+        __m256i b = _mm256_inserti128_si256(_mm256_castsi128_si256(b0), b1, 1);
+        __m256i m = _mm256_maddubs_epi16(b, mul);
+        _mm_storeu_si128((__m128i *)(void *)out, _mm256_cvtepi16_epi8(m));
+    }
+#else
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     const __m256i mul = _mm256_set1_epi16(0x1001);
     for (; i + 32 <= n; i += 32, out += 16) {
@@ -95,6 +115,7 @@ static inline void pack_4(const uint32_t *in, size_t n, uint8_t *out)
         __m128i p = _mm_packus_epi16(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
         _mm_storeu_si128((__m128i *)(void *)out, p);
     }
+#endif
     for (; i + 8 <= n; i += 8, out += 4) {
         uint32_t w_ = in[i] | (in[i + 1] << 4) | (in[i + 2] << 8) | (in[i + 3] << 12) |
                       (in[i + 4] << 16) | (in[i + 5] << 20) | (in[i + 6] << 24) | (in[i + 7] << 28);
@@ -116,6 +137,15 @@ PACK_W(5) PACK_W(6) PACK_W(7)
 static inline void pack_8(const uint32_t *in, size_t n, uint8_t *out)
 {
     size_t i = 0;
+#ifdef BITPACK_AVX512
+    for (; i + 32 <= n; i += 32, out += 32) {
+        _mm_storeu_si128((__m128i *)(void *)out, _mm512_cvtepi32_epi8(_mm512_loadu_si512((const void *)(in + i))));
+        _mm_storeu_si128((__m128i *)(void *)(out + 16),
+                         _mm512_cvtepi32_epi8(_mm512_loadu_si512((const void *)(in + i + 16))));
+    }
+    for (; i + 16 <= n; i += 16, out += 16)
+        _mm_storeu_si128((__m128i *)(void *)out, _mm512_cvtepi32_epi8(_mm512_loadu_si512((const void *)(in + i))));
+#else
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for (; i + 32 <= n; i += 32, out += 32) {
         __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(in + i));
@@ -126,6 +156,7 @@ static inline void pack_8(const uint32_t *in, size_t n, uint8_t *out)
             _mm256_packus_epi16(_mm256_packus_epi32(v0, v1), _mm256_packus_epi32(v2, v3)), perm);
         _mm256_storeu_si256((__m256i *)(void *)out, b);
     }
+#endif
     for (; i < n; i++)
         *out++ = (uint8_t)in[i];
 }
@@ -137,12 +168,18 @@ PACK_W(9) PACK_W(10) PACK_W(11) PACK_W(12) PACK_W(13) PACK_W(14) PACK_W(15)
 static inline void pack_16(const uint32_t *in, size_t n, uint8_t *out)
 {
     size_t i = 0;
+#ifdef BITPACK_AVX512
+    for (; i + 16 <= n; i += 16, out += 32)
+        _mm256_storeu_si256((__m256i *)(void *)out,
+                            _mm512_cvtepi32_epi16(_mm512_loadu_si512((const void *)(in + i))));
+#else
     for (; i + 16 <= n; i += 16, out += 32) {
         __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(in + i));
         __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(in + i + 8));
         __m256i p = _mm256_permute4x64_epi64(_mm256_packus_epi32(v0, v1), 0xd8);
         _mm256_storeu_si256((__m256i *)(void *)out, p);
     }
+#endif
     for (; i < n; i++, out += 2) {
         uint16_t v = (uint16_t)in[i];
         memcpy(out, &v, 2);
@@ -278,14 +315,122 @@ static inline void unpack_avx2_wide(const uint8_t *in, size_t n, int w, uint32_t
 }
 #endif
 
+#ifdef BITPACK_AVX512
+#define BP512_B(W, K, J) ((uint8_t)((((K) * (W)) >> 3) + (J)))
+#define BP512_C(W, K) BP512_B(W, K, 0), BP512_B(W, K, 1), BP512_B(W, K, 2), BP512_B(W, K, 3)
+#define BP512_CTL(W)                                                                          \
+    {                                                                                         \
+        BP512_C(W, 0), BP512_C(W, 1), BP512_C(W, 2), BP512_C(W, 3),                           \
+        BP512_C(W, 4), BP512_C(W, 5), BP512_C(W, 6), BP512_C(W, 7),                           \
+        BP512_C(W, 8), BP512_C(W, 9), BP512_C(W, 10), BP512_C(W, 11),                         \
+        BP512_C(W, 12), BP512_C(W, 13), BP512_C(W, 14), BP512_C(W, 15)                        \
+    }
+#define BP512_S(W, K) ((uint32_t)(((K) * (W)) & 7))
+#define BP512_SHR(W)                                                                          \
+    {                                                                                         \
+        BP512_S(W, 0), BP512_S(W, 1), BP512_S(W, 2), BP512_S(W, 3),                           \
+        BP512_S(W, 4), BP512_S(W, 5), BP512_S(W, 6), BP512_S(W, 7),                           \
+        BP512_S(W, 8), BP512_S(W, 9), BP512_S(W, 10), BP512_S(W, 11),                         \
+        BP512_S(W, 12), BP512_S(W, 13), BP512_S(W, 14), BP512_S(W, 15)                        \
+    }
+static const uint8_t bp512_ctl[BITPACK_AVX2_MAX_W + 1][64] = BP_ROWS(BP512_CTL);
+static const uint32_t bp512_shr[BITPACK_AVX2_MAX_W + 1][16] = BP_ROWS(BP512_SHR);
+
+/* Sixteen values per step (2*w bytes) via a single 64-byte load + AVX-512VBMI VPERMB.
+ * Loop bound n16 keeps every 64-byte load strictly inside packed_bytes(n, w) (zero over-read). */
+static inline void unpack_avx512(const uint8_t *in, size_t n, int w, uint32_t *out)
+{
+    size_t i = 0;
+    if (w == 8) {
+        for (; i + 16 <= n; i += 16, in += 16)
+            _mm512_storeu_si512((void *)(out + i), _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)in)));
+        for (; i < n; i++)
+            out[i] = *in++;
+        return;
+    }
+    if (w == 16) {
+        for (; i + 16 <= n; i += 16, in += 32)
+            _mm512_storeu_si512((void *)(out + i),
+                                _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(const void *)in)));
+        for (; i < n; i++, in += 2) {
+            uint16_t v;
+            memcpy(&v, in, 2);
+            out[i] = v;
+        }
+        return;
+    }
+    const __m512i ctl = _mm512_loadu_si512((const void *)bp512_ctl[w]);
+    const __m512i shr = _mm512_loadu_si512((const void *)bp512_shr[w]);
+    const __m512i mask = _mm512_set1_epi32((int)((1u << w) - 1));
+    const size_t step = (size_t)w * 2;
+    const size_t pb = packed_bytes(n, w);
+    size_t n16 = pb >= 64 ? ((pb - 64) / step + 1) * 16 : 0;
+    if (n16 > (n & ~(size_t)15))
+        n16 = n & ~(size_t)15;
+    for (; i < n16; i += 16, in += step) {
+        __m512i x = _mm512_loadu_si512((const void *)in);
+        x = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(ctl, x), shr), mask);
+        _mm512_storeu_si512((void *)(out + i), x);
+    }
+    if (i < n)
+        unpack_avx2(in, n - i, w, out + i);
+}
+
+/* Widths 26..31: eight values per step (w bytes) via one 32-byte load + VPERMB into 8x64-bit lanes.
+ * Over-read is 32 - w <= 6 bytes (always inside BLK_SLACK). */
+#define BPW512_B(W, K, J) ((uint8_t)((((K) * (W)) >> 3) + (J)))
+#define BPW512_C(W, K)                                                                        \
+    BPW512_B(W, K, 0), BPW512_B(W, K, 1), BPW512_B(W, K, 2), BPW512_B(W, K, 3),               \
+        BPW512_B(W, K, 4), 0, 0, 0
+#define BPW512_CTL(W)                                                                         \
+    {                                                                                         \
+        BPW512_C(W, 0), BPW512_C(W, 1), BPW512_C(W, 2), BPW512_C(W, 3),                       \
+        BPW512_C(W, 4), BPW512_C(W, 5), BPW512_C(W, 6), BPW512_C(W, 7)                        \
+    }
+#define BPW512_S(W, K) ((uint64_t)(((K) * (W)) & 7))
+#define BPW512_SHR(W)                                                                         \
+    {                                                                                         \
+        BPW512_S(W, 0), BPW512_S(W, 1), BPW512_S(W, 2), BPW512_S(W, 3),                       \
+        BPW512_S(W, 4), BPW512_S(W, 5), BPW512_S(W, 6), BPW512_S(W, 7)                        \
+    }
+static const uint8_t bpw512_ctl[6][64] = BPW_ROWS(BPW512_CTL);
+static const uint64_t bpw512_shr[6][8] = BPW_ROWS(BPW512_SHR);
+
+static inline void unpack_avx512_wide(const uint8_t *in, size_t n, int w, uint32_t *out)
+{
+    const int idx = w - 26;
+    const __m512i ctl = _mm512_loadu_si512((const void *)bpw512_ctl[idx]);
+    const __m512i shr = _mm512_loadu_si512((const void *)bpw512_shr[idx]);
+    const uint64_t mask64 = (1ull << w) - 1;
+    const __m512i mask = _mm512_set1_epi64((long long)mask64);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8, in += w) {
+        __m512i x = _mm512_zextsi256_si512(_mm256_loadu_si256((const __m256i *)(const void *)in));
+        x = _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutexvar_epi8(ctl, x), shr), mask);
+        _mm256_storeu_si256((__m256i *)(void *)(out + i), _mm512_cvtepi64_epi32(x));
+    }
+    for (; i < n; i++) {
+        uint64_t bit = (uint64_t)(i & 7) * (uint64_t)w, x;
+        memcpy(&x, in + (bit >> 3), 8);
+        out[i] = (uint32_t)((x >> (bit & 7)) & mask64);
+    }
+}
+#endif
+
 static inline void unpack(const uint8_t *in, size_t n, int w, uint32_t *out)
 {
     if (w == 0)
         memset(out, 0, n * sizeof *out);
+#ifdef BITPACK_AVX512
+    else if (w <= BITPACK_AVX2_MAX_W && n >= 16)
+        unpack_avx512(in, n, w, out);
+    else if (w > BITPACK_AVX2_MAX_W && w < 32 && n >= 8)
+        unpack_avx512_wide(in, n, w, out);
+#endif
 #ifdef BITPACK_AVX2
     else if (w <= BITPACK_AVX2_MAX_W && n >= 8)
         unpack_avx2(in, n, w, out);
-    else if (w < 32 && n >= 8)
+    else if (w > BITPACK_AVX2_MAX_W && w < 32 && n >= 8)
         unpack_avx2_wide(in, n, w, out);
 #endif
     else
@@ -499,11 +644,51 @@ static inline void unpack64_avx2(const uint8_t *in, size_t n, int w, uint64_t *o
 }
 #endif
 
+#ifdef BITPACK_AVX512
+#define BP64_512_C(W, K) BP64_C((K) * (W))
+#define BP64_512_CTL(W)                                                                       \
+    {                                                                                         \
+        BP64_512_C(W, 0), BP64_512_C(W, 1), BP64_512_C(W, 2), BP64_512_C(W, 3),               \
+        BP64_512_C(W, 4), BP64_512_C(W, 5), BP64_512_C(W, 6), BP64_512_C(W, 7)                \
+    }
+#define BP64_512_S(W, K) ((uint64_t)(((K) * (W)) & 7))
+#define BP64_512_SHR(W)                                                                       \
+    {                                                                                         \
+        BP64_512_S(W, 0), BP64_512_S(W, 1), BP64_512_S(W, 2), BP64_512_S(W, 3),               \
+        BP64_512_S(W, 4), BP64_512_S(W, 5), BP64_512_S(W, 6), BP64_512_S(W, 7)                \
+    }
+static const uint8_t bp64_512_ctl[BITPACK64_AVX2_MAX_W + 1][64] = BP64_ROWS(BP64_512_CTL);
+static const uint64_t bp64_512_shr[BITPACK64_AVX2_MAX_W + 1][8] = BP64_ROWS(BP64_512_SHR);
+
+static inline void unpack64_avx512(const uint8_t *in, size_t n, int w, uint64_t *out)
+{
+    const __m512i ctl = _mm512_loadu_si512((const void *)bp64_512_ctl[w]);
+    const __m512i shr = _mm512_loadu_si512((const void *)bp64_512_shr[w]);
+    const uint64_t mask64 = (1ull << w) - 1;
+    const __m512i mask = _mm512_set1_epi64((long long)mask64);
+    size_t i = 0;
+    const size_t pb = packed_bytes(n, w);
+    size_t n8 = pb >= 64 ? ((pb - 64) / (size_t)w + 1) * 8 : 0;
+    if (n8 > (n & ~(size_t)7))
+        n8 = n & ~(size_t)7;
+    for (; i < n8; i += 8, in += w) {
+        __m512i x = _mm512_loadu_si512((const void *)in);
+        x = _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutexvar_epi8(ctl, x), shr), mask);
+        _mm512_storeu_si512((void *)(out + i), x);
+    }
+    if (i < n)
+        unpack64_avx2(in, n - i, w, out + i);
+}
+#endif
+
 static inline void unpack64(const uint8_t *in, size_t n, int w, uint64_t *out)
 {
     if (w == 0)
         memset(out, 0, n * sizeof *out);
-#ifdef BITPACK_AVX2
+#ifdef BITPACK_AVX512
+    else if (w <= BITPACK64_AVX2_MAX_W && n >= 8)
+        unpack64_avx512(in, n, w, out);
+#elif defined(BITPACK_AVX2)
     else if (w <= BITPACK64_AVX2_MAX_W && n >= 8)
         unpack64_avx2(in, n, w, out);
 #endif
@@ -527,7 +712,24 @@ static inline uint32_t zz_prefix32(uint32_t *z, size_t n)
 {
     uint32_t acc = 0;
     size_t i = 0;
-#if defined(__AVX2__)
+#if defined(BITPACK_AVX512_PREFIX)
+    const __m512i one = _mm512_set1_epi32(1), zero = _mm512_setzero_si512();
+    const __m512i idx3_11 = _mm512_setr_epi32(0, 0, 0, 0, 3, 3, 3, 3, 0, 0, 0, 0, 11, 11, 11, 11);
+    const __m512i idx7 = _mm512_set1_epi32(7), idx15 = _mm512_set1_epi32(15);
+    __m512i carry = zero;
+    for (; i + 16 <= n; i += 16) {
+        __m512i x = _mm512_loadu_si512((const void *)(z + i));
+        x = _mm512_xor_si512(_mm512_srli_epi32(x, 1), _mm512_sub_epi32(zero, _mm512_and_si512(x, one)));
+        x = _mm512_add_epi32(x, _mm512_bslli_epi128(x, 4));
+        x = _mm512_add_epi32(x, _mm512_bslli_epi128(x, 8));
+        x = _mm512_mask_add_epi32(x, 0xf0f0, x, _mm512_permutexvar_epi32(idx3_11, x));
+        x = _mm512_mask_add_epi32(x, 0xff00, x, _mm512_permutexvar_epi32(idx7, x));
+        __m512i tot = _mm512_permutexvar_epi32(idx15, x);
+        _mm512_storeu_si512((void *)(z + i), _mm512_add_epi32(x, carry));
+        carry = _mm512_add_epi32(carry, tot);
+    }
+    acc = (uint32_t)_mm_cvtsi128_si32(_mm512_castsi512_si128(carry));
+#elif defined(__AVX2__)
     const __m256i one = _mm256_set1_epi32(1), zero = _mm256_setzero_si256(), seven = _mm256_set1_epi32(7);
     __m256i carry = zero;
     for (; i + 8 <= n; i += 8) {
@@ -562,6 +764,147 @@ static inline uint32_t zz_prefix32(uint32_t *z, size_t n)
     }
     return acc;
 }
+
+/* Fused zz_prefix32 + sign-extend + add base k into int64 out[0..n), avoiding the store/reload of z[]. */
+static inline uint32_t zz_prefix32_to_i64(const uint32_t *z, size_t n, uint64_t k, int64_t *out)
+{
+    uint32_t acc = 0;
+    size_t i = 0;
+#if defined(BITPACK_AVX512_PREFIX)
+    const __m512i one = _mm512_set1_epi32(1), zero = _mm512_setzero_si512();
+    const __m512i idx3_11 = _mm512_setr_epi32(0, 0, 0, 0, 3, 3, 3, 3, 0, 0, 0, 0, 11, 11, 11, 11);
+    const __m512i idx7 = _mm512_set1_epi32(7), idx15 = _mm512_set1_epi32(15);
+    const __m512i vk = _mm512_set1_epi64((long long)k);
+    __m512i carry = zero;
+    for (; i + 16 <= n; i += 16) {
+        __m512i x = _mm512_loadu_si512((const void *)(z + i));
+        x = _mm512_xor_si512(_mm512_srli_epi32(x, 1), _mm512_sub_epi32(zero, _mm512_and_si512(x, one)));
+        x = _mm512_add_epi32(x, _mm512_bslli_epi128(x, 4));
+        x = _mm512_add_epi32(x, _mm512_bslli_epi128(x, 8));
+        x = _mm512_mask_add_epi32(x, 0xf0f0, x, _mm512_permutexvar_epi32(idx3_11, x));
+        x = _mm512_mask_add_epi32(x, 0xff00, x, _mm512_permutexvar_epi32(idx7, x));
+        __m512i tot = _mm512_permutexvar_epi32(idx15, x);
+        __m512i r = _mm512_add_epi32(x, carry);
+        carry = _mm512_add_epi32(carry, tot);
+        _mm512_storeu_si512((void *)(out + i), _mm512_add_epi64(vk, _mm512_cvtepi32_epi64(_mm512_castsi512_si256(r))));
+        _mm512_storeu_si512((void *)(out + i + 8),
+                            _mm512_add_epi64(vk, _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(r, 1))));
+    }
+    acc = (uint32_t)_mm_cvtsi128_si32(_mm512_castsi512_si128(carry));
+#elif defined(BITPACK_AVX512)
+    const __m256i one = _mm256_set1_epi32(1), zero = _mm256_setzero_si256(), seven = _mm256_set1_epi32(7);
+    const __m512i vk = _mm512_set1_epi64((long long)k);
+    __m256i carry = zero;
+    for (; i + 8 <= n; i += 8) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)(const void *)(z + i));
+        x = _mm256_xor_si256(_mm256_srli_epi32(x, 1), _mm256_sub_epi32(zero, _mm256_and_si256(x, one)));
+        x = _mm256_add_epi32(x, _mm256_slli_si256(x, 4));
+        x = _mm256_add_epi32(x, _mm256_slli_si256(x, 8));
+        __m128i lo_sum = _mm_shuffle_epi32(_mm256_castsi256_si128(x), 0xff);
+        x = _mm256_add_epi32(x, _mm256_inserti128_si256(zero, lo_sum, 1));
+        __m256i tot = _mm256_permutevar8x32_epi32(x, seven);
+        __m256i r = _mm256_add_epi32(x, carry);
+        carry = _mm256_add_epi32(carry, tot);
+        _mm512_storeu_si512((void *)(out + i), _mm512_add_epi64(vk, _mm512_cvtepi32_epi64(r)));
+    }
+    acc = (uint32_t)_mm_cvtsi128_si32(_mm256_castsi256_si128(carry));
+#endif
+    for (; i < n; i++) {
+        acc += (z[i] >> 1) ^ (0u - (z[i] & 1));
+        out[i] = (int64_t)(k + (uint64_t)(int64_t)(int32_t)acc);
+    }
+    return acc;
+}
+
+/* Fused zz_prefix32 + int64 base k + double conversion (mul ? * scale : / scale) into double out[0..n). */
+#if defined(BITPACK_AVX512) && defined(__AVX512DQ__)
+static inline __attribute__((always_inline)) uint32_t zz_prefix32_to_f64(const uint32_t *z, size_t n, uint64_t k,
+                                                                          double factor, const bool mul, double *out)
+{
+    const __m512i vk = _mm512_set1_epi64((long long)k);
+    const __m512d vf = _mm512_set1_pd(factor);
+    size_t i = 0;
+#if defined(BITPACK_AVX512_PREFIX)
+    const __m512i one = _mm512_set1_epi32(1), zero = _mm512_setzero_si512();
+    const __m512i idx3_11 = _mm512_setr_epi32(0, 0, 0, 0, 3, 3, 3, 3, 0, 0, 0, 0, 11, 11, 11, 11);
+    const __m512i idx7 = _mm512_set1_epi32(7), idx15 = _mm512_set1_epi32(15);
+    __m512i carry = zero;
+    for (; i + 16 <= n; i += 16) {
+        __m512i x = _mm512_loadu_si512((const void *)(z + i));
+        x = _mm512_xor_si512(_mm512_srli_epi32(x, 1), _mm512_sub_epi32(zero, _mm512_and_si512(x, one)));
+        x = _mm512_add_epi32(x, _mm512_bslli_epi128(x, 4));
+        x = _mm512_add_epi32(x, _mm512_bslli_epi128(x, 8));
+        x = _mm512_mask_add_epi32(x, 0xf0f0, x, _mm512_permutexvar_epi32(idx3_11, x));
+        x = _mm512_mask_add_epi32(x, 0xff00, x, _mm512_permutexvar_epi32(idx7, x));
+        __m512i tot = _mm512_permutexvar_epi32(idx15, x);
+        __m512i r = _mm512_add_epi32(x, carry);
+        carry = _mm512_add_epi32(carry, tot);
+        __m512d d0 = _mm512_cvtepi64_pd(_mm512_add_epi64(vk, _mm512_cvtepi32_epi64(_mm512_castsi512_si256(r))));
+        __m512d d1 = _mm512_cvtepi64_pd(_mm512_add_epi64(vk, _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(r, 1))));
+        _mm512_storeu_pd(out + i, mul ? _mm512_mul_pd(d0, vf) : _mm512_div_pd(d0, vf));
+        _mm512_storeu_pd(out + i + 8, mul ? _mm512_mul_pd(d1, vf) : _mm512_div_pd(d1, vf));
+    }
+    uint32_t acc = (uint32_t)_mm_cvtsi128_si32(_mm512_castsi512_si128(carry));
+#else
+    const __m256i one = _mm256_set1_epi32(1), zero = _mm256_setzero_si256(), seven = _mm256_set1_epi32(7);
+    __m256i carry = zero;
+    for (; i + 8 <= n; i += 8) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)(const void *)(z + i));
+        x = _mm256_xor_si256(_mm256_srli_epi32(x, 1), _mm256_sub_epi32(zero, _mm256_and_si256(x, one)));
+        x = _mm256_add_epi32(x, _mm256_slli_si256(x, 4));
+        x = _mm256_add_epi32(x, _mm256_slli_si256(x, 8));
+        __m128i lo_sum = _mm_shuffle_epi32(_mm256_castsi256_si128(x), 0xff);
+        x = _mm256_add_epi32(x, _mm256_inserti128_si256(zero, lo_sum, 1));
+        __m256i tot = _mm256_permutevar8x32_epi32(x, seven);
+        __m256i r = _mm256_add_epi32(x, carry);
+        carry = _mm256_add_epi32(carry, tot);
+        __m512d d = _mm512_cvtepi64_pd(_mm512_add_epi64(vk, _mm512_cvtepi32_epi64(r)));
+        _mm512_storeu_pd(out + i, mul ? _mm512_mul_pd(d, vf) : _mm512_div_pd(d, vf));
+    }
+    uint32_t acc = (uint32_t)_mm_cvtsi128_si32(_mm256_castsi256_si128(carry));
+#endif
+    for (; i < n; i++) {
+        acc += (z[i] >> 1) ^ (0u - (z[i] & 1));
+        int64_t ki = (int64_t)(k + (uint64_t)(int64_t)(int32_t)acc);
+        out[i] = mul ? (double)ki * factor : (double)ki / factor;
+    }
+    return acc;
+}
+#endif
+
+#if defined(BITPACK_AVX512_PREFIX)
+/* Fused zz_prefix32 + (float)((base + (double)(int32_t)r) * inv) into float out[0..n). */
+static inline uint32_t zz_prefix32_to_f32(const uint32_t *z, size_t n, double base, double inv, float *out)
+{
+    const __m512i one = _mm512_set1_epi32(1), zero = _mm512_setzero_si512();
+    const __m512i idx3_11 = _mm512_setr_epi32(0, 0, 0, 0, 3, 3, 3, 3, 0, 0, 0, 0, 11, 11, 11, 11);
+    const __m512i idx7 = _mm512_set1_epi32(7), idx15 = _mm512_set1_epi32(15);
+    const __m512d vbase = _mm512_set1_pd(base), vinv = _mm512_set1_pd(inv);
+    __m512i carry = zero;
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512i x = _mm512_loadu_si512((const void *)(z + i));
+        x = _mm512_xor_si512(_mm512_srli_epi32(x, 1), _mm512_sub_epi32(zero, _mm512_and_si512(x, one)));
+        x = _mm512_add_epi32(x, _mm512_bslli_epi128(x, 4));
+        x = _mm512_add_epi32(x, _mm512_bslli_epi128(x, 8));
+        x = _mm512_mask_add_epi32(x, 0xf0f0, x, _mm512_permutexvar_epi32(idx3_11, x));
+        x = _mm512_mask_add_epi32(x, 0xff00, x, _mm512_permutexvar_epi32(idx7, x));
+        __m512i tot = _mm512_permutexvar_epi32(idx15, x);
+        __m512i r = _mm512_add_epi32(x, carry);
+        carry = _mm512_add_epi32(carry, tot);
+        __m512d d0 = _mm512_mul_pd(_mm512_add_pd(vbase, _mm512_cvtepi32_pd(_mm512_castsi512_si256(r))), vinv);
+        __m512d d1 = _mm512_mul_pd(_mm512_add_pd(vbase, _mm512_cvtepi32_pd(_mm512_extracti64x4_epi64(r, 1))), vinv);
+        _mm256_storeu_ps(out + i, _mm512_cvtpd_ps(d0));
+        _mm256_storeu_ps(out + i + 8, _mm512_cvtpd_ps(d1));
+    }
+    uint32_t acc = (uint32_t)_mm_cvtsi128_si32(_mm512_castsi512_si128(carry));
+    for (; i < n; i++) {
+        acc += (z[i] >> 1) ^ (0u - (z[i] & 1));
+        out[i] = (float)((base + (double)(int32_t)acc) * inv);
+    }
+    return acc;
+}
+#endif
 
 /* As zz_prefix32 for 64-bit zigzags, four lanes at a time on AVX2 (two on SSE2), modulo 2^64. */
 static inline uint64_t zz_prefix64(uint64_t *z, size_t n)

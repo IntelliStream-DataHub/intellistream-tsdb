@@ -96,7 +96,7 @@ cp "build-dist/$name" "$out/"
 
 # test_levels' line from the suite above: "dispatch: this CPU has vN, the build uses up to vM"
 line=$(grep -m1 '^dispatch: this CPU has ' "$log" || true)
-[[ $line =~ ^dispatch:\ this\ CPU\ has\ (v[234]|base)\, ]] || die "no dispatch line from test_levels in make dist-test"
+[[ $line =~ ^dispatch:\ this\ CPU\ has\ (v[234]|zen[45]|base)\, ]] || die "no dispatch line from test_levels in make dist-test"
 level=${BASH_REMATCH[1]}
 echo "release-build: CPU levels tested: up to $level ($line; $(grep -m1 'model name' /proc/cpuinfo | sed 's/.*: //'))"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -108,7 +108,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo
         echo "- CPU: $(grep -m1 'model name' /proc/cpuinfo | sed 's/.*: //')"
         echo "- $line"
-        [ "$level" = v4 ] || echo "- **The v4 (AVX-512) code was not run here**: the release stays a draft (docs/release.md, step 6)"
+        [ "$level" = zen5 ] || echo "- **Not all CPU levels ran here (top level: $level, need zen5 for AVX-512VBMI)**: the release stays a draft (docs/release.md, step 6)"
         echo "- sha256 \`$(cut -d' ' -f1 "$out/$name.sha256")\`"
     } >>"$GITHUB_STEP_SUMMARY"
 fi

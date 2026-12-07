@@ -13,7 +13,7 @@
  *   pdep    BMI2 PDEP, widths up to 16 (the alternative tried and not used; fast on Intel since Haswell and on AMD
  *           since Zen 3, microcoded before), where this build has BMI2
  * codecs: int_bp decode and the float64 decimal encode and decode of one granule of 8192 values, at the CPU level
- * in use (TSDB_CPU=v2|v3|v4 in a build with CPU_LEVELS).
+ * in use (TSDB_CPU=v2|v3|v4|zen4|zen5 in a build with CPU_LEVELS).
  * The unpack variants are compiled into this tool with the flags of the build (-march=native by default).
  */
 #include "../src/internal.h"
@@ -103,7 +103,9 @@ int main(int argc, char **argv)
         return 2;
     simd_init();
     printf("# kernels: %s\n", tsdb_simd_level());
-#ifdef BITPACK_AVX2
+#ifdef BITPACK_AVX512
+    printf("# unpack(): the AVX-512VBMI shuffle kernel\n");
+#elif defined(BITPACK_AVX2)
     printf("# unpack(): the AVX2 shuffle kernel\n");
 #else
     printf("# unpack(): the portable loops (no AVX2 kernel in this build)\n");

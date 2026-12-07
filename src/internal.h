@@ -591,15 +591,15 @@ size_t lttb_argmax(int type, const int64_t *ts, const uint64_t *v, size_t n, int
                    double cx, double cy);
 const char *simd_name(void);
 void simd_init(void);
-/* Re-picks the kernels for at most `level` (CPU_BASE: SSE4.2/AVX, CPU_V3: AVX2, CPU_V4: AVX-512); cpu.c calls it. */
+/* Re-picks the kernels for at most `level` (CPU_BASE: SSE4.2/AVX, CPU_V3: AVX2, CPU_V4+: AVX-512); cpu.c calls it. */
 void simd_select(int level);
 
 /* ---- CPU levels (cpu.c, levels.h) ---- */
-int cpu_level(void);                 /* the level in use */
-int cpu_level_max(void);             /* the highest level both this CPU and this build have */
-int cpu_set_level(int level);        /* for tests; -1 if this CPU or build lacks the level */
-const void *cpu_level_probe(void);   /* for tests: the level's xxh64 in use (NULL without levels) */
-const char *cpu_level_name(int level); /* "v2" (or "base" when the build targets more), "v3", "v4" */
+int cpu_level(void);                   /* the level in use */
+int cpu_level_max(void);               /* the highest level both this CPU and this build have */
+int cpu_set_level(int level);          /* for tests; -1 if this CPU or build lacks the level */
+const void *cpu_level_probe(void);     /* for tests: the level's xxh64 in use (NULL without levels) */
+const char *cpu_level_name(int level); /* "v2" (or "base" when the build targets more), "v3", "v4", "zen4", "zen5" */
 
 /* Index of the first element >= key in a sorted array (branchless). */
 static inline size_t lower_bound_i64(const int64_t *a, size_t n, int64_t key)

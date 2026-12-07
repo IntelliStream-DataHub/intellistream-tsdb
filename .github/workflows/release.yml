@@ -232,8 +232,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
           REPLACE_ASSETS: ${{ github.event_name == 'workflow_dispatch' && inputs.replace && '1' || '0' }}
-          # the v4 (AVX-512) code ran only on a runner with AVX-512; else a person runs it and publishes the draft
-          KEEP_DRAFT: ${{ needs.build.outputs.top_level != 'v4' && '1' || '0' }}
+          # all 5 levels (v2..zen5) ran only on a runner with AVX-512 + VBMI; else a person runs them and publishes the draft
+          KEEP_DRAFT: ${{ needs.build.outputs.top_level != 'zen5' && '1' || '0' }}
         run: |
           set -eu
           version=${TAG#v}

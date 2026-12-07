@@ -4,7 +4,7 @@
 # (constructors), per-level code whose rounding depends on the CPU (FMA, libm's
 # dispatched functions), or uses instructions beyond x86-64-v2 outside the code
 # that is only reached after a CPU check: the per-level compiles (*.v3.o,
-# *.v4.o, functions *_v3/_v4), simd.c's kernels (functions *_avx/*_avx2/*_avx512,
+# *.v4.o, *.zen4.o, *.zen5.o, functions *_v3/_v4/_zen4/_zen5), simd.c's kernels (functions *_avx/*_avx2/*_avx512,
 # and GCC's .part/.constprop clones of them), the GF(256) kernels of the erasure
 # codec (src/ec: iso_gf256_{mul_add,dot}_avx2/_avx512/_gfni256/_gfni512, which carry
 # target attributes and which src/ec/compat.c's iso_cpu_has() lets run only at
@@ -39,7 +39,7 @@ trap 'rm -rf "$tmp"' EXIT
 # 0. a level object must not run anything by itself: a constructor (or any
 #    .init_array/.ctors entry) of a v3/v4 copy runs at startup on every CPU,
 #    before the dispatch, and dies with SIGILL on one without that level
-for o in "$dir"/*.v3.o "$dir"/*.v4.o "$dir"/ec_*.o; do
+for o in "$dir"/*.v3.o "$dir"/*.v4.o "$dir"/*.zen4.o "$dir"/*.zen5.o "$dir"/ec_*.o; do
     [ -e "$o" ] || continue
     if objdump -h "$o" | awk '{print $2}' | grep -Eq '^\.(init_array|preinit_array|ctors|init)(\.|$)'; then
         echo "$o: has startup code (.init_array/.ctors): it would run unchecked on every CPU" >&2
@@ -49,7 +49,7 @@ done
 # ... nor call libm's transcendental functions: glibc picks their code by CPU
 #     (log2 has an FMA variant), so their last bit, and a codec choice that
 #     hangs on it, could differ between two machines running this binary
-for o in "$dir"/*.base.o "$dir"/*.v3.o "$dir"/*.v4.o; do
+for o in "$dir"/*.base.o "$dir"/*.v3.o "$dir"/*.v4.o "$dir"/*.zen4.o "$dir"/*.zen5.o; do
     [ -e "$o" ] || continue
     nm -u "$o" | awk '{print $2}' | grep -E '^(__)?(a?(sin|cos|tan)h?|atan2|exp(2|10|m1)?|log(2|10|1p|b)?|pow|cbrt|hypot|erfc?|[lt]gamma)f?(_finite)?(@.*)?$' |
         while read -r f; do
@@ -59,7 +59,7 @@ for o in "$dir"/*.base.o "$dir"/*.v3.o "$dir"/*.v4.o; do
 done
 # ... nor use FMA: the codecs call no fma(), so one there is a contraction of
 #     a*b+c (-ffp-contract=off missing), which rounds differently from the v2 copy
-for o in "$dir"/*.v3.o "$dir"/*.v4.o; do
+for o in "$dir"/*.v3.o "$dir"/*.v4.o "$dir"/*.zen4.o "$dir"/*.zen5.o; do
     [ -e "$o" ] || continue
     n=$(objdump -d --no-show-raw-insn "$o" | awk '$2 ~ /^vfn?m(add|sub)/' | wc -l)
     if [ "$n" -gt 0 ]; then
@@ -69,7 +69,7 @@ for o in "$dir"/*.v3.o "$dir"/*.v4.o; do
 done
 # 1. objects compiled for the baseline: nothing above v2 but simd.c's kernels
 for o in "$dir"/*.o; do
-    case "$o" in *.v3.o | *.v4.o) continue ;; esac
+    case "$o" in *.v3.o | *.v4.o | *.zen4.o | *.zen5.o) continue ;; esac
     above_v2 "$o" | while read -r fn cnt; do
         # simd.c's kernels carry their own targets (*_avx, *_avx2, *_avx512); GCC may split one (agg_avx2.part.0):
         # the piece keeps its target and only the kernel calls it
@@ -91,7 +91,7 @@ done
 # 2. the binaries (zstd and liburing come in here): every such function must
 #    be one the dispatch reaches only on a capable CPU (step 0 rules out the
 #    level objects' functions being reached from startup)
-for o in "$dir"/*.v3.o "$dir"/*.v4.o; do
+for o in "$dir"/*.v3.o "$dir"/*.v4.o "$dir"/*.zen4.o "$dir"/*.zen5.o; do
     [ -e "$o" ] && nm --defined-only "$o" | awk '$2 ~ /^[tT]$/ {print $3}'
 done | sort -u >"$tmp/level_fns"
 # simd.c's kernels by name, so a zstd or libc function that happens to end in
@@ -106,7 +106,7 @@ for b in "$@"; do
     above_v2 "$b" | while read -r fn cnt; do
         base=${fn%%.*} # foo.part.0, foo.constprop.0
         case "$base" in
-        *_v3 | *_v4) continue ;;
+        *_v3 | *_v4 | *_zen4 | *_zen5) continue ;;
         HUF_*_bmi2 | FSE_*_bmi2 | ZSTD_*_bmi2 | HUF_*_fast | HUF_*_fast_c_loop | HUF_*_fast_asm_loop) continue ;;
         blake3_*_avx2 | blake3_*_avx512) continue ;;
         esac

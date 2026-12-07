@@ -470,6 +470,47 @@ K_AVX512 uint32_t hsum_u32x16(__m512i x)
     return (uint32_t)_mm_cvtsi128_si32(q);
 }
 
+K_AVX512 double hsum_f64x8(__m512d s)
+{
+    __m256d h = _mm256_add_pd(_mm512_castpd512_pd256(s), _mm512_extractf64x4_pd(s, 1));
+    __m128d q = _mm_add_pd(_mm256_castpd256_pd128(h), _mm256_extractf128_pd(h, 1));
+    return _mm_cvtsd_f64(_mm_add_sd(q, _mm_unpackhi_pd(q, q)));
+}
+
+K_AVX512 float hmin_f32x16(__m512 v)
+{
+    __m256 h = _mm256_min_ps(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1)),
+                             _mm512_castps512_ps256(v));
+    __m128 q = _mm_min_ps(_mm256_extractf128_ps(h, 1), _mm256_castps256_ps128(h));
+    q = _mm_min_ps(_mm_movehl_ps(q, q), q);
+    q = _mm_min_ss(_mm_shuffle_ps(q, q, 1), q);
+    return _mm_cvtss_f32(q);
+}
+
+K_AVX512 float hmax_f32x16(__m512 v)
+{
+    __m256 h = _mm256_max_ps(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1)),
+                             _mm512_castps512_ps256(v));
+    __m128 q = _mm_max_ps(_mm256_extractf128_ps(h, 1), _mm256_castps256_ps128(h));
+    q = _mm_max_ps(_mm_movehl_ps(q, q), q);
+    q = _mm_max_ss(_mm_shuffle_ps(q, q, 1), q);
+    return _mm_cvtss_f32(q);
+}
+
+K_AVX512 double hmin_f64x8(__m512d v)
+{
+    __m256d h = _mm256_min_pd(_mm512_extractf64x4_pd(v, 1), _mm512_castpd512_pd256(v));
+    __m128d q = _mm_min_pd(_mm256_extractf128_pd(h, 1), _mm256_castpd256_pd128(h));
+    return _mm_cvtsd_f64(_mm_min_sd(_mm_unpackhi_pd(q, q), q));
+}
+
+K_AVX512 double hmax_f64x8(__m512d v)
+{
+    __m256d h = _mm256_max_pd(_mm512_extractf64x4_pd(v, 1), _mm512_castpd512_pd256(v));
+    __m128d q = _mm_max_pd(_mm256_extractf128_pd(h, 1), _mm256_castpd256_pd128(h));
+    return _mm_cvtsd_f64(_mm_max_sd(_mm_unpackhi_pd(q, q), q));
+}
+
 /* the 256-bit float32 and float64 kernels: AVX2, and AVX without AVX2 (Sandy Bridge, Ivy Bridge) */
 #define KSUF avx2
 #define KTARGET "avx2"
@@ -484,69 +525,123 @@ K_AVX512 void dev_avx512(const float *v, size_t n, uint64_t c, double s, agg_sta
 {
     if (!c)
         return;
-    dev_lanes l;
     double m = s / (double)c;
     const __m512d mm = _mm512_set1_pd(m);
-    const __m256i nv = _mm256_set1_epi32((int)NULL_F32);
+    const __m512i nv = _mm512_set1_epi32((int)NULL_F32);
     __m512d d1[4], d2[4]; /* lanes 8q .. 8q+7 */
     for (int q = 0; q < 4; q++)
         d1[q] = d2[q] = _mm512_setzero_pd();
     size_t i = 0;
-    for (; i + LANES <= n; i += LANES)
-        for (int q = 0; q < 4; q++) {
-            __m256 x = _mm256_loadu_ps(v + i + 8 * q);
-            __m512d d = _mm512_sub_pd(_mm512_cvtps_pd(x), mm);
-            if (nl) {
-                __mmask8 null =
-                    (__mmask8)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_castps_si256(x), nv)));
-                d = _mm512_maskz_mov_pd((__mmask8)~null, d);
+    for (; i + LANES <= n; i += LANES) {
+        if (nl) {
+            __m512 x0 = _mm512_loadu_ps(v + i), x1 = _mm512_loadu_ps(v + i + 16);
+            __mmask16 k0 = _mm512_cmpneq_epi32_mask(_mm512_castps_si512(x0), nv);
+            __mmask16 k1 = _mm512_cmpneq_epi32_mask(_mm512_castps_si512(x1), nv);
+            __m512d p0 = _mm512_maskz_sub_pd((__mmask8)k0, _mm512_cvtps_pd(_mm512_castps512_ps256(x0)), mm);
+            __m512d p1 = _mm512_maskz_sub_pd((__mmask8)(k0 >> 8), _mm512_cvtps_pd(_mm256_loadu_ps(v + i + 8)), mm);
+            __m512d p2 = _mm512_maskz_sub_pd((__mmask8)k1, _mm512_cvtps_pd(_mm512_castps512_ps256(x1)), mm);
+            __m512d p3 = _mm512_maskz_sub_pd((__mmask8)(k1 >> 8), _mm512_cvtps_pd(_mm256_loadu_ps(v + i + 24)), mm);
+            d1[0] = _mm512_add_pd(d1[0], p0); d2[0] = _mm512_add_pd(d2[0], _mm512_mul_pd(p0, p0));
+            d1[1] = _mm512_add_pd(d1[1], p1); d2[1] = _mm512_add_pd(d2[1], _mm512_mul_pd(p1, p1));
+            d1[2] = _mm512_add_pd(d1[2], p2); d2[2] = _mm512_add_pd(d2[2], _mm512_mul_pd(p2, p2));
+            d1[3] = _mm512_add_pd(d1[3], p3); d2[3] = _mm512_add_pd(d2[3], _mm512_mul_pd(p3, p3));
+        } else {
+            for (int q = 0; q < 4; q++) {
+                __m512d d = _mm512_sub_pd(_mm512_cvtps_pd(_mm256_loadu_ps(v + i + 8 * q)), mm);
+                d1[q] = _mm512_add_pd(d1[q], d);
+                d2[q] = _mm512_add_pd(d2[q], _mm512_mul_pd(d, d));
             }
-            d1[q] = _mm512_add_pd(d1[q], d);
-            d2[q] = _mm512_add_pd(d2[q], _mm512_mul_pd(d, d));
         }
-    for (int q = 0; q < 4; q++) {
-        _mm512_storeu_pd(l.d1 + 8 * q, d1[q]);
-        _mm512_storeu_pd(l.d2 + 8 * q, d2[q]);
     }
-    dev_finish(&l, v, i, n, m, c, s, a, dv, nl, LANES);
+    if (i < n) {
+        size_t rem = n - i;
+        __mmask16 m0 = rem >= 16 ? (__mmask16)0xffffu : (__mmask16)((1u << rem) - 1u);
+        __m512 x0 = _mm512_maskz_loadu_ps(m0, v + i);
+        __mmask16 k0 = nl ? (__mmask16)(m0 & _mm512_cmpneq_epi32_mask(_mm512_castps_si512(x0), nv)) : m0;
+        __m512d p0 = _mm512_maskz_sub_pd((__mmask8)k0, _mm512_cvtps_pd(_mm512_castps512_ps256(x0)), mm);
+        d1[0] = _mm512_add_pd(d1[0], p0); d2[0] = _mm512_add_pd(d2[0], _mm512_mul_pd(p0, p0));
+        if (rem > 8) {
+            __m512d p1 = _mm512_maskz_sub_pd((__mmask8)(k0 >> 8),
+                                             _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x0), 1))), mm);
+            d1[1] = _mm512_add_pd(d1[1], p1); d2[1] = _mm512_add_pd(d2[1], _mm512_mul_pd(p1, p1));
+        }
+        if (rem > 16) {
+            __mmask16 m1 = (__mmask16)((1u << (rem - 16)) - 1u);
+            __m512 x1 = _mm512_maskz_loadu_ps(m1, v + i + 16);
+            __mmask16 k1 = nl ? (__mmask16)(m1 & _mm512_cmpneq_epi32_mask(_mm512_castps_si512(x1), nv)) : m1;
+            __m512d p2 = _mm512_maskz_sub_pd((__mmask8)k1, _mm512_cvtps_pd(_mm512_castps512_ps256(x1)), mm);
+            d1[2] = _mm512_add_pd(d1[2], p2); d2[2] = _mm512_add_pd(d2[2], _mm512_mul_pd(p2, p2));
+            if (rem > 24) {
+                __m512d p3 = _mm512_maskz_sub_pd((__mmask8)(k1 >> 8),
+                                                 _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x1), 1))), mm);
+                d1[3] = _mm512_add_pd(d1[3], p3); d2[3] = _mm512_add_pd(d2[3], _mm512_mul_pd(p3, p3));
+            }
+        }
+    }
+    double r1 = hsum_f64x8(_mm512_add_pd(_mm512_add_pd(d1[0], d1[2]), _mm512_add_pd(d1[1], d1[3])));
+    double r2 = hsum_f64x8(_mm512_add_pd(_mm512_add_pd(d2[0], d2[2]), _mm512_add_pd(d2[1], d2[3])));
+    agg_add_run(a, dv, c, s, r1, r2);
+    a->sum = canon_nan(a->sum);
 }
 
 K_AVX512 void agg_avx512_impl(const float *v, size_t n, size_t nulls, agg_state *a, agg_dev *dv, const bool nl)
 {
     if (!n)
         return;
-    lanes l;
-    lanes_init(&l, a);
     const __m512i nv = _mm512_set1_epi32((int)NULL_F32);
     /* sum lanes 0-7, 8-15, 16-23, 24-31 */
     __m512d s0 = _mm512_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
-    __m512 mn = _mm512_loadu_ps(l.mn), mx = _mm512_loadu_ps(l.mx); /* min/max lanes 0-15 */
-    __m512 mn2 = mn, mx2 = mx;                                      /* min/max lanes 16-31 */
+    __m512 mn = _mm512_set1_ps((float)a->min), mx = _mm512_set1_ps((float)a->max); /* min/max lanes 0-15 */
+    __m512 mn2 = mn, mx2 = mx;                                                     /* min/max lanes 16-31 */
     size_t i = 0;
     for (; i + LANES <= n; i += LANES) {
-        __m512 x = _mm512_loadu_ps(v + i), y = _mm512_loadu_ps(v + i + 16), xs = x, ys = y;
-        if (nl) {
-            xs = _mm512_maskz_mov_ps(_mm512_cmpneq_epi32_mask(_mm512_castps_si512(x), nv), x);
-            ys = _mm512_maskz_mov_ps(_mm512_cmpneq_epi32_mask(_mm512_castps_si512(y), nv), y);
-        }
-        s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm512_castps512_ps256(xs)));
-        s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(xs), 1))));
-        s2 = _mm512_add_pd(s2, _mm512_cvtps_pd(_mm512_castps512_ps256(ys)));
-        s3 = _mm512_add_pd(s3, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(ys), 1))));
+        __m512 x = _mm512_loadu_ps(v + i), y = _mm512_loadu_ps(v + i + 16);
         mn = _mm512_min_ps(x, mn);
         mx = _mm512_max_ps(x, mx);
         mn2 = _mm512_min_ps(y, mn2);
         mx2 = _mm512_max_ps(y, mx2);
+        if (nl) {
+            __mmask16 k0 = _mm512_cmpneq_epi32_mask(_mm512_castps_si512(x), nv);
+            __mmask16 k1 = _mm512_cmpneq_epi32_mask(_mm512_castps_si512(y), nv);
+            s0 = _mm512_mask_add_pd(s0, (__mmask8)k0, s0, _mm512_cvtps_pd(_mm512_castps512_ps256(x)));
+            s1 = _mm512_mask_add_pd(s1, (__mmask8)(k0 >> 8), s1, _mm512_cvtps_pd(_mm256_loadu_ps(v + i + 8)));
+            s2 = _mm512_mask_add_pd(s2, (__mmask8)k1, s2, _mm512_cvtps_pd(_mm512_castps512_ps256(y)));
+            s3 = _mm512_mask_add_pd(s3, (__mmask8)(k1 >> 8), s3, _mm512_cvtps_pd(_mm256_loadu_ps(v + i + 24)));
+        } else {
+            s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm512_castps512_ps256(x)));
+            s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm256_loadu_ps(v + i + 8)));
+            s2 = _mm512_add_pd(s2, _mm512_cvtps_pd(_mm512_castps512_ps256(y)));
+            s3 = _mm512_add_pd(s3, _mm512_cvtps_pd(_mm256_loadu_ps(v + i + 24)));
+        }
     }
-    _mm512_storeu_pd(l.s, s0);
-    _mm512_storeu_pd(l.s + 8, s1);
-    _mm512_storeu_pd(l.s + 16, s2);
-    _mm512_storeu_pd(l.s + 24, s3);
-    _mm512_storeu_ps(l.mn, mn);
-    _mm512_storeu_ps(l.mn + 16, mn2);
-    _mm512_storeu_ps(l.mx, mx);
-    _mm512_storeu_ps(l.mx + 16, mx2);
-    double s = lanes_finish(&l, v, i, n, a, nl, LANES);
+    if (i < n) {
+        size_t rem = n - i;
+        __mmask16 m0 = rem >= 16 ? (__mmask16)0xffffu : (__mmask16)((1u << rem) - 1u);
+        __m512 x0 = _mm512_maskz_loadu_ps(m0, v + i);
+        mn = _mm512_mask_min_ps(mn, m0, x0, mn);
+        mx = _mm512_mask_max_ps(mx, m0, x0, mx);
+        __mmask16 k0 = nl ? (__mmask16)(m0 & _mm512_cmpneq_epi32_mask(_mm512_castps_si512(x0), nv)) : m0;
+        s0 = _mm512_mask_add_pd(s0, (__mmask8)k0, s0, _mm512_cvtps_pd(_mm512_castps512_ps256(x0)));
+        if (rem > 8)
+            s1 = _mm512_mask_add_pd(s1, (__mmask8)(k0 >> 8), s1,
+                                    _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x0), 1))));
+        if (rem > 16) {
+            __mmask16 m1 = (__mmask16)((1u << (rem - 16)) - 1u);
+            __m512 x1 = _mm512_maskz_loadu_ps(m1, v + i + 16);
+            mn2 = _mm512_mask_min_ps(mn2, m1, x1, mn2);
+            mx2 = _mm512_mask_max_ps(mx2, m1, x1, mx2);
+            __mmask16 k1 = nl ? (__mmask16)(m1 & _mm512_cmpneq_epi32_mask(_mm512_castps_si512(x1), nv)) : m1;
+            s2 = _mm512_mask_add_pd(s2, (__mmask8)k1, s2, _mm512_cvtps_pd(_mm512_castps512_ps256(x1)));
+            if (rem > 24)
+                s3 = _mm512_mask_add_pd(s3, (__mmask8)(k1 >> 8), s3,
+                                        _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x1), 1))));
+        }
+    }
+    double s = hsum_f64x8(_mm512_add_pd(_mm512_add_pd(s0, s2), _mm512_add_pd(s1, s3)));
+    float mnf = hmin_f32x16(_mm512_min_ps(mn2, mn));
+    float mxf = hmax_f32x16(_mm512_max_ps(mx2, mx));
+    a->min = mnf < a->min ? mnf : a->min;
+    a->max = mxf > a->max ? mxf : a->max;
     if (dv)
         dev_avx512(v, n, n - nulls, s, a, dv, nl);
     else
@@ -573,13 +668,11 @@ K_AVX512 void dev64_avx512(const double *v, size_t n, uint64_t c, double s, agg_
 {
     if (!c)
         return;
-    dev64 l;
     double m = s / (double)c;
     const __m512d mm = _mm512_set1_pd(m);
     const __m512i nv = _mm512_set1_epi64((long long)NULL_F64);
     __m512d d1[2], d2[2];
-    for (int q = 0; q < 2; q++)
-        d1[q] = d2[q] = _mm512_setzero_pd();
+    d1[0] = d1[1] = d2[0] = d2[1] = _mm512_setzero_pd();
     size_t i = 0;
     for (; i + L64 <= n; i += L64)
         for (int q = 0; q < 2; q++) {
@@ -589,42 +682,69 @@ K_AVX512 void dev64_avx512(const double *v, size_t n, uint64_t c, double s, agg_
             d1[q] = _mm512_add_pd(d1[q], d);
             d2[q] = _mm512_add_pd(d2[q], _mm512_mul_pd(d, d));
         }
-    for (int q = 0; q < 2; q++) {
-        _mm512_storeu_pd(l.d1 + 8 * q, d1[q]);
-        _mm512_storeu_pd(l.d2 + 8 * q, d2[q]);
+    if (i < n) {
+        size_t rem = n - i;
+        __mmask8 m0 = rem >= 8 ? (__mmask8)0xffu : (__mmask8)((1u << rem) - 1u);
+        __m512d x0 = _mm512_maskz_loadu_pd(m0, v + i);
+        __mmask8 k0 = nl ? (__mmask8)(m0 & _mm512_cmpneq_epi64_mask(_mm512_castpd_si512(x0), nv)) : m0;
+        __m512d p0 = _mm512_maskz_sub_pd(k0, x0, mm);
+        d1[0] = _mm512_add_pd(d1[0], p0); d2[0] = _mm512_add_pd(d2[0], _mm512_mul_pd(p0, p0));
+        if (rem > 8) {
+            __mmask8 m1 = (__mmask8)((1u << (rem - 8)) - 1u);
+            __m512d x1 = _mm512_maskz_loadu_pd(m1, v + i + 8);
+            __mmask8 k1 = nl ? (__mmask8)(m1 & _mm512_cmpneq_epi64_mask(_mm512_castpd_si512(x1), nv)) : m1;
+            __m512d p1 = _mm512_maskz_sub_pd(k1, x1, mm);
+            d1[1] = _mm512_add_pd(d1[1], p1); d2[1] = _mm512_add_pd(d2[1], _mm512_mul_pd(p1, p1));
+        }
     }
-    dev64_finish(&l, v, i, n, m, c, s, a, dv, nl, L64);
+    double r1 = hsum_f64x8(_mm512_add_pd(d1[0], d1[1]));
+    double r2 = hsum_f64x8(_mm512_add_pd(d2[0], d2[1]));
+    agg_add_run(a, dv, c, s, r1, r2);
+    a->sum = canon_nan(a->sum);
 }
 
 K_AVX512 void agg64_avx512_impl(const double *v, size_t n, size_t nulls, agg_state *a, agg_dev *dv, const bool nl)
 {
     if (!n)
         return;
-    lanes64 l;
-    lanes64_init(&l, a);
     const __m512i nv = _mm512_set1_epi64((long long)NULL_F64);
     __m512d s[2], mn[2], mx[2]; /* lanes 8q .. 8q+7 */
-    for (int q = 0; q < 2; q++) {
-        s[q] = _mm512_setzero_pd();
-        mn[q] = _mm512_loadu_pd(l.mn + 8 * q);
-        mx[q] = _mm512_loadu_pd(l.mx + 8 * q);
-    }
+    s[0] = s[1] = _mm512_setzero_pd();
+    mn[0] = mn[1] = _mm512_set1_pd(a->min);
+    mx[0] = mx[1] = _mm512_set1_pd(a->max);
     size_t i = 0;
     for (; i + L64 <= n; i += L64)
         for (int q = 0; q < 2; q++) {
-            __m512d x = _mm512_loadu_pd(v + i + 8 * q), xs = x;
+            __m512d x = _mm512_loadu_pd(v + i + 8 * q);
             if (nl)
-                xs = _mm512_maskz_mov_pd(_mm512_cmpneq_epi64_mask(_mm512_castpd_si512(x), nv), x);
-            s[q] = _mm512_add_pd(s[q], xs);
+                s[q] = _mm512_mask_add_pd(s[q], _mm512_cmpneq_epi64_mask(_mm512_castpd_si512(x), nv), s[q], x);
+            else
+                s[q] = _mm512_add_pd(s[q], x);
             mn[q] = _mm512_min_pd(x, mn[q]);
             mx[q] = _mm512_max_pd(x, mx[q]);
         }
-    for (int q = 0; q < 2; q++) {
-        _mm512_storeu_pd(l.s + 8 * q, s[q]);
-        _mm512_storeu_pd(l.mn + 8 * q, mn[q]);
-        _mm512_storeu_pd(l.mx + 8 * q, mx[q]);
+    if (i < n) {
+        size_t rem = n - i;
+        __mmask8 m0 = rem >= 8 ? (__mmask8)0xffu : (__mmask8)((1u << rem) - 1u);
+        __m512d x0 = _mm512_maskz_loadu_pd(m0, v + i);
+        mn[0] = _mm512_mask_min_pd(mn[0], m0, x0, mn[0]);
+        mx[0] = _mm512_mask_max_pd(mx[0], m0, x0, mx[0]);
+        __mmask8 k0 = nl ? (__mmask8)(m0 & _mm512_cmpneq_epi64_mask(_mm512_castpd_si512(x0), nv)) : m0;
+        s[0] = _mm512_mask_add_pd(s[0], k0, s[0], x0);
+        if (rem > 8) {
+            __mmask8 m1 = (__mmask8)((1u << (rem - 8)) - 1u);
+            __m512d x1 = _mm512_maskz_loadu_pd(m1, v + i + 8);
+            mn[1] = _mm512_mask_min_pd(mn[1], m1, x1, mn[1]);
+            mx[1] = _mm512_mask_max_pd(mx[1], m1, x1, mx[1]);
+            __mmask8 k1 = nl ? (__mmask8)(m1 & _mm512_cmpneq_epi64_mask(_mm512_castpd_si512(x1), nv)) : m1;
+            s[1] = _mm512_mask_add_pd(s[1], k1, s[1], x1);
+        }
     }
-    double sum = lanes64_finish(&l, v, i, n, a, nl, L64);
+    double sum = hsum_f64x8(_mm512_add_pd(s[0], s[1]));
+    double mnd = hmin_f64x8(_mm512_min_pd(mn[1], mn[0]));
+    double mxd = hmax_f64x8(_mm512_max_pd(mx[1], mx[0]));
+    a->min = mnd < a->min ? mnd : a->min;
+    a->max = mxd > a->max ? mxd : a->max;
     if (dv)
         dev64_avx512(v, n, n - nulls, sum, a, dv, nl);
     else
@@ -646,11 +766,11 @@ __attribute__((target("avx512f,avx512dq"))) static void fold_f64_avx512(const do
 /*
  * Integer results are exact, so the order of the additions is free and these
  * kernels need not share lanes with anything; the scalar loops of values.c
- * (v2, TSDB_SIMD=scalar) are the reference. The sum: a value x is
- * lo + 2^32 hi - 2^64 neg, with lo and hi its unsigned 32-bit halves and neg
- * its sign bit. 64-bit lane sums of lo, hi and neg cannot overflow within
- * 2^32 values per lane; they are combined into 128 bits per block of
- * I64_BLOCK vectors. A null (INT64_MIN) is masked to 0 for the sums and to
+ * (v2, TSDB_SIMD=scalar) are the reference. The sum: SSE/AVX/AVX2 split a value x
+ * into lo + 2^32 hi - 2^64 neg (unsigned halves plus sign bit), while AVX-512
+ * uses lo + 2^32 (x >> 32) via arithmetic shift (no neg lane). 64-bit lane sums
+ * cannot overflow within I64_BLOCK vectors; they are combined into 128 bits per
+ * block. A null (INT64_MIN) is masked to 0 for the sums and to
  * INT64_MAX for the minimum; for the maximum it is the identity already.
  * The spread's squares take a second pass: when the run's known values all
  * fit in int32 one multiply each (a square below 2^62, summed in halves like
@@ -699,7 +819,7 @@ static X86_ONLY void i64_finish(agg_state *a, __int128 s, uint64_t c, int64_t mn
 
 /* The squares of values beyond int32: |x| = h 2^32 + l, so x^2 = l^2 + hl 2^33 + h^2 2^64, each product from
  * a 32x32 multiply and summed in its 32-bit halves: a0, a1 (l^2), b0, b1 (hl), c0, c1 (h^2), reduced over the
- * lanes, below 2^60 each, into the 192-bit sum */
+ * lanes (below 2^62 each, exact in 128-bit math), into the 192-bit sum */
 static X86_ONLY void i64_sq_wide(agg_dev *dx, uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, uint64_t c0,
                                  uint64_t c1)
 {
@@ -840,36 +960,34 @@ __attribute__((target("avx2"))) static void fold_i64_avx2(const int64_t *v, size
 __attribute__((target("avx512f,avx512dq"))) static void fold_i64_avx512(const int64_t *v, size_t n, agg_state *a,
                                                                         agg_dev *dx)
 {
-    const __m512i nv = _mm512_set1_epi64(INT64_MIN), lom = _mm512_set1_epi64(0xffffffff);
+    const __m512i nv = _mm512_set1_epi64(INT64_MIN), lom = _mm512_set1_epi64(0xffffffff),
+                  one = _mm512_set1_epi64(1);
     __m512i mn0 = _mm512_set1_epi64(INT64_MAX), mn1 = mn0, mx0 = nv, mx1 = nv;
     __int128 s = 0;
     uint64_t c = 0;
     size_t i = 0;
     while (n - i >= 16) {
         size_t end = i + ((n - i) / 16 < I64_BLOCK ? (n - i) / 16 : I64_BLOCK) * 16;
-        __m512i slo = _mm512_setzero_si512(), shi = slo, sneg = slo;
-#define STEP(x, mn, mx)                                                                                            \
+        __m512i slo0 = _mm512_setzero_si512(), slo1 = slo0, shi0 = slo0, shi1 = slo0, vc0 = slo0, vc1 = slo0;
+#define STEP(x, slo, shi, vc, mn, mx)                                                                              \
     do {                                                                                                           \
         __mmask8 k = _mm512_cmpneq_epi64_mask(x, nv);                                                              \
         __m512i xs = _mm512_maskz_mov_epi64(k, x);                                                                 \
         slo = _mm512_add_epi64(slo, _mm512_and_si512(xs, lom));                                                    \
-        shi = _mm512_add_epi64(shi, _mm512_srli_epi64(xs, 32));                                                    \
-        sneg = _mm512_add_epi64(sneg, _mm512_srli_epi64(xs, 63));                                                  \
-        c += (uint64_t)__builtin_popcount(k);                                                                      \
+        shi = _mm512_add_epi64(shi, _mm512_srai_epi64(xs, 32));                                                    \
+        vc = _mm512_mask_add_epi64(vc, k, vc, one);                                                                \
         mn = _mm512_mask_min_epi64(mn, k, mn, x);                                                                  \
         mx = _mm512_max_epi64(mx, x);                                                                              \
     } while (0)
         for (; i < end; i += 16) {
             __m512i x = _mm512_loadu_si512(v + i), y = _mm512_loadu_si512(v + i + 8);
-            STEP(x, mn0, mx0);
-            STEP(y, mn1, mx1);
+            STEP(x, slo0, shi0, vc0, mn0, mx0);
+            STEP(y, slo1, shi1, vc1, mn1, mx1);
         }
 #undef STEP
-        uint64_t lo[8], hi[8], neg[8];
-        _mm512_storeu_si512(lo, slo);
-        _mm512_storeu_si512(hi, shi);
-        _mm512_storeu_si512(neg, sneg);
-        s += i64_combine(lo, hi, neg, 8);
+        s += (__int128)(unsigned __int128)hsum_u64x8(_mm512_add_epi64(slo0, slo1)) +
+             (__int128)(int64_t)hsum_u64x8(_mm512_add_epi64(shi0, shi1)) * ((__int128)1 << 32);
+        c += hsum_u64x8(_mm512_add_epi64(vc0, vc1));
     }
     int64_t mn = _mm512_reduce_min_epi64(_mm512_min_epi64(mn0, mn1));
     int64_t mx = _mm512_reduce_max_epi64(_mm512_max_epi64(mx0, mx1));
@@ -879,38 +997,52 @@ __attribute__((target("avx512f,avx512dq"))) static void fold_i64_avx512(const in
         return;
     i = 0;
     if (mn < INT32_MIN || mx > INT32_MAX) {
-        while (n - i >= 8) {
-            size_t end = i + ((n - i) / 8 < I64_BLOCK ? (n - i) / 8 : I64_BLOCK) * 8;
+        while (n - i >= 16) {
+            size_t end = i + ((n - i) / 16 < I64_BLOCK ? (n - i) / 16 : I64_BLOCK) * 16;
             __m512i a0 = _mm512_setzero_si512(), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0;
-            for (; i < end; i += 8) {
-                __m512i x = _mm512_loadu_si512(v + i);
+            __m512i a0b = a0, a1b = a0, b0b = a0, b1b = a0, c0b = a0, c1b = a0;
+            for (; i < end; i += 16) {
+                __m512i x = _mm512_loadu_si512(v + i), y = _mm512_loadu_si512(v + i + 8);
                 __m512i u = _mm512_abs_epi64(_mm512_maskz_mov_epi64(_mm512_cmpneq_epi64_mask(x, nv), x));
-                __m512i h = _mm512_srli_epi64(u, 32);
+                __m512i w = _mm512_abs_epi64(_mm512_maskz_mov_epi64(_mm512_cmpneq_epi64_mask(y, nv), y));
+                __m512i h = _mm512_srli_epi64(u, 32), hw = _mm512_srli_epi64(w, 32);
                 __m512i ll = _mm512_mul_epu32(u, u), hl = _mm512_mul_epu32(h, u), hh = _mm512_mul_epu32(h, h);
+                __m512i llw = _mm512_mul_epu32(w, w), hlw = _mm512_mul_epu32(hw, w), hhw = _mm512_mul_epu32(hw, hw);
                 a0 = _mm512_add_epi64(a0, _mm512_and_si512(ll, lom));
                 a1 = _mm512_add_epi64(a1, _mm512_srli_epi64(ll, 32));
                 b0 = _mm512_add_epi64(b0, _mm512_and_si512(hl, lom));
                 b1 = _mm512_add_epi64(b1, _mm512_srli_epi64(hl, 32));
                 c0 = _mm512_add_epi64(c0, _mm512_and_si512(hh, lom));
                 c1 = _mm512_add_epi64(c1, _mm512_srli_epi64(hh, 32));
+                a0b = _mm512_add_epi64(a0b, _mm512_and_si512(llw, lom));
+                a1b = _mm512_add_epi64(a1b, _mm512_srli_epi64(llw, 32));
+                b0b = _mm512_add_epi64(b0b, _mm512_and_si512(hlw, lom));
+                b1b = _mm512_add_epi64(b1b, _mm512_srli_epi64(hlw, 32));
+                c0b = _mm512_add_epi64(c0b, _mm512_and_si512(hhw, lom));
+                c1b = _mm512_add_epi64(c1b, _mm512_srli_epi64(hhw, 32));
             }
-            i64_sq_wide(dx, hsum_u64x8(a0), hsum_u64x8(a1), hsum_u64x8(b0), hsum_u64x8(b1), hsum_u64x8(c0),
-                        hsum_u64x8(c1));
+            i64_sq_wide(dx, hsum_u64x8(_mm512_add_epi64(a0, a0b)), hsum_u64x8(_mm512_add_epi64(a1, a1b)),
+                        hsum_u64x8(_mm512_add_epi64(b0, b0b)), hsum_u64x8(_mm512_add_epi64(b1, b1b)),
+                        hsum_u64x8(_mm512_add_epi64(c0, c0b)), hsum_u64x8(_mm512_add_epi64(c1, c1b)));
         }
         i64_squares(v, i, n, dx);
         return;
     }
     unsigned __int128 q = 0;
-    while (n - i >= 8) {
-        size_t end = i + ((n - i) / 8 < I64_BLOCK ? (n - i) / 8 : I64_BLOCK) * 8;
-        __m512i qlo = _mm512_setzero_si512(), qhi = qlo;
-        for (; i < end; i += 8) {
-            __m512i x = _mm512_loadu_si512(v + i);
-            __m512i xs = _mm512_maskz_mov_epi64(_mm512_cmpneq_epi64_mask(x, nv), x), sq = _mm512_mul_epi32(xs, xs);
-            qlo = _mm512_add_epi64(qlo, _mm512_and_si512(sq, lom));
-            qhi = _mm512_add_epi64(qhi, _mm512_srli_epi64(sq, 32));
+    while (n - i >= 16) {
+        size_t end = i + ((n - i) / 16 < I64_BLOCK ? (n - i) / 16 : I64_BLOCK) * 16;
+        __m512i qlo0 = _mm512_setzero_si512(), qhi0 = qlo0, qlo1 = qlo0, qhi1 = qlo0;
+        for (; i < end; i += 16) {
+            __m512i x = _mm512_loadu_si512(v + i), y = _mm512_loadu_si512(v + i + 8);
+            __m512i xs = _mm512_maskz_mov_epi64(_mm512_cmpneq_epi64_mask(x, nv), x), sq0 = _mm512_mul_epi32(xs, xs);
+            __m512i ys = _mm512_maskz_mov_epi64(_mm512_cmpneq_epi64_mask(y, nv), y), sq1 = _mm512_mul_epi32(ys, ys);
+            qlo0 = _mm512_add_epi64(qlo0, _mm512_and_si512(sq0, lom));
+            qhi0 = _mm512_add_epi64(qhi0, _mm512_srli_epi64(sq0, 32));
+            qlo1 = _mm512_add_epi64(qlo1, _mm512_and_si512(sq1, lom));
+            qhi1 = _mm512_add_epi64(qhi1, _mm512_srli_epi64(sq1, 32));
         }
-        q += (unsigned __int128)hsum_u64x8(qlo) + ((unsigned __int128)hsum_u64x8(qhi) << 32);
+        q += (unsigned __int128)hsum_u64x8(_mm512_add_epi64(qlo0, qlo1)) +
+             ((unsigned __int128)hsum_u64x8(_mm512_add_epi64(qhi0, qhi1)) << 32);
     }
     isq_add(dx, q, 0);
     i64_squares(v, i, n, dx);
@@ -1710,11 +1842,11 @@ typedef struct {
 /* AVX2's 256-bit kernels start later: below 128 rows the 128-bit ones are 1.1-1.8x faster on Zen 4 (float32 and
  * float64, agg and spread); at 128 the 256-bit float64 spread is ahead (fold-bench --rows 64..1024) */
 #define AVX2_SHORT 128
-/* AVX-512: the 128-bit float32 kernels are 1.04-2.3x faster than the 512-bit ones up to 127 rows (with nulls the
- * most); the 512-bit float64 kernels are as fast at 80 rows and up to 1.19x faster at 96 and 112, the 128-bit ones
- * 1.08x faster at 64 (fold-bench --rows 64..128, Zen 4) */
-#define AVX512_SHORT AVX2_SHORT
-#define AVX512_SHORT_F64 AVX_SHORT
+/* AVX-512: with zero-stack-spill masked tails and in-register reductions, the 512-bit kernels beat
+ * the 128-bit ones from 32 float32 (+17-75% on Zen 4, +50-112% on Zen 5) and 16 float64 rows
+ * (fold-bench --rows 32..128, Zen 4 and Zen 5). */
+#define AVX512_SHORT 32
+#define AVX512_SHORT_F64 16
 
 static size_t (*simd_lttb)(int, const int64_t *, const uint64_t *, size_t, int64_t, double, double, double,
                            double) = lttb_scalar;
@@ -1909,7 +2041,8 @@ void simd_select(int level)
     simd_lttb_small = thr.lttb;
     simd_level = name;
 #ifdef TSDB_LEVELS
-    snprintf(simd_desc, sizeof simd_desc, "%s, codecs x86-64-%s", name, cpu_level_name(level));
+    snprintf(simd_desc, sizeof simd_desc, level >= CPU_ZEN4 ? "%s, codecs %s" : "%s, codecs x86-64-%s", name,
+             cpu_level_name(level));
 #else
     snprintf(simd_desc, sizeof simd_desc, "%s", name);
 #endif

@@ -146,9 +146,13 @@ static size_t int_bp_decode_prefix(const uint8_t *in, size_t len, size_t n, int6
         unpack(p, nv, w, z);
         p += pb;
         if (w <= ZZ_PREFIX32_MAX_W) { /* the sums relative to k fit an int32: no add chain (bitpack.h) */
+#ifdef BITPACK_AVX512
+            uint32_t total = zz_prefix32_to_i64(z, nv, (uint64_t)k, out + v0);
+#else
             uint32_t total = zz_prefix32(z, nv);
             for (size_t i = 0; i < nv; i++)
                 out[v0 + i] = (int64_t)((uint64_t)k + (uint64_t)(int64_t)(int32_t)z[i]);
+#endif
             k = (int64_t)((uint64_t)k + (uint64_t)(int64_t)(int32_t)total);
             continue;
         }
@@ -827,8 +831,27 @@ static inline bool f64_int(double v, int e, bool mul, int64_t *k)
     return a == b; /* bitwise: -0.0 and NaN (nulls too) become exceptions */
 }
 
-#if defined(__AVX512DQ__) && defined(__AVX512VL__)
-#define F64_VEC_ENC 1
+#if defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VBMI__)
+#define F64_VEC_ENC 8
+#include <immintrin.h>
+
+static inline __attribute__((always_inline)) bool f64_int8(const double *in, __m512d vsc, __m512d vinv, const bool mul,
+                                                           int64_t *k)
+{
+    __m512d v = _mm512_loadu_pd(in);
+    __m512d d = _mm512_mul_pd(v, vsc);
+    if (_mm512_cmp_pd_mask(_mm512_abs_pd(d), _mm512_set1_pd(F64_LIMIT), _CMP_LT_OQ) != 0xff)
+        return false;
+    __m512i ki = _mm512_cvtpd_epi64(d);
+    __m512d kd = _mm512_cvtepi64_pd(ki);
+    __m512d back = mul ? _mm512_mul_pd(kd, vinv) : _mm512_div_pd(kd, vsc);
+    if (_mm512_cmpeq_epi64_mask(_mm512_castpd_si512(back), _mm512_castpd_si512(v)) != 0xff)
+        return false;
+    _mm512_storeu_si512((void *)k, ki);
+    return true;
+}
+#elif defined(__AVX512DQ__) && defined(__AVX512VL__)
+#define F64_VEC_ENC 4
 #include <immintrin.h>
 
 static inline __attribute__((always_inline)) bool f64_int4(const double *in, __m256d vsc, __m256d vinv, const bool mul,
@@ -847,7 +870,7 @@ static inline __attribute__((always_inline)) bool f64_int4(const double *in, __m
     return true;
 }
 #elif defined(F64_AVX2)
-#define F64_VEC_ENC 1
+#define F64_VEC_ENC 4
 /* Integers of magnitude below 2^51 convert exactly through the mantissa: 1.5 * 2^52 plus k is the double
  * 0x4338000000000000 + k, and adding a double d to 1.5 * 2^52 rounds it to the nearest integer (ties to even,
  * as llrint does in the default rounding mode) for |d| < 2^51. Both give what the scalar code gives. */
@@ -1205,12 +1228,20 @@ static inline __attribute__((always_inline)) bool f64_conv_run(const double *in,
                                                                const bool mul, int64_t prev, int64_t *kv, uint8_t **xp,
                                                                size_t *nexc, size_t max_exc)
 {
-#ifdef F64_VEC_ENC
+#if defined(F64_VEC_ENC) && F64_VEC_ENC == 8
+    const __m512d vsc = _mm512_set1_pd(f64_scale[e]), vinv = _mm512_set1_pd(f64_inv[e]);
+#elif defined(F64_VEC_ENC)
     const __m256d vsc = _mm256_set1_pd(f64_scale[e]), vinv = _mm256_set1_pd(f64_inv[e]);
 #endif
     size_t j = 0;
     while (j < nv) {
-#ifdef F64_VEC_ENC
+#if defined(F64_VEC_ENC) && F64_VEC_ENC == 8
+        if (j + 8 <= nv && f64_int8(&in[base + j], vsc, vinv, mul, &kv[j])) {
+            j += 8;
+            continue;
+        }
+        size_t stop = MIN(j + 8, nv);
+#elif defined(F64_VEC_ENC)
         if (j + 4 <= nv && f64_int4(&in[base + j], vsc, vinv, mul, &kv[j])) {
             j += 4;
             continue;
@@ -1290,12 +1321,62 @@ int f64_decimal_decode(const uint8_t *in, size_t len, size_t n, double *out)
     if (e > F64_MAX_EXP || nexc > n || 5 + (size_t)nexc * 12 > len)
         return TSDB_ERR_CORRUPT;
     const uint8_t *x = in + 5, *ints = x + (size_t)nexc * 12;
-    /* same size: the integers are decoded into out, then turned into doubles in place */
-    int rc = use_for ? int_for_decode(ints, len - (size_t)(ints - in), n, (int64_t *)(void *)out)
-                     : int_bp_decode(ints, len - (size_t)(ints - in), n, (int64_t *)(void *)out);
-    if (rc != 0)
-        return TSDB_ERR_CORRUPT;
-    f64_back_all(out, n, e, mul);
+#if defined(BITPACK_AVX512) && defined(__AVX512DQ__)
+    if (!use_for) {
+        size_t ilen = len - (size_t)(ints - in);
+        if (ilen < 8)
+            return TSDB_ERR_CORRUPT;
+        int64_t k;
+        memcpy(&k, ints, 8);
+        const double factor = mul ? f64_inv[e] : f64_scale[e];
+        out[0] = f64_back(k, e, mul);
+        const uint8_t *p = ints + 8, *end = ints + ilen;
+        uint32_t z[IBP_VEC];
+        for (size_t v0 = 1; v0 < n; v0 += IBP_VEC) {
+            size_t nv = MIN((size_t)IBP_VEC, n - v0);
+            if (p >= end)
+                return TSDB_ERR_CORRUPT;
+            int w = *p++;
+            if (w == 64) {
+                if ((size_t)(end - p) < nv * 8)
+                    return TSDB_ERR_CORRUPT;
+                for (size_t i = 0; i < nv; i++) {
+                    uint64_t zi;
+                    memcpy(&zi, p + 8 * i, 8);
+                    k = (int64_t)((uint64_t)k + (uint64_t)unzz(zi));
+                    out[v0 + i] = f64_back(k, e, mul);
+                }
+                p += nv * 8;
+                continue;
+            }
+            size_t pb = packed_bytes(nv, w);
+            if (w > 32 || (size_t)(end - p) < pb)
+                return TSDB_ERR_CORRUPT;
+            unpack(p, nv, w, z);
+            p += pb;
+            if (w <= ZZ_PREFIX32_MAX_W) {
+                uint32_t total = mul ? zz_prefix32_to_f64(z, nv, (uint64_t)k, factor, true, out + v0)
+                                     : zz_prefix32_to_f64(z, nv, (uint64_t)k, factor, false, out + v0);
+                k = (int64_t)((uint64_t)k + (uint64_t)(int64_t)(int32_t)total);
+                continue;
+            }
+            for (size_t i = 0; i < nv; i++) {
+                k = (int64_t)((uint64_t)k + (uint64_t)unzz(z[i]));
+                out[v0 + i] = f64_back(k, e, mul);
+            }
+        }
+        if (p != end)
+            return TSDB_ERR_CORRUPT;
+    } else
+#endif
+    {
+        /* same size: the integers are decoded into out, then turned into doubles in place */
+        int rc = use_for ? int_for_decode(ints, len - (size_t)(ints - in), n, (int64_t *)(void *)out)
+                         : int_bp_decode(ints, len - (size_t)(ints - in), n, (int64_t *)(void *)out);
+        if (rc != 0)
+            return TSDB_ERR_CORRUPT;
+        f64_back_all(out, n, e, mul);
+    }
     for (uint32_t j = 0; j < nexc; j++, x += 12) {
         uint32_t pos = load32(x);
         if (pos >= n)

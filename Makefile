@@ -168,7 +168,7 @@ comma := ,
 SRC  := $(wildcard src/*.c)
 OBJ  := $(SRC:src/%.c=$(B)/%.o)
 
-# CPU levels (src/levels.h): with CPU_LEVELS="v3 v4" these files are compiled
+# CPU levels (src/levels.h): with CPU_LEVELS="v3 v4 zen4 zen5" these files are compiled
 # once for $(ARCH) and once per level, and src/cpu.c picks one at startup.
 # Off by default: a -march=native build has nothing to pick.
 LV_SRC := codec codec_alp codec_typed codec_xor values
@@ -176,6 +176,10 @@ LV_FLAGS_v3 := -march=x86-64-v3
 # 256-bit vectors: the gain of v4 is AVX-512's instructions (int64 <-> double,
 # masks, 64-bit min/max), and Skylake-SP slows the core after 512-bit ones.
 LV_FLAGS_v4 := -march=x86-64-v4 -mprefer-vector-width=256
+# Zen 4 (double-pumped 256-bit AVX-512 + VBMI): 512-bit unpack/pack and fused widens, 256-bit prefix sums.
+LV_FLAGS_zen4 := -march=x86-64-v4 -mavx512vbmi -mprefer-vector-width=256 -DTSDB_NO_AVX512_PREFIX
+# AMD Zen 5+ (native 512-bit AVX-512 + VBMI): full 16-wide 512-bit prefix sums and 512-bit vector width.
+LV_FLAGS_zen5 := -march=x86-64-v4 -mavx512vbmi -mprefer-vector-width=512
 ifneq ($(strip $(CPU_LEVELS)),)
 override CFLAGS += -DTSDB_LEVELS $(foreach l,$(CPU_LEVELS),-DTSDB_HAVE_$(l))
 OBJ := $(filter-out $(LV_SRC:%=$(B)/%.o),$(OBJ)) $(foreach l,base $(CPU_LEVELS),$(LV_SRC:%=$(B)/%.$(l).o))
@@ -273,6 +277,12 @@ $(B)/%.v3.o: src/%.c src/internal.h src/levels.h src/bitpack.h src/fpmode.h incl
 
 $(B)/%.v4.o: src/%.c src/internal.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
 	$(CC) $(CFLAGS) $(LV_FLAGS_v4) -DTSDB_LV=v4 -c -o $@ $<
+
+$(B)/%.zen4.o: src/%.c src/internal.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
+	$(CC) $(CFLAGS) $(LV_FLAGS_zen4) -DTSDB_LV=zen4 -c -o $@ $<
+
+$(B)/%.zen5.o: src/%.c src/internal.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h | $(B)
+	$(CC) $(CFLAGS) $(LV_FLAGS_zen5) -DTSDB_LV=zen5 -c -o $@ $<
 
 # the calendar helper is client-side code, in both libraries: the engine itself knows UTC only
 $(LIB): $(OBJ) $(B)/tsdb_calendar.o
@@ -1016,7 +1026,7 @@ clean:
 
 # ---- portable binaries (dist/README.dist): built here, run on AlmaLinux 10 ----
 # x86-64-v2 for CPUs as old as Nehalem (no AVX needed), with the codecs also compiled for
-# v3 and v4 and picked at runtime (src/levels.h); zstd and liburing static,
+# v3, v4, zen4 and zen5 and picked at runtime (src/levels.h); zstd and liburing static,
 # glibc dynamic and no newer than GLIBC_MAX (2.34: AlmaLinux 9 as well as 10).
 # CC=gcc-16 works like any CC. The object rules know only the sources, so a
 # change of compiler or flags empties $(DIST_B) (its .flags records them):
@@ -1026,13 +1036,13 @@ DIST_B     ?= build-dist
 DIST_ARCH  ?= -march=x86-64-v2 -mtune=generic
 GLIBC_MAX  ?= 2.34
 DIST_VARS   = B=$(DIST_B) TSDBD=$(DIST_B)/tsdbd ARCH="$(DIST_ARCH) -include tools/glibc-compat.h" \
-              CPU_LEVELS="v3 v4" ZSTD_LIB=-l:libzstd.a URING_LIB=-l:liburing.a LINK_EXTRA=-static-libgcc \
+              CPU_LEVELS="v3 v4 zen4 zen5" ZSTD_LIB=-l:libzstd.a URING_LIB=-l:liburing.a LINK_EXTRA=-static-libgcc \
               TSDB_TEST_HOOKS=0
 DIST_BINS   = tsdbd tsdb codec-bench type-bench twa-bench fold-bench tsdb-bench insert-bench tsdbc-bench scale-bench
 DIST_TESTS  = test_tsdb test_types test_levels test_rs test_group test_lttb test_twa test_spread test_limits test_follow test_volumes test_server test_stability test_ports
 DIST_FILES  = $(addprefix $(DIST_B)/,$(DIST_BINS) $(DIST_TESTS) libcrashfs.so)
 
-DIST_SIG    = $$($(CC) --version | head -n 1) | $(CC) | $(CFLAGS) | $(subst ",,$(DIST_VARS)) | $(RDMA_FLAGS) | $(TLS_FLAGS) | $(LV_FLAGS_v3) | $(LV_FLAGS_v4) \
+DIST_SIG    = $$($(CC) --version | head -n 1) | $(CC) | $(CFLAGS) | $(subst ",,$(DIST_VARS)) | $(RDMA_FLAGS) | $(TLS_FLAGS) | $(LV_FLAGS_v3) | $(LV_FLAGS_v4) | $(LV_FLAGS_zen4) | $(LV_FLAGS_zen5) \
               | $$(cksum <tools/glibc-compat.h)
 
 # The release carries the verbs transport (docs/design-rdma.md §5.4): without rdma-core's headers `make dist` stops,

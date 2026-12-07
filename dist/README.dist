@@ -54,12 +54,13 @@ Requirements
 
 Speed on new CPUs
   The baseline is x86-64-v2, but the code that decodes, encodes and folds
-  values is in the binary three times: for x86-64-v2, x86-64-v3 (AVX2, BMI2,
-  LZCNT) and x86-64-v4 (AVX-512). The best one this CPU has is picked at
-  startup; tsdbd prints it ("simd avx2, codecs x86-64-v3"). Every level writes
-  byte-identical parts and gives identical query results, so parts move freely
-  between machines. TSDB_CPU=v2 (or v3) runs the lower level on a newer CPU,
-  to see how an older machine will do.
+  values is in the binary five times: for x86-64-v2, x86-64-v3 (AVX2, BMI2,
+  LZCNT), x86-64-v4 (AVX-512), and AMD Zen 4 / Zen 5 (AVX-512VBMI). The best
+  one this CPU has is picked at startup; tsdbd prints it ("simd avx2, codecs
+  x86-64-v3" or "simd avx512, codecs zen5"). Every level writes byte-identical
+  parts and gives identical query results, so parts move freely between
+  machines. TSDB_CPU=v2 (or v3, v4, zen4, zen5) runs a lower level on a newer
+  CPU, to see how an older machine will do.
 
 Install
   tar xzf tsdb-VERSION-x86_64-linux.tar.gz && cd tsdb-VERSION-x86_64-linux

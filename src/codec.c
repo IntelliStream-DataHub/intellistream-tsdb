@@ -22,6 +22,9 @@
 #if defined(__AVX2__) && !defined(__AVX512DQ__)
 #define DEC_AVX2 1
 #include <immintrin.h>
+#elif defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VBMI__)
+#define DEC_AVX512 1
+#include <immintrin.h>
 #endif
 
 /* ---------------------------------------------------------------- xxh64 */
@@ -595,6 +598,20 @@ static inline __attribute__((always_inline)) bool dec_int4(const float *in, __m2
                         _mm256_sub_epi64(_mm256_castpd_si256(t), _mm256_set1_epi64x(DEC_MAGIC_BITS)));
     return true;
 }
+#elif defined(DEC_AVX512)
+static inline __attribute__((always_inline)) bool dec_int8(const float *in, __m512d vsc, __m512d vinv, __m512i *kout)
+{
+    __m256 vf = _mm256_loadu_ps(in);
+    __m512d d = _mm512_mul_pd(_mm512_cvtps_pd(vf), vsc);
+    if (_mm512_cmp_pd_mask(_mm512_abs_pd(d), _mm512_set1_pd(DEC_LIMIT), _CMP_LT_OQ) != 0xff)
+        return false;
+    __m512i ki = _mm512_cvtpd_epi64(d);
+    __m256 back = _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_cvtepi64_pd(ki), vinv));
+    if (_mm256_cmpeq_epi32_mask(_mm256_castps_si256(back), _mm256_castps_si256(vf)) != 0xff)
+        return false;
+    *kout = ki;
+    return true;
+}
 #endif
 
 #define DBP_VEC 1024
@@ -648,6 +665,50 @@ static inline __attribute__((always_inline)) bool dec_chunk(const float *in, siz
             prev = k;
         }
     }
+#elif defined(DEC_AVX512)
+    const __m512d vsc = _mm512_set1_pd(sc), vinv = _mm512_set1_pd(inv);
+    __m512i vmaxz = _mm512_setzero_si512();
+    __m512i prev_hi = _mm512_set1_epi64(prev);
+    size_t i = 0;
+    while (i < nv) {
+        __m512i ki;
+        if (i + 8 <= nv && dec_int8(&in[base + i], vsc, vinv, &ki)) {
+            if (has_keep)
+                _mm512_storeu_si512((void *)(keep + base + i), ki);
+            __m512i pv = _mm512_alignr_epi64(ki, prev_hi, 7);
+            __m512i diff = _mm512_sub_epi64(ki, pv);
+            __m512i vz = _mm512_xor_si512(_mm512_slli_epi64(diff, 1), _mm512_srai_epi64(diff, 63));
+            vmaxz = _mm512_or_si512(vmaxz, vz);
+            _mm256_storeu_si256((__m256i *)(void *)(z + i), _mm512_cvtepi64_epi32(vz));
+            prev_hi = ki;
+            i += 8;
+            continue;
+        }
+        prev = _mm_cvtsi128_si64(_mm_unpackhi_epi64(_mm256_extracti128_si256(_mm512_extracti64x4_epi64(prev_hi, 1), 1),
+                                                    _mm256_extracti128_si256(_mm512_extracti64x4_epi64(prev_hi, 1), 1)));
+        size_t stop = MIN(i + 8, nv);
+        for (; i < stop; i++) {
+            int64_t k;
+            if (!dec_int(in[base + i], best_e, &k)) {
+                if (nx == max_exc)
+                    return false;
+                store32(exc + 8 * nx, (uint32_t)(base + i));
+                memcpy(exc + 8 * nx + 4, &in[base + i], 4);
+                nx++;
+                k = prev;
+            }
+            if (has_keep)
+                keep[base + i] = k;
+            uint64_t zz = zigzag(k - prev);
+            cmaxz |= zz;
+            z[i] = (uint32_t)zz;
+            prev = k;
+        }
+        prev_hi = _mm512_set1_epi64(prev);
+    }
+    prev = _mm_cvtsi128_si64(_mm_unpackhi_epi64(_mm256_extracti128_si256(_mm512_extracti64x4_epi64(prev_hi, 1), 1),
+                                                _mm256_extracti128_si256(_mm512_extracti64x4_epi64(prev_hi, 1), 1)));
+    cmaxz |= (uint64_t)_mm512_reduce_or_epi64(vmaxz);
 #else
     /* two loops over a stack-resident chunk: a branch-free one the compiler vectorizes (integer and
      * exactness of every value), then deltas and exceptions */
@@ -878,10 +939,14 @@ int decimal_bp_decode(const uint8_t *in, size_t len, size_t n, float *out)
             /* the sums r relative to k fit an int32 (zz_prefix32); k is exact in a double, so base + r
              * is one rounding of the integer k + r, as (double)(k + r) is: the running sum's bits, with
              * its dependency chain gone and the conversion vectorized */
+#ifdef BITPACK_AVX512_PREFIX
+            uint32_t total = zz_prefix32_to_f32(z, nv, (double)ks, inv, o);
+#else
             uint32_t total = zz_prefix32(z, nv);
             const double base = (double)ks;
             for (size_t i = 0; i < nv; i++)
                 o[i] = (float)((base + (double)(int32_t)z[i]) * inv);
+#endif
             k += (uint64_t)(int64_t)(int32_t)total;
             continue;
         }

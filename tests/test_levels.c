@@ -37,6 +37,9 @@
 #include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 #ifdef TSDB_EC
 #include "ec/compat.h"
@@ -861,12 +864,14 @@ static void crafted_f64_decimal(rec *r)
 }
 
 /* ---- unpack, at every width ----
- * bitpack.h's AVX2 unpack takes eight values per step for widths 1 to 25 (v3, and a native build without AVX-512BW)
- * and leaves the last n % 8 values, the wider widths and short runs to the scalar loops. Blocks of int_bp with one
- * vector of every width and of lengths around the group of eight and the vector of 1024, whose unused bits and
- * bytes past the end are ones, decode at every level to what ref_ibp_decode (the test's own unpack) gives; and
- * unpack itself, on a heap buffer with no more bytes past the packed ones than its contract allows (16 - ceil(w / 2),
- * at least 7, where the vector loop runs; 7 otherwise): ASan sees a read beyond. */
+ * bitpack.h's AVX2 unpack takes eight values per step for widths 1 to 25 (v3, v4, and native builds without
+ * AVX-512VBMI); the AVX-512VBMI kernel (zen4/zen5, and native builds with VBMI) takes sixteen values per step
+ * via VPERMB up to the zero-overread n16 cutoff (handing the tail to AVX2) and eight values per step for widths
+ * 26 to 31 (unpack_avx512_wide, <=6 bytes over-read). Blocks of int_bp with one vector of every width and of
+ * lengths around the group of eight and the vector of 1024, whose unused bits and bytes past the end are ones,
+ * decode at every level to what ref_ibp_decode (the test's own unpack) gives; and unpack itself, on a heap buffer
+ * with no more bytes past the packed ones than its contract allows (16 - ceil(w / 2), at least 7, where the
+ * vector loop runs; 7 otherwise): ASan sees a read beyond. */
 static void crafted_unpack(rec *r)
 {
     static const size_t lens[] = {2,  3,  4,  5,  6,  7,   8,   9,   10,  11,   12,   13,   14,   15,   16,  17,
@@ -1658,6 +1663,12 @@ uint64_t xxh64_v3(const void *data, size_t len, uint64_t seed);
 #ifdef TSDB_HAVE_v4
 uint64_t xxh64_v4(const void *data, size_t len, uint64_t seed);
 #endif
+#ifdef TSDB_HAVE_zen4
+uint64_t xxh64_zen4(const void *data, size_t len, uint64_t seed);
+#endif
+#ifdef TSDB_HAVE_zen5
+uint64_t xxh64_zen5(const void *data, size_t len, uint64_t seed);
+#endif
 
 static const void *level_fn(int level)
 {
@@ -1668,34 +1679,73 @@ static const void *level_fn(int level)
 #ifdef TSDB_HAVE_v4
     case CPU_V4: return (const void *)xxh64_v4;
 #endif
+#ifdef TSDB_HAVE_zen4
+    case CPU_ZEN4: return (const void *)xxh64_zen4;
+#endif
+#ifdef TSDB_HAVE_zen5
+    case CPU_ZEN5: return (const void *)xxh64_zen5;
+#endif
     default: return (const void *)xxh64_base;
     }
 }
 
 static void check_dispatch(void)
 {
-    int hw = CPU_BASE;
+    int isa_hw = CPU_BASE, pick_hw = CPU_BASE;
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
         __builtin_cpu_supports("fma") && __builtin_cpu_supports("lzcnt") && __builtin_cpu_supports("movbe"))
-        hw = CPU_V3;
-    if (hw == CPU_V3 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+        isa_hw = pick_hw = CPU_V3;
+    if (isa_hw == CPU_V3 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512cd") && __builtin_cpu_supports("avx512dq") &&
-        __builtin_cpu_supports("avx512vl"))
-        hw = CPU_V4;
+        __builtin_cpu_supports("avx512vl")) {
+        isa_hw = pick_hw = CPU_V4;
+        /* Independent CPUID oracle (mirrors src/cpu.c without calling it):
+         * any AVX-512VBMI CPU can execute zen4 and zen5 (isa_hw = CPU_ZEN5),
+         * while production default selects zen4 on AMD Zen 4, zen5 on AMD Zen 5+, and v4 on Intel. */
+        if (__builtin_cpu_supports("avx512vbmi")) {
+            isa_hw = CPU_ZEN5;
+            unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+            if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) && eax >= 1 &&
+                ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u &&
+                __get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+                unsigned fam = (eax >> 8) & 0xfu;
+                if (fam == 0xfu)
+                    fam += (eax >> 20) & 0xffu;
+                if (fam >= 0x1au)
+                    pick_hw = CPU_ZEN5;
+                else if (fam == 0x19u)
+                    pick_hw = CPU_ZEN4;
+            }
+        }
+    }
+#ifndef TSDB_HAVE_zen5
+    if (isa_hw == CPU_ZEN5)
+        isa_hw = CPU_ZEN4;
+    if (pick_hw == CPU_ZEN5)
+        pick_hw = CPU_ZEN4;
+#endif
+#ifndef TSDB_HAVE_zen4
+    if (isa_hw == CPU_ZEN4)
+        isa_hw = CPU_V4;
+    if (pick_hw == CPU_ZEN4)
+        pick_hw = CPU_V4;
+#endif
 #ifndef TSDB_HAVE_v4
-    if (hw == CPU_V4)
-        hw = CPU_V3;
+    if (isa_hw == CPU_V4)
+        isa_hw = CPU_V3;
+    if (pick_hw == CPU_V4)
+        pick_hw = CPU_V3;
 #endif
 #ifndef TSDB_HAVE_v3
-    hw = CPU_BASE;
+    isa_hw = pick_hw = CPU_BASE;
 #endif
     const char *env = getenv("TSDB_CPU");
     if (!env || !*env) {
-        printf("dispatch: this CPU has %s, the build uses up to %s\n", cpu_level_name(hw),
-               cpu_level_name(cpu_level_max()));
-        CHECK(cpu_level_max() == hw);
-        CHECK(cpu_level() == hw);
+        printf("dispatch: this CPU has %s, the build uses up to %s (default %s)\n", cpu_level_name(isa_hw),
+               cpu_level_name(cpu_level_max()), cpu_level_name(pick_hw));
+        CHECK(cpu_level_max() == isa_hw);
+        CHECK(cpu_level() == pick_hw);
     }
     for (int level = CPU_BASE; level <= cpu_level_max(); level++) {
         CHECK(cpu_set_level(level) == 0);

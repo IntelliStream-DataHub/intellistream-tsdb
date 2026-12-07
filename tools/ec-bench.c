@@ -2,9 +2,9 @@
 /*
  * Speed of the erasure codec (src/ec, Reed-Solomon over GF(2^8)) per geometry, CPU level and kernel, on one core.
  *
- *   ec-bench [--len 1048576] [--rounds 5] [--ms 200] [--geoms 4+2,8+2,8+4,16+4] [--level v2|v3|v4]
+ *   ec-bench [--len 1048576] [--rounds 5] [--ms 200] [--geoms 4+2,8+2,8+4,16+4] [--level v2|v3|v4|zen4|zen5]
  *
- * For each CPU level this machine has (cpu_set_level: what TSDB_CPU=v2|v3|v4 gives a process) and each GF(256)
+ * For each CPU level this machine has (cpu_set_level: what TSDB_CPU=v2|v3|v4|zen4|zen5 gives a process) and each GF(256)
  * kernel that level allows, and each geometry k+m (k data shards, m parity shards of --len bytes):
  *   encode   the m parity shards from the k data shards, in MB/s of data (k x len bytes, 1 MB = 10^6 bytes)
  *   decode   the m data shards lost (the worst case that can be rebuilt) rebuilt from the k that are left, by
@@ -35,7 +35,7 @@ typedef struct {
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: ec-bench [--len BYTES] [--rounds N] [--ms N] [--geoms 4+2,8+2,...] [--level v2|v3|v4]\n");
+    fprintf(stderr, "usage: ec-bench [--len BYTES] [--rounds N] [--ms N] [--geoms 4+2,8+2,...] [--level v2|v3|v4|zen4|zen5]\n");
     exit(2);
 }
 
@@ -102,7 +102,12 @@ int main(int argc, char **argv)
             ms = atof(argv[++i]);
         else if (!strcmp(argv[i], "--level") && i + 1 < argc) {
             const char *v = argv[++i];
-            only_level = !strcmp(v, "v2") ? CPU_BASE : !strcmp(v, "v3") ? CPU_V3 : !strcmp(v, "v4") ? CPU_V4 : -2;
+            only_level = !strcmp(v, "v2") ? CPU_BASE
+                         : !strcmp(v, "v3") ? CPU_V3
+                         : !strcmp(v, "v4") ? CPU_V4
+                         : !strcmp(v, "zen4") ? CPU_ZEN4
+                         : !strcmp(v, "zen5") ? CPU_ZEN5
+                         : -2;
             if (only_level == -2)
                 usage();
         } else if (!strcmp(argv[i], "--geoms") && i + 1 < argc) {
