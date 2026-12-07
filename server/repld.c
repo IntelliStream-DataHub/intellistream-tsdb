@@ -2672,6 +2672,8 @@ static void exec(struct rvol *rv, struct repl_action *a)
         pthread_mutex_unlock(&rv->mu);
         rc = replica_apply(db, a->pos);
         pthread_mutex_lock(&rv->mu);
+        if (rc == TSDB_ERR_STOPPED && rv->stop)
+            break; /* clean stop interrupted apply before a->pos: leave drain_msgs without vol_fail, SEND or promote */
         if (rc != 0) {
             vol_fail(rv, "an apply failed");
             break;
@@ -2787,7 +2789,7 @@ static void drain_msgs(struct rvol *rv, int cur_verified)
 {
     struct repl_action a, next;
     int have = 0;
-    while (!rv->failed && rv->core) {
+    while (!rv->failed && !rv->stop && rv->core) {
         if (have) {
             a = next;
             have = 0;

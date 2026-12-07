@@ -86,6 +86,9 @@ extern _Atomic uint64_t ecapply_test_ft;
 
 /* ecapply_cold's answer when a cut came while rp->mu was let go: nothing was done, the record is read again. */
 #define RP_AGAIN 1
+/* a marker's apply interrupted by a clean stop (db->stop or db->replica_stop): leave apply_next before this marker
+ * without failing the engine (the replica is closing or being reset). */
+#define RP_STOP 2
 
 /* RSTATE's COLD in progress, as apply_commit's `doing`: begin before the swap intent's commit point (rp->mu held,
  * publish_lock may be), done after its renames (sets `done` to pos and clears it). A failed save fails the engine. A

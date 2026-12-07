@@ -3015,6 +3015,16 @@ static void test_reencode(void)
                 int drc = cv->ops->del(cv->ctx, gone_oid, pos, 1, COLD_DEL_GC);
                 CHECK(drc == 0 || drc == TSDB_ERR_NOTFOUND);
             }
+            /* Part G: if replica_stop is set during synchronous MK_DIGEST on a missing/rotted retired copy (e.g.
+             * clean shutdown or replica reset mid-apply), replica_apply returns TSDB_ERR_STOPPED without advancing
+             * applied past MK_DIGEST and without failing the engine (RP_STOP). */
+            atomic_store(&R.db->replica_stop, true);
+            CHECK(replica_apply(R.db, last) == TSDB_ERR_STOPPED);
+            CHECK(replica_applied_end(R.db) == cpos);
+            CHECK(eng_check(R.db) == 0);
+            CHECK(!atomic_load(&R.db->diverged));
+            atomic_store(&R.db->replica_stop, false);
+
             /* Synchronous MK_DIGEST sees permanent absence (all stores UP) and completes cleanly per D25. */
             uint64_t lost0 = eckeep_copies_lost(R.db);
             CHECK(replica_apply(R.db, last) == 0);

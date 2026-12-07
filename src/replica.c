@@ -1137,24 +1137,49 @@ static void cm_remove(eng *db, struct replica *rp, size_t i, bool applied)
     rp->ncm--;
 }
 
-/* Whether a COMMIT marker still to be applied names `key` with exactly this size and checksum: the staged file is
- * what an acknowledged position relies on (rp->mu held). */
-static bool stage_wanted(struct replica *rp, uint64_t key, uint64_t size, uint64_t xxh)
+/* Earliest pending COMMIT/COLD marker position naming `key` with exactly this size and checksum, or UINT64_MAX when
+ * no pending marker wants it (rp->mu held). */
+static uint64_t stage_wanted_pos(struct replica *rp, uint64_t key, uint64_t size, uint64_t xxh)
 {
+    uint64_t best = UINT64_MAX;
     for (size_t i = 0; i < rp->ncm; i++)
         for (uint32_t k = 0; k < rp->cm[i].nf; k++) {
             const struct rcf *f = &rp->cm[i].f[k];
-            if (f->key == key && f->size == size && f->xxh == xxh)
-                return true;
+            if (f->key == key && f->size == size && f->xxh == xxh && rp->cm[i].first < best)
+                best = rp->cm[i].first;
         }
-    return false;
+    return best;
+}
+
+/* Whether a COMMIT/COLD marker still to be applied names `key` with exactly this size and checksum: the staged file is
+ * what an acknowledged position relies on (rp->mu held). */
+static bool stage_wanted(struct replica *rp, uint64_t key, uint64_t size, uint64_t xxh)
+{
+    return stage_wanted_pos(rp, key, size, xxh) != UINT64_MAX;
+}
+
+/* Whether an existing staged file (old_size, old_xxh) must be kept instead of replaced by (new_size, new_xxh) under
+ * the same stage_ key (rp->mu held). An earlier or already-durable marker's file is never overwritten by a later or
+ * unknown marker's file. Conversely, when a later marker's file was staged first under a reused part name, the
+ * earlier marker blocks hold_cap/durable_next and apply so the later marker cannot be acknowledged or applied until
+ * the earlier one is: allowing the earlier marker's fetched bytes to replace it breaks that deadlock. */
+static bool stage_keep_existing(struct replica *rp, uint64_t key, uint64_t old_size, uint64_t old_xxh,
+                                uint64_t new_size, uint64_t new_xxh)
+{
+    uint64_t old_pos = stage_wanted_pos(rp, key, old_size, old_xxh);
+    if (old_pos == UINT64_MAX)
+        return false;
+    if (old_pos < rp->durable_next)
+        return true;
+    uint64_t new_pos = stage_wanted_pos(rp, key, new_size, new_xxh);
+    return new_pos >= old_pos;
 }
 
 /* A file is never written in place: the driver sends one again after a lost acknowledgement, and the process can die in
  * the middle of that (a torn file under a marker whose positions were acknowledged). The new bytes go to
- * stage_<key>.tmp, are synced and renamed over the name; a stage of what is staged already does nothing, and a file
- * that a pending marker relies on is not replaced by other bytes under the same name (names repeat across leader
- * incarnations: the new bytes can only be for a later marker, which the leader sends again once this one is applied).
+ * stage_<key>.tmp, are synced and renamed over the name; a stage of what is staged already does nothing, and
+ * stage_keep_existing() prevents an earlier or durable marker's staged file from being overwritten by a later or
+ * unknown marker while still allowing an earlier blocking marker to replace a later marker's bytes under a reused name.
  * Never O_TRUNC the staged name either: between the link to tmp_0_ and the removal after the apply it is a name of a
  * published part (a mapped file). */
 /* rp->mu for a thread other than the applier: it says it waits, so the applier lets go between records */
@@ -1205,7 +1230,7 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
         int pre = 0;
         if (old0 && old0->size == len && old0->xxh == xx)
             pre = 1;
-        else if (old0 && stage_wanted(rp, key, old0->size, old0->xxh))
+        else if (old0 && stage_keep_existing(rp, key, old0->size, old0->xxh, len, xx))
             pre = TSDB_ERR_INVALID;
         pthread_mutex_unlock(&rp->mu);
         pthread_mutex_unlock(&rp->stage_mu);
@@ -1236,7 +1261,7 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
     const struct rstg *old = stg_find(rp, key);
     if (old && old->size == len && old->xxh == xx)
         rc = 1; /* staged already by a concurrent worker */
-    else if (old && stage_wanted(rp, key, old->size, old->xxh))
+    else if (old && stage_keep_existing(rp, key, old->size, old->xxh, len, xx))
         rc = TSDB_ERR_INVALID;
     pthread_mutex_unlock(&rp->mu);
     if (rc) {
@@ -1315,7 +1340,7 @@ int replica_stage_spilled(eng *db, const char *name, int fd, const char *tmp, si
     const struct rstg *old = stg_find(rp, key);
     if (old && old->size == len && old->xxh == xx)
         rc = 1; /* staged already */
-    else if (old && stage_wanted(rp, key, old->size, old->xxh))
+    else if (old && stage_keep_existing(rp, key, old->size, old->xxh, len, xx))
         rc = TSDB_ERR_INVALID;
     pthread_mutex_unlock(&rp->mu);
     const bool sync = db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC;
@@ -2365,6 +2390,10 @@ static int replica_apply_locked(eng *db, struct replica *rp, uint64_t commit)
             rc = 0;
             continue;
         }
+        if (rc == RP_STOP) { /* interrupted by clean stop/reset: leave apply_next before this marker, no eng_fail */
+            rc = TSDB_ERR_STOPPED;
+            break;
+        }
         if (rc)
             break;
         rp->apply_off += sz;
@@ -2385,7 +2414,7 @@ static int replica_apply_locked(eng *db, struct replica *rp, uint64_t commit)
         } else if (replica_test_apply_hook)
             RP_HOOK(db, RH_ROWS_YIELD); /* the planted mutant: rp->mu held */
     }
-    if (rc && !atomic_load(&db->failed))
+    if (rc && rc != TSDB_ERR_STOPPED && !atomic_load(&db->failed))
         eng_fail(db, "applying the replica's log", EIO); /* it cannot go on from a record it cannot apply */
     return rc;
 }

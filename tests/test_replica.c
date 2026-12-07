@@ -5757,6 +5757,82 @@ static void case_restage(void)
     free(x.held);
 }
 
+/* Reused part name across two pending COMMIT markers (e.g. leader reopen resets tmp_counter): if the later marker's
+ * bytes were staged first under the shared stage_<key>.part name, staging the earlier marker's fetched bytes must
+ * replace them (breaking the hold_cap/apply deadlock), while the reverse (a later marker overwriting an earlier
+ * marker's staged bytes) must still be refused with TSDB_ERR_INVALID. */
+static void case_stage_reused_name_order(void)
+{
+    xport x;
+    char rd[PATH_MAX], name[64], name1[64];
+    uint64_t sz = 0, mpos = 0;
+    xp_start(&x, "ksro");
+    rdir(rd, sizeof rd, &x);
+    xp_rows(&x, 0, 0, 10, 100);
+    xp_step(&x, "SRO: before");
+    x.noapply = true;
+    x.withhold = true;
+    xp_rows(&x, 0, 5, 35, 2000); /* P1: part held back, not staged on replica */
+    uint64_t p1 = ld_last(&x);
+    uint8_t *b1 = malloc(x.held_len ? x.held_len : 1);
+    CHECK(b1 != NULL && x.held != NULL && x.held_len > 0);
+    size_t n1 = x.held_len;
+    memcpy(b1, x.held, n1);
+    snprintf(name1, sizeof name1, "%s", x.held_name);
+
+    /* Reset leader's tmp_counter to P1's part counter so P2 reuses the exact same part name with different bytes. */
+    int64_t pk1 = 0;
+    int ppid1 = 0;
+    unsigned cnt1 = 0;
+    CHECK_EQ(sscanf(name1, "p%" SCNd64 "_%d_%u_0.part", &pk1, &ppid1, &cnt1), 3);
+    atomic_store(&x.ld->tmp_counter, cnt1);
+    x.withhold = false;
+    xp_rows(&x, 0, 10, 50, 3000); /* P2 > P1: stages P2's bytes into stage_<key>.part while P1 is still un-staged */
+    uint64_t p2 = ld_last(&x);
+    CHECK(p2 > p1);
+    CHECK_EQ(strcmp(x.held_name, name1), 0);
+    CHECK(x.held_len != n1);
+    uint8_t *b2 = malloc(x.held_len ? x.held_len : 1);
+    CHECK(b2 != NULL);
+    size_t n2 = x.held_len;
+    memcpy(b2, x.held, n2);
+
+    /* P1 blocks durable_end and replica_missing asks for P1's bytes even though stage_<key>.part holds P2's bytes. */
+    CHECK(replica_durable_end(x.rep) < p1);
+    CHECK_EQ(replica_missing(x.rep, &mpos, name, sizeof name, &sz), 1);
+    CHECK_EQ(mpos, p1);
+    CHECK_EQ(strcmp(name, name1), 0);
+    CHECK_EQ(sz, n1);
+
+    /* Staging P1's fetched bytes must succeed and replace P2's bytes (breaking the deadlock). */
+    CHECK_EQ(replica_stage(x.rep, name1, b1, n1), 0);
+    /* Reopen immediately after replacing stage_<key>.part (simulating crash/restart between rename and apply):
+     * open_scan must rebuild rp->stg from P1's bytes on disk, keeping P1 satisfied and refusing P2 overwrite. */
+    xp_reopen(&x, rd, 0);
+    /* Reverse direction: P2 (later marker) must STILL be refused from overwriting P1's staged bytes. */
+    CHECK_EQ(replica_stage(x.rep, name1, b2, n2), TSDB_ERR_INVALID);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK(replica_durable_end(x.rep) >= p1 && replica_durable_end(x.rep) < p2);
+    CHECK_EQ(replica_apply(x.rep, p1), 0);
+    CHECK_EQ(replica_applied_end(x.rep), p1);
+
+    /* After P1 is applied (stage moved to keep_<p1>_<key>), replica_missing asks for P2 and staging P2 succeeds. */
+    CHECK_EQ(replica_missing(x.rep, &mpos, name, sizeof name, &sz), 1);
+    CHECK_EQ(mpos, p2);
+    CHECK_EQ(strcmp(name, name1), 0);
+    CHECK_EQ(sz, n2);
+    CHECK_EQ(replica_stage(x.rep, name1, b2, n2), 0);
+    CHECK_EQ(replica_sync(x.rep), 0);
+    CHECK_EQ(replica_durable_end(x.rep), p2);
+    CHECK_EQ(replica_apply(x.rep, p2), 0);
+    CHECK_EQ(replica_applied_end(x.rep), p2);
+    x.noapply = false;
+    CHECK(xp_same(&x, "SRO: after both applied"));
+    free(b1);
+    free(b2);
+    xp_stop(&x);
+}
+
 /* A staged file damaged at rest between its stage and its apply is refused (never adopted silently). */
 static void case_stage_damage(void)
 {
@@ -9936,6 +10012,7 @@ int main(int argc, char **argv)
     case_drop_flush();
     case_drop_race();
     case_restage();
+    case_stage_reused_name_order();
     case_stage_damage();
     case_leader_gate();
     case_leader_parallel_bulk();

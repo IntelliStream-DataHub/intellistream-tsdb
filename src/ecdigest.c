@@ -762,7 +762,13 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
         for (;;) {
             memset(&got_d, 0, sizeof got_d);
             bad = 0;
-            chk = ecdigest_job_check(db, &j, &got_d, &bad);
+#ifdef TSDB_TEST_HOOKS
+            const char *hold = getenv("TSDB_ECDIGEST_HOLD");
+            if (hold && hold[0] && access(hold, F_OK) == 0)
+                chk = TSDB_ERR_UNAVAILABLE;
+            else
+#endif
+                chk = ecdigest_job_check(db, &j, &got_d, &bad);
             bool retry_unavail = chk == TSDB_ERR_UNAVAILABLE;
             bool retry_rot = (chk == TSDB_ERR_CORRUPT || chk == TSDB_ERR_NOTFOUND) &&
                              ecdigest_mutant != ECDIGEST_MUT_ROTDIVERGES && rot_tries < 2;
@@ -786,14 +792,15 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
             }
             gen = replica_mu_drop(db);
         }
+        bool stopping = atomic_load_explicit(&db->stop, memory_order_acquire) ||
+                        atomic_load_explicit(&db->replica_stop, memory_order_acquire);
         bool match = chk == 0 &&
                      ((got_d.rows == j.want.rows && got_d.series == j.want.series && got_d.xxh64 == j.want.xxh64) ||
                       ecdigest_mutant == ECDIGEST_MUT_SKIP);
         bool mismatched = (chk == 0 && !match) || chk == ECD_REFUSED ||
                           (chk == TSDB_ERR_CORRUPT && ecdigest_mutant == ECDIGEST_MUT_ROTDIVERGES);
         bool gone = !mismatched && (chk == TSDB_ERR_CORRUPT || chk == TSDB_ERR_NOTFOUND) && rot_tries >= 2 &&
-                    !atomic_load_explicit(&db->stop, memory_order_acquire) &&
-                    !atomic_load_explicit(&db->replica_stop, memory_order_acquire) && eng_check(db) == 0;
+                    !stopping && eng_check(db) == 0;
         if (match) {
             j.flags |= ECDJ_MATCHED;
             rc = ecdigest_job_write(db, &j);
@@ -831,6 +838,13 @@ int ecdigest_apply(eng *db, uint64_t pos, const mk *m)
             return TSDB_ERR_CORRUPT;
         }
         if (chk != 0 && !gone) {
+            /* Reload stop flags in case a clean stop/reset arrived while retaking rp->mu. */
+            stopping = stopping || atomic_load_explicit(&db->stop, memory_order_acquire) ||
+                       atomic_load_explicit(&db->replica_stop, memory_order_acquire);
+            if (stopping && eng_check(db) == 0) {
+                ecd_job_free(&j);
+                return RP_STOP;
+            }
             /* Do NOT arm or acknowledge MK_DIGEST: keep applied < pos so lead_applied_floor holds MK_GC back until
              * this replica reopens and verifies the retired set (or an operator intervenes). */
             fprintf(stderr, "tsdb: %s: MK_DIGEST at %" PRIu64 " (key %" PRId64 "): synchronous digest of %zu retired "

@@ -18819,6 +18819,90 @@ static void scen_reencode(void)
         if (log_has(reps[k], "DIVERGED"))
             die("reencode phase 2: replica %d logged DIVERGED", reps[k]);
 
+    /* Phase 3 (RP_STOP / TSDB_ERR_STOPPED driver gate): hold synchronous MK_DIGEST on a follower F_dig while L2
+     * re-encodes day2, then cleanly stop F_dig (SIGTERM -> rv->stop + eng_replica_stop). F_dig must exit without
+     * logging "stopped: an apply failed" AND must NOT send an ACK past MK_DIGEST (so L2's lead_applied_floor keeps
+     * the retired .ec objects and their chunks alive until F_dig restarts and verifies them). */
+    {
+        int F_dig = (L2 == reps[0]) ? reps[1] : reps[0];
+        static char hold_dig[PATH_MAX + 64], digenv[4 * PATH_MAX + 512];
+        snprintf(hold_dig, sizeof hold_dig, "%s/hold_digest", base);
+        touch_file(hold_path);
+        touch_file(hold_dig);
+        snprintf(digenv, sizeof digenv, "TSDB_REENCODE_HOLD=%s TSDB_ECGC_TEST=poll_ms=200,lifetime_s=0 TSDB_ECDIGEST_HOLD=%s",
+                 hold_path, hold_dig);
+        penv[F_dig] = digenv;
+        restart_xargs(F_dig, xa[F_dig]);
+        await_isr(L2, "e42", 3, 60000, "ISR=3 after restarting F_dig with TSDB_ECDIGEST_HOLD");
+
+        c = client(L2);
+        const int64_t day2 = day1 + 35 * 86400000LL;
+        int ec_p2 = ecb_ec_parts(L2, num), ec_d2_tot = ec_p2;
+        for (int r = 0; ec_d2_tot - ec_p2 < 5; r++) {
+            reenc_write_round(c, ct, ide, idt, day2, r);
+            int min_ec = ec_d2_tot + 1;
+            for (uint64_t t0 = now_ms();; usleep(200000)) {
+                char live[512];
+                int nec = ecb_ec_parts(L2, num);
+                int ech = reenc_expected_chunks(L2, num);
+                int ok = nec >= min_ec && ech > 0 && ecb_chunks(num) == ech;
+                for (int k = 0; k < 3; k++)
+                    if (ecb_ec_parts(reps[k], num) != nec || ecb_live_parts(reps[k], num, live, sizeof live) != 0)
+                        ok = 0;
+                if (ok) {
+                    ec_d2_tot = nec;
+                    break;
+                }
+                if (now_ms() - t0 > 90000)
+                    die("reencode phase 3: day2 round %d did not settle to >= %d .ec", r, min_ec);
+            }
+        }
+        tsdbc_close(c);
+        c = NULL;
+
+        unlink(hold_path);
+        for (uint64_t t0 = now_ms(); !log_has(F_dig, "chunk stores unavailable during retired .ec digest; retrying");
+             usleep(100000))
+            if (now_ms() - t0 > 90000)
+                die("reencode phase 3: F_dig %d did not enter synchronous MK_DIGEST hold in 90 s", F_dig);
+
+        int ech_live = reenc_expected_chunks(L2, num);
+        stop(F_dig, SIGTERM);
+        if (log_has(F_dig, "stopped: an apply failed"))
+            die("reencode phase 3: clean stop during MK_DIGEST logged 'stopped: an apply failed' on F_dig %d", F_dig);
+        /* Give L2's GC (poll_ms=200, lifetime_s=0) 2 s to delete anything lead_applied_floor erroneously released. */
+        usleep(2000000);
+        int nch_held = ecb_chunks(num), ret_held = ecb_retired_ec(L2, num);
+        if (ret_held == 0 || nch_held <= ech_live)
+            die("reencode phase 3: retired chunks GC'd while F_dig %d stopped mid-DIGEST (ret=%d chunks=%d live=%d; "
+                "ACK leaked past MK_DIGEST!)", F_dig, ret_held, nch_held, ech_live);
+
+        unlink(hold_dig);
+        penv[F_dig] = penv_buf[F_dig];
+        xargs[F_dig] = xa[F_dig];
+        start(F_dig);
+        await_isr(L2, "e42", 3, 60000, "ISR=3 after F_dig restart");
+        for (uint64_t t0 = now_ms();; usleep(200000)) {
+            char live[512];
+            int nec = ecb_ec_parts(L2, num);
+            int nch = ecb_chunks(num);
+            int ech = reenc_expected_chunks(L2, num);
+            int ok = nec >= ec_p2 + 1 && nec < ec_d2_tot && ech > 0 && nch == ech;
+            for (int k = 0; k < 3; k++)
+                if (ecb_ec_parts(reps[k], num) != nec || ecb_retired_ec(reps[k], num) != 0 ||
+                    ecb_live_parts(reps[k], num, live, sizeof live) != 0)
+                    ok = 0;
+            if (ok)
+                break;
+            if (now_ms() - t0 > 90000)
+                die("reencode phase 3: post-restart cleanup incomplete (ec=%d/%d/%d ret=%d/%d/%d chunks=%d want=%d)",
+                    ecb_ec_parts(reps[0], num), ecb_ec_parts(reps[1], num), ecb_ec_parts(reps[2], num),
+                    ecb_retired_ec(reps[0], num), ecb_retired_ec(reps[1], num), ecb_retired_ec(reps[2], num), nch, ech);
+        }
+        printf("  phase 3 ok: clean stop mid-DIGEST held %d retired .ec (%d chunks > %d live), 0 apply-fail, resumed cleanly\n",
+               ret_held, nch_held, ech_live);
+    }
+
     /* Final oracle verification across all 3 log replicas. */
     for (int s = 0; s < ECB_SERIES; s++) {
         if ((rc = ecb_read(ct, idt[s], &oracle[s])) != 0 || oracle[s].n == 0)
