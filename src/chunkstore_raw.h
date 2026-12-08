@@ -130,6 +130,9 @@ int chunk_raw_sync_wseq(chunk_raw_store *rs, uint64_t wseq);
 
 /* Delete a chunk from the raw store (without final cs_sync; caller calls chunk_raw_sync()). */
 int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos);
+/* Atomic vuuid + optional min_epoch check and delete under the per-chunk stripe lock. */
+int chunk_raw_del_chunk_checked(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
+                                const uint8_t *want_vuuid, uint64_t min_epoch, bool check_epoch);
 
 /* Read a chunk's header and full chunk size (range read of first CHUNK_HDR_BYTES). */
 int chunk_raw_peek(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,

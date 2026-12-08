@@ -527,32 +527,46 @@ struct cs_peer {
     uint64_t added_ns;          /* CLOCK_MONOTONIC ns when this peer was added (start of the first-connect grace) */
 };
 
-/* A CHUNKB callback as a job for the put thread of its peer: OPEN, DATA and END in the link's order. */
-enum { BJ_OPEN, BJ_DATA, BJ_END };
+/* A CHUNKB callback as a job for a put stream: OPEN and DATA in the link's order (END is tracked directly via
+ * stream->eof/end_status so b_end never needs to allocate memory). */
+enum { BJ_OPEN, BJ_DATA };
 struct cs_bjob {
     struct cs_bjob *next;
-    int kind, status;
+    int kind;
     uint64_t file, off, total;
     size_t n;
     uint8_t p[]; /* OPEN: the meta; DATA: the bytes */
 };
 
-/* The puts from one peer. CHUNKB's callbacks only queue; the put thread does the store I/O (the EPOCH raise, the cell
- * writes, the commit's syncs), so a slow disk never blocks the link's thread past dead_ms (peerlink.h:24-26). One put
- * at a time per peer, each in the order the link gave it; a queue above CS_PUT_QUEUE_BYTES pauses the link (TCP holds
- * the sender back), so neither memory nor open tmp files grow with a slow disk. */
+/* One in-flight put file from a peer. A stream's OPEN, DATA*, and END execute strictly in order on at most one worker
+ * at a time (`busy`), while different files from the same peer run concurrently across the shared put worker pool up
+ * to CS_PEER_PUT_WINDOW in flight per peer (matching peerlink's PIPE_JOBS_MAX = 16). */
+struct cs_put_stream {
+    struct cs_lctx *lctx;
+    uint64_t file;
+    struct cs_put *put;          /* owned exclusively by the worker while busy == true */
+    struct cs_bjob *h, *t;       /* ordered BJ_OPEN / BJ_DATA queue (under cs->pmu) */
+    bool busy;                   /* a put worker currently owns this stream (under cs->pmu) */
+    bool in_runq;                /* currently queued in cs->prun_h..prun_t (under cs->pmu) */
+    bool eof;                    /* b_end received: commit/abort after draining h (under cs->pmu) */
+    int end_status;              /* status passed to b_end (under cs->pmu) */
+    atomic_bool refused;         /* set by worker when begin/data fails so b_data returns -1 */
+    struct cs_put_stream *rnext; /* next in runnable queue cs->prun_h..prun_t (under cs->pmu) */
+    struct cs_put_stream *lnext; /* next in cs_lctx->streams (under cs->pmu) */
+};
+
+/* Per-peer CHUNKB receiver state. CHUNKB's callbacks only enqueue into the current file's cs_put_stream and schedule
+ * it onto the shared put worker pool (cs->pworkers), so a slow disk never blocks the link's thread past dead_ms and a
+ * multi-disk storage node drives concurrent puts across all spindles in parallel. When queued bytes exceed
+ * CS_PUT_QUEUE_BYTES or active streams reach CS_PEER_PUT_WINDOW, the link is paused (TCP backpressure). */
 struct cs_lctx {
     struct chunksrv *cs;
     uint32_t peer;
-    struct cs_put *cur; /* the put thread's own */
-    pthread_t thr;
-    bool started, stop;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    struct cs_bjob *h, *t;
-    size_t bytes;
-    struct plink *paused;
-    _Atomic uint64_t refused; /* file + 1 of the put answered with a refusal: the rest of its bytes are refused */
+    struct cs_put_stream *rx_stream; /* stream currently receiving b_data/b_end on the link (under cs->pmu) */
+    struct cs_put_stream *streams;   /* all live streams for this peer, for cleanup on unlisten (under cs->pmu) */
+    size_t inflight;                 /* count of live streams for this peer (under cs->pmu) */
+    size_t bytes;                    /* queued payload bytes across this peer's streams (under cs->pmu) */
+    struct plink *paused;            /* non-NULL while link is paused for backpressure (under cs->pmu) */
     struct cs_lctx *next;
 };
 
@@ -569,6 +583,11 @@ struct cs_lctx {
 #define CS_STORE_WORKERS_SSD     8
 #define CS_STORE_WORKERS_NVME    16
 #define CS_STORE_WORKERS_DEFAULT 4
+#define CS_RWORKERS_MIN          2
+#define CS_RWORKERS_MAX          64
+#define CS_PWORKERS_MIN          4
+#define CS_PWORKERS_MAX          64
+#define CS_PEER_PUT_WINDOW       16u /* max concurrent in-flight puts per peer (matches peerlink PIPE_JOBS_MAX) */
 #define CS_SPOOL_QUEUE_MAX       256u
 #define CS_SPOOL_QUEUE_BYTES_HDD (2u * 1024u * 1024u)
 #define CS_SPOOL_QUEUE_BYTES_FAST (16u * 1024u * 1024u)
@@ -685,11 +704,14 @@ struct chunksrv {
     uint32_t scrub_put_burst_conc;
     uint64_t scrub_put_burst_bps;
     atomic_int scrub_pause_ext;
-    atomic_int puts_inflight;
-    uint64_t put_win_s;
-    uint64_t put_win_bytes;
-    uint64_t put_pause_since_s;
-    uint64_t put_yield_until_s;
+    /* Per-store put-burst & rebuild-read pause tracking (P1.3): puts or CHUNKR reads on store s only pause scrubbing
+     * on store s, letting idle spindles continue scrubbing at full speed. */
+    atomic_int store_puts_inflight[CHUNKSRV_DIRS_MAX];
+    atomic_int store_chunkr_inflight[CHUNKSRV_DIRS_MAX];
+    uint64_t store_put_win_s[CHUNKSRV_DIRS_MAX];
+    uint64_t store_put_win_bytes[CHUNKSRV_DIRS_MAX];
+    uint64_t store_put_pause_since_s[CHUNKSRV_DIRS_MAX];
+    uint64_t store_put_yield_until_s[CHUNKSRV_DIRS_MAX];
     chunk_scrub_report_fn scrub_on_damage;
     chunk_scrub_out_fn scrub_on_out;
     void *scrub_ctx;
@@ -709,7 +731,7 @@ struct chunksrv {
     struct cs_spool *spools; /* per-store worker pools (cs->nspools == cs->n while listening) */
     int nspools;
     /* Dedicated worker pool for PL_KIND_CHUNKR (kind 8) rebuild reads so send-side pacing never stalls
-     * foreground PL_KIND_CHUNK reads, sums, deletes, or put commits. */
+     * foreground PL_KIND_CHUNK reads, sums, deletes, or put commits. Scales with attached stores. */
     pthread_mutex_t rqmu;
     pthread_cond_t rqcv;
     struct cs_job *rqh, *rqt;
@@ -718,6 +740,12 @@ struct chunksrv {
     size_t nrpaused, crpaused;
     pthread_t *rworkers;
     int nrworkers;
+    /* Shared put worker pool for PL_KIND_CHUNKB (kind 7) remote puts across all peers (P0.4). */
+    pthread_mutex_t pmu;
+    pthread_cond_t pcv;
+    struct cs_put_stream *prun_h, *prun_t;
+    pthread_t *pworkers;
+    int npworkers;
     pthread_mutex_t cmu; /* pending calls, peers, link contexts */
     struct cs_pend *pend[CS_PEND_BUCKETS];
     struct cs_peer *peers;
@@ -737,8 +765,10 @@ static inline size_t pend_bucket(uint64_t rid)
 #define STAT(cs, f) __atomic_add_fetch(&(cs)->st.f, 1, __ATOMIC_RELAXED)
 #define STATN(cs, f, v) __atomic_add_fetch(&(cs)->st.f, (v), __ATOMIC_RELAXED)
 #define CS_QUEUE_BYTES (32u << 20)
-#define CS_PUT_QUEUE_BYTES (16u << 20)
-int chunksrv_test_put_delay_ms; /* test hook: the first cell of every put waits this long (a slow disk) */
+#define CS_PUT_QUEUE_BYTES (32u << 20)
+_Atomic int chunksrv_test_put_delay_ms; /* test hook: the first cell of every put waits this long (a slow disk) */
+_Atomic int chunksrv_test_put_delay_peak;
+static _Atomic int chunksrv_test_put_delay_cur;
 
 struct chunksrv *chunksrv_open_ex(const char *const *paths, const int *prefs, const bool *draining, int n, char *err,
                                   size_t errlen)
@@ -752,6 +782,8 @@ struct chunksrv *chunksrv_open_ex(const char *const *paths, const int *prefs, co
     pthread_cond_init(&cs->qcv, NULL);
     pthread_mutex_init(&cs->rqmu, NULL);
     pthread_cond_init(&cs->rqcv, NULL);
+    pthread_mutex_init(&cs->pmu, NULL);
+    pthread_cond_init(&cs->pcv, NULL);
     pthread_mutex_init(&cs->cmu, NULL);
     pthread_mutex_init(&cs->smu, NULL);
     pthread_mutex_init(&cs->rdc_mu, NULL);
@@ -1097,6 +1129,20 @@ int chunksrv_spool_workers(const struct chunksrv *cs, int store_idx)
     return cs->spools[store_idx].nworkers;
 }
 
+int chunksrv_rworkers(const struct chunksrv *cs)
+{
+    if (!cs || !cs->listening)
+        return 0;
+    return cs->nrworkers;
+}
+
+int chunksrv_pworkers(const struct chunksrv *cs)
+{
+    if (!cs || !cs->listening)
+        return 0;
+    return cs->npworkers;
+}
+
 bool chunksrv_close(struct chunksrv *cs)
 {
     if (!cs)
@@ -1117,6 +1163,8 @@ bool chunksrv_close(struct chunksrv *cs)
     pthread_cond_destroy(&cs->qcv);
     pthread_mutex_destroy(&cs->rqmu);
     pthread_cond_destroy(&cs->rqcv);
+    pthread_mutex_destroy(&cs->pmu);
+    pthread_cond_destroy(&cs->pcv);
     pthread_mutex_destroy(&cs->cmu);
     pthread_mutex_destroy(&cs->smu);
     pthread_mutex_destroy(&cs->rdc_mu);
@@ -1247,15 +1295,17 @@ static uint64_t cs_mono_s(void)
     return (uint64_t)ts.tv_sec;
 }
 
-static void cs_note_put_bytes(struct chunksrv *cs, uint64_t bytes)
+static void cs_note_put_bytes(struct chunksrv *cs, int store_idx, uint64_t bytes)
 {
+    if (store_idx < 0 || store_idx >= CHUNKSRV_DIRS_MAX)
+        return;
     uint64_t s = cs_mono_s();
     pthread_mutex_lock(&cs->smu);
-    if (cs->put_win_s != s) {
-        cs->put_win_s = s;
-        cs->put_win_bytes = 0;
+    if (cs->store_put_win_s[store_idx] != s) {
+        cs->store_put_win_s[store_idx] = s;
+        cs->store_put_win_bytes[store_idx] = 0;
     }
-    cs->put_win_bytes += bytes;
+    cs->store_put_win_bytes[store_idx] += bytes;
     pthread_mutex_unlock(&cs->smu);
 }
 
@@ -1264,24 +1314,28 @@ static void cs_note_put_bytes(struct chunksrv *cs, uint64_t bytes)
 
 static bool cs_scrub_is_paused(void *ctx, int store_idx)
 {
-    (void)store_idx;
     struct chunksrv *cs = ctx;
     if (atomic_load_explicit(&cs->scrub_pause_ext, memory_order_relaxed) > 0)
         return true;
-    int inflight = atomic_load_explicit(&cs->puts_inflight, memory_order_relaxed);
+    if (store_idx < 0 || store_idx >= CHUNKSRV_DIRS_MAX)
+        return false;
+    if (atomic_load_explicit(&cs->store_chunkr_inflight[store_idx], memory_order_relaxed) > 0)
+        return true;
+    int inflight = atomic_load_explicit(&cs->store_puts_inflight[store_idx], memory_order_relaxed);
     uint64_t s = cs_mono_s();
     pthread_mutex_lock(&cs->smu);
     bool burst = (uint32_t)inflight >= cs->scrub_put_burst_conc ||
-                 (cs->put_win_s == s && cs->put_win_bytes >= cs->scrub_put_burst_bps);
+                 (cs->store_put_win_s[store_idx] == s &&
+                  cs->store_put_win_bytes[store_idx] >= cs->scrub_put_burst_bps);
     if (!burst) {
-        cs->put_pause_since_s = 0;
-    } else if (s < cs->put_yield_until_s) {
+        cs->store_put_pause_since_s[store_idx] = 0;
+    } else if (s < cs->store_put_yield_until_s[store_idx]) {
         burst = false;
-    } else if (cs->put_pause_since_s == 0) {
-        cs->put_pause_since_s = s;
-    } else if (s - cs->put_pause_since_s >= CS_SCRUB_PUT_PAUSE_MAX_S) {
-        cs->put_yield_until_s = s + CS_SCRUB_PUT_YIELD_S;
-        cs->put_pause_since_s = 0;
+    } else if (cs->store_put_pause_since_s[store_idx] == 0) {
+        cs->store_put_pause_since_s[store_idx] = s;
+    } else if (s - cs->store_put_pause_since_s[store_idx] >= CS_SCRUB_PUT_PAUSE_MAX_S) {
+        cs->store_put_yield_until_s[store_idx] = s + CS_SCRUB_PUT_YIELD_S;
+        cs->store_put_pause_since_s[store_idx] = 0;
         burst = false;
     }
     pthread_mutex_unlock(&cs->smu);
@@ -1688,8 +1742,16 @@ static void ident_of(const struct cs_req *r, chunk_ident *id)
 
 static void do_read(struct chunksrv *cs, int kind, const struct cs_req *r, cs_reply_fn reply, void *arg)
 {
-    if (kind == PL_KIND_CHUNKR)
-        atomic_fetch_add_explicit(&cs->scrub_pause_ext, 1, memory_order_relaxed);
+    int chunkr_store = -1;
+    if (kind == PL_KIND_CHUNKR && cs->be && cs->n > 0) {
+        int hint = chunk_be_loc_get(cs->be, r->volume, r->oid, r->pos);
+        if (hint < 0 || hint >= cs->n)
+            hint = chunk_be_place(cs->be, r->oid, r->pos);
+        if (hint >= 0 && hint < CHUNKSRV_DIRS_MAX) {
+            chunkr_store = hint;
+            atomic_fetch_add_explicit(&cs->store_chunkr_inflight[chunkr_store], 1, memory_order_relaxed);
+        }
+    }
     chunk_ident id;
     ident_of(r, &id);
     chunk_rd *rd = NULL;
@@ -1706,6 +1768,12 @@ static void do_read(struct chunksrv *cs, int kind, const struct cs_req *r, cs_re
             if (sptr)
                 ent = rdcache_put(cs, &id, store_idx, sptr, rd, open_gen);
         }
+    }
+    if (kind == PL_KIND_CHUNKR && store_idx >= 0 && store_idx < CHUNKSRV_DIRS_MAX && store_idx != chunkr_store) {
+        if (chunkr_store >= 0)
+            atomic_fetch_sub_explicit(&cs->store_chunkr_inflight[chunkr_store], 1, memory_order_relaxed);
+        chunkr_store = store_idx;
+        atomic_fetch_add_explicit(&cs->store_chunkr_inflight[chunkr_store], 1, memory_order_relaxed);
     }
     if (rc == 0) {
         const chunk_hdr *h = chunk_rd_hdr(rd);
@@ -1730,8 +1798,8 @@ static void do_read(struct chunksrv *cs, int kind, const struct cs_req *r, cs_re
         rdcache_unref(cs, ent);
     else if (rd)
         chunk_rd_close(rd);
-    if (kind == PL_KIND_CHUNKR)
-        atomic_fetch_sub_explicit(&cs->scrub_pause_ext, 1, memory_order_relaxed);
+    if (chunkr_store >= 0)
+        atomic_fetch_sub_explicit(&cs->store_chunkr_inflight[chunkr_store], 1, memory_order_relaxed);
     if (rc == 0) {
         if (kind == PL_KIND_CHUNKR) {
             chunksrv_read_pace_fn pfn = atomic_load(&cs->read_pace);
@@ -2134,6 +2202,7 @@ struct cs_put {
     chunk_wr *w;
     chunk_store *st; /* ref-counted store for CS_PUT_F_REPLACE read-back */
     int store_idx;   /* local store index chosen for this put (-1 if unknown) */
+    int scrub_store; /* store index accounted in store_puts_inflight (-1 if none) */
     uint64_t total, got, ncells, cell_i;
     uint64_t *sums;
     uint8_t *cell;     /* the cell being assembled */
@@ -2183,7 +2252,7 @@ int chunksrv_put_begin(struct chunksrv *cs, uint32_t peer, uint64_t file, const 
     struct cs_put *p = calloc(1, sizeof *p);
     if (!p)
         return TSDB_ERR_NOMEM;
-    p->cs = cs, p->file = file, p->reply = reply, p->arg = arg, p->store_idx = -1;
+    p->cs = cs, p->file = file, p->reply = reply, p->arg = arg, p->store_idx = -1, p->scrub_store = -1;
     uint8_t *flipped = flip_take(CS_FLIP_META, meta, meta_len);
     if (flipped)
         meta = flipped;
@@ -2299,7 +2368,10 @@ int chunksrv_put_begin(struct chunksrv *cs, uint32_t peer, uint64_t file, const 
     }
     if (p->ncells)
         p->cell_len = chunk_pos_cell_len(&p->m.g, p->m.pos, 0);
-    atomic_fetch_add_explicit(&cs->puts_inflight, 1, memory_order_relaxed);
+    if (p->store_idx >= 0 && p->store_idx < CHUNKSRV_DIRS_MAX) {
+        p->scrub_store = p->store_idx;
+        atomic_fetch_add_explicit(&cs->store_puts_inflight[p->scrub_store], 1, memory_order_relaxed);
+    }
     *out = p;
     return 0;
 }
@@ -2328,9 +2400,15 @@ int chunksrv_put_data(struct cs_put *p, uint64_t off, const void *d, size_t n)
             p->got += k, s += k, n -= (size_t)k;
             continue;
         }
-        if (p->cell_i == 0 && p->cell_have == 0 && chunksrv_test_put_delay_ms > 0) {
-            int ms = chunksrv_test_put_delay_ms;
-            nanosleep(&(struct timespec){ms / 1000, (long)(ms % 1000) * 1000000L}, NULL);
+        int delay_ms = atomic_load_explicit(&chunksrv_test_put_delay_ms, memory_order_relaxed);
+        if (p->cell_i == 0 && p->cell_have == 0 && delay_ms > 0) {
+            int cur = atomic_fetch_add_explicit(&chunksrv_test_put_delay_cur, 1, memory_order_relaxed) + 1;
+            int prev = atomic_load_explicit(&chunksrv_test_put_delay_peak, memory_order_relaxed);
+            while (cur > prev && !atomic_compare_exchange_weak_explicit(&chunksrv_test_put_delay_peak, &prev, cur,
+                                                                        memory_order_relaxed, memory_order_relaxed))
+                ;
+            nanosleep(&(struct timespec){delay_ms / 1000, (long)(delay_ms % 1000) * 1000000L}, NULL);
+            atomic_fetch_sub_explicit(&chunksrv_test_put_delay_cur, 1, memory_order_relaxed);
         }
         uint64_t k = p->cell_len - p->cell_have < n ? p->cell_len - p->cell_have : n;
         memcpy(p->cell + p->cell_have, s, k);
@@ -2400,11 +2478,12 @@ void chunksrv_put_end(struct cs_put *p, int status)
         }
         if (rc == 0) {
             STATN(p->cs, put_bytes, p->total);
-            cs_note_put_bytes(p->cs, p->total);
+            cs_note_put_bytes(p->cs, p->store_idx, p->total);
         }
         put_answer(p, rc);
     }
-    atomic_fetch_sub_explicit(&p->cs->puts_inflight, 1, memory_order_relaxed);
+    if (p->scrub_store >= 0)
+        atomic_fetch_sub_explicit(&p->cs->store_puts_inflight[p->scrub_store], 1, memory_order_relaxed);
     put_free(p);
 }
 
@@ -2750,58 +2829,137 @@ bad:
     plink_reset(l);
 }
 
-static void put_run(struct cs_lctx *x, struct cs_bjob *j)
+static int workers_for_stores(const struct chunksrv *cs, int min_w, int max_w, int empty_w)
 {
-    switch (j->kind) {
-    case BJ_OPEN:
-        if (x->cur) { /* the same file again after a reconnect, or a file after one that was cut: from the start */
-            chunksrv_put_end(x->cur, PL_E_DOWN);
-            x->cur = NULL;
-        }
-        if (chunksrv_put_begin(x->cs, x->peer, j->file, j->p, j->n, j->total, reply_put, x, &x->cur) != 0)
-            atomic_store(&x->refused, j->file + 1);
-        break;
-    case BJ_DATA:
-        if (x->cur && x->cur->file == j->file && chunksrv_put_data(x->cur, j->off, j->p, j->n) != 0)
-            atomic_store(&x->refused, j->file + 1);
-        break;
-    case BJ_END:
-        if (x->cur && x->cur->file == j->file) {
-            chunksrv_put_end(x->cur, j->status);
-            x->cur = NULL;
-        }
-        break;
+    if (!cs || cs->n <= 0)
+        return empty_w;
+    int total = 0;
+    for (int i = 0; i < cs->n; i++) {
+        int cls = cs->store_classes ? cs->store_classes[i] : DISK_CLASS_NONE;
+        total += (cls == DISK_CLASS_NVME || cls == DISK_CLASS_SSD) ? 4 : 2;
+    }
+    if (total < min_w)
+        total = min_w;
+    if (total > max_w)
+        total = max_w;
+    return total;
+}
+
+static int rworkers_for_stores(const struct chunksrv *cs)
+{
+    return workers_for_stores(cs, CS_RWORKERS_MIN, CS_RWORKERS_MAX, CS_RWORKERS_MIN);
+}
+
+static int pworkers_for_stores(const struct chunksrv *cs)
+{
+    /* Nodes with 0 local chunk stores still start 2 minimal put workers (unused except for refusal paths). */
+    return workers_for_stores(cs, CS_PWORKERS_MIN, CS_PWORKERS_MAX, 2);
+}
+
+/* Under cs->pmu: schedule stream s onto the shared put worker pool if not already owned or queued. */
+static void put_stream_sched_locked(struct chunksrv *cs, struct cs_put_stream *s)
+{
+    if (s->busy || s->in_runq)
+        return;
+    s->rnext = NULL;
+    if (cs->prun_t)
+        cs->prun_t->rnext = s;
+    else
+        cs->prun_h = s;
+    cs->prun_t = s;
+    s->in_runq = true;
+    pthread_cond_signal(&cs->pcv);
+}
+
+/* Under cs->pmu: unpause peer link once both queued bytes and inflight stream window drop below thresholds. */
+static void put_lctx_maybe_unpause_locked(struct cs_lctx *x)
+{
+    if (x->paused && x->bytes < CS_PUT_QUEUE_BYTES / 2 && x->inflight < CS_PEER_PUT_WINDOW) {
+        plink_pause(x->paused, 0);
+        x->paused = NULL;
     }
 }
 
-static void *put_main(void *arg)
+static void *put_worker_main(void *arg)
 {
-    struct cs_lctx *x = arg;
-    pthread_mutex_lock(&x->mu);
+    struct chunksrv *cs = arg;
+    pthread_mutex_lock(&cs->pmu);
     for (;;) {
-        while (!x->h && !x->stop)
-            pthread_cond_wait(&x->cv, &x->mu);
-        if (x->stop)
+        while (!cs->prun_h && !atomic_load_explicit(&cs->closing, memory_order_acquire))
+            pthread_cond_wait(&cs->pcv, &cs->pmu);
+        if (atomic_load_explicit(&cs->closing, memory_order_acquire))
             break;
-        struct cs_bjob *j = x->h;
-        x->h = j->next;
-        if (!x->h)
-            x->t = NULL;
-        x->bytes -= j->n;
-        if (x->paused && x->bytes < CS_PUT_QUEUE_BYTES / 2) {
-            plink_pause(x->paused, 0);
-            x->paused = NULL;
+        struct cs_put_stream *s = cs->prun_h;
+        cs->prun_h = s->rnext;
+        if (!cs->prun_h)
+            cs->prun_t = NULL;
+        s->rnext = NULL;
+        s->in_runq = false;
+        s->busy = true;
+
+        for (;;) {
+            if (atomic_load_explicit(&cs->closing, memory_order_acquire)) {
+                s->busy = false;
+                pthread_mutex_unlock(&cs->pmu);
+                return NULL;
+            }
+            struct cs_bjob *j = s->h;
+            if (j) {
+                s->h = j->next;
+                if (!s->h)
+                    s->t = NULL;
+                struct cs_lctx *x = s->lctx;
+                x->bytes -= j->n;
+                put_lctx_maybe_unpause_locked(x);
+                pthread_mutex_unlock(&cs->pmu);
+
+                if (j->kind == BJ_OPEN) {
+                    if (s->put) {
+                        chunksrv_put_end(s->put, PL_E_DOWN);
+                        s->put = NULL;
+                    }
+                    if (chunksrv_put_begin(cs, x->peer, j->file, j->p, j->n, j->total, reply_put, x, &s->put) != 0)
+                        atomic_store_explicit(&s->refused, true, memory_order_release);
+                } else if (j->kind == BJ_DATA) {
+                    if (s->put && chunksrv_put_data(s->put, j->off, j->p, j->n) != 0)
+                        atomic_store_explicit(&s->refused, true, memory_order_release);
+                }
+                free(j);
+                pthread_mutex_lock(&cs->pmu);
+                continue;
+            }
+            if (s->eof) {
+                struct cs_put *put = s->put;
+                s->put = NULL;
+                int status = s->end_status;
+                struct cs_lctx *x = s->lctx;
+                pthread_mutex_unlock(&cs->pmu);
+
+                if (put)
+                    chunksrv_put_end(put, status);
+
+                pthread_mutex_lock(&cs->pmu);
+                for (struct cs_put_stream **pp = &x->streams; *pp; pp = &(*pp)->lnext) {
+                    if (*pp == s) {
+                        *pp = s->lnext;
+                        break;
+                    }
+                }
+                if (x->inflight > 0)
+                    x->inflight--;
+                put_lctx_maybe_unpause_locked(x);
+                free(s);
+                break;
+            }
+            s->busy = false;
+            break;
         }
-        pthread_mutex_unlock(&x->mu);
-        put_run(x, j);
-        free(j);
-        pthread_mutex_lock(&x->mu);
     }
-    pthread_mutex_unlock(&x->mu);
+    pthread_mutex_unlock(&cs->pmu);
     return NULL;
 }
 
-/* The peer's put queue, made (with its thread) at the peer's first CHUNKB link; kept for the server's life. */
+/* The peer's CHUNKB state, created on the peer's first CHUNKB link and kept for the server's life. */
 static struct cs_lctx *lctx_of(struct chunksrv *cs, struct plink *l)
 {
     struct cs_lctx *x = plink_arg(l);
@@ -2814,77 +2972,113 @@ static struct cs_lctx *lctx_of(struct chunksrv *cs, struct plink *l)
     if (!x && (x = calloc(1, sizeof *x)) != NULL) {
         x->cs = cs;
         x->peer = peer;
-        pthread_mutex_init(&x->mu, NULL);
-        pthread_cond_init(&x->cv, NULL);
-        x->started = pthread_create(&x->thr, NULL, put_main, x) == 0;
         x->next = cs->lctx;
         cs->lctx = x;
     }
     pthread_mutex_unlock(&cs->cmu);
-    if (x && !x->started)
-        return NULL;
     if (x)
         plink_set_arg(l, x);
     return x;
-}
-
-static int b_push(struct plink *l, int kind, int status, uint64_t file, uint64_t off, uint64_t total, const void *p,
-                  size_t n)
-{
-    struct cs_lctx *x = plink_arg(l);
-    if (!x)
-        return -1;
-    struct cs_bjob *j = malloc(sizeof *j + n);
-    if (!j)
-        return -1;
-    *j = (struct cs_bjob){.kind = kind, .status = status, .file = file, .off = off, .total = total, .n = n};
-    if (n)
-        memcpy(j->p, p, n);
-    pthread_mutex_lock(&x->mu);
-    if (x->t)
-        x->t->next = j;
-    else
-        x->h = j;
-    x->t = j;
-    x->bytes += n;
-    if (!x->paused && x->bytes > CS_PUT_QUEUE_BYTES) {
-        x->paused = l;
-        plink_pause(l, 1);
-    }
-    pthread_cond_signal(&x->cv);
-    pthread_mutex_unlock(&x->mu);
-    return 0;
 }
 
 static int b_open(void *arg, struct plink *l, uint64_t file, const void *meta, size_t meta_len, uint64_t total,
                   uint64_t *resume, int *prefix_fd)
 {
     struct chunksrv *cs = arg;
+    if (atomic_load_explicit(&cs->closing, memory_order_acquire))
+        return -1;
     struct cs_lctx *x = plink_kind(l) == PL_KIND_CHUNKB ? lctx_of(cs, l) : NULL;
     if (!x || meta_len > PL_META_MAX)
         return -1;
+    struct cs_put_stream *s = calloc(1, sizeof *s);
+    struct cs_bjob *j = s ? malloc(sizeof *j + meta_len) : NULL;
+    if (!s || !j) {
+        free(s);
+        free(j);
+        return -1;
+    }
+    s->lctx = x;
+    s->file = file;
+    *j = (struct cs_bjob){.kind = BJ_OPEN, .file = file, .total = total, .n = meta_len};
+    if (meta_len)
+        memcpy(j->p, meta, meta_len);
+
+    pthread_mutex_lock(&cs->pmu);
+    if (x->rx_stream) { /* previous file ended without b_end: abort it cleanly */
+        struct cs_put_stream *prev = x->rx_stream;
+        x->rx_stream = NULL;
+        prev->eof = true;
+        prev->end_status = PL_E_DOWN;
+        put_stream_sched_locked(cs, prev);
+    }
+    s->lnext = x->streams;
+    x->streams = s;
+    x->rx_stream = s;
+    x->inflight++;
+    s->h = s->t = j;
+    x->bytes += meta_len;
+    if (!x->paused && (x->bytes > CS_PUT_QUEUE_BYTES || x->inflight >= CS_PEER_PUT_WINDOW)) {
+        x->paused = l;
+        plink_pause(l, 1);
+    }
+    put_stream_sched_locked(cs, s);
+    pthread_mutex_unlock(&cs->pmu);
+
     *resume = 0;
     *prefix_fd = -1;
-    return b_push(l, BJ_OPEN, 0, file, 0, total, meta, meta_len);
+    return 0;
 }
 
 static int b_data(void *arg, struct plink *l, uint64_t file, uint64_t off, const void *p, size_t n)
 {
-    (void)arg;
+    struct chunksrv *cs = arg;
     struct cs_lctx *x = plink_arg(l);
-    if (!x || atomic_load(&x->refused) == file + 1) /* answered already: the sender stops sending */
+    if (!x || atomic_load_explicit(&cs->closing, memory_order_acquire))
         return -1;
-    return b_push(l, BJ_DATA, 0, file, off, 0, p, n);
+    struct cs_bjob *j = malloc(sizeof *j + n);
+    if (!j)
+        return -1;
+    *j = (struct cs_bjob){.kind = BJ_DATA, .file = file, .off = off, .n = n};
+    if (n)
+        memcpy(j->p, p, n);
+
+    pthread_mutex_lock(&cs->pmu);
+    struct cs_put_stream *s = x->rx_stream;
+    if (!s || s->file != file || atomic_load_explicit(&s->refused, memory_order_acquire)) {
+        pthread_mutex_unlock(&cs->pmu);
+        free(j);
+        return -1;
+    }
+    if (s->t)
+        s->t->next = j;
+    else
+        s->h = j;
+    s->t = j;
+    x->bytes += n;
+    if (!x->paused && (x->bytes > CS_PUT_QUEUE_BYTES || x->inflight >= CS_PEER_PUT_WINDOW)) {
+        x->paused = l;
+        plink_pause(l, 1);
+    }
+    put_stream_sched_locked(cs, s);
+    pthread_mutex_unlock(&cs->pmu);
+    return 0;
 }
 
 static void b_end(void *arg, struct plink *l, uint64_t file, int status)
 {
-    (void)arg;
-    if (b_push(l, BJ_END, status, file, 0, 0, NULL, 0) != 0) {
-        struct cs_lctx *x = plink_arg(l);
-        if (x) /* no memory for the job: the put is never answered, the sender times out */
-            atomic_store(&x->refused, file + 1);
+    struct chunksrv *cs = arg;
+    struct cs_lctx *x = plink_arg(l);
+    if (!x)
+        return;
+    pthread_mutex_lock(&cs->pmu);
+    struct cs_put_stream *s = x->rx_stream;
+    if (s && s->file == file) {
+        x->rx_stream = NULL;
+        s->eof = true;
+        s->end_status = status;
+        put_stream_sched_locked(cs, s);
     }
+    pthread_mutex_unlock(&cs->pmu);
 }
 
 int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
@@ -2894,17 +3088,20 @@ int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
     atomic_store_explicit(&cs->closing, false, memory_order_release);
     cs->nspools = cs->n > 0 ? cs->n : 0;
     cs->nworkers = cfg->workers > 0 ? cfg->workers : (cs->nspools > 0 ? 2 : 4);
-    cs->nrworkers = 2;
+    cs->nrworkers = rworkers_for_stores(cs);
+    cs->npworkers = pworkers_for_stores(cs);
     cs->workers = calloc((size_t)cs->nworkers, sizeof *cs->workers);
     cs->rworkers = calloc((size_t)cs->nrworkers, sizeof *cs->rworkers);
+    cs->pworkers = calloc((size_t)cs->npworkers, sizeof *cs->pworkers);
     cs->spools = cs->nspools > 0 ? calloc((size_t)cs->nspools, sizeof *cs->spools) : NULL;
-    if (!cs->workers || !cs->rworkers || (cs->nspools > 0 && !cs->spools)) {
+    if (!cs->workers || !cs->rworkers || !cs->pworkers || (cs->nspools > 0 && !cs->spools)) {
         free(cs->workers);
         free(cs->rworkers);
+        free(cs->pworkers);
         free(cs->spools);
-        cs->workers = cs->rworkers = NULL;
+        cs->workers = cs->rworkers = cs->pworkers = NULL;
         cs->spools = NULL;
-        cs->nworkers = cs->nrworkers = cs->nspools = 0;
+        cs->nworkers = cs->nrworkers = cs->npworkers = cs->nspools = 0;
         return -1;
     }
     for (int s = 0; s < cs->nspools; s++) {
@@ -2916,7 +3113,7 @@ int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
         pthread_mutex_init(&cs->spools[s].mu, NULL);
         pthread_cond_init(&cs->spools[s].cv, NULL);
     }
-    int started = 0, rstarted = 0;
+    int started = 0, rstarted = 0, pstarted = 0;
     bool spools_ok = true;
     for (; started < cs->nworkers; started++)
         if (pthread_create(&cs->workers[started], NULL, worker_main, cs) != 0)
@@ -2924,7 +3121,12 @@ int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
     for (; started == cs->nworkers && rstarted < cs->nrworkers; rstarted++)
         if (pthread_create(&cs->rworkers[rstarted], NULL, rworker_main, cs) != 0)
             break;
-    for (int s = 0; started == cs->nworkers && rstarted == cs->nrworkers && spools_ok && s < cs->nspools; s++) {
+    for (; started == cs->nworkers && rstarted == cs->nrworkers && pstarted < cs->npworkers; pstarted++)
+        if (pthread_create(&cs->pworkers[pstarted], NULL, put_worker_main, cs) != 0)
+            break;
+    for (int s = 0; started == cs->nworkers && rstarted == cs->nrworkers && pstarted == cs->npworkers && spools_ok &&
+                    s < cs->nspools;
+         s++) {
         for (int w = 0; w < cs->spools[s].target_workers; w++) {
             if (pthread_create(&cs->spools[s].workers[w], NULL, spool_worker_main, &cs->spools[s]) != 0) {
                 spools_ok = false;
@@ -2941,10 +3143,13 @@ int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
     memcpy(pc.self.uuid, cfg->uuid, 16);
     memcpy(pc.self.ident, cfg->ident, 16);
     snprintf(pc.advertise, sizeof pc.advertise, "%s", cfg->advertise);
-    cs->pl = (started == cs->nworkers && rstarted == cs->nrworkers && spools_ok) ? peerlink_new(&pc) : NULL;
+    cs->pl = (started == cs->nworkers && rstarted == cs->nrworkers && pstarted == cs->npworkers && spools_ok)
+                 ? peerlink_new(&pc)
+                 : NULL;
     if (!cs->pl) {
         cs->nworkers = started;
         cs->nrworkers = rstarted;
+        cs->npworkers = pstarted;
         cs->listening = true;
         chunksrv_unlisten(cs);
         return -1;
@@ -2972,6 +3177,9 @@ void chunksrv_unlisten(struct chunksrv *cs)
     pthread_mutex_unlock(&cs->rqmu);
     pthread_cond_broadcast(&cs->qcv);
     pthread_mutex_unlock(&cs->qmu);
+    pthread_mutex_lock(&cs->pmu);
+    pthread_cond_broadcast(&cs->pcv);
+    pthread_mutex_unlock(&cs->pmu);
     for (int s = 0; s < cs->nspools; s++) {
         pthread_mutex_lock(&cs->spools[s].mu);
         pthread_cond_broadcast(&cs->spools[s].cv);
@@ -3003,19 +3211,18 @@ void chunksrv_unlisten(struct chunksrv *cs)
     if (any_stalled_spool) {
         /* Detached workers stuck on a hung disk still hold pointers to cs, cs->be, cs->spools, and cs->pl: leave them
          * alive for process exit so a disk returning mid-SIGTERM never triggers a use-after-free. */
+        for (int i = 0; i < cs->npworkers; i++)
+            pthread_detach(cs->pworkers[i]);
+        cs->npworkers = 0;
         cs->leaked_stalled = true;
         cs->listening = false;
         return;
     }
-    for (struct cs_lctx *x = cs->lctx; x; x = x->next) { /* their answers go out on the links: stopped first */
-        pthread_mutex_lock(&x->mu);
-        x->stop = true;
-        pthread_cond_signal(&x->cv);
-        pthread_mutex_unlock(&x->mu);
-        if (x->started)
-            pthread_join(x->thr, NULL);
-        x->started = false;
-    }
+    for (int i = 0; i < cs->npworkers; i++) /* their answers go out on the links: stopped before peerlink_free */
+        pthread_join(cs->pworkers[i], NULL);
+    free(cs->pworkers);
+    cs->pworkers = NULL;
+    cs->npworkers = 0;
     if (cs->pl) /* the link threads end: nothing queues or calls back any more */
         peerlink_free(cs->pl);
     cs->pl = NULL;
@@ -3053,16 +3260,19 @@ void chunksrv_unlisten(struct chunksrv *cs)
     free(cs->rpaused);
     cs->rpaused = NULL;
     cs->nrpaused = cs->crpaused = 0;
+    cs->prun_h = cs->prun_t = NULL;
     for (struct cs_lctx *x = cs->lctx, *nx; x; x = nx) { /* after the links: nothing queues any more */
         nx = x->next;
-        for (struct cs_bjob *j = x->h, *jn; j; j = jn) {
-            jn = j->next;
-            free(j);
+        for (struct cs_put_stream *s = x->streams, *sn; s; s = sn) {
+            sn = s->lnext;
+            for (struct cs_bjob *j = s->h, *jn; j; j = jn) {
+                jn = j->next;
+                free(j);
+            }
+            if (s->put)
+                chunksrv_put_end(s->put, PL_E_CLOSED);
+            free(s);
         }
-        if (x->cur)
-            chunksrv_put_end(x->cur, PL_E_CLOSED);
-        pthread_mutex_destroy(&x->mu);
-        pthread_cond_destroy(&x->cv);
         free(x);
     }
     cs->lctx = NULL;

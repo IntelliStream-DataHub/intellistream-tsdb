@@ -32,7 +32,8 @@ enum pace_dir {
 #define PACE_RATE_UNLIMITED UINT64_MAX
 #define PACE_REFUSED UINT64_MAX /* returned by pace_take / pace_try_take when a balance job yields to a rebuild */
 
-#define PACE_DEFAULT_REBUILD_BYTES_S (200ull << 20) /* 200 MiB/s */
+#define PACE_DEFAULT_REBUILD_BYTES_S (200ull << 20) /* 200 MiB/s per disk */
+#define PACE_STORES_MAX 64                          /* max per-store token buckets per direction */
 
 /* Margin classes for per-class paced byte counters (docs/metrics.md). */
 enum pace_class {
@@ -61,6 +62,13 @@ struct pace_stats {
 /* Configure node-wide rebuild and balance rates (thread-safe). */
 void pace_configure(const struct pace_cfg *cfg);
 
+/* Opt-in multi-disk scaling for node-wide directional pacing (>= 1; clamped to [1, PACE_STORES_MAX], default 1).
+ * Callers that pair this with per-store buckets (`pace_*_store*`, which enforce the single-disk `rebuild_mb_s`
+ * rate independently on each store) can scale aggregate node throughput by `ndisks` without letting a single disk
+ * exceed `rebuild_mb_s`. When left at the default 1, node-wide pacing matches the documented per-server limit. */
+void pace_set_disk_count(int ndisks);
+int pace_get_disk_count(void);
+
 /* Update the p99 load-halving signal (1 while 1-min p99 > 2x 1-hr median, else 0). */
 void pace_set_p99_halved(int halved);
 
@@ -86,6 +94,14 @@ uint64_t pace_take(enum pace_dir dir, uint64_t bytes, int margin);
 /* Like pace_take, but caps blocking to `max_wait_ns` (0 = unbounded) so link I/O callbacks never stall past dead_ms.
  * If the cap is reached, charges `bytes` to the virtual clock and returns the elapsed nanoseconds waited. */
 uint64_t pace_take_capped(enum pace_dir dir, uint64_t bytes, int margin, uint64_t max_wait_ns);
+
+/* Per-store token bucket operations for disk-local rebuild/balance I/O (`store_idx` in [0, PACE_STORES_MAX);
+ * out-of-range falls back to the node-wide bucket). Each store has an independent virtual-time token bucket at the
+ * single-disk rate (margin 0 unlimited, margin 1 4x rebuild_mb_s, margin >= 2 rebuild_mb_s, balance balance_mb_s;
+ * halved on p99 load except margin 0), inheriting the direction's active margin and rebuild-over-balance refusal. */
+uint64_t pace_try_take_store(enum pace_dir dir, int store_idx, uint64_t bytes, int margin);
+uint64_t pace_take_store(enum pace_dir dir, int store_idx, uint64_t bytes, int margin);
+uint64_t pace_take_store_capped(enum pace_dir dir, int store_idx, uint64_t bytes, int margin, uint64_t max_wait_ns);
 
 /* Peerlink rate-hook adapter (pl_pace_fn signature): delegates PL_KIND_SNAP / PL_KIND_CHUNKR sends to PACE_SEND. */
 uint64_t pace_peerlink_send(void *arg, int kind, size_t n);

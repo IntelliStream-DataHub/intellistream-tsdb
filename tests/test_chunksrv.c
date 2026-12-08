@@ -2981,6 +2981,261 @@ static void test_rdcache(void)
     printf("  rdcache: hits, DEL/DEL_REL/replace/store invalidation, LRU eviction (300->256), 0 leaked FDs\n");
 }
 
+struct par_put_arg {
+    struct chunksrv *a;
+    const char *dir;
+    cdata c;
+    int rc;
+};
+
+static void *par_put_thr(void *arg)
+{
+    struct par_put_arg *pa = arg;
+    int fd = chunksrv_stage(pa->dir, &pa->c.m.g, pa->c.m.pos, pa->c.cells, pa->c.sums);
+    if (fd < 0) {
+        pa->rc = fd;
+        return NULL;
+    }
+    pa->rc = chunksrv_put_remote(pa->a, 2, &pa->c.m, fd, 0, cs_sums_hash(pa->c.sums, pa->c.ncells), 10000);
+    close(fd);
+    return NULL;
+}
+
+struct par_rd_pace_ctx {
+    long delay_ms;
+    _Atomic int cur;
+    _Atomic int peak;
+};
+
+static void par_chunkr_pace_delay(void *arg, uint32_t volume, size_t bytes)
+{
+    (void)volume;
+    (void)bytes;
+    struct par_rd_pace_ctx *ctx = arg;
+    int cur = atomic_fetch_add_explicit(&ctx->cur, 1, memory_order_relaxed) + 1;
+    int prev = atomic_load_explicit(&ctx->peak, memory_order_relaxed);
+    while (cur > prev &&
+           !atomic_compare_exchange_weak_explicit(&ctx->peak, &prev, cur, memory_order_relaxed, memory_order_relaxed))
+        ;
+    nanosleep(&(struct timespec){ctx->delay_ms / 1000, (long)(ctx->delay_ms % 1000) * 1000000L}, NULL);
+    atomic_fetch_sub_explicit(&ctx->cur, 1, memory_order_relaxed);
+}
+
+struct par_rd_arg {
+    struct chunksrv *a;
+    const cdata *c;
+    int rc;
+};
+
+static void *par_rd_thr(void *arg)
+{
+    struct par_rd_arg *ra = arg;
+    struct cs_req req;
+    req_of(&req, CS_OP_READ, ra->c, ra->c->m.epoch);
+    req.off = 0;
+    req.len = (uint32_t)ra->c->len;
+    int32_t prc = -1;
+    uint8_t *body = NULL;
+    size_t bl = 0;
+    int rc = chunksrv_call_kind(ra->a, 2, PL_KIND_CHUNKR, &req, 10000, &prc, &body, &bl);
+    if (rc != 0 || prc != 0 || bl != ra->c->len || memcmp(body, ra->c->cells, ra->c->len) != 0)
+        ra->rc = -1;
+    else
+        ra->rc = 0;
+    free(body);
+    return NULL;
+}
+
+/* P0.4: rebuild worker pool (nrworkers) & remote put pool (pworkers) scale with stores and drive multi-QD I/O. */
+static void test_rebuild_and_parallel_puts(void)
+{
+    char d[PATH_MAX], p[4][PATH_MAX + 32], err[256];
+    fresh("parput", d, sizeof d);
+    const char *paths[4];
+    for (int i = 0; i < 4; i++) {
+        mkstore(d, i, 2, true, p[i], sizeof p[i]);
+        paths[i] = p[i];
+    }
+    struct chunksrv *b = chunksrv_open(paths, 4, err, sizeof err);
+    struct chunksrv *a = chunksrv_open(NULL, 0, err, sizeof err);
+    CHECK(a && b);
+    if (!a || !b)
+        return;
+
+    int classes[4] = {DISK_CLASS_HDD, DISK_CLASS_HDD, DISK_CLASS_NVME, DISK_CLASS_NVME};
+    chunksrv_set_store_classes(b, classes, 4);
+
+    static const uint8_t secret[32] = {11};
+    struct chunksrv_net_cfg ca = {.self_id = 1, .secret = secret, .secret_len = sizeof secret};
+    memcpy(ca.uuid, CLUSTER, 16);
+    struct chunksrv_net_cfg cb = ca;
+    cb.self_id = 2;
+    ca.ident[0] = 1, cb.ident[0] = 2;
+    CHECK(chunksrv_listen(a, &ca) == 0 && chunksrv_listen(b, &cb) == 0);
+
+    /* 2 HDD (2 each) + 2 NVMe (4 each) -> 12 rebuild read workers and 12 remote put workers. */
+    CHECK(chunksrv_rworkers(b) == 12);
+    CHECK(chunksrv_pworkers(b) == 12);
+    CHECK(chunksrv_rworkers(a) == 2);
+    CHECK(chunksrv_pworkers(a) == 2);
+
+    int pa = peerlink_listen(chunksrv_peerlink(a), 0), pb = peerlink_listen(chunksrv_peerlink(b), 0);
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pb);
+    CHECK(chunksrv_set_peer(a, 2, addr) == 0);
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pa);
+    CHECK(chunksrv_set_peer(b, 1, addr) == 0);
+
+    /* Wait for links to come up. */
+    struct cs_req er = {.op = CS_OP_EPOCH, .volume = 1, .epoch = 1};
+    int32_t erc = -1;
+    uint8_t *eb = NULL;
+    size_t ebl = 0;
+    CHECK(chunksrv_call(a, 2, &er, 10000, &erc, &eb, &ebl) == 0 && erc == 0);
+    free(eb);
+    struct plink *lb = peerlink_find(chunksrv_peerlink(a), 2, PL_KIND_CHUNKB);
+    for (int i = 0; i < 500 && !(lb && plink_up(lb)); i++) {
+        nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+        lb = peerlink_find(chunksrv_peerlink(a), 2, PL_KIND_CHUNKB);
+    }
+    CHECK(lb && plink_up(lb));
+
+    /* Launch 8 concurrent remote puts with a 250 ms per-put delay on server b.
+     * Single-threaded put_main (QD=1) would take >= 2000 ms; parallel pworkers complete all 8 concurrently. */
+    enum { NPAR = 8 };
+    struct par_put_arg args[NPAR];
+    pthread_t thrs[NPAR];
+    for (int i = 0; i < NPAR; i++) {
+        memset(&args[i], 0, sizeof args[i]);
+        args[i].a = a;
+        args[i].dir = d;
+        cdata_make(&args[i].c, 5, (unsigned)(i % 4), 4096, 4096 * 4, (uint64_t)(500 + i));
+    }
+    atomic_store_explicit(&chunksrv_test_put_delay_peak, 0, memory_order_relaxed);
+    chunksrv_test_put_delay_ms = 250;
+    for (int i = 0; i < NPAR; i++)
+        CHECK(pthread_create(&thrs[i], NULL, par_put_thr, &args[i]) == 0);
+    for (int i = 0; i < NPAR; i++)
+        pthread_join(thrs[i], NULL);
+    chunksrv_test_put_delay_ms = 0;
+    int put_peak = atomic_load_explicit(&chunksrv_test_put_delay_peak, memory_order_relaxed);
+    for (int i = 0; i < NPAR; i++)
+        CHECK(args[i].rc == 0);
+    CHECK(put_peak >= 4);
+
+    /* Launch 8 concurrent PL_KIND_CHUNKR rebuild reads with a 150 ms pace delay on server b.
+     * With old nrworkers=2, peak concurrency could never exceed 2; with nrworkers=12, >= 4 overlap concurrently. */
+    struct par_rd_pace_ctx rctx = {.delay_ms = 150, .cur = 0, .peak = 0};
+    chunksrv_set_read_pacer(b, par_chunkr_pace_delay, &rctx);
+    struct par_rd_arg rargs[NPAR];
+    for (int i = 0; i < NPAR; i++) {
+        rargs[i] = (struct par_rd_arg){.a = a, .c = &args[i].c, .rc = -1};
+        CHECK(pthread_create(&thrs[i], NULL, par_rd_thr, &rargs[i]) == 0);
+    }
+    for (int i = 0; i < NPAR; i++)
+        pthread_join(thrs[i], NULL);
+    chunksrv_set_read_pacer(b, NULL, NULL);
+    int rd_peak = atomic_load_explicit(&rctx.peak, memory_order_relaxed);
+    for (int i = 0; i < NPAR; i++) {
+        CHECK(rargs[i].rc == 0);
+        cdata_free(&args[i].c);
+    }
+    CHECK(rd_peak >= 4);
+
+    chunksrv_close(a);
+    chunksrv_close(b);
+    printf("  parallel_puts_and_rebuild: 8 puts peak_conc=%d, 8 CHUNKR reads peak_conc=%d "
+           "(rworkers=12, pworkers=12)\n",
+           put_peak, rd_peak);
+}
+
+/* P1.3: per-store scrub put-burst isolation: an active put burst on store 0 does NOT stall scrubbing on store 1. */
+static void test_scrub_pause_per_store(void)
+{
+    char d[PATH_MAX], p0[PATH_MAX + 32], p1[PATH_MAX + 32];
+    fresh("scrubiso", d, sizeof d);
+    snprintf(p0, sizeof p0, "%s/st0", d);
+    snprintf(p1, sizeof p1, "%s/st1", d);
+    CHECK(chunk_store_init(p0, NULL, NULL) == 0);
+    CHECK(chunk_store_init(p1, NULL, NULL) == 0);
+    const char *paths[2] = {p0, p1};
+    char err[256];
+    struct chunksrv *cs = chunksrv_open(paths, 2, err, sizeof err);
+    CHECK(cs != NULL);
+    if (!cs)
+        return;
+
+    /* Put 4 chunks into store 0 and 4 chunks into store 1. */
+    chunk_backend *be = chunksrv_backend(cs);
+    for (int s = 0; s < 2; s++) {
+        chunk_store *st = chunk_be_store(be, s);
+        CHECK(st != NULL);
+        for (int i = 0; i < 4; i++) {
+            cdata c;
+            cdata_make(&c, 1, 0, 4096, 2 * 4096 * 2, (uint64_t)(80 + s * 10 + i));
+            chunk_ident id = {.volume = c.m.volume, .pos = c.m.pos};
+            memcpy(id.vuuid, c.m.vuuid, 16);
+            memcpy(id.oid, c.m.oid, 16);
+            CHECK(chunk_store_put(st, &id, &c.m.g, 1, c.cells, c.sums) == 0);
+            cdata_free(&c);
+        }
+    }
+
+    /* Pick a chunk whose primary placement lands on store 0 and hold it in flight before starting scrub. */
+    cdata pc;
+    for (uint64_t seed = 200;; seed++) {
+        cdata_make(&pc, 2, 0, 4096, 2 * 4096 * 2, seed);
+        if (chunk_be_place(be, pc.m.oid, pc.m.pos) == 0)
+            break;
+        cdata_free(&pc);
+    }
+    uint8_t meta[CS_PUT_META_LEN];
+    cs_put_meta_encode(&pc.m, meta);
+    struct cap rcap = {0};
+    struct cs_put *put = NULL;
+    CHECK(chunksrv_put_begin(cs, 1, 1, meta, sizeof meta, cs_put_total(&pc.m), cap_reply, &rcap, &put) == 0);
+
+    struct chunksrv_scrub_cfg scfg = {
+        .scrub_days = 14,
+        .scrub_mb_s = 100,
+        .scrub_out_count = 8,
+        .pass_interval_ms = 60000,
+        .put_burst_conc = 1,
+    };
+    CHECK(chunksrv_scrub_start(cs, &scfg) == 0);
+
+    /* Store 1 MUST complete its full scrub pass while store 0 stays paused at 0 chunks! */
+    chunk_scrub_stats ss0 = {0}, ss1 = {0};
+    bool s1_done = false;
+    for (int t = 0; t < 600; t++) {
+        if (chunksrv_scrub_stats(cs, 1, &ss1) == 0 && ss1.passes_done >= 1 && ss1.chunks_total >= 4) {
+            s1_done = true;
+            break;
+        }
+        usleep(50000);
+    }
+    CHECK(s1_done);
+    CHECK(chunksrv_scrub_stats(cs, 0, &ss0) == 0 && ss0.chunks_total == 0);
+
+    /* Release the put on store 0: store 0 must now unpause and complete its pass over all 4 chunks. */
+    chunksrv_put_end(put, TSDB_ERR_IO);
+    free(rcap.body);
+    cdata_free(&pc);
+
+    bool s0_done = false;
+    for (int t = 0; t < 600; t++) {
+        if (chunksrv_scrub_stats(cs, 0, &ss0) == 0 && ss0.passes_done >= 1 && ss0.chunks_total >= 4) {
+            s0_done = true;
+            break;
+        }
+        usleep(50000);
+    }
+    CHECK(s0_done);
+    chunksrv_scrub_stop(cs);
+    chunksrv_close(cs);
+    printf("  scrub_pause_per_store: put burst on st0 kept st0 paused while st1 completed full pass\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *mutant = NULL, *base = "/tmp";
@@ -3067,6 +3322,8 @@ int main(int argc, char **argv)
     test_read_down_fastfail();
     test_spool_disk_classes();
     test_rdcache();
+    test_rebuild_and_parallel_puts();
+    test_scrub_pause_per_store();
 out:
     if (fails == 0) {
         char cmd[PATH_MAX + 16];

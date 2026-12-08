@@ -537,6 +537,84 @@ static void test_wal_sync_observer_and_headless_metrics(void)
            sum1 - sum0, ticks);
 }
 
+/* 9. Multi-disk node scaling (pace_set_disk_count) and per-store bucket independence (P0.4). */
+static void test_multidisk_and_per_store(void)
+{
+    reset_env();
+    CHECK(pace_get_disk_count() == 1, "default ndisks=%d", pace_get_disk_count());
+
+    const uint64_t rb = 4ull << 20; /* 4 MiB/s per disk */
+    const uint64_t bb = 2ull << 20; /* 2 MiB/s per disk */
+    pace_configure(&(struct pace_cfg){.rebuild_bytes_s = rb, .balance_bytes_s = bb});
+    pace_set_disk_count(8);
+    CHECK(pace_get_disk_count() == 8, "ndisks=%d want 8", pace_get_disk_count());
+
+    /* Node-wide effective rate scales by ndisks = 8 while preserving margin 0/1/2+ and p99 halving. */
+    struct pace_stats st;
+    uint64_t j2 = pace_job_begin_ex(PACE_SEND, 2, 0);
+    pace_stats(&st);
+    CHECK(st.rate_bytes_s[PACE_SEND] == rb * 8, "scaled margin-2 rate=%" PRIu64 " want %" PRIu64,
+          st.rate_bytes_s[PACE_SEND], rb * 8);
+
+    uint64_t j1 = pace_job_begin_ex(PACE_SEND, 1, 0);
+    pace_stats(&st);
+    if (active_mutant != PACE_MUT_FIFO)
+        CHECK(st.rate_bytes_s[PACE_SEND] == rb * 4 * 8, "scaled margin-1 rate=%" PRIu64 " want %" PRIu64,
+              st.rate_bytes_s[PACE_SEND], rb * 4 * 8);
+
+    pace_set_p99_halved(1);
+    pace_stats(&st);
+    if (active_mutant != PACE_MUT_NOHALVE && active_mutant != PACE_MUT_FIFO)
+        CHECK(st.rate_bytes_s[PACE_SEND] == (rb * 4 * 8) / 2, "scaled halved rate=%" PRIu64,
+              st.rate_bytes_s[PACE_SEND]);
+
+    uint64_t j0 = pace_job_begin_ex(PACE_SEND, 0, 0);
+    pace_stats(&st);
+    if (active_mutant != PACE_MUT_FIFO)
+        CHECK(st.rate_bytes_s[PACE_SEND] == PACE_RATE_UNLIMITED, "margin-0 not unlimited");
+
+    pace_set_p99_halved(0);
+    pace_job_end_ex(PACE_SEND, j0);
+    pace_job_end_ex(PACE_SEND, j1);
+    pace_job_end_ex(PACE_SEND, j2);
+
+    /* Per-store token buckets enforce single-disk rate independently per store without cross-store contention. */
+    uint64_t jr = pace_job_begin_ex(PACE_RECV, 2, 0);
+    /* Saturate store 0 with 2 MiB at single-disk 4 MiB/s -> ~450 ms debt on store 0. */
+    CHECK(pace_try_take_store(PACE_RECV, 0, 2ull << 20, 2) == 0, "store 0 initial burst");
+    uint64_t w0 = pace_try_take_store(PACE_RECV, 0, 64ull << 10, 2);
+    CHECK(w0 > 200000000ull, "store 0 should throttle at single-disk 4 MiB/s: w0=%" PRIu64, w0);
+
+    /* Store 1 is completely independent: 0 wait! */
+    CHECK(pace_try_take_store(PACE_RECV, 1, 256ull << 10, 2) == 0, "store 1 blocked by store 0");
+
+    /* Balance on store 2 yields while rebuild job jr is active on PACE_RECV. */
+    CHECK(pace_try_take_store(PACE_RECV, 2, 64ull << 10, PACE_MARGIN_BALANCE) == PACE_REFUSED,
+          "store 2 balance not refused during rebuild");
+
+    /* Adding a margin-0 job clears store 0's debt immediately. */
+    uint64_t je = pace_job_begin_ex(PACE_RECV, 0, 0);
+    if (active_mutant != PACE_MUT_FIFO)
+        CHECK(pace_try_take_store(PACE_RECV, 0, 1ull << 20, 2) == 0, "store 0 did not accelerate for margin 0");
+    pace_job_end_ex(PACE_RECV, je);
+    pace_job_end_ex(PACE_RECV, jr);
+
+    /* Balance on store 2 resumes once rebuild ends. */
+    CHECK(pace_take_store(PACE_RECV, 2, 64ull << 10, PACE_MARGIN_BALANCE) != PACE_REFUSED,
+          "store 2 balance still refused after rebuild");
+
+    /* pace_stats aggregates per-store taken bytes and refusals. */
+    pace_stats(&st);
+    CHECK(st.taken_bytes[PACE_RECV] >= (2ull << 20) + (256ull << 10) + (64ull << 10),
+          "aggregated recv taken_bytes=%" PRIu64, st.taken_bytes[PACE_RECV]);
+    CHECK(st.balance_refused[PACE_RECV] == 1, "aggregated balance_refused=%" PRIu64, st.balance_refused[PACE_RECV]);
+
+    /* pace_reset restores ndisks to 1. */
+    pace_reset();
+    CHECK(pace_get_disk_count() == 1, "reset ndisks=%d", pace_get_disk_count());
+    printf("  multidisk_and_per_store: ok\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *td = getenv("TMPDIR");
@@ -572,6 +650,7 @@ int main(int argc, char **argv)
     test_concurrency();
     test_recv_throttle_and_cap();
     test_wal_sync_observer_and_headless_metrics();
+    test_multidisk_and_per_store();
     pace_reset();
 
     if (failures) {

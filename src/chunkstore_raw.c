@@ -186,6 +186,12 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
 }
 int chunk_raw_sync(chunk_raw_store *rs) { (void)rs; return TSDB_ERR_INVALID; }
 int chunk_raw_sync_wseq(chunk_raw_store *rs, uint64_t wseq) { (void)rs; (void)wseq; return TSDB_ERR_INVALID; }
+int chunk_raw_del_chunk_checked(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
+                                const uint8_t *want_vuuid, uint64_t min_epoch, bool check_epoch)
+{
+    (void)rs; (void)volume; (void)oid; (void)pos; (void)want_vuuid; (void)min_epoch; (void)check_epoch;
+    return TSDB_ERR_INVALID;
+}
 int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos)
 {
     (void)rs; (void)volume; (void)oid; (void)pos;
@@ -552,6 +558,7 @@ typedef struct raw_cat_ent {
 #define RAW_META_MAX 320u /* longer than any META text */
 #define RAW_WBUF_POOL_MAX 8
 #define RAW_WBUF_POOL_CAP ((size_t)8u << 20) /* pool aligned buffers up to 8 MiB */
+#define RAW_CHUNK_STRIPES 64u                /* per-chunk stripe locks serializing put vs del on the same cid0 */
 
 struct chunk_raw_store {
     cs_device *dev;
@@ -565,6 +572,7 @@ struct chunk_raw_store {
     uint32_t block_size;
     char *path;
 
+    pthread_mutex_t chunk_mu[RAW_CHUNK_STRIPES]; /* serializes put & del on the same (vol, oid, pos) off st->mu */
     pthread_mutex_t cat_mu;
     raw_cat_ent *cat;
     size_t cat_cap;
@@ -1941,6 +1949,8 @@ int chunk_raw_open(const char *path, bool read_only, bool quiet, chunk_raw_accep
     rs->max_chunk_bytes = cs_max_chunk_bytes(dev);
     rs->block_size = cs_block_size(dev);
     rs->path = strdup(path);
+    for (size_t i = 0; i < RAW_CHUNK_STRIPES; i++)
+        pthread_mutex_init(&rs->chunk_mu[i], NULL);
     pthread_mutex_init(&rs->cat_mu, NULL);
     pthread_mutex_init(&rs->wbuf_mu, NULL);
     if (!rs->path) {
@@ -2183,6 +2193,8 @@ void chunk_raw_close(chunk_raw_store *rs)
         close(rs->lock_fd);
         rs->lock_fd = -1;
     }
+    for (size_t i = 0; i < RAW_CHUNK_STRIPES; i++)
+        pthread_mutex_destroy(&rs->chunk_mu[i]);
     pthread_mutex_destroy(&rs->cat_mu);
     for (int i = 0; i < rs->wbuf_n; i++)
         free(rs->wbuf_ptrs[i]);
@@ -2399,12 +2411,16 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
     if (rs->read_only)
         return TSDB_ERR_READONLY;
     cs_chunk_id cid0 = raw_data_id(volume, h->oid, h->pos, 0);
-    if (replace_only && !cs_exists(rs->dev, &cid0) && !raw_named(rs, volume, h->oid, h->pos))
-        return TSDB_ERR_NOTFOUND;
-
     uint32_t cap = rs->max_chunk_bytes;
     if (cap < CHUNK_HDR_BYTES)
         return TSDB_ERR_INVALID;
+
+    pthread_mutex_t *cmu = &rs->chunk_mu[(size_t)cid_hash(&cid0) & (RAW_CHUNK_STRIPES - 1u)];
+    pthread_mutex_lock(cmu);
+    if (replace_only && !cs_exists(rs->dev, &cid0) && !raw_named(rs, volume, h->oid, h->pos)) {
+        pthread_mutex_unlock(cmu);
+        return TSDB_ERR_NOTFOUND;
+    }
 
     if (img_len <= cap) {
         iso_hash ph;
@@ -2415,14 +2431,18 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
         }
         const void *arg = framed ? (const void *)(img - CS_REC_HDR_SIZE) : (const void *)img;
         iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, arg, (uint32_t)img_len, hp, true, framed, wseq_out);
-        if (rc != ISO_OK)
+        if (rc != ISO_OK) {
+            pthread_mutex_unlock(cmu);
             return map_iso_err(rc);
+        }
     } else {
         /* Write continuation pieces 1..np-1 first and sync them before committing piece 0 so
          * piece 0 never becomes visible with missing tail pieces after a crash. */
         uint64_t np64 = 1ull + ((uint64_t)img_len - 1ull) / cap;
-        if (np64 > 65536ull)
+        if (np64 > 65536ull) {
+            pthread_mutex_unlock(cmu);
             return TSDB_ERR_INVALID;
+        }
         uint32_t np = (uint32_t)np64;
         /* The pieces' ids do not depend on the write, so a rewrite (heal, repair put) of a chunk that is already there
          * replaces its pieces one by one. A refused or failed rewrite must not delete pieces then: they may be the
@@ -2442,18 +2462,22 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
                     cs_chunk_id qid = raw_data_id(volume, h->oid, h->pos, q);
                     (void)cs_delete(rs->dev, &qid);
                 }
+                pthread_mutex_unlock(cmu);
                 return map_iso_err(rc);
             }
         }
         iso_err ssrc = cs_sync(rs->dev, NULL);
-        if (ssrc != ISO_OK)
+        if (ssrc != ISO_OK) {
+            pthread_mutex_unlock(cmu);
             return map_iso_err(ssrc);
+        }
         iso_err rc = raw_repair_with_gc_ex(rs->dev, &cid0, img, cap, NULL, true, false, wseq_out);
         if (rc != ISO_OK) {
             for (uint32_t q = 1; q < np && !live; q++) {
                 cs_chunk_id qid = raw_data_id(volume, h->oid, h->pos, q);
                 (void)cs_delete(rs->dev, &qid);
             }
+            pthread_mutex_unlock(cmu);
             return map_iso_err(rc);
         }
     }
@@ -2471,6 +2495,7 @@ int chunk_raw_put_append(chunk_raw_store *rs, uint32_t volume, const chunk_hdr *
     pthread_mutex_lock(&rs->cat_mu);
     int crc = cat_put_locked(rs, &e);
     pthread_mutex_unlock(&rs->cat_mu);
+    pthread_mutex_unlock(cmu);
     return crc;
 }
 
@@ -2529,7 +2554,8 @@ static uint32_t raw_npieces(const chunk_raw_store *rs, uint64_t fsz)
     return np64 > 65536ull ? 65536u : (uint32_t)np64;
 }
 
-int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos)
+int chunk_raw_del_chunk_checked(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos,
+                                const uint8_t *want_vuuid, uint64_t min_epoch, bool check_epoch)
 {
     if (!rs || !rs->dev || pos >= CHUNK_POS_MAX)
         return TSDB_ERR_INVALID;
@@ -2537,16 +2563,52 @@ int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[
         return TSDB_ERR_READONLY;
 
     cs_chunk_id cid0 = raw_data_id(volume, oid, pos, 0);
+    pthread_mutex_t *cmu = &rs->chunk_mu[(size_t)cid_hash(&cid0) & (RAW_CHUNK_STRIPES - 1u)];
+    pthread_mutex_lock(cmu);
     /* Determine whether this chunk had continuation pieces before removing piece 0.
      * Piece 0 is always filled to exactly rs->max_chunk_bytes before piece 1 is created,
      * so info.len < rs->max_chunk_bytes proves npieces == 1 with zero disk reads. */
     uint32_t npieces = 1;
-    uint64_t cat_size = 0;
-    const bool named = chunk_raw_cat_lookup(rs, volume, oid, pos, NULL, NULL, &cat_size);
+    uint8_t cat_vuuid[16];
+    uint64_t cat_epoch = 0, cat_size = 0;
+    const bool named = chunk_raw_cat_lookup(rs, volume, oid, pos, cat_vuuid, &cat_epoch, &cat_size);
+    if (want_vuuid) {
+        if (named) {
+            if (memcmp(cat_vuuid, want_vuuid, 16) != 0) {
+                pthread_mutex_unlock(cmu);
+                return TSDB_ERR_NOTFOUND;
+            }
+            if (check_epoch && min_epoch < cat_epoch) {
+                pthread_mutex_unlock(cmu);
+                return CHUNK_ERR_FENCED;
+            }
+        } else {
+            chunk_hdr h;
+            int pr = chunk_raw_peek(rs, volume, oid, pos, &h, NULL, NULL);
+            if (pr == TSDB_ERR_NOTFOUND) {
+                pthread_mutex_unlock(cmu);
+                return TSDB_ERR_NOTFOUND;
+            }
+            if (pr == 0) {
+                if (memcmp(h.vuuid, want_vuuid, 16) != 0) {
+                    pthread_mutex_unlock(cmu);
+                    return TSDB_ERR_NOTFOUND;
+                }
+                if (check_epoch && min_epoch < h.epoch) {
+                    pthread_mutex_unlock(cmu);
+                    return CHUNK_ERR_FENCED;
+                }
+            }
+            /* pr == TSDB_ERR_CORRUPT or TSDB_ERR_IO: damaged header left out of catalog; allow tombstone delete
+             * because volume fence was checked and an eternal IO error would block MK_GC of sibling positions. */
+        }
+    }
     cs_chunk_info info;
     iso_err src = cs_stat_chunk(rs->dev, &cid0, &info);
-    if (src == ISO_ERR_NOTFOUND && !named)
+    if (src == ISO_ERR_NOTFOUND && !named) {
+        pthread_mutex_unlock(cmu);
         return TSDB_ERR_NOTFOUND;
+    }
     if (src != ISO_OK) {
         /* A record whose header is damaged or unreadable is still there: NOTFOUND would count as deleted (MK_GC_DONE)
          * with the chunk listed and readable. Take the piece count from the catalog and write the tombstone, which
@@ -2590,6 +2652,7 @@ int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[
     if (rc != ISO_OK) {
         if (had)
             cat_untake(rs, &taken);
+        pthread_mutex_unlock(cmu);
         return map_iso_err(rc);
     }
 
@@ -2604,12 +2667,19 @@ int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[
         /* piece 0 was not there to delete, so the tail is all this call did: not done */
         if (had)
             cat_untake(rs, &taken);
+        pthread_mutex_unlock(cmu);
         return map_iso_err(first);
     }
+    pthread_mutex_unlock(cmu);
 
     if (rs->gc_started && cs_gc_needed_nowait(rs->dev))
         cs_gc_kick(rs->dev);
     return 0;
+}
+
+int chunk_raw_del_chunk(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16], unsigned pos)
+{
+    return chunk_raw_del_chunk_checked(rs, volume, oid, pos, NULL, 0, false);
 }
 
 /* ---------------------------------------------------------------- read / peek / stat */
@@ -2657,6 +2727,8 @@ int chunk_raw_rd_open(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
         return TSDB_ERR_INVALID;
 
     cs_chunk_id cid0 = raw_data_id(volume, oid, pos, 0);
+    int attempts = 0;
+retry:;
     uint8_t hb[CHUNK_HDR_BYTES];
     cs_chunk_info info;
     iso_err irc = cs_read_range_direct(rs->dev, &cid0, 0, CHUNK_HDR_BYTES, hb, &info);
@@ -2702,8 +2774,23 @@ int chunk_raw_rd_open(chunk_raw_store *rs, uint32_t volume, const uint8_t oid[16
                             CHUNK_HDR_BYTES + h.chunk_len, tail, tl, real_io);
     if (rc == TSDB_ERR_NOTFOUND) /* gone since the header was read: deleted, or dropped by the collector as damaged */
         rc = raw_notfound(rs, volume, oid, pos);
-    if (rc == 0 && chunk_ftr_check(hb, tail, nc, tail + 8 * nc) != 0)
-        rc = TSDB_ERR_CORRUPT;
+    if (rc == 0 && chunk_ftr_check(hb, tail, nc, tail + 8 * nc) != 0) {
+        /* A concurrent overwrite at a newer epoch replaces cid0 at a different device block between reading hb and
+         * reading tail (unlike a filesystem openat FD which pins one inode). If cid0 moved to a new block, retry
+         * so both hb and tail come from the same record; if cid0 was deleted in between, raw_notfound distinguishes
+         * deletion (NOTFOUND) from a GC drop of a damaged chunk (CORRUPT). A damaged record at info.block stays CORRUPT. */
+        cs_chunk_info now_info;
+        iso_err ssrc = cs_stat_chunk(rs->dev, &cid0, &now_info);
+        if (ssrc == ISO_ERR_NOTFOUND) {
+            rc = raw_notfound(rs, volume, oid, pos);
+        } else if (attempts < 4 && ssrc == ISO_OK && now_info.block != info.block) {
+            free(tail);
+            attempts++;
+            goto retry;
+        } else {
+            rc = TSDB_ERR_CORRUPT;
+        }
+    }
     if (rc != 0) {
         free(tail);
         return rc;

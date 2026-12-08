@@ -1663,6 +1663,70 @@ static void test_degraded_backend(void)
     printf("  a backend opened with a store down: placement keeps its index, puts there are UNAVAILABLE, a named store must open\n");
 }
 
+/* P1.3: chunk_be_loc hash table stays strictly bounded (<= 262144 slots / ~8 MiB) under hundreds of thousands of
+ * off-primary entries, preserves hot entries via second-chance CLOCK, and falls back cleanly on evicted hints. */
+static void test_loc_cache_bound(void)
+{
+    fx f;
+    fx_make(&f, "fx-locbound", 2, 2, 1, 64, 64 * 4, 2);
+
+    /* Put one real chunk off-primary (on store != chunk_be_place) so we can verify fallback read after eviction. */
+    chunk_ident real_id = {.volume = f.vol, .pos = 0};
+    memcpy(real_id.vuuid, f.vuuid, 16);
+    memset(real_id.oid, 0xaa, 16);
+    int prim = chunk_be_place(f.be, real_id.oid, real_id.pos);
+    int off_store = 1 - prim;
+    uint8_t payload[128];
+    fill(payload, sizeof payload);
+    CHECK(chunk_be_put(f.be, off_store, &real_id, &f.g, 2, payload, NULL) == 0);
+    CHECK(chunk_be_loc_get(f.be, f.vol, real_id.oid, real_id.pos) == off_store);
+
+    /* Seed 64 hot synthetic entries, then flood 300,000 cold entries (exceeding 262144 max capacity). */
+    uint8_t hot_oids[64][16];
+    for (int i = 0; i < 64; i++) {
+        memset(hot_oids[i], 0, 16);
+        hot_oids[i][0] = 0xfe;
+        hot_oids[i][1] = (uint8_t)i;
+        chunk_be_loc_set(f.be, f.vol, hot_oids[i], 0, 1);
+    }
+
+    uint8_t cold_oid[16];
+    memset(cold_oid, 0, 16);
+    for (uint32_t i = 0; i < 300000u; i++) {
+        cold_oid[0] = (uint8_t)(i & 0xffu);
+        cold_oid[1] = (uint8_t)((i >> 8) & 0xffu);
+        cold_oid[2] = (uint8_t)((i >> 16) & 0xffu);
+        cold_oid[3] = 0x55;
+        chunk_be_loc_set(f.be, f.vol, cold_oid, 0, 1);
+        if ((i & 0x3fffu) == 0) {
+            /* Touch hot entries periodically so CLOCK keeps them alive across sweeps. */
+            for (int h = 0; h < 64; h++)
+                (void)chunk_be_loc_get(f.be, f.vol, hot_oids[h], 0);
+        }
+    }
+
+    CHECK(f.be->loc_cap <= 262144u);
+    CHECK(f.be->loc_n < 262144u);
+    int hot_kept = 0;
+    for (int h = 0; h < 64; h++)
+        if (chunk_be_loc_get(f.be, f.vol, hot_oids[h], 0) == 1)
+            hot_kept++;
+    CHECK(hot_kept == 64);
+
+    /* Even if real_id's hint was evicted by the flood, chunk_be_rd_open finds it via fallback scan and re-caches it. */
+    chunk_rd *rd = NULL;
+    CHECK(chunk_be_rd_open(f.be, &real_id, &rd) == 0);
+    uint8_t got[128];
+    CHECK(chunk_rd_read(rd, 0, got, sizeof got) == 0 && memcmp(got, payload, sizeof got) == 0);
+    chunk_rd_close(rd);
+    CHECK(chunk_be_loc_get(f.be, f.vol, real_id.oid, real_id.pos) == off_store);
+
+    size_t final_cap = f.be->loc_cap, final_n = f.be->loc_n;
+    fx_free(&f);
+    printf("  chunk_be_loc bound: 300000 inserts capped at cap=%zu live=%zu (64/64 hot kept, fallback read ok)\n",
+           final_cap, final_n);
+}
+
 /* Writers at epoch 1 against a raise to 2 and a lister: a commit that starts after the raise returned never succeeds,
  * and what is visible at the end is exactly what was acknowledged (and run under tsan, which the rest cannot). */
 #define TW_WRITERS 4
@@ -3300,6 +3364,7 @@ int main(int argc, char **argv)
     test_stale_writers();
     test_two_encodings();
     test_degraded_backend();
+    test_loc_cache_bound();
     test_stream_put();
     test_p26_open_and_par_read();
     test_p37_ftr_and_plan_cache();

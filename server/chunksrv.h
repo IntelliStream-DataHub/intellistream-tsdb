@@ -165,6 +165,10 @@ struct chunksrv *chunksrv_open_ex(const char *const *paths, const int *prefs, co
 void chunksrv_set_store_classes(struct chunksrv *cs, const int *classes, int n);
 /* Actual worker count of store `store_idx`'s spool while listening (0 if out of range or not listening). */
 int chunksrv_spool_workers(const struct chunksrv *cs, int store_idx);
+/* Actual rebuild read worker count (PL_KIND_CHUNKR) while listening (0 if not listening). */
+int chunksrv_rworkers(const struct chunksrv *cs);
+/* Actual remote put worker count (PL_KIND_CHUNKB) while listening (0 if not listening). */
+int chunksrv_pworkers(const struct chunksrv *cs);
 /* Invalidate cached verified chunk_rd handles belonging to `store_idx` (or all stores when `store_idx < 0`). */
 void chunksrv_rdcache_invalidate_store(struct chunksrv *cs, int store_idx);
 /* Invalidate cached verified chunk_rd handle for a single chunk (e.g. after local chunk_move). */
@@ -383,7 +387,8 @@ enum {
     CS_MUT_NORESPCHECK = 10, /* norespcheck: an answer's check is not compared */
 };
 extern int chunksrv_mutant;
-extern int chunksrv_test_put_delay_ms; /* tests: the first cell of every put waits this long (a slow disk) */
+extern _Atomic int chunksrv_test_put_delay_ms; /* tests: the first cell of every put waits this long (a slow disk) */
+extern _Atomic int chunksrv_test_put_delay_peak; /* tests: peak simultaneous puts inside chunksrv_test_put_delay_ms */
 extern _Atomic int chunksrv_test_eio_store; /* tests: >=0 injects TSDB_ERR_IO on put_begin for that store (-1: off) */
 extern _Atomic int chunksrv_test_spool_hold_store; /* tests: >=0 holds that store's spool workers (-1: off) */
 int chunksrv_mutant_parse(const char *name); /* CS_MUT_* or -1 */

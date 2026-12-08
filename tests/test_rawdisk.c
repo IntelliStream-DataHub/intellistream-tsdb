@@ -2651,6 +2651,182 @@ static void test_raw_put_delete_race(void)
            (unsigned long)r.rounds);
 }
 
+/* P1.3: concurrent raw puts, reads, deletes, and epoch raises under contention with st->mu dropped around raw I/O. */
+struct raw_conc_ctx {
+    chunk_store *st;
+    chunk_geom g;
+    uint8_t data[4096];
+    _Atomic uint64_t cur_epoch;
+    _Atomic int stop;
+    _Atomic unsigned long puts_ok, dels_ok, reads_ok, fenced_ok, errors, corrupt, fence_violations;
+};
+
+struct raw_conc_warg {
+    struct raw_conc_ctx *c;
+    int tid;
+};
+
+static void *raw_conc_writer(void *arg)
+{
+    struct raw_conc_warg *wa = arg;
+    struct raw_conc_ctx *c = wa->c;
+    unsigned rng = (unsigned)(wa->tid * 977 + 13);
+    while (!atomic_load_explicit(&c->stop, memory_order_acquire)) {
+        rng = rng * 1103515245u + 12345u;
+        /* Mix per-thread distinct chunks (0..15) and a shared hot chunk (slot 0) to stress both parallel & contended paths. */
+        int slot = ((rng >> 16) & 3u) == 0 ? 0 : (1 + wa->tid * 4 + (int)((rng >> 18) & 3u));
+        chunk_ident id;
+        small_ident(&id, (uint64_t)(100 + slot));
+        uint64_t ep = atomic_load_explicit(&c->cur_epoch, memory_order_acquire);
+        int rc = chunk_store_put(c->st, &id, &c->g, ep, c->data, NULL);
+        if (rc == 0) {
+            atomic_fetch_add(&c->puts_ok, 1);
+        } else if (rc == CHUNK_ERR_FENCED) {
+            atomic_fetch_add(&c->fenced_ok, 1);
+        } else {
+            atomic_fetch_add(&c->errors, 1);
+        }
+        if (((rng >> 20) & 1u) != 0) {
+            ep = atomic_load_explicit(&c->cur_epoch, memory_order_acquire);
+            int drc = chunk_store_del(c->st, &id, ep);
+            if (drc == 0)
+                atomic_fetch_add(&c->dels_ok, 1);
+            else if (drc == CHUNK_ERR_FENCED)
+                atomic_fetch_add(&c->fenced_ok, 1);
+            else if (drc != TSDB_ERR_NOTFOUND)
+                atomic_fetch_add(&c->errors, 1);
+        }
+    }
+    return NULL;
+}
+
+static void *raw_conc_reader(void *arg)
+{
+    struct raw_conc_ctx *c = arg;
+    uint8_t buf[4096];
+    unsigned slot = 0;
+    while (!atomic_load_explicit(&c->stop, memory_order_acquire)) {
+        chunk_ident id;
+        small_ident(&id, (uint64_t)(100 + (slot % 17u)));
+        slot++;
+        chunk_rd *rd = NULL;
+        int rc = chunk_rd_open(c->st, &id, &rd);
+        if (rc == 0) {
+            int rrc = chunk_rd_read(rd, 0, buf, sizeof buf);
+            chunk_rd_close(rd);
+            if (rrc == 0) {
+                if (memcmp(buf, c->data, sizeof buf) != 0)
+                    atomic_fetch_add(&c->corrupt, 1);
+                else
+                    atomic_fetch_add(&c->reads_ok, 1);
+            } else if (rrc == TSDB_ERR_CORRUPT) {
+                fprintf(stderr, "conc_io corrupt at rd_read slot=%u\n", (slot - 1) % 17u);
+                atomic_fetch_add(&c->corrupt, 1);
+            } else if (rrc != TSDB_ERR_NOTFOUND) {
+                atomic_fetch_add(&c->errors, 1);
+            }
+        } else if (rc == TSDB_ERR_CORRUPT) {
+            fprintf(stderr, "conc_io corrupt at rd_open slot=%u\n", (slot - 1) % 17u);
+            atomic_fetch_add(&c->corrupt, 1);
+        } else if (rc != TSDB_ERR_NOTFOUND) {
+            atomic_fetch_add(&c->errors, 1);
+        }
+    }
+    return NULL;
+}
+
+static void *raw_conc_stale_writer(void *arg)
+{
+    struct raw_conc_ctx *c = arg;
+    uint64_t seq = 0;
+    while (!atomic_load_explicit(&c->stop, memory_order_acquire)) {
+        uint64_t cur = atomic_load_explicit(&c->cur_epoch, memory_order_acquire);
+        if (cur <= 5) {
+            usleep(1000);
+            continue;
+        }
+        /* Attempt a put with an epoch strictly below cur_epoch: must ALWAYS be refused with CHUNK_ERR_FENCED. */
+        chunk_ident id;
+        small_ident(&id, 5000 + (seq++ & 31u));
+        int rc = chunk_store_put(c->st, &id, &c->g, cur - 1, c->data, NULL);
+        if (rc == CHUNK_ERR_FENCED)
+            atomic_fetch_add(&c->fenced_ok, 1);
+        else
+            atomic_fetch_add(&c->fence_violations, 1);
+    }
+    return NULL;
+}
+
+static void test_raw_concurrent_io(void)
+{
+    char img[PATH_MAX + 64];
+    snprintf(img, sizeof img, "%s/conc_raw.img", S);
+    uint8_t sid[16];
+    struct raw_conc_ctx c;
+    memset(&c, 0, sizeof c);
+    c.st = new_small_store(img, sid, 1);
+    CHECK(c.st != NULL);
+    if (!c.st)
+        return;
+    CHECK(chunk_geom_make(&c.g, 1, 0, 4096, 4096) == 0);
+    fill_pattern(c.data, sizeof c.data, 7);
+    CHECK(chunk_store_raise(c.st, 3, 5) == 0);
+    atomic_store(&c.cur_epoch, 5);
+
+    pthread_t wthr[4], rthr[2], sthr;
+    struct raw_conc_warg wargs[4];
+    for (int i = 0; i < 4; i++) {
+        wargs[i] = (struct raw_conc_warg){.c = &c, .tid = i};
+        CHECK(pthread_create(&wthr[i], NULL, raw_conc_writer, &wargs[i]) == 0);
+    }
+    for (int i = 0; i < 2; i++)
+        CHECK(pthread_create(&rthr[i], NULL, raw_conc_reader, &c) == 0);
+    CHECK(pthread_create(&sthr, NULL, raw_conc_stale_writer, &c) == 0);
+
+    /* Raise epoch periodically while concurrent puts/deletes/reads hammer the store. */
+    for (uint64_t ep = 6; ep <= 15; ep++) {
+        usleep(50000);
+        CHECK(chunk_store_raise(c.st, 3, ep) == 0);
+        atomic_store_explicit(&c.cur_epoch, ep, memory_order_release);
+    }
+    usleep(100000);
+    atomic_store_explicit(&c.stop, 1, memory_order_release);
+    for (int i = 0; i < 4; i++)
+        pthread_join(wthr[i], NULL);
+    for (int i = 0; i < 2; i++)
+        pthread_join(rthr[i], NULL);
+    pthread_join(sthr, NULL);
+
+    if (c.errors || c.corrupt || c.fence_violations)
+        fprintf(stderr, "conc_io diag: errors=%lu corrupt=%lu fence_violations=%lu\n",
+                (unsigned long)c.errors, (unsigned long)c.corrupt, (unsigned long)c.fence_violations);
+    CHECK(c.errors == 0 && c.corrupt == 0 && c.fence_violations == 0);
+    CHECK(c.puts_ok > 50 && c.reads_ok > 50 && c.fenced_ok > 0);
+    chunk_store_close(c.st);
+
+    /* Reopen and verify catalog/index consistency & integrity of all surviving chunks. */
+    chunk_store *re = NULL;
+    CHECK(chunk_store_open(img, sid, &re) == 0 && re != NULL);
+    if (re) {
+        CHECK(chunk_store_epoch(re, 3) == 15);
+        for (int s = 0; s < 17; s++) {
+            chunk_ident id;
+            small_ident(&id, (uint64_t)(100 + s));
+            chunk_rd *rd = NULL;
+            int rc = chunk_rd_open(re, &id, &rd);
+            CHECK(rc == 0 || rc == TSDB_ERR_NOTFOUND);
+            if (rc == 0) {
+                uint64_t bad = 0;
+                CHECK(chunk_rd_scrub(rd, &bad) == 0 && bad == 0);
+                chunk_rd_close(rd);
+            }
+        }
+        chunk_store_close(re);
+    }
+    printf("  8e3. concurrent raw puts/reads/deletes + epoch raises (puts=%lu dels=%lu reads=%lu fenced=%lu) ok\n",
+           (unsigned long)c.puts_ok, (unsigned long)c.dels_ok, (unsigned long)c.reads_ok, (unsigned long)c.fenced_ok);
+}
+
 /* The same two windows, held open by a hook instead of waited for (the thread race above hits them once in thousands
  * of rounds, a planted bug there survived 6 s twice). (1) A delete between taking the name out of the catalog and
  * deleting the record: a read there finds the chunk, never CORRUPT. (2) A read that missed the device index, with a
@@ -3270,6 +3446,8 @@ int main(int argc, char **argv)
         test_raw_catalog_halfway();
     if (want("race"))
         test_raw_put_delete_race();
+    if (want("conc"))
+        test_raw_concurrent_io();
     if (want("steps"))
         test_raw_step_windows();
     if (want("mpdrop"))

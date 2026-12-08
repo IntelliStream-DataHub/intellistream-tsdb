@@ -71,7 +71,11 @@ struct chunk_store {
     chunk_raw_store *raw; /* non-NULL when backed by a raw block device / rawcs image (dirfd == -1) */
     uint8_t id[16];
     chunk_store_owner owner; /* what META says (D11); unset for a store made without one */
-    pthread_mutex_t mu; /* the epochs, and the instant of a rename or an unlink */
+    pthread_rwlock_t io_rw; /* raw stores: shared (rdlock) during put/del I/O off st->mu; exclusive (wrlock) on epoch
+                             * raises so E14 fencing drains older-epoch appends before acknowledging a higher epoch.
+                             * Initialized writer-preferring on glibc Linux so concurrent puts never starve a fence raise.
+                             * Lock order: oid_mu > be->mu > io_rw > st->mu > chunk_mu > rawcs locks. */
+    pthread_mutex_t mu;     /* the epochs, and the instant of a directory rename or unlink */
     vol_state *v;
     size_t nv, capv;
     atomic_int failed;
@@ -88,6 +92,21 @@ struct chunk_store {
 };
 
 /* ---------------------------------------------------------------- small helpers */
+static void io_rw_init(pthread_rwlock_t *rw)
+{
+#if defined(__linux__) && defined(__GLIBC__)
+    pthread_rwlockattr_t attr;
+    if (pthread_rwlockattr_init(&attr) == 0) {
+        (void)pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+        int rc = pthread_rwlock_init(rw, &attr);
+        pthread_rwlockattr_destroy(&attr);
+        if (rc == 0)
+            return;
+    }
+#endif
+    pthread_rwlock_init(rw, NULL);
+}
+
 static bool is_storage_io_errno(int e)
 {
     return e == EIO || e == ESTALE || e == ENODEV || e == ENXIO || e == ETIMEDOUT || e == EHOSTDOWN ||
@@ -1043,6 +1062,7 @@ static int store_open_raw(const char *path, const uint8_t *expect_id, const uint
     st->dirfd = -1;
     memcpy(st->id, w.id, 16);
     st->owner = w.ow;
+    io_rw_init(&st->io_rw);
     pthread_mutex_init(&st->mu, NULL);
     if (nvols > 0)
         st->v = raw_nomem_at(3) ? NULL : calloc(nvols, sizeof *st->v);
@@ -1138,6 +1158,7 @@ static int store_open(const char *path, const uint8_t *expect_id, const uint8_t 
     st->dirfd = dirfd;
     memcpy(st->id, id, 16);
     st->owner = ow;
+    io_rw_init(&st->io_rw);
     pthread_mutex_init(&st->mu, NULL);
     pthread_mutex_lock(&st->mu);
     rc = !st->path ? TSDB_ERR_NOMEM : read_only ? 0 : scan_volumes(st);
@@ -1201,6 +1222,7 @@ static void store_destroy(chunk_store *st)
     if (st->dirfd >= 0)
         close(st->dirfd);
     pthread_mutex_destroy(&st->mu);
+    pthread_rwlock_destroy(&st->io_rw);
     free(st->path);
     free(st);
 }
@@ -1335,6 +1357,8 @@ int chunk_store_raise(chunk_store *st, uint32_t volume, uint64_t e)
 {
     if (st->read_only)
         return TSDB_ERR_READONLY;
+    if (st->raw)
+        pthread_rwlock_wrlock(&st->io_rw);
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     int rc = atomic_load(&st->failed) ? TSDB_ERR_IO : vol_get(st, volume, true, &v);
@@ -1344,6 +1368,8 @@ int chunk_store_raise(chunk_store *st, uint32_t volume, uint64_t e)
             v->unsure = false;
     }
     pthread_mutex_unlock(&st->mu);
+    if (st->raw)
+        pthread_rwlock_unlock(&st->io_rw);
     return rc;
 }
 
@@ -1354,10 +1380,25 @@ int chunk_store_see(chunk_store *st, uint32_t volume, uint64_t e)
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     int rc = atomic_load(&st->failed) ? TSDB_ERR_IO : vol_get(st, volume, true, &v);
-    if (rc == 0 && v->unsure)
+    if (rc == 0 && v->unsure) {
         rc = CHUNK_ERR_EPOCH_UNSURE; /* never written from a request: both slots good would make it sure at a reopen */
-    else if (rc == 0 && e > v->epoch)
+    } else if (rc == 0 && e > v->epoch) {
+        if (st->raw) {
+            /* Drain in-flight raw puts/deletes from older epochs before acknowledging the raised fence (E14). */
+            pthread_mutex_unlock(&st->mu);
+            pthread_rwlock_wrlock(&st->io_rw);
+            pthread_mutex_lock(&st->mu);
+            rc = atomic_load(&st->failed) ? TSDB_ERR_IO : vol_get(st, volume, true, &v);
+            if (rc == 0 && v->unsure)
+                rc = CHUNK_ERR_EPOCH_UNSURE;
+            else if (rc == 0 && e > v->epoch)
+                rc = epoch_store(st, v, e);
+            pthread_mutex_unlock(&st->mu);
+            pthread_rwlock_unlock(&st->io_rw);
+            return rc;
+        }
         rc = epoch_store(st, v, e);
+    }
     pthread_mutex_unlock(&st->mu);
     return rc;
 }
@@ -1631,6 +1672,7 @@ static int wr_open(chunk_store *st, const chunk_ident *id, const chunk_geom *g, 
     bool cap_full = !heal && cap > 0 && store_put_cap_active() && store_sample_fs(st) > cap;
     char target_name[80];
     chunk_name(target_name, sizeof target_name, id->oid, id->pos);
+    int vdirfd = -1;
     pthread_mutex_lock(&st->mu);
     vol_state *v;
     int rc = atomic_load(&st->failed) ? TSDB_ERR_IO : vol_get(st, id->volume, !replace_only, &v);
@@ -1640,20 +1682,37 @@ static int wr_open(chunk_store *st, const chunk_ident *id, const chunk_geom *g, 
         rc = CHUNK_ERR_EPOCH_UNSURE; /* a slot of EPOCH was damaged: no epoch is trusted until the owner raises it */
     if (rc == 0 && cap_full)
         rc = CHUNK_ERR_FULL;
-    if (rc == 0 && fence > v->epoch && !(heal && chunk_mutant == CHUNK_MUT_REPLACE_LATE)) /* planted: raised later */
-        rc = epoch_store(st, v, fence); /* before it acts on a higher one (E14) */
-    if (rc == 0 && replace_only) {
+    if (rc == 0 && fence > v->epoch && !(heal && chunk_mutant == CHUNK_MUT_REPLACE_LATE)) { /* planted: raised later */
         if (st->raw) {
-            if (!chunk_raw_exists(st->raw, id->volume, id->oid, id->pos))
+            pthread_mutex_unlock(&st->mu);
+            pthread_rwlock_wrlock(&st->io_rw);
+            pthread_mutex_lock(&st->mu);
+            rc = atomic_load(&st->failed) ? TSDB_ERR_IO : vol_get(st, id->volume, !replace_only, &v);
+            if (rc == 0 && fence < v->epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
+                rc = CHUNK_ERR_FENCED;
+            if (rc == 0 && v->unsure)
+                rc = CHUNK_ERR_EPOCH_UNSURE;
+            if (rc == 0 && fence > v->epoch)
+                rc = epoch_store(st, v, fence);
+            pthread_mutex_unlock(&st->mu);
+            pthread_rwlock_unlock(&st->io_rw);
+            if (rc == 0 && replace_only && !chunk_raw_exists(st->raw, id->volume, id->oid, id->pos))
                 rc = TSDB_ERR_NOTFOUND;
-        } else if (faccessat(v->dirfd, target_name, F_OK, 0) != 0) {
-            rc = errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+            if (rc)
+                return rc;
+            goto wr_alloc;
         }
+        rc = epoch_store(st, v, fence); /* before it acts on a higher one (E14) */
     }
-    int vdirfd = rc == 0 ? v->dirfd : -1;
+    if (rc == 0 && replace_only && !st->raw && faccessat(v->dirfd, target_name, F_OK, 0) != 0)
+        rc = errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
+    vdirfd = rc == 0 ? v->dirfd : -1;
     pthread_mutex_unlock(&st->mu);
+    if (rc == 0 && replace_only && st->raw && !chunk_raw_exists(st->raw, id->volume, id->oid, id->pos))
+        rc = TSDB_ERR_NOTFOUND;
     if (rc)
         return rc;
+wr_alloc:;
     chunk_wr *w = calloc(1, sizeof *w);
     if (!w)
         return TSDB_ERR_NOMEM;
@@ -1844,6 +1903,10 @@ int chunk_wr_commit(chunk_wr *w)
     if (st->raw) {
         uint8_t pre_hash[32];
         chunk_raw_hash_img(w->raw_buf, w->raw_cap, pre_hash);
+        /* Hold io_rw in shared mode across the fence check and raw append, dropping st->mu before rawcs I/O so
+         * concurrent puts/deletes/opens do not serialize on st->mu while rare epoch raises (wrlock) still drain
+         * older-epoch appends strictly (E14). */
+        pthread_rwlock_rdlock(&st->io_rw);
         pthread_mutex_lock(&st->mu);
         vol_state *v;
         if (atomic_load(&st->failed) || chunk_raw_failed(st->raw))
@@ -1851,11 +1914,12 @@ int chunk_wr_commit(chunk_wr *w)
         else if ((rc = vol_get(st, w->id.volume, true, &v)) == 0 && w->fence < v->epoch &&
                  chunk_mutant != CHUNK_MUT_NOFENCE)
             rc = CHUNK_ERR_FENCED;
+        pthread_mutex_unlock(&st->mu);
         uint64_t wseq = 0;
         if (rc == 0)
             rc = chunk_raw_put_append(st->raw, w->id.volume, &w->h, w->raw_buf, w->raw_cap, pre_hash,
                                       w->raw_alloc != 0, w->replace_only, &wseq);
-        pthread_mutex_unlock(&st->mu);
+        pthread_rwlock_unlock(&st->io_rw);
         if (rc == 0 && chunk_raw_sync_wseq(st->raw, wseq) != 0) {
             store_fail(st, "raw sync after a chunk was appended", EIO);
             rc = TSDB_ERR_IO;
@@ -1942,6 +2006,9 @@ int chunk_store_del(chunk_store *st, const chunk_ident *id, uint64_t epoch)
     if (st->read_only)
         return TSDB_ERR_READONLY;
     if (st->raw) {
+        /* Hold io_rw in shared mode across fence check + header check + raw delete (dropping st->mu before rawcs I/O);
+         * escalate to wrlock only on the rare path where this delete raises v->epoch. */
+        pthread_rwlock_rdlock(&st->io_rw);
         pthread_mutex_lock(&st->mu);
         vol_state *v;
         int rc = (atomic_load(&st->failed) || chunk_raw_failed(st->raw)) ? TSDB_ERR_IO
@@ -1950,36 +2017,37 @@ int chunk_store_del(chunk_store *st, const chunk_ident *id, uint64_t epoch)
             rc = CHUNK_ERR_FENCED;
         if (rc == 0 && v->unsure)
             rc = CHUNK_ERR_EPOCH_UNSURE;
-        if (rc == 0 && epoch > v->epoch)
-            rc = epoch_store(st, v, epoch);
-        if (rc == 0) {
-            uint8_t cat_vuuid[16];
-            uint64_t cat_epoch = 0;
-            if (chunk_raw_cat_lookup(st->raw, id->volume, id->oid, id->pos, cat_vuuid, &cat_epoch, NULL)) {
-                if (memcmp(cat_vuuid, id->vuuid, 16) != 0)
-                    rc = TSDB_ERR_NOTFOUND;
-                else if (epoch < cat_epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
-                    rc = CHUNK_ERR_FENCED;
-            } else {
-                chunk_hdr h;
-                int pr = chunk_raw_peek(st->raw, id->volume, id->oid, id->pos, &h, NULL, NULL);
-                if (pr == TSDB_ERR_NOTFOUND)
-                    rc = TSDB_ERR_NOTFOUND;
-                else if (pr == 0) {
-                    if (memcmp(h.vuuid, id->vuuid, 16) != 0)
-                        rc = TSDB_ERR_NOTFOUND;
-                    else if (epoch < h.epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
-                        rc = CHUNK_ERR_FENCED;
-                }
-                /* pr == TSDB_ERR_CORRUPT or TSDB_ERR_IO: the header cannot be read (the open left such a chunk out of
-                 * the catalog for a bad sector): an erasure, and it may be deleted. The store has not failed (checked
-                 * above, and the device refuses a delete once it has), the volume's fence was checked, and a delete
-                 * that answered IO for ever would hold the MK_GC of the object's other positions back with it. */
-            }
+        if (rc == 0 && epoch > v->epoch) {
+            pthread_mutex_unlock(&st->mu);
+            pthread_rwlock_unlock(&st->io_rw);
+            pthread_rwlock_wrlock(&st->io_rw);
+            pthread_mutex_lock(&st->mu);
+            rc = (atomic_load(&st->failed) || chunk_raw_failed(st->raw)) ? TSDB_ERR_IO
+                                                                         : vol_get(st, id->volume, false, &v);
+            if (rc == 0 && epoch < v->epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
+                rc = CHUNK_ERR_FENCED;
+            if (rc == 0 && v->unsure)
+                rc = CHUNK_ERR_EPOCH_UNSURE;
+            if (rc == 0 && epoch > v->epoch)
+                rc = epoch_store(st, v, epoch);
+            pthread_mutex_unlock(&st->mu);
+            pthread_rwlock_unlock(&st->io_rw);
+            if (rc != 0)
+                return rc;
+            pthread_rwlock_rdlock(&st->io_rw);
+            pthread_mutex_lock(&st->mu);
+            rc = (atomic_load(&st->failed) || chunk_raw_failed(st->raw)) ? TSDB_ERR_IO
+                                                                         : vol_get(st, id->volume, false, &v);
+            if (rc == 0 && epoch < v->epoch && chunk_mutant != CHUNK_MUT_NOFENCE)
+                rc = CHUNK_ERR_FENCED;
+            if (rc == 0 && v->unsure)
+                rc = CHUNK_ERR_EPOCH_UNSURE;
         }
-        if (rc == 0)
-            rc = chunk_raw_del_chunk(st->raw, id->volume, id->oid, id->pos);
         pthread_mutex_unlock(&st->mu);
+        if (rc == 0)
+            rc = chunk_raw_del_chunk_checked(st->raw, id->volume, id->oid, id->pos, id->vuuid, epoch,
+                                             chunk_mutant != CHUNK_MUT_NOFENCE);
+        pthread_rwlock_unlock(&st->io_rw);
         if (rc == 0 && chunk_raw_sync(st->raw) != 0) {
             store_fail(st, "raw sync after a chunk was removed", EIO);
             rc = TSDB_ERR_IO;
@@ -2798,6 +2866,11 @@ bool chunk_be_store_draining(const chunk_backend *be, int i)
     return atomic_load_explicit(&be->st_draining[i], memory_order_acquire);
 }
 
+/* Upper bound on chunk_backend.loc_tab capacity (~8 MiB at 32 B/slot, ~157K live off-primary hints at 60% load).
+ * Because loc_tab is a read/routing hint cache (chunk_be_rd_open_at falls back to scanning remaining stores on a miss),
+ * bounding it with second-chance CLOCK eviction prevents unbounded memory growth under millions of off-primary chunks. */
+#define CHUNK_LOC_CAP_MAX 262144u
+
 static uint64_t loc_hash(uint32_t vol, const uint8_t oid[16], unsigned pos)
 {
     uint64_t h = xxh64(oid, 16, ((uint64_t)vol << 16) | (uint64_t)pos);
@@ -2830,7 +2903,34 @@ static int loc_rehash_locked(chunk_backend *be, size_t ncap)
     be->loc_cap = ncap;
     be->loc_n = cnt;
     be->loc_used = cnt;
+    atomic_store_explicit(&be->loc_cnt, cnt, memory_order_release);
     return 0;
+}
+
+/* Second-chance CLOCK eviction at CHUNK_LOC_CAP_MAX: drops cold (pad == 0) entries first, clearing pad on hot entries,
+ * then drops remaining entries if still above target (~40% occupancy), before rehashing tombstone-free. */
+static void loc_evict_locked(chunk_backend *be)
+{
+    size_t target = (be->loc_cap * 4u) / 10u;
+    for (size_t i = 0; i < be->loc_cap; i++) {
+        chunk_loc_ent *e = &be->loc_tab[i];
+        if (e->state != 1)
+            continue;
+        if (e->pad == 0 && be->loc_n > target) {
+            e->state = 2;
+            be->loc_n--;
+        } else {
+            e->pad = 0;
+        }
+    }
+    for (size_t i = 0; i < be->loc_cap && be->loc_n > target; i++) {
+        chunk_loc_ent *e = &be->loc_tab[i];
+        if (e->state == 1) {
+            e->state = 2;
+            be->loc_n--;
+        }
+    }
+    atomic_store_explicit(&be->loc_cnt, be->loc_n, memory_order_release);
 }
 
 int chunk_be_loc_get(const chunk_backend *be, uint32_t volume, const uint8_t oid[16], unsigned pos)
@@ -2846,10 +2946,11 @@ int chunk_be_loc_get(const chunk_backend *be, uint32_t volume, const uint8_t oid
         size_t mask = mbe->loc_cap - 1u;
         size_t s = (size_t)loc_hash(volume, oid, pos) & mask;
         for (size_t p = 0; p < mbe->loc_cap; p++) {
-            const chunk_loc_ent *e = &mbe->loc_tab[s];
+            chunk_loc_ent *e = &mbe->loc_tab[s];
             if (e->state == 0)
                 break;
             if (e->state == 1 && loc_eq(e, volume, oid, pos)) {
+                e->pad = 1; /* mark recently accessed for second-chance CLOCK eviction */
                 store = e->store;
                 break;
             }
@@ -2865,10 +2966,34 @@ void chunk_be_loc_set(chunk_backend *be, uint32_t volume, const uint8_t oid[16],
     if (!be || !oid || pos >= CHUNK_POS_MAX || store < 0)
         return;
     pthread_mutex_lock(&be->loc_mu);
+    /* Fast update path: if the entry is already present, update in place without growing or evicting. */
+    if (be->loc_cap > 0 && be->loc_n > 0) {
+        size_t mask = be->loc_cap - 1u;
+        size_t s = (size_t)loc_hash(volume, oid, pos) & mask;
+        for (size_t p = 0; p < be->loc_cap; p++) {
+            chunk_loc_ent *e = &be->loc_tab[s];
+            if (e->state == 0)
+                break;
+            if (e->state == 1 && loc_eq(e, volume, oid, pos)) {
+                e->store = store;
+                e->pad = 1;
+                pthread_mutex_unlock(&be->loc_mu);
+                return;
+            }
+            s = (s + 1u) & mask;
+        }
+    }
     if (be->loc_cap == 0 || (be->loc_used + 1u) * 10u >= be->loc_cap * 7u) {
         size_t ncap = be->loc_cap ? be->loc_cap : 64u;
-        if (be->loc_cap > 0 && (be->loc_n + 1u) * 10u >= be->loc_cap * 6u)
+        if (be->loc_cap >= CHUNK_LOC_CAP_MAX) {
+            ncap = CHUNK_LOC_CAP_MAX;
+            if ((be->loc_n + 1u) * 10u >= be->loc_cap * 6u)
+                loc_evict_locked(be);
+        } else if (be->loc_cap > 0 && (be->loc_n + 1u) * 10u >= be->loc_cap * 6u) {
             ncap *= 2u;
+            if (ncap > CHUNK_LOC_CAP_MAX)
+                ncap = CHUNK_LOC_CAP_MAX;
+        }
         if (loc_rehash_locked(be, ncap) != 0) {
             pthread_mutex_unlock(&be->loc_mu);
             return;
@@ -2886,6 +3011,7 @@ void chunk_be_loc_set(chunk_backend *be, uint32_t volume, const uint8_t oid[16],
             be->loc_tab[ins].vol = volume;
             be->loc_tab[ins].pos = (uint16_t)pos;
             be->loc_tab[ins].state = 1;
+            be->loc_tab[ins].pad = 0; /* scan-resistant CLOCK: cold until read/updated via get/set */
             be->loc_tab[ins].store = store;
             memcpy(be->loc_tab[ins].oid, oid, 16);
             be->loc_n++;
@@ -2894,6 +3020,7 @@ void chunk_be_loc_set(chunk_backend *be, uint32_t volume, const uint8_t oid[16],
         }
         if (e->state == 1 && loc_eq(e, volume, oid, pos)) {
             e->store = store;
+            e->pad = 1;
             break;
         }
         if (e->state == 2 && first_tomb == SIZE_MAX)
@@ -2934,10 +3061,10 @@ void chunk_be_loc_del(chunk_backend *be, uint32_t volume, const uint8_t oid[16],
 static int store_unlink_dedupe(chunk_store *st, uint32_t vol, const uint8_t oid[16], unsigned pos)
 {
     if (st->raw) { /* no directory on a raw store: the copy leaves it by a delete record, made durable at once */
-        pthread_mutex_lock(&st->mu);
+        pthread_rwlock_rdlock(&st->io_rw);
         int rrc = (atomic_load(&st->failed) || chunk_raw_failed(st->raw)) ? TSDB_ERR_IO
                                                                           : chunk_raw_del_chunk(st->raw, vol, oid, pos);
-        pthread_mutex_unlock(&st->mu);
+        pthread_rwlock_unlock(&st->io_rw);
         if (rrc == TSDB_ERR_NOTFOUND)
             rrc = 0;
         if (rrc == 0 && chunk_raw_sync(st->raw) != 0) {
