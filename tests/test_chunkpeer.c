@@ -1829,6 +1829,587 @@ static void test_parallel_read_edges(void)
     cluster_down();
 }
 
+/* ---- P1.4: > 256 distinct peer IDs (512 peers) in sharded RTT / hedging / read-avoid table ---- */
+struct many_peers_env {
+    struct chunksrv *cs[NM]; /* backing stores 0..NM-1 */
+    atomic_uint slow_node;
+    atomic_int slow_ms;
+    atomic_uint tmo_node;
+    atomic_int tmo_ms;
+    atomic_uint calls_to_tmo;
+    pthread_mutex_t mu;
+    struct chunkpeer_view view;
+};
+
+static int mp_call(void *arg, uint32_t node, const struct cs_req *r, int tmo, int32_t *rc, uint8_t **body, size_t *n)
+{
+    (void)tmo;
+    struct many_peers_env *e = arg;
+    *body = NULL;
+    *n = 0;
+    if (node == 0)
+        return TSDB_ERR_UNAVAILABLE;
+    if (r->op == CS_OP_READ) {
+        if (node == atomic_load(&e->tmo_node)) {
+            atomic_fetch_add(&e->calls_to_tmo, 1);
+            int dms = atomic_load(&e->tmo_ms);
+            if (dms > 0) {
+                struct timespec ts = {dms / 1000, (long)(dms % 1000) * 1000000L};
+                nanosleep(&ts, NULL);
+            }
+            return TSDB_ERR_UNAVAILABLE;
+        }
+        if (node == atomic_load(&e->slow_node)) {
+            int dms = atomic_load(&e->slow_ms);
+            if (dms > 0) {
+                struct timespec ts = {dms / 1000, (long)(dms % 1000) * 1000000L};
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+    unsigned slot = (r->op == CS_OP_READ || r->op == CS_OP_SUMS) ? (r->pos % NM) : ((node - 1u) % NM);
+    return chunkpeer_local_call(e->cs[slot], 99, r, rc, body, n);
+}
+
+static int mp_put(void *arg, uint32_t node, const struct cs_put_meta *m, int fd, uint64_t base, uint64_t sum, int tmo,
+                  uint64_t *answered)
+{
+    (void)node, (void)sum, (void)tmo;
+    struct many_peers_env *e = arg;
+    return chunkpeer_local_put(e->cs[m->pos % NM], 99, m, fd, base, answered);
+}
+
+static int mp_view(void *arg, uint32_t volume, struct chunkpeer_view *v)
+{
+    struct many_peers_env *e = arg;
+    if (volume != VOL)
+        return TSDB_ERR_NOTFOUND;
+    pthread_mutex_lock(&e->mu);
+    *v = e->view;
+    pthread_mutex_unlock(&e->mu);
+    return 0;
+}
+
+static void test_many_peers_sharded(void)
+{
+    char dir[PATH_MAX];
+    fresh("manypeers", dir, sizeof dir);
+    struct many_peers_env env;
+    memset(&env, 0, sizeof env);
+    pthread_mutex_init(&env.mu, NULL);
+    for (unsigned i = 0; i < NM; i++)
+        env.cs[i] = open_member(dir, i + 1, true);
+    chunkpeer_hedge_reset();
+
+    env.view = (struct chunkpeer_view){.caught_up = 1, .epoch = 5, .stripe_version = 1, .k = 4, .m = 2, .nstripe = NM};
+    for (unsigned i = 0; i < NM; i++)
+        env.view.stripe[i] = 1001u + i;
+
+    struct chunkpeer cp;
+    memset(&cp, 0, sizeof cp);
+    cp.net = (struct chunkpeer_net){.call = mp_call, .put = mp_put, .arg = &env};
+    cp.view = mp_view;
+    cp.view_arg = &env;
+    cp.timeout_ms = 5000;
+    snprintf(cp.stage_dir, sizeof cp.stage_dir, "%s", dir);
+
+    void *ctx = NULL;
+    CHECK(chunkpeer_make(&cp, NULL, VOL, VUUID, &ctx) == 0 && ctx);
+    CHECK(coldops_peer.see_epoch(ctx, 5) == 0);
+    obj o;
+    obj_make(&o, 512u * 1024u, 77);
+    CHECK(put(ctx, &o, 5) == 0);
+
+    /* Read across 512 distinct peer IDs (1001..1512) in groups of 4 data peers (128 opens, 4 single-cell reads each). */
+    const unsigned NPEERS = 512;
+    uint8_t buf[4096];
+    chunk_report rep;
+    for (unsigned base = 0; base < NPEERS; base += 4) {
+        pthread_mutex_lock(&env.mu);
+        for (unsigned p = 0; p < 4; p++)
+            env.view.stripe[p] = 1001u + base + p;
+        env.view.stripe[4] = 1001u + ((base + 4) % NPEERS);
+        env.view.stripe[5] = 1001u + ((base + 5) % NPEERS);
+        pthread_mutex_unlock(&env.mu);
+
+        cold_obj *h = NULL;
+        CHECK(coldops_peer.obj_open(ctx, o.oid, &o.g, o.sums, &h) == 0 && h);
+        for (unsigned p = 0; p < 4; p++) {
+            uint64_t off = (uint64_t)p * o.g.cell;
+            CHECK(coldops_peer.obj_read(h, off, sizeof buf, buf, CHUNK_RR_RAW, &rep) == 0);
+            CHECK(memcmp(buf, o.bytes + off, sizeof buf) == 0);
+        }
+        coldops_peer.obj_close(h);
+    }
+    chunkpeer_quiesce();
+
+    /* Verify all 512 distinct peers are present in chunkpeer_peer_stats_get with zero 256-cap truncation. */
+    struct chunkpeer_peer_stats *all = calloc(600, sizeof *all);
+    CHECK(all != NULL);
+    size_t got = chunkpeer_peer_stats_get(all, 600);
+    CHECK(got == NPEERS);
+    uint8_t seen[512] = {0};
+    for (size_t i = 0; i < got; i++) {
+        CHECK(all[i].peer >= 1001u && all[i].peer < 1001u + NPEERS);
+        if (all[i].peer >= 1001u && all[i].peer < 1001u + NPEERS)
+            seen[all[i].peer - 1001u] = 1;
+        CHECK(all[i].reads >= 1 && all[i].hedge_ms >= 20 && all[i].hedge_ms <= 500);
+    }
+    for (unsigned i = 0; i < NPEERS; i++)
+        CHECK(seen[i] == 1);
+
+    /* Verify hedging works on peer #512 (ID 1512, well above legacy 256 cap). */
+    pthread_mutex_lock(&env.mu);
+    env.view.stripe[0] = 1512u;
+    env.view.stripe[1] = 1511u;
+    env.view.stripe[2] = 1510u;
+    env.view.stripe[3] = 1509u;
+    env.view.stripe[4] = 1508u;
+    env.view.stripe[5] = 1507u;
+    pthread_mutex_unlock(&env.mu);
+    cold_obj *h = NULL;
+    CHECK(coldops_peer.obj_open(ctx, o.oid, &o.g, o.sums, &h) == 0 && h);
+    /* Credit peer 1512's bucket to ensure a hedge token is available. */
+    for (int i = 0; i < 20; i++)
+        CHECK(coldops_peer.obj_read(h, 0, sizeof buf, buf, CHUNK_RR_RAW, &rep) == 0);
+    atomic_store(&env.slow_node, 1512u);
+    atomic_store(&env.slow_ms, 180);
+    CHECK(coldops_peer.obj_read(h, 0, sizeof buf, buf, CHUNK_RR_RAW, &rep) == 0);
+    CHECK(memcmp(buf, o.bytes, sizeof buf) == 0 && rep.decoded_cells >= 1);
+    atomic_store(&env.slow_node, 0);
+    chunkpeer_quiesce();
+
+    /* Verify read-avoid triggers on peer #450 (ID 1450, well above legacy 256 cap). */
+    coldops_peer.obj_close(h);
+    pthread_mutex_lock(&env.mu);
+    env.view.stripe[0] = 1450u;
+    pthread_mutex_unlock(&env.mu);
+    CHECK(coldops_peer.obj_open(ctx, o.oid, &o.g, o.sums, &h) == 0 && h);
+    atomic_store(&env.tmo_node, 1450u);
+    atomic_store(&env.tmo_ms, 35);
+    for (int i = 0; i < 8; i++) {
+        CHECK(coldops_peer.obj_read(h, 0, sizeof buf, buf, CHUNK_RR_RAW, &rep) == 0);
+        CHECK(memcmp(buf, o.bytes, sizeof buf) == 0);
+    }
+    unsigned calls_before = atomic_load(&env.calls_to_tmo);
+    /* Next read must skip peer 1450 via read-avoid (0 new RPCs to peer 1450). */
+    CHECK(coldops_peer.obj_read(h, 0, sizeof buf, buf, CHUNK_RR_RAW, &rep) == 0);
+    CHECK(memcmp(buf, o.bytes, sizeof buf) == 0);
+    CHECK(atomic_load(&env.calls_to_tmo) == calls_before);
+    atomic_store(&env.tmo_node, 0);
+    chunkpeer_quiesce();
+
+    got = chunkpeer_peer_stats_get(all, 600);
+    CHECK(got == NPEERS);
+    bool found_1512 = false, found_1450 = false;
+    for (size_t i = 0; i < got; i++) {
+        if (all[i].peer == 1512u) {
+            found_1512 = true;
+            CHECK(all[i].hedges >= 1 && all[i].decoded_cells >= 1);
+        }
+        if (all[i].peer == 1450u) {
+            found_1450 = true;
+            CHECK(all[i].read_avoid == 1 && all[i].avoids >= 1);
+        }
+    }
+    CHECK(found_1512 && found_1450);
+
+    free(all);
+    coldops_peer.obj_close(h);
+    obj_free(&o);
+    coldops_peer.ctx_free(ctx);
+    chunkpeer_quiesce();
+    chunkpeer_hedge_reset();
+    for (unsigned i = 0; i < NM; i++)
+        chunksrv_close(env.cs[i]);
+    pthread_mutex_destroy(&env.mu);
+}
+
+/* ---- P1.4: wide cp_pool (> 32 concurrent shard reads without oneshot fallback) & 4 MiB CP_PAR_READ_MAX ---- */
+struct pool_rd_arg {
+    cold_obj *h;
+    const obj *o;
+    size_t len;
+    int rc;
+};
+
+static void *pool_rd_worker(void *arg)
+{
+    struct pool_rd_arg *a = arg;
+    uint8_t *buf = malloc(a->len);
+    if (!buf) {
+        a->rc = TSDB_ERR_NOMEM;
+        return NULL;
+    }
+    chunk_report rep;
+    int rc = coldops_peer.obj_read(a->h, 0, a->len, buf, 0, &rep);
+    if (rc == 0 && memcmp(buf, a->o->bytes, a->len) != 0)
+        rc = TSDB_ERR_CORRUPT;
+    free(buf);
+    a->rc = rc;
+    return NULL;
+}
+
+static void test_pool_and_par_read_4mib(void)
+{
+    char dir[PATH_MAX];
+    cluster_up("pool4m", dir, sizeof dir);
+    void *ctx = make_ctx();
+    CHECK(coldops_peer.see_epoch(ctx, 5) == 0);
+
+    /* 1. Verify dynamic pool_max == clamp(4 * ncpus, 64, 256). */
+    int pmax = 0, ppeak = 0;
+    uint64_t oneshots = 0;
+    chunkpeer_pool_stats(&pmax, &ppeak, &oneshots);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int expect_max = ncpu > 0 ? (int)(ncpu * 4) : 64;
+    if (expect_max < 64)
+        expect_max = 64;
+    if (expect_max > 256)
+        expect_max = 256;
+    CHECK(pmax == expect_max && pmax >= 64 && pmax <= 256);
+
+    /* 2. Put a 6 MiB object (1.5 MiB per data peer across k=4 -> exceeds legacy 512 KiB CP_PAR_READ_MAX). */
+    obj o;
+    obj_make(&o, 6u << 20, 88);
+    CHECK(put(ctx, &o, 5) == 0);
+    cold_obj *h = NULL;
+    CHECK(coldops_peer.obj_open(ctx, o.oid, &o.g, o.sums, &h) == 0 && h);
+
+    /* Single full-object read must coalesce into exactly 1 CS_OP_READ per data peer (1.5 MiB each <= 4 MiB). */
+    for (int n = 1; n <= NM; n++) {
+        atomic_store(&F.read_calls[n], 0);
+        atomic_store(&F.read_bytes[n], 0);
+    }
+    uint8_t *got = malloc((size_t)o.g.len);
+    CHECK(got != NULL);
+    chunk_report rep;
+    CHECK(coldops_peer.obj_read(h, 0, o.g.len, got, 0, &rep) == 0);
+    CHECK(memcmp(got, o.bytes, (size_t)o.g.len) == 0);
+    CHECK(atomic_load(&F.read_calls[1]) == 1 && atomic_load(&F.read_calls[2]) == 1 &&
+          atomic_load(&F.read_calls[3]) == 1 && atomic_load(&F.read_calls[4]) == 1);
+    free(got);
+
+    /* 3. Launch 12 concurrent multi-cell reads (12 * 4 = 48 concurrent shard jobs > old cap 32) with a brief 35 ms
+     *    delay so all 48 shard jobs overlap in flight; verify peak > 32 and 0 oneshot fallback threads. */
+    chunkpeer_quiesce();
+    chunkpeer_pool_stats_reset();
+    for (int n = 1; n <= 4; n++) {
+        atomic_store(&F.read_delay_ms[n], 35);
+        atomic_store(&F.read_delay_max[n], 0);
+    }
+    /* Prime peer p99 high enough so parallel batch wait_ms does not expire during the 35 ms overlap. */
+    size_t span_len = (size_t)o.g.cell * 8; /* 2 cells per peer -> wait_ms >= 2 * 20 = 40 ms; use 4 cells/peer -> 80 ms */
+    span_len = (size_t)o.g.cell * 16;
+    pthread_t th[12];
+    struct pool_rd_arg args[12];
+    for (int i = 0; i < 12; i++) {
+        args[i] = (struct pool_rd_arg){.h = h, .o = &o, .len = span_len, .rc = -1};
+        CHECK(pthread_create(&th[i], NULL, pool_rd_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < 12; i++) {
+        CHECK(pthread_join(th[i], NULL) == 0);
+        CHECK(args[i].rc == 0);
+    }
+    for (int n = 1; n <= 4; n++)
+        atomic_store(&F.read_delay_ms[n], 0);
+    chunkpeer_pool_stats(&pmax, &ppeak, &oneshots);
+    CHECK(ppeak > 32 && ppeak <= pmax);
+    CHECK(oneshots == 0);
+
+    coldops_peer.obj_close(h);
+    obj_free(&o);
+    coldops_peer.ctx_free(ctx);
+    cluster_down();
+}
+
+/* ---- P0.5: cp_objlist_srv bounded sorted cache & O(M) pagination over 2,500+ objects ---- */
+struct ol_mock {
+    pthread_mutex_t mu;
+    struct cp_objlist_raw *recs;
+    uint64_t *sums_buf;
+    size_t n;
+    atomic_uint collect_calls;
+};
+
+static int ol_mock_collect(void *ctx, uint64_t max_version, cp_objlist_build_fn build, void *build_arg)
+{
+    struct ol_mock *m = ctx;
+    atomic_fetch_add(&m->collect_calls, 1);
+    pthread_mutex_lock(&m->mu);
+    struct cp_objlist_raw *filt = malloc((m->n ? m->n : 1) * sizeof *filt);
+    if (!filt) {
+        pthread_mutex_unlock(&m->mu);
+        return TSDB_ERR_NOMEM;
+    }
+    size_t nf = 0;
+    for (size_t i = 0; i < m->n; i++) {
+        if (max_version != 0 && m->recs[i].stripe_version >= max_version)
+            continue;
+        filt[nf++] = m->recs[i];
+    }
+    int rc = build(build_arg, filt, nf);
+    free(filt);
+    pthread_mutex_unlock(&m->mu);
+    return rc;
+}
+
+struct ol_conc_arg {
+    struct ol_mock *m;
+    uint32_t vol;
+    uint64_t epoch;
+    uint64_t pgen;
+    size_t expect_n;
+    bool ok;
+};
+
+static void *ol_conc_reader(void *arg)
+{
+    struct ol_conc_arg *a = arg;
+    bool has = false, more = true;
+    uint8_t cur[16] = {0}, prev[16] = {0};
+    bool have_prev = false;
+    size_t total = 0;
+    while (more) {
+        struct cs_objlist_item *items = NULL;
+        uint32_t got = 0;
+        int rc = chunkpeer_objlist_serve(a->vol, 0, a->epoch, VUUID, a->pgen, has, cur, 256,
+                                         CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR, ol_mock_collect, a->m, &items, &got,
+                                         &more);
+        if (rc != 0)
+            return NULL;
+        for (uint32_t i = 0; i < got; i++) {
+            if (have_prev && memcmp(items[i].oid, prev, 16) <= 0) {
+                cs_objlist_items_free(items, got);
+                return NULL;
+            }
+            memcpy(prev, items[i].oid, 16);
+            have_prev = true;
+            total++;
+        }
+        if (got > 0) {
+            memcpy(cur, items[got - 1].oid, 16);
+            has = true;
+        }
+        cs_objlist_items_free(items, got);
+        if (got == 0)
+            break;
+    }
+    a->ok = (total == a->expect_n);
+    return NULL;
+}
+
+static void test_objlist_cache_pagination(void)
+{
+    chunkpeer_objlist_cache_clear();
+    const size_t NUNIQ = 2500;
+    const size_t NDUP = 100;
+    const size_t NSUMS = 6; /* 4+2 minimal object */
+
+    struct ol_mock m;
+    memset(&m, 0, sizeof m);
+    pthread_mutex_init(&m.mu, NULL);
+    m.recs = calloc(NUNIQ + NDUP + 2, sizeof *m.recs);
+    m.sums_buf = calloc((NUNIQ + NDUP + 2) * NSUMS, sizeof *m.sums_buf);
+    CHECK(m.recs && m.sums_buf);
+
+    /* Generate 2,500 unique pseudo-random OIDs in scrambled order + 100 duplicate OIDs. */
+    uint64_t rng = 0x123456789abcdef0ull;
+    for (size_t i = 0; i < NUNIQ; i++) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        uint64_t hi = rng * 2685821657736338717ull;
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        uint64_t lo = rng * 2685821657736338717ull;
+        memcpy(m.recs[i].oid, &hi, 8);
+        memcpy(m.recs[i].oid + 8, &lo, 8);
+        /* Ensure uniqueness via index tag in bytes 14..15 */
+        m.recs[i].oid[14] = (uint8_t)(i >> 8);
+        m.recs[i].oid[15] = (uint8_t)(i & 0xff);
+        m.recs[i].k = 4;
+        m.recs[i].m = 2;
+        m.recs[i].cell_bytes = 65536;
+        m.recs[i].object_len = 4u * 65536u;
+        m.recs[i].positions = 0x3fu;
+        m.recs[i].writer_epoch = 5;
+        m.recs[i].stripe_version = (i < 1500) ? 1 : 2;
+        m.recs[i].nsums = NSUMS;
+        m.recs[i].sums = m.sums_buf + i * NSUMS;
+        for (size_t s = 0; s < NSUMS; s++)
+            m.sums_buf[i * NSUMS + s] = (uint64_t)(i * 100 + s + 1);
+    }
+    for (size_t i = 0; i < NDUP; i++)
+        m.recs[NUNIQ + i] = m.recs[i * 7];
+    m.n = NUNIQ + NDUP;
+
+    /* 1. Full paginated traversal (page size 256 -> 10 pages): exactly 1 collect call, 9 cache hits, exact sorted
+     *    completeness and fast O(M) wall time. */
+    uint64_t t0 = mono_ms();
+    bool has = false, more = true;
+    uint8_t cur[16] = {0}, prev[16] = {0};
+    uint8_t (*got_oids)[16] = malloc(NUNIQ * 16);
+    CHECK(got_oids != NULL);
+    size_t total = 0, pages = 0;
+    while (more) {
+        struct cs_objlist_item *items = NULL;
+        uint32_t got = 0;
+        CHECK(chunkpeer_objlist_serve(VOL, 0, 5, VUUID, 10, has, cur, 256, CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR,
+                                      ol_mock_collect, &m, &items, &got, &more) == 0);
+        pages++;
+        for (uint32_t i = 0; i < got; i++) {
+            if (total > 0)
+                CHECK(memcmp(items[i].oid, prev, 16) > 0);
+            memcpy(prev, items[i].oid, 16);
+            if (total < NUNIQ)
+                memcpy(got_oids[total], items[i].oid, 16);
+            CHECK(items[i].nsums == NSUMS && items[i].sums != NULL);
+            total++;
+        }
+        if (got > 0) {
+            memcpy(cur, items[got - 1].oid, 16);
+            has = true;
+        }
+        cs_objlist_items_free(items, got);
+    }
+    uint64_t elapsed_ms = mono_ms() - t0;
+    uint64_t chits = 0, cmisses = 0;
+    size_t cbytes = 0, cents = 0;
+    chunkpeer_objlist_cache_stats(&chits, &cmisses, &cbytes, &cents);
+    CHECK(total == NUNIQ && pages == 10);
+    CHECK(atomic_load(&m.collect_calls) == 1);
+    CHECK(cmisses == 1 && chits == 9 && cents == 1 && cbytes > 0);
+    CHECK(elapsed_ms < 2000);
+
+    /* 2. Out-of-order cursor jump back to index 500 hits the cache without re-collecting. */
+    {
+        struct cs_objlist_item *items = NULL;
+        uint32_t got = 0;
+        bool m2 = false;
+        CHECK(chunkpeer_objlist_serve(VOL, 0, 5, VUUID, 10, true, got_oids[500], 64,
+                                      CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR, ol_mock_collect, &m, &items, &got,
+                                      &m2) == 0);
+        CHECK(got == 64 && m2 == true && memcmp(items[0].oid, got_oids[501], 16) == 0);
+        CHECK(atomic_load(&m.collect_calls) == 1);
+        cs_objlist_items_free(items, got);
+    }
+
+    /* 3. max_version = 2 filter caches separately and returns exactly the 1,500 objects with stripe_version < 2. */
+    {
+        bool h2 = false, m2 = true;
+        uint8_t c2[16] = {0};
+        size_t tot2 = 0;
+        unsigned before = atomic_load(&m.collect_calls);
+        while (m2) {
+            struct cs_objlist_item *items = NULL;
+            uint32_t got = 0;
+            CHECK(chunkpeer_objlist_serve(VOL, 2, 5, VUUID, 10, h2, c2, 256, CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR,
+                                          ol_mock_collect, &m, &items, &got, &m2) == 0);
+            for (uint32_t i = 0; i < got; i++) {
+                CHECK(items[i].stripe_version < 2);
+                tot2++;
+            }
+            if (got > 0) {
+                memcpy(c2, items[got - 1].oid, 16);
+                h2 = true;
+            }
+            cs_objlist_items_free(items, got);
+        }
+        CHECK(tot2 == 1500 && atomic_load(&m.collect_calls) == before + 1);
+    }
+
+    /* 4. parts_gen change invalidates cached snapshot on continuation cursor. */
+    {
+        unsigned before = atomic_load(&m.collect_calls);
+        struct cs_objlist_item *items = NULL;
+        uint32_t got = 0;
+        bool m2 = false;
+        CHECK(chunkpeer_objlist_serve(VOL, 0, 5, VUUID, 11, true, got_oids[100], 10,
+                                      CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR, ol_mock_collect, &m, &items, &got,
+                                      &m2) == 0);
+        CHECK(got == 10 && atomic_load(&m.collect_calls) == before + 1);
+        cs_objlist_items_free(items, got);
+    }
+
+    /* 5. Fresh pass (!has_cursor) sees a newly added object even if parts_gen did not bump (in-place ecswap). */
+    {
+        pthread_mutex_lock(&m.mu);
+        size_t idx = m.n++;
+        memset(&m.recs[idx], 0, sizeof m.recs[idx]);
+        memset(m.recs[idx].oid, 0x00, 16); /* smallest possible OID -> first entry on page 1 */
+        m.recs[idx].k = 4;
+        m.recs[idx].m = 2;
+        m.recs[idx].cell_bytes = 65536;
+        m.recs[idx].object_len = 4u * 65536u;
+        m.recs[idx].positions = 0x3fu;
+        m.recs[idx].writer_epoch = 5;
+        m.recs[idx].stripe_version = 1;
+        m.recs[idx].nsums = NSUMS;
+        m.recs[idx].sums = m.sums_buf + idx * NSUMS;
+        pthread_mutex_unlock(&m.mu);
+
+        struct cs_objlist_item *items = NULL;
+        uint32_t got = 0;
+        bool m2 = false;
+        CHECK(chunkpeer_objlist_serve(VOL, 0, 5, VUUID, 11, false, NULL, 16, CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR,
+                                      ol_mock_collect, &m, &items, &got, &m2) == 0);
+        CHECK(got == 16 && memcmp(items[0].oid, m.recs[idx].oid, 16) == 0);
+        cs_objlist_items_free(items, got);
+    }
+
+#ifdef TSDB_TEST_HOOKS
+    /* 6. TTL expiry triggers a fresh collect after > 5,000 ms. */
+    {
+        atomic_store(&fake_clock_ms, 100000);
+        chunkpeer_test_now_ms = f_now_ms;
+        chunkpeer_objlist_cache_clear();
+        struct cs_objlist_item *items = NULL;
+        uint32_t got = 0;
+        bool m2 = false;
+        unsigned before = atomic_load(&m.collect_calls);
+        CHECK(chunkpeer_objlist_serve(VOL, 0, 5, VUUID, 11, false, NULL, 16, CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR,
+                                      ol_mock_collect, &m, &items, &got, &m2) == 0);
+        uint8_t c0[16];
+        memcpy(c0, items[got - 1].oid, 16);
+        cs_objlist_items_free(items, got);
+        CHECK(atomic_load(&m.collect_calls) == before + 1);
+
+        atomic_store(&fake_clock_ms, 106000); /* +6s > 5s TTL */
+        CHECK(chunkpeer_objlist_serve(VOL, 0, 5, VUUID, 11, true, c0, 16, CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR,
+                                      ol_mock_collect, &m, &items, &got, &m2) == 0);
+        cs_objlist_items_free(items, got);
+        CHECK(atomic_load(&m.collect_calls) == before + 2);
+        chunkpeer_test_now_ms = NULL;
+    }
+#endif
+
+    /* 7. Concurrent paginated readers (8 threads) over 2,501 unique objects. */
+    {
+        pthread_t th[8];
+        struct ol_conc_arg args[8];
+        for (int i = 0; i < 8; i++) {
+            args[i] = (struct ol_conc_arg){.m = &m, .vol = VOL, .epoch = 5, .pgen = 11, .expect_n = NUNIQ + 1};
+            CHECK(pthread_create(&th[i], NULL, ol_conc_reader, &args[i]) == 0);
+        }
+        for (int i = 0; i < 8; i++) {
+            CHECK(pthread_join(th[i], NULL) == 0);
+            CHECK(args[i].ok);
+        }
+    }
+
+    /* 8. Teardown frees all cached bytes and entries. */
+    chunkpeer_objlist_cache_clear();
+    chunkpeer_objlist_cache_stats(&chits, &cmisses, &cbytes, &cents);
+    CHECK(cbytes == 0 && cents == 0);
+
+    free(got_oids);
+    free(m.recs);
+    free(m.sums_buf);
+    pthread_mutex_destroy(&m.mu);
+}
+
 int main(int argc, char **argv)
 {
     const char *base = "/tmp";
@@ -1868,6 +2449,9 @@ int main(int argc, char **argv)
     test_hedge_degrade_and_stripes();
     test_hedge_e15_e11();
     test_hedge_threads();
+    test_many_peers_sharded();
+    test_pool_and_par_read_4mib();
+    test_objlist_cache_pagination();
     char cmd[PATH_MAX + 16];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", S);
     if (system(cmd) != 0)

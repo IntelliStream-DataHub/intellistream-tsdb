@@ -693,6 +693,7 @@ void chunkpeer_cluster_stop(void)
     creport_metric_collector_del("tsdb_chunk_scrub_reports_received_total");
     cluster_set_gc_kick(NULL);
     atomic_store_explicit(&ecgcmk_release_crash_hook, NULL, memory_order_release);
+    chunkpeer_objlist_cache_clear();
     if (!atomic_exchange(&src_started, false))
         return;
     pthread_mutex_lock(&src_mu);
@@ -766,41 +767,70 @@ int chunkpeer_cluster_prepare(uint32_t volume, const char *vdir)
 
 /* ---------------------------------------------------------------- R9 OBJLIST/REOPEN servers & sfill cluster glue */
 
-static int ec_rec_oid_cmp(const void *a, const void *b)
-{
-    const ec_record *const *ra = a;
-    const ec_record *const *rb = b;
-    return memcmp((*ra)->oid, (*rb)->oid, 16);
-}
+struct cp_ol_cluster_ctx {
+    eng *e;
+    uint32_t volume;
+    uint64_t snap_epoch;
+};
 
-static void rec_heap_sift_up(const ec_record **h, size_t i)
+static int cp_objlist_collect(void *arg, uint64_t max_version, cp_objlist_build_fn build, void *build_arg)
 {
-    while (i > 0) {
-        size_t p = (i - 1) / 2;
-        if (memcmp(h[p]->oid, h[i]->oid, 16) >= 0)
-            break;
-        const ec_record *tmp = h[p];
-        h[p] = h[i];
-        h[i] = tmp;
-        i = p;
-    }
-}
+    struct cp_ol_cluster_ctx *cc = arg;
+    eng *e = cc->e;
+    uint32_t volume = cc->volume;
+    size_t np = 0;
+    part **ps = db_snapshot(e, INT64_MIN, INT64_MAX, &np);
+    if (!ps)
+        return TSDB_ERR_NOMEM;
 
-static void rec_heap_sift_down(const ec_record **h, size_t n, size_t i)
-{
-    for (;;) {
-        size_t l = 2 * i + 1, r = l + 1, big = i;
-        if (l < n && memcmp(h[l]->oid, h[big]->oid, 16) > 0)
-            big = l;
-        if (r < n && memcmp(h[r]->oid, h[big]->oid, 16) > 0)
-            big = r;
-        if (big == i)
-            break;
-        const ec_record *tmp = h[i];
-        h[i] = h[big];
-        h[big] = tmp;
-        i = big;
+    /* Post-snapshot leader, lease, epoch, and active-settle re-verification (r9-fill Round-3 follow-up + D10). */
+    bool still_ok = cvol_led(volume) && cluster_lease_valid();
+    if (still_ok) {
+        uint64_t post_sv = eccold_active_sv(e);
+        if (post_sv != 0 && (max_version == 0 || post_sv < max_version))
+            still_ok = false;
     }
+    if (still_ok) {
+        const struct cluster_copy *c2 = cluster_copy_get();
+        const struct cluster_copy_vol *cv2 = c2 ? cluster_copy_vol(c2, volume) : NULL;
+        still_ok = cv2 && cv2->nstripe > 0 && c2->self != 0 && cv2->leader == c2->self &&
+                   cv2->epoch == cc->snap_epoch && (max_version == 0 || cv2->stripe_version >= max_version);
+        cluster_copy_put(c2);
+    }
+    if (!still_ok) {
+        db_release(ps, np);
+        return TSDB_ERR_UNAVAILABLE;
+    }
+
+    struct cp_objlist_raw *raw = np ? malloc(np * sizeof *raw) : NULL;
+    if (np && !raw) {
+        db_release(ps, np);
+        return TSDB_ERR_NOMEM;
+    }
+    size_t nr = 0;
+    for (size_t i = 0; i < np; i++) {
+        struct ecpart *ep = atomic_load_explicit(&ps[i]->ec, memory_order_acquire);
+        if (!ep || ep->test_mark)
+            continue;
+        if (max_version != 0 && ep->rec.stripe_version >= max_version)
+            continue;
+        const ec_record *r = &ep->rec;
+        struct cp_objlist_raw *dst = &raw[nr++];
+        memcpy(dst->oid, r->oid, 16);
+        dst->k = r->k;
+        dst->m = r->m;
+        dst->cell_bytes = r->cell_bytes;
+        dst->object_len = r->object_len;
+        dst->positions = r->positions;
+        dst->writer_epoch = r->writer_epoch;
+        dst->stripe_version = r->stripe_version;
+        dst->nsums = r->nsums;
+        dst->sums = r->sums;
+    }
+    int rc = build(build_arg, raw, nr);
+    free(raw);
+    db_release(ps, np);
+    return rc;
 }
 
 static int cp_objlist_srv(void *arg, uint32_t volume, uint64_t max_version, bool has_cursor,
@@ -822,8 +852,10 @@ static int cp_objlist_srv(void *arg, uint32_t volume, uint64_t max_version, bool
      * already adopted >= max_version (D10 barrier) and has no in-flight settle at stripe_version < max_version.
      * Repeat the leader + lease + version check after db_snapshot so a deposition racing with db_snapshot can never
      * serve an incomplete list. */
-    if (!cvol_led(volume) || !cluster_lease_valid())
+    if (!cvol_led(volume) || !cluster_lease_valid()) {
+        chunkpeer_objlist_cache_invalidate_vol(volume);
         return TSDB_ERR_UNAVAILABLE;
+    }
     const struct cluster_copy *c = cluster_copy_get();
     if (!c)
         return TSDB_ERR_UNAVAILABLE;
@@ -834,12 +866,16 @@ static int cp_objlist_srv(void *arg, uint32_t volume, uint64_t max_version, bool
     if (allowed)
         snap_epoch = cv->epoch;
     cluster_copy_put(c);
-    if (!allowed)
+    if (!allowed) {
+        chunkpeer_objlist_cache_invalidate_vol(volume);
         return TSDB_ERR_UNAVAILABLE;
+    }
 
     eng *e = tsdb_cvol_ref(db, volume);
-    if (!e)
+    if (!e) {
+        chunkpeer_objlist_cache_invalidate_vol(volume);
         return TSDB_ERR_UNAVAILABLE;
+    }
     uint64_t active_sv = eccold_active_sv(e);
     if (active_sv != 0 && (max_version == 0 || active_sv < max_version)) {
         tsdb_cvol_unref(&e);
@@ -848,135 +884,19 @@ static int cp_objlist_srv(void *arg, uint32_t volume, uint64_t max_version, bool
     const uint8_t *vu = tier_vuuid(e);
     if (!vu) {
         tsdb_cvol_unref(&e);
+        chunkpeer_objlist_cache_invalidate_vol(volume);
         return TSDB_ERR_UNAVAILABLE;
     }
     memcpy(vuuid_out, vu, 16);
 
-    size_t np = 0;
-    part **ps = db_snapshot(e, INT64_MIN, INT64_MAX, &np);
-    if (!ps) {
-        tsdb_cvol_unref(&e);
-        return TSDB_ERR_NOMEM;
-    }
-
-    /* Post-snapshot leader, lease, epoch, and active-settle re-verification (r9-fill Round-3 follow-up + D10). */
-    bool still_ok = cvol_led(volume) && cluster_lease_valid();
-    if (still_ok) {
-        uint64_t post_sv = eccold_active_sv(e);
-        if (post_sv != 0 && (max_version == 0 || post_sv < max_version))
-            still_ok = false;
-    }
-    if (still_ok) {
-        const struct cluster_copy *c2 = cluster_copy_get();
-        const struct cluster_copy_vol *cv2 = c2 ? cluster_copy_vol(c2, volume) : NULL;
-        still_ok = cv2 && cv2->nstripe > 0 && c2->self != 0 && cv2->leader == c2->self &&
-                   cv2->epoch == snap_epoch && (max_version == 0 || cv2->stripe_version >= max_version);
-        cluster_copy_put(c2);
-    }
-    if (!still_ok) {
-        db_release(ps, np);
-        tsdb_cvol_unref(&e);
-        return TSDB_ERR_UNAVAILABLE;
-    }
-
-    /* Bounded top-K selection (keep at most max_entries + 1 smallest unique oids above cursor) so each page
-     * uses O(K) memory and avoids sorting all N parts of a large volume. */
-    size_t keep = (size_t)max_entries + 1;
-    const ec_record **recs = malloc(keep * sizeof *recs);
-    if (!recs) {
-        db_release(ps, np);
-        tsdb_cvol_unref(&e);
-        return TSDB_ERR_NOMEM;
-    }
-    size_t nu = 0;
-    for (size_t i = 0; i < np; i++) {
-        struct ecpart *ep = atomic_load_explicit(&ps[i]->ec, memory_order_acquire);
-        if (!ep || ep->test_mark)
-            continue;
-        if (max_version != 0 && ep->rec.stripe_version >= max_version)
-            continue;
-        if (has_cursor && memcmp(ep->rec.oid, cursor_oid, 16) <= 0)
-            continue;
-        if (nu == keep && memcmp(ep->rec.oid, recs[0]->oid, 16) >= 0)
-            continue;
-        bool dup = false;
-        for (size_t j = 0; j < nu; j++)
-            if (memcmp(recs[j]->oid, ep->rec.oid, 16) == 0) {
-                dup = true;
-                break;
-            }
-        if (dup)
-            continue;
-        if (nu < keep) {
-            recs[nu] = &ep->rec;
-            rec_heap_sift_up(recs, nu++);
-        } else {
-            recs[0] = &ep->rec;
-            rec_heap_sift_down(recs, nu, 0);
-        }
-    }
-    if (nu > 1)
-        qsort(recs, nu, sizeof *recs, ec_rec_oid_cmp);
-
-    size_t take = 0;
-    size_t bytes = CS_OBJLIST_HDR;
-    for (size_t i = 0; i < nu && take < max_entries; i++) {
-        size_t need = CS_OBJLIST_ENTRY_HDR + (size_t)(recs[i]->nsums * 8);
-        if (take > 0 && bytes + need > max_bytes)
-            break;
-        if (bytes + need > CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR) {
-            if (take == 0) {
-                free(recs);
-                db_release(ps, np);
-                tsdb_cvol_unref(&e);
-                return TSDB_ERR_INVALID;
-            }
-            break;
-        }
-        bytes += need;
-        take++;
-    }
-    *more_out = take < nu;
-
-    struct cs_objlist_item *out = take ? calloc(take, sizeof *out) : NULL;
-    if (take && !out) {
-        free(recs);
-        db_release(ps, np);
-        tsdb_cvol_unref(&e);
-        return TSDB_ERR_NOMEM;
-    }
-    for (size_t i = 0; i < take; i++) {
-        const ec_record *r = recs[i];
-        memcpy(out[i].oid, r->oid, 16);
-        if (chunk_geom_make(&out[i].g, r->k, r->m, r->cell_bytes, r->object_len) != 0) {
-            cs_objlist_items_free(out, (uint32_t)(i + 1));
-            free(recs);
-            db_release(ps, np);
-            tsdb_cvol_unref(&e);
-            return TSDB_ERR_CORRUPT;
-        }
-        out[i].positions = r->positions;
-        out[i].writer_epoch = r->writer_epoch;
-        out[i].stripe_version = r->stripe_version;
-        out[i].nsums = r->nsums;
-        if (r->nsums > 0) {
-            out[i].sums = malloc((size_t)r->nsums * sizeof(uint64_t));
-            if (!out[i].sums) {
-                cs_objlist_items_free(out, (uint32_t)(i + 1));
-                free(recs);
-                db_release(ps, np);
-                tsdb_cvol_unref(&e);
-                return TSDB_ERR_NOMEM;
-            }
-            memcpy(out[i].sums, r->sums, (size_t)r->nsums * sizeof(uint64_t));
-        }
-    }
-    free(recs);
-    db_release(ps, np);
+    /* Sample parts_gen BEFORE db_snapshot so any concurrent part insertion/removal invalidates the cached snapshot
+     * on the next page rather than falsely stamping an older snapshot with a newer parts_gen. */
+    uint64_t pgen = atomic_load_explicit(&e->parts_gen, memory_order_acquire);
+    struct cp_ol_cluster_ctx cc = {.e = e, .volume = volume, .snap_epoch = snap_epoch};
+    int rc = chunkpeer_objlist_serve(volume, max_version, snap_epoch, vu, pgen, has_cursor, cursor_oid, max_entries,
+                                     max_bytes, cp_objlist_collect, &cc, items_out, n_out, more_out);
     tsdb_cvol_unref(&e);
-    *items_out = out;
-    *n_out = (uint32_t)take;
-    return 0;
+    return rc;
 }
 
 /* R9 (D12, r9-whole): server-side guard for CS_OP_DEL_REL. Refuses release deletes if this node's metadata copy
@@ -2979,8 +2899,10 @@ static void *sf_watch_main(void *arg)
 
                 tsdb *db = atomic_load_explicit(&G_db, memory_order_acquire);
                 for (uint32_t i = 0; i < nreopen; i++) {
-                    if (reopen_vols[i].clear_filled)
+                    if (reopen_vols[i].clear_filled) {
                         chunkpeer_filled_clear_vol(reopen_vols[i].vol);
+                        chunkpeer_objlist_cache_invalidate_vol(reopen_vols[i].vol);
+                    }
                     if (db) {
                         eng *e = tsdb_cvol_ref(db, reopen_vols[i].vol);
                         if (e) {
@@ -3277,6 +3199,7 @@ void sfill_cluster_stop(void)
     sfill_free(sf);
     sreconcile_free(rec);
     SF.started = false;
+    chunkpeer_objlist_cache_clear();
     cluster_set_fills(NULL, 0);
     if (!live_objs_test_skip()) {
         pthread_mutex_lock(&live_pub_mu);

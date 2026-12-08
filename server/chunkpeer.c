@@ -216,7 +216,7 @@ static int stage_sums(int fd, const uint64_t *sums, uint64_t n)
     return 0;
 }
 
-#define CP_MEMFD_MAX (16u << 20)
+#define CP_MEMFD_MAX (64u << 20)
 
 static int stage_open_fd(const char *stage_dir, bool use_memfd)
 {
@@ -440,7 +440,9 @@ static int p_put_stream(void *ctx, const uint8_t oid[16], const chunk_geom *g, u
 }
 
 /* ---------------------------------------------------------------- per-server latency, hedging & read-avoid (E31) */
-#define CP_PEERS_MAX CHUNKPEER_PEERS_MAX
+/* Sharded dynamic peer table: 256 cache-line-aligned hash buckets with per-bucket lock and zero fixed peer cap,
+ * plus an atomic active-avoid counter so healthy reads bypass locking in cp_peer_is_avoid() completely. */
+#define CP_PEER_BUCKETS 256u
 #define CP_LAT_WIN 128        /* sliding read latency window (samples per peer) */
 #define CP_HEDGE_MIN_MS 20    /* E31: hedge timer floor 20 ms */
 #define CP_HEDGE_MAX_MS 500   /* E31: hedge timer ceiling 500 ms */
@@ -452,21 +454,42 @@ static int p_put_stream(void *ctx, const uint8_t oid[16], const chunk_geom *g, u
 #define CP_AVOID_DUR_MS 30000 /* E31: 30 s read-avoid duration */
 
 typedef struct cp_peer {
+    struct cp_peer *next;
     uint32_t node;
     uint32_t lat_us[CP_LAT_WIN];
     unsigned lat_n, lat_pos;
     uint32_t p99_us;
     uint32_t hedge_ms;
     int tokens;
+    bool avoid_active;
     int64_t tmo_ms[CP_AVOID_THRESH];
     unsigned tmo_n, tmo_pos;
     int64_t avoid_until_ms;
     uint64_t reads, hedges, avoids, decoded_cells;
 } cp_peer;
 
-static pthread_mutex_t cp_mu = PTHREAD_MUTEX_INITIALIZER;
-static cp_peer cp_peers[CP_PEERS_MAX];
-static size_t cp_npeers;
+typedef struct cp_peer_bucket {
+    _Alignas(64) pthread_mutex_t mu;
+    cp_peer *head;
+} cp_peer_bucket;
+
+static cp_peer_bucket cp_buckets[CP_PEER_BUCKETS];
+static pthread_once_t cp_peers_once = PTHREAD_ONCE_INIT;
+static _Atomic uint64_t cp_avoid_active;
+
+static void cp_peers_init_once(void)
+{
+    for (size_t i = 0; i < CP_PEER_BUCKETS; i++)
+        pthread_mutex_init(&cp_buckets[i].mu, NULL);
+}
+
+static cp_peer_bucket *cp_peer_bucket_of(uint32_t node)
+{
+    pthread_once(&cp_peers_once, cp_peers_init_once);
+    uint32_t h = node * 2654435761u;
+    h ^= h >> 16;
+    return &cp_buckets[h & (CP_PEER_BUCKETS - 1u)];
+}
 
 static int64_t cp_now_ms(void)
 {
@@ -486,33 +509,44 @@ static uint64_t cp_now_us(void)
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
-static cp_peer *cp_peer_find_locked(uint32_t node)
+static cp_peer *cp_peer_find_locked(const cp_peer_bucket *b, uint32_t node)
 {
-    for (size_t i = 0; i < cp_npeers; i++)
-        if (cp_peers[i].node == node)
-            return &cp_peers[i];
+    for (cp_peer *p = b->head; p; p = p->next)
+        if (p->node == node)
+            return p;
     return NULL;
 }
 
-static cp_peer *cp_peer_get_locked(uint32_t node)
+static cp_peer *cp_peer_get_locked(cp_peer_bucket *b, uint32_t node)
 {
-    cp_peer *p = cp_peer_find_locked(node);
+    cp_peer *p = cp_peer_find_locked(b, node);
     if (p)
         return p;
-    if (cp_npeers >= CP_PEERS_MAX)
+    pthread_mutex_unlock(&b->mu);
+    cp_peer *nw = calloc(1, sizeof *nw);
+    if (nw) {
+        nw->node = node;
+        nw->hedge_ms = CP_HEDGE_MIN_MS;
+        nw->tokens = CP_BUCKET_INIT;
+    }
+    pthread_mutex_lock(&b->mu);
+    p = cp_peer_find_locked(b, node);
+    if (p) {
+        free(nw);
+        return p;
+    }
+    if (!nw)
         return NULL;
-    p = &cp_peers[cp_npeers++];
-    memset(p, 0, sizeof *p);
-    p->node = node;
-    p->hedge_ms = CP_HEDGE_MIN_MS;
-    p->tokens = CP_BUCKET_INIT;
-    return p;
+    nw->next = b->head;
+    b->head = nw;
+    return nw;
 }
 
 static void cp_peer_record_lat(uint32_t node, uint32_t us)
 {
-    pthread_mutex_lock(&cp_mu);
-    cp_peer *p = cp_peer_get_locked(node);
+    cp_peer_bucket *b = cp_peer_bucket_of(node);
+    pthread_mutex_lock(&b->mu);
+    cp_peer *p = cp_peer_get_locked(b, node);
     if (p) {
         p->lat_us[p->lat_pos] = us;
         p->lat_pos = (p->lat_pos + 1) % CP_LAT_WIN;
@@ -537,29 +571,31 @@ static void cp_peer_record_lat(uint32_t node, uint32_t us)
             hms = CP_HEDGE_MAX_MS;
         p->hedge_ms = (uint32_t)hms;
     }
-    pthread_mutex_unlock(&cp_mu);
+    pthread_mutex_unlock(&b->mu);
 }
 
 static uint32_t cp_peer_begin_read(uint32_t node, bool credit_bucket)
 {
     uint32_t hms = CP_HEDGE_MIN_MS;
-    pthread_mutex_lock(&cp_mu);
-    cp_peer *p = cp_peer_get_locked(node);
+    cp_peer_bucket *b = cp_peer_bucket_of(node);
+    pthread_mutex_lock(&b->mu);
+    cp_peer *p = cp_peer_get_locked(b, node);
     if (p) {
         p->reads++;
         if (credit_bucket && p->tokens < CP_BUCKET_CAP)
             p->tokens++;
         hms = p->hedge_ms;
     }
-    pthread_mutex_unlock(&cp_mu);
+    pthread_mutex_unlock(&b->mu);
     return hms;
 }
 
 static bool cp_peer_reserve_hedge(uint32_t node)
 {
     bool ok = false;
-    pthread_mutex_lock(&cp_mu);
-    cp_peer *p = cp_peer_get_locked(node);
+    cp_peer_bucket *b = cp_peer_bucket_of(node);
+    pthread_mutex_lock(&b->mu);
+    cp_peer *p = cp_peer_get_locked(b, node);
     if (p) {
         if (chunkpeer_mutant == CP_MUT_HEDGEALL) {
             ok = true;
@@ -568,47 +604,54 @@ static bool cp_peer_reserve_hedge(uint32_t node)
             ok = true;
         }
     }
-    pthread_mutex_unlock(&cp_mu);
+    pthread_mutex_unlock(&b->mu);
     return ok;
 }
 
 static void cp_peer_commit_hedge(uint32_t node)
 {
-    pthread_mutex_lock(&cp_mu);
-    cp_peer *p = cp_peer_get_locked(node);
+    cp_peer_bucket *b = cp_peer_bucket_of(node);
+    pthread_mutex_lock(&b->mu);
+    cp_peer *p = cp_peer_get_locked(b, node);
     if (p)
         p->hedges++;
-    pthread_mutex_unlock(&cp_mu);
+    pthread_mutex_unlock(&b->mu);
 }
 
 static void cp_peer_cancel_hedge(uint32_t node)
 {
     if (chunkpeer_mutant == CP_MUT_HEDGEALL)
         return;
-    pthread_mutex_lock(&cp_mu);
-    cp_peer *p = cp_peer_find_locked(node);
+    cp_peer_bucket *b = cp_peer_bucket_of(node);
+    pthread_mutex_lock(&b->mu);
+    cp_peer *p = cp_peer_find_locked(b, node);
     if (p) {
         p->tokens += CP_BUCKET_COST;
         if (p->tokens > CP_BUCKET_CAP)
             p->tokens = CP_BUCKET_CAP;
     }
-    pthread_mutex_unlock(&cp_mu);
+    pthread_mutex_unlock(&b->mu);
 }
 
 static void cp_peer_record_timeout(uint32_t node)
 {
-    pthread_mutex_lock(&cp_mu);
+    cp_peer_bucket *b = cp_peer_bucket_of(node);
+    pthread_mutex_lock(&b->mu);
     int64_t now = cp_now_ms();
-    cp_peer *p = cp_peer_get_locked(node);
+    cp_peer *p = cp_peer_get_locked(b, node);
     if (p) {
         if (p->avoid_until_ms > now) {
-            pthread_mutex_unlock(&cp_mu);
+            pthread_mutex_unlock(&b->mu);
             return;
         }
         if (p->avoid_until_ms > 0) {
             p->avoid_until_ms = 0;
             p->tmo_n = 0;
             p->tmo_pos = 0;
+            if (p->avoid_active) {
+                p->avoid_active = false;
+                atomic_fetch_sub_explicit(&cp_avoid_active, 1, memory_order_acq_rel);
+            }
             fprintf(stderr, "tsdbd: chunk peer %" PRIu32 ": read-avoid expired: resuming direct reads\n", node);
         }
         p->tmo_ms[p->tmo_pos] = now;
@@ -626,22 +669,29 @@ static void cp_peer_record_timeout(uint32_t node)
                 p->avoid_until_ms = now + dur;
                 p->tmo_n = 0;
                 p->tmo_pos = 0;
+                if (!p->avoid_active) {
+                    p->avoid_active = true;
+                    atomic_fetch_add_explicit(&cp_avoid_active, 1, memory_order_release);
+                }
                 fprintf(stderr, "tsdbd: chunk peer %" PRIu32 ": %d read timeouts in %d s: read-avoid for %lld s\n",
                         node, CP_AVOID_THRESH, CP_AVOID_WIN_MS / 1000, (long long)(dur / 1000));
             }
         }
     }
-    pthread_mutex_unlock(&cp_mu);
+    pthread_mutex_unlock(&b->mu);
 }
 
 static bool cp_peer_is_avoid(uint32_t node, bool count_avoid)
 {
     if (chunkpeer_mutant == CP_MUT_NOAVOID)
         return false;
+    if (atomic_load_explicit(&cp_avoid_active, memory_order_acquire) == 0)
+        return false;
     bool av = false;
-    pthread_mutex_lock(&cp_mu);
+    cp_peer_bucket *b = cp_peer_bucket_of(node);
+    pthread_mutex_lock(&b->mu);
     int64_t now = cp_now_ms();
-    cp_peer *p = cp_peer_find_locked(node);
+    cp_peer *p = cp_peer_find_locked(b, node);
     if (p && p->avoid_until_ms > 0) {
         if (now < p->avoid_until_ms) {
             av = true;
@@ -651,10 +701,14 @@ static bool cp_peer_is_avoid(uint32_t node, bool count_avoid)
             p->avoid_until_ms = 0;
             p->tmo_n = 0;
             p->tmo_pos = 0;
+            if (p->avoid_active) {
+                p->avoid_active = false;
+                atomic_fetch_sub_explicit(&cp_avoid_active, 1, memory_order_acq_rel);
+            }
             fprintf(stderr, "tsdbd: chunk peer %" PRIu32 ": read-avoid expired: resuming direct reads\n", node);
         }
     }
-    pthread_mutex_unlock(&cp_mu);
+    pthread_mutex_unlock(&b->mu);
     return av;
 }
 
@@ -662,41 +716,62 @@ static void cp_peer_add_decoded(uint32_t node, uint64_t n)
 {
     if (n == 0)
         return;
-    pthread_mutex_lock(&cp_mu);
-    cp_peer *p = cp_peer_get_locked(node);
+    cp_peer_bucket *b = cp_peer_bucket_of(node);
+    pthread_mutex_lock(&b->mu);
+    cp_peer *p = cp_peer_get_locked(b, node);
     if (p)
         p->decoded_cells += n;
-    pthread_mutex_unlock(&cp_mu);
+    pthread_mutex_unlock(&b->mu);
 }
 
 size_t chunkpeer_peer_stats_get(struct chunkpeer_peer_stats *out, size_t cap)
 {
+    if (!out || cap == 0)
+        return 0;
+    pthread_once(&cp_peers_once, cp_peers_init_once);
     size_t n = 0;
-    pthread_mutex_lock(&cp_mu);
     int64_t now = cp_now_ms();
-    for (size_t i = 0; i < cp_npeers && n < cap; i++) {
-        const cp_peer *p = &cp_peers[i];
-        out[n++] = (struct chunkpeer_peer_stats){
-            .peer = p->node,
-            .reads = p->reads,
-            .hedges = p->hedges,
-            .avoids = p->avoids,
-            .decoded_cells = p->decoded_cells,
-            .hedge_ms = p->hedge_ms,
-            .p99_ms = (double)p->p99_us / 1000.0,
-            .read_avoid = (chunkpeer_mutant != CP_MUT_NOAVOID && p->avoid_until_ms > now) ? 1 : 0,
-        };
+    for (size_t i = 0; i < CP_PEER_BUCKETS && n < cap; i++) {
+        cp_peer_bucket *b = &cp_buckets[i];
+        pthread_mutex_lock(&b->mu);
+        for (const cp_peer *p = b->head; p && n < cap; p = p->next) {
+            out[n++] = (struct chunkpeer_peer_stats){
+                .peer = p->node,
+                .reads = p->reads,
+                .hedges = p->hedges,
+                .avoids = p->avoids,
+                .decoded_cells = p->decoded_cells,
+                .hedge_ms = p->hedge_ms,
+                .p99_ms = (double)p->p99_us / 1000.0,
+                .read_avoid = (chunkpeer_mutant != CP_MUT_NOAVOID && p->avoid_until_ms > now) ? 1 : 0,
+            };
+        }
+        pthread_mutex_unlock(&b->mu);
     }
-    pthread_mutex_unlock(&cp_mu);
     return n;
 }
 
 void chunkpeer_hedge_reset(void)
 {
-    pthread_mutex_lock(&cp_mu);
-    cp_npeers = 0;
-    memset(cp_peers, 0, sizeof cp_peers);
-    pthread_mutex_unlock(&cp_mu);
+    pthread_once(&cp_peers_once, cp_peers_init_once);
+    for (size_t i = 0; i < CP_PEER_BUCKETS; i++) {
+        cp_peer_bucket *b = &cp_buckets[i];
+        pthread_mutex_lock(&b->mu);
+        cp_peer *list = b->head;
+        b->head = NULL;
+        uint64_t cleared = 0;
+        for (cp_peer *p = list; p; p = p->next)
+            if (p->avoid_active)
+                cleared++;
+        if (cleared)
+            atomic_fetch_sub_explicit(&cp_avoid_active, cleared, memory_order_acq_rel);
+        pthread_mutex_unlock(&b->mu);
+        while (list) {
+            cp_peer *nx = list->next;
+            free(list);
+            list = nx;
+        }
+    }
 }
 
 /* ---------------------------------------------------------------- R9 filled-object tracking (D10) */
@@ -1157,18 +1232,53 @@ static fan *fan_new(const struct chunkpeer *cp, uint32_t volume, uint64_t epoch,
 
 /* Cached pool of detached workers shared by p_put_stream, fan_run, and read_race primary/hedge tasks: avoids
  * pthread_create per healthy put/open/read while still spawning overflow threads when peers hang (never starves or
- * deadlocks on nested calls). */
-#define CP_POOL_MAX 32
+ * deadlocks on nested calls). Pool capacity scales dynamically as clamp(4 * ncpus, 64, 256). */
+#define CP_POOL_MIN 64
+#define CP_POOL_MAX_CAP 256
 #define CP_POOL_IDLE_MS 5000
 
 static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pool_cv;
 static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
 static cp_job *pool_head, *pool_tail;
-static int pool_idle, pool_queued, pool_total;
+static int pool_idle, pool_queued, pool_total, pool_peak;
+static int pool_max = CP_POOL_MIN;
+static _Atomic uint64_t pool_oneshots;
 static bool pool_draining;
 
-static void pool_init_once(void) { tsdb_cond_init_mono(&pool_cv); }
+static void pool_init_once(void)
+{
+    tsdb_cond_init_mono(&pool_cv);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int cap = ncpu > 0 ? (int)(ncpu * 4) : CP_POOL_MIN;
+    if (cap < CP_POOL_MIN)
+        cap = CP_POOL_MIN;
+    if (cap > CP_POOL_MAX_CAP)
+        cap = CP_POOL_MAX_CAP;
+    pool_max = cap;
+}
+
+void chunkpeer_pool_stats(int *max_out, int *peak_out, uint64_t *oneshots_out)
+{
+    pthread_once(&pool_once, pool_init_once);
+    pthread_mutex_lock(&pool_mu);
+    if (max_out)
+        *max_out = pool_max;
+    if (peak_out)
+        *peak_out = pool_peak;
+    pthread_mutex_unlock(&pool_mu);
+    if (oneshots_out)
+        *oneshots_out = atomic_load_explicit(&pool_oneshots, memory_order_relaxed);
+}
+
+void chunkpeer_pool_stats_reset(void)
+{
+    pthread_once(&pool_once, pool_init_once);
+    pthread_mutex_lock(&pool_mu);
+    pool_peak = pool_total;
+    pthread_mutex_unlock(&pool_mu);
+    atomic_store_explicit(&pool_oneshots, 0, memory_order_relaxed);
+}
 
 static void *pool_oneshot_main(void *arg)
 {
@@ -1245,9 +1355,12 @@ static int pool_submit(cp_job *j)
         pthread_mutex_unlock(&pool_mu);
         return 0;
     }
-    bool pooled = !pool_draining && pool_total < CP_POOL_MAX;
-    if (pooled)
+    bool pooled = !pool_draining && pool_total < pool_max;
+    if (pooled) {
         pool_total++;
+        if (pool_total > pool_peak)
+            pool_peak = pool_total;
+    }
     pthread_mutex_unlock(&pool_mu);
 
     pthread_attr_t at;
@@ -1269,6 +1382,8 @@ static int pool_submit(cp_job *j)
         atomic_fetch_sub(&fan_threads, 1);
         return -1;
     }
+    if (!pooled)
+        atomic_fetch_add_explicit(&pool_oneshots, 1, memory_order_relaxed);
     return 0;
 }
 
@@ -2068,8 +2183,9 @@ static int p_obj_open(void *ctx, const uint8_t oid[16], const chunk_geom *expect
     return p_obj_open_ver(ctx, oid, expect, rec_sums, 0, 0, out);
 }
 
-/* Cap per-peer coalesced parallel read size to 512 KiB so slow detached reads stay bounded and predictable. */
-#define CP_PAR_READ_MAX (512u * 1024u)
+/* Cap per-peer coalesced parallel read size to 4 MiB (matching CS_READ_MAX, well within PL_FRAME_MAX = 8 MiB). */
+#define CP_PAR_READ_MAX (4u << 20)
+_Static_assert(CP_PAR_READ_MAX <= CS_READ_MAX, "CP_PAR_READ_MAX must not exceed CS_READ_MAX");
 
 /* Refcounted parallel multi-peer read batch for healthy multi-cell remote EC reads: launches one coalesced
  * CS_OP_READ per touched data peer concurrently (up to CP_PAR_READ_MAX per peer), zero extra copy from net->call.
@@ -3489,4 +3605,494 @@ int chunkpeer_notify_reconcile(struct chunksrv *cs, uint32_t self, uint32_t node
                  : chunksrv_call_kind(cs, node, PL_KIND_CHUNK, &r, timeout_ms, &arc, &body, &bl);
     free(body);
     return rc ? rc : arc;
+}
+
+/* ---------------------------------------------------------------- P0.5 bounded sorted OBJLIST pagination cache */
+#define CP_OL_CACHE_SLOTS 16u
+#define CP_OL_CACHE_MAX_BYTES (32u << 20) /* 32 MiB total across all cached sorted snapshots */
+#define CP_OL_CACHE_TTL_MS 5000           /* 5 s monotonic TTL */
+
+typedef struct cp_ol_ent {
+    uint8_t oid[16];
+    uint16_t k, m;
+    uint32_t cell_bytes;
+    uint64_t object_len;
+    uint32_t positions;
+    uint64_t writer_epoch;
+    uint64_t stripe_version;
+    uint64_t nsums;
+    size_t sums_off; /* offset in snap->sums_pool */
+} cp_ol_ent;
+
+typedef struct cp_ol_snap {
+    _Atomic uint64_t refs;
+    uint32_t volume;
+    uint64_t max_version;
+    uint64_t epoch;
+    uint64_t parts_gen;
+    uint8_t vuuid[16];
+    int64_t created_ms;
+    uint64_t lru_stamp;
+    size_t n;
+    size_t bytes;
+    bool has_min;
+    bool complete_tail;
+    uint8_t min_oid[16];
+    cp_ol_ent *ents;
+    uint64_t *sums_pool;
+} cp_ol_snap;
+
+static pthread_mutex_t cp_ol_mu = PTHREAD_MUTEX_INITIALIZER;
+static cp_ol_snap *cp_ol_slots[CP_OL_CACHE_SLOTS];
+static size_t cp_ol_bytes;
+static uint64_t cp_ol_lru_seq;
+static uint64_t cp_ol_hits, cp_ol_misses;
+
+static void cp_ol_snap_unref(cp_ol_snap *s)
+{
+    if (s && atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel) == 1) {
+        free(s->ents);
+        free(s->sums_pool);
+        free(s);
+    }
+}
+
+static size_t cp_ol_upper_bound(const cp_ol_ent *ents, size_t n, const uint8_t oid[16])
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (memcmp(ents[mid].oid, oid, 16) <= 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static int cp_ol_raw_ptr_cmp(const void *a, const void *b)
+{
+    const struct cp_objlist_raw *const *ra = a;
+    const struct cp_objlist_raw *const *rb = b;
+    return memcmp((*ra)->oid, (*rb)->oid, 16);
+}
+
+static size_t cp_ol_raw_upper_bound(const struct cp_objlist_raw *const *ptrs, size_t n, const uint8_t oid[16])
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (memcmp(ptrs[mid]->oid, oid, 16) <= 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* Slices one page out of immutable `snap`. Returns 0 on success, 1 when `require_window` is set and the page ran off
+ * the end of a truncated window (!complete_tail), or negative TSDB_ERR_* on error. */
+static int cp_ol_slice_page(const cp_ol_snap *snap, bool has_cursor, const uint8_t cursor_oid[16], uint32_t max_entries,
+                            size_t max_bytes, bool require_window, struct cs_objlist_item **items_out, uint32_t *n_out,
+                            bool *more_out)
+{
+    size_t start = has_cursor ? cp_ol_upper_bound(snap->ents, snap->n, cursor_oid) : 0;
+    size_t take = 0;
+    size_t bytes = CS_OBJLIST_HDR;
+    bool budget_stopped = false;
+    for (size_t i = start; i < snap->n && take < max_entries; i++) {
+        size_t need = CS_OBJLIST_ENTRY_HDR + (size_t)(snap->ents[i].nsums * 8);
+        if (take > 0 && bytes + need > max_bytes) {
+            budget_stopped = true;
+            break;
+        }
+        if (bytes + need > CS_OBJLIST_BYTES_MAX + CS_OBJLIST_HDR) {
+            if (take == 0)
+                return TSDB_ERR_INVALID;
+            budget_stopped = true;
+            break;
+        }
+        bytes += need;
+        take++;
+    }
+    if (require_window && !snap->complete_tail && !budget_stopped && take < max_entries && start + take >= snap->n)
+        return 1; /* hit truncated end of cached window: caller must refresh next window */
+
+    struct cs_objlist_item *out = take ? calloc(take, sizeof *out) : NULL;
+    if (take && !out)
+        return TSDB_ERR_NOMEM;
+    for (size_t i = 0; i < take; i++) {
+        const cp_ol_ent *e = &snap->ents[start + i];
+        memcpy(out[i].oid, e->oid, 16);
+        if (chunk_geom_make(&out[i].g, e->k, e->m, e->cell_bytes, e->object_len) != 0) {
+            cs_objlist_items_free(out, (uint32_t)(i + 1));
+            return TSDB_ERR_CORRUPT;
+        }
+        out[i].positions = e->positions;
+        out[i].writer_epoch = e->writer_epoch;
+        out[i].stripe_version = e->stripe_version;
+        out[i].nsums = e->nsums;
+        if (e->nsums > 0) {
+            out[i].sums = malloc((size_t)e->nsums * sizeof(uint64_t));
+            if (!out[i].sums) {
+                cs_objlist_items_free(out, (uint32_t)(i + 1));
+                return TSDB_ERR_NOMEM;
+            }
+            memcpy(out[i].sums, snap->sums_pool + e->sums_off, (size_t)e->nsums * sizeof(uint64_t));
+        }
+    }
+    *items_out = out;
+    *n_out = (uint32_t)take;
+    *more_out = (start + take < snap->n) || !snap->complete_tail;
+    return 0;
+}
+
+static void cp_ol_cache_install(cp_ol_snap *snap)
+{
+    if (!snap || snap->bytes > CP_OL_CACHE_MAX_BYTES)
+        return;
+    cp_ol_snap *drop[CP_OL_CACHE_SLOTS + 1];
+    size_t ndrop = 0;
+    pthread_mutex_lock(&cp_ol_mu);
+    /* Replace any existing snapshot for the same (volume, max_version). */
+    size_t free_slot = CP_OL_CACHE_SLOTS;
+    for (size_t i = 0; i < CP_OL_CACHE_SLOTS; i++) {
+        cp_ol_snap *s = cp_ol_slots[i];
+        if (!s) {
+            if (free_slot == CP_OL_CACHE_SLOTS)
+                free_slot = i;
+            continue;
+        }
+        if (s->volume == snap->volume && s->max_version == snap->max_version) {
+            cp_ol_bytes -= s->bytes;
+            drop[ndrop++] = s;
+            cp_ol_slots[i] = NULL;
+            if (free_slot == CP_OL_CACHE_SLOTS)
+                free_slot = i;
+        }
+    }
+    /* Evict LRU entries while over byte cap or without a free slot. */
+    while (cp_ol_bytes + snap->bytes > CP_OL_CACHE_MAX_BYTES || free_slot == CP_OL_CACHE_SLOTS) {
+        size_t vict = CP_OL_CACHE_SLOTS;
+        for (size_t i = 0; i < CP_OL_CACHE_SLOTS; i++) {
+            if (!cp_ol_slots[i])
+                continue;
+            if (vict == CP_OL_CACHE_SLOTS || cp_ol_slots[i]->lru_stamp < cp_ol_slots[vict]->lru_stamp)
+                vict = i;
+        }
+        if (vict == CP_OL_CACHE_SLOTS)
+            break;
+        cp_ol_bytes -= cp_ol_slots[vict]->bytes;
+        drop[ndrop++] = cp_ol_slots[vict];
+        cp_ol_slots[vict] = NULL;
+        if (free_slot == CP_OL_CACHE_SLOTS)
+            free_slot = vict;
+    }
+    if (free_slot < CP_OL_CACHE_SLOTS && cp_ol_bytes + snap->bytes <= CP_OL_CACHE_MAX_BYTES) {
+        snap->lru_stamp = ++cp_ol_lru_seq;
+        atomic_fetch_add_explicit(&snap->refs, 1, memory_order_relaxed);
+        cp_ol_slots[free_slot] = snap;
+        cp_ol_bytes += snap->bytes;
+    }
+    pthread_mutex_unlock(&cp_ol_mu);
+    for (size_t i = 0; i < ndrop; i++)
+        cp_ol_snap_unref(drop[i]);
+}
+
+struct cp_ol_build_ctx {
+    uint32_t volume;
+    uint64_t max_version;
+    uint64_t epoch;
+    uint64_t parts_gen;
+    uint8_t vuuid[16];
+    int64_t now_ms;
+    bool has_cursor;
+    uint8_t cursor_oid[16];
+    uint32_t max_entries;
+    size_t max_bytes;
+    struct cs_objlist_item **items_out;
+    uint32_t *n_out;
+    bool *more_out;
+    bool built;
+};
+
+static int cp_ol_build_cb(void *arg, const struct cp_objlist_raw *recs, size_t nrecs)
+{
+    struct cp_ol_build_ctx *bc = arg;
+    bc->built = true;
+
+    cp_ol_snap *snap = calloc(1, sizeof *snap);
+    if (!snap)
+        return TSDB_ERR_NOMEM;
+    atomic_init(&snap->refs, 1);
+    snap->volume = bc->volume;
+    snap->max_version = bc->max_version;
+    snap->epoch = bc->epoch;
+    snap->parts_gen = bc->parts_gen;
+    memcpy(snap->vuuid, bc->vuuid, 16);
+    snap->created_ms = bc->now_ms;
+    snap->bytes = sizeof *snap;
+    snap->complete_tail = true;
+
+    if (nrecs == 0) {
+        int rc = cp_ol_slice_page(snap, bc->has_cursor, bc->cursor_oid, bc->max_entries, bc->max_bytes, false,
+                                  bc->items_out, bc->n_out, bc->more_out);
+        if (rc == 0)
+            cp_ol_cache_install(snap);
+        cp_ol_snap_unref(snap);
+        return rc;
+    }
+
+    const struct cp_objlist_raw **ptrs = malloc(nrecs * sizeof *ptrs);
+    if (!ptrs) {
+        cp_ol_snap_unref(snap);
+        return TSDB_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < nrecs; i++)
+        ptrs[i] = &recs[i];
+    if (nrecs > 1)
+        qsort(ptrs, nrecs, sizeof *ptrs, cp_ol_raw_ptr_cmp);
+
+    /* Deduplicate identical oids in a single O(M) linear pass. */
+    size_t nu = 1;
+    for (size_t i = 1; i < nrecs; i++)
+        if (memcmp(ptrs[i]->oid, ptrs[nu - 1]->oid, 16) != 0)
+            ptrs[nu++] = ptrs[i];
+
+    /* Check whether the entire deduplicated list fits inside CP_OL_CACHE_MAX_BYTES; if not, pack a bounded sorted
+     * window starting immediately after cursor_oid (at least CP_OL_CACHE_MAX_BYTES = 32 MiB >= 8 full pages). */
+    uint64_t all_sums = 0;
+    bool overflow = false;
+    for (size_t i = 0; i < nu; i++) {
+        if (ptrs[i]->nsums > (UINT64_MAX - all_sums) / sizeof(uint64_t)) {
+            overflow = true;
+            break;
+        }
+        all_sums += ptrs[i]->nsums;
+    }
+    size_t all_bytes = (!overflow && nu <= (SIZE_MAX - sizeof *snap) / sizeof(cp_ol_ent) &&
+                        all_sums <= (SIZE_MAX - sizeof *snap - nu * sizeof(cp_ol_ent)) / sizeof(uint64_t))
+                           ? sizeof *snap + nu * sizeof(cp_ol_ent) + (size_t)all_sums * sizeof(uint64_t)
+                           : SIZE_MAX;
+
+    size_t win_lo = 0, win_hi = nu;
+    size_t win_sums = (size_t)all_sums;
+    bool cacheable = true;
+    if (all_bytes > CP_OL_CACHE_MAX_BYTES) {
+        win_lo = bc->has_cursor ? cp_ol_raw_upper_bound(ptrs, nu, bc->cursor_oid) : 0;
+        win_hi = win_lo;
+        win_sums = 0;
+        size_t wbytes = sizeof *snap;
+        while (win_hi < nu) {
+            uint64_t ns = ptrs[win_hi]->nsums;
+            if (ns > (SIZE_MAX - sizeof(cp_ol_ent)) / sizeof(uint64_t))
+                break;
+            size_t add = sizeof(cp_ol_ent) + (size_t)ns * sizeof(uint64_t);
+            if (win_hi > win_lo && wbytes + add > CP_OL_CACHE_MAX_BYTES)
+                break;
+            wbytes += add;
+            win_sums += (size_t)ns;
+            win_hi++;
+            if (wbytes > CP_OL_CACHE_MAX_BYTES) {
+                cacheable = false; /* single entry alone exceeds cache cap: serve uncached */
+                break;
+            }
+        }
+        snap->has_min = bc->has_cursor;
+        if (bc->has_cursor)
+            memcpy(snap->min_oid, bc->cursor_oid, 16);
+        snap->complete_tail = (win_hi == nu);
+    }
+
+    size_t wn = win_hi - win_lo;
+    if (wn > 0) {
+        snap->ents = malloc(wn * sizeof *snap->ents);
+        if (!snap->ents) {
+            free(ptrs);
+            cp_ol_snap_unref(snap);
+            return TSDB_ERR_NOMEM;
+        }
+    }
+    if (win_sums > 0) {
+        snap->sums_pool = malloc(win_sums * sizeof *snap->sums_pool);
+        if (!snap->sums_pool) {
+            free(ptrs);
+            cp_ol_snap_unref(snap);
+            return TSDB_ERR_NOMEM;
+        }
+    }
+    size_t soff = 0;
+    for (size_t i = 0; i < wn; i++) {
+        const struct cp_objlist_raw *r = ptrs[win_lo + i];
+        cp_ol_ent *e = &snap->ents[i];
+        memcpy(e->oid, r->oid, 16);
+        e->k = r->k;
+        e->m = r->m;
+        e->cell_bytes = r->cell_bytes;
+        e->object_len = r->object_len;
+        e->positions = r->positions;
+        e->writer_epoch = r->writer_epoch;
+        e->stripe_version = r->stripe_version;
+        e->nsums = r->nsums;
+        e->sums_off = soff;
+        if (r->nsums > 0 && r->sums) {
+            memcpy(snap->sums_pool + soff, r->sums, (size_t)r->nsums * sizeof(uint64_t));
+            soff += (size_t)r->nsums;
+        } else {
+            e->nsums = 0;
+        }
+    }
+    snap->n = wn;
+    snap->bytes = sizeof *snap + wn * sizeof(cp_ol_ent) + soff * sizeof(uint64_t);
+    free(ptrs);
+
+    int rc = cp_ol_slice_page(snap, bc->has_cursor, bc->cursor_oid, bc->max_entries, bc->max_bytes, false,
+                              bc->items_out, bc->n_out, bc->more_out);
+    if (rc == 0 && cacheable)
+        cp_ol_cache_install(snap);
+    cp_ol_snap_unref(snap);
+    return rc;
+}
+
+int chunkpeer_objlist_serve(uint32_t volume, uint64_t max_version, uint64_t epoch, const uint8_t vuuid[16],
+                            uint64_t parts_gen, bool has_cursor, const uint8_t cursor_oid[16], uint32_t max_entries,
+                            size_t max_bytes, cp_objlist_collect_fn collect, void *collect_ctx,
+                            struct cs_objlist_item **items_out, uint32_t *n_out, bool *more_out)
+{
+    *items_out = NULL;
+    *n_out = 0;
+    *more_out = false;
+    if (max_entries == 0 || max_entries > CS_OBJLIST_MAX || !vuuid || !collect)
+        return TSDB_ERR_INVALID;
+
+    int64_t now = cp_now_ms();
+    /* Paginated continuations (has_cursor == true) serve from a valid cached sorted snapshot in O(log M + K).
+     * Fresh traversals (!has_cursor) always collect a fresh snapshot (1 scan per full pass) so newly settled or
+     * unsettled objects (including in-place ecswap replacements that do not bump parts_gen) are never missed. */
+    if (has_cursor) {
+        cp_ol_snap *hit = NULL;
+        cp_ol_snap *expired = NULL;
+        pthread_mutex_lock(&cp_ol_mu);
+        for (size_t i = 0; i < CP_OL_CACHE_SLOTS; i++) {
+            cp_ol_snap *s = cp_ol_slots[i];
+            if (!s || s->volume != volume || s->max_version != max_version)
+                continue;
+            bool valid = s->epoch == epoch && s->parts_gen == parts_gen && memcmp(s->vuuid, vuuid, 16) == 0 &&
+                         now >= s->created_ms && (now - s->created_ms) <= CP_OL_CACHE_TTL_MS;
+            if (!valid) {
+                cp_ol_bytes -= s->bytes;
+                expired = s;
+                cp_ol_slots[i] = NULL;
+                break;
+            }
+            if (!s->has_min || memcmp(cursor_oid, s->min_oid, 16) >= 0) {
+                s->lru_stamp = ++cp_ol_lru_seq;
+                atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
+                hit = s;
+            }
+            break;
+        }
+        pthread_mutex_unlock(&cp_ol_mu);
+        cp_ol_snap_unref(expired);
+
+        if (hit) {
+            int sret = cp_ol_slice_page(hit, true, cursor_oid, max_entries, max_bytes, true, items_out, n_out,
+                                        more_out);
+            cp_ol_snap_unref(hit);
+            if (sret <= 0) {
+                if (sret == 0) {
+                    pthread_mutex_lock(&cp_ol_mu);
+                    cp_ol_hits++;
+                    pthread_mutex_unlock(&cp_ol_mu);
+                }
+                return sret;
+            }
+            /* sret == 1: cursor reached end of a truncated window; fall through to collect next window. */
+        }
+    }
+
+    pthread_mutex_lock(&cp_ol_mu);
+    cp_ol_misses++;
+    pthread_mutex_unlock(&cp_ol_mu);
+
+    struct cp_ol_build_ctx bc;
+    memset(&bc, 0, sizeof bc);
+    bc.volume = volume;
+    bc.max_version = max_version;
+    bc.epoch = epoch;
+    bc.parts_gen = parts_gen;
+    memcpy(bc.vuuid, vuuid, 16);
+    bc.now_ms = now;
+    bc.has_cursor = has_cursor;
+    if (has_cursor && cursor_oid)
+        memcpy(bc.cursor_oid, cursor_oid, 16);
+    bc.max_entries = max_entries;
+    bc.max_bytes = max_bytes;
+    bc.items_out = items_out;
+    bc.n_out = n_out;
+    bc.more_out = more_out;
+
+    int rc = collect(collect_ctx, max_version, cp_ol_build_cb, &bc);
+    if (rc != 0) {
+        cs_objlist_items_free(*items_out, *n_out);
+        *items_out = NULL;
+        *n_out = 0;
+        *more_out = false;
+    }
+    return rc;
+}
+
+void chunkpeer_objlist_cache_clear(void)
+{
+    cp_ol_snap *drop[CP_OL_CACHE_SLOTS];
+    size_t ndrop = 0;
+    pthread_mutex_lock(&cp_ol_mu);
+    for (size_t i = 0; i < CP_OL_CACHE_SLOTS; i++) {
+        if (cp_ol_slots[i]) {
+            drop[ndrop++] = cp_ol_slots[i];
+            cp_ol_slots[i] = NULL;
+        }
+    }
+    cp_ol_bytes = 0;
+    cp_ol_hits = 0;
+    cp_ol_misses = 0;
+    pthread_mutex_unlock(&cp_ol_mu);
+    for (size_t i = 0; i < ndrop; i++)
+        cp_ol_snap_unref(drop[i]);
+}
+
+void chunkpeer_objlist_cache_invalidate_vol(uint32_t volume)
+{
+    cp_ol_snap *drop[CP_OL_CACHE_SLOTS];
+    size_t ndrop = 0;
+    pthread_mutex_lock(&cp_ol_mu);
+    for (size_t i = 0; i < CP_OL_CACHE_SLOTS; i++) {
+        if (cp_ol_slots[i] && cp_ol_slots[i]->volume == volume) {
+            cp_ol_bytes -= cp_ol_slots[i]->bytes;
+            drop[ndrop++] = cp_ol_slots[i];
+            cp_ol_slots[i] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&cp_ol_mu);
+    for (size_t i = 0; i < ndrop; i++)
+        cp_ol_snap_unref(drop[i]);
+}
+
+void chunkpeer_objlist_cache_stats(uint64_t *hits_out, uint64_t *misses_out, size_t *bytes_out, size_t *entries_out)
+{
+    pthread_mutex_lock(&cp_ol_mu);
+    if (hits_out)
+        *hits_out = cp_ol_hits;
+    if (misses_out)
+        *misses_out = cp_ol_misses;
+    if (bytes_out)
+        *bytes_out = cp_ol_bytes;
+    if (entries_out) {
+        size_t n = 0;
+        for (size_t i = 0; i < CP_OL_CACHE_SLOTS; i++)
+            if (cp_ol_slots[i])
+                n++;
+        *entries_out = n;
+    }
+    pthread_mutex_unlock(&cp_ol_mu);
 }

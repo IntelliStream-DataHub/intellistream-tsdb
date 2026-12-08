@@ -5,8 +5,9 @@
  * Granule entries are sharded into ECCACHE_SHARDS (64) cache-line aligned stripes keyed by hash(oid, offset). Each
  * stripe owns its own leaf mutex (mu), condvar (cv), hash table (eh), LRU list (lru), per-object group table (gh) and
  * counters: cache hits touch only one stripe with zero global atomics or locks. Open objects keyed by (volume, oid)
- * and prefetch walk/degraded state live under a separate leaf mutex (obj_mu), touched only on cache misses, forget and
- * reopen. No two cache mutexes are ever held at once, and nothing under any mutex does I/O.
+ * and prefetch walk/degraded state are likewise sharded into ECCACHE_SHARDS (64) cache-line aligned stripes keyed by
+ * hash(oid), so concurrent cold misses on distinct objects never serialize on a single mutex. No two cache mutexes are
+ * ever held at once, and nothing under any mutex does I/O.
  *
  * Prefetched windows in fill_ahead read into a single refcounted shared slab (ec_slab) so each cached granule entry
  * slices directly into slab->buf + at without per-granule allocations or memcpy, releasing the slab via tsdb_free_big
@@ -98,6 +99,7 @@ typedef struct co {
     unsigned fds; /* counted against the fd budget from the reservation (OPENING) on */
     int state;
     bool listed;        /* in the table: found by readers; an object taken out of it is closed by its last reader */
+    uint8_t shard;      /* stripe index in c->obj_shards[] */
     uint64_t stall_gen; /* chunk_be_stall_gen when CO_OPENING began */
 } co;
 
@@ -109,7 +111,7 @@ typedef struct og {
 } og;
 
 /* A sequential walk (prefetch): the next granule index of object oid a miss would continue it at, and its window. */
-#define PF_STREAMS 16
+#define PF_STREAMS 64
 #define PF_BAD_SLOTS 16
 #define PF_BAD_TTL_NS (5ull * 1000000000ull) /* monotonic cooldown before probing a degraded object again */
 #define PF_INIT 4
@@ -144,13 +146,31 @@ typedef struct ec_shard {
     uint64_t prefetched, pf_used, pf_wasted, pf_dropped;
 } ec_shard;
 
+typedef struct ec_obj_shard {
+    _Alignas(64) pthread_mutex_t mu; /* leaf lock for this object stripe: never held across I/O or another cache lock */
+    pthread_cond_t cv;               /* an OPENING object in this stripe is done */
+    uint32_t waiters;
+    co **oh;
+    size_t ohn, nobj;
+    co olru;
+    _Atomic uint64_t fds; /* open+opening fds in this stripe (written under mu; relaxed reads skip empty shards) */
+    uint64_t obj_opens;
+    uint64_t pf_stamp, pf_bad_stamp;
+    pfstream pfs[PF_STREAMS];
+    pfbad pf_bad[PF_BAD_SLOTS];
+} ec_obj_shard;
+
 struct eccache_tier {
     tier *t;
-    ec_shard *shards; /* ECCACHE_SHARDS 64-byte aligned stripes */
+    ec_shard *shards;         /* ECCACHE_SHARDS 64-byte aligned granule stripes */
+    ec_obj_shard *obj_shards; /* ECCACHE_SHARDS 64-byte aligned object/prefetch stripes (keyed by oid) */
 
     /* Read-mostly configuration (own cache line: never dirtied on hits or misses) */
     _Alignas(64) _Atomic unsigned pf_cap; /* granules read ahead per read at most; 0: no prefetch */
     _Atomic(chunk_backend *) be;          /* the tier's: not owned, not closed here */
+    _Atomic uint64_t fd_budget;
+    _Atomic uint64_t pf_call; /* bytes of one window's range read at most (PF_CALL_BYTES; a test lowers it) */
+    _Atomic uint64_t pf_bad_ttl_ns;
 
     /* Dedicated budget and occupancy line (read on unpin; isolated from miss-dirtied globals below) */
     _Alignas(64) _Atomic uint64_t budget;
@@ -164,21 +184,15 @@ struct eccache_tier {
     _Atomic uint64_t forget_seq;
     _Atomic uint64_t nreads; /* obj_read calls (counted outside any lock) */
 
-    /* Open objects and prefetch walk/degraded tracking (touched only on misses, forget, reopen) */
-    _Alignas(64) pthread_mutex_t obj_mu; /* leaf lock: never held across I/O or alongside any shard mu */
-    pthread_cond_t obj_cv;               /* an OPENING object is done */
-    uint32_t obj_waiters;
-    co **oh;
-    size_t ohn, nobj;
-    co olru;
-    uint64_t fd_budget, fds;
-    uint64_t obj_opens, obj_closes, fds_peak;
-    uint64_t retries, corrupt;
-    uint64_t pf_reads, pf_call_peak;
-    pfstream pfs[PF_STREAMS];
-    pfbad pf_bad[PF_BAD_SLOTS];
-    uint64_t pf_stamp, pf_bad_stamp, pf_bad_ttl_ns;
-    uint64_t pf_call; /* bytes of one window's range read at most (PF_CALL_BYTES; a test lowers it) */
+    /* Object-shard global FD and miss/prefetch counters (never touched on warm cache hits) */
+    _Alignas(64) _Atomic uint64_t total_fds;
+    _Atomic uint64_t fds_peak;
+    _Atomic uint64_t obj_evict_hand;
+    _Atomic uint64_t obj_closes;
+    _Atomic uint64_t retries;
+    _Atomic uint64_t corrupt;
+    _Atomic uint64_t pf_reads;
+    _Atomic uint64_t pf_call_peak;
 };
 
 static uint64_t ld64(const uint8_t *b)
@@ -507,37 +521,50 @@ static void set_shard_caps(struct eccache_tier *c, uint64_t budget)
 
 /* ------------------------------------------------------------ objects */
 
-static size_t co_hash(const struct eccache_tier *c, uint32_t volume, const uint8_t oid[16])
+static uint64_t co_oid_hash64(const uint8_t oid[16])
 {
-    uint64_t h = (ld64(oid) ^ ld64(oid + 8) * 0x9e3779b97f4a7c15ull) + volume;
+    uint64_t h = ld64(oid) ^ (ld64(oid + 8) * 0x9e3779b97f4a7c15ull);
+    h ^= h >> 29;
+    h *= 0x94d049bb133111ebull;
     h ^= h >> 31;
-    return (size_t)(h & (c->ohn - 1));
+    return h;
 }
 
-static co *co_find(struct eccache_tier *c, uint32_t volume, const uint8_t oid[16])
+static size_t co_shard_idx(const uint8_t oid[16])
 {
-    for (co *o = c->oh[co_hash(c, volume, oid)]; o; o = o->hnext)
+    return (size_t)(co_oid_hash64(oid) & (ECCACHE_SHARDS - 1));
+}
+
+static size_t co_bucket(const ec_obj_shard *os, uint32_t volume, const uint8_t oid[16])
+{
+    uint64_t h = (co_oid_hash64(oid) >> ECCACHE_SHARD_BITS) ^ ((uint64_t)volume * 0x9e3779b97f4a7c15ull);
+    return (size_t)(h & (os->ohn - 1));
+}
+
+static co *co_find(ec_obj_shard *os, uint32_t volume, const uint8_t oid[16])
+{
+    for (co *o = os->oh[co_bucket(os, volume, oid)]; o; o = o->hnext)
         if (o->volume == volume && memcmp(o->oid, oid, 16) == 0)
             return o;
     return NULL;
 }
 
-static void co_grow(struct eccache_tier *c)
+static void co_grow(ec_obj_shard *os)
 {
-    if (c->nobj < 2 * c->ohn)
+    if (os->nobj < 2 * os->ohn)
         return;
-    size_t n = c->ohn * 2;
+    size_t n = os->ohn * 2;
     co **nh = calloc(n, sizeof *nh);
     if (!nh)
         return;
-    co **old = c->oh;
-    size_t on = c->ohn;
-    c->oh = nh;
-    c->ohn = n;
+    co **old = os->oh;
+    size_t on = os->ohn;
+    os->oh = nh;
+    os->ohn = n;
     for (size_t i = 0; i < on; i++)
         for (co *o = old[i], *nx; o; o = nx) {
             nx = o->hnext;
-            size_t h = co_hash(c, o->volume, o->oid);
+            size_t h = co_bucket(os, o->volume, o->oid);
             o->hnext = nh[h];
             nh[h] = o;
         }
@@ -551,43 +578,64 @@ static void co_lru_unlink(co *o)
     o->prev = o->next = NULL;
 }
 
-static void co_lru_front(struct eccache_tier *c, co *o)
+static void co_lru_front(ec_obj_shard *os, co *o)
 {
     if (o->prev)
         co_lru_unlink(o);
-    o->next = c->olru.next;
-    o->prev = &c->olru;
-    c->olru.next->prev = o;
-    c->olru.next = o;
+    o->next = os->olru.next;
+    o->prev = &os->olru;
+    os->olru.next->prev = o;
+    os->olru.next = o;
 }
 
-/* Takes o out of the table and the LRU, and its fds out of the count (obj_mu held); its reader, or the caller when none
- * holds it, closes it. */
-static void co_remove(struct eccache_tier *c, co *o)
+static void co_fds_add(struct eccache_tier *c, ec_obj_shard *os, uint64_t delta)
+{
+    uint64_t sf = atomic_load_explicit(&os->fds, memory_order_relaxed);
+    atomic_store_explicit(&os->fds, sf + delta, memory_order_relaxed);
+    uint64_t tf = atomic_fetch_add_explicit(&c->total_fds, delta, memory_order_acq_rel) + delta;
+    uint64_t pk = atomic_load_explicit(&c->fds_peak, memory_order_relaxed);
+    while (tf > pk && !atomic_compare_exchange_weak_explicit(&c->fds_peak, &pk, tf, memory_order_relaxed,
+                                                             memory_order_relaxed))
+        ;
+}
+
+static void co_fds_sub(struct eccache_tier *c, ec_obj_shard *os, uint64_t delta)
+{
+    uint64_t sf = atomic_load_explicit(&os->fds, memory_order_relaxed);
+    atomic_store_explicit(&os->fds, sf - delta, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&c->total_fds, delta, memory_order_acq_rel);
+}
+
+/* Takes o out of its stripe's table and LRU, and its fds out of the count (os->mu held); its reader, or the caller
+ * when none holds it, closes it. */
+static void co_remove(struct eccache_tier *c, ec_obj_shard *os, co *o)
 {
     if (!o->listed)
         return;
-    for (co **pp = &c->oh[co_hash(c, o->volume, o->oid)]; *pp; pp = &(*pp)->hnext)
+    for (co **pp = &os->oh[co_bucket(os, o->volume, o->oid)]; *pp; pp = &(*pp)->hnext)
         if (*pp == o) {
             *pp = o->hnext;
             o->hnext = NULL;
             break;
         }
     o->listed = false;
-    c->nobj--;
+    os->nobj--;
     if (o->prev)
         co_lru_unlink(o);
-    c->fds -= o->fds;
+    uint64_t f = o->fds;
     o->fds = 0;
+    if (f)
+        co_fds_sub(c, os, f);
 }
 
-/* Closes unpinned objects from the cold end until `need` more fds fit the budget (obj_mu held); victims to *vict. */
-static void co_evict(struct eccache_tier *c, uint64_t need, co **vict)
+/* Closes unpinned objects from os's cold end while total_fds + need > fdb (os->mu held); victims to *vict. */
+static void co_evict_shard(struct eccache_tier *c, ec_obj_shard *os, uint64_t fdb, uint64_t need, co **vict)
 {
-    for (co *o = c->olru.prev; c->fds + need > c->fd_budget && o != &c->olru;) {
+    for (co *o = os->olru.prev; atomic_load_explicit(&c->total_fds, memory_order_relaxed) + need > fdb &&
+                                o != &os->olru;) {
         co *pv = o->prev;
         if (o->pins == 0) {
-            co_remove(c, o);
+            co_remove(c, os, o);
             o->hnext = *vict;
             *vict = o;
         }
@@ -595,12 +643,35 @@ static void co_evict(struct eccache_tier *c, uint64_t need, co **vict)
     }
 }
 
-static void co_evict_all_unpinned(struct eccache_tier *c, co **vict)
+/* Cross-shard clock sweep to enforce global fd_budget without holding two locks at once (no lock held). */
+static void co_evict_global(struct eccache_tier *c, uint64_t fdb, uint64_t need, co **vict)
 {
-    for (co *o = c->olru.prev; o != &c->olru;) {
+    if (atomic_load_explicit(&c->total_fds, memory_order_relaxed) + need <= fdb)
+        return;
+    uint64_t start = atomic_fetch_add_explicit(&c->obj_evict_hand, 1, memory_order_relaxed);
+    uint64_t visited = 0;
+    for (uint64_t i = 0; i < ECCACHE_SHARDS; i++) {
+        if (atomic_load_explicit(&c->total_fds, memory_order_relaxed) + need <= fdb)
+            break;
+        visited = i + 1;
+        uint64_t si = (start + i) & (ECCACHE_SHARDS - 1);
+        ec_obj_shard *os = &c->obj_shards[si];
+        if (atomic_load_explicit(&os->fds, memory_order_relaxed) == 0)
+            continue;
+        pthread_mutex_lock(&os->mu);
+        co_evict_shard(c, os, fdb, need, vict);
+        pthread_mutex_unlock(&os->mu);
+    }
+    if (visited > 1)
+        atomic_fetch_add_explicit(&c->obj_evict_hand, visited - 1, memory_order_relaxed);
+}
+
+static void co_evict_all_unpinned(struct eccache_tier *c, ec_obj_shard *os, co **vict)
+{
+    for (co *o = os->olru.prev; o != &os->olru;) {
         co *pv = o->prev;
         if (o->pins == 0) {
-            co_remove(c, o);
+            co_remove(c, os, o);
             o->hnext = *vict;
             *vict = o;
         }
@@ -620,14 +691,11 @@ static void co_close_list(struct eccache_tier *c, co *o)
         free(o->sums);
         free(o);
     }
-    if (n) {
-        pthread_mutex_lock(&c->obj_mu);
-        c->obj_closes += n;
-        pthread_mutex_unlock(&c->obj_mu);
-    }
+    if (n)
+        atomic_fetch_add_explicit(&c->obj_closes, n, memory_order_relaxed);
 }
 
-static void pf_mark_degraded_locked(struct eccache_tier *c, const uint8_t oid[16]);
+static void pf_mark_degraded_locked(struct eccache_tier *c, ec_obj_shard *os, const uint8_t oid[16]);
 
 /* The CHUNK_ERR_* codes are not the engine's: a store another owner holds or one that failed is an I/O error here. */
 static int map_rc(int rc)
@@ -655,66 +723,82 @@ static int obj_get(struct eccache_tier *c, const struct ecpart *e, const ce *x, 
     if (chunk_geom_make(&gm, r->k, r->m, r->cell_bytes, r->object_len) != 0 || r->nsums != chunk_sums_total(&gm))
         return TSDB_ERR_CORRUPT; /* r7-ecfile's open checks the record; never trusted further than this */
     unsigned need = chunk_npos(&gm);
+    size_t osi = co_shard_idx(r->oid);
+    ec_obj_shard *os = &c->obj_shards[osi];
     co *nw = NULL;
     co *vict = NULL;
-    pthread_mutex_lock(&c->obj_mu);
+    bool evicted_global = false;
+    pthread_mutex_lock(&os->mu);
     for (;;) {
-        co *o = co_find(c, e->volume, r->oid);
+        co *o = co_find(os, e->volume, r->oid);
         if (o && o->state == CO_OPENING) {
-            c->obj_waiters++;
-            int wrc = tsdb_cond_timedwait_ms(&c->obj_cv, &c->obj_mu, 200);
-            c->obj_waiters--;
+            os->waiters++;
+            int wrc = tsdb_cond_timedwait_ms(&os->cv, &os->mu, 200);
+            os->waiters--;
             if (wrc == ETIMEDOUT) {
-                co *o2 = co_find(c, e->volume, r->oid);
+                co *o2 = co_find(os, e->volume, r->oid);
                 if (o2 && o2->state == CO_OPENING && eccache_stall_gen(c) != o2->stall_gen) {
                     /* A store transitioned to DOWN_STALLED after this opener entered CO_OPENING, so it may be hung
                      * on that store's fd: detach it once so readers open around the stalled store immediately. */
-                    co_remove(c, o2);
-                    if (c->obj_waiters)
-                        pthread_cond_broadcast(&c->obj_cv);
+                    co_remove(c, os, o2);
+                    if (os->waiters)
+                        pthread_cond_broadcast(&os->cv);
                 }
             }
             continue;
         }
         if (o) {
             o->pins++;
-            co_lru_front(c, o);
-            pthread_mutex_unlock(&c->obj_mu);
+            co_lru_front(os, o);
+            pthread_mutex_unlock(&os->mu);
             free(nw ? nw->sums : NULL);
             free(nw);
             *out = o;
             return 0;
         }
-        if (nw)
-            break;
-        pthread_mutex_unlock(&c->obj_mu); /* allocations outside the leaf */
-        nw = calloc(1, sizeof *nw);
-        uint64_t *sums = nw ? malloc(r->nsums * sizeof *sums) : NULL;
-        if (!sums) {
-            free(nw);
-            return TSDB_ERR_NOMEM;
+        if (!nw) {
+            pthread_mutex_unlock(&os->mu); /* allocations outside the leaf */
+            nw = calloc(1, sizeof *nw);
+            uint64_t *sums = nw ? malloc(r->nsums * sizeof *sums) : NULL;
+            if (!sums) {
+                free(nw);
+                return TSDB_ERR_NOMEM;
+            }
+            memcpy(sums, r->sums, r->nsums * sizeof *sums);
+            nw->sums = sums;
+            nw->volume = e->volume;
+            nw->shard = (uint8_t)osi;
+            memcpy(nw->oid, r->oid, 16);
+            pthread_mutex_lock(&os->mu);
+            continue;
         }
-        memcpy(sums, r->sums, r->nsums * sizeof *sums);
-        nw->sums = sums;
-        nw->volume = e->volume;
-        memcpy(nw->oid, r->oid, 16);
-        pthread_mutex_lock(&c->obj_mu);
+        uint64_t fdb = atomic_load_explicit(&c->fd_budget, memory_order_acquire);
+        co_evict_shard(c, os, fdb, need, &vict);
+        if (!evicted_global && atomic_load_explicit(&c->total_fds, memory_order_relaxed) + need > fdb) {
+            evicted_global = true;
+            pthread_mutex_unlock(&os->mu);
+            co_close_list(c, vict);
+            vict = NULL;
+            co_evict_global(c, fdb, need, &vict);
+            co_close_list(c, vict);
+            vict = NULL;
+            pthread_mutex_lock(&os->mu);
+            continue;
+        }
+        break;
     }
-    co_evict(c, need, &vict);
     nw->state = CO_OPENING;
     nw->pins = 1;
     nw->fds = need;
     nw->stall_gen = eccache_stall_gen(c);
-    c->fds += need;
-    if (c->fds > c->fds_peak)
-        c->fds_peak = c->fds;
-    size_t h = co_hash(c, nw->volume, nw->oid);
-    nw->hnext = c->oh[h];
-    c->oh[h] = nw;
+    co_fds_add(c, os, need);
+    size_t h = co_bucket(os, nw->volume, nw->oid);
+    nw->hnext = os->oh[h];
+    os->oh[h] = nw;
     nw->listed = true;
-    c->nobj++;
-    co_grow(c);
-    pthread_mutex_unlock(&c->obj_mu);
+    os->nobj++;
+    co_grow(os);
+    pthread_mutex_unlock(&os->mu);
     co_close_list(c, vict);
 
     /* the volume's ops of its latest attach: a retired engine's part reads the same volume's objects */
@@ -730,15 +814,15 @@ static int obj_get(struct eccache_tier *c, const struct ecpart *e, const ce *x, 
     }
     if (eccache_test_hook)
         eccache_test_hook(c->t, ECC_HOOK_OPENED, r->oid);
-    pthread_mutex_lock(&c->obj_mu);
+    pthread_mutex_lock(&os->mu);
     if (rc) {
         bool still_listed = nw->listed;
-        co_remove(c, nw);
+        co_remove(c, os, nw);
         if (still_listed && (!x || atomic_load_explicit(&x->listed, memory_order_acquire)) && rc != TSDB_ERR_NOMEM)
-            pf_mark_degraded_locked(c, r->oid);
-        if (c->obj_waiters)
-            pthread_cond_broadcast(&c->obj_cv);
-        pthread_mutex_unlock(&c->obj_mu);
+            pf_mark_degraded_locked(c, os, r->oid);
+        if (os->waiters)
+            pthread_cond_broadcast(&os->cv);
+        pthread_mutex_unlock(&os->mu);
         free(nw->sums);
         free(nw);
         if (lost_out && rc == TSDB_ERR_IO)
@@ -746,12 +830,12 @@ static int obj_get(struct eccache_tier *c, const struct ecpart *e, const ce *x, 
         return map_rc(rc);
     }
     nw->state = CO_OPEN;
-    c->obj_opens++;
+    os->obj_opens++;
     if (nw->listed) /* else forgotten while it opened: its reader closes it */
-        co_lru_front(c, nw);
-    if (c->obj_waiters)
-        pthread_cond_broadcast(&c->obj_cv);
-    pthread_mutex_unlock(&c->obj_mu);
+        co_lru_front(os, nw);
+    if (os->waiters)
+        pthread_cond_broadcast(&os->cv);
+    pthread_mutex_unlock(&os->mu);
     *out = nw;
     return 0;
 }
@@ -765,22 +849,28 @@ static int obj_get(struct eccache_tier *c, const struct ecpart *e, const ce *x, 
 static void obj_put(struct eccache_tier *c, co *o, bool stale, bool mark_degraded, const ce *x, bool count_corrupt)
 {
     co *vict = NULL;
-    pthread_mutex_lock(&c->obj_mu);
+    ec_obj_shard *os = &c->obj_shards[o->shard];
+    uint64_t fdb = atomic_load_explicit(&c->fd_budget, memory_order_acquire);
+    bool over = false;
+    if (count_corrupt)
+        atomic_fetch_add_explicit(&c->corrupt, 1, memory_order_relaxed);
+    pthread_mutex_lock(&os->mu);
     o->pins--;
     bool still_listed = o->listed;
     if (stale && eccache_mutant != ECC_MUT_KEEPSTALE)
-        co_remove(c, o);
+        co_remove(c, os, o);
     if (mark_degraded && still_listed && (!x || atomic_load_explicit(&x->listed, memory_order_acquire)))
-        pf_mark_degraded_locked(c, o->oid);
-    if (count_corrupt)
-        c->corrupt++;
+        pf_mark_degraded_locked(c, os, o->oid);
     if (o->pins == 0 && !o->listed) {
         vict = o; /* out of the table (stale, forgotten, reopened): closed by its last reader */
         o->hnext = NULL;
-    } else {
-        co_evict(c, 0, &vict);
+    } else if (atomic_load_explicit(&c->total_fds, memory_order_relaxed) > fdb) {
+        co_evict_shard(c, os, fdb, 0, &vict);
+        over = atomic_load_explicit(&c->total_fds, memory_order_relaxed) > fdb;
     }
-    pthread_mutex_unlock(&c->obj_mu);
+    pthread_mutex_unlock(&os->mu);
+    if (over)
+        co_evict_global(c, fdb, 0, &vict);
     co_close_list(c, vict);
 }
 
@@ -833,27 +923,27 @@ static uint64_t pf_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-/* Clears any tracked walk and degraded cooldown on `oid` (reopen, forget; obj_mu held). */
-static void pf_reset_locked(struct eccache_tier *c, const uint8_t oid[16])
+/* Clears any tracked walk and degraded cooldown on `oid` (reopen, forget; os->mu held). */
+static void pf_reset_locked(ec_obj_shard *os, const uint8_t oid[16])
 {
     for (int k = 0; k < PF_STREAMS; k++)
-        if (c->pfs[k].stamp && memcmp(c->pfs[k].oid, oid, 16) == 0)
-            memset(&c->pfs[k], 0, sizeof c->pfs[k]);
+        if (os->pfs[k].stamp && memcmp(os->pfs[k].oid, oid, 16) == 0)
+            memset(&os->pfs[k], 0, sizeof os->pfs[k]);
     for (int k = 0; k < PF_BAD_SLOTS; k++)
-        if (c->pf_bad[k].stamp && memcmp(c->pf_bad[k].oid, oid, 16) == 0)
-            memset(&c->pf_bad[k], 0, sizeof c->pf_bad[k]);
+        if (os->pf_bad[k].stamp && memcmp(os->pf_bad[k].oid, oid, 16) == 0)
+            memset(&os->pf_bad[k], 0, sizeof os->pf_bad[k]);
 }
 
 /* Marks `oid` degraded for a monotonic cooldown so further misses do not issue extra prefetch reads on a damaged
- * object/stripe, and drops any active walks on it so recovery probes cleanly from PF_INIT (obj_mu held). */
-static void pf_mark_degraded_locked(struct eccache_tier *c, const uint8_t oid[16])
+ * object/stripe, and drops any active walks on it so recovery probes cleanly from PF_INIT (os->mu held). */
+static void pf_mark_degraded_locked(struct eccache_tier *c, ec_obj_shard *os, const uint8_t oid[16])
 {
     for (int k = 0; k < PF_STREAMS; k++)
-        if (c->pfs[k].stamp && memcmp(c->pfs[k].oid, oid, 16) == 0)
-            memset(&c->pfs[k], 0, sizeof c->pfs[k]);
-    pfbad *s = NULL, *old = &c->pf_bad[0];
+        if (os->pfs[k].stamp && memcmp(os->pfs[k].oid, oid, 16) == 0)
+            memset(&os->pfs[k], 0, sizeof os->pfs[k]);
+    pfbad *s = NULL, *old = &os->pf_bad[0];
     for (int k = 0; k < PF_BAD_SLOTS; k++) {
-        pfbad *q = &c->pf_bad[k];
+        pfbad *q = &os->pf_bad[k];
         if (q->stamp && memcmp(q->oid, oid, 16) == 0) {
             s = q;
             break;
@@ -864,16 +954,16 @@ static void pf_mark_degraded_locked(struct eccache_tier *c, const uint8_t oid[16
     if (!s)
         s = old;
     memcpy(s->oid, oid, 16);
-    s->stamp = ++c->pf_bad_stamp;
-    s->until_ns = pf_now_ns() + c->pf_bad_ttl_ns;
+    s->stamp = ++os->pf_bad_stamp;
+    s->until_ns = pf_now_ns() + atomic_load_explicit(&c->pf_bad_ttl_ns, memory_order_relaxed);
 }
 
 /* True while `oid` is within its degraded cooldown. Does not refresh `stamp` on a hit (so healed entries expire by
- * both TTL and LRU); clears expired entries so prefetch recovers automatically (obj_mu held). */
-static bool pf_is_degraded_locked(struct eccache_tier *c, const uint8_t oid[16])
+ * both TTL and LRU); clears expired entries so prefetch recovers automatically (os->mu held). */
+static bool pf_is_degraded_locked(ec_obj_shard *os, const uint8_t oid[16])
 {
     for (int k = 0; k < PF_BAD_SLOTS; k++) {
-        pfbad *q = &c->pf_bad[k];
+        pfbad *q = &os->pf_bad[k];
         if (q->stamp && memcmp(q->oid, oid, 16) == 0) {
             if (pf_now_ns() < q->until_ns)
                 return true;
@@ -937,9 +1027,7 @@ static int fill_inner(struct eccache_tier *c, const part *p, const struct ecpart
             return TSDB_ERR_UNAVAILABLE;
         }
         /* rot that RAW cannot see: whole cells against the record's sums */
-        pthread_mutex_lock(&c->obj_mu);
-        c->retries++;
-        pthread_mutex_unlock(&c->obj_mu);
+        atomic_fetch_add_explicit(&c->retries, 1, memory_order_relaxed);
         retried = true;
         rc = o->ops->obj_read(o->o, x->off, x->len, x->data, 0, &rep);
         atomic_fetch_add_explicit(&c->nreads, 1, memory_order_relaxed);
@@ -1015,18 +1103,19 @@ static size_t pf_plan(struct eccache_tier *c, const part *p, const struct ecpart
     uint32_t i = (uint32_t)li;
     bool cont = i > 0 && gx_series(p, i - 1) == gx_series(p, i);
     const uint8_t *oid = e->rec.oid;
+    ec_obj_shard *os = &c->obj_shards[co_shard_idx(oid)];
     unsigned n = 0;
-    pthread_mutex_lock(&c->obj_mu);
+    pthread_mutex_lock(&os->mu);
     unsigned cap = MIN(atomic_load_explicit(&c->pf_cap, memory_order_relaxed), (unsigned)wcap);
-    if (cap && (pf_is_degraded_locked(c, oid) ||
+    if (cap && (pf_is_degraded_locked(os, oid) ||
                 atomic_load_explicit(&c->forget_active, memory_order_seq_cst) != 0 ||
                 !atomic_load_explicit(&x->listed, memory_order_acquire))) {
-        pthread_mutex_unlock(&c->obj_mu);
+        pthread_mutex_unlock(&os->mu);
         return 0;
     }
-    pfstream *s = NULL, *old = &c->pfs[0];
+    pfstream *s = NULL, *old = &os->pfs[0];
     for (int k = 0; k < PF_STREAMS && cap; k++) {
-        pfstream *q = &c->pfs[k];
+        pfstream *q = &os->pfs[k];
         if (q->stamp && q->next == i && !memcmp(q->oid, oid, 16)) {
             s = q;
             break;
@@ -1036,15 +1125,15 @@ static size_t pf_plan(struct eccache_tier *c, const part *p, const struct ecpart
     }
     if (s && cont)
         n = s->n && eccache_mutant != ECC_MUT_PFNODOUBLE ? MIN(2 * s->n, cap) : MIN(PF_INIT, cap);
-    uint64_t callb = c->pf_call;
+    uint64_t callb = atomic_load_explicit(&c->pf_call, memory_order_relaxed);
     if (cap) { /* this miss is where the walk stands now: the next one continues it at i + 1 */
         pfstream *dst = s ? s : old;
         memcpy(dst->oid, oid, 16);
         dst->next = i + 1;
         dst->n = n;
-        dst->stamp = ++c->pf_stamp;
+        dst->stamp = ++os->pf_stamp;
     }
-    pthread_mutex_unlock(&c->obj_mu);
+    pthread_mutex_unlock(&os->mu);
     if (n == 0)
         return 0;
 
@@ -1130,16 +1219,16 @@ static size_t pf_plan(struct eccache_tier *c, const part *p, const struct ecpart
     free(y);
     free(spare);
     if (k > 0) {
-        pthread_mutex_lock(&c->obj_mu);
+        pthread_mutex_lock(&os->mu);
         if (atomic_load_explicit(&c->forget_active, memory_order_seq_cst) == 0 &&
             atomic_load_explicit(&x->listed, memory_order_acquire)) {
             for (int q = 0; q < PF_STREAMS; q++) /* the walk continues after the window */
-                if (c->pfs[q].stamp && c->pfs[q].next == i + 1 && !memcmp(c->pfs[q].oid, oid, 16)) {
-                    c->pfs[q].next = i + 1 + (uint32_t)k;
+                if (os->pfs[q].stamp && os->pfs[q].next == i + 1 && !memcmp(os->pfs[q].oid, oid, 16)) {
+                    os->pfs[q].next = i + 1 + (uint32_t)k;
                     break;
                 }
         }
-        pthread_mutex_unlock(&c->obj_mu);
+        pthread_mutex_unlock(&os->mu);
     }
     return k;
 }
@@ -1150,11 +1239,11 @@ static size_t pf_plan(struct eccache_tier *c, const part *p, const struct ecpart
 static void pf_finish(struct eccache_tier *c, ce **win, const bool *ok, size_t k, uint64_t bytes)
 {
     if (bytes) {
-        pthread_mutex_lock(&c->obj_mu);
-        c->pf_reads++;
-        if (bytes > c->pf_call_peak)
-            c->pf_call_peak = bytes;
-        pthread_mutex_unlock(&c->obj_mu);
+        atomic_fetch_add_explicit(&c->pf_reads, 1, memory_order_relaxed);
+        uint64_t pk = atomic_load_explicit(&c->pf_call_peak, memory_order_relaxed);
+        while (bytes > pk && !atomic_compare_exchange_weak_explicit(&c->pf_call_peak, &pk, bytes, memory_order_relaxed,
+                                                                    memory_order_relaxed))
+            ;
     }
     ce *vict = NULL;
     uint64_t budget = atomic_load_explicit(&c->budget, memory_order_acquire);
@@ -1587,13 +1676,15 @@ int eccache_tier_open(struct tier *t)
     c->shards = smem;
     memset(c->shards, 0, ECCACHE_SHARDS * sizeof(ec_shard));
 
-    c->ohn = 64;
-    c->oh = calloc(c->ohn, sizeof *c->oh);
-    if (!c->oh) {
+    void *omem = NULL;
+    if (posix_memalign(&omem, 64, ECCACHE_SHARDS * sizeof(ec_obj_shard)) != 0 || !omem) {
         free(c->shards);
         free(c);
         return TSDB_ERR_NOMEM;
     }
+    c->obj_shards = omem;
+    memset(c->obj_shards, 0, ECCACHE_SHARDS * sizeof(ec_obj_shard));
+
     size_t init_shards = 0;
     for (; init_shards < ECCACHE_SHARDS; init_shards++) {
         ec_shard *s = &c->shards[init_shards];
@@ -1610,7 +1701,26 @@ int eccache_tier_open(struct tier *t)
         tsdb_cond_init_mono(&s->cv);
         s->lru.next = s->lru.prev = &s->lru;
     }
-    if (init_shards < ECCACHE_SHARDS) {
+    size_t init_obj = 0;
+    if (init_shards == ECCACHE_SHARDS) {
+        for (; init_obj < ECCACHE_SHARDS; init_obj++) {
+            ec_obj_shard *os = &c->obj_shards[init_obj];
+            os->ohn = 8;
+            os->oh = calloc(os->ohn, sizeof *os->oh);
+            if (!os->oh)
+                break;
+            pthread_mutex_init(&os->mu, NULL);
+            tsdb_cond_init_mono(&os->cv);
+            os->olru.next = os->olru.prev = &os->olru;
+        }
+    }
+    if (init_shards < ECCACHE_SHARDS || init_obj < ECCACHE_SHARDS) {
+        for (size_t i = 0; i < init_obj; i++) {
+            ec_obj_shard *os = &c->obj_shards[i];
+            free(os->oh);
+            pthread_mutex_destroy(&os->mu);
+            pthread_cond_destroy(&os->cv);
+        }
         for (size_t i = 0; i < init_shards; i++) {
             ec_shard *s = &c->shards[i];
             free(s->eh);
@@ -1618,15 +1728,11 @@ int eccache_tier_open(struct tier *t)
             pthread_mutex_destroy(&s->mu);
             pthread_cond_destroy(&s->cv);
         }
-        free(c->oh);
+        free(c->obj_shards);
         free(c->shards);
         free(c);
         return TSDB_ERR_NOMEM;
     }
-
-    pthread_mutex_init(&c->obj_mu, NULL);
-    tsdb_cond_init_mono(&c->obj_cv);
-    c->olru.next = c->olru.prev = &c->olru;
 
     uint64_t budget;
     if (t->cfg.cache_mb) {
@@ -1640,13 +1746,13 @@ int eccache_tier_open(struct tier *t)
 
     struct rlimit rl;
     uint64_t nofile = getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY ? rl.rlim_cur : 4096;
-    c->fd_budget = MIN(MAX(nofile / 4, 64), 4096); /* a quarter of the process's: tsdbd's connections need the rest */
+    atomic_store_explicit(&c->fd_budget, MIN(MAX(nofile / 4, 64), 4096), memory_order_relaxed);
     const char *pf_env = getenv("TSDB_EC_PREFETCH");
     bool pf_off = pf_env && (strcmp(pf_env, "0") == 0 || strcasecmp(pf_env, "off") == 0 ||
                              strcasecmp(pf_env, "false") == 0 || strcasecmp(pf_env, "no") == 0);
     atomic_store_explicit(&c->pf_cap, pf_off ? 0 : ECCACHE_PF_CAP, memory_order_relaxed);
-    c->pf_call = PF_CALL_BYTES;
-    c->pf_bad_ttl_ns = PF_BAD_TTL_NS;
+    atomic_store_explicit(&c->pf_call, PF_CALL_BYTES, memory_order_relaxed);
+    atomic_store_explicit(&c->pf_bad_ttl_ns, PF_BAD_TTL_NS, memory_order_relaxed);
     t->cache = c;
     return 0;
 }
@@ -1673,17 +1779,21 @@ void eccache_tier_close(struct tier *t)
         pthread_cond_destroy(&s->cv);
     }
     free(c->shards);
-    for (size_t i = 0; i < c->ohn; i++)
-        for (co *o = c->oh[i], *nx; o; o = nx) {
-            nx = o->hnext;
-            if (o->o)
-                o->ops->obj_close(o->o);
-            free(o->sums);
-            free(o);
-        }
-    free(c->oh);
-    pthread_mutex_destroy(&c->obj_mu);
-    pthread_cond_destroy(&c->obj_cv);
+    for (size_t si = 0; si < ECCACHE_SHARDS; si++) {
+        ec_obj_shard *os = &c->obj_shards[si];
+        for (size_t i = 0; i < os->ohn; i++)
+            for (co *o = os->oh[i], *nx; o; o = nx) {
+                nx = o->hnext;
+                if (o->o)
+                    o->ops->obj_close(o->o);
+                free(o->sums);
+                free(o);
+            }
+        free(os->oh);
+        pthread_mutex_destroy(&os->mu);
+        pthread_cond_destroy(&os->cv);
+    }
+    free(c->obj_shards);
     free(c);
     t->cache = NULL;
 }
@@ -1724,20 +1834,21 @@ static void drop_object(struct eccache_tier *c, uint32_t volume, const uint8_t o
         atomic_fetch_add_explicit(&c->forget_active, 1, memory_order_seq_cst);
         atomic_fetch_add_explicit(&c->forget_seq, 1, memory_order_seq_cst);
     }
-    pthread_mutex_lock(&c->obj_mu);
-    co *o = eccache_mutant != ECC_MUT_FORGETNOOP ? co_find(c, volume, oid) : NULL;
+    ec_obj_shard *os = &c->obj_shards[co_shard_idx(oid)];
+    pthread_mutex_lock(&os->mu);
+    co *o = eccache_mutant != ECC_MUT_FORGETNOOP ? co_find(os, volume, oid) : NULL;
     if (o) {
-        co_remove(c, o);
+        co_remove(c, os, o);
         if (o->pins == 0) {
             o->hnext = NULL;
             ov = o;
         }
-        if (c->obj_waiters)
-            pthread_cond_broadcast(&c->obj_cv);
+        if (os->waiters)
+            pthread_cond_broadcast(&os->cv);
     }
     if (eccache_mutant != ECC_MUT_FORGETNOOP)
-        pf_reset_locked(c, oid);
-    pthread_mutex_unlock(&c->obj_mu);
+        pf_reset_locked(os, oid);
+    pthread_mutex_unlock(&os->mu);
     if (drop_ce) {
         for (size_t si = 0; si < ECCACHE_SHARDS; si++) {
             ec_shard *s = &c->shards[si];
@@ -1788,22 +1899,25 @@ void eccache_reopen_all(struct tier *t)
     if (!c)
         return;
     co *ov = NULL;
-    pthread_mutex_lock(&c->obj_mu);
-    for (size_t i = 0; i < c->ohn; i++) {
-        while (c->oh[i]) {
-            co *o = c->oh[i];
-            co_remove(c, o);
-            if (o->pins == 0) {
-                o->hnext = ov;
-                ov = o;
+    for (size_t si = 0; si < ECCACHE_SHARDS; si++) {
+        ec_obj_shard *os = &c->obj_shards[si];
+        pthread_mutex_lock(&os->mu);
+        for (size_t i = 0; i < os->ohn; i++) {
+            while (os->oh[i]) {
+                co *o = os->oh[i];
+                co_remove(c, os, o);
+                if (o->pins == 0) {
+                    o->hnext = ov;
+                    ov = o;
+                }
             }
         }
+        memset(os->pfs, 0, sizeof os->pfs);
+        memset(os->pf_bad, 0, sizeof os->pf_bad);
+        if (os->waiters)
+            pthread_cond_broadcast(&os->cv);
+        pthread_mutex_unlock(&os->mu);
     }
-    memset(c->pfs, 0, sizeof c->pfs);
-    memset(c->pf_bad, 0, sizeof c->pf_bad);
-    if (c->obj_waiters)
-        pthread_cond_broadcast(&c->obj_cv);
-    pthread_mutex_unlock(&c->obj_mu);
     co_close_list(c, ov);
 }
 
@@ -1813,25 +1927,28 @@ void eccache_reopen_vol(struct tier *t, uint32_t volume)
     if (!c || eccache_mutant == ECC_MUT_FORGETNOOP)
         return;
     co *ov = NULL;
-    pthread_mutex_lock(&c->obj_mu);
-    for (size_t i = 0; i < c->ohn; i++) {
-        co *o = c->oh[i];
-        while (o) {
-            co *nx = o->hnext;
-            if (o->volume == volume) {
-                pf_reset_locked(c, o->oid);
-                co_remove(c, o);
-                if (o->pins == 0) {
-                    o->hnext = ov;
-                    ov = o;
+    for (size_t si = 0; si < ECCACHE_SHARDS; si++) {
+        ec_obj_shard *os = &c->obj_shards[si];
+        pthread_mutex_lock(&os->mu);
+        for (size_t i = 0; i < os->ohn; i++) {
+            co *o = os->oh[i];
+            while (o) {
+                co *nx = o->hnext;
+                if (o->volume == volume) {
+                    pf_reset_locked(os, o->oid);
+                    co_remove(c, os, o);
+                    if (o->pins == 0) {
+                        o->hnext = ov;
+                        ov = o;
+                    }
                 }
+                o = nx;
             }
-            o = nx;
         }
+        if (os->waiters)
+            pthread_cond_broadcast(&os->cv);
+        pthread_mutex_unlock(&os->mu);
     }
-    if (c->obj_waiters)
-        pthread_cond_broadcast(&c->obj_cv);
-    pthread_mutex_unlock(&c->obj_mu);
     co_close_list(c, ov);
 }
 
@@ -1841,18 +1958,21 @@ void eccache_get_counters(struct tier *t, eccache_counters *out)
 {
     struct eccache_tier *c = t->cache;
     memset(out, 0, sizeof *out);
-    pthread_mutex_lock(&c->obj_mu);
-    out->retries = c->retries;
-    out->corrupt = c->corrupt;
-    out->obj_opens = c->obj_opens;
-    out->obj_closes = c->obj_closes;
-    out->objs_open = c->nobj;
-    out->fds_open = c->fds;
-    out->fds_peak = c->fds_peak;
-    out->fd_budget = c->fd_budget;
-    out->pf_reads = c->pf_reads;
-    out->pf_call_peak = c->pf_call_peak;
-    pthread_mutex_unlock(&c->obj_mu);
+    out->retries = atomic_load_explicit(&c->retries, memory_order_relaxed);
+    out->corrupt = atomic_load_explicit(&c->corrupt, memory_order_relaxed);
+    out->obj_closes = atomic_load_explicit(&c->obj_closes, memory_order_relaxed);
+    out->fds_peak = atomic_load_explicit(&c->fds_peak, memory_order_relaxed);
+    out->fd_budget = atomic_load_explicit(&c->fd_budget, memory_order_acquire);
+    out->pf_reads = atomic_load_explicit(&c->pf_reads, memory_order_relaxed);
+    out->pf_call_peak = atomic_load_explicit(&c->pf_call_peak, memory_order_relaxed);
+    for (size_t si = 0; si < ECCACHE_SHARDS; si++) {
+        ec_obj_shard *os = &c->obj_shards[si];
+        pthread_mutex_lock(&os->mu);
+        out->obj_opens += os->obj_opens;
+        out->objs_open += os->nobj;
+        out->fds_open += atomic_load_explicit(&os->fds, memory_order_relaxed);
+        pthread_mutex_unlock(&os->mu);
+    }
     for (size_t si = 0; si < ECCACHE_SHARDS; si++) {
         ec_shard *s = &c->shards[si];
         pthread_mutex_lock(&s->mu);
@@ -1882,13 +2002,16 @@ static void pf_set_cap(struct tier *t, unsigned cap, bool reset_peak)
     struct eccache_tier *c = t ? t->cache : NULL;
     if (!c)
         return;
-    pthread_mutex_lock(&c->obj_mu);
     atomic_store_explicit(&c->pf_cap, cap, memory_order_relaxed);
-    memset(c->pfs, 0, sizeof c->pfs);
+    for (size_t si = 0; si < ECCACHE_SHARDS; si++) {
+        ec_obj_shard *os = &c->obj_shards[si];
+        pthread_mutex_lock(&os->mu);
+        memset(os->pfs, 0, sizeof os->pfs);
+        pthread_mutex_unlock(&os->mu);
+    }
     if (reset_peak)
         atomic_store_explicit(&c->pf_peak, atomic_load_explicit(&c->pf_bytes, memory_order_acquire),
                               memory_order_relaxed);
-    pthread_mutex_unlock(&c->obj_mu);
 }
 
 void eccache_set_prefetch(struct tier *t, bool on)
@@ -1912,10 +2035,8 @@ void eccache_test_prefetch(struct tier *t, unsigned cap)
 void eccache_test_prefetch_call(struct tier *t, uint64_t bytes)
 {
     struct eccache_tier *c = t->cache;
-    pthread_mutex_lock(&c->obj_mu);
-    c->pf_call = bytes ? bytes : PF_CALL_BYTES;
-    c->pf_call_peak = 0;
-    pthread_mutex_unlock(&c->obj_mu);
+    atomic_store_explicit(&c->pf_call, bytes ? bytes : PF_CALL_BYTES, memory_order_relaxed);
+    atomic_store_explicit(&c->pf_call_peak, 0, memory_order_relaxed);
 }
 
 void eccache_test_pf_bad_ttl_ms(struct tier *t, uint64_t ms)
@@ -1923,9 +2044,7 @@ void eccache_test_pf_bad_ttl_ms(struct tier *t, uint64_t ms)
     struct eccache_tier *c = t ? t->cache : NULL;
     if (!c)
         return;
-    pthread_mutex_lock(&c->obj_mu);
-    c->pf_bad_ttl_ns = ms ? ms * 1000000ull : PF_BAD_TTL_NS;
-    pthread_mutex_unlock(&c->obj_mu);
+    atomic_store_explicit(&c->pf_bad_ttl_ns, ms ? ms * 1000000ull : PF_BAD_TTL_NS, memory_order_relaxed);
 }
 
 void *eccache_test_pin(struct tier *t, const uint8_t oid[16], uint64_t off)
@@ -1987,12 +2106,11 @@ void eccache_test_fd_budget(struct tier *t, uint64_t fds)
 {
     struct eccache_tier *c = t->cache;
     co *vict = NULL;
-    pthread_mutex_lock(&c->obj_mu);
-    c->fd_budget = fds;
-    c->fds_peak = c->fds;
-    co_evict(c, 0, &vict);
-    pthread_mutex_unlock(&c->obj_mu);
+    atomic_store_explicit(&c->fd_budget, fds, memory_order_release);
+    co_evict_global(c, fds, 0, &vict);
     co_close_list(c, vict);
+    atomic_store_explicit(&c->fds_peak, atomic_load_explicit(&c->total_fds, memory_order_acquire),
+                          memory_order_relaxed);
 }
 
 void eccache_test_drop_entries(struct tier *t)
@@ -2019,11 +2137,14 @@ void eccache_test_drop(struct tier *t)
         ce_evict_to_limit(c, s, 0, &vict);
         pthread_mutex_unlock(&s->mu);
     }
-    pthread_mutex_lock(&c->obj_mu);
-    co_evict_all_unpinned(c, &ov);
-    memset(c->pfs, 0, sizeof c->pfs);
-    memset(c->pf_bad, 0, sizeof c->pf_bad);
-    pthread_mutex_unlock(&c->obj_mu);
+    for (size_t si = 0; si < ECCACHE_SHARDS; si++) {
+        ec_obj_shard *os = &c->obj_shards[si];
+        pthread_mutex_lock(&os->mu);
+        co_evict_all_unpinned(c, os, &ov);
+        memset(os->pfs, 0, sizeof os->pfs);
+        memset(os->pf_bad, 0, sizeof os->pf_bad);
+        pthread_mutex_unlock(&os->mu);
+    }
     ce_free_list(vict);
     co_close_list(c, ov);
 }

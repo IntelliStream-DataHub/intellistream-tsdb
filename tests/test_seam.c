@@ -2339,6 +2339,213 @@ static void case_shard_slab(void)
     h_close(&x);
 }
 
+/* ---- P1.4: PF_STREAMS = 64 interleaved walks on 1 object & sharded obj_mu concurrent cold misses ---- */
+struct cold_miss_arg {
+    eng *db;
+    uint32_t sid;
+    const hsum *want;
+    int first_day, n_days;
+    bool ok;
+};
+
+static void *cold_miss_worker(void *arg)
+{
+    struct cold_miss_arg *a = arg;
+    a->ok = true;
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < a->n_days; i++) {
+            int d = a->first_day + i;
+            hsum o = {0, 0, 4};
+            if (eng_query_raw_ex(a->db, a->sid, d * DAY, (d + 1) * DAY, false, 0, hash_fn, &o) != 0 ||
+                o.h != a->want[d].h || o.n != a->want[d].n) {
+                a->ok = false;
+                return NULL;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void case_sharded_obj_and_pf64(void)
+{
+    /* Part 1: 40 interleaved sequential walks on a SINGLE .ec part (> old PF_STREAMS=16, <= new PF_STREAMS=64).
+     * With PF_STREAMS=16, round-robin reading granule 0 of all 40 series then granule 1 of all 40 series evicts
+     * every walk before step 2 and produces 0 prefetches; with PF_STREAMS=64, all 40 walks prefetch cleanly. */
+    char dir[800];
+    snprintf(dir, sizeof dir, "%s/pf64", base);
+    char spec[8192];
+    int sn = snprintf(spec, sizeof spec, "k=%d,m=%d,dirs=", K, M);
+    for (int i = 0; i < NST; i++)
+        sn += snprintf(spec + sn, sizeof spec - (size_t)sn, "%s%s", i ? ":" : "", stores[i]);
+    snprintf(spec + sn, sizeof spec - (size_t)sn, ",cache_mb=64");
+    setenv("TSDB_TEST_TIER", spec, 1);
+    setenv("TSDB_TEST_TIER_I_KNOW", "1", 1);
+    h x = {0};
+    int orc = tier_open(dir, NULL, &x.t);
+    unsetenv("TSDB_TEST_TIER");
+    unsetenv("TSDB_TEST_TIER_I_KNOW");
+    CHECK(orc == 0 && x.t != NULL);
+    if (!x.t)
+        return;
+    ecsettle_tier_quiesce(x.t);
+    tsdb_options opt;
+    tsdb_options_init(&opt);
+    opt.merge_threads = 0;
+    opt.create_volumes = 0;
+    opt.partition_classes = 0;
+    opt.obsolete_part_lifetime_s = 3600;
+    opt.granule_rows = 512;
+    tier_want(x.t, 0);
+    orc = eng_open(dir, &opt, &x.db);
+    tier_want(NULL, 0);
+    CHECK(orc == 0 && x.db != NULL);
+    if (!x.db) {
+        tier_put(x.t);
+        return;
+    }
+
+    enum { NSTR = 40, GRANS_PER_SER = 8 };
+    uint32_t sids[NSTR];
+    const uint32_t rows_per_g = opt.granule_rows;
+    const size_t n_rows = (size_t)GRANS_PER_SER * rows_per_g;
+    int64_t *ts = malloc(n_rows * sizeof *ts);
+    float *vals = malloc(n_rows * sizeof *vals);
+    CHECK(ts && vals);
+    for (int s = 0; s < NSTR; s++) {
+        char name[32];
+        snprintf(name, sizeof name, "pf64_%02d", s);
+        CHECK(eng_series(x.db, name, TSDB_FLOAT32, &sids[s]) == 0);
+        for (size_t i = 0; i < n_rows; i++) {
+            ts[i] = (int64_t)i * 1000;
+            vals[i] = (float)(s * 100000 + (int)i);
+        }
+        CHECK(eng_insert_series(x.db, TSDB_FLOAT32, sids[s], ts, vals, n_rows) == 0);
+    }
+    CHECK(eng_flush(x.db) == 0);
+    free(ts);
+    free(vals);
+
+    part *ps[MAXP];
+    size_t np = list_parts(x.db, ps, MAXP);
+    CHECK(np == 1);
+    part *p = ps[0];
+    CHECK(ec_test_attach(x.db, p, NULL) == 0);
+
+    /* Find first granule index for each of the 40 series in this single .ec part. */
+    uint32_t first_gi[NSTR], count_gi[NSTR];
+    memset(first_gi, 0, sizeof first_gi);
+    memset(count_gi, 0, sizeof count_gi);
+    for (uint32_t gi = 0; gi < p->ix.n; gi++) {
+        uint32_t sid = gx_series(p, gi);
+        for (int s = 0; s < NSTR; s++) {
+            if (sids[s] == sid) {
+                if (count_gi[s] == 0)
+                    first_gi[s] = gi;
+                count_gi[s]++;
+                break;
+            }
+        }
+    }
+    for (int s = 0; s < NSTR; s++)
+        CHECK(count_gi[s] >= GRANS_PER_SER);
+
+    eccache_test_budget(x.t, 128ull << 20);
+    eccache_test_drop(x.t);
+    eccache_counters k0, k1;
+    eccache_get_counters(x.t, &k0);
+
+    codec_ctx *cx = codec_new();
+    int64_t *gts = malloc((p->grows + 64) * sizeof *gts);
+    float *gv = malloc((p->grows + 64) * sizeof *gv);
+    CHECK(cx && gts && gv);
+    /* Interleave round-robin across all 40 series: step 0 for all 40, then step 1 for all 40 (triggers 4-granule
+     * prefetch window on every single stream if PF_STREAMS >= 40!), then remaining steps. */
+    for (uint32_t step = 0; step < GRANS_PER_SER; step++) {
+        for (int s = 0; s < NSTR; s++) {
+            uint32_t gi = first_gi[s] + step;
+            granule g;
+            gx_load(p, gi, GW_LOC, &g);
+            CHECK(ec_granule_read_at(cx, p, &g, gi, TSDB_FLOAT32, gts, gv, p->grows + 64, false) == 0);
+        }
+    }
+    eccache_get_counters(x.t, &k1);
+    uint64_t pf_reads = k1.pf_reads - k0.pf_reads;
+    uint64_t prefetched = k1.prefetched - k0.prefetched;
+    uint64_t reads = k1.reads - k0.reads;
+    CHECK(pf_reads >= NSTR);
+    CHECK(prefetched >= (uint64_t)NSTR * 4);
+    CHECK(reads < (uint64_t)NSTR * GRANS_PER_SER / 2);
+    printf("test_seam: pf64: %d interleaved walks on 1 object -> %" PRIu64 " pf_reads, %" PRIu64
+           " prefetched, %" PRIu64 "/%d range reads\n",
+           NSTR, pf_reads, prefetched, reads, NSTR * GRANS_PER_SER);
+
+    free(gts);
+    free(gv);
+    codec_free(cx);
+    h_close(&x);
+
+    /* Part 2: Concurrent cold misses across 48 distinct objects (sharded obj_mu across 64 stripes). */
+    snprintf(dir, sizeof dir, "%s/objshard", base);
+    CHECK(h_open(&x, dir, NULL) == 0);
+    if (!x.db)
+        return;
+    uint32_t sid;
+    CHECK(eng_series(x.db, "cold", TSDB_FLOAT32, &sid) == 0);
+    enum { NOBJS = 48, PER = 200, NTH = 16 };
+    int64_t cts[PER];
+    float cv[PER];
+    for (int d = 0; d < NOBJS; d++) {
+        for (int i = 0; i < PER; i++) {
+            cts[i] = d * DAY + i * 60000;
+            cv[i] = (float)(d * 1000 + i);
+        }
+        CHECK(eng_insert_series(x.db, TSDB_FLOAT32, sid, cts, cv, PER) == 0);
+    }
+    CHECK(eng_flush(x.db) == 0);
+    hsum want[NOBJS];
+    for (int d = 0; d < NOBJS; d++) {
+        want[d] = (hsum){0, 0, 4};
+        CHECK(eng_query_raw_ex(x.db, sid, d * DAY, (d + 1) * DAY, false, 0, hash_fn, &want[d]) == 0);
+    }
+    np = list_parts(x.db, ps, MAXP);
+    CHECK(np == NOBJS);
+    for (size_t i = 0; i < np; i++)
+        CHECK(ec_test_attach(x.db, ps[i], NULL) == 0);
+
+    eccache_test_budget(x.t, 0); /* force every read through obj_get / obj_put */
+    eccache_test_drop(x.t);
+    pthread_t th[NTH];
+    struct cold_miss_arg args[NTH];
+    for (int t = 0; t < NTH; t++) {
+        args[t] = (struct cold_miss_arg){
+            .db = x.db,
+            .sid = sid,
+            .want = want,
+            .first_day = t * (NOBJS / NTH),
+            .n_days = NOBJS / NTH,
+            .ok = false,
+        };
+        CHECK(pthread_create(&th[t], NULL, cold_miss_worker, &args[t]) == 0);
+    }
+    /* Interleave reopen_vol while 16 threads miss concurrently across all 48 objects. */
+    for (int r = 0; r < 5; r++) {
+        eccache_reopen_vol(x.t, x.db->tier_vol);
+        struct timespec sl = {0, 1000000L};
+        nanosleep(&sl, NULL);
+    }
+    for (int t = 0; t < NTH; t++) {
+        CHECK(pthread_join(th[t], NULL) == 0);
+        CHECK(args[t].ok);
+    }
+    eccache_counters kc;
+    eccache_get_counters(x.t, &kc);
+    CHECK(kc.corrupt == 0 && kc.obj_opens >= NOBJS && kc.obj_closes + kc.objs_open == kc.obj_opens);
+    printf("test_seam: obj_shards: %d threads x %d distinct cold objects + reopen_vol -> %" PRIu64 " opens, %" PRIu64
+           " closes\n",
+           NTH, NOBJS, kc.obj_opens, kc.obj_closes);
+    h_close(&x);
+}
+
 static void run(void)
 {
     snprintf(base, sizeof base, "%s/test_seam_%d", scratch, (int)getpid());
@@ -2376,6 +2583,7 @@ static void run(void)
     case_prefetch();
     case_multi();
     case_shard_slab();
+    case_sharded_obj_and_pf64();
     free_objs();
     free(ref.b);
     if (!failures)

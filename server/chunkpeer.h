@@ -154,7 +154,9 @@ int chunkpeer_salvage_renc_open(uint32_t volume, const uint8_t vuuid[16], uint64
                                 struct bkrenc_ops *ops_out, void **handle_out, char *err, size_t err_cap);
 void chunkpeer_salvage_renc_close(void *handle);
 
-/* Per-storage-server read hedging and read-avoid counters (E31; /metrics and unit tests). */
+/* Per-storage-server read hedging and read-avoid counters (E31; /metrics and unit tests).
+ * Note: CHUNKPEER_PEERS_MAX is retained only for the fixed-size /metrics table cap in tsdbd.c; chunkpeer itself
+ * tracks an unbounded number of peers in a sharded hash table with no 256-peer truncation. */
 #define CHUNKPEER_PEERS_MAX 256
 struct chunkpeer_peer_stats {
     uint32_t peer;
@@ -168,6 +170,33 @@ struct chunkpeer_peer_stats {
 };
 size_t chunkpeer_peer_stats_get(struct chunkpeer_peer_stats *out, size_t cap);
 void chunkpeer_hedge_reset(void); /* clears per-peer latency/bucket/avoid state (tests) */
+
+/* Worker pool diagnostics (dynamic pool cap = clamp(4 * ncpus, 64, 256)). */
+void chunkpeer_pool_stats(int *max_out, int *peak_out, uint64_t *oneshots_out);
+void chunkpeer_pool_stats_reset(void);
+
+/* Bounded, short-lived sorted snapshot cache for paginated CS_OP_OBJLIST serving (P0.5).
+ * Sequential paginated OBJLIST calls serve pages in O(log M + K) instead of O(M) full-volume rescans per page. */
+struct cp_objlist_raw {
+    uint8_t oid[16];
+    uint16_t k, m;
+    uint32_t cell_bytes;
+    uint64_t object_len;
+    uint32_t positions;
+    uint64_t writer_epoch;
+    uint64_t stripe_version;
+    uint64_t nsums;
+    const uint64_t *sums; /* borrowed for the duration of the build callback */
+};
+typedef int (*cp_objlist_build_fn)(void *build_arg, const struct cp_objlist_raw *recs, size_t nrecs);
+typedef int (*cp_objlist_collect_fn)(void *ctx, uint64_t max_version, cp_objlist_build_fn build, void *build_arg);
+int chunkpeer_objlist_serve(uint32_t volume, uint64_t max_version, uint64_t epoch, const uint8_t vuuid[16],
+                            uint64_t parts_gen, bool has_cursor, const uint8_t cursor_oid[16], uint32_t max_entries,
+                            size_t max_bytes, cp_objlist_collect_fn collect, void *collect_ctx,
+                            struct cs_objlist_item **items_out, uint32_t *n_out, bool *more_out);
+void chunkpeer_objlist_cache_clear(void);
+void chunkpeer_objlist_cache_invalidate_vol(uint32_t volume);
+void chunkpeer_objlist_cache_stats(uint64_t *hits_out, uint64_t *misses_out, size_t *bytes_out, size_t *entries_out);
 
 /* R9 (r9-whole, D10): track objects reported filled by a filling holder (CS_OP_REOPEN from peer B) keyed by
  * (node, volume, pos, set_ver, oid) so reads of objects < V may read from B only once B reported the object filled
