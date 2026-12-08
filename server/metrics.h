@@ -142,6 +142,10 @@ typedef struct metrics_cfg {
     void (*cluster_snap_free)(struct creport_snap *snap);
     /* single-server tier metrics (R15 r15-full); NULL when no tier is configured (standalone output unchanged) */
     bool (*tier)(metrics_tier *out);
+    /* single-page cluster & disk health UI (--metrics-ui; gateway cluster nodes only; NULL: disabled -> 404) */
+    const char *ui_html;
+    size_t ui_html_len;
+    char *(*ui_json)(size_t *len_out); /* returns malloc'd UTF-8 JSON (freed by metrics.c), NULL on OOM */
 } metrics_cfg;
 
 /* Starts the metrics thread. Returns 0, or a negative errno. */

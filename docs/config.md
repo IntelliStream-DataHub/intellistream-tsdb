@@ -113,6 +113,11 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
   (`--allow-shared-device`) lifts the `st_dev` isolation check for test harnesses and single-disk dev hosts (emitting a
   health warning), and `cluster.adopt` (`--adopt OLD`) accepts a replaced member's disks as pending adoption until
   `tsdb cluster node replace OLD NEW` commits.
+- **Gateway monitoring UI (`metrics.ui`, `--metrics-ui`):** serves a self-contained single-page cluster and disk health
+  monitoring dashboard on the metrics port (`GET /`, `GET /ui`, `GET /index.html`, and JSON snapshot `GET /api/cluster`)
+  alongside `GET /metrics`. Off by default (`false`); valid only on cluster gateway nodes (`--cluster` with `--role both`
+  or `--role compute`) when `--metrics-port` is configured (refused on standalone servers, `--witness`, `--role storage`,
+  or without `--metrics-port`).
 
 ## tsdbd keys
 
@@ -161,6 +166,7 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `query.lttb.max.threshold` | `--lttb-max-threshold` | integer | 16777216 | Most points an LTTB query may ask for. |
 | `metrics.port` | `--metrics-port` | string | unset | The Prometheus port (a number, or auto for one the kernel chooses). Off by default. |
 | `metrics.bind` | `--metrics-bind` | string | unset | The address of the metrics port. Default: server.listen. |
+| `metrics.ui` | `--metrics-ui` | boolean | false | Serve the single-page cluster and disk health monitoring UI on the metrics port (/ and /api/cluster). Gateway cluster nodes only (--cluster with --role both or compute); requires --metrics-port. |
 | `stats.enabled` | `--no-stats` (when false) | boolean | true | false turns the statistics (docs/design-stats.md) off. |
 | `tenants.file` | `--tenants` | string | unset | The tenant list (docs/design-stats.md, section 2.1). Default: the prefix: grants that tenant admins hold admin on. |
 | `tenants.settle` | `--tenants-settle` | duration (plain: s) | 30s | How long a changed tenant list takes to settle before it applies. |

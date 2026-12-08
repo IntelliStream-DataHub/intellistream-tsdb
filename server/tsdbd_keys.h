@@ -101,6 +101,9 @@ static const struct cfg_key tsdbd_keys[] = {
     /* metrics */
     CK_S("metrics.port", "metrics-port", "", "The Prometheus port (a number, or auto for one the kernel chooses). Off by default."),
     CK_S("metrics.bind", "metrics-bind", "", "The address of the metrics port. Default: server.listen."),
+    CK_B("metrics.ui", "metrics-ui", "false",
+         "Serve the single-page cluster and disk health monitoring UI on the metrics port (/ and /api/cluster). "
+         "Gateway cluster nodes only (--cluster with --role both or compute); requires --metrics-port."),
     /* stats and the latest table */
     CK_N("stats.enabled", "no-stats", "true", "false turns the statistics (docs/design-stats.md) off."),
     CK_S("tenants.file", "tenants", "",

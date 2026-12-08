@@ -49217,6 +49217,439 @@ static void scen_storagegw(void)
 #endif
 }
 
+/* Strict RFC 8259 JSON syntax checker for clusterui /api/cluster responses (no external parser dependency). */
+static const char *json_skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        p++;
+    return p;
+}
+static const char *json_parse_value(const char *p, int depth);
+static const char *json_parse_str(const char *p)
+{
+    if (*p != '"')
+        return NULL;
+    p++;
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"')
+            return p + 1;
+        if (c < 0x20u)
+            return NULL;
+        if (c == '\\') {
+            p++;
+            switch (*p) {
+            case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't':
+                p++;
+                break;
+            case 'u':
+                p++;
+                for (int i = 0; i < 4; i++) {
+                    char h = *p++;
+                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')))
+                        return NULL;
+                }
+                break;
+            default:
+                return NULL;
+            }
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+static const char *json_parse_value(const char *p, int depth)
+{
+    if (depth > 64)
+        return NULL;
+    p = json_skip_ws(p);
+    if (*p == '"')
+        return json_parse_str(p);
+    if (*p == '{') {
+        p = json_skip_ws(p + 1);
+        if (*p == '}')
+            return p + 1;
+        for (;;) {
+            p = json_parse_str(json_skip_ws(p));
+            if (!p)
+                return NULL;
+            p = json_skip_ws(p);
+            if (*p != ':')
+                return NULL;
+            p = json_parse_value(p + 1, depth + 1);
+            if (!p)
+                return NULL;
+            p = json_skip_ws(p);
+            if (*p == '}')
+                return p + 1;
+            if (*p != ',')
+                return NULL;
+            p++;
+        }
+    }
+    if (*p == '[') {
+        p = json_skip_ws(p + 1);
+        if (*p == ']')
+            return p + 1;
+        for (;;) {
+            p = json_parse_value(p, depth + 1);
+            if (!p)
+                return NULL;
+            p = json_skip_ws(p);
+            if (*p == ']')
+                return p + 1;
+            if (*p != ',')
+                return NULL;
+            p++;
+        }
+    }
+    if (strncmp(p, "true", 4) == 0)
+        return p + 4;
+    if (strncmp(p, "false", 5) == 0)
+        return p + 5;
+    if (strncmp(p, "null", 4) == 0)
+        return p + 4;
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        if (*p == '-')
+            p++;
+        if (*p == '0') {
+            p++;
+        } else if (*p >= '1' && *p <= '9') {
+            while (*p >= '0' && *p <= '9')
+                p++;
+        } else {
+            return NULL;
+        }
+        if (*p == '.') {
+            p++;
+            if (*p < '0' || *p > '9')
+                return NULL;
+            while (*p >= '0' && *p <= '9')
+                p++;
+        }
+        if (*p == 'e' || *p == 'E') {
+            p++;
+            if (*p == '+' || *p == '-')
+                p++;
+            if (*p < '0' || *p > '9')
+                return NULL;
+            while (*p >= '0' && *p <= '9')
+                p++;
+        }
+        return p;
+    }
+    return NULL;
+}
+static int json_is_valid(const char *s)
+{
+    const char *e = json_parse_value(s, 0);
+    if (!e)
+        return 0;
+    return *json_skip_ws(e) == '\0';
+}
+
+/* HTTP GET of an arbitrary path on a server's metrics port; fills NUL-terminated response in buf. */
+static void metrics_http_get(int port, const char *path, char *buf, size_t n)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    if (fd < 0 || port <= 0 || connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0)
+        die("clusterui: connect to metrics port %d: %s", port, strerror(errno));
+    struct timeval tv = {10, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    char req[256];
+    int rn = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n", path);
+    if (rn <= 0 || write(fd, req, (size_t)rn) != rn)
+        die("clusterui: write %s to metrics port %d: %s", path, port, strerror(errno));
+    size_t got = 0;
+    for (ssize_t k; got < n - 1 && (k = read(fd, buf + got, n - 1 - got)) > 0;)
+        got += (size_t)k;
+    buf[got] = '\0';
+    close(fd);
+}
+
+static const char *http_body(const char *resp)
+{
+    const char *p = strstr(resp, "\r\n\r\n");
+    return p ? p + 4 : NULL;
+}
+
+/* clusterui: --metrics-ui on cluster gateway nodes (--role both and --role compute) serves the single-page HTML
+ * monitoring dashboard on /, /ui, /index.html and live JSON snapshot on /api/cluster alongside /metrics (without
+ * bumping scrape or reject counters); gateways without --metrics-ui return 404; --role storage --metrics-ui is
+ * refused with exit 2. */
+static void scen_clusterui(void)
+{
+    scenario("clusterui");
+    fwd_on = 1;
+
+    char d0n[PATH_MAX], d0h[PATH_MAX], d1n[PATH_MAX], d2n[PATH_MAX], d2h[PATH_MAX], d3h[PATH_MAX], d5n[PATH_MAX];
+    snprintf(d0n, sizeof d0n, "%s/ui_n0", base);
+    snprintf(d0h, sizeof d0h, "%s/ui_h0", base);
+    snprintf(d1n, sizeof d1n, "%s/ui_n1", base);
+    snprintf(d2n, sizeof d2n, "%s/ui_n2", base);
+    snprintf(d2h, sizeof d2h, "%s/ui_h2", base);
+    snprintf(d3h, sizeof d3h, "%s/ui_h3", base);
+    snprintf(d5n, sizeof d5n, "%s/ui_n5", base);
+    disk_make(d0n, "nvme");
+    disk_make(d0h, "hdd");
+    disk_make(d1n, "nvme");
+    disk_make(d2n, "nvme");
+    disk_make(d2h, "hdd");
+    disk_make(d3h, "hdd");
+    disk_make(d5n, "nvme");
+
+    char xa[6][PATH_MAX * 2 + 256];
+    snprintf(xa[0], sizeof xa[0], "--disk %s:nvme --disk %s:hdd --role both --metrics-port auto --metrics-ui", d0n, d0h);
+    snprintf(xa[1], sizeof xa[1], "--disk %s:nvme --role compute --metrics-port auto --metrics-ui", d1n);
+    snprintf(xa[2], sizeof xa[2], "--disk %s:nvme --disk %s:hdd --role both --metrics-port auto", d2n, d2h);
+    snprintf(xa[3], sizeof xa[3], "--disk %s:hdd --role storage --peer-port 0", d3h);
+    snprintf(xa[4], sizeof xa[4], "--peer-port 0");
+    snprintf(xa[5], sizeof xa[5], "--disk %s:nvme --role compute --metrics-port auto --metrics-ui", d5n);
+
+    for (int i = 0; i < 4; i++) {
+        no_auto_disk[i] = 1;
+        omit_dir[i] = 1;
+        xargs[i] = xa[i];
+    }
+    is_witness[4] = 1;
+    xargs[4] = xa[4];
+    no_auto_disk[5] = 1;
+    omit_dir[5] = 1;
+    xargs[5] = xa[5];
+    envs[5] = "free_min=9999999999999999"; /* keep node 5 a non-voter watcher to exercise hb_scope=self_only */
+    char wdir[PATH_MAX + 160];
+    snprintf(wdir, sizeof wdir, "%s/n4", base);
+    if (mkdir(wdir, 0755) != 0 && errno != EEXIST)
+        die("clusterui: mkdir %s: %s", wdir, strerror(errno));
+
+    int mports[6] = {0};
+    for (int i = 0; i < 6; i++) {
+        start(i);
+        mports[i] = th_mport;
+    }
+    if (mports[0] <= 0 || mports[1] <= 0 || mports[2] <= 0 || mports[5] <= 0)
+        die("clusterui: missing metrics ports (%d, %d, %d, %d)", mports[0], mports[1], mports[2], mports[5]);
+
+    init_cluster(0, 600);
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+
+    unsigned five = 5;
+    await_view(0, p_voters, &five, "clusterui: five voters");
+    node_add(0, 5);
+    struct disks_want w0 = {ids[0], 2, META_ROLE_BOTH, META_CAP_BOTH};
+    struct disks_want w1 = {ids[1], 1, META_ROLE_COMPUTE, META_CAP_COMPUTE};
+    struct disks_want w2 = {ids[2], 2, META_ROLE_BOTH, META_CAP_BOTH};
+    struct disks_want w3 = {ids[3], 1, META_ROLE_STORAGE, META_CAP_STORAGE};
+    struct disks_want w5 = {ids[5], 1, META_ROLE_COMPUTE, META_CAP_COMPUTE};
+    await_view(0, p_member_disks, &w0, "clusterui: node 0 both");
+    await_view(0, p_member_disks, &w1, "clusterui: node 1 compute");
+    await_view(0, p_member_disks, &w2, "clusterui: node 2 both");
+    await_view(0, p_member_disks, &w3, "clusterui: node 3 storage");
+    await_view(0, p_member_disks, &w5, "clusterui: node 5 watcher compute");
+
+    uint32_t vnum = 0;
+    char etxt[128] = "";
+    int vrc = vol_add_ec(0, "uivol", 2, 2, 1, &vnum, etxt, sizeof etxt);
+    if (vrc != 0)
+        die("clusterui: vol_add_ec failed: %s (%s)", cluster_strerror(vrc), etxt);
+    await_isr(0, "uivol", 2, 20000, "clusterui: uivol ISR=2");
+
+    static char resp[1 << 19];
+
+    /* 1. Gateways with --metrics-ui (node 0 both, node 1 compute): HTML routes, /api/cluster JSON, and /metrics counters. */
+    for (int g = 0; g < 2; g++) {
+        static const char *const html_paths[3] = {"/", "/ui", "/index.html"};
+        for (int p = 0; p < 3; p++) {
+            metrics_http_get(mports[g], html_paths[p], resp, sizeof resp);
+            if (!strstr(resp, "HTTP/1.1 200 OK") || !strstr(resp, "Content-Type: text/html; charset=utf-8") ||
+                !strstr(resp, "Cache-Control: no-store") || !strstr(resp, "X-Content-Type-Options: nosniff"))
+                die("clusterui: node %d GET %s bad headers:\n%.400s", g, html_paths[p], resp);
+            const char *body = http_body(resp);
+            if (!body || !strstr(body, "<!DOCTYPE html>") || !strstr(body, "TSDB Cluster Monitor") ||
+                !strstr(body, "/api/cluster"))
+                die("clusterui: node %d GET %s missing dashboard HTML", g, html_paths[p]);
+        }
+
+        /* Wait until cluster-wide heartbeat snapshot and disk usage are populated on this voter gateway. */
+        int ready = 0;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(200000)) {
+            metrics_http_get(mports[g], "/api/cluster", resp, sizeof resp);
+            if (!strstr(resp, "HTTP/1.1 200 OK") || !strstr(resp, "Content-Type: application/json; charset=utf-8") ||
+                !strstr(resp, "Cache-Control: no-store") || !strstr(resp, "X-Content-Type-Options: nosniff"))
+                die("clusterui: node %d GET /api/cluster bad headers:\n%.400s", g, resp);
+            const char *body = http_body(resp);
+            if (!body || !json_is_valid(body))
+                die("clusterui: node %d GET /api/cluster invalid JSON:\n%.600s", g, body ? body : "(null)");
+            if (strstr(body, "\"hb_scope\":\"cluster\"") && strstr(body, "\"name\":\"uivol\"") &&
+                strstr(body, "\"have_usage\":true") && strstr(body, "\"role\":\"storage\"") &&
+                strstr(body, "\"role\":\"witness\"") && strstr(body, "\"role\":\"compute\"") &&
+                strstr(body, "\"class\":\"nvme\"") && strstr(body, "\"class\":\"hdd\"")) {
+                ready = 1;
+                break;
+            }
+        }
+        if (!ready)
+            die("clusterui: node %d /api/cluster did not populate full cluster/disk/volume state:\n%s", g, resp);
+
+        const char *j = http_body(resp);
+        char self_pat[64];
+        snprintf(self_pat, sizeof self_pat, "\"self_id\":%" PRIu32 ",\"role\":\"%s\"", ids[g], g == 0 ? "both" : "compute");
+        if (!strstr(j, self_pat))
+            die("clusterui: node %d missing %s in JSON", g, self_pat);
+        if (!strstr(j, "\"quorum\":true"))
+            die("clusterui: node %d expected quorum:true", g);
+        if (!strstr(j, "\"redundancy\":\"ec\",\"ec_k\":2,\"ec_m\":1") || !strstr(j, "\"tier\":\"ok\"") ||
+            !strstr(j, "\"state\":\"whole\""))
+            die("clusterui: node %d missing EC volume layout/tier in JSON", g);
+        if (!strstr(j, "\"probe\":\"up\""))
+            die("clusterui: node %d missing local disk probe:up in JSON", g);
+
+        /* Verify gateway flags for all 6 nodes (0,1,2,5 true; 3,4 false). */
+        for (int m = 0; m < 6; m++) {
+            char npat[96];
+            snprintf(npat, sizeof npat, "\"id\":%" PRIu32 ",\"state\":\"up\"", ids[m]);
+            const char *pos = strstr(j, npat);
+            if (!pos)
+                die("clusterui: node %d JSON missing member %d (%s)", g, m, npat);
+            const char *gw = strstr(pos, "\"gateway\":");
+            int want_gw = (m < 3 || m == 5);
+            if (!gw || strncmp(gw + 10, want_gw ? "true" : "false", want_gw ? 4 : 5) != 0)
+                die("clusterui: node %d JSON wrong gateway flag for member %d", g, m);
+        }
+
+        /* /metrics must still be unchanged Prometheus format, with UI requests excluded from scrapes & rejects. */
+        metrics_http_get(mports[g], "/metrics", resp, sizeof resp);
+        if (!strstr(resp, "HTTP/1.1 200 OK") || !strstr(resp, "text/plain; version=0.0.4"))
+            die("clusterui: node %d GET /metrics failed", g);
+        if (!strstr(resp, "\ntsdb_metrics_scrapes_total 0\n") || !strstr(resp, "\ntsdb_metrics_rejected_total 0\n"))
+            die("clusterui: node %d UI requests bumped scrape or reject counter", g);
+        metrics_http_get(mports[g], "/metrics", resp, sizeof resp);
+        if (!strstr(resp, "\ntsdb_metrics_scrapes_total 1\n") || !strstr(resp, "\ntsdb_metrics_rejected_total 0\n"))
+            die("clusterui: node %d second /metrics did not advance scrapes to 1 with rejects 0", g);
+    }
+    printf("  gateways (both + compute) with --metrics-ui serve HTML, valid /api/cluster JSON, and clean /metrics counters\n");
+
+    /* 1b. Non-voter watcher gateway (node 5): exercises scope=1 (hb_scope=self_only, mode=watch) and local disk merge. */
+    {
+        int wready = 0;
+        char wself[64];
+        snprintf(wself, sizeof wself, "\"self_id\":%" PRIu32 ",\"role\":\"compute\"", ids[5]);
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(200000)) {
+            metrics_http_get(mports[5], "/api/cluster", resp, sizeof resp);
+            const char *body = http_body(resp);
+            if (body && json_is_valid(body) && strstr(body, wself) && strstr(body, "\"mode\":\"watch\"") &&
+                strstr(body, "\"raft_role\":\"none\"") && strstr(body, "\"hb_scope\":\"self_only\"") &&
+                strstr(body, "\"have_usage\":true") && strstr(body, "\"probe\":\"up\"") &&
+                strstr(body, "\"name\":\"uivol\"")) {
+                wready = 1;
+                break;
+            }
+        }
+        if (!wready)
+            die("clusterui: watcher gateway node 5 /api/cluster did not populate self_only watch view:\n%s", resp);
+        printf("  watcher gateway reports mode=watch, hb_scope=self_only, and local disk telemetry\n");
+    }
+
+    /* 2. Live update check: stop storage node 3 -> /api/cluster reports node 3 down + degraded health, then recovers. */
+    stop(3, SIGTERM);
+    char n3_down[96], n3_up[96];
+    snprintf(n3_down, sizeof n3_down, "\"id\":%" PRIu32 ",\"state\":\"down\"", ids[3]);
+    snprintf(n3_up, sizeof n3_up, "\"id\":%" PRIu32 ",\"state\":\"up\"", ids[3]);
+    int saw_down = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(200000)) {
+        metrics_http_get(mports[1], "/api/cluster", resp, sizeof resp);
+        const char *j = http_body(resp);
+        if (j && json_is_valid(j) && strstr(j, n3_down) && strstr(j, "\"health\":\"degraded\"")) {
+            saw_down = 1;
+            break;
+        }
+    }
+    if (!saw_down)
+        die("clusterui: compute gateway /api/cluster did not reflect node 3 DOWN + degraded health:\n%s", resp);
+
+    start(3);
+    int saw_up = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(200000)) {
+        metrics_http_get(mports[1], "/api/cluster", resp, sizeof resp);
+        const char *j = http_body(resp);
+        if (j && json_is_valid(j) && strstr(j, n3_up) && !strstr(j, "\"health\":\"degraded\"")) {
+            saw_up = 1;
+            break;
+        }
+    }
+    if (!saw_up)
+        die("clusterui: compute gateway /api/cluster did not recover after node 3 restart:\n%s", resp);
+    printf("  /api/cluster tracks live node DOWN -> degraded -> UP recovery on voter gateways\n");
+
+    /* 3. Gateway WITHOUT --metrics-ui (node 2) preserves default 404 behavior on /, /ui, /api/cluster. */
+    static const char *const ui_paths[3] = {"/", "/ui", "/api/cluster"};
+    for (int p = 0; p < 3; p++) {
+        metrics_http_get(mports[2], ui_paths[p], resp, sizeof resp);
+        if (!strstr(resp, "HTTP/1.1 404 Not Found"))
+            die("clusterui: node 2 (without --metrics-ui) GET %s did not return 404:\n%.300s", ui_paths[p], resp);
+    }
+    metrics_http_get(mports[2], "/metrics", resp, sizeof resp);
+    if (!strstr(resp, "HTTP/1.1 200 OK") || !strstr(resp, "\ntsdb_metrics_rejected_total 3\n"))
+        die("clusterui: node 2 (without --metrics-ui) GET /metrics missing expected reject count 3");
+    printf("  gateway without --metrics-ui returns 404 on /, /ui, /api/cluster\n");
+
+    /* 4. Starting --role storage --metrics-port auto --metrics-ui is refused with exit 2. */
+    char ref_log[PATH_MAX + 64], ref_st[PATH_MAX + 64], ref_disk[PATH_MAX + 64], ref_ewp[64];
+    snprintf(ref_log, sizeof ref_log, "%s/refuse_storage_ui.log", base);
+    snprintf(ref_st, sizeof ref_st, "%s/refuse_storage_ui_st", base);
+    snprintf(ref_disk, sizeof ref_disk, "%s/refuse_storage_ui_disk", base);
+    snprintf(ref_ewp, sizeof ref_ewp, "--exit-with-parent=%ld", (long)getpid());
+    disk_make(ref_disk, "hdd");
+    pid_t rpid = fork();
+    if (rpid < 0)
+        die("clusterui: fork refusal check: %s", strerror(errno));
+    if (rpid == 0) {
+        int fd = open(ref_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            dup2(fd, 1);
+            dup2(fd, 2);
+            close(fd);
+        }
+        const char *bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+        const char *rargv[] = {"tsdbd", "--no-config", "--disk", ref_disk, "--role", "storage", "--cluster",
+                               "--cluster-secret-file", secret_path, "--state-dir", ref_st, "--peer-port", "0",
+                               "--metrics-port", "auto", "--metrics-ui", ref_ewp, NULL};
+        execv(bin, (char *const *)rargv);
+        _exit(127);
+    }
+    int rst = 0, rexit = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(50000)) {
+        pid_t w = waitpid(rpid, &rst, WNOHANG);
+        if (w == rpid) {
+            rexit = 1;
+            break;
+        }
+        if (w < 0 && errno != EINTR)
+            break;
+    }
+    if (!rexit) {
+        signal_child(rpid, SIGKILL);
+        waitpid(rpid, &rst, 0);
+        die("clusterui: --role storage --metrics-ui did not exit within 10 s");
+    }
+    if (!WIFEXITED(rst) || WEXITSTATUS(rst) != 2)
+        die("clusterui: --role storage --metrics-ui exited with 0x%x (want exit 2)", rst);
+    FILE *lf = fopen(ref_log, "r");
+    char lbuf[512] = "";
+    if (lf) {
+        size_t nr = fread(lbuf, 1, sizeof lbuf - 1, lf);
+        lbuf[nr] = '\0';
+        fclose(lf);
+    }
+    if (!strstr(lbuf, "--metrics-ui is only supported on cluster gateway nodes"))
+        die("clusterui: unexpected refusal message for --role storage --metrics-ui: '%s'", lbuf);
+    printf("  --role storage --metrics-port auto --metrics-ui refused with exit 2\n");
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -49282,7 +49715,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

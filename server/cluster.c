@@ -3009,9 +3009,14 @@ static void copy_publish(void)
         mem[i].flags = m->flags;
         mem[i].role = m->role;
         mem[i].capability = m->capability;
+        mem[i].down_reason = m->down_reason;
+        mem[i].incarnation = m->incarnation;
+        mem[i].down_since_ms = m->down_since_ms;
+        mem[i].hold_until_ms = m->hold_until_ms;
         snprintf(mem[i].addr, sizeof mem[i].addr, "%s", m->addr);
         snprintf(mem[i].peer, sizeof mem[i].peer, "%s", m->peer);
         snprintf(mem[i].rack, sizeof mem[i].rack, "%s", m->rack);
+        snprintf(mem[i].power_feed, sizeof mem[i].power_feed, "%s", m->power_feed);
         mem[i].ndisks = m->ndisks < META_DISKS_MAX ? m->ndisks : META_DISKS_MAX;
         if (mem[i].ndisks)
             memcpy(mem[i].disks, m->disks, mem[i].ndisks * sizeof mem[i].disks[0]);
@@ -3956,16 +3961,23 @@ static uint64_t g_cm_lease_until; /* leader's core_lease_until(now) at publish t
 static int g_cm_valid;
 
 static const struct meta_state *view_state(void);
+static int config_of(const struct meta_state *m, raft_config *c);
+static uint64_t heard_ns(uint32_t id, uint64_t now);
+_Static_assert(CLUSTER_RAFT_MEMBERS_MAX == RAFT_MEMBERS_MAX, "CLUSTER_RAFT_MEMBERS_MAX must match RAFT_MEMBERS_MAX");
 
 static void cluster_metrics_publish(uint64_t now)
 {
     struct cluster_metrics_snap s;
     memset(&s, 0, sizeof s);
     uint64_t commit = C.r ? (uint64_t)raft_get_commit(C.r) : C.hint_commit;
-    uint64_t applied = view_state()->applied;
+    const struct meta_state *vs = view_state();
+    uint64_t applied = vs->applied;
     uint64_t lease_until = 0;
     s.raft_term = C.r ? (uint64_t)raft_get_term(C.r) : C.hint_term;
+    s.mode = C.r ? CLUSTER_MODE_CORE : C.have_node ? CLUSTER_MODE_WATCH : CLUSTER_MODE_NONE;
+    s.raft_role = C.r ? (uint8_t)raft_get_role(C.r) : 0;
     s.raft_leader = (C.r && raft_get_role(C.r) == RAFT_LEADER) ? 1 : 0;
+    s.raft_leader_id = C.r ? (uint32_t)raft_get_leader(C.r) : C.hint_leader;
     if (s.raft_leader) {
         lease_until = core_lease_until(now);
         s.raft_quorum = lease_until != 0 ? 1 : 0;
@@ -3975,6 +3987,25 @@ static void cluster_metrics_publish(uint64_t now)
     s.raft_commit = commit;
     s.raft_applied = applied;
     s.raft_commit_lag = commit > applied ? commit - applied : 0;
+    raft_config cfg;
+    int have_cfg = 0;
+    if (C.r) {
+        cfg = *raft_get_config(C.r);
+        have_cfg = 1;
+    } else if (config_of(vs, &cfg)) {
+        have_cfg = 1;
+    }
+    if (have_cfg) {
+        for (uint32_t i = 0; i < cfg.n && i < RAFT_MEMBERS_MAX; i++) {
+            if (cfg.m[i].learner) {
+                if (s.nlearners < CLUSTER_RAFT_MEMBERS_MAX)
+                    s.learners[s.nlearners++] = cfg.m[i].id;
+            } else {
+                if (s.nvoters < CLUSTER_RAFT_MEMBERS_MAX)
+                    s.voters[s.nvoters++] = cfg.m[i].id;
+            }
+        }
+    }
     struct ctr_counts cc;
     ctr_counts(&cc);
     s.tr[CL_TR_STARTED] = cc.started;
@@ -3995,6 +4026,198 @@ static void cluster_metrics_publish(uint64_t now)
     g_cm_lease_until = lease_until;
     g_cm_valid = 1;
     pthread_mutex_unlock(&g_cm_mu);
+}
+
+/* Leaf-locked cluster-wide heartbeat snapshot for the gateway monitoring UI (server/cluster_ui.c). */
+struct ui_hb_box {
+    uint32_t refs; /* protected by g_ui_hb_mu */
+    struct cluster_ui_hb_snap pub;
+};
+_Static_assert(_Alignof(struct cluster_ui_member_hb) <= 8 && _Alignof(struct cluster_ui_disk_hb) <= 8,
+               "ui_hb arrays must fit 8-byte alignment");
+static pthread_mutex_t g_ui_hb_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct ui_hb_box *g_ui_hb_cur;
+static uint64_t g_ui_hb_next_ns;
+static _Atomic int g_ui_hb_on;
+
+void cluster_ui_hb_enable(void)
+{
+    atomic_store_explicit(&g_ui_hb_on, 1, memory_order_release);
+}
+
+static void copy_hbs_disks(struct cluster_ui_member_hb *m, const struct hbs_disks *hd,
+                           struct cluster_ui_disk_hb *dsks, uint32_t nd_total, uint32_t *d_off)
+{
+    if (!hd)
+        return;
+    m->allow_shared_device = hd->allow_shared_device;
+    m->drain_no_space = hd->drain_no_space;
+    m->class_mismatches = hd->class_mismatches;
+    uint32_t nd = hd->ndisks <= META_DISKS_MAX ? hd->ndisks : META_DISKS_MAX;
+    if (nd == 0 || !dsks || *d_off + nd > nd_total)
+        return;
+    struct cluster_ui_disk_hb *dst = &dsks[*d_off];
+    for (uint32_t d = 0; d < nd; d++) {
+        const struct hbs_disk_row *src = &hd->disks[d];
+        memcpy(dst[d].store_id, src->store_id, 16);
+        dst[d].disk_class = src->disk_class;
+        dst[d].uses = src->uses;
+        dst[d].state = src->state;
+        dst[d].have_usage = src->have_usage;
+        dst[d].fill_flags = src->fill_flags;
+        dst[d].dev_flags = src->dev_flags;
+        dst[d].young_fill_pct = src->young_fill_pct;
+        dst[d].chunk_fill_pct = src->chunk_fill_pct;
+        dst[d].size_bytes = src->size_bytes;
+        dst[d].sync_us = src->sync_us;
+        dst[d].young_bytes = src->young_bytes;
+        dst[d].chunk_bytes = src->chunk_bytes;
+        dst[d].retained_bytes = src->retained_bytes;
+        dst[d].retired_bytes = src->retired_bytes;
+        dst[d].local_bytes = src->local_bytes;
+        dst[d].index_bytes = src->index_bytes;
+    }
+    m->disks = dst;
+    m->ndisks = nd;
+    *d_off += nd;
+}
+
+static void ui_hb_drop(struct ui_hb_box *box)
+{
+    if (!box)
+        return;
+    int last = 0;
+    pthread_mutex_lock(&g_ui_hb_mu);
+    if (box->refs > 0 && --box->refs == 0)
+        last = 1;
+    pthread_mutex_unlock(&g_ui_hb_mu);
+    if (last)
+        free(box);
+}
+
+static void cluster_ui_hb_publish(uint64_t now)
+{
+    int is_voter = 0;
+    if (C.r) {
+        const raft_member *rm = raft_config_find(raft_get_config(C.r), C.id);
+        if (rm && !rm->learner)
+            is_voter = 1;
+    }
+    uint8_t scope = is_voter ? 2u : (C.have_node ? 1u : 0u);
+    uint32_t nm = 0, nd_total = 0;
+    int self_in_heard = 0;
+    if (scope == 2) {
+        for (size_t i = 0; i < C.nheard; i++) {
+            if (C.have_node && C.heard[i].id == C.id)
+                self_in_heard = 1;
+            const struct hbs_disks *hd = creport_heard_get(&C.heard[i].ext, HBS_DISKS);
+            if (hd && hd->ndisks > 0)
+                nd_total += hd->ndisks <= META_DISKS_MAX ? hd->ndisks : META_DISKS_MAX;
+            nm++;
+        }
+        if (C.have_node && !self_in_heard)
+            nm++;
+    } else if (scope == 1) {
+        nm = 1;
+        struct heard *h = heard_get(C.id);
+        const struct hbs_disks *hd = h ? creport_heard_get(&h->ext, HBS_DISKS) : NULL;
+        if (hd && hd->ndisks > 0)
+            nd_total = hd->ndisks <= META_DISKS_MAX ? hd->ndisks : META_DISKS_MAX;
+    }
+    size_t hdr_sz = (sizeof(struct ui_hb_box) + 7u) & ~(size_t)7u;
+    size_t mem_sz = (size_t)nm * sizeof(struct cluster_ui_member_hb);
+    size_t dsk_sz = (size_t)nd_total * sizeof(struct cluster_ui_disk_hb);
+    uint8_t *raw = calloc(1, hdr_sz + mem_sz + dsk_sz);
+    if (!raw)
+        return;
+    struct ui_hb_box *box = (struct ui_hb_box *)(void *)raw;
+    struct cluster_ui_member_hb *mems = nm ? (struct cluster_ui_member_hb *)(void *)(raw + hdr_sz) : NULL;
+    struct cluster_ui_disk_hb *dsks = nd_total ? (struct cluster_ui_disk_hb *)(void *)(raw + hdr_sz + mem_sz) : NULL;
+    uint32_t mo = 0, d_off = 0;
+
+    if (scope == 2) {
+        for (size_t i = 0; i < C.nheard && mo < nm; i++) {
+            const struct heard *h = &C.heard[i];
+            struct cluster_ui_member_hb *m = &mems[mo++];
+            m->id = h->id;
+            if (C.have_node && h->id == C.id) {
+                m->heard_age_ms = 0;
+                m->opening = (uint8_t)(atomic_load_explicit(&g_hb_opening, memory_order_relaxed) != 0);
+                m->failstop = (uint8_t)(atomic_load_explicit(&g_hb_failstop, memory_order_relaxed) != 0);
+                m->fill_pct = atomic_load_explicit(&g_hb_fill_pct, memory_order_relaxed);
+                m->chunk_stores = atomic_load_explicit(&g_chunk_stores, memory_order_relaxed);
+            } else {
+                uint64_t last = heard_ns(h->id, now);
+                m->heard_age_ms = last ? since(now, last) / MS : UINT64_MAX;
+                m->opening = h->opening;
+                m->failstop = h->failstop;
+                m->fill_pct = h->fill_pct;
+                m->chunk_stores = h->have_stores ? h->chunk_stores : 0;
+            }
+            copy_hbs_disks(m, creport_heard_get(&h->ext, HBS_DISKS), dsks, nd_total, &d_off);
+        }
+        if (C.have_node && !self_in_heard && mo < nm) {
+            struct cluster_ui_member_hb *m = &mems[mo++];
+            m->id = C.id;
+            m->heard_age_ms = 0;
+            m->opening = (uint8_t)(atomic_load_explicit(&g_hb_opening, memory_order_relaxed) != 0);
+            m->failstop = (uint8_t)(atomic_load_explicit(&g_hb_failstop, memory_order_relaxed) != 0);
+            m->fill_pct = atomic_load_explicit(&g_hb_fill_pct, memory_order_relaxed);
+            m->chunk_stores = atomic_load_explicit(&g_chunk_stores, memory_order_relaxed);
+        }
+    } else if (scope == 1 && mo < nm) {
+        struct heard *h = heard_get(C.id);
+        struct cluster_ui_member_hb *m = &mems[mo++];
+        m->id = C.id;
+        m->heard_age_ms = 0;
+        m->opening = (uint8_t)(atomic_load_explicit(&g_hb_opening, memory_order_relaxed) != 0);
+        m->failstop = (uint8_t)(atomic_load_explicit(&g_hb_failstop, memory_order_relaxed) != 0);
+        m->fill_pct = atomic_load_explicit(&g_hb_fill_pct, memory_order_relaxed);
+        m->chunk_stores = atomic_load_explicit(&g_chunk_stores, memory_order_relaxed);
+        copy_hbs_disks(m, h ? creport_heard_get(&h->ext, HBS_DISKS) : NULL, dsks, nd_total, &d_off);
+    }
+
+    box->refs = 1;
+    box->pub.scope = scope;
+    box->pub.nmembers = mo;
+    box->pub.members = mems;
+
+    struct ui_hb_box *old = NULL;
+    pthread_mutex_lock(&g_ui_hb_mu);
+    old = g_ui_hb_cur;
+    g_ui_hb_cur = box;
+    pthread_mutex_unlock(&g_ui_hb_mu);
+    ui_hb_drop(old);
+}
+
+const struct cluster_ui_hb_snap *cluster_ui_hb_get(void)
+{
+    pthread_mutex_lock(&g_ui_hb_mu);
+    struct ui_hb_box *box = g_ui_hb_cur;
+    if (box)
+        box->refs++;
+    pthread_mutex_unlock(&g_ui_hb_mu);
+    return box ? &box->pub : NULL;
+}
+
+void cluster_ui_hb_free(const struct cluster_ui_hb_snap *snap)
+{
+    if (!snap)
+        return;
+    struct ui_hb_box *box = (struct ui_hb_box *)((uint8_t *)(uintptr_t)snap - offsetof(struct ui_hb_box, pub));
+    ui_hb_drop(box);
+}
+
+static void cluster_ui_hb_clear(void)
+{
+    atomic_store_explicit(&g_ui_hb_on, 0, memory_order_release);
+    struct ui_hb_box *old = NULL;
+    pthread_mutex_lock(&g_ui_hb_mu);
+    old = g_ui_hb_cur;
+    g_ui_hb_cur = NULL;
+    pthread_mutex_unlock(&g_ui_hb_mu);
+    ui_hb_drop(old);
+    g_ui_hb_next_ns = 0;
 }
 
 void cluster_metrics_get(struct cluster_metrics_snap *out)
@@ -12178,6 +12401,11 @@ static void *cluster_main(void *arg)
                     c->dead = 1;
             }
             cluster_metrics_publish(now);
+            if (atomic_load_explicit(&g_ui_hb_on, memory_order_acquire) &&
+                (!g_ui_hb_cur || now >= g_ui_hb_next_ns)) {
+                cluster_ui_hb_publish(now);
+                g_ui_hb_next_ns = now + 250 * MS;
+            }
         }
         if (!C.copy_lag_ns || since(mono_ns(), C.pushed_ns) >= C.copy_lag_ns)
             copy_publish(); /* whatever moved the copy since the last round: an apply, an install, the watch stream */
@@ -12733,6 +12961,7 @@ void cluster_stop(void)
     g_cm_lease_until = 0;
     g_cm_valid = 0;
     pthread_mutex_unlock(&g_cm_mu);
+    cluster_ui_hb_clear();
     free(C.addrs);
     for (size_t i = 0; i < C.npend; i++) {
         free(C.pend[i].user);

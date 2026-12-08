@@ -438,9 +438,14 @@ struct cluster_copy_member {
     uint8_t flags;            /* enum meta_member_flags */
     uint8_t role;             /* enum meta_role (R13, E20, E49) */
     uint8_t capability;       /* enum meta_cap bitmask (R13, E49) */
+    uint8_t down_reason;      /* enum meta_down_reason (META_DOWN_NONE unless state == META_DOWN) */
+    uint64_t incarnation;
+    uint64_t down_since_ms;   /* proposer wall clock ms when marked DOWN (0 unless state == META_DOWN) */
+    uint64_t hold_until_ms;   /* proposer wall clock ms until which automatic OUT is held (0: none) */
     char addr[META_ADDR_MAX]; /* the client address, host:port */
     char peer[META_ADDR_MAX]; /* the peer address */
     char rack[META_RACK_MAX]; /* failure domain / rack ("" if none) */
+    char power_feed[META_FEED_MAX]; /* failure domain / power feed ("" if none) */
     uint32_t ndisks;
     struct meta_disk disks[META_DISKS_MAX]; /* committed disks (R13, E52) */
 };
@@ -724,17 +729,69 @@ void cluster_set_drv_counts(cluster_drv_counts_fn fn);
 /* R9 (D4, r9-out): count of times automatic OUT proceeded past the mass-OUT guard bound. Any thread. */
 uint64_t cluster_out_guard_passed(void);
 /* Lock-free/short-lock cluster metrics snapshot published by the cluster thread for server/metrics.c (R14 D22). */
+#define CLUSTER_RAFT_MEMBERS_MAX 16
 struct cluster_metrics_snap {
     uint64_t raft_term;
+    uint8_t mode;              /* enum cluster_mode */
+    uint8_t raft_role;         /* 0 follower, 1 pre-candidate, 2 candidate, 3 leader */
     uint8_t raft_leader;       /* 1 if this server is currently the Raft leader, else 0 */
     uint8_t raft_quorum;       /* 1 if metadata quorum holds from this server's view, else 0 */
+    uint32_t raft_leader_id;   /* known Raft leader node id (0 if unknown) */
     uint64_t raft_commit;
     uint64_t raft_applied;
     uint64_t raft_commit_lag;  /* commit > applied ? commit - applied : 0 */
+    uint32_t nvoters;
+    uint32_t voters[CLUSTER_RAFT_MEMBERS_MAX];
+    uint32_t nlearners;
+    uint32_t learners[CLUSTER_RAFT_MEMBERS_MAX];
     uint64_t tr[CL_TR_N];      /* transfer and move counters (Raft leader's side) */
     uint64_t out_guard_passed; /* cluster_out_guard_passed() */
 };
 void cluster_metrics_get(struct cluster_metrics_snap *out);
+
+/* Leaf-locked cluster-wide heartbeat & per-disk health snapshot for the gateway monitoring UI (server/cluster_ui.c).
+ * Published periodically on the cluster thread; readers get an immutable refcounted view via cluster_ui_hb_get()
+ * and release it via cluster_ui_hb_free() with zero cluster locks held. */
+struct cluster_ui_disk_hb {
+    uint8_t store_id[16];
+    uint8_t disk_class; /* enum meta_disk_class */
+    uint8_t uses;       /* enum meta_disk_uses bitmask */
+    uint8_t state;      /* enum meta_store_state */
+    uint8_t have_usage;
+    uint8_t fill_flags; /* HBS_DISK_F_* */
+    uint8_t dev_flags;  /* HBS_DISK_DF_* */
+    uint8_t young_fill_pct;
+    uint8_t chunk_fill_pct;
+    uint64_t size_bytes;
+    uint64_t sync_us;
+    uint64_t young_bytes;
+    uint64_t chunk_bytes;
+    uint64_t retained_bytes;
+    uint64_t retired_bytes;
+    uint64_t local_bytes;
+    uint64_t index_bytes;
+};
+struct cluster_ui_member_hb {
+    uint32_t id;
+    uint64_t heard_age_ms; /* UINT64_MAX: never heard */
+    uint8_t opening;
+    uint8_t failstop;
+    uint8_t fill_pct; /* 0..100, or 0xff unknown */
+    uint8_t allow_shared_device;
+    uint8_t drain_no_space;
+    uint32_t class_mismatches;
+    uint32_t chunk_stores;
+    uint32_t ndisks;
+    const struct cluster_ui_disk_hb *disks; /* points into snap's flat disk array, or NULL */
+};
+struct cluster_ui_hb_snap {
+    uint8_t scope; /* 0: none, 1: self_only (watcher), 2: cluster (voter: leader or follower) */
+    uint32_t nmembers;
+    const struct cluster_ui_member_hb *members;
+};
+void cluster_ui_hb_enable(void);
+const struct cluster_ui_hb_snap *cluster_ui_hb_get(void);
+void cluster_ui_hb_free(const struct cluster_ui_hb_snap *snap);
 
 /* P4 (p4-clock): per-peer wall-clock offset estimate (peer wall clock minus local wall clock, corrected by RTT/2,
  * minimum-RTT sample over the last 60 s). Thread-safe; returns entries written (ascending by peer id, excluding self). */

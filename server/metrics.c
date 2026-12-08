@@ -1169,6 +1169,30 @@ static void reply_simple(pend *q, int code, const char *text)
     q->out_len = (size_t)n;
 }
 
+static void reply_body(pend *q, const char *ctype, const char *extra_hdrs, const char *body, size_t body_len, bool head,
+                       bool is_scrape)
+{
+    char h[384];
+    int hn = snprintf(h, sizeof h,
+                      "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                      ctype, extra_hdrs ? extra_hdrs : "", body_len);
+    if (hn < 0 || (size_t)hn >= sizeof h) {
+        reply_simple(q, 500, "Internal Server Error");
+        return;
+    }
+    size_t send_body = head ? 0 : body_len;
+    q->out = malloc((size_t)hn + send_body);
+    if (!q->out) {
+        reply_simple(q, 500, "Internal Server Error");
+        return;
+    }
+    memcpy(q->out, h, (size_t)hn);
+    if (send_body && body)
+        memcpy(q->out + hn, body, send_body);
+    q->out_len = (size_t)hn + send_body;
+    q->scrape = is_scrape;
+}
+
 /* The request head in q->buf is complete: puts the reply in q->out. */
 static void answer(pend *q)
 {
@@ -1193,31 +1217,40 @@ static void answer(pend *q)
     const char *t = sp1 + 1;
     while (pl < tl && t[pl] != '?')
         pl++;
-    if (pl != 8 || memcmp(t, "/metrics", 8) != 0) {
-        atomic_fetch_add(&M.scrape_rejects, 1);
-        reply_simple(q, 404, "Not Found");
-        return;
-    }
-    sb b = {0};
-    render(&b);
-    char h[256];
-    int hn = snprintf(h, sizeof h,
-                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
-                      "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-                      b.len);
-    size_t body = head ? 0 : b.len;
-    q->out = b.oom ? NULL : malloc((size_t)hn + body);
-    if (!q->out) {
+    if (pl == 8 && memcmp(t, "/metrics", 8) == 0) {
+        sb b = {0};
+        render(&b);
+        if (b.oom) {
+            free(b.p);
+            reply_simple(q, 500, "Internal Server Error");
+            return;
+        }
+        reply_body(q, "text/plain; version=0.0.4; charset=utf-8", NULL, b.p, b.len, head, true);
         free(b.p);
-        reply_simple(q, 500, "Internal Server Error");
         return;
     }
-    memcpy(q->out, h, (size_t)hn);
-    if (body)
-        memcpy(q->out + hn, b.p, body);
-    free(b.p);
-    q->out_len = (size_t)hn + body;
-    q->scrape = true;
+    if (cfg.ui_html && cfg.ui_json) {
+        static const char ui_hdrs[] =
+            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
+        if ((pl == 1 && t[0] == '/') || (pl == 3 && memcmp(t, "/ui", 3) == 0) ||
+            (pl == 11 && memcmp(t, "/index.html", 11) == 0)) {
+            reply_body(q, "text/html; charset=utf-8", ui_hdrs, cfg.ui_html, cfg.ui_html_len, head, false);
+            return;
+        }
+        if (pl == 12 && memcmp(t, "/api/cluster", 12) == 0) {
+            size_t jlen = 0;
+            char *json = cfg.ui_json(&jlen);
+            if (!json) {
+                reply_simple(q, 500, "Internal Server Error");
+                return;
+            }
+            reply_body(q, "application/json; charset=utf-8", ui_hdrs, json, jlen, head, false);
+            free(json);
+            return;
+        }
+    }
+    atomic_fetch_add(&M.scrape_rejects, 1);
+    reply_simple(q, 404, "Not Found");
 }
 
 static pthread_t thread;

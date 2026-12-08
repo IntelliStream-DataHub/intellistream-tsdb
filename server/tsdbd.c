@@ -118,6 +118,7 @@
 #include "../client/tsdb_pack.h"
 #include "../client/tsdb_crypto.h"
 #include "metrics.h"
+#include "cluster_ui.h"
 #include "creport.h"
 #include "auth.h"
 #include "tls.h"
@@ -8908,6 +8909,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                    {"pin-index", no_argument, 0, 'J'},
                                    {"metrics-port", required_argument, 0, 'M'},
                                    {"metrics-bind", required_argument, 0, 'b'},
+                                   {"metrics-ui", no_argument, 0, 0x13e},
                                    {"port-file", required_argument, 0, 'Q'},
                                    {"max-request-memory", required_argument, 0, 'X'},
                                    {"frame-timeout", required_argument, 0, 'D'},
@@ -8978,7 +8980,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                    {"check-config", no_argument, 0, 0x10a},
                                    {"config-keys", no_argument, 0, 0x10b},
                                    {0, 0, 0, 0}};
-    int ch, metrics_port = 0, metrics_on = 0, no_auth = 0, cluster_on = 0, peer_port = -1, cluster_opts = 0;
+    int ch, metrics_port = 0, metrics_on = 0, metrics_ui = 0, no_auth = 0, cluster_on = 0, peer_port = -1, cluster_opts = 0;
     int witness = 0, rb_off = 0, allow_ipoib = 0, rdma_cm = 0;
     int rdma_mode = PL_RDMA_AUTO, rdma_ndevs = 0, rdma_kinds_set = 0;
     unsigned rdma_kinds = 0;
@@ -9210,6 +9212,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             break;
         }
         case 'b': metrics_addr = optarg; break;
+        case 0x13e: metrics_ui = 1; break;
         case 'r': o.read_only = 1; break;
         case 'f': o.follow = 1; break;
         case 'R': o.refresh_ms = (int)num_arg("refresh-ms", optarg, 1, 3600000); break;
@@ -9644,6 +9647,21 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         free(tier_cfg_entries);
         return 2;
     }
+    if (metrics_ui && !metrics_on) {
+        fprintf(stderr, "tsdbd: --metrics-ui requires --metrics-port\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (metrics_ui && (!cluster_on || witness || storage_only)) {
+        fprintf(stderr, "tsdbd: --metrics-ui is only supported on cluster gateway nodes "
+                        "(--cluster with --role both or compute)\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
     if ((!dir && !witness && !(cluster_on && ndisks > 0)) || nworkers < 1 || send_timeout_s < 1 || metrics_port < 0 ||
         metrics_port > 65535 || (metrics_addr && !metrics_on) || (cluster_opts && !cluster_on)) {
     usage:
@@ -9657,7 +9675,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         "             [--granule-rows 8192] (at creation)\n"
                         "             [--no-fsync] [--read-only | --follow [--refresh-ms 100]] [--max-connections 10000]\n"
                         "             [--send-timeout 60] [--io auto|uring|epoll] [--verify-checksums] [--pin-index]\n"
-                        "             [--metrics-port N|auto [--metrics-bind ADDR]]\n"
+                        "             [--metrics-port N|auto [--metrics-bind ADDR] [--metrics-ui]]\n"
                         "             [--max-request-memory MB] [--frame-timeout 60]\n"
                         "             [--query-threads N] [--request-threads N] [--multi-max-rows N]\n"
                         "             [--lttb-max-threshold 16777216]\n"
@@ -10204,13 +10222,26 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                           .cluster_snap = cluster_on ? creport_snap_take : NULL,
                           .cluster_snap_free = cluster_on ? creport_snap_free : NULL,
                           .tier = (!cluster_on && dom.tier) ? tsdbd_tier_metrics : NULL};
+        if (metrics_ui && mfd >= 0 && cluster_on && !witness && !storage_only) {
+            struct cluster_ui_cfg ucfg = {.start_time = time(NULL),
+                                          .role = meta_role_name(cluster_role),
+                                          .margins = metrics_margins,
+                                          .vol_diverged = metrics_vol_diverged,
+                                          .peer_rdma = tsdbd_peer_rdma_metrics,
+                                          .pace = pace_metrics};
+            cluster_ui_hb_enable();
+            cluster_ui_init(&ucfg);
+            mc.ui_html = cluster_ui_html(&mc.ui_html_len);
+            mc.ui_json = cluster_ui_render_json;
+        }
         int mrc = metrics_start(&mc);
         if (mrc != 0) { /* the operator asked for it: a monitoring gap must not be silent */
             fprintf(stderr, "tsdbd: metrics thread: %s\n", strerror(-mrc));
             return 1;
         }
         if (mfd >= 0)
-            fprintf(stderr, "tsdbd: metrics on %s:%d\n", metrics_addr ? metrics_addr : addr, metrics_port);
+            fprintf(stderr, "tsdbd: metrics on %s:%d%s\n", metrics_addr ? metrics_addr : addr, metrics_port,
+                    mc.ui_html ? " (UI enabled)" : "");
     }
     pthread_t acceptor, failwatch;
     if (!storage_only) {

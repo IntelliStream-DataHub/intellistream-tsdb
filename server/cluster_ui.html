@@ -1,0 +1,765 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TSDB Cluster &amp; Disk Health</title>
+<style>
+:root{
+  --bg:#0b1018;--surface:#121924;--surface-2:#172130;--border:#243247;--border-soft:#1c2738;
+  --text:#e6edf7;--muted:#8fa3bd;--dim:#647892;
+  --ok:#22c55e;--ok-bg:rgba(34,197,94,.14);--ok-bd:rgba(34,197,94,.38);
+  --warn:#f59e0b;--warn-bg:rgba(245,158,11,.15);--warn-bd:rgba(245,158,11,.4);
+  --deg:#fb923c;--deg-bg:rgba(251,146,60,.16);--deg-bd:rgba(251,146,60,.45);
+  --crit:#ef4444;--crit-bg:rgba(239,68,68,.16);--crit-bd:rgba(239,68,68,.45);
+  --info:#38bdf8;--info-bg:rgba(56,189,248,.14);--info-bd:rgba(56,189,248,.38);
+  --accent:#60a5fa;--nvme:#a78bfa;--ssd:#38bdf8;--hdd:#94a3b8;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+}
+:root[data-theme="light"]{
+  --bg:#f4f7fb;--surface:#ffffff;--surface-2:#f8fafc;--border:#d8e1ec;--border-soft:#e6edf5;
+  --text:#0f172a;--muted:#475569;--dim:#64748b;
+  --ok:#15803d;--ok-bg:rgba(22,163,74,.12);--ok-bd:rgba(22,163,74,.35);
+  --warn:#b45309;--warn-bg:rgba(217,119,6,.12);--warn-bd:rgba(217,119,6,.38);
+  --deg:#c2410c;--deg-bg:rgba(234,88,12,.12);--deg-bd:rgba(234,88,12,.38);
+  --crit:#b91c1c;--crit-bg:rgba(220,38,38,.12);--crit-bd:rgba(220,38,38,.38);
+  --info:#0369a1;--info-bg:rgba(2,132,199,.11);--info-bd:rgba(2,132,199,.35);
+  --accent:#2563eb;--nvme:#6d28d9;--ssd:#0284c7;--hdd:#475569;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:1460px;margin:0 auto;padding:14px 18px 36px}
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 16px;margin-bottom:14px}
+.brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.brand-mark{width:10px;height:10px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
+.brand-mark.warn{background:var(--warn);box-shadow:0 0 0 3px var(--warn-bg)}
+.brand-mark.degraded{background:var(--deg);box-shadow:0 0 0 3px var(--deg-bg)}
+.brand-mark.critical{background:var(--crit);box-shadow:0 0 0 3px var(--crit-bg)}
+.brand h1{margin:0;font-size:16px;font-weight:700;letter-spacing:.2px}
+.status-pills{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.ctrl-label{color:var(--muted);font-size:12px}
+select,button,input[type="search"]{background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 9px;font:12.5px var(--sans);outline:none}
+select:focus,button:focus,input[type="search"]:focus{border-color:var(--accent)}
+button{cursor:pointer;font-weight:600}
+button:hover{border-color:var(--accent)}
+.btn-active{background:var(--info-bg);border-color:var(--info-bd);color:var(--info)}
+.stamp{font:12px var(--mono);color:var(--muted);min-width:96px;text-align:right}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font:600 11.5px/1.4 var(--mono);border:1px solid var(--border);background:var(--surface-2);color:var(--text);white-space:nowrap}
+.pill-ok{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-bd)}
+.pill-warn{color:var(--warn);background:var(--warn-bg);border-color:var(--warn-bd)}
+.pill-deg{color:var(--deg);background:var(--deg-bg);border-color:var(--deg-bd)}
+.pill-crit{color:var(--crit);background:var(--crit-bg);border-color:var(--crit-bd)}
+.pill-info{color:var(--info);background:var(--info-bg);border-color:var(--info-bd)}
+.pill-dim{color:var(--muted);background:var(--surface-2);border-color:var(--border)}
+.pill-nvme{color:var(--nvme);border-color:rgba(167,139,250,.45);background:rgba(167,139,250,.12)}
+.pill-ssd{color:var(--ssd);border-color:rgba(56,189,248,.45);background:rgba(56,189,248,.12)}
+.pill-hdd{color:var(--hdd);border-color:rgba(148,163,184,.4);background:rgba(148,163,184,.12)}
+.banner{display:none;padding:10px 14px;border-radius:8px;margin-bottom:12px;border:1px solid var(--border);font-size:13px}
+.banner.show{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.banner-info{background:var(--info-bg);border-color:var(--info-bd);color:var(--text)}
+.banner-crit{background:var(--crit-bg);border-color:var(--crit-bd);color:var(--text)}
+.banner-warn{background:var(--warn-bg);border-color:var(--warn-bd);color:var(--text)}
+.banner-title{font-weight:700;margin-right:6px}
+.warnings-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;width:100%}
+.warn-chip{font:12px var(--mono);padding:3px 8px;border-radius:6px;background:rgba(0,0,0,.18);border:1px solid var(--border)}
+:root[data-theme="light"] .warn-chip{background:rgba(255,255,255,.72)}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}
+@media(max-width:1060px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.kpis{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:13px 15px}
+.kpi-title{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}
+.kpi-val{font:700 24px/1.15 var(--mono);margin-bottom:6px}
+.kpi-sub{font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 10px}
+.section{background:var(--surface);border:1px solid var(--border);border-radius:10px;margin-bottom:14px;overflow:hidden}
+.section-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);background:var(--surface-2)}
+.section-hd h2{margin:0;font-size:14.5px;font-weight:700;display:flex;align-items:center;gap:8px}
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.seg button{border:0;border-right:1px solid var(--border);border-radius:0;padding:4px 10px;background:transparent;color:var(--muted);font-weight:600}
+.seg button:last-child{border-right:0}
+.seg button.active{background:var(--info-bg);color:var(--info)}
+.nodes-grid{display:grid;grid-template-columns:1fr;gap:10px;padding:12px 14px}
+.node-card{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.node-card.issue{border-color:var(--deg-bd)}
+.node-card.crit{border-color:var(--crit-bd)}
+.node-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:10px 13px;border-bottom:1px solid var(--border-soft)}
+.node-id{font:700 14px var(--mono);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.node-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font:12px var(--mono);color:var(--muted)}
+.node-flags{display:flex;flex-wrap:wrap;gap:5px;padding:6px 13px;border-bottom:1px solid var(--border-soft);background:rgba(245,158,11,.05)}
+.tbl-wrap{width:100%;overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;font:600 11px/1.3 var(--mono);text-transform:uppercase;letter-spacing:.45px;color:var(--muted);padding:7px 11px;border-bottom:1px solid var(--border);white-space:nowrap}
+td{padding:7px 11px;border-bottom:1px solid var(--border-soft);vertical-align:middle}
+tr:last-child td{border-bottom:0}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)}
+.dim{color:var(--dim)}
+.bar-cell{min-width:138px}
+.bar-row{display:flex;align-items:center;gap:8px}
+.bar-track{flex:1;height:7px;border-radius:999px;background:var(--border-soft);overflow:hidden;min-width:60px}
+.bar-fill{height:100%;border-radius:999px;background:var(--ok);transition:width .25s ease}
+.bar-fill.warn{background:var(--warn)}
+.bar-fill.move{background:var(--deg)}
+.bar-fill.full{background:var(--crit)}
+.bar-pct{font:600 11.5px var(--mono);min-width:34px;text-align:right}
+.bar-sub{font:11px var(--mono);color:var(--dim);margin-top:2px}
+.stripe-list,.rep-list{display:flex;flex-wrap:wrap;gap:4px}
+.sp{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font:600 11px var(--mono);border:1px solid var(--border);background:var(--surface)}
+.sp-ok{color:var(--ok);border-color:var(--ok-bd);background:var(--ok-bg)}
+.sp-fill{color:var(--warn);border-color:var(--warn-bd);background:var(--warn-bg)}
+.sp-out{color:var(--crit);border-color:var(--crit-bd);background:var(--crit-bg)}
+.sp-ldr{color:var(--info);border-color:var(--info-bd);background:var(--info-bg)}
+.empty{padding:22px;text-align:center;color:var(--muted);font-size:13px}
+.footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px;font:12px var(--mono);color:var(--muted)}
+.settings-kv{display:flex;flex-wrap:wrap;gap:6px 14px}
+.stale-body{opacity:.65}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <span id="healthDot" class="brand-mark"></span>
+      <h1>TSDB Cluster Monitor</h1>
+      <div class="status-pills">
+        <span id="healthPill" class="pill pill-dim">LOADING</span>
+        <span id="raftPill" class="pill pill-dim">Raft: --</span>
+        <span id="selfPill" class="pill pill-dim">Self: --</span>
+      </div>
+    </div>
+    <div class="controls">
+      <label class="ctrl-label" for="intervalSel">Refresh</label>
+      <select id="intervalSel" aria-label="Refresh interval">
+        <option value="1000">1s</option>
+        <option value="2000" selected>2s</option>
+        <option value="5000">5s</option>
+        <option value="10000">10s</option>
+        <option value="0">Paused</option>
+      </select>
+      <button id="refreshBtn" type="button">Refresh</button>
+      <button id="themeBtn" type="button" title="Toggle light/dark theme">Theme</button>
+      <span id="updatedAt" class="stamp">--:--:--</span>
+    </div>
+  </header>
+
+  <div id="errBanner" class="banner banner-crit" role="alert">
+    <div><span class="banner-title">Poll error:</span><span id="errText"></span></div>
+  </div>
+  <div id="scopeBanner" class="banner banner-info">
+    <div><span class="banner-title">Watcher gateway (self_only):</span><span>This node is not a Raft voter; remote nodes show committed metadata while live per-disk usage and heartbeat age are self-only. Open any voter gateway for cluster-wide live disk telemetry.</span></div>
+  </div>
+  <div id="warnBanner" class="banner banner-warn">
+    <div><span class="banner-title" id="warnTitle">Active warnings</span></div>
+    <div id="warnList" class="warnings-list"></div>
+  </div>
+
+  <main id="mainBody">
+    <section class="kpis">
+      <div class="card">
+        <div class="kpi-title"><span>Nodes</span><span id="kpiNodesTag" class="pill pill-dim">--</span></div>
+        <div class="kpi-val" id="kpiNodesVal">--</div>
+        <div class="kpi-sub" id="kpiNodesSub"></div>
+      </div>
+      <div class="card">
+        <div class="kpi-title"><span>Disks</span><span id="kpiDisksTag" class="pill pill-dim">--</span></div>
+        <div class="kpi-val" id="kpiDisksVal">--</div>
+        <div class="kpi-sub" id="kpiDisksSub"></div>
+      </div>
+      <div class="card">
+        <div class="kpi-title"><span>Volumes</span><span id="kpiVolsTag" class="pill pill-dim">--</span></div>
+        <div class="kpi-val" id="kpiVolsVal">--</div>
+        <div class="kpi-sub" id="kpiVolsSub"></div>
+      </div>
+      <div class="card">
+        <div class="kpi-title"><span>Transport &amp; Local</span><span id="kpiPaceTag" class="pill pill-dim">--</span></div>
+        <div class="kpi-val" id="kpiLinksVal">--</div>
+        <div class="kpi-sub" id="kpiLinksSub"></div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-hd">
+        <h2>Nodes &amp; Disk Health <span id="nodesCount" class="pill pill-dim">0</span></h2>
+        <div class="filters">
+          <div class="seg" id="roleFilter">
+            <button type="button" data-role="all" class="active">All</button>
+            <button type="button" data-role="gateway">Gateways</button>
+            <button type="button" data-role="storage">Storage</button>
+            <button type="button" data-role="witness">Witness</button>
+          </div>
+          <div class="seg" id="stateFilter">
+            <button type="button" data-state="all" class="active">All</button>
+            <button type="button" data-state="issues">Issues Only</button>
+          </div>
+          <input id="nodeSearch" type="search" placeholder="Filter id, rack, addr, store..." aria-label="Filter nodes">
+        </div>
+      </div>
+      <div id="nodesWrap" class="nodes-grid"><div class="empty">Waiting for cluster snapshot...</div></div>
+    </section>
+
+    <section class="section">
+      <div class="section-hd">
+        <h2>Volumes <span id="volsCount" class="pill pill-dim">0</span></h2>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Volume</th>
+              <th>Redundancy</th>
+              <th>Leader / Epoch</th>
+              <th>ISR &amp; Replicas</th>
+              <th>Young Margin</th>
+              <th>Settled Margin / Tier</th>
+              <th>Stripe Positions</th>
+              <th>Flags</th>
+            </tr>
+          </thead>
+          <tbody id="volsBody"><tr><td colspan="8" class="empty">Waiting for cluster snapshot...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div id="settingsKv" class="settings-kv"></div>
+    <div><a href="/api/cluster" target="_blank" rel="noopener">JSON (/api/cluster)</a> &middot; <a href="/metrics" target="_blank" rel="noopener">Prometheus (/metrics)</a></div>
+  </footer>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var state = { role: "all", issueOnly: false, query: "", data: null, timer: null, inflight: false };
+
+  function $(id){ return document.getElementById(id); }
+  function el(tag, cls, text){
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+  function clear(node){ while (node.firstChild) node.removeChild(node.firstChild); }
+
+  function fmtBytes(b){
+    if (b === null || b === undefined || isNaN(b)) return "--";
+    var u = ["B","KiB","MiB","GiB","TiB","PiB"], v = Number(b), i = 0;
+    while (v >= 1024 && i < u.length - 1){ v /= 1024; i++; }
+    return (v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)) + " " + u[i];
+  }
+  function fmtRate(b){
+    if (!b) return "unlimited";
+    return fmtBytes(b) + "/s";
+  }
+  function fmtDur(sec){
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    var d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (d > 0) return d + "d " + h + "h";
+    if (h > 0) return h + "h " + m + "m";
+    if (m > 0) return m + "m " + s + "s";
+    return s + "s";
+  }
+  function fmtAgeMs(ms){
+    if (ms === null || ms === undefined) return "n/a";
+    if (ms < 1000) return ms + " ms";
+    if (ms < 60000) return (ms / 1000).toFixed(1) + " s";
+    return fmtDur(ms / 1000);
+  }
+  function fmtUs(us){
+    if (!us) return "--";
+    if (us < 1000) return us + " us";
+    return (us / 1000).toFixed(2) + " ms";
+  }
+  function statePillCls(st){
+    if (st === "up" || st === "ok" || st === "whole") return "pill pill-ok";
+    if (st === "draining" || st === "out" || st === "warn" || st === "degraded" || st === "recovering" || st === "filling") return "pill pill-warn";
+    if (st === "down" || st === "unavailable") return "pill pill-deg";
+    if (st === "destroyed" || st === "lost" || st === "corrupt" || st === "critical") return "pill pill-crit";
+    return "pill pill-dim";
+  }
+  function classPillCls(c){
+    if (c === "nvme") return "pill pill-nvme";
+    if (c === "ssd") return "pill pill-ssd";
+    if (c === "hdd") return "pill pill-hdd";
+    return "pill pill-dim";
+  }
+  function healthCls(h){
+    if (h === "ok") return "pill pill-ok";
+    if (h === "warn") return "pill pill-warn";
+    if (h === "degraded") return "pill pill-deg";
+    return "pill pill-crit";
+  }
+  function diskHasIssue(d, set){
+    if (d.state !== "up") return true;
+    if (d.probe && d.probe !== "unknown" && d.probe !== "up") return true;
+    if (d.dev_flags) return true;
+    if (d.fill_flags & (2 | 4 | 8 | 16)) return true;
+    if (d.have_usage && (d.young_pct >= set.young_warn_pct || d.chunk_pct >= 90)) return true;
+    return false;
+  }
+  function nodeHasIssue(n, set){
+    if (n.state !== "up" || n.failstop || n.drain_no_space || n.allow_shared_device || n.class_mismatches > 0) return true;
+    for (var i = 0; i < (n.disks || []).length; i++) if (diskHasIssue(n.disks[i], set)) return true;
+    return false;
+  }
+
+  function makeBar(pct, warnP, moveP, highP, subText, titleText){
+    var cell = el("div", "bar-cell");
+    if (titleText) cell.title = titleText;
+    var row = el("div", "bar-row");
+    var track = el("div", "bar-track");
+    var fill = el("div", "bar-fill");
+    var clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    fill.style.width = clamped + "%";
+    if (clamped >= highP) fill.classList.add("full");
+    else if (clamped >= moveP) fill.classList.add("move");
+    else if (clamped >= warnP) fill.classList.add("warn");
+    track.appendChild(fill);
+    row.appendChild(track);
+    row.appendChild(el("span", "bar-pct", clamped + "%"));
+    cell.appendChild(row);
+    if (subText) cell.appendChild(el("div", "bar-sub", subText));
+    return cell;
+  }
+
+  function render(d){
+    state.data = d;
+    var cl = d.cluster || {}, set = cl.settings || {young_warn_pct:75,young_move_pct:80,young_high_pct:90};
+    var nodes = d.nodes || [], vols = d.volumes || [], tr = d.transport || {}, loc = d.local || {};
+
+    var h = cl.health || "ok";
+    var dot = $("healthDot");
+    dot.className = "brand-mark" + (h !== "ok" ? " " + h : "");
+    var hp = $("healthPill");
+    hp.className = healthCls(h);
+    hp.textContent = h.toUpperCase();
+
+    var rp = $("raftPill");
+    if (cl.quorum){
+      rp.className = "pill pill-ok";
+      rp.textContent = "Quorum OK · Leader #" + (cl.raft_leader || "?") + " · T" + (cl.applied_term || 0) + " · #" + (cl.applied || 0);
+    } else {
+      rp.className = "pill pill-crit";
+      rp.textContent = "NO QUORUM · " + (cl.raft_role || cl.mode || "none") + " · #" + (cl.applied || 0);
+    }
+
+    var sp = $("selfPill");
+    sp.className = "pill pill-info";
+    sp.textContent = "Self #" + (cl.self_id || "?") + " · " + (cl.role || "?") + " · v" + (cl.version || 0) + " · up " + fmtDur(cl.uptime_s);
+
+    $("scopeBanner").classList.toggle("show", cl.hb_scope === "self_only");
+
+    var warns = cl.warnings || [];
+    var wb = $("warnBanner");
+    wb.classList.toggle("show", warns.length > 0);
+    wb.className = "banner " + (h === "critical" ? "banner-crit" : "banner-warn") + (warns.length ? " show" : "");
+    $("warnTitle").textContent = "Active alerts (" + warns.length + "):";
+    var wl = $("warnList");
+    clear(wl);
+    for (var wi = 0; wi < warns.length; wi++) wl.appendChild(el("span", "warn-chip", warns[wi]));
+
+    /* KPI 1: Nodes */
+    var nUp = 0, nGw = 0, nSto = 0, nWit = 0, nBad = 0;
+    for (var i = 0; i < nodes.length; i++){
+      var n = nodes[i];
+      if (n.state === "up") nUp++; else nBad++;
+      if (n.gateway) nGw++;
+      else if (n.role === "storage") nSto++;
+      else if (n.role === "witness") nWit++;
+    }
+    $("kpiNodesVal").textContent = nUp + " / " + nodes.length + " UP";
+    var nt = $("kpiNodesTag");
+    nt.className = nBad ? "pill pill-deg" : "pill pill-ok";
+    nt.textContent = nBad ? nBad + " non-UP" : "All UP";
+    var ns = $("kpiNodesSub"); clear(ns);
+    ns.appendChild(el("span", "", "Gateways: " + nGw));
+    ns.appendChild(el("span", "", "Storage: " + nSto));
+    ns.appendChild(el("span", "", "Witness: " + nWit));
+
+    /* KPI 2: Disks */
+    var dTotal = 0, dUp = 0, dBad = 0, cNvme = 0, cSsd = 0, cHdd = 0, capBytes = 0, usedBytes = 0, haveUsed = 0;
+    for (var i = 0; i < nodes.length; i++){
+      var ds = nodes[i].disks || [];
+      for (var j = 0; j < ds.length; j++){
+        var dk = ds[j];
+        dTotal++;
+        if (dk.state === "up") dUp++; else dBad++;
+        if (dk.class === "nvme") cNvme++;
+        else if (dk.class === "ssd") cSsd++;
+        else if (dk.class === "hdd") cHdd++;
+        if (dk.state === "up" && dk.size_bytes){
+          capBytes += dk.size_bytes;
+          if (dk.have_usage){
+            haveUsed++;
+            usedBytes += (dk.young_bytes || 0) + (dk.chunk_bytes || 0);
+          }
+        }
+      }
+    }
+    $("kpiDisksVal").textContent = dUp + " / " + dTotal + " UP";
+    var dt = $("kpiDisksTag");
+    dt.className = dBad ? "pill pill-deg" : "pill pill-ok";
+    dt.textContent = dBad ? dBad + " non-UP" : (capBytes ? fmtBytes(capBytes) : "0 B");
+    var dsub = $("kpiDisksSub"); clear(dsub);
+    dsub.appendChild(el("span", "", "NVMe: " + cNvme));
+    dsub.appendChild(el("span", "", "SSD: " + cSsd));
+    dsub.appendChild(el("span", "", "HDD: " + cHdd));
+    if (capBytes && haveUsed){
+      var pct = Math.min(100, Math.round(usedBytes * 100 / capBytes));
+      dsub.appendChild(el("span", "mono", "Used: " + fmtBytes(usedBytes) + " (" + pct + "%)"));
+    }
+
+    /* KPI 3: Volumes */
+    var vOk = 0, vDeg = 0, vLost = 0, vConv = 0;
+    for (var i = 0; i < vols.length; i++){
+      var v = vols[i];
+      if (v.conv) vConv++;
+      var crit = v.diverged || v.tier === "lost" || v.tier === "corrupt" || v.tier === "unavailable" || (v.young_margin !== null && v.young_margin < 0) || v.nisr < v.min_isr;
+      var deg = (v.young_margin !== null && v.young_margin === 0 && v.nrep > 1) || v.nisr < v.nrep || (v.settled_margin !== null && v.settled_margin < v.ec_m);
+      if (crit) vLost++;
+      else if (deg) vDeg++;
+      else vOk++;
+    }
+    $("kpiVolsVal").textContent = vOk + " / " + vols.length + " OK";
+    var vt = $("kpiVolsTag");
+    vt.className = vLost ? "pill pill-crit" : vDeg ? "pill pill-deg" : "pill pill-ok";
+    vt.textContent = vLost ? vLost + " critical" : vDeg ? vDeg + " degraded" : "Healthy";
+    var vs = $("kpiVolsSub"); clear(vs);
+    vs.appendChild(el("span", "", "Degraded: " + vDeg));
+    vs.appendChild(el("span", "", "Critical/Lost: " + vLost));
+    if (vConv) vs.appendChild(el("span", "", "Converting: " + vConv));
+
+    /* KPI 4: Transport & Local */
+    var rd = tr.peer_rdma || {}, pc = tr.pace || {};
+    $("kpiLinksVal").textContent = (rd.rdma_links || 0) + " RDMA · " + (rd.tcp_links || 0) + " TCP";
+    var pt = $("kpiPaceTag");
+    pt.className = pc.halved ? "pill pill-warn" : "pill pill-ok";
+    pt.textContent = pc.halved ? "p99 HALVED" : "Pace normal";
+    var ls = $("kpiLinksSub"); clear(ls);
+    ls.appendChild(el("span", "mono", "Send: " + fmtRate(pc.send_bytes_s)));
+    ls.appendChild(el("span", "mono", "Recv: " + fmtRate(pc.recv_bytes_s)));
+    if (rd.fallbacks || rd.qp_errors)
+      ls.appendChild(el("span", "mono", "FB: " + (rd.fallbacks || 0) + " QPerr: " + (rd.qp_errors || 0)));
+    ls.appendChild(el("span", "mono", "Scrub dmg/rep: " + (loc.scrub_damaged || 0) + "/" + (loc.scrub_repaired || 0) + " Q:" + (loc.repair_queued || 0) + " Resets:" + (loc.auto_resets || 0)));
+
+    renderNodes(nodes, cl, set);
+    renderVolumes(vols, nodes);
+
+    /* Settings footer */
+    var sk = $("settingsKv"); clear(sk);
+    var items = [
+      ["warn", set.young_warn_pct + "%"],
+      ["move", set.young_move_pct + "%"],
+      ["high", set.young_high_pct + "%"],
+      ["disk_stall", set.disk_stall_s + "s"],
+      ["rebuild", set.rebuild_mb_s + " MB/s"],
+      ["balance", (set.balance_mb_s || set.rebuild_mb_s) + " MB/s"],
+      ["scrub", set.scrub_days + "d"],
+      ["log_on_hdd", set.log_on_hdd ? "on" : "off"]
+    ];
+    for (var si = 0; si < items.length; si++)
+      sk.appendChild(el("span", "", items[si][0] + "=" + items[si][1]));
+  }
+
+  function renderNodes(nodes, cl, set){
+    var wrap = $("nodesWrap");
+    clear(wrap);
+    var q = state.query.trim().toLowerCase();
+    var filtered = [];
+    for (var i = 0; i < nodes.length; i++){
+      var n = nodes[i];
+      if (state.role === "gateway" && !n.gateway) continue;
+      if (state.role === "storage" && n.role !== "storage") continue;
+      if (state.role === "witness" && n.role !== "witness") continue;
+      if (state.issueOnly && !nodeHasIssue(n, set)) continue;
+      if (q){
+        var hay = ("#" + n.id + " " + n.role + " " + n.state + " " + (n.rack||"") + " " + (n.addr||"") + " " + (n.peer||"") + " " + (n.build||"")).toLowerCase();
+        var dmatch = false;
+        for (var j = 0; j < (n.disks||[]).length; j++){
+          var dk = n.disks[j];
+          if ((dk.store_id||"").toLowerCase().indexOf(q) >= 0 || (dk.path||"").toLowerCase().indexOf(q) >= 0 || (dk.class||"").toLowerCase().indexOf(q) >= 0) dmatch = true;
+        }
+        if (hay.indexOf(q) < 0 && !dmatch) continue;
+      }
+      filtered.push(n);
+    }
+    $("nodesCount").textContent = filtered.length + " / " + nodes.length;
+    if (!filtered.length){
+      wrap.appendChild(el("div", "empty", "No nodes match the active filter."));
+      return;
+    }
+    for (var i = 0; i < filtered.length; i++){
+      var n = filtered[i];
+      var isIssue = nodeHasIssue(n, set);
+      var card = el("div", "node-card" + (n.state === "down" || n.failstop ? " crit" : isIssue ? " issue" : ""));
+      var hd = el("div", "node-hd");
+      var left = el("div", "node-id");
+      left.appendChild(el("span", "", "Node #" + n.id + (n.id === cl.self_id ? " (self)" : "")));
+      left.appendChild(el("span", statePillCls(n.state), n.state.toUpperCase()));
+      left.appendChild(el("span", "pill pill-dim", n.role));
+      if (n.gateway) left.appendChild(el("span", "pill pill-info", "GW"));
+      if (n.id === cl.raft_leader) left.appendChild(el("span", "pill pill-ok", "RAFT LEADER"));
+      else if (n.voter) left.appendChild(el("span", "pill pill-dim", "VOTER"));
+      else if (n.learner) left.appendChild(el("span", "pill pill-warn", "LEARNER"));
+      if (n.capability && n.capability !== "none" && n.role !== "witness")
+        left.appendChild(el("span", "pill pill-dim", "cap:" + n.capability));
+      hd.appendChild(left);
+
+      var meta = el("div", "node-meta");
+      if (n.rack) meta.appendChild(el("span", "", "rack=" + n.rack));
+      if (n.power_feed) meta.appendChild(el("span", "", "feed=" + n.power_feed));
+      if (n.gateway && n.addr) meta.appendChild(el("span", "", "client=" + n.addr));
+      if (n.peer) meta.appendChild(el("span", "", "peer=" + n.peer));
+      meta.appendChild(el("span", "", "heard=" + fmtAgeMs(n.heard_age_ms)));
+      if (n.build) meta.appendChild(el("span", "", "build=" + n.build));
+      hd.appendChild(meta);
+      card.appendChild(hd);
+
+      var flags = [];
+      if (n.state === "down" && n.down_reason && n.down_reason !== "none") flags.push(["pill pill-crit", "down:" + n.down_reason]);
+      if (n.opening) flags.push(["pill pill-info", "OPENING"]);
+      if (n.failstop) flags.push(["pill pill-crit", "FAILSTOP"]);
+      if (n.hold_until_ms) flags.push(["pill pill-warn", "HELD"]);
+      if (n.replaced_by) flags.push(["pill pill-warn", "REPLACED BY #" + n.replaced_by]);
+      if (n.allow_shared_device) flags.push(["pill pill-warn", "ALLOW-SHARED-DEVICE"]);
+      if (n.drain_no_space) flags.push(["pill pill-crit", "DRAIN NO SPACE"]);
+      if (n.class_mismatches) flags.push(["pill pill-warn", "CLASS MISMATCH x" + n.class_mismatches]);
+      if (flags.length){
+        var fb = el("div", "node-flags");
+        for (var fi = 0; fi < flags.length; fi++) fb.appendChild(el("span", flags[fi][0], flags[fi][1]));
+        card.appendChild(fb);
+      }
+
+      var disks = n.disks || [];
+      if (disks.length){
+        var tw = el("div", "tbl-wrap");
+        var tbl = el("table");
+        var thead = el("thead");
+        var hr = el("tr");
+        ["Store","Class","Uses","State & Probe","Young Fill","Chunk Fill","Capacity","Sync probe"].forEach(function(h){ hr.appendChild(el("th", "", h)); });
+        thead.appendChild(hr);
+        tbl.appendChild(thead);
+        var tb = el("tbody");
+        for (var j = 0; j < disks.length; j++){
+          var dk = disks[j];
+          var tr = el("tr");
+          var sTd = el("td", "mono");
+          var sId = el("span", "", (dk.store_id || "").slice(0, 8));
+          sId.title = dk.store_id || "";
+          sTd.appendChild(sId);
+          if (dk.path) sTd.appendChild(el("div", "dim", dk.path));
+          tr.appendChild(sTd);
+
+          var cTd = el("td");
+          cTd.appendChild(el("span", classPillCls(dk.class), (dk.class || "none").toUpperCase()));
+          tr.appendChild(cTd);
+
+          tr.appendChild(el("td", "mono muted", dk.uses || "none"));
+
+          var stTd = el("td");
+          var stWrap = el("div", "stripe-list");
+          stWrap.appendChild(el("span", statePillCls(dk.state), (dk.state || "?").toUpperCase()));
+          if (dk.probe && dk.probe !== "unknown")
+            stWrap.appendChild(el("span", statePillCls(dk.probe), "probe:" + dk.probe));
+          if (dk.dev_flags & 1) stWrap.appendChild(el("span", "pill pill-crit", "FAILED"));
+          if (dk.dev_flags & 2) stWrap.appendChild(el("span", "pill pill-crit", "DAMAGED"));
+          if (dk.dev_flags & 4) stWrap.appendChild(el("span", "pill pill-info", "DRAINING"));
+          if (dk.dev_flags & 8) stWrap.appendChild(el("span", "pill pill-deg", "NO ROOM"));
+          stTd.appendChild(stWrap);
+          tr.appendChild(stTd);
+
+          var yTd = el("td");
+          if (dk.have_usage && (dk.uses === "log" || dk.uses === "log+chunk" || dk.young_bytes > 0 || dk.young_pct > 0)){
+            var yTip = "young=" + fmtBytes(dk.young_bytes) + " retained=" + fmtBytes(dk.retained_bytes) + " retired=" + fmtBytes(dk.retired_bytes) + " index=" + fmtBytes(dk.index_bytes);
+            yTd.appendChild(makeBar(dk.young_pct, set.young_warn_pct, set.young_move_pct, set.young_high_pct, fmtBytes(dk.young_bytes), yTip));
+          } else {
+            yTd.appendChild(el("span", "dim mono", dk.have_usage ? "--" : "n/a"));
+          }
+          tr.appendChild(yTd);
+
+          var chTd = el("td");
+          if (dk.have_usage && (dk.uses === "chunk" || dk.uses === "log+chunk" || dk.chunk_bytes > 0 || dk.chunk_pct > 0)){
+            chTd.appendChild(makeBar(dk.chunk_pct, 80, 90, 95, fmtBytes(dk.chunk_bytes), "chunk=" + fmtBytes(dk.chunk_bytes)));
+          } else {
+            chTd.appendChild(el("span", "dim mono", dk.have_usage ? "--" : "n/a"));
+          }
+          tr.appendChild(chTd);
+
+          tr.appendChild(el("td", "mono", dk.size_bytes ? fmtBytes(dk.size_bytes) : "--"));
+          tr.appendChild(el("td", "mono muted", fmtUs(dk.sync_us)));
+          tb.appendChild(tr);
+        }
+        tbl.appendChild(tb);
+        tw.appendChild(tbl);
+        card.appendChild(tw);
+      } else if (n.role !== "witness") {
+        card.appendChild(el("div", "empty", "No registered disks reported."));
+      }
+      wrap.appendChild(card);
+    }
+  }
+
+  function renderVolumes(vols, nodes){
+    var tb = $("volsBody");
+    clear(tb);
+    $("volsCount").textContent = String(vols.length);
+    if (!vols.length){
+      var er = el("tr"), ec = el("td", "empty", "No cluster volumes created.");
+      ec.colSpan = 8; er.appendChild(ec); tb.appendChild(er);
+      return;
+    }
+    var nodeState = {};
+    for (var i = 0; i < nodes.length; i++) nodeState[nodes[i].id] = nodes[i].state;
+
+    for (var i = 0; i < vols.length; i++){
+      var v = vols[i];
+      var tr = el("tr");
+      var nameTd = el("td");
+      nameTd.appendChild(el("div", "mono", v.name || ("v" + v.number)));
+      nameTd.appendChild(el("div", "dim mono", "#" + v.number));
+      tr.appendChild(nameTd);
+
+      var redTd = el("td", "mono");
+      redTd.appendChild(el("span", "pill pill-dim", v.redundancy === "ec" ? ("ec=" + v.ec_k + "+" + v.ec_m) : ("replicas=" + v.nrep)));
+      if (v.conv){
+        var cTxt = "conv:" + v.conv.phase + " -> " + (v.conv.target_redundancy === "ec" ? ("ec=" + v.conv.target_k + "+" + v.conv.target_m) : ("r=" + v.conv.target_replicas));
+        redTd.appendChild(el("div", "", ""));
+        redTd.appendChild(el("span", "pill pill-info", cTxt));
+      }
+      tr.appendChild(redTd);
+
+      tr.appendChild(el("td", "mono", (v.leader ? "#" + v.leader : "none") + " · e" + v.epoch));
+
+      var isrTd = el("td");
+      var isrWrap = el("div", "rep-list");
+      isrWrap.appendChild(el("span", v.nisr < v.min_isr ? "pill pill-crit" : v.nisr < v.nrep ? "pill pill-deg" : "pill pill-ok",
+                             v.nisr + "/" + v.nrep + " (min " + v.min_isr + ")"));
+      for (var r = 0; r < (v.rep || []).length; r++){
+        var rp = v.rep[r];
+        var cls = rp.node === v.leader ? "sp sp-ldr" : rp.in_isr ? "sp sp-ok" : "sp sp-out";
+        var lbl = "#" + rp.node + (rp.learner ? "L" : "");
+        var sp = el("span", cls, lbl);
+        sp.title = "node #" + rp.node + (rp.in_isr ? " in ISR" : " out of ISR") + (rp.learner ? " (learner)" : "") + (rp.replaces ? " replacing #" + rp.replaces : "");
+        isrWrap.appendChild(sp);
+      }
+      isrTd.appendChild(isrWrap);
+      tr.appendChild(isrTd);
+
+      var ymTd = el("td");
+      if (v.young_margin === null || v.young_margin === undefined) ymTd.appendChild(el("span", "dim mono", "n/a"));
+      else ymTd.appendChild(el("span", v.young_margin < 0 ? "pill pill-crit" : v.young_margin === 0 ? "pill pill-deg" : "pill pill-ok", String(v.young_margin)));
+      tr.appendChild(ymTd);
+
+      var smTd = el("td");
+      if (v.tier === "none" || v.settled_margin === null){
+        smTd.appendChild(el("span", "dim mono", "--"));
+      } else {
+        var smW = el("div", "stripe-list");
+        smW.appendChild(el("span", v.settled_margin < 0 ? "pill pill-crit" : v.settled_margin === 0 ? "pill pill-deg" : "pill pill-ok", String(v.settled_margin)));
+        smW.appendChild(el("span", statePillCls(v.tier), v.tier.toUpperCase()));
+        smTd.appendChild(smW);
+      }
+      tr.appendChild(smTd);
+
+      var stTd = el("td");
+      if ((v.stripe || []).length){
+        var sw = el("div", "stripe-list");
+        for (var p = 0; p < v.stripe.length; p++){
+          var ps = v.stripe[p];
+          var ns = nodeState[ps.node];
+          var pCls = (ns && ns !== "up" && ns !== "draining") ? "sp sp-out" : (ps.state === "filling" ? "sp sp-fill" : "sp sp-ok");
+          var pEl = el("span", pCls, "p" + ps.pos + ":#" + ps.node);
+          pEl.title = "pos " + ps.pos + " on node #" + ps.node + " (" + ps.state + (ps.prev ? ", prev #" + ps.prev : "") + (ns ? ", node " + ns : "") + ")";
+          sw.appendChild(pEl);
+        }
+        stTd.appendChild(sw);
+      } else {
+        stTd.appendChild(el("span", "dim mono", "--"));
+      }
+      tr.appendChild(stTd);
+
+      var flTd = el("td");
+      var fw = el("div", "stripe-list");
+      if (v.diverged) fw.appendChild(el("span", "pill pill-crit", "DIVERGED"));
+      if (v.mixed_class) fw.appendChild(el("span", "pill pill-warn", "MIXED CLASS"));
+      if (v.gc_suspended) fw.appendChild(el("span", "pill pill-warn", "GC SUSPENDED"));
+      if (!fw.childNodes.length) fw.appendChild(el("span", "dim mono", "--"));
+      flTd.appendChild(fw);
+      tr.appendChild(flTd);
+      tb.appendChild(tr);
+    }
+  }
+
+  function poll(){
+    if (state.inflight) return;
+    state.inflight = true;
+    fetch("/api/cluster", { cache: "no-store" })
+      .then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function(d){
+        $("errBanner").classList.remove("show");
+        $("mainBody").classList.remove("stale-body");
+        render(d);
+        var now = new Date();
+        $("updatedAt").textContent = now.toTimeString().slice(0, 8);
+      })
+      .catch(function(err){
+        $("errText").textContent = String(err && err.message ? err.message : err);
+        $("errBanner").classList.add("show");
+        $("mainBody").classList.add("stale-body");
+      })
+      .finally(function(){ state.inflight = false; });
+  }
+
+  function schedule(){
+    if (state.timer){ clearInterval(state.timer); state.timer = null; }
+    var ms = Number($("intervalSel").value) || 0;
+    if (ms > 0) state.timer = setInterval(poll, ms);
+  }
+
+  function initTheme(){
+    try {
+      var t = localStorage.getItem("tsdb_ui_theme");
+      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+    } catch(e){}
+  }
+
+  $("themeBtn").addEventListener("click", function(){
+    var cur = document.documentElement.getAttribute("data-theme");
+    var next = cur === "light" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("tsdb_ui_theme", next); } catch(e){}
+  });
+  $("refreshBtn").addEventListener("click", poll);
+  $("intervalSel").addEventListener("change", schedule);
+  $("nodeSearch").addEventListener("input", function(e){
+    state.query = e.target.value || "";
+    if (state.data) renderNodes(state.data.nodes || [], state.data.cluster || {}, (state.data.cluster && state.data.cluster.settings) || {young_warn_pct:75,young_move_pct:80,young_high_pct:90});
+  });
+
+  $("roleFilter").addEventListener("click", function(e){
+    if (e.target.tagName !== "BUTTON") return;
+    state.role = e.target.getAttribute("data-role") || "all";
+    var bs = $("roleFilter").querySelectorAll("button");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
+    if (state.data) renderNodes(state.data.nodes || [], state.data.cluster || {}, (state.data.cluster && state.data.cluster.settings) || {young_warn_pct:75,young_move_pct:80,young_high_pct:90});
+  });
+  $("stateFilter").addEventListener("click", function(e){
+    if (e.target.tagName !== "BUTTON") return;
+    state.issueOnly = e.target.getAttribute("data-state") === "issues";
+    var bs = $("stateFilter").querySelectorAll("button");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
+    if (state.data) renderNodes(state.data.nodes || [], state.data.cluster || {}, (state.data.cluster && state.data.cluster.settings) || {young_warn_pct:75,young_move_pct:80,young_high_pct:90});
+  });
+
+  initTheme();
+  poll();
+  schedule();
+})();
+</script>
+</body>
+</html>

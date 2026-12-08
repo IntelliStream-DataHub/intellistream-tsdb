@@ -263,6 +263,8 @@ while IFS= read -r row; do
                 [ $eff = true ] && extra="--cluster-secret-file /s --state-dir /st" ;;
             cluster.*)
                 lines+=('storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st') ;;
+            metrics.ui)
+                lines+=('storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st' 'metrics.port = 9100') ;;
             *) lines+=('storage.dir = /x') ;;
             esac
             cfg bool.properties "${lines[@]}"
@@ -514,6 +516,22 @@ refused "trailing comma --peer-rdma-device" '--peer-rdma-device' "$B/tsdbd" --no
 "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-retry-s 5000000 --check-config > /dev/null 2>&1 || fail "--peer-rdma-retry-s 5000000 refused"
 out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-cm --check-config 2>&1) || fail "--peer-rdma-cm refused: $out"
 check "--peer-rdma-cm effective value" "$(echo "$out" | grep '^cluster.peer.rdma.cm = ')" "cluster.peer.rdma.cm = true"
+
+# --metrics-ui / metrics.ui: gateway cluster nodes only, requires --metrics-port
+refused "--metrics-ui without --metrics-port" '--metrics-ui requires --metrics-port' \
+    "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --metrics-ui --check-config
+refused "--metrics-ui without --cluster" '--metrics-ui is only supported on cluster gateway nodes' \
+    "$B/tsdbd" --no-config --dir "$dir/db" --metrics-port 9100 --metrics-ui --check-config
+refused "--metrics-ui with --role storage" '--metrics-ui is only supported on cluster gateway nodes' \
+    "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role storage --metrics-port 9100 --metrics-ui --check-config
+refused "--metrics-ui with --witness" '--metrics-ui is only supported on cluster gateway nodes' \
+    "$B/tsdbd" --no-config --witness --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --metrics-port 9100 --metrics-ui --check-config
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role both --metrics-port 9100 --metrics-ui --check-config 2>&1) \
+    || fail "--metrics-ui with --role both refused: $out"
+check "--metrics-ui --role both" "$(echo "$out" | grep '^metrics.ui = ')" "metrics.ui = true"
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role compute --metrics-port auto --metrics-ui --check-config 2>&1) \
+    || fail "--metrics-ui with --role compute refused: $out"
+check "--metrics-ui --role compute" "$(echo "$out" | grep '^metrics.ui = ')" "metrics.ui = true"
 
 if [ $errors = 0 ]; then echo "test_config: ok"; else echo "test_config: $errors failure(s)"; fi
 exit $((errors > 0))

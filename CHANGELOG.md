@@ -20,6 +20,14 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **Gateway cluster & disk health monitoring UI (`--metrics-ui` / `metrics.ui`).**
+  - Cluster gateway nodes (`--cluster` with `--role both` or `--role compute`) can now opt in to `--metrics-ui`
+    (`metrics.ui = true`, default `false`, requires `--metrics-port`; refused on standalone servers, `--witness`, and
+    `--role storage`) to serve a self-contained single-page vanilla-JS cluster and disk health dashboard on the metrics
+    port (`GET /`, `/ui`, `/index.html`) backed by `GET /api/cluster`.
+  - Serves read-only cluster, node, disk fill/probe, volume ISR/EC stripe, transport, and scrub/repair health strictly
+    from lock-free / leaf-locked snapshots (no secrets, usernames, or series/tenant names) without affecting Prometheus
+    scrape/reject counters.
 - **Storage-only cluster nodes (`--role storage`) are now internal-only (no client gateway).**
   - Only cluster nodes with `--role compute` or `--role both` act as client gateways (open the client port, run client
     workers/TLS/client-RDMA, maintain `FWD`/`FWDQ` forwarding links, and appear in client `TOPOLOGY` discovery).

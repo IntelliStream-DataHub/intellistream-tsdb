@@ -18,7 +18,10 @@ The endpoint runs on one thread, apart from the event loop and the workers. A sc
 counters and takes the part-list lock of each volume briefly; it never runs a query. A client that
 sends a request slowly, or not at all, is dropped after 2 seconds; a request head over 4 KB gets 431;
 only `GET` and `HEAD` of `/metrics` are answered (404, 405 and 400 otherwise); every connection closes
-after one reply. When 64 connections wait for their request, the oldest is closed to make room, so a crowd
+after one reply. On cluster gateway nodes (`--cluster` with `--role both` or `--role compute`), adding `--metrics-ui`
+(`metrics.ui = true`) also serves a self-contained single-page cluster and disk health monitoring dashboard at `/`
+(`/ui`, `/index.html`) backed by `GET /api/cluster` (read-only operational metadata only, no secrets or series names;
+these requests do not increment `tsdb_metrics_scrapes_total` or `tsdb_metrics_rejected_total`). When 64 connections wait for their request, the oldest is closed to make room, so a crowd
 of idle connections cannot keep a real scraper out. None of this touches the main port. Without `--metrics-port` the server's counting hooks return at once
 (one predictable branch per call). A reply has one 1 s budget for header and body together. A bad
 `--metrics-port` value, or a port that cannot be bound or a thread that cannot start, stops tsdbd at startup.
