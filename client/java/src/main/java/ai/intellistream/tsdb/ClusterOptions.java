@@ -18,7 +18,7 @@ public final class ClusterOptions {
             ConnectOptions.defaults().reconnect(ReconnectOptions.enabled()),
             DEFAULT_TOPOLOGY_REFRESH,
             DEFAULT_CONNECTIONS_PER_NODE,
-            1,
+            -1,
             Duration.ofSeconds(30));
 
     private final ConnectOptions connectOptions;
@@ -37,7 +37,7 @@ public final class ClusterOptions {
     }
 
     /**
-     * Default cluster options: 30 s periodic topology refresh, 4 pooled connections per node, zstd compression level 1,
+     * Default cluster options: 30 s periodic topology refresh, 4 pooled connections per node, zstd compression level -1,
      * 30 s retry budget, automatic reconnect enabled.
      *
      * @return default cluster options

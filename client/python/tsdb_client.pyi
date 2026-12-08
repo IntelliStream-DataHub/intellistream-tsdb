@@ -31,7 +31,7 @@ DEFAULT_PORT: int
 PROTOCOL_VERSION: int
 """The protocol version this client speaks."""
 DEFAULT_COMPRESSION: int
-"""The zstd level a new client compresses inserts with (1)."""
+"""The zstd level a new client compresses inserts with (-1)."""
 WHY_LOST: int
 """An UNAVAILABLE entry's reason: settled data of a cluster volume whose holders were declared destroyed. It will not come back, so it is never retried."""
 ERR_IO: int
@@ -1040,8 +1040,8 @@ class Client:
         """Sets how much inserts are compressed (zstd level).
 
         Args:
-            level: 0 turns compression off; 1 (the default) is fast, higher
-                levels compress more, negative levels are faster still.
+            level: 0 turns compression off; -1 (the default) is fast, higher
+                levels compress more, lower negative levels are faster still.
 
         Raises:
             TsdbError: ERR_INVALID for a level zstd does not have.

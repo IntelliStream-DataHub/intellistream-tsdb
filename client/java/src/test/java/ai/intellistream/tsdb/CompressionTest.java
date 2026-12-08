@@ -133,7 +133,9 @@ class CompressionTest {
     @Test
     void compressionLevels() throws Exception {
         try (TsdbClient c = server.client()) {
-            assertEquals(1, c.compression(), "level 1 by default, as the C client");
+            assertEquals(-1, c.compression(), "level -1 by default, as the C client");
+            assertEquals(-1, ClusterOptions.defaults().compression(), "cluster default level -1");
+            assertEquals(-1, SpoolOptions.of(scratch).compression(), "spool default level -1");
             assertThrows(IllegalArgumentException.class, () -> c.setCompression(23));
             assertThrows(IllegalArgumentException.class, () -> c.setCompression(-(1 << 17) - 1));
             long id = c.series("levels");
@@ -341,7 +343,7 @@ class CompressionTest {
 
     @Test
     void packedFramesByDefault() throws Exception {
-        FakeServer v3 = run(Protocol.VERSION, 1);
+        FakeServer v3 = run(Protocol.VERSION, -1);
         assertEquals(List.of(HELLO, VALUES, VALUES, VALUES, INSERT), v3.ops());
         for (int i = 1; i <= 3; i++)
             assertEquals(Protocol.PACKED, v3.frames.get(i).flags() & Protocol.PACKED, "frame " + i);

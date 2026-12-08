@@ -331,7 +331,7 @@ another sink for it, or it is gone.
 | `defaultType` | `float64` | type of new series whose points name none |
 | `autoCreate` | `true` | create missing series; `false` dead-letters their points |
 | `deadLetterTopic` | empty | where refused messages go (see above); empty: `record.fail()` |
-| `compressionLevel` | `1` | zstd level of inserts; `0` sends them uncompressed |
+| `compressionLevel` | `-1` | zstd level of inserts; `0` sends them uncompressed |
 | `seriesCacheSize` | `100000` | series names remembered per connection |
 | `seriesCacheBytes` | `67108864` | heap the remembered series and state names may take per connection (an estimate); the least recently used go first |
 | `stateCacheSize` | `4096` | state names remembered per state series; a forgotten one is asked from tsdbd again (same code) |

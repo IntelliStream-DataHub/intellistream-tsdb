@@ -337,7 +337,7 @@ from disk as merges get to them.
 
 ## Compression
 
-Inserts are compressed with zstd before they are sent (level 1). This makes
+Inserts are compressed with zstd before they are sent (level -1). This makes
 them smaller on the network and usually faster. To change it:
 
 ```python
@@ -352,7 +352,7 @@ client.set_compression(3)  # smaller, but uses more CPU
 
 ```sh
 ../../build/tsdb-bench --export /tmp/x.rb --series 10 --points 100000
-/tmp/tsdb-venv/bin/python bench_insert.py /tmp/x.rb --addr 127.0.0.1:7070 --conns 4 --compression 1
+/tmp/tsdb-venv/bin/python bench_insert.py /tmp/x.rb --addr 127.0.0.1:7070 --conns 4 --compression -1
 ```
 
 It prints rows per second and bytes sent per row. Try `--compression 0` to compare.

@@ -1048,6 +1048,7 @@ static void test_compression_ratios_and_batch_spill(const char *root)
     oraw.max_backoff_ms = 5000;
 
     tsdbc_spool_options_init(&ocmp);
+    CHECK(ocmp.compression == -1);
     ocmp.spool_dir = sdir_cmp;
     ocmp.mem_bytes = 16384;
     ocmp.initial_backoff_ms = 5000;
@@ -1262,17 +1263,17 @@ static void test_compression_ratios_and_batch_spill(const char *root)
 
 static void test_compressed_policies_and_rotation(const char *root)
 {
-    /* Exercises DropOldest, Block, corrupt-tail recovery, and failed rotation with DEFAULT compression = 1. */
+    /* Exercises DropOldest, Block, corrupt-tail recovery, and failed rotation with DEFAULT compression = -1. */
     uint64_t rng = 0x123456789abcdef1ull;
 
-    /* 1. DropOldest with compression = 1 (default) + FLAG_BATCH spills -> no resurrection on reopen */
+    /* 1. DropOldest with compression = -1 (default) + FLAG_BATCH spills -> no resurrection on reopen */
     {
         char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
         join_path(dbdir, sizeof dbdir, root, "t10_drop_db");
         join_path(sdir, sizeof sdir, root, "t10_drop_sp");
 
         tsdbc_spool_options o;
-        tsdbc_spool_options_init(&o); /* compression defaults to 1 */
+        tsdbc_spool_options_init(&o); /* compression defaults to -1 */
         o.spool_dir = sdir;
         o.max_bytes = 2048;
         o.mem_bytes = 512;
@@ -1316,7 +1317,7 @@ static void test_compressed_policies_and_rotation(const char *root)
         srv_stop(&s);
     }
 
-    /* 2. Corrupt tail on compressed FLAG_PACKED segment (default compression = 1) */
+    /* 2. Corrupt tail on compressed FLAG_PACKED segment (default compression = -1) */
     {
         char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
         join_path(dbdir, sizeof dbdir, root, "t10_ctail_db");
@@ -1372,7 +1373,7 @@ static void test_compressed_policies_and_rotation(const char *root)
         srv_stop(&s);
     }
 
-    /* 3. Block policy wakeup on close() with default compression = 1 (with FLAG_BATCH spills) */
+    /* 3. Block policy wakeup on close() with default compression = -1 (with FLAG_BATCH spills) */
     {
         char sdir[PATH_MAX];
         join_path(sdir, sizeof sdir, root, "t10_blk_sp");
@@ -1422,7 +1423,7 @@ static void test_compressed_policies_and_rotation(const char *root)
         pthread_mutex_destroy(&ctx.mu);
     }
 
-    /* 4. Failed rotation recovery with default compression = 1 */
+    /* 4. Failed rotation recovery with default compression = -1 */
     if (geteuid() != 0) {
         char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
         join_path(dbdir, sizeof dbdir, root, "t10_rot_db");

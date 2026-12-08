@@ -16,6 +16,7 @@ T0 = 1_699_999_980_000
 def test_packed_and_plain_store_the_same(server, client):
     plain = Client(port=server.port)
     plain.set_compression(0)
+    assert tsdb_client.DEFAULT_COMPRESSION == -1
     assert (client.compression, plain.compression) == (tsdb_client.DEFAULT_COMPRESSION, 0)
     n = 3001
     ts = [T0 + i * 1000 - (i % 5) * 3 if i % 11 else -(2**62) + i for i in range(n)]
@@ -56,11 +57,11 @@ def test_set_compression(client):
         client.set_compression(1000)
     assert e.value.code == tsdb_client.ERR_INVALID
     i = client.series_create("x", "int64")
-    for k, level in enumerate([0, 3, -5, 19]):
+    for k, level in enumerate([0, 1, 3, -5, 19]):
         client.set_compression(level)
         assert client.compression == level
         client.insert_series_values(i, [T0 + k * 10 + j for j in range(5)], [1, None, 3, 4, 5])
-    assert client.query_values(i, numpy=False)[1] == [1, None, 3, 4, 5] * 4
+    assert client.query_values(i, numpy=False)[1] == [1, None, 3, 4, 5] * 5
 
 
 def fake_server(version):
@@ -106,7 +107,7 @@ def test_level_zero_sends_plain_arrays():
 
 
 def test_new_servers_get_packed_frames():
-    seen = talk(12, 1)
+    seen = talk(12, tsdb_client.DEFAULT_COMPRESSION)
     assert [op for op, _ in seen] == [1, 14, 14]
     p = seen[2][1]
     assert p[:16] == bytes([2, 0, 0, 0, 2, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])  # n, int64, PACKED, 0, series

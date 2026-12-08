@@ -27,7 +27,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  * test runs twice: with packed, compressed inserts (version 3, the default) and with plain arrays.
  */
 @ParameterizedClass(name = "compression level {0}")
-@ValueSource(ints = {1, 0})
+@ValueSource(ints = {-1, 0})
 class TypedValuesTest {
     static final long T0 = TsdbClientTest.T0;
     static final int CHUNK = 16384;        /* rows per QUERY_VALUES chunk of the server */
@@ -40,7 +40,7 @@ class TypedValuesTest {
     static TsdbClient c;
 
     @Parameter
-    int level; /* the zstd level of the client: 1 packs, 0 sends plain arrays */
+    int level; /* the zstd level of the client: -1 packs, 0 sends plain arrays */
 
     @BeforeParameterizedClassInvocation
     static void start(int level) throws Exception {

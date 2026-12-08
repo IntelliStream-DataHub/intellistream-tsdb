@@ -20,6 +20,11 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **Default wire compression switched from ZSTD `+1` to `-1` across all clients and the Pulsar sink.**
+  - Updated `DEFAULT_COMPRESSION` / default client, cluster-client, spool, benchmark, and Pulsar sink compression
+    levels from `1` to `-1` (`client/tsdb_client.c`, `client/tsdb_spool.c`, `client/rust`, `client/python`,
+    `client/java`, `tools/tsdbc-bench.c`, `connectors/pulsar`). Zero wire-protocol change (existing servers already
+    decode negative ZSTD levels; see the `ec=4+2` wire-ZSTD benchmark entry below).
 - **Wire-ZSTD and erasure-coded (EC) cluster performance optimizations (`client/tsdb_pack.[ch]`, `server/tsdbd.c`,
   `server/peerlink.[ch]`, `server/fwd.c`, `server/chunksrv.c`, `server/chunkpeer.c`, `server/sfill.c`).**
   - **Wire & forwarding ZSTD:** added `PL_SEND_NOCOMP` to stop double-compressing already-`TSDB_PACKED` forwarded client
@@ -76,7 +81,7 @@ position `P` are not carried over, so nothing may write after it; keep the old d
   order to a shared, interoperable CRC32C-framed local disk spool directory (`spool_dir`, `max_bytes`, configurable
   `DropOldest` or `Block` policy, cross-client POSIX/OFD advisory `spool.lock`, atomic `cursor.spool`, corrupt-tail
   truncation on recovery). On-disk frames and multi-series ring spills compress with a lossless time-series reshape
-  (delta-of-delta zigzag varint timestamps + XOR/delta byte-plane values) and ZSTD (`compression` level, 1 by default;
+  (delta-of-delta zigzag varint timestamps + XOR/delta byte-plane values) and ZSTD (`compression` level, -1 by default;
   0 disables), then coalesce and drain in order on reconnect (clearing and re-resolving series names on every fresh
   connection without relying on stale session state). As with the database disk format, the on-disk spool format is not
   frozen before 1.0.

@@ -738,7 +738,7 @@ fn batch_mixed_valid_and_rejected_and_drop_oldest_compressed() {
     sp2.close().unwrap();
     let _ = std::fs::remove_dir_all(&sdir);
 
-    // DropOldest with default compression = 1
+    // DropOldest with default compression = -1
     let sdir2 = test_dir("tsdb-rust-spool-drop-cmp");
     let sp3 = Spool::open(
         "127.0.0.1:1",

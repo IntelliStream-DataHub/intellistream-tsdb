@@ -1028,8 +1028,8 @@ impl Client {
     /// Sets how much inserts are compressed (zstd level).
     ///
     /// Args:
-    ///     level: 0 turns compression off; 1 (the default) is fast, higher
-    ///         levels compress more, negative levels are faster still.
+    ///     level: 0 turns compression off; -1 (the default) is fast, higher
+    ///         levels compress more, lower negative levels are faster still.
     ///
     /// Raises:
     ///     TsdbError: ERR_INVALID for a level zstd does not have.

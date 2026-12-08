@@ -373,7 +373,7 @@ from disk as merges get to them.
 
 ## Compression
 
-Inserts are compressed with zstd, level 1, by default. A row then takes a few bytes on the network instead of
+Inserts are compressed with zstd, level -1, by default. A row then takes a few bytes on the network instead of
 16 or more. The client only compresses when zstd-jni is on the
 class path; otherwise it sends rows uncompressed.
 
@@ -479,7 +479,7 @@ one or more connections, and prints rows per second and bytes per row.
 ../../build/tsdbd --dir /tmp/bench-db --port 7070 &
 mvn -q package -DskipTests
 java --enable-native-access=ALL-UNNAMED -cp target/tsdb-client-0.11.0.jar \
-    ai.intellistream.tsdb.bench.InsertBench /tmp/x.rb --port 7070 --conns 4 --compression 1
+    ai.intellistream.tsdb.bench.InsertBench /tmp/x.rb --port 7070 --conns 4 --compression -1
 ```
 
 `--compression off` sends rows uncompressed. Use a large file (hundreds of millions of rows): small runs mostly

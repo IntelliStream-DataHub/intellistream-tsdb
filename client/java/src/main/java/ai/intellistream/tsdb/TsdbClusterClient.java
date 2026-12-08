@@ -821,7 +821,7 @@ public final class TsdbClusterClient implements AutoCloseable {
         int port = Integer.parseInt(addr.substring(colon + 1));
         TsdbClient c = TsdbClient.connect(host, port, poolConnectOpts);
         c.setRetry(Duration.ZERO);
-        if (opts.compression() != 1)
+        if (opts.compression() != -1)
             c.setCompression(opts.compression());
         return c;
     }

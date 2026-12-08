@@ -112,7 +112,8 @@ fn set_compression() {
     let mut c = srv.client();
     let id = c.series_create("x", ValueType::Int64, None).unwrap();
     assert!(matches!(c.set_compression(1000), Err(Error::InvalidArgument(_))));
-    assert_eq!(c.compression(), 1);
+    assert_eq!(tsdb_client::DEFAULT_COMPRESSION, -1);
+    assert_eq!(c.compression(), -1);
 
     // level 0: exactly the plain INSERT_VALUES frame, many-series layout with a bitmap
     c.set_compression(0).unwrap();
@@ -126,14 +127,14 @@ fn set_compression() {
     assert_eq!(c.bytes_sent() - before, (9 + body.next_multiple_of(8) + n * 8) as u64);
 
     // higher and negative levels compress too, and store the same
-    for (k, level) in [3, 19, -5].into_iter().enumerate() {
+    for (k, level) in [1, 3, 19, -5].into_iter().enumerate() {
         c.set_compression(level).unwrap();
         let t: Vec<i64> = ts.iter().map(|t| t + 1000 * (k as i64 + 1)).collect();
         c.insert_series_values(id, &t, ColumnRef::from(&v).with_validity(&valid)).unwrap();
     }
     let rows = c.query_rows(id, .., QueryOpts::asc()).unwrap();
-    assert_eq!(rows.len(), 4 * n);
-    let want: Vec<Option<i64>> = (0..4).flat_map(|_| (0..n as i64).map(|i| (i != 3).then_some(i))).collect();
+    assert_eq!(rows.len(), 5 * n);
+    let want: Vec<Option<i64>> = (0..5).flat_map(|_| (0..n as i64).map(|i| (i != 3).then_some(i))).collect();
     assert_eq!(rows.values.to_options::<i64>().unwrap(), want);
 }
 
@@ -210,7 +211,7 @@ fn level_zero_sends_plain_arrays() {
 
 #[test]
 fn new_servers_get_packed_frames() {
-    let seen = talk(12, 1);
+    let seen = talk(12, tsdb_client::DEFAULT_COMPRESSION);
     let ops: Vec<u8> = seen.iter().map(|s| s.op).collect();
     assert_eq!(ops, vec![1, 14, 14, 4]); // the float32 insert goes as packed INSERT_VALUES
     for (s, ty) in [(&seen[1], 0u8), (&seen[2], 2)] {

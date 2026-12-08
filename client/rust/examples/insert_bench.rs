@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! cargo run --release --example insert_bench -- FILE [--addr 127.0.0.1:7070] [--conns 4]
-//!     [--batch 1000000] [--compression 1] [--inflight 4]
+//!     [--batch 1000000] [--compression -1] [--inflight 4]
 //! ```
 //!
 //! FILE holds rows of u32 series, i64 ts (ms), f32 value (16 bytes each), as

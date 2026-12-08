@@ -581,7 +581,7 @@ class SpoolTest {
                 assertEquals(0, st.queuedRecords());
             }
 
-            // DropOldest with default compression = 1
+            // DropOldest with default compression = -1
             Path sdir2 = root.resolve("spool_drop");
             SpoolOptions dropOpts = SpoolOptions.of(sdir2)
                     .maxBytes(2048)

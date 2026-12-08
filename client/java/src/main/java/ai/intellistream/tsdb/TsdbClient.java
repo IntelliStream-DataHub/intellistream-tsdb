@@ -47,7 +47,7 @@ import jdk.net.ExtendedSocketOptions;
  * request. At most {@value #MAX_IN_FLIGHT} insert frames are outstanding: past that, {@code insertAsync} reads the
  * oldest acknowledgement before sending, which bounds the memory the server spends on queued requests.
  *
- * <p><b>Compression.</b> Inserts travel packed and zstd compressed (level 1 by default), as with the C client;
+ * <p><b>Compression.</b> Inserts travel packed and zstd compressed (level -1 by default), as with the C client;
  * see {@link #setCompression(int)}. {@link #bytesSent()} counts what goes on the wire.
  *
  * <p><b>Errors.</b> Every request either succeeds or throws {@link TsdbException}. A status from the server (such
@@ -123,7 +123,7 @@ public final class TsdbClient implements AutoCloseable {
     private float[] chunkValues = Values.alloc(0);
     private Column chunkColumn;                  /* reused for ValuesConsumer */
     private final BitSet chunkNulls = new BitSet();
-    private int zlevel = 1;                      /* zstd level of packed inserts; 0: plain arrays */
+    private int zlevel = -1;                     /* zstd level of packed inserts; 0: plain arrays */
     private int serverVersion;                   /* from HELLO at connect */
     private final java.util.HashMap<String, Long> latestNames = new java.util.HashMap<>(); /* name -> id, latestByName */
     private boolean loginRequired, scram, scramPlus; /* from HELLO: login required, SCRAM-SHA-256 / PLUS */
@@ -858,10 +858,10 @@ public final class TsdbClient implements AutoCloseable {
     }
 
     /**
-     * Sets how inserts travel. With a level other than 0 (the default is 1), inserts of every type, float32
+     * Sets how inserts travel. With a level other than 0 (the default is -1), inserts of every type, float32
      * included, are packed (delta varints and byte planes) and compressed as one zstd frame each, which takes a few
-     * bytes a row on the wire instead of 16 or more. Level 0 sends plain arrays, which costs no CPU; negative levels
-     * are faster than 1 and compress less.
+     * bytes a row on the wire instead of 16 or more. Level 0 sends plain arrays, which costs no CPU; lower negative
+     * levels are faster than -1 and compress less, while positive levels compress more.
      *
      * <p>Packing needs zstd-jni at run time; without it the client sends plain arrays.
      *

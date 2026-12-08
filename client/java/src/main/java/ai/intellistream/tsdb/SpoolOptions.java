@@ -66,7 +66,7 @@ public final class SpoolOptions {
     public static SpoolOptions of(Path spoolDir) {
         Objects.requireNonNull(spoolDir, "spoolDir");
         return new SpoolOptions(spoolDir, DEFAULT_MAX_BYTES, null, null, SpoolPolicy.DROP_OLDEST, false,
-                DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, DEFAULT_RETRY_BUDGET, 1, ConnectOptions.defaults());
+                DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, DEFAULT_RETRY_BUDGET, -1, ConnectOptions.defaults());
     }
 
     /**
@@ -176,7 +176,7 @@ public final class SpoolOptions {
     }
 
     /**
-     * Sets the zstd compression level for on-disk spool frames/batches and drained inserts (default {@code 1};
+     * Sets the zstd compression level for on-disk spool frames/batches and drained inserts (default {@code -1};
      * {@code 0} disables compression on disk and on the wire).
      *
      * @param level zstd compression level

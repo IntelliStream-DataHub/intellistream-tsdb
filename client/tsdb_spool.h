@@ -49,8 +49,8 @@ typedef struct tsdbc_spool_options {
     int max_backoff_ms;     /* reconnect/retry maximum backoff in ms; 0 -> 10000 ms */
     int retry_budget_ms;    /* per-request retry budget on drainer conn; 0 -> 2000 ms, <0 -> 0 (off) */
     int compression;        /* zstd compression level for on-disk spool frames/batches and drained inserts
-                             * (1 by default; 0 disables compression on disk and on the wire) */
-    int compression_set;    /* nonzero: use `compression` as given (including 0); 0: default level 1 */
+                             * (-1 by default; 0 disables compression on disk and on the wire) */
+    int compression_set;    /* nonzero: use `compression` as given (including 0); 0: default level -1 */
     tsdbc_options connect;  /* auth, connect_ms, require_auth, rdma, etc. */
 } tsdbc_spool_options;
 

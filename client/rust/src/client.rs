@@ -10,7 +10,7 @@
 //! further calls rather than misread replies.
 //!
 //! Inserts go packed and zstd compressed when compression
-//! is on (level 1 by default); otherwise as plain arrays. float32
+//! is on (level -1 by default); otherwise as plain arrays. float32
 //! inserts too: the packed form is the smaller one.
 
 use std::collections::VecDeque;
@@ -56,7 +56,7 @@ const MAX_PIPELINE: usize = 1024;
 const READ_BUF: usize = 1 << 20;
 
 /// The zstd level a new client compresses inserts with, as the C client.
-pub const DEFAULT_COMPRESSION: i32 = 1;
+pub const DEFAULT_COMPRESSION: i32 = -1;
 
 /// The packing state: a zstd context and buffers reused between frames.
 struct Packer {
@@ -662,9 +662,9 @@ impl Client {
     /// Sets how much inserts are compressed (the zstd level).
     ///
     /// `level` 0 sends plain arrays. Any other level zstd accepts packs and
-    /// compresses inserts: 1 (the
+    /// compresses inserts: -1 (the
     /// default, [`DEFAULT_COMPRESSION`]) is fast, higher levels compress more and
-    /// negative ones are faster still.
+    /// lower negative ones are faster still.
     ///
     /// # Errors
     ///

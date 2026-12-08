@@ -120,9 +120,9 @@ int tsdbc_series_at(tsdbc *c, const char *name, const char *path, tsdb_sid *id);
 /* TSDB_ERR_INVALID if the name and its NUL do not fit in len bytes (65536 always do). */
 int tsdbc_series_name(tsdbc *c, tsdb_sid id, char *buf, size_t len);
 
-/* Inserts travel packed and zstd compressed (level 1 by default); 0 sends plain
+/* Inserts travel packed and zstd compressed (level -1 by default); 0 sends plain
  * arrays, which costs 16 bytes a row on the wire instead of a few, but no CPU.
- * Negative levels are faster. */
+ * Lower negative levels are faster; positive levels compress more. */
 int tsdbc_set_compression(tsdbc *c, int level);
 /* Bytes written to the server so far, frame headers included. */
 uint64_t tsdbc_bytes_sent(const tsdbc *c);

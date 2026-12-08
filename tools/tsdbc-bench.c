@@ -2,12 +2,12 @@
 /*
  * Network benchmark against tsdbd.
  *
- *   tsdbc-bench load  FILE.rowbinary [--volume NAME] [--conns 4] [--batch 1000000] [--compression 1]
+ *   tsdbc-bench load  FILE.rowbinary [--volume NAME] [--conns 4] [--batch 1000000] [--compression -1]
  *   tsdbc-bench verify FILE.rowbinary     the server holds exactly the rows of FILE (count, sum, every timestamp and value)
  *   tsdbc-bench optimize                  flush and merge, as tsdb-bench does after its load
  *   tsdbc-bench query [--volume NAME] [--series 100] [--points 1000000] [--conns 1] [--seconds 3]
  *                     [--multi K [--multi-one]] [--lat] [--class ID[,ID...]] [--stop-file PATH] [--retry-unavail]
- *   tsdbc-bench insert [--volume NAME] [--series 200] [--batch 1000] [--conns 4] [--seconds 2] [--compression 1]
+ *   tsdbc-bench insert [--volume NAME] [--series 200] [--batch 1000] [--conns 4] [--seconds 2] [--compression -1]
  *   tsdbc-bench latest [--series 100] [--ids 4096] [--conns 1] [--seconds 3] [--sorted] [--flush] [--with-nulls] [--dataset]
  *   tsdbc-bench connections --conns 5000 [--seconds 5]
  *   tsdbc-bench via --host H --port P --via H2:P2 --volume NAME [--conns 4] [--rows 100] [--seconds 3] [--reps 5]
@@ -56,7 +56,7 @@ static size_t batch = 1000000;
 static uint32_t nseries = 100;
 static uint64_t points = 1000000;
 static double seconds = CB_DEFAULT_SECONDS;
-static int compression = 1; /* zstd level of insert batches; 0 sends plain arrays */
+static int compression = -1; /* zstd level of insert batches; 0 sends plain arrays */
 static tsdbc_options login;  /* user NULL: no login */
 static const char *via_addr, *via_volume, *via_pids;
 static int via_reps = 5, via_rows = 100;

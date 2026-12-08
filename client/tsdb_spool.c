@@ -2822,7 +2822,7 @@ void tsdbc_spool_options_init(tsdbc_spool_options *o)
     o->initial_backoff_ms = TSDBC_SPOOL_DEFAULT_INITIAL_BACKOFF_MS;
     o->max_backoff_ms = TSDBC_SPOOL_DEFAULT_MAX_BACKOFF_MS;
     o->retry_budget_ms = TSDBC_SPOOL_DEFAULT_RETRY_BUDGET_MS;
-    o->compression = 1;
+    o->compression = -1;
 }
 
 static void free_spool_struct(tsdbc_spool *s)
@@ -2948,7 +2948,7 @@ int tsdbc_spool_open(const char *nodes, const tsdbc_spool_options *o, tsdbc_spoo
         s->retry_budget_ms = TSDBC_SPOOL_DEFAULT_RETRY_BUDGET_MS;
     else
         s->retry_budget_ms = o->retry_budget_ms;
-    s->compression = o->compression_set ? o->compression : (o->compression ? o->compression : 1);
+    s->compression = o->compression_set ? o->compression : (o->compression ? o->compression : -1);
 
     int rc = mkdir_p(s->spool_dir);
     if (rc != 0) {

@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <pre>
  *   InsertBench FILE.rowbinary [--host 127.0.0.1] [--port 7070] [--conns 1] [--batch 1000000]
- *               [--compression 1 | off]
+ *               [--compression -1 | off]
  * </pre>
  *
  * FILE holds rows of (u32 series, i64 ts ms, f32 value), 16 bytes each, as {@code tsdb-bench --export} writes
@@ -45,7 +45,7 @@ public final class InsertBench {
      */
     public static void main(String[] args) throws Exception {
         String host = "127.0.0.1", file = null;
-        int port = TsdbClient.DEFAULT_PORT, conns = 1, batch = 1_000_000, level = 1;
+        int port = TsdbClient.DEFAULT_PORT, conns = 1, batch = 1_000_000, level = -1;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
             if (!a.startsWith("--") && file == null) {

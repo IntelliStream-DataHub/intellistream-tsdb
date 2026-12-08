@@ -222,7 +222,7 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
     }
     c->fd = fd;
     c->rcap = RBUF;
-    c->zlevel = 1;
+    c->zlevel = -1;
     c->retry_ms = TSDB_BUDGET_MS;
     c->connect_ms = o->connect_ms;
     c->require_auth = o->require_auth;

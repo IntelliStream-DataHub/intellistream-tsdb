@@ -2,7 +2,7 @@
 """Insert benchmark: loads a RowBinary file into tsdbd, as `tsdbc-bench load`.
 
     python bench_insert.py FILE [--addr 127.0.0.1:7070] [--conns 4] [--batch 1000000]
-        [--compression 1] [--inflight 4]
+        [--compression -1] [--inflight 4]
 
 FILE holds rows of u32 series, i64 ts (ms), f32 value (16 bytes each), as
 `build/tsdb-bench --export FILE` writes them. It is split into contiguous

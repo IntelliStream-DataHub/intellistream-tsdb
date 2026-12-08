@@ -57,7 +57,7 @@
 //!   `TSDB_ERR_*` number. After an I/O or protocol error the client refuses
 //!   further calls: connect again.
 //! - **Speed.** Inserts are compressed with zstd for servers of protocol
-//!   version 3 or later ([`Client::set_compression`]; level 1 by default, 0
+//!   version 3 or later ([`Client::set_compression`]; level -1 by default, 0
 //!   turns it off). Many small inserts go faster sent without waiting for
 //!   each answer ([`Client::insert_series_async`], then [`Client::wait`]).
 //!

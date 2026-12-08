@@ -144,8 +144,8 @@ public class TsdbSinkConfig {
     public String deadLetterTopic = "";
 
     /** zstd level of packed inserts; 0 sends plain arrays. */
-    @FieldDoc(required = false, defaultValue = "1", help = "zstd level of packed inserts; 0 sends plain arrays")
-    public int compressionLevel = 1;
+    @FieldDoc(required = false, defaultValue = "-1", help = "zstd level of packed inserts; 0 sends plain arrays")
+    public int compressionLevel = -1;
 
     /** Bound of the series name cache, per connection. */
     @FieldDoc(required = false, defaultValue = "100000", help = "series names cached per connection (LRU)")
