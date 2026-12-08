@@ -4,7 +4,7 @@
  * docs/design-cluster-data.md §15.1, E47-E49, E58, PLAN.md D11-D13).
  *
  * Lifecycle in tsdbd --cluster (non-witness):
- *   1. Option parsing collects --disk PATH[:CLASS] (disks_parse_spec), --role both|compute|storage (disks_parse_role),
+ *   1. Option parsing collects --disk PATH[:CLASS] (disks_parse_spec), --role ROLES (composable compute/storage/coordinator),
  *      --allow-shared-device, and optionally --dir DIR (added as a disk using its DISK metadata class without /sys
  *      detection).
  *   2. disks_prepare() runs before tsdb_open() and cluster_start(): loads <state-dir>/DISKS, loads each disk's DISK
@@ -101,8 +101,6 @@ struct hbs_disks {
 
 /* Parse PATH[:nvme|ssd|hdd] into `out`. Returns 0, or -1 with message in `err`. */
 int disks_parse_spec(const char *arg, struct disk_spec *out, char *err, size_t errlen);
-/* Parse "both", "compute", or "storage" into `*role_out`. Returns 0 or -1. */
-int disks_parse_role(const char *arg, uint8_t *role_out);
 
 /* Phase 1 (before tsdb_open and cluster_start): load DISK files, check st_dev and missing stores. */
 int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen);

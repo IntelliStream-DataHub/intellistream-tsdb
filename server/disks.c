@@ -649,25 +649,6 @@ int disks_parse_spec(const char *arg, struct disk_spec *out, char *err, size_t e
     return 0;
 }
 
-int disks_parse_role(const char *arg, uint8_t *role_out)
-{
-    if (!arg || !role_out)
-        return -1;
-    if (strcmp(arg, "both") == 0) {
-        *role_out = META_ROLE_BOTH;
-        return 0;
-    }
-    if (strcmp(arg, "compute") == 0) {
-        *role_out = META_ROLE_COMPUTE;
-        return 0;
-    }
-    if (strcmp(arg, "storage") == 0) {
-        *role_out = META_ROLE_STORAGE;
-        return 0;
-    }
-    return -1;
-}
-
 /* ---------------------------------------------------------------- HBS_DISKS heartbeat section & metrics */
 
 static uint64_t sat_add64(uint64_t a, uint64_t b)

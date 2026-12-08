@@ -317,7 +317,7 @@ vol_status 1
 
 ### Adding a node
 
-Prepare and initialize the new server's disks with `tsdb disk init`, start `tsdbd --cluster` (with its `--state-dir` empty), and register it through any existing member with `tsdb cluster node add`. The Raft group keeps an odd number of voters up to `--voters` (`5` by default); additional nodes watch and automatically take a voter's place if a voter is lost. When `balance=on` (the default), the automatic balancer gradually spreads replicas and stripe positions onto the new node at `balance_mb_s` (`tsdb cluster balance PEER [--apply] --secret-file F` inspects or runs the plan manually).
+Prepare and initialize the new server's disks with `tsdb disk init`, start `tsdbd --cluster --role ...` (with its `--state-dir` empty), and register it through any existing member with `tsdb cluster node add`. The Raft group keeps an odd number of voters up to `--voters` (`5` by default); additional coordinator-eligible nodes watch and automatically take a voter's place if a voter is lost. When `balance=on` (the default), the automatic balancer gradually spreads replicas and stripe positions onto the new node at `balance_mb_s` (`tsdb cluster balance PEER [--apply] --secret-file F` inspects or runs the plan manually).
 
 <!-- runbook add-node -->
 ```sh

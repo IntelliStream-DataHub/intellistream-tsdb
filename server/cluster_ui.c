@@ -688,7 +688,7 @@ char *cluster_ui_render_json(size_t *len_out)
         const struct cluster_ui_member_hb *hm = hb_find_member(hb, m->id);
         struct cluster_build_info bi;
         int have_bi = cluster_member_build(m->id, &bi);
-        bool is_witness = !(m->flags & META_MF_VOLUMES_OK);
+        bool no_volumes = !(m->flags & META_MF_VOLUMES_OK);
         bool is_gw = cluster_member_is_gateway(m);
         bool is_voter = id_in_u32_list(m->id, cm.voters, cm.nvoters);
         bool is_learner = id_in_u32_list(m->id, cm.learners, cm.nlearners);
@@ -698,7 +698,7 @@ char *cluster_ui_render_json(size_t *len_out)
         jsb_add(&b, "{\"id\":%" PRIu32 ",\"state\":", m->id);
         jsb_str(&b, meta_member_state_name(m->state));
         jsb_lit(&b, ",\"role\":");
-        jsb_str(&b, is_witness ? "witness" : meta_role_name(m->role));
+        jsb_str(&b, no_volumes ? "coordinator" : meta_role_name(m->role));
         jsb_lit(&b, ",\"capability\":");
         jsb_str(&b, meta_cap_name(m->capability));
         jsb_add(&b, ",\"gateway\":%s,\"voter\":%s,\"learner\":%s,\"addr\":",

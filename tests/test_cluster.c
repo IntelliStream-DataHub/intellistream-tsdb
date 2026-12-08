@@ -49495,7 +49495,7 @@ static void scen_clusterui(void)
                 die("clusterui: node %d GET /api/cluster invalid JSON:\n%.600s", g, body ? body : "(null)");
             if (strstr(body, "\"hb_scope\":\"cluster\"") && strstr(body, "\"name\":\"uivol\"") &&
                 strstr(body, "\"have_usage\":true") && strstr(body, "\"role\":\"storage\"") &&
-                strstr(body, "\"role\":\"witness\"") && strstr(body, "\"role\":\"compute\"") &&
+                strstr(body, "\"role\":\"coordinator\"") && strstr(body, "\"role\":\"compute\"") &&
                 strstr(body, "\"class\":\"nvme\"") && strstr(body, "\"class\":\"hdd\"")) {
                 ready = 1;
                 break;
@@ -50069,6 +50069,8 @@ static void scen_coordinator(void)
     for (int tick = 0; tick < 15; tick++) {
         usleep(200000);
         int L = leader_of(1);
+        if (L < 0)
+            continue;
         struct view v;
         view(L, &v);
         int ncoord_v = (is_voter(&v, ids[3]) ? 1 : 0) + (is_voter(&v, ids[4]) ? 1 : 0) +
@@ -50079,6 +50081,162 @@ static void scen_coordinator(void)
         view_free(&v);
     }
     printf("  rack-diversity guard preserved 3 distinct racks (swapped rackA voter only, kept rackB & rackC voters)\n");
+    stop_all();
+
+    /* 5. Non-coordinator leader demotion + log checks: start 4 mixed voters (voter_replace_s = 3, init_voters = 3),
+     *    restart the Raft leader L as --role compute,storage (on Linux also with --listen 127.0.0.2 --advertise
+     *    127.0.0.1 --metrics-port auto --metrics-ui so the server stays loopback-only while exercising the non-127.0.0.1
+     *    bind-override note). Verify:
+     *      - L logs the startup voter-config warning (and on Linux the --metrics-ui defaulted-bind note),
+     *      - L automatically transfers Raft leadership off itself,
+     *      - spare node 3 replaces L in the Raft voter set after voter_replace_s. */
+    scenario("coordinator_demote");
+    fwd_on = 1;
+    strict_reads = 1;
+    init_voters = 3;
+    for (int i = 0; i < 4; i++)
+        start(i);
+    init_fast(0);
+    for (int i = 1; i < 4; i++)
+        node_add(0, i);
+    await_view(0, p_voters, &three, "coordinator_demote: 3 initial voters");
+
+    int L = -1;
+    for (uint64_t t0 = now_ms(); (L = leader_of(0)) < 0; usleep(100000))
+        if (now_ms() - t0 > 15000)
+            die("coordinator_demote: no Raft leader elected within 15 s");
+    int surv = (L == 0) ? 1 : 0;
+    stop(L, SIGTERM);
+#ifdef __linux__
+    xargs[L] =
+        "--role compute,storage --listen 127.0.0.2 --peer-listen 127.0.0.1 --advertise 127.0.0.1 --metrics-port auto --metrics-ui";
+#else
+    xargs[L] = "--role compute,storage";
+#endif
+    start(L);
+
+    for (uint64_t t0 = now_ms();; usleep(150000)) {
+        int have_warn = log_has(L, "started without the coordinator role (voter_ok=0) while still in the Raft voter config");
+#ifdef __linux__
+        int have_bind = log_has(L, "--metrics-ui defaulted bind to 127.0.0.1");
+#else
+        int have_bind = 1;
+#endif
+        if (have_warn && have_bind)
+            break;
+        if (now_ms() - t0 > 10000)
+            die("coordinator_demote: node %d did not log voter_ok=0 warning and --metrics-ui bind note", L);
+    }
+
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int curL = leader_of(surv);
+        if (curL >= 0) {
+            struct view v;
+            view(curL, &v);
+            int ok = (curL != L && voters(&v) == 3 && v.cfg.n == 3 && !raft_config_find(&v.cfg, ids[L]) &&
+                      is_voter(&v, ids[3]));
+            view_free(&v);
+            if (ok)
+                break;
+        }
+        if (now_ms() - t0 > 30000)
+            die("coordinator_demote: demoted leader %d was not transferred off and replaced by node 3 within 30 s", L);
+    }
+    printf("  demoted Raft leader logged voter_ok=0 warning + metrics bind note, transferred leadership, and was replaced\n");
+    stop_all();
+
+    /* 6. Flap gate & eligible-voter target under default --voters 5:
+     *    - Start 3 dedicated coordinators + 2 mixed voters (explicit --role compute,storage,coordinator) with
+     *      voter_replace_s = 8 and voters = 5 -> 5 voters.
+     *    - Briefly kill node 4 past node_timeout_ms (3 s) so it is marked DOWN and target dips from 5 to 3 while
+     *      voter_replace_s has not elapsed: healthy mixed voter 3 must NOT be churned out (flap gate).
+     *    - Restart node 4, then demote both mixed nodes 3 & 4 to non-voting compute,storage: eligible UP voters drops
+     *      from 5 to 3, target drops to 3, and both non-voting members are cleanly removed leaving 3/3 coordinators. */
+    scenario("coordinator_voters5");
+    fwd_on = 1;
+    strict_reads = 1;
+    init_voters = 5;
+    for (int i = 0; i < 3; i++) {
+        is_coord[i] = 1;
+        xargs[i] = "--peer-port 0";
+        start(i);
+    }
+    for (int i = 3; i < 5; i++) {
+        xargs[i] = "--role compute,storage,coordinator";
+        start(i);
+    }
+    init_cluster(0, 8);
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+    unsigned five = 5;
+    await_view(0, p_voters, &five, "coordinator_voters5: initial 5 voters (3 coords + 2 mixed)");
+
+    /* Flap gate check: kill node 4 until marked META_DOWN (target dips 5 -> 3), hold 2.5 s (< voter_replace_s = 8),
+     * and verify healthy mixed voter 3 stays in the voter set. */
+    stop(4, SIGKILL);
+    for (uint64_t t0 = now_ms();; usleep(150000)) {
+        int curL = leader_of(0);
+        if (curL >= 0) {
+            struct view v;
+            view(curL, &v);
+            const struct meta_member *m4 = meta_member(&v.m, ids[4]);
+            int is_down = (m4 && m4->state == META_DOWN);
+            view_free(&v);
+            if (is_down)
+                break;
+        }
+        if (now_ms() - t0 > 15000)
+            die("coordinator_voters5: killed node 4 was not marked DOWN within 15 s");
+    }
+    for (int tick = 0; tick < 12; tick++) {
+        usleep(200000);
+        int curL = leader_of(0);
+        if (curL < 0)
+            continue;
+        struct view v;
+        view(curL, &v);
+        if (voters(&v) != 5 || !is_voter(&v, ids[3]))
+            die("coordinator_voters5: transient flap of node 4 churned healthy mixed voter 3 (voters=%u v3=%d)",
+                voters(&v), is_voter(&v, ids[3]));
+        view_free(&v);
+    }
+    start(4);
+    for (uint64_t t0 = now_ms();; usleep(150000)) {
+        int curL = leader_of(0);
+        if (curL >= 0) {
+            struct view v;
+            view(curL, &v);
+            const struct meta_member *m4 = meta_member(&v.m, ids[4]);
+            int is_up = (m4 && m4->state == META_UP);
+            view_free(&v);
+            if (is_up)
+                break;
+        }
+        if (now_ms() - t0 > 15000)
+            die("coordinator_voters5: restarted node 4 did not return UP within 15 s");
+    }
+    printf("  flap gate kept all 5 voters intact while node 4 was transiently DOWN\n");
+
+    for (int i = 3; i < 5; i++) {
+        stop(i, SIGTERM);
+        xargs[i] = "--role compute,storage";
+        start(i);
+    }
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int curL = leader_of(0);
+        if (curL >= 0) {
+            struct view v;
+            view(curL, &v);
+            int ok = (voters(&v) == 3 && v.cfg.n == 3 && is_voter(&v, ids[0]) && is_voter(&v, ids[1]) &&
+                      is_voter(&v, ids[2]) && !raft_config_find(&v.cfg, ids[3]) && !raft_config_find(&v.cfg, ids[4]));
+            view_free(&v);
+            if (ok)
+                break;
+        }
+        if (now_ms() - t0 > 30000)
+            die("coordinator_voters5: Raft did not shrink to 3 dedicated coordinators {0,1,2} under voters=5");
+    }
+    printf("  under voters=5, 3 coordinators + 2 non-voting compute,storage nodes converged cleanly to 3/3 coordinator quorum\n");
 }
 
 int main(int argc, char **argv)

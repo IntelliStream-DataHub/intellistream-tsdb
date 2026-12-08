@@ -10119,7 +10119,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 close(wfd);
                 return 1;
             }
-            if (metrics_ui && !metrics_addr && strcmp(addr, "127.0.0.1") != 0 && strcmp(addr, "::1") != 0)
+            if (metrics_ui && !metrics_addr && strcmp(addr, "127.0.0.1") != 0 && strcmp(addr, "::1") != 0 &&
+                strcmp(addr, "localhost") != 0)
                 fprintf(stderr,
                         "tsdbd: metrics: --metrics-ui defaulted bind to 127.0.0.1 (pass --metrics-bind to expose remotely)\n");
             fprintf(stderr, "tsdbd: metrics on %s:%d%s\n", mbind, metrics_port, mc.ui_html ? " (UI enabled)" : "");
@@ -10480,7 +10481,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             return 1;
         }
         if (mfd >= 0) {
-            if (metrics_ui && !metrics_addr && strcmp(addr, "127.0.0.1") != 0 && strcmp(addr, "::1") != 0)
+            if (metrics_ui && !metrics_addr && strcmp(addr, "127.0.0.1") != 0 && strcmp(addr, "::1") != 0 &&
+                strcmp(addr, "localhost") != 0)
                 fprintf(stderr,
                         "tsdbd: metrics: --metrics-ui defaulted bind to 127.0.0.1 (pass --metrics-bind to expose remotely)\n");
             fprintf(stderr, "tsdbd: metrics on %s:%d%s\n", mbind, metrics_port, mc.ui_html ? " (UI enabled)" : "");

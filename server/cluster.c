@@ -67,10 +67,17 @@
  * rid, start} to the Raft leader, which proposes a conditional VOLUME_LEADER once every fresh member answered or after
  * 500 ms with one answer (promo_step). These frames ride on version 6 (s2b's bump), not on a version of their own.
  *
- * Voters (§2.2), on the leader once a second while no configuration change is in flight: promote a caught-up learner;
- * else, while fewer voters than meta_voter_target have been heard within voter_replace_s, add an up non-voter as a
- * learner (another rack first); else remove a voter unheard for voter_replace_s while there are more voters than the
- * target; a learner unheard that long goes too. Never itself.
+ * Voters (§2.2), on the leader once a second while no configuration change is in flight: if the leader itself was
+ * started without the coordinator role (C.no_vote), transfer leadership to a healthy voter_ok peer (rate-limited to
+ * once per second; until voter_replace_s removes it, a demoted voter may still campaign and hand off again). Target
+ * size is meta_voter_target over eligible (voter_ok) UP members when at least 3 exist (else all UP members so a 2+1
+ * cluster with a disk-full non-voter keeps 2 voters). Promote a caught-up learner; else, while fewer voters than
+ * target have been heard within voter_replace_s, add an eligible up non-voter as a learner (distinct rack, then power
+ * feed, then dedicated coordinator); else gracefully swap in a dedicated coordinator when replacing a data-plane voter
+ * preserves rack/feed diversity; else remove a voter unheard for voter_replace_s while voters > target, or remove a
+ * healthy data-plane voter after a swap-in (strictly gated on voters == target + 1 and all current voters UP and
+ * freshly heard so transient member flaps never churn healthy voters); a learner unheard for voter_replace_s goes too.
+ * Never removes itself.
  *
  * Frames: [u32 len][u8 type][payload], len counting the type and the payload, at most FRAME_MAX (HS_FRAME_MAX before
  * AUTH). Little endian. The dialer sends HELLO{magic, version, its node id (0: the CLI or a server in no cluster),
@@ -9816,14 +9823,30 @@ static void manage_voters(uint64_t now)
 {
     if (raft_get_config_index(C.r) > raft_get_applied(C.r))
         return; /* one change at a time */
+    if (C.no_vote && (!g_swap_xfer_ns || since(now, g_swap_xfer_ns) >= 1000 * MS)) {
+        uint32_t to = 0;
+        if (cl_raft_transfer_best(now, &to) == 0) {
+            g_swap_xfer_ns = now;
+            say("transfers leadership off non-coordinator leader to voter %" PRIu32, to);
+            return;
+        }
+    }
     const struct meta_settings *s = settings();
     raft_config cfg = *raft_get_config(C.r);
     uint64_t to = (uint64_t)s->node_timeout_ms * MS, rep = (uint64_t)s->voter_replace_s * 1000 * MS;
     uint64_t lead = since(now, C.leader_since);
-    uint32_t up = 0;
-    for (uint32_t i = 0; i < C.sm.nmembers; i++)
-        up += C.sm.members[i].state == META_UP;
-    uint32_t target = meta_voter_target(s, up);
+    uint32_t up = 0, up_elig = 0;
+    for (uint32_t i = 0; i < C.sm.nmembers; i++) {
+        const struct meta_member *m = &C.sm.members[i];
+        if (m->state != META_UP)
+            continue;
+        up++;
+        const struct heard *mh = heard_get(m->id);
+        if ((m->flags & META_MF_VOTER_OK) && !(mh && mh->have_flags && !(mh->flags & META_MF_VOTER_OK)) &&
+            !(mh && mh->core_dropped))
+            up_elig++;
+    }
+    uint32_t target = meta_voter_target(s, up_elig >= 3 ? up_elig : up);
     raft_index commit = raft_get_commit(C.r);
     unsigned voters = 0, alive = 0, learners = 0;
     for (unsigned i = 0; i < cfg.n; i++) {
@@ -9959,24 +9982,30 @@ static void manage_voters(uint64_t now)
             }
             return;
         }
-        if (alive > target) {
-            /* All voters are healthy after a dedicated-coordinator swap-in: remove a data-plane voter that preserves
-             * maximum (distinct racks, distinct power feeds) across the remaining voters; if only removing the leader
-             * preserves maximum diversity, transfer leadership to a healthy dedicated coordinator first. */
+        if (alive > target && voters == target + 1) {
+            /* All voters are healthy after a dedicated-coordinator swap-in (voters == target + 1): remove a
+             * data-plane voter that preserves maximum (distinct racks, distinct power feeds) across the remaining
+             * voters; if only removing the leader preserves maximum diversity, transfer leadership to a healthy
+             * dedicated coordinator first. Require every current voter to be UP and freshly heard so transient
+             * member flaps never churn healthy voters. */
             uint32_t vids[RAFT_MEMBERS_MAX];
             unsigned nv = 0;
-            int has_healthy_coord = 0;
+            int has_healthy_coord = 0, all_voters_up = 1;
             for (unsigned i = 0; i < cfg.n; i++) {
                 if (cfg.m[i].learner)
                     continue;
-                vids[nv++] = cfg.m[i].id;
-                if (!voter_gone(cfg.m[i].id, now, rep, lead)) {
-                    const struct meta_member *v = meta_member(&C.sm, cfg.m[i].id);
-                    if (v && !(v->flags & META_MF_VOLUMES_OK))
-                        has_healthy_coord = 1;
+                uint32_t vid = cfg.m[i].id;
+                vids[nv++] = vid;
+                const struct meta_member *v = meta_member(&C.sm, vid);
+                if (!v || v->state != META_UP || voter_gone(vid, now, rep, lead) ||
+                    (vid != C.id && !heard_fresh(vid, now))) {
+                    all_voters_up = 0;
+                    continue;
                 }
+                if (!(v->flags & META_MF_VOLUMES_OK))
+                    has_healthy_coord = 1;
             }
-            if (has_healthy_coord && nv > 1) {
+            if (all_voters_up && has_healthy_coord && nv > 1) {
                 int best_data_div = -1;
                 int best_nonldr_div = -1;
                 uint32_t victim = 0;
@@ -12990,12 +13019,15 @@ int cluster_start(const struct cluster_cfg *cfg)
     if (C.have_node) {
         fprintf(stderr, "tsdbd: cluster: node %" PRIu32 ", incarnation %" PRIu64 ", %s\n", C.id, C.incarnation,
                 C.r ? "in the metadata group" : "following a watch stream");
-        if (C.no_vote && C.r && raft_config_find(raft_get_config(C.r), C.id))
-            fprintf(stderr,
-                    "tsdbd: cluster: warning: node %" PRIu32
-                    " started without the coordinator role (voter_ok=0) while still in the Raft voter config; "
-                    "add ',coordinator' to --role if this node should keep voting\n",
-                    C.id);
+        if (C.no_vote && C.r) {
+            const raft_member *rm = raft_config_find(raft_get_config(C.r), C.id);
+            if (rm && !rm->learner)
+                fprintf(stderr,
+                        "tsdbd: cluster: warning: node %" PRIu32
+                        " started without the coordinator role (voter_ok=0) while still in the Raft voter config; "
+                        "add ',coordinator' to --role if this node should keep voting\n",
+                        C.id);
+        }
     } else
         fprintf(stderr, "tsdbd: cluster: in no cluster yet (tsdb cluster init, or node add from a member)\n");
     if (dw_start() != 0) {
@@ -13233,7 +13265,8 @@ int cl_raft_transfer_best(uint64_t now, uint32_t *to_out)
         uint32_t vid = (uint32_t)cfg->m[i].id;
         const struct meta_member *mb = meta_member(&C.sm, vid);
         const struct heard *vh = heard_get(vid);
-        if (!mb || mb->state != META_UP || !(mb->flags & META_MF_VOTER_OK) || (vh && vh->core_dropped) ||
+        if (!mb || mb->state != META_UP || !(mb->flags & META_MF_VOTER_OK) ||
+            (vh && vh->have_flags && !(vh->flags & META_MF_VOTER_OK)) || (vh && vh->core_dropped) ||
             !heard_fresh(vid, now))
             continue;
         if (!best || pr.match > best_match || (pr.match == best_match && cfg->m[i].id < best)) {
