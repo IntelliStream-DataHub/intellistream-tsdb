@@ -48746,6 +48746,29 @@ static void sgw_kill_safe(pid_t pid, int sig)
         kill(pid, sig);
 }
 
+static int peer_link_count(int srv, const char *kind)
+{
+    struct view v;
+    view(srv, &v);
+    char pat[64];
+    snprintf(pat, sizeof pat, "peer links %s: none ", kind);
+    const char *p = strstr(v.st.links, pat);
+    int cnt = p ? atoi(p + strlen(pat)) : 0;
+    view_free(&v);
+    return cnt;
+}
+
+static void peer_link_await(int srv, const char *kind, int want)
+{
+    int got = -1;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(100000)) {
+        got = peer_link_count(srv, kind);
+        if (got == want)
+            return;
+    }
+    die("server %d peer links %s: got %d (want %d)", srv, kind, got, want);
+}
+
 /* storagegw: --role compute and --role both act as client gateways (client listener, forwarding links, listed in
  * TOPOLOGY); --role storage serves internal cluster traffic only (no client port, addr HOST:0, no FWD/FWDQ links,
  * excluded from TOPOLOGY alongside witnesses). Also tests dynamic role transition storage -> both -> storage. */
@@ -48877,6 +48900,31 @@ static void scen_storagegw(void)
             die("storagegw: storage node %d unexpectedly opened forwarding links", s);
     }
     printf("  forwarding links connect gateways (both <-> compute) only; 0 links to storage or witness\n");
+
+    /* 2b. Role-aware chunk peerlink mesh (P0.3): before any EC volume exists,
+     *     - witness (4) is never dialed (0 chunk/chunkb/chunkr links),
+     *     - compute-only node (1) is never dialed by anyone (only dials storage-capable {0,2,3} => 3 links),
+     *     - storage-only nodes (2, 3) do not dial unrelated peers (only accept from {0,1} => 2 links),
+     *     - both-role node (0) dials storage-capable {2,3} and accepts from {1} => 3 links. */
+    {
+        static const char *ckinds[3] = {"chunk", "chunkb", "chunkr"};
+        static const int cwant[5] = {3, 3, 2, 2, 0};
+        for (int n = 0; n < 5; n++) {
+            for (int k = 0; k < 3; k++)
+                peer_link_await(n, ckinds[k], cwant[n]);
+        }
+        /* Brief settle window to catch any stray/late dials to compute (1) or witness (4). */
+        usleep(400000);
+        for (int n = 0; n < 5; n++) {
+            for (int k = 0; k < 3; k++) {
+                int got = peer_link_count(n, ckinds[k]);
+                if (got != cwant[n])
+                    die("storagegw: node %d peer links %s=%d (want %d: role-aware chunk mesh)", n, ckinds[k], got,
+                        cwant[n]);
+            }
+        }
+        printf("  role-aware chunk mesh: 0 links to witness, 0 inbound to compute, exact storage links (3/3/2/2/0)\n");
+    }
 
     /* 3. TOPOLOGY on both gateways lists ONLY gateway nodes {0, 1} (excludes storage 2, 3 and witness 4). */
     for (int g = 0; g < 2; g++) {
@@ -49837,6 +49885,28 @@ static void scen_coordinator(void)
     }
 #endif
     printf("  3 dedicated coordinators hold Raft quorum (0 client listeners); compute,storage and storage have voter_ok=0\n");
+
+    /* 2b. Role-aware chunk peerlink mesh (P0.3): coordinators {0,1,2} have 0 chunk links; compute-only node 3 is never
+     *     dialed (2 outbound to storage-capable {4,5}); node 4 (both) dials {5} and accepts from {3} (2); storage-only
+     *     node 5 dials 0 and accepts from {3,4} (2). */
+    {
+        static const char *ckinds[3] = {"chunk", "chunkb", "chunkr"};
+        static const int cwant[6] = {0, 0, 0, 2, 2, 2};
+        for (int n = 0; n < 6; n++) {
+            for (int k = 0; k < 3; k++)
+                peer_link_await(n, ckinds[k], cwant[n]);
+        }
+        usleep(400000);
+        for (int n = 0; n < 6; n++) {
+            for (int k = 0; k < 3; k++) {
+                int got = peer_link_count(n, ckinds[k]);
+                if (got != cwant[n])
+                    die("coordinator: node %d peer links %s=%d (want %d: no chunk links to coordinators or compute)", n,
+                        ckinds[k], got, cwant[n]);
+            }
+        }
+        printf("  role-aware chunk mesh: coordinators 0 chunk links, compute/both/storage exact 2/2/2\n");
+    }
 
     /* Create a replicas=2 volume (must land on gateways {3, 4}), verify TOPOLOGY excludes coordinators & storage-only,
      * and verify reads/writes work via both gateways. */

@@ -729,6 +729,37 @@ static void test_pool(void)
         CHECK(st.free == st.slots && st.conns == 0);
         plr_pool_close(p);
     }
+    /* PLR_POOL_CFG_DEFAULT (64 MiB, 32 KiB x 12/4/16 = 1 MiB/QP) must yield 64 QPs per design-rdma.md;
+     * verify both the default geometry and runtime capacity inside a 4 MiB slice (fits 8 MiB RLIMIT_MEMLOCK). */
+    {
+        struct plr_pool_cfg d = PLR_POOL_CFG_DEFAULT;
+        size_t per_qp = (size_t)d.slot * ((size_t)d.data_slots + d.ctl_slots + d.send_slots);
+        CHECK(per_qp == ((size_t)1 << 20));
+        CHECK(d.pool_bytes / per_qp == 64);
+        d.pool_bytes = (size_t)4 << 20;
+        d.rnr_retry = 0;
+        struct plr_pool *dp = plr_pool_open(&pfk_ops, &d, err, sizeof err);
+        CHECK(dp != NULL);
+        if (dp) {
+            struct plr_conn *cs[4];
+            int opened = 0;
+            for (int i = 0; i < 4; i++) {
+                cs[i] = plr_conn_new(dp, err, sizeof err);
+                if (!cs[i])
+                    break;
+                opened++;
+            }
+            CHECK(opened == 4);
+            struct plr_conn *extra = plr_conn_new(dp, err, sizeof err);
+            CHECK(extra == NULL);
+            for (int i = 0; i < opened; i++)
+                plr_conn_free(cs[i]);
+            struct plr_pool_stats st;
+            plr_pool_stats(dp, &st);
+            CHECK(st.free == st.slots && st.conns == 0);
+            plr_pool_close(dp);
+        }
+    }
     CHECK(pfk_live_qps(f) == 0 && atomic_load(&f->violations) == 0);
     pfk_free(f);
 }

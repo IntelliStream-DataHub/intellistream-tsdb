@@ -368,19 +368,118 @@ static void report_up(struct chunksrv *cs)
 #endif
 }
 
+static bool member_in_vol_stripe(const struct cluster_copy_vol *v, uint32_t id)
+{
+    if (!v || v->nstripe == 0)
+        return false;
+    uint32_t ns = v->nstripe < META_STRIPE_MAX ? v->nstripe : META_STRIPE_MAX;
+    for (uint32_t p = 0; p < ns; p++) {
+        if (v->stripe[p] == id || v->stripe_pos[p].prev == id)
+            return true;
+    }
+    return false;
+}
+
+static bool member_in_vol_log(const struct cluster_copy_vol *v, uint32_t id)
+{
+    if (!v)
+        return false;
+    if (v->leader == id)
+        return true;
+    uint32_t nr = v->nrep < META_REPLICAS_MAX ? v->nrep : META_REPLICAS_MAX;
+    for (uint32_t r = 0; r < nr; r++) {
+        if (v->rep[r].node == id)
+            return true;
+    }
+    return false;
+}
+
+static bool member_holds_any_stripe(const struct cluster_copy *c, uint32_t id)
+{
+    for (uint32_t i = 0; i < c->nvolumes; i++) {
+        if (member_in_vol_stripe(&c->volumes[i], id))
+            return true;
+    }
+    return false;
+}
+
+/* True if peer `m` can serve chunks (storage-capable or currently holding an EC stripe position).
+ * Coordinators/witnesses (META_MF_VOLUMES_OK == 0), compute-only gateways (META_ROLE_COMPUTE), and newly added
+ * members that have not yet committed disks/role via their first HBS_DISKS heartbeat (ndisks == 0) are not
+ * dialed unless they already hold an EC stripe position. */
+static bool peer_serves_chunks(const struct cluster_copy *c, const struct cluster_copy_member *m)
+{
+    if (!m || !(m->flags & META_MF_VOLUMES_OK))
+        return false;
+    if (member_holds_any_stripe(c, m->id))
+        return true;
+    if (m->role == META_ROLE_COMPUTE)
+        return false;
+    if (m->ndisks == 0)
+        return false;
+    if (m->capability & META_CAP_STORAGE)
+        return true;
+    uint32_t nd = m->ndisks < META_DISKS_MAX ? m->ndisks : META_DISKS_MAX;
+    for (uint32_t i = 0; i < nd; i++) {
+        if ((m->disks[i].uses & META_DISK_USE_CHUNK) && m->disks[i].state < META_STORE_DESTROYED)
+            return true;
+    }
+    return false;
+}
+
+/* True if `self` holds a stripe position (active or prev) of any EC volume where `peer_id` is either another
+ * stripe holder (sfill/sreconcile rebuild reads over PL_KIND_CHUNKR) or a log replica / leader (CS_OP_OBJLIST,
+ * CS_OP_REOPEN, CS_OP_GCPENDING, CS_OP_DAMAGED over PL_KIND_CHUNK). */
+static bool shared_ec_vol_peer(const struct cluster_copy *c, uint32_t self, uint32_t peer_id)
+{
+    for (uint32_t i = 0; i < c->nvolumes; i++) {
+        const struct cluster_copy_vol *v = &c->volumes[i];
+        if (v->nstripe == 0)
+            continue;
+        if (member_in_vol_stripe(v, self) && (member_in_vol_stripe(v, peer_id) || member_in_vol_log(v, peer_id)))
+            return true;
+    }
+    return false;
+}
+
+static bool should_dial_peer(const struct cluster_copy *c, uint32_t self, const struct cluster_copy_member *me,
+                             bool self_has_stripe, const struct cluster_copy_member *m)
+{
+    if (!m || m->id == self || m->state >= META_DESTROYED || !(m->flags & META_MF_VOLUMES_OK))
+        return false;
+    /* Wait until this member's own disks/declared role have committed via HBS_DISKS before dialing storage peers,
+     * so a newly added --role storage node does not transiently dial sibling storage nodes while its initial record
+     * still reads META_ROLE_BOTH. */
+    if (!me || (me->ndisks == 0 && !self_has_stripe))
+        return false;
+    /* Pure --role storage nodes hold no log replicas and never lead volumes: they only need outbound chunk links
+     * to peers of EC volumes whose stripe positions they hold (stripe mates + volume leader/log replicas). */
+    if (me->role == META_ROLE_STORAGE)
+        return self_has_stripe && shared_ec_vol_peer(c, self, m->id);
+    /* Compute and both-role nodes dial storage-capable peers (puts/reads/GC/repair/salvage/restore) plus any
+     * log replica/leader of an EC volume whose stripe position `self` holds. */
+    if (peer_serves_chunks(c, m))
+        return true;
+    return self_has_stripe && shared_ec_vol_peer(c, self, m->id);
+}
+
 static void set_peers(struct chunksrv *cs, const struct cluster_copy *c, uint32_t self)
 {
+    const struct cluster_copy_member *me = cluster_copy_member(c, self);
+    bool self_has_stripe = member_holds_any_stripe(c, self);
     uint32_t *keep = calloc(c->nmembers ? c->nmembers : 1, sizeof *keep);
     size_t nk = 0;
     for (uint32_t i = 0; i < c->nmembers; i++) {
         const struct cluster_copy_member *m = &c->members[i];
         /* R9 (D2): OUT is reversible (a returning member keeps its node id and reconnects), while DESTROYED is final;
-         * only DESTROYED or removed members are retired via chunksrv_keep_peers. */
+         * only DESTROYED or removed members are retired via chunksrv_keep_peers. Peers skipped by should_dial_peer
+         * are never inserted into cs->peers, so keeping live ids in `keep` allows dialing them later if their role,
+         * disks, or EC volume placement changes without permanently retiring them. */
         if (m->id == self || m->state >= META_DESTROYED)
             continue;
         if (keep)
             keep[nk++] = m->id;
-        if (m->peer[0])
+        if (m->peer[0] && should_dial_peer(c, self, me, self_has_stripe, m))
             chunksrv_set_peer(cs, m->id, m->peer); /* a failure is tried again at the next build */
     }
     if (keep) /* members that left (or are gone from the copy): their links stop redialing */

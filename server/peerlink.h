@@ -117,7 +117,7 @@ enum {
 
 #define PL_USER_TYPE_MAX 0x6f
 #define PL_FRAME_MAX (8u << 20)       /* a payload, raw */
-#define PL_BULK_CHUNK (256u << 10)    /* default chunk of a file */
+#define PL_BULK_CHUNK (512u << 10)    /* default chunk of a resumable file (1 MiB for PL_JOB_NO_RESUME) */
 #define PL_META_MAX 4096              /* the opaque meta of a bulk file */
 #define PL_QUEUE_BYTES (8u << 20)     /* default queue bound per link */
 /* The bulk rate is a node-wide cap per kind: every bulk link of one kind shares a token bucket, and each kind has its
@@ -208,7 +208,7 @@ struct pl_cfg {
      * frame queued or still wholly in the write buffer, or its deadline passed in the queue): that is definite. Once
      * per tracked frame, on the link's thread, with the connection number it was queued on; must not block. */
     void (*on_sent)(void *arg, struct plink *l, uint64_t token, uint64_t gen, int written);
-    int sock_buf; /* tests: SO_SNDBUF and SO_RCVBUF of every connection (0: the kernel's) */
+    int sock_buf; /* SO_SNDBUF and SO_RCVBUF of every connection (0: OS default / TCP autotuning) */
     int check;    /* the frame check level this end asks for (PL_CHECK_* of plcheck.h; 0: PL_CHECK_NONE); a link runs
                    * at the stronger of its two ends' */
     int has_rdma; /* 1: use `rdma` below instead of the process-wide peerlink_set_rdma() config */

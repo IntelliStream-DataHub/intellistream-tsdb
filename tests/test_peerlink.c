@@ -3685,6 +3685,277 @@ static void test_fwdstream(void)
     fwd_free(B);
 }
 
+struct fsh_peer_state {
+    struct fwd *f;
+    uint32_t id;
+    uint32_t pad_;
+    _Atomic int reqs;
+    _Atomic int qreqs;
+    _Atomic int qchunks_err;
+    _Atomic int active_streams;
+};
+
+struct fsh_stream_arg {
+    struct fsh_peer_state *ps;
+    struct fwd_from from;
+    uint64_t frame_id;
+    int nchunks;
+};
+
+static void *fsh_stream_thr(void *arg)
+{
+    struct fsh_stream_arg *a = arg;
+    for (int i = 0; i < a->nchunks; i++) {
+        uint8_t buf[64];
+        memset(buf, 0, sizeof buf);
+        buf[0] = (uint8_t)a->ps->id;
+        buf[1] = (uint8_t)i;
+        buf[2] = (uint8_t)(a->frame_id & 0xffu);
+        int rc = fwd_chunk(a->ps->f, &a->from, a->frame_id, buf, sizeof buf, i == a->nchunks - 1, 5000);
+        if (rc != FWD_OK) {
+            atomic_fetch_add(&a->ps->qchunks_err, 1);
+            break;
+        }
+    }
+    atomic_fetch_sub(&a->ps->active_streams, 1);
+    free(a);
+    return NULL;
+}
+
+static void fsh_peer_ev(void *arg, const struct fwd_ev *ev)
+{
+    struct fsh_peer_state *ps = arg;
+    if (ev->type != FWD_EV_REQUEST)
+        return;
+    if (ev->kind == PL_KIND_FWD) {
+        atomic_fetch_add(&ps->reqs, 1);
+        (void)fwd_reply(ps->f, &ev->from, ev->frame_id, ev->p, ev->n);
+        return;
+    }
+    if (ev->kind == PL_KIND_FWDQ) {
+        atomic_fetch_add(&ps->qreqs, 1);
+        struct fsh_stream_arg *a = calloc(1, sizeof *a);
+        if (!a)
+            abort();
+        a->ps = ps;
+        a->from = ev->from;
+        a->frame_id = ev->frame_id;
+        a->nchunks = 10; /* > credit(4): forces fwd_credit grants mid-stream */
+        atomic_fetch_add(&ps->active_streams, 1);
+        pthread_t th;
+        if (pthread_create(&th, NULL, fsh_stream_thr, a) == 0)
+            pthread_detach(th);
+        else {
+            atomic_fetch_sub(&ps->active_streams, 1);
+            atomic_fetch_add(&ps->qchunks_err, 1);
+            free(a);
+        }
+    }
+}
+
+struct fsh_hub_state {
+    struct fwd *f;
+    pthread_mutex_t mu;
+    int reps[4];
+    int qchunks[4][8];      /* next expected chunk index per (peer_idx, stream_idx) */
+    int qdone[4];           /* completed streams per peer_idx */
+    int order_bad;
+    int lost;
+    int timeouts;
+};
+
+static void fsh_hub_ev(void *arg, const struct fwd_ev *ev)
+{
+    struct fsh_hub_state *hs = arg;
+    if (ev->type == FWD_EV_LOST) {
+        pthread_mutex_lock(&hs->mu);
+        hs->lost++;
+        pthread_mutex_unlock(&hs->mu);
+        return;
+    }
+    if (ev->type == FWD_EV_TIMEOUT) {
+        pthread_mutex_lock(&hs->mu);
+        hs->timeouts++;
+        pthread_mutex_unlock(&hs->mu);
+        return;
+    }
+    if (ev->type == FWD_EV_REPLY) {
+        uint32_t pi = ev->peer - 2;
+        pthread_mutex_lock(&hs->mu);
+        if (pi < 4 && ev->n >= 8) {
+            uint64_t got = 0;
+            memcpy(&got, ev->p, 8);
+            if (got != ev->frame_id)
+                hs->order_bad++;
+            hs->reps[pi]++;
+        } else {
+            hs->order_bad++;
+        }
+        pthread_mutex_unlock(&hs->mu);
+        return;
+    }
+    if (ev->type == FWD_EV_CHUNK) {
+        uint32_t pi = ev->peer - 2;
+        uint32_t si = (uint32_t)((ev->frame_id - 100000) % 8);
+        int grant = 0;
+        pthread_mutex_lock(&hs->mu);
+        if (pi < 4 && si < 8 && ev->n == 64 && ev->p[0] == (uint8_t)ev->peer &&
+            ev->p[2] == (uint8_t)(ev->frame_id & 0xffu)) {
+            int exp = hs->qchunks[pi][si];
+            if (ev->p[1] != (uint8_t)exp)
+                hs->order_bad++;
+            hs->qchunks[pi][si] = exp + 1;
+            if (ev->last) {
+                if (exp + 1 != 10)
+                    hs->order_bad++;
+                hs->qdone[pi]++;
+            } else {
+                grant = 1;
+            }
+        } else {
+            hs->order_bad++;
+        }
+        pthread_mutex_unlock(&hs->mu);
+        if (grant)
+            (void)fwd_credit(hs->f, ev->peer, ev->frame_id, 1);
+    }
+}
+
+struct fsh_sender_arg {
+    struct fwd *hub;
+    uint32_t peer;
+    int nreq;
+    int nstrm;
+    int err;
+};
+
+static void *fsh_sender_thr(void *arg)
+{
+    struct fsh_sender_arg *a = arg;
+    uint32_t pi = a->peer - 2;
+    uint8_t payload[1024];
+    for (int i = 0; i < a->nreq; i++) {
+        uint64_t fid = (uint64_t)(pi + 1) * 10000ull + (uint64_t)i;
+        memcpy(payload, &fid, 8);
+        memset(payload + 8, (int)(pi + i), sizeof payload - 8);
+        struct fwd_msg m = {PL_KIND_FWD, payload, sizeof payload};
+        int rc = FWD_E_FULL;
+        for (int tries = 0; tries < 500 && rc == FWD_E_FULL; tries++) {
+            rc = fwd_send(a->hub, a->peer, &m, fid, 0);
+            if (rc == FWD_E_FULL)
+                usleep(2000);
+        }
+        if (rc != FWD_OK)
+            a->err++;
+    }
+    for (int s = 0; s < a->nstrm; s++) {
+        uint64_t fid = 100000ull + (uint64_t)pi * 8ull + (uint64_t)s;
+        struct fwd_msg mq = {PL_KIND_FWDQ, "q", 1};
+        if (fwd_send(a->hub, a->peer, &mq, fid, 0) != FWD_OK)
+            a->err++;
+    }
+    return NULL;
+}
+
+/* Multi-shard fwd dispatcher & sharded tables: 1 hub (4 dispatchers) <-> 4 peers (2 dispatchers each) exchanging
+ * concurrent FWD requests and FWDQ multi-chunk streams with inbox backpressure, verifying strict per-frame ordering,
+ * credit accounting, zero lost frames, and clean shutdown under ASan/TSan. */
+static void test_fwdshard(void)
+{
+    enum { NPEERS = 4, NREQ = 80, NSTRM = 4 };
+    struct fsh_hub_state hs;
+    memset(&hs, 0, sizeof hs);
+    pthread_mutex_init(&hs.mu, NULL);
+    struct fwd_cfg hc = {.secret = SECRET, .secret_len = 32, .arg = &hs, .on_event = fsh_hub_ev,
+                         .inbox_bytes = 64 << 10, .credit = 4, .ping_ms = 100, .dead_ms = 2000,
+                         .backoff_min_ms = 20, .backoff_max_ms = 200, .dispatchers = 4};
+    hc.self.id = 1;
+    memset(hc.self.uuid, g_uuid_byte, 16);
+    memset(hc.self.ident, 0xC1, 16);
+    struct fwd *hub = fwd_new(&hc);
+    CHECK(hub != NULL);
+    if (!hub) {
+        pthread_mutex_destroy(&hs.mu);
+        return;
+    }
+    CHECK(fwd_dispatchers(hub) == 4);
+    hs.f = hub;
+    int hport = peerlink_listen(fwd_peerlink(hub), 0);
+    CHECK(hport > 0);
+
+    struct fsh_peer_state ps[NPEERS];
+    memset(ps, 0, sizeof ps);
+    struct fwd_member hm[NPEERS];
+    memset(hm, 0, sizeof hm);
+    struct fwd_member pm = {.id = 1};
+    snprintf(pm.peer, sizeof pm.peer, "127.0.0.1:%d", hport);
+    for (int i = 0; i < NPEERS; i++) {
+        ps[i].id = (uint32_t)(i + 2);
+        struct fwd_cfg pc = {.secret = SECRET, .secret_len = 32, .arg = &ps[i], .on_event = fsh_peer_ev,
+                             .inbox_bytes = 64 << 10, .credit = 4, .ping_ms = 100, .dead_ms = 2000,
+                             .backoff_min_ms = 20, .backoff_max_ms = 200, .dispatchers = 2};
+        pc.self.id = ps[i].id;
+        memset(pc.self.uuid, g_uuid_byte, 16);
+        memset(pc.self.ident, 0xC2 + i, 16);
+        ps[i].f = fwd_new(&pc);
+        CHECK(ps[i].f != NULL && fwd_dispatchers(ps[i].f) == 2);
+        int pport = ps[i].f ? peerlink_listen(fwd_peerlink(ps[i].f), 0) : -1;
+        CHECK(pport > 0);
+        hm[i].id = ps[i].id;
+        snprintf(hm[i].peer, sizeof hm[i].peer, "127.0.0.1:%d", pport);
+        if (ps[i].f)
+            fwd_set_members(ps[i].f, &pm, 1);
+    }
+    fwd_set_members(hub, hm, NPEERS);
+    for (int i = 0; i < NPEERS; i++) {
+        CHECK(WAIT_FOR(fwd_link_up(hub, ps[i].id, PL_KIND_FWD) && fwd_link_up(hub, ps[i].id, PL_KIND_FWDQ), 5000));
+    }
+
+    pthread_t th[NPEERS];
+    struct fsh_sender_arg sa[NPEERS];
+    for (int i = 0; i < NPEERS; i++) {
+        sa[i] = (struct fsh_sender_arg){.hub = hub, .peer = ps[i].id, .nreq = NREQ, .nstrm = NSTRM};
+        CHECK(pthread_create(&th[i], NULL, fsh_sender_thr, &sa[i]) == 0);
+    }
+    for (int i = 0; i < NPEERS; i++)
+        pthread_join(th[i], NULL);
+
+    int ok = WAIT_FOR(({
+        int done = 1;
+        pthread_mutex_lock(&hs.mu);
+        for (int i = 0; i < NPEERS; i++)
+            if (hs.reps[i] < NREQ || hs.qdone[i] < NSTRM)
+                done = 0;
+        pthread_mutex_unlock(&hs.mu);
+        done;
+    }), 15000);
+
+    int send_errs = 0, chunk_errs = 0, tot_reps = 0, tot_qdone = 0;
+    for (int i = 0; i < NPEERS; i++) {
+        send_errs += sa[i].err;
+        chunk_errs += atomic_load(&ps[i].qchunks_err);
+    }
+    pthread_mutex_lock(&hs.mu);
+    for (int i = 0; i < NPEERS; i++) {
+        tot_reps += hs.reps[i];
+        tot_qdone += hs.qdone[i];
+    }
+    int order_bad = hs.order_bad, lost = hs.lost, timeouts = hs.timeouts;
+    pthread_mutex_unlock(&hs.mu);
+
+    printf("  fwdshard: 4 dispatchers x 4 peers: %d/%d replies, %d/%d streams, order_bad %d, lost %d, send_err %d, chunk_err %d\n",
+           tot_reps, NPEERS * NREQ, tot_qdone, NPEERS * NSTRM, order_bad, lost, send_errs, chunk_errs);
+    CHECK(ok && tot_reps == NPEERS * NREQ && tot_qdone == NPEERS * NSTRM);
+    CHECK(order_bad == 0 && lost == 0 && timeouts == 0 && send_errs == 0 && chunk_errs == 0);
+
+    for (int i = 0; i < NPEERS; i++)
+        CHECK(WAIT_FOR(atomic_load(&ps[i].active_streams) == 0, 5000));
+    for (int i = 0; i < NPEERS; i++)
+        fwd_free(ps[i].f);
+    fwd_free(hub);
+    pthread_mutex_destroy(&hs.mu);
+}
+
 /* Small frames taken into the write buffer behind a receiver that stopped reading, none of whose bytes went: at the
  * cut they are NEVER_WRITTEN, like the queued ones (test_written covers those and the partly written) */
 static void test_wbcut(void)
@@ -4374,7 +4645,7 @@ int main(int argc, char **argv)
         {"throttle", test_throttle}, {"kindrate", test_kindrate}, {"badchunk", test_badchunk}, {"replace", test_replace}, {"freehs", test_freehs},
         {"gen", test_gen}, {"kinds", test_kinds}, {"chunk", test_chunk}, {"toobig", test_toobig}, {"written", test_written},
         {"fwdstall", test_fwdstall}, {"fwd", test_fwd}, {"fwdgrow", test_fwdgrow}, {"fwdredial", test_fwdredial},
-        {"fwdslow", test_fwdslow}, {"fwdstream", test_fwdstream}, {"fwdflip", test_fwdflip}, {"fwdover", test_fwdover}, {"wbcut", test_wbcut}, {"fake", test_fake},
+        {"fwdslow", test_fwdslow}, {"fwdstream", test_fwdstream}, {"fwdflip", test_fwdflip}, {"fwdover", test_fwdover}, {"fwdshard", test_fwdshard}, {"wbcut", test_wbcut}, {"fake", test_fake},
         {"fakeready", test_fakeready}, {"fakeend", test_fakeend}, {"rdma", test_rdma},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {

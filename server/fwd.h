@@ -15,12 +15,14 @@
  * in flight; a reply names the frame and is taken only from the connection the frame was written on (another
  * connection's is dropped and counted).
  *
- * Threads. The links' threads never call the consumer: what they read is copied into an inbox and delivered in order
- * by one dispatcher thread (fwd_cfg.on_event, which must not block either: it hands off to the caller's queues). The
- * inbox is bounded per kind (shared by every link of the kind); a link whose message takes it past the bound is
- * paused (plink_pause: it reads no more, TCP pushes back on the peer, keepalive goes on both ways, so the link is not
- * counted dead) until the dispatcher has drained it to half; it never drops a message, and the bound is soft by what
- * the paused links had already read. One manager thread times out frames past their deadline.
+ * Threads. The links' threads never call the consumer: what they read is copied into an inbox sharded across
+ * fwd_cfg.dispatchers dispatcher threads partitioned by (peer, kind). Events for the same (peer, kind) — and hence
+ * every event of one frame — are delivered strictly in FIFO order on the same dispatcher thread, while distinct
+ * (peer, kind) streams may invoke fwd_cfg.on_event concurrently (so on_event must be thread-safe and non-blocking).
+ * The inbox is bounded per kind (shared across all shards for that kind); a link whose message takes it past the bound
+ * is paused (plink_pause: it reads no more, TCP pushes back on the peer, keepalive goes on both ways, so the link is
+ * not counted dead) until the dispatchers have drained it to half; it never drops a message, and the bound is soft by
+ * what the paused links had already read. One manager thread times out frames past their deadline.
  *
  * Wire (peerlink user frame types; every body begins with the u64 frame id, little-endian):
  *   FWD:  REQ  (1) frame_id, body          REP   (2) frame_id, body
@@ -113,6 +115,7 @@ struct fwd_cfg {
     /* the peerlink's (0: its defaults) */
     uint32_t queue_bytes, ping_ms, dead_ms, backoff_min_ms, backoff_max_ms, hs_ms;
     int sock_buf; /* tests */
+    uint32_t dispatchers; /* 0: auto min(8, max(2, ncpus/4)); sharded by (peer, kind) */
 };
 
 struct fwd;
@@ -120,6 +123,8 @@ struct fwd *fwd_new(const struct fwd_cfg *cfg);
 void fwd_free(struct fwd *f);
 /* the peerlink the acceptor hands FWD and FWDQ sockets to */
 struct peerlink *fwd_peerlink(struct fwd *f);
+/* active dispatcher thread count (sharded by (peer, kind)) */
+uint32_t fwd_dispatchers(const struct fwd *f);
 /* initial query stream credit (fwd_cfg.credit, or FWD_CREDIT_DEFAULT when 0) */
 uint32_t fwd_credit0(const struct fwd *f);
 

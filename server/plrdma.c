@@ -166,8 +166,8 @@ static int parse_u64_strict(const char *s, size_t len, uint64_t *out)
 }
 
 /* Parse TSDB_PLRDMA_TEST (comma-separated: qperr=N, qperr_file=PATH, rnr_retry=N, slot=N, data=N, ctl=N, send=N). */
-static int parse_test_env(struct plr_pool_cfg *cfg, uint64_t *qperr_every, char *qperr_file, size_t qf_len, char *err,
-                          size_t errlen)
+static int parse_test_env(struct plr_pool_cfg *cfg, uint64_t *qperr_every, char *qperr_file, size_t qf_len,
+                          char *err, size_t errlen)
 {
     *qperr_every = 0;
     qperr_file[0] = '\0';
@@ -248,13 +248,13 @@ struct plr_pool *plr_pool_open(const struct plr_ops *ops, const struct plr_pool_
         return NULL;
     }
     struct plr_pool_cfg lcfg = *cfg_in;
-    const struct plr_pool_cfg *cfg = &lcfg;
 #ifdef TSDB_TEST_HOOKS
     uint64_t qperr_every = 0;
     char qperr_file[PATH_MAX];
     if (parse_test_env(&lcfg, &qperr_every, qperr_file, sizeof qperr_file, err, errlen) < 0)
         return NULL;
 #endif
+    const struct plr_pool_cfg *cfg = &lcfg;
     if (cfg->rnr_retry > 7) {
         snprintf(err, errlen, "RDMA: rnr_retry %u must be 0 to 7", (unsigned)cfg->rnr_retry);
         errno = EINVAL;
@@ -501,7 +501,8 @@ static void fail(struct plr_conn *c, int e)
         c->err = e ? e : EIO;
 }
 
-#define PLR_BATCH_MAX 32
+#define PLR_BATCH_MAX 64
+#define PLR_WC_BATCH 64
 
 static void repost(struct plr_conn *c, uint32_t i)
 {
@@ -642,10 +643,10 @@ static void complete(struct plr_conn *c, const struct plr_wc *w, int closing, ui
 
 static void pump(struct plr_conn *c, int closing)
 {
-    struct plr_wc wc[16];
+    struct plr_wc wc[PLR_WC_BATCH];
     uint16_t rx_repost[PLR_BATCH_MAX];
     int nrx = 0, n;
-    while ((n = c->ops->poll(c->qp, wc, 16)) > 0)
+    while ((n = c->ops->poll(c->qp, wc, PLR_WC_BATCH)) > 0)
         for (int j = 0; j < n; j++)
             complete(c, &wc[j], closing, rx_repost, &nrx);
     if (n < 0 && !closing)

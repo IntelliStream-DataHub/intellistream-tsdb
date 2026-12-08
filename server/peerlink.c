@@ -1450,6 +1450,11 @@ static int dial_fd(struct peerlink *pl, const char *addr, uint64_t deadline)
     }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (pl->cfg.sock_buf > 0) {
+        int sb = pl->cfg.sock_buf;
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sb, sizeof sb);
+    }
     int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
     freeaddrinfo(ai);
     if (rc != 0 && errno != EINPROGRESS) {
@@ -1529,7 +1534,8 @@ static void tcp_close(struct pl_transport *t)
 
 static const struct pl_tr_ops tcp_ops = {"tcp", tcp_read, tcp_writev, tcp_poll_fds, tcp_poll_ready, tcp_close};
 
-/* the transport of a socket whose handshake passed; it owns fd from here on */
+/* the transport of a socket whose handshake passed; it owns fd from here on.
+ * sock_buf > 0: explicit SO_SNDBUF/SO_RCVBUF; <= 0: leave OS default (preserving Linux TCP autotuning). */
 static struct pl_transport *tcp_new(int fd, int sock_buf)
 {
     struct pl_tcp *t = calloc(1, sizeof *t);
@@ -1541,8 +1547,8 @@ static struct pl_transport *tcp_new(int fd, int sock_buf)
      * whose peer is merely slow. A silent idle peer is found by PING and dead_ms; a host that vanishes while we are held
      * back by it, by the kernel's own retransmission limit. */
     if (sock_buf > 0) {
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof sock_buf);
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof sock_buf);
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof sock_buf);
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof sock_buf);
     }
     return &t->t;
 }
@@ -3317,9 +3323,10 @@ static void job_start(struct conn *c)
 static uint64_t job_send(struct conn *c)
 {
     struct peerlink *pl = c->pl;
-    uint32_t chunk = pl->cfg.bulk_chunk ? pl->cfg.bulk_chunk : PL_BULK_CHUNK;
-    if (chunk > PL_FRAME_MAX - 16)
-        chunk = PL_FRAME_MAX - 16;
+    uint32_t cfg_chunk = pl->cfg.bulk_chunk;
+    uint32_t max_chunk = cfg_chunk ? cfg_chunk : (1u << 20);
+    if (max_chunk > PL_FRAME_MAX - 16)
+        max_chunk = PL_FRAME_MAX - 16;
     while (c->job && c->jstate == J_SEND && c->wb.len - c->wb.off < WB_HIGH) {
         struct jobq *q = c->job;
         if (c->jnext == q->j.length) {
@@ -3340,13 +3347,39 @@ static uint64_t job_send(struct conn *c)
             c->jstate = J_WAITDONE;
             break;
         }
+        /* Non-resumable jobs (e.g. CHUNKB puts) use 1 MiB chunks on high-rate links; resumable bulk files use
+         * PL_BULK_CHUNK (512 KiB) so reconnects checkpoint cleanly. Rate-capped / paced links scale chunk size to
+         * keep pacing granularity smooth (~31 ms or 256 KiB max under external pacers). */
+        uint32_t chunk = cfg_chunk ? max_chunk : ((q->j.flags & PL_JOB_NO_RESUME) ? (1u << 20) : PL_BULK_CHUNK);
+        if (chunk > max_chunk)
+            chunk = max_chunk;
+        if (!cfg_chunk) {
+            int bk = (c->l->kind >= 0 && c->l->kind <= PL_KIND_DATA_MAX) ? c->l->kind : 0;
+            if (bk >= PL_KIND_LOG && atomic_load_explicit(&pl->kpace_on[bk], memory_order_acquire)) {
+                if (chunk > (256u << 10))
+                    chunk = 256u << 10;
+            } else {
+                uint64_t r = atomic_load_explicit(&pl->krate[bk], memory_order_relaxed);
+                if (!r)
+                    r = atomic_load_explicit(&pl->rate, memory_order_relaxed);
+                if (!r)
+                    r = PL_BULK_RATE_DEFAULT;
+                if (r != PL_RATE_UNLIMITED) {
+                    uint64_t cap = r / 32;
+                    if (cap < (64u << 10))
+                        cap = 64u << 10;
+                    if (cap < chunk)
+                        chunk = (uint32_t)cap;
+                }
+            }
+        }
         size_t n = q->j.length - c->jnext < chunk ? (size_t)(q->j.length - c->jnext) : chunk;
         uint64_t w = bucket_take(pl, c->l->kind, n);
         if (w)
             return w;
         if (c->l->kind >= 0 && c->l->kind <= PL_KIND_DATA_MAX)
             __atomic_add_fetch(&kind_bytes[c->l->kind], n, __ATOMIC_RELAXED);
-        if (!c->cbuf && !(c->cbuf = malloc(chunk)))
+        if (!c->cbuf && !(c->cbuf = malloc(max_chunk)))
             oom();
         size_t got = 0;
         while (got < n) {
@@ -4104,7 +4137,7 @@ static void *adopt_main(void *arg)
     struct keys k = {0};
     int ok = !atomic_load(&pl->closing) && hello_parse(a->hello, a->hn, &h) == 0 &&
              hs_accept(pl, a->fd, a->hello, a->hn, &a->self, &k) == 0;
-    claim_run(pl, ok, 1, ok ? h.id : 0, ok ? h.kind : 0, tcp_new(a->fd, ok ? pl->cfg.sock_buf : 0), &k);
+    claim_run(pl, ok, 1, ok ? h.id : 0, ok ? h.kind : 0, tcp_new(a->fd, ok ? pl->cfg.sock_buf : -1), &k);
     tsdb_wipe(&k, sizeof k);
     free(a);
     atomic_fetch_sub(&pl->helpers, 1);

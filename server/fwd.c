@@ -1,26 +1,31 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 /*
- * Forwarding links, the transport half (fwd.h has the design). Three tables under f->mu: the members and their
- * dialed links, the frames this node sent that are in flight (by frame id), and the query streams this node answers
- * (by connection and frame id, with their credit). The links' threads only look up, copy and enqueue; one
- * dispatcher thread delivers the inbox in order, one manager thread times out frames past their deadline.
+ * Forwarding links, the transport half (fwd.h has the design). Three tables with sharded locks: the members and
+ * their dialed links (under nodes_rw), the frames this node sent that are in flight (by frame id, sharded across
+ * FWD_TAB_SHARDS mutexes), and the query streams this node answers (by connection and frame id, sharded across
+ * FWD_TAB_SHARDS mutexes/conds). The links' threads only look up, copy and enqueue; a pool of dispatcher threads
+ * (sharded by (peer, kind) so every link and frame preserves strict FIFO event order) delivers the inbox in
+ * parallel across peers, and one manager thread times out frames past their deadline.
  *
- * Order of events per frame: SENT is enqueued under f->mu, where the frame's state changes, so a TIMEOUT or LOST,
- * decided under the same lock, always follows it; a reply is read by the thread that wrote the frame, after its
- * SENT. Whoever takes a frame out of the table (reply, last chunk, LOST, TIMEOUT, NEVER_WRITTEN) is the only one to
- * tell of its end.
+ * Order of events per frame: SENT is enqueued under its frame shard's mu, where the frame's state changes, so a
+ * TIMEOUT or LOST, decided under the same shard lock, always follows it into the same dispatcher shard; a reply is
+ * read by the thread that wrote the frame, after its SENT, and goes to the same dispatcher shard. Whoever takes a
+ * frame out of the table (reply, last chunk, LOST, TIMEOUT, NEVER_WRITTEN) is the only one to tell of its end.
  *
  * The inbox never blocks a link's thread: an event always goes in, and a link whose event took its kind's inbox past
  * the bound is paused (plink_pause: it stops reading, TCP pushes back on the peer, keepalive goes on both ways) until
- * the dispatcher has drained the inbox to half the bound. The bound is soft by what the paused links had already read.
+ * the dispatchers have drained the inbox to half the bound. The bound is soft by what the paused links had already read.
  *
  * Checks that are backstops (no test can reach them while the rest is right, so no test fails without them): a reply
  * from another connection's generation (on_frame; a connection's replies are read on its own thread, after its
  * frames' SENT), on_sent for another link (tokens are per instance), strm_find's gen (a stream goes with its link's
  * down, before the next connection's first frame is read).
  *
- * Lock order: f->mu > f->qmu; f->mu > a link's mutex and pl->mu (fwd_set_members dials under it; peerlink calls
- * back with neither held). plink_pause takes no lock (it may run under f->qmu).
+ * Lock order (strict DAG):
+ *   nodes_rw > pl->mu / l->mu (fwd_set_members dials under nodes_rw write lock; never acquires shard locks).
+ *   esh[s].mu > dsh[d].qmu (enq_ctl under esh[s].mu preserves SENT before LOST/TIMEOUT).
+ *   esh[s].mu > dl_mu (arm under esh[s].mu; mgr_main drops dl_mu before scanning esh[]).
+ *   ssh[s].mu, dsh[d].qmu, pz_mu, dl_mu are leaves (plink_pause is lock-free atomic).
  */
 #include "fwd.h"
 #include "fwdreq.h"
@@ -34,10 +39,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 int fwd_mutant;
 
 #define NB 1024 /* hash buckets of the frame and stream tables */
+#define FWD_TAB_SHARDS 64u
+#define FWD_SHARD_BUCKETS (NB / FWD_TAB_SHARDS)
+#define FWD_DISP_MIN 2u
+#define FWD_DISP_MAX 8u
 #define MS 1000000ull
 
 static uint64_t now_ns(void)
@@ -62,6 +72,8 @@ static uint64_t le64(const uint8_t *p)
 }
 
 static unsigned hb(uint64_t id) { return (unsigned)((id * 0x9E3779B97F4A7C15ull) >> 54) & (NB - 1); }
+static unsigned shard_idx(uint64_t id) { return hb(id) & (FWD_TAB_SHARDS - 1); }
+static unsigned shard_bkt(uint64_t id) { return hb(id) >> 6; }
 
 /* ------------------------------------------------------------------ wire */
 
@@ -164,30 +176,60 @@ struct evq {
     uint8_t data[];
 };
 
+struct ent_shard {
+    pthread_mutex_t mu;
+    struct ent *b[FWD_SHARD_BUCKETS];
+    size_t nent;
+};
+
+struct strm_shard {
+    pthread_mutex_t mu;
+    pthread_cond_t ccv; /* credit came, a stream went, or closing */
+    int cwaiters;       /* threads waiting on ccv (under mu) */
+    struct strm *b[FWD_SHARD_BUCKETS];
+};
+
+struct disp_shard {
+    struct fwd *f;
+    pthread_mutex_t qmu;
+    pthread_cond_t qcv;
+    int waiting; /* disp_main is sleeping on qcv (under qmu) */
+    struct evq *qh, *qt;
+    pthread_t thr;
+    int ok;
+};
+
 struct fwd {
     struct fwd_cfg cfg;
     struct peerlink *pl;
-    pthread_mutex_t mu;
-    pthread_cond_t ccv; /* credit came, a stream went, or closing */
-    pthread_cond_t mcv; /* the manager's: dl_min went down, or closing */
-    int cwaiters;       /* threads waiting on ccv (under mu) */
-    struct ent *eh[NB];
-    size_t nent;
-    uint64_t dl_min; /* the earliest deadline of a written frame (0: none; may be early) */
-    struct strm *sh[NB];
+
+    pthread_rwlock_t nodes_rw;
     struct node *nodes;
     uint32_t nn, ncap;
 
-    pthread_mutex_t qmu;
-    pthread_cond_t qcv, rcv; /* the dispatcher's; room in an inbox */
-    int disp_waiting;        /* disp_main is sleeping on qcv (under qmu) */
-    struct evq *qh, *qt;
-    size_t qbytes[2];
-    struct plink **pz[2]; /* the links paused for the inbox of each kind slot */
+    struct ent_shard esh[FWD_TAB_SHARDS];
+    struct strm_shard ssh[FWD_TAB_SHARDS];
+
+    pthread_mutex_t dl_mu;
+    pthread_cond_t mcv; /* the manager's: dl_min went down, or closing */
+    uint64_t dl_min;    /* the earliest deadline of a written frame (0: none; may be early) */
+
+    pthread_mutex_t pz_mu;
+    pthread_cond_t rcv; /* room in an inbox (FWD_MUT_INBOXWAIT only) */
+    _Atomic size_t qbytes[2];
+    _Atomic int npz_any[2]; /* non-zero while pz[k] holds paused links (Dekker-paired with qbytes[k]) */
+    struct plink **pz[2];   /* the links paused for the inbox of each kind slot (under pz_mu) */
     uint32_t npz[2], cpz[2];
-    _Atomic int closing;
-    pthread_t disp, mgr;
-    int disp_ok, mgr_ok;
+
+    struct disp_shard dsh[FWD_DISP_MAX];
+    uint32_t ndisp;
+
+    union {
+        _Atomic int closing;
+        uint64_t closing_word_;
+    };
+    pthread_t mgr;
+    int mgr_ok;
     struct fwd_stats st;
 };
 
@@ -212,13 +254,36 @@ static size_t inbox_cap(const struct fwd *f) { return f->cfg.inbox_bytes ? f->cf
 uint32_t fwd_credit0(const struct fwd *f) { return f && f->cfg.credit ? f->cfg.credit : FWD_CREDIT_DEFAULT; }
 static uint64_t credit0(const struct fwd *f) { return fwd_credit0(f); }
 
-/* f->mu held: a written frame's deadline is set or moved */
+static uint32_t choose_ndisp(uint32_t req)
+{
+    if (req > 0)
+        return req > FWD_DISP_MAX ? FWD_DISP_MAX : req;
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t n = nc > 0 ? (uint32_t)(nc / 4) : FWD_DISP_MIN;
+    if (n < FWD_DISP_MIN)
+        n = FWD_DISP_MIN;
+    if (n > FWD_DISP_MAX)
+        n = FWD_DISP_MAX;
+    return n;
+}
+
+static uint32_t disp_shard_of(const struct fwd *f, uint32_t peer, int kind)
+{
+    uint64_t key = ((uint64_t)peer << 1) | (uint64_t)kslot(kind);
+    return (uint32_t)(key % f->ndisp);
+}
+
+/* A written frame's deadline is set or moved; safe under esh[s].mu (esh[s].mu > dl_mu). */
 static void arm(struct fwd *f, uint64_t dl)
 {
-    if (dl && (!f->dl_min || dl < f->dl_min)) {
+    if (!dl)
+        return;
+    pthread_mutex_lock(&f->dl_mu);
+    if (!f->dl_min || dl < f->dl_min) {
         f->dl_min = dl;
         pthread_cond_signal(&f->mcv);
     }
+    pthread_mutex_unlock(&f->dl_mu);
 }
 static int link_kind(struct plink *l) { return plink_kind(l) == PL_KIND_FWDQ ? PL_KIND_FWDQ : PL_KIND_FWD; }
 
@@ -231,18 +296,19 @@ static void enq_ctl(struct fwd *f, const struct fwd_ev *ev)
     if (!e)
         abort();
     e->ev = *ev;
-    pthread_mutex_lock(&f->qmu);
-    if (f->qt)
-        f->qt->next = e;
+    struct disp_shard *sh = &f->dsh[disp_shard_of(f, ev->peer, ev->kind)];
+    pthread_mutex_lock(&sh->qmu);
+    if (sh->qt)
+        sh->qt->next = e;
     else
-        f->qh = e;
-    f->qt = e;
-    if (f->disp_waiting)
-        pthread_cond_signal(&f->qcv);
-    pthread_mutex_unlock(&f->qmu);
+        sh->qh = e;
+    sh->qt = e;
+    if (sh->waiting)
+        pthread_cond_signal(&sh->qcv);
+    pthread_mutex_unlock(&sh->qmu);
 }
 
-/* f->qmu held: link l stops being read until its kind's inbox has drained (disp_main) */
+/* f->pz_mu held: link l stops being read until its kind's inbox has drained (disp_main) */
 static void pause_link(struct fwd *f, int k, struct plink *l)
 {
     for (uint32_t i = 0; i < f->npz[k]; i++)
@@ -257,6 +323,15 @@ static void pause_link(struct fwd *f, int k, struct plink *l)
     }
     f->pz[k][f->npz[k]++] = l;
     plink_pause(l, 1);
+}
+
+/* f->pz_mu held: resume every link paused for kind slot k */
+static void unpause_links_locked(struct fwd *f, int k)
+{
+    for (uint32_t i = 0; i < f->npz[k]; i++)
+        plink_pause(f->pz[k][i], 0);
+    f->npz[k] = 0;
+    atomic_store_explicit(&f->npz_any[k], 0, memory_order_release);
 }
 
 /* An event with a body (copied), read on link l: always goes in (never waits: the link's thread must go on with its
@@ -275,86 +350,107 @@ static void enq_data(struct fwd *f, struct plink *l, const struct fwd_ev *ev, co
     e->k = kslot(ev->kind);
     e->cost = n + sizeof *e;
     size_t cap = inbox_cap(f);
-    pthread_mutex_lock(&f->qmu);
-    if (fwd_mutant == FWD_MUT_INBOXWAIT) /* the planted bug: the link's thread waits for room, its keepalive stops */
-        while (!atomic_load(&f->closing) && f->qbytes[e->k] && f->qbytes[e->k] + e->cost > cap)
-            pthread_cond_wait(&f->rcv, &f->qmu);
+    if (fwd_mutant == FWD_MUT_INBOXWAIT) { /* the planted bug: the link's thread waits for room, its keepalive stops */
+        pthread_mutex_lock(&f->pz_mu);
+        while (!atomic_load(&f->closing)) {
+            size_t qb = atomic_load_explicit(&f->qbytes[e->k], memory_order_acquire);
+            if (!qb || qb + e->cost <= cap)
+                break;
+            pthread_cond_wait(&f->rcv, &f->pz_mu);
+        }
+        pthread_mutex_unlock(&f->pz_mu);
+    }
     if (atomic_load(&f->closing) ||
-        (fwd_mutant == FWD_MUT_INBOXDROP && f->qbytes[e->k] && f->qbytes[e->k] + e->cost > cap)) {
-        pthread_mutex_unlock(&f->qmu);
+        (fwd_mutant == FWD_MUT_INBOXDROP && atomic_load_explicit(&f->qbytes[e->k], memory_order_acquire) &&
+         atomic_load_explicit(&f->qbytes[e->k], memory_order_acquire) + e->cost > cap)) {
         free(e);
         return;
     }
-    f->qbytes[e->k] += e->cost;
-    if (f->qt)
-        f->qt->next = e;
+    size_t qnow = atomic_fetch_add_explicit(&f->qbytes[e->k], e->cost, memory_order_seq_cst) + e->cost;
+    struct disp_shard *sh = &f->dsh[disp_shard_of(f, ev->peer, ev->kind)];
+    pthread_mutex_lock(&sh->qmu);
+    if (sh->qt)
+        sh->qt->next = e;
     else
-        f->qh = e;
-    f->qt = e;
-    if (f->qbytes[e->k] > cap && fwd_mutant != FWD_MUT_INBOXWAIT)
-        pause_link(f, e->k, l);
-    if (f->disp_waiting)
-        pthread_cond_signal(&f->qcv);
-    pthread_mutex_unlock(&f->qmu);
+        sh->qh = e;
+    sh->qt = e;
+    if (sh->waiting)
+        pthread_cond_signal(&sh->qcv);
+    pthread_mutex_unlock(&sh->qmu);
+    if (qnow > cap && fwd_mutant != FWD_MUT_INBOXWAIT) {
+        pthread_mutex_lock(&f->pz_mu);
+        if (atomic_load_explicit(&f->qbytes[e->k], memory_order_seq_cst) > cap) {
+            pause_link(f, e->k, l);
+            atomic_store_explicit(&f->npz_any[e->k], 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&f->qbytes[e->k], memory_order_seq_cst) <= cap / 2)
+                unpause_links_locked(f, e->k);
+        }
+        pthread_mutex_unlock(&f->pz_mu);
+    }
 }
 
 static void *disp_main(void *arg)
 {
-    struct fwd *f = arg;
-    pthread_mutex_lock(&f->qmu);
+    struct disp_shard *sh = arg;
+    struct fwd *f = sh->f;
+    size_t half = inbox_cap(f) / 2;
+    pthread_mutex_lock(&sh->qmu);
     for (;;) {
-        while (!f->qh && !atomic_load(&f->closing)) {
-            f->disp_waiting = 1;
-            pthread_cond_wait(&f->qcv, &f->qmu);
-            f->disp_waiting = 0;
+        while (!sh->qh && !atomic_load(&f->closing)) {
+            sh->waiting = 1;
+            pthread_cond_wait(&sh->qcv, &sh->qmu);
+            sh->waiting = 0;
         }
-        if (!f->qh || atomic_load(&f->closing))
+        if (!sh->qh || atomic_load(&f->closing))
             break; /* fwd_free has begun: nothing more is delivered */
-        struct evq *e = f->qh;
-        f->qh = e->next;
-        if (!f->qh)
-            f->qt = NULL;
-        pthread_mutex_unlock(&f->qmu);
+        struct evq *e = sh->qh;
+        sh->qh = e->next;
+        if (!sh->qh)
+            sh->qt = NULL;
+        pthread_mutex_unlock(&sh->qmu);
         if (f->cfg.on_event)
             f->cfg.on_event(f->cfg.arg, &e->ev);
-        pthread_mutex_lock(&f->qmu);
         if (e->cost) {
-            f->qbytes[e->k] -= e->cost;
-            if (fwd_mutant == FWD_MUT_INBOXWAIT)
+            size_t after = atomic_fetch_sub_explicit(&f->qbytes[e->k], e->cost, memory_order_seq_cst) - e->cost;
+            if (fwd_mutant == FWD_MUT_INBOXWAIT) {
+                pthread_mutex_lock(&f->pz_mu);
                 pthread_cond_broadcast(&f->rcv);
-            if (f->npz[e->k] && f->qbytes[e->k] <= inbox_cap(f) / 2) { /* room again: the paused links read on */
-                for (uint32_t i = 0; i < f->npz[e->k]; i++)
-                    plink_pause(f->pz[e->k][i], 0);
-                f->npz[e->k] = 0;
+                pthread_mutex_unlock(&f->pz_mu);
+            } else if (after <= half && atomic_load_explicit(&f->npz_any[e->k], memory_order_seq_cst)) {
+                pthread_mutex_lock(&f->pz_mu);
+                if (f->npz[e->k] && atomic_load_explicit(&f->qbytes[e->k], memory_order_seq_cst) <= half)
+                    unpause_links_locked(f, e->k);
+                pthread_mutex_unlock(&f->pz_mu);
             }
         }
         free(e);
+        pthread_mutex_lock(&sh->qmu);
     }
-    pthread_mutex_unlock(&f->qmu);
+    pthread_mutex_unlock(&sh->qmu);
     return NULL;
 }
 
-/* ------------------------------------------------------------------ tables (f->mu held) */
+/* ------------------------------------------------------------------ tables (shard lock held) */
 
-static struct ent **ent_find(struct fwd *f, uint64_t id)
+static struct ent **ent_find(struct ent_shard *es, uint64_t id)
 {
-    struct ent **pp = &f->eh[hb(id)];
+    struct ent **pp = &es->b[shard_bkt(id)];
     while (*pp && (*pp)->frame_id != id)
         pp = &(*pp)->next;
     return pp;
 }
 
-static struct ent *ent_take(struct fwd *f, struct ent **pp)
+static struct ent *ent_take(struct ent_shard *es, struct ent **pp)
 {
     struct ent *e = *pp;
     *pp = e->next;
-    f->nent--;
+    es->nent--;
     return e;
 }
 
-static struct strm **strm_find(struct fwd *f, struct plink *l, uint64_t gen, uint64_t id)
+static struct strm **strm_find(struct strm_shard *ss, struct plink *l, uint64_t gen, uint64_t id)
 {
-    struct strm **pp = &f->sh[hb(id)];
+    struct strm **pp = &ss->b[shard_bkt(id)];
     while (*pp && !((*pp)->frame_id == id && (*pp)->l == l && (*pp)->gen == gen))
         pp = &(*pp)->next;
     return pp;
@@ -370,10 +466,15 @@ static struct node *node_of(struct fwd *f, uint32_t id)
 
 static int is_dialed(struct fwd *f, struct plink *l)
 {
+    int found = 0;
+    pthread_rwlock_rdlock(&f->nodes_rw);
     for (uint32_t i = 0; i < f->nn; i++)
-        if (f->nodes[i].lk[0] == l || f->nodes[i].lk[1] == l)
-            return 1;
-    return 0;
+        if (f->nodes[i].lk[0] == l || f->nodes[i].lk[1] == l) {
+            found = 1;
+            break;
+        }
+    pthread_rwlock_unlock(&f->nodes_rw);
+    return found;
 }
 
 /* ------------------------------------------------------------------ the links' callbacks */
@@ -383,46 +484,57 @@ static void on_link(void *arg, struct plink *l, int up)
     struct fwd *f = arg;
     uint64_t gen = plink_gen(l);
     uint32_t peer = plink_peer(l);
-    pthread_mutex_lock(&f->mu);
     if (!up) {
         /* frames written on this connection and not answered: indeterminate; streams answered on it: gone */
-        for (unsigned b = 0; b < NB; b++)
-            for (struct ent **pp = &f->eh[b]; *pp;) {
-                struct ent *e = *pp;
-                if (e->l == l && e->gen == gen && e->written) {
-                    ent_take(f, pp);
-                    ST(f, lost);
-                    enq_ctl(f, &(struct fwd_ev){.type = FWD_EV_LOST, .kind = e->kind, .peer = e->peer, .gen = gen,
-                                                .frame_id = e->frame_id});
-                    free(e);
-                } else {
-                    pp = &e->next;
+        for (unsigned s = 0; s < FWD_TAB_SHARDS; s++) {
+            struct ent_shard *es = &f->esh[s];
+            pthread_mutex_lock(&es->mu);
+            for (unsigned b = 0; b < FWD_SHARD_BUCKETS; b++)
+                for (struct ent **pp = &es->b[b]; *pp;) {
+                    struct ent *e = *pp;
+                    if (e->l == l && e->gen == gen && e->written) {
+                        ent_take(es, pp);
+                        ST(f, lost);
+                        enq_ctl(f, &(struct fwd_ev){.type = FWD_EV_LOST, .kind = e->kind, .peer = e->peer, .gen = gen,
+                                                    .frame_id = e->frame_id});
+                        free(e);
+                    } else {
+                        pp = &e->next;
+                    }
                 }
-            }
-        for (unsigned b = 0; b < NB; b++)
-            for (struct strm **pp = &f->sh[b]; *pp;) {
-                struct strm *s = *pp;
-                if (s->l == l && s->gen == gen) {
-                    *pp = s->next;
-                    free(s);
-                } else {
-                    pp = &s->next;
+            pthread_mutex_unlock(&es->mu);
+        }
+        for (unsigned s = 0; s < FWD_TAB_SHARDS; s++) {
+            struct strm_shard *ss = &f->ssh[s];
+            int removed = 0;
+            pthread_mutex_lock(&ss->mu);
+            for (unsigned b = 0; b < FWD_SHARD_BUCKETS; b++)
+                for (struct strm **pp = &ss->b[b]; *pp;) {
+                    struct strm *st = *pp;
+                    if (st->l == l && st->gen == gen) {
+                        *pp = st->next;
+                        free(st);
+                        removed = 1;
+                    } else {
+                        pp = &st->next;
+                    }
                 }
-            }
-        if (f->cwaiters > 0)
-            pthread_cond_broadcast(&f->ccv);
+            if (removed && ss->cwaiters > 0)
+                pthread_cond_broadcast(&ss->ccv);
+            pthread_mutex_unlock(&ss->mu);
+        }
     }
     struct fwd_ev ev = {.type = FWD_EV_LINK, .kind = link_kind(l), .peer = peer, .gen = gen, .up = up,
                         .dialed = is_dialed(f, l)};
     enq_ctl(f, &ev);
-    pthread_mutex_unlock(&f->mu);
 }
 
 static void on_sent(void *arg, struct plink *l, uint64_t token, uint64_t gen, int written)
 {
     struct fwd *f = arg;
-    pthread_mutex_lock(&f->mu);
-    struct ent **pp = ent_find(f, token);
+    struct ent_shard *es = &f->esh[shard_idx(token)];
+    pthread_mutex_lock(&es->mu);
+    struct ent **pp = ent_find(es, token);
     struct ent *e = *pp;
     if (e && e->l == l && !e->written) {
         struct fwd_ev ev = {.type = FWD_EV_SENT, .kind = e->kind, .peer = e->peer, .gen = gen, .frame_id = token,
@@ -435,12 +547,12 @@ static void on_sent(void *arg, struct plink *l, uint64_t token, uint64_t gen, in
             arm(f, e->deadline);
             ST(f, written);
         } else {
-            free(ent_take(f, pp));
+            free(ent_take(es, pp));
             ST(f, never_written);
         }
         enq_ctl(f, &ev);
     }
-    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(&es->mu);
 }
 
 static void on_frame_in(struct fwd *f, struct plink *l, uint8_t type, const uint8_t *p, size_t n);
@@ -489,16 +601,18 @@ static void on_frame_in(struct fwd *f, struct plink *l, uint8_t type, const uint
                 abort();
             s->l = l, s->gen = gen, s->frame_id = w.frame_id;
             s->credit = credit0(f);
-            pthread_mutex_lock(&f->mu);
-            struct strm **pp = strm_find(f, l, gen, w.frame_id);
+            struct strm_shard *ss = &f->ssh[shard_idx(w.frame_id)];
+            pthread_mutex_lock(&ss->mu);
+            struct strm **pp = strm_find(ss, l, gen, w.frame_id);
             if (*pp) { /* the same frame again on one connection: one stream */
                 (*pp)->credit = s->credit;
                 free(s);
             } else {
-                s->next = f->sh[hb(w.frame_id)];
-                f->sh[hb(w.frame_id)] = s;
+                unsigned bk = shard_bkt(w.frame_id);
+                s->next = ss->b[bk];
+                ss->b[bk] = s;
             }
-            pthread_mutex_unlock(&f->mu);
+            pthread_mutex_unlock(&ss->mu);
         }
         ST(f, requests);
         ev.type = FWD_EV_REQUEST;
@@ -507,37 +621,40 @@ static void on_frame_in(struct fwd *f, struct plink *l, uint8_t type, const uint
         return;
     }
     if (kind == PL_KIND_FWDQ && type == FWDQ_T_CANCEL) { /* the entry gave the query up: its stream goes */
-        pthread_mutex_lock(&f->mu);
-        struct strm **pp = strm_find(f, l, gen, w.frame_id);
+        struct strm_shard *ss = &f->ssh[shard_idx(w.frame_id)];
+        pthread_mutex_lock(&ss->mu);
+        struct strm **pp = strm_find(ss, l, gen, w.frame_id);
         if (*pp) {
             struct strm *s = *pp;
             *pp = s->next;
             free(s);
-            if (f->cwaiters > 0)
-                pthread_cond_broadcast(&f->ccv);
+            if (ss->cwaiters > 0)
+                pthread_cond_broadcast(&ss->ccv);
         }
-        pthread_mutex_unlock(&f->mu);
+        pthread_mutex_unlock(&ss->mu);
         ST(f, cancels);
         return;
     }
     if (kind == PL_KIND_FWDQ && type == FWDQ_T_CREDIT) {
-        pthread_mutex_lock(&f->mu);
-        struct strm *s = *strm_find(f, l, gen, w.frame_id);
+        struct strm_shard *ss = &f->ssh[shard_idx(w.frame_id)];
+        pthread_mutex_lock(&ss->mu);
+        struct strm *s = *strm_find(ss, l, gen, w.frame_id);
         if (s) {
             s->credit += w.chunks;
-            if (f->cwaiters > 0)
-                pthread_cond_broadcast(&f->ccv);
+            if (ss->cwaiters > 0)
+                pthread_cond_broadcast(&ss->ccv);
         }
-        pthread_mutex_unlock(&f->mu);
+        pthread_mutex_unlock(&ss->mu);
         ST(f, credits);
         return;
     }
     /* a reply (REP or CHUNK): only for a frame in flight that was written on this very connection */
-    pthread_mutex_lock(&f->mu);
-    struct ent **pp = ent_find(f, w.frame_id);
+    struct ent_shard *es = &f->esh[shard_idx(w.frame_id)];
+    pthread_mutex_lock(&es->mu);
+    struct ent **pp = ent_find(es, w.frame_id);
     struct ent *e = *pp;
     if (!e || e->l != l || e->gen != gen || !e->written || e->kind != kind) {
-        pthread_mutex_unlock(&f->mu);
+        pthread_mutex_unlock(&es->mu);
         ST(f, dropped);
         return;
     }
@@ -546,19 +663,19 @@ static void on_frame_in(struct fwd *f, struct plink *l, uint8_t type, const uint
          * we count a grant before we send it (fwd_credit), so owed covers every chunk in flight. Taken, it would pile
          * up in the inbox and in the relay's queue behind a slow client without bound. The frame is lost (written:
          * indeterminate, as when the link goes) and the connection ends, as for a frame id that fails its check */
-        ent_take(f, pp);
+        ent_take(es, pp);
         ST(f, lost);
         ST(f, refused);
         enq_ctl(f, &(struct fwd_ev){.type = FWD_EV_LOST, .kind = kind, .peer = e->peer, .gen = gen,
                                     .frame_id = e->frame_id});
-        pthread_mutex_unlock(&f->mu);
+        pthread_mutex_unlock(&es->mu);
         free(e);
         plink_reset_gen(l, gen);
         return;
     }
     int done = kind == PL_KIND_FWD || w.last;
     if (done) {
-        free(ent_take(f, pp));
+        free(ent_take(es, pp));
     } else {
         /* the stream is answering: while the owner holds credit it owes the next chunk within the span again; with
          * none (our reader is slow) nothing is owed and only fwd_cancel ends the frame */
@@ -566,7 +683,7 @@ static void on_frame_in(struct fwd *f, struct plink *l, uint8_t type, const uint
         e->deadline = e->span && e->owed ? now_ns() + e->span : 0;
         arm(f, e->deadline);
     }
-    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(&es->mu);
     ev.type = kind == PL_KIND_FWD ? FWD_EV_REPLY : FWD_EV_CHUNK;
     ev.last = done;
     if (kind == PL_KIND_FWD)
@@ -581,25 +698,30 @@ static void on_frame_in(struct fwd *f, struct plink *l, uint8_t type, const uint
 static void *mgr_main(void *arg)
 {
     struct fwd *f = arg;
-    pthread_mutex_lock(&f->mu);
+    pthread_mutex_lock(&f->dl_mu);
     while (!atomic_load(&f->closing)) {
         uint64_t now = now_ns();
         if (!f->dl_min) {
-            pthread_cond_wait(&f->mcv, &f->mu);
+            pthread_cond_wait(&f->mcv, &f->dl_mu);
             continue;
         }
         if (f->dl_min > now) {
             struct timespec ts = ts_at(f->dl_min);
-            pthread_cond_timedwait(&f->mcv, &f->mu, &ts);
+            pthread_cond_timedwait(&f->mcv, &f->dl_mu, &ts);
             continue;
         }
-        {
-            uint64_t min = 0;
-            for (unsigned b = 0; b < NB; b++)
-                for (struct ent **pp = &f->eh[b]; *pp;) {
+        /* Clear dl_min before dropping dl_mu so any concurrent arm() sets a fresh dl_min we merge with scan_min. */
+        f->dl_min = 0;
+        pthread_mutex_unlock(&f->dl_mu);
+        uint64_t min = 0;
+        for (unsigned s = 0; s < FWD_TAB_SHARDS; s++) {
+            struct ent_shard *es = &f->esh[s];
+            pthread_mutex_lock(&es->mu);
+            for (unsigned b = 0; b < FWD_SHARD_BUCKETS; b++)
+                for (struct ent **pp = &es->b[b]; *pp;) {
                     struct ent *e = *pp;
                     if (e->written && e->deadline && e->deadline <= now) {
-                        ent_take(f, pp);
+                        ent_take(es, pp);
                         ST(f, timeouts);
                         enq_ctl(f, &(struct fwd_ev){.type = FWD_EV_TIMEOUT, .kind = e->kind, .peer = e->peer,
                                                     .gen = e->gen, .frame_id = e->frame_id});
@@ -612,10 +734,13 @@ static void *mgr_main(void *arg)
                         min = e->deadline;
                     pp = &e->next;
                 }
-            f->dl_min = min;
+            pthread_mutex_unlock(&es->mu);
         }
+        pthread_mutex_lock(&f->dl_mu);
+        if (min && (!f->dl_min || min < f->dl_min))
+            f->dl_min = min;
     }
-    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(&f->dl_mu);
     return NULL;
 }
 
@@ -628,23 +753,52 @@ struct fwd *fwd_new(const struct fwd_cfg *cfg)
         return NULL;
     f->cfg = *cfg;
     f->cfg.secret = NULL; /* the peerlink keeps its copy */
-    pthread_mutex_init(&f->mu, NULL);
-    pthread_mutex_init(&f->qmu, NULL);
-    cond_init_mono(&f->ccv);
+    f->ndisp = choose_ndisp(cfg->dispatchers);
+#if defined(__linux__) && defined(__GLIBC__)
+    {
+        pthread_rwlockattr_t rwa;
+        if (pthread_rwlockattr_init(&rwa) == 0) {
+            (void)pthread_rwlockattr_setkind_np(&rwa, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+            if (pthread_rwlock_init(&f->nodes_rw, &rwa) != 0)
+                pthread_rwlock_init(&f->nodes_rw, NULL);
+            pthread_rwlockattr_destroy(&rwa);
+        } else {
+            pthread_rwlock_init(&f->nodes_rw, NULL);
+        }
+    }
+#else
+    pthread_rwlock_init(&f->nodes_rw, NULL);
+#endif
+    pthread_mutex_init(&f->dl_mu, NULL);
     cond_init_mono(&f->mcv);
-    pthread_cond_init(&f->qcv, NULL);
+    pthread_mutex_init(&f->pz_mu, NULL);
     pthread_cond_init(&f->rcv, NULL);
+    for (unsigned s = 0; s < FWD_TAB_SHARDS; s++) {
+        pthread_mutex_init(&f->esh[s].mu, NULL);
+        pthread_mutex_init(&f->ssh[s].mu, NULL);
+        cond_init_mono(&f->ssh[s].ccv);
+    }
+    for (uint32_t d = 0; d < f->ndisp; d++) {
+        f->dsh[d].f = f;
+        pthread_mutex_init(&f->dsh[d].qmu, NULL);
+        pthread_cond_init(&f->dsh[d].qcv, NULL);
+    }
     struct pl_cfg pc = {.self = cfg->self, .secret = cfg->secret, .secret_len = cfg->secret_len, .arg = f,
                         .on_link = on_link, .on_frame = on_frame, .on_sent = on_sent,
                         .queue_bytes = cfg->queue_bytes, .ping_ms = cfg->ping_ms, .dead_ms = cfg->dead_ms,
                         .backoff_min_ms = cfg->backoff_min_ms, .backoff_max_ms = cfg->backoff_max_ms,
                         .hs_ms = cfg->hs_ms, .sock_buf = cfg->sock_buf};
     snprintf(pc.advertise, sizeof pc.advertise, "%s", cfg->advertise);
-    if (pthread_create(&f->disp, NULL, disp_main, f) == 0)
-        f->disp_ok = 1;
+    int all_disp = 1;
+    for (uint32_t d = 0; d < f->ndisp; d++) {
+        if (pthread_create(&f->dsh[d].thr, NULL, disp_main, &f->dsh[d]) == 0)
+            f->dsh[d].ok = 1;
+        else
+            all_disp = 0;
+    }
     if (pthread_create(&f->mgr, NULL, mgr_main, f) == 0)
         f->mgr_ok = 1;
-    f->pl = f->disp_ok && f->mgr_ok ? peerlink_new(&pc) : NULL;
+    f->pl = all_disp && f->mgr_ok ? peerlink_new(&pc) : NULL;
     if (!f->pl) {
         fwd_free(f);
         return NULL;
@@ -653,60 +807,78 @@ struct fwd *fwd_new(const struct fwd_cfg *cfg)
 }
 
 struct peerlink *fwd_peerlink(struct fwd *f) { return f->pl; }
+uint32_t fwd_dispatchers(const struct fwd *f) { return f ? f->ndisp : 0; }
 
 void fwd_free(struct fwd *f)
 {
     if (!f)
         return;
-    pthread_mutex_lock(&f->mu);
-    pthread_mutex_lock(&f->qmu);
     atomic_store(&f->closing, 1);
-    pthread_cond_broadcast(&f->qcv);
-    pthread_cond_broadcast(&f->rcv);
-    pthread_mutex_unlock(&f->qmu);
-    pthread_cond_broadcast(&f->ccv);
+    pthread_mutex_lock(&f->dl_mu);
     pthread_cond_broadcast(&f->mcv);
-    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(&f->dl_mu);
+    pthread_mutex_lock(&f->pz_mu);
+    pthread_cond_broadcast(&f->rcv);
+    pthread_mutex_unlock(&f->pz_mu);
+    for (uint32_t d = 0; d < f->ndisp; d++) {
+        pthread_mutex_lock(&f->dsh[d].qmu);
+        pthread_cond_broadcast(&f->dsh[d].qcv);
+        pthread_mutex_unlock(&f->dsh[d].qmu);
+    }
+    for (unsigned s = 0; s < FWD_TAB_SHARDS; s++) {
+        pthread_mutex_lock(&f->ssh[s].mu);
+        pthread_cond_broadcast(&f->ssh[s].ccv);
+        pthread_mutex_unlock(&f->ssh[s].mu);
+    }
     if (f->pl)
         peerlink_free(f->pl); /* its callbacks still find the tables; link threads waiting for room have left */
     if (f->mgr_ok)
         pthread_join(f->mgr, NULL);
-    if (f->disp_ok)
-        pthread_join(f->disp, NULL);
-    for (struct evq *e = f->qh; e;) {
-        struct evq *nx = e->next;
-        free(e);
-        e = nx;
-    }
-    for (unsigned b = 0; b < NB; b++) {
-        for (struct ent *e = f->eh[b]; e;) {
-            struct ent *nx = e->next;
+    for (uint32_t d = 0; d < f->ndisp; d++)
+        if (f->dsh[d].ok)
+            pthread_join(f->dsh[d].thr, NULL);
+    for (uint32_t d = 0; d < f->ndisp; d++) {
+        for (struct evq *e = f->dsh[d].qh; e;) {
+            struct evq *nx = e->next;
             free(e);
             e = nx;
         }
-        for (struct strm *s = f->sh[b]; s;) {
-            struct strm *nx = s->next;
-            free(s);
-            s = nx;
+        pthread_mutex_destroy(&f->dsh[d].qmu);
+        pthread_cond_destroy(&f->dsh[d].qcv);
+    }
+    for (unsigned s = 0; s < FWD_TAB_SHARDS; s++) {
+        for (unsigned b = 0; b < FWD_SHARD_BUCKETS; b++) {
+            for (struct ent *e = f->esh[s].b[b]; e;) {
+                struct ent *nx = e->next;
+                free(e);
+                e = nx;
+            }
+            for (struct strm *st = f->ssh[s].b[b]; st;) {
+                struct strm *nx = st->next;
+                free(st);
+                st = nx;
+            }
         }
+        pthread_mutex_destroy(&f->esh[s].mu);
+        pthread_mutex_destroy(&f->ssh[s].mu);
+        pthread_cond_destroy(&f->ssh[s].ccv);
     }
     free(f->nodes);
     free(f->pz[0]);
     free(f->pz[1]);
-    pthread_mutex_destroy(&f->mu);
-    pthread_mutex_destroy(&f->qmu);
-    pthread_cond_destroy(&f->ccv);
+    pthread_rwlock_destroy(&f->nodes_rw);
+    pthread_mutex_destroy(&f->dl_mu);
     pthread_cond_destroy(&f->mcv);
-    pthread_cond_destroy(&f->qcv);
+    pthread_mutex_destroy(&f->pz_mu);
     pthread_cond_destroy(&f->rcv);
     free(f);
 }
 
 void fwd_set_members(struct fwd *f, const struct fwd_member *m, uint32_t n)
 {
-    pthread_mutex_lock(&f->mu);
+    pthread_rwlock_wrlock(&f->nodes_rw);
     if (atomic_load(&f->closing)) {
-        pthread_mutex_unlock(&f->mu);
+        pthread_rwlock_unlock(&f->nodes_rw);
         return;
     }
     uint8_t *seen = calloc((size_t)f->nn + n + 1, 1); /* each of the n may be a new node */
@@ -758,15 +930,15 @@ void fwd_set_members(struct fwd *f, const struct fwd_member *m, uint32_t n)
     }
     f->nn = w;
     free(seen);
-    pthread_mutex_unlock(&f->mu);
+    pthread_rwlock_unlock(&f->nodes_rw);
 }
 
 int fwd_link_up(struct fwd *f, uint32_t peer, int kind)
 {
-    pthread_mutex_lock(&f->mu);
+    pthread_rwlock_rdlock(&f->nodes_rw);
     struct node *nd = node_of(f, peer);
     struct plink *l = nd ? nd->lk[kslot(kind)] : NULL;
-    pthread_mutex_unlock(&f->mu);
+    pthread_rwlock_unlock(&f->nodes_rw);
     return l && plink_up(l);
 }
 
@@ -797,6 +969,12 @@ int fwd_sendv(struct fwd *f, uint32_t peer, int kind, const void *hdr, size_t hn
         return FWD_E_TOOBIG;
     if (atomic_load(&f->closing))
         return FWD_E_CLOSED;
+    pthread_rwlock_rdlock(&f->nodes_rw);
+    struct node *nd = node_of(f, peer);
+    struct plink *l = nd ? nd->lk[kslot(kind)] : NULL;
+    pthread_rwlock_unlock(&f->nodes_rw);
+    if (!l)
+        return FWD_E_NOPEER;
     struct ent *e = calloc(1, sizeof *e);
     if (!e)
         abort();
@@ -805,19 +983,19 @@ int fwd_sendv(struct fwd *f, uint32_t peer, int kind, const void *hdr, size_t hn
         uint64_t now = now_ns();
         e->span = deadline_ns > now ? deadline_ns - now : 1;
     }
-    pthread_mutex_lock(&f->mu);
-    struct node *nd = node_of(f, peer);
-    struct plink *l = nd ? nd->lk[kslot(kind)] : NULL;
-    if (!l || *ent_find(f, frame_id)) {
-        pthread_mutex_unlock(&f->mu);
+    struct ent_shard *es = &f->esh[shard_idx(frame_id)];
+    pthread_mutex_lock(&es->mu);
+    if (*ent_find(es, frame_id)) {
+        pthread_mutex_unlock(&es->mu);
         free(e);
-        return l ? FWD_E_INVALID : FWD_E_NOPEER;
+        return FWD_E_INVALID;
     }
     e->l = l;
-    e->next = f->eh[hb(frame_id)];
-    f->eh[hb(frame_id)] = e;
-    f->nent++;
-    pthread_mutex_unlock(&f->mu);
+    unsigned bk = shard_bkt(frame_id);
+    e->next = es->b[bk];
+    es->b[bk] = e;
+    es->nent++;
+    pthread_mutex_unlock(&es->mu);
     uint8_t h[FWD_HDR + FWD_HDR_EXTRA_MAX];
     fwd_wire_head(h, frame_id);
     if (hn)
@@ -842,11 +1020,11 @@ int fwd_sendv(struct fwd *f, uint32_t peer, int kind, const void *hdr, size_t hn
     int rc = plink_sendv_flags(l, 0, kind == PL_KIND_FWD ? FWD_T_REQ : FWDQ_T_REQ, h, FWD_HDR + hn, p, n, 0, 1,
                                frame_id, deadline_ns, pflags);
     if (rc != PL_OK) { /* nothing was queued and on_sent never runs: the entry is ours to remove */
-        pthread_mutex_lock(&f->mu);
-        struct ent **pp = ent_find(f, frame_id);
+        pthread_mutex_lock(&es->mu);
+        struct ent **pp = ent_find(es, frame_id);
         if (*pp == e)
-            free(ent_take(f, pp));
-        pthread_mutex_unlock(&f->mu);
+            free(ent_take(es, pp));
+        pthread_mutex_unlock(&es->mu);
         return pl_err(rc);
     }
     ST(f, sent);
@@ -903,16 +1081,17 @@ int fwd_chunk(struct fwd *f, const struct fwd_from *from, uint64_t frame_id, con
     uint64_t dl = now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * MS;
     struct timespec ts = ts_at(dl);
     int took = 0;
-    pthread_mutex_lock(&f->mu);
+    struct strm_shard *ss = &f->ssh[shard_idx(frame_id)];
+    pthread_mutex_lock(&ss->mu);
     for (;;) {
         if (atomic_load(&f->closing)) {
-            pthread_mutex_unlock(&f->mu);
+            pthread_mutex_unlock(&ss->mu);
             return FWD_E_CLOSED;
         }
-        struct strm **pp = strm_find(f, from->l, from->gen, frame_id);
+        struct strm **pp = strm_find(ss, from->l, from->gen, frame_id);
         struct strm *s = *pp;
         if (!s) {
-            pthread_mutex_unlock(&f->mu);
+            pthread_mutex_unlock(&ss->mu);
             return FWD_E_DOWN;
         }
         if (s->credit || fwd_mutant == FWD_MUT_NOCREDIT) {
@@ -927,26 +1106,26 @@ int fwd_chunk(struct fwd *f, const struct fwd_from *from, uint64_t frame_id, con
             break;
         }
         if (timeout_ms <= 0) {
-            s = *strm_find(f, from->l, from->gen, frame_id);
+            s = *strm_find(ss, from->l, from->gen, frame_id);
             if (!s || !s->credit) {
-                pthread_mutex_unlock(&f->mu);
+                pthread_mutex_unlock(&ss->mu);
                 return s ? FWD_E_TIMEOUT : FWD_E_DOWN;
             }
             continue;
         }
-        f->cwaiters++;
-        int wrc = pthread_cond_timedwait(&f->ccv, &f->mu, &ts);
-        f->cwaiters--;
+        ss->cwaiters++;
+        int wrc = pthread_cond_timedwait(&ss->ccv, &ss->mu, &ts);
+        ss->cwaiters--;
         if (wrc == ETIMEDOUT) {
             /* the clock may have passed dl just as credit came: look once more */
-            s = *strm_find(f, from->l, from->gen, frame_id);
+            s = *strm_find(ss, from->l, from->gen, frame_id);
             if (!s || !s->credit) {
-                pthread_mutex_unlock(&f->mu);
+                pthread_mutex_unlock(&ss->mu);
                 return s ? FWD_E_TIMEOUT : FWD_E_DOWN;
             }
         }
     }
-    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(&ss->mu);
     uint8_t h[FWD_HDR + 1];
     fwd_wire_head(h, frame_id);
     h[FWD_HDR] = last ? 1 : 0;
@@ -956,27 +1135,28 @@ int fwd_chunk(struct fwd *f, const struct fwd_from *from, uint64_t frame_id, con
     if (fwd_mutant == FWD_MUT_CHUNKFIRST)
         return pl_err(rc);
     /* accounted after the send: a chunk that did not go keeps its credit and, the last, its stream (a retry can) */
-    pthread_mutex_lock(&f->mu);
-    struct strm **pp = strm_find(f, from->l, from->gen, frame_id);
+    pthread_mutex_lock(&ss->mu);
+    struct strm **pp = strm_find(ss, from->l, from->gen, frame_id);
     if (*pp && rc == PL_OK && last) {
         struct strm *s = *pp;
         *pp = s->next;
         free(s);
     } else if (*pp && rc != PL_OK && took) {
         (*pp)->credit++;
-        if (f->cwaiters > 0)
-            pthread_cond_broadcast(&f->ccv);
+        if (ss->cwaiters > 0)
+            pthread_cond_broadcast(&ss->ccv);
     }
-    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(&ss->mu);
     return pl_err(rc);
 }
 
 int fwd_credit(struct fwd *f, uint32_t peer, uint64_t frame_id, uint32_t chunks)
 {
-    pthread_mutex_lock(&f->mu);
-    struct ent *e = *ent_find(f, frame_id);
+    struct ent_shard *es = &f->esh[shard_idx(frame_id)];
+    pthread_mutex_lock(&es->mu);
+    struct ent *e = *ent_find(es, frame_id);
     if (!e || e->peer != peer || e->kind != PL_KIND_FWDQ || !e->written) {
-        pthread_mutex_unlock(&f->mu);
+        pthread_mutex_unlock(&es->mu);
         return FWD_E_INVALID;
     }
     struct plink *l = e->l;
@@ -987,34 +1167,35 @@ int fwd_credit(struct fwd *f, uint32_t peer, uint64_t frame_id, uint32_t chunks)
         e->deadline = now_ns() + e->span;
         arm(f, e->deadline);
     }
-    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(&es->mu);
     uint8_t b[FWD_CREDIT_LEN];
     fwd_wire_credit(b, frame_id, chunks);
     int rc = plink_sendv(l, gen, FWDQ_T_CREDIT, NULL, 0, b, sizeof b, 1000, 0, 0, 0);
     if (rc != PL_OK) { /* the owner never got it */
-        pthread_mutex_lock(&f->mu);
-        struct ent *e2 = *ent_find(f, frame_id);
+        pthread_mutex_lock(&es->mu);
+        struct ent *e2 = *ent_find(es, frame_id);
         if (e2 == e) {
             e->owed = e->owed > chunks ? e->owed - chunks : 0;
             if (!e->owed)
                 e->deadline = 0;
         }
-        pthread_mutex_unlock(&f->mu);
+        pthread_mutex_unlock(&es->mu);
     }
     return pl_err(rc);
 }
 
 int fwd_cancel(struct fwd *f, uint32_t peer, uint64_t frame_id)
 {
-    pthread_mutex_lock(&f->mu);
-    struct ent **pp = ent_find(f, frame_id);
+    struct ent_shard *es = &f->esh[shard_idx(frame_id)];
+    pthread_mutex_lock(&es->mu);
+    struct ent **pp = ent_find(es, frame_id);
     struct ent *e = *pp;
     if (!e || e->peer != peer) {
-        pthread_mutex_unlock(&f->mu);
+        pthread_mutex_unlock(&es->mu);
         return FWD_E_INVALID;
     }
-    ent_take(f, pp); /* from here no event of it is enqueued: every one looks it up under f->mu */
-    pthread_mutex_unlock(&f->mu);
+    ent_take(es, pp); /* from here no event of it is enqueued: every one looks it up under es->mu */
+    pthread_mutex_unlock(&es->mu);
     int out = FWD_WRITTEN;
     if (!e->written && plink_unqueue(e->l, frame_id))
         out = FWD_NEVER_WRITTEN;

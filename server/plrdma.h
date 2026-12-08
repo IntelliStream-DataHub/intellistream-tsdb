@@ -173,8 +173,7 @@ struct plr_pool_cfg {
     uint16_t send_slots;  /* send slots of a connection */
     uint8_t sl, rnr_retry, retry_cnt, timeout; /* the queue pairs' (rnr_retry 0 in tests: no receive is an error) */
 };
-#define PLR_POOL_CFG_DEFAULT                                                                                           \
-    {NULL, 0, (size_t)64 << 20, 32768, 12, 4, 16, 0, 3, 7, 14}
+#define PLR_POOL_CFG_DEFAULT {NULL, 0, (size_t)64 << 20, 32768u, 12u, 4u, 16u, 0, 3, 7, 14}
 
 struct plr_pool;
 /* Opens the device, checks RLIMIT_MEMLOCK against pool_bytes (a line naming both, ENOMEM), maps and registers the
