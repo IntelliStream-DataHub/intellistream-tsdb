@@ -701,7 +701,7 @@ start_3node_cluster() {
     for i in 1 2 3; do
         mkdir -p "$cdir/n$i/data" "$cdir/n$i/state"
         "$tsdb_bin" disk init "$cdir/n$i/data:nvme" >/dev/null 2>&1 || fail "$tag: disk init n$i failed"
-        TSDB_DISK_SYSROOT="$scratch/nosys" "$tsdbd_bin" --cluster --no-auth --io "$IO_BACKEND" \
+        TSDB_DISK_SYSROOT="$scratch/nosys" "$tsdbd_bin" --cluster --role compute,storage,coordinator --no-auth --io "$IO_BACKEND" \
             --disk "$cdir/n$i/data:nvme" --allow-shared-device --state-dir "$cdir/n$i/state" \
             --rack "rack$i" --cluster-secret-file "$sec" --port 0 --peer-port 0 \
             --port-file "$cdir/n$i/port" --exit-with-parent="$me" >"$scratch/${tag}_n$i.log" 2>&1 &

@@ -129,6 +129,8 @@ rb_start_node() {
     elif [ "$n" -ge 3 ]; then
         io_args=(--io epoll)
     fi
+    local role_args=()
+    case " $* " in *" --role "*|*" --witness "*) ;; *) role_args=(--role compute,storage,coordinator) ;; esac
     "$B/tsdbd" --cluster --no-auth \
         --state-dir "$ndir/state" \
         --disk "$ndir/nvme:nvme" --allow-shared-device \
@@ -136,7 +138,7 @@ rb_start_node() {
         --cluster-secret-file "$RUNBOOK_CLUSTER_DIR/secret" \
         --port 0 --peer-port 0 --port-file "$ndir/port" \
         --exit-with-parent="$parent" \
-        ${io_args[@]+"${io_args[@]}"} "$@" >>"$ndir/log" 2>&1 &
+        ${role_args[@]+"${role_args[@]}"} ${io_args[@]+"${io_args[@]}"} "$@" >>"$ndir/log" 2>&1 &
     local pid=$!
     echo "$pid" > "$ndir/pid"
     RB_PIDS+=("$pid")
@@ -155,6 +157,8 @@ rb_start_node_custom() {
     elif [ "$n" -ge 3 ]; then
         io_args=(--io epoll)
     fi
+    local role_args=()
+    case " $* " in *" --role "*|*" --witness "*) ;; *) role_args=(--role compute,storage,coordinator) ;; esac
     "$B/tsdbd" --cluster --no-auth \
         --state-dir "$ndir/state" \
         --allow-shared-device \
@@ -162,7 +166,7 @@ rb_start_node_custom() {
         --cluster-secret-file "$RUNBOOK_CLUSTER_DIR/secret" \
         --port 0 --peer-port 0 --port-file "$ndir/port" \
         --exit-with-parent="$parent" \
-        ${io_args[@]+"${io_args[@]}"} "$@" >>"$ndir/log" 2>&1 &
+        ${role_args[@]+"${role_args[@]}"} ${io_args[@]+"${io_args[@]}"} "$@" >>"$ndir/log" 2>&1 &
     local pid=$!
     echo "$pid" > "$ndir/pid"
     RB_PIDS+=("$pid")

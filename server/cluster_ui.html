@@ -151,7 +151,7 @@ tr:last-child td{border-bottom:0}
     <div><span class="banner-title">Poll error:</span><span id="errText"></span></div>
   </div>
   <div id="scopeBanner" class="banner banner-info">
-    <div><span class="banner-title">Watcher gateway (self_only):</span><span>This node is not a Raft voter; remote nodes show committed metadata while live per-disk usage and heartbeat age are self-only. Open any voter gateway for cluster-wide live disk telemetry.</span></div>
+    <div><span class="banner-title">Watcher gateway (self_only):</span><span>This node is not a Raft voter; remote nodes show committed metadata while live per-disk usage and heartbeat age are self-only. Open any voter gateway or coordinator for cluster-wide live disk telemetry.</span></div>
   </div>
   <div id="warnBanner" class="banner banner-warn">
     <div><span class="banner-title" id="warnTitle">Active warnings</span></div>
@@ -190,7 +190,7 @@ tr:last-child td{border-bottom:0}
             <button type="button" data-role="all" class="active">All</button>
             <button type="button" data-role="gateway">Gateways</button>
             <button type="button" data-role="storage">Storage</button>
-            <button type="button" data-role="witness">Witness</button>
+            <button type="button" data-role="witness">Coordinator / Witness</button>
           </div>
           <div class="seg" id="stateFilter">
             <button type="button" data-state="all" class="active">All</button>
@@ -370,7 +370,7 @@ tr:last-child td{border-bottom:0}
       if (n.state === "up") nUp++; else nBad++;
       if (n.gateway) nGw++;
       else if (n.role === "storage") nSto++;
-      else if (n.role === "witness") nWit++;
+      else if (n.role === "witness" || n.role === "coordinator") nWit++;
     }
     $("kpiNodesVal").textContent = nUp + " / " + nodes.length + " UP";
     var nt = $("kpiNodesTag");
@@ -379,7 +379,7 @@ tr:last-child td{border-bottom:0}
     var ns = $("kpiNodesSub"); clear(ns);
     ns.appendChild(el("span", "", "Gateways: " + nGw));
     ns.appendChild(el("span", "", "Storage: " + nSto));
-    ns.appendChild(el("span", "", "Witness: " + nWit));
+    ns.appendChild(el("span", "", "Coordinators: " + nWit));
 
     /* KPI 2: Disks */
     var dTotal = 0, dUp = 0, dBad = 0, cNvme = 0, cSsd = 0, cHdd = 0, capBytes = 0, usedBytes = 0, haveUsed = 0;
@@ -475,7 +475,7 @@ tr:last-child td{border-bottom:0}
       var n = nodes[i];
       if (state.role === "gateway" && !n.gateway) continue;
       if (state.role === "storage" && n.role !== "storage") continue;
-      if (state.role === "witness" && n.role !== "witness") continue;
+      if (state.role === "witness" && n.role !== "witness" && n.role !== "coordinator") continue;
       if (state.issueOnly && !nodeHasIssue(n, set)) continue;
       if (q){
         var hay = ("#" + n.id + " " + n.role + " " + n.state + " " + (n.rack||"") + " " + (n.addr||"") + " " + (n.peer||"") + " " + (n.build||"")).toLowerCase();
@@ -501,12 +501,12 @@ tr:last-child td{border-bottom:0}
       var left = el("div", "node-id");
       left.appendChild(el("span", "", "Node #" + n.id + (n.id === cl.self_id ? " (self)" : "")));
       left.appendChild(el("span", statePillCls(n.state), n.state.toUpperCase()));
-      left.appendChild(el("span", "pill pill-dim", n.role));
+      left.appendChild(el("span", (n.role === "witness" || n.role === "coordinator") ? "pill pill-info" : "pill pill-dim", n.role));
       if (n.gateway) left.appendChild(el("span", "pill pill-info", "GW"));
       if (n.id === cl.raft_leader) left.appendChild(el("span", "pill pill-ok", "RAFT LEADER"));
       else if (n.voter) left.appendChild(el("span", "pill pill-dim", "VOTER"));
       else if (n.learner) left.appendChild(el("span", "pill pill-warn", "LEARNER"));
-      if (n.capability && n.capability !== "none" && n.role !== "witness")
+      if (n.capability && n.capability !== "none" && n.role !== "witness" && n.role !== "coordinator")
         left.appendChild(el("span", "pill pill-dim", "cap:" + n.capability));
       hd.appendChild(left);
 
@@ -597,7 +597,7 @@ tr:last-child td{border-bottom:0}
         tbl.appendChild(tb);
         tw.appendChild(tbl);
         card.appendChild(tw);
-      } else if (n.role !== "witness") {
+      } else if (n.role !== "witness" && n.role !== "coordinator") {
         card.appendChild(el("div", "empty", "No registered disks reported."));
       }
       wrap.appendChild(card);

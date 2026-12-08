@@ -182,6 +182,7 @@ start_node() {
         --metrics-port auto \
         --exit-with-parent="$E2E_PARENT_PID" \
         --cluster \
+        --role compute,storage,coordinator \
         --cluster-secret-file "$E2E_SECRET" \
         --rack "rack${n}" \
         >> "${ndir}/log" 2>&1 &

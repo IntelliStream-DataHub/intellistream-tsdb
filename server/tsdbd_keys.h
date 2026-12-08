@@ -100,10 +100,12 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_I("query.lttb.max.threshold", "lttb-max-threshold", "16777216", "Most points an LTTB query may ask for."),
     /* metrics */
     CK_S("metrics.port", "metrics-port", "", "The Prometheus port (a number, or auto for one the kernel chooses). Off by default."),
-    CK_S("metrics.bind", "metrics-bind", "", "The address of the metrics port. Default: server.listen."),
+    CK_S("metrics.bind", "metrics-bind", "",
+         "The address of the metrics port. Default: server.listen, or 127.0.0.1 when metrics.ui is true."),
     CK_B("metrics.ui", "metrics-ui", "false",
          "Serve the single-page cluster and disk health monitoring UI on the metrics port (/ and /api/cluster). "
-         "Gateway cluster nodes only (--cluster with --role both or compute); requires --metrics-port."),
+         "Cluster gateway or coordinator nodes only (--cluster with compute or coordinator in --role, or --witness); "
+         "requires --metrics-port. Defaults metrics.bind to 127.0.0.1 when unset."),
     /* stats and the latest table */
     CK_N("stats.enabled", "no-stats", "true", "false turns the statistics (docs/design-stats.md) off."),
     CK_S("tenants.file", "tenants", "",
@@ -126,7 +128,8 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_S("cluster.state.dir", "state-dir", "", "Where the metadata group keeps its state (a local disk, never storage.dir)."),
     CK_S("cluster.power.feed", "power-feed", "", "The power feed of this node, a failure domain."),
     CK_S("cluster.bmc", "bmc", "", "The address of this node's BMC, for fencing."),
-    CK_B("cluster.witness", "witness", "false", "A member that only votes: no volumes, no client port."),
+    CK_B("cluster.witness", "witness", "false",
+         "Alias for cluster.role = coordinator: a member that only votes in metadata Raft (no volumes, no client port)."),
     CK_E("cluster.read.barrier", "read-barrier", "on|off", "on", "Whether reads wait for the leader's confirmation."),
     CK_E("cluster.peer.check", "peer-check", "none|header|full", "none",
          "The check on every frame of the data links between members: none (the payloads' own checksums and the "
@@ -180,9 +183,10 @@ static const struct cfg_key tsdbd_keys[] = {
          "without an answer (its outcome is unknown). 0: no limit (a dead link still ends it)."),
     CK_I("cluster.fwd.workers", "fwd-workers", "4",
          "Worker threads reserved for requests other members forward here (more start while all of them wait)."),
-    CK_E("cluster.role", "role", "both|compute|storage", "both",
-         "Declared role of this member: both (client gateway, compute and storage as disks allow), compute (client "
-         "gateway and log replicas only), or storage (internal cluster traffic and chunk stores only; no client port)."),
+    CK_L("cluster.role", "role", "",
+         "Required in cluster mode (unless cluster.witness is true): comma- or +-separated list of compute (client "
+         "gateway and log replicas), storage (chunk stores), and coordinator (metadata Raft voter); alias both = "
+         "compute,storage,coordinator. coordinator alone holds no volumes or client port."),
     CK_B("cluster.allow.shared.device", "allow-shared-device", "false",
          "Allow a disk on the same file system as /, cluster.state.dir or another disk (for test harnesses and "
          "one-disk development hosts; health warns while set)."),

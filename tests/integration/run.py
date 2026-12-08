@@ -185,6 +185,8 @@ class Server:
                 subprocess.run([str(self.ctx.tsdb), "disk", "init", "%s:ssd" % self.dir], check=True)
             if "--allow-shared-device" not in extra:
                 extra.append("--allow-shared-device")
+            if "--role" not in extra:
+                extra.extend(["--role", "compute,storage,coordinator"])
         cmd = [str(self.ctx.tsdbd), "--dir", str(self.dir), "--listen", "127.0.0.1", "--port", "0",
                "--port-file", str(pf), "--workers", "4", "--io", self.io, "--exit-with-parent=%d" % os.getpid()] + \
               ([] if self.ctx.auth else ["--no-auth"]) + \

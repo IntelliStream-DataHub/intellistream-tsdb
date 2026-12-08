@@ -371,7 +371,7 @@ declare -a NPID NCLI NPEER
 start_base_node() {
     local i="$1"
     mkdir -p "$scratch/n$i/data" "$scratch/n$i/state"
-    TSDB_DISK_SYSROOT="$scratch/nosys" "$BASE_DIR/tsdbd" --cluster --no-auth --io "$IO_BACKEND" \
+    TSDB_DISK_SYSROOT="$scratch/nosys" "$BASE_DIR/tsdbd" --cluster --role compute,storage,coordinator --no-auth --io "$IO_BACKEND" \
         --disk "$scratch/n$i/data:nvme" --allow-shared-device --state-dir "$scratch/n$i/state" \
         --rack "rack$i" --cluster-secret-file "$sec" --port 0 --peer-port 0 \
         --port-file "$scratch/n$i/port" --exit-with-parent="$me" >>"$scratch/n$i.log" 2>&1 &
@@ -492,7 +492,7 @@ for kind in "${KINDS[@]}"; do
 
     if [ "$kind" = "disk" ] || [ "$kind" = "meta" ]; then
         run_expect_refuse_1 "${kind}-bump tsdbd on base node 3 dirs" "$scratch/${kind}_n3_try.log" \
-            env TSDB_DISK_SYSROOT="$scratch/nosys" "$bump_tsdbd" --cluster --no-auth --io "$IO_BACKEND" \
+            env TSDB_DISK_SYSROOT="$scratch/nosys" "$bump_tsdbd" --cluster --role compute,storage,coordinator --no-auth --io "$IO_BACKEND" \
             --disk "$scratch/n3/data:nvme" --allow-shared-device --state-dir "$scratch/n3/state" \
             --rack rack3 --cluster-secret-file "$sec" --port 0 --peer-port 0 \
             --port-file "$scratch/n3/port_try" --exit-with-parent="$me"
@@ -520,7 +520,7 @@ for kind in "${KINDS[@]}"; do
         # HELLO by base peers 1 & 2, never rejoining the cluster.
         n1_off=$(file_size_bytes "$scratch/n1.log")
         n2_off=$(file_size_bytes "$scratch/n2.log")
-        TSDB_DISK_SYSROOT="$scratch/nosys" "$bump_tsdbd" --cluster --no-auth --io "$IO_BACKEND" \
+        TSDB_DISK_SYSROOT="$scratch/nosys" "$bump_tsdbd" --cluster --role compute,storage,coordinator --no-auth --io "$IO_BACKEND" \
             --disk "$scratch/n3/data:nvme" --allow-shared-device --state-dir "$scratch/n3/state" \
             --rack rack3 --cluster-secret-file "$sec" --port 0 --peer-port 0 \
             --port-file "$scratch/n3/port_peer_try" --exit-with-parent="$me" >"$scratch/peer_n3_try.log" 2>&1 &
@@ -559,7 +559,7 @@ for kind in "${KINDS[@]}"; do
     n1_off=$(file_size_bytes "$scratch/n1.log")
     n2_off=$(file_size_bytes "$scratch/n2.log")
     n3_off=$(file_size_bytes "$scratch/n3.log")
-    TSDB_DISK_SYSROOT="$scratch/nosys" "$bump_tsdbd" --cluster --no-auth --io "$IO_BACKEND" \
+    TSDB_DISK_SYSROOT="$scratch/nosys" "$bump_tsdbd" --cluster --role compute,storage,coordinator --no-auth --io "$IO_BACKEND" \
         --disk "$cand_dir/data:nvme" --allow-shared-device --state-dir "$cand_dir/state" \
         --rack rack4 --cluster-secret-file "$sec" --port 0 --peer-port 0 \
         --port-file "$cand_dir/port" --exit-with-parent="$me" >"$scratch/${kind}_cand.log" 2>&1 &
@@ -589,7 +589,7 @@ for kind in "${KINDS[@]}"; do
     "$bump_tsdb" disk init "$bclus/data:nvme" >/dev/null 2>&1 || fail "$kind: bclus disk init failed"
     "$BASE_DIR/tsdb" disk init "$bcand/data:nvme" >/dev/null 2>&1 || fail "$kind: bcand disk init failed"
 
-    TSDB_DISK_SYSROOT="$scratch/nosys" "$bump_tsdbd" --cluster --no-auth --io "$IO_BACKEND" \
+    TSDB_DISK_SYSROOT="$scratch/nosys" "$bump_tsdbd" --cluster --role compute,storage,coordinator --no-auth --io "$IO_BACKEND" \
         --disk "$bclus/data:nvme" --allow-shared-device --state-dir "$bclus/state" \
         --rack rack1 --cluster-secret-file "$sec" --port 0 --peer-port 0 \
         --port-file "$bclus/port" --exit-with-parent="$me" >"$scratch/${kind}_bclus.log" 2>&1 &
@@ -601,7 +601,7 @@ for kind in "${KINDS[@]}"; do
     "$bump_tsdb" cluster init "$bclus_peer" --secret-file "$sec" --node-timeout-ms 2000 --heartbeat-ms 200 \
         >"$scratch/${kind}_bclus_init.out" 2>&1 || fail "$kind: bump cluster init failed"
 
-    TSDB_DISK_SYSROOT="$scratch/nosys" "$BASE_DIR/tsdbd" --cluster --no-auth --io "$IO_BACKEND" \
+    TSDB_DISK_SYSROOT="$scratch/nosys" "$BASE_DIR/tsdbd" --cluster --role compute,storage,coordinator --no-auth --io "$IO_BACKEND" \
         --disk "$bcand/data:nvme" --allow-shared-device --state-dir "$bcand/state" \
         --rack rack2 --cluster-secret-file "$sec" --port 0 --peer-port 0 \
         --port-file "$bcand/port" --exit-with-parent="$me" >"$scratch/${kind}_bcand.log" 2>&1 &

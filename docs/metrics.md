@@ -1,7 +1,8 @@
 # Prometheus metrics
 
 `tsdbd --metrics-port 9170` serves `GET /metrics` in the Prometheus text format (0.0.4) on a port of its own.
-It is off by default and binds to `--listen` unless `--metrics-bind ADDR` says otherwise. Unlike the main port it
+It is off by default and binds to `--listen` unless `--metrics-bind ADDR` says otherwise (or `127.0.0.1` when
+`--metrics-ui` is enabled without `--metrics-bind`). Unlike the main port it
 has no login, so Prometheus can scrape it as it is: bind it to a trusted interface. It shows counts for the whole
 server and per volume, never user names, series names or values; the per-volume gauges name each volume's
 directory (`path`), so with a volume per tenant whoever reaches the port sees each tenant's volume path, rows and
@@ -18,10 +19,11 @@ The endpoint runs on one thread, apart from the event loop and the workers. A sc
 counters and takes the part-list lock of each volume briefly; it never runs a query. A client that
 sends a request slowly, or not at all, is dropped after 2 seconds; a request head over 4 KB gets 431;
 only `GET` and `HEAD` of `/metrics` are answered (404, 405 and 400 otherwise); every connection closes
-after one reply. On cluster gateway nodes (`--cluster` with `--role both` or `--role compute`), adding `--metrics-ui`
-(`metrics.ui = true`) also serves a self-contained single-page cluster and disk health monitoring dashboard at `/`
-(`/ui`, `/index.html`) backed by `GET /api/cluster` (read-only operational metadata only, no secrets or series names;
-these requests do not increment `tsdb_metrics_scrapes_total` or `tsdb_metrics_rejected_total`). When 64 connections wait for their request, the oldest is closed to make room, so a crowd
+after one reply. On cluster gateway or coordinator nodes (`--cluster` with `compute` or `coordinator` in `--role`, or
+`--witness`), adding `--metrics-ui` (`metrics.ui = true`) also serves a self-contained single-page cluster and disk
+health monitoring dashboard at `/` (`/ui`, `/index.html`) backed by `GET /api/cluster` (read-only operational metadata
+only, no secrets or series names; these requests do not increment `tsdb_metrics_scrapes_total` or
+`tsdb_metrics_rejected_total`) and defaults `--metrics-bind` to `127.0.0.1` when unset. When 64 connections wait for their request, the oldest is closed to make room, so a crowd
 of idle connections cannot keep a real scraper out. None of this touches the main port. Without `--metrics-port` the server's counting hooks return at once
 (one predictable branch per call). A reply has one 1 s budget for header and body together. A bad
 `--metrics-port` value, or a port that cannot be bound or a thread that cannot start, stops tsdbd at startup.
@@ -34,8 +36,8 @@ directory) and `path`.
 | metric | type | meaning |
 |---|---|---|
 | `tsdb_build_info{version,build,simd,cpu_level}` | gauge | always 1; `version` is the release (e.g. 0.11.0), `build` the git describe of the build; `cpu_level` is `native`, or the codec level of a portable build |
-| `tsdb_io_backend_info{backend}` | gauge | `io_uring`, `epoll`, or `none` (on `--role storage` nodes, which run no client event loop) |
-| `tsdb_role_info{role}` | gauge | `writer`, `read-only`, `follower`, or `storage` (cluster `--role storage` nodes) |
+| `tsdb_io_backend_info{backend}` | gauge | `io_uring`, `epoll`, or `none` (on `--role storage` and `--role coordinator` nodes, which run no client event loop) |
+| `tsdb_role_info{role}` | gauge | `writer`, `read-only`, `follower`, `storage` (cluster `--role storage` nodes), or `coordinator` (cluster `--role coordinator` / `--witness` nodes) |
 | `tsdb_start_time_seconds` | gauge | Unix time of the start |
 | `tsdb_clock_unsynchronized` | gauge | 1 when the local kernel clock reports unsynchronized (`adjtimex` `STA_UNSYNC` or `TIME_ERROR`), else 0 (exported on every Linux server; omitted where unavailable) |
 | `tsdb_clock_max_error_seconds` | gauge | local kernel clock maximum error bound in seconds (`adjtimex` `maxerror`; exported on every Linux server; omitted where unavailable) |

@@ -174,7 +174,7 @@ for i in 1 2 3; do
     mkdir -p "$scratch/n$i/nvme" "$scratch/n$i/hdd" "$scratch/n$i/state"
     "$T" disk init "$scratch/n$i/nvme:nvme" >/dev/null 2>&1 || fail "disk init n$i nvme failed"
     "$T" disk init "$scratch/n$i/hdd:hdd" >/dev/null 2>&1 || fail "disk init n$i hdd failed"
-    TSDB_DISK_SYSROOT="$scratch/nosys" "$D_BIN" --cluster --no-auth --io epoll --state-dir "$scratch/n$i/state" \
+    TSDB_DISK_SYSROOT="$scratch/nosys" "$D_BIN" --cluster --role compute,storage,coordinator --no-auth --io epoll --state-dir "$scratch/n$i/state" \
         --disk "$scratch/n$i/nvme:nvme" --disk "$scratch/n$i/hdd:hdd" --allow-shared-device \
         --rack "rack$i" --cluster-secret-file "$sec" --port 0 --peer-port 0 \
         --port-file "$scratch/n$i/port" --exit-with-parent="$me" >"$scratch/n$i.log" 2>&1 &
@@ -662,7 +662,7 @@ declare -a zpeers=()
 for i in 1 2 3 4; do
     mkdir -p "$zdir/n$i/state"
     "$T" disk init "$zdir/n$i/nvme:nvme" "$zdir/n$i/hdd:hdd" >/dev/null || fail "zpool disk init n$i failed"
-    "$D_BIN" --cluster --no-auth --io epoll --allow-shared-device \
+    "$D_BIN" --cluster --role compute,storage,coordinator --no-auth --io epoll --allow-shared-device \
         --state-dir "$zdir/n$i/state" \
         --disk "$zdir/n$i/nvme:nvme" \
         --disk "$zdir/n$i/hdd:hdd" \

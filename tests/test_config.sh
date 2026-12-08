@@ -257,14 +257,14 @@ while IFS= read -r row; do
             case $key in
             cluster.witness)
                 lines+=('cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st')
-                [ $eff = false ] && extra="--dir /x" ;;
+                [ $eff = false ] && extra="--dir /x --role compute,storage,coordinator" ;;
             cluster.enabled)
                 lines+=('storage.dir = /x')
-                [ $eff = true ] && extra="--cluster-secret-file /s --state-dir /st" ;;
+                [ $eff = true ] && extra="--cluster-secret-file /s --state-dir /st --role compute,storage,coordinator" ;;
             cluster.*)
-                lines+=('storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st') ;;
+                lines+=('storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st' 'cluster.role = compute,storage,coordinator') ;;
             metrics.ui)
-                lines+=('storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st' 'metrics.port = 9100') ;;
+                lines+=('storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st' 'cluster.role = compute,storage,coordinator' 'metrics.port = 9100') ;;
             *) lines+=('storage.dir = /x') ;;
             esac
             cfg bool.properties "${lines[@]}"
@@ -334,7 +334,7 @@ fi
 # --cluster=false turns the cluster off whatever the file says: the other cluster.* keys of the file are left out, and
 # named; without it the cluster settings in a file that has the cluster off are refused with their names and lines
 cfg cl.properties 'storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st' \
-    'cluster.peer.port = 7100' 'cluster.rack = r1'
+    'cluster.role = compute,storage,coordinator' 'cluster.peer.port = 7100' 'cluster.rack = r1'
 "$B/tsdbd" --config "$dir/cl.properties" --check-config > /dev/null 2>&1 || fail "the cluster file is refused"
 out=$("$B/tsdbd" --config "$dir/cl.properties" --cluster=false --check-config 2>"$dir/cl.err") \
     || fail "--cluster=false over a cluster file: $(cat "$dir/cl.err")"
@@ -351,21 +351,62 @@ refused "--peer-port with no cluster" 'cluster settings are given (--peer-port)'
 # a bare --cluster=false with no file keys is just off
 out=$("$B/tsdbd" --no-config --dir /x --cluster=false --check-config 2>&1) || fail "--cluster=false alone: $out"
 
-# storage.disks, cluster.role and cluster.allow.shared.device (R13 r13-start)
+# storage.disks, cluster.role and cluster.allow.shared.device (R13 r13-start, composable multi-role)
 cfg diskcfg.properties 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st' \
     'storage.disks = /nvme0:nvme, /hdd1:hdd' 'cluster.role = both' 'cluster.allow.shared.device = true'
 out=$("$B/tsdbd" --config "$dir/diskcfg.properties" --check-config 2>&1) || fail "storage.disks/role refused: $out"
 check "storage.disks effective" "$(echo "$out" | grep '^storage.disks = ')" "storage.disks = /nvme0:nvme, /hdd1:hdd"
-check "cluster.role effective" "$(echo "$out" | grep '^cluster.role = ')" "cluster.role = both"
+check "cluster.role effective (both alias)" "$(echo "$out" | grep '^cluster.role = ')" "cluster.role = compute,storage,coordinator"
 check "cluster.allow.shared.device effective" "$(echo "$out" | grep '^cluster.allow.shared.device = ')" "cluster.allow.shared.device = true"
+refused "--cluster without --role or --witness" "--cluster requires --role" \
+    "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --check-config
 refused "--disk without --cluster" "for --cluster" "$B/tsdbd" --no-config --dir /x --disk /nvme0:nvme --check-config
-refused "bad --disk class" "unknown class" "$B/tsdbd" --no-config --cluster --cluster-secret-file /s --state-dir /st --disk /nvme0:tape --check-config
-refused "bad --role" "expected both, compute or storage" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role worker --check-config
+refused "bad --disk class" "unknown class" "$B/tsdbd" --no-config --cluster --cluster-secret-file /s --state-dir /st --role compute,storage,coordinator --disk /nvme0:tape --check-config
+refused "bad --role" "expected comma- or +-separated list of compute, storage, coordinator" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role worker --check-config
+refused "empty --role" "expected comma- or +-separated list" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role "" --check-config
+refused "trailing comma --role" "expected comma- or +-separated list" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role "compute," --check-config
+refused "double plus --role" "expected comma- or +-separated list" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role "compute++storage" --check-config
 refused "--role without --cluster" "cluster settings are given (--role)" "$B/tsdbd" --no-config --dir /x --role compute --check-config
+refused "--witness with conflicting --role storage" "conflicts with --role" \
+    "$B/tsdbd" --no-config --witness --cluster --cluster-secret-file /s --state-dir /st --role storage --check-config
+refused "--witness with conflicting --role compute" "conflicts with --role" \
+    "$B/tsdbd" --no-config --witness --cluster --cluster-secret-file /s --state-dir /st --role compute --check-config
+refused "--role coordinator with --dir" "takes no --dir" \
+    "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role coordinator --check-config
+refused "--role coordinator with --disk" "no --disk" \
+    "$B/tsdbd" --no-config --disk /nvme0:nvme --cluster --cluster-secret-file /s --state-dir /st --role coordinator --check-config
+refused "--role coordinator with --tls-cert" "no client gateway" \
+    "$B/tsdbd" --no-config --cluster --cluster-secret-file /s --state-dir /st --role coordinator --tls-cert /c --tls-key /k --check-config
 refused "--role storage with --client-rdma on" "no client gateway" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role storage --client-rdma on --check-config
 refused "--role storage with --tls-cert" "no client gateway" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role storage --tls-cert /c --tls-key /k --check-config
-out=$("$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role storage --check-config 2>&1) || fail "--role storage --check-config refused: $out"
-check "--role storage effective" "$(echo "$out" | grep '^cluster.role = ')" "cluster.role = storage"
+for spec in \
+    "compute:compute" \
+    "storage:storage" \
+    "compute,storage:compute,storage" \
+    "compute+storage:compute,storage" \
+    "storage,compute:compute,storage" \
+    "compute,coordinator:compute,coordinator" \
+    "compute+coordinator:compute,coordinator" \
+    "storage,coordinator:storage,coordinator" \
+    "compute,storage,coordinator:compute,storage,coordinator" \
+    "both:compute,storage,coordinator"; do
+    arg=${spec%%:*}
+    want=${spec#*:}
+    out=$("$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role "$arg" --check-config 2>&1) \
+        || fail "--role $arg --check-config refused: $out"
+    check "--role $arg effective" "$(echo "$out" | grep '^cluster.role = ')" "cluster.role = $want"
+done
+out=$("$B/tsdbd" --no-config --cluster --cluster-secret-file /s --state-dir /st --role coordinator --check-config 2>&1) \
+    || fail "--role coordinator --check-config refused: $out"
+check "--role coordinator effective" "$(echo "$out" | grep '^cluster.role = ')" "cluster.role = coordinator"
+cfg rolefile.properties 'storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st' \
+    'cluster.role = compute, coordinator'
+out=$("$B/tsdbd" --config "$dir/rolefile.properties" --check-config 2>&1) || fail "cluster.role file list refused: $out"
+check "cluster.role file list" "$(echo "$out" | grep '^cluster.role = ')" "cluster.role = compute,coordinator"
+cfg roleplus.properties 'storage.dir = /x' 'cluster.enabled = true' 'cluster.secret.file = /s' 'cluster.state.dir = /st' \
+    'cluster.role = storage+coordinator'
+out=$("$B/tsdbd" --config "$dir/roleplus.properties" --check-config 2>&1) || fail "cluster.role file + refused: $out"
+check "cluster.role file +" "$(echo "$out" | grep '^cluster.role = ')" "cluster.role = storage,coordinator"
 refused "--allow-shared-device without --cluster" "cluster settings are given (--allow-shared-device)" "$B/tsdbd" --no-config --dir /x --allow-shared-device --check-config
 
 # storage.tiers and storage.tier.cache (R15 D16, D17)
@@ -498,7 +539,7 @@ fi
 # --peer-advertise longer than the metadata's address field (META_ADDR_MAX 128) is refused at the option, not later in cluster_start
 "$B/tsdb" cluster secret "$dir/pa.secret" > /dev/null 2>&1 || fail "tsdb cluster secret"
 long=$(printf 'h%.0s' $(seq 130))
-out=$("$B/tsdbd" --dir "$dir/pa-db" --no-auth --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" \
+out=$("$B/tsdbd" --dir "$dir/pa-db" --no-auth --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" \
     --peer-advertise "$long:1" 2>&1)
 rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q -- '--peer-advertise wants HOST:PORT' \
@@ -507,50 +548,60 @@ cfg cli-bad.properties 'client.server = x' 'client.nope = 1'
 refused "CLI unknown key" 'cli-bad.properties:2' "$B/tsdb" --config "$dir/cli-bad.properties" --check-config
 
 # RDMA parser edge cases (empty strings, trailing commas, > 49.7d retry_s)
-refused "empty --peer-rdma-kinds" '--peer-rdma-kinds' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-kinds "" --check-config
-refused "trailing comma --peer-rdma-kinds" '--peer-rdma-kinds' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-kinds "log," --check-config
-refused "empty --peer-rdma-sl" '--peer-rdma-sl' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-sl "" --check-config
-refused "trailing comma --peer-rdma-sl" '--peer-rdma-sl' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-sl "1," --check-config
-refused "empty --peer-rdma-device" '--peer-rdma-device' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-device "" --check-config
-refused "trailing comma --peer-rdma-device" '--peer-rdma-device' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-device "mlx5_0," --check-config
-"$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-retry-s 5000000 --check-config > /dev/null 2>&1 || fail "--peer-rdma-retry-s 5000000 refused"
-out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-cm --check-config 2>&1) || fail "--peer-rdma-cm refused: $out"
+refused "empty --peer-rdma-kinds" '--peer-rdma-kinds' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-kinds "" --check-config
+refused "trailing comma --peer-rdma-kinds" '--peer-rdma-kinds' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-kinds "log," --check-config
+refused "empty --peer-rdma-sl" '--peer-rdma-sl' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-sl "" --check-config
+refused "trailing comma --peer-rdma-sl" '--peer-rdma-sl' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-sl "1," --check-config
+refused "empty --peer-rdma-device" '--peer-rdma-device' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-device "" --check-config
+refused "trailing comma --peer-rdma-device" '--peer-rdma-device' "$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-device "mlx5_0," --check-config
+"$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-retry-s 5000000 --check-config > /dev/null 2>&1 || fail "--peer-rdma-retry-s 5000000 refused"
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --peer-rdma-cm --check-config 2>&1) || fail "--peer-rdma-cm refused: $out"
 check "--peer-rdma-cm effective value" "$(echo "$out" | grep '^cluster.peer.rdma.cm = ')" "cluster.peer.rdma.cm = true"
 
-# --metrics-ui / metrics.ui: gateway cluster nodes only, requires --metrics-port
+# --metrics-ui / metrics.ui: cluster gateway or coordinator nodes, requires --metrics-port, defaults metrics.bind to 127.0.0.1
 refused "--metrics-ui without --metrics-port" '--metrics-ui requires --metrics-port' \
-    "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --metrics-ui --check-config
-refused "--metrics-ui without --cluster" '--metrics-ui is only supported on cluster gateway nodes' \
+    "$B/tsdbd" --no-config --dir "$dir/db" --cluster --role compute,storage,coordinator --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --metrics-ui --check-config
+refused "--metrics-ui without --cluster" '--metrics-ui is only supported on cluster gateway or coordinator nodes' \
     "$B/tsdbd" --no-config --dir "$dir/db" --metrics-port 9100 --metrics-ui --check-config
-refused "--metrics-ui with --role storage" '--metrics-ui is only supported on cluster gateway nodes' \
+refused "--metrics-ui with --role storage" '--metrics-ui is only supported on cluster gateway or coordinator nodes' \
     "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role storage --metrics-port 9100 --metrics-ui --check-config
-refused "--metrics-ui with --witness" '--metrics-ui is only supported on cluster gateway nodes' \
-    "$B/tsdbd" --no-config --witness --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --metrics-port 9100 --metrics-ui --check-config
-out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role both --metrics-port 9100 --metrics-ui --check-config 2>&1) \
-    || fail "--metrics-ui with --role both refused: $out"
-check "--metrics-ui --role both" "$(echo "$out" | grep '^metrics.ui = ')" "metrics.ui = true"
-out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role compute --metrics-port auto --metrics-ui --check-config 2>&1) \
-    || fail "--metrics-ui with --role compute refused: $out"
-check "--metrics-ui --role compute" "$(echo "$out" | grep '^metrics.ui = ')" "metrics.ui = true"
+for ui_role in both compute compute,storage compute,coordinator storage,coordinator compute,storage,coordinator; do
+    out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role "$ui_role" --metrics-port 9100 --metrics-ui --check-config 2>&1) \
+        || fail "--metrics-ui with --role $ui_role refused: $out"
+    check "--metrics-ui --role $ui_role" "$(echo "$out" | grep '^metrics.ui = ')" "metrics.ui = true"
+done
+out=$("$B/tsdbd" --no-config --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role coordinator --metrics-port auto --metrics-ui --check-config 2>&1) \
+    || fail "--metrics-ui with --role coordinator refused: $out"
+check "--metrics-ui --role coordinator" "$(echo "$out" | grep '^metrics.ui = ')" "metrics.ui = true"
+out=$("$B/tsdbd" --no-config --witness --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --metrics-port 9100 --metrics-ui --check-config 2>&1) \
+    || fail "--metrics-ui with --witness refused: $out"
+check "--metrics-ui --witness" "$(echo "$out" | grep '^metrics.ui = ')" "metrics.ui = true"
+# --metrics-ui defaults metrics.bind to 127.0.0.1 even when --listen is 0.0.0.0; explicit --metrics-bind overrides it
+out=$("$B/tsdbd" --no-config --listen 0.0.0.0 --advertise 127.0.0.1 --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role coordinator --metrics-port 9100 --metrics-ui --check-config 2>&1) \
+    || fail "--metrics-ui default bind check refused: $out"
+check "--metrics-ui defaults metrics.bind to 127.0.0.1" "$(echo "$out" | grep '^metrics.bind = ')" "metrics.bind = 127.0.0.1"
+out=$("$B/tsdbd" --no-config --listen 0.0.0.0 --advertise 127.0.0.1 --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role coordinator --metrics-port 9100 --metrics-bind 0.0.0.0 --metrics-ui --check-config 2>&1) \
+    || fail "--metrics-ui explicit bind override refused: $out"
+check "--metrics-ui explicit --metrics-bind overrides default" "$(echo "$out" | grep '^metrics.bind = ')" "metrics.bind = 0.0.0.0"
 
 # cluster.chunk.rate / --chunk-rate-mb-s: 0 (unlimited, default) and explicit positive MiB/s
-out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --check-config 2>&1) \
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role compute,storage,coordinator --check-config 2>&1) \
     || fail "default cluster.chunk.rate check-config failed: $out"
 check "default cluster.chunk.rate is 0" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 0"
-out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --chunk-rate-mb-s 0 --check-config 2>&1) \
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role compute,storage,coordinator --chunk-rate-mb-s 0 --check-config 2>&1) \
     || fail "--chunk-rate-mb-s 0 refused: $out"
 check "--chunk-rate-mb-s 0" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 0"
-out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --chunk-rate-mb-s 512 --check-config 2>&1) \
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role compute,storage,coordinator --chunk-rate-mb-s 512 --check-config 2>&1) \
     || fail "--chunk-rate-mb-s 512 refused: $out"
 check "--chunk-rate-mb-s 512" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 512"
-cfg crate0.properties "storage.dir = $dir/db" "cluster.enabled = true" "cluster.secret.file = $dir/pa.secret" "cluster.state.dir = $dir/pa-st" "cluster.chunk.rate = 0"
+cfg crate0.properties "storage.dir = $dir/db" "cluster.enabled = true" "cluster.secret.file = $dir/pa.secret" "cluster.state.dir = $dir/pa-st" "cluster.role = compute,storage,coordinator" "cluster.chunk.rate = 0"
 out=$("$B/tsdbd" --config "$dir/crate0.properties" --check-config 2>&1) || fail "cluster.chunk.rate = 0 in file refused: $out"
 check "file cluster.chunk.rate = 0" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 0"
-cfg crate256.properties "storage.dir = $dir/db" "cluster.enabled = true" "cluster.secret.file = $dir/pa.secret" "cluster.state.dir = $dir/pa-st" "cluster.chunk.rate = 256"
+cfg crate256.properties "storage.dir = $dir/db" "cluster.enabled = true" "cluster.secret.file = $dir/pa.secret" "cluster.state.dir = $dir/pa-st" "cluster.role = compute,storage,coordinator" "cluster.chunk.rate = 256"
 out=$("$B/tsdbd" --config "$dir/crate256.properties" --check-config 2>&1) || fail "cluster.chunk.rate = 256 in file refused: $out"
 check "file cluster.chunk.rate = 256" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 256"
 refused "negative --chunk-rate-mb-s" 'chunk-rate-mb-s' \
-    "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --chunk-rate-mb-s -1 --check-config
+    "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --role compute,storage,coordinator --chunk-rate-mb-s -1 --check-config
 
 # ec.settle.workers / --ec-settle-workers: default 4, range 1..32
 out=$("$B/tsdbd" --no-config --dir "$dir/db" --check-config 2>&1) || fail "default ec.settle.workers check-config failed: $out"

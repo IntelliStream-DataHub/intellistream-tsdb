@@ -109,6 +109,7 @@ static const char *xargs[N]; /* more tsdbd options of server i, separated by spa
 static const char *penv[N];  /* environment of server i: NAME=VALUE, separated by spaces (LD_PRELOAD of crashfs) */
 static const char *bins[N];  /* override tsdbd executable path of server i (NULL: TSDBD env / ./build/tsdbd) */
 static int is_witness[N];    /* server i runs --witness: no --dir, no volumes */
+static int is_coord[N];      /* server i runs --role coordinator: no --dir, no volumes */
 static uint32_t ids[N];     /* member id of server i (0 until it is a member) */
 static int log_mark[N];     /* lines of server i's log (appended across restarts) before its current start */
 static int log_count(int i, const char *needle);
@@ -356,9 +357,9 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
     char dir[PATH_MAX + 80], log[PATH_MAX + 80], flag[64];
     log_mark[i] = log_count(i, "");
     server_dir(i, dir, sizeof dir);
-    if (!is_witness[i] && !omit_dir[i] && !no_auto_disk[i])
+    if (!is_witness[i] && !is_coord[i] && !omit_dir[i] && !no_auto_disk[i])
         auto_disk_init(dir);
-    else if (omit_dir[i])
+    else if (omit_dir[i] || is_coord[i])
         (void)mkdir(dir, 0755); /* parent for --state-dir <dir>/state */
     snprintf(log, sizeof log, "%s/n%d.log", base, i);
     th_portfile(pf, pfn, dir);
@@ -390,7 +391,7 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
         }
         char state[PATH_MAX + 90];
         snprintf(state, sizeof state, "%s/state", dir);
-        const char *argv[64];
+        const char *argv[80];
         int n = 0;
         argv[n++] = "tsdbd";
         if (!auth_on[i])
@@ -398,7 +399,10 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
         argv[n++] = flag;
         if (is_witness[i])
             argv[n++] = "--witness";
-        else {
+        else if (is_coord[i]) {
+            argv[n++] = "--role";
+            argv[n++] = "coordinator";
+        } else {
             if (!omit_dir[i]) {
                 argv[n++] = "--dir";
                 argv[n++] = dir;
@@ -407,6 +411,10 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
             argv[n++] = "0";
             if (!no_shared_dev[i])
                 argv[n++] = "--allow-shared-device";
+            if (!xargs[i] || !strstr(xargs[i], "--role")) {
+                argv[n++] = "--role";
+                argv[n++] = "compute,storage,coordinator";
+            }
         }
         argv[n++] = "--port-file";
         argv[n++] = pf;
@@ -419,10 +427,10 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
             argv[n++] = "--forward";
             argv[n++] = "off";
         }
-        if (epoll_after_two && i >= 2 && !is_witness[i]) {
+        if (epoll_after_two && i >= 2 && !is_witness[i] && !is_coord[i]) {
             argv[n++] = "--io";
             argv[n++] = "epoll";
-        } else if (getenv("TSDBD_IO") && !is_witness[i]) { /* as test_server: epoll or uring (default: tsdbd's choice) */
+        } else if (getenv("TSDBD_IO") && !is_witness[i] && !is_coord[i]) { /* as test_server: epoll or uring (default: tsdbd's choice) */
             argv[n++] = "--io";
             argv[n++] = getenv("TSDBD_IO");
         }
@@ -440,7 +448,7 @@ static pid_t spawn_server(int i, char *pf, size_t pfn)
         }
         char extra[PATH_MAX + 512];
         snprintf(extra, sizeof extra, "%s", xargs[i] ? xargs[i] : "");
-        for (char *t = strtok(extra, " "); t && n < 60; t = strtok(NULL, " "))
+        for (char *t = strtok(extra, " "); t && n < 76; t = strtok(NULL, " "))
             argv[n++] = t;
         argv[n] = NULL;
         execv(bin, (char *const *)argv);
@@ -675,6 +683,7 @@ static void scenario(const char *name)
     init_voters = 0;
     init_disk_stall_s = 0;
     memset(is_witness, 0, sizeof is_witness);
+    memset(is_coord, 0, sizeof is_coord);
     memset(auth_on, 0, sizeof auth_on);
     memset(no_auto_disk, 0, sizeof no_auto_disk);
     memset(no_shared_dev, 0, sizeof no_shared_dev);
@@ -20416,7 +20425,7 @@ static void scen_ecadd(void)
     for (int i = 0; i < 6; i++) {
         penv[i] = "TSDB_REPLD_TEST=cutlinks";
         envs[i] = "copy_probe=1";
-        xargs[i] = "--role compute";
+        xargs[i] = "--role compute,coordinator";
     }
     for (int i = 0; i < 6; i++)
         start(i);
@@ -20482,7 +20491,7 @@ static void scen_ecadd(void)
     }
     await_same_stripe("e42", &e, "after the add");
     /* a member whose store is gone (restarted compute-only): its heartbeats say so, and the next group cannot have it */
-    restart_xargs(5, "--role compute");
+    restart_xargs(5, "--role compute,coordinator");
     await_ec_five("e43");
     restart_xargs(5, xa[5]);
     int L = -1;
@@ -31961,7 +31970,7 @@ static void scen_posmove(void)
         snprintf(xa[i], sizeof xa[i], "--disk %s:hdd", sd);
         restart_xargs(i, xa[i]);
     }
-    restart_xargs(7, "--role compute");
+    restart_xargs(7, "--role compute,coordinator");
     unsigned eight = 8;
     await_view(0, p_n_placeable, &eight, "8 members UP for posmove");
 
@@ -33177,7 +33186,7 @@ static void scen_disks(void)
 
     no_auto_disk[2] = 1;
     omit_dir[2] = 1;
-    snprintf(xa2, sizeof xa2, "--disk %s:nvme --role compute", d2a);
+    snprintf(xa2, sizeof xa2, "--disk %s:nvme --role compute,coordinator", d2a);
     xargs[2] = xa2;
     start(2);
 
@@ -36398,8 +36407,8 @@ static void scen_placeclass(void)
 
     char xa[6][PATH_MAX * 2 + 128];
     char pe[6][PATH_MAX + 64];
-    snprintf(xa[0], sizeof xa[0], "--disk %s:hdd --role storage", d0h);
-    snprintf(xa[1], sizeof xa[1], "--disk %s:hdd --role storage", d1h);
+    snprintf(xa[0], sizeof xa[0], "--disk %s:hdd --role storage,coordinator", d0h);
+    snprintf(xa[1], sizeof xa[1], "--disk %s:hdd --role storage,coordinator", d1h);
     snprintf(xa[2], sizeof xa[2], "--disk %s:nvme --disk %s:hdd", d2n, d2h);
     snprintf(xa[3], sizeof xa[3], "--disk %s:nvme --disk %s:hdd", d3n, d3h);
     snprintf(xa[4], sizeof xa[4], "--disk %s:nvme --disk %s:hdd", d4n, d4h);
@@ -40007,14 +40016,14 @@ static void scen_salvage(void)
             snprintf(sv_nvme[i], sizeof sv_nvme[i], "%s/sv_nvme%d", base, i);
             disk_make(sv_nvme[i], "nvme");
             snprintf(xa[i], sizeof xa[i],
-                     "--disk %s:nvme --role compute --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 "
+                     "--disk %s:nvme --role compute,coordinator --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 "
                      "--merge-idle-s 1 --flush-interval-ms 200",
                      sv_nvme[i]);
         } else {
             snprintf(sv_hdd[i], sizeof sv_hdd[i], "%s/sv_hdd%d", base, i);
             disk_make(sv_hdd[i], "hdd");
             snprintf(xa[i], sizeof xa[i],
-                     "--disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 "
+                     "--disk %s:hdd --role storage,coordinator --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 "
                      "--merge-idle-s 1 --flush-interval-ms 200",
                      sv_hdd[i]);
         }
@@ -40408,7 +40417,7 @@ static void scen_salvage(void)
             snprintf(xa2[i], sizeof xa2[i], "--disk %s:nvme --disk %s:hdd", dn, dh);
         } else {
             disk_make(dh, "hdd");
-            snprintf(xa2[i], sizeof xa2[i], "--disk %s:hdd --role storage", dh);
+            snprintf(xa2[i], sizeof xa2[i], "--disk %s:hdd --role storage,coordinator", dh);
         }
         xargs[i] = xa2[i];
         start(i);
@@ -40518,7 +40527,7 @@ static void scen_salvage(void)
             snprintf(nv3[i], sizeof nv3[i], "%s/sc_nvme%d", base, i);
             disk_make(nv3[i], "nvme");
             snprintf(xa3[i], sizeof xa3[i],
-                     "--disk %s:nvme --role compute --ec-settle-grace-s 0 --ec-settle-force-s 1 "
+                     "--disk %s:nvme --role compute,coordinator --ec-settle-grace-s 0 --ec-settle-force-s 1 "
                      "--merge-idle-s 1 --flush-interval-ms 200",
                      nv3[i]);
         } else {
@@ -40735,7 +40744,7 @@ static void scen_salvage(void)
             snprintf(nv4[i], sizeof nv4[i], "%s/cv_nvme%d", base, i);
             disk_make(nv4[i], "nvme");
             snprintf(xa4[i], sizeof xa4[i],
-                     "--disk %s:nvme --role compute --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 "
+                     "--disk %s:nvme --role compute,coordinator --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 "
                      "--merge-idle-s 1 --flush-interval-ms 200",
                      nv4[i]);
         } else {
@@ -41331,8 +41340,8 @@ static void scen_compat(void)
                 close(lfd2);
             }
             execl(bump_bin, bump_bin, "--no-auth", "--dir", bdir, "--port", "0", "--port-file", bpf, "--io", "epoll",
-                  "--cluster", "--peer-port", "0", "--cluster-secret-file", secret_path, "--state-dir", bsdir,
-                  "--allow-shared-device", pflag, (char *)NULL);
+                  "--cluster", "--role", "compute,storage,coordinator", "--peer-port", "0", "--cluster-secret-file",
+                  secret_path, "--state-dir", bsdir, "--allow-shared-device", pflag, (char *)NULL);
             _exit(127);
         }
         int bcport = 0, bmport = 0, bpport = 0;
@@ -48006,7 +48015,7 @@ static void scen_salvagebackup(void)
                      i >= 2 ? "--io epoll " : "", sb_nvme[i], sb_hdd[i]);
         } else {
             snprintf(sb_xa[i], sizeof sb_xa[i],
-                     "--io epoll --disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+                     "--io epoll --disk %s:hdd --role storage,coordinator --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
                      "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
                      sb_hdd[i]);
         }
@@ -48768,15 +48777,15 @@ static void scen_storagegw(void)
              "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
              d0n, d0h);
     snprintf(xa[1], sizeof xa[1],
-             "--disk %s:nvme --role compute --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+             "--disk %s:nvme --role compute,coordinator --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
              "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
              d1n);
     snprintf(xa[2], sizeof xa[2],
-             "--disk %s:nvme --disk %s:hdd --role storage --port 1 --peer-port 0 "
+             "--disk %s:nvme --disk %s:hdd --role storage,coordinator --port 1 --peer-port 0 "
              "--ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
              d2n, d2h);
     snprintf(xa[3], sizeof xa[3],
-             "--disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+             "--disk %s:hdd --role storage,coordinator --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
              "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
              d3h);
     snprintf(xa[4], sizeof xa[4], "--peer-port 0");
@@ -49027,7 +49036,7 @@ static void scen_storagegw(void)
         }
         stop(2, SIGTERM);
         snprintf(xa[2], sizeof xa[2],
-                 "--disk %s:nvme --disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+                 "--disk %s:nvme --disk %s:hdd --role storage,coordinator --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
                  "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
                  d2n, d2h);
         int trc = start_try(2);
@@ -49112,7 +49121,7 @@ static void scen_storagegw(void)
 
     stop(2, SIGTERM);
     snprintf(xa[2], sizeof xa[2],
-             "--disk %s:nvme --disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+             "--disk %s:nvme --disk %s:hdd --role storage,coordinator --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
              "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
              d2n, d2h);
     start(2);
@@ -49403,9 +49412,9 @@ static void scen_clusterui(void)
 
     char xa[6][PATH_MAX * 2 + 256];
     snprintf(xa[0], sizeof xa[0], "--disk %s:nvme --disk %s:hdd --role both --metrics-port auto --metrics-ui", d0n, d0h);
-    snprintf(xa[1], sizeof xa[1], "--disk %s:nvme --role compute --metrics-port auto --metrics-ui", d1n);
+    snprintf(xa[1], sizeof xa[1], "--disk %s:nvme --role compute,coordinator --metrics-port auto --metrics-ui", d1n);
     snprintf(xa[2], sizeof xa[2], "--disk %s:nvme --disk %s:hdd --role both --metrics-port auto", d2n, d2h);
-    snprintf(xa[3], sizeof xa[3], "--disk %s:hdd --role storage --peer-port 0", d3h);
+    snprintf(xa[3], sizeof xa[3], "--disk %s:hdd --role storage,coordinator --peer-port 0", d3h);
     snprintf(xa[4], sizeof xa[4], "--peer-port 0");
     snprintf(xa[5], sizeof xa[5], "--disk %s:nvme --role compute --metrics-port auto --metrics-ui", d5n);
 
@@ -49497,7 +49506,8 @@ static void scen_clusterui(void)
 
         const char *j = http_body(resp);
         char self_pat[64];
-        snprintf(self_pat, sizeof self_pat, "\"self_id\":%" PRIu32 ",\"role\":\"%s\"", ids[g], g == 0 ? "both" : "compute");
+        snprintf(self_pat, sizeof self_pat, "\"self_id\":%" PRIu32 ",\"role\":\"%s\"", ids[g],
+                 g == 0 ? "compute,storage,coordinator" : "compute,coordinator");
         if (!strstr(j, self_pat))
             die("clusterui: node %d missing %s in JSON", g, self_pat);
         if (!strstr(j, "\"quorum\":true"))
@@ -49645,9 +49655,430 @@ static void scen_clusterui(void)
         lbuf[nr] = '\0';
         fclose(lf);
     }
-    if (!strstr(lbuf, "--metrics-ui is only supported on cluster gateway nodes"))
+    if (!strstr(lbuf, "--metrics-ui is only supported on cluster gateway or coordinator nodes"))
         die("clusterui: unexpected refusal message for --role storage --metrics-ui: '%s'", lbuf);
     printf("  --role storage --metrics-port auto --metrics-ui refused with exit 2\n");
+}
+
+/* coordinator: composable multi-role assignment (compute, storage, coordinator), refusal of --cluster without --role
+ * and of cluster init on non-coordinator nodes, dedicated coordinator voter preference & non-coordinator voting
+ * opt-out, coordinator --metrics-ui + 0 client listeners + TOPOLOGY exclusion, and graceful swap-in migration from
+ * mixed data-plane voters (including the Raft leader) to dedicated coordinators without losing quorum. */
+static void scen_coordinator(void)
+{
+    scenario("coordinator");
+    fwd_on = 1;
+    strict_reads = 1;
+    init_voters = 3;
+
+    /* 1a. Starting tsdbd --cluster without --role or --witness is refused with exit 2. */
+    {
+        char rlog[PATH_MAX + 64], rst[PATH_MAX + 64], rdir[PATH_MAX + 64], rewp[64];
+        snprintf(rlog, sizeof rlog, "%s/refuse_norole.log", base);
+        snprintf(rst, sizeof rst, "%s/refuse_norole_st", base);
+        snprintf(rdir, sizeof rdir, "%s/refuse_norole_db", base);
+        snprintf(rewp, sizeof rewp, "--exit-with-parent=%ld", (long)getpid());
+        if (mkdir(rdir, 0755) != 0 && errno != EEXIST)
+            die("coordinator: mkdir %s: %s", rdir, strerror(errno));
+        pid_t rpid = fork();
+        if (rpid < 0)
+            die("coordinator: fork norole: %s", strerror(errno));
+        if (rpid == 0) {
+            int fd = open(rlog, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) {
+                dup2(fd, 1);
+                dup2(fd, 2);
+                close(fd);
+            }
+            const char *bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+            const char *rargv[] = {"tsdbd", "--no-config", "--no-auth", "--dir", rdir, "--cluster",
+                                   "--cluster-secret-file", secret_path, "--state-dir", rst, "--peer-port", "0",
+                                   rewp, NULL};
+            execv(bin, (char *const *)rargv);
+            _exit(127);
+        }
+        int st = 0, done = 0;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(50000)) {
+            pid_t w = waitpid(rpid, &st, WNOHANG);
+            if (w == rpid) {
+                done = 1;
+                break;
+            }
+        }
+        if (!done) {
+            signal_child(rpid, SIGKILL);
+            waitpid(rpid, &st, 0);
+            die("coordinator: --cluster without --role did not exit within 10 s");
+        }
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 2)
+            die("coordinator: --cluster without --role exited 0x%x (want exit 2)", st);
+        FILE *lf = fopen(rlog, "r");
+        char lbuf[512] = "";
+        if (lf) {
+            size_t nr = fread(lbuf, 1, sizeof lbuf - 1, lf);
+            lbuf[nr] = '\0';
+            fclose(lf);
+        }
+        if (!strstr(lbuf, "--cluster requires --role"))
+            die("coordinator: unexpected refusal for --cluster without --role: '%s'", lbuf);
+        printf("  --cluster without --role or --witness refused with exit 2\n");
+    }
+
+    /* 2. Composable multi-role cluster:
+     *    0: coordinator (with --metrics-port auto --metrics-ui)
+     *    1: coordinator
+     *    2: coordinator
+     *    3: compute,coordinator (gateway + standby voter)
+     *    4: compute,storage     (gateway + storage, non-voting!)
+     *    5: storage             (storage-only, non-voting!) */
+    char d3n[PATH_MAX], d4n[PATH_MAX], d4h[PATH_MAX], d5h[PATH_MAX];
+    snprintf(d3n, sizeof d3n, "%s/co_n3", base);
+    snprintf(d4n, sizeof d4n, "%s/co_n4", base);
+    snprintf(d4h, sizeof d4h, "%s/co_h4", base);
+    snprintf(d5h, sizeof d5h, "%s/co_h5", base);
+    disk_make(d3n, "nvme");
+    disk_make(d4n, "nvme");
+    disk_make(d4h, "hdd");
+    disk_make(d5h, "hdd");
+
+    char xa[6][PATH_MAX * 2 + 256];
+    snprintf(xa[0], sizeof xa[0], "--peer-port 0 --metrics-port auto --metrics-ui");
+    snprintf(xa[1], sizeof xa[1], "--peer-port 0");
+    snprintf(xa[2], sizeof xa[2], "--peer-port 0");
+    snprintf(xa[3], sizeof xa[3], "--disk %s:nvme --role compute,coordinator", d3n);
+    snprintf(xa[4], sizeof xa[4], "--disk %s:nvme --disk %s:hdd --role compute,storage", d4n, d4h);
+    snprintf(xa[5], sizeof xa[5], "--disk %s:hdd --role storage --peer-port 0", d5h);
+
+    for (int i = 0; i < 3; i++) {
+        is_coord[i] = 1;
+        xargs[i] = xa[i];
+    }
+    for (int i = 3; i < 6; i++) {
+        no_auto_disk[i] = 1;
+        omit_dir[i] = 1;
+        xargs[i] = xa[i];
+    }
+
+    int mport0 = 0;
+    for (int i = 0; i < 6; i++) {
+        start(i);
+        if (i == 0)
+            mport0 = th_mport;
+    }
+    if (mport0 <= 0)
+        die("coordinator: node 0 did not publish a metrics port");
+
+    /* 1b. Calling cluster init on non-coordinator node 4 (--role compute,storage) MUST be refused cleanly. */
+    {
+        char p4[META_ADDR_MAX], args[512], out[1024];
+        peer_of(4, p4, sizeof p4);
+        snprintf(args, sizeof args, "cluster init %s --secret-file %s", p4, secret_path);
+        int irc = cli_run(args, NULL, out, sizeof out);
+        if (irc == 0 || !strstr(out, "coordinator"))
+            die("coordinator: cluster init on compute,storage node 4 was not refused with coordinator message (rc=%d): %s",
+                irc, out);
+        printf("  cluster init on non-coordinator node (--role compute,storage) cleanly refused\n");
+    }
+
+    /* Initialise on coordinator 0 (voter_replace_s = 3 via init_fast, init_voters = 3) and add all members. */
+    init_fast(0);
+    for (int i = 1; i < 6; i++)
+        node_add(0, i);
+
+    unsigned three = 3;
+    await_view(0, p_voters, &three, "coordinator: 3 voters");
+
+    /* Wait until disks/roles are registered and verify voters are strictly the 3 dedicated coordinators {0,1,2}. */
+    struct disks_want w3 = {ids[3], 1, META_ROLE_COMPUTE, META_CAP_COMPUTE};
+    struct disks_want w4 = {ids[4], 2, META_ROLE_BOTH, META_CAP_BOTH};
+    struct disks_want w5 = {ids[5], 1, META_ROLE_STORAGE, META_CAP_STORAGE};
+    await_view(0, p_member_disks, &w3, "coordinator: node 3 compute,coordinator");
+    await_view(0, p_member_disks, &w4, "coordinator: node 4 compute,storage");
+    await_view(0, p_member_disks, &w5, "coordinator: node 5 storage");
+
+    for (uint64_t t0 = now_ms();; usleep(150000)) {
+        struct view v;
+        view(0, &v);
+        int exact = (voters(&v) == 3 && v.cfg.n == 3 && is_voter(&v, ids[0]) && is_voter(&v, ids[1]) &&
+                     is_voter(&v, ids[2]) && !is_voter(&v, ids[3]) && !is_voter(&v, ids[4]) && !is_voter(&v, ids[5]));
+        if (exact) {
+            for (int i = 0; i < 3; i++) {
+                const struct meta_member *m = meta_member(&v.m, ids[i]);
+                if (!m || (m->flags & META_MF_VOLUMES_OK) || !(m->flags & META_MF_VOTER_OK))
+                    die("coordinator: node %d flags %u (want voter_ok without volumes_ok)", i, m ? (unsigned)m->flags : 99u);
+                const char *col = strrchr(m->addr, ':');
+                if (!col || strcmp(col + 1, "0") != 0)
+                    die("coordinator: node %d client addr '%s' (want :0)", i, m->addr);
+            }
+            const struct meta_member *m3 = meta_member(&v.m, ids[3]);
+            const struct meta_member *m4 = meta_member(&v.m, ids[4]);
+            const struct meta_member *m5 = meta_member(&v.m, ids[5]);
+            if (!m3 || !(m3->flags & META_MF_VOTER_OK) || !(m3->flags & META_MF_VOLUMES_OK))
+                die("coordinator: node 3 (compute,coordinator) bad flags %u", m3 ? (unsigned)m3->flags : 99u);
+            if (!m4 || (m4->flags & META_MF_VOTER_OK) || !(m4->flags & META_MF_VOLUMES_OK))
+                die("coordinator: node 4 (compute,storage) should have voter_ok=0, flags=%u", m4 ? (unsigned)m4->flags : 99u);
+            if (!m5 || (m5->flags & META_MF_VOTER_OK) || !(m5->flags & META_MF_VOLUMES_OK))
+                die("coordinator: node 5 (storage) should have voter_ok=0, flags=%u", m5 ? (unsigned)m5->flags : 99u);
+            view_free(&v);
+            break;
+        }
+        view_free(&v);
+        if (now_ms() - t0 > 20000)
+            die("coordinator: Raft group did not converge to the 3 dedicated coordinators {0,1,2}");
+    }
+#ifdef __linux__
+    {
+        int nl0 = count_tcp_listeners(pids[0]);
+        int nl1 = count_tcp_listeners(pids[1]);
+        if (nl0 != 2)
+            die("coordinator: node 0 (peer+metrics) holds %d TCP LISTEN sockets (want 2)", nl0);
+        if (nl1 != 1)
+            die("coordinator: node 1 (peer only) holds %d TCP LISTEN sockets (want 1)", nl1);
+    }
+#endif
+    printf("  3 dedicated coordinators hold Raft quorum (0 client listeners); compute,storage and storage have voter_ok=0\n");
+
+    /* Create a replicas=2 volume (must land on gateways {3, 4}), verify TOPOLOGY excludes coordinators & storage-only,
+     * and verify reads/writes work via both gateways. */
+    uint32_t vnum = 0;
+    if (vol_add(0, "coordvol", 2, &vnum) != 0)
+        die("coordinator: vol_add coordvol failed");
+    await_isr(0, "coordvol", 2, 20000, "coordinator: coordvol ISR=2");
+    {
+        tsdbc *c = client(3);
+        tsdbc_set_retry(c, 15000);
+        tsdbc_topo *topo = NULL;
+        if (tsdbc_topology(c, &topo) != 0 || !topo)
+            die("coordinator: TOPOLOGY failed on compute,coordinator gateway");
+        if (topo->nnodes != 2)
+            die("coordinator: TOPOLOGY returned %zu gateways (want 2: nodes 3 and 4 only)", topo->nnodes);
+        tsdbc_topology_free(topo);
+
+        tsdb_sid sid = ecb_series(c, "co.s1", "coordvol");
+        int64_t ts[3] = {1000, 2000, 3000};
+        float vals[3] = {1.5f, 2.5f, 3.5f};
+        if (tsdbc_insert_series(c, sid, ts, vals, 3) != 0)
+            die("coordinator: insert failed on node 3");
+        tsdbc_close(c);
+
+        c = client(4);
+        tsdbc_set_retry(c, 15000);
+        tsdb_points pts;
+        memset(&pts, 0, sizeof pts);
+        if (tsdbc_query_points(c, sid, 0, 10000, &pts) != 0 || pts.n != 3)
+            die("coordinator: query via node 4 (compute,storage) failed (n=%zu)", pts.n);
+        free(pts.ts);
+        free(pts.values);
+        tsdbc_close(c);
+    }
+    printf("  TOPOLOGY lists only the 2 gateways (nodes 3 & 4); data-plane writes/reads succeed\n");
+
+    /* Verify --metrics-ui on dedicated coordinator 0: HTML, /api/cluster JSON with role=coordinator & hb_scope=cluster,
+     * and clean /metrics with role=coordinator & io=none. */
+    {
+        static char resp[1 << 19];
+        static const char *const html_paths[3] = {"/", "/ui", "/index.html"};
+        for (int p = 0; p < 3; p++) {
+            metrics_http_get(mport0, html_paths[p], resp, sizeof resp);
+            if (!strstr(resp, "HTTP/1.1 200 OK") || !strstr(resp, "Content-Type: text/html; charset=utf-8") ||
+                !strstr(resp, "TSDB Cluster Monitor"))
+                die("coordinator: node 0 GET %s failed:\n%.400s", html_paths[p], resp);
+        }
+        int ready = 0;
+        char self_pat[64];
+        snprintf(self_pat, sizeof self_pat, "\"self_id\":%" PRIu32 ",\"role\":\"coordinator\"", ids[0]);
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(200000)) {
+            metrics_http_get(mport0, "/api/cluster", resp, sizeof resp);
+            const char *body = http_body(resp);
+            if (body && json_is_valid(body) && strstr(body, self_pat) && strstr(body, "\"hb_scope\":\"cluster\"") &&
+                strstr(body, "\"quorum\":true") && strstr(body, "\"name\":\"coordvol\"") &&
+                strstr(body, "\"have_usage\":true")) {
+                ready = 1;
+                break;
+            }
+        }
+        if (!ready)
+            die("coordinator: node 0 /api/cluster did not populate coordinator cluster view:\n%s", resp);
+        metrics_http_get(mport0, "/metrics", resp, sizeof resp);
+        if (!strstr(resp, "HTTP/1.1 200 OK") || !strstr(resp, "tsdb_role_info{role=\"coordinator\"} 1\n") ||
+            !strstr(resp, "tsdb_io_backend_info{backend=\"none\"} 1\n") || !strstr(resp, "tsdb_cluster_raft_quorum 1\n") ||
+            !strstr(resp, "\ntsdb_metrics_scrapes_total 0\n") || !strstr(resp, "\ntsdb_metrics_rejected_total 0\n"))
+            die("coordinator: node 0 /metrics missing expected coordinator gauges/counters:\n%.800s", resp);
+        printf("  coordinator --metrics-ui serves HTML, /api/cluster (role=coordinator, hb_scope=cluster), and clean /metrics\n");
+    }
+
+    /* Kill coordinator 2: node 3 (compute,coordinator) must step in as replacement voter while non-voting nodes 4 & 5
+     * stay out; restarting coordinator 2 must gracefully swap coordinator 2 back in and remove node 3! */
+    stop(2, SIGKILL);
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        struct view v;
+        view(leader_of(0), &v);
+        if (raft_config_find(&v.cfg, ids[4]) || raft_config_find(&v.cfg, ids[5]))
+            die("coordinator: non-voting node 4 or 5 entered Raft config during failover!");
+        int ok = (voters(&v) == 3 && v.cfg.n == 3 && is_voter(&v, ids[0]) && is_voter(&v, ids[1]) &&
+                  is_voter(&v, ids[3]) && !raft_config_find(&v.cfg, ids[2]));
+        view_free(&v);
+        if (ok)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("coordinator: node 3 (compute,coordinator) did not replace killed coordinator 2 within 30 s");
+    }
+    printf("  after killing coordinator 2, compute,coordinator node 3 replaced it (non-voting nodes 4 & 5 stayed out)\n");
+
+    start(2);
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        struct view v;
+        view(leader_of(0), &v);
+        if (raft_config_find(&v.cfg, ids[4]) || raft_config_find(&v.cfg, ids[5]))
+            die("coordinator: non-voting node 4 or 5 entered Raft config during swap-back!");
+        int ok = (voters(&v) == 3 && v.cfg.n == 3 && is_voter(&v, ids[0]) && is_voter(&v, ids[1]) &&
+                  is_voter(&v, ids[2]) && !raft_config_find(&v.cfg, ids[3]));
+        view_free(&v);
+        if (ok)
+            break;
+        if (now_ms() - t0 > 30000)
+            die("coordinator: restarted coordinator 2 did not gracefully swap back in for node 3 within 30 s");
+    }
+    printf("  restarted coordinator 2 gracefully swapped back in for compute,coordinator node 3\n");
+    stop_all();
+
+    /* 3. Full graceful swap-in migration: start cluster on 3 mixed compute,storage,coordinator nodes (0 is Raft
+     *    leader!), add 3 dedicated --role coordinator nodes (3, 4, 5), and verify the Raft group converges to
+     *    {3, 4, 5} (including leadership transfer off node 0) without losing quorum or disrupting data traffic! */
+    scenario("coordinator_swapin");
+    fwd_on = 1;
+    strict_reads = 1;
+    init_voters = 3;
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    await_view(0, p_voters, &three, "coordinator_swapin: 3 initial mixed voters");
+
+    uint32_t sv = 0;
+    if (vol_add(0, "swapvol", 3, &sv) != 0)
+        die("coordinator_swapin: vol_add swapvol failed");
+    await_isr(0, "swapvol", 3, 20000, "coordinator_swapin: swapvol ISR=3");
+    tsdbc *sc = client(0);
+    tsdbc_set_retry(sc, 15000);
+    tsdb_sid ssid = ecb_series(sc, "sw.s1", "swapvol");
+    int64_t sts[2] = {1000, 2000};
+    float svals[2] = {10.0f, 20.0f};
+    if (tsdbc_insert_series(sc, ssid, sts, svals, 2) != 0)
+        die("coordinator_swapin: initial insert failed");
+    tsdbc_close(sc);
+
+    for (int i = 3; i < 6; i++) {
+        is_coord[i] = 1;
+        xargs[i] = "--peer-port 0";
+        start(i);
+        node_add(leader_of(0), i);
+    }
+
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int L = -1;
+        for (int i = 0; i < 6 && L < 0; i++) {
+            struct view probe;
+            view(i, &probe);
+            if (probe.st.mode == CLUSTER_MODE_CORE && probe.st.role == RAFT_LEADER)
+                L = i;
+            view_free(&probe);
+        }
+        if (L >= 0) {
+            struct view v;
+            view(L, &v);
+            int ok = (voters(&v) == 3 && v.cfg.n == 3 && is_voter(&v, ids[3]) && is_voter(&v, ids[4]) &&
+                      is_voter(&v, ids[5]) && !raft_config_find(&v.cfg, ids[0]) && !raft_config_find(&v.cfg, ids[1]) &&
+                      !raft_config_find(&v.cfg, ids[2]));
+            view_free(&v);
+            if (ok)
+                break;
+        }
+        if (now_ms() - t0 > 45000)
+            die("coordinator_swapin: Raft group did not converge from mixed {0,1,2} to dedicated coordinators {3,4,5}");
+    }
+
+    /* Confirm data plane kept working across the entire migration. */
+    sc = client(1);
+    tsdbc_set_retry(sc, 15000);
+    int64_t sts2[2] = {3000, 4000};
+    float svals2[2] = {30.0f, 40.0f};
+    if (tsdbc_insert_series(sc, ssid, sts2, svals2, 2) != 0)
+        die("coordinator_swapin: post-migration insert failed");
+    tsdb_points spts;
+    memset(&spts, 0, sizeof spts);
+    if (tsdbc_query_points(sc, ssid, 0, 10000, &spts) != 0 || spts.n != 4)
+        die("coordinator_swapin: post-migration query failed (n=%zu)", spts.n);
+    free(spts.ts);
+    free(spts.values);
+    tsdbc_close(sc);
+    printf("  graceful swap-in migrated 3 mixed voters (incl. leader) to 3 dedicated coordinators without quorum loss\n");
+    stop_all();
+
+    /* 4. Rack-diversity guard: 3 mixed voters on distinct racks {rackA, rackB, rackC} + 3 dedicated coordinators all on
+     *    rackA. Swap-in must replace ONLY rackA's data-plane voter (node 0) with one rackA coordinator and MUST keep
+     *    nodes 1 (rackB) and 2 (rackC) as voters so quorum never collapses onto a single rack. */
+    scenario("coordinator_rack");
+    fwd_on = 1;
+    strict_reads = 1;
+    init_voters = 3;
+    xargs[0] = "--rack rackA";
+    xargs[1] = "--rack rackB";
+    xargs[2] = "--rack rackC";
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    await_view(0, p_voters, &three, "coordinator_rack: 3 initial voters across 3 racks");
+
+    for (int i = 3; i < 6; i++) {
+        is_coord[i] = 1;
+        xargs[i] = "--peer-port 0 --rack rackA";
+        start(i);
+        node_add(leader_of(0), i);
+    }
+
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        int L = -1;
+        for (int i = 0; i < 6 && L < 0; i++) {
+            struct view probe;
+            view(i, &probe);
+            if (probe.st.mode == CLUSTER_MODE_CORE && probe.st.role == RAFT_LEADER)
+                L = i;
+            view_free(&probe);
+        }
+        if (L >= 0) {
+            struct view v;
+            view(L, &v);
+            int ncoord_v = (is_voter(&v, ids[3]) ? 1 : 0) + (is_voter(&v, ids[4]) ? 1 : 0) +
+                           (is_voter(&v, ids[5]) ? 1 : 0);
+            int ok = (voters(&v) == 3 && v.cfg.n == 3 && !raft_config_find(&v.cfg, ids[0]) &&
+                      is_voter(&v, ids[1]) && is_voter(&v, ids[2]) && ncoord_v == 1);
+            view_free(&v);
+            if (ok)
+                break;
+        }
+        if (now_ms() - t0 > 45000)
+            die("coordinator_rack: did not swap only rackA's data voter for 1 rackA coordinator");
+    }
+
+    /* Hold steady across several voter_check cycles: rackB (node 1) and rackC (node 2) must NEVER be evicted for
+     * rackA coordinators. */
+    for (int tick = 0; tick < 15; tick++) {
+        usleep(200000);
+        int L = leader_of(1);
+        struct view v;
+        view(L, &v);
+        int ncoord_v = (is_voter(&v, ids[3]) ? 1 : 0) + (is_voter(&v, ids[4]) ? 1 : 0) +
+                       (is_voter(&v, ids[5]) ? 1 : 0);
+        if (voters(&v) != 3 || v.cfg.n != 3 || !is_voter(&v, ids[1]) || !is_voter(&v, ids[2]) || ncoord_v != 1)
+            die("coordinator_rack: voter set degraded rack diversity (voters=%u cfg.n=%zu v1=%d v2=%d ncoord=%d)",
+                voters(&v), v.cfg.n, is_voter(&v, ids[1]), is_voter(&v, ids[2]), ncoord_v);
+        view_free(&v);
+    }
+    printf("  rack-diversity guard preserved 3 distinct racks (swapped rackA voter only, kept rackB & rackC voters)\n");
 }
 
 int main(int argc, char **argv)
@@ -49715,7 +50146,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"coordinator", scen_coordinator}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

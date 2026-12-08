@@ -514,6 +514,7 @@ start_node() {
         --metrics-port auto
         --metrics-bind 127.0.0.1
         --cluster
+        --role compute,storage,coordinator
         --cluster-secret-file "$CUR_SECRET"
         --state-dir "$ndir/state"
         --peer-port 0

@@ -20,6 +20,25 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **Composable multi-role cluster nodes (`compute`, `storage`, `coordinator`), required `--role` in cluster mode, and localhost-by-default `--metrics-ui` (`server/tsdbd.c`, `server/tsdbd_keys.h`, `server/cluster.[ch]`, `server/metrics.c`, `server/cluster_ui.html`).**
+  - Cluster mode (`--cluster`) now requires an explicit `--role` (`cluster.role`) or `--witness` (standalone single-node
+    servers need no `--role`). `--role` accepts any `,`- or `+`-separated combination of `compute` (client gateway +
+    young log replicas), `storage` (EC chunk stores), and `coordinator` (Raft metadata voting), plus legacy aliases
+    `both` (`compute,storage,coordinator`) and `--witness` (`coordinator`).
+  - Omitting `coordinator` from `--role` (e.g. `--role compute,storage`, `--role compute`, `--role storage`) clears
+    `META_MF_VOTER_OK` so Raft never migrates onto data-plane nodes, and refuses `tsdb cluster init`. Raft voter
+    selection strictly prefers dedicated `--role coordinator` nodes (`META_MF_VOLUMES_OK = 0`) when doing so preserves
+    rack/power-feed fault-domain diversity, and gracefully swaps them in for mixed voters (including `raft_transfer` if
+    the leader is the last mixed voter) without dropping below target quorum — with zero `server/meta.c` / wire format
+    changes.
+  - **Migration / upgrade note:** existing clusters passing `--cluster` without `--role` must add an explicit `--role`
+    (e.g. `--role compute,storage,coordinator` or `--role both`) before restarting; existing nodes started with bare
+    `--role compute` or `--role storage` now run with `META_MF_VOTER_OK = 0` (non-voting) — append `,coordinator` (e.g.
+    `--role compute,coordinator`) if those nodes should remain Raft voters. If a node still in the Raft voter config
+    restarts without `coordinator`, `tsdbd` logs a startup warning.
+  - `--metrics-ui` is now supported on coordinator nodes (`--role coordinator`, `--witness`, `storage,coordinator`) in
+    addition to compute gateways, and defaults `metrics.bind` to `127.0.0.1` unless `--metrics-bind` is explicitly set
+    (logging a note when overriding a non-loopback `server.listen`).
 - **EC high-throughput scaling: uncapped default chunk puts, concurrent settles, disk-class store workers, and verified-FD cache (`src/settle.[ch]`, `src/eccold.c`, `src/ecpolicy.c`, `server/chunksrv*.[ch]`, `server/disks.[ch]`, `server/tsdbd.c`).**
   - **Uncapped default `cluster.chunk.rate` (`--chunk-rate-mb-s`):** changed default from `256` MiB/s to `0`
     (`PL_RATE_UNLIMITED`) so NVMe and 56–400GbE clusters are not artificially capped on `PL_KIND_CHUNKB` puts; explicit
@@ -52,25 +71,27 @@ position `P` are not carried over, so nothing may write after it; keep the old d
     512 KiB/peer) and zero-copy primary reads in `server/chunkpeer.c`, and batched `server/sfill.c` copy/decode RPCs up
     to 512 KiB with 64 KiB pacing slices (up to 2.01x faster 1-node EC rebuild and +10–21% higher cold/degraded read
     throughput on `ec=4+2`).
-- **Gateway cluster & disk health monitoring UI (`--metrics-ui` / `metrics.ui`).**
-  - Cluster gateway nodes (`--cluster` with `--role both` or `--role compute`) can now opt in to `--metrics-ui`
-    (`metrics.ui = true`, default `false`, requires `--metrics-port`; refused on standalone servers, `--witness`, and
-    `--role storage`) to serve a self-contained single-page vanilla-JS cluster and disk health dashboard on the metrics
-    port (`GET /`, `/ui`, `/index.html`) backed by `GET /api/cluster`.
+- **Gateway & coordinator cluster and disk health monitoring UI (`--metrics-ui` / `metrics.ui`).**
+  - Cluster gateway and coordinator nodes (`--cluster` with `compute` or `coordinator` in `--role`, or `--witness`) can
+    opt in to `--metrics-ui` (`metrics.ui = true`, default `false`, requires `--metrics-port`; refused on standalone
+    servers and non-coordinator `--role storage` nodes) to serve a self-contained single-page vanilla-JS cluster and
+    disk health dashboard on the metrics port (`GET /`, `/ui`, `/index.html`) backed by `GET /api/cluster`.
   - Serves read-only cluster, node, disk fill/probe, volume ISR/EC stripe, transport, and scrub/repair health strictly
     from lock-free / leaf-locked snapshots (no secrets, usernames, or series/tenant names) without affecting Prometheus
     scrape/reject counters.
-- **Storage-only cluster nodes (`--role storage`) are now internal-only (no client gateway).**
-  - Only cluster nodes with `--role compute` or `--role both` act as client gateways (open the client port, run client
-    workers/TLS/client-RDMA, maintain `FWD`/`FWDQ` forwarding links, and appear in client `TOPOLOGY` discovery).
-  - `--role storage` nodes now serve internal peer and EC chunk traffic only: they bind no client listener (`--port` is
-    ignored), advertise client address `HOST:0`, skip `io_uring`/client workers/forwarding links, refuse `--tls-cert`
-    and `--client-rdma on`, and are excluded from client `TOPOLOGY` alongside witnesses.
-  - **Migration / rolling-upgrade note:** remove `--role storage` hosts from client seed lists (point clients at
-    `--role compute` or `--role both` gateways only). Before demoting an existing `--role both` member to
-    `--role storage`, evacuate any log replicas with `tsdb cluster volume move --log`; `tsdbd --role storage` refuses to
-    start while the member still holds log replicas. During a rolling upgrade of mixed builds, upgrade gateways before
-    switching storage nodes so clients are directed to gateway nodes only.
+- **Storage-only cluster nodes (`--role storage`, `--role storage,coordinator`) are internal-only (no client gateway).**
+  - Only cluster nodes with `compute` in `--role` (e.g. `compute`, `compute,storage`, `compute,coordinator`,
+    `compute,storage,coordinator` / `both`) act as client gateways (open the client port, run client workers/TLS/client-RDMA,
+    maintain `FWD`/`FWDQ` forwarding links, and appear in client `TOPOLOGY` discovery).
+  - Storage-only nodes (`--role storage`, `--role storage,coordinator`) serve internal peer and EC chunk traffic only:
+    they bind no client listener (`--port` is ignored), advertise client address `HOST:0`, skip `io_uring`/client
+    workers/forwarding links, refuse `--tls-cert` and `--client-rdma on`, and are excluded from client `TOPOLOGY`
+    alongside dedicated coordinators (`--role coordinator` / `--witness`).
+  - **Migration / rolling-upgrade note:** remove storage-only hosts from client seed lists (point clients at gateways
+    with `compute` in `--role` only). Before demoting an existing compute+storage member to `--role storage`, evacuate
+    any log replicas with `tsdb cluster volume move --log`; `tsdbd --role storage` refuses to start while the member
+    still holds log replicas. During a rolling upgrade of mixed builds, upgrade gateways before switching storage nodes
+    so clients are directed to gateway nodes only.
 - **Failover under heartbeat-only cuts, bounded owner forward queue, and streaming restore manifests (`server/cluster.c`,
   `server/tsdbd.c`, `server/fwd.[ch]`, `src/bkstore.[ch]`, `server/restore.c`).**
   - When a replicated volume leader's heartbeats to the Raft leader are cut while its peer/data links remain up, its

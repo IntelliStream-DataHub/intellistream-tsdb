@@ -391,6 +391,8 @@ static pid_t spawn_tsdbd(const char *state_dir, const char *disk_dir, int witnes
         argv[k] = NULL;
     } else {
         argv[k++] = "--cluster";
+        argv[k++] = "--role";
+        argv[k++] = "compute,storage,coordinator";
         argv[k++] = "--no-auth";
         argv[k++] = "--io";
         argv[k++] = "epoll";

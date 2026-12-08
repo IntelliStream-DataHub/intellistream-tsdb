@@ -85,7 +85,7 @@ start_node() {                             # start_node N [witness]: start a ser
     if [ "${2:-}" = witness ]; then role="--witness --advertise 127.0.0.1"
     else
         [ -f $D/n$1/data/DISK ] || build/tsdb disk init $D/n$1/data:ssd
-        role="--dir $D/n$1/data --allow-shared-device --no-auth --port $(port $1)"
+        role="--role compute,storage,coordinator --dir $D/n$1/data --allow-shared-device --no-auth --port $(port $1)"
     fi
     build/tsdbd $role --state-dir $D/n$1/state --peer-port $(pport $1) \
         --cluster --cluster-secret-file $D/secret --rack rack$1 &gt;&gt; $D/n$1/log 2&gt;&amp;1 &amp;
@@ -416,7 +416,7 @@ before.</p>
 <tr><td><code>--wal-sync-ms MS</code></td><td>Must stay <code>0</code> (sync every write before its answer, the default) with <code>--cluster</code>.</td></tr>
 <tr><td><code>--forward on|off</code></td><td>Forward requests for volumes led elsewhere to the leader (default <code>on</code>; <code>off</code> answers <code>MOVED</code>).</td></tr>
 <tr><td><code>--disk PATH[:CLASS]</code></td><td>Cluster disk directory (<code>nvme</code>, <code>ssd</code>, or <code>hdd</code>; repeatable; initialised with <code>tsdb disk init</code>).</td></tr>
-<tr><td><code>--role both|compute|storage</code></td><td>Declared cluster role of this server (default <code>both</code>). Nodes with <code>compute</code> or <code>both</code> act as client gateways; <code>storage</code> nodes serve internal cluster traffic and chunk stores only (no client port).</td></tr>
+<tr><td><code>--role ROLES</code></td><td>Required with <code>--cluster</code> (unless <code>--witness</code> is given); standalone single-node servers need no <code>--role</code>. Comma- or <code>+</code>-separated combination of <code>compute</code> (client gateway + log replicas), <code>storage</code> (EC chunk stores), and <code>coordinator</code> (Raft metadata voting), plus legacy alias <code>both</code> (<code>compute,storage,coordinator</code>).</td></tr>
 <tr><td><code>--allow-shared-device</code></td><td>Allow cluster disks to share a filesystem device with <code>/</code>, <code>--state-dir</code>, or another disk (for single-disk tests; health warns while set).</td></tr>
 <tr><td><code>--peer-check none|header|full</code></td><td>Frame integrity check on peer data links.</td></tr>
 <tr><td><code>--peer-rdma off|auto|on</code></td><td>Use RDMA verbs (libibverbs) for peer data links (default <code>off</code>).</td></tr>

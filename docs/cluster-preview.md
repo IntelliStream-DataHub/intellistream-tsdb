@@ -90,7 +90,7 @@ start_node() {                             # start_node N [witness]: start a ser
     if [ "${2:-}" = witness ]; then role="--witness --advertise 127.0.0.1"
     else
         [ -f $D/n$1/data/DISK ] || build/tsdb disk init $D/n$1/data:ssd
-        role="--dir $D/n$1/data --allow-shared-device --no-auth --port $(port $1)"
+        role="--role compute,storage,coordinator --dir $D/n$1/data --allow-shared-device --no-auth --port $(port $1)"
     fi
     build/tsdbd $role --state-dir $D/n$1/state --peer-port $(pport $1) \
         --cluster --cluster-secret-file $D/secret --rack rack$1 >> $D/n$1/log 2>&1 &
@@ -549,7 +549,7 @@ node: (unbound)
 Start each `tsdbd` with `--disk PATH[:CLASS]` (repeatable) instead of `--dir`:
 
 ```sh
-build/tsdbd --cluster --cluster-secret-file $D/secret --state-dir $D/n1/state \
+build/tsdbd --cluster --role compute,storage,coordinator --cluster-secret-file $D/secret --state-dir $D/n1/state \
     --disk $D/n1/nvme0:nvme --disk $D/n1/hdd0:hdd --allow-shared-device \
     --no-auth --listen 127.0.0.1 --port 0 --peer-port 0 --port-file $D/n1/port --rack rack1
 ```
@@ -903,7 +903,7 @@ Everything below is off without `--cluster`.
 | `--bmc ADDR` | The address of the server's management controller, for the `bmc` failover. Stored; nothing uses it yet. |
 | `--read-barrier on\|off` | This server's own read barrier setting, for shared volumes. Default `on`. |
 | `--disk PATH[:CLASS]` | Repeatable: declare a disk initialised with `tsdb disk init` (`nvme`, `ssd`, or `hdd`; config key `storage.disks`). Replaces `--chunk-dir`. Fast disks hold log replicas (`v<N>/`); capacity disks hold chunk stores (`<disk>/chunks/`), or fast disks hold both when no capacity disk is present. |
-| `--role both\|compute\|storage` | Narrow this member's capability derived from its disks (`both` default: client gateway + compute/storage, `compute`: client gateway + log replicas only, `storage`: internal cluster traffic and chunk stores only, no client port). |
+| `--role ROLES` | Required with `--cluster` (unless `--witness` is given); standalone single-node servers need no `--role`. Comma- or `+`-separated combination of `compute` (client gateway + log replicas), `storage` (EC chunk stores), and `coordinator` (Raft metadata voting), plus legacy alias `both` (`compute,storage,coordinator`). |
 | `--allow-shared-device` | Lift the start-time `st_dev` isolation check against `/`, `--state-dir`, and sibling disks (for test harnesses and single-disk dev hosts; health warns while set). |
 | `--adopt OLD` | Accept disks bound to replaced member `OLD` as pending adoption (serving nothing until `tsdb cluster node replace OLD NEW` commits, then rebinding `DISK` metadata and reconciling chunks). |
 | `--wal-sync-ms` | Must stay 0 (sync every write before its answer, the default) with `--cluster`: the server refuses to start otherwise. |

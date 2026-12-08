@@ -27,7 +27,8 @@ struct cluster_cfg {
     const char *rack;           /* "" when not given */
     const char *power_feed;     /* "" when not given (--power-feed) */
     const char *bmc;            /* "" when not given (--bmc) */
-    int witness;                /* --witness: no volumes (volumes_ok 0), a voter candidate only */
+    int witness;                /* --witness / --role coordinator: no volumes (volumes_ok 0), a voter candidate only */
+    int no_vote;                /* 1 when --role omits coordinator: never sets META_MF_VOTER_OK and refuses init */
     int read_barrier_off;       /* --read-barrier off: this node runs without it; its heartbeat says so */
     const uint8_t *secret;      /* the cluster secret (every member and the CLI hold the same bytes) */
     size_t secret_len;

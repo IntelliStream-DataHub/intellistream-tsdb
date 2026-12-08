@@ -949,7 +949,7 @@ the log group, R3's replication is the young tier, R4's rebuild is the log-posit
 
 ### 9.1 Roles
 
-`tsdbd --cluster --role compute|storage|both` (default `both`), recorded in the member record (`META_OP_MEMBER_ADD`
+`tsdbd --cluster --role ROLES` (required in cluster mode unless `--witness` is given; accepts any `,`- or `+`-separated combination of `compute`, `storage`, and `coordinator`, plus legacy alias `both` for `compute,storage,coordinator`), recorded in the member record (`META_OP_MEMBER_ADD`
 flags, server/meta.h:267).
 - **compute**: acts as a client gateway, leads volumes, holds log replicas (WAL, memtables, young parts, `.ec` index files; local NVMe),
   answers queries, keeps the granule cache, runs settles and merges. Needs CPU, RAM and NVMe sized by §4 (terabytes

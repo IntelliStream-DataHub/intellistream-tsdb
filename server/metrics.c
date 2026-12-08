@@ -580,7 +580,7 @@ static void render_creport_samples(sb *b, const struct creport_snap_family *f)
 
 static void render(sb *b)
 {
-    uint32_t nv = tsdb_volume_count(cfg.db);
+    uint32_t nv = cfg.db ? tsdb_volume_count(cfg.db) : 0;
     tsdb_volume_stats *vs = calloc(nv ? nv : 1, sizeof *vs);
     if (!vs) {
         b->oom = true;
@@ -747,7 +747,7 @@ static void render(sb *b)
     free(vs);
 
     tsdb_query_totals qt;
-    if (tsdb_query_totals_get(cfg.db, &qt) != 0)
+    if (!cfg.db || tsdb_query_totals_get(cfg.db, &qt) != 0)
         memset(&qt, 0, sizeof qt);
     family(b, "tsdb_queries_total", "counter",
            "Outermost queries the engine ran (all volumes; QUERY_MULTI once per call). 0 with --no-stats.");

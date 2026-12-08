@@ -707,6 +707,7 @@ static pid_t spawn_node(const char *secret, const char *state_dir, const char *n
             "--no-config",
             "--no-auth",
             "--cluster",
+            "--role", "compute,storage,coordinator",
             "--cluster-secret-file", secret,
             "--state-dir", state_dir,
             "--dir", nvme_dir,
@@ -2927,7 +2928,8 @@ static pid_t spawn_one_raw(const char *secret, const char *state_dir, const char
             dup2(fd, 2);
             close(fd);
         }
-        const char *argv[] = {TSDBD_BIN, "--no-config", "--no-auth", "--cluster", "--cluster-secret-file", secret,
+        const char *argv[] = {TSDBD_BIN, "--no-config", "--no-auth", "--cluster", "--role",
+                              "compute,storage,coordinator", "--cluster-secret-file", secret,
                               "--state-dir", state_dir, "--dir", nvme_dir, "--disk", raw, "--allow-shared-device",
                               "--listen", "127.0.0.1", "--port", "0", "--port-file", portfile,
                               "--advertise", "127.0.0.1", "--peer-listen", "127.0.0.1", "--peer-port", pport_s,

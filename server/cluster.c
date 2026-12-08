@@ -1385,7 +1385,7 @@ static struct {
     char copyfile[1060], retiredfile[1060];
     uint64_t pend_index; /* the install image kept in pendfile (keep_install), 0 for none */
     char adv[META_ADDR_MAX], padv[META_ADDR_MAX], rack[META_RACK_MAX], feed[META_FEED_MAX], bmc[META_BMC_MAX];
-    int witness, rb_off;
+    int witness, no_vote, rb_off;
     int retired;        /* the state directory holds `retired`: this identity's core was dropped (§5.6) */
     int core_dropped;   /* the core was dropped in this run, or a log fault ended the voter role (voter_ok 0) */
     int copy_stale;     /* the sm is the persisted copy of an earlier run: no watch stream has confirmed it yet */
@@ -7923,6 +7923,12 @@ static void admin_init(struct conn *c, uint32_t reqid, struct rd *r)
         admin_reply(c->serial, reqid, META_ERR_FORMAT, NULL, 0);
         return;
     }
+    if (C.no_vote) {
+        static const char msg[] =
+            "this node is not a Raft coordinator (add coordinator to --role or use a coordinator node to initialise the cluster)";
+        admin_reply(c->serial, reqid, CLUSTER_ERR_REFUSED, msg, sizeof msg - 1);
+        return;
+    }
     /* NODE is written first; a crash before the snapshot left NODE of id 1 and nothing else: an init to finish */
     int unfinished = C.have_node && C.id == 1 && !C.r && !C.sm.initialised && !exists(C.snapfile) &&
                      !exists(C.logdir);
@@ -9116,12 +9122,12 @@ static void *fill_probe_main(void *arg)
     return NULL;
 }
 
-/* this server's flags (item 6): a witness holds no volumes; a node whose state directory is nearly full, whose core
- * was dropped or that carries a `retired` mark may not be a voter */
+/* this server's flags (item 6): a witness/coordinator holds no volumes; a node without coordinator in its role, or
+ * whose state directory is nearly full, whose core was dropped or that carries a `retired` mark may not be a voter */
 static uint8_t my_flags_at(uint64_t free_bytes)
 {
     uint8_t f = 0;
-    if (!C.retired && !C.core_dropped && free_bytes >= C.free_min)
+    if (!C.no_vote && !C.retired && !C.core_dropped && free_bytes >= C.free_min)
         f |= META_MF_VOTER_OK;
     if (!C.witness)
         f |= META_MF_VOLUMES_OK;
@@ -9768,6 +9774,44 @@ static int voter_gone(uint32_t id, uint64_t now, uint64_t rep, uint64_t lead)
     return gone;
 }
 
+/* Counts distinct non-empty racks and power feeds in a voter set (packed as racks * 64 + feeds). */
+static int voter_set_diversity(const struct meta_state *sm, const uint32_t *ids, unsigned n)
+{
+    int racks = 0, feeds = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const struct meta_member *a = meta_member(sm, ids[i]);
+        if (!a)
+            continue;
+        if (a->rack[0]) {
+            int seen = 0;
+            for (unsigned j = 0; j < i; j++) {
+                const struct meta_member *b = meta_member(sm, ids[j]);
+                if (b && b->rack[0] && !strcmp(a->rack, b->rack)) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen)
+                racks++;
+        }
+        if (a->power_feed[0]) {
+            int seen = 0;
+            for (unsigned j = 0; j < i; j++) {
+                const struct meta_member *b = meta_member(sm, ids[j]);
+                if (b && b->power_feed[0] && !strcmp(a->power_feed, b->power_feed)) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen)
+                feeds++;
+        }
+    }
+    return racks * 64 + feeds;
+}
+
+static uint64_t g_swap_xfer_ns;
+
 static void manage_voters(uint64_t now)
 {
     if (raft_get_config_index(C.r) > raft_get_applied(C.r))
@@ -9812,9 +9856,9 @@ static void manage_voters(uint64_t now)
         alive += !gone;
     }
     if (alive < target && !learners && cfg.n < RAFT_MEMBERS_MAX) {
-        /* an up member that is not in the group, on a rack the voters do not use if there is one */
+        /* Distinct racks first, then distinct power feeds, then dedicated coordinators (item 10). */
         const struct meta_member *best = NULL;
-        int best_new_rack = 0;
+        int best_score = -1;
         for (uint32_t i = 0; i < C.sm.nmembers; i++) {
             const struct meta_member *m = &C.sm.members[i];
             uint64_t last = heard_ns(m->id, now);
@@ -9831,10 +9875,11 @@ static void manage_voters(uint64_t now)
                 if (v && m->power_feed[0] && !strcmp(v->power_feed, m->power_feed))
                     new_feed = 0;
             }
-            int score = new_rack * 2 + new_feed; /* distinct racks first, then distinct power feeds (item 10) */
-            if (!best || score > best_new_rack) {
+            int is_coord = !(m->flags & META_MF_VOLUMES_OK);
+            int score = new_rack * 4 + new_feed * 2 + is_coord;
+            if (!best || score > best_score) {
                 best = m;
-                best_new_rack = score;
+                best_score = score;
             }
         }
         if (best) {
@@ -9847,6 +9892,61 @@ static void manage_voters(uint64_t now)
         }
         return;
     }
+    if (alive >= target && voters == target && !learners && cfg.n < RAFT_MEMBERS_MAX) {
+        /* Graceful dedicated-coordinator swap-in: only add a dedicated coordinator when replacing some current
+         * data-plane voter keeps (distinct racks, distinct power feeds) at least as good as the current voter set. */
+        uint32_t cur_ids[RAFT_MEMBERS_MAX];
+        unsigned n_cur = 0;
+        int has_data_voter = 0;
+        for (unsigned i = 0; i < cfg.n; i++) {
+            if (cfg.m[i].learner)
+                continue;
+            cur_ids[n_cur++] = cfg.m[i].id;
+            const struct meta_member *v = meta_member(&C.sm, cfg.m[i].id);
+            if (v && (v->flags & META_MF_VOLUMES_OK))
+                has_data_voter = 1;
+        }
+        if (has_data_voter) {
+            int cur_div = voter_set_diversity(&C.sm, cur_ids, n_cur);
+            const struct meta_member *best = NULL;
+            int best_div = cur_div - 1;
+            for (uint32_t i = 0; i < C.sm.nmembers; i++) {
+                const struct meta_member *m = &C.sm.members[i];
+                uint64_t last = heard_ns(m->id, now);
+                const struct heard *mh = heard_get(m->id);
+                if (m->state != META_UP || in_config(&cfg, m->id) || !last || since(now, last) >= to || !m->peer[0] ||
+                    !(m->flags & META_MF_VOTER_OK) || (m->flags & META_MF_VOLUMES_OK) ||
+                    (mh && mh->have_flags && (!(mh->flags & META_MF_VOTER_OK) || (mh->flags & META_MF_VOLUMES_OK))) ||
+                    (mh && mh->core_dropped))
+                    continue;
+                int cand_div = -1;
+                for (unsigned vi = 0; vi < n_cur; vi++) {
+                    const struct meta_member *dv = meta_member(&C.sm, cur_ids[vi]);
+                    if (!dv || !(dv->flags & META_MF_VOLUMES_OK))
+                        continue;
+                    uint32_t trial[RAFT_MEMBERS_MAX];
+                    memcpy(trial, cur_ids, n_cur * sizeof cur_ids[0]);
+                    trial[vi] = m->id;
+                    int d = voter_set_diversity(&C.sm, trial, n_cur);
+                    if (d > cand_div)
+                        cand_div = d;
+                }
+                if (cand_div >= cur_div && (!best || cand_div > best_div)) {
+                    best = m;
+                    best_div = cand_div;
+                }
+            }
+            if (best) {
+                raft_index idx;
+                uint32_t id = best->id;
+                if (raft_change(C.r, RAFT_ADD_LEARNER, id, &idx) == ISO_OK) {
+                    say("adds dedicated coordinator %" PRIu32 " to the metadata group as a learner (swap-in)", id);
+                    pump();
+                }
+                return;
+            }
+        }
+    }
     if (voters > target) {
         for (unsigned i = 0; i < cfg.n; i++) {
             uint32_t id = cfg.m[i].id;
@@ -9858,6 +9958,82 @@ static void manage_voters(uint64_t now)
                 pump();
             }
             return;
+        }
+        if (alive > target) {
+            /* All voters are healthy after a dedicated-coordinator swap-in: remove a data-plane voter that preserves
+             * maximum (distinct racks, distinct power feeds) across the remaining voters; if only removing the leader
+             * preserves maximum diversity, transfer leadership to a healthy dedicated coordinator first. */
+            uint32_t vids[RAFT_MEMBERS_MAX];
+            unsigned nv = 0;
+            int has_healthy_coord = 0;
+            for (unsigned i = 0; i < cfg.n; i++) {
+                if (cfg.m[i].learner)
+                    continue;
+                vids[nv++] = cfg.m[i].id;
+                if (!voter_gone(cfg.m[i].id, now, rep, lead)) {
+                    const struct meta_member *v = meta_member(&C.sm, cfg.m[i].id);
+                    if (v && !(v->flags & META_MF_VOLUMES_OK))
+                        has_healthy_coord = 1;
+                }
+            }
+            if (has_healthy_coord && nv > 1) {
+                int best_data_div = -1;
+                int best_nonldr_div = -1;
+                uint32_t victim = 0;
+                for (unsigned i = 0; i < nv; i++) {
+                    const struct meta_member *v = meta_member(&C.sm, vids[i]);
+                    if (!v || !(v->flags & META_MF_VOLUMES_OK))
+                        continue;
+                    uint32_t rem[RAFT_MEMBERS_MAX];
+                    unsigned nr = 0;
+                    for (unsigned j = 0; j < nv; j++)
+                        if (j != i)
+                            rem[nr++] = vids[j];
+                    int d = voter_set_diversity(&C.sm, rem, nr);
+                    if (d > best_data_div)
+                        best_data_div = d;
+                    if (vids[i] != C.id && (!victim || d > best_nonldr_div)) {
+                        victim = vids[i];
+                        best_nonldr_div = d;
+                    }
+                }
+                if (victim && best_nonldr_div >= best_data_div) {
+                    raft_index idx;
+                    if (raft_change(C.r, RAFT_REMOVE, victim, &idx) == ISO_OK) {
+                        say("removes data-plane voter %" PRIu32 " after dedicated coordinator swap-in", victim);
+                        pump();
+                    }
+                    return;
+                }
+                const struct meta_member *me = meta_member(&C.sm, C.id);
+                if (me && (me->flags & META_MF_VOLUMES_OK) &&
+                    (!g_swap_xfer_ns || since(now, g_swap_xfer_ns) >= 1000 * MS)) {
+                    raft_id best_coord = 0;
+                    raft_index best_match = 0;
+                    for (unsigned i = 0; i < cfg.n; i++) {
+                        raft_progress pr;
+                        uint32_t id = cfg.m[i].id;
+                        if (cfg.m[i].learner || id == C.id || !raft_get_progress(C.r, id, &pr) || pr.silence_ns >= to)
+                            continue;
+                        const struct meta_member *v = meta_member(&C.sm, id);
+                        const struct heard *vh = heard_get(id);
+                        if (!v || v->state != META_UP || (v->flags & META_MF_VOLUMES_OK) ||
+                            !(v->flags & META_MF_VOTER_OK) || (vh && vh->core_dropped) || !heard_fresh(id, now))
+                            continue;
+                        if (!best_coord || pr.match > best_match || (pr.match == best_match && id < best_coord)) {
+                            best_coord = id;
+                            best_match = pr.match;
+                        }
+                    }
+                    if (best_coord && raft_transfer(C.r, best_coord) == ISO_OK) {
+                        g_swap_xfer_ns = now;
+                        say("transfers leadership to dedicated coordinator %" PRIu32 " for swap-in",
+                            (uint32_t)best_coord);
+                        pump();
+                    }
+                    return;
+                }
+            }
         }
     }
 }
@@ -12563,6 +12739,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     snprintf(C.feed, sizeof C.feed, "%s", cfg->power_feed);
     snprintf(C.bmc, sizeof C.bmc, "%s", cfg->bmc);
     C.witness = cfg->witness != 0;
+    C.no_vote = cfg->no_vote != 0;
     C.loop_gated = cfg->loop_gated != 0;
     C.rb_off = cfg->read_barrier_off != 0;
     memcpy(C.secret, cfg->secret, cfg->secret_len);
@@ -12810,10 +12987,16 @@ int cluster_start(const struct cluster_cfg *cfg)
     int fl = fcntl(C.lfd, F_GETFL);
     fcntl(C.lfd, F_SETFL, fl | O_NONBLOCK);
     /* said before the thread starts: from then on C belongs to it (an INIT may already be changing it) */
-    if (C.have_node)
+    if (C.have_node) {
         fprintf(stderr, "tsdbd: cluster: node %" PRIu32 ", incarnation %" PRIu64 ", %s\n", C.id, C.incarnation,
                 C.r ? "in the metadata group" : "following a watch stream");
-    else
+        if (C.no_vote && C.r && raft_config_find(raft_get_config(C.r), C.id))
+            fprintf(stderr,
+                    "tsdbd: cluster: warning: node %" PRIu32
+                    " started without the coordinator role (voter_ok=0) while still in the Raft voter config; "
+                    "add ',coordinator' to --role if this node should keep voting\n",
+                    C.id);
+    } else
         fprintf(stderr, "tsdbd: cluster: in no cluster yet (tsdb cluster init, or node add from a member)\n");
     if (dw_start() != 0) {
         fprintf(stderr, "tsdbd: cluster: cannot start the disk worker\n");
@@ -12962,6 +13145,7 @@ void cluster_stop(void)
     g_cm_valid = 0;
     pthread_mutex_unlock(&g_cm_mu);
     cluster_ui_hb_clear();
+    g_swap_xfer_ns = 0;
     free(C.addrs);
     for (size_t i = 0; i < C.npend; i++) {
         free(C.pend[i].user);

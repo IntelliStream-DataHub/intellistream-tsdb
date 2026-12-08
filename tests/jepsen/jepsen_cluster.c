@@ -830,10 +830,19 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
             argv[na++] = darg[k];
         }
     }
+    char role_arg[48];
     if (soak_on && n->role[0]) {
-        argv[na++] = "--role";
-        argv[na++] = n->role;
+        if (!strcmp(n->role, "compute"))
+            snprintf(role_arg, sizeof role_arg, "compute,coordinator");
+        else if (!strcmp(n->role, "storage"))
+            snprintf(role_arg, sizeof role_arg, "storage,coordinator");
+        else
+            snprintf(role_arg, sizeof role_arg, "compute,storage,coordinator");
+    } else {
+        snprintf(role_arg, sizeof role_arg, "compute,storage,coordinator");
     }
+    argv[na++] = "--role";
+    argv[na++] = role_arg;
     argv[na++] = "--port";
     argv[na++] = "0";
     argv[na++] = "--port-file";
@@ -7962,6 +7971,8 @@ static void soak_op_restore(int64_t t_start)
         argv[na++] = "--state-dir";
         argv[na++] = st;
         argv[na++] = "--cluster";
+        argv[na++] = "--role";
+        argv[na++] = "compute,storage,coordinator";
         argv[na++] = "--cluster-secret-file";
         argv[na++] = rsec;
         argv[na++] = "--rack";

@@ -105,19 +105,22 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
   granule cache budget (default: a tenth of the RAM); persistent tier settings (`--redundancy`, `--after`,
   `--high-pct`, `--young-high-pct`, `--rebuild-mb-s`, `--scrub-mb-s`, `--scrub-days`) live in `TIERS` via
   `tsdb DIR tier set`.
-- **Cluster disk keys (`storage.disks`, `cluster.role`, `cluster.allow.shared.device`, `cluster.adopt`):** in cluster
-  mode, `storage.disks` (`--disk`) declares the node's initialised disks (`PATH[:CLASS]`, comma-separated; each
+- **Cluster disk and role keys (`storage.disks`, `cluster.role`, `cluster.allow.shared.device`, `cluster.adopt`):** in
+  cluster mode, `storage.disks` (`--disk`) declares the node's initialised disks (`PATH[:CLASS]`, comma-separated; each
   initialised with `tsdb disk init`; replaces the removed `--chunk-dir` / `cluster.chunk.dir`). `cluster.role` (`--role`)
-  narrows the capability derived from the disks (`both`, `compute`, or `storage`; `both` and `compute` act as client
-  gateways, while `storage` serves internal cluster traffic only with no client port), `cluster.allow.shared.device`
-  (`--allow-shared-device`) lifts the `st_dev` isolation check for test harnesses and single-disk dev hosts (emitting a
-  health warning), and `cluster.adopt` (`--adopt OLD`) accepts a replaced member's disks as pending adoption until
-  `tsdb cluster node replace OLD NEW` commits.
-- **Gateway monitoring UI (`metrics.ui`, `--metrics-ui`):** serves a self-contained single-page cluster and disk health
+  is required in cluster mode (unless `cluster.witness = true`) and takes a comma- or `+`-separated list of orthogonal
+  roles: `compute` (client gateway and log replicas), `storage` (chunk stores), and `coordinator` (metadata Raft voter;
+  alias `both` = `compute,storage,coordinator`). `coordinator` alone (same as `--witness`) runs metadata Raft only with
+  no data disks, volumes, or client port; `storage` without `compute` serves internal cluster traffic only with no
+  client port. `cluster.allow.shared.device` (`--allow-shared-device`) lifts the `st_dev` isolation check for test
+  harnesses and single-disk dev hosts (emitting a health warning), and `cluster.adopt` (`--adopt OLD`) accepts a
+  replaced member's disks as pending adoption until `tsdb cluster node replace OLD NEW` commits.
+- **Monitoring UI (`metrics.ui`, `--metrics-ui`):** serves a self-contained single-page cluster and disk health
   monitoring dashboard on the metrics port (`GET /`, `GET /ui`, `GET /index.html`, and JSON snapshot `GET /api/cluster`)
-  alongside `GET /metrics`. Off by default (`false`); valid only on cluster gateway nodes (`--cluster` with `--role both`
-  or `--role compute`) when `--metrics-port` is configured (refused on standalone servers, `--witness`, `--role storage`,
-  or without `--metrics-port`).
+  alongside `GET /metrics`. Off by default (`false`); valid on cluster gateway or coordinator nodes (`--cluster` with
+  `compute` or `coordinator` in `--role`, or `--witness`) when `--metrics-port` is configured (refused on standalone
+  servers, pure `--role storage`, or without `--metrics-port`). When `--metrics-bind` is unset, enabling `--metrics-ui`
+  defaults the metrics listener to `127.0.0.1`.
 
 ## tsdbd keys
 
@@ -165,8 +168,8 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `query.multi.max.rows` | `--multi-max-rows` | integer | 268435456 | Most rows one QUERY_MULTI answer may carry. |
 | `query.lttb.max.threshold` | `--lttb-max-threshold` | integer | 16777216 | Most points an LTTB query may ask for. |
 | `metrics.port` | `--metrics-port` | string | unset | The Prometheus port (a number, or auto for one the kernel chooses). Off by default. |
-| `metrics.bind` | `--metrics-bind` | string | unset | The address of the metrics port. Default: server.listen. |
-| `metrics.ui` | `--metrics-ui` | boolean | false | Serve the single-page cluster and disk health monitoring UI on the metrics port (/ and /api/cluster). Gateway cluster nodes only (--cluster with --role both or compute); requires --metrics-port. |
+| `metrics.bind` | `--metrics-bind` | string | unset | The address of the metrics port. Default: server.listen, or 127.0.0.1 when metrics.ui is true. |
+| `metrics.ui` | `--metrics-ui` | boolean | false | Serve the single-page cluster and disk health monitoring UI on the metrics port (/ and /api/cluster). Cluster gateway or coordinator nodes only (--cluster with compute or coordinator in --role, or --witness); requires --metrics-port. Defaults metrics.bind to 127.0.0.1 when unset. |
 | `stats.enabled` | `--no-stats` (when false) | boolean | true | false turns the statistics (docs/design-stats.md) off. |
 | `tenants.file` | `--tenants` | string | unset | The tenant list (docs/design-stats.md, section 2.1). Default: the prefix: grants that tenant admins hold admin on. |
 | `tenants.settle` | `--tenants-settle` | duration (plain: s) | 30s | How long a changed tenant list takes to settle before it applies. |
@@ -182,7 +185,7 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `cluster.state.dir` | `--state-dir` | string | unset | Where the metadata group keeps its state (a local disk, never storage.dir). |
 | `cluster.power.feed` | `--power-feed` | string | unset | The power feed of this node, a failure domain. |
 | `cluster.bmc` | `--bmc` | string | unset | The address of this node's BMC, for fencing. |
-| `cluster.witness` | `--witness` | boolean | false | A member that only votes: no volumes, no client port. |
+| `cluster.witness` | `--witness` | boolean | false | Alias for cluster.role = coordinator: a member that only votes in metadata Raft (no volumes, no client port). |
 | `cluster.read.barrier` | `--read-barrier` | on,off | on | Whether reads wait for the leader's confirmation. |
 | `cluster.peer.check` | `--peer-check` | none,header,full | none | The check on every frame of the data links between members: none (the payloads' own checksums and the receivers' bounds checks), header (8 bytes over each frame's header and its payload's first 256 bytes) or full (16 bytes over every byte). A link runs at the stronger of its two ends' levels. |
 | `cluster.peer.rdma` | `--peer-rdma` | off,auto,on | auto | Upgrade data links between members to RDMA verbs (docs/design-rdma.md): off (TCP only), auto (upgrade where both ends can, else TCP), or on (a data link that cannot upgrade ends, and tsdbd refuses to start without an RDMA pool). |
@@ -202,7 +205,7 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `cluster.fwd.max.age` | `--fwd-max-age-ms` | duration (plain: ms) | 1s | A request older than this since it was read is never forwarded, and its leader refuses it (UNAVAILABLE). At most 2 s: clients resend no earlier than 3 s after sending. |
 | `cluster.fwd.reply` | `--fwd-reply-ms` | duration (plain: ms) | 30s | How long a forwarded request may wait for its leader's reply before the client's connection is closed without an answer (its outcome is unknown). 0: no limit (a dead link still ends it). |
 | `cluster.fwd.workers` | `--fwd-workers` | integer | 4 | Worker threads reserved for requests other members forward here (more start while all of them wait). |
-| `cluster.role` | `--role` | both,compute,storage | both | Declared role of this member: both (client gateway, compute and storage as disks allow), compute (client gateway and log replicas only), or storage (internal cluster traffic and chunk stores only; no client port). |
+| `cluster.role` | `--role` | list | unset | Required in cluster mode (unless cluster.witness is true): comma- or +-separated list of compute (client gateway and log replicas), storage (chunk stores), and coordinator (metadata Raft voter); alias both = compute,storage,coordinator. coordinator alone holds no volumes or client port. |
 | `cluster.allow.shared.device` | `--allow-shared-device` | boolean | false | Allow a disk on the same file system as /, cluster.state.dir or another disk (for test harnesses and one-disk development hosts; health warns while set). |
 | `cluster.adopt` | `--adopt` | integer | 0 | Adopt disks belonging to replaced member id OLD after tsdb cluster node replace OLD NEW commits (0: off). |
 | `cluster.chunk.rate` | `--chunk-rate-mb-s` | integer | 0 | MB/s of chunk puts to other members, all links together (0: unlimited): a cap of its own, apart from replication's. |

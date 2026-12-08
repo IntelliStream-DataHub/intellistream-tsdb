@@ -988,9 +988,9 @@ static bool is_full_refused_op(uint8_t op)
 static size_t metrics_margins(metrics_margin **out)
 {
     *out = NULL;
-    if (!cvol_active())
-        return 0;
     const struct cluster_copy *cp = cluster_copy_get();
+    if (!cp)
+        return 0;
     size_t n = 0;
     if (cp && cp->nvolumes > 0 && !(*out = malloc(cp->nvolumes * sizeof **out))) {
         cluster_copy_put(cp);
@@ -8513,6 +8513,64 @@ static void tsdbd_peer_rdma_metrics(metrics_peer_rdma *out)
 
 _Static_assert(METRICS_PL_NKINDS == PL_NKINDS, "metrics and peerlink kind counts must match");
 
+enum {
+    ROLE_COMPUTE = 1u << 0,
+    ROLE_STORAGE = 1u << 1,
+    ROLE_COORDINATOR = 1u << 2,
+};
+
+static int parse_role_mask(const char *arg, unsigned *mask)
+{
+    if (!arg || !*arg || !mask)
+        return -1;
+    unsigned m = 0;
+    const char *p = arg;
+    for (;;) {
+        const char *c = p;
+        while (*c && *c != ',' && *c != '+')
+            c++;
+        const char *tok = p;
+        size_t n = (size_t)(c - p);
+        while (n && (*tok == ' ' || *tok == '\t'))
+            tok++, n--;
+        while (n && (tok[n - 1] == ' ' || tok[n - 1] == '\t'))
+            n--;
+        if (!n)
+            return -1;
+        if (n == 7 && memcmp(tok, "compute", 7) == 0)
+            m |= ROLE_COMPUTE;
+        else if (n == 7 && memcmp(tok, "storage", 7) == 0)
+            m |= ROLE_STORAGE;
+        else if (n == 11 && memcmp(tok, "coordinator", 11) == 0)
+            m |= ROLE_COORDINATOR;
+        else if (n == 4 && memcmp(tok, "both", 4) == 0)
+            m |= ROLE_COMPUTE | ROLE_STORAGE | ROLE_COORDINATOR;
+        else
+            return -1;
+        if (!*c)
+            break;
+        p = c + 1;
+    }
+    if (!m)
+        return -1;
+    *mask |= m;
+    return 0;
+}
+
+static const char *role_mask_name(unsigned mask)
+{
+    switch (mask & (ROLE_COMPUTE | ROLE_STORAGE | ROLE_COORDINATOR)) {
+    case ROLE_COMPUTE: return "compute";
+    case ROLE_STORAGE: return "storage";
+    case ROLE_COORDINATOR: return "coordinator";
+    case ROLE_COMPUTE | ROLE_STORAGE: return "compute,storage";
+    case ROLE_COMPUTE | ROLE_COORDINATOR: return "compute,coordinator";
+    case ROLE_STORAGE | ROLE_COORDINATOR: return "storage,coordinator";
+    case ROLE_COMPUTE | ROLE_STORAGE | ROLE_COORDINATOR: return "compute,storage,coordinator";
+    default: return "none";
+    }
+}
+
 static int parse_rdma_kind_name(const char *s, size_t n)
 {
     static const char *const names[PL_NKINDS] = {"meta", "log", "bulk", "fwd", "fwdq", "snap", "chunk", "chunkb",
@@ -9035,6 +9093,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     struct disk_spec *disk_specs = NULL;
     int ndisks = 0;
     uint8_t cluster_role = META_ROLE_BOTH;
+    unsigned role_mask = 0;
     int role_set = 0, allow_shared_device = 0;
     uint32_t adopt_old = 0;
     struct tier_cfg_entry *tier_cfg_entries = NULL;
@@ -9411,8 +9470,10 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             break;
         }
         case 0x12a:
-            if (disks_parse_role(optarg, &cluster_role) != 0) {
-                fprintf(stderr, "tsdbd: --role %s: expected both, compute or storage\n", optarg);
+            if (parse_role_mask(optarg, &role_mask) != 0) {
+                fprintf(stderr,
+                        "tsdbd: --role %s: expected comma- or +-separated list of compute, storage, coordinator (or alias both)\n",
+                        optarg);
                 free(disk_specs);
                 free(tier_cfg_entries);
                 return 2;
@@ -9651,14 +9712,6 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         free(tier_cfg_entries);
         return 2;
     }
-    if (witness && (!cluster_on || dir || ndisks || ntier_cfg || role_set || allow_shared_device || adopt_old)) {
-        fprintf(stderr, "tsdbd: --witness is a cluster member without volumes: it needs --cluster, and takes no "
-                        "--dir, no --disk, no --role, no --allow-shared-device, no --adopt and no --tier\n");
-        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
-        free(disk_specs);
-        free(tier_cfg_entries);
-        return 2;
-    }
     if (cluster_on && ntier_cfg) {
         fprintf(stderr, "tsdbd: --tier (storage.tiers) is for a single-server tier, not --cluster\n");
         free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
@@ -9666,7 +9719,63 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         free(tier_cfg_entries);
         return 2;
     }
-    int storage_only = cluster_on && !witness && cluster_role == META_ROLE_STORAGE;
+    if (cluster_on && !witness && !role_set) {
+        fprintf(stderr,
+                "tsdbd: --cluster requires --role (compute, storage, coordinator; combine with , or +) or --witness\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (witness && role_set && role_mask != ROLE_COORDINATOR) {
+        fprintf(stderr, "tsdbd: --witness conflicts with --role %s (--witness is an alias for --role coordinator)\n",
+                role_mask_name(role_mask));
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (witness && !role_set)
+        role_mask = ROLE_COORDINATOR;
+    int has_compute = cluster_on && (role_mask & ROLE_COMPUTE) != 0;
+    int has_storage = cluster_on && (role_mask & ROLE_STORAGE) != 0;
+    int has_coord = cluster_on && (role_mask & ROLE_COORDINATOR) != 0;
+    int coord_only = cluster_on && role_mask == ROLE_COORDINATOR;
+    int no_vote = cluster_on && !has_coord;
+    if (has_compute && has_storage)
+        cluster_role = META_ROLE_BOTH;
+    else if (has_compute)
+        cluster_role = META_ROLE_COMPUTE;
+    else if (has_storage)
+        cluster_role = META_ROLE_STORAGE;
+    else
+        cluster_role = META_ROLE_BOTH;
+    if (coord_only && (dir || ndisks || ntier_cfg || allow_shared_device || adopt_old)) {
+        fprintf(stderr, "tsdbd: %s is a cluster coordinator without volumes: it needs --cluster, and takes no "
+                        "--dir, no --disk, no --allow-shared-device, no --adopt and no --tier\n",
+                witness ? "--witness" : "--role coordinator");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (coord_only && crdma_mode == PL_RDMA_ON) {
+        fprintf(stderr, "tsdbd: %s serves metadata Raft only (no client gateway): --client-rdma on is not valid\n",
+                witness ? "--witness" : "--role coordinator");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (coord_only && tls_cert) {
+        fprintf(stderr, "tsdbd: %s serves metadata Raft only (no client gateway): --tls-cert is not valid\n",
+                witness ? "--witness" : "--role coordinator");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    int storage_only = cluster_on && !has_compute && has_storage;
     if (storage_only && crdma_mode == PL_RDMA_ON) {
         fprintf(stderr, "tsdbd: --role storage serves internal cluster traffic only (no client gateway): "
                         "--client-rdma on is not valid\n");
@@ -9690,15 +9799,15 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         free(tier_cfg_entries);
         return 2;
     }
-    if (metrics_ui && (!cluster_on || witness || storage_only)) {
-        fprintf(stderr, "tsdbd: --metrics-ui is only supported on cluster gateway nodes "
-                        "(--cluster with --role both or compute)\n");
+    if (metrics_ui && (!cluster_on || (!has_compute && !has_coord))) {
+        fprintf(stderr, "tsdbd: --metrics-ui is only supported on cluster gateway or coordinator nodes "
+                        "(--cluster with compute or coordinator in --role, or --witness)\n");
         free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
         return 2;
     }
-    if ((!dir && !witness && !(cluster_on && ndisks > 0)) || nworkers < 1 || send_timeout_s < 1 || metrics_port < 0 ||
+    if ((!dir && !coord_only && !(cluster_on && ndisks > 0)) || nworkers < 1 || send_timeout_s < 1 || metrics_port < 0 ||
         metrics_port > 65535 || (metrics_addr && !metrics_on) || (cluster_opts && !cluster_on)) {
     usage:
         fprintf(stderr, "usage: tsdbd --version\n"
@@ -9731,14 +9840,15 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         "              [--peer-rdma-retry-s 600] [--peer-rdma-poll-us 0] [--peer-rdma-cm]\n"
                         "              [--peer-allow-ipoib]\n"
                         "              [--fwd-max-age-ms 1000] [--fwd-reply-ms 30000] [--fwd-workers 4]\n"
-                        "              [--disk PATH[:CLASS]]... [--role both|compute|storage] [--allow-shared-device]\n"
+                        "              [--disk PATH[:CLASS]]... --role compute|storage|coordinator[,...] [--allow-shared-device]\n"
                         "              [--adopt OLD] [--chunk-rate-mb-s 0]]\n"
                         "             [--ec-settle-grace-s 3600] [--ec-settle-keep-s 86400] [--ec-settle-force-s 3600]\n"
                         "             [--ec-settle-wait-max-s 7200] [--ec-settle-workers 4] [--ec-cache-mb MB]\n"
                         "             [--tier PATH[:CLASS]]... [--tier-cache-mb MB]\n"
-                        "       tsdbd --witness --cluster --cluster-secret-file F --state-dir DIR [--peer-port %d|0]\n"
+                        "       tsdbd --role coordinator --cluster --cluster-secret-file F --state-dir DIR [--peer-port %d|0]\n"
                         "             [--peer-listen ADDR] [--advertise HOST] [--peer-advertise HOST:PORT] [--rack NAME]\n"
                         "             [--power-feed NAME] [--bmc ADDR] [--peer-check none|header|full]\n"
+                        "             [--metrics-port N|auto [--metrics-bind ADDR] [--metrics-ui]]\n"
                         "             [--port-file FILE] [--exit-with-parent[=PID]]\n",
                 TSDB_DEFAULT_PORT, TSDB_DEFAULT_PORT + 1, TSDB_DEFAULT_PORT + 1);
         free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
@@ -9783,7 +9893,37 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         return 2;
     }
     if (check_config) { /* the file and the command line are well-formed: what tsdbd would run with */
-        cfg_print_effective(stdout, g_cfg.path ? &g_cfg : NULL, use_keys, use_nkeys, orig_argc, orig_argv);
+        int mbind_dflt = metrics_ui && !metrics_addr;
+        char *mbuf = NULL;
+        size_t mlen = 0;
+        FILE *mf = (role_set || mbind_dflt) ? open_memstream(&mbuf, &mlen) : NULL;
+        if (mf) {
+            cfg_print_effective(mf, g_cfg.path ? &g_cfg : NULL, use_keys, use_nkeys, orig_argc, orig_argv);
+            fclose(mf);
+            const char *p = mbuf, *end = mbuf + mlen;
+            while (p < end) {
+                const char *nl = memchr(p, '\n', (size_t)(end - p));
+                size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                if (mbind_dflt && ll == 9 && memcmp(p, "# not set", 9) == 0 && nl && nl + 1 < end) {
+                    const char *p2 = nl + 1;
+                    const char *nl2 = memchr(p2, '\n', (size_t)(end - p2));
+                    size_t ll2 = nl2 ? (size_t)(nl2 - p2) : (size_t)(end - p2);
+                    if (ll2 == 15 && memcmp(p2, "#metrics.bind =", 15) == 0) {
+                        fputs("# default\nmetrics.bind = 127.0.0.1\n", stdout);
+                        p = nl2 ? nl2 + 1 : end;
+                        continue;
+                    }
+                }
+                if (role_set && ll >= 15 && memcmp(p, "cluster.role = ", 15) == 0)
+                    fprintf(stdout, "cluster.role = %s\n", role_mask_name(role_mask));
+                else
+                    fwrite(p, 1, nl ? ll + 1 : ll, stdout);
+                p = nl ? nl + 1 : end;
+            }
+            free(mbuf);
+        } else {
+            cfg_print_effective(stdout, g_cfg.path ? &g_cfg : NULL, use_keys, use_nkeys, orig_argc, orig_argv);
+        }
         free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
         free(disk_specs);
         free(tier_cfg_entries);
@@ -9903,11 +10043,12 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             return 1;
         }
     }
-    if (witness) {
-        /* A witness (design-ha-modes.md §7.1 item 7): the cluster thread and nothing else. No --dir, no engine, no
-         * client port, volumes_ok 0 (never in placement); a voter candidate on any small machine with a local disk.
-         * The port file names the peer port twice ("PEER PID 0 PEER"), so a harness that waits for the first number
-         * finds a server that serves. */
+    const char *mbind = metrics_addr ? metrics_addr : (metrics_ui ? "127.0.0.1" : addr);
+    if (coord_only) {
+        /* A coordinator / witness (design-ha-modes.md §7.1 item 7): the cluster thread (and optional metrics/UI port)
+         * and nothing else. No --dir, no engine, no client port, volumes_ok 0 (never in placement); a voter candidate
+         * on any small machine with a local disk. The port file names the peer port first ("PEER PID MPORT PEER"), so
+         * a harness that waits for the first number finds a server that serves. */
         peerlink_set_allow_ipoib(allow_ipoib);
         if (peer_port < 0)
             peer_port = TSDB_DEFAULT_PORT + 1;
@@ -9924,6 +10065,14 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             close(wfd);
             return 1;
         }
+        int mfd = -1;
+        if (metrics_on) {
+            metrics_enable();
+            if ((mfd = listen_on(mbind, &metrics_port)) < 0) {
+                close(wfd);
+                return 1;
+            }
+        }
         signal(SIGINT, on_signal);
         signal(SIGTERM, on_signal);
         signal(SIGPIPE, SIG_IGN);
@@ -9935,21 +10084,75 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         snprintf(padv, sizeof padv, "%s%s%s:%d", lb, host, rb, peer_port);
         if (peer_advertise)
             snprintf(padv, sizeof padv, "%s", peer_advertise);
+        if (mfd >= 0) {
+            register_cluster_metrics();
+            metrics_cfg mc = {.db = NULL,
+                              .listen_fd = mfd,
+                              .io = "none",
+                              .role = "coordinator",
+                              .max_conns = 0,
+                              .workers = workers_now,
+                              .request_memory = request_memory_now,
+                              .request_memory_limit = req_budget,
+                              .margins = metrics_margins,
+                              .peer_links = peerlink_up_by_check,
+                              .peer_rdma = tsdbd_peer_rdma_metrics,
+                              .pace = pace_metrics,
+                              .cluster_snap = creport_snap_take,
+                              .cluster_snap_free = creport_snap_free};
+            if (metrics_ui) {
+                struct cluster_ui_cfg ucfg = {.start_time = time(NULL),
+                                              .role = "coordinator",
+                                              .margins = metrics_margins,
+                                              .vol_diverged = NULL,
+                                              .peer_rdma = tsdbd_peer_rdma_metrics,
+                                              .pace = pace_metrics};
+                cluster_ui_hb_enable();
+                cluster_ui_init(&ucfg);
+                mc.ui_html = cluster_ui_html(&mc.ui_html_len);
+                mc.ui_json = cluster_ui_render_json;
+            }
+            int mrc = metrics_start(&mc);
+            if (mrc != 0) {
+                fprintf(stderr, "tsdbd: metrics thread: %s\n", strerror(-mrc));
+                close(mfd);
+                close(wfd);
+                return 1;
+            }
+            if (metrics_ui && !metrics_addr && strcmp(addr, "127.0.0.1") != 0 && strcmp(addr, "::1") != 0)
+                fprintf(stderr,
+                        "tsdbd: metrics: --metrics-ui defaulted bind to 127.0.0.1 (pass --metrics-bind to expose remotely)\n");
+            fprintf(stderr, "tsdbd: metrics on %s:%d%s\n", mbind, metrics_port, mc.ui_html ? " (UI enabled)" : "");
+        }
         struct cluster_cfg wc = {.state_dir = state_dir, .peer_fd = wfd, .advertise = cadv, .peer_advertise = padv,
                                  .rack = rack, .power_feed = power_feed, .bmc = bmc, .witness = 1,
                                  .secret = secret, .secret_len = secret_len};
-        if (cluster_start(&wc) != 0)
+        if (cluster_start(&wc) != 0) {
+            if (mfd >= 0) {
+                metrics_stop();
+                creport_reset();
+            }
             return 1;
+        }
         tsdb_wipe(secret, sizeof secret);
-        fprintf(stderr, "tsdbd: witness: cluster peer port on %s:%d (advertised as %s), no volumes\n",
-                peer_addr ? peer_addr : addr, peer_port, padv);
-        if (port_file && write_port_file(port_file, peer_port, 0, peer_port) != 0) {
+        fprintf(stderr, "tsdbd: %s: cluster peer port on %s:%d (advertised as %s), no volumes\n",
+                witness ? "witness" : "coordinator", peer_addr ? peer_addr : addr, peer_port, padv);
+        if (port_file && write_port_file(port_file, peer_port, metrics_on ? metrics_port : 0, peer_port) != 0) {
             fprintf(stderr, "tsdbd: cannot write %s: %s\n", port_file, strerror(errno));
+            if (mfd >= 0)
+                metrics_stop();
+            cluster_stop();
+            if (mfd >= 0)
+                creport_reset();
             return 1;
         }
         wait_until_stop(start_ppid);
         fprintf(stderr, "tsdbd: shutting down\n");
+        if (mfd >= 0)
+            metrics_stop();
         cluster_stop();
+        if (mfd >= 0)
+            creport_reset();
         return 0;
     }
     if (port_file)
@@ -10161,7 +10364,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         metrics_enable(); /* before any connection: histograms feed /metrics and §8.4 p99 halving */
         eng_set_wal_sync_observer(metrics_wal_sync);
     }
-    if (metrics_on && (mfd = listen_on(metrics_addr ? metrics_addr : addr, &metrics_port)) < 0)
+    if (metrics_on && (mfd = listen_on(mbind, &metrics_port)) < 0)
         return 1;
     if (!storage_only) {
         wake_fd = wake_open();
@@ -10259,9 +10462,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                           .cluster_snap = cluster_on ? creport_snap_take : NULL,
                           .cluster_snap_free = cluster_on ? creport_snap_free : NULL,
                           .tier = (!cluster_on && dom.tier) ? tsdbd_tier_metrics : NULL};
-        if (metrics_ui && mfd >= 0 && cluster_on && !witness && !storage_only) {
+        if (metrics_ui && mfd >= 0 && cluster_on && (has_compute || has_coord)) {
             struct cluster_ui_cfg ucfg = {.start_time = time(NULL),
-                                          .role = meta_role_name(cluster_role),
+                                          .role = role_mask_name(role_mask),
                                           .margins = metrics_margins,
                                           .vol_diverged = metrics_vol_diverged,
                                           .peer_rdma = tsdbd_peer_rdma_metrics,
@@ -10276,9 +10479,12 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             fprintf(stderr, "tsdbd: metrics thread: %s\n", strerror(-mrc));
             return 1;
         }
-        if (mfd >= 0)
-            fprintf(stderr, "tsdbd: metrics on %s:%d%s\n", metrics_addr ? metrics_addr : addr, metrics_port,
-                    mc.ui_html ? " (UI enabled)" : "");
+        if (mfd >= 0) {
+            if (metrics_ui && !metrics_addr && strcmp(addr, "127.0.0.1") != 0 && strcmp(addr, "::1") != 0)
+                fprintf(stderr,
+                        "tsdbd: metrics: --metrics-ui defaulted bind to 127.0.0.1 (pass --metrics-bind to expose remotely)\n");
+            fprintf(stderr, "tsdbd: metrics on %s:%d%s\n", mbind, metrics_port, mc.ui_html ? " (UI enabled)" : "");
+        }
     }
     pthread_t acceptor, failwatch;
     if (!storage_only) {
@@ -10448,8 +10654,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             snprintf(padv, sizeof padv, "%s", peer_advertise);
         struct cluster_cfg cc = {.state_dir = state_dir, .data_dir = dir, .peer_fd = pfd, .advertise = cadv,
                                  .peer_advertise = padv, .rack = rack, .power_feed = power_feed, .bmc = bmc,
-                                 .read_barrier_off = rb_off, .secret = secret, .secret_len = secret_len,
-                                 .loop_gated = storage_only ? 0 : 1, .refuse_log_replicas = storage_only};
+                                 .no_vote = no_vote, .read_barrier_off = rb_off, .secret = secret,
+                                 .secret_len = secret_len, .loop_gated = storage_only ? 0 : 1,
+                                 .refuse_log_replicas = storage_only};
         if (scrubd_start(db, dir) != 0)
             return 1;
         eccache_set_corrupt_hook(on_ec_corrupt);

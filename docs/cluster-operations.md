@@ -82,7 +82,7 @@ for n in 1 2 3; do
     build/tsdb disk init "$D/n$n/nvme:nvme"
     io_flag=""
     [ "$n" -ge 3 ] && io_flag="--io epoll"
-    build/tsdbd --cluster --no-auth --state-dir "$D/n$n/state" \
+    build/tsdbd --cluster --role compute,storage,coordinator --no-auth --state-dir "$D/n$n/state" \
         --disk "$D/n$n/nvme:nvme" --allow-shared-device \
         --rack "rack$n" --cluster-secret-file "$D/secret" \
         --port 0 --peer-port 0 --port-file "$D/n$n/port" $io_flag \
@@ -351,7 +351,7 @@ wait_for() {
 
 mkdir -p "$D/n4/nvme" "$D/n4/state"
 build/tsdb disk init "$D/n4/nvme:nvme"
-build/tsdbd --cluster --no-auth --state-dir "$D/n4/state" \
+build/tsdbd --cluster --role compute,storage,coordinator --no-auth --state-dir "$D/n4/state" \
     --disk "$D/n4/nvme:nvme" --allow-shared-device \
     --rack "rack4" --cluster-secret-file "$D/secret" \
     --port 0 --peer-port 0 --port-file "$D/n4/port" \
@@ -462,7 +462,7 @@ wait "$pid1" 2>/dev/null || true
 rm -rf "$disk_dir" && mkdir -p "$disk_dir"
 build/tsdb disk init "$disk_dir:hdd"
 rm -f "$D/n1/port"
-build/tsdbd --cluster --no-auth --state-dir "$D/n1/state" \
+build/tsdbd --cluster --role compute,storage,coordinator --no-auth --state-dir "$D/n1/state" \
     --disk "$D/n1/nvme0:nvme" --disk "$D/n1/hdd0:hdd" --disk "$D/n1/hdd1:hdd" \
     --allow-shared-device --rack "rack1" --cluster-secret-file "$D/secret" \
     --port 0 --peer-port 0 --port-file "$D/n1/port" \
@@ -613,7 +613,7 @@ for n in $down_nodes; do
     io_flag=""
     [ "$n" -ge 3 ] && io_flag="--io epoll"
     rm -f "$D/n$n/port"
-    build/tsdbd --cluster --no-auth --state-dir "$D/n$n/state" \
+    build/tsdbd --cluster --role compute,storage,coordinator --no-auth --state-dir "$D/n$n/state" \
         --disk "$D/n$n/nvme0:nvme" --disk "$D/n$n/hdd0:hdd" \
         --allow-shared-device --rack "rack$n" --cluster-secret-file "$D/secret" \
         --port 0 --peer-port 0 --port-file "$D/n$n/port" $io_flag \
@@ -753,7 +753,7 @@ for n in $order; do
     rm -f "$D/n$n/port"
     io_flag=""
     [ "$n" -ge 3 ] && io_flag="--io epoll"
-    build/tsdbd --cluster --no-auth --state-dir "$D/n$n/state" \
+    build/tsdbd --cluster --role compute,storage,coordinator --no-auth --state-dir "$D/n$n/state" \
         --disk "$D/n$n/nvme:nvme" --allow-shared-device \
         --rack "rack$n" --cluster-secret-file "$D/secret" \
         --port 0 --peer-port 0 --port-file "$D/n$n/port" $io_flag \
@@ -867,7 +867,7 @@ for n in 1 2 3; do
     build/tsdb disk init "$D/new/n$n/nvme:nvme"
     io_flag=""
     [ "$n" -ge 3 ] && io_flag="--io epoll"
-    build/tsdbd --cluster --no-auth --state-dir "$D/new/n$n/state" \
+    build/tsdbd --cluster --role compute,storage,coordinator --no-auth --state-dir "$D/new/n$n/state" \
         --disk "$D/new/n$n/nvme:nvme" --allow-shared-device \
         --rack "rack$n" --cluster-secret-file "$D/new/secret" \
         --port 0 --peer-port 0 --port-file "$D/new/n$n/port" $io_flag \
@@ -965,7 +965,7 @@ for n in 1 2 3; do
     build/tsdb disk init "$D/new/n$n/hdd0:hdd"
     io_flag=""
     [ "$n" -ge 3 ] && io_flag="--io epoll"
-    build/tsdbd --cluster --no-auth --state-dir "$D/new/n$n/state" \
+    build/tsdbd --cluster --role compute,storage,coordinator --no-auth --state-dir "$D/new/n$n/state" \
         --disk "$D/new/n$n/nvme0:nvme" --disk "$D/new/n$n/hdd0:hdd" \
         --allow-shared-device --rack "rack$n" --cluster-secret-file "$D/new/secret" \
         --port 0 --peer-port 0 --port-file "$D/new/n$n/port" $io_flag \

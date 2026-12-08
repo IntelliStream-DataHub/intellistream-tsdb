@@ -61,7 +61,7 @@ start_node() {
         build/tsdb disk init $D/n$1/nvme:nvme $D/n$1/hdd0:hdd $D/n$1/hdd1:hdd
     fi
     io=""; [ "$1" -gt 2 ] && io="--io epoll"
-    build/tsdbd --cluster --no-auth --allow-shared-device $io \
+    build/tsdbd --cluster --role compute,storage,coordinator --no-auth --allow-shared-device $io \
         --state-dir $D/n$1/state \
         --disk $D/n$1/nvme:nvme \
         --disk $D/n$1/hdd0:hdd \
@@ -216,6 +216,7 @@ Start `tsdbd` on each node (adjust `--listen`, `--peer-listen`, `--metrics-bind`
 ```sh
 tsdbd \
   --cluster \
+  --role compute,storage,coordinator \
   --cluster-secret-file /etc/tsdb/cluster.secret \
   --state-dir /var/lib/tsdb/state \
   --disk /srv/tsdb/nvme0:nvme \
@@ -228,7 +229,7 @@ tsdbd \
 ```
 
 - **Optional RDMA (InfiniBand / RoCE):** append `--peer-rdma auto --peer-rdma-pool-mb 1024 --peer-rdma-poll-us 25 --client-rdma auto --client-rdma-pool-mb 1024` (with `LimitMEMLOCK=infinity` in systemd).
-- **Storage-only nodes:** for cheap cold EC capacity expansion without client traffic, WAL replicas, or write leaders, start extra HDD-heavy servers with `--role storage` and only HDD `--disk` entries (only `--role compute` and `--role both` nodes open a client gateway port).
+- **Storage-only and coordinator nodes:** for cheap cold EC capacity expansion without client traffic, WAL replicas, write leaders, or Raft voting, start extra HDD-heavy servers with `--role storage` and only HDD `--disk` entries; for dedicated metadata Raft voters (and optional `--metrics-ui`), start lightweight hosts with `--role coordinator` and no data disks (only nodes with `compute` in `--role` open a client gateway port).
 
 ### 3. Build the EC Cluster in One Command
 

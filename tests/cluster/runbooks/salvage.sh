@@ -37,7 +37,7 @@ PY
     mkdir -p "$ndir2/nvme0" "$ndir2/state"
     "$B/tsdb" disk init "$ndir2/nvme0:nvme" >/dev/null || rb_die "disk init n2 nvme0 failed"
     rb_start_node_custom 2 \
-        --disk "$ndir2/nvme0:nvme" --role compute \
+        --disk "$ndir2/nvme0:nvme" --role compute,coordinator \
         --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200
 
     local i
@@ -46,7 +46,7 @@ PY
         mkdir -p "$ndir/hdd0" "$ndir/state"
         "$B/tsdb" disk init "$ndir/hdd0:hdd" >/dev/null || rb_die "disk init n$i hdd0 failed"
         rb_start_node_custom "$i" \
-            --disk "$ndir/hdd0:hdd" --role storage \
+            --disk "$ndir/hdd0:hdd" --role storage,coordinator \
             --ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200
     done
 

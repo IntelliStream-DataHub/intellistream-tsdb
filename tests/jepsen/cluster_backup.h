@@ -590,6 +590,8 @@ static int bk_rcluster_spawn(struct bk_rnode *rn, int i, const char *r_sec_path)
     argv[na++] = "--port-file";
     argv[na++] = rn[i].pf;
     argv[na++] = "--cluster";
+    argv[na++] = "--role";
+    argv[na++] = "compute,storage,coordinator";
     argv[na++] = "--cluster-secret-file";
     argv[na++] = r_sec_path;
     argv[na++] = "--state-dir";

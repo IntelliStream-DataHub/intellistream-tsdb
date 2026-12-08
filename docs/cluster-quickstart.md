@@ -77,6 +77,7 @@ Using RFC 5737 example addresses `192.0.2.11`..`192.0.2.13` (replace with your s
 # Run on each node (adjust NODE_IP, RACK, and --disk entries per host):
 tsdbd \
   --cluster \
+  --role compute,storage,coordinator \
   --cluster-secret-file /etc/tsdb/cluster.secret \
   --state-dir /var/lib/tsdb/state \
   --disk /srv/tsdb/nvme0:nvme \
@@ -238,7 +239,7 @@ You can expand storage capacity online at any time without downtime.
 
 ### Adding Full or Storage-Only EC Nodes
 
-For pure cold/EC capacity expansion, you can add dedicated **storage-only** nodes (`--role storage`, which hold EC chunk stores and serve internal cluster traffic only — no client port, no write leaders, no WAL replicas) or standard `--role both` nodes:
+For pure cold/EC capacity expansion, you can add dedicated **storage-only** nodes (`--role storage`, which hold EC chunk stores and serve internal cluster traffic only — no client port, no write leaders, no WAL replicas, no Raft voting), dedicated **coordinator** nodes (`--role coordinator`, Raft voters with no data disks or client port), or converged `--role compute,storage,coordinator` (alias `--role both`) nodes:
 
 ```sh
 # 1. On the new node (e.g. 192.0.2.18), copy /etc/tsdb/cluster.secret (0600) and initialize its disks
@@ -246,7 +247,8 @@ For pure cold/EC capacity expansion, you can add dedicated **storage-only** node
 tsdb disk init /dev/disk/by-id/ata-...-disk0:hdd
 tsdb disk init /dev/disk/by-id/ata-...-disk1:hdd
 
-# 2. Start tsdbd with an empty --state-dir (--role storage for EC-only capacity, or --role both).
+# 2. Start tsdbd with an empty --state-dir (--role storage for non-voting EC-only capacity,
+#    --role storage,coordinator if it should also vote in Raft, or --role compute,storage,coordinator).
 #    Note: --role storage serves internal peer traffic only (no client gateway; --port is ignored):
 tsdbd \
   --cluster \
