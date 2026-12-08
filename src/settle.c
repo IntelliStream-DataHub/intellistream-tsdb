@@ -1697,13 +1697,16 @@ static void *settle_main(void *arg)
 
 static void tier_stop(struct ecsettle_tier *st)
 {
-    if (st->nworkers == 0)
-        return;
     pthread_mutex_lock(&st->mu);
+    unsigned n = st->nworkers;
+    if (n == 0) {
+        pthread_mutex_unlock(&st->mu);
+        return;
+    }
     st->stop = true;
     pthread_cond_broadcast(&st->cv);
     pthread_mutex_unlock(&st->mu);
-    for (unsigned i = 0; i < st->nworkers; i++)
+    for (unsigned i = 0; i < n; i++)
         pthread_join(st->th[i], NULL);
     st->nworkers = 0;
 }
@@ -1719,12 +1722,18 @@ int ecsettle_tier_open(struct tier *t)
     tsdb_cond_init_mono(&st->cv);
     t->settle = st;
     unsigned want = ecsettle_workers();
+    /* Hold st->mu across thread creation so workers cannot read st->nworkers in settle_main before the final count
+     * is published (and cannot prematurely complete a settle_rounds mask before all workers are spawned). */
+    pthread_mutex_lock(&st->mu);
     for (unsigned i = 0; i < want; i++) {
         st->wargs[i] = (struct settle_warg){.st = st, .wid = i};
-        if (tsdb_thread_create(&st->th[i], settle_main, &st->wargs[i]) != 0)
+        if (tsdb_thread_create(&st->th[i], settle_main, &st->wargs[i]) != 0) {
+            pthread_mutex_unlock(&st->mu);
             return TSDB_ERR_NOMEM; /* tier_put -> ecsettle_tier_close joins st->nworkers */
+        }
         st->nworkers = i + 1;
     }
+    pthread_mutex_unlock(&st->mu);
     return 0;
 }
 
