@@ -68,6 +68,23 @@ int tsdb_volume_diverged(tsdb *t, size_t vol);
  * Uses eng_* naming so libtsdb.so does not export it as public API (tools/libtsdb.map). */
 void eng_set_wal_sync_observer(void (*fn)(int64_t ns));
 
+/* Optional process-wide engine disk I/O observer for cluster iostat (NULL when disabled: single relaxed load).
+ * For WRITE/SYNC, `val` is wait_ns and the return value is ignored.
+ * For ACTIVE_WRITE_BEGIN, returns a resolved disk token (>= 0) or -1 if unmapped; pass that exact token as `val`
+ * to ACTIVE_WRITE_END so enter/leave pairs always balance on the same disk slot. */
+enum {
+    ENG_IO_WRITE = 1,
+    ENG_IO_SYNC = 2,
+    ENG_IO_ACTIVE_WRITE_BEGIN = 3,
+    ENG_IO_ACTIVE_WRITE_END = 4,
+};
+typedef int (*eng_io_obs_fn)(uint32_t vol, int kind, uint64_t bytes, int64_t val);
+void eng_set_io_observer(eng_io_obs_fn fn);
+
+/* Young .part compressed bytes read by the last query on this thread (excludes settled .ec reads, which are
+ * accounted by the chunk store). Uses eng_* naming so libtsdb.so keeps it internal. */
+uint64_t eng_last_query_young_bytes(void);
+
 /* R14 (r14-progress, D23): leaf-locked cached settle backlog getter for cluster EC volumes (updated on the settle
  * thread in src/settle.c; never takes db->lock or t->lock, safe on the cluster heartbeat and metrics threads). */
 void ecpolicy_cluster_backlog_get(uint32_t vol, uint32_t *keys_waiting, uint64_t *oldest_wait_s);

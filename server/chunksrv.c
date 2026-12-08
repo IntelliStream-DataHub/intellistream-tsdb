@@ -500,6 +500,10 @@ struct cs_job {
     uint32_t peer;
     size_t n;
     struct cs_req req;   /* decoded and checked once in on_frame_chunk */
+    int io_qtok;         /* resolved iostat disk token for queued depth (-1 if none) */
+    int io_qkind;        /* CS_IO_QUEUED_READ / CS_IO_QUEUED_WRITE when io_qtok >= 0 */
+    const struct chunksrv_iostat_cb *io_qcb;
+    void *io_qarg;
 };
 
 struct cs_pend {
@@ -690,6 +694,8 @@ struct chunksrv {
     _Atomic(void *) store_fault_arg;
     _Atomic(chunksrv_put_allow_fn) put_allow;
     _Atomic(void *) put_allow_arg;
+    _Atomic(const struct chunksrv_iostat_cb *) iostat_cb;
+    _Atomic(void *) iostat_arg;
     /* Striped per-(volume, pos) leaf mutex serializing CS_OP_DEL_REL (guard + delete) with sfill start barrier. */
     pthread_mutex_t rel_mu[64];
     struct chunksrv_stats st;
@@ -1543,6 +1549,30 @@ void chunksrv_set_put_allow(struct chunksrv *cs, chunksrv_put_allow_fn fn, void 
     atomic_store_explicit(&cs->put_allow, fn, memory_order_release);
 }
 
+void chunksrv_set_iostat(struct chunksrv *cs, const struct chunksrv_iostat_cb *cb, void *arg)
+{
+    if (!cs)
+        return;
+    atomic_store_explicit(&cs->iostat_arg, arg, memory_order_relaxed);
+    atomic_store_explicit(&cs->iostat_cb, cb, memory_order_release);
+}
+
+static uint64_t cs_io_mono_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static inline int cs_job_qkind(const struct cs_job *j)
+{
+    if (j->commit)
+        return CS_IO_QUEUED_WRITE;
+    if (j->req.op == CS_OP_READ)
+        return CS_IO_QUEUED_READ;
+    return -1;
+}
+
 static void cs_store_fault(struct chunksrv *cs, int store_idx, int rc)
 {
     if (!cs || !cs->be || store_idx < 0 || store_idx >= cs->n)
@@ -1742,6 +1772,9 @@ static void ident_of(const struct cs_req *r, chunk_ident *id)
 
 static void do_read(struct chunksrv *cs, int kind, const struct cs_req *r, cs_reply_fn reply, void *arg)
 {
+    const struct chunksrv_iostat_cb *iocb = atomic_load_explicit(&cs->iostat_cb, memory_order_acquire);
+    void *ioarg = iocb ? atomic_load_explicit(&cs->iostat_arg, memory_order_relaxed) : NULL;
+    uint64_t io_wait_ns = 0;
     int chunkr_store = -1;
     if (kind == PL_KIND_CHUNKR && cs->be && cs->n > 0) {
         int hint = chunk_be_loc_get(cs->be, r->volume, r->oid, r->pos);
@@ -1784,7 +1817,17 @@ static void do_read(struct chunksrv *cs, int kind, const struct cs_req *r, cs_re
     if (rc == 0 && !b)
         rc = TSDB_ERR_NOMEM;
     if (rc == 0) {
+        int io_act_tok = (iocb && iocb->on_depth_enter && store_idx >= 0 && store_idx < CHUNKSRV_DIRS_MAX)
+                             ? iocb->on_depth_enter(ioarg, store_idx, CS_IO_ACTIVE_READ)
+                             : -1;
+        uint64_t io_t0 = (iocb && iocb->on_read) ? cs_io_mono_ns() : 0;
         rc = chunk_rd_read(rd, r->off, b + RESP_HDR, r->len);
+        if (rc == 0 && iocb && iocb->on_read) {
+            uint64_t t1 = cs_io_mono_ns();
+            io_wait_ns = t1 > io_t0 ? t1 - io_t0 : 0;
+        }
+        if (io_act_tok >= 0 && iocb && iocb->on_depth_leave)
+            iocb->on_depth_leave(ioarg, io_act_tok, CS_IO_ACTIVE_READ);
         if (rc != 0) {
             if (ent)
                 rdcache_evict_entry(cs, ent);
@@ -1801,6 +1844,8 @@ static void do_read(struct chunksrv *cs, int kind, const struct cs_req *r, cs_re
     if (chunkr_store >= 0)
         atomic_fetch_sub_explicit(&cs->store_chunkr_inflight[chunkr_store], 1, memory_order_relaxed);
     if (rc == 0) {
+        if (iocb && iocb->on_read && store_idx >= 0)
+            iocb->on_read(ioarg, store_idx, r->len, io_wait_ns);
         if (kind == PL_KIND_CHUNKR) {
             chunksrv_read_pace_fn pfn = atomic_load(&cs->read_pace);
             if (pfn)
@@ -2203,6 +2248,8 @@ struct cs_put {
     chunk_store *st; /* ref-counted store for CS_PUT_F_REPLACE read-back */
     int store_idx;   /* local store index chosen for this put (-1 if unknown) */
     int scrub_store; /* store index accounted in store_puts_inflight (-1 if none) */
+    const struct chunksrv_iostat_cb *io_cb;
+    void *io_arg;
     uint64_t total, got, ncells, cell_i;
     uint64_t *sums;
     uint8_t *cell;     /* the cell being assembled */
@@ -2371,6 +2418,11 @@ int chunksrv_put_begin(struct chunksrv *cs, uint32_t peer, uint64_t file, const 
     if (p->store_idx >= 0 && p->store_idx < CHUNKSRV_DIRS_MAX) {
         p->scrub_store = p->store_idx;
         atomic_fetch_add_explicit(&cs->store_puts_inflight[p->scrub_store], 1, memory_order_relaxed);
+        const struct chunksrv_iostat_cb *iocb = atomic_load_explicit(&cs->iostat_cb, memory_order_acquire);
+        if (iocb) {
+            p->io_cb = iocb;
+            p->io_arg = atomic_load_explicit(&cs->iostat_arg, memory_order_relaxed);
+        }
     }
     *out = p;
     return 0;
@@ -2414,15 +2466,25 @@ int chunksrv_put_data(struct cs_put *p, uint64_t off, const void *d, size_t n)
         memcpy(p->cell + p->cell_have, s, k);
         p->cell_have += k, p->got += k, s += k, n -= (size_t)k;
         if (p->cell_have == p->cell_len) {
+            int wt = (p->io_cb && p->io_cb->on_depth_enter && p->store_idx >= 0)
+                         ? p->io_cb->on_depth_enter(p->io_arg, p->store_idx, CS_IO_ACTIVE_WRITE)
+                         : -1;
+            uint64_t wt0 = (p->io_cb && p->io_cb->on_write) ? cs_io_mono_ns() : 0;
             int rc = chunksrv_mutant == CS_MUT_NOCELLCHECK /* planted: the sender's sum taken as it is */
                          ? chunk_wr_cell_trusted(p->w, p->cell, p->cell_len, p->sums[p->cell_i])
                          : chunk_wr_cell(p->w, p->cell, p->cell_len, true, p->sums[p->cell_i]);
+            if (wt >= 0 && p->io_cb && p->io_cb->on_depth_leave)
+                p->io_cb->on_depth_leave(p->io_arg, wt, CS_IO_ACTIVE_WRITE);
             if (rc != 0) {
                 if (rc == TSDB_ERR_IO || rc == CHUNK_ERR_FULL)
                     cs_store_fault(p->cs, p->store_idx, rc);
                 p->rc = rc;
                 put_answer(p, rc);
                 return rc;
+            }
+            if (p->io_cb && p->io_cb->on_write && p->store_idx >= 0) {
+                uint64_t wt1 = cs_io_mono_ns();
+                p->io_cb->on_write(p->io_arg, p->store_idx, p->cell_len, wt1 > wt0 ? wt1 - wt0 : 0);
             }
             p->cell_i++;
             p->cell_have = 0;
@@ -2440,7 +2502,17 @@ void chunksrv_put_end(struct cs_put *p, int status)
         if (rc == 0) {
             if (chunksrv_mutant == CS_MUT_PUTOKEARLY) /* planted: acknowledged before it is durable */
                 put_answer(p, 0);
+            int st_tok = (p->io_cb && p->io_cb->on_depth_enter && p->store_idx >= 0)
+                             ? p->io_cb->on_depth_enter(p->io_arg, p->store_idx, CS_IO_ACTIVE_WRITE)
+                             : -1;
+            uint64_t st0 = (p->io_cb && p->io_cb->on_sync) ? cs_io_mono_ns() : 0;
             rc = chunk_wr_commit(p->w);
+            if (st_tok >= 0 && p->io_cb && p->io_cb->on_depth_leave)
+                p->io_cb->on_depth_leave(p->io_arg, st_tok, CS_IO_ACTIVE_WRITE);
+            if (rc == 0 && p->io_cb && p->io_cb->on_sync && p->store_idx >= 0) {
+                uint64_t st1 = cs_io_mono_ns();
+                p->io_cb->on_sync(p->io_arg, p->store_idx, st1 > st0 ? st1 - st0 : 0);
+            }
             p->w = NULL; /* commit releases the writer, whatever it returns */
             rdcache_evict_chunk(p->cs, p->m.volume, p->m.oid, p->m.pos);
             if (rc == TSDB_ERR_IO || rc == CHUNK_ERR_FULL)
@@ -2591,6 +2663,24 @@ static int spool_push(struct cs_spool *sp, struct cs_job *j)
     sp->qt = j;
     sp->qlen++;
     sp->qbytes += j->n;
+    j->io_qtok = -1;
+    j->io_qkind = -1;
+    j->io_qcb = NULL;
+    j->io_qarg = NULL;
+    int qk = cs_job_qkind(j);
+    if (qk >= 0) {
+        const struct chunksrv_iostat_cb *iocb = atomic_load_explicit(&sp->cs->iostat_cb, memory_order_acquire);
+        if (iocb && iocb->on_depth_enter) {
+            void *ioarg = atomic_load_explicit(&sp->cs->iostat_arg, memory_order_relaxed);
+            int tok = iocb->on_depth_enter(ioarg, sp->store_idx, qk);
+            if (tok >= 0) {
+                j->io_qtok = tok;
+                j->io_qkind = qk;
+                j->io_qcb = iocb;
+                j->io_qarg = ioarg;
+            }
+        }
+    }
     pthread_cond_signal(&sp->cv);
     pthread_mutex_unlock(&sp->mu);
     return 0;
@@ -2613,6 +2703,10 @@ static void *spool_worker_main(void *arg)
         sp->qlen--;
         sp->qbytes -= j->n;
         pthread_mutex_unlock(&sp->mu);
+        if (j->io_qtok >= 0 && j->io_qcb && j->io_qcb->on_depth_leave) {
+            j->io_qcb->on_depth_leave(j->io_qarg, j->io_qtok, j->io_qkind);
+            j->io_qtok = -1;
+        }
 #ifdef TSDB_TEST_HOOKS
         while (atomic_load_explicit(&chunksrv_test_spool_hold_store, memory_order_acquire) == sp->store_idx &&
                !atomic_load_explicit(&cs->closing, memory_order_acquire))
@@ -3229,6 +3323,10 @@ void chunksrv_unlisten(struct chunksrv *cs)
     for (int s = 0; s < cs->nspools; s++) {
         for (struct cs_job *j = cs->spools[s].qh, *nx; j; j = nx) {
             nx = j->next;
+            if (j->io_qtok >= 0 && j->io_qcb && j->io_qcb->on_depth_leave) {
+                j->io_qcb->on_depth_leave(j->io_qarg, j->io_qtok, j->io_qkind);
+                j->io_qtok = -1;
+            }
             if (j->commit)
                 chunksrv_put_end(j->put, PL_E_CLOSED);
             free(j);

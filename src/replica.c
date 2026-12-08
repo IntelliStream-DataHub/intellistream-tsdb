@@ -1245,10 +1245,34 @@ int replica_stage(eng *db, const char *name, const void *buf, size_t len)
     int rc = 0;
     struct stat st_tmp = {0};
     int fd = openat(db->dirfd, tp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (fd < 0 || write_full(fd, buf, len) != 0 ||
-        (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC && tsdb_fdatasync(fd) != 0) ||
-        fstat(fd, &st_tmp) != 0)
+    eng_io_obs_fn io_obs = atomic_load_explicit(&eng_io_obs, memory_order_acquire);
+    int io_tok = -1;
+    int64_t wt0 = 0;
+    if (io_obs && fd >= 0) {
+        io_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
+        wt0 = eng_mono_ns();
+    }
+    if (fd < 0 || write_full(fd, buf, len) != 0) {
         rc = TSDB_ERR_IO;
+    } else {
+        if (io_obs) {
+            int64_t wns = eng_mono_ns() - wt0;
+            io_obs(db->cvol_num, ENG_IO_WRITE, len, wns > 0 ? wns : 0);
+        }
+        if (db->opt.fsync && eng_test_mutant != MUT_REPLICA_NO_STAGE_SYNC) {
+            int64_t st0 = io_obs ? eng_mono_ns() : 0;
+            if (tsdb_fdatasync(fd) != 0) {
+                rc = TSDB_ERR_IO;
+            } else if (io_obs) {
+                int64_t sns = eng_mono_ns() - st0;
+                io_obs(db->cvol_num, ENG_IO_SYNC, 0, sns > 0 ? sns : 0);
+            }
+        }
+        if (rc == 0 && fstat(fd, &st_tmp) != 0)
+            rc = TSDB_ERR_IO;
+    }
+    if (io_obs && fd >= 0)
+        io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
     if (fd >= 0)
         close(fd);
     if (rc) {
@@ -2565,9 +2589,25 @@ static int replica_append_impl(eng *db, uint64_t seq, uint64_t off, const void *
                 eng_fail(db, "listing a new segment", ENOMEM);
         }
     }
-    if (rc == 0 && write_full(db->wal_fd, buf, len) != 0) {
-        eng_fail(db, "replica WAL write", errno);
-        rc = TSDB_ERR_IO;
+    if (rc == 0) {
+        eng_io_obs_fn io_obs = atomic_load_explicit(&eng_io_obs, memory_order_acquire);
+        int io_tok = -1;
+        int64_t wt0 = 0;
+        if (io_obs) {
+            io_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
+            wt0 = eng_mono_ns();
+        }
+        if (write_full(db->wal_fd, buf, len) != 0) {
+            int werr = errno;
+            if (io_obs)
+                io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+            eng_fail(db, "replica WAL write", werr);
+            rc = TSDB_ERR_IO;
+        } else if (io_obs) {
+            int64_t wns = eng_mono_ns() - wt0;
+            io_obs(db->cvol_num, ENG_IO_WRITE, len, wns > 0 ? wns : 0);
+            io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+        }
     }
     if (rc == 0) {
         db->wal_off += len;
@@ -2640,16 +2680,29 @@ int replica_sync(eng *db)
     pthread_mutex_unlock(&rp->mu);
     if (db->opt.fsync) {
         eng_wal_sync_fn obs = atomic_load_explicit(&eng_wal_sync_obs, memory_order_acquire);
-        int64_t t0 = obs ? eng_mono_ns() : 0;
+        eng_io_obs_fn io_obs = atomic_load_explicit(&eng_io_obs, memory_order_acquire);
+        int io_tok = -1;
+        int64_t t0 = (obs || io_obs) ? eng_mono_ns() : 0;
+        if (io_obs)
+            io_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
         int err = fd < 0 ? errno : tsdb_fdatasync(fd) != 0 ? errno : 0;
         if (fd >= 0)
             close(fd);
         if (err) {
+            if (io_obs)
+                io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
             eng_fail(db, "replica WAL fdatasync", err);
             return TSDB_ERR_IO;
         }
-        if (obs)
-            obs(eng_mono_ns() - t0);
+        if (obs || io_obs) {
+            int64_t dt = eng_mono_ns() - t0;
+            if (obs)
+                obs(dt);
+            if (io_obs) {
+                io_obs(db->cvol_num, ENG_IO_SYNC, 0, dt > 0 ? dt : 0);
+                io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+            }
+        }
         atomic_fetch_add_explicit(&db->st_wal_syncs, 1, memory_order_relaxed);
     }
     if (replica_test_sync_hook)

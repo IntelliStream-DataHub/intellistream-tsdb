@@ -4052,7 +4052,7 @@ void cluster_ui_hb_enable(void)
     atomic_store_explicit(&g_ui_hb_on, 1, memory_order_release);
 }
 
-static void copy_hbs_disks(struct cluster_ui_member_hb *m, const struct hbs_disks *hd,
+static void copy_hbs_disks(struct cluster_ui_member_hb *m, const struct hbs_disks *hd, const struct hbs_iostat *hi,
                            struct cluster_ui_disk_hb *dsks, uint32_t nd_total, uint32_t *d_off)
 {
     if (!hd)
@@ -4083,6 +4083,27 @@ static void copy_hbs_disks(struct cluster_ui_member_hb *m, const struct hbs_disk
         dst[d].retired_bytes = src->retired_bytes;
         dst[d].local_bytes = src->local_bytes;
         dst[d].index_bytes = src->index_bytes;
+        if (hi) {
+            for (uint32_t k = 0; k < hi->ndisks; k++) {
+                if (memcmp(hi->disks[k].store_id, src->store_id, 16) == 0) {
+                    const struct hbs_iostat_row *ir = &hi->disks[k];
+                    dst[d].have_iostat = 1;
+                    dst[d].read_ops = ir->read_ops;
+                    dst[d].write_ops = ir->write_ops;
+                    dst[d].sync_ops = ir->sync_ops;
+                    dst[d].read_bytes = ir->read_bytes;
+                    dst[d].write_bytes = ir->write_bytes;
+                    dst[d].read_wait_ns = ir->read_wait_ns;
+                    dst[d].write_wait_ns = ir->write_wait_ns;
+                    dst[d].sync_wait_ns = ir->sync_wait_ns;
+                    dst[d].active_reads = ir->active_reads;
+                    dst[d].active_writes = ir->active_writes;
+                    dst[d].queued_reads = ir->queued_reads;
+                    dst[d].queued_writes = ir->queued_writes;
+                    break;
+                }
+            }
+        }
     }
     m->disks = dst;
     m->ndisks = nd;
@@ -4161,7 +4182,8 @@ static void cluster_ui_hb_publish(uint64_t now)
                 m->fill_pct = h->fill_pct;
                 m->chunk_stores = h->have_stores ? h->chunk_stores : 0;
             }
-            copy_hbs_disks(m, creport_heard_get(&h->ext, HBS_DISKS), dsks, nd_total, &d_off);
+            copy_hbs_disks(m, creport_heard_get(&h->ext, HBS_DISKS), creport_heard_get(&h->ext, HBS_IOSTAT), dsks,
+                           nd_total, &d_off);
         }
         if (C.have_node && !self_in_heard && mo < nm) {
             struct cluster_ui_member_hb *m = &mems[mo++];
@@ -4181,7 +4203,8 @@ static void cluster_ui_hb_publish(uint64_t now)
         m->failstop = (uint8_t)(atomic_load_explicit(&g_hb_failstop, memory_order_relaxed) != 0);
         m->fill_pct = atomic_load_explicit(&g_hb_fill_pct, memory_order_relaxed);
         m->chunk_stores = atomic_load_explicit(&g_chunk_stores, memory_order_relaxed);
-        copy_hbs_disks(m, h ? creport_heard_get(&h->ext, HBS_DISKS) : NULL, dsks, nd_total, &d_off);
+        copy_hbs_disks(m, h ? creport_heard_get(&h->ext, HBS_DISKS) : NULL,
+                       h ? creport_heard_get(&h->ext, HBS_IOSTAT) : NULL, dsks, nd_total, &d_off);
     }
 
     box->refs = 1;
@@ -6508,11 +6531,15 @@ static void put_heard_extra(struct buf *b, const struct heard *h, uint64_t now, 
         left = until > m ? (int64_t)((until - m) / MS) : -(int64_t)((m - until) / MS) - 1;
     }
     put64(b, (uint64_t)left);
-    char secbuf[12288];
-    secbuf[0] = '\0';
+    char secstack[12288];
+    char *secbuf = malloc(32768);
+    size_t seccap = secbuf ? 32768u : sizeof secstack;
+    char *sp = secbuf ? secbuf : secstack;
+    sp[0] = '\0';
     if (h)
-        creport_heard_format(&h->ext, h->id, secbuf, sizeof secbuf);
-    putstr(b, secbuf);
+        creport_heard_format(&h->ext, h->id, sp, seccap);
+    putstr(b, sp);
+    free(secbuf);
     put32(b, h ? h->nfills : 0);
     for (uint32_t i = 0; h && i < h->nfills; i++) {
         const struct cluster_fill_report *f = &h->fills[i];

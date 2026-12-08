@@ -776,4 +776,39 @@ case $out in *"replacing"*|*"replace"*) ;; *) fail "cluster replace 3 4 unexpect
 out=$("$T" cluster replace "$zp2" 3 --cancel --secret-file "$zsec") || fail "cluster replace --cancel failed"
 case $out in *"cancel"*|*"replacing"*|*"replace"*) ;; *) fail "cluster replace --cancel unexpected: $out" ;; esac
 
+# 9i. `tsdb cluster iostat` (help, -h/--help, arg validation, -v -l -q, -p, --json NDJSON, --node).
+out=$("$T" cluster help iostat) || fail "cluster help iostat failed"
+case $out in *"usage: tsdb cluster iostat PEER"*"--latency"*"--queue"*"--parsable"*) ;; *) fail "cluster help iostat unexpected: $out" ;; esac
+out=$("$T" cluster iostat -h) || fail "cluster iostat -h failed"
+case $out in *"usage: tsdb cluster iostat PEER"*) ;; *) fail "cluster iostat -h unexpected: $out" ;; esac
+out=$("$T" cluster iostat --help) || fail "cluster iostat --help failed"
+case $out in *"usage: tsdb cluster iostat PEER"*) ;; *) fail "cluster iostat --help unexpected: $out" ;; esac
+
+"$T" cluster iostat "$zp2" --secret-file "$zsec" 0 1 >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] || fail "cluster iostat interval=0: exit $rc, want 2"
+"$T" cluster iostat "$zp2" --secret-file "$zsec" 1 0 >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] || fail "cluster iostat count=0: exit $rc, want 2"
+"$T" cluster iostat "$zp2" --secret-file "$zsec" --bogus >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] || fail "cluster iostat --bogus: exit $rc, want 2"
+
+out=$("$T" cluster iostat "$zp2" -vlq --secret-file "$zsec") || fail "cluster iostat -vlq failed"
+case $out in *"capacity"*"operations"*"bandwidth"*"latency (avg)"*"queue"*"cluster"*"node 1"*"nvme0 ["*"hdd0 ["*) ;; *) fail "cluster iostat -vlq unexpected: $out" ;; esac
+
+out=$("$T" cluster iostat "$zp2" -vlqp --node 1 --secret-file "$zsec") || fail "cluster iostat -vlqp --node 1 failed"
+case $out in *"selected"*"node 1"*) ;; *) fail "cluster iostat --node 1 unexpected: $out" ;; esac
+
+"$T" cluster iostat "$zp2" --json --secret-file "$zsec" 0.2 2 | python3 -I -c '
+import json, sys
+lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
+assert len(lines) == 2, f"want 2 NDJSON lines, got {len(lines)}"
+d0, d1 = json.loads(lines[0]), json.loads(lines[1])
+assert d0["sample"] == 0 and d0["mode"] == "cumulative", d0
+assert d1["sample"] == 1 and d1["mode"] == "interval", d1
+assert len(d0["nodes"]) == 4, d0["nodes"]
+assert sum(len(n["disks"]) for n in d0["nodes"]) == 8, d0["nodes"]
+for n in d0["nodes"]:
+    for dk in n["disks"]:
+        assert "read_ops" in dk and "write_ops" in dk and "sync_ops" in dk and "write_wait_us" in dk, dk
+' || fail "cluster iostat --json 0.2 2 validation failed"
+
 echo "test_cluster_cli: ok"

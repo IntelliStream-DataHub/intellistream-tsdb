@@ -118,6 +118,29 @@ tr:last-child td{border-bottom:0}
 .footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px;font:12px var(--mono);color:var(--muted)}
 .settings-kv{display:flex;flex-wrap:wrap;gap:6px 14px}
 .stale-body{opacity:.65}
+.io-summary{display:flex;flex-wrap:wrap;gap:6px 10px;padding:10px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface)}
+.io-charts-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:12px 14px;border-bottom:1px solid var(--border-soft)}
+@media(max-width:1120px){.io-charts-grid{grid-template-columns:1fr}}
+.io-chart-card{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;position:relative}
+.io-chart-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+.io-chart-title{font:700 12px var(--mono);text-transform:uppercase;letter-spacing:.45px;color:var(--muted)}
+.io-legend{display:flex;align-items:center;gap:10px;font:11.5px var(--mono);color:var(--muted)}
+.io-leg-item{display:inline-flex;align-items:center;gap:4px}
+.io-dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.io-svg-wrap{width:100%;height:142px;position:relative}
+.io-svg-wrap svg{width:100%;height:100%;display:block;overflow:visible}
+.io-tip{display:none;position:absolute;z-index:10;pointer-events:none;background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font:11.5px/1.4 var(--mono);color:var(--text);box-shadow:0 6px 18px rgba(0,0,0,.35);white-space:nowrap}
+.io-bars-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px 6px}
+.io-bars-hd h3{margin:0;font:700 12.5px var(--mono);text-transform:uppercase;letter-spacing:.45px;color:var(--muted)}
+.io-bars-list{padding:4px 14px 14px;display:flex;flex-direction:column;gap:7px}
+.io-bar-item{display:grid;grid-template-columns:220px 1fr 220px;align-items:center;gap:10px;font:12px var(--mono)}
+@media(max-width:900px){.io-bar-item{grid-template-columns:1fr;gap:4px}}
+.io-bar-lbl{display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.io-bar-tracks{display:flex;flex-direction:column;gap:3px}
+.io-bar-tr{height:8px;border-radius:999px;background:var(--border-soft);overflow:hidden;display:flex}
+.io-bar-seg{height:100%;transition:width .25s ease}
+.io-bar-val{text-align:right;color:var(--muted);white-space:nowrap;font-size:11.5px}
+.io-cell{font:11.5px/1.35 var(--mono);white-space:nowrap}
 </style>
 </head>
 <body>
@@ -182,6 +205,69 @@ tr:last-child td{border-bottom:0}
       </div>
     </section>
 
+    <section class="section" id="iostatSection">
+      <div class="section-hd">
+        <h2>Disk I/O (iostat) <span id="ioSampleTag" class="pill pill-dim">sampling...</span></h2>
+        <div class="filters">
+          <label class="ctrl-label" for="ioScopeSel">Scope</label>
+          <select id="ioScopeSel" aria-label="iostat scope">
+            <option value="all" selected>Cluster (All Nodes)</option>
+          </select>
+          <div class="seg" id="ioClassFilter">
+            <button type="button" data-cls="all" class="active">All</button>
+            <button type="button" data-cls="nvme">NVMe</button>
+            <button type="button" data-cls="ssd">SSD</button>
+            <button type="button" data-cls="hdd">HDD</button>
+          </div>
+        </div>
+      </div>
+      <div id="ioSummaryPills" class="io-summary"></div>
+      <div class="io-charts-grid">
+        <div class="io-chart-card">
+          <div class="io-chart-hd">
+            <span class="io-chart-title">Bandwidth (MiB/s)</span>
+            <div class="io-legend">
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--info)"></span>Read</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--nvme)"></span>Write</span>
+            </div>
+          </div>
+          <div id="ioChartBw" class="io-svg-wrap"></div>
+        </div>
+        <div class="io-chart-card">
+          <div class="io-chart-hd">
+            <span class="io-chart-title">Operations (IOPS)</span>
+            <div class="io-legend">
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--info)"></span>Read</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--nvme)"></span>Write</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--warn)"></span>Sync</span>
+            </div>
+          </div>
+          <div id="ioChartIops" class="io-svg-wrap"></div>
+        </div>
+        <div class="io-chart-card">
+          <div class="io-chart-hd">
+            <span class="io-chart-title">Avg Wait Latency</span>
+            <div class="io-legend">
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--info)"></span>Read</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--nvme)"></span>Write</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--warn)"></span>Sync</span>
+            </div>
+          </div>
+          <div id="ioChartLat" class="io-svg-wrap"></div>
+        </div>
+      </div>
+      <div class="io-bars-hd">
+        <h3>Per-Disk Live Activity</h3>
+        <div class="seg" id="ioBarMetric">
+          <button type="button" data-m="bw" class="active">Bandwidth</button>
+          <button type="button" data-m="iops">IOPS</button>
+          <button type="button" data-m="lat">Latency</button>
+          <button type="button" data-m="q">Queue Depth</button>
+        </div>
+      </div>
+      <div id="ioBarWrap" class="io-bars-list"><div class="empty">Waiting for disk iostat samples...</div></div>
+    </section>
+
     <section class="section">
       <div class="section-hd">
         <h2>Nodes &amp; Disk Health <span id="nodesCount" class="pill pill-dim">0</span></h2>
@@ -235,7 +321,12 @@ tr:last-child td{border-bottom:0}
 <script>
 (function(){
   "use strict";
-  var state = { role: "all", issueOnly: false, query: "", data: null, timer: null, inflight: false };
+  var state = {
+    role: "all", issueOnly: false, query: "", data: null, timer: null, inflight: false,
+    ioScope: "all", ioClass: "all", ioBarMetric: "bw",
+    ioPrevTs: 0, ioPrevDisks: {}, ioDiskRates: {}, ioHistory: [], ioScopeKey: "all:all"
+  };
+  var IO_MAX_HIST = 60;
 
   function $(id){ return document.getElementById(id); }
   function el(tag, cls, text){
@@ -274,6 +365,381 @@ tr:last-child td{border-bottom:0}
     if (!us) return "--";
     if (us < 1000) return us + " us";
     return (us / 1000).toFixed(2) + " ms";
+  }
+  function fmtWaitUs(us){
+    if (us === null || us === undefined || isNaN(us) || us <= 0) return "-";
+    if (us < 1000) return us.toFixed(0) + "us";
+    if (us < 1000000) return (us / 1000).toFixed(2) + "ms";
+    return (us / 1000000).toFixed(2) + "s";
+  }
+  function fmtOps(v){
+    if (!v || v < 0.05) return "0";
+    if (v >= 1000000) return (v / 1000000).toFixed(2) + "M";
+    if (v >= 1000) return (v / 1000).toFixed(1) + "K";
+    return v >= 10 ? v.toFixed(0) : v.toFixed(1);
+  }
+  function fmtBwRate(bps){
+    if (!bps || bps < 0.5) return "0 B/s";
+    return fmtBytes(bps) + "/s";
+  }
+  function svgEl(tag, attrs){
+    var n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) n.setAttribute(k, String(attrs[k]));
+    return n;
+  }
+  function diskKey(nid, sid){ return String(nid) + ":" + String(sid || ""); }
+  function counterDelta(cur, prev){ return cur >= prev ? (cur - prev) : 0; }
+
+  function updateIostatSamples(d){
+    var nodes = d.nodes || [];
+    var ts = (d.cluster && d.cluster.ts_ms) ? Number(d.cluster.ts_ms) : Date.now();
+    var dt = state.ioPrevTs > 0 ? Math.max(0.05, (ts - state.ioPrevTs) / 1000.0) : 0;
+    var nextPrev = {}, nextRates = {};
+    for (var i = 0; i < nodes.length; i++){
+      var n = nodes[i], ds = n.disks || [];
+      for (var j = 0; j < ds.length; j++){
+        var dk = ds[j], io = dk.iostat;
+        if (!io) continue;
+        var k = diskKey(n.id, dk.store_id);
+        nextPrev[k] = io;
+        var prev = state.ioPrevDisks[k];
+        if (prev && dt > 0){
+          var dro = counterDelta(io.read_ops || 0, prev.read_ops || 0);
+          var dwo = counterDelta(io.write_ops || 0, prev.write_ops || 0);
+          var dso = counterDelta(io.sync_ops || 0, prev.sync_ops || 0);
+          var drb = counterDelta(io.read_bytes || 0, prev.read_bytes || 0);
+          var dwb = counterDelta(io.write_bytes || 0, prev.write_bytes || 0);
+          var drw = counterDelta(io.read_wait_ns || 0, prev.read_wait_ns || 0);
+          var dww = counterDelta(io.write_wait_ns || 0, prev.write_wait_ns || 0);
+          var dsw = counterDelta(io.sync_wait_ns || 0, prev.sync_wait_ns || 0);
+          nextRates[k] = {
+            live: true,
+            rOps: dro / dt, wOps: dwo / dt, sOps: dso / dt,
+            rBps: drb / dt, wBps: dwb / dt,
+            rWaitUs: dro > 0 ? (drw / dro) / 1000.0 : 0,
+            wWaitUs: dwo > 0 ? (dww / dwo) / 1000.0 : 0,
+            sWaitUs: dso > 0 ? (dsw / dso) / 1000.0 : 0,
+            dRo: dro, dWo: dwo, dSo: dso, dRw: drw, dWw: dww, dSw: dsw,
+            actR: io.active_reads || 0, actW: io.active_writes || 0,
+            queR: io.queued_reads || 0, queW: io.queued_writes || 0,
+            cum: io
+          };
+        } else {
+          var ro = io.read_ops || 0, wo = io.write_ops || 0, so = io.sync_ops || 0;
+          nextRates[k] = {
+            live: false,
+            rOps: 0, wOps: 0, sOps: 0, rBps: 0, wBps: 0,
+            rWaitUs: ro > 0 ? ((io.read_wait_ns || 0) / ro) / 1000.0 : 0,
+            wWaitUs: wo > 0 ? ((io.write_wait_ns || 0) / wo) / 1000.0 : 0,
+            sWaitUs: so > 0 ? ((io.sync_wait_ns || 0) / so) / 1000.0 : 0,
+            dRo: 0, dWo: 0, dSo: 0, dRw: 0, dWw: 0, dSw: 0,
+            actR: io.active_reads || 0, actW: io.active_writes || 0,
+            queR: io.queued_reads || 0, queW: io.queued_writes || 0,
+            cum: io
+          };
+        }
+      }
+    }
+    state.ioPrevTs = ts;
+    state.ioPrevDisks = nextPrev;
+    state.ioDiskRates = nextRates;
+
+    var scopeKey = state.ioScope + ":" + state.ioClass;
+    if (scopeKey !== state.ioScopeKey){
+      state.ioHistory = [];
+      state.ioScopeKey = scopeKey;
+    }
+    var agg = aggregateIostat(nodes);
+    if (agg.anyLive){
+      state.ioHistory.push({
+        ts: new Date(ts).toTimeString().slice(0, 8),
+        rMib: agg.rBps / 1048576.0,
+        wMib: agg.wBps / 1048576.0,
+        rOps: agg.rOps, wOps: agg.wOps, sOps: agg.sOps,
+        rWaitUs: agg.rWaitUs, wWaitUs: agg.wWaitUs, sWaitUs: agg.sWaitUs
+      });
+      if (state.ioHistory.length > IO_MAX_HIST) state.ioHistory.shift();
+    }
+  }
+
+  function aggregateIostat(nodes){
+    var out = {
+      disks: [], anyIo: false, anyLive: false,
+      rOps: 0, wOps: 0, sOps: 0, rBps: 0, wBps: 0,
+      dRo: 0, dWo: 0, dSo: 0, dRw: 0, dWw: 0, dSw: 0,
+      cumRo: 0, cumWo: 0, cumSo: 0, cumRb: 0, cumWb: 0, cumRw: 0, cumWw: 0, cumSw: 0,
+      actR: 0, actW: 0, queR: 0, queW: 0,
+      rWaitUs: 0, wWaitUs: 0, sWaitUs: 0
+    };
+    for (var i = 0; i < nodes.length; i++){
+      var n = nodes[i];
+      if (state.ioScope !== "all" && String(n.id) !== state.ioScope) continue;
+      var ds = n.disks || [];
+      for (var j = 0; j < ds.length; j++){
+        var dk = ds[j];
+        if (state.ioClass !== "all" && dk.class !== state.ioClass) continue;
+        var r = state.ioDiskRates[diskKey(n.id, dk.store_id)];
+        if (!r) continue;
+        out.anyIo = true;
+        if (r.live) out.anyLive = true;
+        out.rOps += r.rOps; out.wOps += r.wOps; out.sOps += r.sOps;
+        out.rBps += r.rBps; out.wBps += r.wBps;
+        out.dRo += r.dRo; out.dWo += r.dWo; out.dSo += r.dSo;
+        out.dRw += r.dRw; out.dWw += r.dWw; out.dSw += r.dSw;
+        out.cumRo += (r.cum.read_ops || 0); out.cumWo += (r.cum.write_ops || 0); out.cumSo += (r.cum.sync_ops || 0);
+        out.cumRb += (r.cum.read_bytes || 0); out.cumWb += (r.cum.write_bytes || 0);
+        out.cumRw += (r.cum.read_wait_ns || 0); out.cumWw += (r.cum.write_wait_ns || 0); out.cumSw += (r.cum.sync_wait_ns || 0);
+        out.actR += r.actR; out.actW += r.actW; out.queR += r.queR; out.queW += r.queW;
+        out.disks.push({ node: n.id, disk: dk, r: r });
+      }
+    }
+    if (out.anyLive){
+      out.rWaitUs = out.dRo > 0 ? (out.dRw / out.dRo) / 1000.0 : 0;
+      out.wWaitUs = out.dWo > 0 ? (out.dWw / out.dWo) / 1000.0 : 0;
+      out.sWaitUs = out.dSo > 0 ? (out.dSw / out.dSo) / 1000.0 : 0;
+    } else {
+      out.rWaitUs = out.cumRo > 0 ? (out.cumRw / out.cumRo) / 1000.0 : 0;
+      out.wWaitUs = out.cumWo > 0 ? (out.cumWw / out.cumWo) / 1000.0 : 0;
+      out.sWaitUs = out.cumSo > 0 ? (out.cumSw / out.cumSo) / 1000.0 : 0;
+    }
+    return out;
+  }
+
+  function renderLineChart(container, hist, series, yFmt){
+    clear(container);
+    var tip = el("div", "io-tip");
+    container.appendChild(tip);
+    if (!hist.length){
+      container.appendChild(el("div", "empty", "Collecting interval samples..."));
+      return;
+    }
+    var W = 420, H = 136, pL = 48, pR = 10, pT = 10, pB = 20;
+    var cw = W - pL - pR, ch = H - pT - pB;
+    var maxV = 0;
+    for (var i = 0; i < hist.length; i++)
+      for (var s = 0; s < series.length; s++)
+        if (hist[i][series[s].key] > maxV) maxV = hist[i][series[s].key];
+    if (maxV <= 0) maxV = 1;
+    maxV *= 1.12;
+
+    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none" });
+    for (var g = 0; g <= 3; g++){
+      var gy = pT + ch - (ch * g / 3);
+      svg.appendChild(svgEl("line", { x1: pL, y1: gy, x2: W - pR, y2: gy, stroke: "var(--border)", "stroke-dasharray": g === 0 ? "none" : "2,3", "stroke-width": 1 }));
+      var lbl = svgEl("text", { x: pL - 5, y: gy + 3, "text-anchor": "end", fill: "var(--dim)", "font-size": 10, "font-family": "var(--mono)" });
+      lbl.textContent = yFmt(maxV * g / 3);
+      svg.appendChild(lbl);
+    }
+    var n = hist.length;
+    function xAt(idx){ return n <= 1 ? pL + cw : pL + (cw * idx / (n - 1)); }
+    function yAt(v){ return pT + ch - (ch * Math.max(0, v) / maxV); }
+
+    for (var s = 0; s < series.length; s++){
+      var ser = series[s], pts = [], area = [];
+      for (var i = 0; i < n; i++){
+        var x = xAt(i).toFixed(1), y = yAt(hist[i][ser.key] || 0).toFixed(1);
+        pts.push(x + "," + y);
+        area.push(x + "," + y);
+      }
+      if (ser.fill && n >= 2){
+        var aPts = xAt(0).toFixed(1) + "," + (pT + ch).toFixed(1) + " " + area.join(" ") + " " + xAt(n - 1).toFixed(1) + "," + (pT + ch).toFixed(1);
+        svg.appendChild(svgEl("polygon", { points: aPts, fill: ser.color, opacity: 0.14 }));
+      }
+      if (n >= 2){
+        svg.appendChild(svgEl("polyline", { points: pts.join(" "), fill: "none", stroke: ser.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+      } else {
+        svg.appendChild(svgEl("circle", { cx: xAt(0), cy: yAt(hist[0][ser.key] || 0), r: 3.2, fill: ser.color }));
+      }
+    }
+    if (n >= 1){
+      var t0 = svgEl("text", { x: pL, y: H - 4, fill: "var(--dim)", "font-size": 9.5, "font-family": "var(--mono)" });
+      t0.textContent = hist[0].ts;
+      svg.appendChild(t0);
+      if (n >= 2){
+        var t1 = svgEl("text", { x: W - pR, y: H - 4, "text-anchor": "end", fill: "var(--dim)", "font-size": 9.5, "font-family": "var(--mono)" });
+        t1.textContent = hist[n - 1].ts;
+        svg.appendChild(t1);
+      }
+    }
+    var hoverLine = svgEl("line", { x1: 0, y1: pT, x2: 0, y2: pT + ch, stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "2,2", visibility: "hidden" });
+    svg.appendChild(hoverLine);
+    var overlay = svgEl("rect", { x: pL, y: pT, width: cw, height: ch, fill: "transparent", style: "cursor:crosshair" });
+    overlay.addEventListener("mousemove", function(ev){
+      var rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      var rx = (ev.clientX - rect.left) / rect.width * W;
+      var frac = Math.max(0, Math.min(1, (rx - pL) / cw));
+      var idx = n <= 1 ? 0 : Math.round(frac * (n - 1));
+      var pt = hist[idx];
+      var hx = xAt(idx);
+      hoverLine.setAttribute("x1", hx);
+      hoverLine.setAttribute("x2", hx);
+      hoverLine.setAttribute("visibility", "visible");
+      var lines = [pt.ts];
+      for (var k = 0; k < series.length; k++)
+        lines.push(series[k].label + ": " + yFmt(pt[series[k].key] || 0));
+      tip.textContent = lines.join(" · ");
+      tip.style.display = "block";
+      var tx = Math.min(container.clientWidth - tip.offsetWidth - 6, Math.max(4, (hx / W) * container.clientWidth - tip.offsetWidth / 2));
+      tip.style.left = tx + "px";
+      tip.style.top = "4px";
+    });
+    overlay.addEventListener("mouseleave", function(){
+      hoverLine.setAttribute("visibility", "hidden");
+      tip.style.display = "none";
+    });
+    svg.appendChild(overlay);
+    container.appendChild(svg);
+  }
+
+  function renderIostat(nodes){
+    /* Sync scope dropdown options only when the disk-bearing node set changes, so an open menu never closes on poll. */
+    var sel = $("ioScopeSel");
+    var prevVal = state.ioScope;
+    var opts = [];
+    var found = (prevVal === "all");
+    for (var i = 0; i < nodes.length; i++){
+      var n = nodes[i];
+      if (!(n.disks || []).length) continue;
+      opts.push({ id: String(n.id), label: "Node #" + n.id + " (" + n.role + ")" });
+      if (String(n.id) === prevVal) found = true;
+    }
+    var optsKey = opts.map(function(o){ return o.id + ":" + o.label; }).join("|");
+    if (optsKey !== state.ioScopeOptsKey){
+      state.ioScopeOptsKey = optsKey;
+      clear(sel);
+      var optAll = el("option", "", "Cluster (All Nodes)");
+      optAll.value = "all";
+      sel.appendChild(optAll);
+      for (var oi = 0; oi < opts.length; oi++){
+        var opt = el("option", "", opts[oi].label);
+        opt.value = opts[oi].id;
+        sel.appendChild(opt);
+      }
+    }
+    state.ioScope = found ? prevVal : "all";
+    if (sel.value !== state.ioScope) sel.value = state.ioScope;
+
+    var agg = aggregateIostat(nodes);
+    var tag = $("ioSampleTag");
+    if (!agg.anyIo){
+      tag.className = "pill pill-dim";
+      tag.textContent = "no iostat";
+    } else if (!agg.anyLive){
+      tag.className = "pill pill-info";
+      tag.textContent = "cumulative · " + agg.disks.length + " disk(s)";
+    } else {
+      tag.className = "pill pill-ok";
+      tag.textContent = "live · " + state.ioHistory.length + " pts · " + agg.disks.length + " disk(s)";
+    }
+
+    var sp = $("ioSummaryPills");
+    clear(sp);
+    if (agg.anyLive){
+      sp.appendChild(el("span", "pill pill-info", "Read: " + fmtBwRate(agg.rBps) + " · " + fmtOps(agg.rOps) + " op/s"));
+      sp.appendChild(el("span", "pill pill-nvme", "Write: " + fmtBwRate(agg.wBps) + " · " + fmtOps(agg.wOps) + " op/s"));
+      sp.appendChild(el("span", "pill pill-warn", "Sync: " + fmtOps(agg.sOps) + " op/s"));
+    } else {
+      sp.appendChild(el("span", "pill pill-info", "Read total: " + fmtBytes(agg.cumRb) + " (" + fmtOps(agg.cumRo) + " ops)"));
+      sp.appendChild(el("span", "pill pill-nvme", "Write total: " + fmtBytes(agg.cumWb) + " (" + fmtOps(agg.cumWo) + " ops)"));
+      sp.appendChild(el("span", "pill pill-warn", "Sync total: " + fmtOps(agg.cumSo) + " ops"));
+    }
+    sp.appendChild(el("span", "pill pill-dim", "Wait R/W/S: " + fmtWaitUs(agg.rWaitUs) + " / " + fmtWaitUs(agg.wWaitUs) + " / " + fmtWaitUs(agg.sWaitUs)));
+    sp.appendChild(el("span", (agg.queR + agg.queW) > 0 ? "pill pill-warn" : "pill pill-dim",
+                      "Active R/W: " + agg.actR + "/" + agg.actW + " · Queued R/W: " + agg.queR + "/" + agg.queW));
+
+    renderLineChart($("ioChartBw"), state.ioHistory,
+      [{ key: "rMib", label: "R", color: "var(--info)", fill: true },
+       { key: "wMib", label: "W", color: "var(--nvme)", fill: true }],
+      function(v){ return v >= 100 ? v.toFixed(0) + "M" : v >= 1 ? v.toFixed(1) + "M" : (v * 1024).toFixed(0) + "K"; });
+
+    renderLineChart($("ioChartIops"), state.ioHistory,
+      [{ key: "rOps", label: "R", color: "var(--info)", fill: true },
+       { key: "wOps", label: "W", color: "var(--nvme)", fill: true },
+       { key: "sOps", label: "S", color: "var(--warn)", fill: false }],
+      function(v){ return fmtOps(v); });
+
+    renderLineChart($("ioChartLat"), state.ioHistory,
+      [{ key: "rWaitUs", label: "R", color: "var(--info)", fill: false },
+       { key: "wWaitUs", label: "W", color: "var(--nvme)", fill: false },
+       { key: "sWaitUs", label: "S", color: "var(--warn)", fill: false }],
+      function(v){ return fmtWaitUs(v); });
+
+    /* Per-Disk horizontal bar chart */
+    var bw = $("ioBarWrap");
+    clear(bw);
+    if (!agg.disks.length){
+      bw.appendChild(el("div", "empty", "No disks with iostat telemetry match the active filter."));
+      return;
+    }
+    var m = state.ioBarMetric;
+    var rows = agg.disks.map(function(item){
+      var r = item.r;
+      var a = 0, b = 0, c = 0, score = 0, txt = "";
+      if (m === "bw"){
+        a = r.live ? r.rBps : (r.cum.read_bytes || 0);
+        b = r.live ? r.wBps : (r.cum.write_bytes || 0);
+        score = a + b;
+        txt = r.live ? ("R " + fmtBwRate(a) + " · W " + fmtBwRate(b)) : ("R " + fmtBytes(a) + " · W " + fmtBytes(b));
+      } else if (m === "iops"){
+        a = r.live ? r.rOps : (r.cum.read_ops || 0);
+        b = r.live ? r.wOps : (r.cum.write_ops || 0);
+        c = r.live ? r.sOps : (r.cum.sync_ops || 0);
+        score = a + b + c;
+        txt = "R " + fmtOps(a) + " · W " + fmtOps(b) + " · S " + fmtOps(c) + (r.live ? " op/s" : " ops");
+      } else if (m === "lat"){
+        a = r.rWaitUs; b = r.wWaitUs; c = r.sWaitUs;
+        score = Math.max(a, b, c);
+        txt = "R " + fmtWaitUs(a) + " · W " + fmtWaitUs(b) + " · S " + fmtWaitUs(c);
+      } else {
+        a = r.actR + r.actW; b = r.queR + r.queW;
+        score = a + b;
+        txt = "Act " + r.actR + "/" + r.actW + " · Que " + r.queR + "/" + r.queW;
+      }
+      return { item: item, a: a, b: b, c: c, score: score, txt: txt };
+    });
+    rows.sort(function(x, y){ return y.score - x.score || x.item.node - y.item.node; });
+    var maxScore = 0;
+    for (var i = 0; i < rows.length; i++){
+      var tot = m === "lat" ? rows[i].score : (rows[i].a + rows[i].b + rows[i].c);
+      if (tot > maxScore) maxScore = tot;
+    }
+    if (maxScore <= 0) maxScore = 1;
+
+    for (var i = 0; i < rows.length; i++){
+      var row = rows[i], dk = row.item.disk;
+      var line = el("div", "io-bar-item");
+      var lbl = el("div", "io-bar-lbl");
+      lbl.appendChild(el("span", "", "#" + row.item.node + " · " + (dk.store_id || "").slice(0, 8)));
+      lbl.appendChild(el("span", classPillCls(dk.class), (dk.class || "?").toUpperCase()));
+      lbl.title = "Node #" + row.item.node + " store " + (dk.store_id || "") + (dk.path ? " (" + dk.path + ")" : "");
+      line.appendChild(lbl);
+
+      var tracks = el("div", "io-bar-tracks");
+      if (m === "lat"){
+        var tr1 = el("div", "io-bar-tr");
+        var sR = el("div", "io-bar-seg"); sR.style.width = (row.a * 100 / maxScore).toFixed(1) + "%"; sR.style.background = "var(--info)";
+        tr1.appendChild(sR);
+        var tr2 = el("div", "io-bar-tr");
+        var sW = el("div", "io-bar-seg"); sW.style.width = (row.b * 100 / maxScore).toFixed(1) + "%"; sW.style.background = "var(--nvme)";
+        var sS = el("div", "io-bar-seg"); sS.style.width = (row.c * 100 / maxScore).toFixed(1) + "%"; sS.style.background = "var(--warn)";
+        tr2.appendChild(sW); tr2.appendChild(sS);
+        tracks.appendChild(tr1); tracks.appendChild(tr2);
+      } else {
+        var tr = el("div", "io-bar-tr");
+        var sA = el("div", "io-bar-seg"); sA.style.width = (row.a * 100 / maxScore).toFixed(1) + "%"; sA.style.background = "var(--info)";
+        var sB = el("div", "io-bar-seg"); sB.style.width = (row.b * 100 / maxScore).toFixed(1) + "%"; sB.style.background = m === "q" ? "var(--warn)" : "var(--nvme)";
+        tr.appendChild(sA); tr.appendChild(sB);
+        if (row.c > 0){
+          var sC = el("div", "io-bar-seg"); sC.style.width = (row.c * 100 / maxScore).toFixed(1) + "%"; sC.style.background = "var(--warn)";
+          tr.appendChild(sC);
+        }
+        tracks.appendChild(tr);
+      }
+      line.appendChild(tracks);
+      line.appendChild(el("div", "io-bar-val", row.txt));
+      bw.appendChild(line);
+    }
   }
   function statePillCls(st){
     if (st === "up" || st === "ok" || st === "whole") return "pill pill-ok";
@@ -447,6 +913,8 @@ tr:last-child td{border-bottom:0}
       ls.appendChild(el("span", "mono", "FB: " + (rd.fallbacks || 0) + " QPerr: " + (rd.qp_errors || 0)));
     ls.appendChild(el("span", "mono", "Scrub dmg/rep: " + (loc.scrub_damaged || 0) + "/" + (loc.scrub_repaired || 0) + " Q:" + (loc.repair_queued || 0) + " Resets:" + (loc.auto_resets || 0)));
 
+    updateIostatSamples(d);
+    renderIostat(nodes);
     renderNodes(nodes, cl, set);
     renderVolumes(vols, nodes);
 
@@ -541,7 +1009,7 @@ tr:last-child td{border-bottom:0}
         var tbl = el("table");
         var thead = el("thead");
         var hr = el("tr");
-        ["Store","Class","Uses","State & Probe","Young Fill","Chunk Fill","Capacity","Sync probe"].forEach(function(h){ hr.appendChild(el("th", "", h)); });
+        ["Store","Class","Uses","State & Probe","Young Fill","Chunk Fill","Capacity","I/O (iostat)","Sync probe"].forEach(function(h){ hr.appendChild(el("th", "", h)); });
         thead.appendChild(hr);
         tbl.appendChild(thead);
         var tb = el("tbody");
@@ -591,6 +1059,20 @@ tr:last-child td{border-bottom:0}
           tr.appendChild(chTd);
 
           tr.appendChild(el("td", "mono", dk.size_bytes ? fmtBytes(dk.size_bytes) : "--"));
+          var ioTd = el("td", "io-cell");
+          var ir = state.ioDiskRates[diskKey(n.id, dk.store_id)];
+          if (ir){
+            if (ir.live){
+              ioTd.appendChild(el("div", "", "R " + fmtBwRate(ir.rBps) + " · W " + fmtBwRate(ir.wBps)));
+              ioTd.appendChild(el("div", "dim", fmtOps(ir.rOps) + "/" + fmtOps(ir.wOps) + "/" + fmtOps(ir.sOps) + " op/s · w " + fmtWaitUs(ir.rWaitUs) + "/" + fmtWaitUs(ir.wWaitUs) + " · Q " + (ir.actR + ir.actW) + "/" + (ir.queR + ir.queW)));
+            } else {
+              ioTd.appendChild(el("div", "", "R " + fmtBytes(ir.cum.read_bytes || 0) + " · W " + fmtBytes(ir.cum.write_bytes || 0)));
+              ioTd.appendChild(el("div", "dim", fmtOps(ir.cum.read_ops || 0) + "/" + fmtOps(ir.cum.write_ops || 0) + "/" + fmtOps(ir.cum.sync_ops || 0) + " ops · Q " + (ir.actR + ir.actW) + "/" + (ir.queR + ir.queW)));
+            }
+          } else {
+            ioTd.appendChild(el("span", "dim", "--"));
+          }
+          tr.appendChild(ioTd);
           tr.appendChild(el("td", "mono muted", fmtUs(dk.sync_us)));
           tb.appendChild(tr);
         }
@@ -754,6 +1236,28 @@ tr:last-child td{border-bottom:0}
     var bs = $("stateFilter").querySelectorAll("button");
     for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
     if (state.data) renderNodes(state.data.nodes || [], state.data.cluster || {}, (state.data.cluster && state.data.cluster.settings) || {young_warn_pct:75,young_move_pct:80,young_high_pct:90});
+  });
+  $("ioScopeSel").addEventListener("change", function(e){
+    state.ioScope = e.target.value || "all";
+    state.ioHistory = [];
+    state.ioScopeKey = state.ioScope + ":" + state.ioClass;
+    if (state.data) renderIostat(state.data.nodes || []);
+  });
+  $("ioClassFilter").addEventListener("click", function(e){
+    if (e.target.tagName !== "BUTTON") return;
+    state.ioClass = e.target.getAttribute("data-cls") || "all";
+    var bs = $("ioClassFilter").querySelectorAll("button");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
+    state.ioHistory = [];
+    state.ioScopeKey = state.ioScope + ":" + state.ioClass;
+    if (state.data) renderIostat(state.data.nodes || []);
+  });
+  $("ioBarMetric").addEventListener("click", function(e){
+    if (e.target.tagName !== "BUTTON") return;
+    state.ioBarMetric = e.target.getAttribute("data-m") || "bw";
+    var bs = $("ioBarMetric").querySelectorAll("button");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
+    if (state.data) renderIostat(state.data.nodes || []);
   });
 
   initTheme();

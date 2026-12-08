@@ -771,6 +771,19 @@ struct cluster_ui_disk_hb {
     uint64_t retired_bytes;
     uint64_t local_bytes;
     uint64_t index_bytes;
+    uint8_t have_iostat; /* 1 when HBS_IOSTAT counters were heard for this disk */
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t sync_ops;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+    uint64_t read_wait_ns;
+    uint64_t write_wait_ns;
+    uint64_t sync_wait_ns;
+    uint32_t active_reads;
+    uint32_t active_writes;
+    uint32_t queued_reads;
+    uint32_t queued_writes;
 };
 struct cluster_ui_member_hb {
     uint32_t id;

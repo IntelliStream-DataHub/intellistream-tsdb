@@ -252,6 +252,22 @@ void chunksrv_set_store_fault(struct chunksrv *cs, chunksrv_store_fault_fn fn, v
 typedef int (*chunksrv_put_allow_fn)(void *arg, int store_idx, int is_rebuild);
 void chunksrv_set_put_allow(struct chunksrv *cs, chunksrv_put_allow_fn fn, void *arg);
 
+/* Optional per-store iostat telemetry callbacks (lock-free, NULL when disabled). */
+enum {
+    CS_IO_ACTIVE_READ = 0,
+    CS_IO_ACTIVE_WRITE = 1,
+    CS_IO_QUEUED_READ = 2,
+    CS_IO_QUEUED_WRITE = 3,
+};
+struct chunksrv_iostat_cb {
+    void (*on_read)(void *arg, int store_idx, uint64_t bytes, uint64_t wait_ns);
+    void (*on_write)(void *arg, int store_idx, uint64_t bytes, uint64_t wait_ns);
+    void (*on_sync)(void *arg, int store_idx, uint64_t wait_ns);
+    int (*on_depth_enter)(void *arg, int store_idx, int kind);
+    void (*on_depth_leave)(void *arg, int token, int kind);
+};
+void chunksrv_set_iostat(struct chunksrv *cs, const struct chunksrv_iostat_cb *cb, void *arg);
+
 /* Per-store chunk scrub lifecycle on a chunksrv instance (R12, r12-chunk). */
 struct chunksrv_scrub_cfg {
     uint32_t scrub_days;

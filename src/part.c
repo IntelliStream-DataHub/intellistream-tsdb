@@ -339,6 +339,7 @@ int granule_read_map(codec_ctx *c, const part *p, const granule *g, int type, in
     uint64_t len = (uint64_t)g->ts_len + g->val_len;
     if (g->off < p->hdr_len || g->off > p->index_off || len > p->index_off - g->off)
         return TSDB_ERR_CORRUPT;
+    QS_ADD(young_bytes_read, len);
     return granule_decode(c, p, g, p->map + g->off, type, ts, v, cap, verify);
 }
 
@@ -622,8 +623,26 @@ int pw_begin(part_writer *w, struct eng *db, int64_t partition, uint64_t wal_seq
 
 static int pw_flush(part_writer *w)
 {
-    int rc = write_all(w->fd, w->buf, w->len);
-    w->off += w->len;
+    if (!w->len)
+        return 0;
+    eng_io_obs_fn io_obs = atomic_load_explicit(&eng_io_obs, memory_order_acquire);
+    int io_tok = -1;
+    int64_t wt0 = 0;
+    uint32_t vol = w->db ? w->db->cvol_num : 0;
+    if (io_obs) {
+        io_tok = io_obs(vol, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
+        wt0 = eng_mono_ns();
+    }
+    size_t nbytes = w->len;
+    int rc = write_all(w->fd, w->buf, nbytes);
+    if (io_obs) {
+        if (rc == 0) {
+            int64_t wns = eng_mono_ns() - wt0;
+            io_obs(vol, ENG_IO_WRITE, nbytes, wns > 0 ? wns : 0);
+        }
+        io_obs(vol, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+    }
+    w->off += nbytes;
     w->len = 0;
     return rc;
 }
@@ -1194,10 +1213,32 @@ static int pw_finish_mode(part_writer *w, uint64_t min_block, uint64_t max_block
     /* the range and the write time may be set after pw_begin wrote the header (a merge knows its sources only then):
        the header on disk is the one hashed */
     rc = pw_flush(w);
-    if (rc == 0 && pwrite(w->fd, &h, sizeof h, 0) != (ssize_t)sizeof h)
-        rc = TSDB_ERR_IO;
-    if (rc != 0 || (rc = write_all(w->fd, index, ilen)) != 0 ||
-        (tlen && (rc = write_all(w->fd, trailer, tlen)) != 0) || (rc = write_all(w->fd, &f, sizeof f)) != 0)
+    eng_io_obs_fn io_obs = atomic_load_explicit(&eng_io_obs, memory_order_acquire);
+    if (rc == 0) {
+        int io_tok = -1;
+        int64_t pt0 = 0;
+        if (io_obs) {
+            io_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
+            pt0 = eng_mono_ns();
+        }
+        if (pwrite(w->fd, &h, sizeof h, 0) != (ssize_t)sizeof h)
+            rc = TSDB_ERR_IO;
+        if (rc == 0)
+            rc = write_all(w->fd, index, ilen);
+        if (rc == 0 && tlen)
+            rc = write_all(w->fd, trailer, tlen);
+        if (rc == 0)
+            rc = write_all(w->fd, &f, sizeof f);
+        if (io_obs) {
+            if (rc == 0) {
+                uint64_t tail_bytes = (uint64_t)sizeof h + ilen + tlen + sizeof f;
+                int64_t wns = eng_mono_ns() - pt0;
+                io_obs(db->cvol_num, ENG_IO_WRITE, tail_bytes, wns > 0 ? wns : 0);
+            }
+            io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+        }
+    }
+    if (rc != 0)
         goto fail;
     if (!db->opt.pin_index || db->opt.verify_checksums) {
         free(trailer);
@@ -1212,9 +1253,25 @@ static int pw_finish_mode(part_writer *w, uint64_t min_block, uint64_t max_block
             rc = TSDB_ERR_IO;
             goto fail;
         }
-    } else if (db->opt.fsync && tsdb_fdatasync(w->fd) != 0) {
-        rc = TSDB_ERR_IO;
-        goto fail;
+    } else if (db->opt.fsync) {
+        int io_tok = -1;
+        int64_t st0 = 0;
+        if (io_obs) {
+            io_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
+            st0 = eng_mono_ns();
+        }
+        int sfail = tsdb_fdatasync(w->fd) != 0;
+        if (io_obs) {
+            if (!sfail) {
+                int64_t sns = eng_mono_ns() - st0;
+                io_obs(db->cvol_num, ENG_IO_SYNC, 0, sns > 0 ? sns : 0);
+            }
+            io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+        }
+        if (sfail) {
+            rc = TSDB_ERR_IO;
+            goto fail;
+        }
     }
     char name[96];
     snprintf(name, sizeof name, "p%" PRId64 "_%" PRIu64 "_%" PRIu64 "_%u.part", w->partition, min_block,

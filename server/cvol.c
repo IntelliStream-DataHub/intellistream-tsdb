@@ -402,6 +402,8 @@ static void hold_restoring(const struct cluster_vol_rec *r, const char *disk_roo
     m.rec_is_leader = 1;
     snprintf(m.disk_root, sizeof m.disk_root, "%s", disk_root && disk_root[0] ? disk_root : M.dir);
     memcpy(m.store_id, store_id, 16);
+    if (store_id_nonzero(m.store_id))
+        disks_io_bind_vol(r->number, m.store_id);
     pthread_mutex_lock(&M.mu);
     struct mvol *old = mv_get(r->number);
     if (old)
@@ -460,6 +462,8 @@ static void prepare(const struct cluster_vol_rec *r)
             m.unsure = o.unsure;
             snprintf(m.disk_root, sizeof m.disk_root, "%s", o.disk_root[0] ? o.disk_root : M.dir);
             memcpy(m.store_id, o.store_id, 16);
+            if (store_id_nonzero(m.store_id))
+                disks_io_bind_vol(r->number, m.store_id);
             m.state = MV_WAIT;
             m.wait_since_ns = cvol_mono_ns();
             m.fault_reason = CL_FAULT_NONE;

@@ -1827,10 +1827,16 @@ static void wal_writer_leave(eng *db)
 }
 
 _Atomic eng_wal_sync_fn eng_wal_sync_obs;
+_Atomic eng_io_obs_fn eng_io_obs;
 
 void eng_set_wal_sync_observer(void (*fn)(int64_t ns))
 {
     atomic_store_explicit(&eng_wal_sync_obs, fn, memory_order_release);
+}
+
+void eng_set_io_observer(eng_io_obs_fn fn)
+{
+    atomic_store_explicit(&eng_io_obs, fn, memory_order_release);
 }
 
 /* Writes a record of the rows in buf (WAL_HDR spare bytes first) to fd and
@@ -1846,9 +1852,24 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
     size_t last_pos = 0;
     uint64_t last_hash = 0;
     wal_seal(buf, len, seq, *off, eng_wall_ms(), &last_pos, &last_hash);
+    eng_io_obs_fn io_obs = atomic_load_explicit(&eng_io_obs, memory_order_acquire);
+    int io_tok = -1;
+    int64_t wt0 = 0;
+    if (io_obs) {
+        io_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
+        wt0 = eng_mono_ns();
+    }
     if (write_full(fd, buf, len) != 0) {
-        eng_fail(db, "WAL write", errno);
+        int werr = errno;
+        if (io_obs)
+            io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
+        eng_fail(db, "WAL write", werr);
         return TSDB_ERR_IO;
+    }
+    if (io_obs) {
+        int64_t wns = eng_mono_ns() - wt0;
+        io_obs(db->cvol_num, ENG_IO_WRITE, len, wns > 0 ? wns : 0);
+        io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, io_tok);
     }
     /* a leader hands the bytes to its sender before it syncs (design-cluster.md 5.1 step 2): the replicas write and
      * sync them while it does, and the commit point needs only both */
@@ -1866,13 +1887,26 @@ static int wal_write_sync(eng *db, int fd, uint64_t seq, uint64_t *off, uint8_t 
         sh(db);
     if (db->opt.fsync) {
         eng_wal_sync_fn obs = atomic_load_explicit(&eng_wal_sync_obs, memory_order_acquire);
-        int64_t t0 = obs ? eng_mono_ns() : 0;
+        int sync_tok = -1;
+        int64_t t0 = (obs || io_obs) ? eng_mono_ns() : 0;
+        if (io_obs)
+            sync_tok = io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_BEGIN, 0, 0);
         if (tsdb_fdatasync(fd) != 0) {
-            eng_fail(db, "WAL fdatasync", errno);
+            int serr = errno;
+            if (io_obs)
+                io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, sync_tok);
+            eng_fail(db, "WAL fdatasync", serr);
             return TSDB_ERR_IO;
         }
-        if (obs)
-            obs(eng_mono_ns() - t0);
+        if (obs || io_obs) {
+            int64_t dt = eng_mono_ns() - t0;
+            if (obs)
+                obs(dt);
+            if (io_obs) {
+                io_obs(db->cvol_num, ENG_IO_SYNC, 0, dt > 0 ? dt : 0);
+                io_obs(db->cvol_num, ENG_IO_ACTIVE_WRITE_END, 0, sync_tok);
+            }
+        }
         atomic_fetch_add_explicit(&db->st_wal_syncs, 1, memory_order_relaxed);
     }
     if (bytes && eng_test_mutant == MUT_LEADER_BYTES_AFTER_SYNC) /* planted: shipped only after the sync */

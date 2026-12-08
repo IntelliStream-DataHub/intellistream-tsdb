@@ -49527,8 +49527,10 @@ static void scen_clusterui(void)
                 die("clusterui: node %d GET %s bad headers:\n%.400s", g, html_paths[p], resp);
             const char *body = http_body(resp);
             if (!body || !strstr(body, "<!DOCTYPE html>") || !strstr(body, "TSDB Cluster Monitor") ||
-                !strstr(body, "/api/cluster"))
-                die("clusterui: node %d GET %s missing dashboard HTML", g, html_paths[p]);
+                !strstr(body, "/api/cluster") || !strstr(body, "id=\"iostatSection\"") ||
+                !strstr(body, "id=\"ioChartBw\"") || !strstr(body, "id=\"ioChartIops\"") ||
+                !strstr(body, "id=\"ioChartLat\"") || !strstr(body, "id=\"ioBarWrap\""))
+                die("clusterui: node %d GET %s missing dashboard/iostat HTML", g, html_paths[p]);
         }
 
         /* Wait until cluster-wide heartbeat snapshot and disk usage are populated on this voter gateway. */
@@ -49565,6 +49567,9 @@ static void scen_clusterui(void)
             die("clusterui: node %d missing EC volume layout/tier in JSON", g);
         if (!strstr(j, "\"probe\":\"up\""))
             die("clusterui: node %d missing local disk probe:up in JSON", g);
+        if (!strstr(j, "\"iostat\":{\"read_ops\":") || !strstr(j, "\"write_ops\":") ||
+            !strstr(j, "\"sync_ops\":") || !strstr(j, "\"read_wait_ns\":") || !strstr(j, "\"queued_writes\":"))
+            die("clusterui: node %d missing per-disk iostat object in /api/cluster JSON", g);
 
         /* Verify gateway flags for all 6 nodes (0,1,2,5 true; 3,4 false). */
         for (int m = 0; m < 6; m++) {
@@ -49706,6 +49711,339 @@ static void scen_clusterui(void)
     if (!strstr(lbuf, "--metrics-ui is only supported on cluster gateway or coordinator nodes"))
         die("clusterui: unexpected refusal message for --role storage --metrics-ui: '%s'", lbuf);
     printf("  --role storage --metrics-port auto --metrics-ui refused with exit 2\n");
+}
+
+static int iostat_dir_has_ec(const char *path)
+{
+    DIR *dd = opendir(path);
+    if (!dd)
+        return 0;
+    int found = 0;
+    for (struct dirent *e; (e = readdir(dd));) {
+        size_t l = strlen(e->d_name);
+        if (l > 3 && strcmp(e->d_name + l - 3, ".ec") == 0 && strncmp(e->d_name, "retired_", 8) != 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dd);
+    return found;
+}
+
+/* ZFS-inspired per-disk iostat end-to-end cluster test:
+ *   - 4-node cluster (3 voters + 1 non-voter watcher) with 2x NVMe + HDD disks, real client writes + flush + EC settle + reads
+ *   - Verifies Prometheus /metrics exports all 10 tsdb_disk_* iostat families
+ *   - Verifies /api/cluster JSON includes per-disk iostat telemetry across both fast NVMe disks and HDD chunk stores,
+ *     and that active/queued depth gauges drain cleanly to 0 across all disks when idle
+ *   - Verifies `tsdb cluster iostat PEER --secret-file F -v -l -q 0.5 2`, `-p`, `--json 0.5 2`, and watcher->unreachable
+ *     leader follow without crashing */
+static void scen_iostat(void)
+{
+    scenario("iostat");
+    fwd_on = 1;
+    init_voters = 3;
+
+    char dn[4][PATH_MAX], dn2[4][PATH_MAX], dh[4][PATH_MAX], xa[4][PATH_MAX * 3 + 384];
+    for (int i = 0; i < 4; i++) {
+        snprintf(dn[i], sizeof dn[i], "%s/io_n%d", base, i);
+        snprintf(dn2[i], sizeof dn2[i], "%s/io_m%d", base, i);
+        snprintf(dh[i], sizeof dh[i], "%s/io_h%d", base, i);
+        disk_make(dn[i], "nvme");
+        disk_make(dn2[i], "nvme");
+        disk_make(dh[i], "hdd");
+        snprintf(xa[i], sizeof xa[i],
+                 "--disk %s:nvme --disk %s:nvme --disk %s:hdd --role %s "
+                 "--ec-settle-grace-s 0 --ec-settle-force-s 1 --merge-idle-s 1 "
+                 "--flush-interval-ms 200 --ec-settle-keep-s 0%s",
+                 dn[i], dn2[i], dh[i], i < 3 ? "both" : "compute,storage",
+                 i == 0 ? " --metrics-port auto --metrics-ui" : "");
+        no_auto_disk[i] = 1;
+        omit_dir[i] = 1;
+        xargs[i] = xa[i];
+    }
+
+    int mport0 = 0;
+    for (int i = 0; i < 4; i++) {
+        start(i);
+        if (i == 0)
+            mport0 = th_mport;
+    }
+    if (mport0 <= 0)
+        die("iostat: missing metrics port on node 0");
+
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    node_add(0, 3);
+    unsigned three = 3;
+    await_view(0, p_voters, &three, "iostat: three voters");
+    for (int i = 0; i < 4; i++) {
+        struct disks_want w = {ids[i], 3, META_ROLE_BOTH, META_CAP_BOTH};
+        await_view(0, p_member_disks, &w, "iostat: member disks UP");
+    }
+
+    uint32_t vnum = 0, vnum2 = 0;
+    if (vol_add(0, "iovol", 3, &vnum) != 0 || vol_add(0, "iovol2", 3, &vnum2) != 0)
+        die("iostat: vol_add failed");
+    await_isr(0, "iovol", 3, 20000, "iostat: iovol ISR=3");
+    await_isr(0, "iovol2", 3, 20000, "iostat: iovol2 ISR=3");
+
+    /* Generate real WAL writes, syncs, flushed part writes, and young part reads on the volume leaders. */
+    int ldr = 0;
+    {
+        struct view v;
+        view(0, &v);
+        const struct meta_volume *mv = meta_volume(&v.m, vnum);
+        if (mv) {
+            for (int i = 0; i < 4; i++)
+                if (mv->leader == ids[i])
+                    ldr = i;
+        }
+        view_free(&v);
+    }
+
+    tsdbc *c = NULL;
+    if (tsdbc_connect("127.0.0.1", cports[ldr], &c) != 0)
+        die("iostat: tsdbc_connect to leader %d failed", ldr);
+    tsdb_sid sid = 0;
+    if (tsdbc_series_at(c, "io.metric", "iovol", &sid) != 0)
+        die("iostat: tsdbc_series_at failed");
+
+    int64_t ts[200];
+    float vals[200];
+    for (int k = 0; k < 200; k++) {
+        ts[k] = 1700000000000LL + (int64_t)k * 1000LL;
+        vals[k] = (float)k * 1.5f;
+    }
+    if (tsdbc_insert_series(c, sid, ts, vals, 200) != 0)
+        die("iostat: insert_series failed");
+    if (tsdbc_flush(c) != 0)
+        die("iostat: tsdbc_flush failed");
+
+    struct fw_acc qacc = {14695981039346656037ull, 0};
+    if (tsdbc_query_raw(c, sid, 0, INT64_MAX / 2, fw_raw, &qacc) != 0 || qacc.n != 200)
+        die("iostat: query_raw got %zu rows (want 200)", qacc.n);
+    tsdb_query_stats qs;
+    if (tsdbc_last_query_stats(c, &qs) != 0 || qs.bytes_read == 0)
+        die("iostat: expected flushed part bytes_read > 0, got %" PRIu64, qs.bytes_read);
+    tsdbc_close(c);
+
+    /* Also write + flush iovol2 so non-primary fast disk attribution (nvme1) is exercised end-to-end. */
+    int ldr2 = 0;
+    {
+        struct view v;
+        view(0, &v);
+        const struct meta_volume *mv = meta_volume(&v.m, vnum2);
+        if (mv) {
+            for (int i = 0; i < 4; i++)
+                if (mv->leader == ids[i])
+                    ldr2 = i;
+        }
+        view_free(&v);
+    }
+    tsdbc *c2 = NULL;
+    if (tsdbc_connect("127.0.0.1", cports[ldr2], &c2) != 0)
+        die("iostat: tsdbc_connect to iovol2 leader %d failed", ldr2);
+    tsdb_sid sid2 = 0;
+    if (tsdbc_series_at(c2, "io.metric2", "iovol2", &sid2) != 0 ||
+        tsdbc_insert_series(c2, sid2, ts, vals, 200) != 0 || tsdbc_flush(c2) != 0)
+        die("iostat: iovol2 write/flush failed");
+    tsdbc_close(c2);
+
+#ifdef TSDB_EC
+    /* Also create an EC=2+1 volume, settle it onto HDD chunk stores, and query it so real chunksrv put/commit/read
+     * spool and active/queued depth paths are exercised end-to-end. */
+    uint32_t ec_vnum = 0;
+    {
+        char etxt[512] = "";
+        int erc = -1;
+        for (uint64_t t0 = now_ms(); (erc = vol_add_ec(0, "ioec", 0, 2, 1, &ec_vnum, etxt, sizeof etxt)) != 0 &&
+                                     now_ms() - t0 < 20000;
+             usleep(100000))
+            ;
+        if (erc != 0)
+            die("iostat: vol_add_ec ioec failed (rc=%d): %s", erc, etxt);
+    }
+    await_isr(0, "ioec", 2, 20000, "iostat: ioec ISR=2");
+    int ec_ldr = 0;
+    {
+        struct view v;
+        view(0, &v);
+        const struct meta_volume *mv = meta_volume(&v.m, ec_vnum);
+        if (mv) {
+            for (int i = 0; i < 4; i++)
+                if (mv->leader == ids[i])
+                    ec_ldr = i;
+        }
+        view_free(&v);
+    }
+    tsdbc *ce = NULL;
+    if (tsdbc_connect("127.0.0.1", cports[ec_ldr], &ce) != 0)
+        die("iostat: tsdbc_connect to ioec leader %d failed", ec_ldr);
+    tsdb_sid esid = 0;
+    int esrc = TSDB_ERR_UNAVAILABLE;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(100000)) {
+        esrc = tsdbc_series_at(ce, "io.ecmetric", "ioec", &esid);
+        if (esrc != TSDB_ERR_UNAVAILABLE && esrc != TSDB_ERR_NOTFOUND && esrc != TSDB_ERR_MOVED)
+            break;
+    }
+    if (esrc != 0 || tsdbc_insert_series(ce, esid, ts, vals, 200) != 0 || tsdbc_flush(ce) != 0)
+        die("iostat: ioec write/flush failed (esrc=%d)", esrc);
+    /* Wait for EC settle to write chunks to HDD chunk stores and swap in an .ec part on ec_ldr. */
+    int ec_settled = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 20000; usleep(150000)) {
+        char vd1[PATH_MAX + 32], vd2[PATH_MAX + 32];
+        snprintf(vd1, sizeof vd1, "%s/v%" PRIu32, dn[ec_ldr], ec_vnum);
+        snprintf(vd2, sizeof vd2, "%s/v%" PRIu32, dn2[ec_ldr], ec_vnum);
+        if (iostat_dir_has_ec(vd1) || iostat_dir_has_ec(vd2)) {
+            ec_settled = 1;
+            break;
+        }
+    }
+    if (!ec_settled)
+        die("iostat: ioec did not settle to .ec within 20s");
+    struct fw_acc eacc = {14695981039346656037ull, 0};
+    if (tsdbc_query_raw(ce, esid, 0, INT64_MAX / 2, fw_raw, &eacc) != 0 || eacc.n != 200)
+        die("iostat: ioec query_raw got %zu rows (want 200)", eacc.n);
+    tsdbc_close(ce);
+#endif
+
+    /* Wait until HBS_IOSTAT heartbeats propagate non-zero counters AND all active/queued depths drain strictly to 0. */
+    static char resp[1 << 19];
+    int got_api = 0;
+    for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(200000)) {
+        metrics_http_get(mport0, "/api/cluster", resp, sizeof resp);
+        const char *body = http_body(resp);
+        if (!body || !json_is_valid(body))
+            continue;
+        int has_r_ops = 0, has_r_bytes = 0, has_w = 0, has_s = 0, w_disks = 0, any_depth = 0;
+        const char *p = body;
+        while ((p = strstr(p, "\"iostat\":{")) != NULL) {
+            unsigned long long ro = 0, wo = 0, so = 0, rb = 0, wb = 0, rw = 0, ww = 0, sw = 0;
+            unsigned ar = 0, aw = 0, qr = 0, qw = 0;
+            if (sscanf(p,
+                       "\"iostat\":{\"read_ops\":%llu,\"write_ops\":%llu,\"sync_ops\":%llu,"
+                       "\"read_bytes\":%llu,\"write_bytes\":%llu,"
+                       "\"read_wait_ns\":%llu,\"write_wait_ns\":%llu,\"sync_wait_ns\":%llu,"
+                       "\"active_reads\":%u,\"active_writes\":%u,\"queued_reads\":%u,\"queued_writes\":%u}",
+                       &ro, &wo, &so, &rb, &wb, &rw, &ww, &sw, &ar, &aw, &qr, &qw) == 12) {
+                if (ro > 0 && rb > 0)
+                    has_r_ops = 1;
+                if (rb > 0)
+                    has_r_bytes = 1;
+                if (wo > 0 && wb > 0) {
+                    has_w = 1;
+                    w_disks++;
+                }
+                if (so > 0)
+                    has_s = 1;
+                if (ar != 0 || aw != 0 || qr != 0 || qw != 0)
+                    any_depth = 1;
+            }
+            p += 10;
+        }
+#ifdef TSDB_EC
+        int want_r = has_r_ops && has_r_bytes;
+        int want_wd = 7; /* >= 4 NVMe disks + 3 HDD chunk stores */
+#else
+        int want_r = has_r_bytes;
+        int want_wd = 4;
+#endif
+        if (want_r && has_w && has_s && w_disks >= want_wd && !any_depth) {
+            got_api = 1;
+            break;
+        }
+    }
+    if (!got_api)
+        die("iostat: /api/cluster never reported expected non-zero iostat counters with zero idle depth:\n%.2000s",
+            resp);
+    printf("  /api/cluster JSON reports non-zero per-disk iostat across NVMe+HDD with zero idle depth\n");
+
+    /* Check Prometheus /metrics exports all 10 iostat metric families. */
+    metrics_http_get(mport0, "/metrics", resp, sizeof resp);
+    const char *mb = http_body(resp);
+    static const char *const pfams[] = {
+        "tsdb_disk_read_ops_total{",
+        "tsdb_disk_write_ops_total{",
+        "tsdb_disk_sync_ops_total{",
+        "tsdb_disk_read_bytes_total{",
+        "tsdb_disk_write_bytes_total{",
+        "tsdb_disk_read_wait_seconds_total{",
+        "tsdb_disk_write_wait_seconds_total{",
+        "tsdb_disk_sync_wait_seconds_total{",
+        "tsdb_disk_io_active{",
+        "tsdb_disk_io_queued{",
+    };
+    for (size_t i = 0; i < sizeof pfams / sizeof pfams[0]; i++) {
+        if (!mb || !strstr(mb, pfams[i]))
+            die("iostat: /metrics missing %s", pfams[i]);
+    }
+    printf("  /metrics exports all 10 tsdb_disk_* iostat Prometheus families\n");
+
+    /* Run `tsdb cluster iostat PEER -v -l -q 0.5 2` via watcher 3 (follows to leader) and verify table output. */
+    char args[512], out[32768];
+    snprintf(args, sizeof args, "cluster iostat 127.0.0.1:%d --secret-file %s -v -l -q 0.5 2", pports[3], secret_path);
+    int rc = cli_run(args, NULL, out, sizeof out);
+    if (rc != 0)
+        die("iostat: CLI -v -l -q 0.5 2 failed (rc=%d):\n%s", rc, out);
+    if (!strstr(out, "capacity") || !strstr(out, "operations") || !strstr(out, "bandwidth") ||
+        !strstr(out, "latency (avg)") || !strstr(out, "queue") || !strstr(out, "cluster") ||
+        !strstr(out, "node 1") || !strstr(out, "nvme0 [") || !strstr(out, "hdd0 ["))
+        die("iostat: CLI -v -l -q output missing expected columns/rows:\n%s", out);
+    const char *first_hdr = strstr(out, "r_wait");
+    if (!first_hdr || !strstr(first_hdr + 6, "r_wait"))
+        die("iostat: CLI 0.5 2 did not print 2 samples:\n%s", out);
+
+    /* Run parsable `-p` mode. */
+    snprintf(args, sizeof args, "cluster iostat 127.0.0.1:%d --secret-file %s -vlqp", pports[0], secret_path);
+    rc = cli_run(args, NULL, out, sizeof out);
+    if (rc != 0 || !strstr(out, "cluster") || !strstr(out, "nvme0 ["))
+        die("iostat: CLI -vlqp failed (rc=%d):\n%s", rc, out);
+
+    /* Run `--json 0.5 2` and verify 2 valid NDJSON lines with cumulative + interval modes and non-zero counters. */
+    snprintf(args, sizeof args, "cluster iostat 127.0.0.1:%d --secret-file %s --json 0.5 2", pports[0], secret_path);
+    rc = cli_run(args, NULL, out, sizeof out);
+    if (rc != 0)
+        die("iostat: CLI --json 0.5 2 failed (rc=%d):\n%s", rc, out);
+    char *nl = strchr(out, '\n');
+    if (!nl || !nl[1])
+        die("iostat: CLI --json 0.5 2 expected 2 NDJSON lines:\n%s", out);
+    *nl = '\0';
+    char *line2 = nl + 1;
+    char *nl2 = strchr(line2, '\n');
+    if (nl2)
+        *nl2 = '\0';
+    if (!json_is_valid(out) || !json_is_valid(line2))
+        die("iostat: CLI --json produced invalid JSON:\nL1: %s\nL2: %s", out, line2);
+    if (!strstr(out, "\"sample\":0,\"mode\":\"cumulative\"") || !strstr(line2, "\"sample\":1,\"mode\":\"interval\""))
+        die("iostat: CLI --json missing cumulative/interval samples:\nL1: %s\nL2: %s", out, line2);
+    unsigned long long cl_alloc = 0, cl_free = 0;
+    double cl_ro = 0, cl_wo = 0, cl_so = 0, cl_rb = 0, cl_wb = 0;
+    const char *cp = strstr(out, "\"cluster\":{");
+    if (!cp || sscanf(cp,
+                      "\"cluster\":{\"alloc_bytes\":%llu,\"free_bytes\":%llu,\"read_ops\":%lf,\"write_ops\":%lf,"
+                      "\"sync_ops\":%lf,\"read_bytes\":%lf,\"write_bytes\":%lf",
+                      &cl_alloc, &cl_free, &cl_ro, &cl_wo, &cl_so, &cl_rb, &cl_wb) != 7 ||
+        cl_wo <= 0.0 || cl_so <= 0.0 || cl_rb <= 0.0 || cl_wb <= 0.0
+#ifdef TSDB_EC
+        || cl_ro <= 0.0
+#endif
+    )
+        die("iostat: CLI --json sample 0 expected non-zero cluster iostat counters:\n%s", out);
+
+    /* Regression: watcher 3 names a dead/unreachable Raft leader -> CLI must follow once, fail cleanly with rc=1,
+     * and never double-free. SIGKILL all three voters simultaneously before waiting so no election or term bump can
+     * reach watcher 3 and whatever leader it cached is guaranteed dead. */
+    for (int i = 0; i < 3; i++)
+        if (pids[i] > 0)
+            signal_child(pids[i], SIGKILL);
+    for (int i = 0; i < 3; i++)
+        stop(i, SIGKILL);
+    snprintf(args, sizeof args, "cluster iostat 127.0.0.1:%d --secret-file %s", pports[3], secret_path);
+    rc = cli_run(args, NULL, out, sizeof out);
+    if (rc != 1 || !strstr(out, "leader 127.0.0.1:"))
+        die("iostat: CLI watcher->unreachable-leader expected rc=1 with 'leader 127.0.0.1:', got rc=%d:\n%s", rc, out);
+    printf("  tsdb cluster iostat CLI (-v -l -q, -p, --json NDJSON, watcher->dead-leader) verified end-to-end\n");
 }
 
 /* coordinator: composable multi-role assignment (compute, storage, coordinator), refusal of --cluster without --role
@@ -50374,7 +50712,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"coordinator", scen_coordinator}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}, {"clusterui", scen_clusterui}, {"iostat", scen_iostat}, {"coordinator", scen_coordinator}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

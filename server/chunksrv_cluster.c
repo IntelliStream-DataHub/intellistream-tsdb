@@ -130,6 +130,52 @@ static int cc_put_allow(void *ctx, int store_idx, int is_rebuild)
     return disks_chunk_store_can_put(store_idx, is_rebuild);
 }
 
+static void cc_io_read(void *ctx, int store_idx, uint64_t bytes, uint64_t wait_ns)
+{
+    (void)ctx;
+    disks_io_chunk_read(store_idx, bytes, wait_ns);
+}
+
+static void cc_io_write(void *ctx, int store_idx, uint64_t bytes, uint64_t wait_ns)
+{
+    (void)ctx;
+    disks_io_chunk_write(store_idx, bytes, wait_ns);
+}
+
+static void cc_io_sync(void *ctx, int store_idx, uint64_t wait_ns)
+{
+    (void)ctx;
+    disks_io_chunk_sync(store_idx, wait_ns);
+}
+
+static int cc_io_kind(int kind)
+{
+    return kind == CS_IO_ACTIVE_READ    ? DISK_IO_ACTIVE_READ
+           : kind == CS_IO_ACTIVE_WRITE ? DISK_IO_ACTIVE_WRITE
+           : kind == CS_IO_QUEUED_READ  ? DISK_IO_QUEUED_READ
+                                        : DISK_IO_QUEUED_WRITE;
+}
+
+static int cc_io_depth_enter(void *ctx, int store_idx, int kind)
+{
+    (void)ctx;
+    return disks_io_chunk_depth_enter(store_idx, cc_io_kind(kind));
+}
+
+static void cc_io_depth_leave(void *ctx, int token, int kind)
+{
+    (void)ctx;
+    disks_io_depth_leave(token, cc_io_kind(kind));
+}
+
+static const struct chunksrv_iostat_cb cc_iostat_cb = {
+    .on_read = cc_io_read,
+    .on_write = cc_io_write,
+    .on_sync = cc_io_sync,
+    .on_depth_enter = cc_io_depth_enter,
+    .on_depth_leave = cc_io_depth_leave,
+};
+
 static void cc_on_ioerr(void *ctx, int store_idx)
 {
     (void)ctx;
@@ -809,6 +855,7 @@ int chunksrv_cluster_start_ex2(const char *const *paths, const int *prefs, const
         chunksrv_set_store_classes(G.cs, classes, n);
     chunksrv_set_store_fault(G.cs, cc_on_store_fault, NULL);
     chunksrv_set_put_allow(G.cs, cc_put_allow, NULL);
+    chunksrv_set_iostat(G.cs, &cc_iostat_cb, NULL);
     if (chunksrv_backend(G.cs))
         chunk_be_set_ioerr_cb(chunksrv_backend(G.cs), cc_on_ioerr, NULL);
     chunksrv_stores(G.cs, NULL, n > 0);
@@ -970,6 +1017,7 @@ bool chunksrv_cluster_free(void)
     atomic_fetch_add(&closes, 1); /* before the close: a holder that sees no change still has a live instance */
     if (G.cs) {
         chunksrv_set_store_fault(G.cs, NULL, NULL);
+        chunksrv_set_iostat(G.cs, NULL, NULL);
         if (chunksrv_backend(G.cs))
             chunk_be_set_ioerr_cb(chunksrv_backend(G.cs), NULL, NULL);
     }

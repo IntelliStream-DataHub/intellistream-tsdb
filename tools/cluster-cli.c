@@ -85,6 +85,7 @@ static const char cl_help[] =
     "       tsdb cluster status volumes [--json] PEER --secret-file F\n"
     "       tsdb cluster status volume V [--json] PEER --secret-file F\n"
     "       tsdb cluster status disks [--json] PEER --secret-file F\n"
+    "       tsdb cluster iostat PEER [-v] [-l] [-q] [-p] [--json] [--node N] --secret-file F [INTERVAL [COUNT]]\n"
     "       tsdb cluster settings show [--json] PEER --secret-file F\n"
     "       tsdb cluster settings set PEER [--version N] KEY=VALUE... --secret-file F\n"
     "       tsdb cluster balance PEER [--apply] --secret-file F\n"
@@ -107,6 +108,9 @@ static const char cl_help[] =
     "                      raidz2/ec4+2, ec8+2, ec8+4, ec16+4). Use -n / --dry-run to preview the plan.\n"
     "  add PEER N1 [N2..]  zpool-style batch join: add one or more running tsdbd peers to the cluster.\n"
     "  list PEER           zpool-style one-line cluster capacity and health summary (-H scriptable, --json).\n"
+    "  iostat PEER [I [C]] zpool-style per-node and per-disk I/O statistics: capacity, read/write/sync ops,\n"
+    "                      bandwidth, average wait latencies (-l), active/queued depths (-q), per-disk breakdown\n"
+    "                      (-v), raw parsable values (-p), and JSON/NDJSON (--json).\n"
     "  offline PEER NODE   take NODE offline for maintenance (default: hold 30m; --for DUR, --drain, or --out).\n"
     "  online PEER NODE    bring a held or draining NODE back online (releases hold or cancels drain).\n"
     "  replace PEER A B    replace a node (OLD NEW or OLD --cancel) or disk store (NODE 32-hex STORE).\n"
@@ -1149,6 +1153,19 @@ struct cl_disk_item {
     uint64_t retired_bytes;
     uint64_t local_bytes;
     uint64_t index_bytes;
+    uint8_t have_iostat;
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t sync_ops;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+    uint64_t read_wait_ns;
+    uint64_t write_wait_ns;
+    uint64_t sync_wait_ns;
+    uint32_t active_reads;
+    uint32_t active_writes;
+    uint32_t queued_reads;
+    uint32_t queued_writes;
 };
 
 struct cl_disk_class_agg {
@@ -1352,6 +1369,36 @@ static void parse_disk_sections(struct cl_disk_summary *ds, const char *sections
                     it->index_bytes = ixb;
                 }
             }
+        } else if (strncmp(line, "iostat node=", 12) == 0) {
+            uint32_t nid = 0, ar = 0, aw = 0, qr = 0, qw = 0;
+            char hex[40] = "";
+            uint64_t ro = 0, wo = 0, so = 0, rb = 0, wb = 0, rw = 0, ww = 0, sw = 0;
+            int n = sscanf(line,
+                           "iostat node=%" SCNu32 " id=%39s r=%" SCNu64 " w=%" SCNu64 " s=%" SCNu64 " rb=%" SCNu64
+                           " wb=%" SCNu64 " rw=%" SCNu64 " ww=%" SCNu64 " sw=%" SCNu64 " ar=%" SCNu32 " aw=%" SCNu32
+                           " qr=%" SCNu32 " qw=%" SCNu32,
+                           &nid, hex, &ro, &wo, &so, &rb, &wb, &rw, &ww, &sw, &ar, &aw, &qr, &qw);
+            if (n < 14)
+                continue;
+            uint8_t sid[16];
+            if (parse_hex16(hex, sid) != 0)
+                continue;
+            struct cl_disk_item *it = disk_summary_upsert(ds, nid, sid);
+            if (!it)
+                continue;
+            it->have_iostat = 1;
+            it->read_ops = ro;
+            it->write_ops = wo;
+            it->sync_ops = so;
+            it->read_bytes = rb;
+            it->write_bytes = wb;
+            it->read_wait_ns = rw;
+            it->write_wait_ns = ww;
+            it->sync_wait_ns = sw;
+            it->active_reads = ar;
+            it->active_writes = aw;
+            it->queued_reads = qr;
+            it->queued_writes = qw;
         }
     }
 }
@@ -6701,6 +6748,672 @@ static int enc_replace(struct cl_ctx *ctx, uint8_t *req_unused, size_t cap_unuse
     return 0;
 }
 
+/* ---- ZFS-inspired `tsdb cluster iostat PEER [options] [INTERVAL [COUNT]]` ---- */
+
+static const char help_iostat[] =
+    "usage: tsdb cluster iostat PEER [-v|--verbose] [-l|--latency] [-q|--queue] [-p|--parsable]\n"
+    "                           [--json] [--node N] --secret-file F [INTERVAL [COUNT]]\n"
+    "\n"
+    "  Display cluster, per-node, and per-disk I/O statistics (inspired by `zpool iostat`).\n"
+    "  Covers foreground WAL/part writes & syncs, young-part read bytes, and chunk-store\n"
+    "  network puts/commits/reads (background scrub, stripe rebuild, and local drain I/O excluded).\n"
+    "  First sample shows cumulative totals/averages since server start; when INTERVAL (seconds)\n"
+    "  is given, subsequent samples report per-second interval deltas until COUNT samples or Ctrl-C.\n"
+    "\n"
+    "  -v, --verbose     show individual disks under each node\n"
+    "  -l, --latency     show average read, write, and sync wait latencies\n"
+    "  -q, --queue       show active and queued I/O depths (act_r, act_w, que_r, que_w)\n"
+    "  -p, --parsable    print exact numeric values (bytes, ops/s, microseconds)\n"
+    "  --json            emit JSON (one object per sample; NDJSON when repeating)\n"
+    "  --node N          restrict output to member node N\n"
+    "  INTERVAL          sampling interval in seconds (integer or decimal > 0)\n"
+    "  COUNT             number of samples to print (default 1 without INTERVAL, infinite with it)\n";
+
+static volatile sig_atomic_t g_iostat_stop;
+
+static void iostat_on_sig(int sig)
+{
+    (void)sig;
+    g_iostat_stop = 1;
+}
+
+struct iostat_prev_ent {
+    uint32_t node;
+    uint8_t store_id[16];
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t sync_ops;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+    uint64_t read_wait_ns;
+    uint64_t write_wait_ns;
+    uint64_t sync_wait_ns;
+};
+
+struct iostat_metrics {
+    uint64_t alloc;
+    uint64_t free;
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t sync_ops;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+    uint64_t read_wait_ns;
+    uint64_t write_wait_ns;
+    uint64_t sync_wait_ns;
+    uint32_t act_r;
+    uint32_t act_w;
+    uint32_t que_r;
+    uint32_t que_w;
+};
+
+static uint64_t iostat_delta64(uint64_t cur, uint64_t prev)
+{
+    return cur >= prev ? cur - prev : cur;
+}
+
+static void iostat_metrics_add(struct iostat_metrics *dst, const struct iostat_metrics *src)
+{
+    dst->alloc = status_add_sat(dst->alloc, src->alloc);
+    dst->free = status_add_sat(dst->free, src->free);
+    dst->read_ops += src->read_ops;
+    dst->write_ops += src->write_ops;
+    dst->sync_ops += src->sync_ops;
+    dst->read_bytes += src->read_bytes;
+    dst->write_bytes += src->write_bytes;
+    dst->read_wait_ns += src->read_wait_ns;
+    dst->write_wait_ns += src->write_wait_ns;
+    dst->sync_wait_ns += src->sync_wait_ns;
+    dst->act_r += src->act_r;
+    dst->act_w += src->act_w;
+    dst->que_r += src->que_r;
+    dst->que_w += src->que_w;
+}
+
+static void iostat_fmt_bytes(uint64_t v, int parsable, char *buf, size_t cap)
+{
+    if (parsable) {
+        snprintf(buf, cap, "%" PRIu64, v);
+        return;
+    }
+    static const char u[] = {'B', 'K', 'M', 'G', 'T', 'P'};
+    double d = (double)v;
+    int i = 0;
+    while (d >= 1024.0 && i < 5) {
+        d /= 1024.0;
+        i++;
+    }
+    if (i == 0)
+        snprintf(buf, cap, "%" PRIu64, v);
+    else if (d >= 100.0)
+        snprintf(buf, cap, "%.0f%c", d, u[i]);
+    else if (d >= 10.0)
+        snprintf(buf, cap, "%.1f%c", d, u[i]);
+    else
+        snprintf(buf, cap, "%.2f%c", d, u[i]);
+}
+
+static void iostat_fmt_rate_bytes(double bps, int parsable, char *buf, size_t cap)
+{
+    if (parsable) {
+        snprintf(buf, cap, "%.0f", bps);
+        return;
+    }
+    iostat_fmt_bytes(bps > 0.5 ? (uint64_t)(bps + 0.5) : 0u, 0, buf, cap);
+}
+
+static void iostat_fmt_ops(double ops, int parsable, char *buf, size_t cap)
+{
+    if (parsable) {
+        if (ops == (double)(uint64_t)ops)
+            snprintf(buf, cap, "%" PRIu64, (uint64_t)ops);
+        else
+            snprintf(buf, cap, "%.2f", ops);
+        return;
+    }
+    if (ops < 0.05) {
+        snprintf(buf, cap, "0");
+        return;
+    }
+    if (ops >= 1000000.0)
+        snprintf(buf, cap, "%.2fM", ops / 1000000.0);
+    else if (ops >= 1000.0)
+        snprintf(buf, cap, "%.1fK", ops / 1000.0);
+    else if (ops >= 10.0 || ops == (double)(uint64_t)ops)
+        snprintf(buf, cap, "%.0f", ops);
+    else
+        snprintf(buf, cap, "%.1f", ops);
+}
+
+static void iostat_fmt_wait(uint64_t wait_ns, uint64_t ops, int parsable, char *buf, size_t cap)
+{
+    if (ops == 0) {
+        snprintf(buf, cap, "%s", parsable ? "0" : "-");
+        return;
+    }
+    double ns = (double)wait_ns / (double)ops;
+    if (parsable) {
+        snprintf(buf, cap, "%.1f", ns / 1000.0);
+        return;
+    }
+    if (ns < 1000.0)
+        snprintf(buf, cap, "%.0fns", ns);
+    else if (ns < 1000000.0) {
+        double us = ns / 1000.0;
+        snprintf(buf, cap, us >= 100.0 ? "%.0fus" : "%.1fus", us);
+    } else if (ns < 1000000000.0) {
+        double ms = ns / 1000000.0;
+        snprintf(buf, cap, ms >= 100.0 ? "%.0fms" : "%.2fms", ms);
+    } else {
+        snprintf(buf, cap, "%.2fs", ns / 1000000000.0);
+    }
+}
+
+static void iostat_print_row(const char *label, const struct iostat_metrics *m, int is_delta, double dt, int show_lat,
+                             int show_q, int parsable)
+{
+    double div = is_delta && dt > 0.0 ? dt : 1.0;
+    char sa[24], sf[24], sro[24], swo[24], srb[24], swb[24];
+    iostat_fmt_bytes(m->alloc, parsable, sa, sizeof sa);
+    iostat_fmt_bytes(m->free, parsable, sf, sizeof sf);
+    iostat_fmt_ops((double)m->read_ops / div, parsable, sro, sizeof sro);
+    iostat_fmt_ops((double)m->write_ops / div, parsable, swo, sizeof swo);
+    iostat_fmt_rate_bytes((double)m->read_bytes / div, parsable, srb, sizeof srb);
+    iostat_fmt_rate_bytes((double)m->write_bytes / div, parsable, swb, sizeof swb);
+    printf("%-22s %7s %7s %7s %7s %7s %7s", label, sa, sf, sro, swo, srb, swb);
+    if (show_lat) {
+        char srw[24], sww[24], ssw[24];
+        iostat_fmt_wait(m->read_wait_ns, m->read_ops, parsable, srw, sizeof srw);
+        iostat_fmt_wait(m->write_wait_ns, m->write_ops, parsable, sww, sizeof sww);
+        iostat_fmt_wait(m->sync_wait_ns, m->sync_ops, parsable, ssw, sizeof ssw);
+        printf("  %7s %7s %7s", srw, sww, ssw);
+    }
+    if (show_q)
+        printf("  %5" PRIu32 " %5" PRIu32 " %5" PRIu32 " %5" PRIu32, m->act_r, m->act_w, m->que_r, m->que_w);
+    putchar('\n');
+}
+
+static void iostat_print_header(int show_lat, int show_q)
+{
+    printf("%-22s %15s %15s %15s", "", "capacity", "operations", "bandwidth");
+    if (show_lat)
+        printf("  %23s", "latency (avg)");
+    if (show_q)
+        printf("  %23s", "queue");
+    putchar('\n');
+    printf("%-22s %7s %7s %7s %7s %7s %7s", "target", "alloc", "free", "read", "write", "read", "write");
+    if (show_lat)
+        printf("  %7s %7s %7s", "r_wait", "w_wait", "s_wait");
+    if (show_q)
+        printf("  %5s %5s %5s %5s", "act_r", "act_w", "que_r", "que_w");
+    putchar('\n');
+    printf("%-22s %7s %7s %7s %7s %7s %7s", "----------------------", "-------", "-------", "-------", "-------",
+           "-------", "-------");
+    if (show_lat)
+        printf("  %7s %7s %7s", "-------", "-------", "-------");
+    if (show_q)
+        printf("  %5s %5s %5s %5s", "-----", "-----", "-----", "-----");
+    putchar('\n');
+}
+
+static void iostat_json_metrics(const struct iostat_metrics *m, int is_delta, double dt)
+{
+    double div = is_delta && dt > 0.0 ? dt : 1.0;
+    double rw_us = m->read_ops ? ((double)m->read_wait_ns / (double)m->read_ops) / 1000.0 : 0.0;
+    double ww_us = m->write_ops ? ((double)m->write_wait_ns / (double)m->write_ops) / 1000.0 : 0.0;
+    double sw_us = m->sync_ops ? ((double)m->sync_wait_ns / (double)m->sync_ops) / 1000.0 : 0.0;
+    printf("\"alloc_bytes\":%" PRIu64 ",\"free_bytes\":%" PRIu64 ",\"read_ops\":%.2f,\"write_ops\":%.2f"
+           ",\"sync_ops\":%.2f,\"read_bytes\":%.2f,\"write_bytes\":%.2f"
+           ",\"read_wait_us\":%.2f,\"write_wait_us\":%.2f,\"sync_wait_us\":%.2f"
+           ",\"active_reads\":%" PRIu32 ",\"active_writes\":%" PRIu32 ",\"queued_reads\":%" PRIu32
+           ",\"queued_writes\":%" PRIu32,
+           m->alloc, m->free, (double)m->read_ops / div, (double)m->write_ops / div, (double)m->sync_ops / div,
+           (double)m->read_bytes / div, (double)m->write_bytes / div, rw_us, ww_us, sw_us, m->act_r, m->act_w,
+           m->que_r, m->que_w);
+}
+
+static uint64_t iostat_mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static const struct meta_member *iostat_find_member(const struct meta_state *m, uint32_t id)
+{
+    for (uint32_t i = 0; i < m->nmembers; i++)
+        if (m->members[i].id == id)
+            return &m->members[i];
+    return NULL;
+}
+
+static const struct iostat_prev_ent *iostat_prev_find(const struct iostat_prev_ent *prev, size_t nprev, uint32_t node,
+                                                      const uint8_t sid[16])
+{
+    for (size_t i = 0; i < nprev; i++)
+        if (prev[i].node == node && memcmp(prev[i].store_id, sid, 16) == 0)
+            return &prev[i];
+    return NULL;
+}
+
+static int enc_iostat(struct cl_ctx *ctx, uint8_t *req, size_t cap, size_t *rlen)
+{
+    (void)req;
+    (void)cap;
+    (void)rlen;
+    int argc = ctx->raw_argc;
+    char **argv = ctx->raw_argv;
+    const char *secret_file = NULL;
+    int verbose = 0, show_lat = 0, show_q = 0, parsable = 0, json = 0;
+    int have_node_filter = 0;
+    uint32_t node_filter = 0;
+    const char *pos[4] = {0};
+    int npos = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            fputs(help_iostat, stdout);
+            return 0;
+        } else if (!strcmp(argv[i], "--secret-file")) {
+            if (i + 1 >= argc)
+                return fputs(help_iostat, stderr), 2;
+            secret_file = argv[++i];
+        } else if (!strcmp(argv[i], "--verbose")) {
+            verbose = 1;
+        } else if (!strcmp(argv[i], "--latency")) {
+            show_lat = 1;
+        } else if (!strcmp(argv[i], "--queue")) {
+            show_q = 1;
+        } else if (!strcmp(argv[i], "--parsable")) {
+            parsable = 1;
+        } else if (!strcmp(argv[i], "--json")) {
+            json = 1;
+        } else if (!strcmp(argv[i], "--node")) {
+            if (i + 1 >= argc)
+                return fputs(help_iostat, stderr), 2;
+            if (num("NODE", argv[++i], &node_filter) != 0)
+                return 2;
+            have_node_filter = 1;
+        } else if (argv[i][0] == '-' && argv[i][1] != '-' && argv[i][1] != '\0') {
+            for (const char *f = argv[i] + 1; *f; f++) {
+                if (*f == 'v')
+                    verbose = 1;
+                else if (*f == 'l')
+                    show_lat = 1;
+                else if (*f == 'q')
+                    show_q = 1;
+                else if (*f == 'p')
+                    parsable = 1;
+                else {
+                    fprintf(stderr, "tsdb cluster iostat: unknown option '-%c'\n", *f);
+                    return 2;
+                }
+            }
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "tsdb cluster iostat: unknown option '%s'\n", argv[i]);
+            return 2;
+        } else {
+            if (npos >= 3)
+                return fputs(help_iostat, stderr), 2;
+            pos[npos++] = argv[i];
+        }
+    }
+
+    if (npos < 1) {
+        fputs(help_iostat, stderr);
+        return 2;
+    }
+    if (!secret_file) {
+        fprintf(stderr, "tsdb cluster iostat: --secret-file is required\n");
+        return 2;
+    }
+
+    double interval_s = 0.0;
+    int have_interval = 0;
+    uint64_t count = 1;
+    int infinite = 0;
+
+    if (npos >= 2) {
+        char *ep = NULL;
+        errno = 0;
+        interval_s = strtod(pos[1], &ep);
+        if (errno != 0 || !ep || *ep != '\0' || !(interval_s > 0.0) || interval_s > 86400.0) {
+            fprintf(stderr, "tsdb cluster iostat: invalid INTERVAL '%s' (must be > 0 and <= 86400)\n", pos[1]);
+            return 2;
+        }
+        have_interval = 1;
+        infinite = 1;
+    }
+    if (npos >= 3) {
+        char *ep = NULL;
+        errno = 0;
+        unsigned long long cv = strtoull(pos[2], &ep, 10);
+        if (errno != 0 || !ep || *ep != '\0' || cv == 0 || pos[2][0] == '-') {
+            fprintf(stderr, "tsdb cluster iostat: invalid COUNT '%s' (must be >= 1)\n", pos[2]);
+            return 2;
+        }
+        count = (uint64_t)cv;
+        infinite = 0;
+    }
+
+    uint8_t secret[CLUSTER_SECRET_MAX];
+    size_t slen = 0;
+    char err[1024];
+    if (cluster_read_secret(secret_file, secret, sizeof secret, &slen, err, sizeof err) != 0) {
+        fprintf(stderr, "tsdb cluster iostat: %s\n", err);
+        return 1;
+    }
+
+    char target[META_ADDR_MAX + 1];
+    snprintf(target, sizeof target, "%s", pos[0]);
+
+    struct sigaction sa, old_int, old_term;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = iostat_on_sig;
+    g_iostat_stop = 0;
+    sigaction(SIGINT, &sa, &old_int);
+    sigaction(SIGTERM, &sa, &old_term);
+
+    struct iostat_prev_ent *prev = NULL;
+    size_t nprev = 0;
+    uint64_t prev_ns = 0;
+    int ret = 0;
+
+    for (uint64_t sample = 0; (infinite || sample < count) && !g_iostat_stop; sample++) {
+        if (sample > 0 && have_interval) {
+            uint64_t target_ns = prev_ns + (uint64_t)(interval_s * 1e9);
+            for (;;) {
+                if (g_iostat_stop)
+                    break;
+                uint64_t now = iostat_mono_ns();
+                if (now >= target_ns)
+                    break;
+                uint64_t rem = target_ns - now;
+                struct timespec sl = {
+                    .tv_sec = (time_t)(rem / 1000000000ull),
+                    .tv_nsec = (long)(rem % 1000000000ull),
+                };
+                if (sl.tv_sec > 0 || sl.tv_nsec > 100000000L) {
+                    sl.tv_sec = 0;
+                    sl.tv_nsec = 100000000L;
+                }
+                nanosleep(&sl, NULL);
+            }
+            if (g_iostat_stop)
+                break;
+        }
+
+        uint8_t *reply = NULL;
+        size_t rlen_rep = 0;
+        int rc = 0;
+        int adm_rc = cluster_admin(target, secret, slen, CLUSTER_OP_STATUS, NULL, 0, 15000, &rc, &reply, &rlen_rep, err,
+                                   sizeof err);
+        if (adm_rc != 0) {
+            if (g_iostat_stop)
+                break;
+            fprintf(stderr, "tsdb cluster iostat: %s\n", err);
+            ret = 1;
+            break;
+        }
+        if (rc != 0) {
+            fprintf(stderr, "tsdb cluster iostat: %s\n", cluster_strerror(rc));
+            free(reply);
+            ret = 1;
+            break;
+        }
+        struct cluster_status st;
+        if (cluster_status_parse(reply, rlen_rep, &st) != 0) {
+            fprintf(stderr, "tsdb cluster iostat: malformed status reply\n");
+            free(reply);
+            ret = 1;
+            break;
+        }
+        struct meta_state m;
+        meta_init(&m);
+        int have_meta = (st.image && st.image_len > 0 && meta_snapshot_decode(&m, st.image, st.image_len) == META_OK);
+        /* If we contacted a non-voter watcher and know the Raft leader, follow once to get cluster-wide heartbeats. */
+        if (sample == 0 && st.mode == CLUSTER_MODE_WATCH && have_meta && st.leader != 0) {
+            const struct meta_member *lm = iostat_find_member(&m, st.leader);
+            if (lm && lm->peer[0] && strcmp(lm->peer, target) != 0) {
+                snprintf(target, sizeof target, "%s", lm->peer);
+                meta_free(&m);
+                cluster_status_free(&st);
+                free(reply);
+                reply = NULL;
+                rlen_rep = 0;
+                adm_rc = cluster_admin(target, secret, slen, CLUSTER_OP_STATUS, NULL, 0, 15000, &rc, &reply, &rlen_rep,
+                                       err, sizeof err);
+                int prc = (adm_rc == 0 && rc == 0) ? cluster_status_parse(reply, rlen_rep, &st) : -1;
+                if (adm_rc != 0 || rc != 0 || prc != 0) {
+                    if (adm_rc == 0 && rc == 0 && prc != 0)
+                        cluster_status_free(&st);
+                    free(reply);
+                    reply = NULL;
+                    if (adm_rc != 0 && g_iostat_stop)
+                        break;
+                    fprintf(stderr, "tsdb cluster iostat: leader %s: %s\n", target,
+                            adm_rc != 0 ? err : (rc != 0 ? cluster_strerror(rc) : "malformed status reply"));
+                    ret = 1;
+                    break;
+                }
+                meta_init(&m);
+                have_meta = (st.image && st.image_len > 0 && meta_snapshot_decode(&m, st.image, st.image_len) == META_OK);
+            }
+        }
+
+        uint64_t cur_ns = iostat_mono_ns();
+        double dt = (sample > 0 && cur_ns > prev_ns) ? (double)(cur_ns - prev_ns) / 1e9 : 0.0;
+        if (sample > 0 && dt < 0.001)
+            dt = 0.001;
+        int is_delta = sample > 0 ? 1 : 0;
+
+        struct cl_disk_summary ds;
+        collect_disks(&st, &m, have_meta, &ds);
+
+        /* Compute per-disk metrics (cumulative on sample 0, interval delta on subsequent samples). */
+        struct iostat_metrics *dm = ds.nitems ? calloc(ds.nitems, sizeof *dm) : NULL;
+        struct iostat_prev_ent *next_prev = ds.nitems ? calloc(ds.nitems, sizeof *next_prev) : NULL;
+        struct iostat_metrics cl_agg;
+        memset(&cl_agg, 0, sizeof cl_agg);
+
+        /* Collect unique sorted node IDs present in metadata or disk items. */
+        uint32_t *nids = NULL;
+        size_t nnids = 0, cap_nids = 0;
+        if (have_meta) {
+            for (uint32_t i = 0; i < m.nmembers; i++) {
+                uint32_t id = m.members[i].id;
+                if (have_node_filter && id != node_filter)
+                    continue;
+                if (m.members[i].ndisks == 0 && !(m.members[i].flags & META_MF_VOLUMES_OK))
+                    continue;
+                if (nnids == cap_nids) {
+                    size_t nc = cap_nids ? cap_nids * 2 : 16;
+                    uint32_t *nn = realloc(nids, nc * sizeof *nn);
+                    if (!nn)
+                        break;
+                    nids = nn;
+                    cap_nids = nc;
+                }
+                nids[nnids++] = id;
+            }
+        }
+        for (size_t i = 0; i < ds.nitems; i++) {
+            uint32_t id = ds.items[i].node;
+            if (have_node_filter && id != node_filter)
+                continue;
+            int exists = 0;
+            for (size_t j = 0; j < nnids; j++)
+                if (nids[j] == id) {
+                    exists = 1;
+                    break;
+                }
+            if (!exists) {
+                if (nnids == cap_nids) {
+                    size_t nc = cap_nids ? cap_nids * 2 : 16;
+                    uint32_t *nn = realloc(nids, nc * sizeof *nn);
+                    if (!nn)
+                        break;
+                    nids = nn;
+                    cap_nids = nc;
+                }
+                nids[nnids++] = id;
+            }
+        }
+        for (size_t a = 1; a < nnids; a++) {
+            uint32_t k = nids[a];
+            size_t b = a;
+            while (b > 0 && nids[b - 1] > k) {
+                nids[b] = nids[b - 1];
+                b--;
+            }
+            nids[b] = k;
+        }
+
+        for (size_t i = 0; i < ds.nitems; i++) {
+            const struct cl_disk_item *it = &ds.items[i];
+            if (next_prev) {
+                next_prev[i].node = it->node;
+                memcpy(next_prev[i].store_id, it->store_id, 16);
+                next_prev[i].read_ops = it->read_ops;
+                next_prev[i].write_ops = it->write_ops;
+                next_prev[i].sync_ops = it->sync_ops;
+                next_prev[i].read_bytes = it->read_bytes;
+                next_prev[i].write_bytes = it->write_bytes;
+                next_prev[i].read_wait_ns = it->read_wait_ns;
+                next_prev[i].write_wait_ns = it->write_wait_ns;
+                next_prev[i].sync_wait_ns = it->sync_wait_ns;
+            }
+            if (!dm)
+                continue;
+            uint64_t alloc = it->have_usage ? status_add_sat(it->young_bytes, it->chunk_bytes) : 0;
+            uint64_t free_b = it->size_bytes > alloc ? it->size_bytes - alloc : 0;
+            dm[i].alloc = alloc;
+            dm[i].free = free_b;
+            dm[i].act_r = it->active_reads;
+            dm[i].act_w = it->active_writes;
+            dm[i].que_r = it->queued_reads;
+            dm[i].que_w = it->queued_writes;
+            const struct iostat_prev_ent *p = is_delta ? iostat_prev_find(prev, nprev, it->node, it->store_id) : NULL;
+            if (p) {
+                dm[i].read_ops = iostat_delta64(it->read_ops, p->read_ops);
+                dm[i].write_ops = iostat_delta64(it->write_ops, p->write_ops);
+                dm[i].sync_ops = iostat_delta64(it->sync_ops, p->sync_ops);
+                dm[i].read_bytes = iostat_delta64(it->read_bytes, p->read_bytes);
+                dm[i].write_bytes = iostat_delta64(it->write_bytes, p->write_bytes);
+                dm[i].read_wait_ns = iostat_delta64(it->read_wait_ns, p->read_wait_ns);
+                dm[i].write_wait_ns = iostat_delta64(it->write_wait_ns, p->write_wait_ns);
+                dm[i].sync_wait_ns = iostat_delta64(it->sync_wait_ns, p->sync_wait_ns);
+            } else if (!is_delta) {
+                dm[i].read_ops = it->read_ops;
+                dm[i].write_ops = it->write_ops;
+                dm[i].sync_ops = it->sync_ops;
+                dm[i].read_bytes = it->read_bytes;
+                dm[i].write_bytes = it->write_bytes;
+                dm[i].read_wait_ns = it->read_wait_ns;
+                dm[i].write_wait_ns = it->write_wait_ns;
+                dm[i].sync_wait_ns = it->sync_wait_ns;
+            }
+            if (!have_node_filter || it->node == node_filter)
+                iostat_metrics_add(&cl_agg, &dm[i]);
+        }
+
+        if (json) {
+            printf("{\"sample\":%" PRIu64 ",\"mode\":\"%s\",\"interval_s\":%.3f,\"wall_ms\":%" PRIu64 ",\"cluster\":{",
+                   sample, is_delta ? "interval" : "cumulative", is_delta ? dt : 0.0, st.wall_ms);
+            iostat_json_metrics(&cl_agg, is_delta, dt);
+            fputs("},\"nodes\":[", stdout);
+            for (size_t ni = 0; ni < nnids; ni++) {
+                uint32_t nid = nids[ni];
+                const struct meta_member *mb = have_meta ? iostat_find_member(&m, nid) : NULL;
+                const char *rname = mb ? (!(mb->flags & META_MF_VOLUMES_OK) ? "coordinator" : meta_role_name(mb->role))
+                                       : "unknown";
+                const char *sname = mb ? meta_member_state_name(mb->state) : "unknown";
+                struct iostat_metrics nagg;
+                memset(&nagg, 0, sizeof nagg);
+                for (size_t i = 0; i < ds.nitems && dm; i++)
+                    if (ds.items[i].node == nid)
+                        iostat_metrics_add(&nagg, &dm[i]);
+                printf("%s{\"id\":%" PRIu32 ",\"role\":\"%s\",\"state\":\"%s\",", ni ? "," : "", nid, rname, sname);
+                iostat_json_metrics(&nagg, is_delta, dt);
+                fputs(",\"disks\":[", stdout);
+                int nd_out = 0;
+                for (size_t i = 0; i < ds.nitems && dm; i++) {
+                    const struct cl_disk_item *it = &ds.items[i];
+                    if (it->node != nid)
+                        continue;
+                    char sid[33];
+                    hex16(it->store_id, sid);
+                    const char *ustr = (it->uses == (META_DISK_USE_LOG | META_DISK_USE_CHUNK))
+                                           ? "log+chunk"
+                                           : (it->uses & META_DISK_USE_CHUNK) ? "chunk" : "log";
+                    printf("%s{\"store_id\":\"%s\",\"class\":\"%s\",\"uses\":\"%s\",\"state\":\"%s\","
+                           "\"have_iostat\":%s,",
+                           nd_out++ ? "," : "", sid, meta_disk_class_name(it->disk_class), ustr,
+                           meta_store_state_name(it->state), it->have_iostat ? "true" : "false");
+                    iostat_json_metrics(&dm[i], is_delta, dt);
+                    putchar('}');
+                }
+                fputs("]}", stdout);
+            }
+            puts("]}");
+        } else {
+            if (sample > 0)
+                putchar('\n');
+            if (sample == 0 || verbose)
+                iostat_print_header(show_lat, show_q);
+            iostat_print_row(have_node_filter ? "selected" : "cluster", &cl_agg, is_delta, dt, show_lat, show_q,
+                             parsable);
+            for (size_t ni = 0; ni < nnids; ni++) {
+                uint32_t nid = nids[ni];
+                const struct meta_member *mb = have_meta ? iostat_find_member(&m, nid) : NULL;
+                const char *rname = mb ? (!(mb->flags & META_MF_VOLUMES_OK) ? "coord" : meta_role_name(mb->role))
+                                       : "node";
+                struct iostat_metrics nagg;
+                memset(&nagg, 0, sizeof nagg);
+                for (size_t i = 0; i < ds.nitems && dm; i++)
+                    if (ds.items[i].node == nid)
+                        iostat_metrics_add(&nagg, &dm[i]);
+                char nlbl[40];
+                snprintf(nlbl, sizeof nlbl, "  node %" PRIu32 " (%s)", nid, rname);
+                iostat_print_row(nlbl, &nagg, is_delta, dt, show_lat, show_q, parsable);
+                if (verbose) {
+                    int cls_idx[META_DISK_CLASS_LAST + 1] = {0};
+                    for (size_t i = 0; i < ds.nitems && dm; i++) {
+                        const struct cl_disk_item *it = &ds.items[i];
+                        if (it->node != nid)
+                            continue;
+                        char sid[33];
+                        hex16(it->store_id, sid);
+                        int dc = it->disk_class <= META_DISK_CLASS_LAST ? it->disk_class : 0;
+                        int idx = cls_idx[dc]++;
+                        char dlbl[40];
+                        snprintf(dlbl, sizeof dlbl, "    %s%d [%.8s]", meta_disk_class_name(it->disk_class), idx, sid);
+                        iostat_print_row(dlbl, &dm[i], is_delta, dt, show_lat, show_q, parsable);
+                    }
+                }
+            }
+        }
+        fflush(stdout);
+
+        free(prev);
+        prev = next_prev;
+        nprev = next_prev ? ds.nitems : 0;
+        prev_ns = cur_ns;
+
+        free(nids);
+        free(dm);
+        disk_summary_free(&ds);
+        meta_free(&m);
+        cluster_status_free(&st);
+        free(reply);
+    }
+
+    free(prev);
+    sigaction(SIGINT, &old_int, NULL);
+    sigaction(SIGTERM, &old_term, NULL);
+    return ret;
+}
+
 /* ---- the verb table: longest word prefixes first (or matched by best nwords) ---- */
 
 static const struct cl_verb cl_verbs[] = {
@@ -6775,6 +7488,7 @@ static const struct cl_verb cl_verbs[] = {
      help_status_volume},
     {{"status", "disks", NULL}, 2, 1, 1, 0, CLUSTER_OP_STATUS, 30000, parse_flag_status, enc_status_disks, prt_status,
      help_status_disks},
+    {{"iostat", NULL, NULL}, 1, 0, -1, CL_VF_LOCAL | CL_VF_RAW_ARGS, 0, 0, NULL, enc_iostat, NULL, help_iostat},
     {{"status", NULL, NULL}, 1, 1, 1, 0, CLUSTER_OP_STATUS, 30000, parse_flag_status_summary, enc_status_summary,
      prt_status, help_status},
     {{"settings", "show", NULL}, 2, 1, 1, 0, CLUSTER_OP_STATUS, 30000, parse_flag_status, enc_settings_show,

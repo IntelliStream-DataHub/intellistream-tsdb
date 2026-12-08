@@ -233,6 +233,14 @@ static const struct disk_fill_snap *local_find_usage(const struct disk_fill_snap
     return NULL;
 }
 
+static const struct disk_iostat *local_find_iostat(const struct disk_iostat *li, int n, const uint8_t sid[16])
+{
+    for (int i = 0; i < n; i++)
+        if (memcmp(li[i].store_id, sid, 16) == 0)
+            return &li[i];
+    return NULL;
+}
+
 static const metrics_margin *margin_find(const metrics_margin *mg, size_t nm, uint32_t vol)
 {
     for (size_t i = 0; i < nm; i++)
@@ -278,11 +286,25 @@ struct ui_disk_view {
     uint8_t dev_flags;
     char path[PATH_MAX];
     int probe_state; /* -1: unknown */
+    uint8_t have_iostat;
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t sync_ops;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+    uint64_t read_wait_ns;
+    uint64_t write_wait_ns;
+    uint64_t sync_wait_ns;
+    uint32_t active_reads;
+    uint32_t active_writes;
+    uint32_t queued_reads;
+    uint32_t queued_writes;
 };
 
 static uint32_t collect_member_disks(const struct cluster_copy_member *m, const struct cluster_ui_member_hb *hm,
                                      bool is_self, const struct disk_info *local_disks, int nlocal_disks,
                                      const struct disk_fill_snap *local_usage, int nlocal_usage,
+                                     const struct disk_iostat *local_iostat, int nlocal_iostat,
                                      struct ui_disk_view *out, uint32_t cap)
 {
     uint32_t nd = 0;
@@ -368,6 +390,21 @@ static uint32_t collect_member_disks(const struct cluster_copy_member *m, const 
             v->retained_bytes = hd->retained_bytes;
             v->retired_bytes = hd->retired_bytes;
             v->index_bytes = hd->index_bytes;
+            if (hd->have_iostat) {
+                v->have_iostat = 1;
+                v->read_ops = hd->read_ops;
+                v->write_ops = hd->write_ops;
+                v->sync_ops = hd->sync_ops;
+                v->read_bytes = hd->read_bytes;
+                v->write_bytes = hd->write_bytes;
+                v->read_wait_ns = hd->read_wait_ns;
+                v->write_wait_ns = hd->write_wait_ns;
+                v->sync_wait_ns = hd->sync_wait_ns;
+                v->active_reads = hd->active_reads;
+                v->active_writes = hd->active_writes;
+                v->queued_reads = hd->queued_reads;
+                v->queued_writes = hd->queued_writes;
+            }
         }
         if (is_self) {
             const struct disk_info *ld = local_find_disk(local_disks, nlocal_disks, v->store_id);
@@ -399,6 +436,22 @@ static uint32_t collect_member_disks(const struct cluster_copy_member *m, const 
                 v->retained_bytes = lu->retained_bytes;
                 v->retired_bytes = lu->retired_bytes;
                 v->index_bytes = lu->index_bytes;
+            }
+            const struct disk_iostat *li = local_find_iostat(local_iostat, nlocal_iostat, v->store_id);
+            if (li) {
+                v->have_iostat = 1;
+                v->read_ops = li->read_ops;
+                v->write_ops = li->write_ops;
+                v->sync_ops = li->sync_ops;
+                v->read_bytes = li->read_bytes;
+                v->write_bytes = li->write_bytes;
+                v->read_wait_ns = li->read_wait_ns;
+                v->write_wait_ns = li->write_wait_ns;
+                v->sync_wait_ns = li->sync_wait_ns;
+                v->active_reads = li->active_reads;
+                v->active_writes = li->active_writes;
+                v->queued_reads = li->queued_reads;
+                v->queued_writes = li->queued_writes;
             }
             tsdb_domain_info di;
             if (disk_probe_info_by_store(v->store_id, &di) == 0)
@@ -456,10 +509,12 @@ char *cluster_ui_render_json(size_t *len_out)
 
     struct disk_info *local_disks = calloc(DISKS_MAX, sizeof *local_disks);
     struct disk_fill_snap *local_usage = calloc(DISKS_MAX, sizeof *local_usage);
+    struct disk_iostat *local_iostat = calloc(DISKS_MAX, sizeof *local_iostat);
     struct ui_disk_view *dviews = calloc(DISKS_MAX, sizeof *dviews);
-    if (!local_disks || !local_usage || !dviews) {
+    if (!local_disks || !local_usage || !local_iostat || !dviews) {
         free(local_disks);
         free(local_usage);
+        free(local_iostat);
         free(dviews);
         cluster_ui_hb_free(hb);
         cluster_copy_put(cp);
@@ -467,6 +522,7 @@ char *cluster_ui_render_json(size_t *len_out)
     }
     int nlocal_disks = disks_list(local_disks, DISKS_MAX);
     int nlocal_usage = disks_usage_snapshot(local_usage, DISKS_MAX);
+    int nlocal_iostat = disks_iostat_snapshot(local_iostat, DISKS_MAX);
 
     metrics_margin *mg = NULL;
     size_t nm = 0;
@@ -555,7 +611,7 @@ char *cluster_ui_render_json(size_t *len_out)
                                 m->id, hm->class_mismatches);
             }
             uint32_t nd = collect_member_disks(m, hm, m->id == self_id, local_disks, nlocal_disks, local_usage,
-                                               nlocal_usage, dviews, DISKS_MAX);
+                                               nlocal_usage, local_iostat, nlocal_iostat, dviews, DISKS_MAX);
             for (uint32_t d = 0; d < nd; d++) {
                 const struct ui_disk_view *dv = &dviews[d];
                 char sid[33];
@@ -634,7 +690,10 @@ char *cluster_ui_render_json(size_t *len_out)
 
     /* ---- Render JSON ---- */
     jsb b = {0};
-    time_t now_t = time(NULL);
+    struct timespec now_ts;
+    clock_gettime(CLOCK_REALTIME, &now_ts);
+    time_t now_t = now_ts.tv_sec;
+    uint64_t ts_ms = (uint64_t)now_ts.tv_sec * 1000ull + (uint64_t)now_ts.tv_nsec / 1000000ull;
     uint64_t uptime_s = (g_ui_cfg.start_time > 0 && now_t >= g_ui_cfg.start_time) ? (uint64_t)(now_t - g_ui_cfg.start_time) : 0;
 
     jsb_lit(&b, "{\"cluster\":{");
@@ -672,14 +731,14 @@ char *cluster_ui_render_json(size_t *len_out)
     jsb_add(&b, "],\"settings\":{\"young_warn_pct\":%" PRIu32 ",\"young_move_pct\":%" PRIu32
                 ",\"young_high_pct\":%" PRIu32 ",\"disk_stall_s\":%" PRIu32 ",\"rebuild_mb_s\":%" PRIu32
                 ",\"balance_mb_s\":%" PRIu32 ",\"scrub_days\":%" PRIu32 ",\"log_on_hdd\":%s},"
-                "\"uptime_s\":%" PRIu64 ",\"builds_mixed\":%s}",
+                "\"uptime_s\":%" PRIu64 ",\"ts_ms\":%" PRIu64 ",\"builds_mixed\":%s}",
             warn_pct, move_pct, high_pct,
             cp ? cp->disk_stall_s : 10u,
             cp ? cp->rebuild_mb_s : 200u,
             cp ? cp->balance_mb_s : 0u,
             cp ? cp->scrub_days : 14u,
             (cp && cp->log_on_hdd) ? "true" : "false",
-            uptime_s, builds_mixed ? "true" : "false");
+            uptime_s, ts_ms, builds_mixed ? "true" : "false");
 
     /* ---- nodes[] ---- */
     jsb_lit(&b, ",\"nodes\":[");
@@ -731,7 +790,7 @@ char *cluster_ui_render_json(size_t *len_out)
 
         bool is_self = (m->id == self_id);
         uint32_t nd = collect_member_disks(m, hm, is_self, local_disks, nlocal_disks, local_usage, nlocal_usage,
-                                           dviews, DISKS_MAX);
+                                           local_iostat, nlocal_iostat, dviews, DISKS_MAX);
         for (uint32_t d = 0; d < nd; d++) {
             const struct ui_disk_view *dv = &dviews[d];
             char sid[33];
@@ -757,6 +816,18 @@ char *cluster_ui_render_json(size_t *len_out)
             jsb_str(&b, dv->path);
             jsb_lit(&b, ",\"probe\":");
             jsb_str(&b, probe_state_name(dv->probe_state));
+            if (dv->have_iostat) {
+                jsb_add(&b,
+                        ",\"iostat\":{\"read_ops\":%" PRIu64 ",\"write_ops\":%" PRIu64 ",\"sync_ops\":%" PRIu64
+                        ",\"read_bytes\":%" PRIu64 ",\"write_bytes\":%" PRIu64 ",\"read_wait_ns\":%" PRIu64
+                        ",\"write_wait_ns\":%" PRIu64 ",\"sync_wait_ns\":%" PRIu64 ",\"active_reads\":%" PRIu32
+                        ",\"active_writes\":%" PRIu32 ",\"queued_reads\":%" PRIu32 ",\"queued_writes\":%" PRIu32 "}",
+                        dv->read_ops, dv->write_ops, dv->sync_ops, dv->read_bytes, dv->write_bytes, dv->read_wait_ns,
+                        dv->write_wait_ns, dv->sync_wait_ns, dv->active_reads, dv->active_writes, dv->queued_reads,
+                        dv->queued_writes);
+            } else {
+                jsb_lit(&b, ",\"iostat\":null");
+            }
             jsb_lit(&b, "}");
         }
         jsb_lit(&b, "]}");
@@ -850,6 +921,7 @@ char *cluster_ui_render_json(size_t *len_out)
 
     free(mg);
     free(dviews);
+    free(local_iostat);
     free(local_usage);
     free(local_disks);
     cluster_ui_hb_free(hb);

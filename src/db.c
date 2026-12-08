@@ -1005,6 +1005,9 @@ static __thread eng *adopt_from;
  * own threads start: they change the parts list (a merge, a flush), which the check reads without a lock. */
 static __thread void (*open_check)(const eng *, void *);
 static __thread void *open_check_arg;
+static __thread uint32_t open_cvol_num;
+
+void eng_set_open_cvol_num_want(uint32_t vol) { open_cvol_num = vol; }
 
 static uint32_t dict_adopt(series_dict *neu, series_dict *old);
 
@@ -1059,6 +1062,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     if (!db)
         return TSDB_ERR_NOMEM;
     memset(db, 0, sizeof *db);
+    db->cvol_num = old_eng ? old_eng->cvol_num : open_cvol_num; /* before any replay/merge/flusher thread starts */
     db->leader_open = leader && eng_test_mutant != MUT_LEADER_SWITCH_UNATTACHED; /* before any of its threads start */
     db->ret_fd = -2; /* retention not opened yet */
     db->cls_fd = -2;

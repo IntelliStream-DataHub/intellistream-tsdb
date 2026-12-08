@@ -3535,6 +3535,7 @@ int tsdb_drop_before(tsdb *t, int64_t ts)
 
 __thread qstats *cur_qstats;
 static __thread tsdb_query_stats last_stats;
+static __thread uint64_t last_young_bytes;
 
 /* One query's statistics. Queries built on others (points on raw, _ex on
  * plain) are counted once, by the outermost call. */
@@ -3586,6 +3587,7 @@ static void qs_end(qrun *r, int type, uint64_t result_rows)
     s->rows = s->rows_decoded + s->rows_from_stats + s->memtable_rows;
     s->bytes = s->rows * (8 + (type >= 0 ? type_width(type) : 4));
     s->bytes_read = atomic_load(&r->q.bytes_read);
+    last_young_bytes = atomic_load(&r->q.young_bytes_read);
     s->parts = atomic_load(&r->q.parts);
     s->granules = atomic_load(&r->q.granules);
     s->granules_from_stats = atomic_load(&r->q.granules_from_stats);
@@ -3609,7 +3611,13 @@ void query_run_end(qrun *r, int type, uint64_t result_rows) { qs_end(r, type, re
 
 void tsdb_last_query_stats(tsdb_query_stats *out) { *out = last_stats; }
 
-void query_stats_forget(void) { memset(&last_stats, 0, sizeof last_stats); }
+uint64_t eng_last_query_young_bytes(void) { return last_young_bytes; }
+
+void query_stats_forget(void)
+{
+    memset(&last_stats, 0, sizeof last_stats);
+    last_young_bytes = 0;
+}
 
 int tsdb_query_totals_get(tsdb *t, tsdb_query_totals *out)
 {
@@ -5180,12 +5188,14 @@ int tsdb_cvol_open(tsdb *t, uint32_t number, const char *dir, bool replica, uint
     eng *e = NULL;
     meta_cluster_open_allow(true);
     tier_want(t->tier, number); /* R7: r7-tier refuses a tier on a cluster volume (D1) */
+    eng_set_open_cvol_num_want(number); /* before any WAL replay, flusher or merge thread starts */
     if (replica) {
         rc = eng_open_replica(dir, &o, floor, &e);
     } else {
         eng_set_open_feed_want(0, NULL); /* a cluster volume has no feed (design-cluster.md 5.3) */
         rc = eng_open_sched(dir, &o, t->sched, &e);
     }
+    eng_set_open_cvol_num_want(0);
     tier_want(NULL, 0);
     meta_cluster_open_allow(false);
     tlist_unref(hold);
@@ -5271,7 +5281,9 @@ int tsdb_cvol_replace(tsdb *t, uint32_t number, int (*fn)(void *ctx, eng **old, 
     /* the engine fn opens (a promotion, a demotion) attaches to the tier as tsdb_cvol_open's does: an ec volume's META
      * says requires=tier, and without the wish its reopen is refused (r8f, test_cluster ecbasic) */
     tier_want(t->tier, number);
+    eng_set_open_cvol_num_want(number);
     int rc = fn(ctx, &o, &neu);
+    eng_set_open_cvol_num_want(0);
     tier_want(NULL, 0);
     meta_cluster_open_allow(false);
     if (o) { /* not closed: the old engine goes on */

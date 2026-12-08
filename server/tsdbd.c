@@ -1461,6 +1461,7 @@ static __thread struct {
     int32_t status;      /* of the last reply frame that was not one series' of many; 0 */
     bool nobody;         /* on an owner: refused before it knew the user, not counted yet */
     bool lat;            /* QUERY_LATEST ran: the sum over its calls into the engine (tsdb_last_query_stats has the last) */
+    uint64_t young_bytes;
     tsdb_query_stats st;
 } req_acc;
 
@@ -2639,6 +2640,7 @@ static void latest_acc(void)
 {
     tsdb_query_stats s, *t = &req_acc.st;
     tsdb_last_query_stats(&s);
+    req_acc.young_bytes += eng_last_query_young_bytes();
     query_stats_forget();
     req_acc.lat = true;
     t->elapsed_s += s.elapsed_s;
@@ -4866,6 +4868,11 @@ static void *worker_main(void *arg)
             tn_count(ts, TN_BYTES_READ, st.bytes_read);
             tn_count(ts, TN_RESULT_ROWS, st.result_rows);
             tn_count(ts, TN_QUERY_US, (uint64_t)(st.elapsed_s * 1e6));
+            if (!fwd_st.on && unav_vol != TSDB_VOL_ANY && cvol_active()) {
+                uint64_t yb = req_acc.lat ? req_acc.young_bytes : eng_last_query_young_bytes();
+                if (yb > 0)
+                    disks_io_vol_read_bytes(unav_vol, yb); /* mmap young bytes only: keep read_ops/read_wait undiluted */
+            }
         }
         if (query_op(r->op)) {
             pthread_mutex_lock(&r->c->lock);
@@ -6242,6 +6249,11 @@ static void fwd_serve(struct fjob *j)
             } else if (req_acc.lat) {
                 tl.st = req_acc.st;
                 tl.flags |= FWDR_T_STATS;
+            }
+            if ((tl.flags & FWDR_T_STATS) && unav_vol != TSDB_VOL_ANY) {
+                uint64_t yb = req_acc.lat ? req_acc.young_bytes : eng_last_query_young_bytes();
+                if (yb > 0)
+                    disks_io_vol_read_bytes(unav_vol, yb); /* mmap young bytes only: keep read_ops/read_wait undiluted */
             }
         }
     }
@@ -8359,6 +8371,25 @@ static void *failwatch_main(void *arg)
     return NULL;
 }
 
+static int tsdbd_eng_io_obs(uint32_t vol, int kind, uint64_t bytes, int64_t val)
+{
+    switch (kind) {
+    case ENG_IO_WRITE:
+        disks_io_vol_write(vol, bytes, val > 0 ? (uint64_t)val : 0);
+        return 0;
+    case ENG_IO_SYNC:
+        disks_io_vol_sync(vol, val > 0 ? (uint64_t)val : 0);
+        return 0;
+    case ENG_IO_ACTIVE_WRITE_BEGIN:
+        return disks_io_vol_depth_enter(vol, DISK_IO_ACTIVE_WRITE);
+    case ENG_IO_ACTIVE_WRITE_END:
+        disks_io_depth_leave((int)val, DISK_IO_ACTIVE_WRITE);
+        return 0;
+    default:
+        return -1;
+    }
+}
+
 static void on_hup(int sig)
 {
     (void)sig;
@@ -10362,6 +10393,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     if (metrics_on || cluster_on) {
         metrics_enable(); /* before any connection: histograms feed /metrics and §8.4 p99 halving */
         eng_set_wal_sync_observer(metrics_wal_sync);
+        if (cluster_on)
+            eng_set_io_observer(tsdbd_eng_io_obs);
     }
     if (metrics_on && (mfd = listen_on(mbind, &metrics_port)) < 0)
         return 1;
@@ -10675,6 +10708,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             if (mfd >= 0 || cluster_on)
                 metrics_stop();
             eng_set_wal_sync_observer(NULL);
+            eng_set_io_observer(NULL);
             scrubd_stop();
             cluster_stop();
             creport_reset();
@@ -10906,6 +10940,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     if (mfd >= 0 || cluster_on)
         metrics_stop(); /* before tsdb_close: it reads the database */
     eng_set_wal_sync_observer(NULL);
+    eng_set_io_observer(NULL);
     if (cluster_on) {
         scrubd_stop();
         dom_disk_shutdown(); /* stop per-disk probes & recovery threads before cluster/cvol/chunksrv close */

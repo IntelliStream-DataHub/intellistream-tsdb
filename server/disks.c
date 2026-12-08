@@ -42,6 +42,10 @@
 #define HBS_DISKS_ENTRY_V1 36u
 #define HBS_DISKS_ENTRY_V2 52u
 #define HBS_DISKS_ENTRY    96u
+#define HBS_IOSTAT_VER     1u
+#define HBS_IOSTAT_HDR     4u
+#define HBS_IOSTAT_ENTRY   96u
+#define DISKS_VOL_CACHE_MAX 65536u
 #define DISK_PEAK_HOURS    168u /* 7 days of hourly young-tier peaks (§15.4) */
 
 struct known_disk {
@@ -135,6 +139,28 @@ static pthread_cond_t g_probe_cv = PTHREAD_COND_INITIALIZER; /* waited on by dis
 static atomic_int g_disks_started; /* fast-path guard so heartbeat/metrics never block on disks_start() I/O */
 static atomic_int g_disks_usage_active;
 static atomic_int g_disks_any_full;
+
+/* Lock-free per-disk ZFS-inspired iostat counters (every atomic is 64-bit so check_atomic_words.py is satisfied
+ * and each disk sits on its own cache lines to avoid false sharing). */
+struct disk_iostat_slot {
+    _Alignas(64) _Atomic uint64_t read_ops;
+    _Atomic uint64_t write_ops;
+    _Atomic uint64_t sync_ops;
+    _Atomic uint64_t read_bytes;
+    _Atomic uint64_t write_bytes;
+    _Atomic uint64_t read_wait_ns;
+    _Atomic uint64_t write_wait_ns;
+    _Atomic uint64_t sync_wait_ns;
+    _Atomic int64_t active_reads;
+    _Atomic int64_t active_writes;
+    _Atomic int64_t queued_reads;
+    _Atomic int64_t queued_writes;
+};
+
+static struct disk_iostat_slot g_iostat[DISKS_MAX];
+static _Atomic int64_t g_chunk_to_disk[DISKS_MAX];
+static _Atomic int64_t g_vol_to_disk[DISKS_VOL_CACHE_MAX];
+static _Atomic int64_t g_primary_log_disk = -1;
 
 static struct {
     int prepared;
@@ -1308,6 +1334,471 @@ static void disks_collect_size(void *ctx, struct creport_sink *sink)
     }
 }
 
+/* ---------------------------------------------------------------- ZFS-inspired per-disk iostat (HBS_IOSTAT=15) */
+
+static void iostat_clear_cumulative_locked(int i)
+{
+    if (i < 0 || i >= DISKS_MAX)
+        return;
+    atomic_store_explicit(&g_iostat[i].read_ops, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].write_ops, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].sync_ops, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].read_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].write_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].read_wait_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].write_wait_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].sync_wait_ns, 0, memory_order_relaxed);
+}
+
+static void iostat_clear_slot_locked(int i)
+{
+    if (i < 0 || i >= DISKS_MAX)
+        return;
+    iostat_clear_cumulative_locked(i);
+    atomic_store_explicit(&g_iostat[i].active_reads, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].active_writes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].queued_reads, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_iostat[i].queued_writes, 0, memory_order_relaxed);
+}
+
+static void iostat_reset_locked(void)
+{
+    atomic_store_explicit(&g_primary_log_disk, -1, memory_order_relaxed);
+    for (int i = 0; i < DISKS_MAX; i++) {
+        atomic_store_explicit(&g_chunk_to_disk[i], -1, memory_order_relaxed);
+        iostat_clear_slot_locked(i);
+    }
+    for (uint32_t v = 0; v < DISKS_VOL_CACHE_MAX; v++)
+        atomic_store_explicit(&g_vol_to_disk[v], -1, memory_order_relaxed);
+}
+
+static void iostat_sync_maps_locked(void)
+{
+    int64_t next_chunk_map[DISKS_MAX];
+    for (int i = 0; i < DISKS_MAX; i++)
+        next_chunk_map[i] = -1;
+    int primary = -1;
+    int first_present = -1;
+    int n = G.ndisks <= DISKS_MAX ? G.ndisks : DISKS_MAX;
+    for (int i = 0; i < n; i++) {
+        const struct disk_entry *d = &G.disks[i];
+        if (d->chunk_slot >= 0 && d->chunk_slot < DISKS_MAX)
+            next_chunk_map[d->chunk_slot] = (int64_t)i;
+        if (d->present && !d->pending_adopt) {
+            if (first_present < 0)
+                first_present = i;
+            if (primary < 0 && (d->uses & META_DISK_USE_LOG))
+                primary = i;
+            if (G.have_primary_id && memcmp(d->meta.store_id, G.primary_id, 16) == 0)
+                primary = i;
+        }
+    }
+    /* Publish in-place so active chunk slots are never transiently overwritten with -1. */
+    for (int i = 0; i < DISKS_MAX; i++)
+        atomic_store_explicit(&g_chunk_to_disk[i], next_chunk_map[i], memory_order_relaxed);
+    if (primary < 0)
+        primary = first_present;
+    atomic_store_explicit(&g_primary_log_disk, (int64_t)primary, memory_order_relaxed);
+}
+
+static inline void iostat_add_read_idx(int idx, uint64_t bytes, uint64_t wait_ns)
+{
+    if (idx < 0 || idx >= DISKS_MAX)
+        return;
+    atomic_fetch_add_explicit(&g_iostat[idx].read_ops, 1, memory_order_relaxed);
+    if (bytes)
+        atomic_fetch_add_explicit(&g_iostat[idx].read_bytes, bytes, memory_order_relaxed);
+    if (wait_ns)
+        atomic_fetch_add_explicit(&g_iostat[idx].read_wait_ns, wait_ns, memory_order_relaxed);
+}
+
+static inline void iostat_add_write_idx(int idx, uint64_t bytes, uint64_t wait_ns)
+{
+    if (idx < 0 || idx >= DISKS_MAX)
+        return;
+    atomic_fetch_add_explicit(&g_iostat[idx].write_ops, 1, memory_order_relaxed);
+    if (bytes)
+        atomic_fetch_add_explicit(&g_iostat[idx].write_bytes, bytes, memory_order_relaxed);
+    if (wait_ns)
+        atomic_fetch_add_explicit(&g_iostat[idx].write_wait_ns, wait_ns, memory_order_relaxed);
+}
+
+static inline void iostat_add_sync_idx(int idx, uint64_t wait_ns)
+{
+    if (idx < 0 || idx >= DISKS_MAX)
+        return;
+    atomic_fetch_add_explicit(&g_iostat[idx].sync_ops, 1, memory_order_relaxed);
+    if (wait_ns)
+        atomic_fetch_add_explicit(&g_iostat[idx].sync_wait_ns, wait_ns, memory_order_relaxed);
+}
+
+static inline void iostat_add_depth_idx(int idx, int kind, int delta)
+{
+    if (idx < 0 || idx >= DISKS_MAX || delta == 0)
+        return;
+    switch (kind) {
+    case DISK_IO_ACTIVE_READ:
+        atomic_fetch_add_explicit(&g_iostat[idx].active_reads, (int64_t)delta, memory_order_relaxed);
+        break;
+    case DISK_IO_ACTIVE_WRITE:
+        atomic_fetch_add_explicit(&g_iostat[idx].active_writes, (int64_t)delta, memory_order_relaxed);
+        break;
+    case DISK_IO_QUEUED_READ:
+        atomic_fetch_add_explicit(&g_iostat[idx].queued_reads, (int64_t)delta, memory_order_relaxed);
+        break;
+    case DISK_IO_QUEUED_WRITE:
+        atomic_fetch_add_explicit(&g_iostat[idx].queued_writes, (int64_t)delta, memory_order_relaxed);
+        break;
+    default:
+        break;
+    }
+}
+
+static inline int iostat_disk_for_chunk(int chunk_slot)
+{
+    if (chunk_slot < 0 || chunk_slot >= DISKS_MAX)
+        return -1;
+    return (int)atomic_load_explicit(&g_chunk_to_disk[chunk_slot], memory_order_relaxed);
+}
+
+static inline int iostat_disk_for_vol(uint32_t vol)
+{
+    if (vol < DISKS_VOL_CACHE_MAX) {
+        int idx = (int)atomic_load_explicit(&g_vol_to_disk[vol], memory_order_relaxed);
+        if (idx >= 0 && idx < DISKS_MAX)
+            return idx;
+    }
+    return (int)atomic_load_explicit(&g_primary_log_disk, memory_order_relaxed);
+}
+
+void disks_io_chunk_read(int chunk_slot, uint64_t bytes, uint64_t wait_ns)
+{
+    iostat_add_read_idx(iostat_disk_for_chunk(chunk_slot), bytes, wait_ns);
+}
+
+void disks_io_chunk_write(int chunk_slot, uint64_t bytes, uint64_t wait_ns)
+{
+    iostat_add_write_idx(iostat_disk_for_chunk(chunk_slot), bytes, wait_ns);
+}
+
+void disks_io_chunk_sync(int chunk_slot, uint64_t wait_ns)
+{
+    iostat_add_sync_idx(iostat_disk_for_chunk(chunk_slot), wait_ns);
+}
+
+int disks_io_chunk_depth_enter(int chunk_slot, int kind)
+{
+    int idx = iostat_disk_for_chunk(chunk_slot);
+    if (idx >= 0)
+        iostat_add_depth_idx(idx, kind, 1);
+    return idx;
+}
+
+void disks_io_bind_vol(uint32_t vol, const uint8_t store_id[16])
+{
+    if (vol >= DISKS_VOL_CACHE_MAX || !store_id)
+        return;
+    int idx = -1;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < G.ndisks && i < DISKS_MAX; i++) {
+        if (memcmp(G.disks[i].meta.store_id, store_id, 16) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (idx >= 0)
+        atomic_store_explicit(&g_vol_to_disk[vol], (int64_t)idx, memory_order_relaxed);
+}
+
+void disks_io_vol_read_bytes(uint32_t vol, uint64_t bytes)
+{
+    int idx = iostat_disk_for_vol(vol);
+    if (idx >= 0 && idx < DISKS_MAX && bytes)
+        atomic_fetch_add_explicit(&g_iostat[idx].read_bytes, bytes, memory_order_relaxed);
+}
+
+void disks_io_vol_write(uint32_t vol, uint64_t bytes, uint64_t wait_ns)
+{
+    iostat_add_write_idx(iostat_disk_for_vol(vol), bytes, wait_ns);
+}
+
+void disks_io_vol_sync(uint32_t vol, uint64_t wait_ns)
+{
+    iostat_add_sync_idx(iostat_disk_for_vol(vol), wait_ns);
+}
+
+int disks_io_vol_depth_enter(uint32_t vol, int kind)
+{
+    int idx = iostat_disk_for_vol(vol);
+    if (idx >= 0)
+        iostat_add_depth_idx(idx, kind, 1);
+    return idx;
+}
+
+void disks_io_depth_leave(int io_tok, int kind)
+{
+    if (io_tok >= 0 && io_tok < DISKS_MAX)
+        iostat_add_depth_idx(io_tok, kind, -1);
+}
+
+static uint32_t clamp_depth_u32(int64_t v)
+{
+    if (v <= 0)
+        return 0;
+    return v > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+}
+
+static void iostat_read_slot(int idx, uint64_t *ro, uint64_t *wo, uint64_t *so, uint64_t *rb, uint64_t *wb,
+                             uint64_t *rw, uint64_t *ww, uint64_t *sw, uint32_t *ar, uint32_t *aw, uint32_t *qr,
+                             uint32_t *qw)
+{
+    *ro = atomic_load_explicit(&g_iostat[idx].read_ops, memory_order_relaxed);
+    *wo = atomic_load_explicit(&g_iostat[idx].write_ops, memory_order_relaxed);
+    *so = atomic_load_explicit(&g_iostat[idx].sync_ops, memory_order_relaxed);
+    *rb = atomic_load_explicit(&g_iostat[idx].read_bytes, memory_order_relaxed);
+    *wb = atomic_load_explicit(&g_iostat[idx].write_bytes, memory_order_relaxed);
+    *rw = atomic_load_explicit(&g_iostat[idx].read_wait_ns, memory_order_relaxed);
+    *ww = atomic_load_explicit(&g_iostat[idx].write_wait_ns, memory_order_relaxed);
+    *sw = atomic_load_explicit(&g_iostat[idx].sync_wait_ns, memory_order_relaxed);
+    *ar = clamp_depth_u32(atomic_load_explicit(&g_iostat[idx].active_reads, memory_order_relaxed));
+    *aw = clamp_depth_u32(atomic_load_explicit(&g_iostat[idx].active_writes, memory_order_relaxed));
+    *qr = clamp_depth_u32(atomic_load_explicit(&g_iostat[idx].queued_reads, memory_order_relaxed));
+    *qw = clamp_depth_u32(atomic_load_explicit(&g_iostat[idx].queued_writes, memory_order_relaxed));
+}
+
+int disks_iostat_snapshot(struct disk_iostat *out, int cap)
+{
+    if (!out || cap <= 0)
+        return 0;
+    int n = 0;
+    pthread_mutex_lock(&g_mu);
+    if (G.prepared || G.started) {
+        for (int i = 0; i < G.ndisks && n < cap; i++) {
+            const struct disk_entry *d = &G.disks[i];
+            if (d->pending_adopt)
+                continue;
+            int nz = 0;
+            for (int b = 0; b < 16; b++)
+                nz |= d->meta.store_id[b];
+            if (!nz)
+                continue;
+            struct disk_iostat *s = &out[n++];
+            memset(s, 0, sizeof *s);
+            memcpy(s->store_id, d->meta.store_id, 16);
+            s->disk_class = d->effective_class;
+            s->uses = d->uses ? d->uses : META_DISK_USE_LOG;
+            s->state = d->state;
+            iostat_read_slot(i, &s->read_ops, &s->write_ops, &s->sync_ops, &s->read_bytes, &s->write_bytes,
+                             &s->read_wait_ns, &s->write_wait_ns, &s->sync_wait_ns, &s->active_reads,
+                             &s->active_writes, &s->queued_reads, &s->queued_writes);
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+ssize_t disks_iostat_encode_rows(const struct hbs_iostat_row *rows, uint32_t nrows, uint8_t *buf, size_t cap)
+{
+    if (!buf || nrows > DISKS_MAX)
+        return -1;
+    if (nrows == 0)
+        return 0;
+    if (!rows)
+        return -1;
+    size_t need = HBS_IOSTAT_HDR + (size_t)nrows * HBS_IOSTAT_ENTRY;
+    if (need > cap)
+        return -1;
+    buf[0] = HBS_IOSTAT_VER;
+    buf[1] = 0;
+    buf[2] = (uint8_t)nrows;
+    buf[3] = 0;
+    for (uint32_t i = 0; i < nrows; i++) {
+        uint8_t *e = buf + HBS_IOSTAT_HDR + (size_t)i * HBS_IOSTAT_ENTRY;
+        memcpy(e, rows[i].store_id, 16);
+        put_le64(e + 16, rows[i].read_ops);
+        put_le64(e + 24, rows[i].write_ops);
+        put_le64(e + 32, rows[i].sync_ops);
+        put_le64(e + 40, rows[i].read_bytes);
+        put_le64(e + 48, rows[i].write_bytes);
+        put_le64(e + 56, rows[i].read_wait_ns);
+        put_le64(e + 64, rows[i].write_wait_ns);
+        put_le64(e + 72, rows[i].sync_wait_ns);
+        put_le32(e + 80, rows[i].active_reads);
+        put_le32(e + 84, rows[i].active_writes);
+        put_le32(e + 88, rows[i].queued_reads);
+        put_le32(e + 92, rows[i].queued_writes);
+    }
+    return (ssize_t)need;
+}
+
+int disks_iostat_decode(const uint8_t *data, size_t len, struct hbs_iostat **out)
+{
+    if (!data || !out || len < HBS_IOSTAT_HDR)
+        return -1;
+    if (data[0] != HBS_IOSTAT_VER || data[1] != 0)
+        return -1;
+    uint32_t n = data[2];
+    if (n > DISKS_MAX || len != HBS_IOSTAT_HDR + (size_t)n * HBS_IOSTAT_ENTRY)
+        return -1;
+    struct hbs_iostat *v = calloc(1, sizeof *v + (size_t)n * sizeof v->disks[0]);
+    if (!v)
+        return -1;
+    v->ndisks = n;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *e = data + HBS_IOSTAT_HDR + (size_t)i * HBS_IOSTAT_ENTRY;
+        struct hbs_iostat_row *r = &v->disks[i];
+        memcpy(r->store_id, e, 16);
+        int nz = 0;
+        for (int b = 0; b < 16; b++)
+            nz |= r->store_id[b];
+        if (!nz) {
+            free(v);
+            return -1;
+        }
+        r->read_ops = get_le64(e + 16);
+        r->write_ops = get_le64(e + 24);
+        r->sync_ops = get_le64(e + 32);
+        r->read_bytes = get_le64(e + 40);
+        r->write_bytes = get_le64(e + 48);
+        r->read_wait_ns = get_le64(e + 56);
+        r->write_wait_ns = get_le64(e + 64);
+        r->sync_wait_ns = get_le64(e + 72);
+        r->active_reads = get_le32(e + 80);
+        r->active_writes = get_le32(e + 84);
+        r->queued_reads = get_le32(e + 88);
+        r->queued_writes = get_le32(e + 92);
+    }
+    *out = v;
+    return 0;
+}
+
+static ssize_t iostat_sec_encode(uint8_t *buf, size_t cap)
+{
+    if (!atomic_load_explicit(&g_disks_started, memory_order_acquire))
+        return 0;
+    struct hbs_iostat_row rows[DISKS_MAX];
+    uint32_t nrows = 0;
+    pthread_mutex_lock(&g_mu);
+    if (G.started) {
+        for (int i = 0; i < G.ndisks && nrows < DISKS_MAX; i++) {
+            const struct disk_entry *d = &G.disks[i];
+            if (d->pending_adopt)
+                continue;
+            if (d->present && !d->meta.bound)
+                continue;
+            int nz = 0;
+            for (int b = 0; b < 16; b++)
+                nz |= d->meta.store_id[b];
+            if (!nz)
+                continue;
+            struct hbs_iostat_row *r = &rows[nrows++];
+            memcpy(r->store_id, d->meta.store_id, 16);
+            iostat_read_slot(i, &r->read_ops, &r->write_ops, &r->sync_ops, &r->read_bytes, &r->write_bytes,
+                             &r->read_wait_ns, &r->write_wait_ns, &r->sync_wait_ns, &r->active_reads,
+                             &r->active_writes, &r->queued_reads, &r->queued_writes);
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (nrows == 0)
+        return 0;
+    return disks_iostat_encode_rows(rows, nrows, buf, cap);
+}
+
+static int iostat_sec_decode(uint32_t member_id, const uint8_t *data, size_t len, void **out_val)
+{
+    (void)member_id;
+    struct hbs_iostat *v = NULL;
+    if (disks_iostat_decode(data, len, &v) != 0)
+        return -1;
+    *out_val = v;
+    return 0;
+}
+
+static void iostat_sec_free(void *val) { free(val); }
+
+static size_t iostat_sec_format(uint32_t member_id, const void *val, char *buf, size_t cap)
+{
+    if (!val || !buf || cap == 0)
+        return 0;
+    const struct hbs_iostat *v = val;
+    size_t off = 0;
+    for (uint32_t i = 0; i < v->ndisks && off + 1 < cap; i++) {
+        const struct hbs_iostat_row *r = &v->disks[i];
+        char hex[33];
+        chunk_oid_hex(r->store_id, hex);
+        int n = snprintf(buf + off, cap - off,
+                         "iostat node=%" PRIu32 " id=%s r=%" PRIu64 " w=%" PRIu64 " s=%" PRIu64 " rb=%" PRIu64
+                         " wb=%" PRIu64 " rw=%" PRIu64 " ww=%" PRIu64 " sw=%" PRIu64 " ar=%" PRIu32 " aw=%" PRIu32
+                         " qr=%" PRIu32 " qw=%" PRIu32 "\n",
+                         member_id, hex, r->read_ops, r->write_ops, r->sync_ops, r->read_bytes, r->write_bytes,
+                         r->read_wait_ns, r->write_wait_ns, r->sync_wait_ns, r->active_reads, r->active_writes,
+                         r->queued_reads, r->queued_writes);
+        if (n > 0)
+            off += (size_t)n < cap - off ? (size_t)n : cap - off - 1;
+    }
+    buf[off] = '\0';
+    return off;
+}
+
+enum {
+    IOSTAT_M_ROPS = 0,
+    IOSTAT_M_WOPS,
+    IOSTAT_M_SOPS,
+    IOSTAT_M_RBYTES,
+    IOSTAT_M_WBYTES,
+    IOSTAT_M_RWAIT,
+    IOSTAT_M_WWAIT,
+    IOSTAT_M_SWAIT,
+    IOSTAT_M_ACTIVE,
+    IOSTAT_M_QUEUED,
+};
+
+static void disks_collect_iostat_impl(struct creport_sink *sink, int which)
+{
+    if (!atomic_load_explicit(&g_disks_started, memory_order_acquire))
+        return;
+    struct disk_iostat snap[DISKS_MAX];
+    int n = disks_iostat_snapshot(snap, DISKS_MAX);
+    for (int i = 0; i < n; i++) {
+        char hex[33];
+        chunk_oid_hex(snap[i].store_id, hex);
+        const char *cls = meta_disk_class_name(snap[i].disk_class);
+        if (which == IOSTAT_M_ACTIVE || which == IOSTAT_M_QUEUED) {
+            struct creport_label lr[3] = {{"store", hex}, {"class", cls}, {"op", "read"}};
+            struct creport_label lw[3] = {{"store", hex}, {"class", cls}, {"op", "write"}};
+            uint64_t vr = which == IOSTAT_M_ACTIVE ? snap[i].active_reads : snap[i].queued_reads;
+            uint64_t vw = which == IOSTAT_M_ACTIVE ? snap[i].active_writes : snap[i].queued_writes;
+            creport_sink_put_u64(sink, lr, 3, vr);
+            creport_sink_put_u64(sink, lw, 3, vw);
+            continue;
+        }
+        struct creport_label lbl[2] = {{"store", hex}, {"class", cls}};
+        switch (which) {
+        case IOSTAT_M_ROPS: creport_sink_put_u64(sink, lbl, 2, snap[i].read_ops); break;
+        case IOSTAT_M_WOPS: creport_sink_put_u64(sink, lbl, 2, snap[i].write_ops); break;
+        case IOSTAT_M_SOPS: creport_sink_put_u64(sink, lbl, 2, snap[i].sync_ops); break;
+        case IOSTAT_M_RBYTES: creport_sink_put_u64(sink, lbl, 2, snap[i].read_bytes); break;
+        case IOSTAT_M_WBYTES: creport_sink_put_u64(sink, lbl, 2, snap[i].write_bytes); break;
+        case IOSTAT_M_RWAIT: creport_sink_put(sink, lbl, 2, (double)snap[i].read_wait_ns / 1e9); break;
+        case IOSTAT_M_WWAIT: creport_sink_put(sink, lbl, 2, (double)snap[i].write_wait_ns / 1e9); break;
+        case IOSTAT_M_SWAIT: creport_sink_put(sink, lbl, 2, (double)snap[i].sync_wait_ns / 1e9); break;
+        default: break;
+        }
+    }
+}
+
+static void disks_collect_rops(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_ROPS); }
+static void disks_collect_wops(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_WOPS); }
+static void disks_collect_sops(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_SOPS); }
+static void disks_collect_rbytes(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_RBYTES); }
+static void disks_collect_wbytes(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_WBYTES); }
+static void disks_collect_rwait(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_RWAIT); }
+static void disks_collect_wwait(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_WWAIT); }
+static void disks_collect_swait(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_SWAIT); }
+static void disks_collect_io_active(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_ACTIVE); }
+static void disks_collect_io_queued(void *ctx, struct creport_sink *sink) { (void)ctx; disks_collect_iostat_impl(sink, IOSTAT_M_QUEUED); }
+
 /* ---------------------------------------------------------------- detection helper */
 
 static void run_detect_check(struct disk_entry *d)
@@ -1581,6 +2072,7 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
     atomic_store_explicit(&g_disks_started, 0, memory_order_release);
     close_all_locks_locked();
     memset(&G, 0, sizeof G);
+    iostat_reset_locked();
     for (int i = 0; i < DISKS_MAX; i++) {
         G.disks[i].lock_fd = -1;
         G.disks[i].dom_idx = -1;
@@ -1891,6 +2383,7 @@ int disks_prepare(const struct disks_cfg *cfg, char *err, size_t errlen)
     }
 
     G.prepared = 1;
+    iostat_sync_maps_locked();
     pthread_mutex_unlock(&g_mu);
     return 0;
 }
@@ -1959,7 +2452,9 @@ const char *disks_primary_dir(void)
 
 int disks_creport_register(void)
 {
-    return creport_section(HBS_DISKS, disks_sec_encode, disks_sec_decode, disks_sec_free, disks_sec_format);
+    int rc = creport_section(HBS_DISKS, disks_sec_encode, disks_sec_decode, disks_sec_free, disks_sec_format);
+    (void)creport_section(HBS_IOSTAT, iostat_sec_encode, iostat_sec_decode, iostat_sec_free, iostat_sec_format);
+    return rc;
 }
 
 /* ---------------------------------------------------------------- phase 2: disks_start */
@@ -2339,6 +2834,7 @@ int disks_start(char *err, size_t errlen)
 
     G.bound_all = all_bound;
     G.started = 1;
+    iostat_sync_maps_locked();
     atomic_store_explicit(&g_disks_started, 1, memory_order_release);
     pthread_mutex_unlock(&g_mu);
 
@@ -2372,6 +2868,36 @@ int disks_start(char *err, size_t errlen)
     (void)creport_metric_collector("tsdb_chunk_store_full", CREPORT_GAUGE,
                                    "1 while a local chunk-serving disk is at its fill mark and refuses regular puts.",
                                    disks_collect_chunk_full, NULL);
+    (void)creport_metric_collector("tsdb_disk_read_ops_total", CREPORT_COUNTER,
+                                   "Cumulative read I/O operations completed on each local cluster disk.",
+                                   disks_collect_rops, NULL);
+    (void)creport_metric_collector("tsdb_disk_write_ops_total", CREPORT_COUNTER,
+                                   "Cumulative write I/O operations completed on each local cluster disk.",
+                                   disks_collect_wops, NULL);
+    (void)creport_metric_collector("tsdb_disk_sync_ops_total", CREPORT_COUNTER,
+                                   "Cumulative sync (fdatasync/commit) operations completed on each local cluster disk.",
+                                   disks_collect_sops, NULL);
+    (void)creport_metric_collector("tsdb_disk_read_bytes_total", CREPORT_COUNTER,
+                                   "Cumulative bytes read from each local cluster disk.",
+                                   disks_collect_rbytes, NULL);
+    (void)creport_metric_collector("tsdb_disk_write_bytes_total", CREPORT_COUNTER,
+                                   "Cumulative bytes written to each local cluster disk.",
+                                   disks_collect_wbytes, NULL);
+    (void)creport_metric_collector("tsdb_disk_read_wait_seconds_total", CREPORT_COUNTER,
+                                   "Cumulative time spent waiting on read I/O on each local cluster disk, in seconds.",
+                                   disks_collect_rwait, NULL);
+    (void)creport_metric_collector("tsdb_disk_write_wait_seconds_total", CREPORT_COUNTER,
+                                   "Cumulative time spent waiting on write I/O on each local cluster disk, in seconds.",
+                                   disks_collect_wwait, NULL);
+    (void)creport_metric_collector("tsdb_disk_sync_wait_seconds_total", CREPORT_COUNTER,
+                                   "Cumulative time spent waiting on sync I/O on each local cluster disk, in seconds.",
+                                   disks_collect_swait, NULL);
+    (void)creport_metric_collector("tsdb_disk_io_active", CREPORT_GAUGE,
+                                   "In-flight active I/O operations on each local cluster disk by op (read, write).",
+                                   disks_collect_io_active, NULL);
+    (void)creport_metric_collector("tsdb_disk_io_queued", CREPORT_GAUGE,
+                                   "Queued I/O operations waiting for dispatch on each local cluster disk by op (read, write).",
+                                   disks_collect_io_queued, NULL);
     if (have_self)
         cluster_beat_soon();
     return 0;
@@ -2522,6 +3048,7 @@ int disks_bind_late_cs(const uint8_t cluster_uuid[16], uint32_t node_id, struct 
         d->lock_fd = lock_fds[t];
     }
     G.bound_all = 1;
+    iostat_sync_maps_locked();
     pthread_mutex_unlock(&g_mu);
 
     persist_known_from_state();
@@ -2589,6 +3116,7 @@ void disks_chunk_layout_ex(const char **paths, int *prefs, bool *draining, int *
         else
             paths[out++] = NULL;
     }
+    iostat_sync_maps_locked();
     pthread_mutex_unlock(&g_mu);
     if (n_out)
         *n_out = out;
@@ -5519,6 +6047,10 @@ static void *disks_replace_main(void *arg)
                     d->lock_fd = lfd;
                     lfd = -1;
                     d->meta = new_dm;
+                    /* A newly adopted replacement disk starts with fresh cumulative iostat totals; leave in-flight
+                     * depth gauges untouched so any concurrent enter/leave token stays balanced. */
+                    iostat_clear_cumulative_locked(di);
+                    iostat_sync_maps_locked();
                     d->effective_class = new_dm.disk_class;
                     d->sync_us = new_dm.sync_p50_us;
                     d->size_bytes = sz;
@@ -6420,10 +6952,12 @@ void disks_stop(void)
     G.started = 0;
     G.prepared = 0;
     G.bound_all = 0;
+    iostat_reset_locked();
     close_all_locks_locked();
     pthread_mutex_unlock(&g_mu);
     if (was_started) {
         creport_section_unregister(HBS_DISKS);
+        creport_section_unregister(HBS_IOSTAT);
         creport_metric_collector_del("tsdb_disk_class_mismatch");
         creport_metric_collector_del("tsdb_disk_shared_device");
         creport_metric_collector_del("tsdb_disk_state");
@@ -6431,5 +6965,15 @@ void disks_stop(void)
         creport_metric_collector_del("tsdb_disk_size_bytes");
         creport_metric_collector_del("tsdb_chunk_fill_mark_bytes");
         creport_metric_collector_del("tsdb_chunk_store_full");
+        creport_metric_collector_del("tsdb_disk_read_ops_total");
+        creport_metric_collector_del("tsdb_disk_write_ops_total");
+        creport_metric_collector_del("tsdb_disk_sync_ops_total");
+        creport_metric_collector_del("tsdb_disk_read_bytes_total");
+        creport_metric_collector_del("tsdb_disk_write_bytes_total");
+        creport_metric_collector_del("tsdb_disk_read_wait_seconds_total");
+        creport_metric_collector_del("tsdb_disk_write_wait_seconds_total");
+        creport_metric_collector_del("tsdb_disk_sync_wait_seconds_total");
+        creport_metric_collector_del("tsdb_disk_io_active");
+        creport_metric_collector_del("tsdb_disk_io_queued");
     }
 }

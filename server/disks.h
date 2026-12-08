@@ -27,13 +27,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "meta.h"
 #include "../include/tsdb.h"
 #include "../src/disk.h"
 
-/* Heartbeat section ID registered via creport_section() (1..9 built-in, 10 HBS_PROGRESS, 11 CREPORT_SEC_CHUNKSCRUB). */
-#define HBS_DISKS 12
+/* Heartbeat section IDs registered via creport_section() (1..9 built-in, 10 HBS_PROGRESS, 11 CREPORT_SEC_CHUNKSCRUB,
+ * 12 HBS_DISKS, 13 HBS_BUILD, 14 HBS_CLOCK, 15 HBS_IOSTAT). */
+#define HBS_DISKS  12
+#define HBS_IOSTAT 15
 #define DISKS_MAX META_DISKS_MAX
 
 /* Per-disk fill/mark flags carried in HBS_DISKS v3 (R13 r13-fill; E30, E50, E53, §15.4). */
@@ -98,6 +101,75 @@ struct hbs_disks {
     uint32_t ndisks;
     struct hbs_disk_row disks[];
 };
+
+/* Decoded HBS_IOSTAT (section 15) payload stored in heard->ext (ZFS-inspired per-disk I/O telemetry). */
+struct hbs_iostat_row {
+    uint8_t store_id[16];
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t sync_ops;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+    uint64_t read_wait_ns;
+    uint64_t write_wait_ns;
+    uint64_t sync_wait_ns;
+    uint32_t active_reads;
+    uint32_t active_writes;
+    uint32_t queued_reads;
+    uint32_t queued_writes;
+};
+
+struct hbs_iostat {
+    uint32_t ndisks;
+    struct hbs_iostat_row disks[];
+};
+
+/* Local per-disk iostat snapshot returned by disks_iostat_snapshot(). */
+struct disk_iostat {
+    uint8_t store_id[16];
+    int disk_class; /* DISK_CLASS_NVME / DISK_CLASS_SSD / DISK_CLASS_HDD */
+    uint8_t uses;   /* enum meta_disk_uses bitmask */
+    uint8_t state;  /* enum meta_store_state */
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t sync_ops;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+    uint64_t read_wait_ns;
+    uint64_t write_wait_ns;
+    uint64_t sync_wait_ns;
+    uint32_t active_reads;
+    uint32_t active_writes;
+    uint32_t queued_reads;
+    uint32_t queued_writes;
+};
+
+enum {
+    DISK_IO_ACTIVE_READ = 0,
+    DISK_IO_ACTIVE_WRITE = 1,
+    DISK_IO_QUEUED_READ = 2,
+    DISK_IO_QUEUED_WRITE = 3,
+};
+
+/* Lock-free per-disk I/O counter recording (hot-path safe: relaxed atomics only, zero mutexes).
+ * Depth enter helpers resolve the disk slot once and return a token (>= 0, or -1 if unmapped); pass that exact
+ * token to disks_io_depth_leave() so enter/leave pairs always balance on the same disk slot even across rebinds. */
+void disks_io_chunk_read(int chunk_slot, uint64_t bytes, uint64_t wait_ns);
+void disks_io_chunk_write(int chunk_slot, uint64_t bytes, uint64_t wait_ns);
+void disks_io_chunk_sync(int chunk_slot, uint64_t wait_ns);
+int disks_io_chunk_depth_enter(int chunk_slot, int kind);
+
+void disks_io_bind_vol(uint32_t vol, const uint8_t store_id[16]);
+void disks_io_vol_read_bytes(uint32_t vol, uint64_t bytes);
+void disks_io_vol_write(uint32_t vol, uint64_t bytes, uint64_t wait_ns);
+void disks_io_vol_sync(uint32_t vol, uint64_t wait_ns);
+int disks_io_vol_depth_enter(uint32_t vol, int kind);
+
+void disks_io_depth_leave(int io_tok, int kind);
+
+int disks_iostat_snapshot(struct disk_iostat *out, int cap);
+ssize_t disks_iostat_encode_rows(const struct hbs_iostat_row *rows, uint32_t nrows, uint8_t *buf, size_t cap);
+int disks_iostat_decode(const uint8_t *data, size_t len, struct hbs_iostat **out);
 
 /* Parse PATH[:nvme|ssd|hdd] into `out`. Returns 0, or -1 with message in `err`. */
 int disks_parse_spec(const char *arg, struct disk_spec *out, char *err, size_t errlen);

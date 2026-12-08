@@ -7,6 +7,7 @@
 #endif
 
 #include "tsdb.h"
+#include "cvol.h"
 
 /* One storage directory (a volume). The public tsdb (volumes.c) routes to these. */
 typedef struct eng eng;
@@ -181,7 +182,7 @@ static inline void slot_put(void *v, size_t w, size_t i, uint64_t x)
  * Counters of the query a thread works for: the thread that called the query
  * and, while they help it, the pool's workers. NULL elsewhere (merges). */
 typedef struct qstats {
-    atomic_uint_fast64_t rows_decoded, rows_from_stats, memtable_rows, bytes_read;
+    atomic_uint_fast64_t rows_decoded, rows_from_stats, memtable_rows, bytes_read, young_bytes_read;
     atomic_uint_fast64_t parts, granules, granules_from_stats;
     bool unshared; /* thread-private worker accumulator: avoids lock xadd on every granule */
 } qstats;
@@ -211,6 +212,8 @@ static inline void qstats_fold(qstats *dst, const qstats *src)
         atomic_fetch_add_explicit(&dst->memtable_rows, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->bytes_read, memory_order_relaxed)))
         atomic_fetch_add_explicit(&dst->bytes_read, v, memory_order_relaxed);
+    if ((v = atomic_load_explicit(&src->young_bytes_read, memory_order_relaxed)))
+        atomic_fetch_add_explicit(&dst->young_bytes_read, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->parts, memory_order_relaxed)))
         atomic_fetch_add_explicit(&dst->parts, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->granules, memory_order_relaxed)))
@@ -2177,6 +2180,7 @@ struct eng {
     struct tier *tier;
     struct ecstate *ecstate;
     uint32_t tier_vol;
+    uint32_t cvol_num; /* cluster volume number (0 for standalone/root); set once before listing */
 
     pthread_mutex_t lock; /* parts list and part flags */
     /* New parts get their block numbers, names and place in the list in one
@@ -3051,6 +3055,9 @@ static inline int64_t eng_mono_ns(void)
 /* Optional WAL fdatasync latency observer (defined in src/memtable.c, set via eng_set_wal_sync_observer). */
 typedef void (*eng_wal_sync_fn)(int64_t ns);
 extern _Atomic eng_wal_sync_fn eng_wal_sync_obs;
+/* Optional process-wide engine disk I/O observer (defined in src/memtable.c, set via eng_set_io_observer). */
+extern _Atomic eng_io_obs_fn eng_io_obs;
+void eng_set_open_cvol_num_want(uint32_t vol);
 int eng_foreach_part(eng *db, void (*fn)(void *ctx, const tsdb_part_info *info), void *ctx);
 int eng_refresh(eng *db);
 int eng_series_reload(eng *db); /* followers: SERIES appended since, when it grew */
