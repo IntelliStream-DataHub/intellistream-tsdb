@@ -238,7 +238,7 @@ You can expand storage capacity online at any time without downtime.
 
 ### Adding Full or Storage-Only EC Nodes
 
-For pure cold/EC capacity expansion, you can add dedicated **storage-only** nodes (`--role storage`, which hold EC chunk stores only and take no write leaders or WAL replicas) or standard `--role both` nodes:
+For pure cold/EC capacity expansion, you can add dedicated **storage-only** nodes (`--role storage`, which hold EC chunk stores and serve internal cluster traffic only — no client port, no write leaders, no WAL replicas) or standard `--role both` nodes:
 
 ```sh
 # 1. On the new node (e.g. 192.0.2.18), copy /etc/tsdb/cluster.secret (0600) and initialize its disks
@@ -246,7 +246,8 @@ For pure cold/EC capacity expansion, you can add dedicated **storage-only** node
 tsdb disk init /dev/disk/by-id/ata-...-disk0:hdd
 tsdb disk init /dev/disk/by-id/ata-...-disk1:hdd
 
-# 2. Start tsdbd with an empty --state-dir (--role storage for EC-only capacity, or --role both):
+# 2. Start tsdbd with an empty --state-dir (--role storage for EC-only capacity, or --role both).
+#    Note: --role storage serves internal peer traffic only (no client gateway; --port is ignored):
 tsdbd \
   --cluster \
   --role storage \
@@ -254,7 +255,7 @@ tsdbd \
   --state-dir /var/lib/tsdb/state \
   --disk /dev/disk/by-id/ata-...-disk0:hdd \
   --disk /dev/disk/by-id/ata-...-disk1:hdd \
-  --listen 192.0.2.18 --port 7070 \
+  --advertise 192.0.2.18 \
   --peer-listen 192.0.2.18 --peer-port 7071 \
   --rack rack4
 

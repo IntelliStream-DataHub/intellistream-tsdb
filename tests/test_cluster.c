@@ -30,6 +30,9 @@
  *                                                 TSDBD_IO: epoll or uring, passed as --io)
  */
 #define _GNU_SOURCE
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include "chunk.h"
 #include "cbackup.h"
 #include "bkstore.h"
@@ -48677,6 +48680,543 @@ static void scen_salvagebackup(void)
 #endif /* TSDB_EC */
 }
 
+/* Count all TCP LISTEN sockets owned by `pid` on Linux (/proc/net/tcp{,6} + /proc/<pid>/fd). Returns -1 if /proc is
+ * unavailable. Used to verify that --role storage binds ONLY its peer port (zero client port, not even ephemeral). */
+#ifdef __linux__
+static int count_tcp_listeners(pid_t pid)
+{
+    char fddir[64];
+    snprintf(fddir, sizeof fddir, "/proc/%d/fd", (int)pid);
+    DIR *d = opendir(fddir);
+    if (!d)
+        return -1;
+    unsigned long socks[256];
+    size_t nsocks = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && nsocks < 256) {
+        char p[320], link[128];
+        snprintf(p, sizeof p, "%s/%s", fddir, de->d_name);
+        ssize_t n = readlink(p, link, sizeof link - 1);
+        if (n <= 0)
+            continue;
+        link[n] = 0;
+        unsigned long ino = 0;
+        if (sscanf(link, "socket:[%lu]", &ino) == 1)
+            socks[nsocks++] = ino;
+    }
+    closedir(d);
+    int nlisten = 0;
+    for (int v6 = 0; v6 < 2; v6++) {
+        FILE *f = fopen(v6 ? "/proc/net/tcp6" : "/proc/net/tcp", "r");
+        if (!f)
+            continue;
+        char line[512];
+        if (fgets(line, sizeof line, f)) {
+            while (fgets(line, sizeof line, f)) {
+                unsigned st = 0;
+                unsigned long ino = 0;
+                if (sscanf(line, " %*d: %*x:%*x %*x:%*x %x %*x:%*x %*x:%*x %*x %*u %*u %lu", &st, &ino) == 2 &&
+                    st == 0x0A) {
+                    for (size_t k = 0; k < nsocks; k++)
+                        if (socks[k] == ino) {
+                            nlisten++;
+                            break;
+                        }
+                }
+            }
+        }
+        fclose(f);
+    }
+    return nlisten;
+}
+#endif
+
+static void sgw_kill_safe(pid_t pid, int sig)
+{
+    if (pid > 1)
+        kill(pid, sig);
+}
+
+/* storagegw: --role compute and --role both act as client gateways (client listener, forwarding links, listed in
+ * TOPOLOGY); --role storage serves internal cluster traffic only (no client port, addr HOST:0, no FWD/FWDQ links,
+ * excluded from TOPOLOGY alongside witnesses). Also tests dynamic role transition storage -> both -> storage. */
+static void scen_storagegw(void)
+{
+    scenario("storagegw");
+    fwd_on = 1;
+    strict_reads = 1;
+
+    char d0n[PATH_MAX], d0h[PATH_MAX], d1n[PATH_MAX], d2n[PATH_MAX], d2h[PATH_MAX], d3h[PATH_MAX];
+    snprintf(d0n, sizeof d0n, "%s/sgw_n0", base);
+    snprintf(d0h, sizeof d0h, "%s/sgw_h0", base);
+    snprintf(d1n, sizeof d1n, "%s/sgw_n1", base);
+    snprintf(d2n, sizeof d2n, "%s/sgw_n2", base);
+    snprintf(d2h, sizeof d2h, "%s/sgw_h2", base);
+    snprintf(d3h, sizeof d3h, "%s/sgw_h3", base);
+    disk_make(d0n, "nvme");
+    disk_make(d0h, "hdd");
+    disk_make(d1n, "nvme");
+    disk_make(d2n, "nvme");
+    disk_make(d2h, "hdd");
+    disk_make(d3h, "hdd");
+
+    /* Pass --port 1 explicitly to node 2 (--role storage) to verify storage nodes ignore --port and bind no client
+     * listener (checked via sock_diag th_owns_port without probing/releasing any ephemeral port). */
+    char xa[5][PATH_MAX * 2 + 256];
+    snprintf(xa[0], sizeof xa[0],
+             "--disk %s:nvme --disk %s:hdd --role both --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+             "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+             d0n, d0h);
+    snprintf(xa[1], sizeof xa[1],
+             "--disk %s:nvme --role compute --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+             "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+             d1n);
+    snprintf(xa[2], sizeof xa[2],
+             "--disk %s:nvme --disk %s:hdd --role storage --port 1 --peer-port 0 "
+             "--ec-settle-grace-s 0 --ec-settle-keep-s 0 --ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+             d2n, d2h);
+    snprintf(xa[3], sizeof xa[3],
+             "--disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+             "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+             d3h);
+    snprintf(xa[4], sizeof xa[4], "--peer-port 0");
+
+    for (int i = 0; i < 4; i++) {
+        no_auto_disk[i] = 1;
+        omit_dir[i] = 1;
+        xargs[i] = xa[i];
+    }
+    is_witness[4] = 1;
+    xargs[4] = xa[4];
+    char wdir[PATH_MAX + 160];
+    snprintf(wdir, sizeof wdir, "%s/n4", base);
+    if (mkdir(wdir, 0755) != 0 && errno != EEXIST)
+        die("storagegw: mkdir %s: %s", wdir, strerror(errno));
+
+    int idx5[5] = {0, 1, 2, 3, 4};
+    start_many(idx5, 5);
+    init_cluster(0, 600);
+    for (int i = 1; i < 5; i++)
+        node_add(0, i);
+
+    unsigned five = 5;
+    await_view(0, p_voters, &five, "storagegw: five voters");
+    struct disks_want w0 = {ids[0], 2, META_ROLE_BOTH, META_CAP_BOTH};
+    struct disks_want w1 = {ids[1], 1, META_ROLE_COMPUTE, META_CAP_COMPUTE};
+    struct disks_want w2 = {ids[2], 2, META_ROLE_STORAGE, META_CAP_STORAGE};
+    struct disks_want w3 = {ids[3], 1, META_ROLE_STORAGE, META_CAP_STORAGE};
+    await_view(0, p_member_disks, &w0, "storagegw: node 0 both");
+    await_view(0, p_member_disks, &w1, "storagegw: node 1 compute");
+    await_view(0, p_member_disks, &w2, "storagegw: node 2 storage");
+    await_view(0, p_member_disks, &w3, "storagegw: node 3 storage");
+
+    /* 1. Storage nodes (2, 3) and witness (4) advertise :0 and bind no client port; gateways (0, 1) advertise real ports. */
+    struct view vw;
+    view(0, &vw);
+    for (int i = 0; i < 5; i++) {
+        const struct meta_member *mb = meta_member(&vw.m, ids[i]);
+        if (!mb)
+            die("storagegw: missing member %d", i);
+        const char *col = strrchr(mb->addr, ':');
+        int is_zero = col && strcmp(col + 1, "0") == 0;
+        if (i >= 2 && !is_zero)
+            die("storagegw: non-gateway node %d advertised client addr '%s' (want :0)", i, mb->addr);
+        if (i < 2 && is_zero)
+            die("storagegw: gateway node %d advertised :0 client addr '%s'", i, mb->addr);
+    }
+    view_free(&vw);
+
+    await_log(2, "no client gateway", 10000, "storagegw: node 2 storage banner");
+    await_log(3, "no client gateway", 10000, "storagegw: node 3 storage banner");
+    if (!th_owns_port(pids[2], pports[2]))
+        die("storagegw: storage node 2 does not own its peer port %d", pports[2]);
+    if (th_owns_port(pids[2], 1))
+        die("storagegw: storage node 2 unexpectedly bound client port 1");
+#ifdef __linux__
+    {
+        int nl = count_tcp_listeners(pids[2]);
+        if (nl != 1)
+            die("storagegw: storage node 2 holds %d TCP LISTEN sockets (want 1: peer port %d only)", nl, pports[2]);
+    }
+#endif
+    printf("  storage nodes advertise :0 and bind only their peer port (no client listener)\n");
+
+    /* 2. Forwarding links connect ONLY gateway nodes (0 <-> 1), never storage nodes (2, 3) or witness (4). */
+    fwd_await(0, ids[1], "fwd", 1);
+    fwd_await(0, ids[1], "fwdq", 1);
+    fwd_await(1, ids[0], "fwd", 1);
+    fwd_await(1, ids[0], "fwdq", 1);
+    for (int g = 0; g < 2; g++) {
+        char val[32];
+        /* 2 connections = 1 dialed + 1 accepted between the 2 gateways (0 to storage nodes 2/3 or witness 4). */
+        links_await(g, "fwd", "none", 2);
+        links_await(g, "fwdq", "none", 2);
+        if (!status_key(g, "links.fwd.none", val, sizeof val) || atoi(val) != 2)
+            die("storagegw: gateway %d links.fwd.none=%s (want 2)", g, val);
+        if (!status_key(g, "links.fwdq.none", val, sizeof val) || atoi(val) != 2)
+            die("storagegw: gateway %d links.fwdq.none=%s (want 2)", g, val);
+        for (int ng = 2; ng < 5; ng++) {
+            char bad_log[96];
+            snprintf(bad_log, sizeof bad_log, "fwd link to node %" PRIu32 " ", ids[ng]);
+            if (log_has(g, bad_log))
+                die("storagegw: gateway %d dialed forwarding link to non-gateway node %d (id %" PRIu32 ")", g, ng,
+                    ids[ng]);
+        }
+    }
+    for (int s = 2; s < 4; s++) {
+        if (log_has(s, "fwd link to node"))
+            die("storagegw: storage node %d unexpectedly opened forwarding links", s);
+    }
+    printf("  forwarding links connect gateways (both <-> compute) only; 0 links to storage or witness\n");
+
+    /* 3. TOPOLOGY on both gateways lists ONLY gateway nodes {0, 1} (excludes storage 2, 3 and witness 4). */
+    for (int g = 0; g < 2; g++) {
+        tsdbc *c = client(g);
+        tsdbc_topo *t = NULL;
+        for (uint64_t t0 = now_ms();; usleep(100000)) {
+            if (tsdbc_topology(c, &t) == 0 && t && t->nnodes == 2)
+                break;
+            if (t) {
+                tsdbc_topology_free(t);
+                t = NULL;
+            }
+            if (now_ms() - t0 > 10000)
+                die("storagegw: gateway %d TOPOLOGY did not settle to 2 gateway nodes", g);
+        }
+        int seen0 = 0, seen1 = 0;
+        for (size_t k = 0; k < t->nnodes; k++) {
+            if (t->nodes[k].node_id == ids[0])
+                seen0 = t->nodes[k].alive;
+            else if (t->nodes[k].node_id == ids[1])
+                seen1 = t->nodes[k].alive;
+            else
+                die("storagegw: gateway %d TOPOLOGY leaked non-gateway node id %" PRIu32 " (%s)", g,
+                    t->nodes[k].node_id, t->nodes[k].addr);
+        }
+        tsdbc_topology_free(t);
+        tsdbc_close(c);
+        if (!seen0 || !seen1)
+            die("storagegw: gateway %d TOPOLOGY missing alive gateway (seen0=%d seen1=%d)", g, seen0, seen1);
+    }
+    printf("  TOPOLOGY on both and compute gateways lists only gateway nodes {0, 1}\n");
+
+    /* 4. Gateway forwarding + EC layout end-to-end: create ec=2+1 volume (log on {0,1}, chunks on {0,2,3}) and
+     *    write & read via the NON-LEADER gateway (so both writes and reads forward). */
+    uint32_t vnum = 0;
+    char etxt[256] = "";
+    int rc;
+    for (uint64_t t0 = now_ms(); (rc = vol_add_ec(0, "sgwvol", 0, 2, 1, &vnum, etxt, sizeof etxt)) != 0; usleep(100000))
+        if ((rc != CLUSTER_ERR_FEW && rc != CLUSTER_ERR_NOTLEADER) || now_ms() - t0 > 30000)
+            die("storagegw: vol_add_ec failed: %s (%s)", cluster_strerror(rc), etxt);
+    await_isr(0, "sgwvol", 2, 20000, "storagegw: sgwvol ISR=2");
+
+    int leader = -1;
+    view(0, &vw);
+    const struct meta_volume *mv = meta_volume(&vw.m, vnum);
+    if (!mv || !mv->leader || mv->nrep != 2 || mv->nstripe != 3)
+        die("storagegw: bad sgwvol layout");
+    leader = server_of(mv->leader);
+    view_free(&vw);
+    int entry = leader == 0 ? 1 : 0; /* non-leader gateway (either compute or both) */
+
+    tsdbc *ce = client(entry);
+    tsdb_sid sid = 0;
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        rc = tsdbc_series_at(ce, "sgw.s0", "sgwvol", &sid);
+        if (rc == 0)
+            break;
+        if (now_ms() - t0 > 15000)
+            die("storagegw: forwarded series_at via gateway %d failed: %s", entry, tsdbc_strerror(rc));
+    }
+    int64_t ts_in[256];
+    float v_in[256];
+    for (int k = 0; k < 256; k++) {
+        ts_in[k] = 1700000000000LL + (int64_t)k * 1000;
+        v_in[k] = (float)(k * 1.5);
+    }
+    if ((rc = tsdbc_insert_series(ce, sid, ts_in, v_in, 256)) != 0)
+        die("storagegw: forwarded insert via gateway %d failed: %s", entry, tsdbc_strerror(rc));
+    tsdb_points pts = {0};
+    if ((rc = tsdbc_query_points_ex(ce, sid, ts_in[0], ts_in[255] + 1, NULL, &pts)) != 0 || pts.n != 256)
+        die("storagegw: forwarded query via gateway %d failed: rc=%d n=%zu", entry, rc, pts.n);
+    tsdb_points_free(&pts);
+    tsdbc_close(ce);
+    printf("  forwarded writes & reads via non-leader gateway %d (leader %d) succeeded\n", entry, leader);
+
+    /* 5. Dynamic role transition: restart node 2 from --role storage -> --role both -> --role storage.
+     *    Verify TOPOLOGY and FWD links expand to 3 gateways and then shrink back to 2 gateways cleanly. */
+    stop(2, SIGTERM);
+    snprintf(xa[2], sizeof xa[2],
+             "--disk %s:nvme --disk %s:hdd --role both --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+             "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+             d2n, d2h);
+    start(2);
+    struct disks_want w2_both = {ids[2], 2, META_ROLE_BOTH, META_CAP_BOTH};
+    await_view(0, p_member_disks, &w2_both, "storagegw: node 2 -> both");
+    links_await(0, "fwd", "none", 4);
+    links_await(0, "fwdq", "none", 4);
+    {
+        tsdbc *c0 = client(0);
+        tsdbc_topo *t = NULL;
+        for (uint64_t t0 = now_ms();; usleep(100000)) {
+            if (tsdbc_topology(c0, &t) == 0 && t && t->nnodes == 3)
+                break;
+            if (t) {
+                tsdbc_topology_free(t);
+                t = NULL;
+            }
+            if (now_ms() - t0 > 15000)
+                die("storagegw: TOPOLOGY did not expand to 3 gateways after node 2 -> both");
+        }
+        tsdbc_topology_free(t);
+        tsdbc_close(c0);
+        /* Direct client connection to node 2 now works as a gateway. */
+        tsdbc *c2 = client(2);
+        tsdb_points p2 = {0};
+        if ((rc = tsdbc_query_points_ex(c2, sid, ts_in[0], ts_in[255] + 1, NULL, &p2)) != 0 || p2.n != 256)
+            die("storagegw: forwarded query via promoted gateway node 2 failed: rc=%d n=%zu", rc, p2.n);
+        tsdb_points_free(&p2);
+        tsdbc_close(c2);
+    }
+    printf("  node 2 restarted as --role both: added to TOPOLOGY (3 gateways) and FWD links\n");
+
+    /* 5b. Move sgwvol's non-leader log replica onto node 2, then verify restarting node 2 as --role storage is REFUSED
+     *     while it holds a log replica (MUST-FIX 2 regression), and SUCCEEDS once moved back off. */
+    {
+        uint32_t from_id = ids[entry];
+        uint8_t mbody[16], *mrep = NULL;
+        size_t mrl = 0, mbl = cluster_volume_move_encode(vnum, from_id, ids[2], CLUSTER_MOVE_LOG, mbody);
+        int mrc = admin(0, CLUSTER_OP_VOLUME_MOVE, mbody, mbl, 1, &mrep, &mrl);
+        free(mrep);
+        if (mrc != 0)
+            die("storagegw: volume move --log %u -> %u failed: %s", from_id, ids[2], cluster_strerror(mrc));
+        for (uint64_t t0 = now_ms();; usleep(100000)) {
+            struct view v;
+            view(0, &v);
+            const struct meta_volume *mv2 = meta_volume(&v.m, vnum);
+            int has2 = 0, has_from = 0, learning = 0;
+            for (uint32_t k = 0; mv2 && k < mv2->nrep; k++) {
+                if (mv2->rep[k].node == ids[2])
+                    has2 = 1;
+                if (mv2->rep[k].node == from_id)
+                    has_from = 1;
+                if (mv2->rep[k].learner)
+                    learning = 1;
+            }
+            int isr_ok = mv2 && mv2->nisr == 2;
+            view_free(&v);
+            if (has2 && !has_from && !learning && isr_ok)
+                break;
+            if (now_ms() - t0 > 30000)
+                die("storagegw: volume move --log onto node 2 did not finish in 30 s");
+        }
+        /* Wait briefly so node 2 persists the updated metadata copy containing its new replica before stopping. */
+        for (uint64_t t0 = now_ms();; usleep(100000)) {
+            struct view v2;
+            view(2, &v2);
+            const struct meta_volume *mv2 = meta_volume(&v2.m, vnum);
+            int has2 = 0;
+            for (uint32_t k = 0; mv2 && k < mv2->nrep; k++)
+                if (mv2->rep[k].node == ids[2])
+                    has2 = 1;
+            view_free(&v2);
+            if (has2)
+                break;
+            if (now_ms() - t0 > 10000)
+                die("storagegw: node 2 did not apply sgwvol replica before stop");
+        }
+        stop(2, SIGTERM);
+        snprintf(xa[2], sizeof xa[2],
+                 "--disk %s:nvme --disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+                 "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+                 d2n, d2h);
+        int trc = start_try(2);
+        if (trc != TH_EXITED || !WIFEXITED(th_status) || WEXITSTATUS(th_status) != 1)
+            die("storagegw: node 2 started or crashed as --role storage despite holding a log replica (trc=%d status=0x%x)",
+                trc, th_status);
+        if (!log_has(2, "volume move --log"))
+            die("storagegw: node 2 refusal log missing 'volume move --log'");
+        printf("  restarting node 2 as --role storage while holding a log replica cleanly refused (exit 1)\n");
+
+        /* Exercise the leader-side propose_disks guard + cvol runtime guard by bypassing the startup check via
+         * allow_storage_start=1: leader must refuse MEMBER_ROLE->storage, keep node 2 as BOTH (and non-zero addr),
+         * and log the refusal; node 2's cvol runtime guard must refuse to open sgwvol. */
+        envs[2] = "allow_storage_start=1";
+        start(2);
+        await_log(0, "refuses role storage for node", 15000, "storagegw: leader propose_disks refusal log");
+        await_log(2, "--role storage node cannot serve log replica", 15000, "storagegw: node 2 cvol runtime guard log");
+        {
+            struct view v;
+            view(0, &v);
+            const struct meta_member *mb2 = meta_member(&v.m, ids[2]);
+            if (!mb2 || mb2->role != META_ROLE_BOTH)
+                die("storagegw: leader demoted node 2 to role %d despite held log replica", mb2 ? mb2->role : -1);
+            const char *col = strrchr(mb2->addr, ':');
+            if (!col || strcmp(col + 1, "0") == 0)
+                die("storagegw: leader overwrote node 2 addr to '%s' despite held log replica", mb2->addr);
+            view_free(&v);
+        }
+        stop(2, SIGTERM);
+        envs[2] = NULL;
+        printf("  leader propose_disks guard kept node 2 role=both & non-zero addr; cvol refused opening replica\n");
+
+        /* Restart node 2 as --role both, move the log replica back to `from_id`, and confirm --role storage now works. */
+        snprintf(xa[2], sizeof xa[2],
+                 "--disk %s:nvme --disk %s:hdd --role both --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+                 "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+                 d2n, d2h);
+        start(2);
+        await_isr(0, "sgwvol", 2, 20000, "storagegw: sgwvol ISR=2 after node 2 restart");
+        mbl = cluster_volume_move_encode(vnum, ids[2], from_id, CLUSTER_MOVE_LOG, mbody);
+        mrep = NULL;
+        mrl = 0;
+        mrc = admin(0, CLUSTER_OP_VOLUME_MOVE, mbody, mbl, 1, &mrep, &mrl);
+        free(mrep);
+        if (mrc != 0)
+            die("storagegw: volume move --log %u -> %u failed: %s", ids[2], from_id, cluster_strerror(mrc));
+        for (uint64_t t0 = now_ms();; usleep(100000)) {
+            struct view v;
+            view(0, &v);
+            const struct meta_volume *mv2 = meta_volume(&v.m, vnum);
+            int has2 = 0, has_from = 0, learning = 0;
+            for (uint32_t k = 0; mv2 && k < mv2->nrep; k++) {
+                if (mv2->rep[k].node == ids[2])
+                    has2 = 1;
+                if (mv2->rep[k].node == from_id)
+                    has_from = 1;
+                if (mv2->rep[k].learner)
+                    learning = 1;
+            }
+            int isr_ok = mv2 && mv2->nisr == 2;
+            view_free(&v);
+            if (!has2 && has_from && !learning && isr_ok)
+                break;
+            if (now_ms() - t0 > 30000)
+                die("storagegw: volume move --log off node 2 did not finish in 30 s");
+        }
+        for (uint64_t t0 = now_ms();; usleep(100000)) {
+            struct view v2;
+            view(2, &v2);
+            const struct meta_volume *mv2 = meta_volume(&v2.m, vnum);
+            int has2 = 0;
+            for (uint32_t k = 0; mv2 && k < mv2->nrep; k++)
+                if (mv2->rep[k].node == ids[2])
+                    has2 = 1;
+            view_free(&v2);
+            if (!has2)
+                break;
+            if (now_ms() - t0 > 10000)
+                die("storagegw: node 2 did not apply sgwvol removal before stop");
+        }
+    }
+
+    stop(2, SIGTERM);
+    snprintf(xa[2], sizeof xa[2],
+             "--disk %s:nvme --disk %s:hdd --role storage --ec-settle-grace-s 0 --ec-settle-keep-s 0 "
+             "--ec-settle-force-s 1 --merge-idle-s 1 --flush-interval-ms 200",
+             d2n, d2h);
+    start(2);
+    await_view(0, p_member_disks, &w2, "storagegw: node 2 -> storage again");
+    for (uint64_t t0 = now_ms();; usleep(100000)) {
+        char val[32] = "";
+        int lf = status_key(0, "links.fwd.none", val, sizeof val) ? atoi(val) : -1;
+        tsdbc *c0 = client(0);
+        tsdbc_topo *t = NULL;
+        size_t nn_topo = 0;
+        if (tsdbc_topology(c0, &t) == 0 && t) {
+            nn_topo = t->nnodes;
+            tsdbc_topology_free(t);
+        }
+        tsdbc_close(c0);
+        if (lf == 2 && nn_topo == 2)
+            break;
+        if (now_ms() - t0 > 15000)
+            die("storagegw: after node 2 -> storage, links.fwd.none=%d topo.nnodes=%zu (want 2, 2)", lf, nn_topo);
+    }
+    printf("  node 2 restarted as --role storage: removed from TOPOLOGY (2 gateways) and FWD links (2)\n");
+
+    /* 6. --exit-with-parent on a --role storage node must exit cleanly with status 0 (not hang on failwatch_main). */
+#ifdef __linux__
+    {
+        char odir[PATH_MAX], ohdd[PATH_MAX], ostate[PATH_MAX], opf[PATH_MAX], olog[PATH_MAX];
+        snprintf(odir, sizeof odir, "%s/sgw_orphan", base);
+        snprintf(ohdd, sizeof ohdd, "%s/hdd", odir);
+        snprintf(ostate, sizeof ostate, "%s/state", odir);
+        snprintf(opf, sizeof opf, "%s/port", odir);
+        snprintf(olog, sizeof olog, "%s/tsdbd.log", odir);
+        if ((mkdir(odir, 0755) != 0 && errno != EEXIST) || (mkdir(ostate, 0755) != 0 && errno != EEXIST))
+            die("storagegw: mkdir orphan: %s", strerror(errno));
+        disk_make(ohdd, "hdd");
+        if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0)
+            die("storagegw: PR_SET_CHILD_SUBREAPER: %s", strerror(errno));
+        int pp[2];
+        if (pipe(pp) != 0)
+            die("storagegw: pipe: %s", strerror(errno));
+        pid_t helper = fork();
+        if (helper < 0)
+            die("storagegw: fork helper: %s", strerror(errno));
+        if (helper == 0) {
+            close(pp[0]);
+            char ewp[64], dspec[PATH_MAX + 16];
+            snprintf(ewp, sizeof ewp, "--exit-with-parent=%d", (int)getpid());
+            snprintf(dspec, sizeof dspec, "%s:hdd", ohdd);
+            pid_t child = fork();
+            if (child == 0) {
+                close(pp[1]);
+                int fd = open(olog, O_WRONLY | O_CREAT | O_APPEND, 0644);
+                if (fd >= 0) {
+                    dup2(fd, 2);
+                    close(fd);
+                }
+                const char *bin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+                const char *av[] = {"tsdbd", "--no-auth", ewp, "--port-file", opf, "--cluster",
+                                    "--cluster-secret-file", secret_path, "--state-dir", ostate,
+                                    "--peer-port", "0", "--disk", dspec, "--role", "storage",
+                                    "--allow-shared-device", NULL};
+                execv(bin, (char *const *)av);
+                _exit(127);
+            }
+            if (child < 0)
+                _exit(2);
+            if (th_await(opf, child, 15000) <= 0) {
+                sgw_kill_safe(child, SIGKILL);
+                _exit(3);
+            }
+            if (write(pp[1], &child, sizeof child) != (ssize_t)sizeof child)
+                _exit(4);
+            close(pp[1]);
+            _exit(0); /* parent dies: --role storage child must see parent exit and terminate cleanly */
+        }
+        close(pp[1]);
+        pid_t opid = 0;
+        ssize_t rn = read(pp[0], &opid, sizeof opid);
+        close(pp[0]);
+        int hst = 0;
+        waitpid(helper, &hst, 0);
+        if (rn != (ssize_t)sizeof opid || opid <= 1 || !WIFEXITED(hst) || WEXITSTATUS(hst) != 0) {
+            prctl(PR_SET_CHILD_SUBREAPER, 0);
+            die("storagegw: orphan helper failed (rn=%zd opid=%d hst=%d)", rn, (int)opid, hst);
+        }
+        int ost = 0;
+        pid_t wr = 0;
+        for (uint64_t t0 = now_ms(); now_ms() - t0 < 10000; usleep(50000)) {
+            wr = waitpid(opid, &ost, WNOHANG);
+            if (wr == opid)
+                break;
+        }
+        prctl(PR_SET_CHILD_SUBREAPER, 0);
+        if (wr != opid) {
+            sgw_kill_safe(opid, SIGKILL);
+            waitpid(opid, NULL, 0);
+            die("storagegw: --role storage node (pid %d) hung after parent exited", (int)opid);
+        }
+        if (!WIFEXITED(ost) || WEXITSTATUS(ost) != 0)
+            die("storagegw: --role storage node exited abnormally after parent exit (status 0x%x)", ost);
+        printf("  --role storage node exited cleanly (status 0) after --exit-with-parent fired\n");
+    }
+#endif
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -48742,7 +49282,7 @@ int main(int argc, char **argv)
                {"ecbackduring", scen_ecbackduring}, {"ecbackafterwhole", scen_ecbackafterwhole}, {"logbackduring", scen_logbackduring},
                {"hddadd", scen_hddadd}, {"settings", scen_settings}, {"diskfill", scen_diskfill}, {"posbalance", scen_posbalance},
                {"adopt", scen_adopt}, {"salvage", scen_salvage}, {"compat", scen_compat}, {"upgrade", scen_upgrade},
-               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}};
+               {"prepare", scen_prepare}, {"preparequorum", scen_preparequorum}, {"statever", scen_statever}, {"clock", scen_clock}, {"backup", scen_backup}, {"backup2", scen_backup2}, {"restore", scen_restore}, {"restorecopy", scen_restorecopy}, {"restoreec", scen_restoreec}, {"restore2", scen_restore2}, {"backupconv", scen_backupconv}, {"salvagebackup", scen_salvagebackup}, {"storagegw", scen_storagegw}};
     int n = (int)(sizeof all / sizeof all[0]);
     for (int a = 2; a < argc; a++) { /* a name that matches nothing would run nothing and print OK */
         int known = 0;

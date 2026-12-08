@@ -1666,6 +1666,26 @@ static void test_r10_converting(void)
               "conv DROP: place_plan must not emit STRIPE_SET during DROP");
     place_out_free(&out);
 
+    /* Freshly joined storage-only member (addr HOST:0, ndisks=0, role=BOTH before first HBS_DISKS) must be refused
+     * for log replica placement by member_log_eval(). */
+    {
+        struct meta_state zm;
+        struct place_member zpm[3];
+        init_cluster_state(&zm, 3, NULL, zpm, 1);
+        snprintf(zm.members[2].addr, sizeof zm.members[2].addr, "127.0.0.1:0");
+        struct place_in zin = {.sm = &zm, .members = zpm, .nmembers = 3, .now_ms = 1000};
+        const char *why = NULL;
+        CHECK(place_member_log_ok(&zin, meta_member(&zm, 1), 0, &why) == 1, "zero-port: node 1 eligible");
+        CHECK(place_member_log_ok(&zin, meta_member(&zm, 3), 0, &why) == 0,
+              "zero-port: node 3 (addr :0, ndisks=0, role=BOTH) must be refused for log placement");
+        uint32_t reps[META_REPLICAS_MAX];
+        CHECK(place_volume(&zin, 3, reps) != 0,
+              "zero-port: replicas=3 with only 2 non-zero-port nodes must fail placement");
+        CHECK(place_volume(&zin, 2, reps) == 0 && reps[0] != 3 && reps[1] != 3,
+              "zero-port: replicas=2 must never select :0 node 3");
+        meta_free(&zm);
+    }
+
     meta_free(&sm);
 }
 

@@ -20,6 +20,17 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **Storage-only cluster nodes (`--role storage`) are now internal-only (no client gateway).**
+  - Only cluster nodes with `--role compute` or `--role both` act as client gateways (open the client port, run client
+    workers/TLS/client-RDMA, maintain `FWD`/`FWDQ` forwarding links, and appear in client `TOPOLOGY` discovery).
+  - `--role storage` nodes now serve internal peer and EC chunk traffic only: they bind no client listener (`--port` is
+    ignored), advertise client address `HOST:0`, skip `io_uring`/client workers/forwarding links, refuse `--tls-cert`
+    and `--client-rdma on`, and are excluded from client `TOPOLOGY` alongside witnesses.
+  - **Migration / rolling-upgrade note:** remove `--role storage` hosts from client seed lists (point clients at
+    `--role compute` or `--role both` gateways only). Before demoting an existing `--role both` member to
+    `--role storage`, evacuate any log replicas with `tsdb cluster volume move --log`; `tsdbd --role storage` refuses to
+    start while the member still holds log replicas. During a rolling upgrade of mixed builds, upgrade gateways before
+    switching storage nodes so clients are directed to gateway nodes only.
 - **Failover under heartbeat-only cuts, bounded owner forward queue, and streaming restore manifests (`server/cluster.c`,
   `server/tsdbd.c`, `server/fwd.[ch]`, `src/bkstore.[ch]`, `server/restore.c`).**
   - When a replicated volume leader's heartbeats to the Raft leader are cut while its peer/data links remain up, its

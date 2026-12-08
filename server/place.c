@@ -428,6 +428,11 @@ static int member_log_eval(const struct place_in *in, const struct meta_member *
                 *why_out = "the node's role is storage-only";
             return 0;
         }
+        if (mb->addr[0] && !meta_addr_has_client_port(mb->addr)) {
+            if (why_out)
+                *why_out = "the node has no client port (storage-only)";
+            return 0;
+        }
         if (mb->ndisks > 0 && !(meta_member_effective_cap(mb) & META_CAP_COMPUTE)) {
             if (why_out)
                 *why_out = "the node is not compute-capable";

@@ -14,6 +14,9 @@
 /* Starts the manager thread for the handle `t` (already in cluster mode, tsdb_cvol_mode) whose root is `dir`, and
  * hooks it into the cluster thread (cluster_set_volume_watch, cluster_set_reporter): call before cluster_start.
  * 0, or -1 with a line on stderr. */
+/* Mark this process as storage-only (--role storage): refuse to open or lead any log replica at runtime (guards
+ * against stale persisted metadata at startup). Call before cvol_start. */
+void cvol_set_storage_only(int on);
 int cvol_start(tsdb *t, const char *dir);
 /* Signal that disks_start() has finished (authoritative disk classes, states and store_ids are ready); the volume
  * manager waits for this before scanning or opening any volume. */

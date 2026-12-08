@@ -2,8 +2,8 @@
 /*
  * tsdbd's forwarding links (fwd.h): one thread that makes the instance once this server is a member, registers its
  * peerlink for PL_KIND_FWD and PL_KIND_FWDQ in the cluster's acceptor table, and keeps its members to the metadata
- * copy (polled through cluster_copy_builds, a read of one shared counter, every 100 ms). Every node holds the links,
- * replicated volumes or not: forwarding needs them wherever a client may enter (ha.md 9.1).
+ * copy (polled through cluster_copy_builds, a read of one shared counter, every 100 ms). Only gateway members
+ * (--role compute or --role both) hold forwarding links: storage-only nodes and witnesses serve internal traffic only.
  */
 #include "fwd.h"
 
@@ -60,7 +60,7 @@ static void members_of(struct fwd *f, const struct cluster_copy *c)
     uint32_t n = 0;
     for (uint32_t i = 0; i < c->nmembers; i++) {
         const struct cluster_copy_member *cm = &c->members[i];
-        if (cm->state >= META_OUT || !cm->peer[0])
+        if (cm->state >= META_OUT || !cm->peer[0] || !cluster_member_is_gateway(cm))
             continue;
         m[n].id = cm->id;
         snprintf(m[n].peer, sizeof m[n].peer, "%s", cm->peer);

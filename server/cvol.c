@@ -152,7 +152,9 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     pthread_t th;
-    int started, stop, dirty, active, disks_ready;
+    int started, stop, dirty, active, disks_ready, storage_only;
+    uint32_t storage_warned[CLUSTER_REPORT_VOLS];
+    uint32_t nstorage_warned;
     int salvage_active;
     pthread_cond_t salvage_cv;
     int restore_active;
@@ -848,6 +850,28 @@ static void on_watch(void *arg, uint32_t self, const struct cluster_vol_rec *v, 
     M.self = self;
     if (n > CLUSTER_REPORT_VOLS)
         n = CLUSTER_REPORT_VOLS;
+    if (M.storage_only) {
+        /* Runtime guard: a --role storage node has no client gateway or FWD links and must never open or lead a log
+         * replica even if its persisted copy at startup was stale and missed a recent REPLICA_ADD. */
+        for (uint32_t i = 0; i < n; i++) {
+            int warned = 0;
+            for (uint32_t k = 0; k < M.nstorage_warned; k++)
+                if (M.storage_warned[k] == v[i].number)
+                    warned = 1;
+            if (!warned) {
+                if (M.nstorage_warned < CLUSTER_REPORT_VOLS)
+                    M.storage_warned[M.nstorage_warned++] = v[i].number;
+                say("--role storage node cannot serve log replica for volume %" PRIu32
+                    " '%s'; restart as --role both and run 'tsdb cluster volume move --log'",
+                    v[i].number, v[i].name);
+            }
+        }
+        M.nrecs = 0;
+        M.dirty = 1;
+        pthread_cond_signal(&M.cv);
+        pthread_mutex_unlock(&M.mu);
+        return;
+    }
     memcpy(M.recs, v, n * sizeof *v);
     M.nrecs = n;
     for (uint32_t i = 0; M.stale_first && i < n; i++)
@@ -1032,6 +1056,14 @@ void cvol_disks_ready(void)
 static void cvol_salvage_run(void *arg, const struct cluster_salvage_req *req, cluster_salvage_done_fn done,
                              void *cb_arg);
 static void cvol_volcmd(void *arg, const struct cluster_volcmd *c, uint32_t from);
+
+void cvol_set_storage_only(int on)
+{
+    pthread_mutex_lock(&M.mu);
+    M.storage_only = on != 0;
+    M.nstorage_warned = 0;
+    pthread_mutex_unlock(&M.mu);
+}
 
 int cvol_start(tsdb *t, const char *dir)
 {

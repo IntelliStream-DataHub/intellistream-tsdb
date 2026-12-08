@@ -31,8 +31,10 @@ struct cluster_cfg {
     int read_barrier_off;       /* --read-barrier off: this node runs without it; its heartbeat says so */
     const uint8_t *secret;      /* the cluster secret (every member and the CLI hold the same bytes) */
     size_t secret_len;
-    int loop_gated;             /* 1: heartbeats only while the serving loop stamps (cluster_loop_stamp); 0: the
-                                 * witness, which serves nothing */
+    int loop_gated;             /* 1: heartbeats only while the serving loop stamps (cluster_loop_stamp); 0: witness
+                                 * and storage-only nodes, which run no client serving loop */
+    int refuse_log_replicas;    /* 1 (--role storage): refuse cluster_start synchronously before starting threads or
+                                 * heartbeats if the persisted metadata state still lists this member as a log replica */
 };
 
 /* Reads <dir>/meta/NODE (a new incarnation, synced) and starts the thread. 0, or -1 with a line on stderr. */
@@ -433,6 +435,7 @@ struct cluster_copy_member {
     uint32_t id;
     uint32_t replaced_by;     /* R9/R13: non-zero while node replace OLD NEW is active on this member */
     uint8_t state;            /* enum meta_member_state */
+    uint8_t flags;            /* enum meta_member_flags */
     uint8_t role;             /* enum meta_role (R13, E20, E49) */
     uint8_t capability;       /* enum meta_cap bitmask (R13, E49) */
     char addr[META_ADDR_MAX]; /* the client address, host:port */
@@ -499,6 +502,15 @@ unsigned long cluster_copy_builds(void);
  * intact, else -1. why: a line either way (counts, the longest swap). */
 int cluster_copy_stress(unsigned readers, unsigned long publishes, unsigned ms, char *why, size_t wn);
 const struct cluster_copy_member *cluster_copy_member(const struct cluster_copy *c, uint32_t id); /* NULL: none */
+/* True when member `m` acts as a client gateway (accepts client connections and forwarding): role is compute or both,
+ * not a witness (META_MF_VOLUMES_OK), and advertises a non-zero client port. Storage-only nodes (--role storage) and
+ * witnesses serve internal cluster traffic only. */
+static inline bool cluster_member_is_gateway(const struct cluster_copy_member *m)
+{
+    if (!m || !(m->flags & META_MF_VOLUMES_OK) || m->role == META_ROLE_STORAGE)
+        return false;
+    return meta_addr_has_client_port(m->addr) != 0;
+}
 /* R13 (E49, E52): copy member `node`'s committed disks, declared role and computed capability from the published
  * metadata copy (any thread, lock-free via cluster_copy_get). Returns the count copied into `out[0..cap)` (capped at
  * `cap`), or -1 if no copy is published or `node` is unknown. `out` may be NULL when only metadata pointers are read.

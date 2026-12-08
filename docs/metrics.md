@@ -31,8 +31,8 @@ directory) and `path`.
 | metric | type | meaning |
 |---|---|---|
 | `tsdb_build_info{version,build,simd,cpu_level}` | gauge | always 1; `version` is the release (e.g. 0.11.0), `build` the git describe of the build; `cpu_level` is `native`, or the codec level of a portable build |
-| `tsdb_io_backend_info{backend}` | gauge | `io_uring` or `epoll` |
-| `tsdb_role_info{role}` | gauge | `writer`, `read-only` or `follower` |
+| `tsdb_io_backend_info{backend}` | gauge | `io_uring`, `epoll`, or `none` (on `--role storage` nodes, which run no client event loop) |
+| `tsdb_role_info{role}` | gauge | `writer`, `read-only`, `follower`, or `storage` (cluster `--role storage` nodes) |
 | `tsdb_start_time_seconds` | gauge | Unix time of the start |
 | `tsdb_clock_unsynchronized` | gauge | 1 when the local kernel clock reports unsynchronized (`adjtimex` `STA_UNSYNC` or `TIME_ERROR`), else 0 (exported on every Linux server; omitted where unavailable) |
 | `tsdb_clock_max_error_seconds` | gauge | local kernel clock maximum error bound in seconds (`adjtimex` `maxerror`; exported on every Linux server; omitted where unavailable) |

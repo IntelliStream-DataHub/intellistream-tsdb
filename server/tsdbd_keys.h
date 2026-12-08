@@ -178,8 +178,8 @@ static const struct cfg_key tsdbd_keys[] = {
     CK_I("cluster.fwd.workers", "fwd-workers", "4",
          "Worker threads reserved for requests other members forward here (more start while all of them wait)."),
     CK_E("cluster.role", "role", "both|compute|storage", "both",
-         "Declared role of this member: both (compute and storage as disks allow), compute (log replicas only), or "
-         "storage (chunk stores only)."),
+         "Declared role of this member: both (client gateway, compute and storage as disks allow), compute (client "
+         "gateway and log replicas only), or storage (internal cluster traffic and chunk stores only; no client port)."),
     CK_B("cluster.allow.shared.device", "allow-shared-device", "false",
          "Allow a disk on the same file system as /, cluster.state.dir or another disk (for test harnesses and "
          "one-disk development hosts; health warns while set)."),

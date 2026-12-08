@@ -228,7 +228,7 @@ tsdbd \
 ```
 
 - **Optional RDMA (InfiniBand / RoCE):** append `--peer-rdma auto --peer-rdma-pool-mb 1024 --peer-rdma-poll-us 25 --client-rdma auto --client-rdma-pool-mb 1024` (with `LimitMEMLOCK=infinity` in systemd).
-- **Storage-only nodes:** for cheap cold EC capacity expansion without taking WAL replicas or write leaders, start extra HDD-heavy servers with `--role storage` and only HDD `--disk` entries.
+- **Storage-only nodes:** for cheap cold EC capacity expansion without client traffic, WAL replicas, or write leaders, start extra HDD-heavy servers with `--role storage` and only HDD `--disk` entries (only `--role compute` and `--role both` nodes open a client gateway port).
 
 ### 3. Build the EC Cluster in One Command
 

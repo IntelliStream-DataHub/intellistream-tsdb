@@ -951,13 +951,14 @@ the log group, R3's replication is the young tier, R4's rebuild is the log-posit
 
 `tsdbd --cluster --role compute|storage|both` (default `both`), recorded in the member record (`META_OP_MEMBER_ADD`
 flags, server/meta.h:267).
-- **compute**: leads volumes, holds log replicas (WAL, memtables, young parts, `.ec` index files; local NVMe),
+- **compute**: acts as a client gateway, leads volumes, holds log replicas (WAL, memtables, young parts, `.ec` index files; local NVMe),
   answers queries, keeps the granule cache, runs settles and merges. Needs CPU, RAM and NVMe sized by §4 (terabytes
   at high ingest or large settled volumes).
-- **storage**: holds chunks only, one store per disk (E27). No engine, no WAL, no queries: a chunk server (put, read
+- **storage**: serves internal cluster traffic only (no client port, no request forwarding, excluded from client
+  `TOPOLOGY`); holds chunks only, one store per disk (E27). No engine, no WAL, no queries: a chunk server (put, read
   range, list, delete, scrub). Needs capacity. HDDs serve it with the costs §3.4 and §5.3 state (a cold granule read
   is a seek; a rebuild is bound by the disks), and E31's hedging; NVMe where old data is decoded often.
-- **both**: either, today's servers.
+- **both**: acts as a client gateway and serves both compute and storage, today's servers.
 
 *2026-11-11* (E49, §15.5): the role a server can take follows from its disks. A fast disk (NVMe, SSD) makes it
 compute-capable, a capacity disk (hard drive) storage-capable, so one server with NVMe and hard drives is `both` with
@@ -1636,7 +1637,7 @@ day), `TsdbNoRoomToRebuild{use}`.
 | NVMe only, `--role compute` | compute | separated clusters (§9): leaders, young data, indexes, cache |
 | hard drives only | storage | chunk servers |
 | hard drives only, `log_on_hdd` on | storage, and compute only when too few fast servers are left (slow inserts) | a cluster with no or few fast disks; health warns |
-| any, `--role storage` | storage | a box kept out of leadership |
+| any, `--role storage` | storage (internal cluster traffic only; no client gateway) | a box kept out of client traffic and leadership |
 
 A cluster may mix all of these. `cluster init`'s default redundancy (E34) counts storage-capable servers; with mixed
 servers `ec=4+2` with 7 of them is the default as before. Ingest capacity (§4) counts compute-capable servers; sizing

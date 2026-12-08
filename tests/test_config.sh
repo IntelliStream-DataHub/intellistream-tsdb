@@ -360,6 +360,10 @@ refused "--disk without --cluster" "for --cluster" "$B/tsdbd" --no-config --dir 
 refused "bad --disk class" "unknown class" "$B/tsdbd" --no-config --cluster --cluster-secret-file /s --state-dir /st --disk /nvme0:tape --check-config
 refused "bad --role" "expected both, compute or storage" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role worker --check-config
 refused "--role without --cluster" "cluster settings are given (--role)" "$B/tsdbd" --no-config --dir /x --role compute --check-config
+refused "--role storage with --client-rdma on" "no client gateway" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role storage --client-rdma on --check-config
+refused "--role storage with --tls-cert" "no client gateway" "$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role storage --tls-cert /c --tls-key /k --check-config
+out=$("$B/tsdbd" --no-config --dir /x --cluster --cluster-secret-file /s --state-dir /st --role storage --check-config 2>&1) || fail "--role storage --check-config refused: $out"
+check "--role storage effective" "$(echo "$out" | grep '^cluster.role = ')" "cluster.role = storage"
 refused "--allow-shared-device without --cluster" "cluster settings are given (--allow-shared-device)" "$B/tsdbd" --no-config --dir /x --allow-shared-device --check-config
 
 # storage.tiers and storage.tier.cache (R15 D16, D17)

@@ -1878,6 +1878,8 @@ static _Atomic unsigned refused_foreign, client_connects;
 
 static int connect_node(int i, int true_port, tsdbc **c)
 {
+    if (strcmp(nodes[i].role, "storage") == 0)
+        return -1; /* storage-only nodes serve internal cluster traffic only (no client gateway) */
     pid_t pid;
     int cport;
     pthread_mutex_lock(&tbl_mu);
@@ -2022,9 +2024,17 @@ static int kv_pick(int hi, int *next, uint64_t *r)
 {
     if (!kv_roam)
         return hist_target(hi);
-    int n = *next >= 0 ? *next : (int)(mix(*r += 1) % (uint64_t)nn);
+    if (*next >= 0 && strcmp(nodes[*next].role, "storage") != 0) {
+        int n = *next;
+        *next = -1;
+        return n;
+    }
     *next = -1;
-    return n;
+    int gw[MAXN], ngw = 0;
+    for (int i = 0; i < nn; i++)
+        if (strcmp(nodes[i].role, "storage") != 0)
+            gw[ngw++] = i;
+    return ngw > 0 ? gw[mix(*r += 1) % (uint64_t)ngw] : (int)(mix(*r += 1) % (uint64_t)nn);
 }
 
 /* after a failed request on node `from`: a MOVED sets *next to the node it names; 1 when it was a MOVED */
@@ -6108,7 +6118,7 @@ static int soak_connect_vol_leader(struct soak_vol *sv, tsdbc **out)
     if (lead >= 0 && connect_node(lead, 1, out) == 0)
         return 0;
     for (int i = 0; i < nn; i++) {
-        if (!nodes[i].dead_for_good && connect_node(i, 1, out) == 0)
+        if (!nodes[i].dead_for_good && strcmp(nodes[i].role, "storage") != 0 && connect_node(i, 1, out) == 0)
             return 0;
     }
     return -1;

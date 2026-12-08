@@ -108,7 +108,8 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 - **Cluster disk keys (`storage.disks`, `cluster.role`, `cluster.allow.shared.device`, `cluster.adopt`):** in cluster
   mode, `storage.disks` (`--disk`) declares the node's initialised disks (`PATH[:CLASS]`, comma-separated; each
   initialised with `tsdb disk init`; replaces the removed `--chunk-dir` / `cluster.chunk.dir`). `cluster.role` (`--role`)
-  narrows the capability derived from the disks (`both`, `compute`, or `storage`), `cluster.allow.shared.device`
+  narrows the capability derived from the disks (`both`, `compute`, or `storage`; `both` and `compute` act as client
+  gateways, while `storage` serves internal cluster traffic only with no client port), `cluster.allow.shared.device`
   (`--allow-shared-device`) lifts the `st_dev` isolation check for test harnesses and single-disk dev hosts (emitting a
   health warning), and `cluster.adopt` (`--adopt OLD`) accepts a replaced member's disks as pending adoption until
   `tsdb cluster node replace OLD NEW` commits.
@@ -195,7 +196,7 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `cluster.fwd.max.age` | `--fwd-max-age-ms` | duration (plain: ms) | 1s | A request older than this since it was read is never forwarded, and its leader refuses it (UNAVAILABLE). At most 2 s: clients resend no earlier than 3 s after sending. |
 | `cluster.fwd.reply` | `--fwd-reply-ms` | duration (plain: ms) | 30s | How long a forwarded request may wait for its leader's reply before the client's connection is closed without an answer (its outcome is unknown). 0: no limit (a dead link still ends it). |
 | `cluster.fwd.workers` | `--fwd-workers` | integer | 4 | Worker threads reserved for requests other members forward here (more start while all of them wait). |
-| `cluster.role` | `--role` | both,compute,storage | both | Declared role of this member: both (compute and storage as disks allow), compute (log replicas only), or storage (chunk stores only). |
+| `cluster.role` | `--role` | both,compute,storage | both | Declared role of this member: both (client gateway, compute and storage as disks allow), compute (client gateway and log replicas only), or storage (internal cluster traffic and chunk stores only; no client port). |
 | `cluster.allow.shared.device` | `--allow-shared-device` | boolean | false | Allow a disk on the same file system as /, cluster.state.dir or another disk (for test harnesses and one-disk development hosts; health warns while set). |
 | `cluster.adopt` | `--adopt` | integer | 0 | Adopt disks belonging to replaced member id OLD after tsdb cluster node replace OLD NEW commits (0: off). |
 | `cluster.chunk.rate` | `--chunk-rate-mb-s` | integer | 256 | MB/s of chunk puts to other members, all links together: a cap of its own, apart from replication's. |

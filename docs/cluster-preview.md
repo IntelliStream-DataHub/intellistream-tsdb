@@ -903,7 +903,7 @@ Everything below is off without `--cluster`.
 | `--bmc ADDR` | The address of the server's management controller, for the `bmc` failover. Stored; nothing uses it yet. |
 | `--read-barrier on\|off` | This server's own read barrier setting, for shared volumes. Default `on`. |
 | `--disk PATH[:CLASS]` | Repeatable: declare a disk initialised with `tsdb disk init` (`nvme`, `ssd`, or `hdd`; config key `storage.disks`). Replaces `--chunk-dir`. Fast disks hold log replicas (`v<N>/`); capacity disks hold chunk stores (`<disk>/chunks/`), or fast disks hold both when no capacity disk is present. |
-| `--role both\|compute\|storage` | Narrow this member's capability derived from its disks (`both` default, `compute` log replicas only, `storage` chunk stores only). |
+| `--role both\|compute\|storage` | Narrow this member's capability derived from its disks (`both` default: client gateway + compute/storage, `compute`: client gateway + log replicas only, `storage`: internal cluster traffic and chunk stores only, no client port). |
 | `--allow-shared-device` | Lift the start-time `st_dev` isolation check against `/`, `--state-dir`, and sibling disks (for test harnesses and single-disk dev hosts; health warns while set). |
 | `--adopt OLD` | Accept disks bound to replaced member `OLD` as pending adoption (serving nothing until `tsdb cluster node replace OLD NEW` commits, then rebinding `DISK` metadata and reconciling chunks). |
 | `--wal-sync-ms` | Must stay 0 (sync every write before its answer, the default) with `--cluster`: the server refuses to start otherwise. |

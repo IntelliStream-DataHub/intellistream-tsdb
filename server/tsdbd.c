@@ -451,6 +451,8 @@ static int wake_fd = -1;
 static int wake_wr = -1;
 static void wake_signal(void)
 {
+    if (wake_wr < 0)
+        return;
     char b = 1;
     if (write(wake_wr, &b, 1) != 1) {
         /* EAGAIN: full, so the loop will wake anyway */
@@ -477,6 +479,8 @@ static int wake_open(void)
 #else
 static void wake_signal(void)
 {
+    if (wake_fd < 0)
+        return;
     uint64_t one = 1;
     if (write(wake_fd, &one, 8) != 8) {
         /* the counter cannot overflow in practice; the main thread will see the note */
@@ -3504,14 +3508,15 @@ static int route_decide(req *r)
     return 1;
 }
 
-/* TOPOLOGY on a cluster node (S2-1), from the metadata copy's snapshot, no I/O: every member as a node (its client
- * address, alive while UP), and per volume one entry per replica in record order: the leader OWNER, a replica in the
- * ISR STANDBY, any other FOLLOWER (D9; cluster_copy_role), `owner` that member and `addr` its client address. Health
- * (D-S6): the owner's entry of a volume led here has this server's own view (vol_health), of one led elsewhere what
- * the copy says (AVAILABLE while the leader is UP, else UNAVAILABLE NO_OWNER); a replica's entry is AVAILABLE while its
- * member is UP, else UNAVAILABLE UNREACHABLE. Paths: a superuser's, of the entries of this server. gen is the hash of
- * the reply with the copy's applied index folded in. No snapshot yet: UNAVAILABLE. An epoch at or above
- * META_EPOCH_LIMIT does not fit the wire: logged and answered UNAVAILABLE. */
+/* TOPOLOGY on a cluster node (S2-1), from the metadata copy's snapshot, no I/O: every gateway member as a node
+ * (--role compute or --role both, excluding storage-only nodes and witnesses; its client address, alive while UP), and
+ * per volume one entry per replica in record order: the leader OWNER, a replica in the ISR STANDBY, any other FOLLOWER
+ * (D9; cluster_copy_role), `owner` that member and `addr` its client address. Health (D-S6): the owner's entry of a
+ * volume led here has this server's own view (vol_health), of one led elsewhere what the copy says (AVAILABLE while the
+ * leader is UP, else UNAVAILABLE NO_OWNER); a replica's entry is AVAILABLE while its member is UP, else UNAVAILABLE
+ * UNREACHABLE. Paths: a superuser's, of the entries of this server. gen is the hash of the reply with the copy's applied
+ * index folded in. No snapshot yet: UNAVAILABLE. An epoch at or above META_EPOCH_LIMIT does not fit the wire: logged
+ * and answered UNAVAILABLE. */
 static void topology_cluster(req *r)
 {
     conn *c = r->c;
@@ -3541,9 +3546,15 @@ static void topology_cluster(req *r)
         reply_status(c, r->id, TSDB_ERR_NOMEM);
         return;
     }
-    size_t at = tsdb_wire_put_topo_head(buf, cap, 0, cp->nmembers);
+    uint32_t ngw = 0;
+    for (uint32_t i = 0; i < cp->nmembers; i++)
+        if (cluster_member_is_gateway(&cp->members[i]))
+            ngw++;
+    size_t at = tsdb_wire_put_topo_head(buf, cap, 0, ngw);
     for (uint32_t i = 0; i < cp->nmembers; i++) {
         const struct cluster_copy_member *m = &cp->members[i];
+        if (!cluster_member_is_gateway(m))
+            continue;
         tsdb_topo_node node = {m->id, m->state == META_UP, m->addr, (uint16_t)strlen(m->addr)};
         at += tsdb_wire_put_topo_node(buf + at, cap - at, &node);
     }
@@ -8300,7 +8311,8 @@ static void *failwatch_main(void *arg)
         if (triggered) {
             fprintf(stderr, "tsdbd: storage failure, exiting: %s\n", msg);
             atomic_store(&db_failed, true);
-            shutdown(lfd, SHUT_RDWR); /* new clients go elsewhere; ends the accept thread */
+            if (lfd >= 0)
+                shutdown(lfd, SHUT_RDWR); /* new clients go elsewhere; ends the accept thread */
             cluster_failstop_beat(100); /* R9 (D5): one last beat (<= 100 ms) so leader marks DOWN/failstop at once */
             struct timespec grace = {0, 200000000}; /* replies in flight (TSDB_ERR_IO for writes) go out */
             nanosleep(&grace, NULL);
@@ -8325,6 +8337,21 @@ static void on_signal(int sig)
     (void)sig;
     stopping = 1;
     wake_signal();
+}
+
+/* Blocking wait loop for nodes that run no client event loop (--witness and --role storage). Sets `stopping` on
+ * --exit-with-parent so auxiliary threads such as failwatch_main exit cleanly instead of blocking shutdown. */
+static void wait_until_stop(pid_t start_ppid)
+{
+    while (!atomic_load(&stopping)) {
+        if (start_ppid && getppid() != start_ppid) {
+            fprintf(stderr, "tsdbd: --exit-with-parent: parent %d exited, stopping\n", (int)start_ppid);
+            atomic_store(&stopping, 1);
+            break;
+        }
+        struct timespec d = {0, 50000000};
+        nanosleep(&d, NULL);
+    }
 }
 
 #ifdef TSDB_TEST_RDMAFAKE
@@ -9600,6 +9627,23 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         free(tier_cfg_entries);
         return 2;
     }
+    int storage_only = cluster_on && !witness && cluster_role == META_ROLE_STORAGE;
+    if (storage_only && crdma_mode == PL_RDMA_ON) {
+        fprintf(stderr, "tsdbd: --role storage serves internal cluster traffic only (no client gateway): "
+                        "--client-rdma on is not valid\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
+    if (storage_only && tls_cert) {
+        fprintf(stderr, "tsdbd: --role storage serves internal cluster traffic only (no client gateway): "
+                        "--tls-cert is not valid\n");
+        free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+        free(disk_specs);
+        free(tier_cfg_entries);
+        return 2;
+    }
     if ((!dir && !witness && !(cluster_on && ndisks > 0)) || nworkers < 1 || send_timeout_s < 1 || metrics_port < 0 ||
         metrics_port > 65535 || (metrics_addr && !metrics_on) || (cluster_opts && !cluster_on)) {
     usage:
@@ -9849,14 +9893,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             fprintf(stderr, "tsdbd: cannot write %s: %s\n", port_file, strerror(errno));
             return 1;
         }
-        while (!atomic_load(&stopping)) {
-            if (start_ppid && getppid() != start_ppid) {
-                fprintf(stderr, "tsdbd: --exit-with-parent: parent %d exited, stopping\n", (int)start_ppid);
-                break;
-            }
-            struct timespec d = {0, 50000000};
-            nanosleep(&d, NULL);
-        }
+        wait_until_stop(start_ppid);
         fprintf(stderr, "tsdbd: shutting down\n");
         cluster_stop();
         return 0;
@@ -9992,7 +10029,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     if (hooks && hooks->ext_auth)
         auth_set_ext(hooks->ext_auth);
     /* A13: login unless --no-auth, and then a superuser must exist; USERS is read before anyone connects */
-    if (no_auth) {
+    if (no_auth && !storage_only) {
         char wb[512];
         const char *w = cfg_where_opt(g_cfg.path ? &g_cfg : NULL, orig_argc, orig_argv, "no-auth", wb, sizeof wb);
         fprintf(stderr, "tsdbd: %s%s: no login, every client may read and write every series (user admin ops "
@@ -10005,7 +10042,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                                cluster_user_sync, cluster_users_through};
     if (cluster_on) /* S2-1: the users are the metadata group's, never the root's USERS */
         auth_set_group(&group_users);
-    if (auth_init(dir, !no_auth, !o.read_only && !o.follow, db) != 0) {
+    if (auth_init(dir, !no_auth && !storage_only, !o.read_only && !o.follow, db) != 0) {
         tn_stop();
         tsdb_close(db);
         return 1;
@@ -10036,12 +10073,20 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     }
     /* static: the accept and failwatch threads read it through a pointer, and a startup failure after they began
      * (the port file) returns from main while they may not have read it yet */
-    static int lfd;
+    static int lfd = -1;
     if (cluster_on && peer_port < 0) /* by default the client port + 1; with --port 0 one the kernel chooses */
         peer_port = port == 0 || port == 65535 ? 0 : port + 1;
-    lfd = listen_on(addr, &port);
-    if (lfd < 0)
-        return 1;
+    if (storage_only) {
+        if (port > 0 && port != TSDB_DEFAULT_PORT)
+            fprintf(stderr, "tsdbd: --role storage: ignoring --port %d (storage nodes serve internal cluster traffic only)\n",
+                    port);
+        lfd = -1;
+        port = 0;
+    } else {
+        lfd = listen_on(addr, &port);
+        if (lfd < 0)
+            return 1;
+    }
     int pfd = -1;
     if (cluster_on) {
         peerlink_set_allow_ipoib(allow_ipoib);
@@ -10063,49 +10108,51 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     }
     if (metrics_on && (mfd = listen_on(metrics_addr ? metrics_addr : addr, &metrics_port)) < 0)
         return 1;
-    wake_fd = wake_open();
-    if (wake_fd < 0) {
-        fprintf(stderr, "tsdbd: wake-up descriptor: %s\n", strerror(errno));
-        return 1;
-    }
+    if (!storage_only) {
+        wake_fd = wake_open();
+        if (wake_fd < 0) {
+            fprintf(stderr, "tsdbd: wake-up descriptor: %s\n", strerror(errno));
+            return 1;
+        }
 #ifdef TSDBD_NO_URING
-    if (io == IO_URING) {
-        fprintf(stderr, "tsdbd: io_uring: not in this build (NO_URING=1)\n");
-        return 1;
-    }
-    io = IO_EPOLL;
+        if (io == IO_URING) {
+            fprintf(stderr, "tsdbd: io_uring: not in this build (NO_URING=1)\n");
+            return 1;
+        }
+        io = IO_EPOLL;
 #else
-    if (io != IO_EPOLL) {
-        struct io_uring_params params = {.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN};
-        if ((rc = io_uring_queue_init_params(4096, &ring, &params)) < 0) {
-            params = (struct io_uring_params){0}; /* older kernels */
-            rc = io_uring_queue_init_params(4096, &ring, &params);
+        if (io != IO_EPOLL) {
+            struct io_uring_params params = {.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN};
+            if ((rc = io_uring_queue_init_params(4096, &ring, &params)) < 0) {
+                params = (struct io_uring_params){0}; /* older kernels */
+                rc = io_uring_queue_init_params(4096, &ring, &params);
+            }
+            /* Under auto every error falls back, the reason logged: EPERM is policy
+             * (kernel.io_uring_disabled, seccomp), ENOSYS a kernel without it, EINVAL
+             * one too old for what we ask, EACCES a security module, ENOMEM a locked
+             * memory limit; epoll serves the same clients in all of these. */
+            if (rc < 0 && io == IO_URING) {
+                fprintf(stderr, "tsdbd: io_uring: %s\n", strerror(-rc));
+                return 1;
+            }
+            if (rc < 0)
+                fprintf(stderr, "tsdbd: io_uring unavailable (%s%s), using epoll\n", strerror(-rc),
+                        rc == -EPERM ? ": see sysctl kernel.io_uring_disabled" : "");
+            io = rc < 0 ? IO_EPOLL : IO_URING;
         }
-        /* Under auto every error falls back, the reason logged: EPERM is policy
-         * (kernel.io_uring_disabled, seccomp), ENOSYS a kernel without it, EINVAL
-         * one too old for what we ask, EACCES a security module, ENOMEM a locked
-         * memory limit; epoll serves the same clients in all of these. */
-        if (rc < 0 && io == IO_URING) {
-            fprintf(stderr, "tsdbd: io_uring: %s\n", strerror(-rc));
-            return 1;
-        }
-        if (rc < 0)
-            fprintf(stderr, "tsdbd: io_uring unavailable (%s%s), using epoll\n", strerror(-rc),
-                    rc == -EPERM ? ": see sysctl kernel.io_uring_disabled" : "");
-        io = rc < 0 ? IO_EPOLL : IO_URING;
-    }
 #endif
-    tick_fd = tick_open();
-    if (tick_fd < 0) {
-        fprintf(stderr, "tsdbd: " TICK_WHAT ": %s\n", strerror(errno));
-        return 1;
-    }
-    if (io == IO_EPOLL) {
-        struct epoll_event e = {.events = EPOLLIN, .data.fd = wake_fd}, t = {.events = EPOLLIN, .data.fd = tick_fd};
-        if ((epfd = epoll_create1(EPOLL_CLOEXEC)) < 0 || epoll_ctl(epfd, EPOLL_CTL_ADD, wake_fd, &e) != 0 ||
-            epoll_ctl(epfd, EPOLL_CTL_ADD, tick_fd, &t) != 0) {
-            fprintf(stderr, "tsdbd: epoll: %s\n", strerror(errno));
+        tick_fd = tick_open();
+        if (tick_fd < 0) {
+            fprintf(stderr, "tsdbd: " TICK_WHAT ": %s\n", strerror(errno));
             return 1;
+        }
+        if (io == IO_EPOLL) {
+            struct epoll_event e = {.events = EPOLLIN, .data.fd = wake_fd}, t = {.events = EPOLLIN, .data.fd = tick_fd};
+            if ((epfd = epoll_create1(EPOLL_CLOEXEC)) < 0 || epoll_ctl(epfd, EPOLL_CTL_ADD, wake_fd, &e) != 0 ||
+                epoll_ctl(epfd, EPOLL_CTL_ADD, tick_fd, &t) != 0) {
+                fprintf(stderr, "tsdbd: epoll: %s\n", strerror(errno));
+                return 1;
+            }
         }
     }
     signal(SIGINT, on_signal);
@@ -10114,9 +10161,10 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     /* SIGHUP reads the --tenants file again; without one there is nothing to reload, and a closing terminal must not
      * take the server down */
     signal(SIGHUP, tenants_file ? on_hup : SIG_IGN);
-    pthread_t *workers = calloc((size_t)nworkers, sizeof *workers);
-    workq.base_workers = workq.running_workers = nworkers;
-    {
+    pthread_t *workers = NULL;
+    if (!storage_only) {
+        workers = calloc((size_t)nworkers, sizeof *workers);
+        workq.base_workers = workq.running_workers = nworkers;
         /* Scale per-worker retained insert_packed scratch (4 arrays: raw, ts, vals, series) against req_budget
          * so many workers or a small --max-request-memory never permanently pin more than a quarter of it, while
          * large-RAM hosts retain full 1M-row batch buffers without per-call mmap/munmap TLB shootdowns. */
@@ -10138,12 +10186,13 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             register_cluster_metrics();
         metrics_cfg mc = {.db = db,
                           .listen_fd = mfd,
-                          .io = io == IO_URING ? "io_uring" : "epoll",
-                          .role = o.follow ? "follower" : o.read_only ? "read-only" : "writer",
-                          .max_conns = max_conns,
+                          .io = storage_only ? "none" : (io == IO_URING ? "io_uring" : "epoll"),
+                          .role = storage_only ? "storage" : o.follow ? "follower" : o.read_only ? "read-only" : "writer",
+                          .max_conns = storage_only ? 0 : max_conns,
                           .workers = workers_now,
                           .request_memory = request_memory_now,
-                          .request_memory_limit = req_budget, .fwd_peers = cluster_on ? fwd_metrics_rows : NULL,
+                          .request_memory_limit = req_budget,
+                          .fwd_peers = (cluster_on && !storage_only) ? fwd_metrics_rows : NULL,
                           .snap = cluster_on ? snap_metrics : NULL,
                           .vol_diverged = metrics_vol_diverged,
                           .margins = cluster_on ? metrics_margins : NULL,
@@ -10164,10 +10213,12 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             fprintf(stderr, "tsdbd: metrics on %s:%d\n", metrics_addr ? metrics_addr : addr, metrics_port);
     }
     pthread_t acceptor, failwatch;
-    for (int i = 0; i < nworkers; i++) {
-        if ((rc = tsdb_thread_create(&workers[i], worker_main, NULL)) != 0) {
-            fprintf(stderr, "tsdbd: cannot start worker %d: %s\n", i + 1, strerror(rc));
-            return 1;
+    if (!storage_only) {
+        for (int i = 0; i < nworkers; i++) {
+            if ((rc = tsdb_thread_create(&workers[i], worker_main, NULL)) != 0) {
+                fprintf(stderr, "tsdbd: cannot start worker %d: %s\n", i + 1, strerror(rc));
+                return 1;
+            }
         }
     }
 #ifdef TSDB_TEST_HOOKS
@@ -10177,12 +10228,15 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             snprintf(fail_root_path, sizeof fail_root_path, "%s/failroot", dir);
     }
 #endif
-    if ((rc = tsdb_thread_create(&acceptor, accept_main, &lfd)) != 0 ||
-        (rc = tsdb_thread_create(&failwatch, failwatch_main, &lfd)) != 0) {
+    if (!storage_only && (rc = tsdb_thread_create(&acceptor, accept_main, &lfd)) != 0) {
         fprintf(stderr, "tsdbd: cannot start a thread: %s\n", strerror(rc));
         return 1;
     }
-    if ((rc = auth_start_reload()) != 0) {
+    if ((rc = tsdb_thread_create(&failwatch, failwatch_main, &lfd)) != 0) {
+        fprintf(stderr, "tsdbd: cannot start a thread: %s\n", strerror(rc));
+        return 1;
+    }
+    if (!storage_only && (rc = auth_start_reload()) != 0) {
         fprintf(stderr, "tsdbd: cannot start the USERS reload thread: %s\n", strerror(rc));
         return 1;
     }
@@ -10317,22 +10371,66 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         const char *host = advertise ? advertise : addr;
         const char *lb = strchr(host, ':') ? "[" : "", *rb = strchr(host, ':') ? "]" : "";
         char cadv[256], padv[256];
-        snprintf(cadv, sizeof cadv, "%s%s%s:%d", lb, host, rb, port);
+        if (storage_only)
+            snprintf(cadv, sizeof cadv, "%s%s%s:0", lb, host, rb);
+        else
+            snprintf(cadv, sizeof cadv, "%s%s%s:%d", lb, host, rb, port);
         snprintf(padv, sizeof padv, "%s%s%s:%d", lb, host, rb, peer_port);
         if (peer_advertise) /* what the metadata says, not the real peer port (a proxy in front of it, a NAT) */
             snprintf(padv, sizeof padv, "%s", peer_advertise);
         struct cluster_cfg cc = {.state_dir = state_dir, .data_dir = dir, .peer_fd = pfd, .advertise = cadv,
                                  .peer_advertise = padv, .rack = rack, .power_feed = power_feed, .bmc = bmc,
                                  .read_barrier_off = rb_off, .secret = secret, .secret_len = secret_len,
-                                 .loop_gated = 1};
+                                 .loop_gated = storage_only ? 0 : 1, .refuse_log_replicas = storage_only};
         if (scrubd_start(db, dir) != 0)
             return 1;
         eccache_set_corrupt_hook(on_ec_corrupt);
         ecgc_set_pinned_cb(tsdbd_volume_backup_pinned, NULL);
-        if (cvol_start(db, dir) != 0 || cluster_start(&cc) != 0 || fwd_start() != 0 ||
-            fwd_cluster_start(fwd_on_event, NULL) != 0) {
-            ecgc_set_pinned_cb(NULL, NULL);
+        cvol_set_storage_only(storage_only);
+        if (cvol_start(db, dir) != 0 || cluster_start(&cc) != 0 ||
+            (!storage_only && (fwd_start() != 0 || fwd_cluster_start(fwd_on_event, NULL) != 0))) {
+            atomic_store(&stopping, 1);
+            if (lfd >= 0) {
+                shutdown(lfd, SHUT_RDWR);
+                pthread_join(acceptor, NULL);
+            }
+            pthread_join(failwatch, NULL);
+            if (lfd >= 0)
+                close(lfd);
+            if (mfd >= 0 || cluster_on)
+                metrics_stop();
+            eng_set_wal_sync_observer(NULL);
             scrubd_stop();
+            cluster_stop();
+            creport_reset();
+            chunkpeer_cluster_stop();
+            cvol_stop();
+            ecgc_set_pinned_cb(NULL, NULL);
+            peerlink_set_rdma(NULL);
+            plr_cm_listener_close(rdma_cm_lis);
+            rdma_cm_lis = NULL;
+            for (int i = 0; i < rdma_npools; i++)
+                plr_pool_close(rdma_pools[i]);
+            if (!storage_only && workers) {
+                pthread_mutex_lock(&workq.lock);
+                workq.stop = true;
+                pthread_cond_broadcast(&workq.cv);
+                pthread_mutex_unlock(&workq.lock);
+                for (int i = 0; i < nworkers; i++)
+                    pthread_join(workers[i], NULL);
+                free(workers);
+                pthread_mutex_lock(&workq.lock);
+                while (workq.running_workers > 0)
+                    pthread_cond_wait(&workq.gone_cv, &workq.lock);
+                pthread_mutex_unlock(&workq.lock);
+            }
+            auth_shutdown();
+            auth_set_ext(NULL);
+            tn_stop();
+            dom_shutdown();
+            tsdb_close(db);
+            chunkpeer_quiesce();
+            tsdb_wipe(secret, sizeof secret);
             return 1;
         }
         char cerr[512];
@@ -10416,7 +10514,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         fprintf(stderr, "tsdbd: cluster peer port on %s:%d (advertised as %s)\n", peer_addr ? peer_addr : addr,
                 peer_port, padv);
     }
-    if (crdma_mode != PL_RDMA_OFF) {
+    if (!storage_only && crdma_mode != PL_RDMA_OFF) {
         char rerr[256];
 #ifdef TSDB_TEST_RDMAFAKE
         const struct plr_ops *crops = rdmafake_start(port);
@@ -10488,31 +10586,47 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         return 1;
     }
     fs_warn(db, o.verify_checksums);
-    /* io stays last: scripts read it from the end of this line (bench-tsdb.sh, test_stability) */
-    fprintf(stderr, "tsdbd: serving %s%s on %s:%d, %d workers, up to %zu connections, %s, simd %s, io %s\n", dir,
-            o.follow ? " (following its writer)" : o.read_only ? " (read only)" : "", addr, port, nworkers,
-            max_conns, no_auth ? "no login (--no-auth)" : "login required", tsdb_simd_level(),
-            io == IO_URING ? "io_uring" : "epoll");
-    if (port_file && write_port_file(port_file, port, metrics_on ? metrics_port : 0,
-                                      cluster_on ? peer_port : 0) != 0) { /* last: whoever reads it finds a server that serves */
-        fprintf(stderr, "tsdbd: cannot write %s: %s\n", port_file, strerror(errno));
-        return 1;
-    }
-    crash_point(CP_SERVING); /* the node is known to its clients now: the harness sees it end while it serves */
+    if (storage_only) {
+        fprintf(stderr, "tsdbd: storage node serving %s on peer %s:%d, no client gateway, simd %s\n", dir,
+                peer_addr ? peer_addr : addr, peer_port, tsdb_simd_level());
+        /* Like --witness, write the peer port first ("PEER PID MPORT PEER") so harnesses waiting on port_file see a
+         * positive port; metadata advertises client addr HOST:0 because no client port is opened. */
+        if (port_file && write_port_file(port_file, peer_port, metrics_on ? metrics_port : 0, peer_port) != 0) {
+            fprintf(stderr, "tsdbd: cannot write %s: %s\n", port_file, strerror(errno));
+            return 1;
+        }
+        crash_point(CP_SERVING);
+        wait_until_stop(start_ppid);
+    } else {
+        /* io stays last: scripts read it from the end of this line (bench-tsdb.sh, test_stability) */
+        fprintf(stderr, "tsdbd: serving %s%s on %s:%d, %d workers, up to %zu connections, %s, simd %s, io %s\n", dir,
+                o.follow ? " (following its writer)" : o.read_only ? " (read only)" : "", addr, port, nworkers,
+                max_conns, no_auth ? "no login (--no-auth)" : "login required", tsdb_simd_level(),
+                io == IO_URING ? "io_uring" : "epoll");
+        if (port_file && write_port_file(port_file, port, metrics_on ? metrics_port : 0,
+                                          cluster_on ? peer_port : 0) != 0) { /* last: whoever reads it finds a server that serves */
+            fprintf(stderr, "tsdbd: cannot write %s: %s\n", port_file, strerror(errno));
+            return 1;
+        }
+        crash_point(CP_SERVING); /* the node is known to its clients now: the harness sees it end while it serves */
 #ifndef TSDBD_NO_URING
-    if (io == IO_URING)
-        uring_loop();
-    else
+        if (io == IO_URING)
+            uring_loop();
+        else
 #endif
-        ep_loop();
+            ep_loop();
+    }
 
     fprintf(stderr, "tsdbd: shutting down\n");
     if (hooks && hooks->on_closing)
         hooks->on_closing(hooks->ctx);
-    shutdown(lfd, SHUT_RDWR); /* stops listening, and ends the accept thread's accept() */
-    pthread_join(acceptor, NULL);
+    if (lfd >= 0) {
+        shutdown(lfd, SHUT_RDWR); /* stops listening, and ends the accept thread's accept() */
+        pthread_join(acceptor, NULL);
+    }
     pthread_join(failwatch, NULL);
-    close(lfd);
+    if (lfd >= 0)
+        close(lfd);
     if (mfd >= 0 || cluster_on)
         metrics_stop(); /* before tsdb_close: it reads the database */
     eng_set_wal_sync_observer(NULL);
@@ -10525,34 +10639,39 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         disks_drain_stop();   /* stops local chunk drain driver while chunk server is still open */
         disk_usage_stop();    /* stops per-disk usage sampler while db & cvol are still open */
         creport_reset();
-        fwd_cluster_stop(); /* after the cluster thread: it hands the forwarding links no socket any more; freed below */
+        if (!storage_only)
+            fwd_cluster_stop(); /* after the cluster thread: it hands the forwarding links no socket any more; freed below */
         chunksrv_cluster_stop(); /* likewise for the chunk links; freed below */
         disks_stop(); /* release disk locks and unregister HBS_DISKS / disk metrics */
         chunkpeer_cluster_stop(); /* its installer thread names the chunk server: before that is freed */
         cvol_stop(); /* after the cluster thread: no push or report reaches it any more */
         ecgc_set_pinned_cb(NULL, NULL); /* clear backup-pin hook after all cluster volumes closed */
     }
-    pthread_mutex_lock(&workq.lock);
-    workq.stop = true;
-    pthread_cond_broadcast(&workq.cv);
-    pthread_mutex_unlock(&workq.lock);
-    for (conn *c = conns; c; c = c->next) { /* wake workers waiting for output space */
-        pthread_mutex_lock(&c->lock);
-        atomic_store(&c->closing, true);
-        if (c->out_waiters > 0)
-            pthread_cond_broadcast(&c->cv);
-        pthread_mutex_unlock(&c->lock);
+    if (!storage_only) {
+        pthread_mutex_lock(&workq.lock);
+        workq.stop = true;
+        pthread_cond_broadcast(&workq.cv);
+        pthread_mutex_unlock(&workq.lock);
+        for (conn *c = conns; c; c = c->next) { /* wake workers waiting for output space */
+            pthread_mutex_lock(&c->lock);
+            atomic_store(&c->closing, true);
+            if (c->out_waiters > 0)
+                pthread_cond_broadcast(&c->cv);
+            pthread_mutex_unlock(&c->lock);
+        }
+        for (int i = 0; i < nworkers; i++)
+            pthread_join(workers[i], NULL);
+        free(workers);
+        pthread_mutex_lock(&workq.lock); /* and the extra ones, which are detached */
+        while (workq.running_workers > 0)
+            pthread_cond_wait(&workq.gone_cv, &workq.lock);
+        pthread_mutex_unlock(&workq.lock);
     }
-    for (int i = 0; i < nworkers; i++)
-        pthread_join(workers[i], NULL);
-    free(workers);
-    pthread_mutex_lock(&workq.lock); /* and the extra ones, which are detached */
-    while (workq.running_workers > 0)
-        pthread_cond_wait(&workq.gone_cv, &workq.lock);
-    pthread_mutex_unlock(&workq.lock);
     if (cluster_on) {
-        fwd_join(); /* the reserved workers of forwarded requests */
-        fwd_cluster_free(); /* no worker can call into the forwarding links any more */
+        if (!storage_only) {
+            fwd_join(); /* the reserved workers of forwarded requests */
+            fwd_cluster_free(); /* no worker can call into the forwarding links any more */
+        }
         bool links_ended = chunksrv_cluster_free(); /* nor into the chunk server; its stores are closed (the flocks released) */
         peerlink_set_rdma(NULL);
         if (links_ended) { /* beside a hung disk its links run on, and may be using the listener and the pools, or about to */
@@ -10561,15 +10680,19 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             for (int i = 0; i < rdma_npools; i++)
                 plr_pool_close(rdma_pools[i]);
         }
-        fwdr_tab_free(fwd_tab);
-        fwd_tab = NULL;
+        if (!storage_only) {
+            fwdr_tab_free(fwd_tab);
+            fwd_tab = NULL;
+        }
     }
+    if (!storage_only) {
 #ifndef TSDBD_NO_URING
-    if (io == IO_URING)
-        io_uring_queue_exit(&ring);
-    else
+        if (io == IO_URING)
+            io_uring_queue_exit(&ring);
+        else
 #endif
-        close(epfd);
+            close(epfd);
+    }
     while (conns)
         conn_free(conns);
     if (g_tls) {

@@ -3006,6 +3006,7 @@ static void copy_publish(void)
         mem[i].id = m->id;
         mem[i].replaced_by = m->replaced_by;
         mem[i].state = m->state;
+        mem[i].flags = m->flags;
         mem[i].role = m->role;
         mem[i].capability = m->capability;
         snprintf(mem[i].addr, sizeof mem[i].addr, "%s", m->addr);
@@ -3178,6 +3179,30 @@ static int clock_sec_decode(uint32_t member_id, const uint8_t *data, size_t len,
 }
 
 static void clock_sec_free(void *val) { free(val); }
+
+static uint32_t member_holds_log_replica(const struct meta_state *st, uint32_t id, uint32_t *first_vol,
+                                         char *first_name, size_t cap)
+{
+    uint32_t cnt = 0;
+    if (!st || !st->initialised || !id)
+        return 0;
+    for (uint32_t i = 0; i < st->nvolumes; i++) {
+        const struct meta_volume *v = &st->volumes[i];
+        for (uint32_t k = 0; k < v->nrep; k++) {
+            if (v->rep[k].node == id) {
+                if (cnt == 0) {
+                    if (first_vol)
+                        *first_vol = v->number;
+                    if (first_name && cap > 0)
+                        snprintf(first_name, cap, "%s", v->name);
+                }
+                cnt++;
+                break;
+            }
+        }
+    }
+    return cnt;
+}
 
 static void init_disks_capture(const struct meta_state *st, uint32_t self)
 {
@@ -9422,12 +9447,26 @@ static void member_states(uint64_t now)
         uint8_t keep_reason = m->down_reason ? m->down_reason : META_DOWN_TIMEOUT;
         int fs = id != C.id && fresh && h && h->failstop && inc >= minc;
         /* a member that came back elsewhere (with --port 0, or on another host) is recorded there, or nobody
-         * reaches it: only addresses its own heartbeat carried, of the run the record is about or a later one */
-        struct heard *moved = fresh && !fs && h && inc >= minc && h->peer[0] && h->addr[0] &&
-                                      (strcmp(h->peer, m->peer) != 0 || strcmp(h->addr, m->addr) != 0) &&
-                                      (!h->moved_ns || since(now, h->moved_ns) >= to)
-                                  ? h
-                                  : NULL;
+         * reaches it: only addresses its own heartbeat carried, of the run the record is about or a later one.
+         * Never overwrite a member's client address with HOST:0 while it still holds log replicas, while still
+         * allowing its peer address to update if it restarted on a new peer port. */
+        struct heard moved_keep;
+        struct heard *moved = NULL;
+        if (fresh && !fs && h && inc >= minc && h->peer[0] && h->addr[0] &&
+            (!h->moved_ns || since(now, h->moved_ns) >= to)) {
+            int keep_client_addr = !meta_addr_has_client_port(h->addr) && meta_addr_has_client_port(m->addr) &&
+                                   member_holds_log_replica(&C.sm, id, NULL, NULL, 0) > 0;
+            const char *eff_addr = keep_client_addr ? m->addr : h->addr;
+            if (strcmp(h->peer, m->peer) != 0 || strcmp(eff_addr, m->addr) != 0) {
+                if (keep_client_addr) {
+                    moved_keep = *h;
+                    snprintf(moved_keep.addr, sizeof moved_keep.addr, "%s", m->addr);
+                    moved = &moved_keep;
+                } else {
+                    moved = h;
+                }
+            }
+        }
         if (st == META_OUT) {
             /* OUT is reversible (D2): a returning server with a new incarnation comes back UP immediately so its
              * vol_watch_duty sees the new incarnation and opens its volumes. */
@@ -10144,6 +10183,41 @@ static void propose_disks(uint64_t now)
             int role_ok = (post_nd == 0) || (hd->role == META_ROLE_BOTH) ||
                           (hd->role == META_ROLE_COMPUTE && (post_cap & META_CAP_COMPUTE)) ||
                           (hd->role == META_ROLE_STORAGE && (post_cap & META_CAP_STORAGE));
+            if (role_ok && hd->role == META_ROLE_STORAGE) {
+                /* Do not demote a member to storage-only while it still holds log replicas: a storage node serves no
+                 * client gateway or FWD links, which would strand any volume led there until moved off. */
+                uint32_t fvol = 0;
+                char fname[META_NAME_MAX] = "";
+                uint32_t nrep = member_holds_log_replica(&C.sm, mb->id, &fvol, fname, sizeof fname);
+                if (nrep > 0) {
+                    role_ok = 0;
+                    static uint64_t refuse_term;
+                    static uint32_t refuse_id[64], nrefuse, refuse_rot;
+                    static uint64_t refuse_ns[64];
+                    if (refuse_term != term) {
+                        refuse_term = term;
+                        nrefuse = 0;
+                        refuse_rot = 0;
+                    }
+                    uint64_t *rns = NULL;
+                    for (uint32_t r = 0; r < nrefuse; r++)
+                        if (refuse_id[r] == mb->id)
+                            rns = &refuse_ns[r];
+                    if (!rns) {
+                        uint32_t idx = nrefuse < 64 ? nrefuse++ : (refuse_rot++ % 64);
+                        refuse_id[idx] = mb->id;
+                        refuse_ns[idx] = 0;
+                        rns = &refuse_ns[idx];
+                    }
+                    if (!*rns || since(now, *rns) >= 30000ull * MS) {
+                        *rns = now;
+                        say("refuses role storage for node %" PRIu32 ": still holds %" PRIu32
+                            " log replica%s (e.g. volume %" PRIu32
+                            " '%s'; move off with 'tsdb cluster volume move --log' first)",
+                            mb->id, nrep, nrep == 1 ? "" : "s", fvol, fname);
+                    }
+                }
+            }
             if (role_ok)
                 meta_op_member_role(&e, mb->id, hd->role);
         }
@@ -12463,6 +12537,41 @@ int cluster_start(const struct cluster_cfg *cfg)
             } else {
                 meta_free(&t);
             }
+        }
+    }
+    /* Synchronous pre-thread startup check: refuse --role storage before starting any cluster threads or sending any
+     * heartbeats if the persisted metadata state still lists this member as a log replica. */
+    if (cfg->refuse_log_replicas && C.have_node) {
+        int allow_test = 0;
+#ifdef TSDB_TEST_HOOKS
+        const char *ct = getenv("TSDB_CLUSTER_TEST");
+        allow_test = ct && strstr(ct, "allow_storage_start=1") != NULL;
+#endif
+        uint32_t fvol = 0;
+        char fname[META_NAME_MAX] = "";
+        uint32_t nrep = allow_test ? 0 : member_holds_log_replica(view_state(), C.id, &fvol, fname, sizeof fname);
+        if (nrep > 0) {
+            fprintf(stderr,
+                    "tsdbd: --role storage refused: this member still holds %" PRIu32
+                    " log replica%s (e.g. volume %" PRIu32 " '%s'); move log replicas off first with "
+                    "'tsdb cluster volume move --log' before restarting with --role storage\n",
+                    nrep, nrep == 1 ? "" : "s", fvol, fname);
+            if (C.r) {
+                raft_free(C.r);
+                C.r = NULL;
+            }
+            if (C.log) {
+                raft_log_close(C.log);
+                C.log = NULL;
+            }
+            meta_free(&C.sm);
+            meta_free(&C.wsm);
+            if (C.cpy_on) {
+                meta_free(&C.cpy);
+                C.cpy_on = 0;
+            }
+            close(cfg->peer_fd);
+            return -1;
         }
     }
     C.lfd = cfg->peer_fd;

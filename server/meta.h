@@ -328,6 +328,29 @@ struct meta_member {
     struct meta_disk disks[META_DISKS_MAX];
 };
 
+/* True when a member's advertised client address ("HOST:PORT" or "[IPv6]:PORT") carries a valid non-zero TCP port
+ * (1..65535). Storage-only nodes (--role storage) and witnesses advertise "HOST:0". */
+static inline int meta_addr_has_client_port(const char *addr)
+{
+    if (!addr || !addr[0])
+        return 0;
+    const char *col = NULL;
+    for (const char *p = addr; *p; p++)
+        if (*p == ':')
+            col = p;
+    if (!col || col[1] < '1' || col[1] > '9')
+        return 0;
+    unsigned long port = 0;
+    for (const char *p = col + 1; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+        port = port * 10 + (unsigned long)(*p - '0');
+        if (port > 65535)
+            return 0;
+    }
+    return port >= 1 && port <= 65535;
+}
+
 struct meta_replica {
     uint32_t node;
     uint8_t learner;
