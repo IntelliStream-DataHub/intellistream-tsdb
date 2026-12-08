@@ -308,6 +308,8 @@ static int lopen(lt *L)
     int rc = tier_open(L->dir, &o, &L->t);
     if (rc)
         return rc;
+    /* Every case drives eng_settle / eng_reencode by hand; stop background settle workers so they cannot race. */
+    ecsettle_tier_quiesce(L->t);
     tier_attach a = {.ops = &WRAP, .make = w_make, .settings = &L->set};
     tier_want_attach(L->t, 0, &a);
     rc = eng_open(L->dir, &o, &L->db);
@@ -3325,6 +3327,10 @@ int main(int argc, char **argv)
     }
     signal(SIGALRM, alarm_exit);
     alarm(240);
+    /* Every case drives eng_settle / eng_reencode manually; prevent background settle_main workers from racing
+     * with manual eng_reencode calls (e.g. reencode-empty's 100%-tombstone partition). */
+    atomic_store(&settle_reencode_pause, true);
+    atomic_store(&settle_poll_ms, 3600 * 1000);
     ecunsettle_env_init();
     meta_cluster_open_allow(true);
     WRAP = coldops_dir;

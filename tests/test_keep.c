@@ -46,6 +46,7 @@
 #include "ecpart.h"
 #include "ecswap.h"
 #include "ecdiverge.h"
+#include "settle.h"
 #include "tier.h"
 
 #include <dirent.h>
@@ -157,7 +158,12 @@ static int h_open(h *x, int keep_s)
         return rc;
     x->db = tsdb_test_engine(x->t, 0);
     CHECK(x->db && x->db->tier);
-    if (!x->db || eng_series(x->db, "s", TSDB_FLOAT32, &x->s) != 0)
+    if (!x->db)
+        return TSDB_ERR_INVALID;
+    /* Settles are driven by hand (settle_one); stop background settle workers so they cannot race with hand settles. */
+    if (x->db->tier)
+        ecsettle_tier_quiesce(x->db->tier);
+    if (eng_series(x->db, "s", TSDB_FLOAT32, &x->s) != 0)
         return TSDB_ERR_INVALID;
     return 0;
 }
@@ -381,8 +387,12 @@ static void case_match(void)
     write_day(&x, 20000);
     acc a0, a1;
     CHECK(read_all(&x, &a0) == 0 && a0.n == 20000);
-    settled s;
-    CHECK(settle_one(&x, SRC_SAME, &s) == 0);
+    settled s = {0};
+    if (settle_one(&x, SRC_SAME, &s) != 0) {
+        CHECK(0);
+        h_close(&x);
+        return;
+    }
     CHECK(exists(s.settled));
     CHECK(eckeep_test_wait(x.db, s.settled, 20000) == ECKEEP_MATCHED);
     graveyard_purge(x.db, false);
@@ -404,8 +414,12 @@ static void case_restart(void)
     h x;
     CHECK(h_open(&x, 86400) == 0);
     write_day(&x, 20000);
-    settled s;
-    CHECK(settle_one(&x, SRC_SAME, &s) == 0);
+    settled s = {0};
+    if (settle_one(&x, SRC_SAME, &s) != 0) {
+        CHECK(0);
+        h_close(&x);
+        return;
+    }
     CHECK(eckeep_test_wait(x.db, s.settled, 20000) == ECKEEP_MATCHED);
     h_close(&x);
     /* the source was written two days ago: a rename keeps that mtime */
@@ -436,8 +450,12 @@ static void case_damage1(void)
     acc a0, a1;
     CHECK(read_all(&x, &a0) == 0);
     atomic_store(&eckeep_test_pause, true);
-    settled s;
-    CHECK(settle_one(&x, SRC_SAME, &s) == 0);
+    settled s = {0};
+    if (settle_one(&x, SRC_SAME, &s) != 0) {
+        CHECK(0);
+        h_close(&x);
+        return;
+    }
     CHECK(flip(&s, 0) > 0); /* a data position: a RAW read would hash these bytes */
     atomic_store(&eckeep_test_pause, false);
     CHECK(eckeep_test_wait(x.db, s.settled, 20000) == ECKEEP_MATCHED);
@@ -637,8 +655,12 @@ static void case_rot(void)
     acc a0, a1;
     CHECK(read_all(&x, &a0) == 0);
     atomic_store(&eckeep_test_pause, true);
-    settled s;
-    CHECK(settle_one(&x, SRC_SAME, &s) == 0);
+    settled s = {0};
+    if (settle_one(&x, SRC_SAME, &s) != 0) {
+        CHECK(0);
+        h_close(&x);
+        return;
+    }
     part *cp = NULL;
     CHECK(part_open_as(x.db->dirfd, s.settled, s.settled + 8, false, false, &cp) == 0);
     if (cp) {
@@ -692,8 +714,12 @@ static void relpower_child(void)
     h x;
     CHECK(h_open(&x, 1) == 0);
     write_day(&x, 20000);
-    settled s;
-    CHECK(settle_one(&x, SRC_SAME, &s) == 0);
+    settled s = {0};
+    if (settle_one(&x, SRC_SAME, &s) != 0) {
+        CHECK(0);
+        h_close(&x);
+        return;
+    }
     CHECK(eckeep_test_wait(x.db, s.settled, 20000) == ECKEEP_MATCHED);
     while (eng_now_ms(x.db) < s.rec.settle_ms + 1100)
         sleep_ms(50);
@@ -830,8 +856,12 @@ static void case_pending(void)
     CHECK(h_open(&x, 1) == 0);
     write_day(&x, 20000);
     atomic_store(&eckeep_test_pause, true);
-    settled s;
-    CHECK(settle_one(&x, SRC_SAME, &s) == 0);
+    settled s = {0};
+    if (settle_one(&x, SRC_SAME, &s) != 0) {
+        CHECK(0);
+        h_close(&x);
+        return;
+    }
     h_close(&x);
     CHECK(exists(s.settled));
     CHECK(h_open(&x, 1) == 0);
@@ -861,8 +891,12 @@ static void case_down(void)
     CHECK(h_open(&x, 1) == 0);
     write_day(&x, 20000);
     atomic_store(&eckeep_test_pause, true);
-    settled s;
-    CHECK(settle_one(&x, SRC_SAME, &s) == 0);
+    settled s = {0};
+    if (settle_one(&x, SRC_SAME, &s) != 0) {
+        CHECK(0);
+        h_close(&x);
+        return;
+    }
     h_close(&x);
     move_store(NST - 1, true);
     CHECK(h_open(&x, 1) == 0);
@@ -892,8 +926,12 @@ static void case_orphan(void)
     CHECK(h_open(&x, 3600) == 0);
     write_day(&x, 20000);
     atomic_store(&eckeep_test_pause, true);
-    settled s;
-    CHECK(settle_one(&x, SRC_SAME, &s) == 0);
+    settled s = {0};
+    if (settle_one(&x, SRC_SAME, &s) != 0) {
+        CHECK(0);
+        h_close(&x);
+        return;
+    }
     CHECK(eng_drop_before(x.db, T0 + 2 * DAY) == 0);
     atomic_store(&eckeep_test_pause, false);
     CHECK(eckeep_test_wait(x.db, s.settled, 20000) == ECKEEP_ORPHAN);

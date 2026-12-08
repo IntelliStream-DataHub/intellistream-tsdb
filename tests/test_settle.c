@@ -3757,8 +3757,31 @@ static void workers_case(void)
         }
         t_close(&d);
     }
+
+    /* (c) Idle 4-worker pool must sleep for settle_poll_ms rather than busy-spinning on st->cv when se->active
+     * drops to 0 (regression test for workers waking each other via the drain condvar). */
+    {
+        int old_poll = atomic_exchange(&settle_poll_ms, 200);
+        ecsettle_set_workers(4);
+        where w;
+        fresh("workersidle", &w);
+        tier_env(&w, 3600, 86400, 0);
+        atomic_store(&NOW, 1000);
+        eopts e = {.merge_threads = 0, .classes = 0};
+        tdb d;
+        CHECK(t_open(&w, &e, &d) == 0);
+        if (d.db) {
+            sleep_ms(40); /* let the initial ecsettle_eng_ready wakeup finish */
+            uint64_t r0 = atomic_load(&settle_rounds);
+            sleep_ms(250);
+            uint64_t r1 = atomic_load(&settle_rounds);
+            CHECK(r1 - r0 <= 5);
+        }
+        t_close(&d);
+        atomic_store(&settle_poll_ms, old_poll);
+    }
     ecsettle_set_workers(ECSETTLE_WORKERS_DEFAULT);
-    printf("  workers: 4 settle workers overlap across partitions with no double-settle and clean stop in flight\n");
+    printf("  workers: 4 settle workers overlap across partitions, sleep when idle, and stop cleanly in flight\n");
 }
 
 int main(int argc, char **argv)

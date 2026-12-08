@@ -299,6 +299,7 @@ struct ecsettle_tier {
     tier *t;
     pthread_mutex_t mu; /* a leaf: never held across a settle */
     pthread_cond_t cv;
+    pthread_cond_t drain_cv; /* signalled when an engine's se->active hits 0 while stopping */
     pthread_t th[ECSETTLE_WORKERS_MAX];
     struct settle_warg wargs[ECSETTLE_WORKERS_MAX];
     unsigned nworkers;
@@ -1676,8 +1677,8 @@ static void *settle_main(void *arg)
             bool did = settle_engine(db);
             pthread_mutex_lock(&st->mu);
             se->active--;
-            if (se->active == 0)
-                pthread_cond_broadcast(&st->cv);
+            if (se->active == 0 && atomic_load_explicit(&se->stopping, memory_order_acquire))
+                pthread_cond_broadcast(&st->drain_cv);
             any |= did;
         }
         if (wid < 32u)
@@ -1720,6 +1721,7 @@ int ecsettle_tier_open(struct tier *t)
     st->t = t;
     pthread_mutex_init(&st->mu, NULL);
     tsdb_cond_init_mono(&st->cv);
+    pthread_cond_init(&st->drain_cv, NULL);
     t->settle = st;
     unsigned want = ecsettle_workers();
     /* Hold st->mu across thread creation so workers cannot read st->nworkers in settle_main before the final count
@@ -1753,6 +1755,7 @@ void ecsettle_tier_close(struct tier *t)
     tier_stop(st);
     pthread_mutex_destroy(&st->mu);
     pthread_cond_destroy(&st->cv);
+    pthread_cond_destroy(&st->drain_cv);
     free(st->engs);
     free(st);
     t->settle = NULL;
@@ -1815,7 +1818,7 @@ void ecsettle_eng_stop(eng *db)
             break;
         }
     while (se->active > 0)
-        pthread_cond_wait(&st->cv, &st->mu);
+        pthread_cond_wait(&st->drain_cv, &st->mu);
     pthread_mutex_unlock(&st->mu);
 }
 
