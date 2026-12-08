@@ -44,7 +44,6 @@ _Static_assert(META_ISR_LAG_MIN_MS >= 5 * IDLE_HEARTBEAT_MS, "a live idle member
 #define STALL_MS 250 /* a tick wait that returns this late: the process was stopped (SIGSTOP, a VM pause), not busy */
 #define SLOW_ACK_MS 100  /* slowack (tests) */
 #define SLOW_ACK_RING 512
-#define MAX_NODES 64
 
 enum { M_REPLICA = 0, M_PROMOTING, M_WRITER, M_DEAD };
 /* the inbox's kinds: IN_MSG and IN_FETCH are peer frames (bounded by inbox_bytes), the rest local. IN_SNAP: a snapshot's
@@ -277,6 +276,13 @@ enum {
 enum { FI_REC = 1, FI_EPOCH, FI_DESC }; /* TSDB_REPLD_TEST=flipin[=epoch|desc] (repld.c flip_received) */
 enum { FR_ACK = 1, FR_HEAD, FR_DESC };  /* TSDB_REPLD_TEST=flipraw=ack|head|desc (repld.c flip_raw) */
 
+struct repld_node {
+    uint32_t node;
+    char addr[META_ADDR_MAX];
+    struct plink *log, *bulk;
+    struct plink *snap; /* kind 5 (PL_KIND_SNAP): dialed by rsnap.c when it needs one (NULL until then) */
+};
+
 struct repld_g {
     uint32_t isr_rot; /* (atomic) where repld_isr_requests starts its next report */
     int nshort; /* (atomic) the volumes whose record has an ISR below min_isr: 0, and repld_isr_short asks nothing more */
@@ -287,13 +293,8 @@ struct repld_g {
     char dir[4096];
     struct peerlink *pl;
     uint32_t self;
-    struct {
-        uint32_t node;
-        char addr[META_ADDR_MAX];
-        struct plink *log, *bulk;
-        struct plink *snap; /* kind 5 (PL_KIND_SNAP): dialed by rsnap.c when it needs one (NULL until then) */
-    } nodes[MAX_NODES];
-    uint32_t nn;
+    struct repld_node *nodes;
+    uint32_t nn, nodes_cap;
     struct rvol *vols[CLUSTER_REPORT_VOLS];
     uint32_t nvols;
     uint64_t link_gen; /* bumped on every links_up() so repld_prune_links() restarts/skips on concurrent add */

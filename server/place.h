@@ -29,7 +29,7 @@
 #include "meta.h"
 
 /* Maximum store ids carried per member liveness snapshot (R9 D13/D15; R13 extends per disk). */
-#define PLACE_STORES_MAX 32
+#define PLACE_STORES_MAX META_DISKS_MAX
 /* Maximum faulted volumes reported per member snapshot (D6). */
 #define PLACE_FAULTS_MAX 64
 /* Maximum length of one planner log line. */
@@ -283,6 +283,9 @@ int place_member_log_ok(const struct place_in *in, const struct meta_member *mb,
  * least one chunk store below fill mark / rebuild full), else 0 (optional reason in *why_out). */
 int place_member_stripe_ok(const struct place_in *in, const struct meta_member *mb, int is_rebuild,
                            const char **why_out);
+/* Same as place_member_stripe_ok(), taking a caller-precomputed chunk fill mark in ppm to avoid O(N) recomputation. */
+int place_member_stripe_ok_mark(const struct place_in *in, const struct meta_member *mb, int is_rebuild,
+                                uint64_t mark_ppm, const char **why_out);
 
 /* Parse a mutant name (NULL or "" -> PLACE_MUT_NONE; unknown -> -1). */
 int place_mutant_parse(const char *name);

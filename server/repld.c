@@ -450,7 +450,7 @@ static struct plink *link_of(uint32_t node, int bulk)
 static void repld_prune_links(void)
 {
     struct rvol *vs[CLUSTER_REPORT_VOLS];
-    uint32_t nv = 0;
+    uint32_t nv = 0, nn0 = 0;
     uint64_t gen0;
     pthread_mutex_lock(&G.mu);
     if (G.nn == 0) {
@@ -463,6 +463,7 @@ static void repld_prune_links(void)
         return;
     }
     gen0 = G.link_gen;
+    nn0 = G.nn;
     nv = G.nvols;
     for (uint32_t i = 0; i < nv; i++) {
         vs[i] = G.vols[i];
@@ -470,29 +471,50 @@ static void repld_prune_links(void)
     }
     pthread_mutex_unlock(&G.mu);
 
-    uint32_t keep[MAX_NODES];
-    uint32_t nkeep = 0;
+    uint32_t *keep = NULL;
+    uint32_t nkeep = 0, keep_cap = 0;
+    int oom = 0;
     for (uint32_t i = 0; i < nv; i++) {
-        pthread_mutex_lock(&vs[i]->mu);
-        for (uint32_t k = 0; k < vs[i]->rec.nrep && k < META_REPLICAS_MAX; k++) {
-            uint32_t id = vs[i]->rec.rep[k].node;
-            if (!id || id == G.self)
-                continue;
-            int seen = 0;
-            for (uint32_t j = 0; j < nkeep; j++)
-                if (keep[j] == id) {
-                    seen = 1;
-                    break;
-                }
-            if (!seen && nkeep < MAX_NODES)
-                keep[nkeep++] = id;
+        if (!oom && keep_cap - nkeep < 2u * META_REPLICAS_MAX) {
+            uint32_t ncap = keep_cap ? keep_cap * 2 : 64;
+            while (ncap - nkeep < 2u * META_REPLICAS_MAX)
+                ncap *= 2;
+            uint32_t *nk = realloc(keep, (size_t)ncap * sizeof *nk);
+            if (!nk)
+                oom = 1;
+            else {
+                keep = nk;
+                keep_cap = ncap;
+            }
         }
-        rset_collect_peers(vs[i], keep, &nkeep, MAX_NODES, G.self);
-        pthread_mutex_unlock(&vs[i]->mu);
+        if (!oom) {
+            pthread_mutex_lock(&vs[i]->mu);
+            for (uint32_t k = 0; k < vs[i]->rec.nrep && k < META_REPLICAS_MAX; k++) {
+                uint32_t id = vs[i]->rec.rep[k].node;
+                if (!id || id == G.self)
+                    continue;
+                int seen = 0;
+                for (uint32_t j = 0; j < nkeep; j++)
+                    if (keep[j] == id) {
+                        seen = 1;
+                        break;
+                    }
+                if (!seen && nkeep < keep_cap)
+                    keep[nkeep++] = id;
+            }
+            rset_collect_peers(vs[i], keep, &nkeep, keep_cap, G.self);
+            pthread_mutex_unlock(&vs[i]->mu);
+        }
         vol_put(vs[i]);
     }
 
-    struct plink *stop_list[MAX_NODES * 3];
+    size_t stop_cap = (size_t)nn0 * 3u;
+    struct plink **stop_list = (!oom && stop_cap) ? malloc(stop_cap * sizeof *stop_list) : NULL;
+    if (oom || (stop_cap && !stop_list)) {
+        free(keep);
+        free(stop_list);
+        return;
+    }
     uint32_t nstop = 0;
     pthread_mutex_lock(&G.mu);
     if (G.link_gen == gen0 && G.opening == 0) {
@@ -509,11 +531,11 @@ static void repld_prune_links(void)
                     G.nodes[w] = G.nodes[i];
                 w++;
             } else {
-                if (G.nodes[i].log)
+                if (G.nodes[i].log && nstop < stop_cap)
                     stop_list[nstop++] = G.nodes[i].log;
-                if (G.nodes[i].bulk)
+                if (G.nodes[i].bulk && nstop < stop_cap)
                     stop_list[nstop++] = G.nodes[i].bulk;
-                if (G.nodes[i].snap)
+                if (G.nodes[i].snap && nstop < stop_cap)
                     stop_list[nstop++] = G.nodes[i].snap;
                 say("pruned data links to peer %" PRIu32 " (no shared open volumes)", G.nodes[i].node);
             }
@@ -526,6 +548,8 @@ static void repld_prune_links(void)
 
     for (uint32_t i = 0; i < nstop; i++)
         plink_stop(stop_list[i]);
+    free(stop_list);
+    free(keep);
 }
 
 static void opening_done(void)
@@ -3775,8 +3799,16 @@ static int links_up(const struct cluster_vol_rec *r)
             }
             continue;
         }
-        if (G.nn == MAX_NODES)
-            continue;
+        if (G.nn == G.nodes_cap) {
+            uint32_t ncap = G.nodes_cap ? G.nodes_cap * 2 : 16;
+            struct repld_node *nn = realloc(G.nodes, (size_t)ncap * sizeof *nn);
+            if (!nn) {
+                say("out of memory growing peer link table past %" PRIu32, G.nodes_cap);
+                continue;
+            }
+            G.nodes = nn;
+            G.nodes_cap = ncap;
+        }
         memset(&G.nodes[i], 0, sizeof G.nodes[i]);
         G.nodes[i].node = r->rep[k].node;
         snprintf(G.nodes[i].addr, sizeof G.nodes[i].addr, "%s", r->rep[k].peer);
@@ -4509,11 +4541,12 @@ unsigned repld_unreachable(struct cluster_unreach *out, unsigned max, uint32_t a
         vs[i]->refs++; /* a driver repld_close_end unlists meanwhile is freed only by the vol_put below */
     pthread_mutex_unlock(&G.mu);
     uint64_t now = now_ms();
-    struct {
+    struct unreach_seen {
         uint32_t node;
         uint64_t last; /* the latest message from it on any volume */
-    } seen[MAX_NODES];
-    unsigned ns = 0;
+    } seen_stk[64];
+    struct unreach_seen *seen = seen_stk;
+    unsigned ns = 0, seen_cap = 64;
     for (uint32_t i = 0; i < nv; i++) {
         struct rvol *rv = vs[i];
         pthread_mutex_lock(&rv->mu);
@@ -4529,10 +4562,24 @@ unsigned repld_unreachable(struct cluster_unreach *out, unsigned max, uint32_t a
             unsigned j = 0;
             while (j < ns && seen[j].node != rv->rec.rep[k].node)
                 j++;
-            if (j == ns && ns < MAX_NODES)
-                seen[ns++] = (__typeof__(seen[0])){rv->rec.rep[k].node, last};
-            else if (j < ns && last > seen[j].last)
+            if (j == ns) {
+                if (ns == seen_cap) {
+                    unsigned ncap = seen_cap * 2;
+                    struct unreach_seen *ns_arr =
+                        seen == seen_stk ? malloc((size_t)ncap * sizeof *ns_arr)
+                                         : realloc(seen, (size_t)ncap * sizeof *ns_arr);
+                    if (ns_arr) {
+                        if (seen == seen_stk)
+                            memcpy(ns_arr, seen_stk, (size_t)ns * sizeof *ns_arr);
+                        seen = ns_arr;
+                        seen_cap = ncap;
+                    }
+                }
+                if (ns < seen_cap)
+                    seen[ns++] = (struct unreach_seen){rv->rec.rep[k].node, last};
+            } else if (last > seen[j].last) {
                 seen[j].last = last;
+            }
         }
         pthread_mutex_unlock(&rv->mu);
     }
@@ -4544,6 +4591,8 @@ unsigned repld_unreachable(struct cluster_unreach *out, unsigned max, uint32_t a
         if (age >= after_ms)
             out[n++] = (struct cluster_unreach){seen[j].node, (uint32_t)(age > UINT32_MAX ? UINT32_MAX : age)};
     }
+    if (seen != seen_stk)
+        free(seen);
     return n;
 }
 
@@ -4773,6 +4822,12 @@ void repld_stop(void)
         peerlink_free(G.pl);
         G.pl = NULL;
     }
+    pthread_mutex_lock(&G.mu);
+    free(G.nodes);
+    G.nodes = NULL;
+    G.nn = 0;
+    G.nodes_cap = 0;
+    pthread_mutex_unlock(&G.mu);
     stagepool_stop();
     /* after the links: their threads call rsnap_frame and rsnap_bin_* until peerlink_free has joined them */
     for (uint32_t i = 0; i < n; i++)

@@ -899,7 +899,19 @@ static int disk_fields_valid(const struct meta_disk *d)
            d->uses != 0 && !(d->uses & ~META_DISK_USE_ALL) && d->state <= META_STORE_STATE_LAST && d->size_bytes > 0;
 }
 
-static int stores_unique(const struct meta_state *m)
+static uint64_t store_id_hash(const uint8_t sid[16])
+{
+    uint64_t a, b;
+    memcpy(&a, sid, 8);
+    memcpy(&b, sid + 8, 8);
+    uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ull);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return h;
+}
+
+static int stores_unique_fallback(const struct meta_state *m)
 {
     for (uint32_t i = 0; i < m->nmembers; i++) {
         const struct meta_member *mi = &m->members[i];
@@ -913,6 +925,54 @@ static int stores_unique(const struct meta_state *m)
         }
     }
     return 1;
+}
+
+static int stores_unique(const struct meta_state *m)
+{
+    size_t total = 0;
+    for (uint32_t i = 0; i < m->nmembers; i++) {
+        uint32_t nd = m->members[i].ndisks;
+        if (nd > META_DISKS_MAX)
+            nd = META_DISKS_MAX;
+        total += nd;
+    }
+    if (total <= 1)
+        return 1;
+    size_t cap = 16;
+    while (cap < total * 2)
+        cap <<= 1;
+    const uint8_t *stk[256];
+    const uint8_t **slots;
+    if (cap <= 256) {
+        memset(stk, 0, cap * sizeof *stk);
+        slots = stk;
+    } else {
+        slots = calloc(cap, sizeof *slots);
+        if (!slots)
+            return stores_unique_fallback(m);
+    }
+    size_t mask = cap - 1;
+    int ok = 1;
+    for (uint32_t i = 0; i < m->nmembers && ok; i++) {
+        const struct meta_member *mi = &m->members[i];
+        for (uint32_t di = 0; di < mi->ndisks && di < META_DISKS_MAX; di++) {
+            const uint8_t *sid = mi->disks[di].store_id;
+            size_t idx = (size_t)store_id_hash(sid) & mask;
+            while (slots[idx]) {
+                if (memcmp(slots[idx], sid, 16) == 0) {
+                    ok = 0;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+            if (!ok)
+                break;
+            slots[idx] = sid;
+        }
+    }
+    if (slots != stk)
+        free(slots);
+    return ok;
 }
 
 const struct meta_volume *meta_volume(const struct meta_state *m, uint32_t number)

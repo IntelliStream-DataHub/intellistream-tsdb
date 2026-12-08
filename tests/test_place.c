@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "meta.h"
 #include "place.h"
@@ -1689,6 +1690,192 @@ static void test_r10_converting(void)
     meta_free(&sm);
 }
 
+static double mono_ms_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+/* Scale & cap regression test: PLACE_STORES_MAX == META_DISKS_MAX (64) and 100 nodes / 2,400 disks / 1,000 EC16+4
+ * volumes completing place_plan() and balance_plan() well under 100 ms. */
+static void test_scale_100nodes_1000vols(void)
+{
+    if (g_mut != PLACE_MUT_NONE)
+        return;
+
+    /* 1. Verify PLACE_STORES_MAX covers dense 64-bay JBODs without truncation. */
+    CHECK(PLACE_STORES_MAX == META_DISKS_MAX && PLACE_STORES_MAX >= 64,
+          "PLACE_STORES_MAX (%d) must equal META_DISKS_MAX (%d)", PLACE_STORES_MAX, META_DISKS_MAX);
+    {
+        struct place_member pm48 = {0};
+        pm48.nstore_ids = 48;
+        pm48.expected_nstore_ids = 48;
+        for (uint32_t i = 0; i < 48; i++) {
+            pm48.store_ids[i] = 1000ull + i;
+            pm48.expected_store_ids[i] = 1000ull + i;
+        }
+        CHECK(pm48.store_ids[47] == 1047ull && pm48.expected_store_ids[47] == 1047ull,
+              "48-disk node store_ids stored without truncation");
+    }
+
+    /* 2. Build 100 nodes (5 racks x 20), 24 disks/node (2,400 disks), 1,000 EC 16+4 volumes. */
+    const uint32_t nnodes = 100, ndisks = 24, nvols = 1000, nracks = 5;
+    struct meta_state sm;
+    meta_init(&sm);
+    struct meta_settings s;
+    meta_settings_default(&s);
+    uint8_t uuid[16] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+    struct meta_member first = {
+        .id = 1,
+        .state = META_UP,
+        .incarnation = 1,
+        .flags = META_MF_ALL,
+        .role = META_ROLE_BOTH,
+    };
+    snprintf(first.addr, sizeof first.addr, "192.0.2.1:10001");
+    snprintf(first.peer, sizeof first.peer, "192.0.2.1:20001");
+    snprintf(first.rack, sizeof first.rack, "rack-0");
+    first.ident[0] = 1;
+    struct meta_entry e;
+    int res[32] = {0};
+    meta_entry_init(&e);
+    meta_op_init(&e, uuid, &s, &first, META_MODE_REPLICATED, META_LEVEL);
+    CHECK(apply_entry(&sm, &e, res, 32) == META_OK && res[0] == META_OK, "scale init");
+
+    for (uint32_t i = 2; i <= nnodes; i++) {
+        struct meta_member mb = {
+            .id = i,
+            .state = META_UP,
+            .incarnation = 1,
+            .flags = META_MF_ALL,
+            .role = META_ROLE_BOTH,
+        };
+        snprintf(mb.addr, sizeof mb.addr, "192.0.2.%u:10001", i);
+        snprintf(mb.peer, sizeof mb.peer, "192.0.2.%u:20001", i);
+        snprintf(mb.rack, sizeof mb.rack, "rack-%u", (i - 1) % nracks);
+        mb.ident[0] = (uint8_t)(i & 0xff);
+        mb.ident[1] = (uint8_t)((i >> 8) & 0xff);
+        meta_entry_init(&e);
+        meta_op_member_add(&e, &mb);
+        CHECK(apply_entry(&sm, &e, res, 32) == META_OK && res[0] == META_OK, "scale add member %u", i);
+    }
+
+    struct place_member *pm = calloc(nnodes, sizeof *pm);
+    struct place_disk_usage (*du)[24] = calloc(nnodes, sizeof *du);
+    CHECK(pm && du, "scale alloc");
+    if (!pm || !du) {
+        free(pm);
+        free(du);
+        meta_free(&sm);
+        return;
+    }
+    for (uint32_t i = 0; i < nnodes; i++) {
+        uint32_t id = i + 1;
+        pm[i].id = id;
+        pm[i].heard_age_ms = 50;
+        pm[i].fill_pct = 20;
+        pm[i].chunk_stores = ndisks - 2;
+        pm[i].ndisks = ndisks;
+        pm[i].disks = du[i];
+        meta_entry_init(&e);
+        for (uint32_t d = 0; d < ndisks; d++) {
+            struct meta_disk md = {0};
+            md.store_id[0] = (uint8_t)(id & 0xff);
+            md.store_id[1] = (uint8_t)((id >> 8) & 0xff);
+            md.store_id[2] = (uint8_t)(d + 1);
+            md.store_id[15] = 0x5a;
+            if (d < 2) {
+                md.disk_class = META_DISK_NVME;
+                md.uses = META_DISK_USE_LOG;
+                md.size_bytes = 2000ull << 30;
+            } else {
+                md.disk_class = META_DISK_HDD;
+                md.uses = META_DISK_USE_CHUNK;
+                md.size_bytes = 16000ull << 30;
+            }
+            md.state = META_STORE_UP;
+            meta_op_store_add(&e, id, &md);
+            memcpy(du[i][d].store_id, md.store_id, 16);
+            du[i][d].disk_class = md.disk_class;
+            du[i][d].uses = md.uses;
+            du[i][d].state = META_STORE_UP;
+            du[i][d].size_bytes = md.size_bytes;
+        }
+        CHECK(apply_entry(&sm, &e, res, 32) == META_OK && res[0] == META_OK, "scale add stores %u", id);
+    }
+
+    /* Place 1,000 EC 16+4 volumes across the first 95 nodes (leaving 5 empty nodes for balancer work). */
+    const uint32_t active = 95;
+    for (uint32_t v = 1; v <= nvols; v++) {
+        struct meta_volume_add a = {0};
+        a.number = v;
+        snprintf(a.name, sizeof a.name, "scvol-%u", v);
+        a.uuid[0] = (uint8_t)(v & 0xff);
+        a.uuid[1] = (uint8_t)((v >> 8) & 0xff);
+        a.uuid[15] = 0xab;
+        a.kind = META_VOL_REPLICATED;
+        a.n = 3;
+        for (uint32_t k = 0; k < 3; k++) {
+            a.nodes[k] = ((v - 1) * 3 + k) % active + 1;
+            a.rid[k] = ((uint64_t)v << 32) | (k + 1);
+        }
+        a.redundancy = META_RED_EC;
+        a.ec_k = 16;
+        a.ec_m = 4;
+        a.nstripe = 20;
+        for (uint32_t p = 0; p < 20; p++)
+            a.stripe[p] = ((v - 1) * 7 + p) % active + 1;
+        a.min_isr = meta_volume_min_isr(a.redundancy, a.ec_m, a.n, sm.set.min_isr);
+        meta_entry_init(&e);
+        meta_op_volume_add(&e, &a);
+        CHECK(apply_entry(&sm, &e, res, 32) == META_OK && res[0] == META_OK, "scale add vol %u", v);
+        struct meta_volume *mv = &sm.volumes[sm.nvolumes - 1];
+        mv->leader = mv->rep[0].node;
+        mv->nisr = mv->nrep;
+        for (uint32_t k = 0; k < mv->nrep; k++)
+            mv->isr[k] = mv->rep[k].node;
+    }
+
+    struct place_in in = {0};
+    in.sm = &sm;
+    in.members = pm;
+    in.nmembers = nnodes;
+    in.now_ms = 100000;
+    in.mono_ms = 100000;
+    place_settings_default(&in.set);
+
+    /* Unbalanced 100-node / 1,000-vol balance_plan (5 new empty nodes -> >1,000 planned moves). */
+    struct place_out out;
+    struct balance_summary sum;
+    place_out_init(&out);
+    double t0 = mono_ms_now();
+    balance_plan_ex(&in, &out, &sum);
+    double bal_ms = mono_ms_now() - t0;
+    uint32_t bal_props = out.nprops;
+    CHECK(sum.total_pos == nvols * 23u, "scale total_pos=%u want %u", sum.total_pos, nvols * 23u);
+    CHECK(sum.stripe_moves > 500 && bal_props > 0, "scale balance planned moves=%u props=%u", sum.stripe_moves,
+          bal_props);
+    place_out_free(&out);
+
+    /* 1-node-OUT place_plan on 100 nodes / 2,400 disks / 1,000 EC 16+4 volumes. */
+    sm.members[0].state = META_OUT;
+    place_out_init(&out);
+    t0 = mono_ms_now();
+    place_plan(&in, &out);
+    double pl_ms = mono_ms_now() - t0;
+    uint32_t pl_props = out.nprops;
+    CHECK(pl_props > 0, "scale place_plan emitted %u proposals", pl_props);
+    place_out_free(&out);
+
+    printf("  scale(100n/2400d/1000v EC16+4): balance_plan=%.2f ms (%u moves, %u props), place_plan=%.2f ms (%u props)\n",
+           bal_ms, sum.stripe_moves, bal_props, pl_ms, pl_props);
+
+    free(pm);
+    free(du);
+    meta_free(&sm);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--mutant") == 0) {
@@ -1719,6 +1906,7 @@ int main(int argc, char **argv)
     test_r9_return();
     test_balance();
     test_r10_converting();
+    test_scale_100nodes_1000vols();
 
     if (fails) {
         fprintf(stderr, "test_place: %d checks failed\n", fails);

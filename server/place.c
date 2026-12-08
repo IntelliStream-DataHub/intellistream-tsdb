@@ -183,6 +183,136 @@ static int32_t member_idx(const struct meta_state *sm, uint32_t id)
     return -1;
 }
 
+/* Open-addressed uint32_t -> int32_t hash table built once per planner call to avoid O(N) / O(V) inner scans. */
+struct u32_map {
+    uint32_t *keys;
+    int32_t *vals;
+    uint32_t mask;
+};
+
+static inline uint32_t u32_hash(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static int u32_map_init(struct u32_map *m, uint32_t count)
+{
+    uint32_t cap = 16;
+    while (cap < count * 2u)
+        cap <<= 1;
+    m->keys = calloc(cap, sizeof *m->keys);
+    m->vals = malloc((size_t)cap * sizeof *m->vals);
+    if (!m->keys || !m->vals) {
+        free(m->keys);
+        free(m->vals);
+        m->keys = NULL;
+        m->vals = NULL;
+        m->mask = 0;
+        return -1;
+    }
+    for (uint32_t i = 0; i < cap; i++)
+        m->vals[i] = -1;
+    m->mask = cap - 1;
+    return 0;
+}
+
+static void u32_map_free(struct u32_map *m)
+{
+    free(m->keys);
+    free(m->vals);
+    m->keys = NULL;
+    m->vals = NULL;
+    m->mask = 0;
+}
+
+static void u32_map_put(struct u32_map *m, uint32_t key, int32_t val)
+{
+    if (!m->vals)
+        return;
+    uint32_t i = u32_hash(key) & m->mask;
+    while (m->vals[i] >= 0) {
+        if (m->keys[i] == key)
+            return;
+        i = (i + 1) & m->mask;
+    }
+    m->keys[i] = key;
+    m->vals[i] = val;
+}
+
+static inline int32_t u32_map_get(const struct u32_map *m, uint32_t key)
+{
+    if (!m->vals)
+        return -1;
+    uint32_t i = u32_hash(key) & m->mask;
+    while (m->vals[i] >= 0) {
+        if (m->keys[i] == key)
+            return m->vals[i];
+        i = (i + 1) & m->mask;
+    }
+    return -1;
+}
+
+static int build_sm_map(const struct meta_state *sm, struct u32_map *m)
+{
+    if (u32_map_init(m, sm ? sm->nmembers : 0) != 0)
+        return -1;
+    if (sm) {
+        for (uint32_t i = 0; i < sm->nmembers; i++)
+            u32_map_put(m, sm->members[i].id, (int32_t)i);
+    }
+    return 0;
+}
+
+static void fill_pm_by_mi(const struct place_in *in, const struct u32_map *sm_map,
+                          const struct place_member **pm_by_mi)
+{
+    if (!in || !in->members || !pm_by_mi)
+        return;
+    for (uint32_t i = 0; i < in->nmembers; i++) {
+        int32_t mi = u32_map_get(sm_map, in->members[i].id);
+        if (mi >= 0 && !pm_by_mi[mi])
+            pm_by_mi[mi] = &in->members[i];
+    }
+}
+
+/* Intern each member's non-empty rack string into dense ID 0..nracks-1 (-1 for empty rack). */
+static int build_rack_ids(const struct meta_state *sm, int32_t *rack_id, uint32_t *nracks_out)
+{
+    uint32_t nm = sm->nmembers;
+    const char **names = calloc(nm ? nm : 1, sizeof *names);
+    if (!names)
+        return -1;
+    uint32_t nr = 0;
+    for (uint32_t i = 0; i < nm; i++) {
+        const char *rk = sm->members[i].rack;
+        if (!rk[0]) {
+            rack_id[i] = -1;
+            continue;
+        }
+        int32_t found = -1;
+        for (uint32_t r = 0; r < nr; r++) {
+            if (strcmp(names[r], rk) == 0) {
+                found = (int32_t)r;
+                break;
+            }
+        }
+        if (found < 0) {
+            found = (int32_t)nr;
+            names[nr++] = rk;
+        }
+        rack_id[i] = found;
+    }
+    free(names);
+    if (nracks_out)
+        *nracks_out = nr;
+    return 0;
+}
+
 static const struct place_member *find_pm(const struct place_in *in, uint32_t id)
 {
     if (!in || !in->members)
@@ -193,25 +323,16 @@ static const struct place_member *find_pm(const struct place_in *in, uint32_t id
     return NULL;
 }
 
-/* Returns 1 if `id` was heard within node_timeout_ms. Callers that pass an empty heartbeat snapshot
- * (members == NULL && nmembers == 0, minimal unit tests only) treat every member as freshly heard. */
-static int member_heard_fresh(const struct place_in *in, uint32_t id)
+static int member_heard_fresh_pm(const struct place_in *in, uint32_t id, const struct place_member *pm)
 {
     if (!in->members && !in->nmembers)
         return 1;
     if (in->self_id && id == in->self_id)
         return 1;
-    const struct place_member *pm = find_pm(in, id);
     if (!pm)
         return 0;
     uint64_t timeout_ms = in->sm->set.node_timeout_ms ? in->sm->set.node_timeout_ms : 3000ull;
     return pm->heard_age_ms < timeout_ms;
-}
-
-static uint32_t member_chunk_stores(const struct place_in *in, uint32_t id)
-{
-    const struct place_member *pm = find_pm(in, id);
-    return pm ? pm->chunk_stores : 0;
 }
 
 static uint32_t replace_target_of(const struct place_in *in, uint32_t old_node)
@@ -227,18 +348,6 @@ static uint32_t replace_target_of(const struct place_in *in, uint32_t old_node)
 static int is_replace_old(const struct place_in *in, uint32_t id)
 {
     return replace_target_of(in, id) != 0;
-}
-
-static int member_placeable(const struct place_in *in, const struct meta_member *mb)
-{
-    if (!mb || mb->state != META_UP || !(mb->flags & META_MF_VOLUMES_OK))
-        return 0;
-    if (is_replace_old(in, mb->id))
-        return 0;
-    const struct place_member *pm = find_pm(in, mb->id);
-    if (pm && pm->adopt_old != 0)
-        return 0; /* R13 r13-adopt: pending adoption, must not take general placements until adopted */
-    return member_heard_fresh(in, mb->id);
 }
 
 /* ------------------------------------------------------------------ R13 capability, class & fill helpers */
@@ -257,14 +366,22 @@ static uint32_t effective_young_move_pct(const struct place_in *in)
     return 80u;
 }
 
-static const struct place_disk_usage *find_disk_usage(const struct place_member *pm, const uint8_t store_id[16])
+static const struct place_disk_usage *find_disk_usage_hint(const struct place_member *pm, const uint8_t store_id[16],
+                                                           uint32_t hint)
 {
     if (!pm || !pm->disks || pm->ndisks == 0)
         return NULL;
+    if (hint < pm->ndisks && memcmp(pm->disks[hint].store_id, store_id, 16) == 0)
+        return &pm->disks[hint];
     for (uint32_t i = 0; i < pm->ndisks; i++)
         if (memcmp(pm->disks[i].store_id, store_id, 16) == 0)
             return &pm->disks[i];
     return NULL;
+}
+
+static const struct place_disk_usage *find_disk_usage(const struct place_member *pm, const uint8_t store_id[16])
+{
+    return find_disk_usage_hint(pm, store_id, 0);
 }
 
 uint8_t place_disks_chunk_class(const struct meta_disk *disks, uint32_t ndisks)
@@ -322,8 +439,9 @@ int place_stripe_mixed_class(const struct meta_state *sm, const struct meta_volu
 
 /* Compute cluster-wide chunk store fill mark in ppm (0..1000000) per §5.6 / E53:
  *   mark = full * (1 - largest_domain_share), with full = 95% (950000 ppm; rebuilds may use up to full),
- *   fallback 90% if only 1 failure domain exists. */
-static uint64_t chunk_fill_mark_ppm(const struct place_in *in)
+ *   fallback 90% if only 1 failure domain exists. Runs in O(N * D) using precomputed pm_by_mi and rack_id. */
+static uint64_t chunk_fill_mark_ppm_fast(const struct place_in *in, const struct place_member *const *pm_by_mi,
+                                         const int32_t *rack_id, uint32_t nracks)
 {
     if (!in || !in->sm || in->sm->nmembers == 0)
         return 900000ull;
@@ -332,17 +450,19 @@ static uint64_t chunk_fill_mark_ppm(const struct place_in *in)
     int all_racked = 1;
     uint64_t total_cap = 0;
     uint32_t nstorage = 0;
+    uint64_t max_node = 0;
+    uint64_t *rack_cap = (rack_id && nracks > 0) ? calloc(nracks, sizeof *rack_cap) : NULL;
     for (uint32_t i = 0; i < nm; i++) {
         const struct meta_member *mb = &sm->members[i];
         if (mb->state >= META_OUT || mb->role == META_ROLE_COMPUTE || mb->ndisks == 0)
             continue;
-        const struct place_member *pm = find_pm(in, mb->id);
+        const struct place_member *pm = pm_by_mi ? pm_by_mi[i] : find_pm(in, mb->id);
         uint64_t mcap = 0;
         for (uint32_t d = 0; d < mb->ndisks && d < META_DISKS_MAX; d++) {
             const struct meta_disk *dk = &mb->disks[d];
             if (dk->state != META_STORE_UP || !(dk->uses & META_DISK_USE_CHUNK))
                 continue;
-            const struct place_disk_usage *du = find_disk_usage(pm, dk->store_id);
+            const struct place_disk_usage *du = find_disk_usage_hint(pm, dk->store_id, d);
             uint64_t sz = (du && du->size_bytes > 0) ? du->size_bytes : dk->size_bytes;
             mcap = sat_add_u64(mcap, sz);
         }
@@ -350,19 +470,30 @@ static uint64_t chunk_fill_mark_ppm(const struct place_in *in)
             continue;
         nstorage++;
         total_cap = sat_add_u64(total_cap, mcap);
+        if (mcap > max_node)
+            max_node = mcap;
         if (!mb->rack[0])
             all_racked = 0;
+        else if (rack_cap && rack_id[i] >= 0)
+            rack_cap[rack_id[i]] = sat_add_u64(rack_cap[rack_id[i]], mcap);
     }
-    if (total_cap == 0 || nstorage <= 1)
+    if (total_cap == 0 || nstorage <= 1) {
+        free(rack_cap);
         return 900000ull;
+    }
     uint64_t max_dom = 0;
-    for (uint32_t i = 0; i < nm; i++) {
-        const struct meta_member *mb = &sm->members[i];
-        if (mb->state >= META_OUT || mb->role == META_ROLE_COMPUTE || mb->ndisks == 0)
-            continue;
-        uint64_t dcap = 0;
-        if (all_racked) {
-            /* Sum every storage member sharing mb->rack (only once per distinct rack). */
+    if (all_racked && rack_cap) {
+        for (uint32_t r = 0; r < nracks; r++)
+            if (rack_cap[r] > max_dom)
+                max_dom = rack_cap[r];
+    } else if (!all_racked) {
+        max_dom = max_node;
+    } else {
+        /* Fallback if rack_cap allocation failed. */
+        for (uint32_t i = 0; i < nm; i++) {
+            const struct meta_member *mb = &sm->members[i];
+            if (mb->state >= META_OUT || mb->role == META_ROLE_COMPUTE || mb->ndisks == 0)
+                continue;
             int seen = 0;
             for (uint32_t j = 0; j < i; j++) {
                 if (sm->members[j].state < META_OUT && sm->members[j].role != META_ROLE_COMPUTE &&
@@ -373,42 +504,58 @@ static uint64_t chunk_fill_mark_ppm(const struct place_in *in)
             }
             if (seen)
                 continue;
+            uint64_t dcap = 0;
             for (uint32_t j = i; j < nm; j++) {
                 const struct meta_member *mj = &sm->members[j];
                 if (mj->state >= META_OUT || mj->role == META_ROLE_COMPUTE || mj->ndisks == 0 ||
                     strcmp(mj->rack, mb->rack) != 0)
                     continue;
-                const struct place_member *pm = find_pm(in, mj->id);
+                const struct place_member *pm = pm_by_mi ? pm_by_mi[j] : find_pm(in, mj->id);
                 for (uint32_t d = 0; d < mj->ndisks && d < META_DISKS_MAX; d++) {
                     const struct meta_disk *dk = &mj->disks[d];
                     if (dk->state != META_STORE_UP || !(dk->uses & META_DISK_USE_CHUNK))
                         continue;
-                    const struct place_disk_usage *du = find_disk_usage(pm, dk->store_id);
+                    const struct place_disk_usage *du = find_disk_usage_hint(pm, dk->store_id, d);
                     uint64_t sz = (du && du->size_bytes > 0) ? du->size_bytes : dk->size_bytes;
                     dcap = sat_add_u64(dcap, sz);
                 }
             }
-        } else {
-            const struct place_member *pm = find_pm(in, mb->id);
-            for (uint32_t d = 0; d < mb->ndisks && d < META_DISKS_MAX; d++) {
-                const struct meta_disk *dk = &mb->disks[d];
-                if (dk->state != META_STORE_UP || !(dk->uses & META_DISK_USE_CHUNK))
-                    continue;
-                const struct place_disk_usage *du = find_disk_usage(pm, dk->store_id);
-                uint64_t sz = (du && du->size_bytes > 0) ? du->size_bytes : dk->size_bytes;
-                dcap = sat_add_u64(dcap, sz);
-            }
+            if (dcap > max_dom)
+                max_dom = dcap;
         }
-        if (dcap > max_dom)
-            max_dom = dcap;
     }
+    free(rack_cap);
     if (max_dom >= total_cap)
         return 900000ull;
     return (uint64_t)(((__uint128_t)950000ull * (total_cap - max_dom)) / total_cap);
 }
 
-static int member_log_eval(const struct place_in *in, const struct meta_member *mb, uint64_t add_bytes, int *fast_out,
-                           uint64_t *young_ppm_out, const char **why_out)
+static uint64_t chunk_fill_mark_ppm(const struct place_in *in)
+{
+    if (!in || !in->sm || in->sm->nmembers == 0)
+        return 900000ull;
+    const struct meta_state *sm = in->sm;
+    uint32_t nm = sm->nmembers;
+    struct u32_map sm_map = {0};
+    const struct place_member **pm_by_mi = calloc(nm, sizeof *pm_by_mi);
+    int32_t *rack_id = malloc((size_t)nm * sizeof *rack_id);
+    uint32_t nracks = 0;
+    if (pm_by_mi && rack_id && build_sm_map(sm, &sm_map) == 0 && build_rack_ids(sm, rack_id, &nracks) == 0) {
+        fill_pm_by_mi(in, &sm_map, pm_by_mi);
+        uint64_t res = chunk_fill_mark_ppm_fast(in, pm_by_mi, rack_id, nracks);
+        u32_map_free(&sm_map);
+        free(pm_by_mi);
+        free(rack_id);
+        return res;
+    }
+    u32_map_free(&sm_map);
+    free(pm_by_mi);
+    free(rack_id);
+    return chunk_fill_mark_ppm_fast(in, NULL, NULL, 0);
+}
+
+static int member_log_eval_pm(const struct place_in *in, const struct meta_member *mb, const struct place_member *pm,
+                              uint64_t add_bytes, int *fast_out, uint64_t *young_ppm_out, const char **why_out)
 {
     if (fast_out)
         *fast_out = 1;
@@ -443,7 +590,6 @@ static int member_log_eval(const struct place_in *in, const struct meta_member *
         return 1;
 
     uint32_t mark = effective_young_move_pct(in);
-    const struct place_member *pm = find_pm(in, mb->id);
     /* has_fast == meta_member_has_fast_disk(mb) here since mb->ndisks > 0. */
     int use_fast = has_fast;
     uint32_t n_elig = 0, n_avail = 0;
@@ -463,7 +609,7 @@ static int member_log_eval(const struct place_in *in, const struct meta_member *
             continue;
         }
         n_elig++;
-        const struct place_disk_usage *du = find_disk_usage(pm, d->store_id);
+        const struct place_disk_usage *du = find_disk_usage_hint(pm, d->store_id, i);
         if (!du || !du->have_usage || du->size_bytes == 0) {
             n_avail++;
             continue;
@@ -495,14 +641,20 @@ static int member_log_eval(const struct place_in *in, const struct meta_member *
     return 1;
 }
 
+static int member_log_eval(const struct place_in *in, const struct meta_member *mb, uint64_t add_bytes, int *fast_out,
+                           uint64_t *young_ppm_out, const char **why_out)
+{
+    return member_log_eval_pm(in, mb, mb ? find_pm(in, mb->id) : NULL, add_bytes, fast_out, young_ppm_out, why_out);
+}
+
 int place_member_log_ok(const struct place_in *in, const struct meta_member *mb, uint64_t add_bytes,
                         const char **why_out)
 {
     return member_log_eval(in, mb, add_bytes, NULL, NULL, why_out);
 }
 
-static int member_stripe_eval(const struct place_in *in, const struct meta_member *mb, int is_rebuild,
-                              uint64_t mark_ppm, uint64_t *chunk_ppm_out, const char **why_out)
+static int member_stripe_eval_pm(const struct place_in *in, const struct meta_member *mb, const struct place_member *pm,
+                                 int is_rebuild, uint64_t mark_ppm, uint64_t *chunk_ppm_out, const char **why_out)
 {
     if (chunk_ppm_out)
         *chunk_ppm_out = 0;
@@ -523,7 +675,7 @@ static int member_stripe_eval(const struct place_in *in, const struct meta_membe
                 *why_out = "the node is not storage-capable";
             return 0;
         }
-        if (member_chunk_stores(in, mb->id) == 0) {
+        if ((pm ? pm->chunk_stores : 0u) == 0) {
             if (why_out)
                 *why_out = "the node has no chunk stores up";
             return 0;
@@ -533,7 +685,6 @@ static int member_stripe_eval(const struct place_in *in, const struct meta_membe
         return 1;
 
     uint64_t eff_mark = is_rebuild ? 950000ull : mark_ppm;
-    const struct place_member *pm = find_pm(in, mb->id);
     uint32_t n_elig = 0, n_avail = 0;
     int have_ppm = 0;
     uint64_t best_ppm = 0;
@@ -542,7 +693,7 @@ static int member_stripe_eval(const struct place_in *in, const struct meta_membe
         if (d->state != META_STORE_UP || !(d->uses & META_DISK_USE_CHUNK))
             continue;
         n_elig++;
-        const struct place_disk_usage *du = find_disk_usage(pm, d->store_id);
+        const struct place_disk_usage *du = find_disk_usage_hint(pm, d->store_id, i);
         if (!du || !du->have_usage || du->size_bytes == 0) {
             n_avail++;
             continue;
@@ -580,6 +731,19 @@ static int member_stripe_eval(const struct place_in *in, const struct meta_membe
     return 1;
 }
 
+static int member_stripe_eval(const struct place_in *in, const struct meta_member *mb, int is_rebuild,
+                              uint64_t mark_ppm, uint64_t *chunk_ppm_out, const char **why_out)
+{
+    return member_stripe_eval_pm(in, mb, mb ? find_pm(in, mb->id) : NULL, is_rebuild, mark_ppm, chunk_ppm_out,
+                                 why_out);
+}
+
+int place_member_stripe_ok_mark(const struct place_in *in, const struct meta_member *mb, int is_rebuild,
+                                uint64_t mark_ppm, const char **why_out)
+{
+    return member_stripe_eval(in, mb, is_rebuild, mark_ppm, NULL, why_out);
+}
+
 int place_member_stripe_ok(const struct place_in *in, const struct meta_member *mb, int is_rebuild,
                            const char **why_out)
 {
@@ -612,7 +776,8 @@ static int vol_has_move(const struct meta_volume *v)
 }
 
 /* Precompute symmetric nm x nm co-location matrices for §3.2 rule 4 pair spreading in O(nvolumes * group^2). */
-static void build_pair_matrices(const struct meta_state *sm, uint32_t *log_pairs, uint32_t *stripe_pairs)
+static void build_pair_matrices(const struct meta_state *sm, const struct u32_map *sm_map, uint32_t *log_pairs,
+                                uint32_t *stripe_pairs)
 {
     uint32_t nm = sm->nmembers;
     if (!nm)
@@ -623,7 +788,7 @@ static void build_pair_matrices(const struct meta_state *sm, uint32_t *log_pairs
             int32_t idx[META_REPLICAS_MAX];
             uint32_t cnt = 0;
             for (uint32_t k = 0; k < v->nrep && k < META_REPLICAS_MAX; k++) {
-                int32_t mi = member_idx(sm, v->rep[k].node);
+                int32_t mi = sm_map ? u32_map_get(sm_map, v->rep[k].node) : member_idx(sm, v->rep[k].node);
                 if (mi >= 0)
                     idx[cnt++] = mi;
             }
@@ -637,7 +802,7 @@ static void build_pair_matrices(const struct meta_state *sm, uint32_t *log_pairs
             int32_t idx[META_STRIPE_MAX];
             uint32_t cnt = 0;
             for (uint32_t k = 0; k < v->nstripe && k < META_STRIPE_MAX; k++) {
-                int32_t mi = member_idx(sm, v->stripe[k]);
+                int32_t mi = sm_map ? u32_map_get(sm_map, v->stripe[k]) : member_idx(sm, v->stripe[k]);
                 if (mi >= 0)
                     idx[cnt++] = mi;
             }
@@ -660,6 +825,11 @@ int place_volume(const struct place_in *in, uint32_t n, uint32_t *nodes)
     uint32_t nm = sm->nmembers;
     if (nm < n)
         return -1;
+    struct u32_map sm_map = {0};
+    const struct place_member **pm_by_mi = calloc(nm, sizeof *pm_by_mi);
+    int32_t *rack_id = malloc((size_t)nm * sizeof *rack_id);
+    uint32_t *all_holds = calloc(nm, sizeof *all_holds);
+    uint32_t *all_leads = calloc(nm, sizeof *all_leads);
     uint32_t *cand = calloc(nm, sizeof *cand);
     uint32_t *leads = calloc(nm, sizeof *leads);
     uint32_t *holds = calloc(nm, sizeof *holds);
@@ -667,7 +837,13 @@ int place_volume(const struct place_in *in, uint32_t n, uint32_t *nodes)
     uint64_t *yppm = calloc(nm, sizeof *yppm);
     uint8_t *used = calloc(nm, sizeof *used);
     uint32_t *log_pairs = calloc((size_t)nm * nm, sizeof *log_pairs);
-    if (!cand || !leads || !holds || !fast || !yppm || !used || !log_pairs) {
+    if (!pm_by_mi || !rack_id || !all_holds || !all_leads || !cand || !leads || !holds || !fast || !yppm || !used ||
+        !log_pairs || build_sm_map(sm, &sm_map) != 0 || build_rack_ids(sm, rack_id, NULL) != 0) {
+        u32_map_free(&sm_map);
+        free(pm_by_mi);
+        free(rack_id);
+        free(all_holds);
+        free(all_leads);
         free(cand);
         free(leads);
         free(holds);
@@ -677,24 +853,31 @@ int place_volume(const struct place_in *in, uint32_t n, uint32_t *nodes)
         free(log_pairs);
         return -1;
     }
-    build_pair_matrices(sm, log_pairs, NULL);
+    fill_pm_by_mi(in, &sm_map, pm_by_mi);
+    build_pair_matrices(sm, &sm_map, log_pairs, NULL);
+    for (uint32_t v = 0; v < sm->nvolumes; v++) {
+        const struct meta_volume *mv = &sm->volumes[v];
+        for (uint32_t k = 0; k < mv->nrep; k++) {
+            int32_t mi = u32_map_get(&sm_map, mv->rep[k].node);
+            if (mi >= 0) {
+                all_holds[mi]++;
+                all_leads[mi] += (k == 0);
+            }
+        }
+    }
     uint32_t nc = 0, nfast = 0;
     for (uint32_t i = 0; i < nm; i++) {
         const struct meta_member *mb = &sm->members[i];
-        if (!member_placeable(in, mb))
+        const struct place_member *pm = pm_by_mi[i];
+        if (mb->state != META_UP || !(mb->flags & META_MF_VOLUMES_OK) || is_replace_old(in, mb->id) ||
+            (pm && pm->adopt_old != 0) || !member_heard_fresh_pm(in, mb->id, pm))
             continue;
         int is_fast = 1;
         uint64_t ppm = 0;
-        if (!member_log_eval(in, mb, 0, &is_fast, &ppm, NULL))
+        if (!member_log_eval_pm(in, mb, pm, 0, &is_fast, &ppm, NULL))
             continue;
-        for (uint32_t v = 0; v < sm->nvolumes; v++) {
-            const struct meta_volume *mv = &sm->volumes[v];
-            for (uint32_t k = 0; k < mv->nrep; k++)
-                if (mv->rep[k].node == mb->id) {
-                    holds[nc]++;
-                    leads[nc] += (k == 0);
-                }
-        }
+        holds[nc] = all_holds[i];
+        leads[nc] = all_leads[i];
         fast[nc] = (uint8_t)(is_fast != 0);
         yppm[nc] = ppm;
         nfast += fast[nc];
@@ -709,7 +892,7 @@ int place_volume(const struct place_in *in, uint32_t n, uint32_t *nodes)
     for (uint32_t i = 0; i < nc && racks; i++) {
         if (fast_only && !fast[i])
             continue;
-        if (!sm->members[cand[i]].rack[0])
+        if (rack_id[cand[i]] < 0)
             racks = 0;
     }
     int32_t picked_mi[META_REPLICAS_MAX];
@@ -729,8 +912,9 @@ int place_volume(const struct place_in *in, uint32_t n, uint32_t *nodes)
             const struct meta_member *mb = &sm->members[cand[i]];
             uint32_t rack_used = 0;
             if (racks) {
+                int32_t ri = rack_id[cand[i]];
                 for (uint32_t j = 0; j < k; j++)
-                    if (!strcmp(mb->rack, sm->members[picked_mi[j]].rack))
+                    if (ri == rack_id[picked_mi[j]])
                         rack_used++;
             }
             uint32_t pairs = 0;
@@ -776,6 +960,11 @@ int place_volume(const struct place_in *in, uint32_t n, uint32_t *nodes)
     }
     rc = 0;
 done:
+    u32_map_free(&sm_map);
+    free(pm_by_mi);
+    free(rack_id);
+    free(all_holds);
+    free(all_leads);
     free(log_pairs);
     free(cand);
     free(leads);
@@ -787,8 +976,9 @@ done:
 }
 
 static int stripe_pick_greedy(const struct place_in *in, const uint32_t *cand, const uint32_t *holds,
-                              const uint64_t *cppm, const uint8_t *ccls, uint32_t nc, uint8_t filter_cls, int racks,
-                              const uint32_t *stripe_pairs, uint32_t ns, uint32_t *out_stripe, uint32_t *max_rack_out)
+                              const uint64_t *cppm, const uint8_t *ccls, const int32_t *rack_id, uint32_t nc,
+                              uint8_t filter_cls, int racks, const uint32_t *stripe_pairs, uint32_t ns,
+                              uint32_t *out_stripe, uint32_t *max_rack_out)
 {
     const struct meta_state *sm = in->sm;
     uint32_t nm = sm->nmembers;
@@ -812,8 +1002,9 @@ static int stripe_pick_greedy(const struct place_in *in, const uint32_t *cand, c
             const struct meta_member *mb = &sm->members[cand[i]];
             uint32_t rack_cnt = 0;
             if (racks) {
+                int32_t ri = rack_id[cand[i]];
                 for (uint32_t j = 0; j < k; j++)
-                    if (!strcmp(mb->rack, sm->members[picked_mi[j]].rack))
+                    if (ri == rack_id[picked_mi[j]])
                         rack_cnt++;
             }
             uint32_t pairs = 0;
@@ -849,9 +1040,10 @@ static int stripe_pick_greedy(const struct place_in *in, const uint32_t *cand, c
         uint32_t mx = 0;
         if (racks) {
             for (uint32_t a = 0; a < ns; a++) {
+                int32_t ra = rack_id[picked_mi[a]];
                 uint32_t cnt = 0;
                 for (uint32_t b = 0; b < ns; b++)
-                    if (!strcmp(sm->members[picked_mi[a]].rack, sm->members[picked_mi[b]].rack))
+                    if (ra == rack_id[picked_mi[b]])
                         cnt++;
                 if (cnt > mx)
                     mx = cnt;
@@ -875,12 +1067,22 @@ int place_stripe(const struct place_in *in, uint32_t ns, uint32_t *stripe, uint3
     uint32_t nm = sm->nmembers;
     if (nm == 0)
         return -1;
+    struct u32_map sm_map = {0};
+    const struct place_member **pm_by_mi = calloc(nm, sizeof *pm_by_mi);
+    int32_t *rack_id = malloc((size_t)nm * sizeof *rack_id);
+    uint32_t *all_holds = calloc(nm, sizeof *all_holds);
     uint32_t *cand = calloc(nm, sizeof *cand);
     uint32_t *holds = calloc(nm, sizeof *holds);
     uint64_t *cppm = calloc(nm, sizeof *cppm);
     uint8_t *ccls = calloc(nm, sizeof *ccls);
     uint32_t *stripe_pairs = calloc((size_t)nm * nm, sizeof *stripe_pairs);
-    if (!cand || !holds || !cppm || !ccls || !stripe_pairs) {
+    uint32_t nracks = 0;
+    if (!pm_by_mi || !rack_id || !all_holds || !cand || !holds || !cppm || !ccls || !stripe_pairs ||
+        build_sm_map(sm, &sm_map) != 0 || build_rack_ids(sm, rack_id, &nracks) != 0) {
+        u32_map_free(&sm_map);
+        free(pm_by_mi);
+        free(rack_id);
+        free(all_holds);
         free(cand);
         free(holds);
         free(cppm);
@@ -888,21 +1090,28 @@ int place_stripe(const struct place_in *in, uint32_t ns, uint32_t *stripe, uint3
         free(stripe_pairs);
         return -1;
     }
-    build_pair_matrices(sm, NULL, stripe_pairs);
-    uint64_t mark_ppm = chunk_fill_mark_ppm(in);
+    fill_pm_by_mi(in, &sm_map, pm_by_mi);
+    build_pair_matrices(sm, &sm_map, NULL, stripe_pairs);
+    for (uint32_t v = 0; v < sm->nvolumes; v++) {
+        const struct meta_volume *mv = &sm->volumes[v];
+        for (uint32_t k = 0; k < mv->nstripe && k < META_STRIPE_MAX; k++) {
+            int32_t mi = u32_map_get(&sm_map, mv->stripe[k]);
+            if (mi >= 0)
+                all_holds[mi]++;
+        }
+    }
+    uint64_t mark_ppm = chunk_fill_mark_ppm_fast(in, pm_by_mi, rack_id, nracks);
     uint32_t nc = 0;
     for (uint32_t i = 0; i < nm; i++) {
         const struct meta_member *mb = &sm->members[i];
-        if (!member_placeable(in, mb))
+        const struct place_member *pm = pm_by_mi[i];
+        if (mb->state != META_UP || !(mb->flags & META_MF_VOLUMES_OK) || is_replace_old(in, mb->id) ||
+            (pm && pm->adopt_old != 0) || !member_heard_fresh_pm(in, mb->id, pm))
             continue;
         uint64_t ppm = 0;
-        if (!member_stripe_eval(in, mb, 0, mark_ppm, &ppm, NULL))
+        if (!member_stripe_eval_pm(in, mb, pm, 0, mark_ppm, &ppm, NULL))
             continue;
-        for (uint32_t v = 0; v < sm->nvolumes; v++) {
-            const struct meta_volume *mv = &sm->volumes[v];
-            for (uint32_t k = 0; k < mv->nstripe && k < META_STRIPE_MAX; k++)
-                holds[nc] += (mv->stripe[k] == mb->id);
-        }
+        holds[nc] = all_holds[i];
         cppm[nc] = ppm;
         ccls[nc] = place_member_chunk_class(mb);
         cand[nc++] = i;
@@ -914,12 +1123,13 @@ int place_stripe(const struct place_in *in, uint32_t ns, uint32_t *stripe, uint3
         goto done;
     int racks = (in->mutant != PLACE_MUT_RACK_IGNORED);
     for (uint32_t i = 0; i < nc && racks; i++)
-        if (!sm->members[cand[i]].rack[0])
+        if (rack_id[cand[i]] < 0)
             racks = 0;
 
     uint32_t all_stripe[META_STRIPE_MAX];
     uint32_t all_max_rack = 0;
-    if (stripe_pick_greedy(in, cand, holds, cppm, ccls, nc, 0, racks, stripe_pairs, ns, all_stripe, &all_max_rack) != 0)
+    if (stripe_pick_greedy(in, cand, holds, cppm, ccls, rack_id, nc, 0, racks, stripe_pairs, ns, all_stripe,
+                           &all_max_rack) != 0)
         goto done;
 
     /* E50 / E51 / §15.3: prefer a single-class stripe group (by chunk-use disks) when k + m members of one class
@@ -938,7 +1148,7 @@ int place_stripe(const struct place_in *in, uint32_t ns, uint32_t *stripe, uint3
                 continue;
             uint32_t cur_stripe[META_STRIPE_MAX];
             uint32_t cur_rack = 0;
-            if (stripe_pick_greedy(in, cand, holds, cppm, ccls, nc, cls, racks, stripe_pairs, ns, cur_stripe,
+            if (stripe_pick_greedy(in, cand, holds, cppm, ccls, rack_id, nc, cls, racks, stripe_pairs, ns, cur_stripe,
                                    &cur_rack) != 0)
                 continue;
             if (racks && cur_rack > all_max_rack)
@@ -959,6 +1169,10 @@ int place_stripe(const struct place_in *in, uint32_t ns, uint32_t *stripe, uint3
     memcpy(stripe, all_stripe, ns * sizeof(uint32_t));
     rc = 0;
 done:
+    u32_map_free(&sm_map);
+    free(pm_by_mi);
+    free(rack_id);
+    free(all_holds);
     free(stripe_pairs);
     free(cand);
     free(holds);
@@ -1144,9 +1358,35 @@ static const struct place_vol_log *find_vol_log(const struct place_in *in, uint3
  *   2. For a log move (recorded in return_cands) whose learner B has not joined the ISR, cancel the move when the
  *      returned replica A is UP, healthy, and can catch up from retained segments (already in ISR, or A's log_end >=
  *      leader's log_start / leader log_start <= 1). */
-static int place_return(const struct place_in *in, struct place_out *out, const uint8_t *pend_gone,
-                        const uint32_t *whole_mask, const int *vol_ym, const int *vol_sm, uint8_t *vol_stripe_moved)
+struct plan_ctx {
+    const struct place_in *in;
+    struct u32_map sm_map;
+    const struct place_member **pm_by_mi;
+    int32_t *rack_id;
+    uint32_t nracks;
+    uint32_t *replace_target;
+    uint8_t *pend_gone;
+    uint8_t *heard_fresh;
+    uint8_t *placeable;
+    uint8_t *chunk_cls;
+    uint8_t *log_ok_0;
+    uint8_t *log_fast_0;
+    uint64_t *log_yppm_0;
+    uint8_t *stripe_ok_reb;
+    uint64_t *stripe_cppm_reb;
+    uint8_t *stripe_ok_drn;
+    uint64_t *stripe_cppm_drn;
+    uint8_t *lost_compute;
+    uint8_t *needs_stripe_evict;
+    uint32_t n_rackless_log_elig;
+    uint32_t n_rackless_stripe_reb_elig;
+    uint32_t n_rackless_stripe_drn_elig;
+};
+
+static int place_return(const struct plan_ctx *ctx, struct place_out *out, const uint32_t *whole_mask,
+                        const int *vol_ym, const int *vol_sm, uint8_t *vol_stripe_moved)
 {
+    const struct place_in *in = ctx->in;
     const struct meta_state *sm = in->sm;
     uint32_t nv = sm->nvolumes;
     if (!in->return_cands || in->nreturn_cands == 0)
@@ -1180,11 +1420,11 @@ static int place_return(const struct place_in *in, struct place_out *out, const 
                 if (v->stripe_pos[p].state != META_STRIPE_WHOLE)
                     continue;
             }
-            int32_t ai = member_idx(sm, prev);
-            if (ai < 0 || pend_gone[ai])
+            int32_t ai = u32_map_get(&ctx->sm_map, prev);
+            if (ai < 0 || ctx->pend_gone[ai])
                 continue;
             const struct meta_member *mb_a = &sm->members[ai];
-            if (!member_placeable(in, mb_a) || vol_has_stripe(v, prev))
+            if (!ctx->placeable[ai] || vol_has_stripe(v, prev))
                 continue;
             if (mb_a->role == META_ROLE_COMPUTE)
                 continue;
@@ -1235,11 +1475,10 @@ static int place_return(const struct place_in *in, struct place_out *out, const 
             const struct meta_replica *ra = meta_replica(v, a);
             if (!ra)
                 continue;
-            int32_t ai = member_idx(sm, a);
-            if (ai < 0 || pend_gone[ai])
+            int32_t ai = u32_map_get(&ctx->sm_map, a);
+            if (ai < 0 || ctx->pend_gone[ai])
                 continue;
-            const struct meta_member *mb_a = &sm->members[ai];
-            if (!member_placeable(in, mb_a) || member_has_vol_fault(in, a, v->number))
+            if (!ctx->placeable[ai] || member_has_vol_fault(in, a, v->number))
                 continue;
             int can_catch_up = 0;
             if (meta_volume_in_isr(v, a)) {
@@ -1272,28 +1511,13 @@ static int place_return(const struct place_in *in, struct place_out *out, const 
     return 0;
 }
 
-struct plan_live_ctx {
-    const struct place_in *in;
-    const uint8_t *pend_gone; /* per sm->members index: 1 if pout_plan proposed DOWN/OUT/DESTROYED this tick */
-};
-
 static int plan_member_live(const void *vctx, uint32_t node)
 {
-    const struct plan_live_ctx *ctx = vctx;
-    int32_t mi = member_idx(ctx->in->sm, node);
+    const struct plan_ctx *ctx = vctx;
+    int32_t mi = u32_map_get(&ctx->sm_map, node);
     if (mi < 0 || ctx->pend_gone[mi])
         return 0;
-    return member_heard_fresh(ctx->in, node);
-}
-
-static uint64_t vol_bytes_of(const struct place_in *in, uint32_t volume)
-{
-    if (!in->vol_sizes)
-        return 0;
-    for (uint32_t i = 0; i < in->nvol_sizes; i++)
-        if (in->vol_sizes[i].volume == volume)
-            return in->vol_sizes[i].bytes;
-    return 0;
+    return ctx->heard_fresh[mi];
 }
 
 struct fault_req {
@@ -1342,11 +1566,12 @@ static int job_cmp(const void *va, const void *vb)
 }
 
 /* Pick a log-replica target for volume `v`, replacing `v->rep[rep_idx]` (node A). Returns target node id or 0. */
-static uint32_t pick_log_target(const struct place_in *in, const struct meta_volume *v, uint32_t rep_idx,
-                                uint64_t vbytes, const uint8_t *pend_gone, const uint32_t *log_holds,
-                                const uint32_t *log_recv, const uint32_t *log_recv_urgent, const uint32_t *log_pairs,
-                                uint32_t rebuild_max, int urgent)
+static uint32_t pick_log_target(const struct plan_ctx *ctx, const struct meta_volume *v, uint32_t rep_idx,
+                                uint64_t vbytes, const uint32_t *log_holds, const uint32_t *log_recv,
+                                const uint32_t *log_recv_urgent, const uint32_t *log_pairs, uint32_t rebuild_max,
+                                int urgent)
 {
+    const struct place_in *in = ctx->in;
     const struct meta_state *sm = in->sm;
     uint32_t nm = sm->nmembers;
     uint32_t old_node = v->rep[rep_idx].node;
@@ -1357,21 +1582,25 @@ static uint32_t pick_log_target(const struct place_in *in, const struct meta_vol
     for (uint32_t j = 0; j < v->nrep && j < META_REPLICAS_MAX; j++) {
         if (j == rep_idx)
             continue;
-        int32_t ji = member_idx(sm, v->rep[j].node);
+        int32_t ji = u32_map_get(&ctx->sm_map, v->rep[j].node);
         if (ji >= 0) {
             rem_mi[nrem++] = ji;
-            if (!sm->members[ji].rack[0])
+            if (ctx->rack_id[ji] < 0)
                 racks = 0;
         } else {
             racks = 0;
         }
     }
-    for (uint32_t i = 0; i < nm && racks; i++) {
-        const struct meta_member *mb = &sm->members[i];
-        if (pend_gone[i] || !member_placeable(in, mb) || !member_log_eval(in, mb, vbytes, NULL, NULL, NULL))
-            continue;
-        if (!vol_has_rep(v, mb->id) && !mb->rack[0])
-            racks = 0;
+    if (racks && ctx->n_rackless_log_elig > 0) {
+        for (uint32_t i = 0; i < nm && racks; i++) {
+            if (ctx->rack_id[i] >= 0 || ctx->pend_gone[i] || !ctx->placeable[i] || !ctx->log_ok_0[i])
+                continue;
+            const struct meta_member *mb = &sm->members[i];
+            if (vbytes > 0 && !member_log_eval_pm(in, mb, ctx->pm_by_mi[i], vbytes, NULL, NULL, NULL))
+                continue;
+            if (!vol_has_rep(v, mb->id))
+                racks = 0;
+        }
     }
 
     int32_t best_mi = -1;
@@ -1380,22 +1609,25 @@ static uint32_t pick_log_target(const struct place_in *in, const struct meta_vol
     int best_dup = 0, best_fast = -1;
     for (uint32_t i = 0; i < nm; i++) {
         uint32_t used_recv = urgent ? log_recv_urgent[i] : log_recv[i];
-        if (used_recv >= rebuild_max || pend_gone[i])
+        if (used_recv >= rebuild_max || ctx->pend_gone[i] || !ctx->placeable[i] || !ctx->log_ok_0[i])
             continue;
         const struct meta_member *mb = &sm->members[i];
-        if (!member_placeable(in, mb) || mb->id == old_node)
-            continue;
-        int is_fast = 1;
-        uint64_t yppm = 0;
-        if (!member_log_eval(in, mb, vbytes, &is_fast, &yppm, NULL))
+        if (mb->id == old_node)
             continue;
         int dup = vol_has_rep(v, mb->id);
         if (dup && in->mutant != PLACE_MUT_TWO_PER_SERVER)
             continue;
+        int is_fast = ctx->log_fast_0[i];
+        uint64_t yppm = ctx->log_yppm_0[i];
+        if (vbytes > 0) {
+            if (!member_log_eval_pm(in, mb, ctx->pm_by_mi[i], vbytes, &is_fast, &yppm, NULL))
+                continue;
+        }
         uint32_t rack_used = 0;
         if (racks) {
+            int32_t ri = ctx->rack_id[i];
             for (uint32_t j = 0; j < nrem; j++)
-                if (!strcmp(mb->rack, sm->members[rem_mi[j]].rack))
+                if (ri == ctx->rack_id[rem_mi[j]])
                     rack_used++;
         }
         uint32_t pairs = 0;
@@ -1433,11 +1665,12 @@ static uint32_t pick_log_target(const struct place_in *in, const struct meta_vol
 }
 
 /* Pick a stripe-position target for EC volume `v`, replacing `v->stripe[pos]`. Returns target node id or 0. */
-static uint32_t pick_stripe_target(const struct place_in *in, const struct meta_volume *v, uint32_t pos, int is_rebuild,
-                                   uint64_t mark_ppm, const uint8_t *pend_gone, const uint32_t *stripe_holds,
-                                   const uint32_t *stripe_recv, const uint32_t *stripe_recv_urgent,
-                                   const uint32_t *stripe_pairs, uint32_t stripe_cap, int urgent)
+static uint32_t pick_stripe_target(const struct plan_ctx *ctx, const struct meta_volume *v, uint32_t pos,
+                                   int is_rebuild, const uint32_t *stripe_holds, const uint32_t *stripe_recv,
+                                   const uint32_t *stripe_recv_urgent, const uint32_t *stripe_pairs,
+                                   uint32_t stripe_cap, int urgent)
 {
+    const struct place_in *in = ctx->in;
     const struct meta_state *sm = in->sm;
     uint32_t nm = sm->nmembers;
     uint32_t old_node = v->stripe[pos];
@@ -1449,12 +1682,12 @@ static uint32_t pick_stripe_target(const struct place_in *in, const struct meta_
     for (uint32_t j = 0; j < v->nstripe && j < META_STRIPE_MAX; j++) {
         if (j == pos)
             continue;
-        int32_t ji = member_idx(sm, v->stripe[j]);
+        int32_t ji = u32_map_get(&ctx->sm_map, v->stripe[j]);
         if (ji >= 0) {
             rem_mi[nrem++] = ji;
-            if (!sm->members[ji].rack[0])
+            if (ctx->rack_id[ji] < 0)
                 racks = 0;
-            uint8_t rc = place_member_chunk_class(&sm->members[ji]);
+            uint8_t rc = ctx->chunk_cls[ji];
             if (rc != META_DISK_NONE) {
                 if (want_cls == META_DISK_NONE)
                     want_cls = rc;
@@ -1467,13 +1700,16 @@ static uint32_t pick_stripe_target(const struct place_in *in, const struct meta_
     }
     if (cls_mixed || in->mutant == PLACE_MUT_MIX_STRIPE)
         want_cls = META_DISK_NONE;
-    for (uint32_t i = 0; i < nm && racks; i++) {
-        const struct meta_member *mb = &sm->members[i];
-        if (pend_gone[i] || !member_placeable(in, mb) ||
-            !member_stripe_eval(in, mb, is_rebuild, mark_ppm, NULL, NULL))
-            continue;
-        if (!vol_has_stripe(v, mb->id) && !mb->rack[0])
-            racks = 0;
+    const uint8_t *stripe_ok = is_rebuild ? ctx->stripe_ok_reb : ctx->stripe_ok_drn;
+    const uint64_t *stripe_cppm = is_rebuild ? ctx->stripe_cppm_reb : ctx->stripe_cppm_drn;
+    uint32_t n_rackless = is_rebuild ? ctx->n_rackless_stripe_reb_elig : ctx->n_rackless_stripe_drn_elig;
+    if (racks && n_rackless > 0) {
+        for (uint32_t i = 0; i < nm && racks; i++) {
+            if (ctx->rack_id[i] >= 0 || ctx->pend_gone[i] || !ctx->placeable[i] || !stripe_ok[i])
+                continue;
+            if (!vol_has_stripe(v, sm->members[i].id))
+                racks = 0;
+        }
     }
 
     int32_t best_mi = -1;
@@ -1482,30 +1718,29 @@ static uint32_t pick_stripe_target(const struct place_in *in, const struct meta_
     int best_dup = 0, best_cls_match = 0, best_bad_use = 0;
     for (uint32_t i = 0; i < nm; i++) {
         uint32_t used_recv = urgent ? stripe_recv_urgent[i] : stripe_recv[i];
-        if (used_recv >= stripe_cap || pend_gone[i])
+        if (used_recv >= stripe_cap || ctx->pend_gone[i] || !ctx->placeable[i] || !stripe_ok[i])
             continue;
         const struct meta_member *mb = &sm->members[i];
-        if (!member_placeable(in, mb) || mb->id == old_node)
-            continue;
-        uint64_t cppm = 0;
-        if (!member_stripe_eval(in, mb, is_rebuild, mark_ppm, &cppm, NULL))
+        if (mb->id == old_node)
             continue;
         int dup = vol_has_stripe(v, mb->id);
         if (dup && in->mutant != PLACE_MUT_TWO_PER_SERVER)
             continue;
+        uint64_t cppm = stripe_cppm[i];
         int bad_use = (in->mutant == PLACE_MUT_USE_CHANGE && is_rebuild &&
                        (mb->role == META_ROLE_COMPUTE ||
                         (mb->ndisks > 0 && !(meta_member_effective_cap(mb) & META_CAP_STORAGE)) ||
-                        member_chunk_stores(in, mb->id) == 0))
+                        (ctx->pm_by_mi[i] ? ctx->pm_by_mi[i]->chunk_stores : 0u) == 0))
                           ? 1
                           : 0;
         uint32_t rack_cnt = 0;
         if (racks) {
+            int32_t ri = ctx->rack_id[i];
             for (uint32_t j = 0; j < nrem; j++)
-                if (!strcmp(mb->rack, sm->members[rem_mi[j]].rack))
+                if (ri == ctx->rack_id[rem_mi[j]])
                     rack_cnt++;
         }
-        int cls_match = (want_cls != META_DISK_NONE && place_member_chunk_class(mb) == want_cls) ? 1 : 0;
+        int cls_match = (want_cls != META_DISK_NONE && ctx->chunk_cls[i] == want_cls) ? 1 : 0;
         uint32_t pairs = 0;
         for (uint32_t j = 0; j < nrem; j++)
             pairs += stripe_pairs[(size_t)i * nm + (size_t)rem_mi[j]];
@@ -1562,7 +1797,8 @@ static int member_lost_compute_out(const struct meta_state *sm, const struct met
 
 /* R13 r13-dev: true if an UP member holding an EC stripe position must have positions moved off it because a capacity
  * store went OUT/DESTROYED and no other local capacity store has room (or the member lost all storage capability). */
-static int member_needs_stripe_evict(const struct place_in *in, const struct meta_member *mb, uint64_t mark_ppm)
+static int member_needs_stripe_evict_pm(const struct place_in *in, const struct meta_member *mb,
+                                        const struct place_member *pm, uint64_t mark_ppm)
 {
     if (!mb || mb->state != META_UP || mb->ndisks == 0)
         return 0;
@@ -1580,40 +1816,38 @@ static int member_needs_stripe_evict(const struct place_in *in, const struct met
         return has_down_chunk ? 0 : 1;
     if (!has_out_chunk || has_down_chunk)
         return 0; /* wait rebuild_after_s while a sibling chunk store is transiently DOWN */
-    const struct place_member *pm = find_pm(in, mb->id);
     if (pm && pm->disks) {
         for (uint32_t i = 0; i < pm->ndisks; i++) {
             if (pm->disks[i].no_local_room)
                 return 1;
         }
     }
-    if (!member_stripe_eval(in, mb, 1, mark_ppm, NULL, NULL))
+    if (!member_stripe_eval_pm(in, mb, pm, 1, mark_ppm, NULL, NULL))
         return 1;
     return 0;
 }
 
-static uint32_t log_move_sender(const struct place_in *in, const struct meta_volume *v, const uint8_t *pend_gone)
+static uint32_t log_move_sender(const struct plan_ctx *ctx, const struct meta_volume *v)
 {
-    const struct meta_state *sm = in->sm;
+    const struct meta_state *sm = ctx->in->sm;
     if (v->leader) {
-        int32_t li = member_idx(sm, v->leader);
-        if (li >= 0 && !pend_gone[li] &&
-            (sm->members[li].state == META_UP || sm->members[li].state == META_DRAINING) &&
-            member_heard_fresh(in, v->leader) && meta_volume_in_isr(v, v->leader))
+        int32_t li = u32_map_get(&ctx->sm_map, v->leader);
+        if (li >= 0 && !ctx->pend_gone[li] &&
+            (sm->members[li].state == META_UP || sm->members[li].state == META_DRAINING) && ctx->heard_fresh[li] &&
+            meta_volume_in_isr(v, v->leader))
             return v->leader;
     }
     for (uint32_t i = 0; i < v->nisr; i++) {
-        int32_t mi = member_idx(sm, v->isr[i]);
-        if (mi >= 0 && !pend_gone[mi] &&
-            (sm->members[mi].state == META_UP || sm->members[mi].state == META_DRAINING) &&
-            member_heard_fresh(in, v->isr[i]))
+        int32_t mi = u32_map_get(&ctx->sm_map, v->isr[i]);
+        if (mi >= 0 && !ctx->pend_gone[mi] &&
+            (sm->members[mi].state == META_UP || sm->members[mi].state == META_DRAINING) && ctx->heard_fresh[mi])
             return v->isr[i];
     }
     /* A live OUT leader that is the sole remaining ISR member (e.g. replicas=1 marked OUT) can still ship a snapshot
      * to its replacement before cmove transfers leadership off it. */
     if (v->leader) {
-        int32_t li = member_idx(sm, v->leader);
-        if (li >= 0 && !pend_gone[li] && sm->members[li].state == META_OUT && member_heard_fresh(in, v->leader) &&
+        int32_t li = u32_map_get(&ctx->sm_map, v->leader);
+        if (li >= 0 && !ctx->pend_gone[li] && sm->members[li].state == META_OUT && ctx->heard_fresh[li] &&
             meta_volume_in_isr(v, v->leader))
             return v->leader;
     }
@@ -1629,6 +1863,8 @@ void place_plan(const struct place_in *in, struct place_out *out)
     if (nm == 0 || nv == 0)
         return;
 
+    struct plan_ctx ctx = {.in = in};
+    struct u32_map vsize_map = {0};
     uint8_t *pend_gone = calloc(nm, sizeof *pend_gone);
     uint32_t *log_holds = calloc(nm, sizeof *log_holds);
     uint32_t *log_recv = calloc(nm, sizeof *log_recv);
@@ -1650,10 +1886,48 @@ void place_plan(const struct place_in *in, struct place_out *out)
     struct place_job *jobs = NULL;
     uint32_t njobs = 0, cap_jobs = 0;
 
+    ctx.pend_gone = pend_gone;
+    ctx.pm_by_mi = calloc(nm, sizeof *ctx.pm_by_mi);
+    ctx.rack_id = malloc((size_t)nm * sizeof *ctx.rack_id);
+    ctx.replace_target = calloc(nm, sizeof *ctx.replace_target);
+    ctx.heard_fresh = calloc(nm, sizeof *ctx.heard_fresh);
+    ctx.placeable = calloc(nm, sizeof *ctx.placeable);
+    ctx.chunk_cls = calloc(nm, sizeof *ctx.chunk_cls);
+    ctx.log_ok_0 = calloc(nm, sizeof *ctx.log_ok_0);
+    ctx.log_fast_0 = calloc(nm, sizeof *ctx.log_fast_0);
+    ctx.log_yppm_0 = calloc(nm, sizeof *ctx.log_yppm_0);
+    ctx.stripe_ok_reb = calloc(nm, sizeof *ctx.stripe_ok_reb);
+    ctx.stripe_cppm_reb = calloc(nm, sizeof *ctx.stripe_cppm_reb);
+    ctx.stripe_ok_drn = calloc(nm, sizeof *ctx.stripe_ok_drn);
+    ctx.stripe_cppm_drn = calloc(nm, sizeof *ctx.stripe_cppm_drn);
+    ctx.lost_compute = calloc(nm, sizeof *ctx.lost_compute);
+    ctx.needs_stripe_evict = calloc(nm, sizeof *ctx.needs_stripe_evict);
+
     if (!pend_gone || !log_holds || !log_recv || !log_send || !log_recv_urg || !log_send_urg || !stripe_holds ||
         !stripe_recv || !stripe_recv_urg || !vol_log_moved || !vol_stripe_moved || !whole_mask || !vol_ym || !vol_sm ||
-        !log_pairs || !stripe_pairs)
+        !log_pairs || !stripe_pairs || !ctx.pm_by_mi || !ctx.rack_id || !ctx.replace_target || !ctx.heard_fresh ||
+        !ctx.placeable || !ctx.chunk_cls || !ctx.log_ok_0 || !ctx.log_fast_0 || !ctx.log_yppm_0 || !ctx.stripe_ok_reb ||
+        !ctx.stripe_cppm_reb || !ctx.stripe_ok_drn || !ctx.stripe_cppm_drn || !ctx.lost_compute ||
+        !ctx.needs_stripe_evict || build_sm_map(sm, &ctx.sm_map) != 0 ||
+        build_rack_ids(sm, ctx.rack_id, &ctx.nracks) != 0)
         goto cleanup;
+
+    fill_pm_by_mi(in, &ctx.sm_map, ctx.pm_by_mi);
+    if (in->replaces) {
+        for (uint32_t i = 0; i < in->nreplaces; i++) {
+            if (!in->replaces[i].new_node)
+                continue;
+            int32_t mi = u32_map_get(&ctx.sm_map, in->replaces[i].old_node);
+            if (mi >= 0 && !ctx.replace_target[mi])
+                ctx.replace_target[mi] = in->replaces[i].new_node;
+        }
+    }
+    if (in->vol_sizes && in->nvol_sizes > 0) {
+        if (u32_map_init(&vsize_map, in->nvol_sizes) != 0)
+            goto cleanup;
+        for (uint32_t i = 0; i < in->nvol_sizes; i++)
+            u32_map_put(&vsize_map, in->vol_sizes[i].volume, (int32_t)i);
+    }
 
     /* 1. Inspect proposals emitted earlier this tick by pout_plan: note members being marked DOWN/OUT/DESTROYED,
      * and consume unresolved fault-replace requests (PLACE_PROP_REPLICA_ADD with node == 0 and other_node != 0). */
@@ -1661,7 +1935,7 @@ void place_plan(const struct place_in *in, struct place_out *out)
     for (uint32_t i = 0; i < out->nprops; i++) {
         struct place_prop p = out->props[i];
         if (p.kind == PLACE_PROP_MEMBER_STATE && p.state >= META_DOWN && p.state != META_DRAINING) {
-            int32_t mi = member_idx(sm, p.node);
+            int32_t mi = u32_map_get(&ctx.sm_map, p.node);
             if (mi >= 0)
                 pend_gone[mi] = 1;
             out->props[kept++] = p;
@@ -1683,11 +1957,50 @@ void place_plan(const struct place_in *in, struct place_out *out)
     }
     out->nprops = kept;
 
+    /* Precompute per-member liveness, placeability, capabilities, fill evaluations, and eviction triggers once. */
+    uint64_t mark_ppm = chunk_fill_mark_ppm_fast(in, ctx.pm_by_mi, ctx.rack_id, ctx.nracks);
+    for (uint32_t i = 0; i < nm; i++) {
+        const struct meta_member *mb = &sm->members[i];
+        const struct place_member *pm = ctx.pm_by_mi[i];
+        ctx.heard_fresh[i] = (uint8_t)member_heard_fresh_pm(in, mb->id, pm);
+        ctx.placeable[i] =
+            (uint8_t)(mb->state == META_UP && (mb->flags & META_MF_VOLUMES_OK) && !ctx.replace_target[i] &&
+                      !(pm && pm->adopt_old != 0) && ctx.heard_fresh[i]);
+        ctx.chunk_cls[i] = place_member_chunk_class(mb);
+        ctx.lost_compute[i] = (uint8_t)member_lost_compute_out(sm, mb);
+        ctx.needs_stripe_evict[i] = (uint8_t)member_needs_stripe_evict_pm(in, mb, pm, mark_ppm);
+        if (!pend_gone[i] && ctx.placeable[i]) {
+            int is_fast = 1;
+            uint64_t yppm = 0;
+            if (member_log_eval_pm(in, mb, pm, 0, &is_fast, &yppm, NULL)) {
+                ctx.log_ok_0[i] = 1;
+                ctx.log_fast_0[i] = (uint8_t)(is_fast != 0);
+                ctx.log_yppm_0[i] = yppm;
+                if (ctx.rack_id[i] < 0)
+                    ctx.n_rackless_log_elig++;
+            }
+            uint64_t cppm = 0;
+            if (member_stripe_eval_pm(in, mb, pm, 1, mark_ppm, &cppm, NULL)) {
+                ctx.stripe_ok_reb[i] = 1;
+                ctx.stripe_cppm_reb[i] = cppm;
+                if (ctx.rack_id[i] < 0)
+                    ctx.n_rackless_stripe_reb_elig++;
+            }
+            cppm = 0;
+            if (member_stripe_eval_pm(in, mb, pm, 0, mark_ppm, &cppm, NULL)) {
+                ctx.stripe_ok_drn[i] = 1;
+                ctx.stripe_cppm_drn[i] = cppm;
+                if (ctx.rack_id[i] < 0)
+                    ctx.n_rackless_stripe_drn_elig++;
+            }
+        }
+    }
+
     /* Also detect persistent per-replica LOCAL_FAULTs directly from in->members[].faults (D6) when UP & unheld. */
     if (in->members && in->set.failstop_out_s > 0) {
         for (uint32_t i = 0; i < in->nmembers; i++) {
             const struct place_member *pm = &in->members[i];
-            int32_t mi = member_idx(sm, pm->id);
+            int32_t mi = u32_map_get(&ctx.sm_map, pm->id);
             if (mi < 0 || pend_gone[mi] || sm->members[mi].state != META_UP)
                 continue;
             if ((sm->members[mi].hold_until_ms && in->now_ms < sm->members[mi].hold_until_ms) ||
@@ -1711,11 +2024,10 @@ void place_plan(const struct place_in *in, struct place_out *out)
         }
     }
 
-    struct plan_live_ctx lctx = {.in = in, .pend_gone = pend_gone};
-    struct meta_liveness liveness = {.live = plan_member_live, .ctx = &lctx};
+    struct meta_liveness liveness = {.live = plan_member_live, .ctx = &ctx};
     for (uint32_t vi = 0; vi < nv; vi++)
         meta_vol_margins(sm, &sm->volumes[vi], &liveness, &vol_ym[vi], &vol_sm[vi]);
-    build_pair_matrices(sm, log_pairs, stripe_pairs);
+    build_pair_matrices(sm, &ctx.sm_map, log_pairs, stripe_pairs);
 
     /* 2. Propose STRIPE_WHOLE for every FILLING position whose fill report says whole at the current version (D10).
      * Emitted before place_return and STRIPE_SET so whole commits aren't invalidated by a later stripe_version bump. */
@@ -1762,7 +2074,7 @@ void place_plan(const struct place_in *in, struct place_out *out)
     }
 
     /* 3. Return-during-rebuild (r9-return; E28, §5.4, D13). */
-    if (place_return(in, out, pend_gone, whole_mask, vol_ym, vol_sm, vol_stripe_moved) != 0)
+    if (place_return(&ctx, out, whole_mask, vol_ym, vol_sm, vol_stripe_moved) != 0)
         goto cleanup;
 
     /* 4. Count current replica/stripe holdings and in-flight rebuilds per server. */
@@ -1771,10 +2083,10 @@ void place_plan(const struct place_in *in, struct place_out *out)
         if (v->kind != META_VOL_REPLICATED)
             continue;
         int ym = vol_ym[vi], smarg = vol_sm[vi];
-        uint32_t sender = vol_has_move(v) ? log_move_sender(in, v, pend_gone) : 0;
-        int32_t si = sender ? member_idx(sm, sender) : -1;
+        uint32_t sender = vol_has_move(v) ? log_move_sender(&ctx, v) : 0;
+        int32_t si = sender ? u32_map_get(&ctx.sm_map, sender) : -1;
         for (uint32_t k = 0; k < v->nrep; k++) {
-            int32_t mi = member_idx(sm, v->rep[k].node);
+            int32_t mi = u32_map_get(&ctx.sm_map, v->rep[k].node);
             if (mi < 0)
                 continue;
             log_holds[mi]++;
@@ -1791,7 +2103,7 @@ void place_plan(const struct place_in *in, struct place_out *out)
         }
         if (v->nstripe > 0) {
             for (uint32_t p = 0; p < v->nstripe && p < META_STRIPE_MAX; p++) {
-                int32_t mi = member_idx(sm, v->stripe[p]);
+                int32_t mi = u32_map_get(&ctx.sm_map, v->stripe[p]);
                 if (mi < 0)
                     continue;
                 stripe_holds[mi]++;
@@ -1805,13 +2117,13 @@ void place_plan(const struct place_in *in, struct place_out *out)
     }
 
     /* 5. Collect candidate re-placement jobs (log moves and stripe fills). */
-    uint64_t evict_mark_ppm = chunk_fill_mark_ppm(in);
     for (uint32_t vi = 0; vi < nv; vi++) {
         const struct meta_volume *v = &sm->volumes[vi];
         if (v->kind != META_VOL_REPLICATED)
             continue;
         int ym = vol_ym[vi], smarg = vol_sm[vi];
-        uint64_t vbytes = vol_bytes_of(in, v->number);
+        int32_t vsi = vsize_map.vals ? u32_map_get(&vsize_map, v->number) : -1;
+        uint64_t vbytes = vsi >= 0 ? in->vol_sizes[vsi].bytes : 0;
 
         /* Log replica re-placement: at most one move per volume (never start while a learner/move or conversion runs). */
         if (!vol_has_move(v) && v->conv.phase == META_CONV_NONE && v->nrep < META_REPLICAS_MAX) {
@@ -1819,12 +2131,13 @@ void place_plan(const struct place_in *in, struct place_out *out)
             uint32_t best_k = 0, best_forced = 0;
             for (uint32_t k = 0; k < v->nrep; k++) {
                 uint32_t a = v->rep[k].node;
-                int32_t ai = member_idx(sm, a);
+                int32_t ai = u32_map_get(&ctx.sm_map, a);
                 const struct meta_member *mb = ai >= 0 ? &sm->members[ai] : NULL;
-                uint32_t rtarget = replace_target_of(in, a);
+                uint32_t rtarget = ai >= 0 ? ctx.replace_target[ai] : replace_target_of(in, a);
                 int prio = 99;
                 if (rtarget) {
-                    const struct meta_member *nt = meta_member(sm, rtarget);
+                    int32_t rti = u32_map_get(&ctx.sm_map, rtarget);
+                    const struct meta_member *nt = rti >= 0 ? &sm->members[rti] : NULL;
                     if (nt && nt->state < META_OUT)
                         prio = (!mb || mb->state >= META_OUT) ? 1 : 3;
                     else if (!mb || mb->state >= META_OUT) {
@@ -1833,9 +2146,9 @@ void place_plan(const struct place_in *in, struct place_out *out)
                     }
                 } else if (!mb || mb->state == META_OUT || mb->state == META_DESTROYED) {
                     prio = 1;
-                } else if (member_lost_compute_out(sm, mb)) {
+                } else if (ctx.lost_compute[ai]) {
                     prio = 1;
-                } else if (fault_req_has(faults, nfaults, v->number, a)) {
+                } else if (nfaults > 0 && fault_req_has(faults, nfaults, v->number, a)) {
                     prio = 2;
                 } else if (mb->state == META_DRAINING) {
                     prio = 4;
@@ -1876,12 +2189,13 @@ void place_plan(const struct place_in *in, struct place_out *out)
             for (uint32_t p = 0; p < v->nstripe && p < META_STRIPE_MAX; p++) {
                 int retired = v->stripe_pos[p].retired_ver != 0;
                 uint32_t a = v->stripe[p];
-                int32_t ai = member_idx(sm, a);
+                int32_t ai = u32_map_get(&ctx.sm_map, a);
                 const struct meta_member *mb = ai >= 0 ? &sm->members[ai] : NULL;
-                uint32_t rtarget = replace_target_of(in, a);
+                uint32_t rtarget = ai >= 0 ? ctx.replace_target[ai] : replace_target_of(in, a);
                 int need = 0, is_drain = 0;
                 if (rtarget) {
-                    const struct meta_member *nt = meta_member(sm, rtarget);
+                    int32_t rti = u32_map_get(&ctx.sm_map, rtarget);
+                    const struct meta_member *nt = rti >= 0 ? &sm->members[rti] : NULL;
                     if (nt && nt->state < META_OUT) {
                         need = 1;
                     } else if (!mb || mb->state >= META_OUT) {
@@ -1890,7 +2204,7 @@ void place_plan(const struct place_in *in, struct place_out *out)
                     }
                 } else if (!mb || mb->state == META_OUT || mb->state == META_DESTROYED) {
                     need = 1;
-                } else if (!retired && member_needs_stripe_evict(in, mb, evict_mark_ppm)) {
+                } else if (!retired && ctx.needs_stripe_evict[ai]) {
                     need = 1;
                 } else if (!retired && mb->state == META_DRAINING) {
                     need = 1;
@@ -1930,7 +2244,6 @@ void place_plan(const struct place_in *in, struct place_out *out)
     uint32_t stripe_cap = in->set.rebuild_concurrency
                               ? in->set.rebuild_concurrency
                               : (sm->set.rebuild_concurrency ? sm->set.rebuild_concurrency : 4);
-    uint64_t mark_ppm = chunk_fill_mark_ppm(in);
 
     /* 7. Emit proposals respecting concurrency limits (margin <= 0 preempts higher-margin jobs). */
     for (uint32_t ji = 0; ji < njobs; ji++) {
@@ -1941,10 +2254,10 @@ void place_plan(const struct place_in *in, struct place_out *out)
         if (j->kind == JOB_LOG) {
             if (vol_log_moved[j->vol_idx])
                 continue;
-            uint32_t sender = log_move_sender(in, v, pend_gone);
+            uint32_t sender = log_move_sender(&ctx, v);
             if (!sender)
                 continue; /* no reachable ISR member to ship a snapshot/log from: wait instead of wedging move slot */
-            int32_t si = member_idx(sm, sender);
+            int32_t si = u32_map_get(&ctx.sm_map, sender);
             if (si < 0)
                 continue;
             uint32_t used_send = urgent ? log_send_urg[si] : log_send[si];
@@ -1952,21 +2265,22 @@ void place_plan(const struct place_in *in, struct place_out *out)
                 continue;
             uint32_t target = 0;
             if (j->forced_target) {
-                int32_t ti = member_idx(sm, j->forced_target);
-                if (ti >= 0 && !pend_gone[ti] && member_placeable(in, &sm->members[ti]) &&
-                    member_log_eval(in, &sm->members[ti], j->bytes, NULL, NULL, NULL) &&
+                int32_t ti = u32_map_get(&ctx.sm_map, j->forced_target);
+                if (ti >= 0 && !pend_gone[ti] && ctx.placeable[ti] && ctx.log_ok_0[ti] &&
+                    (j->bytes == 0 ||
+                     member_log_eval_pm(in, &sm->members[ti], ctx.pm_by_mi[ti], j->bytes, NULL, NULL, NULL)) &&
                     !vol_has_rep(v, j->forced_target)) {
                     uint32_t used_recv = urgent ? log_recv_urg[ti] : log_recv[ti];
                     if (used_recv < rebuild_max)
                         target = j->forced_target;
                 }
             } else {
-                target = pick_log_target(in, v, j->pos, j->bytes, pend_gone, log_holds, log_recv, log_recv_urg,
-                                         log_pairs, rebuild_max, urgent);
+                target = pick_log_target(&ctx, v, j->pos, j->bytes, log_holds, log_recv, log_recv_urg, log_pairs,
+                                         rebuild_max, urgent);
             }
             if (!target)
                 continue;
-            int32_t ti = member_idx(sm, target);
+            int32_t ti = u32_map_get(&ctx.sm_map, target);
             if (in->mutant == PLACE_MUT_MOVE_SHRINKS) {
                 /* Planted mutant: drops old replica before replacement joins the ISR. */
                 struct place_prop rem = {
@@ -2018,24 +2332,24 @@ void place_plan(const struct place_in *in, struct place_out *out)
             uint32_t target = 0;
             int is_rebuild = !j->is_drain;
             if (j->forced_target) {
-                int32_t ti = member_idx(sm, j->forced_target);
-                if (ti >= 0 && !pend_gone[ti] && member_placeable(in, &sm->members[ti]) &&
-                    member_stripe_eval(in, &sm->members[ti], is_rebuild, mark_ppm, NULL, NULL) &&
+                int32_t ti = u32_map_get(&ctx.sm_map, j->forced_target);
+                const uint8_t *stripe_ok = is_rebuild ? ctx.stripe_ok_reb : ctx.stripe_ok_drn;
+                if (ti >= 0 && !pend_gone[ti] && ctx.placeable[ti] && stripe_ok[ti] &&
                     !vol_has_stripe(v, j->forced_target)) {
                     uint32_t used_recv = urgent ? stripe_recv_urg[ti] : stripe_recv[ti];
                     if (used_recv < stripe_cap)
                         target = j->forced_target;
                 }
             } else {
-                target = pick_stripe_target(in, v, j->pos, is_rebuild, mark_ppm, pend_gone, stripe_holds, stripe_recv,
-                                            stripe_recv_urg, stripe_pairs, stripe_cap, urgent);
+                target = pick_stripe_target(&ctx, v, j->pos, is_rebuild, stripe_holds, stripe_recv, stripe_recv_urg,
+                                            stripe_pairs, stripe_cap, urgent);
             }
             if (!target)
                 continue;
-            int32_t ti = member_idx(sm, target);
+            int32_t ti = u32_map_get(&ctx.sm_map, target);
             uint32_t prev = j->old_node;
             if (v->stripe_pos[j->pos].state == META_STRIPE_FILLING && v->stripe_pos[j->pos].prev != 0 &&
-                v->stripe_pos[j->pos].prev != target && member_idx(sm, v->stripe_pos[j->pos].prev) >= 0)
+                v->stripe_pos[j->pos].prev != target && u32_map_get(&ctx.sm_map, v->stripe_pos[j->pos].prev) >= 0)
                 prev = v->stripe_pos[j->pos].prev;
             if (prev == target)
                 prev = 0;
@@ -2062,6 +2376,23 @@ void place_plan(const struct place_in *in, struct place_out *out)
     }
 
 cleanup:
+    u32_map_free(&vsize_map);
+    u32_map_free(&ctx.sm_map);
+    free(ctx.pm_by_mi);
+    free(ctx.rack_id);
+    free(ctx.replace_target);
+    free(ctx.heard_fresh);
+    free(ctx.placeable);
+    free(ctx.chunk_cls);
+    free(ctx.log_ok_0);
+    free(ctx.log_fast_0);
+    free(ctx.log_yppm_0);
+    free(ctx.stripe_ok_reb);
+    free(ctx.stripe_cppm_reb);
+    free(ctx.stripe_ok_drn);
+    free(ctx.stripe_cppm_drn);
+    free(ctx.lost_compute);
+    free(ctx.needs_stripe_evict);
     free(jobs);
     free(faults);
     free(stripe_pairs);

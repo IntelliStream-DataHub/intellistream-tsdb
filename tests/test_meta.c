@@ -4219,6 +4219,101 @@ static void build_golden_state(struct meta_state *m)
     meta_entry_free(&e);
 }
 
+static void test_stores_unique_scale(void)
+{
+    const uint32_t nnodes = 125, ndisks = 24; /* 3,000 disks total */
+    struct meta_state m;
+    meta_init(&m);
+    struct meta_settings s;
+    meta_settings_default(&s);
+    uint8_t uuid[16] = {7, 6, 5, 4, 3, 2, 1, 0, 9, 8, 7, 6, 5, 4, 3, 2};
+    struct meta_member first = {
+        .id = 1,
+        .state = META_UP,
+        .incarnation = 1,
+        .flags = META_MF_ALL,
+        .role = META_ROLE_BOTH,
+    };
+    snprintf(first.addr, sizeof first.addr, "192.0.2.1:10001");
+    snprintf(first.peer, sizeof first.peer, "192.0.2.1:20001");
+    first.ident[0] = 1;
+    struct meta_entry e;
+    int res[32] = {0};
+    meta_entry_init(&e);
+    meta_op_init(&e, uuid, &s, &first, META_MODE_REPLICATED, META_LEVEL);
+    CHECK(apply1(&m, &e, res, 32) == META_OK && res[0] == META_OK);
+
+    for (uint32_t i = 2; i <= nnodes; i++) {
+        struct meta_member mb = {
+            .id = i,
+            .state = META_UP,
+            .incarnation = 1,
+            .flags = META_MF_ALL,
+            .role = META_ROLE_BOTH,
+        };
+        snprintf(mb.addr, sizeof mb.addr, "192.0.2.%u:10001", i);
+        snprintf(mb.peer, sizeof mb.peer, "192.0.2.%u:20001", i);
+        mb.ident[0] = (uint8_t)(i & 0xff);
+        mb.ident[1] = (uint8_t)((i >> 8) & 0xff);
+        meta_op_member_add(&e, &mb);
+        CHECK(apply1(&m, &e, res, 32) == META_OK && res[0] == META_OK);
+    }
+    for (uint32_t i = 1; i <= nnodes; i++) {
+        for (uint32_t d = 0; d < ndisks; d++) {
+            struct meta_disk md = {0};
+            md.store_id[0] = (uint8_t)(i & 0xff);
+            md.store_id[1] = (uint8_t)((i >> 8) & 0xff);
+            md.store_id[2] = (uint8_t)(d + 1);
+            md.store_id[15] = 0x5c;
+            md.disk_class = (d < 2) ? META_DISK_NVME : META_DISK_HDD;
+            md.uses = (d < 2) ? META_DISK_USE_LOG : META_DISK_USE_CHUNK;
+            md.state = META_STORE_UP;
+            md.size_bytes = 1000ull << 30;
+            meta_op_store_add(&e, i, &md);
+        }
+        CHECK(apply1(&m, &e, res, 32) == META_OK && res[0] == META_OK);
+    }
+    meta_entry_free(&e);
+
+    /* 1. Valid 3,000-disk snapshot decodes cleanly (exercises O(N*D) stores_unique). */
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    CHECK(meta_snapshot_encode(&m, &buf, &len) == META_OK);
+    struct meta_state dec;
+    meta_init(&dec);
+    CHECK(meta_snapshot_decode(&dec, buf, len) == META_OK);
+    CHECK(dec.nmembers == nnodes && dec.members[nnodes - 1].ndisks == ndisks);
+    meta_free(&dec);
+    free(buf);
+
+    /* 2. Cross-member duplicate store_id at index (nnodes-1, ndisks-1) must be rejected on decode. */
+    uint8_t saved[16];
+    memcpy(saved, m.members[nnodes - 1].disks[ndisks - 1].store_id, 16);
+    memcpy(m.members[nnodes - 1].disks[ndisks - 1].store_id, m.members[0].disks[0].store_id, 16);
+    buf = NULL;
+    len = 0;
+    CHECK(meta_snapshot_encode(&m, &buf, &len) == META_OK);
+    meta_init(&dec);
+    CHECK(meta_snapshot_decode(&dec, buf, len) != META_OK);
+    meta_free(&dec);
+    free(buf);
+    memcpy(m.members[nnodes - 1].disks[ndisks - 1].store_id, saved, 16);
+
+    /* 3. Same-member duplicate store_id must also be rejected on decode. */
+    memcpy(saved, m.members[0].disks[ndisks - 1].store_id, 16);
+    memcpy(m.members[0].disks[ndisks - 1].store_id, m.members[0].disks[0].store_id, 16);
+    buf = NULL;
+    len = 0;
+    CHECK(meta_snapshot_encode(&m, &buf, &len) == META_OK);
+    meta_init(&dec);
+    CHECK(meta_snapshot_decode(&dec, buf, len) != META_OK);
+    meta_free(&dec);
+    free(buf);
+    memcpy(m.members[0].disks[ndisks - 1].store_id, saved, 16);
+
+    meta_free(&m);
+}
+
 static int write_golden_snapshot(const char *path)
 {
     struct meta_state m;
@@ -7634,6 +7729,7 @@ int main(int argc, char **argv)
         test_shared();
         test_users();
         test_users_limits();
+        test_stores_unique_scale();
     }
     if (!mutant) {
         const char *b = scratch_make(dir, "test_meta_log");

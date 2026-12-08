@@ -10278,14 +10278,40 @@ static void propose_opens(uint64_t now)
  * declared role differs from its committed role and its UP disks satisfy it. Throttled per (node, term) like
  * propose_opens so an unapplied proposal is not spammed on every beat. */
 #define DISK_RETRY_NS (1000 * MS)
-#define DISK_SENT_CAP 256
 struct disk_sent {
     uint32_t node;
     uint64_t term, ns;
 };
-static struct disk_sent disk_sent[DISK_SENT_CAP];
-static uint32_t ndisk_sent, disk_sent_rot;
+static struct disk_sent *disk_sent;
+static uint32_t ndisk_sent, cap_disk_sent, disk_sent_rot;
 static uint64_t disk_sent_term;
+
+static int disk_sent_recent(uint32_t node, uint64_t term, uint64_t now)
+{
+    for (uint32_t j = 0; j < ndisk_sent; j++)
+        if (disk_sent[j].node == node)
+            return disk_sent[j].term == term && since(now, disk_sent[j].ns) < DISK_RETRY_NS;
+    return 0;
+}
+
+static void disk_sent_set(uint32_t node, uint64_t term, uint64_t now)
+{
+    for (uint32_t j = 0; j < ndisk_sent; j++) {
+        if (disk_sent[j].node == node) {
+            disk_sent[j] = (struct disk_sent){node, term, now};
+            return;
+        }
+    }
+    if (ndisk_sent == cap_disk_sent) {
+        uint32_t ncap = cap_disk_sent ? cap_disk_sent * 2 : 32;
+        struct disk_sent *ns = realloc(disk_sent, (size_t)ncap * sizeof *ns);
+        if (!ns)
+            return;
+        disk_sent = ns;
+        cap_disk_sent = ncap;
+    }
+    disk_sent[ndisk_sent++] = (struct disk_sent){node, term, now};
+}
 
 static const struct meta_member *sm_store_owner(const struct meta_state *m, const uint8_t store_id[16],
                                                 const struct meta_disk **disk_out)
@@ -10301,16 +10327,101 @@ static const struct meta_member *sm_store_owner(const struct meta_state *m, cons
     return NULL;
 }
 
+struct sm_store_slot {
+    uint32_t mi; /* UINT32_MAX: empty */
+    uint32_t di;
+};
+
+struct sm_store_index {
+    struct sm_store_slot *slots;
+    size_t mask;
+    uint64_t applied;
+    int built;
+};
+
+static uint64_t cl_sid_hash(const uint8_t sid[16])
+{
+    uint64_t a, b;
+    memcpy(&a, sid, 8);
+    memcpy(&b, sid + 8, 8);
+    uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ull);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return h;
+}
+
+static void sm_store_index_free(struct sm_store_index *ix)
+{
+    free(ix->slots);
+    ix->slots = NULL;
+    ix->mask = 0;
+    ix->applied = 0;
+    ix->built = 0;
+}
+
+static void sm_store_index_build(struct sm_store_index *ix, const struct meta_state *m)
+{
+    sm_store_index_free(ix);
+    size_t total = 0;
+    for (uint32_t i = 0; i < m->nmembers; i++) {
+        uint32_t nd = m->members[i].ndisks;
+        if (nd > META_DISKS_MAX)
+            nd = META_DISKS_MAX;
+        total += nd;
+    }
+    size_t cap = 16;
+    while (cap < total * 2)
+        cap <<= 1;
+    ix->slots = malloc(cap * sizeof *ix->slots);
+    if (!ix->slots)
+        return;
+    for (size_t i = 0; i < cap; i++)
+        ix->slots[i].mi = UINT32_MAX;
+    ix->mask = cap - 1;
+    ix->applied = m->applied;
+    ix->built = 1;
+    for (uint32_t i = 0; i < m->nmembers; i++) {
+        const struct meta_member *mb = &m->members[i];
+        for (uint32_t d = 0; d < mb->ndisks && d < META_DISKS_MAX; d++) {
+            size_t h = (size_t)cl_sid_hash(mb->disks[d].store_id) & ix->mask;
+            while (ix->slots[h].mi != UINT32_MAX)
+                h = (h + 1) & ix->mask;
+            ix->slots[h] = (struct sm_store_slot){.mi = i, .di = d};
+        }
+    }
+}
+
+static const struct meta_member *sm_store_index_find(struct sm_store_index *ix, const struct meta_state *m,
+                                                     const uint8_t store_id[16], const struct meta_disk **disk_out)
+{
+    if (!ix->built || ix->applied != m->applied)
+        sm_store_index_build(ix, m);
+    if (!ix->slots)
+        return sm_store_owner(m, store_id, disk_out);
+    size_t h = (size_t)cl_sid_hash(store_id) & ix->mask;
+    while (ix->slots[h].mi != UINT32_MAX) {
+        const struct meta_member *mb = &m->members[ix->slots[h].mi];
+        const struct meta_disk *d = &mb->disks[ix->slots[h].di];
+        if (memcmp(d->store_id, store_id, 16) == 0) {
+            if (disk_out)
+                *disk_out = d;
+            return mb;
+        }
+        h = (h + 1) & ix->mask;
+    }
+    return NULL;
+}
+
 /* R13 (r13-dev): per-device DOWN -> OUT timer tracking on the Raft leader (mirrors R9's member timers). */
-#define DEV_TIMERS_MAX 512
 struct dev_timer {
     uint32_t node;
     uint8_t store_id[16];
     uint64_t down_since_ns;
     uint64_t hold_logged_ns;
 };
-static struct dev_timer dev_timers[DEV_TIMERS_MAX];
-static uint32_t ndev_timers;
+static struct dev_timer *dev_timers;
+static uint32_t ndev_timers, cap_dev_timers;
 static uint64_t dev_timers_term;
 
 static struct dev_timer *dev_timer_find_or_add(uint32_t node, const uint8_t sid[16], uint64_t now)
@@ -10319,8 +10430,14 @@ static struct dev_timer *dev_timer_find_or_add(uint32_t node, const uint8_t sid[
         if (dev_timers[i].node == node && memcmp(dev_timers[i].store_id, sid, 16) == 0)
             return &dev_timers[i];
     }
-    if (ndev_timers >= DEV_TIMERS_MAX)
-        return NULL;
+    if (ndev_timers == cap_dev_timers) {
+        uint32_t ncap = cap_dev_timers ? cap_dev_timers * 2 : 32;
+        struct dev_timer *nt = realloc(dev_timers, (size_t)ncap * sizeof *nt);
+        if (!nt)
+            return NULL;
+        dev_timers = nt;
+        cap_dev_timers = ncap;
+    }
     struct dev_timer *dt = &dev_timers[ndev_timers++];
     memset(dt, 0, sizeof *dt);
     dt->node = node;
@@ -10341,15 +10458,30 @@ static void dev_timer_clear(uint32_t node, const uint8_t sid[16])
 
 /* Track in-flight STORE_STATE OUT/DESTROYED proposals on the Raft leader so propose_disks never races a DOWN -> UP
  * proposal behind an operator `disk out` or timer-triggered OUT before it applies. */
-#define DISK_OUT_INFLIGHT_MAX 256
 struct disk_out_inflight {
     uint32_t node;
     uint8_t store_id[16];
     uint64_t term;
 };
-static struct disk_out_inflight disk_out_inflight[DISK_OUT_INFLIGHT_MAX];
-static uint32_t ndisk_out_inflight;
+static struct disk_out_inflight *disk_out_inflight;
+static uint32_t ndisk_out_inflight, cap_disk_out_inflight;
 static uint64_t disk_out_inflight_term;
+
+static void disk_propose_state_free(void)
+{
+    free(disk_sent);
+    disk_sent = NULL;
+    ndisk_sent = cap_disk_sent = disk_sent_rot = 0;
+    disk_sent_term = 0;
+    free(dev_timers);
+    dev_timers = NULL;
+    ndev_timers = cap_dev_timers = 0;
+    dev_timers_term = 0;
+    free(disk_out_inflight);
+    disk_out_inflight = NULL;
+    ndisk_out_inflight = cap_disk_out_inflight = 0;
+    disk_out_inflight_term = 0;
+}
 
 void cl_disk_out_mark(uint32_t node, const uint8_t store_id[16])
 {
@@ -10366,8 +10498,14 @@ void cl_disk_out_mark(uint32_t node, const uint8_t store_id[16])
             return;
         }
     }
-    if (ndisk_out_inflight >= DISK_OUT_INFLIGHT_MAX)
-        return;
+    if (ndisk_out_inflight == cap_disk_out_inflight) {
+        uint32_t ncap = cap_disk_out_inflight ? cap_disk_out_inflight * 2 : 32;
+        struct disk_out_inflight *nx = realloc(disk_out_inflight, (size_t)ncap * sizeof *nx);
+        if (!nx)
+            return;
+        disk_out_inflight = nx;
+        cap_disk_out_inflight = ncap;
+    }
     struct disk_out_inflight *x = &disk_out_inflight[ndisk_out_inflight++];
     x->node = node;
     memcpy(x->store_id, store_id, 16);
@@ -10403,7 +10541,6 @@ static void propose_disks(uint64_t now)
     uint64_t term = raft_get_term(C.r);
     if (term != disk_sent_term) {
         ndisk_sent = 0;
-        disk_sent_rot = 0;
         disk_sent_term = term;
     } else if (ndisk_sent) {
         uint32_t dst = 0;
@@ -10411,8 +10548,6 @@ static void propose_disks(uint64_t now)
             if (disk_sent[j].term == term && since(now, disk_sent[j].ns) < DISK_RETRY_NS)
                 disk_sent[dst++] = disk_sent[j];
         ndisk_sent = dst;
-        if (ndisk_sent < DISK_SENT_CAP)
-            disk_sent_rot = 0;
     }
     if (term != dev_timers_term) {
         ndev_timers = 0;
@@ -10435,22 +10570,20 @@ static void propose_disks(uint64_t now)
         mut_damagenoout = (dm == DISKS_MUT_DAMAGENOOUT);
     }
 #endif
+    struct sm_store_index sidx = {0};
     for (uint32_t i = 0; i < C.sm.nmembers && C.r && raft_get_role(C.r) == RAFT_LEADER && raft_get_term(C.r) == term;
          i++) {
         const struct meta_member *mb = &C.sm.members[i];
+        uint32_t mb_id = mb->id;
         if (mb->state >= META_OUT)
             continue;
-        if (!cl_heard_fresh(mb->id, now))
+        if (!cl_heard_fresh(mb_id, now))
             continue;
-        struct heard *h = heard_get(mb->id);
+        struct heard *h = heard_get(mb_id);
         const struct hbs_disks *hd = h ? creport_heard_get(&h->ext, HBS_DISKS) : NULL;
         if (!hd)
             continue;
-        struct disk_sent *ds = NULL;
-        for (uint32_t j = 0; j < ndisk_sent && !ds; j++)
-            if (disk_sent[j].node == mb->id)
-                ds = &disk_sent[j];
-        if (ds && ds->term == term && since(now, ds->ns) < DISK_RETRY_NS)
+        if (disk_sent_recent(mb_id, term, now))
             continue;
 
         struct meta_entry e;
@@ -10475,11 +10608,11 @@ static void propose_disks(uint64_t now)
             if (r->state != META_STORE_UP || r->size_bytes == 0)
                 continue;
             const struct meta_disk *owned_d = NULL;
-            const struct meta_member *owner = sm_store_owner(&C.sm, r->store_id, &owned_d);
+            const struct meta_member *owner = sm_store_index_find(&sidx, &C.sm, r->store_id, &owned_d);
             if (owner) {
                 /* R13 r13-adopt: allow proposing STORE_ADD to transfer an adopted non-DESTROYED disk from OLD to NEW
                  * once NODE_REPLACE(OLD, NEW) has committed (owner->replaced_by == mb->id). */
-                if (owner->id == mb->id || owner->replaced_by != mb->id || owner->state == META_DESTROYED ||
+                if (owner->id == mb_id || owner->replaced_by != mb_id || owner->state == META_DESTROYED ||
                     (owned_d && owned_d->state == META_STORE_DESTROYED))
                     continue;
             }
@@ -10499,7 +10632,7 @@ static void propose_disks(uint64_t now)
             md.state = META_STORE_UP;
             md.size_bytes = r->size_bytes;
             md.sync_us = r->sync_us;
-            meta_op_store_add(&e, mb->id, &md);
+            meta_op_store_add(&e, mb_id, &md);
             memcpy(added_ids[added++], r->store_id, 16);
             if (meta_disk_class_fast(md.disk_class))
                 post_fast = 1;
@@ -10654,22 +10787,17 @@ static void propose_disks(uint64_t now)
             uint32_t nops = e.nops;
             if (propose(&e, 0, 0, 0) == ISO_OK) {
                 for (uint32_t j = 0; j < npend_out_mark; j++)
-                    cl_disk_out_mark(mb->id, pend_out_mark[j]);
+                    cl_disk_out_mark(mb_id, pend_out_mark[j]);
                 for (uint32_t j = 0; j < npend_clear; j++)
-                    dev_timer_clear(mb->id, pend_clear[j]);
-                if (!ds) {
-                    if (ndisk_sent < DISK_SENT_CAP)
-                        ds = &disk_sent[ndisk_sent++];
-                    else
-                        ds = &disk_sent[disk_sent_rot++ % DISK_SENT_CAP];
-                }
-                *ds = (struct disk_sent){mb->id, term, now};
-                say("proposes %" PRIu32 " disk/role op(s) for node %" PRIu32, nops, mb->id);
+                    dev_timer_clear(mb_id, pend_clear[j]);
+                disk_sent_set(mb_id, term, now);
+                say("proposes %" PRIu32 " disk/role op(s) for node %" PRIu32, nops, mb_id);
             }
         } else {
             meta_entry_free(&e);
         }
     }
+    sm_store_index_free(&sidx);
 }
 
 /* ISR changes (design-cluster.md 6.1, 8.1 step 5): the leader of a replicated volume reports the change its core asks
@@ -13161,6 +13289,7 @@ void cluster_stop(void)
     if (C.cpy_on)
         meta_free(&C.cpy);
     init_disks_capture(NULL, 0);
+    disk_propose_state_free();
     ring_reset();
     free(C.snap);
     for (size_t i = 0; i < C.nheard; i++) {

@@ -124,7 +124,9 @@ static void out_wait_deadline(void)
     send_timeout_s = 2;
     workq.base_workers = workq.running_workers = 8; /* worker_waits must not start an extra worker */
     dom.ndoms = 1;
-    atomic_store(&dom.vol[1].dom, 0);
+    dom_vol *dv1 = dom_vol_ensure(1);
+    CHECK(dv1 != NULL);
+    atomic_store(&dv1->dom, 0);
     atomic_store(&dom.nonup[0], true);
     atomic_store(&c->dom_v, 1);
     buf_reserve(&c->out, OUT_CAP + 2);
@@ -151,10 +153,85 @@ static void out_wait_deadline(void)
     pthread_join(th, NULL);
     atomic_store(&dom.nonup[0], false);
     dom.ndoms = 0;
+    dom_shutdown();
     close(sv[0]);
     close(sv[1]);
     free(c->out.p);
     free(c);
+}
+
+/* Regression test: domains.h handles volume numbers >= 1024 (up to META_VOLUME_MAX = 65534) without truncation,
+ * including admission cap enforcement, diverged/recovering flags, and multi-volume dom_enter_ids (> 64 volumes). */
+static void test_domains_high_vols(void)
+{
+    dom.ndoms = 1;
+    atomic_store(&dom.nonup[0], true);
+    static const uint32_t hi_vols[] = {2000, 10000, 65534};
+    for (size_t i = 0; i < sizeof(hi_vols) / sizeof(hi_vols[0]); i++) {
+        uint32_t v = hi_vols[i];
+        dom_vol *dv = dom_vol_ensure(v);
+        CHECK(dv != NULL);
+        atomic_store(&dv->dom, 0);
+        CHECK(dom_of(v) == 0);
+        CHECK(dom_inside_nonup((int)v));
+        for (int k = 0; k < DOM_CAP; k++)
+            CHECK(dom_enter((int)v) == 0);
+        CHECK(dom_enter((int)v) == TSDB_ERR_UNAVAILABLE);
+        CHECK(unav_vol == (uint16_t)v);
+        for (int k = 0; k < DOM_CAP; k++)
+            dom_exit((int)v);
+        CHECK(dv->inflight == 0 && dv->counted == 0);
+    }
+
+    /* Diverged and recovering flags on high volume numbers. */
+    dom_vol *dv10k = dom_vol_get(10000);
+    CHECK(dv10k != NULL);
+    atomic_store(&dv10k->diverged, true);
+    const char *why = NULL;
+    CHECK(vol_diverged(10000, &why) && why != NULL);
+    atomic_store(&dv10k->diverged, false);
+    CHECK(!vol_diverged(10000, NULL));
+
+    dom_vol *dvmax = dom_vol_get(65534);
+    CHECK(dvmax != NULL);
+    atomic_store(&dvmax->recovering, true);
+    CHECK(dom_vol_recovering(65534));
+    atomic_store(&dvmax->recovering, false);
+    CHECK(!dom_vol_recovering(65534));
+
+    /* dom_enter_ids across 80 distinct high volumes (2000..2079, spilling past 64-entry inline buffer + duplicates). */
+    tsdb_sid ids[160];
+    for (uint32_t i = 0; i < 80; i++) {
+        uint32_t v = 2000 + i;
+        dom_vol *dv = dom_vol_ensure(v);
+        CHECK(dv != NULL);
+        atomic_store(&dv->dom, 0);
+        ids[i] = ((tsdb_sid)(v + 1) << 32) | (i + 1);
+        ids[80 + i] = ((tsdb_sid)(v + 1) << 32) | (i + 1001); /* duplicate volume */
+    }
+    dom_enter_list dlist;
+    CHECK(dom_enter_ids(ids, 160, &dlist) == 0);
+    CHECK(dlist.n == 80 && dlist.vols != dlist.inline_vols);
+    for (uint32_t i = 0; i < 80; i++)
+        CHECK(dom_vol_get(2000 + i)->inflight == 1);
+    dom_exit_all(&dlist);
+    for (uint32_t i = 0; i < 80; i++)
+        CHECK(dom_vol_get(2000 + i)->inflight == 0);
+
+    /* Partial failure rollback in dom_enter_ids when one high volume is saturated at DOM_CAP. */
+    for (int k = 0; k < DOM_CAP; k++)
+        CHECK(dom_enter(2075) == 0);
+    CHECK(dom_enter_ids(ids, 160, &dlist) == TSDB_ERR_UNAVAILABLE);
+    CHECK(dlist.n == 0);
+    for (uint32_t i = 0; i < 80; i++)
+        CHECK(dom_vol_get(2000 + i)->inflight == (2000 + i == 2075 ? DOM_CAP : 0));
+    for (int k = 0; k < DOM_CAP; k++)
+        dom_exit(2075);
+    CHECK(dom_vol_get(2075)->inflight == 0);
+
+    atomic_store(&dom.nonup[0], false);
+    dom.ndoms = 0;
+    dom_shutdown();
 }
 
 static void make_frame(uint8_t *dst, uint32_t id, uint8_t op, const uint8_t *payload, size_t plen)
@@ -377,6 +454,7 @@ int main(void)
 {
     send_window();
     out_wait_deadline();
+    test_domains_high_vols();
     test_parse_zerocopy();
     test_out_waiters_wakeup();
     enum { BIG = 256 << 10, MORE = 1024, SMALL = 100 };

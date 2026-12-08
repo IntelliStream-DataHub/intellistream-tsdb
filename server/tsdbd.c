@@ -1077,7 +1077,7 @@ static void vol_health(size_t v, uint8_t *health, uint8_t *reason, int64_t *sinc
                 *retry_ms = 200;
                 break;
             default:
-                if (v < DOM_MAX_VOLS && atomic_load(&dom.vol[v].recovering)) {
+                if (dom_vol_recovering(v)) {
                     *health = TSDB_HEALTH_UNAVAILABLE;
                     *reason = TSDB_WHY_RECOVERING;
                     *retry_ms = after;
@@ -1176,7 +1176,7 @@ static tsdb_unavail unav_entry(uint16_t vol)
             return e;
         }
         size_t nvol = dom.db ? tsdb_volume_count(dom.db) : 0;
-        for (size_t v = 0; v < DOM_MAX_VOLS && v < nvol; v++) { /* the root has no domain, but may be DIVERGED */
+        for (size_t v = 0; v < nvol && v < DOM_VOL_LIMIT; v++) { /* the root has no domain, but may be DIVERGED */
 
             vol_health(v, &health, &reason, &e.since_ms, &e.outage_id, &retry, &dom_idx);
             if (health != TSDB_HEALTH_AVAILABLE && reason != TSDB_WHY_FULL)
@@ -2120,12 +2120,11 @@ static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb
             if (rc == 0) {
                 uint8_t *bits = vals + (size_t)n * w;
                 tsdb_values col = {(tsdb_type)type, vals, valid ? bits : NULL};
-                uint16_t list[DOM_MAX_VOLS];
-                size_t nl = 0;
-                rc = many ? dom_enter_ids(series, n, list, &nl) : 0; /* a volume of a domain: handle() entered the one */
+                dom_enter_list dlist = {.vols = NULL, .n = 0};
+                rc = many ? dom_enter_ids(series, n, &dlist) : 0; /* a volume of a domain: handle() entered the one */
                 if (rc == 0) {
                     rc = many ? tsdb_insert_values(db, series, ts, &col, n) : tsdb_insert_series_values(db, s, ts, &col, n);
-                    dom_exit_all(list, nl);
+                    dom_exit_all(&dlist);
                     if (rc == 0 && many)
                         rc = cvol_full_after_admit_ids(series, n);
                 }
@@ -4131,20 +4130,19 @@ static void handle_in(req *r)
                                    ((p[5] & TSDB_VALID) ? ((size_t)n + 7) / 8 : 0);
             const tsdb_sid *ids = p[4] <= TSDB_STATE || r->op == TSDB_OP_INSERT ? frame_ids(p, len, end, n) : NULL;
             if (ids) {
-                uint16_t list[DOM_MAX_VOLS];
-                size_t nl;
+                dom_enter_list dlist = {.vols = NULL, .n = 0};
                 /* rights before admission: a user without them is DENIED whatever the volume's state, or the
                  * answer would tell which volumes exist and are degraded (review m3) */
                 if ((rc = route_ids(c, ids, n, false)) != 0 || (rc = auth_ids(&c->auth, ids, n, R_INSERT)) != 0) {
                     reply_error(c, r->id, r->op, rc);
                     goto admit_done;
                 }
-                if ((rc = dom_enter_ids(ids, n, list, &nl)) != 0) {
+                if ((rc = dom_enter_ids(ids, n, &dlist)) != 0) {
                     reply_error(c, r->id, r->op, rc);
                     goto admit_done;
                 }
                 handle_op(r);
-                dom_exit_all(list, nl);
+                dom_exit_all(&dlist);
                 goto admit_done;
             }
         }

@@ -26,8 +26,12 @@
 #ifndef TSDBD_DOMAINS_H
 #define TSDBD_DOMAINS_H
 
-#define DOM_CAP 4         /* requests inside one domain volume at a time */
-#define DOM_MAX_VOLS 1024 /* volumes with admission state; a higher number is outside every domain */
+#define DOM_CAP 4            /* requests inside one domain volume at a time */
+#define DOM_VOL_LIMIT 65536u /* covers all volume numbers 0..65535 (META_VOLUME_MAX = 65534) */
+#define DOM_CHUNK_SHIFT 8u
+#define DOM_CHUNK_SIZE (1u << DOM_CHUNK_SHIFT)
+#define DOM_CHUNK_MASK (DOM_CHUNK_SIZE - 1u)
+#define DOM_VOL_CHUNKS (DOM_VOL_LIMIT >> DOM_CHUNK_SHIFT)
 #define DOM_MAX 64
 #define DOM_MAX_STORES 64 /* single-server tier stores (matches TIER_DIRS_MAX) */
 
@@ -56,7 +60,7 @@ static struct {
     char prefix[DOM_MAX][PATH_MAX];
     int ndoms;
     atomic_bool nonup[DOM_MAX];
-    dom_vol vol[DOM_MAX_VOLS];
+    _Atomic(dom_vol *) chunks[DOM_VOL_CHUNKS]; /* 2-level lazily allocated chunk table: O(1) lock-free reads, stable ptrs */
     pthread_mutex_t mu; /* guards inflight and counted of every volume and any_*; a leaf */
     int any_inflight, any_counted; /* requests that name no volume, and how many count as waiting workers */
     atomic_int threads; /* recovery threads alive */
@@ -84,26 +88,64 @@ static void dom_log(const char *what, size_t v, const char *extra)
             extra ? extra : "");
 }
 
+static inline dom_vol *dom_vol_get(size_t v)
+{
+    if (v >= DOM_VOL_LIMIT)
+        return NULL;
+    dom_vol *c = atomic_load_explicit(&dom.chunks[v >> DOM_CHUNK_SHIFT], memory_order_acquire);
+    return c ? &c[v & DOM_CHUNK_MASK] : NULL;
+}
+
+static dom_vol *dom_vol_ensure(size_t v)
+{
+    if (v >= DOM_VOL_LIMIT)
+        return NULL;
+    size_t ci = v >> DOM_CHUNK_SHIFT;
+    dom_vol *c = atomic_load_explicit(&dom.chunks[ci], memory_order_acquire);
+    if (c)
+        return &c[v & DOM_CHUNK_MASK];
+    dom_vol *nc = calloc(DOM_CHUNK_SIZE, sizeof *nc);
+    if (!nc)
+        return NULL;
+    for (size_t i = 0; i < DOM_CHUNK_SIZE; i++)
+        atomic_init(&nc[i].dom, -2);
+    dom_vol *expected = NULL;
+    if (atomic_compare_exchange_strong_explicit(&dom.chunks[ci], &expected, nc, memory_order_release,
+                                                memory_order_acquire))
+        return &nc[v & DOM_CHUNK_MASK];
+    free(nc);
+    return &expected[v & DOM_CHUNK_MASK];
+}
+
+static inline bool dom_vol_recovering(size_t v)
+{
+    dom_vol *dv = dom_vol_get(v);
+    return dv && atomic_load(&dv->recovering);
+}
+
 /* The one answer to "is volume v DIVERGED" (r8i, D8): the engine's durable flag (the DIVERGED file, src/ecdiverge.h:
- * a settle's digest that failed, set again by every open) or the outage reopen's report (dom.vol[v].diverged, memory
- * only: a restart accepts that loss). Both are TSDB_WHY_DIVERGED; vol_health, and through it UNAVAILABLE, STATUS,
- * TOPOLOGY and the metrics, read only this, so the two flags never give two answers. `which` names the source (the
- * engine's first); the first sighting of each source is logged once per volume. No I/O: the engine flag is an atomic
- * read under the tsdb read lock. */
+ * a settle's digest that failed, set again by every open) or the outage reopen's report (dom_vol_get(v)->diverged,
+ * memory only: a restart accepts that loss). Both are TSDB_WHY_DIVERGED; vol_health, and through it UNAVAILABLE,
+ * STATUS, TOPOLOGY and the metrics, read only this, so the two flags never give two answers. `which` names the source
+ * (the engine's first); the first sighting of each source is logged once per volume. No I/O: the engine flag is an
+ * atomic read under the tsdb read lock. */
 static bool vol_diverged(size_t v, const char **which)
 {
     const char *w = NULL;
     int bit = 0;
+    dom_vol *dv = dom_vol_get(v);
     if (dom.db && tsdb_volume_diverged(dom.db, v) == 1) /* the root too: it has a tier, and refuses when diverged */
 
         w = "the volume's DIVERGED file", bit = 1;
-    else if (v < DOM_MAX_VOLS && atomic_load(&dom.vol[v].diverged))
+    else if (dv && atomic_load(&dv->diverged))
         w = "the outage reopen's report", bit = 2;
     if (which)
         *which = w;
     if (!w)
         return false;
-    if (v < DOM_MAX_VOLS && !(atomic_fetch_or(&dom.vol[v].div_logged, bit) & bit))
+    if (!dv)
+        dv = dom_vol_ensure(v);
+    if (dv && !(atomic_fetch_or(&dv->div_logged, bit) & bit))
         dom_log("DIVERGED, refused until an operator acts (tsdb DIR volume diverged)", v, w);
     return true;
 }
@@ -129,16 +171,25 @@ static int dom_match_path(const char *path)
  * the call must never wait for a server that is away). */
 static int dom_of(size_t v)
 {
-    if (v == 0 || v >= DOM_MAX_VOLS || dom.ndoms == 0)
+    if (v == 0 || v >= DOM_VOL_LIMIT || dom.ndoms == 0)
         return -1;
-    int d = atomic_load(&dom.vol[v].dom);
-    if (d != -2)
-        return d;
+    dom_vol *dv = dom_vol_get(v);
+    if (dv) {
+        int d = atomic_load(&dv->dom);
+        if (d != -2)
+            return d;
+    }
+    if (!dom.db)
+        return -1;
     const char *path = tsdb_volume_path(dom.db, (uint32_t)v);
     if (!path)
         return -1; /* no such volume (yet): not decided */
     int best = dom_match_path(path);
-    atomic_store(&dom.vol[v].dom, best);
+    if (!dv)
+        dv = dom_vol_ensure(v);
+    if (!dv)
+        return -1;
+    atomic_store(&dv->dom, best);
     return best;
 }
 
@@ -169,17 +220,22 @@ static int dom_volume_of(uint8_t op, const uint8_t *p, size_t len)
  * is full of requests. */
 static int dom_enter(int v)
 {
-    int d = atomic_load(&dom.vol[v].dom), w = 0;
+    dom_vol *dv = v > 0 ? dom_vol_get((size_t)v) : NULL;
+    if (!dv)
+        return 0;
+    int d = atomic_load(&dv->dom), w = 0;
+    if (d < 0)
+        return 0;
     pthread_mutex_lock(&dom.mu);
     bool nonup = atomic_load(&dom.nonup[d]);
-    if (nonup && dom.vol[v].inflight >= DOM_CAP) {
+    if (nonup && dv->inflight >= DOM_CAP) {
         pthread_mutex_unlock(&dom.mu);
         unav_vol = (uint16_t)v; /* the reply names it (tsdbd.c) */
         return TSDB_ERR_UNAVAILABLE;
     }
-    dom.vol[v].inflight++;
+    dv->inflight++;
     if (nonup) {
-        dom.vol[v].counted++;
+        dv->counted++;
         w = 1;
     }
     pthread_mutex_unlock(&dom.mu);
@@ -190,11 +246,14 @@ static int dom_enter(int v)
 
 static void dom_exit(int v)
 {
+    dom_vol *dv = v > 0 ? dom_vol_get((size_t)v) : NULL;
+    if (!dv)
+        return;
     int w = 0;
     pthread_mutex_lock(&dom.mu);
-    dom.vol[v].inflight--;
-    if (dom.vol[v].counted > dom.vol[v].inflight) {
-        dom.vol[v].counted--;
+    dv->inflight--;
+    if (dv->counted > dv->inflight) {
+        dv->counted--;
         w = 1;
     }
     pthread_mutex_unlock(&dom.mu);
@@ -202,43 +261,99 @@ static void dom_exit(int v)
         dom.waits(-1);
 }
 
+typedef struct dom_enter_list {
+    uint16_t inline_vols[64];
+    uint16_t *vols;
+    size_t n;
+} dom_enter_list;
+
 /* A packed insert: enters every domain volume its ids name, once each. 0 (call dom_exit_all with the same list), or
- * TSDB_ERR_UNAVAILABLE with nothing entered. */
-static int dom_enter_ids(const tsdb_sid *ids, size_t n, uint16_t *list, size_t *nlist)
+ * TSDB_ERR_UNAVAILABLE with nothing entered. Uses inline storage for small batches and spills to heap for large ones. */
+static int dom_enter_ids(const tsdb_sid *ids, size_t n, dom_enter_list *list)
 {
-    *nlist = 0;
-    if (dom.ndoms == 0)
+    list->vols = list->inline_vols;
+    list->n = 0;
+    if (dom.ndoms == 0 || n == 0)
         return 0;
-    uint8_t seen[DOM_MAX_VOLS];
-    memset(seen, 0, sizeof seen);
+    size_t cap = sizeof(list->inline_vols) / sizeof(list->inline_vols[0]);
+    uint64_t *seen = NULL;
     for (size_t i = 0; i < n; i++) {
         tsdb_sid id = ids[i];
         if (id < ((tsdb_sid)1 << 32) || (id >> 48) != 0)
             continue; /* the library refuses it */
         size_t v = TSDB_SID_VOLUME(id);
-        if (v >= DOM_MAX_VOLS || seen[v] || dom_of(v) < 0)
+        if (v == 0 || v >= DOM_VOL_LIMIT)
             continue;
-        seen[v] = 1;
+        if (seen) {
+            if (seen[v >> 6] & (1ull << (v & 63)))
+                continue;
+        } else {
+            int dup = 0;
+            for (size_t k = 0; k < list->n; k++) {
+                if (list->vols[k] == (uint16_t)v) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup)
+                continue;
+        }
+        if (dom_of(v) < 0)
+            continue;
+        if (!seen && list->n >= 16) {
+            seen = calloc(DOM_VOL_LIMIT / 64u, sizeof *seen);
+            if (seen) {
+                for (size_t k = 0; k < list->n; k++) {
+                    size_t pv = list->vols[k];
+                    seen[pv >> 6] |= (1ull << (pv & 63));
+                }
+            }
+        }
+        if (list->n == cap) {
+            size_t ncap = cap * 2;
+            uint16_t *nv = list->vols == list->inline_vols ? malloc(ncap * sizeof *nv)
+                                                           : realloc(list->vols, ncap * sizeof *nv);
+            if (!nv) {
+                free(seen);
+                if (list->vols != list->inline_vols)
+                    free(list->vols);
+                list->vols = list->inline_vols;
+                list->n = 0;
+                return TSDB_ERR_NOMEM;
+            }
+            if (list->vols == list->inline_vols)
+                memcpy(nv, list->inline_vols, list->n * sizeof *nv);
+            list->vols = nv;
+            cap = ncap;
+        }
+        list->vols[list->n++] = (uint16_t)v;
+        if (seen)
+            seen[v >> 6] |= (1ull << (v & 63));
     }
-    for (size_t v = 1; v < DOM_MAX_VOLS; v++) {
-        if (!seen[v])
-            continue;
-        int rc = dom_enter((int)v);
+    free(seen);
+    for (size_t k = 0; k < list->n; k++) {
+        int rc = dom_enter((int)list->vols[k]);
         if (rc != 0) {
-            for (size_t k = 0; k < *nlist; k++)
-                dom_exit(list[k]);
-            *nlist = 0;
+            for (size_t j = 0; j < k; j++)
+                dom_exit(list->vols[j]);
+            if (list->vols != list->inline_vols)
+                free(list->vols);
+            list->vols = list->inline_vols;
+            list->n = 0;
             return rc;
         }
-        list[(*nlist)++] = (uint16_t)v;
     }
     return 0;
 }
 
-static void dom_exit_all(const uint16_t *list, size_t nlist)
+static void dom_exit_all(dom_enter_list *list)
 {
-    for (size_t k = 0; k < nlist; k++)
-        dom_exit(list[k]);
+    for (size_t k = 0; k < list->n; k++)
+        dom_exit(list->vols[k]);
+    if (list->vols && list->vols != list->inline_vols)
+        free(list->vols);
+    list->vols = list->inline_vols;
+    list->n = 0;
 }
 
 static bool dom_any_nonup(void)
@@ -255,9 +370,12 @@ static bool dom_inside_nonup(int v)
 {
     if (v == -1)
         return dom_any_nonup();
-    if (v <= 0 || v >= DOM_MAX_VOLS)
+    if (v <= 0)
         return false;
-    int d = atomic_load(&dom.vol[v].dom);
+    dom_vol *dv = dom_vol_get((size_t)v);
+    if (!dv)
+        return false;
+    int d = atomic_load(&dv->dom);
     return d >= 0 && atomic_load(&dom.nonup[d]);
 }
 
@@ -298,11 +416,15 @@ static void dom_count_inside(int d)
     pthread_mutex_lock(&dom.mu);
     atomic_store(&dom.nonup[d], true);
     size_t n = tsdb_volume_count(dom.db);
-    for (size_t v = 1; v < n && v < DOM_MAX_VOLS; v++)
+    for (size_t v = 1; v < n && v < DOM_VOL_LIMIT; v++) {
         if (dom_of(v) == d) {
-            k += dom.vol[v].inflight - dom.vol[v].counted;
-            dom.vol[v].counted = dom.vol[v].inflight;
+            dom_vol *dv = dom_vol_get(v);
+            if (dv) {
+                k += dv->inflight - dv->counted;
+                dv->counted = dv->inflight;
+            }
         }
+    }
     k += dom.any_inflight - dom.any_counted;
     dom.any_counted = dom.any_inflight;
     pthread_mutex_unlock(&dom.mu);
@@ -313,8 +435,8 @@ static void dom_count_inside(int d)
 static int dom_all_back(int d)
 {
     size_t n = tsdb_volume_count(dom.db);
-    for (size_t v = 1; v < n && v < DOM_MAX_VOLS; v++)
-        if (dom_of(v) == d && atomic_load(&dom.vol[v].recovering))
+    for (size_t v = 1; v < n && v < DOM_VOL_LIMIT; v++)
+        if (dom_of(v) == d && dom_vol_recovering(v))
             return 0; /* a diverged volume stays refused on its own; it does not hold the others' domain down */
     return 1;
 }
@@ -360,7 +482,9 @@ static void *dom_recover_main(void *arg)
                  (unsigned long long)rep.states_repaired, (unsigned long long)rep.lost_parts,
                  (unsigned long long)rep.lost_part_rows, (unsigned long long)rep.lost_log_bytes);
         if (rep.diverged) {
-            atomic_store(&dom.vol[v].diverged, true);
+            dom_vol *dv = dom_vol_ensure(v);
+            if (dv)
+                atomic_store(&dv->diverged, true);
             dom_log("DIVERGED: data the server acknowledged is gone; the volume stays unavailable until tsdbd is "
                     "restarted",
                     v, b);
@@ -370,7 +494,9 @@ static void *dom_recover_main(void *arg)
         dom_log("recovered", v, b);
         break;
     }
-    atomic_store(&dom.vol[v].recovering, false);
+    dom_vol *dv = dom_vol_get(v);
+    if (dv)
+        atomic_store(&dv->recovering, false);
     if (d >= 0 && !atomic_load(&dom.stop) && dom_all_back(d)) {
         tsdb_health_set_up(dom.health, d);
     }
@@ -382,8 +508,8 @@ static void *dom_recover_main(void *arg)
 static void dom_recover(size_t v)
 {
     bool no = false;
-    if (v >= DOM_MAX_VOLS || atomic_load(&dom.vol[v].diverged) ||
-        !atomic_compare_exchange_strong(&dom.vol[v].recovering, &no, true))
+    dom_vol *dv = dom_vol_ensure(v);
+    if (!dv || atomic_load(&dv->diverged) || !atomic_compare_exchange_strong(&dv->recovering, &no, true))
         return; /* diverged is sticky: only a restart accepts the loss */
     tsdb_volume_quiesce(dom.db, v);
     atomic_fetch_add(&dom.threads, 1);
@@ -393,7 +519,7 @@ static void dom_recover(size_t v)
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&t, &at, dom_recover_main, (void *)(intptr_t)v) != 0) {
         atomic_fetch_sub(&dom.threads, 1);
-        atomic_store(&dom.vol[v].recovering, false);
+        atomic_store(&dv->recovering, false);
         dom_log("cannot start the recovery thread", v, strerror(errno));
     }
     pthread_attr_destroy(&at);
@@ -459,7 +585,7 @@ static void dom_on_change(void *ctx, int d, int old_state, int new_state)
     }
     if (new_state == TSDB_DOM_DOWN) {
         size_t n = tsdb_volume_count(dom.db);
-        for (size_t v = 1; v < n && v < DOM_MAX_VOLS; v++)
+        for (size_t v = 1; v < n && v < DOM_VOL_LIMIT; v++)
             if (dom_of(v) == d)
                 dom_recover(v); /* quiesces at once; the thread waits for RECOVERING */
         /* R15 D8: a --health-domain over a tier store drives the store DOWN without quiescing any volume. */
@@ -516,8 +642,19 @@ static int dom_init(tsdb *db, char *const *prefixes, int n, void (*waits)(int))
     dom.waits = waits;
     dom.tier = NULL;
     dom.nstores = 0;
-    for (int i = 0; i < DOM_MAX_VOLS; i++)
-        atomic_store(&dom.vol[i].dom, -2);
+    for (size_t c = 0; c < DOM_VOL_CHUNKS; c++) {
+        dom_vol *ch = atomic_load_explicit(&dom.chunks[c], memory_order_acquire);
+        if (ch) {
+            for (size_t i = 0; i < DOM_CHUNK_SIZE; i++) {
+                atomic_store(&ch[i].dom, -2);
+                ch[i].inflight = 0;
+                ch[i].counted = 0;
+                atomic_store(&ch[i].recovering, false);
+                atomic_store(&ch[i].diverged, false);
+                atomic_store(&ch[i].div_logged, 0);
+            }
+        }
+    }
     for (int i = 0; i < DOM_MAX_STORES; i++)
         dom.store_dom[i] = -1;
     struct tier *t = tier_find_by_dir(tsdb_volume_path(db, 0));
@@ -615,7 +752,8 @@ static int dom_failwatch(char *msg, size_t msglen)
         }
         if (dom_of(v) < 0)
             return 1;
-        if (!atomic_load(&dom.vol[v].recovering) && !atomic_load(&dom.vol[v].diverged)) {
+        dom_vol *dv = dom_vol_get(v);
+        if (!dv || (!atomic_load(&dv->recovering) && !atomic_load(&dv->diverged))) {
             dom_log("storage failure, recovering in place", v, own);
             tsdb_health_probe_now(dom.health, dom_of(v));
             dom_recover(v);
@@ -644,6 +782,12 @@ static void dom_shutdown(void)
     if (dom.health)
         tsdb_health_close(dom.health);
     tier_put(t);
+    if (atomic_load(&dom.threads) == 0) {
+        for (size_t c = 0; c < DOM_VOL_CHUNKS; c++) {
+            dom_vol *ch = atomic_exchange_explicit(&dom.chunks[c], NULL, memory_order_acq_rel);
+            free(ch);
+        }
+    }
 }
 
 /* ---- R13 (r13-fault; E57, §15.6, PLAN.md D16): per-disk cluster fault domains ---- */
