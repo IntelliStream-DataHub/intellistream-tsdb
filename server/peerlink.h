@@ -307,8 +307,12 @@ int plink_send_gen(struct plink *l, uint64_t gen, uint8_t type, const void *p, s
  * PL_FRAME_MAX together), copied once. tracked: on PL_OK on_sent runs once for the frame, with `token`; deadline_ns
  * (CLOCK_MONOTONIC, 0: none): a frame still queued then leaves unwritten (on_sent 0). Any other return: nothing was
  * queued and on_sent never runs. */
+#define PL_SEND_NOCOMP 0x01u /* skip zstd attempt on this frame (payload is already compressed) */
+
 int plink_sendv(struct plink *l, uint64_t gen, uint8_t type, const void *hdr, size_t hn, const void *p, size_t n,
                 int timeout_ms, int tracked, uint64_t token, uint64_t deadline_ns);
+int plink_sendv_flags(struct plink *l, uint64_t gen, uint8_t type, const void *hdr, size_t hn, const void *p, size_t n,
+                      int timeout_ms, int tracked, uint64_t token, uint64_t deadline_ns, unsigned flags);
 /* Ends the link's current connection (a dialed link redials, an accepted one waits for the peer's next): what
  * was queued is dropped as when the peer goes. Tests call it, and chunksrv for a frame that does not parse (a late
  * reply is never a reason). */

@@ -37,4 +37,13 @@ size_t tsdb_pack_reshape(size_t n, unsigned type, const int64_t *ts, const void 
 int tsdb_pack_unshape(const uint8_t *in, size_t len, size_t n, unsigned type, int valid, int many, int64_t *ts,
                       uint8_t *values, uint8_t *valid_out, uint64_t *series);
 
+/* Splits tsdb_pack_unshape for routed many-series frames: decodes timestamps and series ids (validating the whole
+ * body's exact length) and records the byte offset of the value planes in *vals_off, without transposing values yet. */
+int tsdb_pack_unshape_meta(const uint8_t *in, size_t len, size_t n, unsigned type, int valid, int many, int64_t *ts,
+                           uint64_t *series, size_t *vals_off);
+
+/* Completes value byte-plane transposition and optional valid-bitmap copy after tsdb_pack_unshape_meta succeeded. */
+void tsdb_pack_unshape_values(const uint8_t *in, size_t vals_off, size_t n, unsigned type, int valid, uint8_t *values,
+                              uint8_t *valid_out);
+
 #endif

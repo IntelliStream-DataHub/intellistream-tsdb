@@ -12,6 +12,7 @@
 #include "../include/tsdb.h"
 #include "../src/compat.h"
 #include "../src/eccold.h"
+#include "../src/internal.h"
 #include "peerlink.h"
 
 #include <errno.h>
@@ -1343,6 +1344,8 @@ typedef struct read_ctx {
     int stripe_fail_rc;        /* exact E15 error (UNAVAILABLE or CORRUPT) for cur_stripe */
     unsigned failed_direct[CHUNK_K_MAX];
     unsigned hedged_decoded;
+    uint32_t hedged_mask;
+    uint32_t tmo_recorded_mask; /* positions already charged cp_peer_record_timeout in this p_obj_read */
     bool had_hedge_timeout;
     bool had_avoid;
 } read_ctx;
@@ -1410,8 +1413,31 @@ static void race_unref_locked(read_race *rr)
 static void race_primary_run(void *arg)
 {
     read_race *rr = arg;
-    int st = direct_read_call(&rr->net, rr->timeout_ms, rr->volume, rr->epoch, rr->vuuid, rr->oid, rr->pos,
+    int st;
+    if (rr->cell_len > 0 && rr->cell_len <= CS_READ_MAX && rr->pri_buf == NULL) {
+        uint64_t t0 = cp_now_us();
+        struct cs_req r;
+        req_init(&r, CS_OP_READ, rr->volume, rr->epoch, rr->vuuid, rr->oid, rr->pos);
+        r.off = rr->cell_off;
+        r.len = (uint32_t)rr->cell_len;
+        int32_t rc = 0;
+        uint8_t *b = NULL;
+        size_t bn = 0;
+        int trc = rr->net.call(rr->net.arg, rr->node[rr->pos], &r, rr->timeout_ms, &rc, &b, &bn);
+        st = st_of(trc, rc);
+        if (st == CHUNK_ST_OK && bn != rr->cell_len)
+            st = CHUNK_ST_IOERR;
+        if (st == CHUNK_ST_OK) {
+            uint64_t dt = cp_now_us() - t0;
+            cp_peer_record_lat(rr->node[rr->pos], dt > UINT32_MAX ? UINT32_MAX : (uint32_t)dt);
+            rr->pri_buf = b;
+        } else {
+            free(b);
+        }
+    } else {
+        st = direct_read_call(&rr->net, rr->timeout_ms, rr->volume, rr->epoch, rr->vuuid, rr->oid, rr->pos,
                               rr->node[rr->pos], rr->cell_off, rr->pri_buf, rr->cell_len, NULL, NULL);
+    }
     pthread_mutex_lock(&rr->mu);
     rr->pri_st = st;
     rr->pri_done = true;
@@ -1528,7 +1554,11 @@ static int hedge_read_cell(read_ctx *rctx, unsigned pos, uint64_t off, void *buf
         int st = direct_read_call(&o->net, o->timeout_ms, o->volume, o->epoch, o->vuuid, o->oid, pos, node, off, buf,
                                   len, &lat_us, &answered);
         if (st == CHUNK_ST_DOWN && !answered && lat_us >= hms * 1000u) {
-            cp_peer_record_timeout(node);
+            if (!(pos < 32u && (rctx->tmo_recorded_mask & (1u << pos)))) {
+                cp_peer_record_timeout(node);
+                if (pos < 32u)
+                    rctx->tmo_recorded_mask |= 1u << pos;
+            }
             rctx->had_hedge_timeout = true;
             if (chunkpeer_mutant == CP_MUT_HEDGECORRUPT)
                 return CHUNK_ST_DAMAGED;
@@ -1538,7 +1568,7 @@ static int hedge_read_cell(read_ctx *rctx, unsigned pos, uint64_t off, void *buf
 
     uint32_t hms = cp_peer_begin_read(node, true);
     read_race *rr = calloc(1, sizeof *rr);
-    if (!rr || !(rr->pri_buf = malloc(len ? len : 1))) {
+    if (!rr || (len > CS_READ_MAX && !(rr->pri_buf = malloc(len)))) {
         free(rr);
         return direct_read_call(&o->net, o->timeout_ms, o->volume, o->epoch, o->vuuid, o->oid, pos, node, off, buf, len,
                                 NULL, NULL);
@@ -1585,21 +1615,26 @@ static int hedge_read_cell(read_ctx *rctx, unsigned pos, uint64_t off, void *buf
     }
     if (rr->pri_done) {
         int st = rr->pri_st;
-        if (st == CHUNK_ST_OK)
+        if (st == CHUNK_ST_OK && len > 0)
             memcpy(buf, rr->pri_buf, len);
         race_unref_locked(rr);
         return st;
     }
 
     /* Hedge timer expired while primary is still in flight. */
-    cp_peer_record_timeout(node);
+    if (!(pos < 32u && (rctx->tmo_recorded_mask & (1u << pos)))) {
+        cp_peer_record_timeout(node);
+        if (pos < 32u)
+            rctx->tmo_recorded_mask |= 1u << pos;
+    }
     bool reserved = cp_peer_reserve_hedge(node);
     if (!reserved) {
         while (!rr->pri_done)
             pthread_cond_wait(&rr->cv, &rr->mu);
         int st = rr->pri_st;
         if (st == CHUNK_ST_OK) {
-            memcpy(buf, rr->pri_buf, len);
+            if (len > 0)
+                memcpy(buf, rr->pri_buf, len);
         } else if (st == CHUNK_ST_DOWN) {
             rctx->had_hedge_timeout = true;
             if (chunkpeer_mutant == CP_MUT_HEDGECORRUPT)
@@ -1616,7 +1651,8 @@ static int hedge_read_cell(read_ctx *rctx, unsigned pos, uint64_t off, void *buf
     pthread_mutex_lock(&rr->mu);
     if (rr->pri_done && rr->pri_st == CHUNK_ST_OK) {
         cp_peer_cancel_hedge(node);
-        memcpy(buf, rr->pri_buf, len);
+        if (len > 0)
+            memcpy(buf, rr->pri_buf, len);
         race_unref_locked(rr);
         return CHUNK_ST_OK;
     }
@@ -1640,11 +1676,15 @@ static int hedge_read_cell(read_ctx *rctx, unsigned pos, uint64_t off, void *buf
     }
     int ret;
     if (rr->pri_done && rr->pri_st == CHUNK_ST_OK) {
-        memcpy(buf, rr->pri_buf, len);
+        if (len > 0)
+            memcpy(buf, rr->pri_buf, len);
         ret = CHUNK_ST_OK;
     } else if (rr->hedge_done && rr->hedge_rc == 0) {
-        memcpy(buf, rr->hedge_buf, len);
+        if (len > 0)
+            memcpy(buf, rr->hedge_buf, len);
         rctx->hedged_decoded += rr->hedge_rep.decoded_cells ? rr->hedge_rep.decoded_cells : 1u;
+        if (pos < 32u)
+            rctx->hedged_mask |= 1u << pos;
         cp_peer_add_decoded(node, 1);
         ret = CHUNK_ST_OK;
     } else {
@@ -2028,6 +2068,285 @@ static int p_obj_open(void *ctx, const uint8_t oid[16], const chunk_geom *expect
     return p_obj_open_ver(ctx, oid, expect, rec_sums, 0, 0, out);
 }
 
+/* Cap per-peer coalesced parallel read size to 512 KiB so slow detached reads stay bounded and predictable. */
+#define CP_PAR_READ_MAX (512u * 1024u)
+
+/* Refcounted parallel multi-peer read batch for healthy multi-cell remote EC reads: launches one coalesced
+ * CS_OP_READ per touched data peer concurrently (up to CP_PAR_READ_MAX per peer), zero extra copy from net->call.
+ * Self-contained so timed-out workers can detach cleanly without touching cold_obj or the caller's output buffer. */
+typedef struct par_batch par_batch;
+typedef struct par_item {
+    cp_job job;
+    par_batch *pb;
+    unsigned idx;
+} par_item;
+
+struct par_batch {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int refs;
+    unsigned n, left;
+    struct chunkpeer_net net;
+    int timeout_ms;
+    uint32_t volume;
+    uint64_t epoch;
+    uint8_t vuuid[16], oid[16];
+    unsigned pos[CHUNK_K_MAX];
+    uint32_t node[CHUNK_K_MAX];
+    uint64_t off[CHUNK_K_MAX];
+    uint32_t len[CHUNK_K_MAX];
+    uint32_t ncells[CHUNK_K_MAX];
+    uint8_t *data[CHUNK_K_MAX];
+    int st[CHUNK_K_MAX];
+    bool done[CHUNK_K_MAX];
+    par_item items[CHUNK_K_MAX];
+};
+
+static void par_unref_locked(par_batch *pb)
+{
+    bool last = --pb->refs == 0;
+    pthread_mutex_unlock(&pb->mu);
+    if (!last)
+        return;
+    for (unsigned i = 0; i < pb->n; i++)
+        free(pb->data[i]);
+    pthread_cond_destroy(&pb->cv);
+    pthread_mutex_destroy(&pb->mu);
+    free(pb);
+}
+
+static void par_item_run(void *arg)
+{
+    par_item *it = arg;
+    par_batch *pb = it->pb;
+    unsigned j = it->idx;
+    uint64_t t0 = cp_now_us();
+    struct cs_req r;
+    req_init(&r, CS_OP_READ, pb->volume, pb->epoch, pb->vuuid, pb->oid, pb->pos[j]);
+    r.off = pb->off[j];
+    r.len = pb->len[j];
+    int32_t rc = 0;
+    uint8_t *b = NULL;
+    size_t bn = 0;
+    int trc = pb->net.call(pb->net.arg, pb->node[j], &r, pb->timeout_ms, &rc, &b, &bn);
+    int st = st_of(trc, rc);
+    if (st == CHUNK_ST_OK && bn != pb->len[j])
+        st = CHUNK_ST_IOERR;
+    if (st == CHUNK_ST_OK) {
+        /* Only feed single-cell RPC latency into the single-cell p99 / hedge timer. */
+        if (pb->ncells[j] == 1) {
+            uint64_t dt = cp_now_us() - t0;
+            cp_peer_record_lat(pb->node[j], dt > UINT32_MAX ? UINT32_MAX : (uint32_t)dt);
+        }
+    } else {
+        free(b);
+        b = NULL;
+    }
+    pthread_mutex_lock(&pb->mu);
+    pb->data[j] = b;
+    pb->st[j] = st;
+    pb->done[j] = true;
+    if (--pb->left == 0)
+        pthread_cond_broadcast(&pb->cv);
+    par_unref_locked(pb);
+}
+
+static bool try_remote_read_parallel(const struct cold_obj *o, uint32_t lost_mask, uint64_t off, uint64_t len,
+                                     uint8_t *buf, unsigned flags, uint32_t *tmo_recorded_out)
+{
+    *tmo_recorded_out = 0;
+    unsigned k = o->g.k;
+    if (len == 0 || k < 2 || o->g.cell == 0 || !o->rec || off > o->g.len || len > o->g.len - off)
+        return false;
+    uint64_t c0 = off / o->g.cell, c1 = (off + len - 1) / o->g.cell;
+    if (c1 <= c0)
+        return false;
+    bool raw = (flags & CHUNK_RR_RAW) != 0;
+    uint64_t s0 = c0 / k, s1 = c1 / k;
+
+    unsigned pos_list[CHUNK_K_MAX], ntouched = 0;
+    for (unsigned p = 0; p < k; p++) {
+        uint64_t fs = (s0 * k + p < c0) ? (s0 + 1) : s0;
+        uint64_t ls;
+        if (s1 * k + p > c1) {
+            if (s1 == 0)
+                continue;
+            ls = s1 - 1;
+        } else {
+            ls = s1;
+        }
+        if (fs > ls)
+            continue;
+        if (p >= o->npos || o->st[p] != CHUNK_ST_OK || o->avoided[p] || (p < 32u && (lost_mask & (1u << p))))
+            return false;
+        if (o->positions != 0 && !(o->positions & (1u << p)))
+            return false;
+        if (cp_peer_is_avoid(o->node[p], false))
+            return false;
+        if (o->node_state && o->node_state(o->node_state_arg, o->node[p]) != CP_NODE_UP)
+            return false;
+        pos_list[ntouched++] = p;
+    }
+    if (ntouched < 2)
+        return false;
+
+    uint64_t max_stripes = CP_PAR_READ_MAX / o->g.cell;
+    if (max_stripes == 0)
+        max_stripes = 1;
+
+    for (uint64_t sb = s0; sb <= s1; sb += max_stripes) {
+        uint64_t se = sb + max_stripes - 1;
+        if (se > s1)
+            se = s1;
+
+        unsigned nb = 0;
+        unsigned bpos[CHUNK_K_MAX];
+        uint64_t bfs[CHUNK_K_MAX], bls[CHUNK_K_MAX], boff[CHUNK_K_MAX], blen[CHUNK_K_MAX];
+        for (unsigned j = 0; j < ntouched; j++) {
+            unsigned p = pos_list[j];
+            uint64_t fs = (sb * k + p < c0) ? (sb + 1) : sb;
+            uint64_t ls;
+            if (se * k + p > c1) {
+                if (se == 0)
+                    continue;
+                ls = se - 1;
+            } else {
+                ls = se;
+            }
+            if (fs > ls)
+                continue;
+            uint64_t first_c = fs * k + p, last_c = ls * k + p;
+            uint64_t first_cs = first_c * o->g.cell;
+            uint64_t last_cs = last_c * o->g.cell, last_cl = chunk_cell_len(&o->g, last_c);
+            uint64_t first_trim = (raw && off > first_cs) ? (off - first_cs) : 0;
+            uint64_t last_end = (raw && off + len < last_cs + last_cl) ? (off + len - last_cs) : last_cl;
+            uint64_t span_off = fs * (uint64_t)o->g.cell + first_trim;
+            uint64_t span_len = (ls - fs) * (uint64_t)o->g.cell + last_end - first_trim;
+            if (span_len == 0 || span_len > CS_READ_MAX)
+                return false;
+            bpos[nb] = p;
+            bfs[nb] = fs;
+            bls[nb] = ls;
+            boff[nb] = span_off;
+            blen[nb] = span_len;
+            nb++;
+        }
+        if (nb == 0)
+            continue;
+
+        par_batch *pb = calloc(1, sizeof *pb);
+        if (!pb)
+            return false;
+        pthread_mutex_init(&pb->mu, NULL);
+        tsdb_cond_init_mono(&pb->cv);
+        pb->refs = 1 + (int)nb;
+        pb->n = nb;
+        pb->left = nb;
+        pb->net = o->net;
+        pb->timeout_ms = o->timeout_ms;
+        pb->volume = o->volume;
+        pb->epoch = o->epoch;
+        memcpy(pb->vuuid, o->vuuid, 16);
+        memcpy(pb->oid, o->oid, 16);
+        uint32_t max_hms = 20, max_ncells = 1;
+        for (unsigned j = 0; j < nb; j++) {
+            unsigned p = bpos[j];
+            uint32_t hms = cp_peer_begin_read(o->node[p], false);
+            if (hms > max_hms)
+                max_hms = hms;
+            uint32_t nc = (uint32_t)(bls[j] - bfs[j] + 1);
+            if (nc > max_ncells)
+                max_ncells = nc;
+            pb->pos[j] = p;
+            pb->node[j] = o->node[p];
+            pb->off[j] = boff[j];
+            pb->len[j] = (uint32_t)blen[j];
+            pb->ncells[j] = nc;
+            pb->items[j] = (par_item){.job = {.fn = par_item_run, .arg = &pb->items[j]}, .pb = pb, .idx = j};
+        }
+
+        unsigned sub_fail = 0;
+        for (unsigned j = 0; j < nb; j++) {
+            if (pool_submit(&pb->items[j].job) != 0)
+                sub_fail++;
+        }
+        if (sub_fail > 0) {
+            pthread_mutex_lock(&pb->mu);
+            pb->refs -= (int)sub_fail;
+            pb->left -= sub_fail;
+            while (pb->left > 0)
+                pthread_cond_wait(&pb->cv, &pb->mu);
+            par_unref_locked(pb);
+            return false;
+        }
+
+        pthread_mutex_lock(&pb->mu);
+        uint64_t wait_ms = (uint64_t)max_hms * (uint64_t)max_ncells;
+        if (o->timeout_ms > 0 && wait_ms > (uint64_t)o->timeout_ms)
+            wait_ms = (uint64_t)o->timeout_ms;
+        struct timespec dl;
+        tsdb_cond_deadline_ms(&dl, (int)wait_ms);
+        while (pb->left > 0) {
+            if (pthread_cond_timedwait(&pb->cv, &pb->mu, &dl) == ETIMEDOUT)
+                break;
+        }
+        if (pb->left > 0) {
+            /* One or more peers exceeded the deadline: record timeouts toward read-avoid only for single-cell RPCs
+             * (so multi-cell coalesced reads on a busy healthy cluster do not falsely trip read-avoid), detach
+             * remaining workers cleanly, and fall back to per-stripe hedged reading without skipping any peer. */
+            uint32_t tnodes[CHUNK_K_MAX];
+            uint32_t tmask = 0;
+            unsigned nt = 0;
+            for (unsigned j = 0; j < nb; j++) {
+                if (!pb->done[j] && pb->ncells[j] == 1) {
+                    tnodes[nt++] = pb->node[j];
+                    if (pb->pos[j] < 32u)
+                        tmask |= 1u << pb->pos[j];
+                }
+            }
+            par_unref_locked(pb);
+            for (unsigned j = 0; j < nt; j++)
+                cp_peer_record_timeout(tnodes[j]);
+            *tmo_recorded_out = tmask;
+            return false;
+        }
+        bool ok = true;
+        for (unsigned j = 0; j < nb; j++)
+            if (pb->st[j] != CHUNK_ST_OK || !pb->data[j])
+                ok = false;
+        pthread_mutex_unlock(&pb->mu);
+
+        if (ok) {
+            for (unsigned j = 0; j < nb && ok; j++) {
+                unsigned p = bpos[j];
+                uint64_t base = chunk_sums_base(&o->g, p);
+                const uint8_t *src = pb->data[j];
+                uint64_t span_off = pb->off[j];
+                for (uint64_t s = bfs[j]; s <= bls[j]; s++) {
+                    uint64_t c = s * k + p;
+                    uint64_t cs = c * o->g.cell, cl = chunk_cell_len(&o->g, c);
+                    if (!raw) {
+                        const uint8_t *cellp = src + (size_t)((s - bfs[j]) * o->g.cell);
+                        if (chunkpeer_mutant != CP_MUT_NOSUMCMP && xxh64(cellp, (size_t)cl, 0) != o->rec[base + s]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    uint64_t a = off > cs ? off : cs;
+                    uint64_t b = off + len < cs + cl ? off + len : cs + cl;
+                    uint64_t chunk_off = s * (uint64_t)o->g.cell + (a - cs);
+                    memcpy(buf + (a - off), src + (size_t)(chunk_off - span_off), (size_t)(b - a));
+                }
+            }
+        }
+        pthread_mutex_lock(&pb->mu);
+        par_unref_locked(pb);
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
 static int p_obj_read(cold_obj *o, uint64_t off, uint64_t len, void *buf, unsigned flags, chunk_report *rep)
 {
     chunk_report local_rep;
@@ -2052,11 +2371,15 @@ static int p_obj_read(cold_obj *o, uint64_t off, uint64_t len, void *buf, unsign
         if (lost_cnt > 0 && lost_cnt + unw_cnt > o->g.m)
             return TSDB_ERR_IO;
     }
+    uint32_t tmo_recorded_mask = 0;
+    if (try_remote_read_parallel(o, lost_mask, off, len, buf, flags, &tmo_recorded_mask))
+        return 0;
     read_ctx rctx;
     memset(&rctx, 0, sizeof rctx);
     rctx.o = o;
     rctx.flags = flags;
     rctx.lost_mask = lost_mask;
+    rctx.tmo_recorded_mask = tmo_recorded_mask;
     if (len > 0 && o->g.cell > 0) {
         rctx.allow_hedge = true;
         rctx.c0 = off / o->g.cell;
@@ -2067,6 +2390,9 @@ static int p_obj_read(cold_obj *o, uint64_t off, uint64_t len, void *buf, unsign
         snprintf(src.name + 2 * i, sizeof src.name - 2 * (size_t)i, "%02x", o->oid[i]);
     int rc = chunk_read_range(&src, &o->g, o->rec, off, len, buf, flags, rep);
     if (rc == 0) {
+        for (unsigned p = 0; p < o->npos && p < 32u; p++)
+            if (rep->st[p] == CHUNK_ST_OK && (rctx.hedged_mask & (1u << p)))
+                rep->st[p] = CHUNK_ST_DOWN;
         unsigned attr = 0;
         if (rep->decoded_cells > 0) {
             for (unsigned p = 0; p < o->g.k; p++) {
@@ -2079,7 +2405,7 @@ static int p_obj_read(cold_obj *o, uint64_t off, uint64_t len, void *buf, unsign
                 unsigned rem = rep->decoded_cells - attr;
                 unsigned unattr[CHUNK_K_MAX], nun = 0;
                 for (unsigned p = 0; p < o->g.k; p++)
-                    if (rep->st[p] != CHUNK_ST_OK && rctx.failed_direct[p] == 0)
+                    if (rep->st[p] != CHUNK_ST_OK && rctx.failed_direct[p] == 0 && !(rctx.hedged_mask & (1u << p)))
                         unattr[nun++] = p;
                 if (nun == 0) {
                     for (unsigned p = 0; p < o->g.k; p++)

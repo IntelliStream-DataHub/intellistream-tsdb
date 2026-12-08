@@ -65,6 +65,7 @@ struct fake {
     atomic_uint read_delay_max[NM + 1];  /* 0: unlimited; >0: delay only the first max READs to node */
     atomic_uint read_delay_seen[NM + 1]; /* READs delayed so far on node */
     atomic_uint read_calls[NM + 1];      /* total CS_OP_READ calls received by node */
+    atomic_ullong read_bytes[NM + 1];    /* total CS_OP_READ bytes requested from node */
     atomic_int read_fail_stripe[NM + 1]; /* >=0: fail CS_OP_READ on this stripe index (cell_off / fail_cell) */
     atomic_int read_delay_stripe[NM + 1]; /* >=0: apply read_delay_ms only on this stripe index; <0: all stripes */
     atomic_uint fail_cell;               /* cell size used with read_fail_stripe / read_delay_stripe */
@@ -104,6 +105,7 @@ static int f_call(void *arg, uint32_t node, const struct cs_req *r, int tmo, int
     }
     if (r->op == CS_OP_READ) {
         atomic_fetch_add(&F.read_calls[node], 1);
+        atomic_fetch_add(&F.read_bytes[node], (unsigned long long)r->len);
         int fs = atomic_load(&F.read_fail_stripe[node]);
         uint32_t fc = atomic_load(&F.fail_cell);
         if (fs >= 0 && fc > 0 && r->off / fc == (uint64_t)fs)
@@ -1691,6 +1693,142 @@ static void test_filling_reads_and_release(void)
     cluster_down();
 }
 
+/* Parallel multi-peer remote read edge cases:
+ *  (a) multi-cell read strictly inside stripe 0 (s1 == 0 && p > c1: unsigned underflow regression),
+ *  (b) full multi-stripe read and CHUNK_RR_RAW flag,
+ *  (c) partial IOERR and silent byte rot -> parallel detects mismatch & falls back to parity decode bit-exact,
+ *  (d) > m slow-but-healthy peers exceeding parallel hedge timer -> fallback completes rc=0 (never UNAVAILABLE)
+ *      and records timeouts toward read-avoid. */
+static void test_parallel_read_edges(void)
+{
+    char dir[PATH_MAX];
+    cluster_up("parread", dir, sizeof dir);
+    void *ctx = make_ctx();
+    CHECK(ctx != NULL);
+    CHECK(coldops_peer.see_epoch(ctx, 5) == 0);
+    obj o;
+    obj_make(&o, (1u << 20) + 77, 9);
+    CHECK(put(ctx, &o, 5) == 0);
+
+    cold_obj *h = NULL;
+    CHECK(coldops_peer.obj_open(ctx, o.oid, &o.g, o.sums, &h) == 0);
+    uint8_t *got = malloc((size_t)o.g.len);
+    CHECK(got != NULL);
+    chunk_report rep;
+
+    /* (a) Multi-cell read strictly within stripe 0 (cells 0..2 on k=4 -> pos 3 untouched with s1 == 0).
+     *     Verify parallel coalesced path ran: exactly 1 READ per touched peer (1,2,3) and 0 on peer 4. */
+    for (int n = 1; n <= NM; n++) {
+        atomic_store(&F.read_calls[n], 0);
+        atomic_store(&F.read_bytes[n], 0);
+    }
+    size_t s0_len = (size_t)o.g.cell * 2 + 500;
+    CHECK(s0_len < (size_t)o.g.len);
+    memset(got, 0, (size_t)o.g.len);
+    CHECK(coldops_peer.obj_read(h, 0, s0_len, got, 0, &rep) == 0);
+    CHECK(memcmp(got, o.bytes, s0_len) == 0);
+    CHECK(atomic_load(&F.read_calls[1]) == 1 && atomic_load(&F.read_calls[2]) == 1 &&
+          atomic_load(&F.read_calls[3]) == 1 && atomic_load(&F.read_calls[4]) == 0);
+
+    /* (b) Multi-stripe unaligned read (16+ cells across 4 peers -> 1 coalesced READ per data peer). */
+    for (int n = 1; n <= NM; n++) {
+        atomic_store(&F.read_calls[n], 0);
+        atomic_store(&F.read_bytes[n], 0);
+    }
+    size_t mid_off = 123, mid_len = (size_t)o.g.len - 256;
+    memset(got, 0, (size_t)o.g.len);
+    CHECK(coldops_peer.obj_read(h, mid_off, mid_len, got, 0, &rep) == 0);
+    CHECK(memcmp(got, o.bytes + mid_off, mid_len) == 0);
+    CHECK(atomic_load(&F.read_calls[1]) == 1 && atomic_load(&F.read_calls[2]) == 1 &&
+          atomic_load(&F.read_calls[3]) == 1 && atomic_load(&F.read_calls[4]) == 1);
+
+    /* (b2) CHUNK_RR_RAW straddling a cell boundary (E11): 10 KiB read across cell 0 -> cell 1 must fetch
+     *      only 4096 B from peer 1 and 6144 B from peer 2 (exact 10 KiB total, never two whole cells!). */
+    for (int n = 1; n <= NM; n++) {
+        atomic_store(&F.read_calls[n], 0);
+        atomic_store(&F.read_bytes[n], 0);
+    }
+    size_t raw_off = (size_t)o.g.cell - 4096, raw_len = 10240;
+    memset(got, 0, (size_t)o.g.len);
+    CHECK(coldops_peer.obj_read(h, raw_off, raw_len, got, CHUNK_RR_RAW, &rep) == 0);
+    CHECK(memcmp(got, o.bytes + raw_off, raw_len) == 0);
+    CHECK(atomic_load(&F.read_calls[1]) == 1 && atomic_load(&F.read_calls[2]) == 1 &&
+          atomic_load(&F.read_calls[3]) == 0 && atomic_load(&F.read_calls[4]) == 0);
+    CHECK(atomic_load(&F.read_bytes[1]) == 4096 && atomic_load(&F.read_bytes[2]) == 6144);
+
+    /* (b3) Multi-stripe CHUNK_RR_RAW read (trimmed first & last cells, exact byte count). */
+    for (int n = 1; n <= NM; n++) {
+        atomic_store(&F.read_calls[n], 0);
+        atomic_store(&F.read_bytes[n], 0);
+    }
+    memset(got, 0, (size_t)o.g.len);
+    CHECK(coldops_peer.obj_read(h, mid_off, mid_len, got, CHUNK_RR_RAW, &rep) == 0);
+    CHECK(memcmp(got, o.bytes + mid_off, mid_len) == 0);
+    unsigned long long raw_tot = atomic_load(&F.read_bytes[1]) + atomic_load(&F.read_bytes[2]) +
+                                 atomic_load(&F.read_bytes[3]) + atomic_load(&F.read_bytes[4]);
+    CHECK(raw_tot == (unsigned long long)mid_len);
+
+    /* (c) Partial IOERR on peer 2 (pos 1) -> fallback decodes from parity bit-exact. */
+    atomic_store(&F.ioerr, 1u << 2);
+    memset(got, 0, (size_t)o.g.len);
+    CHECK(coldops_peer.obj_read(h, 0, o.g.len, got, 0, &rep) == 0);
+    CHECK(memcmp(got, o.bytes, (size_t)o.g.len) == 0);
+    atomic_store(&F.ioerr, 0);
+
+    /* (c2) Silent byte flip on peer 1 (pos 0) -> parallel xxh64 detects mismatch (unless nosumcmp) & falls back. */
+    atomic_store(&F.flip_byte, 1u << 1);
+    memset(got, 0, (size_t)o.g.len);
+    int r_rot = coldops_peer.obj_read(h, 0, o.g.len, got, 0, &rep);
+    CHECK(r_rot == 0 && memcmp(got, o.bytes, (size_t)o.g.len) == 0);
+    atomic_store(&F.flip_byte, 0);
+
+    /* (d) 3 (> m=2) slow-but-healthy data peers (nodes 1, 2, 3) delayed 45 ms (> 20 ms parallel deadline) on their
+     *     first RPC -> parallel read times out and falls back WITHOUT skipping those peers, so read succeeds rc=0! */
+    chunkpeer_hedge_reset();
+    for (int n = 1; n <= 3; n++) {
+        atomic_store(&F.read_calls[n], 0);
+        atomic_store(&F.read_delay_ms[n], 45);
+        atomic_store(&F.read_delay_max[n], 1);
+        atomic_store(&F.read_delay_seen[n], 0);
+    }
+    memset(got, 0, (size_t)o.g.len);
+    CHECK(coldops_peer.obj_read(h, 0, s0_len, got, 0, &rep) == 0);
+    CHECK(memcmp(got, o.bytes, s0_len) == 0);
+    chunkpeer_quiesce();
+    /* Each of peers 1..3 got 1 timed-out parallel RPC + 1 fallback RPC (proving fallback did not skip them). */
+    CHECK(atomic_load(&F.read_calls[1]) >= 2 && atomic_load(&F.read_calls[2]) >= 2 &&
+          atomic_load(&F.read_calls[3]) >= 2);
+    for (int n = 1; n <= 3; n++) {
+        atomic_store(&F.read_delay_ms[n], 0);
+        atomic_store(&F.read_delay_max[n], 0);
+    }
+
+    /* (e) Single-cell-per-peer parallel timeout records timeouts toward read-avoid (8 timeouts -> read_avoid=1). */
+    chunkpeer_hedge_reset();
+    atomic_store(&F.read_timeout, 1u << 1);
+    for (int iter = 0; iter < 8; iter++) {
+        atomic_store(&F.read_delay_ms[1], 35);
+        atomic_store(&F.read_delay_max[1], 1); /* only parallel RPC sleeps; fallback fails in 0 ms (no timeout) */
+        atomic_store(&F.read_delay_seen[1], 0);
+        memset(got, 0, (size_t)o.g.len);
+        CHECK(coldops_peer.obj_read(h, 0, s0_len, got, 0, &rep) == 0);
+        CHECK(memcmp(got, o.bytes, s0_len) == 0);
+        chunkpeer_quiesce();
+    }
+    atomic_store(&F.read_timeout, 0);
+    atomic_store(&F.read_delay_ms[1], 0);
+    atomic_store(&F.read_delay_max[1], 0);
+    struct chunkpeer_peer_stats st1;
+    CHECK(peer_stat(1, &st1) && st1.read_avoid == 1);
+    chunkpeer_hedge_reset();
+
+    coldops_peer.obj_close(h);
+    free(got);
+    obj_free(&o);
+    coldops_peer.ctx_free(ctx);
+    cluster_down();
+}
+
 int main(int argc, char **argv)
 {
     const char *base = "/tmp";
@@ -1712,6 +1850,7 @@ int main(int argc, char **argv)
         return 1;
     }
     test_put_read();
+    test_parallel_read_edges();
     test_parallel_put();
     test_degraded_put_read();
     test_filling_reads_and_release();

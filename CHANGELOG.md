@@ -20,6 +20,20 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **Wire-ZSTD and erasure-coded (EC) cluster performance optimizations (`client/tsdb_pack.[ch]`, `server/tsdbd.c`,
+  `server/peerlink.[ch]`, `server/fwd.c`, `server/chunksrv.c`, `server/chunkpeer.c`, `server/sfill.c`).**
+  - **Wire & forwarding ZSTD:** added `PL_SEND_NOCOMP` to stop double-compressing already-`TSDB_PACKED` forwarded client
+    inserts (`PL_KIND_FWD`) and incompressible EC chunk transfers (`PL_KIND_CHUNKR`, `PL_KIND_CHUNKB`, `CS_OP_READ`
+    replies); switched peerlink ZSTD level from `+1` to `-1`; added AVX2 32-value byte-plane transpose and SWAR varint
+    decode in `client/tsdb_pack.c` (preserving SSE2 fallback for `PORTABLE=1`; up to 2.50x faster reshape and 1.88x
+    faster unshape), deferred value unshaping on forwarded many-series batches in `tsdbd.c:insert_packed()`, and made
+    `inflate_acquire()`/`inflate_release()` lock-free on the uncontended fast path (+7.8% to +27.5% faster ZSTD ingest
+    on 20M-row `ec=4+2` cluster benchmarks; ZSTD `-1` exceeds raw ingest throughput at 4.22x wire reduction).
+  - **EC cluster hot paths:** enabled `PL_JOB_NO_RESUME` in `chunksrv_put_remote()` (unlocking 16-deep bulk pipelining
+    without per-put resume RTT), added concurrent coalesced multi-peer reads (`try_remote_read_parallel()`, capped at
+    512 KiB/peer) and zero-copy primary reads in `server/chunkpeer.c`, and batched `server/sfill.c` copy/decode RPCs up
+    to 512 KiB with 64 KiB pacing slices (up to 2.01x faster 1-node EC rebuild and +10–21% higher cold/degraded read
+    throughput on `ec=4+2`).
 - **Gateway cluster & disk health monitoring UI (`--metrics-ui` / `metrics.ui`).**
   - Cluster gateway nodes (`--cluster` with `--role both` or `--role compute`) can now opt in to `--metrics-ui`
     (`metrics.ui = true`, default `false`, requires `--metrics-port`; refused on standalone servers, `--witness`, and

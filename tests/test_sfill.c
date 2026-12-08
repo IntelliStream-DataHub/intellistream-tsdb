@@ -1021,6 +1021,58 @@ static void test_balance_yields_to_rebuild(void)
     chunk_be_close(be);
 }
 
+/* 11. Batched copy & batched RS decode (> SFILL_BATCH_BYTES = 512 KiB) with virtual zero tail cells
+ *     (total_data_cells not divisible by k): verifies RPC coalescing and bit-exact rebuilt chunks. */
+static void test_batched_copy_and_decode_virtual_tail(void)
+{
+    char dir[PATH_MAX];
+    chunk_backend *be = make_local_be("batchvt", dir, sizeof dir);
+    struct fake_src fs;
+    /* 4+2, cell=65536, 11 stripes with 4*10 + 2 = 42 data cells (+ 333B partial cell 41 -> pos 2,3 virtual in stripe 10).
+     * Chunk length per full position = 11 * 65536 = 720 KiB > 512 KiB (forces 2 batched rounds: 8 stripes + 3 stripes). */
+    fake_src_init(&fs, 11, 4, 6, /*prev=*/42, /*prev_up=*/true, be);
+    uint64_t obj_len = 65536ull * 41ull + 333ull;
+    fake_obj_build(&fs.objs[0], 50, 4, 2, 65536, obj_len, 2, 1, 0, 2026);
+    fs.nobjs = 1;
+
+    struct sfill_ops ops = make_ops(&fs);
+    struct sfill *sf = sfill_new_with_ops(&ops);
+
+    /* (a) Batched 1x copy from prev_node for pos 1 (11 real cells -> 2 batched read_cell RPCs, not 11). */
+    struct sfill_job_cfg c1 = {.volume = 11, .pos = 1, .stripe_version = 2, .prev_node = 42, .leader = 10,
+                               .ec_k = 4, .ec_m = 2, .margin = 1, .concurrency = 1};
+    CHECK(sfill_start(sf, &c1) == 0, "batchvt: start copy pos 1");
+    CHECK(wait_whole(sf, 11, 1, 10000, NULL), "batchvt: copy pos 1 whole");
+    verify_chunk_matches_orig(be, 11, 1, &fs.objs[0], "batchvt-copy");
+    CHECK(fs.read_calls_node[42] <= 3, "batchvt: expected batched copy RPCs <= 3, got %" PRIu64,
+          fs.read_calls_node[42]);
+
+    /* (b) Batched RS decode for parity pos 5 (prev_up=false): 11 stripes across 4 survivors, with virtual zero tail
+     *     cells at data positions 2 and 3 in stripe 10 -> 2 batched rounds x 4 survivors = 8 RPCs (not 44). */
+    fs.prev_up = false;
+    memset(fs.read_calls_pos, 0, sizeof fs.read_calls_pos);
+    struct sfill_job_cfg c2 = {.volume = 11, .pos = 5, .stripe_version = 2, .prev_node = 0, .leader = 10,
+                               .ec_k = 4, .ec_m = 2, .margin = 1, .concurrency = 1};
+    CHECK(sfill_start(sf, &c2) == 0, "batchvt: start decode pos 5");
+    CHECK(wait_whole(sf, 11, 5, 10000, NULL), "batchvt: decode pos 5 whole");
+    verify_chunk_matches_orig(be, 11, 5, &fs.objs[0], "batchvt-dec-p5");
+    uint64_t dec_rpcs = 0;
+    for (unsigned p = 0; p < 6; p++)
+        dec_rpcs += fs.read_calls_pos[p];
+    CHECK(dec_rpcs <= 12, "batchvt: expected batched decode RPCs <= 12 (vs 44 unbatched), got %" PRIu64, dec_rpcs);
+
+    /* (c) Batched RS decode for data pos 2 (10 real cells, 1 virtual tail cell -> 2 batched rounds). */
+    struct sfill_job_cfg c3 = {.volume = 11, .pos = 2, .stripe_version = 2, .prev_node = 0, .leader = 10,
+                               .ec_k = 4, .ec_m = 2, .margin = 1, .concurrency = 1};
+    CHECK(sfill_start(sf, &c3) == 0, "batchvt: start decode pos 2");
+    CHECK(wait_whole(sf, 11, 2, 10000, NULL), "batchvt: decode pos 2 whole");
+    verify_chunk_matches_orig(be, 11, 2, &fs.objs[0], "batchvt-dec-p2");
+
+    sfill_free(sf);
+    fake_src_free(&fs);
+    chunk_be_close(be);
+}
+
 int main(int argc, char **argv)
 {
     const char *scratch = NULL;
@@ -1062,6 +1114,7 @@ int main(int argc, char **argv)
     test_readback_verify_and_resume();
     test_version_change_mid_object();
     test_balance_yields_to_rebuild();
+    test_batched_copy_and_decode_virtual_tail();
 
     rm_tree(root_dir);
     if (fails > 0) {

@@ -23,6 +23,8 @@
  * back with neither held). plink_pause takes no lock (it may run under f->qmu).
  */
 #include "fwd.h"
+#include "fwdreq.h"
+#include "tsdb_protocol.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -820,8 +822,25 @@ int fwd_sendv(struct fwd *f, uint32_t peer, int kind, const void *hdr, size_t hn
     fwd_wire_head(h, frame_id);
     if (hn)
         memcpy(h + FWD_HDR, hdr, hn);
-    int rc = plink_sendv(l, 0, kind == PL_KIND_FWD ? FWD_T_REQ : FWDQ_T_REQ, h, FWD_HDR + hn, p, n, 0, 1, frame_id,
-                         deadline_ns);
+    unsigned pflags = 0;
+    if (kind == PL_KIND_FWD && p) {
+        if (hdr && hn == FWDR_ENV + FWDR_INNER && n >= TSDB_VALUES_HEADER + 4) {
+            const uint8_t *hbytes = hdr, *pb = p;
+            uint32_t magic = (uint32_t)hbytes[0] | ((uint32_t)hbytes[1] << 8) | ((uint32_t)hbytes[2] << 16) |
+                             ((uint32_t)hbytes[3] << 24);
+            if (magic == FWDR_MAGIC && hbytes[FWDR_ENV + 4] == TSDB_OP_INSERT_VALUES && (pb[5] & TSDB_PACKED))
+                pflags = PL_SEND_NOCOMP;
+        } else if (hn == 0 && n >= FWDR_ENV + FWDR_INNER + TSDB_VALUES_HEADER + 4) {
+            const uint8_t *pb = p;
+            uint32_t magic = (uint32_t)pb[0] | ((uint32_t)pb[1] << 8) | ((uint32_t)pb[2] << 16) |
+                             ((uint32_t)pb[3] << 24);
+            if (magic == FWDR_MAGIC && pb[FWDR_ENV + 4] == TSDB_OP_INSERT_VALUES &&
+                (pb[FWDR_ENV + FWDR_INNER + 5] & TSDB_PACKED))
+                pflags = PL_SEND_NOCOMP;
+        }
+    }
+    int rc = plink_sendv_flags(l, 0, kind == PL_KIND_FWD ? FWD_T_REQ : FWDQ_T_REQ, h, FWD_HDR + hn, p, n, 0, 1,
+                               frame_id, deadline_ns, pflags);
     if (rc != PL_OK) { /* nothing was queued and on_sent never runs: the entry is ours to remove */
         pthread_mutex_lock(&f->mu);
         struct ent **pp = ent_find(f, frame_id);

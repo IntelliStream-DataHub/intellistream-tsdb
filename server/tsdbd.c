@@ -661,33 +661,47 @@ static void req_free(req *r)
  * requests (so the server also reads less meanwhile) and waiting while the total would exceed the limit. One always
  * may when no other is decompressing, so this never waits on itself: the peak is the limit plus one insert. */
 static struct {
-    _Alignas(64) pthread_mutex_t lock;
-    size_t held, waiters;
+    _Alignas(64) atomic_size_t held;
+    atomic_size_t waiters;
+    pthread_mutex_t lock;
     pthread_cond_t cv;
 } inflate_st = {.lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 _Static_assert(sizeof(inflate_st) % 64 == 0, "inflate_st must fill whole cache lines");
 
 static void inflate_acquire(size_t n)
 {
-    pthread_mutex_lock(&inflate_st.lock);
-    while (inflate_st.held && atomic_load_explicit(&req_mem.held, memory_order_relaxed) + n > req_budget) {
-        inflate_st.waiters++;
-        pthread_cond_wait(&inflate_st.cv, &inflate_st.lock);
-        inflate_st.waiters--;
+    /* Lock-free uncontended fast path: CAS req_mem.held when no waiters are queued and adding n stays in budget. */
+    if (atomic_load_explicit(&inflate_st.waiters, memory_order_acquire) == 0) {
+        size_t r = atomic_load_explicit(&req_mem.held, memory_order_relaxed);
+        while (r <= req_budget && n <= req_budget - r) {
+            if (atomic_compare_exchange_weak_explicit(&req_mem.held, &r, r + n, memory_order_acq_rel,
+                                                      memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&inflate_st.held, n, memory_order_release);
+                return;
+            }
+        }
     }
-    inflate_st.held += n;
+    pthread_mutex_lock(&inflate_st.lock);
+    atomic_fetch_add_explicit(&inflate_st.waiters, 1, memory_order_seq_cst);
+    while (atomic_load_explicit(&inflate_st.held, memory_order_seq_cst) != 0 &&
+           atomic_load_explicit(&req_mem.held, memory_order_seq_cst) + n > req_budget) {
+        pthread_cond_wait(&inflate_st.cv, &inflate_st.lock);
+    }
+    atomic_fetch_sub_explicit(&inflate_st.waiters, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&inflate_st.held, n, memory_order_seq_cst);
     atomic_fetch_add_explicit(&req_mem.held, n, memory_order_relaxed);
     pthread_mutex_unlock(&inflate_st.lock);
 }
 
 static void inflate_release(size_t n)
 {
-    pthread_mutex_lock(&inflate_st.lock);
-    inflate_st.held -= n;
-    atomic_fetch_sub_explicit(&req_mem.held, n, memory_order_relaxed);
-    if (inflate_st.waiters)
+    atomic_fetch_sub_explicit(&req_mem.held, n, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&inflate_st.held, n, memory_order_seq_cst);
+    if (atomic_load_explicit(&inflate_st.waiters, memory_order_seq_cst) > 0) {
+        pthread_mutex_lock(&inflate_st.lock);
         pthread_cond_broadcast(&inflate_st.cv);
-    pthread_mutex_unlock(&inflate_st.lock);
+        pthread_mutex_unlock(&inflate_st.lock);
+    }
 }
 
 /* Per-worker reusable scratch: zstd decompression context and capped grow-only buffers for insert_packed, plus the
@@ -2064,21 +2078,30 @@ static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb
     size_t ts_need = (size_t)n * 8 + 8;
     size_t vals_need = (size_t)n * w + (size_t)n / 8 + 9; /* values, then the bitmap */
     size_t ser_need = many ? (size_t)n * 8 + 8 : 0;
+    bool defer_vals = many && cvol_active();
     bool raw_tmp = false, ts_tmp = false, vals_tmp = false, ser_tmp = false;
     uint8_t *raw = pack_buf_get(&ws->pack_raw, &ws->pack_raw_cap, raw_need, pack_keep.raw, &raw_tmp);
     int64_t *ts = pack_buf_get(&ws->pack_ts, &ws->pack_ts_cap, ts_need, pack_keep.arr, &ts_tmp);
-    uint8_t *vals = pack_buf_get(&ws->pack_vals, &ws->pack_vals_cap, vals_need, pack_keep.arr, &vals_tmp);
+    uint8_t *vals = defer_vals ? NULL : pack_buf_get(&ws->pack_vals, &ws->pack_vals_cap, vals_need, pack_keep.arr, &vals_tmp);
     tsdb_sid *series = many ? pack_buf_get(&ws->pack_series, &ws->pack_series_cap, ser_need, pack_keep.arr, &ser_tmp)
                             : NULL;
-    int rc = !raw || !ts || !vals || (many && !series) ? TSDB_ERR_NOMEM : 0;
+    int rc = !raw || !ts || (!defer_vals && !vals) || (many && !series) ? TSDB_ERR_NOMEM : 0;
     if (rc == 0) {
         if (!ws->dctx)
             ws->dctx = ZSTD_createDCtx();
         size_t got = ws->dctx ? ZSTD_decompressDCtx(ws->dctx, raw, raw_len, z, zlen)
                               : ZSTD_decompress(raw, raw_len, z, zlen);
-        uint8_t *bits = vals + (size_t)n * w;
-        if (ZSTD_isError(got) || got != raw_len ||
-            tsdb_pack_unshape(raw, raw_len, n, type, valid, many, ts, vals, bits, series) != 0) {
+        size_t vals_off = 0;
+        int urc;
+        if (ZSTD_isError(got) || got != raw_len) {
+            urc = -1;
+        } else if (defer_vals) {
+            urc = tsdb_pack_unshape_meta(raw, raw_len, n, type, valid, many, ts, series, &vals_off);
+        } else {
+            uint8_t *bits = vals + (size_t)n * w;
+            urc = tsdb_pack_unshape(raw, raw_len, n, type, valid, many, ts, vals, bits, series);
+        }
+        if (urc != 0) {
             rc = TSDB_ERR_INVALID;
         } else if (many && ((rc = route_ids(c, series, n, false)) != 0 || (rc = auth_ids(a, series, n, R_INSERT)) != 0)) {
             /* one row of a series the user may not insert into refuses the whole frame (A16) */
@@ -2087,15 +2110,25 @@ static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb
         } else if (n >= 16 && test_drop_insert_hit()) { /* the planted bug of TSDB_OP_INSERT's case, for packed frames */
 #endif
         } else {
-            tsdb_values col = {(tsdb_type)type, vals, valid ? bits : NULL};
-            uint16_t list[DOM_MAX_VOLS];
-            size_t nl = 0;
-            rc = many ? dom_enter_ids(series, n, list, &nl) : 0; /* a volume of a domain: handle() entered the one */
+            if (defer_vals) {
+                vals = pack_buf_get(&ws->pack_vals, &ws->pack_vals_cap, vals_need, pack_keep.arr, &vals_tmp);
+                if (!vals)
+                    rc = TSDB_ERR_NOMEM;
+                else
+                    tsdb_pack_unshape_values(raw, vals_off, n, type, valid, vals, vals + (size_t)n * w);
+            }
             if (rc == 0) {
-                rc = many ? tsdb_insert_values(db, series, ts, &col, n) : tsdb_insert_series_values(db, s, ts, &col, n);
-                dom_exit_all(list, nl);
-                if (rc == 0 && many)
-                    rc = cvol_full_after_admit_ids(series, n);
+                uint8_t *bits = vals + (size_t)n * w;
+                tsdb_values col = {(tsdb_type)type, vals, valid ? bits : NULL};
+                uint16_t list[DOM_MAX_VOLS];
+                size_t nl = 0;
+                rc = many ? dom_enter_ids(series, n, list, &nl) : 0; /* a volume of a domain: handle() entered the one */
+                if (rc == 0) {
+                    rc = many ? tsdb_insert_values(db, series, ts, &col, n) : tsdb_insert_series_values(db, s, ts, &col, n);
+                    dom_exit_all(list, nl);
+                    if (rc == 0 && many)
+                        rc = cvol_full_after_admit_ids(series, n);
+                }
             }
         }
     }

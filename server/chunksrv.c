@@ -2040,7 +2040,11 @@ struct rctx {
 static void reply_link(void *arg, const uint8_t *p, size_t n)
 {
     struct rctx *c = arg;
-    plink_send_gen(c->l, c->gen, CS_T_RESP, p, n, 1000); /* a lost answer is the requester's timeout */
+    if (!c->gen)
+        return; /* plink_send_gen refused gen == 0 so replies never cross a reconnected link */
+    /* CS_OP_READ replies carry incompressible granules / RS parity / hashes: skip peerlink ZSTD. */
+    unsigned flags = (n > 8 && p[8] == CS_OP_READ) ? PL_SEND_NOCOMP : 0;
+    plink_sendv_flags(c->l, c->gen, CS_T_RESP, NULL, 0, p, n, 1000, 0, 0, 0, flags);
 }
 
 static void reply_link_nowait(void *arg, const uint8_t *p, size_t n)
@@ -3031,7 +3035,7 @@ int chunksrv_put_remote(struct chunksrv *cs, uint32_t peer, const struct cs_put_
     }
     *ja = (struct jarg){.cs = cs, .pd = pd, .fd = dfd};
     struct pl_job job = {.file = rid, .fd = dfd, .base = base, .length = cs_put_total(m), .meta = meta,
-                         .meta_len = meta_len, .done = put_job_done, .arg = ja};
+                         .meta_len = meta_len, .flags = PL_JOB_NO_RESUME, .done = put_job_done, .arg = ja};
     if (plink_bulk_send(lb, &job) != PL_OK) {
         close(dfd);
         free(ja);

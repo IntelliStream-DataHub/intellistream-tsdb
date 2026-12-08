@@ -545,7 +545,7 @@ static void frame_user(struct buf *b, const struct fck *k, uint64_t *seq, ZSTD_C
             owned = 1;
         }
         if (z) {
-            size_t zn = zc ? ZSTD_compressCCtx(zc, z, bound, p, n, 1) : ZSTD_compress(z, bound, p, n, 1);
+            size_t zn = zc ? ZSTD_compressCCtx(zc, z, bound, p, n, -1) : ZSTD_compress(z, bound, p, n, -1);
             if (!ZSTD_isError(zn) && zn + 4 + n / 8 < n) {
                 uint8_t h[4] = {(uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24)};
                 frame_put(b, k, seq, type | 0x80, h, 4, z, zn, p, n);
@@ -673,7 +673,7 @@ int pl_reader_feed(struct pl_reader *r, const uint8_t *p, size_t n, int (*fn)(vo
 struct qf {
     struct qf *next;
     size_t n;
-    uint8_t type, tracked; /* tracked: on_sent is owed for it (plink_send_tracked) */
+    uint8_t type, tracked, nocomp; /* tracked: on_sent is owed for it (plink_send_tracked) */
     uint64_t token, deadline;
     uint8_t p[];
 };
@@ -896,7 +896,7 @@ size_t plink_queued(struct plink *l)
 }
 
 static int send_impl2(struct plink *l, uint64_t gen, uint8_t type, const void *hdr, size_t hn, const void *p,
-                      size_t n, int timeout_ms, int tracked, uint64_t token, uint64_t deadline)
+                      size_t n, int timeout_ms, int tracked, uint64_t token, uint64_t deadline, unsigned flags)
 {
     struct peerlink *pl = l->pl;
     if (type == 0 || type > PL_USER_TYPE_MAX || (!p && n) || (!hdr && hn))
@@ -909,6 +909,7 @@ static int send_impl2(struct plink *l, uint64_t gen, uint8_t type, const void *h
     f->next = NULL;
     f->type = type;
     f->tracked = (uint8_t)tracked;
+    f->nocomp = (uint8_t)((flags & PL_SEND_NOCOMP) != 0);
     f->token = token;
     f->deadline = tracked ? deadline : 0;
     if (hn)
@@ -985,7 +986,7 @@ static int send_impl2(struct plink *l, uint64_t gen, uint8_t type, const void *h
 
 static int send_impl(struct plink *l, uint64_t gen, uint8_t type, const void *p, size_t n, int timeout_ms)
 {
-    return send_impl2(l, gen, type, NULL, 0, p, n, timeout_ms, 0, 0, 0);
+    return send_impl2(l, gen, type, NULL, 0, p, n, timeout_ms, 0, 0, 0, 0);
 }
 
 int plink_send(struct plink *l, uint8_t type, const void *p, size_t n, int timeout_ms)
@@ -996,7 +997,13 @@ int plink_send(struct plink *l, uint8_t type, const void *p, size_t n, int timeo
 int plink_sendv(struct plink *l, uint64_t gen, uint8_t type, const void *hdr, size_t hn, const void *p, size_t n,
                 int timeout_ms, int tracked, uint64_t token, uint64_t deadline_ns)
 {
-    return send_impl2(l, gen, type, hdr, hn, p, n, timeout_ms, tracked, token, deadline_ns);
+    return send_impl2(l, gen, type, hdr, hn, p, n, timeout_ms, tracked, token, deadline_ns, 0);
+}
+
+int plink_sendv_flags(struct plink *l, uint64_t gen, uint8_t type, const void *hdr, size_t hn, const void *p, size_t n,
+                      int timeout_ms, int tracked, uint64_t token, uint64_t deadline_ns, unsigned flags)
+{
+    return send_impl2(l, gen, type, hdr, hn, p, n, timeout_ms, tracked, token, deadline_ns, flags);
 }
 
 void plink_reset(struct plink *l) { plink_reset_gen(l, 0); }
@@ -3562,7 +3569,9 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
                         continue;
                     }
                     size_t before = c.wb.len, pend0 = c.wb.len - c.wb.off;
-                    frame_user(&c.wb, &c.keys.out, &c.seq_out, c.zc, &c.zbuf, &c.zcap, l->kind != PL_KIND_BULK, f->type,
+                    int comp = !f->nocomp && l->kind != PL_KIND_BULK &&
+                               l->kind != PL_KIND_CHUNKB && l->kind != PL_KIND_CHUNKR;
+                    frame_user(&c.wb, &c.keys.out, &c.seq_out, c.zc, &c.zbuf, &c.zcap, comp, f->type,
                                f->p, f->n);
                     if (f->tracked) {
                         if (c.trk_n == c.trk_cap) {

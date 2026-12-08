@@ -820,7 +820,7 @@ static void test_pack_bit_exact(void)
 {
     static const unsigned types[] = {TSDB_BOOL, TSDB_FLOAT32, TSDB_STATE, TSDB_FLOAT64, TSDB_INT64};
     static const size_t sizes[] = {0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65,
-                                   1023, 1024, 1025, 2047, 2048, 2049, 4096, 4097};
+                                   511, 512, 513, 1023, 1024, 1025, 1027, 2047, 2048, 2049, 4096, 4097};
     uint64_t r = 0x9e3779b97f4a7c15ULL;
     for (size_t ti = 0; ti < sizeof types / sizeof types[0]; ti++) {
         unsigned type = types[ti];
@@ -884,12 +884,34 @@ static void test_pack_bit_exact(void)
                     if (many)
                         CHECK(memcmp(sv, sv2, n * sizeof *sv) == 0);
                 }
+                /* Verify split-phase unshape_meta + unshape_values matches full unshape bit-for-bit. */
+                memset(ts2, 0xaa, (n ? n : 1) * sizeof *ts2);
+                memset(v2, 0x55, n ? n * w : 1);
+                memset(bits2, 0xcc, vb ? vb : 1);
+                memset(sv2, 0x33, (n ? n : 1) * sizeof *sv2);
+                size_t vals_off = 0;
+                CHECK(tsdb_pack_unshape_meta(got, glen, n, type, valid, many, ts2, many ? sv2 : NULL, &vals_off) == 0);
+                if (n) {
+                    CHECK(memcmp(ts, ts2, n * sizeof *ts) == 0);
+                    if (many)
+                        CHECK(memcmp(sv, sv2, n * sizeof *sv) == 0);
+                }
+                tsdb_pack_unshape_values(got, vals_off, n, type, valid, v2, valid ? bits2 : NULL);
+                if (n) {
+                    CHECK(memcmp(v, v2, n * w) == 0);
+                    if (valid)
+                        CHECK(memcmp(bits, bits2, vb) == 0);
+                }
                 if (glen) {
                     CHECK(tsdb_pack_unshape(got, glen - 1, n, type, valid, many, ts2, v2, valid ? bits2 : NULL,
                                             many ? sv2 : NULL) != 0);
+                    CHECK(tsdb_pack_unshape_meta(got, glen - 1, n, type, valid, many, ts2, many ? sv2 : NULL,
+                                                 &vals_off) != 0);
                     got[glen] = 0;
                     CHECK(tsdb_pack_unshape(got, glen + 1, n, type, valid, many, ts2, v2, valid ? bits2 : NULL,
                                             many ? sv2 : NULL) != 0);
+                    CHECK(tsdb_pack_unshape_meta(got, glen + 1, n, type, valid, many, ts2, many ? sv2 : NULL,
+                                                 &vals_off) != 0);
                 }
             }
             free(ts);
@@ -904,6 +926,57 @@ static void test_pack_bit_exact(void)
             free(want);
         }
     }
+}
+
+/* SWAR varint decoder coverage: 8x1B fast path, 4x2B fast path, mixed lengths, tails 1..7,
+ * plus malformed (truncated, overlong >10B, 10th-byte overflow, non-canonical) inputs. */
+static void test_pack_varint_swar_edges(void)
+{
+    static const size_t lens[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 67};
+    for (size_t li = 0; li < sizeof lens / sizeof lens[0]; li++) {
+        size_t n = lens[li];
+        int64_t ts[67], ts2[67];
+        float v[67], v2[67];
+        uint8_t raw[67 * 16 + 64];
+        for (int pat = 0; pat < 3; pat++) {
+            for (size_t i = 0; i < n; i++) {
+                if (pat == 0)
+                    ts[i] = (int64_t)i * 10; /* 1-byte zigzag deltas (8x1B SWAR fast path) */
+                else if (pat == 1)
+                    ts[i] = 1000LL + (int64_t)i * 1000; /* 2-byte zigzag deltas (4x2B SWAR fast path) */
+                else
+                    ts[i] = (i % 5 == 0) ? (INT64_MAX - (int64_t)i * 777)
+                                         : (i % 3 == 0 ? -(int64_t)i * 500000 : (int64_t)i * 1000);
+                v[i] = (float)i * 1.25f;
+            }
+            size_t rl = tsdb_pack_reshape(n, TSDB_FLOAT32, ts, (const uint8_t *)v, NULL, NULL, raw);
+            CHECK(tsdb_pack_unshape(raw, rl, n, TSDB_FLOAT32, 0, 0, ts2, (uint8_t *)v2, NULL, NULL) == 0);
+            CHECK(memcmp(ts, ts2, n * sizeof ts[0]) == 0);
+            CHECK(memcmp(v, v2, n * sizeof v[0]) == 0);
+        }
+    }
+
+    int64_t out_ts[16];
+    uint8_t out_v[64];
+    /* Truncated varint: continuation bit set at EOF. */
+    uint8_t trunc_buf[8] = {0x80, 0x80, 0x80};
+    CHECK(tsdb_pack_unshape(trunc_buf, 3, 1, TSDB_FLOAT32, 0, 0, out_ts, out_v, NULL, NULL) != 0);
+    /* Overlong varint (>10 bytes with continuation bits). */
+    uint8_t overlong[20];
+    memset(overlong, 0x80, 11);
+    overlong[11] = 0x00;
+    memset(overlong + 12, 0, 4);
+    CHECK(tsdb_pack_unshape(overlong, 16, 1, TSDB_FLOAT32, 0, 0, out_ts, out_v, NULL, NULL) != 0);
+    /* 10th-byte overflow: 9 continuation bytes + 0x02 (bit 64 set, overflows uint64_t). */
+    uint8_t ovf10[14];
+    memset(ovf10, 0x80, 9);
+    ovf10[9] = 0x02;
+    memset(ovf10 + 10, 0, 4);
+    CHECK(tsdb_pack_unshape(ovf10, 14, 1, TSDB_FLOAT32, 0, 0, out_ts, out_v, NULL, NULL) != 0);
+    /* Non-canonical 2-byte encoding of 0 (0x80 0x00) followed by 4B float32 value decodes without UB. */
+    uint8_t noncanon[6] = {0x80, 0x00, 0, 0, 0, 0};
+    CHECK(tsdb_pack_unshape(noncanon, 6, 1, TSDB_FLOAT32, 0, 0, out_ts, out_v, NULL, NULL) == 0);
+    CHECK(out_ts[0] == 0);
 }
 
 /* One QUERY_MULTI QUERY_VALUES chunk of n int64 rows (ts[i] = val[i] = ts0 + i), with optional TSDB_VALID bitmap. */
@@ -1140,6 +1213,7 @@ int main(void)
 {
     th_watchdog("test_client", 1200);
     test_pack_bit_exact();
+    test_pack_varint_swar_edges();
     test_pack_wide_ids();
     test_wide_ids();
     test_timeout_breaks_connection();

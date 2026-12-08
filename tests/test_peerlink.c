@@ -2932,6 +2932,25 @@ static void test_chunk(void)
     struct pl_stats s0;
     peerlink_stats(d->pl, &s0);
     CHECK(s0.bytes_out < s0.raw_out); /* text frames on CHUNK: compressed */
+    /* PL_SEND_NOCOMP bypasses ZSTD compression even on a compressible link and delivers the payload verbatim. */
+    size_t nc_sz = 65536;
+    uint8_t *nc_buf = malloc(nc_sz);
+    CHECK(nc_buf != NULL);
+    gen_payload(4, nc_buf, nc_sz, 11);
+    CHECK(plink_sendv_flags(c, 0, 4, NULL, 0, nc_buf, nc_sz, 1000, 0, 0, 0, PL_SEND_NOCOMP) == PL_OK);
+    CHECK(WAIT_FOR(a->frames_in == 11, 3000));
+    CHECK(a->bad_frames == 0);
+    struct pl_stats s_nc;
+    peerlink_stats(d->pl, &s_nc);
+    CHECK(s_nc.bytes_out - s0.bytes_out >= nc_sz); /* sent uncompressed on the wire */
+    gen_payload(4, nc_buf, nc_sz, 12);
+    CHECK(plink_sendv_flags(c, 0, 4, NULL, 0, nc_buf, nc_sz, 1000, 0, 0, 0, 0) == PL_OK);
+    CHECK(WAIT_FOR(a->frames_in == 12, 3000));
+    CHECK(a->bad_frames == 0);
+    struct pl_stats s_cmp;
+    peerlink_stats(d->pl, &s_cmp);
+    CHECK(s_cmp.bytes_out - s_nc.bytes_out < nc_sz / 4); /* without PL_SEND_NOCOMP, same text compresses heavily */
+    free(nc_buf);
     /* a file of zeros on CHUNKB: compressed it would be a few KB on the wire */
     char src[600], dst[600];
     pathf(src, sizeof src, "chunkb-src");

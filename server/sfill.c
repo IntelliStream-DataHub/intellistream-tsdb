@@ -391,6 +391,23 @@ static int open_local_writer(chunk_backend *be, const chunk_ident *id, const str
 
 /* ------------------------------------------------------------------ 1x copy from prev_node */
 
+#define SFILL_BATCH_BYTES (512u << 10) /* coalesced read_cell batch size (<= CS_READ_MAX) */
+#define SFILL_PACE_SLICE (64u << 10)   /* pace_take_capped slice so low rebuild_mb_s is never burst-exceeded */
+
+static int sfill_pace_recv(struct sfill *sf, const struct sfill_task *t, uint64_t bytes)
+{
+    uint64_t rem = bytes;
+    while (rem > 0) {
+        if (task_cancelled(sf, t))
+            return SFILL_OBJ_CANCELLED;
+        uint64_t chunk = rem > SFILL_PACE_SLICE ? SFILL_PACE_SLICE : rem;
+        if (pace_take_capped(PACE_RECV, chunk, t->margin, SFILL_PACE_CAP_NS) == PACE_REFUSED)
+            return SFILL_OBJ_YIELD;
+        rem -= chunk;
+    }
+    return SFILL_OBJ_OK;
+}
+
 /* Attempts a 1x copy of position `pos` from `prev_node`, verifying every cell against obj->sums before writing.
  * Returns SFILL_OBJ_OK on verified durable copy, or non-zero to fall back to RS decode. */
 static int try_copy_from_prev(struct sfill *sf, struct sfill_task *t, chunk_backend *be,
@@ -403,7 +420,13 @@ static int try_copy_from_prev(struct sfill *sf, struct sfill_task *t, chunk_back
     if (ncells == 0 || base + ncells > obj->nsums)
         return SFILL_OBJ_FAILED;
 
-    uint8_t *buf = malloc(g->cell ? g->cell : 1);
+    uint64_t bcells = g->cell ? (SFILL_BATCH_BYTES / g->cell) : 1;
+    if (bcells < 1)
+        bcells = 1;
+    if (bcells > ncells)
+        bcells = ncells;
+    size_t buf_cap = g->cell ? (size_t)(bcells * (uint64_t)g->cell) : 1;
+    uint8_t *buf = malloc(buf_cap);
     if (!buf)
         return SFILL_OBJ_FAILED;
 
@@ -417,35 +440,46 @@ static int try_copy_from_prev(struct sfill *sf, struct sfill_task *t, chunk_back
 
     int res = SFILL_OBJ_OK;
     uint64_t total_written = 0;
-    for (uint64_t c = 0; c < ncells; c++) {
+    for (uint64_t c0 = 0; c0 < ncells && res == SFILL_OBJ_OK; ) {
         if (task_cancelled(sf, t)) {
             res = SFILL_OBJ_CANCELLED;
             break;
         }
-        uint64_t clen = chunk_pos_cell_len(g, t->pos, c);
-        uint64_t coff = c * (uint64_t)g->cell;
-        if (pace_take_capped(PACE_RECV, clen, t->margin, SFILL_PACE_CAP_NS) == PACE_REFUSED) {
-            res = SFILL_OBJ_YIELD;
+        uint64_t take = ncells - c0 < bcells ? ncells - c0 : bcells;
+        uint64_t batch_len = 0;
+        for (uint64_t j = 0; j < take; j++)
+            batch_len += chunk_pos_cell_len(g, t->pos, c0 + j);
+        uint64_t coff = c0 * (uint64_t)g->cell;
+        int prc = sfill_pace_recv(sf, t, batch_len);
+        if (prc != SFILL_OBJ_OK) {
+            res = prc;
             break;
         }
         int stc = sf->ops.read_cell(sf->ops.arg, t->prev_node, t->volume, vol_epoch, t->vuuid, obj->oid, t->pos,
-                                    coff, buf, (size_t)clen);
+                                    coff, buf, (size_t)batch_len);
         if (stc != CHUNK_ST_OK) {
             res = SFILL_OBJ_FAILED;
             break;
         }
-        SF_STATN(sf, bytes_read, clen);
-        uint64_t want = obj->sums[base + c];
-        if (xxh64(buf, (size_t)clen, 0) != want) {
-            SF_STAT(sf, survivor_bad);
-            res = SFILL_OBJ_CORRUPT;
-            break;
+        SF_STATN(sf, bytes_read, batch_len);
+        size_t boff = 0;
+        for (uint64_t j = 0; j < take; j++) {
+            uint64_t c = c0 + j;
+            uint64_t clen = chunk_pos_cell_len(g, t->pos, c);
+            uint64_t want = obj->sums[base + c];
+            if (xxh64(buf + boff, (size_t)clen, 0) != want) {
+                SF_STAT(sf, survivor_bad);
+                res = SFILL_OBJ_CORRUPT;
+                break;
+            }
+            if (chunk_wr_cell(w, buf + boff, (size_t)clen, true, want) != 0) {
+                res = SFILL_OBJ_FAILED;
+                break;
+            }
+            boff += (size_t)clen;
+            total_written += clen;
         }
-        if (chunk_wr_cell(w, buf, (size_t)clen, true, want) != 0) {
-            res = SFILL_OBJ_FAILED;
-            break;
-        }
-        total_written += clen;
+        c0 += take;
     }
     free(buf);
 
@@ -506,14 +540,20 @@ static int decode_from_survivors(struct sfill *sf, struct sfill_task *t, chunk_b
     if (orc != 0)
         return SFILL_OBJ_UNAVAILABLE;
 
-    /* Allocate one cell-sized shard buffer per position (reused across all stripes of this object). */
+    /* Allocate batched stripe shard buffers per position (up to SFILL_BATCH_BYTES per survivor) to cut rebuild RPCs. */
+    uint64_t bstripes = g->cell ? (SFILL_BATCH_BYTES / g->cell) : 1;
+    if (bstripes < 1)
+        bstripes = 1;
+    if (bstripes > target_cells)
+        bstripes = target_cells;
     size_t cell_cap = g->cell ? (size_t)g->cell : 1;
-    uint8_t *shards[CHUNK_POS_MAX] = {NULL};
+    size_t batch_cap = (size_t)bstripes * cell_cap;
+    uint8_t *batch_bufs[CHUNK_POS_MAX] = {NULL};
     for (unsigned p = 0; p < npos; p++) {
-        shards[p] = malloc(cell_cap);
-        if (!shards[p]) {
+        batch_bufs[p] = malloc(p == t->pos ? cell_cap : batch_cap);
+        if (!batch_bufs[p]) {
             for (unsigned j = 0; j < p; j++)
-                free(shards[j]);
+                free(batch_bufs[j]);
             chunk_wr_abort(w);
             return SFILL_OBJ_FAILED;
         }
@@ -526,135 +566,271 @@ static int decode_from_survivors(struct sfill *sf, struct sfill_task *t, chunk_b
     int res = SFILL_OBJ_OK;
     uint64_t total_written = 0;
 
-    for (uint64_t s = 0; s < target_cells; s++) {
+    for (uint64_t s0 = 0; s0 < target_cells && res == SFILL_OBJ_OK; ) {
         if (task_cancelled(sf, t)) {
             res = SFILL_OBJ_CANCELLED;
             break;
         }
-        uint64_t Ls = chunk_stripe_len(g, s);
-        bool present[CHUNK_POS_MAX];
-        int sts[CHUNK_POS_MAX];
-        memset(present, 0, sizeof present);
-        memset(sts, 0, sizeof sts);
-        unsigned ngood = 0;
-        uint32_t pmask = 0;
-
-        for (unsigned p = 0; p < npos && ngood < k; p++) {
-            if (p == t->pos)
-                continue;
-            if (!pos_written(obj->positions, p)) {
-                sts[p] = CHUNK_ST_UNWRITTEN;
-                continue;
+        uint64_t take = target_cells - s0 < bstripes ? target_cells - s0 : bstripes;
+        /* Fast batched read when take > 1: read all `take` stripes from k healthy survivors in 1 RPC per survivor. */
+        bool batch_done = false;
+        if (take > 1) {
+            bool bpres[CHUNK_POS_MAX] = {false};
+            uint32_t bpmask = 0;
+            unsigned bngood = 0;
+            for (unsigned p = 0; p < npos && bngood < k && res == SFILL_OBJ_OK; p++) {
+                if (task_cancelled(sf, t)) {
+                    res = SFILL_OBJ_CANCELLED;
+                    break;
+                }
+                if (p == t->pos || !pos_written(obj->positions, p))
+                    continue;
+                uint64_t last_real = s0 + take - 1;
+                bool has_real = true;
+                if (p < k) {
+                    while (last_real >= s0 && last_real * (uint64_t)k + p >= total_data_cells) {
+                        if (last_real == 0) { has_real = false; break; }
+                        last_real--;
+                    }
+                    if (last_real < s0)
+                        has_real = false;
+                }
+                if (has_real) {
+                    uint64_t rlen = 0;
+                    for (uint64_t s = s0; s <= last_real; s++)
+                        rlen += chunk_pos_cell_len(g, p, s);
+                    int prc = sfill_pace_recv(sf, t, rlen);
+                    if (prc != SFILL_OBJ_OK) {
+                        res = prc;
+                        break;
+                    }
+                    int r = sf->ops.read_cell(sf->ops.arg, stripe[p], t->volume, vol_epoch, t->vuuid, obj->oid, p,
+                                              s0 * (uint64_t)g->cell, batch_bufs[p], (size_t)rlen);
+                    if (r != CHUNK_ST_OK)
+                        continue;
+                    SF_STATN(sf, bytes_read, rlen);
+                }
+                uint64_t sbase = chunk_sums_base(g, p);
+                bool all_ok = true;
+                for (uint64_t s = s0; s < s0 + take; s++) {
+                    uint8_t *cp = batch_bufs[p] + (size_t)((s - s0) * cell_cap);
+                    uint64_t Ls = chunk_stripe_len(g, s);
+                    if (p < k && s * (uint64_t)k + p >= total_data_cells) {
+                        memset(cp, 0, (size_t)Ls);
+                        continue;
+                    }
+                    uint64_t clen = chunk_pos_cell_len(g, p, s);
+                    if (sbase + s >= obj->nsums) {
+                        all_ok = false;
+                        break;
+                    }
+                    if (mut != SFILL_MUT_SURVIVOR_TRUST && xxh64(cp, (size_t)clen, 0) != obj->sums[sbase + s]) {
+                        SF_STAT(sf, survivor_bad);
+                        all_ok = false;
+                        break;
+                    }
+                    if (clen < Ls)
+                        memset(cp + clen, 0, (size_t)(Ls - clen));
+                }
+                if (all_ok) {
+                    bpres[p] = true;
+                    bpmask |= 1u << p;
+                    bngood++;
+                }
             }
-            uint64_t cidx = p < k ? s * (uint64_t)k + p : 0;
-            if (p < k && cidx >= total_data_cells) {
-                /* Virtual zero cell beyond end of object (E7): no network read required. */
-                memset(shards[p], 0, (size_t)Ls);
-                present[p] = true;
-                pmask |= 1u << p;
-                ngood++;
-                continue;
-            }
-            uint64_t clen = chunk_pos_cell_len(g, p, s);
-            uint64_t coff = s * (uint64_t)g->cell;
-            if (pace_take_capped(PACE_RECV, clen, t->margin, SFILL_PACE_CAP_NS) == PACE_REFUSED) {
-                res = SFILL_OBJ_YIELD;
+            if (res == SFILL_OBJ_YIELD || res == SFILL_OBJ_CANCELLED)
                 break;
+            if (bngood < k && mut == SFILL_MUT_FEWERK && bngood > 0) {
+                for (unsigned p = 0; p < npos && bngood < k; p++) {
+                    if (p == t->pos || bpres[p])
+                        continue;
+                    memset(batch_bufs[p], 0, (size_t)take * cell_cap);
+                    bpres[p] = true;
+                    bpmask |= 1u << p;
+                    bngood++;
+                }
+                bypassed_rec_sums = true;
             }
-            int r = sf->ops.read_cell(sf->ops.arg, stripe[p], t->volume, vol_epoch, t->vuuid, obj->oid, p,
-                                      coff, shards[p], (size_t)clen);
-            if (r != CHUNK_ST_OK) {
-                sts[p] = r;
-                continue;
+            if (bngood == k) {
+                if (!plan || plan_mask != bpmask) {
+                    iso_rs_plan_free(plan);
+                    plan = iso_rs_plan_new(rs, bpres, data_only);
+                    if (!plan) {
+                        res = SFILL_OBJ_FAILED;
+                        break;
+                    }
+                    plan_mask = bpmask;
+                }
+                for (uint64_t s = s0; s < s0 + take; s++) {
+                    uint64_t Ls = chunk_stripe_len(g, s);
+                    uint8_t *sptr[CHUNK_POS_MAX] = {NULL};
+                    for (unsigned p = 0; p < npos; p++)
+                        sptr[p] = (p == t->pos) ? batch_bufs[p] : (batch_bufs[p] + (size_t)((s - s0) * cell_cap));
+                    iso_rs_plan_apply(plan, sptr, (size_t)Ls);
+                    uint64_t out_len = chunk_pos_cell_len(g, t->pos, s);
+                    uint64_t want_out = obj->sums[target_base + s];
+                    uint64_t got_out = xxh64(batch_bufs[t->pos], (size_t)out_len, 0);
+                    if (!bypassed_rec_sums && got_out != want_out) {
+                        char hex[33];
+                        chunk_oid_hex(obj->oid, hex);
+                        fprintf(stderr,
+                                "tsdbd: sfill: volume %" PRIu32 " pos %" PRIu32 " object %s stripe %" PRIu64
+                                ": rebuilt cell sum mismatch (got %016" PRIx64 ", want %016" PRIx64 "): refusing to write\n",
+                                t->volume, t->pos, hex, s, got_out, want_out);
+                        res = SFILL_OBJ_CORRUPT;
+                        break;
+                    }
+                    int wrc = bypassed_rec_sums ? chunk_wr_cell_trusted(w, batch_bufs[t->pos], (size_t)out_len, got_out)
+                                                : chunk_wr_cell(w, batch_bufs[t->pos], (size_t)out_len, true, want_out);
+                    if (wrc != 0) {
+                        res = SFILL_OBJ_FAILED;
+                        break;
+                    }
+                    total_written += out_len;
+                }
+                batch_done = true;
             }
-            SF_STATN(sf, bytes_read, clen);
-
-            uint64_t sbase = chunk_sums_base(g, p);
-            if (sbase + s >= obj->nsums) {
-                sts[p] = CHUNK_ST_DAMAGED;
-                continue;
-            }
-            uint64_t want_s = obj->sums[sbase + s];
-            if (mut != SFILL_MUT_SURVIVOR_TRUST && xxh64(shards[p], (size_t)clen, 0) != want_s) {
-                SF_STAT(sf, survivor_bad);
-                sts[p] = CHUNK_ST_DAMAGED;
-                continue;
-            }
-            if (clen < Ls)
-                memset(shards[p] + clen, 0, (size_t)(Ls - clen));
-            present[p] = true;
-            pmask |= 1u << p;
-            ngood++;
+        }
+        if (batch_done) {
+            s0 += take;
+            continue;
         }
 
-        if (res == SFILL_OBJ_CANCELLED || res == SFILL_OBJ_YIELD)
-            break;
-        if (ngood < k) {
-            if (mut == SFILL_MUT_FEWERK && ngood > 0) {
-                /* Planted mutant `fillfewerk`: fabricate zeros for missing survivors to reach k and decode anyway. */
-                for (unsigned p = 0; p < npos && ngood < k; p++) {
-                    if (p == t->pos || present[p])
-                        continue;
+        /* Single-stripe fallback (handles take == 1, mutants, or per-stripe heterogeneous survivor failures). */
+        uint8_t *shards[CHUNK_POS_MAX];
+        for (unsigned p = 0; p < npos; p++)
+            shards[p] = batch_bufs[p];
+        for (uint64_t s = s0; s < s0 + take && res == SFILL_OBJ_OK; s++) {
+            if (task_cancelled(sf, t)) {
+                res = SFILL_OBJ_CANCELLED;
+                break;
+            }
+            uint64_t Ls = chunk_stripe_len(g, s);
+            bool present[CHUNK_POS_MAX];
+            int sts[CHUNK_POS_MAX];
+            memset(present, 0, sizeof present);
+            memset(sts, 0, sizeof sts);
+            unsigned ngood = 0;
+            uint32_t pmask = 0;
+
+            for (unsigned p = 0; p < npos && ngood < k; p++) {
+                if (p == t->pos)
+                    continue;
+                if (!pos_written(obj->positions, p)) {
+                    sts[p] = CHUNK_ST_UNWRITTEN;
+                    continue;
+                }
+                uint64_t cidx = p < k ? s * (uint64_t)k + p : 0;
+                if (p < k && cidx >= total_data_cells) {
+                    /* Virtual zero cell beyond end of object (E7): no network read required. */
                     memset(shards[p], 0, (size_t)Ls);
                     present[p] = true;
                     pmask |= 1u << p;
                     ngood++;
+                    continue;
                 }
-                bypassed_rec_sums = true;
-            } else {
-                unsigned ndown = 0;
-                for (unsigned p = 0; p < npos; p++)
-                    if (p != t->pos && sts[p] == CHUNK_ST_DOWN)
-                        ndown++;
+                uint64_t clen = chunk_pos_cell_len(g, p, s);
+                uint64_t coff = s * (uint64_t)g->cell;
+                if (pace_take_capped(PACE_RECV, clen, t->margin, SFILL_PACE_CAP_NS) == PACE_REFUSED) {
+                    res = SFILL_OBJ_YIELD;
+                    break;
+                }
+                int r = sf->ops.read_cell(sf->ops.arg, stripe[p], t->volume, vol_epoch, t->vuuid, obj->oid, p,
+                                          coff, shards[p], (size_t)clen);
+                if (r != CHUNK_ST_OK) {
+                    sts[p] = r;
+                    continue;
+                }
+                SF_STATN(sf, bytes_read, clen);
+
+                uint64_t sbase = chunk_sums_base(g, p);
+                if (sbase + s >= obj->nsums) {
+                    sts[p] = CHUNK_ST_DAMAGED;
+                    continue;
+                }
+                uint64_t want_s = obj->sums[sbase + s];
+                if (mut != SFILL_MUT_SURVIVOR_TRUST && xxh64(shards[p], (size_t)clen, 0) != want_s) {
+                    SF_STAT(sf, survivor_bad);
+                    sts[p] = CHUNK_ST_DAMAGED;
+                    continue;
+                }
+                if (clen < Ls)
+                    memset(shards[p] + clen, 0, (size_t)(Ls - clen));
+                present[p] = true;
+                pmask |= 1u << p;
+                ngood++;
+            }
+
+            if (res == SFILL_OBJ_CANCELLED || res == SFILL_OBJ_YIELD)
+                break;
+            if (ngood < k) {
+                if (mut == SFILL_MUT_FEWERK && ngood > 0) {
+                    /* Planted mutant `fillfewerk`: fabricate zeros for missing survivors to reach k and decode anyway. */
+                    for (unsigned p = 0; p < npos && ngood < k; p++) {
+                        if (p == t->pos || present[p])
+                            continue;
+                        memset(shards[p], 0, (size_t)Ls);
+                        present[p] = true;
+                        pmask |= 1u << p;
+                        ngood++;
+                    }
+                    bypassed_rec_sums = true;
+                } else {
+                    unsigned ndown = 0;
+                    for (unsigned p = 0; p < npos; p++)
+                        if (p != t->pos && sts[p] == CHUNK_ST_DOWN)
+                            ndown++;
+                    char hex[33];
+                    chunk_oid_hex(obj->oid, hex);
+                    bool away = ngood + ndown >= k;
+                    fprintf(stderr,
+                            "tsdbd: sfill: volume %" PRIu32 " pos %" PRIu32 " object %s stripe %" PRIu64
+                            ": only %u of %u good survivors (%u down): %s\n",
+                            t->volume, t->pos, hex, s, ngood, k, ndown, away ? "unavailable" : "corrupt");
+                    res = away ? SFILL_OBJ_UNAVAILABLE : SFILL_OBJ_CORRUPT;
+                    break;
+                }
+            }
+
+            if (!plan || plan_mask != pmask) {
+                iso_rs_plan_free(plan);
+                plan = iso_rs_plan_new(rs, present, data_only);
+                if (!plan) {
+                    res = SFILL_OBJ_FAILED;
+                    break;
+                }
+                plan_mask = pmask;
+            }
+            iso_rs_plan_apply(plan, shards, (size_t)Ls);
+
+            uint64_t out_len = chunk_pos_cell_len(g, t->pos, s);
+            uint64_t want_out = obj->sums[target_base + s];
+            uint64_t got_out = xxh64(shards[t->pos], (size_t)out_len, 0);
+            if (!bypassed_rec_sums && got_out != want_out) {
                 char hex[33];
                 chunk_oid_hex(obj->oid, hex);
-                bool away = ngood + ndown >= k;
                 fprintf(stderr,
                         "tsdbd: sfill: volume %" PRIu32 " pos %" PRIu32 " object %s stripe %" PRIu64
-                        ": only %u of %u good survivors (%u down): %s\n",
-                        t->volume, t->pos, hex, s, ngood, k, ndown, away ? "unavailable" : "corrupt");
-                res = away ? SFILL_OBJ_UNAVAILABLE : SFILL_OBJ_CORRUPT;
+                        ": rebuilt cell sum mismatch (got %016" PRIx64 ", want %016" PRIx64 "): refusing to write\n",
+                        t->volume, t->pos, hex, s, got_out, want_out);
+                res = SFILL_OBJ_CORRUPT;
                 break;
             }
-        }
 
-        if (!plan || plan_mask != pmask) {
-            iso_rs_plan_free(plan);
-            plan = iso_rs_plan_new(rs, present, data_only);
-            if (!plan) {
+            int wrc = bypassed_rec_sums ? chunk_wr_cell_trusted(w, shards[t->pos], (size_t)out_len, got_out)
+                                        : chunk_wr_cell(w, shards[t->pos], (size_t)out_len, true, want_out);
+            if (wrc != 0) {
                 res = SFILL_OBJ_FAILED;
                 break;
             }
-            plan_mask = pmask;
+            total_written += out_len;
         }
-        iso_rs_plan_apply(plan, shards, (size_t)Ls);
-
-        uint64_t out_len = chunk_pos_cell_len(g, t->pos, s);
-        uint64_t want_out = obj->sums[target_base + s];
-        uint64_t got_out = xxh64(shards[t->pos], (size_t)out_len, 0);
-        if (!bypassed_rec_sums && got_out != want_out) {
-            char hex[33];
-            chunk_oid_hex(obj->oid, hex);
-            fprintf(stderr,
-                    "tsdbd: sfill: volume %" PRIu32 " pos %" PRIu32 " object %s stripe %" PRIu64
-                    ": rebuilt cell sum mismatch (got %016" PRIx64 ", want %016" PRIx64 "): refusing to write\n",
-                    t->volume, t->pos, hex, s, got_out, want_out);
-            res = SFILL_OBJ_CORRUPT;
-            break;
-        }
-
-        int wrc = bypassed_rec_sums ? chunk_wr_cell_trusted(w, shards[t->pos], (size_t)out_len, got_out)
-                                    : chunk_wr_cell(w, shards[t->pos], (size_t)out_len, true, want_out);
-        if (wrc != 0) {
-            res = SFILL_OBJ_FAILED;
-            break;
-        }
-        total_written += out_len;
+        s0 += take;
     }
 
     iso_rs_plan_free(plan);
     for (unsigned p = 0; p < npos; p++)
-        free(shards[p]);
+        free(batch_bufs[p]);
 
     if (res != SFILL_OBJ_OK) {
         chunk_wr_abort(w);
