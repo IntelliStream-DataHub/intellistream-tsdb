@@ -20,6 +20,19 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
 
+- **EC high-throughput scaling: uncapped default chunk puts, concurrent settles, disk-class store workers, and verified-FD cache (`src/settle.[ch]`, `src/eccold.c`, `src/ecpolicy.c`, `server/chunksrv*.[ch]`, `server/disks.[ch]`, `server/tsdbd.c`).**
+  - **Uncapped default `cluster.chunk.rate` (`--chunk-rate-mb-s`):** changed default from `256` MiB/s to `0`
+    (`PL_RATE_UNLIMITED`) so NVMe and 56–400GbE clusters are not artificially capped on `PL_KIND_CHUNKB` puts; explicit
+    positive `--chunk-rate-mb-s N` caps remain supported.
+  - **Concurrent settles per node (`ec.settle.workers` / `--ec-settle-workers`, default `4`, range `1..32`):** refactored
+    `src/settle.c` to run multiple concurrent settle workers per tier/node with per-engine active-worker draining on
+    stop, atomic part pinning, eager budget reservation, and thread-safe degraded-wait tracking (`3.7x–4.6x` higher
+    `ec=4+2` settle throughput on multi-partition NVMe runs).
+  - **Disk-class-scaled `chunksrv` workers & LRU verified-FD cache:** scaled per-store workers and queue budgets by disk
+    class (`:hdd` 2 / 2 MiB, `:ssd` 8 / 16 MiB, `:nvme` 16 / 16 MiB, legacy 4 / 4 MiB) and added a bounded refcounted
+    LRU cache (`CS_RDCACHE_CAP = 256`) of verified filesystem `chunk_rd` handles for `CS_OP_READ` (full header/footer/sums
+    check on miss per R6/E2; immediate generation-bumped invalidation on `DEL`/`DEL_REL`/`PUT` replace/store error/detach;
+    up to `2.6x–3.0x` higher 16-connection uncached cold EC read throughput on `ec=4+2`).
 - **Default wire compression switched from ZSTD `+1` to `-1` across all clients and the Pulsar sink.**
   - Updated `DEFAULT_COMPRESSION` / default client, cluster-client, spool, benchmark, and Pulsar sink compression
     levels from `1` to `-1` (`client/tsdb_client.c`, `client/tsdb_spool.c`, `client/rust`, `client/python`,

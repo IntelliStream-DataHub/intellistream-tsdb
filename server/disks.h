@@ -124,6 +124,8 @@ void disks_chunk_paths(const char **paths, int cap, int *n_out);
 /* Like disks_chunk_paths, also filling optional per-slot dedupe preference ranks `prefs[0..cap)` (capacity > fast >
  * draining) and initial `draining[0..cap)` flags (R13 r13-lmove; E50). */
 void disks_chunk_layout(const char **paths, int *prefs, bool *draining, int cap, int *n_out);
+/* Like disks_chunk_layout, also filling optional per-slot effective disk classes `classes[0..cap)` (DISK_CLASS_*). */
+void disks_chunk_layout_ex(const char **paths, int *prefs, bool *draining, int *classes, int cap, int *n_out);
 /* Mark a local disk's chunk store as draining (or clear it) at runtime (prepared for r13-dev's `disk out`/`disk class`)
  * and wake the local drain driver. Returns 0 on success, -1 if store_id is unknown or has no chunk store. */
 int disks_mark_draining(const uint8_t store_id[16], int draining);

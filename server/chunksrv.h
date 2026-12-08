@@ -161,6 +161,19 @@ struct chunksrv *chunksrv_open(const char *const *paths, int n, char *err, size_
  * flags (R13 r13-lmove: draining stores stay readable/deletable while new puts skip them). */
 struct chunksrv *chunksrv_open_ex(const char *const *paths, const int *prefs, const bool *draining, int n, char *err,
                                   size_t errlen);
+/* Set per-store disk classes (DISK_CLASS_*) before chunksrv_listen to scale per-store worker counts and queue bytes. */
+void chunksrv_set_store_classes(struct chunksrv *cs, const int *classes, int n);
+/* Actual worker count of store `store_idx`'s spool while listening (0 if out of range or not listening). */
+int chunksrv_spool_workers(const struct chunksrv *cs, int store_idx);
+/* Invalidate cached verified chunk_rd handles belonging to `store_idx` (or all stores when `store_idx < 0`). */
+void chunksrv_rdcache_invalidate_store(struct chunksrv *cs, int store_idx);
+/* Invalidate cached verified chunk_rd handle for a single chunk (e.g. after local chunk_move). */
+void chunksrv_rdcache_invalidate_chunk(struct chunksrv *cs, uint32_t volume, const uint8_t oid[16], uint16_t pos);
+/* Invalidate all cached verified chunk_rd handles for an object across positions (e.g. after local sfill/repair). */
+void chunksrv_rdcache_invalidate_obj(struct chunksrv *cs, uint32_t volume, const uint8_t oid[16]);
+/* Snapshot of the bounded LRU verified-FD read cache counters. */
+void chunksrv_rdcache_stats(const struct chunksrv *cs, uint64_t *hits, uint64_t *misses, uint64_t *evictions,
+                            size_t *entries);
 /* (close) false: a disk hangs, so its workers, the backend and the links were left running until the process ends. */
 bool chunksrv_close(struct chunksrv *cs); /* after chunksrv_unlisten */
 /* D11: every store that is open must name this cluster and node in its META; one that names another one, or none,
@@ -282,7 +295,7 @@ struct chunksrv_net_cfg {
     const uint8_t *secret;
     size_t secret_len;
     char advertise[128];
-    uint64_t rate;  /* bytes/s of this peerlink's puts, all links (0: PL_BULK_RATE_DEFAULT) */
+    uint64_t rate;  /* bytes/s of this peerlink's puts, all links (0: PL_RATE_UNLIMITED) */
     int workers;    /* 0: 4 */
     uint32_t dead_ms, ping_ms; /* 0: the peerlink's defaults */
 };
@@ -331,6 +344,7 @@ struct chunksrv_ec_cfg {
     uint32_t settle_keep_s;     /* E26: a settle's retired parts are kept this long (86,400) */
     uint32_t settle_force_s;    /* E5: a settle forces a flush of its rows after this long (3,600) */
     uint32_t settle_wait_max_s; /* E10: a settle waits this long for a whole stripe group, then goes degraded (7,200) */
+    uint32_t settle_workers;    /* concurrent background settle worker threads per tier (4; 1..32) */
     uint64_t cache_bytes;       /* the decoded-granule cache; 0: a tenth of the RAM */
 };
 extern struct chunksrv_ec_cfg g_ec_cfg;
@@ -343,6 +357,8 @@ extern struct chunksrv_ec_cfg g_ec_cfg;
 int chunksrv_cluster_start(const char *const *paths, int n, uint64_t rate, char *err, size_t errlen);
 int chunksrv_cluster_start_ex(const char *const *paths, const int *prefs, const bool *draining, int n, uint64_t rate,
                               char *err, size_t errlen);
+int chunksrv_cluster_start_ex2(const char *const *paths, const int *prefs, const bool *draining, const int *classes,
+                               int n, uint64_t rate, char *err, size_t errlen);
 void chunksrv_cluster_stop(void);         /* after cluster_stop: no socket is handed to the links any more */
 bool chunksrv_cluster_free(void); /* once tsdbd's workers are joined; as chunksrv_close */
 struct chunksrv *chunksrv_cluster(void);  /* NULL until it serves */

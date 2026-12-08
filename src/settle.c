@@ -79,10 +79,34 @@ atomic_uint_fast64_t ecpolicy_fill_samples;
 atomic_int settle_test_fail_at, settle_test_fail_skip;
 atomic_int settle_test_fail_rc;
 
+static atomic_uint settle_workers_opt = ECSETTLE_WORKERS_DEFAULT;
+
+void ecsettle_set_workers(unsigned n)
+{
+    if (n == 0)
+        n = ECSETTLE_WORKERS_DEFAULT;
+    if (n > ECSETTLE_WORKERS_MAX)
+        n = ECSETTLE_WORKERS_MAX;
+    atomic_store_explicit(&settle_workers_opt, n, memory_order_relaxed);
+}
+
+unsigned ecsettle_workers(void)
+{
+    unsigned n = atomic_load_explicit(&settle_workers_opt, memory_order_relaxed);
+    if (n == 0)
+        return ECSETTLE_WORKERS_DEFAULT;
+    return n > ECSETTLE_WORKERS_MAX ? ECSETTLE_WORKERS_MAX : n;
+}
+
 static __thread const char *settle_why;
+static __thread bool settle_deg_waiting;
 void settle_note_why(const char *why)
 {
     settle_why = why;
+}
+void settle_note_waiting(bool w)
+{
+    settle_deg_waiting = w;
 }
 int settle_mutant;
 
@@ -266,15 +290,23 @@ uint64_t settle_xxh64_pieces(const uint8_t *buf, const size_t *lens, size_t n)
 
 /* ------------------------------------------------------------ state */
 
+struct settle_warg {
+    struct ecsettle_tier *st;
+    unsigned wid;
+};
+
 struct ecsettle_tier {
     tier *t;
     pthread_mutex_t mu; /* a leaf: never held across a settle */
     pthread_cond_t cv;
-    pthread_t th;
-    bool has_th, stop;
+    pthread_t th[ECSETTLE_WORKERS_MAX];
+    struct settle_warg wargs[ECSETTLE_WORKERS_MAX];
+    unsigned nworkers;
+    bool stop;
     eng **engs;
     size_t neng, cap;
-    eng *cur; /* the engine the thread works on (ecsettle_eng_stop waits for it to change) */
+    size_t next_rr; /* round-robin cursor across engs[] */
+    uint32_t round_mask; /* protected by mu: bit wid set when worker wid finishes a full pass */
     atomic_uint_fast64_t settles_waiting; /* R15 D6: due settles deferred while < k'+m / not all stores UP */
 };
 
@@ -288,13 +320,15 @@ enum {
 
 struct ecsettle_eng {
     ecpolicy_state pol;
-    eccold_deg_wait deg;  /* R9 (E10): degraded-settle wait tracking (single settle thread per tier) */
-    atomic_bool stopping; /* ecsettle_eng_stop ran: a settle of this engine unwinds */
+    eccold_deg_wait deg;  /* R9 (E10): degraded-settle wait tracking (protected by deg.mu) */
+    unsigned active;      /* protected by tier->settle->mu: workers currently inside settle_engine(db) */
+    union { atomic_bool stopping; uint64_t stopping_word_; }; /* ecsettle_eng_stop ran: a settle of this engine unwinds */
     atomic_uint_fast32_t fill_pct;        /* R15 D6: last sampled volume fs used % (0..100) */
     atomic_int_fast64_t fill_sample_ms;   /* R15 D6: eng_mono_ms() of last fstatvfs sample (0: none yet) */
+    union { atomic_bool fill_sampled; uint64_t fill_sampled_word_; }; /* true once at least one sample stored fill_pct */
     atomic_uint_fast64_t settles_waiting; /* R15 D6: rounds with a due settle deferred (stores down or tier halted) */
-    union { atomic_bool is_waiting; uint64_t is_waiting_word_; };               /* R15 D6: gauge flag, true while most recent round had a waiting settle */
-    int wait_state;                       /* SETTLE_WAIT_* (settle thread only: log once per transition) */
+    union { atomic_bool is_waiting; uint64_t is_waiting_word_; }; /* R15 D6: gauge flag, true while most recent round had a waiting settle */
+    union { atomic_int wait_state; uint64_t wait_state_word_; };  /* SETTLE_WAIT_* (atomic_exchange: log once per transition) */
 };
 
 ecpolicy_state *ecpolicy_of(eng *db)
@@ -328,6 +362,7 @@ void ecpolicy_record_fill(eng *db, uint32_t pct, bool real_sample)
     if (pct > 100u)
         pct = 100u;
     atomic_store_explicit(&se->fill_pct, pct, memory_order_relaxed);
+    atomic_store_explicit(&se->fill_sampled, true, memory_order_release);
     if (real_sample) {
         int64_t mono = eng_mono_ms();
         atomic_store_explicit(&se->fill_sample_ms, mono ? mono : 1, memory_order_relaxed);
@@ -343,11 +378,16 @@ uint32_t ecpolicy_sample_fill(eng *db)
     if (ov >= 0) {
         uint32_t pct = (uint32_t)ov;
         atomic_store_explicit(&se->fill_pct, pct, memory_order_relaxed);
+        atomic_store_explicit(&se->fill_sampled, true, memory_order_release);
         return pct;
     }
     int64_t mono = eng_mono_ms();
     int64_t last = atomic_load_explicit(&se->fill_sample_ms, memory_order_relaxed);
     if (last != 0 && mono >= last && mono - last < ECPOLICY_FILL_SAMPLE_MS)
+        return atomic_load_explicit(&se->fill_pct, memory_order_relaxed);
+    int64_t stamp = mono ? mono : 1;
+    if (!atomic_compare_exchange_strong_explicit(&se->fill_sample_ms, &last, stamp, memory_order_acq_rel,
+                                                 memory_order_relaxed))
         return atomic_load_explicit(&se->fill_pct, memory_order_relaxed);
     uint32_t pct = atomic_load_explicit(&se->fill_pct, memory_order_relaxed);
     struct statvfs sv;
@@ -363,7 +403,7 @@ uint32_t ecpolicy_sample_fill(eng *db)
         atomic_fetch_add_explicit(&ecpolicy_fill_samples, 1, memory_order_relaxed);
     }
     atomic_store_explicit(&se->fill_pct, pct, memory_order_relaxed);
-    atomic_store_explicit(&se->fill_sample_ms, mono ? mono : 1, memory_order_relaxed);
+    atomic_store_explicit(&se->fill_sampled, true, memory_order_release);
     return pct;
 }
 
@@ -892,54 +932,75 @@ static bool listed_locked(eng *db, const part *p)
     return false;
 }
 
-int eng_settle(eng *db, int64_t partition, part **sel, size_t n, size_t *settled)
+static int eng_settle_ex(eng *db, int64_t partition, part **sel, size_t n, size_t *settled, bool pre_pinned)
 {
     mut_init();
     if (settled)
         *settled = 0;
     /* D1: R7 settles on one server only; R8 (D21) also on the leader of a cluster ec volume, through eccold_settle */
     bool cold = eccold_leader(db);
+    int early = 0;
     if (!db->tier || !db->ecstate || !db->ecstate->settle ||
         (!cold && (db->replica_req || db->cluster_req || eng_jr(db))))
-        return TSDB_ERR_INVALID;
-    if (db->opt.read_only || db->opt.follow)
-        return TSDB_ERR_READONLY;
-    if (eng_check(db))
-        return TSDB_ERR_IO;
-    if (!cold && !stores_ready_for_settle(db, NULL, NULL, NULL) && settle_mut() != SETTLE_MUT_SETTLEDEGRADED) {
+        early = TSDB_ERR_INVALID;
+    else if (db->opt.read_only || db->opt.follow)
+        early = TSDB_ERR_READONLY;
+    else if (eng_check(db))
+        early = TSDB_ERR_IO;
+    else if (!cold && !stores_ready_for_settle(db, NULL, NULL, NULL) && settle_mut() != SETTLE_MUT_SETTLEDEGRADED) {
         settle_note_why("a tier store is not UP");
-        return TSDB_ERR_UNAVAILABLE;
-    }
-    if (!tier_cold_writable(db) && settle_mut() != SETTLE_MUT_SETTLEDEGRADED) {
+        early = TSDB_ERR_UNAVAILABLE;
+    } else if (!tier_cold_writable(db) && settle_mut() != SETTLE_MUT_SETTLEDEGRADED) {
         settle_note_why("the cold backend is not writable");
-        return TSDB_ERR_UNAVAILABLE;
+        early = TSDB_ERR_UNAVAILABLE;
+    } else if (eng_stopping(db))
+        early = TSDB_ERR_STOPPED;
+    if (early) {
+        if (pre_pinned && n) {
+            pthread_mutex_lock(&db->lock);
+            for (size_t i = 0; i < n; i++)
+                sel[i]->settling = false;
+            pthread_mutex_unlock(&db->lock);
+        }
+        return early;
     }
-    if (eng_stopping(db))
-        return TSDB_ERR_STOPPED;
     part **pin = calloc(n ? n : 1, sizeof *pin), **ec = calloc(n ? n : 1, sizeof *ec);
     if (!pin || !ec) {
         free(pin);
         free(ec);
+        if (pre_pinned && n) {
+            pthread_mutex_lock(&db->lock);
+            for (size_t i = 0; i < n; i++)
+                sel[i]->settling = false;
+            pthread_mutex_unlock(&db->lock);
+        }
         return TSDB_ERR_NOMEM;
     }
     size_t np = 0;
     bool merges_held = atomic_load_explicit(&db->disk_full, memory_order_acquire) && !eng_disk_fill_merge_on();
     pthread_mutex_lock(&db->lock);
-    if (!partition_dropping(db, partition))
+    if (!partition_dropping(db, partition)) {
         for (size_t i = 0; i < n; i++) {
             part *p = sel[i];
             bool dup = false;
             for (size_t j = 0; j < np; j++)
                 dup |= pin[j] == p;
             /* a v8 part (hdr_len) is rewritten alone first (src/merge.c rewrite_alone); ec_index_write refuses it */
-            if (dup || p->partition != partition || p->merging || p->settling || p->dropped || part_is_ec(p) ||
-                atomic_load(&p->damaged) || p->ng == 0 || p->hdr_len != sizeof(part_header) || p->pending ||
-                (cold && p->level == 0 && !merges_held) || !listed_locked(db, p)) /* D18: level-0 only when merges held */
+            if (dup || p->partition != partition || p->merging || (!pre_pinned && p->settling) || p->dropped ||
+                part_is_ec(p) || atomic_load(&p->damaged) || p->ng == 0 || p->hdr_len != sizeof(part_header) ||
+                p->pending || (cold && p->level == 0 && !merges_held) || !listed_locked(db, p)) {
+                if (pre_pinned && !dup)
+                    p->settling = false;
                 continue;
+            }
             p->settling = true;
             part_ref(p);
             pin[np++] = p;
         }
+    } else if (pre_pinned) {
+        for (size_t i = 0; i < n; i++)
+            sel[i]->settling = false;
+    }
     pthread_mutex_unlock(&db->lock);
     int rc = np ? 0 : TSDB_ERR_NOTFOUND;
     size_t nec = 0;
@@ -1004,6 +1065,11 @@ unpin:
         atomic_fetch_add(&settle_failed, 1);
     }
     return rc;
+}
+
+int eng_settle(eng *db, int64_t partition, part **sel, size_t n, size_t *settled)
+{
+    return eng_settle_ex(db, partition, sel, n, settled, false);
 }
 
 /* ------------------------------------------------------------ R10 re-encode */
@@ -1358,8 +1424,7 @@ static void settle_mark_store_full(eng *db)
 {
     struct ecsettle_eng *se = db->ecstate ? db->ecstate->settle : NULL;
     if (se) {
-        if (se->wait_state != SETTLE_WAIT_FULL) {
-            se->wait_state = SETTLE_WAIT_FULL;
+        if (atomic_exchange_explicit(&se->wait_state, SETTLE_WAIT_FULL, memory_order_relaxed) != SETTLE_WAIT_FULL) {
             fprintf(stderr, "tsdb: %s: settle waiting: tier store above %u%% full\n", db->dir,
                     CHUNK_STORE_PUT_MAX_PCT);
         }
@@ -1368,6 +1433,16 @@ static void settle_mark_store_full(eng *db)
     }
     if (db->tier && db->tier->settle)
         atomic_fetch_add_explicit(&db->tier->settle->settles_waiting, 1, memory_order_relaxed);
+}
+
+static void settle_wake_siblings(eng *db)
+{
+    struct ecsettle_tier *st = db->tier ? db->tier->settle : NULL;
+    if (!st || st->nworkers <= 1)
+        return;
+    pthread_mutex_lock(&st->mu);
+    pthread_cond_broadcast(&st->cv);
+    pthread_mutex_unlock(&st->mu);
 }
 
 /* one settle or re-encode of db, if the policy has one due: whether it completed one */
@@ -1405,7 +1480,9 @@ static bool settle_engine(eng *db)
         const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
         if (cfg && cfg->from_tiers && ((cfg->tier_high_pct > 0 && !cfg->eager) || cfg->young_high_pct > 0)) {
             uint32_t pct = ecpolicy_sample_fill(db);
-            tierfill_update(db, pct);
+            struct ecsettle_eng *se_f = db->ecstate ? db->ecstate->settle : NULL;
+            if (se_f && atomic_load_explicit(&se_f->fill_sampled, memory_order_acquire))
+                tierfill_update(db, pct);
         }
         int n_up = 0, n_total = 0, n_need = 0;
         stores_ready = stores_ready_for_settle(db, &n_up, &n_total, &n_need);
@@ -1433,8 +1510,7 @@ static bool settle_engine(eng *db)
                 part_unref(sel64[i]);
             if (n > 0) {
                 if (se) {
-                    if (se->wait_state != want_state) {
-                        se->wait_state = want_state;
+                    if (atomic_exchange_explicit(&se->wait_state, want_state, memory_order_relaxed) != want_state) {
                         if (want_state == SETTLE_WAIT_STORES)
                             fprintf(stderr, "tsdb: %s: settle waiting: %d of %d tier stores UP (need %d)\n", db->dir,
                                     n_up, n_total, n_need);
@@ -1458,8 +1534,7 @@ static bool settle_engine(eng *db)
         }
         if (se) {
             atomic_store_explicit(&se->is_waiting, false, memory_order_relaxed);
-            if (se->wait_state != SETTLE_WAIT_NONE) {
-                se->wait_state = SETTLE_WAIT_NONE;
+            if (atomic_exchange_explicit(&se->wait_state, SETTLE_WAIT_NONE, memory_order_relaxed) != SETTLE_WAIT_NONE) {
                 if (n_total > 0)
                     fprintf(stderr, "tsdb: %s: settle resuming: %d of %d tier stores UP\n", db->dir, n_up, n_total);
                 else
@@ -1473,23 +1548,29 @@ static bool settle_engine(eng *db)
         part *rsel[MAX_MERGE_PARTS];
         size_t rn = ecpolicy_pick_reencode(db, now, &key, rsel, MAX_MERGE_PARTS);
         if (rn) {
-            int rc = eng_reencode_ex(db, key, rsel, rn, NULL, true);
-            if (rc == 0)
-                ecpolicy_reencoded(db, now);
-            else if (rc == CHUNK_ERR_FULL && settle_hit_store_cap(db))
-                settle_mark_store_full(db);
-            else if (rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INDETERMINATE) {
-                ecpolicy_reencode_failed(db, key, now);
-                fprintf(stderr, "tsdb: %s: settle: the re-encode of key %lld failed (%d): tried again in %lld s\n",
-                        db->dir, (long long)key, rc, (long long)(ECPOLICY_BACKOFF_MS / 1000));
+            if (!ecpolicy_eager_reencode_reserve(db, now)) {
+                for (size_t i = 0; i < rn; i++)
+                    part_unref(rsel[i]);
+            } else {
+                settle_wake_siblings(db);
+                int rc = eng_reencode_ex(db, key, rsel, rn, NULL, true);
+                ecpolicy_eager_reencode_done(db, now, rc == 0);
+                if (rc == CHUNK_ERR_FULL && settle_hit_store_cap(db))
+                    settle_mark_store_full(db);
+                else if (rc != 0 && rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INDETERMINATE) {
+                    ecpolicy_reencode_failed(db, key, now);
+                    fprintf(stderr, "tsdb: %s: settle: the re-encode of key %lld failed (%d): tried again in %lld s\n",
+                            db->dir, (long long)key, rc, (long long)(ECPOLICY_BACKOFF_MS / 1000));
+                }
+                if (db->ec_cluster) {
+                    uint32_t bk = 0;
+                    uint64_t bo = 0;
+                    ecpolicy_backlog(db, &bk, &bo);
+                    cluster_backlog_set(db->tier_vol, bk, bo);
+                }
+                if (rc != TSDB_ERR_NOTFOUND)
+                    return rc == 0;
             }
-            if (db->ec_cluster) {
-                uint32_t bk = 0;
-                uint64_t bo = 0;
-                ecpolicy_backlog(db, &bk, &bo);
-                cluster_backlog_set(db->tier_vol, bk, bo);
-            }
-            return rc == 0;
         }
     }
     /* a cluster leader settles whole keys (D21): as many parts as a marker may name, never the first 64 of a key */
@@ -1500,14 +1581,28 @@ static bool settle_engine(eng *db)
             return false;
         cap = MK_FILES_MAX;
     }
+    bool reserved = false;
     pthread_mutex_lock(&db->lock);
     size_t n = ecpolicy_pick_locked(db, now, &key, sel, cap);
+    if (n && !(reserved = ecpolicy_eager_reserve(db, now))) {
+        /* Eager per-minute cap reached by a concurrent worker. */
+    } else {
+        for (size_t i = 0; i < n; i++)
+            sel[i]->settling = true; /* claim immediately under db->lock so sibling workers pick the next due key */
+    }
     pthread_mutex_unlock(&db->lock);
-    eccold_deg_wait *dw = ecsettle_deg_wait(db);
-    if (dw)
-        atomic_store_explicit(&dw->waiting, false, memory_order_relaxed);
+    if (n && !reserved) {
+        for (size_t i = 0; i < n; i++)
+            part_unref(sel[i]);
+        if (sel != sel64)
+            free(sel);
+        return false;
+    }
+    if (n)
+        settle_wake_siblings(db);
+    settle_deg_waiting = false;
     settle_why = NULL;
-    int rc = n ? eng_settle(db, key, sel, n, NULL) : 0;
+    int rc = n ? eng_settle_ex(db, key, sel, n, NULL, true) : 0;
     for (size_t i = 0; i < n; i++)
         part_unref(sel[i]);
     if (sel != sel64)
@@ -1517,8 +1612,8 @@ static bool settle_engine(eng *db)
     /* the refusal's wait counts from its end, not from the round's start: a settle that took longer than the wait (a
      * slow store, a stripe wait) would otherwise be asked again at once */
     int64_t done = eng_now_ms(db);
+    ecpolicy_eager_done(db, now, rc == 0);
     if (rc == 0) {
-        ecpolicy_settled(db, now);
         ecpolicy_forget(db, key);
         if (!db->ec_cluster) {
             const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
@@ -1529,7 +1624,7 @@ static bool settle_engine(eng *db)
         settle_mark_store_full(db);
     } else if (rc != TSDB_ERR_STOPPED && rc != TSDB_ERR_NOTFOUND) {
         /* a degraded settle's wait (eccold.c) is no refusal: it logged once and the key is asked again next round */
-        if (!dw || !atomic_load_explicit(&dw->waiting, memory_order_relaxed)) {
+        if (!settle_deg_waiting) {
             /* a transient refusal is no fault of the key: seconds, then minutes, never the hour of a real failure */
             bool transient = ecpolicy_transient(rc) && settle_mut() != SETTLE_MUT_BACKOFFHOUR, again = false;
             int64_t wait = transient ? ecpolicy_settle_refused(db, key, done, rc, &again) : ECPOLICY_BACKOFF_MS;
@@ -1556,7 +1651,9 @@ static bool settle_engine(eng *db)
 
 static void *settle_main(void *arg)
 {
-    struct ecsettle_tier *st = arg;
+    struct settle_warg *wa = arg;
+    struct ecsettle_tier *st = wa->st;
+    unsigned wid = wa->wid;
     mut_init();
 #ifdef __linux__
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19); /* this thread only (D11) */
@@ -1564,16 +1661,32 @@ static void *settle_main(void *arg)
     pthread_mutex_lock(&st->mu);
     while (!st->stop) {
         bool any = false;
-        for (size_t i = 0; !st->stop && i < st->neng; i++) {
-            eng *db = st->engs[i];
-            st->cur = db;
+        size_t n = st->neng;
+        size_t start = n ? (st->next_rr++ % n) : 0;
+        for (size_t step = 0; !st->stop && step < n; step++) {
+            if (st->neng == 0)
+                break;
+            size_t idx = (start + step) % st->neng;
+            eng *db = st->engs[idx];
+            struct ecsettle_eng *se = db->ecstate ? db->ecstate->settle : NULL;
+            if (!se || atomic_load_explicit(&se->stopping, memory_order_acquire))
+                continue;
+            se->active++;
             pthread_mutex_unlock(&st->mu);
-            any |= settle_engine(db);
+            bool did = settle_engine(db);
             pthread_mutex_lock(&st->mu);
-            st->cur = NULL;
-            pthread_cond_broadcast(&st->cv);
+            se->active--;
+            if (se->active == 0)
+                pthread_cond_broadcast(&st->cv);
+            any |= did;
         }
-        atomic_fetch_add(&settle_rounds, 1);
+        if (wid < 32u)
+            st->round_mask |= 1u << wid;
+        uint32_t all_mask = st->nworkers >= 32u ? ~0u : ((1u << st->nworkers) - 1u);
+        if (all_mask && (st->round_mask & all_mask) == all_mask) {
+            st->round_mask = 0;
+            atomic_fetch_add(&settle_rounds, 1);
+        }
         if (any || st->stop)
             continue;
         tsdb_cond_timedwait_ms(&st->cv, &st->mu, atomic_load(&settle_poll_ms));
@@ -1584,14 +1697,15 @@ static void *settle_main(void *arg)
 
 static void tier_stop(struct ecsettle_tier *st)
 {
-    if (!st->has_th)
+    if (st->nworkers == 0)
         return;
     pthread_mutex_lock(&st->mu);
     st->stop = true;
     pthread_cond_broadcast(&st->cv);
     pthread_mutex_unlock(&st->mu);
-    pthread_join(st->th, NULL);
-    st->has_th = false;
+    for (unsigned i = 0; i < st->nworkers; i++)
+        pthread_join(st->th[i], NULL);
+    st->nworkers = 0;
 }
 
 int ecsettle_tier_open(struct tier *t)
@@ -1604,9 +1718,13 @@ int ecsettle_tier_open(struct tier *t)
     pthread_mutex_init(&st->mu, NULL);
     tsdb_cond_init_mono(&st->cv);
     t->settle = st;
-    if (tsdb_thread_create(&st->th, settle_main, st) != 0)
-        return TSDB_ERR_NOMEM;
-    st->has_th = true;
+    unsigned want = ecsettle_workers();
+    for (unsigned i = 0; i < want; i++) {
+        st->wargs[i] = (struct settle_warg){.st = st, .wid = i};
+        if (tsdb_thread_create(&st->th[i], settle_main, &st->wargs[i]) != 0)
+            return TSDB_ERR_NOMEM; /* tier_put -> ecsettle_tier_close joins st->nworkers */
+        st->nworkers = i + 1;
+    }
     return 0;
 }
 
@@ -1638,6 +1756,7 @@ int ecsettle_eng_open(eng *db)
     if (!e)
         return TSDB_ERR_NOMEM;
     pthread_mutex_init(&e->pol.pmu, NULL);
+    pthread_mutex_init(&e->deg.mu, NULL);
     db->ecstate->settle = e;
     eccold_mutant_init(); /* the TTL pass's planted bug (ttlsettling) before any settle ran */
     return 0;
@@ -1674,7 +1793,8 @@ void ecsettle_eng_stop(eng *db)
         cluster_backlog_set(db->tier_vol, 0, 0);
     if (!db->ecstate || !db->ecstate->settle)
         return;
-    atomic_store(&db->ecstate->settle->stopping, true);
+    struct ecsettle_eng *se = db->ecstate->settle;
+    atomic_store_explicit(&se->stopping, true, memory_order_release);
     struct ecsettle_tier *st = db->tier ? db->tier->settle : NULL;
     if (!st)
         return;
@@ -1685,7 +1805,7 @@ void ecsettle_eng_stop(eng *db)
             st->neng--;
             break;
         }
-    while (st->cur == db)
+    while (se->active > 0)
         pthread_cond_wait(&st->cv, &st->mu);
     pthread_mutex_unlock(&st->mu);
 }
@@ -1698,6 +1818,7 @@ void ecsettle_eng_close(eng *db)
     ecsettle_eng_stop(db);
     free(db->ecstate->settle->pol.seen);
     pthread_mutex_destroy(&db->ecstate->settle->pol.pmu);
+    pthread_mutex_destroy(&db->ecstate->settle->deg.mu);
     free(db->ecstate->settle);
     db->ecstate->settle = NULL;
 }

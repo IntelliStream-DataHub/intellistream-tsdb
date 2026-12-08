@@ -24,6 +24,7 @@
 
 #include "../include/tsdb.h"
 #include "../src/chunk_priv.h"
+#include "../src/disk.h"
 #include "../src/internal.h"
 #include "peerlink.h"
 
@@ -555,13 +556,51 @@ struct cs_lctx {
     struct cs_lctx *next;
 };
 
-/* Per-store worker pool (R13 r13-fault; E57, D16): two worker threads dedicated to one chunk store so a hung or slow
- * disk never starves other stores or the peerlink event loop. Bounded without pausing the shared PL_KIND_CHUNK link:
- * when a hung store's queue fills, excess requests for that store are answered UNAVAILABLE immediately on the link
- * thread while healthy stores keep serving at full speed. */
-#define CS_STORE_WORKERS 2
-#define CS_SPOOL_QUEUE_MAX 256u
-#define CS_SPOOL_QUEUE_BYTES (2u * 1024u * 1024u)
+/* Per-store worker pool (R13 r13-fault; E57, D16): worker threads dedicated to one chunk store so a hung or slow
+ * disk never starves other stores or the peerlink event loop. Worker count and queue byte budget scale by disk class:
+ *   :hdd  ->  2 workers,  2 MiB queue (prevents seek thrashing; preserves HDD hang isolation)
+ *   :ssd  ->  8 workers, 16 MiB queue
+ *   :nvme -> 16 workers, 16 MiB queue (unlocks NVMe queue depth for 56GbE-400GbE cold reads)
+ *   other ->  4 workers,  4 MiB queue (unknown/legacy directory stores)
+ * Bounded without pausing the shared PL_KIND_CHUNK link: when a hung store's queue fills, excess requests for that
+ * store are answered UNAVAILABLE immediately on the link thread while healthy stores keep serving at full speed. */
+#define CS_STORE_WORKERS_MAX     16
+#define CS_STORE_WORKERS_HDD     2
+#define CS_STORE_WORKERS_SSD     8
+#define CS_STORE_WORKERS_NVME    16
+#define CS_STORE_WORKERS_DEFAULT 4
+#define CS_SPOOL_QUEUE_MAX       256u
+#define CS_SPOOL_QUEUE_BYTES_HDD (2u * 1024u * 1024u)
+#define CS_SPOOL_QUEUE_BYTES_FAST (16u * 1024u * 1024u)
+#define CS_SPOOL_QUEUE_BYTES_DEF (4u * 1024u * 1024u)
+
+static int spool_workers_for_class(int cls)
+{
+    switch (cls) {
+    case DISK_CLASS_HDD:
+        return CS_STORE_WORKERS_HDD;
+    case DISK_CLASS_SSD:
+        return CS_STORE_WORKERS_SSD;
+    case DISK_CLASS_NVME:
+        return CS_STORE_WORKERS_NVME;
+    default:
+        return CS_STORE_WORKERS_DEFAULT;
+    }
+}
+
+static size_t spool_qbytes_for_class(int cls)
+{
+    switch (cls) {
+    case DISK_CLASS_HDD:
+        return CS_SPOOL_QUEUE_BYTES_HDD;
+    case DISK_CLASS_SSD:
+    case DISK_CLASS_NVME:
+        return CS_SPOOL_QUEUE_BYTES_FAST;
+    default:
+        return CS_SPOOL_QUEUE_BYTES_DEF;
+    }
+}
+
 struct cs_spool {
     struct chunksrv *cs;
     int store_idx;
@@ -570,14 +609,48 @@ struct cs_spool {
     struct cs_job *qh, *qt;
     size_t qlen;
     size_t qbytes;
-    pthread_t workers[CS_STORE_WORKERS];
+    size_t max_qbytes;
+    pthread_t workers[CS_STORE_WORKERS_MAX];
+    int target_workers;
     int nworkers;
+};
+
+/* Bounded LRU cache of verified filesystem chunk_rd handles for CS_OP_READ.
+ * Invariants (R6/E2):
+ *  - Cache miss executes the full chunk_be_rd_open_at() (header, size, footer magic/checksum, full sums hash).
+ *  - Raw-disk chunk_rd handles are never cached (filesystem chunks only).
+ *  - rdc_mu is strictly a leaf lock: NEVER held across open/fstat/pread/close (chunk_rd_close).
+ *  - Every hit checks live store state (UP/REPLACING) and chunk_store pointer identity so detached/replaced/failed
+ *    stores are evicted immediately.
+ *  - Every invalidation bumps rdc_gen under rdc_mu so a concurrent open racing a DEL/PUT never inserts a stale FD. */
+#define CS_RDCACHE_CAP     256u
+#define CS_RDCACHE_BUCKETS 512u /* power of 2 */
+
+struct cs_rd_ent {
+    uint32_t volume;
+    uint8_t vuuid[16];
+    uint8_t oid[16];
+    uint16_t pos;
+    int store_idx;
+    const chunk_store *store_ptr;
+    chunk_rd *rd;
+    uint32_t refs; /* 1 for table membership + 1 per active reader */
+    bool in_table;
+    struct cs_rd_ent *hnext;
+    struct cs_rd_ent *lprev, *lnext;
 };
 
 struct chunksrv {
     chunk_backend *be; /* NULL: no store on this member */
     int n;
     char **paths;
+    int *store_classes; /* optional DISK_CLASS_* per store (NULL: all DISK_CLASS_NONE) */
+    pthread_mutex_t rdc_mu;
+    struct cs_rd_ent *rdc_buckets[CS_RDCACHE_BUCKETS];
+    struct cs_rd_ent *rdc_head, *rdc_tail; /* head = MRU, tail = LRU */
+    size_t rdc_count;
+    uint64_t rdc_bgen[CS_RDCACHE_BUCKETS]; /* per-bucket invalidation generation */
+    uint64_t rdc_hits, rdc_misses, rdc_evictions;
     _Atomic(chunksrv_epoch_fn) src;
     _Atomic(void *) src_arg;
     _Atomic(chunksrv_objlist_fn) objlist;
@@ -681,6 +754,7 @@ struct chunksrv *chunksrv_open_ex(const char *const *paths, const int *prefs, co
     pthread_cond_init(&cs->rqcv, NULL);
     pthread_mutex_init(&cs->cmu, NULL);
     pthread_mutex_init(&cs->smu, NULL);
+    pthread_mutex_init(&cs->rdc_mu, NULL);
     cs->scrub_put_burst_conc = 2;
     cs->scrub_put_burst_bps = 16ull << 20;
     for (size_t i = 0; i < 64; i++)
@@ -721,6 +795,308 @@ struct chunksrv *chunksrv_open(const char *const *paths, int n, char *err, size_
     return chunksrv_open_ex(paths, NULL, NULL, n, err, errlen);
 }
 
+static size_t rdcache_hash(uint32_t volume, const uint8_t oid[16], uint16_t pos)
+{
+    uint64_t a, b;
+    memcpy(&a, oid, 8);
+    memcpy(&b, oid + 8, 8);
+    uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)volume << 16) ^ (uint64_t)pos;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (size_t)(h & (CS_RDCACHE_BUCKETS - 1u));
+}
+
+static void rdcache_lru_remove(struct chunksrv *cs, struct cs_rd_ent *e)
+{
+    if (e->lprev)
+        e->lprev->lnext = e->lnext;
+    else
+        cs->rdc_head = e->lnext;
+    if (e->lnext)
+        e->lnext->lprev = e->lprev;
+    else
+        cs->rdc_tail = e->lprev;
+    e->lprev = e->lnext = NULL;
+}
+
+static void rdcache_lru_push_head(struct chunksrv *cs, struct cs_rd_ent *e)
+{
+    e->lprev = NULL;
+    e->lnext = cs->rdc_head;
+    if (cs->rdc_head)
+        cs->rdc_head->lprev = e;
+    else
+        cs->rdc_tail = e;
+    cs->rdc_head = e;
+}
+
+/* Unlink e from hash + LRU under rdc_mu. Returns e if its refcount reached 0 (caller destroys outside lock). */
+static struct cs_rd_ent *rdcache_unlink_locked(struct chunksrv *cs, struct cs_rd_ent *e)
+{
+    if (!e->in_table)
+        return NULL;
+    size_t b = rdcache_hash(e->volume, e->oid, e->pos);
+    struct cs_rd_ent **pp = &cs->rdc_buckets[b];
+    while (*pp && *pp != e)
+        pp = &(*pp)->hnext;
+    if (*pp == e)
+        *pp = e->hnext;
+    e->hnext = NULL;
+    rdcache_lru_remove(cs, e);
+    e->in_table = false;
+    cs->rdc_count--;
+    if (--e->refs == 0)
+        return e;
+    return NULL;
+}
+
+static void rdcache_free_list(struct cs_rd_ent *list)
+{
+    while (list) {
+        struct cs_rd_ent *nx = list->hnext;
+        if (list->rd)
+            chunk_rd_close(list->rd);
+        free(list);
+        list = nx;
+    }
+}
+
+static void rdcache_unref(struct chunksrv *cs, struct cs_rd_ent *e)
+{
+    if (!e)
+        return;
+    bool drop = false;
+    pthread_mutex_lock(&cs->rdc_mu);
+    if (--e->refs == 0)
+        drop = true;
+    pthread_mutex_unlock(&cs->rdc_mu);
+    if (drop) {
+        if (e->rd)
+            chunk_rd_close(e->rd);
+        free(e);
+    }
+}
+
+static bool rdcache_store_live(const struct chunksrv *cs, int store_idx, const chunk_store *store_ptr)
+{
+    if (!cs->be || store_idx < 0 || !store_ptr)
+        return false;
+    int st = chunk_be_store_state(cs->be, store_idx);
+    if (st != CHUNK_STORE_UP && st != CHUNK_STORE_REPLACING)
+        return false;
+    return chunk_be_raw_store(cs->be, store_idx) == store_ptr;
+}
+
+static struct cs_rd_ent *rdcache_get(struct chunksrv *cs, const chunk_ident *id, int *store_out, uint64_t *gen_out)
+{
+    struct cs_rd_ent *to_free = NULL;
+    size_t b = rdcache_hash(id->volume, id->oid, (uint16_t)id->pos);
+    pthread_mutex_lock(&cs->rdc_mu);
+    for (struct cs_rd_ent *e = cs->rdc_buckets[b]; e; e = e->hnext) {
+        if (e->volume == id->volume && e->pos == (uint16_t)id->pos && memcmp(e->oid, id->oid, 16) == 0 &&
+            memcmp(e->vuuid, id->vuuid, 16) == 0) {
+            if (!rdcache_store_live(cs, e->store_idx, e->store_ptr)) {
+                to_free = rdcache_unlink_locked(cs, e);
+                cs->rdc_evictions++;
+                cs->rdc_misses++;
+                *gen_out = cs->rdc_bgen[b];
+                pthread_mutex_unlock(&cs->rdc_mu);
+                rdcache_free_list(to_free);
+                return NULL;
+            }
+            if (e != cs->rdc_head) {
+                rdcache_lru_remove(cs, e);
+                rdcache_lru_push_head(cs, e);
+            }
+            e->refs++;
+            cs->rdc_hits++;
+            if (store_out)
+                *store_out = e->store_idx;
+            pthread_mutex_unlock(&cs->rdc_mu);
+            return e;
+        }
+    }
+    cs->rdc_misses++;
+    *gen_out = cs->rdc_bgen[b];
+    pthread_mutex_unlock(&cs->rdc_mu);
+    return NULL;
+}
+
+/* Inserts verified filesystem `rd` if no invalidation occurred in its bucket since `open_gen`. On success transfers
+ * ownership of `rd` to the returned entry (with 1 caller ref, released via rdcache_unref). On NULL, caller owns `rd`. */
+static struct cs_rd_ent *rdcache_put(struct chunksrv *cs, const chunk_ident *id, int store_idx,
+                                     const chunk_store *store_ptr, chunk_rd *rd, uint64_t open_gen)
+{
+    struct cs_rd_ent *e = calloc(1, sizeof *e);
+    if (!e)
+        return NULL;
+    struct cs_rd_ent *to_free = NULL;
+    size_t b = rdcache_hash(id->volume, id->oid, (uint16_t)id->pos);
+    pthread_mutex_lock(&cs->rdc_mu);
+    if (cs->rdc_bgen[b] != open_gen || atomic_load_explicit(&cs->closing, memory_order_acquire) ||
+        !rdcache_store_live(cs, store_idx, store_ptr)) {
+        pthread_mutex_unlock(&cs->rdc_mu);
+        free(e);
+        return NULL;
+    }
+    for (struct cs_rd_ent *cur = cs->rdc_buckets[b]; cur; cur = cur->hnext) {
+        if (cur->volume == id->volume && cur->pos == (uint16_t)id->pos && memcmp(cur->oid, id->oid, 16) == 0 &&
+            memcmp(cur->vuuid, id->vuuid, 16) == 0) {
+            pthread_mutex_unlock(&cs->rdc_mu);
+            free(e);
+            return NULL;
+        }
+    }
+    e->volume = id->volume;
+    memcpy(e->vuuid, id->vuuid, 16);
+    memcpy(e->oid, id->oid, 16);
+    e->pos = (uint16_t)id->pos;
+    e->store_idx = store_idx;
+    e->store_ptr = store_ptr;
+    e->rd = rd;
+    e->refs = 2; /* 1 for table membership + 1 for caller */
+    e->in_table = true;
+    e->hnext = cs->rdc_buckets[b];
+    cs->rdc_buckets[b] = e;
+    rdcache_lru_push_head(cs, e);
+    cs->rdc_count++;
+    while (cs->rdc_count > CS_RDCACHE_CAP && cs->rdc_tail) {
+        struct cs_rd_ent *v = cs->rdc_tail;
+        struct cs_rd_ent *dead = rdcache_unlink_locked(cs, v);
+        cs->rdc_evictions++;
+        if (dead) {
+            dead->hnext = to_free;
+            to_free = dead;
+        }
+    }
+    pthread_mutex_unlock(&cs->rdc_mu);
+    rdcache_free_list(to_free);
+    return e;
+}
+
+static void rdcache_evict_chunk(struct chunksrv *cs, uint32_t volume, const uint8_t oid[16], uint16_t pos)
+{
+    if (!cs)
+        return;
+    struct cs_rd_ent *to_free = NULL;
+    size_t b = rdcache_hash(volume, oid, pos);
+    pthread_mutex_lock(&cs->rdc_mu);
+    cs->rdc_bgen[b]++;
+    struct cs_rd_ent *cur = cs->rdc_buckets[b];
+    while (cur) {
+        struct cs_rd_ent *nx = cur->hnext;
+        if (cur->volume == volume && cur->pos == pos && memcmp(cur->oid, oid, 16) == 0) {
+            struct cs_rd_ent *dead = rdcache_unlink_locked(cs, cur);
+            cs->rdc_evictions++;
+            if (dead) {
+                dead->hnext = to_free;
+                to_free = dead;
+            }
+        }
+        cur = nx;
+    }
+    pthread_mutex_unlock(&cs->rdc_mu);
+    rdcache_free_list(to_free);
+}
+
+static void rdcache_evict_entry(struct chunksrv *cs, struct cs_rd_ent *e)
+{
+    if (!e)
+        return;
+    struct cs_rd_ent *dead = NULL;
+    size_t b = rdcache_hash(e->volume, e->oid, e->pos);
+    pthread_mutex_lock(&cs->rdc_mu);
+    cs->rdc_bgen[b]++;
+    if (e->in_table) {
+        dead = rdcache_unlink_locked(cs, e);
+        cs->rdc_evictions++;
+    }
+    pthread_mutex_unlock(&cs->rdc_mu);
+    rdcache_free_list(dead);
+}
+
+static void rdcache_evict_store(struct chunksrv *cs, int store_idx)
+{
+    if (!cs)
+        return;
+    struct cs_rd_ent *to_free = NULL;
+    pthread_mutex_lock(&cs->rdc_mu);
+    for (size_t b = 0; b < CS_RDCACHE_BUCKETS; b++)
+        cs->rdc_bgen[b]++;
+    struct cs_rd_ent *cur = cs->rdc_head;
+    while (cur) {
+        struct cs_rd_ent *nx = cur->lnext;
+        if (store_idx < 0 || cur->store_idx == store_idx) {
+            struct cs_rd_ent *dead = rdcache_unlink_locked(cs, cur);
+            cs->rdc_evictions++;
+            if (dead) {
+                dead->hnext = to_free;
+                to_free = dead;
+            }
+        }
+        cur = nx;
+    }
+    pthread_mutex_unlock(&cs->rdc_mu);
+    rdcache_free_list(to_free);
+}
+
+void chunksrv_rdcache_invalidate_store(struct chunksrv *cs, int store_idx)
+{
+    rdcache_evict_store(cs, store_idx);
+}
+
+void chunksrv_rdcache_invalidate_chunk(struct chunksrv *cs, uint32_t volume, const uint8_t oid[16], uint16_t pos)
+{
+    rdcache_evict_chunk(cs, volume, oid, pos);
+}
+
+void chunksrv_rdcache_invalidate_obj(struct chunksrv *cs, uint32_t volume, const uint8_t oid[16])
+{
+    if (!cs)
+        return;
+    for (uint16_t p = 0; p < CHUNK_POS_MAX; p++)
+        rdcache_evict_chunk(cs, volume, oid, p);
+}
+
+void chunksrv_rdcache_stats(const struct chunksrv *cs, uint64_t *hits, uint64_t *misses, uint64_t *evictions,
+                            size_t *entries)
+{
+    if (!cs)
+        return;
+    pthread_mutex_lock(&((struct chunksrv *)cs)->rdc_mu);
+    if (hits)
+        *hits = cs->rdc_hits;
+    if (misses)
+        *misses = cs->rdc_misses;
+    if (evictions)
+        *evictions = cs->rdc_evictions;
+    if (entries)
+        *entries = cs->rdc_count;
+    pthread_mutex_unlock(&((struct chunksrv *)cs)->rdc_mu);
+}
+
+void chunksrv_set_store_classes(struct chunksrv *cs, const int *classes, int n)
+{
+    if (!cs || !classes || n <= 0 || cs->n <= 0 || cs->listening)
+        return;
+    int cnt = n < cs->n ? n : cs->n;
+    int *arr = calloc((size_t)cs->n, sizeof *arr);
+    if (!arr)
+        return;
+    for (int i = 0; i < cnt; i++)
+        arr[i] = classes[i];
+    free(cs->store_classes);
+    cs->store_classes = arr;
+}
+
+int chunksrv_spool_workers(const struct chunksrv *cs, int store_idx)
+{
+    if (!cs || !cs->listening || !cs->spools || store_idx < 0 || store_idx >= cs->nspools)
+        return 0;
+    return cs->spools[store_idx].nworkers;
+}
+
 bool chunksrv_close(struct chunksrv *cs)
 {
     if (!cs)
@@ -730,17 +1106,20 @@ bool chunksrv_close(struct chunksrv *cs)
         chunksrv_unlisten(cs);
     if (cs->leaked_stalled)
         return false; /* detached hung-disk workers still reference cs/be/pl until process exit */
+    rdcache_evict_store(cs, -1);
     if (cs->be)
         chunk_be_close(cs->be);
     for (int i = 0; cs->paths && i < cs->n; i++)
         free(cs->paths[i]);
     free(cs->paths);
+    free(cs->store_classes);
     pthread_mutex_destroy(&cs->qmu);
     pthread_cond_destroy(&cs->qcv);
     pthread_mutex_destroy(&cs->rqmu);
     pthread_cond_destroy(&cs->rqcv);
     pthread_mutex_destroy(&cs->cmu);
     pthread_mutex_destroy(&cs->smu);
+    pthread_mutex_destroy(&cs->rdc_mu);
     for (size_t i = 0; i < 64; i++)
         pthread_mutex_destroy(&cs->rel_mu[i]);
     free(cs);
@@ -1129,6 +1508,7 @@ static void cs_store_fault(struct chunksrv *cs, int store_idx, int rc)
             return;
     }
     (void)chunk_be_set_down(cs->be, store_idx, CHUNK_STORE_DOWN_IOERR);
+    rdcache_evict_store(cs, store_idx);
     chunksrv_store_fault_fn fn = atomic_load_explicit(&cs->store_fault, memory_order_acquire);
     if (fn)
         fn(atomic_load_explicit(&cs->store_fault_arg, memory_order_relaxed), store_idx, rc);
@@ -1314,7 +1694,19 @@ static void do_read(struct chunksrv *cs, int kind, const struct cs_req *r, cs_re
     ident_of(r, &id);
     chunk_rd *rd = NULL;
     int store_idx = -1;
-    int rc = chunk_be_rd_open_at(cs->be, &id, &rd, &store_idx);
+    uint64_t open_gen = 0;
+    struct cs_rd_ent *ent = rdcache_get(cs, &id, &store_idx, &open_gen);
+    int rc = 0;
+    if (ent) {
+        rd = ent->rd;
+    } else {
+        rc = chunk_be_rd_open_at(cs->be, &id, &rd, &store_idx);
+        if (rc == 0 && rd && !chunk_rd_is_raw(rd) && store_idx >= 0) {
+            const chunk_store *sptr = chunk_be_raw_store(cs->be, store_idx);
+            if (sptr)
+                ent = rdcache_put(cs, &id, store_idx, sptr, rd, open_gen);
+        }
+    }
     if (rc == 0) {
         const chunk_hdr *h = chunk_rd_hdr(rd);
         if (r->off > h->chunk_len || r->len > h->chunk_len - r->off)
@@ -1325,10 +1717,18 @@ static void do_read(struct chunksrv *cs, int kind, const struct cs_req *r, cs_re
         rc = TSDB_ERR_NOMEM;
     if (rc == 0) {
         rc = chunk_rd_read(rd, r->off, b + RESP_HDR, r->len);
-        if (rc == TSDB_ERR_IO && store_idx >= 0)
-            chunk_be_note_ioerr(cs->be, store_idx);
+        if (rc != 0) {
+            if (ent)
+                rdcache_evict_entry(cs, ent);
+            if (rc == TSDB_ERR_IO && store_idx >= 0) {
+                chunk_be_note_ioerr(cs->be, store_idx);
+                rdcache_evict_store(cs, store_idx);
+            }
+        }
     }
-    if (rd)
+    if (ent)
+        rdcache_unref(cs, ent);
+    else if (rd)
         chunk_rd_close(rd);
     if (kind == PL_KIND_CHUNKR)
         atomic_fetch_sub_explicit(&cs->scrub_pause_ext, 1, memory_order_relaxed);
@@ -1672,6 +2072,7 @@ static int chunksrv_handle_req(struct chunksrv *cs, int kind, uint32_t peer, con
             chunk_ident id;
             ident_of(r, &id);
             rc = chunk_be_del(cs->be, &id, act_epoch(cs, r->volume, r->epoch));
+            rdcache_evict_chunk(cs, r->volume, r->oid, r->pos);
             if (rc == CHUNK_ERR_FENCED)
                 STAT(cs, fenced);
             cs_report_failed(cs, was_up);
@@ -1697,6 +2098,7 @@ static int chunksrv_handle_req(struct chunksrv *cs, int kind, uint32_t peer, con
         chunk_ident id;
         ident_of(r, &id);
         rc = chunk_be_del(cs->be, &id, act_epoch(cs, r->volume, r->epoch));
+        rdcache_evict_chunk(cs, r->volume, r->oid, r->pos);
         if (rc == CHUNK_ERR_FENCED)
             STAT(cs, fenced);
         cs_report_failed(cs, was_up);
@@ -1962,6 +2364,7 @@ void chunksrv_put_end(struct cs_put *p, int status)
                 put_answer(p, 0);
             rc = chunk_wr_commit(p->w);
             p->w = NULL; /* commit releases the writer, whatever it returns */
+            rdcache_evict_chunk(p->cs, p->m.volume, p->m.oid, p->m.pos);
             if (rc == TSDB_ERR_IO || rc == CHUNK_ERR_FULL)
                 cs_store_fault(p->cs, p->store_idx, rc);
             if (rc == TSDB_ERR_NOTFOUND && (p->m.flags & CS_PUT_F_REPLACE)) {
@@ -2097,7 +2500,7 @@ static void *worker_main(void *arg)
 static int spool_push(struct cs_spool *sp, struct cs_job *j)
 {
     pthread_mutex_lock(&sp->mu);
-    if (sp->qlen >= CS_SPOOL_QUEUE_MAX || sp->qbytes >= CS_SPOOL_QUEUE_BYTES) {
+    if (sp->qlen >= CS_SPOOL_QUEUE_MAX || sp->qbytes >= sp->max_qbytes) {
         pthread_mutex_unlock(&sp->mu);
         return -1;
     }
@@ -2505,8 +2908,11 @@ int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
         return -1;
     }
     for (int s = 0; s < cs->nspools; s++) {
+        int cls = cs->store_classes ? cs->store_classes[s] : DISK_CLASS_NONE;
         cs->spools[s].cs = cs;
         cs->spools[s].store_idx = s;
+        cs->spools[s].target_workers = spool_workers_for_class(cls);
+        cs->spools[s].max_qbytes = spool_qbytes_for_class(cls);
         pthread_mutex_init(&cs->spools[s].mu, NULL);
         pthread_cond_init(&cs->spools[s].cv, NULL);
     }
@@ -2519,7 +2925,7 @@ int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
         if (pthread_create(&cs->rworkers[rstarted], NULL, rworker_main, cs) != 0)
             break;
     for (int s = 0; started == cs->nworkers && rstarted == cs->nrworkers && spools_ok && s < cs->nspools; s++) {
-        for (int w = 0; w < CS_STORE_WORKERS; w++) {
+        for (int w = 0; w < cs->spools[s].target_workers; w++) {
             if (pthread_create(&cs->spools[s].workers[w], NULL, spool_worker_main, &cs->spools[s]) != 0) {
                 spools_ok = false;
                 break;
@@ -2529,7 +2935,8 @@ int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
     }
     struct pl_cfg pc = {.secret = cfg->secret, .secret_len = cfg->secret_len, .arg = cs, .on_link = on_link_chunk,
                         .on_frame = on_frame, .bulk = {.open = b_open, .data = b_data, .end = b_end},
-                        .bulk_rate = cfg->rate, .dead_ms = cfg->dead_ms, .ping_ms = cfg->ping_ms};
+                        .bulk_rate = cfg->rate ? cfg->rate : PL_RATE_UNLIMITED,
+                        .dead_ms = cfg->dead_ms, .ping_ms = cfg->ping_ms};
     pc.self.id = cfg->self_id;
     memcpy(pc.self.uuid, cfg->uuid, 16);
     memcpy(pc.self.ident, cfg->ident, 16);
@@ -2551,7 +2958,7 @@ struct peerlink *chunksrv_peerlink(struct chunksrv *cs) { return cs->pl; }
 void chunksrv_set_rate(struct chunksrv *cs, uint64_t bytes_per_s)
 {
     if (cs->pl)
-        peerlink_set_bulk_rate(cs->pl, bytes_per_s);
+        peerlink_set_bulk_rate(cs->pl, bytes_per_s ? bytes_per_s : PL_RATE_UNLIMITED);
 }
 
 void chunksrv_unlisten(struct chunksrv *cs)
@@ -2642,6 +3049,7 @@ void chunksrv_unlisten(struct chunksrv *cs)
     }
     cs->rqh = cs->rqt = NULL;
     cs->rqbytes = 0;
+    rdcache_evict_store(cs, -1);
     free(cs->rpaused);
     cs->rpaused = NULL;
     cs->nrpaused = cs->crpaused = 0;

@@ -2553,7 +2553,7 @@ int disks_bind_late(const uint8_t cluster_uuid[16], uint32_t node_id, char *err,
     return disks_bind_late_cs(cluster_uuid, node_id, NULL, err, errlen);
 }
 
-void disks_chunk_layout(const char **paths, int *prefs, bool *draining, int cap, int *n_out)
+void disks_chunk_layout_ex(const char **paths, int *prefs, bool *draining, int *classes, int cap, int *n_out)
 {
     int idx[DISKS_MAX];
     int rank[DISKS_MAX];
@@ -2599,6 +2599,8 @@ void disks_chunk_layout(const char **paths, int *prefs, bool *draining, int cap,
         }
         if (draining)
             draining[out] = (d->draining != 0 || d->fast_only_rebuild != 0);
+        if (classes)
+            classes[out] = d->effective_class;
         /* Known-missing or pending-adoption chunk disk keeps a NULL DOWN_MISSING slot so hash%n placement stays stable
          * and nothing is served before adoption commits. */
         if (d->present && !d->pending_adopt && d->chunks_path[0])
@@ -2609,6 +2611,11 @@ void disks_chunk_layout(const char **paths, int *prefs, bool *draining, int cap,
     pthread_mutex_unlock(&g_mu);
     if (n_out)
         *n_out = out;
+}
+
+void disks_chunk_layout(const char **paths, int *prefs, bool *draining, int cap, int *n_out)
+{
+    disks_chunk_layout_ex(paths, prefs, draining, NULL, cap, n_out);
 }
 
 void disks_chunk_paths(const char **paths, int cap, int *n_out)
@@ -3691,6 +3698,7 @@ static void *disks_drain_main(void *arg)
                 chunksrv_scrub_pause_all(cs, -1);
 
                 if (mrc == 0) {
+                    chunksrv_rdcache_invalidate_chunk(cs, id.volume, id.oid, (uint16_t)id.pos);
                     moved_any = true;
                     left = left > dl.v[k].size ? left - dl.v[k].size : 0;
                     bool do_beat = false;
@@ -5263,8 +5271,10 @@ static void *disk_attach_worker(void *arg)
                     already_up = 1;
                 else if (stt == CHUNK_STORE_REPLACING)
                     already_rep = 1;
-                else if (chunk_be_detach_for_attach(be, slot) == 0)
+                else if (chunk_be_detach_for_attach(be, slot) == 0) {
+                    chunksrv_rdcache_invalidate_store(cs, slot);
                     detach_ok = 1;
+                }
             }
             chunksrv_cluster_release();
         }
@@ -5623,12 +5633,15 @@ static void *disks_replace_main(void *arg)
                             chunk_backend *be = chunksrv_backend(cs);
                             if (!be || chunk_be_detach_for_attach(be, attach_slot) != 0) {
                                 chunk_store_close(ns);
-                            } else if (chunk_be_install_attached(be, attach_slot, cpath, ns) == 0) {
-                                pthread_mutex_lock(&g_mu);
-                                if (G.worker_gen == my_gen && di < G.ndisks)
-                                    G.disks[di].replacing = 1;
-                                pthread_mutex_unlock(&g_mu);
-                                need_kick_rec = 1;
+                            } else {
+                                chunksrv_rdcache_invalidate_store(cs, attach_slot);
+                                if (chunk_be_install_attached(be, attach_slot, cpath, ns) == 0) {
+                                    pthread_mutex_lock(&g_mu);
+                                    if (G.worker_gen == my_gen && di < G.ndisks)
+                                        G.disks[di].replacing = 1;
+                                    pthread_mutex_unlock(&g_mu);
+                                    need_kick_rec = 1;
+                                }
                             }
                             chunksrv_cluster_release();
                         } else {
@@ -6093,6 +6106,7 @@ static void disks_try_adopt(const struct cluster_copy *c)
                 chunk_store_close(ns);
                 irc = TSDB_ERR_UNAVAILABLE;
             } else {
+                chunksrv_rdcache_invalidate_store(cs, todo[t].chunk_slot);
                 /* chunk_be_install_attached takes ownership of ns (closing it on error). */
                 irc = chunk_be_install_attached(be, todo[t].chunk_slot, todo[t].cpath, ns);
             }

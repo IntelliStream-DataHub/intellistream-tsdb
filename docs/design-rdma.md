@@ -23,7 +23,7 @@ AlmaLinux 10), [design-auth.md](design-auth.md) (the threat model: a backend on 
    transport**: TCP on 40GbE, rsocket and TCP on loopback alike (§3.3). Without the tag the same link moves 30-33
    Gbit/s over TCP on 40GbE. Below the MAC, the bulk kinds are held by **node-wide token buckets**, one per kind and
    shared by every link of that kind on the node: 256 MiB/s for BULK (`PL_BULK_RATE_DEFAULT`), 200 MiB/s for SNAP
-   (`rebuild_mb_s`), 256 MiB/s for CHUNKB (`--chunk-rate-mb-s`). At the defaults a snapshot runs at 210 MB/s whatever
+   (`rebuild_mb_s`), and an optional cap for CHUNKB (`--chunk-rate-mb-s`, 0 = unlimited by default). At the defaults a snapshot runs at 210 MB/s whatever
    the MAC, and a COMMIT shipped to two replicas at about 134 MB/s each. Fixing the MAC (§6, D1) is the first track
    and helps TCP right away (since rd-nocheck the check is an option, `none` by default: §6); raising the caps is a decision of its own, bounded by the disks, the NFS storage on the
    same fabric and the LOG link's latency (D11); RDMA matters for bulk only after both (§4).
@@ -62,7 +62,7 @@ HMAC over the transcript under the cluster secret), then frames `[u32 len][u8 ty
 `BEGIN`, `RESUME`, `CHUNK` (256 KiB) at the rate of a token bucket per kind, `END` (xxh64), `DONE`. The bucket is
 **node-wide**: every link of one kind shares it (peerlink.h, R4 D7), so one peer gets the whole rate and two share it.
 BULK's is `PL_BULK_RATE_DEFAULT`, 256 MiB/s; SNAP's is the cluster setting `rebuild_mb_s`, 200 MiB/s by default
-(rsnap.c); CHUNKB's is `cluster.chunk.rate` (`--chunk-rate-mb-s`), 256 MiB/s.
+(rsnap.c); CHUNKB's is `cluster.chunk.rate` (`--chunk-rate-mb-s`), 0 (unlimited) by default.
 `on_sent` reports a tracked frame WRITTEN once its first byte reached the socket, NEVER_WRITTEN otherwise (fwd's rule).
 
 | kind | owner | what | frame sizes | what matters |
@@ -913,7 +913,7 @@ line rate either way; a pair of servers was not measured).
 | D8 | **One RC QP per link connection** (per peer and kind) | one shared QP per peer | keeps kinds independent (C25, R4 D7: a snapshot never delays a COMMIT file) and generations simple; ConnectX-3 has QPs to spare |
 | D9 | **SEND/RECV only** in 0.11.0, no RDMA WRITE/READ, no remote keys | WRITE for bulk, READ for chunk cells | §3.1: SEND reaches line rate from 16 KiB; no rkey means no fencing of remote access to get wrong |
 | D10 | **RoCE supported by the same code, not tested as a production path** until a lossless Ethernet setup exists; `auto` takes InfiniBand ports only | RoCE as a target; any active port | the production fabric is InfiniBand; a RoCE v1 link on a lossy Ethernet must never be picked silently |
-| D11 | **The bulk rate caps keep their defaults** (BULK 256 MiB/s, `rebuild_mb_s` 200, CHUNKB 256, node-wide per kind) until rd-hw has measured, with the MAC fixed, the LOG link's latency and NFS/RDMA latency under bulk load; then they are raised on that evidence, per kind | raise them with D1 | the caps, not the transport, set bulk throughput today (§1); they also protect the storage that shares the port (§4) |
+| D11 | **BULK (`256 MiB/s`) and `rebuild_mb_s` (`200 MiB/s`) keep their defaults; CHUNKB (`cluster.chunk.rate` / `--chunk-rate-mb-s`) defaults to `0` (unlimited)** (owner decision, 2026-12-08: NVMe and 56–400GbE clusters should not be artificially capped on EC settles; operators who share a link or HDDs can still set an explicit `--chunk-rate-mb-s N` MiB/s cap) | keep CHUNKB at 256 MiB/s | `cluster.chunk.rate` is a separate knob from `rebuild_mb_s` and replication's `BULK`; removing the default 256 MiB/s cap together with concurrent settles (`--ec-settle-workers`) raised 7-node `ec=4+2` settle throughput 3.7x–4.6x on NVMe while preserving explicit operator throttling |
 | D12 | **tsdbd refuses a peer address that leaves through an IPoIB interface**, unless `cluster.peer.allow_ipoib=true` (§5.3) | warn only; no check | the owner's rule: no TCP over IPoIB; a misconfigured member is found at start or dial, not by its traffic |
 | D13 | **A service level per kind** (`cluster.peer.rdma.sl`, default 0) and no other QoS in tsdb | rate caps only | the SM's SL-to-VL tables and VL arbitration decide what an SL means; tsdb only has to let the operator mark its traffic (§4 "Sharing the port") |
 | D14 | **A decision point after rd-mac**: §3.3 (TCP, batched and tagged) and §4 are measured again with the new MAC, on the test servers and on production's CPUs if possible, and the owner sets the order and scope of rd-seam onwards from those numbers | build all tracks in order | the case for the verbs tracks rests on numbers §6 has not taken; the owner asked for RDMA links, so the point decides order and scope, not whether. Measured on 2026-11-24 on the test servers (§3.3 "After rd-mac", §6); production's CPUs and §4's replicated bulk with the check not yet (`test_cluster replicate` prints no throughput: it checks rows, not a rate; a timed bulk transfer between members is rd-hw's, with tsdbc-bench `via` and insert-bench on 3 members) |

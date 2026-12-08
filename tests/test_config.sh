@@ -533,5 +533,37 @@ out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$d
     || fail "--metrics-ui with --role compute refused: $out"
 check "--metrics-ui --role compute" "$(echo "$out" | grep '^metrics.ui = ')" "metrics.ui = true"
 
+# cluster.chunk.rate / --chunk-rate-mb-s: 0 (unlimited, default) and explicit positive MiB/s
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --check-config 2>&1) \
+    || fail "default cluster.chunk.rate check-config failed: $out"
+check "default cluster.chunk.rate is 0" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 0"
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --chunk-rate-mb-s 0 --check-config 2>&1) \
+    || fail "--chunk-rate-mb-s 0 refused: $out"
+check "--chunk-rate-mb-s 0" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 0"
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --chunk-rate-mb-s 512 --check-config 2>&1) \
+    || fail "--chunk-rate-mb-s 512 refused: $out"
+check "--chunk-rate-mb-s 512" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 512"
+cfg crate0.properties "storage.dir = $dir/db" "cluster.enabled = true" "cluster.secret.file = $dir/pa.secret" "cluster.state.dir = $dir/pa-st" "cluster.chunk.rate = 0"
+out=$("$B/tsdbd" --config "$dir/crate0.properties" --check-config 2>&1) || fail "cluster.chunk.rate = 0 in file refused: $out"
+check "file cluster.chunk.rate = 0" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 0"
+cfg crate256.properties "storage.dir = $dir/db" "cluster.enabled = true" "cluster.secret.file = $dir/pa.secret" "cluster.state.dir = $dir/pa-st" "cluster.chunk.rate = 256"
+out=$("$B/tsdbd" --config "$dir/crate256.properties" --check-config 2>&1) || fail "cluster.chunk.rate = 256 in file refused: $out"
+check "file cluster.chunk.rate = 256" "$(echo "$out" | grep '^cluster.chunk.rate = ')" "cluster.chunk.rate = 256"
+refused "negative --chunk-rate-mb-s" 'chunk-rate-mb-s' \
+    "$B/tsdbd" --no-config --dir "$dir/db" --cluster --cluster-secret-file "$dir/pa.secret" --state-dir "$dir/pa-st" --chunk-rate-mb-s -1 --check-config
+
+# ec.settle.workers / --ec-settle-workers: default 4, range 1..32
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --check-config 2>&1) || fail "default ec.settle.workers check-config failed: $out"
+check "default ec.settle.workers is 4" "$(echo "$out" | grep '^ec.settle.workers = ')" "ec.settle.workers = 4"
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --ec-settle-workers 1 --check-config 2>&1) || fail "--ec-settle-workers 1 refused: $out"
+check "--ec-settle-workers 1" "$(echo "$out" | grep '^ec.settle.workers = ')" "ec.settle.workers = 1"
+out=$("$B/tsdbd" --no-config --dir "$dir/db" --ec-settle-workers 16 --check-config 2>&1) || fail "--ec-settle-workers 16 refused: $out"
+check "--ec-settle-workers 16" "$(echo "$out" | grep '^ec.settle.workers = ')" "ec.settle.workers = 16"
+cfg swork.properties "storage.dir = $dir/db" "ec.settle.workers = 8"
+out=$("$B/tsdbd" --config "$dir/swork.properties" --check-config 2>&1) || fail "ec.settle.workers = 8 in file refused: $out"
+check "file ec.settle.workers = 8" "$(echo "$out" | grep '^ec.settle.workers = ')" "ec.settle.workers = 8"
+refused "--ec-settle-workers 0" 'ec-settle-workers' "$B/tsdbd" --no-config --dir "$dir/db" --ec-settle-workers 0 --check-config
+refused "--ec-settle-workers 33" 'ec-settle-workers' "$B/tsdbd" --no-config --dir "$dir/db" --ec-settle-workers 33 --check-config
+
 if [ $errors = 0 ]; then echo "test_config: ok"; else echo "test_config: $errors failure(s)"; fi
 exit $((errors > 0))

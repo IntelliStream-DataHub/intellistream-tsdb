@@ -205,11 +205,12 @@ number to switch something off (`merge.idle = -1`) the file takes it too.
 | `cluster.role` | `--role` | both,compute,storage | both | Declared role of this member: both (client gateway, compute and storage as disks allow), compute (client gateway and log replicas only), or storage (internal cluster traffic and chunk stores only; no client port). |
 | `cluster.allow.shared.device` | `--allow-shared-device` | boolean | false | Allow a disk on the same file system as /, cluster.state.dir or another disk (for test harnesses and one-disk development hosts; health warns while set). |
 | `cluster.adopt` | `--adopt` | integer | 0 | Adopt disks belonging to replaced member id OLD after tsdb cluster node replace OLD NEW commits (0: off). |
-| `cluster.chunk.rate` | `--chunk-rate-mb-s` | integer | 256 | MB/s of chunk puts to other members, all links together: a cap of its own, apart from replication's. |
+| `cluster.chunk.rate` | `--chunk-rate-mb-s` | integer | 0 | MB/s of chunk puts to other members, all links together (0: unlimited): a cap of its own, apart from replication's. |
 | `ec.settle.grace` | `--ec-settle-grace-s` | duration (plain: s) | 1h | How long after a partition's end it is erasure-coded (settled). |
 | `ec.settle.keep` | `--ec-settle-keep-s` | duration (plain: s) | 1d | How long the parts a settle replaced are kept. |
 | `ec.settle.force` | `--ec-settle-force-s` | duration (plain: s) | 1h | How long a settle waits for the partition's rows in memory to be flushed before it flushes them. |
 | `ec.settle.wait.max` | `--ec-settle-wait-max-s` | duration (plain: s) | 2h | How long a settle waits for every member of its stripe to be up before it settles without one. |
+| `ec.settle.workers` | `--ec-settle-workers` | integer | 4 | Concurrent background settle worker threads per tier (1 to 32). |
 | `ec.cache` | `--ec-cache-mb` | size (plain: MiB) | unset | Memory of the cache of decoded erasure-coded data. Default: a tenth of the RAM. |
 
 Options with no key:

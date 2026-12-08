@@ -1406,12 +1406,14 @@ static void sf_op_notify_reopen(void *arg, uint32_t volume, const uint8_t oid[16
         }
     }
     cluster_copy_put(c);
-    if (nreps == 0)
-        return;
-
     struct chunksrv *cs = chunksrv_cluster_hold();
     if (!cs)
         return;
+    chunksrv_rdcache_invalidate_obj(cs, volume, oid);
+    if (nreps == 0) {
+        chunksrv_cluster_release();
+        return;
+    }
     for (uint32_t i = 0; i < nreps; i++)
         (void)chunkpeer_notify_reopen(cs, self, reps[i], volume, oid, 2000);
     chunksrv_cluster_release();

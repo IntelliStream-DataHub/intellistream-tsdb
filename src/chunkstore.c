@@ -2191,6 +2191,7 @@ void chunk_rd_close(chunk_rd *r)
 
 const chunk_hdr *chunk_rd_hdr(const chunk_rd *r) { return &r->h; }
 const uint64_t *chunk_rd_sums(const chunk_rd *r) { return r->sums; }
+bool chunk_rd_is_raw(const chunk_rd *r) { return r && r->raw != NULL; }
 
 int chunk_rd_stat(const chunk_rd *r, dev_t *dev_out, ino_t *ino_out)
 {

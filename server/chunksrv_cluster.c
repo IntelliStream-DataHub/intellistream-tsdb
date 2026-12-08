@@ -577,7 +577,7 @@ static void *cc_main(void *arg)
                     G.checked = 1;
                 }
                 struct chunksrv_net_cfg nc = {.self_id = me.id, .secret = me.secret, .secret_len = me.secret_len,
-                                              .rate = G.rate};
+                                              .rate = G.rate ? G.rate : PL_RATE_UNLIMITED};
                 memcpy(nc.uuid, me.uuid, 16);
                 memcpy(nc.ident, me.ident, 16);
                 snprintf(nc.advertise, sizeof nc.advertise, "%s", me.advertise);
@@ -686,8 +686,8 @@ static void *cc_main(void *arg)
     return NULL;
 }
 
-int chunksrv_cluster_start_ex(const char *const *paths, const int *prefs, const bool *draining, int n, uint64_t rate,
-                              char *err, size_t errlen)
+int chunksrv_cluster_start_ex2(const char *const *paths, const int *prefs, const bool *draining, const int *classes,
+                               int n, uint64_t rate, char *err, size_t errlen)
 {
     if (G.started)
         return 0;
@@ -706,6 +706,8 @@ int chunksrv_cluster_start_ex(const char *const *paths, const int *prefs, const 
     G.cs = chunksrv_open_ex(paths, prefs, draining, n, err, errlen);
     if (!G.cs)
         return -1;
+    if (classes && n > 0)
+        chunksrv_set_store_classes(G.cs, classes, n);
     chunksrv_set_store_fault(G.cs, cc_on_store_fault, NULL);
     chunksrv_set_put_allow(G.cs, cc_put_allow, NULL);
     if (chunksrv_backend(G.cs))
@@ -806,9 +808,15 @@ int chunksrv_cluster_start_ex(const char *const *paths, const int *prefs, const 
     return 0;
 }
 
+int chunksrv_cluster_start_ex(const char *const *paths, const int *prefs, const bool *draining, int n, uint64_t rate,
+                              char *err, size_t errlen)
+{
+    return chunksrv_cluster_start_ex2(paths, prefs, draining, NULL, n, rate, err, errlen);
+}
+
 int chunksrv_cluster_start(const char *const *paths, int n, uint64_t rate, char *err, size_t errlen)
 {
-    return chunksrv_cluster_start_ex(paths, NULL, NULL, n, rate, err, errlen);
+    return chunksrv_cluster_start_ex2(paths, NULL, NULL, NULL, n, rate, err, errlen);
 }
 
 void chunksrv_cluster_stop(void)

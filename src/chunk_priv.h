@@ -261,6 +261,7 @@ void chunk_be_loc_del(chunk_backend *be, uint32_t volume, const uint8_t oid[16],
 void chunk_be_set_draining(chunk_backend *be, int i, bool draining);
 bool chunk_be_store_draining(const chunk_backend *be, int i);
 int chunk_rd_stat(const chunk_rd *r, dev_t *dev_out, ino_t *ino_out);
+bool chunk_rd_is_raw(const chunk_rd *r);
 int chunk_store_stat_chunk(chunk_store *st, uint32_t volume, const uint8_t oid[16], unsigned pos, dev_t *dev_out,
                            ino_t *ino_out);
 /* Writes sums + footer and fsyncs the tmp file without renaming yet (for chunk_move Phase 1 before oid_mu). */

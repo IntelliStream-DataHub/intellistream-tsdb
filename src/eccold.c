@@ -611,6 +611,7 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
     }
     bool degraded = false;
     bool put_counted = false;
+    bool sv_set = false;
     uint32_t posmask = 0;
     uint32_t written_union = 0;
     /* a volume that would not admit the COLD marker now (below min_isr, not leading, draining, no lease) refuses the
@@ -643,12 +644,14 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
         unsigned ndown = nstripe - nup;
         if (ndown == 0) {
             if (dw) {
+                pthread_mutex_lock(&dw->mu);
                 dw->down_mask = 0;
                 dw->down_since_ms = 0;
                 dw->last_seen_ms = 0;
                 dw->settled = false;
                 dw->one_logged = false;
                 dw->two_logged = false;
+                pthread_mutex_unlock(&dw->mu);
             }
         } else {
             unsigned max_down = eccold_mutant == ECCOLD_MUT_DEGTWO ? 2u : 1u;
@@ -656,6 +659,8 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
                            nup >= (unsigned)cv->set.k;
             if (!can_deg || !dw) {
                 if (dw) {
+                    bool log_two = false;
+                    pthread_mutex_lock(&dw->mu);
                     dw->down_mask = 0;
                     dw->down_since_ms = 0;
                     dw->last_seen_ms = 0;
@@ -663,12 +668,16 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
                     dw->one_logged = false;
                     if (ndown >= 2 && cv->set.m >= 2) {
                         if (!dw->two_logged) {
-                            fprintf(stderr, "tsdb: %s: settle: %u of %u stripe positions are down (at most 1 may be "
-                                            "down for a degraded settle): waiting\n", db->dir, ndown, nstripe);
                             dw->two_logged = true;
+                            log_two = true;
                         }
                         atomic_store_explicit(&dw->waiting, true, memory_order_relaxed);
+                        settle_note_waiting(true);
                     }
+                    pthread_mutex_unlock(&dw->mu);
+                    if (log_two)
+                        fprintf(stderr, "tsdb: %s: settle: %u of %u stripe positions are down (at most 1 may be "
+                                        "down for a degraded settle): waiting\n", db->dir, ndown, nstripe);
                 }
                 settle_note_why("stripe positions are down");
                 rc = TSDB_ERR_UNAVAILABLE;
@@ -677,6 +686,8 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
             int64_t now = mono_ms();
             int64_t max_s = cv->set.wait_max_s > 0 ? cv->set.wait_max_s : ECCOLD_WAIT_MAX_S_DEFAULT;
             int64_t max_ms = max_s * 1000;
+            bool wait_more = false, log_one = false;
+            pthread_mutex_lock(&dw->mu);
             /* Restart the wait clock whenever the down position(s) change or the previous observation is stale
              * (after a degraded settle, an idle gap > 5 s forces a fresh wait; while waiting, a gap > wait_max + 5 s
              * means no polls ran during the interval). */
@@ -692,12 +703,19 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
             dw->last_seen_ms = now;
             if (now - dw->down_since_ms < max_ms) {
                 if (!dw->one_logged) {
+                    dw->one_logged = true;
+                    log_one = true;
+                }
+                atomic_store_explicit(&dw->waiting, true, memory_order_relaxed);
+                settle_note_waiting(true);
+                wait_more = true;
+            }
+            pthread_mutex_unlock(&dw->mu);
+            if (wait_more) {
+                if (log_one)
                     fprintf(stderr, "tsdb: %s: settle: %u of %u stripe position%s down; waiting %lld s before "
                                     "degraded settle\n",
                             db->dir, ndown, nstripe, ndown == 1 ? "" : "s", (long long)max_s);
-                    dw->one_logged = true;
-                }
-                atomic_store_explicit(&dw->waiting, true, memory_order_relaxed);
                 rc = TSDB_ERR_UNAVAILABLE;
                 goto out;
             }
@@ -839,6 +857,7 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
     /* R9 (D10): advertise this settle's stripe_version with seq_cst BEFORE the final stripe_version check so
      * cp_objlist_srv(max_version = V) either sees active_sv < V (and retries) or this check sees stripe_of >= V
      * (and aborts); no object of version < V can slip past OBJLIST into ec_swap_commit unseen. */
+    sv_set = true;
     atomic_store_explicit(&db->cold_active_sv, sv, memory_order_seq_cst);
     /* E10: just before MK_COLD, verify every written position is still UP in the current epoch. */
     if (eccold_mutant != ECCOLD_MUT_DEGNOUPCHECK && !stripe_written_ok(cv, epoch, sv, check_mask)) {
@@ -870,11 +889,16 @@ int eccold_settle(eng *db, int64_t key, part **pin, size_t np, part **ec)
         drop_ec(db, ec, np, false);
         rc = TSDB_ERR_IO;
     } else if (degraded && dw) {
+        pthread_mutex_lock(&dw->mu);
         dw->settled = true;
         dw->last_seen_ms = mono_ms();
+        pthread_mutex_unlock(&dw->mu);
     }
 out:
-    atomic_store_explicit(&db->cold_active_sv, 0, memory_order_release);
+    if (sv_set) {
+        atomic_store_explicit(&db->cold_active_sv, 0, memory_order_release);
+        sv_set = false;
+    }
     if (gated) {
         lw_leave(db, &f);
         cut.hold_us = mono_us() - t_gate;
@@ -986,6 +1010,7 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     eccold_cut cut;
     memset(&cut, 0, sizeof cut);
     cut.key = key;
+    bool sv_set = false;
     uint64_t epoch = 0, sv = stripe_of(cv);
     cut.stripe_version = sv;
     if (!stripe_ok(cv, coldvol_epoch(cv), sv))
@@ -1191,6 +1216,7 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     cut.nobjs = have_rec ? 1 : 0;
     step(db, ECCOLD_STEP_PRE_MARKER);
     pause_pre_marker_hook();
+    sv_set = true;
     atomic_store_explicit(&db->cold_active_sv, sv, memory_order_seq_cst);
     if (!stripe_ok(cv, want_ep, sv)) {
         if (have_rec) {
@@ -1259,7 +1285,10 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
 
     /* Release gate and drop all in-memory references to pin[] BEFORE pause_before_digest and leader digest so no
      * local ecgc_held() masks the need_digest GC gate (testing gcbeforedigest). */
-    atomic_store_explicit(&db->cold_active_sv, 0, memory_order_release);
+    if (sv_set) {
+        atomic_store_explicit(&db->cold_active_sv, 0, memory_order_release);
+        sv_set = false;
+    }
     if (gated) {
         lw_leave(db, &f);
         f.r = NULL;
@@ -1348,7 +1377,10 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
     }
 
 out:
-    atomic_store_explicit(&db->cold_active_sv, 0, memory_order_release);
+    if (sv_set) {
+        atomic_store_explicit(&db->cold_active_sv, 0, memory_order_release);
+        sv_set = false;
+    }
     if (gated) {
         lw_leave(db, &f);
         cut.hold_us = mono_us() - t_gate;

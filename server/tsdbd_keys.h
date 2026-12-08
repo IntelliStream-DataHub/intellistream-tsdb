@@ -188,8 +188,8 @@ static const struct cfg_key tsdbd_keys[] = {
          "one-disk development hosts; health warns while set)."),
     CK_I("cluster.adopt", "adopt", "0",
          "Adopt disks belonging to replaced member id OLD after tsdb cluster node replace OLD NEW commits (0: off)."),
-    CK_I("cluster.chunk.rate", "chunk-rate-mb-s", "256",
-         "MB/s of chunk puts to other members, all links together: a cap of its own, apart from replication's."),
+    CK_I("cluster.chunk.rate", "chunk-rate-mb-s", "0",
+         "MB/s of chunk puts to other members, all links together (0: unlimited): a cap of its own, apart from replication's."),
     /* the erasure-coded tier */
     CK_D("ec.settle.grace", "ec-settle-grace-s", "s", "1h",
          "How long after a partition's end it is erasure-coded (settled)."),
@@ -198,6 +198,8 @@ static const struct cfg_key tsdbd_keys[] = {
          "How long a settle waits for the partition's rows in memory to be flushed before it flushes them."),
     CK_D("ec.settle.wait.max", "ec-settle-wait-max-s", "s", "2h",
          "How long a settle waits for every member of its stripe to be up before it settles without one."),
+    CK_I("ec.settle.workers", "ec-settle-workers", "4",
+         "Concurrent background settle worker threads per tier (1 to 32)."),
     CK_Z("ec.cache", "ec-cache-mb", "MB", "", "Memory of the cache of decoded erasure-coded data. Default: a tenth of the RAM."),
     /* options without a key */
     CK_S(CK_NONE, "version", "", "Prints the version and exits."),

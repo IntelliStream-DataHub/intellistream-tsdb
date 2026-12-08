@@ -34,6 +34,7 @@ int main(void)
 }
 #else
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -47,6 +48,7 @@ int main(void)
 #include <unistd.h>
 
 #include "chunksrv.h"
+#include "disk.h"
 #include "peerlink.h"
 
 static atomic_int fails; /* test threads check too */
@@ -2771,6 +2773,214 @@ static void test_read_down_fastfail(void)
     chunksrv_close(a);
 }
 
+static int count_open_fds(void)
+{
+#ifdef __linux__
+    DIR *d = opendir("/proc/self/fd");
+    if (!d)
+        return -1;
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] != '.')
+            n++;
+    }
+    closedir(d);
+    return n - 1; /* exclude the opendir fd itself */
+#else
+    return -1;
+#endif
+}
+
+static int rdcache_allow_del_rel(void *arg, uint32_t volume, unsigned pos, uint64_t stripe_ver)
+{
+    (void)arg;
+    (void)volume;
+    (void)pos;
+    (void)stripe_ver;
+    return 0;
+}
+
+static void test_spool_disk_classes(void)
+{
+    char d[PATH_MAX], p[4][PATH_MAX + 32], err[256];
+    fresh("spoolcls", d, sizeof d);
+    const char *paths[4];
+    for (int i = 0; i < 4; i++) {
+        mkstore(d, i, 2, true, p[i], sizeof p[i]);
+        paths[i] = p[i];
+    }
+    struct chunksrv *cs = chunksrv_open(paths, 4, err, sizeof err);
+    CHECK(cs != NULL);
+    if (!cs)
+        return;
+    int classes[4] = {DISK_CLASS_HDD, DISK_CLASS_SSD, DISK_CLASS_NVME, DISK_CLASS_NONE};
+    chunksrv_set_store_classes(cs, classes, 4);
+    static const uint8_t secret[32] = {7};
+    struct chunksrv_net_cfg cfg = {.self_id = 2, .secret = secret, .secret_len = sizeof secret, .rate = 0};
+    memcpy(cfg.uuid, CLUSTER, 16);
+    cfg.ident[0] = 2;
+    CHECK(chunksrv_listen(cs, &cfg) == 0);
+    CHECK(chunksrv_spool_workers(cs, 0) == 2);  /* :hdd */
+    CHECK(chunksrv_spool_workers(cs, 1) == 8);  /* :ssd */
+    CHECK(chunksrv_spool_workers(cs, 2) == 16); /* :nvme */
+    CHECK(chunksrv_spool_workers(cs, 3) == 4);  /* unknown/legacy */
+    chunksrv_unlisten(cs);
+    chunksrv_close(cs);
+    printf("  spool_classes: per-store workers scale by disk class (hdd=2, ssd=8, nvme=16, default=4)\n");
+}
+
+static void test_rdcache(void)
+{
+    int fds_before = count_open_fds();
+    char d[PATH_MAX], p0[PATH_MAX + 32];
+    fresh("rdcache", d, sizeof d);
+    mkstore(d, 0, 2, true, p0, sizeof p0);
+    struct chunksrv *cs = open1(p0);
+    if (!cs)
+        return;
+    chunksrv_set_rel_guard(cs, rdcache_allow_del_rel, NULL);
+
+    /* (a) Repeated CS_OP_READ hits the verified-FD cache and returns bit-exact data. */
+    cdata c1;
+    cdata_make(&c1, 7, 1, 4096, 4096 * 4 + 137, 100);
+    bool sum_ok = false;
+    CHECK(fake_put(cs, &c1, 1, &sum_ok, NULL) == 0 && sum_ok);
+
+    uint64_t hits = 0, misses = 0, evicts = 0;
+    size_t entries = 0;
+    for (int i = 0; i < 6; i++) {
+        struct cs_req r;
+        req_of(&r, CS_OP_READ, &c1, 7);
+        r.off = 0;
+        r.len = (uint32_t)c1.len;
+        cap cp = {0};
+        CHECK(fake_req(cs, &r, &cp) == 0 && cp.body_len == c1.len && memcmp(cp.body, c1.cells, c1.len) == 0);
+        free(cp.body);
+    }
+    chunksrv_rdcache_stats(cs, &hits, &misses, &evicts, &entries);
+    CHECK(misses == 1 && hits == 5 && entries == 1);
+
+    /* (b1) CS_OP_PUT replace (CS_PUT_F_REPLACE) invalidates immediately: next read returns NEW bytes, never stale! */
+    cdata c1_new;
+    cdata_make(&c1_new, 8, 1, 4096, 4096 * 4 + 137, 200);
+    memcpy(c1_new.m.oid, c1.m.oid, 16);
+    c1_new.m.flags = CS_PUT_F_REPLACE;
+    c1_new.m.hdr_epoch = c1.m.epoch;
+    CHECK(memcmp(c1.cells, c1_new.cells, c1.len) != 0);
+    sum_ok = false;
+    CHECK(fake_put(cs, &c1_new, 2, &sum_ok, NULL) == 0 && sum_ok);
+    {
+        struct cs_req r;
+        req_of(&r, CS_OP_READ, &c1_new, 8);
+        r.off = 0;
+        r.len = (uint32_t)c1_new.len;
+        cap cp = {0};
+        CHECK(fake_req(cs, &r, &cp) == 0 && cp.body_len == c1_new.len &&
+              memcmp(cp.body, c1_new.cells, c1_new.len) == 0);
+        free(cp.body);
+    }
+    chunksrv_rdcache_stats(cs, &hits, &misses, &evicts, &entries);
+    CHECK(misses == 2 && entries == 1);
+
+    /* (b2) CS_OP_DEL invalidates immediately: subsequent CS_OP_READ returns NOTFOUND, never stale cached bytes! */
+    {
+        struct cs_req dr;
+        req_of(&dr, CS_OP_DEL, &c1_new, 8);
+        cap cp = {0};
+        CHECK(fake_req(cs, &dr, &cp) == 0);
+        free(cp.body);
+
+        struct cs_req rr;
+        req_of(&rr, CS_OP_READ, &c1_new, 8);
+        rr.off = 0;
+        rr.len = (uint32_t)c1_new.len;
+        cap rcp = {0};
+        CHECK(fake_req(cs, &rr, &rcp) == TSDB_ERR_NOTFOUND);
+        free(rcp.body);
+    }
+    chunksrv_rdcache_stats(cs, &hits, &misses, &evicts, &entries);
+    CHECK(entries == 0);
+
+    /* (b3) CS_OP_DEL_REL invalidates immediately: subsequent CS_OP_READ returns NOTFOUND! */
+    cdata c2;
+    cdata_make(&c2, 9, 2, 4096, 4096 * 4 + 19, 300);
+    CHECK(fake_put(cs, &c2, 3, &sum_ok, NULL) == 0 && sum_ok);
+    {
+        struct cs_req r;
+        req_of(&r, CS_OP_READ, &c2, 9);
+        r.off = 0;
+        r.len = (uint32_t)c2.len;
+        cap cp = {0};
+        CHECK(fake_req(cs, &r, &cp) == 0 && cp.body_len == c2.len && memcmp(cp.body, c2.cells, c2.len) == 0);
+        free(cp.body);
+
+        struct cs_req dr;
+        req_of(&dr, CS_OP_DEL_REL, &c2, 9);
+        dr.off = 1; /* stripe_ver */
+        cap dcp = {0};
+        CHECK(fake_req(cs, &dr, &dcp) == 0);
+        free(dcp.body);
+
+        struct cs_req rr;
+        req_of(&rr, CS_OP_READ, &c2, 9);
+        rr.off = 0;
+        rr.len = (uint32_t)c2.len;
+        cap rcp = {0};
+        CHECK(fake_req(cs, &rr, &rcp) == TSDB_ERR_NOTFOUND);
+        free(rcp.body);
+    }
+
+    /* (b4) Explicit store invalidation drops all entries for that store. */
+    cdata c3;
+    cdata_make(&c3, 10, 0, 4096, 4096 * 4, 400);
+    CHECK(fake_put(cs, &c3, 4, &sum_ok, NULL) == 0 && sum_ok);
+    {
+        struct cs_req r;
+        req_of(&r, CS_OP_READ, &c3, 10);
+        r.off = 0;
+        r.len = (uint32_t)c3.len;
+        cap cp = {0};
+        CHECK(fake_req(cs, &r, &cp) == 0);
+        free(cp.body);
+    }
+    chunksrv_rdcache_stats(cs, &hits, &misses, &evicts, &entries);
+    CHECK(entries == 1);
+    chunksrv_rdcache_invalidate_store(cs, 0);
+    chunksrv_rdcache_stats(cs, &hits, &misses, &evicts, &entries);
+    CHECK(entries == 0);
+
+    /* (c) LRU eviction under 300 > 256 unique chunks keeps entries <= 256 and leaks zero FDs. */
+    const int nuniq = 300;
+    uint64_t ev0 = evicts;
+    for (int i = 0; i < nuniq; i++) {
+        cdata ci;
+        cdata_make(&ci, 10, (unsigned)(i % 3), 4096, 4096 * 4 + 77, (unsigned)(1000 + i));
+        CHECK(fake_put(cs, &ci, (uint64_t)(100 + i), NULL, NULL) == 0);
+        struct cs_req r;
+        req_of(&r, CS_OP_READ, &ci, 10);
+        r.off = 0;
+        r.len = (uint32_t)ci.len;
+        cap cp = {0};
+        CHECK(fake_req(cs, &r, &cp) == 0 && cp.body_len == ci.len && memcmp(cp.body, ci.cells, ci.len) == 0);
+        free(cp.body);
+        cdata_free(&ci);
+    }
+    chunksrv_rdcache_stats(cs, &hits, &misses, &evicts, &entries);
+    CHECK(entries == 256 && evicts >= ev0 + (uint64_t)(nuniq - 256));
+
+    cdata_free(&c1);
+    cdata_free(&c1_new);
+    cdata_free(&c2);
+    cdata_free(&c3);
+    chunksrv_close(cs);
+
+    int fds_after = count_open_fds();
+    if (fds_before >= 0 && fds_after >= 0)
+        CHECK(fds_after == fds_before);
+    printf("  rdcache: hits, DEL/DEL_REL/replace/store invalidation, LRU eviction (300->256), 0 leaked FDs\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *mutant = NULL, *base = "/tmp";
@@ -2855,6 +3065,8 @@ int main(int argc, char **argv)
     test_raw_raise_unsure_full();
 #endif
     test_read_down_fastfail();
+    test_spool_disk_classes();
+    test_rdcache();
 out:
     if (fails == 0) {
         char cmd[PATH_MAX + 16];

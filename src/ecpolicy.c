@@ -205,6 +205,45 @@ void ecpolicy_settled(eng *db, int64_t now_ms)
     pthread_mutex_unlock(&ps->pmu);
 }
 
+bool ecpolicy_eager_reserve(eng *db, int64_t now_ms)
+{
+    const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
+    if (!cfg || db->ec_cluster || !cfg->eager)
+        return true;
+    ecpolicy_state *ps = ecpolicy_of(db);
+    if (!ps)
+        return true;
+    pthread_mutex_lock(&ps->pmu);
+    if (now_ms - ps->eager_win_ms >= 60000 || now_ms < ps->eager_win_ms) {
+        ps->eager_win_ms = now_ms;
+        ps->eager_n = 0;
+    }
+    bool ok = ps->eager_n + ps->eager_inflight < ECPOLICY_EAGER_PER_MIN;
+    if (ok)
+        ps->eager_inflight++;
+    pthread_mutex_unlock(&ps->pmu);
+    return ok;
+}
+
+void ecpolicy_eager_done(eng *db, int64_t now_ms, bool settled)
+{
+    const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
+    ecpolicy_state *ps = ecpolicy_of(db);
+    if (!ps)
+        return;
+    pthread_mutex_lock(&ps->pmu);
+    if (cfg && !db->ec_cluster && cfg->eager && ps->eager_inflight > 0)
+        ps->eager_inflight--;
+    if (settled) {
+        if (now_ms - ps->eager_win_ms >= 60000 || now_ms < ps->eager_win_ms) {
+            ps->eager_win_ms = now_ms;
+            ps->eager_n = 0;
+        }
+        ps->eager_n++;
+    }
+    pthread_mutex_unlock(&ps->pmu);
+}
+
 void ecpolicy_reencoded(eng *db, int64_t now_ms)
 {
     ecpolicy_state *ps = ecpolicy_of(db);
@@ -216,6 +255,45 @@ void ecpolicy_reencoded(eng *db, int64_t now_ms)
         ps->eager_rn = 0;
     }
     ps->eager_rn++;
+    pthread_mutex_unlock(&ps->pmu);
+}
+
+bool ecpolicy_eager_reencode_reserve(eng *db, int64_t now_ms)
+{
+    const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
+    if (!cfg || db->ec_cluster || !cfg->eager)
+        return true;
+    ecpolicy_state *ps = ecpolicy_of(db);
+    if (!ps)
+        return true;
+    pthread_mutex_lock(&ps->pmu);
+    if (now_ms - ps->eager_rwin_ms >= 60000 || now_ms < ps->eager_rwin_ms) {
+        ps->eager_rwin_ms = now_ms;
+        ps->eager_rn = 0;
+    }
+    bool ok = ps->eager_rn + ps->eager_rinflight < ECPOLICY_EAGER_REENCODE_PER_MIN;
+    if (ok)
+        ps->eager_rinflight++;
+    pthread_mutex_unlock(&ps->pmu);
+    return ok;
+}
+
+void ecpolicy_eager_reencode_done(eng *db, int64_t now_ms, bool reencoded)
+{
+    const tier_settings *cfg = db->tier ? tier_eng_settings(db) : NULL;
+    ecpolicy_state *ps = ecpolicy_of(db);
+    if (!ps)
+        return;
+    pthread_mutex_lock(&ps->pmu);
+    if (cfg && !db->ec_cluster && cfg->eager && ps->eager_rinflight > 0)
+        ps->eager_rinflight--;
+    if (reencoded) {
+        if (now_ms - ps->eager_rwin_ms >= 60000 || now_ms < ps->eager_rwin_ms) {
+            ps->eager_rwin_ms = now_ms;
+            ps->eager_rn = 0;
+        }
+        ps->eager_rn++;
+    }
     pthread_mutex_unlock(&ps->pmu);
 }
 
@@ -347,7 +425,7 @@ size_t ecpolicy_pick_locked(eng *db, int64_t now, int64_t *key, part **sel, size
     int64_t retain = cap_ms ? (int64_t)cap_ms : ECCOLD_RETAIN_S_DEFAULT * 1000LL;
     int64_t margin = cfg->keep_s * 1000 + retain + 3600 * 1000LL;
     if (!cluster && cfg->eager && now - snap.eager_win_ms < 60000 && now >= snap.eager_win_ms &&
-        snap.eager_n >= ECPOLICY_EAGER_PER_MIN)
+        snap.eager_n + snap.eager_inflight >= ECPOLICY_EAGER_PER_MIN)
         return 0;
 
     /* R15 (D6, §15.7): above tier_high_pct of the volume's filesystem, settle finished keys earlier, oldest key first,
@@ -950,7 +1028,7 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
     ecpolicy_state snap = *ps;
     pthread_mutex_unlock(&ps->pmu);
     if (!cluster && cfg->eager && now - snap.eager_rwin_ms < 60000 && now >= snap.eager_rwin_ms &&
-        snap.eager_rn >= ECPOLICY_EAGER_REENCODE_PER_MIN)
+        snap.eager_rn + snap.eager_rinflight >= ECPOLICY_EAGER_REENCODE_PER_MIN)
         return 0;
     uint64_t cap_ms = atomic_load(&db->lead_cap_ms);
     int64_t retain = cap_ms ? (int64_t)cap_ms : ECCOLD_RETAIN_S_DEFAULT * 1000LL;

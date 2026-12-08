@@ -16,6 +16,13 @@
 #define TSDB_SETTLE_H
 #include "internal.h"
 struct tier;
+#define ECSETTLE_WORKERS_DEFAULT 4u
+#define ECSETTLE_WORKERS_MAX 32u
+/* Configure the number of concurrent background settle worker threads per tier (1..ECSETTLE_WORKERS_MAX; 0 resets
+ * to ECSETTLE_WORKERS_DEFAULT). Takes effect for subsequent ecsettle_tier_open calls. */
+void ecsettle_set_workers(unsigned n);
+unsigned ecsettle_workers(void);
+
 int ecsettle_tier_open(struct tier *t);
 void ecsettle_tier_quiesce(struct tier *t);
 void ecsettle_tier_close(struct tier *t);
@@ -66,6 +73,7 @@ void ecsettle_gc_object(eng *db, const struct ec_record *r);
 bool ecsettle_stopping(eng *db);
 /* R9 (E10): per-engine degraded-settle wait state (src/eccold.c), owned by ecsettle_eng. */
 typedef struct eccold_deg_wait {
+    pthread_mutex_t mu;    /* leaf lock protecting non-atomic fields across concurrent settle workers */
     uint32_t down_mask;    /* stripe-position bitmap observed down when down_since_ms started */
     int64_t down_since_ms; /* monotonic ms when down_mask was first seen down (0: not waiting) */
     int64_t last_seen_ms;  /* monotonic ms of the most recent check that observed down_mask */
@@ -76,6 +84,8 @@ typedef struct eccold_deg_wait {
     union { _Atomic bool waiting; uint64_t waiting_word_; };
 } eccold_deg_wait;
 eccold_deg_wait *ecsettle_deg_wait(eng *db);
+/* Thread-local degraded-wait signal for the current settle_engine call (race-free across concurrent workers). */
+void settle_note_waiting(bool w);
 
 /* ------------------------------------------------------------ the policy (src/ecpolicy.c, E5, R15 D6) */
 /* Picks what settles next in db (under db->lock, which the caller holds): the key into *key and its parts, referenced,
@@ -137,10 +147,14 @@ bool ecpolicy_transient(int rc);
 void ecpolicy_forget(eng *db, int64_t key);
 /* A settle happened (eager mode counts them: at most ECPOLICY_EAGER_PER_MIN a minute per engine). */
 void ecpolicy_settled(eng *db, int64_t now_ms);
+bool ecpolicy_eager_reserve(eng *db, int64_t now_ms);
+void ecpolicy_eager_done(eng *db, int64_t now_ms, bool settled);
 /* A re-encode of key failed (not STOPPED): per-key backoff for ECPOLICY_BACKOFF_MS. */
 void ecpolicy_reencode_failed(eng *db, int64_t key, int64_t now_ms);
 /* A re-encode happened (eager mode counts them: at most ECPOLICY_EAGER_REENCODE_PER_MIN a minute per engine). */
 void ecpolicy_reencoded(eng *db, int64_t now_ms);
+bool ecpolicy_eager_reencode_reserve(eng *db, int64_t now_ms);
+void ecpolicy_eager_reencode_done(eng *db, int64_t now_ms, bool reencoded);
 #define ECPOLICY_BACKOFF_MS (3600 * 1000LL)
 #define ECPOLICY_RETRY_MS (5 * 1000LL)        /* the first wait after a transient refusal */
 #define ECPOLICY_RETRY_MAX_MS (300 * 1000LL)  /* the cap of its doubling */
@@ -162,9 +176,9 @@ typedef struct ecpolicy_state {
     struct { int64_t key, at_ms; } rfail[ECPOLICY_FAILS];
     size_t nrfail;
     int64_t eager_win_ms; /* eager: the minute being counted, and its settles */
-    int eager_n;
+    int eager_n, eager_inflight;
     int64_t eager_rwin_ms; /* eager: the minute being counted for re-encodes */
-    int eager_rn;
+    int eager_rn, eager_rinflight;
     /* ecpolicy_backlog: the keys found waiting by the last pass, sorted by key, with the monotonic time (ms) each was
      * first seen waiting (a backfill into an old day is "waiting" by the partition's age at once, never by its wait). */
     struct ecpolicy_seen { int64_t key, first_ms; } *seen;

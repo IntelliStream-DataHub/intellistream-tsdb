@@ -750,8 +750,10 @@ cgroup, so `nice` does not keep your work out of its way.
   own chunks to r7-gc, each object once (a NOMEM intent write: the caller, never the swap too). A refused swap
   (`swap_discard`) hands them over only after the directory fsync of its unlinks (until then a power cut can bring the
   intent back with its temporaries and roll it forward), also after a failed intent write, and never on a failed
-  engine (the next open's sweep takes them). One settle thread per tier (nice 19, one settle at a time; never `jr_serial`, `flush_lock`,
-  `cls_rw`); `eng_halt` and `eng_close` stop and wait for a settle of their engine. The policy (`ecpolicy_pick_locked`,
+  engine (the next open's sweep takes them). Configurable concurrent settle worker threads per tier (`ec.settle.workers` /
+  `--ec-settle-workers`, default 4, range 1..32; nice 19; never `jr_serial`, `flush_lock`, `cls_rw`; leaf `deg.mu` and
+  `ps->pmu` taken under `db->lock` for eager reservation); `eng_halt` and `eng_close` stop and wait for all active
+  settle workers of their engine to drain (`se->active == 0`). The policy (`ecpolicy_pick_locked`,
   ages from `eng_now_ms`): class 0 a key after `grace_s` once no merge of it is selectable; classes 1-3 part by part, at
   most once per `coarse_s` from the newest `.ec` record's settle time; `eager` (jepsen) after a merge round or above
   1 MiB, 30 a minute; a failed key (a full store too) waits an hour, a key refused for now (`ecpolicy_transient`:
@@ -941,8 +943,10 @@ cgroup, so `nice` does not keep your work out of its way.
   fast disk deposes/quiesces only the volumes on that disk (`repld_disk_down`) without exiting the process, and
   `DOWN -> RECOVERING` reopens them from disk (`cvol_disk_reopen`, `cvol_disk_reopen_refused` for disk-down refusals
   only) to rejoin ISR; chunk stores mark `DOWN_IOERR`/`DOWN_STALLED` on EIO/ENOSPC or probe `DOWN`, route new puts to
-  surviving UP stores, and serve `PL_KIND_CHUNK` through bounded per-store 2-worker pools (routing non-UP stores to the
-  shared pool so hung disks never starve other stores or pause the shared link); `HBS_DISKS` carries live per-store
+  surviving UP stores, and serve `PL_KIND_CHUNK` through bounded per-store worker pools scaled by disk class (`:hdd` 2 /
+  2 MiB, `:ssd` 8 / 16 MiB, `:nvme` 16 / 16 MiB, legacy 4 / 4 MiB; routing non-UP stores to the shared pool so hung
+  disks never starve other stores or pause the shared link) backed by a bounded refcounted LRU cache (`rdc_mu` leaf) of
+  verified filesystem `chunk_rd` handles; `HBS_DISKS` carries live per-store
   state and `tsdb_disk_state{store,class}` is exported via `creport`.
   Tests: `test_chunksrv` (`test_spool_fallback`), `test_cluster diskstall diskeio`, `make diskfault-mutants`
   (`TSDB_DISKS_MUTANT`: `stallexit stallnoresign storeeioexit`).
@@ -1374,8 +1378,8 @@ cgroup, so `nice` does not keep your work out of its way.
     `fence_epoch` (never writing the leader's own epoch into the chunk header; mutant `repairownepoch`), verified on
     disk by `chunk_rd_scrub` before `PUT_OK`.
   - **A disk is a fault domain** (E57, §15.6): every present `--disk` runs its own `src/health.c` `O_DIRECT` probe at
-    `disk_stall_s` and every chunk store runs its own bounded 2-worker pool (`CS_STORE_WORKERS = 2` in
-    `server/chunksrv.c`). A `DOWN` fast disk deposes and quiesces only the volumes on that disk (`repld_disk_down`)
+    `disk_stall_s` and every chunk store runs its own bounded per-store worker pool scaled by disk class (`:hdd` 2,
+    `:ssd` 8, `:nvme` 16, legacy 4 in `server/chunksrv.c`). A `DOWN` fast disk deposes and quiesces only the volumes on that disk (`repld_disk_down`)
     without exiting `tsdbd`, reopening on recovery (`cvol_disk_reopen`); a chunk-store EIO/ENOSPC marks only that store
     `DOWN_IOERR` and falls back puts to surviving UP stores; only `--state-dir` or `USERS` fail-stop exits the process
     (mutants `stallexit`, `stallnoresign`, `storeeioexit`).

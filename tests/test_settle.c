@@ -3344,8 +3344,10 @@ static void r15policy_case(void)
     }
 
     /* 2. Fill-pressure settling (tier_high_pct = 80): fill hook at 85% settles keys earlier, OLDEST KEY FIRST,
-     *    younger keys only after, while still respecting merge boundaries. Kills `highnotoldest`. */
+     *    younger keys only after, while still respecting merge boundaries. Kills `highnotoldest`.
+     *    Use 1 settle worker here so the 85%->50% pulse hook deterministically observes one key at a time. */
     {
+        ecsettle_set_workers(1);
         where w;
         fresh("r15fill", &w);
         r15_init_tiers_db(&w, NULL, 0);
@@ -3405,6 +3407,7 @@ static void r15policy_case(void)
         t_close(&d);
         if (o)
             eng_close(o);
+        ecsettle_set_workers(ECSETTLE_WORKERS_DEFAULT);
     }
 
     /* 2b. Under fill pressure (85%), a key with a selectable merge is STILL skipped; only keys merges leave alone
@@ -3652,6 +3655,112 @@ static void r15policy_case(void)
            "fstatvfs), store UP gate (DOWN/REPLACING wait, log once, counter up, resume)\n");
 }
 
+/* ------------------------------------------------------------ multi-worker concurrent settles */
+
+static atomic_int cw_inflight, cw_peak, cw_hold;
+static atomic_uint_fast64_t cw_seen_keys_mask;
+
+static void cw_fill_hook(eng *db, const part *p, uint64_t stripe)
+{
+    if (stripe != 0)
+        return;
+    int cur = atomic_fetch_add(&cw_inflight, 1) + 1;
+    int pk = atomic_load(&cw_peak);
+    while (cur > pk && !atomic_compare_exchange_weak(&cw_peak, &pk, cur))
+        ;
+    if (p->partition >= 0 && p->partition < 64) {
+        uint64_t bit = 1ull << (unsigned)p->partition;
+        uint64_t prev = atomic_fetch_or(&cw_seen_keys_mask, bit);
+        /* Two workers must never start encoding the same partition simultaneously. */
+        CHECK((prev & bit) == 0);
+    }
+    /* Hold briefly until >= 2 workers overlap (or timeout), or while cw_hold is set for the stop-in-flight test. */
+    for (int i = 0; i < 100 && atomic_load(&cw_peak) < 2 && !ecsettle_stopping(db); i++)
+        sleep_ms(5);
+    while (atomic_load(&cw_hold) && !ecsettle_stopping(db))
+        sleep_ms(5);
+    atomic_fetch_sub(&cw_inflight, 1);
+}
+
+static void workers_case(void)
+{
+    /* (a) 4 workers settle 8 partitions concurrently: peak concurrency >= 2, zero double-settle, data matches oracle. */
+    {
+        ecsettle_set_workers(4);
+        CHECK(ecsettle_workers() == 4);
+        where w;
+        fresh("workers", &w);
+        tier_env(&w, 3600, 86400, 0);
+        atomic_store(&NOW, 1000);
+        eopts e = {.merge_threads = 0, .classes = 0};
+        tdb d;
+        CHECK(t_open(&w, &e, &d) == 0);
+        if (d.db) {
+            uint32_t s;
+            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &s) == 0);
+            for (int k = 0; k < 8; k++)
+                write_rows(d.db, s, k * DAY, 4000, 2000, k);
+            CHECK(eng_flush(d.db) == 0);
+            acc want = digest(d.db, "s");
+            atomic_store(&cw_inflight, 0);
+            atomic_store(&cw_peak, 0);
+            atomic_store(&cw_hold, 0);
+            atomic_store(&cw_seen_keys_mask, 0);
+            atomic_store(&settle_fill_hook, cw_fill_hook);
+            atomic_store(&NOW, 10 * DAY);
+            for (int k = 0; k < 8; k++)
+                CHECK(wait_settled(d.db, k, 20000));
+            atomic_store(&settle_fill_hook, NULL);
+            CHECK(atomic_load(&cw_peak) >= 2);
+            CHECK(atomic_load(&cw_inflight) == 0);
+            CHECK(atomic_load(&cw_seen_keys_mask) == 0xffull);
+            CHECK(same(digest(d.db, "s"), want));
+        }
+        t_close(&d);
+    }
+
+    /* (b) Clean eng_close while >= 2 workers are actively settling the same engine: all workers unwind before return. */
+    {
+        ecsettle_set_workers(4);
+        where w;
+        fresh("workersstop", &w);
+        tier_env(&w, 3600, 86400, 0);
+        atomic_store(&NOW, 1000);
+        eopts e = {.merge_threads = 0, .classes = 0};
+        tdb d;
+        CHECK(t_open(&w, &e, &d) == 0);
+        if (d.db) {
+            uint32_t s;
+            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &s) == 0);
+            for (int k = 0; k < 4; k++)
+                write_rows(d.db, s, k * DAY, 4000, 2000, k);
+            CHECK(eng_flush(d.db) == 0);
+            acc want = digest(d.db, "s");
+            atomic_store(&cw_inflight, 0);
+            atomic_store(&cw_peak, 0);
+            atomic_store(&cw_hold, 1);
+            atomic_store(&cw_seen_keys_mask, 0);
+            atomic_store(&settle_fill_hook, cw_fill_hook);
+            atomic_store(&NOW, 10 * DAY);
+            for (int i = 0; i < 400 && atomic_load(&cw_inflight) < 2; i++)
+                sleep_ms(10);
+            CHECK(atomic_load(&cw_inflight) >= 2);
+            CHECK(eng_close(d.db) == 0); /* ecsettle_eng_stop must wait for ALL in-flight workers */
+            d.db = NULL;
+            CHECK(atomic_load(&cw_inflight) == 0);
+            atomic_store(&cw_hold, 0);
+            atomic_store(&settle_fill_hook, NULL);
+            t_close(&d);
+            CHECK(t_open(&w, &e, &d) == 0);
+            if (d.db)
+                CHECK(same(digest(d.db, "s"), want));
+        }
+        t_close(&d);
+    }
+    ecsettle_set_workers(ECSETTLE_WORKERS_DEFAULT);
+    printf("  workers: 4 settle workers overlap across partitions with no double-settle and clean stop in flight\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *scratch = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", *child = NULL, *rchild = NULL;
@@ -3709,6 +3818,7 @@ int main(int argc, char **argv)
     RUN(coldops);
     RUN(reencode);
     RUN(r15policy);
+    RUN(workers);
 #undef RUN
     if (failures) {
         fprintf(stderr, "test_settle: %d failures\n", failures);

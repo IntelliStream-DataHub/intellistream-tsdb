@@ -4902,7 +4902,8 @@ static int fwd_base = 4; /* --fwd-workers */
 static int fwd_off;      /* --forward off: requests for volumes led elsewhere get MOVED (s2e's answer), never forwarded */
 /* The erasure-coded tier's settings (--ec-*, docs/config.md): parsed here, handed to the tier's attach (R8, r8f). */
 struct chunksrv_ec_cfg g_ec_cfg = {.settle_grace_s = 3600, .settle_keep_s = 86400, .settle_force_s = 3600,
-                                   .settle_wait_max_s = 7200, .cache_bytes = 0};
+                                   .settle_wait_max_s = 7200, .settle_workers = ECSETTLE_WORKERS_DEFAULT,
+                                   .cache_bytes = 0};
 static atomic_ullong fwd_seq;
 static const char *test_fwd_stall; /* TSDBD_TEST_FWD_STALL: the entry node stalls before each send while it exists */
 /* TSDBD_TEST_FWD_KNOBS=DIR (test_cluster forward): while DIR/<name> exists, prestall: the entry stalls before it builds
@@ -8998,6 +8999,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                    {"ec-settle-keep-s", required_argument, 0, 0x118},
                                    {"ec-settle-force-s", required_argument, 0, 0x119},
                                    {"ec-settle-wait-max-s", required_argument, 0, 0x11a},
+                                   {"ec-settle-workers", required_argument, 0, 0x134},
                                    {"ec-cache-mb", required_argument, 0, 0x11b},
                                    {"tier", required_argument, 0, 0x127},
                                    {"tier-cache-mb", required_argument, 0, 0x128},
@@ -9038,7 +9040,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     struct tier_cfg_entry *tier_cfg_entries = NULL;
     int ntier_cfg = 0;
     uint64_t tier_cache_mb = 0;
-    uint64_t chunk_rate = 0; /* bytes/s; 0: the peerlink's default */
+    uint64_t chunk_rate = 0; /* bytes/s; 0: unlimited (PL_RATE_UNLIMITED) */
     const char *peer_addr = NULL, *advertise = NULL, *peer_advertise = NULL, *rack = "", *secret_file = NULL;
     const char *state_dir = NULL, *power_feed = "", *bmc = "";
     const char *metrics_addr = NULL, *tenants_file = NULL;
@@ -9427,11 +9429,12 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             if (adopt_old > 0)
                 cluster_opts = 1;
             break;
-        case 0x116: chunk_rate = (uint64_t)num_arg("chunk-rate-mb-s", optarg, 1, 1 << 20) << 20; cluster_opts = 1; break;
+        case 0x116: chunk_rate = (uint64_t)num_arg("chunk-rate-mb-s", optarg, 0, 1 << 20) << 20; cluster_opts = 1; break;
         case 0x117: g_ec_cfg.settle_grace_s = (uint32_t)num_arg("ec-settle-grace-s", optarg, 0, 86400 * 365); break;
         case 0x118: g_ec_cfg.settle_keep_s = (uint32_t)num_arg("ec-settle-keep-s", optarg, 0, 86400 * 365); break;
         case 0x119: g_ec_cfg.settle_force_s = (uint32_t)num_arg("ec-settle-force-s", optarg, 0, 86400 * 365); break;
         case 0x11a: g_ec_cfg.settle_wait_max_s = (uint32_t)num_arg("ec-settle-wait-max-s", optarg, 0, 86400 * 365); break;
+        case 0x134: g_ec_cfg.settle_workers = (uint32_t)num_arg("ec-settle-workers", optarg, 1, ECSETTLE_WORKERS_MAX); break;
         case 0x11b: g_ec_cfg.cache_bytes = (uint64_t)num_arg("ec-cache-mb", optarg, 0, 1ll << 30) << 20; break;
         case 0x127: {
             if (ntier_cfg >= TIERS_STORES_MAX) {
@@ -9729,9 +9732,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         "              [--peer-allow-ipoib]\n"
                         "              [--fwd-max-age-ms 1000] [--fwd-reply-ms 30000] [--fwd-workers 4]\n"
                         "              [--disk PATH[:CLASS]]... [--role both|compute|storage] [--allow-shared-device]\n"
-                        "              [--adopt OLD] [--chunk-rate-mb-s 256]]\n"
+                        "              [--adopt OLD] [--chunk-rate-mb-s 0]]\n"
                         "             [--ec-settle-grace-s 3600] [--ec-settle-keep-s 86400] [--ec-settle-force-s 3600]\n"
-                        "             [--ec-settle-wait-max-s 7200] [--ec-cache-mb MB]\n"
+                        "             [--ec-settle-wait-max-s 7200] [--ec-settle-workers 4] [--ec-cache-mb MB]\n"
                         "             [--tier PATH[:CLASS]]... [--tier-cache-mb MB]\n"
                         "       tsdbd --witness --cluster --cluster-secret-file F --state-dir DIR [--peer-port %d|0]\n"
                         "             [--peer-listen ADDR] [--advertise HOST] [--peer-advertise HOST:PORT] [--rack NAME]\n"
@@ -10026,6 +10029,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
     }
     if (tier_cache_mb > 0)
         tsdb_tier_set_cache_bytes((size_t)(tier_cache_mb << 20));
+    ecsettle_set_workers(g_ec_cfg.settle_workers);
     /* r8f: the cluster ec volumes' cold side (server/chunkpeer.h), before tsdb_open opens the tier it hooks into */
     if (cluster_on && !witness && chunkpeer_cluster_start(dir) != 0) {
         fprintf(stderr, "tsdbd: the peer cold ops do not start\n");
@@ -10510,10 +10514,11 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         const char *chunk_paths[CHUNKSRV_DIRS_MAX];
         int chunk_prefs[CHUNKSRV_DIRS_MAX];
         bool chunk_draining[CHUNKSRV_DIRS_MAX];
+        int chunk_classes[CHUNKSRV_DIRS_MAX];
         int nchunk = 0;
-        disks_chunk_layout(chunk_paths, chunk_prefs, chunk_draining, CHUNKSRV_DIRS_MAX, &nchunk);
-        if (chunksrv_cluster_start_ex(chunk_paths, chunk_prefs, chunk_draining, nchunk, chunk_rate, cerr,
-                                      sizeof cerr) != 0) {
+        disks_chunk_layout_ex(chunk_paths, chunk_prefs, chunk_draining, chunk_classes, CHUNKSRV_DIRS_MAX, &nchunk);
+        if (chunksrv_cluster_start_ex2(chunk_paths, chunk_prefs, chunk_draining, chunk_classes, nchunk, chunk_rate,
+                                       cerr, sizeof cerr) != 0) {
             fprintf(stderr, "tsdbd: %s\n", cerr);
             disks_stop();
             scrubd_stop();
