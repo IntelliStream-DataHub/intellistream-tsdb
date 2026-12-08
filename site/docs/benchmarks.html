@@ -318,12 +318,12 @@ over 40 GbE Ethernet, batches of 250,000 rows, 4 pipelined batches per connectio
 <div class="table-wrap"><table>
 <thead><tr><th scope="col">Configuration</th><th scope="col">Wire</th><th scope="col" class="num">Net throughput</th><th scope="col" class="num">Physical writes</th><th scope="col" class="num">Rows (12 s)</th><th scope="col" class="num">Median p50</th><th scope="col" class="num">Max node p99</th></tr></thead>
 <tbody>
-<tr><td><code>replication = 3</code>, 40 GbE TCP</td><td>ZSTD</td><td class="num"><strong>185.5 M rows/s</strong></td><td class="num">~556 M/s</td><td class="num">2.25 B</td><td class="num">180.9 ms</td><td class="num">319.2 ms</td></tr>
-<tr><td><code>replication = 3</code>, 56 Gbps IB RDMA</td><td>ZSTD</td><td class="num"><strong>189.9 M rows/s</strong></td><td class="num">~570 M/s</td><td class="num">2.30 B</td><td class="num">181.9 ms</td><td class="num"><strong>228.2 ms</strong> (−29%)</td></tr>
-<tr><td><code>replication = 3</code>, 40 GbE TCP</td><td>raw</td><td class="num"><strong>153.8 M rows/s</strong></td><td class="num">~461 M/s</td><td class="num">1.87 B</td><td class="num">245.5 ms</td><td class="num">469.0 ms</td></tr>
-<tr><td><code>replication = 3</code>, 56 Gbps IB RDMA</td><td>raw</td><td class="num"><strong>156.1 M rows/s</strong></td><td class="num">~468 M/s</td><td class="num">1.90 B</td><td class="num">247.3 ms</td><td class="num"><strong>286.0 ms</strong> (−39%)</td></tr>
+<tr><td><code>replication = 3</code>, 40 GbE TCP</td><td>ZSTD</td><td class="num"><strong>351.9 M rows/s</strong></td><td class="num">~1,056 M/s</td><td class="num">4.25 B</td><td class="num">90.6 ms</td><td class="num">129.6 ms</td></tr>
+<tr><td><code>replication = 3</code>, 56 Gbps IB RDMA</td><td>ZSTD</td><td class="num"><strong>357.6 M rows/s</strong></td><td class="num">~1,073 M/s</td><td class="num">4.32 B</td><td class="num">89.0 ms</td><td class="num"><strong>121.3 ms</strong> (−6%)</td></tr>
+<tr><td><code>replication = 3</code>, 40 GbE TCP</td><td>raw</td><td class="num"><strong>364.8 M rows/s</strong></td><td class="num">~1,094 M/s</td><td class="num">4.40 B</td><td class="num">94.2 ms</td><td class="num">137.2 ms</td></tr>
+<tr><td><code>replication = 3</code>, 56 Gbps IB RDMA</td><td>raw</td><td class="num"><strong>372.0 M rows/s</strong></td><td class="num">~1,116 M/s</td><td class="num">4.49 B</td><td class="num">91.3 ms</td><td class="num"><strong>132.2 ms</strong> (−4%)</td></tr>
 </tbody></table></div>
-<h3>5-node mixed-storage cluster (4× Xeon Gold 6148 NVMe + 1× Xeon E5-2697 v4 SATA SSD)</h3>
+<h3>5-node mixed-storage cluster (4× Xeon Gold 6148 NVMe + 1× Xeon E5-2697 v4 SATA SSD, earlier 0.11.0 build <code>1171dfff</code>)</h3>
 <div class="table-wrap"><table>
 <thead><tr><th scope="col">Configuration</th><th scope="col">Wire</th><th scope="col" class="num">Net throughput</th><th scope="col" class="num">Rows (12 s)</th><th scope="col" class="num">Wire bandwidth</th><th scope="col">Notes</th></tr></thead>
 <tbody>
@@ -332,10 +332,12 @@ over 40 GbE Ethernet, batches of 250,000 rows, 4 pipelined batches per connectio
 <tr><td><code>replication = 3</code>, 40 GbE TCP</td><td>ZSTD</td><td class="num"><strong>132.6 M rows/s</strong></td><td class="num">1.62 B</td><td class="num">186 MB/s</td><td>2 pure-NVMe leaders: 46.6–48.4 M/s; 3 leaders with SATA replica: 10.9–15.8 M/s</td></tr>
 <tr><td><code>replication = 3</code>, 56 Gbps IB RDMA</td><td>ZSTD</td><td class="num"><strong>132.9 M rows/s</strong></td><td class="num">1.62 B</td><td class="num">187 MB/s</td><td>2 pure-NVMe leaders: 46.7–48.6 M/s (p99 183–188 ms vs 213 ms TCP)</td></tr>
 </tbody></table></div>
-<p>In the 4-node all-NVMe cluster, InfiniBand RDMA reduced worst-node p99 latency by 29% (compressed) and 39% (raw)
-while sustaining up to <strong>64.4 M net replicated rows/s</strong> on a single leader node. In the 5-node mixed
-cluster, synchronous ISR durability means any volume placing a replica on the SATA SSD runs at SATA <code>fsync</code>
-speed while volumes placed purely on NVMe run at full NVMe speed.</p>
+<p>In the 4-node all-NVMe cluster (mean of 2 fresh rested runs per configuration), 56 Gbps InfiniBand RDMA sustained
+<strong>372.0 M net replicated rows/s</strong> (<strong>1.12 billion physical replica writes/s</strong>) uncompressed at
+34.1 Gbps client wire bandwidth and <strong>357.6 M net rows/s</strong> with ZSTD wire compression, with individual
+leader nodes sustaining up to <strong>136.2 M net replicated rows/s</strong>. In the 5-node mixed cluster, synchronous
+ISR durability means any volume placing a replica on the SATA SSD runs at SATA <code>fsync</code> speed while volumes
+placed purely on NVMe run at full NVMe speed.</p>
 
 <h2 id="yourself">Measure it yourself</h2>
 <p>Clone the repository and run <code>tools/bench-tsdb.sh --quick</code> first to see that it works. It builds an

@@ -135,9 +135,10 @@ is ClickHouse as a library.
 - **Read:** the whole table in hourly buckets. Time-weighted averages and LTTB were not measured at this size.
 
 **Cluster ingestion (v0.11.0):** on a 4-node all-NVMe cluster (`replication = 3`, durable `fsync` on), tsdb 0.11.0
-sustains **189.9 M net replicated rows/s** (~570 M physical replica writes/s) over 56 Gbps InfiniBand RDMA
-(**185.5 M rows/s** over 40 GbE TCP, with RDMA cutting max p99 latency by 29%). On a 5-node cluster at
-`replication = 1`, it sustains **388.5 M rows/s** compressed (**352.6 M rows/s** raw at 32.3 Gbps).
+sustains **372.0 M net replicated rows/s** (~1.12 billion physical replica writes/s) uncompressed over 56 Gbps
+InfiniBand RDMA (**357.6 M rows/s** with ZSTD wire compression; **351.9–364.8 M rows/s** over 40 GbE TCP). On a
+5-node mixed-storage cluster at `replication = 1` (earlier 0.11.0 build `1171dfff`), it sustained **388.5 M rows/s**
+compressed (**352.6 M rows/s** raw at 32.3 Gbps).
 
 Exact numbers: [BENCHMARKS.md](BENCHMARKS.md).
 

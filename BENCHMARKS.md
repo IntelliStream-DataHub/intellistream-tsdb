@@ -655,16 +655,16 @@ Version 0.11.0 adds replicated cluster volumes and native InfiniBand RDMA peer l
 client drivers on separate hosts over 40 GbE Ethernet, batches of 250,000 rows, 4 pipelined batches per connection,
 12 s sustained, **0 errors** across all runs). Full breakdown: [bench/dbcmp/results/0.11.0.md](bench/dbcmp/results/0.11.0.md).
 
-**4-node homogeneous all-NVMe cluster** (4× dual-socket Intel Xeon Gold 6148, NVMe, 8 volumes):
+**4-node homogeneous all-NVMe cluster** (4× dual-socket Intel Xeon Gold 6148, NVMe, 8 volumes, mean of 2 rested runs at `2a1a6e3b`):
 
 | configuration | wire | aggregate net throughput | physical replica writes | rows (12 s) | median p50 | max node p99 |
 |---|---|---:|---:|---:|---:|---:|
-| `replication = 3`, 40 GbE TCP | ZSTD | **185.5 M rows/s** | ~556 M/s | 2.25 B | 180.9 ms | 319.2 ms |
-| `replication = 3`, 56 Gbps IB RDMA | ZSTD | **189.9 M rows/s** | ~570 M/s | 2.30 B | 181.9 ms | **228.2 ms** (-29%) |
-| `replication = 3`, 40 GbE TCP | raw | **153.8 M rows/s** | ~461 M/s | 1.87 B | 245.5 ms | 469.0 ms |
-| `replication = 3`, 56 Gbps IB RDMA | raw | **156.1 M rows/s** | ~468 M/s | 1.90 B | 247.3 ms | **286.0 ms** (-39%) |
+| `replication = 3`, 40 GbE TCP | ZSTD | **351.9 M rows/s** | ~1,056 M/s | 4.25 B | 90.6 ms | 129.6 ms |
+| `replication = 3`, 56 Gbps IB RDMA | ZSTD | **357.6 M rows/s** | ~1,073 M/s | 4.32 B | 89.0 ms | **121.3 ms** (-6%) |
+| `replication = 3`, 40 GbE TCP | raw | **364.8 M rows/s** | ~1,094 M/s | 4.40 B | 94.2 ms | 137.2 ms |
+| `replication = 3`, 56 Gbps IB RDMA | raw | **372.0 M rows/s** | ~1,116 M/s | 4.49 B | 91.3 ms | **132.2 ms** (-4%) |
 
-**5-node mixed-storage cluster** (4× Xeon Gold 6148 NVMe + 1× Xeon E5-2697 v4 SATA SSD, 10 volumes):
+**5-node mixed-storage cluster** (4× Xeon Gold 6148 NVMe + 1× Xeon E5-2697 v4 SATA SSD, 10 volumes, `1171dfff`):
 
 | configuration | wire | aggregate net throughput | rows (12 s) | wire bandwidth | notes |
 |---|---|---:|---:|---:|---|
