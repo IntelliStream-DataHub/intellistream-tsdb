@@ -5812,7 +5812,8 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
                  meta_member_state_name(b->state), (unsigned long long)a->incarnation,
                  (unsigned long long)b->incarnation);
         {
-            const struct meta_member *rep_mb = a->replaced_by ? meta_member(next, a->replaced_by) : NULL;
+            const struct meta_member *rep_a = a->replaced_by ? meta_member(next, a->replaced_by) : NULL;
+            const struct meta_member *rep_b = b->replaced_by ? meta_member(next, b->replaced_by) : NULL;
             uint32_t bj = 0;
             for (uint32_t j = 0; j < a->ndisks && j < META_DISKS_MAX; j++) {
                 if (bj < b->ndisks && memcmp(a->disks[j].store_id, b->disks[bj].store_id, 16) == 0) {
@@ -5822,9 +5823,11 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
                     bj++;
                     continue;
                 }
-                /* R13 r13-adopt: a non-DESTROYED disk may leave member a ONLY if transferred to a->replaced_by. */
-                if (rep_mb && a->disks[j].state != META_STORE_DESTROYED &&
-                    meta_member_disk(rep_mb, a->disks[j].store_id) != NULL)
+                /* R13 r13-adopt: a non-DESTROYED disk may leave member a ONLY if transferred to its replacement
+                 * (a->replaced_by before the entry, or b->replaced_by when NODE_REPLACE ran earlier in the same entry). */
+                if (a->disks[j].state != META_STORE_DESTROYED &&
+                    ((rep_a && meta_member_disk(rep_a, a->disks[j].store_id) != NULL) ||
+                     (rep_b && meta_member_disk(rep_b, a->disks[j].store_id) != NULL)))
                     continue;
                 if (b->ndisks < a->ndisks)
                     FAIL("member %u: disk count went down (%u -> %u)", a->id, a->ndisks, b->ndisks);

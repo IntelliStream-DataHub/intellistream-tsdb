@@ -2725,6 +2725,46 @@ static void test_r13_meta(void)
         CHECK(meta_member_disk(meta_member(&ma, 3), d_a1.store_id) != NULL &&
               meta_member_disk(meta_member(&ma, 3), d_a2.store_id) != NULL);
 
+        /* meta_check_step must accept NODE_REPLACE + STORE_ADD batched in the same entry (a->replaced_by == 0,
+         * b->replaced_by == target), and STORE_ADD + NODE_REPLACE(0) batched in the same entry. */
+        {
+            struct meta_state mb1, mb1_prev;
+            init_cluster(&mb1, &e, META_MODE_REPLICATED, 4);
+            struct meta_disk d_b1 = make_disk(6011, META_DISK_NVME, META_DISK_USE_ALL);
+            struct meta_disk d_b2 = make_disk(6012, META_DISK_SSD, META_DISK_USE_ALL);
+            meta_op_store_add(&e, 2, &d_b1);
+            meta_op_store_add(&e, 2, &d_b2);
+            CHECK(apply1(&mb1, &e, res, 8) == META_OK && res[0] == META_OK && res[1] == META_OK);
+
+            /* Batch 1: NODE_REPLACE(2, 3) + STORE_ADD(3, d_b1) in one entry */
+            meta_copy(&mb1_prev, &mb1);
+            meta_op_node_replace(&e, 2, 3);
+            meta_op_store_add(&e, 3, &d_b1);
+            CHECK(apply1(&mb1, &e, res, 8) == META_OK && res[0] == META_OK && res[1] == META_OK);
+            CHECK(meta_check_step(&mb1_prev, &mb1, why, sizeof why) == 0);
+            meta_free(&mb1_prev);
+
+            /* Batch 2: STORE_ADD(3, d_b2) + NODE_REPLACE(2, 0) in one entry */
+            meta_copy(&mb1_prev, &mb1);
+            meta_op_store_add(&e, 3, &d_b2);
+            meta_op_node_replace(&e, 2, 0);
+            CHECK(apply1(&mb1, &e, res, 8) == META_OK && res[0] == META_OK && res[1] == META_OK);
+            CHECK(meta_check_step(&mb1_prev, &mb1, why, sizeof why) == 0);
+            meta_free(&mb1_prev);
+
+            /* Unauthorized transfer when neither a->replaced_by nor b->replaced_by names the recipient: still rejected. */
+            meta_copy(&mb1_prev, &mb1);
+            struct meta_member *m3 = (struct meta_member *)meta_member(&mb1, 3);
+            struct meta_member *m4x = (struct meta_member *)meta_member(&mb1, 4);
+            m4x->disks[m4x->ndisks++] = m3->disks[0];
+            for (uint32_t j = 1; j < m3->ndisks; j++)
+                m3->disks[j - 1] = m3->disks[j];
+            m3->ndisks--;
+            CHECK(meta_check_step(&mb1_prev, &mb1, why, sizeof why) != 0);
+            meta_free(&mb1_prev);
+            meta_free(&mb1);
+        }
+
         /* meta_check_step must reject a disk leaving node 2 to a member other than replaced_by (node 4). */
         struct meta_state mbad;
         meta_copy(&mbad, &mprev);
