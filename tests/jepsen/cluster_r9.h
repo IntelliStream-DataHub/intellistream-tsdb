@@ -1323,25 +1323,30 @@ static void nem_hold(void)
 {
     if (!rep_wait_whole(60000))
         return;
+    /* Wait until the Raft metadata group has >= 3 live voters so killing a held follower cannot lose Raft quorum. */
+    for (int64_t tw = now_ms(); r9_live_voters(NULL) < 3 && now_ms() - tw < 30000; hold_ms(200))
+        ;
     struct meta_volume mv;
     if (r9_vol_rec(&mv) != 0)
         return;
 
-    /* Pick a live follower of kvr; on EC, prefer one that is ALSO a stripe holder so degraded settles exercise. */
+    /* Pick a live follower of kvr; on EC, prefer one in stripe positions 0..(1+m-1) so even small k'=1 objects
+     * exercise degraded settles, falling back to any stripe holder. */
     int F = -1;
     int lead = atomic_load(&kv_leader);
     int rl = r9_find_raft_leader();
-    for (int pass = 0; pass < 3 && F < 0; pass++) {
+    for (int pass = 0; pass < 4 && F < 0; pass++) {
         for (int r = 0; r < rep_n && F < 0; r++) {
             int ni = rep_nodes[r];
             if (ni < 0 || nodes[ni].dead_for_good || ni == lead)
                 continue;
-            if (pass < 2 && ni == rl)
+            if (pass < 3 && ni == rl)
                 continue;
-            if (pass == 0 && want_ec_k) {
+            if (pass < 2 && want_ec_k) {
                 int in_s = 0;
                 uint32_t nid = atomic_load(&nodes[ni].id);
-                for (uint32_t p = 0; p < mv.nstripe; p++)
+                uint32_t lim = (pass == 0 && (uint32_t)(1 + want_ec_m) < mv.nstripe) ? (uint32_t)(1 + want_ec_m) : mv.nstripe;
+                for (uint32_t p = 0; p < lim; p++)
                     in_s |= (mv.stripe[p] == nid);
                 if (!in_s)
                     continue;
@@ -1394,9 +1399,17 @@ static void nem_hold(void)
         fprintf(stderr, "jepsen-cluster: FAIL: r9: hold: held node %d went OUT while hold was active\n", F);
     }
     if (want_ec_k) {
+        /* Continuous merges on an actively written key can delay the first degraded settle past hold_dur_ms; wait
+         * briefly (well inside the 120 s hold margin) for a degraded settle to commit while F is still held DOWN. */
         int deg1 = r9_count_degraded_ec_parts_on_leader();
+        for (int64_t tw = now_ms(); ec_settles && deg1 <= deg0 && now_ms() - tw < 25000; hold_ms(500))
+            deg1 = r9_count_degraded_ec_parts_on_leader();
         if (deg1 > deg0)
             r9_hold_deg_ec += (unsigned)(deg1 - deg0);
+        if (r9_member_state(fid, &mst, &huntil) == 0 && mst == META_OUT) {
+            r9_hold_out_bad++;
+            fprintf(stderr, "jepsen-cluster: FAIL: r9: hold: held node %d went OUT while waiting for degraded settle\n", F);
+        }
     }
 
     /* Restart F while hold is still active so leader keeps E29 DOWN/held WAL retention until F rejoins ISR;

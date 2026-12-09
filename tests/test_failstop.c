@@ -446,16 +446,20 @@ static bool is_failed(tsdb *db, const char *expect)
 {
     char msg[256];
     int rc = tsdb_failed(db, msg, sizeof msg);
-    if (rc == TSDB_ERR_IO && expect && !strstr(msg, expect)) {
-        fprintf(stderr, "failure message \"%s\" lacks \"%s\"\n", msg, expect);
-        failures++;
-    }
     /* the per-volume flag that tsdbd --metrics-port reports as tsdb_failed agrees */
     int any = 0;
     for (uint32_t i = 0; i < tsdb_volume_count(db); i++) {
         tsdb_volume_stats vs;
         if (tsdb_get_volume_stats(db, i, &vs) == 0)
             any |= vs.failed;
+    }
+    /* Failure is monotonic: if a background thread failed the db between tsdb_failed() and tsdb_get_volume_stats(),
+     * re-read tsdb_failed() once so polling loops (test_background_sync) do not flake on the transition window. */
+    if (any && rc != TSDB_ERR_IO)
+        rc = tsdb_failed(db, msg, sizeof msg);
+    if (rc == TSDB_ERR_IO && expect && !strstr(msg, expect)) {
+        fprintf(stderr, "failure message \"%s\" lacks \"%s\"\n", msg, expect);
+        failures++;
     }
     if (any != (rc == TSDB_ERR_IO)) {
         fprintf(stderr, "tsdb_get_volume_stats: failed=%d, tsdb_failed=%d\n", any, rc);

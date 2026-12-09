@@ -965,6 +965,15 @@ int chunksrv_cluster_start(const char *const *paths, int n, uint64_t rate, char 
     return chunksrv_cluster_start_ex2(paths, NULL, NULL, NULL, n, rate, err, errlen);
 }
 
+void chunksrv_cluster_abort_calls(void)
+{
+    struct chunksrv *cs = chunksrv_cluster_hold();
+    if (cs) {
+        chunksrv_abort_calls(cs);
+        chunksrv_cluster_release();
+    }
+}
+
 void chunksrv_cluster_stop(void)
 {
     if (!G.started)

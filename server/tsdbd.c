@@ -11014,6 +11014,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         scrubd_stop();
         dom_disk_shutdown(); /* stop per-disk probes & recovery threads before cluster/cvol/chunksrv close */
         cluster_stop();
+        chunksrv_cluster_abort_calls(); /* wake outbound chunk calls so sfill/drain/cvol workers join promptly;
+                                         * remaining shutdown-time remote reads return TSDB_ERR_UNAVAILABLE at once */
         cvol_backup_stop();   /* stops volume backup workers while chunk server & db are still open */
         sfill_cluster_stop(); /* stops fill workers while chunk server & db are still open */
         disks_drain_stop();   /* stops local chunk drain driver while chunk server is still open */

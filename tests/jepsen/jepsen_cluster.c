@@ -4315,12 +4315,31 @@ static void nem_terminal(void)
         win += cls_defer_s * 1000;
     if (fo) {
         /* a failover needs another ISR member to promote: a leader that is the ISR alone (the others not yet back
-         * after the faults before) is only cut, and the point never fires (seed 12103 epoll) */
+         * after the faults before) is only cut, and the point never fires (seed 12103 epoll). Also wait for at least
+         * one acknowledged write on the current leader with the full ISR so we never cut a leader that just restarted,
+         * resigned its old epoch, and is already a replica (which would skip demote() and depose-before-reopen). */
         int64_t tw = now_ms();
-        uint64_t ver;
-        int m;
-        while ((m = rep_isr_mask(&ver)) != rep_full_mask() && now_ms() - tw < 60000)
+        uint64_t ver, ok0 = 0;
+        int m = 0, ok_l = -1;
+        for (;;) {
+            m = rep_isr_mask(&ver);
+            int cur_l = atomic_load(&kv_leader);
+            if (m == rep_full_mask() && cur_l >= 0) {
+                if (!want_rep || !atomic_load(&kv_run))
+                    break;
+                if (ok_l != cur_l) {
+                    ok_l = cur_l;
+                    ok0 = atomic_load(&kv_ok);
+                } else if (atomic_load(&kv_ok) > ok0) {
+                    break;
+                }
+            } else {
+                ok_l = -1;
+            }
+            if (now_ms() - tw >= 60000)
+                break;
             usleep(200000);
+        }
         if (m != rep_full_mask())
             fprintf(stderr, "jepsen-cluster: the ISR of kvr is not whole (mask %d) 60 s before the failover point %s\n", m,
                     cps[term_cp].name);

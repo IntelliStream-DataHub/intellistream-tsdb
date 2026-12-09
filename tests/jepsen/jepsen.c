@@ -1090,6 +1090,7 @@ static bool log_env_failure(const char *path, long from)
 static const char *rm_cmd; /* set by main: how the run's directories are removed */
 __attribute__((noreturn)) static void bail(int code)
 {
+    outage_keep_log(); /* idempotent: preserves outage-s<seed>.server.log even on early startup crashes */
     if (code == 2 && death_problems > 0)
         code = 1;
     if (code == 1) {

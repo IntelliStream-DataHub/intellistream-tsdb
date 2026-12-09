@@ -3236,6 +3236,250 @@ static void test_scrub_pause_per_store(void)
     printf("  scrub_pause_per_store: put burst on st0 kept st0 paused while st1 completed full pass\n");
 }
 
+struct abort_call_arg {
+    struct chunksrv *a;
+    int fd;
+    struct cs_put_meta m;
+    uint64_t sum;
+    uint8_t op;
+    int kind;
+    _Atomic int entered;
+    int rc_call;
+    int rc_put;
+    int64_t ms_call;
+    int64_t ms_put;
+};
+
+struct abort_hold_ctx {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool entered;
+    bool release;
+};
+
+static int abort_hold_objlist_fn(void *arg, uint32_t volume, uint64_t max_version, bool has_cursor,
+                                 const uint8_t cursor_oid[16], uint32_t max_entries, size_t max_bytes,
+                                 uint8_t vuuid_out[16], struct cs_objlist_item **items_out, uint32_t *n_out,
+                                 bool *more_out)
+{
+    struct abort_hold_ctx *h = arg;
+    (void)volume;
+    (void)max_version;
+    (void)has_cursor;
+    (void)cursor_oid;
+    (void)max_entries;
+    (void)max_bytes;
+    pthread_mutex_lock(&h->mu);
+    h->entered = true;
+    pthread_cond_broadcast(&h->cv);
+    while (!h->release)
+        pthread_cond_wait(&h->cv, &h->mu);
+    pthread_mutex_unlock(&h->mu);
+    memcpy(vuuid_out, VUUID, 16);
+    *items_out = NULL;
+    *n_out = 0;
+    *more_out = false;
+    return 0;
+}
+
+static int64_t t_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void *abort_call_thr(void *arg)
+{
+    struct abort_call_arg *x = arg;
+    struct cs_req r = {.op = x->op, .volume = 1, .pos = 0, .len = 16};
+    int32_t erc = 0;
+    uint8_t *body = NULL;
+    size_t bl = 0;
+    atomic_fetch_add(&x->entered, 1);
+    int64_t t0 = t_mono_ms();
+    x->rc_call = chunksrv_call_kind(x->a, 2, x->kind, &r, 30000, &erc, &body, &bl);
+    x->ms_call = t_mono_ms() - t0;
+    free(body);
+    return NULL;
+}
+
+static void *abort_put_thr(void *arg)
+{
+    struct abort_call_arg *x = arg;
+    atomic_fetch_add(&x->entered, 1);
+    int64_t t0 = t_mono_ms();
+    x->rc_put = chunksrv_put_remote(x->a, 2, &x->m, x->fd, 0, x->sum, 30000);
+    x->ms_put = t_mono_ms() - t0;
+    return NULL;
+}
+
+/* Shutdown abort: chunksrv_abort_calls() must wake outbound chunk RPCs and remote puts promptly both when waiting for
+ * a down peer's link AND when already in flight waiting on pd->cv (reply wait / queued bulk put job). */
+static void test_abort_calls(void)
+{
+    char err[256] = "";
+    /* Part 1: down peer (waiting-for-link paths in send_until and put_remote). */
+    struct chunksrv *a = chunksrv_open(NULL, 0, err, sizeof err);
+    struct chunksrv *b = chunksrv_open(NULL, 0, err, sizeof err);
+    CHECK(a != NULL && b != NULL);
+    if (!a || !b) {
+        chunksrv_close(a);
+        chunksrv_close(b);
+        return;
+    }
+    static const uint8_t secret[32] = {29};
+    struct chunksrv_net_cfg ca = {.self_id = 1, .secret = secret, .secret_len = sizeof secret};
+    memcpy(ca.uuid, CLUSTER, 16);
+    struct chunksrv_net_cfg cb = ca;
+    cb.self_id = 2;
+    ca.ident[0] = 1, cb.ident[0] = 2;
+    CHECK(chunksrv_listen(a, &ca) == 0 && chunksrv_listen(b, &cb) == 0);
+    CHECK(peerlink_listen(chunksrv_peerlink(a), 0) > 0);
+    int dead_port = peerlink_listen(chunksrv_peerlink(b), 0);
+    CHECK(dead_port > 0);
+    chunksrv_close(b); /* close b immediately so peer 2 stays down */
+
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", dead_port);
+    CHECK(chunksrv_set_peer(a, 2, addr) == 0);
+
+    char ppath[PATH_MAX + 32];
+    snprintf(ppath, sizeof ppath, "%s/abort_put.bin", S);
+    int fd = open(ppath, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    CHECK(fd >= 0);
+    uint8_t zero[4104] = {0};
+    CHECK(fd >= 0 && write(fd, zero, sizeof zero) == (ssize_t)sizeof zero);
+
+    struct abort_call_arg arg = {
+        .a = a,
+        .fd = fd,
+        .m = {.volume = 1, .epoch = 1, .pos = 0, .g = {.k = 1, .m = 2, .cell = 4096, .len = 4096}},
+        .op = CS_OP_READ,
+        .kind = PL_KIND_CHUNKR,
+    };
+    pthread_t t1, t2;
+    CHECK(pthread_create(&t1, NULL, abort_call_thr, &arg) == 0);
+    CHECK(pthread_create(&t2, NULL, abort_put_thr, &arg) == 0);
+    for (int i = 0; i < 500 && atomic_load(&arg.entered) < 2; i++)
+        nanosleep(&(struct timespec){0, 5 * 1000000L}, NULL);
+    CHECK(atomic_load(&arg.entered) == 2);
+    nanosleep(&(struct timespec){0, 100 * 1000000L}, NULL);
+    chunksrv_abort_calls(a);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    CHECK(arg.rc_call == TSDB_ERR_UNAVAILABLE && arg.ms_call >= 50 && arg.ms_call < 3000);
+    CHECK(arg.rc_put == TSDB_ERR_UNAVAILABLE && arg.ms_put >= 50 && arg.ms_put < 3000);
+
+    /* Subsequent call after abort returns immediately. */
+    struct cs_req r = {.op = CS_OP_READ, .volume = 1, .pos = 0};
+    int32_t erc = 0;
+    uint8_t *body = NULL;
+    size_t bl = 0;
+    int64_t t0 = t_mono_ms();
+    CHECK(chunksrv_call_kind(a, 2, PL_KIND_CHUNKR, &r, 30000, &erc, &body, &bl) == TSDB_ERR_UNAVAILABLE);
+    CHECK(t_mono_ms() - t0 < 500);
+    free(body);
+
+    if (fd >= 0)
+        close(fd);
+    chunksrv_close(a);
+
+    /* Part 2: live peer withholding replies (exercises pd->aborted + pd->cv wakeup for in-flight RPC and queued bulk
+     * put job, plus put_job_done cleanup after early abort). */
+    char dir[PATH_MAX], st[PATH_MAX + 16];
+    fresh("abort_live", dir, sizeof dir);
+    mkstore(dir, 0, 2, true, st, sizeof st);
+    b = open1(st);
+    a = chunksrv_open(NULL, 0, err, sizeof err);
+    CHECK(a != NULL && b != NULL);
+    if (!a || !b) {
+        chunksrv_close(a);
+        chunksrv_close(b);
+        return;
+    }
+    struct abort_hold_ctx hold = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+    chunksrv_set_objlist(b, abort_hold_objlist_fn, &hold);
+    CHECK(chunksrv_listen(a, &ca) == 0 && chunksrv_listen(b, &cb) == 0);
+    int pa = peerlink_listen(chunksrv_peerlink(a), 0);
+    int pb = peerlink_listen(chunksrv_peerlink(b), 0);
+    CHECK(pa > 0 && pb > 0);
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pb);
+    CHECK(chunksrv_set_peer(a, 2, addr) == 0);
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pa);
+    CHECK(chunksrv_set_peer(b, 1, addr) == 0);
+
+    cdata c;
+    cdata_make(&c, 4, 0, 4096, 40000, 101);
+    int pfd = chunksrv_stage(dir, &c.m.g, c.m.pos, c.cells, c.sums);
+    CHECK(pfd >= 0);
+
+    /* Bring both PL_KIND_CHUNK and PL_KIND_CHUNKB links up before stalling replies. */
+    struct cs_req er = {.op = CS_OP_EPOCH, .volume = c.m.volume, .epoch = 1};
+    uint8_t *eb = NULL;
+    size_t ebl = 0;
+    CHECK(chunksrv_call(a, 2, &er, 10000, &erc, &eb, &ebl) == 0 && erc == 0);
+    free(eb);
+    struct plink *lb = peerlink_find(chunksrv_peerlink(a), 2, PL_KIND_CHUNKB);
+    for (int i = 0; i < 500 && !(lb && plink_up(lb)); i++) {
+        nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
+        lb = peerlink_find(chunksrv_peerlink(a), 2, PL_KIND_CHUNKB);
+    }
+    CHECK(lb && plink_up(lb));
+
+    chunksrv_test_put_delay_ms = 5000;
+    struct abort_call_arg live = {
+        .a = a,
+        .fd = pfd,
+        .m = c.m,
+        .sum = cs_sums_hash(c.sums, c.ncells),
+        .op = CS_OP_OBJLIST,
+        .kind = PL_KIND_CHUNK,
+    };
+    CHECK(pthread_create(&t1, NULL, abort_call_thr, &live) == 0);
+    CHECK(pthread_create(&t2, NULL, abort_put_thr, &live) == 0);
+
+    /* Wait until peer b is actually inside the OBJLIST handler (so a is blocked on pd->cv), plus 150 ms so the
+     * bulk put job is queued and waiting on pd->cv while b sleeps in chunksrv_test_put_delay_ms. */
+    pthread_mutex_lock(&hold.mu);
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 10;
+    while (!hold.entered) {
+        if (pthread_cond_timedwait(&hold.cv, &hold.mu, &dl) == ETIMEDOUT)
+            break;
+    }
+    bool got_in = hold.entered;
+    pthread_mutex_unlock(&hold.mu);
+    CHECK(got_in);
+    for (int i = 0; i < 500 && atomic_load(&live.entered) < 2; i++)
+        nanosleep(&(struct timespec){0, 5 * 1000000L}, NULL);
+    CHECK(atomic_load(&live.entered) == 2);
+    nanosleep(&(struct timespec){0, 150 * 1000000L}, NULL);
+
+    chunksrv_abort_calls(a);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    CHECK(live.rc_call == TSDB_ERR_UNAVAILABLE && live.ms_call >= 100 && live.ms_call < 2500);
+    CHECK(live.rc_put == TSDB_ERR_UNAVAILABLE && live.ms_put >= 100 && live.ms_put < 2500);
+
+    /* Release the stalled handler on b and close cleanly (exercises late put_job_done cleanup after abort). */
+    pthread_mutex_lock(&hold.mu);
+    hold.release = true;
+    pthread_cond_broadcast(&hold.cv);
+    pthread_mutex_unlock(&hold.mu);
+    chunksrv_test_put_delay_ms = 0;
+    if (pfd >= 0)
+        close(pfd);
+    cdata_free(&c);
+    chunksrv_close(a);
+    chunksrv_close(b);
+    pthread_cond_destroy(&hold.cv);
+    pthread_mutex_destroy(&hold.mu);
+    printf("  abort_calls: down(CHUNKR %lld ms, PUT %lld ms) live(RPC %lld ms, PUT %lld ms)\n",
+           (long long)arg.ms_call, (long long)arg.ms_put, (long long)live.ms_call, (long long)live.ms_put);
+}
+
 int main(int argc, char **argv)
 {
     const char *mutant = NULL, *base = "/tmp";
@@ -3324,6 +3568,7 @@ int main(int argc, char **argv)
     test_rdcache();
     test_rebuild_and_parallel_puts();
     test_scrub_pause_per_store();
+    test_abort_calls();
 out:
     if (fails == 0) {
         char cmd[PATH_MAX + 16];

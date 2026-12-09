@@ -330,6 +330,9 @@ uint64_t chunksrv_link_up_seq(struct chunksrv *cs);
 uint64_t chunksrv_peer_link_gen(struct chunksrv *cs, uint32_t peer);
 /* Stops the workers and the links (no call of the client half may be running); chunksrv_close does it too. */
 void chunksrv_unlisten(struct chunksrv *cs);
+/* Abort in-flight and future outbound chunk RPCs/puts immediately on shutdown without closing or freeing `cs`.
+ * The abort lasts until the next chunksrv_listen(). */
+void chunksrv_abort_calls(struct chunksrv *cs);
 /* Where member `id` is (its peer address); a changed address is redialed. */
 int chunksrv_set_peer(struct chunksrv *cs, uint32_t id, const char *addr);
 /* Every peer not in ids (members that left) is retired: its links end and dial no more (plink_stop), calls to it are
@@ -379,6 +382,7 @@ int chunksrv_cluster_start_ex(const char *const *paths, const int *prefs, const 
                               char *err, size_t errlen);
 int chunksrv_cluster_start_ex2(const char *const *paths, const int *prefs, const bool *draining, const int *classes,
                                int n, uint64_t rate, char *err, size_t errlen);
+void chunksrv_cluster_abort_calls(void);  /* wake outbound chunk calls before stopping sfill/drain/cvol workers */
 void chunksrv_cluster_stop(void);         /* after cluster_stop: no socket is handed to the links any more */
 bool chunksrv_cluster_free(void); /* once tsdbd's workers are joined; as chunksrv_close */
 struct chunksrv *chunksrv_cluster(void);  /* NULL until it serves */

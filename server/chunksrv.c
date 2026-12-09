@@ -731,6 +731,7 @@ struct chunksrv {
     struct plink **paused;
     size_t npaused, cpaused;
     union { atomic_bool closing; uint64_t closing_word_; };
+    union { atomic_bool abort_calls; uint64_t abort_calls_word_; };
     bool leaked_stalled; /* true when a hung-disk worker was detached on unlisten: leave cs/be/pl until exit */
     pthread_t *workers;
     int nworkers;
@@ -3180,6 +3181,7 @@ int chunksrv_listen(struct chunksrv *cs, const struct chunksrv_net_cfg *cfg)
     if (cs->listening)
         return -1;
     atomic_store_explicit(&cs->closing, false, memory_order_release);
+    atomic_store_explicit(&cs->abort_calls, false, memory_order_release);
     cs->nspools = cs->n > 0 ? cs->n : 0;
     cs->nworkers = cfg->workers > 0 ? cfg->workers : (cs->nspools > 0 ? 2 : 4);
     cs->nrworkers = rworkers_for_stores(cs);
@@ -3260,10 +3262,25 @@ void chunksrv_set_rate(struct chunksrv *cs, uint64_t bytes_per_s)
         peerlink_set_bulk_rate(cs->pl, bytes_per_s ? bytes_per_s : PL_RATE_UNLIMITED);
 }
 
+void chunksrv_abort_calls(struct chunksrv *cs)
+{
+    if (!cs)
+        return;
+    atomic_store_explicit(&cs->abort_calls, true, memory_order_release);
+    pthread_mutex_lock(&cs->cmu);
+    for (size_t b = 0; b < CS_PEND_BUCKETS; b++)
+        for (struct cs_pend *p = cs->pend[b]; p; p = p->next) {
+            p->aborted = true;
+            pthread_cond_signal(&p->cv);
+        }
+    pthread_mutex_unlock(&cs->cmu);
+}
+
 void chunksrv_unlisten(struct chunksrv *cs)
 {
     if (!cs->listening)
         return;
+    chunksrv_abort_calls(cs);
     atomic_store_explicit(&cs->closing, true, memory_order_release);
     pthread_mutex_lock(&cs->qmu);
     pthread_mutex_lock(&cs->rqmu);
@@ -3560,10 +3577,12 @@ static void wait_until_ns(struct chunksrv *cs, struct cs_pend *pd, uint64_t targ
 #define CS_READ_DOWN_MS 200ull
 #define CS_READ_INIT_DOWN_MS 2000ull
 
-static int send_until(struct plink *l, const uint8_t *p, size_t n, uint64_t deadline, uint64_t down_deadline,
-                      uint64_t *gen_out)
+static int send_until(const struct chunksrv *cs, struct plink *l, const uint8_t *p, size_t n, uint64_t deadline,
+                      uint64_t down_deadline, uint64_t *gen_out)
 {
     for (;;) {
+        if (atomic_load_explicit(&cs->abort_calls, memory_order_acquire))
+            return -1;
         uint64_t gen = plink_gen(l);
         int rc = gen ? plink_send_gen(l, gen, CS_T_REQ, p, n, 100) : PL_E_DOWN;
         if (rc == PL_OK) {
@@ -3587,6 +3606,8 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
     *body_len = 0;
     if (kind != PL_KIND_CHUNK && kind != PL_KIND_CHUNKR)
         return TSDB_ERR_INVALID;
+    if (atomic_load_explicit(&cs->abort_calls, memory_order_acquire))
+        return TSDB_ERR_UNAVAILABLE;
     struct plink *lc = NULL, *lb = NULL, *lr = NULL;
     uint64_t down_ns = 0, added_ns = 0;
     if (!cs->pl || peer_links_ex(cs, peer, &lc, &lb, &lr, &down_ns, &added_ns) != 0)
@@ -3615,18 +3636,20 @@ int chunksrv_call_kind(struct chunksrv *cs, uint32_t peer, int kind, const struc
     if (!pd)
         return TSDB_ERR_NOMEM;
     uint64_t gen = 0;
-    int ret = send_until(link, buf, n, deadline, down_deadline, &gen) == 0 ? 0 : TSDB_ERR_UNAVAILABLE;
+    int ret = send_until(cs, link, buf, n, deadline, down_deadline, &gen) == 0 ? 0 : TSDB_ERR_UNAVAILABLE;
     pthread_mutex_lock(&cs->cmu);
     if (ret == 0) {
         pd->link = link;
         pd->gen = gen;
-        if (!pd->done) {
+        if (atomic_load_explicit(&cs->abort_calls, memory_order_acquire)) {
+            pd->aborted = true;
+        } else if (!pd->done) {
             /* reply_link binds its response to the connection generation that carried the request; once that
              * connection drops, no answer can arrive for this rid, so fail fast instead of hanging until deadline. */
             pthread_mutex_unlock(&cs->cmu);
             bool alive = plink_up(link) && plink_gen(link) == gen;
             pthread_mutex_lock(&cs->cmu);
-            if (!alive && !pd->done)
+            if ((!alive || atomic_load_explicit(&cs->abort_calls, memory_order_acquire)) && !pd->done)
                 pd->aborted = true;
         }
     }
@@ -3724,13 +3747,16 @@ static void put_job_done(void *arg, uint64_t file, int status, uint64_t sent)
 int chunksrv_put_remote(struct chunksrv *cs, uint32_t peer, const struct cs_put_meta *m, int fd, uint64_t base,
                         uint64_t sum, int timeout_ms)
 {
+    if (atomic_load_explicit(&cs->abort_calls, memory_order_acquire))
+        return TSDB_ERR_UNAVAILABLE;
     struct plink *lc = NULL, *lb = NULL;
     if (!cs->pl || peer_links(cs, peer, &lc, &lb, NULL) != 0)
         return TSDB_ERR_UNAVAILABLE;
     uint64_t deadline = now_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000) * 1000000ull;
-    while (!(plink_up(lc) && plink_up(lb)) && now_ns() < deadline) /* the answer comes back on the CHUNK link */
+    while (!(plink_up(lc) && plink_up(lb)) && now_ns() < deadline &&
+           !atomic_load_explicit(&cs->abort_calls, memory_order_acquire)) /* the answer comes back on the CHUNK link */
         nanosleep(&(struct timespec){0, 10 * 1000000L}, NULL);
-    if (!(plink_up(lc) && plink_up(lb)))
+    if (atomic_load_explicit(&cs->abort_calls, memory_order_acquire) || !(plink_up(lc) && plink_up(lb)))
         return TSDB_ERR_UNAVAILABLE;
     uint8_t meta[CS_PUT_META_MAX];
     size_t meta_len = cs_put_meta_encode(m, meta);
@@ -3766,6 +3792,10 @@ int chunksrv_put_remote(struct chunksrv *cs, uint32_t peer, const struct cs_put_
     for (;;) {
         if (pd->done)
             break;
+        if (pd->aborted || atomic_load_explicit(&cs->abort_calls, memory_order_acquire)) {
+            ret = TSDB_ERR_UNAVAILABLE;
+            break;
+        }
         uint64_t now = now_ns();
         if (now >= deadline) {
             ret = TSDB_ERR_UNAVAILABLE;
