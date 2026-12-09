@@ -7063,13 +7063,16 @@ static int tier_check(void)
                       "a store\n", store_eios, seconds, min_eios);
     }
     if (tier_reencode) {
-        unsigned re_lines = 0, re_digest_bad = 0;
+        unsigned re_lines = 0, re_partial = 0, re_digest_bad = 0;
         FILE *lf = fopen(slogpath, "r");
         char lbuf[2048];
         while (lf && fgets(lbuf, sizeof lbuf, lf)) {
             if (strstr(lbuf, "re-encoded ") != NULL && strstr(lbuf, " parts of partition ") != NULL &&
-                strstr(lbuf, " into 1") != NULL)
+                strstr(lbuf, " into 1") != NULL) {
                 re_lines++;
+                if (strstr(lbuf, " into 1 (below)") != NULL)
+                    re_partial++;
+            }
             if (strstr(lbuf, "aborted: logical digest mismatch") != NULL)
                 re_digest_bad++;
         }
@@ -7085,8 +7088,8 @@ static int tier_check(void)
             if (ep != min_re && *ep == '\0')
                 want_re = (unsigned)v;
         }
-        printf("tier-reencode: %u re-encode(s) completed, %u digest mismatch(es); at least %u wanted\n", re_lines,
-               re_digest_bad, want_re);
+        printf("tier-reencode: %u re-encode(s) completed (%u partial), %u digest mismatch(es); at least %u wanted\n",
+               re_lines, re_partial, re_digest_bad, want_re);
         if (re_digest_bad > 0)
             VIOLATION("tier-reencode: %u re-encode logical digest mismatch(es) in the server logs (droptomb?)\n",
                       re_digest_bad);
@@ -7094,6 +7097,11 @@ static int tier_check(void)
             VIOLATION("tier-reencode: %u re-encode(s) completed in the server logs, at least %u wanted in "
                       "%.0f s: nothing, or too little, re-encoded\n",
                       re_lines, want_re, seconds);
+        if (!classes && want_re > 0 && re_lines >= want_re && re_digest_bad == 0 && re_partial == 0 &&
+            strcmp(nemesis, "eio") != 0 && !settle_steps)
+            INCONCLUSIVE("tier-reencode-partial",
+                         "tier-reencode: 0 of %u re-encode(s) left an older part below pin[0] (tombs_below): "
+                         "partial-partition re-encode was not exercised\n", re_lines);
     }
     if (settle_steps) {
         unsigned crashes = 0;
@@ -7395,11 +7403,50 @@ static int epochs(void)
     return 0;
 }
 
+/* Cap for single-server --reencode so the ~257 KiB optimized anchor part in partition 0 stays > 2x above the cap
+ * (never combinable, keeping tombs_below=true on partition 0) while 2-4 KiB kv parts combine normally. */
+#define REENCODE_MAX_BYTES 131072ULL
+
+static int tier_seed_reencode_anchor(int64_t pms_val)
+{
+    int arc = tier_write_cold_part("jepsen.reenc.anchor", (T0 / pms_val) * pms_val);
+    if (arc != 0) {
+        fprintf(stderr, "jepsen: cannot write cold re-encode anchor part (%s)\n", tsdb_strerror(arc));
+        return 1;
+    }
+    DIR *dp = opendir(dbdir);
+    if (!dp) {
+        fprintf(stderr, "jepsen: cannot inspect %s for re-encode anchor part: %s\n", dbdir, strerror(errno));
+        return 1;
+    }
+    uint64_t best = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (de->d_name[0] != 'p' || nl < 6 || strcmp(de->d_name + nl - 5, ".part") != 0)
+            continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", dbdir, de->d_name) >= (int)sizeof path)
+            continue;
+        struct stat sb;
+        if (stat(path, &sb) == 0 && sb.st_size > 0 && (uint64_t)sb.st_size > best)
+            best = (uint64_t)sb.st_size;
+    }
+    closedir(dp);
+    if (best < 2 * REENCODE_MAX_BYTES) {
+        fprintf(stderr, "jepsen: re-encode anchor part in %s is %llu bytes, want >= %llu (2x reencode_max_bytes)\n",
+                dbdir, (unsigned long long)best, (unsigned long long)(2 * REENCODE_MAX_BYTES));
+        return 1;
+    }
+    return 0;
+}
+
 /* --tier N: sets up N store directories. By default (R15), builds TIERS in DIR/db using `tsdb DIR/db tier add` with
  * stores in DIR/tier/s0..s(N-1) (siblings of DIR/db so path-overlap checks pass while CRASHFS_ROOT=DIR covers both)
  * and passes timing keys only via TSDB_TEST_TIER. With JEPSEN_TIER_LEGACY=1, keeps the legacy dirs= path without TIERS. */
 static int tier_setup(void)
 {
+    int64_t pms_val = classes ? (int64_t)CL_PARTITION_MS : PARTITION_MS;
     if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "jepsen: cannot make %s: %s\n", dir, strerror(errno));
         return 1;
@@ -7418,6 +7465,14 @@ static int tier_setup(void)
         fprintf(stderr, "jepsen: cannot make %s: %s\n", tier_root, strerror(errno));
         return 1;
     }
+    char re_keys[128] = "";
+    if (tier_reencode) {
+        if (classes)
+            snprintf(re_keys, sizeof re_keys, ",reencode_objects=3,reencode_tomb_pct=8");
+        else
+            snprintf(re_keys, sizeof re_keys, ",reencode_objects=3,reencode_tomb_pct=8,reencode_max_bytes=%llu",
+                     (unsigned long long)REENCODE_MAX_BYTES);
+    }
     if (tier_legacy) {
         int m = tier_n / 3, k = tier_n - m;
         char dirs[16 * PATH_MAX], d[PATH_MAX + 64];
@@ -7431,9 +7486,10 @@ static int tier_setup(void)
             snprintf(store_paths[i], sizeof store_paths[i], "%.4090s", d);
             at += (size_t)snprintf(dirs + at, sizeof dirs - at, "%s%s", i ? ":" : "", d);
         }
+        if (tier_reencode && !classes && tier_seed_reencode_anchor(pms_val) != 0)
+            return 1;
         char *spec = malloc(sizeof dirs + 256);
         const char *extra = getenv("JEPSEN_TIER_EXTRA");
-        const char *re_keys = tier_reencode ? ",reencode_objects=3,reencode_tomb_pct=8" : "";
         int keep = tier_reencode ? 1 : 5;
         snprintf(spec, sizeof dirs + 256, "k=%d,m=%d,dirs=%s,grace_s=1,keep_s=%d,eager=1%s%s%s", k, m, dirs, keep,
                  re_keys, extra && *extra ? "," : "", extra && *extra ? extra : "");
@@ -7497,7 +7553,6 @@ static int tier_setup(void)
             return 1;
         }
     }
-    int64_t pms_val = classes ? (int64_t)CL_PARTITION_MS : PARTITION_MS;
     if (t_store_lost) {
         anchor_tbase = (T0 / pms_val - 4) * pms_val;
         int arc = tier_write_cold_part("jepsen.anchor", anchor_tbase);
@@ -7524,9 +7579,10 @@ static int tier_setup(void)
             return 1;
         }
     }
+    if (tier_reencode && !classes && tier_seed_reencode_anchor(pms_val) != 0)
+        return 1;
     char spec[512];
     const char *extra = getenv("JEPSEN_TIER_EXTRA");
-    const char *re_keys = tier_reencode ? ",reencode_objects=3,reencode_tomb_pct=8" : "";
     int keep = (t_salvage || tier_reencode) ? 1 : 5;
     snprintf(spec, sizeof spec, "grace_s=1,keep_s=%d,eager=1%s%s%s", keep, re_keys, extra && *extra ? "," : "",
              extra && *extra ? extra : "");

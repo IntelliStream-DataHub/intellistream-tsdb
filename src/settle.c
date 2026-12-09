@@ -1194,6 +1194,7 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
         return TSDB_ERR_NOTFOUND;
     }
     part *merged = NULL, *out = NULL;
+    bool tombs_below = false;
     if (cold) {
         rc = eccold_reencode(db, partition, pin, np);
         goto unpin;
@@ -1204,7 +1205,6 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
      * db->lock (src/ecdigest.c ecdigest_leader). */
     ecd_cut *cuts = NULL;
     size_t ncuts = 0;
-    bool tombs_below = false;
     pthread_mutex_lock(&db->ret_lock);
     int64_t now = eng_now_ms(db);
     rc = ecd_freeze(db, pin, np, partition, now, &cuts, &ncuts);
@@ -1311,7 +1311,8 @@ unpin:
         atomic_fetch_add(&reencode_done, 1);
         if (reencoded)
             *reencoded = np;
-        fprintf(stderr, "tsdb: %s: re-encoded %zu parts of partition %lld into 1\n", db->dir, np, (long long)partition);
+        fprintf(stderr, "tsdb: %s: re-encoded %zu parts of partition %lld into 1%s\n", db->dir, np,
+                (long long)partition, tombs_below ? " (below)" : "");
     } else if (rc == TSDB_ERR_STOPPED) {
         atomic_fetch_add(&reencode_abandoned, 1);
     } else if (rc != TSDB_ERR_NOTFOUND && !(rc == CHUNK_ERR_FULL && settle_hit_store_cap(db))) {

@@ -4710,6 +4710,7 @@ static void case_drop_crash_points(void)
 
         pid_t pid = fork();
         if (pid == 0) {
+            alarm(60); /* guard waitpid against a hung replica_apply regression */
             eng *child = NULL;
             if (open_replica(rd, 0, &child) != 0)
                 _exit(2);
@@ -4723,6 +4724,7 @@ static void case_drop_crash_points(void)
         CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 99);
 
         xp_open_leader(&x);
+        x.noapply = false;
         CHECK_EQ(open_replica(rd, 0, &x.rep), 0);
         CHECK(replica_kept_seq(x.rep) == 0);
         if (ats[c] == RH_DROP_RETIRED)

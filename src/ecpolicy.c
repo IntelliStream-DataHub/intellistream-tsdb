@@ -1039,6 +1039,8 @@ size_t ecpolicy_pick_reencode(eng *db, int64_t now, int64_t *key, part **sel, si
     unsigned tomb_pct = (!cluster && cfg->reencode_tomb_pct) ? cfg->reencode_tomb_pct : ECPOLICY_TOMB_PCT;
     size_t limit = MIN(cap, (size_t)MAX_MERGE_PARTS);
     uint64_t max_bytes = db->opt.max_part_bytes;
+    if (!cluster && cfg->reencode_max_bytes && cfg->reencode_max_bytes < max_bytes)
+        max_bytes = cfg->reencode_max_bytes;
     if (limit < 2 || max_bytes == 0)
         return 0;
 

@@ -3004,6 +3004,49 @@ static void reencode_case(void)
         atomic_store(&settle_reencode_pause, false);
     }
 
+    /* 7c. TSDB_TEST_TIER reencode_max_bytes override keeps an oversized older .ec below the re-encode window. */
+    {
+        where w;
+        fresh("re-maxb-ov", &w);
+        char spec[4 * PATH_MAX + 192];
+        snprintf(spec, sizeof spec,
+                 "k=2,m=1,dirs=%s:%s:%s,grace_s=%d,coarse_s=86400,eager=0,reencode_objects=2,reencode_max_bytes=16384",
+                 w.st[0], w.st[1], w.st[2], QUIET_GRACE);
+        setenv("TSDB_TEST_TIER", spec, 1);
+        setenv("TSDB_TEST_TIER_I_KNOW", "1", 1);
+        atomic_store(&NOW, 1000);
+        atomic_store(&settle_reencode_pause, true);
+        eopts e = {.merge_threads = 0, .classes = 0, .lifetime_s = -1};
+        tdb d;
+        CHECK(t_open(&w, &e, &d) == 0);
+        if (d.db) {
+            uint32_t sd = 0;
+            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &sd) == 0);
+            /* p0: > 16 KiB incompressible float32 rows -> stays below reencode_max_bytes=16384 */
+            write_rows(d.db, sd, 0, 6000, 1000, NOISY);
+            CHECK(eng_flush(d.db) == 0);
+            CHECK(settle_key(d.db, 0, NULL) == 0);
+            /* p1..p3: 3 tiny .ec objects (< 4 KiB each, combined < 16 KiB) above p0 */
+            for (int k = 0; k < 3; k++) {
+                write_rows(d.db, sd, (10000LL + k * 1000LL) * 1000, 200, 1000, k);
+                CHECK(eng_flush(d.db) == 0);
+                CHECK(settle_key(d.db, 0, NULL) == 0);
+            }
+            /* p4: young tombstone hiding rows in p0 (requires tombs_below=true on the re-encode of p1..p4) */
+            CHECK(eng_delete_range(d.db, sd, 0, 500 * 1000) == 0);
+            for (int i = 0; i < 500 && eckeep_key_pending(d.db, 0); i++)
+                sleep_ms(10);
+            acc want = digest(d.db, "s");
+            CHECK(want.n == 5500 + 600);
+            atomic_store(&settle_reencode_pause, false);
+            /* p0 remains untouched while p1..p4 re-encode into 1 .ec -> 2 .ec parts total */
+            CHECK(wait_parts(d.db, 0, 2, 2, 20000));
+            CHECK(same(digest(d.db, "s"), want));
+            CHECK(t_close(&d) == 0);
+        }
+        atomic_store(&settle_reencode_pause, false);
+    }
+
     /* 8. Crash points & crashfs power loss at every step of a re-encode swap (2 .ec + 1 .part -> 1 .ec). */
     if (!quick || !strcmp(mutant, "none")) {
         where base, w;
@@ -3657,12 +3700,13 @@ static void r15policy_case(void)
 
 /* ------------------------------------------------------------ multi-worker concurrent settles */
 
-static atomic_int cw_inflight, cw_peak, cw_hold;
+static atomic_int cw_inflight, cw_peak, cw_hold, cw_quiesce_done;
 static atomic_uint_fast64_t cw_seen_keys_mask;
 
 static void *quiesce_thread(void *arg)
 {
     ecsettle_tier_quiesce((tier *)arg);
+    atomic_fetch_add(&cw_quiesce_done, 1);
     return NULL;
 }
 
@@ -3812,14 +3856,18 @@ static void workers_case(void)
             for (int i = 0; i < 400 && atomic_load(&cw_inflight) < 1; i++)
                 sleep_ms(10);
             CHECK(atomic_load(&cw_inflight) >= 1);
+            atomic_store(&cw_quiesce_done, 0);
             pthread_t qt1, qt2;
             CHECK(pthread_create(&qt1, NULL, quiesce_thread, d.t) == 0);
             sleep_ms(30); /* let qt1 enter tier_stop and block in pthread_join while cw_hold holds the worker */
             CHECK(pthread_create(&qt2, NULL, quiesce_thread, d.t) == 0);
             sleep_ms(30); /* let qt2 hit while (st->stopping) wait on st->drain_cv */
+            /* With the worker still held in cw_fill_hook, neither quiescer may have returned yet. */
+            CHECK(atomic_load(&cw_quiesce_done) == 0);
             atomic_store(&cw_hold, 0);
             pthread_join(qt1, NULL);
             pthread_join(qt2, NULL);
+            CHECK(atomic_load(&cw_quiesce_done) == 2);
             atomic_store(&settle_fill_hook, NULL);
             uint64_t r0 = atomic_load(&settle_rounds);
             sleep_ms(100);

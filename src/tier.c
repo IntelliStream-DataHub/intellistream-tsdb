@@ -203,9 +203,9 @@ int tier_cfg_parse(const char *spec, tier_cfg *c, char *err, size_t errlen)
     c->keep_s = TIER_KEEP_S_DEFAULT;
     c->coarse_s = TIER_COARSE_S_DEFAULT;
     int rc = 0;
-    enum { K_K, K_M, K_DIRS, K_GRACE, K_KEEP, K_COARSE, K_CACHE, K_EAGER, K_RE_OBJS, K_RE_TOMB, K_N };
+    enum { K_K, K_M, K_DIRS, K_GRACE, K_KEEP, K_COARSE, K_CACHE, K_EAGER, K_RE_OBJS, K_RE_TOMB, K_RE_MAXB, K_N };
     static const char *const keys[K_N] = {"k", "m", "dirs", "grace_s", "keep_s", "coarse_s", "cache_mb", "eager",
-                                          "reencode_objects", "reencode_tomb_pct"};
+                                          "reencode_objects", "reencode_tomb_pct", "reencode_max_bytes"};
     bool seen[K_N] = {false};
     if (!spec || !*spec) {
         TIER_ERR("the setting is empty");
@@ -275,6 +275,12 @@ int tier_cfg_parse(const char *spec, tier_cfg *c, char *err, size_t errlen)
                 TIER_ERR("reencode_tomb_pct must be 1 .. 100");
             c->reencode_tomb_pct = (unsigned)n;
             break;
+        case K_RE_MAXB:
+            if (!tier_num(v, end, TIER_REENCODE_MAX_BYTES_MIN, TIER_REENCODE_MAX_BYTES_MAX, &n))
+                TIER_ERR("reencode_max_bytes must be %llu .. %llu", (unsigned long long)TIER_REENCODE_MAX_BYTES_MIN,
+                         (unsigned long long)TIER_REENCODE_MAX_BYTES_MAX);
+            c->reencode_max_bytes = n;
+            break;
         }
         if (!*end)
             break;
@@ -306,12 +312,13 @@ out:
 /* Timing-only overrides from TSDB_TEST_TIER beside a TIERS file that names stores (R15 D16). */
 typedef struct tier_env_override {
     bool any;
-    bool has_grace, has_keep, has_coarse, has_cache, has_eager, has_re_objs, has_re_tomb;
+    bool has_grace, has_keep, has_coarse, has_cache, has_eager, has_re_objs, has_re_tomb, has_re_maxb;
     int64_t grace_s, keep_s, coarse_s;
     uint64_t cache_mb;
     bool eager;
     unsigned reencode_objects;
     unsigned reencode_tomb_pct;
+    uint64_t reencode_max_bytes;
 } tier_env_override;
 
 static int tier_env_override_parse(const char *dir, const char *spec, const char *iknow, tier_env_override *ov)
@@ -321,9 +328,9 @@ static int tier_env_override_parse(const char *dir, const char *spec, const char
         return 0;
     const char *sep = dir ? ": " : "";
     dir = dir ? dir : "";
-    enum { K_GRACE, K_KEEP, K_COARSE, K_CACHE, K_EAGER, K_RE_OBJS, K_RE_TOMB, K_N };
+    enum { K_GRACE, K_KEEP, K_COARSE, K_CACHE, K_EAGER, K_RE_OBJS, K_RE_TOMB, K_RE_MAXB, K_N };
     static const char *const keys[K_N] = {"grace_s", "keep_s", "coarse_s", "cache_mb", "eager",
-                                          "reencode_objects", "reencode_tomb_pct"};
+                                          "reencode_objects", "reencode_tomb_pct", "reencode_max_bytes"};
     bool seen[K_N] = {false};
     /* First scan: validate key=value framing and always refuse dirs= (and k=/m=) beside TIERS, even without I_KNOW=1. */
     char bad_geom = '\0';
@@ -436,6 +443,16 @@ static int tier_env_override_parse(const char *dir, const char *spec, const char
             }
             ov->has_re_tomb = true;
             ov->reencode_tomb_pct = (unsigned)n;
+            break;
+        case K_RE_MAXB:
+            if (!tier_num(v, end, TIER_REENCODE_MAX_BYTES_MIN, TIER_REENCODE_MAX_BYTES_MAX, &n)) {
+                fprintf(stderr, "tsdb: %s%sTSDB_TEST_TIER: reencode_max_bytes must be %llu .. %llu: the open fails\n",
+                        dir, sep, (unsigned long long)TIER_REENCODE_MAX_BYTES_MIN,
+                        (unsigned long long)TIER_REENCODE_MAX_BYTES_MAX);
+                return TSDB_ERR_INVALID;
+            }
+            ov->has_re_maxb = true;
+            ov->reencode_max_bytes = n;
             break;
         }
         if (!*end)
@@ -1019,6 +1036,8 @@ static int tier_open_impl(const char *dir, const tsdb_options *opt, bool salvage
                 c.reencode_objects = ov.reencode_objects;
             if (ov.has_re_tomb)
                 c.reencode_tomb_pct = ov.reencode_tomb_pct;
+            if (ov.has_re_maxb)
+                c.reencode_max_bytes = ov.reencode_max_bytes;
         }
         if (ov.has_cache)
             c.cache_mb = ov.cache_mb;
@@ -1345,6 +1364,7 @@ void tier_settings_from_cfg(const tier_cfg *c, tier_settings *s)
     s->eager = c->eager;
     s->reencode_objects = c->reencode_objects;
     s->reencode_tomb_pct = c->reencode_tomb_pct;
+    s->reencode_max_bytes = c->reencode_max_bytes;
 }
 
 coldvol *tier_cold_ref(coldvol *cv)

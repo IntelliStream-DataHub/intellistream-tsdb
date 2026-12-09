@@ -31,8 +31,10 @@ make jepsen               # fault injection: kill -9, simulated power loss, paus
                           # JEPSEN_TIER_LEGACY=1 keeps the legacy dirs= path without TIERS): kill, power, eio and settle-steps
                           # (TSDB_SETTLE_CRASH_AT: a power cut at each named step of a settle) on kv and classes, both backends,
                           # JEPSEN_TIER_SEEDS 1 2; plus JEPSEN_TIER_REENCODE (`jepsen --tier 6 --reencode`: eager re-encode
-                          # policy via TSDB_TEST_TIER `reencode_objects`/`reencode_tomb_pct`, under `kill`, `power`,
-                          # `settle-steps` with `reencode-*` crash points, and `eio`, gated on `TSDB_EC`); plus JEPSEN_TIER_R15
+                          # policy via TSDB_TEST_TIER `reencode_objects`/`reencode_tomb_pct`/`reencode_max_bytes` plus a
+                          # ~257 KiB partition-0 anchor part > 2x `reencode_max_bytes=131072` so partition 0 exercises
+                          # partial-partition `tombs_below` re-encodes and checks `re_partial > 0` on `kill`/`power`,
+                          # under `kill`, `power`, `settle-steps` with `reencode-*` crash points, and `eio`, gated on `TSDB_EC`); plus JEPSEN_TIER_R15
                           # (`store-eio`, `store-stuck`, `store-lost`, `salvage`, `fill`, `single-copy`) under outagefs (`rate MB/s`
                           # and `fill PCT` controls added to tests/jepsen/outagefs.c); a run in which nothing settled (or
                           # re-encoded, with `--reencode`) fails; JEPSEN_TIER= turns them off; tests/jepsen/mutant-settle.sh

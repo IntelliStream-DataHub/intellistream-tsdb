@@ -20,8 +20,9 @@ and Jepsen fault-injection runs (`make jepsen --tier 6 --reencode`, `make jepsen
 - **E6 policy & bounded input (`src/ecpolicy.c:99-122, 138-150, 594-1043`, `src/settle.h:131-137`):**
   - Trigger 1 (`src/ecpolicy.c:849-947`): more than `ecpolicy_objects_max` (default `ECPOLICY_OBJECTS_MAX_DEFAULT = 4`,
     overridable in single-server tests via `TSDB_TEST_TIER` `reencode_objects`) combinable `.ec` objects in a key,
-    counting only `.ec` objects that can pair with a neighbour `.ec` within `max_part_bytes` (`4 GiB`, `src/db.c:70`)
-    and `MAX_MERGE_PARTS` (`100`, `src/internal.h`) so oversized objects never trigger forever.
+    counting only `.ec` objects that can pair with a neighbour `.ec` within `max_part_bytes` (`4 GiB`, `src/db.c:70`;
+    overridable downward in single-server tests via `TSDB_TEST_TIER` `reencode_max_bytes`) and `MAX_MERGE_PARTS` (`100`,
+    `src/internal.h`) so oversized objects never trigger forever.
   - Trigger 2 (`src/ecpolicy.c:950-1042`): tombstones in newer combinable parts covering more than `ECPOLICY_TOMB_PCT`
     (`10%`, overridable via `TSDB_TEST_TIER` `reencode_tomb_pct`) of combinable `.ec` rows, evaluated outside `db->lock`
     on a ref-counted snapshot of candidate runs.
@@ -112,8 +113,10 @@ and Jepsen fault-injection runs (`make jepsen --tier 6 --reencode`, `make jepsen
   `unsettlenofloorclamp`, `unsettlesnapnohold` (`make unsettle-mutants`), `dropearly`, `shrinkfirst`
   (`make redund-mutants`).
 - Jepsen: `jepsen --tier 6 --reencode` (`kill`, `power`, `settle-steps` with 5 `reencode-*` crash points, `eio`;
-  selftest `droptomb`), `jepsen_cluster --convert A:B` (`replicas=3:4+2`, `4+2:4+3`, `4+2:replicas=3` under `kill`,
-  `partition`; selftest `dropearly`; `make jepsen-cluster-r10`).
+  seeds a ~257 KiB cold anchor part in partition 0 alongside `reencode_max_bytes=131072` so partition 0 exercises
+  partial-partition `tombs_below` re-encodes — logged as `into 1 (below)` and checked for `re_partial > 0` on
+  `kill`/`power` — and selftest `droptomb`), `jepsen_cluster --convert A:B` (`replicas=3:4+2`, `4+2:4+3`,
+  `4+2:replicas=3` under `kill`, `partition`; selftest `dropearly`; `make jepsen-cluster-r10`).
 
 ## Remaining / deferred items (tracked outside R10)
 
