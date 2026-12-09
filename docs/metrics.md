@@ -260,3 +260,37 @@ Cluster alert rules ship in [dist/alerts/tsdb-cluster.rules.yml](../dist/alerts/
 | `TsdbClockUnsynchronized` | ticket | `tsdb_clock_unsynchronized` | `docs/cluster-operations.md#alert-clock-unsynchronized` |
 | `TsdbVersionsMixed` | ticket | `tsdb_cluster_builds_mixed_seconds` | `docs/cluster-operations.md#alert-versions-mixed` |
 | `TsdbBackupOverdue` | ticket | `tsdb_cluster_backup_last_complete_seconds`, `tsdb_start_time_seconds`, `tsdb_cluster_raft_leader` | `docs/cluster-operations.md#alert-backup-overdue` |
+
+## Cluster monitoring UI
+
+Cluster gateway and coordinator nodes (`--cluster` with `compute` or `coordinator` in `--role`, or `--witness`) can opt in to an embedded single-page monitoring dashboard on the metrics port with `--metrics-ui` (`metrics.ui = true`, requires `--metrics-port`). It is refused on standalone servers and non-coordinator `--role storage` nodes.
+
+```sh
+# Gateway node with Prometheus metrics and the embedded monitoring UI (binds 127.0.0.1:9170 by default)
+tsdbd --cluster --role compute,storage,coordinator \
+    --dir /data/nvme0:nvme --state-dir /var/lib/tsdb/state \
+    --cluster-secret-file /etc/tsdb/cluster.secret \
+    --metrics-port 9170 --metrics-ui
+
+# Coordinator-only (witness) node exposing the dashboard on an internal management address
+tsdbd --cluster --witness --advertise 192.0.2.10 \
+    --state-dir /var/lib/tsdb/state \
+    --cluster-secret-file /etc/tsdb/cluster.secret \
+    --metrics-port 9170 --metrics-bind 192.0.2.10 --metrics-ui
+```
+
+Or in `tsdbd.conf`:
+
+```ini
+metrics.port = 9170
+metrics.bind = 127.0.0.1
+metrics.ui = true
+```
+
+When `--metrics-ui` is enabled without `--metrics-bind`, `tsdbd` defaults the metrics listener to `127.0.0.1` so the dashboard is not exposed unintentionally on a public `--listen` address (forward it over SSH with `ssh -L 9170:127.0.0.1:9170 host` or bind it to a trusted management interface).
+
+The UI is a single self-contained HTML page served at `GET /`, `/ui`, and `/index.html` with zero external CDN or font dependencies, polling `GET /api/cluster` every 2 seconds (pausable from the header):
+
+- **Read-only & lock-free snapshots:** `/api/cluster` returns operational cluster metadata only (nodes, roles, racks, disks, `iostat` counters, volumes, ISR/EC stripe health, RDMA status, per-peer latency, and active alerts). It never exposes passwords, cluster secrets, usernames, or series/tenant names, takes no engine data locks, and does not increment `tsdb_metrics_scrapes_total` or `tsdb_metrics_rejected_total`.
+- **Tabbed views & themes:** Overview (KPIs, active alerts with dismiss and interactive **Resolve** runbook modal), Topology Map (interactive SVG with role-colored nodes, Raft quorum edges, storage edge IOPS/latency labels, `By Role` / `By Rack` / `Ring` layouts, `Peers & Latency` / `Volume Map` modes, pan/zoom, and node inspector), RDMA & Latency (verbs / `rdma_cm` configuration, per-kind TCP/RDMA transport pills, toggleable 4-series rolling latency SVG chart, and per-peer RTT/forward/chunk latency), Disk I/O (`iostat` Bandwidth, IOPS, and Avg Wait Latency charts plus per-disk live activity bars), Nodes, and Volumes — in both Bright and Dark high-contrast themes.
+

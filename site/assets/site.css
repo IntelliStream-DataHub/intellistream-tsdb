@@ -1630,3 +1630,35 @@ div.feature:hover {
         padding: 14px 12px 10px;
     }
 }
+
+/* ---------- screenshots (monitoring UI and similar wide product captures) ---------- */
+
+.shot {
+    margin: 1.2em 0 1.8em;
+    padding: 12px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+}
+
+.shot img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+}
+
+.shot figcaption {
+    margin-top: 10px;
+    font-size: 0.88rem;
+    line-height: 1.5;
+    color: var(--muted);
+}
+
+@media (max-width: 480px) {
+    .shot {
+        padding: 8px;
+    }
+}

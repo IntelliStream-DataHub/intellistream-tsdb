@@ -6,7 +6,7 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
-## [0.11.0] - 2026-12-06
+## [0.11.0] - 2026-12-09
 
 **Compat triple & maintenance window:** `0.11.0` sets the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`,
 `PL_CL_VERSION`) to **`10 14 12`** (`level 1`; wire protocol `15`, floor `12`; embedded C ABI `7`). Because disk
@@ -81,9 +81,14 @@ position `P` are not carried over, so nothing may write after it; keep the old d
     opt in to `--metrics-ui` (`metrics.ui = true`, default `false`, requires `--metrics-port`; refused on standalone
     servers and non-coordinator `--role storage` nodes) to serve a self-contained single-page vanilla-JS cluster and
     disk health dashboard on the metrics port (`GET /`, `/ui`, `/index.html`) backed by `GET /api/cluster`.
-  - Serves read-only cluster, node, disk fill/probe, volume ISR/EC stripe, transport, and scrub/repair health strictly
-    from lock-free / leaf-locked snapshots (no secrets, usernames, or series/tenant names) without affecting Prometheus
-    scrape/reject counters.
+  - Serves read-only cluster, node, disk fill/probe, per-disk `iostat`, volume ISR/EC stripe, RDMA verbs/`rdma_cm`
+    status, per-peer RTT/forwarding/chunk latency, and scrub/repair health strictly from lock-free / leaf-locked
+    snapshots (no secrets, usernames, or series/tenant names) without affecting Prometheus scrape/reject counters.
+  - Features Bright and Dark high-contrast themes, tabbed navigation, an interactive SVG cluster topology map
+    (role-colored nodes, Raft quorum edges, storage edge IOPS/latency labels, `By Role` / `By Rack` / `Ring` layouts,
+    `Peers & Latency` / `Volume Map` modes, pan/zoom, and node inspector), toggleable rolling SVG latency and disk
+    `iostat` charts, dismissible alert banners with an interactive **Resolve** remediation modal, and a dedicated
+    GitHub Pages guide with screenshots (`site/docs/monitoring.html`, `docs/metrics.md`).
 - **Storage-only cluster nodes (`--role storage`, `--role storage,coordinator`) are internal-only (no client gateway).**
   - Only cluster nodes with `compute` in `--role` (e.g. `compute`, `compute,storage`, `compute,coordinator`,
     `compute,storage,coordinator` / `both`) act as client gateways (open the client port, run client workers/TLS/client-RDMA,

@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Monitoring UI</title>
+<meta name="description" content="tsdb docs|The embedded cluster monitoring web UI (--metrics-ui): interactive SVG topology, RDMA and peer latency, ZFS-style disk iostat charts, alert resolution guides, and Bright/Dark themes.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="../assets/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>tsdb</span></a>
+<nav class="topnav" id="topnav" aria-label="Main"><a href="../index.html">Home</a><a href="../docs/index.html" aria-current="page">Docs</a><a href="../docs/benchmarks.html">Benchmarks</a><a class="gh" href="https://github.com/IntelliStream-DataHub/intellistream-tsdb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a></nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="server.html">The server, tsdbd</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html" aria-current="page">Monitoring UI</a></li><li><a href="cluster.html">Cluster (preview)</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<main id="main" class="doc">
+<h1>Cluster monitoring UI</h1>
+<p class="lead">Any cluster gateway or coordinator node can serve a self-contained single-page monitoring dashboard on its
+metrics port with <code>--metrics-ui</code>. No external web server, database, or CDN is required.</p>
+
+<h2 id="enable">Enabling the dashboard</h2>
+<p>Add <code>--metrics-ui</code> alongside <code>--metrics-port</code> on any cluster node whose <code>--role</code>
+includes <code>compute</code> or <code>coordinator</code> (including <code>--witness</code>). Standalone servers and
+non-coordinator <code>--role storage</code> nodes refuse the flag.</p>
+<pre><code class="language-sh" data-src="docs/metrics.md#Cluster monitoring UI"># Gateway node with Prometheus metrics and the embedded monitoring UI (binds 127.0.0.1:9170 by default)
+tsdbd --cluster --role compute,storage,coordinator \
+    --dir /data/nvme0:nvme --state-dir /var/lib/tsdb/state \
+    --cluster-secret-file /etc/tsdb/cluster.secret \
+    --metrics-port 9170 --metrics-ui
+
+# Coordinator-only (witness) node exposing the dashboard on an internal management address
+tsdbd --cluster --witness --advertise 192.0.2.10 \
+    --state-dir /var/lib/tsdb/state \
+    --cluster-secret-file /etc/tsdb/cluster.secret \
+    --metrics-port 9170 --metrics-bind 192.0.2.10 --metrics-ui</code></pre>
+<p>Or configure the same options in <code>tsdbd.conf</code>:</p>
+<pre><code class="language-ini" data-src="docs/metrics.md#Cluster monitoring UI">metrics.port = 9170
+metrics.bind = 127.0.0.1
+metrics.ui = true</code></pre>
+<p>Open <code>http://127.0.0.1:9170/</code> (<code>/ui</code> and <code>/index.html</code> serve the same page) in a
+browser. Prometheus continues to scrape <code>GET /metrics</code> on the same port without interference.</p>
+
+<h2 id="safety">Security and overhead</h2>
+<ul>
+<li><strong>Localhost by default.</strong> When <code>--metrics-ui</code> is set without <code>--metrics-bind</code>,
+<code>tsdbd</code> binds the metrics listener to <code>127.0.0.1</code> even if <code>--listen</code> is a cluster or
+public interface. Forward the port over SSH (<code>ssh -L 9170:127.0.0.1:9170 host</code>) or set
+<code>--metrics-bind</code> explicitly to an isolated management interface.</li>
+<li><strong>Read-only operational metadata only.</strong> The page polls <code>GET /api/cluster</code> every 2 seconds
+(pausable from the top bar). The JSON payload carries node states, roles, racks, disks, <code>iostat</code> counters,
+volume ISR/EC stripe health, RDMA configuration, per-peer latency, and active alerts. It never exposes passwords,
+cluster secrets, usernames, or series names.</li>
+<li><strong>Zero data-plane impact.</strong> The metrics thread serves <code>/api/cluster</code> from lock-free and
+leaf-locked snapshots without taking engine data locks or running queries, and UI requests do not increment
+<code>tsdb_metrics_scrapes_total</code> or <code>tsdb_metrics_rejected_total</code>.</li>
+<li><strong>Self-contained.</strong> All HTML, CSS, SVG, and vanilla JavaScript live inside <code>tsdbd</code> with no
+external scripts, fonts, or stylesheets, so the UI works identically on air-gapped networks.</li>
+</ul>
+
+<h2 id="topology">Interactive topology map</h2>
+<p>The <strong>Topology Map</strong> tab draws a live SVG diagram of the cluster with distinct node colors for each role
+and role combination (<code>compute+storage+coordinator</code>, <code>compute</code>, <code>coordinator</code>,
+<code>storage</code>, and mixed roles), Raft metadata quorum edges, peer RTT badges, and live storage edge IOPS and
+wait-latency labels.</p>
+<ul>
+<li>Switch layouts between <strong>By Role</strong> (gateways and coordinators above storage nodes), <strong>By Rack</strong>
+(grouped by rack fault domain), and <strong>Ring</strong>.</li>
+<li>Switch views between <strong>Peers &amp; Latency</strong> and <strong>Volume Map</strong> (highlighting the selected
+volume's leader, young-tier ISR replicas, and erasure-coded settled stripe holders).</li>
+<li>Toggle the <strong>Raft</strong> quorum overlay, pan by dragging, zoom with the scroll wheel or toolbar buttons, and
+click any node to open the side inspector with direct jumps to its Node card and disks.</li>
+</ul>
+<figure class="shot">
+<img src="../assets/img/monitoring-topology-bright.png" alt="tsdb cluster monitoring UI in Bright theme showing the interactive Topology Map in By Role layout with role-colored nodes, Raft quorum edges, peer RTT badges, and live storage IOPS and latency edge labels" loading="lazy">
+<figcaption>Topology Map in the default Bright theme (<code>By Role</code> layout): role-colored cluster nodes, Raft
+quorum links, peer RTT badges, and live storage edge IOPS/latency labels.</figcaption>
+</figure>
+<figure class="shot">
+<img src="../assets/img/monitoring-topology-dark.png" alt="tsdb cluster monitoring UI in Dark theme showing the Topology Map grouped by rack across rack-a, rack-b, and rack-c" loading="lazy">
+<figcaption>Topology Map in the Dark theme (<code>By Rack</code> layout), grouping nodes across rack fault domains with
+live peer latency and storage throughput overlays.</figcaption>
+</figure>
+
+<h2 id="rdma-latency">RDMA and cluster latency</h2>
+<p>The <strong>RDMA &amp; Latency</strong> tab reports whether RDMA verbs and <code>rdma_cm</code> were compiled into
+<code>tsdbd</code>, the active peer and client RDMA modes (<code>auto</code>, <code>on</code>, <code>off</code>), setup
+method (<code>verbs</code>, <code>rdma_cm</code>, or <code>none</code>), HCA device names, link counts by kind
+(<code>log</code>, <code>bulk</code>, <code>fwd</code>, <code>fwdq</code>, <code>snap</code>, <code>chunk</code>,
+<code>chunkb</code>, <code>chunkr</code>), fallback counts, and credit stalls or QP errors.</p>
+<p>Below the RDMA summary, a crisp 1:1 SVG timeline plots rolling <strong>Peer RTT max</strong>, <strong>Query
+p99</strong>, <strong>WAL sync p99</strong>, and <strong>Fwd/Chunk p99</strong> latency. Click any legend item to
+show or hide its series, hover for per-sample values, and compare per-peer RTT, forwarding p99, and EC chunk read p99
+in the bar chart and peer table.</p>
+<figure class="shot">
+<img src="../assets/img/monitoring-latency-bright.png" alt="tsdb cluster monitoring UI RDMA and Cluster Latency tab showing RDMA configuration pills, toggleable 4-series latency SVG line chart, summary cards, per-peer RTT bars, and peer latency table" loading="lazy">
+<figcaption>RDMA &amp; Cluster Latency view: compiled/configured RDMA status, per-kind transport counts, toggleable
+4-series latency timeline, and per-peer RTT/forwarding/chunk latency breakdown.</figcaption>
+</figure>
+
+<h2 id="iostat">Disk I/O (iostat)</h2>
+<p>The <strong>Disk I/O</strong> tab visualizes the ZFS-inspired per-disk <code>iostat</code> counters collected over
+cluster heartbeats (<code>HBS_IOSTAT</code>, also available from the CLI via <code>tsdb cluster iostat</code>). Three
+rolling SVG charts track cluster-wide <strong>Bandwidth (R/W)</strong>, <strong>IOPS (R/W/Sync)</strong>, and
+<strong>Avg Wait Latency</strong>, paired with sortable per-disk activity bars across fast NVMe/SSD log disks and EC
+chunk stores.</p>
+<figure class="shot">
+<img src="../assets/img/monitoring-iostat-dark.png" alt="tsdb cluster monitoring UI Disk I/O tab in Dark theme showing rolling Bandwidth, IOPS, and Avg Wait Latency charts plus per-disk live activity bars" loading="lazy">
+<figcaption>Disk I/O (<code>iostat</code>) view in the Dark theme: rolling read/write bandwidth, IOPS, and wait-latency
+charts alongside per-disk activity bars.</figcaption>
+</figure>
+
+<h2 id="alerts">Overview, alerts and guided resolution</h2>
+<p>The <strong>Overview</strong> tab summarizes cluster quorum, node and disk states, volume health, scrub/repair counters,
+and active alerts. Any warning banner can be dismissed with its top-right <code>&times;</code> button or inspected via
+its <strong>Resolve</strong> button, which opens an interactive modal with the diagnosis, step-by-step recovery checklist,
+copyable <code>tsdb cluster</code> commands, and a direct jump to the affected node card.</p>
+<figure class="shot">
+<img src="../assets/img/monitoring-resolve-modal.png" alt="tsdb cluster monitoring UI Overview tab with active alerts banner and the Alert Resolution modal open showing diagnosis, numbered steps, copyable CLI command, and Inspect Node button" loading="lazy">
+<figcaption>Overview tab with the dismissible active-alerts banner and the interactive <strong>Resolve</strong> modal
+providing step-by-step remediation and copyable CLI commands.</figcaption>
+</figure>
+
+<h2 id="themes-tabs">Navigation and themes</h2>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Tab</th><th scope="col">What it shows</th></tr></thead>
+<tbody>
+<tr><td><strong>Overview</strong></td><td>Quorum and epoch KPIs, disk and volume totals, auto-resets, scrub/repair summary, and active alerts with guided <strong>Resolve</strong> modals</td></tr>
+<tr><td><strong>Topology Map</strong></td><td>Interactive SVG cluster map (<code>By Role</code>, <code>By Rack</code>, <code>Ring</code>; <code>Peers &amp; Latency</code> or <code>Volume Map</code>), Raft overlay, pan/zoom, and node inspector</td></tr>
+<tr><td><strong>RDMA &amp; Latency</strong></td><td>RDMA build/mode/device status, per-kind TCP/RDMA link counts, toggleable 4-series latency timeline, and per-peer RTT/fwd/chunk breakdown</td></tr>
+<tr><td><strong>Disk I/O</strong></td><td>Cluster-wide rolling Bandwidth, IOPS, and Avg Wait Latency SVG charts plus per-disk live read/write/sync bars</td></tr>
+<tr><td><strong>Nodes</strong></td><td>Per-node cards with roles, rack, Raft state, build version, clock offset, disk fill bars, and live per-disk I/O columns</td></tr>
+<tr><td><strong>Volumes</strong></td><td>Volume list with redundancy (<code>replicas=N</code> or <code>ec=K+M</code>), leader, young/settled margins, ISR/stripe health, and settle backlog</td></tr>
+</tbody></table></div>
+<p>Use the header controls to switch between the high-contrast <strong>Bright</strong> and <strong>Dark</strong> themes
+(saved in <code>localStorage</code>), pause or resume 2-second polling, or trigger an immediate refresh. See
+<a href="operations.html#metrics">Operations &rarr; Metrics</a> and
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/metrics.md">docs/metrics.md</a> for
+the full Prometheus metric reference.</p>
+
+<nav class="pager" aria-label="Previous and next page"><a class="prev" href="operations.html"><span>Previous</span>Operations</a><a class="next" href="cluster.html"><span>Next</span>Cluster (preview)</a></nav></main>
+</div>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: clients log in, but there is no encryption yet. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before you run it anywhere else.</p></div></footer>
+</body>
+</html>
