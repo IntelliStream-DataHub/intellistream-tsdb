@@ -16,6 +16,7 @@
 #include "cluster_ui_html.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -903,7 +904,26 @@ char *cluster_ui_render_json(size_t *len_out)
     }
     for (int r = 0; r < METRICS_RDMA_FB_MAX; r++)
         fb_total += rd.fallbacks[r];
-    jsb_add(&b, ",\"transport\":{\"peer_rdma\":{\"tcp_links\":%" PRIu64 ",\"rdma_links\":%" PRIu64
+    const char *rmode = rd.mode == METRICS_RDMA_ON ? "on" : rd.mode == METRICS_RDMA_AUTO ? "auto" : "off";
+    const char *cmode = rd.client_mode == METRICS_RDMA_ON ? "on" : rd.client_mode == METRICS_RDMA_AUTO ? "auto" : "off";
+    bool configured = rd.compiled && rd.mode != METRICS_RDMA_OFF;
+    const char *rsetup = !configured ? "none" : (rd.cm_active || (rd.npools == 0 && rd.cm_configured)) ? "rdma_cm" : "verbs";
+    const char *rll = rd.link_layer == 1 ? "IB" : rd.link_layer == 2 ? "RoCE" : "";
+    jsb_add(&b, ",\"transport\":{\"peer_rdma\":{\"configured\":%s,\"mode\":", configured ? "true" : "false");
+    jsb_str(&b, rmode);
+    jsb_lit(&b, ",\"setup\":");
+    jsb_str(&b, rsetup);
+    jsb_add(&b, ",\"cm_configured\":%s,\"cm_active\":%s,\"npools\":%d,\"ready\":%s,\"pool_mb\":%" PRIu64
+                ",\"compiled\":%s,\"cm_compiled\":%s,\"mtu\":%" PRIu32 ",\"link_layer\":",
+            rd.cm_configured ? "true" : "false", rd.cm_active ? "true" : "false", rd.npools,
+            rd.npools > 0 ? "true" : "false", rd.pool_mb, rd.compiled ? "true" : "false",
+            rd.cm_compiled ? "true" : "false", rd.mtu);
+    jsb_str(&b, rll);
+    jsb_lit(&b, ",\"client_mode\":");
+    jsb_str(&b, cmode);
+    jsb_lit(&b, ",\"devices\":");
+    jsb_str(&b, rd.devices);
+    jsb_add(&b, ",\"tcp_links\":%" PRIu64 ",\"rdma_links\":%" PRIu64
                 ",\"fallbacks\":%" PRIu64 ",\"credit_stalls\":%" PRIu64 ",\"rnr_retries\":%" PRIu64
                 ",\"qp_errors\":%" PRIu64 ",\"by_kind\":{",
             tcp_total, rdma_total, fb_total, rd.credit_stalls, rd.rnr_retries, rd.qp_errors);
@@ -913,6 +933,139 @@ char *cluster_ui_render_json(size_t *len_out)
     }
     jsb_add(&b, "}},\"pace\":{\"send_bytes_s\":%" PRIu64 ",\"recv_bytes_s\":%" PRIu64 ",\"halved\":%s}}",
             pc.rate_bytes_s[0], pc.rate_bytes_s[1], pc.halved ? "true" : "false");
+
+    /* ---- latency (local query/WAL histograms + per-peer RTT, forwarded hop, and chunk read) ---- */
+    {
+        uint64_t q_cum[METRICS_HIST_BUCKETS], w_cum[METRICS_HIST_BUCKETS];
+        metrics_p99_snapshot(q_cum, w_cum);
+        uint64_t q_cnt = 0, w_cnt = 0;
+        for (int i = 0; i < METRICS_HIST_BUCKETS; i++) {
+            q_cnt += q_cum[i];
+            w_cnt += w_cum[i];
+        }
+        double qp50 = metrics_hist_quantile(q_cum, 0.50) * 1000.0;
+        double qp95 = metrics_hist_quantile(q_cum, 0.95) * 1000.0;
+        double qp99 = metrics_hist_quantile(q_cum, 0.99) * 1000.0;
+        double wp50 = metrics_hist_quantile(w_cum, 0.50) * 1000.0;
+        double wp95 = metrics_hist_quantile(w_cum, 0.95) * 1000.0;
+        double wp99 = metrics_hist_quantile(w_cum, 0.99) * 1000.0;
+        if (!isfinite(qp50)) qp50 = 0.0;
+        if (!isfinite(qp95)) qp95 = 0.0;
+        if (!isfinite(qp99)) qp99 = 0.0;
+        if (!isfinite(wp50)) wp50 = 0.0;
+        if (!isfinite(wp95)) wp95 = 0.0;
+        if (!isfinite(wp99)) wp99 = 0.0;
+
+        jsb_add(&b, ",\"latency\":{\"query\":{\"count\":%" PRIu64 ",\"p50_ms\":%.3f,\"p95_ms\":%.3f,\"p99_ms\":%.3f,"
+                    "\"buckets\":[",
+                q_cnt, qp50, qp95, qp99);
+        for (int i = 0; i < METRICS_HIST_BUCKETS; i++)
+            jsb_add(&b, "%s%" PRIu64, i ? "," : "", q_cum[i]);
+        jsb_add(&b, "]},\"wal_sync\":{\"count\":%" PRIu64 ",\"p50_ms\":%.3f,\"p95_ms\":%.3f,\"p99_ms\":%.3f,"
+                    "\"buckets\":[",
+                w_cnt, wp50, wp95, wp99);
+        for (int i = 0; i < METRICS_HIST_BUCKETS; i++)
+            jsb_add(&b, "%s%" PRIu64, i ? "," : "", w_cum[i]);
+        jsb_lit(&b, "]},\"peers\":[");
+
+        struct ui_peer_lat {
+            uint32_t peer;
+            bool have_clock, have_fwd, have_chunk;
+            double rtt_us, offset_us;
+            uint64_t fwd_frames, fwd_bytes;
+            double fwd_p50_us, fwd_p99_us;
+            uint64_t chunk_reads, chunk_hedges, chunk_avoids;
+            double chunk_p99_ms;
+            uint32_t chunk_hedge_ms;
+            int chunk_read_avoid;
+        };
+        struct cluster_peer_clock *clks = calloc(METRICS_CHUNK_PEERS_MAX, sizeof *clks);
+        metrics_fwd_peer *fwds = calloc(METRICS_FWD_PEERS_MAX, sizeof *fwds);
+        metrics_chunk_peer *chks = calloc(METRICS_CHUNK_PEERS_MAX, sizeof *chks);
+        struct ui_peer_lat *pl = calloc(METRICS_CHUNK_PEERS_MAX, sizeof *pl);
+        size_t npl = 0;
+        if (clks && fwds && chks && pl) {
+            size_t nclk = cluster_peer_clock_offsets(clks, METRICS_CHUNK_PEERS_MAX);
+            size_t nfwd = g_ui_cfg.fwd_peers ? g_ui_cfg.fwd_peers(fwds, METRICS_FWD_PEERS_MAX) : 0;
+            size_t nchk = g_ui_cfg.chunk_peers ? g_ui_cfg.chunk_peers(chks, METRICS_CHUNK_PEERS_MAX) : 0;
+            for (size_t i = 0; i < nclk && npl < METRICS_CHUNK_PEERS_MAX; i++) {
+                struct ui_peer_lat *e = &pl[npl++];
+                e->peer = clks[i].peer;
+                e->have_clock = true;
+                e->rtt_us = (double)clks[i].rtt_ns / 1000.0;
+                e->offset_us = (double)clks[i].offset_ns / 1000.0;
+            }
+            for (size_t i = 0; i < nfwd; i++) {
+                size_t k = 0;
+                while (k < npl && pl[k].peer != fwds[i].peer)
+                    k++;
+                if (k == npl) {
+                    if (npl >= METRICS_CHUNK_PEERS_MAX)
+                        continue;
+                    pl[npl++].peer = fwds[i].peer;
+                }
+                pl[k].have_fwd = true;
+                pl[k].fwd_frames = fwds[i].frames;
+                pl[k].fwd_bytes = fwds[i].bytes;
+                pl[k].fwd_p50_us = isfinite(fwds[i].p50_us) ? fwds[i].p50_us : 0.0;
+                pl[k].fwd_p99_us = isfinite(fwds[i].p99_us) ? fwds[i].p99_us : 0.0;
+            }
+            for (size_t i = 0; i < nchk; i++) {
+                size_t k = 0;
+                while (k < npl && pl[k].peer != chks[i].peer)
+                    k++;
+                if (k == npl) {
+                    if (npl >= METRICS_CHUNK_PEERS_MAX)
+                        continue;
+                    pl[npl++].peer = chks[i].peer;
+                }
+                pl[k].have_chunk = true;
+                pl[k].chunk_reads = chks[i].reads;
+                pl[k].chunk_hedges = chks[i].hedges;
+                pl[k].chunk_avoids = chks[i].avoids;
+                pl[k].chunk_p99_ms = isfinite(chks[i].p99_ms) ? chks[i].p99_ms : 0.0;
+                pl[k].chunk_hedge_ms = chks[i].hedge_ms;
+                pl[k].chunk_read_avoid = chks[i].read_avoid;
+            }
+            /* Insertion sort ascending by peer id for deterministic output. */
+            for (size_t i = 1; i < npl; i++) {
+                struct ui_peer_lat cur = pl[i];
+                size_t j = i;
+                while (j > 0 && pl[j - 1].peer > cur.peer) {
+                    pl[j] = pl[j - 1];
+                    j--;
+                }
+                pl[j] = cur;
+            }
+            for (size_t i = 0; i < npl; i++) {
+                const struct ui_peer_lat *e = &pl[i];
+                jsb_add(&b, "%s{\"peer\":%" PRIu32 ",\"rtt_us\":", i ? "," : "", e->peer);
+                if (e->have_clock)
+                    jsb_add(&b, "%.1f,\"offset_us\":%.1f", e->rtt_us, e->offset_us);
+                else
+                    jsb_lit(&b, "null,\"offset_us\":null");
+                jsb_add(&b, ",\"fwd_frames\":%" PRIu64 ",\"fwd_bytes\":%" PRIu64 ",\"fwd_p50_us\":",
+                        e->fwd_frames, e->fwd_bytes);
+                if (e->have_fwd && e->fwd_frames > 0)
+                    jsb_add(&b, "%.1f,\"fwd_p99_us\":%.1f", e->fwd_p50_us, e->fwd_p99_us);
+                else
+                    jsb_lit(&b, "null,\"fwd_p99_us\":null");
+                jsb_add(&b, ",\"chunk_reads\":%" PRIu64 ",\"chunk_hedges\":%" PRIu64 ",\"chunk_avoids\":%" PRIu64
+                            ",\"chunk_p99_ms\":",
+                        e->chunk_reads, e->chunk_hedges, e->chunk_avoids);
+                if (e->have_chunk && e->chunk_reads > 0)
+                    jsb_add(&b, "%.3f,\"chunk_hedge_ms\":%" PRIu32, e->chunk_p99_ms, e->chunk_hedge_ms);
+                else
+                    jsb_lit(&b, "null,\"chunk_hedge_ms\":null");
+                jsb_add(&b, ",\"chunk_read_avoid\":%s}", e->chunk_read_avoid ? "true" : "false");
+            }
+        }
+        free(clks);
+        free(fwds);
+        free(chks);
+        free(pl);
+        jsb_lit(&b, "]}");
+    }
 
     /* ---- local ---- */
     jsb_add(&b, ",\"local\":{\"scrub_damaged\":%" PRIu64 ",\"scrub_repaired\":%" PRIu64

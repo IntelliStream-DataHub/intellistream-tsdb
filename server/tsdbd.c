@@ -5004,8 +5004,8 @@ static size_t fwd_peer_rows(struct fwd_peer_row *out, size_t cap)
 
 static size_t fwd_metrics_rows(metrics_fwd_peer *out, size_t cap)
 {
-    struct fwd_peer_row r[64];
-    size_t n = fwd_peer_rows(r, cap < 64 ? cap : 64);
+    struct fwd_peer_row r[METRICS_FWD_PEERS_MAX];
+    size_t n = fwd_peer_rows(r, cap < METRICS_FWD_PEERS_MAX ? cap : METRICS_FWD_PEERS_MAX);
     for (size_t i = 0; i < n; i++)
         out[i] = (metrics_fwd_peer){r[i].peer, r[i].frames, r[i].bytes, r[i].p50_us, r[i].p99_us};
     return n;
@@ -5023,7 +5023,7 @@ static size_t chunk_peer_metrics_rows(metrics_chunk_peer *out, size_t cap)
     size_t n = chunkpeer_peer_stats_get(r, cap);
     for (size_t i = 0; i < n; i++)
         out[i] = (metrics_chunk_peer){r[i].peer, r[i].reads, r[i].hedges, r[i].avoids, r[i].decoded_cells,
-                                      r[i].read_avoid};
+                                      r[i].read_avoid, r[i].p99_ms, r[i].hedge_ms};
     free(r);
     return n;
 }
@@ -8529,6 +8529,24 @@ static int apply_plrdma_test(struct plr_pool_cfg *pc, int verbose)
 }
 #endif
 
+static int rdma_mode_to_metrics(int pl_mode)
+{
+    if (pl_mode == PL_RDMA_ON)
+        return METRICS_RDMA_ON;
+    if (pl_mode == PL_RDMA_AUTO)
+        return METRICS_RDMA_AUTO;
+    return METRICS_RDMA_OFF;
+}
+
+/* Immutable startup RDMA config snapshot populated once before metrics_start() for /api/cluster UI. */
+static struct {
+    int mode;
+    int cm_configured;
+    uint64_t pool_mb;
+    int client_mode;
+    char devices[128];
+} g_rdma_ui_cfg;
+
 static void tsdbd_peer_rdma_metrics(metrics_peer_rdma *out)
 {
     peerlink_up_by_transport(out->up);
@@ -8538,6 +8556,27 @@ static void tsdbd_peer_rdma_metrics(metrics_peer_rdma *out)
     out->credit_stalls = gs.credit_stalls;
     out->rnr_retries = gs.rnr_retries;
     out->qp_errors = gs.qp_errors;
+    struct pl_rdma_status rs;
+    peerlink_rdma_status(&rs);
+    out->mode = rs.set ? rdma_mode_to_metrics(rs.mode) : g_rdma_ui_cfg.mode;
+    out->cm_configured = g_rdma_ui_cfg.cm_configured;
+    out->cm_active = rs.cm;
+    out->npools = rs.npools;
+    out->link_layer = rs.link_layer;
+    out->mtu = rs.mtu;
+    out->pool_mb = g_rdma_ui_cfg.pool_mb;
+    out->client_mode = g_rdma_ui_cfg.client_mode;
+#ifdef TSDB_RDMA
+    out->compiled = 1;
+#else
+    out->compiled = 0;
+#endif
+#ifdef TSDB_RDMA_CM
+    out->cm_compiled = 1;
+#else
+    out->cm_compiled = 0;
+#endif
+    snprintf(out->devices, sizeof out->devices, "%s", g_rdma_ui_cfg.devices);
 }
 
 _Static_assert(METRICS_PL_NKINDS == PL_NKINDS, "metrics and peerlink kind counts must match");
@@ -9984,6 +10023,40 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 tls_nsni, tls_nsni == 1 ? "" : "s");
     }
     free_tls_sni(&tls_sni, &tls_sni_bufs, &tls_nsni);
+    /* Snapshot RDMA config once (single-threaded, before metrics_start) for /api/cluster monitoring UI. */
+    g_rdma_ui_cfg.mode = rdma_mode_to_metrics(coord_only ? PL_RDMA_OFF : rdma_mode);
+    g_rdma_ui_cfg.cm_configured = coord_only ? 0 : rdma_cm;
+    g_rdma_ui_cfg.pool_mb = rdma_pool_mb;
+    g_rdma_ui_cfg.client_mode = rdma_mode_to_metrics((coord_only || storage_only) ? PL_RDMA_OFF : crdma_mode);
+    if (rdma_ndevs == 0) {
+        snprintf(g_rdma_ui_cfg.devices, sizeof g_rdma_ui_cfg.devices, "auto");
+    } else {
+        size_t pos = 0;
+        bool trunc = false;
+        g_rdma_ui_cfg.devices[0] = '\0';
+        for (int i = 0; i < rdma_ndevs; i++) {
+            size_t rem = sizeof g_rdma_ui_cfg.devices - pos;
+            if (rem <= 4) {
+                trunc = true;
+                break;
+            }
+            int w;
+            if (rdma_devs[i].port)
+                w = snprintf(g_rdma_ui_cfg.devices + pos, rem, "%s%s:%d", i ? "," : "", rdma_devs[i].name,
+                             rdma_devs[i].port);
+            else
+                w = snprintf(g_rdma_ui_cfg.devices + pos, rem, "%s%s", i ? "," : "", rdma_devs[i].name);
+            if (w <= 0)
+                break;
+            if ((size_t)w >= rem) {
+                trunc = true;
+                break;
+            }
+            pos += (size_t)w;
+        }
+        if (trunc)
+            memcpy(g_rdma_ui_cfg.devices + sizeof g_rdma_ui_cfg.devices - 4, "...", 4);
+    }
 #ifdef TSDB_TEST_HOOKS
     /* Parse and validate mutant / test env hooks before opening the database or spawning background threads so an
      * unknown mutant name exits cleanly with status 2 under ASan/LSan and TSan. */
@@ -10135,7 +10208,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                               .margins = metrics_margins,
                                               .vol_diverged = NULL,
                                               .peer_rdma = tsdbd_peer_rdma_metrics,
-                                              .pace = pace_metrics};
+                                              .pace = pace_metrics,
+                                              .fwd_peers = NULL,
+                                              .chunk_peers = NULL};
                 cluster_ui_hb_enable();
                 cluster_ui_init(&ucfg);
                 mc.ui_html = cluster_ui_html(&mc.ui_html_len);
@@ -10500,7 +10575,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                           .margins = metrics_margins,
                                           .vol_diverged = metrics_vol_diverged,
                                           .peer_rdma = tsdbd_peer_rdma_metrics,
-                                          .pace = pace_metrics};
+                                          .pace = pace_metrics,
+                                          .fwd_peers = !storage_only ? fwd_metrics_rows : NULL,
+                                          .chunk_peers = chunk_peer_metrics_rows};
             cluster_ui_hb_enable();
             cluster_ui_init(&ucfg);
             mc.ui_html = cluster_ui_html(&mc.ui_html_len);

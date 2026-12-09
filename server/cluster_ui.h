@@ -19,6 +19,8 @@ struct cluster_ui_cfg {
     int (*vol_diverged)(uint32_t v);
     void (*peer_rdma)(metrics_peer_rdma *out);
     void (*pace)(metrics_pace *out);
+    size_t (*fwd_peers)(metrics_fwd_peer *out, size_t cap);
+    size_t (*chunk_peers)(metrics_chunk_peer *out, size_t cap);
 };
 
 /* Configure the gateway UI callbacks (call before metrics_start). */

@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 /* one peer this server forwarded requests to (S2-2) */
+#define METRICS_FWD_PEERS_MAX 64
 typedef struct metrics_fwd_peer {
     uint32_t peer;
     uint64_t frames, bytes;
@@ -44,17 +45,32 @@ typedef struct metrics_chunk_peer {
     uint32_t peer;
     uint64_t reads, hedges, avoids, decoded_cells;
     int read_avoid;
+    double p99_ms;     /* sliding read latency p99 in ms */
+    uint32_t hedge_ms; /* current hedge timer in ms */
 } metrics_chunk_peer;
 
 /* peer link RDMA transport and fault counters (design-rdma.md §5.2; peerlink.h + plrdma.h) */
 #define METRICS_PL_NKINDS 9
 #define METRICS_RDMA_FB_MAX 11
+enum { METRICS_RDMA_OFF = 0, METRICS_RDMA_AUTO = 1, METRICS_RDMA_ON = 2 };
 typedef struct metrics_peer_rdma {
     uint64_t up[METRICS_PL_NKINDS][2];       /* [kind][0=tcp, 1=rdma] */
     uint64_t fallbacks[METRICS_RDMA_FB_MAX]; /* indexed by PL_RDMA_FB_* */
     uint64_t credit_stalls;
     uint64_t rnr_retries;
     uint64_t qp_errors;
+    /* RDMA configuration & live status (used by /api/cluster UI; untouched in /metrics) */
+    int mode;            /* METRICS_RDMA_OFF(0), METRICS_RDMA_AUTO(1), METRICS_RDMA_ON(2) */
+    int cm_configured;   /* 1 when --peer-rdma-cm is requested */
+    int cm_active;       /* 1 when Option C rdma_cm listener is active */
+    int npools;          /* active open RDMA device pools (0 = TCP only) */
+    int link_layer;      /* 1=IB, 2=RoCE/Eth, 0=none */
+    uint32_t mtu;        /* active RDMA MTU in bytes (256..4096), or 0 */
+    uint64_t pool_mb;    /* configured per-device pool size in MiB */
+    int compiled;        /* 1 when built with TSDB_RDMA */
+    int cm_compiled;     /* 1 when built with TSDB_RDMA_CM */
+    int client_mode;     /* METRICS_RDMA_OFF(0), METRICS_RDMA_AUTO(1), METRICS_RDMA_ON(2) (--client-rdma) */
+    char devices[128];   /* configured device spec (or "auto") */
 } metrics_peer_rdma;
 
 /* rebuild and balancer pacing state and per-class counters (R9 D18, E13, §8.4; server/pace.h) */
@@ -170,6 +186,8 @@ void metrics_request_end(uint8_t op, int64_t began);
 int metrics_bucket_for(double seconds);
 /* Record a WAL sync duration (ns) into the per-thread shard's WAL sync histogram (relaxed atomic). */
 void metrics_wal_sync(int64_t ns);
+/* Compute interpolated quantile q in [0, 1] (seconds) from a histogram of METRICS_HIST_BUCKETS buckets (0.0 if empty). */
+double metrics_hist_quantile(const uint64_t delta[METRICS_HIST_BUCKETS], double q);
 /* Compute interpolated p99 (seconds) from a delta histogram of METRICS_HIST_BUCKETS buckets (0.0 if empty). */
 double metrics_hist_p99(const uint64_t delta[METRICS_HIST_BUCKETS]);
 /* Initialize / advance the 1-minute p99 vs 1-hour median halving tracker (returns 1 if halved, else 0). */

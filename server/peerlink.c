@@ -1724,13 +1724,39 @@ static const char *const rdma_fb_names[PL_RDMA_FB_MAX] = {
     [PL_RDMA_FB_BAD] = "bad",
 };
 
+static int g_rdma_set;
+
 void peerlink_set_rdma(const struct pl_rdma_cfg *cfg)
 {
     pthread_mutex_lock(&g_rdma_mu);
-    if (cfg)
+    if (cfg) {
         g_rdma = *cfg;
-    else
+        g_rdma_set = 1;
+    } else {
         memset(&g_rdma, 0, sizeof g_rdma);
+        g_rdma_set = 0;
+    }
+    pthread_mutex_unlock(&g_rdma_mu);
+}
+
+void peerlink_rdma_status(struct pl_rdma_status *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&g_rdma_mu);
+    out->set = g_rdma_set;
+    out->mode = g_rdma.mode;
+    out->cm = g_rdma.cm ? 1 : 0;
+    out->npools = g_rdma.npools;
+    if (g_rdma.npools > 0 && g_rdma.pools[0]) {
+        const struct plr_port *pp = plr_pool_port(g_rdma.pools[0]);
+        if (pp) {
+            out->link_layer = pp->link_layer;
+            if (pp->mtu >= 1 && pp->mtu <= 5)
+                out->mtu = 128u << pp->mtu;
+        }
+    }
     pthread_mutex_unlock(&g_rdma_mu);
 }
 

@@ -141,6 +141,40 @@ tr:last-child td{border-bottom:0}
 .io-bar-seg{height:100%;transition:width .25s ease}
 .io-bar-val{text-align:right;color:var(--muted);white-space:nowrap;font-size:11.5px}
 .io-cell{font:11.5px/1.35 var(--mono);white-space:nowrap}
+.nav-bar{position:sticky;top:0;z-index:30;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:7px 12px;margin-bottom:14px;box-shadow:0 4px 14px rgba(0,0,0,.18)}
+.nav-links{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.nav-btn{background:transparent;border:1px solid transparent;color:var(--muted);padding:4px 10px;border-radius:6px;font:600 12px var(--sans);cursor:pointer}
+.nav-btn:hover{color:var(--text);border-color:var(--border);background:var(--surface-2)}
+.nav-btn.active{background:var(--info-bg);border-color:var(--info-bd);color:var(--info)}
+.nav-quick{display:flex;align-items:center;gap:6px;font:11.5px var(--mono);color:var(--muted)}
+.topo-canvas{position:relative;width:100%;height:420px;background:radial-gradient(circle at 50% 40%,rgba(56,189,248,.05),transparent 65%),var(--bg);border-bottom:1px solid var(--border-soft);overflow:hidden;cursor:grab;user-select:none}
+.topo-canvas.dragging{cursor:grabbing}
+.topo-canvas svg{width:100%;height:100%;display:block}
+.topo-node{cursor:pointer}
+.topo-node:hover .tn-box{stroke:var(--accent);stroke-width:2.2}
+.topo-node.selected .tn-box{stroke:var(--info);stroke-width:2.6}
+.topo-dim{opacity:.24}
+.topo-legend{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:8px 14px;background:var(--surface-2);border-bottom:1px solid var(--border-soft);font:11.5px var(--mono);color:var(--muted)}
+.topo-leg-group{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.topo-line-sw{display:inline-block;width:18px;height:0;border-top:2.5px solid var(--info);vertical-align:middle;margin-right:4px}
+.topo-line-sw.tcp{border-top-style:dashed;border-top-color:var(--muted)}
+.topo-line-sw.ec{border-top-color:var(--nvme)}
+.topo-line-sw.isr{border-top-color:var(--ok)}
+.topo-inspector{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--surface);font-size:12.5px}
+.topo-insp-info{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.topo-insp-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.rdma-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:11px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface)}
+.rdma-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+.lat-grid{display:grid;grid-template-columns:1.5fr 1fr;gap:12px;padding:12px 14px;border-bottom:1px solid var(--border-soft)}
+@media(max-width:1020px){.lat-grid{grid-template-columns:1fr}}
+.lat-mini-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.lat-mini-card{background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:9px 11px}
+.lat-mini-lbl{font:700 11px var(--mono);text-transform:uppercase;letter-spacing:.4px;color:var(--muted);margin-bottom:4px}
+.lat-mini-val{font:700 18px/1.2 var(--mono);margin-bottom:4px}
+.lat-mini-sub{font:11px var(--mono);color:var(--muted);display:flex;flex-wrap:wrap;gap:4px 8px}
+.kind-pills{display:flex;flex-wrap:wrap;gap:5px;padding:8px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface-2);font:11.5px var(--mono)}
+.node-card.hl{border-color:var(--info);box-shadow:0 0 0 2px var(--info-bg)}
+.btn-xs{padding:2px 7px;font:600 11px var(--mono);border-radius:5px}
 </style>
 </head>
 <body>
@@ -153,6 +187,7 @@ tr:last-child td{border-bottom:0}
         <span id="healthPill" class="pill pill-dim">LOADING</span>
         <span id="raftPill" class="pill pill-dim">Raft: --</span>
         <span id="selfPill" class="pill pill-dim">Self: --</span>
+        <span id="rdmaPill" class="pill pill-dim">RDMA: --</span>
       </div>
     </div>
     <div class="controls">
@@ -181,8 +216,20 @@ tr:last-child td{border-bottom:0}
     <div id="warnList" class="warnings-list"></div>
   </div>
 
+  <nav id="sectionNav" class="nav-bar" aria-label="Dashboard sections">
+    <div class="nav-links">
+      <button type="button" class="nav-btn active" data-target="overviewSection">Overview</button>
+      <button type="button" class="nav-btn" data-target="topoSection">Topology Map</button>
+      <button type="button" class="nav-btn" data-target="latencySection">RDMA &amp; Latency</button>
+      <button type="button" class="nav-btn" data-target="iostatSection">Disk I/O</button>
+      <button type="button" class="nav-btn" data-target="nodesSection">Nodes</button>
+      <button type="button" class="nav-btn" data-target="volumesSection">Volumes</button>
+    </div>
+    <div id="navQuickStats" class="nav-quick"></div>
+  </nav>
+
   <main id="mainBody">
-    <section class="kpis">
+    <section class="kpis" id="overviewSection">
       <div class="card">
         <div class="kpi-title"><span>Nodes</span><span id="kpiNodesTag" class="pill pill-dim">--</span></div>
         <div class="kpi-val" id="kpiNodesVal">--</div>
@@ -199,9 +246,114 @@ tr:last-child td{border-bottom:0}
         <div class="kpi-sub" id="kpiVolsSub"></div>
       </div>
       <div class="card">
-        <div class="kpi-title"><span>Transport &amp; Local</span><span id="kpiPaceTag" class="pill pill-dim">--</span></div>
+        <div class="kpi-title"><span>Transport &amp; RDMA</span><span id="kpiPaceTag" class="pill pill-dim">--</span></div>
         <div class="kpi-val" id="kpiLinksVal">--</div>
         <div class="kpi-sub" id="kpiLinksSub"></div>
+      </div>
+    </section>
+
+    <section class="section" id="topoSection">
+      <div class="section-hd">
+        <h2>Cluster Topology <span id="topoTag" class="pill pill-dim">--</span></h2>
+        <div class="filters">
+          <div class="seg" id="topoLayoutFilter" aria-label="Topology layout">
+            <button type="button" data-layout="role" class="active">By Role</button>
+            <button type="button" data-layout="rack">By Rack</button>
+            <button type="button" data-layout="ring">Ring</button>
+          </div>
+          <div class="seg" id="topoModeFilter" aria-label="Topology overlay">
+            <button type="button" data-mode="peers" class="active">Peers &amp; Latency</button>
+            <button type="button" data-mode="volume">Volume Map</button>
+          </div>
+          <select id="topoVolSel" aria-label="Select volume to map" style="display:none"></select>
+          <button type="button" id="topoLabelsBtn" class="btn-active" title="Toggle link latency labels">Labels</button>
+          <div class="seg" aria-label="Zoom controls">
+            <button type="button" id="topoZoomOut" title="Zoom out">&minus;</button>
+            <button type="button" id="topoZoomFit" title="Reset view">Fit</button>
+            <button type="button" id="topoZoomIn" title="Zoom in">+</button>
+          </div>
+        </div>
+      </div>
+      <div id="topoCanvas" class="topo-canvas" role="img" aria-label="Interactive SVG cluster topology map"></div>
+      <div id="topoLegend" class="topo-legend">
+        <div class="topo-leg-group">
+          <span><span class="topo-line-sw"></span>Peer link (from self)</span>
+          <span><span class="topo-line-sw tcp"></span>Peer link (no samples)</span>
+          <span><span class="topo-line-sw isr"></span>Volume ISR replica</span>
+          <span><span class="topo-line-sw ec"></span>EC stripe holder</span>
+        </div>
+        <div class="topo-leg-group">
+          <span>Click any node to inspect &amp; navigate &middot; Drag to pan &middot; Scroll to zoom</span>
+        </div>
+      </div>
+      <div id="topoInspector" class="topo-inspector">
+        <div id="topoInspInfo" class="topo-insp-info"><span class="muted">Select a node in the SVG diagram to inspect its transport, latency, and disks.</span></div>
+        <div class="topo-insp-actions">
+          <button type="button" id="topoPrevBtn" class="btn-xs">Prev Node</button>
+          <button type="button" id="topoNextBtn" class="btn-xs">Next Node</button>
+          <button type="button" id="topoJumpNodeBtn" class="btn-xs" style="display:none">Jump to Node Card</button>
+          <button type="button" id="topoFilterIoBtn" class="btn-xs" style="display:none">Filter Disk I/O</button>
+          <button type="button" id="topoClearBtn" class="btn-xs" style="display:none">Clear</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="latencySection">
+      <div class="section-hd">
+        <h2>RDMA &amp; Cluster Latency <span id="rdmaStatusTag" class="pill pill-dim">--</span></h2>
+        <div class="filters">
+          <div class="seg" id="latBarMetric" aria-label="Peer latency bar metric">
+            <button type="button" data-lm="rtt" class="active">Peer RTT</button>
+            <button type="button" data-lm="fwd">Fwd Hop p99</button>
+            <button type="button" data-lm="chunk">Chunk Read p99</button>
+            <button type="button" data-lm="skew">Clock Offset</button>
+          </div>
+        </div>
+      </div>
+      <div id="rdmaStrip" class="rdma-strip"></div>
+      <div id="rdmaKindsStrip" class="kind-pills"></div>
+      <div class="lat-grid">
+        <div class="io-chart-card">
+          <div class="io-chart-hd">
+            <span class="io-chart-title">Cluster Latency Timeline (ms)</span>
+            <div class="io-legend">
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--info)"></span>Peer RTT max</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--ok)"></span>Query p99</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--warn)"></span>WAL sync p99</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--nvme)"></span>Fwd/Chunk p99</span>
+            </div>
+          </div>
+          <div id="latChartLine" class="io-svg-wrap"></div>
+        </div>
+        <div class="io-chart-card">
+          <div class="io-chart-hd">
+            <span class="io-chart-title">Gateway &amp; Cluster Summary</span>
+            <span id="latSampleTag" class="pill pill-dim">live</span>
+          </div>
+          <div id="latMiniGrid" class="lat-mini-grid"></div>
+        </div>
+      </div>
+      <div class="io-bars-hd">
+        <h3 id="latBarsTitle">Per-Peer Latency</h3>
+        <span id="latPeersCount" class="pill pill-dim">0 peers</span>
+      </div>
+      <div id="latBarsWrap" class="io-bars-list"><div class="empty">Waiting for peer latency telemetry...</div></div>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Peer Node</th>
+              <th>State</th>
+              <th>Peer RTT</th>
+              <th>Clock Offset</th>
+              <th>Fwd Hop p50 / p99</th>
+              <th>Fwd Frames</th>
+              <th>Chunk Read p99 / Hedge</th>
+              <th>Chunk Reads / Hedges / Avoid</th>
+            </tr>
+          </thead>
+          <tbody id="latPeersBody"><tr><td colspan="8" class="empty">No peer latency samples yet.</td></tr></tbody>
+        </table>
       </div>
     </section>
 
@@ -268,7 +420,7 @@ tr:last-child td{border-bottom:0}
       <div id="ioBarWrap" class="io-bars-list"><div class="empty">Waiting for disk iostat samples...</div></div>
     </section>
 
-    <section class="section">
+    <section class="section" id="nodesSection">
       <div class="section-hd">
         <h2>Nodes &amp; Disk Health <span id="nodesCount" class="pill pill-dim">0</span></h2>
         <div class="filters">
@@ -288,7 +440,7 @@ tr:last-child td{border-bottom:0}
       <div id="nodesWrap" class="nodes-grid"><div class="empty">Waiting for cluster snapshot...</div></div>
     </section>
 
-    <section class="section">
+    <section class="section" id="volumesSection">
       <div class="section-hd">
         <h2>Volumes <span id="volsCount" class="pill pill-dim">0</span></h2>
       </div>
@@ -324,9 +476,16 @@ tr:last-child td{border-bottom:0}
   var state = {
     role: "all", issueOnly: false, query: "", data: null, timer: null, inflight: false,
     ioScope: "all", ioClass: "all", ioBarMetric: "bw",
-    ioPrevTs: 0, ioPrevDisks: {}, ioDiskRates: {}, ioHistory: [], ioScopeKey: "all:all"
+    ioPrevTs: 0, ioPrevDisks: {}, ioDiskRates: {}, ioHistory: [], ioScopeKey: "all:all",
+    topoLayout: "role", topoMode: "peers", topoVol: "", topoVolOptsKey: "", topoLabels: true,
+    topoSelected: 0, topoZoom: 1, topoPanX: 0, topoPanY: 0, topoDrag: null, topoJustDragged: false,
+    topoViewW: 1120, topoViewH: 410,
+    latBarMetric: "rtt", latHistory: [], prevQBuckets: null, prevWBuckets: null,
+    latRecentQP99: null, latRecentWP99: null,
+    highlightNode: 0
   };
   var IO_MAX_HIST = 60;
+  var HIST_LE_MS = [0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000];
 
   function $(id){ return document.getElementById(id); }
   function el(tag, cls, text){
@@ -793,6 +952,593 @@ tr:last-child td{border-bottom:0}
     return cell;
   }
 
+  function fmtMs(ms){
+    if (ms === null || ms === undefined || isNaN(ms)) return "--";
+    var v = Number(ms);
+    if (v <= 0) return "0 ms";
+    if (v < 1) return (v * 1000).toFixed(0) + " us";
+    if (v < 100) return v.toFixed(2) + " ms";
+    if (v < 1000) return v.toFixed(1) + " ms";
+    return (v / 1000).toFixed(2) + " s";
+  }
+  function fmtSignedUs(us){
+    if (us === null || us === undefined || isNaN(us)) return "--";
+    var v = Number(us), s = v > 0 ? "+" : v < 0 ? "-" : "", a = Math.abs(v);
+    if (a < 1000) return s + a.toFixed(0) + " us";
+    return s + (a / 1000).toFixed(2) + " ms";
+  }
+  function histQuantileMs(cur, prev, q){
+    if (!cur || !cur.length) return 0;
+    var delta = [], tot = 0;
+    for (var i = 0; i < cur.length; i++){
+      var d = prev && prev.length === cur.length && cur[i] >= prev[i] ? (cur[i] - prev[i]) : cur[i];
+      delta.push(d);
+      tot += d;
+    }
+    if (tot <= 0) return 0;
+    var target = q * tot, cum = 0;
+    for (var b = 0; b < HIST_LE_MS.length && b < delta.length; b++){
+      var next = cum + delta[b];
+      if (next >= target && delta[b] > 0){
+        var lo = b === 0 ? 0 : HIST_LE_MS[b - 1], hi = HIST_LE_MS[b];
+        var frac = Math.max(0, Math.min(1, (target - cum) / delta[b]));
+        return lo + (hi - lo) * frac;
+      }
+      cum = next;
+    }
+    return HIST_LE_MS[HIST_LE_MS.length - 1];
+  }
+  function rdmaSummary(rd){
+    rd = rd || {};
+    if (rd.compiled === false) return { cls: "pill pill-dim", short: "RDMA: NOT BUILT", detail: "Built without TSDB_RDMA (TCP only)" };
+    var cfg = !!rd.configured;
+    var ready = !!rd.ready || (rd.npools || 0) > 0;
+    var active = (rd.rdma_links || 0) > 0;
+    var setup = rd.cm_active ? "rdma_cm" : (rd.setup || (rd.cm_configured ? "rdma_cm" : "verbs"));
+    if (!cfg) return { cls: "pill pill-dim", short: "RDMA: OFF (TCP)", detail: "TCP only (mode=off)" };
+    if (active) return { cls: "pill pill-ok", short: "RDMA: ACTIVE (" + setup + ")", detail: "mode=" + rd.mode + " · " + setup + " · " + rd.rdma_links + " RDMA links" };
+    if (ready) return { cls: "pill pill-info", short: "RDMA: READY (" + setup + ")", detail: "mode=" + rd.mode + " · " + setup + " · " + rd.npools + " pool(s)" };
+    if (rd.mode === "on") return { cls: "pill pill-crit", short: "RDMA: REQUIRED (NO POOL)", detail: "mode=on · no RDMA pool open" };
+    return { cls: "pill pill-warn", short: "RDMA: AUTO (TCP)", detail: "mode=auto · no RDMA pool open (using TCP)" };
+  }
+  function updateLatencySamples(d){
+    var lat = d.latency || {};
+    var peers = lat.peers || [];
+    var ts = (d.cluster && d.cluster.ts_ms) ? Number(d.cluster.ts_ms) : Date.now();
+    var rttMaxMs = 0, rttSumMs = 0, rttCnt = 0, netP99Ms = 0;
+    for (var i = 0; i < peers.length; i++){
+      var p = peers[i];
+      if (p.rtt_us !== null && p.rtt_us !== undefined){
+        var rm = Number(p.rtt_us) / 1000.0;
+        if (rm > rttMaxMs) rttMaxMs = rm;
+        rttSumMs += rm;
+        rttCnt++;
+      }
+      if (p.fwd_p99_us !== null && p.fwd_p99_us !== undefined){
+        var fm = Number(p.fwd_p99_us) / 1000.0;
+        if (fm > netP99Ms) netP99Ms = fm;
+      }
+      if (p.chunk_p99_ms !== null && p.chunk_p99_ms !== undefined){
+        var cm = Number(p.chunk_p99_ms);
+        if (cm > netP99Ms) netP99Ms = cm;
+      }
+    }
+    var qObj = lat.query || {}, wObj = lat.wal_sync || {};
+    var qB = qObj.buckets || null, wB = wObj.buckets || null;
+    var qP99 = state.prevQBuckets ? histQuantileMs(qB, state.prevQBuckets, 0.99) : 0;
+    var wP99 = state.prevWBuckets ? histQuantileMs(wB, state.prevWBuckets, 0.99) : 0;
+    state.latRecentQP99 = state.prevQBuckets ? qP99 : null;
+    state.latRecentWP99 = state.prevWBuckets ? wP99 : null;
+    if (qB) state.prevQBuckets = qB.slice();
+    if (wB) state.prevWBuckets = wB.slice();
+    state.latHistory.push({
+      ts: new Date(ts).toTimeString().slice(0, 8),
+      rttMaxMs: rttMaxMs,
+      rttAvgMs: rttCnt ? (rttSumMs / rttCnt) : 0,
+      qP99Ms: qP99,
+      wP99Ms: wP99,
+      netP99Ms: netP99Ms
+    });
+    if (state.latHistory.length > IO_MAX_HIST) state.latHistory.shift();
+  }
+  function renderLatencyAndRdma(d){
+    var tr = d.transport || {}, rd = tr.peer_rdma || {}, lat = d.latency || {};
+    var nodes = d.nodes || [];
+    var nodeMap = {};
+    for (var i = 0; i < nodes.length; i++) nodeMap[nodes[i].id] = nodes[i];
+    var rs = rdmaSummary(rd);
+    var rtag = $("rdmaStatusTag");
+    rtag.className = rs.cls;
+    rtag.textContent = rs.short;
+
+    var strip = $("rdmaStrip");
+    clear(strip);
+    var left = el("div", "rdma-meta");
+    left.appendChild(el("span", rd.configured ? "pill pill-info" : "pill pill-dim", "Peer RDMA: " + (rd.mode || "off").toUpperCase()));
+    left.appendChild(el("span", rd.cm_active ? "pill pill-ok" : "pill pill-dim", "Setup: " + (rd.setup || "none")));
+    left.appendChild(el("span", rd.ready ? "pill pill-ok" : "pill pill-dim", "Pools: " + (rd.npools || 0) + (rd.pool_mb ? (" (" + rd.pool_mb + " MiB)") : "")));
+    if (rd.link_layer) left.appendChild(el("span", "pill pill-info", "Link: " + rd.link_layer + (rd.mtu ? (" MTU " + rd.mtu) : "")));
+    if (rd.devices) left.appendChild(el("span", "pill pill-dim", "Devices: " + rd.devices));
+    left.appendChild(el("span", rd.client_mode && rd.client_mode !== "off" ? "pill pill-info" : "pill pill-dim", "Client RDMA: " + (rd.client_mode || "off").toUpperCase()));
+    left.appendChild(el("span", "pill pill-dim", "Build: verbs=" + (rd.compiled ? "yes" : "no") + " cm=" + (rd.cm_compiled ? "yes" : "no")));
+    strip.appendChild(left);
+
+    var right = el("div", "rdma-meta");
+    right.appendChild(el("span", (rd.rdma_links || 0) > 0 ? "pill pill-ok" : "pill pill-dim", "RDMA links: " + (rd.rdma_links || 0)));
+    right.appendChild(el("span", "pill pill-dim", "TCP links: " + (rd.tcp_links || 0)));
+    right.appendChild(el("span", (rd.fallbacks || 0) > 0 ? "pill pill-warn" : "pill pill-dim", "Fallbacks: " + (rd.fallbacks || 0)));
+    right.appendChild(el("span", (rd.credit_stalls || 0) > 0 ? "pill pill-warn" : "pill pill-dim", "Credit stalls: " + (rd.credit_stalls || 0)));
+    right.appendChild(el("span", (rd.rnr_retries || 0) > 0 ? "pill pill-warn" : "pill pill-dim", "RNR retries: " + (rd.rnr_retries || 0)));
+    right.appendChild(el("span", (rd.qp_errors || 0) > 0 ? "pill pill-crit" : "pill pill-dim", "QP errs: " + (rd.qp_errors || 0)));
+    strip.appendChild(right);
+
+    var ks = $("rdmaKindsStrip");
+    clear(ks);
+    ks.appendChild(el("span", "muted", "Links by kind:"));
+    var bk = rd.by_kind || {};
+    var kinds = ["log", "bulk", "fwd", "fwdq", "snap", "chunk", "chunkb", "chunkr"];
+    for (var ki = 0; ki < kinds.length; ki++){
+      var kn = kinds[ki], kv = bk[kn] || { tcp: 0, rdma: 0 };
+      var cls = kv.rdma > 0 ? "pill pill-ok" : kv.tcp > 0 ? "pill pill-info" : "pill pill-dim";
+      ks.appendChild(el("span", cls, kn + ": " + kv.rdma + "R/" + kv.tcp + "T"));
+    }
+
+    drawLineChart($("latChartLine"), state.latHistory, [
+      { key: "rttMaxMs", label: "Peer RTT max", color: "var(--info)", fill: true },
+      { key: "qP99Ms", label: "Query p99", color: "var(--ok)", fill: false },
+      { key: "wP99Ms", label: "WAL sync p99", color: "var(--warn)", fill: false },
+      { key: "netP99Ms", label: "Fwd/Chunk p99", color: "var(--nvme)", fill: false }
+    ], fmtMs);
+
+    var peers = lat.peers || [];
+    var rttVals = [], fwdMaxUs = 0, chkMaxMs = 0, fwdSeen = false, chkSeen = false;
+    for (var i = 0; i < peers.length; i++){
+      var p = peers[i];
+      if (p.rtt_us !== null && p.rtt_us !== undefined) rttVals.push(Number(p.rtt_us));
+      if (p.fwd_p99_us !== null && p.fwd_p99_us !== undefined){ fwdSeen = true; if (Number(p.fwd_p99_us) > fwdMaxUs) fwdMaxUs = Number(p.fwd_p99_us); }
+      if (p.chunk_p99_ms !== null && p.chunk_p99_ms !== undefined){ chkSeen = true; if (Number(p.chunk_p99_ms) > chkMaxMs) chkMaxMs = Number(p.chunk_p99_ms); }
+    }
+    rttVals.sort(function(a, b){ return a - b; });
+    var rttMedUs = rttVals.length ? rttVals[Math.floor(rttVals.length / 2)] : null;
+    var rttMaxUs = rttVals.length ? rttVals[rttVals.length - 1] : null;
+    var qObj = lat.query || {}, wObj = lat.wal_sync || {};
+    var mg = $("latMiniGrid");
+    clear(mg);
+    function addMini(lbl, val, sub){
+      var c = el("div", "lat-mini-card");
+      c.appendChild(el("div", "lat-mini-lbl", lbl));
+      c.appendChild(el("div", "lat-mini-val", val));
+      c.appendChild(el("div", "lat-mini-sub", sub));
+      mg.appendChild(c);
+    }
+    addMini("Peer RTT (p50 / max)", rttVals.length ? (fmtWaitUs(rttMedUs) + " / " + fmtWaitUs(rttMaxUs)) : "--",
+            rttVals.length + " peer(s) · 60s min-RTT");
+    var qRec = state.latRecentQP99 !== null ? (" · poll " + fmtMs(state.latRecentQP99)) : "";
+    addMini("Query p99 (since start)", qObj.count ? fmtMs(qObj.p99_ms) : "--",
+            qObj.count ? ("p50 " + fmtMs(qObj.p50_ms) + " · p95 " + fmtMs(qObj.p95_ms) + qRec + " · n=" + fmtOps(qObj.count)) : "0 queries");
+    var wRec = state.latRecentWP99 !== null ? (" · poll " + fmtMs(state.latRecentWP99)) : "";
+    addMini("WAL Sync p99 (since start)", wObj.count ? fmtMs(wObj.p99_ms) : "--",
+            wObj.count ? ("p50 " + fmtMs(wObj.p50_ms) + " · p95 " + fmtMs(wObj.p95_ms) + wRec + " · n=" + fmtOps(wObj.count)) : "0 syncs");
+    addMini("Fwd / Chunk Max p99", (fwdSeen || chkSeen) ? ((fwdSeen ? fmtWaitUs(fwdMaxUs) : "--") + " / " + (chkSeen ? fmtMs(chkMaxMs) : "--")) : "--",
+            "Fwd since start · Chunk sliding");
+
+    $("latPeersCount").textContent = peers.length + " peer" + (peers.length === 1 ? "" : "s");
+    var m = state.latBarMetric;
+    var bw = $("latBarsWrap");
+    clear(bw);
+    var scored = [];
+    for (var i = 0; i < peers.length; i++){
+      var p = peers[i], v = null, txt = "--", col = "var(--info)";
+      if (m === "rtt" && p.rtt_us !== null && p.rtt_us !== undefined){ v = Number(p.rtt_us); txt = fmtWaitUs(v); col = v > 5000 ? "var(--warn)" : "var(--info)"; }
+      else if (m === "fwd" && p.fwd_p99_us !== null && p.fwd_p99_us !== undefined){ v = Number(p.fwd_p99_us); txt = "p50 " + fmtWaitUs(p.fwd_p50_us) + " · p99 " + fmtWaitUs(v); col = "var(--ok)"; }
+      else if (m === "chunk" && p.chunk_p99_ms !== null && p.chunk_p99_ms !== undefined){ v = Number(p.chunk_p99_ms); txt = fmtMs(v) + " (hedge " + p.chunk_hedge_ms + "ms)"; col = p.chunk_read_avoid ? "var(--crit)" : "var(--nvme)"; }
+      else if (m === "skew" && p.offset_us !== null && p.offset_us !== undefined){ v = Math.abs(Number(p.offset_us)); txt = fmtSignedUs(p.offset_us); col = v > 50000 ? "var(--warn)" : "var(--accent)"; }
+      if (v !== null) scored.push({ peer: p.peer, val: v, txt: txt, col: col });
+    }
+    scored.sort(function(a, b){ return b.val - a.val; });
+    if (!scored.length){
+      bw.appendChild(el("div", "empty", "No samples for the selected latency metric yet."));
+    } else {
+      var mx = scored[0].val > 0 ? scored[0].val : 1;
+      for (var i = 0; i < scored.length; i++){
+        var it = scored[i], nd = nodeMap[it.peer];
+        var row = el("div", "io-bar-item");
+        var lbl = el("div", "io-bar-lbl");
+        var nb = el("button", "btn-xs", "#" + it.peer);
+        nb.type = "button";
+        (function(pid){ nb.addEventListener("click", function(){ selectTopoNode(pid, true); }); })(it.peer);
+        lbl.appendChild(nb);
+        if (nd) lbl.appendChild(el("span", statePillCls(nd.state), nd.role));
+        row.appendChild(lbl);
+        var trk = el("div", "io-bar-tracks");
+        var bar = el("div", "io-bar-tr");
+        var seg = el("div", "io-bar-seg");
+        seg.style.width = Math.max(2, Math.min(100, it.val * 100 / mx)).toFixed(1) + "%";
+        seg.style.background = it.col;
+        bar.appendChild(seg);
+        trk.appendChild(bar);
+        row.appendChild(trk);
+        row.appendChild(el("div", "io-bar-val", it.txt));
+        bw.appendChild(row);
+      }
+    }
+
+    var tb = $("latPeersBody");
+    clear(tb);
+    if (!peers.length){
+      var er = el("tr"), ec = el("td", "empty", "No peer latency samples yet (single node or awaiting heartbeats).");
+      ec.colSpan = 8; er.appendChild(ec); tb.appendChild(er);
+    } else {
+      for (var i = 0; i < peers.length; i++){
+        var p = peers[i], nd = nodeMap[p.peer];
+        var trEl = el("tr");
+        var pTd = el("td", "mono");
+        var pb = el("button", "btn-xs", "Node #" + p.peer);
+        pb.type = "button";
+        pb.title = "Inspect Node #" + p.peer + " in Topology Map";
+        (function(pid){ pb.addEventListener("click", function(){ selectTopoNode(pid, true); }); })(p.peer);
+        pTd.appendChild(pb);
+        if (nd && nd.rack) pTd.appendChild(el("span", "dim", " " + nd.rack));
+        trEl.appendChild(pTd);
+        var sTd = el("td");
+        sTd.appendChild(el("span", nd ? statePillCls(nd.state) : "pill pill-dim", nd ? (nd.state || "?").toUpperCase() : "UNKNOWN"));
+        trEl.appendChild(sTd);
+        trEl.appendChild(el("td", "mono", p.rtt_us !== null ? fmtWaitUs(p.rtt_us) : "--"));
+        trEl.appendChild(el("td", "mono muted", p.offset_us !== null ? fmtSignedUs(p.offset_us) : "--"));
+        trEl.appendChild(el("td", "mono", p.fwd_p50_us !== null ? (fmtWaitUs(p.fwd_p50_us) + " / " + fmtWaitUs(p.fwd_p99_us)) : "--"));
+        trEl.appendChild(el("td", "mono muted", p.fwd_frames ? (fmtOps(p.fwd_frames) + " (" + fmtBytes(p.fwd_bytes) + ")") : "--"));
+        var cTd = el("td", "mono");
+        cTd.textContent = p.chunk_p99_ms !== null ? (fmtMs(p.chunk_p99_ms) + " / " + p.chunk_hedge_ms + " ms") : "--";
+        if (p.chunk_read_avoid) cTd.appendChild(el("span", "pill pill-crit", " AVOID"));
+        trEl.appendChild(cTd);
+        trEl.appendChild(el("td", "mono muted", p.chunk_reads ? (fmtOps(p.chunk_reads) + " / " + fmtOps(p.chunk_hedges) + " / " + fmtOps(p.chunk_avoids)) : "--"));
+        tb.appendChild(trEl);
+      }
+    }
+  }
+
+  function jumpToSection(id){
+    var sec = $(id);
+    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    var bs = $("sectionNav").querySelectorAll(".nav-btn");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i].getAttribute("data-target") === id);
+  }
+  function jumpToNodeCard(nid){
+    state.highlightNode = nid;
+    state.role = "all"; state.issueOnly = false; state.query = "";
+    $("nodeSearch").value = "";
+    var rb = $("roleFilter").querySelectorAll("button");
+    for (var i = 0; i < rb.length; i++) rb[i].classList.toggle("active", rb[i].getAttribute("data-role") === "all");
+    var sb = $("stateFilter").querySelectorAll("button");
+    for (var i = 0; i < sb.length; i++) sb[i].classList.toggle("active", sb[i].getAttribute("data-state") === "all");
+    if (state.data) renderNodes(state.data.nodes || [], state.data.cluster || {}, (state.data.cluster && state.data.cluster.settings) || {young_warn_pct:75,young_move_pct:80,young_high_pct:90});
+    var card = document.getElementById("node-card-" + nid);
+    if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+    else jumpToSection("nodesSection");
+  }
+  function selectTopoNode(nid, scrollToTopo){
+    state.topoSelected = (state.topoSelected === nid && !scrollToTopo) ? 0 : nid;
+    if (state.data) renderTopology(state.data);
+    if (scrollToTopo) jumpToSection("topoSection");
+  }
+  function mapVolumeInTopo(volNum){
+    state.topoMode = "volume";
+    state.topoVol = String(volNum);
+    var mb = $("topoModeFilter").querySelectorAll("button");
+    for (var i = 0; i < mb.length; i++) mb[i].classList.toggle("active", mb[i].getAttribute("data-mode") === "volume");
+    if (state.data) renderTopology(state.data);
+    jumpToSection("topoSection");
+  }
+  function nodeStrokeColor(n){
+    if (n.state === "down" || n.failstop) return "var(--crit)";
+    if (n.state === "out") return "var(--warn)";
+    if (n.state === "draining") return "var(--deg)";
+    return "var(--ok)";
+  }
+  function renderTopology(d){
+    var nodes = (d.nodes || []).slice().sort(function(a, b){ return a.id - b.id; });
+    var cl = d.cluster || {}, vols = d.volumes || [], tr = d.transport || {}, rd = tr.peer_rdma || {};
+    var peers = (d.latency && d.latency.peers) || [];
+    var peerLat = {};
+    for (var i = 0; i < peers.length; i++) peerLat[peers[i].peer] = peers[i];
+
+    /* Sync volume dropdown cleanly */
+    var vsel = $("topoVolSel");
+    var vKey = vols.map(function(v){ return v.number + ":" + (v.name || ""); }).join("|");
+    if (vKey !== state.topoVolOptsKey){
+      state.topoVolOptsKey = vKey;
+      clear(vsel);
+      for (var i = 0; i < vols.length; i++){
+        var o = el("option", "", (vols[i].name || ("v" + vols[i].number)) + " (#" + vols[i].number + ")");
+        o.value = String(vols[i].number);
+        vsel.appendChild(o);
+      }
+    }
+    if (!vols.length) state.topoVol = "";
+    else if (!state.topoVol || !vols.some(function(v){ return String(v.number) === state.topoVol; })) state.topoVol = String(vols[0].number);
+    vsel.style.display = (state.topoMode === "volume" && vols.length) ? "" : "none";
+    if (vsel.value !== state.topoVol && state.topoVol) vsel.value = state.topoVol;
+
+    var activeVol = null;
+    if (state.topoMode === "volume" && state.topoVol){
+      for (var i = 0; i < vols.length; i++) if (String(vols[i].number) === state.topoVol){ activeVol = vols[i]; break; }
+    }
+    $("topoTag").textContent = nodes.length + " nodes · " + (state.topoMode === "volume" && activeVol ? ("Vol " + (activeVol.name || ("#" + activeVol.number))) : ("Peer links from #" + (cl.self_id || "?")));
+    $("topoTag").className = state.topoMode === "volume" ? "pill pill-info" : "pill pill-dim";
+
+    var wrap = $("topoCanvas");
+    clear(wrap);
+    if (!nodes.length){
+      wrap.appendChild(el("div", "empty", "No cluster nodes registered yet."));
+      return;
+    }
+
+    var nw = nodes.length > 16 ? 112 : nodes.length > 10 ? 128 : 148;
+    var nh = nodes.length > 16 ? 54 : nodes.length > 10 ? 60 : 68;
+    var W = 1120, H = 410;
+    var pos = {}, groups = [];
+    if (state.topoLayout === "ring"){
+      var needC = nodes.length * (nw + 24);
+      var minR = Math.max(150, needC / (2 * Math.PI));
+      var rx = Math.max(240, Math.min(760, minR * 1.22));
+      var ry = Math.max(145, Math.min(460, minR * 0.82));
+      W = Math.max(1120, Math.ceil(rx * 2 + nw + 80));
+      H = Math.max(410, Math.ceil(ry * 2 + nh + 80));
+      var cx = W / 2, cy = H / 2;
+      for (var i = 0; i < nodes.length; i++){
+        var ang = -Math.PI / 2 + (2 * Math.PI * i / nodes.length);
+        pos[nodes[i].id] = { x: cx + rx * Math.cos(ang), y: cy + ry * Math.sin(ang) };
+      }
+    } else if (state.topoLayout === "rack"){
+      var byRack = {}, rNames = [];
+      for (var i = 0; i < nodes.length; i++){
+        var rk = nodes[i].rack || "(no rack)";
+        if (!byRack[rk]){ byRack[rk] = []; rNames.push(rk); }
+        byRack[rk].push(nodes[i]);
+      }
+      rNames.sort();
+      var padX = 22, gapX = 16;
+      var minColW = nw + 36;
+      W = Math.max(1120, padX * 2 + rNames.length * minColW + gapX * Math.max(0, rNames.length - 1));
+      var colW = (W - padX * 2 - gapX * Math.max(0, rNames.length - 1)) / Math.max(1, rNames.length);
+      var maxRows = 1;
+      for (var ri = 0; ri < rNames.length; ri++){
+        var colsR = Math.max(1, Math.floor((colW - 16) / (nw + 14)));
+        var rowsR = Math.ceil(byRack[rNames[ri]].length / colsR);
+        if (rowsR > maxRows) maxRows = rowsR;
+      }
+      H = Math.max(410, 76 + maxRows * (nh + 26) + 28);
+      for (var ri = 0; ri < rNames.length; ri++){
+        var rk = rNames[ri], list = byRack[rk];
+        var gx = padX + ri * (colW + gapX);
+        groups.push({ x: gx, y: 16, w: colW, h: H - 32, title: "Rack: " + rk + " (" + list.length + ")" });
+        var cols = Math.max(1, Math.floor((colW - 16) / (nw + 14)));
+        var rows = Math.ceil(list.length / cols);
+        for (var j = 0; j < list.length; j++){
+          var c = j % cols, r = Math.floor(j / cols);
+          var x = gx + (colW / (cols + 1)) * (c + 1);
+          var y = 62 + ((H - 94) / (rows + 1)) * (r + 1);
+          pos[list[j].id] = { x: x, y: y };
+        }
+      }
+    } else {
+      /* By Role: Tier 0 = Coordinators/Witnesses, Tier 1 = Gateways/Compute/Both, Tier 2 = Storage-only */
+      var tiers = [[], [], []], tNames = ["Coordinators / Witnesses", "Gateways & Compute (Clients)", "Storage Nodes"];
+      for (var i = 0; i < nodes.length; i++){
+        var n = nodes[i];
+        if (n.role === "coordinator" || n.role === "witness") tiers[0].push(n);
+        else if (n.gateway) tiers[1].push(n);
+        else tiers[2].push(n);
+      }
+      var activeTiers = [];
+      for (var t = 0; t < 3; t++) if (tiers[t].length) activeTiers.push({ title: tNames[t], list: tiers[t] });
+      var perRowCap = Math.max(6, Math.floor((W - 60) / (nw + 18)));
+      var tierHeights = [], totalH = 24;
+      for (var ti = 0; ti < activeTiers.length; ti++){
+        var subR = Math.ceil(activeTiers[ti].list.length / perRowCap);
+        var th = Math.max(108, 38 + subR * (nh + 24));
+        tierHeights.push(th);
+        totalH += th + 10;
+      }
+      H = Math.max(410, totalH);
+      var scaleH = H > totalH ? ((H - 24 - 10 * activeTiers.length) / Math.max(1, totalH - 24 - 10 * activeTiers.length)) : 1;
+      var curY = 14;
+      for (var ti = 0; ti < activeTiers.length; ti++){
+        var list = activeTiers[ti].list;
+        var rowH = tierHeights[ti] * scaleH;
+        var gy = curY;
+        curY += rowH + 10;
+        groups.push({ x: 18, y: gy, w: W - 36, h: rowH, title: activeTiers[ti].title + " (" + list.length + ")" });
+        var perRow = Math.min(list.length, perRowCap);
+        var subRows = Math.ceil(list.length / perRow);
+        for (var j = 0; j < list.length; j++){
+          var c = j % perRow, r = Math.floor(j / perRow);
+          var inThisRow = (r === subRows - 1) ? (list.length - r * perRow) : perRow;
+          var x = 18 + ((W - 36) / (inThisRow + 1)) * (c + 1);
+          var y = gy + 28 + ((rowH - 36) / (subRows + 1)) * (r + 1);
+          pos[list[j].id] = { x: x, y: y };
+        }
+      }
+    }
+    state.topoViewW = W;
+    state.topoViewH = H;
+
+    var edges = [];
+    if (state.topoMode === "volume" && activeVol){
+      var ldr = activeVol.leader;
+      for (var r = 0; r < (activeVol.rep || []).length; r++){
+        var rp = activeVol.rep[r];
+        if (ldr && rp.node !== ldr && pos[ldr] && pos[rp.node]){
+          edges.push({ a: ldr, b: rp.node, kind: rp.in_isr ? "isr" : "warn", label: rp.learner ? "learner" : (rp.in_isr ? "ISR" : "lag") });
+        }
+      }
+      for (var p = 0; p < (activeVol.stripe || []).length; p++){
+        var sp = activeVol.stripe[p];
+        if (ldr && sp.node !== ldr && pos[ldr] && pos[sp.node]){
+          edges.push({ a: ldr, b: sp.node, kind: sp.state === "filling" ? "warn" : "ec", label: "p" + sp.pos + (sp.state === "filling" ? " fill" : "") });
+        }
+      }
+    } else {
+      var selfId = cl.self_id || (nodes[0] && nodes[0].id);
+      for (var i = 0; i < nodes.length; i++){
+        var n = nodes[i];
+        if (n.id === selfId || !pos[selfId] || !pos[n.id]) continue;
+        var pl = peerLat[n.id];
+        var lbls = [];
+        if (pl && pl.rtt_us !== null && pl.rtt_us !== undefined) lbls.push("RTT " + fmtWaitUs(pl.rtt_us));
+        if (pl && pl.fwd_p99_us !== null && pl.fwd_p99_us !== undefined) lbls.push("fwd " + fmtWaitUs(pl.fwd_p99_us));
+        else if (pl && pl.chunk_p99_ms !== null && pl.chunk_p99_ms !== undefined) lbls.push("chk " + fmtMs(pl.chunk_p99_ms));
+        var isDown = (n.state === "down" || n.state === "out");
+        edges.push({ a: selfId, b: n.id, kind: isDown ? "crit" : (lbls.length ? "peer" : "idle"), label: lbls.join(" · ") });
+      }
+    }
+
+    var selId = state.topoSelected;
+    var connected = {};
+    if (selId){
+      connected[selId] = true;
+      for (var i = 0; i < edges.length; i++){
+        if (edges[i].a === selId || edges[i].b === selId){ connected[edges[i].a] = true; connected[edges[i].b] = true; }
+      }
+    }
+
+    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H });
+    var defs = svgEl("defs");
+    function addMarker(id, color){
+      var m = svgEl("marker", { id: id, viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" });
+      m.appendChild(svgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: color }));
+      defs.appendChild(m);
+    }
+    addMarker("mk-rdma", "var(--info)");
+    addMarker("mk-tcp", "var(--muted)");
+    addMarker("mk-isr", "var(--ok)");
+    addMarker("mk-ec", "var(--nvme)");
+    addMarker("mk-warn", "var(--warn)");
+    addMarker("mk-crit", "var(--crit)");
+    svg.appendChild(defs);
+
+    var vp = svgEl("g", { id: "topoViewport", transform: "translate(" + state.topoPanX.toFixed(1) + "," + state.topoPanY.toFixed(1) + ") scale(" + state.topoZoom.toFixed(3) + ")" });
+
+    for (var gi = 0; gi < groups.length; gi++){
+      var g = groups[gi];
+      vp.appendChild(svgEl("rect", { x: g.x, y: g.y, width: g.w, height: g.h, rx: 10, fill: "var(--surface)", opacity: 0.45, stroke: "var(--border)", "stroke-dasharray": "4,4" }));
+      var gt = svgEl("text", { x: g.x + 12, y: g.y + 18, fill: "var(--muted)", "font-size": 11, "font-weight": 700, "font-family": "var(--mono)" });
+      gt.textContent = g.title;
+      vp.appendChild(gt);
+    }
+
+    /* Draw edges */
+    for (var ei = 0; ei < edges.length; ei++){
+      var e = edges[ei], pa = pos[e.a], pb = pos[e.b];
+      if (!pa || !pb) continue;
+      var dim = selId && !(e.a === selId || e.b === selId);
+      var dx = pb.x - pa.x, dy = pb.y - pa.y, dist = Math.hypot(dx, dy) || 1;
+      var ux = dx / dist, uy = dy / dist;
+      var x1 = pa.x + ux * (nw * 0.42), y1 = pa.y + uy * (nh * 0.42);
+      var x2 = pb.x - ux * (nw * 0.48), y2 = pb.y - uy * (nh * 0.48);
+      var mx = (x1 + x2) / 2 - uy * (e.kind === "ec" ? 18 : 0);
+      var my = (y1 + y2) / 2 + ux * (e.kind === "ec" ? 18 : 0);
+      var stroke = e.kind === "peer" ? "var(--info)" : e.kind === "isr" ? "var(--ok)" : e.kind === "ec" ? "var(--nvme)" : e.kind === "warn" ? "var(--warn)" : e.kind === "crit" ? "var(--crit)" : "var(--muted)";
+      var dash = (e.kind === "idle" || e.kind === "warn" || e.kind === "crit") ? "5,4" : "none";
+      var mk = "url(#mk-" + (e.kind === "peer" ? "rdma" : e.kind === "isr" ? "isr" : e.kind === "ec" ? "ec" : e.kind === "warn" ? "warn" : e.kind === "crit" ? "crit" : "tcp") + ")";
+      var eg = svgEl("g", dim ? { class: "topo-dim" } : {});
+      eg.appendChild(svgEl("path", {
+        d: "M " + x1.toFixed(1) + " " + y1.toFixed(1) + " Q " + mx.toFixed(1) + " " + my.toFixed(1) + " " + x2.toFixed(1) + " " + y2.toFixed(1),
+        fill: "none", stroke: stroke, "stroke-width": (e.kind === "peer" || e.kind === "isr") ? 2.2 : 1.7,
+        "stroke-dasharray": dash, "marker-end": mk, opacity: 0.85
+      }));
+      if (state.topoLabels && e.label){
+        var lw = Math.max(44, e.label.length * 6.2 + 10);
+        eg.appendChild(svgEl("rect", { x: (mx - lw / 2).toFixed(1), y: (my - 9).toFixed(1), width: lw.toFixed(1), height: 17, rx: 4, fill: "var(--surface)", stroke: "var(--border)", opacity: 0.92 }));
+        var lt = svgEl("text", { x: mx.toFixed(1), y: (my + 3).toFixed(1), "text-anchor": "middle", fill: "var(--text)", "font-size": 9.5, "font-family": "var(--mono)" });
+        lt.textContent = e.label;
+        eg.appendChild(lt);
+      }
+      vp.appendChild(eg);
+    }
+
+    /* Draw nodes */
+    for (var ni = 0; ni < nodes.length; ni++){
+      var n = nodes[ni], p = pos[n.id];
+      if (!p) continue;
+      var dim = selId && !connected[n.id];
+      var ng = svgEl("g", { class: "topo-node" + (n.id === selId ? " selected" : "") + (dim ? " topo-dim" : ""), transform: "translate(" + (p.x - nw / 2).toFixed(1) + "," + (p.y - nh / 2).toFixed(1) + ")" });
+      var stCol = nodeStrokeColor(n);
+      ng.appendChild(svgEl("rect", { class: "tn-box", x: 0, y: 0, width: nw, height: nh, rx: 9, fill: "var(--surface)", stroke: stCol, "stroke-width": n.id === cl.self_id ? 2.2 : 1.5 }));
+      ng.appendChild(svgEl("circle", { cx: 13, cy: 16, r: 4.5, fill: stCol }));
+      var idTxt = svgEl("text", { x: 24, y: 20, fill: "var(--text)", "font-size": 12.5, "font-weight": 700, "font-family": "var(--mono)" });
+      idTxt.textContent = "#" + n.id + (n.id === cl.self_id ? " (self)" : "");
+      ng.appendChild(idTxt);
+
+      var badges = [];
+      if (n.id === cl.raft_leader) badges.push("LDR");
+      else if (n.voter) badges.push("V");
+      if (n.gateway) badges.push("GW");
+      if (activeVol && activeVol.leader === n.id) badges.push("VOL-LDR");
+      if (badges.length){
+        var bt = svgEl("text", { x: nw - 8, y: 19, "text-anchor": "end", fill: "var(--info)", "font-size": 9.5, "font-weight": 700, "font-family": "var(--mono)" });
+        bt.textContent = badges.join(" ");
+        ng.appendChild(bt);
+      }
+      var roleTxt = svgEl("text", { x: 10, y: 36, fill: "var(--muted)", "font-size": 10.5, "font-family": "var(--mono)" });
+      var pl = peerLat[n.id];
+      var rttStr = (pl && pl.rtt_us !== null && pl.rtt_us !== undefined) ? (" · " + fmtWaitUs(pl.rtt_us)) : (n.id === cl.self_id ? " · local" : "");
+      roleTxt.textContent = n.role + rttStr;
+      ng.appendChild(roleTxt);
+
+      /* Disk health LEDs at bottom of node card */
+      var ds = n.disks || [];
+      var maxLeds = Math.max(3, Math.floor((nw - 36) / 11));
+      var ledY = nh - 18;
+      for (var di = 0; di < Math.min(ds.length, maxLeds); di++){
+        var dk = ds[di];
+        var dCol = (dk.state === "down" || dk.probe === "down") ? "var(--crit)" : (dk.state === "out" || dk.probe === "degraded") ? "var(--warn)" : dk.class === "nvme" ? "var(--nvme)" : dk.class === "ssd" ? "var(--ssd)" : "var(--ok)";
+        ng.appendChild(svgEl("rect", { x: 10 + di * 11, y: ledY, width: 8, height: 9, rx: 2, fill: dCol, opacity: 0.9 }));
+      }
+      var dLbl = svgEl("text", { x: nw - 8, y: nh - 10, "text-anchor": "end", fill: "var(--dim)", "font-size": 9.5, "font-family": "var(--mono)" });
+      dLbl.textContent = ds.length ? (ds.length + "d") : (n.rack || n.state || "");
+      ng.appendChild(dLbl);
+
+      (function(nodeId){
+        ng.addEventListener("click", function(ev){
+          ev.stopPropagation();
+          if (state.topoJustDragged){ state.topoJustDragged = false; return; }
+          selectTopoNode(nodeId, false);
+        });
+      })(n.id);
+      vp.appendChild(ng);
+    }
+
+    svg.appendChild(vp);
+    wrap.appendChild(svg);
+
+    /* Render inspector bar */
+    var info = $("topoInspInfo");
+    clear(info);
+    var selNode = null;
+    for (var i = 0; i < nodes.length; i++) if (nodes[i].id === selId){ selNode = nodes[i]; break; }
+    if (!selNode){
+      info.appendChild(el("span", "muted", "Click any node in the SVG diagram to inspect its details, RDMA/latency metrics, and jump to its disks."));
+      $("topoJumpNodeBtn").style.display = "none";
+      $("topoFilterIoBtn").style.display = "none";
+      $("topoClearBtn").style.display = "none";
+    } else {
+      var spl = peerLat[selNode.id];
+      info.appendChild(el("span", "pill pill-info", "Node #" + selNode.id + (selNode.id === cl.self_id ? " (self)" : "")));
+      info.appendChild(el("span", statePillCls(selNode.state), (selNode.state || "?").toUpperCase()));
+      info.appendChild(el("span", "pill pill-dim", selNode.role));
+      if (selNode.rack) info.appendChild(el("span", "pill pill-dim", "rack=" + selNode.rack));
+      if (selNode.peer) info.appendChild(el("span", "mono muted", "peer=" + selNode.peer));
+      if (spl && spl.rtt_us !== null) info.appendChild(el("span", "pill pill-ok", "RTT " + fmtWaitUs(spl.rtt_us)));
+      if (spl && spl.fwd_p99_us !== null) info.appendChild(el("span", "pill pill-info", "Fwd p99 " + fmtWaitUs(spl.fwd_p99_us)));
+      if (spl && spl.chunk_p99_ms !== null) info.appendChild(el("span", "pill pill-nvme", "Chunk p99 " + fmtMs(spl.chunk_p99_ms)));
+      info.appendChild(el("span", "mono muted", "Disks: " + (selNode.disks || []).length));
+      $("topoJumpNodeBtn").style.display = "";
+      $("topoFilterIoBtn").style.display = (selNode.disks || []).length ? "" : "none";
+      $("topoClearBtn").style.display = "";
+    }
+  }
+
   function render(d){
     state.data = d;
     var cl = d.cluster || {}, set = cl.settings || {young_warn_pct:75,young_move_pct:80,young_high_pct:90};
@@ -817,6 +1563,10 @@ tr:last-child td{border-bottom:0}
     var sp = $("selfPill");
     sp.className = "pill pill-info";
     sp.textContent = "Self #" + (cl.self_id || "?") + " · " + (cl.role || "?") + " · v" + (cl.version || 0) + " · up " + fmtDur(cl.uptime_s);
+    var rsTop = rdmaSummary((tr && tr.peer_rdma) || {});
+    $("rdmaPill").className = rsTop.cls;
+    $("rdmaPill").textContent = rsTop.short;
+    $("rdmaPill").title = rsTop.detail;
 
     $("scopeBanner").classList.toggle("show", cl.hb_scope === "self_only");
 
@@ -900,19 +1650,28 @@ tr:last-child td{border-bottom:0}
     vs.appendChild(el("span", "", "Critical/Lost: " + vLost));
     if (vConv) vs.appendChild(el("span", "", "Converting: " + vConv));
 
-    /* KPI 4: Transport & Local */
+    /* KPI 4: Transport & RDMA */
     var rd = tr.peer_rdma || {}, pc = tr.pace || {};
     $("kpiLinksVal").textContent = (rd.rdma_links || 0) + " RDMA · " + (rd.tcp_links || 0) + " TCP";
     var pt = $("kpiPaceTag");
-    pt.className = pc.halved ? "pill pill-warn" : "pill pill-ok";
-    pt.textContent = pc.halved ? "p99 HALVED" : "Pace normal";
+    var rsKpi = rdmaSummary(rd);
+    pt.className = pc.halved ? "pill pill-warn" : rsKpi.cls;
+    pt.textContent = pc.halved ? "p99 HALVED" : (rd.configured ? ((rd.setup || "verbs") + " · " + (rd.mode || "auto")) : "TCP only");
     var ls = $("kpiLinksSub"); clear(ls);
+    ls.appendChild(el("span", "mono", "RDMA: " + (rd.configured ? (rd.ready ? "ready" : "fallback") : "off")));
     ls.appendChild(el("span", "mono", "Send: " + fmtRate(pc.send_bytes_s)));
     ls.appendChild(el("span", "mono", "Recv: " + fmtRate(pc.recv_bytes_s)));
     if (rd.fallbacks || rd.qp_errors)
       ls.appendChild(el("span", "mono", "FB: " + (rd.fallbacks || 0) + " QPerr: " + (rd.qp_errors || 0)));
     ls.appendChild(el("span", "mono", "Scrub dmg/rep: " + (loc.scrub_damaged || 0) + "/" + (loc.scrub_repaired || 0) + " Q:" + (loc.repair_queued || 0) + " Resets:" + (loc.auto_resets || 0)));
 
+    var nq = $("navQuickStats");
+    clear(nq);
+    nq.appendChild(el("span", "", nodes.length + " nodes · " + vols.length + " vols · " + rsKpi.short));
+
+    updateLatencySamples(d);
+    renderTopology(d);
+    renderLatencyAndRdma(d);
     updateIostatSamples(d);
     renderIostat(nodes);
     renderNodes(nodes, cl, set);
@@ -964,7 +1723,8 @@ tr:last-child td{border-bottom:0}
     for (var i = 0; i < filtered.length; i++){
       var n = filtered[i];
       var isIssue = nodeHasIssue(n, set);
-      var card = el("div", "node-card" + (n.state === "down" || n.failstop ? " crit" : isIssue ? " issue" : ""));
+      var card = el("div", "node-card" + (n.state === "down" || n.failstop ? " crit" : isIssue ? " issue" : "") + (n.id === state.highlightNode ? " hl" : ""));
+      card.id = "node-card-" + n.id;
       var hd = el("div", "node-hd");
       var left = el("div", "node-id");
       left.appendChild(el("span", "", "Node #" + n.id + (n.id === cl.self_id ? " (self)" : "")));
@@ -1102,7 +1862,14 @@ tr:last-child td{border-bottom:0}
       var v = vols[i];
       var tr = el("tr");
       var nameTd = el("td");
-      nameTd.appendChild(el("div", "mono", v.name || ("v" + v.number)));
+      var nRow = el("div", "stripe-list");
+      nRow.appendChild(el("span", "mono", v.name || ("v" + v.number)));
+      var mapBtn = el("button", "btn-xs", "Map");
+      mapBtn.type = "button";
+      mapBtn.title = "Highlight this volume on the SVG topology map";
+      (function(vn){ mapBtn.addEventListener("click", function(){ mapVolumeInTopo(vn); }); })(v.number);
+      nRow.appendChild(mapBtn);
+      nameTd.appendChild(nRow);
       nameTd.appendChild(el("div", "dim mono", "#" + v.number));
       tr.appendChild(nameTd);
 
@@ -1258,6 +2025,125 @@ tr:last-child td{border-bottom:0}
     var bs = $("ioBarMetric").querySelectorAll("button");
     for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
     if (state.data) renderIostat(state.data.nodes || []);
+  });
+  $("sectionNav").addEventListener("click", function(e){
+    var btn = e.target.closest ? e.target.closest(".nav-btn") : (e.target.classList.contains("nav-btn") ? e.target : null);
+    if (!btn) return;
+    jumpToSection(btn.getAttribute("data-target"));
+  });
+  $("topoLayoutFilter").addEventListener("click", function(e){
+    if (e.target.tagName !== "BUTTON") return;
+    state.topoLayout = e.target.getAttribute("data-layout") || "role";
+    var bs = $("topoLayoutFilter").querySelectorAll("button");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
+    if (state.data) renderTopology(state.data);
+  });
+  $("topoModeFilter").addEventListener("click", function(e){
+    if (e.target.tagName !== "BUTTON") return;
+    state.topoMode = e.target.getAttribute("data-mode") || "peers";
+    var bs = $("topoModeFilter").querySelectorAll("button");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
+    if (state.data) renderTopology(state.data);
+  });
+  $("topoVolSel").addEventListener("change", function(e){
+    state.topoVol = e.target.value || "";
+    if (state.data) renderTopology(state.data);
+  });
+  $("topoLabelsBtn").addEventListener("click", function(){
+    state.topoLabels = !state.topoLabels;
+    $("topoLabelsBtn").classList.toggle("btn-active", state.topoLabels);
+    if (state.data) renderTopology(state.data);
+  });
+  $("topoZoomIn").addEventListener("click", function(){
+    state.topoZoom = Math.min(2.5, state.topoZoom * 1.2);
+    if (state.data) renderTopology(state.data);
+  });
+  $("topoZoomOut").addEventListener("click", function(){
+    state.topoZoom = Math.max(0.5, state.topoZoom / 1.2);
+    if (state.data) renderTopology(state.data);
+  });
+  $("topoZoomFit").addEventListener("click", function(){
+    state.topoZoom = 1; state.topoPanX = 0; state.topoPanY = 0;
+    if (state.data) renderTopology(state.data);
+  });
+  $("topoCanvas").addEventListener("mousedown", function(e){
+    if (e.button !== 0) return;
+    state.topoDrag = { x: e.clientX, y: e.clientY, px: state.topoPanX, py: state.topoPanY, moved: false };
+    state.topoJustDragged = false;
+    $("topoCanvas").classList.add("dragging");
+  });
+  window.addEventListener("mousemove", function(e){
+    if (!state.topoDrag) return;
+    var dx = e.clientX - state.topoDrag.x, dy = e.clientY - state.topoDrag.y;
+    if (!state.topoDrag.moved && Math.hypot(dx, dy) > 4) state.topoDrag.moved = true;
+    state.topoPanX = state.topoDrag.px + dx;
+    state.topoPanY = state.topoDrag.py + dy;
+    var vp = document.getElementById("topoViewport");
+    if (vp) vp.setAttribute("transform", "translate(" + state.topoPanX.toFixed(1) + "," + state.topoPanY.toFixed(1) + ") scale(" + state.topoZoom.toFixed(3) + ")");
+  });
+  window.addEventListener("mouseup", function(){
+    if (!state.topoDrag) return;
+    state.topoJustDragged = !!state.topoDrag.moved;
+    state.topoDrag = null;
+    $("topoCanvas").classList.remove("dragging");
+  });
+  $("topoCanvas").addEventListener("wheel", function(e){
+    e.preventDefault();
+    var rect = $("topoCanvas").getBoundingClientRect();
+    var factor = e.deltaY < 0 ? 1.12 : (1 / 1.12);
+    var prevZ = state.topoZoom;
+    var nextZ = Math.max(0.5, Math.min(2.5, prevZ * factor));
+    if (rect.width > 0 && rect.height > 0 && nextZ !== prevZ){
+      var sx = (e.clientX - rect.left) * (state.topoViewW / rect.width);
+      var sy = (e.clientY - rect.top) * (state.topoViewH / rect.height);
+      var ratio = nextZ / prevZ;
+      state.topoPanX = sx - (sx - state.topoPanX) * ratio;
+      state.topoPanY = sy - (sy - state.topoPanY) * ratio;
+    }
+    state.topoZoom = nextZ;
+    var vp = document.getElementById("topoViewport");
+    if (vp) vp.setAttribute("transform", "translate(" + state.topoPanX.toFixed(1) + "," + state.topoPanY.toFixed(1) + ") scale(" + state.topoZoom.toFixed(3) + ")");
+  }, { passive: false });
+  var navSecIds = ["overviewSection", "topoSection", "latencySection", "iostatSection", "nodesSection", "volumesSection"];
+  window.addEventListener("scroll", function(){
+    var active = navSecIds[0];
+    for (var i = 0; i < navSecIds.length; i++){
+      var elSec = $(navSecIds[i]);
+      if (elSec && elSec.getBoundingClientRect().top <= 96) active = navSecIds[i];
+    }
+    var bs = $("sectionNav").querySelectorAll(".nav-btn");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i].getAttribute("data-target") === active);
+  }, { passive: true });
+  function stepTopoNode(dir){
+    var nodes = ((state.data && state.data.nodes) || []).slice().sort(function(a, b){ return a.id - b.id; });
+    if (!nodes.length) return;
+    var idx = -1;
+    for (var i = 0; i < nodes.length; i++) if (nodes[i].id === state.topoSelected){ idx = i; break; }
+    var next = idx < 0 ? (dir > 0 ? 0 : nodes.length - 1) : (idx + dir + nodes.length) % nodes.length;
+    state.topoSelected = nodes[next].id;
+    renderTopology(state.data);
+  }
+  $("topoPrevBtn").addEventListener("click", function(){ stepTopoNode(-1); });
+  $("topoNextBtn").addEventListener("click", function(){ stepTopoNode(1); });
+  $("topoJumpNodeBtn").addEventListener("click", function(){ if (state.topoSelected) jumpToNodeCard(state.topoSelected); });
+  $("topoFilterIoBtn").addEventListener("click", function(){
+    if (!state.topoSelected) return;
+    state.ioScope = String(state.topoSelected);
+    state.ioHistory = [];
+    state.ioScopeKey = state.ioScope + ":" + state.ioClass;
+    if (state.data) renderIostat(state.data.nodes || []);
+    jumpToSection("iostatSection");
+  });
+  $("topoClearBtn").addEventListener("click", function(){
+    state.topoSelected = 0;
+    if (state.data) renderTopology(state.data);
+  });
+  $("latBarMetric").addEventListener("click", function(e){
+    if (e.target.tagName !== "BUTTON") return;
+    state.latBarMetric = e.target.getAttribute("data-lm") || "rtt";
+    var bs = $("latBarMetric").querySelectorAll("button");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i] === e.target);
+    if (state.data) renderLatencyAndRdma(state.data);
   });
 
   initTheme();

@@ -49527,10 +49527,14 @@ static void scen_clusterui(void)
                 die("clusterui: node %d GET %s bad headers:\n%.400s", g, html_paths[p], resp);
             const char *body = http_body(resp);
             if (!body || !strstr(body, "<!DOCTYPE html>") || !strstr(body, "TSDB Cluster Monitor") ||
-                !strstr(body, "/api/cluster") || !strstr(body, "id=\"iostatSection\"") ||
-                !strstr(body, "id=\"ioChartBw\"") || !strstr(body, "id=\"ioChartIops\"") ||
-                !strstr(body, "id=\"ioChartLat\"") || !strstr(body, "id=\"ioBarWrap\""))
-                die("clusterui: node %d GET %s missing dashboard/iostat HTML", g, html_paths[p]);
+                !strstr(body, "/api/cluster") || !strstr(body, "id=\"sectionNav\"") ||
+                !strstr(body, "id=\"topoSection\"") || !strstr(body, "id=\"topoCanvas\"") ||
+                !strstr(body, "id=\"latencySection\"") || !strstr(body, "id=\"rdmaStrip\"") ||
+                !strstr(body, "id=\"latChartLine\"") || !strstr(body, "id=\"latPeersBody\"") ||
+                !strstr(body, "id=\"iostatSection\"") || !strstr(body, "id=\"ioChartBw\"") ||
+                !strstr(body, "id=\"ioChartIops\"") || !strstr(body, "id=\"ioChartLat\"") ||
+                !strstr(body, "id=\"ioBarWrap\""))
+                die("clusterui: node %d GET %s missing dashboard/topology/latency/iostat HTML", g, html_paths[p]);
         }
 
         /* Wait until cluster-wide heartbeat snapshot and disk usage are populated on this voter gateway. */
@@ -49570,6 +49574,17 @@ static void scen_clusterui(void)
         if (!strstr(j, "\"iostat\":{\"read_ops\":") || !strstr(j, "\"write_ops\":") ||
             !strstr(j, "\"sync_ops\":") || !strstr(j, "\"read_wait_ns\":") || !strstr(j, "\"queued_writes\":"))
             die("clusterui: node %d missing per-disk iostat object in /api/cluster JSON", g);
+        if (!strstr(j, "\"mode\":\"auto\"") || !strstr(j, "\"client_mode\":\"off\"") ||
+            (!strstr(j, "\"peer_rdma\":{\"configured\":true,\"mode\":\"auto\"") &&
+             !strstr(j, "\"peer_rdma\":{\"configured\":false,\"mode\":\"auto\"")) ||
+            (strstr(j, "\"compiled\":true") && !strstr(j, "\"peer_rdma\":{\"configured\":true,")) ||
+            (strstr(j, "\"compiled\":false") && !strstr(j, "\"peer_rdma\":{\"configured\":false,")))
+            die("clusterui: node %d wrong default RDMA config values in /api/cluster JSON:\n%.600s", g, j);
+        if (!strstr(j, "\"latency\":{\"query\":{\"count\":") || !strstr(j, "\"wal_sync\":{\"count\":") ||
+            !strstr(j, "\"peers\":[{\"peer\":") || !strstr(j, "\"rtt_us\":"))
+            die("clusterui: node %d missing populated latency.peers in /api/cluster JSON:\n%.800s", g, j);
+        if (strstr(j, ":nan") || strstr(j, ":NaN") || strstr(j, ":inf") || strstr(j, ":-inf"))
+            die("clusterui: node %d emitted non-finite number in /api/cluster JSON", g);
 
         /* Verify gateway flags for all 6 nodes (0,1,2,5 true; 3,4 false). */
         for (int m = 0; m < 6; m++) {
@@ -50300,7 +50315,9 @@ static void scen_coordinator(void)
             const char *body = http_body(resp);
             if (body && json_is_valid(body) && strstr(body, self_pat) && strstr(body, "\"hb_scope\":\"cluster\"") &&
                 strstr(body, "\"quorum\":true") && strstr(body, "\"name\":\"coordvol\"") &&
-                strstr(body, "\"have_usage\":true")) {
+                strstr(body, "\"have_usage\":true") &&
+                strstr(body, "\"peer_rdma\":{\"configured\":false,\"mode\":\"off\"") &&
+                strstr(body, "\"client_mode\":\"off\"")) {
                 ready = 1;
                 break;
             }

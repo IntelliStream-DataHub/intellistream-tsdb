@@ -319,14 +319,18 @@ void metrics_wal_sync(int64_t ns)
     shard_add(&s->wal_sync_hist[b], 1);
 }
 
-double metrics_hist_p99(const uint64_t delta[METRICS_HIST_BUCKETS])
+double metrics_hist_quantile(const uint64_t delta[METRICS_HIST_BUCKETS], double q)
 {
     uint64_t total = 0;
     for (int b = 0; b < METRICS_HIST_BUCKETS; b++)
         total += delta[b];
     if (total == 0)
         return 0.0;
-    double target = 0.99 * (double)total;
+    if (q <= 0.0)
+        q = 0.0;
+    else if (q >= 1.0)
+        q = 1.0;
+    double target = q * (double)total;
     uint64_t cum = 0;
     for (int b = 0; b < NBUCKETS; b++) {
         uint64_t next = cum + delta[b];
@@ -343,6 +347,11 @@ double metrics_hist_p99(const uint64_t delta[METRICS_HIST_BUCKETS])
         cum = next;
     }
     return bucket_le[NBUCKETS - 1];
+}
+
+double metrics_hist_p99(const uint64_t delta[METRICS_HIST_BUCKETS])
+{
+    return metrics_hist_quantile(delta, 0.99);
 }
 
 void metrics_p99_win_init(metrics_p99_win *w)
