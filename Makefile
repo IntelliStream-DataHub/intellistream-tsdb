@@ -593,7 +593,7 @@ endif
 	./$(B)/test_classes $(SCRATCH)
 	./$(B)/test_follow $(SCRATCH)
 	./$(B)/test_volumes $(SCRATCH)
-	./$(B)/test_rs $(SCRATCH)
+	./$(B)/test_rs $(SCRATCH) $(if $(findstring -fsanitize=thread,$(CFLAGS)),--quick) # single-threaded GF(256) math: --quick under TSan (saves ~30 min on 4 CPUs; plain & ASan run full)
 	$(if $(EC_OBJ),$(MUT) --name test_rs --list "coef kernel guard" -- ./$(B)/test_rs --quick --mutant @M@) # each planted bug must fail it (--quick: seconds, not 20 s a run)
 	./$(B)/test_chunk $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_chunk --list "nosums nofence eof settings nosync epochnosync m0parity" -- ./$(B)/test_chunk --quick --mutant @M@ @D@) # each planted bug must fail it
@@ -2518,7 +2518,7 @@ jepsen-selftest-3:
 	tests/jepsen/expect.sh violation 'it is hung' 'a server that hangs after a power pull (it went unnoticed or was counted as a pull)' \
 	    env JEPSEN_TSDBD=tests/jepsen/hang-tsdbd.sh timeout 300 ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis power \
 	    --seconds 20 --crashfs $(B)/libcrashfs.so || exit 1; \
-	out=$$(JEPSEN_TSDBD=tests/jepsen/segv-tsdbd.sh ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis outage \
+	out=$$(JEPSEN_TSDBD=tests/jepsen/segv-tsdbd.sh SEGV_PLAIN_DELAY=5 ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest --nemesis outage \
 	    --seconds 8 --outagefs $(B)/liboutagefs.so 2>&1); rc=$$?; \
 	    if [ $$rc -eq 0 ] || ! find $(JEPSEN_DIR)-selftest.outage-s1.server.log -size +0 -mmin -2 2>/dev/null | grep -q .; then \
 	        echo "jepsen-selftest: a failed outage run did not keep its server log (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \

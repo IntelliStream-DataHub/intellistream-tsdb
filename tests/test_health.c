@@ -135,14 +135,25 @@ static void wait_full(int dom, int v)
     }
 }
 
+static int64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static bool stays(int dom, int st, int ms)
 {
-    for (int t = 0; t < ms; t += 20) {
+    int64_t end = mono_ms() + ms;
+    for (;;) {
+        int64_t now = mono_ms();
+        if (now >= end)
+            return true;
         if (tsdb_health_state(h, dom) != st)
             return false;
-        nap(20);
+        int64_t rem = end - now;
+        nap(rem > 20 ? 20 : (int)rem);
     }
-    return true;
 }
 
 /* tsdb_health_options is public and 0.10.0 released it: a program built against that header sets fields by offset, so

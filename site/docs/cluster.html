@@ -93,7 +93,7 @@ start_node() {                             # start_node N [witness]: start a ser
 }
 status() { build/tsdb cluster status $(peer $1) --secret-file $D/secret; }    # status N: ask node N
 wait_for() {                               # wait_for N REGEX: wait (30 s at most) until node N's status has such a line
-    for i in $(seq 150); do status $1 2&gt;/dev/null | grep -q "$2" &amp;&amp; return 0; sleep 0.2; done
+    for i in $(seq 150); do status $1 2&gt;/dev/null | grep -qE "$2" &amp;&amp; return 0; sleep 0.2; done
     echo "gave up waiting for: $2"; return 1
 }
 
@@ -139,12 +139,13 @@ start_node $leader
 wait_for $leader "^member $leader up incarnation 2"
 status $leader
 
-# 9. A witness: a member without data. Start it, add it through any member, look at it. With three voters it only
-#    watches (the group keeps an odd number of voters); it takes a voter's place when one is lost for good.
+# 9. A witness: a dedicated coordinator without data. Start it, add it through any member, and wait for the group
+#    to swap it into the 3-voter Raft quorum in place of one data-plane node.
 start_node 4 witness
 wait_for 4 '^node'
 build/tsdb cluster node add $(peer 1) $(peer 4) --secret-file $D/secret
-wait_for 4 '^member 4 '
+wait_for 4 '^node 4 mode core role '
+wait_for 4 '^group voters (4,[123],[123]|[123],4,[123]|[123],[123],4) learners -$'
 status 4
 
 # 10. Hand over, move, rebuild. Node 5 is a fourth data server. Volume 1 (plant) has its copies on 1, 2 and 3.
@@ -190,7 +191,7 @@ grep -h 'snapshot' $D/n$lost/log
 ls -d $D/n$lost/data/v1/*.part | head -n 2
 
 # 11. What the servers said about the leaders and the members' state, from their logs (the details differ on your machine).
-grep -h 'leads the metadata group\|proposes node' $D/n[123]/log
+grep -h 'leads the metadata group\|proposes node' $D/n[1234]/log
 
 # 12. Stop every server by its process id, wait until they are gone, and clean up.
 for n in 1 2 3 4 5; do kill $(cat $D/n$n/pid); done
@@ -278,12 +279,13 @@ replica volume 1 node 3 rid d7561d069104510c open_gen 1
 volumes 1 users 0
 transfers started 0 done 0 timed_out 0 cancelled 0 fell_back 0 balance 0 drains_timed_out 0 resumed_blind 0 ready 0 cuts 0
 moves started 0 done 0 cancelled 0</code></pre>
-<p>Step 9: the witness. It is <code>mode watch</code>, has no client port (<code>addr ...:0</code>) and
-<code>volumes_ok 0</code>: it will never hold a volume. It has not heard from the others as a voter does, so
-<code>heard</code> says <code>never</code> for them.</p>
-<pre><code data-lang="plain" data-block="8" data-src="docs/cluster-preview.md#What you should see">node 4 mode watch role - term 0 leader 0 commit 0 applied 18
+<p>Step 9: the witness (<code>--witness</code>, a dedicated coordinator). It has no client port
+(<code>addr ...:0</code>) and <code>volumes_ok 0</code>: it will never hold a volume. Because dedicated coordinators
+are preferred over mixed data-plane voters when rack diversity is preserved, the group swaps node 4 into the 3-voter
+Raft quorum (<code>mode core</code>).</p>
+<pre><code data-lang="plain" data-block="8" data-src="docs/cluster-preview.md#What you should see">node 4 mode core role follower term 2 leader 2 commit 22 applied 22
 cluster ... (the settings, as before)
-group voters 1,2,3 learners -
+group voters 1,2,4 learners -
 member 1 up incarnation 2 addr 127.0.0.1:17081 peer 127.0.0.1:17091 rack rack1 heard never feed - voter_ok 1 volumes_ok 1 core_dropped 0 read_barrier ? role both cap both disks 1
 member 2 up incarnation 1 addr 127.0.0.1:17082 peer 127.0.0.1:17092 rack rack2 heard never feed - voter_ok 1 volumes_ok 1 core_dropped 0 read_barrier ? role both cap both disks 1
 member 3 up incarnation 1 addr 127.0.0.1:17083 peer 127.0.0.1:17093 rack rack3 heard never feed - voter_ok 1 volumes_ok 1 core_dropped 0 read_barrier ? role both cap both disks 1

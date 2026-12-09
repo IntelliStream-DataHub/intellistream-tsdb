@@ -4218,6 +4218,42 @@ static int salvage_mark_stores_lost(const int *slots, int nslots)
     close(dfd);
     return rc;
 }
+/* Wait briefly for every thread of `pid` to reach stopped state ('T'/'t') after SIGSTOP so no thread is still
+ * inside an in-flight renameat/fsync when we inspect dbdir and wipe stores. */
+static void wait_proc_all_stopped(pid_t pid, int max_ms)
+{
+    for (int w = 0; w < max_ms; w++) {
+        char path[320], buf[64];
+        snprintf(path, sizeof path, "/proc/%d/task", (int)pid);
+        DIR *d = opendir(path);
+        if (!d)
+            return;
+        int seen = 0, running = 0;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9')
+                continue;
+            snprintf(path, sizeof path, "/proc/%d/task/%s/stat", (int)pid, e->d_name);
+            FILE *f = fopen(path, "r");
+            if (!f)
+                continue;
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            buf[n] = 0;
+            fclose(f);
+            const char *p = strrchr(buf, ')');
+            if (p && p[1] == ' ') {
+                seen++;
+                if (p[2] != 'T' && p[2] != 't' && p[2] != 'Z')
+                    running++;
+            }
+        }
+        closedir(d);
+        if (seen > 0 && running == 0)
+            return;
+        usleep(1000);
+    }
+}
+
 /* Picks `need` (m+1 = 3 for 6 stores) distinct store indices that knock out > m chunks of at least one live .ec
  * object (including the cold 4+2 salvage partition when present) while avoiding triples that would lose a higher-block
  * .ec part above a surviving lower-block part in the same partition (which ec_swap_salvage refuses to retire alone). */
@@ -4230,17 +4266,71 @@ static bool pick_salvage_stores(int *slots, int need, uint64_t r)
             unsigned store_mask;
             bool is_ec;
         } pitem;
-        pitem items[256];
+        pitem *items = calloc(1024, sizeof *items);
+        if (!items)
+            return false;
         int ni = 0;
+        bool skip = false;
+        static bool cap_warned = false;
         static const char hex[] = "0123456789abcdef";
-        DIR *dp = opendir(dbdir);
+
+        /* Read each store's s0 directory once into a flat list of 32-hex OIDs (O(6) opendirs instead of O(6 * ni));
+         * also skip if a tmp_o* chunk put is in flight. Note: this narrows the post-put/pre-tmp_*.ec commit window
+         * (along with tmp_*.ec/txn_* below) without eliminating the tiny gap between the final chunk rename and
+         * tmp_*.ec creation. */
+        char (*soids[6])[33] = {0};
+        size_t sn[6] = {0}, scap[6] = {0};
+        for (int j = 0; j < 6 && !skip; j++) {
+            char j0[PATH_MAX + 16];
+            snprintf(j0, sizeof j0, "%.4000s/s0", store_paths[j]);
+            DIR *dj = opendir(j0);
+            struct dirent *ej;
+            while (dj && (ej = readdir(dj)) != NULL) {
+                if (strncmp(ej->d_name, "tmp_o", 5) == 0) {
+                    skip = true;
+                    break;
+                }
+                if (ej->d_name[0] != 'o' || strlen(ej->d_name) < 33)
+                    continue;
+                if (sn[j] == scap[j]) {
+                    size_t nc = scap[j] ? scap[j] * 2 : 64;
+                    char (*nb)[33] = realloc(soids[j], nc * sizeof *nb);
+                    if (!nb) {
+                        skip = true;
+                        break;
+                    }
+                    soids[j] = nb;
+                    scap[j] = nc;
+                }
+                memcpy(soids[j][sn[j]], ej->d_name + 1, 32);
+                soids[j][sn[j]][32] = 0;
+                sn[j]++;
+            }
+            if (dj)
+                closedir(dj);
+        }
+
+        DIR *dp = skip ? NULL : opendir(dbdir);
         struct dirent *e;
-        while (dp && (e = readdir(dp)) != NULL && ni < 256) {
+        while (dp && !skip && (e = readdir(dp)) != NULL) {
             size_t l = strlen(e->d_name);
+            if ((strncmp(e->d_name, "tmp_", 4) == 0 && l > 7 && strcmp(e->d_name + l - 3, ".ec") == 0) ||
+                strncmp(e->d_name, "txn_", 4) == 0) {
+                skip = true;
+                break;
+            }
             bool is_ec = e->d_name[0] == 'p' && l > 3 && strcmp(e->d_name + l - 3, ".ec") == 0;
             bool is_pt = e->d_name[0] == 'p' && l > 5 && strcmp(e->d_name + l - 5, ".part") == 0;
             if (!is_ec && !is_pt)
                 continue;
+            if (ni >= 1024) {
+                if (!cap_warned) {
+                    cap_warned = true;
+                    fprintf(stderr, "  salvage: dbdir has >1024 parts, skipping pick\n");
+                }
+                skip = true;
+                break;
+            }
             long long p = 0, lo = 0, hi = 0;
             unsigned lvl = 0;
             if (sscanf(e->d_name, "p%lld_%lld_%lld_%u", &p, &lo, &hi, &lvl) != 4)
@@ -4271,18 +4361,13 @@ static bool pick_salvage_stores(int *slots, int need, uint64_t r)
                     }
                 }
                 if (oid[0]) {
-                    for (int j = 0; j < tier_n; j++) {
-                        char j0[PATH_MAX + 16];
-                        snprintf(j0, sizeof j0, "%.4000s/s0", store_paths[j]);
-                        DIR *dj = opendir(j0);
-                        struct dirent *ej;
-                        bool hit = false;
-                        while (dj && !hit && (ej = readdir(dj)) != NULL)
-                            hit = ej->d_name[0] == 'o' && strncmp(ej->d_name + 1, oid, 32) == 0;
-                        if (dj)
-                            closedir(dj);
-                        if (hit)
-                            mask |= 1u << j;
+                    for (int j = 0; j < 6; j++) {
+                        for (size_t k = 0; k < sn[j]; k++) {
+                            if (memcmp(soids[j][k], oid, 32) == 0) {
+                                mask |= 1u << j;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -4290,6 +4375,12 @@ static bool pick_salvage_stores(int *slots, int need, uint64_t r)
         }
         if (dp)
             closedir(dp);
+        for (int j = 0; j < 6; j++)
+            free(soids[j]);
+        if (skip) {
+            free(items);
+            return false;
+        }
 
         unsigned triples[20];
         int nt = 0;
@@ -4324,6 +4415,7 @@ static bool pick_salvage_stores(int *slots, int need, uint64_t r)
                 best_t = T;
             }
         }
+        free(items);
         if (best_score > 0) {
             int cnt = 0;
             for (int j = 0; j < 6; j++)
@@ -4356,17 +4448,29 @@ static void tier_salvage_tick(uint64_t r)
     }
     int need = (tier_n >= 6 ? 2 : 1) + 1; /* m + 1 = 3 for 6 stores */
     int slots[8];
+    /* Briefly freeze tsdbd while selecting a non-shadowing triple and wiping those m+1 stores so concurrent settle
+     * workers cannot commit a new shadowing .ec part onto them in between. Resume BEFORE salvage_mark_stores_lost(),
+     * which takes F_OFD_SETLKW on VOLUMES (shared with tierctl's poll in tsdbd). */
+    pid_t spid = atomic_load(&server_pid);
+    if (spid > 0) {
+        signal_pid(spid, SIGSTOP);
+        wait_proc_all_stopped(spid, 200);
+    }
     if (!pick_salvage_stores(slots, need, r)) {
-        usleep(300000);
+        if (spid > 0)
+            signal_pid(spid, SIGCONT);
+        usleep(100000);
         return;
     }
 
     int64_t t0 = now_ns();
     atomic_fetch_add(&nem_inprog, 1);
 
-    /* Wipe the m+1 stores and mark them LOST in TIERS. */
+    /* Wipe the m+1 stores, resume tsdbd, and mark them LOST in TIERS. */
     for (int i = 0; i < need; i++)
         rm_tree_dir(store_paths[slots[i]]);
+    if (spid > 0)
+        signal_pid(spid, SIGCONT);
     if (salvage_mark_stores_lost(slots, need) != 0) {
         tier_harness_fail("salvage: failed to mark %d stores LOST in TIERS", need);
         atomic_fetch_sub(&nem_inprog, 1);
@@ -4485,7 +4589,7 @@ static void tier_salvage_tick(uint64_t r)
         int64_t part;
         int64_t settle_ms;
     } pre_ec;
-    pre_ec pec[256];
+    pre_ec *pec = calloc(1024, sizeof *pec);
     int npec = 0;
     int ec_before = 0;
     {
@@ -4498,7 +4602,7 @@ static void tier_salvage_tick(uint64_t r)
             ec_before++;
             long long p = 0, lo = 0, hi = 0;
             unsigned lvl = 0;
-            if (sscanf(e->d_name, "p%lld_%lld_%lld_%u", &p, &lo, &hi, &lvl) != 4 || npec >= 256)
+            if (!pec || sscanf(e->d_name, "p%lld_%lld_%lld_%u", &p, &lo, &hi, &lvl) != 4 || npec >= 1024)
                 continue;
             int64_t sms = 0;
             char fp[PATH_MAX + 256];
@@ -4568,6 +4672,7 @@ static void tier_salvage_tick(uint64_t r)
             ev->settle_cutoff_ns[idx] = cut_ns;
         }
     }
+    free(pec);
     if (retired_now == 0) {
         tier_nem_problems++;
         fprintf(stderr, "  salvage: `tsdb tier salvage` retired 0 .ec parts (output: %s)\n", out);

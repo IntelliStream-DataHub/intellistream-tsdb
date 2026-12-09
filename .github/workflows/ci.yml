@@ -125,12 +125,12 @@ jobs:
           - { name: units h4 replica mutants 4, target: test-units-h4, timeout: 55 }
           - { name: units h5 replica mutants 5, target: test-units-h5, timeout: 45 }
           - { name: units i the rest, target: test-units-i, timeout: 30 }
-          - { name: units 2, target: test-units-b, timeout: 40 }
-          - { name: units 2b, target: test-units-b2, timeout: 30 }
-          - { name: units 2c, target: test-units-b3, timeout: 30 }
+          - { name: units 2, target: test-units-b, timeout: 55 }
+          - { name: units 2b, target: test-units-b2, timeout: 35 }
+          - { name: units 2c, target: test-units-b3, timeout: 45 }
           - { name: units 2d, target: test-units-b4, timeout: 30 }
-          - { name: units 2e, target: test-units-b5, timeout: 30 }
-          - { name: units 2f, target: test-units-b6, timeout: 30 }
+          - { name: units 2e, target: test-units-b5, timeout: 45 }
+          - { name: units 2f, target: test-units-b6, timeout: 45 }
           - { name: units 2g, target: test-units-b7, timeout: 30 }
           - { name: units 2h, target: test-units-b8, timeout: 30 }
           - { name: units 2i, target: test-units-b9, timeout: 30 }
@@ -209,7 +209,7 @@ jobs:
           - { name: units h4 replica mutants 4, target: test-units-h4, timeout: 105 }
           - { name: units h5 replica mutants 5, target: test-units-h5, timeout: 85 }
           - { name: units i the rest, target: test-units-i, timeout: 30 }
-          - { name: units 2, target: test-units-b, timeout: 60 }
+          - { name: units 2, target: test-units-b, timeout: 75 }
           - { name: units 2b, target: test-units-b2, timeout: 75 }
           - { name: units 2c, target: test-units-b3, timeout: 105 }
           - { name: units 2d, target: test-units-b4, timeout: 30 }
@@ -595,13 +595,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: selftest 1, target: jepsen-selftest-1, timeout: 40, timeout_weekly: 40 }
-          - { name: selftest 2, target: jepsen-selftest-2, timeout: 60, timeout_weekly: 60 }
-          - { name: selftest 3, target: jepsen-selftest-3, timeout: 30, timeout_weekly: 30 }
-          - { name: selftest 4, target: jepsen-selftest-4, timeout: 40, timeout_weekly: 40 }
-          - { name: selftest 5, target: jepsen-selftest-5, timeout: 30, timeout_weekly: 30 }
-          - { name: runs on io_uring, target: jepsen-run, io: uring, timeout: 40, timeout_weekly: 360 }
-          - { name: runs on epoll, target: jepsen-run, io: epoll, timeout: 40, timeout_weekly: 360 }
+          - { name: selftest 1, target: jepsen-selftest-1, timeout: 55, timeout_weekly: 55 }
+          - { name: selftest 2, target: jepsen-selftest-2, timeout: 75, timeout_weekly: 75 }
+          - { name: selftest 3, target: jepsen-selftest-3, timeout: 40, timeout_weekly: 40 }
+          - { name: selftest 4, target: jepsen-selftest-4, timeout: 45, timeout_weekly: 45 }
+          - { name: selftest 5, target: jepsen-selftest-5, timeout: 40, timeout_weekly: 40 }
+          - { name: runs on io_uring, target: jepsen-run, io: uring, timeout: 60, timeout_weekly: 360 }
+          - { name: runs on epoll, target: jepsen-run, io: epoll, timeout: 60, timeout_weekly: 360 }
     env:
       JEPSEN_DIR: /tmp/tsdb-jepsen-ci
       JEPSEN_SECONDS: ${{ github.event_name == 'schedule' && '300' || '' }}

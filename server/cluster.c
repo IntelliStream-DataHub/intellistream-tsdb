@@ -8055,10 +8055,13 @@ static void send_join(struct conn *d, uint32_t id)
     config_of(&C.sm, &cfg);
     for (unsigned i = 0; i < cfg.n; i++) {
         const struct meta_member *m = meta_member(&C.sm, cfg.m[i].id);
-        if (m && !cfg.m[i].learner && strlen(seeds) + strlen(m->peer) + 2 < sizeof seeds) {
+        /* For ourselves, prefer C.padv over C.sm so a leader restarted on a new port never hands a joining node its
+         * stale pre-restart address before MEMBER_ADDR commits. */
+        const char *peer = (cfg.m[i].id == C.id && C.padv[0]) ? C.padv : (m ? m->peer : "");
+        if (!cfg.m[i].learner && peer[0] && strlen(seeds) + strlen(peer) + 2 < sizeof seeds) {
             if (seeds[0])
                 strcat(seeds, ",");
-            strcat(seeds, m->peer);
+            strcat(seeds, peer);
         }
     }
     d->join = 2;

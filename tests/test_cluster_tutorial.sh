@@ -101,6 +101,7 @@ norm() {
         -e 's/heard [^ ]+/heard H/' \
         -e 's/cluster [0-9a-f]{32} /cluster UUID /' \
         -e 's/^node [0-9]+ mode ([a-z]+) role ([a-z-]+) term [0-9]+ leader [0-9]+ commit [0-9]+ applied [0-9]+$/node N mode \1 role R term T leader L commit C applied A/' \
+        -e 's/^group voters (4,[123],[123]|[123],4,[123]|[123],[123],4) learners -$/group voters V,V,4 learners -/' \
         -e 's/ down_reason [a-z]+ down_age [0-9]+s out_in [0-9]+s//' \
         -e 's/read_barrier (on|off|\?)( role [a-z]+ cap [a-z]+ disks [0-9]+)?$/read_barrier X/' \
         -e 's/^member [0-9]+ (up|down) incarnation/member M \1 incarnation/' \
@@ -150,7 +151,8 @@ expect() {  # expect COUNT PATTERN: COUNT lines of the output match the extended
     n=$(grep -cE -- "$2" "$scratch/out")
     [ "$n" -eq "$1" ] || fail "expected $1 line(s) matching '$2', found $n"
 }
-expect 4 '^group voters 1,2,3 learners -$'                  # steps 5, 7, 8 and 9: three voters, never a learner left
+expect 3 '^group voters 1,2,3 learners -$'                  # steps 5, 7 and 8: three voters, never a learner left
+expect 1 '^group voters (4,[123],[123]|[123],4,[123]|[123],[123],4) learners -$' # step 9: witness swapped into 3-voter quorum
 expect 1 '^node [0-9]+ mode none role - term 0 leader 0 commit 0 applied 0$'
 expect 1 '^cluster \(no state yet\)$'                         # step 4: node 1 before the init
 expect 1 '^initialised: node 1 at '
@@ -158,7 +160,7 @@ expect 4 '^added 127\.0\.0\.1:[0-9]+$'                       # nodes 2 and 3, th
 expect 1 '^node [0-9]+ is the leader: stopping it$'
 expect 1 '^member [123] down incarnation 1 '                # the killed leader (node 1 unless an election moved it)
 expect 2 '^member [123] up incarnation 2 '                  # step 8, and step 9 (the witness sees the new incarnation)
-expect 1 '^node 4 mode watch role - '
+expect 1 '^node 4 mode core role (leader|follower) term [0-9]+ leader [1-4] '
 expect 1 '^member 4 up incarnation 1 .* volumes_ok 0 '
 expect 1 '^node [123] leads volume plant$'                    # step 6: the cluster volume and its leader
 expect 1 '^wrote 1440 rows$'                                  # written into plant, through its leader

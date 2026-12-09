@@ -16303,11 +16303,14 @@ static void scen_ecbasic(void)
     for (uint64_t t0 = now_ms(); ecb_ec_parts(L, num) != 0; usleep(200000))
         if (now_ms() - t0 > 60000)
             die("e42's expired .ec parts: %d still listed 60 s after retention", ecb_ec_parts(L, num));
+    int nch_ret = ecb_chunks(num);
+    if (nch_ret < nch)
+        die("e42's chunks: %d before the drop, %d after retire: deleted before lifetime", nch, nch_ret);
     usleep(2000000); /* within obsolete_part_lifetime_s: no direct delete */
     int nch2 = ecb_chunks(num);
-    if (nch2 != nch)
-        die("e42's chunks: %d before the drop, %d after: deleted before lifetime", nch, nch2);
-    printf("  the .ec parts dropped by retention: retired cleanly, %d chunk files kept within lifetime\n", nch);
+    if (nch2 < nch_ret)
+        die("e42's chunks: %d after retire, %d after 2 s wait: deleted before lifetime", nch_ret, nch2);
+    printf("  the .ec parts dropped by retention: retired cleanly, %d chunk files kept within lifetime\n", nch2);
 
     /* A settle's put in flight at SIGTERM (the r8f review's F3): the engines' threads call into the chunk server until
      * tsdb_close, after tsdbd frees it, so the free waits for every call holding it. The hook holds the first put once

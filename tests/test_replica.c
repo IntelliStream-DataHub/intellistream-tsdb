@@ -3203,6 +3203,24 @@ static void case_ro_open(void)
     xp_rows(&x, 0, 10, 10, 500);
     xp_step(&x, "RO: after a flush");
     CHECK(ro_same(&x, rd, "RO: after a flush, read-only"));
+    /* Race replica WAL rotations (wal_open_segment updating db->wal_seq) directly against concurrent manifest_publish()
+     * so TSan always catches MUT_REPLICA_WALSEQ_UNLOCKED rather than depending on flusher-thread timing. */
+    {
+        CP.db = x.rep;
+        atomic_store(&CP.stop, 0);
+        atomic_store(&CP.n, 0);
+        atomic_store(&CP.bad, 0);
+        pthread_t pt;
+        CHECK_EQ(pthread_create(&pt, NULL, cp_thread, NULL), 0);
+        for (int r = 0; r < 6; r++) {
+            CHECK_EQ(eng_flush(x.ld), 0);
+            xp_rows(&x, 0, 30 + r, 1, 600 + r);
+            xp_step(&x, "RO: concurrent rotate/publish");
+        }
+        atomic_store_explicit(&CP.stop, 1, memory_order_relaxed);
+        pthread_join(pt, NULL);
+        CHECK_EQ(atomic_load(&CP.bad), 0);
+    }
     xp_rows(&x, 1, 5, 40, 2000); /* a large insert over rows in a segment */
     CHECK_EQ(eng_delete_range(x.ld, 0, T0 + 3000, T0 + 6000), 0);
     xp_rows(&x, 0, 20, 5, 900);

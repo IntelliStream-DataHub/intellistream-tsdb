@@ -2092,15 +2092,30 @@ static void test_pool_and_par_read_4mib(void)
 
     /* 3. Launch 12 concurrent multi-cell reads (12 * 4 = 48 concurrent shard jobs > old cap 32) with a brief 35 ms
      *    delay so all 48 shard jobs overlap in flight; verify peak > 32 and 0 oneshot fallback threads. */
+    /* Prime each data peer's single-cell p99 (~250 ms -> hedge timer 500 ms -> 4-cell parallel wait_ms 2000 ms) so
+     * 48 concurrent TSan threads on a 4-vCPU runner never spuriously expire wait_ms and fall back into read-avoid. */
+    {
+        uint8_t *warm = malloc((size_t)o.g.cell);
+        CHECK(warm != NULL);
+        for (int n = 1; n <= NM; n++) {
+            atomic_store(&F.read_delay_ms[n], 250);
+            atomic_store(&F.read_delay_max[n], 0);
+        }
+        for (int p = 0; p < 4; p++) {
+            chunk_report wrep;
+            CHECK(coldops_peer.obj_read(h, (uint64_t)p * o.g.cell, o.g.cell, warm, 0, &wrep) == 0);
+        }
+        for (int n = 5; n <= NM; n++)
+            atomic_store(&F.read_delay_ms[n], 0);
+        free(warm);
+    }
     chunkpeer_quiesce();
     chunkpeer_pool_stats_reset();
     for (int n = 1; n <= 4; n++) {
         atomic_store(&F.read_delay_ms[n], 35);
         atomic_store(&F.read_delay_max[n], 0);
     }
-    /* Prime peer p99 high enough so parallel batch wait_ms does not expire during the 35 ms overlap. */
-    size_t span_len = (size_t)o.g.cell * 8; /* 2 cells per peer -> wait_ms >= 2 * 20 = 40 ms; use 4 cells/peer -> 80 ms */
-    span_len = (size_t)o.g.cell * 16;
+    size_t span_len = (size_t)o.g.cell * 16; /* 4 cells per peer */
     pthread_t th[12];
     struct pool_rd_arg args[12];
     for (int i = 0; i < 12; i++) {

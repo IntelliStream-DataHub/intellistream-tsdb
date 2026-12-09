@@ -3512,6 +3512,7 @@ static void *vol_main(void *arg)
 {
     struct rvol *rv = arg;
     uint64_t next_tick = now_ms() + TICK_MS, slice = 0, last_tick_ms = now_ms();
+    int slice_n = 0;
     pthread_mutex_lock(&rv->mu);
     while (!rv->stop) {
         drain(rv);
@@ -3552,7 +3553,10 @@ static void *vol_main(void *arg)
         }
         rv->loop_ms = now;
         int mine = now < next_tick || (now < slice && G.mutant != RM_INBOXSTARVE);
-        if (rv->in_head && mine) {
+        int mine_in = mine || (slice_n > 0 && G.mutant != RM_INBOXSTARVE);
+        if (rv->in_head && mine_in) {
+            if (slice_n > 0 && now >= next_tick)
+                slice_n--;
             struct item *it = rv->in_head;
             rv->in_head = it->next;
             if (!rv->in_head)
@@ -3714,6 +3718,7 @@ static void *vol_main(void *arg)
                     rv->loop_ms = cu1;
             }
             slice = now_ms() + TICK_MS;
+            slice_n = 4;
             continue;
         }
         uint64_t wait_until = next_tick;

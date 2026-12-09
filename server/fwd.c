@@ -347,26 +347,28 @@ static void enq_data(struct fwd *f, struct plink *l, const struct fwd_ev *ev, co
         memcpy(e->data, p, n);
     e->ev.p = e->data;
     e->ev.n = n;
-    e->k = kslot(ev->kind);
-    e->cost = n + sizeof *e;
+    int k = kslot(ev->kind);
+    size_t cost = n + sizeof *e;
+    e->k = k;
+    e->cost = cost;
     size_t cap = inbox_cap(f);
     if (fwd_mutant == FWD_MUT_INBOXWAIT) { /* the planted bug: the link's thread waits for room, its keepalive stops */
         pthread_mutex_lock(&f->pz_mu);
         while (!atomic_load(&f->closing)) {
-            size_t qb = atomic_load_explicit(&f->qbytes[e->k], memory_order_acquire);
-            if (!qb || qb + e->cost <= cap)
+            size_t qb = atomic_load_explicit(&f->qbytes[k], memory_order_acquire);
+            if (!qb || qb + cost <= cap)
                 break;
             pthread_cond_wait(&f->rcv, &f->pz_mu);
         }
         pthread_mutex_unlock(&f->pz_mu);
     }
     if (atomic_load(&f->closing) ||
-        (fwd_mutant == FWD_MUT_INBOXDROP && atomic_load_explicit(&f->qbytes[e->k], memory_order_acquire) &&
-         atomic_load_explicit(&f->qbytes[e->k], memory_order_acquire) + e->cost > cap)) {
+        (fwd_mutant == FWD_MUT_INBOXDROP && atomic_load_explicit(&f->qbytes[k], memory_order_acquire) &&
+         atomic_load_explicit(&f->qbytes[k], memory_order_acquire) + cost > cap)) {
         free(e);
         return;
     }
-    size_t qnow = atomic_fetch_add_explicit(&f->qbytes[e->k], e->cost, memory_order_seq_cst) + e->cost;
+    size_t qnow = atomic_fetch_add_explicit(&f->qbytes[k], cost, memory_order_seq_cst) + cost;
     struct disp_shard *sh = &f->dsh[disp_shard_of(f, ev->peer, ev->kind)];
     pthread_mutex_lock(&sh->qmu);
     if (sh->qt)
@@ -377,13 +379,14 @@ static void enq_data(struct fwd *f, struct plink *l, const struct fwd_ev *ev, co
     if (sh->waiting)
         pthread_cond_signal(&sh->qcv);
     pthread_mutex_unlock(&sh->qmu);
+    /* e may already be dequeued and freed by disp_main() once sh->qmu is released; use local k only. */
     if (qnow > cap && fwd_mutant != FWD_MUT_INBOXWAIT) {
         pthread_mutex_lock(&f->pz_mu);
-        if (atomic_load_explicit(&f->qbytes[e->k], memory_order_seq_cst) > cap) {
-            pause_link(f, e->k, l);
-            atomic_store_explicit(&f->npz_any[e->k], 1, memory_order_seq_cst);
-            if (atomic_load_explicit(&f->qbytes[e->k], memory_order_seq_cst) <= cap / 2)
-                unpause_links_locked(f, e->k);
+        if (atomic_load_explicit(&f->qbytes[k], memory_order_seq_cst) > cap) {
+            pause_link(f, k, l);
+            atomic_store_explicit(&f->npz_any[k], 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&f->qbytes[k], memory_order_seq_cst) <= cap / 2)
+                unpause_links_locked(f, k);
         }
         pthread_mutex_unlock(&f->pz_mu);
     }
