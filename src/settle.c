@@ -299,11 +299,13 @@ struct ecsettle_tier {
     tier *t;
     pthread_mutex_t mu; /* a leaf: never held across a settle */
     pthread_cond_t cv;
-    pthread_cond_t drain_cv; /* signalled when an engine's se->active hits 0 while stopping */
+    pthread_cond_t drain_cv; /* signalled when se->active hits 0 while stopping or when tier_stop finishes joining;
+                                only ecsettle_eng_stop and concurrent tier_stop wait on it */
     pthread_t th[ECSETTLE_WORKERS_MAX];
     struct settle_warg wargs[ECSETTLE_WORKERS_MAX];
     unsigned nworkers;
     bool stop;
+    bool stopping; /* true while a tier_stop caller is joining workers; concurrent callers wait on drain_cv */
     eng **engs;
     size_t neng, cap;
     size_t next_rr; /* round-robin cursor across engs[] */
@@ -1439,6 +1441,8 @@ static void settle_mark_store_full(eng *db)
 static void settle_wake_siblings(eng *db)
 {
     struct ecsettle_tier *st = db->tier ? db->tier->settle : NULL;
+    /* Worker-only caller (via settle_engine): writes to st->nworkers are ordered by st->mu before worker entry and
+     * happen again only after pthread_join in tier_stop, so this unlocked read cannot race. */
     if (!st || st->nworkers <= 1)
         return;
     pthread_mutex_lock(&st->mu);
@@ -1699,17 +1703,24 @@ static void *settle_main(void *arg)
 static void tier_stop(struct ecsettle_tier *st)
 {
     pthread_mutex_lock(&st->mu);
+    while (st->stopping)
+        pthread_cond_wait(&st->drain_cv, &st->mu);
     unsigned n = st->nworkers;
     if (n == 0) {
         pthread_mutex_unlock(&st->mu);
         return;
     }
+    st->stopping = true;
     st->stop = true;
     pthread_cond_broadcast(&st->cv);
     pthread_mutex_unlock(&st->mu);
     for (unsigned i = 0; i < n; i++)
         pthread_join(st->th[i], NULL);
+    pthread_mutex_lock(&st->mu);
     st->nworkers = 0;
+    st->stopping = false;
+    pthread_cond_broadcast(&st->drain_cv);
+    pthread_mutex_unlock(&st->mu);
 }
 
 int ecsettle_tier_open(struct tier *t)
@@ -1724,14 +1735,14 @@ int ecsettle_tier_open(struct tier *t)
     pthread_cond_init(&st->drain_cv, NULL);
     t->settle = st;
     unsigned want = ecsettle_workers();
-    /* Hold st->mu across thread creation so workers cannot read st->nworkers in settle_main before the final count
-     * is published (and cannot prematurely complete a settle_rounds mask before all workers are spawned). */
+    /* Hold st->mu across thread creation so workers cannot read st->nworkers in settle_main before the final
+     * count is published (and cannot prematurely complete a settle_rounds mask before all workers are spawned). */
     pthread_mutex_lock(&st->mu);
     for (unsigned i = 0; i < want; i++) {
         st->wargs[i] = (struct settle_warg){.st = st, .wid = i};
         if (tsdb_thread_create(&st->th[i], settle_main, &st->wargs[i]) != 0) {
             pthread_mutex_unlock(&st->mu);
-            return TSDB_ERR_NOMEM; /* tier_put -> ecsettle_tier_close joins st->nworkers */
+            return TSDB_ERR_NOMEM; /* tier_put -> ecsettle_tier_close joins the i already-created workers */
         }
         st->nworkers = i + 1;
     }
@@ -1746,6 +1757,9 @@ void ecsettle_tier_quiesce(struct tier *t)
         tier_stop(t->settle);
 }
 
+/* Lifetime rule: called only from the final tier_put() when no other thread holds a reference to `t` or can be
+ * inside ecsettle_tier_quiesce()/tier_stop() — otherwise a concurrent tier_stop() waiter woken from drain_cv would
+ * re-acquire st->mu after it is destroyed below. */
 void ecsettle_tier_close(struct tier *t)
 {
     EC_CALLED(EC_CALL_TIER_CLOSE);

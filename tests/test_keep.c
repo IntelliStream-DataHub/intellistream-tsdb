@@ -158,11 +158,12 @@ static int h_open(h *x, int keep_s)
         return rc;
     x->db = tsdb_test_engine(x->t, 0);
     CHECK(x->db && x->db->tier);
-    if (!x->db)
+    if (!x->db || !x->db->tier)
         return TSDB_ERR_INVALID;
-    /* Settles are driven by hand (settle_one); stop background settle workers so they cannot race with hand settles. */
-    if (x->db->tier)
-        ecsettle_tier_quiesce(x->db->tier);
+    /* Settles are driven by hand (settle_one); stop background settle workers before writing new data. (On reopen in
+     * case_restart, case_pending, and case_down, tsdb_open already ran before this call, which is benign because
+     * those reopened directories hold only already-settled parts.) */
+    ecsettle_tier_quiesce(x->db->tier);
     if (eng_series(x->db, "s", TSDB_FLOAT32, &x->s) != 0)
         return TSDB_ERR_INVALID;
     return 0;

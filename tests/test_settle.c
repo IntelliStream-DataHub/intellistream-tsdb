@@ -3660,6 +3660,12 @@ static void r15policy_case(void)
 static atomic_int cw_inflight, cw_peak, cw_hold;
 static atomic_uint_fast64_t cw_seen_keys_mask;
 
+static void *quiesce_thread(void *arg)
+{
+    ecsettle_tier_quiesce((tier *)arg);
+    return NULL;
+}
+
 static void cw_fill_hook(eng *db, const part *p, uint64_t stripe)
 {
     if (stripe != 0)
@@ -3779,6 +3785,47 @@ static void workers_case(void)
         }
         t_close(&d);
         atomic_store(&settle_poll_ms, old_poll);
+    }
+    /* (d) Concurrent ecsettle_tier_quiesce calls from two threads while a worker is blocked in-flight: thread 1
+     * enters pthread_join, thread 2 waits on drain_cv until thread 1 finishes, neither double-joins, and workers
+     * remain stopped afterwards. */
+    {
+        ecsettle_set_workers(4);
+        where w;
+        fresh("workersquiesce", &w);
+        tier_env(&w, 3600, 86400, 0);
+        atomic_store(&NOW, 1000);
+        eopts e = {.merge_threads = 0, .classes = 0};
+        tdb d;
+        CHECK(t_open(&w, &e, &d) == 0);
+        if (d.db && d.t) {
+            uint32_t s;
+            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &s) == 0);
+            write_rows(d.db, s, 0, 4000, 2000, 0);
+            CHECK(eng_flush(d.db) == 0);
+            atomic_store(&cw_inflight, 0);
+            atomic_store(&cw_peak, 0);
+            atomic_store(&cw_hold, 1);
+            atomic_store(&cw_seen_keys_mask, 0);
+            atomic_store(&settle_fill_hook, cw_fill_hook);
+            atomic_store(&NOW, 10 * DAY);
+            for (int i = 0; i < 400 && atomic_load(&cw_inflight) < 1; i++)
+                sleep_ms(10);
+            CHECK(atomic_load(&cw_inflight) >= 1);
+            pthread_t qt1, qt2;
+            CHECK(pthread_create(&qt1, NULL, quiesce_thread, d.t) == 0);
+            sleep_ms(30); /* let qt1 enter tier_stop and block in pthread_join while cw_hold holds the worker */
+            CHECK(pthread_create(&qt2, NULL, quiesce_thread, d.t) == 0);
+            sleep_ms(30); /* let qt2 hit while (st->stopping) wait on st->drain_cv */
+            atomic_store(&cw_hold, 0);
+            pthread_join(qt1, NULL);
+            pthread_join(qt2, NULL);
+            atomic_store(&settle_fill_hook, NULL);
+            uint64_t r0 = atomic_load(&settle_rounds);
+            sleep_ms(100);
+            CHECK(atomic_load(&settle_rounds) == r0);
+        }
+        t_close(&d);
     }
     ecsettle_set_workers(ECSETTLE_WORKERS_DEFAULT);
     printf("  workers: 4 settle workers overlap across partitions, sleep when idle, and stop cleanly in flight\n");

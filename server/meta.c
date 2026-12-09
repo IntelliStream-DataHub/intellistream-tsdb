@@ -5824,7 +5824,10 @@ int meta_check_step(const struct meta_state *prev, const struct meta_state *next
                     continue;
                 }
                 /* R13 r13-adopt: a non-DESTROYED disk may leave member a ONLY if transferred to its replacement
-                 * (a->replaced_by before the entry, or b->replaced_by when NODE_REPLACE ran earlier in the same entry). */
+                 * (a->replaced_by before the entry, or b->replaced_by when NODE_REPLACE ran earlier in the same
+                 * entry). Per-op checks in test_meta (check_named/check_one_op) enforce exact replaced_by on each
+                 * STORE_ADD, catching an illegal STORE_ADD(Y) followed by NODE_REPLACE(a,Y). Known boundary: a
+                 * 3-op entry that sets, adopts, and clears/retargets/destroys a->replaced_by is not visible here. */
                 if (a->disks[j].state != META_STORE_DESTROYED &&
                     ((rep_a && meta_member_disk(rep_a, a->disks[j].store_id) != NULL) ||
                      (rep_b && meta_member_disk(rep_b, a->disks[j].store_id) != NULL)))

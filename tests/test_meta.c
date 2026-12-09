@@ -2725,8 +2725,8 @@ static void test_r13_meta(void)
         CHECK(meta_member_disk(meta_member(&ma, 3), d_a1.store_id) != NULL &&
               meta_member_disk(meta_member(&ma, 3), d_a2.store_id) != NULL);
 
-        /* meta_check_step must accept NODE_REPLACE + STORE_ADD batched in the same entry (a->replaced_by == 0,
-         * b->replaced_by == target), and STORE_ADD + NODE_REPLACE(0) batched in the same entry. */
+        /* meta_check_step must accept NODE_REPLACE + STORE_ADD batched in one entry (a->replaced_by == 0,
+         * b->replaced_by == target), and STORE_ADD + NODE_REPLACE(0) (adopt then clear in one entry). */
         {
             struct meta_state mb1, mb1_prev;
             init_cluster(&mb1, &e, META_MODE_REPLICATED, 4);
@@ -2744,7 +2744,7 @@ static void test_r13_meta(void)
             CHECK(meta_check_step(&mb1_prev, &mb1, why, sizeof why) == 0);
             meta_free(&mb1_prev);
 
-            /* Batch 2: STORE_ADD(3, d_b2) + NODE_REPLACE(2, 0) in one entry */
+            /* Batch 2: STORE_ADD(3, d_b2) + NODE_REPLACE(2, 0) (adopt then clear in one entry) */
             meta_copy(&mb1_prev, &mb1);
             meta_op_store_add(&e, 3, &d_b2);
             meta_op_node_replace(&e, 2, 0);
@@ -2752,15 +2752,24 @@ static void test_r13_meta(void)
             CHECK(meta_check_step(&mb1_prev, &mb1, why, sizeof why) == 0);
             meta_free(&mb1_prev);
 
-            /* Unauthorized transfer when neither a->replaced_by nor b->replaced_by names the recipient: still rejected. */
+            /* Unauthorized transfer when neither a->replaced_by nor b->replaced_by names the recipient: rejected by
+             * the disk-transfer rule (capabilities updated so capability check cannot mask it). */
             meta_copy(&mb1_prev, &mb1);
             struct meta_member *m3 = (struct meta_member *)meta_member(&mb1, 3);
             struct meta_member *m4x = (struct meta_member *)meta_member(&mb1, 4);
+            CHECK(m4x->ndisks < META_DISKS_MAX);
             m4x->disks[m4x->ndisks++] = m3->disks[0];
             for (uint32_t j = 1; j < m3->ndisks; j++)
                 m3->disks[j - 1] = m3->disks[j];
             m3->ndisks--;
-            CHECK(meta_check_step(&mb1_prev, &mb1, why, sizeof why) != 0);
+            m4x->capability = META_CAP_BOTH;
+            CHECK(meta_check_step(&mb1_prev, &mb1, why, sizeof why) != 0 &&
+                  strstr(why, "disk count went down") != NULL);
+
+            /* Negative test for rep_b branch: replaced_by changes 0 -> 2 on member 3, but disk lands on member 4. */
+            m3->replaced_by = 2; /* member 2 is UP (valid target), so only the disk-transfer rule can fail */
+            CHECK(meta_check_step(&mb1_prev, &mb1, why, sizeof why) != 0 &&
+                  strstr(why, "disk count went down") != NULL);
             meta_free(&mb1_prev);
             meta_free(&mb1);
         }

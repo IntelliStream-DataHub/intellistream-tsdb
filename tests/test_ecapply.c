@@ -595,6 +595,7 @@ static int ropen(lt *L, rt *R, uint64_t floor)
     int rc = tier_open(R->dir, &o, &R->t);
     if (rc)
         return rc;
+    ecsettle_tier_quiesce(R->t);
     tier_attach a = {.ops = &WRAP, .make = w_make, .settings = &L->set};
     tier_want_attach(R->t, 0, &a);
     rc = eng_open_replica(R->dir, &o, floor, &R->db);
@@ -2313,6 +2314,8 @@ static void test_degraded(void)
     rec_reset();
     tier *t = NULL;
     CHECK(tier_open(ldir, &o, &t) == 0 && t);
+    if (t)
+        ecsettle_tier_quiesce(t);
     tier_settings set = {.k = 2, .m = 2, .grace_s = GRACE_S, .keep_s = 3600, .coarse_s = 86400, .cache_mb = 16,
                          .force_s = 3600, .wait_max_s = 1};
     tier_attach a = {.ops = &dops, .make = w_make, .settings = &set};
@@ -2371,6 +2374,8 @@ static void test_degraded(void)
     tier *rtier = NULL;
     eng *rdb = NULL;
     CHECK(tier_open(rdir, &o, &rtier) == 0 && rtier);
+    if (rtier)
+        ecsettle_tier_quiesce(rtier);
     tier_want_attach(rtier, 0, &a);
     CHECK(eng_open_replica(rdir, &o, 0, &rdb) == 0 && rdb);
     tier_want(NULL, 0);
@@ -3327,8 +3332,8 @@ int main(int argc, char **argv)
     }
     signal(SIGALRM, alarm_exit);
     alarm(240);
-    /* Every case drives eng_settle / eng_reencode manually; prevent background settle_main workers from racing
-     * with manual eng_reencode calls (e.g. reencode-empty's 100%-tombstone partition). */
+    /* Every case drives eng_settle / eng_reencode manually and quiesces workers on each tier_open; these globals
+     * are belt-and-suspenders against background re-encode or poll ticks. */
     atomic_store(&settle_reencode_pause, true);
     atomic_store(&settle_poll_ms, 3600 * 1000);
     ecunsettle_env_init();

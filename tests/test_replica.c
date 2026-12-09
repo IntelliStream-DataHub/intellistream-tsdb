@@ -4479,8 +4479,12 @@ static void case_promote(int variant)
     sh("rm -rf '%s' && cp -a '%s' '%s'", bd, rd, bd);
     eng *b = NULL;
     CHECK_EQ(open_replica(bd, 0, &b), 0);
-    if (variant == 0) /* reopen before any apply/flush: MANIFEST wal_flushed must stay >= the segment flushed by DROP */
+    if (variant == 0) {
+        /* Reopen with RSTATE.kept still below the segment flushed by DROP, before any apply/flush: MANIFEST
+         * wal_flushed must stay >= that segment (catches mutant ropendropflush). */
+        CHECK(replica_kept_seq(b) == 0);
         CHECK(ro_dir_same(x.ld, bd, far + 10000, "P: reopened replica after DROP, before apply, read-only"));
+    }
     uint64_t lastpos = ld_last(&x), pos = 0;
     CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), 0);
     CHECK_EQ(pos, lastpos + 1);
@@ -4658,6 +4662,79 @@ static void case_promote(int variant)
     xp_reopen(&x, bd, 0);
     xp_step(&x, "P: member reopened");
     xp_stop(&x);
+}
+
+static int dc_crash_at;
+static int dc_crash_hook(eng *db, int at)
+{
+    (void)db;
+    if (at == dc_crash_at)
+        _exit(99);
+    return 0;
+}
+
+/* Crash-point test for apply_drop()'s RSTATE.drops save order: simulates a crash (1) after the first rs_save and
+ * before drop_retire (RH_DROP_SAVED), and (2) after drop_retire and before the second rs_save (RH_DROP_RETIRED).
+ * In case (2), reopening must preserve wal_flushed past the dropped segment so a read-only open before replay
+ * never resurrects dropped rows (kills mutant droplatesave), and replaying the DROP must leave RSTATE.drops with
+ * no duplicate entry. */
+static void case_drop_crash_points(void)
+{
+    static const int ats[2] = {RH_DROP_SAVED, RH_DROP_RETIRED};
+    static const char *const names[2] = {"dc_saved", "dc_retired"};
+    for (int c = 0; c < 2; c++) {
+        xport x;
+        char rd[PATH_MAX];
+        xp_start(&x, names[c]);
+        rdir(rd, sizeof rd, &x);
+        int64_t far = T0 + 40 * DAY_MS;
+        xp_rows(&x, 0, 0, 10, 100);
+        for (int i = 0; i < 5; i++) {
+            float v = (float)i;
+            int64_t t = far + 1000LL * i;
+            CHECK_EQ(eng_insert_series(x.ld, TSDB_FLOAT32, 1, &t, &v, 1), 0);
+        }
+        xp_step(&x, "DC: rows");
+        CHECK_EQ(eng_flush(x.ld), 0);
+        xp_rows(&x, 0, 20, 5, 500); /* segment 2: all rows will be retired by DROP */
+        xp_step(&x, "DC: seg2");
+        x.noapply = true;
+        CHECK_EQ(eng_drop_before(x.ld, T0 + 10 * DAY_MS), 0);
+        CHECK_EQ(xp_ship_logs(&x), 0);
+        uint64_t pos = ld_last(&x);
+        /* Close both engines before fork() so no background flusher threads exist across fork. */
+        eng_close(x.rep);
+        x.rep = NULL;
+        eng_close(x.ld);
+        x.ld = NULL;
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            eng *child = NULL;
+            if (open_replica(rd, 0, &child) != 0)
+                _exit(2);
+            dc_crash_at = ats[c];
+            replica_test_apply_hook = dc_crash_hook;
+            (void)replica_apply(child, pos);
+            _exit(3); /* hook did not fire */
+        }
+        CHECK(pid > 0);
+        int st = 0;
+        CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 99);
+
+        xp_open_leader(&x);
+        CHECK_EQ(open_replica(rd, 0, &x.rep), 0);
+        CHECK(replica_kept_seq(x.rep) == 0);
+        if (ats[c] == RH_DROP_RETIRED)
+            CHECK(ro_dir_same(x.ld, rd, far + 10000, "DC: read-only after crash between drop_retire and rs_save"));
+        CHECK_EQ(replica_apply(x.rep, pos), 0);
+        CHECK_EQ(replica_test_ndrops(x.rep), (size_t)1);
+        for (uint32_t s = 0; s < NS; s++)
+            CHECK(eq_range(x.ld, x.rep, s, T0 - 1000, far + 10000, "DC: after replay"));
+        CHECK(ro_dir_same(x.ld, rd, far + 10000, "DC: read-only after replay"));
+        xp_stop(&x);
+    }
+    printf("  apply_drop crash points (after RSTATE.drops save, after drop_retire): no row resurrection, no duplicate drop\n");
 }
 
 /* Regression for docs/tasks/replica-ro-tails.md: a read-only open (and a live follower refresh) of a replica whose
@@ -8390,7 +8467,9 @@ static int mutant_of(const char *m)
                         : strcmp(m, "leadernoprune") == 0 ? MUT_LEADER_RS_NO_PRUNE
                         : strcmp(m, "leaderpruneall") == 0 ? MUT_LEADER_RS_PRUNE_ALL
                         : strcmp(m, "walsequnlocked") == 0 ? MUT_REPLICA_WALSEQ_UNLOCKED
-                        : strcmp(m, "cutwalsequnlocked") == 0 ? MUT_REPLICA_CUT_WALSEQ_UNLOCKED : 0;
+                        : strcmp(m, "cutwalsequnlocked") == 0 ? MUT_REPLICA_CUT_WALSEQ_UNLOCKED
+                        : strcmp(m, "ropendropflush") == 0 ? MUT_REPLICA_OPEN_DROP_FLUSH
+                        : strcmp(m, "droplatesave") == 0 ? MUT_REPLICA_DROP_LATE_SAVE : 0;
 }
 
 /* Required 3 (R2 REVIEW M1): ACK latency (replica_append of the next record, replica_sync, replica_durable_end) on a
@@ -10058,6 +10137,7 @@ int main(int argc, char **argv)
     case_promote_refused();
     for (int v = 0; v < 3; v++)
         case_promote(v);
+    case_drop_crash_points();
     case_promote_crash();
     case_unlink_kept();
     if (getenv("TEST_REPLICA_PROMOTE_ONLY")) { /* the quick run while working on promotion */

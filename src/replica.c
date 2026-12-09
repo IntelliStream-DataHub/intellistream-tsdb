@@ -319,7 +319,7 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     /* RSTATE's `kept`: the newest segment a leader flushed (leader_rs_kept, saved before the segment can go) or a
      * promotion found flushed. It names a segment whose records are all markers, which no part's wal_seq or fno_hi
      * reaches (below). Read here as well as in the open below: the gap check needs it before anything is listed. */
-    uint64_t kept_seq = 0, max_drop_pos = 0;
+    uint64_t kept_seq = 0, max_drop_pos = 0; /* 0 = no drops (log positions start at 1) */
     {
         struct rstate rs0 = {0};
         rc = rs_load(db, &rs0);
@@ -488,10 +488,11 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     rp->sealed_seq = MAX(parts_seq, kept_eff);
     atomic_store(&rp->kept_saved, kept_eff);
     db->wal_flushed = MAX(db->wal_flushed, kept_eff); /* in parts, as MANIFEST then says */
-    /* apply_drop flushed every segment strictly below its DROP marker before retiring parts and saving RSTATE.drops;
-     * when DROP retired every part of such a segment, parts_seq falls below it, and a read-only open (follow_refresh)
-     * reading MANIFEST would otherwise replay the segment and resurrect its dropped rows before the flusher catches up. */
-    if (max_drop_pos) {
+    /* apply_drop (via replica_flush) and leader_rs_drop (via mt_flush_held before the marker) both flush every
+     * segment strictly below their DROP marker before retiring parts and saving RSTATE.drops. When DROP retired
+     * every part of such a segment, parts_seq falls below it, and a read-only open (follow_refresh) reading
+     * MANIFEST would otherwise replay the segment and resurrect its dropped rows before the flusher catches up. */
+    if (max_drop_pos && eng_test_mutant != MUT_REPLICA_OPEN_DROP_FLUSH) {
         uint64_t df = 0;
         for (size_t k = 0; k < nseg; k++) {
             if (segs[k].fno_first && segs[k].fno_end - 1 >= max_drop_pos) {
@@ -1871,17 +1872,47 @@ static int apply_drop(eng *db, struct replica *rp, uint64_t seq, const wal_rec *
         if (rp->cut_gen != gen)
             return RP_AGAIN; /* the flush is harmless: the record is read again */
     }
-    if (rc == 0)
-        rc = drop_retire(db, ts);
     if (rc)
         return rc;
+    /* Persist RSTATE.drops BEFORE drop_retire (without advancing rs.done) so a crash after drop_retire's MANIFEST
+     * publish and before rs.done is saved still leaves max_drop_pos in RSTATE.drops; on reopen, replica_open_log
+     * keeps wal_flushed past the already-flushed segments below DROP while still replaying drop_retire (the
+     * dedupe on pos == last below makes a replayed DROP safe). Note: this adds a second RSTATE fdatasync while
+     * rp->mu is held (alongside drop_retire and the final rs_save); DROPs are rare, so this extra sync is ok. */
+    bool have_drop = false;
+    for (size_t i = 0; i < rp->rs.ndrops; i++)
+        if (rp->rs.drops[i].pos == last) {
+            have_drop = true;
+            break;
+        }
+    if (!have_drop && eng_test_mutant != MUT_REPLICA_DROP_LATE_SAVE) {
+        struct rdrop *d = realloc(rp->rs.drops, (rp->rs.ndrops + 1) * sizeof *d);
+        if (!d)
+            return TSDB_ERR_NOMEM;
+        rp->rs.drops = d;
+        rp->rs.drops[rp->rs.ndrops++] = (struct rdrop){last, ts};
+        rs_prune_drops(rp);
+        if (eng_test_mutant != MUT_REPLICA_DROP_NO_SAVE) {
+            rc = rs_save(db, &rp->rs);
+            if (rc)
+                return rc;
+        }
+        have_drop = true;
+    }
+    RP_HOOK(db, RH_DROP_SAVED);
+    rc = drop_retire(db, ts);
+    if (rc)
+        return rc;
+    RP_HOOK(db, RH_DROP_RETIRED);
+    if (!have_drop) {
+        struct rdrop *d = realloc(rp->rs.drops, (rp->rs.ndrops + 1) * sizeof *d);
+        if (!d)
+            return TSDB_ERR_NOMEM;
+        rp->rs.drops = d;
+        rp->rs.drops[rp->rs.ndrops++] = (struct rdrop){last, ts};
+        rs_prune_drops(rp);
+    }
     rp->rs.done = last;
-    struct rdrop *d = realloc(rp->rs.drops, (rp->rs.ndrops + 1) * sizeof *d);
-    if (!d)
-        return TSDB_ERR_NOMEM;
-    rp->rs.drops = d;
-    rp->rs.drops[rp->rs.ndrops++] = (struct rdrop){last, ts};
-    rs_prune_drops(rp);
     if (eng_test_mutant == MUT_REPLICA_DROP_NO_SAVE)
         return 0; /* planted: the DROP is carried out but RSTATE does not say so */
     return rs_save(db, &rp->rs);
@@ -4336,6 +4367,17 @@ uint64_t replica_test_apply_reads(eng *db)
         return 0;
     pthread_mutex_lock(&rp->mu);
     uint64_t n = rp->apply_reads;
+    pthread_mutex_unlock(&rp->mu);
+    return n;
+}
+
+size_t replica_test_ndrops(eng *db)
+{
+    struct replica *rp = db->rp;
+    if (!rp)
+        return 0;
+    pthread_mutex_lock(&rp->mu);
+    size_t n = rp->rs.ndrops;
     pthread_mutex_unlock(&rp->mu);
     return n;
 }

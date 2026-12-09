@@ -95,7 +95,7 @@ enum { MUT_NONE = 0, MUT_V8_HASH48, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MA
        MUT_REPLAY_KEPT_EARLY, MUT_REPLAY_START_LOG, MUT_REPLAY_START_HIGH, MUT_REPLAY_START_UNSAVED,
        MUT_REPLAY_LEAD_NOFLOOR, MUT_REPLAY_OPEN_NONE, MUT_REPLAY_OPEN_NOFLOOR,
        MUT_REPLICA_WTAIL_REMOVED, MUT_WTAIL_FOLD_MIN, MUT_WTAIL_FOLD_NEWER, MUT_WTAIL_FOLD_DROP_OLD,
-       MUT_WTAIL_SORT_NO_MAX };
+       MUT_WTAIL_SORT_NO_MAX, MUT_REPLICA_OPEN_DROP_FLUSH, MUT_REPLICA_DROP_LATE_SAVE };
 extern int eng_test_mutant;
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
@@ -1969,6 +1969,7 @@ uint64_t replica_kept_seq(struct eng *db);
 /* tests: the records a replica's applier applied since its open (the open's replay included) */
 uint64_t replica_test_napplied(struct eng *db);
 uint64_t replica_test_apply_reads(struct eng *db); /* tests: pread() calls made by replica_apply since open */
+size_t replica_test_ndrops(struct eng *db); /* tests: entries currently recorded in RSTATE.drops */
 uint64_t replica_test_open_first(struct eng *db); /* tests: the first position the open's cursor read */
 bool replica_test_mu_free(struct eng *db); /* tests: rp->mu is not held (by this thread or another) */
 /* Waits until the commit point is >= pos: 0; TSDB_ERR_INDETERMINATE once the leader is deposed or the engine failed
