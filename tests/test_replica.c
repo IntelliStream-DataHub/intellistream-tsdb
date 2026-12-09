@@ -4479,6 +4479,8 @@ static void case_promote(int variant)
     sh("rm -rf '%s' && cp -a '%s' '%s'", bd, rd, bd);
     eng *b = NULL;
     CHECK_EQ(open_replica(bd, 0, &b), 0);
+    if (variant == 0) /* reopen before any apply/flush: MANIFEST wal_flushed must stay >= the segment flushed by DROP */
+        CHECK(ro_dir_same(x.ld, bd, far + 10000, "P: reopened replica after DROP, before apply, read-only"));
     uint64_t lastpos = ld_last(&x), pos = 0;
     CHECK_EQ(replica_epoch_begin(x.rep, 1, "node-a", &pos), 0);
     CHECK_EQ(pos, lastpos + 1);

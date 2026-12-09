@@ -319,13 +319,16 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     /* RSTATE's `kept`: the newest segment a leader flushed (leader_rs_kept, saved before the segment can go) or a
      * promotion found flushed. It names a segment whose records are all markers, which no part's wal_seq or fno_hi
      * reaches (below). Read here as well as in the open below: the gap check needs it before anything is listed. */
-    uint64_t kept_seq = 0;
+    uint64_t kept_seq = 0, max_drop_pos = 0;
     {
         struct rstate rs0 = {0};
         rc = rs_load(db, &rs0);
-        free(rs0.drops);
-        if (rc == 0)
+        if (rc == 0) {
             kept_seq = rs0.kept;
+            for (size_t i = 0; i < rs0.ndrops; i++)
+                max_drop_pos = MAX(max_drop_pos, rs0.drops[i].pos);
+        }
+        free(rs0.drops);
     }
     for (size_t k = 0; k < nseg && rc == 0; k++)
         rc = wal_check_segment(db, &segs[k]);
@@ -485,6 +488,19 @@ int replica_open_log(eng *db, uint64_t floor, int (*cut_tails)(eng *))
     rp->sealed_seq = MAX(parts_seq, kept_eff);
     atomic_store(&rp->kept_saved, kept_eff);
     db->wal_flushed = MAX(db->wal_flushed, kept_eff); /* in parts, as MANIFEST then says */
+    /* apply_drop flushed every segment strictly below its DROP marker before retiring parts and saving RSTATE.drops;
+     * when DROP retired every part of such a segment, parts_seq falls below it, and a read-only open (follow_refresh)
+     * reading MANIFEST would otherwise replay the segment and resurrect its dropped rows before the flusher catches up. */
+    if (max_drop_pos) {
+        uint64_t df = 0;
+        for (size_t k = 0; k < nseg; k++) {
+            if (segs[k].fno_first && segs[k].fno_end - 1 >= max_drop_pos) {
+                db->wal_flushed = MAX(db->wal_flushed, df);
+                break;
+            }
+            df = segs[k].seq;
+        }
+    }
     rp->apply_next = db->fno_next;
     for (size_t k = ck; k < nseg; k++)
         if (segs[k].fno_first) {
