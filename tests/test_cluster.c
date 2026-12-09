@@ -49537,7 +49537,7 @@ static void scen_clusterui(void)
                 die("clusterui: node %d GET %s missing dashboard/topology/latency/iostat HTML", g, html_paths[p]);
         }
 
-        /* Wait until cluster-wide heartbeat snapshot and disk usage are populated on this voter gateway. */
+        /* Wait until cluster-wide heartbeat snapshot, disk usage, and peer RTT latency are populated on this voter gateway. */
         int ready = 0;
         for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(200000)) {
             metrics_http_get(mports[g], "/api/cluster", resp, sizeof resp);
@@ -49547,16 +49547,24 @@ static void scen_clusterui(void)
             const char *body = http_body(resp);
             if (!body || !json_is_valid(body))
                 die("clusterui: node %d GET /api/cluster invalid JSON:\n%.600s", g, body ? body : "(null)");
+            int has_rtt = 0;
+            const char *rp = strstr(body, "\"peers\":[{\"peer\":");
+            if (rp) {
+                const char *rend = strchr(rp, ']');
+                const char *rt = strstr(rp, "\"rtt_us\":");
+                if (rt && (!rend || rt < rend) && rt[9] >= '0' && rt[9] <= '9')
+                    has_rtt = 1;
+            }
             if (strstr(body, "\"hb_scope\":\"cluster\"") && strstr(body, "\"name\":\"uivol\"") &&
                 strstr(body, "\"have_usage\":true") && strstr(body, "\"role\":\"storage\"") &&
                 strstr(body, "\"role\":\"coordinator\"") && strstr(body, "\"role\":\"compute\"") &&
-                strstr(body, "\"class\":\"nvme\"") && strstr(body, "\"class\":\"hdd\"")) {
+                strstr(body, "\"class\":\"nvme\"") && strstr(body, "\"class\":\"hdd\"") && has_rtt) {
                 ready = 1;
                 break;
             }
         }
         if (!ready)
-            die("clusterui: node %d /api/cluster did not populate full cluster/disk/volume state:\n%s", g, resp);
+            die("clusterui: node %d /api/cluster did not populate full cluster/disk/volume/latency state:\n%s", g, resp);
 
         const char *j = http_body(resp);
         char self_pat[64];
@@ -49574,15 +49582,28 @@ static void scen_clusterui(void)
         if (!strstr(j, "\"iostat\":{\"read_ops\":") || !strstr(j, "\"write_ops\":") ||
             !strstr(j, "\"sync_ops\":") || !strstr(j, "\"read_wait_ns\":") || !strstr(j, "\"queued_writes\":"))
             die("clusterui: node %d missing per-disk iostat object in /api/cluster JSON", g);
-        if (!strstr(j, "\"mode\":\"auto\"") || !strstr(j, "\"client_mode\":\"off\"") ||
-            (!strstr(j, "\"peer_rdma\":{\"configured\":true,\"mode\":\"auto\"") &&
-             !strstr(j, "\"peer_rdma\":{\"configured\":false,\"mode\":\"auto\"")) ||
-            (strstr(j, "\"compiled\":true") && !strstr(j, "\"peer_rdma\":{\"configured\":true,")) ||
-            (strstr(j, "\"compiled\":false") && !strstr(j, "\"peer_rdma\":{\"configured\":false,")))
+        const char *pr = strstr(j, "\"peer_rdma\":{");
+        const char *env_rdma = getenv("TSDB_CLUSTER_PEER_RDMA");
+        const char *want_mode = (env_rdma && (strcmp(env_rdma, "on") == 0 || strcmp(env_rdma, "off") == 0 ||
+                                              strcmp(env_rdma, "auto") == 0))
+                                    ? env_rdma
+                                    : "auto";
+        char mode_pat[32];
+        snprintf(mode_pat, sizeof mode_pat, "\"mode\":\"%s\"", want_mode);
+        int is_compiled = pr && strstr(pr, "\"compiled\":true") != NULL;
+        int is_uncompiled = pr && strstr(pr, "\"compiled\":false") != NULL;
+        int want_cfg = is_compiled && strcmp(want_mode, "off") != 0;
+        int npools_zero = pr && strstr(pr, "\"npools\":0,") != NULL;
+        int setup_ok = npools_zero
+                           ? (pr && strstr(pr, "\"setup\":\"none\"") != NULL)
+                           : (pr && (strstr(pr, "\"setup\":\"verbs\"") != NULL ||
+                                     strstr(pr, "\"setup\":\"rdma_cm\"") != NULL));
+        if (!pr || (!is_compiled && !is_uncompiled) || !strstr(pr, mode_pat) ||
+            !strstr(pr, "\"client_mode\":\"off\"") ||
+            !strstr(pr, want_cfg ? "\"configured\":true," : "\"configured\":false,") || !setup_ok)
             die("clusterui: node %d wrong default RDMA config values in /api/cluster JSON:\n%.600s", g, j);
-        if (!strstr(j, "\"latency\":{\"query\":{\"count\":") || !strstr(j, "\"wal_sync\":{\"count\":") ||
-            !strstr(j, "\"peers\":[{\"peer\":") || !strstr(j, "\"rtt_us\":"))
-            die("clusterui: node %d missing populated latency.peers in /api/cluster JSON:\n%.800s", g, j);
+        if (!strstr(j, "\"latency\":{\"query\":{\"count\":") || !strstr(j, "\"wal_sync\":{\"count\":"))
+            die("clusterui: node %d missing latency histograms in /api/cluster JSON:\n%.800s", g, j);
         if (strstr(j, ":nan") || strstr(j, ":NaN") || strstr(j, ":inf") || strstr(j, ":-inf"))
             die("clusterui: node %d emitted non-finite number in /api/cluster JSON", g);
 

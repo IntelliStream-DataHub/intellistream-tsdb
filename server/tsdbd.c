@@ -8566,16 +8566,8 @@ static void tsdbd_peer_rdma_metrics(metrics_peer_rdma *out)
     out->mtu = rs.mtu;
     out->pool_mb = g_rdma_ui_cfg.pool_mb;
     out->client_mode = g_rdma_ui_cfg.client_mode;
-#ifdef TSDB_RDMA
-    out->compiled = 1;
-#else
-    out->compiled = 0;
-#endif
-#ifdef TSDB_RDMA_CM
-    out->cm_compiled = 1;
-#else
-    out->cm_compiled = 0;
-#endif
+    out->compiled = rs.compiled;
+    out->cm_compiled = rs.cm_compiled;
     snprintf(out->devices, sizeof out->devices, "%s", g_rdma_ui_cfg.devices);
 }
 

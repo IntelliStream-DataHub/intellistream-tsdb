@@ -766,6 +766,18 @@ static void test_pool(void)
 
 static void test_ep(void)
 {
+    struct pl_rdma_status rs;
+    peerlink_rdma_status(&rs);
+#ifdef TSDB_RDMA
+    CHECK(rs.compiled == 1);
+#else
+    CHECK(rs.compiled == 0);
+#endif
+#ifdef TSDB_RDMA_CM
+    CHECK(rs.cm_compiled == 1);
+#else
+    CHECK(rs.cm_compiled == 0);
+#endif
     struct plr_ep e = {0}, d;
     e.lid = 21;
     for (int i = 0; i < 16; i++)

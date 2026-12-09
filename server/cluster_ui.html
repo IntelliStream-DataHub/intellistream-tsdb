@@ -7,174 +7,239 @@
 <title>TSDB Cluster &amp; Disk Health</title>
 <style>
 :root{
-  --bg:#0b1018;--surface:#121924;--surface-2:#172130;--border:#243247;--border-soft:#1c2738;
-  --text:#e6edf7;--muted:#8fa3bd;--dim:#647892;
-  --ok:#22c55e;--ok-bg:rgba(34,197,94,.14);--ok-bd:rgba(34,197,94,.38);
-  --warn:#f59e0b;--warn-bg:rgba(245,158,11,.15);--warn-bd:rgba(245,158,11,.4);
-  --deg:#fb923c;--deg-bg:rgba(251,146,60,.16);--deg-bd:rgba(251,146,60,.45);
-  --crit:#ef4444;--crit-bg:rgba(239,68,68,.16);--crit-bd:rgba(239,68,68,.45);
-  --info:#38bdf8;--info-bg:rgba(56,189,248,.14);--info-bd:rgba(56,189,248,.38);
-  --accent:#60a5fa;--nvme:#a78bfa;--ssd:#38bdf8;--hdd:#94a3b8;
-  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
-  --sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  color-scheme:light;
+  --bg:#F3F6F4;--surface:#FFFFFF;--surface-2:#EBF1EE;--surface-3:#EDF6F1;
+  --border:#D6E2DC;--border-soft:#E3ECE7;--border-strong:#B8CBC1;
+  --text:#162620;--muted:#495F55;--dim:#5D7469;--text-on-accent:#FFFFFF;
+  --accent:#16653E;--accent-2:#248F59;--accent-hover:#104D2F;--accent-soft:#E1F2E8;--accent-bd:#A5D8BC;
+  --ok:#1F8A5D;--ok-ink:#14573C;--ok-bg:#E2F4EA;--ok-bd:#A8DCBF;
+  --warn:#B45309;--warn-ink:#7C3D08;--warn-bg:#FAEFDC;--warn-bd:#E8C996;
+  --deg:#C2561A;--deg-ink:#8C3A10;--deg-bg:#FDECD8;--deg-bd:#EDBE92;
+  --crit:#C0392B;--crit-ink:#8C2B1F;--crit-bg:#F9E7E4;--crit-bd:#E8B8B2;
+  --info:#16653E;--info-ink:#0F4A2D;--info-bg:#E1F2E8;--info-bd:#A5D8BC;
+  --nvme:#6D4AC0;--nvme-ink:#4B2E83;--nvme-bg:#EFE8FB;--nvme-bd:#CBB8EC;
+  --ssd:#0F6E7A;--ssd-ink:#0B4D56;--ssd-bg:#E1F3F6;--ssd-bd:#A8DCE5;
+  --hdd:#5D7469;--hdd-ink:#364942;--hdd-bg:#EBF1EE;--hdd-bd:#B8CBC1;
+  --series-1:#E11D74;--series-2:#7C3AED;--series-3:#0891B2;--series-4:#059669;--raft:#2570C4;--bar-blue:#2563EB;
+  --role-coord:#2563EB;--role-coord-bg:#EFF6FF;
+  --role-comp:#4F46E5;--role-comp-bg:#EEF2FF;
+  --role-comp-coord:#0891B2;--role-comp-coord-bg:#ECFEFF;
+  --role-both:#DB2777;--role-both-bg:#FDF2F8;
+  --role-all:#059669;--role-all-bg:#ECFDF5;
+  --role-storage:#7C3AED;--role-storage-bg:#F5F3FF;
+  --chart-bg:#F6FAF8;--field-bg:#FFFFFF;--row-hover:#EDF5F0;
+  --shadow-1:0 1px 2px rgba(14,42,28,.06),0 4px 14px rgba(14,42,28,.05);
+  --shadow-pop:0 8px 24px rgba(14,42,28,.14),0 2px 6px rgba(14,42,28,.08);
+  --mono:ui-monospace,"JetBrains Mono","Cascadia Code","SF Mono",Menlo,Consolas,monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
 }
-:root[data-theme="light"]{
-  --bg:#f4f7fb;--surface:#ffffff;--surface-2:#f8fafc;--border:#d8e1ec;--border-soft:#e6edf5;
-  --text:#0f172a;--muted:#475569;--dim:#64748b;
-  --ok:#15803d;--ok-bg:rgba(22,163,74,.12);--ok-bd:rgba(22,163,74,.35);
-  --warn:#b45309;--warn-bg:rgba(217,119,6,.12);--warn-bd:rgba(217,119,6,.38);
-  --deg:#c2410c;--deg-bg:rgba(234,88,12,.12);--deg-bd:rgba(234,88,12,.38);
-  --crit:#b91c1c;--crit-bg:rgba(220,38,38,.12);--crit-bd:rgba(220,38,38,.38);
-  --info:#0369a1;--info-bg:rgba(2,132,199,.11);--info-bd:rgba(2,132,199,.35);
-  --accent:#2563eb;--nvme:#6d28d9;--ssd:#0284c7;--hdd:#475569;
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0B121D;--surface:#121C2B;--surface-2:#182538;--surface-3:#1E2E44;
+  --border:#2C415E;--border-soft:#22334A;--border-strong:#3E587A;
+  --text:#EEF5FC;--muted:#B4C8DF;--dim:#8DA8C7;--text-on-accent:#061522;
+  --accent:#38BDF8;--accent-2:#22D3EE;--accent-hover:#67E8F9;--accent-soft:#10324A;--accent-bd:#24648E;
+  --ok:#4ADE80;--ok-ink:#BBF7D0;--ok-bg:#133524;--ok-bd:#256343;
+  --warn:#FBBF24;--warn-ink:#FDE68A;--warn-bg:#382B12;--warn-bd:#6B501E;
+  --deg:#FB923C;--deg-ink:#FED7AA;--deg-bg:#3D2412;--deg-bd:#734220;
+  --crit:#F87171;--crit-ink:#FECACA;--crit-bg:#3D1B22;--crit-bd:#7A323F;
+  --info:#38BDF8;--info-ink:#BAE6FD;--info-bg:#10324A;--info-bd:#24648E;
+  --nvme:#C084FC;--nvme-ink:#E9D5FF;--nvme-bg:#2A1E47;--nvme-bd:#543B8A;
+  --ssd:#22D3EE;--ssd-ink:#A5F3FC;--ssd-bg:#0E3442;--ssd-bd:#1E6A82;
+  --hdd:#94A3B8;--hdd-ink:#CBD5E1;--hdd-bg:#1E2B3D;--hdd-bd:#3B4F6B;
+  --series-1:#F472B6;--series-2:#A78BFA;--series-3:#22D3EE;--series-4:#34D399;--raft:#22D3EE;--bar-blue:#38BDF8;
+  --role-coord:#60A5FA;--role-coord-bg:#132642;
+  --role-comp:#818CF8;--role-comp-bg:#1B1F42;
+  --role-comp-coord:#22D3EE;--role-comp-coord-bg:#0E2C36;
+  --role-both:#F472B6;--role-both-bg:#33152A;
+  --role-all:#34D399;--role-all-bg:#0F2E24;
+  --role-storage:#A78BFA;--role-storage-bg:#241A42;
+  --chart-bg:#0A1524;--field-bg:#182538;--row-hover:#1B2B40;
+  --shadow-1:0 1px 2px rgba(0,0,0,.34),0 4px 14px rgba(0,0,0,.24);
+  --shadow-pop:0 8px 24px rgba(0,0,0,.52),0 2px 6px rgba(0,0,0,.34);
 }
 *{box-sizing:border-box}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans);-webkit-font-smoothing:antialiased}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:15.5px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
-.wrap{max-width:1460px;margin:0 auto;padding:14px 18px 36px}
-.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 16px;margin-bottom:14px}
+.wrap{max-width:1460px;margin:0 auto;padding:16px 20px 40px}
+.topbar{position:relative;overflow:hidden;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:20px 18px 13px;margin-bottom:14px;box-shadow:var(--shadow-1)}
+.topbar::before{content:"";position:absolute;top:0;left:0;right:0;height:9px;background:linear-gradient(90deg,var(--accent),var(--accent-2))}
 .brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .brand-mark{width:10px;height:10px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
 .brand-mark.warn{background:var(--warn);box-shadow:0 0 0 3px var(--warn-bg)}
 .brand-mark.degraded{background:var(--deg);box-shadow:0 0 0 3px var(--deg-bg)}
 .brand-mark.critical{background:var(--crit);box-shadow:0 0 0 3px var(--crit-bg)}
-.brand h1{margin:0;font-size:16px;font-weight:700;letter-spacing:.2px}
+.brand h1{margin:0;font-size:18.5px;font-weight:700;letter-spacing:-.01em;color:var(--accent)}
 .status-pills{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.ctrl-label{color:var(--muted);font-size:12px}
-select,button,input[type="search"]{background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 9px;font:12.5px var(--sans);outline:none}
-select:focus,button:focus,input[type="search"]:focus{border-color:var(--accent)}
+.ctrl-label{color:var(--muted);font-size:13.5px;font-weight:600}
+select,button,input[type="search"]{background:var(--field-bg);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;padding:6px 11px;font:14px var(--sans);outline:none;transition:border-color .12s ease,background .12s ease}
+select option{background:var(--surface);color:var(--text)}
+input[type="search"]::placeholder{color:var(--dim);opacity:1}
+select:focus,button:focus,input[type="search"]:focus{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
 button{cursor:pointer;font-weight:600}
-button:hover{border-color:var(--accent)}
-.btn-active{background:var(--info-bg);border-color:var(--info-bd);color:var(--info)}
-.stamp{font:12px var(--mono);color:var(--muted);min-width:96px;text-align:right}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font:600 11.5px/1.4 var(--mono);border:1px solid var(--border);background:var(--surface-2);color:var(--text);white-space:nowrap}
-.pill-ok{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-bd)}
-.pill-warn{color:var(--warn);background:var(--warn-bg);border-color:var(--warn-bd)}
-.pill-deg{color:var(--deg);background:var(--deg-bg);border-color:var(--deg-bd)}
-.pill-crit{color:var(--crit);background:var(--crit-bg);border-color:var(--crit-bd)}
-.pill-info{color:var(--info);background:var(--info-bg);border-color:var(--info-bd)}
+button:hover{border-color:var(--accent);background:var(--surface-3)}
+.btn-active{background:var(--accent);border-color:var(--accent);color:var(--text-on-accent)}
+.btn-active:hover{background:var(--accent-hover);border-color:var(--accent-hover);color:var(--text-on-accent)}
+.stamp{font:13px var(--mono);color:var(--muted);min-width:102px;text-align:right}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font:600 12.5px/1.4 var(--mono);border:1px solid var(--border);background:var(--surface-2);color:var(--text);white-space:nowrap}
+.pill-ok{color:var(--ok-ink);background:var(--ok-bg);border-color:var(--ok-bd)}
+.pill-warn{color:var(--warn-ink);background:var(--warn-bg);border-color:var(--warn-bd)}
+.pill-deg{color:var(--deg-ink);background:var(--deg-bg);border-color:var(--deg-bd)}
+.pill-crit{color:var(--crit-ink);background:var(--crit-bg);border-color:var(--crit-bd)}
+.pill-info{color:var(--info-ink);background:var(--info-bg);border-color:var(--info-bd)}
 .pill-dim{color:var(--muted);background:var(--surface-2);border-color:var(--border)}
-.pill-nvme{color:var(--nvme);border-color:rgba(167,139,250,.45);background:rgba(167,139,250,.12)}
-.pill-ssd{color:var(--ssd);border-color:rgba(56,189,248,.45);background:rgba(56,189,248,.12)}
-.pill-hdd{color:var(--hdd);border-color:rgba(148,163,184,.4);background:rgba(148,163,184,.12)}
-.banner{display:none;padding:10px 14px;border-radius:8px;margin-bottom:12px;border:1px solid var(--border);font-size:13px}
+.pill-nvme{color:var(--nvme-ink);border-color:var(--nvme-bd);background:var(--nvme-bg)}
+.pill-ssd{color:var(--ssd-ink);border-color:var(--ssd-bd);background:var(--ssd-bg)}
+.pill-hdd{color:var(--hdd-ink);border-color:var(--hdd-bd);background:var(--hdd-bg)}
+.banner{display:none;position:relative;padding:11px 15px;border-radius:10px;margin-bottom:12px;border:1px solid var(--border);font-size:14px}
 .banner.show{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.banner-info{background:var(--info-bg);border-color:var(--info-bd);color:var(--text)}
-.banner-crit{background:var(--crit-bg);border-color:var(--crit-bd);color:var(--text)}
-.banner-warn{background:var(--warn-bg);border-color:var(--warn-bd);color:var(--text)}
+.banner-closable{padding-right:42px}
+.banner-close{position:absolute;top:8px;right:10px;width:26px;height:26px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:6px;border:1px solid transparent;background:transparent;color:inherit;font:700 18px/1 var(--sans);cursor:pointer;opacity:.75}
+.banner-close:hover{opacity:1;background:rgba(127,127,127,.16);border-color:currentColor}
+.banner-info{background:var(--info-bg);border-color:var(--info-bd);color:var(--info-ink)}
+.banner-crit{background:var(--crit-bg);border-color:var(--crit-bd);color:var(--crit-ink)}
+.banner-warn{background:var(--warn-bg);border-color:var(--warn-bd);color:var(--warn-ink)}
 .banner-title{font-weight:700;margin-right:6px}
 .warnings-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;width:100%}
-.warn-chip{font:12px var(--mono);padding:3px 8px;border-radius:6px;background:rgba(0,0,0,.18);border:1px solid var(--border)}
-:root[data-theme="light"] .warn-chip{background:rgba(255,255,255,.72)}
-.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.warn-chip{display:inline-flex;align-items:center;gap:8px;font:13px var(--mono);padding:4px 10px;border-radius:7px;background:var(--surface);border:1px solid var(--border);color:var(--text)}
+.resolve-link{background:none;border:0;padding:1px 5px;font:700 12.5px var(--sans);color:var(--accent);text-decoration:underline;cursor:pointer;white-space:nowrap}
+.resolve-link:hover{color:var(--accent-hover);background:var(--accent-soft);border-radius:4px}
+.modal-backdrop{display:none;position:fixed;inset:0;z-index:100;background:rgba(10,20,15,.55);align-items:center;justify-content:center;padding:18px}
+.modal-backdrop.show{display:flex}
+.modal-dialog{background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;box-shadow:var(--shadow-pop);width:100%;max-width:680px;max-height:88vh;display:flex;flex-direction:column;overflow:hidden}
+.modal-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border);background:var(--surface-3)}
+.modal-hd h3{margin:0;font-size:17px;font-weight:700;color:var(--accent)}
+.modal-body{padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:14px}
+.modal-alert-box{padding:10px 13px;border-radius:8px;border:1px solid var(--warn-bd);background:var(--warn-bg);color:var(--warn-ink);font:600 13.5px var(--mono)}
+.modal-alert-box.crit{border-color:var(--crit-bd);background:var(--crit-bg);color:var(--crit-ink)}
+.modal-alert-box.info{border-color:var(--info-bd);background:var(--info-bg);color:var(--info-ink)}
+.modal-sec-lbl{font:700 12px var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:5px}
+.modal-steps{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:14.5px;color:var(--text)}
+.cmd-block{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);font:13px/1.45 var(--mono);color:var(--text);overflow-x:auto}
+.cmd-block code{white-space:pre-wrap;word-break:break-all;flex:1}
+.modal-ft{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;border-top:1px solid var(--border);background:var(--surface-2)}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:14px}
 @media(max-width:1060px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:600px){.kpis{grid-template-columns:1fr}}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:13px 15px}
-.kpi-title{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}
-.kpi-val{font:700 24px/1.15 var(--mono);margin-bottom:6px}
-.kpi-sub{font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 10px}
-.section{background:var(--surface);border:1px solid var(--border);border-radius:10px;margin-bottom:14px;overflow:hidden}
-.section-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);background:var(--surface-2)}
-.section-hd h2{margin:0;font-size:14.5px;font-weight:700;display:flex;align-items:center;gap:8px}
-.filters{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
-.seg button{border:0;border-right:1px solid var(--border);border-radius:0;padding:4px 10px;background:transparent;color:var(--muted);font-weight:600}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:15px 17px;box-shadow:var(--shadow-1)}
+.kpi-title{font-size:12.5px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin-bottom:7px;display:flex;justify-content:space-between;align-items:center}
+.kpi-val{font:700 27px/1.15 var(--mono);color:var(--text);margin-bottom:7px}
+.kpi-sub{font-size:13.5px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 12px}
+.section{background:var(--surface);border:1px solid var(--border);border-radius:12px;margin-bottom:14px;overflow:hidden;box-shadow:var(--shadow-1)}
+.section-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:13px 18px;border-bottom:1px solid var(--border);background:var(--surface-3)}
+.section-hd h2{margin:0;font-size:16.5px;font-weight:700;letter-spacing:-.01em;color:var(--accent);display:flex;align-items:center;gap:8px}
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:7px}
+.seg{display:inline-flex;border:1px solid var(--border-strong);border-radius:8px;overflow:hidden;background:var(--field-bg)}
+.seg button{border:0;border-right:1px solid var(--border);border-radius:0;padding:5px 11px;background:transparent;color:var(--muted);font-weight:600}
+.seg button:hover{color:var(--text);background:var(--surface-2)}
 .seg button:last-child{border-right:0}
-.seg button.active{background:var(--info-bg);color:var(--info)}
-.nodes-grid{display:grid;grid-template-columns:1fr;gap:10px;padding:12px 14px}
-.node-card{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.seg button.active{background:var(--accent);color:var(--text-on-accent)}
+.seg button.active:hover{background:var(--accent-hover);color:var(--text-on-accent)}
+.nodes-grid{display:grid;grid-template-columns:1fr;gap:12px;padding:14px 16px}
+.node-card{background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden;box-shadow:var(--shadow-1)}
 .node-card.issue{border-color:var(--deg-bd)}
 .node-card.crit{border-color:var(--crit-bd)}
-.node-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:10px 13px;border-bottom:1px solid var(--border-soft)}
-.node-id{font:700 14px var(--mono);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.node-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font:12px var(--mono);color:var(--muted)}
-.node-flags{display:flex;flex-wrap:wrap;gap:5px;padding:6px 13px;border-bottom:1px solid var(--border-soft);background:rgba(245,158,11,.05)}
+.node-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:11px 14px;border-bottom:1px solid var(--border);background:var(--surface-3)}
+.node-id{font:700 15.5px var(--mono);display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.node-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font:13px var(--mono);color:var(--muted)}
+.node-flags{display:flex;flex-wrap:wrap;gap:5px;padding:7px 14px;border-bottom:1px solid var(--border-soft);background:var(--warn-bg)}
 .tbl-wrap{width:100%;overflow-x:auto}
-table{width:100%;border-collapse:collapse;font-size:12.5px}
-th{text-align:left;font:600 11px/1.3 var(--mono);text-transform:uppercase;letter-spacing:.45px;color:var(--muted);padding:7px 11px;border-bottom:1px solid var(--border);white-space:nowrap}
-td{padding:7px 11px;border-bottom:1px solid var(--border-soft);vertical-align:middle}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{text-align:left;font:700 12px/1.3 var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding:9px 13px;border-bottom:2px solid var(--border);background:var(--surface-2);white-space:nowrap}
+td{padding:9px 13px;border-bottom:1px solid var(--border-soft);vertical-align:middle}
+tbody tr:hover td{background:var(--row-hover)}
 tr:last-child td{border-bottom:0}
 .mono{font-family:var(--mono)}
 .muted{color:var(--muted)}
 .dim{color:var(--dim)}
 .bar-cell{min-width:138px}
 .bar-row{display:flex;align-items:center;gap:8px}
-.bar-track{flex:1;height:7px;border-radius:999px;background:var(--border-soft);overflow:hidden;min-width:60px}
+.bar-track{flex:1;height:8px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border-soft);overflow:hidden;min-width:60px}
 .bar-fill{height:100%;border-radius:999px;background:var(--ok);transition:width .25s ease}
 .bar-fill.warn{background:var(--warn)}
 .bar-fill.move{background:var(--deg)}
 .bar-fill.full{background:var(--crit)}
-.bar-pct{font:600 11.5px var(--mono);min-width:34px;text-align:right}
-.bar-sub{font:11px var(--mono);color:var(--dim);margin-top:2px}
+.bar-pct{font:600 12.5px var(--mono);min-width:38px;text-align:right}
+.bar-sub{font:12px var(--mono);color:var(--dim);margin-top:2px}
 .stripe-list,.rep-list{display:flex;flex-wrap:wrap;gap:4px}
-.sp{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font:600 11px var(--mono);border:1px solid var(--border);background:var(--surface)}
-.sp-ok{color:var(--ok);border-color:var(--ok-bd);background:var(--ok-bg)}
-.sp-fill{color:var(--warn);border-color:var(--warn-bd);background:var(--warn-bg)}
-.sp-out{color:var(--crit);border-color:var(--crit-bd);background:var(--crit-bg)}
-.sp-ldr{color:var(--info);border-color:var(--info-bd);background:var(--info-bg)}
-.empty{padding:22px;text-align:center;color:var(--muted);font-size:13px}
-.footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px;font:12px var(--mono);color:var(--muted)}
+.sp{display:inline-flex;align-items:center;padding:2px 7px;border-radius:4px;font:600 12px var(--mono);border:1px solid var(--border);background:var(--surface-2)}
+.sp-ok{color:var(--ok-ink);border-color:var(--ok-bd);background:var(--ok-bg)}
+.sp-fill{color:var(--warn-ink);border-color:var(--warn-bd);background:var(--warn-bg)}
+.sp-out{color:var(--crit-ink);border-color:var(--crit-bd);background:var(--crit-bg)}
+.sp-ldr{color:var(--info-ink);border-color:var(--info-bd);background:var(--info-bg)}
+.empty{padding:24px;text-align:center;color:var(--muted);font-size:14.5px}
+.footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:11px 16px;background:var(--surface);border:1px solid var(--border);border-radius:12px;font:13px var(--mono);color:var(--muted);box-shadow:var(--shadow-1)}
 .settings-kv{display:flex;flex-wrap:wrap;gap:6px 14px}
 .stale-body{opacity:.65}
-.io-summary{display:flex;flex-wrap:wrap;gap:6px 10px;padding:10px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface)}
-.io-charts-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:12px 14px;border-bottom:1px solid var(--border-soft)}
+.io-summary{display:flex;flex-wrap:wrap;gap:6px 10px;padding:11px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface)}
+.io-charts-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:14px 16px;border-bottom:1px solid var(--border-soft)}
 @media(max-width:1120px){.io-charts-grid{grid-template-columns:1fr}}
-.io-chart-card{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;position:relative}
+.io-chart-card{background:var(--chart-bg);border:1px solid var(--border);border-radius:10px;padding:11px 13px;position:relative;display:flex;flex-direction:column}
 .io-chart-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap}
-.io-chart-title{font:700 12px var(--mono);text-transform:uppercase;letter-spacing:.45px;color:var(--muted)}
-.io-legend{display:flex;align-items:center;gap:10px;font:11.5px var(--mono);color:var(--muted)}
+.io-chart-title{font:700 13px var(--mono);text-transform:uppercase;letter-spacing:.45px;color:var(--accent)}
+.io-legend{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font:12.5px var(--mono);color:var(--muted)}
 .io-leg-item{display:inline-flex;align-items:center;gap:4px}
+.io-leg-btn{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--text);font:600 12.5px var(--mono);cursor:pointer;user-select:none;transition:opacity .12s ease,background .12s ease,border-color .12s ease}
+.io-leg-btn:hover{background:var(--surface);border-color:var(--border)}
+.io-leg-btn.off{opacity:.42;color:var(--muted);text-decoration:line-through}
 .io-dot{width:8px;height:8px;border-radius:50%;display:inline-block}
-.io-svg-wrap{width:100%;height:142px;position:relative}
+.io-svg-wrap{width:100%;height:190px;position:relative}
+#latChartLine{flex:1;min-height:228px;height:100%}
 .io-svg-wrap svg{width:100%;height:100%;display:block;overflow:visible}
-.io-tip{display:none;position:absolute;z-index:10;pointer-events:none;background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font:11.5px/1.4 var(--mono);color:var(--text);box-shadow:0 6px 18px rgba(0,0,0,.35);white-space:nowrap}
-.io-bars-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px 6px}
-.io-bars-hd h3{margin:0;font:700 12.5px var(--mono);text-transform:uppercase;letter-spacing:.45px;color:var(--muted)}
-.io-bars-list{padding:4px 14px 14px;display:flex;flex-direction:column;gap:7px}
-.io-bar-item{display:grid;grid-template-columns:220px 1fr 220px;align-items:center;gap:10px;font:12px var(--mono)}
+.io-tip{display:none;position:absolute;z-index:10;pointer-events:none;background:var(--surface);border:1px solid var(--border-strong);border-radius:8px;padding:6px 10px;font:12.5px/1.4 var(--mono);color:var(--text);box-shadow:var(--shadow-pop);white-space:nowrap}
+.io-bars-hd{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:11px 16px 6px}
+.io-bars-hd h3{margin:0;font:700 13.5px var(--mono);text-transform:uppercase;letter-spacing:.45px;color:var(--accent)}
+.io-bars-list{padding:4px 16px 14px;display:flex;flex-direction:column;gap:8px}
+.io-bar-item{display:grid;grid-template-columns:240px 1fr 240px;align-items:center;gap:10px;font:13px var(--mono)}
 @media(max-width:900px){.io-bar-item{grid-template-columns:1fr;gap:4px}}
 .io-bar-lbl{display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .io-bar-tracks{display:flex;flex-direction:column;gap:3px}
-.io-bar-tr{height:8px;border-radius:999px;background:var(--border-soft);overflow:hidden;display:flex}
+.io-bar-tr{height:9px;border-radius:999px;background:var(--surface-2);overflow:hidden;display:flex}
 .io-bar-seg{height:100%;transition:width .25s ease}
-.io-bar-val{text-align:right;color:var(--muted);white-space:nowrap;font-size:11.5px}
-.io-cell{font:11.5px/1.35 var(--mono);white-space:nowrap}
-.nav-bar{position:sticky;top:0;z-index:30;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:7px 12px;margin-bottom:14px;box-shadow:0 4px 14px rgba(0,0,0,.18)}
+.io-bar-val{text-align:right;color:var(--muted);white-space:nowrap;font-size:12.5px}
+.io-cell{font:12.5px/1.4 var(--mono);white-space:nowrap}
+.nav-bar{position:sticky;top:0;z-index:30;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:8px 14px;margin-bottom:14px;box-shadow:var(--shadow-1)}
 .nav-links{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.nav-btn{background:transparent;border:1px solid transparent;color:var(--muted);padding:4px 10px;border-radius:6px;font:600 12px var(--sans);cursor:pointer}
+.nav-btn{background:transparent;border:1px solid transparent;color:var(--muted);padding:6px 13px;border-radius:8px;font:600 14px var(--sans);cursor:pointer}
 .nav-btn:hover{color:var(--text);border-color:var(--border);background:var(--surface-2)}
-.nav-btn.active{background:var(--info-bg);border-color:var(--info-bd);color:var(--info)}
-.nav-quick{display:flex;align-items:center;gap:6px;font:11.5px var(--mono);color:var(--muted)}
-.topo-canvas{position:relative;width:100%;height:420px;background:radial-gradient(circle at 50% 40%,rgba(56,189,248,.05),transparent 65%),var(--bg);border-bottom:1px solid var(--border-soft);overflow:hidden;cursor:grab;user-select:none}
+.nav-btn.active{background:var(--accent);border-color:var(--accent);color:var(--text-on-accent)}
+.nav-btn.active:hover{background:var(--accent-hover);border-color:var(--accent-hover);color:var(--text-on-accent)}
+.nav-quick{display:flex;align-items:center;gap:6px;font:12.5px var(--mono);color:var(--muted)}
+.sec-hidden{display:none!important}
+.topo-canvas{position:relative;width:100%;height:900px;background:var(--chart-bg);border-bottom:1px solid var(--border);overflow:hidden;cursor:grab;user-select:none}
 .topo-canvas.dragging{cursor:grabbing}
 .topo-canvas svg{width:100%;height:100%;display:block}
 .topo-node{cursor:pointer}
-.topo-node:hover .tn-box{stroke:var(--accent);stroke-width:2.2}
-.topo-node.selected .tn-box{stroke:var(--info);stroke-width:2.6}
-.topo-dim{opacity:.24}
-.topo-legend{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:8px 14px;background:var(--surface-2);border-bottom:1px solid var(--border-soft);font:11.5px var(--mono);color:var(--muted)}
-.topo-leg-group{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
-.topo-line-sw{display:inline-block;width:18px;height:0;border-top:2.5px solid var(--info);vertical-align:middle;margin-right:4px}
+.topo-node:hover .tn-box{stroke:var(--accent);stroke-width:2.4}
+.topo-node.selected .tn-box{stroke:var(--accent);stroke-width:2.8}
+.topo-dim{opacity:.42}
+.topo-legend{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;padding:9px 16px;background:var(--surface-2);border-bottom:1px solid var(--border);font:12.5px var(--mono);color:var(--muted)}
+.topo-leg-group{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.topo-line-sw{display:inline-block;width:18px;height:0;border-top:2.5px solid var(--accent);vertical-align:middle;margin-right:5px}
+.topo-line-sw.raft{border-top-color:var(--raft)}
 .topo-line-sw.tcp{border-top-style:dashed;border-top-color:var(--muted)}
 .topo-line-sw.ec{border-top-color:var(--nvme)}
 .topo-line-sw.isr{border-top-color:var(--ok)}
-.topo-inspector{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--surface);font-size:12.5px}
+.topo-line-sw.warn{border-top-style:dashed;border-top-color:var(--warn)}
+.topo-line-sw.crit{border-top-style:dashed;border-top-color:var(--crit)}
+.topo-role-sw{display:inline-block;width:11px;height:11px;border-radius:3px;vertical-align:middle;margin-right:4px;border:1.5px solid transparent}
+.topo-inspector{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;background:var(--surface);font-size:13.5px}
 .topo-insp-info{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
 .topo-insp-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.rdma-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:11px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface)}
+.rdma-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:12px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface)}
 .rdma-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
-.lat-grid{display:grid;grid-template-columns:1.5fr 1fr;gap:12px;padding:12px 14px;border-bottom:1px solid var(--border-soft)}
+.lat-grid{display:grid;grid-template-columns:1.5fr 1fr;gap:12px;padding:14px 16px;border-bottom:1px solid var(--border-soft)}
 @media(max-width:1020px){.lat-grid{grid-template-columns:1fr}}
-.lat-mini-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.lat-mini-card{background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:9px 11px}
-.lat-mini-lbl{font:700 11px var(--mono);text-transform:uppercase;letter-spacing:.4px;color:var(--muted);margin-bottom:4px}
-.lat-mini-val{font:700 18px/1.2 var(--mono);margin-bottom:4px}
-.lat-mini-sub{font:11px var(--mono);color:var(--muted);display:flex;flex-wrap:wrap;gap:4px 8px}
-.kind-pills{display:flex;flex-wrap:wrap;gap:5px;padding:8px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface-2);font:11.5px var(--mono)}
-.node-card.hl{border-color:var(--info);box-shadow:0 0 0 2px var(--info-bg)}
-.btn-xs{padding:2px 7px;font:600 11px var(--mono);border-radius:5px}
+.lat-mini-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.lat-mini-card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px}
+.lat-mini-lbl{font:700 12px var(--mono);text-transform:uppercase;letter-spacing:.4px;color:var(--muted);margin-bottom:5px}
+.lat-mini-val{font:700 21px/1.2 var(--mono);color:var(--text);margin-bottom:5px}
+.lat-mini-sub{font:12px var(--mono);color:var(--muted);display:flex;flex-wrap:wrap;gap:4px 8px}
+.kind-pills{display:flex;flex-wrap:wrap;gap:6px;padding:9px 16px;border-bottom:1px solid var(--border-soft);background:var(--surface-2);font:12.5px var(--mono)}
+.node-card.hl{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.btn-xs{padding:3px 9px;font:600 12.5px var(--mono);border-radius:6px}
 </style>
 </head>
 <body>
@@ -200,19 +265,25 @@ tr:last-child td{border-bottom:0}
         <option value="0">Paused</option>
       </select>
       <button id="refreshBtn" type="button">Refresh</button>
-      <button id="themeBtn" type="button" title="Toggle light/dark theme">Theme</button>
+      <div id="themeToggle" class="seg" role="group" aria-label="Color theme">
+        <button type="button" data-theme-val="light" title="Switch to bright theme">Bright</button>
+        <button type="button" data-theme-val="dark" title="Switch to dark theme">Dark</button>
+      </div>
       <span id="updatedAt" class="stamp">--:--:--</span>
     </div>
   </header>
 
   <div id="errBanner" class="banner banner-crit" role="alert">
     <div><span class="banner-title">Poll error:</span><span id="errText"></span></div>
+    <button type="button" id="errResolveBtn" class="resolve-link">Resolve</button>
   </div>
   <div id="scopeBanner" class="banner banner-info">
     <div><span class="banner-title">Watcher gateway (self_only):</span><span>This node is not a Raft voter; remote nodes show committed metadata while live per-disk usage and heartbeat age are self-only. Open any voter gateway or coordinator for cluster-wide live disk telemetry.</span></div>
+    <button type="button" id="scopeResolveBtn" class="resolve-link">Resolve</button>
   </div>
-  <div id="warnBanner" class="banner banner-warn">
+  <div id="warnBanner" class="banner banner-warn banner-closable">
     <div><span class="banner-title" id="warnTitle">Active warnings</span></div>
+    <button type="button" id="warnCloseBtn" class="banner-close" title="Dismiss active alerts" aria-label="Dismiss active alerts">&times;</button>
     <div id="warnList" class="warnings-list"></div>
   </div>
 
@@ -266,6 +337,7 @@ tr:last-child td{border-bottom:0}
             <button type="button" data-mode="volume">Volume Map</button>
           </div>
           <select id="topoVolSel" aria-label="Select volume to map" style="display:none"></select>
+          <button type="button" id="topoRaftBtn" class="btn-active" title="Toggle Raft quorum voter links">Raft</button>
           <button type="button" id="topoLabelsBtn" class="btn-active" title="Toggle link latency labels">Labels</button>
           <div class="seg" aria-label="Zoom controls">
             <button type="button" id="topoZoomOut" title="Zoom out">&minus;</button>
@@ -278,12 +350,20 @@ tr:last-child td{border-bottom:0}
       <div id="topoLegend" class="topo-legend">
         <div class="topo-leg-group">
           <span><span class="topo-line-sw"></span>Peer link (from self)</span>
+          <span><span class="topo-line-sw raft"></span>Raft quorum (voters)</span>
           <span><span class="topo-line-sw tcp"></span>Peer link (no samples)</span>
           <span><span class="topo-line-sw isr"></span>Volume ISR replica</span>
           <span><span class="topo-line-sw ec"></span>EC stripe holder</span>
+          <span><span class="topo-line-sw warn"></span>Lagging / filling</span>
+          <span><span class="topo-line-sw crit"></span>Down / out</span>
         </div>
         <div class="topo-leg-group">
-          <span>Click any node to inspect &amp; navigate &middot; Drag to pan &middot; Scroll to zoom</span>
+          <span><span class="topo-role-sw" style="background:var(--role-coord-bg);border-color:var(--role-coord)"></span>Coordinator</span>
+          <span><span class="topo-role-sw" style="background:var(--role-comp-bg);border-color:var(--role-comp)"></span>Compute</span>
+          <span><span class="topo-role-sw" style="background:var(--role-comp-coord-bg);border-color:var(--role-comp-coord)"></span>Compute+Coord</span>
+          <span><span class="topo-role-sw" style="background:var(--role-both-bg);border-color:var(--role-both)"></span>Compute+Storage</span>
+          <span><span class="topo-role-sw" style="background:var(--role-all-bg);border-color:var(--role-all)"></span>All Roles</span>
+          <span><span class="topo-role-sw" style="background:var(--role-storage-bg);border-color:var(--role-storage)"></span>Storage</span>
         </div>
       </div>
       <div id="topoInspector" class="topo-inspector">
@@ -316,11 +396,11 @@ tr:last-child td{border-bottom:0}
         <div class="io-chart-card">
           <div class="io-chart-hd">
             <span class="io-chart-title">Cluster Latency Timeline (ms)</span>
-            <div class="io-legend">
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--info)"></span>Peer RTT max</span>
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--ok)"></span>Query p99</span>
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--warn)"></span>WAL sync p99</span>
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--nvme)"></span>Fwd/Chunk p99</span>
+            <div id="latLegend" class="io-legend" role="group" aria-label="Toggle latency series">
+              <button type="button" class="io-leg-btn" data-ser="rttMaxMs" aria-pressed="true" title="Toggle Peer RTT max"><span class="io-dot" style="background:var(--series-1)"></span>Peer RTT max</button>
+              <button type="button" class="io-leg-btn" data-ser="qP99Ms" aria-pressed="true" title="Toggle Query p99"><span class="io-dot" style="background:var(--series-3)"></span>Query p99</button>
+              <button type="button" class="io-leg-btn" data-ser="wP99Ms" aria-pressed="true" title="Toggle WAL sync p99"><span class="io-dot" style="background:var(--series-4)"></span>WAL sync p99</button>
+              <button type="button" class="io-leg-btn" data-ser="netP99Ms" aria-pressed="true" title="Toggle Fwd/Chunk p99"><span class="io-dot" style="background:var(--series-2)"></span>Fwd/Chunk p99</button>
             </div>
           </div>
           <div id="latChartLine" class="io-svg-wrap"></div>
@@ -379,8 +459,8 @@ tr:last-child td{border-bottom:0}
           <div class="io-chart-hd">
             <span class="io-chart-title">Bandwidth (MiB/s)</span>
             <div class="io-legend">
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--info)"></span>Read</span>
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--nvme)"></span>Write</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--series-1)"></span>Read</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--series-2)"></span>Write</span>
             </div>
           </div>
           <div id="ioChartBw" class="io-svg-wrap"></div>
@@ -389,9 +469,9 @@ tr:last-child td{border-bottom:0}
           <div class="io-chart-hd">
             <span class="io-chart-title">Operations (IOPS)</span>
             <div class="io-legend">
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--info)"></span>Read</span>
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--nvme)"></span>Write</span>
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--warn)"></span>Sync</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--series-1)"></span>Read</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--series-2)"></span>Write</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--series-4)"></span>Sync</span>
             </div>
           </div>
           <div id="ioChartIops" class="io-svg-wrap"></div>
@@ -400,9 +480,9 @@ tr:last-child td{border-bottom:0}
           <div class="io-chart-hd">
             <span class="io-chart-title">Avg Wait Latency</span>
             <div class="io-legend">
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--info)"></span>Read</span>
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--nvme)"></span>Write</span>
-              <span class="io-leg-item"><span class="io-dot" style="background:var(--warn)"></span>Sync</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--series-1)"></span>Read</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--series-2)"></span>Write</span>
+              <span class="io-leg-item"><span class="io-dot" style="background:var(--series-4)"></span>Sync</span>
             </div>
           </div>
           <div id="ioChartLat" class="io-svg-wrap"></div>
@@ -470,6 +550,20 @@ tr:last-child td{border-bottom:0}
   </footer>
 </div>
 
+<div id="resolveModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="resolveModalTitle">
+  <div class="modal-dialog">
+    <div class="modal-hd">
+      <h3 id="resolveModalTitle">Resolve Alert</h3>
+      <button type="button" id="resolveCloseX" class="btn-xs" aria-label="Close dialog">Close</button>
+    </div>
+    <div id="resolveModalBody" class="modal-body"></div>
+    <div class="modal-ft">
+      <div id="resolveModalActions" class="topo-insp-actions"></div>
+      <button type="button" id="resolveCloseBtn">Done</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
@@ -477,12 +571,15 @@ tr:last-child td{border-bottom:0}
     role: "all", issueOnly: false, query: "", data: null, timer: null, inflight: false,
     ioScope: "all", ioClass: "all", ioBarMetric: "bw",
     ioPrevTs: 0, ioPrevDisks: {}, ioDiskRates: {}, ioHistory: [], ioScopeKey: "all:all",
-    topoLayout: "role", topoMode: "peers", topoVol: "", topoVolOptsKey: "", topoLabels: true,
+    topoLayout: "role", topoMode: "peers", topoVol: "", topoVolOptsKey: "", topoLabels: true, topoRaft: true,
     topoSelected: 0, topoZoom: 1, topoPanX: 0, topoPanY: 0, topoDrag: null, topoJustDragged: false,
-    topoViewW: 1120, topoViewH: 410,
-    latBarMetric: "rtt", latHistory: [], prevQBuckets: null, prevWBuckets: null,
+    topoViewW: 1120, topoViewH: 900,
+    latBarMetric: "rtt", latHistory: [], latHidden: {}, prevQBuckets: null, prevWBuckets: null,
     latRecentQP99: null, latRecentWP99: null,
-    highlightNode: 0
+    highlightNode: 0,
+    activeSection: "overviewSection",
+    warnDismissedKey: "",
+    lastFocus: null
   };
   var IO_MAX_HIST = 60;
   var HIST_LE_MS = [0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000];
@@ -672,7 +769,13 @@ tr:last-child td{border-bottom:0}
       container.appendChild(el("div", "empty", "Collecting interval samples..."));
       return;
     }
-    var W = 420, H = 136, pL = 48, pR = 10, pT = 10, pB = 20;
+    if (!series.length){
+      container.appendChild(el("div", "empty", "All series hidden — click a legend item to show."));
+      return;
+    }
+    var W = Math.max(320, Math.round(container.clientWidth || 640));
+    var H = Math.max(140, Math.round(container.clientHeight || 152));
+    var pL = 58, pR = 12, pT = 12, pB = 22;
     var cw = W - pL - pR, ch = H - pT - pB;
     var maxV = 0;
     for (var i = 0; i < hist.length; i++)
@@ -681,11 +784,11 @@ tr:last-child td{border-bottom:0}
     if (maxV <= 0) maxV = 1;
     maxV *= 1.12;
 
-    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none" });
+    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, width: W, height: H });
     for (var g = 0; g <= 3; g++){
-      var gy = pT + ch - (ch * g / 3);
-      svg.appendChild(svgEl("line", { x1: pL, y1: gy, x2: W - pR, y2: gy, stroke: "var(--border)", "stroke-dasharray": g === 0 ? "none" : "2,3", "stroke-width": 1 }));
-      var lbl = svgEl("text", { x: pL - 5, y: gy + 3, "text-anchor": "end", fill: "var(--dim)", "font-size": 10, "font-family": "var(--mono)" });
+      var gy = Math.round(pT + ch - (ch * g / 3)) + 0.5;
+      svg.appendChild(svgEl("line", { x1: pL, y1: gy, x2: W - pR, y2: gy, stroke: "var(--border)", "stroke-dasharray": g === 0 ? "none" : "2,3", "stroke-width": 1, "shape-rendering": "crispEdges" }));
+      var lbl = svgEl("text", { x: pL - 7, y: Math.round(gy) + 4, "text-anchor": "end", fill: "var(--dim)", "font-size": 11.5, "font-family": "var(--mono)" });
       lbl.textContent = yFmt(maxV * g / 3);
       svg.appendChild(lbl);
     }
@@ -705,17 +808,19 @@ tr:last-child td{border-bottom:0}
         svg.appendChild(svgEl("polygon", { points: aPts, fill: ser.color, opacity: 0.14 }));
       }
       if (n >= 2){
-        svg.appendChild(svgEl("polyline", { points: pts.join(" "), fill: "none", stroke: ser.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+        var plAttrs = { points: pts.join(" "), fill: "none", stroke: ser.color, "stroke-width": 2.2, "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" };
+        if (ser.dash) plAttrs["stroke-dasharray"] = ser.dash;
+        svg.appendChild(svgEl("polyline", plAttrs));
       } else {
         svg.appendChild(svgEl("circle", { cx: xAt(0), cy: yAt(hist[0][ser.key] || 0), r: 3.2, fill: ser.color }));
       }
     }
     if (n >= 1){
-      var t0 = svgEl("text", { x: pL, y: H - 4, fill: "var(--dim)", "font-size": 9.5, "font-family": "var(--mono)" });
+      var t0 = svgEl("text", { x: pL, y: H - 4, fill: "var(--dim)", "font-size": 11, "font-family": "var(--mono)" });
       t0.textContent = hist[0].ts;
       svg.appendChild(t0);
       if (n >= 2){
-        var t1 = svgEl("text", { x: W - pR, y: H - 4, "text-anchor": "end", fill: "var(--dim)", "font-size": 9.5, "font-family": "var(--mono)" });
+        var t1 = svgEl("text", { x: W - pR, y: H - 4, "text-anchor": "end", fill: "var(--dim)", "font-size": 11, "font-family": "var(--mono)" });
         t1.textContent = hist[n - 1].ts;
         svg.appendChild(t1);
       }
@@ -808,20 +913,20 @@ tr:last-child td{border-bottom:0}
                       "Active R/W: " + agg.actR + "/" + agg.actW + " · Queued R/W: " + agg.queR + "/" + agg.queW));
 
     renderLineChart($("ioChartBw"), state.ioHistory,
-      [{ key: "rMib", label: "R", color: "var(--info)", fill: true },
-       { key: "wMib", label: "W", color: "var(--nvme)", fill: true }],
+      [{ key: "rMib", label: "R", color: "var(--series-1)", fill: true },
+       { key: "wMib", label: "W", color: "var(--series-2)", fill: true }],
       function(v){ return v >= 100 ? v.toFixed(0) + "M" : v >= 1 ? v.toFixed(1) + "M" : (v * 1024).toFixed(0) + "K"; });
 
     renderLineChart($("ioChartIops"), state.ioHistory,
-      [{ key: "rOps", label: "R", color: "var(--info)", fill: true },
-       { key: "wOps", label: "W", color: "var(--nvme)", fill: true },
-       { key: "sOps", label: "S", color: "var(--warn)", fill: false }],
+      [{ key: "rOps", label: "R", color: "var(--series-1)", fill: true },
+       { key: "wOps", label: "W", color: "var(--series-2)", fill: true },
+       { key: "sOps", label: "S", color: "var(--series-4)", fill: false }],
       function(v){ return fmtOps(v); });
 
     renderLineChart($("ioChartLat"), state.ioHistory,
-      [{ key: "rWaitUs", label: "R", color: "var(--info)", fill: false },
-       { key: "wWaitUs", label: "W", color: "var(--nvme)", fill: false },
-       { key: "sWaitUs", label: "S", color: "var(--warn)", fill: false }],
+      [{ key: "rWaitUs", label: "R", color: "var(--series-1)", fill: false },
+       { key: "wWaitUs", label: "W", color: "var(--series-2)", fill: false },
+       { key: "sWaitUs", label: "S", color: "var(--series-4)", fill: false }],
       function(v){ return fmtWaitUs(v); });
 
     /* Per-Disk horizontal bar chart */
@@ -1083,12 +1188,16 @@ tr:last-child td{border-bottom:0}
       ks.appendChild(el("span", cls, kn + ": " + kv.rdma + "R/" + kv.tcp + "T"));
     }
 
-    drawLineChart($("latChartLine"), state.latHistory, [
-      { key: "rttMaxMs", label: "Peer RTT max", color: "var(--info)", fill: true },
-      { key: "qP99Ms", label: "Query p99", color: "var(--ok)", fill: false },
-      { key: "wP99Ms", label: "WAL sync p99", color: "var(--warn)", fill: false },
-      { key: "netP99Ms", label: "Fwd/Chunk p99", color: "var(--nvme)", fill: false }
-    ], fmtMs);
+    var latSeriesAll = [
+      { key: "rttMaxMs", label: "Peer RTT max", color: "var(--series-1)", fill: true },
+      { key: "qP99Ms", label: "Query p99", color: "var(--series-3)", fill: false },
+      { key: "wP99Ms", label: "WAL sync p99", color: "var(--series-4)", fill: false, dash: "6,4" },
+      { key: "netP99Ms", label: "Fwd/Chunk p99", color: "var(--series-2)", fill: false }
+    ];
+    var latSeriesVis = [];
+    for (var si = 0; si < latSeriesAll.length; si++)
+      if (!state.latHidden[latSeriesAll[si].key]) latSeriesVis.push(latSeriesAll[si]);
+    renderLineChart($("latChartLine"), state.latHistory, latSeriesVis, fmtMs);
 
     var peers = lat.peers || [];
     var rttVals = [], fwdMaxUs = 0, chkMaxMs = 0, fwdSeen = false, chkSeen = false;
@@ -1128,11 +1237,11 @@ tr:last-child td{border-bottom:0}
     clear(bw);
     var scored = [];
     for (var i = 0; i < peers.length; i++){
-      var p = peers[i], v = null, txt = "--", col = "var(--info)";
-      if (m === "rtt" && p.rtt_us !== null && p.rtt_us !== undefined){ v = Number(p.rtt_us); txt = fmtWaitUs(v); col = v > 5000 ? "var(--warn)" : "var(--info)"; }
-      else if (m === "fwd" && p.fwd_p99_us !== null && p.fwd_p99_us !== undefined){ v = Number(p.fwd_p99_us); txt = "p50 " + fmtWaitUs(p.fwd_p50_us) + " · p99 " + fmtWaitUs(v); col = "var(--ok)"; }
-      else if (m === "chunk" && p.chunk_p99_ms !== null && p.chunk_p99_ms !== undefined){ v = Number(p.chunk_p99_ms); txt = fmtMs(v) + " (hedge " + p.chunk_hedge_ms + "ms)"; col = p.chunk_read_avoid ? "var(--crit)" : "var(--nvme)"; }
-      else if (m === "skew" && p.offset_us !== null && p.offset_us !== undefined){ v = Math.abs(Number(p.offset_us)); txt = fmtSignedUs(p.offset_us); col = v > 50000 ? "var(--warn)" : "var(--accent)"; }
+      var p = peers[i], v = null, txt = "--", col = "var(--bar-blue)";
+      if (m === "rtt" && p.rtt_us !== null && p.rtt_us !== undefined){ v = Number(p.rtt_us); txt = fmtWaitUs(v); col = v > 5000 ? "var(--warn)" : "var(--bar-blue)"; }
+      else if (m === "fwd" && p.fwd_p99_us !== null && p.fwd_p99_us !== undefined){ v = Number(p.fwd_p99_us); txt = "p50 " + fmtWaitUs(p.fwd_p50_us) + " · p99 " + fmtWaitUs(v); col = "var(--bar-blue)"; }
+      else if (m === "chunk" && p.chunk_p99_ms !== null && p.chunk_p99_ms !== undefined){ v = Number(p.chunk_p99_ms); txt = fmtMs(v) + " (hedge " + p.chunk_hedge_ms + "ms)"; col = p.chunk_read_avoid ? "var(--crit)" : "var(--bar-blue)"; }
+      else if (m === "skew" && p.offset_us !== null && p.offset_us !== undefined){ v = Math.abs(Number(p.offset_us)); txt = fmtSignedUs(p.offset_us); col = v > 50000 ? "var(--warn)" : "var(--bar-blue)"; }
       if (v !== null) scored.push({ peer: p.peer, val: v, txt: txt, col: col });
     }
     scored.sort(function(a, b){ return b.val - a.val; });
@@ -1197,11 +1306,24 @@ tr:last-child td{border-bottom:0}
     }
   }
 
-  function jumpToSection(id){
-    var sec = $(id);
-    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+  var navSecIds = ["overviewSection", "topoSection", "latencySection", "iostatSection", "nodesSection", "volumesSection"];
+  function showSection(id){
+    if (navSecIds.indexOf(id) < 0) id = navSecIds[0];
+    state.activeSection = id;
+    for (var i = 0; i < navSecIds.length; i++){
+      var elSec = $(navSecIds[i]);
+      if (elSec) elSec.classList.toggle("sec-hidden", navSecIds[i] !== id);
+    }
     var bs = $("sectionNav").querySelectorAll(".nav-btn");
     for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i].getAttribute("data-target") === id);
+    /* Re-render chart tabs after unhiding so SVG charts measure exact 1:1 CSS pixel dimensions */
+    if (state.data){
+      if (id === "latencySection") renderLatencyAndRdma(state.data);
+      else if (id === "iostatSection") renderIostat(state.data.nodes || []);
+    }
+  }
+  function jumpToSection(id){
+    showSection(id);
   }
   function jumpToNodeCard(nid){
     state.highlightNode = nid;
@@ -1212,9 +1334,9 @@ tr:last-child td{border-bottom:0}
     var sb = $("stateFilter").querySelectorAll("button");
     for (var i = 0; i < sb.length; i++) sb[i].classList.toggle("active", sb[i].getAttribute("data-state") === "all");
     if (state.data) renderNodes(state.data.nodes || [], state.data.cluster || {}, (state.data.cluster && state.data.cluster.settings) || {young_warn_pct:75,young_move_pct:80,young_high_pct:90});
+    showSection("nodesSection");
     var card = document.getElementById("node-card-" + nid);
-    if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
-    else jumpToSection("nodesSection");
+    if (card && card.scrollIntoView) card.scrollIntoView({ behavior: "smooth", block: "center" });
   }
   function selectTopoNode(nid, scrollToTopo){
     state.topoSelected = (state.topoSelected === nid && !scrollToTopo) ? 0 : nid;
@@ -1228,6 +1350,18 @@ tr:last-child td{border-bottom:0}
     for (var i = 0; i < mb.length; i++) mb[i].classList.toggle("active", mb[i].getAttribute("data-mode") === "volume");
     if (state.data) renderTopology(state.data);
     jumpToSection("topoSection");
+  }
+  function nodeRoleStyle(n){
+    var r = String((n && n.role) || "");
+    var isCoord = !!(n && (n.voter || r === "coordinator" || r === "witness" || r.indexOf("coordinator") >= 0));
+    var hasComp = r === "both" || r === "compute" || r.indexOf("compute") >= 0;
+    var hasSto = r === "both" || r === "storage" || r.indexOf("storage") >= 0;
+    if (hasComp && hasSto && isCoord) return { fg: "var(--role-all)", bg: "var(--role-all-bg)", lbl: "all roles" };
+    if (hasComp && hasSto) return { fg: "var(--role-both)", bg: "var(--role-both-bg)", lbl: "compute+storage" };
+    if (hasComp && isCoord) return { fg: "var(--role-comp-coord)", bg: "var(--role-comp-coord-bg)", lbl: "compute+coord" };
+    if (hasComp) return { fg: "var(--role-comp)", bg: "var(--role-comp-bg)", lbl: "compute" };
+    if (hasSto) return { fg: "var(--role-storage)", bg: "var(--role-storage-bg)", lbl: "storage" };
+    return { fg: "var(--role-coord)", bg: "var(--role-coord-bg)", lbl: r || "coordinator" };
   }
   function nodeStrokeColor(n){
     if (n.state === "down" || n.failstop) return "var(--crit)";
@@ -1273,17 +1407,17 @@ tr:last-child td{border-bottom:0}
       return;
     }
 
-    var nw = nodes.length > 16 ? 112 : nodes.length > 10 ? 128 : 148;
-    var nh = nodes.length > 16 ? 54 : nodes.length > 10 ? 60 : 68;
-    var W = 1120, H = 410;
+    var nw = nodes.length > 16 ? 124 : nodes.length > 10 ? 148 : 176;
+    var nh = nodes.length > 16 ? 60 : nodes.length > 10 ? 68 : 78;
+    var W = 1120, H = 900;
     var pos = {}, groups = [];
     if (state.topoLayout === "ring"){
       var needC = nodes.length * (nw + 24);
-      var minR = Math.max(150, needC / (2 * Math.PI));
-      var rx = Math.max(240, Math.min(760, minR * 1.22));
-      var ry = Math.max(145, Math.min(460, minR * 0.82));
+      var minR = Math.max(250, needC / (2 * Math.PI));
+      var rx = Math.max(320, Math.min(760, minR * 1.24));
+      var ry = Math.max(320, Math.min(640, minR * 1.1));
       W = Math.max(1120, Math.ceil(rx * 2 + nw + 80));
-      H = Math.max(410, Math.ceil(ry * 2 + nh + 80));
+      H = Math.max(900, Math.ceil(ry * 2 + nh + 80));
       var cx = W / 2, cy = H / 2;
       for (var i = 0; i < nodes.length; i++){
         var ang = -Math.PI / 2 + (2 * Math.PI * i / nodes.length);
@@ -1307,7 +1441,7 @@ tr:last-child td{border-bottom:0}
         var rowsR = Math.ceil(byRack[rNames[ri]].length / colsR);
         if (rowsR > maxRows) maxRows = rowsR;
       }
-      H = Math.max(410, 76 + maxRows * (nh + 26) + 28);
+      H = Math.max(900, 76 + maxRows * (nh + 28) + 32);
       for (var ri = 0; ri < rNames.length; ri++){
         var rk = rNames[ri], list = byRack[rk];
         var gx = padX + ri * (colW + gapX);
@@ -1336,18 +1470,18 @@ tr:last-child td{border-bottom:0}
       var tierHeights = [], totalH = 24;
       for (var ti = 0; ti < activeTiers.length; ti++){
         var subR = Math.ceil(activeTiers[ti].list.length / perRowCap);
-        var th = Math.max(108, 38 + subR * (nh + 24));
+        var th = Math.max(215, 52 + subR * (nh + 32));
         tierHeights.push(th);
-        totalH += th + 10;
+        totalH += th + 14;
       }
-      H = Math.max(410, totalH);
-      var scaleH = H > totalH ? ((H - 24 - 10 * activeTiers.length) / Math.max(1, totalH - 24 - 10 * activeTiers.length)) : 1;
+      H = Math.max(900, totalH);
+      var scaleH = H > totalH ? ((H - 24 - 14 * activeTiers.length) / Math.max(1, totalH - 24 - 14 * activeTiers.length)) : 1;
       var curY = 14;
       for (var ti = 0; ti < activeTiers.length; ti++){
         var list = activeTiers[ti].list;
         var rowH = tierHeights[ti] * scaleH;
         var gy = curY;
-        curY += rowH + 10;
+        curY += rowH + 14;
         groups.push({ x: 18, y: gy, w: W - 36, h: rowH, title: activeTiers[ti].title + " (" + list.length + ")" });
         var perRow = Math.min(list.length, perRowCap);
         var subRows = Math.ceil(list.length / perRow);
@@ -1364,18 +1498,56 @@ tr:last-child td{border-bottom:0}
     state.topoViewH = H;
 
     var edges = [];
+    var pairKey = function(a, b){ return a < b ? (a + ":" + b) : (b + ":" + a); };
+    var byPair = {};
+    function pushEdge(e){
+      var pk = pairKey(e.a, e.b);
+      if (!byPair[pk]) byPair[pk] = [];
+      byPair[pk].push(e);
+      edges.push(e);
+    }
+
+    function nodeIostatSummary(n){
+      var ds = (n && n.disks) || [];
+      var has = false, live = false, iops = 0, dOps = 0, dWait = 0, cumOps = 0, cumWait = 0;
+      for (var j = 0; j < ds.length; j++){
+        var r = state.ioDiskRates[diskKey(n.id, ds[j].store_id)];
+        if (!r) continue;
+        has = true;
+        if (r.live){
+          live = true;
+          iops += (r.rOps || 0) + (r.wOps || 0) + (r.sOps || 0);
+          dOps += (r.dRo || 0) + (r.dWo || 0) + (r.dSo || 0);
+          dWait += (r.dRw || 0) + (r.dWw || 0) + (r.dSw || 0);
+        }
+        var c = r.cum || {};
+        cumOps += (c.read_ops || 0) + (c.write_ops || 0) + (c.sync_ops || 0);
+        cumWait += (c.read_wait_ns || 0) + (c.write_wait_ns || 0) + (c.sync_wait_ns || 0);
+      }
+      var waitUs = dOps > 0 ? (dWait / dOps) / 1000.0 : (cumOps > 0 ? (cumWait / cumOps) / 1000.0 : 0);
+      return { has: has, live: live, iops: iops, cumOps: cumOps, waitUs: waitUs };
+    }
+    var nodeById = {};
+    for (var i = 0; i < nodes.length; i++) nodeById[nodes[i].id] = nodes[i];
+
     if (state.topoMode === "volume" && activeVol){
       var ldr = activeVol.leader;
       for (var r = 0; r < (activeVol.rep || []).length; r++){
         var rp = activeVol.rep[r];
         if (ldr && rp.node !== ldr && pos[ldr] && pos[rp.node]){
-          edges.push({ a: ldr, b: rp.node, kind: rp.in_isr ? "isr" : "warn", label: rp.learner ? "learner" : (rp.in_isr ? "ISR" : "lag") });
+          pushEdge({ a: ldr, b: rp.node, kind: rp.in_isr ? "isr" : "warn", label: rp.learner ? "learner" : (rp.in_isr ? "ISR" : "lag") });
         }
       }
       for (var p = 0; p < (activeVol.stripe || []).length; p++){
         var sp = activeVol.stripe[p];
         if (ldr && sp.node !== ldr && pos[ldr] && pos[sp.node]){
-          edges.push({ a: ldr, b: sp.node, kind: sp.state === "filling" ? "warn" : "ec", label: "p" + sp.pos + (sp.state === "filling" ? " fill" : "") });
+          var sLbl = "p" + sp.pos + (sp.state === "filling" ? " fill" : "");
+          var sio = nodeIostatSummary(nodeById[sp.node]);
+          if (sio.has){
+            sLbl += " · " + (sio.live ? (fmtOps(sio.iops) + " IOPS") : (fmtOps(sio.cumOps) + " ops"));
+            if (sio.waitUs > 0) sLbl += " · " + fmtWaitUs(sio.waitUs);
+          }
+          pushEdge({ a: ldr, b: sp.node, kind: sp.state === "filling" ? "warn" : "ec", label: sLbl });
         }
       }
     } else {
@@ -1388,8 +1560,46 @@ tr:last-child td{border-bottom:0}
         if (pl && pl.rtt_us !== null && pl.rtt_us !== undefined) lbls.push("RTT " + fmtWaitUs(pl.rtt_us));
         if (pl && pl.fwd_p99_us !== null && pl.fwd_p99_us !== undefined) lbls.push("fwd " + fmtWaitUs(pl.fwd_p99_us));
         else if (pl && pl.chunk_p99_ms !== null && pl.chunk_p99_ms !== undefined) lbls.push("chk " + fmtMs(pl.chunk_p99_ms));
+        var isStorage = n.role === "storage" || n.role === "both" || (String(n.role || "").indexOf("storage") >= 0);
+        if (isStorage){
+          var ioS = nodeIostatSummary(n);
+          if (ioS.has){
+            lbls.push(ioS.live ? (fmtOps(ioS.iops) + " IOPS") : (fmtOps(ioS.cumOps) + " ops"));
+            if (ioS.waitUs > 0) lbls.push(fmtWaitUs(ioS.waitUs));
+          }
+        }
         var isDown = (n.state === "down" || n.state === "out");
-        edges.push({ a: selfId, b: n.id, kind: isDown ? "crit" : (lbls.length ? "peer" : "idle"), label: lbls.join(" · ") });
+        pushEdge({ a: selfId, b: n.id, kind: isDown ? "crit" : (lbls.length ? "peer" : "idle"), label: lbls.join(" · ") });
+      }
+    }
+
+    /* Raft consensus quorum edges connecting all voters (leader -> voter + voter <-> voter quorum chords) */
+    if (state.topoRaft){
+      var voters = [];
+      for (var i = 0; i < nodes.length; i++) if (nodes[i].voter && pos[nodes[i].id]) voters.push(nodes[i]);
+      var rldr = cl.raft_leader || 0;
+      for (var i = 0; i < voters.length; i++){
+        for (var j = i + 1; j < voters.length; j++){
+          var u = voters[i], v = voters[j];
+          var isLdrEdge = (rldr && (u.id === rldr || v.id === rldr));
+          var a = (isLdrEdge && v.id === rldr) ? v.id : u.id;
+          var b = (a === u.id) ? v.id : u.id;
+          var pk = pairKey(a, b);
+          var existing = byPair[pk];
+          var downV = (u.state === "down" || u.state === "out" || v.state === "down" || v.state === "out");
+          if (state.topoMode === "peers" && existing && existing.length === 1 && !downV){
+            /* Merge Raft badge onto the existing peer latency edge so the pair has one clean, non-overlapping arc */
+            var ex = existing[0];
+            if (isLdrEdge){
+              ex.kind = "raft";
+              ex.label = ex.label ? ("Raft · " + ex.label) : "Raft";
+            }
+          } else if (isLdrEdge){
+            pushEdge({ a: a, b: b, kind: downV ? "crit" : "raft", label: "Raft" });
+          } else {
+            pushEdge({ a: a, b: b, kind: downV ? "crit" : "raft-mesh", label: "" });
+          }
+        }
       }
     }
 
@@ -1405,11 +1615,12 @@ tr:last-child td{border-bottom:0}
     var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H });
     var defs = svgEl("defs");
     function addMarker(id, color){
-      var m = svgEl("marker", { id: id, viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" });
+      var m = svgEl("marker", { id: id, viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6.5, markerHeight: 6.5, orient: "auto-start-reverse" });
       m.appendChild(svgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: color }));
       defs.appendChild(m);
     }
-    addMarker("mk-rdma", "var(--info)");
+    addMarker("mk-peer", "var(--accent)");
+    addMarker("mk-raft", "var(--raft)");
     addMarker("mk-tcp", "var(--muted)");
     addMarker("mk-isr", "var(--ok)");
     addMarker("mk-ec", "var(--nvme)");
@@ -1421,40 +1632,178 @@ tr:last-child td{border-bottom:0}
 
     for (var gi = 0; gi < groups.length; gi++){
       var g = groups[gi];
-      vp.appendChild(svgEl("rect", { x: g.x, y: g.y, width: g.w, height: g.h, rx: 10, fill: "var(--surface)", opacity: 0.45, stroke: "var(--border)", "stroke-dasharray": "4,4" }));
-      var gt = svgEl("text", { x: g.x + 12, y: g.y + 18, fill: "var(--muted)", "font-size": 11, "font-weight": 700, "font-family": "var(--mono)" });
+      vp.appendChild(svgEl("rect", { x: g.x, y: g.y, width: g.w, height: g.h, rx: 10, fill: "var(--surface-2)", opacity: 0.72, stroke: "var(--border)", "stroke-dasharray": "4,4" }));
+      var gt = svgEl("text", { x: g.x + 12, y: g.y + 20, fill: "var(--muted)", "font-size": 12.5, "font-weight": 700, "font-family": "var(--mono)" });
       gt.textContent = g.title;
       vp.appendChild(gt);
     }
 
-    /* Draw edges */
+    /* Geometry helpers: exact rectangle-border clipping and obstacle-avoiding Bezier routing */
+    function clipToBox(cx, cy, tx, ty, hw, hh){
+      var dx = tx - cx, dy = ty - cy;
+      if (Math.abs(dx) < 1e-3 && Math.abs(dy) < 1e-3) return { x: cx, y: cy };
+      var sx = Math.abs(dx) > 1e-6 ? hw / Math.abs(dx) : 1e9;
+      var sy = Math.abs(dy) > 1e-6 ? hh / Math.abs(dy) : 1e9;
+      var t = Math.min(sx, sy);
+      return { x: cx + dx * t, y: cy + dy * t };
+    }
+    function curveObstacleHits(x1, y1, cx, cy, x2, y2, skipA, skipB){
+      var hits = 0, padX = nw / 2 + 12, padY = nh / 2 + 12;
+      for (var k = 0; k < nodes.length; k++){
+        var nid = nodes[k].id;
+        if (nid === skipA || nid === skipB) continue;
+        var pn = pos[nid];
+        if (!pn) continue;
+        for (var s = 1; s <= 7; s++){
+          var t = s / 8, it = 1 - t;
+          var bx = it * it * x1 + 2 * it * t * cx + t * t * x2;
+          var by = it * it * y1 + 2 * it * t * cy + t * t * y2;
+          if (Math.abs(bx - pn.x) < padX && Math.abs(by - pn.y) < padY){ hits++; break; }
+        }
+      }
+      return hits;
+    }
+
+    var edgeLayer = svgEl("g", { class: "topo-edges" });
+    var nodeLayer = svgEl("g", { class: "topo-nodes" });
+    var labelLayer = svgEl("g", { class: "topo-labels" });
+    var labelItems = [];
+    var pairSeen = {};
+
+    /* Draw edge curves */
     for (var ei = 0; ei < edges.length; ei++){
       var e = edges[ei], pa = pos[e.a], pb = pos[e.b];
       if (!pa || !pb) continue;
       var dim = selId && !(e.a === selId || e.b === selId);
       var dx = pb.x - pa.x, dy = pb.y - pa.y, dist = Math.hypot(dx, dy) || 1;
       var ux = dx / dist, uy = dy / dist;
-      var x1 = pa.x + ux * (nw * 0.42), y1 = pa.y + uy * (nh * 0.42);
-      var x2 = pb.x - ux * (nw * 0.48), y2 = pb.y - uy * (nh * 0.48);
-      var mx = (x1 + x2) / 2 - uy * (e.kind === "ec" ? 18 : 0);
-      var my = (y1 + y2) / 2 + ux * (e.kind === "ec" ? 18 : 0);
-      var stroke = e.kind === "peer" ? "var(--info)" : e.kind === "isr" ? "var(--ok)" : e.kind === "ec" ? "var(--nvme)" : e.kind === "warn" ? "var(--warn)" : e.kind === "crit" ? "var(--crit)" : "var(--muted)";
-      var dash = (e.kind === "idle" || e.kind === "warn" || e.kind === "crit") ? "5,4" : "none";
-      var mk = "url(#mk-" + (e.kind === "peer" ? "rdma" : e.kind === "isr" ? "isr" : e.kind === "ec" ? "ec" : e.kind === "warn" ? "warn" : e.kind === "crit" ? "crit" : "tcp") + ")";
-      var eg = svgEl("g", dim ? { class: "topo-dim" } : {});
-      eg.appendChild(svgEl("path", {
-        d: "M " + x1.toFixed(1) + " " + y1.toFixed(1) + " Q " + mx.toFixed(1) + " " + my.toFixed(1) + " " + x2.toFixed(1) + " " + y2.toFixed(1),
-        fill: "none", stroke: stroke, "stroke-width": (e.kind === "peer" || e.kind === "isr") ? 2.2 : 1.7,
-        "stroke-dasharray": dash, "marker-end": mk, opacity: 0.85
-      }));
-      if (state.topoLabels && e.label){
-        var lw = Math.max(44, e.label.length * 6.2 + 10);
-        eg.appendChild(svgEl("rect", { x: (mx - lw / 2).toFixed(1), y: (my - 9).toFixed(1), width: lw.toFixed(1), height: 17, rx: 4, fill: "var(--surface)", stroke: "var(--border)", opacity: 0.92 }));
-        var lt = svgEl("text", { x: mx.toFixed(1), y: (my + 3).toFixed(1), "text-anchor": "middle", fill: "var(--text)", "font-size": 9.5, "font-family": "var(--mono)" });
-        lt.textContent = e.label;
-        eg.appendChild(lt);
+      var nx = -uy, ny = ux; /* unit normal */
+
+      var pk = pairKey(e.a, e.b);
+      var pIdx = pairSeen[pk] || 0;
+      pairSeen[pk] = pIdx + 1;
+      var pTotal = (byPair[pk] || []).length;
+
+      var sameRow = Math.abs(dy) < nh * 0.9;
+      var sameCol = Math.abs(dx) < nw * 0.9;
+      var cands;
+      if (pTotal > 1){
+        var sign = (pIdx % 2 === 0) ? -1 : 1;
+        var mag = 64 + Math.floor(pIdx / 2) * 44;
+        cands = [sign * mag, -sign * mag, sign * (mag + 52), -sign * (mag + 52)];
+      } else if (sameRow){
+        /* Bow same-row links generously so B(0.5) = off/2 clears node half-height (nh/2) + label + 22px gap */
+        var span = Math.abs(dx);
+        var baseBow = span > nw * 2.1 ? 196 : 148;
+        cands = [-baseBow, baseBow, -(baseBow + 48), baseBow + 48, -(baseBow + 92), baseBow + 92];
+      } else if (sameCol){
+        var spanY = Math.abs(dy);
+        var baseBowY = spanY > nh * 2.4 ? 140 : 96;
+        cands = [baseBowY, -baseBowY, baseBowY + 48, -(baseBowY + 48)];
+      } else {
+        var initOff = e.kind === "ec" ? 36 : (e.kind === "raft-mesh" ? -38 : 0);
+        cands = initOff ? [initOff, -initOff, initOff * 2.2, -initOff * 2.2, 0] : [0, -48, 48, -96, 96, -144, 144];
       }
-      vp.appendChild(eg);
+
+      var best = null;
+      for (var ci = 0; ci < cands.length; ci++){
+        var off = cands[ci];
+        var tcx = (pa.x + pb.x) / 2 + nx * off;
+        var tcy = (pa.y + pb.y) / 2 + ny * off;
+        var p1 = clipToBox(pa.x, pa.y, tcx, tcy, nw / 2 + 4, nh / 2 + 4);
+        var p2 = clipToBox(pb.x, pb.y, tcx, tcy, nw / 2 + 7, nh / 2 + 7);
+        var hits = curveObstacleHits(p1.x, p1.y, tcx, tcy, p2.x, p2.y, e.a, e.b);
+        var oob = (tcy < 18 || tcy > H - 18 || tcx < 18 || tcx > W - 18) ? 1 : 0;
+        var score = hits * 100 + oob * 15 + Math.abs(off) * 0.02;
+        if (!best || score < best.score){
+          best = { off: off, cx: tcx, cy: tcy, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, hits: hits, score: score };
+          if (hits === 0 && oob === 0) break;
+        }
+      }
+
+      var stroke = e.kind === "peer" ? "var(--accent)" : (e.kind === "raft" || e.kind === "raft-mesh") ? "var(--raft)" : e.kind === "isr" ? "var(--ok)" : e.kind === "ec" ? "var(--nvme)" : e.kind === "warn" ? "var(--warn)" : e.kind === "crit" ? "var(--crit)" : "var(--muted)";
+      var dash = (e.kind === "idle" || e.kind === "warn" || e.kind === "crit") ? "6,4" : e.kind === "raft-mesh" ? "3,4" : "none";
+      var mk = e.kind === "raft-mesh" ? "" : ("url(#mk-" + (e.kind === "peer" ? "peer" : e.kind === "raft" ? "raft" : e.kind === "isr" ? "isr" : e.kind === "ec" ? "ec" : e.kind === "warn" ? "warn" : e.kind === "crit" ? "crit" : "tcp") + ")");
+      var sw = (e.kind === "peer" || e.kind === "raft" || e.kind === "isr") ? 2.2 : e.kind === "raft-mesh" ? 1.5 : 1.7;
+      var eg = svgEl("g", dim ? { class: "topo-dim" } : {});
+      var pAttrs = {
+        d: "M " + best.x1.toFixed(1) + " " + best.y1.toFixed(1) + " Q " + best.cx.toFixed(1) + " " + best.cy.toFixed(1) + " " + best.x2.toFixed(1) + " " + best.y2.toFixed(1),
+        fill: "none", stroke: stroke, "stroke-width": sw, "stroke-dasharray": dash, opacity: e.kind === "raft-mesh" ? 0.65 : 0.88
+      };
+      if (mk) pAttrs["marker-end"] = mk;
+      eg.appendChild(svgEl("path", pAttrs));
+      edgeLayer.appendChild(eg);
+
+      if (state.topoLabels && e.label){
+        /* True quadratic Bezier midpoint B(0.5) */
+        var bx = 0.25 * best.x1 + 0.5 * best.cx + 0.25 * best.x2;
+        var by = 0.25 * best.y1 + 0.5 * best.cy + 0.25 * best.y2;
+        var lw = Math.max(54, e.label.length * 6.8 + 14);
+        labelItems.push({ ax: bx, ay: by, x: bx, y: by, w: lw, h: 21, text: e.label, dim: dim, stroke: stroke });
+      }
+    }
+
+    /* De-overlap edge labels with a strict >= 22px clearance gap from every node box and >= 10px between labels */
+    var NODE_GAP = 22, LBL_GAP = 10;
+    function labelClear(cx, cy, lw, lh, placed){
+      for (var ni = 0; ni < nodes.length; ni++){
+        var pn = pos[nodes[ni].id];
+        if (!pn) continue;
+        if (Math.abs(cx - pn.x) < (lw / 2 + nw / 2 + NODE_GAP) &&
+            Math.abs(cy - pn.y) < (lh / 2 + nh / 2 + NODE_GAP)) return false;
+      }
+      for (var pi = 0; pi < placed.length; pi++){
+        var M = placed[pi];
+        if (Math.abs(cx - M.x) < (lw / 2 + M.w / 2 + LBL_GAP) &&
+            Math.abs(cy - M.y) < (lh / 2 + M.h / 2 + LBL_GAP)) return false;
+      }
+      return true;
+    }
+    var placedLabels = [];
+    for (var li = 0; li < labelItems.length; li++){
+      var L = labelItems[li];
+      var minX = L.w / 2 + 10, maxX = W - L.w / 2 - 10;
+      var minY = L.h / 2 + 10, maxY = H - L.h / 2 - 10;
+      var sx = Math.max(minX, Math.min(maxX, L.ax));
+      var sy = Math.max(minY, Math.min(maxY, L.ay));
+      if (labelClear(sx, sy, L.w, L.h, placedLabels)){
+        L.x = sx; L.y = sy;
+      } else {
+        var bestP = null, bestD = 1e9;
+        var dense = nodes.length > 40;
+        var radii = dense ? [24, 56, 96] : [20, 38, 56, 76, 98, 124, 152, 184, 220];
+        var angSteps = dense ? 12 : 24;
+        for (var ri = 0; ri < radii.length && !bestP; ri++){
+          var rad = radii[ri];
+          for (var ai = 0; ai < angSteps; ai++){
+            var ang = (Math.PI * 2 * ai) / angSteps;
+            var tx = sx + Math.cos(ang) * rad;
+            var ty = sy + Math.sin(ang) * rad;
+            if (tx < minX || tx > maxX || ty < minY || ty > maxY) continue;
+            if (labelClear(tx, ty, L.w, L.h, placedLabels)){
+              var d2 = Math.hypot(tx - L.ax, ty - L.ay);
+              if (d2 < bestD){ bestD = d2; bestP = { x: tx, y: ty }; }
+            }
+          }
+        }
+        if (bestP){ L.x = bestP.x; L.y = bestP.y; }
+        else { L.x = sx; L.y = sy; }
+      }
+      placedLabels.push(L);
+    }
+
+    /* Draw edge labels on top layer */
+    for (var li = 0; li < labelItems.length; li++){
+      var L = labelItems[li];
+      var lg = svgEl("g", L.dim ? { class: "topo-dim" } : {});
+      if (Math.hypot(L.x - L.ax, L.y - L.ay) > 16){
+        lg.appendChild(svgEl("line", { x1: L.ax.toFixed(1), y1: L.ay.toFixed(1), x2: L.x.toFixed(1), y2: L.y.toFixed(1), stroke: L.stroke, "stroke-width": 1, "stroke-dasharray": "2,2", opacity: 0.6 }));
+      }
+      lg.appendChild(svgEl("rect", { x: (L.x - L.w / 2).toFixed(1), y: (L.y - L.h / 2).toFixed(1), width: L.w.toFixed(1), height: L.h, rx: 5, fill: "var(--surface)", stroke: L.stroke, "stroke-width": 1.1, opacity: 0.96 }));
+      var lt = svgEl("text", { x: L.x.toFixed(1), y: (L.y + 4).toFixed(1), "text-anchor": "middle", fill: "var(--text)", "font-size": 11, "font-weight": 600, "font-family": "var(--mono)" });
+      lt.textContent = L.text;
+      lg.appendChild(lt);
+      labelLayer.appendChild(lg);
     }
 
     /* Draw nodes */
@@ -1464,9 +1813,12 @@ tr:last-child td{border-bottom:0}
       var dim = selId && !connected[n.id];
       var ng = svgEl("g", { class: "topo-node" + (n.id === selId ? " selected" : "") + (dim ? " topo-dim" : ""), transform: "translate(" + (p.x - nw / 2).toFixed(1) + "," + (p.y - nh / 2).toFixed(1) + ")" });
       var stCol = nodeStrokeColor(n);
-      ng.appendChild(svgEl("rect", { class: "tn-box", x: 0, y: 0, width: nw, height: nh, rx: 9, fill: "var(--surface)", stroke: stCol, "stroke-width": n.id === cl.self_id ? 2.2 : 1.5 }));
-      ng.appendChild(svgEl("circle", { cx: 13, cy: 16, r: 4.5, fill: stCol }));
-      var idTxt = svgEl("text", { x: 24, y: 20, fill: "var(--text)", "font-size": 12.5, "font-weight": 700, "font-family": "var(--mono)" });
+      var rc = nodeRoleStyle(n);
+      var isFault = (n.state === "down" || n.failstop || n.state === "out" || n.state === "draining");
+      var boxStroke = isFault ? stCol : rc.fg;
+      ng.appendChild(svgEl("rect", { class: "tn-box", x: 0, y: 0, width: nw, height: nh, rx: 9, fill: rc.bg, stroke: boxStroke, "stroke-width": n.id === cl.self_id ? 2.6 : 1.8 }));
+      ng.appendChild(svgEl("circle", { cx: 14, cy: 19, r: 4.8, fill: stCol }));
+      var idTxt = svgEl("text", { x: 25, y: 23, fill: "var(--text)", "font-size": 14, "font-weight": 700, "font-family": "var(--mono)" });
       idTxt.textContent = "#" + n.id + (n.id === cl.self_id ? " (self)" : "");
       ng.appendChild(idTxt);
 
@@ -1474,29 +1826,31 @@ tr:last-child td{border-bottom:0}
       if (n.id === cl.raft_leader) badges.push("LDR");
       else if (n.voter) badges.push("V");
       if (n.gateway) badges.push("GW");
-      if (activeVol && activeVol.leader === n.id) badges.push("VOL-LDR");
+      if (activeVol && activeVol.leader === n.id) badges.push("VOL");
       if (badges.length){
-        var bt = svgEl("text", { x: nw - 8, y: 19, "text-anchor": "end", fill: "var(--info)", "font-size": 9.5, "font-weight": 700, "font-family": "var(--mono)" });
+        var bt = svgEl("text", { x: nw - 8, y: 22, "text-anchor": "end", fill: rc.fg, "font-size": 10.5, "font-weight": 700, "font-family": "var(--mono)" });
         bt.textContent = badges.join(" ");
         ng.appendChild(bt);
       }
-      var roleTxt = svgEl("text", { x: 10, y: 36, fill: "var(--muted)", "font-size": 10.5, "font-family": "var(--mono)" });
+      var roleTxt = svgEl("text", { x: 12, y: 43, fill: "var(--muted)", "font-size": 11.5, "font-weight": 600, "font-family": "var(--mono)" });
       var pl = peerLat[n.id];
       var rttStr = (pl && pl.rtt_us !== null && pl.rtt_us !== undefined) ? (" · " + fmtWaitUs(pl.rtt_us)) : (n.id === cl.self_id ? " · local" : "");
-      roleTxt.textContent = n.role + rttStr;
+      var fullRole = rc.lbl + rttStr;
+      var maxChars = Math.max(12, Math.floor((nw - 20) / 7));
+      roleTxt.textContent = fullRole.length > maxChars ? (fullRole.slice(0, maxChars - 1) + "…") : fullRole;
       ng.appendChild(roleTxt);
 
       /* Disk health LEDs at bottom of node card */
       var ds = n.disks || [];
-      var maxLeds = Math.max(3, Math.floor((nw - 36) / 11));
-      var ledY = nh - 18;
+      var maxLeds = Math.max(3, Math.floor((nw - 46) / 11));
+      var ledY = nh - 20;
       for (var di = 0; di < Math.min(ds.length, maxLeds); di++){
         var dk = ds[di];
         var dCol = (dk.state === "down" || dk.probe === "down") ? "var(--crit)" : (dk.state === "out" || dk.probe === "degraded") ? "var(--warn)" : dk.class === "nvme" ? "var(--nvme)" : dk.class === "ssd" ? "var(--ssd)" : "var(--ok)";
-        ng.appendChild(svgEl("rect", { x: 10 + di * 11, y: ledY, width: 8, height: 9, rx: 2, fill: dCol, opacity: 0.9 }));
+        ng.appendChild(svgEl("rect", { x: 12 + di * 11, y: ledY, width: 8, height: 10, rx: 2, fill: dCol, opacity: 0.92 }));
       }
-      var dLbl = svgEl("text", { x: nw - 8, y: nh - 10, "text-anchor": "end", fill: "var(--dim)", "font-size": 9.5, "font-family": "var(--mono)" });
-      dLbl.textContent = ds.length ? (ds.length + "d") : (n.rack || n.state || "");
+      var dLbl = svgEl("text", { x: nw - 8, y: nh - 11, "text-anchor": "end", fill: "var(--dim)", "font-size": 10.5, "font-family": "var(--mono)" });
+      dLbl.textContent = ds.length ? (ds.length + "d" + (n.rack ? (" · " + n.rack) : "")) : (n.rack || n.state || "");
       ng.appendChild(dLbl);
 
       (function(nodeId){
@@ -1506,9 +1860,12 @@ tr:last-child td{border-bottom:0}
           selectTopoNode(nodeId, false);
         });
       })(n.id);
-      vp.appendChild(ng);
+      nodeLayer.appendChild(ng);
     }
 
+    vp.appendChild(edgeLayer);
+    vp.appendChild(nodeLayer);
+    vp.appendChild(labelLayer);
     svg.appendChild(vp);
     wrap.appendChild(svg);
 
@@ -1571,13 +1928,26 @@ tr:last-child td{border-bottom:0}
     $("scopeBanner").classList.toggle("show", cl.hb_scope === "self_only");
 
     var warns = cl.warnings || [];
+    var warnKey = warns.join("\n");
+    if (!warns.length) state.warnDismissedKey = "";
+    var showWarn = warns.length > 0 && warnKey !== state.warnDismissedKey;
     var wb = $("warnBanner");
-    wb.classList.toggle("show", warns.length > 0);
-    wb.className = "banner " + (h === "critical" ? "banner-crit" : "banner-warn") + (warns.length ? " show" : "");
+    wb.className = "banner banner-closable " + (h === "critical" ? "banner-crit" : "banner-warn") + (showWarn ? " show" : "");
     $("warnTitle").textContent = "Active alerts (" + warns.length + "):";
     var wl = $("warnList");
     clear(wl);
-    for (var wi = 0; wi < warns.length; wi++) wl.appendChild(el("span", "warn-chip", warns[wi]));
+    for (var wi = 0; wi < warns.length; wi++){
+      (function(msg){
+        var chip = el("span", "warn-chip");
+        chip.appendChild(el("span", "", msg));
+        var rbtn = el("button", "resolve-link", "Resolve");
+        rbtn.type = "button";
+        rbtn.title = "View steps to resolve this alert";
+        rbtn.addEventListener("click", function(){ openResolveModal(msg, h === "critical" ? "crit" : "warn"); });
+        chip.appendChild(rbtn);
+        wl.appendChild(chip);
+      })(warns[wi]);
+    }
 
     /* KPI 1: Nodes */
     var nUp = 0, nGw = 0, nSto = 0, nWit = 0, nBad = 0;
@@ -1970,17 +2340,28 @@ tr:last-child td{border-bottom:0}
     if (ms > 0) state.timer = setInterval(poll, ms);
   }
 
-  function initTheme(){
-    try {
-      var t = localStorage.getItem("tsdb_ui_theme");
-      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
-    } catch(e){}
+  function applyTheme(t){
+    var next = t === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    var bs = $("themeToggle").querySelectorAll("button");
+    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i].getAttribute("data-theme-val") === next);
   }
 
-  $("themeBtn").addEventListener("click", function(){
-    var cur = document.documentElement.getAttribute("data-theme");
-    var next = cur === "light" ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", next);
+  function initTheme(){
+    var saved = null;
+    try { saved = localStorage.getItem("tsdb_ui_theme"); } catch(e){}
+    if (saved === "light" || saved === "dark") {
+      applyTheme(saved);
+    } else {
+      var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      applyTheme(prefersDark ? "dark" : "light");
+    }
+  }
+
+  $("themeToggle").addEventListener("click", function(e){
+    if (e.target.tagName !== "BUTTON") return;
+    var next = e.target.getAttribute("data-theme-val") === "light" ? "light" : "dark";
+    applyTheme(next);
     try { localStorage.setItem("tsdb_ui_theme", next); } catch(e){}
   });
   $("refreshBtn").addEventListener("click", poll);
@@ -2049,6 +2430,11 @@ tr:last-child td{border-bottom:0}
     state.topoVol = e.target.value || "";
     if (state.data) renderTopology(state.data);
   });
+  $("topoRaftBtn").addEventListener("click", function(){
+    state.topoRaft = !state.topoRaft;
+    $("topoRaftBtn").classList.toggle("btn-active", state.topoRaft);
+    if (state.data) renderTopology(state.data);
+  });
   $("topoLabelsBtn").addEventListener("click", function(){
     state.topoLabels = !state.topoLabels;
     $("topoLabelsBtn").classList.toggle("btn-active", state.topoLabels);
@@ -2104,16 +2490,6 @@ tr:last-child td{border-bottom:0}
     var vp = document.getElementById("topoViewport");
     if (vp) vp.setAttribute("transform", "translate(" + state.topoPanX.toFixed(1) + "," + state.topoPanY.toFixed(1) + ") scale(" + state.topoZoom.toFixed(3) + ")");
   }, { passive: false });
-  var navSecIds = ["overviewSection", "topoSection", "latencySection", "iostatSection", "nodesSection", "volumesSection"];
-  window.addEventListener("scroll", function(){
-    var active = navSecIds[0];
-    for (var i = 0; i < navSecIds.length; i++){
-      var elSec = $(navSecIds[i]);
-      if (elSec && elSec.getBoundingClientRect().top <= 96) active = navSecIds[i];
-    }
-    var bs = $("sectionNav").querySelectorAll(".nav-btn");
-    for (var i = 0; i < bs.length; i++) bs[i].classList.toggle("active", bs[i].getAttribute("data-target") === active);
-  }, { passive: true });
   function stepTopoNode(dir){
     var nodes = ((state.data && state.data.nodes) || []).slice().sort(function(a, b){ return a.id - b.id; });
     if (!nodes.length) return;
@@ -2138,6 +2514,16 @@ tr:last-child td{border-bottom:0}
     state.topoSelected = 0;
     if (state.data) renderTopology(state.data);
   });
+  $("latLegend").addEventListener("click", function(e){
+    var btn = e.target.closest ? e.target.closest(".io-leg-btn") : (e.target.classList.contains("io-leg-btn") ? e.target : null);
+    if (!btn) return;
+    var k = btn.getAttribute("data-ser");
+    if (!k) return;
+    state.latHidden[k] = !state.latHidden[k];
+    btn.classList.toggle("off", !!state.latHidden[k]);
+    btn.setAttribute("aria-pressed", state.latHidden[k] ? "false" : "true");
+    if (state.data) renderLatencyAndRdma(state.data);
+  });
   $("latBarMetric").addEventListener("click", function(e){
     if (e.target.tagName !== "BUTTON") return;
     state.latBarMetric = e.target.getAttribute("data-lm") || "rtt";
@@ -2146,7 +2532,356 @@ tr:last-child td{border-bottom:0}
     if (state.data) renderLatencyAndRdma(state.data);
   });
 
+  function primaryPeerAddr(){
+    var d = state.data;
+    if (!d || !d.nodes) return "<PEER_HOST:7071>";
+    var lid = d.cluster && d.cluster.raft_leader;
+    for (var i = 0; i < d.nodes.length; i++){
+      if (d.nodes[i].id === lid && d.nodes[i].peer) return d.nodes[i].peer;
+    }
+    for (var i = 0; i < d.nodes.length; i++){
+      if (d.nodes[i].state === "up" && d.nodes[i].peer) return d.nodes[i].peer;
+    }
+    return "<PEER_HOST:7071>";
+  }
+  function findFullStoreId(nodeId, prefix8){
+    var d = state.data;
+    if (!d || !d.nodes) return prefix8 || "<STORE_ID>";
+    for (var i = 0; i < d.nodes.length; i++){
+      if (nodeId && d.nodes[i].id !== nodeId) continue;
+      var ds = d.nodes[i].disks || [];
+      for (var j = 0; j < ds.length; j++){
+        if (ds[j].store_id && ds[j].store_id.indexOf(prefix8) === 0) return ds[j].store_id;
+      }
+    }
+    return prefix8 || "<STORE_ID>";
+  }
+  function buildResolution(msg){
+    var peer = primaryPeerAddr();
+    var sec = "--secret-file /path/to/cluster.secret";
+    var nm = msg.match(/^Node (\d+) /);
+    var nid = nm ? Number(nm[1]) : 0;
+    var vm = msg.match(/^Volume (\S+) \(#(\d+)\) (.*)$/);
+    var vname = vm ? vm[1] : "";
+    var vRest = vm ? vm[3] : "";
+    var dm = msg.match(/disk ([0-9a-fA-F]{6,32})/);
+    var store = dm ? findFullStoreId(nid, dm[1]) : "<STORE_ID>";
+    var r = { title: "Resolve Alert", summary: "", steps: [], cmds: [], nodeId: nid, volName: vname };
+
+    if (msg.indexOf("Poll error") === 0){
+      r.title = "Resolve Dashboard Poll Error";
+      r.summary = "The browser could not fetch a valid /api/cluster snapshot from this tsdbd metrics endpoint.";
+      r.steps = [
+        "Verify that the tsdbd process serving this monitoring UI is running and reachable over the network.",
+        "Check tsdbd logs for errors and confirm --metrics-port and --metrics-ui are enabled.",
+        "If this node is undergoing maintenance or restart, open the monitoring UI on another voter gateway or coordinator."
+      ];
+      r.cmds = [
+        "curl -i http://" + (window.location ? window.location.host : "127.0.0.1:9190") + "/api/cluster",
+        "tsdb cluster status " + peer + " " + sec
+      ];
+    } else if (msg.indexOf("Watcher gateway") === 0){
+      r.title = "View Cluster-Wide Telemetry";
+      r.summary = "Non-voting watcher gateways only receive committed Raft metadata and their own local disk heartbeats.";
+      r.steps = [
+        "Open the monitoring UI on any Raft voter (coordinator or voting gateway) to inspect cluster-wide live disk usage and heartbeat ages.",
+        "Run tsdb cluster status from any host with the cluster secret to list current Raft voters."
+      ];
+      r.cmds = ["tsdb cluster status " + peer + " " + sec];
+    } else if (msg.indexOf("Metadata Raft quorum lost") >= 0){
+      r.title = "Restore Metadata Raft Quorum";
+      r.summary = "Fewer than a majority of Raft voters are reachable, so metadata changes and leader elections are paused.";
+      r.steps = [
+        "Check which voter nodes are down or partitioned across your racks/hosts.",
+        "Restore power, network connectivity, or restart tsdbd on enough voter nodes to reach a majority.",
+        "Do not wipe state directories on surviving voters; once a majority reconnects, Raft quorum recovers automatically."
+      ];
+      r.cmds = ["tsdb cluster status " + peer + " " + sec];
+    } else if (msg.indexOf("mixed builds") >= 0){
+      r.title = "Complete Rolling Upgrade";
+      r.summary = "Cluster nodes are running different tsdbd versions, typically midway through a rolling upgrade.";
+      r.steps = [
+        "Check upgrade status to see which nodes have not yet been upgraded to the target binary.",
+        "Upgrade and restart the remaining nodes one at a time while preserving quorum.",
+        "Once all nodes run the new build, finish the rolling upgrade to raise the cluster state version."
+      ];
+      r.cmds = [
+        "tsdb cluster upgrade status " + peer + " " + sec,
+        "tsdb cluster upgrade finish " + peer + " " + sec
+      ];
+    } else if (msg.indexOf("--allow-shared-device") >= 0){
+      r.title = "Disable --allow-shared-device on Node #" + (nid || "?");
+      r.summary = "Device isolation checks are disabled on this node, allowing multiple logical disks on the same underlying block device (safe for lab/dev only).";
+      r.steps = [
+        "Ensure each --disk path configured for node #" + (nid || "?") + " is mounted on its own dedicated physical block device (NVMe/SSD/HDD).",
+        "Remove --allow-shared-device (or allow_shared_device = true in tsdbd.conf) on node #" + (nid || "?") + ".",
+        "Restart tsdbd cleanly on node #" + (nid || "?") + "; the warning clears automatically on the next heartbeat."
+      ];
+      r.cmds = ["tsdb cluster status disks " + peer + " " + sec];
+    } else if (msg.indexOf("reported fail-stop") >= 0){
+      r.title = "Investigate Node #" + (nid || "?") + " Fail-Stop";
+      r.summary = "Node #" + (nid || "?") + " detected a critical local I/O or integrity fault and stopped serving to protect data.";
+      r.steps = [
+        "Inspect tsdbd logs and kernel dmesg on node #" + (nid || "?") + " to identify the failing disk or filesystem error.",
+        "Replace or repair the faulty hardware before bringing the node back.",
+        "If the host is permanently lost, mark the node out or replace it with a healthy host."
+      ];
+      r.cmds = [
+        "tsdb cluster status disks " + peer + " " + sec,
+        "tsdb cluster node out " + peer + " " + (nid || "<NODE>") + " " + sec
+      ];
+    } else if (/Node \d+ is DOWN/.test(msg)){
+      r.title = "Recover or Evict Down Node #" + (nid || "?");
+      r.summary = "Node #" + (nid || "?") + " has stopped sending heartbeats to the metadata leader.";
+      r.steps = [
+        "Check host health, network links, and the tsdbd service on node #" + (nid || "?") + ".",
+        "For planned maintenance, place a hold so automatic rebuilds wait while you work.",
+        "If the node is permanently failed, mark it out (or replace it) so replicas and EC stripes rebuild onto healthy nodes."
+      ];
+      r.cmds = [
+        "tsdb cluster offline " + peer + " " + (nid || "<NODE>") + " --for 30m " + sec,
+        "tsdb cluster node out " + peer + " " + (nid || "<NODE>") + " " + sec
+      ];
+    } else if (/Node \d+ is OUT/.test(msg)){
+      r.title = "Bring Node #" + (nid || "?") + " Online or Replace";
+      r.summary = "Node #" + (nid || "?") + " is marked OUT; its replicas and EC stripe positions are evacuated or scheduled for rebuild.";
+      r.steps = [
+        "If the node was repaired and is healthy again, bring it back online.",
+        "If the host is permanently retired, replace it with a new node or declare it destroyed once all volumes are whole."
+      ];
+      r.cmds = [
+        "tsdb cluster online " + peer + " " + (nid || "<NODE>") + " " + sec,
+        "tsdb cluster replace " + peer + " " + (nid || "<NODE>") + " <NEW_NODE_ID> " + sec
+      ];
+    } else if (/Node \d+ is DRAINING/.test(msg)){
+      r.title = "Monitor or Cancel Drain on Node #" + (nid || "?");
+      r.summary = "Node #" + (nid || "?") + " is actively migrating its replicas and EC stripe shards onto other nodes.";
+      r.steps = [
+        "Watch volume status until all log replicas and EC stripes finish migrating off node #" + (nid || "?") + ".",
+        "If the drain was started by mistake, cancel it to return the node to normal service."
+      ];
+      r.cmds = [
+        "tsdb cluster status volumes " + peer + " " + sec,
+        "tsdb cluster node drain " + peer + " " + (nid || "<NODE>") + " --cancel " + sec
+      ];
+    } else if (msg.indexOf("drain stopped (no space)") >= 0){
+      r.title = "Unblock Disk Drain on Node #" + (nid || "?");
+      r.summary = "Draining could not find enough free space on peer disks of the required class.";
+      r.steps = [
+        "Inspect disk utilization across the cluster to see which disk class is tight.",
+        "Add new disks or storage nodes, or free capacity by tightening retention / running drop-before.",
+        "Re-run the drain once sufficient free space is available."
+      ];
+      r.cmds = [
+        "tsdb cluster status disks " + peer + " " + sec,
+        "tsdb cluster node drain " + peer + " " + (nid || "<NODE>") + " " + sec
+      ];
+    } else if (msg.indexOf("disk class mismatch") >= 0){
+      r.title = "Fix Disk Class Mismatch on Node #" + (nid || "?");
+      r.summary = "A disk's detected hardware class does not match its declared class in cluster metadata.";
+      r.steps = [
+        "Inspect the disk list on node #" + (nid || "?") + " to identify the mismatched store ID.",
+        "Update the --disk PATH:CLASS argument on node #" + (nid || "?") + " or update the class in cluster metadata."
+      ];
+      r.cmds = [
+        "tsdb cluster status disks " + peer + " " + sec,
+        "tsdb cluster disk class " + peer + " " + (nid || "<NODE>") + " <STORE_ID> nvme|ssd|hdd " + sec
+      ];
+    } else if (/disk [0-9a-fA-F]+.*is (DOWN|OUT)|probe is DEGRADED/.test(msg)){
+      r.title = "Repair or Replace Faulty Disk on Node #" + (nid || "?");
+      r.summary = "Disk " + store.slice(0, 8) + " on node #" + (nid || "?") + " failed health probing or was marked out.";
+      r.steps = [
+        "Check dmesg and SMART counters on node #" + (nid || "?") + " for media or controller errors.",
+        "If the drive is failing, mark the disk out so EC chunks rebuild onto healthy sibling/peer disks.",
+        "Install a fresh drive, initialize it with tsdb disk init, and adopt/replace the store."
+      ];
+      r.cmds = [
+        "tsdb cluster disk out " + peer + " " + (nid || "<NODE>") + " " + store + " " + sec,
+        "tsdb disk init /mnt/new-disk:hdd",
+        "tsdb cluster disk replace " + peer + " " + (nid || "<NODE>") + " " + store + " " + sec
+      ];
+    } else if (/disk [0-9a-fA-F]+.*(is FULL|above move mark|above warn mark)/.test(msg)){
+      r.title = "Relieve Disk Space Pressure on Node #" + (nid || "?");
+      r.summary = "Disk " + store.slice(0, 8) + " on node #" + (nid || "?") + " crossed a fill threshold (warn/move/full).";
+      r.steps = [
+        "Check per-disk fill and iostat load to see whether young WAL/parts or EC chunks are filling the drive.",
+        "Run the cluster balancer to move volumes/stripes to less-loaded nodes, or add more storage disks.",
+        "Review young_warn_pct / young_move_pct / young_high_pct and EC settle timings if appropriate."
+      ];
+      r.cmds = [
+        "tsdb cluster status disks " + peer + " " + sec,
+        "tsdb cluster balance " + peer + " --apply " + sec,
+        "tsdb cluster settings show " + peer + " " + sec
+      ];
+    } else if (vRest && vRest.indexOf("is DIVERGED") === 0){
+      r.title = "Recover Diverged Volume " + (vname || "");
+      r.summary = "A settled or replicated integrity check detected divergence on volume " + (vname || "?") + ".";
+      r.steps = [
+        "Inspect volume status and server logs to identify which replica or node reported divergence.",
+        "Verify the healthy replicas are intact, then reset the diverged replica so it rebuilds cleanly from the leader."
+      ];
+      r.cmds = [
+        "tsdb cluster status volume " + (vname || "<VOL>") + " " + peer + " " + sec,
+        "tsdb cluster replica reset " + peer + " " + (vname || "<VOL>") + " <NODE> " + sec
+      ];
+    } else if (vRest && vRest.indexOf("settled tier is") === 0){
+      r.title = "Restore Settled EC Tier on Volume " + (vname || "");
+      r.summary = "More than m stripe holders are unavailable, lost, or damaged for volume " + (vname || "?") + ".";
+      r.steps = [
+        "Inspect which stripe holder nodes or chunk disks are down/out for volume " + (vname || "?") + ".",
+        "Restore any temporarily offline storage nodes or disks first — data becomes readable as soon as k holders return.",
+        "Check /metrics chunk scrub & repair counters to monitor automatic background repair."
+      ];
+      r.cmds = [
+        "tsdb cluster status volume " + (vname || "<VOL>") + " " + peer + " " + sec,
+        "tsdb cluster status disks " + peer + " " + sec
+      ];
+    } else if (vRest && (vRest.indexOf("stripe position(s) filling") >= 0 || vRest.indexOf("settled margin is") === 0)){
+      r.title = "Monitor EC Stripe Rebuild on Volume " + (vname || "");
+      r.summary = "Volume " + (vname || "?") + " has reduced EC fault tolerance while stripe positions are rebuilding or a holder is offline.";
+      r.steps = [
+        "Check whether all stripe holders are UP and rebuilding normally (state=filling -> whole).",
+        "Bring any offline storage nodes back online, or ensure healthy spare disks are available to receive chunks.",
+        "Avoid taking additional storage nodes offline until settled margin returns above 0."
+      ];
+      r.cmds = ["tsdb cluster status volume " + (vname || "<VOL>") + " " + peer + " " + sec];
+    } else if (vRest && (vRest.indexOf("ISR") === 0 || vRest.indexOf("young margin is 0") === 0)){
+      r.title = "Restore Volume " + (vname || "") + " Replica ISR";
+      r.summary = "One or more log replicas for volume " + (vname || "?") + " are out of sync or unreachable.";
+      r.steps = [
+        "Inspect volume status to see which replica node is missing from the ISR.",
+        "Restore the offline replica node or check network/disk latency if it is lagging behind.",
+        "If the replica host is permanently lost, move the log replica onto a healthy compute/gateway node."
+      ];
+      r.cmds = [
+        "tsdb cluster status volume " + (vname || "<VOL>") + " " + peer + " " + sec,
+        "tsdb cluster volume move " + peer + " " + (vname || "<VOL>") + " --log --from <OLD_NODE> --to <NEW_NODE> " + sec
+      ];
+    } else if (vRest && vRest.indexOf("stripe spans mixed disk classes") === 0){
+      r.title = "Realign Mixed-Class EC Stripe on Volume " + (vname || "");
+      r.summary = "Stripe positions of volume " + (vname || "?") + " span different disk classes (e.g. NVMe and HDD), which can hurt tail latency.";
+      r.steps = [
+        "Inspect the stripe placement and disk classes across the holding nodes.",
+        "Move the mismatched stripe position onto a node with the intended disk class."
+      ];
+      r.cmds = [
+        "tsdb cluster status volume " + (vname || "<VOL>") + " " + peer + " " + sec,
+        "tsdb cluster volume move " + peer + " " + (vname || "<VOL>") + " --pos <POS> --to <TARGET_NODE> " + sec
+      ];
+    } else if (vRest && vRest.indexOf("EC orphan GC is suspended") === 0){
+      r.title = "Resume EC Orphan GC on Volume " + (vname || "");
+      r.summary = "Orphan chunk garbage collection was suspended on volume " + (vname || "?") + ", so deleted/old chunks are not being reclaimed.";
+      r.steps = [
+        "Verify the volume is healthy and no manual recovery or backup inspection requires holding orphan chunks.",
+        "Resume orphan GC so chunk stores reclaim unused space."
+      ];
+      r.cmds = [
+        "tsdb cluster status volume " + (vname || "<VOL>") + " " + peer + " " + sec,
+        "tsdb cluster volume gc resume " + peer + " " + (vname || "<VOL>") + " " + sec
+      ];
+    } else {
+      r.title = "Investigate Cluster Alert";
+      r.summary = "Inspect live cluster health, member heartbeats, and per-disk status to diagnose this alert.";
+      r.steps = [
+        "Run tsdb cluster status and tsdb cluster status disks against a healthy voter peer.",
+        "Check tsdbd logs on the affected node(s) for details."
+      ];
+      r.cmds = [
+        "tsdb cluster status " + peer + " " + sec,
+        "tsdb cluster status disks " + peer + " " + sec
+      ];
+    }
+    return r;
+  }
+  function closeResolveModal(){
+    $("resolveModal").classList.remove("show");
+    if (state.lastFocus && state.lastFocus.focus){
+      try { state.lastFocus.focus(); } catch(e){}
+    }
+    state.lastFocus = null;
+  }
+  function openResolveModal(msg, sev){
+    state.lastFocus = document.activeElement || null;
+    var info = buildResolution(msg);
+    $("resolveModalTitle").textContent = info.title;
+    var body = $("resolveModalBody");
+    clear(body);
+    body.appendChild(el("div", "modal-alert-box" + (sev === "crit" ? " crit" : sev === "info" ? " info" : ""), msg));
+    if (info.summary){
+      var sWrap = el("div");
+      sWrap.appendChild(el("div", "modal-sec-lbl", "Diagnosis"));
+      sWrap.appendChild(el("div", "", info.summary));
+      body.appendChild(sWrap);
+    }
+    if (info.steps && info.steps.length){
+      var stWrap = el("div");
+      stWrap.appendChild(el("div", "modal-sec-lbl", "How to Resolve"));
+      var ol = el("ol", "modal-steps");
+      for (var i = 0; i < info.steps.length; i++) ol.appendChild(el("li", "", info.steps[i]));
+      stWrap.appendChild(ol);
+      body.appendChild(stWrap);
+    }
+    if (info.cmds && info.cmds.length){
+      var cWrap = el("div");
+      cWrap.appendChild(el("div", "modal-sec-lbl", "Commands"));
+      for (var i = 0; i < info.cmds.length; i++){
+        (function(cmd){
+          var blk = el("div", "cmd-block");
+          blk.appendChild(el("code", "", cmd));
+          var cp = el("button", "btn-xs", "Copy");
+          cp.type = "button";
+          cp.addEventListener("click", function(){
+            if (navigator && navigator.clipboard && navigator.clipboard.writeText){
+              navigator.clipboard.writeText(cmd).then(function(){ cp.textContent = "Copied"; setTimeout(function(){ cp.textContent = "Copy"; }, 1400); }).catch(function(){});
+            }
+          });
+          blk.appendChild(cp);
+          cWrap.appendChild(blk);
+        })(info.cmds[i]);
+      }
+      body.appendChild(cWrap);
+    }
+    var acts = $("resolveModalActions");
+    clear(acts);
+    if (info.nodeId){
+      var jn = el("button", "btn-xs", "Inspect Node #" + info.nodeId);
+      jn.type = "button";
+      jn.addEventListener("click", function(){ closeResolveModal(); jumpToNodeCard(info.nodeId); });
+      acts.appendChild(jn);
+    }
+    if (info.volName){
+      var jv = el("button", "btn-xs", "Open Volumes");
+      jv.type = "button";
+      jv.addEventListener("click", function(){ closeResolveModal(); showSection("volumesSection"); });
+      acts.appendChild(jv);
+    }
+    $("resolveModal").classList.add("show");
+    if ($("resolveCloseX") && $("resolveCloseX").focus) $("resolveCloseX").focus();
+  }
+  $("resolveCloseX").addEventListener("click", closeResolveModal);
+  $("resolveCloseBtn").addEventListener("click", closeResolveModal);
+  $("resolveModal").addEventListener("click", function(e){ if (e.target === $("resolveModal")) closeResolveModal(); });
+  window.addEventListener("keydown", function(e){ if (e.key === "Escape") closeResolveModal(); });
+  $("warnCloseBtn").addEventListener("click", function(){
+    var warns = (state.data && state.data.cluster && state.data.cluster.warnings) || [];
+    state.warnDismissedKey = warns.join("\n");
+    $("warnBanner").classList.remove("show");
+  });
+  $("errResolveBtn").addEventListener("click", function(){ openResolveModal("Poll error: " + ($("errText").textContent || "failed to reach /api/cluster"), "crit"); });
+  $("scopeResolveBtn").addEventListener("click", function(){ openResolveModal("Watcher gateway (self_only): non-voting gateway", "info"); });
+
+  var resizeTimer = null;
+  window.addEventListener("resize", function(){
+    if (!state.data) return;
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function(){
+      if (state.activeSection === "latencySection") renderLatencyAndRdma(state.data);
+      else if (state.activeSection === "iostatSection") renderIostat(state.data.nodes || []);
+    }, 120);
+  });
+
   initTheme();
+  showSection(state.activeSection);
   poll();
   schedule();
 })();

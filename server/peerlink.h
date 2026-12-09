@@ -220,12 +220,14 @@ struct peerlink *peerlink_new(const struct pl_cfg *cfg);
 void peerlink_set_rdma(const struct pl_rdma_cfg *cfg);
 /* Thread-safe snapshot of the process-wide RDMA setup (for monitoring UI). */
 struct pl_rdma_status {
-    int set;        /* 1 after peerlink_set_rdma(non-NULL), 0 before or after peerlink_set_rdma(NULL) */
-    int mode;       /* PL_RDMA_AUTO(0), PL_RDMA_OFF(1), PL_RDMA_ON(2) */
-    int cm;         /* 1 when Option C rdma_cm is active */
-    int npools;     /* number of open RDMA device pools */
-    int link_layer; /* PLR_LL_IB(1), PLR_LL_ETH(2), or 0 */
-    uint32_t mtu;   /* active MTU in bytes (256..4096), or 0 */
+    int set;         /* 1 after peerlink_set_rdma(non-NULL), 0 before or after peerlink_set_rdma(NULL) */
+    int mode;        /* PL_RDMA_AUTO(0), PL_RDMA_OFF(1), PL_RDMA_ON(2) */
+    int cm;          /* 1 when Option C rdma_cm is active */
+    int npools;      /* number of open RDMA device pools */
+    int link_layer;  /* PLR_LL_IB(1), PLR_LL_ETH(2), or 0 */
+    uint32_t mtu;    /* active MTU in bytes (256..4096), or 0 */
+    int compiled;    /* 1 if built with TSDB_RDMA */
+    int cm_compiled; /* 1 if built with TSDB_RDMA_CM */
 };
 void peerlink_rdma_status(struct pl_rdma_status *out);
 /* Process-wide cluster.peer.allow_ipoib setting (0 by default: refuse peer addresses on ARPHRD_INFINIBAND interfaces). */

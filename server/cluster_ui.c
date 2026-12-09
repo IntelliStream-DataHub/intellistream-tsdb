@@ -907,7 +907,7 @@ char *cluster_ui_render_json(size_t *len_out)
     const char *rmode = rd.mode == METRICS_RDMA_ON ? "on" : rd.mode == METRICS_RDMA_AUTO ? "auto" : "off";
     const char *cmode = rd.client_mode == METRICS_RDMA_ON ? "on" : rd.client_mode == METRICS_RDMA_AUTO ? "auto" : "off";
     bool configured = rd.compiled && rd.mode != METRICS_RDMA_OFF;
-    const char *rsetup = !configured ? "none" : (rd.cm_active || (rd.npools == 0 && rd.cm_configured)) ? "rdma_cm" : "verbs";
+    const char *rsetup = (!configured || rd.npools <= 0) ? "none" : rd.cm_active ? "rdma_cm" : "verbs";
     const char *rll = rd.link_layer == 1 ? "IB" : rd.link_layer == 2 ? "RoCE" : "";
     jsb_add(&b, ",\"transport\":{\"peer_rdma\":{\"configured\":%s,\"mode\":", configured ? "true" : "false");
     jsb_str(&b, rmode);

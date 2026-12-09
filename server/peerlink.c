@@ -1758,6 +1758,12 @@ void peerlink_rdma_status(struct pl_rdma_status *out)
         }
     }
     pthread_mutex_unlock(&g_rdma_mu);
+#ifdef TSDB_RDMA
+    out->compiled = 1;
+#endif
+#ifdef TSDB_RDMA_CM
+    out->cm_compiled = 1;
+#endif
 }
 
 static void rdma_cfg_get(const struct peerlink *pl, struct pl_rdma_cfg *out)
