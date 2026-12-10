@@ -371,20 +371,20 @@ on Ryzen 9 7950X; see <a href="benchmarks.html#codecs">codec throughput across C
 <p>Random numbers have no pattern to find, so they hardly shrink: that row is the floor. The psi row shows what happens
 when values are no longer steps. The "what tsdb used" column is from the section "How AUTO picks" of
 <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/design.md">docs/design.md</a>.</p>
-<p>The other types, in <strong>bytes per value</strong> after zstd (raw float64 and int64 take 8 bytes; raw bool and state take 1 byte) and single-thread decode speed on AMD Ryzen 9 7950X, from
-<code>build/type-bench</code> at <strong>version 0.11.0</strong> (format 9's <code>int-for</code> and
+<p>The other types, in <strong>bytes per value</strong> after zstd (raw float64 and int64 take 8 bytes; raw bool and state take 1 byte) and single-thread decode speed on AMD Ryzen 9 7950X (Zen 4) and Ryzen 9 9950X (Zen 5, AVX-512VBMI), from
+<code>build/type-bench</code> at <strong>version 0.11.0</strong> (format 9/10's <code>int-for</code> and
 <code>bool-pack</code> cut bool/state sizes by 22–67% and int64 totalizer size by 21%, while speeding up decoding
-3.0–9.7× compared to 0.9.x):</p>
+3.1–10.4× compared to 0.9.x):</p>
 <div class="table-wrap"><table>
-<thead><tr><th scope="col">Data</th><th scope="col">Type</th><th scope="col" class="num">Bytes/value (0.9.x → 0.11.0)</th><th scope="col" class="num">Decode (1 thread)</th><th scope="col">Codec (0.11.0)</th></tr></thead>
+<thead><tr><th scope="col">Data</th><th scope="col">Type</th><th scope="col" class="num">Bytes/value (0.9.x → 0.11.0)</th><th scope="col" class="num">Decode 7950X (1T)</th><th scope="col" class="num">Decode 9950X (1T)</th><th scope="col">Codec (0.11.0)</th></tr></thead>
 <tbody>
-<tr><td>disk temperature, 0.1 °C</td><td>float64</td><td class="num">0.110 → <strong>0.110</strong></td><td class="num">1,346 M/s</td><td>decimal</td></tr>
-<tr><td>totalizer in whole liters</td><td>int64</td><td class="num">0.146 → <strong>0.116</strong></td><td class="num">1,590 M/s</td><td>int-for</td></tr>
-<tr><td>a rate, random between 50,000 and 70,000</td><td>int64</td><td class="num">2.001 → <strong>1.886</strong></td><td class="num">4,769 M/s</td><td>int-for</td></tr>
-<tr><td>an event sequence</td><td>int64</td><td class="num">0.004 → <strong>0.006</strong></td><td class="num">5,415 M/s</td><td>int-for</td></tr>
-<tr><td>a door, a few changes an hour</td><td>bool</td><td class="num">0.008 → <strong>0.003</strong></td><td class="num">12,142 M/s</td><td>bool-pack</td></tr>
-<tr><td>coin flips</td><td>bool</td><td class="num">0.161 → <strong>0.126</strong></td><td class="num">10,440 M/s</td><td>bool-pack</td></tr>
-<tr><td>a machine mode of 5 states</td><td>state</td><td class="num">0.016 → <strong>0.008</strong></td><td class="num">9,811 M/s</td><td>bool-pack</td></tr>
+<tr><td>disk temperature, 0.1 °C</td><td>float64</td><td class="num">0.110 → <strong>0.110</strong></td><td class="num">1,432 M/s</td><td class="num"><strong>1,790 M/s</strong></td><td>decimal</td></tr>
+<tr><td>totalizer in whole liters</td><td>int64</td><td class="num">0.146 → <strong>0.116</strong></td><td class="num">1,618 M/s</td><td class="num"><strong>1,790 M/s</strong></td><td>int-for</td></tr>
+<tr><td>a rate, random between 50,000 and 70,000</td><td>int64</td><td class="num">2.001 → <strong>1.886</strong></td><td class="num">5,109 M/s</td><td class="num"><strong>6,609 M/s</strong></td><td>int-for</td></tr>
+<tr><td>an event sequence</td><td>int64</td><td class="num">0.004 → <strong>0.006</strong></td><td class="num">5,306 M/s</td><td class="num"><strong>6,790 M/s</strong></td><td>int-for</td></tr>
+<tr><td>a door, a few changes an hour</td><td>bool</td><td class="num">0.008 → <strong>0.003</strong></td><td class="num">11,954 M/s</td><td class="num"><strong>18,692 M/s</strong></td><td>bool-pack</td></tr>
+<tr><td>coin flips</td><td>bool</td><td class="num">0.161 → <strong>0.126</strong></td><td class="num">11,178 M/s</td><td class="num"><strong>13,673 M/s</strong></td><td>bool-pack</td></tr>
+<tr><td>a machine mode of 5 states</td><td>state</td><td class="num">0.016 → <strong>0.008</strong></td><td class="num">9,883 M/s</td><td class="num"><strong>12,123 M/s</strong></td><td>bool-pack</td></tr>
 </tbody></table></div>
 <p><strong>Full on-disk size (timestamps, values and index combined) at release 0.11.0</strong> after <code>tsdb_optimize</code>
 (source: <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/bench/dbcmp/results/0.11.0.md">bench/dbcmp/results/0.11.0.md</a>,

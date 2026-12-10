@@ -288,23 +288,26 @@ buckets.</p>
 <!-- /readme-chart -->
 
 <h2 id="codecs">Codec throughput across CPUs (v0.11.0)</h2>
-<p>Version 0.11.0 adds AVX2/AVX-512 bit-unpacking kernels, faster prefix-sum and decimal reconstruction, and format-9
-encodings for integers, booleans, states and jittery timestamps (see <a href="compression.html">Compression</a>).
-Single-thread throughput (pinned to CPU 0, mean of 5 rounds on quiet machines, M values/s) comparing pre-0.11.0 code
-against v0.11.0:</p>
+<p>Version 0.11.0 adds AVX2/AVX-512/AVX-512VBMI bit-unpacking kernels (with separate Zen 4 double-pumped 256-bit and
+Zen 5 native 512-bit <code>vpermb</code> paths), 8-wide AVX-512 decimal encoders, faster fused prefix-sum and decimal
+reconstruction, and format-9/10 encodings for integers, booleans, states and jittery timestamps (see
+<a href="compression.html">Compression</a>). Single-thread throughput (pinned to CPU 0, mean of 5 rounds on quiet
+machines, M values/s; Ryzen 9 9950X and 7950X measured with the Zen 4 / Zen 5 VBMI kernels, speedups vs pre-0.11.0):</p>
 <div class="table-wrap"><table>
-<thead><tr><th scope="col">Benchmark (1 thread, M values/s)</th><th scope="col" class="num">AMD Ryzen 9 7950X (AVX-512)</th><th scope="col" class="num">Intel Xeon Gold 6148 (Skylake, AVX2 kernels)</th><th scope="col" class="num">Intel Xeon E5-2697 v4 (Broadwell, AVX2)</th></tr></thead>
+<thead><tr><th scope="col">Benchmark (1 thread, M values/s)</th><th scope="col" class="num">AMD Ryzen 9 9950X (Zen 5, AVX-512VBMI)</th><th scope="col" class="num">AMD Ryzen 9 7950X (Zen 4, AVX-512VBMI)</th><th scope="col" class="num">Intel Xeon Gold 6148 (Skylake, AVX2 kernels)</th><th scope="col" class="num">Intel Xeon E5-2697 v4 (Broadwell, AVX2)</th></tr></thead>
 <tbody>
-<tr><td>Bit-unpack kernel (w=1..25)</td><td class="num"><strong>18,989–21,163</strong> (5.5–8.6×)</td><td class="num"><strong>9,794–10,892</strong> (4.4–8.2×)</td><td class="num"><strong>7,099–8,546</strong></td></tr>
-<tr><td><code>int_bp</code> granule decode</td><td class="num"><strong>4,710</strong> (2.87×)</td><td class="num"><strong>1,998</strong> (2.37×)</td><td class="num"><strong>1,667</strong> (1.05×)</td></tr>
-<tr><td>float64 decimal decode</td><td class="num"><strong>2,437</strong> (1.98×)</td><td class="num"><strong>938</strong> (1.67×)</td><td class="num"><strong>520</strong> (1.01×)</td></tr>
-<tr><td>float64 decimal encode</td><td class="num"><strong>1,323</strong> (2.33×)</td><td class="num"><strong>544</strong> (2.06×)</td><td class="num"><strong>296</strong></td></tr>
-<tr><td>float32 <code>auto</code> decode (codec alone)</td><td class="num"><strong>3,702</strong> (2.48×)</td><td class="num"><strong>1,565</strong> (2.03×)</td><td class="num"><strong>1,456</strong> (1.04×)</td></tr>
-<tr><td>float32 <code>auto</code> decode (+ ZSTD 1)</td><td class="num"><strong>2,474</strong> (2.33×)</td><td class="num"><strong>1,169</strong> (2.27×)</td><td class="num"><strong>1,086</strong> (1.11×)</td></tr>
-<tr><td>int64 totalizer (<code>int-for</code> + ZSTD 1)</td><td class="num"><strong>1,590</strong> (3.03×)</td><td class="num"><strong>775</strong> (2.84×)</td><td class="num"><strong>606</strong> (2.10×)</td></tr>
-<tr><td>bool door sensor (<code>bool-pack</code> + ZSTD 1)</td><td class="num"><strong>12,142</strong> (7.43×)</td><td class="num"><strong>4,846</strong> (5.56×)</td><td class="num"><strong>4,187</strong> (4.59×)</td></tr>
-<tr><td>bool coin flips (<code>bool-pack</code> + ZSTD 1)</td><td class="num"><strong>10,440</strong> (9.74×)</td><td class="num"><strong>4,692</strong> (8.16×)</td><td class="num"><strong>3,361</strong> (5.22×)</td></tr>
-<tr><td>state machine mode (<code>bool-pack</code> + ZSTD 1)</td><td class="num"><strong>9,811</strong> (7.86×)</td><td class="num"><strong>4,808</strong> (7.42×)</td><td class="num"><strong>3,810</strong> (4.99×)</td></tr>
+<tr><td>Bit-unpack kernel (w=1..25)</td><td class="num"><strong>26,583–50,580</strong> (7.5–12.1×)</td><td class="num"><strong>24,578–33,370</strong> (7.1–11.1×)</td><td class="num"><strong>9,794–10,892</strong> (4.4–8.2×)</td><td class="num"><strong>7,099–8,546</strong></td></tr>
+<tr><td><code>int_bp</code> granule decode</td><td class="num"><strong>8,228</strong></td><td class="num"><strong>5,313</strong> (3.24×)</td><td class="num"><strong>1,998</strong> (2.37×)</td><td class="num"><strong>1,667</strong> (1.05×)</td></tr>
+<tr><td>float64 decimal decode</td><td class="num"><strong>6,391</strong></td><td class="num"><strong>3,851</strong> (3.13×)</td><td class="num"><strong>938</strong> (1.67×)</td><td class="num"><strong>520</strong> (1.01×)</td></tr>
+<tr><td>float64 decimal encode</td><td class="num"><strong>1,592</strong></td><td class="num"><strong>1,142</strong> (2.01×)</td><td class="num"><strong>544</strong> (2.06×)</td><td class="num"><strong>296</strong></td></tr>
+<tr><td>float32 <code>auto</code> decode (codec alone)</td><td class="num"><strong>5,426</strong></td><td class="num"><strong>3,863</strong> (2.59×)</td><td class="num"><strong>1,565</strong> (2.03×)</td><td class="num"><strong>1,456</strong> (1.04×)</td></tr>
+<tr><td>float32 <code>auto</code> encode (codec alone)</td><td class="num"><strong>2,237</strong></td><td class="num"><strong>1,916</strong> (2.43×)</td><td class="num"><strong>473</strong> (1.25×)</td><td class="num"><strong>447</strong> (2.03×)</td></tr>
+<tr><td>float32 <code>auto</code> decode (+ ZSTD 1)</td><td class="num"><strong>3,324</strong></td><td class="num"><strong>2,581</strong> (2.43×)</td><td class="num"><strong>1,169</strong> (2.27×)</td><td class="num"><strong>1,086</strong> (1.11×)</td></tr>
+<tr><td>float32 <code>auto</code> encode (+ ZSTD 1)</td><td class="num"><strong>681</strong></td><td class="num"><strong>553</strong> (1.41×)</td><td class="num"><strong>210</strong> (1.11×)</td><td class="num"><strong>190</strong> (1.43×)</td></tr>
+<tr><td>int64 totalizer (<code>int-for</code> + ZSTD 1)</td><td class="num"><strong>1,790</strong></td><td class="num"><strong>1,618</strong> (3.08×)</td><td class="num"><strong>775</strong> (2.84×)</td><td class="num"><strong>606</strong> (2.10×)</td></tr>
+<tr><td>bool door sensor (<code>bool-pack</code> + ZSTD 1)</td><td class="num"><strong>18,692</strong></td><td class="num"><strong>11,954</strong> (7.32×)</td><td class="num"><strong>4,846</strong> (5.56×)</td><td class="num"><strong>4,187</strong> (4.59×)</td></tr>
+<tr><td>bool coin flips (<code>bool-pack</code> + ZSTD 1)</td><td class="num"><strong>13,673</strong></td><td class="num"><strong>11,178</strong> (10.43×)</td><td class="num"><strong>4,692</strong> (8.16×)</td><td class="num"><strong>3,361</strong> (5.22×)</td></tr>
+<tr><td>state machine mode (<code>bool-pack</code> + ZSTD 1)</td><td class="num"><strong>12,123</strong></td><td class="num"><strong>9,883</strong> (7.92×)</td><td class="num"><strong>4,808</strong> (7.42×)</td><td class="num"><strong>3,810</strong> (4.99×)</td></tr>
 </tbody></table></div>
 <p>Note: on Intel Skylake, tsdb intentionally selects AVX2 kernels to avoid AVX-512 frequency downclocking.
 In embedded multi-thread queries on the Ryzen 9 7950X (32 threads, 100 million rows in buckets of 60 readings),

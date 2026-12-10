@@ -620,33 +620,35 @@ fifth reached the 48 GB limit, was killed and run again; the class's row in the 
 
 ## Codec throughput across CPUs (v0.11.0)
 
-Version 0.11.0 adds AVX2/AVX-512 bit-unpacking kernels, faster prefix-sum and decimal reconstruction, and format-9
-encodings (`int-for` frame-of-reference bitpacking for `int64`, `bool-pack` 1-bit/RLE packing for `bool` and `state`,
-`ts-for-bp` for jittery timestamps, and dividing scales). Single-thread throughput (pinned to CPU 0, mean of 5 rounds
-on quiet machines, M values/s) comparing pre-0.11.0 code against v0.11.0:
+Version 0.11.0 adds AVX2/AVX-512/AVX-512VBMI bit-unpacking kernels (separate Zen 4 double-pumped 256-bit and Zen 5
+native 512-bit paths), 8-wide AVX-512 decimal encoders, faster fused prefix-sum and decimal reconstruction, and
+format-9/10 encodings (`int-for` frame-of-reference bitpacking for `int64`, `bool-pack` 1-bit/RLE packing for `bool`
+and `state`, `ts-for-bp` for jittery timestamps, and dividing scales). Single-thread throughput (pinned to CPU 0, mean
+of 5 rounds on quiet machines, M values/s; 9950X and 7950X re-measured at `e94a3895` with the Zen 4 / Zen 5 VBMI
+kernels, speedups vs pre-0.11.0):
 
-| benchmark (1 thread, M values/s) | AMD Ryzen 9 7950X (AVX-512) | Intel Xeon Gold 6148 (Skylake, AVX2 kernels) | Intel Xeon E5-2697 v4 (Broadwell, AVX2) |
-|---|---:|---:|---:|
-| bit-unpack kernel (w=1..25) | **18,989–21,163** (5.5–8.6x) | **9,794–10,892** (4.4–8.2x) | **7,099–8,546** |
-| `int_bp` granule decode | **4,710** (2.87x) | **1,998** (2.37x) | **1,667** (1.05x) |
-| float64 decimal decode | **2,437** (1.98x) | **938** (1.67x) | **520** (1.01x) |
-| float64 decimal encode | **1,323** (2.33x) | **544** (2.06x) | **296** |
-| float32 `auto` decode (codec alone) | **3,702** (2.48x) | **1,565** (2.03x) | **1,456** (1.04x) |
-| float32 `auto` encode (codec alone) | **1,061** (1.34x) | **473** (1.25x) | **447** (2.03x) |
-| float32 `auto` decode (+ ZSTD 1) | **2,474** (2.33x) | **1,169** (2.27x) | **1,086** (1.11x) |
-| float32 `auto` encode (+ ZSTD 1) | **446** (1.14x) | **210** (1.11x) | **190** (1.43x) |
+| benchmark (1 thread, M values/s) | AMD Ryzen 9 9950X (Zen 5, AVX-512VBMI) | AMD Ryzen 9 7950X (Zen 4, AVX-512VBMI) | Intel Xeon Gold 6148 (Skylake, AVX2 kernels) | Intel Xeon E5-2697 v4 (Broadwell, AVX2) |
+|---|---:|---:|---:|---:|
+| bit-unpack kernel (w=1..25) | **26,583–50,580** (7.5–12.1x) | **24,578–33,370** (7.1–11.1x) | **9,794–10,892** (4.4–8.2x) | **7,099–8,546** |
+| `int_bp` granule decode | **8,228** | **5,313** (3.24x) | **1,998** (2.37x) | **1,667** (1.05x) |
+| float64 decimal decode | **6,391** | **3,851** (3.13x) | **938** (1.67x) | **520** (1.01x) |
+| float64 decimal encode | **1,592** | **1,142** (2.01x) | **544** (2.06x) | **296** |
+| float32 `auto` decode (codec alone) | **5,426** | **3,863** (2.59x) | **1,565** (2.03x) | **1,456** (1.04x) |
+| float32 `auto` encode (codec alone) | **2,237** | **1,916** (2.43x) | **473** (1.25x) | **447** (2.03x) |
+| float32 `auto` decode (+ ZSTD 1) | **3,324** | **2,581** (2.43x) | **1,169** (2.27x) | **1,086** (1.11x) |
+| float32 `auto` encode (+ ZSTD 1) | **681** | **553** (1.41x) | **210** (1.11x) | **190** (1.43x) |
 
 Typed compression (`build/type-bench`, 1 thread, after ZSTD 1):
 
-| dataset | type | bits/val (0.9.x -> 0.11.0) | codec (0.11.0) | Ryzen 9 7950X dec M/s | Xeon Gold 6148 dec M/s | Xeon E5-2697 v4 dec M/s |
-|---|---|---:|---|---:|---:|---:|
-| disk temperature, 0.1 °C | float64 | 0.88 -> **0.88** | decimal | **1,346** (1.55x) | **610** (1.40x) | **436** (1.03x) |
-| totalizer in whole liters | int64 | 1.17 -> **0.93** (-20.5%) | `int-for` | **1,590** (3.03x) | **775** (2.84x) | **606** (2.10x) |
-| rate, random 50k–70k | int64 | 16.01 -> **15.09** (-5.7%) | `int-for` | **4,769** (3.12x) | **2,285** (2.67x) | **1,175** (1.19x) |
-| event sequence | int64 | 0.03 -> **0.05** | `int-for` | **5,415** (4.02x) | **2,151** (3.07x) | **1,446** (1.46x) |
-| door, a few changes/hour | bool | 0.06 -> **0.02** (-67%) | `bool-pack` | **12,142** (7.43x) | **4,846** (5.56x) | **4,187** (4.59x) |
-| coin flips | bool | 1.29 -> **1.01** (-21.7%) | `bool-pack` | **10,440** (9.74x) | **4,692** (8.16x) | **3,361** (5.22x) |
-| machine mode (5 states) | state | 0.13 -> **0.06** (-54%) | `bool-pack` | **9,811** (7.86x) | **4,808** (7.42x) | **3,810** (4.99x) |
+| dataset | type | bits/val (0.9.x -> 0.11.0) | codec (0.11.0) | Ryzen 9 9950X dec M/s | Ryzen 9 7950X dec M/s | Xeon Gold 6148 dec M/s | Xeon E5-2697 v4 dec M/s |
+|---|---|---:|---|---:|---:|---:|---:|
+| disk temperature, 0.1 °C | float64 | 0.88 -> **0.88** | decimal | **1,790** | **1,432** (1.65x) | **610** (1.40x) | **436** (1.03x) |
+| totalizer in whole liters | int64 | 1.17 -> **0.93** (-20.5%) | `int-for` | **1,790** | **1,618** (3.08x) | **775** (2.84x) | **606** (2.10x) |
+| rate, random 50k–70k | int64 | 16.01 -> **15.09** (-5.7%) | `int-for` | **6,609** | **5,109** (3.34x) | **2,285** (2.67x) | **1,175** (1.19x) |
+| event sequence | int64 | 0.03 -> **0.05** | `int-for` | **6,790** | **5,306** (3.94x) | **2,151** (3.07x) | **1,446** (1.46x) |
+| door, a few changes/hour | bool | 0.06 -> **0.02** (-67%) | `bool-pack` | **18,692** | **11,954** (7.32x) | **4,846** (5.56x) | **4,187** (4.59x) |
+| coin flips | bool | 1.29 -> **1.01** (-21.7%) | `bool-pack` | **13,673** | **11,178** (10.43x) | **4,692** (8.16x) | **3,361** (5.22x) |
+| machine mode (5 states) | state | 0.13 -> **0.06** (-54%) | `bool-pack` | **12,123** | **9,883** (7.92x) | **4,808** (7.42x) | **3,810** (4.99x) |
 
 ## Multi-node cluster ingestion (v0.11.0)
 

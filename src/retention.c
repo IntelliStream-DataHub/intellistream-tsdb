@@ -150,9 +150,10 @@ static int ret_load(eng *db, bool writer)
             continue;
         }
         db->ret_ids = MAX(db->ret_ids, (uint64_t)series + 1); /* tsdb_set_retention refuses ids SERIES lacks: the open checks */
-        /* The table grows to the id: one SERIES lacks (a crafted record may name 2^32 - 1: 32 GB) is never applied.
-         * The writer's open fails on it (open_check_records), a reader reads it again at its next reload: the
-         * writer may have made the series after the reader read SERIES. */
+        /* The table grows to the id: one SERIES lacks (a crafted record may name 2^32 - 2: ~32 GB; 2^32 - 1 is
+         * RET_ALL_SERIES above and grows no table) is never applied. The writer's open fails on it
+         * (open_check_records), a reader reads it again at its next reload: the writer may have made the series
+         * after the reader read SERIES. */
         if (series >= nser) {
             if (writer)
                 continue;

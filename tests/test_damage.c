@@ -2496,7 +2496,7 @@ static void test_records_huge_id(const char *scratch)
             at = 0;
         uint8_t rec[24] = {0};
         size_t n = cls ? 24 : 16;
-        uint32_t s = UINT32_MAX;
+        uint32_t s = cls ? UINT32_MAX : UINT32_MAX - 1; /* RETENTION reserves UINT32_MAX for RET_ALL_SERIES */
         int64_t v = cls ? INT64_MIN : 86400000; /* CLASSES: from (then class 0 at +16); RETENTION: the limit */
         memcpy(rec + 4, &s, 4);
         memcpy(rec + 8, &v, 8);
@@ -2518,7 +2518,7 @@ static void test_records_huge_id(const char *scratch)
 #endif
             int w = try_open(dir); /* the writer: SERIES lacks the series, the open fails, nothing cut */
             if (w != TSDB_ERR_CORRUPT)
-                fprintf(stderr, "  %s naming series 2^32 - 1: the writer's open gave %s\n", file, tsdb_strerror(w));
+                fprintf(stderr, "  %s naming huge series %u: the writer's open gave %s\n", file, s, tsdb_strerror(w));
             tsdb_options ro = opts();
             ro.read_only = 1;
             int r = tsdb_open(dir, &ro, &db);
@@ -2530,7 +2530,7 @@ static void test_records_huge_id(const char *scratch)
                     rows = count_rows(db, id, &qrc);
                 tsdb_close(db);
             } else {
-                fprintf(stderr, "  %s naming series 2^32 - 1: a reader's open gave %s\n", file, tsdb_strerror(r));
+                fprintf(stderr, "  %s naming huge series %u: a reader's open gave %s\n", file, s, tsdb_strerror(r));
             }
             _exit(w == TSDB_ERR_CORRUPT && r == 0 && rows == 10 ? 0 : 1);
         }
@@ -2539,7 +2539,7 @@ static void test_records_huge_id(const char *scratch)
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
         CHECK(file_size(dir, file) == at + (off_t)n); /* kept for the operator */
     }
-    printf("  a RETENTION or CLASSES record of series 2^32 - 1 grows no table: the writer's open fails, a reader's not\n");
+    printf("  a RETENTION (2^32 - 2) or CLASSES (2^32 - 1) huge-id record grows no table: the writer's open fails, a reader's not\n");
     rm_rf(dir);
 }
 
