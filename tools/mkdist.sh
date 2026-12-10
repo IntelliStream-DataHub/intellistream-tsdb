@@ -17,6 +17,9 @@ mkdir -p "$stage/bin" "$stage/bench" "$stage/lib" "$stage/include" "$stage/tests
 cp "$b/tsdbd" "$b/tsdb" "$stage/bin/"
 for f in codec-bench type-bench tsdb-bench insert-bench tsdbc-bench scale-bench; do cp "$b/$f" "$stage/bench/"; done
 cp "$b/libtsdb.a" "$b/libtsdbclient.a" "$stage/lib/"
+if [ -f "$b/libtsdbclient.so" ]; then
+    cp "$b/libtsdbclient.so" "$stage/lib/"
+fi
 cp include/tsdb.h include/tsdb_protocol.h include/tsdb_wire.h include/tsdb_calendar.h client/tsdb_client.h client/tsdb_spool.h "$stage/include/"
 for t in test_tsdb test_types test_levels test_rs test_group test_follow test_volumes test_server test_stability test_ports; do
     cp "$b/$t" "$stage/tests/"
@@ -60,6 +63,9 @@ grep -q "github.com/IntelliStream-DataHub/intellistream-tsdb" "$stage/README.dis
 "$(dirname "$0")/check-third-party.sh" "$b/libtsdb.a" "$stage/THIRD-PARTY-NOTICES"
 if [ -f "$b/libtsdb.so" ]; then
     "$(dirname "$0")/check-release-hooks.sh" "$b/libtsdb.so"
+fi
+if [ -f "$b/libtsdbclient.so" ]; then
+    "$(dirname "$0")/check-release-hooks.sh" "$b/libtsdbclient.so"
 fi
 tar -C "$b" -czf "$b/$name.tar.gz" "$name"
 echo "$b/$name.tar.gz"

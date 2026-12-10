@@ -25,7 +25,7 @@ expected() {
     include/tsdb.h | include/tsdb_protocol.h | include/tsdb_wire.h | include/tsdb_calendar.h | examples/client.c \
         | client/tsdb_client.[ch] | client/tsdb_crypto.[ch] | client/tsdb_calendar.[ch] | client/tsdb_pack.[ch] \
         | client/tsdb_rdma.[ch] | client/tsdb_spool.[ch] \
-        | client/rust/* | client/python/* | client/python-common/* | client/java/* | connectors/pulsar/*)
+        | client/rust/* | client/python/* | client/python-common/* | client/java/* | client/java-native/* | connectors/pulsar/*)
         echo Apache-2.0 ;;
     *) echo AGPL-3.0-only ;;
     esac

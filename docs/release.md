@@ -34,7 +34,7 @@ Edit `VERSION`, then the other places that must say the same:
   matching entries in the `Cargo.lock` files (`cargo update -p intellistream-tsdb-client --offline` or edit the
   lines): every `client/*/Cargo.lock` and `tests/integration/rust/Cargo.lock` (a test crate
   that depends on the client; `cargo build --locked` there fails when it still names the old version)
-- `client/java/pom.xml`, `client/java-embedded/pom.xml` (its version and its dependency on `tsdb-client`),
+- `client/java/pom.xml`, `client/java-embedded/pom.xml`, `client/java-native/pom.xml` (their versions and dependency on `tsdb-client`; build the portable `tsdb-client-native` release JAR with `make dist-java-native` / `-Pdist` so it bundles `build-dist/libtsdbclient.so`),
   `connectors/pulsar/pom.xml` (its version and `tsdb-client.version`)
 - the version in the READMEs' jar and nar names (`grep -rnE "tsdb-(client|embedded|pulsar-sink)-0\." --include=*.md .`)
 

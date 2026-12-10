@@ -539,7 +539,7 @@ static int read_exact(tsdbc *c, void *dst, size_t n)
     uint8_t *o = dst;
     while (n) {
         if (c->roff == c->rlen) {
-            if (n >= c->rcap) { /* large bodies straight into place */
+            if (n >= c->rcap - 3) { /* large bodies straight into place */
                 ssize_t r = c->rdma ? tsdbc_rdma_read(c->rdma, o, n, c->fd, c->timeout_ms)
                                     : recv(c->fd, o, n, 0);
                 if (r <= 0) {
@@ -552,16 +552,17 @@ static int read_exact(tsdbc *c, void *dst, size_t n)
                 n -= (size_t)r;
                 continue;
             }
-            ssize_t r = c->rdma ? tsdbc_rdma_read(c->rdma, c->rbuf, c->rcap, c->fd, c->timeout_ms)
-                                : recv(c->fd, c->rbuf, c->rcap, 0);
+            /* Read at offset 3 so a 13-byte reply header places the body at offset 16 (8-byte aligned for zero-copy). */
+            ssize_t r = c->rdma ? tsdbc_rdma_read(c->rdma, c->rbuf + 3, c->rcap - 3, c->fd, c->timeout_ms)
+                                : recv(c->fd, c->rbuf + 3, c->rcap - 3, 0);
             if (r <= 0) {
                 if (r < 0 && errno == EINTR)
                     continue;
                 c->broken = true;
                 return TSDB_ERR_IO;
             }
-            c->rlen = (size_t)r;
-            c->roff = 0;
+            c->roff = 3;
+            c->rlen = 3 + (size_t)r;
         }
         size_t take = c->rlen - c->roff < n ? c->rlen - c->roff : n;
         memcpy(o, c->rbuf + c->roff, take);
@@ -580,6 +581,28 @@ static int read_exact(tsdbc *c, void *dst, size_t n)
 static void decode_err(tsdbc *c, int32_t st, const uint8_t *b, size_t n, uint8_t op);
 static int read_reply_raw(tsdbc *c, int32_t *status, const uint8_t **body, size_t *blen)
 {
+    /* Fast path: whole OK reply frame already buffered in c->rbuf with 8-byte aligned payload (zero copy). */
+    if (!c->broken && c->rlen - c->roff >= 13) {
+        const uint8_t *hdr = c->rbuf + c->roff;
+        uint32_t len, id;
+        memcpy(&len, hdr, 4);
+        memcpy(&id, hdr + 4, 4);
+        if (len >= 9 && len <= TSDB_MAX_FRAME + TSDB_MULTI_PREFIX && hdr[8] == TSDB_OP_REPLY && id == c->expect) {
+            size_t n = len - 9;
+            if (c->rlen - c->roff >= 13 + n && (((uintptr_t)(hdr + 13) & 7u) == 0)) {
+                int32_t st;
+                memcpy(&st, hdr + 9, 4);
+                if (st == 0) {
+                    *status = 0;
+                    *body = hdr + 13;
+                    *blen = n;
+                    c->roff += 13 + n;
+                    c->expect++;
+                    return 0;
+                }
+            }
+        }
+    }
     uint8_t hdr[13];
     int rc = read_exact(c, hdr, 13);
     if (rc)
@@ -1307,6 +1330,8 @@ int tsdbc_query_raw_ex(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, co
     memcpy(q + 25, &lim, 8);
     if ((rc = send_req(c, TSDB_OP_QUERY_RAW, q, opts ? 33 : 24, NULL, 0, NULL, 0, NULL, 0)) != 0)
         return rc;
+    int64_t ts_s[256];
+    float v_s[256];
     int64_t *ts = NULL;
     float *v = NULL;
     size_t cap = 0;
@@ -1327,26 +1352,36 @@ int tsdbc_query_raw_ex(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, co
             c->broken = true; /* whether more of the stream follows is unknown */
             break;
         }
-        if (!b[0])
+        uint8_t is_last = b[0];
+        if (!is_last)
             stream_more(c);
         if (n && !stopped) {
-            if (n > cap) { /* aligned copies of the columns */
-                free(ts);
-                free(v);
-                ts = malloc((size_t)n * 8);
-                v = malloc((size_t)n * 4);
-                cap = ts && v ? n : 0;
-                if (!cap) {
-                    rc = TSDB_ERR_NOMEM;
-                    c->broken = !b[0]; /* the rest of the stream stays unread */
-                    break;
+            int64_t *tp;
+            float *vp;
+            if (n <= 256) {
+                tp = ts_s;
+                vp = v_s;
+            } else {
+                if (n > cap) { /* aligned copies of the columns */
+                    free(ts);
+                    free(v);
+                    ts = malloc((size_t)n * 8);
+                    v = malloc((size_t)n * 4);
+                    cap = ts && v ? n : 0;
+                    if (!cap) {
+                        rc = TSDB_ERR_NOMEM;
+                        c->broken = !is_last; /* the rest of the stream stays unread */
+                        break;
+                    }
                 }
+                tp = ts;
+                vp = v;
             }
-            memcpy(ts, b + 5, (size_t)n * 8);
-            memcpy(v, b + 5 + (size_t)n * 8, (size_t)n * 4);
-            stopped = fn(ctx, ts, v, n) != 0; /* keep reading to the end of the stream */
+            memcpy(tp, b + 5, (size_t)n * 8);
+            memcpy(vp, b + 5 + (size_t)n * 8, (size_t)n * 4);
+            stopped = fn(ctx, tp, vp, n) != 0; /* keep reading to the end of the stream */
         }
-        if (b[0]) {
+        if (is_last) {
             rc = st ? st : (stopped ? TSDB_ERR_STOPPED : 0);
             break;
         }

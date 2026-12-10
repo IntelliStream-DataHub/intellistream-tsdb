@@ -18,16 +18,41 @@ final class Values {
     private Values() {
     }
 
+    /** Below this element count, indexed puts/gets avoid allocating a typed ByteBuffer view object. */
+    private static final int SMALL_BULK = 128;
+
     /** Writes {@code n} float32 values at the buffer's position and advances it; the caller checks the space. */
     static void put(ByteBuffer b, float[] a, int off, int n) {
+        if (n <= SMALL_BULK) {
+            putSmall(b, a, off, n);
+            return;
+        }
         b.asFloatBuffer().put(a, off, n);
         b.position(b.position() + n * BYTES);
     }
 
+    private static void putSmall(ByteBuffer b, float[] a, int off, int n) {
+        int p = b.position();
+        for (int i = 0; i < n; i++, p += BYTES)
+            b.putInt(p, Float.floatToRawIntBits(a[off + i]));
+        b.position(p);
+    }
+
     /** Reads {@code n} float32 values at the buffer's position and advances it. */
     static void get(ByteBuffer b, float[] a, int off, int n) {
+        if (n <= SMALL_BULK) {
+            getSmall(b, a, off, n);
+            return;
+        }
         b.asFloatBuffer().get(a, off, n);
         b.position(b.position() + n * BYTES);
+    }
+
+    private static void getSmall(ByteBuffer b, float[] a, int off, int n) {
+        int p = b.position();
+        for (int i = 0; i < n; i++, p += BYTES)
+            a[off + i] = Float.intBitsToFloat(b.getInt(p));
+        b.position(p);
     }
 
     /** A float32 column of {@code n} entries. */
@@ -39,14 +64,50 @@ final class Values {
     static void put(ByteBuffer b, Column c, int off, int n) {
         int p = b.position();
         switch (c.type()) {
-        case FLOAT32: b.asFloatBuffer().put(c.floats, off, n); break;
-        case FLOAT64: b.asDoubleBuffer().put(c.doubles, off, n); break;
-        case INT64: b.asLongBuffer().put(c.longs, off, n); break;
+        case FLOAT32:
+            if (n <= SMALL_BULK) {
+                float[] v = c.floats;
+                for (int i = 0; i < n; i++, p += 4)
+                    b.putInt(p, Float.floatToRawIntBits(v[off + i]));
+                b.position(p);
+                return;
+            }
+            b.asFloatBuffer().put(c.floats, off, n);
+            break;
+        case FLOAT64:
+            if (n <= SMALL_BULK) {
+                double[] v = c.doubles;
+                for (int i = 0; i < n; i++, p += 8)
+                    b.putLong(p, Double.doubleToRawLongBits(v[off + i]));
+                b.position(p);
+                return;
+            }
+            b.asDoubleBuffer().put(c.doubles, off, n);
+            break;
+        case INT64:
+            if (n <= SMALL_BULK) {
+                long[] v = c.longs;
+                for (int i = 0; i < n; i++, p += 8)
+                    b.putLong(p, v[off + i]);
+                b.position(p);
+                return;
+            }
+            b.asLongBuffer().put(c.longs, off, n);
+            break;
         case BOOL:
             for (int i = 0; i < n; i++)
                 b.put(p + i, (byte) (c.bools[off + i] ? 1 : 0));
             break;
-        default: b.asIntBuffer().put(c.states, off, n); break;
+        default:
+            if (n <= SMALL_BULK) {
+                int[] v = c.states;
+                for (int i = 0; i < n; i++, p += 4)
+                    b.putInt(p, v[off + i]);
+                b.position(p);
+                return;
+            }
+            b.asIntBuffer().put(c.states, off, n);
+            break;
         }
         b.position(p + n * c.type().width);
     }
@@ -55,14 +116,50 @@ final class Values {
     static void get(ByteBuffer b, Column c, int at, int n) {
         int p = b.position();
         switch (c.type()) {
-        case FLOAT32: b.asFloatBuffer().get(c.floats, at, n); break;
-        case FLOAT64: b.asDoubleBuffer().get(c.doubles, at, n); break;
-        case INT64: b.asLongBuffer().get(c.longs, at, n); break;
+        case FLOAT32:
+            if (n <= SMALL_BULK) {
+                float[] v = c.floats;
+                for (int i = 0; i < n; i++, p += 4)
+                    v[at + i] = Float.intBitsToFloat(b.getInt(p));
+                b.position(p);
+                return;
+            }
+            b.asFloatBuffer().get(c.floats, at, n);
+            break;
+        case FLOAT64:
+            if (n <= SMALL_BULK) {
+                double[] v = c.doubles;
+                for (int i = 0; i < n; i++, p += 8)
+                    v[at + i] = Double.longBitsToDouble(b.getLong(p));
+                b.position(p);
+                return;
+            }
+            b.asDoubleBuffer().get(c.doubles, at, n);
+            break;
+        case INT64:
+            if (n <= SMALL_BULK) {
+                long[] v = c.longs;
+                for (int i = 0; i < n; i++, p += 8)
+                    v[at + i] = b.getLong(p);
+                b.position(p);
+                return;
+            }
+            b.asLongBuffer().get(c.longs, at, n);
+            break;
         case BOOL:
             for (int i = 0; i < n; i++)
                 c.bools[at + i] = b.get(p + i) != 0;
             break;
-        default: b.asIntBuffer().get(c.states, at, n); break;
+        default:
+            if (n <= SMALL_BULK) {
+                int[] v = c.states;
+                for (int i = 0; i < n; i++, p += 4)
+                    v[at + i] = b.getInt(p);
+                b.position(p);
+                return;
+            }
+            b.asIntBuffer().get(c.states, at, n);
+            break;
         }
         b.position(p + n * c.type().width);
     }

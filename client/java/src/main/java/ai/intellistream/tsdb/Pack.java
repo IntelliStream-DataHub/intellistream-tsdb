@@ -44,32 +44,39 @@ final class Pack {
 
     static int reshape(long[] ts, Column col, long[] series, int off, int n, byte[] valid, byte[] out, Scratch sc) {
         int o = 0;
-        long prev = 0;
-        for (int i = off, end = off + n; i < end; i++) {
-            long t = ts[i];
-            long z = zigzag(t - prev);
-            if ((z & ~0x7fL) == 0L) {
-                out[o++] = (byte) z;
-            } else if ((z & ~0x3fffL) == 0L) {
-                out[o++] = (byte) (z | 0x80);
-                out[o++] = (byte) (z >>> 7);
-            } else {
-                o = putVarint(out, o, z);
+        if (n > 0) {
+            long prev = ts[off];
+            o = putVarint(out, o, zigzag(prev));
+            for (int i = off + 1, end = off + n; i < end; i++) {
+                long t = ts[i];
+                long z = zigzag(t - prev);
+                if ((z & ~0x7fL) == 0L) {
+                    out[o++] = (byte) z;
+                } else if ((z & ~0x3fffL) == 0L) {
+                    out[o++] = (byte) (z | 0x80);
+                    out[o++] = (byte) (z >>> 7);
+                } else {
+                    o = putVarint(out, o, z);
+                }
+                prev = t;
             }
-            prev = t;
         }
         o = planes(col, off, n, out, o, sc);
         if (valid != null) {
             System.arraycopy(valid, 0, out, o, valid.length);
             o += valid.length;
         }
-        if (series != null) {
-            long ps = 0;
-            for (int i = off, end = off + n; i < end; i++) {
+        if (series != null && n > 0) {
+            long ps = series[off];
+            o = putVarint(out, o, zigzag(ps));
+            for (int i = off + 1, end = off + n; i < end; i++) {
                 long s = series[i];
                 long z = zigzag(s - ps);
                 if ((z & ~0x7fL) == 0L) {
                     out[o++] = (byte) z;
+                } else if ((z & ~0x3fffL) == 0L) {
+                    out[o++] = (byte) (z | 0x80);
+                    out[o++] = (byte) (z >>> 7);
                 } else {
                     o = putVarint(out, o, z);
                 }
@@ -81,6 +88,8 @@ final class Pack {
 
     /** Tile width for L1D-resident byte-plane transpose: 1024 values * 8 planes = 8 KiB. */
     private static final int TILE = 1024;
+    /** Below this row count all planes fit comfortably in L1D without tile staging copies. */
+    private static final int DIRECT_PLANE_MAX = 2048;
 
     /** Byte planes of the little-endian wire values: plane b holds byte b of every value. */
     private static int planes(Column c, int off, int n, byte[] out, int o, Scratch sc) {
@@ -89,6 +98,17 @@ final class Pack {
         switch (c.type()) {
         case FLOAT32: {
             float[] v = c.floats;
+            if (n <= DIRECT_PLANE_MAX) {
+                int o1 = o + n, o2 = o + 2 * n, o3 = o + 3 * n;
+                for (int j = 0; j < n; j++) {
+                    int x = Float.floatToRawIntBits(v[off + j]); /* raw: the null NaN payload must survive */
+                    out[o + j] = (byte) x;
+                    out[o1 + j] = (byte) (x >>> 8);
+                    out[o2 + j] = (byte) (x >>> 16);
+                    out[o3 + j] = (byte) (x >>> 24);
+                }
+                return o + 4 * n;
+            }
             byte[] p0 = sc.p0, p1 = sc.p1, p2 = sc.p2, p3 = sc.p3;
             for (int i0 = 0; i0 < n; i0 += TILE) {
                 int m = Math.min(TILE, n - i0);
@@ -109,6 +129,17 @@ final class Pack {
         }
         case STATE: {
             int[] v = c.states;
+            if (n <= DIRECT_PLANE_MAX) {
+                int o1 = o + n, o2 = o + 2 * n, o3 = o + 3 * n;
+                for (int j = 0; j < n; j++) {
+                    int x = v[off + j];
+                    out[o + j] = (byte) x;
+                    out[o1 + j] = (byte) (x >>> 8);
+                    out[o2 + j] = (byte) (x >>> 16);
+                    out[o3 + j] = (byte) (x >>> 24);
+                }
+                return o + 4 * n;
+            }
             byte[] p0 = sc.p0, p1 = sc.p1, p2 = sc.p2, p3 = sc.p3;
             for (int i0 = 0; i0 < n; i0 += TILE) {
                 int m = Math.min(TILE, n - i0);
@@ -129,6 +160,22 @@ final class Pack {
         }
         case FLOAT64: {
             double[] v = c.doubles;
+            if (n <= DIRECT_PLANE_MAX) {
+                int o1 = o + n, o2 = o + 2 * n, o3 = o + 3 * n;
+                int o4 = o + 4 * n, o5 = o + 5 * n, o6 = o + 6 * n, o7 = o + 7 * n;
+                for (int j = 0; j < n; j++) {
+                    long x = Double.doubleToRawLongBits(v[off + j]); /* raw: the null NaN payload must survive */
+                    out[o + j] = (byte) x;
+                    out[o1 + j] = (byte) (x >>> 8);
+                    out[o2 + j] = (byte) (x >>> 16);
+                    out[o3 + j] = (byte) (x >>> 24);
+                    out[o4 + j] = (byte) (x >>> 32);
+                    out[o5 + j] = (byte) (x >>> 40);
+                    out[o6 + j] = (byte) (x >>> 48);
+                    out[o7 + j] = (byte) (x >>> 56);
+                }
+                return o + 8 * n;
+            }
             byte[] p0 = sc.p0, p1 = sc.p1, p2 = sc.p2, p3 = sc.p3;
             byte[] p4 = sc.p4, p5 = sc.p5, p6 = sc.p6, p7 = sc.p7;
             for (int i0 = 0; i0 < n; i0 += TILE) {
@@ -158,6 +205,22 @@ final class Pack {
         }
         case INT64: {
             long[] v = c.longs;
+            if (n <= DIRECT_PLANE_MAX) {
+                int o1 = o + n, o2 = o + 2 * n, o3 = o + 3 * n;
+                int o4 = o + 4 * n, o5 = o + 5 * n, o6 = o + 6 * n, o7 = o + 7 * n;
+                for (int j = 0; j < n; j++) {
+                    long x = v[off + j];
+                    out[o + j] = (byte) x;
+                    out[o1 + j] = (byte) (x >>> 8);
+                    out[o2 + j] = (byte) (x >>> 16);
+                    out[o3 + j] = (byte) (x >>> 24);
+                    out[o4 + j] = (byte) (x >>> 32);
+                    out[o5 + j] = (byte) (x >>> 40);
+                    out[o6 + j] = (byte) (x >>> 48);
+                    out[o7 + j] = (byte) (x >>> 56);
+                }
+                return o + 8 * n;
+            }
             byte[] p0 = sc.p0, p1 = sc.p1, p2 = sc.p2, p3 = sc.p3;
             byte[] p4 = sc.p4, p5 = sc.p5, p6 = sc.p6, p7 = sc.p7;
             for (int i0 = 0; i0 < n; i0 += TILE) {

@@ -40,6 +40,16 @@
 #define CRD_LL_ETH 2
 #define CRD_BATCH_MAX 32
 #define CRD_DRAIN_MS 3000
+#define CRD_DESIRED_INLINE 256u
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+static inline void crd_cpu_relax(void) { _mm_pause(); }
+#elif defined(__aarch64__)
+static inline void crd_cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
+#else
+static inline void crd_cpu_relax(void) {}
+#endif
 
 /* Dynamic libibverbs table (no direct ibv_* symbol references so binaries link without libibverbs). */
 struct crd_verbs {
@@ -340,6 +350,7 @@ struct tsdbc_rdma {
     size_t bytes;
     uint32_t lkey, qpn, psn;
     uint32_t slot, room;
+    uint32_t max_inline_data;
     uint16_t D, K, R, S;
     uint16_t peer_data, peer_ctl;
     struct crd_rslot *rs;
@@ -372,11 +383,12 @@ static void crd_repost_batch(tsdbc_rdma *r, const uint16_t *idxs, int count)
         for (int i = 0; i < m; i++) {
             uint32_t idx = idxs[off + i];
             sges[i] = (struct ibv_sge){(uintptr_t)crd_slot(r, idx), r->slot, r->lkey};
-            memset(&wrs[i], 0, sizeof wrs[i]);
-            wrs[i].wr_id = CRD_WR(CRD_WR_RECV, idx);
-            wrs[i].sg_list = &sges[i];
-            wrs[i].num_sge = 1;
-            wrs[i].next = (i + 1 < m) ? &wrs[i + 1] : NULL;
+            wrs[i] = (struct ibv_recv_wr){
+                .wr_id = CRD_WR(CRD_WR_RECV, idx),
+                .next = (i + 1 < m) ? &wrs[i + 1] : NULL,
+                .sg_list = &sges[i],
+                .num_sge = 1,
+            };
         }
         int e = ibv_post_recv(r->qp, &wrs[0], &bad);
         if (e) {
@@ -449,10 +461,13 @@ static void crd_pump(tsdbc_rdma *r, int closing)
 {
     struct ibv_wc wc[16];
     uint16_t rx_rep[CRD_BATCH_MAX];
-    int nrx = 0, n;
-    while ((n = ibv_poll_cq(r->cq, 16, wc)) > 0)
+    int nrx = 0, n = 0;
+    while ((n = ibv_poll_cq(r->cq, 16, wc)) > 0) {
         for (int i = 0; i < n; i++)
             crd_complete(r, &wc[i], closing, rx_rep, &nrx);
+        if (n < 16)
+            break;
+    }
     if (n < 0 && !closing && !r->err)
         r->err = EIO;
     if (nrx > 0 && !closing)
@@ -532,7 +547,7 @@ static void crd_maybe_credit(tsdbc_rdma *r)
     wr.sg_list = &sge;
     wr.num_sge = 1;
     wr.opcode = IBV_WR_SEND;
-    wr.send_flags = sig ? IBV_SEND_SIGNALED : 0;
+    wr.send_flags = (sig ? IBV_SEND_SIGNALED : 0) | (CRD_HDR <= r->max_inline_data ? IBV_SEND_INLINE : 0);
     int e = ibv_post_send(r->qp, &wr, &bad);
     if (e) {
         r->err = e;
@@ -580,6 +595,7 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
     uint64_t dl = timeout_ms > 0 ? t0 + (uint64_t)timeout_ms * 1000000ull : 0;
     int spin_us = r->poll_us > 0 ? r->poll_us : 25;
     uint64_t spin_until = t0 + (uint64_t)spin_us * 1000ull;
+    unsigned spins = 0;
     for (;;) {
         crd_pump(r, 0);
         if (want_out)
@@ -595,13 +611,19 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
         }
         if (want_out ? (r->cr_data > 0 && r->s_n < r->S) : (r->rq_n > 0))
             return 0;
+        if ((++spins & 15u) != 0) {
+            crd_cpu_relax();
+            continue;
+        }
         uint64_t now = crd_mono_ns();
         if (dl && now >= dl) {
             errno = ETIMEDOUT;
             return -1;
         }
-        if (now < spin_until)
+        if (now < spin_until) {
+            crd_cpu_relax();
             continue;
+        }
         int e = ibv_req_notify_cq(r->cq, 0);
         if (e) {
             r->err = e;
@@ -667,6 +689,7 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
             }
         }
         spin_until = crd_mono_ns() + (uint64_t)spin_us * 1000ull;
+        spins = 0;
     }
 }
 
@@ -740,13 +763,19 @@ tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_
     ia.cap.max_recv_wr = (uint32_t)r->R + 1;
     ia.cap.max_send_sge = 1;
     ia.cap.max_recv_sge = 1;
+    ia.cap.max_inline_data = CRD_DESIRED_INLINE;
     ia.qp_type = IBV_QPT_RC;
     ia.sq_sig_all = 0;
     r->qp = V.create_qp(dev->pd, &ia);
     if (!r->qp) {
+        ia.cap.max_inline_data = 0;
+        r->qp = V.create_qp(dev->pd, &ia);
+    }
+    if (!r->qp) {
         snprintf(err, errlen, "client rdma: create_qp failed: %s", strerror(errno));
         goto fail;
     }
+    r->max_inline_data = ia.cap.max_inline_data;
     struct ibv_qp_attr a;
     memset(&a, 0, sizeof a);
     a.qp_state = IBV_QPS_INIT;
@@ -947,13 +976,15 @@ ssize_t tsdbc_rdma_writev(tsdbc_rdma *r, const struct iovec *iov, int n, int tcp
             int sig = ++cur_unsig >= r->sig_every || cur_sn + 1 == r->S || r->dev->is_iwarp;
             if (sig)
                 cur_unsig = 0;
-            sges[nb] = (struct ibv_sge){(uintptr_t)slot, CRD_HDR + k, r->lkey};
+            uint32_t msg_len = CRD_HDR + k;
+            sges[nb] = (struct ibv_sge){(uintptr_t)slot, msg_len, r->lkey};
             memset(&wrs[nb], 0, sizeof wrs[nb]);
             wrs[nb].wr_id = CRD_WR(CRD_WR_SEND, si);
             wrs[nb].sg_list = &sges[nb];
             wrs[nb].num_sge = 1;
             wrs[nb].opcode = IBV_WR_SEND;
-            wrs[nb].send_flags = sig ? IBV_SEND_SIGNALED : 0;
+            wrs[nb].send_flags =
+                (sig ? IBV_SEND_SIGNALED : 0) | (msg_len <= r->max_inline_data ? IBV_SEND_INLINE : 0);
             if (nb > 0)
                 wrs[nb - 1].next = &wrs[nb];
             nb++;
@@ -1015,7 +1046,9 @@ ssize_t tsdbc_rdma_read(tsdbc_rdma *r, void *dst, size_t n, int tcp_fd, int time
         memcpy((uint8_t *)dst + got, crd_slot(r, idx) + CRD_HDR + s->off, k);
         s->off += (uint32_t)k;
         got += k;
+        int full_slot = 0;
         if (s->off == s->len) {
+            full_slot = (s->len == r->room);
             r->rq_head = (uint16_t)((r->rq_head + 1) % r->R);
             r->rq_n--;
             rx_rep[nrx++] = idx;
@@ -1025,7 +1058,7 @@ ssize_t tsdbc_rdma_read(tsdbc_rdma *r, void *dst, size_t n, int tcp_fd, int time
             }
             r->owed_data++;
         }
-        if (!r->rq_n && got < n && !r->err)
+        if (!r->rq_n && got < n && !r->err && full_slot)
             crd_pump(r, 0);
     }
     if (nrx > 0 && !r->err)

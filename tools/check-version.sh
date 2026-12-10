@@ -58,11 +58,13 @@ for f in $locks; do
 done
 # the first <version> after the project's own artifactId, and the dependencies on the Java client
 pom() { sed -n 's/^  <version>\(.*\)<\/version>$/\1/p' "$1" | head -n 1; }
-for f in client/java/pom.xml client/java-embedded/pom.xml connectors/pulsar/pom.xml; do
+for f in client/java/pom.xml client/java-embedded/pom.xml client/java-native/pom.xml connectors/pulsar/pom.xml; do
     want "$f" "$(pom $f)"
 done
 want "client/java-embedded/pom.xml (tsdb-client dependency)" \
     "$(grep -A2 '<artifactId>tsdb-client</artifactId>' client/java-embedded/pom.xml | sed -n 's/.*<version>\(.*\)<\/version>.*/\1/p')"
+want "client/java-native/pom.xml (tsdb-client dependency)" \
+    "$(grep -A2 '<artifactId>tsdb-client</artifactId>' client/java-native/pom.xml | sed -n 's/.*<version>\(.*\)<\/version>.*/\1/p')"
 want "connectors/pulsar/pom.xml (tsdb-client.version)" \
     "$(sed -n 's/.*<tsdb-client.version>\(.*\)<\/tsdb-client.version>.*/\1/p' connectors/pulsar/pom.xml)"
 [ $fail = 0 ] && echo "check-version: $v everywhere"

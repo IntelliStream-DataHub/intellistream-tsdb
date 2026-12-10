@@ -2,6 +2,7 @@
 package ai.intellistream.tsdb;
 
 import com.github.luben.zstd.ZstdCompressCtx;
+import java.nio.ByteBuffer;
 
 /**
  * zstd for packed inserts, through zstd-jni (the native library, as the C client uses it). Only this class
@@ -15,6 +16,7 @@ final class Compressor implements AutoCloseable {
     private final ZstdCompressCtx ctx;
     private int level = Integer.MIN_VALUE;
     private byte[] buf = new byte[0];
+    private ByteBuffer directSrc = ByteBuffer.allocateDirect(0);
 
     private Compressor(ZstdCompressCtx ctx) {
         this.ctx = ctx;
@@ -39,6 +41,30 @@ final class Compressor implements AutoCloseable {
         if (buf.length < bound)
             buf = new byte[(int) Math.min(bound, Integer.MAX_VALUE - 8)];
         return ctx.compressByteArray(buf, 0, buf.length, src, 0, len);
+    }
+
+    /**
+     * Compresses {@code src[0, len)} directly into direct {@link ByteBuffer} {@code dst} at {@code dstOff} when the
+     * worst-case bound fits in {@code dstCap}, avoiding JNI array pinning and the intermediate copy into {@code dst}.
+     * Returns the compressed length, or {@code -1} if {@code dstCap} is too small for the bound.
+     */
+    int compressInto(byte[] src, int len, int level, ByteBuffer dst, int dstOff, int dstCap) {
+        long bound = com.github.luben.zstd.Zstd.compressBound(len);
+        if (bound > dstCap)
+            return -1;
+        if (level != this.level) {
+            ctx.setLevel(level);
+            this.level = level;
+        }
+        if (directSrc.capacity() < len) {
+            int cap = len <= (1 << 20) ? Math.max(4096, Integer.highestOneBit(Math.max(1, len - 1)) << 1) : len;
+            if (cap < len)
+                cap = len;
+            directSrc = ByteBuffer.allocateDirect(cap);
+        }
+        if (len > 0)
+            directSrc.put(0, src, 0, len);
+        return ctx.compressDirectByteBuffer(dst, dstOff, dstCap, directSrc, 0, len);
     }
 
     byte[] out() {

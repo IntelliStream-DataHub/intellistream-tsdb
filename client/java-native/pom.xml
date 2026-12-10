@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <!-- Sibling module of client/java: requires Java 22+ (java.lang.foreign), while client/java stays on Java 17.
+       Shares all public value types (Points, Column, Bucket, Group, Latest, TsdbException, Status, ConnectOptions)
+       from ai.intellistream:tsdb-client. Both modules and libtsdbclient.so are Apache-2.0. -->
+  <groupId>ai.intellistream</groupId>
+  <artifactId>tsdb-client-native</artifactId>
+  <version>0.11.0</version>
+  <packaging>jar</packaging>
+
+  <name>tsdb-client-native</name>
+  <description>Java 22+ Panama FFM native network client for tsdbd (TCP and RDMA verbs via libtsdbclient.so)</description>
+  <url>https://intellistream.ai</url>
+  <organization>
+    <name>IntelliStream AS</name>
+    <url>https://intellistream.ai</url>
+  </organization>
+  <licenses>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <maven.compiler.release>22</maven.compiler.release>
+    <junit.version>5.13.1</junit.version>
+    <!-- Local dev builds bundle ../../build/libtsdbclient.so (fast local tests).
+         For portable release / Maven Central JARs, build `make dist` first and pass `-Pdist`
+         (or run `make dist-java-native`), which bundles ../../build-dist/libtsdbclient.so
+         (x86-64-v2, glibc <= 2.34, statically linked libzstd, verified by check-isa.sh / check-glibc.sh). -->
+    <tsdb.native.dir>${project.basedir}/../../build</tsdb.native.dir>
+    <tsdb.native.platform>linux-x86_64</tsdb.native.platform>
+    <tsdb.client.library></tsdb.client.library>
+    <tsdbd>${project.basedir}/../../build/tsdbd</tsdbd>
+    <tsdb.cli>${project.basedir}/../../build/tsdb</tsdb.cli>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>ai.intellistream</groupId>
+      <artifactId>tsdb-client</artifactId>
+      <version>0.11.0</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>${junit.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <profiles>
+    <profile>
+      <id>dist</id>
+      <properties>
+        <tsdb.native.dir>${project.basedir}/../../build-dist</tsdb.native.dir>
+      </properties>
+    </profile>
+    <profile>
+      <id>linux-x86_64</id>
+      <activation><os><family>unix</family><name>Linux</name><arch>amd64</arch></os></activation>
+      <properties><tsdb.native.platform>linux-x86_64</tsdb.native.platform></properties>
+    </profile>
+    <profile>
+      <id>linux-aarch64</id>
+      <activation><os><family>unix</family><name>Linux</name><arch>aarch64</arch></os></activation>
+      <properties><tsdb.native.platform>linux-aarch64</tsdb.native.platform></properties>
+    </profile>
+    <profile>
+      <id>macos-aarch64</id>
+      <activation><os><family>mac</family><arch>aarch64</arch></os></activation>
+      <properties><tsdb.native.platform>macos-aarch64</tsdb.native.platform></properties>
+    </profile>
+    <profile>
+      <id>macos-x86_64</id>
+      <activation><os><family>mac</family><arch>x86_64</arch></os></activation>
+      <properties><tsdb.native.platform>macos-x86_64</tsdb.native.platform></properties>
+    </profile>
+  </profiles>
+
+  <build>
+    <resources>
+      <resource>
+        <directory>${project.basedir}</directory>
+        <includes>
+          <include>LICENSE</include>
+          <include>NOTICE</include>
+        </includes>
+        <targetPath>META-INF</targetPath>
+      </resource>
+      <resource>
+        <directory>${tsdb.native.dir}</directory>
+        <includes>
+          <include>libtsdbclient.so</include>
+          <include>libtsdbclient.dylib</include>
+        </includes>
+        <targetPath>ai/intellistream/tsdb/ffm/native/${tsdb.native.platform}</targetPath>
+      </resource>
+    </resources>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.14.0</version>
+        <configuration>
+          <compilerArgs>
+            <arg>-Xlint:all</arg>
+          </compilerArgs>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.3</version>
+        <configuration>
+          <argLine>--enable-native-access=ALL-UNNAMED</argLine>
+          <systemPropertyVariables>
+            <tsdb.client.library>${tsdb.client.library}</tsdb.client.library>
+            <tsdbd>${tsdbd}</tsdbd>
+            <tsdb.cli>${tsdb.cli}</tsdb.cli>
+            <tsdb.include>${project.basedir}/../../include</tsdb.include>
+            <tsdb.client.include>${project.basedir}/../../client</tsdb.client.include>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.4.2</version>
+        <configuration>
+          <archive>
+            <manifest>
+              <addClasspath>true</addClasspath>
+              <classpathPrefix>lib/</classpathPrefix>
+            </manifest>
+            <manifestEntries>
+              <Automatic-Module-Name>ai.intellistream.tsdb.ffm</Automatic-Module-Name>
+              <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+            </manifestEntries>
+          </archive>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-javadoc-plugin</artifactId>
+        <version>3.12.0</version>
+        <configuration>
+          <doclint>all</doclint>
+          <failOnWarnings>true</failOnWarnings>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.8.0</version>
+        <executions>
+          <execution>
+            <id>runtime-libs</id>
+            <phase>package</phase>
+            <goals>
+              <goal>copy-dependencies</goal>
+            </goals>
+            <configuration>
+              <includeScope>runtime</includeScope>
+              <outputDirectory>${project.build.directory}/lib</outputDirectory>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

@@ -255,7 +255,7 @@ LIB  := $(B)/libtsdb.a
 CLIB := $(B)/libtsdbclient.a
 BINS := $(B)/tsdb $(B)/tsdb-bench $(B)/test_tsdb
 
-all: $(LIB) $(B)/libtsdbd_core.a $(B)/libtsdb.$(SOEXT) $(B)/tsdb $(B)/tsdb-bench $(B)/codec-bench $(B)/insert-bench $(B)/tsdbd $(CLIB) $(B)/tsdbc-bench $(B)/outage-load $(B)/scale-bench $(B)/type-bench $(B)/twa-bench $(B)/fold-bench $(B)/threads-bench $(B)/wtail-bench $(B)/decode-bench $(B)/link-bench $(B)/tier-bench $(B)/dropcache $(EC_BENCH)
+all: $(LIB) $(B)/libtsdbd_core.a $(B)/libtsdb.$(SOEXT) $(B)/tsdb $(B)/tsdb-bench $(B)/codec-bench $(B)/insert-bench $(B)/tsdbd $(CLIB) $(B)/libtsdbclient.$(SOEXT) $(B)/tsdbc-bench $(B)/outage-load $(B)/scale-bench $(B)/type-bench $(B)/twa-bench $(B)/fold-bench $(B)/threads-bench $(B)/wtail-bench $(B)/decode-bench $(B)/link-bench $(B)/tier-bench $(B)/dropcache $(EC_BENCH)
 
 $(B)/%.o: src/%.c src/internal.h src/scrub.h src/stats_priv.h src/compat.h src/ext80.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h $(R7_HDR) | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -1041,7 +1041,7 @@ DIST_VARS   = B=$(DIST_B) TSDBD=$(DIST_B)/tsdbd ARCH="$(DIST_ARCH) -include tool
               TSDB_TEST_HOOKS=0
 DIST_BINS   = tsdbd tsdb codec-bench type-bench twa-bench fold-bench tsdb-bench insert-bench tsdbc-bench scale-bench
 DIST_TESTS  = test_tsdb test_types test_levels test_rs test_group test_lttb test_twa test_spread test_limits test_follow test_volumes test_server test_stability test_ports
-DIST_FILES  = $(addprefix $(DIST_B)/,$(DIST_BINS) $(DIST_TESTS) libcrashfs.so)
+DIST_FILES  = $(addprefix $(DIST_B)/,$(DIST_BINS) $(DIST_TESTS) libcrashfs.so libtsdbclient.$(SOEXT))
 
 DIST_SIG    = $$($(CC) --version | head -n 1) | $(CC) | $(CFLAGS) | $(subst ",,$(DIST_VARS)) | $(RDMA_FLAGS) | $(TLS_FLAGS) | $(LV_FLAGS_v3) | $(LV_FLAGS_v4) | $(LV_FLAGS_zen4) | $(LV_FLAGS_zen5) \
               | $$(cksum <tools/glibc-compat.h)
@@ -1070,7 +1070,8 @@ dist:
 	tools/check-glibc.sh -c $(GLIBC_MAX) $(DIST_FILES)
 	tools/check-isa.sh $(DIST_B) $(DIST_FILES)
 	tools/check-rdma-syms.sh $(if $(filter 1,$(NO_RDMA)),,--rdma) $(if $(filter 1,$(NO_RDMA_CM)),,--rdma-cm) $(DIST_B)/tsdbd
-	tools/check-release-hooks.sh $(DIST_B)/tsdbd $(DIST_B)/tsdb $(DIST_B)/libtsdb.$(SOEXT) $(DIST_B)/libtsdb.a $(DIST_B)/libtsdbclient.a
+	tools/check-rdma-syms.sh $(if $(filter 1,$(NO_RDMA)),,--rdma) $(DIST_B)/libtsdbclient.$(SOEXT)
+	tools/check-release-hooks.sh $(DIST_B)/tsdbd $(DIST_B)/tsdb $(DIST_B)/libtsdb.$(SOEXT) $(DIST_B)/libtsdb.a $(DIST_B)/libtsdbclient.a $(DIST_B)/libtsdbclient.$(SOEXT)
 	CC="$(CC)" BUILD_ID="$(TSDB_VERSION)" tools/mkdist.sh $(DIST_B) $(RELEASE_VERSION)
 
 # The tarball's own test suite on this machine, every CPU level included.
@@ -1144,6 +1145,17 @@ test-java-embedded: $(B)/tsdbd $(B)/tsdb $(B)/libtsdb.$(SOEXT)
 	cd client/java && mvn -q $(JAVA_M2) install -DskipTests
 	cd client/java-embedded && mvn -q $(JAVA_M2) test
 
+test-java-native: $(B)/tsdbd $(B)/tsdb $(B)/libtsdbclient.$(SOEXT)
+	cd client/java && mvn -q $(JAVA_M2) install -DskipTests
+	cd client/java-native && mvn -q $(JAVA_M2) test
+
+# Portable release jar of tsdb-client-native: bundles build-dist/libtsdbclient.so (x86-64-v2, glibc <= 2.34,
+# static libzstd, zero libibverbs/liburing link deps, release hooks checked). Use this target before Maven Central.
+dist-java-native: dist
+	cd client/java && mvn -q $(JAVA_M2) install -DskipTests
+	cd client/java-native && mvn -q $(JAVA_M2) -Pdist -DskipTests clean package
+	tools/check-package-licenses.sh jar client/java-native/target/tsdb-client-native-$(RELEASE_VERSION).jar apache
+
 # Every package carries the LICENSE of its own licence (Apache-2.0 for the client libraries, AGPL-3.0-only for the
 # engine and the embedded bindings, LICENSING.md) and NOTICE, and those that pack other software its notices
 # (docs/licenses.md): the Rust crates (cargo package --list), the four jars and the Pulsar NAR, built here without
@@ -1160,17 +1172,20 @@ test-licenses: check-cargo-locks
 	tools/check-package-licenses.sh jar client/java/target/tsdb-client-$(RELEASE_VERSION).jar apache
 	cd client/java-embedded && mvn -q $(JAVA_M2) -DskipTests package
 	tools/check-package-licenses.sh jar client/java-embedded/target/tsdb-embedded-$(RELEASE_VERSION).jar agpl
+	cd client/java-native && mvn -q $(JAVA_M2) -DskipTests package
+	tools/check-package-licenses.sh jar client/java-native/target/tsdb-client-native-$(RELEASE_VERSION).jar apache
 	cd connectors/pulsar && mvn -q $(JAVA_M2) -DskipTests package
 	tools/check-package-licenses.sh nar connectors/pulsar/target/tsdb-pulsar-sink-$(RELEASE_VERSION).nar apache
 
-# The three Java targets (test-java, test-java-embedded, test-licenses) all build client/java (and its target/), so
+# The Java targets (test-java, test-java-embedded, test-java-native, test-licenses) all build client/java (and its target/), so
 # `make -j4 test-clients` runs them one after the other: two Maven runs in one target/ overwrote each other's classes
 # ("Unable to create test class", 1 run in 5 on 4 CPUs). The Rust and Python targets run beside them; what the
 # sub-makes need is built here first, once, by this make.
 .PHONY: test-clients-java
-test-clients-java: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER) $(B)/libtsdb.$(SOEXT)
+test-clients-java: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER) $(B)/libtsdb.$(SOEXT) $(B)/libtsdbclient.$(SOEXT)
 	$(MAKE) test-java
 	$(MAKE) test-java-embedded
+	$(MAKE) test-java-native
 	$(MAKE) test-licenses
 	$(MAKE) test-pulsar
 
@@ -1243,7 +1258,7 @@ integration-tests-dist: dist integ-rust integ-python integ-java
 	    $(ZSTD_LIB) -lpthread -lm
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
-.PHONY: test-rdma check-rdma-syms check-cargo-locks arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
+.PHONY: test-rdma check-rdma-syms check-cargo-locks arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-java-native dist-java-native test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
 
 $(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
@@ -1849,8 +1864,24 @@ $(B)/tsdb_pack.o: client/tsdb_pack.c client/tsdb_pack.h include/tsdb_protocol.h 
 $(B)/tsdb_spool.o: client/tsdb_spool.c client/tsdb_spool.h client/tsdb_client.h include/tsdb.h include/tsdb_wire.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(CLIB): $(B)/tsdb_client.o $(B)/tsdb_rdma.o $(B)/tsdb_pack.o $(B)/tsdb_calendar.o $(B)/tsdb_crypto.o $(B)/tsdb_spool.o
+CLIB_OBJ := $(B)/tsdb_client.o $(B)/tsdb_rdma.o $(B)/tsdb_pack.o $(B)/tsdb_calendar.o $(B)/tsdb_crypto.o $(B)/tsdb_spool.o
+CLIB_LIBS := $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
+
+$(CLIB): $(CLIB_OBJ)
 	$(AR) rcs $@ $^
+
+# The Apache-2.0 client library as a shared library for Java 22+ FFM (client/java-native), Rust and Python bindings.
+# Built strictly from the Apache-2.0 client objects (same as libtsdbclient.a), with no liburing or libibverbs linkage.
+ifeq ($(UNAME_S),Darwin)
+$(B)/libtsdbclient.$(SOEXT): $(CLIB_OBJ) tools/libtsdbclient.map
+	nm -gUj $(CLIB_OBJ) | grep -E '^_tsdbc_' | grep -vE '^_(tsdbc_rdma_|tsdbc_test_)' | sort -u > $(B)/libtsdbclient.exports
+	$(CC) $(CFLAGS) -dynamiclib -Wl,-exported_symbols_list,$(B)/libtsdbclient.exports \
+	    -install_name @rpath/libtsdbclient.dylib -o $@ $(CLIB_OBJ) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+else
+$(B)/libtsdbclient.so: $(CLIB_OBJ) tools/libtsdbclient.map
+	$(CC) $(CFLAGS) -shared -Wl,-Bsymbolic -Wl,--version-script=tools/libtsdbclient.map -Wl,-soname,libtsdbclient.so -o $@ \
+	    $(CLIB_OBJ) $(CLIB_LIBS)
+endif
 
 $(B)/tsdbc-bench: tools/tsdbc-bench.c client/tsdb_client.h tools/common.h tools/datasets.h tools/cbench.h $(CLIB)
 	$(CC) $(CFLAGS) -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(if $(filter 1,$(NO_RDMA)),,-Wl,--push-state,--as-needed -ldl -Wl,--pop-state) $(LINK_EXTRA)
@@ -3156,8 +3187,9 @@ check-default-goal:
 test: check-version check-compat check-rdma-syms
 # tsdbd names no ibv_ or rdma_ symbol and needs no RDMA library (dlopen, docs/design-rdma.md §5.4); --rdma: the
 # transport is in it
-check-rdma-syms: $(B)/tsdbd
+check-rdma-syms: $(B)/tsdbd $(B)/libtsdbclient.$(SOEXT)
 	tools/check-rdma-syms.sh $(if $(filter 1,$(NO_RDMA)),,--rdma) $(if $(filter 1,$(NO_RDMA_CM)),,--rdma-cm) $(B)/tsdbd
+	tools/check-rdma-syms.sh $(if $(filter 1,$(NO_RDMA)),,--rdma) $(B)/libtsdbclient.$(SOEXT)
 check-version: $(B)/tsdbd $(B)/tsdb
 	tools/check-version.sh $(B)
 check-compat: $(B)/tsdbd $(B)/tsdb

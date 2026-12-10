@@ -45038,9 +45038,18 @@ static void bk2_transfer(int via, const char *name, uint32_t vnum, uint32_t targ
     uint8_t *trep = NULL;
     size_t treplen = 0;
     int trc = admin(via, CLUSTER_OP_VOLUME_TRANSFER, treq, tlen, 1, &trep, &treplen);
+    if (trc != 0) {
+        char why[160] = "";
+        if (trep && treplen > 0) {
+            size_t n = treplen < sizeof why - 1 ? treplen : sizeof why - 1;
+            memcpy(why, trep, n);
+            why[n] = '\0';
+        }
+        free(trep);
+        die("backup2 (%s): transfer to %" PRIu32 " failed: %s%s%s", what, target, cluster_strerror(trc),
+            why[0] ? " — " : "", why);
+    }
     free(trep);
-    if (trc != 0)
-        die("backup2 (%s): transfer to %" PRIu32 " failed: %s", what, target, cluster_strerror(trc));
     struct meta_volume mv;
     for (uint64_t t0 = now_ms(); now_ms() - t0 < 15000; usleep(100000))
         if (vol_rec(via, name, &mv) && mv.leader == target)
@@ -45207,6 +45216,9 @@ static void scen_backup2(void)
     /* 2. Transfer away, then kill -9 and restart the old leader at once: it comes back as a replica without a worker
      * and drops the resent command; the backup must still finish. Killing a node that is not the Raft leader. */
     {
+        /* Ensure the old leader from step 1 has re-entered the ISR before transferring back to it (under ASan
+         * rejoin can take longer than step 1's 2 s settle sleep). */
+        await_isr(0, "bkvol1", 3, 20000, "bkvol1 3/3 ISR before case 2");
         struct meta_volume mv;
         vol_rec(0, "bkvol1", &mv);
         int cur = server_of(mv.leader);

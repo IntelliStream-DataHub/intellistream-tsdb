@@ -338,6 +338,7 @@ jobs:
             ci-logs
             client/java/target/surefire-reports
             client/java-embedded/target/surefire-reports
+            client/java-native/target/surefire-reports
           if-no-files-found: ignore
           retention-days: 14
 

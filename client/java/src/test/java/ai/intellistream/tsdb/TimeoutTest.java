@@ -285,6 +285,59 @@ class TimeoutTest {
         assertTrue(ms >= 100 && ms < 2_000, ms + " ms");
     }
 
+    @Test
+    void blockingClientCanSwitchToTimeoutAndBack() throws Exception {
+        serve((s, r) -> {
+            int[] first = readRequest(s);
+            s.getOutputStream().write(ack(first[0]));
+            s.getOutputStream().flush();
+            readRequest(s);
+            hold(r);
+        });
+        try (TsdbClient c = TsdbClient.connect("127.0.0.1", listener.getLocalPort())) {
+            assertEquals(Duration.ZERO, c.requestTimeout());
+            c.flush(); /* runs in blocking mode */
+            c.setRequestTimeout(Duration.ofMillis(150)); /* switches blocking -> non-blocking selector */
+            c.setRequestTimeout(Duration.ZERO); /* switches back to blocking */
+            c.setRequestTimeout(Duration.ofMillis(150)); /* switches to non-blocking again */
+            long t = System.nanoTime();
+            TsdbException e = assertThrows(TsdbException.class, c::flush);
+            long ms = (System.nanoTime() - t) / 1_000_000;
+            assertEquals(Status.ERR_IO, e.status());
+            assertTrue(e.isTimeout(), "not a timeout: " + e);
+            assertTrue(ms >= 100 && ms < 2_000, ms + " ms");
+            assertFalse(c.isOpen());
+        }
+    }
+
+    @Test
+    void interruptUnblocksBlockingClient() throws Exception {
+        serve((s, r) -> {
+            readRequest(s);
+            hold(r);
+        });
+        try (TsdbClient c = TsdbClient.connect("127.0.0.1", listener.getLocalPort())) {
+            Thread caller = Thread.currentThread();
+            Thread kicker = new Thread(() -> {
+                try {
+                    Thread.sleep(150);
+                } catch (InterruptedException ignored) {
+                }
+                caller.interrupt();
+            });
+            kicker.setDaemon(true);
+            kicker.start();
+            long t = System.nanoTime();
+            TsdbException e = assertThrows(TsdbException.class, () -> c.series("a"));
+            long ms = (System.nanoTime() - t) / 1_000_000;
+            Thread.interrupted(); /* clear interrupt status for test cleanup */
+            assertEquals(Status.ERR_IO, e.status());
+            assertFalse(e.isTimeout(), "interrupt should not look like a timeout: " + e);
+            assertTrue(ms < 2_000, "took " + ms + " ms");
+            assertFalse(c.isOpen());
+        }
+    }
+
     /** A listener whose accept queue is full: further SYNs are dropped, so a connect hangs whatever the routing. */
     void fillAcceptQueue() throws Exception {
         listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());

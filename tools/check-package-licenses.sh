@@ -133,8 +133,8 @@ crate)
 sources)
     # directory:licence of every package directory; the AGPL ones that hold Apache files also carry the Apache text
     for spec in client/rust:apache client/python:apache client/python-common:apache client/java:apache \
-                connectors/pulsar:apache client/rust-sys:agpl client/rust-embedded:agpl client/python-embedded:agpl \
-                client/java-embedded:agpl; do
+                client/java-native:apache connectors/pulsar:apache client/rust-sys:agpl client/rust-embedded:agpl \
+                client/python-embedded:agpl client/java-embedded:agpl; do
         d=${spec%%:*}; l=${spec#*:}
         same "$d/LICENSE" "$(ref_license "$l")" < "$root/$d/LICENSE"
         same "$d/NOTICE" "$(ref_notice "$l")" < "$root/$d/NOTICE"

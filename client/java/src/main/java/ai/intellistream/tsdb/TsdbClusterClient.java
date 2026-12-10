@@ -10,11 +10,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Thread-safe, cluster-aware smart-routing client with per-node connection pooling, background topology refresh,
@@ -40,9 +40,15 @@ public final class TsdbClusterClient implements AutoCloseable {
     /** Minimum spacing between reactive topology refreshes during failover bursts. */
     private static final long REACTIVE_COALESCE_NANOS = 50_000_000L;
 
+    /** Maximum dense volume id cached in a flat array for O(1) lock-free routing. */
+    private static final int FAST_VOL_LIMIT = 4096;
+
     private final List<String> seeds;
     private final ClusterOptions opts;
     private final ConnectOptions poolConnectOpts;
+    private final ReconnectOptions reconnectOpts;
+    private final long retryNanos;
+    private final int maxIoAttempts;
     private final ConcurrentHashMap<String, NodePool> pools = new ConcurrentHashMap<>();
     private final AtomicInteger rr = new AtomicInteger();
     private final AtomicLong refreshes = new AtomicLong();
@@ -105,9 +111,12 @@ public final class TsdbClusterClient implements AutoCloseable {
     private TsdbClusterClient(List<String> seeds, ClusterOptions opts) throws TsdbException {
         this.seeds = seeds;
         this.opts = opts;
+        this.reconnectOpts = opts.connectOptions().reconnectOptions();
+        this.retryNanos = opts.retry().toNanos();
+        this.maxIoAttempts = reconnectOpts.maxAttempts();
         /* Inside per-node pools, TsdbClusterClient handles MOVED routing and reconnect backoff directly. */
         this.poolConnectOpts = opts.connectOptions()
-                .reconnect(opts.connectOptions().reconnectOptions().setEnabled(false));
+                .reconnect(reconnectOpts.setEnabled(false));
 
         TsdbClient first = null;
         String firstAddr = null;
@@ -137,7 +146,7 @@ public final class TsdbClusterClient implements AutoCloseable {
                 throw e;
             }
         }
-        this.routes = RouteTable.from(topo, firstAddr, seeds);
+        this.routes = withPools(RouteTable.from(topo, firstAddr, seeds));
         this.refreshes.set(1);
         poolFor(firstAddr).checkin(first);
 
@@ -347,11 +356,23 @@ public final class TsdbClusterClient implements AutoCloseable {
      * @throws TsdbException on failure
      */
     public void insert(long seriesId, long[] timestamps, float[] values) throws TsdbException {
+        ensureOpen();
         int vol = volumeOf(seriesId);
-        exec(() -> addrForVolume(vol), false, c -> {
-            c.insert(seriesId, timestamps, values);
-            return null;
-        });
+        NodePool pool = poolForVolume(vol);
+        TsdbClient client = null;
+        try {
+            client = pool.checkout();
+            client.insert(seriesId, timestamps, values);
+            pool.checkin(client);
+        } catch (TsdbException e) {
+            execAfterFailure(() -> addrForVolume(vol), pool, client, e, false, c -> {
+                c.insert(seriesId, timestamps, values);
+                return null;
+            });
+        } catch (Throwable t) {
+            releaseAfterThrowable(pool, client);
+            throw t;
+        }
     }
 
     /**
@@ -419,11 +440,23 @@ public final class TsdbClusterClient implements AutoCloseable {
      * @throws TsdbException on failure
      */
     public void insertSeriesValues(long seriesId, long[] timestamps, Column values) throws TsdbException {
+        ensureOpen();
         int vol = volumeOf(seriesId);
-        exec(() -> addrForVolume(vol), false, c -> {
-            c.insertSeriesValues(seriesId, timestamps, values);
-            return null;
-        });
+        NodePool pool = poolForVolume(vol);
+        TsdbClient client = null;
+        try {
+            client = pool.checkout();
+            client.insertSeriesValues(seriesId, timestamps, values);
+            pool.checkin(client);
+        } catch (TsdbException e) {
+            execAfterFailure(() -> addrForVolume(vol), pool, client, e, false, c -> {
+                c.insertSeriesValues(seriesId, timestamps, values);
+                return null;
+            });
+        } catch (Throwable t) {
+            releaseAfterThrowable(pool, client);
+            throw t;
+        }
     }
 
     /**
@@ -520,8 +553,22 @@ public final class TsdbClusterClient implements AutoCloseable {
      * @throws TsdbException on failure
      */
     public Points queryPoints(long seriesId, long start, long end, Order order, long limit) throws TsdbException {
+        ensureOpen();
         int vol = volumeOf(seriesId);
-        return exec(() -> addrForVolume(vol), true, c -> c.queryPoints(seriesId, start, end, order, limit));
+        NodePool pool = poolForVolume(vol);
+        TsdbClient client = null;
+        try {
+            client = pool.checkout();
+            Points out = client.queryPoints(seriesId, start, end, order, limit);
+            pool.checkin(client);
+            return out;
+        } catch (TsdbException e) {
+            return execAfterFailure(() -> addrForVolume(vol), pool, client, e, true,
+                    c -> c.queryPoints(seriesId, start, end, order, limit));
+        } catch (Throwable t) {
+            releaseAfterThrowable(pool, client);
+            throw t;
+        }
     }
 
     /**
@@ -549,8 +596,22 @@ public final class TsdbClusterClient implements AutoCloseable {
      * @throws TsdbException on failure
      */
     public ValuePoints queryValues(long seriesId, long start, long end, Order order, long limit) throws TsdbException {
+        ensureOpen();
         int vol = volumeOf(seriesId);
-        return exec(() -> addrForVolume(vol), true, c -> c.queryValues(seriesId, start, end, order, limit));
+        NodePool pool = poolForVolume(vol);
+        TsdbClient client = null;
+        try {
+            client = pool.checkout();
+            ValuePoints out = client.queryValues(seriesId, start, end, order, limit);
+            pool.checkin(client);
+            return out;
+        } catch (TsdbException e) {
+            return execAfterFailure(() -> addrForVolume(vol), pool, client, e, true,
+                    c -> c.queryValues(seriesId, start, end, order, limit));
+        } catch (Throwable t) {
+            releaseAfterThrowable(pool, client);
+            throw t;
+        }
     }
 
     /**
@@ -564,8 +625,22 @@ public final class TsdbClusterClient implements AutoCloseable {
      * @throws TsdbException on failure
      */
     public List<Bucket> queryAgg(long seriesId, long start, long end, long intervalMs) throws TsdbException {
+        ensureOpen();
         int vol = volumeOf(seriesId);
-        return exec(() -> addrForVolume(vol), true, c -> c.queryAgg(seriesId, start, end, intervalMs));
+        NodePool pool = poolForVolume(vol);
+        TsdbClient client = null;
+        try {
+            client = pool.checkout();
+            List<Bucket> out = client.queryAgg(seriesId, start, end, intervalMs);
+            pool.checkin(client);
+            return out;
+        } catch (TsdbException e) {
+            return execAfterFailure(() -> addrForVolume(vol), pool, client, e, true,
+                    c -> c.queryAgg(seriesId, start, end, intervalMs));
+        } catch (Throwable t) {
+            releaseAfterThrowable(pool, client);
+            throw t;
+        }
     }
 
     /**
@@ -646,17 +721,101 @@ public final class TsdbClusterClient implements AutoCloseable {
             throw new IllegalStateException("cluster client is closed");
     }
 
-    private <T> T exec(AddrPicker picker, boolean idempotent, ClientCall<T> call) throws TsdbException {
-        ensureOpen();
-        long retryNanos = opts.retry().toNanos();
+    private void releaseAfterThrowable(NodePool pool, TsdbClient client) {
+        if (client == null)
+            return;
+        if (client.isOpen())
+            pool.checkin(client);
+        else
+            closeQuietly(client);
+    }
+
+    private <T> T execAfterFailure(AddrPicker picker, NodePool pool, TsdbClient client, TsdbException firstErr,
+            boolean idempotent, ClientCall<T> call) throws TsdbException {
         long deadline = 0;
         boolean deadlineSet = false;
         int movedTries = 0;
         int ioAttempt = 0;
-        ReconnectOptions ro = opts.connectOptions().reconnectOptions();
-        int maxIoAttempts = ro.maxAttempts();
+        String target = pool.addr;
+        TsdbException e = firstErr;
+        if (client == null) {
+            /* failure happened in pool.checkout() */
+            if (e.status() == Status.ERR_AUTH || e.status() == Status.ERR_INVALID)
+                throw e;
+            triggerRefresh();
+            if (ioAttempt >= maxIoAttempts)
+                throw e;
+            sleepQuietly(reconnectOpts.delayMillis(ioAttempt));
+            ioAttempt++;
+            tryRefreshQuietly();
+            String next = picker.pick();
+            target = next.equals(target) ? pickAnyAddr() : next;
+        } else {
+            if (e.status() == Status.ERR_MOVED) {
+                ErrorInfo info = client.lastError();
+                pool.checkin(client);
+                applyMoved(info);
+                triggerRefresh();
+                if (retryNanos <= 0)
+                    throw e;
+                long now = System.nanoTime();
+                deadline = now + retryNanos;
+                deadlineSet = true;
+                long delay = !info.moved().isEmpty()
+                        && (info.moved().get(0).flags() & ErrorInfo.MOVED_HANDOFF) != 0 ? 200L : 0L;
+                if (deadline - now < delay * 1_000_000L)
+                    throw e;
+                sleepQuietly(delay);
+                movedTries++;
+                String next = null;
+                for (ErrorInfo.Moved m : info.moved()) {
+                    if (!m.addr().isEmpty()) {
+                        next = ErrorInfo.parseNode(m.addr());
+                        if (next != null)
+                            break;
+                    }
+                }
+                target = next != null ? next : pickAnyAddr();
+            } else if (e.status() == Status.ERR_UNAVAILABLE) {
+                ErrorInfo info = client.lastError();
+                pool.checkin(client);
+                if (info.lost() || retryNanos <= 0)
+                    throw e;
+                triggerRefresh();
+                long now = System.nanoTime();
+                deadline = now + retryNanos;
+                deadlineSet = true;
+                long delay = !info.hasBody() || info.unavailable().isEmpty()
+                        ? 1000L
+                        : Math.max(1L, Math.min(60_000L, info.retryAfterMs()));
+                if (deadline - now < delay * 1_000_000L)
+                    throw e;
+                sleepQuietly(delay);
+                target = picker.pick();
+            } else if (e.status() == Status.ERR_IO) {
+                closeQuietly(client);
+                triggerRefresh();
+                if (!idempotent || ioAttempt >= maxIoAttempts)
+                    throw e;
+                sleepQuietly(reconnectOpts.delayMillis(ioAttempt));
+                ioAttempt++;
+                tryRefreshQuietly();
+                target = picker.pick();
+            } else {
+                releaseAfterThrowable(pool, client);
+                throw e;
+            }
+        }
+        return execLoop(picker, idempotent, call, target, deadline, deadlineSet, movedTries, ioAttempt);
+    }
 
-        String target = picker.pick();
+    private <T> T exec(AddrPicker picker, boolean idempotent, ClientCall<T> call) throws TsdbException {
+        ensureOpen();
+        return execLoop(picker, idempotent, call, picker.pick(), 0, false, 0, 0);
+    }
+
+    private <T> T execLoop(AddrPicker picker, boolean idempotent, ClientCall<T> call, String target,
+            long deadline, boolean deadlineSet, int movedTries, int ioAttempt) throws TsdbException {
         for (;;) {
             NodePool pool = poolFor(target);
             TsdbClient client;
@@ -668,7 +827,7 @@ public final class TsdbClusterClient implements AutoCloseable {
                 triggerRefresh();
                 if (ioAttempt >= maxIoAttempts)
                     throw e;
-                sleepQuietly(ro.delayMillis(ioAttempt));
+                sleepQuietly(reconnectOpts.delayMillis(ioAttempt));
                 ioAttempt++;
                 tryRefreshQuietly();
                 String next = picker.pick();
@@ -733,22 +892,16 @@ public final class TsdbClusterClient implements AutoCloseable {
                     triggerRefresh();
                     if (!idempotent || ioAttempt >= maxIoAttempts)
                         throw e;
-                    sleepQuietly(ro.delayMillis(ioAttempt));
+                    sleepQuietly(reconnectOpts.delayMillis(ioAttempt));
                     ioAttempt++;
                     tryRefreshQuietly();
                     target = picker.pick();
                 } else {
-                    if (client.isOpen())
-                        pool.checkin(client);
-                    else
-                        closeQuietly(client);
+                    releaseAfterThrowable(pool, client);
                     throw e;
                 }
             } catch (Throwable t) {
-                if (client.isOpen())
-                    pool.checkin(client);
-                else
-                    closeQuietly(client);
+                releaseAfterThrowable(pool, client);
                 throw t;
             }
         }
@@ -784,14 +937,46 @@ public final class TsdbClusterClient implements AutoCloseable {
                 }
             }
             if (changed) {
-                routes = new RouteTable(cur.topology, Map.copyOf(leaders), Map.copyOf(epochs), Set.copyOf(movedVols),
-                        Map.copyOf(paths), List.copyOf(alive));
+                routes = withPools(new RouteTable(cur.topology, Map.copyOf(leaders), Map.copyOf(epochs),
+                        Set.copyOf(movedVols), Map.copyOf(paths), List.copyOf(alive), null));
             }
         }
     }
 
+    private RouteTable withPools(RouteTable rt) {
+        int maxVol = -1;
+        for (Integer vol : rt.volumeLeaders.keySet()) {
+            int v = vol;
+            if (v >= 0 && v < FAST_VOL_LIMIT && v > maxVol)
+                maxVol = v;
+        }
+        NodePool[] volPools = maxVol >= 0 ? new NodePool[maxVol + 1] : null;
+        if (volPools != null) {
+            for (Map.Entry<Integer, String> e : rt.volumeLeaders.entrySet()) {
+                int v = e.getKey();
+                if (v >= 0 && v < volPools.length)
+                    volPools[v] = poolFor(e.getValue());
+            }
+        }
+        return new RouteTable(rt.topology, rt.volumeLeaders, rt.volumeEpochs, rt.movedVols, rt.pathLeaders,
+                rt.aliveNodes, volPools);
+    }
+
     private NodePool poolFor(String addr) {
-        return pools.computeIfAbsent(addr, a -> new NodePool(a, opts.connectionsPerNode()));
+        NodePool p = pools.get(addr);
+        return p != null ? p : pools.computeIfAbsent(addr, a -> new NodePool(a, opts.connectionsPerNode()));
+    }
+
+    private NodePool poolForVolume(int vol) {
+        RouteTable rt = routes;
+        NodePool[] vp = rt.volumePools;
+        if (vp != null && vol >= 0 && vol < vp.length) {
+            NodePool p = vp[vol];
+            if (p != null && pools.get(p.addr) == p)
+                return p;
+        }
+        String a = rt.volumeLeaders.get(vol);
+        return poolFor(a != null ? a : pickAnyAddr());
     }
 
     private String pickAnyAddr() {
@@ -869,18 +1054,20 @@ public final class TsdbClusterClient implements AutoCloseable {
                 pool.checkin(c);
                 c = null;
                 RouteTable next = RouteTable.from(topo, addr, seeds);
-                Set<String> keep = null;
+                List<NodePool> evicted = null;
                 synchronized (routeLock) {
                     RouteTable prev = routes;
                     boolean sameGen = next.topology.generation() == prev.topology.generation();
                     if (!sameGen || !prev.movedVols.isEmpty()) {
-                        RouteTable merged = mergePolled(prev, next, sameGen);
+                        RouteTable merged = withPools(mergePolled(prev, next, sameGen));
                         routes = merged;
-                        keep = activeAddresses(merged);
+                        evicted = detachDepartedPoolsLocked(activeAddresses(merged));
                     }
                 }
-                if (keep != null)
-                    pruneDepartedPools(keep);
+                if (evicted != null) {
+                    for (NodePool removed : evicted)
+                        removed.closeAll();
+                }
                 refreshes.incrementAndGet();
                 return topo;
             } catch (TsdbException e) {
@@ -952,33 +1139,62 @@ public final class TsdbClusterClient implements AutoCloseable {
     }
 
     private final class NodePool {
-        private final String addr;
-        private final ArrayBlockingQueue<TsdbClient> idle;
+        final String addr;
+        private final AtomicReferenceArray<TsdbClient> slots;
+        private final int cap;
 
         NodePool(String addr, int maxIdle) {
             this.addr = addr;
-            this.idle = new ArrayBlockingQueue<>(maxIdle);
+            this.cap = maxIdle;
+            this.slots = new AtomicReferenceArray<>(maxIdle);
+        }
+
+        private int slotStart() {
+            return cap > 1 ? ((int) Thread.currentThread().getId() & Integer.MAX_VALUE) % cap : 0;
         }
 
         TsdbClient checkout() throws TsdbException {
-            TsdbClient c;
-            while ((c = idle.poll()) != null) {
-                if (c.isOpen())
-                    return c;
-                closeQuietly(c);
+            int start = slotStart();
+            for (int i = 0; i < cap; i++) {
+                int idx = (start + i) % cap;
+                if (slots.get(idx) != null) {
+                    TsdbClient c = slots.getAndSet(idx, null);
+                    if (c != null) {
+                        if (c.isOpen())
+                            return c;
+                        closeQuietly(c);
+                    }
+                }
             }
             return dialNode(addr);
         }
 
         void checkin(TsdbClient c) {
-            if (closed.get() || !c.isOpen() || !idle.offer(c))
+            if (closed.get() || !c.isOpen()) {
                 closeQuietly(c);
+                return;
+            }
+            int start = slotStart();
+            for (int i = 0; i < cap; i++) {
+                int idx = (start + i) % cap;
+                if (slots.get(idx) == null && slots.compareAndSet(idx, null, c)) {
+                    if (closed.get()) {
+                        TsdbClient taken = slots.getAndSet(idx, null);
+                        if (taken != null)
+                            closeQuietly(taken);
+                    }
+                    return;
+                }
+            }
+            closeQuietly(c);
         }
 
         void closeAll() {
-            TsdbClient c;
-            while ((c = idle.poll()) != null)
-                closeQuietly(c);
+            for (int i = 0; i < cap; i++) {
+                TsdbClient c = slots.getAndSet(i, null);
+                if (c != null)
+                    closeQuietly(c);
+            }
         }
     }
 
@@ -1017,7 +1233,7 @@ public final class TsdbClusterClient implements AutoCloseable {
             }
         }
         return new RouteTable(next.topology, Map.copyOf(leaders), Map.copyOf(epochs), Set.copyOf(movedVols),
-                Map.copyOf(paths), List.copyOf(alive));
+                Map.copyOf(paths), List.copyOf(alive), null);
     }
 
     private Set<String> activeAddresses(RouteTable rt) {
@@ -1027,14 +1243,19 @@ public final class TsdbClusterClient implements AutoCloseable {
         return keep;
     }
 
-    private void pruneDepartedPools(Set<String> keep) {
+    private List<NodePool> detachDepartedPoolsLocked(Set<String> keep) {
+        List<NodePool> evicted = null;
         for (String addr : new ArrayList<>(pools.keySet())) {
             if (!keep.contains(addr)) {
                 NodePool removed = pools.remove(addr);
-                if (removed != null)
-                    removed.closeAll();
+                if (removed != null) {
+                    if (evicted == null)
+                        evicted = new ArrayList<>();
+                    evicted.add(removed);
+                }
             }
         }
+        return evicted;
     }
 
     private record RouteTable(
@@ -1043,7 +1264,8 @@ public final class TsdbClusterClient implements AutoCloseable {
             Map<Integer, Long> volumeEpochs,
             Set<Integer> movedVols,
             Map<String, String> pathLeaders,
-            List<String> aliveNodes) {
+            List<String> aliveNodes,
+            NodePool[] volumePools) {
 
         static RouteTable from(Topology topo, String sourceAddr, List<String> seeds) {
             Map<Integer, String> leaders = new HashMap<>();
@@ -1078,7 +1300,7 @@ public final class TsdbClusterClient implements AutoCloseable {
                 }
             }
             return new RouteTable(topo, Map.copyOf(leaders), Map.copyOf(epochs), Set.of(), Map.copyOf(paths),
-                    List.copyOf(alive));
+                    List.copyOf(alive), null);
         }
     }
 }

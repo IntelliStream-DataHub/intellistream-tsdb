@@ -3243,7 +3243,7 @@ struct abort_call_arg {
     uint64_t sum;
     uint8_t op;
     int kind;
-    _Atomic int entered;
+    _Atomic uint64_t entered;
     int rc_call;
     int rc_put;
     int64_t ms_call;
