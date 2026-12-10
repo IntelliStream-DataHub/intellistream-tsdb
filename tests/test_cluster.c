@@ -817,6 +817,14 @@ static int p_voters(const struct view *v, void *a)
            v->cfg.n == *(unsigned *)a; /* no learner left over */
 }
 
+/* Like p_voters, without requiring the polled server itself to be Raft leader: safe for scenarios that route
+ * admin calls through NOTLEADER / discover the leader dynamically and shouldn't flake on a TSan bootstrap election. */
+static int p_voters_any(const struct view *v, void *a)
+{
+    return v->st.mode == CLUSTER_MODE_CORE && !v->st.stale && v->st.leader != 0 && voters(v) == *(unsigned *)a &&
+           v->cfg.n == *(unsigned *)a; /* no learner left over */
+}
+
 struct state_want {
     uint32_t id;
     int state;
@@ -15149,7 +15157,7 @@ static void scen_readdepose(void)
     node_add(0, 1);
     node_add(0, 2);
     unsigned want = 3;
-    await_view(0, p_voters, &want, "three voters");
+    await_view(0, p_voters_any, &want, "three voters");
     uint32_t num;
     int rc;
     if ((rc = vol_add(0, "rd", 3, &num)) != 0 || num != 1)

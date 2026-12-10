@@ -47,6 +47,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1779,6 +1780,32 @@ static uint64_t jr_next(eng *db)
     pthread_mutex_unlock(&db->jr_serial.mu);
     return n;
 }
+struct ticket_waiter {
+    eng *db;
+    int rounds;
+    _Atomic uint64_t go;
+    _Atomic uint64_t entered;
+    _Atomic uint64_t turns;
+    _Atomic uint64_t stop;
+};
+static void *ticket_waiter_fn(void *arg)
+{
+    struct ticket_waiter *w = arg;
+    for (int r = 0; r < w->rounds; r++) {
+        while (atomic_load(&w->go) < (uint64_t)(r + 1)) {
+            if (atomic_load(&w->stop))
+                return NULL;
+            sched_yield();
+        }
+        if (atomic_load(&w->stop))
+            return NULL;
+        atomic_store(&w->entered, (uint64_t)(r + 1));
+        jr_serial_lock(w->db);
+        atomic_fetch_add(&w->turns, 1);
+        jr_serial_unlock(w->db);
+    }
+    return NULL;
+}
 static void test_ticket(void)
 {
     lt L;
@@ -1807,6 +1834,54 @@ static void test_ticket(void)
     CHECK(jr_next(L.db) == 0);
     if (!gated)
         fprintf(stderr, "ticket: the thread that let go of jr_serial took it again before the settle waiting for it\n");
+
+    /* Repeat the back-to-back handoff 16 times against a waiting thread so mutant jrbarge cannot slip past on a
+     * single lucky OS preemption between unlock and re-lock. */
+    struct ticket_waiter tw = {.db = L.db, .rounds = 16};
+    atomic_init(&tw.go, 0);
+    atomic_init(&tw.entered, 0);
+    atomic_init(&tw.turns, 0);
+    atomic_init(&tw.stop, 0);
+    pthread_t wt;
+    int created = pthread_create(&wt, NULL, ticket_waiter_fn, &tw);
+    CHECK(created == 0);
+    int barged = 0;
+    if (created == 0) {
+        for (int r = 0; r < tw.rounds; r++) {
+            jr_serial_lock(L.db);
+            atomic_store(&tw.go, (uint64_t)(r + 1));
+            int64_t wt0 = now_ms();
+            while ((atomic_load(&tw.entered) < (uint64_t)(r + 1) || jr_next(L.db) < 2) && now_ms() - wt0 < 10000)
+                sched_yield();
+            bool queued = atomic_load(&tw.entered) >= (uint64_t)(r + 1) && jr_next(L.db) == 2;
+            CHECK(queued);
+            if (!queued) {
+                atomic_store(&tw.stop, 1);
+                jr_serial_unlock(L.db);
+                break;
+            }
+            jr_serial_unlock(L.db);
+            jr_serial_lock(L.db);
+            if (atomic_load(&tw.turns) < (uint64_t)(r + 1))
+                barged++;
+            jr_serial_unlock(L.db);
+            wt0 = now_ms();
+            while (atomic_load(&tw.turns) < (uint64_t)(r + 1) && now_ms() - wt0 < 10000)
+                sched_yield();
+            bool turned = atomic_load(&tw.turns) >= (uint64_t)(r + 1);
+            CHECK(turned);
+            if (!turned) {
+                atomic_store(&tw.stop, 1);
+                break;
+            }
+        }
+        pthread_join(wt, NULL);
+    }
+    CHECK(barged == 0);
+    CHECK(jr_next(L.db) == 0);
+    if (barged > 0)
+        fprintf(stderr, "ticket: jr_serial barged past waiting thread in %d/%d rounds\n", barged, tw.rounds);
+
     eccold_cut c;
     eccold_test_last(&c);
     CHECK(c.rc == 0 && c.gated);
