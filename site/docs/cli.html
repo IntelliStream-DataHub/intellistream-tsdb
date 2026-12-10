@@ -47,14 +47,27 @@ may log in to tsdbd.</p>
 <tr><td><code>create SERIES [PATH] [--type T]</code></td><td>creates a series of type float32, float64, int64, bool or state, in volume PATH if given</td></tr>
 <tr><td><code>series</code></td><td>lists the series with their type and volume</td></tr>
 <tr><td><code>volume add PATH</code>, <code>volume list</code></td><td>adds or lists <a href="operations.html#volumes">volumes</a></td></tr>
-<tr><td><code>stats</code></td><td>rows, parts, size and compression ratio</td></tr>
+<tr><td><code>latest SERIES...</code></td><td>the newest value of each listed series in one call</td></tr>
+<tr><td><code>stats [series|tenants|hot ...]</code></td><td>rows, parts, size, compression ratio, per-series and per-tenant totals</td></tr>
 <tr><td><code>parts</code></td><td>lists the parts (the files the data is in)</td></tr>
 <tr><td><code>optimize</code></td><td>merges every partition into one part</td></tr>
 <tr><td><code>drop-before TIME</code></td><td>drops whole partitions that end before TIME</td></tr>
 <tr><td><code>delete SERIES START END</code></td><td>deletes the series' values in <code>[START, END)</code></td></tr>
-<tr><td><code>retention SERIES [AGE|off]</code></td><td>shows or sets how long the series keeps values, such as <code>30d</code> or <code>12h</code>; <code>off</code> keeps them for ever</td></tr>
+<tr><td><code>retention SERIES [AGE|off]</code></td><td>shows or sets retention on one series, a <code>--list AGE S1 S2...</code>, or <code>--all [AGE|off]</code> for all existing and future series</td></tr>
 <tr><td><code>user ...</code></td><td>adds, changes and lists the users who may log in to tsdbd; see <a href="#users">below</a></td></tr>
 </tbody></table></div>
+<pre><code class="language-sh" data-src="docs/site-examples.md#CLI common commands"># Inspect database size, per-series stats, and tenant totals
+tsdb /data/sensors stats
+tsdb /data/sensors stats series acme/pump1.flow acme/pump2.flow
+tsdb /data/sensors stats tenants acme/ globex/
+
+# Latest value of several series in one call
+tsdb /data/sensors latest acme/pump1.flow acme/pump2.flow
+
+# Set retention: single series, explicit list, or persistent default for all series
+tsdb /data/sensors retention acme/pump1.flow 30d
+tsdb /data/sensors retention --list 90d acme/pump1.flow acme/pump2.flow
+tsdb /data/sensors retention --all 365d</code></pre>
 
 <h2 id="users">Users</h2>
 <p>tsdbd lets in only clients that log in, and it does not start until the database has a superuser, a user who may
@@ -73,8 +86,9 @@ tsdbd runs: the server sees a change within a second.</p>
 <tr><td><code>user compact</code></td><td>rewrites <code>USERS</code> with only what is current: every change is added at its end, so the file grows</td></tr>
 </tbody></table></div>
 <ul>
-<li><strong>Rights:</strong> <code>read</code>, <code>insert</code>, <code>delete</code>, <code>admin</code>, and
-<code>write</code> for insert and delete; several with commas, such as <code>read,insert</code>.</li>
+<li><strong>Rights:</strong> <code>read</code>, <code>insert</code>, <code>delete</code>, <code>create</code>,
+<code>retention</code>, <code>admin</code>, and <code>write</code> for insert and delete; several with commas, such as
+<code>insert,create</code> (see <a href="users.html">Users and roles</a>).</li>
 <li><strong>Selectors:</strong> <code>all</code>; <code>prefix:acme/</code>, the names that start with
 <code>acme/</code>; <code>name:pump7.flow</code>, one series; <code>glob:acme/*/temp?</code>, the names the pattern
 matches (<code>*</code> is any text, <code>?</code> one byte, <code>\</code> takes the next byte as it is). A series a
@@ -104,6 +118,17 @@ build/tsdb user grant acme/dashboard read prefix:acme/ --server db1:7070 --login
 hours of data.</li>
 <li><code>--tz ZONE</code>: calendar groups in a time zone, such as <code>Europe/Oslo</code>. The default is UTC.</li>
 </ul>
+<pre><code class="language-sh" data-src="docs/site-examples.md#CLI query options"># Newest 20 raw rows (early stop)
+tsdb /data/sensors query pump7.flow min max raw --desc --limit 20
+
+# Hourly sample standard deviation, newest 24 hours first
+tsdb /data/sensors query pump7.flow min max stddev_samp 1h --desc --limit 24
+
+# Linear time-weighted average per hour, ignoring gaps over 10 minutes
+tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 twa 1h --linear --max-gap 10m
+
+# Downsample a full day to 500 points for charting (LTTB)
+tsdb /data/sensors query pump7.vibration 2024-06-01 2024-06-02 lttb 500</code></pre>
 
 <h2 id="times">Times and groups</h2>
 <ul>
@@ -116,6 +141,15 @@ hours of data.</li>
 </ul>
 <p>The output is tab-separated text, as ClickHouse's client prints it, with times in UTC. After the rows it prints how
 many there were, how long the query took and what it read.</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#CLI times and groups"># Relative time ranges ("now-6h" to "now") in 15-minute buckets
+tsdb /data/sensors query pump7.flow now-6h now all 15m
+
+# Exact ISO timestamps in milliseconds
+tsdb /data/sensors query pump7.flow 2024-06-01T08:00:00Z 2024-06-01T12:00:00Z avg 10m
+
+# Calendar days and months in a local time zone (DST-aware)
+tsdb /data/sensors query pump7.flow 2024-03-01 2024-04-01 all 1d --tz Europe/Oslo
+tsdb /data/sensors query pump7.flow 2024-01-01 2025-01-01 sum 1mo --tz Europe/Oslo</code></pre>
 
 <h2 id="example">An example</h2>
 <p>Steps 3 and 4 of the quick start load a day of readings and ask for them in three ways:</p>

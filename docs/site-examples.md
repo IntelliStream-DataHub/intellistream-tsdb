@@ -1,0 +1,220 @@
+# Documentation Site Examples
+
+Short, copyable CLI and client examples mirrored into the GitHub Pages documentation (`site/docs/*.html`)
+by `python3 tests/check_site.py`.
+
+## Build and test
+
+```sh
+make                         # build for this CPU (-march=native) into build/
+make test                    # run unit, crash-recovery, and server tests
+make PORTABLE=1              # build without -march=native
+make clean && make NO_URING=1  # epoll-only build (no liburing required)
+```
+
+## CLI common commands
+
+```sh
+# Inspect database size, per-series stats, and tenant totals
+tsdb /data/sensors stats
+tsdb /data/sensors stats series acme/pump1.flow acme/pump2.flow
+tsdb /data/sensors stats tenants acme/ globex/
+
+# Latest value of several series in one call
+tsdb /data/sensors latest acme/pump1.flow acme/pump2.flow
+
+# Set retention: single series, explicit list, or persistent default for all series
+tsdb /data/sensors retention acme/pump1.flow 30d
+tsdb /data/sensors retention --list 90d acme/pump1.flow acme/pump2.flow
+tsdb /data/sensors retention --all 365d
+```
+
+## CLI query options
+
+```sh
+# Newest 20 raw rows (early stop)
+tsdb /data/sensors query pump7.flow min max raw --desc --limit 20
+
+# Hourly sample standard deviation, newest 24 hours first
+tsdb /data/sensors query pump7.flow min max stddev_samp 1h --desc --limit 24
+
+# Linear time-weighted average per hour, ignoring gaps over 10 minutes
+tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 twa 1h --linear --max-gap 10m
+
+# Downsample a full day to 500 points for charting (LTTB)
+tsdb /data/sensors query pump7.vibration 2024-06-01 2024-06-02 lttb 500
+```
+
+## CLI times and groups
+
+```sh
+# Relative time ranges ("now-6h" to "now") in 15-minute buckets
+tsdb /data/sensors query pump7.flow now-6h now all 15m
+
+# Exact ISO timestamps in milliseconds
+tsdb /data/sensors query pump7.flow 2024-06-01T08:00:00Z 2024-06-01T12:00:00Z avg 10m
+
+# Calendar days and months in a local time zone (DST-aware)
+tsdb /data/sensors query pump7.flow 2024-03-01 2024-04-01 all 1d --tz Europe/Oslo
+tsdb /data/sensors query pump7.flow 2024-01-01 2025-01-01 sum 1mo --tz Europe/Oslo
+```
+
+## Server startup variants
+
+```sh
+# Basic standalone server (127.0.0.1:7070, login required)
+tsdbd --dir /data/sensors
+
+# With TLS 1.3 on the client port and Prometheus metrics on loopback
+tsdbd --dir /data/sensors --listen 0.0.0.0 --port 7070 \
+    --tls-cert /etc/tsdb/server.crt --tls-key /etc/tsdb/server.key \
+    --tls-min-version 1.3 --metrics-port 9170 --metrics-bind 127.0.0.1
+
+# Cluster gateway + storage node with RDMA auto-negotiation and monitoring UI
+tsdbd --dir /data/tsdb --cluster --role compute,storage \
+    --peer-rdma auto --client-rdma auto \
+    --metrics-port 9090 --metrics-bind 127.0.0.1 --metrics-ui
+```
+
+## Server thread budgeting
+
+```sh
+# 16 worker threads, 16 query threads, cap any single large query at 4 threads
+tsdbd --dir /data/sensors --workers 16 --query-threads 16 --request-threads 4
+```
+
+## Client timeouts
+
+```c
+/* C (libtsdbclient): 5 s connect timeout + 30 s per-request timeout */
+tsdbc *c = NULL;
+tsdbc_connect_timeout("127.0.0.1", 7070, 5000, &c);
+tsdbc_set_timeout(c, 30000);
+```
+
+```rust
+// Rust (intellistream-tsdb-client): 30 s connect + per-request timeout
+let opts = ConnectOptions::new()
+    .user("admin")
+    .password_file("/etc/tsdb/admin.pw")
+    .timeout(Some(Duration::from_secs(30)));
+let mut client = Client::connect_opts("127.0.0.1:7070", &opts)?;
+```
+
+```python
+# Python (intellistream-tsdb-client): 30 s per-request timeout (seconds; None = no limit)
+client.set_timeout(30.0)
+```
+
+```java
+// Java (tsdb-client): 30 s per-request timeout (Duration.ZERO = no limit)
+client.setRequestTimeout(Duration.ofSeconds(30));
+```
+
+## Volumes
+
+```sh
+# Add a second disk/mount as a volume (works while tsdbd runs) and create a series in it
+tsdb /data/sensors volume add /mnt/nvme2/sensors
+tsdb /data/sensors volume list
+tsdb /data/sensors create acme/pump7.flow /mnt/nvme2/sensors --type float32
+```
+
+```c
+/* C: create a series in a specific volume (path in standalone, volume name in cluster) */
+tsdb_sid flow;
+tsdbc_series_at(c, "acme/pump7.flow", "/mnt/nvme2/sensors", &flow);
+```
+
+```rust
+// Rust: create a series in a specific volume
+let flow = client.series_at("acme/pump7.flow", "/mnt/nvme2/sensors")?;
+```
+
+```python
+# Python: create a series in a specific volume
+flow = client.series_at("acme/pump7.flow", "/mnt/nvme2/sensors")
+```
+
+```java
+// Java: create a series in a specific volume
+long flow = client.seriesAt("acme/pump7.flow", "/mnt/nvme2/sensors");
+```
+
+## Checksums and verification
+
+```sh
+# On ext4 or XFS, verify data checksums on read and pin verified granule indexes in RAM
+tsdbd --dir /data/sensors --verify-checksums --pin-index
+
+# Inspect active parts and merge fragmentation offline
+tsdb /data/sensors parts
+tsdb /data/sensors optimize
+```
+
+## Inspecting metrics and iostat
+
+```sh
+# Scrape Prometheus metrics directly from loopback
+curl -s http://127.0.0.1:9170/metrics | grep -E '^tsdb_(rows|disk_bytes|failed|inserted_rows_total)'
+
+# Stream per-disk cluster I/O latency & throughput every 2 seconds (zpool iostat style)
+tsdb cluster iostat 192.0.2.10:7071 -v -l --secret-file /etc/tsdb/cluster.secret 2 5
+```
+
+## Inspecting compression and wire level
+
+```sh
+# Measure your own database's compression ratio and per-part breakdown
+tsdb /data/sensors stats
+tsdb /data/sensors optimize && tsdb /data/sensors stats
+
+# Run the built-in float32 and typed codec benchmarks on your CPU
+build/codec-bench
+build/type-bench
+```
+
+```c
+/* C: tune wire ZSTD level (-1 = fast default, 0 = off, 3 = smaller) */
+tsdbc_set_compression(c, -1);
+```
+
+```rust
+// Rust: tune wire ZSTD level (-1 = fast default, 0 = off, 3 = smaller)
+client.set_compression(-1)?;
+```
+
+```python
+# Python: tune wire ZSTD level (-1 = fast default, 0 = off, 3 = smaller)
+client.set_compression(-1)
+```
+
+```java
+// Java: tune wire ZSTD level (-1 = fast default, 0 = off, 3 = smaller)
+client.setCompression(-1);
+```
+
+## Monitoring JSON and iostat CLI
+
+```sh
+# Query the dashboard's lock-free JSON snapshot directly (RDMA status + peer latencies)
+curl -s http://127.0.0.1:9090/api/cluster | jq '{quorum: .quorum, rdma: .peer_rdma, peers: .latency.peers}'
+```
+
+```sh
+# Live per-disk bandwidth, IOPS, and wait latency across every cluster node
+tsdb cluster iostat 192.0.2.10:7071 -v -l --secret-file /etc/tsdb/cluster.secret 2
+tsdb cluster iostat 192.0.2.10:7071 --json --secret-file /etc/tsdb/cluster.secret 1 3
+```
+
+## Running benchmarks locally
+
+```sh
+# Quick end-to-end benchmark summary with mean and spread
+tools/bench-tsdb.sh --quick
+
+# Individual microbenchmarks (codec throughput, typed codecs, storage engine, client ingest)
+build/codec-bench
+build/type-bench
+build/tsdb-bench
+```

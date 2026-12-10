@@ -648,9 +648,22 @@ int tsdb_query_multi_collect(tsdb *db, const tsdb_multi_query *q, const tsdb_sid
                              const tsdb_multi_opts *mo, tsdb_series_result **out);</code></pre>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">
-<p>The Rust client has the same many-series calls.
-<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/rust/README.md#many-series-in-one-request">Its
-README</a> shows them.</p>
+<pre><code class="language-rust" data-src="docs/concepts.md#Many series in one request">// Rust: hourly buckets across multiple series from one snapshot
+let pumps = [pump0, pump1, pump2];
+let hourly = client.query_buckets_multi(
+    &amp;pumps,
+    start..end,
+    Buckets::Every(3_600_000),
+    QueryOpts::asc(),
+    MultiOpts::default(),
+)?;
+for (id, res) in pumps.iter().zip(hourly) {
+    match res {
+        Ok(buckets) =&gt; println!("{id}: {} hours", buckets.len()),
+        Err(e) =&gt; println!("{id}: error {e}"),
+    }
+}</code></pre>
+<p class="code-source">See also <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/rust/README.md#many-series-in-one-request">client/rust/README.md</a>.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="python">
 <pre><code class="language-python" data-src="client/python/README.md#Many series in one request">import numpy as np
@@ -709,19 +722,67 @@ int tsdb_get_retention_default(tsdb *db, int64_t *limit_ms);</code></pre>
 <p>The C client has the same calls with the prefix <code>tsdbc_</code>.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">
-<p>See <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/rust/README.md#delete-replace-and-retention">Delete,
-replace and retention</a> in the Rust README.</p>
+<pre><code class="language-rust" data-src="docs/concepts.md#Deletes">// Rust: delete values in [t0, t0 + 1h)
+client.delete_range(flow, t0..t0 + 3_600_000)?;</code></pre>
+<pre><code class="language-rust" data-src="docs/concepts.md#Replace">// Rust: atomically replace [t0, t0 + 120s) with corrected readings
+client.replace_range(flow, t0..t0 + 120_000, &amp;[t0, t0 + 60_000], &amp;[41.8_f32, 42.0][..])?;</code></pre>
+<pre><code class="language-rust" data-src="docs/concepts.md#Retention">// Rust (intellistream-tsdb-client): requires `Rights::RETENTION`
+const DAY_MS: i64 = 86_400_000;
+
+// 1. Single series: keep 30 days (0 = keep forever)
+client.set_retention(pump1, 30 * DAY_MS)?;
+
+// 2. Specified list of series (validated atomically before mutating)
+client.set_retention_multi(&amp;[pump1, pump2], 90 * DAY_MS)?;
+
+// 3. Persistent default for all existing and future series (requires retention on Selector::All)
+client.set_retention_all(365 * DAY_MS)?;
+
+// Read back the effective limit of a series (ms; 0 = unlimited)
+let limit_ms = client.retention(pump1)?;</code></pre>
+<p class="code-source">See also <a href="concepts.html#retention">Concepts &rarr; Retention</a>.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="python">
-<p>See <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/python/README.md#delete-replace-and-retention">Delete,
-replace and retention</a> in the Python README.</p>
+<pre><code class="language-python" data-src="docs/concepts.md#Deletes"># Python: delete values in [t0, t0 + 1h)
+client.delete_range(flow, t0, t0 + 3_600_000)</code></pre>
+<pre><code class="language-python" data-src="docs/concepts.md#Replace"># Python: atomically replace [t0, t0 + 120s) with corrected readings
+client.replace_range(flow, t0, t0 + 120_000, [t0, t0 + 60_000], [41.8, 42.0])</code></pre>
+<pre><code class="language-python" data-src="docs/concepts.md#Retention"># Python (intellistream-tsdb-client): requires RIGHT_RETENTION
+DAY_MS = 86_400_000
+
+# 1. Single series: keep 30 days (0 = keep forever)
+client.set_retention(pump1, 30 * DAY_MS)
+
+# 2. Specified list of series (validated atomically before mutating)
+client.set_retention_multi([pump1, pump2], 90 * DAY_MS)
+
+# 3. Persistent default for all existing and future series (requires retention on "all")
+client.set_retention_all(365 * DAY_MS)
+
+# Read back the effective limit of a series (ms; 0 = unlimited)
+limit_ms = client.retention(pump1)</code></pre>
+<p class="code-source">See also <a href="concepts.html#retention">Concepts &rarr; Retention</a>.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
 <pre><code class="language-java" data-src="client/java/README.md#Delete, replace and retention">client.deleteRange(energy, t0, t0 + 3_600_000);   // one hour, its end excluded; Long.MIN_VALUE/MAX_VALUE: open
 client.replaceRange(energy, t0, t0 + 2000, new long[] {t0}, Column.ofLongs(7));
 client.setRetention(energy, 30 * 86_400_000L);    // keep 30 days; 0 keeps everything
 long limit = client.retention(energy);</code></pre>
-<p class="code-source">From client/java/README.md.</p>
+<pre><code class="language-java" data-src="docs/concepts.md#Retention">// Java (tsdb-client): requires Rights.RETENTION
+long dayMs = 86_400_000L;
+
+// 1. Single series: keep 30 days (0 = keep forever)
+client.setRetention(pump1, 30 * dayMs);
+
+// 2. Specified list of series (validated atomically before mutating)
+client.setRetentionMulti(new long[] {pump1, pump2}, 90 * dayMs);
+
+// 3. Persistent default for all existing and future series (requires retention on Selector.all())
+client.setRetentionAll(365 * dayMs);
+
+// Read back the effective limit of a series (ms; 0 = unlimited)
+long limitMs = client.retention(pump1);</code></pre>
+<p class="code-source">From client/java/README.md and <a href="concepts.html#retention">Concepts &rarr; Retention</a>.</p>
 </div>
 </div>
 
@@ -730,12 +791,13 @@ long limit = client.retention(energy);</code></pre>
 client and server prove to each other that they know it. A wrong user name and a wrong password give the same
 error. Keep passwords in a file only you can read, or wherever your program keeps secrets, never in the source.</p>
 <p>A superuser may do everything. Every other user has rights (<code>read</code>, <code>insert</code>,
-<code>delete</code>, <code>admin</code>) on the series a selector matches: <code>all</code>, a name prefix such as
-<code>prefix:acme/</code>, one name, or a pattern such as <code>glob:acme/*/temp</code>. A series a user may not touch
+<code>delete</code>, <code>create</code>, <code>retention</code>, <code>admin</code>) on the series a selector matches:
+<code>all</code>, a name prefix such as <code>prefix:acme/</code>, one name, or a pattern such as
+<code>glob:acme/*/temp</code>. See <a href="users.html">Users and roles</a> for details. A series a user may not touch
 answers "permission denied", whether it exists or not. A superuser, or a user with <code>admin</code> on a prefix,
-adds users and gives them rights over the connection. Here a superuser adds a user for a collector that may only add
-rows under <code>acme/</code>, which then cannot read them back nor see another tenant's series. On the server's own
-machine an operator does the same with <a href="cli.html#users"><code>tsdb DIR user</code></a>.</p>
+adds users and gives them rights over the connection. Here a superuser adds a user for a collector that may create
+series and add rows under <code>acme/</code>, which then cannot read them back nor see another tenant's series. On the
+server's own machine an operator does the same with <a href="cli.html#users"><code>tsdb DIR user</code></a>.</p>
 <div class="tabs">
 <div class="tablist" role="tablist" aria-label="Language">
 <button type="button" role="tab" data-key="c">C</button>

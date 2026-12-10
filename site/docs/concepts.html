@@ -27,16 +27,47 @@
 <aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html" aria-current="page">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster (preview)</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
 <main id="main" class="doc">
 <h1>Concepts</h1>
-<p class="lead">A few ideas carry all of tsdb. Each section below is short, and the <a href="clients.html">clients</a>
-page shows them in code.</p>
+<p class="lead">A few ideas carry all of tsdb. Each section explains the concept and shows how to use it from the CLI
+and every client &mdash; pick your language once and all tabs switch together. Full runnable programs are on the
+<a href="clients.html">clients</a> page.</p>
 
 <h2 id="series">Series and points</h2>
 <p>A <strong>series</strong> is one sensor: a name such as <code>pump7.flow</code> and a list of
 <strong>points</strong>. A point is a time and a value. Times are milliseconds since 1970-01-01 UTC.</p>
 <p>You get a series by its name, and tsdb gives you its id: a 64-bit number. Keep the id in a 64-bit integer and look it
-up by name; never count ids yourself. The first time you ask for a name, the series is created.</p>
+up by name; never count ids yourself. Creating a new series requires the dedicated <code>create</code> right (see
+<a href="users.html#dedicated-roles">Users and roles</a>); inserting points requires <code>insert</code>.</p>
 <p><strong>Last write wins.</strong> Writing a value for a time that already exists replaces it. You never get duplicates
 back. A range of time is always written <code>[start, end)</code>: the start is in it, the end is not.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Series and points"># Create a series (default type: float32) and insert "timestamp_ms,value" rows
+tsdb /data/sensors create pump7.flow
+printf "1700000000000,42.5\n1700000060000,43.1\n" | tsdb /data/sensors insert pump7.flow</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Series and points">/* C (libtsdbclient): requires `create` to make a new series, `insert` to add rows */
+tsdb_sid flow;
+tsdbc_series(c, "pump7.flow", 1, &amp;flow); /* 1 = create if missing; 0 = lookup only */
+
+int64_t ts[2] = {1700000000000LL, 1700000060000LL};
+float vals[2] = {42.5f, 43.1f};
+tsdbc_insert_series(c, flow, ts, vals, 2);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Series and points">// Rust (intellistream-tsdb-client)
+let flow = client.series("pump7.flow")?; // creates if missing; use series_lookup() for lookup only
+
+let ts = [1_700_000_000_000_i64, 1_700_000_060_000];
+let vals = [42.5_f32, 43.1];
+client.insert_series(flow, &amp;ts, &amp;vals)?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Series and points"># Python (intellistream-tsdb-client)
+flow = client.series("pump7.flow")  # create=True by default; pass create=False for lookup only
+
+client.insert_series(flow, [1_700_000_000_000, 1_700_000_060_000], [42.5, 43.1])</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Series and points">// Java (tsdb-client)
+long flow = client.series("pump7.flow"); // creates if missing; series(name, false) for lookup only
+
+long[] ts = {1_700_000_000_000L, 1_700_000_060_000L};
+float[] vals = {42.5f, 43.1f};
+client.insert(flow, ts, vals);</code></pre></div>
+</div>
 
 <h2 id="types">Value types</h2>
 <p>A series gets its type when you create it, and keeps it. Series created without a type are float32. Any value may
@@ -55,10 +86,80 @@ be missing (null); summaries skip nulls.</p>
 <p>Sums of int64 values are exact. Sums of float values can differ in the last digits from one run to the next, because
 the order of the additions changes. If exact sums matter, store the value as an int64 in fixed point: 21.3 °C as 21300
 milli-degrees.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Value types"># Choose the type at creation time: float32 (default), float64, int64, bool, or state
+tsdb /data/sensors create meter.wh --type int64
+tsdb /data/sensors create pump7.mode --type state
+
+# Null values are written as empty or "null"
+printf "1700000000000,1000\n1700000060000,null\n1700000120000,1250\n" | tsdb /data/sensors insert meter.wh
+printf "1700000000000,running\n1700000060000,stopped\n" | tsdb /data/sensors insert pump7.mode</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Value types">/* C: create typed series (int64 with a null bitmap, and state codes) */
+tsdb_sid energy, mode;
+tsdbc_series_create(c, "meter.wh", TSDB_INT64, NULL, &amp;energy);
+tsdbc_series_create(c, "pump7.mode", TSDB_STATE, NULL, &amp;mode);
+
+int64_t ts[3] = {t0, t0 + 60000, t0 + 120000};
+int64_t wh[3] = {1000, 0, 1250};
+uint8_t valid[1] = {0x05}; /* bits 0 and 2 valid; index 1 is null */
+tsdb_values v = {.type = TSDB_INT64, .i64 = wh, .valid = valid};
+tsdbc_insert_series_values(c, energy, ts, &amp;v, 3);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Value types">// Rust: typed series with Option values (None = null) and state codes
+let energy = client.series_create("meter.wh", ValueType::Int64, None)?;
+let mode = client.series_create("pump7.mode", ValueType::State, None)?;
+
+let ts = [t0, t0 + 60_000, t0 + 120_000];
+client.insert_series_values(energy, &amp;ts, &amp;Column::from_options([Some(1000_i64), None, Some(1250)]))?;
+let running = client.state(mode, "running")?;
+client.insert_series_values(mode, &amp;[t0], &amp;Column::State(vec![running]))?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Value types"># Python: typed series with None for nulls and state names directly
+energy = client.series_create("meter.wh", "int64")
+mode = client.series_create("pump7.mode", "state")
+
+client.insert_series_values(energy, [t0, t0 + 60_000, t0 + 120_000], [1000, None, 1250])
+running = client.state(mode, "running")
+client.insert_series_values(mode, [t0], [running])</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Value types">// Java: typed series with BitSet validity bitmap and state dictionary
+long energy = client.seriesCreate("meter.wh", ValueType.INT64);
+long mode = client.seriesCreate("pump7.mode", ValueType.STATE);
+
+long[] ts = {t0, t0 + 60_000, t0 + 120_000};
+BitSet unknown = new BitSet();
+unknown.set(1); // index 1 is null
+client.insertSeriesValues(energy, ts, Column.ofLongs(1000, 0, 1250).withNulls(unknown));
+
+int running = client.state(mode, "running");
+client.insertSeriesValues(mode, new long[] {t0}, Column.ofStates(running));</code></pre></div>
+</div>
 
 <h2 id="raw">Raw points</h2>
 <p>Ask for the points of a time range, oldest first or newest first, with a limit if you like. A limit stops early:
 "the newest 10 points" of a year of data reads about 10 points.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Raw points"># Newest 10 raw points of pump7.flow (stops early after reading ~10 points)
+tsdb /data/sensors query pump7.flow min max raw --desc --limit 10</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Raw points">/* C: newest 10 points (descending, early stop) */
+tsdb_query_opts opts = {.order = TSDB_DESC, .limit = 10};
+tsdb_points pts = {0};
+tsdbc_query_points_ex(c, flow, INT64_MIN, INT64_MAX, &amp;opts, &amp;pts);
+for (size_t i = 0; i &lt; pts.count; i++)
+    printf("%" PRId64 " %.2f\n", pts.ts[i], pts.values[i]);
+tsdbc_points_free(&amp;pts);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Raw points">// Rust: newest 10 points (descending, early stop)
+let pts = client.query_points(flow, .., QueryOpts::desc().limit(10))?;
+for (ts, val) in pts.iter() {
+    println!("{ts} {val}");
+}</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Raw points"># Python: newest 10 points (descending, early stop)
+ts, values = client.query_raw(flow, None, None, order="desc", limit=10)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Raw points">// Java: newest 10 points (descending, early stop)
+Points pts = client.queryPoints(flow, Long.MIN_VALUE, Long.MAX_VALUE, Order.DESC, 10);
+for (int i = 0; i &lt; pts.size(); i++) {
+    System.out.println(pts.timestamp(i) + " " + pts.value(i));
+}</code></pre></div>
+</div>
 
 <h2 id="buckets">Buckets</h2>
 <p>A <strong>bucket</strong> is a summary of the points in one piece of time: count, sum, min, max and average. You
@@ -74,6 +175,34 @@ them (2 weeks). Days, months and years have different lengths, so these are not 
 answered from those summaries without reading the points. That is why a count over all the data is almost free, and why
 buckets smaller than a block cost more. <a href="compression.html#statistics">Compression</a> explains the summaries and
 how the blocks are packed.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Buckets"># Fixed 1-hour buckets over one day, and the newest 10 hourly buckets
+tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 all 1h
+tsdb /data/sensors query pump7.flow min max all 1h --desc --limit 10</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Buckets">/* C: fixed 1-hour buckets (3,600,000 ms), newest 10 first */
+tsdb_query_opts opts = {.order = TSDB_DESC, .limit = 10};
+tsdb_bucket *b = NULL;
+size_t nb = 0;
+tsdbc_query_agg_ex(c, flow, INT64_MIN, INT64_MAX, 3600000, &amp;opts, &amp;b, &amp;nb);
+for (size_t i = 0; i &lt; nb; i++)
+    printf("%" PRId64 " count=%" PRIu64 " avg=%.2f\n", b[i].start, b[i].count, tsdb_bucket_avg(&amp;b[i]));
+free(b);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Buckets">// Rust: fixed 1-hour buckets, newest 10 first
+let buckets = client.query_agg_ex(flow, .., 3_600_000, QueryOpts::desc().limit(10))?;
+for b in buckets {
+    println!("{} count={} avg={:.2} min={} max={}", b.start, b.count, b.avg(), b.min, b.max);
+}</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Buckets"># Python: fixed 1-hour buckets, newest 10 first
+buckets = client.query_agg(flow, None, None, 3_600_000, order="desc", limit=10)
+for b in buckets:
+    print(b.start, b.count, b.avg, b.min, b.max)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Buckets">// Java: fixed 1-hour buckets, newest 10 first
+List&lt;Bucket&gt; buckets = client.queryAgg(flow, Long.MIN_VALUE, Long.MAX_VALUE, 3_600_000, Order.DESC, 10);
+for (Bucket b : buckets) {
+    System.out.printf("%d count=%d avg=%.2f min=%s max=%s%n", b.start(), b.count(), b.avg(), b.min(), b.max());
+}</code></pre></div>
+</div>
 
 <h2 id="time-zones">Time zones</h2>
 <p>The database and the server know only UTC. A day in Oslo begins at 22:00 or 23:00 UTC the day before, depending on
@@ -81,12 +210,58 @@ summer time. So the clients turn your local periods into UTC times for you: you 
 client computes where each Oslo day starts and ends, and the server sums between those times. The CLI does the same
 with <code>--tz Europe/Oslo</code>. Embedded C programs use <code>tsdb_query_group_local</code> from
 <code>tsdb_calendar.h</code>.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Time zones"># Calendar days in Europe/Oslo (handles DST 23h/25h transitions automatically)
+tsdb /data/sensors query pump7.flow 2024-03-01 2024-04-01 all 1d --tz Europe/Oslo</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Time zones">/* C: calendar days in Europe/Oslo */
+tsdb_group day = {.unit = TSDB_DAY, .count = 1, .tz = "Europe/Oslo"};
+tsdb_bucket *days = NULL;
+size_t ndays = 0;
+tsdbc_query_group(c, flow, start, end, &amp;day, NULL, &amp;days, &amp;ndays);
+free(days);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Time zones">// Rust: calendar days in Europe/Oslo
+let days = Group::new(Unit::Day).timezone("Europe/Oslo");
+let buckets = client.query_group(flow, start..end, Some(&amp;days), QueryOpts::asc())?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Time zones"># Python: calendar days in Europe/Oslo
+buckets = client.query_group(flow, start, end, unit="day", count=1, timezone="Europe/Oslo")</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Time zones">// Java: calendar days in Europe/Oslo
+Group osloDays = Group.of(Unit.DAY, 1, ZoneId.of("Europe/Oslo"));
+List&lt;Bucket&gt; buckets = client.queryGroup(flow, start, end, osloDays);</code></pre></div>
+</div>
 
 <h2 id="spread">Spread</h2>
 <p>Besides count, sum, min, max and average, a bucket can tell how much the values spread: the range (max − min), and
 the variance and standard deviation, both for the whole population and as a sample. They stay exact for a sensor with
 a large offset and a small spread (air pressure: 101325 Pa, ± 5), and are exact for int64 values. The spread costs a
 second pass over the values, so you ask for it with its own call.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Spread"># Hourly range, sample standard deviation, and population variance
+tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 all 1h
+tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 stddev_samp 1h</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Spread">/* C: range, variance, and standard deviation per hour */
+tsdb_spread_bucket *sb = NULL;
+size_t n = 0;
+tsdbc_query_spread(c, flow, start, end, 3600000, NULL, &amp;sb, &amp;n);
+for (size_t i = 0; i &lt; n; i++)
+    printf("%" PRId64 " range=%.2f stddev=%.3f\n", sb[i].start, sb[i].range, sb[i].stddev_samp);
+free(sb);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Spread">// Rust: range, variance, and standard deviation per hour
+let spread = client.query_spread(flow, start..end, 3_600_000, QueryOpts::asc())?;
+for b in spread {
+    println!("{} range={} stddev={:.3}", b.start, b.range, b.stddev_samp);
+}</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Spread"># Python: range, variance, and standard deviation per hour
+spread = client.query_spread(flow, start, end, 3_600_000)
+for b in spread:
+    print(b.start, b.range, b.var_pop, b.stddev_samp)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Spread">// Java: range, variance, and standard deviation per hour
+List&lt;SpreadBucket&gt; spread = client.querySpread(flow, start, end, 3_600_000);
+for (SpreadBucket b : spread) {
+    System.out.printf("%d range=%.2f stddev=%.3f%n", b.start(), b.range(), b.stddevSamp());
+}</code></pre></div>
+</div>
 
 <h2 id="twa">Time-weighted averages (TWA)</h2>
 <p>A plain average counts every reading once. That is wrong for a sensor that reports irregularly, or only when its
@@ -102,6 +277,36 @@ limit.</li>
 gap). The last reading of a series holds until a later reading arrives, never up to "now". Each bucket also says how
 much time it covered. For a bool series, the average is the share of the covered time that it was true. Wide buckets,
 such as days of minute readings, come mostly from stored summaries.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Time-weighted averages (TWA)"># Step TWA (default) and linear TWA ignoring gaps longer than 10 minutes
+tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 twa 1h
+tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 twa 1h --linear --max-gap 10m</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Time-weighted averages (TWA)">/* C: linear TWA per hour with a 10-minute max gap */
+tsdb_twa_opts topts = {.mode = TSDB_TWA_LINEAR, .max_gap_ms = 600000};
+tsdb_twa_bucket *tb = NULL;
+size_t n = 0;
+tsdbc_query_twa(c, flow, start, end, 3600000, &amp;topts, &amp;tb, &amp;n);
+for (size_t i = 0; i &lt; n; i++)
+    printf("%" PRId64 " twa=%.2f covered=%" PRIu64 "ms\n", tb[i].start, tb[i].twa, tb[i].covered_ms);
+free(tb);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Time-weighted averages (TWA)">// Rust: linear TWA per hour with a 10-minute max gap
+let opts = TwaOpts::linear().max_gap(600_000);
+let twa = client.query_twa(flow, start..end, 3_600_000, opts)?;
+for b in twa {
+    println!("{} twa={:.2} covered={}ms", b.start, b.twa, b.covered_ms);
+}</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Time-weighted averages (TWA)"># Python: linear TWA per hour with a 10-minute max gap
+twa = client.query_twa(flow, start, end, 3_600_000, mode="linear", max_gap_ms=600_000)
+for b in twa:
+    print(b.start, b.twa, b.covered_ms)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Time-weighted averages (TWA)">// Java: linear TWA per hour with a 10-minute max gap
+List&lt;TwaBucket&gt; twa = client.queryTwa(flow, start, end, 3_600_000,
+        TwaOptions.linear().maxGap(600_000));
+for (TwaBucket b : twa) {
+    System.out.printf("%d twa=%.2f covered=%dms%n", b.start(), b.twa(), b.coveredMs());
+}</code></pre></div>
+</div>
 
 <h2 id="lttb">Downsampling for charts (LTTB)</h2>
 <p>A chart 1,000 pixels wide does not need a million points. LTTB (largest triangle three buckets) picks at most the
@@ -110,31 +315,212 @@ real stored point. The method comes from Sveinn Steinarsson's master's thesis,
 <a href="https://skemman.is/handle/1946/15343">Downsampling Time Series for Visual Representation</a> (University of
 Iceland, 2013), which also has <a href="https://github.com/sveinn-steinarsson/flot-downsample">his reference
 code</a>.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Downsampling for charts (LTTB)"># Downsample a day of high-frequency readings to 500 real points for a chart
+tsdb /data/sensors query pump7.vibration 2024-06-01 2024-06-02 lttb 500</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Downsampling for charts (LTTB)">/* C: downsample to at most 500 stored points (callback receives chunks) */
+tsdbc_query_lttb(c, vib, start, end, 500, on_values, ctx);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Downsampling for charts (LTTB)">// Rust: downsample to at most 500 stored points
+let chart = client.query_lttb(vib, start..end, 500, QueryOpts::asc())?;
+println!("{} points", chart.len());</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Downsampling for charts (LTTB)"># Python: downsample to at most 500 stored points
+ts, values = client.query_lttb(vib, 500, start, end)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Downsampling for charts (LTTB)">// Java: downsample to at most 500 stored points
+ValuePoints chart = client.queryLttb(vib, start, end, 500);</code></pre></div>
+</div>
 
 <h2 id="delete">Deletes</h2>
 <p>You can delete the values of one series in a time range <code>[start, end)</code>. Queries stop seeing them at once;
 the disk space comes back later, when background merges rewrite the data.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Deletes"># Delete values in [start, end) (end excluded; requires `delete` right)
+tsdb /data/sensors delete pump7.flow 2024-06-01T10:00:00Z 2024-06-01T11:00:00Z</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Deletes">/* C: delete values in [t0, t0 + 1h) */
+tsdbc_delete_range(c, flow, t0, t0 + 3600000);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Deletes">// Rust: delete values in [t0, t0 + 1h)
+client.delete_range(flow, t0..t0 + 3_600_000)?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Deletes"># Python: delete values in [t0, t0 + 1h)
+client.delete_range(flow, t0, t0 + 3_600_000)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Deletes">// Java: delete values in [t0, t0 + 1h)
+client.deleteRange(flow, t0, t0 + 3_600_000);</code></pre></div>
+</div>
 
 <h2 id="replace">Replace</h2>
 <p>Replace deletes a range of one series and writes new points in its place, in one step. A reader sees the old values
 or the new ones, never a mix, and so does a crash. Use it to correct a range of bad readings.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Replace"># Replace is exposed through the client libraries and embedded C API, or via export/import --replace
+tsdb /data/sensors import corrected.tsdb --replace</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Replace">/* C: atomically replace [t0, t0 + 120s) with corrected readings */
+int64_t ts[2] = {t0, t0 + 60000};
+float vals[2] = {41.8f, 42.0f};
+tsdb_values v = {.type = TSDB_FLOAT32, .f32 = vals};
+tsdbc_replace_range(c, flow, t0, t0 + 120000, ts, &amp;v, 2);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Replace">// Rust: atomically replace [t0, t0 + 120s) with corrected readings
+client.replace_range(flow, t0..t0 + 120_000, &amp;[t0, t0 + 60_000], &amp;[41.8_f32, 42.0][..])?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Replace"># Python: atomically replace [t0, t0 + 120s) with corrected readings
+client.replace_range(flow, t0, t0 + 120_000, [t0, t0 + 60_000], [41.8, 42.0])</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Replace">// Java: atomically replace [t0, t0 + 120s) with corrected readings
+client.replaceRange(flow, t0, t0 + 120_000,
+        new long[] {t0, t0 + 60_000}, Column.ofFloats(41.8f, 42.0f));</code></pre></div>
+</div>
 
 <h2 id="retention">Retention</h2>
-<p>Give a series a retention period, such as 30 days, and values older than that disappear on their own. Queries stop
-returning them at once; merges remove them from disk in the background. The limit is safe on disk when the call returns.
-Without one, a series keeps its values for ever.</p>
+<p>Give a series, a specified list of series, or <strong>all</strong> series a retention period (such as 30 days), and
+values older than that disappear on their own. Queries stop returning them at once; merges remove them from disk in the
+background. The limit is safe on disk when the call returns. Without one (or with <code>0</code> / <code>off</code>), a
+series keeps its values forever.</p>
+<p>Setting retention requires the dedicated <code>retention</code> role (isolated from <code>insert</code> and
+<code>write</code>; setting the all-series default requires <code>retention</code> on selector <code>all</code>). See
+<a href="users.html#retention-scopes">Users and roles &rarr; Retention scopes</a> for full RBAC rules.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Retention"># Single series: keep 30 days (or "off" to keep forever)
+tsdb /data/sensors retention acme/pump1.flow 30d
+tsdb /data/sensors retention acme/pump1.flow        # show current limit
+
+# Specified list of series (validates all series before applying)
+tsdb /data/sensors retention --list 90d acme/pump1.flow acme/pump2.flow
+
+# Persistent default for ALL existing and newly created series
+tsdb /data/sensors retention --all 365d
+tsdb /data/sensors retention --all                  # show current default
+
+# Override one series back to unlimited after setting --all
+tsdb /data/sensors retention acme/audit.events off</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Retention">/* C (libtsdbclient): requires `retention` right (`retention` on `all` for set_retention_all) */
+const int64_t DAY_MS = 86400000LL;
+
+/* 1. Single series: keep 30 days (0 = keep forever) */
+tsdbc_set_retention(c, pump1, 30 * DAY_MS);
+
+/* 2. Specified list of series (validated atomically before mutating) */
+tsdb_sid list[2] = {pump1, pump2};
+tsdbc_set_retention_multi(c, list, 2, 90 * DAY_MS);
+
+/* 3. Persistent default for all existing and future series */
+tsdbc_set_retention_all(c, 365 * DAY_MS);
+
+/* Read back the effective limit of a series (ms; 0 = unlimited) */
+int64_t limit_ms = 0;
+tsdbc_get_retention(c, pump1, &amp;limit_ms);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Retention">// Rust (intellistream-tsdb-client): requires `Rights::RETENTION`
+const DAY_MS: i64 = 86_400_000;
+
+// 1. Single series: keep 30 days (0 = keep forever)
+client.set_retention(pump1, 30 * DAY_MS)?;
+
+// 2. Specified list of series (validated atomically before mutating)
+client.set_retention_multi(&amp;[pump1, pump2], 90 * DAY_MS)?;
+
+// 3. Persistent default for all existing and future series (requires retention on Selector::All)
+client.set_retention_all(365 * DAY_MS)?;
+
+// Read back the effective limit of a series (ms; 0 = unlimited)
+let limit_ms = client.retention(pump1)?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Retention"># Python (intellistream-tsdb-client): requires RIGHT_RETENTION
+DAY_MS = 86_400_000
+
+# 1. Single series: keep 30 days (0 = keep forever)
+client.set_retention(pump1, 30 * DAY_MS)
+
+# 2. Specified list of series (validated atomically before mutating)
+client.set_retention_multi([pump1, pump2], 90 * DAY_MS)
+
+# 3. Persistent default for all existing and future series (requires retention on "all")
+client.set_retention_all(365 * DAY_MS)
+
+# Read back the effective limit of a series (ms; 0 = unlimited)
+limit_ms = client.retention(pump1)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Retention">// Java (tsdb-client): requires Rights.RETENTION
+long dayMs = 86_400_000L;
+
+// 1. Single series: keep 30 days (0 = keep forever)
+client.setRetention(pump1, 30 * dayMs);
+
+// 2. Specified list of series (validated atomically before mutating)
+client.setRetentionMulti(new long[] {pump1, pump2}, 90 * dayMs);
+
+// 3. Persistent default for all existing and future series (requires retention on Selector.all())
+client.setRetentionAll(365 * dayMs);
+
+// Read back the effective limit of a series (ms; 0 = unlimited)
+long limitMs = client.retention(pump1);</code></pre></div>
+</div>
 
 <h2 id="multi">Many series in one request</h2>
 <p>You can ask about many series at once: the last hour of 200 sensors, or a day of every pump by hour. The server works
 on the series in parallel and sends the answers back in the order you asked. All series are read at the same instant,
 so a write to several series shows up in all of them or in none. Each series succeeds or fails on its own: an unknown
 series does not spoil the others.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Many series in one request"># Fetch the newest point of many series in one snapshot call
+tsdb /data/sensors latest pump0.flow pump1.flow pump2.flow</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Many series in one request">/* C: hourly buckets across multiple series from one snapshot */
+tsdb_sid pumps[3] = {pump0, pump1, pump2};
+tsdb_multi_query mq = {
+    .kind = TSDB_MULTI_BUCKETS,
+    .start = start,
+    .end = end,
+    .interval_ms = 3600000,
+};
+tsdb_series_result *res = NULL;
+tsdbc_query_multi_collect(c, &amp;mq, pumps, 3, NULL, &amp;res);
+for (size_t i = 0; i &lt; 3; i++)
+    printf("series %zu: status=%d buckets=%zu\n", i, res[i].status, res[i].nbuckets);
+tsdbc_series_results_free(res, 3);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/concepts.md#Many series in one request">// Rust: hourly buckets across multiple series from one snapshot
+let pumps = [pump0, pump1, pump2];
+let hourly = client.query_buckets_multi(
+    &amp;pumps,
+    start..end,
+    Buckets::Every(3_600_000),
+    QueryOpts::asc(),
+    MultiOpts::default(),
+)?;
+for (id, res) in pumps.iter().zip(hourly) {
+    match res {
+        Ok(buckets) =&gt; println!("{id}: {} hours", buckets.len()),
+        Err(e) =&gt; println!("{id}: error {e}"),
+    }
+}</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/concepts.md#Many series in one request"># Python: hourly buckets across multiple series from one snapshot
+pumps = [pump0, pump1, pump2]
+r = client.query_buckets_multi(pumps, start, end, interval_ms=3_600_000)
+for i in range(len(pumps)):
+    print(f"pump{i}: {len(r[i])} hours, sum={r[i].sum.sum():.2f}")</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/concepts.md#Many series in one request">// Java: hourly buckets across multiple series from one snapshot
+long[] pumps = {pump0, pump1, pump2};
+List&lt;SeriesResult&lt;List&lt;Bucket&gt;&gt;&gt; hourly = client.queryBucketsMulti(
+        pumps, start, end, Buckets.every(3_600_000), Order.ASC, 0, MultiOptions.defaults());
+for (int i = 0; i &lt; pumps.length; i++) {
+    SeriesResult&lt;List&lt;Bucket&gt;&gt; r = hourly.get(i);
+    if (r.ok()) System.out.println("pump " + pumps[i] + ": " + r.get().size() + " hours");
+}</code></pre></div>
+</div>
 
 <h2 id="durability">Safe writes</h2>
 <p>In the default mode, a write returns only when it is on disk. Writers that arrive at the same time share one sync
 (group commit). The server can instead sync every few milliseconds (<code>--wal-sync-ms</code>), which bounds what a
 power failure can lose to the last few milliseconds of answered writes. We test this by killing the server and by
 simulating power loss.</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/concepts.md#Safe writes"># Default: every acknowledged write is fsynced on disk (group commit)
+tsdbd /data/sensors --wal-sync-ms 0
+
+# Periodic sync: bound power-loss window to the last 10 ms for higher single-client throughput
+tsdbd /data/sensors --wal-sync-ms 10</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/concepts.md#Safe writes">/* Embedded C API: configure WAL sync durability when opening the database */
+tsdb_options opts = {0};
+opts.wal_sync_ms = 0;  /* default: fsync every write (group commit); &gt;0 = periodic sync interval */
+tsdb *db = NULL;
+tsdb_open("/data/sensors", &amp;opts, &amp;db);</code></pre></div>
+</div>
 
 <nav class="pager" aria-label="Previous and next page"><a class="prev" href="quickstart.html"><span>Previous</span>Quick start</a><a class="next" href="compression.html"><span>Next</span>Compression</a></nav></main>
 </div>

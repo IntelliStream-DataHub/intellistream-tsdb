@@ -341,8 +341,15 @@ placed purely on NVMe run at full NVMe speed.</p>
 
 <h2 id="yourself">Measure it yourself</h2>
 <p>Clone the repository and run <code>tools/bench-tsdb.sh --quick</code> first to see that it works. It builds an
-optimized copy, runs tsdb's own benchmarks several times and writes a summary with the mean and spread of every number.
-The comparison with the other databases is in
+optimized copy, runs tsdb's own benchmarks several times and writes a summary with the mean and spread of every number.</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Running benchmarks locally"># Quick end-to-end benchmark summary with mean and spread
+tools/bench-tsdb.sh --quick
+
+# Individual microbenchmarks (codec throughput, typed codecs, storage engine, client ingest)
+build/codec-bench
+build/type-bench
+build/tsdb-bench</code></pre>
+<p>The comparison with the other databases is in
 <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/tree/main/bench/dbcmp">bench/dbcmp</a>; the v0.11.0
 record is in
 <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/bench/dbcmp/results/0.11.0.md">0.11.0.md</a>,

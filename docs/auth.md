@@ -121,7 +121,7 @@ ret_mgr.set_retention_all(365 * 86_400_000)?;
 ```
 
 ```python
-# Python (intellistream-tsdb)
+# Python (intellistream-tsdb-client)
 admin.grant("acme/provisioner", "prefix:acme/", tsdb_client.RIGHT_CREATE)
 admin.grant("acme/retmgr", "all", tsdb_client.RIGHT_RETENTION)
 

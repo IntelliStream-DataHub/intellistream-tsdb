@@ -155,33 +155,33 @@ grant holding <code>admin</code> automatically revokes <code>admin</code> on tha
 remaining implied rights.</p>
 
 <h2 id="clients">Client API examples</h2>
-<div class="tabs" data-tabs="lang">
-<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-tab="java" aria-selected="true">Java</button><button type="button" role="tab" data-tab="rust" aria-selected="false">Rust</button><button type="button" role="tab" data-tab="python" aria-selected="false">Python</button><button type="button" role="tab" data-tab="c" aria-selected="false">C</button></div>
-<div class="tabpanel" role="tabpanel" data-panel="java"><pre><code class="language-java" data-src="docs/auth.md#Client API examples">// Java (tsdb-client): grant dedicated roles and set retention for a list or all series
-admin.grant("acme/provisioner", Selector.prefix("acme/"), Rights.CREATE);
-admin.grant("acme/retmgr", Selector.all(), Rights.RETENTION);
-
-retMgr.setRetentionMulti(new long[]{s1, s2}, 90L * 86_400_000L);
-retMgr.setRetentionAll(365L * 86_400_000L); // persistent default for existing + future series</code></pre></div>
-<div class="tabpanel" role="tabpanel" data-panel="rust" hidden><pre><code class="language-rust" data-src="docs/auth.md#Client API examples">// Rust (intellistream-tsdb-client)
-admin.grant("acme/provisioner", &amp;Selector::Prefix("acme/".into()), Rights::CREATE)?;
-admin.grant("acme/retmgr", &amp;Selector::All, Rights::RETENTION)?;
-
-ret_mgr.set_retention_multi(&amp;[s1, s2], 90 * 86_400_000)?;
-ret_mgr.set_retention_all(365 * 86_400_000)?;</code></pre></div>
-<div class="tabpanel" role="tabpanel" data-panel="python" hidden><pre><code class="language-python" data-src="docs/auth.md#Client API examples"># Python (intellistream-tsdb)
-admin.grant("acme/provisioner", "prefix:acme/", tsdb_client.RIGHT_CREATE)
-admin.grant("acme/retmgr", "all", tsdb_client.RIGHT_RETENTION)
-
-ret_mgr.set_retention_multi([s1, s2], 90 * 86_400_000)
-ret_mgr.set_retention_all(365 * 86_400_000)</code></pre></div>
-<div class="tabpanel" role="tabpanel" data-panel="c" hidden><pre><code class="language-c" data-src="docs/auth.md#Client API examples">/* C (libtsdbclient) */
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/auth.md#Client API examples">/* C (libtsdbclient) */
 tsdbc_grant(admin, "acme/provisioner", TSDB_SEL_PREFIX, "acme/", TSDB_RIGHT_CREATE);
 tsdbc_grant(admin, "acme/retmgr", TSDB_SEL_ALL, "", TSDB_RIGHT_RETENTION);
 
 tsdb_sid list[2] = {s1, s2};
 tsdbc_set_retention_multi(ret_mgr, list, 2, 90LL * 86400000);
 tsdbc_set_retention_all(ret_mgr, 365LL * 86400000);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/auth.md#Client API examples">// Rust (intellistream-tsdb-client)
+admin.grant("acme/provisioner", &amp;Selector::Prefix("acme/".into()), Rights::CREATE)?;
+admin.grant("acme/retmgr", &amp;Selector::All, Rights::RETENTION)?;
+
+ret_mgr.set_retention_multi(&amp;[s1, s2], 90 * 86_400_000)?;
+ret_mgr.set_retention_all(365 * 86_400_000)?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/auth.md#Client API examples"># Python (intellistream-tsdb-client)
+admin.grant("acme/provisioner", "prefix:acme/", tsdb_client.RIGHT_CREATE)
+admin.grant("acme/retmgr", "all", tsdb_client.RIGHT_RETENTION)
+
+ret_mgr.set_retention_multi([s1, s2], 90 * 86_400_000)
+ret_mgr.set_retention_all(365 * 86_400_000)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/auth.md#Client API examples">// Java (tsdb-client): grant dedicated roles and set retention for a list or all series
+admin.grant("acme/provisioner", Selector.prefix("acme/"), Rights.CREATE);
+admin.grant("acme/retmgr", Selector.all(), Rights.RETENTION);
+
+retMgr.setRetentionMulti(new long[]{s1, s2}, 90L * 86_400_000L);
+retMgr.setRetentionAll(365L * 86_400_000L); // persistent default for existing + future series</code></pre></div>
 </div>
 
 <p>For the full security model, wire op table, and internal design, see

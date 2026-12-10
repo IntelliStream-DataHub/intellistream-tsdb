@@ -1114,7 +1114,7 @@ static void nonsense(void)
         case 5: rec_user(&b, 1, 0, "/a"); break;                             /* not a user name */
         case 6: rec_user(&b, 1, 0, "a"), rec_grant(&b, 1, SEL_GLOB, R_READ, "a/*", 3); break; /* a glob not normal */
         case 7: rec_user(&b, 1, 0, "a"), rec_grant(&b, 1, SEL_PREFIX, R_READ, "", 0); break;  /* "" is all */
-        case 8: rec_user(&b, 1, 0, "a"), rec_grant(&b, 1, SEL_NAME, 16, "x", 1); break;       /* rights */
+        case 8: rec_user(&b, 1, 0, "a"), rec_grant(&b, 1, SEL_NAME, 64, "x", 1); break;       /* rights */
         case 9: rec_user(&b, 1, 0, "a"), rec_grant(&b, 1, 4, R_READ, "x", 1); break;          /* kind */
         case 10: rec_user(&b, 1, 4, "a"); break;                                               /* flags */
         case 11: rec_user(&b, 1, 0, "a"), rec_u8(&b, REC_DROP, 1, -1), rec_u8(&b, REC_FLAGS, 1, 0); break;

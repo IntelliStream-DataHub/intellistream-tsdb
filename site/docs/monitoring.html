@@ -108,6 +108,8 @@ in the bar chart and peer table.</p>
 <figcaption>RDMA &amp; Cluster Latency view: compiled/configured RDMA status, per-kind transport counts, toggleable
 4-series latency timeline, and per-peer RTT/forwarding/chunk latency breakdown.</figcaption>
 </figure>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Monitoring JSON and iostat CLI"># Query the dashboard's lock-free JSON snapshot directly (RDMA status + peer latencies)
+curl -s http://127.0.0.1:9090/api/cluster | jq '{quorum: .quorum, rdma: .peer_rdma, peers: .latency.peers}'</code></pre>
 
 <h2 id="iostat">Disk I/O (iostat)</h2>
 <p>The <strong>Disk I/O</strong> tab visualizes the ZFS-inspired per-disk <code>iostat</code> counters collected over
@@ -120,6 +122,9 @@ chunk stores.</p>
 <figcaption>Disk I/O (<code>iostat</code>) view in the Dark theme: rolling read/write bandwidth, IOPS, and wait-latency
 charts alongside per-disk activity bars.</figcaption>
 </figure>
+<pre><code class="language-sh" data-block="2" data-src="docs/site-examples.md#Monitoring JSON and iostat CLI"># Live per-disk bandwidth, IOPS, and wait latency across every cluster node
+tsdb cluster iostat 192.0.2.10:7071 -v -l --secret-file /etc/tsdb/cluster.secret 2
+tsdb cluster iostat 192.0.2.10:7071 --json --secret-file /etc/tsdb/cluster.secret 1 3</code></pre>
 
 <h2 id="alerts">Overview, alerts and guided resolution</h2>
 <p>The <strong>Overview</strong> tab summarizes cluster quorum, node and disk states, volume health, scrub/repair counters,

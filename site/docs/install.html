@@ -54,6 +54,10 @@ the tests.</p>
 <tr><td><code>build/libtsdbclient.a</code></td><td>the C client of tsdbd; link with <code>-lzstd -lpthread -lm</code></td></tr>
 </tbody></table></div>
 <p>A few variants:</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Build and test">make                         # build for this CPU (-march=native) into build/
+make test                    # run unit, crash-recovery, and server tests
+make PORTABLE=1              # build without -march=native
+make clean &amp;&amp; make NO_URING=1  # epoll-only build (no liburing required)</code></pre>
 <ul>
 <li><code>make</code> builds for the CPU of this machine (<code>-march=native</code>).</li>
 <li><code>make PORTABLE=1</code> builds without <code>-march=native</code>.</li>

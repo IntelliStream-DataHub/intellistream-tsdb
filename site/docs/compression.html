@@ -405,6 +405,26 @@ through <strong>0.64–0.93 B/reading</strong> on real hydraulic temperature and
 </ul>
 <p>The <a href="benchmarks.html">benchmarks</a> page compares these sizes against ClickHouse, VictoriaMetrics,
 TimescaleDB, InfluxDB, QuestDB, IoTDB, TDengine and Prometheus.</p>
+<p>Measure compression on your own database, run the codec benchmarks on your CPU, or adjust client wire compression
+(default ZSTD level <code>-1</code>):</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/site-examples.md#Inspecting compression and wire level"># Measure your own database's compression ratio and per-part breakdown
+tsdb /data/sensors stats
+tsdb /data/sensors optimize &amp;&amp; tsdb /data/sensors stats
+
+# Run the built-in float32 and typed codec benchmarks on your CPU
+build/codec-bench
+build/type-bench</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/site-examples.md#Inspecting compression and wire level">/* C: tune wire ZSTD level (-1 = fast default, 0 = off, 3 = smaller) */
+tsdbc_set_compression(c, -1);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/site-examples.md#Inspecting compression and wire level">// Rust: tune wire ZSTD level (-1 = fast default, 0 = off, 3 = smaller)
+client.set_compression(-1)?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/site-examples.md#Inspecting compression and wire level"># Python: tune wire ZSTD level (-1 = fast default, 0 = off, 3 = smaller)
+client.set_compression(-1)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/site-examples.md#Inspecting compression and wire level">// Java: tune wire ZSTD level (-1 = fast default, 0 = off, 3 = smaller)
+client.setCompression(-1);</code></pre></div>
+</div>
 
 <h2 id="papers">The papers</h2>
 <ul>

@@ -41,6 +41,22 @@ them, the database directory first.</li>
 created.</li>
 <li>The path must be absolute, and not inside the database directory or another volume.</li>
 </ul>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="cli">CLI</button><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="cli"><pre><code class="language-sh" data-src="docs/site-examples.md#Volumes"># Add a second disk/mount as a volume (works while tsdbd runs) and create a series in it
+tsdb /data/sensors volume add /mnt/nvme2/sensors
+tsdb /data/sensors volume list
+tsdb /data/sensors create acme/pump7.flow /mnt/nvme2/sensors --type float32</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/site-examples.md#Volumes">/* C: create a series in a specific volume (path in standalone, volume name in cluster) */
+tsdb_sid flow;
+tsdbc_series_at(c, "acme/pump7.flow", "/mnt/nvme2/sensors", &amp;flow);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/site-examples.md#Volumes">// Rust: create a series in a specific volume
+let flow = client.series_at("acme/pump7.flow", "/mnt/nvme2/sensors")?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/site-examples.md#Volumes"># Python: create a series in a specific volume
+flow = client.series_at("acme/pump7.flow", "/mnt/nvme2/sensors")</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/site-examples.md#Volumes">// Java: create a series in a specific volume
+long flow = client.seriesAt("acme/pump7.flow", "/mnt/nvme2/sensors");</code></pre></div>
+</div>
 
 <h2 id="followers">Followers, also over NFS</h2>
 <p>One writer and any number of read-only <strong>followers</strong> can share a directory. A follower answers queries
@@ -80,6 +96,12 @@ in every follower. That is about 4 MB per billion rows of busy series, but at le
 partition, so with many slow series it adds up: a billion series take about 51 GB per partition. The metric
 <code>tsdb_pinned_index_bytes</code> shows what it costs. Turn it on where you use <code>--verify-checksums</code> and
 the RAM is there.</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Checksums and verification"># On ext4 or XFS, verify data checksums on read and pin verified granule indexes in RAM
+tsdbd --dir /data/sensors --verify-checksums --pin-index
+
+# Inspect active parts and merge fragmentation offline
+tsdb /data/sensors parts
+tsdb /data/sensors optimize</code></pre>
 
 <h2 id="users">Users, rights and tenants</h2>
 <p>Clients log in with a user name and a password; the <a href="server.html#users">server page</a> explains how. The
@@ -193,6 +215,11 @@ A Prometheus scrape config:</p>
 <p><a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/metrics.md">docs/metrics.md</a>
 lists them all. In cluster mode, gateway and coordinator nodes can also serve the built-in
 <a href="monitoring.html">Cluster monitoring UI</a> (<code>--metrics-ui</code>) on the same port.</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Inspecting metrics and iostat"># Scrape Prometheus metrics directly from loopback
+curl -s http://127.0.0.1:9170/metrics | grep -E '^tsdb_(rows|disk_bytes|failed|inserted_rows_total)'
+
+# Stream per-disk cluster I/O latency &amp; throughput every 2 seconds (zpool iostat style)
+tsdb cluster iostat 192.0.2.10:7071 -v -l --secret-file /etc/tsdb/cluster.secret 2 5</code></pre>
 
 <h2 id="backup">Backup, export and import</h2>
 <p><code>export</code> writes the whole database, or some series, into one file; <code>import</code> reads it into
