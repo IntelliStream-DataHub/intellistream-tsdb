@@ -192,9 +192,9 @@ tsdb cluster create --secret-file /etc/tsdb/cluster.secret \
   192.0.2.11:7071 192.0.2.12:7071 192.0.2.13:7071 \
   192.0.2.14:7071 192.0.2.15:7071 192.0.2.16:7071
 
-# Online physical incremental backup (deduplicated) and verification
-tsdb cluster backup 192.0.2.11:7071 /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
-tsdb cluster backup verify /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+# Online physical incremental backup (deduplicated) and offline verification
+tsdb cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+tsdb cluster backup verify /mnt/backup/tsdb
 
 # Rolling upgrade within 0.11.x (same compat triple 10 14 12), one node at a time
 tsdb cluster upgrade check 192.0.2.11:7071 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret

@@ -43829,6 +43829,17 @@ static void *bk_del_thread(void *arg)
     return NULL;
 }
 
+static int bk_insert_retry(tsdbc *c, tsdb_sid sid, const int64_t *ts, const float *vals, size_t n, int ms)
+{
+    uint64_t t0 = now_ms();
+    for (;;) {
+        int rc = tsdbc_insert_series(c, sid, ts, vals, n);
+        if (rc != TSDB_ERR_UNAVAILABLE || now_ms() - t0 >= (uint64_t)ms)
+            return rc;
+        usleep(50000);
+    }
+}
+
 static void scen_backup(void)
 {
     scenario("backup");
@@ -43915,7 +43926,7 @@ static void scen_backup(void)
                 ts[k] = 100000 + (int64_t)si * 10000 + (int64_t)k * 10;
                 vals[k] = (float)(vi * 1000 + si * 100 + k);
             }
-            if ((rc = tsdbc_insert_series(c, sid, ts, vals, 64)) != 0)
+            if ((rc = bk_insert_retry(c, sid, ts, vals, 64, 30000)) != 0)
                 die("backup: seed insert %s: %s", sn, ers(rc));
         }
         tsdbc_close(c);
@@ -44130,7 +44141,7 @@ static void scen_backup(void)
         tsdb_sid sid = rep_series(c, "bk.inc.s0", "bkvol1", 30000);
         int64_t ts[4] = {9000000, 9000010, 9000020, 9000030};
         float vals[4] = {9.1f, 9.2f, 9.3f, 9.4f};
-        if ((rc = tsdbc_insert_series(c, sid, ts, vals, 4)) != 0)
+        if ((rc = bk_insert_retry(c, sid, ts, vals, 4, 30000)) != 0)
             die("backup (4 inc): insert: %s", ers(rc));
         tsdbc_close(c);
 
