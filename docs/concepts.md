@@ -416,7 +416,7 @@ const int64_t DAY_MS = 86400000LL;
 /* 1. Single series: keep 30 days (0 = keep forever) */
 tsdbc_set_retention(c, pump1, 30 * DAY_MS);
 
-/* 2. Specified list of series (validated atomically before mutating) */
+/* 2. Specified list of series (validates all IDs before applying; idempotent to retry) */
 tsdb_sid list[2] = {pump1, pump2};
 tsdbc_set_retention_multi(c, list, 2, 90 * DAY_MS);
 
@@ -435,7 +435,7 @@ const DAY_MS: i64 = 86_400_000;
 // 1. Single series: keep 30 days (0 = keep forever)
 client.set_retention(pump1, 30 * DAY_MS)?;
 
-// 2. Specified list of series (validated atomically before mutating)
+// 2. Specified list of series (validates all IDs before applying; idempotent to retry)
 client.set_retention_multi(&[pump1, pump2], 90 * DAY_MS)?;
 
 // 3. Persistent default for all existing and future series (requires retention on Selector::All)
@@ -452,7 +452,7 @@ DAY_MS = 86_400_000
 # 1. Single series: keep 30 days (0 = keep forever)
 client.set_retention(pump1, 30 * DAY_MS)
 
-# 2. Specified list of series (validated atomically before mutating)
+# 2. Specified list of series (validates all IDs before applying; idempotent to retry)
 client.set_retention_multi([pump1, pump2], 90 * DAY_MS)
 
 # 3. Persistent default for all existing and future series (requires retention on "all")
@@ -469,7 +469,7 @@ long dayMs = 86_400_000L;
 // 1. Single series: keep 30 days (0 = keep forever)
 client.setRetention(pump1, 30 * dayMs);
 
-// 2. Specified list of series (validated atomically before mutating)
+// 2. Specified list of series (validates all IDs before applying; idempotent to retry)
 client.setRetentionMulti(new long[] {pump1, pump2}, 90 * dayMs);
 
 // 3. Persistent default for all existing and future series (requires retention on Selector.all())

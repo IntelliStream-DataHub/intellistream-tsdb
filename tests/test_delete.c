@@ -1455,6 +1455,98 @@ static void test_lww_nested(void)
     OK(tsdb_close(db));
 }
 
+static size_t ret_older_depth(eng *e)
+{
+    size_t n = 0;
+    for (ret_table *t = atomic_load(&e->ret_tab); t && t->older; t = t->older)
+        n++;
+    return n;
+}
+
+/* Regression test: repeated follower ret_reload() calls on unchanged MANIFEST publishes and
+ * repeated in-capacity per-series updates must not allocate new ret_table entries onto the older
+ * chain or bump ret_gen when RETENTION did not change. */
+static void test_retention_reload_no_leak(void)
+{
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/tsdb_delete_ret_reload", scratch);
+    rmrf(dir);
+    tsdb_options wopt = test_opts(), ropt = test_opts();
+    ropt.read_only = 1;
+    eng *w = NULL, *r = NULL;
+    OK(eng_open(dir, &wopt, &w));
+    uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+    OK(eng_series(w, "s0", TSDB_FLOAT32, &s0));
+    OK(eng_series(w, "s1", TSDB_FLOAT32, &s1));
+    OK(eng_series(w, "s2", TSDB_FLOAT32, &s2));
+    OK(eng_series(w, "s3", TSDB_FLOAT32, &s3));
+    OK(eng_set_retention(w, s0, 30000));
+
+    OK(eng_open(dir, &ropt, &r));
+    CHECK(eng_retention(r, s0) == 30000);
+    CHECK(ret_older_depth(r) == 0);
+    uint32_t gen0 = atomic_load(&r->ret_gen);
+
+    /* 200 no-op reloads (simulating MANIFEST publishes on commits/flushes/merges): zero leaks, flat ret_gen */
+    for (int i = 0; i < 200; i++)
+        OK(ret_reload(r));
+    CHECK(ret_older_depth(r) == 0);
+    CHECK(atomic_load(&r->ret_gen) == gen0);
+
+    /* 100 per-series updates within existing capacity: applied in place, zero extra tables */
+    for (int i = 0; i < 100; i++) {
+        OK(eng_set_retention(w, s1, 60000 + i));
+        OK(ret_reload(r));
+        CHECK(eng_retention(r, s1) == 60000 + i);
+    }
+    CHECK(ret_older_depth(r) == 0);
+
+    /* RET_ALL_SERIES atomically replaces overrides with one new cap=0 table */
+    OK(eng_set_retention_all(w, 120000));
+    OK(ret_reload(r));
+    CHECK(eng_retention_default(r) == 120000);
+    CHECK(eng_retention(r, s0) == 120000);
+    CHECK(eng_retention(r, s1) == 120000);
+    CHECK(eng_retention(r, s3) == 120000);
+    size_t depth_all = ret_older_depth(r);
+    CHECK(depth_all == 1);
+    uint32_t gen1 = atomic_load(&r->ret_gen);
+
+    /* Another 200 no-op reloads after RET_ALL_SERIES: still zero leaks and flat ret_gen */
+    for (int i = 0; i < 200; i++)
+        OK(ret_reload(r));
+    CHECK(ret_older_depth(r) == depth_all);
+    CHECK(atomic_load(&r->ret_gen) == gen1);
+
+    /* Per-series overrides after RET_ALL_SERIES: one table growth from cap=0 to 1024, then in-place */
+    OK(eng_set_retention(w, s0, 0));
+    OK(ret_reload(r));
+    CHECK(eng_retention(r, s0) == 0);
+    CHECK(eng_retention(r, s3) == 120000);
+    size_t depth_ov = ret_older_depth(r);
+    CHECK(depth_ov == depth_all + 1);
+    for (int i = 0; i < 50; i++) {
+        OK(eng_set_retention(w, s2, 45000 + i));
+        OK(ret_reload(r));
+        CHECK(eng_retention(r, s2) == 45000 + i);
+    }
+    CHECK(ret_older_depth(r) == depth_ov);
+
+    /* Catch-up after reader stopped at `later` (RETENTION named a series added after reader's SERIES read) */
+    OK(eng_series(w, "s4", TSDB_FLOAT32, &s4));
+    OK(eng_set_retention(w, s4, 99000));
+    OK(ret_reload(r)); /* stops at s4 without failing or leaking */
+    CHECK(ret_older_depth(r) == depth_ov);
+    OK(eng_series_reload(r));
+    OK(ret_reload(r));
+    CHECK(eng_retention(r, s4) == 99000);
+    CHECK(ret_older_depth(r) == depth_ov);
+
+    OK(eng_close(r));
+    OK(eng_close(w));
+    rmrf(dir);
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_delete", 1200);
@@ -1477,6 +1569,7 @@ int main(int argc, char **argv)
     test_wal_replay();
     test_follower();
     test_retention();
+    test_retention_reload_no_leak();
     test_partial_merge();
     test_edges();
     test_anchors();

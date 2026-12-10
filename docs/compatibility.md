@@ -79,9 +79,7 @@ the feed refuses the directory.
 Each version is refused by every release that reads another one; carry data over with export and import. **A
 format-9 database (0.10.x) is refused by 0.11.0 and is not carried over in place**: export it with 0.10.x (`tsdb <dir>
 export -o FILE`) and import it with 0.11.0 (`tsdb <newdir> import FILE`); `tsdb <dir> upgrade` refuses it and says so.
-The stream holds series, their types, retention and rows: what it does not carry is set up again. Logins: copy `USERS`
-from the old directory into the new one before tsdbd starts there (its format did not change; tsdbd refuses to start
-without a superuser), or make one with `tsdb <newdir> user add NAME --superuser --password-file F`. Volumes: a series
+The stream holds series, their types, retention and rows: what it does not carry is set up again. Logins: `0.11.0` reads a `0.10.x` `USERS` file copied into the new directory (tsdbd refuses to start without a superuser), though existing `insert`-only accounts now also need `create` to create new series. Once any grant includes the new `retention` (16) or `create` (32) right, pre-`0.11.0` binaries (which enforce `R_EVERY = 15`) reject that `USERS` file or cluster user record as invalid — grant `retention` / `create` only after every node runs `0.11.0+`, and do not downgrade to `0.10.x` afterwards. Alternatively, make a new superuser with `tsdb <newdir> user add NAME --superuser --password-file F`. Volumes: a series
 goes back to a volume of the same path, which `import --create-volumes` adds (or `tsdb <newdir> volume add` before the
 import; `--volume-root OLD=NEW` moves them). A change feed starts again with `tsdb <newdir> feed enable`. Two corners:
 a 0.10.x upgrade from 8 that did not finish (the root still at 8) is finished with 0.10.x's `tsdb <dir> upgrade` first,

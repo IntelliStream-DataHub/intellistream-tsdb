@@ -4688,16 +4688,12 @@ static void handle_op(req *r)
             rc = TSDB_ERR_INVALID;
             break;
         }
-        if (!cvol_active()) {
-            if (vol != 0 && vol != TSDB_VOL_ANY) {
-                rc = cvol_set_retention_all(db, vol, limit);
-            } else {
-                rc = tsdb_set_retention_all(db, limit);
-            }
-            break;
-        }
         if (vol != 0 && vol != TSDB_VOL_ANY) {
             rc = cvol_set_retention_all(db, vol, limit);
+            break;
+        }
+        if (!cvol_active()) {
+            rc = tsdb_set_retention_all(db, limit);
             break;
         }
         if (fwd_owner) {
@@ -4709,17 +4705,19 @@ static void handle_op(req *r)
             rc = TSDB_ERR_UNAVAILABLE;
             break;
         }
-        for (uint32_t i = 0; i < cp->nvolumes && rc == 0; i++) {
+        /* Attempt every existing volume so one unavailable volume does not block healthy ones;
+         * return the first error (operation is idempotent on retry). */
+        for (uint32_t i = 0; i < cp->nvolumes; i++) {
             uint32_t v = cp->volumes[i].number;
             if (v == 0 || v >= TSDB_VOL_ANY)
                 continue;
             uint32_t owner = 0;
+            int vrc = 0;
             if (!route_away(v, false, &owner)) {
                 if (cvol_why(v) >= 0 || repld_isr_short(v)) {
-                    unav_vol = (uint16_t)v;
-                    rc = TSDB_ERR_UNAVAILABLE;
+                    vrc = TSDB_ERR_UNAVAILABLE;
                 } else {
-                    rc = cvol_set_retention_all(db, v, limit);
+                    vrc = cvol_set_retention_all(db, v, limit);
                 }
             } else {
                 uint8_t sub[16];
@@ -4727,8 +4725,11 @@ static void handle_op(req *r)
                 memcpy(sub, &limit, 8);
                 memcpy(sub + 8, &v, 4);
                 memcpy(sub + 12, &z, 4);
-                rc = fwd_sync_status(c, r, v, TSDB_OP_SET_RETENTION_ALL, sub, sizeof sub);
-                if (rc == TSDB_ERR_UNAVAILABLE)
+                vrc = fwd_sync_status(c, r, v, TSDB_OP_SET_RETENTION_ALL, sub, sizeof sub);
+            }
+            if (vrc != 0 && rc == 0) {
+                rc = vrc;
+                if (vrc == TSDB_ERR_UNAVAILABLE)
                     unav_vol = (uint16_t)v;
             }
         }
@@ -6026,6 +6027,7 @@ static int fwd_entry(req *r, uint32_t v)
     return 1;
 }
 
+/* Sink relay for status-only forwards (SET_RETENTION_ALL): discards any reply payload body. */
 static bool fe_sink_relay(void *arg, const uint8_t *p, size_t n)
 {
     (void)arg;

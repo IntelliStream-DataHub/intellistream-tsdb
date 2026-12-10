@@ -3471,6 +3471,9 @@ public final class TsdbClient implements AutoCloseable {
 
     /**
      * Sets retention on a list of specified series. Requires the {@link Rights#RETENTION} right on every listed series.
+     * Validates all series IDs before applying in order (not atomic across series or chunks; idempotent to retry).
+     * Against a cluster on a single connection, all IDs in one call must belong to volumes led by the connected node
+     * (otherwise {@link Status#ERR_INVALID}); use {@link TsdbClusterClient#setRetentionMulti} to span multiple leaders.
      *
      * @param series the series ids
      * @param limitMs the age limit in ms, {@code 0} to keep everything

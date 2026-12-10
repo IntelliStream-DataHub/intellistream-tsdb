@@ -171,35 +171,15 @@ static int ret_load(eng *db, bool writer)
     if (writer && rc == 0 && pos < size)
         rc = tail_confirm(db->dirfd, RET_FILE, buf + pos, pos, size - pos);
     if (rc == 0 && any_valid) {
-        size_t start = last_all == SIZE_MAX ? 0 : last_all + RET_REC;
-        uint32_t max_s = 0;
-        bool any_s = false;
-        for (size_t q = start; q < pos; q += RET_REC) {
-            uint32_t series;
-            memcpy(&series, buf + q + 4, 4);
-            if (series == RET_ALL_SERIES || series >= nser)
-                continue;
-            if (!any_s || series > max_s)
-                max_s = series;
-            any_s = true;
-        }
-        uint64_t cap = 0;
-        if (any_s) {
-            cap = 1024;
-            while (cap <= max_s)
-                cap *= 2;
-        }
-        ret_table *x = malloc(sizeof *x + cap * sizeof x->limit[0]);
-        if (!x) {
-            rc = TSDB_ERR_NOMEM;
-        } else {
-            x->cap = cap;
-            x->older = atomic_load_explicit(&db->ret_tab, memory_order_relaxed);
-            atomic_init(&x->def, def);
-            for (uint64_t i = 0; i < cap; i++)
-                atomic_init(&x->limit[i], -1);
-            bool any_pos = def > 0;
-            for (size_t q = start; q < pos; q += RET_REC) {
+        ret_table *cur = atomic_load_explicit(&db->ret_tab, memory_order_relaxed);
+        bool prefix_same = db->ret_loaded_off <= pos &&
+                           (db->ret_loaded_off == 0 || xxh64(buf, db->ret_loaded_off, 0) == db->ret_loaded_hash);
+        bool has_new_all = last_all != SIZE_MAX && last_all >= db->ret_loaded_off;
+        if (cur && prefix_same && pos == db->ret_loaded_off) {
+            /* RETENTION is unchanged since the last load: keep the live table and ret_gen. */
+        } else if (cur && prefix_same && pos > db->ret_loaded_off && !has_new_all) {
+            /* Only per-series records were appended: apply in place (allocates only if capacity grows). */
+            for (size_t q = (size_t)db->ret_loaded_off; rc == 0 && q < pos; q += RET_REC) {
                 uint32_t series;
                 int64_t limit;
                 memcpy(&series, buf + q + 4, 4);
@@ -208,14 +188,61 @@ static int ret_load(eng *db, bool writer)
                     continue;
                 if (limit < 0)
                     limit = 0;
-                atomic_init(&x->limit[series], limit);
-                if (limit > 0)
-                    any_pos = true;
+                rc = ret_put_locked(db, series, limit);
             }
-            atomic_fetch_add(&db->ret_gen, 1);
-            atomic_store_explicit(&db->ret_tab, x, memory_order_release);
-            if (any_pos)
-                atomic_store(&db->has_retention, true);
+            if (rc == 0) {
+                db->ret_loaded_off = pos;
+                db->ret_loaded_hash = xxh64(buf, pos, 0);
+            }
+        } else {
+            size_t start = last_all == SIZE_MAX ? 0 : last_all + RET_REC;
+            uint32_t max_s = 0;
+            bool any_s = false;
+            for (size_t q = start; q < pos; q += RET_REC) {
+                uint32_t series;
+                memcpy(&series, buf + q + 4, 4);
+                if (series == RET_ALL_SERIES || series >= nser)
+                    continue;
+                if (!any_s || series > max_s)
+                    max_s = series;
+                any_s = true;
+            }
+            uint64_t cap = 0;
+            if (any_s) {
+                cap = 1024;
+                while (cap <= max_s)
+                    cap *= 2;
+            }
+            ret_table *x = malloc(sizeof *x + cap * sizeof x->limit[0]);
+            if (!x) {
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                x->cap = cap;
+                x->older = cur;
+                atomic_init(&x->def, def);
+                for (uint64_t i = 0; i < cap; i++)
+                    atomic_init(&x->limit[i], -1);
+                bool any_pos = def > 0;
+                for (size_t q = start; q < pos; q += RET_REC) {
+                    uint32_t series;
+                    int64_t limit;
+                    memcpy(&series, buf + q + 4, 4);
+                    memcpy(&limit, buf + q + 8, 8);
+                    if (series == RET_ALL_SERIES || series >= nser)
+                        continue;
+                    if (limit < 0)
+                        limit = 0;
+                    atomic_init(&x->limit[series], limit);
+                    if (limit > 0)
+                        any_pos = true;
+                }
+                atomic_fetch_add(&db->ret_gen, 1);
+                atomic_store_explicit(&db->ret_tab, x, memory_order_release);
+                if (any_pos)
+                    atomic_store(&db->has_retention, true);
+                db->ret_loaded_off = pos;
+                db->ret_loaded_hash = xxh64(buf, pos, 0);
+            }
         }
     }
     if (writer) {

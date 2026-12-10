@@ -295,8 +295,15 @@ int tsdbc_delete_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end);
 int tsdbc_replace_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
                         const tsdb_values *values, size_t n);
 int tsdbc_set_retention(tsdbc *c, tsdb_sid series, int64_t limit_ms);
+/* Sets a persistent default retention for existing and future series across existing volumes
+ * (in a cluster, fans out to all existing volumes; partial on error and idempotent to retry;
+ * re-run after adding new cluster volumes). _vol targets a single volume. */
 int tsdbc_set_retention_all(tsdbc *c, int64_t limit_ms);
 int tsdbc_set_retention_all_vol(tsdbc *c, uint32_t vol, int64_t limit_ms);
+/* Pre-validates and sets retention on a list of series (splits lists over TSDB_RETENTION_MULTI_MAX
+ * across requests; not atomic across series or chunks, idempotent to retry). On a cluster single
+ * connection, all ids in one request must belong to volumes led by the same node (otherwise
+ * TSDB_ERR_INVALID); group ids by volume or use ClusterClient when spanning leaders. */
 int tsdbc_set_retention_multi(tsdbc *c, const tsdb_sid *series, size_t n, int64_t limit_ms);
 int tsdbc_get_retention(tsdbc *c, tsdb_sid series, int64_t *limit_ms);
 

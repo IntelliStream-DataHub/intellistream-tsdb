@@ -2333,14 +2333,15 @@ impl Client {
         })
     }
 
-    /// Sets a persistent default retention limit in ms for all existing and future series across all volumes.
-    /// Requires the `retention` right on `all`.
+    /// Sets a persistent default retention limit in ms for all existing and future series across all existing volumes.
+    /// Requires the `retention` right on `all`. In a cluster, fans out to existing volumes (partial on error,
+    /// idempotent to retry; re-run after adding new volumes).
     pub fn set_retention_all(&mut self, limit_ms: i64) -> Result<()> {
         self.set_retention_all_vol(crate::protocol::VOL_ANY, limit_ms)
     }
 
     /// Sets a persistent default retention limit in ms for all existing and future series in one volume
-    /// (or all volumes when `vol == 0xffff`).
+    /// (or all existing volumes when `vol == 0xffff`).
     pub fn set_retention_all_vol(&mut self, vol: u32, limit_ms: i64) -> Result<()> {
         if limit_ms < 0 || vol > crate::protocol::VOL_ANY {
             return Err(Error::Server(Status::Invalid));
@@ -2353,6 +2354,9 @@ impl Client {
     }
 
     /// Sets retention in ms on a list of specified series. Requires the `retention` right on every listed series.
+    /// Validates all IDs before applying in order (not atomic across series or chunks; idempotent to retry).
+    /// Against a cluster on a single connection, all IDs must belong to volumes led by the connected node
+    /// (otherwise `Status::Invalid`); use [`crate::ClusterClient::set_retention_multi`] to span leaders.
     pub fn set_retention_multi(&mut self, series: &[SeriesId], limit_ms: i64) -> Result<()> {
         if limit_ms < 0 {
             return Err(Error::Server(Status::Invalid));

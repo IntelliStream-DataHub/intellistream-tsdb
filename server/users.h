@@ -200,10 +200,10 @@ int sel_normalize(uint8_t kind, const char *in, size_t len, uint8_t *out_kind, c
 /* Parses "all", "prefix:P", "name:N", "glob:G" into its kind and bytes (not normalized). */
 int sel_parse(const char *text, uint8_t *kind, const char **sel, size_t *len);
 /* Rights as text, one grammar in tsdbd, the CLI and every client (design-auth.md §2): names separated by commas,
- * spaces around a name ignored; "read", "insert", "delete", "admin", "write" (insert and delete), "none" (no bits)
- * and "0xHH" (two hex digits: bits a later version may name). rights_parse: 0 and *out, or TSDB_ERR_INVALID (an empty
- * text or name, any other word). rights_text writes what rights_parse reads back: the four names in that order, the
- * other bits as one "0xhh", "none" for 0. */
+ * spaces around a name ignored; "read", "insert", "delete", "admin", "retention", "create", "write" (insert and
+ * delete), "none" (no bits) and "0xHH" (two hex digits: bits a later version may name). rights_parse: 0 and *out, or
+ * TSDB_ERR_INVALID (an empty text or name, any other word). rights_text writes what rights_parse reads back: the six
+ * names in that order, the other bits as one "0xhh", "none" for 0. */
 int rights_parse(const char *text, uint8_t *out);
 #define RIGHTS_TEXT_MAX sizeof "read,insert,delete,admin,retention,create,0xc0"
 const char *rights_text(uint8_t r, char buf[RIGHTS_TEXT_MAX]);

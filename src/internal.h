@@ -2223,8 +2223,10 @@ struct eng {
     union { atomic_bool has_retention; uint64_t has_retention_word_; }; /* some series has a limit: queries and merges look it up */
     int ret_fd;
     uint64_t ret_off;
-    uint64_t ret_size; /* a writer's open: RETENTION's size, cut back to ret_off once the open's checks passed */
-    uint64_t ret_ids;  /* one past the highest series id a RETENTION record names (the open's check, N1) */
+    uint64_t ret_size;        /* a writer's open: RETENTION's size, cut back to ret_off once the open's checks passed */
+    uint64_t ret_loaded_off;  /* ret_load: applied valid prefix length (under ret_lock), avoids rebuilding on no-op reloads */
+    uint64_t ret_loaded_hash; /* ret_load: xxh64 of RETENTION[0..ret_loaded_off) (under ret_lock) */
+    uint64_t ret_ids;         /* one past the highest series id a RETENTION record names (the open's check, N1) */
     bool ret_broken;
 
     /* partition classes (classes.c). Lock order: flush_lock > cls_rw > class_lock > the WAL writer role; cls_mu is a

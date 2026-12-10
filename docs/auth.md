@@ -60,8 +60,10 @@ tsdb /data/sensors user grant ops/retention retention all
 
 ## Retention scopes: all vs specified timeseries
 
-Retention can be configured for one series, for a specified list of series, or as a persistent default covering **all
-existing and future timeseries**:
+Retention can be configured for one series, for a specified list of series (validated first, applied in order; not atomic
+on mid-way failure, idempotent to retry), or as a persistent default covering **all existing and future timeseries in
+existing volumes** (in standalone mode, newly added volumes inherit the default; in a cluster, re-run `--all` after
+adding a new volume):
 
 ```sh
 # Single series

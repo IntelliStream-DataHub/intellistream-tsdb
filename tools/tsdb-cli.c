@@ -420,7 +420,7 @@ static void usage(void)
             "  drop-before <time>                 drop whole partitions ending before <time>\n"
             "  delete <series> <start> <end>      delete the series' values in [start, end)\n"
             "  retention <series> [<age>|off]     show or set how long the series keeps values\n"
-            "  retention --all [<age>|off]        show or set default retention for all (existing + future) series\n"
+            "  retention --all [<age>|off]        show or set default retention for all (existing + future) series in existing volumes\n"
             "  retention --list <age>|off <s1> [s2...]\n"
             "                                     set retention for a list of specified series\n"
             "                                     (e.g. 30d, 12h; off keeps them for ever)\n"
