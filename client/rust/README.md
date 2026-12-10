@@ -142,8 +142,8 @@ again as the same user is quick.
 
 ## Users and rights
 
-A superuser may do everything. Every other user has rights (`Rights::READ`, `INSERT`, `DELETE`, `ADMIN`; `WRITE`
-is insert and delete) on the series a selector matches: `Selector::All`, `Selector::Prefix("acme/".into())` (the
+A superuser may do everything. Every other user has rights (`Rights::READ`, `INSERT`, `DELETE`, `CREATE`, `RETENTION`,
+`ADMIN`; `WRITE` is insert and delete) on the series a selector matches: `Selector::All`, `Selector::Prefix("acme/".into())` (the
 names that start with it), `Selector::Name("pump7.flow".into())` or `Selector::Glob("acme/*/temp".into())` (`*` is
 any text, `?` one byte). `"prefix:acme/".parse()` makes a selector from the text the CLI uses. A series a user may not
 touch answers `permission denied`, whether it exists or not, so nobody learns the names of other users' series.
@@ -162,10 +162,10 @@ fn main() -> Result<(), tsdb_client::Error> {
     let password_file = args.next().unwrap_or_else(|| "/tmp/tsdb-demo/password".to_string());
     let mut admin = Client::connect_opts(addr.as_str(), &ConnectOptions::new().user(user).password_file(password_file))?;
 
-    // A user for a collector of the tenant "acme": it may add rows to the series whose names start with
+    // A user for a collector of the tenant "acme": it may create series and add rows whose names start with
     // "acme/", and do nothing else.
     admin.user_create("acme/ingest", "collector-password-5", false, None)?;
-    admin.grant("acme/ingest", &Selector::Prefix("acme/".into()), Rights::INSERT)?;
+    admin.grant("acme/ingest", &Selector::Prefix("acme/".into()), Rights::INSERT | Rights::CREATE)?;
     for u in admin.user_list()? {
         let grants: Vec<String> = u.grants.iter().map(|g| format!("{} on {}", g.rights, g.selector)).collect();
         println!("{}: {}", u.name, if u.superuser { "superuser".to_string() } else { grants.join(", ") });
@@ -196,7 +196,7 @@ It prints:
 
 ```text
 admin: superuser
-acme/ingest: insert on prefix:acme/
+acme/ingest: insert,create on prefix:acme/
 read acme/pump1: server error -16: permission denied
 globex/pump1: server error -16: permission denied
 ```

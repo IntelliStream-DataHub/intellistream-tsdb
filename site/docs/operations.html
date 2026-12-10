@@ -93,7 +93,7 @@ write the directory can add a superuser, so keep it as closed as the data.</p>
 with the rights it needs and no more. A collector that only adds data gets <code>insert</code>, not
 <code>write</code>: if its password leaks, nobody can delete history with it.</p>
 <pre><code class="language-sh" data-src="README.md#Users and logins" data-block="2">build/tsdb /data/sensors user add acme/ingest --password-file /etc/tsdb/acme-ingest.password
-build/tsdb /data/sensors user grant acme/ingest insert prefix:acme/
+build/tsdb /data/sensors user grant acme/ingest insert,create prefix:acme/
 build/tsdb /data/sensors user list</code></pre>
 <div class="table-wrap"><table>
 <thead><tr><th scope="col">Right</th><th scope="col">What it allows</th></tr></thead>

@@ -3489,7 +3489,7 @@ int tsdb_set_retention_all(tsdb *t, int64_t limit_ms)
     return rc;
 }
 
-int tsdb_set_retention_all_vol(tsdb *t, uint32_t number, int64_t limit_ms)
+int cvol_set_retention_all(tsdb *t, uint32_t number, int64_t limit_ms)
 {
     if (t->opt.read_only)
         return TSDB_ERR_READONLY;

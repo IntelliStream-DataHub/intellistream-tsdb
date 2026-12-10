@@ -142,8 +142,8 @@ if [ "$AUTH" = 1 ]; then
     mkdir -p "$W/data"
     cli user add root --superuser --password-file "$(pwfile root)"
     cli user add sink --password-file "$(pwfile sink)"
-    cli user grant sink insert prefix:pump # insert alone: a new series needs insert on its name, nothing more
-    cli user grant sink insert prefix:acme. # S: the selected tenant; globex.* is neither granted nor selected
+    cli user grant sink insert,create prefix:pump # insert+create: a new series needs create on its name, rows need insert
+    cli user grant sink insert,create prefix:acme. # S: the selected tenant; globex.* is neither granted nor selected
     SINK_USER="\"user\":\"sink\","
     SINK_SECRETS="{\"password\":\"$(cat "$W/sink.pw")\"}"
     VERIFY_LOGIN=(root "$W/root.pw")

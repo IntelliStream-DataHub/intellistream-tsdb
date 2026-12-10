@@ -123,7 +123,7 @@ connecting again as the same user is quick.
 ## Users and rights
 
 A superuser may do everything. Every other user has rights (`read`,
-`insert`, `delete`, `admin`; `write` is insert and delete) on the series a
+`insert`, `delete`, `create`, `retention`, `admin`; `write` is insert and delete) on the series a
 selector matches: `all`, `prefix:acme/` (the names that start with it),
 `name:pump7.flow` or `glob:acme/*/temp` (`*` is any text, `?` one byte). A
 series a user may not touch raises `ERR_DENIED`, whether it exists or not,
@@ -138,10 +138,10 @@ from tsdb_client import Client, TsdbError
 
 # Log in as the superuser of the quick start.
 with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/password") as admin:
-    # A user for a collector of the tenant "acme": it may add rows to the
-    # series whose names start with "acme/", and do nothing else.
+    # A user for a collector of the tenant "acme": it may create series and add
+    # rows whose names start with "acme/", and do nothing else.
     admin.user_create("acme/ingest", "collector-password-5")
-    admin.grant("acme/ingest", "prefix:acme/", "insert")
+    admin.grant("acme/ingest", "prefix:acme/", "insert,create")
     for u in admin.user_list():
         print(f"{u.name}:", "superuser" if u.superuser else u.grants)
 
@@ -168,7 +168,7 @@ It prints:
 
 ```text
 admin: superuser
-acme/ingest: [('prefix:acme/', 'insert')]
+acme/ingest: [('prefix:acme/', 'insert,create')]
 read acme/pump1: server error -16: permission denied
 globex/pump1: server error -16: permission denied
 ```

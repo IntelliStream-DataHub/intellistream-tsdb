@@ -4690,14 +4690,14 @@ static void handle_op(req *r)
         }
         if (!cvol_active()) {
             if (vol != 0 && vol != TSDB_VOL_ANY) {
-                rc = tsdb_set_retention_all_vol(db, vol, limit);
+                rc = cvol_set_retention_all(db, vol, limit);
             } else {
                 rc = tsdb_set_retention_all(db, limit);
             }
             break;
         }
         if (vol != 0 && vol != TSDB_VOL_ANY) {
-            rc = tsdb_set_retention_all_vol(db, vol, limit);
+            rc = cvol_set_retention_all(db, vol, limit);
             break;
         }
         if (fwd_owner) {
@@ -4719,7 +4719,7 @@ static void handle_op(req *r)
                     unav_vol = (uint16_t)v;
                     rc = TSDB_ERR_UNAVAILABLE;
                 } else {
-                    rc = tsdb_set_retention_all_vol(db, v, limit);
+                    rc = cvol_set_retention_all(db, v, limit);
                 }
             } else {
                 uint8_t sub[16];

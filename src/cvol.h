@@ -54,8 +54,9 @@ int tsdb_cvol_replace(tsdb *t, uint32_t number, int (*fn)(void *ctx, struct eng 
                       int role);
 /* replica -> writer: tsdb_cvol_replace with replica_promote (the caller has applied its EPOCH marker at epoch_pos). */
 int tsdb_cvol_promote(tsdb *t, uint32_t number, uint64_t epoch_pos);
-/* Applies persistent default retention (all existing + future series) on one volume held as writer. */
-int tsdb_set_retention_all_vol(tsdb *t, uint32_t number, int64_t limit_ms);
+/* Applies persistent default retention (all existing + future series) on one volume held as writer.
+ * Uses cvol_* naming so libtsdb.so does not export it as public API (tools/libtsdb.map). */
+int cvol_set_retention_all(tsdb *t, uint32_t number, int64_t limit_ms);
 
 /* Test hook: called inside tsdb_cvol_replace once the volume is quiesced, before it waits for references. */
 extern void (*tsdb_cvol_test_replace_hook)(void *arg);

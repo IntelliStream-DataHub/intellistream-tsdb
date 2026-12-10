@@ -498,7 +498,7 @@ tsdbc_series(c, "acme/pump7.flow", 1, &id);          /* 1: create it if it is mi
 tsdbc_insert_series(c, id, times, values, n);
 tsdbc_close(c);
 
-/* acme/ingest may only insert; acme/dashboard (read prefix:acme/) reads: */
+/* acme/ingest may only create and insert; acme/dashboard (read prefix:acme/) reads: */
 tsdbc_connect_auth("127.0.0.1", 7070, "acme/dashboard", password2, &c);
 tsdbc_series(c, "acme/pump7.flow", 0, &id);
 tsdbc_query_agg(c, id, start, end, 60000, &b, &nb);    /* one summary per minute */
@@ -532,14 +532,14 @@ Without one, tsdbd stops at once and says what to do:
 tsdbd: no superuser: run 'tsdb /data/sensors user add NAME --superuser', or start with --no-auth
 ```
 
-Every other user gets rights on some series. A right is `read`, `insert`, `delete` or `admin` (`write` means
-insert and delete). It applies to `all` series, to the series whose name starts with a prefix (`prefix:acme/`),
+Every other user gets rights on some series. A right is `read`, `insert`, `delete`, `create`, `retention` or `admin`
+(`write` means insert and delete). It applies to `all` series, to the series whose name starts with a prefix (`prefix:acme/`),
 to one series (`name:pump7.flow`), or to the names a pattern matches (`glob:acme/*/temp?`: `*` is any text, `?` is
-one byte, such as one ASCII letter or digit). A collector that should only add data, never read or delete it:
+one byte, such as one ASCII letter or digit). A collector that should only create series and add data, never read or delete it:
 
 ```sh
 build/tsdb /data/sensors user add acme/ingest --password-file /etc/tsdb/acme-ingest.password
-build/tsdb /data/sensors user grant acme/ingest insert prefix:acme/
+build/tsdb /data/sensors user grant acme/ingest insert,create prefix:acme/
 build/tsdb /data/sensors user list
 ```
 

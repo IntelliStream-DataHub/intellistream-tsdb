@@ -36,10 +36,10 @@ public final class UsersExample {
 
         ConnectOptions login = ConnectOptions.defaults().user(user).passwordFile(passwordFile);
         try (TsdbClient admin = TsdbClient.connect(host, port, login)) {
-            // A user for a collector of the tenant "acme": it may add rows to the series whose names start
+            // A user for a collector of the tenant "acme": it may create series and add rows whose names start
             // with "acme/", and do nothing else.
             admin.userCreate("acme/ingest", "collector-password-5".toCharArray(), false);
-            admin.grant("acme/ingest", Selector.prefix("acme/"), Rights.INSERT);
+            admin.grant("acme/ingest", Selector.prefix("acme/"), Rights.INSERT.or(Rights.CREATE));
             for (User u : admin.userList()) {
                 StringJoiner grants = new StringJoiner(", ");
                 for (Grant g : u.grants())

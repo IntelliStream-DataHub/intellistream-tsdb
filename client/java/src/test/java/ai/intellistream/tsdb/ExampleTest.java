@@ -63,7 +63,7 @@ class ExampleTest {
 
     static final String USERS_OUTPUT = String.join(System.lineSeparator(),
             "admin: superuser",
-            "acme/ingest: insert on prefix:acme/",
+            "acme/ingest: insert,create on prefix:acme/",
             "read acme/pump1: permission denied (-16)",
             "globex/pump1: permission denied (-16)",
             "");

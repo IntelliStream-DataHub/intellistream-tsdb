@@ -6,7 +6,7 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
-## [0.11.0] - 2026-12-09
+## [0.11.0] - 2026-12-10
 
 **Compat triple & maintenance window:** `0.11.0` sets the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`,
 `PL_CL_VERSION`) to **`10 14 12`** (`level 1`; wire protocol `15`, floor `12`; embedded C ABI `7`). Because disk
@@ -19,6 +19,17 @@ its series out through a client) run a full `tsdb cluster backup` while serving 
 (`tsdb cluster backup export --id ID` + `tsdb import --server ... --volume NAME=NAME`; rows acknowledged after its
 position `P` are not carried over, so nothing may write after it; keep the old disks until the new cluster is checked)
 -> start -> `tsdb cluster upgrade finish`. See [docs/compatibility.md](docs/compatibility.md).
+
+- **Dedicated `retention` and `create` RBAC roles, persistent all-series / batch retention, and Users & Roles docs (`include/tsdb.h`, `include/tsdb_protocol.h`, `src/retention.c`, `src/volumes.c`, `server/users.[ch]`, `server/auth.c`, `server/tsdbd.c`, `tools/tsdb-cli.c`, `client/*`, `docs/auth.md`, `site/docs/users.html`).**
+  - Added dedicated `retention` (`R_RETENTION = 16`, `TSDB_RIGHT_RETENTION = 16`) and `create` (`R_CREATE = 32`, `TSDB_RIGHT_CREATE = 32`) rights, isolated from `read`, `insert`, `delete`, and `write` (`insert,delete`) and held implicitly / grantable only by `admin` (on scope) and `superuser`. `SERIES_CREATE` and `SERIES(create=1)` now require `create`; `SET_RETENTION`, `SET_RETENTION_ALL`, and `SET_RETENTION_MULTI` require `retention`.
+  - **Migration note:** ingest/collector accounts that create new series on demand must be granted `insert,create` (rather than bare `insert`), and accounts that configure retention policies must be granted `retention` explicitly.
+  - Added persistent all-series default retention (`tsdb_set_retention_all`, `tsdb_get_retention_default`, `TSDB_OP_SET_RETENTION_ALL = 51`, `tsdb <dir> retention --all [<age>|off]`) covering all existing and future series (with cluster-wide volume fan-out and forwarding) and atomic pre-validated batch-list retention (`tsdb_set_retention_multi`, `TSDB_OP_SET_RETENTION_MULTI = 52`, `tsdb <dir> retention --list <age>|off S1 ...`) across `tsdbd`, CLI, and all C/Rust/Python/Java network and embedded clients.
+  - Added Users & Roles documentation on GitHub Pages (`site/docs/users.html`, `docs/auth.md`) linked across all docs pages.
+
+- **Java 17/22 & C client transport optimizations and Java 22+ Panama FFM RDMA client (`client/java`, `client/java-native`, `client/tsdb_client.c`, `client/tsdb_rdma.c`, `Makefile`).**
+  - Added `ai.intellistream:tsdb-client-native` (`client/java-native`, Apache-2.0, Java 22+ Panama FFM) sharing all public value types with `tsdb-client` while unlocking native InfiniBand/RoCE RDMA verbs (`RdmaMode.OFF`/`AUTO`/`ON`), reusable off-heap `Scratch`, thread- and re-entrancy-safe deferred `close()`, and portable `make dist-java-native` (`-Pdist`) packaging bundling `build-dist/libtsdbclient.so`.
+  - Optimized pure-Java 17 `TsdbClient` and `TsdbClusterClient` with a native blocking `SocketChannel` fast path (when timeout is 0 and TLS is off, preserving `Thread.interrupt()` and dynamic timeout switching), zero-alloc `Selector` path, in-place single-flight retry retention, direct-to-output ZSTD compression, L1D `Pack.planes`, single-chunk `queryPointsDirect`, and lock-free `AtomicReferenceArray` `NodePool` + flat `volumePools[]` routing.
+  - Optimized C `libtsdbclient` with negotiated RDMA `IBV_SEND_INLINE` (up to 256 B), CQ poll short-circuiting, aligned `rbuf+3` zero-copy reply decoding for status-0 frames, 256-row stack buffers in `tsdbc_query_raw_ex`, and an Apache-2.0 `libtsdbclient.so` shared library (`tools/libtsdbclient.map`, included in `make dist`).
 
 - **ZFS-inspired per-disk `iostat` telemetry, `HBS_IOSTAT` heartbeat section, Prometheus `/metrics`, `/api/cluster` + dashboard charts, and `tsdb cluster iostat` CLI (`server/disks.[ch]`, `server/chunksrv.[ch]`, `server/chunksrv_cluster.c`, `server/cluster.[ch]`, `server/cluster_ui.c`, `server/cluster_ui.html`, `tools/cluster-cli.c`, `src/memtable.c`, `src/part.c`, `src/replica.c`, `server/tsdbd.c`).**
   - Lock-free cache-line-aligned per-disk atomic counters track cumulative `read_ops`, `write_ops`, `sync_ops`, `read_bytes`, `write_bytes`, `read_wait_ns`, `write_wait_ns`, `sync_wait_ns`, and instantaneous `active_reads`, `active_writes`, `queued_reads`, `queued_writes` across foreground network chunk-store I/O (`chunksrv` `chunk_rd_read`, cell writes, commits) and fast log disks (WAL writes/syncs, part flushes/staging, and `mmap`-backed young `.part` granule read bytes without diluting `read_ops`/`read_wait`; background scrub, stripe rebuild, and local drain I/O are excluded) with zero wire-format breaks (`HBS_IOSTAT = 15` via `creport_section`, skipped cleanly by older peers).

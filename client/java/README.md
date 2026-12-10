@@ -169,8 +169,8 @@ accepts. A client keeps what it worked out from the password, so connecting agai
 
 ## Users and rights
 
-A superuser may do everything. Every other user has rights (`Rights.READ`, `INSERT`, `DELETE`, `ADMIN`; `WRITE` is
-insert and delete) on the series a selector matches: `Selector.all()`, `Selector.prefix("acme/")` (the names that
+A superuser may do everything. Every other user has rights (`Rights.READ`, `INSERT`, `DELETE`, `CREATE`, `RETENTION`,
+`ADMIN`; `WRITE` is insert and delete) on the series a selector matches: `Selector.all()`, `Selector.prefix("acme/")` (the names that
 start with it), `Selector.name("pump7.flow")` or `Selector.glob("acme/*/temp")` (`*` is any text, `?` one byte).
 `Selector.parse("prefix:acme/")` and `Rights.parse("read,insert")` read the text the CLI uses. A series a user may
 not touch answers `Status.ERR_DENIED`, whether it exists or not, so nobody learns the names of other users' series.
@@ -181,10 +181,10 @@ A superuser, or a user with `admin` on a prefix, adds and changes users over the
 ```java
 ConnectOptions login = ConnectOptions.defaults().user(user).passwordFile(passwordFile);
 try (TsdbClient admin = TsdbClient.connect(host, port, login)) {
-    // A user for a collector of the tenant "acme": it may add rows to the series whose names start
+    // A user for a collector of the tenant "acme": it may create series and add rows whose names start
     // with "acme/", and do nothing else.
     admin.userCreate("acme/ingest", "collector-password-5".toCharArray(), false);
-    admin.grant("acme/ingest", Selector.prefix("acme/"), Rights.INSERT);
+    admin.grant("acme/ingest", Selector.prefix("acme/"), Rights.INSERT.or(Rights.CREATE));
     for (User u : admin.userList()) {
         StringJoiner grants = new StringJoiner(", ");
         for (Grant g : u.grants())
@@ -221,7 +221,7 @@ It prints:
 
 ```text
 admin: superuser
-acme/ingest: insert on prefix:acme/
+acme/ingest: insert,create on prefix:acme/
 read acme/pump1: permission denied (-16)
 globex/pump1: permission denied (-16)
 ```

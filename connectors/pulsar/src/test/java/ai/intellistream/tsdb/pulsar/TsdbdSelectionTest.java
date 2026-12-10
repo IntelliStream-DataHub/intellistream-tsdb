@@ -202,8 +202,8 @@ class TsdbdSelectionTest {
             server = null;
             Tsdbd.cli(dir, "user", "add", "acme", "--password-file",
                     Tsdbd.passwordFile(dir, "acme", "acme-secret-1").toString());
-            Tsdbd.cli(dir, "user", "grant", "acme", "insert", "prefix:acme.");
-            Tsdbd.cli(dir, "user", "grant", "acme", "insert", "prefix:initech.");
+            Tsdbd.cli(dir, "user", "grant", "acme", "insert,create", "prefix:acme.");
+            Tsdbd.cli(dir, "user", "grant", "acme", "insert,create", "prefix:initech.");
             server = Tsdbd.startWithLogin(dir);
             TsdbSinkConfig c = config();
             c.user = "acme";

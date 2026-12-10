@@ -103,7 +103,7 @@ fn readme_users_section_is_the_example() {
 }
 
 fn users_output() -> &'static str {
-    "admin: superuser\nacme/ingest: insert on prefix:acme/\nread acme/pump1: server error -16: permission denied\n\
+    "admin: superuser\nacme/ingest: insert,create on prefix:acme/\nread acme/pump1: server error -16: permission denied\n\
      globex/pump1: server error -16: permission denied\n"
 }
 

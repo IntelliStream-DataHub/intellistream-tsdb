@@ -9,10 +9,10 @@ fn main() -> Result<(), tsdb_client::Error> {
     let password_file = args.next().unwrap_or_else(|| "/tmp/tsdb-demo/password".to_string());
     let mut admin = Client::connect_opts(addr.as_str(), &ConnectOptions::new().user(user).password_file(password_file))?;
 
-    // A user for a collector of the tenant "acme": it may add rows to the series whose names start with
+    // A user for a collector of the tenant "acme": it may create series and add rows whose names start with
     // "acme/", and do nothing else.
     admin.user_create("acme/ingest", "collector-password-5", false, None)?;
-    admin.grant("acme/ingest", &Selector::Prefix("acme/".into()), Rights::INSERT)?;
+    admin.grant("acme/ingest", &Selector::Prefix("acme/".into()), Rights::INSERT | Rights::CREATE)?;
     for u in admin.user_list()? {
         let grants: Vec<String> = u.grants.iter().map(|g| format!("{} on {}", g.rights, g.selector)).collect();
         println!("{}: {}", u.name, if u.superuser { "superuser".to_string() } else { grants.join(", ") });

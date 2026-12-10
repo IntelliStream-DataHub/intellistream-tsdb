@@ -142,7 +142,7 @@ never from the command line):
 
 ```sh
 tsdb /var/lib/tsdb user add pulsar-sink --password-file sink.pw
-tsdb /var/lib/tsdb user grant pulsar-sink insert prefix:plant1/
+tsdb /var/lib/tsdb user grant pulsar-sink insert,create prefix:plant1/
 ```
 
 Then give the sink the user in its config, and the password in one of the two
@@ -281,13 +281,13 @@ between them and a message can reach the wrong sink and be dropped.
 
 **With login** (see Login above), the selection and the user's rights are two
 separate things. The selection decides what the sink sends; the user's rights
-decide what tsdbd accepts. Give each tenant's sink a user with `insert` on that
+decide what tsdbd accepts. Give each tenant's sink a user with `insert,create` on that
 tenant's names and nothing else (no `read` is needed: the sink only looks names
-up and writes), and select the same names:
+up, creates series and writes), and select the same names:
 
 ```sh
 tsdb /var/lib/tsdb user add acme-sink --password-file acme-sink.pw
-tsdb /var/lib/tsdb user grant acme-sink insert prefix:acme.
+tsdb /var/lib/tsdb user grant acme-sink insert,create prefix:acme.
 ```
 
 A series the sink selects but its user may not write is refused by tsdbd

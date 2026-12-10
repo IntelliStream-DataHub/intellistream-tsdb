@@ -180,7 +180,7 @@ class TsdbdSinkTest {
         Path pw = Tsdbd.passwordFile(dir, "acme", acmePassword); /* what the sink sends */
         Tsdbd.cli(dir, "user", "add", "acme", "--password-file", Tsdbd.passwordFile(dir, "acme.set", "acme-secret-1")
                 .toString());
-        Tsdbd.cli(dir, "user", "grant", "acme", "insert", "prefix:acme/"); /* insert alone: as the README says */
+        Tsdbd.cli(dir, "user", "grant", "acme", "insert,create", "prefix:acme/"); /* insert+create: as the README says */
         server = Tsdbd.startWithLogin(dir);
         return pw;
     }

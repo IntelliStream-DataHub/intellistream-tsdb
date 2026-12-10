@@ -85,7 +85,7 @@ user may not touch answers like a series that does not exist.</li>
 </ul>
 <p>A user for a collector that may only add data under <code>acme/</code>:</p>
 <pre><code class="language-sh" data-block="2" data-src="README.md#Users and logins">build/tsdb /data/sensors user add acme/ingest --password-file /etc/tsdb/acme-ingest.password
-build/tsdb /data/sensors user grant acme/ingest insert prefix:acme/
+build/tsdb /data/sensors user grant acme/ingest insert,create prefix:acme/
 build/tsdb /data/sensors user list</code></pre>
 <p>A user with <code>admin</code> on a prefix manages the users whose names start with it. It does that through a
 running tsdbd, so it needs no access to the server's files: add <code>--server HOST:PORT --login NAME</code> (the

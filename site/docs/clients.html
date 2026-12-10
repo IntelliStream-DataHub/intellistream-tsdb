@@ -769,10 +769,10 @@ fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
     let password_file = args.next().unwrap_or_else(|| "/tmp/tsdb-demo/password".to_string());
     let mut admin = Client::connect_opts(addr.as_str(), &amp;ConnectOptions::new().user(user).password_file(password_file))?;
 
-    // A user for a collector of the tenant "acme": it may add rows to the series whose names start with
+    // A user for a collector of the tenant "acme": it may create series and add rows whose names start with
     // "acme/", and do nothing else.
     admin.user_create("acme/ingest", "collector-password-5", false, None)?;
-    admin.grant("acme/ingest", &amp;Selector::Prefix("acme/".into()), Rights::INSERT)?;
+    admin.grant("acme/ingest", &amp;Selector::Prefix("acme/".into()), Rights::INSERT | Rights::CREATE)?;
     for u in admin.user_list()? {
         let grants: Vec&lt;String&gt; = u.grants.iter().map(|g| format!("{} on {}", g.rights, g.selector)).collect();
         println!("{}: {}", u.name, if u.superuser { "superuser".to_string() } else { grants.join(", ") });
@@ -800,7 +800,7 @@ fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
 <p class="code-source">client/rust/examples/users.rs. After the quick start, run
 <code>cargo run --example users</code>. It prints:</p>
 <pre><code data-lang="text" data-src="client/rust/README.md#Users and rights">admin: superuser
-acme/ingest: insert on prefix:acme/
+acme/ingest: insert,create on prefix:acme/
 read acme/pump1: server error -16: permission denied
 globex/pump1: server error -16: permission denied</code></pre>
 </div>
@@ -809,10 +809,10 @@ globex/pump1: server error -16: permission denied</code></pre>
 
 # Log in as the superuser of the quick start.
 with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/password") as admin:
-    # A user for a collector of the tenant "acme": it may add rows to the
-    # series whose names start with "acme/", and do nothing else.
+    # A user for a collector of the tenant "acme": it may create series and add
+    # rows whose names start with "acme/", and do nothing else.
     admin.user_create("acme/ingest", "collector-password-5")
-    admin.grant("acme/ingest", "prefix:acme/", "insert")
+    admin.grant("acme/ingest", "prefix:acme/", "insert,create")
     for u in admin.user_list():
         print(f"{u.name}:", "superuser" if u.superuser else u.grants)
 
@@ -835,17 +835,17 @@ with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/
     admin.user_drop("acme/ingest")</code></pre>
 <p class="code-source">From client/python/README.md. It prints:</p>
 <pre><code data-lang="text" data-src="client/python/README.md#Users and rights">admin: superuser
-acme/ingest: [('prefix:acme/', 'insert')]
+acme/ingest: [('prefix:acme/', 'insert,create')]
 read acme/pump1: server error -16: permission denied
 globex/pump1: server error -16: permission denied</code></pre>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
 <pre><code class="language-java" data-src="client/java/README.md#Users and rights">ConnectOptions login = ConnectOptions.defaults().user(user).passwordFile(passwordFile);
 try (TsdbClient admin = TsdbClient.connect(host, port, login)) {
-    // A user for a collector of the tenant "acme": it may add rows to the series whose names start
+    // A user for a collector of the tenant "acme": it may create series and add rows whose names start
     // with "acme/", and do nothing else.
     admin.userCreate("acme/ingest", "collector-password-5".toCharArray(), false);
-    admin.grant("acme/ingest", Selector.prefix("acme/"), Rights.INSERT);
+    admin.grant("acme/ingest", Selector.prefix("acme/"), Rights.INSERT.or(Rights.CREATE));
     for (User u : admin.userList()) {
         StringJoiner grants = new StringJoiner(", ");
         for (Grant g : u.grants())
@@ -879,7 +879,7 @@ try (TsdbClient admin = TsdbClient.connect(host, port, login)) {
 <p class="code-source">The heart of client/java/src/main/java/ai/intellistream/tsdb/example/UsersExample.java, which you
 can run as the quick start's <code>Example</code>. It prints:</p>
 <pre><code data-lang="text" data-src="client/java/README.md#Users and rights">admin: superuser
-acme/ingest: insert on prefix:acme/
+acme/ingest: insert,create on prefix:acme/
 read acme/pump1: permission denied (-16)
 globex/pump1: permission denied (-16)</code></pre>
 </div>
