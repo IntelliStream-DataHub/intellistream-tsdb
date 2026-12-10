@@ -66,7 +66,7 @@ const auth_op auth_ops[256] = {
     [TSDB_OP_LAST_STATS] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_WHOAMI] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_SERIES] = {P_SERIES, W_NAME3, S_STATUS, NEED_ANY, 1},
-    [TSDB_OP_SERIES_CREATE] = {P_SERIES, W_NAME3, S_STATUS, R_INSERT, 0},
+    [TSDB_OP_SERIES_CREATE] = {P_SERIES, W_NAME3, S_STATUS, R_CREATE, 0},
     [TSDB_OP_SERIES_NAME] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_SERIES_TYPE] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_GET_RETENTION] = ID0(NEED_ANY, S_STATUS),
@@ -85,7 +85,9 @@ const auth_op auth_ops[256] = {
     [TSDB_OP_STATS_SERIES] = {P_SERIES, W_MULTI, S_STATUS, R_READ, 0},   /* every id, in the handler (DENIED per series) */
     [TSDB_OP_STATS_TENANTS] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},         /* each tenant, in the handler (section 4) */
     [TSDB_OP_DELETE_RANGE] = ID0(R_DELETE, S_STATUS),
-    [TSDB_OP_SET_RETENTION] = ID0(R_DELETE, S_STATUS),
+    [TSDB_OP_SET_RETENTION] = ID0(R_RETENTION, S_STATUS),
+    [TSDB_OP_SET_RETENTION_ALL] = {P_SERIES, W_NONE, S_STATUS, R_RETENTION, 0},
+    [TSDB_OP_SET_RETENTION_MULTI] = {P_SERIES, W_MULTI, S_STATUS, R_RETENTION, 0},
     [TSDB_OP_REPLACE_RANGE] = {P_SERIES, W_ID8, S_STATUS, R_INSERT | R_DELETE, 0},
     [TSDB_OP_COMMIT] = {P_COMMIT, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_FLUSH] = {P_SUPER, W_NONE, S_STATUS, 0, 0},
@@ -360,7 +362,7 @@ static auth_user *au_build_ext(user *u, const char *tenant_prefix)
     for (uint32_t i = 0; i < u->ng; i++) {
         if (u->g[i].kind == SEL_ALL)
             all |= u->g[i].rights;
-        if (u->g[i].rights & (R_INSERT | R_DELETE | R_ADMIN))
+        if (u->g[i].rights & (R_MUTATE | R_ADMIN))
             au->writer = true;
     }
     au->all = au->superuser || (all & R_ADMIN) ? R_EVERY : all;
@@ -418,7 +420,7 @@ static auth_user *au_get(uint32_t uid)
     for (uint32_t i = 0; i < u->ng; i++) {
         if (u->g[i].kind == SEL_ALL)
             all |= u->g[i].rights;
-        if (u->g[i].rights & (R_INSERT | R_DELETE | R_ADMIN))
+        if (u->g[i].rights & (R_MUTATE | R_ADMIN))
             au->writer = true;
     }
     au->all = au->superuser || (all & R_ADMIN) ? R_EVERY : all;
@@ -1362,7 +1364,7 @@ static int check_pre(auth_conn *a, const auth_op *e, uint8_t op, const uint8_t *
     }
     *need = e->need;
     if (e->create_at && len >= e->create_at && p[e->create_at - 1])
-        *need = R_INSERT;
+        *need = op == TSDB_OP_SERIES ? R_CREATE : R_INSERT;
     return enough(au->all, *need) ? 0 : 1;
 }
 

@@ -63,6 +63,10 @@ RIGHT_DELETE: int
 """Deleting and replacing rows (4)."""
 RIGHT_ADMIN: int
 """Managing users and grants inside the selector (8)."""
+RIGHT_RETENTION: int
+"""Setting retention limits on series matched by the selector (16)."""
+RIGHT_CREATE: int
+"""Creating new timeseries matched by the selector (32)."""
 RIGHT_WRITE: int
 """RIGHT_INSERT | RIGHT_DELETE (6)."""
 SCRAM_ITERATIONS: int
@@ -1414,6 +1418,10 @@ class Client:
         Raises:
             TsdbError: ERR_INVALID for a negative limit.
         """
+    def set_retention_all(self, limit_ms: int) -> None:
+        """Sets persistent default retention in ms for all existing and future series."""
+    def set_retention_multi(self, series: Sequence[int], limit_ms: int) -> None:
+        """Sets retention in ms on a list of specified series."""
     def retention(self, series: int) -> int:
         """Returns the retention limit of a series in ms, 0 for none."""
     def commit(self) -> None:
@@ -2117,6 +2125,10 @@ class ClusterClient:
         """Deletes `[start, end)` from `series`, routed directly to its volume leader."""
     def set_retention(self, series: int, limit_ms: int) -> None:
         """Sets retention on `series`, routed directly to its volume leader."""
+    def set_retention_all(self, limit_ms: int) -> None:
+        """Sets persistent default retention for all existing and future series across the cluster."""
+    def set_retention_multi(self, series: Sequence[int], limit_ms: int) -> None:
+        """Sets retention on a list of specified series, grouped by volume."""
     def retention(self, series: int) -> int:
         """Gets retention on `series`, routed directly to its volume leader."""
 

@@ -2973,6 +2973,77 @@ public final class EmbeddedDb implements AutoCloseable {
     }
 
     /**
+     * Sets a persistent default retention limit for all existing and future series.
+     *
+     * @param limitMs the age limit in ms, 0 for none
+     * @throws TsdbException with {@link Status#ERR_INVALID} for a negative limit
+     */
+    public void setRetentionAll(long limitMs) throws TsdbException {
+        MemorySegment d = enter();
+        try {
+            int rc;
+            try {
+                rc = (int) Native.SET_RETENTION_ALL.invokeExact(d, limitMs);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            checkWrite(d, rc, "retentionAll");
+        } finally {
+            exit();
+        }
+    }
+
+    /**
+     * Sets the retention limit for a list of specified series.
+     *
+     * @param series the series ids
+     * @param limitMs the age limit in ms, 0 for none
+     * @throws TsdbException with {@link Status#ERR_INVALID} or {@link Status#ERR_NOTFOUND}
+     */
+    public void setRetentionMulti(long[] series, long limitMs) throws TsdbException {
+        if (series == null || limitMs < 0)
+            throw new TsdbException(Status.ERR_INVALID, "invalid setRetentionMulti arguments", null);
+        if (series.length == 0)
+            return;
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment ids = a.allocateFrom(JAVA_LONG, series);
+            int rc;
+            try {
+                rc = (int) Native.SET_RETENTION_MULTI.invokeExact(d, ids, (long) series.length, limitMs);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            checkWrite(d, rc, "retentionMulti");
+        } finally {
+            exit();
+        }
+    }
+
+    /**
+     * Returns the persistent default retention limit in ms, 0 for none.
+     *
+     * @return the default age limit in ms
+     * @throws TsdbException on error
+     */
+    public long retentionDefault() throws TsdbException {
+        MemorySegment d = enter();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment v = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) Native.GET_RETENTION_DEFAULT.invokeExact(d, v);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "retentionDefault");
+            return v.get(JAVA_LONG, 0);
+        } finally {
+            exit();
+        }
+    }
+
+    /**
      * Returns the retention limit of a series.
      *
      * @param series the series id

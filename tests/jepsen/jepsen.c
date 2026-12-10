@@ -7272,7 +7272,7 @@ static int make_users(void)
         return 1;
     return users_cli("add", "root", "--superuser", "--password-file", root_pw) ||
            users_cli("add", KV_USER, "--password-file", kv_pw, NULL) ||
-           users_cli("grant", KV_USER, "read,write", "prefix:jepsen.", NULL);
+           users_cli("grant", KV_USER, "read,write,create", "prefix:jepsen.", NULL);
 }
 
 /* outage: the two volumes, and each series made in its own (series s in volume s % 2) before the server starts:

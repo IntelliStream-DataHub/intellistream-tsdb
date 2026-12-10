@@ -543,7 +543,10 @@ final class Native {
     static final MethodHandle REPLACE_RANGE = fn("tsdb_replace_range",
             i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, SIZE_T));
     static final MethodHandle SET_RETENTION = fn("tsdb_set_retention", i(PTR, JAVA_LONG, JAVA_LONG));
+    static final MethodHandle SET_RETENTION_ALL = fn("tsdb_set_retention_all", i(PTR, JAVA_LONG));
+    static final MethodHandle SET_RETENTION_MULTI = fn("tsdb_set_retention_multi", i(PTR, PTR, SIZE_T, JAVA_LONG));
     static final MethodHandle GET_RETENTION = fn("tsdb_get_retention", i(PTR, JAVA_LONG, PTR));
+    static final MethodHandle GET_RETENTION_DEFAULT = fn("tsdb_get_retention_default", i(PTR, PTR));
 
     // ------------------------------------------------------------------------------------------------ callbacks
 

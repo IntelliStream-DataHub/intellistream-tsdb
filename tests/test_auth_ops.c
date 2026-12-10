@@ -22,9 +22,9 @@
 #include "auth_harness.h"
 
 /* §5's table, as this test reads it */
-enum { K_ANY, K_PRE, K_LOGIN, K_SERIES, K_SUPER, K_STATS, K_COMMIT, K_ADMIN };
+enum { K_ANY, K_PRE, K_LOGIN, K_SERIES, K_SUPER, K_STATS, K_COMMIT, K_ADMIN, K_RET_ALL };
 enum { BY_NONE, BY_ID, BY_NAME };
-enum { N_ANY = 0x80, N_R = 1, N_I = 2, N_D = 4 };
+enum { N_ANY = 0x80, N_R = 1, N_I = 2, N_D = 4, N_RET = 16, N_CREATE = 32 };
 
 typedef struct spec {
     uint8_t op, kind, need, by, variant; /* variant: SERIES' and STATE's create byte */
@@ -41,8 +41,8 @@ static const spec specs[] = {
     {TSDB_OP_STATUS, K_SUPER, 0, BY_NONE, 0},
     {TSDB_OP_RDMA_UPGRADE, K_LOGIN, 0, BY_NONE, 0},
     {TSDB_OP_SERIES, K_SERIES, N_ANY, BY_NAME, 0},
-    {TSDB_OP_SERIES, K_SERIES, N_I, BY_NAME, 1},
-    {TSDB_OP_SERIES_CREATE, K_SERIES, N_I, BY_NAME, 0},
+    {TSDB_OP_SERIES, K_SERIES, N_CREATE, BY_NAME, 1},
+    {TSDB_OP_SERIES_CREATE, K_SERIES, N_CREATE, BY_NAME, 0},
     {TSDB_OP_SERIES_NAME, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_SERIES_TYPE, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_GET_RETENTION, K_SERIES, N_ANY, BY_ID, 0},
@@ -62,7 +62,9 @@ static const spec specs[] = {
     {TSDB_OP_STATS_SERIES, K_SERIES, N_R, BY_ID, 0}, /* the record's status: the frame's own is 0 */
     {TSDB_OP_STATS_TENANTS, K_LOGIN, 0, BY_NONE, 0}, /* every tenant the user may see: rows carry the rights */
     {TSDB_OP_DELETE_RANGE, K_SERIES, N_D, BY_ID, 0},
-    {TSDB_OP_SET_RETENTION, K_SERIES, N_D, BY_ID, 0},
+    {TSDB_OP_SET_RETENTION, K_SERIES, N_RET, BY_ID, 0},
+    {TSDB_OP_SET_RETENTION_ALL, K_RET_ALL, N_RET, BY_NONE, 0},
+    {TSDB_OP_SET_RETENTION_MULTI, K_SERIES, N_RET, BY_ID, 0},
     {TSDB_OP_REPLACE_RANGE, K_SERIES, N_I | N_D, BY_ID, 0},
     {TSDB_OP_COMMIT, K_COMMIT, 0, BY_NONE, 0},
     {TSDB_OP_FLUSH, K_SUPER, 0, BY_NONE, 0},
@@ -81,20 +83,23 @@ static const spec specs[] = {
 /* The users and what they hold on their own series and on globex's. */
 typedef struct tuser {
     const char *name, *pw;
-    uint8_t own, foreign; /* N_R | N_I | N_D on the own series (acme/x, or acme/s1/x1 for the glob user) */
-    bool super, stats, commit, glob;
+    uint8_t own, foreign; /* N_R | N_I | N_D | N_RET on the own series (acme/x, or acme/s1/x1 for the glob user) */
+    bool super, stats, commit, glob, ret_all;
     int fd;
 } tuser;
 
 static tuser users_t[] = {
-    {"root", "rootpw", 7, 7, true, true, true, false, -1},
-    {"acme/admin", "a", 7, 0, false, false, true, false, -1},
-    {"acme/r", "r", N_R, 0, false, false, false, false, -1},
-    {"acme/i", "i", N_I, 0, false, false, true, false, -1},
-    {"acme/d", "d", N_D, 0, false, false, true, false, -1},
-    {"acme/none", "n", 0, 0, false, false, false, false, -1},
-    {"reader", "e", N_R, N_R, false, true, false, false, -1},
-    {"acme/glob", "g", 7, 0, false, false, true, true, -1},
+    {"root", "rootpw", N_R | N_I | N_D | N_RET | N_CREATE, N_R | N_I | N_D | N_RET | N_CREATE, true, true, true, false, true, -1},
+    {"acme/admin", "a", N_R | N_I | N_D | N_RET | N_CREATE, 0, false, false, true, false, false, -1},
+    {"acme/r", "r", N_R, 0, false, false, false, false, false, -1},
+    {"acme/i", "i", N_I, 0, false, false, true, false, false, -1},
+    {"acme/d", "d", N_D, 0, false, false, true, false, false, -1},
+    {"acme/ret", "t", N_RET, 0, false, false, true, false, false, -1},
+    {"acme/c", "c", N_CREATE, 0, false, false, true, false, false, -1},
+    {"retall", "ra", N_RET, N_RET, false, false, true, false, true, -1},
+    {"acme/none", "n", 0, 0, false, false, false, false, false, -1},
+    {"reader", "e", N_R, N_R, false, true, false, false, false, -1},
+    {"acme/glob", "g", N_R | N_I | N_D, 0, false, false, true, true, false, -1},
 };
 #define NUSERS (sizeof users_t / sizeof *users_t)
 
@@ -134,6 +139,8 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
         put64(b + 37, t0); return 45;
     case TSDB_OP_QUERY_TWA: put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return TSDB_TWA_HEADER;
     case TSDB_OP_SET_RETENTION: put64(b, id); return 16; /* limit 0: keep everything */
+    case TSDB_OP_SET_RETENTION_ALL: put32(b + 8, TSDB_VOL_ANY); return 16; /* limit 0, all volumes */
+    case TSDB_OP_SET_RETENTION_MULTI: put32(b, 1); put64(b + 16, id); return 24; /* 1 series, limit 0 */
     case TSDB_OP_REPLACE_RANGE: put32(b, 1); put64(b + 8, id); put64(b + 16, t0); put64(b + 24, t1);
         put64(b + 32, t0); memcpy(b + 40, &one, 4); return 44;
     case TSDB_OP_QUERY_MULTI: /* QUERY_VALUES over one series: header, the id, the template */
@@ -305,6 +312,7 @@ static void every_op(void)
             case K_SUPER: want = t->super ? 0 : TSDB_ERR_DENIED; break;
             case K_STATS: want = t->stats ? 0 : TSDB_ERR_DENIED; break;
             case K_COMMIT: want = t->commit ? 0 : TSDB_ERR_DENIED; break;
+            case K_RET_ALL: want = t->ret_all ? 0 : TSDB_ERR_DENIED; break;
             case K_ADMIN: /* aimed at root: only a superuser could; listing answers everyone */
                 if (t->super && s->op != TSDB_OP_USER_LIST)
                     continue;
@@ -507,6 +515,90 @@ static void glob_map(void)
     printf("  globs in the rights map: a miss, the hit, a revoke and a grant seen at once\n");
 }
 
+static void retention_rbac_and_bulk(void)
+{
+    tsdbc *root = login_as("root", "rootpw");
+    tsdbc *admin = login_as("acme/admin", "a");
+    tsdbc *writer = login_as("acme/i", "i");
+    tsdbc *deleter = login_as("acme/d", "d");
+    tsdbc *retu = login_as("acme/ret", "t");
+    tsdbc *retall = login_as("retall", "ra");
+    int64_t got = -1;
+
+    /* insert and delete users cannot set retention */
+    CHECK(tsdbc_set_retention(writer, ax, 60000) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_set_retention(deleter, ax, 60000) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_set_retention_all(deleter, 60000) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_set_retention_all(admin, 60000) == TSDB_ERR_DENIED);
+
+    /* retention user with grant on acme/x only: single ok on acme/x, denied on multi containing acme/y (no partial apply) */
+    OK(tsdbc_set_retention(retu, ax, 10000));
+    OK(tsdbc_get_retention(retu, ax, &got));
+    CHECK(got == 10000);
+    tsdb_sid pair[2] = {ax, ay};
+    CHECK(tsdbc_set_retention_multi(retu, pair, 2, 20000) == TSDB_ERR_DENIED);
+    OK(tsdbc_get_retention(root, ax, &got));
+    CHECK(got == 10000);
+    OK(tsdbc_get_retention(root, ay, &got));
+    CHECK(got == 0);
+
+    /* admin grants retention on acme/y to acme/ret -> multi now succeeds */
+    OK(tsdbc_grant(admin, "acme/ret", TSDB_SEL_NAME, "acme/y", TSDB_RIGHT_RETENTION));
+    OK(tsdbc_set_retention_multi(retu, pair, 2, 25000));
+    OK(tsdbc_get_retention(root, ax, &got));
+    CHECK(got == 25000);
+    OK(tsdbc_get_retention(root, ay, &got));
+    CHECK(got == 25000);
+
+    /* retall (retention on all) sets persistent default for existing + future series */
+    CHECK(tsdbc_set_retention_all(retu, 90000) == TSDB_ERR_DENIED);
+    OK(tsdbc_set_retention_all(retall, 90000));
+    OK(tsdbc_get_retention(root, ax, &got));
+    CHECK(got == 90000);
+    OK(tsdbc_get_retention(root, gx, &got));
+    CHECK(got == 90000);
+    tsdb_sid future = 0;
+    OK(tsdbc_series(root, "acme/future_ret", 1, &future));
+    OK(tsdbc_get_retention(root, future, &got));
+    CHECK(got == 90000);
+
+    /* per-series override after all, then reset all to 0 */
+    OK(tsdbc_set_retention(retu, ax, 0));
+    OK(tsdbc_get_retention(root, ax, &got));
+    CHECK(got == 0);
+    OK(tsdbc_get_retention(root, future, &got));
+    CHECK(got == 90000);
+    OK(tsdbc_set_retention_all(retall, 0));
+    OK(tsdbc_get_retention(root, future, &got));
+    CHECK(got == 0);
+
+    /* insert and delete users cannot create timeseries; create user can create, not insert/delete/retention */
+    tsdb_sid cs = 0;
+    CHECK(tsdbc_series(writer, "acme/x", 1, &cs) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_series_create(writer, "acme/x", TSDB_FLOAT32, NULL, &cs) == TSDB_ERR_DENIED);
+    tsdbc *creu = login_as("acme/c", "c");
+    OK(tsdbc_series(creu, "acme/x", 1, &cs));
+    CHECK(cs == ax);
+    OK(tsdbc_grant(admin, "acme/c", TSDB_SEL_NAME, "acme/created_by_c", TSDB_RIGHT_CREATE));
+    OK(tsdbc_series_create(creu, "acme/created_by_c", TSDB_FLOAT64, NULL, &cs));
+    int64_t ts1 = T0;
+    float v1 = 1.0f;
+    CHECK(tsdbc_insert_series(creu, ax, &ts1, &v1, 1) == TSDB_ERR_DENIED);
+    CHECK(tsdbc_set_retention(creu, ax, 60000) == TSDB_ERR_DENIED);
+    OK(tsdbc_revoke(admin, "acme/c", TSDB_SEL_NAME, "acme/created_by_c", TSDB_RIGHT_CREATE));
+    tsdbc_close(creu);
+
+    /* restore grant state */
+    OK(tsdbc_revoke(admin, "acme/ret", TSDB_SEL_NAME, "acme/y", TSDB_RIGHT_RETENTION));
+    tsdbc_close(retall);
+    tsdbc_close(retu);
+    tsdbc_close(deleter);
+    tsdbc_close(writer);
+    tsdbc_close(admin);
+    tsdbc_close(root);
+    printf("  retention RBAC + all (existing & future) + multi: ok\n");
+}
+
 static void make_users(const char *dir)
 {
     users us;
@@ -522,6 +614,9 @@ static void make_users(const char *dir)
     OK(users_grant(&us, 0, "acme/r", SEL_NAME, "acme/x", 6, R_READ));
     OK(users_grant(&us, 0, "acme/i", SEL_NAME, "acme/x", 6, R_INSERT));
     OK(users_grant(&us, 0, "acme/d", SEL_NAME, "acme/x", 6, R_DELETE));
+    OK(users_grant(&us, 0, "acme/ret", SEL_NAME, "acme/x", 6, R_RETENTION));
+    OK(users_grant(&us, 0, "acme/c", SEL_NAME, "acme/x", 6, R_CREATE));
+    OK(users_grant(&us, 0, "retall", SEL_ALL, "", 0, R_RETENTION));
     OK(users_grant(&us, 0, "reader", SEL_ALL, "", 0, R_READ));
     OK(users_grant(&us, 0, "acme/glob", SEL_GLOB, "acme/?*/x*", 10, R_READ | R_INSERT | R_DELETE));
     users_close(&us);
@@ -561,6 +656,7 @@ int main(int argc, char **argv)
     insert_one_foreign();
     escalation();
     glob_map();
+    retention_rbac_and_bulk();
     for (size_t i = 0; i < NUSERS; i++)
         close(users_t[i].fd);
     stop(srv);

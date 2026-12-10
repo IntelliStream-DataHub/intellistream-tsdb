@@ -848,9 +848,24 @@ impl Db {
         self.with(py, |d| d.set_retention(series, limit_ms))
     }
 
+    /// Sets persistent default retention in ms for all existing and future series; 0 keeps them for ever.
+    fn set_retention_all(&self, py: Python<'_>, limit_ms: i64) -> PyResult<()> {
+        self.with(py, |d| d.set_retention_all(limit_ms))
+    }
+
+    /// Sets retention in ms for a list of specified series; 0 keeps them for ever.
+    fn set_retention_multi(&self, py: Python<'_>, series: Vec<u64>, limit_ms: i64) -> PyResult<()> {
+        self.with(py, |d| d.set_retention_multi(&series, limit_ms))
+    }
+
     /// Returns the retention limit of a series in ms, 0 for none.
     fn retention(&self, py: Python<'_>, series: u64) -> PyResult<i64> {
         self.with(py, |d| d.retention(series))
+    }
+
+    /// Returns the persistent default retention limit in ms, 0 for none.
+    fn retention_default(&self, py: Python<'_>) -> PyResult<i64> {
+        self.with(py, |d| d.retention_default())
     }
 
     /// Runs many raw float32 queries at once, in parallel on every CPU.

@@ -693,6 +693,63 @@ public final class TsdbClusterClient implements AutoCloseable {
     }
 
     /**
+     * Sets a persistent default retention limit for all existing and future series across the cluster.
+     *
+     * @param limitMs retention window in ms ({@code 0} disables)
+     * @throws TsdbException on failure
+     */
+    public void setRetentionAll(long limitMs) throws TsdbException {
+        exec(this::pickAnyAddr, false, c -> {
+            c.setRetentionAll(limitMs);
+            return null;
+        });
+    }
+
+    /**
+     * Sets retention on a list of specified series, grouped by volume and routed to each volume's leader.
+     *
+     * @param seriesIds series ids
+     * @param limitMs retention window in ms ({@code 0} disables)
+     * @throws TsdbException on failure
+     */
+    public void setRetentionMulti(long[] seriesIds, long limitMs) throws TsdbException {
+        if (seriesIds == null || limitMs < 0)
+            throw new TsdbException(Status.ERR_INVALID, "invalid setRetentionMulti arguments", null);
+        if (seriesIds.length == 0)
+            return;
+        int firstVol = volumeOf(seriesIds[0]);
+        boolean sameVol = true;
+        for (int i = 1; i < seriesIds.length; i++) {
+            if (volumeOf(seriesIds[i]) != firstVol) {
+                sameVol = false;
+                break;
+            }
+        }
+        if (sameVol) {
+            final int vol = firstVol;
+            exec(() -> addrForVolume(vol), false, c -> {
+                c.setRetentionMulti(seriesIds, limitMs);
+                return null;
+            });
+            return;
+        }
+        java.util.LinkedHashMap<Integer, java.util.ArrayList<Long>> byVol = new java.util.LinkedHashMap<>();
+        for (long id : seriesIds)
+            byVol.computeIfAbsent(volumeOf(id), k -> new java.util.ArrayList<>()).add(id);
+        for (var e : byVol.entrySet()) {
+            int vol = e.getKey();
+            java.util.ArrayList<Long> list = e.getValue();
+            long[] sub = new long[list.size()];
+            for (int i = 0; i < sub.length; i++)
+                sub[i] = list.get(i);
+            exec(() -> addrForVolume(vol), false, c -> {
+                c.setRetentionMulti(sub, limitMs);
+                return null;
+            });
+        }
+    }
+
+    /**
      * Reads per-series retention on {@code seriesId}, routed directly to its volume leader.
      *
      * @param seriesId series id

@@ -185,6 +185,8 @@ pub trait Database {
         values: impl Into<ColumnRef<'a>>,
     ) -> Result<()>;
     fn set_retention(&mut self, series: SeriesId, limit_ms: i64) -> Result<()>;
+    fn set_retention_all(&mut self, limit_ms: i64) -> Result<()>;
+    fn set_retention_multi(&mut self, series: &[SeriesId], limit_ms: i64) -> Result<()>;
     fn retention(&mut self, series: SeriesId) -> Result<i64>;
     fn commit(&mut self) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
@@ -342,6 +344,12 @@ macro_rules! forward {
             }
             fn set_retention(&mut self, series: SeriesId, limit_ms: i64) -> Result<()> {
                 <$t>::set_retention(self, series, limit_ms)
+            }
+            fn set_retention_all(&mut self, limit_ms: i64) -> Result<()> {
+                <$t>::set_retention_all(self, limit_ms)
+            }
+            fn set_retention_multi(&mut self, series: &[SeriesId], limit_ms: i64) -> Result<()> {
+                <$t>::set_retention_multi(self, series, limit_ms)
             }
             fn retention(&mut self, series: SeriesId) -> Result<i64> {
                 <$t>::retention(self, series)

@@ -355,6 +355,16 @@ impl ClusterClient {
         self.with(py, |c| c.set_retention(series, limit_ms))
     }
 
+    /// Sets persistent default retention for all existing and future series across the cluster.
+    fn set_retention_all(&self, py: Python<'_>, limit_ms: i64) -> PyResult<()> {
+        self.with(py, |c| c.set_retention_all(limit_ms))
+    }
+
+    /// Sets retention on a list of specified series, grouped by volume.
+    fn set_retention_multi(&self, py: Python<'_>, series: Vec<u64>, limit_ms: i64) -> PyResult<()> {
+        self.with(py, |c| c.set_retention_multi(&series, limit_ms))
+    }
+
     /// Gets retention on `series`, routed directly to its volume leader.
     fn retention(&self, py: Python<'_>, series: u64) -> PyResult<i64> {
         self.with(py, |c| c.retention(series))

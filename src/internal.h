@@ -2101,10 +2101,12 @@ typedef struct cls_hist {
 } cls_hist;
 
 /* ---- database ---- */
+#define RET_ALL_SERIES UINT32_MAX /* sentinel RETENTION / MK_RETENTION series id: default for all existing + future series */
 typedef struct ret_table {
     uint64_t cap;
     struct ret_table *older;
-    _Atomic int64_t limit[];
+    _Atomic int64_t def;     /* default limit_ms for all series without a newer per-series override */
+    _Atomic int64_t limit[]; /* >= 0: explicit per-series limit_ms; -1: inherit def */
 } ret_table;
 
 /* ---- the latest table (latest.c, docs/design-latest.md) ----
@@ -3199,12 +3201,14 @@ void ret_close(eng *db);
 void ret_clock_init(eng *db);
 int64_t eng_now_ms(eng *db);
 int64_t eng_retention(eng *db, uint32_t series);
+int64_t eng_retention_default(eng *db);
 int64_t eng_cutoff(eng *db, uint32_t series); /* rows before it have expired; INT64_MIN when none */
 int64_t eng_cutoff_at(eng *db, uint32_t series, int64_t now);
 /* R8 (query.c): the rows of `series` in [start, end) of exactly parts[0 .. np), no clamp (src/ecdigest.c) */
 int eng_query_raw_parts(eng *db, part **parts, size_t np, uint32_t series, int64_t start, int64_t end, slot_fn fn,
                         void *ctx);
 int eng_set_retention(eng *db, uint32_t series, int64_t limit_ms);
+int eng_set_retention_all(eng *db, int64_t limit_ms);
 /* Replica only: the leader's RETENTION record for `series`, which has record_off in the leader's file (replica.c). */
 int eng_retention_apply(eng *db, uint32_t series, int64_t limit_ms, uint64_t record_off);
 /* delete.c */

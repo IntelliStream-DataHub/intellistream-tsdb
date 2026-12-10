@@ -3439,6 +3439,65 @@ public final class TsdbClient implements AutoCloseable {
     }
 
     /**
+     * Sets a persistent default retention limit for all existing and future series across all volumes.
+     * Requires the {@link Rights#RETENTION} right on {@link Selector#all()}.
+     *
+     * @param limitMs the age limit in ms, {@code 0} to keep everything
+     * @throws TsdbException with {@link Status#ERR_INVALID} for a negative limit or {@link Status#ERR_DENIED} if unauthorized
+     */
+    public void setRetentionAll(long limitMs) throws TsdbException {
+        setRetentionAll(Protocol.VOL_ANY, limitMs);
+    }
+
+    /**
+     * Sets a persistent default retention limit for all existing and future series in one volume (or all volumes
+     * when {@code volume == 0xffff}).
+     *
+     * @param volume volume number, or {@code 0xffff} for all volumes
+     * @param limitMs the age limit in ms, {@code 0} to keep everything
+     * @throws TsdbException on server or transport error
+     */
+    public void setRetentionAll(int volume, long limitMs) throws TsdbException {
+        if (limitMs < 0 || volume < 0 || volume > Protocol.VOL_ANY)
+            throw new TsdbException(Status.ERR_INVALID, "invalid setRetentionAll arguments", null);
+        request();
+        begin(Protocol.OP_SET_RETENTION_ALL, 16);
+        out.putLong(limitMs).putInt(volume).putInt(0);
+        send();
+        int st = frame();
+        endReply();
+        check(st);
+    }
+
+    /**
+     * Sets retention on a list of specified series. Requires the {@link Rights#RETENTION} right on every listed series.
+     *
+     * @param series the series ids
+     * @param limitMs the age limit in ms, {@code 0} to keep everything
+     * @throws TsdbException with {@link Status#ERR_INVALID}, {@link Status#ERR_NOTFOUND}, or {@link Status#ERR_DENIED}
+     */
+    public void setRetentionMulti(long[] series, long limitMs) throws TsdbException {
+        if (series == null || limitMs < 0)
+            throw new TsdbException(Status.ERR_INVALID, "invalid setRetentionMulti arguments", null);
+        if (series.length == 0)
+            return;
+        for (long id : series)
+            checkId(id);
+        for (int off = 0; off < series.length; off += Protocol.RETENTION_MULTI_MAX) {
+            int chunk = Math.min(Protocol.RETENTION_MULTI_MAX, series.length - off);
+            request();
+            begin(Protocol.OP_SET_RETENTION_MULTI, 16 + chunk * 8);
+            out.putInt(chunk).putInt(0).putLong(limitMs);
+            for (int i = 0; i < chunk; i++)
+                out.putLong(series[off + i]);
+            send();
+            int st = frame();
+            endReply();
+            check(st);
+        }
+    }
+
+    /**
      * Returns the retention limit of a series.
      *
      * @param series the series id

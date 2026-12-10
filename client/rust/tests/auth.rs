@@ -305,3 +305,47 @@ fn an_unknown_selector_kind_is_kept() {
     drop(c);
     h.join().unwrap();
 }
+
+#[test]
+fn retention_right_and_bulk() {
+    let srv = Server::start_auth(ROOT_PW);
+    let mut r = root(&srv);
+    let s1 = r.series("retrole/a").unwrap();
+    let s2 = r.series("retrole/b").unwrap();
+    r.user_create("retrole/w", "wpw", false, None).unwrap();
+    r.user_create("retrole/m", "mpw", false, None).unwrap();
+    r.user_create("retrole/c", "cpw", false, None).unwrap();
+    r.grant("retrole/w", &Selector::Prefix("retrole/".into()), Rights::READ | Rights::WRITE).unwrap();
+    r.grant("retrole/m", &Selector::Name("retrole/a".into()), Rights::RETENTION).unwrap();
+    r.grant("retrole/c", &Selector::Prefix("retrole/".into()), Rights::CREATE).unwrap();
+
+    let mut w = login(&srv, "retrole/w", "wpw").unwrap();
+    let mut m = login(&srv, "retrole/m", "mpw").unwrap();
+    let mut cr = login(&srv, "retrole/c", "cpw").unwrap();
+    assert_eq!(w.set_retention(s1, 60_000).unwrap_err().status(), Some(Status::Denied));
+    assert_eq!(w.set_retention_multi(&[s1, s2], 60_000).unwrap_err().status(), Some(Status::Denied));
+    assert_eq!(w.set_retention_all(60_000).unwrap_err().status(), Some(Status::Denied));
+    assert_eq!(w.series("retrole/new_w").unwrap_err().status(), Some(Status::Denied));
+    assert_eq!(m.set_retention_multi(&[s1, s2], 60_000).unwrap_err().status(), Some(Status::Denied));
+    assert_eq!(m.set_retention_all(60_000).unwrap_err().status(), Some(Status::Denied));
+    assert_eq!(m.series("retrole/new_m").unwrap_err().status(), Some(Status::Denied));
+
+    let sc = cr.series("retrole/created_c").unwrap();
+    assert_eq!(cr.insert_series(sc, &[T0], &[1.0f32]).unwrap_err().status(), Some(Status::Denied));
+    assert_eq!(cr.set_retention(sc, 60_000).unwrap_err().status(), Some(Status::Denied));
+
+    m.set_retention(s1, 30_000).unwrap();
+    assert_eq!(r.retention(s1).unwrap(), 30_000);
+    r.grant("retrole/m", &Selector::Name("retrole/b".into()), Rights::RETENTION).unwrap();
+    m.set_retention_multi(&[s1, s2], 45_000).unwrap();
+    assert_eq!(r.retention(s1).unwrap(), 45_000);
+    assert_eq!(r.retention(s2).unwrap(), 45_000);
+
+    r.grant("retrole/m", &Selector::All, Rights::RETENTION).unwrap();
+    m.set_retention_all(90_000).unwrap();
+    let s3 = r.series("retrole/future").unwrap();
+    assert_eq!(r.retention(s1).unwrap(), 90_000);
+    assert_eq!(r.retention(s3).unwrap(), 90_000);
+    m.set_retention_all(0).unwrap();
+    assert_eq!(r.retention(s3).unwrap(), 0);
+}

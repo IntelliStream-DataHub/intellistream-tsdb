@@ -754,7 +754,7 @@ static void users_make(void)
     } g[] = {{SEL_NAME, "f32", R_READ | R_INSERT | R_DELETE},
              {SEL_PREFIX, "i", R_READ},
              {SEL_GLOB, "?oo*", R_READ},
-             {SEL_PREFIX, "new", R_INSERT},
+             {SEL_PREFIX, "new", R_INSERT | R_CREATE},
              {SEL_PREFIX, "fz/", R_ADMIN}};
     for (size_t i = 0; i < sizeof g / sizeof g[0] && rc == 0; i++)
         rc = users_grant(&us, 0, "fz", g[i].kind, g[i].sel, strlen(g[i].sel), g[i].rights);

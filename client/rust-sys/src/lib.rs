@@ -512,7 +512,10 @@ unsafe extern "C" {
         n: usize,
     ) -> c_int;
     pub fn tsdb_set_retention(db: *mut tsdb, series: tsdb_sid, limit_ms: i64) -> c_int;
+    pub fn tsdb_set_retention_all(db: *mut tsdb, limit_ms: i64) -> c_int;
+    pub fn tsdb_set_retention_multi(db: *mut tsdb, series: *const tsdb_sid, n: usize, limit_ms: i64) -> c_int;
     pub fn tsdb_get_retention(db: *mut tsdb, series: tsdb_sid, limit_ms: *mut i64) -> c_int;
+    pub fn tsdb_get_retention_default(db: *mut tsdb, limit_ms: *mut i64) -> c_int;
 
     /// What the calling thread's last query did.
     pub fn tsdb_last_query_stats(out: *mut tsdb_query_stats);

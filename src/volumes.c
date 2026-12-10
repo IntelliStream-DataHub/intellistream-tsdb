@@ -1585,6 +1585,20 @@ static int volume_add_open(tsdb *t, const char *path, uint32_t *index)
         rc = reload_volumes(t); /* the lines before ours too, if tsdb-cli added some */
     if (rc == 0 && idx >= t->nvols)
         rc = TSDB_ERR_IO;
+    if (rc == 0) {
+        int64_t def = eng_retention_default(t->vols[0]);
+        if (def > 0) {
+            eng *e EREF = NULL;
+            pthread_rwlock_rdlock(&t->lock);
+            if (idx < t->nvols && t->vols[idx] && !eng_refused(t->vols[idx])) {
+                e = t->vols[idx];
+                eng_ref(e);
+            }
+            pthread_rwlock_unlock(&t->lock);
+            if (e && e->ret_off == 0 && eng_retention_default(e) == 0)
+                rc = eng_set_retention_all(e, def);
+        }
+    }
     if (rc == 0)
         *index = idx;
     return rc;
@@ -3441,6 +3455,95 @@ int tsdb_set_retention(tsdb *t, tsdb_sid series, int64_t limit_ms)
     return route(t, series, &e, &local) ? eng_set_retention(e, local, limit_ms) : route_fail(TSDB_ERR_NOTFOUND);
 }
 
+int tsdb_set_retention_all(tsdb *t, int64_t limit_ms)
+{
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    if (limit_ms < 0)
+        return TSDB_ERR_INVALID;
+    pthread_rwlock_rdlock(&t->lock);
+    size_t n = t->nvols;
+    eng **v = malloc(n * sizeof *v);
+    bool *live = malloc(n * sizeof *live);
+    if (v && live) {
+        memcpy(v, t->vols, n * sizeof *v);
+        for (size_t i = 0; i < n; i++)
+            if ((live[i] = v[i] && !eng_refused(v[i])))
+                eng_ref(v[i]);
+    }
+    pthread_rwlock_unlock(&t->lock);
+    if (!v || !live) {
+        free(v);
+        free(live);
+        return TSDB_ERR_NOMEM;
+    }
+    int rc = 0;
+    for (size_t i = 0; i < n; i++) {
+        int r = live[i] ? eng_set_retention_all(v[i], limit_ms) : v[i] ? TSDB_ERR_UNAVAILABLE : 0;
+        rc = rc ? rc : r;
+        if (live[i])
+            eng_unref(&v[i]);
+    }
+    free(v);
+    free(live);
+    return rc;
+}
+
+int tsdb_set_retention_all_vol(tsdb *t, uint32_t number, int64_t limit_ms)
+{
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    if (limit_ms < 0)
+        return TSDB_ERR_INVALID;
+    eng *e EREF = NULL;
+    if (t->cluster) {
+        e = tsdb_cvol_ref(t, number);
+        if (!e)
+            return TSDB_ERR_UNAVAILABLE;
+    } else {
+        pthread_rwlock_rdlock(&t->lock);
+        if (number >= t->nvols) {
+            pthread_rwlock_unlock(&t->lock);
+            return TSDB_ERR_NOTFOUND;
+        }
+        e = t->vols[number];
+        if (!e || eng_refused(e) || atomic_load_explicit(&e->quiesced, memory_order_acquire))
+            e = NULL;
+        if (e)
+            eng_ref(e);
+        pthread_rwlock_unlock(&t->lock);
+        if (!e)
+            return TSDB_ERR_UNAVAILABLE;
+    }
+    return eng_set_retention_all(e, limit_ms);
+}
+
+int tsdb_set_retention_multi(tsdb *t, const tsdb_sid *series, size_t n, int64_t limit_ms)
+{
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    if (limit_ms < 0 || (n > 0 && !series))
+        return TSDB_ERR_INVALID;
+    for (size_t i = 0; i < n; i++) {
+        eng *e EREF = NULL;
+        uint32_t local;
+        if (!route(t, series[i], &e, &local) || eng_series_type(e, local) < 0)
+            return route_fail(TSDB_ERR_NOTFOUND);
+        if (e->opt.read_only || e->rp)
+            return TSDB_ERR_READONLY;
+    }
+    for (size_t i = 0; i < n; i++) {
+        eng *e EREF = NULL;
+        uint32_t local;
+        if (!route(t, series[i], &e, &local))
+            return route_fail(TSDB_ERR_NOTFOUND);
+        int rc = eng_set_retention(e, local, limit_ms);
+        if (rc)
+            return rc;
+    }
+    return 0;
+}
+
 int tsdb_get_retention(tsdb *t, tsdb_sid series, int64_t *limit_ms)
 {
     eng *e EREF = NULL;
@@ -3448,6 +3551,29 @@ int tsdb_get_retention(tsdb *t, tsdb_sid series, int64_t *limit_ms)
     if (!route(t, series, &e, &local) || eng_series_type(e, local) < 0)
         return route_fail(TSDB_ERR_NOTFOUND);
     *limit_ms = eng_retention(e, local);
+    return 0;
+}
+
+int tsdb_get_retention_default(tsdb *t, int64_t *limit_ms)
+{
+    if (!t || !limit_ms)
+        return TSDB_ERR_INVALID;
+    eng *e EREF = NULL;
+    pthread_rwlock_rdlock(&t->lock);
+    if (!t->cluster && t->nvols > 0 && t->vols[0] && !eng_refused(t->vols[0])) {
+        e = t->vols[0];
+        eng_ref(e);
+    } else {
+        for (size_t i = 1; i < t->nvols; i++) {
+            if (t->vols[i] && !eng_refused(t->vols[i])) {
+                e = t->vols[i];
+                eng_ref(e);
+                break;
+            }
+        }
+    }
+    pthread_rwlock_unlock(&t->lock);
+    *limit_ms = e ? eng_retention_default(e) : 0;
     return 0;
 }
 

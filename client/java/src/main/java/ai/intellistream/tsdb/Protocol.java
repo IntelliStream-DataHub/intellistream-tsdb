@@ -101,6 +101,10 @@ final class Protocol {
     static final byte OP_QUERY_LATEST = 39;   /* version 14: the newest value of each of many series */
     static final byte OP_TOPOLOGY = 48;       /* version 13: the nodes and volumes of the server */
     static final byte OP_STATUS = 49;         /* version 13: key=value lines, a superuser */
+    static final byte OP_SET_RETENTION_ALL = 51;
+    static final byte OP_SET_RETENTION_MULTI = 52;
+    static final int RETENTION_MULTI_MAX = 65536;
+    static final int VOL_ANY = 0xffff;
 
     static final int HELLO_AUTH = 1;          /* HELLO reply flags: login is required */
     static final String SCRAM_SHA256 = "SCRAM-SHA-256";

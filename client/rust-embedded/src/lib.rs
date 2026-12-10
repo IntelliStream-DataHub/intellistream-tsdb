@@ -1302,10 +1302,27 @@ impl Db {
         check(unsafe { sys::tsdb_set_retention(self.p(), series, limit_ms) })
     }
 
+    /// Sets persistent default retention in ms for all existing and future series (0: for ever).
+    pub fn set_retention_all(&self, limit_ms: i64) -> Result<()> {
+        check(unsafe { sys::tsdb_set_retention_all(self.p(), limit_ms) })
+    }
+
+    /// Sets retention in ms for a list of specified series (0: for ever).
+    pub fn set_retention_multi(&self, series: &[SeriesId], limit_ms: i64) -> Result<()> {
+        check(unsafe { sys::tsdb_set_retention_multi(self.p(), series.as_ptr(), series.len(), limit_ms) })
+    }
+
     /// A series' retention limit in ms (0: none).
     pub fn retention(&self, series: SeriesId) -> Result<i64> {
         let mut v = 0i64;
         check(unsafe { sys::tsdb_get_retention(self.p(), series, &mut v) })?;
+        Ok(v)
+    }
+
+    /// The persistent default retention limit in ms (0: none).
+    pub fn retention_default(&self) -> Result<i64> {
+        let mut v = 0i64;
+        check(unsafe { sys::tsdb_get_retention_default(self.p(), &mut v) })?;
         Ok(v)
     }
 

@@ -1878,6 +1878,56 @@ public final class NativeTsdbClient implements AutoCloseable {
     }
 
     /**
+     * Sets a persistent default retention limit in milliseconds for all existing and future series.
+     *
+     * @param limitMs retention window in ms ({@code 0} clears retention)
+     * @throws TsdbException on server or transport error
+     */
+    public void setRetentionAll(long limitMs) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try {
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SET_RETENTION_ALL.invokeExact(h, limitMs);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "setRetentionAll");
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /**
+     * Sets the retention limit in milliseconds for a list of specified series.
+     *
+     * @param seriesIds series ids
+     * @param limitMs retention window in ms ({@code 0} clears retention)
+     * @throws TsdbException on server or transport error
+     */
+    public void setRetentionMulti(long[] seriesIds, long limitMs) throws TsdbException {
+        if (seriesIds == null || limitMs < 0)
+            throw new TsdbException(Status.ERR_INVALID, "invalid setRetentionMulti arguments", null);
+        if (seriesIds.length == 0)
+            return;
+        MemorySegment h = enterHandle();
+        try {
+            MemorySegment ids = scratch.allocate((long) seriesIds.length * 8L, 8L);
+            MemorySegment.copy(seriesIds, 0, ids, JAVA_LONG, 0, seriesIds.length);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SET_RETENTION_MULTI.invokeExact(h, ids, (long) seriesIds.length, limitMs);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "setRetentionMulti");
+        } finally {
+            scratch.reset();
+            leaveHandle();
+        }
+    }
+
+    /**
      * Gets the per-series retention limit in milliseconds ({@code 0} if none).
      *
      * @param seriesId series id

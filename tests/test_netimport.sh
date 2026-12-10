@@ -1037,12 +1037,12 @@ add_vol_isr3 avol1
 
 "$T" cluster user add "${NPEER[1]}" importer --password-file "$scratch/importer.pw" --secret-file "$C_SEC" >/dev/null \
     || fail "cluster user add importer failed"
-"$T" cluster user grant "${NPEER[1]}" importer all read,write --secret-file "$C_SEC" >/dev/null \
+"$T" cluster user grant "${NPEER[1]}" importer all read,write,create,retention --secret-file "$C_SEC" >/dev/null \
     || fail "cluster user grant importer failed"
 
 "$T" cluster user add "${NPEER[1]}" denied --password-file "$scratch/denied.pw" --secret-file "$C_SEC" >/dev/null \
     || fail "cluster user add denied failed"
-"$T" cluster user grant "${NPEER[1]}" denied prefix:other/ read,write --secret-file "$C_SEC" >/dev/null \
+"$T" cluster user grant "${NPEER[1]}" denied prefix:other/ read,write,create,retention --secret-file "$C_SEC" >/dev/null \
     || fail "cluster user grant denied failed"
 
 "$T" cluster user add "${NPEER[1]}" norights --password-file "$scratch/norights.pw" --secret-file "$C_SEC" >/dev/null \

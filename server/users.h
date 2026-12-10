@@ -15,7 +15,17 @@
 
 /* Selector kinds and rights, as on the wire (tsdb_protocol.h from protocol 12) and in GRANT records. */
 enum { SEL_ALL = 0, SEL_PREFIX = 1, SEL_NAME = 2, SEL_GLOB = 3 };
-enum { R_READ = 1, R_INSERT = 2, R_DELETE = 4, R_ADMIN = 8, R_WRITE = R_INSERT | R_DELETE, R_EVERY = 15 };
+enum {
+    R_READ = 1,
+    R_INSERT = 2,
+    R_DELETE = 4,
+    R_ADMIN = 8,
+    R_RETENTION = 16,
+    R_CREATE = 32,
+    R_WRITE = R_INSERT | R_DELETE,
+    R_MUTATE = R_INSERT | R_DELETE | R_RETENTION | R_CREATE,
+    R_EVERY = 63
+};
 #define USER_SUPERUSER 1 /* the only user flag */
 
 #define USER_NAME_MAX 128
@@ -195,7 +205,7 @@ int sel_parse(const char *text, uint8_t *kind, const char **sel, size_t *len);
  * text or name, any other word). rights_text writes what rights_parse reads back: the four names in that order, the
  * other bits as one "0xhh", "none" for 0. */
 int rights_parse(const char *text, uint8_t *out);
-#define RIGHTS_TEXT_MAX sizeof "read,insert,delete,admin,0xf0"
+#define RIGHTS_TEXT_MAX sizeof "read,insert,delete,admin,retention,create,0xc0"
 const char *rights_text(uint8_t r, char buf[RIGHTS_TEXT_MAX]);
 
 bool glob_match(const char *glob, size_t glen, const char *name, size_t len);

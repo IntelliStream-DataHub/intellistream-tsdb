@@ -1500,11 +1500,14 @@ static int child_health(int argc, char **argv)
 
     /* 4. Close tier while attach_th is blocked inside a hung outagefs store: tier_quiesce must return within the
      *    2 s deadline (detaching attach_th with attach_owns_ref), then healing the mount lets attach_th unblock,
-     *    abort before chunk_be_attach, and drop its final tier_put() ref cleanly (verified under ASan and TSan). */
+     *    abort before chunk_be_attach, and drop its final tier_put() ref cleanly (verified under ASan and TSan).
+     *    Mark the store DOWN before arming outagefs hang so no background settle/gc worker enters the hung mount
+     *    while the store is still CHUNK_STORE_UP (which would block tier_quiesce's unbounded worker join). */
     uint64_t att_before = atomic_load_explicit(&tier_health_attach_attempts, memory_order_relaxed);
+    tier_health_domain_state(d.t, s_hang, true);
+    rh_sleep_ms(100);
     if (rh_of_cmd(ctl, "hang", st[s_hang]) != 0)
         return 43;
-    tier_health_domain_state(d.t, s_hang, true);
     tier_health_domain_state(d.t, s_hang, false); /* attach_th enters chunk_store_meta_read and blocks on hang */
     dl = rh_now_ms() + 5000;
     while (atomic_load_explicit(&tier_health_attach_attempts, memory_order_relaxed) == att_before && rh_now_ms() < dl)

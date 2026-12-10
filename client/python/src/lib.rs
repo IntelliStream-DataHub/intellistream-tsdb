@@ -416,8 +416,8 @@ fn rights(obj: &Bound<'_, PyAny>) -> PyResult<tc::Rights> {
         return s.parse().map_err(|e: tc::Error| PyValueError::new_err(e.to_string()));
     }
     match obj.extract::<u8>() {
-        Ok(b) if b != 0 && b & !0xf == 0 => Ok(tc::Rights::from_bits(b)),
-        _ => Err(PyValueError::new_err("rights must be names (\"read,insert\") or RIGHT_* bits (1 to 15)")),
+        Ok(b) if b != 0 && b & !0x3f == 0 => Ok(tc::Rights::from_bits(b)),
+        _ => Err(PyValueError::new_err("rights must be names (\"read,insert\") or RIGHT_* bits (1 to 63)")),
     }
 }
 
@@ -1500,6 +1500,16 @@ impl Client {
         self.with(py, |c| c.set_retention(series, limit_ms))
     }
 
+    /// Sets persistent default retention in ms for all existing and future series.
+    fn set_retention_all(&self, py: Python<'_>, limit_ms: i64) -> PyResult<()> {
+        self.with(py, |c| c.set_retention_all(limit_ms))
+    }
+
+    /// Sets retention in ms on a list of specified series.
+    fn set_retention_multi(&self, py: Python<'_>, series: Vec<u64>, limit_ms: i64) -> PyResult<()> {
+        self.with(py, |c| c.set_retention_multi(&series, limit_ms))
+    }
+
     /// Returns the retention limit of a series in ms, 0 for none.
     fn retention(&self, py: Python<'_>, series: u64) -> PyResult<i64> {
         self.with(py, |c| c.retention(series))
@@ -2097,6 +2107,8 @@ fn tsdb_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("RIGHT_INSERT", tc::Rights::INSERT),
         ("RIGHT_DELETE", tc::Rights::DELETE),
         ("RIGHT_ADMIN", tc::Rights::ADMIN),
+        ("RIGHT_RETENTION", tc::Rights::RETENTION),
+        ("RIGHT_CREATE", tc::Rights::CREATE),
         ("RIGHT_WRITE", tc::Rights::WRITE),
     ] {
         m.add(name, r.bits())?;

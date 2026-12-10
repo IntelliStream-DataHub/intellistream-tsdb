@@ -295,6 +295,9 @@ int tsdbc_delete_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end);
 int tsdbc_replace_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
                         const tsdb_values *values, size_t n);
 int tsdbc_set_retention(tsdbc *c, tsdb_sid series, int64_t limit_ms);
+int tsdbc_set_retention_all(tsdbc *c, int64_t limit_ms);
+int tsdbc_set_retention_all_vol(tsdbc *c, uint32_t vol, int64_t limit_ms);
+int tsdbc_set_retention_multi(tsdbc *c, const tsdb_sid *series, size_t n, int64_t limit_ms);
 int tsdbc_get_retention(tsdbc *c, tsdb_sid series, int64_t *limit_ms);
 
 /* Many series in one request, with

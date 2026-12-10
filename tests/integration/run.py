@@ -450,7 +450,7 @@ def admin(ctx, F, d, port, what):
 
 # ---------------------------------------------------------------- login (--auth on)
 
-TENANT_RIGHTS = "read,insert"  # what each client's own user has on its own set, prefix:LANG.
+TENANT_RIGHTS = "read,insert,create"  # what each client's own user has on its own set, prefix:LANG.
 GLOB_USER, GLOB_SEL, GLOB_SUFFIX = "f64reader", "glob:*.f64", ".f64"  # reads one type of every set, by a glob
 
 

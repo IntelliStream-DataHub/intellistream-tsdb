@@ -270,7 +270,7 @@ def test_admin_calls_round_trip(auth_server):
     assert e.value.code == tsdb_client.ERR_INVALID
     with pytest.raises(ValueError):  # the password rule (test_the_password_rule_and_password_files)
         r.user_create("x", "")
-    for sel, rights in (("acme/", "read"), ("all", "read,fly"), ("all", 0), ("all", 16), ("all", 1.5)):
+    for sel, rights in (("acme/", "read"), ("all", "read,fly"), ("all", 0), ("all", 64), ("all", 1.5)):
         with pytest.raises(ValueError):
             r.grant("acme/admin", sel, rights)
 
@@ -376,7 +376,7 @@ def test_a_cli_grant_is_seen_while_running(auth_server):
 
 def test_the_module_names_the_auth_constants():
     assert (tsdb_client.RIGHT_READ, tsdb_client.RIGHT_INSERT, tsdb_client.RIGHT_DELETE) == (1, 2, 4)
-    assert (tsdb_client.RIGHT_ADMIN, tsdb_client.RIGHT_WRITE) == (8, 6)
+    assert (tsdb_client.RIGHT_ADMIN, tsdb_client.RIGHT_RETENTION, tsdb_client.RIGHT_CREATE, tsdb_client.RIGHT_WRITE) == (8, 16, 32, 6)
     assert tsdb_client.SCRAM_ITERATIONS == 4096
     assert tsdb_client.PASSWORD_MAX == 1023
     assert tsdb_client.strerror(tsdb_client.ERR_DENIED) == "permission denied"
@@ -447,26 +447,67 @@ def test_rights_print_as_they_parse(auth_server):
     """REVIEW3 #7: the rights of every grant read back print in the grammar grant() and tsdbd read: the 15
     non-empty combinations of the four rights, granted again from their printed form, give the same grants."""
     srv = auth_server
-    names = ["read", "insert", "delete", "admin"]
+    names = ["read", "insert", "delete", "admin", "retention", "create"]
     with login(srv, "root", ROOT_PASSWORD) as r:
         r.user_create("rt/a", "a-pw")
         r.user_create("rt/b", "b-pw")
-        for bits in range(1, 16):
+        for bits in range(1, 64):
             r.grant("rt/a", f"name:rt/{bits}", ",".join(n for i, n in enumerate(names) if bits >> i & 1))
         printed = {u.name: sorted(u.grants) for u in r.user_list() if u.name.startswith("rt/")}
-        assert len(printed["rt/a"]) == 15
+        assert len(printed["rt/a"]) == 63
         for sel, rights in printed["rt/a"]:
             r.grant("rt/b", sel, rights)
         assert sorted(next(u for u in r.user_list() if u.name == "rt/b").grants) == printed["rt/a"]
         r.grant("rt/b", "name:rt/sp", "read , insert")  # spaces around a name, as tsdbd reads them
         assert ("name:rt/sp", "read,insert") in next(u for u in r.user_list() if u.name == "rt/b").grants
-        for nothing in ("none", "0x10"):  # they parse, and the server refuses to grant them
+        for nothing in ("none", "0x40"):  # they parse, and the server refuses to grant them
             with pytest.raises(TsdbError) as e:
                 r.grant("rt/b", "name:rt/x", nothing)
             assert e.value.code == tsdb_client.ERR_INVALID
         for bad in ("read\t", "reads", "read,,insert", "", "0x1"):
             with pytest.raises(ValueError):
                 r.grant("rt/b", "name:rt/x", bad)
+
+
+def test_retention_and_create_roles(auth_server):
+    srv = auth_server
+    with login(srv, "root", ROOT_PASSWORD) as r:
+        s1 = r.series("pyrole/a")
+        s2 = r.series("pyrole/b")
+        r.user_create("pyrole/w", "wpw")
+        r.user_create("pyrole/m", "mpw")
+        r.user_create("pyrole/c", "cpw")
+        r.grant("pyrole/w", "prefix:pyrole/", "read,write")
+        r.grant("pyrole/m", "name:pyrole/a", "retention")
+        r.grant("pyrole/c", "prefix:pyrole/", "create")
+
+        with login(srv, "pyrole/w", "wpw") as w, login(srv, "pyrole/m", "mpw") as m, login(srv, "pyrole/c", "cpw") as cr:
+            denied(lambda: w.set_retention(s1, 60_000))
+            denied(lambda: w.set_retention_multi([s1, s2], 60_000))
+            denied(lambda: w.set_retention_all(60_000))
+            denied(lambda: w.series("pyrole/new_w"))
+            denied(lambda: m.set_retention_multi([s1, s2], 60_000))
+            denied(lambda: m.set_retention_all(60_000))
+            denied(lambda: m.series("pyrole/new_m"))
+
+            sc = cr.series("pyrole/created_c")
+            denied(lambda: cr.insert_series(sc, [T0], [1.0]))
+            denied(lambda: cr.set_retention(sc, 60_000))
+
+            m.set_retention(s1, 30_000)
+            assert r.retention(s1) == 30_000
+            r.grant("pyrole/m", "name:pyrole/b", "retention")
+            m.set_retention_multi([s1, s2], 45_000)
+            assert r.retention(s1) == 45_000
+            assert r.retention(s2) == 45_000
+
+            r.grant("pyrole/m", "all", "retention")
+            m.set_retention_all(90_000)
+            s3 = r.series("pyrole/future")
+            assert r.retention(s1) == 90_000
+            assert r.retention(s3) == 90_000
+            m.set_retention_all(0)
+            assert r.retention(s3) == 0
 
 
 def test_an_unknown_selector_kind_is_kept():

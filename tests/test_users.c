@@ -371,9 +371,11 @@ static void normalize(void)
     CHECK(sel_parse("glob:a*", &kind, &s, &len) == 0 && kind == SEL_GLOB && len == 2);
     CHECK(sel_parse("acme/", &kind, &s, &len) != 0 && sel_parse("All", &kind, &s, &len) != 0);
 
-    CHECK(rp("read") == R_READ && rp("write") == R_WRITE && rp("none") == 0);
+    CHECK(rp("read") == R_READ && rp("write") == R_WRITE && rp("retention") == R_RETENTION &&
+          rp("create") == R_CREATE && rp("none") == 0);
+    CHECK((R_WRITE & (R_RETENTION | R_CREATE)) == 0);
     CHECK(rp("admin,read") == (R_ADMIN | R_READ));
-    CHECK(rp("read,insert,delete,admin") == R_EVERY);
+    CHECK(rp("read,insert,delete,admin,retention,create") == R_EVERY);
     CHECK(rp("") < 0 && rp("read,") < 0 && rp("reads") < 0 && rp("read,,insert") < 0 && rp("READ") < 0 &&
           rp(" ") < 0 && rp("read ,") < 0 && rp("re ad") < 0 && rp("read\t") < 0 && rp("0x1") < 0 &&
           rp("0x100") < 0 && rp("0xg0") < 0 && rp("x10") < 0);
@@ -387,6 +389,8 @@ static void normalize(void)
         CHECK(rp(b) == (int)r);
         CHECK(r != 0 || strcmp(b, "none") == 0);
         CHECK(r != (R_READ | R_DELETE | 0x40) || strcmp(b, "read,delete,0x40") == 0);
+        CHECK(r != (R_READ | R_RETENTION | 0x40) || strcmp(b, "read,retention,0x40") == 0);
+        CHECK(r != (R_READ | R_CREATE | 0x40) || strcmp(b, "read,create,0x40") == 0);
     }
     printf("  selectors: normal forms (A24), caps, parsing; rights words\n");
 }
@@ -957,7 +961,7 @@ static void round_trip(void)
     CHECK(users_create(&us, 0, "x", 0, &weak, NULL) == TSDB_ERR_INVALID);
     CHECK(users_create(&us, 0, "x", 2, NULL, NULL) == TSDB_ERR_INVALID);
     CHECK(users_grant(&us, 0, "acme/bob", SEL_PREFIX, "a", 1, 0) == TSDB_ERR_INVALID);
-    CHECK(users_grant(&us, 0, "acme/bob", SEL_PREFIX, "a", 1, 16) == TSDB_ERR_INVALID);
+    CHECK(users_grant(&us, 0, "acme/bob", SEL_PREFIX, "a", 1, 64) == TSDB_ERR_INVALID);
     CHECK(users_grant(&us, 0, "acme/bob", SEL_GLOB, "a\\", 2, R_READ) == TSDB_ERR_INVALID);
     CHECK(users_grant(&us, 0, "nobody", SEL_PREFIX, "a", 1, R_READ) == TSDB_ERR_NOTFOUND);
     CHECK(users_drop(&us, 0, "nobody") == TSDB_ERR_NOTFOUND);
@@ -1694,24 +1698,24 @@ static void revoke_rules(void)
     OK(users_grant(&us, root, "acme/admin", SEL_PREFIX, "acme/", 5, R_ADMIN));
     OK(users_create(&us, root, "acme/bob", 0, &v, NULL));
 #define BOB(name) rights_of((user *)users_find(&us, "acme/bob"), name, strlen(name))
-    /* read out of admin: admin goes, insert and delete stay */
+    /* read out of admin: admin goes, insert, delete, retention and create stay */
     OK(users_grant(&us, 0, "acme/bob", SEL_PREFIX, "acme/", 5, R_ADMIN));
     OK(users_revoke(&us, 0, "acme/bob", SEL_PREFIX, "acme/", 5, R_READ));
-    CHECK(BOB("acme/x") == (R_INSERT | R_DELETE));
-    /* write (insert and delete) out of admin, by the tenant admin: read stays */
+    CHECK(BOB("acme/x") == (R_INSERT | R_DELETE | R_RETENTION | R_CREATE));
+    /* write (insert and delete) out of admin, by the tenant admin: read, retention and create stay */
     OK(users_grant(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_ADMIN));
     CHECK(BOB("acme/x") == R_EVERY);
     OK(users_revoke(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_WRITE));
-    CHECK(BOB("acme/x") == R_READ);
+    CHECK(BOB("acme/x") == (R_READ | R_RETENTION | R_CREATE));
     /* delete alone (A23: an ingest credential that must not erase history) */
     OK(users_grant(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_ADMIN));
     OK(users_revoke(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_DELETE));
-    CHECK(BOB("acme/x") == (R_READ | R_INSERT));
+    CHECK(BOB("acme/x") == (R_READ | R_INSERT | R_RETENTION | R_CREATE));
     /* admin itself: the rights it implied go with it, those granted as such stay */
     OK(users_grant(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_ADMIN));
     OK(users_revoke(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_ADMIN));
-    CHECK(BOB("acme/x") == (R_READ | R_INSERT));
-    OK(users_revoke(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_READ | R_INSERT));
+    CHECK(BOB("acme/x") == (R_READ | R_INSERT | R_RETENTION | R_CREATE));
+    OK(users_revoke(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_READ | R_INSERT | R_RETENTION | R_CREATE));
     OK(users_grant(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_ADMIN));
     OK(users_revoke(&us, admin, "acme/bob", SEL_PREFIX, "acme/", 5, R_ADMIN | R_READ));
     CHECK(BOB("acme/x") == 0 && users_find(&us, "acme/bob")->ng == 0);

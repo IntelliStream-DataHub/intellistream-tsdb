@@ -245,6 +245,12 @@ impl Database for Db {
     fn set_retention(&mut self, series: SeriesId, limit_ms: i64) -> Result<()> {
         Db::set_retention(self, series, limit_ms)
     }
+    fn set_retention_all(&mut self, limit_ms: i64) -> Result<()> {
+        Db::set_retention_all(self, limit_ms)
+    }
+    fn set_retention_multi(&mut self, series: &[SeriesId], limit_ms: i64) -> Result<()> {
+        Db::set_retention_multi(self, series, limit_ms)
+    }
     fn retention(&mut self, series: SeriesId) -> Result<i64> {
         Db::retention(self, series)
     }

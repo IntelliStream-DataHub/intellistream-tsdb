@@ -429,9 +429,17 @@ int tsdb_replace_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
  * removed them. Queries stop returning expired values at once; merges remove
  * them in the background, whole partitions go when every series in them has
  * expired. Raising a limit brings back only values merges have not removed yet.
- * The limit is durable when tsdb_set_retention returns. */
+ * The limit is durable when tsdb_set_retention returns.
+ * tsdb_set_retention_all sets a persistent default retention for all existing
+ * and future series (clearing prior per-series overrides; subsequent
+ * tsdb_set_retention calls override individual series).
+ * tsdb_set_retention_multi validates all series IDs before applying limit_ms
+ * to each listed series. */
 int tsdb_set_retention(tsdb *db, tsdb_sid series, int64_t limit_ms);
+int tsdb_set_retention_all(tsdb *db, int64_t limit_ms);
+int tsdb_set_retention_multi(tsdb *db, const tsdb_sid *series, size_t n, int64_t limit_ms);
 int tsdb_get_retention(tsdb *db, tsdb_sid series, int64_t *limit_ms);
+int tsdb_get_retention_default(tsdb *db, int64_t *limit_ms);
 
 /* State dictionary: names <-> codes (1, 2, ...), shared by the state series
  * of one volume. tsdb_state creates a name's code if needed; codes never

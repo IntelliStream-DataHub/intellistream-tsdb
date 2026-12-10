@@ -43,21 +43,56 @@ static bool rec_ok(const uint8_t *rec, uint64_t off)
     return c == rec_check(rec, off);
 }
 
+static int64_t ret_cutoff_val(int64_t limit, int64_t now)
+{
+    if (limit <= 0)
+        return INT64_MIN;
+    return now < INT64_MIN + limit ? INT64_MIN : now - limit;
+}
+
+static int64_t ret_tab_limit(const ret_table *t, uint32_t series)
+{
+    if (!t)
+        return 0;
+    if (series < t->cap) {
+        int64_t v = atomic_load_explicit(&t->limit[series], memory_order_relaxed);
+        if (v >= 0)
+            return v;
+    }
+    return atomic_load_explicit(&t->def, memory_order_relaxed);
+}
+
 static int ret_put_locked(eng *db, uint32_t series, int64_t limit)
 {
     atomic_fetch_add(&db->ret_gen, 1);
     ret_table *t = atomic_load_explicit(&db->ret_tab, memory_order_relaxed);
+    if (series == RET_ALL_SERIES) {
+        ret_table *x = malloc(sizeof *x);
+        if (!x)
+            return TSDB_ERR_NOMEM;
+        x->cap = 0;
+        x->older = t;
+        atomic_init(&x->def, limit);
+        atomic_store_explicit(&db->ret_tab, x, memory_order_release);
+        if (limit > 0)
+            atomic_store(&db->has_retention, true);
+        return 0;
+    }
     if (!t || series >= t->cap) {
-        uint64_t cap = t ? t->cap : 1024;
+        uint64_t cap = t && t->cap ? t->cap : 1024;
         while (cap <= series)
             cap *= 2;
-        ret_table *x = calloc(1, sizeof *x + cap * sizeof x->limit[0]);
+        ret_table *x = malloc(sizeof *x + cap * sizeof x->limit[0]);
         if (!x)
             return TSDB_ERR_NOMEM;
         x->cap = cap;
         x->older = t;
-        for (uint64_t i = 0; t && i < t->cap; i++)
+        atomic_init(&x->def, t ? atomic_load_explicit(&t->def, memory_order_relaxed) : 0);
+        uint64_t prev = t ? t->cap : 0;
+        for (uint64_t i = 0; i < prev; i++)
             atomic_init(&x->limit[i], atomic_load_explicit(&t->limit[i], memory_order_relaxed));
+        for (uint64_t i = prev; i < cap; i++)
+            atomic_init(&x->limit[i], -1);
         atomic_store_explicit(&db->ret_tab, x, memory_order_release);
         t = x;
     }
@@ -95,7 +130,9 @@ static int ret_load(eng *db, bool writer)
     }
     close(fd);
     int rc = got == size ? 0 : TSDB_ERR_IO;
-    size_t pos = 0;
+    size_t pos = 0, last_all = SIZE_MAX;
+    int64_t def = 0;
+    bool any_valid = false;
     uint32_t nser = eng_series_count(db);
     bool later = false; /* a reader stopped at a record of a series it has not read yet */
     pthread_mutex_lock(&db->ret_lock);
@@ -104,6 +141,14 @@ static int ret_load(eng *db, bool writer)
         int64_t limit;
         memcpy(&series, buf + pos + 4, 4);
         memcpy(&limit, buf + pos + 8, 8);
+        if (limit < 0)
+            limit = 0;
+        if (series == RET_ALL_SERIES) {
+            last_all = pos;
+            def = limit;
+            any_valid = true;
+            continue;
+        }
         db->ret_ids = MAX(db->ret_ids, (uint64_t)series + 1); /* tsdb_set_retention refuses ids SERIES lacks: the open checks */
         /* The table grows to the id: one SERIES lacks (a crafted record may name 2^32 - 1: 32 GB) is never applied.
          * The writer's open fails on it (open_check_records), a reader reads it again at its next reload: the
@@ -114,7 +159,7 @@ static int ret_load(eng *db, bool writer)
             later = true;
             break;
         }
-        rc = ret_put_locked(db, series, limit);
+        any_valid = true;
     }
     for (size_t q = pos + RET_REC; rc == 0 && !later && q + RET_REC <= size; q += RET_REC) {
         if (rec_ok(buf + q, q)) {
@@ -124,6 +169,54 @@ static int ret_load(eng *db, bool writer)
     }
     if (writer && rc == 0 && pos < size)
         rc = tail_confirm(db->dirfd, RET_FILE, buf + pos, pos, size - pos);
+    if (rc == 0 && any_valid) {
+        size_t start = last_all == SIZE_MAX ? 0 : last_all + RET_REC;
+        uint32_t max_s = 0;
+        bool any_s = false;
+        for (size_t q = start; q < pos; q += RET_REC) {
+            uint32_t series;
+            memcpy(&series, buf + q + 4, 4);
+            if (series == RET_ALL_SERIES || series >= nser)
+                continue;
+            if (!any_s || series > max_s)
+                max_s = series;
+            any_s = true;
+        }
+        uint64_t cap = 0;
+        if (any_s) {
+            cap = 1024;
+            while (cap <= max_s)
+                cap *= 2;
+        }
+        ret_table *x = malloc(sizeof *x + cap * sizeof x->limit[0]);
+        if (!x) {
+            rc = TSDB_ERR_NOMEM;
+        } else {
+            x->cap = cap;
+            x->older = atomic_load_explicit(&db->ret_tab, memory_order_relaxed);
+            atomic_init(&x->def, def);
+            for (uint64_t i = 0; i < cap; i++)
+                atomic_init(&x->limit[i], -1);
+            bool any_pos = def > 0;
+            for (size_t q = start; q < pos; q += RET_REC) {
+                uint32_t series;
+                int64_t limit;
+                memcpy(&series, buf + q + 4, 4);
+                memcpy(&limit, buf + q + 8, 8);
+                if (series == RET_ALL_SERIES || series >= nser)
+                    continue;
+                if (limit < 0)
+                    limit = 0;
+                atomic_init(&x->limit[series], limit);
+                if (limit > 0)
+                    any_pos = true;
+            }
+            atomic_fetch_add(&db->ret_gen, 1);
+            atomic_store_explicit(&db->ret_tab, x, memory_order_release);
+            if (any_pos)
+                atomic_store(&db->has_retention, true);
+        }
+    }
     if (writer) {
         db->ret_off = pos; /* a torn tail is cut by ret_cut_tail once the open's checks passed */
         db->ret_size = size;
@@ -219,15 +312,20 @@ int64_t eng_retention(eng *db, uint32_t series)
     if (!atomic_load_explicit(&db->has_retention, memory_order_relaxed))
         return 0;
     ret_table *t = atomic_load_explicit(&db->ret_tab, memory_order_acquire);
-    return t && series < t->cap ? atomic_load_explicit(&t->limit[series], memory_order_relaxed) : 0;
+    return ret_tab_limit(t, series);
+}
+
+int64_t eng_retention_default(eng *db)
+{
+    if (!atomic_load_explicit(&db->has_retention, memory_order_relaxed))
+        return 0;
+    ret_table *t = atomic_load_explicit(&db->ret_tab, memory_order_acquire);
+    return t ? atomic_load_explicit(&t->def, memory_order_relaxed) : 0;
 }
 
 int64_t eng_cutoff_at(eng *db, uint32_t series, int64_t now)
 {
-    int64_t limit = eng_retention(db, series);
-    if (limit <= 0)
-        return INT64_MIN;
-    return now < INT64_MIN + limit ? INT64_MIN : now - limit;
+    return ret_cutoff_val(eng_retention(db, series), now);
 }
 
 int64_t eng_cutoff(eng *db, uint32_t series)
@@ -273,7 +371,7 @@ static int ret_same_at(eng *db, uint64_t off, uint32_t series, int64_t limit_ms)
  * this replica lacks records the leader has. */
 static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint64_t record_off)
 {
-    if (limit_ms < 0 || series >= eng_series_count(db))
+    if (limit_ms < 0 || (series != RET_ALL_SERIES && series >= eng_series_count(db)))
         return TSDB_ERR_INVALID;
     int rc = eng_check(db);
     if (rc)
@@ -344,14 +442,47 @@ static int ret_set(eng *db, uint32_t series, int64_t limit_ms, bool apply, uint6
     lt_sec lsec;
     lt_begin(db, &lsec);
     pthread_mutex_lock(&db->lock);
-    int64_t now = eng_now_ms(db), oldc = eng_cutoff_at(db, series, now);
-    rc = ret_put_locked(db, series, limit_ms);
-    bool lowered = rc == 0 && eng_cutoff_at(db, series, now) < oldc;
-    if (lowered)
-        atomic_fetch_add(&db->ret_len_gen, 1); /* a merge in flight lists across it (merge_commit_locked) */
-    pthread_mutex_unlock(&db->lock);
-    if (lowered)
-        lt_retention_lowered(db, &lsec, series, oldc);
+    int64_t now = eng_now_ms(db);
+    if (series == RET_ALL_SERIES) {
+        ret_table *old_t = atomic_load_explicit(&db->ret_tab, memory_order_relaxed);
+        uint32_t nser = eng_series_count(db);
+        int64_t newc = ret_cutoff_val(limit_ms, now);
+        bool lowered = false;
+        if (old_t && nser > 0) {
+            if (ret_cutoff_val(atomic_load_explicit(&old_t->def, memory_order_relaxed), now) > newc)
+                lowered = true;
+            else {
+                uint64_t lim = old_t->cap < nser ? old_t->cap : nser;
+                for (uint64_t i = 0; i < lim; i++) {
+                    int64_t v = atomic_load_explicit(&old_t->limit[i], memory_order_relaxed);
+                    if (v >= 0 && ret_cutoff_val(v, now) > newc) {
+                        lowered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        rc = ret_put_locked(db, RET_ALL_SERIES, limit_ms);
+        if (rc == 0 && lowered)
+            atomic_fetch_add(&db->ret_len_gen, 1); /* a merge in flight lists across it (merge_commit_locked) */
+        pthread_mutex_unlock(&db->lock);
+        if (rc == 0 && lowered) {
+            for (uint32_t s = 0; s < nser; s++) {
+                int64_t oldc = ret_cutoff_val(ret_tab_limit(old_t, s), now);
+                if (newc < oldc)
+                    lt_retention_lowered(db, &lsec, s, oldc);
+            }
+        }
+    } else {
+        int64_t oldc = eng_cutoff_at(db, series, now);
+        rc = ret_put_locked(db, series, limit_ms);
+        bool lowered = rc == 0 && eng_cutoff_at(db, series, now) < oldc;
+        if (lowered)
+            atomic_fetch_add(&db->ret_len_gen, 1); /* a merge in flight lists across it (merge_commit_locked) */
+        pthread_mutex_unlock(&db->lock);
+        if (lowered)
+            lt_retention_lowered(db, &lsec, series, oldc);
+    }
     lt_end(db, &lsec);
     if (rc == 0 && !apply)
         jr_commit(db, JR_RETENTION, &series);
@@ -370,6 +501,13 @@ int eng_set_retention(eng *db, uint32_t series, int64_t limit_ms)
     if (db->opt.read_only || db->rp)
         return TSDB_ERR_READONLY;
     return ret_set(db, series, limit_ms, false, 0);
+}
+
+int eng_set_retention_all(eng *db, int64_t limit_ms)
+{
+    if (db->opt.read_only || db->rp)
+        return TSDB_ERR_READONLY;
+    return ret_set(db, RET_ALL_SERIES, limit_ms, false, 0);
 }
 
 int eng_retention_apply(eng *db, uint32_t series, int64_t limit_ms, uint64_t record_off)

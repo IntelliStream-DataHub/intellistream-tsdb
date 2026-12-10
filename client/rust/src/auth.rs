@@ -45,13 +45,17 @@ pub struct Rights(u8);
 impl Rights {
     /// Reading the series' rows, aggregates and metadata.
     pub const READ: Rights = Rights(1);
-    /// Inserting rows (and creating series the selector matches).
+    /// Inserting rows into existing series matched by the selector.
     pub const INSERT: Rights = Rights(2);
-    /// Deleting rows, replacing ranges and setting retention.
+    /// Deleting rows and replacing ranges.
     pub const DELETE: Rights = Rights(4);
     /// Managing the users and grants inside the selector.
     pub const ADMIN: Rights = Rights(8);
-    /// Insert and delete.
+    /// Setting retention limits on series matched by the selector.
+    pub const RETENTION: Rights = Rights(16);
+    /// Creating new timeseries matched by the selector.
+    pub const CREATE: Rights = Rights(32);
+    /// Insert and delete (does not include retention or create).
     pub const WRITE: Rights = Rights(2 | 4);
 
     /// The bits as the wire carries them.
@@ -83,8 +87,14 @@ impl std::ops::BitOrAssign for Rights {
     }
 }
 
-const RIGHT_NAMES: [(&str, Rights); 4] =
-    [("read", Rights::READ), ("insert", Rights::INSERT), ("delete", Rights::DELETE), ("admin", Rights::ADMIN)];
+const RIGHT_NAMES: [(&str, Rights); 6] = [
+    ("read", Rights::READ),
+    ("insert", Rights::INSERT),
+    ("delete", Rights::DELETE),
+    ("admin", Rights::ADMIN),
+    ("retention", Rights::RETENTION),
+    ("create", Rights::CREATE),
+];
 
 impl fmt::Display for Rights {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -95,7 +105,7 @@ impl fmt::Display for Rights {
                 sep = ",";
             }
         }
-        let rest = self.0 & !0xf;
+        let rest = self.0 & !0x3f;
         if rest != 0 {
             write!(f, "{sep}0x{rest:02x}")?;
         } else if sep.is_empty() {
@@ -126,7 +136,7 @@ impl FromStr for Rights {
                         }
                         _ => {
                             return Err(Error::InvalidArgument(format!(
-                                "rights {s:?}: {w:?} is none of read, insert, delete, admin, write, none, 0xHH"
+                                "rights {s:?}: {w:?} is none of read, insert, delete, admin, retention, create, write, none, 0xHH"
                             )));
                         }
                     },

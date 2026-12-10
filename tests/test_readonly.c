@@ -59,6 +59,8 @@ static const row rows[] = {
     {TSDB_OP_DELETE_RANGE, W, 0, "delete_range"},
     {TSDB_OP_REPLACE_RANGE, W, 0, "replace_range"},
     {TSDB_OP_SET_RETENTION, W, 0, "set_retention"},
+    {TSDB_OP_SET_RETENTION_ALL, W, 0, "set_retention_all"},
+    {TSDB_OP_SET_RETENTION_MULTI, W, 0, "set_retention_multi"},
     {TSDB_OP_GET_RETENTION, R, 0, "get_retention"},
     {TSDB_OP_STATS, R, 0, "stats"},
     {TSDB_OP_LAST_STATS, R, 0, "last_stats"},
@@ -114,6 +116,8 @@ static size_t build(const row *s, uint8_t *b)
         put64(b + 37, t0); return 45;
     case TSDB_OP_QUERY_TWA: put64(b, id); put64(b + 8, t0); put64(b + 16, t1); return TSDB_TWA_HEADER;
     case TSDB_OP_SET_RETENTION: put64(b, id); return 16;
+    case TSDB_OP_SET_RETENTION_ALL: put32(b + 8, TSDB_VOL_ANY); return 16;
+    case TSDB_OP_SET_RETENTION_MULTI: put32(b, 1); put64(b + 16, id); return 24;
     case TSDB_OP_REPLACE_RANGE: put32(b, 1); put64(b + 8, id); put64(b + 16, t0); put64(b + 24, t1);
         put64(b + 32, t0); memcpy(b + 40, &one, 4); return 44;
     case TSDB_OP_QUERY_MULTI:

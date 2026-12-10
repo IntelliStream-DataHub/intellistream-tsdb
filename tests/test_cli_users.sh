@@ -81,12 +81,12 @@ u revoke acme/bob read name:nothing 2>"$dir/err" && fail "a revoke of a grant no
 grep -q 'nothing revoked' "$dir/err" || fail "no message for a revoke of a grant not held"
 u grant acme/bob admin prefix:acme/ || fail "grant admin"
 u revoke acme/bob delete prefix:acme/ 2>"$dir/err" || fail "revoke delete from admin"
-grep -q 'admin on prefix:acme/ is revoked too; acme/bob keeps read,insert there' "$dir/err" ||
+grep -q 'admin on prefix:acme/ is revoked too; acme/bob keeps read,insert,retention,create there' "$dir/err" ||
     fail "no message when admin goes with delete"
-u list | grep -q $'^\tread,insert\tprefix:acme/$' || fail "delete revoked from admin did not leave read,insert"
+u list | grep -q $'^\tread,insert,retention,create\tprefix:acme/$' || fail "delete revoked from admin did not leave read,insert,retention,create"
 u revoke acme/bob write prefix:acme/ 2>/dev/null || fail "revoke write"
-u list | grep -q $'^\tread\tprefix:acme/$' || fail "revoke write did not leave read"
-u revoke acme/bob read prefix:acme/ || fail "revoke the last read"
+u list | grep -q $'^\tread,retention,create\tprefix:acme/$' || fail "revoke write did not leave read,retention,create"
+u revoke acme/bob read,retention,create prefix:acme/ || fail "revoke the rest"
 
 # alter, passwd, drop; the last superuser may go offline, with a warning
 u alter acme/bob --superuser || fail "alter --superuser"
@@ -156,17 +156,17 @@ u add pw/max2 --password-file "$dir/p1023" >/dev/null || fail "a password of 102
 u drop pw/one && u drop pw/max && u drop pw/max2 || fail "drop the password users"
 
 # REVIEW3 #7: one rights grammar (server/users.c rights_parse): spaces around names, "none", "0xHH"; what the CLI
-# prints parses back. The 15 non-empty combinations of the four rights, granted again from their printed form.
-names=(read insert delete admin)
+# prints parses back. The 63 non-empty combinations of the six rights, granted again from their printed form.
+names=(read insert delete admin retention create)
 TSDB_PASSWORD=x u add rt/a >/dev/null && TSDB_PASSWORD=x u add rt/b >/dev/null || fail "add rt/a, rt/b"
-for r in $(seq 1 15); do
+for r in $(seq 1 63); do
     words=()
-    for i in 0 1 2 3; do (( r >> i & 1 )) && words+=("${names[$i]}"); done
+    for i in 0 1 2 3 4 5; do (( r >> i & 1 )) && words+=("${names[$i]}"); done
     text=$(IFS=,; echo "${words[*]}")
     u grant rt/a "$text" "name:rt/$r" || fail "grant $text"
 done
 u list | awk -F'\t' '$3 ~ /^name:rt\// {print $2 "\t" $3}' > "$dir/printed"
-[ "$(wc -l < "$dir/printed")" -eq 15 ] || fail "rights round trip: $(wc -l < "$dir/printed") grants listed, not 15"
+[ "$(wc -l < "$dir/printed")" -eq 63 ] || fail "rights round trip: $(wc -l < "$dir/printed") grants listed, not 63"
 while IFS=$'\t' read -r text sel; do u grant rt/b "$text" "$sel" || fail "printed rights $text do not parse"; done \
     < "$dir/printed"
 u list | awk -F'\t' '$3 ~ /^name:rt\// {print $2 "\t" $3}' | sort | uniq -c | awk '$1 != 2' | grep -q . \
@@ -174,7 +174,7 @@ u list | awk -F'\t' '$3 ~ /^name:rt\// {print $2 "\t" $3}' | sort | uniq -c | aw
 u grant rt/b 'read , insert' name:rt/sp || fail "rights with spaces around the comma"
 u list | grep -q $'^\tread,insert\tname:rt/sp$' || fail "rights with spaces: not read,insert"
 refused "rights none (nothing to grant)" grant rt/b none name:rt/none
-refused "rights 0x10 (no such right yet)" grant rt/b 0x10 name:rt/none
+refused "rights 0x40 (no such right yet)" grant rt/b 0x40 name:rt/none
 refused "rights with a tab" grant rt/b $'read\t' name:rt/none
 u drop rt/a && u drop rt/b || fail "drop rt/a, rt/b"
 

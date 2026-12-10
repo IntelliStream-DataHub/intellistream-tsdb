@@ -244,6 +244,8 @@ public final class NativeClientLib {
     static final MethodHandle OPTIMIZE;
     static final MethodHandle DELETE_RANGE;
     static final MethodHandle SET_RETENTION;
+    static final MethodHandle SET_RETENTION_ALL;
+    static final MethodHandle SET_RETENTION_MULTI;
     static final MethodHandle GET_RETENTION;
 
     static final FunctionDescriptor VALUES_FN = i(PTR, PTR, PTR, SIZE_T);
@@ -265,7 +267,8 @@ public final class NativeClientLib {
         MethodHandle insertSeriesValuesAsync = null, wait = null;
         MethodHandle queryPointsEx = null, queryAggEx = null, queryGroup = null, queryValues = null, latestCall = null;
         MethodHandle lastQueryStats = null, statsCall = null, commit = null, flush = null, optimize = null;
-        MethodHandle deleteRange = null, setRetention = null, getRetention = null;
+        MethodHandle deleteRange = null, setRetention = null, setRetentionAll = null, setRetentionMulti = null;
+        MethodHandle getRetention = null;
 
         try {
             if (ADDRESS.byteSize() != 8)
@@ -327,6 +330,8 @@ public final class NativeClientLib {
             optimize = fn(lib, "tsdbc_optimize", i(PTR));
             deleteRange = fn(lib, "tsdbc_delete_range", i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG));
             setRetention = fn(lib, "tsdbc_set_retention", i(PTR, JAVA_LONG, JAVA_LONG));
+            setRetentionAll = fn(lib, "tsdbc_set_retention_all", i(PTR, JAVA_LONG));
+            setRetentionMulti = fn(lib, "tsdbc_set_retention_multi", i(PTR, PTR, SIZE_T, JAVA_LONG));
             getRetention = fn(lib, "tsdbc_get_retention", i(PTR, JAVA_LONG, PTR));
 
             avail = true;
@@ -383,6 +388,8 @@ public final class NativeClientLib {
         OPTIMIZE = optimize;
         DELETE_RANGE = deleteRange;
         SET_RETENTION = setRetention;
+        SET_RETENTION_ALL = setRetentionAll;
+        SET_RETENTION_MULTI = setRetentionMulti;
         GET_RETENTION = getRetention;
     }
 

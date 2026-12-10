@@ -1010,6 +1010,37 @@ impl ClusterClient {
         self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.set_retention(series, limit_ms))
     }
 
+    /// Sets persistent default retention for all existing and future series across the cluster.
+    pub fn set_retention_all(&self, limit_ms: i64) -> Result<()> {
+        self.exec(|| self.shared.pick_any_addr(), false, |c| c.set_retention_all(limit_ms))
+    }
+
+    /// Sets retention on a list of specified series, grouped by volume and routed to each volume's leader.
+    pub fn set_retention_multi(&self, series: &[SeriesId], limit_ms: i64) -> Result<()> {
+        if limit_ms < 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        if series.is_empty() {
+            return Ok(());
+        }
+        let first_vol = volume_of(series[0]);
+        if series.iter().all(|&id| volume_of(id) == first_vol) {
+            return self.exec(
+                || self.shared.addr_for_volume(first_vol),
+                false,
+                |c| c.set_retention_multi(series, limit_ms),
+            );
+        }
+        let mut by_vol: std::collections::BTreeMap<u16, Vec<SeriesId>> = std::collections::BTreeMap::new();
+        for &id in series {
+            by_vol.entry(volume_of(id)).or_default().push(id);
+        }
+        for (vol, ids) in by_vol {
+            self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.set_retention_multi(&ids, limit_ms))?;
+        }
+        Ok(())
+    }
+
     /// Reads per-series retention on `series`, routed directly to its volume leader.
     pub fn retention(&self, series: SeriesId) -> Result<i64> {
         let vol = volume_of(series);

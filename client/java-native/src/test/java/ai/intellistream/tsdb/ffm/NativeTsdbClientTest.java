@@ -310,6 +310,15 @@ class NativeTsdbClientTest {
             assertEquals(n - 10, nat.queryValues(i64, Long.MIN_VALUE, Long.MAX_VALUE).size());
             nat.setRetention(f64, 86_400_000L * 365);
             assertEquals(86_400_000L * 365, nat.retention(f64));
+            nat.setRetentionMulti(new long[]{f64, i64}, 86_400_000L * 180);
+            assertEquals(86_400_000L * 180, nat.retention(f64));
+            assertEquals(86_400_000L * 180, nat.retention(i64));
+            nat.setRetentionAll(86_400_000L * 90);
+            long future = nat.series("future_ret");
+            assertEquals(86_400_000L * 90, nat.retention(f64));
+            assertEquals(86_400_000L * 90, nat.retention(future));
+            nat.setRetentionAll(0);
+            assertEquals(0, nat.retention(future));
         }
     }
 
@@ -322,7 +331,7 @@ class NativeTsdbClientTest {
         // Create superuser and restricted user using CLI (password passed via TSDB_PASSWORD env var)
         runCli(cli, "admin-secret", dir.toString(), "user", "add", "admin", "--superuser");
         runCli(cli, "ingest-secret", dir.toString(), "user", "add", "ingest");
-        runCli(cli, null, dir.toString(), "user", "grant", "ingest", "read,insert", "prefix:acme/");
+        runCli(cli, null, dir.toString(), "user", "grant", "ingest", "read,insert,create", "prefix:acme/");
         Path pwFile = tmp.resolve("ingest.pw");
         Files.writeString(pwFile, "ingest-secret\n", StandardCharsets.UTF_8);
 

@@ -860,8 +860,14 @@ class Db:
         Rows older than the clock minus limit_ms disappear from queries at
         once and from disk as merges get to them.
         """
+    def set_retention_all(self, limit_ms: int) -> None:
+        """Sets persistent default retention in ms for all existing and future series; 0 keeps them for ever."""
+    def set_retention_multi(self, series: Sequence[int], limit_ms: int) -> None:
+        """Sets retention in ms for a list of specified series; 0 keeps them for ever."""
     def retention(self, series: int) -> int:
         """Returns the retention limit of a series in ms, 0 for none."""
+    def retention_default(self) -> int:
+        """Returns the persistent default retention limit in ms, 0 for none."""
     def query_raw_many(
         self,
         series: _SeriesIds,

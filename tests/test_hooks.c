@@ -207,7 +207,7 @@ static int ext_lookup(void *ctx, const char *name, user **out_user, char *tenant
     u->has_verifier = true;
     u->v = s->ext_verifier;
     u->batch = 1;
-    uint8_t rights = is_admin_ext ? (R_READ | R_INSERT | R_ADMIN) : (R_READ | R_INSERT);
+    uint8_t rights = is_admin_ext ? (R_READ | R_INSERT | R_CREATE | R_ADMIN) : (R_READ | R_INSERT | R_CREATE);
     if (user_change_grant(u, SEL_PREFIX, "t_a/", 4, rights, true) != 0) {
         user_release(u);
         return TSDB_ERR_NOMEM;
@@ -333,7 +333,7 @@ static void setup_users_and_tenants(const char *dir, const char *tfile)
     user_verifier bv;
     make_verifier("tbpass", &bv);
     if (users_create(&us, 0, "t_b/user", 0, &bv, &uid) != 0 ||
-        users_grant(&us, 0, "t_b/user", SEL_PREFIX, "t_b/", 4, R_READ | R_INSERT) != 0) {
+        users_grant(&us, 0, "t_b/user", SEL_PREFIX, "t_b/", 4, R_READ | R_INSERT | R_CREATE) != 0) {
         fprintf(stderr, "users_create t_b/user failed\n");
         exit(1);
     }

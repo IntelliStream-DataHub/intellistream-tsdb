@@ -413,14 +413,14 @@ class AuthTest {
         try (TsdbClient r = login("root", ROOT_PW)) {
             r.userCreate("rt/a", "a-pw".toCharArray(), false);
             r.userCreate("rt/b", "b-pw".toCharArray(), false);
-            for (int bits = 1; bits < 16; bits++)
+            for (int bits = 1; bits < 64; bits++)
                 r.grant("rt/a", Selector.name("rt/" + bits), new Rights(bits));
             List<String> a = new ArrayList<>(), b = new ArrayList<>();
             for (User u : r.userList())
                 if (u.name().equals("rt/a"))
                     for (Grant g : u.grants())
                         a.add(g.selector() + " " + g.rights());
-            assertEquals(15, a.size());
+            assertEquals(63, a.size());
             for (String g : a) {
                 String[] sr = g.split(" ");
                 r.grant("rt/b", Selector.parse(sr[0]), Rights.parse(sr[1]));
@@ -434,7 +434,54 @@ class AuthTest {
             assertEquals(a, b);
             r.grant("rt/b", Selector.name("rt/sp"), Rights.parse("read , insert"));
             assertEquals(Status.ERR_INVALID, assertThrows(TsdbException.class,
-                    () -> r.grant("rt/b", Selector.name("rt/x"), Rights.parse("0x10"))).status());
+                    () -> r.grant("rt/b", Selector.name("rt/x"), Rights.parse("0x40"))).status());
+        }
+    }
+
+    @Test
+    void retentionAndCreateRolesAndBulkOps() throws Exception {
+        try (TsdbClient r = login("root", ROOT_PW)) {
+            long s1 = r.series("retrole/a");
+            long s2 = r.series("retrole/b");
+            r.userCreate("retrole/writer", "w-pw".toCharArray(), false);
+            r.userCreate("retrole/mgr", "m-pw".toCharArray(), false);
+            r.userCreate("retrole/creator", "c-pw".toCharArray(), false);
+            r.grant("retrole/writer", Selector.prefix("retrole/"), Rights.WRITE.or(Rights.READ));
+            r.grant("retrole/mgr", Selector.name("retrole/a"), Rights.RETENTION);
+            r.grant("retrole/creator", Selector.prefix("retrole/"), Rights.CREATE);
+
+            try (TsdbClient w = login("retrole/writer", "w-pw");
+                 TsdbClient m = login("retrole/mgr", "m-pw");
+                 TsdbClient cr = login("retrole/creator", "c-pw")) {
+                denied(() -> w.setRetention(s1, 60_000));
+                denied(() -> w.setRetentionMulti(new long[]{s1, s2}, 60_000));
+                denied(() -> w.setRetentionAll(60_000));
+                denied(() -> w.series("retrole/new_by_writer"));
+                denied(() -> m.setRetentionMulti(new long[]{s1, s2}, 60_000));
+                denied(() -> m.setRetentionAll(60_000));
+                denied(() -> m.series("retrole/new_by_mgr"));
+
+                long created = cr.series("retrole/created_by_cr");
+                assertTrue(created != 0);
+                denied(() -> cr.insert(created, new long[]{T0}, new float[]{1f}));
+                denied(() -> cr.setRetention(created, 60_000));
+
+                m.setRetention(s1, 30_000);
+                assertEquals(30_000, r.retention(s1));
+
+                r.grant("retrole/mgr", Selector.name("retrole/b"), Rights.RETENTION);
+                m.setRetentionMulti(new long[]{s1, s2}, 45_000);
+                assertEquals(45_000, r.retention(s1));
+                assertEquals(45_000, r.retention(s2));
+
+                r.grant("retrole/mgr", Selector.all(), Rights.RETENTION);
+                m.setRetentionAll(90_000);
+                long s3 = r.series("retrole/future");
+                assertEquals(90_000, r.retention(s1));
+                assertEquals(90_000, r.retention(s3));
+                m.setRetentionAll(0);
+                assertEquals(0, r.retention(s3));
+            }
         }
     }
 

@@ -2333,6 +2333,46 @@ impl Client {
         })
     }
 
+    /// Sets a persistent default retention limit in ms for all existing and future series across all volumes.
+    /// Requires the `retention` right on `all`.
+    pub fn set_retention_all(&mut self, limit_ms: i64) -> Result<()> {
+        self.set_retention_all_vol(crate::protocol::VOL_ANY, limit_ms)
+    }
+
+    /// Sets a persistent default retention limit in ms for all existing and future series in one volume
+    /// (or all volumes when `vol == 0xffff`).
+    pub fn set_retention_all_vol(&mut self, vol: u32, limit_ms: i64) -> Result<()> {
+        if limit_ms < 0 || vol > crate::protocol::VOL_ANY {
+            return Err(Error::Server(Status::Invalid));
+        }
+        self.run(|c| {
+            c.request(Op::SetRetentionAll, |f| {
+                f.i64(limit_ms).u32(vol).u32(0);
+            })
+        })
+    }
+
+    /// Sets retention in ms on a list of specified series. Requires the `retention` right on every listed series.
+    pub fn set_retention_multi(&mut self, series: &[SeriesId], limit_ms: i64) -> Result<()> {
+        if limit_ms < 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        if series.is_empty() {
+            return Ok(());
+        }
+        for chunk in series.chunks(crate::protocol::RETENTION_MULTI_MAX) {
+            self.run(|c| {
+                c.request(Op::SetRetentionMulti, |f| {
+                    f.u32(chunk.len() as u32).u32(0).i64(limit_ms);
+                    for &id in chunk {
+                        f.u64(id);
+                    }
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     /// The retention limit of a series in ms, 0 for none.
     ///
     /// # Errors

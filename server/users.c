@@ -201,8 +201,9 @@ int sel_parse(const char *text, uint8_t *kind, const char **sel, size_t *len)
 static const struct {
     const char *w;
     uint8_t r;
-} right_words[] = {{"read", R_READ},   {"insert", R_INSERT}, {"delete", R_DELETE},
-                   {"admin", R_ADMIN}, {"write", R_WRITE},   {"none", 0}};
+} right_words[] = {{"read", R_READ},   {"insert", R_INSERT},       {"delete", R_DELETE},
+                   {"admin", R_ADMIN}, {"retention", R_RETENTION}, {"create", R_CREATE},
+                   {"write", R_WRITE}, {"none", 0}};
 
 static int hex_digit(char c)
 {
@@ -238,7 +239,7 @@ const char *rights_text(uint8_t r, char buf[RIGHTS_TEXT_MAX])
 {
     size_t n = 0;
     buf[0] = '\0';
-    for (size_t i = 0; i < 4 && n + 1 < RIGHTS_TEXT_MAX; i++)
+    for (size_t i = 0; i < 6 && n + 1 < RIGHTS_TEXT_MAX; i++)
         if (r & right_words[i].r) {
             int k = snprintf(buf + n, RIGHTS_TEXT_MAX - n, "%s%s", n ? "," : "", right_words[i].w);
             if (k > 0)

@@ -420,6 +420,9 @@ static void usage(void)
             "  drop-before <time>                 drop whole partitions ending before <time>\n"
             "  delete <series> <start> <end>      delete the series' values in [start, end)\n"
             "  retention <series> [<age>|off]     show or set how long the series keeps values\n"
+            "  retention --all [<age>|off]        show or set default retention for all (existing + future) series\n"
+            "  retention --list <age>|off <s1> [s2...]\n"
+            "                                     set retention for a list of specified series\n"
             "                                     (e.g. 30d, 12h; off keeps them for ever)\n"
             "  user add|passwd|drop|alter|grant|revoke|list|compact ...\n"
             "                                     the users of tsdbd's login (USERS), also while tsdbd\n"
@@ -3635,21 +3638,62 @@ int main(int argc, char **argv)
     } else if (strcmp(cmd, "feed") == 0) {
         ret = cmd_feed(db, argc - 3, argv + 3);
     } else if (strcmp(cmd, "retention") == 0) {
-        tsdb_sid id;
-        int64_t limit = 0;
-        if (argc < 4 || argc > 5 || (argc == 5 && strcmp(argv[4], "off") != 0 &&
-                                     (!parse_interval(argv[4], &limit) || limit <= 0)))
+        if (argc < 4)
             usage();
-        if ((rc = tsdb_series_lookup(db, argv[3], &id)) != 0)
-            die(argv[3], rc);
-        if (argc == 5 && (rc = tsdb_set_retention(db, id, limit)) != 0)
-            die(argv[3], rc);
-        if ((rc = tsdb_get_retention(db, id, &limit)) != 0)
-            die(argv[3], rc);
-        if (limit)
-            printf("%s\t%" PRId64 " ms\n", argv[3], limit);
-        else
-            printf("%s\toff\n", argv[3]);
+        if (strcmp(argv[3], "--all") == 0) {
+            int64_t limit = 0;
+            if (argc > 5 || (argc == 5 && strcmp(argv[4], "off") != 0 &&
+                             (!parse_interval(argv[4], &limit) || limit <= 0)))
+                usage();
+            if (argc == 5 && (rc = tsdb_set_retention_all(db, limit)) != 0)
+                die("--all", rc);
+            if ((rc = tsdb_get_retention_default(db, &limit)) != 0)
+                die("--all", rc);
+            if (limit)
+                printf("--all\t%" PRId64 " ms\n", limit);
+            else
+                printf("--all\toff\n");
+        } else if (strcmp(argv[3], "--list") == 0) {
+            int64_t limit = 0;
+            if (argc < 6 || (strcmp(argv[4], "off") != 0 && (!parse_interval(argv[4], &limit) || limit <= 0)))
+                usage();
+            size_t n = (size_t)(argc - 5);
+            tsdb_sid *ids = malloc(n * sizeof *ids);
+            if (!ids)
+                die("retention", TSDB_ERR_NOMEM);
+            for (size_t i = 0; i < n; i++) {
+                if ((rc = tsdb_series_lookup(db, argv[5 + (int)i], &ids[i])) != 0) {
+                    free(ids);
+                    die(argv[5 + (int)i], rc);
+                }
+            }
+            rc = tsdb_set_retention_multi(db, ids, n, limit);
+            free(ids);
+            if (rc != 0)
+                die("--list", rc);
+            for (size_t i = 0; i < n; i++) {
+                if (limit)
+                    printf("%s\t%" PRId64 " ms\n", argv[5 + (int)i], limit);
+                else
+                    printf("%s\toff\n", argv[5 + (int)i]);
+            }
+        } else {
+            tsdb_sid id;
+            int64_t limit = 0;
+            if (argc > 5 || (argc == 5 && strcmp(argv[4], "off") != 0 &&
+                             (!parse_interval(argv[4], &limit) || limit <= 0)))
+                usage();
+            if ((rc = tsdb_series_lookup(db, argv[3], &id)) != 0)
+                die(argv[3], rc);
+            if (argc == 5 && (rc = tsdb_set_retention(db, id, limit)) != 0)
+                die(argv[3], rc);
+            if ((rc = tsdb_get_retention(db, id, &limit)) != 0)
+                die(argv[3], rc);
+            if (limit)
+                printf("%s\t%" PRId64 " ms\n", argv[3], limit);
+            else
+                printf("%s\toff\n", argv[3]);
+        }
     } else {
         usage();
     }

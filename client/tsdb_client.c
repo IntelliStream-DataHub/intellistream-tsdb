@@ -2670,6 +2670,49 @@ int tsdbc_set_retention(tsdbc *c, tsdb_sid series, int64_t limit_ms)
     return call(c, TSDB_OP_SET_RETENTION, b, sizeof b, NULL, 0, NULL, NULL);
 }
 
+int tsdbc_set_retention_all_vol(tsdbc *c, uint32_t vol, int64_t limit_ms)
+{
+    if (limit_ms < 0 || vol > TSDB_VOL_ANY)
+        return TSDB_ERR_INVALID;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    uint8_t b[16];
+    uint32_t flags = 0;
+    memcpy(b, &limit_ms, 8);
+    memcpy(b + 8, &vol, 4);
+    memcpy(b + 12, &flags, 4);
+    return call(c, TSDB_OP_SET_RETENTION_ALL, b, sizeof b, NULL, 0, NULL, NULL);
+}
+
+int tsdbc_set_retention_all(tsdbc *c, int64_t limit_ms)
+{
+    return tsdbc_set_retention_all_vol(c, TSDB_VOL_ANY, limit_ms);
+}
+
+int tsdbc_set_retention_multi(tsdbc *c, const tsdb_sid *series, size_t n, int64_t limit_ms)
+{
+    if (limit_ms < 0 || (n > 0 && !series))
+        return TSDB_ERR_INVALID;
+    if (n == 0)
+        return 0;
+    int rc = tsdbc_wait(c);
+    if (rc)
+        return rc;
+    for (size_t off = 0; off < n; off += TSDB_RETENTION_MULTI_MAX) {
+        size_t chunk = n - off > TSDB_RETENTION_MULTI_MAX ? TSDB_RETENTION_MULTI_MAX : n - off;
+        uint8_t hdr[16];
+        uint32_t cnt = (uint32_t)chunk, flags = 0;
+        memcpy(hdr, &cnt, 4);
+        memcpy(hdr + 4, &flags, 4);
+        memcpy(hdr + 8, &limit_ms, 8);
+        rc = call(c, TSDB_OP_SET_RETENTION_MULTI, hdr, sizeof hdr, series + off, chunk * sizeof *series, NULL, NULL);
+        if (rc)
+            return rc;
+    }
+    return 0;
+}
+
 int tsdbc_get_retention(tsdbc *c, tsdb_sid series, int64_t *limit_ms)
 {
     int rc = tsdbc_wait(c);

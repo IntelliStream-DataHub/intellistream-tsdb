@@ -3013,6 +3013,132 @@ static void retention_vs_merge(const char *base)
     rm_rf(copy);
 }
 
+static void test_retention_all_and_multi(const char *base)
+{
+    char dir[512], v1dir[512], retpath[600];
+    snprintf(dir, sizeof dir, "%s/tsdb-retall-%d", base, (int)getpid());
+    snprintf(v1dir, sizeof v1dir, "%s/tsdb-retall-v1-%d", base, (int)getpid());
+    rm_rf(dir);
+    rm_rf(v1dir);
+    mkdir(v1dir, 0755);
+
+    int64_t clk_val = 2000000000000LL;
+    tsdb_options o = test_opts(0);
+    o.clock_ms = NULL; /* overridden below via fixed clock */
+    (void)clk_val;
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &o, &db));
+    tsdb_sid s0, s1, s2, s3;
+    OK(tsdb_series(db, "a", &s0));
+    OK(tsdb_series(db, "b", &s1));
+    OK(tsdb_series(db, "c", &s2));
+
+    int64_t lim = -1;
+    OK(tsdb_get_retention_default(db, &lim));
+    CHECK(lim == 0);
+
+    /* multi validation: unknown id fails before mutating valid ids */
+    tsdb_sid bad_list[2] = {s0, TSDB_SID(0, 999999)};
+    CHECK(tsdb_set_retention_multi(db, bad_list, 2, 50000) == TSDB_ERR_NOTFOUND);
+    OK(tsdb_get_retention(db, s0, &lim));
+    CHECK(lim == 0);
+    CHECK(tsdb_set_retention_multi(db, &s0, 1, -1) == TSDB_ERR_INVALID);
+    CHECK(tsdb_set_retention_all(db, -1) == TSDB_ERR_INVALID);
+
+    /* multi succeeds on valid list */
+    tsdb_sid good_list[2] = {s0, s1};
+    OK(tsdb_set_retention_multi(db, good_list, 2, 30000));
+    OK(tsdb_get_retention(db, s0, &lim));
+    CHECK(lim == 30000);
+    OK(tsdb_get_retention(db, s1, &lim));
+    CHECK(lim == 30000);
+    OK(tsdb_get_retention(db, s2, &lim));
+    CHECK(lim == 0);
+
+    /* set_retention_all overrides existing series and applies to newly created series */
+    OK(tsdb_set_retention_all(db, 120000));
+    OK(tsdb_get_retention_default(db, &lim));
+    CHECK(lim == 120000);
+    OK(tsdb_get_retention(db, s0, &lim));
+    CHECK(lim == 120000);
+    OK(tsdb_get_retention(db, s2, &lim));
+    CHECK(lim == 120000);
+    OK(tsdb_series(db, "future1", &s3));
+    OK(tsdb_get_retention(db, s3, &lim));
+    CHECK(lim == 120000);
+
+    /* per-series override (including 0 = keep forever) takes precedence over default */
+    OK(tsdb_set_retention(db, s0, 0));
+    OK(tsdb_set_retention(db, s1, 45000));
+    OK(tsdb_get_retention(db, s0, &lim));
+    CHECK(lim == 0);
+    OK(tsdb_get_retention(db, s1, &lim));
+    CHECK(lim == 45000);
+    OK(tsdb_get_retention(db, s3, &lim));
+    CHECK(lim == 120000);
+
+    /* newly added volume inherits persistent default retention */
+    uint32_t v1 = 0;
+    OK(tsdb_volume_add(db, v1dir, &v1));
+    tsdb_sid sv1;
+    OK(tsdb_series_at(db, "v1_s", v1dir, &sv1));
+    OK(tsdb_get_retention(db, sv1, &lim));
+    CHECK(lim == 120000);
+
+    /* persist across close + read-only open + torn-tail crash recovery */
+    OK(tsdb_close(db));
+    tsdb_options ro = test_opts(0);
+    ro.read_only = 1;
+    OK(tsdb_open(dir, &ro, &db));
+    OK(tsdb_get_retention_default(db, &lim));
+    CHECK(lim == 120000);
+    OK(tsdb_get_retention(db, s0, &lim));
+    CHECK(lim == 0);
+    OK(tsdb_get_retention(db, s1, &lim));
+    CHECK(lim == 45000);
+    OK(tsdb_get_retention(db, s3, &lim));
+    CHECK(lim == 120000);
+    OK(tsdb_get_retention(db, sv1, &lim));
+    CHECK(lim == 120000);
+    OK(tsdb_close(db));
+
+    /* simulate torn 7-byte tail appended to RETENTION (power-cut mid-append) */
+    snprintf(retpath, sizeof retpath, "%s/RETENTION", dir);
+    int fd = open(retpath, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        uint8_t junk[7] = {1, 2, 3, 4, 5, 6, 7};
+        CHECK(write(fd, junk, sizeof junk) == (ssize_t)sizeof junk);
+        close(fd);
+    }
+    OK(tsdb_open(dir, &o, &db));
+    OK(tsdb_get_retention_default(db, &lim));
+    CHECK(lim == 120000);
+    OK(tsdb_get_retention(db, s0, &lim));
+    CHECK(lim == 0);
+    OK(tsdb_get_retention(db, s1, &lim));
+    CHECK(lim == 45000);
+    tsdb_sid s4;
+    OK(tsdb_series(db, "future2", &s4));
+    OK(tsdb_get_retention(db, s4, &lim));
+    CHECK(lim == 120000);
+
+    /* resetting all to 0 clears default and per-series overrides */
+    OK(tsdb_set_retention_all(db, 0));
+    OK(tsdb_get_retention_default(db, &lim));
+    CHECK(lim == 0);
+    OK(tsdb_get_retention(db, s1, &lim));
+    CHECK(lim == 0);
+    OK(tsdb_get_retention(db, s4, &lim));
+    CHECK(lim == 0);
+    OK(tsdb_get_retention(db, sv1, &lim));
+    CHECK(lim == 0);
+    OK(tsdb_close(db));
+    rm_rf(dir);
+    rm_rf(v1dir);
+    printf("  retention all (persistent default + volume inherit + torn tail) and multi: ok\n");
+}
+
 /* ------------------------------------------------ a drop does not wait for merges that start after it began */
 
 /* The first merge is held until rel1, a second one (should any start) until rel2; later ones pass. */
@@ -3928,6 +4054,7 @@ int main(int argc, char **argv)
     test_insert_nozstd(base);
     test_nz_stale_listing(base);
     test_solo_after_retention(base);
+    test_retention_all_and_multi(base);
     test_optimize_waits_for_solo(base);
     test_drop_stays_dropped(base);
     test_drop_vs_merge(base);

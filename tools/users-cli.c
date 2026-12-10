@@ -38,7 +38,7 @@ static int user_usage(void)
             "       tsdb user add|passwd|drop|alter|grant|revoke|list|whoami ... --server HOST:PORT --login NAME\n"
             "            [--login-password-file FILE]   (through a running tsdbd, as user NAME)\n"
             "\n"
-            "  RIGHTS    read, insert, delete, admin, write (insert and delete), comma-separated\n"
+            "  RIGHTS    read, insert, delete, admin, retention, create, write (insert and delete), comma-separated\n"
             "  SELECTOR  all, prefix:P, name:N or glob:G (* any bytes, ? one byte, \\ the next byte as is)\n"
             "  The password is read from FILE (its first line), else from TSDB_PASSWORD, else from the\n"
             "  terminal without echo; never from the command line. The login's password: FILE, else\n"
@@ -322,8 +322,8 @@ static int user_online(const char *server, const char *login, const char *login_
         size_t len;
         if (rights_parse(args[1], &rights) != 0 || !rights || sel_parse(args[2], &kind, &sel, &len) != 0 ||
             memchr(sel, 0, len)) {
-            fprintf(stderr, "tsdb: %s %s: rights are read, insert, delete, admin and write, comma-separated; a "
-                            "selector is all, prefix:P, name:N or glob:G\n", args[1], args[2]);
+            fprintf(stderr, "tsdb: %s %s: rights are read, insert, delete, admin, retention, create and write, "
+                            "comma-separated; a selector is all, prefix:P, name:N or glob:G\n", args[1], args[2]);
             tsdbc_close(c);
             return 1;
         }
@@ -466,7 +466,8 @@ int user_main(const char *dir, int argc, char **argv)
         const char *sel;
         size_t len;
         if (rights_parse(args[1], &rights) != 0 || !rights) {
-            fprintf(stderr, "tsdb: %s: rights are read, insert, delete, admin and write, comma-separated\n", args[1]);
+            fprintf(stderr, "tsdb: %s: rights are read, insert, delete, admin, retention, create and write, "
+                            "comma-separated\n", args[1]);
             ret = 1;
         } else if (sel_parse(args[2], &kind, &sel, &len) != 0) {
             fprintf(stderr, "tsdb: %s: a selector is all, prefix:P, name:N or glob:G\n", args[2]);
@@ -505,7 +506,7 @@ int user_main(const char *dir, int argc, char **argv)
                     fprintf(stderr, ": nothing revoked (grants on other selectors are revoked on their own)\n");
                     rc = 0, ret = 1;
                 } else if (!grant && rc == 0 && (had & R_ADMIN) && !(rights & R_ADMIN)) {
-                    fprintf(stderr, "tsdb: admin implies read, insert and delete: admin on ");
+                    fprintf(stderr, "tsdb: admin implies read, insert, delete, retention and create: admin on ");
                     print_sel(stderr, nk, norm, nl);
                     fprintf(stderr, " is revoked too; %s keeps ", name);
                     print_rights(stderr, now);

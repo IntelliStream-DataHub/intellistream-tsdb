@@ -35,7 +35,7 @@ static int uusage(void)
             "       tsdb cluster user list PEER [NAME]\n"
             "       tsdb cluster user import PEER DIR... [--from-node DIR] [--wait-ms MS]\n"
             "  each with --secret-file F (the cluster's secret). SELECTOR: all, prefix:P, name:N, glob:G; RIGHTS:\n"
-            "  read, insert, delete, admin, write, separated by commas. A change is answered once the group\n"
+            "  read, insert, delete, admin, retention, create, write, separated by commas. A change is answered once the group\n"
             "  committed it; members that had not applied it after --wait-ms (10000) are listed as lagging.\n"
             "  import reads the USERS of stopped servers' roots (DIR...) and puts the users that are the same in every\n"
             "  one (verifiers as they are: no password is needed); a user that differs between them stops the import\n"

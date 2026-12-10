@@ -13,18 +13,22 @@ package ai.intellistream.tsdb;
 public record Rights(int bits) {
     /** Reading the series' rows, aggregates and metadata. */
     public static final Rights READ = new Rights(1);
-    /** Inserting rows (and creating series the selector matches). */
+    /** Inserting rows into existing series matched by the selector. */
     public static final Rights INSERT = new Rights(2);
-    /** Deleting rows, replacing ranges and setting retention. */
+    /** Deleting rows and replacing ranges. */
     public static final Rights DELETE = new Rights(4);
     /** Managing the users and grants inside the selector. */
     public static final Rights ADMIN = new Rights(8);
-    /** Insert and delete. */
+    /** Setting retention limits on series matched by the selector. */
+    public static final Rights RETENTION = new Rights(16);
+    /** Creating new timeseries matched by the selector. */
+    public static final Rights CREATE = new Rights(32);
+    /** Insert and delete (does not include retention or create). */
     public static final Rights WRITE = new Rights(2 | 4);
     /** No right. */
     public static final Rights NONE = new Rights(0);
 
-    private static final String[] NAMES = {"read", "insert", "delete", "admin"};
+    private static final String[] NAMES = {"read", "insert", "delete", "admin", "retention", "create"};
 
     /**
      * Checks the bits.
@@ -86,7 +90,7 @@ public record Rights(int bits) {
                 b |= hex(t.charAt(2)) << 4 | hex(t.charAt(3));
             else
                 throw new IllegalArgumentException("rights \"" + s + "\": \"" + t
-                        + "\" is none of read, insert, delete, admin, write, none, 0xHH");
+                        + "\" is none of read, insert, delete, admin, retention, create, write, none, 0xHH");
         }
         return new Rights(b);
     }
@@ -103,7 +107,7 @@ public record Rights(int bits) {
         for (int i = 0; i < NAMES.length; i++)
             if ((bits & 1 << i) != 0)
                 sb.append(sb.length() > 0 ? "," : "").append(NAMES[i]);
-        int rest = bits & ~0xf;
+        int rest = bits & ~0x3f;
         if (rest != 0)
             sb.append(sb.length() > 0 ? "," : "").append(String.format("0x%02x", rest));
         return sb.length() > 0 ? sb.toString() : "none";

@@ -5869,9 +5869,24 @@ static void scen_replicate(void)
         if ((rc = tsdbc_insert_series(c, id[3], ts, val, 200)) != 0)
             die("insert of the slow series: %s", ers(rc));
         n[3] = 200;
-        /* RETENTION: a limit that keeps every row (the rows are from 1970) */
+        /* RETENTION: per-series, cluster-wide default (all), and multi on the leader; follower with --forward off answers MOVED */
         if ((rc = tsdbc_set_retention(c, id[0], 100LL * 366 * 86400000)) != 0)
             die("retention: %s", ers(rc));
+        {
+            tsdbc *cf = client((L + 1) % 3);
+            int64_t r100 = 100LL * 366 * 86400000, r99 = 99LL * 366 * 86400000, got = -1;
+            if ((rc = tsdbc_set_retention_all(cf, r100)) != TSDB_ERR_MOVED)
+                die("retention all via follower (--forward off): %s, want MOVED", ers(rc));
+            if ((rc = tsdbc_set_retention_all(c, r100)) != 0)
+                die("retention all on leader: %s", ers(rc));
+            if ((rc = tsdbc_set_retention_multi(c, id, 2, r99)) != 0)
+                die("retention multi on leader: %s", ers(rc));
+            if (tsdbc_get_retention(c, id[0], &got) != 0 || got != r99 ||
+                tsdbc_get_retention(c, id[1], &got) != 0 || got != r99 ||
+                tsdbc_get_retention(c, id[2], &got) != 0 || got != r100)
+                die("retention all/multi check failed (got %" PRId64 ")", got);
+            tsdbc_close(cf);
+        }
         char cls[PATH_MAX + 120];
         snprintf(cls, sizeof cls, "%s/n%d/v1/CLASSES", base, L);
         uint64_t t0 = now_ms();
@@ -6570,7 +6585,8 @@ static void scen_route(void)
     int L = server_of(v[0].leader), R = (L + 1) % 3, LL = server_of(v[1].leader);
     {
         tsdbc *r0 = login_on(0, "root", "root-pw");
-        if ((rc = tsdbc_grant(r0, "alice", TSDB_SEL_PREFIX, "plant.", TSDB_RIGHT_READ | TSDB_RIGHT_INSERT)) != 0)
+        if ((rc = tsdbc_grant(r0, "alice", TSDB_SEL_PREFIX, "plant.",
+                              TSDB_RIGHT_READ | TSDB_RIGHT_INSERT | TSDB_RIGHT_CREATE)) != 0)
             die("grant: %s", ers(rc));
         tsdbc_close(r0);
     }
@@ -7031,7 +7047,28 @@ static void scen_forward(void)
         die("alice's write in her grant through the replica: %s", ers(rc));
     if ((rc = tsdbc_insert_series(a, other, &tb, &vb, 1)) != TSDB_ERR_DENIED)
         die("alice's write outside her grant through the replica: %s, not DENIED", ers(rc));
+    /* alice has read,insert (NOT retention, NOT create): retention and series create through the replica must be DENIED */
+    if ((rc = tsdbc_set_retention(a, id, 60000)) != TSDB_ERR_DENIED ||
+        (rc = tsdbc_set_retention_multi(a, q3, 2, 60000)) != TSDB_ERR_DENIED ||
+        (rc = tsdbc_set_retention_all(a, 60000)) != TSDB_ERR_DENIED ||
+        (rc = tsdbc_series_at(a, "plant.nocreate", "east", &(tsdb_sid){0})) != TSDB_ERR_DENIED)
+        die("alice's retention/create without right through the replica: %s, not DENIED", ers(rc));
     tsdbc_close(a);
+    {
+        tsdbc *rr = login_retry(R, "root", "root-pw", 0);
+        int64_t r100 = 100LL * 366 * 86400000, r99 = 99LL * 366 * 86400000, got = -1;
+        if ((rc = tsdbc_set_retention_all(rr, r100)) != 0)
+            die("root retention all through replica: %s", ers(rc));
+        if ((rc = tsdbc_set_retention_multi(rr, q3, 2, r99)) != 0)
+            die("root retention multi through replica: %s", ers(rc));
+        if (tsdbc_get_retention(rr, id, &got) != 0 || got != r99 ||
+            tsdbc_get_retention(rr, pid, &got) != 0 || got != r99 ||
+            tsdbc_get_retention(rr, other, &got) != 0 || got != r100)
+            die("forwarded retention all/multi check failed (got %" PRId64 ")", got);
+        if ((rc = tsdbc_set_retention_all(rr, 0)) != 0)
+            die("root retention all reset through replica: %s", ers(rc));
+        tsdbc_close(rr);
+    }
     if (fw_has(L, id, tb) != 1 || fw_has(L, other, tb) != 0)
         die("after alice's writes through the replica the leader holds %d row(s) in her grant and %d outside it",
             fw_has(L, id, tb), fw_has(L, other, tb));
@@ -7396,7 +7433,8 @@ static void fwdseries_run(int strict)
         O = 3 - L - R; /* the member without a copy */
     {
         tsdbc *r0 = login_on(0, "root", "root-pw");
-        if ((rc = tsdbc_grant(r0, "alice", TSDB_SEL_PREFIX, "plant.", TSDB_RIGHT_READ | TSDB_RIGHT_INSERT)) != 0)
+        if ((rc = tsdbc_grant(r0, "alice", TSDB_SEL_PREFIX, "plant.",
+                              TSDB_RIGHT_READ | TSDB_RIGHT_INSERT | TSDB_RIGHT_CREATE)) != 0)
             die("grant: %s", ers(rc));
         tsdbc_close(r0);
     }
@@ -23491,7 +23529,7 @@ static void scen_transferhold(void)
     scenario("transferhold");
     for (int i = 0; i < 3; i++)
         envs[i] = "drop_fence_file=1";
-    init_transfer_wait_ms = 500;
+    init_transfer_wait_ms = 800;
     struct tr_run x;
     tr_setup(&x);
     init_transfer_wait_ms = 0;
@@ -23517,7 +23555,7 @@ static void scen_transferhold(void)
     if (pthread_create(&th, NULL, tr_transfer_thread, &ta) != 0)
         die("pthread_create");
     await_log_count(L, ": READY at", ready0 + 1, 10000);
-    usleep(1200000);
+    usleep(1500000);
     for (int i = 0; i < 3; i++)
         state_flag(i, "dropfence", 0);
     pthread_join(th, NULL);
@@ -23531,7 +23569,7 @@ static void scen_transferhold(void)
     uint64_t blind = tr_count(L, CL_TR_BLIND), cuts = 0;
     for (int i = 0; i < 3; i++)
         cuts += tr_count(i, CL_TR_CUTS);
-    printf("  a transfer whose fence was held 1200 ms: %" PRIu64 " ms (%s); admitted blind %" PRIu64 ", cuts %" PRIu64
+    printf("  a transfer whose fence was held 1500 ms: %" PRIu64 " ms (%s); admitted blind %" PRIu64 ", cuts %" PRIu64
            "\n", took, ta.why, blind, cuts);
     if (blind || cuts)
         die("transferhold: server %d admitted %" PRIu64 " records blind, %" PRIu64 " cuts on the members", L, blind, cuts);
@@ -23541,6 +23579,7 @@ static void scen_transferhold(void)
     int L2 = server_of(a.leader), T2 = 0, B2 = 3 - L2 - T2; /* T2 = server 0 (Raft leader), B2 = the other non-leader */
     if (L2 == 0)
         T2 = 1, B2 = 2;
+    await_isr(L2, "tv", 3, 30000, "new leader sees every replica in the ISR before the slow-bystander transfer");
     int props0 = 0, whole0 = 0;
     for (int i = 0; i < 3; i++)
         props0 += log_count(i, " fenced members answered"), whole0 += log_count(i, " (3 of 3 fenced members answered");
@@ -38196,11 +38235,22 @@ static void scen_diskfill(void)
     {
         tsdbc *cs0 = client(0);
         char *stxt = NULL;
-        if (tsdbc_status(cs0, &stxt) != 0 || !stxt)
-            die("diskfill: tsdbc_status on node 0 failed");
-        if (!strstr(stxt, "health.disk_filling.") || !strstr(stxt, "cluster.disks.nvme.size_bytes=") ||
-            !strstr(stxt, "cluster.disks.nvme.young_bytes="))
-            die("diskfill: STATUS missing health.disk_filling or cluster.disks.nvme.* at 76%%:\n%s", stxt);
+        bool ok_status = false;
+        /* Heartbeat disk_hb_build() reads TSDB_DISK_USAGE_FILE immediately (250 ms), whereas STATUS reads
+         * G.disks[].usage_fill_flags refreshed by disk_usage_sample_one() on the 1 s sampler tick: poll until ready. */
+        for (uint64_t ts0 = now_ms(); now_ms() - ts0 < 5000; usleep(100000)) {
+            free(stxt);
+            stxt = NULL;
+            if (tsdbc_status(cs0, &stxt) != 0 || !stxt)
+                die("diskfill: tsdbc_status on node 0 failed");
+            if (strstr(stxt, "health.disk_filling.") && strstr(stxt, "cluster.disks.nvme.size_bytes=") &&
+                strstr(stxt, "cluster.disks.nvme.young_bytes=")) {
+                ok_status = true;
+                break;
+            }
+        }
+        if (!ok_status)
+            die("diskfill: STATUS missing health.disk_filling or cluster.disks.nvme.* at 76%%:\n%s", stxt ? stxt : "");
         free(stxt);
         tsdbc_close(cs0);
 

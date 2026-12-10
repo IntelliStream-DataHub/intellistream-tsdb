@@ -100,6 +100,10 @@ pub(crate) const MULTI_PER_END: u8 = 2;
 pub(crate) const MULTI_PER_INTERVAL: u8 = 4;
 pub(crate) const MULTI_TRIM_LO: u8 = 8;
 pub(crate) const MULTI_TRIM_HI: u8 = 16;
+/// Max series in one SET_RETENTION_MULTI (`TSDB_RETENTION_MULTI_MAX`).
+pub(crate) const RETENTION_MULTI_MAX: usize = 65536;
+/// Volume sentinel meaning all volumes (`TSDB_VOL_ANY`).
+pub(crate) const VOL_ANY: u32 = 0xffff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -146,6 +150,8 @@ pub(crate) enum Op {
     StatsTenants = 47,
     Topology = 48,
     Status = 49,
+    SetRetentionAll = 51,
+    SetRetentionMulti = 52,
 }
 
 /// Builds one request frame in a reusable buffer.

@@ -6620,14 +6620,24 @@ static void case_class_fresh(void)
     CHECK(one);
     CHECK_EQ(eng_set_retention(ld, 1, 30 * DAY_MS), 0);
     CHECK_EQ(eng_set_retention(ld, 1, 60 * DAY_MS), 0);
+    CHECK_EQ(eng_set_retention_all(ld, 90 * DAY_MS), 0);
+    uint32_t fut = 0;
+    CHECK_EQ(eng_series(ld, "ret_future_rep", TSDB_FLOAT32, &fut), 0);
+    CHECK_EQ(eng_set_retention(ld, 1, 15 * DAY_MS), 0);
     xp_step(&x, "L1e: decided and flushed");
     int c[3];
     for (int k = 0; k < 3; k++)
         CHECK(eng_series_class(ld, id[k], &c[k]) == 0 && c[k] > 0);
+    CHECK_EQ(eng_retention(x.rep, fut), 90 * DAY_MS);
+    CHECK_EQ(eng_retention(x.rep, 0), 90 * DAY_MS);
+    CHECK_EQ(eng_retention(x.rep, 1), 15 * DAY_MS);
     CHECK_EQ(mt_flush(x.rep), 0);
     CHECK_EQ(replica_floor_saved(x.rep, replica_applied_end(x.rep)), 0);
     xp_reopen(&x, rd, replica_applied_end(x.rep));
     CHECK(x.rep && eng_check(x.rep) == 0);
+    CHECK_EQ(eng_retention(x.rep, fut), 90 * DAY_MS);
+    CHECK_EQ(eng_retention(x.rep, 0), 90 * DAY_MS);
+    CHECK_EQ(eng_retention(x.rep, 1), 15 * DAY_MS);
     for (int k = 0; k < 3; k++) {
         int cr = -1;
         uint32_t rid;

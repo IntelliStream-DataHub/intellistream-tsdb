@@ -280,6 +280,10 @@
  *               and DENIED for a tenant they name. A tenant named but not in the list is NOTFOUND to whoever may see
  *               it, DENIED to anyone else. Whole-request statuses:
  *               INVALID (a bad request, or the server runs with --no-stats), STOPPED (after a CANCEL).
+ *   SET_RETENTION_ALL (51) i64 limit_ms, u32 volume (0 or TSDB_VOL_ANY = all volumes), u32 0 -> (nothing)
+ *               Requires TSDB_RIGHT_RETENTION on `all`. Sets persistent default retention for existing + future series.
+ *   SET_RETENTION_MULTI (52) u32 count (1..TSDB_RETENTION_MULTI_MAX), u32 0, i64 limit_ms, count x u64 series_id -> (nothing)
+ *               Requires TSDB_RIGHT_RETENTION on every listed series.
  */
 #ifndef TSDB_PROTOCOL_H
 #define TSDB_PROTOCOL_H
@@ -339,7 +343,9 @@
     X(STATS_TENANTS, 47, stats_tenants)                    \
     X(TOPOLOGY, 48, topology)                              \
     X(STATUS, 49, status)                                  \
-    X(RDMA_UPGRADE, 50, rdma_upgrade)
+    X(RDMA_UPGRADE, 50, rdma_upgrade)                      \
+    X(SET_RETENTION_ALL, 51, set_retention_all)            \
+    X(SET_RETENTION_MULTI, 52, set_retention_multi)
 
 #define TSDB_OP_ENUM_(name, num, metric) TSDB_OP_##name = num,
 enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
@@ -357,7 +363,15 @@ enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
 #define TSDB_SCRAM_SHA256_PLUS "SCRAM-SHA-256-PLUS"
 #define TSDB_USER_SUPERUSER 1      /* user flags */
 enum { TSDB_SEL_ALL = 0, TSDB_SEL_PREFIX = 1, TSDB_SEL_NAME = 2, TSDB_SEL_GLOB = 3 };
-enum { TSDB_RIGHT_READ = 1, TSDB_RIGHT_INSERT = 2, TSDB_RIGHT_DELETE = 4, TSDB_RIGHT_ADMIN = 8 };
+enum {
+    TSDB_RIGHT_READ = 1,
+    TSDB_RIGHT_INSERT = 2,
+    TSDB_RIGHT_DELETE = 4,
+    TSDB_RIGHT_ADMIN = 8,
+    TSDB_RIGHT_RETENTION = 16,
+    TSDB_RIGHT_CREATE = 32
+};
+#define TSDB_RETENTION_MULTI_MAX 65536u
 
 /* Version 13: the HA bodies. Reasons a volume is not available (ha.md 15.2; 0: none given). Never renumbered:
  * clients log them and metrics label by them. */

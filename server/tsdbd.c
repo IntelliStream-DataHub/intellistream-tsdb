@@ -1583,6 +1583,8 @@ static const char *req_op_name(uint8_t op)
     case TSDB_OP_QUERY_MULTI: return "QUERY_MULTI";
     case TSDB_OP_REPLACE_RANGE: return "REPLACE";
     case TSDB_OP_SET_RETENTION: return "RETENTION";
+    case TSDB_OP_SET_RETENTION_ALL: return "RETENTION_ALL";
+    case TSDB_OP_SET_RETENTION_MULTI: return "RETENTION_MULTI";
     }
     switch (tn_group(op)) {
     case TN_REQ_INSERT: return "INSERT";
@@ -1622,7 +1624,8 @@ static int tn_group(uint8_t op)
     case TSDB_OP_QUERY_BOUNDS: case TSDB_OP_QUERY_TWA: case TSDB_OP_QUERY_MULTI: case TSDB_OP_QUERY_LATEST:
         return TN_REQ_QUERY;
     case TSDB_OP_INSERT: case TSDB_OP_INSERT_VALUES: return TN_REQ_INSERT;
-    case TSDB_OP_DELETE_RANGE: case TSDB_OP_REPLACE_RANGE: case TSDB_OP_SET_RETENTION: return TN_REQ_DELETE;
+    case TSDB_OP_DELETE_RANGE: case TSDB_OP_REPLACE_RANGE: case TSDB_OP_SET_RETENTION:
+    case TSDB_OP_SET_RETENTION_ALL: case TSDB_OP_SET_RETENTION_MULTI: return TN_REQ_DELETE;
     case TSDB_OP_USER_CREATE: case TSDB_OP_USER_DROP: case TSDB_OP_USER_ALTER: case TSDB_OP_USER_PASSWORD:
     case TSDB_OP_GRANT: case TSDB_OP_REVOKE: case TSDB_OP_USER_LIST: case TSDB_OP_FLUSH: case TSDB_OP_OPTIMIZE:
         return TN_REQ_ADMIN;
@@ -3170,6 +3173,13 @@ static int list_emit(void *ctx, bool last, uint32_t n, const uint8_t *e, size_t 
 /* The volume a request names by one series id (a name, many ids or no series: TSDB_VOL_ANY), for UNAVAILABLE. */
 static uint16_t req_volume(uint8_t op, const uint8_t *p, size_t len)
 {
+    if (op == TSDB_OP_SET_RETENTION_ALL && len == 16) {
+        uint32_t v;
+        memcpy(&v, p + 8, 4);
+        if (v > 0 && v < TSDB_VOL_ANY)
+            return (uint16_t)v;
+        return TSDB_VOL_ANY;
+    }
     const auth_op *e = &auth_ops[op];
     size_t at = e->where == W_ID0 ? 0 : e->where == W_ID8 ? 8 : (size_t)-1;
     tsdb_sid id;
@@ -3193,7 +3203,7 @@ static uint16_t path_volume(const char *path)
 /* Writes to a cluster volume held here as a replica or not open yet are refused (FENCED / RECOVERING) whether the
  * series is known here or not: a replica's dictionary lags the leader's, and an id it does not know yet must not
  * answer INVALID. The first such volume is named in the UNAVAILABLE body. */
-static int cvol_refuse_ids(const tsdb_sid *ids, size_t n)
+static int cvol_refuse_ids_ex(const tsdb_sid *ids, size_t n, bool check_full, bool check_isr)
 {
     if (!cvol_active())
         return 0;
@@ -3218,7 +3228,11 @@ static int cvol_refuse_ids(const tsdb_sid *ids, size_t n)
             unav_vol = (uint16_t)last;
             return TSDB_ERR_UNAVAILABLE;
         }
-        if (repld_full(last) && !repld_full_after_admit()) {
+        if (check_isr && repld_isr_short(last)) {
+            unav_vol = (uint16_t)last;
+            return TSDB_ERR_UNAVAILABLE;
+        }
+        if (check_full && repld_full(last) && !repld_full_after_admit()) {
             unav_full = true;
             repld_note_full_refusal(last);
             unav_vol = (uint16_t)last;
@@ -3229,6 +3243,8 @@ static int cvol_refuse_ids(const tsdb_sid *ids, size_t n)
     }
     return 0;
 }
+
+static int cvol_refuse_ids(const tsdb_sid *ids, size_t n) { return cvol_refuse_ids_ex(ids, n, true, false); }
 
 /* Planted mutant fullafteradmit: refuses a multi-series write AFTER the engine already appended and committed it. */
 static int cvol_full_after_admit_ids(const tsdb_sid *ids, size_t n)
@@ -3396,9 +3412,10 @@ static bool req_writes(uint8_t op, const uint8_t *p, size_t len)
     const auth_op *e = &auth_ops[op];
     if (e->create_at && len >= e->create_at && p[e->create_at - 1] && fwdx_mutant != FWM_CREATEREAD)
         return true;
-    return !(e->need & NEED_ANY) && (e->need & R_WRITE);
+    return !(e->need & NEED_ANY) && (e->need & R_MUTATE);
 }
 static int fwd_entry(req *r, uint32_t v);
+static int fwd_sync_status(conn *c, req *r, uint32_t v, uint8_t op, const uint8_t *payload, size_t len);
 static atomic_int fwd_inflight; /* forwards this entry node is running (STATUS fwd.inflight) */
 static __thread const struct cluster_copy *rt_cp;
 static __thread unsigned long rt_builds;
@@ -3968,7 +3985,7 @@ static void handle_in(req *r)
         return;
     }
     unav_vol = req_volume(r->op, p, len);
-    unav_write = !(auth_ops[r->op].need & NEED_ANY) && (auth_ops[r->op].need & R_WRITE);
+    unav_write = !(auth_ops[r->op].need & NEED_ANY) && (auth_ops[r->op].need & R_MUTATE);
     unav_full = false;
     if (test_route_moved && unav_vol != TSDB_VOL_ANY && unav_write && cvol_active() &&
         (cvol_why(unav_vol) >= 0 || (test_route_moved == 2 && (r->op == TSDB_OP_INSERT || r->op == TSDB_OP_INSERT_VALUES)))) {
@@ -4007,7 +4024,7 @@ static void handle_in(req *r)
     }
     if (unav_vol != TSDB_VOL_ANY && cvol_active() && !(fwd_owner && fwdx_mutant == FWM_NOLEASE)) {
         uint64_t gen = cluster_lease_gen();
-        bool lease = cluster_lease_valid(), led = false, rd = !(auth_ops[r->op].need & R_WRITE);
+        bool lease = cluster_lease_valid(), led = false, rd = !(auth_ops[r->op].need & R_MUTATE);
         /* the leadership before cvol_why judges it: a deposal in between changes it, and the read is refused */
         uint64_t tok = lease && rd ? lguard_tok(unav_vol, NULL, 0, &led) : 0;
         int cw = cvol_why(unav_vol);
@@ -4029,7 +4046,7 @@ static void handle_in(req *r)
             read_stall();
         }
     }
-    if (test_cold && unav_vol != TSDB_VOL_ANY && cvol_active() && !(auth_ops[r->op].need & R_WRITE)) {
+    if (test_cold && unav_vol != TSDB_VOL_ANY && cvol_active() && !(auth_ops[r->op].need & R_MUTATE)) {
         struct cold_hook h; /* tests: a settled read of an EC volume (TSDBD_TEST_COLD; r8n's read path replaces it) */
         struct margins m;
         cold_hook_read(&h);
@@ -4061,7 +4078,7 @@ static void handle_in(req *r)
         if ((r->op == TSDB_OP_INSERT || r->op == TSDB_OP_INSERT_VALUES || r->op == TSDB_OP_REPLACE_RANGE) &&
             len >= 4)
             memcpy(&nrows, p, 4);
-        bool is_write = (!(auth_ops[r->op].need & NEED_ANY) && (auth_ops[r->op].need & R_WRITE)) ||
+        bool is_write = (!(auth_ops[r->op].need & NEED_ANY) && (auth_ops[r->op].need & R_MUTATE)) ||
                         (r->op == TSDB_OP_SERIES && len >= 1 && p[0] != 0) ||
                         (r->op == TSDB_OP_STATE && len >= 9 && p[8] != 0) || r->op == TSDB_OP_COMMIT ||
                         r->op == TSDB_OP_FLUSH || r->op == TSDB_OP_OPTIMIZE || auth_ops[r->op].who == P_ADMIN;
@@ -4655,6 +4672,90 @@ static void handle_op(req *r)
         memcpy(&s, p, 8);
         memcpy(&limit, p + 8, 8);
         rc = tsdb_set_retention(db, s, limit);
+        break;
+    }
+    case TSDB_OP_SET_RETENTION_ALL: {
+        int64_t limit;
+        uint32_t vol, flags;
+        if (len != 16) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        memcpy(&limit, p, 8);
+        memcpy(&vol, p + 8, 4);
+        memcpy(&flags, p + 12, 4);
+        if (limit < 0 || flags != 0 || vol > TSDB_VOL_ANY) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        if (!cvol_active()) {
+            if (vol != 0 && vol != TSDB_VOL_ANY) {
+                rc = tsdb_set_retention_all_vol(db, vol, limit);
+            } else {
+                rc = tsdb_set_retention_all(db, limit);
+            }
+            break;
+        }
+        if (vol != 0 && vol != TSDB_VOL_ANY) {
+            rc = tsdb_set_retention_all_vol(db, vol, limit);
+            break;
+        }
+        if (fwd_owner) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        const struct cluster_copy *cp = route_copy();
+        if (!cp) {
+            rc = TSDB_ERR_UNAVAILABLE;
+            break;
+        }
+        for (uint32_t i = 0; i < cp->nvolumes && rc == 0; i++) {
+            uint32_t v = cp->volumes[i].number;
+            if (v == 0 || v >= TSDB_VOL_ANY)
+                continue;
+            uint32_t owner = 0;
+            if (!route_away(v, false, &owner)) {
+                if (cvol_why(v) >= 0 || repld_isr_short(v)) {
+                    unav_vol = (uint16_t)v;
+                    rc = TSDB_ERR_UNAVAILABLE;
+                } else {
+                    rc = tsdb_set_retention_all_vol(db, v, limit);
+                }
+            } else {
+                uint8_t sub[16];
+                uint32_t z = 0;
+                memcpy(sub, &limit, 8);
+                memcpy(sub + 8, &v, 4);
+                memcpy(sub + 12, &z, 4);
+                rc = fwd_sync_status(c, r, v, TSDB_OP_SET_RETENTION_ALL, sub, sizeof sub);
+                if (rc == TSDB_ERR_UNAVAILABLE)
+                    unav_vol = (uint16_t)v;
+            }
+        }
+        break;
+    }
+    case TSDB_OP_SET_RETENTION_MULTI: {
+        uint32_t n = 0, flags = 0;
+        int64_t limit = 0;
+        if (len < 16) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        memcpy(&n, p, 4);
+        memcpy(&flags, p + 4, 4);
+        memcpy(&limit, p + 8, 8);
+        if (n == 0 || n > TSDB_RETENTION_MULTI_MAX || flags != 0 || limit < 0 || len != 16 + (size_t)n * 8) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        const tsdb_sid *ids = (const tsdb_sid *)(const void *)(p + 16); /* 8-aligned in req payload */
+        if ((rc = route_ids(c, ids, n, false)) != 0)
+            break;
+        if ((rc = cvol_refuse_ids_ex(ids, n, false, true)) != 0)
+            break;
+        if ((rc = auth_ids(&c->auth, ids, n, R_RETENTION)) != 0)
+            break;
+        rc = tsdb_set_retention_multi(db, ids, n, limit);
         break;
     }
     case TSDB_OP_GET_RETENTION: {
@@ -5872,7 +5973,7 @@ static int fwd_entry(req *r, uint32_t v)
     fwdr_env_encode(env, &e);
     if (fwd_knob("badenv"))
         env[0] ^= 0xff; /* another magic */
-    bool rd = !(auth_ops[r->op].need & R_WRITE);
+    bool rd = !(auth_ops[r->op].need & R_MUTATE);
     if (fwd_knob("opkind"))
         rd = !rd; /* as a flipped op would arrive: the owner must refuse it on this link */
     uint32_t c0 = fwd_credit0(f);
@@ -5923,6 +6024,65 @@ static int fwd_entry(req *r, uint32_t v)
         fwd_close_client(c);
     }
     return 1;
+}
+
+static bool fe_sink_relay(void *arg, const uint8_t *p, size_t n)
+{
+    (void)arg;
+    (void)p;
+    (void)n;
+    return true;
+}
+
+/* Synchronous status-only forward for multi-volume server fan-out (SET_RETENTION_ALL). */
+static int fwd_sync_status(conn *c, req *r, uint32_t v, uint8_t op, const uint8_t *payload, size_t len)
+{
+    struct fwd *f = fwd_cluster();
+    const struct cluster_copy *cp = route_copy();
+    uint32_t node = 0;
+    uint64_t epoch = 0;
+    if (fwd_off || !f || !fwd_tab || cluster_copy_vol_owner(cp, v, &node, &epoch, NULL, 0) != 1 ||
+        epoch >= META_EPOCH_LIMIT || auth_is_ext(&c->auth))
+        return TSDB_ERR_UNAVAILABLE;
+    size_t n = FWDR_ENV + FWDR_INNER + len;
+    if (n > FWD_MSG_MAX)
+        return TSDB_ERR_INVALID;
+    uint8_t env[FWDR_ENV + FWDR_INNER];
+    uint32_t uid = auth_uid(&c->auth);
+    struct fwdr_env e = {.epoch = (uint32_t)epoch, .hops = 1, .flags = uid ? FWDR_F_USER : 0,
+                         .origin = cp->self, .uid = uid, .proto = atomic_load(&c->proto),
+                         .vol = (uint16_t)v, .users_applied = auth_users_applied(), .id = r->id, .op = op};
+    fwdr_env_encode(env, &e);
+    bool rd = !(auth_ops[op].need & R_MUTATE);
+    uint32_t c0 = fwd_credit0(f);
+    struct fwdr_req q = {.peer = node, .kind = rd ? PL_KIND_FWDQ : PL_KIND_FWD, .msg = env, .n = sizeof env,
+                         .payload = payload, .payload_len = len, .credit_batch = c0 >= 2 ? c0 / 2 : 1,
+                         .frame_id = atomic_fetch_add(&fwd_seq, 1) + 1,
+                         .arrival_ns = r->t_arr,
+                         .max_age_ms = fwd_max_age_ms, .wait_ms = fwd_wait_ms, .reply_ms = fwd_reply_ms};
+    struct fwd_ectx x = {c, f};
+    struct fwdr_ops o = {.arg = &x, .now_ns = fe_now, .sleep_ms = fe_sleep, .waits = fe_waits,
+                         .stall = test_fwd_stall ? fe_stall : NULL, .client_gone = fe_gone, .send = fe_send,
+                         .sendv = fe_sendv, .cancel = fe_cancel, .credit = fe_credit, .relay = fe_sink_relay};
+    struct fwdr_tail tl;
+    uint64_t hop = 0;
+    atomic_fetch_add(&fwd_inflight, 1);
+    int res = fwdr_run(&o, fwd_tab, &q, &tl, &hop);
+    atomic_fetch_sub(&fwd_inflight, 1);
+    switch (res) {
+    case FWDR_DONE:
+        fwd_peer_note(node, n, hop);
+        if (tl.flags & FWDR_T_CLOSE)
+            return TSDB_ERR_INDETERMINATE;
+        return FWDR_T_STATUS_OF(tl.flags);
+    case FWDR_OLD:
+    case FWDR_UNREACH:
+        return TSDB_ERR_UNAVAILABLE;
+    case FWDR_GONE:
+        return TSDB_ERR_STOPPED;
+    default:
+        return TSDB_ERR_INDETERMINATE;
+    }
 }
 
 /* ---- the owner */
@@ -6058,7 +6218,7 @@ static void fwd_reject_full(const struct fwd_ev *ev)
     struct fwdr_env e;
     if (!f || fwdr_env_decode(ev->p, ev->n, &e) != 0)
         return;
-    if (((auth_ops[e.op].need & R_WRITE) != 0) != (ev->kind == PL_KIND_FWD) && fwdx_mutant != FWM_OPKIND &&
+    if (((auth_ops[e.op].need & R_MUTATE) != 0) != (ev->kind == PL_KIND_FWD) && fwdx_mutant != FWM_OPKIND &&
         !(fwdx_mutant == FWM_OPKINDREAD && ev->kind == PL_KIND_FWD)) {
         fwd_refuse(f, &ev->from);
         return;
@@ -6197,7 +6357,7 @@ static void fwd_serve(struct fjob *j)
         atomic_store(&pc.closing, true); /* not ours to read: the entry node closes its client's connection */
         goto done;
     }
-    if (((auth_ops[e.op].need & R_WRITE) != 0) != (j->kind == PL_KIND_FWD) && fwdx_mutant != FWM_OPKIND &&
+    if (((auth_ops[e.op].need & R_MUTATE) != 0) != (j->kind == PL_KIND_FWD) && fwdx_mutant != FWM_OPKIND &&
         !(fwdx_mutant == FWM_OPKINDREAD && j->kind == PL_KIND_FWD)) {
         /* a write on the read link or a read on the write link: the entry chose the kind by the op (fwd_entry), so
          * the op or the kind is not what it sent (the link's frame check is off by default). Neither is trusted:
