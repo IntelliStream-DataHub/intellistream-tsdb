@@ -174,6 +174,16 @@ make integration-tests    # tsdbd + CLI + C/Rust/Python/Java clients end to end,
                           # make integration-mutants (mutate.py: 23 planted bugs, ~40 min, CI weekly) checks it has teeth;
                           # run.py --auth off,on (default both): matrix and cli also as users with grants, cross-tenant reads fail;
                           # make integration-selftest tests the harness itself (seconds)
+make crash-tools          # build/log-writes-replay, build/crash-workload, build/libnofsync.so (tests/crash/; build as user
+                          # before running sudo make test-crash-block / test-crash-vm so build/ stays user-owned; unit test
+                          # test_log_writes_replay runs in make test)
+make test-crash-block     # kernel block-layer crash suite (outside make test; requires root, dmsetup, losetup, dm_log_writes,
+                          # dm_flakey, mkfs.ext4, mkfs.xfs): dm-log-writes replay (ext4/XFS, uring/epoll, strict + volatile
+                          # reorder/tear + libnofsync mutant) and dm-flakey (error_writes + drop_writes); CRASH_BLOCK_ARGS=
+make test-crash-vm        # QEMU/KVM VM hard power-cut suite (outside make test; requires /dev/kvm, qemu-system-x86_64 or
+                          # /usr/libexec/qemu-kvm, readable /boot/vmlinuz-*): single-VM (ext4/XFS, uring/epoll) + 3-VM Raft
+                          # cluster rolling & simultaneous blackout cuts; pass CRASH_VM_ARGS="--host-dm-log-writes" as root
+                          # for host dm-log-writes volatile-cache rollback + libnofsync mutant
 ```
 
 Requirements: C11 (gnu11), pthreads, libzstd, liburing (server only; not with `NO_URING=1`), rdma-core's headers
