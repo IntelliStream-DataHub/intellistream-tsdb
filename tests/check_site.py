@@ -24,8 +24,10 @@ What it checks, with the Python standard library only:
 - Every number in a benchmark chart's table (<td data-v>) appears in the results file the table names
   (data-source), so a chart cannot show a number the published results do not have.
 - The scripts in site/assets have no syntax errors (node --check, when node is installed).
-- In a browser, when one is installed: the language tabs work and remember the choice (headless Chromium), and
-  real pointer clicks reach the tabs and the sidebar links in Firefox (tests/firefox-clicks.mjs, WebDriver BiDi).
+- In a browser, when one is installed: the language tabs work and remember the choice (headless Chromium), the
+  multi-version Pages build (tools/build-pages.py) and top-nav version dropdown + archived-version banner work
+  (headless Chromium), and real pointer clicks reach the tabs and the sidebar links in Firefox (tests/firefox-clicks.mjs,
+  WebDriver BiDi).
 - The README's benchmark charts (docs/img/bench-*.svg) are exactly what tools/readme-charts.py draws from
   tools/readme-charts.json, and every number in that file appears in BENCHMARKS.md's summary or memory tables.
 """
@@ -544,6 +546,157 @@ def check_readme_charts():
             errors.append(f"tools/readme-charts.json: {n!r} is not in BENCHMARKS.md's summary or memory tables")
 
 
+def check_versions():
+    """Verify tools/build-pages.py generates valid versioned docs and the top-nav version dropdown works."""
+    import json
+    import tempfile
+
+    builder = os.path.join(ROOT, "tools", "build-pages.py")
+    if not os.path.isfile(builder):
+        errors.append("tools/build-pages.py: missing")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="tsdb-pages-check-") as out_dir:
+        r = subprocess.run([sys.executable, builder, "--out", out_dir, "--cache-bust", "testchk"],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            errors.append(f"tools/build-pages.py: failed: {r.stderr.strip() or r.stdout.strip()}")
+            return
+
+        vj = os.path.join(out_dir, "versions.json")
+        if not os.path.isfile(vj):
+            errors.append("tools/build-pages.py: versions.json not generated")
+            return
+        with open(vj, encoding="utf-8") as f:
+            manifest = json.load(f)
+        versions = manifest.get("versions") or []
+        if not versions:
+            errors.append("tools/build-pages.py: versions.json has no versions")
+            return
+
+        # Verify every archived version directory and every listed doc page exists on disk
+        for v in versions:
+            vroot = os.path.join(out_dir, v["path"]) if v["path"] else out_dir
+            for p in v.get("pages", []):
+                fpath = os.path.join(vroot, "docs", p)
+                if not os.path.isfile(fpath):
+                    errors.append(f"build-pages: missing {v['id']} doc page {p}")
+            if v["path"]:
+                idx = os.path.join(vroot, "docs", "index.html")
+                if os.path.isfile(idx):
+                    raw = open(idx, encoding="utf-8").read()
+                    if f'data-tsdb-ver="{v["id"]}"' not in raw or 'assets/versions.js?v=testchk-' not in raw:
+                        errors.append(f"build-pages: {v['id']}/docs/index.html missing injected version switcher")
+
+        # Test the live dropdown and banner in headless Chromium when available
+        chrome = find_chrome()
+        if not chrome:
+            print("check_site: no headless Chromium, the version dropdown is not tried in a browser")
+            return
+
+        probe_js = """<script>
+window.addEventListener("load", function () { setTimeout(function () {
+    var btn = document.getElementById("verBtn");
+    var menu = document.getElementById("verMenu");
+    var out = [];
+    if (!btn || !menu) { out.push("MISSING"); }
+    else {
+        out.push("label=" + btn.textContent.trim());
+        out.push("closed=" + (menu.hidden && btn.getAttribute("aria-expanded") === "false"));
+        btn.click();
+        out.push("opened=" + (!menu.hidden && btn.getAttribute("aria-expanded") === "true"));
+        var items = menu.querySelectorAll("a.ver-item");
+        out.push("count=" + items.length);
+        for (var i = 0; i < items.length; i++) {
+            out.push("item:" + items[i].querySelector("span").textContent.trim() + "=" + items[i].getAttribute("href"));
+        }
+        var ban = document.querySelector(".ver-banner");
+        out.push("banner=" + (ban ? ban.querySelector("a").getAttribute("href") : "none"));
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        out.push("esc_closed=" + (menu.hidden && btn.getAttribute("aria-expanded") === "false"));
+    }
+    var pre = document.createElement("pre");
+    pre.id = "verprobe";
+    pre.textContent = out.join("\\n");
+    document.body.appendChild(pre);
+}, 50); });
+</script>"""
+
+        def probe_ver(rel_path):
+            full = os.path.join(out_dir, rel_path)
+            if not os.path.isfile(full):
+                errors.append(f"version probe: missing file {rel_path}")
+                return None
+            raw = open(full, encoding="utf-8").read()
+            # Inject in place inside the throwaway temp out_dir so location.pathname keeps the real
+            # page filename (needed by detectCurrentDocPage() in site/assets/versions.js).
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(raw.replace("</body>", probe_js + "</body>"))
+            try:
+                with tempfile.TemporaryDirectory(prefix="tsdb-ver-prof-") as prof:
+                    pr = subprocess.run(
+                        [chrome, "--headless", "--no-sandbox", "--disable-gpu",
+                         "--user-data-dir=" + prof, "--virtual-time-budget=3000",
+                         "--dump-dom", "file://" + full],
+                        capture_output=True, text=True, timeout=60,
+                    )
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            finally:
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(raw)
+            m = re.search(r'<pre id="verprobe">(.*?)</pre>', pr.stdout, re.S)
+            return html.unescape(m.group(1)) if m else None
+
+        res_mon = probe_ver("docs/monitoring.html")
+        if res_mon is None:
+            print(f"check_site: {chrome} did not run the version probe, the version dropdown is not tried in a browser")
+            return
+        if "MISSING" in res_mon or "closed=true" not in res_mon or "opened=true" not in res_mon or "esc_closed=true" not in res_mon:
+            errors.append(f"version dropdown probe failed on docs/monitoring.html: {res_mon}")
+
+        root_entry = next((v for v in versions if (v.get("path") or "") == ""), versions[0])
+        latest_entry = next((v for v in versions if v["id"] == manifest.get("latest")), versions[0])
+        latest_pages = set(latest_entry.get("pages") or [])
+
+        # Verify positive page preservation on a version that DOES have monitoring.html, and
+        # verify the dev banner when root != latest.
+        if root_entry["id"] != latest_entry["id"]:
+            want_root_banner_page = "monitoring.html" if "monitoring.html" in latest_pages else "index.html"
+            want_root_banner = f"banner=../{latest_entry['path']}docs/{want_root_banner_page}"
+            if f"label={root_entry['label']}" not in res_mon or want_root_banner not in res_mon:
+                errors.append(f"root dev probe failed on docs/monitoring.html (want {want_root_banner}):\n{res_mon}")
+        for v in versions:
+            if v["path"] and "monitoring.html" in (v.get("pages") or []):
+                want_same = f"item:{v['label']}=../{v['path']}docs/monitoring.html"
+                if want_same not in res_mon:
+                    errors.append(f"version dropdown did not preserve monitoring.html ({want_same!r}) in:\n{res_mon}")
+                break
+
+        # Check fallback from a newer page (monitoring.html) to an archived version that lacks it,
+        # and verify the archived-version banner on an older non-latest archived version (works both
+        # when root is latest AND when root is -dev after bumping VERSION).
+        non_latest_archived = [v for v in versions if v["path"] and v["id"] != latest_entry["id"]]
+        if non_latest_archived:
+            old = non_latest_archived[0]
+            old_pages = old.get("pages") or []
+            want_fallback = f"item:{old['label']}=../{old['path']}docs/index.html"
+            if "monitoring.html" not in old_pages and want_fallback not in res_mon:
+                errors.append(f"version dropdown missing fallback {want_fallback!r} in:\n{res_mon}")
+            shared_page = next((p for p in old_pages if p in latest_pages), old_pages[0] if old_pages else None)
+            if shared_page:
+                res_old = probe_ver(f"{old['path']}docs/{shared_page}")
+                if res_old is None:
+                    print(f"check_site: {chrome} did not run the archived version probe")
+                    return
+                want_banner_target = shared_page if shared_page in latest_pages else "index.html"
+                want_banner = f"banner=../../../{latest_entry['path']}docs/{want_banner_target}"
+                if (f"label={old['label']}" not in res_old or "opened=true" not in res_old
+                        or want_banner not in res_old):
+                    errors.append(f"archived version probe failed on {old['path']}docs/{shared_page} "
+                                  f"(want {want_banner}):\n{res_old}")
+
+
 def main():
     fix = "--fix" in sys.argv[1:]
     if not os.path.isdir(SITE):
@@ -573,11 +726,16 @@ def main():
         check_numbers(page, raw)
         if not re.search(r'<link rel="icon" href="[^"]*assets/favicon\.svg" type="image/svg\+xml">', raw):
             err(page, "no <link rel=\"icon\"> to assets/favicon.svg")
+        if not re.search(r'<link rel="stylesheet" href="[^"]*assets/versions\.css">', raw):
+            err(page, "no <link rel=\"stylesheet\"> to assets/versions.css")
+        if not re.search(r'<script src="[^"]*assets/versions\.js"></script>', raw):
+            err(page, "no <script> to assets/versions.js")
     for page in all_pages:
         check_links(page, parse(page)[0], lambda d: parse(d)[0].ids)
     check_readme_charts()
     check_contrast(report="--contrast" in sys.argv[1:])
     check_tabs()
+    check_versions()
     check_firefox()
     node = shutil.which("node")
     scripts = sorted(f for f in os.listdir(os.path.join(SITE, "assets")) if f.endswith(".js"))

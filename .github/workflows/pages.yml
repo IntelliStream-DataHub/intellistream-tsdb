@@ -1,5 +1,5 @@
-# Publishes site/ (the landing page and the documentation) to GitHub Pages, from the branch gh-pages: the workflow
-# writes site/ to that branch's root (one commit, force-pushed, so the branch stays small and never grows a history).
+# Publishes the versioned site/ (root plus historical /v/<tag>/ snapshots via tools/build-pages.py) to GitHub Pages
+# from the branch gh-pages (one commit, force-pushed, so the branch stays small and never grows a history).
 # Needs, once: Settings -> Pages -> Source: Deploy from a branch, Branch: gh-pages, Folder: / (root).
 # Run it by hand once (Actions -> pages -> Run workflow) so the branch exists before it is picked there.
 name: pages
@@ -7,7 +7,8 @@ name: pages
 on:
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/pages.yml"]
+    paths: ["site/**", "VERSION", "tools/build-pages.py", ".github/workflows/pages.yml"]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -24,26 +25,26 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
       - name: Check the site
         run: python3 tests/check_site.py
-      - name: Publish site/ to the root of gh-pages
+      - name: Publish versioned site/ to the root of gh-pages
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
           out=$(mktemp -d)
-          cp -r site/. "$out/"
-          touch "$out/.nojekyll"   # serve the files as they are, without Jekyll
-          # Pages lets browsers cache files for 10 minutes: a new page with an old site.js breaks the tabs and menus,
-          # so every page names its CSS and JS with this commit (assets/site.js?v=abc1234)
-          v=$(printf %s "$GITHUB_SHA" | cut -c1-7)
-          find "$out" -name '*.html' -exec sed -i -E "s#(assets/[A-Za-z0-9_.-]+\.(css|js))\"#\1?v=$v\"#g" {} +
+          head_sha=$(git rev-parse HEAD)
+          v=$(printf %s "$head_sha" | cut -c1-7)
+          python3 tools/build-pages.py --out "$out" --cache-bust "$v"
           cd "$out"
           git init -q -b gh-pages
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -q -m "site from ${GITHUB_SHA}"
+          git commit -q -m "site from ${head_sha}"
           # GitHub answers a push with a 500 now and then; try again a few times before failing the run
           for i in 1 2 3 4 5; do
               git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages && exit 0
