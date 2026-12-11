@@ -55,7 +55,7 @@ int main(int argc, char **argv)
     login.user = argc > 3 ? argv[3] : NULL;          /* NULL: no login */
     login.password_file = argc > 4 ? argv[4] : NULL; /* never the password itself: argv is visible in ps */
     const int64_t start = 1717200000000; /* 2024-06-01 00:00:00 UTC, in milliseconds */
-    const int64_t end = start + 86400000;
+    const int64_t end = start + TSDB_DAYS(1);
 
     int rc = 0;
     tsdbc *c = NULL;
@@ -72,7 +72,7 @@ int main(int argc, char **argv)
     static int64_t times[N];
     static float values[N];
     for (int i = 0; i < N; i++) {
-        times[i] = start + (int64_t)i * 60000;
+        times[i] = start + (int64_t)i * TSDB_MINUTES(1);
         values[i] = 50.0f + 10.0f * sinf((float)i / 229.0f);
     }
     CHECK(tsdbc_insert_series(c, flow, times, values, N)); /* the server has it on disk when this returns */
@@ -83,13 +83,25 @@ int main(int argc, char **argv)
     printf("read %zu rows, the first: %" PRId64 " %.2f\n", seen.rows, seen.first_ts, seen.first_value);
 
     size_t nhours;
-    CHECK(tsdbc_query_agg(c, flow, start, end, 3600000, &hours, &nhours)); /* one summary per hour */
+    tsdbc_agg_request hourly = {
+        .series = flow,
+        .start_ms = start,
+        .end_ms = end,
+        .every_ms = TSDB_HOURS(1),
+    };
+    CHECK(tsdbc_aggregate(c, &hourly, &hours, &nhours)); /* one summary per hour */
     if (nhours > 0) /* an empty time range gives no buckets */
         printf("%zu hours, the first average: %.2f\n", nhours, tsdb_bucket_avg(&hours[0]));
 
     size_t ndays;
     tsdb_group day = {TSDB_DAY, 1, "Europe/Oslo"};
-    CHECK(tsdbc_query_group(c, flow, start, end, &day, NULL, &days, &ndays)); /* one summary per Oslo day */
+    tsdbc_agg_request daily = {
+        .series = flow,
+        .start_ms = start,
+        .end_ms = end,
+        .calendar = &day,
+    };
+    CHECK(tsdbc_aggregate(c, &daily, &days, &ndays)); /* one summary per Oslo day */
     for (size_t i = 0; i < ndays; i++)
         printf("Oslo day %zu: %" PRIu64 " rows, average %.2f\n", i + 1, days[i].count, tsdb_bucket_avg(&days[i]));
 

@@ -24,6 +24,7 @@ import java.lang.foreign.SegmentAllocator;
 import java.lang.invoke.MethodHandles;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -2045,6 +2046,271 @@ public final class NativeTsdbClient implements AutoCloseable {
     private static void checkCString(String s, String what) throws TsdbException {
         if (s != null && s.indexOf('\0') >= 0)
             throw new TsdbException(Status.ERR_INVALID, what + " contains a NUL character", null);
+    }
+
+    /**
+     * Starts a fluent aggregate query on this native FFM client.
+     *
+     * @param seriesId series id
+     * @return fluent aggregate query builder
+     */
+    public NativeAggregateQuery aggregate(long seriesId) {
+        return new NativeAggregateQuery(this, seriesId);
+    }
+
+    /**
+     * Starts a fluent raw points query on this native FFM client.
+     *
+     * @param seriesId series id
+     * @return fluent raw points query builder
+     */
+    public NativePointsQuery points(long seriesId) {
+        return new NativePointsQuery(this, seriesId);
+    }
+
+    /** Fluent aggregate query builder for {@link NativeTsdbClient}. */
+    public static final class NativeAggregateQuery {
+        private final NativeTsdbClient client;
+        private final long seriesId;
+        private long startMs = Long.MIN_VALUE;
+        private long endMs = Long.MAX_VALUE;
+        private long intervalMs = 0;
+        private Group calendarGroup;
+        private Order order = Order.ASC;
+        private long limit = 0;
+
+        NativeAggregateQuery(NativeTsdbClient client, long seriesId) {
+            this.client = client;
+            this.seriesId = seriesId;
+        }
+
+        /**
+         * Query samples in {@code [start, end)}.
+         *
+         * @param start inclusive start
+         * @param end exclusive end
+         * @return this builder
+         */
+        public NativeAggregateQuery between(Instant start, Instant end) {
+            Objects.requireNonNull(start, "start");
+            Objects.requireNonNull(end, "end");
+            this.startMs = start.toEpochMilli();
+            this.endMs = end.toEpochMilli();
+            return this;
+        }
+
+        /**
+         * Query samples in {@code [startMs, endMs)} (epoch ms).
+         *
+         * @param startMs inclusive start ms
+         * @param endMs exclusive end ms
+         * @return this builder
+         */
+        public NativeAggregateQuery between(long startMs, long endMs) {
+            this.startMs = startMs;
+            this.endMs = endMs;
+            return this;
+        }
+
+        /**
+         * Query the entire stored history.
+         *
+         * @return this builder
+         */
+        public NativeAggregateQuery allTime() {
+            this.startMs = Long.MIN_VALUE;
+            this.endMs = Long.MAX_VALUE;
+            return this;
+        }
+
+        /**
+         * Bucket by a fixed {@link Duration}.
+         *
+         * @param interval bucket width
+         * @return this builder
+         */
+        public NativeAggregateQuery every(Duration interval) {
+            Objects.requireNonNull(interval, "interval");
+            if (interval.isNegative())
+                throw new IllegalArgumentException("interval must not be negative");
+            this.intervalMs = interval.isZero() ? 0L : Math.max(1L, interval.toMillis());
+            this.calendarGroup = null;
+            return this;
+        }
+
+        /**
+         * Readable alias for {@link #every(Duration)}.
+         *
+         * @param interval bucket width
+         * @return this builder
+         */
+        public NativeAggregateQuery window(Duration interval) {
+            return every(interval);
+        }
+
+        /**
+         * Bucket by calendar periods.
+         *
+         * @param group calendar group
+         * @return this builder
+         */
+        public NativeAggregateQuery byCalendar(Group group) {
+            this.calendarGroup = Objects.requireNonNull(group, "group");
+            this.intervalMs = 0;
+            return this;
+        }
+
+        /**
+         * Return buckets oldest first.
+         *
+         * @return this builder
+         */
+        public NativeAggregateQuery oldestFirst() {
+            this.order = Order.ASC;
+            return this;
+        }
+
+        /**
+         * Return buckets newest first.
+         *
+         * @return this builder
+         */
+        public NativeAggregateQuery newestFirst() {
+            this.order = Order.DESC;
+            return this;
+        }
+
+        /**
+         * Limit the number of buckets returned ({@code 0} for all).
+         *
+         * @param maxBuckets maximum buckets
+         * @return this builder
+         */
+        public NativeAggregateQuery limit(long maxBuckets) {
+            if (maxBuckets < 0)
+                throw new IllegalArgumentException("limit must not be negative");
+            this.limit = maxBuckets;
+            return this;
+        }
+
+        /**
+         * Execute the aggregate query.
+         *
+         * @return list of aggregate buckets
+         * @throws TsdbException on server or transport error
+         */
+        public List<Bucket> execute() throws TsdbException {
+            if (calendarGroup != null)
+                return client.queryGroup(seriesId, startMs, endMs, calendarGroup, order, limit);
+            return client.queryAgg(seriesId, startMs, endMs, intervalMs, order, limit);
+        }
+    }
+
+    /** Fluent raw points query builder for {@link NativeTsdbClient}. */
+    public static final class NativePointsQuery {
+        private final NativeTsdbClient client;
+        private final long seriesId;
+        private long startMs = Long.MIN_VALUE;
+        private long endMs = Long.MAX_VALUE;
+        private Order order = Order.ASC;
+        private long limit = 0;
+
+        NativePointsQuery(NativeTsdbClient client, long seriesId) {
+            this.client = client;
+            this.seriesId = seriesId;
+        }
+
+        /**
+         * Query samples in {@code [start, end)}.
+         *
+         * @param start inclusive start
+         * @param end exclusive end
+         * @return this builder
+         */
+        public NativePointsQuery between(Instant start, Instant end) {
+            Objects.requireNonNull(start, "start");
+            Objects.requireNonNull(end, "end");
+            this.startMs = start.toEpochMilli();
+            this.endMs = end.toEpochMilli();
+            return this;
+        }
+
+        /**
+         * Query samples in {@code [startMs, endMs)} (epoch ms).
+         *
+         * @param startMs inclusive start ms
+         * @param endMs exclusive end ms
+         * @return this builder
+         */
+        public NativePointsQuery between(long startMs, long endMs) {
+            this.startMs = startMs;
+            this.endMs = endMs;
+            return this;
+        }
+
+        /**
+         * Query the entire stored history.
+         *
+         * @return this builder
+         */
+        public NativePointsQuery allTime() {
+            this.startMs = Long.MIN_VALUE;
+            this.endMs = Long.MAX_VALUE;
+            return this;
+        }
+
+        /**
+         * Return points oldest first.
+         *
+         * @return this builder
+         */
+        public NativePointsQuery oldestFirst() {
+            this.order = Order.ASC;
+            return this;
+        }
+
+        /**
+         * Return points newest first.
+         *
+         * @return this builder
+         */
+        public NativePointsQuery newestFirst() {
+            this.order = Order.DESC;
+            return this;
+        }
+
+        /**
+         * Limit the number of points returned ({@code 0} for all).
+         *
+         * @param maxPoints maximum points
+         * @return this builder
+         */
+        public NativePointsQuery limit(long maxPoints) {
+            if (maxPoints < 0)
+                throw new IllegalArgumentException("limit must not be negative");
+            this.limit = maxPoints;
+            return this;
+        }
+
+        /**
+         * Fetch float32 points.
+         *
+         * @return raw float32 points
+         * @throws TsdbException on server or transport error
+         */
+        public Points execute() throws TsdbException {
+            return client.queryPoints(seriesId, startMs, endMs, order, limit);
+        }
+
+        /**
+         * Fetch typed points.
+         *
+         * @return typed points
+         * @throws TsdbException on server or transport error
+         */
+        public ValuePoints executeValues() throws TsdbException {
+            return client.queryValues(seriesId, startMs, endMs, order, limit);
+        }
     }
 
     private static void check(int rc, String what) throws TsdbException {

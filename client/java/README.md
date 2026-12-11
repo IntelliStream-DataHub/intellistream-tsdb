@@ -65,12 +65,11 @@ package ai.intellistream.tsdb.example;
 import ai.intellistream.tsdb.Bucket;
 import ai.intellistream.tsdb.ConnectOptions;
 import ai.intellistream.tsdb.Group;
-import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Points;
 import ai.intellistream.tsdb.TsdbClient;
-import ai.intellistream.tsdb.Unit;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 
 /**
@@ -100,30 +99,31 @@ public final class Example {
             long pump = client.series("pump7.flow_m3h"); // get or create
 
             // One reading per minute for a day, from 2024-03-01T00:00Z, as a single batch.
-            long t0 = Instant.parse("2024-03-01T00:00:00Z").toEpochMilli();
+            Instant start = Instant.parse("2024-03-01T00:00:00Z");
+            Instant end = start.plus(Duration.ofDays(1));
             int n = 24 * 60;
             long[] ts = new long[n];
             float[] values = new float[n];
             for (int i = 0; i < n; i++) {
-                ts[i] = t0 + i * 60_000L;
+                ts[i] = start.plus(Duration.ofMinutes(i)).toEpochMilli();
                 values[i] = 40 + (i % 60) / 10f;
             }
             client.insert(pump, ts, values);
 
             // Raw points: the three newest.
-            Points newest = client.queryPoints(pump, Long.MIN_VALUE, Long.MAX_VALUE, Order.DESC, 3);
+            Points newest = client.points(pump).allTime().newestFirst().limit(3).execute();
             for (int i = 0; i < newest.size(); i++)
                 System.out.printf("%s %.1f%n", Instant.ofEpochMilli(newest.timestamp(i)), newest.value(i));
 
             // Aggregates over fixed 6-hour intervals.
-            for (Bucket b : client.queryAgg(pump, t0, t0 + 86_400_000L, 6 * 3_600_000L))
-                System.out.printf("%s count %d avg %.2f min %.1f max %.1f%n", Instant.ofEpochMilli(b.start()),
-                        b.count(), b.avg(), b.min(), b.max());
+            for (Bucket b : client.aggregate(pump).between(start, end).every(Duration.ofHours(6)).execute())
+                System.out.printf("%s count %d avg %.2f min %.1f max %.1f%n", b.windowStart(),
+                        b.sampleCount(), b.average(), b.min(), b.max());
 
             // Calendar days in Oslo (UTC+1 in March): the UTC day spans two local days.
-            Group osloDays = Group.of(Unit.DAY).in("Europe/Oslo");
-            for (Bucket b : client.queryGroup(pump, Long.MIN_VALUE, Long.MAX_VALUE, osloDays))
-                System.out.printf("Oslo day from %s: %d points%n", Instant.ofEpochMilli(b.start()), b.count());
+            Group osloDays = Group.days().inTimeZone("Europe/Oslo");
+            for (Bucket b : client.aggregate(pump).allTime().byCalendar(osloDays).execute())
+                System.out.printf("Oslo day from %s: %d points%n", b.windowStart(), b.sampleCount());
         }
     }
 }
@@ -270,65 +270,86 @@ A time range includes its start and excludes its end. `Long.MIN_VALUE` and `Long
 beginning" and "to the end".
 
 ```java
-Points hour = client.queryPoints(flow, t0, t0 + 3_600_000);
+Instant start = Instant.ofEpochMilli(t0);
+Points hour = client.points(flow).between(start, start.plus(Duration.ofHours(1))).execute();
 for (int i = 0; i < hour.size(); i++)
     System.out.println(Instant.ofEpochMilli(hour.timestamp(i)) + " " + hour.value(i));
 
-Points newest = client.queryPoints(flow, Long.MIN_VALUE, Long.MAX_VALUE, Order.DESC, 10); // the 10 newest
+Points newest = client.points(flow).allTime().newestFirst().limit(10).execute(); // the 10 newest
 ```
 
 For results too large for memory, `queryRaw` hands you the points in pieces of up to 16,384.
 
 ## Aggregate
 
-`queryAgg` cuts a time range into equal intervals and returns the count, sum, minimum, maximum and average of each
-one. Intervals without data are left out.
+`aggregate` cuts a time range into equal intervals and returns the sample count, sum, minimum, maximum and average of
+each one. Intervals without data are left out.
 
 ```java
-for (Bucket b : client.queryAgg(flow, t0, t0 + 86_400_000, 3_600_000)) // one bucket per hour
-    System.out.println(Instant.ofEpochMilli(b.start()) + " avg " + b.avg() + " max " + b.max());
+Instant start = Instant.ofEpochMilli(t0);
+for (Bucket b : client.aggregate(flow).between(start, start.plus(Duration.ofDays(1))).every(Duration.ofHours(1)).execute())
+    System.out.println(b.windowStart() + " avg " + b.average() + " max " + b.max());
 ```
 
-An interval of 0 gives one bucket for the whole range.
+Use `.singleBucket()` (or `Duration.ZERO`) for one bucket across the whole range.
 
 ## Group by day in a time zone
 
-`queryGroup` groups by calendar units: `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK` (Monday to Sunday), `MONTH`,
-`QUARTER` and `YEAR`, in UTC or in a time zone.
+`byCalendar` groups by calendar units (`Group.seconds()`, `minutes(15)`, `hours()`, `days()`, `weeks()`, `months()`,
+`quarters()`, `years()`), in UTC or in any IANA time zone.
 
 ```java
-Group osloDays = Group.of(Unit.DAY).in("Europe/Oslo"); // or .in(ZoneId.of("Europe/Oslo"))
-for (Bucket b : client.queryGroup(flow, Long.MIN_VALUE, Long.MAX_VALUE, osloDays))
-    System.out.println(Instant.ofEpochMilli(b.start()) + " " + b.count());
+Group osloDays = Group.days().inTimeZone("Europe/Oslo");
+for (Bucket b : client.aggregate(flow).allTime().byCalendar(osloDays).execute())
+    System.out.println(b.windowStart() + " " + b.sampleCount());
 
-Group quarterHours = Group.of(Unit.MINUTE, 15);        // 15 minutes per bucket, in UTC
+Group quarterHours = Group.minutes(15); // 15 minutes per bucket, in UTC
 ```
 
 A day in Oslo starts at local midnight. That is 23:00 UTC in winter and 22:00 UTC in summer, and the days when
-the clocks change have 23 or 25 hours. Each bucket's `start()` is the UTC time its day began.
+the clocks change have 23 or 25 hours. Each bucket's `windowStart()` is the UTC `Instant` its day began.
 
 The server only knows UTC. The client looks up the time zone in Java's own time zone data (`java.time`), works
 out when each local day begins, and sends those times to the server. `osloDays.bounds(start, end)` returns these
-times if you want them, and `queryBounds` takes your own list of start times.
+times if you want them, and `.atBounds(...)` takes your own list of start times.
 
 ## Spread, time-weighted averages and charts
 
 ```java
-// range, variance and standard deviation per hour, newest hour first, the last 24 only
-List<SpreadBucket> spread = client.querySpread(energy, t0, t0 + 86_400_000, 3_600_000, Order.DESC, 24);
-double sd = spread.get(0).stddevSamp();
+Instant start = Instant.ofEpochMilli(t0);
+Instant end = start.plus(Duration.ofDays(1));
 
-// time-weighted average per hour: each reading counts for as long as it held
-List<TwaBucket> twa = client.queryTwa(energy, t0, t0 + 86_400_000, 3_600_000,
-        TwaOptions.linear().maxGap(600_000));   // straight lines between readings; gaps over 10 minutes count as unknown
-double avg = twa.get(0).twa();
+// Range, variance and standard deviation per hour, newest 24 hours
+List<SpreadBucket> spread = client.spread(energy)
+        .between(start, end)
+        .every(Duration.ofHours(1))
+        .newestFirst()
+        .limit(24)
+        .execute();
+double sd = spread.get(0).sampleStdDev();
 
-// at most 500 points that keep the shape of the line, for a chart
-ValuePoints chart = client.queryLttb(energy, t0, t0 + 86_400_000, 500);
+// Linear time-weighted average per hour, ignoring gaps longer than 10 minutes
+List<TwaBucket> hourly = client.timeWeightedAverage(energy)
+        .between(start, end)
+        .every(Duration.ofHours(1))
+        .interpolateLinearly()
+        .ignoreGapsLongerThan(Duration.ofMinutes(10))
+        .execute();
+for (TwaBucket b : hourly) {
+    System.out.printf("%s avg=%.2f covered=%s samples=%d%n",
+            b.windowStart(), b.average(), b.coveredDuration(), b.sampleCount());
+}
+
+// Visually-preserving chart downsampling (at most 500 points)
+ValuePoints chart = client.downsample(energy)
+        .between(start, end)
+        .maxPoints(500)
+        .execute();
 ```
 
-`querySpreadGroup`, `querySpreadBounds`, `queryTwaGroup` and `queryTwaBounds` take calendar groups and bucket
-starts as `queryGroup` and `queryBounds` do.
+Use `.byCalendar(Group.days().inTimeZone("Europe/Oslo"))` or `.atBounds(...)` on `spread(...)` and
+`timeWeightedAverage(...)` for calendar periods or explicit boundaries. The same fluent builders work identically on
+`TsdbClusterClient`.
 
 ## Value types and nulls
 
@@ -360,10 +381,11 @@ Aggregates skip nulls. `TypedExample.java` in the example folder shows all of th
 ## Delete, replace and retention
 
 ```java
-client.deleteRange(energy, t0, t0 + 3_600_000);   // one hour, its end excluded; Long.MIN_VALUE/MAX_VALUE: open
+Instant start = Instant.ofEpochMilli(t0);
+client.deleteRange(energy, start, start.plus(Duration.ofHours(1)));
 client.replaceRange(energy, t0, t0 + 2000, new long[] {t0}, Column.ofLongs(7));
-client.setRetention(energy, 30 * 86_400_000L);    // keep 30 days; 0 keeps everything
-long limit = client.retention(energy);
+client.setRetention(energy, Duration.ofDays(30));    // keep 30 days; Duration.ZERO keeps everything
+Duration limit = client.retentionDuration(energy);
 ```
 
 A delete returns once it is durable; queries stop seeing the rows at once.

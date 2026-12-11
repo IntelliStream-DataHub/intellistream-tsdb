@@ -61,6 +61,126 @@ public record Group(Unit unit, int count, ZoneId zone) {
     }
 
     /**
+     * 1-second calendar buckets in UTC.
+     *
+     * @return calendar grouping
+     */
+    public static Group seconds() { return of(Unit.SECOND); }
+
+    /**
+     * {@code count}-second calendar buckets in UTC.
+     *
+     * @param count units per bucket
+     * @return calendar grouping
+     */
+    public static Group seconds(int count) { return of(Unit.SECOND, count); }
+
+    /**
+     * 1-minute calendar buckets in UTC.
+     *
+     * @return calendar grouping
+     */
+    public static Group minutes() { return of(Unit.MINUTE); }
+
+    /**
+     * {@code count}-minute calendar buckets in UTC.
+     *
+     * @param count units per bucket
+     * @return calendar grouping
+     */
+    public static Group minutes(int count) { return of(Unit.MINUTE, count); }
+
+    /**
+     * 1-hour calendar buckets in UTC.
+     *
+     * @return calendar grouping
+     */
+    public static Group hours() { return of(Unit.HOUR); }
+
+    /**
+     * {@code count}-hour calendar buckets in UTC.
+     *
+     * @param count units per bucket
+     * @return calendar grouping
+     */
+    public static Group hours(int count) { return of(Unit.HOUR, count); }
+
+    /**
+     * 1-day calendar buckets in UTC.
+     *
+     * @return calendar grouping
+     */
+    public static Group days() { return of(Unit.DAY); }
+
+    /**
+     * {@code count}-day calendar buckets in UTC.
+     *
+     * @param count units per bucket
+     * @return calendar grouping
+     */
+    public static Group days(int count) { return of(Unit.DAY, count); }
+
+    /**
+     * 1-week calendar buckets in UTC.
+     *
+     * @return calendar grouping
+     */
+    public static Group weeks() { return of(Unit.WEEK); }
+
+    /**
+     * {@code count}-week calendar buckets in UTC.
+     *
+     * @param count units per bucket
+     * @return calendar grouping
+     */
+    public static Group weeks(int count) { return of(Unit.WEEK, count); }
+
+    /**
+     * 1-month calendar buckets in UTC.
+     *
+     * @return calendar grouping
+     */
+    public static Group months() { return of(Unit.MONTH); }
+
+    /**
+     * {@code count}-month calendar buckets in UTC.
+     *
+     * @param count units per bucket
+     * @return calendar grouping
+     */
+    public static Group months(int count) { return of(Unit.MONTH, count); }
+
+    /**
+     * 1-quarter calendar buckets in UTC.
+     *
+     * @return calendar grouping
+     */
+    public static Group quarters() { return of(Unit.QUARTER); }
+
+    /**
+     * {@code count}-quarter calendar buckets in UTC.
+     *
+     * @param count units per bucket
+     * @return calendar grouping
+     */
+    public static Group quarters(int count) { return of(Unit.QUARTER, count); }
+
+    /**
+     * 1-year calendar buckets in UTC.
+     *
+     * @return calendar grouping
+     */
+    public static Group years() { return of(Unit.YEAR); }
+
+    /**
+     * {@code count}-year calendar buckets in UTC.
+     *
+     * @param count units per bucket
+     * @return calendar grouping
+     */
+    public static Group years(int count) { return of(Unit.YEAR, count); }
+
+    /**
      * The same grouping in another time zone.
      *
      * @param zone the time zone, or {@code null} for UTC
@@ -68,6 +188,26 @@ public record Group(Unit unit, int count, ZoneId zone) {
      */
     public Group in(ZoneId zone) {
         return new Group(unit, count, zone);
+    }
+
+    /**
+     * Readable alias for {@link #in(ZoneId)}.
+     *
+     * @param zone the time zone, or {@code null} for UTC
+     * @return a new grouping
+     */
+    public Group inTimeZone(ZoneId zone) {
+        return in(zone);
+    }
+
+    /**
+     * Readable alias for {@link #in(String)}.
+     *
+     * @param zone IANA zone name or fixed offset, or {@code null} for UTC
+     * @return a new grouping
+     */
+    public Group inTimeZone(String zone) {
+        return in(zone);
     }
 
     /**

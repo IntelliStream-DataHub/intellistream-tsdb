@@ -149,7 +149,7 @@ int main(int argc, char **argv)
     login.user = argc &gt; 3 ? argv[3] : NULL;          /* NULL: no login */
     login.password_file = argc &gt; 4 ? argv[4] : NULL; /* never the password itself: argv is visible in ps */
     const int64_t start = 1717200000000; /* 2024-06-01 00:00:00 UTC, in milliseconds */
-    const int64_t end = start + 86400000;
+    const int64_t end = start + TSDB_DAYS(1);
 
     int rc = 0;
     tsdbc *c = NULL;
@@ -166,7 +166,7 @@ int main(int argc, char **argv)
     static int64_t times[N];
     static float values[N];
     for (int i = 0; i &lt; N; i++) {
-        times[i] = start + (int64_t)i * 60000;
+        times[i] = start + (int64_t)i * TSDB_MINUTES(1);
         values[i] = 50.0f + 10.0f * sinf((float)i / 229.0f);
     }
     CHECK(tsdbc_insert_series(c, flow, times, values, N)); /* the server has it on disk when this returns */
@@ -177,13 +177,25 @@ int main(int argc, char **argv)
     printf("read %zu rows, the first: %" PRId64 " %.2f\n", seen.rows, seen.first_ts, seen.first_value);
 
     size_t nhours;
-    CHECK(tsdbc_query_agg(c, flow, start, end, 3600000, &amp;hours, &amp;nhours)); /* one summary per hour */
+    tsdbc_agg_request hourly = {
+        .series = flow,
+        .start_ms = start,
+        .end_ms = end,
+        .every_ms = TSDB_HOURS(1),
+    };
+    CHECK(tsdbc_aggregate(c, &amp;hourly, &amp;hours, &amp;nhours)); /* one summary per hour */
     if (nhours &gt; 0) /* an empty time range gives no buckets */
         printf("%zu hours, the first average: %.2f\n", nhours, tsdb_bucket_avg(&amp;hours[0]));
 
     size_t ndays;
     tsdb_group day = {TSDB_DAY, 1, "Europe/Oslo"};
-    CHECK(tsdbc_query_group(c, flow, start, end, &amp;day, NULL, &amp;days, &amp;ndays)); /* one summary per Oslo day */
+    tsdbc_agg_request daily = {
+        .series = flow,
+        .start_ms = start,
+        .end_ms = end,
+        .calendar = &amp;day,
+    };
+    CHECK(tsdbc_aggregate(c, &amp;daily, &amp;days, &amp;ndays)); /* one summary per Oslo day */
     for (size_t i = 0; i &lt; ndays; i++)
         printf("Oslo day %zu: %" PRIu64 " rows, average %.2f\n", i + 1, days[i].count, tsdb_bucket_avg(&amp;days[i]));
 
@@ -198,7 +210,8 @@ done:
 <code>build/client-example 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code>.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">
-<pre><code class="language-rust" data-src="client/rust/examples/quickstart.rs">use tsdb_client::{Client, ConnectOptions, Group, QueryOpts, Unit};
+<pre><code class="language-rust" data-src="client/rust/examples/quickstart.rs">use std::time::Duration;
+use tsdb_client::{Client, ConnectOptions, Group};
 
 fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
     // Connect to tsdbd and log in. The arguments, all optional: the address, the user and its password file.
@@ -219,19 +232,24 @@ fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
     client.insert_series(id, &amp;ts, &amp;values)?;
 
     // Read the newest three values.
-    for (t, v) in client.query_points(id, .., QueryOpts::desc().limit(3))?.iter() {
+    for (t, v) in client.points(id).all_time().newest_first().limit(3).execute()?.iter() {
         println!("raw  {t} {v}");
     }
 
     // Count, average, min and max per hour, for the first six hours.
-    for b in client.query_agg(id, t0..t0 + 6 * 3_600_000, 3_600_000)? {
-        println!("hour {} count {} avg {:.2} min {} max {}", b.start, b.count, b.avg(), b.min, b.max);
+    for b in client
+        .aggregate(id)
+        .between_ms(t0, t0 + 6 * 3_600_000)
+        .every(Duration::from_secs(3600))
+        .execute()?
+    {
+        println!("hour {} count {} avg {:.2} min {} max {}", b.start, b.sample_count(), b.average(), b.min, b.max);
     }
 
     // Sum per day, where days begin at midnight in Oslo.
-    let days = Group::new(Unit::Day).timezone("Europe/Oslo");
-    for b in client.query_group(id, .., Some(&amp;days), QueryOpts::asc())? {
-        println!("day  {} count {} sum {}", b.start, b.count, b.sum);
+    let days = Group::days().in_time_zone("Europe/Oslo");
+    for b in client.aggregate(id).all_time().by_calendar(days).execute()? {
+        println!("day  {} count {} sum {}", b.start, b.sample_count(), b.sum);
     }
 
     client.close()
@@ -247,7 +265,8 @@ day  1699916400000 count 60 sum 1770
 day  1700002800000 count 1380 sum 40710</code></pre>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="python">
-<pre><code class="language-python" data-src="client/python/README.md#Quick start">from tsdb_client import Client
+<pre><code class="language-python" data-src="client/python/README.md#Quick start">from datetime import timedelta
+from tsdb_client import Client
 
 # Connect and log in as admin, with the password from the file of step 1.
 # The connection closes at the end of the with block.
@@ -262,17 +281,17 @@ with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/
     client.insert_series(series, ts, values)
 
     # Read the newest three values.
-    newest_ts, newest_values = client.query_raw(series, order="desc", limit=3)
+    newest_ts, newest_values = client.points(series, newest_first=True, limit=3)
     for t, v in zip(newest_ts, newest_values):
         print("raw ", int(t), float(v))
 
     # Count, average, min and max per hour, for the first six hours.
-    for b in client.query_agg(series, t0, t0 + 6 * 3_600_000, interval_ms=3_600_000):
-        print("hour", b.start, b.count, round(b.avg, 2), b.min, b.max)
+    for b in client.aggregate(series, start=t0, end=t0 + 6 * 3_600_000, every=timedelta(hours=1)):
+        print("hour", b.start, b.sample_count, round(b.average, 2), b.min, b.max)
 
     # Sum per day, where days begin at midnight in Oslo.
-    for b in client.query_group(series, unit="day", timezone="Europe/Oslo"):
-        print("day ", b.start, b.count, b.sum)</code></pre>
+    for b in client.aggregate(series, unit="day", timezone="Europe/Oslo"):
+        print("day ", b.start, b.sample_count, b.sum)</code></pre>
 <p class="code-source">The quick start of client/python/README.md. Save it as <code>quickstart.py</code> and run it with
 <code>/tmp/tsdb-venv/bin/python quickstart.py</code>.</p>
 </div>
@@ -282,12 +301,11 @@ with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/
 import ai.intellistream.tsdb.Bucket;
 import ai.intellistream.tsdb.ConnectOptions;
 import ai.intellistream.tsdb.Group;
-import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Points;
 import ai.intellistream.tsdb.TsdbClient;
-import ai.intellistream.tsdb.Unit;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 
 /**
@@ -317,30 +335,31 @@ public final class Example {
             long pump = client.series("pump7.flow_m3h"); // get or create
 
             // One reading per minute for a day, from 2024-03-01T00:00Z, as a single batch.
-            long t0 = Instant.parse("2024-03-01T00:00:00Z").toEpochMilli();
+            Instant start = Instant.parse("2024-03-01T00:00:00Z");
+            Instant end = start.plus(Duration.ofDays(1));
             int n = 24 * 60;
             long[] ts = new long[n];
             float[] values = new float[n];
             for (int i = 0; i &lt; n; i++) {
-                ts[i] = t0 + i * 60_000L;
+                ts[i] = start.plus(Duration.ofMinutes(i)).toEpochMilli();
                 values[i] = 40 + (i % 60) / 10f;
             }
             client.insert(pump, ts, values);
 
             // Raw points: the three newest.
-            Points newest = client.queryPoints(pump, Long.MIN_VALUE, Long.MAX_VALUE, Order.DESC, 3);
+            Points newest = client.points(pump).allTime().newestFirst().limit(3).execute();
             for (int i = 0; i &lt; newest.size(); i++)
                 System.out.printf("%s %.1f%n", Instant.ofEpochMilli(newest.timestamp(i)), newest.value(i));
 
             // Aggregates over fixed 6-hour intervals.
-            for (Bucket b : client.queryAgg(pump, t0, t0 + 86_400_000L, 6 * 3_600_000L))
-                System.out.printf("%s count %d avg %.2f min %.1f max %.1f%n", Instant.ofEpochMilli(b.start()),
-                        b.count(), b.avg(), b.min(), b.max());
+            for (Bucket b : client.aggregate(pump).between(start, end).every(Duration.ofHours(6)).execute())
+                System.out.printf("%s count %d avg %.2f min %.1f max %.1f%n", b.windowStart(),
+                        b.sampleCount(), b.average(), b.min(), b.max());
 
             // Calendar days in Oslo (UTC+1 in March): the UTC day spans two local days.
-            Group osloDays = Group.of(Unit.DAY).in("Europe/Oslo");
-            for (Bucket b : client.queryGroup(pump, Long.MIN_VALUE, Long.MAX_VALUE, osloDays))
-                System.out.printf("Oslo day from %s: %d points%n", Instant.ofEpochMilli(b.start()), b.count());
+            Group osloDays = Group.days().inTimeZone("Europe/Oslo");
+            for (Bucket b : client.aggregate(pump).allTime().byCalendar(osloDays).execute())
+                System.out.printf("Oslo day from %s: %d points%n", b.windowStart(), b.sampleCount());
         }
     }
 }</code></pre>
@@ -519,8 +538,44 @@ explains each.</p>
 <button type="button" role="tab" data-key="java">Java</button>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="c">
-<p>The calls in <code>include/tsdb.h</code>. The C client has the same ones with the prefix <code>tsdbc_</code>
-(<code>tsdbc_query_spread</code>, <code>tsdbc_query_twa</code>, <code>tsdbc_query_lttb</code>).</p>
+<p>The C client exposes designated-initializer request structs and duration macros (<code>TSDB_MINUTES</code>,
+<code>TSDB_HOURS</code>, <code>TSDB_DAYS</code>) in <code>client/tsdb_client.h</code> alongside the lower-level
+<code>tsdbc_query_*</code> and embedded <code>tsdb_query_*</code> functions.</p>
+<pre><code class="language-c" data-src="client/tsdb_client.h#@#ifndef TSDB_MS..typedef struct tsdbc_agg_request">#ifndef TSDB_MS
+#define TSDB_MS(n)      ((int64_t)(n))
+#define TSDB_SECONDS(n) ((int64_t)(n) * 1000LL)
+#define TSDB_MINUTES(n) ((int64_t)(n) * 60LL * 1000LL)
+#define TSDB_HOURS(n)   ((int64_t)(n) * 3600LL * 1000LL)
+#define TSDB_DAYS(n)    ((int64_t)(n) * 86400LL * 1000LL)
+#endif
+
+/*
+ * Self-describing request for time-weighted averages:
+ *
+ *   tsdbc_twa_request req = {
+ *       .series        = flow,
+ *       .start_ms      = start,
+ *       .end_ms        = end,
+ *       .every_ms      = TSDB_HOURS(1),
+ *       .interpolation = TSDB_TWA_LINEAR,
+ *       .max_gap_ms    = TSDB_MINUTES(10),
+ *   };
+ *   tsdbc_time_weighted_average(client, &amp;req, &amp;buckets, &amp;count);
+ */
+typedef struct tsdbc_twa_request {
+    tsdb_sid series;
+    int64_t start_ms;
+    int64_t end_ms;
+    int all_time;               /* nonzero: ignore start_ms/end_ms and query [INT64_MIN, INT64_MAX) */
+    int64_t every_ms;           /* fixed bucket width in ms (0: single bucket) */
+    const tsdb_group *calendar; /* optional calendar grouping (overrides every_ms) */
+    const int64_t *bounds;      /* optional explicit bucket start timestamps (overrides calendar/every_ms) */
+    size_t nbounds;
+    tsdb_twa_method interpolation; /* TSDB_TWA_STEP (default 0) or TSDB_TWA_LINEAR */
+    int64_t max_gap_ms;         /* gaps longer than this are stale/ignored (0: no limit) */
+    int newest_first;           /* nonzero: TSDB_DESC, 0: TSDB_ASC */
+    size_t limit;               /* 0: all buckets */
+} tsdbc_twa_request;</code></pre>
 <pre><code class="language-c" data-src="include/tsdb.h#@typedef struct tsdb_spread_bucket..int tsdb_query_spread_group">typedef struct tsdb_spread_bucket {
     tsdb_bucket b;
     double range;
@@ -530,22 +585,12 @@ explains each.</p>
 
 int tsdb_query_spread(tsdb *db, tsdb_sid series, int64_t start, int64_t end, int64_t interval_ms,
                       const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout);</code></pre>
-<pre><code class="language-c" data-src="include/tsdb.h#@typedef struct tsdb_twa_bucket../* UTC calendar groups">typedef struct tsdb_twa_bucket {
-    int64_t start; /* bucket start; with interval 0 this is the query start */
-    double twa;
-    double area;
-    int64_t covered_ms;
-    uint64_t count;
-} tsdb_twa_bucket;
-
-/* interval_ms as in tsdb_query_agg (0: one bucket); opts NULL: STEP, no limit. Free with free(). */
-int tsdb_query_twa(tsdb *db, tsdb_sid series, int64_t start, int64_t end, int64_t interval_ms,
-                   const tsdb_twa_opts *opts, tsdb_twa_bucket **out, size_t *nout);</code></pre>
 <pre><code class="language-c" data-src="include/tsdb.h#@int tsdb_query_lttb(../* The same points newest first">int tsdb_query_lttb(tsdb *db, tsdb_sid series, int64_t start, int64_t end, size_t threshold, tsdb_values_fn fn,
                     void *ctx);</code></pre>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">
-<pre><code class="language-rust" data-src="client/rust/examples/analytics.rs">use tsdb_client::{Client, ConnectOptions, QueryOpts, TwaOpts, ValueType};
+<pre><code class="language-rust" data-src="client/rust/examples/analytics.rs">use std::time::Duration;
+use tsdb_client::{Client, ConnectOptions, ValueType};
 
 fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
     // As in the quick start: the address, the user and its password file.
@@ -556,30 +601,36 @@ fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
     let login = ConnectOptions::new().user(user).password_file(password_file);
     let mut client = Client::connect_opts(addr.as_str(), &amp;login)?;
     let t0: i64 = 1_699_999_200_000; // 2023-11-14 22:00 UTC
-    let hour = 3_600_000;
+    let hour = Duration::from_secs(3600);
+    let hour_ms = 3_600_000;
 
     // A tank level, sent only when it changes: 10 until 22:45, then 70, then 40 at midnight.
     let tank = client.series_create("tank3.level", ValueType::Float64, None)?;
-    let at = [t0, t0 + 45 * 60_000, t0 + hour, t0 + 2 * hour];
+    let at = [t0, t0 + 45 * 60_000, t0 + hour_ms, t0 + 2 * hour_ms];
     client.insert_series_values(tank, &amp;at, &amp;[10.0f64, 70.0, 70.0, 40.0])?;
 
     // The plain average counts each reading once; the time-weighted one counts how long each value held.
-    let plain = client.query_agg(tank, t0..t0 + 2 * hour, hour)?;
-    let twa = client.query_twa(tank, t0..t0 + 2 * hour, hour, TwaOpts::step())?;
+    let plain = client.aggregate(tank).between_ms(t0, t0 + 2 * hour_ms).every(hour).execute()?;
+    let twa = client
+        .time_weighted_average(tank)
+        .between_ms(t0, t0 + 2 * hour_ms)
+        .every(hour)
+        .step_forward()
+        .execute()?;
     for (p, w) in plain.iter().zip(&amp;twa) {
-        println!("hour {} avg {:.1} twa {:.1}", p.start, p.avg(), w.twa);
+        println!("hour {} avg {:.1} twa {:.1}", p.start, p.average(), w.average());
     }
 
     // How far the readings spread: range and standard deviation of the whole series.
-    let s = &amp;client.query_spread(tank, .., 0, QueryOpts::asc())?[0];
-    println!("spread range {} stddev {:.2}", s.range, s.stddev_samp);
+    let s = &amp;client.spread(tank).all_time().single_bucket().execute()?[0];
+    println!("spread range {} stddev {:.2}", s.range, s.sample_std_dev());
 
     // 10,000 vibration readings cut to 100 points that keep the shape of the line, for a chart.
     let vib = client.series("pump7.vibration")?;
     let ts: Vec&lt;i64&gt; = (0..10_000).map(|i| t0 + i * 1000).collect();
     let values: Vec&lt;f32&gt; = (0..10_000).map(|i| (i as f32 / 300.0).sin()).collect();
     client.insert_series(vib, &amp;ts, &amp;values)?;
-    let chart = client.query_lttb(vib, .., 100, QueryOpts::asc())?;
+    let chart = client.downsample(vib).all_time().max_points(100).execute()?;
     println!("chart {} of {} points", chart.len(), ts.len());
 
     client.close()
@@ -591,37 +642,56 @@ spread range 60 stddev 28.72
 chart 100 of 10000 points</code></pre>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="python">
-<pre><code class="language-python" data-src="client/python/README.md#Spread, time-weighted">from tsdb_client import Client
+<pre><code class="language-python" data-src="client/python/README.md#Spread, time-weighted">from datetime import timedelta
+from tsdb_client import Client
 
 with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/password") as db:
     s = db.series_create("tank1.level", "float64")
     db.insert_series_values(s, [0, 1000, 3000, 4000], [10.0, 20.0, 30.0, 40.0])
 
-    (b,) = db.query_spread(s)                        # count, sum, min, max and the spread
-    print("spread", b.range, b.var_pop, b.stddev_pop)
+    (b,) = db.spread(s)                                          # count, sum, min, max and spread
+    print("spread", b.range, b.population_variance, b.population_std_dev)
 
-    (w,) = db.query_twa(s, 0, 5000)                  # each value weighted by how long it held
-    print("twa", w.twa, w.covered_ms)
+    (w,) = db.time_weighted_average(s, start=0, end=5000)        # each value weighted by how long it held
+    print("twa", w.average, int(w.covered_duration.total_seconds() * 1000))
 
-    ts, values = db.query_lttb(s, 3, numpy=False)    # at most 3 points that keep the shape
+    ts, values = db.downsample(s, max_points=3, numpy=False)     # at most 3 points that keep the shape
     print("chart", ts)
 
-    last = db.query_agg(s, None, None, 1000, order="desc", limit=1)
+    last = db.aggregate(s, every=timedelta(seconds=1), newest_first=True, limit=1)
     print("last", last[0].start, last[0].sum)</code></pre>
 <p class="code-source">From client/python/README.md.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
-<pre><code class="language-java" data-src="client/java/README.md#Spread, time-weighted">// range, variance and standard deviation per hour, newest hour first, the last 24 only
-List&lt;SpreadBucket&gt; spread = client.querySpread(energy, t0, t0 + 86_400_000, 3_600_000, Order.DESC, 24);
-double sd = spread.get(0).stddevSamp();
+<pre><code class="language-java" data-src="client/java/README.md#Spread, time-weighted">Instant start = Instant.ofEpochMilli(t0);
+Instant end = start.plus(Duration.ofDays(1));
 
-// time-weighted average per hour: each reading counts for as long as it held
-List&lt;TwaBucket&gt; twa = client.queryTwa(energy, t0, t0 + 86_400_000, 3_600_000,
-        TwaOptions.linear().maxGap(600_000));   // straight lines between readings; gaps over 10 minutes count as unknown
-double avg = twa.get(0).twa();
+// Range, variance and standard deviation per hour, newest 24 hours
+List&lt;SpreadBucket&gt; spread = client.spread(energy)
+        .between(start, end)
+        .every(Duration.ofHours(1))
+        .newestFirst()
+        .limit(24)
+        .execute();
+double sd = spread.get(0).sampleStdDev();
 
-// at most 500 points that keep the shape of the line, for a chart
-ValuePoints chart = client.queryLttb(energy, t0, t0 + 86_400_000, 500);</code></pre>
+// Linear time-weighted average per hour, ignoring gaps longer than 10 minutes
+List&lt;TwaBucket&gt; hourly = client.timeWeightedAverage(energy)
+        .between(start, end)
+        .every(Duration.ofHours(1))
+        .interpolateLinearly()
+        .ignoreGapsLongerThan(Duration.ofMinutes(10))
+        .execute();
+for (TwaBucket b : hourly) {
+    System.out.printf("%s avg=%.2f covered=%s samples=%d%n",
+            b.windowStart(), b.average(), b.coveredDuration(), b.sampleCount());
+}
+
+// Visually-preserving chart downsampling (at most 500 points)
+ValuePoints chart = client.downsample(energy)
+        .between(start, end)
+        .maxPoints(500)
+        .execute();</code></pre>
 <p class="code-source">From client/java/README.md; <code>client</code> is a connected <code>TsdbClient</code> and
 <code>energy</code> a series id.</p>
 </div>
@@ -764,10 +834,11 @@ limit_ms = client.retention(pump1)</code></pre>
 <p class="code-source">See also <a href="concepts.html#retention">Concepts &rarr; Retention</a>.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
-<pre><code class="language-java" data-src="client/java/README.md#Delete, replace and retention">client.deleteRange(energy, t0, t0 + 3_600_000);   // one hour, its end excluded; Long.MIN_VALUE/MAX_VALUE: open
+<pre><code class="language-java" data-src="client/java/README.md#Delete, replace and retention">Instant start = Instant.ofEpochMilli(t0);
+client.deleteRange(energy, start, start.plus(Duration.ofHours(1)));
 client.replaceRange(energy, t0, t0 + 2000, new long[] {t0}, Column.ofLongs(7));
-client.setRetention(energy, 30 * 86_400_000L);    // keep 30 days; 0 keeps everything
-long limit = client.retention(energy);</code></pre>
+client.setRetention(energy, Duration.ofDays(30));    // keep 30 days; Duration.ZERO keeps everything
+Duration limit = client.retentionDuration(energy);</code></pre>
 <pre><code class="language-java" data-src="docs/concepts.md#Retention">// Java (tsdb-client): requires Rights.RETENTION
 long dayMs = 86_400_000L;
 

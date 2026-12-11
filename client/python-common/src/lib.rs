@@ -15,7 +15,7 @@ use std::ops::Bound as Range;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
 use ::tsdb_client as tc;
 use tc::{Column, ValueType, Values};
@@ -479,6 +479,66 @@ impl Bucket {
         self.spread(4, "stddev_samp")
     }
 
+    /// Bucket start as a UTC ``datetime.datetime``, or ``None`` when outside Python's representable year range (e.g. unbounded single bucket).
+    #[getter]
+    fn window_start<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        ms_to_py_datetime(py, self.start)
+    }
+
+    /// Readable alias for ``avg`` (mean value, 0.0 when empty).
+    #[getter]
+    fn average(&self) -> f64 {
+        self.avg()
+    }
+
+    /// Readable alias for ``count`` (number of known non-null values).
+    #[getter]
+    fn sample_count(&self) -> u64 {
+        self.count
+    }
+
+    /// Readable alias for ``isum``.
+    #[getter]
+    fn exact_sum(&self) -> i64 {
+        self.isum
+    }
+
+    /// Readable alias for ``imin``.
+    #[getter]
+    fn exact_min(&self) -> i64 {
+        self.imin
+    }
+
+    /// Readable alias for ``imax``.
+    #[getter]
+    fn exact_max(&self) -> i64 {
+        self.imax
+    }
+
+    /// Readable alias for ``var_pop`` (spread queries only).
+    #[getter]
+    fn population_variance(&self) -> PyResult<f64> {
+        self.var_pop()
+    }
+
+    /// Readable alias for ``var_samp`` (spread queries only).
+    #[getter]
+    fn sample_variance(&self) -> PyResult<f64> {
+        self.var_samp()
+    }
+
+    /// Readable alias for ``stddev_pop`` (spread queries only).
+    #[getter]
+    fn population_std_dev(&self) -> PyResult<f64> {
+        self.stddev_pop()
+    }
+
+    /// Readable alias for ``stddev_samp`` (spread queries only).
+    #[getter]
+    fn sample_std_dev(&self) -> PyResult<f64> {
+        self.stddev_samp()
+    }
+
     fn __repr__(&self) -> String {
         let mut r = format!(
             "Bucket(start={}, count={}, sum={:?}, min={:?}, max={:?}, isum={}, imin={}, imax={}",
@@ -748,6 +808,124 @@ impl From<tc::QueryStats> for QueryStats {
             result_rows: s.result_rows,
         }
     }
+}
+
+/// UTC milliseconds representable by Python's ``datetime.datetime`` (0001-01-01 to 9999-12-31).
+const PY_DATETIME_MIN_MS: i64 = -62_135_596_800_000;
+const PY_DATETIME_MAX_MS: i64 = 253_402_300_799_999;
+
+/// Converts an epoch-millisecond timestamp into an exact UTC ``datetime.datetime``, or ``None`` if outside Python's datetime range.
+pub fn ms_to_py_datetime<'py>(py: Python<'py>, ms: i64) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if !(PY_DATETIME_MIN_MS..=PY_DATETIME_MAX_MS).contains(&ms) {
+        return Ok(None);
+    }
+    let dt_mod = py.import("datetime")?;
+    let dt_cls = dt_mod.getattr("datetime")?;
+    let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
+    let epoch_kwargs = PyDict::new(py);
+    epoch_kwargs.set_item("tzinfo", utc)?;
+    let epoch = dt_cls.call((1970, 1, 1), Some(&epoch_kwargs))?;
+    let delta = ms_to_py_timedelta(py, ms)?;
+    Ok(Some(epoch.add(delta)?))
+}
+
+/// Converts a millisecond duration into a ``datetime.timedelta``.
+pub fn ms_to_py_timedelta<'py>(py: Python<'py>, ms: i64) -> PyResult<Bound<'py, PyAny>> {
+    let dt_mod = py.import("datetime")?;
+    let td_cls = dt_mod.getattr("timedelta")?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("milliseconds", ms)?;
+    td_cls.call((), Some(&kwargs))
+}
+
+/// Parses an optional timestamp from either an ``int`` (epoch milliseconds) or a timezone-aware ``datetime.datetime``.
+pub fn parse_timestamp_ms(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<i64>> {
+    let Some(obj) = obj else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if !obj.is_instance_of::<PyBool>() {
+        if let Ok(ms) = obj.extract::<i64>() {
+            return Ok(Some(ms));
+        }
+    }
+    if obj.hasattr("timestamp")? {
+        if obj.hasattr("tzinfo")? {
+            let tz = obj.getattr("tzinfo")?;
+            let offset = if tz.is_none() { None } else { Some(obj.call_method0("utcoffset")?) };
+            if tz.is_none() || offset.is_some_and(|o| o.is_none()) {
+                return Err(PyValueError::new_err(format!(
+                    "{name} datetime must be timezone-aware (e.g. tzinfo=timezone.utc)"
+                )));
+            }
+        }
+        let secs: f64 = obj.call_method0("timestamp")?.extract()?;
+        if !secs.is_finite() {
+            return Err(PyValueError::new_err(format!("{name} timestamp must be finite")));
+        }
+        return Ok(Some((secs * 1000.0).round() as i64));
+    }
+    Err(PyTypeError::new_err(format!("{name} must be an int (ms) or timezone-aware datetime.datetime")))
+}
+
+/// Parses an optional non-negative duration from ``int`` (milliseconds) or ``datetime.timedelta``.
+/// Positive sub-millisecond timedeltas round up to 1 ms so they never silently disable a limit or interval.
+pub fn parse_duration_ms(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<i64> {
+    let Some(obj) = obj else {
+        return Ok(0);
+    };
+    if obj.is_none() {
+        return Ok(0);
+    }
+    if !obj.is_instance_of::<PyBool>() {
+        if let Ok(ms) = obj.extract::<i64>() {
+            if ms < 0 {
+                return Err(PyValueError::new_err(format!("{name} must not be negative")));
+            }
+            return Ok(ms);
+        }
+    }
+    if obj.hasattr("total_seconds")? {
+        let secs: f64 = obj.call_method0("total_seconds")?.extract()?;
+        if !secs.is_finite() || secs < 0.0 {
+            return Err(PyValueError::new_err(format!("{name} must be finite and non-negative")));
+        }
+        if secs == 0.0 {
+            return Ok(0);
+        }
+        let ms = (secs * 1000.0).round() as i64;
+        return Ok(ms.max(1));
+    }
+    Err(PyTypeError::new_err(format!("{name} must be an int (ms) or datetime.timedelta")))
+}
+
+/// Validates that bucketing arguments (`every`, `unit`, `bounds`) are mutually exclusive and that
+/// `timezone` / non-default `count` are only passed with `unit`.
+pub fn validate_window_args(
+    every: Option<&Bound<'_, PyAny>>,
+    unit: Option<&str>,
+    count: u32,
+    timezone: Option<&Bound<'_, PyAny>>,
+    bounds: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let has_every = every.is_some_and(|o| !o.is_none());
+    let has_unit = unit.is_some();
+    let has_bounds = bounds.is_some_and(|o| !o.is_none());
+    let chosen = usize::from(has_every) + usize::from(has_unit) + usize::from(has_bounds);
+    if chosen > 1 {
+        return Err(PyValueError::new_err("pass at most one of 'every', 'unit', and 'bounds'"));
+    }
+    if !has_unit {
+        if timezone.is_some_and(|o| !o.is_none()) {
+            return Err(PyValueError::new_err("'timezone' requires 'unit'"));
+        }
+        if count != 1 {
+            return Err(PyValueError::new_err("'count' requires 'unit'"));
+        }
+    }
+    Ok(())
 }
 
 /// Adds the result classes to a module and registers the sequence types with `collections.abc.Sequence`

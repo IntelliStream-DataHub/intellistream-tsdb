@@ -1209,9 +1209,61 @@ static void test_latest_by_name_heap(void)
     fake_stop(&f);
 }
 
+static void test_readable_api_wrappers(void)
+{
+    CHECK(TSDB_MS(250) == 250);
+    CHECK(TSDB_SECONDS(5) == 5000);
+    CHECK(TSDB_MINUTES(10) == 600000);
+    CHECK(TSDB_HOURS(1) == 3600000);
+    CHECK(TSDB_DAYS(1) == 86400000LL);
+
+    tsdb_twa_bucket *tb = NULL;
+    tsdb_bucket *ab = NULL;
+    tsdb_spread_bucket *sb = NULL;
+    size_t n = 0;
+    tsdb_points pts = {0};
+    CHECK(tsdbc_time_weighted_average(NULL, NULL, &tb, &n) == TSDB_ERR_INVALID);
+    CHECK(tsdbc_aggregate(NULL, NULL, &ab, &n) == TSDB_ERR_INVALID);
+    CHECK(tsdbc_spread(NULL, NULL, &sb, &n) == TSDB_ERR_INVALID);
+    CHECK(tsdbc_downsample(NULL, NULL, NULL, NULL) == TSDB_ERR_INVALID);
+    CHECK(tsdbc_read_points(NULL, NULL, &pts) == TSDB_ERR_INVALID);
+
+    /* Ensure designated-initializer request structs compile cleanly with duration macros */
+    tsdbc_twa_request tr = {
+        .series = 1,
+        .start_ms = 0,
+        .end_ms = TSDB_HOURS(2),
+        .every_ms = TSDB_HOURS(1),
+        .interpolation = TSDB_TWA_LINEAR,
+        .max_gap_ms = TSDB_MINUTES(10),
+    };
+    tsdbc_agg_request ar = {
+        .series = 1,
+        .all_time = 1,
+        .every_ms = TSDB_MINUTES(5),
+        .newest_first = 1,
+        .limit = 10,
+    };
+    tsdbc_downsample_request dr = {
+        .series = 1,
+        .all_time = 1,
+        .max_points = 500,
+    };
+    tsdbc_points_request pr = {
+        .series = 1,
+        .all_time = 1,
+        .newest_first = 1,
+        .limit = 20,
+    };
+    CHECK(tr.every_ms == 3600000 && tr.max_gap_ms == 600000);
+    CHECK(ar.every_ms == 300000 && ar.limit == 10);
+    CHECK(dr.max_points == 500 && pr.limit == 20);
+}
+
 int main(void)
 {
     th_watchdog("test_client", 1200);
+    test_readable_api_wrappers();
     test_pack_bit_exact();
     test_pack_varint_swar_edges();
     test_pack_wide_ids();

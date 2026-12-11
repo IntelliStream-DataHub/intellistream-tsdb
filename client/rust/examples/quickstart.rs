@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-use tsdb_client::{Client, ConnectOptions, Group, QueryOpts, Unit};
+use std::time::Duration;
+use tsdb_client::{Client, ConnectOptions, Group};
 
 fn main() -> Result<(), tsdb_client::Error> {
     // Connect to tsdbd and log in. The arguments, all optional: the address, the user and its password file.
@@ -20,19 +21,24 @@ fn main() -> Result<(), tsdb_client::Error> {
     client.insert_series(id, &ts, &values)?;
 
     // Read the newest three values.
-    for (t, v) in client.query_points(id, .., QueryOpts::desc().limit(3))?.iter() {
+    for (t, v) in client.points(id).all_time().newest_first().limit(3).execute()?.iter() {
         println!("raw  {t} {v}");
     }
 
     // Count, average, min and max per hour, for the first six hours.
-    for b in client.query_agg(id, t0..t0 + 6 * 3_600_000, 3_600_000)? {
-        println!("hour {} count {} avg {:.2} min {} max {}", b.start, b.count, b.avg(), b.min, b.max);
+    for b in client
+        .aggregate(id)
+        .between_ms(t0, t0 + 6 * 3_600_000)
+        .every(Duration::from_secs(3600))
+        .execute()?
+    {
+        println!("hour {} count {} avg {:.2} min {} max {}", b.start, b.sample_count(), b.average(), b.min, b.max);
     }
 
     // Sum per day, where days begin at midnight in Oslo.
-    let days = Group::new(Unit::Day).timezone("Europe/Oslo");
-    for b in client.query_group(id, .., Some(&days), QueryOpts::asc())? {
-        println!("day  {} count {} sum {}", b.start, b.count, b.sum);
+    let days = Group::days().in_time_zone("Europe/Oslo");
+    for b in client.aggregate(id).all_time().by_calendar(days).execute()? {
+        println!("day  {} count {} sum {}", b.start, b.sample_count(), b.sum);
     }
 
     client.close()

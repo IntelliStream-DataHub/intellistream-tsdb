@@ -394,6 +394,152 @@ int tsdbc_flush(tsdbc *c);
 int tsdbc_optimize(tsdbc *c);
 int tsdbc_stats(tsdbc *c, tsdb_stats *st);
 
+/* ---- Human-readable duration helpers & designated-initializer query wrappers ---- */
+
+#ifndef TSDB_MS
+#define TSDB_MS(n)      ((int64_t)(n))
+#define TSDB_SECONDS(n) ((int64_t)(n) * 1000LL)
+#define TSDB_MINUTES(n) ((int64_t)(n) * 60LL * 1000LL)
+#define TSDB_HOURS(n)   ((int64_t)(n) * 3600LL * 1000LL)
+#define TSDB_DAYS(n)    ((int64_t)(n) * 86400LL * 1000LL)
+#endif
+
+/*
+ * Self-describing request for time-weighted averages:
+ *
+ *   tsdbc_twa_request req = {
+ *       .series        = flow,
+ *       .start_ms      = start,
+ *       .end_ms        = end,
+ *       .every_ms      = TSDB_HOURS(1),
+ *       .interpolation = TSDB_TWA_LINEAR,
+ *       .max_gap_ms    = TSDB_MINUTES(10),
+ *   };
+ *   tsdbc_time_weighted_average(client, &req, &buckets, &count);
+ */
+typedef struct tsdbc_twa_request {
+    tsdb_sid series;
+    int64_t start_ms;
+    int64_t end_ms;
+    int all_time;               /* nonzero: ignore start_ms/end_ms and query [INT64_MIN, INT64_MAX) */
+    int64_t every_ms;           /* fixed bucket width in ms (0: single bucket) */
+    const tsdb_group *calendar; /* optional calendar grouping (overrides every_ms) */
+    const int64_t *bounds;      /* optional explicit bucket start timestamps (overrides calendar/every_ms) */
+    size_t nbounds;
+    tsdb_twa_method interpolation; /* TSDB_TWA_STEP (default 0) or TSDB_TWA_LINEAR */
+    int64_t max_gap_ms;         /* gaps longer than this are stale/ignored (0: no limit) */
+    int newest_first;           /* nonzero: TSDB_DESC, 0: TSDB_ASC */
+    size_t limit;               /* 0: all buckets */
+} tsdbc_twa_request;
+
+typedef struct tsdbc_agg_request {
+    tsdb_sid series;
+    int64_t start_ms;
+    int64_t end_ms;
+    int all_time;
+    int64_t every_ms;
+    const tsdb_group *calendar;
+    const int64_t *bounds;
+    size_t nbounds;
+    int newest_first;
+    size_t limit;
+} tsdbc_agg_request;
+
+typedef struct tsdbc_downsample_request {
+    tsdb_sid series;
+    int64_t start_ms;
+    int64_t end_ms;
+    int all_time;
+    size_t max_points;          /* LTTB target point count (at least 3) */
+    int newest_first;
+    size_t limit;
+} tsdbc_downsample_request;
+
+typedef struct tsdbc_points_request {
+    tsdb_sid series;
+    int64_t start_ms;
+    int64_t end_ms;
+    int all_time;
+    int newest_first;
+    size_t limit;
+} tsdbc_points_request;
+
+static inline int tsdbc_time_weighted_average(tsdbc *c, const tsdbc_twa_request *req, tsdb_twa_bucket **out,
+                                              size_t *nout)
+{
+    if (!req)
+        return TSDB_ERR_INVALID;
+    int64_t s = req->all_time ? INT64_MIN : req->start_ms;
+    int64_t e = req->all_time ? INT64_MAX : req->end_ms;
+    tsdb_twa_opts opts;
+    opts.method = req->interpolation;
+    opts.max_gap_ms = req->max_gap_ms;
+    opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
+    opts.limit = req->limit;
+    opts.no_stats = 0;
+    if (req->bounds)
+        return tsdbc_query_twa_bounds(c, req->series, s, e, req->bounds, req->nbounds, &opts, out, nout);
+    if (req->calendar)
+        return tsdbc_query_twa_group(c, req->series, s, e, req->calendar, &opts, out, nout);
+    return tsdbc_query_twa(c, req->series, s, e, req->every_ms, &opts, out, nout);
+}
+
+static inline int tsdbc_aggregate(tsdbc *c, const tsdbc_agg_request *req, tsdb_bucket **out, size_t *nout)
+{
+    if (!req)
+        return TSDB_ERR_INVALID;
+    int64_t s = req->all_time ? INT64_MIN : req->start_ms;
+    int64_t e = req->all_time ? INT64_MAX : req->end_ms;
+    tsdb_query_opts opts;
+    opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
+    opts.limit = req->limit;
+    if (req->bounds)
+        return tsdbc_query_bounds(c, req->series, s, e, req->bounds, req->nbounds, &opts, out, nout);
+    if (req->calendar)
+        return tsdbc_query_group(c, req->series, s, e, req->calendar, &opts, out, nout);
+    return tsdbc_query_agg_ex(c, req->series, s, e, req->every_ms, &opts, out, nout);
+}
+
+static inline int tsdbc_spread(tsdbc *c, const tsdbc_agg_request *req, tsdb_spread_bucket **out, size_t *nout)
+{
+    if (!req)
+        return TSDB_ERR_INVALID;
+    int64_t s = req->all_time ? INT64_MIN : req->start_ms;
+    int64_t e = req->all_time ? INT64_MAX : req->end_ms;
+    tsdb_query_opts opts;
+    opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
+    opts.limit = req->limit;
+    if (req->bounds)
+        return tsdbc_query_spread_bounds(c, req->series, s, e, req->bounds, req->nbounds, &opts, out, nout);
+    if (req->calendar)
+        return tsdbc_query_spread_group(c, req->series, s, e, req->calendar, &opts, out, nout);
+    return tsdbc_query_spread(c, req->series, s, e, req->every_ms, &opts, out, nout);
+}
+
+static inline int tsdbc_downsample(tsdbc *c, const tsdbc_downsample_request *req, tsdb_values_fn fn, void *ctx)
+{
+    if (!req)
+        return TSDB_ERR_INVALID;
+    int64_t s = req->all_time ? INT64_MIN : req->start_ms;
+    int64_t e = req->all_time ? INT64_MAX : req->end_ms;
+    tsdb_query_opts opts;
+    opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
+    opts.limit = req->limit;
+    return tsdbc_query_lttb_ex(c, req->series, s, e, req->max_points, &opts, fn, ctx);
+}
+
+static inline int tsdbc_read_points(tsdbc *c, const tsdbc_points_request *req, tsdb_points *out)
+{
+    if (!req)
+        return TSDB_ERR_INVALID;
+    int64_t s = req->all_time ? INT64_MIN : req->start_ms;
+    int64_t e = req->all_time ? INT64_MAX : req->end_ms;
+    tsdb_query_opts opts;
+    opts.order = req->newest_first ? TSDB_DESC : TSDB_ASC;
+    opts.limit = req->limit;
+    return tsdbc_query_points_ex(c, req->series, s, e, &opts, out);
+}
+
 #ifdef __cplusplus
 }
 #endif

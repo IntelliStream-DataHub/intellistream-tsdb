@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
@@ -364,6 +365,57 @@ class NativeTsdbClientTest {
                     NativeConnectOptions.defaults().user("ingest").passwordFile(pwFile).requireAuth(true))) {
                 c.ping();
             }
+        }
+    }
+
+    @Test
+    void fluentAggregateAndPointsBuilders() throws Exception {
+        Path dir = tmp.resolve("fluent-ffm");
+        Files.createDirectories(dir);
+        try (Server srv = startServer(dir, true);
+             NativeTsdbClient c = NativeTsdbClient.connect("127.0.0.1", srv.port())) {
+            long id = c.series("ffm.fluent.flow");
+            Instant start = Instant.parse("2026-01-01T00:00:00Z");
+            Instant end = start.plus(Duration.ofHours(2));
+            long t0 = start.toEpochMilli();
+            c.insert(id,
+                    new long[] {t0, t0 + 60_000L, t0 + 3_600_000L, t0 + 3_660_000L},
+                    new float[] {10.0f, 20.0f, 30.0f, 40.0f});
+
+            // Interval aggregate builder matches queryAgg
+            List<Bucket> fluentAgg = c.aggregate(id)
+                    .between(start, end)
+                    .every(Duration.ofHours(1))
+                    .oldestFirst()
+                    .execute();
+            List<Bucket> rawAgg = c.queryAgg(id, t0, end.toEpochMilli(), 3_600_000L, Order.ASC, 0L);
+            assertEquals(rawAgg, fluentAgg);
+            assertEquals(2, fluentAgg.size());
+            assertEquals(start, fluentAgg.get(0).windowStart());
+            assertEquals(15.0, fluentAgg.get(0).average(), 1e-6);
+
+            // Calendar group builder matches queryGroup
+            Group utcHours = Group.hours().inTimeZone("UTC");
+            List<Bucket> fluentCal = c.aggregate(id)
+                    .between(start, end)
+                    .byCalendar(utcHours)
+                    .newestFirst()
+                    .limit(1)
+                    .execute();
+            List<Bucket> rawCal = c.queryGroup(id, t0, end.toEpochMilli(), utcHours, Order.DESC, 1L);
+            assertEquals(rawCal, fluentCal);
+            assertEquals(1, fluentCal.size());
+            assertEquals(35.0, fluentCal.get(0).average(), 1e-6);
+
+            // Points builder (float32 & typed) matches queryPoints / queryValues
+            Points pts = c.points(id).between(start, end).newestFirst().limit(2).execute();
+            Points rawPts = c.queryPoints(id, t0, end.toEpochMilli(), Order.DESC, 2L);
+            assertEquals(rawPts.size(), pts.size());
+            assertEquals(40.0f, pts.value(0));
+
+            ValuePoints vpts = c.points(id).allTime().oldestFirst().limit(2).executeValues();
+            assertEquals(2, vpts.size());
+            assertEquals(10.0f, vpts.values().floats()[0]);
         }
     }
 

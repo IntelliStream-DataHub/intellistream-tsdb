@@ -1450,6 +1450,227 @@ impl Client {
         rows_to_py(py, rows, numpy)
     }
 
+    /// Readable time-weighted average query accepting ``datetime``/``timedelta`` or epoch milliseconds.
+    ///
+    /// Example::
+    ///
+    ///     hourly = client.time_weighted_average(
+    ///         flow,
+    ///         start=start_dt,
+    ///         end=end_dt,
+    ///         every=timedelta(hours=1),
+    ///         interpolation="linear",
+    ///         max_gap=timedelta(minutes=10),
+    ///     )
+    #[pyo3(signature = (
+        series,
+        *,
+        start = None,
+        end = None,
+        every = None,
+        unit = None,
+        count = 1,
+        timezone = None,
+        bounds = None,
+        interpolation = "step",
+        max_gap = None,
+        newest_first = false,
+        limit = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn time_weighted_average(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        every: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+        count: u32,
+        timezone: Option<&Bound<'_, PyAny>>,
+        bounds: Option<&Bound<'_, PyAny>>,
+        interpolation: &str,
+        max_gap: Option<&Bound<'_, PyAny>>,
+        newest_first: bool,
+        limit: Option<u64>,
+    ) -> PyResult<TwaBuckets> {
+        let start_ms = parse_timestamp_ms(start, "start")?;
+        let end_ms = parse_timestamp_ms(end, "end")?;
+        validate_window_args(every, unit, count, timezone, bounds)?;
+        let gap_ms = parse_duration_ms(max_gap, "max_gap")?;
+        let order = if newest_first { "desc" } else { "asc" };
+        let o = twa_opts(interpolation, gap_ms, order, limit)?;
+        let r = range(start_ms, end_ms);
+        if let Some(b) = bounds {
+            let b = ts_column(b)?;
+            return self.with(py, |c| c.query_twa_bounds(series, r, &b.snap(), o).map(TwaBuckets::from));
+        }
+        if unit.is_some() {
+            let g = group(unit, count, timezone)?;
+            return self.with(py, |c| c.query_twa_group(series, r, g.as_ref(), o).map(TwaBuckets::from));
+        }
+        let interval_ms = parse_duration_ms(every, "every")?;
+        self.with(py, |c| c.query_twa(series, r, interval_ms, o).map(TwaBuckets::from))
+    }
+
+    /// Readable aggregate (count/sum/min/max/average) query accepting ``datetime``/``timedelta`` or ms.
+    #[pyo3(signature = (
+        series,
+        *,
+        start = None,
+        end = None,
+        every = None,
+        unit = None,
+        count = 1,
+        timezone = None,
+        bounds = None,
+        newest_first = false,
+        limit = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn aggregate(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        every: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+        count: u32,
+        timezone: Option<&Bound<'_, PyAny>>,
+        bounds: Option<&Bound<'_, PyAny>>,
+        newest_first: bool,
+        limit: Option<u64>,
+    ) -> PyResult<Buckets> {
+        let start_ms = parse_timestamp_ms(start, "start")?;
+        let end_ms = parse_timestamp_ms(end, "end")?;
+        validate_window_args(every, unit, count, timezone, bounds)?;
+        let o = opts(if newest_first { "desc" } else { "asc" }, limit)?;
+        let r = range(start_ms, end_ms);
+        if let Some(b) = bounds {
+            let b = ts_column(b)?;
+            return self.with(py, |c| c.query_bounds(series, r, &b.snap(), o).map(buckets));
+        }
+        if unit.is_some() {
+            let g = group(unit, count, timezone)?;
+            return self.with(py, |c| c.query_group(series, r, g.as_ref(), o).map(buckets));
+        }
+        let interval_ms = parse_duration_ms(every, "every")?;
+        self.with(py, |c| c.query_agg_ex(series, r, interval_ms, o).map(buckets))
+    }
+
+    /// Readable spread (variance, standard deviation, range) query accepting ``datetime``/``timedelta`` or ms.
+    #[pyo3(signature = (
+        series,
+        *,
+        start = None,
+        end = None,
+        every = None,
+        unit = None,
+        count = 1,
+        timezone = None,
+        bounds = None,
+        newest_first = false,
+        limit = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn spread(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        every: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+        count: u32,
+        timezone: Option<&Bound<'_, PyAny>>,
+        bounds: Option<&Bound<'_, PyAny>>,
+        newest_first: bool,
+        limit: Option<u64>,
+    ) -> PyResult<Buckets> {
+        let start_ms = parse_timestamp_ms(start, "start")?;
+        let end_ms = parse_timestamp_ms(end, "end")?;
+        validate_window_args(every, unit, count, timezone, bounds)?;
+        let o = opts(if newest_first { "desc" } else { "asc" }, limit)?;
+        let r = range(start_ms, end_ms);
+        if let Some(b) = bounds {
+            let b = ts_column(b)?;
+            return self.with(py, |c| c.query_spread_bounds(series, r, &b.snap(), o).map(Buckets::from));
+        }
+        if unit.is_some() {
+            let g = group(unit, count, timezone)?;
+            return self.with(py, |c| c.query_spread_group(series, r, g.as_ref(), o).map(Buckets::from));
+        }
+        let interval_ms = parse_duration_ms(every, "every")?;
+        self.with(py, |c| c.query_spread(series, r, interval_ms, o).map(Buckets::from))
+    }
+
+    /// Readable LTTB downsampling query accepting ``datetime`` or epoch milliseconds.
+    #[pyo3(signature = (
+        series,
+        *,
+        max_points = 1000,
+        start = None,
+        end = None,
+        newest_first = false,
+        limit = None,
+        numpy = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn downsample<'py>(
+        &self,
+        py: Python<'py>,
+        series: u64,
+        max_points: u64,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        newest_first: bool,
+        limit: Option<u64>,
+        numpy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let start_ms = parse_timestamp_ms(start, "start")?;
+        let end_ms = parse_timestamp_ms(end, "end")?;
+        let o = opts(if newest_first { "desc" } else { "asc" }, limit)?;
+        let rows = self.with(py, |c| c.query_lttb(series, range(start_ms, end_ms), max_points, o))?;
+        rows_to_py(py, rows, numpy)
+    }
+
+    /// Readable raw points query accepting ``datetime`` or epoch milliseconds.
+    #[pyo3(signature = (
+        series,
+        *,
+        start = None,
+        end = None,
+        newest_first = false,
+        limit = None,
+        typed = true,
+        numpy = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn points<'py>(
+        &self,
+        py: Python<'py>,
+        series: u64,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
+        newest_first: bool,
+        limit: Option<u64>,
+        typed: bool,
+        numpy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let start_ms = parse_timestamp_ms(start, "start")?;
+        let end_ms = parse_timestamp_ms(end, "end")?;
+        let o = opts(if newest_first { "desc" } else { "asc" }, limit)?;
+        let r = range(start_ms, end_ms);
+        if typed {
+            let rows = self.with(py, |c| c.query_rows(series, r, o))?;
+            rows_to_py(py, rows, numpy)
+        } else {
+            let p = self.with(py, |c| c.query_points(series, r, o))?;
+            points_to_py(py, p, numpy)
+        }
+    }
+
     /// Deletes the rows of a series with start <= ts < end.
     ///
     /// A delete is a write like any other: a row inserted after it returned

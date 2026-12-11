@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package ai.intellistream.tsdb;
 
+import java.time.Instant;
+
 /**
  * One bucket of an aggregate query.
  *
@@ -30,5 +32,59 @@ public record Bucket(long start, long count, double sum, double min, double max,
      */
     public double avg() {
         return count != 0 ? sum / count : 0.0;
+    }
+
+    /**
+     * The start of this bucket window as an {@link Instant}.
+     *
+     * @return bucket start instant
+     */
+    public Instant windowStart() {
+        return Instant.ofEpochMilli(start);
+    }
+
+    /**
+     * The arithmetic mean ({@code sum / count}, or {@code 0.0} when empty).
+     *
+     * @return mean value
+     */
+    public double average() {
+        return avg();
+    }
+
+    /**
+     * Number of known (non-null) samples in this bucket.
+     *
+     * @return sample count
+     */
+    public long sampleCount() {
+        return count;
+    }
+
+    /**
+     * Exact integer sum for int64/bool series (saturating).
+     *
+     * @return exact integer sum
+     */
+    public long exactSum() {
+        return isum;
+    }
+
+    /**
+     * Exact integer minimum for int64/bool series.
+     *
+     * @return exact integer minimum
+     */
+    public long exactMin() {
+        return imin;
+    }
+
+    /**
+     * Exact integer maximum for int64/bool series.
+     *
+     * @return exact integer maximum
+     */
+    public long exactMax() {
+        return imax;
     }
 }

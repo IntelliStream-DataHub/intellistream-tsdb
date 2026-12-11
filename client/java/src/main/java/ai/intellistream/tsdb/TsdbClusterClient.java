@@ -2,6 +2,7 @@
 package ai.intellistream.tsdb;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
@@ -659,6 +660,261 @@ public final class TsdbClusterClient implements AutoCloseable {
             throws TsdbException {
         int vol = volumeOf(seriesId);
         return exec(() -> addrForVolume(vol), true, c -> c.queryGroup(seriesId, start, end, group, order, limit));
+    }
+
+    /**
+     * Queries aggregated buckets with explicit order and limit directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param intervalMs bucket width in ms ({@code 0} for one bucket)
+     * @param order sort order
+     * @param limit max buckets ({@code 0} for all)
+     * @return buckets
+     * @throws TsdbException on failure
+     */
+    public List<Bucket> queryAgg(long seriesId, long start, long end, long intervalMs, Order order, long limit)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true,
+                c -> c.queryAgg(seriesId, start, end, intervalMs, order, limit));
+    }
+
+    /**
+     * Queries explicit-bound buckets directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param bounds strictly increasing bucket start timestamps in ms
+     * @param order sort order
+     * @param limit max buckets ({@code 0} for all)
+     * @return buckets
+     * @throws TsdbException on failure
+     */
+    public List<Bucket> queryBounds(long seriesId, long start, long end, long[] bounds, Order order, long limit)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true,
+                c -> c.queryBounds(seriesId, start, end, bounds, order, limit));
+    }
+
+    /**
+     * Queries fixed-interval spread buckets directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param intervalMs bucket width in ms ({@code 0} for one bucket)
+     * @param order sort order
+     * @param limit max buckets ({@code 0} for all)
+     * @return spread buckets
+     * @throws TsdbException on failure
+     */
+    public List<SpreadBucket> querySpread(long seriesId, long start, long end, long intervalMs, Order order,
+            long limit) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true,
+                c -> c.querySpread(seriesId, start, end, intervalMs, order, limit));
+    }
+
+    /**
+     * Queries calendar-grouped spread buckets directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param group calendar grouping
+     * @param order sort order
+     * @param limit max buckets ({@code 0} for all)
+     * @return spread buckets
+     * @throws TsdbException on failure
+     */
+    public List<SpreadBucket> querySpreadGroup(long seriesId, long start, long end, Group group, Order order,
+            long limit) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true,
+                c -> c.querySpreadGroup(seriesId, start, end, group, order, limit));
+    }
+
+    /**
+     * Queries explicit-bound spread buckets directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param bounds strictly increasing bucket start timestamps in ms
+     * @param order sort order
+     * @param limit max buckets ({@code 0} for all)
+     * @return spread buckets
+     * @throws TsdbException on failure
+     */
+    public List<SpreadBucket> querySpreadBounds(long seriesId, long start, long end, long[] bounds, Order order,
+            long limit) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true,
+                c -> c.querySpreadBounds(seriesId, start, end, bounds, order, limit));
+    }
+
+    /**
+     * Queries fixed-interval time-weighted averages directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param intervalMs bucket width in ms ({@code 0} for one bucket)
+     * @param opts time-weighted average options
+     * @return time-weighted average buckets
+     * @throws TsdbException on failure
+     */
+    public List<TwaBucket> queryTwa(long seriesId, long start, long end, long intervalMs, TwaOptions opts)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryTwa(seriesId, start, end, intervalMs, opts));
+    }
+
+    /**
+     * Queries calendar-grouped time-weighted averages directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param group calendar grouping
+     * @param opts time-weighted average options
+     * @return time-weighted average buckets
+     * @throws TsdbException on failure
+     */
+    public List<TwaBucket> queryTwaGroup(long seriesId, long start, long end, Group group, TwaOptions opts)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryTwaGroup(seriesId, start, end, group, opts));
+    }
+
+    /**
+     * Queries explicit-bound time-weighted averages directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param bounds strictly increasing bucket start timestamps in ms
+     * @param opts time-weighted average options
+     * @return time-weighted average buckets
+     * @throws TsdbException on failure
+     */
+    public List<TwaBucket> queryTwaBounds(long seriesId, long start, long end, long[] bounds, TwaOptions opts)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.queryTwaBounds(seriesId, start, end, bounds, opts));
+    }
+
+    /**
+     * Queries LTTB-downsampled points directly from {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @param threshold target point count (at least 3)
+     * @param order sort order
+     * @param limit max returned points ({@code 0} for all)
+     * @return downsampled typed points
+     * @throws TsdbException on failure
+     */
+    public ValuePoints queryLttb(long seriesId, long start, long end, long threshold, Order order, long limit)
+            throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true,
+                c -> c.queryLttb(seriesId, start, end, threshold, order, limit));
+    }
+
+    /**
+     * Starts a fluent time-weighted average (TWA) query routed to {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @return fluent time-weighted average query builder
+     */
+    public Queries.TimeWeightedAverageQuery timeWeightedAverage(long seriesId) {
+        return new Queries.TimeWeightedAverageQuery(this, seriesId);
+    }
+
+    /**
+     * Starts a fluent aggregate (count/sum/min/max/average) query routed to {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @return fluent aggregate query builder
+     */
+    public Queries.AggregateQuery aggregate(long seriesId) {
+        return new Queries.AggregateQuery(this, seriesId);
+    }
+
+    /**
+     * Starts a fluent spread (variance/std-dev/range) query routed to {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @return fluent spread query builder
+     */
+    public Queries.SpreadQuery spread(long seriesId) {
+        return new Queries.SpreadQuery(this, seriesId);
+    }
+
+    /**
+     * Starts a fluent LTTB downsampling query routed to {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @return fluent downsampling query builder
+     */
+    public Queries.DownsampleQuery downsample(long seriesId) {
+        return new Queries.DownsampleQuery(this, seriesId);
+    }
+
+    /**
+     * Starts a fluent raw points query routed to {@code seriesId}'s volume leader.
+     *
+     * @param seriesId series id
+     * @return fluent raw points query builder
+     */
+    public Queries.PointsQuery points(long seriesId) {
+        return new Queries.PointsQuery(this, seriesId);
+    }
+
+    /**
+     * Deletes {@code [start, end)} from {@code seriesId}, routed directly to its volume leader.
+     *
+     * @param seriesId series id
+     * @param start inclusive start instant
+     * @param end exclusive end instant
+     * @throws TsdbException on failure
+     */
+    public void deleteRange(long seriesId, Instant start, Instant end) throws TsdbException {
+        Objects.requireNonNull(start, "start");
+        Objects.requireNonNull(end, "end");
+        deleteRange(seriesId, start.toEpochMilli(), end.toEpochMilli());
+    }
+
+    /**
+     * Sets per-series retention using a {@link Duration} ({@link Duration#ZERO} disables).
+     *
+     * @param seriesId series id
+     * @param retention retention duration
+     * @throws TsdbException on failure
+     */
+    public void setRetention(long seriesId, Duration retention) throws TsdbException {
+        Objects.requireNonNull(retention, "retention");
+        if (retention.isNegative())
+            throw new IllegalArgumentException("retention must not be negative");
+        long ms = retention.isZero() ? 0L : Math.max(1L, retention.toMillis());
+        setRetention(seriesId, ms);
+    }
+
+    /**
+     * Reads per-series retention as a {@link Duration} ({@link Duration#ZERO} means no limit).
+     *
+     * @param seriesId series id
+     * @return retention duration
+     * @throws TsdbException on failure
+     */
+    public Duration getRetentionDuration(long seriesId) throws TsdbException {
+        return Duration.ofMillis(getRetention(seriesId));
     }
 
     /**

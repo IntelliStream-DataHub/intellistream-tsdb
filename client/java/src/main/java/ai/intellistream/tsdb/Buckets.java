@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package ai.intellistream.tsdb;
 
+import java.time.Duration;
 import java.util.Objects;
 
 /**
@@ -57,6 +58,20 @@ public final class Buckets {
      */
     public static Buckets every(long intervalMs) {
         return new Buckets(Kind.EVERY, intervalMs, null, null, null);
+    }
+
+    /**
+     * Buckets of {@code interval} for every series, aligned to multiples of it ({@link Duration#ZERO}: one bucket).
+     *
+     * @param interval the bucket width
+     * @return the buckets
+     */
+    public static Buckets every(Duration interval) {
+        Objects.requireNonNull(interval, "interval");
+        if (interval.isNegative())
+            throw new IllegalArgumentException("negative interval");
+        long ms = interval.isZero() ? 0L : Math.max(1L, interval.toMillis());
+        return every(ms);
     }
 
     /**

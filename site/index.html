@@ -350,7 +350,7 @@ int main(int argc, char **argv)
     login.user = argc &gt; 3 ? argv[3] : NULL;          /* NULL: no login */
     login.password_file = argc &gt; 4 ? argv[4] : NULL; /* never the password itself: argv is visible in ps */
     const int64_t start = 1717200000000; /* 2024-06-01 00:00:00 UTC, in milliseconds */
-    const int64_t end = start + 86400000;
+    const int64_t end = start + TSDB_DAYS(1);
 
     int rc = 0;
     tsdbc *c = NULL;
@@ -367,7 +367,7 @@ int main(int argc, char **argv)
     static int64_t times[N];
     static float values[N];
     for (int i = 0; i &lt; N; i++) {
-        times[i] = start + (int64_t)i * 60000;
+        times[i] = start + (int64_t)i * TSDB_MINUTES(1);
         values[i] = 50.0f + 10.0f * sinf((float)i / 229.0f);
     }
     CHECK(tsdbc_insert_series(c, flow, times, values, N)); /* the server has it on disk when this returns */
@@ -378,13 +378,25 @@ int main(int argc, char **argv)
     printf("read %zu rows, the first: %" PRId64 " %.2f\n", seen.rows, seen.first_ts, seen.first_value);
 
     size_t nhours;
-    CHECK(tsdbc_query_agg(c, flow, start, end, 3600000, &amp;hours, &amp;nhours)); /* one summary per hour */
+    tsdbc_agg_request hourly = {
+        .series = flow,
+        .start_ms = start,
+        .end_ms = end,
+        .every_ms = TSDB_HOURS(1),
+    };
+    CHECK(tsdbc_aggregate(c, &amp;hourly, &amp;hours, &amp;nhours)); /* one summary per hour */
     if (nhours &gt; 0) /* an empty time range gives no buckets */
         printf("%zu hours, the first average: %.2f\n", nhours, tsdb_bucket_avg(&amp;hours[0]));
 
     size_t ndays;
     tsdb_group day = {TSDB_DAY, 1, "Europe/Oslo"};
-    CHECK(tsdbc_query_group(c, flow, start, end, &amp;day, NULL, &amp;days, &amp;ndays)); /* one summary per Oslo day */
+    tsdbc_agg_request daily = {
+        .series = flow,
+        .start_ms = start,
+        .end_ms = end,
+        .calendar = &amp;day,
+    };
+    CHECK(tsdbc_aggregate(c, &amp;daily, &amp;days, &amp;ndays)); /* one summary per Oslo day */
     for (size_t i = 0; i &lt; ndays; i++)
         printf("Oslo day %zu: %" PRIu64 " rows, average %.2f\n", i + 1, days[i].count, tsdb_bucket_avg(&amp;days[i]));
 
@@ -399,7 +411,8 @@ done:
 <code>build/client-example 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code>.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">
-<pre><code class="language-rust" data-src="client/rust/examples/quickstart.rs">use tsdb_client::{Client, ConnectOptions, Group, QueryOpts, Unit};
+<pre><code class="language-rust" data-src="client/rust/examples/quickstart.rs">use std::time::Duration;
+use tsdb_client::{Client, ConnectOptions, Group};
 
 fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
     // Connect to tsdbd and log in. The arguments, all optional: the address, the user and its password file.
@@ -420,19 +433,24 @@ fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
     client.insert_series(id, &amp;ts, &amp;values)?;
 
     // Read the newest three values.
-    for (t, v) in client.query_points(id, .., QueryOpts::desc().limit(3))?.iter() {
+    for (t, v) in client.points(id).all_time().newest_first().limit(3).execute()?.iter() {
         println!("raw  {t} {v}");
     }
 
     // Count, average, min and max per hour, for the first six hours.
-    for b in client.query_agg(id, t0..t0 + 6 * 3_600_000, 3_600_000)? {
-        println!("hour {} count {} avg {:.2} min {} max {}", b.start, b.count, b.avg(), b.min, b.max);
+    for b in client
+        .aggregate(id)
+        .between_ms(t0, t0 + 6 * 3_600_000)
+        .every(Duration::from_secs(3600))
+        .execute()?
+    {
+        println!("hour {} count {} avg {:.2} min {} max {}", b.start, b.sample_count(), b.average(), b.min, b.max);
     }
 
     // Sum per day, where days begin at midnight in Oslo.
-    let days = Group::new(Unit::Day).timezone("Europe/Oslo");
-    for b in client.query_group(id, .., Some(&amp;days), QueryOpts::asc())? {
-        println!("day  {} count {} sum {}", b.start, b.count, b.sum);
+    let days = Group::days().in_time_zone("Europe/Oslo");
+    for b in client.aggregate(id).all_time().by_calendar(days).execute()? {
+        println!("day  {} count {} sum {}", b.start, b.sample_count(), b.sum);
     }
 
     client.close()
@@ -441,7 +459,8 @@ fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
 in client/rust.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="python">
-<pre><code class="language-python" data-src="client/python/README.md#Quick start">from tsdb_client import Client
+<pre><code class="language-python" data-src="client/python/README.md#Quick start">from datetime import timedelta
+from tsdb_client import Client
 
 # Connect and log in as admin, with the password from the file of step 1.
 # The connection closes at the end of the with block.
@@ -456,17 +475,17 @@ with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/
     client.insert_series(series, ts, values)
 
     # Read the newest three values.
-    newest_ts, newest_values = client.query_raw(series, order="desc", limit=3)
+    newest_ts, newest_values = client.points(series, newest_first=True, limit=3)
     for t, v in zip(newest_ts, newest_values):
         print("raw ", int(t), float(v))
 
     # Count, average, min and max per hour, for the first six hours.
-    for b in client.query_agg(series, t0, t0 + 6 * 3_600_000, interval_ms=3_600_000):
-        print("hour", b.start, b.count, round(b.avg, 2), b.min, b.max)
+    for b in client.aggregate(series, start=t0, end=t0 + 6 * 3_600_000, every=timedelta(hours=1)):
+        print("hour", b.start, b.sample_count, round(b.average, 2), b.min, b.max)
 
     # Sum per day, where days begin at midnight in Oslo.
-    for b in client.query_group(series, unit="day", timezone="Europe/Oslo"):
-        print("day ", b.start, b.count, b.sum)</code></pre>
+    for b in client.aggregate(series, unit="day", timezone="Europe/Oslo"):
+        print("day ", b.start, b.sample_count, b.sum)</code></pre>
 <p class="code-source">The quick start of client/python/README.md.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
@@ -475,12 +494,11 @@ with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/
 import ai.intellistream.tsdb.Bucket;
 import ai.intellistream.tsdb.ConnectOptions;
 import ai.intellistream.tsdb.Group;
-import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Points;
 import ai.intellistream.tsdb.TsdbClient;
-import ai.intellistream.tsdb.Unit;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 
 /**
@@ -510,30 +528,31 @@ public final class Example {
             long pump = client.series("pump7.flow_m3h"); // get or create
 
             // One reading per minute for a day, from 2024-03-01T00:00Z, as a single batch.
-            long t0 = Instant.parse("2024-03-01T00:00:00Z").toEpochMilli();
+            Instant start = Instant.parse("2024-03-01T00:00:00Z");
+            Instant end = start.plus(Duration.ofDays(1));
             int n = 24 * 60;
             long[] ts = new long[n];
             float[] values = new float[n];
             for (int i = 0; i &lt; n; i++) {
-                ts[i] = t0 + i * 60_000L;
+                ts[i] = start.plus(Duration.ofMinutes(i)).toEpochMilli();
                 values[i] = 40 + (i % 60) / 10f;
             }
             client.insert(pump, ts, values);
 
             // Raw points: the three newest.
-            Points newest = client.queryPoints(pump, Long.MIN_VALUE, Long.MAX_VALUE, Order.DESC, 3);
+            Points newest = client.points(pump).allTime().newestFirst().limit(3).execute();
             for (int i = 0; i &lt; newest.size(); i++)
                 System.out.printf("%s %.1f%n", Instant.ofEpochMilli(newest.timestamp(i)), newest.value(i));
 
             // Aggregates over fixed 6-hour intervals.
-            for (Bucket b : client.queryAgg(pump, t0, t0 + 86_400_000L, 6 * 3_600_000L))
-                System.out.printf("%s count %d avg %.2f min %.1f max %.1f%n", Instant.ofEpochMilli(b.start()),
-                        b.count(), b.avg(), b.min(), b.max());
+            for (Bucket b : client.aggregate(pump).between(start, end).every(Duration.ofHours(6)).execute())
+                System.out.printf("%s count %d avg %.2f min %.1f max %.1f%n", b.windowStart(),
+                        b.sampleCount(), b.average(), b.min(), b.max());
 
             // Calendar days in Oslo (UTC+1 in March): the UTC day spans two local days.
-            Group osloDays = Group.of(Unit.DAY).in("Europe/Oslo");
-            for (Bucket b : client.queryGroup(pump, Long.MIN_VALUE, Long.MAX_VALUE, osloDays))
-                System.out.printf("Oslo day from %s: %d points%n", Instant.ofEpochMilli(b.start()), b.count());
+            Group osloDays = Group.days().inTimeZone("Europe/Oslo");
+            for (Bucket b : client.aggregate(pump).allTime().byCalendar(osloDays).execute())
+                System.out.printf("Oslo day from %s: %d points%n", b.windowStart(), b.sampleCount());
         }
     }
 }</code></pre>

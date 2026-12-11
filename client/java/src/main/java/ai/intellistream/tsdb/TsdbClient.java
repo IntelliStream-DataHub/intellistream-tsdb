@@ -13,6 +13,7 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -3522,6 +3523,98 @@ public final class TsdbClient implements AutoCloseable {
             check(st);
             return v;
         });
+    }
+
+    /**
+     * Sets the per-series retention limit using a {@link Duration} ({@link Duration#ZERO} disables retention).
+     *
+     * @param series the series id
+     * @param retention the maximum age to keep
+     * @throws TsdbException on failure
+     */
+    public void setRetention(long series, Duration retention) throws TsdbException {
+        Objects.requireNonNull(retention, "retention");
+        if (retention.isNegative())
+            throw new IllegalArgumentException("retention must not be negative");
+        long ms = retention.isZero() ? 0L : Math.max(1L, retention.toMillis());
+        setRetention(series, ms);
+    }
+
+    /**
+     * Returns the retention limit of a series as a {@link Duration} ({@link Duration#ZERO} means no limit).
+     *
+     * @param series the series id
+     * @return retention duration
+     * @throws TsdbException on failure
+     */
+    public Duration retentionDuration(long series) throws TsdbException {
+        return Duration.ofMillis(retention(series));
+    }
+
+    /**
+     * Deletes all points in the half-open time range {@code [start, end)} for {@code series}.
+     *
+     * @param series the series id
+     * @param start inclusive start instant
+     * @param end exclusive end instant
+     * @throws TsdbException on failure
+     */
+    public void deleteRange(long series, Instant start, Instant end) throws TsdbException {
+        Objects.requireNonNull(start, "start");
+        Objects.requireNonNull(end, "end");
+        deleteRange(series, start.toEpochMilli(), end.toEpochMilli());
+    }
+
+    // ------------------------------------------------------------- fluent queries
+
+    /**
+     * Starts a fluent time-weighted average (TWA) query for {@code series}.
+     *
+     * @param series the series id
+     * @return fluent time-weighted average query builder
+     */
+    public Queries.TimeWeightedAverageQuery timeWeightedAverage(long series) {
+        return new Queries.TimeWeightedAverageQuery(this, series);
+    }
+
+    /**
+     * Starts a fluent aggregate (count/sum/min/max/average) query for {@code series}.
+     *
+     * @param series the series id
+     * @return fluent aggregate query builder
+     */
+    public Queries.AggregateQuery aggregate(long series) {
+        return new Queries.AggregateQuery(this, series);
+    }
+
+    /**
+     * Starts a fluent spread (variance/std-dev/range) query for {@code series}.
+     *
+     * @param series the series id
+     * @return fluent spread query builder
+     */
+    public Queries.SpreadQuery spread(long series) {
+        return new Queries.SpreadQuery(this, series);
+    }
+
+    /**
+     * Starts a fluent LTTB downsampling query for {@code series}.
+     *
+     * @param series the series id
+     * @return fluent downsampling query builder
+     */
+    public Queries.DownsampleQuery downsample(long series) {
+        return new Queries.DownsampleQuery(this, series);
+    }
+
+    /**
+     * Starts a fluent raw points query for {@code series}.
+     *
+     * @param series the series id
+     * @return fluent raw points query builder
+     */
+    public Queries.PointsQuery points(long series) {
+        return new Queries.PointsQuery(this, series);
     }
 
     // ------------------------------------------------------------- maintenance

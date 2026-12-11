@@ -20,6 +20,7 @@ Errors are raised as TsdbError; its code is one of the ERR_* numbers.
 import os
 import pathlib
 from collections.abc import Sequence
+from datetime import datetime, timedelta
 from types import TracebackType
 from typing import Any, Literal, TypedDict, final, overload
 from zoneinfo import ZoneInfo
@@ -94,6 +95,8 @@ _ValueType = Literal["float32", "float64", "int64", "bool", "state"]
 # sequence with None for nulls.
 _TypedValues = Buffer | Sequence[float | int | bool | None]
 _TimeZone = str | ZoneInfo
+_Timestamp = int | datetime
+_Duration = int | timedelta
 
 class TsdbError(Exception):
     """An error from tsdbd or the client; `code` is the TSDB_ERR_* number (negative)."""
@@ -231,6 +234,36 @@ class Bucket:
     @property
     def stddev_samp(self) -> float:
         """Sample standard deviation (spread queries only)."""
+    @property
+    def window_start(self) -> datetime | None:
+        """Bucket start as a UTC ``datetime.datetime``, or ``None`` when outside Python's representable year range (e.g. unbounded single bucket)."""
+    @property
+    def average(self) -> float:
+        """Readable alias for ``avg`` (mean value, 0.0 when empty)."""
+    @property
+    def sample_count(self) -> int:
+        """Readable alias for ``count`` (number of known non-null values)."""
+    @property
+    def exact_sum(self) -> int:
+        """Readable alias for ``isum``."""
+    @property
+    def exact_min(self) -> int:
+        """Readable alias for ``imin``."""
+    @property
+    def exact_max(self) -> int:
+        """Readable alias for ``imax``."""
+    @property
+    def population_variance(self) -> float:
+        """Readable alias for ``var_pop`` (spread queries only)."""
+    @property
+    def sample_variance(self) -> float:
+        """Readable alias for ``var_samp`` (spread queries only)."""
+    @property
+    def population_std_dev(self) -> float:
+        """Readable alias for ``stddev_pop`` (spread queries only)."""
+    @property
+    def sample_std_dev(self) -> float:
+        """Readable alias for ``stddev_samp`` (spread queries only)."""
 
 @final
 class Buckets(Sequence[Bucket]):
@@ -291,6 +324,24 @@ class Buckets(Sequence[Bucket]):
     @property
     def stddev_samp(self) -> Any:
         """Sample standard deviations (float64; spread queries only)."""
+    @property
+    def average(self) -> Any:
+        """Readable alias for ``avg``."""
+    @property
+    def sample_counts(self) -> Any:
+        """Readable alias for ``counts``."""
+    @property
+    def population_variance(self) -> Any:
+        """Readable alias for ``var_pop`` (spread queries only)."""
+    @property
+    def sample_variance(self) -> Any:
+        """Readable alias for ``var_samp`` (spread queries only)."""
+    @property
+    def population_std_dev(self) -> Any:
+        """Readable alias for ``stddev_pop`` (spread queries only)."""
+    @property
+    def sample_std_dev(self) -> Any:
+        """Readable alias for ``stddev_samp`` (spread queries only)."""
     def count(self, value: Any) -> int:
         """Number of buckets equal to `value` (the sequence method; the column is counts)."""
     def index(self, value: Any, start: int = 0, stop: int = ...) -> int:
@@ -442,6 +493,21 @@ class TwaBucket:
     @property
     def count(self) -> int:
         """Known readings in the bucket (and in the query's range)."""
+    @property
+    def window_start(self) -> datetime | None:
+        """Start of this time window as a UTC ``datetime.datetime``, or ``None`` when outside Python's representable year range (e.g. unbounded single bucket)."""
+    @property
+    def average(self) -> float:
+        """Readable alias for ``twa`` (time-weighted average, NaN when uncovered)."""
+    @property
+    def covered_duration(self) -> timedelta:
+        """Covered time as a ``datetime.timedelta``."""
+    @property
+    def sample_count(self) -> int:
+        """Readable alias for ``count`` (number of known readings)."""
+    @property
+    def has_data(self) -> bool:
+        """Whether this window has a finite covered time-weighted average."""
 
 @final
 class TwaBuckets(Sequence[TwaBucket]):
@@ -459,6 +525,12 @@ class TwaBuckets(Sequence[TwaBucket]):
     @property
     def twa(self) -> Any:
         """Time-weighted averages (float64; NaN where nothing is covered)."""
+    @property
+    def average(self) -> Any:
+        """Readable alias for ``twa``."""
+    @property
+    def sample_counts(self) -> Any:
+        """Readable alias for ``counts``."""
     @property
     def area(self) -> Any:
         """Integrals of the value over time, value x ms (float64)."""
@@ -1377,6 +1449,89 @@ class Client:
         Raises:
             TsdbError: ERR_INVALID for a threshold below 3 or a state series.
         """
+    def time_weighted_average(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        every: _Duration | None = None,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        interpolation: _TwaMethod = "step",
+        max_gap: _Duration | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+    ) -> TwaBuckets:
+        """Readable time-weighted average query accepting ``datetime``/``timedelta`` or epoch milliseconds.
+
+        Example::
+
+            hourly = client.time_weighted_average(
+                flow,
+                start=start_dt,
+                end=end_dt,
+                every=timedelta(hours=1),
+                interpolation="linear",
+                max_gap=timedelta(minutes=10),
+            )
+        """
+    def aggregate(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        every: _Duration | None = None,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+    ) -> Buckets:
+        """Readable aggregate (count/sum/min/max/average) query accepting ``datetime``/``timedelta`` or ms."""
+    def spread(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        every: _Duration | None = None,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+    ) -> Buckets:
+        """Readable spread (variance, standard deviation, range) query accepting ``datetime``/``timedelta`` or ms."""
+    def downsample(
+        self,
+        series: int,
+        *,
+        max_points: int = 1000,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+        numpy: bool | None = None,
+    ) -> tuple[Any, Any]:
+        """Readable LTTB downsampling query accepting ``datetime`` or epoch milliseconds."""
+    def points(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+        typed: bool = True,
+        numpy: bool | None = None,
+    ) -> tuple[Any, Any]:
+        """Readable raw points query accepting ``datetime`` or epoch milliseconds."""
     def delete_range(self, series: int, start: int | None, end: int | None) -> None:
         """Deletes the rows of a series with start <= ts < end.
 
@@ -2121,6 +2276,77 @@ class ClusterClient:
         """Queries typed rows (with nulls) directly from `series`'s volume leader."""
     def query_agg(self, series: int, start: int | None = None, end: int | None = None, interval_ms: int = 0) -> Buckets:
         """Queries aggregated buckets directly from `series`'s volume leader."""
+    def time_weighted_average(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        every: _Duration | None = None,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        interpolation: _TwaMethod = "step",
+        max_gap: _Duration | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+    ) -> TwaBuckets:
+        """Readable time-weighted average query routed directly to `series`'s volume leader."""
+    def aggregate(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        every: _Duration | None = None,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+    ) -> Buckets:
+        """Readable aggregate query routed directly to `series`'s volume leader."""
+    def spread(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        every: _Duration | None = None,
+        unit: _Unit | None = None,
+        count: int = 1,
+        timezone: _TimeZone | None = None,
+        bounds: _Timestamps | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+    ) -> Buckets:
+        """Readable spread query routed directly to `series`'s volume leader."""
+    def downsample(
+        self,
+        series: int,
+        *,
+        max_points: int = 1000,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+        numpy: bool | None = None,
+    ) -> tuple[Any, Any]:
+        """Readable LTTB downsampling query routed directly to `series`'s volume leader."""
+    def points(
+        self,
+        series: int,
+        *,
+        start: _Timestamp | None = None,
+        end: _Timestamp | None = None,
+        newest_first: bool = False,
+        limit: int | None = None,
+        typed: bool = True,
+        numpy: bool | None = None,
+    ) -> tuple[Any, Any]:
+        """Readable raw points query routed directly to `series`'s volume leader."""
     def delete_range(self, series: int, start: int | None = None, end: int | None = None) -> None:
         """Deletes `[start, end)` from `series`, routed directly to its volume leader."""
     def set_retention(self, series: int, limit_ms: int) -> None:

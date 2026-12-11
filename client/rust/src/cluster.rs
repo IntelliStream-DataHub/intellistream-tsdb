@@ -937,6 +937,119 @@ impl ClusterClient {
         self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.query_twa(series, start..end, interval_ms, opts))
     }
 
+    /// Queries calendar-grouped time-weighted averages directly from `series`'s volume leader.
+    pub fn query_twa_group(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        group: Option<&Group>,
+        opts: TwaOpts,
+    ) -> Result<Vec<TwaBucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.query_twa_group(series, start..end, group, opts))
+    }
+
+    /// Queries explicit-bounds time-weighted averages directly from `series`'s volume leader.
+    pub fn query_twa_bounds(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        bounds_ms: &[i64],
+        opts: TwaOpts,
+    ) -> Result<Vec<TwaBucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| {
+            c.query_twa_bounds(series, start..end, bounds_ms, opts)
+        })
+    }
+
+    /// Queries aggregated buckets with explicit options directly from `series`'s volume leader.
+    pub fn query_agg_ex(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        interval_ms: i64,
+        opts: QueryOpts,
+    ) -> Result<Vec<Bucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| {
+            c.query_agg_ex(series, start..end, interval_ms, opts)
+        })
+    }
+
+    /// Queries fixed-interval spread buckets directly from `series`'s volume leader.
+    pub fn query_spread(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        interval_ms: i64,
+        opts: QueryOpts,
+    ) -> Result<Vec<crate::types::SpreadBucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| {
+            c.query_spread(series, start..end, interval_ms, opts)
+        })
+    }
+
+    /// Queries calendar-grouped spread buckets directly from `series`'s volume leader.
+    pub fn query_spread_group(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        group: Option<&Group>,
+        opts: QueryOpts,
+    ) -> Result<Vec<crate::types::SpreadBucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| {
+            c.query_spread_group(series, start..end, group, opts)
+        })
+    }
+
+    /// Queries explicit-bounds spread buckets directly from `series`'s volume leader.
+    pub fn query_spread_bounds(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        bounds_ms: &[i64],
+        opts: QueryOpts,
+    ) -> Result<Vec<crate::types::SpreadBucket>> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| {
+            c.query_spread_bounds(series, start..end, bounds_ms, opts)
+        })
+    }
+
+    /// Starts a fluent time-weighted average (TWA) query routed to `series`'s volume leader.
+    pub fn time_weighted_average(&self, series: SeriesId) -> crate::fluent::TimeWeightedAverageQuery<'_> {
+        crate::fluent::TimeWeightedAverageQuery::for_cluster(self, series)
+    }
+
+    /// Starts a fluent aggregate (count/sum/min/max/average) query routed to `series`'s volume leader.
+    pub fn aggregate(&self, series: SeriesId) -> crate::fluent::AggregateQuery<'_> {
+        crate::fluent::AggregateQuery::for_cluster(self, series)
+    }
+
+    /// Starts a fluent spread (variance/std-dev/range) query routed to `series`'s volume leader.
+    pub fn spread(&self, series: SeriesId) -> crate::fluent::SpreadQuery<'_> {
+        crate::fluent::SpreadQuery::for_cluster(self, series)
+    }
+
+    /// Starts a fluent LTTB downsampling query routed to `series`'s volume leader.
+    pub fn downsample(&self, series: SeriesId) -> crate::fluent::DownsampleQuery<'_> {
+        crate::fluent::DownsampleQuery::for_cluster(self, series)
+    }
+
+    /// Starts a fluent raw points query routed to `series`'s volume leader.
+    pub fn points(&self, series: SeriesId) -> crate::fluent::PointsQuery<'_> {
+        crate::fluent::PointsQuery::for_cluster(self, series)
+    }
+
     /// Queries LTTB-downsampled rows directly from `series`'s volume leader.
     pub fn query_lttb(
         &self,
@@ -1045,6 +1158,17 @@ impl ClusterClient {
     pub fn retention(&self, series: SeriesId) -> Result<i64> {
         let vol = volume_of(series);
         self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.retention(series))
+    }
+
+    /// Sets per-series retention using a [`Duration`] (`Duration::ZERO` disables retention).
+    pub fn set_retention_duration(&self, series: SeriesId, retention: Duration) -> Result<()> {
+        self.set_retention(series, crate::types::duration_to_ms_i64(retention))
+    }
+
+    /// Reads per-series retention as a [`Duration`] (`Duration::ZERO` means no limit).
+    pub fn retention_duration(&self, series: SeriesId) -> Result<Duration> {
+        let ms = self.retention(series)?;
+        Ok(Duration::from_millis(ms.max(0) as u64))
     }
 }
 

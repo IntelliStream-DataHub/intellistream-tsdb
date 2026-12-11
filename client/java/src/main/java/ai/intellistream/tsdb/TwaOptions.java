@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package ai.intellistream.tsdb;
 
+import java.time.Duration;
 import java.util.Objects;
 
 /**
@@ -8,7 +9,10 @@ import java.util.Objects;
  * most buckets to return. Immutable; each method returns a changed copy.
  *
  * <pre>{@code
- * TwaOptions o = TwaOptions.linear().maxGap(60_000).order(Order.DESC).limit(10);
+ * TwaOptions o = TwaOptions.linear()
+ *         .ignoreGapsLongerThan(Duration.ofMinutes(10))
+ *         .newestFirst()
+ *         .limit(10);
  * }</pre>
  *
  * @param method step or linear
@@ -60,6 +64,40 @@ public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limi
     }
 
     /**
+     * Limits the gap a segment may span using a {@link Duration}; {@link Duration#ZERO} means no limit.
+     *
+     * @param maxGap the longest gap between readings a segment may span
+     * @return these options with that gap
+     */
+    public TwaOptions maxGap(Duration maxGap) {
+        Objects.requireNonNull(maxGap, "maxGap");
+        if (maxGap.isNegative())
+            throw new IllegalArgumentException("negative maxGap");
+        long ms = maxGap.isZero() ? 0L : Math.max(1L, maxGap.toMillis());
+        return new TwaOptions(method, ms, order, limit);
+    }
+
+    /**
+     * Readable alias for {@link #maxGap(Duration)}: gaps longer than {@code maxGap} are treated as stale and
+     * excluded from the average.
+     *
+     * @param maxGap maximum allowed gap between consecutive readings
+     * @return these options with that gap
+     */
+    public TwaOptions ignoreGapsLongerThan(Duration maxGap) {
+        return maxGap(maxGap);
+    }
+
+    /**
+     * Returns the configured maximum gap as a {@link Duration} ({@link Duration#ZERO} means no limit).
+     *
+     * @return configured maximum gap
+     */
+    public Duration maxGapDuration() {
+        return Duration.ofMillis(maxGapMs);
+    }
+
+    /**
      * The order of the buckets.
      *
      * @param o oldest or newest bucket first
@@ -67,6 +105,24 @@ public record TwaOptions(TwaMethod method, long maxGapMs, Order order, long limi
      */
     public TwaOptions order(Order o) {
         return new TwaOptions(method, maxGapMs, o, limit);
+    }
+
+    /**
+     * Return buckets oldest first ({@link Order#ASC}).
+     *
+     * @return these options ordered oldest first
+     */
+    public TwaOptions oldestFirst() {
+        return order(Order.ASC);
+    }
+
+    /**
+     * Return buckets newest first ({@link Order#DESC}).
+     *
+     * @return these options ordered newest first
+     */
+    public TwaOptions newestFirst() {
+        return order(Order.DESC);
     }
 
     /**

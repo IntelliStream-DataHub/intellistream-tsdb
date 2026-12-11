@@ -17,6 +17,7 @@ Example:
 import os
 import pathlib
 from collections.abc import Sequence
+from datetime import datetime, timedelta
 from types import TracebackType
 from typing import Any, Literal, final, overload
 from zoneinfo import ZoneInfo
@@ -103,6 +104,36 @@ class Bucket:
     @property
     def stddev_samp(self) -> float:
         """Sample standard deviation (spread queries only)."""
+    @property
+    def window_start(self) -> datetime | None:
+        """Bucket start as a UTC ``datetime.datetime``, or ``None`` when outside Python's representable year range (e.g. unbounded single bucket)."""
+    @property
+    def average(self) -> float:
+        """Readable alias for ``avg`` (mean value, 0.0 when empty)."""
+    @property
+    def sample_count(self) -> int:
+        """Readable alias for ``count`` (number of known non-null values)."""
+    @property
+    def exact_sum(self) -> int:
+        """Readable alias for ``isum``."""
+    @property
+    def exact_min(self) -> int:
+        """Readable alias for ``imin``."""
+    @property
+    def exact_max(self) -> int:
+        """Readable alias for ``imax``."""
+    @property
+    def population_variance(self) -> float:
+        """Readable alias for ``var_pop`` (spread queries only)."""
+    @property
+    def sample_variance(self) -> float:
+        """Readable alias for ``var_samp`` (spread queries only)."""
+    @property
+    def population_std_dev(self) -> float:
+        """Readable alias for ``stddev_pop`` (spread queries only)."""
+    @property
+    def sample_std_dev(self) -> float:
+        """Readable alias for ``stddev_samp`` (spread queries only)."""
 
 @final
 class Buckets(Sequence[Bucket]):
@@ -163,6 +194,24 @@ class Buckets(Sequence[Bucket]):
     @property
     def stddev_samp(self) -> Any:
         """Sample standard deviations (float64; spread queries only)."""
+    @property
+    def average(self) -> Any:
+        """Readable alias for ``avg``."""
+    @property
+    def sample_counts(self) -> Any:
+        """Readable alias for ``counts``."""
+    @property
+    def population_variance(self) -> Any:
+        """Readable alias for ``var_pop`` (spread queries only)."""
+    @property
+    def sample_variance(self) -> Any:
+        """Readable alias for ``var_samp`` (spread queries only)."""
+    @property
+    def population_std_dev(self) -> Any:
+        """Readable alias for ``stddev_pop`` (spread queries only)."""
+    @property
+    def sample_std_dev(self) -> Any:
+        """Readable alias for ``stddev_samp`` (spread queries only)."""
     def count(self, value: Any) -> int:
         """Number of buckets equal to `value` (the sequence method; the column is counts)."""
     def index(self, value: Any, start: int = 0, stop: int = ...) -> int:
@@ -314,6 +363,21 @@ class TwaBucket:
     @property
     def count(self) -> int:
         """Known readings in the bucket (and in the query's range)."""
+    @property
+    def window_start(self) -> datetime | None:
+        """Start of this time window as a UTC ``datetime.datetime``, or ``None`` when outside Python's representable year range (e.g. unbounded single bucket)."""
+    @property
+    def average(self) -> float:
+        """Readable alias for ``twa`` (time-weighted average, NaN when uncovered)."""
+    @property
+    def covered_duration(self) -> timedelta:
+        """Covered time as a ``datetime.timedelta``."""
+    @property
+    def sample_count(self) -> int:
+        """Readable alias for ``count`` (number of known readings)."""
+    @property
+    def has_data(self) -> bool:
+        """Whether this window has a finite covered time-weighted average."""
 
 @final
 class TwaBuckets(Sequence[TwaBucket]):
@@ -331,6 +395,12 @@ class TwaBuckets(Sequence[TwaBucket]):
     @property
     def twa(self) -> Any:
         """Time-weighted averages (float64; NaN where nothing is covered)."""
+    @property
+    def average(self) -> Any:
+        """Readable alias for ``twa``."""
+    @property
+    def sample_counts(self) -> Any:
+        """Readable alias for ``counts``."""
     @property
     def area(self) -> Any:
         """Integrals of the value over time, value x ms (float64)."""

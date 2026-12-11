@@ -2394,6 +2394,44 @@ impl Client {
         })
     }
 
+    /// Sets the per-series retention limit using a [`Duration`] (`Duration::ZERO` disables retention).
+    pub fn set_retention_duration(&mut self, series: SeriesId, retention: Duration) -> Result<()> {
+        self.set_retention(series, crate::types::duration_to_ms_i64(retention))
+    }
+
+    /// Reads the per-series retention limit as a [`Duration`] (`Duration::ZERO` means no limit).
+    pub fn retention_duration(&mut self, series: SeriesId) -> Result<Duration> {
+        let ms = self.retention(series)?;
+        Ok(Duration::from_millis(ms.max(0) as u64))
+    }
+
+    // -------------------------------------------------------- fluent queries
+
+    /// Starts a fluent time-weighted average (TWA) query for `series`.
+    pub fn time_weighted_average(&mut self, series: SeriesId) -> crate::fluent::TimeWeightedAverageQuery<'_> {
+        crate::fluent::TimeWeightedAverageQuery::for_client(self, series)
+    }
+
+    /// Starts a fluent aggregate (count/sum/min/max/average) query for `series`.
+    pub fn aggregate(&mut self, series: SeriesId) -> crate::fluent::AggregateQuery<'_> {
+        crate::fluent::AggregateQuery::for_client(self, series)
+    }
+
+    /// Starts a fluent spread (variance/std-dev/range) query for `series`.
+    pub fn spread(&mut self, series: SeriesId) -> crate::fluent::SpreadQuery<'_> {
+        crate::fluent::SpreadQuery::for_client(self, series)
+    }
+
+    /// Starts a fluent LTTB downsampling query for `series`.
+    pub fn downsample(&mut self, series: SeriesId) -> crate::fluent::DownsampleQuery<'_> {
+        crate::fluent::DownsampleQuery::for_client(self, series)
+    }
+
+    /// Starts a fluent raw points query for `series`.
+    pub fn points(&mut self, series: SeriesId) -> crate::fluent::PointsQuery<'_> {
+        crate::fluent::PointsQuery::for_client(self, series)
+    }
+
     // -------------------------------------------------------- maintenance
 
     /// Makes everything written so far durable on the server, without writing

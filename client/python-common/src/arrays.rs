@@ -616,6 +616,42 @@ impl Buckets {
         self.spread_column(py, 4)
     }
 
+    /// Readable alias for ``avg``.
+    #[getter]
+    fn average<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.avg(py)
+    }
+
+    /// Readable alias for ``counts``.
+    #[getter]
+    fn sample_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.counts(py)
+    }
+
+    /// Readable alias for ``var_pop`` (spread queries only).
+    #[getter]
+    fn population_variance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.var_pop(py)
+    }
+
+    /// Readable alias for ``var_samp`` (spread queries only).
+    #[getter]
+    fn sample_variance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.var_samp(py)
+    }
+
+    /// Readable alias for ``stddev_pop`` (spread queries only).
+    #[getter]
+    fn population_std_dev<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.stddev_pop(py)
+    }
+
+    /// Readable alias for ``stddev_samp`` (spread queries only).
+    #[getter]
+    fn sample_std_dev<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.stddev_samp(py)
+    }
+
     fn __len__(&self) -> usize {
         self.cols.len()
     }
@@ -904,6 +940,36 @@ impl TwaBucket {
         self.count
     }
 
+    /// Start of this time window as a UTC ``datetime.datetime``, or ``None`` when outside Python's representable year range (e.g. unbounded single bucket).
+    #[getter]
+    fn window_start<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        crate::ms_to_py_datetime(py, self.start)
+    }
+
+    /// Readable alias for ``twa`` (time-weighted average, NaN when uncovered).
+    #[getter]
+    fn average(&self) -> f64 {
+        self.twa
+    }
+
+    /// Covered time as a ``datetime.timedelta``.
+    #[getter]
+    fn covered_duration<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::ms_to_py_timedelta(py, self.covered_ms)
+    }
+
+    /// Readable alias for ``count`` (number of known readings).
+    #[getter]
+    fn sample_count(&self) -> u64 {
+        self.count
+    }
+
+    /// Whether this window has a finite covered time-weighted average.
+    #[getter]
+    fn has_data(&self) -> bool {
+        self.covered_ms > 0 && !self.twa.is_nan()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "TwaBucket(start={}, twa={:?}, area={:?}, covered_ms={}, count={})",
@@ -981,6 +1047,18 @@ impl TwaBuckets {
     #[getter]
     fn twa<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.column(py, &self.cols.twa)
+    }
+
+    /// Readable alias for ``twa``.
+    #[getter]
+    fn average<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.twa(py)
+    }
+
+    /// Readable alias for ``counts``.
+    #[getter]
+    fn sample_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.column(py, &self.cols.count)
     }
 
     /// Integrals of the value over time, value x ms (float64).

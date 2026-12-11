@@ -1,7 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Query options and results.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use crate::value::{Column, Value, ValueType};
+
+pub(crate) fn ms_to_system_time(ms: i64) -> SystemTime {
+    if ms >= 0 {
+        UNIX_EPOCH + Duration::from_millis(ms as u64)
+    } else {
+        UNIX_EPOCH - Duration::from_millis(ms.unsigned_abs())
+    }
+}
+
+pub(crate) fn system_time_to_ms(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let ms = e.duration().as_millis();
+            i64::try_from(ms).map(|v| -v).unwrap_or(i64::MIN)
+        }
+    }
+}
+
+pub(crate) fn duration_to_ms_i64(d: Duration) -> i64 {
+    if d.is_zero() {
+        return 0;
+    }
+    let ms = d.as_millis();
+    if ms == 0 {
+        1
+    } else {
+        i64::try_from(ms).unwrap_or(i64::MAX)
+    }
+}
 
 /// The order of raw rows or buckets, by timestamp.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -113,6 +145,23 @@ impl Group {
         Group { unit, count: 1, timezone: None }
     }
 
+    /// 1-second calendar buckets in UTC.
+    pub fn seconds() -> Self { Self::new(Unit::Second) }
+    /// 1-minute calendar buckets in UTC.
+    pub fn minutes() -> Self { Self::new(Unit::Minute) }
+    /// 1-hour calendar buckets in UTC.
+    pub fn hours() -> Self { Self::new(Unit::Hour) }
+    /// 1-day calendar buckets in UTC.
+    pub fn days() -> Self { Self::new(Unit::Day) }
+    /// 1-week calendar buckets in UTC.
+    pub fn weeks() -> Self { Self::new(Unit::Week) }
+    /// 1-month calendar buckets in UTC.
+    pub fn months() -> Self { Self::new(Unit::Month) }
+    /// 1-quarter calendar buckets in UTC.
+    pub fn quarters() -> Self { Self::new(Unit::Quarter) }
+    /// 1-year calendar buckets in UTC.
+    pub fn years() -> Self { Self::new(Unit::Year) }
+
     /// Sets the number of units per bucket.
     pub fn count(mut self, count: u32) -> Self {
         self.count = count;
@@ -123,6 +172,11 @@ impl Group {
     pub fn timezone(mut self, tz: impl Into<String>) -> Self {
         self.timezone = Some(tz.into());
         self
+    }
+
+    /// Readable alias for [`Group::timezone`].
+    pub fn in_time_zone(self, tz: impl Into<String>) -> Self {
+        self.timezone(tz)
     }
 }
 
@@ -161,6 +215,36 @@ impl Bucket {
     pub fn avg(&self) -> f64 {
         if self.count == 0 { 0.0 } else { self.sum / self.count as f64 }
     }
+
+    /// The start of this bucket window as a [`SystemTime`].
+    pub fn window_start(&self) -> SystemTime {
+        ms_to_system_time(self.start)
+    }
+
+    /// The arithmetic mean (`sum / count`, or `0.0` for an empty bucket).
+    pub fn average(&self) -> f64 {
+        self.avg()
+    }
+
+    /// Number of known (non-null) samples in this bucket.
+    pub fn sample_count(&self) -> u64 {
+        self.count
+    }
+
+    /// Exact integer sum for int64/bool series.
+    pub fn exact_sum(&self) -> i64 {
+        self.isum
+    }
+
+    /// Exact integer minimum for int64/bool series.
+    pub fn exact_min(&self) -> i64 {
+        self.imin
+    }
+
+    /// Exact integer maximum for int64/bool series.
+    pub fn exact_max(&self) -> i64 {
+        self.imax
+    }
 }
 
 /// A [`Bucket`] with the spread of its known values (protocol version 8):
@@ -182,6 +266,63 @@ pub struct SpreadBucket {
     pub stddev_pop: f64,
     /// Sample standard deviation.
     pub stddev_samp: f64,
+}
+
+impl SpreadBucket {
+    /// The start of this bucket window as a [`SystemTime`].
+    pub fn window_start(&self) -> SystemTime {
+        self.bucket.window_start()
+    }
+
+    /// The bucket start timestamp in epoch milliseconds.
+    pub fn start(&self) -> i64 {
+        self.bucket.start
+    }
+
+    /// Number of known (non-null) samples in this bucket.
+    pub fn sample_count(&self) -> u64 {
+        self.bucket.count
+    }
+
+    /// Sum of values in this bucket.
+    pub fn sum(&self) -> f64 {
+        self.bucket.sum
+    }
+
+    /// Minimum value in this bucket.
+    pub fn min(&self) -> f64 {
+        self.bucket.min
+    }
+
+    /// Maximum value in this bucket.
+    pub fn max(&self) -> f64 {
+        self.bucket.max
+    }
+
+    /// Arithmetic mean of values in this bucket.
+    pub fn average(&self) -> f64 {
+        self.bucket.average()
+    }
+
+    /// Population variance.
+    pub fn population_variance(&self) -> f64 {
+        self.var_pop
+    }
+
+    /// Sample variance (`NaN` for fewer than 2 samples).
+    pub fn sample_variance(&self) -> f64 {
+        self.var_samp
+    }
+
+    /// Population standard deviation.
+    pub fn population_std_dev(&self) -> f64 {
+        self.stddev_pop
+    }
+
+    /// Sample standard deviation (`NaN` for fewer than 2 samples).
+    pub fn sample_std_dev(&self) -> f64 {
+        self.stddev_samp
+    }
 }
 
 /// How a time-weighted average joins two readings (`tsdb_twa_method`).
@@ -232,10 +373,32 @@ impl TwaOpts {
         self
     }
 
+    /// Sets the longest segment that still counts using a [`Duration`].
+    pub fn max_gap_duration(mut self, gap: Duration) -> Self {
+        self.max_gap_ms = duration_to_ms_i64(gap);
+        self
+    }
+
+    /// Readable alias for [`TwaOpts::max_gap_duration`]: gaps longer than `gap` are ignored as stale.
+    pub fn ignore_gaps_longer_than(self, gap: Duration) -> Self {
+        self.max_gap_duration(gap)
+    }
+
+    /// Oldest bucket first.
+    pub fn oldest_first(mut self) -> Self {
+        self.order = Order::Asc;
+        self
+    }
+
     /// Newest bucket first.
     pub fn desc(mut self) -> Self {
         self.order = Order::Desc;
         self
+    }
+
+    /// Readable alias for [`TwaOpts::desc`]: return buckets newest first.
+    pub fn newest_first(self) -> Self {
+        self.desc()
     }
 
     /// Sets the limit.
@@ -267,6 +430,33 @@ pub struct TwaBucket {
     pub covered_ms: i64,
     /// Known readings in the bucket and in the query's range.
     pub count: u64,
+}
+
+impl TwaBucket {
+    /// The start of this time window as a [`SystemTime`].
+    pub fn window_start(&self) -> SystemTime {
+        ms_to_system_time(self.start)
+    }
+
+    /// The time-weighted average value (`NaN` when nothing is covered).
+    pub fn average(&self) -> f64 {
+        self.twa
+    }
+
+    /// How much of this time window was covered by valid non-stale segments.
+    pub fn covered_duration(&self) -> Duration {
+        Duration::from_millis(self.covered_ms.max(0) as u64)
+    }
+
+    /// Number of known (non-null) samples contributing to this window.
+    pub fn sample_count(&self) -> u64 {
+        self.count
+    }
+
+    /// Whether this window has a finite covered time-weighted average.
+    pub fn has_data(&self) -> bool {
+        self.covered_ms > 0 && !self.twa.is_nan()
+    }
 }
 
 /// Raw points of one series, as two columns of equal length.

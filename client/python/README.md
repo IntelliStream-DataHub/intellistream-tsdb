@@ -41,6 +41,7 @@ plain lists. If numpy is installed, queries return numpy arrays.
 3. Save this program as `quickstart.py` and run it with `/tmp/tsdb-venv/bin/python quickstart.py`:
 
 ```python
+from datetime import timedelta
 from tsdb_client import Client
 
 # Connect and log in as admin, with the password from the file of step 1.
@@ -56,17 +57,17 @@ with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/
     client.insert_series(series, ts, values)
 
     # Read the newest three values.
-    newest_ts, newest_values = client.query_raw(series, order="desc", limit=3)
+    newest_ts, newest_values = client.points(series, newest_first=True, limit=3)
     for t, v in zip(newest_ts, newest_values):
         print("raw ", int(t), float(v))
 
     # Count, average, min and max per hour, for the first six hours.
-    for b in client.query_agg(series, t0, t0 + 6 * 3_600_000, interval_ms=3_600_000):
-        print("hour", b.start, b.count, round(b.avg, 2), b.min, b.max)
+    for b in client.aggregate(series, start=t0, end=t0 + 6 * 3_600_000, every=timedelta(hours=1)):
+        print("hour", b.start, b.sample_count, round(b.average, 2), b.min, b.max)
 
     # Sum per day, where days begin at midnight in Oslo.
-    for b in client.query_group(series, unit="day", timezone="Europe/Oslo"):
-        print("day ", b.start, b.count, b.sum)
+    for b in client.aggregate(series, unit="day", timezone="Europe/Oslo"):
+        print("day ", b.start, b.sample_count, b.sum)
 ```
 
 It prints:
@@ -255,22 +256,23 @@ you do the two steps yourself).
 ## Spread, time-weighted averages and charts
 
 ```python
+from datetime import timedelta
 from tsdb_client import Client
 
 with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/password") as db:
     s = db.series_create("tank1.level", "float64")
     db.insert_series_values(s, [0, 1000, 3000, 4000], [10.0, 20.0, 30.0, 40.0])
 
-    (b,) = db.query_spread(s)                        # count, sum, min, max and the spread
-    print("spread", b.range, b.var_pop, b.stddev_pop)
+    (b,) = db.spread(s)                                          # count, sum, min, max and spread
+    print("spread", b.range, b.population_variance, b.population_std_dev)
 
-    (w,) = db.query_twa(s, 0, 5000)                  # each value weighted by how long it held
-    print("twa", w.twa, w.covered_ms)
+    (w,) = db.time_weighted_average(s, start=0, end=5000)        # each value weighted by how long it held
+    print("twa", w.average, int(w.covered_duration.total_seconds() * 1000))
 
-    ts, values = db.query_lttb(s, 3, numpy=False)    # at most 3 points that keep the shape
+    ts, values = db.downsample(s, max_points=3, numpy=False)     # at most 3 points that keep the shape
     print("chart", ts)
 
-    last = db.query_agg(s, None, None, 1000, order="desc", limit=1)
+    last = db.aggregate(s, every=timedelta(seconds=1), newest_first=True, limit=1)
     print("last", last[0].start, last[0].sum)
 ```
 
