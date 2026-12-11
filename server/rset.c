@@ -36,7 +36,7 @@
 struct rset {
     int pending;                 /* `next` waits for the volume's thread */
     struct cluster_vol_rec next; /* the newest record of another set version */
-    uint64_t drain_waited;       /* the next_gen the setdrainwait hook waited at */
+    uint64_t drain_waited;       /* nonzero once the setdrainwait hook has paused this volume's first drain */
     uint64_t next_gen;           /* bumped at every write of `next`: apply() works on a copy and starts over when it moved */
     uint64_t dropped;            /* peer messages of another set version, dropped */
     uint64_t dropped_said, said_ms;
@@ -146,8 +146,8 @@ again:
     }
     int rc = REPL_E_PENDING;
     for (int tries = 0; tries < 8 && rc == REPL_E_PENDING; tries++) {
-        if (tries == 0 && G.set_drain_wait && s->drain_waited != gen) {
-            s->drain_waited = gen; /* test hook: a drain that lets rv->mu go long enough for the next push */
+        if (tries == 0 && G.set_drain_wait && !s->drain_waited) {
+            s->drain_waited = gen; /* test hook: pause the first drain so the next push arrives during it */
             say("volume %" PRIu32 ": setdrainwait: replica set version %" PRIu64 " drains for up to 10 s", rv->number,
                 n->set_version);
             pthread_mutex_unlock(&rv->mu);

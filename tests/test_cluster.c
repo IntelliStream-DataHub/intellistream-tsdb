@@ -21522,7 +21522,8 @@ static void scen_setnext(void)
     if (log_count(L, line) != 1)
         die("the leader's set change line does not name servers %d and %d as new (\"%s\")", X, Y, line);
     await_isr(0, "plant", 5, 60000, "both learners filled from the log and joined");
-    rows += set_write(c, id, &t, 3, 0); /* committed by five */
+    rows += set_write(c, id, &t, 3, 0); /* committed; all five back in ISR before the stop */
+    await_isr(0, "plant", 5, 60000, "all five in ISR after final writes");
     if ((uint64_t)rows_of(c, id) != rows)
         die("the leader reads %d rows, not %" PRIu64, rows_of(c, id), rows);
     tsdbc_close(c);
@@ -30565,9 +30566,39 @@ static void scen_ecwhole(void)
     }
     ecw_write_days(c, ide, day0, 0, ECW_INIT_DAYS);
     ecw_write_days(ct, idt, day0, 0, ECW_INIT_DAYS);
-    /* Write two disjoint halves of day 0 into e42b (~520 KiB > 4*64 KiB) so k'=5 and all 7 nodes hold a chunk. */
-    ecw_write_days(cb, idb, day0, 0, 1);
-    ecw_write_days(cb, idb, day0 + 40000000LL, 0, 1);
+    /* Write day 0 into e42b in one single large insert (128k rows/series at 500 ms = 64000 s < 1 day,
+     * well above 4*64 KiB) so it lands as one .part and cannot race --ec-settle-force-s 1 into
+     * smaller (k'<=4) settles that skip stripe position 6. */
+    {
+        const size_t nper = 4 * ECW_ROWS;
+        const size_t ntot = (size_t)ECW_SERIES * nper;
+        tsdb_sid *sids = malloc(ntot * sizeof *sids);
+        int64_t *ts = malloc(ntot * sizeof *ts);
+        float *val = malloc(ntot * sizeof *val);
+        if (!sids || !ts || !val)
+            die("ecwhole: oom for e42b seed");
+        size_t pos = 0;
+        for (int s = 0; s < ECW_SERIES; s++) {
+            for (size_t i = 0; i < nper; i++) {
+                sids[pos] = idb[s];
+                ts[pos] = day0 + (int64_t)i * 500;
+                uint64_t z = ((uint64_t)s << 40 | (uint64_t)i) +
+                             (uint64_t)day0 * 0x2545f4914f6cdd1dull + 0x9e3779b97f4a7c15ull;
+                z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull;
+                z = (z ^ z >> 27) * 0x94d049bb133111ebull;
+                z ^= z >> 31;
+                uint32_t bits = (uint32_t)(z & 0x7fffffu) | (uint32_t)(127 + (z >> 61)) << 23;
+                memcpy(&val[pos], &bits, 4);
+                pos++;
+            }
+        }
+        for (uint64_t t0 = now_ms(); (rc = tsdbc_insert(cb, sids, ts, val, ntot)) != 0; usleep(50000))
+            if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+                die("ecwhole: insert e42b day 0: %s", ers(rc));
+        free(sids);
+        free(ts);
+        free(val);
+    }
 
     int nec = 0;
     for (uint64_t t0 = now_ms(); (nec = ecb_ec_parts(L, num)) < ECW_INIT_DAYS; usleep(250000))
