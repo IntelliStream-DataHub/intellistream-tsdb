@@ -158,7 +158,7 @@ A superuser, or a user with `admin` on a prefix, adds and changes users over the
 `examples/users.rs`; run it after the quick start with `cargo run --example users`:
 
 ```rust
-use tsdb_client::{Client, ConnectOptions, QueryOpts, Rights, Selector};
+use tsdb_client::{Client, ConnectOptions, Rights, Selector};
 
 fn main() -> Result<(), tsdb_client::Error> {
     // Log in as the superuser of the quick start: the address, the user and its password file.
@@ -184,7 +184,7 @@ fn main() -> Result<(), tsdb_client::Error> {
     collector.insert_series(pump, &[1_700_000_000_000], &[1.5])?;
 
     // It may not read the row back, nor see a series of another tenant.
-    if let Err(e) = collector.query_points(pump, .., QueryOpts::asc()) {
+    if let Err(e) = collector.points(pump).all_time().execute() {
         println!("read acme/pump1: {e}");
     }
     if let Err(e) = collector.series("globex/pump1") {
@@ -241,38 +241,37 @@ wait for the answer. Call `wait()` at the end to get any error.
 ## Read raw rows
 
 ```rust
-let all = client.query_points(id, .., QueryOpts::asc())?;
-let newest = client.query_points(id, .., QueryOpts::desc().limit(10))?;
-let some = client.query_points(id, t0..t1, QueryOpts::asc())?; // t0 <= ts < t1
+let all = client.points(id).all_time().execute()?;
+let newest = client.points(id).all_time().newest_first().limit(10).execute()?;
+let some = client.points(id).between_ms(t0, t1).execute()?; // t0 <= ts < t1 (or .between(start, end) with SystemTime)
 for (ts, value) in newest.iter() {
     println!("{ts} {value}");
 }
 ```
 
-The range is a normal Rust range: `t0..t1` includes `t0` but not `t1`, and
-`..` means all time.
+Use `.between(start, end)` with `SystemTime`, `.between_ms(t0, t1)` with epoch milliseconds (`t0 <= ts < t1`), or `.all_time()` for the full history. The lower-level `query_points` method remains available too.
 
 ## Aggregate
 
-`query_agg` splits a range into buckets of a fixed length and returns, for
-each bucket, how many values it has (`count`) and their `sum`, `min`, `max`
-and `avg()`:
+`aggregate` splits a range into buckets of a fixed length and returns, for each
+bucket, how many values it has (`sample_count()`) and their `sum`, `min`,
+`max` and `average()`:
 
 ```rust
-for b in client.query_agg(id, t0..t1, 3_600_000)? {   // one bucket per hour
-    println!("{} {} {}", b.start, b.count, b.avg());
+for b in client.aggregate(id).between_ms(t0, t1).every(Duration::from_secs(3600)).execute()? {
+    println!("{} {} {}", b.start, b.sample_count(), b.average());
 }
-let total = client.query_agg(id, .., 0)?;             // 0: one bucket for everything
+let total = client.aggregate(id).all_time().single_bucket().execute()?;
 ```
 
 ## Group by day in a time zone
 
 A day in Oslo starts at 23:00 or 22:00 UTC, depending on daylight saving
-time. `query_group` takes care of that:
+time. `by_calendar` with `Group` takes care of that:
 
 ```rust
-let days = Group::new(Unit::Day).timezone("Europe/Oslo");
-for b in client.query_group(id, .., Some(&days), QueryOpts::asc())? {
+let days = Group::days().in_time_zone("Europe/Oslo");
+for b in client.aggregate(id).all_time().by_calendar(days).execute()? {
     println!("{} {}", b.start, b.sum);   // b.start is the UTC time the local day begins
 }
 ```

@@ -153,7 +153,7 @@ with Client("127.0.0.1", port=7070, user="admin", password_file="/tmp/tsdb-demo/
 
         # It may not read the row back, nor see a series of another tenant.
         try:
-            collector.query_raw(pump)
+            collector.points(pump)
         except TsdbError as e:
             print("read acme/pump1:", e)
         try:
@@ -210,38 +210,40 @@ wait for the answer. Call `client.wait()` at the end to get any error.
 ## Read raw rows
 
 ```python
-ts, values = client.query_raw(series)                           # everything, oldest first
-ts, values = client.query_raw(series, order="desc", limit=10)   # the newest ten
-ts, values = client.query_raw(series, t0, t1)                   # t0 <= time < t1
-ts, values = client.query_raw(series, numpy=False)              # lists, even with numpy installed
+ts, values = client.points(series)                              # everything, oldest first
+ts, values = client.points(series, newest_first=True, limit=10) # the newest ten
+ts, values = client.points(series, start=t0, end=t1)            # t0 <= time < t1 (datetime or epoch ms)
+ts, values = client.points(series, numpy=False)                 # lists, even with numpy installed
 ```
 
-`start` and `end` are optional: `None` means no limit. The end time itself is
-not included.
+`start` and `end` accept timezone-aware `datetime` objects or epoch milliseconds;
+`None` means no limit. The end time itself is not included. The lower-level
+`query_raw` and `query_values` methods remain available too.
 
 ## Aggregate
 
-`query_agg` splits a time range into buckets of a fixed length. Each
-`Bucket` has `start`, `count`, `sum`, `min`, `max` and `avg`:
+`aggregate` splits a time range into buckets of a fixed length. Each
+`Bucket` has `window_start` (`start`), `sample_count` (`count`), `sum`, `min`,
+`max` and `average` (`avg`):
 
 ```python
-for b in client.query_agg(series, t0, t1, interval_ms=3_600_000):  # one bucket per hour
-    print(b.start, b.count, b.avg)
-(total,) = client.query_agg(series)                                 # one bucket for everything
+for b in client.aggregate(series, start=t0, end=t1, every=timedelta(hours=1)):
+    print(b.window_start, b.sample_count, b.average)
+(total,) = client.aggregate(series)                             # one bucket for everything
 ```
 
 The result also has a numpy array per field, which is faster than a loop
-when there are many buckets: `b = client.query_agg(...)`, then
-`b.counts.sum()` or `b.max.max()`.
+when there are many buckets: `b = client.aggregate(...)`, then
+`b.sample_counts.sum()` or `b.max.max()`.
 
 ## Group by day in a time zone
 
 A day in Oslo starts at 23:00 or 22:00 UTC, depending on daylight saving
-time. `query_group` takes care of that:
+time. Pass `unit` and `timezone` to `aggregate`:
 
 ```python
-for b in client.query_group(series, unit="day", timezone="Europe/Oslo"):
-    print(b.start, b.sum)  # b.start is the UTC time the local day begins
+for b in client.aggregate(series, unit="day", timezone="Europe/Oslo"):
+    print(b.window_start, b.sum)  # b.start is the UTC time the local day begins
 ```
 
 `unit` is `"second"`, `"minute"`, `"hour"`, `"day"`, `"week"`, `"month"`,
@@ -393,7 +395,7 @@ with tsdb_client.Client("127.0.0.1", port=7070, user="admin", password_file="/tm
     # hourly buckets of every pump in one call; numpy over all of them at once
     r = db.query_buckets_multi(pumps, t0, t0 + 86_400_000, interval_ms=3_600_000)
     print(len(r), r.offsets.tolist(), r.sum.sum())
-    print(len(r[1]), r[1].sum[0])  # pump 1 alone, as query_agg() gives it
+    print(len(r[1]), r[1].sum[0])  # pump 1 alone, as aggregate() gives it
 
     # the newest row of every pump
     last = db.query_values_multi(pumps, order="desc", limit=1)

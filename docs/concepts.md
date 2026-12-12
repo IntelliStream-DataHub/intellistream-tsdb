@@ -65,10 +65,10 @@ tsdb_sid energy, mode;
 tsdbc_series_create(c, "meter.wh", TSDB_INT64, NULL, &energy);
 tsdbc_series_create(c, "pump7.mode", TSDB_STATE, NULL, &mode);
 
-int64_t ts[3] = {t0, t0 + 60000, t0 + 120000};
+int64_t ts[3] = {t0, t0 + TSDB_MINUTES(1), t0 + TSDB_MINUTES(2)};
 int64_t wh[3] = {1000, 0, 1250};
 uint8_t valid[1] = {0x05}; /* bits 0 and 2 valid; index 1 is null */
-tsdb_values v = {.type = TSDB_INT64, .i64 = wh, .valid = valid};
+tsdb_values v = {.type = TSDB_INT64, .values = wh, .valid = valid};
 tsdbc_insert_series_values(c, energy, ts, &v, 3);
 ```
 
@@ -80,7 +80,7 @@ let mode = client.series_create("pump7.mode", ValueType::State, None)?;
 let ts = [t0, t0 + 60_000, t0 + 120_000];
 client.insert_series_values(energy, &ts, &Column::from_options([Some(1000_i64), None, Some(1250)]))?;
 let running = client.state(mode, "running")?;
-client.insert_series_values(mode, &[t0], &Column::State(vec![running]))?;
+client.insert_series_values(mode, &[t0], &[running])?;
 ```
 
 ```python
@@ -116,17 +116,23 @@ tsdb /data/sensors query pump7.flow min max raw --desc --limit 10
 
 ```c
 /* C: newest 10 points (descending, early stop) */
-tsdb_query_opts opts = {.order = TSDB_DESC, .limit = 10};
+tsdbc_points_request req = {
+    .series = flow,
+    .all_time = 1,
+    .newest_first = 1,
+    .limit = 10,
+};
 tsdb_points pts = {0};
-tsdbc_query_points_ex(c, flow, INT64_MIN, INT64_MAX, &opts, &pts);
-for (size_t i = 0; i < pts.count; i++)
+tsdbc_read_points(c, &req, &pts);
+for (size_t i = 0; i < pts.n; i++)
     printf("%" PRId64 " %.2f\n", pts.ts[i], pts.values[i]);
-tsdbc_points_free(&pts);
+free(pts.ts);
+free(pts.values);
 ```
 
 ```rust
 // Rust: newest 10 points (descending, early stop)
-let pts = client.query_points(flow, .., QueryOpts::desc().limit(10))?;
+let pts = client.points(flow).all_time().newest_first().limit(10).execute()?;
 for (ts, val) in pts.iter() {
     println!("{ts} {val}");
 }
@@ -134,12 +140,12 @@ for (ts, val) in pts.iter() {
 
 ```python
 # Python: newest 10 points (descending, early stop)
-ts, values = client.query_raw(flow, None, None, order="desc", limit=10)
+ts, values = client.points(flow, newest_first=True, limit=10)
 ```
 
 ```java
 // Java: newest 10 points (descending, early stop)
-Points pts = client.queryPoints(flow, Long.MIN_VALUE, Long.MAX_VALUE, Order.DESC, 10);
+Points pts = client.points(flow).allTime().newestFirst().limit(10).execute();
 for (int i = 0; i < pts.size(); i++) {
     System.out.println(pts.timestamp(i) + " " + pts.value(i));
 }
@@ -154,11 +160,17 @@ tsdb /data/sensors query pump7.flow min max all 1h --desc --limit 10
 ```
 
 ```c
-/* C: fixed 1-hour buckets (3,600,000 ms), newest 10 first */
-tsdb_query_opts opts = {.order = TSDB_DESC, .limit = 10};
+/* C: fixed 1-hour buckets, newest 10 first */
+tsdbc_agg_request req = {
+    .series = flow,
+    .all_time = 1,
+    .every_ms = TSDB_HOURS(1),
+    .newest_first = 1,
+    .limit = 10,
+};
 tsdb_bucket *b = NULL;
 size_t nb = 0;
-tsdbc_query_agg_ex(c, flow, INT64_MIN, INT64_MAX, 3600000, &opts, &b, &nb);
+tsdbc_aggregate(c, &req, &b, &nb);
 for (size_t i = 0; i < nb; i++)
     printf("%" PRId64 " count=%" PRIu64 " avg=%.2f\n", b[i].start, b[i].count, tsdb_bucket_avg(&b[i]));
 free(b);
@@ -166,24 +178,36 @@ free(b);
 
 ```rust
 // Rust: fixed 1-hour buckets, newest 10 first
-let buckets = client.query_agg_ex(flow, .., 3_600_000, QueryOpts::desc().limit(10))?;
+let buckets = client
+    .aggregate(flow)
+    .all_time()
+    .every(Duration::from_secs(3600))
+    .newest_first()
+    .limit(10)
+    .execute()?;
 for b in buckets {
-    println!("{} count={} avg={:.2} min={} max={}", b.start, b.count, b.avg(), b.min, b.max);
+    println!("{} count={} avg={:.2} min={} max={}", b.start, b.sample_count(), b.average(), b.min, b.max);
 }
 ```
 
 ```python
 # Python: fixed 1-hour buckets, newest 10 first
-buckets = client.query_agg(flow, None, None, 3_600_000, order="desc", limit=10)
+buckets = client.aggregate(flow, every=timedelta(hours=1), newest_first=True, limit=10)
 for b in buckets:
-    print(b.start, b.count, b.avg, b.min, b.max)
+    print(b.window_start, b.sample_count, b.average, b.min, b.max)
 ```
 
 ```java
 // Java: fixed 1-hour buckets, newest 10 first
-List<Bucket> buckets = client.queryAgg(flow, Long.MIN_VALUE, Long.MAX_VALUE, 3_600_000, Order.DESC, 10);
+List<Bucket> buckets = client.aggregate(flow)
+        .allTime()
+        .every(Duration.ofHours(1))
+        .newestFirst()
+        .limit(10)
+        .execute();
 for (Bucket b : buckets) {
-    System.out.printf("%d count=%d avg=%.2f min=%s max=%s%n", b.start(), b.count(), b.avg(), b.min(), b.max());
+    System.out.printf("%s count=%d avg=%.2f min=%s max=%s%n",
+            b.windowStart(), b.sampleCount(), b.average(), b.min(), b.max());
 }
 ```
 
@@ -196,28 +220,34 @@ tsdb /data/sensors query pump7.flow 2024-03-01 2024-04-01 all 1d --tz Europe/Osl
 
 ```c
 /* C: calendar days in Europe/Oslo */
-tsdb_group day = {.unit = TSDB_DAY, .count = 1, .tz = "Europe/Oslo"};
+tsdb_group day = {.unit = TSDB_DAY, .count = 1, .timezone = "Europe/Oslo"};
+tsdbc_agg_request req = {
+    .series = flow,
+    .start_ms = start,
+    .end_ms = end,
+    .calendar = &day,
+};
 tsdb_bucket *days = NULL;
 size_t ndays = 0;
-tsdbc_query_group(c, flow, start, end, &day, NULL, &days, &ndays);
+tsdbc_aggregate(c, &req, &days, &ndays);
 free(days);
 ```
 
 ```rust
-// Rust: calendar days in Europe/Oslo
-let days = Group::new(Unit::Day).timezone("Europe/Oslo");
-let buckets = client.query_group(flow, start..end, Some(&days), QueryOpts::asc())?;
+// Rust: calendar days in Europe/Oslo (start, end: SystemTime)
+let days = Group::days().in_time_zone("Europe/Oslo");
+let buckets = client.aggregate(flow).between(start, end).by_calendar(days).execute()?;
 ```
 
 ```python
-# Python: calendar days in Europe/Oslo
-buckets = client.query_group(flow, start, end, unit="day", count=1, timezone="Europe/Oslo")
+# Python: calendar days in Europe/Oslo (start, end: UTC datetime or epoch ms)
+buckets = client.aggregate(flow, start=start, end=end, unit="day", timezone="Europe/Oslo")
 ```
 
 ```java
-// Java: calendar days in Europe/Oslo
-Group osloDays = Group.of(Unit.DAY, 1, ZoneId.of("Europe/Oslo"));
-List<Bucket> buckets = client.queryGroup(flow, start, end, osloDays);
+// Java: calendar days in Europe/Oslo (start, end: Instant)
+Group osloDays = Group.days().inTimeZone("Europe/Oslo");
+List<Bucket> buckets = client.aggregate(flow).between(start, end).byCalendar(osloDays).execute();
 ```
 
 ## Spread
@@ -230,34 +260,47 @@ tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 stddev_samp 1h
 
 ```c
 /* C: range, variance, and standard deviation per hour */
+tsdbc_agg_request req = {
+    .series = flow,
+    .start_ms = start,
+    .end_ms = end,
+    .every_ms = TSDB_HOURS(1),
+};
 tsdb_spread_bucket *sb = NULL;
 size_t n = 0;
-tsdbc_query_spread(c, flow, start, end, 3600000, NULL, &sb, &n);
+tsdbc_spread(c, &req, &sb, &n);
 for (size_t i = 0; i < n; i++)
-    printf("%" PRId64 " range=%.2f stddev=%.3f\n", sb[i].start, sb[i].range, sb[i].stddev_samp);
+    printf("%" PRId64 " range=%.2f stddev=%.3f\n", sb[i].b.start, sb[i].range, sb[i].stddev_samp);
 free(sb);
 ```
 
 ```rust
 // Rust: range, variance, and standard deviation per hour
-let spread = client.query_spread(flow, start..end, 3_600_000, QueryOpts::asc())?;
+let spread = client
+    .spread(flow)
+    .between(start, end)
+    .every(Duration::from_secs(3600))
+    .execute()?;
 for b in spread {
-    println!("{} range={} stddev={:.3}", b.start, b.range, b.stddev_samp);
+    println!("{} range={} stddev={:.3}", b.start(), b.range, b.sample_std_dev());
 }
 ```
 
 ```python
 # Python: range, variance, and standard deviation per hour
-spread = client.query_spread(flow, start, end, 3_600_000)
+spread = client.spread(flow, start=start, end=end, every=timedelta(hours=1))
 for b in spread:
-    print(b.start, b.range, b.var_pop, b.stddev_samp)
+    print(b.window_start, b.range, b.population_variance, b.sample_std_dev)
 ```
 
 ```java
 // Java: range, variance, and standard deviation per hour
-List<SpreadBucket> spread = client.querySpread(flow, start, end, 3_600_000);
+List<SpreadBucket> spread = client.spread(flow)
+        .between(start, end)
+        .every(Duration.ofHours(1))
+        .execute();
 for (SpreadBucket b : spread) {
-    System.out.printf("%d range=%.2f stddev=%.3f%n", b.start(), b.range(), b.stddevSamp());
+    System.out.printf("%s range=%.2f stddev=%.3f%n", b.windowStart(), b.range(), b.sampleStdDev());
 }
 ```
 
@@ -271,37 +314,60 @@ tsdb /data/sensors query pump7.flow 2024-06-01 2024-06-02 twa 1h --linear --max-
 
 ```c
 /* C: linear TWA per hour with a 10-minute max gap */
-tsdb_twa_opts topts = {.mode = TSDB_TWA_LINEAR, .max_gap_ms = 600000};
+tsdbc_twa_request req = {
+    .series = flow,
+    .start_ms = start,
+    .end_ms = end,
+    .every_ms = TSDB_HOURS(1),
+    .interpolation = TSDB_TWA_LINEAR,
+    .max_gap_ms = TSDB_MINUTES(10),
+};
 tsdb_twa_bucket *tb = NULL;
 size_t n = 0;
-tsdbc_query_twa(c, flow, start, end, 3600000, &topts, &tb, &n);
+tsdbc_time_weighted_average(c, &req, &tb, &n);
 for (size_t i = 0; i < n; i++)
-    printf("%" PRId64 " twa=%.2f covered=%" PRIu64 "ms\n", tb[i].start, tb[i].twa, tb[i].covered_ms);
+    printf("%" PRId64 " twa=%.2f covered=%" PRId64 "ms\n", tb[i].start, tb[i].twa, tb[i].covered_ms);
 free(tb);
 ```
 
 ```rust
 // Rust: linear TWA per hour with a 10-minute max gap
-let opts = TwaOpts::linear().max_gap(600_000);
-let twa = client.query_twa(flow, start..end, 3_600_000, opts)?;
+let twa = client
+    .time_weighted_average(flow)
+    .between(start, end)
+    .every(Duration::from_secs(3600))
+    .interpolate_linearly()
+    .ignore_gaps_longer_than(Duration::from_secs(600))
+    .execute()?;
 for b in twa {
-    println!("{} twa={:.2} covered={}ms", b.start, b.twa, b.covered_ms);
+    println!("{:?} avg={:.2} covered={:?}", b.window_start(), b.average(), b.covered_duration());
 }
 ```
 
 ```python
 # Python: linear TWA per hour with a 10-minute max gap
-twa = client.query_twa(flow, start, end, 3_600_000, mode="linear", max_gap_ms=600_000)
+twa = client.time_weighted_average(
+    flow,
+    start=start,
+    end=end,
+    every=timedelta(hours=1),
+    interpolation="linear",
+    max_gap=timedelta(minutes=10),
+)
 for b in twa:
-    print(b.start, b.twa, b.covered_ms)
+    print(b.window_start, b.average, b.covered_duration)
 ```
 
 ```java
 // Java: linear TWA per hour with a 10-minute max gap
-List<TwaBucket> twa = client.queryTwa(flow, start, end, 3_600_000,
-        TwaOptions.linear().maxGap(600_000));
+List<TwaBucket> twa = client.timeWeightedAverage(flow)
+        .between(start, end)
+        .every(Duration.ofHours(1))
+        .interpolateLinearly()
+        .ignoreGapsLongerThan(Duration.ofMinutes(10))
+        .execute();
 for (TwaBucket b : twa) {
-    System.out.printf("%d twa=%.2f covered=%dms%n", b.start(), b.twa(), b.coveredMs());
+    System.out.printf("%s avg=%.2f covered=%s%n", b.windowStart(), b.average(), b.coveredDuration());
 }
 ```
 
@@ -314,23 +380,29 @@ tsdb /data/sensors query pump7.vibration 2024-06-01 2024-06-02 lttb 500
 
 ```c
 /* C: downsample to at most 500 stored points (callback receives chunks) */
-tsdbc_query_lttb(c, vib, start, end, 500, on_values, ctx);
+tsdbc_downsample_request req = {
+    .series = vib,
+    .start_ms = start,
+    .end_ms = end,
+    .max_points = 500,
+};
+tsdbc_downsample(c, &req, on_values, ctx);
 ```
 
 ```rust
 // Rust: downsample to at most 500 stored points
-let chart = client.query_lttb(vib, start..end, 500, QueryOpts::asc())?;
+let chart = client.downsample(vib).between(start, end).max_points(500).execute()?;
 println!("{} points", chart.len());
 ```
 
 ```python
 # Python: downsample to at most 500 stored points
-ts, values = client.query_lttb(vib, 500, start, end)
+ts, values = client.downsample(vib, start=start, end=end, max_points=500)
 ```
 
 ```java
 // Java: downsample to at most 500 stored points
-ValuePoints chart = client.queryLttb(vib, start, end, 500);
+ValuePoints chart = client.downsample(vib).between(start, end).maxPoints(500).execute();
 ```
 
 ## Deletes
@@ -342,7 +414,7 @@ tsdb /data/sensors delete pump7.flow 2024-06-01T10:00:00Z 2024-06-01T11:00:00Z
 
 ```c
 /* C: delete values in [t0, t0 + 1h) */
-tsdbc_delete_range(c, flow, t0, t0 + 3600000);
+tsdbc_delete_range(c, flow, t0, t0 + TSDB_HOURS(1));
 ```
 
 ```rust
@@ -356,8 +428,8 @@ client.delete_range(flow, t0, t0 + 3_600_000)
 ```
 
 ```java
-// Java: delete values in [t0, t0 + 1h)
-client.deleteRange(flow, t0, t0 + 3_600_000);
+// Java: delete values in [start, start + 1h) (start: Instant)
+client.deleteRange(flow, start, start.plus(Duration.ofHours(1)));
 ```
 
 ## Replace
@@ -368,11 +440,11 @@ tsdb /data/sensors import corrected.tsdb --replace
 ```
 
 ```c
-/* C: atomically replace [t0, t0 + 120s) with corrected readings */
-int64_t ts[2] = {t0, t0 + 60000};
+/* C: atomically replace [t0, t0 + 2m) with corrected readings */
+int64_t ts[2] = {t0, t0 + TSDB_MINUTES(1)};
 float vals[2] = {41.8f, 42.0f};
-tsdb_values v = {.type = TSDB_FLOAT32, .f32 = vals};
-tsdbc_replace_range(c, flow, t0, t0 + 120000, ts, &v, 2);
+tsdb_values v = {.type = TSDB_FLOAT32, .values = vals};
+tsdbc_replace_range(c, flow, t0, t0 + TSDB_MINUTES(2), ts, &v, 2);
 ```
 
 ```rust
@@ -411,17 +483,15 @@ tsdb /data/sensors retention acme/audit.events off
 
 ```c
 /* C (libtsdbclient): requires `retention` right (`retention` on `all` for set_retention_all) */
-const int64_t DAY_MS = 86400000LL;
-
 /* 1. Single series: keep 30 days (0 = keep forever) */
-tsdbc_set_retention(c, pump1, 30 * DAY_MS);
+tsdbc_set_retention(c, pump1, TSDB_DAYS(30));
 
 /* 2. Specified list of series (validates all IDs before applying; idempotent to retry) */
 tsdb_sid list[2] = {pump1, pump2};
-tsdbc_set_retention_multi(c, list, 2, 90 * DAY_MS);
+tsdbc_set_retention_multi(c, list, 2, TSDB_DAYS(90));
 
 /* 3. Persistent default for all existing and future series */
-tsdbc_set_retention_all(c, 365 * DAY_MS);
+tsdbc_set_retention_all(c, TSDB_DAYS(365));
 
 /* Read back the effective limit of a series (ms; 0 = unlimited) */
 int64_t limit_ms = 0;
@@ -464,19 +534,17 @@ limit_ms = client.retention(pump1)
 
 ```java
 // Java (tsdb-client): requires Rights.RETENTION
-long dayMs = 86_400_000L;
-
-// 1. Single series: keep 30 days (0 = keep forever)
-client.setRetention(pump1, 30 * dayMs);
+// 1. Single series: keep 30 days (Duration.ZERO = keep forever)
+client.setRetention(pump1, Duration.ofDays(30));
 
 // 2. Specified list of series (validates all IDs before applying; idempotent to retry)
-client.setRetentionMulti(new long[] {pump1, pump2}, 90 * dayMs);
+client.setRetentionMulti(new long[] {pump1, pump2}, Duration.ofDays(90).toMillis());
 
 // 3. Persistent default for all existing and future series (requires retention on Selector.all())
-client.setRetentionAll(365 * dayMs);
+client.setRetentionAll(Duration.ofDays(365).toMillis());
 
-// Read back the effective limit of a series (ms; 0 = unlimited)
-long limitMs = client.retention(pump1);
+// Read back the effective limit of a series (Duration.ZERO = unlimited)
+Duration limit = client.retentionDuration(pump1);
 ```
 
 ## Many series in one request
@@ -493,7 +561,7 @@ tsdb_multi_query mq = {
     .kind = TSDB_MULTI_BUCKETS,
     .start = start,
     .end = end,
-    .interval_ms = 3600000,
+    .interval_ms = TSDB_HOURS(1),
 };
 tsdb_series_result *res = NULL;
 tsdbc_query_multi_collect(c, &mq, pumps, 3, NULL, &res);
@@ -532,7 +600,7 @@ for i in range(len(pumps)):
 // Java: hourly buckets across multiple series from one snapshot
 long[] pumps = {pump0, pump1, pump2};
 List<SeriesResult<List<Bucket>>> hourly = client.queryBucketsMulti(
-        pumps, start, end, Buckets.every(3_600_000), Order.ASC, 0, MultiOptions.defaults());
+        pumps, start, end, Buckets.every(Duration.ofHours(1)), Order.ASC, 0, MultiOptions.defaults());
 for (int i = 0; i < pumps.length; i++) {
     SeriesResult<List<Bucket>> r = hourly.get(i);
     if (r.ok()) System.out.println("pump " + pumps[i] + ": " + r.get().size() + " hours");

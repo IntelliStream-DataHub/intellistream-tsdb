@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use tsdb_client::{Client, ConnectOptions, QueryOpts, Rights, Selector};
+use tsdb_client::{Client, ConnectOptions, Rights, Selector};
 
 fn main() -> Result<(), tsdb_client::Error> {
     // Log in as the superuser of the quick start: the address, the user and its password file.
@@ -25,7 +25,7 @@ fn main() -> Result<(), tsdb_client::Error> {
     collector.insert_series(pump, &[1_700_000_000_000], &[1.5])?;
 
     // It may not read the row back, nor see a series of another tenant.
-    if let Err(e) = collector.query_points(pump, .., QueryOpts::asc()) {
+    if let Err(e) = collector.points(pump).all_time().execute() {
         println!("read acme/pump1: {e}");
     }
     if let Err(e) = collector.series("globex/pump1") {

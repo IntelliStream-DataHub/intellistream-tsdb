@@ -201,7 +201,7 @@ try (TsdbClient admin = TsdbClient.connect(host, port, login)) {
 
         // It may not read the row back, nor see a series of another tenant.
         try {
-            collector.queryPoints(pump, Long.MIN_VALUE, Long.MAX_VALUE, Order.ASC, 10);
+            collector.points(pump).allTime().limit(10).execute();
         } catch (TsdbException e) {
             System.out.println("read acme/pump1: " + e.getMessage());
         }
@@ -421,7 +421,7 @@ for (int i = 0; i < pumps.length; i++) pumps[i] = client.series("pump" + i + ".f
 long day = 86_400_000L;
 // every pump by hour over one day
 List<SeriesResult<List<Bucket>>> hourly =
-        client.queryBucketsMulti(pumps, 0, day, Buckets.every(3_600_000), Order.ASC, 0, MultiOptions.defaults());
+        client.queryBucketsMulti(pumps, 0, day, Buckets.every(Duration.ofHours(1)), Order.ASC, 0, MultiOptions.defaults());
 for (int i = 0; i < pumps.length; i++) {
     SeriesResult<List<Bucket>> r = hourly.get(i);
     if (r.ok()) System.out.println("pump " + pumps[i] + ": " + r.get().size() + " hours");

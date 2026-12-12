@@ -3,7 +3,6 @@ package ai.intellistream.tsdb.example;
 
 import ai.intellistream.tsdb.ConnectOptions;
 import ai.intellistream.tsdb.Grant;
-import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Rights;
 import ai.intellistream.tsdb.Selector;
 import ai.intellistream.tsdb.TsdbClient;
@@ -56,7 +55,7 @@ public final class UsersExample {
 
                 // It may not read the row back, nor see a series of another tenant.
                 try {
-                    collector.queryPoints(pump, Long.MIN_VALUE, Long.MAX_VALUE, Order.ASC, 10);
+                    collector.points(pump).allTime().limit(10).execute();
                 } catch (TsdbException e) {
                     System.out.println("read acme/pump1: " + e.getMessage());
                 }
