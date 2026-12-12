@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cluster</title>
+<meta name="description" content="tsdb docs|Step-by-step guide to running a replicated or erasure-coded tsdb cluster: roles, disks, zpool-style CLI, failover, backups, and rolling upgrades.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="../assets/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="../assets/site.css?v=ecf51f0-c684ee">
+<link rel="stylesheet" href="../assets/versions.css?v=ecf51f0-c684ee">
+<script src="../assets/site.js?v=ecf51f0-c684ee"></script>
+<script src="../assets/versions.js?v=ecf51f0-c684ee"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>tsdb</span></a>
+<nav class="topnav" id="topnav" aria-label="Main"><a href="../index.html">Home</a><a href="../docs/index.html" aria-current="page">Docs</a><a href="../docs/benchmarks.html">Benchmarks</a><a class="gh" href="https://github.com/IntelliStream-DataHub/intellistream-tsdb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a></nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html" aria-current="page">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<main id="main" class="doc">
+<h1>Cluster</h1>
+<p class="lead">Run <code>tsdbd</code> as a fault-tolerant cluster with replicated (<code>replicas=3</code>) or
+erasure-coded (<code>ec=4+2</code>, <code>8+2</code>, <code>8+4</code>, <code>16+4</code>) volumes, automatic
+failover and rebuilds, cluster-wide RBAC, optional InfiniBand/RoCE RDMA, and a built-in
+<a href="monitoring.html">monitoring web dashboard</a>.</p>
+
+<div class="note"><p><strong>Pre-1.0 status (0.11.0):</strong> Cluster mode is feature-complete for replicated and
+erasure-coded deployments &mdash; including automatic failover, margin-paced rebuilds, online backups, and
+fault-injection verification. There is <strong>no data migration support before <code>1.0</code></strong>:
+on-disk formats and protocols are intentionally free to break across <code>0.x</code> minor releases while
+converging on a stable, high-performance <code>1.0</code> format. Rolling binary upgrades apply only to
+compatible patch builds sharing the same compat triple (<code>10 14 12</code> in <code>0.11.x</code>).</p></div>
+
+<h2 id="concepts">How a cluster is organized</h2>
+<p>Every node in a cluster starts with <code>--cluster</code> and an explicit <code>--role</code> describing what
+responsibilities it carries:</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Role (<code>--role</code>)</th><th scope="col">What it does</th><th scope="col">When to use</th></tr></thead>
+<tbody>
+<tr><td><code>compute,storage,coordinator</code> (or <code>both</code>)</td><td>Client gateway, young log replicas, EC chunk stores, and Raft voting</td><td>Simplest 3-to-7-node converged clusters</td></tr>
+<tr><td><code>compute</code></td><td>Client port, query routing, and fast NVMe/SSD young log replicas</td><td>Dedicated stateless/gateway + ingest tier</td></tr>
+<tr><td><code>storage</code></td><td>Internal-only EC chunk stores (no client listener, excluded from client <code>TOPOLOGY</code>)</td><td>Dense HDD/SSD/raw-disk storage expansion nodes</td></tr>
+<tr><td><code>coordinator</code> (or <code>--witness</code>)</td><td>Lightweight Raft metadata voter with no data disks or client port</td><td>Dedicated 3- or 5-node Raft quorum (preferred automatically over mixed voters)</td></tr>
+</tbody></table></div>
+
+<p>Choose your volume redundancy to match your cluster size and storage budget:</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Redundancy</th><th scope="col"><code>create</code> alias</th><th scope="col">Min nodes</th><th scope="col">Tolerated losses</th><th scope="col">Best for</th></tr></thead>
+<tbody>
+<tr><td><code>replicas=3</code></td><td><code>replicas3</code> / <code>mirror</code></td><td>3</td><td>1 node/disk</td><td>Simple HA, smallest clusters, all-NVMe speed</td></tr>
+<tr><td><code>ec=4+2</code></td><td><code>raidz2</code> / <code>ec4+2</code></td><td>6 (7 rec.)</td><td>2 simultaneous</td><td>~0.51&times; settled size vs <code>replicas=3</code></td></tr>
+<tr><td><code>ec=8+2</code></td><td><code>ec8+2</code></td><td>10 (11 rec.)</td><td>2 simultaneous</td><td>~0.42&times; settled size, medium clusters</td></tr>
+<tr><td><code>ec=8+4</code> / <code>ec=16+4</code></td><td><code>ec8+4</code> / <code>ec16+4</code></td><td>12 / 20</td><td>4 simultaneous</td><td>Large multi-rack storage fleets</td></tr>
+</tbody></table></div>
+
+<h2 id="step1">Step 1: Create the cluster secret and admin password</h2>
+<p>Every server and every <code>tsdb cluster</code> command authenticates peer traffic using a shared 32-byte secret
+file (mode <code>0600</code>). Generate it once and copy it securely to every host, along with an initial superuser
+password file:</p>
+<pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 1: Create the shared secret and admin password"># Run once (in a scratch dir on one laptop, or in /etc/tsdb on node 1)
+mkdir -p /tmp/tsdb-cluster
+tsdb cluster secret /tmp/tsdb-cluster/secret
+
+# Create an initial superuser password file (mode 0600)
+umask 077
+printf 'choose-a-strong-password\n' &gt; /tmp/tsdb-cluster/admin.pw</code></pre>
+<p>In the steps below we run a 3-node cluster on one machine under <code>/tmp/tsdb-cluster</code> so you can follow
+along slowly in a single terminal. On real servers, use <code>/etc/tsdb/cluster.secret</code> and each host's own IP.</p>
+
+<h2 id="step2">Step 2: Initialize data disks</h2>
+<p>Before starting <code>tsdbd</code> for the first time, stamp each data disk with <code>tsdb disk init</code>. Tag
+each path with its media class (<code>:nvme</code>, <code>:ssd</code>, or <code>:hdd</code>) so tsdb places fast
+WAL/young logs on NVMe/SSD and erasure-coded chunks on capacity drives:</p>
+<pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 2: Initialize data disks"># One-laptop try-out: three local directories (one per node)
+tsdb disk init /tmp/tsdb-cluster/n1/data:nvme
+tsdb disk init /tmp/tsdb-cluster/n2/data:nvme
+tsdb disk init /tmp/tsdb-cluster/n3/data:nvme
+
+# Check the initialized disk metadata
+tsdb disk list /tmp/tsdb-cluster/n1/data</code></pre>
+<p>On production hosts, EC chunk stores can also run directly on <strong>raw block devices</strong> (including CMR HDDs
+and HM-SMR / ZNS zoned drives) with zero filesystem overhead:</p>
+<pre><code class="language-sh" data-block="2" data-src="docs/cluster-guide.md#Step 2: Initialize data disks"># Production multi-disk host: NVMe for WAL/young parts + raw or mounted HDDs for EC chunks
+tsdb disk init /srv/tsdb/nvme0:nvme \
+  /dev/disk/by-id/ata-HDD-SLOT0:hdd \
+  /dev/disk/by-id/ata-HDD-SLOT1:hdd
+tsdb disk list /srv/tsdb/nvme0 /dev/disk/by-id/ata-HDD-SLOT0 /dev/disk/by-id/ata-HDD-SLOT1</code></pre>
+
+<h2 id="step3">Step 3: Start three nodes</h2>
+<p>Each node needs a local <code>--state-dir</code> (for its Raft log &mdash; never on NFS), its initialized
+<code>--disk</code> paths, a client port (<code>--port</code>), and a peer port (<code>--peer-port</code>). Start
+node 1 first, with <code>--metrics-port 9090 --metrics-ui</code> so you can watch the cluster come up in your browser
+at <code>http://127.0.0.1:9090</code>:</p>
+<pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 3: Start three nodes"># Start node 1 (add --metrics-port 9090 --metrics-ui to enable the web dashboard on http://127.0.0.1:9090)
+mkdir -p /tmp/tsdb-cluster/n1/state
+tsdbd --cluster --role compute,storage,coordinator \
+  --cluster-secret-file /tmp/tsdb-cluster/secret \
+  --state-dir /tmp/tsdb-cluster/n1/state \
+  --disk /tmp/tsdb-cluster/n1/data:nvme --allow-shared-device \
+  --port 17081 --peer-port 17091 --rack rack1 \
+  --metrics-port 9090 --metrics-ui \
+  &gt; /tmp/tsdb-cluster/n1/log 2&gt;&amp;1 &amp;
+echo $! &gt; /tmp/tsdb-cluster/n1/pid</code></pre>
+<p>Now start node 2 and node 3. On one laptop we pass <code>--allow-shared-device</code> (omit in production where
+each disk is separate) and <code>--io epoll</code> on node 3 so multiple local <code>tsdbd</code> processes stay
+inside Linux's default 8 MiB <code>io_uring</code> memlock limit:</p>
+<pre><code class="language-sh" data-block="2" data-src="docs/cluster-guide.md#Step 3: Start three nodes"># Start node 2 and node 3 (on separate hosts, replace 127.0.0.1 with each server's IP and omit --allow-shared-device)
+mkdir -p /tmp/tsdb-cluster/n2/state /tmp/tsdb-cluster/n3/state
+
+tsdbd --cluster --role compute,storage,coordinator \
+  --cluster-secret-file /tmp/tsdb-cluster/secret \
+  --state-dir /tmp/tsdb-cluster/n2/state \
+  --disk /tmp/tsdb-cluster/n2/data:nvme --allow-shared-device \
+  --port 17082 --peer-port 17092 --rack rack2 \
+  &gt; /tmp/tsdb-cluster/n2/log 2&gt;&amp;1 &amp;
+echo $! &gt; /tmp/tsdb-cluster/n2/pid
+
+tsdbd --cluster --role compute,storage,coordinator \
+  --cluster-secret-file /tmp/tsdb-cluster/secret \
+  --state-dir /tmp/tsdb-cluster/n3/state \
+  --disk /tmp/tsdb-cluster/n3/data:nvme --allow-shared-device \
+  --port 17083 --peer-port 17093 --rack rack3 --io epoll \
+  &gt; /tmp/tsdb-cluster/n3/log 2&gt;&amp;1 &amp;
+echo $! &gt; /tmp/tsdb-cluster/n3/pid</code></pre>
+<p>To enable InfiniBand or RoCE RDMA on real hardware, add <code>--peer-rdma auto</code> (and optionally
+<code>--client-rdma auto</code>) &mdash; <code>tsdbd</code> loads <code>libibverbs</code> dynamically at runtime and
+falls back cleanly to TCP when no HCA is present.</p>
+
+<h2 id="step4">Step 4: Form the cluster and create your first volume</h2>
+<p>Use the <code>zpool</code>-style <code>tsdb cluster create</code> command to initialize the Raft quorum, join all
+nodes, create the superuser, and provision your first volume in one step. Always try <code>-n</code> (dry run) first
+to preview the placement plan:</p>
+<pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 4: Form the cluster and create a volume"># Preview the plan without making changes (-n / --dry-run)
+tsdb cluster create -n \
+  --secret-file /tmp/tsdb-cluster/secret \
+  --superuser admin --password-file /tmp/tsdb-cluster/admin.pw \
+  --volume sensors \
+  replicas3 127.0.0.1:17091 127.0.0.1:17092 127.0.0.1:17093
+
+# Run it for real: initializes the Raft group, adds all 3 nodes, and creates volume "sensors"
+tsdb cluster create \
+  --secret-file /tmp/tsdb-cluster/secret \
+  --superuser admin --password-file /tmp/tsdb-cluster/admin.pw \
+  --volume sensors \
+  replicas3 127.0.0.1:17091 127.0.0.1:17092 127.0.0.1:17093</code></pre>
+
+<h2 id="step5">Step 5: Check health, topology, and disk I/O</h2>
+<p>Ask any node for the cluster summary, a <code>zpool status</code>-style topology tree, or live per-disk I/O
+metrics (and open <code>http://127.0.0.1:9090</code> for the interactive <a href="monitoring.html">Monitoring UI</a>):</p>
+<pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 5: Inspect health and disk I/O"># Compact cluster overview and zpool-style topology tree
+tsdb cluster list 127.0.0.1:17091 --secret-file /tmp/tsdb-cluster/secret
+tsdb cluster status --tree 127.0.0.1:17091 --secret-file /tmp/tsdb-cluster/secret
+
+# Live per-disk throughput, IOPS, and wait latency (like zpool iostat)
+tsdb cluster iostat 127.0.0.1:17091 -v -l --secret-file /tmp/tsdb-cluster/secret 2 3</code></pre>
+
+<h2 id="step6">Step 6: Create users and write data from a client</h2>
+<p>In cluster mode, users and grants are replicated through Raft to every node &mdash; create or revoke a user once
+via <code>tsdb cluster user</code> (or through any client) and it applies cluster-wide. See
+<a href="users.html">Users and roles</a> for the full RBAC model.</p>
+<pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 6: Add users and write data from a client"># Add a collector user across the whole cluster (replicated by Raft to every node)
+tsdb cluster user add 127.0.0.1:17091 acme/ingest --password-file /tmp/tsdb-cluster/admin.pw \
+  --secret-file /tmp/tsdb-cluster/secret
+tsdb cluster user grant 127.0.0.1:17091 acme/ingest prefix:acme/ insert,create \
+  --secret-file /tmp/tsdb-cluster/secret</code></pre>
+<p>Point your application at any gateway node (or pass a comma-separated seed list to
+<code>ClusterClient</code> / <code>TsdbClusterClient</code> so the client routes directly to each volume's leader and
+follows failovers automatically):</p>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/cluster-guide.md#Step 6: Add users and write data from a client">/* C (libtsdbclient): connect to any gateway node; tsdbc_series_at names the cluster volume */
+tsdbc_options opts = {.user = "admin", .password_file = "/tmp/tsdb-cluster/admin.pw"};
+tsdbc *c = NULL;
+tsdbc_connect_opts("127.0.0.1", 17081, &amp;opts, &amp;c);
+
+tsdb_sid flow;
+tsdbc_series_at(c, "acme/pump1.flow", "sensors", &amp;flow);
+int64_t ts[2] = {1700000000000LL, 1700000060000LL};
+float vals[2] = {42.5f, 43.1f};
+tsdbc_insert_series(c, flow, ts, vals, 2);
+tsdbc_close(c);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/cluster-guide.md#Step 6: Add users and write data from a client">// Rust (ClusterClient): routes directly to each volume's leader and follows failovers automatically
+let conn = ConnectOptions::new()
+    .user("admin")
+    .password_file("/tmp/tsdb-cluster/admin.pw");
+let cluster = ClusterClient::connect(
+    "127.0.0.1:17081,127.0.0.1:17082,127.0.0.1:17083",
+    ClusterOptions::new().connect(conn),
+)?;
+
+let flow = cluster.series_at("acme/pump1.flow", "sensors")?;
+cluster.insert_series(flow, &amp;[1_700_000_000_000, 1_700_000_060_000], &amp;[42.5_f32, 43.1])?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/cluster-guide.md#Step 6: Add users and write data from a client"># Python (ClusterClient): routes directly to each volume's leader and follows failovers automatically
+from tsdb_client import ClusterClient
+
+with ClusterClient(
+    "127.0.0.1:17081,127.0.0.1:17082,127.0.0.1:17083",
+    user="admin",
+    password_file="/tmp/tsdb-cluster/admin.pw",
+) as cluster:
+    flow = cluster.series_at("acme/pump1.flow", "sensors")
+    cluster.insert_series(flow, [1_700_000_000_000, 1_700_000_060_000], [42.5, 43.1])</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/cluster-guide.md#Step 6: Add users and write data from a client">// Java (TsdbClusterClient): routes directly to each volume's leader and follows failovers automatically
+ConnectOptions login = ConnectOptions.defaults()
+        .user("admin")
+        .passwordFile(Path.of("/tmp/tsdb-cluster/admin.pw"));
+try (TsdbClusterClient cluster = TsdbClusterClient.connect(
+        "127.0.0.1:17081,127.0.0.1:17082,127.0.0.1:17083",
+        ClusterOptions.defaults().connectOptions(login))) {
+    long flow = cluster.seriesAt("acme/pump1.flow", "sensors");
+    cluster.insert(flow, new long[] {1_700_000_000_000L, 1_700_000_060_000L}, new float[] {42.5f, 43.1f});
+}</code></pre></div>
+</div>
+
+<h2 id="step7">Step 7: Test failover and day-2 recovery</h2>
+<p>Kill node 1 abruptly with <code>kill -9</code>. Within a few seconds the surviving nodes elect a new volume leader
+and mark node 1 <code>DOWN</code> while writes and reads continue uninterrupted. Starting node 1 again lets it rejoin
+and catch up automatically; if a host or disk is permanently lost, replace it in one command:</p>
+<pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 7: Test failover and day-2 recovery"># Simulate a node crash: stop node 1 and watch another node take leadership automatically
+kill -9 $(cat /tmp/tsdb-cluster/n1/pid)
+sleep 5
+tsdb cluster status --tree 127.0.0.1:17092 --secret-file /tmp/tsdb-cluster/secret
+
+# Bring node 1 back: it rejoins automatically and catches up from the current leader
+# (or if a disk or host is permanently lost, replace it in one command):
+tsdb cluster replace 127.0.0.1:17092 node1 192.0.2.14:7071 --secret-file /tmp/tsdb-cluster/secret</code></pre>
+<p>When you are done experimenting on your local machine, stop the three processes by PID and clean up:</p>
+<pre><code class="language-sh" data-block="2" data-src="docs/cluster-guide.md#Step 7: Test failover and day-2 recovery"># Clean up the local scratch cluster when finished
+for n in 1 2 3; do kill $(cat /tmp/tsdb-cluster/n$n/pid) 2&gt;/dev/null || true; done
+rm -rf /tmp/tsdb-cluster</code></pre>
+
+<h2 id="step8">Step 8: Erasure coding, backups, and rolling upgrades</h2>
+<p>As your cluster grows, the same CLI manages erasure-coded volumes (<code>ec=4+2</code> / <code>raidz2</code> and
+wider), online deduplicated physical backups, and zero-downtime rolling upgrades across <code>0.11.x</code> builds:</p>
+<pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 8: Erasure coding, backups, and rolling upgrades"># Erasure-coded cluster (ec=4+2 / raidz2: tolerates 2 simultaneous node or disk losses, ~0.51x settled size)
+tsdb cluster create --secret-file /etc/tsdb/cluster.secret \
+  --superuser admin --password-file /etc/tsdb/admin.pw \
+  --volume archive raidz2 \
+  192.0.2.11:7071 192.0.2.12:7071 192.0.2.13:7071 \
+  192.0.2.14:7071 192.0.2.15:7071 192.0.2.16:7071
+
+# Online physical incremental backup (deduplicated) and offline verification
+tsdb cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
+tsdb cluster backup verify /mnt/backup/tsdb
+
+# Rolling upgrade within 0.11.x (same compat triple 10 14 12), one node at a time
+tsdb cluster upgrade check 192.0.2.11:7071 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
+tsdb cluster node prepare 192.0.2.11:7071 1 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
+# ... restart node 1 with the new binary, repeat for each node, then finish:
+tsdb cluster upgrade finish 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret</code></pre>
+
+<h2 id="next">Full tutorials and operations runbooks</h2>
+<ul>
+<li><a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/cluster-quickstart.md">docs/cluster-quickstart.md</a> &mdash; multi-host production setup, chrony, raw block devices, RDMA, and systemd units.</li>
+<li><a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/cluster-ec-tutorial.md">docs/cluster-ec-tutorial.md</a> &mdash; hands-on 6-to-7-node <code>ec=4+2</code> tutorial (surviving 2 simultaneous node crashes on one laptop).</li>
+<li><a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/cluster-operations.md">docs/cluster-operations.md</a> &mdash; 30 Prometheus alert rules, 14 failure runbooks, backup/restore, and rolling upgrades.</li>
+<li><a href="monitoring.html">Monitoring UI</a> &mdash; built-in cluster topology map, RDMA/latency telemetry, disk <code>iostat</code> charts, and guided alert resolution.</li>
+</ul>
+
+<nav class="pager" aria-label="Previous and next page"><a class="prev" href="monitoring.html"><span>Previous</span>Monitoring UI</a><a class="next" href="benchmarks.html"><span>Next</span>Benchmarks</a></nav></main>
+</div>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: clients log in, but there is no encryption yet. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before you run it anywhere else.</p></div></footer>
+</body>
+</html>

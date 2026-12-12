@@ -1,0 +1,117 @@
+{
+  "latest": "v0.11.0",
+  "versions": [
+    {
+      "id": "main",
+      "label": "main",
+      "path": "",
+      "badge": "dev",
+      "pages": [
+        "benchmarks.html",
+        "cli.html",
+        "clients.html",
+        "cluster.html",
+        "compression.html",
+        "concepts.html",
+        "index.html",
+        "install.html",
+        "monitoring.html",
+        "operations.html",
+        "quickstart.html",
+        "server.html",
+        "users.html"
+      ]
+    },
+    {
+      "id": "v0.11.0",
+      "label": "v0.11.0",
+      "path": "v/v0.11.0/",
+      "badge": "latest",
+      "pages": [
+        "benchmarks.html",
+        "cli.html",
+        "clients.html",
+        "cluster.html",
+        "compression.html",
+        "concepts.html",
+        "index.html",
+        "install.html",
+        "monitoring.html",
+        "operations.html",
+        "quickstart.html",
+        "server.html",
+        "users.html"
+      ]
+    },
+    {
+      "id": "v0.10.1",
+      "label": "v0.10.1",
+      "path": "v/v0.10.1/",
+      "badge": "",
+      "pages": [
+        "benchmarks.html",
+        "cli.html",
+        "clients.html",
+        "compression.html",
+        "concepts.html",
+        "index.html",
+        "install.html",
+        "operations.html",
+        "quickstart.html",
+        "server.html"
+      ]
+    },
+    {
+      "id": "v0.10.0",
+      "label": "v0.10.0",
+      "path": "v/v0.10.0/",
+      "badge": "",
+      "pages": [
+        "benchmarks.html",
+        "cli.html",
+        "clients.html",
+        "compression.html",
+        "concepts.html",
+        "index.html",
+        "install.html",
+        "operations.html",
+        "quickstart.html",
+        "server.html"
+      ]
+    },
+    {
+      "id": "v0.9.1",
+      "label": "v0.9.1",
+      "path": "v/v0.9.1/",
+      "badge": "",
+      "pages": [
+        "benchmarks.html",
+        "cli.html",
+        "clients.html",
+        "concepts.html",
+        "index.html",
+        "install.html",
+        "operations.html",
+        "quickstart.html",
+        "server.html"
+      ]
+    },
+    {
+      "id": "v0.9.0",
+      "label": "v0.9.0",
+      "path": "v/v0.9.0/",
+      "badge": "",
+      "pages": [
+        "benchmarks.html",
+        "cli.html",
+        "clients.html",
+        "concepts.html",
+        "index.html",
+        "install.html",
+        "operations.html",
+        "quickstart.html",
+        "server.html"
+      ]
+    }
+  ]
+}

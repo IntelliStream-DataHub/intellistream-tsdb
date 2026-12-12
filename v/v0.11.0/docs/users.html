@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en" data-tsdb-ver="v0.11.0" data-tsdb-root="../../../">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Users and roles</title>
+<meta name="description" content="tsdb docs|Users, roles, and access control in tsdbd: SCRAM-SHA-256 authentication, least-privilege rights (read, insert, delete, admin, retention, create), selectors, tenant admins, and retention scopes.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="../assets/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="../assets/site.css?v=ecf51f0-c684ee">
+<script src="../assets/site.js?v=ecf51f0-c684ee"></script>
+<link rel="stylesheet" href="../../../assets/versions.css?v=ecf51f0-c684ee">
+<script src="../../../assets/versions.js?v=ecf51f0-c684ee"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>tsdb</span></a>
+<nav class="topnav" id="topnav" aria-label="Main"><a href="../index.html">Home</a><a href="../docs/index.html" aria-current="page">Docs</a><a href="../docs/benchmarks.html">Benchmarks</a><a class="gh" href="https://github.com/IntelliStream-DataHub/intellistream-tsdb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a></nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html" aria-current="page">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<main id="main" class="doc">
+<h1>Users and roles</h1>
+<p class="lead"><code>tsdbd</code> authenticates every client with SCRAM-SHA-256 and enforces least-privilege
+role-based access control down to individual series, prefixes, and glob patterns.</p>
+
+<h2 id="authentication">Authentication and user storage</h2>
+<p>Passwords never cross the network: client and server mutually prove knowledge of the password with
+<strong>SCRAM-SHA-256</strong> (or <strong>SCRAM-SHA-256-PLUS</strong> with TLS channel binding). Only salted
+PBKDF2 verifiers are stored&mdash;never plaintext passwords.</p>
+<ul>
+<li><strong>Standalone <code>tsdbd</code>:</strong> users and grants live in <code>&lt;dir&gt;/USERS</code> (file mode
+<code>0600</code>). Offline <code>tsdb &lt;dir&gt; user ...</code> changes are picked up by a running server within one
+second.</li>
+<li><strong>Cluster <code>tsdbd</code>:</strong> users and grants are stored in the Raft metadata group so every
+gateway and storage node enforces identical rights. Nodes lag-gate logins and forwarded requests until their local
+user view catches up.</li>
+<li><strong>Fail-closed startup:</strong> <code>tsdbd</code> refuses to start without at least one superuser unless
+<code>--no-auth</code> is explicitly passed for local development.</li>
+</ul>
+<pre><code class="language-sh" data-src="docs/auth.md#Bootstrapping users"># Standalone: create a superuser in &lt;dir&gt;/USERS
+tsdb /data/sensors user add admin --superuser --password-file /etc/tsdb/admin.pw
+
+# Cluster: create a superuser in Raft metadata (replicated to every node)
+tsdb cluster user add 192.0.2.10:7071 admin --superuser \
+    --password-file /etc/tsdb/admin.pw \
+    --secret-file /etc/tsdb/cluster.secret</code></pre>
+
+<h2 id="rights">Rights and roles</h2>
+<p>Every non-superuser receives one or more <code>(selector, rights)</code> grants. Each capability is isolated as its
+own right bit so a credential never gains unintended privileges:</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Right</th><th scope="col">Wire bit</th><th scope="col">What it allows</th><th scope="col">What it does not allow</th></tr></thead>
+<tbody>
+<tr><td><code>read</code></td><td><code>1</code></td><td>Queries (<code>raw</code>, <code>values</code>, <code>buckets</code>, <code>bounds</code>, <code>lttb</code>, <code>twa</code>, <code>multi</code>, <code>latest</code>), series stats, and looking up existing series</td><td>Inserting, creating series, deleting, or changing retention</td></tr>
+<tr><td><code>insert</code></td><td><code>2</code></td><td>Inserting rows into <strong>existing</strong> series, creating state dictionary codes, and <code>COMMIT</code></td><td>Creating new timeseries, deleting ranges, or setting retention</td></tr>
+<tr><td><code>delete</code></td><td><code>4</code></td><td>Deleting ranges (<code>DELETE_RANGE</code>); combined with <code>insert</code> allows <code>REPLACE_RANGE</code></td><td>Creating new timeseries or setting retention</td></tr>
+<tr><td><code>admin</code></td><td><code>8</code></td><td>Implies <code>read</code>, <code>insert</code>, <code>delete</code>, <code>retention</code>, and <code>create</code> on its selector, plus managing users and grants inside its scope</td><td>Granting rights outside its selector, creating superusers, or managing cross-tenant users</td></tr>
+<tr><td><code>retention</code></td><td><code>16</code></td><td>Dedicated role for setting retention limits (single series, specified list, or with selector <code>all</code>, persistent default for all series)</td><td>Inserting rows, deleting ranges, creating series, or reading data values</td></tr>
+<tr><td><code>create</code></td><td><code>32</code></td><td>Dedicated role for creating new timeseries (<code>SERIES_CREATE</code> and <code>SERIES</code> with <code>create=1</code>)</td><td>Inserting rows, deleting ranges, reading values, or changing retention</td></tr>
+<tr><td><code>write</code></td><td><code>6</code></td><td>Convenience alias for <code>insert,delete</code></td><td>Does <strong>not</strong> grant <code>retention</code> or <code>create</code></td></tr>
+</tbody></table></div>
+
+<h2 id="selectors">Selectors and anti-enumeration</h2>
+<p>Grants are additive: a user may perform an operation on a series if any of its grants matches the series name and
+carries the required right. There are no deny rules; revoke rights with <code>user revoke</code>.</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Selector</th><th scope="col">Scope</th><th scope="col">Notes</th></tr></thead>
+<tbody>
+<tr><td><code>all</code></td><td>Every series in the database or cluster</td><td>Required for <code>SET_RETENTION_ALL</code> (with <code>retention</code>) and global <code>STATS</code> (with <code>read</code>)</td></tr>
+<tr><td><code>prefix:acme/</code></td><td>Every series name starting with <code>acme/</code></td><td>Byte prefix match; end tenant prefixes with <code>/</code> so <code>acme</code> does not match <code>acmecorp/</code></td></tr>
+<tr><td><code>name:acme/pump1</code></td><td>One exact series name</td><td>Useful for granting <code>retention</code> or <code>insert</code> on individual critical streams</td></tr>
+<tr><td><code>glob:acme/*/temp?</code></td><td>Names matching the glob pattern</td><td><code>*</code> matches any bytes (including <code>/</code>), <code>?</code> matches one byte, <code>\</code> escapes; up to 64 globs per user</td></tr>
+</tbody></table></div>
+<p><strong>Denied looks like missing.</strong> When a user lacks a right on a series, the server returns
+<code>ERR_DENIED</code> whether the series exists or not, preventing cross-tenant series enumeration.</p>
+
+<h2 id="dedicated-roles">Dedicated <code>create</code> and <code>retention</code> roles</h2>
+<p>Separating <code>create</code> and <code>retention</code> from <code>insert</code> and <code>write</code> protects
+production systems from two common failure modes:</p>
+<ul>
+<li><strong>Cardinality control (<code>create</code>):</strong> Telemetry collectors only need <code>insert</code> on their
+prefix; a misconfigured collector cannot flood the series dictionary with dynamic labels. Only a dedicated provisioning
+service or tenant admin holds <code>create</code>.</li>
+<li><strong>Data lifecycle protection (<code>retention</code>):</strong> A writer or deleter cannot silently shorten a
+series' retention to expire history. Only a superuser or an admin on the scope can grant <code>retention</code> to a
+designated operator or automation account.</li>
+</ul>
+<pre><code class="language-sh" data-src="docs/auth.md#Dedicated create and retention roles"># 1. Ingestion collector: can append points to existing acme/* series only
+tsdb /data/sensors user add acme/collector --password-file /etc/tsdb/collector.pw
+tsdb /data/sensors user grant acme/collector insert prefix:acme/
+
+# 2. Schema provisioner: can create new timeseries under acme/* (cannot insert or change retention)
+tsdb /data/sensors user add acme/provisioner --password-file /etc/tsdb/provisioner.pw
+tsdb /data/sensors user grant acme/provisioner create prefix:acme/
+
+# 3. Retention manager: can set retention on specific acme/* series, or on all series
+tsdb /data/sensors user add acme/retmgr --password-file /etc/tsdb/retmgr.pw
+tsdb /data/sensors user grant acme/retmgr retention prefix:acme/
+
+# Global retention operator (superuser grants `retention` on `all` to permit set_retention_all)
+tsdb /data/sensors user add ops/retention --password-file /etc/tsdb/ops-ret.pw
+tsdb /data/sensors user grant ops/retention retention all</code></pre>
+
+<h2 id="retention-scopes">Retention scopes: all vs specified timeseries</h2>
+<p>Users with the <code>retention</code> right can apply retention in three ways:</p>
+<ul>
+<li><strong>Single series (<code>SET_RETENTION</code>):</strong> requires <code>retention</code> on that series. Overrides any
+global default (including setting <code>0</code> / <code>off</code> to keep a specific series forever).</li>
+<li><strong>Specified list of series (<code>SET_RETENTION_MULTI</code>):</strong> requires <code>retention</code> on
+<strong>every</strong> listed series. The server checks authorization and series existence for the entire list before
+applying any change, preventing half-applied updates.</li>
+<li><strong>All timeseries (<code>SET_RETENTION_ALL</code>):</strong> requires <code>retention</code> on selector
+<code>all</code>. Sets a persistent default recorded in <code>RETENTION</code> (and replicated via
+<code>MK_RETENTION</code> across cluster replicas) that applies immediately to all existing series (clearing earlier
+per-series overrides) and is automatically inherited by every newly created series.</li>
+</ul>
+<pre><code class="language-sh" data-src="docs/auth.md#Retention scopes: all vs specified timeseries"># Single series
+tsdb /data/sensors retention acme/pump1.flow 30d
+
+# Specified list of series (validates all series and rights before applying)
+tsdb /data/sensors retention --list 90d acme/pump1.flow acme/pump2.flow
+
+# Persistent default for all existing AND newly created series (clears prior per-series overrides)
+tsdb /data/sensors retention --all 365d
+
+# Override one series back to unlimited after setting --all
+tsdb /data/sensors retention acme/audit.events off</code></pre>
+
+<h2 id="tenants">Tenants, delegated admins and clusters</h2>
+<p>Granting <code>admin</code> on <code>prefix:acme/</code> lets <code>acme/admin</code> create and drop users named
+<code>acme/...</code>, rotate their passwords, and grant or revoke any right (<code>read</code>, <code>insert</code>,
+<code>delete</code>, <code>retention</code>, <code>create</code>, or <code>admin</code>) strictly inside
+<code>acme/</code> over the network&mdash;without access to server files or the cluster secret:</p>
+<pre><code class="language-sh" data-src="docs/auth.md#Managing users over the network and in clusters"># Create a tenant admin for acme/
+tsdb /data/sensors user add acme/admin --password-file /etc/tsdb/acme-admin.pw
+tsdb /data/sensors user grant acme/admin admin prefix:acme/
+
+# As acme/admin over the network: create a user and grant read + retention inside acme/
+tsdb user add acme/ops --server db1:7070 --login acme/admin
+tsdb user grant acme/ops read,retention prefix:acme/ --server db1:7070 --login acme/admin
+tsdb user list --server db1:7070 --login acme/admin
+
+# Cluster CLI: grant retention and create across the cluster metadata group
+tsdb cluster user grant 192.0.2.10:7071 acme/ops prefix:acme/ read,retention --secret-file /etc/tsdb/cluster.secret
+tsdb cluster user grant 192.0.2.10:7071 acme/provisioner prefix:acme/ create --secret-file /etc/tsdb/cluster.secret</code></pre>
+<p>Revoking any right that <code>admin</code> implies (such as <code>delete</code> or <code>retention</code>) from a
+grant holding <code>admin</code> automatically revokes <code>admin</code> on that selector as well while preserving the
+remaining implied rights.</p>
+
+<h2 id="clients">Client API examples</h2>
+<div class="tabs">
+<div class="tablist" role="tablist" aria-label="Language"><button type="button" role="tab" data-key="c">C</button><button type="button" role="tab" data-key="rust">Rust</button><button type="button" role="tab" data-key="python">Python</button><button type="button" role="tab" data-key="java">Java</button></div>
+<div class="tabpanel" role="tabpanel" data-key="c"><pre><code class="language-c" data-src="docs/auth.md#Client API examples">/* C (libtsdbclient) */
+tsdbc_grant(admin, "acme/provisioner", TSDB_SEL_PREFIX, "acme/", TSDB_RIGHT_CREATE);
+tsdbc_grant(admin, "acme/retmgr", TSDB_SEL_ALL, "", TSDB_RIGHT_RETENTION);
+
+tsdb_sid list[2] = {s1, s2};
+tsdbc_set_retention_multi(ret_mgr, list, 2, 90LL * 86400000);
+tsdbc_set_retention_all(ret_mgr, 365LL * 86400000);</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="rust"><pre><code class="language-rust" data-src="docs/auth.md#Client API examples">// Rust (intellistream-tsdb-client)
+admin.grant("acme/provisioner", &amp;Selector::Prefix("acme/".into()), Rights::CREATE)?;
+admin.grant("acme/retmgr", &amp;Selector::All, Rights::RETENTION)?;
+
+ret_mgr.set_retention_multi(&amp;[s1, s2], 90 * 86_400_000)?;
+ret_mgr.set_retention_all(365 * 86_400_000)?;</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="python"><pre><code class="language-python" data-src="docs/auth.md#Client API examples"># Python (intellistream-tsdb-client)
+admin.grant("acme/provisioner", "prefix:acme/", tsdb_client.RIGHT_CREATE)
+admin.grant("acme/retmgr", "all", tsdb_client.RIGHT_RETENTION)
+
+ret_mgr.set_retention_multi([s1, s2], 90 * 86_400_000)
+ret_mgr.set_retention_all(365 * 86_400_000)</code></pre></div>
+<div class="tabpanel" role="tabpanel" data-key="java"><pre><code class="language-java" data-src="docs/auth.md#Client API examples">// Java (tsdb-client): grant dedicated roles and set retention for a list or all series
+admin.grant("acme/provisioner", Selector.prefix("acme/"), Rights.CREATE);
+admin.grant("acme/retmgr", Selector.all(), Rights.RETENTION);
+
+retMgr.setRetentionMulti(new long[]{s1, s2}, 90L * 86_400_000L);
+retMgr.setRetentionAll(365L * 86_400_000L); // persistent default for existing + future series</code></pre></div>
+</div>
+
+<p>For the full security model, wire op table, and internal design, see
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/design-auth.md">docs/design-auth.md</a>
+and <a href="operations.html#users">Operations &rarr; Users</a>.</p>
+
+<nav class="pager" aria-label="Previous and next page"><a class="prev" href="server.html"><span>Previous</span>The server, tsdbd</a><a class="next" href="operations.html"><span>Next</span>Operations</a></nav></main>
+</div>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: clients log in, but there is no encryption yet. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before you run it anywhere else.</p></div></footer>
+</body>
+</html>
