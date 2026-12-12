@@ -361,7 +361,7 @@ struct repld_g {
     int slow_ack;     /* TSDB_REPLD_TEST=slowack: a replica's ACK reports the durable end it had SLOW_ACK_MS ago (a far
                        * replica: what it reports trails the leader's end even while it keeps up) */
     int set_drain_wait; /* TSDB_REPLD_TEST=setdrainwait: pauses a volume's first set-change drain in this process for
-                         * up to 10 s, until a newer record comes (rset.c; test_cluster setnext) */
+                         * up to 10 s, until a record of another set version comes (rset.c; test_cluster setnext) */
     int set_stale;    /* TSDB_REPLD_TEST=setstale: while <dir>/setstale exists, a set change is not applied (rset.c) */
     int keep_all;     /* TSDB_REPLD_TEST=keepall: a writer's keep bound stays 0, every segment kept (a learner fills from
                        * 1); <dir>/keepoff lifts it */

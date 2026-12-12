@@ -21,6 +21,25 @@ for g in "$@"; do
     *) echo "install-deps: unknown group '$g'" >&2; exit 2 ;;
     esac
 done
-sudo apt-get update -q
+# GitHub's ubuntu-24.04 runners pre-install third-party Microsoft apt repositories that we do not use and that
+# intermittently fail `apt-get update` with HTTP 403 Forbidden. Remove them before updating apt indexes.
+sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+
+retry() {
+    attempt=1
+    while :; do
+        if "$@"; then
+            return 0
+        fi
+        if [ "$attempt" -ge 3 ]; then
+            return 1
+        fi
+        echo "install-deps: attempt $attempt failed, retrying in 5s: $*" >&2
+        attempt=$((attempt + 1))
+        sleep 5
+    done
+}
+
+retry sudo apt-get update -q
 # shellcheck disable=SC2086
-sudo apt-get install -y -q --no-install-recommends $pkgs
+retry sudo apt-get install -y -q --no-install-recommends $pkgs

@@ -38,6 +38,7 @@ struct rset {
     struct cluster_vol_rec next; /* the newest record of another set version */
     uint64_t drain_waited;       /* nonzero once the setdrainwait hook has paused this volume's first drain */
     uint64_t next_gen;           /* bumped at every write of `next`: apply() works on a copy and starts over when it moved */
+    uint64_t next_set_ver;       /* `next.set_version`, read atomically by setdrainwait so same-version updates don't wake it */
     uint64_t dropped;            /* peer messages of another set version, dropped */
     uint64_t dropped_said, said_ms;
     uint64_t defer_said;         /* the set version a deferral was said for */
@@ -90,7 +91,8 @@ int rset_change(struct rvol *rv, const struct cluster_vol_rec *r)
     if (!(s = set_of(rv)))
         return 0; /* no memory: the next push tries again */
     s->next = *r;
-    __atomic_fetch_add(&s->next_gen, 1, __ATOMIC_RELAXED); /* the setdrainwait hook reads it with rv->mu let go */
+    __atomic_store_n(&s->next_set_ver, r->set_version, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->next_gen, 1, __ATOMIC_RELAXED); /* apply() checks next_gen under rv->mu */
     s->pending = 1;
     return 1;
 }
@@ -151,7 +153,7 @@ again:
             say("volume %" PRIu32 ": setdrainwait: replica set version %" PRIu64 " drains for up to 10 s", rv->number,
                 n->set_version);
             pthread_mutex_unlock(&rv->mu);
-            for (int k = 0; k < 1000 && __atomic_load_n(&s->next_gen, __ATOMIC_RELAXED) == gen; k++)
+            for (int k = 0; k < 1000 && __atomic_load_n(&s->next_set_ver, __ATOMIC_RELAXED) == n->set_version; k++)
                 usleep(10000);
             pthread_mutex_lock(&rv->mu);
         } else {

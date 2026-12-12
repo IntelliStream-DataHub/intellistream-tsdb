@@ -16031,10 +16031,8 @@ static int ecb_ec_parts(int i, uint32_t num)
     if (!dd)
         return 0;
     int n = 0;
-    for (struct dirent *e; (e = readdir(dd));) {
-        size_t l = strlen(e->d_name);
-        n += l > 3 && !strcmp(e->d_name + l - 3, ".ec") && strncmp(e->d_name, "retired_", 8) != 0;
-    }
+    for (struct dirent *e; (e = readdir(dd));)
+        n += ec_file_name(e->d_name);
     closedir(dd);
     return n;
 }
@@ -16465,6 +16463,10 @@ static int ecslow_read_win(tsdbc *c, tsdb_sid id, int64_t t0, int64_t t1, struct
 }
 #endif
 
+#ifdef TSDB_EC
+static int sr_settled(int i);
+#endif
+
 #define ECS_SERIES 16
 #define ECS_WINS 10
 static void scen_ecslow(void)
@@ -16558,14 +16560,33 @@ static void scen_ecslow(void)
     for (uint64_t t0 = now_ms(); ecb_live_parts(L, num, live, sizeof live) != 0; usleep(200000))
         if (now_ms() - t0 > 120000)
             die("ecslow: .part files left after settle:%s", live);
+    /* Wait for background eckeep digest verification of the settled object(s) to finish before measuring
+     * baseline and Phase 2 chunk reads; otherwise eckeep's full-stripe reads can fire mid-Phase 2 and add
+     * ~20 background chunk reads unrelated to hedging. */
+    {
+        char dk[48], dv[16];
+        snprintf(dk, sizeof dk, "vol.%" PRIu32 ".digest_pending", num);
+        for (uint64_t t0 = now_ms();; usleep(100000)) {
+            int ec = ecb_ec_parts(L, num);
+            if (ec > 0 && ecb_live_parts(L, num, live, sizeof live) == 0 && sr_settled(L) >= ec &&
+                status_key(L, dk, dv, sizeof dv) && strcmp(dv, "0") == 0)
+                break;
+            if (now_ms() - t0 > 120000)
+                die("ecslow: settled object digest did not complete on leader %d in 120 s", L);
+        }
+    }
 
-    /* Non-sequential granule windows (one granule per query, 160 total, > 1 MiB cache so each sweep misses). */
-    static const int worder[ECS_WINS] = {0, 5, 2, 7, 4, 9, 1, 6, 3, 8};
+    /* Non-sequential single-granule windows (160 total, > 1 MiB cache so each sweep misses).
+     * Narrow 1 ms span (one row) keeps every query inside a single granule so accidental intra-query
+     * sequential walks never trigger EC prefetch in baseline (which would turn off once a Phase 2
+     * hedge marks the object degraded in pf_bad). */
+    static const int worder[ECS_WINS] = {9, 4, 8, 3, 7, 2, 6, 1, 5, 0};
+    const int64_t win_span = 1LL;
     static struct ecb_sum oracle[ECS_SERIES][ECS_WINS];
     for (int wi = 0; wi < ECS_WINS; wi++) {
         int g = worder[wi];
         int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL;
-        int64_t we = ws + 1000000LL;
+        int64_t we = ws + win_span;
         for (int s = 0; s < ECS_SERIES; s++) {
             if ((rc = ecslow_read_win(ct, idt[s], ws, we, &oracle[s][g])) != 0 || oracle[s][g].n == 0)
                 die("ecslow: oracle read s=%d g=%d: %s (n=%" PRIu64 ")", s, g, ers(rc), oracle[s][g].n);
@@ -16585,7 +16606,7 @@ static void scen_ecslow(void)
         }
         for (int wi = 0; wi < ECS_WINS; wi++) {
             int g = worder[wi];
-            int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+            int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
             for (int s = 0; s < ECS_SERIES; s++) {
                 struct ecb_sum a;
                 if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
@@ -16633,7 +16654,7 @@ static void scen_ecslow(void)
             ecslow_write_delay(dpath, slow_node, 550, 6);
             for (int wi = 0; wi < ECS_WINS; wi++) {
                 int g = worder[wi];
-                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES; s++) {
                     struct ecb_sum a;
                     if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
@@ -16675,7 +16696,7 @@ static void scen_ecslow(void)
             int entered = 0;
             for (int iter = 0; iter < 6 && !entered && now_ms() - t_trig < 20000; iter++) {
                 int g = worder[iter % ECS_WINS];
-                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES && !entered; s++) {
                     struct ecb_sum a;
                     if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
@@ -16693,7 +16714,7 @@ static void scen_ecslow(void)
             int nlats = 0;
             for (int wi = 4; wi < 8; wi++) {
                 int g = worder[wi];
-                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES; s++) {
                     struct ecb_sum a;
                     uint64_t q0 = now_ms();
@@ -16733,7 +16754,7 @@ static void scen_ecslow(void)
                 for (uint64_t t0 = now_ms(); !re_entered && now_ms() - t0 < 20000;) {
                     for (int iter = 0; iter < ECS_WINS && !re_entered; iter++) {
                         int g = worder[iter];
-                        int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                        int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                         for (int s = 0; s < ECS_SERIES && !re_entered; s++) {
                             struct ecb_sum a;
                             int rrc = ecslow_read_win(c, ide[s], ws, we, &a);
@@ -16760,7 +16781,7 @@ static void scen_ecslow(void)
             int nun = 0;
             for (int wi = 0; wi < 3; wi++) {
                 int g = worder[(8 + wi) % ECS_WINS];
-                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES; s++) {
                     struct ecb_sum a;
                     rc = ecslow_read_win(c, ide[s], ws, we, &a);
@@ -16798,7 +16819,7 @@ static void scen_ecslow(void)
             for (uint64_t t0 = now_ms();; usleep(200000)) {
                 struct ecb_sum a;
                 int g = worder[0];
-                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 if (ecslow_read_win(c, ide[0], ws, we, &a) == 0)
                     break;
                 if (now_ms() - t0 > 30000)
@@ -16818,7 +16839,7 @@ static void scen_ecslow(void)
             /* Run one sweep to clear any stale open handles, then measure a clean recovered sweep. */
             for (int wi = 0; wi < 2; wi++) {
                 int g = worder[wi];
-                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES; s++) {
                     struct ecb_sum a;
                     for (uint64_t t0 = now_ms(); (rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0; usleep(200000))
@@ -16832,7 +16853,7 @@ static void scen_ecslow(void)
             uint64_t rec_dec0 = ecslow_metric_peer(mbuf, "tsdb_chunk_decoded_cells_total", slow_node);
             for (int wi = 0; wi < ECS_WINS; wi++) {
                 int g = worder[wi];
-                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES; s++) {
                     struct ecb_sum a;
                     if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
@@ -16870,7 +16891,7 @@ static void scen_ecslow(void)
                 }
                 for (int wi = 0; wi < ECS_WINS; wi++) {
                     int g = worder[wi];
-                    int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                    int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                     for (int s = 0; s < ECS_SERIES; s++) {
                         struct ecb_sum a;
                         if ((rc = ecslow_read_win(c, ide[s], ws, we, &a)) != 0 || a.n != oracle[s][g].n ||
@@ -16896,7 +16917,7 @@ static void scen_ecslow(void)
             uint64_t q_t_trig = 0;
             for (int wi = 0; wi < ECS_WINS && !q_hedged; wi++) {
                 int g = worder[wi];
-                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + 1000000LL;
+                int64_t ws = day0 + (int64_t)g * 8192000LL + 1000LL, we = ws + win_span;
                 for (int s = 0; s < ECS_SERIES && !q_hedged; s++) {
                     struct ecb_sum a;
                     q_t_trig = now_ms();
@@ -18393,8 +18414,7 @@ static int reenc_expected_chunks(int srv, uint32_t num)
         return -1;
     int total = 0;
     for (struct dirent *de; (de = readdir(dd));) {
-        size_t l = strlen(de->d_name);
-        if (l <= 3 || strcmp(de->d_name + l - 3, ".ec") != 0 || strncmp(de->d_name, "retired_", 8) == 0)
+        if (!ec_file_name(de->d_name))
             continue;
         char fp[PATH_MAX + 256];
         snprintf(fp, sizeof fp, "%s/%s", dirp, de->d_name);
@@ -19064,14 +19084,16 @@ static int redund_check_ec_geom(int srv, uint32_t num, uint16_t max_k, uint16_t 
         die("opendir %s: %s", dirp, strerror(errno));
     int count = 0, full = 0;
     for (struct dirent *de; (de = readdir(dd));) {
-        size_t l = strlen(de->d_name);
-        if (l <= 3 || strcmp(de->d_name + l - 3, ".ec") != 0 || strncmp(de->d_name, "retired_", 8) == 0)
+        if (!ec_file_name(de->d_name))
             continue;
         char fp[PATH_MAX + 256];
         snprintf(fp, sizeof fp, "%s/%s", dirp, de->d_name);
         int fd = open(fp, O_RDONLY | O_CLOEXEC);
-        if (fd < 0)
+        if (fd < 0) {
+            if (errno == ENOENT)
+                continue; /* concurrently retired by a background merge/re-encode */
             die("open %s: %s", fp, strerror(errno));
+        }
         struct stat st;
         if (fstat(fd, &st) != 0 || st.st_size < 64 + 216)
             die("%s: short .ec file (%lld)", fp, (long long)st.st_size);
@@ -20059,14 +20081,16 @@ static int ecd_check_ec_positions(int srv, uint32_t num, uint16_t want_k, uint16
         die("opendir %s: %s", dirp, strerror(errno));
     int count = 0;
     for (struct dirent *de; (de = readdir(dd));) {
-        size_t l = strlen(de->d_name);
-        if (l <= 3 || strcmp(de->d_name + l - 3, ".ec") != 0 || strncmp(de->d_name, "retired_", 8) == 0)
+        if (!ec_file_name(de->d_name))
             continue;
         char fp[PATH_MAX + 256];
         snprintf(fp, sizeof fp, "%s/%s", dirp, de->d_name);
         int fd = open(fp, O_RDONLY | O_CLOEXEC);
-        if (fd < 0)
+        if (fd < 0) {
+            if (errno == ENOENT)
+                continue; /* concurrently retired by a background merge/re-encode */
             die("open %s: %s", fp, strerror(errno));
+        }
         struct stat st;
         if (fstat(fd, &st) != 0 || st.st_size < 64 + 216)
             die("%s: short .ec file (%lld)", fp, (long long)st.st_size);
@@ -20108,8 +20132,7 @@ static int ecb_ec_parts_for_pos(int srv, uint32_t num, uint32_t pos, int *total_
     }
     int for_pos = 0, tot_ch = 0;
     for (struct dirent *de; (de = readdir(dd));) {
-        size_t l = strlen(de->d_name);
-        if (l <= 3 || strcmp(de->d_name + l - 3, ".ec") != 0 || strncmp(de->d_name, "retired_", 8) == 0)
+        if (!ec_file_name(de->d_name))
             continue;
         char fp[PATH_MAX + 256];
         snprintf(fp, sizeof fp, "%s/%s", dirp, de->d_name);
@@ -21478,7 +21501,7 @@ static void scen_addsnap(void)
 }
 
 /* setnext: two ADDs, the second proposed while every driver's first drain of the first change lets rv->mu go
- * (TSDB_REPLD_TEST=setdrainwait, until a newer record comes or 10 s pass). The driver applies the newest record from the record it holds,
+ * (TSDB_REPLD_TEST=setdrainwait, until a record of another set version comes or 10 s pass). The driver applies the newest record from the record it holds,
  * never the maps it computed for the first (mutant setnextstale: the second member is taken for an old one): every
  * driver goes from version S to S + 2 with both new members new, both fill from the log and join, rows equal on all. */
 static void scen_setnext(void)
@@ -40027,10 +40050,8 @@ static int salvage_ec_parts(const char *log_disk, uint32_t num)
     if (!dd)
         return 0;
     int n = 0;
-    for (struct dirent *e; (e = readdir(dd));) {
-        size_t l = strlen(e->d_name);
-        n += l > 3 && !strcmp(e->d_name + l - 3, ".ec") && strncmp(e->d_name, "retired_", 8) != 0;
-    }
+    for (struct dirent *e; (e = readdir(dd));)
+        n += ec_file_name(e->d_name);
     closedir(dd);
     return n;
 }
@@ -46665,11 +46686,12 @@ static void renc_check_ec_geom(int srv_idx, uint32_t vnum, uint16_t max_k, uint1
     }
     int nec = 0;
     for (struct dirent *e; (e = readdir(dd));) {
-        size_t l = strlen(e->d_name);
-        if (l <= 3 || strcmp(e->d_name + l - 3, ".ec") != 0 || strncmp(e->d_name, "retired_", 8) == 0)
+        if (!ec_file_name(e->d_name))
             continue;
         part *ep = NULL;
         int rc = part_open_ec_at(dfd, e->d_name, e->d_name, true, false, &ep);
+        if (rc == TSDB_ERR_NOTFOUND)
+            continue; /* concurrently retired by a background merge/re-encode */
         if (rc != 0)
             die("part_open_ec_at(%s/%s) failed: %d", vp, e->d_name, rc);
         if (ep->ec->rec.k == 0 || ep->ec->rec.k > max_k || ep->ec->rec.m != want_m || ep->ec->rec.positions != 0 ||
@@ -49871,8 +49893,7 @@ static int iostat_dir_has_ec(const char *path)
         return 0;
     int found = 0;
     for (struct dirent *e; (e = readdir(dd));) {
-        size_t l = strlen(e->d_name);
-        if (l > 3 && strcmp(e->d_name + l - 3, ".ec") == 0 && strncmp(e->d_name, "retired_", 8) != 0) {
+        if (ec_file_name(e->d_name)) {
             found = 1;
             break;
         }
