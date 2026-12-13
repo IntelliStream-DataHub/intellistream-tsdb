@@ -57,6 +57,8 @@ impl SqlSeriesType {
             ValueType::Int64 => Ok(Self::Int64),
             ValueType::Bool => Ok(Self::Bool),
             ValueType::State => Ok(Self::State),
+            #[cfg(tsdb_v012)]
+            ValueType::Counter => Ok(Self::Counter),
             other => {
                 if other.name() == "counter" || other.code() == 5 {
                     Ok(Self::Counter)
@@ -79,11 +81,12 @@ impl SqlSeriesType {
             Self::Int64 => Ok(ValueType::Int64),
             Self::Bool => Ok(ValueType::Bool),
             Self::State => Ok(ValueType::State),
-            Self::Counter => ValueType::from_code(5).ok_or_else(|| {
-                BackendError::InvalidArgument(
-                    "TSDB_COUNTER requires tsdb-client v0.12.0+ protocol support".to_owned(),
-                )
-            }),
+            #[cfg(tsdb_v012)]
+            Self::Counter => Ok(ValueType::Counter),
+            #[cfg(not(tsdb_v012))]
+            Self::Counter => Err(BackendError::InvalidArgument(
+                "TSDB_COUNTER requires tsdb-client v0.12.0+ protocol 16 support".to_owned(),
+            )),
         }
     }
 }
@@ -187,6 +190,8 @@ impl TypedValues {
             Values::Int64(v) => Ok(Self::Int64(v)),
             Values::Bool(v) => Ok(Self::Bool(v)),
             Values::State(v) => Ok(Self::State(v)),
+            #[cfg(tsdb_v012)]
+            Values::Counter(v) => Ok(Self::Counter(v)),
             other => Err(BackendError::Internal(format!(
                 "unsupported tsdb column value type '{:?}'",
                 other.value_type()
@@ -356,7 +361,8 @@ impl TsdbConfig {
 }
 
 /// Maximum consecutive `Status::Denied` probe responses before ending a volume scan
-/// (applies only to restricted non-superuser accounts when falling back to ID probing).
+/// (applies only to restricted non-superuser accounts when falling back to ID probing on v0.11).
+#[cfg(not(tsdb_v012))]
 const MAX_CONSECUTIVE_DENIED: u32 = 64;
 
 #[derive(Debug, Default)]
@@ -459,11 +465,52 @@ fn retention_or_default(client: &ClusterClient, sid: SeriesId) -> Result<i64, Ba
     }
 }
 
-/// Enumerate all visible series from a `ClusterClient`.
-///
-/// NOTE: Once `client/rust` merges v0.12.0 protocol 16's `TSDB_OP_SERIES_LIST` (op 54),
-/// this function can switch to calling `client.series_list("", 1000, cursor)` directly
-/// for O(N/page) pagination and exact `TSDB_RIGHT_READ` filtering (with `incomplete: false`).
+/// Query `SERIES_FLAGS` for `sid` on v0.12.0+ (`TSDB_SERIES_UNIQUE_TS`), or return `false` on v0.11.
+#[cfg(tsdb_v012)]
+fn series_unique_ts(client: &ClusterClient, sid: SeriesId) -> Result<bool, BackendError> {
+    match client.series_flags(sid) {
+        Ok(flags) => Ok((flags & tsdb_client::SERIES_UNIQUE_TS) != 0),
+        Err(ClientError::Server(Status::NotFound | Status::Denied | Status::Invalid)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(tsdb_v012))]
+fn series_unique_ts(_client: &ClusterClient, _sid: SeriesId) -> Result<bool, BackendError> {
+    Ok(false)
+}
+
+/// Enumerate all visible series from a `ClusterClient` via protocol 16 `TSDB_OP_SERIES_LIST`.
+#[cfg(tsdb_v012)]
+fn enumerate_series_blocking(client: &ClusterClient) -> Result<SeriesList, BackendError> {
+    let mut out = Vec::new();
+    let mut cursor: u64 = 0;
+    loop {
+        let page = client.series_list("", 1000, cursor)?;
+        for item in page.series {
+            let value_type = SqlSeriesType::from_client_type(item.value_type)?;
+            let retention_ms = retention_or_default(client, item.id)?;
+            let unique_ts = item.unique_ts();
+            out.push(SeriesMeta {
+                id: item.id,
+                name: item.name,
+                value_type,
+                volume: i32::from(volume_of(item.id)),
+                retention_ms,
+                unique_ts,
+            });
+        }
+        if page.next_cursor == 0 {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(SeriesList { series: out, incomplete: false })
+}
+
+/// Enumerate all visible series from a `ClusterClient` (v0.11.0 fallback via per-volume ID probing).
+#[cfg(not(tsdb_v012))]
 fn enumerate_series_blocking(client: &ClusterClient) -> Result<SeriesList, BackendError> {
     let topo = client.topology();
     let mut volumes: Vec<u16> = topo.volumes.iter().map(|v| v.vol).collect();
@@ -551,6 +598,7 @@ impl TsdbBackend for LiveTsdbBackend {
                 Ok(sid) => {
                     let ty = SqlSeriesType::from_client_type(client.series_type(sid)?)?;
                     let retention_ms = retention_or_default(&client, sid)?;
+                    let unique_ts = series_unique_ts(&client, sid)?;
                     let volume = i32::from(volume_of(sid));
                     Ok(Some(SeriesMeta {
                         id: sid,
@@ -558,7 +606,7 @@ impl TsdbBackend for LiveTsdbBackend {
                         value_type: ty,
                         volume,
                         retention_ms,
-                        unique_ts: false,
+                        unique_ts,
                     }))
                 }
                 Err(ClientError::Server(Status::NotFound)) => Ok(None),
@@ -585,6 +633,7 @@ impl TsdbBackend for LiveTsdbBackend {
             let sid = client.series_create(&name_owned, client_ty, None)?;
             let actual_ty = SqlSeriesType::from_client_type(client.series_type(sid)?)?;
             let retention_ms = retention_or_default(&client, sid)?;
+            let unique_ts = series_unique_ts(&client, sid)?;
             let volume = i32::from(volume_of(sid));
             Ok(SeriesMeta {
                 id: sid,
@@ -592,7 +641,7 @@ impl TsdbBackend for LiveTsdbBackend {
                 value_type: actual_ty,
                 volume,
                 retention_ms,
-                unique_ts: false,
+                unique_ts,
             })
         })
         .await
@@ -654,9 +703,15 @@ impl TsdbBackend for LiveTsdbBackend {
                 TypedValues::Int64(v) => client.insert_series_values(sid, &ts_owned, make_col(ValuesRef::Int64(v), &bitmap))?,
                 TypedValues::Bool(v) => client.insert_series_values(sid, &ts_owned, make_col(ValuesRef::Bool(v), &bitmap))?,
                 TypedValues::State(v) => client.insert_series_values(sid, &ts_owned, make_col(ValuesRef::State(v), &bitmap))?,
+                #[cfg(tsdb_v012)]
                 TypedValues::Counter(v) => {
-                    // Counter uses int64 deltas on the wire (protocol 16 adds dedicated Counter column).
-                    client.insert_series_values(sid, &ts_owned, make_col(ValuesRef::Int64(v), &bitmap))?;
+                    client.insert_series_values(sid, &ts_owned, make_col(ValuesRef::Counter(v), &bitmap))?;
+                }
+                #[cfg(not(tsdb_v012))]
+                TypedValues::Counter(_) => {
+                    return Err(BackendError::InvalidArgument(
+                        "TSDB_COUNTER insert requires tsdb-client v0.12.0+ protocol 16 support".to_owned(),
+                    ));
                 }
             }
             Ok(())

@@ -854,12 +854,27 @@ async fn e2e_real_tsdbd_restricted_user_fails_honestly_on_unfiltered_points() {
         .unwrap_err();
     assert_eq!(denied_err.code().map(|c| c.code()), Some("42501"));
 
-    // Unfiltered `points` and `series` scans MUST fail honestly with 42501 rather than silently returning partial data
-    let unfiltered_err = pg.query("SELECT * FROM points", &[]).await.unwrap_err();
-    assert_eq!(unfiltered_err.code().map(|c| c.code()), Some("42501"));
+    // On v0.11 (no SERIES_LIST), unfiltered `points` and `series` scans MUST fail honestly with 42501.
+    // On v0.12 (protocol 16 SERIES_LIST), they return only the series bob holds TSDB_RIGHT_READ on.
+    #[cfg(not(tsdb_v012))]
+    {
+        let unfiltered_err = pg.query("SELECT * FROM points", &[]).await.unwrap_err();
+        assert_eq!(unfiltered_err.code().map(|c| c.code()), Some("42501"));
 
-    let series_err = pg.query("SELECT * FROM series", &[]).await.unwrap_err();
-    assert_eq!(series_err.code().map(|c| c.code()), Some("42501"));
+        let series_err = pg.query("SELECT * FROM series", &[]).await.unwrap_err();
+        assert_eq!(series_err.code().map(|c| c.code()), Some("42501"));
+    }
+    #[cfg(tsdb_v012)]
+    {
+        let all_pts = pg.query("SELECT series, value FROM points", &[]).await.unwrap();
+        assert_eq!(all_pts.len(), 1);
+        assert_eq!(all_pts[0].get::<_, String>(0), "allowed.metric");
+        assert_eq!(all_pts[0].get::<_, f64>(1), 12.5);
+
+        let all_series = pg.query("SELECT name FROM series", &[]).await.unwrap();
+        assert_eq!(all_series.len(), 1);
+        assert_eq!(all_series[0].get::<_, String>(0), "allowed.metric");
+    }
 
     drop(pg);
     server.stop().await;
