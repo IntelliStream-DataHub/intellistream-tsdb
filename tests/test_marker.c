@@ -311,9 +311,10 @@ static void test_gc_digest(void)
     m.u.drop_obj.noids = 0;
     CHECK(mk_encode(&m, &p, &n) == TSDB_ERR_INVALID); /* a DROP_OBJ names at least one oid */
 
-    CHECK(MK_TYPE_LAST == 15 && strcmp(mk_type_name(MK_GC), "GC") == 0 &&
+    CHECK(MK_TYPE_LAST == 16 && strcmp(mk_type_name(MK_GC), "GC") == 0 &&
           strcmp(mk_type_name(MK_DIGEST), "DIGEST") == 0 && strcmp(mk_type_name(MK_UNSETTLE), "UNSETTLE") == 0 &&
-          strcmp(mk_type_name(MK_DROP_OBJ), "DROP_OBJ") == 0 && mk_type_name(16) == NULL);
+          strcmp(mk_type_name(MK_DROP_OBJ), "DROP_OBJ") == 0 && strcmp(mk_type_name(MK_SESSION), "SESSION") == 0 &&
+          mk_type_name(17) == NULL);
     printf("  GC, DIGEST, UNSETTLE and DROP_OBJ: round trips, reasons, truncation\n");
 }
 

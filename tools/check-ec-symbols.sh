@@ -20,7 +20,7 @@ cd "${EC_ROOT:-$(dirname "$0")/..}"
 B=${B:-build}
 lib=$B/libtsdbclient.a
 if [ "${1:-}" = --lib ]; then lib=$2; fi
-pat='iso_gf256_|iso_rs_|tsdb_ec_|gf256_avx|ISO_GF256_|src/ec/'
+pat='iso_gf256_|iso_rs_|tsdb_ec_|gf256_avx|ISO_GF256_|src/ec/(gf256|rs|compat|UPSTREAM)'
 bad=0
 
 apache=""

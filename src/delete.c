@@ -203,10 +203,11 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
         return rc;
 
     const tsdb_write_idemp *idemp = (cur_write_idemp && cur_write_idemp->seq && db->sess) ? cur_write_idemp : NULL;
+    struct sess_guard sg;
     if (idemp) {
-        sess_tab_lock_session(db->sess, idemp->session);
+        sess_tab_lock_session(db, idemp->session, &sg);
         if (sess_tab_seen(db->sess, idemp->session, idemp->seq)) {
-            sess_tab_unlock_session(db->sess, idemp->session);
+            sess_tab_unlock_session(db->sess, &sg);
             return 0;
         }
     }
@@ -218,7 +219,7 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
     if (lw_enter(db, &f) && (rc = leader_unappended(mt_flush(db))) != 0) { /* nothing of this call appended yet */
         lw_leave(db, &f);
         if (idemp)
-            sess_tab_unlock_session(db->sess, idemp->session);
+            sess_tab_unlock_session(db->sess, &sg);
         return rc;
     }
     /* A fresh series gets its class from these rows, as from a large insert's: placed undecided in class 0, they
@@ -227,7 +228,7 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
     if (n && (rc = cls_classify_insert(db, NULL, series, ts, n)) != 0) {
         lw_leave(db, &f);
         if (idemp)
-            sess_tab_unlock_session(db->sess, idemp->session);
+            sess_tab_unlock_session(db->sess, &sg);
         return rc;
     }
 
@@ -241,7 +242,7 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
         parts_discard(db, rows.p, rows.n);
         free(rows.p);
         if (idemp)
-            sess_tab_unlock_session(db->sess, idemp->session);
+            sess_tab_unlock_session(db->sess, &sg);
         return rc;
     }
 
@@ -362,7 +363,7 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
                 sess_tab_record(db->sess, idemp->session, idemp->seq);
             }
         }
-        sess_tab_unlock_session(db->sess, idemp->session);
+        sess_tab_unlock_session(db->sess, &sg);
     }
     free(all.p);
     free(rows.p);

@@ -659,7 +659,10 @@ static void test_ts_damage(const char *scratch)
            the rows of a decoded granule go to the bucketers as they come */
         for (int half = 0; half < 2; half++) {
             OK(tsdb_open(dir, &o, &db));
-            OK(tsdb_series(db, "ts.series", &id));
+            if (how == TSD_FLAT)
+                OK(tsdb_series_create_ex(db, "ts.series", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
+            else
+                OK(tsdb_series(db, "ts.series", &id));
             static int64_t ts[TSD_ROWS / 2];
             static float v[TSD_ROWS / 2];
             for (int i = 0; i < TSD_ROWS / 2; i++)
@@ -735,20 +738,23 @@ static void test_ts_verified(void)
     codec_ctx *c = codec_new();
     uint8_t *blk = calloc(block_bound(N) + BLK_SLACK, 1);
     part p = {.grows = N};
-    for (int how = 0; how < 4; how++) {
-        for (int i = 0; i < N; i++)
-            ts[i] = T0 + (int64_t)i * 1000;
-        granule g = {.count = N, .ts_min = ts[0], .ts_max = ts[N - 1]};
-        switch (how) {
-        case 0: break;                          /* intact: decodes */
-        case 1: ts[300] = ts[299]; break;       /* a repeat */
-        case 2: ts[N - 1] = ts[0] - 1; break;   /* the last row goes back */
-        default: g.ts_max -= 1000; break;       /* a row past the entry's end */
+    for (int strict = 0; strict < 2; strict++) {
+        for (int how = 0; how < 4; how++) {
+            for (int i = 0; i < N; i++)
+                ts[i] = T0 + (int64_t)i * 1000;
+            granule g = {.count = N, .ts_min = ts[0], .ts_max = ts[N - 1], .tw_flags = strict ? GT_STRICT_TS : 0};
+            switch (how) {
+            case 0: break;                        /* intact: decodes */
+            case 1: ts[300] = ts[299]; break;     /* a repeat: valid unless GT_STRICT_TS */
+            case 2: ts[N - 1] = ts[0] - 1; break; /* the last row goes back */
+            default: g.ts_max -= 1000; break;     /* a row past the entry's end */
+            }
+            g.ts_len = (uint32_t)block_encode_ts(c, 3, ts, N, blk);
+            g.crc = (uint32_t)xxh64(blk, g.ts_len, 0);
+            int rc = granule_decode(c, &p, &g, blk, TSDB_FLOAT32, back, NULL, N, true);
+            int want = (how == 0 || (how == 1 && !strict)) ? 0 : TSDB_ERR_CORRUPT;
+            CHECK(rc == want);
         }
-        g.ts_len = (uint32_t)block_encode_ts(c, 3, ts, N, blk);
-        g.crc = (uint32_t)xxh64(blk, g.ts_len, 0);
-        int rc = granule_decode(c, &p, &g, blk, TSDB_FLOAT32, back, NULL, N, true);
-        CHECK(rc == (how == 0 ? 0 : TSDB_ERR_CORRUPT));
     }
     free(blk);
     codec_free(c);
@@ -2746,7 +2752,7 @@ static void test_wait_merges_stalled(const char *scratch)
     CHECK((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 700);
     atomic_store(&wait_stall_ms, was);
     int rc;
-    CHECK(count_rows(db, id, &rc) == (long)(MW_PARTS + 1) * MW_ROWS && rc == 0); /* and the rows are all there */
+    CHECK(count_rows(db, id, &rc) == (long)(MW_PARTS + 3) * MW_ROWS && rc == 0); /* and the rows are all there */
     tsdb_close(db);
     printf("  an insert stops waiting for merges that cannot run (parts that cannot pair), after wait_stall_ms,"
            " and the next ones do not wait again\n");

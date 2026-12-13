@@ -132,7 +132,7 @@ static int rf_one(struct plr_pool *pool, const char *mode)
                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     uint8_t f[256], in[4096];
     size_t n;
-    uint32_t ver = 15;
+    uint32_t ver = TSDB_PROTOCOL_VERSION;
     if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
         perror("rdmafake: connect");
         goto out;

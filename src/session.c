@@ -7,11 +7,12 @@
  * of mask is set iff (high_seq - k) has been committed on this volume.
  *
  * Concurrency:
- *  - Striped session locks (64 mutexes hashed by session[16]) serialize concurrent
- *    writes/retries for the same session on a volume, taken as the outermost lock
- *    on the write path (above flush_lock / publish_lock / db->lock / buf_lock).
- *  - An internal leaf mutex `mu` guards the hash table and LRU list; it is never
- *    held across disk I/O.
+ *  - Per-session in-flight serialization (exact 16-byte session match on an
+ *    intrusive list under leaf `mu`, with `inflight_cv` and `db->wait_fn`
+ *    reporting) serializes concurrent writes/retries for the same session on a
+ *    volume without cross-session stripe collisions or worker starvation.
+ *  - An internal leaf mutex `mu` guards the hash table, LRU list, and in-flight
+ *    list; it is never held across disk I/O or other locks.
  *
  * Persistence (`SESSIONS` file, little-endian):
  *   [8 B magic "TSDBSES1"][u32 version=1][u32 count]
@@ -30,7 +31,6 @@
 
 #define SESS_MAGIC "TSDBSES1"
 #define SESS_VERSION 1u
-#define SESS_STRIPES 64u
 #define SESS_REC_BYTES 32u /* 16 + 8 + 8 */
 #define SESS_HDR_BYTES 16u /* 8 magic + 4 version + 4 count */
 
@@ -50,7 +50,8 @@ typedef struct sess_node {
 struct sess_tab {
     pthread_mutex_t save_mu; /* serializes SESSIONS file save (save_mu -> mu) */
     pthread_mutex_t mu;
-    pthread_mutex_t stripes[SESS_STRIPES];
+    pthread_cond_t inflight_cv;
+    struct sess_guard *inflight_head;
     sess_node *nodes;
     uint32_t *buckets;
     size_t cap;
@@ -143,9 +144,8 @@ struct sess_tab *sess_tab_new(size_t cap)
     }
     pthread_mutex_init(&st->save_mu, NULL);
     pthread_mutex_init(&st->mu, NULL);
+    pthread_cond_init(&st->inflight_cv, NULL);
     pthread_cond_init(&st->pin_cv, NULL);
-    for (size_t i = 0; i < SESS_STRIPES; i++)
-        pthread_mutex_init(&st->stripes[i], NULL);
     for (size_t i = 0; i < nb; i++)
         st->buckets[i] = UINT32_MAX;
     for (size_t i = 0; i < cap; i++) {
@@ -166,9 +166,8 @@ void sess_tab_free(struct sess_tab *st)
 {
     if (!st)
         return;
-    for (size_t i = 0; i < SESS_STRIPES; i++)
-        pthread_mutex_destroy(&st->stripes[i]);
     pthread_cond_destroy(&st->pin_cv);
+    pthread_cond_destroy(&st->inflight_cv);
     pthread_mutex_destroy(&st->mu);
     pthread_mutex_destroy(&st->save_mu);
     free(st->pins);
@@ -177,18 +176,86 @@ void sess_tab_free(struct sess_tab *st)
     free(st);
 }
 
-void sess_tab_lock_session(struct sess_tab *st, const uint8_t session[16])
+void sess_tab_lock_session(eng *db, const uint8_t session[16], struct sess_guard *g)
 {
+    memset(g, 0, sizeof *g);
+    struct sess_tab *st = db ? db->sess : NULL;
     if (!st)
         return;
-    pthread_mutex_lock(&st->stripes[(size_t)sess_hash(session) & (SESS_STRIPES - 1)]);
+    memcpy(g->session, session, 16);
+    bool announced = false, hook_read = false;
+    void (*fn)(void *, int) = NULL;
+    void *ctx = NULL;
+    pthread_mutex_lock(&st->mu);
+    for (;;) {
+        struct sess_guard *cur = NULL;
+        for (struct sess_guard *p = st->inflight_head; p; p = p->next) {
+            if (memcmp(p->session, session, 16) == 0) {
+                cur = p;
+                break;
+            }
+        }
+        if (!cur)
+            break;
+        if (!hook_read) {
+            hook_read = true;
+            pthread_mutex_unlock(&st->mu);
+            pthread_mutex_lock(&db->buf_lock);
+            fn = db->wait_fn;
+            ctx = db->wait_ctx;
+            pthread_mutex_unlock(&db->buf_lock);
+            pthread_mutex_lock(&st->mu);
+            continue;
+        }
+        if (fn && (!announced || !cur->held)) {
+            int d = !announced + !cur->held;
+            if (!cur->held) {
+                cur->held = true;
+                cur->hold_fn = fn;
+                cur->hold_ctx = ctx;
+            }
+            announced = true;
+            pthread_mutex_unlock(&st->mu);
+            for (int k = 0; k < d; k++)
+                fn(ctx, 1);
+            pthread_mutex_lock(&st->mu);
+            continue;
+        }
+        cur->waiters++;
+        pthread_cond_wait(&st->inflight_cv, &st->mu);
+    }
+    g->next = st->inflight_head;
+    if (st->inflight_head)
+        st->inflight_head->prev = g;
+    st->inflight_head = g;
+    g->active = true;
+    pthread_mutex_unlock(&st->mu);
+    if (announced)
+        fn(ctx, -1);
 }
 
-void sess_tab_unlock_session(struct sess_tab *st, const uint8_t session[16])
+void sess_tab_unlock_session(struct sess_tab *st, struct sess_guard *g)
 {
-    if (!st)
+    if (!st || !g->active)
         return;
-    pthread_mutex_unlock(&st->stripes[(size_t)sess_hash(session) & (SESS_STRIPES - 1)]);
+    pthread_mutex_lock(&st->mu);
+    if (g->prev)
+        g->prev->next = g->next;
+    else
+        st->inflight_head = g->next;
+    if (g->next)
+        g->next->prev = g->prev;
+    bool wake = g->waiters > 0;
+    void (*hfn)(void *, int) = g->held ? g->hold_fn : NULL;
+    void *hctx = g->hold_ctx;
+    g->prev = g->next = NULL;
+    g->active = false;
+    g->held = false;
+    if (wake)
+        pthread_cond_broadcast(&st->inflight_cv);
+    pthread_mutex_unlock(&st->mu);
+    if (hfn)
+        hfn(hctx, -1);
 }
 
 bool sess_tab_seen(struct sess_tab *st, const uint8_t session[16], uint64_t seq)

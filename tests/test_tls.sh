@@ -159,7 +159,7 @@ def connect_tls(sni_host, client_cert=True, rogue=False):
     return ctx.wrap_socket(raw, server_hostname=sni_host)
 
 def hello(s):
-    send_frame(s, 1, 1, struct.pack("<I", 15))
+    send_frame(s, 1, 1, struct.pack("<I", 16))
     rid, st, body = recv_frame(s)
     assert rid == 1 and st == 0, f"hello failed: {st}"
     ver, flags, nmech = struct.unpack_from("<IHH", body, 0)
@@ -405,7 +405,7 @@ def recv_frame(s):
     flen, rid, op, st = struct.unpack("<IIBi", recv_exact(s, 13))
     return rid, st, recv_exact(s, flen - 9)
 with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
-    send_frame(s, 1, 1, struct.pack("<I", 15))
+    send_frame(s, 1, 1, struct.pack("<I", 16))
     _, st, _ = recv_frame(s)
     assert st == 0
     cnonce = base64.b64encode(os.urandom(18)).decode("ascii")

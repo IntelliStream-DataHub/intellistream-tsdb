@@ -14601,7 +14601,10 @@ static int wal_holds_ts(int i, int64_t ts)
     int found = 0;
     struct dirent *e;
     while (!found && (e = readdir(d))) {
-        if (strncmp(e->d_name, "wal_", 4) != 0)
+        uint64_t seq = 0;
+        int consumed = 0;
+        if (!wal_file_name(e->d_name) || sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &seq, &consumed) != 1 ||
+            e->d_name[consumed])
             continue;
         char f[PATH_MAX + 400];
         snprintf(f, sizeof f, "%s/%s", dir, e->d_name);
@@ -14611,7 +14614,35 @@ static int wal_holds_ts(int i, int64_t ts)
         static uint8_t buf[8 << 20];
         size_t n = fread(buf, 1, sizeof buf, fp);
         fclose(fp);
-        found = memmem(buf, n, &ts, sizeof ts) != NULL;
+        size_t off = 0;
+        while (!found && off < n) {
+            wal_rec wr;
+            size_t step = wal_record(buf + off, n - off, seq, (uint64_t)off, &wr);
+            if (!step)
+                break;
+            if (wr.kind == WAL_KIND_ROWS) {
+                for (uint32_t j = 0; j < wr.n; j++) {
+                    int64_t rt;
+                    memcpy(&rt, wr.payload + (size_t)j * WAL_ROW + 4, 8);
+                    if (rt == ts) {
+                        found = 1;
+                        break;
+                    }
+                }
+            } else if (wr.kind == WAL_KIND_COL) {
+                wal_col_rows cr;
+                if (wal_col_decode(wr.payload, wr.n, NULL, &cr) == 0) {
+                    for (uint32_t j = 0; j < cr.nrows; j++) {
+                        if (cr.ts[j] == ts) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                    wal_col_rows_free(&cr);
+                }
+            }
+            off += step;
+        }
     }
     closedir(d);
     return found;

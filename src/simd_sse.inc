@@ -692,6 +692,7 @@ KI void KN(twa_exact)(int type, const int64_t *ts, const void *v, size_t n, twa_
             __m128i db = _mm_xor_si128(dt, bias), okp, ok;
             gf = _mm_blendv_epi8(gf, db, _mm_cmpgt_epi64(db, gf));
             __m128d vp = KN(twa_ld)(type, v, p, &okp), x = KN(twa_ld)(type, v, p + 1, &ok), d = KN(u64_pd)(dt);
+            okp = _mm_andnot_si128(_mm_cmpeq_epi64(dt, _mm_setzero_si128()), okp);
             __m128i both = _mm_and_si128(okp, ok);
             st[q] = _mm_add_pd(st[q], _mm_and_pd(_mm_castsi128_pd(okp), _mm_mul_pd(vp, d)));
             li[q] = _mm_add_pd(li[q],
@@ -795,13 +796,15 @@ KI void KN(twa_seg)(__m128d vp, __m128i eqp, __m128d x, __m128i eqx, __m128i dt,
 {
     __m128d d = _mm_sub_pd(_mm_castsi128_pd(_mm_or_si128(dt, _mm_castpd_si128(_mm_set1_pd(0x1p52)))),
                            _mm_set1_pd(0x1p52));
-    __m128i nb = _mm_or_si128(eqp, eqx);
+    __m128i zdt = _mm_cmpeq_epi64(dt, _mm_setzero_si128());
+    __m128i m0 = _mm_or_si128(eqp, zdt);
+    __m128i nb = _mm_or_si128(m0, eqx);
     a->dtor = _mm_or_si128(a->dtor, dt);
     a->gmax = _mm_max_pd(a->gmax, d);
-    *st = _mm_add_pd(*st, _mm_andnot_pd(_mm_castsi128_pd(eqp), _mm_mul_pd(vp, d)));
+    *st = _mm_add_pd(*st, _mm_andnot_pd(_mm_castsi128_pd(m0), _mm_mul_pd(vp, d)));
     *li = _mm_add_pd(*li, _mm_andnot_pd(_mm_castsi128_pd(nb),
                                         _mm_mul_pd(_mm_mul_pd(_mm_add_pd(vp, x), _mm_set1_pd(0.5)), d)));
-    a->sms = _mm_add_epi64(a->sms, _mm_andnot_si128(eqp, dt));
+    a->sms = _mm_add_epi64(a->sms, _mm_andnot_si128(m0, dt));
     a->lms = _mm_add_epi64(a->lms, _mm_andnot_si128(nb, dt));
 }
 

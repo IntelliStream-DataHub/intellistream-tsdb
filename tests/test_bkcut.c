@@ -879,6 +879,7 @@ static void *cc_drop_writer(void *arg)
 typedef struct or_pt {
     int64_t ts;
     double val;
+    size_t order;
 } or_pt;
 
 static int cmp_or_ev(const void *a, const void *b)
@@ -890,7 +891,9 @@ static int cmp_or_ev(const void *a, const void *b)
 static int cmp_or_pt(const void *a, const void *b)
 {
     const or_pt *x = a, *y = b;
-    return (x->ts > y->ts) - (x->ts < y->ts);
+    if (x->ts != y->ts)
+        return (x->ts > y->ts) - (x->ts < y->ts);
+    return (x->order > y->order) - (x->order < y->order);
 }
 
 /* Reconstruct exact expected rows for series `sid` at commit point `p` from recorded oracle events. */
@@ -898,7 +901,7 @@ static void oracle_state_at(uint32_t sid, uint64_t p, const or_ev *evs, size_t n
 {
     memset(out, 0, sizeof *out);
     or_pt *pts = NULL;
-    size_t np = 0, cap = 0;
+    size_t np = 0, cap = 0, seq = 0;
 
     for (size_t i = 0; i < nev; i++) {
         const or_ev *e = &evs[i];
@@ -915,23 +918,13 @@ static void oracle_state_at(uint32_t sid, uint64_t p, const or_ev *evs, size_t n
         if (e->sid != sid)
             continue;
         if (e->kind == OR_ROW) {
-            bool found = false;
-            for (size_t j = 0; j < np; j++) {
-                if (pts[j].ts == e->ts) {
-                    pts[j].val = e->val;
-                    found = true;
-                    break;
-                }
+            if (np == cap) {
+                cap = cap ? cap * 2 : 64;
+                pts = realloc(pts, cap * sizeof *pts);
+                if (!pts)
+                    abort();
             }
-            if (!found) {
-                if (np == cap) {
-                    cap = cap ? cap * 2 : 64;
-                    pts = realloc(pts, cap * sizeof *pts);
-                    if (!pts)
-                        abort();
-                }
-                pts[np++] = (or_pt){.ts = e->ts, .val = e->val};
-            }
+            pts[np++] = (or_pt){.ts = e->ts, .val = e->val, .order = seq++};
         } else if (e->kind == OR_DELETE || e->kind == OR_REPLACE) {
             size_t k = 0;
             for (size_t j = 0; j < np; j++)
@@ -947,7 +940,7 @@ static void oracle_state_at(uint32_t sid, uint64_t p, const or_ev *evs, size_t n
                         abort();
                 }
                 for (size_t j = 0; j < e->count; j++)
-                    pts[np++] = (or_pt){.ts = e->ts + (int64_t)j * e->step, .val = e->val + (double)j};
+                    pts[np++] = (or_pt){.ts = e->ts + (int64_t)j * e->step, .val = e->val + (double)j, .order = seq++};
             }
         }
     }

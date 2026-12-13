@@ -1834,10 +1834,11 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
     if (rc || n == 0)
         return rc;
     const tsdb_write_idemp *idemp = (cur_write_idemp && cur_write_idemp->seq && db->sess) ? cur_write_idemp : NULL;
+    struct sess_guard sg;
     if (idemp) {
-        sess_tab_lock_session(db->sess, idemp->session);
+        sess_tab_lock_session(db, idemp->session, &sg);
         if (sess_tab_seen(db->sess, idemp->session, idemp->seq)) {
-            sess_tab_unlock_session(db->sess, idemp->session);
+            sess_tab_unlock_session(db->sess, &sg);
             return 0;
         }
     }
@@ -1845,7 +1846,7 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
     if (idemp) {
         if (rc == 0)
             sess_tab_record(db->sess, idemp->session, idemp->seq);
-        sess_tab_unlock_session(db->sess, idemp->session);
+        sess_tab_unlock_session(db->sess, &sg);
     }
     return rc;
 }

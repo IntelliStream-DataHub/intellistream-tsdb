@@ -1383,6 +1383,7 @@ K_AVX2 void twa_avx2_exact(int type, const int64_t *ts, const void *v, size_t n,
             __m256i db = _mm256_xor_si256(dt, bias), okp, ok;
             gf = _mm256_blendv_epi8(gf, db, _mm256_cmpgt_epi64(db, gf));
             __m256d vp = twa_ld_avx2(type, v, p, &okp), x = twa_ld_avx2(type, v, p + 1, &ok), d = u64_pd_avx2(dt);
+            okp = _mm256_andnot_si256(_mm256_cmpeq_epi64(dt, _mm256_setzero_si256()), okp);
             __m256i both = _mm256_and_si256(okp, ok);
             st[q] = _mm256_add_pd(st[q], _mm256_and_pd(_mm256_castsi256_pd(okp), _mm256_mul_pd(vp, d)));
             li[q] = _mm256_add_pd(li[q], _mm256_and_pd(_mm256_castsi256_pd(both),

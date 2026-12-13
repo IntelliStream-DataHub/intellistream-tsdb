@@ -1953,7 +1953,7 @@ static void test_rawauth(void)
     raw_hello_as(fd, 4, (uint8_t)g_uuid_byte, PL_KIND_LOG, PL_CL_VERSION, 0x80);
     CHECK(raw_read(fd, 3000) == -1);
     close(fd);
-    /* a peer of the previous cluster version: refused by the version byte alone, with a line naming both (stderr
+    /* a peer of a legacy cluster version (< 12): refused by the version byte alone, with a line naming both (stderr
      * caught in a file for the while: the line is written before the connection is closed) */
     char ep[4096 + 32];
     snprintf(ep, sizeof ep, "%s/rawauth.err", scratch);
@@ -1961,7 +1961,7 @@ static void test_rawauth(void)
     int save = dup(2), ef = open(ep, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     CHECK(save >= 0 && ef >= 0 && dup2(ef, 2) == 2);
     fd = raw_connect(a->port);
-    raw_hello_as(fd, 4, (uint8_t)g_uuid_byte, PL_KIND_LOG, PL_CL_VERSION - 1, PL_CHECKS_KNOWN);
+    raw_hello_as(fd, 4, (uint8_t)g_uuid_byte, PL_KIND_LOG, 11, PL_CHECKS_KNOWN);
     CHECK(raw_read(fd, 3000) == -1);
     close(fd);
     fflush(stderr);
@@ -1971,7 +1971,7 @@ static void test_rawauth(void)
     CHECK(pread(ef, line, sizeof line - 1, 0) > 0);
     close(ef);
     unlink(ep);
-    snprintf(want, sizeof want, "cluster version %d (this server speaks %d)", PL_CL_VERSION - 1, PL_CL_VERSION);
+    snprintf(want, sizeof want, "cluster version 11 (this server speaks %d)", PL_CL_VERSION);
     if (!strstr(line, want))
         fprintf(stderr, "  rawauth: wanted \"%s\" on stderr, got \"%s\"\n", want, line);
     CHECK(strstr(line, want) != NULL);
@@ -2163,8 +2163,8 @@ static void test_compat(void)
     /* 2d. Legacy version (< 12) from node 7 -> closed without PL_F_HELLO_REJECT, logs both versions */
     {
         int fd = raw_connect(a->port);
-        raw_hello_compat(fd, 7, (uint8_t)g_uuid_byte, PL_KIND_LOG, PL_CL_VERSION - 1, PL_CHECKS_KNOWN,
-                         TSDB_COMPAT_DISK, TSDB_COMPAT_META, TSDB_COMPAT_PEER - 1, "");
+        raw_hello_compat(fd, 7, (uint8_t)g_uuid_byte, PL_KIND_LOG, 11, PL_CHECKS_KNOWN,
+                         TSDB_COMPAT_DISK, TSDB_COMPAT_META, 11, "");
         CHECK(raw_read(fd, 3000) == -1);
         close(fd);
     }

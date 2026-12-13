@@ -2906,10 +2906,19 @@ typedef struct tsdb_write_idemp {
 } tsdb_write_idemp;
 extern __thread const tsdb_write_idemp *cur_write_idemp;
 void tsdb_set_write_idemp(const tsdb_write_idemp *idemp);
+struct sess_guard {
+    uint8_t session[16];
+    struct sess_guard *prev, *next;
+    size_t waiters;
+    void (*hold_fn)(void *, int);
+    void *hold_ctx;
+    bool held;
+    bool active;
+};
 struct sess_tab *sess_tab_new(size_t cap);
 void sess_tab_free(struct sess_tab *st);
-void sess_tab_lock_session(struct sess_tab *st, const uint8_t session[16]);
-void sess_tab_unlock_session(struct sess_tab *st, const uint8_t session[16]);
+void sess_tab_lock_session(struct eng *db, const uint8_t session[16], struct sess_guard *g);
+void sess_tab_unlock_session(struct sess_tab *st, struct sess_guard *g);
 bool sess_tab_seen(struct sess_tab *st, const uint8_t session[16], uint64_t seq);
 void sess_tab_record(struct sess_tab *st, const uint8_t session[16], uint64_t seq);
 int sess_tab_pin_reserve(struct sess_tab *st);

@@ -1060,7 +1060,7 @@ static int run_via(void)
     for (int i = 0; i < conns; i++) {
         char name[48];
         snprintf(name, sizeof name, "via.%d", i);
-        if ((rc = tsdbc_series_at(c, name, via_volume, &jobs[i].sid)) != 0)
+        if ((rc = tsdbc_series_create_ex(c, name, TSDB_FLOAT32, via_volume, TSDB_SERIES_UNIQUE_TS, &jobs[i].sid)) != 0)
             die(name, rc);
         jobs[i].next = VIA_T0;
     }

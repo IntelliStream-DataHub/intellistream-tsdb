@@ -137,15 +137,6 @@ static inline __attribute__((always_inline)) void granule_twa_t(int type, const 
         twa_seq(type, ts, v, n, w, g);
         return;
     }
-    if (type == TSDB_FLOAT32 || type == TSDB_FLOAT64) {
-        /* Duplicate timestamps (dt == 0) with inf values would produce inf * 0.0 -> NaN in unguarded SIMD kernels. */
-        for (size_t i = 1; i < n; i++) {
-            if (ts[i] == ts[i - 1]) {
-                twa_seq(type, ts, v, n, w, g);
-                return;
-            }
-        }
-    }
     bool ok0 = slot_ok(type, v), okl = slot_ok(type, v + (n - 1) * w);
     twa_sums o;
     simd_twa(type, ts, v, n, &o);

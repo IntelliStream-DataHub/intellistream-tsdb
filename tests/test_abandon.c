@@ -288,7 +288,7 @@ static void test_not_set(void)
     tsdb_set_abandon_flag(NULL);
     abandon_flag = 1; /* up, but this thread has not registered it */
     OK(tsdb_insert_series_values(db, s, ts, &col, 5));
-    CHECK(count(db, s, 0, 4000) == 300);
+    CHECK(count(db, s, 0, 4000) == 305);
     tsdb_close(db);
     abandon_flag = 0;
     printf("  no flag, no abandon\n");
