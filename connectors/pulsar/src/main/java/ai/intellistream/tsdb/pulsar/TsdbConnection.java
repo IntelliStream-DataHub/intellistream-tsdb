@@ -114,7 +114,18 @@ interface TsdbConnection extends AutoCloseable {
 
         @Override
         public SeriesCache.Entry create(String name, ValueType type, String volume) throws TsdbException {
-            return new SeriesCache.Entry(c.seriesCreate(name, type, volume), type);
+            boolean uniqueTs = type != ValueType.COUNTER;
+            try {
+                return new SeriesCache.Entry(c.seriesCreate(name, type, volume, uniqueTs), type);
+            } catch (TsdbException e) {
+                if (e.status() == Status.ERR_INVALID) {
+                    /* Existing series may have been pre-created with different flags; accept if type matches. */
+                    SeriesCache.Entry existing = lookup(name);
+                    if (existing != null && existing.type == type)
+                        return existing;
+                }
+                throw e;
+            }
         }
 
         @Override

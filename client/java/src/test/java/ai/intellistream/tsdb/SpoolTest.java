@@ -45,6 +45,9 @@ class SpoolTest {
                     .initialBackoff(Duration.ofMillis(20))
                     .maxBackoff(Duration.ofMillis(100));
 
+            try (TsdbClient pre = TsdbClient.connect("127.0.0.1", s.port)) {
+                pre.seriesCreate("s.f32", ValueType.FLOAT32, null, true);
+            }
             try (TsdbSpool sp = TsdbSpool.open(addr, opts)) {
                 sp.write("s.f32", new long[] { 1000, 2000, 3000 }, new float[] { 1.5f, 2.5f, 3.5f });
                 sp.write("s.f32", new long[] { 2000 }, new float[] { 20.5f });
@@ -505,7 +508,7 @@ class SpoolTest {
                                 in.readFully(body);
                                 ByteBuffer rep = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
                                 if (op == 1) { // HELLO
-                                    rep.putInt(17).putInt(rid).put((byte) 0).putInt(0).putInt(12).putInt(0);
+                                    rep.putInt(17).putInt(rid).put((byte) 0).putInt(0).putInt(Protocol.VERSION).putInt(0);
                                 } else if (op == 2 || op == 12) { // SERIES / SERIES_CREATE
                                     rep.putInt(17).putInt(rid).put((byte) 0).putInt(0).putLong(42L);
                                 } else if (op == 4 || op == 14) { // INSERT / INSERT_VALUES
@@ -729,6 +732,9 @@ class SpoolTest {
             SpoolOptions liveC = SpoolOptions.of(sdirC)
                     .initialBackoff(Duration.ofMillis(20))
                     .maxBackoff(Duration.ofMillis(80));
+            try (TsdbClient pre = TsdbClient.connect("127.0.0.1", s.port)) {
+                pre.seriesCreate("lww.path", ValueType.FLOAT32, null, true);
+            }
             try (TsdbSpool sp2 = TsdbSpool.open("127.0.0.1:" + s.port, liveC)) {
                 sp2.flush(Duration.ofSeconds(10));
                 assertEquals(13, sp2.stats().drainedRecords());
@@ -738,6 +744,130 @@ class SpoolTest {
                 assertEquals(1, pts.size());
                 assertEquals(100L, pts.timestamps()[0]);
                 assertEquals(3.0f, pts.values()[0]);
+            }
+        } finally {
+            TsdbServer.delete(root);
+        }
+    }
+
+    @Test
+    void inFlightRingSpillNeverDuplicatesRows() throws Exception {
+        Path root = TsdbServer.scratch("tsdb-java-spool-inflight");
+        Path sdir = root.resolve("spool");
+        try (TsdbServer s = TsdbServer.start(root.resolve("db"));
+                ServerSocket proxySrv = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+            int pport = proxySrv.getLocalPort();
+            CountDownLatch inFlight = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicBoolean stop = new AtomicBoolean(false);
+            AtomicBoolean delayed = new AtomicBoolean(false);
+
+            Thread proxy = new Thread(() -> {
+                while (!stop.get()) {
+                    try (Socket c = proxySrv.accept();
+                            Socket b = new Socket("127.0.0.1", s.port)) {
+                        DataInputStream cin = new DataInputStream(c.getInputStream());
+                        OutputStream cout = c.getOutputStream();
+                        DataInputStream bin = new DataInputStream(b.getInputStream());
+                        OutputStream bout = b.getOutputStream();
+                        byte[] hdr = new byte[9];
+                        byte[] rhdr = new byte[9];
+                        while (!stop.get()) {
+                            cin.readFully(hdr);
+                            ByteBuffer hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
+                            int flen = hb.getInt();
+                            hb.getInt();
+                            int op = hb.get() & 0xff;
+                            byte[] body = new byte[Math.max(0, flen - 5)];
+                            if (body.length > 0)
+                                cin.readFully(body);
+                            bout.write(hdr);
+                            if (body.length > 0)
+                                bout.write(body);
+                            bout.flush();
+
+                            bin.readFully(rhdr);
+                            int rlen = ByteBuffer.wrap(rhdr).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                            byte[] rbody = new byte[Math.max(0, rlen - 5)];
+                            if (rbody.length > 0)
+                                bin.readFully(rbody);
+                            if ((op == 4 || op == 14) && delayed.compareAndSet(false, true)) {
+                                inFlight.countDown();
+                                release.await(5, TimeUnit.SECONDS);
+                            }
+                            cout.write(rhdr);
+                            if (rbody.length > 0)
+                                cout.write(rbody);
+                            cout.flush();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            proxy.setDaemon(true);
+            proxy.start();
+
+            SpoolOptions opts = SpoolOptions.of(sdir)
+                    .memBytes(512)
+                    .maxBytes(256 * 1024)
+                    .compression(3)
+                    .initialBackoff(Duration.ofMillis(20))
+                    .maxBackoff(Duration.ofMillis(80));
+            long t0 = 1_700_000_000_000L;
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:" + pport, opts)) {
+                sp.write("inflight.dup", new long[] { t0 }, new float[] { 1.0f });
+                assertTrue(inFlight.await(5, TimeUnit.SECONDS), "first insert never reached proxy");
+                for (int i = 1; i <= 40; i++)
+                    sp.write("inflight.dup", new long[] { t0 + i * 1000L }, new float[] { i + 1 });
+                release.countDown();
+                sp.flush(Duration.ofSeconds(10));
+                SpoolStats st = sp.stats();
+                assertEquals(41, st.drainedRecords());
+                assertEquals(0, st.queuedRecords());
+            } finally {
+                stop.set(true);
+                release.countDown();
+                proxySrv.close();
+                proxy.join(5000);
+            }
+
+            try (TsdbClient c = TsdbClient.connect("127.0.0.1", s.port)) {
+                Points pts = c.queryPoints(c.series("inflight.dup", false), Long.MIN_VALUE, Long.MAX_VALUE);
+                assertEquals(41, pts.size());
+                for (int i = 0; i < 41; i++)
+                    assertEquals(t0 + i * 1000L, pts.timestamps()[i]);
+            }
+        } finally {
+            TsdbServer.delete(root);
+        }
+    }
+
+    @Test
+    void invalidPathPermanentlyRejectedAndUniqueTsFallback() throws Exception {
+        Path root = TsdbServer.scratch("tsdb-java-spool-fallback");
+        Path sdir = root.resolve("spool");
+        try (TsdbServer s = TsdbServer.start(root.resolve("db"))) {
+            try (TsdbClient pre = TsdbClient.connect("127.0.0.1", s.port)) {
+                pre.seriesCreate("fb.uniq", ValueType.FLOAT32, null, true);
+                pre.seriesCreate("fb.i64", ValueType.INT64);
+            }
+            SpoolOptions opts = SpoolOptions.of(sdir)
+                    .initialBackoff(Duration.ofMillis(20))
+                    .maxBackoff(Duration.ofMillis(80));
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:" + s.port, opts)) {
+                sp.write("fb.nonexistent", "relative/bad/path", new long[] { 1000L }, Column.ofFloats(1.0f));
+                sp.write("fb.i64", new long[] { 1000L }, new float[] { 1.0f });
+                sp.write("fb.uniq", new long[] { 1000L }, new float[] { 42.0f });
+                sp.flush(Duration.ofSeconds(5));
+                SpoolStats st = sp.stats();
+                assertEquals(2, st.rejectedRecords());
+                assertEquals(1, st.drainedRecords());
+                assertEquals(0, st.queuedRecords());
+            }
+            try (TsdbClient c = TsdbClient.connect("127.0.0.1", s.port)) {
+                Points pts = c.queryPoints(c.series("fb.uniq", false), Long.MIN_VALUE, Long.MAX_VALUE);
+                assertEquals(1, pts.size());
+                assertEquals(42.0f, pts.values()[0]);
             }
         } finally {
             TsdbServer.delete(root);

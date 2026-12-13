@@ -97,7 +97,7 @@ class RequestTimeoutTest {
         int len = h.getInt(0), id = h.getInt(4);
         in.readFully(new byte[len - 5]);
         s.getOutputStream().write(java.nio.ByteBuffer.allocate(21).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                .putInt(17).putInt(id).put((byte) 0).putInt(0).putInt(12).putShort((short) 0).putShort((short) 0)
+                .putInt(17).putInt(id).put((byte) 0).putInt(0).putInt(16).putShort((short) 0).putShort((short) 0)
                 .array());
     }
 

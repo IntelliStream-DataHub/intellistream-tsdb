@@ -38,7 +38,7 @@ impl Ctx {
             return Some((s.id, s.ty));
         }
         let (id, ty) = match create {
-            Some(t) => (self.c.series_create(name, t, None).unwrap(), t),
+            Some(t) => (self.c.series_create_ex(name, t, None, tsdb_client::SERIES_UNIQUE_TS).unwrap(), t),
             // "#ID:TYPE": by id, no lookup (see c/itc.c)
             None if name.starts_with('#') => {
                 let (id, ty) = name[1..].split_once(':').expect("#ID:TYPE");
@@ -322,7 +322,7 @@ fn read(cx: &mut Ctx, path: &str) -> R<()> {
                             let v = match v {
                                 LatestValue::Float32(x) => format!("{:08x}", x.to_bits()),
                                 LatestValue::Float64(x) => format!("{:016x}", x.to_bits()),
-                                LatestValue::Int64(x) => x.to_string(),
+                                LatestValue::Int64(x) | LatestValue::Counter(x) => x.to_string(),
                                 LatestValue::Bool(x) => (x as u8).to_string(),
                                 LatestValue::State(c) => state_name(cx, id, c),
                             };
@@ -414,7 +414,7 @@ fn main() -> R<()> {
     let c = match (std::env::var_os("ITG_USER"), std::env::var_os("ITG_PASSWORD_FILE")) {
         (Some(u), Some(pf)) => {
             let o = ConnectOptions::new().user(u.to_string_lossy()).password_file(pf).require_auth(true);
-            let mut c = Client::connect_opts(addr, &o)?;
+            let c = Client::connect_opts(addr, &o)?;
             c.set_timeout(None)?; // as Client::connect: no limit on requests
             c
         }

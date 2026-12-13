@@ -188,7 +188,7 @@ class ScratchTest {
             ts[i] = T0 + i;
         EmbeddedDb db = EmbeddedDb.open(tmp.resolve("o").toString(), opts());
         try {
-            long s = db.series("s");
+            long s = db.seriesCreate("s", ValueType.FLOAT32, null, true);
             long d = db.seriesCreate("d", ValueType.FLOAT64);
             java.util.Arrays.fill(many, s);
             Scratch.Pool p = pool(db);
@@ -237,8 +237,8 @@ class ScratchTest {
     }
 
     private static void insertsOfChangingSizes(EmbeddedDb db) throws TsdbException {
-        long f = db.series("f");
-        long g = db.series("g");
+        long f = db.seriesCreate("f", ValueType.FLOAT32, null, true);
+        long g = db.seriesCreate("g", ValueType.FLOAT32, null, true);
         long d = db.seriesCreate("d", ValueType.FLOAT64);
         long b = db.seriesCreate("b", ValueType.BOOL);
         int[] sizes = {1000, 1000, 10, 300_000, 5, 2_200_000, 1000};

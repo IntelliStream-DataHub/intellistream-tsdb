@@ -27,7 +27,7 @@ want "tsdbd --version" "$("$b/tsdbd" --version | sed -n 's/^tsdbd \([^ ]*\).*/\1
 want "tsdb --version" "$("$b/tsdb" --version | sed -n 's/^tsdb \([^ ]*\).*/\1/p')"
 toml() { sed -n 's/^version = "\(.*\)"$/\1/p' "$1" | head -n 1; }
 for f in client/rust/Cargo.toml client/rust-sys/Cargo.toml client/rust-embedded/Cargo.toml client/python/Cargo.toml \
-    client/python-common/Cargo.toml client/python-embedded/Cargo.toml; do
+    client/python-common/Cargo.toml client/python-embedded/Cargo.toml mcp/Cargo.toml sql/Cargo.toml; do
     want "$f" "$(toml $f)"
 done
 # the exact pins between our own packages (the embedded crate and wheel use the network client's hidden internals)
@@ -50,7 +50,8 @@ else
     locks=$(find . -name Cargo.lock -not -path '*/target/*')
 fi
 for f in $locks; do
-    for c in intellistream-tsdb-client intellistream-tsdb-sys intellistream-tsdb-embedded tsdb-client-python-common; do
+    for c in intellistream-tsdb-client intellistream-tsdb-sys intellistream-tsdb-embedded tsdb-client-python-common \
+        tsdb-mcp tsdb-sql; do
         for lv in $(sed -n "/^name = \"$c\"\$/{n;s/^version = \"\(.*\)\"\$/\1/p;}" "$f"); do
             want "$f ($c)" "$lv"
         done

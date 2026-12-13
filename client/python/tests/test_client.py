@@ -44,7 +44,8 @@ def test_series(server, client):
 
 
 def test_last_write_wins_and_pipelining(client):
-    a, b = client.series("a"), client.series("b")
+    a = client.series_create("a", "float32", unique_ts=True)
+    b = client.series_create("b", "float32", unique_ts=True)
     client.insert_series(a, [T0, T0 + 1000, T0], [1.0, 2.0, 3.0])  # within a batch, the later row
     assert client.query_raw(a, numpy=False) == ([T0, T0 + 1000], [3.0, 2.0])
 
@@ -87,7 +88,7 @@ def test_order_limit_and_columns(client):
 
 @pytest.mark.skipif(np is None, reason="numpy is not installed")
 def test_numpy(client):
-    a = client.series("np")
+    a = client.series_create("np", "float32", unique_ts=True)
     ts = T0 + np.arange(50_000, dtype=np.int64) * 1000
     vals = np.linspace(-1, 1, 50_000, dtype=np.float64)  # converted to float32
     client.insert_series(a, ts, vals)

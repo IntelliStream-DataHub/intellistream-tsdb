@@ -195,29 +195,29 @@ static void seed_series_set(tsdb *db, const char *vol, const char *pfx, size_t n
     int rc;
 
     snprintf(name, sizeof name, "%s.f64", pfx);
-    if ((rc = tsdb_series_create(db, name, TSDB_FLOAT64, vol, &id)) != 0) die_rc(name, rc);
+    if ((rc = tsdb_series_create_ex(db, name, TSDB_FLOAT64, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_rc(name, rc);
     if ((rc = tsdb_set_retention(db, id, ret_long)) != 0) die_rc("ret f64", rc);
     tsdb_values vf64 = {TSDB_FLOAT64, f64, valid};
     if ((rc = tsdb_insert_series_values(db, id, ts, &vf64, n)) != 0) die_rc(name, rc);
 
     snprintf(name, sizeof name, "%s.f32", pfx);
-    if ((rc = tsdb_series_create(db, name, TSDB_FLOAT32, vol, &id)) != 0) die_rc(name, rc);
+    if ((rc = tsdb_series_create_ex(db, name, TSDB_FLOAT32, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_rc(name, rc);
     if (!vol && (rc = tsdb_set_retention(db, id, ret_short)) != 0) die_rc("ret f32", rc);
     tsdb_values vf32 = {TSDB_FLOAT32, f32, valid};
     if ((rc = tsdb_insert_series_values(db, id, ts, &vf32, n)) != 0) die_rc(name, rc);
 
     snprintf(name, sizeof name, "%s.i64", pfx);
-    if ((rc = tsdb_series_create(db, name, TSDB_INT64, vol, &id)) != 0) die_rc(name, rc);
+    if ((rc = tsdb_series_create_ex(db, name, TSDB_INT64, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_rc(name, rc);
     tsdb_values vi64 = {TSDB_INT64, i64, valid};
     if ((rc = tsdb_insert_series_values(db, id, ts, &vi64, n)) != 0) die_rc(name, rc);
 
     snprintf(name, sizeof name, "%s.bool", pfx);
-    if ((rc = tsdb_series_create(db, name, TSDB_BOOL, vol, &id)) != 0) die_rc(name, rc);
+    if ((rc = tsdb_series_create_ex(db, name, TSDB_BOOL, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_rc(name, rc);
     tsdb_values vb = {TSDB_BOOL, bv, valid};
     if ((rc = tsdb_insert_series_values(db, id, ts, &vb, n)) != 0) die_rc(name, rc);
 
     snprintf(name, sizeof name, "%s.state", pfx);
-    if ((rc = tsdb_series_create(db, name, TSDB_STATE, vol, &id)) != 0) die_rc(name, rc);
+    if ((rc = tsdb_series_create_ex(db, name, TSDB_STATE, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_rc(name, rc);
     if ((rc = tsdb_set_retention(db, id, vol ? ret_short : ret_long)) != 0) die_rc("ret state", rc);
     uint32_t codes[8];
     for (size_t k = 0; k < nst; k++)
@@ -317,7 +317,7 @@ static int cmd_seed_many(const char *dir, size_t nser, size_t n)
         char name[32];
         snprintf(name, sizeof name, "g.%05zu", s);
         tsdb_sid id;
-        if ((rc = tsdb_series_create(db, name, TSDB_FLOAT64, NULL, &id)) != 0) die_rc("create", rc);
+        if ((rc = tsdb_series_create_ex(db, name, TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_rc("create", rc);
         int64_t ts[16];
         double v[16];
         for (size_t i = 0; i < n && i < 16; i++) {

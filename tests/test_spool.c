@@ -2582,6 +2582,172 @@ static void test_reconnect_after_lost_ack_no_duplicate(const char *root)
     printf("PASS: test_reconnect_after_lost_ack_no_duplicate\n");
 }
 
+/* Delay proxy: holds the reply to the first INSERT/INSERT_VALUES until released, so a concurrent
+ * writer can overflow mem_limit and trigger a compressed FLAG_BATCH spill while record 1 is in flight. */
+typedef struct delay_first_proxy {
+    int lfd;
+    int srv_port;
+    _Atomic int in_flight;
+    _Atomic int release;
+    _Atomic int stop;
+} delay_first_proxy;
+
+static void *delay_first_proxy_main(void *arg)
+{
+    delay_first_proxy *px = arg;
+    bool delayed = false;
+    while (!atomic_load(&px->stop)) {
+        fd_set rf;
+        FD_ZERO(&rf);
+        FD_SET(px->lfd, &rf);
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+        if (select(px->lfd + 1, &rf, NULL, NULL, &tv) <= 0)
+            continue;
+        int cfd = accept(px->lfd, NULL, NULL);
+        if (cfd < 0)
+            continue;
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)px->srv_port)};
+        inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+            if (sfd >= 0)
+                close(sfd);
+            close(cfd);
+            continue;
+        }
+        for (;;) {
+            uint8_t hdr[9];
+            if (!proxy_read_all(cfd, hdr, 9))
+                break;
+            uint32_t flen = 0;
+            memcpy(&flen, hdr, 4);
+            if (flen < 5 || flen > (16u << 20))
+                break;
+            size_t blen = flen - 5;
+            uint8_t op = hdr[8];
+            uint8_t *body = blen ? malloc(blen) : NULL;
+            if ((blen && !body) || (blen && !proxy_read_all(cfd, body, blen))) {
+                free(body);
+                break;
+            }
+            bool ok = proxy_write_all(sfd, hdr, 9) && (!blen || proxy_write_all(sfd, body, blen));
+            free(body);
+            if (!ok)
+                break;
+            uint8_t rhdr[9];
+            if (!proxy_read_all(sfd, rhdr, 9))
+                break;
+            uint32_t rlen = 0;
+            memcpy(&rlen, rhdr, 4);
+            if (rlen < 5 || rlen > (16u << 20))
+                break;
+            size_t rblen = rlen - 5;
+            uint8_t *rbody = rblen ? malloc(rblen) : NULL;
+            if ((rblen && !rbody) || (rblen && !proxy_read_all(sfd, rbody, rblen))) {
+                free(rbody);
+                break;
+            }
+            if (!delayed && (op == TSDB_OP_INSERT || op == TSDB_OP_INSERT_VALUES)) {
+                delayed = true;
+                atomic_store(&px->in_flight, 1);
+                for (int w = 0; w < 500 && !atomic_load(&px->release) && !atomic_load(&px->stop); w++)
+                    usleep(10000);
+            }
+            ok = proxy_write_all(cfd, rhdr, 9) && (!rblen || proxy_write_all(cfd, rbody, rblen));
+            free(rbody);
+            if (!ok)
+                break;
+        }
+        close(sfd);
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_in_flight_ring_spill_no_duplicate(const char *root)
+{
+    char dbdir[PATH_MAX], sdir[PATH_MAX];
+    join_path(dbdir, sizeof dbdir, root, "t16_db");
+    join_path(sdir, sizeof sdir, root, "t16_spool");
+    srv s;
+    srv_start(&s, dbdir);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = 0};
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0);
+    CHECK(listen(lfd, 16) == 0);
+    socklen_t sl = sizeof sa;
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    int pport = ntohs(sa.sin_port);
+
+    delay_first_proxy px = {.lfd = lfd, .srv_port = s.port};
+    atomic_store(&px.in_flight, 0);
+    atomic_store(&px.release, 0);
+    atomic_store(&px.stop, 0);
+    pthread_t pth;
+    CHECK(pthread_create(&pth, NULL, delay_first_proxy_main, &px) == 0);
+
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pport);
+    tsdbc_spool_options o;
+    tsdbc_spool_options_init(&o);
+    o.spool_dir = sdir;
+    o.mem_bytes = 512;
+    o.max_bytes = 256 * 1024;
+    o.compression = 3;
+    o.compression_set = 1;
+    o.initial_backoff_ms = 20;
+    o.max_backoff_ms = 80;
+
+    tsdbc_spool *sp = NULL;
+    OK(tsdbc_spool_open(addr, &o, &sp));
+
+    /* Record 1 enters ring and is picked up by drainer; proxy holds its reply mid-flight. */
+    int64_t t0 = 1700000000000LL;
+    float v0 = 1.0f;
+    OK(tsdbc_spool_write(sp, "inflight.dup", &t0, &v0, 1));
+    for (int w = 0; w < 500 && !atomic_load(&px.in_flight); w++)
+        usleep(10000);
+    CHECK(atomic_load(&px.in_flight) == 1);
+
+    /* Overflow mem_bytes (512 B) to force a compressed FLAG_BATCH spill while record 1 is still in flight. */
+    for (int i = 1; i <= 40; i++) {
+        int64_t ti = t0 + i * 1000;
+        float vi = (float)(i + 1);
+        OK(tsdbc_spool_write(sp, "inflight.dup", &ti, &vi, 1));
+    }
+    atomic_store(&px.release, 1);
+
+    OK(tsdbc_spool_flush(sp, 10000));
+    tsdbc_spool_stats st;
+    OK(tsdbc_spool_stats_get(sp, &st));
+    CHECK(st.drained_records == 41);
+    CHECK(st.queued_records == 0);
+    tsdbc_spool_close(sp);
+    atomic_store(&px.stop, 1);
+    pthread_join(pth, NULL);
+    close(lfd);
+
+    tsdbc *c = NULL;
+    OK(tsdbc_connect("127.0.0.1", s.port, &c));
+    tsdb_sid sid = 0;
+    OK(tsdbc_series(c, "inflight.dup", 0, &sid));
+    tsdb_points pts = {0};
+    OK(tsdbc_query_points(c, sid, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+    CHECK(pts.n == 41);
+    for (size_t i = 0; i < pts.n && i < 41; i++)
+        CHECK(pts.ts[i] == t0 + (int64_t)i * 1000);
+    free(pts.ts);
+    free(pts.values);
+    tsdbc_close(c);
+    srv_stop(&s);
+    printf("PASS: test_in_flight_ring_spill_no_duplicate\n");
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_spool", 120);
@@ -2606,6 +2772,7 @@ int main(int argc, char **argv)
     test_batch_mixed_valid_and_rejected_and_cursor_recovery(root);
     test_close_reopen_under_concurrent_spawn(root);
     test_reconnect_after_lost_ack_no_duplicate(root);
+    test_in_flight_ring_spill_no_duplicate(root);
 
     rm_rf(root);
     if (failures) {

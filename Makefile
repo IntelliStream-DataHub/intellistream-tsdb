@@ -1170,6 +1170,8 @@ test-licenses: check-cargo-locks
 	tools/check-package-licenses.sh crate client/rust apache
 	tools/check-package-licenses.sh crate client/rust-sys agpl
 	tools/check-package-licenses.sh crate client/rust-embedded agpl
+	tools/check-package-licenses.sh crate mcp agpl
+	tools/check-package-licenses.sh crate sql agpl
 	cd client/java && mvn -q $(JAVA_M2) install -DskipTests
 	tools/check-package-licenses.sh jar client/java/target/tsdb-client-$(RELEASE_VERSION).jar apache
 	cd client/java-embedded && mvn -q $(JAVA_M2) -DskipTests package
@@ -1191,7 +1193,14 @@ test-clients-java: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER) $(B)/libtsdb.$(SOEXT) $
 	$(MAKE) test-licenses
 	$(MAKE) test-pulsar
 
-test-clients: test-rust test-python test-python-sdist test-clients-java
+# Standalone AGPL-3.0-only server crates: MCP server (mcp/) and PostgreSQL wire-protocol SQL server (sql/).
+test-mcp: check-cargo-locks $(B)/tsdbd $(B)/tsdb
+	cd mcp && cargo test --locked
+
+test-sql: check-cargo-locks $(B)/tsdbd $(B)/tsdb
+	cd sql && cargo test --locked
+
+test-clients: test-rust test-python test-python-sdist test-clients-java test-mcp test-sql
 
 # Every Cargo.lock complete for its Cargo.toml (a crate that reaches client/rust by path keeps a lock of its own). A
 # prerequisite of every target that runs cargo or maturin: those resolve without --locked and would rewrite a stale lock
@@ -1260,7 +1269,7 @@ integration-tests-dist: dist integ-rust integ-python integ-java
 	    $(ZSTD_LIB) -lpthread -lm
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
-.PHONY: test-rdma check-rdma-syms check-cargo-locks arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-java-native dist-java-native test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
+.PHONY: test-rdma check-rdma-syms check-cargo-locks arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-java-native dist-java-native test-mcp test-sql test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar integration-mutants
 
 $(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)

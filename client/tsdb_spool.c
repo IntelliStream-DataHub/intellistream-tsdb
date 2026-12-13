@@ -1072,6 +1072,7 @@ struct tsdbc_spool {
 
     /* sequence numbers & durable ack cursor */
     uint64_t next_seq;
+    uint64_t in_flight_seq;
     uint64_t acked_seq;
     uint64_t persisted_acked_seq;
     uint64_t acks_since_cursor;
@@ -1710,6 +1711,16 @@ static int build_spill_batch_locked(const tsdbc_spool *s, uint8_t **frame_out, u
 /* Spills all records in the memory ring to disk in FIFO order, using compressed FLAG_BATCH when smaller. */
 static int spill_ring_to_disk_locked(tsdbc_spool *s, bool force_fsync)
 {
+    /* Never merge records currently in flight in drainer_thread into a FLAG_BATCH with later records:
+     * FLAG_BATCH carries only its tail seq, so ack_up_to_locked(in_flight_seq) would leave in-flight
+     * records unpopped inside the batch and re-send them (duplicating rows on dup-by-default/counter series). */
+    while (s->ring_count > 0 && s->ring[s->ring_head].seq <= s->in_flight_seq) {
+        mem_rec *r = &s->ring[s->ring_head];
+        int rc = append_frame_to_disk_locked(s, r->frame, r->frame_len, 1);
+        if (rc != 0)
+            return rc;
+        ring_pop_head_locked(s);
+    }
     if (s->ring_count > 0) {
         uint8_t *bframe = NULL;
         uint32_t bflen = 0;
@@ -2493,9 +2504,12 @@ static void *drainer_main(void *arg)
         uint32_t cur_attempt = 0;
 
         pthread_mutex_lock(&s->mu);
+        if (retry_nbatch == 0)
+            s->in_flight_seq = 0;
         while (!s->closed && s->queued_records == 0 && retry_nbatch == 0)
             pthread_cond_wait(&s->drain_cv, &s->mu);
         if (s->closed) {
+            s->in_flight_seq = 0;
             pthread_mutex_unlock(&s->mu);
             break;
         }
@@ -2506,6 +2520,7 @@ static void *drainer_main(void *arg)
                 free_peek_frames(retry_batch, retry_nbatch);
                 retry_nbatch = 0;
                 retry_attempt = 0;
+                s->in_flight_seq = 0;
             } else {
                 memcpy(batch, retry_batch, retry_nbatch * sizeof *batch);
                 nbatch = retry_nbatch;
@@ -2516,6 +2531,7 @@ static void *drainer_main(void *arg)
         }
         if (nbatch == 0) {
             if (s->queued_records == 0) {
+                s->in_flight_seq = 0;
                 pthread_mutex_unlock(&s->mu);
                 continue;
             }
@@ -2525,6 +2541,7 @@ static void *drainer_main(void *arg)
             cur_base_seq = next_idemp_seq;
             cur_attempt = 0;
         }
+        s->in_flight_seq = (peek_rc == 0 && nbatch > 0) ? batch[nbatch - 1].seq : 0;
         pthread_mutex_unlock(&s->mu);
 
         if (peek_rc != 0 || nbatch == 0) {

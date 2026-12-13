@@ -50,7 +50,7 @@ def test_series_types(server, client):
 
 
 def test_int64_nulls_order_limit_and_groups(client):
-    sid = client.series_create("i", "int64")
+    sid = client.series_create("i", "int64", unique_ts=True)
     ts = [T0 + k * 1000 for k in range(12)]
     vals = [None if k in (3, 9) else k * 1_000_000_000_000 - 5 for k in range(12)]
     client.insert_series_values(sid, ts, vals)
@@ -141,7 +141,7 @@ def test_many_series_and_pipelining(client):
     for n in range(9):
         client.insert_values([x] * n, [T0 + 100 + i for i in range(n)], [True] * n)
 
-    i = client.series_create("pipe", "int64")
+    i = client.series_create("pipe", "int64", unique_ts=True)
     for k in range(2000):
         client.insert_series_values_async(i, [T0], [k])
     client.insert_values_async([i], [T0], [None])

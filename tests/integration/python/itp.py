@@ -45,7 +45,7 @@ class Ctx:
             return self.series[name]
         try:
             if create:
-                sid = self.c.series_create(name, create)
+                sid = self.c.series_create(name, create, unique_ts=True)
                 ty = create
             else:
                 sid = self.c.series(name, create=False)

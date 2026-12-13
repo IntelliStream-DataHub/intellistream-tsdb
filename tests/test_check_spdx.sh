@@ -135,7 +135,8 @@ vt=$scratch/vt
 rm -rf "$vt"; mkdir -p "$vt"
 # (a copy of the files, not git archive: inside the gate's own archive copy git would answer for the outer repository)
 if (cd "$top" && tar -c --exclude=target --exclude=node_modules --exclude=.git \
-    VERSION include/tsdb.h client connectors tools/check-version.sh tests/integration/rust/Cargo.lock) \
+    VERSION include/tsdb.h client connectors mcp/Cargo.toml mcp/Cargo.lock sql/Cargo.toml sql/Cargo.lock \
+    tools/check-version.sh tests/integration/rust/Cargo.lock) \
     2> /dev/null | tar -x -C "$vt" 2> /dev/null; then
     cp "$top/tools/check-version.sh" "$vt/tools/check-version.sh"
     mkdir -p "$vt/build"

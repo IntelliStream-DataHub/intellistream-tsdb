@@ -516,7 +516,7 @@ class TlsRoutingTest {
                     return;
                 if (op == 1) {
                     ByteBuffer p = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
-                    p.putInt(15).putShort((short) 0).putShort((short) 1).put((byte) 13)
+                    p.putInt(Protocol.VERSION).putShort((short) 0).putShort((short) 1).put((byte) 13)
                             .put("SCRAM-SHA-256".getBytes(StandardCharsets.US_ASCII));
                     sendReply(out, id, 0, Arrays.copyOf(p.array(), p.position()));
                 } else if (op == 48) {
@@ -631,7 +631,7 @@ class TlsRoutingTest {
                 if (op == Protocol.OP_HELLO) {
                     byte[] mech = Protocol.SCRAM_SHA256.getBytes(StandardCharsets.US_ASCII);
                     ByteBuffer p = ByteBuffer.allocate(9 + mech.length).order(ByteOrder.LITTLE_ENDIAN);
-                    p.putInt(15).putShort((short) 0).putShort((short) 1).put((byte) mech.length).put(mech);
+                    p.putInt(Protocol.VERSION).putShort((short) 0).putShort((short) 1).put((byte) mech.length).put(mech);
                     sendReply(out, id, 0, p.array());
                 } else if (op == Protocol.OP_TOPOLOGY) {
                     String owner = movedSent.get() > 0 ? realAddr : fakeAddr;
@@ -696,7 +696,7 @@ class TlsRoutingTest {
                                     if (op == Protocol.OP_HELLO) {
                                         byte[] mech = Protocol.SCRAM_SHA256.getBytes(StandardCharsets.US_ASCII);
                                         ByteBuffer p = ByteBuffer.allocate(9 + mech.length).order(ByteOrder.LITTLE_ENDIAN);
-                                        p.putInt(15).putShort((short) 0).putShort((short) 1)
+                                        p.putInt(Protocol.VERSION).putShort((short) 0).putShort((short) 1)
                                                 .put((byte) mech.length).put(mech);
                                         sendReply(out, id, 0, p.array());
                                     } else if (op == Protocol.OP_TOPOLOGY) {

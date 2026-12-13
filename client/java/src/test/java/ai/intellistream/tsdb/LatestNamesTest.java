@@ -88,7 +88,7 @@ class LatestNamesTest {
                     s.setSoTimeout(100);
                     ByteBuffer pb = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN);
                     if (op == Protocol.OP_HELLO) {
-                        reply(out, id, 0, ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(14).array());
+                        reply(out, id, 0, ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(Protocol.VERSION).array());
                     } else if (op == Protocol.OP_SERIES) {
                         total.incrementAndGet();
                         int n = pb.getShort(1) & 0xffff;

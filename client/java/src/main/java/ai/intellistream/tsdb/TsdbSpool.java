@@ -107,6 +107,7 @@ public final class TsdbSpool implements AutoCloseable {
     private long nextSegId = 1;
 
     private long nextSeq = 1;
+    private long inFlightSeq;
     private long ackedSeq;
     private long persistedAckedSeq;
     private long acksSinceCursor;
@@ -1365,6 +1366,15 @@ public final class TsdbSpool implements AutoCloseable {
     }
 
     private void spillRingToDiskLocked(boolean forceFsync) throws IOException {
+        /* Never merge records currently in flight in drainerLoop into a FLAG_BATCH with later records:
+         * FLAG_BATCH carries only its tail seq, so ackUpToLocked(inFlightSeq) would leave in-flight records
+         * unpopped inside the batch and re-send them (duplicating rows on dup-by-default/counter series). */
+        while (!ring.isEmpty() && ring.peekFirst().seq <= inFlightSeq) {
+            MemRec r = ring.peekFirst();
+            appendFrameToDiskLocked(r.frame, 1L);
+            ring.pollFirst();
+            memBytes -= r.frame.length;
+        }
         if (!ring.isEmpty()) {
             BatchFrameResult bf = buildSpillBatchLocked();
             if (bf != null) {
@@ -1903,7 +1913,29 @@ public final class TsdbSpool implements AutoCloseable {
             sid = sidObj;
         } else {
             String pathArg = path.isEmpty() ? null : path;
-            sid = conn.seriesCreate(name, vt, pathArg);
+            try {
+                sid = conn.seriesCreate(name, vt, pathArg);
+            } catch (TsdbException e) {
+                if (e.status() == Status.ERR_INVALID) {
+                    /* Existing series may carry flags (e.g. SERIES_UNIQUE_TS); accept if type matches.
+                     * Preserve the original ERR_INVALID on ERR_NOTFOUND / ERR_INVALID so permanent rejections
+                     * (e.g. bad volume path on a non-existent series) never turn into endless retries. */
+                    try {
+                        long existing = conn.series(name, false);
+                        if (conn.seriesType(existing) == vt) {
+                            sid = existing;
+                        } else {
+                            throw e;
+                        }
+                    } catch (TsdbException le) {
+                        if (le.status() == Status.ERR_NOTFOUND || le.status() == Status.ERR_INVALID)
+                            throw e;
+                        throw le;
+                    }
+                } else {
+                    throw e;
+                }
+            }
             cache.put(key, sid);
         }
 
@@ -2160,6 +2192,7 @@ public final class TsdbSpool implements AutoCloseable {
                 PeekResult peek;
                 lock.lock();
                 try {
+                    inFlightSeq = 0;
                     while (!closed && queuedRecords == 0) {
                         try {
                             drainCv.await();
@@ -2173,6 +2206,8 @@ public final class TsdbSpool implements AutoCloseable {
                     peek = peekFramesLocked();
                     if (peek.errorStatus == Status.ERR_CORRUPT)
                         dropCorruptHeadLocked();
+                    else if (peek.errorStatus == 0 && !peek.batch.isEmpty())
+                        inFlightSeq = peek.batch.get(peek.batch.size() - 1).seq;
                 } finally {
                     lock.unlock();
                 }

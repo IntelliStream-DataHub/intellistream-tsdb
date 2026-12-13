@@ -246,7 +246,7 @@ fn inserts_into_one_series_keep_their_list_order() {
     let dir = test_dir("batch-order");
     let db = Db::open(&dir, &Options { fsync: false, ..Options::default() }).unwrap();
     for s in 0..4 {
-        db.series_create(&format!("s{s}"), ValueType::Float32, None).unwrap();
+        db.series_create_ex(&format!("s{s}"), ValueType::Float32, None, tsdb_client::SERIES_UNIQUE_TS).unwrap();
     }
     let ts = [T0];
     let vals: Vec<[f32; 1]> = (0..64).map(|k| [k as f32]).collect();

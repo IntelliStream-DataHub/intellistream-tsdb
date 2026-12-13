@@ -63,7 +63,7 @@ def code(fn, *args, **kw):
 
 
 def test_async_inserts_are_done_at_once(client):
-    a = client.series("a")
+    a = client.series_create("a", "float32", unique_ts=True)
     client.insert_series_async(a, [T0, T0 + 1000], [1.0, 2.0])
     client.insert_async([a], [T0], [5.0])  # the last write wins
     assert client.pending == 0

@@ -903,7 +903,7 @@ def scenario_cli(ctx, F, io, d):
     model = gen.Model()
     types = {"csv." + t: t for t in gen.T_PERIOD}
     for n, t in types.items():
-        p = subprocess.run([str(ctx.tsdb), str(db), "create", n, "--type", t], capture_output=True)
+        p = subprocess.run([str(ctx.tsdb), str(db), "create", n, "--type", t, "--unique-ts"], capture_output=True)
         if p.returncode:
             F.add("tsdb create %s failed: %s" % (n, p.stderr.decode()[-200:]))
             return

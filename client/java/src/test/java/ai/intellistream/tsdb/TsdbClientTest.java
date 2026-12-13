@@ -167,7 +167,8 @@ class TsdbClientTest {
 
     @Test
     void lastWriteWins() throws Exception {
-        long a = c.series("lww.a"), b = c.series("lww.b");
+        long a = c.seriesCreate("lww.a", ValueType.FLOAT32, null, true),
+             b = c.seriesCreate("lww.b", ValueType.FLOAT32, null, true);
 
         /* within one batch, the later row */
         c.insert(a, new long[] {T0, T0, T0 + 1000}, new float[] {1, 2, 3});

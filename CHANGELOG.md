@@ -6,6 +6,33 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [0.12.0] - 2026-12-13
+
+**Compat triple & maintenance window:** `0.12.0` sets the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`,
+`PL_CL_VERSION`) to **`11 14 13`** (`level 1`; wire protocol **`16`**, floor **`16`**; embedded C ABI **`8`**). Because
+disk format (`10 -> 11`), wire protocol (`15 -> 16`, `TSDB_PROTOCOL_MIN = 16`), and peer protocol (`12 -> 13`) moved
+since `0.11.x`, rolling upgrades from `0.11.x` are refused at `HELLO`, `upgrade check`, `node prepare`, and startup
+state-file preflight (naming both triples/versions). Carry data over in a maintenance window: run a full
+`tsdb cluster backup` while serving -> stop every writer -> a final `tsdb cluster backup` and `backup verify` -> stop
+all `tsdbd` -> install `0.12.0` -> carry that final backup over (`tsdb cluster backup export --id ID` +
+`tsdb import --server ... --volume NAME=NAME`; rows acknowledged after its position `P` are not carried over; pre-0.12
+export streams preserve `TSDB_SERIES_UNIQUE_TS` last-write-wins semantics) -> start -> `tsdb cluster upgrade finish`.
+See [docs/compatibility.md](docs/compatibility.md) and [docs/design-v012.md](docs/design-v012.md).
+
+- **Duplicate-by-default timestamps and opt-in `TSDB_SERIES_UNIQUE_TS` (`src/`, `include/tsdb.h`, `tools/dump.c`, `tools/tsdb-cli.c`, `client/*`).**
+  - Newly created series allow multiple rows at the same millisecond timestamp by default (ordered by write sequence, additive overlapping-part aggregates without tombstones). Series requiring v0.11 last-write-wins semantics opt in immutably at creation time via `tsdb_series_create_ex(..., TSDB_SERIES_UNIQUE_TS)` / `tsdb create --unique-ts` / `unique_ts=True` / `uniqueTimestamps=true` (stored in `SERIES` byte 7 and `MK_SERIES`; queried via `tsdb_series_flags` / `TSDB_OP_SERIES_FLAGS = 53`).
+  - **Migration note:** callers that overwrite existing rows at the same timestamp must opt into `TSDB_SERIES_UNIQUE_TS` at series creation time; pre-v0.12 export streams and v8 in-place `SERIES` upgrades preserve `TSDB_SERIES_UNIQUE_TS` automatically.
+- **Persistent `TSDB_COUNTER` value type (`include/tsdb.h`, `src/`, `server/`, `client/*`).**
+  - Added `TSDB_COUNTER` (`ValueType::Counter` / `ValueType.COUNTER` / `"counter"`, code 5) storing signed `int64` deltas (`INT64_MIN` null sentinel) with saturating same-millisecond coalescing across memtables, flushes, large inserts, part merges, and WAL crash recovery, plus `tsdb_counter_{add,add_batch,total}` and `tsdbc_counter_*` helpers across C, Rust, Python, and Java clients.
+- **Per-volume session-seq retry idempotency (`src/session.c`, `src/marker.[ch]`, `src/replica.c`, `src/snapshot.[ch]`, `server/fwdreq.[ch]`, `server/tsdbd.c`, `client/*`).**
+  - Bounded per-volume LRU session table (4096 sessions x 64-seq sliding bitmap) persisted across WAL (`WAL_COL_SESSION`, `MK_SESSION`, `MKC_SESSION`), `txn_*.intent`, `SESSIONS`, `SNAP_SESSIONS`, and `FWD2` forwarding, paired with wire protocol 16 `HELLO` 16-byte session IDs and `TSDB_IDEMP` write/delete/replace headers.
+- **Wire protocol 16, `SERIES_LIST`, and client updates (`include/tsdb_protocol.h`, `server/tsdbd.c`, `client/*`).**
+  - Raised wire protocol and floor to 16 (`HELLO` 20-byte session, `SERIES_CREATE` flags byte, `SERIES_FLAGS` op 53, `SERIES_LIST` op 54 with prefix/limit/cursor and RBAC filtering, `TSDB_IDEMP`), updated C, Rust (`intellistream-tsdb-client`, `intellistream-tsdb-embedded`, `intellistream-tsdb-sys`), Python (`tsdb_client`, `tsdb_embedded`), and Java (`tsdb-client`, `tsdb-embedded`, `tsdb-client-native`) clients and Pulsar sink.
+  - Fixed a concurrent spool ring-spill race across C (`client/tsdb_spool.c`), Rust (`client/rust/src/spool.rs`), and Java (`TsdbSpool.java`) where in-flight ring records could be folded into a `FLAG_BATCH` frame and re-sent after ack.
+- **Standalone Rust MCP server (`mcp/`, `tsdb-mcp`) and PostgreSQL wire-protocol SQL server (`sql/`, `tsdb-sql`).**
+  - Added `mcp/` (`tsdb-mcp`, AGPL-3.0-only): stdio and HTTP/SSE Model Context Protocol server exposing read-only-by-default time series discovery (`SERIES_LIST`), range/rollup/TWA/latest queries, counter totals, and opt-in write tools (`make test-mcp`).
+  - Added `sql/` (`tsdb-sql`, AGPL-3.0-only): Apache DataFusion + `pgwire` PostgreSQL wire-protocol SQL server with `series`, `points`, and per-series tables, predicate/time pushdown, `time_bucket` UDF, SCRAM/password auth passthrough, and `psql`/`tokio-postgres` compatibility (`make test-sql`).
+
 ## [0.11.0] - 2026-12-10
 
 **Compat triple & maintenance window:** `0.11.0` sets the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`,

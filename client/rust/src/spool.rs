@@ -907,6 +907,7 @@ struct SpoolState {
     next_seg_id: u64,
 
     next_seq: u64,
+    in_flight_seq: u64,
     acked_seq: u64,
     persisted_acked_seq: u64,
     acks_since_cursor: u64,
@@ -1216,6 +1217,18 @@ impl SpoolInner {
     }
 
     fn spill_ring_to_disk(&self, st: &mut SpoolState, force_fsync: bool) -> io::Result<()> {
+        /* Never merge records currently in flight in drainer_loop into a FLAG_BATCH with later records:
+         * FLAG_BATCH carries only its tail seq, so ack_up_to(in_flight_seq) would leave in-flight records
+         * unpopped inside the batch and re-send them (duplicating rows on dup-by-default/counter series). */
+        while let Some(rec) = st.ring.front() {
+            if rec.seq > st.in_flight_seq {
+                break;
+            }
+            let frame = rec.frame.clone();
+            self.append_frame_to_disk(st, &frame, 1)?;
+            let popped = st.ring.pop_front().unwrap();
+            st.mem_bytes -= popped.frame.len() as u64;
+        }
         if !st.ring.is_empty() {
             if let Some((bframe, borig)) = self.build_spill_batch(st) {
                 self.append_frame_to_disk(st, &bframe, borig)?;
@@ -1734,7 +1747,28 @@ fn send_rows(
         id
     } else {
         let p = if path.is_empty() { None } else { Some(path) };
-        let id = conn.series_create(name, vt, p)?;
+        let id = match conn.series_create(name, vt, p) {
+            Ok(id) => id,
+            Err(Error::Server(Status::Invalid)) => {
+                /* Existing series may carry flags (e.g. SERIES_UNIQUE_TS); accept if type matches.
+                 * Preserve the original Invalid if lookup/type reports NotFound or Invalid (e.g. an invalid
+                 * volume path for a non-existent series) so permanent rejections never loop forever. */
+                match conn.series_lookup(name) {
+                    Ok(existing) => match conn.series_type(existing) {
+                        Ok(actual) if actual == vt => existing,
+                        Ok(_) | Err(Error::Server(Status::NotFound | Status::Invalid)) => {
+                            return Err(Error::Server(Status::Invalid));
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    Err(Error::Server(Status::NotFound | Status::Invalid)) => {
+                        return Err(Error::Server(Status::Invalid));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         cache.insert(key, id);
         id
     };
@@ -1943,6 +1977,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
     loop {
         let batch_res = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight_seq = 0;
             while !st.closed && st.queued_records == 0 {
                 st = inner.drain_cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
@@ -1950,8 +1985,10 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                 break;
             }
             let r = inner.peek_frames(&mut st);
-            if r.as_ref().is_err_and(|&s| s == Status::Corrupt) {
-                inner.drop_corrupt_head(&mut st);
+            match &r {
+                Ok(b) if !b.is_empty() => st.in_flight_seq = b.last().unwrap().seq,
+                Err(Status::Corrupt) => inner.drop_corrupt_head(&mut st),
+                _ => {}
             }
             r
         };
@@ -2193,6 +2230,7 @@ impl Spool {
                 disk_bytes: 0,
                 next_seg_id: 1,
                 next_seq: 1,
+                in_flight_seq: 0,
                 acked_seq: 0,
                 persisted_acked_seq: 0,
                 acks_since_cursor: 0,

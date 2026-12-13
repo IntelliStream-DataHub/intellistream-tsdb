@@ -6,7 +6,7 @@ mod common;
 use std::ops::ControlFlow;
 
 use common::{Server, T0};
-use tsdb_client::{Bitmap, Column, ColumnRef, Error, Group, NULL_F64_BITS, QueryOpts, Status, Unit, ValueType, Values};
+use tsdb_client::{Bitmap, Column, ColumnRef, Error, Group, NULL_F64_BITS, QueryOpts, SERIES_UNIQUE_TS, Status, Unit, ValueType, Values};
 
 fn invalid<T: std::fmt::Debug>(r: Result<T, Error>) -> bool {
     r.unwrap_err().status() == Some(Status::Invalid)
@@ -39,7 +39,7 @@ fn series_types() {
 fn int64_nulls_order_and_limit() {
     let srv = Server::start();
     let mut c = srv.client();
-    let id = c.series_create("i", ValueType::Int64, None).unwrap();
+    let id = c.series_create_ex("i", ValueType::Int64, None, SERIES_UNIQUE_TS).unwrap();
     let ts: Vec<i64> = (0..12).map(|k| T0 + k * 1000).collect();
     let vals: Vec<Option<i64>> = (0..12).map(|k| (k != 3 && k != 9).then_some(k * 1_000_000_000_000 - 5)).collect();
     c.insert_series_values(id, &ts, &Column::from_options(vals.clone())).unwrap();
@@ -213,7 +213,7 @@ fn bools_and_floats() {
 fn states() {
     let srv = Server::start();
     let mut c = srv.client();
-    let s = c.series_create("pump.mode", ValueType::State, None).unwrap();
+    let s = c.series_create_ex("pump.mode", ValueType::State, None, SERIES_UNIQUE_TS).unwrap();
     let s2 = c.series_create("fan.mode", ValueType::State, None).unwrap();
     let on = c.state(s, "on").unwrap();
     let off = c.state(s, "off").unwrap();
@@ -260,7 +260,7 @@ fn many_series_layout_and_pipelining() {
     }
 
     // pipelined: the last write wins, errors come back from wait
-    let i = c.series_create("pipe", ValueType::Int64, None).unwrap();
+    let i = c.series_create_ex("pipe", ValueType::Int64, None, SERIES_UNIQUE_TS).unwrap();
     for k in 0..2000i64 {
         c.insert_series_values_async(i, &[T0], &[k]).unwrap();
     }

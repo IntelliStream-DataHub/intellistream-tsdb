@@ -134,7 +134,7 @@ sources)
     # directory:licence of every package directory; the AGPL ones that hold Apache files also carry the Apache text
     for spec in client/rust:apache client/python:apache client/python-common:apache client/java:apache \
                 client/java-native:apache connectors/pulsar:apache client/rust-sys:agpl client/rust-embedded:agpl \
-                client/python-embedded:agpl client/java-embedded:agpl; do
+                client/python-embedded:agpl client/java-embedded:agpl mcp:agpl sql:agpl; do
         d=${spec%%:*}; l=${spec#*:}
         same "$d/LICENSE" "$(ref_license "$l")" < "$root/$d/LICENSE"
         same "$d/NOTICE" "$(ref_notice "$l")" < "$root/$d/NOTICE"
@@ -143,7 +143,7 @@ sources)
         same "$d/LICENSES/Apache-2.0.txt" LICENSES/Apache-2.0.txt < "$root/$d/LICENSES/Apache-2.0.txt"
     done
     # the README of an AGPL package says so (a reader of the package page must not take it for the Apache client)
-    for d in client/rust-sys client/rust-embedded client/python-embedded client/java-embedded; do
+    for d in client/rust-sys client/rust-embedded client/python-embedded client/java-embedded mcp sql; do
         grep -q 'AGPL-3.0' "$root/$d/README.md" || bad "$d/README.md does not say that the package is AGPL-3.0-only"
     done
     # the root LICENSE is the AGPL (the same text as intellistream-objects'), LICENSES/ has the Apache text

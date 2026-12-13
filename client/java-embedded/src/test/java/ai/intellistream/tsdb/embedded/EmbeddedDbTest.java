@@ -222,8 +222,8 @@ class EmbeddedDbTest {
 
     @Test
     void offsetsManySeriesAndEmptyInserts() throws TsdbException {
-        long a = db.series("a");
-        long b = db.series("b");
+        long a = db.seriesCreate("a", ValueType.FLOAT32, null, true);
+        long b = db.seriesCreate("b", ValueType.FLOAT32, null, true);
         long[] ts = {T0, T0 + 1, T0 + 2, T0 + 3};
         float[] v = {1, 2, 3, 4};
         db.insert(a, ts, v, 1, 2);
@@ -240,7 +240,7 @@ class EmbeddedDbTest {
 
     @Test
     void lastWriteWinsAndCorrections() throws TsdbException {
-        long s = db.series("x");
+        long s = db.seriesCreate("x", ValueType.FLOAT32, null, true);
         db.insert(s, new long[] {T0, T0 + 1, T0}, new float[] {1, 2, 3}); /* later row of a batch wins */
         db.append(s, T0 + 1, 20);
         db.flush();

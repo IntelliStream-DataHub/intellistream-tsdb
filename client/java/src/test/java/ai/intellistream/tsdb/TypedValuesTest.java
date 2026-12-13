@@ -101,6 +101,12 @@ class TypedValuesTest {
                 v[i] = i % 3 == 0;
             return Column.ofBools(v);
         }
+        case COUNTER: {
+            long[] v = new long[N];
+            for (int i = 0; i < N; i++)
+                v[i] = (i % 100) + 1L;
+            return Column.ofCounters(v);
+        }
         default: {
             int[] v = new int[N];
             for (int i = 0; i < N; i++)
@@ -122,7 +128,8 @@ class TypedValuesTest {
             switch (want.type()) {
             case FLOAT32: assertEquals(want.floats()[w], got.floats()[i], at); break;
             case FLOAT64: assertEquals(want.doubles()[w], got.doubles()[i], at); break;
-            case INT64: assertEquals(want.longs()[w], got.longs()[i], at); break;
+            case INT64:
+            case COUNTER: assertEquals(want.longs()[w], got.longs()[i], at); break;
             case BOOL: assertEquals(want.bools()[w], got.bools()[i], at); break;
             default: assertEquals(want.states()[w], got.states()[i], at); break;
             }
@@ -381,7 +388,7 @@ class TypedValuesTest {
 
     @Test
     void lastWriteWinsWithNullsAndPipelining() throws Exception {
-        long id = c.seriesCreate("lww.typed", ValueType.INT64);
+        long id = c.seriesCreate("lww.typed", ValueType.INT64, null, true);
         long[] ts = {T0, T0 + 1000};
         BitSet first = new BitSet();
         first.set(1);

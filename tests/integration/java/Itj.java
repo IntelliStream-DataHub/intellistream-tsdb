@@ -54,7 +54,7 @@ public final class Itj {
             return s;
         }
         try {
-            long id = create != null ? c.seriesCreate(name, create) : c.series(name, false);
+            long id = create != null ? c.seriesCreate(name, create, null, true) : c.series(name, false);
             s = new Series(id, create != null ? create : c.seriesType(id));
         } catch (TsdbException e) {
             if (create != null)

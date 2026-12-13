@@ -168,8 +168,12 @@ static int raw_open(uint32_t version)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof a) != 0)
+    if (fd < 0)
         return -1;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(fd);
+        return -1;
+    }
     int32_t st;
     if (raw_call(fd, 1, TSDB_OP_HELLO, &version, 4, &st) < 0 || st != 0) {
         close(fd);
@@ -178,23 +182,23 @@ static int raw_open(uint32_t version)
     return fd;
 }
 
-/* A QUERY_RAW of sid_a, refused: the reply is the op's bare error shape (u8 last, u32 n: 14 bytes after the length
- * field) for a client that said 12, and longer by the body for one that said 13. */
+/* Clients below TSDB_PROTOCOL_MIN (16 in v0.12.0) are refused at HELLO; a TSDB_PROTOCOL_VERSION client receives
+ * the structured HA UNAVAILABLE error body (longer than the 14-byte bare shape) and the connection stays usable. */
 static void check_version_gate(void)
 {
     uint8_t q[24] = {0};
     memcpy(q, &sid_a, 8);
     int64_t end = 100000;
     memcpy(q + 16, &end, 8);
-    for (uint32_t ver = 12; ver <= 13; ver++) {
-        int fd = raw_open(ver);
-        CHECK(fd >= 0);
-        if (fd < 0)
-            continue;
+    CHECK(raw_open(12) < 0);
+    CHECK(raw_open(TSDB_PROTOCOL_MIN - 1) < 0);
+    int fd = raw_open(TSDB_PROTOCOL_VERSION);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
         int32_t st = 0;
         long len = raw_call(fd, 2, TSDB_OP_QUERY_RAW, q, sizeof q, &st);
         CHECK(st == TSDB_ERR_UNAVAILABLE);
-        CHECK(ver == 12 ? len == 14 : len > 14); /* mutation "body for every connection": 12 gets it too */
+        CHECK(len > 14);
         /* and the connection still answers */
         uint8_t rq[24] = {0};
         tsdb_sid r = sid_root;

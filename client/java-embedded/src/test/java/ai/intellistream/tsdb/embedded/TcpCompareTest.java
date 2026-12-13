@@ -77,7 +77,7 @@ class TcpCompareTest {
         String[] names = {"f32", "f64", "i64", "bool", "state"};
         long[] ids = new long[names.length];
         try (EmbeddedDb db = EmbeddedDb.open(dir.toString(), new EmbeddedOptions().fsync(false))) {
-            ids[0] = db.series(names[0]);
+            ids[0] = db.seriesCreate(names[0], ValueType.FLOAT32, null, true);
             db.insert(ids[0], ts, f);
             ids[1] = db.seriesCreate(names[1], ValueType.FLOAT64);
             db.insertSeriesValues(ids[1], ts, Column.ofDoubles(d).withNulls(nulls));

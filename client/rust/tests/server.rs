@@ -48,8 +48,8 @@ fn series_create_lookup_name_and_volume() {
 fn last_write_wins_and_pipelining() {
     let srv = Server::start();
     let mut c = srv.client();
-    let a = c.series("a").unwrap();
-    let b = c.series("b").unwrap();
+    let a = c.series_create_ex("a", tsdb_client::ValueType::Float32, None, tsdb_client::SERIES_UNIQUE_TS).unwrap();
+    let b = c.series_create_ex("b", tsdb_client::ValueType::Float32, None, tsdb_client::SERIES_UNIQUE_TS).unwrap();
 
     // within one batch the later row wins
     c.insert_series(a, &[T0, T0 + 1000, T0], &[1.0, 2.0, 3.0]).unwrap();

@@ -9,7 +9,7 @@ mod common;
 use common::{Server, T0};
 use tsdb_client::{
     Bitmap, Client, Column, ColumnRef, ConnectOptions, Database, Latest, LatestKind, LatestOpts, LatestValue, Rights,
-    Selector, Status, ValueType,
+    SERIES_UNIQUE_TS, Selector, Status, ValueType,
 };
 use tsdb_embedded::{Db, Options};
 
@@ -22,7 +22,8 @@ fn setup(db: &mut impl Database, prefix: &str) -> Vec<u64> {
     let ts: Vec<i64> = (0..N).map(|i| T0 + i * STEP).collect();
     let mut ids = Vec::new();
     for ty in ValueType::ALL {
-        let id = db.series_create(&format!("{prefix}.{ty}"), ty, None).unwrap();
+        let flags = if ty == ValueType::Bool { SERIES_UNIQUE_TS } else { 0 };
+        let id = db.series_create_ex(&format!("{prefix}.{ty}"), ty, None, flags).unwrap();
         // the float32 and int64 series end in two nulls; the others do not
         let valid: Bitmap =
             (0..N).map(|i| !(matches!(ty, ValueType::Float32 | ValueType::Int64) && i >= N - 2)).collect();
@@ -31,10 +32,12 @@ fn setup(db: &mut impl Database, prefix: &str) -> Vec<u64> {
             ValueType::Float64 => Column::new((0..N).map(|i| i as f64 * 1e10 + 0.25).collect::<Vec<f64>>()),
             ValueType::Int64 => Column::new((0..N).map(|i| i * 3_000_000_000_000 - 7).collect::<Vec<i64>>()),
             ValueType::Bool => Column::new((0..N).map(|i| i % 3 == 0).collect::<Vec<bool>>()),
-            _ => {
+            ValueType::State => {
                 let c = [db.state(id, "on").unwrap(), db.state(id, "off").unwrap()];
                 Column::new((0..N).map(|i| c[(i % 2) as usize]).collect::<Vec<u32>>())
             }
+            ValueType::Counter => Column::counters((0..N).map(|i| i + 1).collect()),
+            _ => unreachable!("unexpected value type {ty:?}"),
         };
         db.insert_series_values(id, &ts, ColumnRef::from(&col).with_validity(&valid)).unwrap();
         ids.push(id);
@@ -75,8 +78,9 @@ fn check(db: &mut impl Database, ids: &[u64], prefix: &str) {
     // bool: the newest row is nulled in the memtable: the row before it
     assert_eq!(point(&ans[3]), Some((last - STEP, LatestValue::Bool((N - 2) % 3 == 0))));
     assert!(matches!(point(&ans[4]), Some((t, LatestValue::State(_))) if t == last));
-    assert_eq!((ans[5].kind, ans[5].status, ans[5].ty), (LatestKind::None, None, Some(ValueType::Float32)));
-    assert_eq!((ans[6].kind, ans[6].status), (LatestKind::None, None));
+    assert_eq!(point(&ans[5]), Some((last, LatestValue::Counter(N))));
+    assert_eq!((ans[6].kind, ans[6].status, ans[6].ty), (LatestKind::None, None, Some(ValueType::Float32)));
+    assert_eq!((ans[7].kind, ans[7].status), (LatestKind::None, None));
 
     // with nulls: the newest row, null or not
     let wn = db.latest(ids, &LatestOpts::default().with_nulls()).unwrap();
@@ -84,7 +88,7 @@ fn check(db: &mut impl Database, ids: &[u64], prefix: &str) {
     assert_eq!((wn[2].kind, wn[2].ts), (LatestKind::Null, last));
     assert_eq!((wn[3].kind, wn[3].ts), (LatestKind::Null, last));
     assert_eq!(point(&wn[1]), point(&ans[1]));
-    assert_eq!((wn[6].kind, wn[6].ts), (LatestKind::Null, T0 + 1));
+    assert_eq!((wn[7].kind, wn[7].ts), (LatestKind::Null, T0 + 1));
 
     // an end bound, and one per series
     let bound = db.latest(ids, &LatestOpts::default().end(T0 + 10 * STEP)).unwrap();
@@ -92,10 +96,10 @@ fn check(db: &mut impl Database, ids: &[u64], prefix: &str) {
     assert_eq!(bound[4].ts, T0 + 9 * STEP);
     let ends: Vec<i64> = (0..ids.len() as i64).map(|i| T0 + (i + 1) * STEP).collect();
     let per = db.latest(ids, &LatestOpts::default().ends(ends.clone())).unwrap();
-    for (i, a) in per.iter().enumerate().take(5) {
+    for (i, a) in per.iter().enumerate().take(6) {
         assert_eq!(a.ts, T0 + i as i64 * STEP, "series {i}");
     }
-    assert_eq!(per[5].kind, LatestKind::None);
+    assert_eq!(per[6].kind, LatestKind::None);
     assert!(db.latest(ids, &LatestOpts::default().ends(ends[1..].to_vec())).is_err());
 
     // missing ids: no volume field, bits 48-63, a local number that does not exist

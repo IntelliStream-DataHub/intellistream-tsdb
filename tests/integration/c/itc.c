@@ -60,7 +60,7 @@ static sinfo *find(tsdbc *c, const char *name, int create, tsdb_type type)
         s->id = strtoull(name + 1, NULL, 10);
         s->type = parse_type(colon + 1);
     } else if (create) {
-        if ((rc = tsdbc_series_create(c, name, type, NULL, &s->id)) != 0)
+        if ((rc = tsdbc_series_create_ex(c, name, type, NULL, TSDB_SERIES_UNIQUE_TS, &s->id)) != 0)
             die(name, rc);
         s->type = type;
     } else {

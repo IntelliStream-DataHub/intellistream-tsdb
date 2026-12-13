@@ -51,6 +51,7 @@ fn options(col: &Column) -> String {
         ValueType::Int64 => format!("{:?}", col.to_options::<i64>().unwrap()),
         ValueType::Bool => format!("{:?}", col.to_options::<bool>().unwrap()),
         ValueType::State => format!("{:?}", col.to_options::<u32>().unwrap()),
+        ValueType::Counter => format!("{:?}", col.to_counter_options().unwrap()),
         _ => unreachable!(),
     }
 }
@@ -162,7 +163,7 @@ fn special_values_and_nulls(db: &mut impl Database) {
 }
 
 fn last_write_wins(db: &mut impl Database) {
-    let id = db.series("lww").unwrap();
+    let id = db.series_create_ex("lww", ValueType::Float32, None, tsdb_client::SERIES_UNIQUE_TS).unwrap();
     let ts: Vec<i64> = (0..10).map(|i| T0 + i * 1000).collect();
     db.insert_series(id, &ts, &[1.0; 10]).unwrap();
     db.flush().unwrap();
@@ -174,7 +175,7 @@ fn last_write_wins(db: &mut impl Database) {
     assert_eq!(p.ts, ts);
     assert_eq!(p.values, vec![5.0, 1.0, 2.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0, 9.0]);
     // a null written later replaces a value
-    let n = db.series_create("lww.null", ValueType::Int64, None).unwrap();
+    let n = db.series_create_ex("lww.null", ValueType::Int64, None, tsdb_client::SERIES_UNIQUE_TS).unwrap();
     db.insert_series_values(n, &ts[..2], &[1i64, 2]).unwrap();
     db.flush().unwrap();
     db.insert_series_values(
@@ -700,7 +701,9 @@ fn tsdbd_answers_what_the_embedded_engine_answered() {
         ValueType::Float64 => Column::new(r.map(|i| ((i + shift) as f64).sqrt()).collect::<Vec<f64>>()),
         ValueType::Int64 => Column::new(r.map(|i| (i + shift) * i - 5000).collect::<Vec<i64>>()),
         ValueType::Bool => Column::new(r.map(|i| (i + shift) % 3 == 0).collect::<Vec<bool>>()),
-        _ => Column::new(r.map(|i| codes[((i + shift) % 2) as usize]).collect::<Vec<u32>>()),
+        ValueType::State => Column::new(r.map(|i| codes[((i + shift) % 2) as usize]).collect::<Vec<u32>>()),
+        ValueType::Counter => Column::counters(r.map(|i| (i + shift) % 100 + 1).collect()),
+        _ => unreachable!("unexpected value type {ty:?}"),
     };
     let mut names = Vec::new();
     for ty in ValueType::ALL {
@@ -813,7 +816,9 @@ fn tiered_database_opens_embedded_and_matches_tsdbd() {
         ValueType::Float64 => Column::new(r.map(|i| ((i + shift) as f64).sqrt()).collect::<Vec<f64>>()),
         ValueType::Int64 => Column::new(r.map(|i| (i + shift) * i - 5000).collect::<Vec<i64>>()),
         ValueType::Bool => Column::new(r.map(|i| (i + shift) % 3 == 0).collect::<Vec<bool>>()),
-        _ => Column::new(r.map(|i| codes[((i + shift) % 2) as usize]).collect::<Vec<u32>>()),
+        ValueType::State => Column::new(r.map(|i| codes[((i + shift) % 2) as usize]).collect::<Vec<u32>>()),
+        ValueType::Counter => Column::counters(r.map(|i| (i + shift) % 100 + 1).collect()),
+        _ => unreachable!("unexpected value type {ty:?}"),
     };
     let groups = [
         Group::new(Unit::Hour),

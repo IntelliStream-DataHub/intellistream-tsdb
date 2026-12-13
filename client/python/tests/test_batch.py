@@ -26,7 +26,7 @@ N = 2000  # rows per series, 1 s apart
 
 def fill(c):
     """Five float32 series with different values, a float64 and an int64 series."""
-    ids = [c.series(f"b{i}") for i in range(5)]
+    ids = [c.series_create(f"b{i}", "float32", unique_ts=True) for i in range(5)]
     ts = np.arange(N, dtype=np.int64) * 1000 + T0
     for k, s in enumerate(ids):
         c.insert_series(s, ts, (np.arange(N) * (k + 1) * 0.5).astype(np.float32))
@@ -274,7 +274,7 @@ def test_module_exports():
 
 def check_list_order(c):
     """Batches writing the same row: the later one in the list wins, every time."""
-    s, t = c.series("order"), c.series("order2")
+    s, t = c.series_create("order", "float32", unique_ts=True), c.series_create("order2", "float32", unique_ts=True)
     for k in range(300):
         ts = np.array([T0 + k], dtype=np.int64)
         # the column of ids ties series t's chain to s's

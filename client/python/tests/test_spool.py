@@ -14,6 +14,9 @@ def test_online_all_types_and_nulls(server, tmp_path):
     addr = f"127.0.0.1:{server.port}"
     sdir = tmp_path / "spool"
 
+    with tc.Client("127.0.0.1", server.port) as pre:
+        pre.series_create("s.f32", "float32", unique_ts=True)
+
     with tc.Spool(addr, sdir, initial_backoff_s=0.02, max_backoff_s=0.1) as sp:
         sp.write("s.f32", [1000, 2000, 3000], [1.5, 2.5, 3.5])
         sp.write("s.f32", [2000], [20.5])  # last-write-wins

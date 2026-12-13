@@ -192,17 +192,15 @@ fn fake(
 #[test]
 fn a_server_of_protocol_14_is_sent_nothing() {
     let (addr, h) = fake(14, |_, _| (-4, vec![]));
-    let mut c = Client::connect(addr).unwrap();
-    assert!(matches!(c.series_stats(&[1 << 32], false), Err(tsdb_client::Error::Server(Status::Invalid))));
-    assert!(matches!(c.tenant_stats(&[], &TenantOpts::default()), Err(tsdb_client::Error::Server(Status::Invalid))));
-    drop(c);
+    let err = Client::connect(addr).unwrap_err();
+    assert!(matches!(err, tsdb_client::Error::Protocol(_)), "{err:?}");
     assert_eq!(h.join().unwrap(), [1]); // HELLO only
 }
 
 #[test]
 fn a_reply_that_stops_at_the_work_budget_is_asked_for_again() {
     // answers at most 3 records a request; the record's `rows` field says which id it is for
-    let (addr, h) = fake(15, |op, p| {
+    let (addr, h) = fake(16, |op, p| {
         assert_eq!(op, 46);
         let n = u32::from_le_bytes(p[0..4].try_into().unwrap()) as usize;
         let done = n.min(3);
@@ -234,7 +232,7 @@ fn replies_out_of_shape_are_protocol_errors() {
         [vec![1, 0, 0, 0, 0, 0, 0, 0], vec![0; 100]].concat(), // a record cut short
         [vec![1, 0, 0, 0, 0, 0, 0, 0], vec![0, 0, 0, 0, 0, 9, 0, 0], vec![0; 168]].concat(), // a type that does not exist
     ] {
-        let (addr, _h) = fake(15, move |_, _| (0, body.clone()));
+        let (addr, _h) = fake(16, move |_, _| (0, body.clone()));
         let mut c = Client::connect(addr).unwrap();
         assert!(matches!(c.series_stats(&[1 << 32], false), Err(tsdb_client::Error::Protocol(_))));
         assert!(c.series_stats(&[1 << 32], false).is_err()); // the connection is unusable
@@ -265,7 +263,7 @@ fn a_tenant_list_that_changes_under_a_cursor_restarts_the_listing() {
         (0, b)
     };
     let mut call = 0;
-    let (addr, h) = fake(15, move |op, p| {
+    let (addr, h) = fake(16, move |op, p| {
         assert_eq!(op, 47);
         let cursor = u32::from_le_bytes(p[8..12].try_into().unwrap());
         call += 1;

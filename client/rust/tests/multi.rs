@@ -29,10 +29,12 @@ fn setup(db: &mut impl Database) -> Vec<u64> {
             ValueType::Float64 => Column::new((0..N).map(|i| (i as f64).sqrt()).collect::<Vec<f64>>()),
             ValueType::Int64 => Column::new((0..N).map(|i| i * i % 1000 - 300).collect::<Vec<i64>>()),
             ValueType::Bool => Column::new((0..N).map(|i| i % 3 == 0).collect::<Vec<bool>>()),
-            _ => {
+            ValueType::State => {
                 let c = [db.state(id, "on").unwrap(), db.state(id, "off").unwrap()];
                 Column::new((0..N).map(|i| c[(i / 10 % 2) as usize]).collect::<Vec<u32>>())
             }
+            ValueType::Counter => Column::counters((0..N).map(|i| i % 100 + 1).collect()),
+            _ => unreachable!("unexpected value type {ty:?}"),
         };
         db.insert_series_values(id, &ts, ColumnRef::from(&col).with_validity(&valid)).unwrap();
         ids.push(id);

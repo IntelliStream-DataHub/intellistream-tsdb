@@ -20,6 +20,10 @@ fn online_all_types_and_nulls() {
     let sdir = test_dir("tsdb-rust-spool-types");
     let addr = format!("127.0.0.1:{}", s.port);
 
+    {
+        let mut pre = Client::connect(&addr).unwrap();
+        pre.series_create_ex("s.f32", ValueType::Float32, None, tsdb_client::SERIES_UNIQUE_TS).unwrap();
+    }
     let sp = Spool::open(
         &addr,
         SpoolOptions::new(&sdir)
@@ -884,6 +888,7 @@ fn corrupt_compressed_payload_valid_crc_skips_only_bad_frame() {
     }
     sp_lww.close().unwrap();
 
+    c.series_create_ex("lww.path", ValueType::Float32, None, tsdb_client::SERIES_UNIQUE_TS).unwrap();
     let sp_lww2 = Spool::open(
         &addr,
         SpoolOptions::new(&sdir_lww)
@@ -930,5 +935,162 @@ fn close_and_reopen_under_concurrent_process_spawn_never_sees_locked() {
     for h in spawners {
         h.join().unwrap();
     }
+    let _ = std::fs::remove_dir_all(&sdir);
+}
+
+#[test]
+fn in_flight_ring_spill_never_duplicates_rows() {
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let s = Server::start();
+    let sdir = test_dir("tsdb-rust-spool-inflight-spill");
+    let srv_addr = format!("127.0.0.1:{}", s.port);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let in_flight_p = Arc::clone(&in_flight);
+    let release_p = Arc::clone(&release);
+    let stop_p = Arc::clone(&stop);
+    let proxy = std::thread::spawn(move || {
+        let mut delayed = false;
+        while !stop_p.load(Ordering::Acquire) {
+            let Ok((mut c, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = c.set_nonblocking(false);
+            let Ok(mut b) = TcpStream::connect(&srv_addr) else {
+                continue;
+            };
+            loop {
+                let mut hdr = [0u8; 9];
+                if c.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let flen = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                let op = hdr[8];
+                let mut body = vec![0u8; flen.saturating_sub(5)];
+                if !body.is_empty() && c.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if b.write_all(&hdr).is_err() || (!body.is_empty() && b.write_all(&body).is_err()) {
+                    break;
+                }
+                let mut rhdr = [0u8; 9];
+                if b.read_exact(&mut rhdr).is_err() {
+                    break;
+                }
+                let rlen = u32::from_le_bytes(rhdr[0..4].try_into().unwrap()) as usize;
+                let mut rbody = vec![0u8; rlen.saturating_sub(5)];
+                if !rbody.is_empty() && b.read_exact(&mut rbody).is_err() {
+                    break;
+                }
+                if !delayed && (op == 4 || op == 14) {
+                    delayed = true;
+                    in_flight_p.store(true, Ordering::Release);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !release_p.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                if c.write_all(&rhdr).is_err() || (!rbody.is_empty() && c.write_all(&rbody).is_err()) {
+                    break;
+                }
+            }
+        }
+    });
+
+    let sp = Spool::open(
+        &proxy_addr,
+        SpoolOptions::new(&sdir)
+            .mem_bytes(512)
+            .max_bytes(256 * 1024)
+            .compression(3)
+            .initial_backoff(Duration::from_millis(20))
+            .max_backoff(Duration::from_millis(80)),
+    )
+    .unwrap();
+
+    // Record 1 enters ring and is sent by drainer; proxy pauses its reply mid-flight.
+    let t0 = 1_700_000_000_000i64;
+    sp.write_series("inflight.dup", &[t0], &[1.0]).unwrap();
+    let wait_end = std::time::Instant::now() + Duration::from_secs(5);
+    while !in_flight.load(Ordering::Acquire) && std::time::Instant::now() < wait_end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(in_flight.load(Ordering::Acquire), "first insert never reached proxy");
+
+    // Overflow mem_bytes (512 B) to force a compressed FLAG_BATCH spill while record 1 is still in flight.
+    for i in 1..=40i64 {
+        sp.write_series("inflight.dup", &[t0 + i * 1000], &[(i + 1) as f32]).unwrap();
+    }
+    release.store(true, Ordering::Release);
+
+    sp.flush(Some(Duration::from_secs(10))).unwrap();
+    let st = sp.stats();
+    assert_eq!(st.drained_records, 41);
+    assert_eq!(st.queued_records, 0);
+    sp.close().unwrap();
+
+    stop.store(true, Ordering::Release);
+    let _ = proxy.join();
+
+    let mut c = Client::connect(format!("127.0.0.1:{}", s.port)).unwrap();
+    let id = c.series_lookup("inflight.dup").unwrap();
+    let pts = c.query_points(id, .., QueryOpts::asc()).unwrap();
+    assert_eq!(pts.len(), 41, "in-flight record must not be duplicated when ring spills to FLAG_BATCH");
+    assert_eq!(pts.ts, (0..41i64).map(|i| t0 + i * 1000).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&sdir);
+}
+
+#[test]
+fn invalid_path_permanently_rejected_and_unique_ts_fallback() {
+    let s = Server::start();
+    let sdir = test_dir("tsdb-rust-spool-invalid-fallback");
+    let addr = format!("127.0.0.1:{}", s.port);
+
+    {
+        let mut pre = Client::connect(&addr).unwrap();
+        pre.series_create_ex("fb.uniq", ValueType::Float32, None, tsdb_client::SERIES_UNIQUE_TS).unwrap();
+        pre.series_create("fb.i64", ValueType::Int64, None).unwrap();
+    }
+
+    let sp = Spool::open(
+        &addr,
+        SpoolOptions::new(&sdir)
+            .initial_backoff(Duration::from_millis(20))
+            .max_backoff(Duration::from_millis(80)),
+    )
+    .unwrap();
+
+    // Relative volume path on a non-existent series returns ERR_INVALID from series_create and ERR_NOTFOUND
+    // from fallback lookup: must stay permanent INVALID and reject without blocking subsequent writes.
+    sp.write_values_at("fb.nonexistent", Some("relative/bad/path"), &[1000], ColumnRef {
+        values: ValuesRef::Float32(&[1.0]),
+        valid: None,
+    })
+    .unwrap();
+    // Type mismatch on an existing series must also be permanently rejected.
+    sp.write_series("fb.i64", &[1000], &[1.0]).unwrap();
+    // Pre-existing UNIQUE_TS series with matching type must succeed via fallback.
+    sp.write_series("fb.uniq", &[1000], &[42.0]).unwrap();
+
+    sp.flush(Some(Duration::from_secs(5))).unwrap();
+    let st = sp.stats();
+    assert_eq!(st.rejected_records, 2);
+    assert_eq!(st.drained_records, 1);
+    assert_eq!(st.queued_records, 0);
+    sp.close().unwrap();
+
+    let mut c = Client::connect(&addr).unwrap();
+    let id = c.series_lookup("fb.uniq").unwrap();
+    assert_eq!(c.query_points(id, .., QueryOpts::asc()).unwrap().values, vec![42.0]);
     let _ = std::fs::remove_dir_all(&sdir);
 }

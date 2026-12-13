@@ -124,6 +124,8 @@ The Python modules (`client/python`, Apache-2.0, and `client/python-embedded`, A
 | pyo3-build-config, autocfg | 0.29.3, 1.5.1 | MIT OR Apache-2.0 | build only |
 | target-lexicon | 0.13.5 | Apache-2.0 WITH LLVM-exception | build only |
 
+The standalone AGPL-3.0-only server crates (`mcp/`, `tsdb-mcp`; and `sql/`, `tsdb-sql`) depend on `intellistream-tsdb-client` (Apache-2.0) plus permissive Rust dependencies (`serde`/`serde_json` in `mcp/`; `datafusion`, `pgwire`, `tokio`, `clap`, `chrono`, `tracing` in `sql/`): all external crates in `mcp/Cargo.lock` and `sql/Cargo.lock` are MIT, Apache-2.0, BSD, ISC, Zlib, CC0-1.0, Unlicense, CDLA-Permissive-2.0, Unicode-3.0, or an OR offering one of them, compatible with AGPL-3.0-only.
+
 Every license above is MIT, BSD, Apache-2.0 or an "OR" that offers one of them, apart from the Unicode data
 license, which applies to compiler-side code only.
 
@@ -172,7 +174,7 @@ be run offline; the poms of the artifacts that are there were read for their lic
 | pulsar-client-v5 | 5.0.0 | Apache-2.0 | Pulsar connector, test scope in the `integration` profile |
 | junit-jupiter | 5.13.1 | EPL-2.0 | test scope in all three; never shipped |
 | slf4j-simple | 2.0.16 | MIT | Pulsar connector, test scope |
-| `tsdb-client` (ours) | 0.11.0 | Apache-2.0 | dependency of `tsdb-embedded` (AGPL-3.0-only) and of the connector (Apache-2.0) |
+| `tsdb-client` (ours) | 0.12.0 | Apache-2.0 | dependency of `tsdb-embedded` (AGPL-3.0-only) and of the connector (Apache-2.0) |
 | maven-compiler-plugin 3.14.0, maven-surefire-plugin 3.5.3, maven-jar-plugin 3.4.2, maven-javadoc-plugin 3.12.0, maven-dependency-plugin 3.8.0, nifi-nar-maven-plugin 1.5.0 | | Apache-2.0 | build only |
 
 `tsdb-embedded` (AGPL-3.0-only) bundles `libtsdb.so` (our code, AGPL-3.0-only) in its jar. That library links the system's libzstd
