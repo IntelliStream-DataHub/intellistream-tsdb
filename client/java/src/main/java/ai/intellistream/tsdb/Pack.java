@@ -203,7 +203,8 @@ final class Pack {
             }
             return o + 8 * n;
         }
-        case INT64: {
+        case INT64:
+        case COUNTER: {
             long[] v = c.longs;
             if (n <= DIRECT_PLANE_MAX) {
                 int o1 = o + n, o2 = o + 2 * n, o3 = o + 3 * n;

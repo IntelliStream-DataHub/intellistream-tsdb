@@ -169,12 +169,10 @@ class StatsTest {
     }
 
     @Test
-    void aServerOfProtocol14IsSentNothing() throws Exception {
-        try (FakeServer f = new FakeServer(14); TsdbClient c = TsdbClient.connect("127.0.0.1", f.port())) {
+    void aServerOfProtocol14IsRefusedAtConnect() throws Exception {
+        try (FakeServer f = new FakeServer(14)) {
             assertEquals(Status.ERR_INVALID,
-                    assertThrows(TsdbException.class, () -> c.seriesStats(new long[] {1L << 32}, false)).status());
-            assertEquals(Status.ERR_INVALID, assertThrows(TsdbException.class,
-                    () -> c.tenantStats(null, TenantOptions.defaults())).status());
+                    assertThrows(TsdbException.class, () -> TsdbClient.connect("127.0.0.1", f.port())).status());
             assertEquals(List.of((int) Protocol.OP_HELLO), f.ops());
         }
     }
@@ -182,7 +180,7 @@ class StatsTest {
     @Test
     void aReplyThatStopsAtTheWorkBudgetIsAskedForAgain() throws Exception {
         /* answers at most 3 records a request; a record's rows field says which id it is for */
-        try (FakeServer f = new FakeServer(15, fr -> {
+        try (FakeServer f = new FakeServer(Protocol.VERSION, fr -> {
             ByteBuffer p = fr.payload();
             int n = p.getInt(0), done = Math.min(n, 3);
             ByteBuffer b = ByteBuffer.allocate(8 + done * 176).order(ByteOrder.LITTLE_ENDIAN);
@@ -222,7 +220,7 @@ class StatsTest {
         bad.add(type);
         bad.add(java.util.Arrays.copyOf(one, 8 + 100));
         for (byte[] body : bad) {
-            try (FakeServer f = new FakeServer(15, fr -> body); TsdbClient c = TsdbClient.connect("127.0.0.1", f.port())) {
+            try (FakeServer f = new FakeServer(Protocol.VERSION, fr -> body); TsdbClient c = TsdbClient.connect("127.0.0.1", f.port())) {
                 assertEquals(Status.ERR_CORRUPT,
                         assertThrows(TsdbException.class, () -> c.seriesStats(new long[] {1L << 32}, false)).status());
                 assertThrows(Exception.class, () -> c.seriesStats(new long[] {1L << 32}, false));
@@ -242,7 +240,7 @@ class StatsTest {
             b.put(nm);
             return b.array();
         };
-        try (FakeServer f = new FakeServer(15, fr -> {
+        try (FakeServer f = new FakeServer(Protocol.VERSION, fr -> {
             int cursor = fr.payload().getInt(8);
             switch (++call[0]) {
             case 1: return reply.apply("a/", new int[] {1, 1});

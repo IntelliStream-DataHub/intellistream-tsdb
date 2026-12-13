@@ -111,21 +111,23 @@ public final class Latest {
         switch (type) {
         case FLOAT32: return Float.intBitsToFloat((int) bits);
         case FLOAT64: return Double.longBitsToDouble(bits);
-        case INT64: return (double) bits;
+        case INT64:
+        case COUNTER: return (double) bits;
         default: throw new IllegalStateException("not a numeric series: " + type);
         }
     }
 
     /**
-     * The value of an int64 series.
+     * The value of an int64 or counter series.
      *
      * @return the value
-     * @throws IllegalStateException unless the kind is {@link Kind#VALUE} and the type {@link ValueType#INT64}
+     * @throws IllegalStateException unless the kind is {@link Kind#VALUE} and the type is
+     *     {@link ValueType#INT64} or {@link ValueType#COUNTER}
      */
     public long asLong() {
         check();
-        if (type != ValueType.INT64)
-            throw new IllegalStateException("not an int64 series: " + type);
+        if (type != ValueType.INT64 && type != ValueType.COUNTER)
+            throw new IllegalStateException("not an int64 or counter series: " + type);
         return bits;
     }
 

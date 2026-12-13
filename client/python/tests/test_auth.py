@@ -64,7 +64,7 @@ def fake(first, last):
             p = f.read(length - 5)
             if op == 1:
                 # TSDB_HELLO_AUTH, two mechanisms: the client picks SCRAM-SHA-256
-                body = struct.pack("<IHH", 12, 1, 2) + b"\x0bSCRAM-SHA-1\x0dSCRAM-SHA-256"
+                body = struct.pack("<IHH", tsdb_client.PROTOCOL_VERSION, 1, 2) + b"\x0bSCRAM-SHA-1\x0dSCRAM-SHA-256"
             elif op == 29:
                 assert p[:14] == b"\x0dSCRAM-SHA-256"
                 (n,) = struct.unpack_from("<H", p, 14)
@@ -165,7 +165,7 @@ def test_login_with_the_right_password_a_wrong_one_and_an_unknown_user(auth_serv
         me = c.whoami()
         assert (me.name, me.superuser, me.grants) == ("root", True, [])
         assert "root" in repr(me)
-        assert c.protocol_version() == 15 == tsdb_client.PROTOCOL_VERSION
+        assert c.protocol_version() == 16 == tsdb_client.PROTOCOL_VERSION
         s = c.series("plant/a")
         c.insert_series(s, [T0], [1.5])
     with pytest.raises(TsdbError) as wrong:
@@ -524,7 +524,7 @@ def test_an_unknown_selector_kind_is_kept():
         while hdr := f.read(9):
             length, rid, op = struct.unpack("<IIB", hdr)
             f.read(length - 5)
-            body = {1: struct.pack("<IHH", 12, 0, 0), 31: user, 38: b"\x01\x01\x00\x00\x00" + user}.get(op, b"")
+            body = {1: struct.pack("<IHH", tsdb_client.PROTOCOL_VERSION, 0, 0), 31: user, 38: b"\x01\x01\x00\x00\x00" + user}.get(op, b"")
             s.sendall(struct.pack("<IIBi", 9 + len(body), rid, 0, 0) + body)
         s.close()
         lst.close()

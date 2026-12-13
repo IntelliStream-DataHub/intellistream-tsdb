@@ -45,12 +45,20 @@ pub enum ValueType {
     Bool = 3,
     /// Codes of a per-volume dictionary of names ([`Client::state`](crate::Client::state)).
     State = 4,
+    /// 64-bit persistent counter; same-millisecond increments coalesce by summing int64 deltas.
+    Counter = 5,
 }
 
 impl ValueType {
     /// All types, in code order.
-    pub const ALL: [ValueType; 5] =
-        [ValueType::Float32, ValueType::Float64, ValueType::Int64, ValueType::Bool, ValueType::State];
+    pub const ALL: [ValueType; 6] = [
+        ValueType::Float32,
+        ValueType::Float64,
+        ValueType::Int64,
+        ValueType::Bool,
+        ValueType::State,
+        ValueType::Counter,
+    ];
 
     /// The type with protocol code `code`.
     pub fn from_code(code: u8) -> Option<ValueType> {
@@ -62,7 +70,7 @@ impl ValueType {
         self as u8
     }
 
-    /// The lower-case name: `float32`, `float64`, `int64`, `bool` or `state`.
+    /// The lower-case name: `float32`, `float64`, `int64`, `bool`, `state` or `counter`.
     pub fn name(self) -> &'static str {
         match self {
             ValueType::Float32 => "float32",
@@ -70,6 +78,7 @@ impl ValueType {
             ValueType::Int64 => "int64",
             ValueType::Bool => "bool",
             ValueType::State => "state",
+            ValueType::Counter => "counter",
         }
     }
 
@@ -77,7 +86,7 @@ impl ValueType {
     pub(crate) fn wire_width(self) -> usize {
         match self {
             ValueType::Bool => 1,
-            ValueType::Float64 | ValueType::Int64 => 8,
+            ValueType::Float64 | ValueType::Int64 | ValueType::Counter => 8,
             ValueType::Float32 | ValueType::State => 4,
         }
     }
@@ -123,7 +132,7 @@ pub trait Native: Copy + Default + fmt::Debug + PartialEq + sealed::Sealed + 'st
 }
 
 macro_rules! native {
-    ($t:ty, $variant:ident, $width:expr, |$x:ident| $enc:expr, |$c:ident| $dec:expr) => {
+    ($t:ty, $variant:ident, $width:expr, |$x:ident| $enc:expr, |$c:ident| $dec:expr $(, $extra:ident)*) => {
         impl sealed::Sealed for $t {}
         impl Native for $t {
             const TYPE: ValueType = ValueType::$variant;
@@ -135,7 +144,7 @@ macro_rules! native {
             }
             fn slice(v: &Values) -> Option<&[Self]> {
                 match v {
-                    Values::$variant(v) => Some(v),
+                    Values::$variant(v) $(| Values::$extra(v))* => Some(v),
                     _ => None,
                 }
             }
@@ -181,7 +190,7 @@ macro_rules! native {
 
 native!(f32, Float32, 4, |x| x.to_le_bytes(), |c| f32::from_le_bytes(c.try_into().unwrap()));
 native!(f64, Float64, 8, |x| x.to_le_bytes(), |c| f64::from_le_bytes(c.try_into().unwrap()));
-native!(i64, Int64, 8, |x| x.to_le_bytes(), |c| i64::from_le_bytes(c.try_into().unwrap()));
+native!(i64, Int64, 8, |x| x.to_le_bytes(), |c| i64::from_le_bytes(c.try_into().unwrap()), Counter);
 native!(bool, Bool, 1, |x| [x as u8], |c| c[0] != 0);
 native!(u32, State, 4, |x| x.to_le_bytes(), |c| u32::from_le_bytes(c.try_into().unwrap()));
 
@@ -194,6 +203,7 @@ macro_rules! each {
             $ty::Int64($v) => $body,
             $ty::Bool($v) => $body,
             $ty::State($v) => $body,
+            $ty::Counter($v) => $body,
         }
     };
 }
@@ -212,6 +222,8 @@ pub enum ValuesRef<'a> {
     Bool(&'a [bool]),
     /// State codes.
     State(&'a [u32]),
+    /// 64-bit persistent counter deltas.
+    Counter(&'a [i64]),
 }
 
 impl ValuesRef<'_> {
@@ -223,6 +235,7 @@ impl ValuesRef<'_> {
             ValuesRef::Int64(_) => ValueType::Int64,
             ValuesRef::Bool(_) => ValueType::Bool,
             ValuesRef::State(_) => ValueType::State,
+            ValuesRef::Counter(_) => ValueType::Counter,
         }
     }
 
@@ -256,6 +269,8 @@ pub enum Values {
     Bool(Vec<bool>),
     /// State codes.
     State(Vec<u32>),
+    /// 64-bit persistent counter deltas.
+    Counter(Vec<i64>),
 }
 
 impl Values {
@@ -267,6 +282,7 @@ impl Values {
             ValueType::Int64 => Values::Int64(Vec::new()),
             ValueType::Bool => Values::Bool(Vec::new()),
             ValueType::State => Values::State(Vec::new()),
+            ValueType::Counter => Values::Counter(Vec::new()),
         }
     }
 
@@ -293,6 +309,7 @@ impl Values {
             Values::Int64(v) => ValuesRef::Int64(v),
             Values::Bool(v) => ValuesRef::Bool(v),
             Values::State(v) => ValuesRef::State(v),
+            Values::Counter(v) => ValuesRef::Counter(v),
         }
     }
 
@@ -458,6 +475,41 @@ impl Column {
         Column { values: T::into_values(values), valid: None }
     }
 
+    /// A [`ValueType::Counter`] column without nulls.
+    pub fn counters(deltas: Vec<i64>) -> Column {
+        Column { values: Values::Counter(deltas), valid: None }
+    }
+
+    /// A [`ValueType::Counter`] column from optional deltas; `None` is null.
+    pub fn counters_from_options(deltas: impl IntoIterator<Item = Option<i64>>) -> Column {
+        let (mut v, mut valid) = (Vec::new(), Bitmap::default());
+        for x in deltas {
+            v.push(x.unwrap_or_default());
+            valid.push(x.is_some());
+        }
+        let valid = (valid.null_count() > 0).then_some(valid);
+        Column { values: Values::Counter(v), valid }
+    }
+
+    /// The deltas of a [`ValueType::Counter`] column (nulls hold unspecified values), or `None` for another type.
+    pub fn as_counters(&self) -> Option<&[i64]> {
+        match &self.values {
+            Values::Counter(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Iterates over the deltas of a [`ValueType::Counter`] column as `Option<i64>`, or `None` for another type.
+    pub fn iter_counters(&self) -> Option<impl Iterator<Item = Option<i64>> + '_> {
+        let v = self.as_counters()?;
+        Some(v.iter().enumerate().map(move |(i, &x)| (!self.is_null(i)).then_some(x)))
+    }
+
+    /// The deltas of a [`ValueType::Counter`] column as `Vec<Option<i64>>`, or `None` for another type.
+    pub fn to_counter_options(&self) -> Option<Vec<Option<i64>>> {
+        Some(self.iter_counters()?.collect())
+    }
+
     /// No values of type `ty`.
     pub fn empty(ty: ValueType) -> Column {
         Column { values: Values::new(ty), valid: None }
@@ -557,6 +609,11 @@ impl<'a> ColumnRef<'a> {
         ColumnRef { values, valid: None }
     }
 
+    /// Counter deltas without nulls.
+    pub fn counters(deltas: &'a [i64]) -> Self {
+        ColumnRef::new(ValuesRef::Counter(deltas))
+    }
+
     /// Sets the validity bitmap.
     pub fn with_validity(mut self, valid: &'a Bitmap) -> Self {
         self.valid = Some(valid);
@@ -644,6 +701,12 @@ mod tests {
         assert_eq!("int64".parse::<ValueType>().unwrap(), ValueType::Int64);
         assert!("int".parse::<ValueType>().is_err());
         assert_eq!(ValueType::from_code(4), Some(ValueType::State));
-        assert_eq!(ValueType::from_code(5), None);
+        assert_eq!(ValueType::from_code(5), Some(ValueType::Counter));
+        assert_eq!(ValueType::from_code(6), None);
+        assert_eq!("counter".parse::<ValueType>().unwrap(), ValueType::Counter);
+        let cc = Column::counters_from_options([Some(10), None, Some(-3)]);
+        assert_eq!(cc.value_type(), ValueType::Counter);
+        assert_eq!(cc.to_counter_options(), Some(vec![Some(10), None, Some(-3)]));
+        assert_eq!(cc.as_slice::<i64>(), Some(&[10, 0, -3][..]));
     }
 }

@@ -84,7 +84,7 @@ int main(void)
      * and "kind.tsdb_bucket 2" is tsdb_struct_kind, the index of the struct in Native.ALL_STRUCTS */
 #define E(prefix, name, value) printf(prefix "." #name " %d\n", (int)(value))
     E("type", FLOAT32, TSDB_FLOAT32); E("type", FLOAT64, TSDB_FLOAT64); E("type", INT64, TSDB_INT64);
-    E("type", BOOL, TSDB_BOOL); E("type", STATE, TSDB_STATE);
+    E("type", BOOL, TSDB_BOOL); E("type", STATE, TSDB_STATE); E("type", COUNTER, TSDB_COUNTER);
     E("unit", SECOND, TSDB_SECOND); E("unit", MINUTE, TSDB_MINUTE); E("unit", HOUR, TSDB_HOUR); E("unit", DAY, TSDB_DAY);
     E("unit", WEEK, TSDB_WEEK); E("unit", MONTH, TSDB_MONTH); E("unit", QUARTER, TSDB_QUARTER);
     E("unit", YEAR, TSDB_YEAR);

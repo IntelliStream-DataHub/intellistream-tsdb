@@ -27,7 +27,7 @@ def invalid(fn, *args, **kw):
 
 
 def test_series_types(server, client):
-    assert tsdb_client.VALUE_TYPES == ["float32", "float64", "int64", "bool", "state"]
+    assert tsdb_client.VALUE_TYPES == ["float32", "float64", "int64", "bool", "state", "counter"]
     for t in tsdb_client.VALUE_TYPES:
         sid = client.series_create(f"t.{t}", t)
         assert client.series_type(sid) == t

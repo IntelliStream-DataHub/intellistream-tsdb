@@ -3,10 +3,10 @@ package ai.intellistream.tsdb;
 
 /** Constants of the wire protocol; the authoritative description is {@code include/tsdb_protocol.h}. */
 final class Protocol {
-    /* HELLO answers the lower of both versions; 12 (login) is the floor, 13 adds the HA bodies, 14 QUERY_LATEST,
-     * 15 statistics (STATS_SERIES, STATS_TENANTS) */
-    static final int VERSION = 15;
-    static final int MIN_VERSION = 12;     /* the oldest server the client connects to */
+    /* HELLO answers the lower of both versions; 16 adds duplicate-by-default timestamps, TSDB_COUNTER,
+     * SERIES_FLAGS, SERIES_LIST and session-seq write idempotency */
+    static final int VERSION = 16;
+    static final int MIN_VERSION = 16;     /* the oldest server the client connects to */
     static final int DEFAULT_PORT = 7070;
     static final int MAX_FRAME = 256 << 20;
     static final int HEADER = 9;           /* u32 length, u32 id, u8 op */
@@ -22,6 +22,10 @@ final class Protocol {
     static final int STATS_REPLY = 88;     /* LAST_STATS: f64 elapsed_s, 10 x u64 */
     static final int VALID = 1;            /* flags: a validity bitmap follows the values */
     static final int PACKED = 2;           /* flags: u32 raw_len and a zstd frame of the packed arrays (v3) */
+    static final int IDEMP = 4;            /* flags: TSDB_IDEMP_HEADER follows the op header (v16) */
+    static final int IDEMP_HEADER = 16;    /* u64 seq, u32 attempt, u32 0 (v16) */
+    static final int SERIES_UNIQUE_TS = 1; /* SERIES_CREATE flag: enforce unique timestamps (last-write-wins) */
+    static final int SERIES_LIST_MAX = 65536;
     /* QUERY_MULTI (v10): u8 op, u8 flags, u16 threads, u32 n, u64 max_rows, u32 tlen, u32 0, then the arrays */
     static final int MULTI_HEADER = 24;
     static final int MULTI_MAX_SERIES = 65536;
@@ -103,6 +107,8 @@ final class Protocol {
     static final byte OP_STATUS = 49;         /* version 13: key=value lines, a superuser */
     static final byte OP_SET_RETENTION_ALL = 51;
     static final byte OP_SET_RETENTION_MULTI = 52;
+    static final byte OP_SERIES_FLAGS = 53;
+    static final byte OP_SERIES_LIST = 54;
     static final int RETENTION_MULTI_MAX = 65536;
     static final int VOL_ANY = 0xffff;
 

@@ -386,7 +386,7 @@ pub(crate) fn unbase64(s: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn random(buf: &mut [u8]) -> Result<()> {
+pub(crate) fn random(buf: &mut [u8]) -> Result<()> {
     let mut at = 0;
     while at < buf.len() {
         let rest = &mut buf[at..];
@@ -405,7 +405,7 @@ fn random(buf: &mut [u8]) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn random(buf: &mut [u8]) -> Result<()> {
+pub(crate) fn random(buf: &mut [u8]) -> Result<()> {
     use std::io::Read;
     std::fs::File::open("/dev/urandom")?.read_exact(buf)?;
     Ok(())

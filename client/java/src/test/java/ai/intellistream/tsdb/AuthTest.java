@@ -502,7 +502,7 @@ class AuthTest {
                         int len = java.nio.ByteBuffer.wrap(h).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(0);
                         in.readFully(new byte[len - 5]);
                         byte[] body = switch (h[8]) {
-                        case Protocol.OP_HELLO -> new byte[] {12, 0, 0, 0, 0, 0, 0, 0};
+                        case Protocol.OP_HELLO -> new byte[] {Protocol.VERSION, 0, 0, 0, 0, 0, 0, 0};
                         case Protocol.OP_WHOAMI -> user;
                         case Protocol.OP_USER_LIST -> java.nio.ByteBuffer.allocate(5 + user.length).put((byte) 1)
                                 .put(new byte[] {1, 0, 0, 0}).put(user).array();

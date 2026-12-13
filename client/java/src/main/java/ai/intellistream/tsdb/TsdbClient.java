@@ -11,6 +11,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -87,8 +88,11 @@ public final class TsdbClient implements AutoCloseable {
     /** The port {@code tsdbd} listens on by default. */
     public static final int DEFAULT_PORT = Protocol.DEFAULT_PORT;
 
-    /** The most insert frames {@code insertAsync} leaves unacknowledged. */
-    public static final int MAX_IN_FLIGHT = 4096;
+    /** Series creation flag: enforce unique timestamps (last-write-wins). */
+    public static final int SERIES_UNIQUE_TS = Protocol.SERIES_UNIQUE_TS;
+
+    /** The most insert frames {@code insertAsync} leaves unacknowledged (bounded to the 64-seq dedup window). */
+    public static final int MAX_IN_FLIGHT = 64;
 
     private static final int BUF = 1 << 20;               /* send buffer; base receive buffer */
     private static final int IN_KEEP = 16 << 20;          /* retain grown receive buffers up to 16 MiB */
@@ -145,9 +149,9 @@ public final class TsdbClient implements AutoCloseable {
     private static final byte[] ZEROS = new byte[8];
     private long bytesSent;
 
-    /* protocol 13: retry after UNAVAILABLE and MOVED. Single-flight frames that fit in `out` stay in-place in `out`
-     * with zero copy until overwritten; pipelined or oversized frames are buffered in pooled Kept entries. */
-    private static final int KEEP_FRAMES = 1024;
+    /* protocol 13/16: retry after UNAVAILABLE and MOVED. Bounded to MAX_IN_FLIGHT (64) so a retry never resends
+     * outside the server's 64-sequence per-session dedup window. */
+    private static final int KEEP_FRAMES = MAX_IN_FLIGHT;
     private static final int KEEP_BYTES = 128 << 20;
     private static final int KEPT_POOL_MAX = 16;
     private static final int KEPT_POOL_MAX_BYTES = 16 << 20;
@@ -173,6 +177,31 @@ public final class TsdbClient implements AutoCloseable {
     private List<String> nodes = List.of();
     private int nodeAt;
     private int unackedLost; /* pipelined inserts lost when auto-reconnect replaced a broken socket */
+    private final byte[] session; /* protocol 16: non-zero 16-byte client session id across reconnects */
+    private long nextSeq = 1; /* protocol 16: monotonic write sequence number (>= 1) */
+    private static final java.security.SecureRandom SESSION_RNG = new java.security.SecureRandom();
+
+    private static byte[] generateSession() {
+        byte[] s = new byte[16];
+        SESSION_RNG.nextBytes(s);
+        boolean nonzero = false;
+        for (byte b : s) {
+            if (b != 0) {
+                nonzero = true;
+                break;
+            }
+        }
+        if (!nonzero)
+            s[0] = 1;
+        return s;
+    }
+
+    private long takeSeq() {
+        long s = nextSeq++;
+        if (nextSeq == 0)
+            nextSeq = 1;
+        return s;
+    }
 
     /** Lightweight unmodifiable random-access list over a fixed array (1 wrapper instead of 2). */
     private static final class ArrayListView<E> extends java.util.AbstractList<E> implements java.util.RandomAccess {
@@ -232,6 +261,12 @@ public final class TsdbClient implements AutoCloseable {
     }
 
     private TsdbClient(SocketChannel ch, Duration requestTimeout, TlsChannel tls) throws IOException {
+        this(ch, requestTimeout, tls, null);
+    }
+
+    private TsdbClient(SocketChannel ch, Duration requestTimeout, TlsChannel tls, byte[] reuseSession)
+            throws IOException {
+        this.session = reuseSession != null ? reuseSession : generateSession();
         this.ch = ch;
         this.tls = tls;
         this.timeoutNanos = nanos(requestTimeout);
@@ -371,6 +406,11 @@ public final class TsdbClient implements AutoCloseable {
 
     private static TsdbClient connectEach(String host, int port, int ms, Duration handshake, ConnectOptions options,
             byte[] pw) throws TsdbException {
+        return connectEach(host, port, ms, handshake, options, pw, null);
+    }
+
+    private static TsdbClient connectEach(String host, int port, int ms, Duration handshake, ConnectOptions options,
+            byte[] pw, byte[] reuseSession) throws TsdbException {
         InetAddress[] addrs;
         try {
             addrs = InetAddress.getAllByName(host);
@@ -387,7 +427,7 @@ public final class TsdbClient implements AutoCloseable {
                 /* before the client exists: its selector is opened last, and only a built client owns it */
                 setKeepAlive(ch, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_COUNT);
                 TlsChannel tlsCh = options.tlsOptions() != null ? new TlsChannel(options.tlsOptions(), host, port) : null;
-                TsdbClient c = new TsdbClient(ch, handshake, tlsCh);
+                TsdbClient c = new TsdbClient(ch, handshake, tlsCh, reuseSession);
                 try {
                     if (tlsCh != null) {
                         try {
@@ -791,7 +831,7 @@ public final class TsdbClient implements AutoCloseable {
                     pw = opts.user() != null ? opts.passwordBytes() : null;
                     int connectMs = millis(opts.connectTimeout());
                     Duration hs = opts.connectTimeout().isZero() ? opts.requestTimeout() : opts.connectTimeout();
-                    TsdbClient fresh = connectEach(h, p, connectMs, hs, opts, pw);
+                    TsdbClient fresh = connectEach(h, p, connectMs, hs, opts, pw, session);
                     SocketChannel oldCh = ch;
                     java.nio.channels.Selector oldSel = selector;
                     ch = fresh.ch;
@@ -859,8 +899,8 @@ public final class TsdbClient implements AutoCloseable {
      */
     public int hello() throws TsdbException {
         request();
-        begin(Protocol.OP_HELLO, 4);
-        out.putInt(Protocol.VERSION);
+        begin(Protocol.OP_HELLO, 20);
+        out.putInt(Protocol.VERSION).put(session);
         send();
         int st = frame();
         if (st == 0 && bodyLen < 4)
@@ -1245,37 +1285,16 @@ public final class TsdbClient implements AutoCloseable {
         Objects.requireNonNull(values, "values");
         Objects.checkFromIndexSize(off, n, ts.length);
         Objects.checkFromIndexSize(off, n, values.length);
-        long one = checkIds(series, many, off, n);
-        ready();
-        if (n > 0 && packing()) { /* float32 too: the packed form is the smaller one */
-            floatColReuse.floats = values;
-            floatColReuse.size = values.length;
-            try {
-                insertValuesFrames(series, many, ts, floatColReuse, off, n);
-            } finally {
-                floatColReuse.floats = EMPTY_FLOATS;
-                floatColReuse.size = 0;
-            }
-            return;
+        /* Protocol 16: route all float32 inserts through INSERT_VALUES with TSDB_IDEMP so every write
+         * carries (session, seq, attempt) and is safe against duplicate-by-default retries. */
+        floatColReuse.floats = values;
+        floatColReuse.size = values.length;
+        try {
+            insertValuesFrames(series, many, ts, floatColReuse, off, n);
+        } finally {
+            floatColReuse.floats = EMPTY_FLOATS;
+            floatColReuse.size = 0;
         }
-        int sent = 0;
-        do { /* one frame even for zero rows, as the C client */
-            int m = Math.min(n - sent, INSERT_FRAME_ROWS);
-            room();
-            long end = 16 + (long) m * (Long.BYTES + Values.BYTES);
-            int pad = many != null ? (int) (-end & 7) : 0;
-            begin(Protocol.OP_INSERT, end + pad + (many != null ? (long) m * Long.BYTES : 0));
-            out.putInt(m).putInt(0).putLong(one);
-            putLongs(ts, off + sent, m);
-            putValues(values, off + sent, m);
-            if (many != null) {
-                putZeros(pad);
-                putLongs(many, off + sent, m);
-            }
-            send();
-            pending++;
-            sent += m;
-        } while (sent < n);
     }
 
     /**
@@ -1347,10 +1366,16 @@ public final class TsdbClient implements AutoCloseable {
         trim();
     }
 
-    /** Before a frame is added to a window of pipelined inserts: collects while the window is full. */
+    /** Before a frame is added to a window of pipelined inserts: collects while the window is full, and drains
+     * immediately on any refusal so retries never fall outside the 64-sequence dedup window. */
     private void room() throws TsdbException {
-        while (pending >= MAX_IN_FLIGHT)
+        if (refused)
+            drain();
+        while (pending >= MAX_IN_FLIGHT) {
             collectOne();
+            if (refused)
+                drain();
+        }
         if (retryNanos > 0 && pending > 0 && (kept.size() >= KEEP_FRAMES || keptBytes >= KEEP_BYTES))
             drain();
     }
@@ -2138,14 +2163,49 @@ public final class TsdbClient implements AutoCloseable {
      * @throws TsdbException with {@link Status#ERR_INVALID} if the series exists with another type
      */
     public long seriesCreate(String name, ValueType type, String path) throws TsdbException {
+        return seriesCreate(name, type, path, false);
+    }
+
+    /**
+     * Returns the id of a series of {@code type}, creating it in the volume {@code path} on the server if it does
+     * not exist.
+     *
+     * @param name the series name, 1 to 65535 bytes of UTF-8
+     * @param type the value type
+     * @param path a directory on the server, or {@code null} or "" for the database directory
+     * @param uniqueTimestamps if {@code true}, enforce unique timestamps (last-write-wins); default {@code false}
+     *     allows duplicate same-millisecond timestamps preserved in insertion order. Rejected for
+     *     {@link ValueType#COUNTER}.
+     * @return the series id
+     * @throws TsdbException with {@link Status#ERR_INVALID} if the series exists with another type or flags
+     */
+    public long seriesCreate(String name, ValueType type, String path, boolean uniqueTimestamps) throws TsdbException {
+        return seriesCreateEx(name, type, path, uniqueTimestamps ? SERIES_UNIQUE_TS : 0);
+    }
+
+    /**
+     * Returns the id of a series of {@code type} with series {@code flags} (e.g. {@link #SERIES_UNIQUE_TS}),
+     * creating it in the volume {@code path} if it does not exist.
+     *
+     * @param name the series name, 1 to 65535 bytes of UTF-8
+     * @param type the value type
+     * @param path a directory on the server, or {@code null} or "" for the database directory
+     * @param flags immutable series flags bitmask (0 or {@link #SERIES_UNIQUE_TS})
+     * @return the series id
+     * @throws TsdbException with {@link Status#ERR_INVALID} if the series exists with another type or flags, or
+     *     unknown flag bits are set
+     */
+    public long seriesCreateEx(String name, ValueType type, String path, int flags) throws TsdbException {
+        if ((flags & ~0xff) != 0)
+            throw new TsdbException(Status.ERR_INVALID, "unknown series flags: " + flags, null);
         byte[] n = utf8(Objects.requireNonNull(name, "name"), "name");
         if (n.length == 0)
             throw new IllegalArgumentException("empty series name");
         Objects.requireNonNull(type, "type");
         byte[] p = path != null ? utf8(path, "path") : new byte[0];
         request();
-        begin(Protocol.OP_SERIES_CREATE, 5 + n.length + p.length);
-        out.put((byte) type.code).putShort((short) n.length).put(n).putShort((short) p.length).put(p);
+        begin(Protocol.OP_SERIES_CREATE, 6 + n.length + p.length);
+        out.put((byte) type.code).put((byte) flags).putShort((short) n.length).put(n).putShort((short) p.length).put(p);
         send();
         int st = frame();
         if (st == 0 && bodyLen != 8)
@@ -2154,6 +2214,188 @@ public final class TsdbClient implements AutoCloseable {
         endReply();
         check(st);
         return id;
+    }
+
+    /**
+     * Returns the immutable series flags bitmask (see {@link #SERIES_UNIQUE_TS}) of a series.
+     *
+     * @param id the series id
+     * @return the flags bitmask
+     * @throws TsdbException with {@link Status#ERR_NOTFOUND} for an unknown id
+     */
+    public int seriesFlags(long id) throws TsdbException {
+        checkId(id);
+        request();
+        begin(Protocol.OP_SERIES_FLAGS, 8);
+        out.putLong(id);
+        send();
+        int st = frame();
+        if (st == 0 && bodyLen != 4)
+            throw lost(Status.ERR_CORRUPT, "SERIES_FLAGS reply of " + bodyLen + " bytes");
+        int flags = st == 0 ? in.getInt() : 0;
+        endReply();
+        check(st);
+        return flags;
+    }
+
+    /**
+     * Lists series visible to the caller (filtered by read grants) whose names start with {@code prefix},
+     * in ascending {@code (volume, local_id)} order.
+     *
+     * @param prefix name prefix filter (may be {@code null} or empty for all series)
+     * @param limit maximum entries to return ({@code 0} uses server default 1000; max 65536)
+     * @param cursor inclusive minimum series id ({@code 0} starts at the beginning)
+     * @return one page of series and the next cursor ({@code 0} when done)
+     * @throws TsdbException on server or I/O error
+     */
+    public SeriesListPage seriesList(String prefix, int limit, long cursor) throws TsdbException {
+        if (limit < 0 || limit > Protocol.SERIES_LIST_MAX)
+            throw new IllegalArgumentException("limit out of range: " + limit);
+        byte[] pfx = prefix != null ? utf8(prefix, "prefix") : new byte[0];
+        request();
+        begin(Protocol.OP_SERIES_LIST, 16 + pfx.length);
+        out.putInt(limit).putShort((short) pfx.length).putShort((short) 0).putLong(cursor);
+        if (pfx.length > 0)
+            putBytes(pfx);
+        send();
+        int st = frame();
+        SeriesListPage page = null;
+        if (st == 0) {
+            if (bodyLen < 12)
+                throw lost(Status.ERR_CORRUPT, "SERIES_LIST reply of " + bodyLen + " bytes");
+            long nextCursor = in.getLong();
+            int count = in.getInt();
+            if (count < 0 || count > Protocol.SERIES_LIST_MAX)
+                throw lost(Status.ERR_CORRUPT, "SERIES_LIST bad count " + count);
+            List<SeriesInfo> list = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                if (bodyEnd - in.position() < 12)
+                    throw lost(Status.ERR_CORRUPT, "SERIES_LIST truncated entry");
+                long sid = in.getLong();
+                ValueType vt = ValueType.of(in.get() & 0xff);
+                if (vt == null)
+                    throw lost(Status.ERR_CORRUPT, "SERIES_LIST unknown value type");
+                int flags = in.get() & 0xff;
+                int nlen = in.getShort() & 0xffff;
+                if (bodyEnd - in.position() < nlen)
+                    throw lost(Status.ERR_CORRUPT, "SERIES_LIST truncated name");
+                byte[] nb = new byte[nlen];
+                in.get(nb);
+                String sname;
+                try {
+                    sname = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(nb)).toString();
+                } catch (CharacterCodingException e) {
+                    throw lost(Status.ERR_CORRUPT, "SERIES_LIST invalid UTF-8 name");
+                }
+                list.add(new SeriesInfo(sid, vt, flags, sname));
+            }
+            if (in.position() != bodyEnd)
+                throw lost(Status.ERR_CORRUPT, "SERIES_LIST trailing bytes");
+            page = new SeriesListPage(list, nextCursor);
+        }
+        endReply();
+        check(st);
+        return page;
+    }
+
+    /**
+     * Creates or opens a fast persistent counter series ({@link ValueType#COUNTER}) in the default volume.
+     *
+     * @param name the series name
+     * @return the series id
+     * @throws TsdbException if the series exists with another type or on I/O error
+     */
+    public long counterCreate(String name) throws TsdbException {
+        return seriesCreateEx(name, ValueType.COUNTER, null, 0);
+    }
+
+    /**
+     * Creates or opens a fast persistent counter series ({@link ValueType#COUNTER}) in volume {@code path}.
+     *
+     * @param name the series name
+     * @param path volume directory on the server, or {@code null} for the default volume
+     * @return the series id
+     * @throws TsdbException if the series exists with another type or on I/O error
+     */
+    public long counterCreate(String name, String path) throws TsdbException {
+        return seriesCreateEx(name, ValueType.COUNTER, path, 0);
+    }
+
+    /**
+     * Adds {@code delta} to counter {@code series} at timestamp {@code ts} (ms since the epoch) and waits.
+     *
+     * @param series the counter series id
+     * @param ts timestamp in ms since the epoch
+     * @param delta signed delta ({@link Long#MIN_VALUE} is rejected)
+     * @throws IllegalArgumentException if {@code delta == Long.MIN_VALUE}
+     * @throws TsdbException on server or I/O error
+     */
+    public void counterAdd(long series, long ts, long delta) throws TsdbException {
+        if (delta == Long.MIN_VALUE)
+            throw new IllegalArgumentException("counter delta cannot be Long.MIN_VALUE (reserved for null)");
+        insertSeriesValues(series, new long[] {ts}, Column.ofCounters(delta));
+    }
+
+    /**
+     * Increments counter {@code series} by {@code +1} at timestamp {@code ts} (ms since the epoch) and waits.
+     *
+     * @param series the counter series id
+     * @param ts timestamp in ms since the epoch
+     * @throws TsdbException on server or I/O error
+     */
+    public void counterIncrement(long series, long ts) throws TsdbException {
+        counterAdd(series, ts, 1L);
+    }
+
+    /**
+     * Adds a batch of {@code deltas} to counter {@code series} at {@code timestamps} and waits.
+     *
+     * @param series the counter series id
+     * @param timestamps timestamps in ms since the epoch
+     * @param deltas signed deltas (same length as {@code timestamps}; {@link Long#MIN_VALUE} is rejected)
+     * @throws IllegalArgumentException if lengths differ or any delta is {@link Long#MIN_VALUE}
+     * @throws TsdbException on server or I/O error
+     */
+    public void counterAddBatch(long series, long[] timestamps, long[] deltas) throws TsdbException {
+        checkCounterDeltas(deltas);
+        insertSeriesValues(series, timestamps, Column.ofCounters(deltas));
+    }
+
+    /**
+     * Sends a batch of counter {@code deltas} without waiting for the reply; call {@link #await()} to collect.
+     *
+     * @param series the counter series id
+     * @param timestamps timestamps in ms since the epoch
+     * @param deltas signed deltas (same length as {@code timestamps}; {@link Long#MIN_VALUE} is rejected)
+     * @throws IllegalArgumentException if lengths differ or any delta is {@link Long#MIN_VALUE}
+     * @throws TsdbException on server or I/O error
+     */
+    public void counterAddBatchAsync(long series, long[] timestamps, long[] deltas) throws TsdbException {
+        checkCounterDeltas(deltas);
+        insertSeriesValuesAsync(series, timestamps, Column.ofCounters(deltas));
+    }
+
+    /**
+     * Returns the clamped {@code long} range total of counter {@code series} in {@code [start, end)}, or {@code 0}
+     * if empty.
+     *
+     * @param series the counter series id
+     * @param start inclusive start timestamp in ms (or {@link Long#MIN_VALUE})
+     * @param end exclusive end timestamp in ms (or {@link Long#MAX_VALUE})
+     * @return the clamped sum over {@code [start, end)}, or {@code 0} if empty
+     * @throws TsdbException on server or I/O error
+     */
+    public long counterTotal(long series, long start, long end) throws TsdbException {
+        List<Bucket> buckets = queryAgg(series, start, end, 0);
+        return buckets.isEmpty() ? 0L : buckets.get(0).isum();
+    }
+
+    private static void checkCounterDeltas(long[] deltas) {
+        Objects.requireNonNull(deltas, "deltas");
+        for (long d : deltas) {
+            if (d == Long.MIN_VALUE)
+                throw new IllegalArgumentException("counter delta cannot be Long.MIN_VALUE (reserved for null)");
+        }
     }
 
     /**
@@ -2400,13 +2642,15 @@ public final class TsdbClient implements AutoCloseable {
         do { /* one frame even for zero rows, as the C client */
             int m = Math.min(n - sent, INSERT_FRAME_ROWS);
             byte[] valid = Values.validity(col, off + sent, m);
-            long end = Protocol.VALUES_HEADER + (long) m * (Long.BYTES + type.width)
+            long end = Protocol.VALUES_HEADER + Protocol.IDEMP_HEADER + (long) m * (Long.BYTES + type.width)
                     + (valid != null ? valid.length : 0);
             int pad = many != null ? (int) (-end & 7) : 0;
             room();
+            long seq = takeSeq();
             begin(Protocol.OP_INSERT_VALUES, end + pad + (many != null ? (long) m * Long.BYTES : 0));
-            out.putInt(m).put((byte) type.code).put((byte) (valid != null ? Protocol.VALID : 0)).putShort((short) 0)
-                    .putLong(one);
+            out.putInt(m).put((byte) type.code)
+                    .put((byte) (Protocol.IDEMP | (valid != null ? Protocol.VALID : 0)))
+                    .putShort((short) 0).putLong(one).putLong(seq).putInt(0).putInt(0);
             putLongs(ts, off + sent, m);
             putColumn(col, off + sent, m);
             if (valid != null)
@@ -2442,19 +2686,21 @@ public final class TsdbClient implements AutoCloseable {
         if (raw.length < bound)
             raw = new byte[(int) bound];
         int len = Pack.reshape(ts, col, many, off, m, valid, raw, packScratch);
-        int hdrBytes = Protocol.HEADER + Protocol.VALUES_HEADER + 4;
+        int hdrBytes = Protocol.HEADER + Protocol.VALUES_HEADER + Protocol.IDEMP_HEADER + 4;
         if (outKeptLen > 0)
             spillOutKept();
+        long seq = takeSeq();
         int z;
         try {
             z = zstd.compressInto(raw, len, zlevel, out, hdrBytes, out.capacity() - hdrBytes);
         } catch (RuntimeException e) { /* ZstdException: only when out of memory */
             throw new TsdbException(Status.ERR_NOMEM, "zstd", e);
         }
+        int flags = Protocol.IDEMP | Protocol.PACKED | (valid != null ? Protocol.VALID : 0);
         if (z >= 0) {
-            begin(Protocol.OP_INSERT_VALUES, Protocol.VALUES_HEADER + 4 + (long) z);
-            out.putInt(m).put((byte) col.type().code).put((byte) (Protocol.PACKED | (valid != null ? Protocol.VALID : 0)));
-            out.putShort((short) 0).putLong(one).putInt(len);
+            begin(Protocol.OP_INSERT_VALUES, Protocol.VALUES_HEADER + Protocol.IDEMP_HEADER + 4 + (long) z);
+            out.putInt(m).put((byte) col.type().code).put((byte) flags);
+            out.putShort((short) 0).putLong(one).putLong(seq).putInt(0).putInt(0).putInt(len);
             out.position(hdrBytes + z);
             send();
             return;
@@ -2464,9 +2710,9 @@ public final class TsdbClient implements AutoCloseable {
         } catch (RuntimeException e) { /* ZstdException: only when out of memory */
             throw new TsdbException(Status.ERR_NOMEM, "zstd", e);
         }
-        begin(Protocol.OP_INSERT_VALUES, Protocol.VALUES_HEADER + 4 + (long) z);
-        out.putInt(m).put((byte) col.type().code).put((byte) (Protocol.PACKED | (valid != null ? Protocol.VALID : 0)));
-        out.putShort((short) 0).putLong(one).putInt(len);
+        begin(Protocol.OP_INSERT_VALUES, Protocol.VALUES_HEADER + Protocol.IDEMP_HEADER + 4 + (long) z);
+        out.putInt(m).put((byte) col.type().code).put((byte) flags);
+        out.putShort((short) 0).putLong(one).putLong(seq).putInt(0).putInt(0).putInt(len);
         putBytes(zstd.out(), z);
         send();
     }
@@ -3370,8 +3616,9 @@ public final class TsdbClient implements AutoCloseable {
     public void deleteRange(long series, long start, long end) throws TsdbException {
         checkId(series);
         request();
-        begin(Protocol.OP_DELETE_RANGE, 24);
-        out.putLong(series).putLong(start).putLong(end);
+        long seq = takeSeq();
+        begin(Protocol.OP_DELETE_RANGE, 24 + Protocol.IDEMP_HEADER);
+        out.putLong(series).putLong(start).putLong(end).putLong(seq).putInt(0).putInt(0);
         send();
         int st = frame();
         endReply();
@@ -3398,16 +3645,18 @@ public final class TsdbClient implements AutoCloseable {
         int n = sameLength(Objects.requireNonNull(timestamps, "timestamps"), Objects.requireNonNull(values, "values"));
         ValueType type = values.type();
         byte[] valid = Values.validity(values, 0, n);
-        long payload = Protocol.REPLACE_HEADER + (long) n * (Long.BYTES + type.width)
+        long payload = Protocol.REPLACE_HEADER + Protocol.IDEMP_HEADER + (long) n * (Long.BYTES + type.width)
                 + (valid != null ? valid.length : 0);
         if (payload > Protocol.MAX_FRAME - 5)
             throw new IllegalArgumentException(n + " rows do not fit in one request");
         checkId(series);
         request();
+        long seq = takeSeq();
         begin(Protocol.OP_REPLACE_RANGE, payload);
-        out.putInt(n).put((byte) type.code).put((byte) (valid != null ? Protocol.VALID : 0)).putShort((short) 0);
+        out.putInt(n).put((byte) type.code)
+                .put((byte) (Protocol.IDEMP | (valid != null ? Protocol.VALID : 0))).putShort((short) 0);
         out.putLong(series);
-        out.putLong(start).putLong(end);
+        out.putLong(start).putLong(end).putLong(seq).putInt(0).putInt(0);
         putLongs(timestamps, 0, n);
         putColumn(values, 0, n);
         if (valid != null)
@@ -5034,7 +5283,8 @@ public final class TsdbClient implements AutoCloseable {
             int connectMs = millis(opts.connectTimeout());
             if (connectMs == 0 || connectMs > leftMs)
                 connectMs = (int) Math.min(leftMs, Integer.MAX_VALUE);
-            t = connectEach(host, Integer.parseInt(hostPort.substring(colon + 1)), connectMs, handshake, opts, pw);
+            t = connectEach(host, Integer.parseInt(hostPort.substring(colon + 1)), connectMs, handshake, opts, pw,
+                    session);
         } catch (IOException | RuntimeException x) {
             return false;
         } finally {
@@ -5065,8 +5315,28 @@ public final class TsdbClient implements AutoCloseable {
         return true;
     }
 
+    private static int attemptOffset(byte op, byte flags, int frameLen) {
+        if (op == Protocol.OP_INSERT_VALUES
+                && frameLen >= Protocol.HEADER + Protocol.VALUES_HEADER + Protocol.IDEMP_HEADER
+                && (flags & Protocol.IDEMP) != 0)
+            return Protocol.HEADER + Protocol.VALUES_HEADER + 8;
+        if (op == Protocol.OP_REPLACE_RANGE
+                && frameLen >= Protocol.HEADER + Protocol.REPLACE_HEADER + Protocol.IDEMP_HEADER
+                && (flags & Protocol.IDEMP) != 0)
+            return Protocol.HEADER + Protocol.REPLACE_HEADER + 8;
+        if (op == Protocol.OP_DELETE_RANGE && frameLen == Protocol.HEADER + 24 + Protocol.IDEMP_HEADER)
+            return Protocol.HEADER + 24 + 8;
+        return -1;
+    }
+
     /** Sends the single-flight frame kept in-place in {@code out[0..outKeptLen)} again (same id). */
     private void resendOutKept() throws TsdbException {
+        int off = attemptOffset(outKeptOp, outKeptLen > 14 ? out.get(14) : 0, outKeptLen);
+        if (off >= 0) {
+            int curAttempt = out.getInt(off);
+            if (curAttempt != Integer.MAX_VALUE)
+                out.putInt(off, curAttempt + 1);
+        }
         out.position(0).limit(outKeptLen);
         try {
             if (tls != null) {
@@ -5092,6 +5362,18 @@ public final class TsdbClient implements AutoCloseable {
 
     /** Sends a kept frame again (same id). */
     private void resend(Kept k) throws TsdbException {
+        int off = attemptOffset(k.op, k.len > 14 ? k.buf[14] : 0, k.len);
+        if (off >= 0) {
+            int curAttempt = (k.buf[off] & 0xff) | ((k.buf[off + 1] & 0xff) << 8)
+                    | ((k.buf[off + 2] & 0xff) << 16) | ((k.buf[off + 3] & 0xff) << 24);
+            if (curAttempt != Integer.MAX_VALUE) {
+                int next = curAttempt + 1;
+                k.buf[off] = (byte) next;
+                k.buf[off + 1] = (byte) (next >>> 8);
+                k.buf[off + 2] = (byte) (next >>> 16);
+                k.buf[off + 3] = (byte) (next >>> 24);
+            }
+        }
         Kept saved = cur;
         cur = null; /* it is kept already */
         try {

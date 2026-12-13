@@ -231,10 +231,18 @@ impl ClusterClient {
     }
 
     /// Creates or looks up a typed series, routed directly to its volume leader if `path` is known.
-    #[pyo3(signature = (name, value_type = "float32", path = None))]
-    fn series_create(&self, py: Python<'_>, name: &str, value_type: &str, path: Option<&str>) -> PyResult<u64> {
+    #[pyo3(signature = (name, value_type = "float32", path = None, unique_ts = false))]
+    fn series_create(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
         let ty = self::value_type(value_type)?;
-        let id = self.with(py, |c| c.series_create(name, ty, path))?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let id = self.with(py, |c| c.series_create_ex(name, ty, path, flags))?;
         self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ty);
         Ok(id)
     }
@@ -247,6 +255,62 @@ impl ClusterClient {
     /// Returns the value type name of `series`.
     fn series_type(&self, py: Python<'_>, series: u64) -> PyResult<&'static str> {
         Ok(self.cached_type(py, series)?.name())
+    }
+
+    /// Returns the immutable series flags of `series`, routed directly to its volume leader.
+    fn series_flags(&self, py: Python<'_>, series: u64) -> PyResult<u32> {
+        self.with(py, |c| c.series_flags(series))
+    }
+
+    /// Lists series matching `prefix` on a cluster node.
+    #[pyo3(signature = (prefix = "", limit = 0, cursor = 0))]
+    fn series_list<'py>(
+        &self,
+        py: Python<'py>,
+        prefix: &str,
+        limit: u32,
+        cursor: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let page = self.with(py, |c| c.series_list(prefix, limit, cursor))?;
+        crate::series_list_dict(py, &page)
+    }
+
+    /// Creates or opens a fast persistent counter series ("counter").
+    #[pyo3(signature = (name, path = None))]
+    fn counter_create(&self, py: Python<'_>, name: &str, path: Option<&str>) -> PyResult<u64> {
+        let id = self.with(py, |c| c.counter_create(name, path))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ValueType::Counter);
+        Ok(id)
+    }
+
+    /// Adds `delta` (default 1) to counter `series` at timestamp `ts`, routed to its volume leader.
+    #[pyo3(signature = (series, ts, delta = 1))]
+    fn counter_add(&self, py: Python<'_>, series: u64, ts: i64, delta: i64) -> PyResult<()> {
+        self.with(py, |c| c.counter_add(series, ts, delta))
+    }
+
+    /// Increments counter `series` by +1 at timestamp `ts`, routed to its volume leader.
+    fn counter_increment(&self, py: Python<'_>, series: u64, ts: i64) -> PyResult<()> {
+        self.with(py, |c| c.counter_increment(series, ts))
+    }
+
+    /// Adds a batch of `deltas` to counter `series` at timestamps `ts`, routed to its volume leader.
+    fn counter_add_batch(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        ts: &Bound<'_, PyAny>,
+        deltas: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let deltas = ts_column(deltas)?;
+        self.with(py, |c| c.counter_add_batch(series, &ts.snap(), &deltas.snap()))
+    }
+
+    /// Returns the clamped int64 range total of counter `series` in `[start, end)`, or 0 if empty.
+    #[pyo3(signature = (series, start = None, end = None))]
+    fn counter_total(&self, py: Python<'_>, series: u64, start: Option<i64>, end: Option<i64>) -> PyResult<i64> {
+        self.with(py, |c| c.counter_total(series, range(start, end)))
     }
 
     /// Inserts rows into one series, routed directly to its volume leader.

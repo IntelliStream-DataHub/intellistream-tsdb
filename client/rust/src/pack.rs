@@ -167,7 +167,7 @@ pub(crate) fn reshape(
             ValuesRef::Float32(v) => transpose4(&v[start..end], dst, f32::to_le_bytes),
             ValuesRef::State(v) => transpose4(&v[start..end], dst, u32::to_le_bytes),
             ValuesRef::Float64(v) => transpose8(&v[start..end], dst, f64::to_le_bytes),
-            ValuesRef::Int64(v) => transpose8(&v[start..end], dst, i64::to_le_bytes),
+            ValuesRef::Int64(v) | ValuesRef::Counter(v) => transpose8(&v[start..end], dst, i64::to_le_bytes),
         }
         // SAFETY: every element of `dst[..bytes]` was initialized above via `MaybeUninit::write`.
         unsafe { out.set_len(base + bytes) };
@@ -398,6 +398,7 @@ mod tests {
             ValuesRef::State(&states),
             ValuesRef::Float64(&f64s),
             ValuesRef::Int64(&i64s),
+            ValuesRef::Counter(&i64s),
         ];
         let sizes = [0, 1, 2, 7, 8, 15, 16, 17, 63, 64, 65, 1023, 1024, 1025, 2047, 2048, 2049, 3000];
         for (si, &n) in sizes.iter().enumerate() {

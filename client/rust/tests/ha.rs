@@ -109,7 +109,7 @@ fn serve(conn: usize, mut s: TcpStream, script: &(dyn Fn(&Req) -> Reply + Send +
         }
         let reply = if op == 1 {
             // HELLO: u32 version, u16 flags, u16 mechanisms
-            let mut b = 13u32.to_le_bytes().to_vec();
+            let mut b = tsdb_client::PROTOCOL_VERSION.to_le_bytes().to_vec();
             b.extend_from_slice(&[0, 0, 0, 0]);
             Reply(0, b)
         } else {

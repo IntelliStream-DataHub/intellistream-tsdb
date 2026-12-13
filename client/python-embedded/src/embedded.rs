@@ -294,18 +294,74 @@ impl Db {
 
     /// Returns the id of a series of a given value type, creating it if needed.
     ///
+    /// Args:
+    ///     name: The series name.
+    ///     value_type: "float32", "float64", "int64", "bool", "state" or "counter".
+    ///     path: Optional volume directory; None means the database directory.
+    ///     unique_ts: If True, enforce unique timestamps (last-write-wins).
+    ///         Default False allows duplicate same-millisecond timestamps.
+    ///
     /// Raises:
-    ///     TsdbError: ERR_INVALID if the series exists with another type.
+    ///     TsdbError: ERR_INVALID if the series exists with another type or flags.
     ///     ValueError: Unknown value_type.
-    #[pyo3(signature = (name, value_type = "float32", path = None))]
-    fn series_create(&self, py: Python<'_>, name: &str, value_type: &str, path: Option<&str>) -> PyResult<u64> {
+    #[pyo3(signature = (name, value_type = "float32", path = None, unique_ts = false))]
+    fn series_create(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
         let ty = self::value_type(value_type)?;
-        self.with(py, |d| d.series_create(name, ty, path))
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        self.with(py, |d| d.series_create_ex(name, ty, path, flags))
     }
 
-    /// Returns the value type of a series: "float32", "float64", "int64", "bool" or "state".
+    /// Returns the value type of a series: "float32", "float64", "int64", "bool", "state" or "counter".
     fn series_type(&self, py: Python<'_>, id: u64) -> PyResult<&'static str> {
         self.with(py, |d| d.series_type(id)).map(ValueType::name)
+    }
+
+    /// Returns the immutable series flags bitmask (see SERIES_UNIQUE_TS).
+    fn series_flags(&self, py: Python<'_>, id: u64) -> PyResult<u32> {
+        self.with(py, |d| d.series_flags(id))
+    }
+
+    /// Creates or opens a fast persistent counter series ("counter").
+    #[pyo3(signature = (name, path = None))]
+    fn counter_create(&self, py: Python<'_>, name: &str, path: Option<&str>) -> PyResult<u64> {
+        self.with(py, |d| d.counter_create(name, path))
+    }
+
+    /// Adds `delta` (default 1) to counter `series` at timestamp `ts` (ms since the epoch).
+    #[pyo3(signature = (series, ts, delta = 1))]
+    fn counter_add(&self, py: Python<'_>, series: u64, ts: i64, delta: i64) -> PyResult<()> {
+        self.with(py, |d| d.counter_add(series, ts, delta))
+    }
+
+    /// Increments counter `series` by +1 at timestamp `ts` (ms since the epoch).
+    fn counter_increment(&self, py: Python<'_>, series: u64, ts: i64) -> PyResult<()> {
+        self.with(py, |d| d.counter_increment(series, ts))
+    }
+
+    /// Adds a batch of `deltas` to counter `series` at timestamps `ts`.
+    fn counter_add_batch(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        ts: &Bound<'_, PyAny>,
+        deltas: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let deltas = ts_column(deltas)?;
+        self.with(py, |d| d.counter_add_batch(series, &ts.snap(), &deltas.snap()))
+    }
+
+    /// Returns the clamped int64 range total of counter `series` in `[start, end)`, or 0 if empty.
+    #[pyo3(signature = (series, start = None, end = None))]
+    fn counter_total(&self, py: Python<'_>, series: u64, start: Option<i64>, end: Option<i64>) -> PyResult<i64> {
+        self.with(py, |d| d.counter_total(series, range(start, end)))
     }
 
     /// Returns the name of a series.

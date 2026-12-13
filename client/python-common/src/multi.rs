@@ -341,6 +341,7 @@ pub fn concat(cols: Vec<Column>) -> Result<Column, Vec<Column>> {
             (Values::Int64(a), Values::Int64(b)) => a.extend(b),
             (Values::Bool(a), Values::Bool(b)) => a.extend(b),
             (Values::State(a), Values::State(b)) => a.extend(b),
+            (Values::Counter(a), Values::Counter(b)) => a.extend(b),
             _ => unreachable!("one type checked above"),
         }
     }

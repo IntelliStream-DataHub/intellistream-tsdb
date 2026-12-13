@@ -31,6 +31,8 @@ DEFAULT_PORT: int
 """The port tsdbd listens on by default (7070)."""
 PROTOCOL_VERSION: int
 """The protocol version this client speaks."""
+SERIES_UNIQUE_TS: int
+"""Series creation flag: enforce unique timestamps (last-write-wins)."""
 DEFAULT_COMPRESSION: int
 """The zstd level a new client compresses inserts with (-1)."""
 WHY_LOST: int
@@ -90,7 +92,7 @@ _Values = Buffer | Sequence[float]
 # negative id raises ValueError) or a sequence of ints; a 32-bit array (uint32, int32) raises TypeError, since it
 # cannot hold an id.
 _SeriesIds = Buffer | Sequence[int]
-_ValueType = Literal["float32", "float64", "int64", "bool", "state"]
+_ValueType = Literal["float32", "float64", "int64", "bool", "state", "counter"]
 # Typed values: a numpy array or masked array (masked = null), a buffer, or a
 # sequence with None for nulls.
 _TypedValues = Buffer | Sequence[float | int | bool | None]
@@ -982,26 +984,63 @@ class Client:
                 added (`tsdb <dir> volume add`; else ERR_NOTFOUND); it only
                 matters when the series is created.
         """
-    def series_create(self, name: str, value_type: _ValueType = "float32", path: str | None = None) -> int:
+    def series_create(
+        self,
+        name: str,
+        value_type: _ValueType = "float32",
+        path: str | None = None,
+        unique_ts: bool = False,
+    ) -> int:
         """Returns the id of a series of a given value type, creating it if needed.
 
         Args:
             name: The series name.
-            value_type: "float32", "float64", "int64", "bool" or "state".
+            value_type: "float32", "float64", "int64", "bool", "state" or "counter".
             path: A volume on the server for the new series, one the operator
                 added (`tsdb <dir> volume add`; else ERR_NOTFOUND); None
                 means the database directory.
+            unique_ts: If True, enforce unique timestamps (last-write-wins).
+                Default False allows duplicate same-millisecond timestamps preserved
+                in insertion order. Rejected for "counter" series.
 
         Raises:
-            TsdbError: ERR_INVALID if the series exists with another type.
+            TsdbError: ERR_INVALID if the series exists with another type or flags.
             ValueError: Unknown value_type.
         """
     def series_type(self, id: int) -> _ValueType:
-        """Returns the value type of a series: "float32", "float64", "int64", "bool" or "state".
+        """Returns the value type of a series: "float32", "float64", "int64", "bool", "state" or "counter".
 
         Raises:
             TsdbError: ERR_NOTFOUND if there is no such series.
         """
+    def series_flags(self, id: int) -> int:
+        """Returns the immutable series flags bitmask (see SERIES_UNIQUE_TS).
+
+        Raises:
+            TsdbError: ERR_NOTFOUND if there is no such series.
+        """
+    def series_list(self, prefix: str = "", limit: int = 0, cursor: int = 0) -> dict[str, Any]:
+        """Lists series matching `prefix` visible to the caller, in ascending (volume, local_id) order.
+
+        Returns a dict `{"series": [{"id", "value_type", "flags", "unique_ts", "name"}, ...], "next_cursor": int}`.
+        """
+    def counter_create(self, name: str, path: str | None = None) -> int:
+        """Creates or opens a fast persistent counter series ("counter")."""
+    def counter_add(self, series: int, ts: int, delta: int = 1) -> None:
+        """Adds `delta` (default 1) to counter `series` at timestamp `ts` (ms since the epoch)."""
+    def counter_increment(self, series: int, ts: int) -> None:
+        """Increments counter `series` by +1 at timestamp `ts` (ms since the epoch)."""
+    def counter_add_batch(
+        self,
+        series: int,
+        ts: _Timestamps,
+        deltas: _Timestamps,
+        *,
+        wait: bool = True,
+    ) -> None:
+        """Adds a batch of `deltas` to counter `series` at timestamps `ts`."""
+    def counter_total(self, series: int, start: int | None = None, end: int | None = None) -> int:
+        """Returns the clamped int64 range total of counter `series` in `[start, end)`, or 0 if empty."""
     def series_name(self, id: int) -> str:
         """Returns the name of a series.
 
@@ -2260,12 +2299,32 @@ class ClusterClient:
         """Looks up an existing series by name."""
     def series_at(self, name: str, path: str) -> int:
         """Creates or looks up a float32 series in volume `path`, routed directly to its leader."""
-    def series_create(self, name: str, value_type: _ValueType = "float32", path: str | None = None) -> int:
+    def series_create(
+        self,
+        name: str,
+        value_type: _ValueType = "float32",
+        path: str | None = None,
+        unique_ts: bool = False,
+    ) -> int:
         """Creates or looks up a typed series, routed directly to its volume leader if `path` is known."""
     def series_name(self, series: int) -> str:
         """Returns the name of `series`, routed directly to its volume leader."""
     def series_type(self, series: int) -> str:
         """Returns the value type name of `series`."""
+    def series_flags(self, series: int) -> int:
+        """Returns the immutable series flags of `series`, routed directly to its volume leader."""
+    def series_list(self, prefix: str = "", limit: int = 0, cursor: int = 0) -> dict[str, Any]:
+        """Lists series matching `prefix` on a cluster node."""
+    def counter_create(self, name: str, path: str | None = None) -> int:
+        """Creates or opens a fast persistent counter series ("counter")."""
+    def counter_add(self, series: int, ts: int, delta: int = 1) -> None:
+        """Adds `delta` (default 1) to counter `series` at timestamp `ts`, routed to its volume leader."""
+    def counter_increment(self, series: int, ts: int) -> None:
+        """Increments counter `series` by +1 at timestamp `ts`, routed to its volume leader."""
+    def counter_add_batch(self, series: int, ts: _Timestamps, deltas: _Timestamps) -> None:
+        """Adds a batch of `deltas` to counter `series` at timestamps `ts`, routed to its volume leader."""
+    def counter_total(self, series: int, start: int | None = None, end: int | None = None) -> int:
+        """Returns the clamped int64 range total of counter `series` in `[start, end)`, or 0 if empty."""
     def insert_series(self, series: int, ts: _Timestamps, values: _TypedValues, *, value_type: _ValueType | None = None) -> None:
         """Inserts rows into one series, routed directly to its volume leader."""
     def insert(self, series: _SeriesIds, ts: _Timestamps, values: _TypedValues, *, value_type: _ValueType | None = None) -> None:
@@ -2408,6 +2467,15 @@ class Spool:
         path: str | None = None,
     ) -> None:
         """Enqueues rows for `series` into the spool without blocking on the network."""
+    def write_counter(
+        self,
+        series: str,
+        ts: _Timestamps,
+        deltas: _Timestamps,
+        *,
+        path: str | None = None,
+    ) -> None:
+        """Enqueues counter deltas ("counter") for `series` into the spool without blocking on the network."""
     def flush(self, timeout: float | None = None) -> None:
         """Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected)."""
     def stats(self) -> dict[str, Any]:

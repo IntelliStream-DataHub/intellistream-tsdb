@@ -597,3 +597,39 @@ pub struct MultiOpts<'a> {
     /// The end (exclusive) of series `i`'s range instead of the range's.
     pub ends: Option<&'a [i64]>,
 }
+
+/// Series flag (`TSDB_SERIES_UNIQUE_TS`): enforce unique timestamps (last-write-wins).
+///
+/// By default (`flags = 0`), series allow multiple values at the exact same millisecond, preserved in insertion
+/// order. Passing `SERIES_UNIQUE_TS` to [`Client::series_create_ex`](crate::Client::series_create_ex) opts into
+/// last-write-wins overwrite semantics for duplicate timestamps. Rejected for [`ValueType::Counter`].
+pub const SERIES_UNIQUE_TS: u32 = 1 << 0;
+
+/// Metadata of one series returned by [`Client::series_list`](crate::Client::series_list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesInfo {
+    /// The series id.
+    pub id: crate::SeriesId,
+    /// The series' value type.
+    pub value_type: ValueType,
+    /// Series flags (bitmask; see [`SERIES_UNIQUE_TS`]).
+    pub flags: u32,
+    /// The series name.
+    pub name: String,
+}
+
+impl SeriesInfo {
+    /// Whether this series enforces unique timestamps (`flags & SERIES_UNIQUE_TS != 0`).
+    pub fn unique_ts(&self) -> bool {
+        self.flags & SERIES_UNIQUE_TS != 0
+    }
+}
+
+/// One page returned by [`Client::series_list`](crate::Client::series_list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesListPage {
+    /// Series in ascending `(volume, local_id)` order, filtered by the caller's read grants.
+    pub series: Vec<SeriesInfo>,
+    /// Cursor to pass to the next call; `0` when no more series remain.
+    pub next_cursor: u64,
+}

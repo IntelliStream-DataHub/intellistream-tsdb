@@ -113,7 +113,7 @@ pub fn closed() -> tc::Error {
 
 pub fn value_type(name: &str) -> PyResult<ValueType> {
     name.parse().map_err(|_| {
-        PyValueError::new_err(format!("value type must be float32, float64, int64, bool or state, not {name:?}"))
+        PyValueError::new_err(format!("value type must be float32, float64, int64, bool, state or counter, not {name:?}"))
     })
 }
 
@@ -241,6 +241,20 @@ pub fn plain_column(obj: &Bound<'_, PyAny>, ty: ValueType) -> PyResult<Column> {
             Some(b) => Column::new(b.to_vec(py)?),
             None => seq_column(obj, |x| x.extract::<u32>())?,
         },
+        ValueType::Counter => {
+            let col = match arrays::native::<i64>(obj) {
+                Some(b) => Column::counters(b.to_vec(py)?),
+                None => match arrays::native::<i32>(obj) {
+                    Some(b) => Column::counters(b.to_vec(py)?.into_iter().map(i64::from).collect()),
+                    None => {
+                        let c = seq_column(obj, |x| x.extract::<i64>())?;
+                        let Values::Int64(v) = c.values else { unreachable!() };
+                        Column { values: Values::Counter(v), valid: c.valid }
+                    }
+                },
+            };
+            col
+        }
         t => return Err(PyValueError::new_err(format!("value type {t} is not supported by this binding"))),
     })
 }
@@ -274,6 +288,7 @@ pub fn column_to_py(py: Python<'_>, np: bool, col: Column) -> PyResult<Bound<'_,
             Values::Int64(_) => PyList::new(py, col.to_options::<i64>().unwrap_or_default())?,
             Values::Bool(_) => PyList::new(py, col.to_options::<bool>().unwrap_or_default())?,
             Values::State(_) => PyList::new(py, col.to_options::<u32>().unwrap_or_default())?,
+            Values::Counter(_) => PyList::new(py, col.to_counter_options().unwrap_or_default())?,
             _ => return Err(PyValueError::new_err("a value type this binding does not support")),
         };
         return Ok(list.into_any());
@@ -288,6 +303,7 @@ pub fn column_to_py(py: Python<'_>, np: bool, col: Column) -> PyResult<Bound<'_,
         Values::Int64(v) => vec_to_py(py, true, v)?,
         Values::Bool(v) => vec_to_py(py, true, v)?,
         Values::State(v) => vec_to_py(py, true, v)?,
+        Values::Counter(v) => vec_to_py(py, true, v)?,
         _ => return Err(PyValueError::new_err("a value type this binding does not support")),
     };
     arrays::numpy(py)?.getattr("ma")?.call_method1("MaskedArray", (data, mask))

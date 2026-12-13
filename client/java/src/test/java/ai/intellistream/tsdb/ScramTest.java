@@ -107,7 +107,7 @@ class ScramTest {
                     byte[] body;
                     switch (h[8]) {
                     case Protocol.OP_HELLO:
-                        body = ByteBuffer.allocate(8 + 12 + 14).order(ByteOrder.LITTLE_ENDIAN).putInt(12)
+                        body = ByteBuffer.allocate(8 + 12 + 14).order(ByteOrder.LITTLE_ENDIAN).putInt(Protocol.VERSION)
                                 .putShort((short) Protocol.HELLO_AUTH).putShort((short) 2)
                                 .put("\u000bSCRAM-SHA-1\rSCRAM-SHA-256".getBytes(StandardCharsets.US_ASCII)).array();
                         break;

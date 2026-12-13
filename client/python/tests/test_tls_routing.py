@@ -350,7 +350,7 @@ class TestTlsAndClusterRouting(unittest.TestCase):
                                 return
                             body += chunk
                         if op == 1:  # HELLO
-                            send_reply(conn, rid, 0, struct.pack("<IHHB", 15, 0, 1, 13) + b"SCRAM-SHA-256")
+                            send_reply(conn, rid, 0, struct.pack("<IHHB", tsdb_client.PROTOCOL_VERSION, 0, 1, 13) + b"SCRAM-SHA-256")
                         elif op == 48:  # TOPOLOGY
                             owner = real_addr if moved_count[0] > 0 else fake_addr
                             gen = 2 if moved_count[0] > 0 else 1
@@ -441,7 +441,7 @@ class TestTlsAndClusterRouting(unittest.TestCase):
                             return
                         body += c
                     if op == 1:
-                        send_reply(conn, rid, 0, struct.pack("<IHHB", 15, 0, 1, 13) + b"SCRAM-SHA-256")
+                        send_reply(conn, rid, 0, struct.pack("<IHHB", tsdb_client.PROTOCOL_VERSION, 0, 1, 13) + b"SCRAM-SHA-256")
                     elif op == 48:
                         ph = phase[0]
                         if ph == 0:

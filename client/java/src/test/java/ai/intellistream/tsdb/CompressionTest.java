@@ -281,28 +281,33 @@ class CompressionTest {
     @Test
     void plainFramesCarryU64Ids() throws Exception {
         FakeServer f = run(Protocol.VERSION, 0);
-        assertEquals(List.of(HELLO, INSERT, INSERT, VALUES, INSERT), f.ops(), "HELLO once, at connect");
+        assertEquals(List.of(HELLO, VALUES, VALUES, VALUES, VALUES), f.ops(), "HELLO once, at connect");
         ByteBuffer one = f.frames.get(1).payload();
-        assertEquals(16 + 100 * 12, one.limit());
+        assertEquals(32 + 100 * 12, one.limit());
         assertEquals(100, one.getInt(0));
-        assertEquals(0, one.getInt(4));
+        assertEquals(ValueType.FLOAT32.code, one.get(4));
+        assertEquals(Protocol.IDEMP, one.get(5));
         assertEquals(5, one.getLong(8));
-        /* three rows, series per row: 16 + 3 * 12 = 52, padded to 56, then 3 x u64 */
+        assertEquals(1L, one.getLong(16));
+        /* three rows, series per row: 32 + 3 * 12 = 68, padded to 72, then 3 x u64 */
         ByteBuffer many = f.frames.get(2).payload();
-        assertEquals(56 + 24, many.limit());
+        assertEquals(72 + 24, many.limit());
         assertEquals(3, many.getInt(0));
-        assertEquals(0, many.getInt(4));
+        assertEquals(ValueType.FLOAT32.code, many.get(4));
+        assertEquals(Protocol.IDEMP, many.get(5));
         assertEquals(Protocol.MANY_SERIES, many.getLong(8));
-        assertEquals(0, many.getInt(52), "padding");
-        assertEquals(List.of(5L, 6L, 5L), List.of(many.getLong(56), many.getLong(64), many.getLong(72)));
-        /* int64 with a null: the INSERT_VALUES header is n, type, flags, 0, series */
+        assertEquals(2L, many.getLong(16));
+        assertEquals(0, many.getInt(68), "padding");
+        assertEquals(List.of(5L, 6L, 5L), List.of(many.getLong(72), many.getLong(80), many.getLong(88)));
+        /* int64 with a null: the INSERT_VALUES header is n, type, flags, 0, series, then 16B idemp header */
         ByteBuffer v = f.frames.get(3).payload();
         assertEquals(10, v.getInt(0));
         assertEquals(ValueType.INT64.code, v.get(4));
-        assertEquals(Protocol.VALID, v.get(5));
+        assertEquals(Protocol.IDEMP | Protocol.VALID, v.get(5));
         assertEquals(0, v.getShort(6));
         assertEquals(6, v.getLong(8));
-        assertEquals(16 + 10 * 16 + 2, v.limit(), "plain int64 layout");
+        assertEquals(3L, v.getLong(16));
+        assertEquals(32 + 10 * 16 + 2, v.limit(), "plain int64 layout");
     }
 
     @Test
@@ -325,18 +330,18 @@ class CompressionTest {
             assertEquals(wide, values.getLong(8), "level " + level);
             assertEquals(Protocol.MANY_SERIES, valuesMany.getLong(8), "level " + level);
             if (level == 0) { /* the ids follow the padded values, in full */
-                int at = 16 + 4 * 12;
+                int at = 32 + 4 * 12;
                 assertEquals(List.of(big, wide, 7L, wide), List.of(many.getLong(at), many.getLong(at + 8),
                         many.getLong(at + 16), many.getLong(at + 24)));
-                int vat = 16 + 4 * 16;
+                int vat = 32 + 4 * 16;
                 assertEquals(List.of(wide, 0L, big, 1L << 63), List.of(valuesMany.getLong(vat),
                         valuesMany.getLong(vat + 8), valuesMany.getLong(vat + 16), valuesMany.getLong(vat + 24)));
             } else { /* the packed series column is wrapping zigzag deltas, whatever the ids are */
                 ByteBuffer m = valuesMany;
-                byte[] z = new byte[m.limit() - 20];
-                m.get(20, z);
+                byte[] z = new byte[m.limit() - 36];
+                m.get(36, z);
                 assertArrayEquals(PackTest.reshape(clock(4), Column.ofLongs(1, 2, 3, 4),
-                        new long[] {wide, 0, big, 1L << 63}, 0, 4), Zstd.decompress(z, m.getInt(16)));
+                        new long[] {wide, 0, big, 1L << 63}, 0, 4), Zstd.decompress(z, m.getInt(32)));
             }
         }
     }
@@ -344,21 +349,22 @@ class CompressionTest {
     @Test
     void packedFramesByDefault() throws Exception {
         FakeServer v3 = run(Protocol.VERSION, -1);
-        assertEquals(List.of(HELLO, VALUES, VALUES, VALUES, INSERT), v3.ops());
+        assertEquals(List.of(HELLO, VALUES, VALUES, VALUES, VALUES), v3.ops());
         for (int i = 1; i <= 3; i++)
             assertEquals(Protocol.PACKED, v3.frames.get(i).flags() & Protocol.PACKED, "frame " + i);
-        assertEquals(Protocol.PACKED | Protocol.VALID, v3.frames.get(3).flags());
+        assertEquals(Protocol.IDEMP | Protocol.PACKED | Protocol.VALID, v3.frames.get(3).flags());
 
         /* the first frame decodes to exactly what was inserted */
         ByteBuffer p = v3.frames.get(1).payload();
         assertEquals(100, p.getInt(0));
         assertEquals(ValueType.FLOAT32.code, p.get(4));
-        assertEquals(Protocol.PACKED, p.get(5));
+        assertEquals(Protocol.IDEMP | Protocol.PACKED, p.get(5));
         assertEquals(0, p.getShort(6), "reserved bytes are zero");
         assertEquals(5, p.getLong(8));
-        int rawLen = p.getInt(16);
-        byte[] z = new byte[p.limit() - 20];
-        p.get(20, z);
+        assertEquals(1L, p.getLong(16));
+        int rawLen = p.getInt(32);
+        byte[] z = new byte[p.limit() - 36];
+        p.get(36, z);
         byte[] raw = Zstd.decompress(z, rawLen);
         assertEquals(rawLen, raw.length);
         assertArrayEquals(PackTest.reshape(clock(100), Column.ofFloats(readings(100)), null, 0, 100), raw);
@@ -366,17 +372,17 @@ class CompressionTest {
         /* the many-series frame carries the series ids */
         ByteBuffer m = v3.frames.get(2).payload();
         assertEquals(Protocol.MANY_SERIES, m.getLong(8));
-        byte[] mz = new byte[m.limit() - 20];
-        m.get(20, mz);
+        byte[] mz = new byte[m.limit() - 36];
+        m.get(36, mz);
         assertArrayEquals(PackTest.reshape(clock(3), Column.ofFloats(1, 2, 3), new long[] {5, 6, 5}, 0, 3),
-                Zstd.decompress(mz, m.getInt(16)));
+                Zstd.decompress(mz, m.getInt(32)));
     }
 
     @Test
     void levelZeroSendsPlainFrames() throws Exception {
         FakeServer f = run(Protocol.VERSION, 0);
-        assertEquals(List.of(HELLO, INSERT, INSERT, VALUES, INSERT), f.ops(), "HELLO at connect, plain frames");
-        assertEquals(Protocol.VALID, f.frames.get(3).flags());
+        assertEquals(List.of(HELLO, VALUES, VALUES, VALUES, VALUES), f.ops(), "HELLO at connect, plain frames");
+        assertEquals(Protocol.IDEMP | Protocol.VALID, f.frames.get(3).flags());
     }
 
     @Test

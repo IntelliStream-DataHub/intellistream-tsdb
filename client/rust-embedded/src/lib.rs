@@ -260,6 +260,8 @@ pub enum RawValues<'a> {
     Bool(&'a [u8]),
     /// State codes.
     State(&'a [u32]),
+    /// 64-bit persistent counter deltas.
+    Counter(&'a [i64]),
 }
 
 /// One chunk of a raw query of any type ([`Db::query_chunks`]), borrowed from the engine.
@@ -291,6 +293,7 @@ impl ChunkRef<'_> {
             RawValues::Int64(_) => ValueType::Int64,
             RawValues::Bool(_) => ValueType::Bool,
             RawValues::State(_) => ValueType::State,
+            RawValues::Counter(_) => ValueType::Counter,
         }
     }
 
@@ -316,6 +319,7 @@ impl ChunkRef<'_> {
             (Values::Int64(d), RawValues::Int64(s)) => d.extend_from_slice(s),
             (Values::Bool(d), RawValues::Bool(s)) => d.extend(s.iter().map(|&b| b != 0)),
             (Values::State(d), RawValues::State(s)) => d.extend_from_slice(s),
+            (Values::Counter(d), RawValues::Counter(s)) => d.extend_from_slice(s),
             _ => unreachable!("chunk of another type"),
         }
         match (self.has_nulls().then_some(self.valid).flatten(), &mut col.valid) {
@@ -346,6 +350,7 @@ impl<'a> ChunkRef<'a> {
                 sys::TSDB_INT64 => RawValues::Int64(slice(v.values.cast(), n)),
                 sys::TSDB_BOOL => RawValues::Bool(slice(v.values.cast(), n)),
                 sys::TSDB_STATE => RawValues::State(slice(v.values.cast(), n)),
+                sys::TSDB_COUNTER => RawValues::Counter(slice(v.values.cast(), n)),
                 _ => return None,
             };
             let valid = (!v.valid.is_null()).then(|| slice(v.valid, n.div_ceil(8)));
@@ -403,7 +408,7 @@ impl Drop for Db {
 
 /// The `TSDB_ABI_VERSION` this crate was written for. A struct can keep its size while its fields move
 /// (`tsdb_series_result` did when ids became 64 bits), so the engine's number is compared, not sizes.
-const ABI_VERSION: c_int = 7;
+const ABI_VERSION: c_int = 8;
 
 fn check_abi(found: c_int) -> Result<()> {
     if found != ABI_VERSION {
@@ -748,22 +753,35 @@ impl Db {
     }
 
     /// The id of series `name` of type `ty`, created (in volume `path`, or the database
-    /// directory) if it does not exist. An existing series keeps its type: asking for another
-    /// is [`Status::Invalid`].
+    /// directory) if it does not exist. By default (`flags = 0`) duplicate same-millisecond
+    /// timestamps are preserved in insertion order. An existing series keeps its type and flags:
+    /// asking for another is [`Status::Invalid`].
     pub fn series_create(&self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ty, path, 0)
+    }
+
+    /// The id of series `name` of type `ty` with `flags` (`0` or [`tsdb_client::SERIES_UNIQUE_TS`]),
+    /// created (in volume `path`, or the database directory) if it does not exist.
+    pub fn series_create_ex(&self, name: &str, ty: ValueType, path: Option<&str>, flags: u32) -> Result<SeriesId> {
         let name = c_string("series name", name)?;
         let path = path.map(|p| c_string("volume path", p)).transpose()?;
         let mut id = 0;
         check(unsafe {
-            sys::tsdb_series_create(
+            sys::tsdb_series_create_ex(
                 self.p(),
                 name.as_ptr(),
                 ty.code() as c_int,
                 path.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+                flags,
                 &mut id,
             )
         })?;
         Ok(id)
+    }
+
+    /// Convenience wrapper for [`series_create_ex`](Db::series_create_ex) with [`tsdb_client::SERIES_UNIQUE_TS`].
+    pub fn series_create_unique(&self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ty, path, tsdb_client::SERIES_UNIQUE_TS)
     }
 
     /// The value type of series `id`; [`Status::NotFound`] if there is none.
@@ -771,6 +789,48 @@ impl Db {
         let mut ty = 0;
         check(unsafe { sys::tsdb_series_type(self.p(), id, &mut ty) })?;
         u8::try_from(ty).ok().and_then(ValueType::from_code).ok_or(Error::Server(Status::Corrupt))
+    }
+
+    /// The immutable series flags (`TSDB_SERIES_*`) of series `id`; [`Status::NotFound`] if there is none.
+    pub fn series_flags(&self, id: SeriesId) -> Result<u32> {
+        let mut flags = 0;
+        check(unsafe { sys::tsdb_series_flags(self.p(), id, &mut flags) })?;
+        Ok(flags)
+    }
+
+    /// Creates or opens a fast persistent counter series ([`ValueType::Counter`]).
+    pub fn counter_create(&self, name: &str, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ValueType::Counter, path, 0)
+    }
+
+    /// Adds `delta` to counter `series` at timestamp `ts` (ms since the epoch).
+    pub fn counter_add(&self, series: SeriesId, ts: i64, delta: i64) -> Result<()> {
+        check(unsafe { sys::tsdb_counter_add(self.p(), series, ts, delta) })
+    }
+
+    /// Increments counter `series` by `+1` at timestamp `ts` (ms since the epoch).
+    pub fn counter_increment(&self, series: SeriesId, ts: i64) -> Result<()> {
+        self.counter_add(series, ts, 1)
+    }
+
+    /// Adds a batch of `deltas` to counter `series` at timestamps `ts`.
+    pub fn counter_add_batch(&self, series: SeriesId, ts: &[i64], deltas: &[i64]) -> Result<()> {
+        if ts.len() != deltas.len() {
+            return Err(Error::InvalidArgument(format!(
+                "column lengths differ: {} timestamps, {} deltas",
+                ts.len(),
+                deltas.len()
+            )));
+        }
+        check(unsafe { sys::tsdb_counter_add_batch(self.p(), series, ts.as_ptr(), deltas.as_ptr(), ts.len()) })
+    }
+
+    /// Returns the clamped `i64` range total of counter `series` over `range`, or `0` if empty.
+    pub fn counter_total(&self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<i64> {
+        let (start, end) = bounds(&range);
+        let mut total = 0i64;
+        check(unsafe { sys::tsdb_counter_total(self.p(), series, start, end, &mut total) })?;
+        Ok(total)
     }
 
     /// The partition class of the newest rows of series `id`, 0 to 3 (see [`PartInfo::cls`]).
@@ -1434,6 +1494,7 @@ fn c_values(col: &ColumnRef<'_>, ts: &[i64]) -> Result<sys::tsdb_values> {
         ValuesRef::Int64(v) => (sys::TSDB_INT64, v.as_ptr().cast()),
         ValuesRef::Bool(v) => (sys::TSDB_BOOL, v.as_ptr().cast()),
         ValuesRef::State(v) => (sys::TSDB_STATE, v.as_ptr().cast()),
+        ValuesRef::Counter(v) => (sys::TSDB_COUNTER, v.as_ptr().cast()),
         _ => return Err(Error::InvalidArgument("a value type this engine does not know".into())),
     };
     Ok(sys::tsdb_values { type_, values, valid })

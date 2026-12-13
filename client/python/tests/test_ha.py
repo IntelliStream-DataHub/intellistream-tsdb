@@ -69,7 +69,7 @@ class Fake:
                 length, rid, op = struct.unpack("<IIB", hdr)
                 f.read(length - 5)
                 if op == 1:
-                    status, body = 0, struct.pack("<IHH", 13, 0, 0)
+                    status, body = 0, struct.pack("<IHH", tsdb_client.PROTOCOL_VERSION, 0, 0)
                 else:
                     with self.lock:
                         nth = sum(1 for o, _ in self.log if o == op)

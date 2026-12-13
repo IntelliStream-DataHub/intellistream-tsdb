@@ -25,10 +25,10 @@
 use crate::error::{Error, Result};
 
 /// The protocol version this client speaks (`TSDB_PROTOCOL_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 15;
-/// The oldest server version this client talks to (`TSDB_PROTOCOL_MIN`): version 11 widened every series id,
-/// 12 added login; tsdbd refuses a client below 12, as this client refuses such a server.
-pub(crate) const PROTOCOL_MIN: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 16;
+/// The oldest server version this client talks to (`TSDB_PROTOCOL_MIN`): version 16 adds
+/// duplicate-by-default timestamps, TSDB_COUNTER, SERIES_FLAGS, SERIES_LIST and session-seq idempotency.
+pub(crate) const PROTOCOL_MIN: u32 = 16;
 /// HELLO reply flags: the server requires a login (`TSDB_HELLO_AUTH`).
 pub(crate) const HELLO_AUTH: u16 = 1;
 /// The mechanisms this client speaks (`TSDB_SCRAM_SHA256`, `TSDB_SCRAM_SHA256_PLUS`).
@@ -75,6 +75,12 @@ pub(crate) const VALUES_CHUNK_HEADER: usize = 8;
 pub(crate) const VALID: u8 = 1;
 /// Flag: the arrays are packed and zstd compressed (`TSDB_PACKED`, version 3).
 pub(crate) const PACKED: u8 = 2;
+/// Flag: an idempotency header (`u64 seq, u32 attempt, u32 0`) follows the op header (`TSDB_IDEMP`, version 16).
+pub(crate) const IDEMP: u8 = 4;
+/// Bytes of the idempotency header (`TSDB_IDEMP_HEADER`, version 16): `u64 seq, u32 attempt, u32 0`.
+pub(crate) const IDEMP_HEADER: usize = 16;
+/// Max series returned in one SERIES_LIST page (`TSDB_SERIES_LIST_MAX`, version 16).
+pub(crate) const SERIES_LIST_MAX: u32 = 65_536;
 /// Header of a REPLACE_RANGE request: n, type, flags, 0, series, start, end
 /// (`TSDB_REPLACE_HEADER`, version 7).
 pub(crate) const REPLACE_HEADER: usize = 32;
@@ -112,6 +118,7 @@ pub(crate) enum Op {
     Hello = 1,
     Series = 2,
     SeriesName = 3,
+    #[allow(dead_code)]
     Insert = 4,
     QueryRaw = 5,
     Commit = 7,
@@ -152,6 +159,8 @@ pub(crate) enum Op {
     Status = 49,
     SetRetentionAll = 51,
     SetRetentionMulti = 52,
+    SeriesFlags = 53,
+    SeriesList = 54,
 }
 
 /// Builds one request frame in a reusable buffer.

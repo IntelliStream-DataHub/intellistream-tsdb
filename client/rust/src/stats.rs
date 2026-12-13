@@ -92,6 +92,7 @@ impl SeriesStat {
             2 => Some(ValueType::Int64),
             3 => Some(ValueType::Bool),
             4 => Some(ValueType::State),
+            5 => Some(ValueType::Counter),
             _ => return None,
         };
         Some(SeriesStat {

@@ -162,7 +162,7 @@ class HaTest {
                     in.readFully(new byte[len - 5]);
                     Reply r;
                     if (op == 1) {
-                        r = new Reply(0, buf(8).putInt(13).putInt(0).array());
+                        r = new Reply(0, buf(8).putInt(Protocol.VERSION).putInt(0).array());
                     } else {
                         Req req;
                         synchronized (log) {

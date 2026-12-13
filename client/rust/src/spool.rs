@@ -4,8 +4,17 @@
 //! [`Spool`] accepts writes without blocking on the network, buffering them in a bounded in-memory ring
 //! and spilling in FIFO order to a CRC32C-framed, ZSTD-compressed local disk spool directory (`spool_dir`).
 //! A background drainer thread connects to `nodes`, resolves series names on every fresh connection
-//! (never relying on stale session state), and drains queued writes in order (safe under tsdb's
-//! last-write-wins semantics).
+//! (never relying on stale session state), and drains queued writes in order.
+//!
+//! # Semantics
+//!
+//! - Series created automatically by the drainer use default flags (`0`, allowing duplicate same-ms
+//!   timestamps). Create series with [`SERIES_UNIQUE_TS`](crate::SERIES_UNIQUE_TS) ahead of time if
+//!   unique timestamps are required.
+//! - Each drainer reconnect opens a fresh session and allocates a new write sequence number, so
+//!   delivery across an ambiguous disconnect is at-least-once (safe for last-write-wins overwrites;
+//!   avoid spooling additive [`ValueType::Counter`](crate::ValueType::Counter) deltas if exact-once
+//!   counting across disconnects is required).
 //!
 //! The on-disk format (uncompressed, `FLAG_PACKED` single-series, and `FLAG_BATCH` multi-series spill
 //! frames with delta-of-delta timestamps, XOR/delta byte-plane values, and ZSTD) is identical across the
@@ -337,7 +346,7 @@ fn reshape_from_le(n: usize, vt: ValueType, ts: &[i64], vals_le: &[u8], valid: O
                 }
             }
         }
-        ValueType::Int64 => {
+        ValueType::Int64 | ValueType::Counter => {
             let mut prev = 0u64;
             for i in 0..n {
                 let x = u64::from_le_bytes(vals_le[i * 8..i * 8 + 8].try_into().unwrap());
@@ -416,7 +425,7 @@ fn unshape_to_le(
                 vals[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
             }
         }
-        ValueType::Int64 => {
+        ValueType::Int64 | ValueType::Counter => {
             let mut prev = 0u64;
             for i in 0..n {
                 let mut b = [0u8; 8];
@@ -2229,6 +2238,14 @@ impl Spool {
         self.write_values_at(series, None, ts, values)
     }
 
+    /// Enqueues counter deltas ([`ValueType::Counter`]) for `series` in the default volume.
+    pub fn write_counter(&self, series: &str, ts: &[i64], deltas: &[i64]) -> Result<()> {
+        if deltas.contains(&i64::MIN) {
+            return Err(Error::InvalidArgument("counter delta cannot be i64::MIN (reserved for null)".into()));
+        }
+        self.write_values_at(series, None, ts, ColumnRef::counters(deltas))
+    }
+
     /// Enqueues typed samples for `series` in volume `path` (`None` for the default volume).
     pub fn write_values_at(&self, series: &str, path: Option<&str>, ts: &[i64], values: ColumnRef<'_>) -> Result<()> {
         if series.is_empty() || series.len() > 65_535 || series.as_bytes().contains(&0) {
@@ -2473,7 +2490,7 @@ mod tests {
                         vals.extend_from_slice(&x.to_le_bytes());
                     }
                 }
-                ValueType::Int64 => {
+                ValueType::Int64 | ValueType::Counter => {
                     for x in [i64::MIN, -1, 0, 1, i64::MAX] {
                         vals.extend_from_slice(&x.to_le_bytes());
                     }

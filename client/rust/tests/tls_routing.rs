@@ -540,7 +540,7 @@ fn handle_vol_mock(sock: &mut TcpStream, own_vol: u16, addr_a: &str, addr_b: &st
         match op {
             1 => {
                 let mut p = Vec::new();
-                p.extend_from_slice(&15u32.to_le_bytes());
+                p.extend_from_slice(&tsdb_client::PROTOCOL_VERSION.to_le_bytes());
                 p.extend_from_slice(&0u16.to_le_bytes());
                 p.extend_from_slice(&1u16.to_le_bytes());
                 p.push(13);
@@ -706,7 +706,7 @@ fn handle_fake_node(sock: &mut TcpStream, vol: u16, fake_addr: &str, real_addr: 
             1 => {
                 // HELLO: v15, flags=0, n=1, "SCRAM-SHA-256"
                 let mut p = Vec::new();
-                p.extend_from_slice(&15u32.to_le_bytes());
+                p.extend_from_slice(&tsdb_client::PROTOCOL_VERSION.to_le_bytes());
                 p.extend_from_slice(&0u16.to_le_bytes());
                 p.extend_from_slice(&1u16.to_le_bytes());
                 p.push(13);
@@ -821,7 +821,7 @@ fn cluster_topology_hash_generation_and_reconnect_policy() {
                             match op {
                                 1 => {
                                     let mut p = Vec::new();
-                                    p.extend_from_slice(&15u32.to_le_bytes());
+                                    p.extend_from_slice(&tsdb_client::PROTOCOL_VERSION.to_le_bytes());
                                     p.extend_from_slice(&0u16.to_le_bytes());
                                     p.extend_from_slice(&1u16.to_le_bytes());
                                     p.push(13);
@@ -940,7 +940,7 @@ fn cluster_topology_hash_generation_and_reconnect_policy() {
                             match op {
                                 1 => {
                                     let mut p = Vec::new();
-                                    p.extend_from_slice(&15u32.to_le_bytes());
+                                    p.extend_from_slice(&tsdb_client::PROTOCOL_VERSION.to_le_bytes());
                                     p.extend_from_slice(&0u16.to_le_bytes());
                                     p.extend_from_slice(&1u16.to_le_bytes());
                                     p.push(13);
@@ -1033,7 +1033,7 @@ fn streaming_multi_batch_never_redelivers_on_disconnect() {
                             }
                             if op == 1 {
                                 let mut p = Vec::new();
-                                p.extend_from_slice(&15u32.to_le_bytes());
+                                p.extend_from_slice(&tsdb_client::PROTOCOL_VERSION.to_le_bytes());
                                 p.extend_from_slice(&0u16.to_le_bytes());
                                 p.extend_from_slice(&1u16.to_le_bytes());
                                 p.push(13);

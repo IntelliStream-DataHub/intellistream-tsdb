@@ -299,7 +299,7 @@ final class Native {
      * incompatible change of a struct's layout or a function's signature, which the size check misses
      * (tsdb_series_result kept its size when its series id became 64 bits and its fields moved).
      */
-    static final int ABI_VERSION = 7;
+    static final int ABI_VERSION = 8;
 
     /** Where the library was loaded from, for {@link EmbeddedDb#librarySource()}. */
     static final String SOURCE;
@@ -453,7 +453,10 @@ final class Native {
     static final MethodHandle SERIES_AT = fn("tsdb_series_at", i(PTR, PTR, PTR, PTR));
     static final MethodHandle SERIES_LOOKUP = fn("tsdb_series_lookup", i(PTR, PTR, PTR));
     static final MethodHandle SERIES_CREATE = fn("tsdb_series_create", i(PTR, PTR, JAVA_INT, PTR, PTR));
+    static final MethodHandle SERIES_CREATE_EX = fn("tsdb_series_create_ex",
+            i(PTR, PTR, JAVA_INT, PTR, JAVA_INT, PTR));
     static final MethodHandle SERIES_TYPE = fn("tsdb_series_type", i(PTR, JAVA_LONG, PTR));
+    static final MethodHandle SERIES_FLAGS = fn("tsdb_series_flags", i(PTR, JAVA_LONG, PTR));
     static final MethodHandle SERIES_CLASS = fn("tsdb_series_class", i(PTR, JAVA_LONG, PTR));
     static final MethodHandle SERIES_COUNT = fn("tsdb_series_count", FunctionDescriptor.of(JAVA_LONG, PTR));
     static final MethodHandle SERIES_FOREACH = fn("tsdb_series_foreach", i(PTR, PTR, PTR));
@@ -467,6 +470,11 @@ final class Native {
     static final MethodHandle INSERT_VALUES = fn("tsdb_insert_values", i(PTR, PTR, PTR, PTR, SIZE_T));
     static final MethodHandle INSERT_SERIES_VALUES = fn("tsdb_insert_series_values",
             i(PTR, JAVA_LONG, PTR, PTR, SIZE_T));
+    static final MethodHandle COUNTER_ADD = fn("tsdb_counter_add", i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG));
+    static final MethodHandle COUNTER_ADD_BATCH = fn("tsdb_counter_add_batch",
+            i(PTR, JAVA_LONG, PTR, PTR, SIZE_T));
+    static final MethodHandle COUNTER_TOTAL = fn("tsdb_counter_total",
+            i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR));
     static final MethodHandle STATE = fn("tsdb_state", i(PTR, JAVA_LONG, PTR, PTR));
     static final MethodHandle STATE_LOOKUP = fn("tsdb_state_lookup", i(PTR, JAVA_LONG, PTR, PTR));
     static final MethodHandle STATE_NAME = fn("tsdb_state_name", FunctionDescriptor.of(PTR, PTR, JAVA_LONG, JAVA_INT));

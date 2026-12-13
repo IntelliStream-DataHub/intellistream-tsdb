@@ -47,7 +47,7 @@ pub type tsdb_sid = u64;
 
 /// Raised with every incompatible change of a public struct's layout or of a function's signature;
 /// bindings refuse a library whose [`tsdb_abi_version`] differs.
-pub const TSDB_ABI_VERSION: c_int = 7;
+pub const TSDB_ABI_VERSION: c_int = 8;
 
 pub const TSDB_TS_MIN: i64 = i64::MIN;
 pub const TSDB_TS_MAX: i64 = i64::MAX;
@@ -109,9 +109,13 @@ pub const TSDB_FLOAT64: tsdb_type = 1;
 pub const TSDB_INT64: tsdb_type = 2;
 pub const TSDB_BOOL: tsdb_type = 3;
 pub const TSDB_STATE: tsdb_type = 4;
+pub const TSDB_COUNTER: tsdb_type = 5;
 
-/// A column: `values` points at `f32`, `f64`, `i64`, `u8` (bool: 0 or 1) or `u32` (state codes)
-/// by `type_`; `valid` is a bitmap (bit i, LSB first, set when value i is known) or null.
+/// Series creation flag: enforce unique timestamps (last-write-wins).
+pub const TSDB_SERIES_UNIQUE_TS: u32 = 1 << 0;
+
+/// A column: `values` points at `f32`, `f64`, `i64` (int64 or counter deltas), `u8` (bool: 0 or 1) or
+/// `u32` (state codes) by `type_`; `valid` is a bitmap (bit i, LSB first, set when value i is known) or null.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct tsdb_values {
@@ -292,7 +296,16 @@ unsafe extern "C" {
         path: *const c_char,
         id: *mut tsdb_sid,
     ) -> c_int;
+    pub fn tsdb_series_create_ex(
+        db: *mut tsdb,
+        name: *const c_char,
+        type_: tsdb_type,
+        path: *const c_char,
+        flags: u32,
+        id: *mut tsdb_sid,
+    ) -> c_int;
     pub fn tsdb_series_type(db: *mut tsdb, id: tsdb_sid, type_: *mut tsdb_type) -> c_int;
+    pub fn tsdb_series_flags(db: *mut tsdb, id: tsdb_sid, flags: *mut u32) -> c_int;
     pub fn tsdb_series_class(db: *mut tsdb, series: tsdb_sid, cls: *mut c_int) -> c_int;
     pub fn tsdb_series_count(db: *mut tsdb) -> u64;
     /// Calls `fn_` once for every series; stops at the first non-zero return and returns it.
@@ -321,6 +334,21 @@ unsafe extern "C" {
         ts: *const i64,
         values: *const tsdb_values,
         n: usize,
+    ) -> c_int;
+    pub fn tsdb_counter_add(db: *mut tsdb, series: tsdb_sid, ts: i64, delta: i64) -> c_int;
+    pub fn tsdb_counter_add_batch(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        ts: *const i64,
+        deltas: *const i64,
+        n: usize,
+    ) -> c_int;
+    pub fn tsdb_counter_total(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        start: i64,
+        end: i64,
+        total: *mut i64,
     ) -> c_int;
 
     pub fn tsdb_state(db: *mut tsdb, series: tsdb_sid, name: *const c_char, code: *mut u32) -> c_int;

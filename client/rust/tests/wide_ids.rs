@@ -72,7 +72,10 @@ fn requests(level: i32, f: impl FnOnce(&mut Client)) -> Seen {
     f(&mut c);
     drop(c);
     let (hello, seen) = h.join().unwrap();
-    assert_eq!(hello, Some(15u32.to_le_bytes().to_vec()));
+    let hello = hello.expect("HELLO payload");
+    assert_eq!(hello.len(), 20);
+    assert_eq!(&hello[..4], &tsdb_client::PROTOCOL_VERSION.to_le_bytes());
+    assert_ne!(&hello[4..20], &[0u8; 16]);
     seen
 }
 
@@ -85,31 +88,33 @@ fn u32_at(p: &[u8], at: usize) -> u32 {
 }
 
 #[test]
-fn a_server_older_than_12_is_refused_at_connect() {
-    for version in [11, 10, 7, 3, 1, 0] {
+fn a_server_older_than_16_is_refused_at_connect() {
+    for version in [15, 12, 11, 10, 7, 3, 1, 0] {
         let (addr, h) = fake_server(version);
         let Err(e) = Client::connect(addr) else { panic!("protocol {version} must be refused") };
-        let want = format!("tsdbd speaks protocol {version}; this client needs 12: upgrade the server");
+        let want = format!("tsdbd speaks protocol {version}; this client needs 16: upgrade the server");
         assert!(matches!(&e, Error::Protocol(m) if *m == want), "{e:?}");
         assert!(e.to_string().contains(&want));
         assert_eq!(e.code(), -3);
         let (hello, seen) = h.join().unwrap();
-        assert_eq!(hello, Some(15u32.to_le_bytes().to_vec())); // the client said 15
+        let hello = hello.expect("HELLO payload");
+        assert_eq!(hello.len(), 20);
+        assert_eq!(&hello[..4], &16u32.to_le_bytes()); // the client said 16 + 16-byte session
         assert!(seen.is_empty(), "nothing but HELLO was sent");
     }
     // a newer server is fine: the client speaks what it knows
-    let (addr, h) = fake_server(15);
+    let (addr, h) = fake_server(16);
     let mut c = Client::connect(addr).unwrap();
-    assert_eq!(c.protocol_version().unwrap(), 15);
+    assert_eq!(c.protocol_version().unwrap(), 16);
     drop(c);
     h.join().unwrap();
 }
 
 #[test]
-fn a_server_older_than_12_is_refused_for_a_stream_too() {
-    let (addr, h) = fake_server(11);
+fn a_server_older_than_16_is_refused_for_a_stream_too() {
+    let (addr, h) = fake_server(15);
     let s = TcpStream::connect(addr).unwrap();
-    assert!(matches!(Client::from_stream(s), Err(Error::Protocol(m)) if m.contains("needs 12")));
+    assert!(matches!(Client::from_stream(s), Err(Error::Protocol(m)) if m.contains("needs 16")));
     h.join().unwrap();
 }
 
@@ -135,31 +140,37 @@ fn plain_inserts_carry_the_whole_id() {
         let valid: Bitmap = [true, false].into_iter().collect();
         c.insert_values(&[B, A], &[10, 20], ColumnRef::from(&[1i64, 2][..]).with_validity(&valid)).unwrap();
     });
-    assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [4, 4, 14, 14]);
+    assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [14, 14, 14, 14]);
 
     let p = &seen[0].1;
-    assert_eq!(p.len(), 16 + 2 * 8 + 2 * 4);
-    assert_eq!((u32_at(p, 0), u32_at(p, 4), u64_at(p, 8)), (2, 0, A));
-    assert_eq!(i64::from_le_bytes(p[16..24].try_into().unwrap()), 10);
+    assert_eq!(p.len(), 32 + 2 * 8 + 2 * 4);
+    assert_eq!(&p[..8], &[2, 0, 0, 0, ValueType::Float32.code(), 4, 0, 0]); // n, type, IDEMP, 0
+    assert_eq!(u64_at(p, 8), A);
+    assert_eq!(u64_at(p, 16), 1); // seq 1
+    assert_eq!(i64::from_le_bytes(p[32..40].try_into().unwrap()), 10);
 
     let p = &seen[1].1;
-    assert_eq!(p.len(), 16 + 3 * 8 + 3 * 4 + 4 + 3 * 8); // 4 bytes of padding
-    assert_eq!((u32_at(p, 0), u32_at(p, 4), u64_at(p, 8)), (3, 0, MANY));
-    assert_eq!(&p[52..56], &[0; 4]);
-    assert_eq!([u64_at(p, 56), u64_at(p, 64), u64_at(p, 72)], [A, B, A]);
+    assert_eq!(p.len(), 32 + 3 * 8 + 3 * 4 + 4 + 3 * 8); // 4 bytes of padding
+    assert_eq!(&p[..8], &[3, 0, 0, 0, ValueType::Float32.code(), 4, 0, 0]);
+    assert_eq!(u64_at(p, 8), MANY);
+    assert_eq!(u64_at(p, 16), 2); // seq 2
+    assert_eq!(&p[68..72], &[0; 4]);
+    assert_eq!([u64_at(p, 72), u64_at(p, 80), u64_at(p, 88)], [A, B, A]);
 
     let p = &seen[2].1;
-    assert_eq!(p.len(), 16 + 2 * 8 + 2 * 8);
-    assert_eq!(&p[..8], &[2, 0, 0, 0, ValueType::Int64.code(), 0, 0, 0]); // n, type, flags, 0
+    assert_eq!(p.len(), 32 + 2 * 8 + 2 * 8);
+    assert_eq!(&p[..8], &[2, 0, 0, 0, ValueType::Int64.code(), 4, 0, 0]); // n, type, IDEMP, 0
     assert_eq!(u64_at(p, 8), A);
+    assert_eq!(u64_at(p, 16), 3); // seq 3
 
     let p = &seen[3].1;
-    assert_eq!(p.len(), 16 + 16 + 16 + 1 + 7 + 2 * 8); // header, ts, values, bitmap, padding, ids
-    assert_eq!(&p[..8], &[2, 0, 0, 0, ValueType::Int64.code(), 1, 0, 0]); // flags: VALID
+    assert_eq!(p.len(), 32 + 16 + 16 + 1 + 7 + 2 * 8); // header+idemp, ts, values, bitmap, padding, ids
+    assert_eq!(&p[..8], &[2, 0, 0, 0, ValueType::Int64.code(), 5, 0, 0]); // flags: IDEMP | VALID
     assert_eq!(u64_at(p, 8), MANY);
-    assert_eq!(p[48], 0b01);
-    assert_eq!(&p[49..56], &[0; 7]);
-    assert_eq!([u64_at(p, 56), u64_at(p, 64)], [B, A]);
+    assert_eq!(u64_at(p, 16), 4); // seq 4
+    assert_eq!(p[64], 0b01);
+    assert_eq!(&p[65..72], &[0; 7]);
+    assert_eq!([u64_at(p, 72), u64_at(p, 80)], [B, A]);
 }
 
 /// The reverse of the packer's series column, written independently of it: LEB128 varints, zigzag, wrapping sum.
@@ -193,10 +204,11 @@ fn packed_ids_are_wrapping_64_bit_deltas() {
     let seen = requests(1, |c| c.insert_values(&ids, &ts, ColumnRef::from(&vals[..])).unwrap());
     assert_eq!(seen.len(), 1);
     let p = &seen[0].1;
-    assert_eq!(&p[..8], &[n as u8, 0, 0, 0, ValueType::Int64.code(), 2, 0, 0]); // PACKED
+    assert_eq!(&p[..8], &[n as u8, 0, 0, 0, ValueType::Int64.code(), 6, 0, 0]); // IDEMP | PACKED
     assert_eq!(u64_at(p, 8), MANY);
-    let raw_len = u32_at(p, 16) as usize;
-    let raw = zstd::bulk::decompress(&p[20..], raw_len).unwrap();
+    assert_eq!(u64_at(p, 16), 1); // seq 1
+    let raw_len = u32_at(p, 32) as usize;
+    let raw = zstd::bulk::decompress(&p[36..], raw_len).unwrap();
     assert!(raw_len <= n * (10 + 8) + n * 10, "the bound the server checks");
     // timestamps: n deltas of 1 (zigzag 2), then the 8 byte planes of the values, then the ids
     let col = &raw[n + n * 8..];
@@ -209,7 +221,7 @@ fn packed_ids_are_wrapping_64_bit_deltas() {
     // a single id jump from 0 to u64::MAX - 1 is a delta of -2
     let seen = requests(1, |c| c.insert_values(&[MANY - 1, 0], &[1, 2], ColumnRef::from(&[0i64, 0][..])).unwrap());
     let p = &seen[0].1;
-    let raw = zstd::bulk::decompress(&p[20..], u32_at(p, 16) as usize).unwrap();
+    let raw = zstd::bulk::decompress(&p[36..], u32_at(p, 32) as usize).unwrap();
     assert_eq!(&raw[2 + 16..], &[0x03, 0x04]);
 }
 
@@ -236,14 +248,14 @@ fn lookups_deletes_and_states_carry_the_whole_id() {
     assert_eq!((u64_at(p(3), 0), p(3)[8], p(3)[9]), (B, 1, 1));
     assert_eq!((u64_at(p(4), 0), p(4)[8]), (B, 0));
     assert_eq!((u64_at(p(5), 0), u32_at(p(5), 8), p(5).len()), (A, 3, 12)); // STATE_NAME
-    assert_eq!(p(6).len(), 24); // DELETE_RANGE: series, start, end
-    assert_eq!((u64_at(p(6), 0), u64_at(p(6), 8), u64_at(p(6), 16)), (A, 5, 9));
+    assert_eq!(p(6).len(), 40); // DELETE_RANGE: series, start, end + idemp header
+    assert_eq!((u64_at(p(6), 0), u64_at(p(6), 8), u64_at(p(6), 16), u64_at(p(6), 24)), (A, 5, 9, 1));
     assert_eq!(p(7).len(), 16); // SET_RETENTION: series, limit
     assert_eq!((u64_at(p(7), 0), u64_at(p(7), 8)), (B, 1000));
-    let r = p(8); // REPLACE_RANGE: 32 byte header, ts, values
-    assert_eq!(r.len(), 32 + 8 + 8);
-    assert_eq!(&r[..8], &[1, 0, 0, 0, ValueType::Int64.code(), 0, 0, 0]);
-    assert_eq!((u64_at(r, 8), u64_at(r, 16), u64_at(r, 24)), (A, 5, 9));
+    let r = p(8); // REPLACE_RANGE: 32 byte header, 16 byte idemp header, ts, values
+    assert_eq!(r.len(), 32 + 16 + 8 + 8);
+    assert_eq!(&r[..8], &[1, 0, 0, 0, ValueType::Int64.code(), 4, 0, 0]);
+    assert_eq!((u64_at(r, 8), u64_at(r, 16), u64_at(r, 24), u64_at(r, 32)), (A, 5, 9, 2));
 }
 
 #[test]

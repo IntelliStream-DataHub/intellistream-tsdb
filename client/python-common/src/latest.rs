@@ -157,6 +157,7 @@ pub fn value_to_py(py: Python<'_>, v: LatestValue) -> PyResult<Py<PyAny>> {
         LatestValue::Int64(x) => x.into_pyobject(py)?.into_any().unbind(),
         LatestValue::Bool(x) => x.into_pyobject(py)?.to_owned().into_any().unbind(),
         LatestValue::State(x) => x.into_pyobject(py)?.into_any().unbind(),
+        LatestValue::Counter(x) => x.into_pyobject(py)?.into_any().unbind(),
     })
 }
 

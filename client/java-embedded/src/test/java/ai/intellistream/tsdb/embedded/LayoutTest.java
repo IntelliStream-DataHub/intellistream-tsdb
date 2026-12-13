@@ -106,7 +106,7 @@ class LayoutTest {
         assertEquals((long) Native.ABI_VERSION, c.get("abi.VERSION"), "TSDB_ABI_VERSION: the binding is out of date");
         assertEquals(0L, c.get("order.ASC"));
         assertEquals(1L, c.get("order.DESC"));
-        assertEquals(5, c.keySet().stream().filter(k -> k.startsWith("type.")).count(), "a C type Java lacks");
+        assertEquals(6, c.keySet().stream().filter(k -> k.startsWith("type.")).count(), "a C type Java lacks");
         assertEquals(8, c.keySet().stream().filter(k -> k.startsWith("unit.")).count(), "a C unit Java lacks");
         for (int i = 0; i < Native.ALL_STRUCTS.length; i++)
             assertEquals(c.get("kind." + Native.ALL_STRUCTS[i].name().orElseThrow()), (long) i,

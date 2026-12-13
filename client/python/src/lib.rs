@@ -279,6 +279,24 @@ fn retry_budget(retry: f64) -> PyResult<Option<Duration>> {
     seconds(Some(retry)).map_err(|_| PyValueError::new_err("retry must be a positive number of seconds, or 0 for none"))
 }
 
+/// A SERIES_LIST page as Python data: dict with `series` (list of dicts) and `next_cursor`.
+pub(crate) fn series_list_dict<'py>(py: Python<'py>, page: &tc::SeriesListPage) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let items = PyList::empty(py);
+    for s in &page.series {
+        let e = PyDict::new(py);
+        e.set_item("id", s.id)?;
+        e.set_item("value_type", s.value_type.name())?;
+        e.set_item("flags", s.flags)?;
+        e.set_item("unique_ts", s.unique_ts())?;
+        e.set_item("name", &s.name)?;
+        items.append(e)?;
+    }
+    d.set_item("series", items)?;
+    d.set_item("next_cursor", page.next_cursor)?;
+    Ok(d)
+}
+
 /// A topology as Python data: dicts of plain values.
 fn topology_dict<'py>(py: Python<'py>, t: &tc::Topology) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -797,30 +815,109 @@ impl Client {
     ///
     /// Args:
     ///     name: The series name.
-    ///     value_type: "float32", "float64", "int64", "bool" or "state".
+    ///     value_type: "float32", "float64", "int64", "bool", "state" or "counter".
     ///     path: A volume on the server for the new series, one the operator
     ///         added (`tsdb <dir> volume add`; else ERR_NOTFOUND); None
     ///         means the database directory.
+    ///     unique_ts: If True, enforce unique timestamps (last-write-wins).
+    ///         Default False allows duplicate same-millisecond timestamps preserved
+    ///         in insertion order. Rejected for "counter" series.
     ///
     /// Raises:
-    ///     TsdbError: ERR_INVALID if the series exists with another type.
+    ///     TsdbError: ERR_INVALID if the series exists with another type or flags.
     ///     ValueError: Unknown value_type.
-    #[pyo3(signature = (name, value_type = "float32", path = None))]
-    fn series_create(&self, py: Python<'_>, name: &str, value_type: &str, path: Option<&str>) -> PyResult<u64> {
+    #[pyo3(signature = (name, value_type = "float32", path = None, unique_ts = false))]
+    fn series_create(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
         let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
         self.with_inner(py, |i| {
-            let id = i.conn()?.series_create(name, ty, path)?;
+            let id = i.conn()?.series_create_ex(name, ty, path, flags)?;
             i.types.insert(id, ty);
             Ok(id)
         })
     }
 
-    /// Returns the value type of a series: "float32", "float64", "int64", "bool" or "state".
+    /// Returns the value type of a series: "float32", "float64", "int64", "bool", "state" or "counter".
     ///
     /// Raises:
     ///     TsdbError: ERR_NOTFOUND if there is no such series.
     fn series_type(&self, py: Python<'_>, id: u64) -> PyResult<&'static str> {
         self.with_inner(py, |i| i.series_type(id)).map(ValueType::name)
+    }
+
+    /// Returns the immutable series flags bitmask (see SERIES_UNIQUE_TS).
+    ///
+    /// Raises:
+    ///     TsdbError: ERR_NOTFOUND if there is no such series.
+    fn series_flags(&self, py: Python<'_>, id: u64) -> PyResult<u32> {
+        self.with(py, |c| c.series_flags(id))
+    }
+
+    /// Lists series matching `prefix` visible to the caller, in ascending (volume, local_id) order.
+    ///
+    /// Returns a dict `{"series": [{"id", "value_type", "flags", "unique_ts", "name"}, ...], "next_cursor": int}`.
+    #[pyo3(signature = (prefix = "", limit = 0, cursor = 0))]
+    fn series_list<'py>(
+        &self,
+        py: Python<'py>,
+        prefix: &str,
+        limit: u32,
+        cursor: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let page = self.with(py, |c| c.series_list(prefix, limit, cursor))?;
+        series_list_dict(py, &page)
+    }
+
+    /// Creates or opens a fast persistent counter series ("counter").
+    #[pyo3(signature = (name, path = None))]
+    fn counter_create(&self, py: Python<'_>, name: &str, path: Option<&str>) -> PyResult<u64> {
+        self.with_inner(py, |i| {
+            let id = i.conn()?.counter_create(name, path)?;
+            i.types.insert(id, ValueType::Counter);
+            Ok(id)
+        })
+    }
+
+    /// Adds `delta` (default 1) to counter `series` at timestamp `ts` (ms since the epoch).
+    #[pyo3(signature = (series, ts, delta = 1))]
+    fn counter_add(&self, py: Python<'_>, series: u64, ts: i64, delta: i64) -> PyResult<()> {
+        self.with(py, |c| c.counter_add(series, ts, delta))
+    }
+
+    /// Increments counter `series` by +1 at timestamp `ts` (ms since the epoch).
+    fn counter_increment(&self, py: Python<'_>, series: u64, ts: i64) -> PyResult<()> {
+        self.with(py, |c| c.counter_increment(series, ts))
+    }
+
+    /// Adds a batch of `deltas` to counter `series` at timestamps `ts`.
+    #[pyo3(signature = (series, ts, deltas, *, wait = true))]
+    fn counter_add_batch(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        ts: &Bound<'_, PyAny>,
+        deltas: &Bound<'_, PyAny>,
+        wait: bool,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let deltas = ts_column(deltas)?;
+        self.with(py, |c| {
+            let (ts, deltas) = (ts.snap(), deltas.snap());
+            if wait { c.counter_add_batch(series, &ts, &deltas) } else { c.counter_add_batch_async(series, &ts, &deltas) }
+        })
+    }
+
+    /// Returns the clamped int64 range total of counter `series` in `[start, end)`, or 0 if empty.
+    #[pyo3(signature = (series, start = None, end = None))]
+    fn counter_total(&self, py: Python<'_>, series: u64, start: Option<i64>, end: Option<i64>) -> PyResult<i64> {
+        self.with(py, |c| c.counter_total(series, range(start, end)))
     }
 
     /// Returns the name of a series.
@@ -2300,6 +2397,7 @@ fn tsdb_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PROTOCOL_VERSION", tc::PROTOCOL_VERSION)?;
     m.add("DEFAULT_COMPRESSION", tc::DEFAULT_COMPRESSION)?;
     m.add("WHY_LOST", tc::WHY_LOST)?;
+    m.add("SERIES_UNIQUE_TS", tc::SERIES_UNIQUE_TS)?;
     m.add("VALUE_TYPES", ValueType::ALL.map(ValueType::name).to_vec())?;
     for (name, s) in [
         ("ERR_IO", tc::Status::Io),

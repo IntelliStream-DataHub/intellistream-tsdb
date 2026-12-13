@@ -277,7 +277,7 @@ fn an_unknown_selector_kind_is_kept() {
             let mut payload = vec![0; u32::from_le_bytes(h[0..4].try_into().unwrap()) as usize - 5];
             s.read_exact(&mut payload).unwrap();
             let body: Vec<u8> = match h[8] {
-                1 => [12u32.to_le_bytes(), [0; 4]].concat(),
+                1 => [tsdb_client::PROTOCOL_VERSION.to_le_bytes(), [0; 4]].concat(),
                 31 => user.clone(),
                 38 => [&[1u8, 1, 0, 0, 0][..], &user].concat(), // the last chunk, one user
                 _ => Vec::new(),

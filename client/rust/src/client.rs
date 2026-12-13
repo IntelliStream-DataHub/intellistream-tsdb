@@ -29,13 +29,14 @@ use crate::keepalive::{self, KeepAlive};
 use crate::pack;
 use crate::protocol::extend_i64s;
 use crate::protocol::{
-    BUCKET_ROW, Cursor, FrameBuf, HELLO_AUTH, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED, PROTOCOL_MIN,
-    PROTOCOL_VERSION, REPLACE_HEADER, REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SPREAD, SPREAD_ROW, TWA_HEADER,
-    TWA_ROW, USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
+    BUCKET_ROW, Cursor, FrameBuf, HELLO_AUTH, IDEMP, IDEMP_HEADER, MANY_SERIES, MAX_FRAME, MULTI_PREFIX, Op, PACKED,
+    PROTOCOL_MIN, PROTOCOL_VERSION, REPLACE_HEADER, REPLY_HEADER, SCRAM_SHA256, SCRAM_SHA256_PLUS, SERIES_LIST_MAX,
+    SPREAD, SPREAD_ROW, TWA_HEADER, TWA_ROW, USER_SUPERUSER, VALID, VALUES_CHUNK_HEADER,
 };
 use crate::tls::{self, ReconnectOptions, TlsOptions, Transport};
 use crate::types::{
-    Bucket, Group, Order, Points, QueryOpts, QueryStats, Rows, SpreadBucket, Stats, TwaBucket, TwaOpts,
+    Bucket, Group, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS, SeriesInfo, SeriesListPage,
+    SpreadBucket, Stats, TwaBucket, TwaOpts,
 };
 use crate::value::{Bitmap, Column, ColumnRef, Native, Value, ValueType};
 
@@ -43,16 +44,13 @@ mod latest;
 mod multi;
 mod stats;
 
-/// Rows per INSERT frame: 8M rows of the many-series layout make 128 MiB,
-/// half of the largest frame the server accepts.
-const INSERT_FRAME_ROWS: usize = 8 << 20;
 /// Rows per INSERT_VALUES frame: 6M rows of the widest layout (8 + 8 bytes,
 /// a bit, 4 bytes of series) make about 115 MiB. A multiple of 8, so every
 /// frame's part of the validity bitmap starts on a byte.
 const INSERT_VALUE_ROWS: usize = 6 << 20;
-/// Unacknowledged inserts allowed in flight. Their replies (13 bytes each)
-/// then always fit in the socket buffers, so neither side can block the other.
-const MAX_PIPELINE: usize = 1024;
+/// Unacknowledged inserts allowed in flight. Bounded to 64 so every pipelined write stays inside
+/// the server's 64-sequence per-session deduplication sliding window (protocol 16).
+const MAX_PIPELINE: usize = 64;
 const READ_BUF: usize = 1 << 20;
 
 /// The zstd level a new client compresses inserts with, as the C client.
@@ -149,6 +147,10 @@ pub struct Client {
     /// Count of pipelined inserts whose outcome became unknown when an auto-reconnect replaced a broken socket.
     /// Reported on the next `wait()` until an explicit `reconnect()` resets it.
     unacked_lost: usize,
+    /// Protocol 16: non-zero client session id sent in HELLO and preserved across reconnects/failovers.
+    session: [u8; 16],
+    /// Protocol 16: monotonic per-session write sequence number (starts at 1).
+    next_seq: u64,
 }
 
 /// A request kept for a resend.
@@ -158,7 +160,8 @@ struct Kept {
 }
 
 /// Requests in flight (with their frames kept) before the next insert collects acknowledgements, and their bytes.
-const KEEP_FRAMES: usize = 1024;
+/// Bounded to [`MAX_PIPELINE`] (64) so a retry never resends outside the server's 64-sequence dedup window.
+const KEEP_FRAMES: usize = MAX_PIPELINE;
 const KEEP_BYTES: usize = 128 << 20;
 
 impl fmt::Debug for Client {
@@ -454,13 +457,21 @@ impl Client {
     /// [`Error::InvalidArgument`] if `addr` is not a valid `host[:port]` string; otherwise as
     /// [`connect_opts`](Client::connect_opts).
     pub fn connect_addr(addr: &str, opts: &ConnectOptions) -> Result<Client> {
+        Client::connect_addr_with_session(addr, opts, None)
+    }
+
+    fn connect_addr_with_session(
+        addr: &str,
+        opts: &ConnectOptions,
+        session: Option<([u8; 16], u64)>,
+    ) -> Result<Client> {
         opts.check()?;
         let parsed = ha::parse_node(addr)
             .ok_or_else(|| Error::InvalidArgument(format!("{addr:?} is not a host:port")))?;
         let host_hint = tls::extract_host(&parsed).map(str::to_string);
         let t = opts.timeout.unwrap_or(CONNECT_TIMEOUT);
         let tcp = connect_each(parsed.as_str(), t)?;
-        Client::finish_connect(tcp, host_hint.as_deref(), Some(parsed), t, opts)
+        Client::finish_connect_with_session(tcp, host_hint.as_deref(), Some(parsed), t, opts, session)
     }
 
     fn finish_connect(
@@ -469,6 +480,17 @@ impl Client {
         target: Option<String>,
         connect_t: Duration,
         opts: &ConnectOptions,
+    ) -> Result<Client> {
+        Client::finish_connect_with_session(tcp, host_hint, target, connect_t, opts, None)
+    }
+
+    fn finish_connect_with_session(
+        tcp: TcpStream,
+        host_hint: Option<&str>,
+        target: Option<String>,
+        connect_t: Duration,
+        opts: &ConnectOptions,
+        session: Option<([u8; 16], u64)>,
     ) -> Result<Client> {
         tcp.set_nodelay(true)?;
         let _ = keepalive::apply(&tcp, Some(KeepAlive::default()));
@@ -479,6 +501,10 @@ impl Client {
             None => Transport::Tcp(tcp),
         };
         let mut c = Client::from_transport(transport);
+        if let Some((sess, seq)) = session {
+            c.session = sess;
+            c.next_seq = seq;
+        }
         c.handshake(opts)?;
         c.set_timeout(opts.timeout)?;
         c.opts = opts.clone();
@@ -578,6 +604,8 @@ impl Client {
             opts: ConnectOptions::default(),
             names: std::collections::HashMap::new(),
             unacked_lost: 0,
+            session: generate_session(),
+            next_seq: 1,
         }
     }
 
@@ -633,7 +661,7 @@ impl Client {
                 std::thread::sleep(self.opts.reconnect.delay_for(attempt - 1));
             }
             for addr in &candidates {
-                match Client::connect_addr(addr, &opts) {
+                match Client::connect_addr_with_session(addr, &opts, Some((self.session, self.next_seq))) {
                     Ok(mut fresh) => {
                         let _ = fresh.set_timeout(old_timeout);
                         fresh.level = old_level;
@@ -755,8 +783,9 @@ impl Client {
     }
 
     fn hello(&mut self) -> Result<u32> {
+        let session = self.session;
         self.request(Op::Hello, |f| {
-            f.u32(PROTOCOL_VERSION);
+            f.u32(PROTOCOL_VERSION).bytes(&session);
         })?;
         let mut r = Cursor::new(&self.body);
         let v = r.u32()?;
@@ -937,11 +966,14 @@ impl Client {
     /// Returns the id of series `name` of value type `ty`, creating it if needed
     /// in the volume `path` (`None`: the database directory).
     ///
+    /// By default (`flags = 0`), the series allows duplicate same-millisecond timestamps preserved in
+    /// insertion order. Use [`series_create_ex`](Client::series_create_ex) or
+    /// [`series_create_unique`](Client::series_create_unique) to opt into unique timestamps (last-write-wins).
     /// [`series`](Client::series) creates float32 series.
     ///
     /// # Errors
     ///
-    /// [`Status::Invalid`] if the series exists with another type; as
+    /// [`Status::Invalid`] if the series exists with another type or flags; as
     /// [`series`](Client::series) otherwise.
     ///
     /// ```no_run
@@ -953,17 +985,149 @@ impl Client {
     /// # Ok::<(), tsdb_client::Error>(())
     /// ```
     pub fn series_create(&mut self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ty, path, 0)
+    }
+
+    /// Returns the id of series `name` of value type `ty` with series `flags`, creating it if needed
+    /// in the volume `path` (`None`: the database directory).
+    ///
+    /// Pass `0` for duplicate-allowing timestamps (the default) or [`SERIES_UNIQUE_TS`] for unique
+    /// timestamps (last-write-wins). [`SERIES_UNIQUE_TS`] is rejected for [`ValueType::Counter`].
+    ///
+    /// # Errors
+    ///
+    /// [`Status::Invalid`] if the series exists with another type or flags, if `flags` contains
+    /// unknown bits, or if [`SERIES_UNIQUE_TS`] is set on a [`ValueType::Counter`] series.
+    pub fn series_create_ex(&mut self, name: &str, ty: ValueType, path: Option<&str>, flags: u32) -> Result<SeriesId> {
+        if flags > u8::MAX as u32 {
+            return Err(Error::InvalidArgument(format!("unknown series flags: {flags:#x}")));
+        }
         self.run(|c| {
             let name = wire_str("series name", name, false)?;
             let path = wire_str("path", path.unwrap_or(""), true)?;
             c.request(Op::SeriesCreate, |f| {
-                f.u8(ty.code()).u16(name.len() as u16).bytes(name).u16(path.len() as u16).bytes(path);
+                f.u8(ty.code())
+                    .u8(flags as u8)
+                    .u16(name.len() as u16)
+                    .bytes(name)
+                    .u16(path.len() as u16)
+                    .bytes(path);
             })?;
             let mut r = Cursor::new(&c.body);
             let id = r.u64()?;
             end(&r)?;
             Ok(id)
         })
+    }
+
+    /// Convenience wrapper for [`series_create_ex`](Client::series_create_ex) with [`SERIES_UNIQUE_TS`]
+    /// (last-write-wins overwrite semantics for duplicate timestamps).
+    pub fn series_create_unique(&mut self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ty, path, SERIES_UNIQUE_TS)
+    }
+
+    /// Returns the immutable series flags (`TSDB_SERIES_*`, e.g. [`SERIES_UNIQUE_TS`]) of series `id`.
+    ///
+    /// # Errors
+    ///
+    /// [`Status::NotFound`] if there is no such series; [`Status::Denied`] without `read` right.
+    pub fn series_flags(&mut self, id: SeriesId) -> Result<u32> {
+        self.run_read(|c| {
+            c.request(Op::SeriesFlags, |f| {
+                f.u64(id);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let flags = r.u32()?;
+            end(&r)?;
+            Ok(flags)
+        })
+    }
+
+    /// Lists series visible to the caller (filtered by `read` grants) whose names start with `prefix`,
+    /// in ascending `(volume, local_id)` order.
+    ///
+    /// `limit` is capped by the server (`0` uses the server default of 1000, max `65536`).
+    /// `cursor` is the inclusive minimum [`SeriesId`] to return (`0` starts at the beginning; pass
+    /// [`SeriesListPage::next_cursor`] to continue until `0`).
+    pub fn series_list(&mut self, prefix: &str, limit: u32, cursor: u64) -> Result<SeriesListPage> {
+        if limit > SERIES_LIST_MAX {
+            return Err(Error::InvalidArgument(format!("series_list limit {limit} exceeds {SERIES_LIST_MAX}")));
+        }
+        self.run_read(|c| {
+            let prefix = wire_str("prefix", prefix, true)?;
+            c.request(Op::SeriesList, |f| {
+                f.u32(limit).u16(prefix.len() as u16).u16(0).u64(cursor).bytes(prefix);
+            })?;
+            let mut r = Cursor::new(&c.body);
+            let next_cursor = r.u64()?;
+            let count = r.u32()? as usize;
+            let mut series = Vec::with_capacity(count.min(SERIES_LIST_MAX as usize));
+            for _ in 0..count {
+                let id = r.u64()?;
+                let ty_code = r.u8()?;
+                let value_type = ValueType::from_code(ty_code)
+                    .ok_or_else(|| Error::Protocol(format!("unknown value type {ty_code} in SERIES_LIST")))?;
+                let flags = u32::from(r.u8()?);
+                let nlen = r.u16()? as usize;
+                let name = std::str::from_utf8(r.take(nlen)?)
+                    .map_err(|_| Error::Protocol("invalid UTF-8 series name in SERIES_LIST".into()))?
+                    .to_owned();
+                series.push(SeriesInfo { id, value_type, flags, name });
+            }
+            end(&r)?;
+            Ok(SeriesListPage { series, next_cursor })
+        })
+    }
+
+    /// Creates or opens a fast persistent counter series ([`ValueType::Counter`]).
+    ///
+    /// Same-millisecond increments coalesce by summing their `i64` deltas.
+    pub fn counter_create(&mut self, name: &str, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ValueType::Counter, path, 0)
+    }
+
+    /// Adds `delta` to counter `series` at timestamp `ts` (ms since the epoch) and waits.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `delta == i64::MIN` (reserved null sentinel); [`Status::Invalid`] if
+    /// `series` is not a [`ValueType::Counter`] series.
+    pub fn counter_add(&mut self, series: SeriesId, ts: i64, delta: i64) -> Result<()> {
+        if delta == i64::MIN {
+            return Err(Error::InvalidArgument("counter delta cannot be i64::MIN (reserved for null)".into()));
+        }
+        self.insert_series_values(series, &[ts], ColumnRef::counters(&[delta]))
+    }
+
+    /// Increments counter `series` by `+1` at timestamp `ts` (ms since the epoch) and waits.
+    pub fn counter_increment(&mut self, series: SeriesId, ts: i64) -> Result<()> {
+        self.counter_add(series, ts, 1)
+    }
+
+    /// Adds a batch of `deltas` to counter `series` at timestamps `ts` and waits.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `ts` and `deltas` differ in length or any delta is `i64::MIN`.
+    pub fn counter_add_batch(&mut self, series: SeriesId, ts: &[i64], deltas: &[i64]) -> Result<()> {
+        if deltas.contains(&i64::MIN) {
+            return Err(Error::InvalidArgument("counter delta cannot be i64::MIN (reserved for null)".into()));
+        }
+        self.insert_series_values(series, ts, ColumnRef::counters(deltas))
+    }
+
+    /// Sends a batch of counter `deltas` without waiting for the reply; call [`wait`](Client::wait) to collect.
+    pub fn counter_add_batch_async(&mut self, series: SeriesId, ts: &[i64], deltas: &[i64]) -> Result<()> {
+        if deltas.contains(&i64::MIN) {
+            return Err(Error::InvalidArgument("counter delta cannot be i64::MIN (reserved for null)".into()));
+        }
+        self.insert_series_values_async(series, ts, ColumnRef::counters(deltas))
+    }
+
+    /// Returns the total (clamped `i64` sum) of counter `series` over `range`, or `0` if empty.
+    pub fn counter_total(&mut self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<i64> {
+        let buckets = self.query_agg(series, range, 0)?;
+        Ok(buckets.first().map_or(0, |b| b.isum))
     }
 
     /// Returns the value type of series `id`.
@@ -1228,38 +1392,12 @@ impl Client {
         ts: &[i64],
         values: &[Value],
     ) -> Result<()> {
-        check_lengths(series, one, ts, values.len())?;
-        let n = ts.len();
-        if n > 0 && self.packing() {
-            return self.insert_values_frames(series, one, ts, ColumnRef::from(values));
-        }
-        let mut off = 0;
-        loop {
-            let m = (n - off).min(INSERT_FRAME_ROWS);
-            if self.pending >= MAX_PIPELINE {
-                self.collect_ack()?;
-            }
-            if self.retry.is_some()
-                && self.pending > 0
-                && (self.kept.len() >= KEEP_FRAMES || self.kept_bytes_total() >= KEEP_BYTES)
-            {
-                self.drain()?;
-            }
-            let f = self.req_begin(Op::Insert);
-            f.u32(m as u32).u32(0).u64(series.map_or(one, |_| MANY_SERIES)).i64s(&ts[off..off + m]);
-            Native::put(&values[off..off + m], f.raw());
-            if let Some(s) = series {
-                f.align8().sids(&s[off..off + m]);
-            }
-            self.send_insert()?;
-            off += m;
-            if off >= n {
-                return Ok(());
-            }
-        }
+        // Protocol 16: route all float32 inserts through INSERT_VALUES with TSDB_IDEMP so every
+        // write carries (session, seq, attempt) and is safe against duplicate-by-default retries.
+        self.insert_values_frames(series, one, ts, ColumnRef::from(values))
     }
 
-    /// INSERT_VALUES frames: header, timestamps, values, the validity bitmap
+    /// INSERT_VALUES frames: header, idemp header, timestamps, values, the validity bitmap
     /// if any, then (aligned to 8) the series of each row.
     fn insert_values_frames(
         &mut self,
@@ -1280,13 +1418,19 @@ impl Client {
         }
         let n = ts.len();
         let packed = n > 0 && self.packing();
-        let flags = if col.valid.is_some() { VALID } else { 0 } | if packed { PACKED } else { 0 };
+        let flags = IDEMP | if col.valid.is_some() { VALID } else { 0 } | if packed { PACKED } else { 0 };
         let mut off = 0;
         loop {
             // INSERT_VALUE_ROWS is a multiple of 8, so each frame's bitmap starts on a byte
             let m = (n - off).min(INSERT_VALUE_ROWS);
+            if self.refused.is_some() {
+                self.drain()?;
+            }
             if self.pending >= MAX_PIPELINE {
                 self.collect_ack()?;
+                if self.refused.is_some() {
+                    self.drain()?;
+                }
             }
             if self.retry.is_some()
                 && self.pending > 0
@@ -1294,12 +1438,16 @@ impl Client {
             {
                 self.drain()?;
             }
+            let seq = self.take_seq();
             self.req_begin(Op::InsertValues)
                 .u32(m as u32)
                 .u8(col.value_type().code())
                 .u8(flags)
                 .u16(0)
-                .u64(series.map_or(one, |_| MANY_SERIES));
+                .u64(series.map_or(one, |_| MANY_SERIES))
+                .u64(seq)
+                .u32(0)
+                .u32(0);
             if packed {
                 let p = match &mut self.packer {
                     Some(p) => p,
@@ -2251,8 +2399,9 @@ impl Client {
     pub fn delete_range(&mut self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<()> {
         let (start, end) = self::bounds(&range);
         self.run(|c| {
+            let seq = c.take_seq();
             c.request(Op::DeleteRange, |f| {
-                f.u64(series).i64(start).i64(end);
+                f.u64(series).i64(start).i64(end).u64(seq).u32(0).u32(0);
             })
         })
     }
@@ -2298,17 +2447,21 @@ impl Client {
         }
         let ty = col.value_type();
         let valid = if col.valid.is_some() { n.div_ceil(8) } else { 0 };
-        if REPLACE_HEADER + n * (8 + ty.wire_width()) + valid > MAX_FRAME - 16 {
+        if REPLACE_HEADER + IDEMP_HEADER + n * (8 + ty.wire_width()) + valid > MAX_FRAME - 16 {
             return Err(Error::InvalidArgument(format!("{n} rows do not fit in one request")));
         }
+        let seq = self.take_seq();
         self.request(Op::ReplaceRange, |f| {
             f.u32(n as u32)
                 .u8(ty.code())
-                .u8(if col.valid.is_some() { VALID } else { 0 })
+                .u8(IDEMP | if col.valid.is_some() { VALID } else { 0 })
                 .u16(0)
                 .u64(series)
                 .i64(start)
                 .i64(end)
+                .u64(seq)
+                .u32(0)
+                .u32(0)
                 .i64s(ts);
             col.values.put(f.raw(), 0, n);
             if let Some(v) = col.valid {
@@ -2818,16 +2971,25 @@ impl Client {
         }
     }
 
-    /// Sends the kept frame number `i` again (same id).
+    /// Allocates the next monotonic non-zero write sequence number for this session.
+    fn take_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        s
+    }
+
+    /// Sends the kept frame number `i` again (same id, incrementing idempotency attempt if present).
     fn write_kept(&mut self, i: usize) -> Result<()> {
+        bump_frame_attempt(&mut self.kept[i].frame);
         let frame = &self.kept[i].frame;
         self.stream.get_mut().write_all(frame)?;
         self.bytes_sent += frame.len() as u64;
         Ok(())
     }
 
-    /// Sends the single-flight kept frame in `self.req` again (same id).
+    /// Sends the single-flight kept frame in `self.req` again (same id, incrementing idempotency attempt if present).
     fn write_req_kept(&mut self) -> Result<()> {
+        bump_frame_attempt(self.req.raw());
         let frame = self.req.as_bytes();
         self.stream.get_mut().write_all(frame)?;
         self.bytes_sent += frame.len() as u64;
@@ -3384,11 +3546,103 @@ mod tests {
         assert_eq!(QueryOpts::desc().limit(3).wire_limit(), Some(3));
         assert_eq!(QueryOpts::asc().limit(0).wire_limit(), None);
     }
+
+    #[test]
+    fn idemp_attempt_bump() {
+        assert_ne!(generate_session(), [0u8; 16]);
+        // INSERT_VALUES with IDEMP: attempt at 9 + 16 + 8 = 33
+        let mut f = FrameBuf::default();
+        f.begin(1, Op::InsertValues)
+            .u32(1)
+            .u8(ValueType::Counter.code())
+            .u8(IDEMP)
+            .u16(0)
+            .u64(42)
+            .u64(7)
+            .u32(0)
+            .u32(0)
+            .i64(1000)
+            .i64(5);
+        f.finish();
+        bump_frame_attempt(f.raw());
+        assert_eq!(u32::from_le_bytes(f.as_bytes()[33..37].try_into().unwrap()), 1);
+        bump_frame_attempt(f.raw());
+        assert_eq!(u32::from_le_bytes(f.as_bytes()[33..37].try_into().unwrap()), 2);
+
+        // DELETE_RANGE (40-byte payload): attempt at 9 + 24 + 8 = 41
+        f.begin(2, Op::DeleteRange).u64(42).i64(0).i64(100).u64(8).u32(0).u32(0);
+        f.finish();
+        bump_frame_attempt(f.raw());
+        assert_eq!(u32::from_le_bytes(f.as_bytes()[41..45].try_into().unwrap()), 1);
+
+        // REPLACE_RANGE with IDEMP: attempt at 9 + 32 + 8 = 49
+        f.begin(3, Op::ReplaceRange)
+            .u32(0)
+            .u8(ValueType::Int64.code())
+            .u8(IDEMP)
+            .u16(0)
+            .u64(42)
+            .i64(0)
+            .i64(100)
+            .u64(9)
+            .u32(0)
+            .u32(0);
+        f.finish();
+        bump_frame_attempt(f.raw());
+        assert_eq!(u32::from_le_bytes(f.as_bytes()[49..53].try_into().unwrap()), 1);
+    }
 }
 
 /// Statuses that mean "not applied, ask again" (and, for MOVED, elsewhere).
 fn retryable(st: i32) -> bool {
     st == Status::Unavailable.code() || st == Status::Moved.code()
+}
+
+/// Generates a random non-zero 16-byte client session id for protocol 16 write idempotency.
+fn generate_session() -> [u8; 16] {
+    let mut s = [0u8; 16];
+    if auth::random(&mut s).is_err() || s == [0u8; 16] {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos());
+        h.write_u128(now);
+        let a = h.finish();
+        h.write_u64(a ^ 0x9e37_79b9_7f4a_7c15);
+        let b = h.finish() | 1;
+        s[..8].copy_from_slice(&a.to_le_bytes());
+        s[8..].copy_from_slice(&b.to_le_bytes());
+    }
+    if s == [0u8; 16] {
+        s[0] = 1;
+    }
+    s
+}
+
+/// Increments the `attempt` u32 in a kept idempotent write frame before resending.
+fn bump_frame_attempt(frame: &mut [u8]) {
+    if frame.len() < 9 {
+        return;
+    }
+    let op = frame[8];
+    let attempt_off = if op == Op::InsertValues as u8
+        && frame.len() >= 9 + 16 + IDEMP_HEADER
+        && (frame[9 + 5] & IDEMP) != 0
+    {
+        Some(9 + 16 + 8)
+    } else if op == Op::ReplaceRange as u8
+        && frame.len() >= 9 + REPLACE_HEADER + IDEMP_HEADER
+        && (frame[9 + 5] & IDEMP) != 0
+    {
+        Some(9 + REPLACE_HEADER + 8)
+    } else if op == Op::DeleteRange as u8 && frame.len() == 9 + 24 + IDEMP_HEADER {
+        Some(9 + 24 + 8)
+    } else {
+        None
+    };
+    if let Some(off) = attempt_off {
+        let cur = u32::from_le_bytes(frame[off..off + 4].try_into().expect("4 bytes"));
+        frame[off..off + 4].copy_from_slice(&cur.saturating_add(1).to_le_bytes());
+    }
 }
 
 /// Requests that are sent again after a refusal: not the handshake, the login, QUERY_MULTI (its replies are

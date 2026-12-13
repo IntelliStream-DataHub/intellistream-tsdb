@@ -280,7 +280,37 @@ public final class TsdbClusterClient implements AutoCloseable {
      * @throws TsdbException on failure
      */
     public long seriesCreate(String name, ValueType type, String path) throws TsdbException {
-        return exec(() -> addrForPath(path), false, c -> c.seriesCreate(name, type, path));
+        return seriesCreate(name, type, path, false);
+    }
+
+    /**
+     * Creates or looks up a typed series with optional unique timestamps in optional volume {@code path},
+     * routed directly to its leader.
+     *
+     * @param name series name
+     * @param type value type
+     * @param path volume path or {@code null}
+     * @param uniqueTimestamps if {@code true}, enforce unique timestamps (last-write-wins)
+     * @return series id
+     * @throws TsdbException on failure
+     */
+    public long seriesCreate(String name, ValueType type, String path, boolean uniqueTimestamps) throws TsdbException {
+        return seriesCreateEx(name, type, path, uniqueTimestamps ? TsdbClient.SERIES_UNIQUE_TS : 0);
+    }
+
+    /**
+     * Creates or looks up a typed series with explicit {@code flags} in optional volume {@code path},
+     * routed directly to its leader.
+     *
+     * @param name series name
+     * @param type value type
+     * @param path volume path or {@code null}
+     * @param flags immutable series flags bitmask (0 or {@link TsdbClient#SERIES_UNIQUE_TS})
+     * @return series id
+     * @throws TsdbException on failure
+     */
+    public long seriesCreateEx(String name, ValueType type, String path, int flags) throws TsdbException {
+        return exec(() -> addrForPath(path), false, c -> c.seriesCreateEx(name, type, path, flags));
     }
 
     /**
@@ -305,6 +335,112 @@ public final class TsdbClusterClient implements AutoCloseable {
     public ValueType seriesType(long seriesId) throws TsdbException {
         int vol = volumeOf(seriesId);
         return exec(() -> addrForVolume(vol), true, c -> c.seriesType(seriesId));
+    }
+
+    /**
+     * Returns the immutable series flags of {@code seriesId}, routed directly to its volume leader.
+     *
+     * @param seriesId series id
+     * @return series flags bitmask
+     * @throws TsdbException on failure
+     */
+    public int seriesFlags(long seriesId) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.seriesFlags(seriesId));
+    }
+
+    /**
+     * Lists series matching {@code prefix} on a cluster node.
+     *
+     * @param prefix name prefix filter (may be {@code null} or empty)
+     * @param limit maximum entries to return (0 for default)
+     * @param cursor inclusive minimum series id (0 to start)
+     * @return page of series and next cursor
+     * @throws TsdbException on failure
+     */
+    public SeriesListPage seriesList(String prefix, int limit, long cursor) throws TsdbException {
+        return exec(this::pickAnyAddr, true, c -> c.seriesList(prefix, limit, cursor));
+    }
+
+    /**
+     * Creates or opens a fast persistent counter series ({@link ValueType#COUNTER}) in the default volume.
+     *
+     * @param name series name
+     * @return series id
+     * @throws TsdbException on failure
+     */
+    public long counterCreate(String name) throws TsdbException {
+        return seriesCreateEx(name, ValueType.COUNTER, null, 0);
+    }
+
+    /**
+     * Creates or opens a fast persistent counter series ({@link ValueType#COUNTER}) in volume {@code path}.
+     *
+     * @param name series name
+     * @param path volume path or {@code null}
+     * @return series id
+     * @throws TsdbException on failure
+     */
+    public long counterCreate(String name, String path) throws TsdbException {
+        return seriesCreateEx(name, ValueType.COUNTER, path, 0);
+    }
+
+    /**
+     * Adds {@code delta} to counter {@code seriesId} at timestamp {@code ts}, routed to its volume leader.
+     *
+     * @param seriesId counter series id
+     * @param ts timestamp in ms since the epoch
+     * @param delta signed delta
+     * @throws TsdbException on failure
+     */
+    public void counterAdd(long seriesId, long ts, long delta) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        exec(() -> addrForVolume(vol), false, c -> {
+            c.counterAdd(seriesId, ts, delta);
+            return null;
+        });
+    }
+
+    /**
+     * Increments counter {@code seriesId} by {@code +1} at timestamp {@code ts}, routed to its volume leader.
+     *
+     * @param seriesId counter series id
+     * @param ts timestamp in ms since the epoch
+     * @throws TsdbException on failure
+     */
+    public void counterIncrement(long seriesId, long ts) throws TsdbException {
+        counterAdd(seriesId, ts, 1L);
+    }
+
+    /**
+     * Adds a batch of {@code deltas} to counter {@code seriesId} at {@code timestamps}, routed to its volume leader.
+     *
+     * @param seriesId counter series id
+     * @param timestamps ms since the epoch
+     * @param deltas signed deltas
+     * @throws TsdbException on failure
+     */
+    public void counterAddBatch(long seriesId, long[] timestamps, long[] deltas) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        exec(() -> addrForVolume(vol), false, c -> {
+            c.counterAddBatch(seriesId, timestamps, deltas);
+            return null;
+        });
+    }
+
+    /**
+     * Returns the clamped {@code long} range total of counter {@code seriesId} in {@code [start, end)},
+     * routed to its volume leader.
+     *
+     * @param seriesId counter series id
+     * @param start inclusive start ms
+     * @param end exclusive end ms
+     * @return clamped sum, or {@code 0} if empty
+     * @throws TsdbException on failure
+     */
+    public long counterTotal(long seriesId, long start, long end) throws TsdbException {
+        int vol = volumeOf(seriesId);
+        return exec(() -> addrForVolume(vol), true, c -> c.counterTotal(seriesId, start, end));
     }
 
     /**
@@ -511,7 +647,7 @@ public final class TsdbClusterClient implements AutoCloseable {
                 switch (values.type()) {
                 case FLOAT32 -> subCol.floats[j] = values.floats[idx];
                 case FLOAT64 -> subCol.doubles[j] = values.doubles[idx];
-                case INT64 -> subCol.longs[j] = values.longs[idx];
+                case INT64, COUNTER -> subCol.longs[j] = values.longs[idx];
                 case BOOL -> subCol.bools[j] = values.bools[idx];
                 case STATE -> subCol.states[j] = values.states[idx];
                 }

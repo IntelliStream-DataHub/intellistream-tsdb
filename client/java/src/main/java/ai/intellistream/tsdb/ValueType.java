@@ -20,7 +20,12 @@ public enum ValueType {
      * Codes of a state dictionary ({@link TsdbClient#state(long, String)}), one per name, shared by the state series
      * of a volume. Code 0 is reserved for null. Aggregates only count.
      */
-    STATE(4, 4);
+    STATE(4, 4),
+    /**
+     * 64-bit persistent counter storing signed {@code long} deltas; same-millisecond increments coalesce by
+     * summing deltas. {@link Long#MIN_VALUE} is reserved for null.
+     */
+    COUNTER(5, 8);
 
     final int code;  /* on the wire */
     final int width; /* bytes per value on the wire */

@@ -100,5 +100,6 @@ int main(void)
     printf("type.INT64 %d\n", TSDB_INT64);
     printf("type.BOOL %d\n", TSDB_BOOL);
     printf("type.STATE %d\n", TSDB_STATE);
+    printf("type.COUNTER %d\n", TSDB_COUNTER);
     return 0;
 }

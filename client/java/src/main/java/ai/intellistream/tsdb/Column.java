@@ -97,6 +97,18 @@ public final class Column {
     }
 
     /**
+     * A counter column of signed {@code long} deltas.
+     *
+     * @param deltas the deltas; {@link Long#MIN_VALUE} reads back as null
+     * @return a column over {@code deltas}
+     */
+    public static Column ofCounters(long... deltas) {
+        Column c = new Column(ValueType.COUNTER, deltas.length);
+        c.longs = deltas;
+        return c;
+    }
+
+    /**
      * The same values with nulls.
      *
      * @param nulls bit {@code i} set when value {@code i} is unknown; bits from {@link #size()} on are ignored.
@@ -187,13 +199,25 @@ public final class Column {
     }
 
     /**
-     * The values of an int64 column.
+     * The values of an int64 or counter column.
      *
      * @return the array, not copied
      * @throws IllegalStateException for another type
      */
     public long[] longs() {
-        expect(ValueType.INT64);
+        if (type != ValueType.INT64 && type != ValueType.COUNTER)
+            throw new IllegalStateException("a " + type + " column, not INT64 or COUNTER");
+        return longs;
+    }
+
+    /**
+     * The deltas of a counter column.
+     *
+     * @return the array, not copied
+     * @throws IllegalStateException for another type
+     */
+    public long[] counters() {
+        expect(ValueType.COUNTER);
         return longs;
     }
 
@@ -232,7 +256,8 @@ public final class Column {
         switch (type) {
         case FLOAT32: return floats[i];
         case FLOAT64: return doubles[i];
-        case INT64: return longs[i];
+        case INT64:
+        case COUNTER: return longs[i];
         case BOOL: return bools[i] ? 1 : 0;
         default: return Integer.toUnsignedLong(states[i]);
         }
@@ -261,7 +286,8 @@ public final class Column {
         switch (type) {
         case FLOAT32: return floats.length;
         case FLOAT64: return doubles.length;
-        case INT64: return longs.length;
+        case INT64:
+        case COUNTER: return longs.length;
         case BOOL: return bools.length;
         default: return states.length;
         }
@@ -272,7 +298,8 @@ public final class Column {
         switch (type) {
         case FLOAT32: floats = floats == null ? new float[cap] : Arrays.copyOf(floats, cap); break;
         case FLOAT64: doubles = doubles == null ? new double[cap] : Arrays.copyOf(doubles, cap); break;
-        case INT64: longs = longs == null ? new long[cap] : Arrays.copyOf(longs, cap); break;
+        case INT64:
+        case COUNTER: longs = longs == null ? new long[cap] : Arrays.copyOf(longs, cap); break;
         case BOOL: bools = bools == null ? new boolean[cap] : Arrays.copyOf(bools, cap); break;
         default: states = states == null ? new int[cap] : Arrays.copyOf(states, cap); break;
         }

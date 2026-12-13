@@ -724,7 +724,18 @@ impl ClusterClient {
 
     /// Creates or looks up a typed series in optional volume `path`, routing directly to that volume's leader.
     pub fn series_create(&self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
-        self.exec(|| self.shared.addr_for_path(path), false, |c| c.series_create(name, ty, path))
+        self.series_create_ex(name, ty, path, 0)
+    }
+
+    /// Creates or looks up a typed series with series `flags` (e.g. [`crate::SERIES_UNIQUE_TS`]) in optional
+    /// volume `path`, routing directly to that volume's leader.
+    pub fn series_create_ex(&self, name: &str, ty: ValueType, path: Option<&str>, flags: u32) -> Result<SeriesId> {
+        self.exec(|| self.shared.addr_for_path(path), false, |c| c.series_create_ex(name, ty, path, flags))
+    }
+
+    /// Creates or looks up a typed series with [`crate::SERIES_UNIQUE_TS`] (last-write-wins).
+    pub fn series_create_unique(&self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ty, path, crate::SERIES_UNIQUE_TS)
     }
 
     /// Returns the name of `id`, routed directly to `id`'s volume leader.
@@ -737,6 +748,46 @@ impl ClusterClient {
     pub fn series_type(&self, id: SeriesId) -> Result<ValueType> {
         let vol = volume_of(id);
         self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.series_type(id))
+    }
+
+    /// Returns the immutable series flags (`TSDB_SERIES_*`) of `id`, routed directly to `id`'s volume leader.
+    pub fn series_flags(&self, id: SeriesId) -> Result<u32> {
+        let vol = volume_of(id);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.series_flags(id))
+    }
+
+    /// Lists series matching `prefix` on a cluster node (see [`Client::series_list`]).
+    pub fn series_list(&self, prefix: &str, limit: u32, cursor: u64) -> Result<crate::SeriesListPage> {
+        self.exec(|| self.shared.pick_any_addr(), true, |c| c.series_list(prefix, limit, cursor))
+    }
+
+    /// Creates or opens a fast persistent counter series ([`ValueType::Counter`]).
+    pub fn counter_create(&self, name: &str, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ValueType::Counter, path, 0)
+    }
+
+    /// Adds `delta` to counter `series` at timestamp `ts`, routed directly to `series`'s volume leader.
+    pub fn counter_add(&self, series: SeriesId, ts: i64, delta: i64) -> Result<()> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.counter_add(series, ts, delta))
+    }
+
+    /// Increments counter `series` by `+1` at timestamp `ts`, routed directly to its volume leader.
+    pub fn counter_increment(&self, series: SeriesId, ts: i64) -> Result<()> {
+        self.counter_add(series, ts, 1)
+    }
+
+    /// Adds a batch of `deltas` to counter `series` at timestamps `ts`, routed directly to its volume leader.
+    pub fn counter_add_batch(&self, series: SeriesId, ts: &[i64], deltas: &[i64]) -> Result<()> {
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.counter_add_batch(series, ts, deltas))
+    }
+
+    /// Returns the clamped `i64` range total of counter `series`, routed directly to its volume leader.
+    pub fn counter_total(&self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<i64> {
+        let (start, end) = crate::client::bounds(&range);
+        let vol = volume_of(series);
+        self.exec(|| self.shared.addr_for_volume(vol), true, |c| c.counter_total(series, start..end))
     }
 
     /// Returns or creates a state code in `series`'s volume, routed directly to its leader.
@@ -861,6 +912,11 @@ impl ClusterClient {
                 ValuesRef::State(v) => {
                     let sub_v: Vec<u32> = idxs.iter().map(|&i| v[i]).collect();
                     let sub_col = ColumnRef { values: ValuesRef::State(&sub_v), valid: sub_valid.as_ref() };
+                    self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.insert_values(&sub_s, &sub_t, sub_col))?;
+                }
+                ValuesRef::Counter(v) => {
+                    let sub_v: Vec<i64> = idxs.iter().map(|&i| v[i]).collect();
+                    let sub_col = ColumnRef { values: ValuesRef::Counter(&sub_v), valid: sub_valid.as_ref() };
                     self.exec(|| self.shared.addr_for_volume(vol), false, |c| c.insert_values(&sub_s, &sub_t, sub_col))?;
                 }
             }

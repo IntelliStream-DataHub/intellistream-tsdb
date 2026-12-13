@@ -65,7 +65,7 @@ fn fake(first: String, last: String) -> (String, thread::JoinHandle<(String, Str
             let reply_msg = |m: &str| [(m.len() as u16).to_le_bytes().to_vec(), m.as_bytes().to_vec()].concat();
             let body = match h[8] {
                 1 => {
-                    let mut b = 12u32.to_le_bytes().to_vec();
+                    let mut b = tsdb_client::PROTOCOL_VERSION.to_le_bytes().to_vec();
                     b.extend_from_slice(&1u16.to_le_bytes()); // TSDB_HELLO_AUTH
                     b.extend_from_slice(&2u16.to_le_bytes());
                     b.extend_from_slice(b"\x0bSCRAM-SHA-1\x0dSCRAM-SHA-256");

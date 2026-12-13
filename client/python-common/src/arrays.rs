@@ -105,6 +105,7 @@ pub enum ValCol {
     F64(Col<f64>),
     I64(Col<i64>),
     State(Col<u32>),
+    Counter(Col<i64>),
     Owned(Column),
 }
 
@@ -114,6 +115,7 @@ pub enum ValSnap<'a> {
     F64(Cow<'a, [f64]>),
     I64(Cow<'a, [i64]>),
     State(Cow<'a, [u32]>),
+    Counter(Cow<'a, [i64]>),
     Owned(&'a Column),
 }
 
@@ -125,6 +127,7 @@ impl ValCol {
             ValCol::F64(v) => ValSnap::F64(v.snap()),
             ValCol::I64(v) => ValSnap::I64(v.snap()),
             ValCol::State(v) => ValSnap::State(v.snap()),
+            ValCol::Counter(v) => ValSnap::Counter(v.snap()),
             ValCol::Owned(c) => ValSnap::Owned(c),
         }
     }
@@ -137,6 +140,7 @@ impl<'a> From<&'a ValSnap<'_>> for ColumnRef<'a> {
             ValSnap::F64(v) => ColumnRef::new(ValuesRef::Float64(v)),
             ValSnap::I64(v) => ColumnRef::new(ValuesRef::Int64(v)),
             ValSnap::State(v) => ColumnRef::new(ValuesRef::State(v)),
+            ValSnap::Counter(v) => ColumnRef::new(ValuesRef::Counter(v)),
             ValSnap::Owned(c) => (*c).into(),
         }
     }
@@ -151,6 +155,7 @@ pub fn values_column(obj: &Bound<'_, PyAny>, ty: ValueType) -> PyResult<ValCol> 
             ValueType::Float64 => Col::buffer(obj)?.map(ValCol::F64),
             ValueType::Int64 => Col::buffer(obj)?.map(ValCol::I64),
             ValueType::State => Col::buffer(obj)?.map(ValCol::State),
+            ValueType::Counter => Col::buffer(obj)?.map(ValCol::Counter),
             _ => None,
         };
         if let Some(c) = c {

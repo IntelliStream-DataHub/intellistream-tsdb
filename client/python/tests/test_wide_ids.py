@@ -58,19 +58,21 @@ def requests(level, call):
     call(c)
     c.close()
     th.join(5)
-    assert hello == [struct.pack("<I", 15)]
+    assert len(hello) == 1 and len(hello[0]) == 20
+    assert hello[0][:4] == struct.pack("<I", tsdb_client.PROTOCOL_VERSION)
+    assert hello[0][4:] != bytes(16)
     return seen
 
 
-@pytest.mark.parametrize("version", [11, 10, 7, 3, 1, 0])
-def test_a_server_older_than_12_is_refused_at_connect(version):
+@pytest.mark.parametrize("version", [15, 12, 11, 10, 7, 3, 1, 0])
+def test_a_server_older_than_16_is_refused_at_connect(version):
     port, hello, seen, th = fake_server(version)
     with pytest.raises(TsdbError) as e:
         Client(port=port)
     assert e.value.code == -3
-    assert f"tsdbd speaks protocol {version}; this client needs 12: upgrade the server" in str(e.value)
+    assert f"tsdbd speaks protocol {version}; this client needs 16: upgrade the server" in str(e.value)
     th.join(5)
-    assert hello == [struct.pack("<I", 15)] and seen == []
+    assert len(hello) == 1 and hello[0][:4] == struct.pack("<I", 16) and seen == []
 
 
 def test_the_frames_carry_the_whole_id():
@@ -90,21 +92,22 @@ def test_the_frames_carry_the_whole_id():
             c.query_raw(B, 100, 200, numpy=False),
         ),
     )
-    assert [op for op, _ in seen] == [2, 4, 4, 14, 14, 3, 13, 28, 25, 27, 5]
+    assert [op for op, _ in seen] == [2, 14, 14, 14, 14, 3, 13, 28, 25, 27, 5]
     p = seen[1][1]
-    assert len(p) == 16 + 2 * 8 + 2 * 4 and struct.unpack("<IIQ", p[:16]) == (2, 0, A)
+    assert len(p) == 32 + 2 * 8 + 2 * 4 and p[:8] == bytes([2, 0, 0, 0, 0, 4, 0, 0])
+    assert struct.unpack("<Q", p[8:16]) == (A,)
     p = seen[2][1]  # three rows: the ids start after 4 bytes of padding
-    assert len(p) == 16 + 3 * 8 + 3 * 4 + 4 + 3 * 8
-    assert struct.unpack("<IIQ", p[:16]) == (3, 0, MANY) and p[52:56] == bytes(4)
-    assert struct.unpack("<3Q", p[56:]) == (A, B, A)
+    assert len(p) == 32 + 3 * 8 + 3 * 4 + 4 + 3 * 8
+    assert p[:8] == bytes([3, 0, 0, 0, 0, 4, 0, 0]) and struct.unpack("<Q", p[8:16]) == (MANY,)
+    assert p[68:72] == bytes(4) and struct.unpack("<3Q", p[72:]) == (A, B, A)
     p = seen[3][1]
-    assert p[:8] == bytes([2, 0, 0, 0, 2, 0, 0, 0])  # n, int64, flags, 0
+    assert p[:8] == bytes([2, 0, 0, 0, 2, 4, 0, 0])  # n, int64, IDEMP, 0
     assert struct.unpack("<Q", p[8:16]) == (B,)
     p = seen[4][1]  # many series with a bitmap: ids after the bitmap padded to 8
-    assert p[:8] == bytes([2, 0, 0, 0, 2, 1, 0, 0]) and struct.unpack("<Q", p[8:16]) == (MANY,)
-    assert len(p) == 16 + 16 + 16 + 1 + 7 + 16 and struct.unpack("<2Q", p[56:]) == (B, A)
+    assert p[:8] == bytes([2, 0, 0, 0, 2, 5, 0, 0]) and struct.unpack("<Q", p[8:16]) == (MANY,)
+    assert len(p) == 32 + 16 + 16 + 1 + 7 + 16 and struct.unpack("<2Q", p[72:]) == (B, A)
     assert seen[5][1] == struct.pack("<Q", A) and seen[6][1] == struct.pack("<Q", B) and seen[7][1] == seen[5][1]
-    assert struct.unpack("<QQQ", seen[8][1]) == (A, 5, 9)
+    assert len(seen[8][1]) == 40 and struct.unpack("<QQQ", seen[8][1][:24]) == (A, 5, 9)
     assert struct.unpack("<QQ", seen[9][1]) == (B, 1000)
     assert struct.unpack("<QQQ", seen[10][1][:24]) == (B, 100, 200)
 
@@ -133,9 +136,10 @@ def packed_ids(ids):
     seen = requests(1, lambda c: c.insert_values(ids, list(range(1, n + 1)), [0] * n, value_type="int64"))
     p = seen[0][1]
     assert p[5] & 2  # PACKED
+    assert p[5] & 4  # IDEMP
     assert struct.unpack("<Q", p[8:16]) == (MANY,)
-    raw = zstd.decompress(p[20:])
-    assert len(raw) == struct.unpack("<I", p[16:20])[0] <= n * (10 + 8) + n * 10
+    raw = zstd.decompress(p[36:])
+    assert len(raw) == struct.unpack("<I", p[32:36])[0] <= n * (10 + 8) + n * 10
     return raw[n + 8 * n :]  # after the timestamp deltas and the value planes
 
 

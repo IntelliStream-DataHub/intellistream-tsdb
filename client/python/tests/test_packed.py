@@ -46,7 +46,7 @@ def test_packed_and_plain_store_the_same(server, client):
     g = plain.series("g")
     plain.insert_series(g, ts, v)
     sent = (client.bytes_sent - before[0], plain.bytes_sent - before[1])
-    assert sent[1] == 9 + 16 + n * 12 + (9 + 3 + 1)  # the version 1 INSERT frame, and SERIES "g"
+    assert sent[1] == 9 + 32 + n * 12 + (9 + 3 + 1)  # plain INSERT_VALUES + IDEMP frame, and SERIES "g"
     assert sent[0] < n * 6
     assert client.query_raw(f, numpy=False) == plain.query_raw(g, numpy=False)
     plain.close()
@@ -100,19 +100,19 @@ def talk(version, level):
 
 
 def test_level_zero_sends_plain_arrays():
-    seen = talk(12, 0)
-    assert [op for op, _ in seen] == [1, 4, 14]  # HELLO at connect, version 1 INSERT, INSERT_VALUES
-    assert seen[2][1][5] == 0  # flags: plain
-    assert len(seen[2][1]) == 16 + 2 * 16
+    seen = talk(tsdb_client.PROTOCOL_VERSION, 0)
+    assert [op for op, _ in seen] == [1, 14, 14]  # HELLO at connect, plain INSERT_VALUES with IDEMP
+    assert seen[2][1][5] == 4  # flags: IDEMP
+    assert len(seen[2][1]) == 32 + 2 * 16
 
 
 def test_new_servers_get_packed_frames():
-    seen = talk(12, tsdb_client.DEFAULT_COMPRESSION)
+    seen = talk(tsdb_client.PROTOCOL_VERSION, tsdb_client.DEFAULT_COMPRESSION)
     assert [op for op, _ in seen] == [1, 14, 14]
     p = seen[2][1]
-    assert p[:16] == bytes([2, 0, 0, 0, 2, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])  # n, int64, PACKED, 0, series
+    assert p[:16] == bytes([2, 0, 0, 0, 2, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])  # n, int64, IDEMP | PACKED, 0, series
     zstd = pytest.importorskip("compression.zstd")  # Python 3.14+
-    raw_len = struct.unpack("<I", p[16:20])[0]
-    raw = zstd.decompress(p[20:])
+    raw_len = struct.unpack("<I", p[32:36])[0]
+    raw = zstd.decompress(p[36:])
     assert len(raw) == raw_len
     assert raw == bytes([0xD0, 0x0F, 0x01, 0x02, 0xFF, 0x01, 0xFF] + [0x00, 0xFF] * 6)

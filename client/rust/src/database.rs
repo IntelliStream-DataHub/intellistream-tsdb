@@ -34,8 +34,22 @@ pub trait Database {
     fn series_lookup(&mut self, name: &str) -> Result<SeriesId>;
     fn series_at(&mut self, name: &str, path: &str) -> Result<SeriesId>;
     fn series_create(&mut self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId>;
+    fn series_create_ex(&mut self, name: &str, ty: ValueType, path: Option<&str>, flags: u32) -> Result<SeriesId>;
+    fn series_create_unique(&mut self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ty, path, crate::SERIES_UNIQUE_TS)
+    }
     fn series_type(&mut self, id: SeriesId) -> Result<ValueType>;
+    fn series_flags(&mut self, id: SeriesId) -> Result<u32>;
     fn series_name(&mut self, id: SeriesId) -> Result<String>;
+    fn counter_create(&mut self, name: &str, path: Option<&str>) -> Result<SeriesId> {
+        self.series_create_ex(name, ValueType::Counter, path, 0)
+    }
+    fn counter_add(&mut self, series: SeriesId, ts: i64, delta: i64) -> Result<()>;
+    fn counter_increment(&mut self, series: SeriesId, ts: i64) -> Result<()> {
+        self.counter_add(series, ts, 1)
+    }
+    fn counter_add_batch(&mut self, series: SeriesId, ts: &[i64], deltas: &[i64]) -> Result<()>;
+    fn counter_total(&mut self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<i64>;
     fn state(&mut self, series: SeriesId, name: &str) -> Result<u32>;
     fn state_lookup(&mut self, series: SeriesId, name: &str) -> Result<u32>;
     fn state_name(&mut self, series: SeriesId, code: u32) -> Result<String>;
@@ -214,11 +228,26 @@ macro_rules! forward {
             fn series_create(&mut self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
                 <$t>::series_create(self, name, ty, path)
             }
+            fn series_create_ex(&mut self, name: &str, ty: ValueType, path: Option<&str>, flags: u32) -> Result<SeriesId> {
+                <$t>::series_create_ex(self, name, ty, path, flags)
+            }
             fn series_type(&mut self, id: SeriesId) -> Result<ValueType> {
                 <$t>::series_type(self, id)
             }
+            fn series_flags(&mut self, id: SeriesId) -> Result<u32> {
+                <$t>::series_flags(self, id)
+            }
             fn series_name(&mut self, id: SeriesId) -> Result<String> {
                 <$t>::series_name(self, id)
+            }
+            fn counter_add(&mut self, series: SeriesId, ts: i64, delta: i64) -> Result<()> {
+                <$t>::counter_add(self, series, ts, delta)
+            }
+            fn counter_add_batch(&mut self, series: SeriesId, ts: &[i64], deltas: &[i64]) -> Result<()> {
+                <$t>::counter_add_batch(self, series, ts, deltas)
+            }
+            fn counter_total(&mut self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<i64> {
+                <$t>::counter_total(self, series, range)
             }
             fn state(&mut self, series: SeriesId, name: &str) -> Result<u32> {
                 <$t>::state(self, series, name)

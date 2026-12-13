@@ -189,6 +189,35 @@ impl Spool {
         })
     }
 
+    /// Enqueues counter deltas ("counter") for `series` into the spool without blocking on the network.
+    #[pyo3(signature = (series, ts, deltas, *, path = None))]
+    fn write_counter(
+        &self,
+        py: Python<'_>,
+        series: &str,
+        ts: &Bound<'_, PyAny>,
+        deltas: &Bound<'_, PyAny>,
+        path: Option<&str>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let deltas = ts_column(deltas)?;
+        let series_owned = series.to_owned();
+        let path_owned = path.map(str::to_owned);
+        self.with(py, |sp| {
+            let (ts, deltas) = (ts.snap(), deltas.snap());
+            if path_owned.is_none() {
+                sp.write_counter(&series_owned, &ts, &deltas)
+            } else {
+                if deltas.contains(&i64::MIN) {
+                    return Err(tc::Error::InvalidArgument(
+                        "counter delta cannot be i64::MIN (reserved for null)".into(),
+                    ));
+                }
+                sp.write_values_at(&series_owned, path_owned.as_deref(), &ts, ColumnRef::counters(&deltas))
+            }
+        })
+    }
+
     /// Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
     #[pyo3(signature = (timeout = None))]
     fn flush(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<()> {

@@ -122,8 +122,8 @@ pub use stats::{
 };
 pub use tls::{ReconnectOptions, TlsOptions};
 pub use types::{
-    Bucket, Buckets, Group, MultiOpts, Order, Points, QueryOpts, QueryStats, Rows, SpreadBucket, Stats, TwaBucket,
-    TwaMethod, TwaOpts, Unit,
+    Bucket, Buckets, Group, MultiOpts, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS, SeriesInfo,
+    SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaMethod, TwaOpts, Unit,
 };
 /// A series id: 64 bits, handed out by the database, valid for its life. Ids are not dense.
 pub type SeriesId = u64;

@@ -98,7 +98,7 @@ fn packed_and_plain_store_the_same() {
     let packed_bytes = packed.bytes_sent() - before;
     let before = plain.bytes_sent();
     plain.insert_series(b, &ts, &v).unwrap();
-    assert_eq!(plain.bytes_sent() - before, (9 + 16 + n * 12) as u64); // the version 1 INSERT frame
+    assert_eq!(plain.bytes_sent() - before, (9 + 32 + n * 12) as u64); // plain INSERT_VALUES + IDEMP frame
     assert!(packed_bytes < (n * 12 / 2) as u64, "{packed_bytes} bytes packed");
     assert_eq!(
         packed.query_points(a, .., QueryOpts::asc()).unwrap(),
@@ -123,7 +123,7 @@ fn set_compression() {
     let valid: Bitmap = (0..n).map(|i| i != 3).collect();
     let before = c.bytes_sent();
     c.insert_values(&vec![id; n], &ts, ColumnRef::from(&v).with_validity(&valid)).unwrap();
-    let body = 16 + n * 8 + n * 8 + 2; // header, ts, values, bitmap
+    let body = 16 + 16 + n * 8 + n * 8 + 2; // header, idemp, ts, values, bitmap
     assert_eq!(c.bytes_sent() - before, (9 + body.next_multiple_of(8) + n * 8) as u64);
 
     // higher and negative levels compress too, and store the same
@@ -202,24 +202,24 @@ fn talk(version: u32, level: i32) -> Vec<Seen> {
 
 #[test]
 fn level_zero_sends_plain_arrays() {
-    let seen = talk(12, 0);
+    let seen = talk(tsdb_client::PROTOCOL_VERSION, 0);
     let ops: Vec<u8> = seen.iter().map(|s| s.op).collect();
-    assert_eq!(ops, vec![1, 4, 14, 4]); // HELLO at connect, then version 1 INSERT, plain INSERT_VALUES
-    assert_eq!(seen[2].payload[5], 0); // flags
-    assert_eq!(seen[2].payload.len(), 16 + 2 * 16);
+    assert_eq!(ops, vec![1, 14, 14, 14]); // HELLO at connect, then plain INSERT_VALUES with IDEMP
+    assert_eq!(seen[2].payload[5], 4); // flags: IDEMP
+    assert_eq!(seen[2].payload.len(), 32 + 2 * 16);
 }
 
 #[test]
 fn new_servers_get_packed_frames() {
-    let seen = talk(12, tsdb_client::DEFAULT_COMPRESSION);
+    let seen = talk(tsdb_client::PROTOCOL_VERSION, tsdb_client::DEFAULT_COMPRESSION);
     let ops: Vec<u8> = seen.iter().map(|s| s.op).collect();
-    assert_eq!(ops, vec![1, 14, 14, 4]); // the float32 insert goes as packed INSERT_VALUES
+    assert_eq!(ops, vec![1, 14, 14, 14]); // all inserts go as INSERT_VALUES with IDEMP
     for (s, ty) in [(&seen[1], 0u8), (&seen[2], 2)] {
         let p = &s.payload;
-        assert_eq!(&p[..8], &[2, 0, 0, 0, ty, 2, 0, 0]); // n, type, PACKED, 0
+        assert_eq!(&p[..8], &[2, 0, 0, 0, ty, 6, 0, 0]); // n, type, IDEMP | PACKED, 0
         assert_eq!(&p[8..16], &[1, 0, 0, 0, 0, 0, 0, 0]); // series
-        let raw_len = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
-        let raw = zstd::bulk::decompress(&p[20..], raw_len).unwrap();
+        let raw_len = u32::from_le_bytes(p[32..36].try_into().unwrap()) as usize;
+        let raw = zstd::bulk::decompress(&p[36..], raw_len).unwrap();
         assert_eq!(raw.len(), raw_len);
         assert_eq!(&raw[..3], &[0xd0, 0x0f, 0x01]); // zigzag deltas 1000, -1
         if ty == 2 {

@@ -32,5 +32,6 @@ fn tsdb_embedded(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<embedded::Db>()?;
     add_result_classes(m)?;
     m.add("PROTOCOL_VERSION", tc::PROTOCOL_VERSION)?;
+    m.add("SERIES_UNIQUE_TS", tc::SERIES_UNIQUE_TS)?;
     Ok(())
 }

@@ -691,6 +691,34 @@ public final class NativeTsdbClient implements AutoCloseable {
      * @throws TsdbException on server or transport error
      */
     public long seriesCreate(String name, ValueType type, String path) throws TsdbException {
+        return seriesCreate(name, type, path, false);
+    }
+
+    /**
+     * Gets or creates a typed series in volume {@code path}, with optional unique timestamps.
+     *
+     * @param name series name
+     * @param type value type
+     * @param path volume directory, or {@code null} for the default volume
+     * @param uniqueTimestamps if {@code true}, enforce unique timestamps (last-write-wins)
+     * @return series id
+     * @throws TsdbException on server or transport error
+     */
+    public long seriesCreate(String name, ValueType type, String path, boolean uniqueTimestamps) throws TsdbException {
+        return seriesCreateEx(name, type, path, uniqueTimestamps ? ai.intellistream.tsdb.TsdbClient.SERIES_UNIQUE_TS : 0);
+    }
+
+    /**
+     * Gets or creates a typed series with explicit {@code flags} in volume {@code path}.
+     *
+     * @param name series name
+     * @param type value type
+     * @param path volume directory, or {@code null} for the default volume
+     * @param flags immutable series flags bitmask (0 or {@link ai.intellistream.tsdb.TsdbClient#SERIES_UNIQUE_TS})
+     * @return series id
+     * @throws TsdbException on server or transport error
+     */
+    public long seriesCreateEx(String name, ValueType type, String path, int flags) throws TsdbException {
         checkName(name, "series");
         Objects.requireNonNull(type, "type");
         checkCString(path, "volume path");
@@ -700,7 +728,7 @@ public final class NativeTsdbClient implements AutoCloseable {
             try {
                 MemorySegment cName = cString(scratch, name);
                 MemorySegment cPath = path == null ? MemorySegment.NULL : cString(scratch, path);
-                rc = (int) NativeClientLib.SERIES_CREATE.invokeExact(h, cName, type.code(), cPath, outId);
+                rc = (int) NativeClientLib.SERIES_CREATE_EX.invokeExact(h, cName, type.code(), cPath, flags, outId);
                 if (rc == 0)
                     return outId.get(JAVA_LONG, 0);
             } catch (Throwable t) {
@@ -709,6 +737,149 @@ public final class NativeTsdbClient implements AutoCloseable {
                 scratch.reset();
             }
             throw new TsdbException(rc, name, null);
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /**
+     * Looks up the immutable series flags bitmask of a series id.
+     *
+     * @param id series id
+     * @return series flags bitmask
+     * @throws TsdbException on server or transport error
+     */
+    public int seriesFlags(long id) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try {
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_FLAGS.invokeExact(h, id, outInt);
+                if (rc == 0)
+                    return outInt.get(JAVA_INT, 0);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            throw new TsdbException(rc, "series " + Long.toUnsignedString(id), null);
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /**
+     * Creates or opens a fast persistent counter series ({@link ValueType#COUNTER}).
+     *
+     * @param name series name
+     * @return series id
+     * @throws TsdbException on server or transport error
+     */
+    public long counterCreate(String name) throws TsdbException {
+        return seriesCreateEx(name, ValueType.COUNTER, null, 0);
+    }
+
+    /**
+     * Creates or opens a fast persistent counter series ({@link ValueType#COUNTER}) in volume {@code path}.
+     *
+     * @param name series name
+     * @param path volume directory, or {@code null} for the default volume
+     * @return series id
+     * @throws TsdbException on server or transport error
+     */
+    public long counterCreate(String name, String path) throws TsdbException {
+        return seriesCreateEx(name, ValueType.COUNTER, path, 0);
+    }
+
+    /**
+     * Adds {@code delta} to counter {@code series} at timestamp {@code ts} (ms since the epoch).
+     *
+     * @param series counter series id
+     * @param ts timestamp in ms since the epoch
+     * @param delta signed delta
+     * @throws TsdbException on server or transport error
+     */
+    public void counterAdd(long series, long ts, long delta) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try {
+            int rc;
+            try {
+                rc = (int) NativeClientLib.COUNTER_ADD.invokeExact(h, series, ts, delta);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "counterAdd");
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /**
+     * Increments counter {@code series} by {@code +1} at timestamp {@code ts}.
+     *
+     * @param series counter series id
+     * @param ts timestamp in ms since the epoch
+     * @throws TsdbException on server or transport error
+     */
+    public void counterIncrement(long series, long ts) throws TsdbException {
+        counterAdd(series, ts, 1L);
+    }
+
+    /**
+     * Adds a batch of {@code deltas} to counter {@code series} at {@code timestamps}.
+     *
+     * @param series counter series id
+     * @param timestamps ms since the epoch
+     * @param deltas signed deltas (same length as {@code timestamps})
+     * @throws IllegalArgumentException if lengths differ
+     * @throws TsdbException on server or transport error
+     */
+    public void counterAddBatch(long series, long[] timestamps, long[] deltas) throws TsdbException {
+        Objects.requireNonNull(timestamps, "timestamps");
+        Objects.requireNonNull(deltas, "deltas");
+        if (timestamps.length != deltas.length)
+            throw new IllegalArgumentException("timestamps and deltas differ in length");
+        if (timestamps.length == 0)
+            return;
+        MemorySegment h = enterHandle();
+        try {
+            int rc;
+            try {
+                MemorySegment tsSeg = copyLongs(scratch, timestamps, 0, timestamps.length);
+                MemorySegment dSeg = copyLongs(scratch, deltas, 0, deltas.length);
+                rc = (int) NativeClientLib.COUNTER_ADD_BATCH.invokeExact(h, series, tsSeg, dSeg,
+                        (long) timestamps.length);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            } finally {
+                scratch.reset();
+            }
+            check(rc, "counterAddBatch");
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /**
+     * Returns the clamped {@code long} range total of counter {@code series} in {@code [start, end)}, or {@code 0}
+     * if empty.
+     *
+     * @param series counter series id
+     * @param start inclusive start ms (or {@link Long#MIN_VALUE})
+     * @param end exclusive end ms (or {@link Long#MAX_VALUE})
+     * @return clamped sum over {@code [start, end)}, or {@code 0} if empty
+     * @throws TsdbException on server or transport error
+     */
+    public long counterTotal(long series, long start, long end) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try {
+            int rc;
+            try {
+                rc = (int) NativeClientLib.COUNTER_TOTAL.invokeExact(h, series, start, end, outId);
+                if (rc == 0)
+                    return outId.get(JAVA_LONG, 0);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            throw new TsdbException(rc, "counterTotal", null);
         } finally {
             leaveHandle();
         }
@@ -1229,7 +1400,7 @@ public final class NativeTsdbClient implements AutoCloseable {
         return switch (c.type()) {
             case FLOAT32 -> copyFloats(a, c.floats(), off, n);
             case FLOAT64 -> copyDoubles(a, c.doubles(), off, n);
-            case INT64 -> copyLongs(a, c.longs(), off, n);
+            case INT64, COUNTER -> copyLongs(a, c.longs(), off, n);
             case BOOL -> {
                 boolean[] b = c.bools();
                 MemorySegment m = a.allocate(n, 1);
@@ -1745,7 +1916,7 @@ public final class NativeTsdbClient implements AutoCloseable {
                     switch (type) {
                         case FLOAT32 -> f = f == null ? new float[c] : Arrays.copyOf(f, c);
                         case FLOAT64 -> dbl = dbl == null ? new double[c] : Arrays.copyOf(dbl, c);
-                        case INT64 -> lng = lng == null ? new long[c] : Arrays.copyOf(lng, c);
+                        case INT64, COUNTER -> lng = lng == null ? new long[c] : Arrays.copyOf(lng, c);
                         case BOOL -> bool = bool == null ? new boolean[c] : Arrays.copyOf(bool, c);
                         case STATE -> state = state == null ? new int[c] : Arrays.copyOf(state, c);
                     }
@@ -1770,7 +1941,8 @@ public final class NativeTsdbClient implements AutoCloseable {
                 throw new TsdbException(Status.ERR_CORRUPT, "chunks of different value types", null);
             }
             MemorySegment tsm = tsp.reinterpret(n * 8L);
-            int width = (t == ValueType.BOOL) ? 1 : (t == ValueType.FLOAT64 || t == ValueType.INT64) ? 8 : 4;
+            int width = (t == ValueType.BOOL) ? 1
+                    : (t == ValueType.FLOAT64 || t == ValueType.INT64 || t == ValueType.COUNTER) ? 8 : 4;
             MemorySegment vm = c.get(PTR, 8).reinterpret((long) n * width);
             MemorySegment valid = c.get(PTR, 16);
             if (valid.address() != 0) {
@@ -1786,7 +1958,7 @@ public final class NativeTsdbClient implements AutoCloseable {
                 switch (t) {
                     case FLOAT32 -> MemorySegment.copy(vm, JAVA_FLOAT, off * 4L, f, fill, k);
                     case FLOAT64 -> MemorySegment.copy(vm, JAVA_DOUBLE, off * 8L, dbl, fill, k);
-                    case INT64 -> MemorySegment.copy(vm, JAVA_LONG, off * 8L, lng, fill, k);
+                    case INT64, COUNTER -> MemorySegment.copy(vm, JAVA_LONG, off * 8L, lng, fill, k);
                     case BOOL -> {
                         for (int i = 0; i < k; i++)
                             bool[fill + i] = vm.get(JAVA_BYTE, off + i) != 0;
@@ -1824,6 +1996,7 @@ public final class NativeTsdbClient implements AutoCloseable {
                 case FLOAT32 -> Column.ofFloats(copy ? Arrays.copyOf(f, n) : f);
                 case FLOAT64 -> Column.ofDoubles(copy ? Arrays.copyOf(dbl, n) : dbl);
                 case INT64 -> Column.ofLongs(copy ? Arrays.copyOf(lng, n) : lng);
+                case COUNTER -> Column.ofCounters(copy ? Arrays.copyOf(lng, n) : lng);
                 case BOOL -> Column.ofBools(copy ? Arrays.copyOf(bool, n) : bool);
                 case STATE -> Column.ofStates(copy ? Arrays.copyOf(state, n) : state);
             };
@@ -2025,6 +2198,7 @@ public final class NativeTsdbClient implements AutoCloseable {
             case FLOAT32 -> Column.ofFloats();
             case FLOAT64 -> Column.ofDoubles();
             case INT64 -> Column.ofLongs();
+            case COUNTER -> Column.ofCounters();
             case BOOL -> Column.ofBools();
             case STATE -> Column.ofStates();
         };

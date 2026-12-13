@@ -633,7 +633,7 @@ fn server_corrupt_error_does_not_drop_segment() {
                         rep.extend_from_slice(&rid.to_le_bytes());
                         rep.push(0); // REPLY
                         rep.extend_from_slice(&0i32.to_le_bytes());
-                        rep.extend_from_slice(&12u32.to_le_bytes());
+                        rep.extend_from_slice(&tsdb_client::PROTOCOL_VERSION.to_le_bytes());
                         rep.extend_from_slice(&0u32.to_le_bytes());
                     }
                     2 | 12 => {

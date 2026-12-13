@@ -37,7 +37,13 @@ import java.util.zip.CRC32C;
  * <p>Writes append without blocking on the network to a bounded in-memory ring and spill in FIFO order to
  * CRC32C-framed, ZSTD-compressed segment files in {@link SpoolOptions#spoolDir()}. A background drainer
  * thread connects to {@code nodes}, resolves series names on every fresh connection (never relying on stale
- * session state), and drains queued writes in order (safe under tsdb's last-write-wins semantics).
+ * session state), and drains queued writes in order.
+ *
+ * <p><b>Semantics.</b> Series created automatically by the drainer use default flags ({@code 0}, allowing duplicate
+ * same-ms timestamps); create series with {@link TsdbClient#SERIES_UNIQUE_TS} ahead of time if unique timestamps
+ * are required. Because each drainer reconnect opens a fresh session and allocates a new write sequence number,
+ * delivery across an ambiguous disconnect is at-least-once (safe for last-write-wins overwrites; avoid spooling
+ * additive {@link ValueType#COUNTER} deltas if exact-once counting across disconnects is required).
  *
  * <p>The on-disk format (uncompressed, {@code FLAG_PACKED} single-series, and {@code FLAG_BATCH} multi-series
  * spill frames with delta-of-delta timestamps, XOR/delta byte-plane values, and ZSTD) is identical across the
@@ -647,7 +653,7 @@ public final class TsdbSpool implements AutoCloseable {
                 }
                 o += n * 8;
             }
-            case INT64 -> {
+            case INT64, COUNTER -> {
                 long prev = 0L;
                 for (int i = 0; i < n; i++) {
                     long x = getLongLe(valsLe, i * 8);
@@ -740,7 +746,7 @@ public final class TsdbSpool implements AutoCloseable {
                     putLongLe(vals, i * 8, x);
                 }
             }
-            case INT64 -> {
+            case INT64, COUNTER -> {
                 long prev = 0L;
                 for (int i = 0; i < n; i++) {
                     long z = 0L;
@@ -782,7 +788,7 @@ public final class TsdbSpool implements AutoCloseable {
                 for (int i = 0; i < n; i++)
                     putLongLe(out, off + i * 8, Double.doubleToRawLongBits(a[i]));
             }
-            case INT64 -> {
+            case INT64, COUNTER -> {
                 long[] a = col.longs;
                 for (int i = 0; i < n; i++)
                     putLongLe(out, off + i * 8, a[i]);
@@ -1940,6 +1946,12 @@ public final class TsdbSpool implements AutoCloseable {
                 for (int i = 0; i < n; i++)
                     a[i] = getLongLe(valsLe, i * 8);
                 yield Column.ofLongs(a);
+            }
+            case COUNTER -> {
+                long[] a = new long[n];
+                for (int i = 0; i < n; i++)
+                    a[i] = getLongLe(valsLe, i * 8);
+                yield Column.ofCounters(a);
             }
             case BOOL -> {
                 boolean[] a = new boolean[n];

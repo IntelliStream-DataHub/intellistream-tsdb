@@ -30,6 +30,8 @@ pub enum LatestValue {
     Bool(bool),
     /// A state code (see [`Client::state_name`](crate::Client::state_name)).
     State(u32),
+    /// A counter delta (the latest coalesced increment for a [`ValueType::Counter`] series).
+    Counter(i64),
 }
 
 /// The answer for one series, in the order of the ids asked.
@@ -70,6 +72,7 @@ impl Latest {
             2 => Some(ValueType::Int64),
             3 => Some(ValueType::Bool),
             4 => Some(ValueType::State),
+            5 => Some(ValueType::Counter),
             _ => return None,
         };
         let value = if kind == LatestKind::Value {
@@ -79,6 +82,7 @@ impl Latest {
                 ValueType::Int64 => LatestValue::Int64(bits as i64),
                 ValueType::Bool => LatestValue::Bool(bits != 0),
                 ValueType::State => LatestValue::State(bits as u32),
+                ValueType::Counter => LatestValue::Counter(bits as i64),
             })
         } else {
             None

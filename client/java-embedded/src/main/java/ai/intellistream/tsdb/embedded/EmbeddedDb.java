@@ -341,6 +341,35 @@ public final class EmbeddedDb implements AutoCloseable {
      * @throws TsdbException with {@link Status#ERR_INVALID} if the series exists with another type
      */
     public long seriesCreate(String name, ValueType type, String path) throws TsdbException {
+        return seriesCreate(name, type, path, false);
+    }
+
+    /**
+     * Gets or creates a series of {@code type} in volume {@code path}, with optional unique-timestamp semantics.
+     *
+     * @param name the series name
+     * @param type its value type
+     * @param path the volume's directory, or {@code null} for the database directory
+     * @param uniqueTimestamps if {@code true}, enforce unique timestamps (last-write-wins); default {@code false}
+     *     allows duplicate same-millisecond timestamps preserved in insertion order
+     * @return the series id
+     * @throws TsdbException with {@link Status#ERR_INVALID} if the series exists with another type or flags
+     */
+    public long seriesCreate(String name, ValueType type, String path, boolean uniqueTimestamps) throws TsdbException {
+        return seriesCreateEx(name, type, path, uniqueTimestamps ? ai.intellistream.tsdb.TsdbClient.SERIES_UNIQUE_TS : 0);
+    }
+
+    /**
+     * Gets or creates a series of {@code type} with explicit {@code flags} in volume {@code path}.
+     *
+     * @param name the series name
+     * @param type its value type
+     * @param path the volume's directory, or {@code null} for the database directory
+     * @param flags immutable series flags bitmask (0 or {@link ai.intellistream.tsdb.TsdbClient#SERIES_UNIQUE_TS})
+     * @return the series id
+     * @throws TsdbException with {@link Status#ERR_INVALID} if the series exists with another type or flags
+     */
+    public long seriesCreateEx(String name, ValueType type, String path, int flags) throws TsdbException {
         checkName(name, "series");
         Objects.requireNonNull(type, "type");
         checkCString(path, "volume path");
@@ -349,7 +378,7 @@ public final class EmbeddedDb implements AutoCloseable {
         try (Arena a = Arena.ofConfined()) {
             MemorySegment id = a.allocate(JAVA_LONG);
             MemorySegment p = path == null ? MemorySegment.NULL : a.allocateFrom(path);
-            rc = (int) Native.SERIES_CREATE.invokeExact(d, a.allocateFrom(name), type.code(), p, id);
+            rc = (int) Native.SERIES_CREATE_EX.invokeExact(d, a.allocateFrom(name), type.code(), p, flags, id);
             if (rc == 0)
                 return id.get(JAVA_LONG, 0);
             checkWrite(d, rc, name);
@@ -384,6 +413,150 @@ public final class EmbeddedDb implements AutoCloseable {
             exit();
         }
         throw new TsdbException(rc, "series " + Long.toUnsignedString(id), null);
+    }
+
+    /**
+     * The immutable series flags bitmask (see {@link ai.intellistream.tsdb.TsdbClient#SERIES_UNIQUE_TS}).
+     *
+     * @param id the series id
+     * @return the flags bitmask
+     * @throws TsdbException with {@link Status#ERR_NOTFOUND} for an unknown id
+     */
+    public int seriesFlags(long id) throws TsdbException {
+        MemorySegment d = enter();
+        int rc;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment f = a.allocate(JAVA_INT);
+            rc = (int) Native.SERIES_FLAGS.invokeExact(d, id, f);
+            if (rc == 0)
+                return f.get(JAVA_INT, 0);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        } finally {
+            exit();
+        }
+        throw new TsdbException(rc, "series " + Long.toUnsignedString(id), null);
+    }
+
+    /**
+     * Creates or opens a fast persistent counter series ({@link ValueType#COUNTER}).
+     *
+     * @param name the series name
+     * @return the series id
+     * @throws TsdbException on failure
+     */
+    public long counterCreate(String name) throws TsdbException {
+        return seriesCreateEx(name, ValueType.COUNTER, null, 0);
+    }
+
+    /**
+     * Creates or opens a fast persistent counter series ({@link ValueType#COUNTER}) in volume {@code path}.
+     *
+     * @param name the series name
+     * @param path volume directory, or {@code null} for the database directory
+     * @return the series id
+     * @throws TsdbException on failure
+     */
+    public long counterCreate(String name, String path) throws TsdbException {
+        return seriesCreateEx(name, ValueType.COUNTER, path, 0);
+    }
+
+    /**
+     * Adds {@code delta} to counter {@code series} at timestamp {@code ts} (ms since the epoch).
+     *
+     * @param series the counter series id
+     * @param ts timestamp in ms since the epoch
+     * @param delta signed delta ({@link Long#MIN_VALUE} is rejected with {@link Status#ERR_INVALID})
+     * @throws TsdbException on failure
+     */
+    public void counterAdd(long series, long ts, long delta) throws TsdbException {
+        MemorySegment d = enter();
+        int rc;
+        try {
+            rc = (int) Native.COUNTER_ADD.invokeExact(d, series, ts, delta);
+            if (rc == 0)
+                return;
+            checkWrite(d, rc, "counterAdd");
+        } catch (TsdbException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw rethrow(t);
+        } finally {
+            exit();
+        }
+        throw new TsdbException(rc, "counterAdd", null);
+    }
+
+    /**
+     * Increments counter {@code series} by {@code +1} at timestamp {@code ts}.
+     *
+     * @param series the counter series id
+     * @param ts timestamp in ms since the epoch
+     * @throws TsdbException on failure
+     */
+    public void counterIncrement(long series, long ts) throws TsdbException {
+        counterAdd(series, ts, 1L);
+    }
+
+    /**
+     * Adds a batch of {@code deltas} to counter {@code series} at {@code timestamps}.
+     *
+     * @param series the counter series id
+     * @param timestamps ms since the epoch
+     * @param deltas signed deltas (same length as {@code timestamps})
+     * @throws IllegalArgumentException if lengths differ
+     * @throws TsdbException on failure
+     */
+    public void counterAddBatch(long series, long[] timestamps, long[] deltas) throws TsdbException {
+        Objects.requireNonNull(timestamps, "timestamps");
+        Objects.requireNonNull(deltas, "deltas");
+        if (timestamps.length != deltas.length)
+            throw new IllegalArgumentException("timestamps and deltas differ in length");
+        if (timestamps.length == 0)
+            return;
+        MemorySegment d = enter();
+        int rc;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment tsSeg = a.allocateFrom(JAVA_LONG, timestamps);
+            MemorySegment dSeg = a.allocateFrom(JAVA_LONG, deltas);
+            rc = (int) Native.COUNTER_ADD_BATCH.invokeExact(d, series, tsSeg, dSeg, (long) timestamps.length);
+            if (rc == 0)
+                return;
+            checkWrite(d, rc, "counterAddBatch");
+        } catch (TsdbException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw rethrow(t);
+        } finally {
+            exit();
+        }
+        throw new TsdbException(rc, "counterAddBatch", null);
+    }
+
+    /**
+     * Returns the clamped {@code long} range total of counter {@code series} in {@code [start, end)}, or {@code 0}
+     * if empty.
+     *
+     * @param series the counter series id
+     * @param start inclusive start ms (or {@link Long#MIN_VALUE})
+     * @param end exclusive end ms (or {@link Long#MAX_VALUE})
+     * @return clamped sum over {@code [start, end)}, or {@code 0} if empty
+     * @throws TsdbException on failure
+     */
+    public long counterTotal(long series, long start, long end) throws TsdbException {
+        MemorySegment d = enter();
+        int rc;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment total = a.allocate(JAVA_LONG);
+            rc = (int) Native.COUNTER_TOTAL.invokeExact(d, series, start, end, total);
+            if (rc == 0)
+                return total.get(JAVA_LONG, 0);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        } finally {
+            exit();
+        }
+        throw new TsdbException(rc, "counterTotal", null);
     }
 
     /**
@@ -926,7 +1099,8 @@ public final class EmbeddedDb implements AutoCloseable {
         switch (c.type()) {
         case FLOAT32: return a.allocateFrom(JAVA_FLOAT, MemorySegment.ofArray(c.floats()), JAVA_FLOAT, off * 4L, n);
         case FLOAT64: return a.allocateFrom(JAVA_DOUBLE, MemorySegment.ofArray(c.doubles()), JAVA_DOUBLE, off * 8L, n);
-        case INT64: return a.allocateFrom(JAVA_LONG, MemorySegment.ofArray(c.longs()), JAVA_LONG, off * 8L, n);
+        case INT64:
+        case COUNTER: return a.allocateFrom(JAVA_LONG, MemorySegment.ofArray(c.longs()), JAVA_LONG, off * 8L, n);
         case BOOL: {
             boolean[] b = c.bools();
             MemorySegment m = a.allocate(n);
@@ -1123,7 +1297,8 @@ public final class EmbeddedDb implements AutoCloseable {
                     switch (type) {
                     case FLOAT32: f = f == null ? new float[c] : Arrays.copyOf(f, c); break;
                     case FLOAT64: dbl = dbl == null ? new double[c] : Arrays.copyOf(dbl, c); break;
-                    case INT64: lng = lng == null ? new long[c] : Arrays.copyOf(lng, c); break;
+                    case INT64:
+                    case COUNTER: lng = lng == null ? new long[c] : Arrays.copyOf(lng, c); break;
                     case BOOL: bool = bool == null ? new boolean[c] : Arrays.copyOf(bool, c); break;
                     default: state = state == null ? new int[c] : Arrays.copyOf(state, c); break;
                     }
@@ -1168,7 +1343,7 @@ public final class EmbeddedDb implements AutoCloseable {
             }
             MemorySegment tsm = tsp.reinterpret(n * 8L);
             MemorySegment vm = c.get(PTR, 8).reinterpret((long) n * (t == ValueType.BOOL ? 1 : t == ValueType.FLOAT64
-                    || t == ValueType.INT64 ? 8 : 4));
+                    || t == ValueType.INT64 || t == ValueType.COUNTER ? 8 : 4));
             MemorySegment valid = c.get(PTR, 16);
             if (valid.address() != 0) {
                 int nb = (n + 7) >>> 3;
@@ -1183,7 +1358,8 @@ public final class EmbeddedDb implements AutoCloseable {
                 switch (t) {
                 case FLOAT32: MemorySegment.copy(vm, JAVA_FLOAT, off * 4L, f, fill, k); break;
                 case FLOAT64: MemorySegment.copy(vm, JAVA_DOUBLE, off * 8L, dbl, fill, k); break;
-                case INT64: MemorySegment.copy(vm, JAVA_LONG, off * 8L, lng, fill, k); break;
+                case INT64:
+                case COUNTER: MemorySegment.copy(vm, JAVA_LONG, off * 8L, lng, fill, k); break;
                 case BOOL:
                     for (int i = 0; i < k; i++)
                         bool[fill + i] = vm.get(JAVA_BYTE, off + i) != 0;
@@ -1226,6 +1402,7 @@ public final class EmbeddedDb implements AutoCloseable {
             case FLOAT32: c = Column.ofFloats(copy ? Arrays.copyOf(f, n) : f); break;
             case FLOAT64: c = Column.ofDoubles(copy ? Arrays.copyOf(dbl, n) : dbl); break;
             case INT64: c = Column.ofLongs(copy ? Arrays.copyOf(lng, n) : lng); break;
+            case COUNTER: c = Column.ofCounters(copy ? Arrays.copyOf(lng, n) : lng); break;
             case BOOL: c = Column.ofBools(copy ? Arrays.copyOf(bool, n) : bool); break;
             default: c = Column.ofStates(copy ? Arrays.copyOf(state, n) : state); break;
             }
@@ -2544,6 +2721,12 @@ public final class EmbeddedDb implements AutoCloseable {
             c = Column.ofLongs(v);
             break;
         }
+        case COUNTER: {
+            long[] v = new long[n];
+            MemorySegment.copy(vm.reinterpret(n * 8L), JAVA_LONG, 0, v, 0, n);
+            c = Column.ofCounters(v);
+            break;
+        }
         case BOOL: {
             boolean[] v = new boolean[n];
             MemorySegment b = vm.reinterpret(n);
@@ -2576,6 +2759,7 @@ public final class EmbeddedDb implements AutoCloseable {
         case FLOAT32: return Column.ofFloats();
         case FLOAT64: return Column.ofDoubles();
         case INT64: return Column.ofLongs();
+        case COUNTER: return Column.ofCounters();
         case BOOL: return Column.ofBools();
         default: return Column.ofStates();
         }

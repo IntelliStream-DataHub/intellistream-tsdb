@@ -85,6 +85,7 @@ final class Values {
             b.asDoubleBuffer().put(c.doubles, off, n);
             break;
         case INT64:
+        case COUNTER:
             if (n <= SMALL_BULK) {
                 long[] v = c.longs;
                 for (int i = 0; i < n; i++, p += 8)
@@ -137,6 +138,7 @@ final class Values {
             b.asDoubleBuffer().get(c.doubles, at, n);
             break;
         case INT64:
+        case COUNTER:
             if (n <= SMALL_BULK) {
                 long[] v = c.longs;
                 for (int i = 0; i < n; i++, p += 8)

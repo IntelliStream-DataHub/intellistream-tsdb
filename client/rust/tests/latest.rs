@@ -228,7 +228,7 @@ fn lookup_server() -> (String, std::thread::JoinHandle<(usize, usize)>) {
             s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
             let id: [u8; 4] = h[4..8].try_into().unwrap();
             match h[8] {
-                1 => reply(&mut s, id, 0, &[14u32.to_le_bytes(), [0; 4]].concat()),
+                1 => reply(&mut s, id, 0, &[tsdb_client::PROTOCOL_VERSION.to_le_bytes(), [0; 4]].concat()),
                 2 => {
                     total += 1;
                     let n = u16::from_le_bytes([p[1], p[2]]) as usize;
@@ -360,7 +360,7 @@ fn large_reply_uninit_read_and_eof() {
         let (mut s, _) = l.accept().unwrap();
         let (hid, hop) = read_req(&mut s).unwrap();
         assert_eq!(hop, 1); // HELLO
-        s.write_all(&reply_ack(hid, &[14u32.to_le_bytes(), [0; 4]].concat())).unwrap();
+        s.write_all(&reply_ack(hid, &[tsdb_client::PROTOCOL_VERSION.to_le_bytes(), [0; 4]].concat())).unwrap();
         let (qid, qop) = read_req(&mut s).unwrap();
         assert_eq!(qop, 15); // QUERY_VALUES
         let mut head = make_values_frame(qid, 0, 0, SMALL);
@@ -396,7 +396,7 @@ fn large_reply_uninit_read_and_eof() {
     let h2 = std::thread::spawn(move || {
         let (mut s, _) = l2.accept().unwrap();
         let (hid, _) = read_req(&mut s).unwrap();
-        s.write_all(&reply_ack(hid, &[14u32.to_le_bytes(), [0; 4]].concat())).unwrap();
+        s.write_all(&reply_ack(hid, &[tsdb_client::PROTOCOL_VERSION.to_le_bytes(), [0; 4]].concat())).unwrap();
         let (qid, _) = read_req(&mut s).unwrap();
         let big = make_values_frame(qid, 1, 0, ROWS);
         // Send header + 1.5 MiB (< 3.05 MiB) and drop the socket so `read_exact_uninit_unix` hits EOF.

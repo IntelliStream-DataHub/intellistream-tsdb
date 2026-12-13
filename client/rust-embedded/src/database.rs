@@ -25,11 +25,26 @@ impl Database for Db {
     fn series_create(&mut self, name: &str, ty: ValueType, path: Option<&str>) -> Result<SeriesId> {
         Db::series_create(self, name, ty, path)
     }
+    fn series_create_ex(&mut self, name: &str, ty: ValueType, path: Option<&str>, flags: u32) -> Result<SeriesId> {
+        Db::series_create_ex(self, name, ty, path, flags)
+    }
     fn series_type(&mut self, id: SeriesId) -> Result<ValueType> {
         Db::series_type(self, id)
     }
+    fn series_flags(&mut self, id: SeriesId) -> Result<u32> {
+        Db::series_flags(self, id)
+    }
     fn series_name(&mut self, id: SeriesId) -> Result<String> {
         Db::series_name(self, id)
+    }
+    fn counter_add(&mut self, series: SeriesId, ts: i64, delta: i64) -> Result<()> {
+        Db::counter_add(self, series, ts, delta)
+    }
+    fn counter_add_batch(&mut self, series: SeriesId, ts: &[i64], deltas: &[i64]) -> Result<()> {
+        Db::counter_add_batch(self, series, ts, deltas)
+    }
+    fn counter_total(&mut self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<i64> {
+        Db::counter_total(self, series, range)
     }
     fn state(&mut self, series: SeriesId, name: &str) -> Result<u32> {
         Db::state(self, series, name)
