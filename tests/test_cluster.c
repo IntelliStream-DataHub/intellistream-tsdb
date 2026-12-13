@@ -13742,8 +13742,13 @@ static void scen_openreadlead(void)
 static void scen_jointpause(void)
 {
     scenario("jointpause");
+    /* noclock + long flush-interval keep the leader's background flusher/clock from writing NOW markers,
+     * sealing idle memtables, and rotating WAL segments during the vol_main-only tickstall hold (under a real
+     * SIGSTOP/VM freeze those threads stop too; a post-resume flush/rotation/bulk-fetch burst on a loaded ASan
+     * runner is the likely cause of a follower exceeding the 1 s isr_lag_ms). */
     for (int i = 0; i < 3; i++) {
-        penv[i] = "TSDB_REPLD_TEST=tickstall";
+        penv[i] = "TSDB_REPLD_TEST=tickstall,noclock";
+        xargs[i] = "--flush-interval-ms 60000";
         start(i);
     }
     init_cluster(0, 600);

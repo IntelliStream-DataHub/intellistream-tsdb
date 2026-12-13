@@ -828,8 +828,16 @@ static void meta_msg(struct rvol *rv, const struct repl_msg *m)
     if (m->type == REPL_M_ISR_REQ) {
         if (!rv->isr_want || memcmp(&rv->isr_req, &m->meta, sizeof m->meta)) {
             trace_isr_req(rv, &m->meta);
-            say("volume %" PRIu32 ": asks for an ISR of %d members (ISR version %" PRIu64 ")", rv->number,
-                __builtin_popcount(m->meta.isr), m->meta.isr_version);
+            char detail[640] = "";
+            if (rv->core && repl_isr_why(rv->core) == REPL_WHY_DROP) {
+                char tb[512];
+                repl_debug(rv->core, tb, sizeof tb);
+                uint64_t now = now_ms();
+                long long res_age = rv->resumed_ms ? (long long)(now - rv->resumed_ms) : -1;
+                snprintf(detail, sizeof detail, ": drop, resumed_age_ms %lld, %s", res_age, tb);
+            }
+            say("volume %" PRIu32 ": asks for an ISR of %d members (ISR version %" PRIu64 ")%s", rv->number,
+                __builtin_popcount(m->meta.isr), m->meta.isr_version, detail);
         }
         rv->isr_req = m->meta;
         rv->isr_want = 1;
