@@ -979,8 +979,14 @@ static void test_review_regressions(const char *base)
     OK(wal_relog(edb, rdir, &relogged));
     CHECK(relogged == 5); /* 3 dup rows + 2 coalesced counter rows */
     /* Simulate outage halt without flushing edb; reopen fresh and verify exact counts/totals */
-    edb->retiring = true;
-    OK(eng_close(edb));
+    pthread_mutex_t rmu = PTHREAD_MUTEX_INITIALIZER;
+    char **kept = NULL;
+    size_t nkept = 0, capkept = 0;
+    OK(eng_retire(edb, &rmu, &kept, &nkept, &capkept));
+    for (size_t i = 0; i < nkept; i++)
+        free(kept[i]);
+    free(kept);
+    pthread_mutex_destroy(&rmu);
     tsdb *rdb = NULL;
     OK(tsdb_open(rdir, &eo, &rdb));
     tsdb_sid rdup = 0, rctr = 0;
