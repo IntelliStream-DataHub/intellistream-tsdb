@@ -26,7 +26,7 @@
 <div class="scrim" hidden></div>
 <div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
 <div class="doc-shell">
-<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html" aria-current="page">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="sql.html">SQL server</a></li><li><a href="mcp.html">MCP server</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html" aria-current="page">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
 <main id="main" class="doc">
 <h1>Cluster</h1>
 <p class="lead">Run <code>tsdbd</code> as a fault-tolerant cluster with replicated (<code>replicas=3</code>) or
@@ -34,12 +34,13 @@ erasure-coded (<code>ec=4+2</code>, <code>8+2</code>, <code>8+4</code>, <code>16
 failover and rebuilds, cluster-wide RBAC, optional InfiniBand/RoCE RDMA, and a built-in
 <a href="monitoring.html">monitoring web dashboard</a>.</p>
 
-<div class="note"><p><strong>Pre-1.0 status (0.11.0):</strong> Cluster mode is feature-complete for replicated and
-erasure-coded deployments &mdash; including automatic failover, margin-paced rebuilds, online backups, and
-fault-injection verification. There is <strong>no data migration support before <code>1.0</code></strong>:
-on-disk formats and protocols are intentionally free to break across <code>0.x</code> minor releases while
-converging on a stable, high-performance <code>1.0</code> format. Rolling binary upgrades apply only to
-compatible patch builds sharing the same compat triple (<code>10 14 12</code> in <code>0.11.x</code>).</p></div>
+<div class="note"><p><strong>Pre-1.0 status (0.12.0):</strong> Cluster mode is feature-complete for replicated and
+erasure-coded deployments &mdash; including automatic failover, margin-paced rebuilds, online backups,
+replicated <code>(session, seq)</code> retry idempotency, and fault-injection verification. There is
+<strong>no data migration support before <code>1.0</code></strong>: on-disk formats and protocols are intentionally free
+to break across <code>0.x</code> minor releases while converging on a stable, high-performance <code>1.0</code> format.
+Rolling binary upgrades apply only to compatible patch builds sharing the same compat triple
+(<code>11 14 13</code> in <code>0.12.x</code>).</p></div>
 
 <h2 id="concepts">How a cluster is organized</h2>
 <p>Every node in a cluster starts with <code>--cluster</code> and an explicit <code>--role</code> describing what
@@ -224,8 +225,13 @@ try (TsdbClusterClient cluster = TsdbClusterClient.connect(
 
 <h2 id="step7">Step 7: Test failover and day-2 recovery</h2>
 <p>Kill node 1 abruptly with <code>kill -9</code>. Within a few seconds the surviving nodes elect a new volume leader
-and mark node 1 <code>DOWN</code> while writes and reads continue uninterrupted. Starting node 1 again lets it rejoin
-and catch up automatically; if a host or disk is permanently lost, replace it in one command:</p>
+and mark node 1 <code>DOWN</code> while writes and reads continue uninterrupted. Because each volume's bounded
+<code>(session, seq)</code> table (up to 4,096 active sessions per volume and 64 in-flight sequence numbers per session)
+is recorded in the replicated log, carried on forwarded writes, and included in snapshots (see
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/design-v012.md">docs/design-v012.md</a>),
+clients retrying an in-flight write after failover have their retry deduplicated without duplicating rows or
+double-counting <code>counter</code> increments while the session stays in the LRU table. Starting node 1 again lets
+it rejoin and catch up automatically; if a host or disk is permanently lost, replace it in one command:</p>
 <pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 7: Test failover and day-2 recovery"># Simulate a node crash: stop node 1 and watch another node take leadership automatically
 kill -9 $(cat /tmp/tsdb-cluster/n1/pid)
 sleep 5
@@ -241,7 +247,7 @@ rm -rf /tmp/tsdb-cluster</code></pre>
 
 <h2 id="step8">Step 8: Erasure coding, backups, and rolling upgrades</h2>
 <p>As your cluster grows, the same CLI manages erasure-coded volumes (<code>ec=4+2</code> / <code>raidz2</code> and
-wider), online deduplicated physical backups, and zero-downtime rolling upgrades across <code>0.11.x</code> builds:</p>
+wider), online deduplicated physical backups, and zero-downtime rolling upgrades across <code>0.12.x</code> builds:</p>
 <pre><code class="language-sh" data-src="docs/cluster-guide.md#Step 8: Erasure coding, backups, and rolling upgrades"># Erasure-coded cluster (ec=4+2 / raidz2: tolerates 2 simultaneous node or disk losses, ~0.51x settled size)
 tsdb cluster create --secret-file /etc/tsdb/cluster.secret \
   --superuser admin --password-file /etc/tsdb/admin.pw \
@@ -253,7 +259,7 @@ tsdb cluster create --secret-file /etc/tsdb/cluster.secret \
 tsdb cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
 tsdb cluster backup verify /mnt/backup/tsdb
 
-# Rolling upgrade within 0.11.x (same compat triple 10 14 12), one node at a time
+# Rolling upgrade within 0.12.x (same compat triple 11 14 13), one node at a time
 tsdb cluster upgrade check 192.0.2.11:7071 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
 tsdb cluster node prepare 192.0.2.11:7071 1 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
 # ... restart node 1 with the new binary, repeat for each node, then finish:
@@ -269,6 +275,6 @@ tsdb cluster upgrade finish 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secr
 
 <nav class="pager" aria-label="Previous and next page"><a class="prev" href="monitoring.html"><span>Previous</span>Monitoring UI</a><a class="next" href="benchmarks.html"><span>Next</span>Benchmarks</a></nav></main>
 </div>
-<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: clients log in, but there is no encryption yet. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before you run it anywhere else.</p></div></footer>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: client connections support SCRAM-SHA-256 logins and optional TLS 1.2/1.3 (Rust, Python, Java clients), while peer and metrics ports are plaintext. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before exposing it.</p></div></footer>
 </body>
 </html>

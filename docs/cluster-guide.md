@@ -196,7 +196,7 @@ tsdb cluster create --secret-file /etc/tsdb/cluster.secret \
 tsdb cluster backup 192.0.2.11:7071 --to /mnt/backup/tsdb --secret-file /etc/tsdb/cluster.secret
 tsdb cluster backup verify /mnt/backup/tsdb
 
-# Rolling upgrade within 0.11.x (same compat triple 10 14 12), one node at a time
+# Rolling upgrade within 0.12.x (same compat triple 11 14 13), one node at a time
 tsdb cluster upgrade check 192.0.2.11:7071 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
 tsdb cluster node prepare 192.0.2.11:7071 1 --to /usr/local/bin/tsdbd --secret-file /etc/tsdb/cluster.secret
 # ... restart node 1 with the new binary, repeat for each node, then finish:

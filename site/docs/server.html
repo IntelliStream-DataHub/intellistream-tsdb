@@ -26,7 +26,7 @@
 <div class="scrim" hidden></div>
 <div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
 <div class="doc-shell">
-<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="server.html" aria-current="page">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="sql.html">SQL server</a></li><li><a href="mcp.html">MCP server</a></li><li><a href="server.html" aria-current="page">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
 <main id="main" class="doc">
 <h1>The server, tsdbd</h1>
 <p class="lead"><code>tsdbd</code> serves one database directory over TCP. Clients in C, Rust, Python and Java talk to
@@ -35,7 +35,8 @@ it. It runs one event loop (io_uring, or epoll where io_uring is off) and a pool
 <h2 id="start">Start it</h2>
 <p>The only flag you must give is the directory: <code>build/tsdbd --dir /data/sensors</code>. It listens on
 127.0.0.1, port 7070. The directory is created if it is missing. To listen on another address, add
-<code>--listen ADDR</code>; there is no encryption yet, so listen on a trusted network only.</p>
+<code>--listen ADDR</code>; enable TLS 1.2/1.3 on the client port with <code>--tls-cert</code> and <code>--tls-key</code>
+(supported by the Rust, Python, and Java clients) or listen on a trusted network only.</p>
 <p>It does not start until the database has a superuser, a user who may do everything (see
 <a href="#users">Users and logins</a> below). When it serves, it prints one line, for example:</p>
 <pre><code data-lang="plain" data-block="4" data-src="README.md#Quick start (5 minutes">tsdbd: serving /tmp/tsdb-qs/server on 127.0.0.1:17070, 32 workers, up to 10000 connections, login required, simd avx512, io io_uring</code></pre>
@@ -168,8 +169,8 @@ client.set_timeout(30.0)</code></pre></div>
 client.setRequestTimeout(Duration.ofSeconds(30));</code></pre></div>
 </div>
 
-<nav class="pager" aria-label="Previous and next page"><a class="prev" href="cli.html"><span>Previous</span>Command line</a><a class="next" href="users.html"><span>Next</span>Users and roles</a></nav></main>
+<nav class="pager" aria-label="Previous and next page"><a class="prev" href="mcp.html"><span>Previous</span>MCP server</a><a class="next" href="users.html"><span>Next</span>Users and roles</a></nav></main>
 </div>
-<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: clients log in, but there is no encryption yet. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before you run it anywhere else.</p></div></footer>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: client connections support SCRAM-SHA-256 logins and optional TLS 1.2/1.3 (Rust, Python, Java clients), while peer and metrics ports are plaintext. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before exposing it.</p></div></footer>
 </body>
 </html>

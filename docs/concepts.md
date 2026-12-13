@@ -7,7 +7,7 @@ and all four client libraries (C, Rust, Python, Java). Each fenced block is mirr
 ## Series and points
 
 ```sh
-# Create a series (default type: float32) and insert "timestamp_ms,value" rows
+# Create a series (default type: float32; allows duplicate same-ms timestamps) and insert rows
 tsdb /data/sensors create pump7.flow
 printf "1700000000000,42.5\n1700000060000,43.1\n" | tsdb /data/sensors insert pump7.flow
 ```
@@ -47,10 +47,46 @@ float[] vals = {42.5f, 43.1f};
 client.insert(flow, ts, vals);
 ```
 
+## Unique timestamps (UNIQUE_TS)
+
+```sh
+# Opt into last-write-wins unique timestamps at series creation time (immutable)
+tsdb /data/sensors create pump7.setpoint --type float32 --unique-ts
+```
+
+```c
+/* C (libtsdbclient): opt into last-write-wins unique timestamps and inspect flags */
+tsdb_sid setpoint;
+tsdbc_series_create_ex(c, "pump7.setpoint", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &setpoint);
+
+uint32_t flags = 0;
+tsdbc_series_flags(c, setpoint, &flags); /* (flags & TSDB_SERIES_UNIQUE_TS) != 0 */
+```
+
+```rust
+// Rust (intellistream-tsdb-client): opt into last-write-wins unique timestamps
+let setpoint = client.series_create_unique("pump7.setpoint", ValueType::Float32, None)?;
+// Equivalent: client.series_create_ex("pump7.setpoint", ValueType::Float32, None, SERIES_UNIQUE_TS)?;
+let is_unique = (client.series_flags(setpoint)? & SERIES_UNIQUE_TS) != 0;
+```
+
+```python
+# Python (intellistream-tsdb-client): opt into last-write-wins unique timestamps
+setpoint = client.series_create("pump7.setpoint", "float32", unique_ts=True)
+flags = client.series_flags(setpoint)  # bit 0 (1) = UNIQUE_TS
+```
+
+```java
+// Java (tsdb-client): opt into last-write-wins unique timestamps
+long setpoint = client.seriesCreate("pump7.setpoint", ValueType.FLOAT32, null, true);
+// Equivalent: client.seriesCreateEx("pump7.setpoint", ValueType.FLOAT32, null, TsdbClient.SERIES_UNIQUE_TS);
+boolean isUnique = (client.seriesFlags(setpoint) & TsdbClient.SERIES_UNIQUE_TS) != 0;
+```
+
 ## Value types
 
 ```sh
-# Choose the type at creation time: float32 (default), float64, int64, bool, or state
+# Choose the type at creation time: float32 (default), float64, int64, bool, state, or counter
 tsdb /data/sensors create meter.wh --type int64
 tsdb /data/sensors create pump7.mode --type state
 
@@ -105,6 +141,67 @@ client.insertSeriesValues(energy, ts, Column.ofLongs(1000, 0, 1250).withNulls(un
 
 int running = client.state(mode, "running");
 client.insertSeriesValues(mode, new long[] {t0}, Column.ofStates(running));
+```
+
+## Persistent counters
+
+```sh
+# Create a persistent counter; same-ms deltas coalesce automatically by saturating addition
+tsdb /data/sensors create api.requests --type counter
+printf "1700000000000,1\n1700000000000,4\n1700000060000,10\n" | tsdb /data/sensors insert api.requests
+
+# Raw rows show coalesced per-ms totals (5 at 1700000000000, 10 at 1700000060000)
+tsdb /data/sensors query api.requests 1700000000000 1700000120000 raw
+
+# Fast range total served directly from exact 128-bit granule summaries (15)
+tsdb /data/sensors query api.requests 1700000000000 1700000120000 sum
+```
+
+```c
+/* C (libtsdbclient): create a TSDB_COUNTER, add single/batch deltas, and read fast range total */
+tsdb_sid reqs;
+tsdbc_series_create(c, "api.requests", TSDB_COUNTER, NULL, &reqs);
+
+tsdbc_counter_add(c, reqs, t0, 1);
+int64_t ts[2] = {t0, t0 + TSDB_MINUTES(1)};
+int64_t deltas[2] = {4, 10};
+tsdbc_counter_add_batch(c, reqs, ts, deltas, 2);
+
+int64_t total = 0;
+tsdbc_counter_total(c, reqs, t0, t0 + TSDB_MINUTES(2), &total); /* 15 */
+```
+
+```rust
+// Rust (intellistream-tsdb-client): create counter, increment/add batch, and read fast range total
+let reqs = client.counter_create("api.requests", None)?;
+
+client.counter_increment(reqs, t0)?;
+client.counter_add(reqs, t0, 4)?;
+client.counter_add_batch(reqs, &[t0 + 60_000, t0 + 120_000], &[10, 5])?;
+
+let total = client.counter_total(reqs, t0..t0 + 180_000)?; // 20
+```
+
+```python
+# Python (intellistream-tsdb-client): create counter, increment/add batch, and read fast range total
+reqs = client.counter_create("api.requests")
+
+client.counter_increment(reqs, t0)
+client.counter_add(reqs, t0, 4)
+client.counter_add_batch(reqs, [t0 + 60_000, t0 + 120_000], [10, 5])
+
+total = client.counter_total(reqs, t0, t0 + 180_000)  # 20
+```
+
+```java
+// Java (tsdb-client): create counter, increment/add batch, and read fast range total
+long reqs = client.counterCreate("api.requests");
+
+client.counterIncrement(reqs, t0);
+client.counterAdd(reqs, t0, 4L);
+client.counterAddBatch(reqs, new long[] {t0 + 60_000, t0 + 120_000}, new long[] {10L, 5L});
+
+long total = client.counterTotal(reqs, t0, t0 + 180_000); // 20
 ```
 
 ## Raw points

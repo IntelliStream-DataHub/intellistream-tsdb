@@ -26,7 +26,7 @@
 <div class="scrim" hidden></div>
 <div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
 <div class="doc-shell">
-<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html" aria-current="page">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html" aria-current="page">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="sql.html">SQL server</a></li><li><a href="mcp.html">MCP server</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
 <main id="main" class="doc">
 <h1>What tsdb is</h1>
 <p class="lead">tsdb is a small, fast time series database written in C. It stores readings from sensors, one series
@@ -52,30 +52,44 @@ the same data;</li>
 <dd>Link <code>libtsdb.a</code> into a C program, or use the embedded mode of the Rust, Python or Java clients. The
 database is a directory on disk. There is no server and no network.</dd>
 <dt>As a server, tsdbd</dt>
-<dd>Run <code>tsdbd</code> and talk to it over TCP from C, Rust, Python or Java. One server answers many clients at
-once.</dd>
+<dd>Run <code>tsdbd</code> and talk to it over TCP (with optional TLS 1.2/1.3 from Rust, Python, and Java clients, or
+RDMA from C and Java native) from C, Rust, Python or Java. One server answers many clients at once, or run a replicated
+/ erasure-coded <a href="cluster.html">cluster</a>.</dd>
+<dt>Over SQL or MCP (v0.12.0)</dt>
+<dd>Run <a href="sql.html"><code>tsdb-sql</code></a> (Apache DataFusion + <code>pgwire</code>) to query and insert with
+<code>psql</code> or any PostgreSQL driver, or <a href="mcp.html"><code>tsdb-mcp</code></a> to expose time series data
+safely to AI assistants over stdio or HTTP/SSE.</dd>
 </dl>
 
 <h2 id="what-it-is-not">What it is not</h2>
 <ul>
-<li>It is not a SQL database. There are no tables and no joins. You ask for a series and a time range.</li>
-<li>Clients log in, and each user gets rights on some series, but there is no encryption yet. Run it on a trusted
-network only. See
-<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a>.</li>
-<li>It is still young. Version 0.9.0 is the first release. Until 1.0, a new 0.x version may not open the files of an
-older one; you then move your data with <a href="operations.html#backup">export and import</a>.</li>
+<li>The core storage engine is purpose-built for time series rather than general relational OLTP. When you want SQL
+queries, joins, or <code>psql</code> / BI tool access on top of your series, run the companion
+<a href="sql.html"><code>tsdb-sql</code></a> server.</li>
+<li>Client connections support SCRAM-SHA-256 logins, RBAC grants, and optional TLS 1.2/1.3 with mTLS/SNI (Rust, Python,
+and Java clients; the C client and CLI are plaintext-only). Cluster peer and metrics ports remain intended for a trusted
+network. See <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a>.</li>
+<li>It is still pre-1.0. Until 1.0, a new 0.x minor version may not open the files of an older one; you then move your
+data with <a href="operations.html#backup">export and import</a>.</li>
 </ul>
 
 <h2 id="features">What it can do</h2>
 <ul>
-<li>Values can be float32, float64, int64, bool or a state (a text label from a small set, like "running"). Any value
-may be missing (null). Times are in milliseconds.</li>
-<li>Writing a value for a time that already exists replaces it. You never get duplicates back.</li>
+<li>Values can be float32, float64, int64, bool, state (a text label from a small set, like "running"), or
+<a href="concepts.html#counters">counter</a> (fast persistent signed int64 deltas with same-ms saturating coalescing and
+range totals answered from granule statistics). Any value may be missing (null). Times are in milliseconds.</li>
+<li>By default (v0.12.0), multiple values at the same millisecond are preserved in insertion order. Series needing
+last-write-wins overwrite semantics opt into <a href="concepts.html#unique-ts"><code>UNIQUE_TS</code></a> at creation
+time, and <a href="concepts.html#idempotency">HA <code>(session, seq)</code> retry idempotency</a> deduplicates retried
+writes and counter increments across reconnects and failovers within each volume's bounded session table (up to 4,096
+active sessions per volume, 64 in-flight sequence numbers per session).</li>
 <li>Read raw points, or summaries per time bucket: fixed buckets (every 5 minutes) or calendar ones (day, week, month,
 quarter, year) in your time zone.</li>
 <li>Downsample a series for a chart (LTTB), get the spread of each bucket, and time-weighted averages.</li>
 <li>Delete or replace the values of a range, and let old values expire with a retention period.</li>
 <li>Ask about many series in one request, all read at the same instant.</li>
+<li>Query with standard PostgreSQL tools via <a href="sql.html"><code>tsdb-sql</code></a> and connect AI assistants via
+<a href="mcp.html"><code>tsdb-mcp</code></a>.</li>
 <li>Safe writes: data is on disk when a write returns.</li>
 <li>One writer and any number of read-only followers can share a directory, also over NFS.</li>
 <li>An <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/tree/main/connectors/pulsar">Apache
@@ -94,6 +108,6 @@ source, the issues and the releases are on <a href="https://github.com/IntelliSt
 
 <nav class="pager" aria-label="Previous and next page"><a class="next" href="install.html"><span>Next</span>Install and build</a></nav></main>
 </div>
-<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: clients log in, but there is no encryption yet. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before you run it anywhere else.</p></div></footer>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: client connections support SCRAM-SHA-256 logins and optional TLS 1.2/1.3 (Rust, Python, Java clients), while peer and metrics ports are plaintext. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before exposing it.</p></div></footer>
 </body>
 </html>

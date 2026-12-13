@@ -231,7 +231,10 @@
             "package private protected public return short static super switch synchronized this throw throws try " +
             "var void volatile while true false",
         python: "and as assert async await break class continue def del elif else except False finally for from " +
-            "global if import in is lambda None nonlocal not or pass raise return True try while with yield"
+            "global if import in is lambda None nonlocal not or pass raise return True try while with yield",
+        sql: "SELECT FROM WHERE AND OR NOT IN BETWEEN IS NULL AS GROUP BY ORDER ASC DESC LIMIT OFFSET HAVING JOIN " +
+            "INNER LEFT RIGHT FULL OUTER ON UNION ALL DISTINCT INSERT INTO VALUES BEGIN COMMIT ROLLBACK TRUE FALSE " +
+            "INTERVAL CASE WHEN THEN ELSE END CAST"
     };
 
     function words(list) {
@@ -258,7 +261,10 @@
             ["num", NUM]],
         toml: [["com", "#.*"], ["meta", "^\\s*\\[[^\\]\\n]*\\]"], ["var", "[\\w.-]+(?=\\s*=)"], ["str", STR],
             ["num", NUM + "|\\b(?:true|false)\\b"]],
-        xml: [["com", "<!--[\\s\\S]*?-->"], ["kw", "</?[\\w:.-]+|/?>"], ["var", "[\\w:-]+(?==)"], ["str", STR]]
+        xml: [["com", "<!--[\\s\\S]*?-->"], ["kw", "</?[\\w:.-]+|/?>"], ["var", "[\\w:-]+(?==)"], ["str", STR]],
+        json: [["var", STR + "(?=\\s*:)"], ["str", STR], ["num", "-?" + NUM + "|\\b(?:true|false|null)\\b"]],
+        sql: [["com", "--.*|/\\*[\\s\\S]*?\\*/"], ["str", "'(?:''|[^'\\n])*'"], ["var", STR],
+            ["meta", "^\\\\[a-zA-Z]+\\b"], ["kw", words(KW.sql)], ["fn", CALL], ["num", NUM]]
     };
     var hlRe = {};
 

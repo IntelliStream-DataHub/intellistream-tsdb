@@ -218,3 +218,76 @@ build/codec-bench
 build/type-bench
 build/tsdb-bench
 ```
+
+## SQL server startup
+
+```sh
+# Build the release binary (placed at sql/target/release/tsdb-sql)
+cd sql && cargo build --release
+
+# Start against a standalone tsdbd or comma-separated cluster seed list (PG auth passthrough)
+./target/release/tsdb-sql --tsdb 127.0.0.1:7070 --listen 127.0.0.1:5432
+
+# Static credentials with password file (loopback --trust-local optional)
+./target/release/tsdb-sql --tsdb node1:7070,node2:7070,node3:7070 \
+    --listen 127.0.0.1:5432 --user reader --password-file /etc/tsdb/reader.pw
+```
+
+## SQL psql queries
+
+```sh
+# Connect with psql (prompts for password when tsdbd requires login)
+psql -h 127.0.0.1 -p 5432 -U alice -d tsdb
+```
+
+```sql
+-- Inspect tables (tsdb.series, tsdb.points, and every visible series as a table)
+\dt
+
+-- List visible series with their type, volume, and retention policy
+SELECT name, type, volume, retention_ms
+FROM tsdb.series
+ORDER BY name;
+
+-- Unified points table with series + timestamp predicate pushdown
+SELECT series, time_bucket('15 minutes', ts) AS bucket,
+       AVG(value) AS avg_val, MAX(value) AS max_val, COUNT(*) AS n
+FROM tsdb.points
+WHERE series IN ('cpu.host1', 'cpu.host2')
+  AND ts >= '2026-01-01T00:00:00Z' AND ts < '2026-01-02T00:00:00Z'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+-- Dynamic per-series table with typed value column and time_bucket
+SELECT time_bucket('5 minutes', ts) AS bucket, AVG(value), COUNT(*)
+FROM "cpu.host1"
+WHERE ts BETWEEN '2026-01-01T00:00:00Z' AND '2026-01-01T06:00:00Z'
+GROUP BY 1
+ORDER BY 1;
+
+-- Sum a persistent counter series by hour
+SELECT time_bucket('1 hour', ts) AS hour, SUM(value) AS requests
+FROM "api.requests"
+WHERE ts >= '2026-01-01T00:00:00Z' AND ts < '2026-01-02T00:00:00Z'
+GROUP BY 1
+ORDER BY 1;
+```
+
+## MCP server startup
+
+```sh
+# Build the release binary (placed at mcp/target/release/tsdb-mcp)
+cd mcp && cargo build --release
+
+# Run over stdio (default, read-only) with password file
+./target/release/tsdb-mcp --addr 127.0.0.1:7070 \
+    --user reader --password-file /etc/tsdb/reader.pw
+
+# Serve over HTTP/SSE on loopback (Streamable HTTP /mcp + legacy /sse + /health)
+./target/release/tsdb-mcp --addr node1:7070,node2:7070,node3:7070 \
+    --http 127.0.0.1:8080 --user reader --password-file /etc/tsdb/reader.pw
+
+# Explicitly opt into mutating tools (create_series, insert_points, increment_counter, set_retention)
+TSDB_PASSWORD_FILE=/etc/tsdb/writer.pw ./target/release/tsdb-mcp \
+    --addr 127.0.0.1:7070 --user writer --allow-write
+```

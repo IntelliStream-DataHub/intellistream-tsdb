@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SQL server (tsdb-sql)</title>
+<meta name="description" content="tsdb docs|PostgreSQL-compatible SQL server for tsdb (tsdb-sql): Apache DataFusion, pgwire, psql, tsdb.series, tsdb.points, per-series tables, time_bucket, predicate pushdown, INSERT INTO, and SCRAM-SHA-256 auth passthrough.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="../assets/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="../assets/site.css">
+<link rel="stylesheet" href="../assets/versions.css">
+<script src="../assets/site.js"></script>
+<script src="../assets/versions.js"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>tsdb</span></a>
+<nav class="topnav" id="topnav" aria-label="Main"><a href="../index.html">Home</a><a href="../docs/index.html" aria-current="page">Docs</a><a href="../docs/benchmarks.html">Benchmarks</a><a class="gh" href="https://github.com/IntelliStream-DataHub/intellistream-tsdb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a></nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="sql.html" aria-current="page">SQL server</a></li><li><a href="mcp.html">MCP server</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<main id="main" class="doc">
+<h1>SQL server (<code>tsdb-sql</code>)</h1>
+<p class="lead"><code>tsdb-sql</code> is a standalone Rust PostgreSQL wire-protocol SQL server for <code>tsdb</code>,
+powered by Apache DataFusion and <code>pgwire</code>. Connect with <code>psql</code>, <code>tokio-postgres</code>,
+<code>psycopg</code>, <code>pgx</code>, JDBC, or any standard PostgreSQL client driver.</p>
+
+<h2 id="start">Build and start</h2>
+<p><code>tsdb-sql</code> lives in <code>sql/</code> (licensed under AGPL-3.0-only) and connects to a standalone
+<code>tsdbd</code> or a comma-separated cluster seed list:</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#SQL server startup"># Build the release binary (placed at sql/target/release/tsdb-sql)
+cd sql &amp;&amp; cargo build --release
+
+# Start against a standalone tsdbd or comma-separated cluster seed list (PG auth passthrough)
+./target/release/tsdb-sql --tsdb 127.0.0.1:7070 --listen 127.0.0.1:5432
+
+# Static credentials with password file (loopback --trust-local optional)
+./target/release/tsdb-sql --tsdb node1:7070,node2:7070,node3:7070 \
+    --listen 127.0.0.1:5432 --user reader --password-file /etc/tsdb/reader.pw</code></pre>
+<p>You can also run it directly from the repository root with Cargo:</p>
+<pre><code class="language-sh" data-src="sql/README.md#Quick start"># Against a local tsdbd (single node or comma-separated cluster seed list)
+cargo run --manifest-path sql/Cargo.toml -- \
+    --tsdb 127.0.0.1:7070 \
+    --listen 127.0.0.1:5432
+
+# Query with psql
+psql -h 127.0.0.1 -p 5432 -U alice -d tsdb</code></pre>
+
+<h2 id="flags">Flags and environment variables</h2>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Flag</th><th scope="col">Env var</th><th scope="col">Default</th><th scope="col">Description</th></tr></thead>
+<tbody>
+<tr><td><code>--tsdb &lt;ADDR&gt;</code></td><td><code>TSDB_ADDR</code></td><td><code>127.0.0.1:7070</code></td><td><code>tsdbd</code> address or comma-separated cluster seed list</td></tr>
+<tr><td><code>--listen &lt;ADDR&gt;</code></td><td><code>TSDB_SQL_LISTEN</code></td><td><code>127.0.0.1:5432</code></td><td>PostgreSQL wire-protocol listen address</td></tr>
+<tr><td><code>--user &lt;USER&gt;</code></td><td><code>TSDB_USER</code></td><td><em>(none)</em></td><td>Static <code>tsdbd</code> username (omit for PG startup passthrough or <code>--no-auth</code>)</td></tr>
+<tr><td><code>--password &lt;PW&gt;</code></td><td><code>TSDB_PASSWORD</code></td><td><em>(none)</em></td><td>Static <code>tsdbd</code> password (prefer <code>TSDB_PASSWORD</code> or <code>--password-file</code> over argv)</td></tr>
+<tr><td><code>--password-file &lt;PATH&gt;</code></td><td><code>TSDB_PASSWORD_FILE</code></td><td><em>(none)</em></td><td>Read static <code>tsdbd</code> password from the first line of file (requires <code>--user</code>)</td></tr>
+<tr><td><code>--trust-local</code></td><td>&mdash;</td><td><code>false</code></td><td>Allow unauthenticated PG clients on loopback when <code>--user</code> is set (refused on non-loopback)</td></tr>
+<tr><td><code>--connect-timeout-s &lt;S&gt;</code></td><td>&mdash;</td><td><code>10</code></td><td>Backend connection timeout in seconds</td></tr>
+<tr><td><code>--cache-ttl-s &lt;S&gt;</code></td><td>&mdash;</td><td><code>5</code></td><td>Series metadata cache TTL in seconds</td></tr>
+</tbody></table></div>
+
+<h2 id="model">SQL data model</h2>
+<p>All tables live in the <code>tsdb</code> catalog and default <code>tsdb</code> schema, backed by a lightweight
+<code>pg_catalog</code> and <code>information_schema</code> so <code>psql</code> introspection commands such as
+<code>\dt</code> and <code>\d</code> work out of the box. Under v0.12.0 (wire protocol 16), series discovery uses
+RBAC-filtered <code>SERIES_LIST</code> so restricted users see only the series they hold <code>read</code> rights on.</p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Table</th><th scope="col">Columns</th><th scope="col">Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>tsdb.series</code></td><td><code>(name TEXT, type TEXT, volume INT, retention_ms BIGINT)</code></td><td>Catalog of visible series and their metadata</td></tr>
+<tr><td><code>tsdb.points</code></td><td><code>(series TEXT, ts TIMESTAMP, value DOUBLE, int_value BIGINT, bool_value BOOLEAN, state_value TEXT)</code></td><td>Unified table across all series; <code>value</code> widens numeric, counter, and bool readings to <code>DOUBLE</code> for <code>AVG</code>/<code>SUM</code>/<code>MIN</code>/<code>MAX</code></td></tr>
+<tr><td><code>"&lt;series&gt;"</code></td><td><code>(ts TIMESTAMP, value &lt;typed&gt;)</code></td><td>Dynamic per-series table exposing every series directly by name with its native Arrow/SQL type (double-quote names containing dots or slashes, e.g. <code>"cpu.host1"</code>)</td></tr>
+</tbody></table></div>
+
+<h2 id="queries">Querying with <code>psql</code> and <code>time_bucket</code></h2>
+<p>Connect with <code>psql</code> and run standard SQL queries, window functions, joins, and the built-in
+<code>time_bucket(interval, ts [, origin])</code> scalar UDF (accepting interval strings such as
+<code>'5 minutes'</code> or SQL <code>INTERVAL '1 hour'</code> over <code>TIMESTAMP</code> or epoch-ms
+<code>BIGINT</code>):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#SQL psql queries"># Connect with psql (prompts for password when tsdbd requires login)
+psql -h 127.0.0.1 -p 5432 -U alice -d tsdb</code></pre>
+<pre><code class="language-sql" data-src="docs/site-examples.md#SQL psql queries">-- Inspect tables (tsdb.series, tsdb.points, and every visible series as a table)
+\dt
+
+-- List visible series with their type, volume, and retention policy
+SELECT name, type, volume, retention_ms
+FROM tsdb.series
+ORDER BY name;
+
+-- Unified points table with series + timestamp predicate pushdown
+SELECT series, time_bucket('15 minutes', ts) AS bucket,
+       AVG(value) AS avg_val, MAX(value) AS max_val, COUNT(*) AS n
+FROM tsdb.points
+WHERE series IN ('cpu.host1', 'cpu.host2')
+  AND ts &gt;= '2026-01-01T00:00:00Z' AND ts &lt; '2026-01-02T00:00:00Z'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+-- Dynamic per-series table with typed value column and time_bucket
+SELECT time_bucket('5 minutes', ts) AS bucket, AVG(value), COUNT(*)
+FROM "cpu.host1"
+WHERE ts BETWEEN '2026-01-01T00:00:00Z' AND '2026-01-01T06:00:00Z'
+GROUP BY 1
+ORDER BY 1;
+
+-- Sum a persistent counter series by hour
+SELECT time_bucket('1 hour', ts) AS hour, SUM(value) AS requests
+FROM "api.requests"
+WHERE ts &gt;= '2026-01-01T00:00:00Z' AND ts &lt; '2026-01-02T00:00:00Z'
+GROUP BY 1
+ORDER BY 1;</code></pre>
+
+<h2 id="pushdown">Predicate pushdown</h2>
+<p><code>tsdb-sql</code> pushes filters on <code>series</code> (<code>=</code>, <code>IN (...)</code>, <code>OR</code>) and
+<code>ts</code> (<code>&gt;=</code>, <code>&gt;</code>, <code>&lt;=</code>, <code>&lt;</code>, <code>=</code>,
+<code>BETWEEN</code>) directly into <code>tsdb</code> range queries so DataFusion scans only the requested series and
+time window rather than pulling full histories. Lossy casts on <code>ts</code> (such as
+<code>ts::date = DATE '2026-01-01'</code>) are kept in DataFusion rather than turned into point bounds, preserving exact
+SQL semantics.</p>
+
+<h2 id="inserts">Writing with <code>INSERT INTO</code></h2>
+<p>Insert rows through either the unified <code>points</code> table or a per-series table:</p>
+<pre><code class="language-sql" data-src="sql/README.md#Inserts">INSERT INTO points (series, ts, value)
+VALUES ('cpu.host1', '2026-01-01 00:00:00', 42.5);
+
+INSERT INTO "cpu.host1" (ts, value)
+VALUES ('2026-01-01 00:01:00', 43.0);</code></pre>
+<ul>
+<li><strong>Per-series durability:</strong> <code>tsdb</code> writes are immediately durable per series. An
+<code>INSERT INTO points</code> spanning multiple series writes one series at a time and is not atomic across series.</li>
+<li><strong>Transactions:</strong> <code>BEGIN</code> and <code>COMMIT</code> are accepted for driver compatibility;
+<code>ROLLBACK</code> after any <code>INSERT</code> in the transaction returns SQLSTATE <code>0A000</code> because
+committed <code>tsdb</code> writes cannot be rolled back.</li>
+<li><strong>Strict integer checks:</strong> non-integer or non-finite floats are rejected when inserting into
+<code>int64</code> or <code>counter</code> series.</li>
+</ul>
+
+<h2 id="auth">Authentication and security</h2>
+<ol>
+<li><strong>SCRAM-SHA-256 passthrough (recommended default):</strong> omit <code>--user</code> and
+<code>--password</code>. When <code>tsdbd</code> requires login, <code>tsdb-sql</code> prompts for a password in the
+PostgreSQL startup handshake and authenticates to <code>tsdbd</code> over SCRAM-SHA-256 using the client's
+<code>(user, password)</code>, preserving per-user RBAC grants end to end. Against a <code>tsdbd --no-auth</code>
+instance, connections proceed without a password prompt.</li>
+<li><strong>Static credentials:</strong> pass <code>--user</code> with <code>--password-file</code> or
+<code>TSDB_PASSWORD</code>. By default, PostgreSQL clients must still present matching credentials; pass
+<code>--trust-local</code> (accepted <strong>only</strong> on loopback <code>--listen</code> addresses) to let trusted
+local clients connect without re-entering the password.</li>
+<li><strong>Transport security:</strong> <code>tsdb-sql</code> does not terminate TLS on the PostgreSQL listener. Bind
+to loopback (<code>127.0.0.1</code>) or place a TLS terminator or SSH tunnel in front of it when exposing over a
+network.</li>
+</ol>
+
+<nav class="pager" aria-label="Previous and next page"><a class="prev" href="cli.html"><span>Previous</span>Command line</a><a class="next" href="mcp.html"><span>Next</span>MCP server</a></nav></main>
+</div>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: client connections support SCRAM-SHA-256 logins and optional TLS 1.2/1.3 (Rust, Python, Java clients), while peer and metrics ports are plaintext. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before exposing it.</p></div></footer>
+</body>
+</html>
