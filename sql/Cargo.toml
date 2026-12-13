@@ -1,0 +1,42 @@
+[package]
+name = "tsdb-sql"
+version = "0.12.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.95"
+description = "PostgreSQL-compatible SQL server for tsdb, powered by Apache DataFusion and pgwire"
+publish = false
+readme = "README.md"
+keywords = ["timeseries", "database", "sql", "datafusion", "postgresql"]
+categories = ["database"]
+
+[lib]
+name = "tsdb_sql"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tsdb-sql"
+path = "src/main.rs"
+
+[dependencies]
+tsdb-client = { package = "intellistream-tsdb-client", path = "../client/rust" }
+datafusion = { version = "56", default-features = false, features = [
+    "sql",
+    "datetime_expressions",
+    "math_expressions",
+    "regex_expressions",
+    "string_expressions",
+    "unicode_expressions",
+    "nested_expressions",
+] }
+pgwire = { version = "0.42", default-features = false, features = ["server-api", "pg-type-chrono"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+async-trait = "0.1"
+futures = "0.3"
+clap = { version = "4", features = ["derive", "env"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
