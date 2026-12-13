@@ -2587,9 +2587,9 @@ static void test_reconnect_after_lost_ack_no_duplicate(const char *root)
 typedef struct delay_first_proxy {
     int lfd;
     int srv_port;
-    _Atomic int in_flight;
-    _Atomic int release;
-    _Atomic int stop;
+    _Atomic int64_t in_flight;
+    _Atomic int64_t release;
+    _Atomic int64_t stop;
 } delay_first_proxy;
 
 static void *delay_first_proxy_main(void *arg)
