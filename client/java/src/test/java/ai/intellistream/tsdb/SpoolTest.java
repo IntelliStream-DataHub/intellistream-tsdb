@@ -873,4 +873,87 @@ class SpoolTest {
             TsdbServer.delete(root);
         }
     }
+
+    @Test
+    void connectFailureSpillsAsFlagBatch() throws Exception {
+        Path root = TsdbServer.scratch("tsdb-java-spool-connfail-batch");
+        try {
+            // Part A: connect failure + close() -> single 10-record FLAG_BATCH frame
+            Path sdirA = root.resolve("sp_a");
+            SpoolOptions optsA = SpoolOptions.of(sdirA)
+                    .memBytes(4096)
+                    .segmentBytes(16384)
+                    .initialBackoff(Duration.ofSeconds(5))
+                    .maxBackoff(Duration.ofSeconds(5));
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", optsA)) {
+                sp.write("offline.batch", new long[] { 1000L }, new float[] { 0.0f });
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (sp.stats().lastErrorCode() == 0 && System.nanoTime() < deadline)
+                    Thread.sleep(10);
+                assertTrue(sp.stats().lastErrorCode() != 0, "drainer never observed connect failure");
+                for (int i = 1; i < 10; i++)
+                    sp.write("offline.batch", new long[] { 1000L + i }, new float[] { i });
+            }
+            byte[] dataA = Files.readAllBytes(sdirA.resolve("seg-0000000000000001.spool"));
+            assertTrue(dataA.length > 16);
+            int off = 16;
+            int nframes = 0;
+            while (off < dataA.length) {
+                ByteBuffer bb = ByteBuffer.wrap(dataA, off, 28).slice().order(ByteOrder.LITTLE_ENDIAN);
+                int plen = bb.getInt(0);
+                long seq = bb.getLong(8);
+                int flags = dataA[off + 8 + 9] & 0xff;
+                int rc = bb.getInt(8 + 16);
+                assertEquals(0x04, flags, "expected FLAG_BATCH frame");
+                assertEquals(10L, seq);
+                assertEquals(10, rc);
+                nframes++;
+                off += 8 + plen;
+            }
+            assertEquals(1, nframes);
+            assertEquals(dataA.length, off);
+
+            // Part B: connect failure + mid-run memBytes overflow -> every frame is FLAG_BATCH
+            Path sdirB = root.resolve("sp_b");
+            SpoolOptions optsB = SpoolOptions.of(sdirB)
+                    .memBytes(512)
+                    .segmentBytes(16384)
+                    .initialBackoff(Duration.ofSeconds(5))
+                    .maxBackoff(Duration.ofSeconds(5));
+            try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", optsB)) {
+                sp.write("offline.overflow", new long[] { 1000L }, new float[] { 0.0f });
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (sp.stats().lastErrorCode() == 0 && System.nanoTime() < deadline)
+                    Thread.sleep(10);
+                assertTrue(sp.stats().lastErrorCode() != 0, "drainer never observed connect failure");
+                for (int i = 1; i < 21; i++)
+                    sp.write("offline.overflow", new long[] { 1000L + i }, new float[] { i });
+                assertTrue(sp.stats().diskBytes() > 0, "expected mid-run ring overflow spill before close");
+            }
+            byte[] dataB = Files.readAllBytes(sdirB.resolve("seg-0000000000000001.spool"));
+            assertTrue(dataB.length > 16);
+            off = 16;
+            nframes = 0;
+            long totalOrig = 0;
+            while (off < dataB.length) {
+                ByteBuffer bb = ByteBuffer.wrap(dataB, off, 28).slice().order(ByteOrder.LITTLE_ENDIAN);
+                int plen = bb.getInt(0);
+                int flags = dataB[off + 8 + 9] & 0xff;
+                int rc = bb.getInt(8 + 16);
+                // Frame 0 (covering seq 1) must be a multi-record FLAG_BATCH, never a split-off raw seq 1.
+                if (nframes == 0) {
+                    assertEquals(0x04, flags, "expected FLAG_BATCH head frame");
+                    assertTrue(rc > 1, "expected multi-record FLAG_BATCH head frame");
+                }
+                totalOrig += (flags & 0x04) != 0 ? rc : 1L;
+                nframes++;
+                off += 8 + plen;
+            }
+            assertTrue(nframes >= 1);
+            assertEquals(21L, totalOrig);
+            assertEquals(dataB.length, off);
+        } finally {
+            TsdbServer.delete(root);
+        }
+    }
 }

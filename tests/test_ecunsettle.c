@@ -343,7 +343,7 @@ static void setup_lww_settled(eng *db, int64_t key, uint32_t *s_out, acc *oracle
                               part_sig *all_sigs, size_t *nall)
 {
     uint32_t s = 0;
-    CHECK(eng_series(db, "s", TSDB_FLOAT32, &s) == 0);
+    CHECK(eng_series_ex(db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &s) == 0);
     *s_out = s;
     int64_t base = key * DAY;
     /* Part 0: timestamps base + 0, 1000, ... with bias 10.0 */
@@ -686,8 +686,10 @@ static void case_oracle_twins(void)
     eng *eB = hB.db;
 
     uint32_t sfA = 0, siA = 0, sfB = 0, siB = 0;
-    CHECK(eng_series(eA, "sf", TSDB_FLOAT32, &sfA) == 0 && eng_series(eA, "si", TSDB_INT64, &siA) == 0);
-    CHECK(eng_series(eB, "sf", TSDB_FLOAT32, &sfB) == 0 && eng_series(eB, "si", TSDB_INT64, &siB) == 0);
+    CHECK(eng_series_ex(eA, "sf", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sfA) == 0 &&
+          eng_series_ex(eA, "si", TSDB_INT64, TSDB_SERIES_UNIQUE_TS, &siA) == 0);
+    CHECK(eng_series_ex(eB, "sf", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sfB) == 0 &&
+          eng_series_ex(eB, "si", TSDB_INT64, TSDB_SERIES_UNIQUE_TS, &siB) == 0);
 
     /* Populate 3 keys (k0, k1, k2) identically on A and B, with overlapping timestamps and tombstones! */
     int64_t k0 = T0 / DAY, k1 = k0 + 1, k2 = k0 + 2;

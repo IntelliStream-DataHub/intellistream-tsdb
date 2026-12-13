@@ -1094,3 +1094,101 @@ fn invalid_path_permanently_rejected_and_unique_ts_fallback() {
     assert_eq!(c.query_points(id, .., QueryOpts::asc()).unwrap().values, vec![42.0]);
     let _ = std::fs::remove_dir_all(&sdir);
 }
+
+#[test]
+fn connect_failure_spills_as_flag_batch() {
+    // Part A: connect failure + close() -> single 10-record FLAG_BATCH frame
+    {
+        let sdir = test_dir("tsdb-rust-spool-connfail-close");
+        let sp = Spool::open(
+            "127.0.0.1:1",
+            SpoolOptions::new(&sdir)
+                .mem_bytes(4096)
+                .segment_bytes(16384)
+                .initial_backoff(Duration::from_secs(5))
+                .max_backoff(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+        sp.write_series("offline.batch", &[1000], &[0.0]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sp.stats().last_error_code == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(sp.stats().last_error_code, 0, "drainer never observed connect failure");
+
+        for i in 1..10i64 {
+            sp.write_series("offline.batch", &[1000 + i], &[i as f32]).unwrap();
+        }
+        sp.close().unwrap();
+
+        let data = std::fs::read(sdir.join("seg-0000000000000001.spool")).unwrap();
+        assert!(data.len() > 16);
+        let mut off = 16usize;
+        let mut nframes = 0usize;
+        while off < data.len() {
+            let plen = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            let seq = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
+            let flags = data[off + 8 + 9];
+            let rc = u32::from_le_bytes(data[off + 8 + 16..off + 8 + 20].try_into().unwrap());
+            assert_eq!(flags, 0x04, "expected FLAG_BATCH frame, got flags=0x{flags:02x}");
+            assert_eq!(seq, 10);
+            assert_eq!(rc, 10);
+            nframes += 1;
+            off += 8 + plen;
+        }
+        assert_eq!(nframes, 1);
+        assert_eq!(off, data.len());
+        let _ = std::fs::remove_dir_all(&sdir);
+    }
+
+    // Part B: connect failure + mid-run mem_bytes overflow -> every frame is FLAG_BATCH
+    {
+        let sdir = test_dir("tsdb-rust-spool-connfail-overflow");
+        let sp = Spool::open(
+            "127.0.0.1:1",
+            SpoolOptions::new(&sdir)
+                .mem_bytes(512)
+                .segment_bytes(16384)
+                .initial_backoff(Duration::from_secs(5))
+                .max_backoff(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+        sp.write_series("offline.overflow", &[1000], &[0.0]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sp.stats().last_error_code == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(sp.stats().last_error_code, 0, "drainer never observed connect failure");
+
+        for i in 1..21i64 {
+            sp.write_series("offline.overflow", &[1000 + i], &[i as f32]).unwrap();
+        }
+        assert!(sp.stats().disk_bytes > 0, "expected mid-run ring overflow spill before close");
+        sp.close().unwrap();
+
+        let data = std::fs::read(sdir.join("seg-0000000000000001.spool")).unwrap();
+        assert!(data.len() > 16);
+        let mut off = 16usize;
+        let mut nframes = 0usize;
+        let mut total_orig = 0u64;
+        while off < data.len() {
+            let plen = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            let flags = data[off + 8 + 9];
+            let rc = u32::from_le_bytes(data[off + 8 + 16..off + 8 + 20].try_into().unwrap());
+            // Frame 0 (covering seq 1) must be a multi-record FLAG_BATCH, never a split-off raw seq 1.
+            if nframes == 0 {
+                assert_eq!(flags, 0x04, "expected FLAG_BATCH head frame, got flags=0x{flags:02x}");
+                assert!(rc > 1, "expected multi-record FLAG_BATCH head frame, got rc={rc}");
+            }
+            total_orig += if (flags & 0x04) != 0 { rc as u64 } else { 1 };
+            nframes += 1;
+            off += 8 + plen;
+        }
+        assert!(nframes >= 1);
+        assert_eq!(total_orig, 21);
+        assert_eq!(off, data.len());
+        let _ = std::fs::remove_dir_all(&sdir);
+    }
+}

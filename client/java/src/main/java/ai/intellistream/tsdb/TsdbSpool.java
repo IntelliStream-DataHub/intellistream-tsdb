@@ -2189,6 +2189,56 @@ public final class TsdbSpool implements AutoCloseable {
 
         try {
             while (true) {
+                if (conn == null) {
+                    lock.lock();
+                    try {
+                        inFlightSeq = 0;
+                        while (!closed && queuedRecords == 0) {
+                            try {
+                                drainCv.await();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                        if (closed)
+                            return;
+                    } finally {
+                        lock.unlock();
+                    }
+                    try {
+                        TsdbClient c = TsdbClient.connectNodes(nodes, connectOpts);
+                        c.setRetry(retryBudget);
+                        c.setCompression(compression);
+                        cache.clear();
+                        backoffMs = initialBackoffMs;
+                        lock.lock();
+                        try {
+                            connected = true;
+                            reconnects++;
+                            lastErrorCode = 0;
+                            lastError = null;
+                        } finally {
+                            lock.unlock();
+                        }
+                        conn = c;
+                    } catch (TsdbException e) {
+                        lock.lock();
+                        try {
+                            inFlightSeq = 0;
+                            connected = false;
+                            lastErrorCode = e.status();
+                            lastError = e.getMessage();
+                        } finally {
+                            lock.unlock();
+                        }
+                        long wait = jitterBackoffMs(backoffMs, rng);
+                        backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
+                        sleepBackoff(wait);
+                        continue;
+                    }
+                }
+
                 PeekResult peek;
                 lock.lock();
                 try {
@@ -2218,39 +2268,6 @@ public final class TsdbSpool implements AutoCloseable {
                     continue;
                 }
 
-                if (conn == null) {
-                    try {
-                        TsdbClient c = TsdbClient.connectNodes(nodes, connectOpts);
-                        c.setRetry(retryBudget);
-                        c.setCompression(compression);
-                        cache.clear();
-                        backoffMs = initialBackoffMs;
-                        lock.lock();
-                        try {
-                            connected = true;
-                            reconnects++;
-                            lastErrorCode = 0;
-                            lastError = null;
-                        } finally {
-                            lock.unlock();
-                        }
-                        conn = c;
-                    } catch (TsdbException e) {
-                        lock.lock();
-                        try {
-                            connected = false;
-                            lastErrorCode = e.status();
-                            lastError = e.getMessage();
-                        } finally {
-                            lock.unlock();
-                        }
-                        long wait = jitterBackoffMs(backoffMs, rng);
-                        backoffMs = Math.min(maxBackoffMs, backoffMs * 2);
-                        sleepBackoff(wait);
-                        continue;
-                    }
-                }
-
                 List<ParsedHeader> batch = peek.batch;
                 if (batch.size() == 1 && (batch.get(0).flags & FLAG_BATCH) != 0) {
                     try {
@@ -2278,6 +2295,7 @@ public final class TsdbSpool implements AutoCloseable {
                     } catch (Compressor.UnavailableException e) {
                         lock.lock();
                         try {
+                            inFlightSeq = 0;
                             lastErrorCode = Status.ERR_IO;
                             lastError = e.getMessage();
                         } finally {
@@ -2293,6 +2311,7 @@ public final class TsdbSpool implements AutoCloseable {
                         cache.clear();
                         lock.lock();
                         try {
+                            inFlightSeq = 0;
                             connected = false;
                             lastErrorCode = e.status();
                             lastError = e.getMessage();
@@ -2372,6 +2391,7 @@ public final class TsdbSpool implements AutoCloseable {
                     if (unavailErr != null) {
                         lock.lock();
                         try {
+                            inFlightSeq = 0;
                             lastErrorCode = Status.ERR_IO;
                             lastError = unavailErr.getMessage();
                         } finally {
@@ -2389,6 +2409,7 @@ public final class TsdbSpool implements AutoCloseable {
                     cache.clear();
                     lock.lock();
                     try {
+                        inFlightSeq = 0;
                         connected = false;
                         lastErrorCode = transientErr.status();
                         lastError = transientErr.getMessage();
@@ -2402,6 +2423,7 @@ public final class TsdbSpool implements AutoCloseable {
                 } catch (Compressor.UnavailableException e) {
                     lock.lock();
                     try {
+                        inFlightSeq = 0;
                         lastErrorCode = Status.ERR_IO;
                         lastError = e.getMessage();
                     } finally {
@@ -2467,6 +2489,7 @@ public final class TsdbSpool implements AutoCloseable {
                         if (unavailErr != null) {
                             lock.lock();
                             try {
+                                inFlightSeq = 0;
                                 lastErrorCode = Status.ERR_IO;
                                 lastError = unavailErr.getMessage();
                             } finally {
@@ -2487,6 +2510,7 @@ public final class TsdbSpool implements AutoCloseable {
                     cache.clear();
                     lock.lock();
                     try {
+                        inFlightSeq = 0;
                         connected = false;
                         lastErrorCode = e.status();
                         lastError = e.getMessage();

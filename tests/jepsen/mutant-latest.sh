@@ -21,7 +21,7 @@ for m in $muts; do
     cp "$root/src/latest.c" "$tmp/src/latest.c"
     file=ltab.c
     case $m in
-    M1) from='else if (!floor \&\& (f->flags \& LF_N)'; to='else if (0 \&\& !floor \&\& (f->flags \& LF_N)' ;;
+    M1) from='else if (!floor \&\& mode == TS_MODE_UNIQUE \&\& (f->flags \& LF_N)'; to='else if (0 \&\& !floor \&\& mode == TS_MODE_UNIQUE \&\& (f->flags \& LF_N)' ;;
     M2) from='if (hasr \&\& f->r_ts >= e.ts)$'; to='if (hasr \&\& f->r_ts >= e.ts + 2001)' ;;
     M3) from='if (hasr \&\& f->r_ts >= e.ts)$'; to='if (hasr \&\& f->r_ts == e.ts)' ;;
     M4) file=latest.c

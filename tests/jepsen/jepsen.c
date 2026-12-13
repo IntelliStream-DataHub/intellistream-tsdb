@@ -7299,7 +7299,7 @@ static int make_volumes(void)
             char name[32];
             tsdb_sid id;
             snprintf(name, sizeof name, "jepsen.%d", s);
-            rc = tsdb_series_at(db, name, vol_dir[s % 2], &id);
+            rc = tsdb_series_create_ex(db, name, TSDB_FLOAT32, vol_dir[s % 2], TSDB_SERIES_UNIQUE_TS, &id);
         }
         tsdb_close(db);
     }

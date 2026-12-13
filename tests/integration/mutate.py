@@ -87,8 +87,12 @@ mut("M5", "server mixes up two fields of a bucket reply (min and max swapped): a
     ["c"], "matrix")
 mut("M6", "merge keeps the OLDEST value on equal keys (a correction is undone by optimize)",
     "src/merge.c",
-    "(s == cs && t == ct && cur[i].p->max_block > c->p->max_block);",
-    "(s == cs && t == ct && cur[i].p->max_block < c->p->max_block);",
+    ["return a->mode == TS_MODE_DUP ? a->p->max_block < b->p->max_block : a->p->max_block > b->p->max_block;",
+     "(cur[i].mode == TS_MODE_DUP ? cur[i].p->max_block < c->p->max_block\n"
+     "                                                           : cur[i].p->max_block > c->p->max_block));"],
+    ["return a->mode == TS_MODE_DUP ? a->p->max_block < b->p->max_block : a->p->max_block < b->p->max_block;",
+     "(cur[i].mode == TS_MODE_DUP ? cur[i].p->max_block < c->p->max_block\n"
+     "                                                           : cur[i].p->max_block < c->p->max_block));"],
     ["c"], "matrix")
 mut("M7", "follower never reads a new MANIFEST version (stops following)",
     "src/manifest.c",
@@ -189,8 +193,8 @@ mut("M22", "Rust client drops the WITH_NULLS flag of latest",
     ["rust"], "matrix")
 mut("M23", "latest table: a null over the newest row does not make the entry unknown (the table answers the older value)",
     "src/ltab.c",
-    "else if (!floor && (f->flags & LF_N)",
-    "else if (0 && !floor && (f->flags & LF_N)",
+    "else if (!floor && mode == TS_MODE_UNIQUE && (f->flags & LF_N)",
+    "else if (0 && !floor && mode == TS_MODE_UNIQUE && (f->flags & LF_N)",
     ["c"], "matrix")
 
 

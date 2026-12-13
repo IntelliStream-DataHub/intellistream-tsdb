@@ -100,7 +100,7 @@ static int tw_open(tw *x, const char *name, bool tier)
     x->db = tsdb_test_engine(x->t, 0);
     CHECK(x->db != NULL);
     for (int i = 0; i < NS; i++)
-        CHECK(eng_series(x->db, SNAME[i], STYPE[i], &x->s[i]) == 0);
+        CHECK(eng_series_ex(x->db, SNAME[i], STYPE[i], TSDB_SERIES_UNIQUE_TS, &x->s[i]) == 0);
     return 0;
 }
 

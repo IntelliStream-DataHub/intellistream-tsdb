@@ -657,7 +657,7 @@ static void case_latest_and_warmer(void)
     CHECK(tsdb_series_create(db, "lat_older_part", TSDB_FLOAT64, NULL, &s_older) == 0);
     CHECK(tsdb_series_create(db, "lat_young_above", TSDB_FLOAT64, NULL, &s_young) == 0);
     CHECK(tsdb_series_create(db, "lat_tomb_ec", TSDB_FLOAT64, NULL, &s_tomb) == 0);
-    CHECK(tsdb_series_create(db, "lat_race", TSDB_FLOAT64, NULL, &s_race) == 0);
+    CHECK(tsdb_series_create_ex(db, "lat_race", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s_race) == 0);
 
     /* Partition 0 (settled into .ec): lower-block part + merged higher-block part containing BOTH a tombstone on
      * s_tomb AND 40,000 rows (so settling preserves nt == 1 in an .ec part and exercises lt_salvage_marks'
@@ -1291,7 +1291,7 @@ static void case_shadow_refusal(void)
     const int64_t day_ms = 86400000LL;
     tsdb_sid s_del = 0, s_ov = 0, s_disj = 0, s_fill = 0;
     CHECK(tsdb_series_create(db, "sh_del", TSDB_FLOAT64, NULL, &s_del) == 0);
-    CHECK(tsdb_series_create(db, "sh_ov", TSDB_FLOAT64, NULL, &s_ov) == 0);
+    CHECK(tsdb_series_create_ex(db, "sh_ov", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s_ov) == 0);
     CHECK(tsdb_series_create(db, "sh_disj", TSDB_FLOAT64, NULL, &s_disj) == 0);
     CHECK(tsdb_series_create(db, "sh_fill", TSDB_FLOAT64, NULL, &s_fill) == 0);
 

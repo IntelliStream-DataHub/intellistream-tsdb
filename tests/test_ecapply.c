@@ -284,7 +284,8 @@ static void make_cluster(lt *L)
         for (int i = 0; i < 8; i++) {
             char nm[16];
             snprintf(nm, sizeof nm, "s%d", i);
-            CHECK(eng_series(db, nm, TSDB_FLOAT32, &L->s[i]) == 0 && L->s[i] == (uint32_t)i);
+            CHECK(eng_series_ex(db, nm, TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &L->s[i]) == 0 &&
+                  L->s[i] == (uint32_t)i);
         }
         CHECK(eng_close(db) == 0);
     }
@@ -577,7 +578,7 @@ static void make_replica(lt *L, rt *R)
             char nm[16];
             uint32_t id = 0;
             snprintf(nm, sizeof nm, "s%d", i);
-            CHECK(eng_series(db, nm, TSDB_FLOAT32, &id) == 0 && id == (uint32_t)i);
+            CHECK(eng_series_ex(db, nm, TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &id) == 0 && id == (uint32_t)i);
         }
         CHECK(eng_close(db) == 0);
     }
@@ -2293,7 +2294,7 @@ static void test_degraded(void)
     eng *db = NULL;
     uint32_t s0 = 0;
     CHECK(eng_open(ldir, &o, &db) == 0 && db);
-    CHECK(eng_series(db, "s0", TSDB_FLOAT32, &s0) == 0);
+    CHECK(eng_series_ex(db, "s0", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &s0) == 0);
     CHECK(eng_close(db) == 0);
     int fd = open(ldir, O_RDONLY | O_DIRECTORY);
     CHECK(fd >= 0 && meta_require(fd, true, META_REQ_CLUSTER | META_REQ_REPLICA | META_REQ_EC) == 0);
@@ -2330,7 +2331,7 @@ static void test_degraded(void)
         uint32_t rs0 = 0;
         CHECK(eng_open(rdir, &o, &init_r) == 0 && init_r);
         if (init_r) {
-            CHECK(eng_series(init_r, "s0", TSDB_FLOAT32, &rs0) == 0 && rs0 == s0);
+            CHECK(eng_series_ex(init_r, "s0", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &rs0) == 0 && rs0 == s0);
             CHECK(eng_close(init_r) == 0);
         }
         char a1[PATH_MAX + 32], a2[PATH_MAX + 32];

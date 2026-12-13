@@ -3555,11 +3555,11 @@ static void *slf_creator(void *arg)
             }
             if (m) {
                 tsdb_values v = {.type = ty,
-                                 .values = ty == TSDB_FLOAT32   ? (const void *)f32
-                                           : ty == TSDB_FLOAT64 ? (const void *)f64
-                                           : ty == TSDB_INT64   ? (const void *)i64
-                                           : ty == TSDB_BOOL    ? (const void *)b8
-                                                                : (const void *)st,
+                                 .values = ty == TSDB_FLOAT32                         ? (const void *)f32
+                                           : ty == TSDB_FLOAT64                       ? (const void *)f64
+                                           : (ty == TSDB_INT64 || ty == TSDB_COUNTER) ? (const void *)i64
+                                           : ty == TSDB_BOOL                          ? (const void *)b8
+                                                                                      : (const void *)st,
                                  .valid = NULL};
                 OK(tsdb_insert_values(c->db, sv, tv, &v, m));
             }
@@ -3622,7 +3622,7 @@ static void test_series_lockfree_mt(const char *base)
     atomic_store_explicit(&stop, 1, memory_order_release);
     for (int i = 0; i < NTH; i++)
         pthread_join(rt[i], NULL);
-    /* Write one row of each of the 5 types into the same memtable and flush (multi-type mt_write). */
+    /* Write one row of each of the 6 types into the same memtable and flush (multi-type mt_write). */
     for (int i = 0; i < 50; i++) {
         tsdb_sid id = atomic_load(&sids[i]);
         tsdb_type ty = (tsdb_type)(i % NTYPES);
@@ -3635,11 +3635,11 @@ static void test_series_lockfree_mt(const char *base)
         if (ty == TSDB_STATE)
             OK(tsdb_state(db, id, "ok", &st));
         tsdb_values v = {.type = ty,
-                         .values = ty == TSDB_FLOAT32   ? (const void *)&f32
-                                   : ty == TSDB_FLOAT64 ? (const void *)&f64
-                                   : ty == TSDB_INT64   ? (const void *)&i64
-                                   : ty == TSDB_BOOL    ? (const void *)&b8
-                                                        : (const void *)&st,
+                         .values = ty == TSDB_FLOAT32                         ? (const void *)&f32
+                                   : ty == TSDB_FLOAT64                       ? (const void *)&f64
+                                   : (ty == TSDB_INT64 || ty == TSDB_COUNTER) ? (const void *)&i64
+                                   : ty == TSDB_BOOL                          ? (const void *)&b8
+                                                                              : (const void *)&st,
                          .valid = NULL};
         OK(tsdb_insert_series_values(db, id, &ts, &v, 1));
     }

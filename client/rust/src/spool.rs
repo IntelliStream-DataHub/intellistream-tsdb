@@ -1975,6 +1975,46 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
     }
 
     loop {
+        if conn.is_none() {
+            {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight_seq = 0;
+                while !st.closed && st.queued_records == 0 {
+                    st = inner.drain_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.closed {
+                    break;
+                }
+            }
+            match Client::connect_nodes(&inner.nodes, &inner.connect) {
+                Ok(mut c) => {
+                    let _ = c.set_retry(inner.retry_budget);
+                    let _ = c.set_compression(inner.compression);
+                    cache.clear();
+                    backoff = inner.initial_backoff;
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.connected = true;
+                    st.reconnects += 1;
+                    st.last_error_code = 0;
+                    st.last_error = None;
+                    conn = Some(c);
+                }
+                Err(e) => {
+                    {
+                        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight_seq = 0;
+                        st.connected = false;
+                        st.last_error_code = e.code();
+                        st.last_error = Some(e.to_string());
+                    }
+                    let wait = jitter_duration(backoff, &mut rng);
+                    backoff = backoff.saturating_mul(2).min(inner.max_backoff);
+                    sleep_backoff(&inner, wait);
+                    continue;
+                }
+            }
+        }
+
         let batch_res = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.in_flight_seq = 0;
@@ -2001,35 +2041,6 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                 continue;
             }
         };
-
-        if conn.is_none() {
-            match Client::connect_nodes(&inner.nodes, &inner.connect) {
-                Ok(mut c) => {
-                    let _ = c.set_retry(inner.retry_budget);
-                    let _ = c.set_compression(inner.compression);
-                    cache.clear();
-                    backoff = inner.initial_backoff;
-                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.connected = true;
-                    st.reconnects += 1;
-                    st.last_error_code = 0;
-                    st.last_error = None;
-                    conn = Some(c);
-                }
-                Err(e) => {
-                    {
-                        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.connected = false;
-                        st.last_error_code = e.code();
-                        st.last_error = Some(e.to_string());
-                    }
-                    let wait = jitter_duration(backoff, &mut rng);
-                    backoff = backoff.saturating_mul(2).min(inner.max_backoff);
-                    sleep_backoff(&inner, wait);
-                    continue;
-                }
-            }
-        }
 
         let c = conn.as_mut().unwrap();
         if batch.len() == 1 && (batch[0].hdr.flags & FLAG_BATCH) != 0 {
@@ -2059,6 +2070,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     cache.clear();
                     {
                         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight_seq = 0;
                         st.connected = false;
                         st.last_error_code = e.code();
                         st.last_error = Some(e.to_string());
@@ -2086,6 +2098,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                 cache.clear();
                 {
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight_seq = 0;
                     st.connected = false;
                     st.last_error_code = e.code();
                     st.last_error = Some(e.to_string());
@@ -2137,6 +2150,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                 cache.clear();
                 {
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight_seq = 0;
                     st.connected = false;
                     st.last_error_code = te.code();
                     st.last_error = Some(te.to_string());
@@ -2463,7 +2477,8 @@ impl Spool {
             }
         }
 
-        if let Some(h) = self.drainer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut drainer_guard = self.drainer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = drainer_guard.take() {
             let _ = h.join();
         }
 
@@ -2486,6 +2501,7 @@ impl Spool {
             st.write_file = None;
             st.lock_file = None;
         }
+        drop(drainer_guard);
 
         match spill_err {
             Some(e) => Err(Error::Io(e)),

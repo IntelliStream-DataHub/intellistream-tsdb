@@ -2513,56 +2513,30 @@ static void *drainer_main(void *arg)
             pthread_mutex_unlock(&s->mu);
             break;
         }
-        if (retry_nbatch > 0) {
-            if (retry_batch[0].seq <= s->acked_seq || s->queued_records == 0) {
-                /* DropOldest evicted the in-flight batch while sleeping; discard and advance past its seqs. */
-                next_idemp_seq += (uint64_t)retry_nbatch + 64u;
-                free_peek_frames(retry_batch, retry_nbatch);
-                retry_nbatch = 0;
-                retry_attempt = 0;
-                s->in_flight_seq = 0;
-            } else {
-                memcpy(batch, retry_batch, retry_nbatch * sizeof *batch);
-                nbatch = retry_nbatch;
-                retry_nbatch = 0;
-                cur_base_seq = retry_base_seq;
-                cur_attempt = retry_attempt;
-            }
+        if (retry_nbatch > 0 && (retry_batch[0].seq <= s->acked_seq || s->queued_records == 0)) {
+            /* DropOldest evicted the in-flight batch while sleeping; discard and advance past its seqs. */
+            next_idemp_seq += (uint64_t)retry_nbatch + 64u;
+            free_peek_frames(retry_batch, retry_nbatch);
+            retry_nbatch = 0;
+            retry_attempt = 0;
+            s->in_flight_seq = 0;
         }
-        if (nbatch == 0) {
-            if (s->queued_records == 0) {
-                s->in_flight_seq = 0;
-                pthread_mutex_unlock(&s->mu);
-                continue;
-            }
-            peek_rc = peek_frames_locked(s, batch, &nbatch);
-            if (peek_rc == SPOOL_ERR_LOCAL_CORRUPT)
-                drop_corrupt_head_locked(s);
-            cur_base_seq = next_idemp_seq;
-            cur_attempt = 0;
-        }
-        s->in_flight_seq = (peek_rc == 0 && nbatch > 0) ? batch[nbatch - 1].seq : 0;
-        pthread_mutex_unlock(&s->mu);
-
-        if (peek_rc != 0 || nbatch == 0) {
-            if (peek_rc != SPOOL_ERR_LOCAL_CORRUPT)
-                sleep_backoff(s, 50);
+        if (retry_nbatch == 0 && s->queued_records == 0) {
+            s->in_flight_seq = 0;
+            pthread_mutex_unlock(&s->mu);
             continue;
         }
-
         if (!conn) {
+            /* Keep in_flight_seq pinned ONLY for an already-attempted retry_batch; never set it
+             * before a connection exists so offline writes/spills pack cleanly into FLAG_BATCH. */
+            s->in_flight_seq = (retry_nbatch > 0) ? retry_batch[retry_nbatch - 1].seq : 0;
+            pthread_mutex_unlock(&s->mu);
+
             int rc = tsdbc_spool_connect(s->nodes, &s->conn_opts, spool_session, &conn);
             if (rc != 0) {
-                /* Preserve exact batch and idemp_seq across connect retries if already attempted. */
-                if (cur_attempt > 0) {
-                    memcpy(retry_batch, batch, nbatch * sizeof *batch);
-                    retry_nbatch = nbatch;
-                    retry_base_seq = cur_base_seq;
-                    retry_attempt = cur_attempt;
-                } else {
-                    free_peek_frames(batch, nbatch);
-                }
                 pthread_mutex_lock(&s->mu);
+                if (retry_nbatch == 0)
+                    s->in_flight_seq = 0;
                 s->connected = 0;
                 s->last_error = rc;
                 pthread_mutex_unlock(&s->mu);
@@ -2580,6 +2554,28 @@ static void *drainer_main(void *arg)
             s->reconnects += 1;
             s->last_error = 0;
             pthread_mutex_unlock(&s->mu);
+            continue;
+        }
+        if (retry_nbatch > 0) {
+            memcpy(batch, retry_batch, retry_nbatch * sizeof *batch);
+            nbatch = retry_nbatch;
+            retry_nbatch = 0;
+            cur_base_seq = retry_base_seq;
+            cur_attempt = retry_attempt;
+        } else {
+            peek_rc = peek_frames_locked(s, batch, &nbatch);
+            if (peek_rc == SPOOL_ERR_LOCAL_CORRUPT)
+                drop_corrupt_head_locked(s);
+            cur_base_seq = next_idemp_seq;
+            cur_attempt = 0;
+        }
+        s->in_flight_seq = (peek_rc == 0 && nbatch > 0) ? batch[nbatch - 1].seq : 0;
+        pthread_mutex_unlock(&s->mu);
+
+        if (peek_rc != 0 || nbatch == 0) {
+            if (peek_rc != SPOOL_ERR_LOCAL_CORRUPT)
+                sleep_backoff(s, 50);
+            continue;
         }
 
         tsdbc_spool_set_seq(conn, cur_base_seq, cur_attempt);
@@ -2615,6 +2611,7 @@ static void *drainer_main(void *arg)
             conn = NULL;
             sid_cache_clear(&cache);
             pthread_mutex_lock(&s->mu);
+            s->in_flight_seq = retry_batch[retry_nbatch - 1].seq;
             s->connected = 0;
             s->last_error = rc;
             pthread_mutex_unlock(&s->mu);
@@ -2708,6 +2705,7 @@ static void *drainer_main(void *arg)
         conn = NULL;
         sid_cache_clear(&cache);
         pthread_mutex_lock(&s->mu);
+        s->in_flight_seq = (retry_nbatch > 0) ? retry_batch[retry_nbatch - 1].seq : 0;
         s->connected = 0;
         s->last_error = rc;
         pthread_mutex_unlock(&s->mu);
@@ -3314,8 +3312,9 @@ void tsdbc_spool_close(tsdbc_spool *s)
                     s->dropped_bytes += flen;
                 }
             }
-        } else if (s->write_fd >= 0)
+        } else if (s->write_fd >= 0) {
             (void)fsync(s->write_fd);
+        }
         pthread_cond_broadcast(&s->drain_cv);
         pthread_cond_broadcast(&s->space_cv);
         pthread_cond_broadcast(&s->flush_cv);

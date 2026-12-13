@@ -386,7 +386,7 @@ static void basic_case(void)
     for (int k = 0; k < 2; k++) {
         eng *db = k ? o : d.db;
         uint32_t s;
-        CHECK(eng_series(db, "s", TSDB_FLOAT32, &s) == 0);
+        CHECK(eng_series_ex(db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &s) == 0);
         write_rows(db, s, 0, 20000, 2000, 0); /* day 0, part A */
         write_rows(db, s, DAY, 20000, 2000, 0);
         CHECK(eng_flush(db) == 0);
@@ -1269,7 +1269,7 @@ static void ops(eng *db, int id, unsigned seed, int iters)
     char name[16];
     snprintf(name, sizeof name, "w%d", id);
     uint32_t s;
-    CHECK(eng_series(db, name, TSDB_FLOAT32, &s) == 0);
+    CHECK(eng_series_ex(db, name, TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &s) == 0);
     int64_t ts[3000];
     float v[3000];
     for (int it = 0; it < iters; it++) {
@@ -1312,7 +1312,7 @@ static void threads_case(void)
             char name[16];
             uint32_t s;
             snprintf(name, sizeof name, "w%d", i);
-            CHECK(eng_series(db, name, TSDB_FLOAT32, &s) == 0);
+            CHECK(eng_series_ex(db, name, TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &s) == 0);
             write_rows(db, s, 0, 3000, 20000, i); /* day 0, which the drop takes */
         }
         CHECK(eng_flush(db) == 0);
@@ -2384,7 +2384,7 @@ static void reencode_drop_race_case(void)
     if (!d.db)
         return;
     uint32_t sd = 0;
-    CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &sd) == 0);
+    CHECK(eng_series_ex(d.db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sd) == 0);
     /* Partition 0: [A.ec, B.part, C.part] (C overwrites A/B); partition 1: 1 .part kept across drop. */
     write_rows(d.db, sd, 0, 2000, 1000, 1);
     CHECK(eng_flush(d.db) == 0);
@@ -2576,7 +2576,8 @@ static void reencode_case(void)
         eng *o = o_open(&w, &e);
         if (d.db && o) {
             uint32_t sd = 0, so = 0;
-            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &sd) == 0 && eng_series(o, "s", TSDB_FLOAT32, &so) == 0);
+            CHECK(eng_series_ex(d.db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sd) == 0 &&
+                  eng_series_ex(o, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &so) == 0);
             for (int k = 0; k < 5; k++) {
                 write_rows(d.db, sd, k * 500000, 4000, 1000, k);
                 write_rows(o, so, k * 500000, 4000, 1000, k);
@@ -2693,7 +2694,8 @@ static void reencode_case(void)
         eng *o = o_open(&w, &e);
         if (d.db && o) {
             uint32_t sd = 0, so = 0;
-            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &sd) == 0 && eng_series(o, "s", TSDB_FLOAT32, &so) == 0);
+            CHECK(eng_series_ex(d.db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sd) == 0 &&
+                  eng_series_ex(o, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &so) == 0);
             /* p0 (stays below re-encode window): rows at [0, 5000s) with salt 1 */
             write_rows(d.db, sd, 0, 5000, 1000, 1);
             write_rows(o, so, 0, 5000, 1000, 1);
@@ -2756,7 +2758,7 @@ static void reencode_case(void)
         uint64_t obj_sz = 0;
         if (d.db) {
             uint32_t sd = 0;
-            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &sd) == 0);
+            CHECK(eng_series_ex(d.db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sd) == 0);
             for (int k = 0; k < 5; k++) {
                 write_rows(d.db, sd, k * 500000, 5000, 1000, NOISY);
                 CHECK(eng_flush(d.db) == 0);
@@ -2832,7 +2834,7 @@ static void reencode_case(void)
         if (db) {
             atomic_store(&settle_reencode_pause, true); /* run eng_reencode manually before testing thread backoff */
             uint32_t sd = 0;
-            CHECK(eng_series(db, "s", TSDB_FLOAT32, &sd) == 0);
+            CHECK(eng_series_ex(db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sd) == 0);
             for (int k = 0; k < 5; k++) {
                 write_rows(db, sd, k * 500000, 2000, 1000, k);
                 CHECK(eng_flush(db) == 0);
@@ -2946,7 +2948,7 @@ static void reencode_case(void)
         CHECK(t_open(&w, &e, &d) == 0);
         if (d.db) {
             uint32_t sd = 0;
-            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &sd) == 0);
+            CHECK(eng_series_ex(d.db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sd) == 0);
             for (int k = 0; k < 6; k++) {
                 write_rows(d.db, sd, k * 500000, 1000, 1000, k);
                 CHECK(eng_flush(d.db) == 0);
@@ -3059,7 +3061,7 @@ static void reencode_case(void)
         acc want = {0, 0, 0};
         if (d.db) {
             uint32_t sd = 0;
-            CHECK(eng_series(d.db, "s", TSDB_FLOAT32, &sd) == 0);
+            CHECK(eng_series_ex(d.db, "s", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &sd) == 0);
             for (int k = 0; k < 2; k++) {
                 write_rows(d.db, sd, k * 500000, 4000, 1000, k);
                 CHECK(eng_flush(d.db) == 0);

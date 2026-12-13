@@ -272,7 +272,8 @@ static void make_cluster(lt *L)
         for (int i = 0; i < 8; i++) {
             char nm[16];
             snprintf(nm, sizeof nm, "s%d", i);
-            CHECK(eng_series(db, nm, TSDB_FLOAT32, &L->s[i]) == 0 && L->s[i] == (uint32_t)i);
+            CHECK(eng_series_ex(db, nm, TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &L->s[i]) == 0 &&
+                  L->s[i] == (uint32_t)i);
         }
         CHECK(eng_close(db) == 0);
     }

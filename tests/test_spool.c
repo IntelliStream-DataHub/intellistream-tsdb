@@ -2748,6 +2748,172 @@ static void test_in_flight_ring_spill_no_duplicate(const char *root)
     printf("PASS: test_in_flight_ring_spill_no_duplicate\n");
 }
 
+/* Regression test: a failed connect() when nothing has been sent must NOT leave in_flight_seq
+ * non-zero, so both close() spills and mid-run mem_bytes overflow spills pack all offline ring
+ * records into compressed FLAG_BATCH frames instead of splitting off uncompressed head frames. */
+static void test_connect_failure_spills_as_flag_batch(const char *root)
+{
+    /* Part A: connect failure + close() -> single 10-record FLAG_BATCH frame */
+    {
+        char sdir[PATH_MAX];
+        join_path(sdir, sizeof sdir, root, "t17a_spool");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.mem_bytes = 4096;
+        o.segment_bytes = 16384;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+
+        int64_t t0 = 1000;
+        float v0 = 0.0f;
+        OK(tsdbc_spool_write(sp, "offline.batch", &t0, &v0, 1));
+
+        /* Wait until drainer wakes up, attempts connect to 127.0.0.1:1, fails, and enters backoff. */
+        tsdbc_spool_stats st = {0};
+        for (int w = 0; w < 500; w++) {
+            OK(tsdbc_spool_stats_get(sp, &st));
+            if (st.last_error != 0)
+                break;
+            usleep(10000);
+        }
+        CHECK(st.last_error != 0);
+
+        for (int i = 1; i < 10; i++) {
+            int64_t ti = 1000 + i;
+            float vi = (float)i;
+            OK(tsdbc_spool_write(sp, "offline.batch", &ti, &vi, 1));
+        }
+        tsdbc_spool_close(sp);
+
+        char seg[PATH_MAX];
+        join_path(seg, sizeof seg, sdir, "seg-0000000000000001.spool");
+        int fd = open(seg, O_RDONLY);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            struct stat fst;
+            CHECK(fstat(fd, &fst) == 0 && fst.st_size > 16);
+            uint64_t off = 16;
+            int nframes = 0;
+            while (off < (uint64_t)fst.st_size) {
+                uint8_t hdr[28];
+                CHECK(pread(fd, hdr, sizeof hdr, (off_t)off) == (ssize_t)sizeof hdr);
+                uint32_t plen = get_u32_le_t(hdr);
+                uint64_t seq = (uint64_t)get_u32_le_t(hdr + 8) | ((uint64_t)get_u32_le_t(hdr + 12) << 32);
+                uint8_t flags = hdr[8 + 9];
+                uint32_t rc = get_u32_le_t(hdr + 8 + 16);
+                CHECK(flags == 0x04u); /* SPOOL_FLAG_BATCH */
+                CHECK(seq == 10u);
+                CHECK(rc == 10u);
+                nframes++;
+                off += 8u + plen;
+            }
+            CHECK(nframes == 1);
+            CHECK(off == (uint64_t)fst.st_size);
+            close(fd);
+        }
+    }
+
+    /* Part B: connect failure + mid-run mem_bytes overflow spill -> every frame is FLAG_BATCH */
+    {
+        char dbdir[PATH_MAX], sdir[PATH_MAX], addr[64];
+        join_path(dbdir, sizeof dbdir, root, "t17b_db");
+        join_path(sdir, sizeof sdir, root, "t17b_spool");
+
+        tsdbc_spool_options o;
+        tsdbc_spool_options_init(&o);
+        o.spool_dir = sdir;
+        o.mem_bytes = 512;
+        o.segment_bytes = 16384;
+        o.initial_backoff_ms = 5000;
+        o.max_backoff_ms = 5000;
+
+        tsdbc_spool *sp = NULL;
+        OK(tsdbc_spool_open("127.0.0.1:1", &o, &sp));
+
+        int64_t t0 = 1000;
+        float v0 = 0.0f;
+        OK(tsdbc_spool_write(sp, "offline.overflow", &t0, &v0, 1));
+
+        tsdbc_spool_stats st = {0};
+        for (int w = 0; w < 500; w++) {
+            OK(tsdbc_spool_stats_get(sp, &st));
+            if (st.last_error != 0)
+                break;
+            usleep(10000);
+        }
+        CHECK(st.last_error != 0);
+
+        for (int i = 1; i < 21; i++) {
+            int64_t ti = 1000 + i;
+            float vi = (float)i;
+            OK(tsdbc_spool_write(sp, "offline.overflow", &ti, &vi, 1));
+        }
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.disk_bytes > 0);
+        tsdbc_spool_close(sp);
+
+        char seg[PATH_MAX];
+        join_path(seg, sizeof seg, sdir, "seg-0000000000000001.spool");
+        int fd = open(seg, O_RDONLY);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            struct stat fst;
+            CHECK(fstat(fd, &fst) == 0 && fst.st_size > 16);
+            uint64_t off = 16;
+            int nframes = 0;
+            uint64_t total_orig = 0;
+            while (off < (uint64_t)fst.st_size) {
+                uint8_t hdr[28];
+                CHECK(pread(fd, hdr, sizeof hdr, (off_t)off) == (ssize_t)sizeof hdr);
+                uint32_t plen = get_u32_le_t(hdr);
+                uint8_t flags = hdr[8 + 9];
+                uint32_t rc = get_u32_le_t(hdr + 8 + 16);
+                /* Frame 0 (covering seq 1) must be a multi-record FLAG_BATCH, never a split-off raw seq 1. */
+                if (nframes == 0)
+                    CHECK(flags == 0x04u && rc > 1u);
+                total_orig += (flags & 0x04u) ? (uint64_t)rc : 1u;
+                nframes++;
+                off += 8u + plen;
+            }
+            CHECK(nframes >= 1);
+            CHECK(total_orig == 21u);
+            CHECK(off == (uint64_t)fst.st_size);
+            close(fd);
+        }
+
+        srv s;
+        srv_start(&s, dbdir);
+        snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        o.initial_backoff_ms = 20;
+        o.max_backoff_ms = 80;
+        OK(tsdbc_spool_open(addr, &o, &sp));
+        OK(tsdbc_spool_flush(sp, 10000));
+        OK(tsdbc_spool_stats_get(sp, &st));
+        CHECK(st.drained_records == 21);
+        CHECK(st.queued_records == 0);
+        tsdbc_spool_close(sp);
+
+        tsdbc *c = NULL;
+        OK(connect_local(s.port, &c));
+        tsdb_sid id = 0;
+        OK(tsdbc_series(c, "offline.overflow", 0, &id));
+        tsdb_points pts = {0};
+        OK(tsdbc_query_points(c, id, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+        CHECK(pts.n == 21 && pts.ts[0] == 1000 && pts.ts[20] == 1020);
+        free(pts.ts);
+        free(pts.values);
+        tsdbc_close(c);
+        srv_stop(&s);
+    }
+
+    printf("PASS: test_connect_failure_spills_as_flag_batch\n");
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_spool", 120);
@@ -2773,6 +2939,7 @@ int main(int argc, char **argv)
     test_close_reopen_under_concurrent_spawn(root);
     test_reconnect_after_lost_ack_no_duplicate(root);
     test_in_flight_ring_spill_no_duplicate(root);
+    test_connect_failure_spills_as_flag_batch(root);
 
     rm_rf(root);
     if (failures) {

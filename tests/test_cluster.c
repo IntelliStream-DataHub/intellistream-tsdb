@@ -19581,6 +19581,20 @@ static void *redund_writer_fn(void *arg)
         tsdbc_close(c);
     return NULL;
 }
+
+static tsdb_sid redund_series(tsdbc *c, const char *name, const char *vol)
+{
+    uint64_t t0 = now_ms();
+    for (;;) {
+        tsdb_sid id = 0;
+        int rc = tsdbc_series_create_ex(c, name, TSDB_FLOAT32, vol, TSDB_SERIES_UNIQUE_TS, &id);
+        if (rc == 0)
+            return id;
+        if ((rc != TSDB_ERR_UNAVAILABLE && rc != TSDB_ERR_MOVED) || now_ms() - t0 > 30000)
+            die("series %s in %s: %s", name, vol, ers(rc));
+        usleep(20000);
+    }
+}
 #endif
 
 /* redund (R10 r10-driver, §6.4, E2, E38, D26-D29): 7-node cluster with 4 concurrent writers.
@@ -19664,8 +19678,8 @@ static void scen_redund(void)
     for (int s = 0; s < ECB_SERIES; s++) {
         char nm[32];
         snprintf(nm, sizeof nm, "rd.s%d", s);
-        ide[s] = ecb_series(cc, nm, "cv");
-        idt[s] = ecb_series(ct, nm, "tv");
+        ide[s] = redund_series(cc, nm, "cv");
+        idt[s] = redund_series(ct, nm, "tv");
     }
     /* Seed two distinct partitions (35 days apart) so conversion to EC immediately settles >= 2 .ec objects. */
     reenc_write_round(cc, ct, ide, idt, day0, 0);
