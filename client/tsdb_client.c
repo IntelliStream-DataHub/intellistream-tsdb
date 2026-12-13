@@ -71,8 +71,12 @@ struct tsdbc {
         uint8_t op;
         size_t len;
         uint8_t *p;          /* the whole frame, header included */
+        size_t attempt_off;  /* offset of u32 attempt in p for TSDB_IDEMP frames, 0 if none */
     } *q;
     size_t qhead, qlen, qcap, qbytes;
+    uint8_t session[TSDB_SESSION_LEN]; /* random non-zero 128-bit session id (preserved across reconnects) */
+    uint64_t next_seq;                 /* monotonic write sequence number >= 1 */
+    uint32_t attempt_base;             /* initial attempt number for outgoing TSDB_IDEMP frames (spool retries) */
     uint8_t *kbuf;           /* reusable retain buffer for single-flight requests (capped by KBUF_MAX_KEEP) */
     size_t kcap;
     bool kbuf_busy;          /* true while an entry in c->q borrows c->kbuf */
@@ -98,7 +102,7 @@ struct tsdbc {
     size_t nc_cap, nc_n;
 };
 
-#define QCAP_FRAMES 1024u            /* pipelined inserts kept for a resend: drain before there are more */
+#define QCAP_FRAMES 64u              /* max pipelined writes kept for resend (matches server 64-seq dedup window) */
 #define QCAP_BYTES ((size_t)128 << 20)
 #define KBUF_MAX_KEEP ((size_t)64 << 20) /* reuse single-flight retain buffer up to 64 MiB; never pin 256 MiB */
 
@@ -205,6 +209,8 @@ static int open_socket(const char *host, int port, int connect_ms)
     return fd;
 }
 
+static __thread const uint8_t *spool_session_override;
+
 int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc **out)
 {
     *out = NULL;
@@ -228,6 +234,21 @@ int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc
     c->require_auth = o->require_auth;
     c->rdma_mode = o->rdma;
     c->rdma_poll_us = o->rdma_poll_us;
+    if (spool_session_override) {
+        memcpy(c->session, spool_session_override, TSDB_SESSION_LEN);
+    } else {
+        for (;;) {
+            if (tsdb_random(c->session, TSDB_SESSION_LEN) != 0) {
+                tsdbc_close(c);
+                return TSDB_ERR_IO;
+            }
+            uint8_t nz = 0;
+            for (size_t i = 0; i < TSDB_SESSION_LEN; i++)
+                nz |= c->session[i];
+            if (nz)
+                break;
+        }
+    }
     if ((o->user && !(c->user = strdup(o->user))) || (o->password && !(c->password = strdup(o->password))) ||
         (o->password_file && !(c->password_file = strdup(o->password_file))) ||
         (o->rdma_dev && !(c->rdma_dev = strdup(o->rdma_dev)))) {
@@ -477,7 +498,16 @@ static int q_keep(tsdbc *c, uint8_t op, uint32_t id, const struct iovec *iov, in
             c->qcap = cap;
         }
     }
-    c->q[c->qhead + c->qlen++] = (struct sent){id, op, total, p};
+    size_t attempt_off = 0;
+    if (op == TSDB_OP_INSERT_VALUES && total >= TSDB_FRAME_HEADER + TSDB_VALUES_HEADER + TSDB_IDEMP_HEADER &&
+        (p[TSDB_FRAME_HEADER + 5] & TSDB_IDEMP))
+        attempt_off = TSDB_FRAME_HEADER + TSDB_VALUES_HEADER + 8;
+    else if (op == TSDB_OP_REPLACE_RANGE && total >= TSDB_FRAME_HEADER + TSDB_REPLACE_HEADER + TSDB_IDEMP_HEADER &&
+             (p[TSDB_FRAME_HEADER + 5] & TSDB_IDEMP))
+        attempt_off = TSDB_FRAME_HEADER + TSDB_REPLACE_HEADER + 8;
+    else if (op == TSDB_OP_DELETE_RANGE && total == TSDB_FRAME_HEADER + 24 + TSDB_IDEMP_HEADER)
+        attempt_off = TSDB_FRAME_HEADER + 24 + 8;
+    c->q[c->qhead + c->qlen++] = (struct sent){id, op, total, p, attempt_off};
     c->qbytes += total;
     *kept_out = p;
     *kept_len = total;
@@ -1050,8 +1080,14 @@ static int retry_step(tsdbc *c, const tsdbc_err_info *e, int64_t *deadline, unsi
     return 1;
 }
 
-static int send_kept(tsdbc *c, const struct sent *e)
+static int send_kept(tsdbc *c, struct sent *e)
 {
+    if (e->attempt_off && e->attempt_off + 4 <= e->len) {
+        uint32_t att;
+        memcpy(&att, e->p + e->attempt_off, 4);
+        att++;
+        memcpy(e->p + e->attempt_off, &att, 4);
+    }
     struct iovec iov = {e->p, e->len};
     return send_iov(c, &iov, 1);
 }
@@ -1262,32 +1298,9 @@ static uint32_t server_version(tsdbc *c);
 static int insert_frames(tsdbc *c, const tsdb_sid *series, tsdb_sid s, const int64_t *ts, const float *v, size_t n,
                          bool wait)
 {
-    if (n && packing(c)) { /* float32 too: the packed form is the smaller one */
-        tsdb_values col = {TSDB_FLOAT32, v, NULL};
-        return insert_values_frames(c, series, s, ts, &col, n, wait);
-    }
-    int rc = 0;
-    for (size_t off = 0; off < n || (n == 0 && off == 0); off += INSERT_FRAME_ROWS) {
-        uint32_t m = (uint32_t)(n - off < INSERT_FRAME_ROWS ? n - off : INSERT_FRAME_ROWS);
-        uint8_t h[16] = {0};
-        tsdb_sid sid = series ? TSDB_MANY_SERIES : s;
-        memcpy(h, &m, 4);
-        memcpy(h + 8, &sid, 8);
-        static const uint8_t pad[4];
-        struct iovec parts[6] = {{0},
-                                 {h, sizeof h},
-                                 {(void *)(ts + off), (size_t)m * 8},
-                                 {(void *)(v + off), (size_t)m * 4},
-                                 {(void *)pad, series ? (size_t)(m & 1) * 4 : 0}, /* the ids at a multiple of 8 */
-                                 {(void *)(series ? series + off : NULL), series ? (size_t)m * 8 : 0}};
-        rc = send_reqv(c, TSDB_OP_INSERT, parts, 6);
-        if (rc)
-            return rc;
-        c->pending++;
-        if (n == 0)
-            break;
-    }
-    return wait ? tsdbc_wait(c) : 0;
+    /* Route all float32 inserts (packed and unpacked) through INSERT_VALUES with TSDB_IDEMP so retries are safe. */
+    tsdb_values col = {TSDB_FLOAT32, v, NULL};
+    return insert_values_frames(c, series, s, ts, &col, n, wait);
 }
 
 int tsdbc_insert(tsdbc *c, const tsdb_sid *series, const int64_t *ts, const float *values, size_t n)
@@ -1726,18 +1739,20 @@ int tsdbc_query_twa_group(tsdbc *c, tsdb_sid series, int64_t start, int64_t end,
 
 /* ------------------------------------------------------------ value types */
 
-int tsdbc_series_create(tsdbc *c, const char *name, tsdb_type type, const char *path, tsdb_sid *id)
+int tsdbc_series_create_ex(tsdbc *c, const char *name, tsdb_type type, const char *path, uint32_t flags, tsdb_sid *id)
 {
+    if (!name || !id || flags > 0xffu)
+        return TSDB_ERR_INVALID;
     size_t len = strlen(name), plen = path ? strlen(path) : 0;
     if (len == 0 || len > 65535 || plen > 65535)
         return TSDB_ERR_INVALID;
-    uint8_t h[3] = {(uint8_t)type};
+    uint8_t h[4] = {(uint8_t)type, (uint8_t)flags};
     uint16_t l16 = (uint16_t)len, p16 = (uint16_t)plen;
-    memcpy(h + 1, &l16, 2);
+    memcpy(h + 2, &l16, 2);
     int rc = tsdbc_wait(c);
     if (rc)
         return rc;
-    struct iovec parts[5] = {{0}, {h, 3}, {(void *)name, len}, {&p16, 2}, {(void *)(path ? path : ""), plen}};
+    struct iovec parts[5] = {{0}, {h, 4}, {(void *)name, len}, {&p16, 2}, {(void *)(path ? path : ""), plen}};
     if ((rc = send_reqv(c, TSDB_OP_SERIES_CREATE, parts, 5)) != 0)
         return rc;
     int32_t st;
@@ -1753,6 +1768,11 @@ int tsdbc_series_create(tsdbc *c, const char *name, tsdb_type type, const char *
     return 0;
 }
 
+int tsdbc_series_create(tsdbc *c, const char *name, tsdb_type type, const char *path, tsdb_sid *id)
+{
+    return tsdbc_series_create_ex(c, name, type, path, 0, id);
+}
+
 int tsdbc_series_type(tsdbc *c, tsdb_sid id, tsdb_type *type)
 {
     const uint8_t *b;
@@ -1760,10 +1780,147 @@ int tsdbc_series_type(tsdbc *c, tsdb_sid id, tsdb_type *type)
     int rc = call(c, TSDB_OP_SERIES_TYPE, &id, 8, NULL, 0, &b, &n);
     if (rc)
         return rc;
-    if (n != 1 || b[0] > TSDB_STATE)
+    if (n != 1 || b[0] > TSDB_COUNTER)
         return TSDB_ERR_CORRUPT;
     *type = (tsdb_type)b[0];
     return 0;
+}
+
+int tsdbc_series_flags(tsdbc *c, tsdb_sid id, uint32_t *flags)
+{
+    if (!flags)
+        return TSDB_ERR_INVALID;
+    const uint8_t *b;
+    size_t n;
+    int rc = call(c, TSDB_OP_SERIES_FLAGS, &id, 8, NULL, 0, &b, &n);
+    if (rc)
+        return rc;
+    if (n != 4)
+        return TSDB_ERR_CORRUPT;
+    memcpy(flags, b, 4);
+    return 0;
+}
+
+void tsdbc_series_list_free(tsdbc_series_entry *entries, size_t n)
+{
+    if (!entries)
+        return;
+    for (size_t i = 0; i < n; i++)
+        free(entries[i].name);
+    free(entries);
+}
+
+int tsdbc_series_list(tsdbc *c, const char *prefix, uint32_t limit, uint64_t cursor, tsdbc_series_entry **out,
+                      size_t *nout, uint64_t *next_cursor)
+{
+    if (!out || !nout)
+        return TSDB_ERR_INVALID;
+    *out = NULL;
+    *nout = 0;
+    if (next_cursor)
+        *next_cursor = 0;
+    size_t plen = prefix ? strlen(prefix) : 0;
+    if (plen > 65535)
+        return TSDB_ERR_INVALID;
+    uint8_t h[16] = {0};
+    uint16_t p16 = (uint16_t)plen;
+    memcpy(h, &limit, 4);
+    memcpy(h + 4, &p16, 2);
+    memcpy(h + 8, &cursor, 8);
+    const uint8_t *b;
+    size_t n;
+    int rc = call(c, TSDB_OP_SERIES_LIST, h, sizeof h, prefix ? prefix : "", plen, &b, &n);
+    if (rc)
+        return rc;
+    if (n < 12) {
+        c->broken = true;
+        return TSDB_ERR_CORRUPT;
+    }
+    uint64_t nxt;
+    uint32_t cnt;
+    memcpy(&nxt, b, 8);
+    memcpy(&cnt, b + 8, 4);
+    tsdbc_series_entry *es = cnt ? calloc(cnt, sizeof *es) : NULL;
+    if (cnt && !es)
+        return TSDB_ERR_NOMEM;
+    size_t off = 12;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (off + 12 > n) {
+            tsdbc_series_list_free(es, i);
+            c->broken = true;
+            return TSDB_ERR_CORRUPT;
+        }
+        uint16_t nl;
+        memcpy(&es[i].id, b + off, 8);
+        uint8_t ty = b[off + 8];
+        uint8_t fl = b[off + 9];
+        memcpy(&nl, b + off + 10, 2);
+        off += 12;
+        if (ty > TSDB_COUNTER || off + nl > n || memchr(b + off, 0, nl)) {
+            tsdbc_series_list_free(es, i);
+            c->broken = true;
+            return TSDB_ERR_CORRUPT;
+        }
+        es[i].type = (tsdb_type)ty;
+        es[i].flags = fl;
+        es[i].name = malloc(nl + 1);
+        if (!es[i].name) {
+            tsdbc_series_list_free(es, i);
+            return TSDB_ERR_NOMEM;
+        }
+        memcpy(es[i].name, b + off, nl);
+        es[i].name[nl] = '\0';
+        off += nl;
+    }
+    if (off != n) {
+        tsdbc_series_list_free(es, cnt);
+        c->broken = true;
+        return TSDB_ERR_CORRUPT;
+    }
+    *out = es;
+    *nout = cnt;
+    if (next_cursor)
+        *next_cursor = nxt;
+    return 0;
+}
+
+int tsdbc_counter_add(tsdbc *c, tsdb_sid series, int64_t ts, int64_t delta)
+{
+    if (delta == INT64_MIN)
+        return TSDB_ERR_INVALID;
+    tsdb_values v = {TSDB_COUNTER, &delta, NULL};
+    return tsdbc_insert_series_values(c, series, &ts, &v, 1);
+}
+
+int tsdbc_counter_add_batch(tsdbc *c, tsdb_sid series, const int64_t *ts, const int64_t *deltas, size_t n)
+{
+    if (n && (!ts || !deltas))
+        return TSDB_ERR_INVALID;
+    for (size_t i = 0; i < n; i++)
+        if (deltas[i] == INT64_MIN)
+            return TSDB_ERR_INVALID;
+    tsdb_values v = {TSDB_COUNTER, deltas, NULL};
+    return tsdbc_insert_series_values(c, series, ts, &v, n);
+}
+
+int tsdbc_counter_total(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, int64_t *total)
+{
+    if (!total)
+        return TSDB_ERR_INVALID;
+    *total = 0;
+    tsdb_type ty;
+    int rc = tsdbc_series_type(c, series, &ty);
+    if (rc)
+        return rc;
+    if (ty != TSDB_COUNTER)
+        return TSDB_ERR_INVALID;
+    tsdb_bucket *b = NULL;
+    size_t nb = 0;
+    rc = tsdbc_query_agg(c, series, start, end, 0, &b, &nb);
+    if (rc == 0)
+        *total = nb ? b[0].isum : 0;
+    free(b);
+    return rc;
 }
 
 int tsdbc_set_timeout(tsdbc *c, int ms)
@@ -1792,11 +1949,14 @@ int tsdbc_set_compression(tsdbc *c, int level)
 static uint32_t server_version(tsdbc *c)
 {
     if (!c->server_version) {
+        uint8_t hbody[4 + TSDB_SESSION_LEN];
         uint32_t mine = TSDB_PROTOCOL_VERSION;
+        memcpy(hbody, &mine, 4);
+        memcpy(hbody + 4, c->session, TSDB_SESSION_LEN);
         int32_t st;
         const uint8_t *b;
         size_t n;
-        if (drain(c) || send_req(c, TSDB_OP_HELLO, &mine, 4, NULL, 0, NULL, 0, NULL, 0) ||
+        if (drain(c) || send_req(c, TSDB_OP_HELLO, hbody, sizeof hbody, NULL, 0, NULL, 0, NULL, 0) ||
             read_reply(c, &st, &b, &n))
             return 1; /* the connection failed; whatever comes next reports it */
         uint32_t theirs = 1; /* a version 1 server does not know HELLO */
@@ -2361,14 +2521,17 @@ static int send_packed(tsdbc *c, const tsdb_sid *series, tsdb_sid s, const int64
     size_t z = ZSTD_compressCCtx(c->zc, c->zbuf, c->zbuf_cap, c->raw, raw, c->zlevel);
     if (ZSTD_isError(z))
         return TSDB_ERR_NOMEM;
-    uint8_t h[TSDB_VALUES_HEADER + 4] = {0};
+    uint8_t h[TSDB_VALUES_HEADER + TSDB_IDEMP_HEADER + 4] = {0};
     tsdb_sid sid = series ? TSDB_MANY_SERIES : s;
     uint32_t rl = (uint32_t)raw;
+    uint64_t wseq = ++c->next_seq;
     memcpy(h, &m, 4);
     h[4] = (uint8_t)v->type;
-    h[5] = (uint8_t)(TSDB_PACKED | (v->valid ? TSDB_VALID : 0));
+    h[5] = (uint8_t)(TSDB_PACKED | TSDB_IDEMP | (v->valid ? TSDB_VALID : 0));
     memcpy(h + 8, &sid, 8);
-    memcpy(h + TSDB_VALUES_HEADER, &rl, 4);
+    memcpy(h + TSDB_VALUES_HEADER, &wseq, 8);
+    memcpy(h + TSDB_VALUES_HEADER + 8, &c->attempt_base, 4);
+    memcpy(h + TSDB_VALUES_HEADER + TSDB_IDEMP_HEADER, &rl, 4);
     struct iovec parts[3] = {{0}, {h, sizeof h}, {c->zbuf, z}};
     return send_reqv(c, TSDB_OP_INSERT_VALUES, parts, 3);
 }
@@ -2376,12 +2539,14 @@ static int send_packed(tsdbc *c, const tsdb_sid *series, tsdb_sid s, const int64
 static int insert_values_frames(tsdbc *c, const tsdb_sid *series, tsdb_sid s, const int64_t *ts,
                                 const tsdb_values *v, size_t n, bool wait)
 {
-    if (!v || (unsigned)v->type > TSDB_STATE || (n && (!ts || !v->values)))
+    if (!v || (unsigned)v->type > TSDB_COUNTER || (n && (!ts || !v->values)))
         return TSDB_ERR_INVALID;
     unsigned aw = tsdb_wire_width(v->type);
     int rc = 0;
     if (n && packing(c)) {
         for (size_t off = 0; off < n; off += INSERT_FRAME_ROWS) {
+            if (c->pending >= QCAP_FRAMES && (rc = drain(c)) != 0)
+                return rc;
             uint32_t m = (uint32_t)(n - off < INSERT_FRAME_ROWS ? n - off : INSERT_FRAME_ROWS);
             if ((rc = send_packed(c, series, s, ts, v, off, m)) != 0)
                 return rc;
@@ -2391,15 +2556,20 @@ static int insert_values_frames(tsdbc *c, const tsdb_sid *series, tsdb_sid s, co
     }
     static const uint8_t pad[7];
     for (size_t off = 0; off < n || (n == 0 && off == 0); off += INSERT_FRAME_ROWS) {
+        if (c->pending >= QCAP_FRAMES && (rc = drain(c)) != 0)
+            return rc;
         uint32_t m = (uint32_t)(n - off < INSERT_FRAME_ROWS ? n - off : INSERT_FRAME_ROWS);
-        uint8_t h[TSDB_VALUES_HEADER] = {0};
+        uint8_t h[TSDB_VALUES_HEADER + TSDB_IDEMP_HEADER] = {0};
         tsdb_sid sid = series ? TSDB_MANY_SERIES : s;
+        uint64_t wseq = ++c->next_seq;
         memcpy(h, &m, 4);
         h[4] = (uint8_t)v->type;
-        h[5] = v->valid ? TSDB_VALID : 0;
+        h[5] = (uint8_t)(TSDB_IDEMP | (v->valid ? TSDB_VALID : 0));
         memcpy(h + 8, &sid, 8);
+        memcpy(h + TSDB_VALUES_HEADER, &wseq, 8);
+        memcpy(h + TSDB_VALUES_HEADER + 8, &c->attempt_base, 4);
         size_t vb = (size_t)m * aw, valid = v->valid ? ((size_t)m + 7) / 8 : 0;
-        size_t end = TSDB_VALUES_HEADER + (size_t)m * 8 + vb + valid;
+        size_t end = TSDB_VALUES_HEADER + TSDB_IDEMP_HEADER + (size_t)m * 8 + vb + valid;
         struct iovec parts[7] = {{0},
                                  {h, sizeof h},
                                  {(void *)(ts + off), (size_t)m * 8},
@@ -2504,7 +2674,7 @@ static int read_values(tsdbc *c, tsdb_values_fn fn, void *ctx)
             rc = st; /* an error's frame: its shape, then the body of an HA status (UNAVAILABLE: protocol 13) */
             break;
         }
-        if (len < 8 || b[1] > TSDB_STATE || (type >= 0 && b[1] != type) || (memcpy(&n, b + 4, 4), false)) {
+        if (len < 8 || b[1] > TSDB_COUNTER || (type >= 0 && b[1] != type) || (memcpy(&n, b + 4, 4), false)) {
             rc = TSDB_ERR_CORRUPT;
             c->broken = true;
             break;
@@ -2620,10 +2790,12 @@ int tsdbc_delete_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end)
     int rc = tsdbc_wait(c);
     if (rc)
         return rc;
-    uint8_t b[24];
+    uint8_t b[24 + TSDB_IDEMP_HEADER] = {0};
+    uint64_t wseq = ++c->next_seq;
     memcpy(b, &series, 8);
     memcpy(b + 8, &start, 8);
     memcpy(b + 16, &end, 8);
+    memcpy(b + 24, &wseq, 8);
     return call(c, TSDB_OP_DELETE_RANGE, b, sizeof b, NULL, 0, NULL, NULL);
 }
 
@@ -2631,19 +2803,21 @@ int tsdbc_delete_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end)
 int tsdbc_replace_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
                         const tsdb_values *v, size_t n)
 {
-    if (!v || (unsigned)v->type > TSDB_STATE || (n && (!ts || !v->values)))
+    if (!v || (unsigned)v->type > TSDB_COUNTER || (n && (!ts || !v->values)))
         return TSDB_ERR_INVALID;
     size_t vb = n * tsdb_wire_width(v->type), valid = v->valid ? (n + 7) / 8 : 0;
-    if (n > UINT32_MAX || TSDB_REPLACE_HEADER + n * 8 + vb + valid > TSDB_MAX_FRAME - 16)
+    if (n > UINT32_MAX || TSDB_REPLACE_HEADER + TSDB_IDEMP_HEADER + n * 8 + vb + valid > TSDB_MAX_FRAME - 16)
         return TSDB_ERR_INVALID;
-    uint8_t h[TSDB_REPLACE_HEADER] = {0};
+    uint8_t h[TSDB_REPLACE_HEADER + TSDB_IDEMP_HEADER] = {0};
     uint32_t m = (uint32_t)n;
+    uint64_t wseq = ++c->next_seq;
     memcpy(h, &m, 4);
     h[4] = (uint8_t)v->type;
-    h[5] = v->valid ? TSDB_VALID : 0;
+    h[5] = (uint8_t)(TSDB_IDEMP | (v->valid ? TSDB_VALID : 0));
     memcpy(h + 8, &series, 8);
     memcpy(h + 16, &start, 8);
     memcpy(h + 24, &end, 8);
+    memcpy(h + TSDB_REPLACE_HEADER, &wseq, 8);
     int rc = tsdbc_wait(c);
     if (rc)
         return rc;
@@ -2831,7 +3005,7 @@ static int multi_read(mrun *m, uint32_t id, uint8_t op, uint8_t fields, const ts
         tsdb_series_result r = {.index = base + ix, .series = series[ix], .status = st, .last = 1};
         if (values) {
             uint32_t k;
-            if (len < 8 || b[1] > TSDB_STATE)
+            if (len < 8 || b[1] > TSDB_COUNTER)
                 goto corrupt;
             memcpy(&k, b + 4, 4);
             unsigned aw = tsdb_wire_width(b[1]);
@@ -3585,7 +3759,7 @@ static int latest_send(tsdbc *c, const tsdb_sid *ids, size_t n, const int64_t *e
             memcpy(&ts, r + 8, 8);
             memcpy(&v, r + 16, 8);
             uint8_t kind = r[4], type = r[5];
-            if (kind > TSDB_LATEST_NONE || type > TSDB_STATE || r[6] || r[7] ||
+            if (kind > TSDB_LATEST_NONE || type > TSDB_COUNTER || r[6] || r[7] ||
                 (rs && (kind != TSDB_LATEST_NONE || type || ts || v)) || (kind != TSDB_LATEST_VALUE && v) ||
                 (kind == TSDB_LATEST_NONE && ts) || (kind == TSDB_LATEST_NULL && !with_nulls))
                 goto corrupt;
@@ -4111,4 +4285,47 @@ int tsdbc_latest_by_name(tsdbc *c, const char *const *names, size_t n, const tsd
     if (idv != idv_stack)
         free(idv);
     return rc;
+}
+
+/* Internal hidden helpers shared with client/tsdb_spool.c so spool reconnects preserve
+ * (session, seq) idempotency across connection teardowns without altering the public ABI. */
+__attribute__((visibility("hidden"))) void tsdbc_spool_random_session(uint8_t out[16])
+{
+    for (;;) {
+        if (tsdb_random(out, 16) != 0) {
+            uint64_t t = (uint64_t)mono_ms() ^ (uint64_t)(uintptr_t)out ^ 0x9e3779b97f4a7c15ull;
+            uint64_t p = (uint64_t)getpid() ^ 0xbf58476d1ce4e5b9ull;
+            memcpy(out, &t, 8);
+            memcpy(out + 8, &p, 8);
+            out[0] |= 1;
+            return;
+        }
+        uint8_t nz = 0;
+        for (size_t i = 0; i < 16; i++)
+            nz |= out[i];
+        if (nz)
+            return;
+    }
+}
+
+__attribute__((visibility("hidden"))) int tsdbc_spool_connect(const char *nodes, const tsdbc_options *opts,
+                                                              const uint8_t session[16], tsdbc **out)
+{
+    spool_session_override = session;
+    int rc = tsdbc_connect_nodes(nodes, opts, out);
+    spool_session_override = NULL;
+    return rc;
+}
+
+__attribute__((visibility("hidden"))) void tsdbc_spool_set_seq(tsdbc *c, uint64_t base_seq, uint32_t attempt)
+{
+    if (!c)
+        return;
+    c->next_seq = base_seq;
+    c->attempt_base = attempt;
+}
+
+__attribute__((visibility("hidden"))) uint64_t tsdbc_spool_get_seq(const tsdbc *c)
+{
+    return c ? c->next_seq : 0;
 }

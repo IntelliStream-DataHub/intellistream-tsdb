@@ -399,7 +399,8 @@ void agg_fold_hint(int type, const void *v, size_t n, bool may_be_null, agg_stat
     switch (type) {
     case TSDB_FLOAT32: fold_f32(v, n, may_be_null, a, x); break;
     case TSDB_FLOAT64: fold_f64(v, n, may_be_null, a, x); break;
-    case TSDB_INT64: fold_i64(v, n, a, x); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: fold_i64(v, n, a, x); break;
     case TSDB_BOOL: fold_u32(v, n, NULL_BOOL, a, x); break;
     default: fold_u32(v, n, NULL_STATE, a, x); break;
     }

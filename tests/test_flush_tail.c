@@ -80,7 +80,7 @@ static int has(const memtable *m, uint32_t id, int64_t ts, double x)
 {
     mem_run r = {0};
     int ok = 0;
-    if (mt_collect(m, id, 8, INT64_MIN, INT64_MAX, UINT64_MAX, &r) == 0 && r.n == 1 && r.ts[0] == ts) {
+    if (mt_collect(m, id, 8, INT64_MIN, INT64_MAX, UINT64_MAX, TS_MODE_DUP, &r) == 0 && r.n == 1 && r.ts[0] == ts) {
         double y;
         memcpy(&y, r.v, 8);
         ok = y == x;
@@ -108,7 +108,7 @@ static void test_series_array(void)
     CHECK(has(m, 1000000, 200, 2.5));
     CHECK(has(m, 3000000, 300, 3.5));
     mem_run r = {0};
-    CHECK(mt_collect(m, 2000000, 8, INT64_MIN, INT64_MAX, UINT64_MAX, &r) == 0 && r.n == 0);
+    CHECK(mt_collect(m, 2000000, 8, INT64_MIN, INT64_MAX, UINT64_MAX, TS_MODE_DUP, &r) == 0 && r.n == 0);
     mem_run_free(&r);
     CHECK(!rss_ok || rss() - r0 < (8l << 20));
     mt_unref(m);
@@ -265,7 +265,7 @@ static void verify_series_rows(const memtable *m, uint32_t id, size_t n, uint8_t
         }
     }
     mem_run r = {0};
-    CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, UINT64_MAX, &r) == 0 && r.n == n);
+    CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, UINT64_MAX, TS_MODE_DUP, &r) == 0 && r.n == n);
     if (r.n == n) {
         for (size_t k = 0; k < n; k++) {
             double got_v;
@@ -279,14 +279,14 @@ static void verify_series_rows(const memtable *m, uint32_t id, size_t n, uint8_t
     }
     mem_run_free(&r);
     if (check_visible && n > 0) {
-        CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, exp_lsn[0] - 1, &r) == 0 && r.n == 0);
+        CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, exp_lsn[0] - 1, TS_MODE_DUP, &r) == 0 && r.n == 0);
         mem_run_free(&r);
         const size_t cuts[] = {0, 3, 7, 15, 19, 31, 63, 99, 127, 255, 1023, 4095, n / 2, n - 1};
         for (size_t ci = 0; ci < sizeof(cuts) / sizeof(cuts[0]); ci++) {
             size_t k = cuts[ci];
             if (k >= n)
                 continue;
-            CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, exp_lsn[k], &r) == 0 && r.n == k + 1);
+            CHECK(mt_collect(m, id, 8, INT64_MIN, INT64_MAX, exp_lsn[k], TS_MODE_DUP, &r) == 0 && r.n == k + 1);
             if (r.n == k + 1) {
                 double v0, vk;
                 memcpy(&v0, r.v, 8);

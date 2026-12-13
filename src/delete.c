@@ -202,12 +202,23 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
     if (rc)
         return rc;
 
+    const tsdb_write_idemp *idemp = (cur_write_idemp && cur_write_idemp->seq && db->sess) ? cur_write_idemp : NULL;
+    if (idemp) {
+        sess_tab_lock_session(db->sess, idemp->session);
+        if (sess_tab_seen(db->sess, idemp->session, idemp->seq)) {
+            sess_tab_unlock_session(db->sess, idemp->session);
+            return 0;
+        }
+    }
+
     /* rows acknowledged before this call get older block numbers than its parts; small writes into the range wait
      * from here until they are published (lw_fence) */
     lw_fence f;
     lw_fence_range(&f, series, start, end);
     if (lw_enter(db, &f) && (rc = leader_unappended(mt_flush(db))) != 0) { /* nothing of this call appended yet */
         lw_leave(db, &f);
+        if (idemp)
+            sess_tab_unlock_session(db->sess, idemp->session);
         return rc;
     }
     /* A fresh series gets its class from these rows, as from a large insert's: placed undecided in class 0, they
@@ -215,6 +226,8 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
      * row in two partitions, classes.c) */
     if (n && (rc = cls_classify_insert(db, NULL, series, ts, n)) != 0) {
         lw_leave(db, &f);
+        if (idemp)
+            sess_tab_unlock_session(db->sess, idemp->session);
         return rc;
     }
 
@@ -227,6 +240,8 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
         cls_thaw(db);
         parts_discard(db, rows.p, rows.n);
         free(rows.p);
+        if (idemp)
+            sess_tab_unlock_session(db->sess, idemp->session);
         return rc;
     }
 
@@ -333,6 +348,21 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
     } else if (rc) {
         parts_discard(db, all.p, all.n);
         parts_discard(db, rows.p, rows.n);
+    }
+    if (idemp) {
+        if (rc == 0) {
+            if (all.n == 0) {
+                rc = jr_session(db, idemp->session, idemp->seq);
+                if (rc == 0) {
+                    sess_tab_record(db->sess, idemp->session, idemp->seq);
+                    if (!eng_jr(db) && !db->wal_enabled)
+                        rc = sess_tab_save_eng(db, db->opt.fsync);
+                }
+            } else {
+                sess_tab_record(db->sess, idemp->session, idemp->seq);
+            }
+        }
+        sess_tab_unlock_session(db->sess, idemp->session);
     }
     free(all.p);
     free(rows.p);

@@ -835,9 +835,11 @@ static int cmd_seeds(const char *dir)
     SEED("flush", TSDB_OP_FLUSH, (void)0);
     SEED("optimize", TSDB_OP_OPTIMIZE, (void)0);
     SEED("stats", TSDB_OP_STATS, (void)0);
-    SEED("series-create-typed", TSDB_OP_SERIES_CREATE, (p8(&p, 2), pstr16(&p, "i"), p16(&p, 0)));
-    SEED("series-create-path", TSDB_OP_SERIES_CREATE, (p8(&p, 1), pstr16(&p, "d"), pstr16(&p, "vol2")));
+    SEED("series-create-typed", TSDB_OP_SERIES_CREATE, (p8(&p, 2), p8(&p, 0), pstr16(&p, "i"), p16(&p, 0)));
+    SEED("series-create-path", TSDB_OP_SERIES_CREATE, (p8(&p, 1), p8(&p, 1), pstr16(&p, "d"), pstr16(&p, "vol2")));
     SEED("series-type", TSDB_OP_SERIES_TYPE, psid(&p, 1));
+    SEED("series-flags", TSDB_OP_SERIES_FLAGS, psid(&p, 1));
+    SEED("series-list", TSDB_OP_SERIES_LIST, (p32(&p, 16), p16(&p, 0), p16(&p, 0), p64(&p, 0)));
     for (unsigned t = 0; t <= TSDB_STATE; t++) {
         char name[64];
         snprintf(name, sizeof name, "insert-values-%u", t);

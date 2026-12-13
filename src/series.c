@@ -3,7 +3,7 @@
  * Series dictionary: name <-> dense uint32 id, and each series' value type.
  * Persisted as an append-only file of records; the id is the record index:
  *
- *   [u32 check][u16 length][u8 type][u8 0][name][zeros to a multiple of 8]
+ *   [u32 check][u16 length][u8 type][u8 flags][name][zeros to a multiple of 8]
  *
  * The check (low 32 bits of xxh64 of the rest, seeded with the record's offset)
  * tells a record from zeros, garbage or a torn append. Open keeps the records
@@ -36,7 +36,7 @@ static inline uint16_t hash_tag(uint64_t h) { return (uint16_t)(h >> 48); }
 
 static series_tab *series_tab_alloc(uint32_t cap)
 {
-    size_t stride = sizeof(char *) + sizeof(uint16_t) + sizeof(uint8_t);
+    size_t stride = sizeof(char *) + sizeof(uint16_t) + sizeof(uint8_t) + sizeof(uint8_t);
     if ((size_t)cap > (SIZE_MAX - sizeof(series_tab)) / stride)
         return NULL;
     series_tab *t = malloc(sizeof *t + (size_t)cap * stride);
@@ -46,6 +46,7 @@ static series_tab *series_tab_alloc(uint32_t cap)
     t->names = (char **)((uint8_t *)t + sizeof *t);
     t->lens = (uint16_t *)(t->names + cap);
     t->types = (uint8_t *)(t->lens + cap);
+    t->flags = t->types + cap;
     t->cap = cap;
     t->pad = 0;
     return t;
@@ -64,6 +65,7 @@ static series_tab *series_tab_grow_prep(series_tab *old, uint32_t n)
         memcpy(t->names, old->names, (size_t)n * sizeof *t->names);
         memcpy(t->lens, old->lens, (size_t)n * sizeof *t->lens);
         memcpy(t->types, old->types, (size_t)n * sizeof *t->types);
+        memcpy(t->flags, old->flags, (size_t)n * sizeof *t->flags);
     }
     return t;
 }
@@ -134,8 +136,8 @@ static int dict_hook(series_dict *d, int point, const char *name)
 
 /* Adds a name in memory; caller holds d->lock (or is single threaded). Optional pre-built resources (prepared outside
  * d->lock under append_lock) are consumed on success or freed by the caller on failure. */
-static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t hash, int type, uint32_t *id,
-                       series_slot *pre_table, size_t pre_tcap, series_tab *pre_tab, char *pre_copy,
+static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t hash, int type, uint8_t flags,
+                       uint32_t *id, series_slot *pre_table, size_t pre_tcap, series_tab *pre_tab, char *pre_copy,
                        series_slot **old_table_out, size_t *old_tcap_out)
 {
     uint32_t n = atomic_load_explicit(&d->count, memory_order_relaxed);
@@ -192,6 +194,7 @@ static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t ha
         tab = ntab;
         d->names = tab->names;
         d->types = tab->types;
+        d->flags = tab->flags;
         d->cap = tab->cap;
     }
     size_t slot = 0;
@@ -199,6 +202,7 @@ static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t ha
     tab->names[n] = copy;
     tab->lens[n] = (uint16_t)len;
     tab->types[n] = (uint8_t)type;
+    tab->flags[n] = flags;
     if (ntab)
         atomic_store_explicit(&d->tab, tab, memory_order_release);
     d->table[slot] = (series_slot){.id1 = n + 1, .len = (uint16_t)len, .tag = hash_tag(hash)};
@@ -207,9 +211,9 @@ static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t ha
     return 0;
 }
 
-static int dict_add(series_dict *d, const char *name, size_t len, int type, uint32_t *id)
+static int dict_add(series_dict *d, const char *name, size_t len, int type, uint8_t flags, uint32_t *id)
 {
-    return dict_add_ex(d, name, len, name_hash(d, name, len), type, id, NULL, 0, NULL, NULL, NULL, NULL);
+    return dict_add_ex(d, name, len, name_hash(d, name, len), type, flags, id, NULL, 0, NULL, NULL, NULL, NULL);
 }
 
 static size_t rec_size(size_t len) { return (REC_HDR + len + 7) & ~(size_t)7; }
@@ -222,16 +226,17 @@ static uint32_t rec_check(const uint8_t *rec, size_t len, uint64_t off)
 /* The record at buf[pos..size), which is at file offset base + pos: its name,
  * length and type; false when it is torn, damaged or not a record. */
 static bool parse_record(const uint8_t *buf, size_t pos, size_t size, uint64_t base, const char **name, size_t *len,
-                         int *type, size_t *rec)
+                         int *type, uint8_t *flags, size_t *rec)
 {
     if (pos + REC_HDR > size)
         return false;
     const uint8_t *r = buf + pos;
     *len = (size_t)r[4] | ((size_t)r[5] << 8);
-    if (*len == 0 || *len > MAX_NAME || r[7] != 0 || rec_size(*len) > size - pos ||
+    if (*len == 0 || *len > MAX_NAME || rec_size(*len) > size - pos ||
         rec_check(r, *len, base + pos) != load32(r))
         return false;
     *type = r[6];
+    *flags = r[7];
     *name = (const char *)r + REC_HDR;
     *rec = rec_size(*len);
     return true;
@@ -243,8 +248,10 @@ static bool valid_after(const uint8_t *buf, size_t from, size_t size, uint64_t b
     const char *name;
     size_t len, rec;
     int type;
+    uint8_t flags;
     for (size_t q = ((base + from + 8) & ~(uint64_t)7) - base; q < size; q += 8)
-        if (parse_record(buf, q, size, base, &name, &len, &type, &rec))
+        if (parse_record(buf, q, size, base, &name, &len, &type, &flags, &rec) && type_valid(type) &&
+            series_flags_valid(type, flags))
             return true;
     return false;
 }
@@ -311,9 +318,11 @@ int series_open(series_dict *d, int dirfd, const char *file, bool read_only, boo
     size_t pos = 0, len, rec;
     const char *name;
     int type;
-    while (rc == 0 && parse_record(buf, pos, size, 0, &name, &len, &type, &rec)) {
+    uint8_t flags;
+    while (rc == 0 && parse_record(buf, pos, size, 0, &name, &len, &type, &flags, &rec)) {
         uint32_t id;
-        rc = type_valid(type) ? dict_add(d, name, len, type, &id) : TSDB_ERR_CORRUPT;
+        rc = type_valid(type) && series_flags_valid(type, flags) ? dict_add(d, name, len, type, flags, &id)
+                                                                 : TSDB_ERR_CORRUPT;
         d->last_off = pos;
         d->last_check = load32(buf + pos);
         pos += rec;
@@ -392,23 +401,24 @@ int series_reload(series_dict *d, int dirfd)
         size_t pos = (size_t)(off - from), n, rec;
         const char *name;
         int type;
+        uint8_t flags;
         struct {
             series_slot *t;
             size_t cap;
         } old_tabs[40];
         size_t nold = 0;
-        /* the record's check covers its name and type, seeded with its offset */
-        if (rc == 0 && pos && (!parse_record(buf, 0, len, from, &name, &n, &type, &rec) || rec != pos ||
+        /* the record's check covers its name, type and flags, seeded with its offset */
+        if (rc == 0 && pos && (!parse_record(buf, 0, len, from, &name, &n, &type, &flags, &rec) || rec != pos ||
                                load32(buf) != d->last_check))
             rc = TSDB_ERR_CORRUPT;
         /* a record that does not check out is still being appended */
         size_t start = pos;
-        while (rc == 0 && parse_record(buf, pos, len, from, &name, &n, &type, &rec)) {
+        while (rc == 0 && parse_record(buf, pos, len, from, &name, &n, &type, &flags, &rec)) {
             uint32_t id;
             series_slot *ot = NULL;
             size_t ocap = 0;
-            rc = type_valid(type)
-                     ? dict_add_ex(d, name, n, name_hash(d, name, n), type, &id, NULL, 0, NULL, NULL,
+            rc = type_valid(type) && series_flags_valid(type, flags)
+                     ? dict_add_ex(d, name, n, name_hash(d, name, n), type, flags, &id, NULL, 0, NULL, NULL,
                                    nold < 40 ? &ot : NULL, nold < 40 ? &ocap : NULL)
                      : TSDB_ERR_CORRUPT;
             if (ot) {
@@ -448,6 +458,7 @@ void series_close(series_dict *d)
     atomic_store_explicit(&d->tab, NULL, memory_order_relaxed);
     d->names = NULL;
     d->types = NULL;
+    d->flags = NULL;
     free(d->table);
     d->table = NULL;
     if (d->fd >= 0)
@@ -459,7 +470,8 @@ void series_close(series_dict *d)
 /* Appends a new name. The write and its fdatasync hold only append_lock, so lookups and the other names of this
  * dictionary (d->lock) never wait for a slow or hung disk; appends take turns, and each re-checks the name under
  * append_lock, so two creators of one name get one record. */
-static int dict_append(series_dict *d, const char *name, size_t len, uint64_t hash, int type, uint32_t *id)
+static int dict_append(series_dict *d, const char *name, size_t len, uint64_t hash, int type, uint8_t flags,
+                       uint32_t *id)
 {
     pthread_mutex_lock(&d->append_lock);
     pthread_mutex_lock(&d->lock);
@@ -468,8 +480,8 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
     int rc = 0;
     if (found >= 0) {
         *id = (uint32_t)found;
-        if (d->types[found] != type)
-            rc = TSDB_ERR_INVALID; /* exists with another type */
+        if (d->types[found] != type || d->flags[found] != flags)
+            rc = TSDB_ERR_INVALID; /* exists with another type or flags */
     } else if (d->fd < 0) {
         rc = TSDB_ERR_READONLY;
     } else if (d->broken || d->tail_pending) {
@@ -488,7 +500,7 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
     /* A leader's marker and its commit point come before the record (jr_markers): the id stays untaken meanwhile,
      * since only appends (append_lock) take one. A failure was handled where it happened (errno 0: dict_get does
      * not fail the engine again). */
-    if (d->before_append && (rc = d->before_append(d->before_arg, atomic_load(&d->count), name, len, type)) != 0) {
+    if (d->before_append && (rc = d->before_append(d->before_arg, atomic_load(&d->count), name, len, type, flags)) != 0) {
         pthread_mutex_unlock(&d->append_lock);
         errno = 0;
         return rc;
@@ -502,6 +514,7 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
     rec[4] = (uint8_t)(len & 0xff);
     rec[5] = (uint8_t)(len >> 8);
     rec[6] = (uint8_t)type;
+    rec[7] = flags;
     memcpy(rec + REC_HDR, name, len);
     uint32_t check = rec_check(rec, len, off);
     store32(rec, check);
@@ -553,8 +566,8 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
         d->last_off = off;
         d->last_check = check;
         d->file_off = off + size;
-        rc = prep_ok ? dict_add_ex(d, name, len, hash, type, id, pre_table, pre_tcap, pre_tab, pre_copy, &old_table,
-                                   &old_tcap)
+        rc = prep_ok ? dict_add_ex(d, name, len, hash, type, flags, id, pre_table, pre_tcap, pre_tab, pre_copy,
+                                   &old_table, &old_tcap)
                      : TSDB_ERR_NOMEM;
         if (rc != 0) {
             /* The record is durable but not in the table: the next name would get its id here and the one after
@@ -588,10 +601,10 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
     return rc;
 }
 
-int series_get(series_dict *d, const char *name, bool create, int type, uint32_t *id)
+int series_get_ex(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id)
 {
     size_t len = strlen(name);
-    if (len == 0 || len > MAX_NAME || (create && !type_valid(type)))
+    if (len == 0 || len > MAX_NAME || (create && (!type_valid(type) || !series_flags_valid(type, flags))))
         return TSDB_ERR_INVALID;
     uint64_t hash = name_hash(d, name, len);
     pthread_mutex_lock(&d->lock);
@@ -600,15 +613,20 @@ int series_get(series_dict *d, const char *name, bool create, int type, uint32_t
     int rc = 0;
     if (found >= 0) {
         *id = (uint32_t)found;
-        if (create && d->types[found] != type)
-            rc = TSDB_ERR_INVALID; /* exists with another type */
+        if (create && (d->types[found] != type || d->flags[found] != flags))
+            rc = TSDB_ERR_INVALID; /* exists with another type or flags */
     } else if (!create) {
         rc = TSDB_ERR_NOTFOUND;
     }
     pthread_mutex_unlock(&d->lock);
     if (found < 0 && create)
-        rc = dict_append(d, name, len, hash, type, id);
+        rc = dict_append(d, name, len, hash, type, flags, id);
     return rc;
+}
+
+int series_get(series_dict *d, const char *name, bool create, int type, uint32_t *id)
+{
+    return series_get_ex(d, name, create, type, 0, id);
 }
 
 const char *series_name(series_dict *d, uint32_t id)
@@ -627,6 +645,15 @@ int series_type(series_dict *d, uint32_t id)
         return -1;
     series_tab *t = atomic_load_explicit(&d->tab, memory_order_acquire);
     return t && id < t->cap ? t->types[id] : -1;
+}
+
+int series_flags(series_dict *d, uint32_t id)
+{
+    uint32_t count = atomic_load_explicit(&d->count, memory_order_acquire);
+    if (id >= count)
+        return -1;
+    series_tab *t = atomic_load_explicit(&d->tab, memory_order_acquire);
+    return t && id < t->cap ? t->flags[id] : -1;
 }
 
 /* Whether every series of a batch exists and has `type` (series NULL: cs alone). */

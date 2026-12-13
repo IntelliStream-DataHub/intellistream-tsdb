@@ -343,6 +343,8 @@ typedef struct conn {
     atomic_bool closing;
     atomic_bool peer_eof; /* event loop saw EOF (on_recv res == 0) or EPOLLRDHUP/HUP/ERR; read lock-free by fe_gone */
     int64_t t_open;       /* accepted at (monotonic s), for --login-timeout (main thread) */
+    bool has_session;     /* true once HELLO carried a non-zero 16-byte client session (or forwarded FWD2) */
+    uint8_t session[TSDB_SESSION_LEN];
 
     char pad_ro_loop[64];
 
@@ -2054,17 +2056,32 @@ static int32_t route_ids(conn *c, const tsdb_sid *ids, size_t n, bool read);
 
 static int cvol_full_after_admit_ids(const tsdb_sid *ids, size_t n);
 
-static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb_sid s)
+static int parse_idemp(const conn *c, const uint8_t *p, size_t len, tsdb_write_idemp *out)
+{
+    if (!c->has_session || len < TSDB_IDEMP_HEADER)
+        return TSDB_ERR_INVALID;
+    uint64_t seq;
+    uint32_t rsv;
+    memcpy(&seq, p, 8);
+    memcpy(&rsv, p + 12, 4);
+    if (seq == 0 || rsv != 0)
+        return TSDB_ERR_INVALID;
+    memcpy(out->session, c->session, TSDB_SESSION_LEN);
+    out->seq = seq;
+    return 0;
+}
+
+static int insert_packed(conn *c, const uint8_t *p, size_t len, uint32_t n, tsdb_sid s, size_t data_off)
 {
     auth_conn *a = &c->auth;
     unsigned type = p[4];
     bool valid = p[5] & TSDB_VALID, many = s == TSDB_MANY_SERIES;
     uint32_t raw_len;
-    if (len < TSDB_VALUES_HEADER + 4)
+    if (len < data_off + 4)
         return TSDB_ERR_INVALID;
-    memcpy(&raw_len, p + TSDB_VALUES_HEADER, 4);
-    const uint8_t *z = p + TSDB_VALUES_HEADER + 4;
-    size_t zlen = len - TSDB_VALUES_HEADER - 4;
+    memcpy(&raw_len, p + data_off, 4);
+    const uint8_t *z = p + data_off + 4;
+    size_t zlen = len - data_off - 4;
     unsigned w = tsdb_wire_width(type);
     /* The rows must fit a frame unpacked, as clients split them (INSERT_FRAME_ROWS); the packed form holds at
      * least a byte per timestamp and the values' bytes. Checked before anything is sized by n or raw_len: a
@@ -2612,7 +2629,8 @@ static void latest_put(uint8_t *o, const tsdb_latest_result *r)
     if (r->status == 0 && r->kind == TSDB_LATEST_VALUE) {
         switch (r->type) {
         case TSDB_FLOAT64: memcpy(&v, &r->v.f64, 8); break;
-        case TSDB_INT64: v = (uint64_t)r->v.i64; break;
+        case TSDB_INT64:
+        case TSDB_COUNTER: v = (uint64_t)r->v.i64; break;
         case TSDB_BOOL: v = r->v.b; break;
         case TSDB_STATE: v = r->v.state; break;
         default: memcpy(&v, &r->v.f32, 4); break; /* float32: its bits in the low 4 bytes */
@@ -3541,11 +3559,19 @@ static int route_decide(req *r)
     uint32_t v = unav_vol, owner;
     const uint8_t *p = r->payload;
     size_t len = r->len;
-    if (v == TSDB_VOL_ANY && (r->op == TSDB_OP_SERIES || r->op == TSDB_OP_SERIES_CREATE) && len >= 5) {
+    if (v == TSDB_VOL_ANY && r->op == TSDB_OP_SERIES && len >= 5) {
         uint16_t n, pn;
         memcpy(&n, p + 1, 2);
         if (len >= 5u + n && (memcpy(&pn, p + 3 + n, 2), pn > 0) && len >= 5u + n + pn) {
             const struct cluster_copy_vol *cv = cluster_copy_vol_named(route_copy(), (const char *)p + 5 + n, pn);
+            if (cv && cv->number < TSDB_VOL_ANY)
+                v = cv->number;
+        }
+    } else if (v == TSDB_VOL_ANY && r->op == TSDB_OP_SERIES_CREATE && len >= 6) {
+        uint16_t n, pn;
+        memcpy(&n, p + 2, 2);
+        if (len >= 6u + n && (memcpy(&pn, p + 4 + n, 2), pn > 0) && len >= 6u + n + pn) {
+            const struct cluster_copy_vol *cv = cluster_copy_vol_named(route_copy(), (const char *)p + 6 + n, pn);
             if (cv && cv->number < TSDB_VOL_ANY)
                 v = cv->number;
         }
@@ -4143,11 +4169,13 @@ static void handle_in(req *r)
                 handle_op(r);
                 goto admit_done;
             }
+            size_t data_off = TSDB_VALUES_HEADER +
+                              ((r->op == TSDB_OP_INSERT_VALUES && (p[5] & TSDB_IDEMP)) ? TSDB_IDEMP_HEADER : 0);
             size_t end = r->op == TSDB_OP_INSERT
                              ? 16 + (size_t)n * 12
-                             : TSDB_VALUES_HEADER + (size_t)n * 8 + (size_t)n * tsdb_wire_width(p[4]) +
+                             : data_off + (size_t)n * 8 + (size_t)n * tsdb_wire_width(p[4]) +
                                    ((p[5] & TSDB_VALID) ? ((size_t)n + 7) / 8 : 0);
-            const tsdb_sid *ids = p[4] <= TSDB_STATE || r->op == TSDB_OP_INSERT ? frame_ids(p, len, end, n) : NULL;
+            const tsdb_sid *ids = p[4] <= TSDB_COUNTER || r->op == TSDB_OP_INSERT ? frame_ids(p, len, end, n) : NULL;
             if (ids) {
                 dom_enter_list dlist = {.vols = NULL, .n = 0};
                 /* rights before admission: a user without them is DENIED whatever the volume's state, or the
@@ -4194,7 +4222,7 @@ static void handle_op(req *r)
         /* the version both sides speak: a client never sends what it does not know, so an older one hears
          * its own version back. One below TSDB_PROTOCOL_MIN puts u32 ids where u64 ones are read: refused, and
          * parse() stopped reading the connection, which closes once this reply is sent. */
-        if (hello_refused(p, len)) {
+        if (hello_refused(p, len) || (len != 0 && len != 4 && len != 4 + TSDB_SESSION_LEN)) {
             rc = TSDB_ERR_INVALID;
             break;
         }
@@ -4203,6 +4231,17 @@ static void handle_op(req *r)
             memcpy(&theirs, p, 4);
             if (theirs < v)
                 v = theirs;
+        }
+        if (len == 4 + TSDB_SESSION_LEN) {
+            uint8_t nonzero = 0;
+            for (size_t i = 0; i < TSDB_SESSION_LEN; i++)
+                nonzero |= p[4 + i];
+            if (!nonzero) {
+                rc = TSDB_ERR_INVALID;
+                break;
+            }
+            memcpy(c->session, p + 4, TSDB_SESSION_LEN);
+            c->has_session = true;
         }
         atomic_store(&c->proto, v);
         uint8_t h[96]; /* the version, then whether login is required and how (version 12) */
@@ -4407,19 +4446,20 @@ static void handle_op(req *r)
     }
     case TSDB_OP_SERIES_CREATE: {
         uint16_t n, pn;
-        if (len < 5 || (memcpy(&n, p + 1, 2), len < 5u + n)) {
+        if (len < 6 || (memcpy(&n, p + 2, 2), len < 6u + n)) {
             rc = TSDB_ERR_INVALID;
             break;
         }
-        memcpy(&pn, p + 3 + n, 2);
-        if (n == 0 || len != 5u + n + pn || memchr(p + 3, 0, n) || memchr(p + 5 + n, 0, pn)) {
+        memcpy(&pn, p + 4 + n, 2);
+        if (n == 0 || len != 6u + n + pn || memchr(p + 4, 0, n) || memchr(p + 6 + n, 0, pn)) {
             rc = TSDB_ERR_INVALID;
             break;
         }
-        char *name = strndup((const char *)p + 3, n);
-        char *path = pn ? strndup((const char *)p + 5 + n, pn) : NULL;
+        char *name = strndup((const char *)p + 4, n);
+        char *path = pn ? strndup((const char *)p + 6 + n, pn) : NULL;
         tsdb_sid id = 0;
-        rc = !name || (pn && !path) ? TSDB_ERR_NOMEM : tsdb_series_create(db, name, (tsdb_type)p[0], path, &id);
+        rc = !name || (pn && !path) ? TSDB_ERR_NOMEM
+                                    : tsdb_series_create_ex(db, name, (tsdb_type)p[0], path, (uint32_t)p[1], &id);
         if (rc == TSDB_ERR_NOTFOUND && path && *path && cvol_active() && !cvol_synced())
             rc = TSDB_ERR_UNAVAILABLE; /* a volume the metadata copy has not shown this server yet (RECOVERING) */
         if (rc == TSDB_ERR_UNAVAILABLE || rc == TSDB_ERR_READONLY) { /* READONLY: a replica's, sent as UNAVAILABLE */
@@ -4449,25 +4489,151 @@ static void handle_op(req *r)
         }
         break;
     }
+    case TSDB_OP_SERIES_FLAGS: {
+        tsdb_sid id;
+        uint32_t flags = 0;
+        if (len != 8) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        memcpy(&id, p, 8);
+        if ((rc = tsdb_series_flags(db, id, &flags)) == 0) {
+            reply(c, r->id, 0, &flags, 4, NULL, 0, NULL, 0);
+            return;
+        }
+        break;
+    }
+    case TSDB_OP_SERIES_LIST: {
+        uint32_t limit;
+        uint16_t plen, lflags;
+        uint64_t cursor;
+        if (len < 16) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        memcpy(&limit, p, 4);
+        memcpy(&plen, p + 4, 2);
+        memcpy(&lflags, p + 6, 2);
+        memcpy(&cursor, p + 8, 8);
+        if (lflags != 0 || len != 16u + plen) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        if (limit == 0)
+            limit = 1000;
+        if (limit > TSDB_SERIES_LIST_MAX)
+            limit = TSDB_SERIES_LIST_MAX;
+        const char *prefix = (const char *)(p + 16);
+        if (cursor != 0 && (cursor >> 32) == 0) {
+            rc = TSDB_ERR_INVALID;
+            break;
+        }
+        uint32_t start_vol = cursor ? TSDB_SID_VOLUME(cursor) : 0;
+        uint32_t start_loc = cursor ? TSDB_SID_LOCAL(cursor) : 0;
+        uint32_t nvols = tsdb_volume_count(db);
+        size_t cap = 4096, out_len = 12; /* u64 next_cursor + u32 count */
+        uint8_t *out = malloc(cap);
+        if (!out) {
+            rc = TSDB_ERR_NOMEM;
+            break;
+        }
+        uint32_t count = 0;
+        uint32_t scanned = 0;
+        enum { SERIES_LIST_MAX_SCAN = 16384 };
+        uint64_t next_cursor = 0;
+        bool done = false;
+        for (uint32_t v = start_vol; v < nvols && !done && rc == 0; v++) {
+            uint32_t nser = tsdb_volume_series_count(db, v);
+            uint32_t l0 = (v == start_vol) ? start_loc : 0;
+            for (uint32_t l = l0; l < nser && !done; l++) {
+                tsdb_sid sid = TSDB_SID(v, l);
+                if (scanned >= SERIES_LIST_MAX_SCAN) {
+                    next_cursor = sid;
+                    done = true;
+                    break;
+                }
+                scanned++;
+                const char *sname = tsdb_series_name(db, sid);
+                if (!sname)
+                    continue;
+                size_t slen = strlen(sname);
+                if (plen && (slen < plen || memcmp(sname, prefix, plen) != 0))
+                    continue;
+                if (auth_id(&c->auth, sid, R_READ) != 0)
+                    continue;
+                tsdb_type sty;
+                uint32_t sfl = 0;
+                if (tsdb_series_type(db, sid, &sty) != 0 || tsdb_series_flags(db, sid, &sfl) != 0)
+                    continue;
+                size_t need = 12 + slen; /* u64 id + u8 type + u8 flags + u16 name_len + name */
+                if (count >= limit || (count > 0 && out_len + need > TSDB_MAX_FRAME - 16)) {
+                    next_cursor = sid;
+                    done = true;
+                    break;
+                }
+                if (out_len + need > cap) {
+                    size_t nc = cap * 2;
+                    while (nc < out_len + need)
+                        nc *= 2;
+                    uint8_t *nb = realloc(out, nc);
+                    if (!nb) {
+                        rc = TSDB_ERR_NOMEM;
+                        break;
+                    }
+                    out = nb;
+                    cap = nc;
+                }
+                uint16_t slen16 = (uint16_t)slen;
+                memcpy(out + out_len, &sid, 8);
+                out[out_len + 8] = (uint8_t)sty;
+                out[out_len + 9] = (uint8_t)sfl;
+                memcpy(out + out_len + 10, &slen16, 2);
+                memcpy(out + out_len + 12, sname, slen);
+                out_len += need;
+                count++;
+            }
+        }
+        if (rc == 0) {
+            memcpy(out, &next_cursor, 8);
+            memcpy(out + 8, &count, 4);
+            reply(c, r->id, 0, out, out_len, NULL, 0, NULL, 0);
+            free(out);
+            return;
+        }
+        free(out);
+        break;
+    }
     case TSDB_OP_INSERT_VALUES: {
         uint32_t n;
         uint16_t zero;
         tsdb_sid s;
         /* reserved bytes and flags must be zero, so they can mean something later */
-        if (len < TSDB_VALUES_HEADER || p[4] > TSDB_STATE || (p[5] & ~(TSDB_VALID | TSDB_PACKED)) ||
-            (memcpy(&zero, p + 6, 2), zero)) {
+        if (len < TSDB_VALUES_HEADER || p[4] > TSDB_COUNTER ||
+            (p[5] & ~(TSDB_VALID | TSDB_PACKED | TSDB_IDEMP)) || (memcpy(&zero, p + 6, 2), zero)) {
             rc = TSDB_ERR_INVALID;
             break;
+        }
+        bool has_idemp = (p[5] & TSDB_IDEMP) != 0;
+        tsdb_write_idemp idemp;
+        size_t data_off = TSDB_VALUES_HEADER;
+        if (has_idemp) {
+            if ((rc = parse_idemp(c, p + TSDB_VALUES_HEADER, len - TSDB_VALUES_HEADER, &idemp)) != 0)
+                break;
+            data_off += TSDB_IDEMP_HEADER;
         }
         memcpy(&n, p, 4);
         memcpy(&s, p + 8, 8);
         bool many = s == TSDB_MANY_SERIES;
         if (p[5] & TSDB_PACKED) {
-            rc = insert_packed(c, p, len, n, s);
+            if (has_idemp)
+                tsdb_set_write_idemp(&idemp);
+            rc = insert_packed(c, p, len, n, s, data_off);
+            if (has_idemp)
+                tsdb_set_write_idemp(NULL);
             break;
         }
         size_t vb = (size_t)n * tsdb_wire_width(p[4]), valid = (p[5] & TSDB_VALID) ? ((size_t)n + 7) / 8 : 0;
-        size_t end = TSDB_VALUES_HEADER + (size_t)n * 8 + vb + valid;
+        size_t end = data_off + (size_t)n * 8 + vb + valid;
         const tsdb_sid *ids = many ? frame_ids(p, len, end, n) : NULL;
         if (many ? !ids : len != end) {
             rc = TSDB_ERR_INVALID;
@@ -4481,10 +4647,14 @@ static void handle_op(req *r)
         if (n >= 16 && test_drop_insert_hit()) /* the planted bug of TSDB_OP_INSERT's case, for typed frames */
             break;
 #endif
-        const int64_t *ts = (const int64_t *)(const void *)(p + TSDB_VALUES_HEADER); /* the payload is 8-aligned */
-        const uint8_t *vals = p + TSDB_VALUES_HEADER + (size_t)n * 8;
+        const int64_t *ts = (const int64_t *)(const void *)(p + data_off); /* the payload is 8-aligned */
+        const uint8_t *vals = p + data_off + (size_t)n * 8;
         tsdb_values col = {(tsdb_type)p[4], vals, valid ? vals + vb : NULL};
+        if (has_idemp)
+            tsdb_set_write_idemp(&idemp);
         rc = many ? tsdb_insert_values(db, ids, ts, &col, n) : tsdb_insert_series_values(db, s, ts, &col, n);
+        if (has_idemp)
+            tsdb_set_write_idemp(NULL);
         if (rc == 0 && many)
             rc = cvol_full_after_admit_ids(ids, n);
         break;
@@ -4628,14 +4798,22 @@ static void handle_op(req *r)
     case TSDB_OP_DELETE_RANGE: {
         tsdb_sid s;
         int64_t start, end;
-        if (len != 24) {
+        if (len != 24 && len != 24 + TSDB_IDEMP_HEADER) {
             rc = TSDB_ERR_INVALID;
             break;
         }
+        bool has_idemp = len == 24 + TSDB_IDEMP_HEADER;
+        tsdb_write_idemp idemp;
+        if (has_idemp && (rc = parse_idemp(c, p + 24, TSDB_IDEMP_HEADER, &idemp)) != 0)
+            break;
         memcpy(&s, p, 8);
         memcpy(&start, p + 8, 8);
         memcpy(&end, p + 16, 8);
+        if (has_idemp)
+            tsdb_set_write_idemp(&idemp);
         rc = tsdb_delete_range(db, s, start, end);
+        if (has_idemp)
+            tsdb_set_write_idemp(NULL);
         break;
     }
     case TSDB_OP_REPLACE_RANGE: {
@@ -4643,23 +4821,36 @@ static void handle_op(req *r)
         uint16_t zero;
         tsdb_sid s;
         int64_t start, end;
-        if (len < TSDB_REPLACE_HEADER || p[4] > TSDB_STATE || (p[5] & ~TSDB_VALID) || (memcpy(&zero, p + 6, 2), zero)) {
+        if (len < TSDB_REPLACE_HEADER || p[4] > TSDB_COUNTER || (p[5] & ~(TSDB_VALID | TSDB_IDEMP)) ||
+            (memcpy(&zero, p + 6, 2), zero)) {
             rc = TSDB_ERR_INVALID;
             break;
+        }
+        bool has_idemp = (p[5] & TSDB_IDEMP) != 0;
+        tsdb_write_idemp idemp;
+        size_t data_off = TSDB_REPLACE_HEADER;
+        if (has_idemp) {
+            if ((rc = parse_idemp(c, p + TSDB_REPLACE_HEADER, len - TSDB_REPLACE_HEADER, &idemp)) != 0)
+                break;
+            data_off += TSDB_IDEMP_HEADER;
         }
         memcpy(&n, p, 4);
         memcpy(&s, p + 8, 8);
         memcpy(&start, p + 16, 8);
         memcpy(&end, p + 24, 8);
         size_t vb = (size_t)n * tsdb_wire_width(p[4]), valid = (p[5] & TSDB_VALID) ? ((size_t)n + 7) / 8 : 0;
-        if (len != TSDB_REPLACE_HEADER + (size_t)n * 8 + vb + valid) {
+        if (len != data_off + (size_t)n * 8 + vb + valid) {
             rc = TSDB_ERR_INVALID;
             break;
         }
-        const int64_t *ts = (const int64_t *)(const void *)(p + TSDB_REPLACE_HEADER); /* the payload is 8-aligned */
-        const uint8_t *vals = p + TSDB_REPLACE_HEADER + (size_t)n * 8;
+        const int64_t *ts = (const int64_t *)(const void *)(p + data_off); /* the payload is 8-aligned */
+        const uint8_t *vals = p + data_off + (size_t)n * 8;
         tsdb_values col = {(tsdb_type)p[4], vals, valid ? vals + vb : NULL};
+        if (has_idemp)
+            tsdb_set_write_idemp(&idemp);
         rc = tsdb_replace_range(db, s, start, end, ts, &col, n);
+        if (has_idemp)
+            tsdb_set_write_idemp(NULL);
         break;
     }
     case TSDB_OP_SET_RETENTION: {
@@ -5968,9 +6159,12 @@ static int fwd_entry(req *r, uint32_t v)
         epoch++;
     uint8_t env[FWDR_ENV + FWDR_INNER];
     uint32_t uid = auth_uid(&c->auth);
-    struct fwdr_env e = {.epoch = (uint32_t)epoch, .hops = 1, .flags = uid ? FWDR_F_USER : 0,
+    struct fwdr_env e = {.epoch = (uint32_t)epoch, .hops = 1,
+                         .flags = (uint16_t)((uid ? FWDR_F_USER : 0) | (c->has_session ? FWDR_F_SESSION : 0)),
                          .origin = cp->self, .uid = uid, .proto = atomic_load(&c->proto),
                          .vol = (uint16_t)v, .users_applied = auth_users_applied(), .id = r->id, .op = r->op};
+    if (c->has_session)
+        memcpy(e.session, c->session, TSDB_SESSION_LEN);
     fwdr_env_encode(env, &e);
     if (fwd_knob("badenv"))
         env[0] ^= 0xff; /* another magic */
@@ -6051,9 +6245,12 @@ static int fwd_sync_status(conn *c, req *r, uint32_t v, uint8_t op, const uint8_
         return TSDB_ERR_INVALID;
     uint8_t env[FWDR_ENV + FWDR_INNER];
     uint32_t uid = auth_uid(&c->auth);
-    struct fwdr_env e = {.epoch = (uint32_t)epoch, .hops = 1, .flags = uid ? FWDR_F_USER : 0,
+    struct fwdr_env e = {.epoch = (uint32_t)epoch, .hops = 1,
+                         .flags = (uint16_t)((uid ? FWDR_F_USER : 0) | (c->has_session ? FWDR_F_SESSION : 0)),
                          .origin = cp->self, .uid = uid, .proto = atomic_load(&c->proto),
                          .vol = (uint16_t)v, .users_applied = auth_users_applied(), .id = r->id, .op = op};
+    if (c->has_session)
+        memcpy(e.session, c->session, TSDB_SESSION_LEN);
     fwdr_env_encode(env, &e);
     bool rd = !(auth_ops[op].need & R_MUTATE);
     uint32_t c0 = fwd_credit0(f);
@@ -6231,6 +6428,10 @@ static void fwd_reject_full(const struct fwd_ev *ev)
     struct fwdo o = {.f = f, .from = ev->from, .frame_id = ev->frame_id, .kind = ev->kind};
     pc.fwdo = &o;
     atomic_store(&pc.proto, e.proto);
+    if (e.flags & FWDR_F_SESSION) {
+        pc.has_session = true;
+        memcpy(pc.session, e.session, TSDB_SESSION_LEN);
+    }
     atomic_store(&pc.authed, true);
     req r = {.c = &pc, .id = e.id, .op = e.op};
     memset(&req_acc, 0, sizeof req_acc);
@@ -6373,6 +6574,10 @@ static void fwd_serve(struct fjob *j)
         goto done;
     }
     atomic_store(&pc.proto, e.proto);
+    if (e.flags & FWDR_F_SESSION) {
+        pc.has_session = true;
+        memcpy(pc.session, e.session, TSDB_SESSION_LEN);
+    }
     atomic_store(&pc.authed, true);
     /* e.payload points into j->p + FWDR_ENV + FWDR_INNER (16-byte aligned by fjob.align_pad) and is read-only. */
     r.id = e.id, r.op = e.op, r.len = e.len, r.payload = (uint8_t *)e.payload;

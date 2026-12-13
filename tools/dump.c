@@ -70,8 +70,8 @@ enum { REC_F_OPTIONAL = 1 };
 enum { CHUNK_F_NULLS = 1 };
 enum { COMP_NONE = 0, COMP_ZSTD = 1 };
 
-static const char *const type_name[] = {"float32", "float64", "int64", "bool", "state"};
-static const unsigned type_width[] = {4, 8, 8, 1, 4};
+static const char *const type_name[] = {"float32", "float64", "int64", "bool", "state", "counter"};
+static const unsigned type_width[] = {4, 8, 8, 1, 4, 8};
 
 /* ------------------------------------------------------------------ CRC-32C (Castagnoli), as in iSCSI and ext4 */
 
@@ -296,6 +296,7 @@ typedef struct exporter {
     /* the chunk being filled */
     tsdb_sid series;
     tsdb_type type;
+    uint32_t sflags;
     size_t n;
     int64_t *ts;
     uint8_t *val; /* n * width bytes */
@@ -530,7 +531,9 @@ static int ex_series(void *ctx, tsdb_sid id)
         return x->rc = TSDB_ERR_INVALID;
     }
     int64_t keep = 0;
-    if ((rc = tsdb_series_type(db, id, &x->type)) != 0 || (rc = tsdb_get_retention(db, id, &keep)) != 0)
+    uint32_t sflags = 0;
+    if ((rc = tsdb_series_type(db, id, &x->type)) != 0 || (rc = tsdb_series_flags(db, id, &sflags)) != 0 ||
+        (rc = tsdb_get_retention(db, id, &keep)) != 0)
         return x->rc = rc;
     buf *p = &x->rec;
     p->n = 0;
@@ -538,6 +541,7 @@ static int ex_series(void *ctx, tsdb_sid id)
     put_str32(p, vpath); /* "": the database directory */
     put_u8(p, (uint8_t)x->type);
     put_u64(p, (uint64_t)keep);
+    put_u8(p, (uint8_t)sflags);
     ex_record(x, REC_SERIES, p);
     x->series = id;
     x->n = 0;
@@ -917,6 +921,7 @@ typedef struct importer {
     char *name, *path;
     char vpath[PATH_MAX]; /* its volume in the target */
     tsdb_type type;
+    uint32_t sflags;
     int64_t retention, keep; /* the stream's; the one that will apply in the target (0: none) */
     tsdb_sid id;             /* in the target, when apply */
     bool skip;               /* existing, --skip-existing */
@@ -1613,9 +1618,10 @@ static int cli_series_lookup(importer *im, const char *name, tsdb_sid *id)
     return CLI_RETRY(im, tsdbc_series(im->cli, name, 0, id));
 }
 
-static int cli_series_create(importer *im, const char *name, tsdb_type type, const char *path, tsdb_sid *id)
+static int cli_series_create(importer *im, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                             tsdb_sid *id)
 {
-    return CLI_RETRY(im, tsdbc_series_create(im->cli, name, type, path, id));
+    return CLI_RETRY(im, tsdbc_series_create_ex(im->cli, name, type, path, flags, id));
 }
 
 static int cli_series_type(importer *im, tsdb_sid id, tsdb_type *type)
@@ -1762,8 +1768,12 @@ static int im_series(importer *im, cur *c)
     take_str(c, pl, &im->path);
     uint8_t type = take_u8(c);
     im->retention = (int64_t)take_u64(c);
-    if (c->bad || !im->name[0] || type > TSDB_STATE || im->retention < 0)
+    /* Pre-v0.12 streams omit the flags byte and carry last-write-wins (UNIQUE_TS) series. */
+    uint8_t sflags = (c->p < c->end) ? take_u8(c) : (type == TSDB_COUNTER ? 0 : (uint8_t)TSDB_SERIES_UNIQUE_TS);
+    if (c->bad || !im->name[0] || type > TSDB_COUNTER || im->retention < 0 ||
+        (sflags & ~TSDB_SERIES_UNIQUE_TS) != 0 || (type == TSDB_COUNTER && (sflags & TSDB_SERIES_UNIQUE_TS)))
         return IFAIL(im, "record %u (a series) is damaged", im->seq);
+    im->sflags = sflags;
     if (im->path[0] && im->path[0] != '/' && !vname_cluster_valid(im->path))
         return IFAIL(im, "record %u (a series) is damaged: volume path %s is not absolute", im->seq,
                      esc(im->path, e1, sizeof e1));
@@ -1822,7 +1832,7 @@ static int im_series(importer *im, cur *c)
         if (!im->apply)
             return 0;
         const char *path = im->vpath;
-        if ((rc = cli_series_create(im, im->name, im->type, path[0] ? path : NULL, &im->id)) != 0) {
+        if ((rc = cli_series_create(im, im->name, im->type, path[0] ? path : NULL, im->sflags, &im->id)) != 0) {
             if (rc == TSDB_ERR_INVALID && cli_series_lookup(im, im->name, &id) == 0) {
                 tsdb_type t;
                 if (cli_series_type(im, id, &t) == 0 && t != im->type)
@@ -1888,7 +1898,7 @@ static int im_series(importer *im, cur *c)
     uint32_t vol;
     if (path[0] && !is_volume(im->db, path) && (rc = tsdb_volume_add(im->db, path, &vol)) != 0)
         return IFAIL(im, "series %s: adding volume %s: %s", name, esc(path, e2, sizeof e2), tsdb_strerror(rc));
-    if ((rc = tsdb_series_create(im->db, im->name, im->type, path[0] ? path : NULL, &im->id)) != 0)
+    if ((rc = tsdb_series_create_ex(im->db, im->name, im->type, path[0] ? path : NULL, im->sflags, &im->id)) != 0)
         return IFAIL(im, "creating series %s: %s", name, tsdb_strerror(rc));
     im->created = true;
     im->t_created++;
@@ -1982,12 +1992,14 @@ static int im_chunk(importer *im, cur *c)
     int64_t prev_t = im->last_ts;
     int64_t cutoff = im->keep ? im->now_ms - im->keep : INT64_MIN;
     uint64_t z, expired = 0;
+    bool strict_ts = im->type == TSDB_COUNTER || (im->sflags & TSDB_SERIES_UNIQUE_TS) != 0;
     for (uint32_t i = 0; i < rows; i++) {
         if (!take_varint(&r, &z))
             return IFAIL(im, "record %u (rows) is damaged", im->seq);
         int64_t t = i == 0 ? (int64_t)(z >> 1) ^ -(int64_t)(z & 1) : (int64_t)((uint64_t)prev_t + z);
-        if ((i ? z == 0 || t <= prev_t : im->any_rows && t <= im->last_ts) || t < im->from || t >= im->to ||
-            t == TSDB_TS_MAX)
+        bool bad_order = i ? (strict_ts ? (z == 0 || t <= prev_t) : (t < prev_t))
+                           : (im->any_rows && (strict_ts ? t <= im->last_ts : t < im->last_ts));
+        if (bad_order || t < im->from || t >= im->to || t == TSDB_TS_MAX)
             return IFAIL(im, "record %u (rows): times out of order or out of range: the stream is damaged", im->seq);
         if (write)
             ts[i] = t;
@@ -2045,6 +2057,7 @@ static int im_chunk(importer *im, cur *c)
             bad = u64 == TSDB_NULL_F64_BITS;
             break;
         case TSDB_INT64:
+        case TSDB_COUNTER:
             memcpy(&u64, v, 8);
             bad = u64 == (uint64_t)INT64_MIN;
             break;

@@ -290,8 +290,8 @@
 
 #include <stdint.h>
 
-#define TSDB_PROTOCOL_VERSION 15
-#define TSDB_PROTOCOL_MIN 12 /* the oldest version tsdbd and the clients speak */
+#define TSDB_PROTOCOL_VERSION 16
+#define TSDB_PROTOCOL_MIN 16 /* v0.12.0 breaking protocol (SERIES_CREATE flags, TSDB_COUNTER, TSDB_IDEMP) */
 #define TSDB_DEFAULT_PORT 7070
 #define TSDB_MAX_FRAME (256u << 20)
 #define TSDB_FRAME_HEADER 9 /* length + id + op */
@@ -345,7 +345,9 @@
     X(STATUS, 49, status)                                  \
     X(RDMA_UPGRADE, 50, rdma_upgrade)                      \
     X(SET_RETENTION_ALL, 51, set_retention_all)            \
-    X(SET_RETENTION_MULTI, 52, set_retention_multi)
+    X(SET_RETENTION_MULTI, 52, set_retention_multi)        \
+    X(SERIES_FLAGS, 53, series_flags)                      \
+    X(SERIES_LIST, 54, series_list)
 
 #define TSDB_OP_ENUM_(name, num, metric) TSDB_OP_##name = num,
 enum { TSDB_OP_REPLY = 0, TSDB_OPS(TSDB_OP_ENUM_) };
@@ -407,9 +409,13 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_TWA_ROW 40    /* bytes per bucket in a QUERY_TWA reply */
 #define TSDB_VALUES_HEADER 16
 #define TSDB_REPLACE_HEADER 32 /* REPLACE_RANGE: the INSERT_VALUES header, then start and end */
+#define TSDB_IDEMP_HEADER 16   /* v16: u64 seq, u32 attempt, u32 0 (after VALUES/REPLACE header when TSDB_IDEMP set) */
+#define TSDB_SESSION_LEN 16    /* v16: client session id carried in HELLO */
+#define TSDB_SERIES_LIST_MAX 65536u /* v16: max entries per SERIES_LIST reply */
 #define TSDB_STATS_REPLY 88 /* bytes in a LAST_STATS reply after the status */
 #define TSDB_VALID 1  /* flags: a validity bitmap follows the values */
 #define TSDB_PACKED 2 /* flags: the arrays are packed and zstd compressed (version 3) */
+#define TSDB_IDEMP 4  /* flags: TSDB_IDEMP_HEADER (seq, attempt, 0) precedes payload (version 16) */
 
 #define TSDB_LATEST_HEADER 16            /* QUERY_LATEST bytes before the arrays (version 14) */
 #define TSDB_LATEST_MAX_IDS 1048576u     /* ids in one QUERY_LATEST (1 << 20) */
@@ -453,7 +459,10 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_MULTI_WIRE_TRIM_LO 8
 #define TSDB_MULTI_WIRE_TRIM_HI 16
 
-/* bytes per value on the wire: bool is one byte */
-static inline unsigned tsdb_wire_width(unsigned type) { return type == 3 ? 1 : type == 1 || type == 2 ? 8 : 4; }
+/* bytes per value on the wire: bool is 1, float64/int64/counter are 8, float32/state are 4 */
+static inline unsigned tsdb_wire_width(unsigned type)
+{
+    return type == 3 ? 1 : (type == 1 || type == 2 || type == 5) ? 8 : 4;
+}
 
 #endif

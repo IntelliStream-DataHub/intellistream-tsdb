@@ -35,7 +35,8 @@
 static int dict_same_prefix(series_dict *mem, series_dict *disk, uint32_t n, const char *file)
 {
     for (uint32_t i = 0; i < n; i++)
-        if (strcmp(mem->names[i], disk->names[i]) != 0 || mem->types[i] != disk->types[i]) {
+        if (strcmp(mem->names[i], disk->names[i]) != 0 || mem->types[i] != disk->types[i] ||
+            mem->flags[i] != disk->flags[i]) {
             fprintf(stderr, "tsdb: %s entry %u is '%s' on the storage and '%s' in memory: the ids of this volume "
                             "mean different series now; refusing to go on\n",
                     file, i, disk->names[i], mem->names[i]);
@@ -57,7 +58,7 @@ static int dict_repair(series_dict *mem, int dirfd, const char *file, uint64_t *
             rc = series_cut_tail(&d);
             for (uint32_t i = nd; rc == 0 && i < nm; i++) {
                 uint32_t id;
-                rc = series_get(&d, mem->names[i], true, mem->types[i], &id);
+                rc = series_get_ex(&d, mem->names[i], true, mem->types[i], mem->flags[i], &id);
                 if (rc == 0 && id != i)
                     rc = TSDB_ERR_CORRUPT;
                 else if (rc == 0)

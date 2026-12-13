@@ -541,7 +541,7 @@ static void test_concurrent(const char *base)
     o.granule_rows = 128;
     o.wal_max_batch_rows = 1000;
     OK(tsdb_open(dir, &o, &cdb));
-    OK(tsdb_series_create(cdb, "x", TSDB_FLOAT64, NULL, &cs));
+    OK(tsdb_series_create_ex(cdb, "x", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &cs));
     static double v[CN];
     for (int i = 0; i < CN; i++) {
         cts[i] = T0 + i * 10 + (i % 3);
@@ -623,7 +623,7 @@ int main(int argc, char **argv)
     for (int k = 0; k < NSER; k++) {
         char name[64];
         snprintf(name, sizeof name, "%s.%s", type_name[k / NSHAPES], shape_name[k % NSHAPES]);
-        OK(tsdb_series_create(db, name, types[k / NSHAPES], NULL, &ids[k]));
+        OK(tsdb_series_create_ex(db, name, types[k / NSHAPES], NULL, TSDB_SERIES_UNIQUE_TS, &ids[k]));
         clock[k] = T0;
         walk[k] = 0;
         base[k] = 0;

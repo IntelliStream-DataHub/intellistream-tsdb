@@ -1269,10 +1269,12 @@ INL void twa_tail(int type, const int64_t *ts, const void *v, size_t s, size_t n
         bool ok;
         double x = twa_y(type, v, i, &ok), d = (double)dt;
         size_t j = (i - 1) % L64;
-        st[j] += okp ? vp * d : 0.0;
-        li[j] += okp && ok ? (vp + x) * 0.5 * d : 0.0;
-        o->sms += okp ? dt : 0;
-        o->lms += okp && ok ? dt : 0;
+        if (dt) {
+            st[j] += okp ? vp * d : 0.0;
+            li[j] += okp && ok ? (vp + x) * 0.5 * d : 0.0;
+            o->sms += okp ? dt : 0;
+            o->lms += okp && ok ? dt : 0;
+        }
         vp = x;
         okp = ok;
     }
@@ -1294,10 +1296,12 @@ INL void twa_scalar_impl(int type, const int64_t *ts, const void *v, size_t n, t
             gap = dt > gap ? dt : gap;
             bool okp, ok;
             double vp = twa_y(type, v, i - 1, &okp), x = twa_y(type, v, i, &ok), d = (double)dt;
-            st[j] += okp ? vp * d : 0.0;
-            li[j] += okp && ok ? (vp + x) * 0.5 * d : 0.0;
-            sms += okp ? dt : 0;
-            lms += okp && ok ? dt : 0;
+            if (dt) {
+                st[j] += okp ? vp * d : 0.0;
+                li[j] += okp && ok ? (vp + x) * 0.5 * d : 0.0;
+                sms += okp ? dt : 0;
+                lms += okp && ok ? dt : 0;
+            }
         }
     *o = (twa_sums){.sms = sms, .lms = lms, .gap = gap};
     twa_tail(type, ts, v, s, n, st, li, o, L64);
@@ -1308,7 +1312,8 @@ static void twa_scalar(int type, const int64_t *ts, const void *v, size_t n, twa
     switch (type) {
     case TSDB_FLOAT32: twa_scalar_impl(TSDB_FLOAT32, ts, v, n, o); break;
     case TSDB_FLOAT64: twa_scalar_impl(TSDB_FLOAT64, ts, v, n, o); break;
-    case TSDB_INT64: twa_scalar_impl(TSDB_INT64, ts, v, n, o); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: twa_scalar_impl(TSDB_INT64, ts, v, n, o); break;
     default: twa_scalar_impl(TSDB_BOOL, ts, v, n, o); break;
     }
 }
@@ -1410,7 +1415,8 @@ __attribute__((target("avx2"), noinline, cold)) static void twa_exact_any_avx2(i
     switch (type) {
     case TSDB_FLOAT32: twa_avx2_exact(TSDB_FLOAT32, ts, v, n, o); break;
     case TSDB_FLOAT64: twa_avx2_exact(TSDB_FLOAT64, ts, v, n, o); break;
-    case TSDB_INT64: twa_avx2_exact(TSDB_INT64, ts, v, n, o); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: twa_avx2_exact(TSDB_INT64, ts, v, n, o); break;
     default: twa_avx2_exact(TSDB_BOOL, ts, v, n, o); break;
     }
 }
@@ -1476,14 +1482,16 @@ K_AVX2 void twa_avx2_impl(int type, const int64_t *ts, const void *v, size_t n, 
                 __m256d nx = twa_cv_avx2(type, v, p + 4, &eqn, &dtor);
                 __m256d x = _mm256_shuffle_pd(c, _mm256_permute2f128_pd(c, nx, 0x21), 0x5);
                 __m256i eqx = _mm256_alignr_epi8(_mm256_permute2x128_si256(eqc, eqn, 0x21), eqc, 8);
-                __m256i nb = _mm256_or_si256(eqc, eqx);
+                __m256i zdt = _mm256_cmpeq_epi64(dt, _mm256_setzero_si256());
+                __m256i m0 = _mm256_or_si256(eqc, zdt);
+                __m256i nb = _mm256_or_si256(m0, eqx);
                 __m256d d = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(dt, i52)), c52);
                 dtor = _mm256_or_si256(dtor, dt);
                 gmax = _mm256_max_pd(gmax, d);
-                st[q] = _mm256_add_pd(st[q], _mm256_andnot_pd(_mm256_castsi256_pd(eqc), _mm256_mul_pd(c, d)));
+                st[q] = _mm256_add_pd(st[q], _mm256_andnot_pd(_mm256_castsi256_pd(m0), _mm256_mul_pd(c, d)));
                 li[q] = _mm256_add_pd(li[q], _mm256_andnot_pd(_mm256_castsi256_pd(nb),
                                                               _mm256_mul_pd(_mm256_mul_pd(_mm256_add_pd(c, x), half), d)));
-                sms = _mm256_add_epi64(sms, _mm256_andnot_si256(eqc, dt));
+                sms = _mm256_add_epi64(sms, _mm256_andnot_si256(m0, dt));
                 lms = _mm256_add_epi64(lms, _mm256_andnot_si256(nb, dt));
                 c = nx;
                 eqc = eqn;
@@ -1519,7 +1527,8 @@ __attribute__((target("avx2"))) static void twa_avx2(int type, const int64_t *ts
     switch (type) {
     case TSDB_FLOAT32: twa_avx2_impl(TSDB_FLOAT32, ts, v, n, o); break;
     case TSDB_FLOAT64: twa_avx2_impl(TSDB_FLOAT64, ts, v, n, o); break;
-    case TSDB_INT64: twa_avx2_impl(TSDB_INT64, ts, v, n, o); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: twa_avx2_impl(TSDB_INT64, ts, v, n, o); break;
     default: twa_avx2_impl(TSDB_BOOL, ts, v, n, o); break;
     }
 }
@@ -1570,6 +1579,8 @@ K_AVX512 void twa_avx512_impl(int type, const int64_t *ts, const void *v, size_t
             gap = _mm512_max_epu64(gap, dt);
             __m512d vp = twa_ld_avx512(type, v, p, &okp), x = twa_ld_avx512(type, v, p + 1, &ok);
             __m512d d = _mm512_cvtepu64_pd(dt);
+            __mmask8 nz = _mm512_cmpneq_epi64_mask(dt, _mm512_setzero_si512());
+            okp &= nz;
             __mmask8 both = okp & ok;
             st[q] = _mm512_add_pd(st[q], _mm512_maskz_mov_pd(okp, _mm512_mul_pd(vp, d)));
             li[q] = _mm512_add_pd(
@@ -1596,7 +1607,8 @@ __attribute__((target("avx512f,avx512dq"))) static void twa_avx512(int type, con
     switch (type) {
     case TSDB_FLOAT32: twa_avx512_impl(TSDB_FLOAT32, ts, v, n, o); break;
     case TSDB_FLOAT64: twa_avx512_impl(TSDB_FLOAT64, ts, v, n, o); break;
-    case TSDB_INT64: twa_avx512_impl(TSDB_INT64, ts, v, n, o); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: twa_avx512_impl(TSDB_INT64, ts, v, n, o); break;
     default: twa_avx512_impl(TSDB_BOOL, ts, v, n, o); break;
     }
 }
@@ -1650,7 +1662,8 @@ static size_t lttb_scalar(int type, const int64_t *ts, const uint64_t *v, size_t
     switch (type) {
     case TSDB_FLOAT32: return lttb_scalar_t(TSDB_FLOAT32, ts, v, n, t0, ax, ay, cx, cy);
     case TSDB_FLOAT64: return lttb_scalar_t(TSDB_FLOAT64, ts, v, n, t0, ax, ay, cx, cy);
-    case TSDB_INT64: return lttb_scalar_t(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
+    case TSDB_INT64:
+    case TSDB_COUNTER: return lttb_scalar_t(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
     default: return lttb_scalar_t(TSDB_BOOL, ts, v, n, t0, ax, ay, cx, cy);
     }
 }
@@ -1733,7 +1746,8 @@ __attribute__((target("avx2"))) static size_t lttb_avx2(int type, const int64_t 
     switch (type) {
     case TSDB_FLOAT32: return lttb_avx2_impl(TSDB_FLOAT32, ts, v, n, t0, ax, ay, cx, cy);
     case TSDB_FLOAT64: return lttb_avx2_impl(TSDB_FLOAT64, ts, v, n, t0, ax, ay, cx, cy);
-    case TSDB_INT64: return lttb_avx2_impl(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
+    case TSDB_INT64:
+    case TSDB_COUNTER: return lttb_avx2_impl(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
     default: return lttb_avx2_impl(TSDB_BOOL, ts, v, n, t0, ax, ay, cx, cy);
     }
 }
@@ -1807,7 +1821,8 @@ __attribute__((target("avx512f,avx512dq"))) static size_t lttb_avx512(int type, 
     switch (type) {
     case TSDB_FLOAT32: return lttb_avx512_impl(TSDB_FLOAT32, ts, v, n, t0, ax, ay, cx, cy);
     case TSDB_FLOAT64: return lttb_avx512_impl(TSDB_FLOAT64, ts, v, n, t0, ax, ay, cx, cy);
-    case TSDB_INT64: return lttb_avx512_impl(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
+    case TSDB_INT64:
+    case TSDB_COUNTER: return lttb_avx512_impl(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
     default: return lttb_avx512_impl(TSDB_BOOL, ts, v, n, t0, ax, ay, cx, cy);
     }
 }
@@ -1863,7 +1878,7 @@ size_t lttb_argmax(int type, const int64_t *ts, const uint64_t *v, size_t n, int
         return lttb_scalar_t(TSDB_FLOAT32, ts, v, n, t0, ax, ay, cx, cy);
     if (type == TSDB_FLOAT64)
         return lttb_scalar_t(TSDB_FLOAT64, ts, v, n, t0, ax, ay, cx, cy);
-    if (type == TSDB_INT64)
+    if (type == TSDB_INT64 || type == TSDB_COUNTER)
         return lttb_scalar_t(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
     return lttb_scalar_t(TSDB_BOOL, ts, v, n, t0, ax, ay, cx, cy);
 }

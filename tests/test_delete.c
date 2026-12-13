@@ -180,7 +180,7 @@ static void create_series(tsdb *db)
         char name[16];
         tsdb_sid id;
         snprintf(name, sizeof name, "s%u", s);
-        OK(tsdb_series_create(db, name, TSDB_INT64, NULL, &id));
+        OK(tsdb_series_create_ex(db, name, TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &id));
         CHECK(id == SID(s));
     }
 }
@@ -853,7 +853,7 @@ static void test_partial_merge(void)
     tsdb *db;
     OK(tsdb_open(dir, &opt, &db));
     tsdb_sid s;
-    OK(tsdb_series_create(db, "a", TSDB_INT64, NULL, &s));
+    OK(tsdb_series_create_ex(db, "a", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     enum { N = 100000 };
     static int64_t ts[N], v[N];
     uint64_t r = 88172645463325252ull;
@@ -916,7 +916,7 @@ static void test_edges(void)
         tsdb *db;
         OK(tsdb_open(dir, &opt, &db));
         tsdb_sid s;
-        OK(tsdb_series_create(db, "a", TSDB_INT64, NULL, &s));
+        OK(tsdb_series_create_ex(db, "a", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
         static int64_t ts[6000], v[6000];
         for (int i = 0; i < 6000; i++)
             ts[i] = i, v[i] = 1;
@@ -951,7 +951,7 @@ static void test_anchors(void)
     tsdb *db;
     OK(tsdb_open(dir, &opt, &db));
     tsdb_sid s;
-    OK(tsdb_series_create(db, "a", TSDB_INT64, NULL, &s));
+    OK(tsdb_series_create_ex(db, "a", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     int64_t ts[100], v[100];
     for (int i = 0; i < 100; i++)
         ts[i] = i, v[i] = 1;
@@ -1001,7 +1001,7 @@ static void test_anchors(void)
     opt.clock_ms = fake_clock;
     fake_now = 1000;
     OK(tsdb_open(dir, &opt, &db));
-    OK(tsdb_series_create(db, "a", TSDB_INT64, NULL, &s));
+    OK(tsdb_series_create_ex(db, "a", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     static int64_t ts2[1000], v2[1000];
     for (int i = 0; i < 1000; i++)
         ts2[i] = i, v2[i] = 1;
@@ -1144,7 +1144,7 @@ static void test_lww_realtime(void)
         lww x;
         memset(&x, 0, sizeof x);
         x.db = db;
-        OK(tsdb_series_create(db, "a", TSDB_INT64, NULL, &x.s));
+        OK(tsdb_series_create_ex(db, "a", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.s));
         OK(tsdb_series_create(db, "b", TSDB_INT64, NULL, &x.other));
         tsdb_sid c, ids[300];
         OK(tsdb_series_create(db, "c", TSDB_INT64, NULL, &c));
@@ -1273,8 +1273,8 @@ static uint64_t lww_wakeups_once(void)
     lww_two x;
     memset(&x, 0, sizeof x);
     x.db = db;
-    OK(tsdb_series_create(db, "a", TSDB_INT64, NULL, &x.a));
-    OK(tsdb_series_create(db, "b", TSDB_INT64, NULL, &x.b));
+    OK(tsdb_series_create_ex(db, "a", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.a));
+    OK(tsdb_series_create_ex(db, "b", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.b));
     tsdb_test_precommit(db, lww_two_window, &x);
     OK(lww_large(db, x.a));
     tsdb_test_precommit(db, NULL, NULL);
@@ -1343,7 +1343,7 @@ static void test_lww_hook_change(void)
         lww_hk x;
         memset(&x, 0, sizeof x);
         x.db = db, x.round = round;
-        OK(tsdb_series_create(db, "a", TSDB_INT64, NULL, &x.s));
+        OK(tsdb_series_create_ex(db, "a", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.s));
         tsdb_test_precommit(db, lww_hook_window, &x);
         OK(lww_large(db, x.s));
         tsdb_test_precommit(db, NULL, NULL);
@@ -1383,7 +1383,7 @@ static void test_lww_hook_new_volume(void)
     uint32_t index;
     OK(tsdb_volume_add(db, vol, &index));
     tsdb_sid s;
-    OK(tsdb_series_create(db, "v", TSDB_INT64, vol, &s));
+    OK(tsdb_series_create_ex(db, "v", TSDB_INT64, vol, TSDB_SERIES_UNIQUE_TS, &s));
     OK(lww_large(db, s));
     tsdb_test_precommit(db, NULL, NULL);
     if (calls != 1) {
@@ -1438,10 +1438,10 @@ static void test_lww_nested(void)
     lww_nest x;
     memset(&x, 0, sizeof x);
     x.db = db;
-    OK(tsdb_series_create(db, "a", TSDB_INT64, NULL, &x.a));
-    OK(tsdb_series_create(db, "b", TSDB_INT64, NULL, &x.b));
-    OK(tsdb_series_create(db, "c", TSDB_INT64, NULL, &x.c));
-    OK(tsdb_series_create(db, "d", TSDB_INT64, NULL, &x.d));
+    OK(tsdb_series_create_ex(db, "a", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.a));
+    OK(tsdb_series_create_ex(db, "b", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.b));
+    OK(tsdb_series_create_ex(db, "c", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.c));
+    OK(tsdb_series_create_ex(db, "d", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.d));
     tsdb_test_precommit(db, lww_nest_window, &x);
     OK(lww_large2(db, x.a, x.b, 0)); /* LWW_K is a key of a */
     tsdb_test_precommit(db, NULL, NULL);

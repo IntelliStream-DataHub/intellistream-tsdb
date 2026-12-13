@@ -2510,7 +2510,8 @@ static __attribute__((noinline)) size_t block_encode_vals_nearest(codec_ctx *c, 
     switch (type) {
     case TSDB_FLOAT32: return block_encode_f32(c, level, value_codec, v, n, out);
     case TSDB_FLOAT64: return encode_f64(c, level, v, n, out);
-    case TSDB_INT64: return encode_int(c, level, v, n, out);
+    case TSDB_INT64:
+    case TSDB_COUNTER: return encode_int(c, level, v, n, out);
     default: {
         /* bool and state: 4-byte slots; pick smaller of BLK_BOOL_PACK (direct bit-pack / RLE) and BLK_INT */
         size_t need = MAX(int_bp_bound(n), bool_pack_bound(n));
@@ -2570,7 +2571,7 @@ static __attribute__((noinline)) int block_decode_vals_nearest(codec_ctx *c, int
         default: return TSDB_ERR_CORRUPT;
         }
     }
-    if (type == TSDB_INT64) {
+    if (type == TSDB_INT64 || type == TSDB_COUNTER) {
         if (kind == BLK_INT)
             return int_bp_decode(p, plen, n, out);
         if (kind == BLK_INT_FOR)

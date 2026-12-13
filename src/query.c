@@ -265,9 +265,10 @@ static int snapshot_cut(eng *db, const qcut *c, uint32_t series, size_t w, int64
             rc = mt_copy_raw(c->ms[c->nms - 1], series, start, end, c->visible, &act_raw, &act_sorted);
         pthread_mutex_unlock(&db->buf_lock);
     }
+    ts_mode mode = eng_series_mode(db, series);
     for (size_t i = 0; i < c->ntails; i++) {
         if (rc == 0)
-            rc = mt_finish(&tail_raw[i], w, tail_sorted[i]);
+            rc = mt_finish(&tail_raw[i], w, tail_sorted[i], mode);
         if (rc == 0 && tail_raw[i].n)
             runs[nruns++] = tail_raw[i];
         else
@@ -276,7 +277,7 @@ static int snapshot_cut(eng *db, const qcut *c, uint32_t series, size_t w, int64
     size_t nflush = c->nms - (c->has_active ? 1 : 0);
     for (size_t i = 0; rc == 0 && i < nflush; i++) {
         mem_run r = {0};
-        rc = mt_collect(c->ms[i], series, w, start, end, c->visible, &r);
+        rc = mt_collect(c->ms[i], series, w, start, end, c->visible, mode, &r);
         if (rc == 0 && r.n)
             runs[nruns++] = r;
         else
@@ -284,7 +285,7 @@ static int snapshot_cut(eng *db, const qcut *c, uint32_t series, size_t w, int64
     }
     if (c->has_active) {
         if (rc == 0)
-            rc = mt_finish(&act_raw, w, act_sorted);
+            rc = mt_finish(&act_raw, w, act_sorted, mode);
         if (rc == 0 && act_raw.n)
             runs[nruns++] = act_raw;
         else
@@ -398,11 +399,12 @@ int snapshot_take(eng *db, uint32_t series, size_t w, int64_t start, int64_t end
         mt_unref(tail_ms[i]);
     mt_unref(active_m);
 
+    ts_mode mode = eng_series_mode(db, series);
     mem_run runs[MAX_TAILS + MAX_FLUSHING + 1];
     size_t nruns = 0;
     for (size_t i = 0; i < ntail_ms; i++) { /* oldest first, like the writer's memtables */
         if (rc == 0)
-            rc = mt_finish(&tails[i], w, tail_sorted[i]);
+            rc = mt_finish(&tails[i], w, tail_sorted[i], mode);
         if (rc == 0 && tails[i].n)
             runs[nruns++] = tails[i];
         else
@@ -412,7 +414,7 @@ int snapshot_take(eng *db, uint32_t series, size_t w, int64_t start, int64_t end
         /* flushing memtables are immutable: read them without locks */
         mem_run r = {0};
         if (rc == 0)
-            rc = mt_collect(ms[i], series, w, start, end, visible, &r);
+            rc = mt_collect(ms[i], series, w, start, end, visible, mode, &r);
         if (rc == 0 && r.n)
             runs[nruns++] = r;
         else
@@ -420,7 +422,7 @@ int snapshot_take(eng *db, uint32_t series, size_t w, int64_t start, int64_t end
         mt_unref(ms[i]);
     }
     if (rc == 0)
-        rc = mt_finish(&active, w, act_sorted);
+        rc = mt_finish(&active, w, act_sorted, mode);
     if (rc == 0 && active.n)
         runs[nruns++] = active;
     else
@@ -781,17 +783,17 @@ static int src_advance(codec_ctx *cc, src *c, size_t rows, int64_t start, int64_
 }
 
 
-static inline bool src_before(const src *a, const src *b)
+static inline bool src_before(const src *a, const src *b, ts_mode mode)
 {
     int64_t ta = a->ts[a->pos], tb = b->ts[b->pos];
     if (ta != tb)
         return ta < tb;
     if (a->prio != b->prio)
-        return a->prio > b->prio;
+        return mode == TS_MODE_DUP ? a->prio < b->prio : a->prio > b->prio;
     return a < b;
 }
 
-static inline void src_heap_sift_down(src **h, size_t n, size_t i)
+static inline void src_heap_sift_down(src **h, size_t n, size_t i, ts_mode mode)
 {
     src *x = h[i];
     for (;;) {
@@ -799,8 +801,8 @@ static inline void src_heap_sift_down(src **h, size_t n, size_t i)
         if (l >= n)
             break;
         size_t r = l + 1;
-        size_t best = (r < n && src_before(h[r], h[l])) ? r : l;
-        if (!src_before(h[best], x))
+        size_t best = (r < n && src_before(h[r], h[l], mode)) ? r : l;
+        if (!src_before(h[best], x, mode))
             break;
         h[i] = h[best];
         i = best;
@@ -808,11 +810,13 @@ static inline void src_heap_sift_down(src **h, size_t n, size_t i)
     h[i] = x;
 }
 
-/* Emits the union of the sources in time order, one row per timestamp: the
- * row of the source with the highest priority. Every live source is kept
- * decoded, so the head timestamps are exact. Uses a binary min-heap when
- * more than 8 sources are active, keeping a tiny linear scan for <= 8. */
-int merge_stream(codec_ctx *cc, src *cur, size_t nc, int64_t start, int64_t end, slot_fn fn, void *ctx)
+/* Emits the union of the sources in time order according to mode:
+ * - TS_MODE_DUP: emit all rows in (ts ASC, source prio ASC / insertion) order;
+ * - TS_MODE_UNIQUE: emit the highest-priority source's row per timestamp;
+ * - TS_MODE_COUNTER: coalesce equal timestamps by saturating int64 delta sum.
+ * Every live source is kept decoded, so the head timestamps are exact. Uses a
+ * binary min-heap when more than 8 sources are active, keeping a tiny linear scan for <= 8. */
+int merge_stream(codec_ctx *cc, src *cur, size_t nc, ts_mode mode, int64_t start, int64_t end, slot_fn fn, void *ctx)
 {
     int rc = 0;
     size_t hn = 0;
@@ -833,7 +837,7 @@ int merge_stream(codec_ctx *cc, src *cur, size_t nc, int64_t start, int64_t end,
                 if (!x->loaded)
                     continue;
                 int64_t t = x->ts[x->pos];
-                if (!c || t < c->ts[c->pos] || (t == c->ts[c->pos] && x->prio > c->prio)) {
+                if (!c || src_before(x, c, mode)) {
                     if (c) {
                         int64_t ct = c->ts[c->pos];
                         if (!has_bound || ct < bound)
@@ -849,13 +853,35 @@ int merge_stream(codec_ctx *cc, src *cur, size_t nc, int64_t start, int64_t end,
             if (!c)
                 break;
             int64_t head = c->ts[c->pos];
+            if (has_bound && head == bound && mode == TS_MODE_COUNTER) {
+                int64_t acc = (int64_t)slot_get(c->v, 8, c->pos);
+                rc = src_advance(cc, c, 1, start, end);
+                for (size_t i = 0; i < nc && rc == 0; i++) {
+                    if (&cur[i] != c && cur[i].loaded && cur[i].ts[cur[i].pos] == head) {
+                        acc = counter_slot_add(acc, (int64_t)slot_get(cur[i].v, 8, cur[i].pos));
+                        rc = src_advance(cc, &cur[i], 1, start, end);
+                    }
+                }
+                if (rc == 0 && fn(ctx, &head, &acc, 1))
+                    return TSDB_ERR_STOPPED;
+                continue;
+            }
             size_t e = c->n;
-            if (has_bound)
-                e = head < bound ? c->pos + lower_bound_i64(c->ts + c->pos, c->n - c->pos, bound) : c->pos + 1;
+            if (has_bound) {
+                if (head < bound) {
+                    e = c->pos + lower_bound_i64(c->ts + c->pos, c->n - c->pos, bound);
+                } else if (mode == TS_MODE_DUP) {
+                    e = c->pos + 1;
+                    while (e < c->n && c->ts[e] == head)
+                        e++;
+                } else {
+                    e = c->pos + 1;
+                }
+            }
             if (fn(ctx, c->ts + c->pos, c->v + c->pos * c->w, e - c->pos))
                 return TSDB_ERR_STOPPED;
             rc = src_advance(cc, c, e - c->pos, start, end);
-            if (has_bound && head == bound) {
+            if (mode == TS_MODE_UNIQUE && has_bound && head == bound) {
                 /* the same timestamp in older sources: replaced, drop it */
                 for (size_t i = 0; i < nc && rc == 0; i++)
                     if (&cur[i] != c && cur[i].loaded && cur[i].ts[cur[i].pos] == head)
@@ -874,7 +900,7 @@ int merge_stream(codec_ctx *cc, src *cur, size_t nc, int64_t start, int64_t end,
         if (cur[i].loaded)
             heap[j++] = &cur[i];
     for (size_t i = hn / 2; i > 0; i--)
-        src_heap_sift_down(heap, hn, i - 1);
+        src_heap_sift_down(heap, hn, i - 1, mode);
 
     while (rc == 0 && hn > 0) {
         src *c = heap[0];
@@ -887,9 +913,50 @@ int merge_stream(codec_ctx *cc, src *cur, size_t nc, int64_t start, int64_t end,
             int64_t t1 = heap[1]->ts[heap[1]->pos], t2 = heap[2]->ts[heap[2]->pos];
             bound = t1 < t2 ? t1 : t2;
         }
+        if (has_bound && head == bound && mode == TS_MODE_COUNTER) {
+            int64_t acc = (int64_t)slot_get(c->v, 8, c->pos);
+            rc = src_advance(cc, c, 1, start, end);
+            if (rc)
+                break;
+            if (!c->loaded) {
+                heap[0] = heap[--hn];
+                if (hn)
+                    src_heap_sift_down(heap, hn, 0, mode);
+            } else {
+                src_heap_sift_down(heap, hn, 0, mode);
+            }
+            while (rc == 0 && hn > 0 && heap[0]->ts[heap[0]->pos] == head) {
+                src *d = heap[0];
+                acc = counter_slot_add(acc, (int64_t)slot_get(d->v, 8, d->pos));
+                rc = src_advance(cc, d, 1, start, end);
+                if (rc)
+                    break;
+                if (!d->loaded) {
+                    heap[0] = heap[--hn];
+                    if (hn)
+                        src_heap_sift_down(heap, hn, 0, mode);
+                } else {
+                    src_heap_sift_down(heap, hn, 0, mode);
+                }
+            }
+            if (rc == 0 && fn(ctx, &head, &acc, 1)) {
+                rc = TSDB_ERR_STOPPED;
+                break;
+            }
+            continue;
+        }
         size_t e = c->n;
-        if (has_bound)
-            e = head < bound ? c->pos + lower_bound_i64(c->ts + c->pos, c->n - c->pos, bound) : c->pos + 1;
+        if (has_bound) {
+            if (head < bound) {
+                e = c->pos + lower_bound_i64(c->ts + c->pos, c->n - c->pos, bound);
+            } else if (mode == TS_MODE_DUP) {
+                e = c->pos + 1;
+                while (e < c->n && c->ts[e] == head)
+                    e++;
+            } else {
+                e = c->pos + 1;
+            }
+        }
         if (fn(ctx, c->ts + c->pos, c->v + c->pos * c->w, e - c->pos)) {
             rc = TSDB_ERR_STOPPED;
             break;
@@ -900,11 +967,11 @@ int merge_stream(codec_ctx *cc, src *cur, size_t nc, int64_t start, int64_t end,
         if (!c->loaded) {
             heap[0] = heap[--hn];
             if (hn)
-                src_heap_sift_down(heap, hn, 0);
+                src_heap_sift_down(heap, hn, 0, mode);
         } else {
-            src_heap_sift_down(heap, hn, 0);
+            src_heap_sift_down(heap, hn, 0, mode);
         }
-        if (has_bound && head == bound) {
+        if (mode == TS_MODE_UNIQUE && has_bound && head == bound) {
             while (rc == 0 && hn > 0 && heap[0]->ts[heap[0]->pos] == head) {
                 src *d = heap[0];
                 rc = src_advance(cc, d, 1, start, end);
@@ -913,9 +980,9 @@ int merge_stream(codec_ctx *cc, src *cur, size_t nc, int64_t start, int64_t end,
                 if (!d->loaded) {
                     heap[0] = heap[--hn];
                     if (hn)
-                        src_heap_sift_down(heap, hn, 0);
+                        src_heap_sift_down(heap, hn, 0, mode);
                 } else {
-                    src_heap_sift_down(heap, hn, 0);
+                    src_heap_sift_down(heap, hn, 0, mode);
                 }
             }
         }
@@ -1694,6 +1761,7 @@ typedef struct bq {
     const snapshot *sn;
     uint32_t series;
     int type;
+    ts_mode mode;
     const bucketer *bk;
     bool spread;
     item *items; /* every granule and memtable run of the series in the range, by time */
@@ -1863,7 +1931,7 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
     size_t nwork = 0;
     for (size_t ci = c0; ci < c1 && rc == 0; ci++) {
         const cluster *c = &q->cl[ci];
-        if (!c->multi) {
+        if (!c->multi || q->mode == TS_MODE_DUP) {
             for (size_t k = c->a; k < c->b && rc == 0; k++) {
                 const item *it = &items[k];
                 if (it->hi < start || it->lo >= end)
@@ -1920,7 +1988,7 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
         }
         if (!cc)
             cc = cc_get(db);
-        rc = cc ? merge_stream(cc, srcs, ns, start, end, fold_emit, &fc) : TSDB_ERR_NOMEM;
+        rc = cc ? merge_stream(cc, srcs, ns, q->mode, start, end, fold_emit, &fc) : TSDB_ERR_NOMEM;
         if (rc == TSDB_ERR_STOPPED)
             rc = TSDB_ERR_NOMEM;
         for (size_t k = 0; k < ns; k++)
@@ -2211,7 +2279,8 @@ static int query_buckets(eng *db, uint32_t series, int64_t start, int64_t end, c
     int rc = snapshot_take(db, series, type_width(type), start, end, &sn);
     if (rc)
         return rc;
-    bq q = {.db = db, .sn = &sn, .series = series, .type = type, .bk = bk, .spread = spread};
+    bq q = {.db = db, .sn = &sn, .series = series, .type = type, .mode = eng_series_mode(db, series),
+            .bk = bk, .spread = spread};
     rc = bq_items(&q, start, end);
     bk_windows w = {.bk = bk, .desc = desc, .limit = limit, .ctx = &q, .run = bq_window, .bound = bq_bound,
                     .row = spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket)};
@@ -2335,7 +2404,7 @@ static int raw_range(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t series
         free(rts);
         free(rv);
     } else {
-        rc = merge_stream(cc, cur, nc, start, end, fn, ctx);
+        rc = merge_stream(cc, cur, nc, eng_series_mode(db, series), start, end, fn, ctx);
     }
 out:
     for (size_t i = 0; i < nc; i++)
@@ -2661,7 +2730,8 @@ static inline bool lttb_value(int type, uint64_t x, double *y)
         *y = d;
         return x != NULL_F64 && isfinite(d);
     }
-    case TSDB_INT64: *y = (double)(int64_t)x; return x != (uint64_t)NULL_I64;
+    case TSDB_INT64:
+    case TSDB_COUNTER: *y = (double)(int64_t)x; return x != (uint64_t)NULL_I64;
     default: *y = (double)x; return x != NULL_BOOL;
     }
 }
@@ -2811,7 +2881,8 @@ static int lttb_cb_mode(lttb_run *r, const int64_t *ts, const void *v, size_t n,
     switch (r->type) {
     case TSDB_FLOAT32: return lttb_loop(r, ts, v, n, TSDB_FLOAT32, mode);
     case TSDB_FLOAT64: return lttb_loop(r, ts, v, n, TSDB_FLOAT64, mode);
-    case TSDB_INT64:   return lttb_loop(r, ts, v, n, TSDB_INT64, mode);
+    case TSDB_INT64:
+    case TSDB_COUNTER: return lttb_loop(r, ts, v, n, TSDB_INT64, mode);
     default:           return lttb_loop(r, ts, v, n, TSDB_BOOL, mode);
     }
 }
@@ -2868,7 +2939,8 @@ static int lttb_count_cb(void *arg, const int64_t *ts, const void *v, size_t n)
     switch (r->type) {
     case TSDB_FLOAT32: r->n += lttb_count_loop(v, n, TSDB_FLOAT32); break;
     case TSDB_FLOAT64: r->n += lttb_count_loop(v, n, TSDB_FLOAT64); break;
-    case TSDB_INT64:   r->n += lttb_count_loop(v, n, TSDB_INT64); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: r->n += lttb_count_loop(v, n, TSDB_INT64); break;
     default:           r->n += lttb_count_loop(v, n, TSDB_BOOL); break;
     }
     return 0;
@@ -2914,6 +2986,7 @@ static int lttb_count(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t serie
     }
     if (rc == 0)
         sort_items(items, nitem);
+    ts_mode mode = eng_series_mode(db, series);
     for (size_t a = 0; a < nitem && rc == 0;) {
         size_t b = a + 1;
         int64_t hi = items[a].hi;
@@ -2923,25 +2996,29 @@ static int lttb_count(eng *db, codec_ctx *cc, const snapshot *sn, uint32_t serie
             hi = MAX(hi, items[b].hi);
             b++;
         }
-        for (size_t k = a; k < b && rc == 0; k++) {
+        bool all_stats = !multi || mode == TS_MODE_DUP;
+        uint64_t stats_n = 0;
+        for (size_t k = a; all_stats && k < b; k++) {
+            if (items[k].k == GNONE || items[k].lo < start || items[k].hi >= end) {
+                all_stats = false;
+                break;
+            }
             granule gb;
-            const granule *g = NULL;
-            if (!multi && items[k].k != GNONE && items[k].lo >= start && items[k].hi < end) {
-                gx_load(sn->parts[items[k].src], items[k].k, GW_STAT | (type_is_int(r->type) ? GW_INT : 0), &gb);
-                g = &gb;
+            gx_load(sn->parts[items[k].src], items[k].k, GW_STAT | (type_is_int(r->type) ? GW_INT : 0), &gb);
+            if (!type_is_int(r->type) && !isfinite(gb.fsum)) {
+                all_stats = false;
+                break;
             }
-            if (g && (type_is_int(r->type) || isfinite(g->fsum))) {
-                r->n += g->count - g->nulls; /* a NaN or an infinity makes the sum NaN or infinite */
-                continue;
-            }
-            /* a cluster of several sources goes through the deduplicating merge at once */
-            int64_t lo = multi ? items[a].lo : items[k].lo, h = multi ? hi : items[k].hi;
-            lo = MAX(lo, start);
-            h = MIN(h, end - 1);
+            stats_n += gb.count - gb.nulls;
+        }
+        if (all_stats) {
+            r->n += stats_n;
+        } else {
+            /* Count the whole disjoint cluster once via raw_range (avoids double-counting shared boundary timestamps). */
+            int64_t lo = MAX(items[a].lo, start);
+            int64_t h = MIN(hi, end - 1);
             if (lo <= h)
                 rc = raw_range(db, cc, sn, series, r->type, lo, h + 1, lttb_count_cb, r);
-            if (multi)
-                break;
         }
         a = b;
     }

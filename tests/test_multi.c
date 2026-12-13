@@ -50,7 +50,10 @@ static tsdb_sid ids[16];
 static size_t nids;
 static tsdb_sid big; /* two rows 5 M ms apart: interval 1 ms is TOO_MANY_BUCKETS */
 
-static size_t api_w(tsdb_type t) { return t == TSDB_BOOL ? 1 : t == TSDB_FLOAT64 || t == TSDB_INT64 ? 8 : 4; }
+static size_t api_w(tsdb_type t)
+{
+    return t == TSDB_BOOL ? 1 : t == TSDB_FLOAT64 || t == TSDB_INT64 || t == TSDB_COUNTER ? 8 : 4;
+}
 
 static void put(tsdb *db, tsdb_sid id, tsdb_type t, const int64_t *ts, size_t n, int salt, int nulls)
 {
@@ -60,7 +63,7 @@ static void put(tsdb *db, tsdb_sid id, tsdb_type t, const int64_t *ts, size_t n,
         switch (t) {
         case TSDB_FLOAT32: ((float *)v)[i] = (float)x; break;
         case TSDB_FLOAT64: ((double *)v)[i] = x * 1.000001; break;
-        case TSDB_INT64: ((int64_t *)v)[i] = (int64_t)(x * 1000); break;
+        case TSDB_INT64: case TSDB_COUNTER: ((int64_t *)v)[i] = (int64_t)(x * 1000); break;
         case TSDB_BOOL: v[i] = x > salt; break;
         case TSDB_STATE: ((uint32_t *)v)[i] = 1 + (uint32_t)(ts[i] / 7000 + salt) % 5; break;
         }

@@ -122,7 +122,7 @@ static tsdb *reval_open(const char *root, const char *vol, tsdb_sid *s, const ch
     OK(tsdb_open(root, &o, &db));
     uint32_t vi;
     OK(tsdb_volume_add(db, vol, &vi));
-    OK(tsdb_series_at(db, name, vol, s));
+    OK(tsdb_series_create_ex(db, name, TSDB_FLOAT32, vol, TSDB_SERIES_UNIQUE_TS, s));
     return db;
 }
 
@@ -802,7 +802,7 @@ int main(int argc, char **argv)
     CHECK(vi == 1);
     tsdb_sid a, b;
     OK(tsdb_series_at(db, "root_series", root, &a));
-    OK(tsdb_series_at(db, "vol_series", vol, &b));
+    OK(tsdb_series_create_ex(db, "vol_series", TSDB_FLOAT32, vol, TSDB_SERIES_UNIQUE_TS, &b));
     CHECK(TSDB_SID_VOLUME(b) == 1);
     int64_t ts[50];
     float v[50];
@@ -856,7 +856,7 @@ int main(int argc, char **argv)
     OK(tsdb_insert_series(db, b, t2, v2, 2));
     tsdb_close(db);
     OK(tsdb_open(root, &o, &db));
-    OK(tsdb_series_at(db, "vol_series", vol, &b));
+    OK(tsdb_series_create_ex(db, "vol_series", TSDB_FLOAT32, vol, TSDB_SERIES_UNIQUE_TS, &b));
     CHECK(count(db, b) == 52);
     tsdb_close(db);
     revalidation();

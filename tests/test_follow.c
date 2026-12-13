@@ -79,7 +79,7 @@ static void writer(const char *dir, shared *sh)
     char name[32];
     for (int s = 0; s < NS; s++) {
         snprintf(name, sizeof name, "sensor.%d", s);
-        tsdb_series(db, name, &id);
+        tsdb_series_create_ex(db, name, TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id);
     }
     /* phase 1: single appends through the WAL */
     sh->phase = 1;
@@ -281,7 +281,7 @@ static void test_class_follow(const char *base)
         ts[i] = T0 + (int64_t)i * 60000;
         v[i] = (float)i;
     }
-    CHECK(tsdb_series(w, "s", &id) == 0 && tsdb_test_class_switch(w, id, 0, NULL) == 0);
+    CHECK(tsdb_series_create_ex(w, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id) == 0 && tsdb_test_class_switch(w, id, 0, NULL) == 0);
     CHECK(tsdb_insert_series(w, id, ts, v, N) == 0 && tsdb_flush(w) == 0);
     tsdb_options ro;
     tsdb_options_init(&ro);
@@ -372,7 +372,7 @@ static void test_stale_manifest_classes(const char *base)
     static float v[N];
     for (int i = 0; i < N; i++)
         ts[i] = T0 + (int64_t)i * 60000, v[i] = (float)i;
-    CHECK(tsdb_series(w, "s", &id) == 0 && tsdb_test_class_switch(w, id, 0, NULL) == 0);
+    CHECK(tsdb_series_create_ex(w, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id) == 0 && tsdb_test_class_switch(w, id, 0, NULL) == 0);
     CHECK(tsdb_insert_series(w, id, ts, v, N) == 0 && tsdb_flush(w) == 0);
     /* the MANIFEST a lagging reader sees */
     char *old = NULL;

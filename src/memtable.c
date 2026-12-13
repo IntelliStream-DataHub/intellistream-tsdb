@@ -624,8 +624,12 @@ int mt_add(memtable *m, const uint32_t *series, uint32_t cs, const int64_t *ts, 
             s->type = (uint8_t)type;
             if (slot != null) { /* a newer (or equal-time) non-null row is the series' newest; an older one is not */
                 if (!(s->fl & MTF_HAS_NN) || ts[i] >= mt_series_ts(s, s->top_nn)) {
+                    bool same_ts = (s->fl & MTF_HAS_NN) && ts[i] == mt_series_ts(s, s->top_nn);
                     s->top_nn = s->n;
-                    s->fl = (uint8_t)((s->fl | MTF_HAS_NN) & ~MTF_NN_STALE);
+                    if (type == TSDB_COUNTER && same_ts)
+                        s->fl = (uint8_t)(s->fl | MTF_HAS_NN | MTF_NN_STALE);
+                    else
+                        s->fl = (uint8_t)((s->fl | MTF_HAS_NN) & ~MTF_NN_STALE);
                 }
             } else {
                 s->fl |= MTF_HAS_NULL;
@@ -705,6 +709,22 @@ static size_t keep_last(int64_t *t, uint64_t *v, size_t n)
         t[o] = t[i];
         v[o] = v[i];
         o++;
+    }
+    return o;
+}
+
+/* Coalesces adjacent equal timestamps of a TSDB_COUNTER series by summing int64 deltas. */
+static size_t coalesce_counter(int64_t *t, uint64_t *v, size_t n)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (o && t[o - 1] == t[i]) {
+            v[o - 1] = counter_slot_add(v[o - 1], v[i]);
+        } else {
+            t[o] = t[i];
+            v[o] = v[i];
+            o++;
+        }
     }
     return o;
 }
@@ -824,8 +844,8 @@ int mt_copy_raw(const memtable *m, uint32_t id, int64_t start, int64_t end, uint
     return 0;
 }
 
-/* Unlocked post-processing for a run copied by mt_copy_raw: sort, keep last per ts, narrow to w. */
-int mt_finish(mem_run *out, size_t w, bool sorted)
+/* Unlocked post-processing for a run copied by mt_copy_raw: sort, apply ts_mode, narrow to w. */
+int mt_finish(mem_run *out, size_t w, bool sorted, ts_mode mode)
 {
     if (!out->n)
         return 0;
@@ -835,18 +855,22 @@ int mt_finish(mem_run *out, size_t w, bool sorted)
         mem_run_free(out);
         return rc;
     }
-    out->n = keep_last(out->ts, ov, out->n);
+    if (mode == TS_MODE_UNIQUE)
+        out->n = keep_last(out->ts, ov, out->n);
+    else if (mode == TS_MODE_COUNTER)
+        out->n = coalesce_counter(out->ts, ov, out->n);
     narrow(out, w);
     return 0;
 }
 
-/* Copies the rows of series id in [start, end): sorted by time, last write
- * per timestamp. Reads only; the caller holds buf_lock when m is active. */
-int mt_collect(const memtable *m, uint32_t id, size_t w, int64_t start, int64_t end, uint64_t visible, mem_run *out)
+/* Copies the rows of series id in [start, end): sorted by time according to `mode`.
+ * Reads only; the caller holds buf_lock when m is active. */
+int mt_collect(const memtable *m, uint32_t id, size_t w, int64_t start, int64_t end, uint64_t visible, ts_mode mode,
+               mem_run *out)
 {
     bool sorted;
     int rc = mt_copy_raw(m, id, start, end, visible, out, &sorted);
-    return rc ? rc : mt_finish(out, w, sorted);
+    return rc ? rc : mt_finish(out, w, sorted, mode);
 }
 
 void mem_run_free(mem_run *r)
@@ -1185,15 +1209,22 @@ bool wal_col_header_valid(const uint8_t *payload, size_t payload_len, uint32_t *
         return false;
     if (!(flags & WAL_COL_SINGLE) && cs != 0)
         return false;
+    size_t sess_bytes = (flags & WAL_COL_SESSION) ? WAL_COL_SESS_BYTES : 0;
     uint64_t id_bytes = (flags & WAL_COL_SINGLE) ? 0 : (uint64_t)nrows * 4;
     uint64_t ts_bytes = (flags & WAL_COL_TS32) ? 8 + (uint64_t)(nrows - 1) * 4 : (uint64_t)nrows * 8;
     uint64_t val_bytes = (uint64_t)nrows * ((flags & WAL_COL_VAL4) ? 4 : 8);
     uint64_t expect = id_bytes + ts_bytes + val_bytes;
     if (expect > WAL_COL_MAX_UNCOMP || (uint64_t)uncomp_len != expect)
         return false;
-    if ((size_t)WAL_COL_HDR + (size_t)pad >= payload_len)
+    if ((size_t)WAL_COL_HDR + sess_bytes + (size_t)pad >= payload_len)
         return false;
-    size_t comp_len = payload_len - WAL_COL_HDR - (size_t)pad;
+    if (sess_bytes) {
+        uint64_t sq;
+        memcpy(&sq, payload + WAL_COL_HDR + 16, 8);
+        if (sq == 0)
+            return false;
+    }
+    size_t comp_len = payload_len - WAL_COL_HDR - sess_bytes - (size_t)pad;
     if (!(flags & WAL_COL_ZSTD) && comp_len != (size_t)uncomp_len)
         return false;
     for (uint8_t i = 0; i < pad; i++)
@@ -1202,6 +1233,15 @@ bool wal_col_header_valid(const uint8_t *payload, size_t payload_len, uint32_t *
     if (nrows_out)
         *nrows_out = nrows;
     return true;
+}
+
+bool wal_col_session(const uint8_t *payload, size_t payload_len, uint8_t session[16], uint64_t *seq)
+{
+    if (payload_len < WAL_COL_HDR + WAL_COL_SESS_BYTES || !(payload[4] & WAL_COL_SESSION))
+        return false;
+    memcpy(session, payload + WAL_COL_HDR, 16);
+    memcpy(seq, payload + WAL_COL_HDR + 16, 8);
+    return *seq != 0;
 }
 
 void wal_col_rows_free(wal_col_rows *r)
@@ -1218,7 +1258,8 @@ int wal_col_decode(const uint8_t *payload, size_t payload_len, void *dctx, wal_c
         return TSDB_ERR_CORRUPT;
     uint8_t flags = payload[4], pad = payload[5];
     uint32_t cs = load32(payload + 8), uncomp_len = load32(payload + 12);
-    size_t comp_len = payload_len - WAL_COL_HDR - (size_t)pad;
+    size_t sess_bytes = (flags & WAL_COL_SESSION) ? WAL_COL_SESS_BYTES : 0;
+    size_t comp_len = payload_len - WAL_COL_HDR - sess_bytes - (size_t)pad;
     bool single = (flags & WAL_COL_SINGLE) != 0;
     bool val4 = (flags & WAL_COL_VAL4) != 0;
     bool ts32 = (flags & WAL_COL_TS32) != 0;
@@ -1236,7 +1277,7 @@ int wal_col_decode(const uint8_t *payload, size_t payload_len, void *dctx, wal_c
     uint8_t *heap = malloc(total ? total : 1);
     if (!heap)
         return TSDB_ERR_NOMEM;
-    const uint8_t *raw = payload + WAL_COL_HDR;
+    const uint8_t *raw = payload + WAL_COL_HDR + sess_bytes;
     if (zstd) {
         uint8_t *dst = heap + off_raw;
         size_t r = dctx ? ZSTD_decompressDCtx((ZSTD_DCtx *)dctx, dst, uncomp_len, raw, comp_len)
@@ -1292,6 +1333,11 @@ int wal_col_decode(const uint8_t *payload, size_t payload_len, void *dctx, wal_c
     out->ts = ts;
     out->vals = vals;
     out->w = w;
+    if (sess_bytes) {
+        out->has_session = true;
+        memcpy(out->session, payload + WAL_COL_HDR, 16);
+        memcpy(&out->seq, payload + WAL_COL_HDR + 16, 8);
+    }
     out->heap = heap;
     return 0;
 }
@@ -1431,15 +1477,18 @@ static void wal_enc_release(struct wal_enc_slot *s)
  * placeholder) OUTSIDE buf_lock. Returns total record length (> 0) and sets *rec_out, or 0 to fall back to
  * WAL_KIND_ROWS (also sets *owned_out = true if caller must free *rec_out). */
 static size_t wal_col_encode(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t w,
-                             size_t n, struct wal_enc_slot **slot_out, uint8_t **rec_out, bool *owned_out)
+                             size_t n, const tsdb_write_idemp *idemp, struct wal_enc_slot **slot_out, uint8_t **rec_out,
+                             bool *owned_out)
 {
     *slot_out = NULL;
     *rec_out = NULL;
     *owned_out = false;
-    if (n < WAL_COL_MIN_ROWS || n >= (1u << 28) || (w != 4 && w != 8))
+    bool has_sess = idemp != NULL && idemp->seq != 0;
+    if ((!has_sess && n < WAL_COL_MIN_ROWS) || n == 0 || n >= (1u << 28) || (w != 4 && w != 8))
         return 0;
     bool single = series == NULL;
     bool val4 = w == 4;
+    size_t sess_bytes = has_sess ? WAL_COL_SESS_BYTES : 0;
     uint64_t max_uncomp = (single ? 0 : (uint64_t)n * 4) + (uint64_t)n * 8 + (uint64_t)n * w;
     if (max_uncomp > WAL_COL_MAX_UNCOMP)
         return 0;
@@ -1449,7 +1498,7 @@ static size_t wal_col_encode(eng *db, const uint32_t *series, uint32_t cs, const
     bool own_cctx = false;
     uint8_t *stage = NULL, *rec = NULL;
     size_t zbound = ZSTD_compressBound((size_t)max_uncomp);
-    size_t rec_need = WAL_HDR + WAL_COL_HDR + MAX((size_t)max_uncomp, zbound) + 4;
+    size_t rec_need = WAL_HDR + WAL_COL_HDR + sess_bytes + MAX((size_t)max_uncomp, zbound) + 4;
     if (slot) {
         if (!slot->cctx)
             slot->cctx = ZSTD_createCCtx();
@@ -1525,10 +1574,10 @@ static size_t wal_col_encode(eng *db, const uint32_t *series, uint32_t cs, const
     p += n * w;
     size_t uncomp_len = (size_t)(p - stage);
 
-    uint8_t *body_dst = rec + WAL_HDR + WAL_COL_HDR;
+    uint8_t *body_dst = rec + WAL_HDR + WAL_COL_HDR + sess_bytes;
     size_t comp_len = uncomp_len;
     bool use_zstd = false;
-    if (cctx) {
+    if (cctx && uncomp_len >= 64) {
         size_t zlen = ZSTD_compressCCtx(cctx, body_dst, zbound, stage, uncomp_len, -1);
         if (!ZSTD_isError(zlen) && zlen > 0 && zlen + 16 < uncomp_len) {
             comp_len = zlen;
@@ -1537,10 +1586,10 @@ static size_t wal_col_encode(eng *db, const uint32_t *series, uint32_t cs, const
     }
     if (!use_zstd)
         memcpy(body_dst, stage, uncomp_len);
-    uint8_t pad = (uint8_t)((4u - ((WAL_COL_HDR + comp_len) & 3u)) & 3u);
+    uint8_t pad = (uint8_t)((4u - ((WAL_COL_HDR + sess_bytes + comp_len) & 3u)) & 3u);
     for (uint8_t i = 0; i < pad; i++)
         body_dst[comp_len + i] = 0;
-    size_t payload_len = WAL_COL_HDR + comp_len + pad;
+    size_t payload_len = WAL_COL_HDR + sess_bytes + comp_len + pad;
     if (payload_len >= (1u << 28)) {
         if (slot) {
             wal_enc_release(slot);
@@ -1557,11 +1606,15 @@ static size_t wal_col_encode(eng *db, const uint32_t *series, uint32_t cs, const
     uint8_t *ch = rec + WAL_HDR;
     store32(ch, (uint32_t)n);
     ch[4] = (uint8_t)((single ? WAL_COL_SINGLE : 0u) | (val4 ? WAL_COL_VAL4 : 0u) | (ts32 ? WAL_COL_TS32 : 0u) |
-                      (use_zstd ? WAL_COL_ZSTD : 0u));
+                      (use_zstd ? WAL_COL_ZSTD : 0u) | (has_sess ? WAL_COL_SESSION : 0u));
     ch[5] = pad;
     ch[6] = ch[7] = 0;
     store32(ch + 8, single ? cs : 0u);
     store32(ch + 12, (uint32_t)uncomp_len);
+    if (has_sess) {
+        memcpy(ch + WAL_COL_HDR, idemp->session, 16);
+        memcpy(ch + WAL_COL_HDR + 16, &idemp->seq, 8);
+    }
 
     if (!slot) {
         free(stage);
@@ -1804,7 +1857,8 @@ int wal_markers_mk_at(eng *db, const mk *m, size_t n, uint64_t *fno, uint64_t *l
     free(r);
     if (rc)
         return rc; /* nothing buffered */
-    *last = lsn;
+    if (last)
+        *last = lsn;
     return wal_commit(db, lsn); /* one sync for the batch */
 }
 
@@ -2355,17 +2409,29 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
      * not hold, having appended nothing. */
     if (db->rp) /* a replica's rows come from the leader's log, as records (replica.c) */
         return TSDB_ERR_READONLY;
+    const tsdb_write_idemp *idemp = (cur_write_idemp && cur_write_idemp->seq) ? cur_write_idemp : NULL;
     bool want_col = false;
-    if (db->wal_enabled && n >= WAL_COL_MIN_ROWS) {
-        uint32_t rmax = atomic_load_explicit(&wal_rec_max_rows, memory_order_relaxed);
-        if (eng_jr(db))
-            rmax = MIN(rmax, atomic_load_explicit(&jr_rec_max_rows, memory_order_relaxed));
-        want_col = n < rmax;
+    if (db->wal_enabled) {
+        if (idemp != NULL) {
+            want_col = true; /* never drop session onto WAL_KIND_ROWS */
+        } else if (n >= WAL_COL_MIN_ROWS) {
+            uint32_t rmax = atomic_load_explicit(&wal_rec_max_rows, memory_order_relaxed);
+            if (eng_jr(db))
+                rmax = MIN(rmax, atomic_load_explicit(&jr_rec_max_rows, memory_order_relaxed));
+            want_col = n < rmax;
+        }
     }
     struct wal_enc_slot *eslot = NULL;
     uint8_t *pre_rec = NULL;
     bool pre_owned = false;
     size_t pre_len = 0;
+    bool pin_reserved = false;
+    if (idemp && db->sess && db->wal_enabled) {
+        int prc = sess_tab_pin_reserve(db->sess);
+        if (prc)
+            return prc;
+        pin_reserved = true;
+    }
     pthread_mutex_lock(&db->buf_lock);
     if (db->active->rows >= 2 * db->opt.buffer_rows) {
         pthread_mutex_unlock(&db->buf_lock);
@@ -2375,15 +2441,29 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
             frc = leader_unappended(mt_flush(db)); /* a deposed leader's flush: this write was not appended */
             gate_hook = false;
         }
-        if (frc)
+        if (frc) {
+            if (pin_reserved)
+                sess_tab_pin_cancel(db->sess);
             return frc;
-        if (want_col)
-            pre_len = wal_col_encode(db, series, cs, ts, v, w, n, &eslot, &pre_rec, &pre_owned);
+        }
+        if (want_col) {
+            pre_len = wal_col_encode(db, series, cs, ts, v, w, n, idemp, &eslot, &pre_rec, &pre_owned);
+            if (idemp != NULL && pre_len == 0) {
+                if (pin_reserved)
+                    sess_tab_pin_cancel(db->sess);
+                return TSDB_ERR_NOMEM;
+            }
+        }
         pthread_mutex_lock(&db->buf_lock);
     } else if (want_col) {
-        /* Encode large WAL batches into a compressed columnar WAL_KIND_COL record OUTSIDE buf_lock. */
+        /* Encode large or idempotent WAL batches into a WAL_KIND_COL record OUTSIDE buf_lock. */
         pthread_mutex_unlock(&db->buf_lock);
-        pre_len = wal_col_encode(db, series, cs, ts, v, w, n, &eslot, &pre_rec, &pre_owned);
+        pre_len = wal_col_encode(db, series, cs, ts, v, w, n, idemp, &eslot, &pre_rec, &pre_owned);
+        if (idemp != NULL && pre_len == 0) {
+            if (pin_reserved)
+                sess_tab_pin_cancel(db->sess);
+            return TSDB_ERR_NOMEM;
+        }
         pthread_mutex_lock(&db->buf_lock);
     }
     /* after the large write's publish this batch is the newer one, and wins as a memtable row (lw_fence) */
@@ -2451,10 +2531,25 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
     if (rc == 0 && fno0 && !db->active->fno_lo)
         db->active->fno_lo = fno0;
     uint64_t lsn = app;
+    bool pinned = false;
     if (counted) { /* the last position: with the WAL on, the batch's last fno (the leader's commit point is one too) */
         lsn = db->wal_enabled ? fno0 + n - 1 : app + n;
         atomic_store_explicit(&db->wal_appended, lsn, memory_order_release);
+        if (rc == 0 && idemp && db->sess) {
+            if (db->wal_enabled) {
+                /* Do not expose unsynced/uncommitted writes in SESSIONS before wal_commit/eng_leader_wait;
+                 * pin lsn so wal_unlink_upto/lk_unlink_upto waits until this write records or aborts. */
+                sess_tab_pin(db->sess, lsn);
+                pin_reserved = false;
+                pinned = true;
+            } else {
+                /* No WAL: record under buf_lock so a concurrent mt_flush sees it before saving SESSIONS. */
+                sess_tab_record(db->sess, idemp->session, idemp->seq);
+            }
+        }
     }
+    if (pin_reserved)
+        sess_tab_pin_cancel(db->sess);
     size_t rows = db->active->rows;
     if (rows >= db->opt.buffer_rows)
         pthread_cond_signal(&db->flush_cv);
@@ -2479,6 +2574,12 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
      * is in the log, and a replica may have it). */
     if (rc == 0 && eng_jr(db) && counted)
         rc = eng_leader_wait(db, lsn, true);
+    if (pinned) {
+        if (rc == 0)
+            sess_tab_commit_pin(db->sess, lsn, idemp->session, idemp->seq);
+        else
+            sess_tab_unpin(db->sess, lsn);
+    }
     return rc; /* an applied write is a success: the flush that backpressure wants comes before the next write */
 }
 
@@ -2524,9 +2625,17 @@ static void wal_removed_raise(eng *db, uint64_t seq)
  * those that are gone. One whose unlink fails (an I/O error, say) stays, and so does every later one, to be tried
  * again at the next flush: wal_removed must not pass a segment that a reopen would replay (its empty parts and the
  * switches' bound in classes.c rely on it). Called with flush_lock held. */
-static void wal_unlink_upto(eng *db, uint64_t seq, const fseg *info)
+static void wal_unlink_upto(eng *db, uint64_t seq, uint64_t fno_end, const fseg *info)
 {
     if (db->wal_enabled) {
+        if (db->sess) {
+            if (fno_end)
+                sess_tab_wait_pins_below(db->sess, fno_end);
+            if (sess_tab_save_eng(db, db->opt.fsync) != 0) {
+                eng_fail(db, "saving SESSIONS before removing WAL segments", errno ? errno : EIO);
+                return;
+            }
+        }
         bool feed = atomic_load(&db->feed_on); /* changed only under flush_lock */
         for (uint64_t s = db->wal_unlink_next ? db->wal_unlink_next : seq; s <= seq; s++) {
             const struct jr_ops *jr = eng_jr(db);
@@ -2558,11 +2667,22 @@ static void wal_unlink_upto(eng *db, uint64_t seq, const fseg *info)
 static void lk_unlink_upto(eng *db, uint64_t bound)
 {
     size_t n = 0;
+    if (db->sess) {
+        uint64_t pin = sess_tab_min_pin(db->sess);
+        if (pin && pin - 1 < bound)
+            bound = pin - 1;
+    }
+    if (!db->lk_stuck && db->nlk > 0 && db->lk[0].fno_end - 1 <= bound && db->sess) {
+        if (sess_tab_save_eng(db, db->opt.fsync) != 0) {
+            eng_fail(db, "saving SESSIONS before removing kept WAL segments", errno ? errno : EIO);
+            return;
+        }
+    }
     bool feed = atomic_load(&db->feed_on); /* changed only under flush_lock */
     while (!db->lk_stuck && n < db->nlk && db->lk[n].fno_end - 1 <= bound) {
         uint64_t s = db->lk[n].seq;
         if (db->wal_unlink_next && db->wal_unlink_next < s) {
-            wal_unlink_upto(db, s - 1, NULL); /* in parts (the open replayed them, or a flush wrote them) */
+            wal_unlink_upto(db, s - 1, db->lk[n].fno_end, NULL); /* in parts (the open replayed them, or a flush wrote them) */
             if (db->wal_unlink_next != 0)
                 break;
         }
@@ -2837,7 +2957,7 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
              * all below the flushed one (wal_removed passes none still on disk) */
             if (db->nlk)
                 lk_unlink_upto(db, UINT64_MAX - 1);
-            wal_unlink_upto(db, m->wal_seq, NULL); /* else MANIFEST may still name it: a follower would tail it */
+            wal_unlink_upto(db, m->wal_seq, m->fno_end, NULL); /* else MANIFEST may still name it: a follower would tail it */
         }
         if (mrc == 0)
             mrc = cls_flush_guard(db, m); /* a series of a long class that got fast moves on now */
@@ -2869,11 +2989,20 @@ int mt_flush(eng *db) { return mt_flush_ex(db, NULL, NULL); }
  * it is flushed here): a replica that applies it has sealed and flushes exactly the memtables the leader flushed
  * (the DROP marker, design-cluster.md 5.2). With an empty active memtable there is no new segment: the marker
  * goes into the current one, and the replica checks that its memtable holds no rows then. *fno: its first number. */
-static int mt_flush_do(eng *db, const mk *marker, uint64_t *fno, bool held);
+static int mt_flush_do_inner(eng *db, const mk *marker, uint64_t *fno, bool held);
+static int mt_flush_do(eng *db, const mk *marker, uint64_t *fno, bool held)
+{
+    /* Never leak a caller's TLS write idempotency context into an internal flush's parts_commit. */
+    const tsdb_write_idemp *saved_idemp = cur_write_idemp;
+    cur_write_idemp = NULL;
+    int rc = mt_flush_do_inner(db, marker, fno, held);
+    cur_write_idemp = saved_idemp;
+    return rc;
+}
 int mt_flush_ex(eng *db, const mk *marker, uint64_t *fno) { return mt_flush_do(db, marker, fno, false); }
 int mt_flush_held(eng *db, const mk *marker, uint64_t *fno) { return mt_flush_do(db, marker, fno, true); }
 
-static int mt_flush_do(eng *db, const mk *marker, uint64_t *fno, bool held)
+static int mt_flush_do_inner(eng *db, const mk *marker, uint64_t *fno, bool held)
 {
     if (db->opt.read_only)
         return 0;
@@ -3548,6 +3677,22 @@ int wal_open(eng *db, int (*before_replay)(eng *))
                 rc = TSDB_ERR_CORRUPT;
                 break;
             }
+            if (wr.kind == WAL_KIND_MARKER && db->sess &&
+                (wr.mtype == MK_SESSION || (wr.mtype == MK_COMMIT && (wr.mflags & MKC_SESSION)))) {
+                mk mk_s;
+                if (mk_decode(wr.payload, wr.n, &mk_s) == 0) {
+                    if (mk_s.type == MK_SESSION) {
+                        sess_tab_record(db->sess, mk_s.u.session.session, mk_s.u.session.seq);
+                    } else if (mk_s.type == MK_COMMIT && (mk_s.flags & MKC_SESSION)) {
+                        for (uint16_t si = 0; si < mk_s.u.commit.nsessions; si++) {
+                            uint8_t ss[16];
+                            uint64_t sq;
+                            mk_sess_get(mk_s.u.commit.sessions, si, ss, &sq);
+                            sess_tab_record(db->sess, ss, sq);
+                        }
+                    }
+                }
+            }
             for (size_t i = 0; i < n && rc == 0; i++) {
                 uint32_t id;
                 int64_t ts;
@@ -3592,6 +3737,8 @@ int wal_open(eng *db, int (*before_replay)(eng *))
                     eng_ppos_rows(db, m, PPOS_SITE_REPLAY, &ts, 1, wr.fno + i, NULL);
                 }
             }
+            if (rc == 0 && is_col && cr.has_session && db->sess)
+                sess_tab_record(db->sess, cr.session, cr.seq);
             wal_col_rows_free(&cr);
             if (rc)
                 break;
@@ -3638,6 +3785,8 @@ int wal_open(eng *db, int (*before_replay)(eng *))
             /* the numbers of the segment stay used once it is gone, markers included: FNO holds them first */
             if (rc == 0 && segs[k].fno_end)
                 rc = fno_require(db, segs[k].fno_end);
+            if (rc == 0 && db->sess)
+                rc = sess_tab_save_eng(db, db->opt.fsync);
             /* A segment that cannot be unlinked or renamed stays, and so does every later one (the retained set stays
              * contiguous): wal_removed must not pass it, or an empty merge output could go and the next open replay
              * the segment, deleted rows with it. The next flush tries again (wal_unlink_upto). */
@@ -3693,6 +3842,8 @@ void wal_close(eng *db)
     }
     /* not a deposed leader's: its log end may be above the commit point, which a replica_cut takes back (FNO above the
      * log end fails a replica's open) */
+    if (db->sess && db->dirfd >= 0 && !db->opt.read_only && !eng_check(db) && !db->retiring && !lead_closing(db))
+        (void)sess_tab_save_eng(db, db->opt.fsync);
     if (db->wal_enabled && !eng_check(db) && !db->retiring && !lead_closing(db))
         fno_require(db, db->fno_next); /* a failure fails the engine; the segments stay and the open finds the end */
     for (size_t i = 0; i < db->nflushing; i++)
@@ -3850,16 +4001,19 @@ int wal_relog(eng *db, const char *dir, uint64_t *rows_out)
     uint64_t fno = db->fno_next; /* the rows get numbers of their own: the numbers they had are not kept per row */
     int rc = buf ? 0 : TSDB_ERR_NOMEM;
     uint64_t off = 0, total = 0;
+    uint64_t min_seq = 0;
     pthread_mutex_lock(&db->lock);
     pthread_mutex_lock(&db->buf_lock);
     for (size_t k = 0; rc == 0 && k <= db->nflushing; k++) {
         memtable *m = k < db->nflushing ? db->flushing[k] : db->active;
+        if (m && m->wal_seq && (min_seq == 0 || m->wal_seq < min_seq))
+            min_seq = m->wal_seq;
         if (!m || m->rows == 0)
             continue;
         int64_t end = m->max_ts == INT64_MAX ? INT64_MAX : m->max_ts + 1;
         for (uint32_t i = 0; rc == 0 && i < m->nids; i++) {
             mem_run r;
-            if ((rc = mt_collect(m, m->ids[i], 8, m->min_ts, end, visible, &r)) != 0)
+            if ((rc = mt_collect(m, m->ids[i], 8, m->min_ts, end, visible, eng_series_mode(db, m->ids[i]), &r)) != 0)
                 break;
             for (size_t a = 0; rc == 0 && a < r.n;) {
                 size_t n = r.n - a < CH ? r.n - a : CH;
@@ -3881,6 +4035,8 @@ int wal_relog(eng *db, const char *dir, uint64_t *rows_out)
             mem_run_free(&r);
         }
     }
+    if (min_seq == 0 && db->wal_flushed < db->wal_seq)
+        min_seq = db->wal_flushed + 1;
     pthread_mutex_unlock(&db->buf_lock);
     pthread_mutex_unlock(&db->lock);
     free(buf);
@@ -3889,6 +4045,35 @@ int wal_relog(eng *db, const char *dir, uint64_t *rows_out)
     if (rc == 0 && fsync(dirfd) != 0)
         rc = TSDB_ERR_IO;
     close(fd);
+    /* Remove the old un-flushed segments that this relog segment replaces (now durable above), so the next open
+     * replays each row once — essential for duplicate-allowing series and TSDB_COUNTER deltas. */
+    if (rc == 0 && min_seq > 0) {
+        DIR *d = dir_open_own(dirfd);
+        if (!d) {
+            rc = TSDB_ERR_IO;
+        } else {
+            bool unlinked = false;
+            struct dirent *e;
+            for (errno = 0; (e = readdir(d)) != NULL; errno = 0) {
+                uint64_t wseq = 0;
+                int consumed = 0;
+                if (!wal_file_name(e->d_name) ||
+                    sscanf(e->d_name, "wal_%" SCNx64 ".log%n", &wseq, &consumed) != 1 || e->d_name[consumed])
+                    continue;
+                if (wseq >= min_seq && wseq < seq) {
+                    if (unlinkat(dirfd, e->d_name, 0) == 0)
+                        unlinked = true;
+                    else if (errno != ENOENT) {
+                        rc = TSDB_ERR_IO;
+                        break;
+                    }
+                }
+            }
+            closedir(d);
+            if (rc == 0 && unlinked && fsync(dirfd) != 0)
+                rc = TSDB_ERR_IO;
+        }
+    }
     close(dirfd);
     if (rc == 0)
         *rows_out = total;

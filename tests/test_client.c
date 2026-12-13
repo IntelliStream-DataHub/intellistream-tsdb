@@ -70,7 +70,7 @@ static void *fake_main(void *arg)
     struct fake *f = arg;
     int fd = accept(f->lfd, NULL, NULL);
     if (fd >= 0) {
-        uint8_t body[16], op;
+        uint8_t body[32], op;
         uint32_t id, v = TSDB_PROTOCOL_VERSION;
         uint8_t h[8] = {0};
         memcpy(h, &v, 4);

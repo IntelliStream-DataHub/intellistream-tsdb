@@ -140,15 +140,17 @@ size_t dd_encode(const int64_t *in, size_t n, uint8_t *out)
  * In biased form (u = v ^ 2^63) int64 order is uint64 order, so a run v + D, v + 2D, ... v + rD increases iff
  * D != 0 and u + rD does not pass 2^64.
  */
-static inline bool ts_run_bad(uint64_t prev, uint64_t delta, size_t r)
+static inline bool ts_run_bad(uint64_t prev, uint64_t delta, size_t r, const int chk)
 {
+    if (delta == 0)
+        return chk == 2;
     uint64_t span;
-    return delta == 0 || __builtin_mul_overflow((uint64_t)r, delta, &span) ||
+    return __builtin_mul_overflow((uint64_t)r, delta, &span) ||
            __builtin_add_overflow(prev ^ (1ull << 63), span, &span);
 }
 
 static inline __attribute__((always_inline)) int dd_dec(const uint8_t *in, size_t len, size_t n, int64_t *out,
-                                                        const bool chk)
+                                                        const int chk)
 {
     if (n == 0)
         return 0;
@@ -164,7 +166,7 @@ static inline __attribute__((always_inline)) int dd_dec(const uint8_t *in, size_
         return TSDB_ERR_CORRUPT;
     memcpy(&delta, in + 8, 8);
     if (chk)
-        bad = ts_run_bad(prev, delta, 1);
+        bad = ts_run_bad(prev, delta, 1, chk);
     prev += delta;
     out[1] = (int64_t)prev;
 
@@ -183,7 +185,7 @@ static inline __attribute__((always_inline)) int dd_dec(const uint8_t *in, size_
                 z = 57;
             size_t r = MIN(z, n - i);
             if (chk)
-                bad |= ts_run_bad(prev, delta, r);
+                bad |= ts_run_bad(prev, delta, r, chk);
             for (size_t j = 0; j < r; j++)
                 out[i + j] = (int64_t)(prev + (j + 1) * delta);
             prev += r * delta;
@@ -224,16 +226,19 @@ static inline __attribute__((always_inline)) int dd_dec(const uint8_t *in, size_
             break;
         }
         delta += s ? ~m : m + 1;
-        if (chk)
+        if (chk == 2)
             bad |= (int64_t)(prev + delta) <= (int64_t)prev;
+        else if (chk == 1)
+            bad |= (int64_t)(prev + delta) < (int64_t)prev;
         prev += delta;
         out[i++] = (int64_t)prev;
     }
     return pos <= limit && !bad ? 0 : TSDB_ERR_CORRUPT;
 }
 
-int dd_decode(const uint8_t *in, size_t len, size_t n, int64_t *out) { return dd_dec(in, len, n, out, false); }
-int dd_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out) { return dd_dec(in, len, n, out, true); }
+int dd_decode(const uint8_t *in, size_t len, size_t n, int64_t *out) { return dd_dec(in, len, n, out, 0); }
+int dd_decode_nondec(const uint8_t *in, size_t len, size_t n, int64_t *out) { return dd_dec(in, len, n, out, 1); }
+int dd_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out) { return dd_dec(in, len, n, out, 2); }
 
 /* --------------------------------------------------------------- Gorilla */
 
@@ -1260,7 +1265,7 @@ size_t ts_grid_encode(const int64_t *ts, size_t n, uint8_t *out)
 }
 
 static inline __attribute__((always_inline)) int ts_grid_dec(const uint8_t *in, size_t len, size_t n, int64_t *out,
-                                                             const bool chk)
+                                                             const int chk)
 {
     if (len < 25)
         return TSDB_ERR_CORRUPT;
@@ -1294,20 +1299,28 @@ static inline __attribute__((always_inline)) int ts_grid_dec(const uint8_t *in, 
     }
     /* a separate pass over the output, which is in L1: it vectorizes, and costs a third of rebuilding each pair from
      * the input (0.07 against 0.22 ns per row on 1 s with 20 ms jitter, Ryzen 9 7950X) */
-    if (chk)
+    if (chk == 2)
         for (size_t i = 1; i < n; i++)
             bad |= (uint64_t)(out[i] <= out[i - 1]);
+    else if (chk == 1)
+        for (size_t i = 1; i < n; i++)
+            bad |= (uint64_t)(out[i] < out[i - 1]);
     return bad ? TSDB_ERR_CORRUPT : 0;
 }
 
 int ts_grid_decode(const uint8_t *in, size_t len, size_t n, int64_t *out)
 {
-    return ts_grid_dec(in, len, n, out, false);
+    return ts_grid_dec(in, len, n, out, 0);
+}
+
+int ts_grid_decode_nondec(const uint8_t *in, size_t len, size_t n, int64_t *out)
+{
+    return ts_grid_dec(in, len, n, out, 1);
 }
 
 int ts_grid_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out)
 {
-    return ts_grid_dec(in, len, n, out, true);
+    return ts_grid_dec(in, len, n, out, 2);
 }
 
 size_t ts_delta_encode(const int64_t *ts, size_t n, uint8_t *out)
@@ -1378,7 +1391,7 @@ size_t ts_delta_encode(const int64_t *ts, size_t n, uint8_t *out)
 #endif
 
 static inline __attribute__((always_inline)) int ts_delta_dec(const uint8_t *in, size_t len, size_t n,
-                                                              int64_t *out, const bool chk)
+                                                              int64_t *out, const int chk)
 {
     if (n == 0)
         return 0;
@@ -1445,20 +1458,28 @@ static inline __attribute__((always_inline)) int ts_delta_dec(const uint8_t *in,
     }
     /* a separate pass, not a compare beside the serial sum: that one cost 0.39 ns per row on an i5-13400 (0.03 on
      * a Ryzen), this vectorized one 0.16 (0.07) */
-    if (chk)
+    if (chk == 2)
         for (size_t j = 1; j < n; j++)
             bad |= (uint64_t)(out[j] <= out[j - 1]);
+    else if (chk == 1)
+        for (size_t j = 1; j < n; j++)
+            bad |= (uint64_t)(out[j] < out[j - 1]);
     return bad ? TSDB_ERR_CORRUPT : 0;
 }
 
 int ts_delta_decode(const uint8_t *in, size_t len, size_t n, int64_t *out)
 {
-    return ts_delta_dec(in, len, n, out, false);
+    return ts_delta_dec(in, len, n, out, 0);
+}
+
+int ts_delta_decode_nondec(const uint8_t *in, size_t len, size_t n, int64_t *out)
+{
+    return ts_delta_dec(in, len, n, out, 1);
 }
 
 int ts_delta_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out)
 {
-    return ts_delta_dec(in, len, n, out, true);
+    return ts_delta_dec(in, len, n, out, 2);
 }
 
 /* ------------------------------------------- BLK_TS_FOR_BP (bit-packed ts) */
@@ -1581,7 +1602,7 @@ size_t ts_for_bp_encode(const int64_t *ts, size_t n, uint8_t *out)
 }
 
 static inline __attribute__((always_inline)) int ts_for_bp_dec(const uint8_t *in, size_t len, size_t n, int64_t *out,
-                                                               const bool chk)
+                                                               const int chk)
 {
     if (n == 0)
         return 0;
@@ -1660,10 +1681,16 @@ static inline __attribute__((always_inline)) int ts_for_bp_dec(const uint8_t *in
     }
     if (p != end)
         return TSDB_ERR_CORRUPT;
-    if (chk) {
+    if (chk == 2) {
         uint64_t bad = 0;
         for (size_t i = 1; i < n; i++)
             bad |= (uint64_t)(out[i] <= out[i - 1]);
+        if (bad)
+            return TSDB_ERR_CORRUPT;
+    } else if (chk == 1) {
+        uint64_t bad = 0;
+        for (size_t i = 1; i < n; i++)
+            bad |= (uint64_t)(out[i] < out[i - 1]);
         if (bad)
             return TSDB_ERR_CORRUPT;
     }
@@ -1672,12 +1699,17 @@ static inline __attribute__((always_inline)) int ts_for_bp_dec(const uint8_t *in
 
 int ts_for_bp_decode(const uint8_t *in, size_t len, size_t n, int64_t *out)
 {
-    return ts_for_bp_dec(in, len, n, out, false);
+    return ts_for_bp_dec(in, len, n, out, 0);
+}
+
+int ts_for_bp_decode_nondec(const uint8_t *in, size_t len, size_t n, int64_t *out)
+{
+    return ts_for_bp_dec(in, len, n, out, 1);
 }
 
 int ts_for_bp_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out)
 {
-    return ts_for_bp_dec(in, len, n, out, true);
+    return ts_for_bp_dec(in, len, n, out, 2);
 }
 
 /* ---------------------------------------------------------------- blocks */
@@ -2039,7 +2071,7 @@ int block_open(codec_ctx *c, const uint8_t *blk, size_t len, size_t n, int *kind
 }
 
 static inline __attribute__((always_inline)) int block_dec_ts(codec_ctx *c, const uint8_t *blk, size_t len, size_t n,
-                                                              int64_t *out, const bool chk)
+                                                              int64_t *out, const int chk)
 {
     int kind, rc;
     const uint8_t *p;
@@ -2057,13 +2089,19 @@ static inline __attribute__((always_inline)) int block_dec_ts(codec_ctx *c, cons
 
 int block_decode_ts(codec_ctx *c, const uint8_t *blk, size_t len, size_t n, int64_t *out)
 {
-    return block_dec_ts(c, blk, len, n, out, false);
+    return block_dec_ts(c, blk, len, n, out, 0);
 }
 
-/* also TSDB_ERR_CORRUPT unless the values strictly increase (see dd_dec) */
+/* TSDB_ERR_CORRUPT unless the values are non-decreasing (delta >= 0) */
+int block_decode_ts_nondec(codec_ctx *c, const uint8_t *blk, size_t len, size_t n, int64_t *out)
+{
+    return block_dec_ts(c, blk, len, n, out, 1);
+}
+
+/* also TSDB_ERR_CORRUPT unless the values strictly increase (delta > 0, see dd_dec) */
 int block_decode_ts_sorted(codec_ctx *c, const uint8_t *blk, size_t len, size_t n, int64_t *out)
 {
-    return block_dec_ts(c, blk, len, n, out, true);
+    return block_dec_ts(c, blk, len, n, out, 2);
 }
 
 static __attribute__((noinline)) int block_decode_f32_nearest(codec_ctx *c, const uint8_t *blk, size_t len,

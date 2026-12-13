@@ -532,7 +532,7 @@ static void test_group_commit(const char *base)
     snprintf(name, sizeof name, "%s/failstop-group", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
 
     /* X syncs and is held in its fdatasync; A and D append meanwhile, so the
      * next writer's batch holds both their rows */
@@ -598,7 +598,7 @@ static void test_torn_write(const char *base)
     snprintf(name, sizeof name, "%s/failstop-torn", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 1, 1));
     arm(F_WRITE, "/wal_", true, false);
     CHECK(tsdb_append(db, id, 2, 2) == TSDB_ERR_IO);
@@ -621,7 +621,7 @@ static void test_dir_fsync(const char *base)
     snprintf(name, sizeof name, "%s/failstop-dir", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     int64_t ts[100];
     float v[100];
     for (int i = 0; i < 100; i++) {
@@ -689,7 +689,7 @@ static void test_fence_failure(const char *base)
     o.wal_sync_ms = 100; /* asynchronous: no WAL commit refuses the write */
     tsdb *db = open_fresh(name, o);
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     int64_t ts[100];
     float v[100];
     for (int i = 0; i < 100; i++) {
@@ -726,7 +726,7 @@ static void test_flush_retry(const char *base)
     snprintf(name, sizeof name, "%s/failstop-flush", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     int64_t ts[100];
     float v[100];
     for (int i = 0; i < 100; i++)
@@ -771,7 +771,7 @@ static void test_manifest(const char *base)
     snprintf(name, sizeof name, "%s/failstop-manifest", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 1, 1));
     arm(F_PWRITE, "/MANIFEST", false, false);
     CHECK(tsdb_flush(db) == TSDB_ERR_IO); /* the rows are durable in the WAL either way */
@@ -789,7 +789,7 @@ static void test_manifest(const char *base)
      * segment stays, since MANIFEST on disk still names it and a follower may be tailing it. */
     snprintf(name, sizeof name, "%s/failstop-manifest-flush", base);
     db = open_fresh(name, opts());
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 1, 1));
     arm_after(1, F_PWRITE, "/MANIFEST");
     CHECK(tsdb_flush(db) == TSDB_ERR_IO);
@@ -807,7 +807,7 @@ static void test_manifest(const char *base)
      * parts that queries still found in the list. */
     snprintf(name, sizeof name, "%s/failstop-manifest-insert", base);
     db = open_fresh(name, opts());
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     int64_t ts[100];
     float v[100];
     for (int i = 0; i < 100; i++) {
@@ -837,7 +837,7 @@ static void test_manifest_truncate_close(const char *base)
         snprintf(name, sizeof name, "%s/failstop-manifest-%s", base, k ? "close" : "ftruncate");
         tsdb *db = open_fresh(name, opts());
         tsdb_sid id;
-        OK(tsdb_series(db, "s", &id));
+        OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
         OK(tsdb_append(db, id, 1, 1));
         arm(k ? F_CLOSE : F_FTRUNCATE, "/MANIFEST", false, false);
         CHECK(tsdb_flush(db) == TSDB_ERR_IO);
@@ -924,7 +924,7 @@ static void retention_case(const char *base, const char *label, int op, bool par
     snprintf(name, sizeof name, "%s/failstop-retention", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     struct timespec nowts;
     clock_gettime(CLOCK_REALTIME, &nowts);
     int64_t now = (int64_t)nowts.tv_sec * 1000 + nowts.tv_nsec / 1000000;
@@ -1260,7 +1260,7 @@ static void test_background_sync(const char *base)
     o.wal_sync_ms = 20;
     tsdb *db = open_fresh(name, o);
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 1, 1));
     OK(tsdb_commit(db));
     arm(F_FDATASYNC, "/wal_", false, true);
@@ -1381,7 +1381,7 @@ static void intent_left(const char *name)
 {
     tsdb *db = open_fresh(name, opts_days());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     arm(F_FSYNC, "/", false, false);
     CHECK(insert_n(db, id, 0, 100, true) == TSDB_ERR_IO);
     CHECK(fired() == 1);
@@ -1411,7 +1411,7 @@ static void test_intent(const char *base)
     /* the directory fsync that makes the intent durable fails: committed or not, never half */
     tsdb *db = open_fresh(name, opts_days());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     arm(F_FSYNC, "/", false, false);
     CHECK(insert_n(db, id, 0, 100, true) == TSDB_ERR_IO);
     CHECK(fired() == 1);
@@ -1425,7 +1425,7 @@ static void test_intent(const char *base)
     /* the rename of the second partition's part fails after the intent is durable: the open rolls it forward,
      * so its tmp file must still be there */
     db = open_fresh(name, opts_days());
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     arm(F_RENAME, "p1_", false, false); /* renameat gets the bare name */
     CHECK(insert_n(db, id, 0, 100, true) == TSDB_ERR_IO);
     CHECK(fired() == 1);
@@ -1511,7 +1511,7 @@ static void test_classes_file(const char *base)
         snprintf(name, sizeof name, "%s/failstop-classes-%zu", base, k);
         tsdb *db = open_fresh(name, opts());
         tsdb_sid id, slow;
-        OK(tsdb_series(db, "s", &id));
+        OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
         OK(tsdb_series(db, "slow", &slow));
         OK(insert_n(db, id, 0, 100, false)); /* fast: class 0, no record */
         int64_t ts[100];
@@ -1544,7 +1544,7 @@ static tsdb *two_parts(const char *name)
 {
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(insert_n(db, id, 0, 100, false));
     OK(insert_n(db, id, 100, 100, false));
     CHECK(stat_parts(db) == 2);
@@ -2104,7 +2104,7 @@ static void test_wal_segment(const char *base)
     snprintf(name, sizeof name, "%s/failstop-segment", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 1, 1));
     arm(F_FSYNC, "/", false, false);
     CHECK(tsdb_flush(db) == TSDB_ERR_IO);
@@ -2141,7 +2141,7 @@ static void test_wal_unlink(const char *base)
     snprintf(name, sizeof name, "%s/failstop-unlink", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     size_t nt;
     uint64_t r0, r1, r2, sy;
     tsdb_test_wal_state(db, &nt, &r0, &sy);
@@ -2313,7 +2313,7 @@ static void test_retention_dir_fsync(const char *base)
     snprintf(name, sizeof name, "%s/failstop-retdir", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 1, 1));
     arm(F_FSYNC, "/", false, false); /* the directory fsync that makes the name RETENTION durable */
     CHECK(tsdb_set_retention(db, id, 86400000) == TSDB_ERR_IO);
@@ -2354,7 +2354,7 @@ static void test_retention_dir_fsync_waiter(const char *base)
     snprintf(name, sizeof name, "%s/failstop-retdir2", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 1, 1));
     ret_setter a = {db, id, 86400000, 0}, b = {db, id, 2 * 86400000, 0};
     pthread_t ta, tb;
@@ -2419,7 +2419,7 @@ static void test_dir_fsync_race(const char *base)
     snprintf(name, sizeof name, "%s/failstop-dirrace", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     hold(F_RENAME, "_0.part"); /* the large insert, before it names its part */
     inserter a = {db, id, -1};
     pthread_t t;
@@ -2447,7 +2447,7 @@ static void test_drop_before(const char *base)
     snprintf(name, sizeof name, "%s/failstop-drop", base);
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(insert_n(db, id, 0, 100, false));
     OK(insert_n(db, id, 86400000, 100, false));
     arm(F_FSYNC, "/", false, false);
@@ -2623,7 +2623,7 @@ static void test_backpressure_flush(const char *base)
     o.buffer_rows = 200; /* writes of 50 rows (below wal_max_batch_rows): the limit 2 x 200 comes at the 8th */
     tsdb *db = open_fresh(name, o);
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     flush_fail_main = pthread_self(), flush_fail_hits = 0;
     __atomic_store_n(&mt_test_flush_fail, flush_fail, __ATOMIC_RELAXED);
     for (int k = 0; k < 8; k++) { /* the 8th reaches the limit: applied, so a success whatever the flush would say */
@@ -2880,7 +2880,7 @@ static void test_backpressure_guards(const char *base)
         o.wal_sync_ms = 3600000;
         tsdb *db = open_fresh(name, o);
         tsdb_sid id;
-        OK(tsdb_series(db, "s", &id));
+        OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
         bp_db = db, bp_hits = 0, bp_flag = 0;
         bp_mode = c == 1 ? BP_FAIL_ENGINE : c == 2 ? BP_ABANDON : BP_COUNT;
         flush_fail_main = pthread_self();
@@ -2942,7 +2942,7 @@ static void test_partial_insert(const char *base)
     for (size_t c = 0; c < sizeof cases / sizeof *cases; c++) {
         tsdb *db = open_fresh(name, opts_days());
         tsdb_sid id;
-        OK(tsdb_series(db, "s", &id));
+        OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
         arm_after(cases[c].skip, cases[c].op, cases[c].match);
         int rc = insert_n(db, id, 0, 100, true);
         int hit = fired();
@@ -2994,7 +2994,7 @@ static int sweep_insert(const char *name, int round, bool *fired_out)
 {
     tsdb *db = open_fresh(name, opts_days());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 5, 5));
     arm_after(round & 0xff, (round >> 8) ? F_FDATASYNC : F_FSYNC, "");
     int rc = insert_n(db, id, 1000, 100, true);
@@ -3007,7 +3007,7 @@ static int sweep_flush(const char *name, int round, bool *fired_out)
 {
     tsdb *db = open_fresh(name, opts_days());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     for (int i = 0; i < 20; i++)
         OK(tsdb_append(db, id, 100 + i, i));
     arm_after(round & 0xff, (round >> 8) ? F_FDATASYNC : F_FSYNC, "");
@@ -3064,7 +3064,7 @@ static int sweep_retention(const char *name, int round, bool *fired_out)
 {
     tsdb *db = open_fresh(name, opts_days());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 5, 5));
     arm_after(round & 0xff, (round >> 8) ? F_FDATASYNC : F_FSYNC, "");
     int rc = tsdb_set_retention(db, id, 86400000);
@@ -3094,7 +3094,7 @@ static int sweep_class_decision(const char *name, int round, bool *fired_out)
 {
     tsdb *db = open_fresh(name, opts()); /* classes on: the flush classifies the series and records it */
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     for (int i = 0; i < 20; i++)
         OK(tsdb_append(db, id, 100 + i, i));
     arm_after(round & 0xff, (round >> 8) ? F_FDATASYNC : F_FSYNC, "");
@@ -3109,7 +3109,7 @@ static int sweep_class_switch(const char *name, int round, bool *fired_out)
 {
     tsdb *db = open_fresh(name, opts());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     for (int i = 0; i < 20; i++)
         OK(tsdb_append(db, id, 100 + i, i));
     OK(tsdb_flush(db));
@@ -3125,7 +3125,7 @@ static int sweep_series_create(const char *name, int round, bool *fired_out)
 {
     tsdb *db = open_fresh(name, opts_days());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     OK(tsdb_append(db, id, 5, 5));
     arm_after(round & 0xff, (round >> 8) ? F_FDATASYNC : F_FSYNC, "");
     int rc = tsdb_series(db, "second", &id);
@@ -3143,7 +3143,7 @@ static int sweep_volume_add(const char *name, int round, bool *fired_out)
         failures++;
     tsdb *db = open_fresh(name, opts_days());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     arm_after(round & 0xff, (round >> 8) ? F_FDATASYNC : F_FSYNC, "");
     uint32_t index = 0;
     int rc = tsdb_volume_add(db, vol, &index);
@@ -3370,7 +3370,7 @@ static void test_fsync_results(const char *base)
     rm_tree(src);
     tsdb *db = open_fresh(src, opts_days());
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     for (int i = 0; i < 20; i++)
         OK(tsdb_append(db, id, 100 + i, i));
     {

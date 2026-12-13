@@ -51,7 +51,8 @@ enum mk_type {
     MK_DIGEST = 13,
     MK_UNSETTLE = 14,
     MK_DROP_OBJ = 15,
-    MK_TYPE_LAST = MK_DROP_OBJ /* the types above this one are unknown to this binary */
+    MK_SESSION = 16,
+    MK_TYPE_LAST = MK_SESSION /* the types above this one are unknown to this binary */
 };
 
 #define MK_HDR 8 /* type, flags, span: the start of every marker payload (WAL_MARKER_HDR) */
@@ -83,6 +84,15 @@ typedef struct mk_file {
  * the late parts of the key, all with ppos <= Z) */
 enum mk_file_kind { MK_FILE_EC = 1, MK_FILE_Y = 2 };
 
+/* mk.flags for MK_COMMIT: a counted list of (session[16], seq) entries follows the file list (v0.12.0) */
+#define MKC_SESSION 1u
+#define MK_SESSIONS_MAX 64u
+
+typedef struct mk_sess_entry {
+    uint8_t session[16];
+    uint64_t seq;
+} mk_sess_entry;
+
 typedef struct mk_commit {
     uint8_t op;        /* enum mk_op */
     uint8_t keys_form; /* enum mk_keys */
@@ -95,7 +105,15 @@ typedef struct mk_commit {
     /* the file list, in its encoded form (iterate with mk_file_next) */
     const uint8_t *files;
     size_t files_len;
+    /* optional sessions list (when m->flags & MKC_SESSION): nsessions x 24 bytes (session[16] + u64 seq) */
+    uint16_t nsessions;
+    const uint8_t *sessions; /* encoded nsessions x 24 bytes (mk_sess_at) */
 } mk_commit;
+
+typedef struct mk_session {
+    uint8_t session[16];
+    uint64_t seq;
+} mk_session;
 
 typedef struct mk_drop {
     uint64_t wm_gen;
@@ -128,7 +146,8 @@ typedef struct mk_class {
 /* SERIES and STATE: the next entry of the dictionary. `id` is the dictionary index (a state's code is id + 1). */
 typedef struct mk_series {
     uint32_t id;
-    uint32_t vtype; /* TSDB_FLOAT32 .. TSDB_STATE */
+    uint32_t vtype; /* TSDB_FLOAT32 .. TSDB_COUNTER */
+    uint8_t sflags; /* TSDB_SERIES_* (encoded in m->flags low 8 bits) */
     const char *name; /* not NUL terminated; 1 .. MK_SNAME_MAX bytes, no NUL */
     uint32_t name_len;
 } mk_series;
@@ -238,6 +257,7 @@ typedef struct mk {
         mk_digest digest;
         mk_unsettle unsettle;
         mk_drop_obj drop_obj;
+        mk_session session;
     } u;
     const uint8_t *body; /* every type: the raw body (an unknown or reserved type has nothing else) */
     size_t body_len;
@@ -277,6 +297,8 @@ size_t mk_cold_obj_put(uint8_t *buf, const uint8_t oid[MK_OID], const uint8_t *r
 bool mk_cold_obj_next(const mk_cold *c, size_t *pos, mk_cold_obj *o);
 bool mk_cold_file_next(const mk_cold *c, size_t *pos, mk_file *f);
 const uint8_t *mk_oid_at(const uint8_t *oids, uint32_t i);
+void mk_sess_put(uint8_t *buf, uint32_t i, const uint8_t session[16], uint64_t seq);
+void mk_sess_get(const uint8_t *buf, uint32_t i, uint8_t session[16], uint64_t *seq);
 /* Planted bugs of the R8 bodies (tests/test_marker.c --mutant NAME; the Makefile requires each to fail it). */
 enum { MK_MUT_NONE = 0, MK_MUT_COLD_BOUNDS /* mkcoldbounds: R8's counts unbounded */,
        MK_MUT_ADMIT_ALL /* mkadmitall: an open without requires=ec admits GC and DIGEST */,

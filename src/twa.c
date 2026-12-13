@@ -47,7 +47,8 @@ static inline bool slot_ok(int type, const uint8_t *p)
 {
     switch (type) {
     case TSDB_FLOAT64:
-    case TSDB_INT64: {
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
         uint64_t x;
         memcpy(&x, p, 8);
         return x != type_null(type);
@@ -69,7 +70,8 @@ static inline double slot_val(int type, const uint8_t *p)
         memcpy(&d, p, 8);
         return d;
     }
-    case TSDB_INT64: {
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
         int64_t i;
         memcpy(&i, p, 8);
         return (double)i;
@@ -95,7 +97,7 @@ static inline void twa_seq(int type, const int64_t *ts, const uint8_t *v, size_t
         gap = dt > gap ? dt : gap;
         bool ok = slot_ok(type, v + i * w);
         double x = ok ? slot_val(type, v + i * w) : 0;
-        if (okp) {
+        if (dt > 0 && okp) {
             step += vp * (double)dt;
             sms += dt;
             if (ok) {
@@ -135,6 +137,15 @@ static inline __attribute__((always_inline)) void granule_twa_t(int type, const 
         twa_seq(type, ts, v, n, w, g);
         return;
     }
+    if (type == TSDB_FLOAT32 || type == TSDB_FLOAT64) {
+        /* Duplicate timestamps (dt == 0) with inf values would produce inf * 0.0 -> NaN in unguarded SIMD kernels. */
+        for (size_t i = 1; i < n; i++) {
+            if (ts[i] == ts[i - 1]) {
+                twa_seq(type, ts, v, n, w, g);
+                return;
+            }
+        }
+    }
     bool ok0 = slot_ok(type, v), okl = slot_ok(type, v + (n - 1) * w);
     twa_sums o;
     simd_twa(type, ts, v, n, &o);
@@ -155,7 +166,8 @@ void granule_twa(int type, const int64_t *ts, const void *v, size_t n, granule *
     switch (type) {
     case TSDB_FLOAT32: granule_twa_t(TSDB_FLOAT32, ts, v, n, g); break;
     case TSDB_FLOAT64: granule_twa_t(TSDB_FLOAT64, ts, v, n, g); break;
-    case TSDB_INT64: granule_twa_t(TSDB_INT64, ts, v, n, g); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: granule_twa_t(TSDB_INT64, ts, v, n, g); break;
     case TSDB_BOOL: granule_twa_t(TSDB_BOOL, ts, v, n, g); break;
     default: granule_twa_t(type, ts, v, n, g); break;
     }
@@ -351,6 +363,7 @@ static void feed_rows(const twa_q *q, twa_cur *c, const int64_t *ts, const uint8
         }
         break;
     case TSDB_INT64:
+    case TSDB_COUNTER:
         l.type = TSDB_INT64;
         l.w = 8;
         if (q->linear) {
@@ -814,7 +827,7 @@ static int twa_window(void *ctx, int64_t start, int64_t end, void **outp, size_t
             void *ctx[2] = {&q, &c};
             if (!cc)
                 cc = cc_get(db);
-            rc = cc ? merge_stream(cc, srcs, ns, lo, hi, rows_cb, ctx) : TSDB_ERR_NOMEM;
+            rc = cc ? merge_stream(cc, srcs, ns, eng_series_mode(db, series), lo, hi, rows_cb, ctx) : TSDB_ERR_NOMEM;
             for (size_t k = 0; k < ns; k++)
                 src_free(&srcs[k]);
         }

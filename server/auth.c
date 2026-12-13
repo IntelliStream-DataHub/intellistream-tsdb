@@ -66,9 +66,11 @@ const auth_op auth_ops[256] = {
     [TSDB_OP_LAST_STATS] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_WHOAMI] = {P_LOGIN, W_NONE, S_STATUS, 0, 0},
     [TSDB_OP_SERIES] = {P_SERIES, W_NAME3, S_STATUS, NEED_ANY, 1},
-    [TSDB_OP_SERIES_CREATE] = {P_SERIES, W_NAME3, S_STATUS, R_CREATE, 0},
+    [TSDB_OP_SERIES_CREATE] = {P_SERIES, W_NAME4, S_STATUS, R_CREATE, 0},
     [TSDB_OP_SERIES_NAME] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_SERIES_TYPE] = ID0(NEED_ANY, S_STATUS),
+    [TSDB_OP_SERIES_FLAGS] = ID0(NEED_ANY, S_STATUS),
+    [TSDB_OP_SERIES_LIST] = {P_LOGIN, W_NONE, S_STATUS, 0, 0}, /* per-series R_READ check in handler */
     [TSDB_OP_GET_RETENTION] = ID0(NEED_ANY, S_STATUS),
     [TSDB_OP_STATE] = {P_SERIES, W_ID0, S_STATUS, NEED_ANY, 9},
     [TSDB_OP_STATE_NAME] = ID0(NEED_ANY, S_STATUS),
@@ -1384,6 +1386,13 @@ int auth_check_login(auth_conn *a, uint8_t op, const uint8_t *p, size_t len)
         if (len < 3 || (memcpy(&n, p + 1, 2), n == 0 || len < 3u + n) || n > SERIES_NAME_MAX)
             return TSDB_ERR_INVALID; /* the engine would refuse it too: no matching on names it never holds */
         uint8_t r = rights_of(a->au->u, (const char *)p + 3, n); /* no lock: the index was built before sharing */
+        return enough(r, need) ? 0 : TSDB_ERR_DENIED;
+    }
+    case W_NAME4: {
+        uint16_t n;
+        if (len < 4 || (memcpy(&n, p + 2, 2), n == 0 || len < 4u + n) || n > SERIES_NAME_MAX)
+            return TSDB_ERR_INVALID;
+        uint8_t r = rights_of(a->au->u, (const char *)p + 4, n);
         return enough(r, need) ? 0 : TSDB_ERR_DENIED;
     }
     default: return TSDB_ERR_DENIED;

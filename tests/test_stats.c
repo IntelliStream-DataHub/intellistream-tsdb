@@ -230,7 +230,7 @@ static void make_series(world *w, const char *dir, const char *vol2)
     for (int i = 0; i < NTYPES; i++) {
         char name[32];
         snprintf(name, sizeof name, "s.%s", tname[i]);
-        OK(tsdb_series_create(w->db, name, (tsdb_type)types[i], i % 2 ? vol2 : dir, &w->id[w->n]));
+        OK(tsdb_series_create_ex(w->db, name, (tsdb_type)types[i], i % 2 ? vol2 : dir, TSDB_SERIES_UNIQUE_TS, &w->id[w->n]));
         w->type[w->n++] = types[i];
     }
     /* a slow series (one row an hour): its partitions are 7, 28 or 364 days (a class above 0) */

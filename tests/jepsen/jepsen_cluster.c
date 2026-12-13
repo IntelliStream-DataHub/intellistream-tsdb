@@ -2341,7 +2341,7 @@ static void kv_setup(void)
             tsdb_sid sid = 0;
             int rc = connect_node(i, 1, &c);
             if (rc == 0)
-                rc = tsdbc_series_at(c, hists[i].name, kv_vol[i], &sid);
+                rc = tsdbc_series_create_ex(c, hists[i].name, TSDB_FLOAT32, kv_vol[i], TSDB_SERIES_UNIQUE_TS, &sid);
             if (c)
                 tsdbc_close(c);
             if (rc == 0 && TSDB_SID_VOLUME(sid) == 0)
@@ -2435,7 +2435,7 @@ static void rep_setup(void)
             tsdb_sid sid = 0;
             rc = connect_node(rep_leader, 1, &c);
             if (rc == 0)
-                rc = tsdbc_series_at(c, names[i], "kvr", &sid);
+                rc = tsdbc_series_create_ex(c, names[i], TSDB_FLOAT32, "kvr", TSDB_SERIES_UNIQUE_TS, &sid);
             if (c)
                 tsdbc_close(c);
             if (rc == 0) {

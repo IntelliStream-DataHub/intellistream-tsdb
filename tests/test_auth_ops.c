@@ -45,6 +45,8 @@ static const spec specs[] = {
     {TSDB_OP_SERIES_CREATE, K_SERIES, N_CREATE, BY_NAME, 0},
     {TSDB_OP_SERIES_NAME, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_SERIES_TYPE, K_SERIES, N_ANY, BY_ID, 0},
+    {TSDB_OP_SERIES_FLAGS, K_SERIES, N_ANY, BY_ID, 0},
+    {TSDB_OP_SERIES_LIST, K_LOGIN, 0, BY_NONE, 0},
     {TSDB_OP_GET_RETENTION, K_SERIES, N_ANY, BY_ID, 0},
     {TSDB_OP_STATE, K_SERIES, N_I, BY_ID, 1},
     {TSDB_OP_STATE, K_SERIES, N_ANY, BY_ID, 0},
@@ -117,15 +119,17 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
     float one = 1;
     memset(b, 0, 512);
     switch (s->op) {
-    case TSDB_OP_HELLO: put32(b, TSDB_PROTOCOL_VERSION); return 4;
+    case TSDB_OP_HELLO: put32(b, TSDB_PROTOCOL_VERSION); b[4] = 1; return 20;
     case TSDB_OP_AUTH_START: b[0] = 13; memcpy(b + 1, TSDB_SCRAM_SHA256, 13); put16(b + 14, 15);
         memcpy(b + 16, "n,,n=root,r=abc", 15); return 31;
     case TSDB_OP_AUTH_CONTINUE: put16(b, 6); memcpy(b + 2, "c=biws", 6); return 8;
     case TSDB_OP_CANCEL: put32(b, 12345); return 4;
     case TSDB_OP_SERIES: b[0] = s->variant; put16(b + 1, (uint16_t)nl); memcpy(b + 3, name, nl); return 3 + nl;
-    case TSDB_OP_SERIES_CREATE: b[0] = TSDB_FLOAT32; put16(b + 1, (uint16_t)nl); memcpy(b + 3, name, nl);
-        return 5 + nl;
-    case TSDB_OP_SERIES_NAME: case TSDB_OP_SERIES_TYPE: case TSDB_OP_GET_RETENTION: put64(b, id); return 8;
+    case TSDB_OP_SERIES_CREATE: b[0] = TSDB_FLOAT32; b[1] = 0; put16(b + 2, (uint16_t)nl); memcpy(b + 4, name, nl);
+        return 6 + nl;
+    case TSDB_OP_SERIES_NAME: case TSDB_OP_SERIES_TYPE: case TSDB_OP_SERIES_FLAGS: case TSDB_OP_GET_RETENTION:
+        put64(b, id); return 8;
+    case TSDB_OP_SERIES_LIST: put32(b, 16); return 16; /* u32 limit, u16 plen, u16 lflags, u64 cursor */
     case TSDB_OP_STATE: put64(b, id); b[8] = s->variant; put16(b + 9, 2); memcpy(b + 11, "on", 2); return 13;
     case TSDB_OP_STATE_NAME: put64(b, id); put32(b + 8, 1); return 12; /* "on", the first code STATE made */
     case TSDB_OP_INSERT: case TSDB_OP_INSERT_VALUES: /* both: u32 n, (u32 0 | u8 type, u8 flags, u16 0), u64 id */

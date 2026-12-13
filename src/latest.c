@@ -54,6 +54,7 @@ typedef struct lctx {
     eng *db;
     qcut c;
     int type;
+    ts_mode mode;
     size_t w;
     uint64_t null;
     part **ord; /* the cut's parts by last timestamp, newest first */
@@ -349,6 +350,68 @@ static int latest_at(lctx *x, uint32_t series, int64_t lo, int64_t end, bool wit
         }
         if (rc || !haveM)
             break;
+        if (x->mode == TS_MODE_COUNTER) {
+            int64_t acc = NULL_I64;
+            for (size_t i = 0; i < x->ns && rc == 0; i++) {
+                lsrc *s = &x->src[i];
+                if (s->have && s->T == M) {
+                    uint64_t sl;
+                    rc = src_slot(x, s, series, &sl);
+                    if (rc == 0)
+                        acc = counter_slot_add(acc, (int64_t)sl);
+                }
+            }
+            if (rc)
+                break;
+            bool isnull = acc == NULL_I64;
+            if (!isnull || with_nulls) {
+                *out = (latest_hit){isnull ? LK_NULL : LK_VALUE, M, (uint64_t)acc};
+                break;
+            }
+            hi = M;
+            for (size_t i = 0; rc == 0 && i < x->ns; i++)
+                if (x->src[i].have && x->src[i].T == M)
+                    rc = src_next(x, &x->src[i], series, lo, hi);
+            continue;
+        }
+        if (x->mode == TS_MODE_DUP && !with_nulls) {
+            /* Scan all live rows at M in descending (prio, index) order until a non-null is found. */
+            bool found = false;
+            while (rc == 0 && !found) {
+                lsrc *best = NULL;
+                for (size_t i = 0; i < x->ns; i++) {
+                    lsrc *s = &x->src[i];
+                    if (s->have && s->T == M && (!best || s->prio > best->prio))
+                        best = s;
+                }
+                if (!best)
+                    break;
+                if (best->p && !best->dec) {
+                    rc = src_decode(x, best, series);
+                    if (rc)
+                        break;
+                }
+                while (best->n > 0 && best->ts[best->n - 1] >= hi)
+                    best->n--;
+                while (best->n > 0 && best->ts[best->n - 1] == M) {
+                    uint64_t slot = slot_get(best->v, x->w, best->n - 1);
+                    if (slot != x->null) {
+                        *out = (latest_hit){LK_VALUE, M, slot};
+                        found = true;
+                        break;
+                    }
+                    best->n--;
+                }
+                if (!found) {
+                    /* Advance best to next row (may still be at M in an earlier granule of best!). */
+                    rc = src_next(x, best, series, lo, hi);
+                }
+            }
+            if (rc || found)
+                break;
+            hi = M;
+            continue;
+        }
         lsrc *best = NULL;
         for (size_t i = 0; i < x->ns; i++) {
             lsrc *s = &x->src[i];
@@ -445,6 +508,7 @@ static int search_on_cut(eng *db, const qcut *c, const uint32_t *local, size_t n
             mem_run *runs = nm ? &sruns[si * nm] : NULL;
             if (rc == 0 && out[i].status == 0) {
                 x.type = out[i].type;
+                x.mode = eng_series_mode(db, local[i]);
                 x.w = type_width(x.type);
                 x.null = type_null(x.type);
                 int64_t lim = ends ? ends[i] : end;
@@ -452,12 +516,13 @@ static int search_on_cut(eng *db, const qcut *c, const uint32_t *local, size_t n
                     if (need_lock) {
                         const bool *sorted = &ssorted[si * nm];
                         for (size_t j = 0; rc == 0 && j < x.c.ntails; j++)
-                            rc = mt_finish(&runs[j], x.w, sorted[j]);
+                            rc = mt_finish(&runs[j], x.w, sorted[j], x.mode);
                         if (rc == 0 && x.c.has_active)
-                            rc = mt_finish(&runs[nm - 1], x.w, sorted[nm - 1]);
+                            rc = mt_finish(&runs[nm - 1], x.w, sorted[nm - 1], x.mode);
                     }
                     for (size_t j = 0; rc == 0 && j < nimm; j++)
-                        rc = mt_collect(x.c.ms[j], local[i], x.w, lo[i], lim, x.c.visible, &runs[x.c.ntails + j]);
+                        rc = mt_collect(x.c.ms[j], local[i], x.w, lo[i], lim, x.c.visible, x.mode,
+                                        &runs[x.c.ntails + j]);
                 }
                 if (rc == 0) {
                     latest_hit h;

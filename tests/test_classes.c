@@ -518,8 +518,8 @@ static void test_overlap(int seed)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id, other;
-    OK(tsdb_series(db, "e", &id));
-    OK(tsdb_series(db, "f", &other));
+    OK(tsdb_series_create_ex(db, "e", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
+    OK(tsdb_series_create_ex(db, "f", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &other));
     grid g, h;
     grid_init(&g, id, T0, 60000, 40 * 1440);
     grid_init(&h, other, T0, 30000, 40 * 2880);
@@ -823,10 +823,10 @@ static void test_format(void)
     char buf[512] = {0};
     int fd = open(path, O_RDWR);
     ssize_t n = read(fd, buf, sizeof buf - 1);
-    char *v = strstr(buf, "version=10\n"); /* the current format */
+    char *v = strstr(buf, "version=11\n"); /* the current format */
     CK(n > 0 && v, "META: %s", buf);
     if (v) {
-        v[8] = '0', v[9] = '7'; /* version=10 -> version=07, read as 7 */
+        v[8] = '0', v[9] = '7'; /* version=11 -> version=07, read as 7 */
         CK(pwrite(fd, buf, (size_t)n, 0) == n, "pwrite");
     }
     close(fd);
@@ -844,7 +844,7 @@ static void test_format(void)
     o.merge_threads = 0;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "x", &id));
+    OK(tsdb_series_create_ex(db, "x", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     grid g;
     grid_init(&g, id, T0, 60000, 3 * 1440);
     put(db, &g, 0, g.k, 0, 10000);
@@ -886,7 +886,7 @@ static void test_fresh(void)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "fresh", &id));
+    OK(tsdb_series_create_ex(db, "fresh", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     grid g;
     grid_init(&g, id, 1700000000000 / DAY * DAY, 600000, 2000); /* one row in 10 minutes, 14 days */
     repl(db, &g, 0, 2000, 1); /* the first rows of the series */
@@ -937,7 +937,7 @@ static void test_midplace(int how) /* 0: tsdb_insert_series, 1: tsdb_insert, 2: 
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid s;
-    OK(tsdb_series(db, "s", &s));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     int64_t a8 = MP_T0 + 8000, a12 = MP_T0 + 12000, a24 = MP_T0 + 24000;
     OK(tsdb_test_class_switch(db, s, 2, &a8));
     OK(tsdb_test_class_switch(db, s, 1, &a12));
@@ -1714,7 +1714,7 @@ static tsdb *hc_open(const char *dir, uint32_t grows, tsdb_sid *ids)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     for (int k = 0; ids && k < HC_NS; k++) {
-        OK(tsdb_series_create(db, hcs[k].name, hcs[k].type, NULL, &ids[k]));
+        OK(tsdb_series_create_ex(db, hcs[k].name, hcs[k].type, NULL, TSDB_SERIES_UNIQUE_TS, &ids[k]));
         if (k == HC_SLOW)
             OK(tsdb_set_retention(db, ids[k], 7 * DAY)); /* class 0: at most an eighth of the retention */
     }
@@ -2231,7 +2231,7 @@ static void hc_db_load(hc_db *d, const char *name, int on, int64_t *ts, size_t n
     rm_rf(d->dir);
     hc_set(on);
     d->db = hc_open(d->dir, 0, NULL);
-    OK(tsdb_series_create(d->db, name, TSDB_FLOAT32, NULL, &d->id));
+    OK(tsdb_series_create_ex(d->db, name, TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &d->id));
     d->ts = ts, d->n = n, d->v = malloc(n * sizeof *d->v);
     for (size_t i = 0; i < n; i++)
         d->v[i] = (float)(mix(i) % 4000) * 0.25f;

@@ -309,7 +309,7 @@ static void run(const char *dir, unsigned seed)
     OK(tsdb_open(dir, &o, &db));
     const char *names[NS] = {"f32disjoint", "f32mixed", "f64", "i64", "bool"};
     for (int s = 0; s < NS; s++)
-        OK(tsdb_series_create(db, names[s], types[s], NULL, &ids[s]));
+        OK(tsdb_series_create_ex(db, names[s], types[s], NULL, TSDB_SERIES_UNIQUE_TS, &ids[s]));
     int next_a = 0, ks[64], switches = 0;
     for (int it = 0; it < 900; it++) {
         int s = (int)(rnd() % NS);

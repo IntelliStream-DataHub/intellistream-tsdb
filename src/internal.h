@@ -49,7 +49,7 @@ typedef struct eng eng;
  * and a format-10 database never holds a part that says 9 (format 9 is refused, upgrade comes from 8 only).
  * Databases of older versions are refused: 8 is carried over by `tsdb DIR upgrade` (its parts keep their v8
  * headers, parts_v8=1), 9 (0.10.x) and older by export with the release that wrote them and import here. */
-#define FORMAT_VERSION 10
+#define FORMAT_VERSION 11
 #ifdef TSDB_TEST_BUMP_FORMAT_DISK
 #if !defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE)
 #error "TSDB_TEST_BUMP_FORMAT_DISK must not be enabled in release builds"
@@ -135,26 +135,70 @@ static inline int64_t sat_mul(int64_t a, int64_t b)
  * Values travel through the engine in slots of type_width(type) bytes:
  * float32 bits, uint32 0/1 for bool, uint32 codes for state (4 bytes);
  * float64 bits and int64 (8 bytes). A null is a reserved value per type. */
-#define NTYPES 5
+#define NTYPES 6
 #define NULL_F32 TSDB_NULL_F32_BITS
 #define NULL_F64 TSDB_NULL_F64_BITS
 #define NULL_I64 INT64_MIN
 #define NULL_BOOL 2u
 #define NULL_STATE 0u
 
-static inline size_t type_width(int t) { return t == TSDB_FLOAT64 || t == TSDB_INT64 ? 8 : 4; }
-static inline bool type_valid(int t) { return t >= TSDB_FLOAT32 && t <= TSDB_STATE; }
-static inline bool type_is_int(int t) { return t == TSDB_INT64 || t == TSDB_BOOL || t == TSDB_STATE; }
+static inline size_t type_width(int t) { return t == TSDB_FLOAT64 || t == TSDB_INT64 || t == TSDB_COUNTER ? 8 : 4; }
+static inline bool type_valid(int t) { return t >= TSDB_FLOAT32 && t <= TSDB_COUNTER; }
+static inline bool type_is_int(int t)
+{
+    return t == TSDB_INT64 || t == TSDB_BOOL || t == TSDB_STATE || t == TSDB_COUNTER;
+}
 /* the null of type t as slot bits (zero-extended for 4-byte types) */
 static inline uint64_t type_null(int t)
 {
     switch (t) {
     case TSDB_FLOAT32: return NULL_F32;
     case TSDB_FLOAT64: return NULL_F64;
-    case TSDB_INT64: return (uint64_t)NULL_I64;
+    case TSDB_INT64:
+    case TSDB_COUNTER: return (uint64_t)NULL_I64;
     case TSDB_BOOL: return NULL_BOOL;
     default: return NULL_STATE;
     }
+}
+
+typedef enum ts_mode {
+    TS_MODE_DUP = 0,     /* default: allow duplicate same-ms rows in insertion order */
+    TS_MODE_UNIQUE = 1,  /* TSDB_SERIES_UNIQUE_TS: last-write-wins at same ms */
+    TS_MODE_COUNTER = 2, /* TSDB_COUNTER: coalesce same-ms int64 deltas by summing */
+} ts_mode;
+
+static inline bool series_flags_valid(int type, uint32_t flags)
+{
+    if (flags & ~(uint32_t)TSDB_SERIES_UNIQUE_TS)
+        return false;
+    if (type == TSDB_COUNTER && (flags & TSDB_SERIES_UNIQUE_TS))
+        return false;
+    return true;
+}
+
+static inline ts_mode series_ts_mode(int type, uint32_t flags)
+{
+    if (type == TSDB_COUNTER)
+        return TS_MODE_COUNTER;
+    return (flags & TSDB_SERIES_UNIQUE_TS) ? TS_MODE_UNIQUE : TS_MODE_DUP;
+}
+
+/* Signed 64-bit saturating sum clamped to [INT64_MIN + 1, INT64_MAX] so it never becomes NULL_I64. */
+static inline int64_t counter_add_sat(int64_t a, int64_t b)
+{
+    int64_t r;
+    if (__builtin_add_overflow(a, b, &r))
+        return b > 0 ? INT64_MAX : INT64_MIN + 1;
+    return r == NULL_I64 ? INT64_MIN + 1 : r;
+}
+
+static inline uint64_t counter_slot_add(uint64_t a, uint64_t b)
+{
+    if (a == (uint64_t)NULL_I64)
+        return b;
+    if (b == (uint64_t)NULL_I64)
+        return a;
+    return (uint64_t)counter_add_sat((int64_t)a, (int64_t)b);
 }
 /* slot i of v (width w) as zero-extended bits */
 static inline uint64_t slot_get(const void *v, size_t w, size_t i)
@@ -289,6 +333,7 @@ size_t gorilla_bound(size_t n);
 size_t dd_encode(const int64_t *in, size_t n, uint8_t *out);
 int dd_decode(const uint8_t *in, size_t len, size_t n, int64_t *out);
 int dd_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out);
+int dd_decode_nondec(const uint8_t *in, size_t len, size_t n, int64_t *out);
 size_t gorilla_encode(const uint32_t *in, size_t n, uint8_t *out);
 int gorilla_decode(const uint8_t *in, size_t len, size_t n, uint32_t *out);
 size_t chimp_bound(size_t n);
@@ -311,13 +356,16 @@ size_t tsfor_bound(size_t n);
 size_t ts_grid_encode(const int64_t *ts, size_t n, uint8_t *out);
 int ts_grid_decode(const uint8_t *in, size_t len, size_t n, int64_t *out);
 int ts_grid_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out);
+int ts_grid_decode_nondec(const uint8_t *in, size_t len, size_t n, int64_t *out);
 size_t ts_delta_encode(const int64_t *ts, size_t n, uint8_t *out);
 int ts_delta_decode(const uint8_t *in, size_t len, size_t n, int64_t *out);
 int ts_delta_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out);
+int ts_delta_decode_nondec(const uint8_t *in, size_t len, size_t n, int64_t *out);
 size_t ts_for_bp_bound(size_t n);
 size_t ts_for_bp_encode(const int64_t *ts, size_t n, uint8_t *out);
 int ts_for_bp_decode(const uint8_t *in, size_t len, size_t n, int64_t *out);
 int ts_for_bp_decode_sorted(const uint8_t *in, size_t len, size_t n, int64_t *out);
+int ts_for_bp_decode_nondec(const uint8_t *in, size_t len, size_t n, int64_t *out);
 size_t decimal_bp_bound(size_t n);
 size_t decimal_bp_encode(const float *in, size_t n, uint8_t *out);
 int decimal_bp_decode(const uint8_t *in, size_t len, size_t n, float *out);
@@ -344,6 +392,7 @@ size_t block_encode_ts(codec_ctx *c, int level, const int64_t *ts, size_t n, uin
 size_t block_encode_f32(codec_ctx *c, int level, int value_codec, const float *v, size_t n, uint8_t *out);
 int block_decode_ts(codec_ctx *c, const uint8_t *blk, size_t len, size_t n, int64_t *out);
 int block_decode_ts_sorted(codec_ctx *c, const uint8_t *blk, size_t len, size_t n, int64_t *out);
+int block_decode_ts_nondec(codec_ctx *c, const uint8_t *blk, size_t len, size_t n, int64_t *out);
 int block_decode_f32(codec_ctx *c, const uint8_t *blk, size_t len, size_t n, float *out);
 /* any value type, in slots of type_width(type) (codec_typed.c) */
 size_t block_encode_vals(codec_ctx *c, int level, int value_codec, int type, const void *v, size_t n, uint8_t *out);
@@ -665,7 +714,7 @@ typedef struct granule {
     uint32_t tw_flags;
 } granule;
 _Static_assert(sizeof(granule) == 160, "granule must be 160 bytes");
-enum { GT_FIRST_NULL = 1, GT_LAST_NULL = 2 };
+enum { GT_FIRST_NULL = 1, GT_LAST_NULL = 2, GT_STRICT_TS = 4 };
 /* The time-weighted statistics of a granule's rows (n >= 1, ts strictly increasing). */
 void granule_twa(int type, const int64_t *ts, const void *v, size_t n, struct granule *g);
 /* Granules of at most TWA_SEQ_MAX points add their segments' areas one after another (twa.c, compiled once: the
@@ -985,6 +1034,7 @@ static inline void gx_load(const part *p, uint32_t i, unsigned want, granule *g)
         g->ts_len = (uint32_t)gix_get(x, i, GF_TSLEN);
         g->val_len = (uint32_t)gix_get(x, i, GF_VALLEN);
         g->crc = (uint32_t)gix_get(x, i, GF_CRC);
+        g->tw_flags = (uint32_t)gix_get(x, i, GF_FLAGS);
     }
     if (want & GW_STAT) {
         g->isum_lo = gix_bits(x, i, GF_SUM);
@@ -1254,6 +1304,7 @@ typedef struct series_tab {
     char **names;    /* [cap], inside this allocation (d->names mirrors the newest tab->names for db.c/volumes.c) */
     uint16_t *lens;  /* [cap], name lengths (<= 32767) */
     uint8_t *types;  /* [cap], tsdb_type per id */
+    uint8_t *flags;  /* [cap], per-series creation flags (TSDB_SERIES_*) */
     uint32_t cap;
     uint32_t pad;
 } series_tab;
@@ -1271,6 +1322,7 @@ typedef struct series_dict {
     _Atomic(series_tab *) tab; /* current lock-free snapshot; older snapshots freed by series_close */
     char **names;              /* mirrors tab->names (under lock) for db.c/volumes.c name adoption/retirement */
     uint8_t *types;            /* mirrors tab->types (under lock) */
+    uint8_t *flags;            /* mirrors tab->flags (under lock) */
     size_t cap;
     atomic_uint count;
     series_slot *table; /* open addressing; id1 = id + 1, 0 = empty */
@@ -1288,7 +1340,7 @@ typedef struct series_dict {
     /* a leader's gate (db.c installs it; replica.c jr_dict_series/jr_dict_state): called under append_lock with the
      * id the name will get, after every check and before the record is written (its marker, then the commit point);
      * non-zero refuses the create with nothing written and the id not taken */
-    int (*before_append)(void *arg, uint32_t id, const char *name, size_t len, int type);
+    int (*before_append)(void *arg, uint32_t id, const char *name, size_t len, int type, uint8_t flags);
     void *before_arg;
     bool keep_names;      /* series_close leaves the name strings: tsdb_series_name pointers outlive a retired engine */
     uint32_t keep_prefix; /* series_close leaves [0..keep_prefix): borrowed from or handed to another engine */
@@ -1303,10 +1355,12 @@ int series_cut_tail(series_dict *d); /* a writer's open, once its checks passed:
  * TSDB_ERR_IO (series.c) */
 int tail_confirm(int dirfd, const char *file, const uint8_t *tail, uint64_t off, size_t len);
 void series_close(series_dict *d);
-/* create: make a missing name, of `type` (an existing name of another type is TSDB_ERR_INVALID) */
+/* create: make a missing name, of `type` and `flags` (an existing name of another type/flags is TSDB_ERR_INVALID) */
 int series_get(series_dict *d, const char *name, bool create, int type, uint32_t *id);
+int series_get_ex(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id);
 const char *series_name(series_dict *d, uint32_t id);
-int series_type(series_dict *d, uint32_t id); /* -1 for an unknown id */
+int series_type(series_dict *d, uint32_t id);  /* -1 for an unknown id */
+int series_flags(series_dict *d, uint32_t id); /* -1 for an unknown id, else uint8 flags */
 /* Also the batch's class (cls_uniform's answer, -2 when a series is fresh), from the class bytes of ct. */
 bool series_check(series_dict *d, const uint32_t *series, uint32_t cs, size_t n, int type, struct cls_table *ct,
                   int *ucls);
@@ -1646,8 +1700,9 @@ int mt_add(memtable *m, const uint32_t *series, uint32_t cs, const int64_t *ts, 
 /* only rows with a WAL sequence <= visible; values as slots of width w */
 int mt_copy_raw(const memtable *m, uint32_t id, int64_t start, int64_t end, uint64_t visible, mem_run *out,
                 bool *sorted_out);
-int mt_finish(mem_run *out, size_t w, bool sorted);
-int mt_collect(const memtable *m, uint32_t id, size_t w, int64_t start, int64_t end, uint64_t visible, mem_run *out);
+int mt_finish(mem_run *out, size_t w, bool sorted, ts_mode mode);
+int mt_collect(const memtable *m, uint32_t id, size_t w, int64_t start, int64_t end, uint64_t visible, ts_mode mode,
+               mem_run *out);
 void mem_run_free(mem_run *r);
 void mt_note_fno(memtable *m, uint64_t first, size_t n);
 int mt_flush(struct eng *db);
@@ -1675,11 +1730,13 @@ int mem_insert(struct eng *db, const uint32_t *series, uint32_t cs, const int64_
  *   [u32 nrows][u8 flags][u8 pad (0..3)][u16 rsv=0][u32 cs][u32 uncomp_len][body][zero pad]
  * body (uncompressed): [u32 delta_ids[n] if !SINGLE] [i64 ts0 + (n-1) x (i32|i64) delta_ts] [vals[n * (4|8)]] */
 #define WAL_COL_HDR 16
+#define WAL_COL_SESS_BYTES 24 /* u8 session[16] + u64 seq immediately after WAL_COL_HDR when WAL_COL_SESSION set */
 #define WAL_COL_SINGLE 1u
 #define WAL_COL_VAL4   2u
 #define WAL_COL_TS32   4u
 #define WAL_COL_ZSTD   8u
-#define WAL_COL_FLAGS_MASK (WAL_COL_SINGLE | WAL_COL_VAL4 | WAL_COL_TS32 | WAL_COL_ZSTD)
+#define WAL_COL_SESSION 16u
+#define WAL_COL_FLAGS_MASK (WAL_COL_SINGLE | WAL_COL_VAL4 | WAL_COL_TS32 | WAL_COL_ZSTD | WAL_COL_SESSION)
 #define WAL_COL_MIN_ROWS 256u
 #define WAL_COL_MAX_UNCOMP (32u << 20)
 typedef struct wal_rec {
@@ -1699,8 +1756,13 @@ typedef struct wal_col_rows {
     int64_t *ts;   /* nrows timestamps */
     void *vals;    /* nrows values of width w (4 or 8 bytes) */
     size_t w;      /* 4 or 8 */
+    bool has_session;
+    uint8_t session[16];
+    uint64_t seq;
     void *heap;    /* single backing allocation; release via wal_col_rows_free */
 } wal_col_rows;
+/* Extracts (session, seq) from a validated WAL_KIND_COL payload if WAL_COL_SESSION is set. */
+bool wal_col_session(const uint8_t *payload, size_t payload_len, uint8_t session[16], uint64_t *seq);
 bool wal_col_header_valid(const uint8_t *payload, size_t payload_len, uint32_t *nrows_out);
 int wal_col_decode(const uint8_t *payload, size_t payload_len, void *dctx, wal_col_rows *out);
 void wal_col_rows_free(wal_col_rows *r);
@@ -1742,6 +1804,8 @@ struct jr_staged {
     size_t files_len;
     uint64_t *keys;
     size_t n;
+    uint8_t *sessions; /* optional encoded nsessions x 24 bytes (session[16] + u64 seq) */
+    uint16_t nsessions;
 };
 /* JR_COMMIT's `arg`: the pending parts of the insert, replace or delete (op: enum mk_op of marker.h). */
 struct jr_commit_arg {
@@ -1815,8 +1879,9 @@ int jr_markers(struct eng *db, const mk *m, size_t n, const char *what);
  * for its commit point, which needs none of the caller's locks (ecdigest_leader appends under ret_lock) */
 int jr_markers_append(struct eng *db, const mk *m, size_t n, const char *what, uint64_t *last);
 int jr_markers_wait(struct eng *db, uint64_t last, const char *what);
-int jr_dict_series(void *db, uint32_t id, const char *name, size_t len, int type);
-int jr_dict_state(void *db, uint32_t id, const char *name, size_t len, int type);
+int jr_dict_series(void *db, uint32_t id, const char *name, size_t len, int type, uint8_t flags);
+int jr_dict_state(void *db, uint32_t id, const char *name, size_t len, int type, uint8_t flags);
+int jr_session(struct eng *db, const uint8_t session[16], uint64_t seq);
 /* jr_commit: a leader's JR_COMMIT records the published COMMIT in its RSTATE (replica.c; the other kinds do nothing).
  * jr_precommit: under publish_lock right before the parts_commit of a COMMIT whose marker this thread appended: records
  * the COMMIT as `doing` (position, first block) in RSTATE. leader_rs_drop: after a leader's DROP retired its
@@ -2214,6 +2279,7 @@ struct eng {
 
     _Alignas(64) series_dict series;
     series_dict states;
+    struct sess_tab *sess; /* per-volume bounded HA session-seq deduplication table (src/session.c) */
 
     /* retention (retention.c) */
     pthread_mutex_t ret_lock;
@@ -2807,20 +2873,58 @@ void eng_halt(eng *db);
 int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, struct sched *qs, eng **out,
                void (*check)(const eng *neu, void *arg), void *arg);
 int eng_series(eng *db, const char *name, int type, uint32_t *id);
+int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *id);
 int eng_series_lookup(eng *db, const char *name, uint32_t *id);
 uint32_t eng_series_count(eng *db);
 /* whether part p holds rows or tombstones of a series id >= n (the first such id in *s); db.c */
 bool part_beyond_series(const part *p, uint32_t n, uint32_t *s);
 const char *eng_series_name(eng *db, uint32_t id);
 int eng_series_type(eng *db, uint32_t id);
+int eng_series_flags(eng *db, uint32_t id);
+static inline ts_mode eng_series_mode(eng *db, uint32_t id)
+{
+    int t = eng_series_type(db, id);
+    int f = eng_series_flags(db, id);
+    return series_ts_mode(t, f >= 0 ? (uint32_t)f : 0u);
+}
 int eng_state(eng *db, const char *name, bool create, uint32_t *code);
 /* A replica's clock (replica.c): the newest commit_ms or NOW it applied, from parts at open; never the wall clock. */
 int64_t replica_now_ms(eng *db);
 void replica_now_advance(eng *db, int64_t ms);
 /* Replica only (replica.c): the leader's SERIES and STATE records. The id must be the dictionary's next one or an
- * entry that is there already with this name (and type); anything else is TSDB_ERR_CORRUPT. */
-int eng_series_apply(eng *db, const char *name, size_t len, int type, uint32_t id);
+ * entry that is there already with this name (and type/flags); anything else is TSDB_ERR_CORRUPT. */
+int eng_series_apply(eng *db, const char *name, size_t len, int type, uint8_t flags, uint32_t id);
 int eng_state_apply(eng *db, const char *name, size_t len, uint32_t id);
+
+/* ---- HA per-volume session-seq deduplication (src/session.c) ---- */
+#define TSDB_SESSION_TAB_MAX 4096u
+#define SESS_FILE "SESSIONS"
+typedef struct tsdb_write_idemp {
+    uint8_t session[16];
+    uint64_t seq;
+    uint32_t attempt;
+} tsdb_write_idemp;
+extern __thread const tsdb_write_idemp *cur_write_idemp;
+void tsdb_set_write_idemp(const tsdb_write_idemp *idemp);
+struct sess_tab *sess_tab_new(size_t cap);
+void sess_tab_free(struct sess_tab *st);
+void sess_tab_lock_session(struct sess_tab *st, const uint8_t session[16]);
+void sess_tab_unlock_session(struct sess_tab *st, const uint8_t session[16]);
+bool sess_tab_seen(struct sess_tab *st, const uint8_t session[16], uint64_t seq);
+void sess_tab_record(struct sess_tab *st, const uint8_t session[16], uint64_t seq);
+int sess_tab_pin_reserve(struct sess_tab *st);
+void sess_tab_pin_cancel(struct sess_tab *st);
+void sess_tab_pin(struct sess_tab *st, uint64_t fno);
+void sess_tab_unpin(struct sess_tab *st, uint64_t fno);
+void sess_tab_commit_pin(struct sess_tab *st, uint64_t fno, const uint8_t session[16], uint64_t seq);
+uint64_t sess_tab_min_pin(struct sess_tab *st);
+void sess_tab_wait_pins_below(struct sess_tab *st, uint64_t fno_end);
+void sess_tab_merge(struct sess_tab *dst, struct sess_tab *src);
+int sess_tab_load(struct sess_tab *st, int dirfd);
+int sess_tab_save(struct sess_tab *st, int dirfd, bool fsync);
+int sess_tab_save_eng(struct eng *db, bool fsync);
+int sess_tab_save_to(struct sess_tab *st, int dirfd, const char *name, bool fsync);
+bool sess_tmp_name(const char *name);
 const char *eng_state_name(eng *db, uint32_t code);
 /* v: slots of `type`; every series must be of that type */
 int eng_insert(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *v, size_t n);
@@ -2926,8 +3030,9 @@ void src_init_part(src *c, const part *p, uint32_t gi, uint32_t gj, int type);
 void src_init_mem(src *c, const mem_run *r, uint64_t prio, int type);
 void src_free(src *c);
 typedef int (*slot_fn)(void *ctx, const int64_t *ts, const void *v, size_t n);
-/* Emits the union of the sources in time order, newest row per timestamp. */
-int merge_stream(codec_ctx *cc, src *cur, size_t nc, int64_t start, int64_t end, slot_fn fn, void *ctx);
+/* Emits the union of the sources in time order according to `mode` (DUP: all rows in insertion order,
+ * UNIQUE: newest row per timestamp, COUNTER: sum same-ms int64 deltas). */
+int merge_stream(codec_ctx *cc, src *cur, size_t nc, ts_mode mode, int64_t start, int64_t end, slot_fn fn, void *ctx);
 int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool descending, size_t limit,
                      slot_fn fn, void *ctx);
 /* The newest row of each of n series of one engine, at one cut of it (latest.c; design-latest.md section 5). `ends`

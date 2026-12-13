@@ -857,8 +857,9 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
         const char *name = e->d_name;
         /* Only names the engine writes: a volume may be a directory with the user's own files in it
          * (tsdb_volume_add_dir), and their tmp_notes.txt or retired_old.csv is not ours to delete. */
-        if (part_tmp_name(name) || ec_tmp_name(name) || meta_tmp_name(name) || strcmp(name, FNO_FILE ".tmp") == 0 ||
-            strcmp(name, "MANIFEST.tmp") == 0 || strcmp(name, FEED_FILE ".tmp") == 0 ||
+        if (part_tmp_name(name) || ec_tmp_name(name) || meta_tmp_name(name) || sess_tmp_name(name) ||
+            strcmp(name, FNO_FILE ".tmp") == 0 || strcmp(name, "MANIFEST.tmp") == 0 ||
+            strcmp(name, "SERIES.tmp") == 0 || strcmp(name, FEED_FILE ".tmp") == 0 ||
             strcmp(name, FEEDSLOTS_FILE ".tmp") == 0) { /* an interrupted fno_create, `tsdb upgrade` or feed file */
             if (!read_only)
                 unlinkat(db->dirfd, name, 0);
@@ -1189,6 +1190,17 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         (rc = ret_open(db, ro)) != 0 || (rc = cls_open(db, ro)) != 0 || /* classes before the WAL replay */
         (rc = ecdiverge_open(db)) != 0) /* R8 (D8): a DIVERGED volume is refused from its first request on */
         goto fail;
+    if (!ro) {
+        db->sess = sess_tab_new(TSDB_SESSION_TAB_MAX);
+        if (!db->sess) {
+            rc = TSDB_ERR_NOMEM;
+            goto fail;
+        }
+        if ((rc = sess_tab_load(db->sess, db->dirfd)) != 0)
+            goto fail;
+        if (old_eng && old_eng->sess)
+            sess_tab_merge(db->sess, old_eng->sess);
+    }
     db->series.before_append = jr_dict_series; /* a leader's marker first (jr_markers); nothing without one */
     db->series.before_arg = db;
     db->states.before_append = jr_dict_state;
@@ -1486,6 +1498,10 @@ int eng_close(eng *db)
     if (db->own_sched)
         sched_free(db->sched);
     wal_close(db);
+    if (db->sess) {
+        sess_tab_free(db->sess);
+        db->sess = NULL;
+    }
     for (size_t i = 0; i < db->ntails; i++)
         mt_unref(db->tails[i].m);
     db->ntails = 0;
@@ -1661,15 +1677,15 @@ int eng_failed_msg(eng *db, char *msg, size_t len)
 /* A failed dictionary append may leave a torn record, which ends the file for
  * the next open: nothing may be appended after it. After a failure, existing
  * names are still found. */
-static int dict_get(eng *db, series_dict *d, const char *what, const char *name, bool create, int type,
+static int dict_get(eng *db, series_dict *d, const char *what, const char *name, bool create, int type, uint8_t flags,
                     uint32_t *id)
 {
     if (create && eng_check(db)) {
-        int rc = series_get(d, name, false, type, id);
+        int rc = series_get_ex(d, name, false, type, flags, id);
         return rc == TSDB_ERR_NOTFOUND ? TSDB_ERR_IO : rc;
     }
     errno = 0;
-    int rc = series_get(d, name, create, type, id);
+    int rc = series_get_ex(d, name, create, type, flags, id);
     /* errno 0: refused because an earlier append failed. That creator fails the engine with the real cause; this
      * one knows none, and the first eng_fail names the failure. */
     if (rc == TSDB_ERR_IO && create && !db->opt.read_only && errno != 0)
@@ -1679,8 +1695,8 @@ static int dict_get(eng *db, series_dict *d, const char *what, const char *name,
 
 /* A replica makes names only as its log says (replica.c): the entry with this id is the next one of the dictionary, or
  * one it holds already (a replay after a restart); anything else means its history is not the leader's. */
-static int dict_apply(eng *db, series_dict *d, const char *what, const char *name, size_t len, int type, bool is_state,
-                      uint32_t id)
+static int dict_apply(eng *db, series_dict *d, const char *what, const char *name, size_t len, int type, uint8_t flags,
+                      bool is_state, uint32_t id)
 {
     char *s = malloc(len + 1);
     if (!s)
@@ -1691,12 +1707,13 @@ static int dict_apply(eng *db, series_dict *d, const char *what, const char *nam
     int rc;
     uint32_t count = atomic_load(&d->count);
     if (id < count) {
-        rc = series_get(d, s, false, 0, &have);
-        rc = rc == 0 && (have != id || (!is_state && series_type(d, id) != type)) ? TSDB_ERR_CORRUPT
-             : rc == TSDB_ERR_NOTFOUND                                          ? TSDB_ERR_CORRUPT
-                                                                                : rc;
+        rc = series_get_ex(d, s, false, 0, 0, &have);
+        rc = rc == 0 && (have != id || (!is_state && (series_type(d, id) != type || series_flags(d, id) != flags)))
+                 ? TSDB_ERR_CORRUPT
+             : rc == TSDB_ERR_NOTFOUND ? TSDB_ERR_CORRUPT
+                                       : rc;
     } else if (id == count) {
-        rc = dict_get(db, d, what, s, true, is_state ? 0 : type, &have);
+        rc = dict_get(db, d, what, s, true, is_state ? 0 : type, is_state ? 0 : flags, &have);
         if (rc == 0 && have != id)
             rc = TSDB_ERR_CORRUPT;
     } else {
@@ -1709,35 +1726,43 @@ static int dict_apply(eng *db, series_dict *d, const char *what, const char *nam
     return rc;
 }
 
-int eng_series_apply(eng *db, const char *name, size_t len, int type, uint32_t id)
+int eng_series_apply(eng *db, const char *name, size_t len, int type, uint8_t flags, uint32_t id)
 {
-    return dict_apply(db, &db->series, "append to the series dictionary", name, len, type, false, id);
+    return dict_apply(db, &db->series, "append to the series dictionary", name, len, type, flags, false, id);
 }
 
 int eng_state_apply(eng *db, const char *name, size_t len, uint32_t id)
 {
-    return dict_apply(db, &db->states, "append to the state dictionary", name, len, 0, true, id);
+    return dict_apply(db, &db->states, "append to the state dictionary", name, len, 0, 0, true, id);
 }
 
-int eng_series(eng *db, const char *name, int type, uint32_t *id)
+int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *id)
 {
+    if (!type_valid(type) || !series_flags_valid(type, flags))
+        return TSDB_ERR_INVALID;
     if (db->rp) { /* names are made by the leader's SERIES records */
-        int rc = series_get(&db->series, name, false, type, id);
-        return rc == TSDB_ERR_NOTFOUND ? TSDB_ERR_READONLY : rc == 0 && series_type(&db->series, *id) != type ? TSDB_ERR_INVALID : rc;
+        int rc = series_get_ex(&db->series, name, false, type, flags, id);
+        return rc == TSDB_ERR_NOTFOUND ? TSDB_ERR_READONLY
+               : rc == 0 && (series_type(&db->series, *id) != type || series_flags(&db->series, *id) != flags)
+                   ? TSDB_ERR_INVALID
+                   : rc;
     }
-    return dict_get(db, &db->series, "append to the series dictionary", name, true, type, id);
+    return dict_get(db, &db->series, "append to the series dictionary", name, true, type, flags, id);
 }
+
+int eng_series(eng *db, const char *name, int type, uint32_t *id) { return eng_series_ex(db, name, type, 0, id); }
 int eng_series_lookup(eng *db, const char *name, uint32_t *id) { return series_get(&db->series, name, false, 0, id); }
 uint32_t eng_series_count(eng *db) { return atomic_load(&db->series.count); }
 const char *eng_series_name(eng *db, uint32_t id) { return series_name(&db->series, id); }
 int eng_series_type(eng *db, uint32_t id) { return series_type(&db->series, id); }
+int eng_series_flags(eng *db, uint32_t id) { return series_flags(&db->series, id); }
 
 /* State codes are dictionary ids + 1: code 0 is null. */
 int eng_state(eng *db, const char *name, bool create, uint32_t *code)
 {
     uint32_t id;
     bool refuse = create && db->rp; /* a replica's names come from STATE records */
-    int rc = dict_get(db, &db->states, "append to the state dictionary", name, create && !db->rp, 0, &id);
+    int rc = dict_get(db, &db->states, "append to the state dictionary", name, create && !db->rp, 0, 0, &id);
     if (refuse && rc == TSDB_ERR_NOTFOUND)
         return TSDB_ERR_READONLY;
     if (rc == TSDB_ERR_NOTFOUND && db->opt.read_only) {
@@ -1766,13 +1791,14 @@ const char *eng_state_name(eng *db, uint32_t code)
 /* Small batches go through the WAL into the memtable; large ones become
  * parts directly. A non-empty memtable is flushed first, so its rows get
  * older block numbers than the new part and "last write wins" holds. */
-static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v,
-                      size_t n, int ucls, uint64_t gen)
+static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v,
+                            size_t n, int ucls, uint64_t gen)
 {
-    int rc = eng_check(db);
-    if (rc || n == 0)
-        return rc;
-    if (n < db->opt.wal_max_batch_rows && (!eng_jr(db) || n < atomic_load(&jr_rec_max_rows))) {
+    bool has_idemp = cur_write_idemp && cur_write_idemp->seq && db->sess;
+    bool col_fits = !has_idemp || !db->wal_enabled ||
+                    (n < atomic_load_explicit(&wal_rec_max_rows, memory_order_relaxed) &&
+                     (uint64_t)n * ((series ? 4u : 0u) + 8u + type_width(type)) <= WAL_COL_MAX_UNCOMP);
+    if (n < db->opt.wal_max_batch_rows && (!eng_jr(db) || n < atomic_load(&jr_rec_max_rows)) && col_fits) {
         /* a small batch: one pass that vectorizes costs nothing beside its WAL record (large ones check it in
            the passes the sort makes anyway, insert.c) */
         bool unreachable = false;
@@ -1786,6 +1812,7 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
         return insert_rows_leader_parallel(db, type, series, cs, ts, v, n, ucls, gen);
     /* small writes to these keys wait from here until the parts are published (lw_fence) */
     lw_fence f;
+    int rc;
     if ((rc = lw_fence_rows(&f, series, cs, ts, n)) != 0)
         return rc;
     rc = lw_enter(db, &f) ? leader_unappended(mt_flush(db)) : 0; /* nothing of this insert is appended yet */
@@ -1798,6 +1825,29 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
         return rc;
     }
     return insert_rows(db, type, series, cs, ts, v, n, 0, NULL, true, ucls, &gen, &f);
+}
+
+static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v,
+                      size_t n, int ucls, uint64_t gen)
+{
+    int rc = eng_check(db);
+    if (rc || n == 0)
+        return rc;
+    const tsdb_write_idemp *idemp = (cur_write_idemp && cur_write_idemp->seq && db->sess) ? cur_write_idemp : NULL;
+    if (idemp) {
+        sess_tab_lock_session(db->sess, idemp->session);
+        if (sess_tab_seen(db->sess, idemp->session, idemp->seq)) {
+            sess_tab_unlock_session(db->sess, idemp->session);
+            return 0;
+        }
+    }
+    rc = write_rows_inner(db, type, series, cs, ts, v, n, ucls, gen);
+    if (idemp) {
+        if (rc == 0)
+            sess_tab_record(db->sess, idemp->session, idemp->seq);
+        sess_tab_unlock_session(db->sess, idemp->session);
+    }
+    return rc;
 }
 
 int eng_insert(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *values, size_t n)

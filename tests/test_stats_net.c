@@ -964,7 +964,7 @@ static void test_fake(void)
     printf("  a busy server (two ids a reply), a list that changes between pages, a server of protocol 14\n");
     pthread_t th;
     int lfd;
-    tsdbc *c = fake_connect(&th, &lfd, 15);
+    tsdbc *c = fake_connect(&th, &lfd, TSDB_PROTOCOL_VERSION);
     if (c) {
         enum { N = 2100 };
         static tsdb_sid ids[N];
@@ -998,15 +998,17 @@ static void test_fake(void)
     pthread_join(th, NULL);
     close(lfd);
 
-    c = fake_connect(&th, &lfd, 14);
-    if (c) {
-        tsdb_sid id = TSDB_SID(0, 1);
-        tsdb_series_stat s;
-        tsdbc_tenant_result r;
-        CHECK(tsdbc_series_stats(c, &id, 1, 0, &s) == TSDB_ERR_INVALID);
-        CHECK(tsdbc_tenant_stats(c, NULL, 0, 0, 0, &r) == TSDB_ERR_INVALID);
-        tsdbc_close(c);
-    }
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET};
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    socklen_t sl = sizeof sa;
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(lfd, 1) == 0 &&
+          getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    fake_version = TSDB_PROTOCOL_MIN - 1;
+    fake_others = fake_series_max_n = fake_requests = 0;
+    CHECK(pthread_create(&th, NULL, fake_server, &lfd) == 0);
+    c = NULL;
+    CHECK(tsdbc_connect("127.0.0.1", ntohs(sa.sin_port), &c) == TSDB_ERR_INVALID && !c);
     pthread_join(th, NULL);
     close(lfd);
     CHECK(fake_others == 0); /* nothing but the HELLO went out */

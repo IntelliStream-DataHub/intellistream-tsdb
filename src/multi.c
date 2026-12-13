@@ -95,6 +95,7 @@ static size_t api_width(int type)
         return 1;
     case TSDB_FLOAT64:
     case TSDB_INT64:
+    case TSDB_COUNTER:
         return 8;
     default:
         return 4;

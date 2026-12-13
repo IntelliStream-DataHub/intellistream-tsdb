@@ -204,7 +204,8 @@ typedef enum tsdb_type {
     TSDB_FLOAT64 = 1,
     TSDB_INT64 = 2,
     TSDB_BOOL = 3,
-    TSDB_STATE = 4, /* a code from tsdb_state(); the names live in a per-volume dictionary */
+    TSDB_STATE = 4,   /* a code from tsdb_state(); the names live in a per-volume dictionary */
+    TSDB_COUNTER = 5, /* persistent int64 delta counter; same-ms writes coalesce by summing */
 } tsdb_type;
 
 /* A column of values. `values` points at float, double, int64_t, uint8_t
@@ -238,11 +239,31 @@ typedef struct tsdb_values {
 int tsdb_series(tsdb *db, const char *name, tsdb_sid *id);        /* get or create in the database directory */
 int tsdb_series_at(tsdb *db, const char *name, const char *path, tsdb_sid *id); /* get or create in volume `path` */
 int tsdb_series_lookup(tsdb *db, const char *name, tsdb_sid *id); /* TSDB_ERR_NOTFOUND if missing */
+/* Series creation flags (stored in SERIES metadata, immutable after creation).
+ * By default (flags = 0), a series allows multiple rows at the same millisecond
+ * timestamp, preserved in insertion order. Passing TSDB_SERIES_UNIQUE_TS opts
+ * into unique timestamps per series (last-write-wins). Refused (TSDB_ERR_INVALID)
+ * on TSDB_COUNTER series, which always coalesce same-ms deltas by summing. */
+enum {
+    TSDB_SERIES_UNIQUE_TS = 1u << 0,
+};
+
 /* Get or create a series of `type` in volume `path` (NULL: the database
- * directory). An existing series keeps its type: asking for another one is
- * TSDB_ERR_INVALID. tsdb_series and tsdb_series_at create float32 series. */
+ * directory) with `flags` (0 or TSDB_SERIES_UNIQUE_TS). An existing series
+ * keeps its type and flags: asking for another type or flags is TSDB_ERR_INVALID.
+ * tsdb_series and tsdb_series_at create float32 series with flags = 0;
+ * tsdb_series_create creates a series of `type` with flags = 0. */
 int tsdb_series_create(tsdb *db, const char *name, tsdb_type type, const char *path, tsdb_sid *id);
+int tsdb_series_create_ex(tsdb *db, const char *name, tsdb_type type, const char *path, uint32_t flags, tsdb_sid *id);
 int tsdb_series_type(tsdb *db, tsdb_sid id, tsdb_type *type);
+int tsdb_series_flags(tsdb *db, tsdb_sid id, uint32_t *flags);
+
+/* Fast persistent counter helpers (for TSDB_COUNTER series; TSDB_ERR_INVALID for other types).
+ * Same-millisecond increments coalesce by summing deltas (clamped to [INT64_MIN + 1, INT64_MAX]).
+ * tsdb_counter_total returns the exact clamped sum of deltas in [start, end) (0 if empty). */
+int tsdb_counter_add(tsdb *db, tsdb_sid series, int64_t ts, int64_t delta);
+int tsdb_counter_add_batch(tsdb *db, tsdb_sid series, const int64_t *ts, const int64_t *deltas, size_t n);
+int tsdb_counter_total(tsdb *db, tsdb_sid series, int64_t start, int64_t end, int64_t *total);
 uint64_t tsdb_series_count(tsdb *db); /* in every volume */
 /* The series of volume `volume` (0 for a number beyond the volumes): their ids are TSDB_SID(volume, 0 .. n - 1). */
 uint32_t tsdb_volume_series_count(tsdb *db, uint32_t volume);
@@ -1161,6 +1182,8 @@ size_t tsdb_struct_size(int kind);
  * number they were written for when they load the library and refuse another.
  *
  * History:
+ *   8: v0.12.0: duplicate-by-default timestamps, TSDB_SERIES_UNIQUE_TS, TSDB_COUNTER,
+ *      tsdb_series_create_ex, tsdb_series_flags, tsdb_counter_add/_batch/_total
  *   7: tsdb_latest, tsdb_latest_stats and tsdb_get_latest_stats (design-latest.md; the bindings call them)
  *   6: tenants (tsdb_options.stats_recompute_s, stats_resident_s, tenants, ntenants;
  *      tsdb_volume_stats.stats_tmap_bytes; design-stats.md steps 3-4)
@@ -1168,7 +1191,7 @@ size_t tsdb_struct_size(int kind);
  *   4: statistics (tsdb_options.stats and stats_sweep_mb_s; design-stats.md steps 1-2)
  *   3: tsdb_options.insert_zstd_level (the struct grows by 8)
  *   2: tsdb_options.pin_index (in what was padding) */
-#define TSDB_ABI_VERSION 7
+#define TSDB_ABI_VERSION 8
 int tsdb_abi_version(void);
 
 /* ---- storage domains and their health (docs/ha.md 15.2) ----

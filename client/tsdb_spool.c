@@ -37,6 +37,12 @@
 
 #include "tsdb_spool.h"
 
+/* Internal hidden helpers defined in client/tsdb_client.c for idempotent spool reconnects. */
+extern void tsdbc_spool_random_session(uint8_t out[16]);
+extern int tsdbc_spool_connect(const char *nodes, const tsdbc_options *opts, const uint8_t session[16], tsdbc **out);
+extern void tsdbc_spool_set_seq(tsdbc *c, uint64_t base_seq, uint32_t attempt);
+extern uint64_t tsdbc_spool_get_seq(const tsdbc *c);
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -413,6 +419,7 @@ static size_t value_wire_width(tsdb_type t)
         return 4;
     case TSDB_FLOAT64:
     case TSDB_INT64:
+    case TSDB_COUNTER:
         return 8;
     case TSDB_BOOL:
         return 1;
@@ -422,7 +429,7 @@ static size_t value_wire_width(tsdb_type t)
 
 static bool valid_value_type(uint8_t t)
 {
-    return t <= (uint8_t)TSDB_STATE;
+    return t <= (uint8_t)TSDB_COUNTER;
 }
 
 /* ------------------------------------------------------------------ time-series reshape / unshape */
@@ -528,7 +535,8 @@ static size_t spool_reshape_from_le(size_t n, tsdb_type type, const int64_t *ts,
         o += n * 8u;
         break;
     }
-    case TSDB_INT64: {
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
         uint64_t prev = 0;
         for (size_t i = 0; i < n; i++) {
             uint64_t x = get_u64_le(vals_le + i * 8u);
@@ -608,7 +616,8 @@ static bool spool_unshape_to_le(const uint8_t *in, size_t len, size_t n, tsdb_ty
         }
         break;
     }
-    case TSDB_INT64: {
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
         uint64_t prev = 0;
         for (size_t i = 0; i < n; i++) {
             uint64_t z = 0;
@@ -780,7 +789,8 @@ static void values_to_le(const tsdb_values *values, size_t n, uint8_t *dst)
         }
         break;
     }
-    case TSDB_INT64: {
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
         const int64_t *iv = values->values;
         for (size_t i = 0; i < n; i++)
             put_u64_le(dst + i * 8u, (uint64_t)iv[i]);
@@ -2058,6 +2068,13 @@ static int send_rows_to_conn(tsdbc *conn, sid_cache *cache, const uint8_t *name_
     tsdb_sid sid = TSDB_SID_NONE;
     if (!sid_cache_get(cache, name, name_len, type, path ? path : "", path_len, &sid)) {
         int rc = tsdbc_series_create(conn, name, type, path, &sid);
+        if (rc == TSDB_ERR_INVALID) {
+            /* Existing series may carry flags (e.g. TSDB_SERIES_UNIQUE_TS); accept if type matches. */
+            tsdb_type actual = TSDB_FLOAT32;
+            if (tsdbc_series(conn, name, 0, &sid) == 0 && tsdbc_series_type(conn, sid, &actual) == 0 &&
+                actual == type)
+                rc = 0;
+        }
         if (rc != 0) {
             free(name);
             free(path);
@@ -2090,7 +2107,8 @@ static int send_rows_to_conn(tsdbc *conn, sid_cache *cache, const uint8_t *name_
         }
         break;
     }
-    case TSDB_INT64: {
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
         int64_t *dst = (int64_t *)val_host;
         for (size_t i = 0; i < n; i++)
             dst[i] = (int64_t)get_u64_le(vals_le + i * 8u);
@@ -2456,6 +2474,13 @@ static void *drainer_main(void *arg)
     tsdbc *conn = NULL;
     sid_cache cache = {0};
     peek_frame batch[SPOOL_COALESCE_RECORDS];
+    peek_frame retry_batch[SPOOL_COALESCE_RECORDS];
+    size_t retry_nbatch = 0;
+    uint64_t next_idemp_seq = 0;
+    uint64_t retry_base_seq = 0;
+    uint32_t retry_attempt = 0;
+    uint8_t spool_session[16];
+    tsdbc_spool_random_session(spool_session);
     int backoff_ms = s->initial_backoff_ms;
     uint64_t rng = (uint64_t)mono_ms() ^ (uint64_t)(uintptr_t)s ^ 0x9e3779b97f4a7c15ull;
     if (rng == 0)
@@ -2464,17 +2489,42 @@ static void *drainer_main(void *arg)
     for (;;) {
         size_t nbatch = 0;
         int peek_rc = 0;
+        uint64_t cur_base_seq = next_idemp_seq;
+        uint32_t cur_attempt = 0;
 
         pthread_mutex_lock(&s->mu);
-        while (!s->closed && s->queued_records == 0)
+        while (!s->closed && s->queued_records == 0 && retry_nbatch == 0)
             pthread_cond_wait(&s->drain_cv, &s->mu);
         if (s->closed) {
             pthread_mutex_unlock(&s->mu);
             break;
         }
-        peek_rc = peek_frames_locked(s, batch, &nbatch);
-        if (peek_rc == SPOOL_ERR_LOCAL_CORRUPT)
-            drop_corrupt_head_locked(s);
+        if (retry_nbatch > 0) {
+            if (retry_batch[0].seq <= s->acked_seq || s->queued_records == 0) {
+                /* DropOldest evicted the in-flight batch while sleeping; discard and advance past its seqs. */
+                next_idemp_seq += (uint64_t)retry_nbatch + 64u;
+                free_peek_frames(retry_batch, retry_nbatch);
+                retry_nbatch = 0;
+                retry_attempt = 0;
+            } else {
+                memcpy(batch, retry_batch, retry_nbatch * sizeof *batch);
+                nbatch = retry_nbatch;
+                retry_nbatch = 0;
+                cur_base_seq = retry_base_seq;
+                cur_attempt = retry_attempt;
+            }
+        }
+        if (nbatch == 0) {
+            if (s->queued_records == 0) {
+                pthread_mutex_unlock(&s->mu);
+                continue;
+            }
+            peek_rc = peek_frames_locked(s, batch, &nbatch);
+            if (peek_rc == SPOOL_ERR_LOCAL_CORRUPT)
+                drop_corrupt_head_locked(s);
+            cur_base_seq = next_idemp_seq;
+            cur_attempt = 0;
+        }
         pthread_mutex_unlock(&s->mu);
 
         if (peek_rc != 0 || nbatch == 0) {
@@ -2484,9 +2534,17 @@ static void *drainer_main(void *arg)
         }
 
         if (!conn) {
-            int rc = tsdbc_connect_nodes(s->nodes, &s->conn_opts, &conn);
+            int rc = tsdbc_spool_connect(s->nodes, &s->conn_opts, spool_session, &conn);
             if (rc != 0) {
-                free_peek_frames(batch, nbatch);
+                /* Preserve exact batch and idemp_seq across connect retries if already attempted. */
+                if (cur_attempt > 0) {
+                    memcpy(retry_batch, batch, nbatch * sizeof *batch);
+                    retry_nbatch = nbatch;
+                    retry_base_seq = cur_base_seq;
+                    retry_attempt = cur_attempt;
+                } else {
+                    free_peek_frames(batch, nbatch);
+                }
                 pthread_mutex_lock(&s->mu);
                 s->connected = 0;
                 s->last_error = rc;
@@ -2507,13 +2565,16 @@ static void *drainer_main(void *arg)
             pthread_mutex_unlock(&s->mu);
         }
 
+        tsdbc_spool_set_seq(conn, cur_base_seq, cur_attempt);
+
         if (nbatch == 1 && (batch[0].hdr.flags & SPOOL_FLAG_BATCH)) {
             uint64_t b_drained = 0, b_rejected = 0;
             int perm_err = 0;
             int rc = send_batch_frame(conn, &cache, &batch[0], &b_drained, &b_rejected, &perm_err);
             uint64_t bseq = batch[0].seq;
-            free_peek_frames(batch, nbatch);
             if (rc == 0) {
+                next_idemp_seq = tsdbc_spool_get_seq(conn);
+                free_peek_frames(batch, nbatch);
                 pthread_mutex_lock(&s->mu);
                 s->last_error = perm_err;
                 ack_up_to_locked(s, bseq, false, true, b_drained, b_rejected);
@@ -2522,13 +2583,18 @@ static void *drainer_main(void *arg)
                 continue;
             }
             if (rc == SPOOL_ERR_LOCAL_CORRUPT) {
+                free_peek_frames(batch, nbatch);
                 pthread_mutex_lock(&s->mu);
                 skip_corrupt_frame_locked(s, bseq);
                 pthread_mutex_unlock(&s->mu);
                 continue;
             }
-            /* Transient error: tear down connection, clear SID cache, and reconnect with backoff */
-        tsdbc_close(conn);
+            /* Transient error: keep exact batch + (session, base_seq) for idempotent retry after reconnect. */
+            memcpy(retry_batch, batch, nbatch * sizeof *batch);
+            retry_nbatch = nbatch;
+            retry_base_seq = cur_base_seq;
+            retry_attempt = cur_attempt + 1;
+            tsdbc_close(conn);
             conn = NULL;
             sid_cache_clear(&cache);
             pthread_mutex_lock(&s->mu);
@@ -2543,6 +2609,7 @@ static void *drainer_main(void *arg)
 
         int rc = send_single_frames(conn, &cache, batch, nbatch);
         if (rc == 0) {
+            next_idemp_seq = tsdbc_spool_get_seq(conn);
             uint64_t last_seq = batch[nbatch - 1].seq;
             free_peek_frames(batch, nbatch);
             pthread_mutex_lock(&s->mu);
@@ -2569,9 +2636,14 @@ static void *drainer_main(void *arg)
             }
             /* Replay one by one to isolate offending or corrupt record(s) without losing valid siblings */
             bool broke = false;
+            size_t fail_idx = 0;
+            uint64_t fail_base = next_idemp_seq;
             for (size_t i = 0; i < nbatch; i++) {
+                uint64_t ibase = next_idemp_seq;
+                tsdbc_spool_set_seq(conn, ibase, 0);
                 int irc = send_single_frames(conn, &cache, &batch[i], 1);
                 if (irc == 0) {
+                    next_idemp_seq = tsdbc_spool_get_seq(conn);
                     pthread_mutex_lock(&s->mu);
                     s->last_error = 0;
                     ack_up_to_locked(s, batch[i].seq, false, false, 0, 0);
@@ -2587,15 +2659,31 @@ static void *drainer_main(void *arg)
                     pthread_mutex_unlock(&s->mu);
                 } else {
                     rc = irc;
+                    fail_idx = i;
+                    fail_base = ibase;
                     broke = true;
                     break;
                 }
             }
-            free_peek_frames(batch, nbatch);
-            if (!broke)
+            if (!broke) {
+                free_peek_frames(batch, nbatch);
                 continue;
+            }
+            /* Preserve the failing single frame with its exact idemp seq for retry. */
+            if (fail_idx > 0)
+                free_peek_frames(batch, fail_idx);
+            retry_batch[0] = batch[fail_idx];
+            if (fail_idx + 1 < nbatch)
+                free_peek_frames(batch + fail_idx + 1, nbatch - fail_idx - 1);
+            retry_nbatch = 1;
+            retry_base_seq = fail_base;
+            retry_attempt = 1;
         } else {
-            free_peek_frames(batch, nbatch);
+            /* Transient error: keep exact batch + (session, base_seq) for idempotent retry after reconnect. */
+            memcpy(retry_batch, batch, nbatch * sizeof *batch);
+            retry_nbatch = nbatch;
+            retry_base_seq = cur_base_seq;
+            retry_attempt = cur_attempt + 1;
         }
 
         /* Transient error: tear down connection, clear SID cache, and reconnect with backoff */
@@ -2611,8 +2699,9 @@ static void *drainer_main(void *arg)
         sleep_backoff(s, (int64_t)wait_ms);
     }
 
+    if (retry_nbatch > 0)
+        free_peek_frames(retry_batch, retry_nbatch);
     if (conn) {
-        /* Transient error: tear down connection, clear SID cache, and reconnect with backoff */
         tsdbc_close(conn);
         conn = NULL;
     }

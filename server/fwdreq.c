@@ -31,6 +31,7 @@ void fwdr_env_encode(uint8_t *o, const struct fwdr_env *e)
     p16(o + 28, e->vol);
     p16(o + 30, 0);
     p64(o + 32, e->users_applied);
+    memcpy(o + 40, e->session, 16);
     p32(o + FWDR_ENV, e->id);
     o[FWDR_ENV + 4] = e->op;
 }
@@ -44,6 +45,7 @@ int fwdr_env_decode(const uint8_t *p, size_t n, struct fwdr_env *e)
                            .vol = g16(p + 28), .users_applied = g64(p + 32), .id = g32(p + FWDR_ENV),
                            .op = p[FWDR_ENV + 4], .payload = p + FWDR_ENV + FWDR_INNER,
                            .len = n - FWDR_ENV - FWDR_INNER};
+    memcpy(e->session, p + 40, 16);
     return e->hops == 0 ? -1 : 0;
 }
 

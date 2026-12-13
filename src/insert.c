@@ -216,9 +216,15 @@ int part_list_push(part_list *l, part *p)
     return 0;
 }
 
-/* Adds one series run to w, keeping only the last row of equal timestamps. */
-static int add_run_unique(part_writer *w, uint32_t s, int type, const int64_t *ts, const uint8_t *v, size_t n)
+/* Adds one series run to w according to its timestamp mode:
+ * - TS_MODE_DUP: keep all duplicate timestamps in insertion order;
+ * - TS_MODE_UNIQUE: keep only the last row of equal timestamps;
+ * - TS_MODE_COUNTER: coalesce equal timestamps by saturating int64 delta sum. */
+static int add_run_mode(part_writer *w, uint32_t s, int type, const int64_t *ts, const uint8_t *v, size_t n)
 {
+    int mode = eng_series_mode(w->db, s);
+    if (mode == TS_MODE_DUP)
+        return pw_add(w, s, type, ts, v, n);
     size_t dup = 1, wd = type_width(type);
     while (dup < n && ts[dup] != ts[dup - 1])
         dup++;
@@ -229,12 +235,26 @@ static int add_run_unique(part_writer *w, uint32_t s, int type, const int64_t *t
     if (!t2 || !v2)
         return TSDB_ERR_NOMEM;
     size_t o = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (o && t2[o - 1] == ts[i])
-            o--;
-        t2[o] = ts[i];
-        memcpy(v2 + o * wd, v + i * wd, wd);
-        o++;
+    if (mode == TS_MODE_COUNTER) {
+        int64_t *iv2 = (int64_t *)v2;
+        const int64_t *iv = (const int64_t *)v;
+        for (size_t i = 0; i < n; i++) {
+            if (o && t2[o - 1] == ts[i]) {
+                iv2[o - 1] = counter_slot_add(iv2[o - 1], iv[i]);
+            } else {
+                t2[o] = ts[i];
+                iv2[o] = iv[i];
+                o++;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            if (o && t2[o - 1] == ts[i])
+                o--;
+            t2[o] = ts[i];
+            memcpy(v2 + o * wd, v + i * wd, wd);
+            o++;
+        }
     }
     return pw_add(w, s, type, t2, v2, o);
 }
@@ -304,7 +324,7 @@ static int write_sorted(const pctx *x, int type, const uint32_t *series, uint32_
                     m++;
             else
                 m = j;
-            rc = add_run_unique(&w, s, type, ts + k, (const uint8_t *)v + k * wd, m - k);
+            rc = add_run_mode(&w, s, type, ts + k, (const uint8_t *)v + k * wd, m - k);
             k = m;
         }
         if (rc) {
@@ -699,6 +719,9 @@ struct jr_p2_job {
     size_t n;
     struct jr_staged *staged;
     uint64_t snap_gen;
+    bool has_idemp;
+    uint8_t session[16];
+    uint64_t seq;
     int rc;
     bool done;
     bool retry;
@@ -762,7 +785,7 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
 
     /* Separate jobs whose class generation stayed valid from any rare class-switch retries. */
     struct jr_p2_job *good[P2_MAX_JOBS];
-    size_t ng = 0, good_parts = 0, good_files_len = 0, good_keys = 0;
+    size_t ng = 0, good_parts = 0, good_files_len = 0, good_keys = 0, good_sess = 0;
     for (size_t i = 0; i < nj; i++) {
         if (rc == 0 && db->cls_on && jobs[i]->snap_gen != cur_gen) {
             jobs[i]->retry = true;
@@ -770,6 +793,8 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
         }
         good[ng++] = jobs[i];
         good_parts += jobs[i]->n;
+        if (jobs[i]->has_idemp)
+            good_sess++;
         if (jobs[i]->staged) {
             good_files_len += jobs[i]->staged->files_len;
             good_keys += jobs[i]->staged->n;
@@ -785,20 +810,38 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
         if (!all_ps) {
             rc = TSDB_ERR_NOMEM;
         } else if (ng == 1) {
-            /* Single-job fast path: zero allocation / copy. */
+            /* Single-job fast path: zero file/key copy; attach job's own idemp (baton may run on another thread). */
             memcpy(all_ps, good[0]->ps, good_parts * sizeof *all_ps);
-            rc = parts_publish_ex(db, all_ps, good_parts,
-                                  good[0]->staged && good[0]->staged->files ? good[0]->staged : NULL, false);
-            published = (rc == 0);
+            struct jr_staged *st0 = good[0]->staged && good[0]->staged->files ? good[0]->staged : NULL;
+            if (st0 && good[0]->has_idemp) {
+                uint8_t *sb = malloc(24);
+                if (!sb) {
+                    rc = TSDB_ERR_NOMEM;
+                } else {
+                    memcpy(sb, good[0]->session, 16);
+                    memcpy(sb + 16, &good[0]->seq, 8);
+                    st0->sessions = sb;
+                    st0->nsessions = 1;
+                }
+            }
+            if (rc == 0) {
+                const tsdb_write_idemp *saved_idemp = cur_write_idemp;
+                cur_write_idemp = NULL; /* idemp is carried explicitly in st0->sessions */
+                rc = parts_publish_ex(db, all_ps, good_parts, st0, false);
+                cur_write_idemp = saved_idemp;
+                published = (rc == 0);
+            }
         } else {
             uint8_t *files = malloc(good_files_len ? good_files_len : 1);
             uint64_t *keys = calloc(good_parts, sizeof *keys);
-            if (!files || !keys) {
+            uint8_t *sessions = good_sess ? malloc(good_sess * 24) : NULL;
+            if (!files || !keys || (good_sess && !sessions)) {
                 free(files);
                 free(keys);
+                free(sessions);
                 rc = TSDB_ERR_NOMEM;
             } else {
-                size_t po = 0, fo = 0, ko = 0;
+                size_t po = 0, fo = 0, ko = 0, so = 0;
                 for (size_t i = 0; i < ng; i++) {
                     memcpy(all_ps + po, good[i]->ps, good[i]->n * sizeof *all_ps);
                     po += good[i]->n;
@@ -811,6 +854,11 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
                         memcpy(keys + ko, st->keys, st->n * sizeof *keys);
                         ko += st->n;
                     }
+                    if (good[i]->has_idemp) {
+                        memcpy(sessions + so * 24, good[i]->session, 16);
+                        memcpy(sessions + so * 24 + 16, &good[i]->seq, 8);
+                        so++;
+                    }
                 }
                 /* Transfer ownership from per-job staged structs to `combined` before committing. */
                 for (size_t i = 0; i < ng; i++) {
@@ -818,6 +866,7 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
                     if (st) {
                         free(st->files);
                         free(st->keys);
+                        free(st->sessions);
                         memset(st, 0, sizeof *st);
                     }
                 }
@@ -825,7 +874,12 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
                 combined.files_len = fo;
                 combined.keys = keys;
                 combined.n = ko;
+                combined.sessions = sessions;
+                combined.nsessions = (uint16_t)so;
+                const tsdb_write_idemp *saved_idemp = cur_write_idemp;
+                cur_write_idemp = NULL; /* sessions are carried explicitly in combined.sessions */
                 rc = parts_publish_ex(db, all_ps, good_parts, &combined, false);
+                cur_write_idemp = saved_idemp;
                 published = (rc == 0);
             }
         }
@@ -917,6 +971,11 @@ int insert_rows_leader_parallel(eng *db, int type, const uint32_t *series, uint3
         job.n = mine.n;
         job.staged = &staged;
         job.snap_gen = snap_gen;
+        if (cur_write_idemp && cur_write_idemp->seq) {
+            job.has_idemp = true;
+            memcpy(job.session, cur_write_idemp->session, 16);
+            job.seq = cur_write_idemp->seq;
+        }
         pthread_cond_init(&job.cv, NULL);
 
         bool lead = false;

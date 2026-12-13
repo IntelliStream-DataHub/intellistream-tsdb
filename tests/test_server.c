@@ -941,8 +941,8 @@ static void test_nan(tsdbc *c)
                                    0x7fc01000u, 0x7fc01002u, 0xffffffffu, 0x7fc0deadu};
     uint64_t x = 0x2545f4914f6cdd1dull;
     tsdb_sid ids[2];
-    OK(tsdbc_series_create(c, "nan.f32", TSDB_FLOAT32, NULL, &ids[0]));
-    OK(tsdbc_series_create(c, "nan.f64", TSDB_FLOAT64, NULL, &ids[1]));
+    OK(tsdbc_series_create_ex(c, "nan.f32", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &ids[0]));
+    OK(tsdbc_series_create_ex(c, "nan.f64", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &ids[1]));
     static uint64_t ref[2][NN];
     int64_t *ts = malloc(NN * sizeof *ts);
     uint64_t *v = malloc(NN * 8);
@@ -1983,7 +1983,7 @@ static void skn_run(skn *x, int k, sk_val *st)
     for (uint32_t s = 0; s < c->nseries; s++) {
         char name[64];
         snprintf(name, sizeof name, "same%d.%u", k, s);
-        OK(tsdbc_series_create(cn, name, (tsdb_type)c->type, NULL, &x->ids[s]));
+        OK(tsdbc_series_create_ex(cn, name, (tsdb_type)c->type, NULL, TSDB_SERIES_UNIQUE_TS, &x->ids[s]));
     }
     tsdbc_close(cn);
     enum { READERS = 3 };
@@ -2607,7 +2607,7 @@ static void test_fence_workers(const char *dir)
     OK(tsdbc_connect("127.0.0.1", port, &l));
     OK(tsdbc_connect("127.0.0.1", port, &q));
     tsdb_sid a, b;
-    OK(tsdbc_series(l, "fence_a", 1, &a));
+    OK(tsdbc_series_create_ex(l, "fence_a", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &a));
     OK(tsdbc_series(l, "fence_b", 1, &b));
     int64_t tb = T0;
     float one = 1;
@@ -4044,22 +4044,21 @@ static void test_latest_remote(tsdbc *c)
         free(hi);
     }
 
-    /* version rules: a client at the floor (12) is still welcome (it hears 12 back, as every older client does) */
+    /* version rules: a client at the floor (TSDB_PROTOCOL_MIN) is still welcome (it hears its own back) */
     {
         int fd = raw_connect();
-        uint32_t v12 = 12, rid, got = 0;
+        uint32_t vmin = TSDB_PROTOCOL_MIN, rid, got = 0;
         uint8_t rest[64];
         size_t nrest;
-        raw_send(fd, 60, TSDB_OP_HELLO, &v12, 4);
+        raw_send(fd, 60, TSDB_OP_HELLO, &vmin, 4);
         CHECK(raw_reply(fd, &rid, rest, sizeof rest, &nrest) == 0 && rid == 60);
         memcpy(&got, rest, 4);
-        CHECK(got == 12 && TSDB_PROTOCOL_VERSION >= 14 && TSDB_PROTOCOL_MIN == 12); /* an older client hears its own */
+        CHECK(got == TSDB_PROTOCOL_MIN && TSDB_PROTOCOL_VERSION >= 16 && TSDB_PROTOCOL_MIN == 16);
         close(fd);
     }
 }
 
-/* A server of protocol 13 (the floor is 12, so a client connects): tsdbc_latest and tsdbc_latest_by_name fail with
- * INVALID and send nothing but the HELLO. */
+/* A server below TSDB_PROTOCOL_MIN is refused at connect with INVALID without sending anything else. */
 static void test_latest_old_server(void)
 {
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -4068,20 +4067,12 @@ static void test_latest_old_server(void)
     socklen_t sl = sizeof sa;
     CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(lfd, 1) == 0 &&
           getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
-    fake_version = 13;
+    fake_version = TSDB_PROTOCOL_MIN - 1;
     fake_others = 0;
     pthread_t th;
     CHECK(pthread_create(&th, NULL, fake_server, &lfd) == 0);
     tsdbc *c = NULL;
-    CHECK(tsdbc_connect("127.0.0.1", ntohs(sa.sin_port), &c) == 0 && c);
-    if (c) {
-        tsdb_sid id = TSDB_SID(0, 0);
-        tsdb_latest_result r;
-        const char *name = "x";
-        CHECK(tsdbc_latest(c, &id, 1, NULL, &r) == TSDB_ERR_INVALID);
-        CHECK(tsdbc_latest_by_name(c, &name, 1, NULL, &r) == TSDB_ERR_INVALID);
-        tsdbc_close(c);
-    }
+    CHECK(tsdbc_connect("127.0.0.1", ntohs(sa.sin_port), &c) == TSDB_ERR_INVALID && !c);
     pthread_join(th, NULL);
     close(lfd);
     CHECK(fake_others == 0);
@@ -4146,7 +4137,7 @@ static void *lookup_server(void *arg)
         uint32_t rlen = 0;
         int32_t st = 0;
         if (h[8] == TSDB_OP_HELLO) {
-            uint32_t v = 14;
+            uint32_t v = TSDB_PROTOCOL_VERSION;
             rlen = 17;
             memcpy(r + 13, &v, 4);
         } else if (h[8] == TSDB_OP_SERIES) {
@@ -4832,8 +4823,8 @@ int main(int argc, char **argv)
     tsdbc *c;
     OK(tsdbc_connect("127.0.0.1", port, &c));
     tsdb_sid a, b, again;
-    OK(tsdbc_series(c, "tank.level_bar", 1, &a));
-    OK(tsdbc_series(c, "pump.flow_m3h", 1, &b));
+    OK(tsdbc_series_create_ex(c, "tank.level_bar", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &a));
+    OK(tsdbc_series_create_ex(c, "pump.flow_m3h", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &b));
     OK(tsdbc_series(c, "tank.level_bar", 0, &again));
     CHECK(again == a && a != b);
     CHECK(tsdbc_series(c, "missing", 0, &again) == TSDB_ERR_NOTFOUND);

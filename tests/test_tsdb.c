@@ -774,7 +774,7 @@ static void test_db(const char *dir)
     char name[32];
     for (int i = 0; i < NS; i++) {
         snprintf(name, sizeof name, "sensor.%d", i);
-        OK(tsdb_series(db, name, &ids[i]));
+        OK(tsdb_series_create_ex(db, name, TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &ids[i]));
         CHECK(ids[i] == TSDB_SID(0, i));
     }
     tsdb_sid again;
@@ -937,7 +937,7 @@ static void test_replace(const char *dir)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "tank.level", &id));
+    OK(tsdb_series_create_ex(db, "tank.level", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     ref r = {0};
     const int64_t t0 = 1700000000000;
     /* the same timestamps written over and over, through every path */
@@ -1009,7 +1009,7 @@ static void test_wal(const char *dir)
         if (pid == 0) {
             tsdb *db;
             tsdb_sid id;
-            if (tsdb_open(dir, &o, &db) || tsdb_series(db, "pipe.flow", &id))
+            if (tsdb_open(dir, &o, &db) || tsdb_series_create_ex(db, "pipe.flow", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id))
                 _exit(1);
             for (int i = 0; i < 2000; i++)
                 if (tsdb_append(db, id, t0 + i * 100, (float)i * 0.5f))
@@ -1053,7 +1053,7 @@ static void test_wal(const char *dir)
     tsdb *db;
     tsdb_sid id;
     OK(tsdb_open(dir, &o, &db));
-    OK(tsdb_series(db, "pipe.pressure", &id));
+    OK(tsdb_series_create_ex(db, "pipe.pressure", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     int64_t t = t0;
     float v = 1.0f;
     OK(tsdb_append(db, id, t, v));
@@ -1206,7 +1206,7 @@ static void test_flush_visibility(const char *dir)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     const int64_t t = 1700000000000;
     OK(tsdb_append(db, id, t, 1.0f));
     /* Segment creation + dir fsync run before the flush takes the WAL writer role,
@@ -1305,7 +1305,7 @@ static void wal_precreate_child(const char *dir, int mode, const char *mark)
     if (mode & 1)
         OK(eng_feed_enable(tsdb_test_engine(db, 0), NULL));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     const int64_t t0 = 1700000000000LL;
     for (int i = 0; i < 5; i++)
         OK(tsdb_append(db, id, t0 + i * 1000, (float)(i + 1)));
@@ -1417,7 +1417,7 @@ static void test_wal_precreate_power(const char *base)
     tsdb *db = NULL;
     OK(tsdb_open(fdir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     const int64_t t0 = 1700000000000LL;
     for (int i = 0; i < 3; i++)
         OK(tsdb_append(db, id, t0 + i * 1000, (float)(i + 1)));
@@ -1499,7 +1499,7 @@ static void test_publish_then_merge(const char *dir)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     const int64_t t = 1700002800000; /* partitions of an hour: p0 and p1 = p0 + 1 */
     const int64_t p0 = t / 3600000;
     pins one = {db, t, false}, both = {db, t, true};
@@ -1895,7 +1895,7 @@ static void sk_run(const char *base, const sk_cfg *c, int wal_sync_ms, bool cras
         for (uint32_t s = 0; s < c->nseries; s++) {
             char name[64];
             snprintf(name, sizeof name, "same.%u", s);
-            OK(tsdb_series_create(x->db, name, (tsdb_type)c->type, NULL, &x->ids[s]));
+            OK(tsdb_series_create_ex(x->db, name, (tsdb_type)c->type, NULL, TSDB_SERIES_UNIQUE_TS, &x->ids[s]));
         }
         if (!crash) {
             tsdb_options fo = o;
@@ -2101,7 +2101,7 @@ static void test_idle_merge(const char *base)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     /* two parts of the same size whose rows interleave in time: the merge
      * heuristics leave a pair like this for about an hour */
     enum { B = 1000 };
@@ -2552,7 +2552,7 @@ static void test_solo_after_retention(const char *base)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     enum { N = 1000 };
     int64_t ts[N];
     float v[N];
@@ -2697,7 +2697,7 @@ static void drop_then_crash(const char *base, bool retention, bool straddle)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     /* The rows are 100 s long and the partitions an hour (test_opts): where they lie against an hour edge is chosen,
@@ -2832,7 +2832,7 @@ static void drop_vs_merge(const char *base, int point, int lifetime)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     const int64_t t0 = 1700000000000LL;
     two_parts_one_partition(db, id, t0);
     CHECK(rows_in(db, id) == 2000);
@@ -2886,7 +2886,7 @@ static void drop_vs_merge_child(const char *dir, int point, int lifetime, const 
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     const int64_t t0 = 1700000000000LL;
     two_parts_one_partition(db, id, t0);
     atomic_store(&mh_state, 0);
@@ -2953,7 +2953,7 @@ static void drop_vs_merge_power(const char *base, int point, int lifetime)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     CHECK(rows_in(db, id) == 0); /* after the power loss */
     OK(tsdb_close(db));
     rm_rf(top);
@@ -2983,7 +2983,7 @@ static void retention_vs_merge(const char *base)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     const int64_t t0 = (int64_t)now.tv_sec * 1000 - 600000;
@@ -3180,7 +3180,7 @@ static void drop_blocks_new_merges(const char *base)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     const int64_t t0 = 1700000000000LL;
     two_parts_one_partition(db, id, t0);
     atomic_store(&dm_started, 0);
@@ -3322,7 +3322,7 @@ static void test_volume_stats(const char *base)
     OK(tsdb_get_volume_stats(db, 0, &vs));
     CHECK(vs.rows == 0 && vs.parts == 0 && vs.wal_bytes == 0 && vs.failed == 0 && vs.follow_refresh_age_ms == 0);
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     enum { N = 2000 };
     int64_t ts[N];
     float v[N];
@@ -3381,7 +3381,7 @@ static void test_merging_parts(const char *base)
     tsdb *db;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid id;
-    OK(tsdb_series(db, "s", &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     enum { PARTS = 8, N = 100000 };
     int64_t *ts = malloc(N * sizeof *ts);
     float *v = malloc(N * sizeof *v);
@@ -3709,7 +3709,7 @@ static void test_query_fastpaths(const char *base)
     tsdb *db = NULL;
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid s1, s2;
-    OK(tsdb_series(db, "fanin", &s1));
+    OK(tsdb_series_create_ex(db, "fanin", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &s1));
     OK(tsdb_series(db, "disjoint", &s2));
 
     /* P-32: empty raw query and memtable-only raw query must not acquire a codec_ctx */

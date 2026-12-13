@@ -238,6 +238,7 @@ static int dyn_collect_cb(void *ctx, const int64_t *ts, const tsdb_values *v, si
             c->f64[k] = ((const double *)v->values)[i];
             break;
         case TSDB_INT64:
+        case TSDB_COUNTER:
             c->i64[k] = ((const int64_t *)v->values)[i];
             break;
         case TSDB_BOOL:
@@ -288,6 +289,7 @@ static int collect_cb(void *ctx, const int64_t *ts, const tsdb_values *v, size_t
             c->f64[k] = ((const double *)v->values)[i];
             break;
         case TSDB_INT64:
+        case TSDB_COUNTER:
             c->i64[k] = ((const int64_t *)v->values)[i];
             break;
         case TSDB_BOOL:
@@ -320,6 +322,13 @@ static void test_online_all_types_and_nulls(const char *root)
     srv s;
     srv_start(&s, dbdir);
     snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+    {
+        tsdbc *pre = NULL;
+        tsdb_sid pre_id = 0;
+        OK(connect_local(s.port, &pre));
+        OK(tsdbc_series_create_ex(pre, "s.f32", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+        tsdbc_close(pre);
+    }
 
     tsdbc_spool_options o;
     tsdbc_spool_options_init(&o);
@@ -891,6 +900,17 @@ static void test_multithreaded_writers(const char *root)
     srv s;
     srv_start(&s, dbdir);
     snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+    {
+        tsdbc *pre = NULL;
+        OK(connect_local(s.port, &pre));
+        for (int i = 0; i < 4; i++) {
+            char name[32];
+            tsdb_sid pre_id = 0;
+            snprintf(name, sizeof name, "mt.s%d", i);
+            OK(tsdbc_series_create_ex(pre, name, TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+        }
+        tsdbc_close(pre);
+    }
 
     tsdbc_spool_options o;
     tsdbc_spool_options_init(&o);
@@ -1306,6 +1326,13 @@ static void test_compressed_policies_and_rotation(const char *root)
         srv s;
         srv_start(&s, dbdir);
         snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        {
+            tsdbc *pre = NULL;
+            tsdb_sid pre_id = 0;
+            OK(connect_local(s.port, &pre));
+            OK(tsdbc_series_create_ex(pre, "lww.path", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+            tsdbc_close(pre);
+        }
         o.initial_backoff_ms = 20;
         o.max_backoff_ms = 80;
         OK(tsdbc_spool_open(addr, &o, &sp));
@@ -1360,6 +1387,13 @@ static void test_compressed_policies_and_rotation(const char *root)
         srv s;
         srv_start(&s, dbdir);
         snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        {
+            tsdbc *pre = NULL;
+            tsdb_sid pre_id = 0;
+            OK(connect_local(s.port, &pre));
+            OK(tsdbc_series_create_ex(pre, "lww.path", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+            tsdbc_close(pre);
+        }
         o.initial_backoff_ms = 20;
         o.max_backoff_ms = 80;
         OK(tsdbc_spool_open(addr, &o, &sp));
@@ -1481,6 +1515,13 @@ static void test_compressed_policies_and_rotation(const char *root)
         srv s;
         srv_start(&s, dbdir);
         snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        {
+            tsdbc *pre = NULL;
+            tsdb_sid pre_id = 0;
+            OK(connect_local(s.port, &pre));
+            OK(tsdbc_series_create_ex(pre, "lww.path", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+            tsdbc_close(pre);
+        }
         o.initial_backoff_ms = 20;
         o.max_backoff_ms = 80;
         OK(tsdbc_spool_open(addr, &o, &sp));
@@ -1569,7 +1610,7 @@ static void *stub_corrupt_fn(void *arg)
                 put_u32_le_t(rep + 4, rid);
                 rep[8] = TSDB_OP_REPLY;
                 put_u32_le_t(rep + 9, 0);   /* status = 0 */
-                put_u32_le_t(rep + 13, 12); /* version 12 */
+                put_u32_le_t(rep + 13, TSDB_PROTOCOL_VERSION); /* version 12 */
                 put_u32_le_t(rep + 17, 0);  /* flags=0, nmech=0 */
                 rlen = 21;
             } else if (op == TSDB_OP_SERIES_CREATE || op == TSDB_OP_SERIES) {
@@ -1767,7 +1808,7 @@ static void *stub_pause_fn(void *arg)
                 put_u32_le_t(rep + 4, rid);
                 rep[8] = TSDB_OP_REPLY;
                 put_u32_le_t(rep + 9, 0);
-                put_u32_le_t(rep + 13, 12);
+                put_u32_le_t(rep + 13, TSDB_PROTOCOL_VERSION);
                 put_u32_le_t(rep + 17, 0);
                 rlen = 21;
             } else if (op == TSDB_OP_SERIES_CREATE || op == TSDB_OP_SERIES) {
@@ -1846,6 +1887,13 @@ static void test_corrupt_compressed_payload_valid_crc(const char *root)
         srv s;
         srv_start(&s, dbdir);
         snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        {
+            tsdbc *pre = NULL;
+            tsdb_sid pre_id = 0;
+            OK(connect_local(s.port, &pre));
+            OK(tsdbc_series_create_ex(pre, "lww.path", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+            tsdbc_close(pre);
+        }
         o.initial_backoff_ms = 20;
         o.max_backoff_ms = 80;
         OK(tsdbc_spool_open(addr, &o, &sp));
@@ -1918,6 +1966,13 @@ static void test_corrupt_compressed_payload_valid_crc(const char *root)
         srv s;
         srv_start(&s, dbdir);
         snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        {
+            tsdbc *pre = NULL;
+            tsdb_sid pre_id = 0;
+            OK(connect_local(s.port, &pre));
+            OK(tsdbc_series_create_ex(pre, "lww.path", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+            tsdbc_close(pre);
+        }
         o.initial_backoff_ms = 20;
         o.max_backoff_ms = 80;
         OK(tsdbc_spool_open(addr, &o, &sp));
@@ -2181,6 +2236,13 @@ static void test_batch_mixed_valid_and_rejected_and_cursor_recovery(const char *
         srv s;
         srv_start(&s, dbdir);
         snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        {
+            tsdbc *pre = NULL;
+            tsdb_sid pre_id = 0;
+            OK(connect_local(s.port, &pre));
+            OK(tsdbc_series_create_ex(pre, "lww.path", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+            tsdbc_close(pre);
+        }
         o.initial_backoff_ms = 20;
         o.max_backoff_ms = 80;
         OK(tsdbc_spool_open(addr, &o, &sp));
@@ -2242,6 +2304,13 @@ static void test_batch_mixed_valid_and_rejected_and_cursor_recovery(const char *
         srv s;
         srv_start(&s, dbdir);
         snprintf(addr, sizeof addr, "127.0.0.1:%d", s.port);
+        {
+            tsdbc *pre = NULL;
+            tsdb_sid pre_id = 0;
+            OK(connect_local(s.port, &pre));
+            OK(tsdbc_series_create_ex(pre, "lww.path", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+            tsdbc_close(pre);
+        }
         o.initial_backoff_ms = 20;
         o.max_backoff_ms = 80;
         OK(tsdbc_spool_open(addr, &o, &sp));
@@ -2317,6 +2386,202 @@ static void test_close_reopen_under_concurrent_spawn(const char *root)
     printf("PASS: test_close_reopen_under_concurrent_spawn\n");
 }
 
+/* Proxy that forwards frames to real tsdbd, lets the first N INSERT_VALUES frames
+ * execute on tsdbd AND reads tsdbd's OK reply, then closes the client socket WITHOUT
+ * forwarding the OK reply so the spool sees a lost ACK and reconnects on a fresh TCP
+ * socket. With spool session-seq preservation, the retry must be deduplicated cleanly. */
+typedef struct drop_ack_proxy {
+    int lfd;
+    int srv_port;
+    _Atomic int64_t drops_left;
+    _Atomic int64_t dropped;
+    _Atomic int64_t stop;
+} drop_ack_proxy;
+
+static bool proxy_read_all(int fd, void *buf, size_t n)
+{
+    uint8_t *p = buf;
+    while (n > 0) {
+        ssize_t r = read(fd, p, n);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR)
+                continue;
+            return false;
+        }
+        p += r;
+        n -= (size_t)r;
+    }
+    return true;
+}
+
+static bool proxy_write_all(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR)
+                continue;
+            return false;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+static void *drop_ack_proxy_main(void *arg)
+{
+    drop_ack_proxy *px = arg;
+    while (!atomic_load(&px->stop)) {
+        fd_set rf;
+        FD_ZERO(&rf);
+        FD_SET(px->lfd, &rf);
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+        if (select(px->lfd + 1, &rf, NULL, NULL, &tv) <= 0)
+            continue;
+        int cfd = accept(px->lfd, NULL, NULL);
+        if (cfd < 0)
+            continue;
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)px->srv_port)};
+        inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+            if (sfd >= 0)
+                close(sfd);
+            close(cfd);
+            continue;
+        }
+        for (;;) {
+            uint8_t hdr[9];
+            if (!proxy_read_all(cfd, hdr, 9))
+                break;
+            uint32_t flen = 0;
+            memcpy(&flen, hdr, 4);
+            if (flen < 5 || flen > (16u << 20))
+                break;
+            size_t blen = flen - 5;
+            uint8_t op = hdr[8];
+            uint8_t *body = blen ? malloc(blen) : NULL;
+            if ((blen && !body) || (blen && !proxy_read_all(cfd, body, blen))) {
+                free(body);
+                break;
+            }
+            bool ok = proxy_write_all(sfd, hdr, 9) && (!blen || proxy_write_all(sfd, body, blen));
+            free(body);
+            if (!ok)
+                break;
+            /* Read server reply frame */
+            uint8_t rhdr[9];
+            if (!proxy_read_all(sfd, rhdr, 9))
+                break;
+            uint32_t rlen = 0;
+            memcpy(&rlen, rhdr, 4);
+            if (rlen < 5 || rlen > (16u << 20))
+                break;
+            size_t rblen = rlen - 5;
+            uint8_t *rbody = rblen ? malloc(rblen) : NULL;
+            if ((rblen && !rbody) || (rblen && !proxy_read_all(sfd, rbody, rblen))) {
+                free(rbody);
+                break;
+            }
+            if (op == TSDB_OP_INSERT_VALUES && atomic_load(&px->drops_left) > 0) {
+                /* Server applied the write and replied OK; drop the ACK before it reaches the spool! */
+                atomic_fetch_sub(&px->drops_left, 1);
+                atomic_fetch_add(&px->dropped, 1);
+                free(rbody);
+                break;
+            }
+            ok = proxy_write_all(cfd, rhdr, 9) && (!rblen || proxy_write_all(cfd, rbody, rblen));
+            free(rbody);
+            if (!ok)
+                break;
+        }
+        close(sfd);
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_reconnect_after_lost_ack_no_duplicate(const char *root)
+{
+    char dbdir[PATH_MAX], sdir[PATH_MAX];
+    join_path(dbdir, sizeof dbdir, root, "t15_db");
+    join_path(sdir, sizeof sdir, root, "t15_spool");
+    srv s;
+    srv_start(&s, dbdir);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = 0};
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0);
+    CHECK(listen(lfd, 16) == 0);
+    socklen_t sl = sizeof sa;
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    int pport = ntohs(sa.sin_port);
+
+    drop_ack_proxy px = {.lfd = lfd, .srv_port = s.port};
+    atomic_store(&px.drops_left, 2); /* drop ACK for first dup write AND first counter write */
+    atomic_store(&px.dropped, 0);
+    atomic_store(&px.stop, 0);
+    pthread_t pth;
+    CHECK(pthread_create(&pth, NULL, drop_ack_proxy_main, &px) == 0);
+
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pport);
+    tsdbc_spool_options o;
+    tsdbc_spool_options_init(&o);
+    o.spool_dir = sdir;
+    o.retry_budget_ms = 0; /* force drainer reconnect on lost ACK */
+    o.initial_backoff_ms = 20;
+    o.max_backoff_ms = 100;
+
+    tsdbc_spool *sp = NULL;
+    OK(tsdbc_spool_open(addr, &o, &sp));
+
+    /* 1. Default dup-allowing float64 series: 5 rows sent; first ACK dropped after server applies */
+    const int64_t T = 1700000000000LL;
+    int64_t ts[5] = {T, T + 1000, T + 2000, T + 3000, T + 4000};
+    double dv[5] = {1.0, 2.0, 3.0, 4.0, 5.0};
+    tsdb_values v1 = {.type = TSDB_FLOAT64, .values = dv, .valid = NULL};
+    OK(tsdbc_spool_write_values(sp, "dup.lostack", NULL, ts, &v1, 5));
+    OK(tsdbc_spool_flush(sp, 10000));
+
+    /* 2. TSDB_COUNTER series: 3 increments (total 60); first ACK dropped after server applies */
+    int64_t cts[3] = {T, T, T + 1000};
+    int64_t cd[3] = {10, 20, 30};
+    tsdb_values v2 = {.type = TSDB_COUNTER, .values = cd, .valid = NULL};
+    OK(tsdbc_spool_write_values(sp, "ctr.lostack", NULL, cts, &v2, 3));
+    OK(tsdbc_spool_flush(sp, 10000));
+
+    CHECK(atomic_load(&px.dropped) == 2);
+    tsdbc_spool_close(sp);
+    atomic_store(&px.stop, 1);
+    pthread_join(pth, NULL);
+    close(lfd);
+
+    /* Query tsdbd directly: dup series must have EXACTLY 5 rows (not 10!), counter total EXACTLY 60 (not 120!) */
+    tsdbc *c = NULL;
+    OK(tsdbc_connect("127.0.0.1", s.port, &c));
+    tsdb_sid sdup = 0, sctr = 0;
+    OK(tsdbc_series(c, "dup.lostack", 0, &sdup));
+    OK(tsdbc_series(c, "ctr.lostack", 0, &sctr));
+    tsdb_bucket *bk = NULL;
+    size_t nb = 0;
+    OK(tsdbc_query_agg(c, sdup, INT64_MIN, INT64_MAX, 0, &bk, &nb));
+    CHECK(nb == 1 && bk[0].count == 5);
+    free(bk);
+    int64_t tot = 0;
+    OK(tsdbc_counter_total(c, sctr, INT64_MIN, INT64_MAX, &tot));
+    CHECK(tot == 60);
+    tsdbc_close(c);
+    srv_stop(&s);
+    printf("PASS: test_reconnect_after_lost_ack_no_duplicate\n");
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_spool", 120);
@@ -2340,6 +2605,7 @@ int main(int argc, char **argv)
     test_corrupt_compressed_payload_valid_crc(root);
     test_batch_mixed_valid_and_rejected_and_cursor_recovery(root);
     test_close_reopen_under_concurrent_spawn(root);
+    test_reconnect_after_lost_ack_no_duplicate(root);
 
     rm_rf(root);
     if (failures) {

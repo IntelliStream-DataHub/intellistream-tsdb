@@ -264,7 +264,7 @@ static void mkseries(const char *dir)
     for (int i = 0; i < NS; i++) {
         uint32_t id;
         snprintf(nm, sizeof nm, "s%d", i);
-        if (eng_series(db, nm, TSDB_FLOAT32, &id) != 0 || id != (uint32_t)i)
+        if (eng_series_ex(db, nm, TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &id) != 0 || id != (uint32_t)i)
             exit(2);
     }
     eng_close(db);
@@ -1369,8 +1369,9 @@ static lrec *leader_row1(leader *l, uint32_t sid, int64_t ts, float v, int64_t c
 
 static lrec *m_series(leader *l, uint32_t id, const char *name, int vtype)
 {
-    mk m = {.type = MK_SERIES};
-    m.u.series = (mk_series){.id = id, .vtype = (uint32_t)vtype, .name = name, .name_len = (uint32_t)strlen(name)};
+    mk m = {.type = MK_SERIES, .flags = TSDB_SERIES_UNIQUE_TS};
+    m.u.series = (mk_series){.id = id, .vtype = (uint32_t)vtype, .sflags = TSDB_SERIES_UNIQUE_TS, .name = name,
+                             .name_len = (uint32_t)strlen(name)};
     return leader_marker(l, &m, T0 + (int64_t)l->next);
 }
 
@@ -1503,7 +1504,7 @@ static void case_dicts(void)
     /* the engine's own creations are refused; what exists is found */
     CHECK_EQ(eng_series(db, "new", TSDB_FLOAT32, &id), TSDB_ERR_READONLY);
     CHECK_EQ(eng_state(db, "STOP", true, &code), TSDB_ERR_READONLY);
-    CHECK(eng_series(db, "s0", TSDB_FLOAT32, &id) == 0 && id == 0);
+    CHECK(eng_series_ex(db, "s0", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &id) == 0 && id == 0);
     CHECK_EQ(eng_series(db, "s0", TSDB_INT64, &id), TSDB_ERR_INVALID);
     CHECK_EQ(eng_series_count(db), 2);
     /* a replay (a restart below the markers) makes nothing again */

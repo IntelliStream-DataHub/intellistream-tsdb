@@ -656,7 +656,7 @@ static void test_directed(void)
     set_clock(100 * DAY);
     tsdb *db = open_plain("latest_directed", &o);
     tsdb_sid s, empty, nulls;
-    OK(tsdb_series_create(db, "d.s", TSDB_FLOAT64, NULL, &s));
+    OK(tsdb_series_create_ex(db, "d.s", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     OK(tsdb_series_create(db, "d.empty", TSDB_FLOAT64, NULL, &empty));
     OK(tsdb_series_create(db, "d.nulls", TSDB_FLOAT64, NULL, &nulls));
     CHECK(s >> 32 && s < ((tsdb_sid)1 << 48));
@@ -1854,7 +1854,7 @@ static void test_flush_window(void)
     tsdb *f;
     OK(tsdb_open(dir, &ro, &f));
     fw x = {.w = w, .f = f};
-    OK(tsdb_series_create(w, "fw.a", TSDB_FLOAT64, NULL, &x.id));
+    OK(tsdb_series_create_ex(w, "fw.a", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.id));
     put_f64(w, x.id, 10, 5.0, false);
     put_f64(w, x.id, 20, 6.0, false);
     OK(tsdb_flush(w)); /* the parts */
@@ -1911,7 +1911,7 @@ static void test_window(void)
     for (int i = 0; i < WS_N; i++) {
         char nm[32];
         snprintf(nm, sizeof nm, "ww.%d", i);
-        OK(tsdb_series_create(x.db, nm, TSDB_FLOAT64, NULL, &x.id[i]));
+        OK(tsdb_series_create_ex(x.db, nm, TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &x.id[i]));
     }
     /* the parts: s0 10, s1 30, s2 20, s4 40 (deleted below: unknown), s5 20, s6 20 */
     put_f64(x.db, x.id[0], 10, 1.0, false);

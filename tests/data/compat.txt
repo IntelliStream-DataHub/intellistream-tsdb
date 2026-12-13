@@ -7,14 +7,14 @@
 # this ledger should be updated to the new baseline when the release/change lands.
 
 # Compat triple members: triple <member> <file> <macro> <baseline>
-triple disk src/internal.h FORMAT_VERSION 10
+triple disk src/internal.h FORMAT_VERSION 11
 triple meta server/meta.h META_SNAP_VERSION 14
-triple peer server/peerlink.h PL_CL_VERSION 12
+triple peer server/peerlink.h PL_CL_VERSION 13
 
 # Tracked component versions: comp <member> <file> <macro> <baseline>
 
 # disk (FORMAT_VERSION)
-comp disk src/internal.h FORMAT_VERSION 10
+comp disk src/internal.h FORMAT_VERSION 11
 comp disk src/chunk.h CHUNK_VERSION 1u
 comp disk src/chunk.h CHUNK_STORE_VERSION 1
 comp disk src/disk.h DISK_META_VERSION 1u
@@ -47,11 +47,11 @@ comp meta server/cluster.c CC_MAGIC 0x43435059u
 comp meta server/cluster.c NODE_FILE_VERSION 1u
 
 # peer (PL_CL_VERSION; E41: client protocol counts as peer protocol because forwarding carries client ops)
-comp peer server/peerlink.h PL_CL_VERSION 12
+comp peer server/peerlink.h PL_CL_VERSION 13
 comp peer server/replwire.h RW_VERSION 3
-comp peer include/tsdb_protocol.h TSDB_PROTOCOL_VERSION 15
+comp peer include/tsdb_protocol.h TSDB_PROTOCOL_VERSION 16
 comp peer server/chunksrv.h CS_PUT_MAGIC_V2 0x32505343u
-comp peer server/fwdreq.h FWDR_MAGIC 0x31445746u
+comp peer server/fwdreq.h FWDR_MAGIC 0x32445746u
 comp peer server/plrdma.h PLR_CM_PD_MAGIC 0x314d4354u
 comp peer src/raft/raft_wire.h RAFT_WIRE_HDR 32
 comp peer src/raft/raft_wire.h RAFT_WIRE_APPEND_HDR 24

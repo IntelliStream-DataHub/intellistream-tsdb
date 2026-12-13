@@ -928,6 +928,11 @@ int snap_make(eng *db, const char *name, struct snap_info *out)
         if (rc == 1)
             rc = TSDB_ERR_IO;
     }
+    if (rc == 0 && db->sess) {
+        rc = sess_tab_save_to(db->sess, c.sdfd, SESS_FILE, false);
+        if (rc == 0)
+            rc = seal_file(&c, SESS_FILE, SNAP_SESSIONS);
+    }
     if (rc)
         goto out;
 
@@ -1153,6 +1158,8 @@ static bool kind_name_ok(uint8_t kind, const char *name)
         return !strncmp(name, "stage_", 6);
     case SNAP_KEEP:
         return !strncmp(name, "keep_", 5);
+    case SNAP_SESSIONS:
+        return strcmp(name, SESS_FILE) == 0;
     default:
         return true;
     }
@@ -1222,7 +1229,7 @@ int snap_man_read(const char *dir, struct snap_man *m)
             f->ppos = get64(b + o), o += 8;
             ok = strcmp(f->name, ".") && strcmp(f->name, "..") && strncmp(f->name, SNAP_MAN, strlen(SNAP_MAN)) &&
                  !snap_name_reserved(f->name) &&
-                 f->kind >= SNAP_PART && f->kind <= SNAP_EC && kind_name_ok(f->kind, f->name) &&
+                 f->kind >= SNAP_PART && f->kind <= SNAP_SESSIONS && kind_name_ok(f->kind, f->name) &&
                  (f->ppos == 0 || f->kind == SNAP_PART || f->kind == SNAP_EC) &&
                  (!f->link || (f->link <= i && !m->files[f->link - 1].link && m->files[f->link - 1].size == f->size &&
                                m->files[f->link - 1].xxh64 == f->xxh64));

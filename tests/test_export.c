@@ -376,7 +376,7 @@ static void build_source(const char *dir, const char *vol, bool golden)
     uint8_t *valid = malloc(n / 8 + 1);
 
     /* float32: NaN payloads, -0.0, infinities, the smallest denormal, nulls every 97th row */
-    OK(tsdb_series_create(db, "temp/a", TSDB_FLOAT32, NULL, &id));
+    OK(tsdb_series_create_ex(db, "temp/a", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     memset(valid, 0, n / 8 + 1);
     for (size_t i = 0; i < n; i++) {
         ts[i] = T0 + (int64_t)i * 1000;
@@ -420,7 +420,7 @@ static void build_source(const char *dir, const char *vol, bool golden)
     insert(db, id, TSDB_FLOAT64, ts, d, valid, n);
 
     /* int64: the extremes (INT64_MIN is null), at the ends of the time axis too */
-    OK(tsdb_series_create(db, "i64", TSDB_INT64, NULL, &id));
+    OK(tsdb_series_create_ex(db, "i64", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     int64_t ets[] = {TSDB_TS_MIN, -86400000, -1, 0, 1, T0, TSDB_TS_MAX - 1};
     int64_t evs[] = {INT64_MIN + 1, INT64_MAX, -1, 0, 0, 42, 7};
     uint8_t ev = 0x77; /* row 3 (0) is null */
@@ -662,7 +662,7 @@ static void test_round_trip(void)
     CHECK(RUN(path("in.csv"), NULL, path("csv"), "import") == 0);
     CHECK(RUN(NULL, NULL, path("csv"), "import", path("in.csv")) == 0);
     d = open_db(path("csv"), true);
-    CHECK(rows_of(d, "x") == 2);
+    CHECK(rows_of(d, "x") == 4);
     tsdb_close(d);
     CHECK(RUN(path("in.csv"), NULL, path("csv"), "import", "--merge") != 0); /* export options on CSV: refused */
     printf("round trip: ok\n");
@@ -898,7 +898,7 @@ static void test_concurrent(void)
         size_t rows[CS];
         for (int s = 0; s < CS; s++) {
             snprintf(name, sizeof name, "s%d", s);
-            OK(tsdb_series_create(db, name, TSDB_FLOAT64, NULL, &id[s]));
+            OK(tsdb_series_create_ex(db, name, TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &id[s]));
             rows[s] = s % 2 ? 3000 : 70000;
         }
         int64_t *ts = malloc(70000 * 8);

@@ -661,7 +661,7 @@ static void test_random(void)
         char name[32];
         snprintf(name, sizeof name, "s%d", k);
         ss[k] = &store[k];
-        OK(tsdb_series_create(db, name, (tsdb_type)types[k % NT], NULL, &ids[k]));
+        OK(tsdb_series_create_ex(db, name, (tsdb_type)types[k % NT], NULL, TSDB_SERIES_UNIQUE_TS, &ids[k]));
         gen_series(ss[k], types[k % NT], k / NT);
         /* wrong values for a third of the rows, in parts; then the right ones in slices of random
          * order, some flushed into parts of their own, the rest left in the memtable */
@@ -820,7 +820,7 @@ static void test_deletes(bool merges)
         char name[32];
         snprintf(name, sizeof name, "d%d", k);
         ss[k] = &store[k];
-        OK(tsdb_series_create(db, name, (tsdb_type)types[k % NT], NULL, &ids[k]));
+        OK(tsdb_series_create_ex(db, name, (tsdb_type)types[k % NT], NULL, TSDB_SERIES_UNIQUE_TS, &ids[k]));
         gen_series(ss[k], types[k % NT], k / NT);
         put_rows(db, ids[k], ss[k], 0, NROWS, false, false);
     }
@@ -960,7 +960,7 @@ static void test_no_codec(void)
     char dir[600];
     tsdb *db = open_db("nocodec", dir);
     tsdb_sid id;
-    OK(tsdb_series_create(db, "s", TSDB_FLOAT32, NULL, &id));
+    OK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     enum { N = 64 * 20 };
     static int64_t ts[N];
     static float v[N];

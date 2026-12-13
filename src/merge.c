@@ -168,6 +168,7 @@ typedef struct cursor {
     int64_t *ts;
     uint8_t *v; /* slots of type */
     int type;   /* of the loaded granule's series */
+    ts_mode mode; /* cached timestamp/coalescing mode for c->series */
     tomb_set hide; /* tombstones of newer sources */
     uint32_t series, run_end; /* the series of the run holding gi, which ends before entry run_end (0: unknown) */
     uint32_t cut_series;      /* series whose cutoff is cached in g_cut (UINT32_MAX: none) */
@@ -198,8 +199,8 @@ static inline bool key_lt(uint32_t s1, int64_t t1, uint32_t s2, int64_t t2)
     return s1 < s2 || (s1 == s2 && t1 < t2);
 }
 
-/* Strict total order matching the linear scan: smallest (series, ts), then highest max_block (newest part wins),
- * then earlier cursor pointer on identical max_block. */
+/* Strict total order matching the linear scan: smallest (series, ts), then for TS_MODE_DUP lowest max_block
+ * (oldest part first: preserves insertion order), otherwise highest max_block (newest part wins). */
 static inline bool cur_before(const cursor *a, const cursor *b)
 {
     if (a->series != b->series)
@@ -208,7 +209,7 @@ static inline bool cur_before(const cursor *a, const cursor *b)
     if (ta != tb)
         return ta < tb;
     if (a->p->max_block != b->p->max_block)
-        return a->p->max_block > b->p->max_block;
+        return a->mode == TS_MODE_DUP ? a->p->max_block < b->p->max_block : a->p->max_block > b->p->max_block;
     return a < b;
 }
 
@@ -236,6 +237,7 @@ static inline void cur_refresh(eng *db, cursor *c, bool ttl, bool reencode, cons
                                int64_t now)
 {
     uint32_t s = cur_series(c);
+    c->mode = eng_series_mode(db, s);
     gx_load(c->p, c->gi, GW_TIME, &c->gb);
     c->gb.series = s;
     if (ttl && s != c->cut_series) {
@@ -461,7 +463,9 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
                 uint32_t s = cur[i].series;
                 int64_t t = cur_ts(&cur[i]);
                 bool better = !c || key_lt(s, t, cs, ct) ||
-                              (s == cs && t == ct && cur[i].p->max_block > c->p->max_block);
+                              (s == cs && t == ct &&
+                               (cur[i].mode == TS_MODE_DUP ? cur[i].p->max_block < c->p->max_block
+                                                           : cur[i].p->max_block > c->p->max_block));
                 if (better) {
                     if (c) {
                         bs = cs;
@@ -540,13 +544,100 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
         }
         size_t end = c->n;
         bool tie = false;
+        ts_mode cmode = c->mode;
         if (has_bound && g->series == bs) {
             /* rows strictly before the bound are unique to this cursor */
             end = c->pos + lower_bound_i64(c->ts + c->pos, c->n - c->pos, bt);
             if (end == c->pos) {
-                end = c->pos + 1; /* this row's key equals the bound: it wins, the others are dropped */
-                tie = true;
+                if (cmode == TS_MODE_DUP) {
+                    /* emit all contiguous rows of this (oldest) cursor at bt in insertion order */
+                    end = c->pos + 1;
+                    while (end < c->n && c->ts[end] == bt)
+                        end++;
+                } else {
+                    end = c->pos + 1; /* tie at bt: UNIQUE keeps newest, COUNTER sums all live tied cursors */
+                    tie = true;
+                }
             }
+        }
+        if (tie && cmode == TS_MODE_COUNTER) {
+            /* Coalesce live counter deltas at (cs, bt) across c and all tied cursors. */
+            bool any = false;
+            uint64_t acc = (uint64_t)NULL_I64;
+            bool c_live = bt >= gcut && (!c->hide.n || !tomb_set_hits(&c->hide, cs, bt, bt));
+            if (c_live) {
+                acc = slot_get(c->v, 8, c->pos);
+                any = true;
+            }
+            c->pos = end;
+            if (c->pos == c->n) {
+                c->loaded = false;
+                c->gi++;
+                if (!cur_done(c))
+                    cur_refresh(db, c, ttl, reencode, cuts, ncuts, now);
+            }
+            if (use_heap) {
+                if (cur_done(c)) {
+                    heap[0] = heap[--hn];
+                    if (hn)
+                        cur_heap_sift_down(heap, hn, 0);
+                } else {
+                    cur_heap_sift_down(heap, hn, 0);
+                }
+                while (rc == 0 && hn > 0) {
+                    cursor *d = heap[0];
+                    if (d->series != cs || cur_ts(d) != bt)
+                        break;
+                    if (!d->loaded && (rc = cur_load(db, cc, d, reencode)) != 0)
+                        break;
+                    int64_t dcut = ttl ? d->g_cut : INT64_MIN;
+                    bool d_live = bt >= dcut && (!d->hide.n || !tomb_set_hits(&d->hide, cs, bt, bt));
+                    if (d_live) {
+                        uint64_t dv = slot_get(d->v, 8, d->pos);
+                        acc = any ? counter_slot_add(acc, dv) : dv;
+                        any = true;
+                    }
+                    if (++d->pos == d->n) {
+                        d->loaded = false;
+                        d->gi++;
+                        if (!cur_done(d))
+                            cur_refresh(db, d, ttl, reencode, cuts, ncuts, now);
+                    }
+                    if (cur_done(d)) {
+                        heap[0] = heap[--hn];
+                        if (hn)
+                            cur_heap_sift_down(heap, hn, 0);
+                    } else {
+                        cur_heap_sift_down(heap, hn, 0);
+                    }
+                }
+            } else {
+                for (size_t i = 0; rc == 0 && i < k; i++) {
+                    cursor *d = &cur[i];
+                    if (d == c || cur_done(d) || d->series != cs || cur_ts(d) != bt)
+                        continue;
+                    if (!d->loaded && (rc = cur_load(db, cc, d, reencode)) != 0)
+                        break;
+                    int64_t dcut = ttl ? d->g_cut : INT64_MIN;
+                    bool d_live = bt >= dcut && (!d->hide.n || !tomb_set_hits(&d->hide, cs, bt, bt));
+                    if (d_live) {
+                        uint64_t dv = slot_get(d->v, 8, d->pos);
+                        acc = any ? counter_slot_add(acc, dv) : dv;
+                        any = true;
+                    }
+                    if (++d->pos == d->n) {
+                        d->loaded = false;
+                        d->gi++;
+                        if (!cur_done(d))
+                            cur_refresh(db, d, ttl, reencode, cuts, ncuts, now);
+                    }
+                }
+            }
+            if (rc == 0 && any) {
+                rc = pw_add(&w, cs, TSDB_COUNTER, &bt, &acc, 1);
+                rows++;
+            }
+            continue;
         }
         if (filter) {
             size_t wd = type_width(c->type), m = end - c->pos;
@@ -1242,7 +1333,16 @@ void *merge_thread_main(void *arg)
     return NULL;
 }
 
-static int optimize_where(eng *db, const int64_t *keys, size_t nkeys);
+static int optimize_where_inner(eng *db, const int64_t *keys, size_t nkeys);
+
+static int optimize_where(eng *db, const int64_t *keys, size_t nkeys)
+{
+    const tsdb_write_idemp *saved_idemp = cur_write_idemp;
+    cur_write_idemp = NULL;
+    int rc = optimize_where_inner(db, keys, nkeys);
+    cur_write_idemp = saved_idemp;
+    return rc;
+}
 
 int eng_optimize(eng *db) { return optimize_where(db, NULL, 0); }
 
@@ -1259,7 +1359,7 @@ static bool key_in(const int64_t *keys, size_t n, int64_t key)
 static bool optimize_barrier(const part *p) { return atomic_load(&p->damaged) || part_merge_barrier(p); }
 
 /* keys: only those partitions, and no flush first (a replica's purge before a CLASS record, classes.c cls_apply) */
-static int optimize_where(eng *db, const int64_t *keys, size_t nkeys)
+static int optimize_where_inner(eng *db, const int64_t *keys, size_t nkeys)
 {
     if (db->opt.read_only)
         return TSDB_ERR_READONLY;

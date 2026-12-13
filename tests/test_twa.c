@@ -264,7 +264,7 @@ static void test_rules(void)
     char dir[600];
     tsdb *db = open_db("rules", 4, dir);
     tsdb_sid s;
-    OK(tsdb_series_create(db, "x", TSDB_FLOAT64, NULL, &s));
+    OK(tsdb_series_create_ex(db, "x", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     /* 10 at 0, 20 at 1000, null at 2000, 30 at 3000, 40 at 10000 */
     int64_t ts[] = {0, 1000, 2000, 3000, 10000};
     double v[] = {10, 20, 0, 30, 40};
@@ -551,7 +551,7 @@ static void test_random(void)
     for (int k = 0; k < NS; k++) {
         char name[32];
         snprintf(name, sizeof name, "s%d", k);
-        OK(tsdb_series_create(db, name, (tsdb_type)types[k % NSER], NULL, &ids[k]));
+        OK(tsdb_series_create_ex(db, name, (tsdb_type)types[k % NSER], NULL, TSDB_SERIES_UNIQUE_TS, &ids[k]));
         gen_series(&ss[k], types[k % NSER], k / NSER, 3000 + (size_t)rndr(3000));
         write_series(db, ids[k], &ss[k]);
     }
@@ -636,7 +636,7 @@ static void test_history(int classes)
     tsdb *db = open_db_p("history", 8192, d.partition_ms, dir);
     p_classes = 1;
     tsdb_sid s;
-    OK(tsdb_series_create(db, "x", TSDB_FLOAT64, NULL, &s));
+    OK(tsdb_series_create_ex(db, "x", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     enum { DAYS = 60, PER = 144, N = DAYS * PER }; /* a reading every 10 minutes: a part of one granule a day */
     const int64_t day = 86400000, step = 600000;
     int64_t *ts = malloc(N * sizeof *ts);
@@ -693,7 +693,7 @@ static void test_long_gap(void)
     char dir[600];
     tsdb *db = open_db("longgap", 8192, dir);
     tsdb_sid s;
-    OK(tsdb_series_create(db, "x", TSDB_FLOAT64, NULL, &s));
+    OK(tsdb_series_create_ex(db, "x", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     const int64_t g = 60 * 86400000LL; /* 5.18e9 ms; mod 2^32 about 10 days */
     int64_t ts[] = {0, 1000, 1000 + g, 2000 + g};
     double v[] = {1, 2, 3, 4};
@@ -803,7 +803,7 @@ static void test_local(void)
     char dir[600];
     tsdb *db = open_db("local", 4, dir);
     tsdb_sid s;
-    OK(tsdb_series_create(db, "x", TSDB_FLOAT64, NULL, &s));
+    OK(tsdb_series_create_ex(db, "x", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &s));
     const int64_t h = 3600000, t0 = 1711836000000LL; /* 2024-03-30T22:00Z */
     int64_t ts[] = {t0, t0 + 2 * h + h / 2, t0 + 14 * h, t0 + 32 * h};
     double v[] = {1, 3, 5, 7};
@@ -995,7 +995,7 @@ static void test_deletes(bool merges)
     for (int k = 0; k < NS; k++) {
         char name[32];
         snprintf(name, sizeof name, "d%d", k);
-        OK(tsdb_series_create(db, name, (tsdb_type)types[k % NSER], NULL, &ids[k]));
+        OK(tsdb_series_create_ex(db, name, (tsdb_type)types[k % NSER], NULL, TSDB_SERIES_UNIQUE_TS, &ids[k]));
         gen_series(&ss[k], types[k % NSER], k / NSER, 1500);
         write_series(db, ids[k], &ss[k]);
     }

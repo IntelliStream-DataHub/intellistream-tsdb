@@ -874,7 +874,8 @@ __attribute__((target(KTARGET), noinline, cold)) static void KN(twa_exact_any)(i
     switch (type) {
     case TSDB_FLOAT32: KN(twa_exact)(TSDB_FLOAT32, ts, v, n, o); break;
     case TSDB_FLOAT64: KN(twa_exact)(TSDB_FLOAT64, ts, v, n, o); break;
-    case TSDB_INT64: KN(twa_exact)(TSDB_INT64, ts, v, n, o); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: KN(twa_exact)(TSDB_INT64, ts, v, n, o); break;
     default: KN(twa_exact)(TSDB_BOOL, ts, v, n, o); break;
     }
 }
@@ -916,7 +917,8 @@ KF void KN(twa)(int type, const int64_t *ts, const void *v, size_t n, twa_sums *
     switch (type) {
     case TSDB_FLOAT32: KN(twa_impl)(TSDB_FLOAT32, ts, v, n, o); break;
     case TSDB_FLOAT64: KN(twa_impl)(TSDB_FLOAT64, ts, v, n, o); break;
-    case TSDB_INT64: KN(twa_impl)(TSDB_INT64, ts, v, n, o); break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: KN(twa_impl)(TSDB_INT64, ts, v, n, o); break;
     default: KN(twa_impl)(TSDB_BOOL, ts, v, n, o); break;
     }
 }
@@ -988,7 +990,8 @@ KF size_t KN(lttb)(int type, const int64_t *ts, const uint64_t *v, size_t n, int
     switch (type) {
     case TSDB_FLOAT32: return KN(lttb_impl)(TSDB_FLOAT32, ts, v, n, t0, ax, ay, cx, cy);
     case TSDB_FLOAT64: return KN(lttb_impl)(TSDB_FLOAT64, ts, v, n, t0, ax, ay, cx, cy);
-    case TSDB_INT64: return KN(lttb_impl)(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
+    case TSDB_INT64:
+    case TSDB_COUNTER: return KN(lttb_impl)(TSDB_INT64, ts, v, n, t0, ax, ay, cx, cy);
     default: return KN(lttb_impl)(TSDB_BOOL, ts, v, n, t0, ax, ay, cx, cy);
     }
 }

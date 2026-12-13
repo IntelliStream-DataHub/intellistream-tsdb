@@ -40,7 +40,8 @@ static uint64_t rnd(void)
     return rng;
 }
 
-static const char *type_name[] = {"float32", "float64", "int64", "bool", "state"};
+static const char *type_name[] = {"float32", "float64", "int64", "bool", "state", "counter"};
+#define NTEST_TYPES 5 /* non-counter LWW types tested by test_engine (counter tested in test_v012) */
 
 /* ------------------------------------------------------------------ codecs */
 
@@ -760,34 +761,35 @@ static void test_engine(const char *base)
     snprintf(dir, sizeof dir, "%s/types-%d", base, (int)getpid());
     tsdb *db = open_db(dir);
     const int64_t t0 = 1700000000000;
-    series_ref refs[NTYPES];
-    for (int t = 0; t < NTYPES; t++) {
+    series_ref refs[NTEST_TYPES];
+    for (int t = 0; t < NTEST_TYPES; t++) {
         char name[32];
         snprintf(name, sizeof name, "s.%s", type_name[t]);
         refs[t] = (series_ref){0, t, NULL, 0, 0};
-        OK(tsdb_series_create(db, name, (tsdb_type)t, NULL, &refs[t].id));
+        OK(tsdb_series_create_ex(db, name, (tsdb_type)t, NULL, TSDB_SERIES_UNIQUE_TS, &refs[t].id));
         tsdb_type got_type;
         OK(tsdb_series_type(db, refs[t].id, &got_type));
         CHECK((int)got_type == t);
     }
     /* parts (large batches), memtable (small ones), overwrites of both */
-    for (int t = 0; t < NTYPES; t++) {
+    for (int t = 0; t < NTEST_TYPES; t++) {
         insert_batch(db, &refs[t], t0, 1000, 0, 20000);
         insert_batch(db, &refs[t], t0, 1000, 20000, 300);
         insert_batch(db, &refs[t], t0, 1000, 5000, 3000);   /* overwrites part rows */
         insert_batch(db, &refs[t], t0, 1000, 20100, 100);   /* overwrites memtable rows */
         insert_batch(db, &refs[t], t0 + 500, 1000, 0, 400); /* between existing rows */
     }
-    check_all(db, refs, NTYPES, t0, "before flush");
+    check_all(db, refs, NTEST_TYPES, t0, "before flush");
     OK(tsdb_flush(db));
-    check_all(db, refs, NTYPES, t0, "after flush");
+    check_all(db, refs, NTEST_TYPES, t0, "after flush");
     OK(tsdb_optimize(db));
-    check_all(db, refs, NTYPES, t0, "after optimize");
+    check_all(db, refs, NTEST_TYPES, t0, "after optimize");
 
     /* type errors */
     tsdb_sid id;
-    CHECK(tsdb_series_create(db, "s.float64", TSDB_INT64, NULL, &id) == TSDB_ERR_INVALID);
-    OK(tsdb_series_create(db, "s.float64", TSDB_FLOAT64, NULL, &id));
+    CHECK(tsdb_series_create_ex(db, "s.float64", TSDB_INT64, NULL, TSDB_SERIES_UNIQUE_TS, &id) == TSDB_ERR_INVALID);
+    CHECK(tsdb_series_create(db, "s.float64", TSDB_FLOAT64, NULL, &id) == TSDB_ERR_INVALID); /* flags mismatch */
+    OK(tsdb_series_create_ex(db, "s.float64", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &id));
     CHECK(id == refs[TSDB_FLOAT64].id);
     OK(tsdb_series(db, "s.int64", &id)); /* gets a series of any type */
     CHECK(id == refs[TSDB_INT64].id);
@@ -846,7 +848,7 @@ static void test_engine(const char *base)
 
     OK(tsdb_close(db));
     db = open_db(dir);
-    check_all(db, refs, NTYPES, t0, "after reopen");
+    check_all(db, refs, NTEST_TYPES, t0, "after reopen");
     OK(tsdb_state_lookup(db, refs[TSDB_STATE].id, "stopped", &c_again));
     CHECK(c_again == c_stop);
 
@@ -855,7 +857,7 @@ static void test_engine(const char *base)
     pid_t pid = fork();
     if (pid == 0) {
         db = open_db(dir);
-        for (int t = 0; t < NTYPES; t++) {
+        for (int t = 0; t < NTEST_TYPES; t++) {
             insert_batch(db, &refs[t], t0, 1000, 30000, 50); /* small: WAL + memtable */
             insert_batch(db, &refs[t], t0, 1000, 29990, 20); /* overwrites some of them */
         }
@@ -864,14 +866,14 @@ static void test_engine(const char *base)
     int status;
     waitpid(pid, &status, 0);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    for (int t = 0; t < NTYPES; t++) { /* the same generator state as the child: the same rows */
+    for (int t = 0; t < NTEST_TYPES; t++) { /* the same generator state as the child: the same rows */
         insert_batch(NULL, &refs[t], t0, 1000, 30000, 50);
         insert_batch(NULL, &refs[t], t0, 1000, 29990, 20);
     }
     db = open_db(dir);
-    check_all(db, refs, NTYPES, t0, "after WAL replay");
+    check_all(db, refs, NTEST_TYPES, t0, "after WAL replay");
     tsdb_close(db);
-    for (int t = 0; t < NTYPES; t++)
+    for (int t = 0; t < NTEST_TYPES; t++)
         free(refs[t].rows);
     char cmd[600];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
@@ -1151,8 +1153,8 @@ static void test_nan_canonical(const char *base)
     OK(tsdb_open(dir, &o, &db));
     tsdb_sid ids[2];
     uint64_t *refs[2];
-    OK(tsdb_series_create(db, "nan.f32", TSDB_FLOAT32, NULL, &ids[0]));
-    OK(tsdb_series_create(db, "nan.f64", TSDB_FLOAT64, NULL, &ids[1]));
+    OK(tsdb_series_create_ex(db, "nan.f32", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &ids[0]));
+    OK(tsdb_series_create_ex(db, "nan.f64", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &ids[1]));
     for (int t = 0; t < 2; t++) {
         int type = t ? TSDB_FLOAT64 : TSDB_FLOAT32;
         refs[t] = malloc(NAN_ROWS * sizeof *refs[t]);

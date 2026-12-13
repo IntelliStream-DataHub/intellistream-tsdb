@@ -933,6 +933,23 @@ static uint64_t fnv(const uint8_t *p, size_t n)
     return h;
 }
 static uint64_t pipe_hash[32];
+static uint32_t pipe_attempt[32];
+
+static uint64_t fnv_idemp(uint8_t op, const uint8_t *body, size_t n, uint32_t *attempt_out)
+{
+    uint32_t att = 0;
+    uint8_t tmp[4096];
+    if (op == TSDB_OP_INSERT_VALUES && n >= TSDB_VALUES_HEADER + TSDB_IDEMP_HEADER &&
+        (body[5] & TSDB_IDEMP) && n <= sizeof tmp) {
+        memcpy(&att, body + TSDB_VALUES_HEADER + 8, 4);
+        memcpy(tmp, body, n);
+        memset(tmp + TSDB_VALUES_HEADER + 8, 0, 4);
+        *attempt_out = att;
+        return fnv(tmp, n);
+    }
+    *attempt_out = att;
+    return fnv(body, n);
+}
 
 static void script_pipeline(struct fake *f, int fd)
 {
@@ -943,7 +960,7 @@ static void script_pipeline(struct fake *f, int fd)
     while (read_req(fd, &id, &op, body, sizeof body, &n)) {
         int i = note_req(f, id);
         if (i < 32)
-            pipe_hash[i] = fnv(body, n);
+            pipe_hash[i] = fnv_idemp(op, body, n, &pipe_attempt[i]);
         if (i == 2)
             reply(fd, id, TSDB_ERR_UNAVAILABLE, ub, un);
         else
@@ -972,6 +989,10 @@ static void test_pipeline(void)
     for (int i = 0; i < 8; i++)
         CHECK(pipe_hash[i] == first[want[i]]);
     for (int i = 0; i < 5; i++)
+        CHECK(pipe_attempt[i] == 0);
+    for (int i = 5; i < 8; i++)
+        CHECK(pipe_attempt[i] == 1);
+    for (int i = 0; i < 5; i++)
         for (int k = i + 1; k < 5; k++)
             CHECK(first[i] != first[k]);
     CHECK(f.req_id[5] == f.req_id[2] && f.req_id[6] == f.req_id[3] && f.req_id[7] == f.req_id[4]);
@@ -993,7 +1014,7 @@ static void script_pipeline_ends(struct fake *f, int fd)
     while (read_req(fd, &id, &op, body, sizeof body, &n)) {
         int i = note_req(f, id);
         if (i < 32)
-            pipe_hash[i] = fnv(body, n);
+            pipe_hash[i] = fnv_idemp(op, body, n, &pipe_attempt[i]);
         if (i == 0 || i == 2)
             reply(fd, id, TSDB_ERR_UNAVAILABLE, ub, un);
         else
@@ -1020,6 +1041,10 @@ static void test_pipeline_ends(void)
         first[i] = pipe_hash[i];
     for (int i = 0; i < 6 && i < 32; i++)
         CHECK(pipe_hash[i] == first[want[i]]);
+    for (int i = 0; i < 3; i++)
+        CHECK(pipe_attempt[i] == 0);
+    for (int i = 3; i < 6; i++)
+        CHECK(pipe_attempt[i] == 1);
     tsdbc_close(c);
     fake_stop(&f);
 }

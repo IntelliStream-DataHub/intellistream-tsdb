@@ -1631,11 +1631,12 @@ static int check_granule(eng *db, codec_ctx *cc, int64_t *ts, const part *p, con
         fprintf(stderr, "tsdb: part %s: series %u: a granule does not decode (%d)\n", p->name, s, rc);
         return rc == TSDB_ERR_NOMEM ? rc : TSDB_ERR_CORRUPT;
     }
+    bool strict = eng_series_mode(db, s) != TS_MODE_DUP;
     fhi = INT64_MIN;
     for (uint32_t r = 0; r < g->count; r++) {
         if (ts[r] < g->ts_min || ts[r] > g->ts_max)
             return check_fail(p, s, "a row outside its granule's bounds", g->ts_min, ts[r]);
-        if (r && ts[r] <= ts[r - 1]) /* the skip below relies on ascending rows: damage must not hide one */
+        if (r && (strict ? ts[r] <= ts[r - 1] : ts[r] < ts[r - 1])) /* the skip below relies on ascending rows: damage must not hide one */
             return check_fail(p, s, "rows out of time order", ts[r - 1], ts[r]);
         if (ts[r] < fhi || fhi == INT64_MAX)
             continue;
@@ -1663,8 +1664,10 @@ int cls_check_parts(eng *db)
         for (uint32_t r = 0; r < p->ix.nruns && rc == 0; r++) {
             uint32_t s = p->ix.rser[r], i = gix_rstart(&p->ix, r);
             uint32_t j = r + 1 < p->ix.nruns ? gix_rstart(&p->ix, r + 1) : p->ng;
+            bool strict = eng_series_mode(db, s) != TS_MODE_DUP;
             for (uint32_t x = i; x < j; x++)
-                if (gx_ts_min(p, x) > gx_ts_max(p, x) || (x > i && gx_ts_min(p, x) <= gx_ts_max(p, x - 1))) {
+                if (gx_ts_min(p, x) > gx_ts_max(p, x) ||
+                    (x > i && (strict ? gx_ts_min(p, x) <= gx_ts_max(p, x - 1) : gx_ts_min(p, x) < gx_ts_max(p, x - 1)))) {
                     rc = check_fail(p, s, "rows out of time order", gx_ts_min(p, x), gx_ts_max(p, x));
                     break;
                 }

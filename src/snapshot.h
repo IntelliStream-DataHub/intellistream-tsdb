@@ -40,7 +40,7 @@ struct snap_info {
 /* The kinds of files a SNAPMAN names */
 /* SNAP_EC: a settled part's .ec file (its index and object record; the chunks stay on the stripe group's stores) */
 enum snap_kind { SNAP_PART = 1, SNAP_SEG = 2, SNAP_STAGE = 3, SNAP_KEEP = 4, SNAP_DICT = 5, SNAP_RSTATE = 6, SNAP_META = 7,
-                 SNAP_EC = 8 };
+                 SNAP_EC = 8, SNAP_SESSIONS = 9 };
 
 #define SNAP_MAN "SNAPMAN"
 #define SNAP_MAN_VERSION 3u

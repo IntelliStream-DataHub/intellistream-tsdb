@@ -38,14 +38,14 @@
 
 #include "tsdb.h"
 
-#define FWDR_MAGIC 0x31445746u /* "FWD1" */
+#define FWDR_MAGIC 0x32445746u /* "FWD2" */
 #define FWDR_TMAGIC 0x54445746u /* "FWDT" */
-#define FWDR_ENV 40             /* the envelope before the client's frame */
+#define FWDR_ENV 56             /* the envelope before the client's frame (includes u8 session[16]) */
 #define FWDR_INNER 5            /* u32 id, u8 op */
 #define FWDR_AGE_AT 24          /* offset of age_ms: stamped at each send attempt */
 #define FWDR_TAIL 96
 
-enum { FWDR_F_USER = 1 };
+enum { FWDR_F_USER = 1, FWDR_F_SESSION = 2 };
 enum {
     FWDR_T_STATS = 1,
     FWDR_T_CLOSE = 2,
@@ -62,7 +62,8 @@ struct fwdr_env {
     uint32_t origin, uid, proto, age_ms;
     uint16_t vol;
     uint64_t users_applied;
-    uint32_t id; /* the client's frame */
+    uint8_t session[16]; /* valid when flags & FWDR_F_SESSION */
+    uint32_t id;         /* the client's frame */
     uint8_t op;
     const uint8_t *payload;
     size_t len;

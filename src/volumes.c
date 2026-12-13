@@ -2341,19 +2341,27 @@ static void name_release(tsdb *t, const char *name)
     pthread_mutex_unlock(&t->name_mu);
 }
 
-/* An existing series of the right type (type < 0: any) */
-static int series_found(tsdb *t, int type, tsdb_sid id)
+/* An existing series of the right type and flags (type < 0: any type and any flags) */
+static int series_found(tsdb *t, int type, uint32_t flags, tsdb_sid id)
 {
+    if (type < 0)
+        return 0;
     tsdb_type have;
-    return type < 0 || (tsdb_series_type(t, id, &have) == 0 && (int)have == type) ? 0 : TSDB_ERR_INVALID;
+    uint32_t hflags = 0;
+    return tsdb_series_type(t, id, &have) == 0 && (int)have == type && tsdb_series_flags(t, id, &hflags) == 0 &&
+                   hflags == flags
+               ? 0
+               : TSDB_ERR_INVALID;
 }
 
 /* A cluster node (cvol.h): a series is made in the volume the request names by its cluster name, and looked up there
  * only (names are unique per volume); none in the root. A volume this server does not hold, or one being swapped, is
  * UNAVAILABLE. */
-static int cvol_series_make(tsdb *t, const char *name, int type, const char *vname, tsdb_sid *id)
+static int cvol_series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *vname, tsdb_sid *id)
 {
-    if (!name || !*name || (type >= 0 && !type_valid(type)) || !vname || !*vname)
+    int eff_type = type < 0 ? TSDB_FLOAT32 : type;
+    if (!name || !*name || (type >= 0 && !type_valid(type)) || !series_flags_valid(eff_type, flags) || !vname ||
+        !*vname)
         return TSDB_ERR_INVALID; /* no volume named: the root holds no series */
     uint32_t v;
     int rc = tsdb_cvol_find(t, vname, &v);
@@ -2369,25 +2377,26 @@ static int cvol_series_make(tsdb *t, const char *name, int type, const char *vna
     rc = eng_series_lookup(e, name, &local);
     if (rc == 0) {
         *id = TSDB_SID(v, local);
-        return series_found(t, type, *id);
+        return series_found(t, type, flags, *id);
     }
     if (rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INVALID)
         return rc;
     if (t->opt.read_only)
         return TSDB_ERR_READONLY;
-    if ((rc = eng_series(e, name, type < 0 ? TSDB_FLOAT32 : type, &local)) == 0) /* gets or appends, in the volume */
+    if ((rc = eng_series_ex(e, name, eff_type, (uint8_t)flags, &local)) == 0) /* gets or appends, in the volume */
         *id = TSDB_SID(v, local);
     return rc;
 }
 
-/* Gets or creates a series. type < 0: any existing type, else created as
- * float32; otherwise an existing series must have this type. An existing name
- * stays in the volume it was created in, whatever path is asked for. */
-static int series_make(tsdb *t, const char *name, int type, const char *path, tsdb_sid *id)
+/* Gets or creates a series. type < 0: any existing type/flags, else created as
+ * float32 with flags=0; otherwise an existing series must have this type and flags.
+ * An existing name stays in the volume it was created in, whatever path is asked for. */
+static int series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *path, tsdb_sid *id)
 {
     if (t->cluster)
-        return cvol_series_make(t, name, type, path, id);
-    if (!name || !*name || (type >= 0 && !type_valid(type)))
+        return cvol_series_make(t, name, type, flags, path, id);
+    int eff_type = type < 0 ? TSDB_FLOAT32 : type;
+    if (!name || !*name || (type >= 0 && !type_valid(type)) || !series_flags_valid(eff_type, flags))
         return TSDB_ERR_INVALID;
     char norm[PATH_MAX], canon[PATH_MAX];
     uint32_t vol = 0;
@@ -2400,7 +2409,7 @@ static int series_make(tsdb *t, const char *name, int type, const char *path, ts
     if (rc == TSDB_ERR_NOTFOUND && t->opt.read_only)
         rc = tsdb_series_lookup(t, name, id); /* with a catch-up */
     if (rc == 0)
-        return series_found(t, type, *id);
+        return series_found(t, type, flags, *id);
     if (rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INVALID) /* INVALID: a name too long, refused below */
         return rc;
     if (t->opt.read_only)
@@ -2419,7 +2428,7 @@ static int series_make(tsdb *t, const char *name, int type, const char *path, ts
     rc = lookup_from(t, name, path ? 0 : vol, id);
     if (rc == 0) {
         name_release(t, name);
-        return series_found(t, type, *id);
+        return series_found(t, type, flags, *id);
     }
     rc = rc == TSDB_ERR_NOTFOUND || rc == TSDB_ERR_INVALID ? 0 : rc; /* INVALID: the engine says why below */
     if (rc == 0 && path) {
@@ -2432,7 +2441,7 @@ static int series_make(tsdb *t, const char *name, int type, const char *path, ts
         pthread_rwlock_rdlock(&t->lock); /* an add may move the array */
         eng *e EREF = eng_refused(t->vols[vol]) ? NULL : eng_ref(t->vols[vol]);
         pthread_rwlock_unlock(&t->lock);
-        rc = e ? eng_series(e, name, type < 0 ? TSDB_FLOAT32 : type, &local) /* one append, in the volume */
+        rc = e ? eng_series_ex(e, name, eff_type, (uint8_t)flags, &local) /* one append, in the volume */
                : TSDB_ERR_UNAVAILABLE;
     }
     if (rc == 0)
@@ -2443,14 +2452,19 @@ static int series_make(tsdb *t, const char *name, int type, const char *path, ts
 
 int tsdb_series_at(tsdb *t, const char *name, const char *path, tsdb_sid *id)
 {
-    return series_make(t, name, -1, path, id);
+    return series_make(t, name, -1, 0, path, id);
 }
 
-int tsdb_series(tsdb *t, const char *name, tsdb_sid *id) { return series_make(t, name, -1, NULL, id); }
+int tsdb_series(tsdb *t, const char *name, tsdb_sid *id) { return series_make(t, name, -1, 0, NULL, id); }
 
 int tsdb_series_create(tsdb *t, const char *name, tsdb_type type, const char *path, tsdb_sid *id)
 {
-    return series_make(t, name, (int)type, path, id);
+    return series_make(t, name, (int)type, 0, path, id);
+}
+
+int tsdb_series_create_ex(tsdb *t, const char *name, tsdb_type type, const char *path, uint32_t flags, tsdb_sid *id)
+{
+    return series_make(t, name, (int)type, flags, path, id);
 }
 
 uint32_t tsdb_volume_series_count(tsdb *t, uint32_t volume)
@@ -2506,6 +2520,20 @@ int tsdb_series_type(tsdb *t, tsdb_sid id, tsdb_type *type)
     if (ty < 0)
         return TSDB_ERR_NOTFOUND;
     *type = (tsdb_type)ty;
+    return 0;
+}
+
+int tsdb_series_flags(tsdb *t, tsdb_sid id, uint32_t *flags)
+{
+    if (!flags)
+        return TSDB_ERR_INVALID;
+    eng *e EREFM = NULL;
+    uint32_t local;
+    if (!route_meta(t, id, &e, &local))
+        return route_fail(TSDB_ERR_NOTFOUND);
+    if (eng_series_type(e, local) < 0)
+        return TSDB_ERR_NOTFOUND;
+    *flags = eng_series_flags(e, local);
     return 0;
 }
 
@@ -3415,6 +3443,44 @@ int tsdb_insert_series_values(tsdb *t, tsdb_sid series, const int64_t *ts, const
     return rc;
 }
 
+int tsdb_counter_add(tsdb *t, tsdb_sid series, int64_t ts, int64_t delta)
+{
+    if (delta == INT64_MIN)
+        return TSDB_ERR_INVALID;
+    return insert_series_slots(t, TSDB_COUNTER, series, &ts, &delta, 1);
+}
+
+int tsdb_counter_add_batch(tsdb *t, tsdb_sid series, const int64_t *ts, const int64_t *deltas, size_t n)
+{
+    if (n && (!ts || !deltas))
+        return TSDB_ERR_INVALID;
+    for (size_t i = 0; i < n; i++) {
+        if (deltas[i] == INT64_MIN)
+            return TSDB_ERR_INVALID;
+    }
+    return insert_series_slots(t, TSDB_COUNTER, series, ts, deltas, n);
+}
+
+int tsdb_counter_total(tsdb *t, tsdb_sid series, int64_t start, int64_t end, int64_t *out)
+{
+    if (!out)
+        return TSDB_ERR_INVALID;
+    *out = 0;
+    tsdb_type ty;
+    int rc = tsdb_series_type(t, series, &ty);
+    if (rc != 0)
+        return rc;
+    if (ty != TSDB_COUNTER)
+        return TSDB_ERR_INVALID;
+    tsdb_bucket *b = NULL;
+    size_t nb = 0;
+    rc = tsdb_query_agg(t, series, start, end, 0, &b, &nb);
+    if (rc == 0)
+        *out = nb ? b[0].isum : 0;
+    free(b);
+    return rc;
+}
+
 /* ---------------------------------------------------- deletes, retention */
 
 int tsdb_delete_range(tsdb *t, tsdb_sid series, int64_t start, int64_t end)
@@ -3949,7 +4015,8 @@ static void latest_fill(tsdb_latest_result *o, const latest_row *r)
     switch (r->type) {
     case TSDB_FLOAT32: { uint32_t b = (uint32_t)r->slot; memcpy(&o->v.f32, &b, 4); break; }
     case TSDB_FLOAT64: memcpy(&o->v.f64, &r->slot, 8); break;
-    case TSDB_INT64: o->v.i64 = (int64_t)r->slot; break;
+    case TSDB_INT64:
+    case TSDB_COUNTER: o->v.i64 = (int64_t)r->slot; break;
     case TSDB_BOOL: o->v.b = (uint8_t)(r->slot == 1); break;
     default: o->v.state = (uint32_t)r->slot; break;
     }
@@ -5017,6 +5084,75 @@ static int up_scan(const up_dir *d)
     return rc;
 }
 
+/* v8 SERIES records had byte 7 = 0 (reserved pad) and implicit last-write-wins (UNIQUE_TS) semantics; in v11,
+ * byte 7 is the immutable per-series flags byte where 0 means duplicate-allowing. Rewrite v8 records to carry
+ * TSDB_SERIES_UNIQUE_TS with recomputed per-record checks (idempotent across crash/retry). */
+static int up_series(const up_dir *d, bool write)
+{
+    int fd = openat(d->dirfd, "SERIES", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return TSDB_ERR_IO;
+    }
+    size_t size = (size_t)st.st_size;
+    if (size == 0) {
+        close(fd);
+        return 0;
+    }
+    uint8_t *buf = malloc(size);
+    if (!buf) {
+        close(fd);
+        return TSDB_ERR_NOMEM;
+    }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t r = pread(fd, buf + got, size - got, (off_t)got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0) {
+            free(buf);
+            close(fd);
+            return TSDB_ERR_IO;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+
+    bool changed = false;
+    size_t pos = 0;
+    while (pos < size) {
+        if (pos + 8 > size) {
+            fprintf(stderr, "tsdb: upgrade: %s/SERIES is truncated at offset %zu\n", d->path, pos);
+            free(buf);
+            return TSDB_ERR_CORRUPT;
+        }
+        uint8_t *r = buf + pos;
+        size_t nlen = (size_t)r[4] | ((size_t)r[5] << 8);
+        size_t rsz = (8 + nlen + 7) & ~(size_t)7;
+        if (nlen == 0 || nlen > 32767 || rsz > size - pos || (uint32_t)xxh64(r + 4, rsz - 4, pos) != load32(r)) {
+            fprintf(stderr, "tsdb: upgrade: %s/SERIES is damaged at offset %zu\n", d->path, pos);
+            free(buf);
+            return TSDB_ERR_CORRUPT;
+        }
+        if (r[7] == 0) {
+            r[7] = (uint8_t)TSDB_SERIES_UNIQUE_TS;
+            store32(r, (uint32_t)xxh64(r + 4, rsz - 4, pos));
+            changed = true;
+        } else if (r[7] != (uint8_t)TSDB_SERIES_UNIQUE_TS) {
+            fprintf(stderr, "tsdb: upgrade: %s/SERIES has unexpected flags 0x%x at offset %zu\n", d->path, r[7], pos);
+            free(buf);
+            return TSDB_ERR_CORRUPT;
+        }
+        pos += rsz;
+    }
+    int rc = (write && changed) ? up_put(d->dirfd, "SERIES.tmp", "SERIES", (const char *)buf, size) : 0;
+    free(buf);
+    return rc;
+}
+
 static int up_open(up_dir *d, const char *path, uint32_t index)
 {
     memset(d, 0, sizeof *d);
@@ -5063,7 +5199,11 @@ static int up_open(up_dir *d, const char *path, uint32_t index)
         return rc;
     if (d->version != PREV_FORMAT_VERSION)
         return 0;
-    return (rc = up_scan(d)) != 0 ? rc : up_manifest(d, false); /* before anything is written */
+    if ((rc = up_scan(d)) != 0)
+        return rc;
+    if ((rc = up_series(d, false)) != 0)
+        return rc;
+    return up_manifest(d, false); /* before anything is written */
 }
 
 static void up_close(up_dir *d)
@@ -5083,6 +5223,8 @@ static int up_one(const up_dir *d)
         fprintf(stderr, "tsdb: upgrade: cannot make %s/FNO\n", d->path);
         return TSDB_ERR_IO;
     }
+    if ((rc = up_series(d, true)) != 0)
+        return rc;
     if ((rc = up_manifest(d, true)) != 0)
         return rc;
     char *txt;

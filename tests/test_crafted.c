@@ -1051,6 +1051,11 @@ static void test_writer_order(const char *base)
     o.granule_rows = 4;
     eng *db;
     OK(eng_open(dir, &o, &db));
+    uint32_t s0, s1, s2;
+    OK(eng_series_ex(db, "s0", TSDB_FLOAT32, 0, &s0));
+    OK(eng_series_ex(db, "s1", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &s1));
+    OK(eng_series_ex(db, "s2", TSDB_FLOAT32, 0, &s2));
+    CHECK(s1 == 1 && s2 == 2);
     static const struct {
         uint32_t s1;
         int64_t a[3];

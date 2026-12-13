@@ -38,6 +38,8 @@ static const row rows[] = {
     {TSDB_OP_SERIES_CREATE, W, 0, "series_create"},
     {TSDB_OP_SERIES_NAME, R, 0, "series_name"},
     {TSDB_OP_SERIES_TYPE, R, 0, "series_type"},
+    {TSDB_OP_SERIES_FLAGS, R, 0, "series_flags"},
+    {TSDB_OP_SERIES_LIST, R, 0, "series_list"},
     {TSDB_OP_INSERT, W, 0, "insert"},
     {TSDB_OP_INSERT_VALUES, W, 0, "insert_values"},
     {TSDB_OP_QUERY_RAW, R, 0, "query_raw"},
@@ -100,8 +102,9 @@ static size_t build(const row *s, uint8_t *b)
     case TSDB_OP_HELLO: put32(b, TSDB_PROTOCOL_VERSION); return 4;
     case TSDB_OP_CANCEL: put32(b, 12345); return 4;
     case TSDB_OP_SERIES: b[0] = s->variant; put16(b + 1, (uint16_t)nl); memcpy(b + 3, name, nl); return 3 + nl;
-    case TSDB_OP_SERIES_CREATE: b[0] = TSDB_FLOAT32; put16(b + 1, 7); memcpy(b + 3, "ro/new2", 7); return 5 + 7;
-    case TSDB_OP_SERIES_NAME: case TSDB_OP_SERIES_TYPE: case TSDB_OP_GET_RETENTION: put64(b, id); return 8;
+    case TSDB_OP_SERIES_CREATE: b[0] = TSDB_FLOAT32; b[1] = 0; put16(b + 2, 7); memcpy(b + 4, "ro/new2", 7); return 6 + 7;
+    case TSDB_OP_SERIES_NAME: case TSDB_OP_SERIES_TYPE: case TSDB_OP_SERIES_FLAGS: case TSDB_OP_GET_RETENTION: put64(b, id); return 8;
+    case TSDB_OP_SERIES_LIST: put32(b, 16); return 16;
     case TSDB_OP_STATE: /* the create variant names a code the database does not have */
         id = sid_; put64(b, id); b[8] = s->variant; put16(b + 9, s->variant ? 3 : 2);
         memcpy(b + 11, s->variant ? "off" : "on", s->variant ? 3 : 2); return s->variant ? 14 : 13;

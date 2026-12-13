@@ -362,8 +362,8 @@ static void usage(void)
             "                                     long it held (step; --linear: interpolated), not\n"
             "                                     across gaps over --max-gap; columns twa, area\n"
             "                                     (value x ms), covered_ms, count\n"
-            "  create <series> [path] [--type T]  create a series of type T (float32, float64, int64,\n"
-            "                                     bool, state), in volume <path> if given\n"
+            "  create <series> [path] [--type T] [--unique-ts]  create a series of type T (float32, float64,\n"
+            "                                     int64, bool, state, counter), in volume <path> if given\n"
             "                                     (an existing volume: see volume add)\n"
             "  series                             list series (type, volume, partition class)\n"
             "  volume add <path>                  add a volume: a directory for series of their own\n"
@@ -454,11 +454,11 @@ static void die(const char *what, int rc)
 
 /* ------------------------------------------------------------------ import */
 
-static const char *type_names[] = {"float32", "float64", "int64", "bool", "state"};
+static const char *type_names[] = {"float32", "float64", "int64", "bool", "state", "counter"};
 
 static int parse_type(const char *s)
 {
-    for (int t = 0; t < 5; t++)
+    for (int t = 0; t < 6; t++)
         if (strcmp(s, type_names[t]) == 0)
             return t;
     return -1;
@@ -566,7 +566,8 @@ static bool parse_value(tsdb *db, tsdb_sid series, tsdb_type type, const char *v
         memcpy(out, &d, 8);
         return end != vs && !*end && !(errno == ERANGE && isinf(d)) && bits != TSDB_NULL_F64_BITS;
     }
-    case TSDB_INT64: {
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
         long long x = strtoll(vs, &end, 10);
         int64_t i = x;
         memcpy(out, &i, 8);
@@ -594,7 +595,8 @@ static int cmd_import(tsdb *db, const char *fixed_series, FILE *in)
     if (fixed_series && ((rc = tsdb_series(db, fixed_series, &fixed)) != 0 ||
                          (rc = tsdb_series_type(db, fixed, &fixed_type)) != 0))
         die(fixed_series, rc);
-    batch b[5] = {{.type = TSDB_FLOAT32}, {.type = TSDB_FLOAT64}, {.type = TSDB_INT64}, {.type = TSDB_BOOL}, {.type = TSDB_STATE}};
+    batch b[6] = {{.type = TSDB_FLOAT32}, {.type = TSDB_FLOAT64}, {.type = TSDB_INT64},
+                  {.type = TSDB_BOOL},    {.type = TSDB_STATE},   {.type = TSDB_COUNTER}};
     char *line = NULL;
     size_t cap = 0, lineno = 0, total = 0;
     ssize_t len;
@@ -661,7 +663,7 @@ static int cmd_import(tsdb *db, const char *fixed_series, FILE *in)
         if (b[type].n >= (1u << 20))
             batch_flush(db, &b[type], &total);
     }
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 6; k++) {
         batch_flush(db, &b[k], &total);
         free(b[k].s);
         free(b[k].t);
@@ -697,7 +699,8 @@ static int print_raw(void *ctx, const int64_t *ts, const tsdb_values *col, size_
         switch (col->type) {
         case TSDB_FLOAT32: fprintf(o->f, "%s\t%.9g\n", tb, ((const float *)col->values)[i]); break;
         case TSDB_FLOAT64: fprintf(o->f, "%s\t%.17g\n", tb, ((const double *)col->values)[i]); break;
-        case TSDB_INT64: fprintf(o->f, "%s\t%" PRId64 "\n", tb, ((const int64_t *)col->values)[i]); break;
+        case TSDB_INT64:
+        case TSDB_COUNTER: fprintf(o->f, "%s\t%" PRId64 "\n", tb, ((const int64_t *)col->values)[i]); break;
         case TSDB_BOOL: fprintf(o->f, "%s\t%s\n", tb, ((const uint8_t *)col->values)[i] ? "true" : "false"); break;
         default: {
             const char *name = tsdb_state_name(o->db, o->series, ((const uint32_t *)col->values)[i]);
@@ -923,7 +926,7 @@ static int cmd_query(tsdb *db, int argc, char **argv)
         die("query", rc);
     tsdb_type type = TSDB_FLOAT32;
     tsdb_series_type(db, id, &type);
-    bool all = strcmp(mode, "all") == 0, ints = type == TSDB_INT64 || type == TSDB_BOOL;
+    bool all = strcmp(mode, "all") == 0, ints = type == TSDB_INT64 || type == TSDB_BOOL || type == TSDB_COUNTER;
     if (all)
         printf("time\tcount\tsum\tmin\tmax\tavg\trange\tstddev_pop\tstddev_samp\n");
     char tb[40];
@@ -1688,7 +1691,8 @@ static int cmd_latest(tsdb *db, int argc, char **argv)
         switch (r->type) {
         case TSDB_FLOAT32: printf("%.9g\n", (double)r->v.f32); break;
         case TSDB_FLOAT64: printf("%.17g\n", r->v.f64); break;
-        case TSDB_INT64: printf("%" PRId64 "\n", r->v.i64); break;
+        case TSDB_INT64:
+        case TSDB_COUNTER: printf("%" PRId64 "\n", r->v.i64); break;
         case TSDB_BOOL: printf("%s\n", r->v.b ? "true" : "false"); break;
         default: {
             const char *sn = tsdb_state_name(db, ids[i], r->v.state);
@@ -3574,10 +3578,13 @@ int main(int argc, char **argv)
     } else if (strcmp(cmd, "create") == 0) {
         const char *name = NULL, *path = NULL;
         int type = TSDB_FLOAT32;
+        uint32_t sflags = 0;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) {
                 if ((type = parse_type(argv[++i])) < 0)
                     usage();
+            } else if (strcmp(argv[i], "--unique-ts") == 0) {
+                sflags |= TSDB_SERIES_UNIQUE_TS;
             } else if (!name) {
                 name = argv[i];
             } else if (!path) {
@@ -3589,7 +3596,7 @@ int main(int argc, char **argv)
         if (!name)
             usage();
         tsdb_sid id;
-        if ((rc = tsdb_series_create(db, name, (tsdb_type)type, path, &id)) != 0)
+        if ((rc = tsdb_series_create_ex(db, name, (tsdb_type)type, path, sflags, &id)) != 0)
             die(name, rc);
         printf("%" PRIu64 "\t", id);
         put_name(stdout, name);

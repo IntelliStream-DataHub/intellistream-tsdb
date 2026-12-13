@@ -547,10 +547,11 @@ static int judge_rows(sfill *f, const gran *x)
     int rc = granule_decode(f->cc, f->p, &g, f->asmb, 0, f->ts, NULL, f->p->grows, false);
     if (rc)
         return rc == TSDB_ERR_NOMEM ? rc : fail_part(f, TSDB_ERR_CORRUPT, "a granule of series %u does not decode", s);
+    bool strict = eng_series_mode(f->db, s) != TS_MODE_DUP;
     int64_t flo, fhi = INT64_MIN;
     for (uint32_t r = 0; r < g.count; r++) {
         int64_t t = f->ts[r];
-        if (t < g.ts_min || t > g.ts_max || (r && t <= f->ts[r - 1]))
+        if (t < g.ts_min || t > g.ts_max || (r && (strict ? t <= f->ts[r - 1] : t < f->ts[r - 1])))
             return fail_part(f, TSDB_ERR_CORRUPT, "series %u: a row outside its granule's bounds or out of order",
                              s);
         if (t < fhi || fhi == INT64_MAX)
@@ -694,13 +695,15 @@ static int sfill_prepare(sfill *f)
     const gix *ix = &f->shadow->ix;
     for (uint32_t r = 0; r < ix->nruns; r++) {
         uint32_t s = ix->rser[r], i = gix_rstart(ix, r), j = r + 1 < ix->nruns ? gix_rstart(ix, r + 1) : f->ng;
+        bool strict = eng_series_mode(db, s) != TS_MODE_DUP;
         for (uint32_t k = i; k < j; k++) {
             granule g;
             gx_load(f->shadow, k, GW_LOC | GW_TIME, &g);
             gran *e = &f->g[k];
             *e = (gran){.off = g.off, .len = g.ts_len + g.val_len, .crc = g.crc, .idx = k};
             maxlen = MAX(maxlen, e->len);
-            if (g.ts_min > g.ts_max || (k > i && g.ts_min <= gx_ts_max(f->shadow, k - 1)))
+            if (g.ts_min > g.ts_max ||
+                (k > i && (strict ? g.ts_min <= gx_ts_max(f->shadow, k - 1) : g.ts_min < gx_ts_max(f->shadow, k - 1))))
                 return fail_part(f, TSDB_ERR_CORRUPT, "series %u: granules out of time order", s);
             if (g.ts_min < lo || (hi != INT64_MAX && g.ts_max >= hi))
                 return fail_part(f, TSDB_ERR_CORRUPT, "series %u: rows outside the partition", s);

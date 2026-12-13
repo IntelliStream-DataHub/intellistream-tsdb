@@ -362,7 +362,9 @@ int granule_decode(codec_ctx *c, const part *p, const granule *g, const uint8_t 
      * (verify_checksums = 0) damaged bytes decode to any timestamps, and a 32-bit checksum is no proof of memory
      * safety either, so it is checked always: the order inside the decoder, where it costs least (dd_dec), the
      * window here, at the two ends. */
-    int rc = block_decode_ts_sorted(c, blk, g->ts_len, g->count, ts);
+    bool strict = (g->tw_flags & GT_STRICT_TS) != 0 || type == TSDB_COUNTER;
+    int rc = strict ? block_decode_ts_sorted(c, blk, g->ts_len, g->count, ts)
+                    : block_decode_ts_nondec(c, blk, g->ts_len, g->count, ts);
     if (rc == 0 && (ts[0] < g->ts_min || ts[g->count - 1] > g->ts_max))
         rc = TSDB_ERR_CORRUPT;
     if (rc == 0 && v)
@@ -663,7 +665,9 @@ static int pw_push_index(part_writer *w, const granule *g)
         return pw_disorder(w, g->series, g->ts_min, g->ts_max);
     if (w->ng) {
         const granule *p = &w->idx[w->ng - 1];
-        if (g->series < p->series || (g->series == p->series && g->ts_min <= p->ts_max))
+        bool strict = (g->tw_flags & GT_STRICT_TS) != 0;
+        if (g->series < p->series ||
+            (g->series == p->series && (strict ? g->ts_min <= p->ts_max : g->ts_min < p->ts_max)))
             return pw_disorder(w, g->series, p->ts_max, g->ts_min);
     }
     if (w->ng == w->idx_cap) {
@@ -685,8 +689,9 @@ static int pw_push_index(part_writer *w, const granule *g)
 
 static int pw_emit(part_writer *w, uint32_t series, int type, const int64_t *ts, const void *v, size_t n)
 {
+    bool strict = eng_series_mode(w->db, series) != TS_MODE_DUP;
     for (size_t i = 1; i < n; i++)
-        if (UNLIKELY(ts[i] <= ts[i - 1]))
+        if (UNLIKELY(strict ? ts[i] <= ts[i - 1] : ts[i] < ts[i - 1]))
             return pw_disorder(w, series, ts[i - 1], ts[i]);
     granule g;
     memset(&g, 0, sizeof g);
@@ -698,6 +703,8 @@ static int pw_emit(part_writer *w, uint32_t series, int type, const int64_t *ts,
         return TSDB_ERR_NOMEM;
     granule_stats(type, v, n, &g);
     granule_twa(type, ts, v, n, &g);
+    if (strict)
+        g.tw_flags |= GT_STRICT_TS;
     if (w->lf_on && lf_granule(&w->lf, &w->nlf, &w->lfcap, series, type, ts, v, n, g.nulls) != 0)
         return TSDB_ERR_NOMEM;
     g.series = series;
@@ -787,7 +794,8 @@ static void hc_rows_in(const granule *g, uint64_t gap, int64_t a, int64_t b, uin
         in = (pre == 0) + (post == 0);
     }
     uint64_t h = g->count > out ? g->count - out : 0;
-    *hi = h < wlen ? h : wlen; /* stamps are distinct integers */
+    bool strict = (g->tw_flags & GT_STRICT_TS) != 0;
+    *hi = (strict && h > wlen) ? wlen : h; /* distinct integer stamps only when strict */
     *lo = in < *hi ? in : *hi;
 }
 
@@ -1438,8 +1446,9 @@ int parts_commit(eng *db, part **ps, size_t n)
             return rc;
     }
     char intent[64] = "";
-    if (n > 1) {
-        size_t cap = 32 + n * 200, len = 0;
+    const tsdb_write_idemp *idemp = (!db->jr && cur_write_idemp && cur_write_idemp->seq) ? cur_write_idemp : NULL;
+    if (n > 1 || idemp) {
+        size_t cap = 128 + n * 200, len = 0;
         char *buf = malloc(cap);
         if (!buf)
             return TSDB_ERR_NOMEM;
@@ -1448,6 +1457,14 @@ int parts_commit(eng *db, part **ps, size_t n)
             len += (size_t)r < cap - len ? (size_t)r : cap - len - 1;
         for (size_t i = 0; i < n && len + 1 < cap; i++) {
             r = snprintf(buf + len, cap - len, "%s %s\n", ps[i]->pending, ps[i]->name);
+            if (r > 0)
+                len += (size_t)r < cap - len ? (size_t)r : cap - len - 1;
+        }
+        if (idemp && len + 1 < cap) {
+            char hex[33];
+            for (int k = 0; k < 16; k++)
+                snprintf(hex + 2 * k, 3, "%02x", idemp->session[k]);
+            r = snprintf(buf + len, cap - len, "session %s %" PRIu64 "\n", hex, idemp->seq);
             if (r > 0)
                 len += (size_t)r < cap - len ? (size_t)r : cap - len - 1;
         }
@@ -1479,6 +1496,13 @@ int parts_commit(eng *db, part **ps, size_t n)
     }
     if (eng_sync_dir(db, "fsync of the directory after publishing parts") != 0)
         return TSDB_ERR_IO; /* not published; the next open lists the parts that made it */
+    if (idemp && db->sess) {
+        sess_tab_record(db->sess, idemp->session, idemp->seq);
+        if (sess_tab_save_eng(db, db->opt.fsync) != 0) {
+            eng_fail(db, "saving SESSIONS after publishing parts", errno ? errno : EIO);
+            return TSDB_ERR_IO;
+        }
+    }
     if (intent[0])
         unlinkat(db->dirfd, intent, 0);
     return 0;
@@ -1556,12 +1580,24 @@ bool intent_unseal(char *buf, size_t len)
     return true;
 }
 
-/* Parses an intent into its n renames; false when it is torn or damaged. */
-static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[128], size_t *n)
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return 10 + (c - 'a');
+    return -1;
+}
+
+/* Parses an intent into its n renames and optional trailing session line; false when torn or damaged. */
+static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[128], size_t *n, bool *has_sess,
+                         uint8_t sess[16], uint64_t *seq)
 {
     *tmp = NULL;
     *fin = NULL;
     *n = 0;
+    *has_sess = false;
+    *seq = 0;
     if (!intent_unseal(buf, len))
         return false;
     char extra;
@@ -1570,7 +1606,7 @@ static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[1
     if (!next)
         return false;
     *next = '\0';
-    if (sscanf(line, "tsdb-intent 3 %zu%c", &count, &extra) != 1 || count < 2 || count > 1u << 20)
+    if (sscanf(line, "tsdb-intent 3 %zu%c", &count, &extra) != 1 || count < 1 || count > 1u << 20)
         return false;
     *tmp = malloc(count * sizeof **tmp);
     *fin = malloc(count * sizeof **fin);
@@ -1586,7 +1622,27 @@ static bool intent_parse(char *buf, size_t len, char (**tmp)[96], char (**fin)[1
         if (!next)
             break;
     }
-    return *n == count && !next;
+    if (*n != count)
+        return false;
+    if (next) {
+        line = next + 1;
+        if (strchr(line, '\n') != NULL)
+            return false;
+        char hex[33];
+        uint64_t sq = 0;
+        if (sscanf(line, "session %32s %" SCNu64 "%c", hex, &sq, &extra) != 2 || strlen(hex) != 32 || sq == 0)
+            return false;
+        for (int k = 0; k < 16; k++) {
+            int hi = hex_nibble(hex[2 * k]), lo = hex_nibble(hex[2 * k + 1]);
+            if (hi < 0 || lo < 0)
+                return false;
+            sess[k] = (uint8_t)((hi << 4) | lo);
+        }
+        *has_sess = true;
+        *seq = sq;
+        return true;
+    }
+    return count >= 2;
 }
 
 /* ------------------------------------------------------ atomic drops */
@@ -1934,6 +1990,9 @@ int intents_recover(eng *db)
             }
             char (*tmp)[96] = NULL, (*fin)[128] = NULL;
             size_t n;
+            bool has_sess = false;
+            uint8_t isess[16];
+            uint64_t iseq = 0;
             bool forward = false; /* rolled forward: its parts are under their final names, by this open or not */
             if ((size_t)st.st_size >= sizeof INTENT_V4_HEAD - 1 &&
                 memcmp(buf, INTENT_V4_HEAD, sizeof INTENT_V4_HEAD - 1) == 0) {
@@ -1948,7 +2007,7 @@ int intents_recover(eng *db)
                 int r = drop_intent_recover(db, e->d_name, buf, (size_t)st.st_size);
                 rc = r < 0 ? r : 0;
                 forward = r > 0;
-            } else if (!intent_parse(buf, (size_t)st.st_size, &tmp, &fin, &n)) {
+            } else if (!intent_parse(buf, (size_t)st.st_size, &tmp, &fin, &n, &has_sess, isess, &iseq)) {
                 fprintf(stderr, "tsdb: insert intent %s is torn: the insert is rolled back\n", e->d_name);
             } else {
                 size_t missing = 0, renamed = 0;
@@ -1974,6 +2033,10 @@ int intents_recover(eng *db)
                                     tmp[i], strerror(errno));
                             rc = TSDB_ERR_IO;
                         }
+                    }
+                    if (rc == 0 && has_sess && db->sess) {
+                        sess_tab_record(db->sess, isess, iseq);
+                        rc = sess_tab_save_eng(db, db->opt.fsync);
                     }
                 }
             }

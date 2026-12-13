@@ -247,10 +247,11 @@ static void hints_push(eng *db, const uint32_t *id, size_t n, bool rescan)
 
 /* The entry of f->series after a publish that brought f (design-latest.md 3). A known entry below the drop floor
  * reads as unknown (ts) (L20). Stores only a change; ids made unknown go to h. */
-static lt_ent fold_next(const ltab *t, const lfold *f, lt_ent e)
+static lt_ent fold_next(eng *db, const ltab *t, const lfold *f, lt_ent e)
 {
     bool floor = e.st == LE_KNOWN && e.ts < t->drop_floor;
     bool hasr = f->flags & LF_R;
+    ts_mode mode = eng_series_mode(db, f->series);
     lt_ent n = e;
     switch (e.st) {
     case LE_EMPTY:
@@ -258,13 +259,21 @@ static lt_ent fold_next(const ltab *t, const lfold *f, lt_ent e)
             n = (lt_ent){LE_KNOWN, f->r_ts, f->r_slot};
         break;
     case LE_KNOWN:
-        if (hasr && f->r_ts >= e.ts)
-            n = (lt_ent){LE_KNOWN, f->r_ts, f->r_slot};
-        else if (!floor && (f->flags & LF_N) && e.ts >= f->n_lo && e.ts <= f->n_hi)
-            n = (lt_ent){LE_UNKNOWN, e.ts, 0}; /* the null may have overwritten the row (never known at an older one) */
+        if (mode == TS_MODE_COUNTER) {
+            if (hasr && f->r_ts > e.ts)
+                n = (lt_ent){LE_KNOWN, f->r_ts, f->r_slot};
+            else if (hasr && f->r_ts == e.ts)
+                n = floor ? (lt_ent){LE_UNKNOWN, e.ts, 0}
+                          : (lt_ent){LE_KNOWN, e.ts, (uint64_t)counter_slot_add((int64_t)e.x, (int64_t)f->r_slot)};
+        } else {
+            if (hasr && f->r_ts >= e.ts)
+                n = (lt_ent){LE_KNOWN, f->r_ts, f->r_slot};
+            else if (!floor && mode == TS_MODE_UNIQUE && (f->flags & LF_N) && e.ts >= f->n_lo && e.ts <= f->n_hi)
+                n = (lt_ent){LE_UNKNOWN, e.ts, 0}; /* the null may have overwritten the row (never known at an older one) */
+        }
         break;
     default:
-        if (hasr && f->r_ts >= e.ts)
+        if (hasr && (mode == TS_MODE_COUNTER ? f->r_ts > e.ts : f->r_ts >= e.ts))
             n = (lt_ent){LE_KNOWN, f->r_ts, f->r_slot};
     }
     return n;
@@ -276,7 +285,7 @@ static void fold_one(eng *db, ltab *t, const lfold *f, lt_sec *h)
     lt_ent e;
     if (!lt_load(t, id, &e)) /* capped: no entry */
         return;
-    lt_ent n = fold_next(t, f, e);
+    lt_ent n = fold_next(db, t, f, e);
     if (n.st == LE_UNKNOWN && e.st == LE_KNOWN)
         hints_add(h, id);
     if (n.st == e.st && n.ts == e.ts && n.x == e.x)
@@ -394,7 +403,7 @@ void lt_begin_flush(eng *db, lt_sec *sec, part **ps, size_t n)
                 lt_hook(db, LH_WINDOW_MID);
             if ((f->series >> LT_PAGE_BITS) >= t->npg || !lt_load(t, f->series, &e))
                 continue;
-            lt_ent nx = fold_next(t, f, e);
+            lt_ent nx = fold_next(db, t, f, e);
             if (nx.st == LE_UNKNOWN && e.st == LE_KNOWN) { /* a null may have overwritten the row: step 3 */
                 if (sec->nnote == sec->capnote) {
                     size_t c = sec->capnote ? 2 * sec->capnote : 64;
@@ -686,7 +695,8 @@ static bool slot_of_last(int type, double d, uint64_t *slot)
         memcpy(slot, &d, 8);
         return true;
     }
-    case TSDB_INT64: {
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
         if (!(d > -9007199254740992.0 && d < 9007199254740992.0))
             return false;
         *slot = (uint64_t)(int64_t)d;
@@ -760,13 +770,25 @@ static int build_block(eng *db, ltab *t, uint32_t b0, uint32_t b1)
             int64_t tmax = gx_ts_max(p, j - 1);
             uint64_t w = pg->e[2 * i];
             bool take;
-            if (*nw & bit)
-                take = tmax >= lt_dec(w);
-            else if (*uw & ubit)
-                take = tmax >= lt_dec(w);
-            else
+            bool ctr_tie = false;
+            if (*nw & bit) {
+                int64_t prev_t = lt_dec(w);
+                if (tmax == prev_t && eng_series_mode(db, s) == TS_MODE_COUNTER)
+                    ctr_tie = true;
+                take = tmax >= prev_t;
+            } else if (*uw & ubit) {
+                int64_t prev_t = lt_dec(w);
+                take = eng_series_mode(db, s) == TS_MODE_COUNTER ? tmax > prev_t : tmax >= prev_t;
+            } else {
                 take = true; /* empty */
-            if (take) {
+            }
+            if (ctr_tie) {
+                /* Two parts share tmax for a counter: must sum across parts on lookup. */
+                *nw &= ~bit;
+                *uw |= ubit;
+                pg->e[2 * i] = lt_enc(tmax);
+                pg->e[2 * i + 1] = 0;
+            } else if (take) {
                 pg->e[2 * i] = lt_enc(tmax);
                 pg->e[2 * i + 1] = ((uint64_t)pi << 32) | (j - 1);
                 *nw |= bit;
@@ -794,10 +816,15 @@ static int build_block(eng *db, ltab *t, uint32_t b0, uint32_t b1)
         } else if (type < 0) {
             bound = ts;
         } else if (gb.tw_flags & GT_LAST_NULL) {
-            bound = ts == INT64_MIN ? INT64_MIN : ts - 1;
-            if (ts == INT64_MIN) { /* no non-null row can be at ts and every row seen is at or below it */
-                pg->e[2 * i] = pg->e[2 * i + 1] = 0;
-                continue;
+            ts_mode sm = eng_series_mode(db, b0 + k);
+            if (sm == TS_MODE_UNIQUE) {
+                bound = ts == INT64_MIN ? INT64_MIN : ts - 1;
+                if (ts == INT64_MIN) { /* no non-null row can be at ts and every row seen is at or below it */
+                    pg->e[2 * i] = pg->e[2 * i + 1] = 0;
+                    continue;
+                }
+            } else {
+                bound = ts; /* dup/counter: an earlier non-null row may exist at ts */
             }
         } else if (slot_of_last(type, gb.tw_last, &slot)) {
             unknown = false;
@@ -1013,7 +1040,22 @@ static void lookup_hold(eng *db, const uint32_t *local, size_t m, const int64_t 
         if (tc && (!bsrc || tts > bts)) {
             bsrc = 3, bts = tts, bslot = x->e.x;
         }
-        if (unk && (!bsrc || bts < ubound)) { /* no memtable row at or above the bound: the parts must be read */
+        if (out[i].type == TSDB_COUNTER) {
+            /* Counter deltas at the same timestamp across active/flushing/parts must be summed by search. */
+            bool tie = false;
+            if (bsrc == 1 && ((x->f.st == MC_CAND && x->f.cts == bts) || (tc && tts == bts)))
+                tie = true;
+            else if (bsrc == 2 && (tc && tts == bts))
+                tie = true;
+            if (tie || (unk && (!bsrc || bts <= ubound))) {
+                if (unk && (!bsrc || bts <= ubound)) {
+                    (*n_floor)++;
+                    hints_add(hints, local[i]);
+                }
+                need[i] = true;
+                continue;
+            }
+        } else if (unk && (!bsrc || bts < ubound)) { /* no memtable row at or above the bound: the parts must be read */
             (*n_floor)++;
             hints_add(hints, local[i]);
             need[i] = true;

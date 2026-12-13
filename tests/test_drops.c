@@ -124,7 +124,7 @@ static void make_fixture(const char *dir)
     if (!db)
         return;
     tsdb_sid id;
-    CHECK(tsdb_series(db, "s", &id) == 0);
+    CHECK(tsdb_series_create_ex(db, "s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id) == 0);
     CHECK(put(db, id, 0, 0, 2500, 1) == 0); /* 500 rows of it nothing overwrites: its retirement shows */
     CHECK(put(db, id, 0, 0, 2000, 2) == 0);
     if (fixture_parts == 3)

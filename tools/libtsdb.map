@@ -33,6 +33,7 @@
         tsdb_ec_xmalloc;
         tsdb_health_reset_up;
         tsdb_health_set_down_ms;
+        tsdb_set_write_idemp;
         tsdb_test_before_parts;
         tsdb_test_class_switch;
         tsdb_test_deferred_retires;

@@ -1959,7 +1959,7 @@ static void poke_server(pid_t pid)
         return;
     tsdbc_set_timeout(c, 2000);
     tsdb_sid id;
-    if (tsdbc_series(c, "jepsen.poke", 1, &id) == 0) { /* a series of its own, that no check reads: a row of it is a WAL write at once */
+    if (tsdbc_series_create_ex(c, "jepsen.poke", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &id) == 0) { /* a series of its own, that no check reads: a row of it is a WAL write at once */
         int64_t ts = (int64_t)time(NULL) * 1000 + (int64_t)(now_ns() / 1000000 % 1000);
         float v = 1.0f;
         tsdbc_insert_series(c, id, &ts, &v, 1);
@@ -4732,7 +4732,7 @@ static void tier_fill_tick(uint64_t r)
         tsdbc *c = NULL;
         if (connect_own_ms(atomic_load(&port), atomic_load(&server_pid), &c, 3000) == 0 && c) {
             tsdbc_set_timeout(c, 5000);
-            (void)tsdbc_series(c, "jepsen.fillprobe", 1, &fill_probe_sid);
+            (void)tsdbc_series_create_ex(c, "jepsen.fillprobe", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &fill_probe_sid);
             tsdbc_close(c);
         }
     }
@@ -7319,7 +7319,7 @@ static int create_series(int from, int to)
     for (int s = from; s < to; s++) {
         char name[32];
         snprintf(name, sizeof name, "jepsen.%d", s);
-        if (REQ("create of a series", tsdbc_series(c, name, 1, &ids[s]))) {
+        if (REQ("create of a series", tsdbc_series_create_ex(c, name, TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &ids[s]))) {
             fprintf(stderr, "jepsen: cannot create series\n");
             tsdbc_close(c);
             pid_t pid = atomic_load(&server_pid); /* did the server end in the middle of it (a SIGSEGV)? say how */

@@ -262,7 +262,23 @@ int tsdbc_query_twa_bounds(tsdbc *c, tsdb_sid series, int64_t start, int64_t end
 /* Value types and nulls, as tsdb_series_create,
  * tsdb_insert_values, tsdb_query_values and the state dictionary. */
 int tsdbc_series_create(tsdbc *c, const char *name, tsdb_type type, const char *path, tsdb_sid *id);
+int tsdbc_series_create_ex(tsdbc *c, const char *name, tsdb_type type, const char *path, uint32_t flags, tsdb_sid *id);
 int tsdbc_series_type(tsdbc *c, tsdb_sid id, tsdb_type *type);
+int tsdbc_series_flags(tsdbc *c, tsdb_sid id, uint32_t *flags);
+
+typedef struct tsdbc_series_entry {
+    tsdb_sid id;
+    tsdb_type type;
+    uint32_t flags;
+    char *name;
+} tsdbc_series_entry;
+int tsdbc_series_list(tsdbc *c, const char *prefix, uint32_t limit, uint64_t cursor, tsdbc_series_entry **out,
+                      size_t *nout, uint64_t *next_cursor);
+void tsdbc_series_list_free(tsdbc_series_entry *entries, size_t n);
+
+int tsdbc_counter_add(tsdbc *c, tsdb_sid series, int64_t ts, int64_t delta);
+int tsdbc_counter_add_batch(tsdbc *c, tsdb_sid series, const int64_t *ts, const int64_t *deltas, size_t n);
+int tsdbc_counter_total(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, int64_t *total);
 int tsdbc_insert_values(tsdbc *c, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n);
 int tsdbc_insert_series_values(tsdbc *c, tsdb_sid series, const int64_t *ts, const tsdb_values *values, size_t n);
 int tsdbc_insert_values_async(tsdbc *c, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values,

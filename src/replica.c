@@ -745,6 +745,28 @@ static void unlink_due(eng *db)
         pthread_mutex_unlock(&rp->unl_mu);
         if (n == 0)
             return;
+        if (db->sess) {
+            if (sess_tab_save_eng(db, db->opt.fsync) != 0) {
+                /* Put segments back in front (growing rp->unl if needed); retry on next call. */
+                pthread_mutex_lock(&rp->unl_mu);
+                if (rp->nunl + n > rp->capunl) {
+                    size_t c = (rp->nunl + n) * 2;
+                    void *p = realloc(rp->unl, c * sizeof *rp->unl);
+                    if (!p) {
+                        pthread_mutex_unlock(&rp->unl_mu);
+                        eng_fail(db, "saving SESSIONS before removing replica WAL segments", ENOMEM);
+                        return;
+                    }
+                    rp->unl = p;
+                    rp->capunl = c;
+                }
+                memmove(rp->unl + n, rp->unl, rp->nunl * sizeof *rp->unl);
+                memcpy(rp->unl, seqs, n * sizeof *seqs);
+                rp->nunl += n;
+                pthread_mutex_unlock(&rp->unl_mu);
+                return;
+            }
+        }
         size_t done = 0;
         for (; done < n; done++) {
             char name[64];
@@ -1753,6 +1775,21 @@ static int commit_prepare(eng *db, struct replica *rp, const wal_rec *wr, const 
  * RP_AGAIN when a cut came meanwhile: what the prepare made is dropped (the cut may have removed this very marker and
  * its files), and the loop reads the record at the cursor again. The publish runs under rp->mu: no cut between the
  * check and the parts. */
+static void apply_commit_sessions(eng *db, const mk *m)
+{
+    if (!db->sess || !(m->flags & MKC_SESSION))
+        return;
+    const mk_commit *c = &m->u.commit;
+    if (!c->sessions)
+        return;
+    for (uint16_t i = 0; i < c->nsessions; i++) {
+        uint8_t sess[16];
+        uint64_t sseq = 0;
+        mk_sess_get(c->sessions, i, sess, &sseq);
+        sess_tab_record(db->sess, sess, sseq);
+    }
+}
+
 static int apply_commit(eng *db, struct replica *rp, uint64_t seq, const wal_rec *wr, const mk *m)
 {
     const mk_commit *c = &m->u.commit;
@@ -1761,14 +1798,19 @@ static int apply_commit(eng *db, struct replica *rp, uint64_t seq, const wal_rec
     for (size_t i = 0; i < rp->ncm; i++)
         if (rp->cm[i].last == last)
             ci = i;
-    if (last <= rp->rs.done && eng_test_mutant != MUT_REPLICA_NO_DONE_SKIP)
+    if (last <= rp->rs.done && eng_test_mutant != MUT_REPLICA_NO_DONE_SKIP) {
+        apply_commit_sessions(db, m);
         return 0; /* a replay: its parts are listed */
+    }
     if (rp->rs.doing_pos == last && eng_test_mutant != MUT_REPLICA_NO_DONE_SKIP && rs_committed(db, rp)) {
         rp->rs.done = last;
         rp->rs.doing_pos = rp->rs.doing_b0 = rp->rs.doing_n = 0;
         int rc = rs_save(db, &rp->rs);
-        if (rc == 0 && ci < rp->ncm)
-            cm_remove(db, rp, ci, true);
+        if (rc == 0) {
+            apply_commit_sessions(db, m);
+            if (ci < rp->ncm)
+                cm_remove(db, rp, ci, true);
+        }
         return rc;
     }
     if (c->flush_through >= seq || c->nfiles == 0 || ci == rp->ncm || rp->cm[ci].nf != c->nfiles) {
@@ -1836,8 +1878,11 @@ static int apply_commit(eng *db, struct replica *rp, uint64_t seq, const wal_rec
     rp->rs.doing_pos = rp->rs.doing_b0 = rp->rs.doing_n = 0;
     if (rc == 0)
         rc = rs_save(db, &rp->rs);
-    if (rc == 0 && ci < rp->ncm)
-        cm_remove(db, rp, ci, true);
+    if (rc == 0) {
+        apply_commit_sessions(db, m);
+        if (ci < rp->ncm)
+            cm_remove(db, rp, ci, true);
+    }
     return rc;
 }
 
@@ -2085,6 +2130,8 @@ static int apply_rows(eng *db, struct replica *rp, uint64_t seq, const wal_rec *
             atomic_store_explicit(&db->wal_appended, app + nrows, memory_order_release);
         }
         pthread_mutex_unlock(&db->buf_lock);
+        if (rc == 0 && cr.has_session && db->sess)
+            sess_tab_record(db->sess, cr.session, cr.seq);
         wal_col_rows_free(&cr);
         if (rc)
             eng_fail(db, "applying a committed record to the memtable", ENOMEM);
@@ -2188,6 +2235,8 @@ static int apply_rows(eng *db, struct replica *rp, uint64_t seq, const wal_rec *
         if (rc)
             eng_fail(db, "applying a committed record to the memtable", ENOMEM);
     }
+    if (rc == 0 && is_col && cr.has_session && db->sess)
+        sess_tab_record(db->sess, cr.session, cr.seq);
     free(heap);
     wal_col_rows_free(&cr);
     return rc;
@@ -2289,7 +2338,12 @@ static int apply_marker(eng *db, struct replica *rp, uint64_t seq, const wal_rec
             replica_now_advance(db, m.u.now.now_ms);
         return 0;
     case MK_SERIES:
-        return eng_series_apply(db, m.u.series.name, m.u.series.name_len, (int)m.u.series.vtype, m.u.series.id);
+        return eng_series_apply(db, m.u.series.name, m.u.series.name_len, (int)m.u.series.vtype, m.u.series.sflags,
+                                m.u.series.id);
+    case MK_SESSION:
+        if (db->sess)
+            sess_tab_record(db->sess, m.u.session.session, m.u.session.seq);
+        return 0;
     case MK_STATE:
         return eng_state_apply(db, m.u.state.name, m.u.state.name_len, m.u.state.id);
     case MK_RETENTION:
@@ -3737,6 +3791,7 @@ void jr_stage_abort(eng *db, struct jr_staged *st)
         leader_links_unlink(db, st->keys, st->n);
     free(st->files);
     free(st->keys);
+    free(st->sessions);
     memset(st, 0, sizeof *st);
 }
 
@@ -3828,11 +3883,14 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
     size_t len = st->files_len;
     uint64_t *keys = st->keys;
     size_t nkeys = st->n;
-    memset(st, 0, sizeof *st); /* leader_commit owns files/keys from here */
+    uint8_t *sessions = st->sessions;
+    uint16_t nsessions = st->nsessions;
+    memset(st, 0, sizeof *st); /* leader_commit owns files/keys/sessions from here */
 
     int rc = leader_links_reserve(db, ja->n);
     if (rc) {
         free(files);
+        free(sessions);
         leader_links_unlink(db, keys, nkeys);
         free(keys);
         return rc;
@@ -3843,9 +3901,29 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
     mk m = {.type = MK_COMMIT, .span = 1};
     m.u.commit = (mk_commit){.op = (uint8_t)ja->op, .keys_form = MK_KEYS_NONE, .nfiles = (uint32_t)ja->n,
                              .flush_through = through, .events = 1, .files = files, .files_len = len};
+    uint8_t sess_stack[24];
+    if (nsessions > 0 && sessions) {
+        m.flags |= MKC_SESSION;
+        m.u.commit.nsessions = nsessions;
+        m.u.commit.sessions = sessions;
+    } else if (cur_write_idemp && cur_write_idemp->seq) {
+        mk_sess_put(sess_stack, 0, cur_write_idemp->session, cur_write_idemp->seq);
+        m.flags |= MKC_SESSION;
+        m.u.commit.nsessions = 1;
+        m.u.commit.sessions = sess_stack;
+    }
     uint64_t fno = 0, lst = 0;
     struct lnote ln = {keys, ja->n};
     const bool late = eng_test_mutant == MUT_LEADER_NOTE_LATE; /* planted: noted after the append and its sync */
+    bool has_sess = (m.flags & MKC_SESSION) != 0 && db->sess != NULL;
+    if (has_sess && (rc = sess_tab_pin_reserve(db->sess)) != 0) {
+        free(files);
+        free(sessions);
+        leader_links_release(db, ja->n);
+        leader_links_unlink(db, keys, nkeys);
+        free(keys);
+        return rc;
+    }
     rc = wal_markers_mk_at(db, &m, 1, &fno, &lst, late ? NULL : leader_links_note, &ln);
     free(files);
     if (fno && leader_test_marker_hook)
@@ -3857,9 +3935,31 @@ static int leader_commit(eng *db, const struct jr_commit_arg *ja)
         leader_links_unlink(db, keys, nkeys); /* no marker names them */
     } /* else noted: in the log, they go with its segment */
     free(keys);
-    if (rc)
+    if (rc) {
+        if (has_sess)
+            sess_tab_pin_cancel(db->sess);
+        free(sessions);
         return rc; /* the marker may be in the log (a failed sync): the engine is failed by the WAL's own rules */
+    }
+    if (has_sess) {
+        if (fno)
+            sess_tab_pin(db->sess, fno);
+        else
+            sess_tab_pin_cancel(db->sess);
+    }
     rc = leader_marker_wait(db, fno, "a COMMIT marker was appended but its commit point did not come");
+    if (has_sess && fno) {
+        if (rc == 0) {
+            for (uint16_t si = 0; si < m.u.commit.nsessions; si++) {
+                uint8_t ss[16];
+                uint64_t sq;
+                mk_sess_get(m.u.commit.sessions, si, ss, &sq);
+                sess_tab_record(db->sess, ss, sq);
+            }
+        }
+        sess_tab_unpin(db->sess, fno);
+    }
+    free(sessions);
     lead_pos = rc == 0 ? fno : 0;
     return rc;
 }
@@ -4045,24 +4145,90 @@ int jr_markers(eng *db, const mk *m, size_t n, const char *what)
     return leader_marker_wait(db, last, what);
 }
 
-static int jr_dict(eng *db, uint16_t type, uint32_t id, const char *name, size_t len, int vtype)
+static int jr_dict(eng *db, uint16_t type, uint32_t id, const char *name, size_t len, int vtype, uint8_t flags)
 {
     mk m = {.type = type, .span = 1};
-    if (type == MK_SERIES)
-        m.u.series = (mk_series){.id = id, .vtype = (uint32_t)vtype, .name = name, .name_len = (uint32_t)len};
-    else
+    if (type == MK_SERIES) {
+        m.flags = flags;
+        m.u.series = (mk_series){.id = id, .vtype = (uint32_t)vtype, .sflags = flags, .name = name,
+                                 .name_len = (uint32_t)len};
+    } else {
         m.u.state = (mk_state){.id = id, .name = name, .name_len = (uint32_t)len};
+    }
     return jr_markers(db, &m, 1, "a SERIES or STATE marker was appended but its commit point did not come");
 }
 
-int jr_dict_series(void *db, uint32_t id, const char *name, size_t len, int type)
+int jr_dict_series(void *db, uint32_t id, const char *name, size_t len, int type, uint8_t flags)
 {
-    return jr_dict(db, MK_SERIES, id, name, len, type);
+    return jr_dict(db, MK_SERIES, id, name, len, type, flags);
 }
 
-int jr_dict_state(void *db, uint32_t id, const char *name, size_t len, int type)
+int jr_dict_state(void *db, uint32_t id, const char *name, size_t len, int type, uint8_t flags)
 {
-    return jr_dict(db, MK_STATE, id, name, len, type);
+    (void)flags;
+    return jr_dict(db, MK_STATE, id, name, len, type, 0);
+}
+
+static void sess_pin_on_append(eng *db, uint64_t fno, void *arg)
+{
+    uint64_t *pinned_fno = arg;
+    if (db->sess && fno) {
+        sess_tab_pin(db->sess, fno);
+        *pinned_fno = fno;
+    }
+}
+
+int jr_session(eng *db, const uint8_t session[16], uint64_t seq)
+{
+    mk m = {.type = MK_SESSION, .span = 1};
+    memcpy(m.u.session.session, session, 16);
+    m.u.session.seq = seq;
+    if (eng_jr(db)) {
+        const char *what = "a SESSION marker was appended but its commit point did not come";
+        if (db->sess) {
+            int prc = sess_tab_pin_reserve(db->sess);
+            if (prc)
+                return prc;
+        }
+        uint64_t last = 0;
+        int rc = jr_markers_append(db, &m, 1, what, &last);
+        if (rc || last == 0) {
+            if (db->sess)
+                sess_tab_pin_cancel(db->sess);
+            return rc;
+        }
+        if (db->sess)
+            sess_tab_pin(db->sess, last);
+        rc = leader_marker_wait(db, last, what);
+        if (db->sess) {
+            if (rc == 0)
+                sess_tab_commit_pin(db->sess, last, session, seq);
+            else
+                sess_tab_unpin(db->sess, last);
+        }
+        return rc;
+    }
+    if (db->wal_enabled) {
+        if (db->sess) {
+            int prc = sess_tab_pin_reserve(db->sess);
+            if (prc)
+                return prc;
+        }
+        uint64_t f = 0, l = 0, pinned_fno = 0;
+        int rc = wal_markers_mk_at(db, &m, 1, &f, &l, db->sess ? sess_pin_on_append : NULL, &pinned_fno);
+        if (db->sess) {
+            if (pinned_fno) {
+                if (rc == 0)
+                    sess_tab_commit_pin(db->sess, pinned_fno, session, seq);
+                else
+                    sess_tab_unpin(db->sess, pinned_fno);
+            } else {
+                sess_tab_pin_cancel(db->sess);
+            }
+        }
+        return rc;
+    }
+    return 0;
 }
 
 static int leader_retention(eng *db, const struct jr_ret_arg *ra)

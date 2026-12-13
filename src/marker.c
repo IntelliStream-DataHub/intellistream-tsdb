@@ -36,7 +36,7 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "marker payloads are l
 
 static const char *const type_names[] = {NULL,    "COMMIT", "DROP", "RETENTION", "EPOCH", "FEED_SLOT", "CLASS",
                                          "SERIES", "STATE",  "SLOT", "NOW",       "COLD",  "GC",        "DIGEST",
-                                         "UNSETTLE", "DROP_OBJ"};
+                                         "UNSETTLE", "DROP_OBJ", "SESSION"};
 _Static_assert(sizeof type_names / sizeof type_names[0] == MK_TYPE_LAST + 1, "a name per type");
 
 int mk_test_mutant;
@@ -64,7 +64,7 @@ bool mk_type_admitted(uint16_t type, bool ec, bool tier)
 static bool defined(uint16_t t)
 {
     return (t >= MK_COMMIT && t <= MK_EPOCH) || t == MK_CLASS || t == MK_SERIES || t == MK_STATE || t == MK_NOW ||
-           t == MK_COLD || t == MK_GC || t == MK_DIGEST || t == MK_UNSETTLE || t == MK_DROP_OBJ;
+           t == MK_COLD || t == MK_GC || t == MK_DIGEST || t == MK_UNSETTLE || t == MK_DROP_OBJ || t == MK_SESSION;
 }
 
 uint32_t mk_span(const mk *m)
@@ -252,6 +252,20 @@ const uint8_t *mk_oid_at(const uint8_t *oids, uint32_t i)
     return oids + (size_t)i * MK_OID;
 }
 
+void mk_sess_put(uint8_t *buf, uint32_t i, const uint8_t session[16], uint64_t seq)
+{
+    uint8_t *p = buf + (size_t)i * 24;
+    memcpy(p, session, 16);
+    put64(p + 16, seq);
+}
+
+void mk_sess_get(const uint8_t *buf, uint32_t i, uint8_t session[16], uint64_t *seq)
+{
+    const uint8_t *p = buf + (size_t)i * 24;
+    memcpy(session, p, 16);
+    *seq = get64(p + 16);
+}
+
 void mk_table_get(const uint8_t *table, uint32_t bucket, int64_t *lo, int64_t *hi)
 {
     memcpy(lo, table + (size_t)bucket * 16, 8);
@@ -264,9 +278,9 @@ void mk_table_put(uint8_t *table, uint32_t bucket, int64_t lo, int64_t hi)
     memcpy(table + (size_t)bucket * 16 + 8, &hi, 8);
 }
 
-static int decode_commit(const uint8_t *b, size_t n, mk_commit *c)
+static int decode_commit(const uint8_t *b, size_t n, uint16_t flags, mk_commit *c)
 {
-    if (n < COMMIT_FIXED)
+    if (n < COMMIT_FIXED || (flags & ~MKC_SESSION))
         return TSDB_ERR_CORRUPT;
     c->op = b[0];
     c->keys_form = b[1];
@@ -294,15 +308,33 @@ static int decode_commit(const uint8_t *b, size_t n, mk_commit *c)
         pos += (size_t)MK_BUCKETS * 16;
     }
     c->files = b + pos;
-    c->files_len = n - pos;
     size_t at = 0;
     for (uint32_t i = 0; i < c->nfiles; i++) {
-        size_t sz = file_parse(c->files + at, c->files_len - at, NULL, false);
+        size_t sz = file_parse(c->files + at, n - pos - at, NULL, false);
         if (sz == 0)
             return TSDB_ERR_CORRUPT;
         at += sz;
     }
-    return at == c->files_len ? 0 : TSDB_ERR_CORRUPT; /* no bytes after the last file */
+    c->files_len = at;
+    pos += at;
+    c->nsessions = 0;
+    c->sessions = NULL;
+    if (flags & MKC_SESSION) {
+        if (n - pos < 4 || !zeros(b, pos + 2, pos + 4))
+            return TSDB_ERR_CORRUPT;
+        c->nsessions = get16(b + pos);
+        pos += 4;
+        if (c->nsessions == 0 || c->nsessions > MK_SESSIONS_MAX || n - pos != (size_t)c->nsessions * 24)
+            return TSDB_ERR_CORRUPT;
+        c->sessions = b + pos;
+        for (uint16_t i = 0; i < c->nsessions; i++) {
+            uint64_t sq = get64(c->sessions + (size_t)i * 24 + 16);
+            if (sq == 0)
+                return TSDB_ERR_CORRUPT;
+        }
+        return 0;
+    }
+    return pos == n ? 0 : TSDB_ERR_CORRUPT; /* no bytes after the last file */
 }
 
 /* Every count is bounded before anything is walked: a list's length is a function of its count only through the
@@ -431,7 +463,7 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
     int rc = 0;
     switch (m->type) {
     case MK_COMMIT:
-        rc = decode_commit(b, bn, &m->u.commit);
+        rc = decode_commit(b, bn, m->flags, &m->u.commit);
         break;
     case MK_DROP:
         if (bn != 32)
@@ -480,8 +512,9 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
             return TSDB_ERR_CORRUPT;
         memcpy(&m->u.series.id, b, 4);
         memcpy(&m->u.series.vtype, b + 4, 4);
-        if (m->u.series.vtype > TSDB_STATE)
+        if (m->u.series.vtype > TSDB_COUNTER || !series_flags_valid((int)m->u.series.vtype, m->flags))
             return TSDB_ERR_CORRUPT;
+        m->u.series.sflags = (uint8_t)m->flags;
         m->u.series.name = (const char *)b + 12;
         m->u.series.name_len = nl;
         break;
@@ -519,6 +552,14 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
     case MK_DROP_OBJ:
         rc = decode_drop_obj(b, bn, &m->u.drop_obj);
         break;
+    case MK_SESSION:
+        if (bn != 24 || m->flags != 0)
+            return TSDB_ERR_CORRUPT;
+        memcpy(m->u.session.session, b, 16);
+        m->u.session.seq = get64(b + 16);
+        if (m->u.session.seq == 0)
+            return TSDB_ERR_CORRUPT;
+        break;
     default:
         break; /* reserved and unknown types: the body is theirs */
     }
@@ -540,8 +581,14 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
         if (c->keys_form > MK_KEYS_TABLE || (c->keys_form == MK_KEYS_TABLE && !c->table) ||
             (c->files_len && !c->files))
             return TSDB_ERR_INVALID;
+        size_t sbytes = 0;
+        if (m->flags & MKC_SESSION) {
+            if (c->nsessions == 0 || c->nsessions > MK_SESSIONS_MAX || !c->sessions)
+                return TSDB_ERR_INVALID;
+            sbytes = 4 + (size_t)c->nsessions * 24;
+        }
         bn = COMMIT_FIXED + (c->keys_form == MK_KEYS_RANGE ? 24 : c->keys_form == MK_KEYS_TABLE ? (size_t)MK_BUCKETS * 16 : 0) +
-             c->files_len;
+             c->files_len + sbytes;
         break;
     }
     case MK_DROP:
@@ -609,6 +656,11 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
             return TSDB_ERR_INVALID;
         bn = DROP_OBJ_FIXED + (size_t)m->u.drop_obj.noids * MK_OID;
         break;
+    case MK_SESSION:
+        if (m->flags != 0 || m->u.session.seq == 0)
+            return TSDB_ERR_INVALID;
+        bn = 24;
+        break;
     default:
         bn = m->body_len;
         if (bn % 4 != 0 || (bn && !m->body))
@@ -621,8 +673,9 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
     if (!p)
         return TSDB_ERR_NOMEM;
     uint32_t span = defined(m->type) ? mk_span(m) : m->span; /* the defined types' span is a function of them */
+    uint16_t mflags = m->type == MK_SERIES ? (uint16_t)(m->flags | m->u.series.sflags) : m->flags;
     put16(p, m->type);
-    put16(p + 2, m->flags);
+    put16(p + 2, mflags);
     memcpy(p + 4, &span, 4);
     uint8_t *b = p + MK_HDR;
     switch (m->type) {
@@ -647,6 +700,11 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
         }
         if (c->files_len)
             memcpy(b + pos, c->files, c->files_len);
+        pos += c->files_len;
+        if (m->flags & MKC_SESSION) {
+            put16(b + pos, c->nsessions);
+            memcpy(b + pos + 4, c->sessions, (size_t)c->nsessions * 24);
+        }
         break;
     }
     case MK_DROP:
@@ -746,6 +804,10 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
             memcpy(b + DROP_OBJ_FIXED, d->oids, (size_t)d->noids * MK_OID);
         break;
     }
+    case MK_SESSION:
+        memcpy(b, m->u.session.session, 16);
+        put64(b + 16, m->u.session.seq);
+        break;
     default:
         if (bn)
             memcpy(b, m->body, bn);

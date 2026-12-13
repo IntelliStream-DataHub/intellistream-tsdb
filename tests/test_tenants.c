@@ -196,7 +196,7 @@ static void add_series(tsdb *db, ser *sv, size_t *ns, const char *name, int type
 {
     snprintf(sv[*ns].name, sizeof sv[*ns].name, "%s", name);
     sv[*ns].type = type;
-    OK(tsdb_series_create(db, name, (tsdb_type)type, vol, &sv[*ns].id));
+    OK(tsdb_series_create_ex(db, name, (tsdb_type)type, vol, TSDB_SERIES_UNIQUE_TS, &sv[*ns].id));
     (*ns)++;
 }
 

@@ -2126,7 +2126,7 @@ static void test_large_insert_reuses_buffers(const char *base)
     for (int s = 0; s < SERIES; s++) {
         char name[32];
         snprintf(name, sizeof name, "big.%d", s);
-        OK(tsdb_series(db, name, &ids[0][s]));
+        OK(tsdb_series_create_ex(db, name, TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &ids[0][s]));
         snprintf(name, sizeof name, "big.v1.%d", s);
         OK(tsdb_series_at(db, name, vp, &ids[1][s]));
     }
@@ -2375,7 +2375,7 @@ int main(int argc, char **argv)
     static const uint32_t vol_of[NS] = {0, 1, 2, 1, 0, 2}, local_of[NS] = {0, 0, 0, 1, 1, 1};
     for (int s = 0; s < NS; s++) {
         snprintf(name, sizeof name, "sensor.%d", s);
-        OK(tsdb_series_at(db, name, where[s], &ids[s]));
+        OK(tsdb_series_create_ex(db, name, TSDB_FLOAT32, where[s], TSDB_SERIES_UNIQUE_TS, &ids[s]));
         CHECK(ids[s] == TSDB_SID(vol_of[s], local_of[s])); /* the volume in bits 32-47, its own index below */
         CHECK(TSDB_SID_VOLUME(ids[s]) == vol_of[s] && TSDB_SID_LOCAL(ids[s]) == local_of[s]);
     }
