@@ -434,7 +434,11 @@ typedef struct twa_item {
 static int cmp_twa_item(const void *a, const void *b)
 {
     const twa_item *x = a, *y = b;
-    return (x->lo > y->lo) - (x->lo < y->lo);
+    if (x->lo != y->lo)
+        return (x->lo > y->lo) - (x->lo < y->lo);
+    if (x->src != y->src)
+        return (x->src > y->src) - (x->src < y->src);
+    return (x->k > y->k) - (x->k < y->k);
 }
 
 typedef struct twa_job {

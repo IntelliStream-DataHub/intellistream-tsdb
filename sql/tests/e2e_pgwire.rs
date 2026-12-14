@@ -464,6 +464,28 @@ impl Drop for RunningTsdbd {
 }
 
 fn find_build_binary(name: &str) -> Option<PathBuf> {
+    let env_key = match name {
+        "tsdbd" => Some("TSDBD_BIN"),
+        "tsdb" => Some("TSDB_BIN"),
+        _ => None,
+    };
+    if let Some(key) = env_key
+        && let Ok(p) = std::env::var(key)
+        && !p.is_empty()
+    {
+        let pb = PathBuf::from(&p);
+        assert!(pb.is_file(), "{key}={} does not point to an existing file", pb.display());
+        return Some(pb);
+    }
+    if name == "tsdb"
+        && let Ok(p) = std::env::var("TSDBD_BIN")
+        && !p.is_empty()
+    {
+        let pb = PathBuf::from(&p).with_file_name("tsdb");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let p = manifest.parent()?.join("build").join(name);
     p.is_file().then_some(p)

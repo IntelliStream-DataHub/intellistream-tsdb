@@ -2914,6 +2914,249 @@ static void test_connect_failure_spills_as_flag_batch(const char *root)
     printf("PASS: test_connect_failure_spills_as_flag_batch\n");
 }
 
+/* Proxy that injects transient faults (EOF/IO and UNAVAILABLE; the latter surfaces to
+ * send_rows_to_conn when o.retry_budget_ms = -1 disables client-level retries) on the
+ * SERIES / SERIES_TYPE fallback after SERIES_CREATE returns TSDB_ERR_INVALID, and can inject
+ * TSDB_ERR_INVALID on SERIES_CREATE for a non-existent series so lookup returns TSDB_ERR_NOTFOUND
+ * (must stay permanently rejected). */
+typedef struct lookup_fault_proxy {
+    int lfd;
+    int srv_port;
+    _Atomic int64_t lookup_io_left;
+    _Atomic int64_t lookup_unavail_left;
+    _Atomic int64_t type_unavail_left;
+    _Atomic int64_t type_io_left;
+    _Atomic int64_t create_invalid_left;
+    _Atomic int64_t faults_injected;
+    _Atomic int64_t stop;
+} lookup_fault_proxy;
+
+static void *lookup_fault_proxy_main(void *arg)
+{
+    lookup_fault_proxy *px = arg;
+    while (!atomic_load(&px->stop)) {
+        fd_set rf;
+        FD_ZERO(&rf);
+        FD_SET(px->lfd, &rf);
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+        if (select(px->lfd + 1, &rf, NULL, NULL, &tv) <= 0)
+            continue;
+        int cfd = accept(px->lfd, NULL, NULL);
+        if (cfd < 0)
+            continue;
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)px->srv_port)};
+        inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+            if (sfd >= 0)
+                close(sfd);
+            close(cfd);
+            continue;
+        }
+        for (;;) {
+            uint8_t hdr[9];
+            if (!proxy_read_all(cfd, hdr, 9))
+                break;
+            uint32_t flen = get_u32_le_t(hdr);
+            uint32_t rid = get_u32_le_t(hdr + 4);
+            if (flen < 5 || flen > (16u << 20))
+                break;
+            size_t blen = flen - 5;
+            uint8_t op = hdr[8];
+            uint8_t *body = blen ? malloc(blen) : NULL;
+            if ((blen && !body) || (blen && !proxy_read_all(cfd, body, blen))) {
+                free(body);
+                break;
+            }
+            if (op == TSDB_OP_SERIES_CREATE && atomic_load(&px->create_invalid_left) > 0) {
+                atomic_fetch_sub(&px->create_invalid_left, 1);
+                atomic_fetch_add(&px->faults_injected, 1);
+                free(body);
+                uint8_t rep[13];
+                put_u32_le_t(rep, 4 + 1 + 4);
+                put_u32_le_t(rep + 4, rid);
+                rep[8] = TSDB_OP_REPLY;
+                put_u32_le_t(rep + 9, (uint32_t)TSDB_ERR_INVALID);
+                if (!proxy_write_all(cfd, rep, sizeof rep))
+                    break;
+                continue;
+            }
+            if (op == TSDB_OP_SERIES) {
+                if (atomic_load(&px->lookup_io_left) > 0) {
+                    atomic_fetch_sub(&px->lookup_io_left, 1);
+                    atomic_fetch_add(&px->faults_injected, 1);
+                    free(body);
+                    break; /* EOF -> TSDB_ERR_IO */
+                }
+                if (atomic_load(&px->lookup_unavail_left) > 0) {
+                    atomic_fetch_sub(&px->lookup_unavail_left, 1);
+                    atomic_fetch_add(&px->faults_injected, 1);
+                    free(body);
+                    uint8_t rep[13];
+                    put_u32_le_t(rep, 4 + 1 + 4);
+                    put_u32_le_t(rep + 4, rid);
+                    rep[8] = TSDB_OP_REPLY;
+                    put_u32_le_t(rep + 9, (uint32_t)TSDB_ERR_UNAVAILABLE);
+                    if (!proxy_write_all(cfd, rep, sizeof rep))
+                        break;
+                    continue;
+                }
+            } else if (op == TSDB_OP_SERIES_TYPE) {
+                if (atomic_load(&px->type_unavail_left) > 0) {
+                    atomic_fetch_sub(&px->type_unavail_left, 1);
+                    atomic_fetch_add(&px->faults_injected, 1);
+                    free(body);
+                    uint8_t rep[13];
+                    put_u32_le_t(rep, 4 + 1 + 4);
+                    put_u32_le_t(rep + 4, rid);
+                    rep[8] = TSDB_OP_REPLY;
+                    put_u32_le_t(rep + 9, (uint32_t)TSDB_ERR_UNAVAILABLE);
+                    if (!proxy_write_all(cfd, rep, sizeof rep))
+                        break;
+                    continue;
+                }
+                if (atomic_load(&px->type_io_left) > 0) {
+                    atomic_fetch_sub(&px->type_io_left, 1);
+                    atomic_fetch_add(&px->faults_injected, 1);
+                    free(body);
+                    break; /* EOF -> TSDB_ERR_IO */
+                }
+            }
+            bool ok = proxy_write_all(sfd, hdr, 9) && (!blen || proxy_write_all(sfd, body, blen));
+            free(body);
+            if (!ok)
+                break;
+            uint8_t rhdr[9];
+            if (!proxy_read_all(sfd, rhdr, 9))
+                break;
+            uint32_t rlen = get_u32_le_t(rhdr);
+            if (rlen < 5 || rlen > (16u << 20))
+                break;
+            size_t rblen = rlen - 5;
+            uint8_t *rbody = rblen ? malloc(rblen) : NULL;
+            if ((rblen && !rbody) || (rblen && !proxy_read_all(sfd, rbody, rblen))) {
+                free(rbody);
+                break;
+            }
+            ok = proxy_write_all(cfd, rhdr, 9) && (!rblen || proxy_write_all(cfd, rbody, rblen));
+            free(rbody);
+            if (!ok)
+                break;
+        }
+        close(sfd);
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_fallback_lookup_transient_vs_permanent_errors(const char *root)
+{
+    char dbdir[PATH_MAX], sdir[PATH_MAX];
+    join_path(dbdir, sizeof dbdir, root, "t18_db");
+    join_path(sdir, sizeof sdir, root, "t18_spool");
+    srv s;
+    srv_start(&s, dbdir);
+
+    /* Pre-create "unique.fault" with TSDB_SERIES_UNIQUE_TS so default SERIES_CREATE returns TSDB_ERR_INVALID. */
+    tsdbc *pre = NULL;
+    tsdb_sid pre_id = 0;
+    OK(connect_local(s.port, &pre));
+    OK(tsdbc_series_create_ex(pre, "unique.fault", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pre_id));
+    tsdbc_close(pre);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = 0};
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0);
+    CHECK(listen(lfd, 16) == 0);
+    socklen_t sl = sizeof sa;
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    int pport = ntohs(sa.sin_port);
+
+    lookup_fault_proxy px = {.lfd = lfd, .srv_port = s.port};
+    atomic_store(&px.lookup_io_left, 1);
+    atomic_store(&px.lookup_unavail_left, 1);
+    atomic_store(&px.type_unavail_left, 1);
+    atomic_store(&px.type_io_left, 1);
+    atomic_store(&px.create_invalid_left, 0);
+    atomic_store(&px.faults_injected, 0);
+    atomic_store(&px.stop, 0);
+    pthread_t pth;
+    CHECK(pthread_create(&pth, NULL, lookup_fault_proxy_main, &px) == 0);
+
+    char addr[64];
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", pport);
+    tsdbc_spool_options o;
+    tsdbc_spool_options_init(&o);
+    o.spool_dir = sdir;
+    o.retry_budget_ms = -1; /* disable client retry so UNAVAILABLE surfaces directly to send_rows_to_conn */
+    o.initial_backoff_ms = 20;
+    o.max_backoff_ms = 80;
+
+    tsdbc_spool *sp = NULL;
+    OK(tsdbc_spool_open(addr, &o, &sp));
+
+    /* Part 1: transient IO/UNAVAILABLE on SERIES and SERIES_TYPE must retry, never permanently reject. */
+    int64_t t1 = 1700000000000LL;
+    float v1 = 42.5f;
+    OK(tsdbc_spool_write(sp, "unique.fault", &t1, &v1, 1));
+    OK(tsdbc_spool_flush(sp, 10000));
+
+    tsdbc_spool_stats st;
+    OK(tsdbc_spool_stats_get(sp, &st));
+    CHECK(atomic_load(&px.faults_injected) == 4);
+    CHECK(st.reconnects >= 5); /* initial connect + 1 reconnect per injected IO/UNAVAILABLE fault */
+    CHECK(st.drained_records == 1);
+    CHECK(st.rejected_records == 0);
+    CHECK(st.queued_records == 0);
+
+    /* Part 2: permanent rejection preserved when SERIES_CREATE returns INVALID and lookup returns NOTFOUND. */
+    atomic_store(&px.create_invalid_left, 1);
+    int64_t t2 = 1700000001000LL;
+    float v2 = 9.5f;
+    OK(tsdbc_spool_write(sp, "never.created", &t2, &v2, 1));
+    OK(tsdbc_spool_flush(sp, 10000));
+
+    OK(tsdbc_spool_stats_get(sp, &st));
+    CHECK(atomic_load(&px.faults_injected) == 5);
+    CHECK(st.drained_records == 1);
+    CHECK(st.rejected_records == 1);
+    CHECK(st.queued_records == 0);
+
+    /* Part 3: permanent rejection preserved when existing UNIQUE_TS series has a mismatched type. */
+    int64_t t3 = 1700000002000LL;
+    int64_t iv3 = 99;
+    tsdb_values v3 = {.type = TSDB_INT64, .values = &iv3, .valid = NULL};
+    OK(tsdbc_spool_write_values(sp, "unique.fault", NULL, &t3, &v3, 1));
+    OK(tsdbc_spool_flush(sp, 10000));
+
+    OK(tsdbc_spool_stats_get(sp, &st));
+    CHECK(st.drained_records == 1);
+    CHECK(st.rejected_records == 2);
+    CHECK(st.queued_records == 0);
+
+    tsdbc_spool_close(sp);
+    atomic_store(&px.stop, 1);
+    pthread_join(pth, NULL);
+    close(lfd);
+
+    tsdbc *c = NULL;
+    OK(connect_local(s.port, &c));
+    tsdb_points pts = {0};
+    OK(tsdbc_query_points(c, pre_id, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+    CHECK(pts.n == 1 && pts.ts[0] == t1 && pts.values[0] == 42.5f);
+    free(pts.ts);
+    free(pts.values);
+    tsdb_sid missing = 0;
+    CHECK(tsdbc_series(c, "never.created", 0, &missing) == TSDB_ERR_NOTFOUND);
+    tsdbc_close(c);
+    srv_stop(&s);
+    printf("PASS: test_fallback_lookup_transient_vs_permanent_errors\n");
+}
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_spool", 120);
@@ -2940,6 +3183,7 @@ int main(int argc, char **argv)
     test_reconnect_after_lost_ack_no_duplicate(root);
     test_in_flight_ring_spill_no_duplicate(root);
     test_connect_failure_spills_as_flag_batch(root);
+    test_fallback_lookup_transient_vs_permanent_errors(root);
 
     rm_rf(root);
     if (failures) {

@@ -1057,7 +1057,7 @@ static void twa_ref(int type, const int64_t *ts, const void *v, size_t n, twa_su
         if (i) {
             uint64_t dt = (uint64_t)ts[i] - (uint64_t)ts[i - 1];
             gap = dt > gap ? dt : gap;
-            if (okp) {
+            if (okp && dt) {
                 step += vp * (double)dt;
                 sms += dt;
                 if (ok) {

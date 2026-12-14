@@ -2080,11 +2080,23 @@ static int send_rows_to_conn(tsdbc *conn, sid_cache *cache, const uint8_t *name_
     if (!sid_cache_get(cache, name, name_len, type, path ? path : "", path_len, &sid)) {
         int rc = tsdbc_series_create(conn, name, type, path, &sid);
         if (rc == TSDB_ERR_INVALID) {
-            /* Existing series may carry flags (e.g. TSDB_SERIES_UNIQUE_TS); accept if type matches. */
-            tsdb_type actual = TSDB_FLOAT32;
-            if (tsdbc_series(conn, name, 0, &sid) == 0 && tsdbc_series_type(conn, sid, &actual) == 0 &&
-                actual == type)
-                rc = 0;
+            /* Existing series may carry flags (e.g. TSDB_SERIES_UNIQUE_TS); accept if type matches.
+             * Preserve the original TSDB_ERR_INVALID on NOTFOUND/INVALID so permanent rejections
+             * (e.g. invalid volume path on a non-existent series) never turn into endless retries,
+             * while propagating transient lookup errors (e.g. IO/UNAVAILABLE) so the drainer retries. */
+            int lrc = tsdbc_series(conn, name, 0, &sid);
+            if (lrc == 0) {
+                tsdb_type actual = TSDB_FLOAT32;
+                int trc = tsdbc_series_type(conn, sid, &actual);
+                if (trc == 0) {
+                    if (actual == type)
+                        rc = 0;
+                } else if (trc != TSDB_ERR_NOTFOUND && trc != TSDB_ERR_INVALID) {
+                    rc = trc;
+                }
+            } else if (lrc != TSDB_ERR_NOTFOUND && lrc != TSDB_ERR_INVALID) {
+                rc = lrc;
+            }
         }
         if (rc != 0) {
             free(name);

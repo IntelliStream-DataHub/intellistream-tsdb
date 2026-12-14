@@ -841,6 +841,68 @@ static void *save_stress_worker(void *arg)
     return NULL;
 }
 
+typedef struct {
+    eng *db;
+    uint8_t session[16];
+    pthread_mutex_t *mu;
+    pthread_cond_t *cv;
+    int *entered;
+    int *released_first;
+    int *saw_after_release;
+    int *shared_ctr;
+    int iters;
+} sess_guard_arg;
+
+static void sess_wait_cb(void *ctx, int delta)
+{
+    int64_t *st = ctx; /* st[0]: net balance, st[1]: max observed */
+    int64_t cur = __atomic_add_fetch(&st[0], (int64_t)delta, __ATOMIC_SEQ_CST);
+    int64_t prev = __atomic_load_n(&st[1], __ATOMIC_SEQ_CST);
+    while (cur > prev && !__atomic_compare_exchange_n(&st[1], &prev, cur, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        ;
+}
+
+static void *sess_guard_distinct_worker(void *arg)
+{
+    sess_guard_arg *a = arg;
+    struct sess_guard sg;
+    sess_tab_lock_session(a->db, a->session, &sg);
+    pthread_mutex_lock(a->mu);
+    *a->entered = 1;
+    pthread_cond_broadcast(a->cv);
+    pthread_mutex_unlock(a->mu);
+    sess_tab_unlock_session(a->db->sess, &sg);
+    return NULL;
+}
+
+static void *sess_guard_same_worker(void *arg)
+{
+    sess_guard_arg *a = arg;
+    struct sess_guard sg;
+    sess_tab_lock_session(a->db, a->session, &sg);
+    pthread_mutex_lock(a->mu);
+    *a->saw_after_release = *a->released_first;
+    *a->entered = 1;
+    pthread_cond_broadcast(a->cv);
+    pthread_mutex_unlock(a->mu);
+    sess_tab_unlock_session(a->db->sess, &sg);
+    return NULL;
+}
+
+static void *sess_guard_race_worker(void *arg)
+{
+    sess_guard_arg *a = arg;
+    for (int i = 0; i < a->iters; i++) {
+        struct sess_guard sg;
+        sess_tab_lock_session(a->db, a->session, &sg);
+        /* Non-atomic read-modify-write must be strictly serialized by sess_guard */
+        int v = *a->shared_ctr;
+        *a->shared_ctr = v + 1;
+        sess_tab_unlock_session(a->db->sess, &sg);
+    }
+    return NULL;
+}
+
 static void test_review_regressions(const char *base)
 {
     char dir[512];
@@ -1001,7 +1063,164 @@ static void test_review_regressions(const char *base)
     CHECK(rtot == 60);
     OK(tsdb_close(rdb));
     rm_rf(rdir);
-    printf("  4b. review regressions (flush TLS leak, wal_rec_max_rows route, tmp sweep, concurrent save, wal_relog): ok\n");
+
+    /* R6 (oracle settle divergence): multi-threaded agg/spread over overlapping TS_MODE_DUP granules must fold
+     * interior buckets in the exact same work order as single-threaded (bit-for-bit identical sums and variances). */
+    char qdir[512];
+    snprintf(qdir, sizeof qdir, "%s/v012-dup-mt-agg-%d", base, (int)getpid());
+    rm_rf(qdir);
+    tsdb_options qo = base_opts();
+    qo.query_threads = 4;
+    qo.granule_rows = 32;
+    tsdb *qdb = NULL;
+    OK(tsdb_open(qdir, &qo, &qdb));
+    tsdb_sid qf64, qf32;
+    OK(tsdb_series_create(qdb, "mt.f64", TSDB_FLOAT64, NULL, &qf64));
+    OK(tsdb_series_create(qdb, "mt.f32", TSDB_FLOAT32, NULL, &qf32));
+    /* Bucket size = 10000 ms; bucket 2 is [20000, 30000):
+     *   part 0 (w=0): [10000, 25000] -> bucket 2 is an EDGE bucket (1e16)
+     *   part 1 (w=1): [11000, 26000] -> bucket 2 is an EDGE bucket (-1e16)
+     *   part 2 (w=2): [12000, 35000] spanning buckets 1, 2, 3 -> bucket 2 is an INTERIOR bucket (1.0)
+     * Work order (0, 1, 2) gives (1e16 + -1e16) + 1.0 = 1.0; folding interior w=2 before edges gives 0.0! */
+    int64_t pt0[] = {10000, 25000};
+    double pv0[] = {5.0, 1e16};
+    tsdb_values pc0 = {TSDB_FLOAT64, pv0, NULL};
+    OK(tsdb_insert_series_values(qdb, qf64, pt0, &pc0, 2));
+    OK(tsdb_flush(qdb));
+    int64_t pt1[] = {11000, 26000};
+    double pv1[] = {6.0, -1e16};
+    tsdb_values pc1 = {TSDB_FLOAT64, pv1, NULL};
+    OK(tsdb_insert_series_values(qdb, qf64, pt1, &pc1, 2));
+    OK(tsdb_flush(qdb));
+    int64_t pt2[] = {12000, 22000, 35000};
+    double pv2[] = {7.0, 1.0, 8.0};
+    tsdb_values pc2 = {TSDB_FLOAT64, pv2, NULL};
+    OK(tsdb_insert_series_values(qdb, qf64, pt2, &pc2, 3));
+    OK(tsdb_flush(qdb));
+
+    /* Also exercise 4 overlapping float32 parts spanning 6 buckets (multi-threaded interior-bucket spread coverage). */
+    for (int p = 0; p < 4; p++) {
+        int64_t ft[12];
+        float fv[12];
+        for (int i = 0; i < 12; i++) {
+            ft[i] = 10000 + (int64_t)i * 5000 + p * 100;
+            fv[i] = (float)((p + 1) * 37.25 + (double)i * (p % 2 ? -19.75 : 13.5));
+        }
+        OK(tsdb_insert_series(qdb, qf32, ft, fv, 12));
+        OK(tsdb_flush(qdb));
+    }
+
+    uint64_t saved_qrpt = query_rows_per_thread;
+    query_rows_per_thread = UINT64_MAX;
+    tsdb_bucket *ref_agg = NULL;
+    size_t n_ref_agg = 0;
+    OK(tsdb_query_agg(qdb, qf64, 0, 50000, 10000, &ref_agg, &n_ref_agg));
+    CHECK(n_ref_agg == 3 && ref_agg[1].start == 20000 && ref_agg[1].sum == 1.0);
+    tsdb_spread_bucket *ref_sp64 = NULL, *ref_sp32 = NULL;
+    size_t n_ref_sp64 = 0, n_ref_sp32 = 0;
+    OK(tsdb_query_spread(qdb, qf64, 0, 50000, 10000, NULL, &ref_sp64, &n_ref_sp64));
+    OK(tsdb_query_spread(qdb, qf32, 0, 100000, 10000, NULL, &ref_sp32, &n_ref_sp32));
+    CHECK(n_ref_sp64 == 3 && n_ref_sp32 == 6);
+
+    query_rows_per_thread = 1;
+    for (int rep = 0; rep < 20; rep++) {
+        tsdb_bucket *mt_agg = NULL;
+        size_t n_mt_agg = 0;
+        OK(tsdb_query_agg(qdb, qf64, 0, 50000, 10000, &mt_agg, &n_mt_agg));
+        CHECK(n_mt_agg == n_ref_agg && memcmp(mt_agg, ref_agg, n_ref_agg * sizeof *ref_agg) == 0);
+        free(mt_agg);
+
+        tsdb_spread_bucket *mt_sp64 = NULL, *mt_sp32 = NULL;
+        size_t n_mt_sp64 = 0, n_mt_sp32 = 0;
+        OK(tsdb_query_spread(qdb, qf64, 0, 50000, 10000, NULL, &mt_sp64, &n_mt_sp64));
+        CHECK(n_mt_sp64 == n_ref_sp64 && memcmp(mt_sp64, ref_sp64, n_ref_sp64 * sizeof *ref_sp64) == 0);
+        free(mt_sp64);
+
+        OK(tsdb_query_spread(qdb, qf32, 0, 100000, 10000, NULL, &mt_sp32, &n_mt_sp32));
+        CHECK(n_mt_sp32 == n_ref_sp32 && memcmp(mt_sp32, ref_sp32, n_ref_sp32 * sizeof *ref_sp32) == 0);
+        free(mt_sp32);
+    }
+    query_rows_per_thread = saved_qrpt;
+    free(ref_agg);
+    free(ref_sp64);
+    free(ref_sp32);
+    OK(tsdb_close(qdb));
+    rm_rf(qdir);
+
+    /* R7 (sess_guard): per-session in-flight serialization blocks same-session callers while distinct sessions
+     * proceed concurrently without blocking, and reports balanced wait_fn (+1/-1) callbacks. */
+    char gdir[512];
+    snprintf(gdir, sizeof gdir, "%s/v012-sguard-%d", base, (int)getpid());
+    rm_rf(gdir);
+    eng *gdb = NULL;
+    OK(eng_open(gdir, &eo, &gdb));
+    int64_t wait_stats[2] = {0, 0}; /* [0]=net balance, [1]=peak */
+    pthread_mutex_lock(&gdb->buf_lock);
+    gdb->wait_fn = sess_wait_cb;
+    gdb->wait_ctx = wait_stats;
+    pthread_mutex_unlock(&gdb->buf_lock);
+
+    uint8_t sa[16] = {0xa1, 1, 2, 3}, sb[16] = {0xb2, 4, 5, 6};
+    pthread_mutex_t gmu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t gcv = PTHREAD_COND_INITIALIZER;
+    int b_entered = 0, a2_entered = 0, a_released = 0, a2_saw_released = 0;
+
+    struct sess_guard ga;
+    sess_tab_lock_session(gdb, sa, &ga);
+
+    /* Distinct session B must acquire & release immediately while A is still held. */
+    sess_guard_arg arg_b = {.db = gdb, .mu = &gmu, .cv = &gcv, .entered = &b_entered};
+    memcpy(arg_b.session, sb, 16);
+    pthread_t th_b;
+    CHECK(pthread_create(&th_b, NULL, sess_guard_distinct_worker, &arg_b) == 0);
+    CHECK(pthread_join(th_b, NULL) == 0);
+    CHECK(b_entered == 1);
+    CHECK(__atomic_load_n(&wait_stats[1], __ATOMIC_SEQ_CST) == 0); /* no wait triggered for distinct session */
+
+    /* Same session A2 must block until A releases, triggering wait_fn > 0 while blocked. */
+    sess_guard_arg arg_a2 = {.db = gdb,
+                             .mu = &gmu,
+                             .cv = &gcv,
+                             .entered = &a2_entered,
+                             .released_first = &a_released,
+                             .saw_after_release = &a2_saw_released};
+    memcpy(arg_a2.session, sa, 16);
+    pthread_t th_a2;
+    CHECK(pthread_create(&th_a2, NULL, sess_guard_same_worker, &arg_a2) == 0);
+    /* Wait until A2 registers both wait_fn(+1) increments (holder + waiter) before releasing A, so peak >= 2 is deterministic. */
+    for (int spins = 0; spins < 5000 && __atomic_load_n(&wait_stats[0], __ATOMIC_SEQ_CST) < 2; spins++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&wait_stats[0], __ATOMIC_SEQ_CST) >= 2);
+    pthread_mutex_lock(&gmu);
+    CHECK(a2_entered == 0);
+    a_released = 1;
+    pthread_mutex_unlock(&gmu);
+    sess_tab_unlock_session(gdb->sess, &ga);
+    CHECK(pthread_join(th_a2, NULL) == 0);
+    CHECK(a2_entered == 1 && a2_saw_released == 1);
+    CHECK(__atomic_load_n(&wait_stats[0], __ATOMIC_SEQ_CST) == 0); /* wait_fn +1/-1 fully balanced */
+    CHECK(__atomic_load_n(&wait_stats[1], __ATOMIC_SEQ_CST) >= 2); /* both waiter and holder counted */
+
+    /* Multi-thread same-session contention stress: non-atomic counter must reach exact 4 * 500 = 2000. */
+    int shared_ctr = 0;
+    pthread_t rth[4];
+    sess_guard_arg rarg[4];
+    for (int t = 0; t < 4; t++) {
+        rarg[t] = (sess_guard_arg){.db = gdb, .shared_ctr = &shared_ctr, .iters = 500};
+        memcpy(rarg[t].session, sa, 16);
+        CHECK(pthread_create(&rth[t], NULL, sess_guard_race_worker, &rarg[t]) == 0);
+    }
+    for (int t = 0; t < 4; t++)
+        CHECK(pthread_join(rth[t], NULL) == 0);
+    CHECK(shared_ctr == 2000);
+    CHECK(__atomic_load_n(&wait_stats[0], __ATOMIC_SEQ_CST) == 0);
+
+    pthread_cond_destroy(&gcv);
+    pthread_mutex_destroy(&gmu);
+    OK(eng_close(gdb));
+    rm_rf(gdir);
+    printf("  4b. review regressions (flush TLS leak, wal_rec_max_rows route, tmp sweep, concurrent save, wal_relog, "
+           "dup mt agg/spread, sess_guard): ok\n");
 }
 
 /* ------------------------------------------------------------------ 4c. crashfs SESSIONS fail-stop & power-loss */

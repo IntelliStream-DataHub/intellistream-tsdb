@@ -1350,7 +1350,8 @@ static int fold_emit(void *ctx, const int64_t *ts, const void *v, size_t n)
 
 typedef struct gref {
     const part *p;
-    uint32_t k; /* the entry */
+    uint32_t k;   /* the entry */
+    bool overlap; /* part of a multi-source cluster (always false outside TS_MODE_DUP): interior buckets may overlap */
 } gref;
 
 typedef struct agg_stripe_lock {
@@ -1362,6 +1363,8 @@ _Static_assert(sizeof(agg_stripe_lock) % 64 == 0, "agg_stripe_lock must fill who
 typedef struct agg_edge {
     _Alignas(64) agg_state a[2];
     int64_t b[2];
+    local_bucket *mid; /* non-NULL only when gref.overlap && nl > 2: interior buckets folded in work order */
+    size_t nmid;
     uint8_t n;
 } agg_edge;
 _Static_assert(sizeof(agg_edge) % 64 == 0, "agg_edge must fill whole cache lines");
@@ -1370,6 +1373,9 @@ typedef struct agg_edge_dev {
     _Alignas(64) agg_state a[2];
     agg_dev x[2];
     int64_t b[2];
+    local_bucket *mid; /* non-NULL only when gref.overlap && nl > 2: interior buckets folded in work order */
+    agg_dev *midx;
+    size_t nmid;
     uint8_t n;
 } agg_edge_dev;
 _Static_assert(sizeof(agg_edge_dev) % 64 == 0, "agg_edge_dev must fill whole cache lines");
@@ -1381,9 +1387,9 @@ typedef struct agg_job {
     const gref *work;
     size_t nwork;
     agg_target t;
-    /* Each granule's first and last bucket, the only ones other items may share, folded in work order once
-     * the workers are done: a bucket's states combine in one order, however the threads ran (the spread and
-     * float sums depend on it), and a window of the range (bucket_windows) combines as the whole range. */
+    /* Each granule's first and last bucket (plus interior buckets in `mid` when gref.overlap is set), folded in
+     * work order once the workers are done: a bucket's states combine in one order, however the threads ran (the
+     * spread and float sums depend on it), and a window of the range (bucket_windows) combines as the whole range. */
     agg_edge *edge;      /* when !t.accx */
     agg_edge_dev *edged; /* when t.accx */
     atomic_int err;
@@ -1560,6 +1566,22 @@ static void agg_worker(void *arg, int idx)
                     ed->x[1] = localx[nl - 1];
                 }
             }
+            if (r->overlap && nl > 2) {
+                size_t nmid = nl - 2;
+                local_bucket *mid = malloc(nmid * sizeof *mid);
+                agg_dev *midx = mid ? malloc(nmid * sizeof *midx) : NULL;
+                if (!mid || !midx) {
+                    free(mid);
+                    free(midx);
+                    atomic_store(&j->err, TSDB_ERR_NOMEM);
+                    break;
+                }
+                memcpy(mid, local + 1, nmid * sizeof *mid);
+                memcpy(midx, localx + 1, nmid * sizeof *midx);
+                ed->mid = mid;
+                ed->midx = midx;
+                ed->nmid = nmid;
+            }
         } else {
             agg_edge *ed = &j->edge[w];
             ed->n = nl > 1 ? 2 : (uint8_t)nl;
@@ -1571,10 +1593,21 @@ static void agg_worker(void *arg, int idx)
                     ed->a[1] = local[nl - 1].a;
                 }
             }
+            if (r->overlap && nl > 2) {
+                size_t nmid = nl - 2;
+                local_bucket *mid = malloc(nmid * sizeof *mid);
+                if (!mid) {
+                    atomic_store(&j->err, TSDB_ERR_NOMEM);
+                    break;
+                }
+                memcpy(mid, local + 1, nmid * sizeof *mid);
+                ed->mid = mid;
+                ed->nmid = nmid;
+            }
         }
-        if (nl) {
+        if (nl > 2 && !r->overlap) {
             /* local buckets ascend: fold each run that falls in one stripe under its lock (the buckets between
-             * the edges are this granule's alone: anything else with rows there would overlap it) */
+             * the edges are this granule's alone when !r->overlap: anything else with rows there would overlap it) */
             for (size_t a = 1; a + 1 < nl;) {
                 size_t stripe = (size_t)((local[a].b - j->t.b0) >> AGG_STRIPE_SHIFT);
                 size_t e = a + 1;
@@ -1626,7 +1659,11 @@ typedef struct item {
 static int cmp_item(const void *a, const void *b)
 {
     const item *x = a, *y = b;
-    return (x->lo > y->lo) - (x->lo < y->lo);
+    if (x->lo != y->lo)
+        return (x->lo > y->lo) - (x->lo < y->lo);
+    if (x->src != y->src)
+        return (x->src > y->src) - (x->src < y->src);
+    return (x->k > y->k) - (x->k < y->k);
 }
 
 /* Sorts items by lo. Parts of disjoint time (the usual case: one per partition, in partition order) list them in
@@ -1956,7 +1993,7 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
                     agg_from_granule(type, &g, &ga, accx ? &gx : NULL);
                     agg_combine(&acc[bmin - t.b0], accx ? &accx[bmin - t.b0] : NULL, &ga, &gx, type);
                 } else
-                    work[nwork++] = (gref){sn->parts[it->src], it->k};
+                    work[nwork++] = (gref){sn->parts[it->src], it->k, c->multi};
             }
             continue;
         }
@@ -2071,23 +2108,36 @@ static int bq_dense(const bq *q, int64_t start, int64_t end, size_t c0, size_t c
             int ce = atomic_load(&j->cold_err);
             if (ce != 0)
                 eccache_note_thread_err(ce);
-            if (rc == 0) {
-                if (edged) {
-                    for (size_t w = 0; w < nwork; w++) {
-                        const agg_edge_dev *ed = &edged[w];
-                        for (uint8_t k = 0; k < ed->n; k++) {
-                            local_bucket lb = {.b = ed->b[k], .a = ed->a[k]};
-                            fold_into(&t, &lb, &ed->x[k], 1);
+            if (edged) {
+                for (size_t w = 0; w < nwork; w++) {
+                    agg_edge_dev *ed = &edged[w];
+                    if (rc == 0 && ed->n) {
+                        local_bucket lb0 = {.b = ed->b[0], .a = ed->a[0]};
+                        fold_into(&t, &lb0, &ed->x[0], 1);
+                        if (ed->nmid)
+                            fold_into(&t, ed->mid, ed->midx, ed->nmid);
+                        if (ed->n > 1) {
+                            local_bucket lb1 = {.b = ed->b[1], .a = ed->a[1]};
+                            fold_into(&t, &lb1, &ed->x[1], 1);
                         }
                     }
-                } else {
-                    for (size_t w = 0; w < nwork; w++) {
-                        const agg_edge *ed = &edge[w];
-                        for (uint8_t k = 0; k < ed->n; k++) {
-                            local_bucket lb = {.b = ed->b[k], .a = ed->a[k]};
-                            fold_into(&t, &lb, NULL, 1);
+                    free(ed->mid);
+                    free(ed->midx);
+                }
+            } else {
+                for (size_t w = 0; w < nwork; w++) {
+                    agg_edge *ed = &edge[w];
+                    if (rc == 0 && ed->n) {
+                        local_bucket lb0 = {.b = ed->b[0], .a = ed->a[0]};
+                        fold_into(&t, &lb0, NULL, 1);
+                        if (ed->nmid)
+                            fold_into(&t, ed->mid, NULL, ed->nmid);
+                        if (ed->n > 1) {
+                            local_bucket lb1 = {.b = ed->b[1], .a = ed->a[1]};
+                            fold_into(&t, &lb1, NULL, 1);
                         }
                     }
+                    free(ed->mid);
                 }
             }
             free(edge);

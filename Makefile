@@ -1195,10 +1195,10 @@ test-clients-java: $(B)/tsdbd $(B)/tsdb $(OUTAGE_SERVER) $(B)/libtsdb.$(SOEXT) $
 
 # Standalone AGPL-3.0-only server crates: MCP server (mcp/) and PostgreSQL wire-protocol SQL server (sql/).
 test-mcp: check-cargo-locks $(B)/tsdbd $(B)/tsdb
-	cd mcp && cargo test --locked
+	cd mcp && TSDBD_BIN=$(abspath $(B))/tsdbd cargo test --locked
 
 test-sql: check-cargo-locks $(B)/tsdbd $(B)/tsdb
-	cd sql && cargo test --locked
+	cd sql && TSDBD_BIN=$(abspath $(B))/tsdbd TSDB_BIN=$(abspath $(B))/tsdb cargo test --locked
 
 test-clients: test-rust test-python test-python-sdist test-clients-java test-mcp test-sql
 
