@@ -52,7 +52,7 @@
     --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Cascadia Code", "Roboto Mono", "DejaVu Sans Mono", Menlo,
         Consolas, monospace;
     --bar-h: 64px;
-    --side-w: 272px;
+    --side-w: 248px;
     --ease: cubic-bezier(0.2, 0, 0, 1);
     --grad: linear-gradient(100deg, var(--cyan), var(--violet) 55%, var(--magenta));
 }
@@ -178,7 +178,7 @@ kbd {
 }
 
 pre {
-    font-size: 0.86rem;
+    font-size: 0.84rem;
     line-height: 1.6;
     background: var(--code-bg);
     color: var(--code-text);
@@ -964,6 +964,10 @@ th.num {
     margin-top: 28px;
 }
 
+.steps li:has(pre) {
+    grid-column: 1 / -1;
+}
+
 .steps li {
     counter-increment: step;
     position: relative;
@@ -1027,13 +1031,18 @@ footer.site p {
     display: none;
 }
 
+body.docs .topbar-in {
+    max-width: 1440px;
+    padding: 0 max(24px, env(safe-area-inset-left));
+}
+
 .doc-shell {
-    max-width: 1280px;
+    max-width: 1440px;
     margin: 0 auto;
     display: grid;
     grid-template-columns: var(--side-w) minmax(0, 1fr);
-    gap: 48px;
-    padding: 0 20px;
+    gap: 36px;
+    padding: 0 24px;
 }
 
 .sidebar {
@@ -1121,7 +1130,7 @@ body.docs {
 
 .doc {
     min-width: 0;
-    max-width: 48rem;
+    max-width: 68rem;
     padding: 20px 0 32px;
     font-size: 1.0625rem;
     line-height: 1.75;
@@ -1135,7 +1144,9 @@ body.docs {
 .doc > p,
 .doc > ul,
 .doc > ol,
-.doc > dl {
+.doc > dl,
+.doc .note,
+.doc .tabpanel > p {
     max-width: 70ch;
 }
 
@@ -1217,6 +1228,11 @@ dl.terms dd {
 
 .docs footer.site {
     margin-top: 40px;
+}
+
+.docs .footer-in {
+    max-width: 1440px;
+    padding-inline: 24px;
 }
 
 @media (max-width: 960px) {

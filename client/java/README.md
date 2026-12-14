@@ -42,7 +42,8 @@ Start Java with `--enable-native-access=ALL-UNNAMED` so that it allows the calls
    ```sh
    cd client/java
    mvn -q package -DskipTests
-   java -cp target/tsdb-client-0.12.0.jar ai.intellistream.tsdb.example.Example 127.0.0.1 7070 admin /tmp/tsdb-demo/password
+   java -cp target/tsdb-client-0.12.0.jar \
+     ai.intellistream.tsdb.example.Example 127.0.0.1 7070 admin /tmp/tsdb-demo/password
    ```
 
 3. To use the client in your own Maven project, install it into your local Maven repository with `mvn install`
@@ -420,8 +421,8 @@ long[] pumps = new long[200];
 for (int i = 0; i < pumps.length; i++) pumps[i] = client.series("pump" + i + ".flow");
 long day = 86_400_000L;
 // every pump by hour over one day
-List<SeriesResult<List<Bucket>>> hourly =
-        client.queryBucketsMulti(pumps, 0, day, Buckets.every(Duration.ofHours(1)), Order.ASC, 0, MultiOptions.defaults());
+List<SeriesResult<List<Bucket>>> hourly = client.queryBucketsMulti(
+        pumps, 0, day, Buckets.every(Duration.ofHours(1)), Order.ASC, 0, MultiOptions.defaults());
 for (int i = 0; i < pumps.length; i++) {
     SeriesResult<List<Bucket>> r = hourly.get(i);
     if (r.ok()) System.out.println("pump " + pumps[i] + ": " + r.get().size() + " hours");

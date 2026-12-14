@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Clients</title>
-<meta name="description" content="tsdb docs|Tutorials for the C, Rust, Python and Java clients: install, write and read through the server, embedded use, spread, time-weighted averages, charts and many series at once.">
+<meta name="description" content="tsdb docs|Tutorials and local installation for the C, Rust, Python and Java (pure Java 17+, Java 22+ native FFM with RDMA, and embedded) clients.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070a17">
 <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
@@ -29,10 +29,31 @@
 <aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html" aria-current="page">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="sql.html">SQL server</a></li><li><a href="mcp.html">MCP server</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
 <main id="main" class="doc">
 <h1>Clients</h1>
-<p class="lead">tsdb has clients for C, Rust, Python and Java. Each one talks to tsdbd, and each one can also run the
-database inside your program, with no server. Pick your language once; every page remembers it.</p>
-<p>Every program on this page is one our tests build and run, or a README section they run or compile. A check in
-<code>make test</code> makes sure the page still shows exactly that code.</p>
+<p class="lead">tsdb has clients for C, Rust, Python and Java (including a pure-Java 17+ client and a Java 22+
+Panama FFM native client with RDMA verbs). Each language talks to tsdbd, and each can also run the database inside
+your program, with no server. Pick your language once; every page remembers it.</p>
+<p>Every runnable program on this page is built and run by our tests, and <code>make test</code> checks that every
+code block still matches its source in the repository.</p>
+<div class="note"><p><strong>Not yet on package registries:</strong> the tsdb client libraries are <strong>not yet
+published to Maven Central, crates.io, or PyPI</strong>. Install them locally from a source checkout (or unpack the C
+headers and static libraries from a
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/releases">GitHub Releases</a> tarball) as shown
+in <a href="#install">1. Get the client</a> below.</p></div>
+
+<h2 id="overview">Client libraries at a glance</h2>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Language</th><th scope="col">Artifact / library</th><th scope="col">Runtime</th><th scope="col">Transport / mode</th><th scope="col">License</th></tr></thead>
+<tbody>
+<tr><td>C</td><td><code>libtsdbclient.a</code> / <code>.so</code></td><td>C11</td><td>Plaintext TCP, RDMA verbs</td><td>Apache-2.0</td></tr>
+<tr><td>C (embedded)</td><td><code>libtsdb.a</code> / <code>.so</code></td><td>C11</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
+<tr><td>Rust</td><td><code>intellistream-tsdb-client</code> (<code>tsdb_client</code>)</td><td>Rust 1.88+</td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td></tr>
+<tr><td>Rust (embedded)</td><td><code>intellistream-tsdb-embedded</code> (<code>tsdb_embedded</code>)</td><td>Rust 1.88+</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
+<tr><td>Python</td><td><code>intellistream-tsdb-client</code> (<code>tsdb_client</code>)</td><td>Python 3.9+</td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td></tr>
+<tr><td>Python (embedded)</td><td><code>intellistream-tsdb-embedded</code> (<code>tsdb_embedded</code>)</td><td>Python 3.9+</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
+<tr><td>Java</td><td><code>ai.intellistream:tsdb-client</code></td><td>Java 17+</td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td></tr>
+<tr><td>Java (native FFM)</td><td><a href="#java-native"><code>ai.intellistream:tsdb-client-native</code></a></td><td>Java 22+ FFM</td><td>Plaintext TCP, RDMA verbs</td><td>Apache-2.0</td></tr>
+<tr><td>Java (embedded)</td><td><a href="#embedded"><code>ai.intellistream:tsdb-embedded</code></a></td><td>Java 22+ FFM</td><td>In-process engine</td><td>AGPL-3.0-only</td></tr>
+</tbody></table></div>
 
 <h2 id="install">1. Get the client</h2>
 <p>First build tsdb and start a server, in the top directory of the checkout. The server lets in only clients that
@@ -52,29 +73,68 @@ mkdir -p /tmp/tsdb-demo
 <button type="button" role="tab" data-key="java">Java</button>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="c">
-<p><code>make</code> has built the client already. Include <code>client/tsdb_client.h</code> (and
-<code>include/tsdb_calendar.h</code> for time zones) and link with
-<code>build/libtsdbclient.a -lzstd -lpthread -lm</code>. The C client does not contain the database; it only talks to
-the server. For the database inside your program, include <code>include/tsdb.h</code> and link
-<code>build/libtsdb.a</code> instead.</p>
+<p><code>make</code> builds the static and shared C libraries into <code>build/</code> (or unpack <code>include/</code>
+and <code>lib/</code> from a portable Linux tarball built with <code>make dist</code> or downloaded from
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/releases">GitHub Releases</a>). Include
+<code>client/tsdb_client.h</code> (and <code>include/tsdb_calendar.h</code> for time zones) for the Apache-2.0 network
+client, or <code>include/tsdb.h</code> for the AGPL-3.0-only embedded engine:</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Local client install: C"># Build static and shared C libraries from a checkout into build/
+make
+
+# Link network client (Apache-2.0; -ldl is for optional runtime RDMA verbs):
+cc -O2 -Iinclude -Iclient app.c build/libtsdbclient.a -lzstd -lpthread -lm -ldl -o app
+
+# Or link the embedded engine (AGPL-3.0-only):
+cc -O2 -Iinclude app.c build/libtsdb.a -lzstd -lpthread -lm -o app</code></pre>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="rust">
-<p>The package is <code>intellistream-tsdb-client</code>; in code it is <code>tsdb_client</code>. Add it to your
-<code>Cargo.toml</code>:</p>
-<pre><code class="language-toml" data-src="client/rust/README.md#Quick start">[dependencies]
-intellistream-tsdb-client = { path = "path/to/tsdb/client/rust" }</code></pre>
+<p>The Rust crates are not yet published to crates.io. Depend on a local checkout (<code>path</code>) or a GitHub tag
+(<code>git</code>) in your <code>Cargo.toml</code> (package <code>intellistream-tsdb-client</code>, imported as
+<code>tsdb_client</code>; optional embedded crate <code>intellistream-tsdb-embedded</code>, imported as
+<code>tsdb_embedded</code>):</p>
+<pre><code class="language-toml" data-src="docs/site-examples.md#Local client install: Rust">[dependencies]
+# Network client (Apache-2.0; import `tsdb_client`) from a local checkout:
+intellistream-tsdb-client = { path = "../tsdb/client/rust" }
+# Or directly from GitHub:
+# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.12.0" }
+
+# Optional embedded engine (AGPL-3.0-only; import `tsdb_embedded`):
+# intellistream-tsdb-embedded = { path = "../tsdb/client/rust-embedded" }</code></pre>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="python">
-<p>You need Rust (<code>cargo</code>) and Python 3.9 or newer. Build the module into a virtual environment:</p>
-<pre><code class="language-sh" data-block="2" data-src="client/python/README.md#Quick start">cd client/python
+<p>The Python packages are not yet published to PyPI. You need Rust (<code>cargo</code>) and Python 3.9 or newer. Build
+and install from a local checkout into a virtual environment with <code>maturin</code> (or
+<code>pip install ./client/python</code> and, once that is installed,
+<code>pip install --no-deps ./client/python-embedded</code>):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Local client install: Python"># Requires Rust (cargo) and Python 3.9+
 python3 -m venv /tmp/tsdb-venv
 /tmp/tsdb-venv/bin/pip install maturin
-VIRTUAL_ENV=/tmp/tsdb-venv /tmp/tsdb-venv/bin/maturin develop --release</code></pre>
-<p>Then <code>import tsdb_client</code>.</p>
+
+# Network client (Apache-2.0; import tsdb_client):
+(cd client/python &amp;&amp; VIRTUAL_ENV=/tmp/tsdb-venv /tmp/tsdb-venv/bin/maturin develop --release)
+
+# Optional embedded engine (AGPL-3.0-only; import tsdb_embedded; requires tsdb_client too):
+(cd client/python-embedded &amp;&amp; VIRTUAL_ENV=/tmp/tsdb-venv /tmp/tsdb-venv/bin/maturin develop --release)</code></pre>
+<p>Then <code>import tsdb_client</code> (or <code>import tsdb_embedded</code> for embedded mode).</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
-<p>You need Java 17 or newer and Maven. Install the client into your local Maven repository with
-<code>mvn install</code> in <code>client/java</code>, and add it to your project:</p>
+<p>The Java artifacts are not yet published to Maven Central. Install them locally into <code>~/.m2</code> from a
+source checkout (Java 17+ and Maven for <code>tsdb-client</code>; Java 22+ for <code>tsdb-client-native</code> and
+<code>tsdb-embedded</code>):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Local client install: Java"># 1. Pure-Java 17+ network client (Apache-2.0; TCP + TLS 1.2/1.3) -&gt; installs into ~/.m2
+mvn -f client/java/pom.xml install -DskipTests
+
+# 2. Java 22+ native FFM network client (Apache-2.0; TCP + RDMA verbs over libtsdbclient.so)
+make build/libtsdbclient.so
+mvn -f client/java-native/pom.xml install -DskipTests
+# Or portable Linux x86-64 JAR (x86-64-v2, glibc &gt;= 2.34, static libzstd):
+# make dist-java-native &amp;&amp; mvn -f client/java-native/pom.xml -Pdist install -DskipTests
+
+# 3. Java 22+ embedded engine (AGPL-3.0-only; in-process over libtsdb.so)
+make build/libtsdb.so
+mvn -f client/java-embedded/pom.xml install -DskipTests</code></pre>
+<p>Then add the pure-Java dependency to your project (or see <a href="#java-native">4. Java 22+ Native FFM client</a>
+for <code>tsdb-client-native</code> with lowest latency and RDMA verbs):</p>
 <pre><code class="language-xml" data-src="client/java/README.md#Quick start">&lt;dependency&gt;
   &lt;groupId&gt;ai.intellistream&lt;/groupId&gt;
   &lt;artifactId&gt;tsdb-client&lt;/artifactId&gt;
@@ -368,7 +428,8 @@ public final class Example {
 <p class="code-source">client/java/src/main/java/ai/intellistream/tsdb/example/Example.java. Build and run it:</p>
 <pre><code class="language-sh" data-block="2" data-src="client/java/README.md#Quick start">cd client/java
 mvn -q package -DskipTests
-java -cp target/tsdb-client-0.12.0.jar ai.intellistream.tsdb.example.Example 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
+java -cp target/tsdb-client-0.12.0.jar \
+  ai.intellistream.tsdb.example.Example 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
 </div>
 </div>
 <p>Times are milliseconds since 1970 in UTC. The Oslo days are worked out by the client: the server knows only UTC
@@ -520,15 +581,225 @@ with tsdb_embedded.Db("/tmp/tsdb-embedded") as db:
 switches between the two by changing one line.</p>
 </div>
 <div class="tabpanel" role="tabpanel" data-key="java">
-<p>The embedded Java library is <code>tsdb-embedded</code> in <code>client/java-embedded</code>. It needs Java 22 or
-newer. Its <code>EmbeddedDb</code> has the same methods as <code>TsdbClient</code> and uses the same types, so only
-the line that opens the database changes. Start Java with <code>--enable-native-access=ALL-UNNAMED</code>.
+<p>The embedded Java library is <code>ai.intellistream:tsdb-embedded:0.12.0</code> (AGPL-3.0-only) in
+<code>client/java-embedded</code>. It needs Java 22 or newer and calls <code>libtsdb.so</code> through the Panama FFM
+API. Install it locally into <code>~/.m2</code> after building <code>libtsdb.so</code> (<code>make build/libtsdb.so</code>,
+then <code>mvn -f client/java/pom.xml install -DskipTests</code> and
+<code>mvn -f client/java-embedded/pom.xml install -DskipTests</code>). Its <code>EmbeddedDb</code> has the same methods
+as <code>TsdbClient</code> and uses the same types, so only the line that opens the database changes. Start Java with
+<code>--enable-native-access=ALL-UNNAMED</code>.
 <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java-embedded/README.md">Its
-README</a> shows how to build it.</p>
+README</a> has full build and runtime details.</p>
 </div>
 </div>
 
-<h2 id="analytics">4. Spread, time-weighted averages and charts</h2>
+<h2 id="java-native">4. Java 22+ Native FFM client (<code>tsdb-client-native</code>)</h2>
+<p>For Java 22+ workloads that need the lowest network latency or InfiniBand / RoCE <strong>RDMA verbs</strong>,
+<code>ai.intellistream:tsdb-client-native</code> (<code>client/java-native</code>, <strong>Apache-2.0</strong>) wraps
+the native C library <code>libtsdbclient.so</code> through the Panama Foreign Function &amp; Memory (FFM) API
+(<code>java.lang.foreign</code>). It shares all public value types (<code>Points</code>, <code>Column</code>,
+<code>Bucket</code>, <code>Group</code>, <code>Latest</code>, <code>ValuePoints</code>, <code>TsdbException</code>,
+<code>Status</code>) from <code>tsdb-client</code> while offloading wire framing, delta-varint packing, and ZSTD
+compression directly to C with reusable per-connection off-heap scratch buffers and zero-allocation
+<code>queryLatest(long)</code> / <code>ping()</code> paths.</p>
+
+<h3 id="java-artifacts">Choosing a Java artifact</h3>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Artifact</th><th scope="col">Min Java</th><th scope="col">Backing</th><th scope="col">Transport</th><th scope="col">License</th><th scope="col">Best for</th></tr></thead>
+<tbody>
+<tr><td><code>ai.intellistream:tsdb-client</code><br><small>(<code>client/java</code>)</small></td><td>Java 17+</td><td>Pure Java NIO + <code>zstd-jni</code></td><td>TCP, TLS 1.2/1.3 (mTLS/SNI)</td><td>Apache-2.0</td><td>Zero native tsdb deps, Java 17+, TLS connections</td></tr>
+<tr><td><code>ai.intellistream:tsdb-client-native</code><br><small>(<code>client/java-native</code>)</small></td><td>Java 22+ (FFM)</td><td><code>libtsdbclient.so</code> (bundled)</td><td>Plaintext TCP, RDMA verbs</td><td>Apache-2.0</td><td>Lowest network latency, RDMA verbs, trusted networks</td></tr>
+<tr><td><code>ai.intellistream:tsdb-embedded</code><br><small>(<code>client/java-embedded</code>)</small></td><td>Java 22+ (FFM)</td><td><code>libtsdb.so</code> (bundled)</td><td>In-process (no server)</td><td>AGPL-3.0-only</td><td>Embedded single-process storage without <code>tsdbd</code></td></tr>
+</tbody></table></div>
+<div class="note"><p><strong>TLS note:</strong> <code>libtsdbclient.so</code> currently supports plaintext TCP and RDMA
+verbs only. Passing a non-null <code>TlsOptions</code> to <code>NativeConnectOptions.tls(...)</code> fails
+<code>connect</code> with <code>Status.ERR_INVALID</code> rather than silently downgrading to cleartext. Use
+<code>tsdb-client</code> when TLS 1.2/1.3 is required.</p></div>
+
+<h3 id="java-native-install">Install locally and Maven dependency</h3>
+<p>Because <code>tsdb-client-native</code> is not yet published to Maven Central, install it (along with
+<code>tsdb-client</code>) into your local <code>~/.m2</code> repository from a source checkout:</p>
+<pre><code class="language-sh" data-src="client/java-native/README.md#Install locally from source"># Fast local build for this CPU (links system libzstd.so.1):
+make build/libtsdbclient.so
+mvn -f client/java/pom.xml install -DskipTests
+mvn -f client/java-native/pom.xml install -DskipTests</code></pre>
+<p>To build a <strong>portable Linux x86-64 JAR</strong> that runs on other machines (bundles
+<code>build-dist/libtsdbclient.so</code> compiled for x86-64-v2 and glibc &ge; 2.34, with <code>libzstd</code>
+statically linked and zero <code>libibverbs</code> / <code>liburing</code> link dependencies), use
+<code>make dist-java-native</code> and Maven's <code>-Pdist</code> profile:</p>
+<pre><code class="language-sh" data-block="2" data-src="client/java-native/README.md#Install locally from source">make dist-java-native
+mvn -f client/java/pom.xml install -DskipTests
+mvn -f client/java-native/pom.xml -Pdist install -DskipTests</code></pre>
+<p>Then add <code>tsdb-client-native</code> to your <code>pom.xml</code> (<code>tsdb-client</code> is pulled
+transitively for the shared value types):</p>
+<pre><code class="language-xml" data-src="client/java-native/README.md#Install locally from source">&lt;dependency&gt;
+  &lt;groupId&gt;ai.intellistream&lt;/groupId&gt;
+  &lt;artifactId&gt;tsdb-client-native&lt;/artifactId&gt;
+  &lt;version&gt;0.12.0&lt;/version&gt;
+&lt;/dependency&gt;</code></pre>
+
+<h3 id="java-native-runtime">JVM flag, library loading, <code>libzstd</code>, and RDMA</h3>
+<ul>
+<li><strong>Required JVM flag:</strong> pass <code>--enable-native-access=ALL-UNNAMED</code> when running on the
+classpath, or <code>--enable-native-access=ai.intellistream.tsdb.ffm</code> on the module path. For executable
+application JARs (<code>java -jar app.jar</code>), add <code>Enable-Native-Access: ALL-UNNAMED</code> to your
+application JAR manifest (the JVM reads that manifest attribute only from the main executable JAR).</li>
+<li><strong>Library lookup order (<code>NativeClientLib</code>):</strong> first match wins:
+<ol>
+<li>Explicit path via <code>-Dtsdb.client.library=/path/to/libtsdbclient.so</code> or env <code>TSDB_CLIENT_LIBRARY</code>.</li>
+<li>Bundled resource <code>ai/intellistream/tsdb/ffm/native/&lt;platform&gt;/libtsdbclient.&lt;so|dylib&gt;</code>
+inside the JAR (extracted to <code>java.io.tmpdir</code>, loaded, and deleted immediately; if <code>/tmp</code> is
+mounted <code>noexec</code>, set <code>-Djava.io.tmpdir=...</code> or <code>-Dtsdb.client.library=...</code>).</li>
+<li><code>java.library.path</code>.</li>
+<li>Dynamic linker default search path (<code>LD_LIBRARY_PATH</code> / <code>ld.so</code> cache).</li>
+</ol>
+</li>
+<li><strong><code>libzstd</code> and <code>libibverbs</code>:</strong> the portable <code>-Pdist</code> JAR bundles
+<code>libzstd</code> statically inside <code>libtsdbclient.so</code> (only <code>libc.so.6</code> is linked). Local
+<code>make</code> builds link dynamically against system <code>libzstd.so.1</code> (<code>apt install libzstd1</code> /
+<code>dnf install libzstd</code>). RDMA verbs (<code>libibverbs.so.1</code>) are loaded via <code>dlopen</code> at run
+time only when requested, so the same JAR runs on hosts without RDMA hardware.</li>
+<li><strong>RDMA options &amp; runtime checks:</strong> choose <code>NativeConnectOptions.defaults()</code>
+(<code>RdmaMode.OFF</code>, plain TCP), <code>NativeConnectOptions.rdmaAuto()</code> (<code>RdmaMode.AUTO</code>,
+upgrades if advertised and falls back cleanly to TCP), or <code>NativeConnectOptions.rdmaOn()</code>
+(<code>RdmaMode.ON</code>, requires RDMA), with optional <code>rdmaDev("DEV:PORT")</code> and
+<code>rdmaPollUs(int)</code>. Use <code>NativeTsdbClient.connectNodes("host1:7070,host2:7070", opts)</code> for
+cluster seed lists, and inspect status with <code>NativeClientLib.isAvailable()</code>,
+<code>NativeClientLib.librarySource()</code>, <code>NativeClientLib.isRdmaAvailable()</code>,
+<code>client.isRdma()</code>, and <code>client.transportName()</code>.</li>
+</ul>
+
+<h3 id="java-native-example">Complete example</h3>
+<p>This runnable program connects with <code>NativeConnectOptions.rdmaAuto()</code> and SCRAM-SHA-256 authentication,
+creates a regular float32 series, a <code>UNIQUE_TS</code> series, and a persistent <code>COUNTER</code> series,
+performs batch inserts and counter deltas, and runs range, aggregate, calendar, latest, and counter-total queries.
+Closing the client via <code>try-with-resources</code> drains any pipelined <code>insertAsync</code> calls, closes the
+native handle, and releases off-heap scratch memory safely (even if called re-entrantly or concurrently):</p>
+<pre><code class="language-java" data-src="client/java-native/src/main/java/ai/intellistream/tsdb/ffm/example/NativeExample.java">package ai.intellistream.tsdb.ffm.example;
+
+import ai.intellistream.tsdb.Bucket;
+import ai.intellistream.tsdb.Group;
+import ai.intellistream.tsdb.Latest;
+import ai.intellistream.tsdb.Points;
+import ai.intellistream.tsdb.TsdbClient;
+import ai.intellistream.tsdb.ValueType;
+import ai.intellistream.tsdb.ffm.NativeConnectOptions;
+import ai.intellistream.tsdb.ffm.NativeTsdbClient;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+
+/**
+ * Quick start for the Java 22+ Panama FFM native client ({@code tsdb-client-native}).
+ *
+ * &lt;pre&gt;{@code
+ * java --enable-native-access=ALL-UNNAMED \
+ *   -cp target/tsdb-client-native-0.12.0.jar \
+ *   ai.intellistream.tsdb.ffm.example.NativeExample [host] [port] [user] [password-file]
+ * }&lt;/pre&gt;
+ */
+public final class NativeExample {
+    private NativeExample() {
+    }
+
+    /**
+     * Runs the native FFM client example.
+     *
+     * @param args host, port, user, and password file; default 127.0.0.1 7070 admin /tmp/tsdb-demo/password
+     * @throws Exception if connecting, authenticating, or querying fails
+     */
+    public static void main(String[] args) throws Exception {
+        String host = args.length &gt; 0 ? args[0] : "127.0.0.1";
+        int port = args.length &gt; 1 ? Integer.parseInt(args[1]) : NativeTsdbClient.DEFAULT_PORT;
+        String user = args.length &gt; 2 ? args[2] : "admin";
+        Path passwordFile = Path.of(args.length &gt; 3 ? args[3] : "/tmp/tsdb-demo/password");
+
+        // Upgrade to RDMA verbs if the server advertises it, else fall back cleanly to TCP.
+        // Use NativeConnectOptions.defaults() for plain TCP or rdmaOn().rdmaDev("mlx5_0:1") to require RDMA.
+        NativeConnectOptions opts = NativeConnectOptions.rdmaAuto()
+                .user(user)
+                .passwordFile(passwordFile)
+                .requestTimeout(Duration.ofSeconds(10));
+
+        // try-with-resources drains pipelined inserts, closes libtsdbclient, and frees off-heap scratch memory.
+        try (NativeTsdbClient client = NativeTsdbClient.connect(host, port, opts)) {
+            System.out.printf("Connected over %s (protocol v%d)%n",
+                    client.transportName(), client.serverVersion());
+
+            // 1. Regular float32 series (v0.12.0 default: duplicate same-ms timestamps kept in write order).
+            long flow = client.series("pump7.flow_m3h");
+
+            // 2. Opt-in last-write-wins unique timestamps (immutable flag set at creation time).
+            long setpoint = client.seriesCreate("pump7.setpoint", ValueType.FLOAT32, null, true);
+            boolean isUnique = (client.seriesFlags(setpoint) &amp; TsdbClient.SERIES_UNIQUE_TS) != 0;
+
+            // 3. Persistent signed int64 delta counter with fast granule-stats range totals.
+            long reqs = client.counterCreate("api.requests");
+
+            // Batch insert one reading per minute for a day.
+            Instant start = Instant.parse("2026-06-01T00:00:00Z");
+            Instant end = start.plus(Duration.ofDays(1));
+            long startMs = start.toEpochMilli();
+            int n = 24 * 60;
+            long[] ts = new long[n];
+            float[] values = new float[n];
+            for (int i = 0; i &lt; n; i++) {
+                ts[i] = startMs + i * 60_000L;
+                values[i] = 40.0f + (i % 60) / 10.0f;
+            }
+            client.insert(flow, ts, values);
+
+            // UNIQUE_TS overwrites the earlier reading at the same millisecond.
+            client.insert(setpoint, new long[] {startMs, startMs}, new float[] {42.0f, 45.0f});
+
+            // Single and batched counter deltas, then range total.
+            client.counterAdd(reqs, startMs, 1L);
+            client.counterAddBatch(reqs,
+                    new long[] {startMs, startMs + 60_000L},
+                    new long[] {4L, 10L});
+            long totalReqs = client.counterTotal(reqs, startMs, startMs + 120_000L);
+            System.out.printf("setpoint unique=%b, api.requests total=%d%n", isUnique, totalReqs);
+
+            // Range query: newest 3 raw points.
+            Points newest = client.points(flow).between(start, end).newestFirst().limit(3).execute();
+            for (int i = 0; i &lt; newest.size(); i++) {
+                System.out.printf("raw %s %.1f%n",
+                        Instant.ofEpochMilli(newest.timestamp(i)), newest.value(i));
+            }
+
+            // Fixed-interval aggregates (6-hour buckets) and calendar days in Oslo.
+            List&lt;Bucket&gt; sixHour = client.aggregate(flow)
+                    .between(start, end).every(Duration.ofHours(6)).execute();
+            for (Bucket b : sixHour) {
+                System.out.printf("6h  %s count=%d avg=%.2f min=%.1f max=%.1f%n",
+                        b.windowStart(), b.sampleCount(), b.average(), b.min(), b.max());
+            }
+            Group osloDays = Group.days().inTimeZone("Europe/Oslo");
+            for (Bucket b : client.aggregate(flow).between(start, end).byCalendar(osloDays).execute()) {
+                System.out.printf("day %s count=%d%n", b.windowStart(), b.sampleCount());
+            }
+
+            // Latest value lookup (zero off-heap allocation).
+            Latest latest = client.queryLatest(flow);
+            if (latest.kind() == Latest.Kind.VALUE) {
+                System.out.printf("latest %s %.1f%n",
+                        Instant.ofEpochMilli(latest.ts()), latest.asDouble());
+            }
+        }
+    }
+}</code></pre>
+<p class="code-source">client/java-native/src/main/java/ai/intellistream/tsdb/ffm/example/NativeExample.java. After
+building <code>tsdb-client-native</code>, run it with:</p>
+<pre><code class="language-sh" data-src="client/java-native/README.md#Quick start">java --enable-native-access=ALL-UNNAMED \
+  -cp client/java-native/target/tsdb-client-native-0.12.0.jar \
+  ai.intellistream.tsdb.ffm.example.NativeExample 127.0.0.1 7070 admin /tmp/tsdb-demo/password</code></pre>
+<p>To compare pure-Java <code>TsdbClient</code> against FFM <code>NativeTsdbClient</code> on your own machine (TCP or
+RDMA), run <code>ai.intellistream.tsdb.ffm.bench.NativeVsJavaBench</code> from
+<code>client/java-native/src/test/java</code>.</p>
+
+<h2 id="analytics">5. Spread, time-weighted averages and charts</h2>
 <p>Three questions that a plain average does not answer: how much do the values spread, what was the average over time
 for a sensor that reports only on change, and which few points draw the same line. <a href="concepts.html#spread">Concepts</a>
 explains each.</p>
@@ -699,7 +970,7 @@ ValuePoints chart = client.downsample(energy)
 </div>
 </div>
 
-<h2 id="multi">5. Many series in one request</h2>
+<h2 id="multi">6. Many series in one request</h2>
 <p>One request, one answer per series, in the order of your list, all read at the same instant.</p>
 <div class="tabs">
 <div class="tablist" role="tablist" aria-label="Language">
@@ -763,8 +1034,8 @@ with tsdb_client.Client("127.0.0.1", port=7070, user="admin", password_file="/tm
 for (int i = 0; i &lt; pumps.length; i++) pumps[i] = client.series("pump" + i + ".flow");
 long day = 86_400_000L;
 // every pump by hour over one day
-List&lt;SeriesResult&lt;List&lt;Bucket&gt;&gt;&gt; hourly =
-        client.queryBucketsMulti(pumps, 0, day, Buckets.every(Duration.ofHours(1)), Order.ASC, 0, MultiOptions.defaults());
+List&lt;SeriesResult&lt;List&lt;Bucket&gt;&gt;&gt; hourly = client.queryBucketsMulti(
+        pumps, 0, day, Buckets.every(Duration.ofHours(1)), Order.ASC, 0, MultiOptions.defaults());
 for (int i = 0; i &lt; pumps.length; i++) {
     SeriesResult&lt;List&lt;Bucket&gt;&gt; r = hourly.get(i);
     if (r.ok()) System.out.println("pump " + pumps[i] + ": " + r.get().size() + " hours");
@@ -774,7 +1045,7 @@ for (int i = 0; i &lt; pumps.length; i++) {
 </div>
 </div>
 
-<h2 id="delete">6. Delete, replace and retention</h2>
+<h2 id="delete">7. Delete, replace and retention</h2>
 <div class="tabs">
 <div class="tablist" role="tablist" aria-label="Language">
 <button type="button" role="tab" data-key="c">C</button>
@@ -857,7 +1128,7 @@ Duration limit = client.retentionDuration(pump1);</code></pre>
 </div>
 </div>
 
-<h2 id="login">7. Logging in, users and rights</h2>
+<h2 id="login">8. Logging in, users and rights</h2>
 <p>Every program on this page logs in with a user name and a password. The password never crosses the network:
 client and server prove to each other that they know it. A wrong user name and a wrong password give the same
 error. Keep passwords in a file only you can read, or wherever your program keeps secrets, never in the source.</p>
@@ -900,7 +1171,8 @@ fn main() -&gt; Result&lt;(), tsdb_client::Error&gt; {
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:7070".to_string());
     let user = args.next().unwrap_or_else(|| "admin".to_string());
     let password_file = args.next().unwrap_or_else(|| "/tmp/tsdb-demo/password".to_string());
-    let mut admin = Client::connect_opts(addr.as_str(), &amp;ConnectOptions::new().user(user).password_file(password_file))?;
+    let opts = ConnectOptions::new().user(user).password_file(password_file);
+    let mut admin = Client::connect_opts(addr.as_str(), &amp;opts)?;
 
     // A user for a collector of the tenant "acme": it may create series and add rows whose names start with
     // "acme/", and do nothing else.
@@ -1018,7 +1290,7 @@ globex/pump1: permission denied (-16)</code></pre>
 </div>
 </div>
 
-<h2 id="v012">8. Unique timestamps, persistent counters and HA idempotency</h2>
+<h2 id="v012">9. Unique timestamps, persistent counters and HA idempotency</h2>
 <p>As of v0.12.0, newly created series preserve multiple rows at the same millisecond timestamp in insertion order by
 default. Pass <code>TSDB_SERIES_UNIQUE_TS</code> / <code>unique_ts=True</code> / <code>uniqueTimestamps=true</code> at
 series creation time to opt into last-write-wins unique timestamps, or create a <code>counter</code> series
@@ -1106,7 +1378,9 @@ long total = client.counterTotal(reqs, t0, t0 + 180_000); // 20</code></pre>
 <ul>
 <li>Each client's README has the whole API: <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/rust/README.md">Rust</a>,
 <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/python/README.md">Python</a>,
-<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java/README.md">Java</a>,
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java/README.md">Java (pure Java 17+)</a>,
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java-native/README.md">Java (22+ native FFM)</a>,
+<a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/java-embedded/README.md">Java (22+ embedded)</a>,
 and for C the headers <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/client/tsdb_client.h">client/tsdb_client.h</a>
 and <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/include/tsdb.h">include/tsdb.h</a>.</li>
 <li>All four clients compress the data before they send it: an insert uses about 6 bytes per point on the network

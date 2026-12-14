@@ -41,7 +41,10 @@ make
 #    A line is: series name, time in milliseconds since 1970, value.
 #    LC_ALL=C makes awk write 50.04, not 50,04, whatever language your system speaks.
 rm -rf /tmp/tsdb-qs &amp;&amp; mkdir -p /tmp/tsdb-qs
-LC_ALL=C awk 'BEGIN { for (i = 0; i &lt; 1440; i++) printf "pump7.flow,%d000,%.2f\n", 1717200000 + i * 60, 50 + 10 * sin(i / 229) }' &gt; /tmp/tsdb-qs/rows.csv
+LC_ALL=C awk 'BEGIN {
+  for (i = 0; i &lt; 1440; i++)
+    printf "pump7.flow,%d000,%.2f\n", 1717200000 + i * 60, 50 + 10 * sin(i / 229)
+}' &gt; /tmp/tsdb-qs/rows.csv
 
 # 3. Put it in a database. A database is just a directory; tsdb creates it.
 build/tsdb /tmp/tsdb-qs/db import &lt; /tmp/tsdb-qs/rows.csv
@@ -87,9 +90,9 @@ build/tsdb /tmp/tsdb-qs/server stats</code></pre>
 ...                                        (24 lines, one per hour)
 24 buckets in set. Elapsed: 0.000065 sec. ...
 
-time                       count   sum                  min                 max                 avg         range               stddev_pop  stddev_samp
-2024-05-31 22:00:00.000    1320    66304.249984741211   40                  60                  50.2304924  20                  7.32618041  7.32895705
-2024-06-01 22:00:00.000    120     5696.0299949645996   45.040000915527344  50.009998321533203  47.4669166  4.9699974060058594  1.45185671  1.45794418
+time                     count  sum                 min  max  avg         range  stddev_pop  stddev_samp
+2024-05-31 22:00:00.000  1320   66304.249984741211  40   60   50.2304924  20     7.32618041  7.32895705
+2024-06-01 22:00:00.000  120    5696.0299949645996  45.040000915527344  50.009998321533203  47.4669166  ...
 2 buckets in set. Elapsed: 0.000028 sec. ...</code></pre>
 <p>The times are in UTC. Oslo is two hours ahead in summer, so midnight in Oslo is 22:00 UTC the evening before. The
 day of data lies in two Oslo days, so you get two lines.</p>
@@ -101,8 +104,9 @@ Oslo day 1: 1320 rows, average 50.23
 Oslo day 2: 120 rows, average 47.47</code></pre>
 <p>Step 6 prints the new user and its number:</p>
 <pre><code data-lang="plain" data-block="3" data-src="README.md#Quick start (5 minutes">admin	uid 1	superuser</code></pre>
-<p>and writes a line like this to <code>/tmp/tsdb-qs/tsdbd.log</code>:</p>
-<pre><code data-lang="plain" data-block="4" data-src="README.md#Quick start (5 minutes">tsdbd: serving /tmp/tsdb-qs/server on 127.0.0.1:17070, 32 workers, up to 10000 connections, login required, simd avx512, io io_uring</code></pre>
+<p>and writes a single line like this to <code>/tmp/tsdb-qs/tsdbd.log</code> (wrapped here for readability):</p>
+<pre><code data-lang="plain" data-block="4" data-src="README.md#Quick start (5 minutes">tsdbd: serving /tmp/tsdb-qs/server on 127.0.0.1:17070, 32 workers, up to 10000 connections,
+       login required, simd avx512, io io_uring</code></pre>
 <p>Step 8 prints a table with <code>rows 1440</code>: what the client wrote is on disk in the server's directory.</p>
 
 <h2 id="trouble">If something goes wrong</h2>

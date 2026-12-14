@@ -52,9 +52,10 @@ the same data;</li>
 <dd>Link <code>libtsdb.a</code> into a C program, or use the embedded mode of the Rust, Python or Java clients. The
 database is a directory on disk. There is no server and no network.</dd>
 <dt>As a server, tsdbd</dt>
-<dd>Run <code>tsdbd</code> and talk to it over TCP (with optional TLS 1.2/1.3 from Rust, Python, and Java clients, or
-RDMA from C and Java native) from C, Rust, Python or Java. One server answers many clients at once, or run a replicated
-/ erasure-coded <a href="cluster.html">cluster</a>.</dd>
+<dd>Run <code>tsdbd</code> and talk to it over TCP (with optional TLS 1.2/1.3 from Rust, Python, and pure-Java
+<code>tsdb-client</code>, or RDMA verbs from C and
+<a href="clients.html#java-native">Java 22+ native FFM (<code>tsdb-client-native</code>)</a>) from C, Rust, Python or
+Java. One server answers many clients at once, or run a replicated / erasure-coded <a href="cluster.html">cluster</a>.</dd>
 <dt>Over SQL or MCP (v0.12.0)</dt>
 <dd>Run <a href="sql.html"><code>tsdb-sql</code></a> (Apache DataFusion + <code>pgwire</code>) to query and insert with
 <code>psql</code> or any PostgreSQL driver, or <a href="mcp.html"><code>tsdb-mcp</code></a> to expose time series data
@@ -67,7 +68,8 @@ safely to AI assistants over stdio or HTTP/SSE.</dd>
 queries, joins, or <code>psql</code> / BI tool access on top of your series, run the companion
 <a href="sql.html"><code>tsdb-sql</code></a> server.</li>
 <li>Client connections support SCRAM-SHA-256 logins, RBAC grants, and optional TLS 1.2/1.3 with mTLS/SNI (Rust, Python,
-and Java clients; the C client and CLI are plaintext-only). Cluster peer and metrics ports remain intended for a trusted
+and pure-Java <code>tsdb-client</code>; the C client, CLI, and <code>tsdb-client-native</code> are plaintext TCP /
+RDMA only). Cluster peer and metrics ports remain intended for a trusted
 network. See <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a>.</li>
 <li>It is still pre-1.0. Until 1.0, a new 0.x minor version may not open the files of an older one; you then move your
 data with <a href="operations.html#backup">export and import</a>.</li>

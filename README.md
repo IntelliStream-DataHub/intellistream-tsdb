@@ -254,7 +254,10 @@ make
 #    A line is: series name, time in milliseconds since 1970, value.
 #    LC_ALL=C makes awk write 50.04, not 50,04, whatever language your system speaks.
 rm -rf /tmp/tsdb-qs && mkdir -p /tmp/tsdb-qs
-LC_ALL=C awk 'BEGIN { for (i = 0; i < 1440; i++) printf "pump7.flow,%d000,%.2f\n", 1717200000 + i * 60, 50 + 10 * sin(i / 229) }' > /tmp/tsdb-qs/rows.csv
+LC_ALL=C awk 'BEGIN {
+  for (i = 0; i < 1440; i++)
+    printf "pump7.flow,%d000,%.2f\n", 1717200000 + i * 60, 50 + 10 * sin(i / 229)
+}' > /tmp/tsdb-qs/rows.csv
 
 # 3. Put it in a database. A database is just a directory; tsdb creates it.
 build/tsdb /tmp/tsdb-qs/db import < /tmp/tsdb-qs/rows.csv
@@ -303,9 +306,9 @@ inserted 1440 rows in 0.00 s (563951 rows/s)
 ...                                        (24 lines, one per hour)
 24 buckets in set. Elapsed: 0.000065 sec. ...
 
-time                       count   sum                  min                 max                 avg         range               stddev_pop  stddev_samp
-2024-05-31 22:00:00.000    1320    66304.249984741211   40                  60                  50.2304924  20                  7.32618041  7.32895705
-2024-06-01 22:00:00.000    120     5696.0299949645996   45.040000915527344  50.009998321533203  47.4669166  4.9699974060058594  1.45185671  1.45794418
+time                     count  sum                 min  max  avg         range  stddev_pop  stddev_samp
+2024-05-31 22:00:00.000  1320   66304.249984741211  40   60   50.2304924  20     7.32618041  7.32895705
+2024-06-01 22:00:00.000  120    5696.0299949645996  45.040000915527344  50.009998321533203  47.4669166  ...
 2 buckets in set. Elapsed: 0.000028 sec. ...
 ```
 
@@ -330,10 +333,11 @@ Step 6 prints the new user and its number:
 admin	uid 1	superuser
 ```
 
-and writes this line to `/tmp/tsdb-qs/tsdbd.log` (the details differ on your machine):
+and writes a single line like this to `/tmp/tsdb-qs/tsdbd.log` (wrapped here for readability; the details differ on your machine):
 
 ```
-tsdbd: serving /tmp/tsdb-qs/server on 127.0.0.1:17070, 32 workers, up to 10000 connections, login required, simd avx512, io io_uring
+tsdbd: serving /tmp/tsdb-qs/server on 127.0.0.1:17070, 32 workers, up to 10000 connections,
+       login required, simd avx512, io io_uring
 ```
 
 Step 8 prints a table with `rows 1440`: what the client wrote is on disk in the server's directory.

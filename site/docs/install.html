@@ -42,8 +42,10 @@ the tests.</p>
 <p>On RHEL or AlmaLinux, if <code>liburing-devel</code> is not found, enable the CRB repository
 (<code>sudo dnf config-manager --set-enabled crb</code>). Or leave liburing out and build with
 <code>make NO_URING=1</code>: io_uring is disabled by default there anyway, and tsdbd then uses epoll.</p>
-<p>The Rust, Python and Java clients need their own tools on top: <code>cargo</code>, <code>python3</code> and
-<code>mvn</code>. <a href="clients.html">Clients</a> says which.</p>
+<p>The Rust, Python and Java clients are installed locally from this checkout (not yet published to crates.io, PyPI,
+or Maven Central) and need their own tools on top: <code>cargo</code>, <code>python3</code> and <code>mvn</code>.
+<a href="clients.html#install">Clients</a> shows the exact install commands for each language, including the
+<a href="clients.html#java-native">Java 22+ native FFM client</a>.</p>
 
 <h2 id="build">Build</h2>
 <p>Run <code>make</code> in the top directory of the checkout. Everything lands in <code>build/</code>:</p>
@@ -52,8 +54,8 @@ the tests.</p>
 <tbody>
 <tr><td><code>build/tsdbd</code></td><td>the server</td></tr>
 <tr><td><code>build/tsdb</code></td><td>the <a href="cli.html">command-line tool</a></td></tr>
-<tr><td><code>build/libtsdb.a</code></td><td>the database as a C library; link with <code>-lzstd -lpthread -lm</code></td></tr>
-<tr><td><code>build/libtsdbclient.a</code></td><td>the C client of tsdbd; link with <code>-lzstd -lpthread -lm</code></td></tr>
+<tr><td><code>build/libtsdb.a</code>, <code>libtsdb.so</code></td><td>the embedded engine as static and shared C libraries (AGPL-3.0-only); link with <code>-lzstd -lpthread -lm</code></td></tr>
+<tr><td><code>build/libtsdbclient.a</code>, <code>libtsdbclient.so</code></td><td>the C network client (Apache-2.0, also used by <code>tsdb-client-native</code>); link with <code>-lzstd -lpthread -lm</code></td></tr>
 </tbody></table></div>
 <p>A few variants:</p>
 <pre><code class="language-sh" data-src="docs/site-examples.md#Build and test">make                         # build for this CPU (-march=native) into build/

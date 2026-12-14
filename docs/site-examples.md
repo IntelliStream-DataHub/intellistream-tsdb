@@ -291,3 +291,60 @@ cd mcp && cargo build --release
 TSDB_PASSWORD_FILE=/etc/tsdb/writer.pw ./target/release/tsdb-mcp \
     --addr 127.0.0.1:7070 --user writer --allow-write
 ```
+
+## Local client install: C
+
+```sh
+# Build static and shared C libraries from a checkout into build/
+make
+
+# Link network client (Apache-2.0; -ldl is for optional runtime RDMA verbs):
+cc -O2 -Iinclude -Iclient app.c build/libtsdbclient.a -lzstd -lpthread -lm -ldl -o app
+
+# Or link the embedded engine (AGPL-3.0-only):
+cc -O2 -Iinclude app.c build/libtsdb.a -lzstd -lpthread -lm -o app
+```
+
+## Local client install: Rust
+
+```toml
+[dependencies]
+# Network client (Apache-2.0; import `tsdb_client`) from a local checkout:
+intellistream-tsdb-client = { path = "../tsdb/client/rust" }
+# Or directly from GitHub:
+# intellistream-tsdb-client = { git = "https://github.com/IntelliStream-DataHub/intellistream-tsdb", tag = "v0.12.0" }
+
+# Optional embedded engine (AGPL-3.0-only; import `tsdb_embedded`):
+# intellistream-tsdb-embedded = { path = "../tsdb/client/rust-embedded" }
+```
+
+## Local client install: Python
+
+```sh
+# Requires Rust (cargo) and Python 3.9+
+python3 -m venv /tmp/tsdb-venv
+/tmp/tsdb-venv/bin/pip install maturin
+
+# Network client (Apache-2.0; import tsdb_client):
+(cd client/python && VIRTUAL_ENV=/tmp/tsdb-venv /tmp/tsdb-venv/bin/maturin develop --release)
+
+# Optional embedded engine (AGPL-3.0-only; import tsdb_embedded; requires tsdb_client too):
+(cd client/python-embedded && VIRTUAL_ENV=/tmp/tsdb-venv /tmp/tsdb-venv/bin/maturin develop --release)
+```
+
+## Local client install: Java
+
+```sh
+# 1. Pure-Java 17+ network client (Apache-2.0; TCP + TLS 1.2/1.3) -> installs into ~/.m2
+mvn -f client/java/pom.xml install -DskipTests
+
+# 2. Java 22+ native FFM network client (Apache-2.0; TCP + RDMA verbs over libtsdbclient.so)
+make build/libtsdbclient.so
+mvn -f client/java-native/pom.xml install -DskipTests
+# Or portable Linux x86-64 JAR (x86-64-v2, glibc >= 2.34, static libzstd):
+# make dist-java-native && mvn -f client/java-native/pom.xml -Pdist install -DskipTests
+
+# 3. Java 22+ embedded engine (AGPL-3.0-only; in-process over libtsdb.so)
+make build/libtsdb.so
+mvn -f client/java-embedded/pom.xml install -DskipTests
+```

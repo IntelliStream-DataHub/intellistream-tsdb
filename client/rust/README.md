@@ -166,7 +166,8 @@ fn main() -> Result<(), tsdb_client::Error> {
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:7070".to_string());
     let user = args.next().unwrap_or_else(|| "admin".to_string());
     let password_file = args.next().unwrap_or_else(|| "/tmp/tsdb-demo/password".to_string());
-    let mut admin = Client::connect_opts(addr.as_str(), &ConnectOptions::new().user(user).password_file(password_file))?;
+    let opts = ConnectOptions::new().user(user).password_file(password_file);
+    let mut admin = Client::connect_opts(addr.as_str(), &opts)?;
 
     // A user for a collector of the tenant "acme": it may create series and add rows whose names start with
     // "acme/", and do nothing else.
