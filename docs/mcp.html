@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MCP server (tsdb-mcp)</title>
+<meta name="description" content="tsdb docs|Model Context Protocol (MCP) server for tsdb (tsdb-mcp): stdio and HTTP/SSE transports, read-only default, Claude Desktop / Cursor / Antigravity config, 11 tools, and 5 resources.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#070a17">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="../assets/favicon.png" type="image/png" sizes="32x32">
+<link rel="stylesheet" href="../assets/site.css?v=45b6cd5-687cce">
+<link rel="stylesheet" href="../assets/versions.css?v=45b6cd5-687cce">
+<script src="../assets/site.js?v=45b6cd5-687cce"></script>
+<script src="../assets/versions.js?v=45b6cd5-687cce"></script>
+</head>
+<body class="docs">
+<a class="skip" href="#main">Skip to the content</a>
+<header class="topbar">
+<div class="topbar-in">
+<a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28"><span>tsdb</span></a>
+<nav class="topnav" id="topnav" aria-label="Main"><a href="../index.html">Home</a><a href="../docs/index.html" aria-current="page">Docs</a><a href="../docs/benchmarks.html">Benchmarks</a><a class="gh" href="https://github.com/IntelliStream-DataHub/intellistream-tsdb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6.2 0C6.6 2.8 5.6 3.1 5.6 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.2 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg><span>GitHub</span></a></nav>
+<button class="icon-btn menu-btn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+</div>
+</header>
+<div class="scrim" hidden></div>
+<div class="docbar"><button class="side-btn" type="button" aria-expanded="false" aria-controls="sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h12"/></svg><span>Documentation menu</span></button></div>
+<div class="doc-shell">
+<aside class="sidebar" id="sidebar"><nav aria-label="Documentation"><h2>Start</h2><ul><li><a href="index.html">What tsdb is</a></li><li><a href="install.html">Install and build</a></li><li><a href="quickstart.html">Quick start</a></li></ul><h2>Use</h2><ul><li><a href="concepts.html">Concepts</a></li><li><a href="compression.html">Compression</a></li><li><a href="clients.html">Clients</a></li><li><a href="cli.html">Command line</a></li><li><a href="sql.html">SQL server</a></li><li><a href="mcp.html" aria-current="page">MCP server</a></li><li><a href="server.html">The server, tsdbd</a></li><li><a href="users.html">Users and roles</a></li></ul><h2>Run</h2><ul><li><a href="operations.html">Operations</a></li><li><a href="monitoring.html">Monitoring UI</a></li><li><a href="cluster.html">Cluster</a></li><li><a href="benchmarks.html">Benchmarks</a></li></ul></nav></aside>
+<main id="main" class="doc">
+<h1>MCP server (<code>tsdb-mcp</code>)</h1>
+<p class="lead"><code>tsdb-mcp</code> is a standalone Rust Model Context Protocol (MCP) server for <code>tsdb</code>,
+exposing time series discovery, range queries, bucketed rollups and time-weighted averages, latest-value lookups,
+persistent counters, and cluster observability to AI assistants such as Claude Desktop, Cursor, and Antigravity.</p>
+
+<h2 id="build">Build and run</h2>
+<p><code>tsdb-mcp</code> lives in <code>mcp/</code> (licensed under AGPL-3.0-only). Build the release binary and point it
+at a single <code>tsdbd</code> or a comma-separated cluster seed list (with automatic reconnect and <code>MOVED</code>
+following):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#MCP server startup"># Build the release binary (placed at mcp/target/release/tsdb-mcp)
+cd mcp &amp;&amp; cargo build --release
+
+# Run over stdio (default, read-only) with password file
+./target/release/tsdb-mcp --addr 127.0.0.1:7070 \
+    --user reader --password-file /etc/tsdb/reader.pw
+
+# Serve over HTTP/SSE on loopback (Streamable HTTP /mcp + legacy /sse + /health)
+./target/release/tsdb-mcp --addr node1:7070,node2:7070,node3:7070 \
+    --http 127.0.0.1:8080 --user reader --password-file /etc/tsdb/reader.pw
+
+# Explicitly opt into mutating tools (create_series, insert_points, increment_counter, set_retention)
+TSDB_PASSWORD_FILE=/etc/tsdb/writer.pw ./target/release/tsdb-mcp \
+    --addr 127.0.0.1:7070 --user writer --allow-write</code></pre>
+
+<h2 id="transports">Transports and safety defaults</h2>
+<ul>
+<li><strong>stdio (default):</strong> standard MCP JSON-RPC 2.0 over stdin/stdout, accepting both newline-delimited JSON
+and <code>Content-Length</code> framing.</li>
+<li><strong>HTTP/SSE (<code>--http HOST:PORT</code>):</strong> lightweight HTTP transport serving Streamable HTTP
+(<code>POST /mcp</code>), legacy SSE (<code>GET /sse</code> + <code>POST /message</code>), and
+<code>GET /health</code>, with Origin/Host validation, <code>Content-Type: application/json</code> enforcement, no
+wildcard CORS, connection cap, and 128-bit random SSE session IDs.</li>
+<li><strong>Safe read-only by default:</strong> mutating tools are omitted from tool discovery and rejected if called
+unless <code>--allow-write</code> (or <code>TSDB_MCP_ALLOW_WRITE=1</code>) is explicitly passed.</li>
+<li><strong>No passwords on argv:</strong> credentials use SCRAM-SHA-256 via <code>--user</code> and
+<code>--password-file</code> (or <code>TSDB_PASSWORD_FILE</code> / <code>TSDB_PASSWORD</code>); passwords are never
+accepted as command-line flags.</li>
+<li><strong>Flexible timestamps:</strong> tool inputs accept ISO-8601 / RFC 3339 strings
+(<code>2026-01-15T12:00:00Z</code>, offsets such as <code>+02:00</code>), relative expressions
+(<code>now</code>, <code>-1h</code>, <code>now-15m</code>, <code>-7d</code>), or integer epoch milliseconds.</li>
+</ul>
+
+<h2 id="config">Flags and environment variables</h2>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">CLI flag</th><th scope="col">Environment variable</th><th scope="col">Default</th><th scope="col">Description</th></tr></thead>
+<tbody>
+<tr><td><code>--addr &lt;ADDR&gt;</code></td><td><code>TSDB_ADDR</code></td><td><code>127.0.0.1:7070</code></td><td><code>tsdbd</code> address or comma-separated cluster seed list</td></tr>
+<tr><td><code>--user &lt;USER&gt;</code></td><td><code>TSDB_USER</code></td><td><em>(none)</em></td><td>Username for SCRAM-SHA-256 authentication</td></tr>
+<tr><td><code>--password-file &lt;PATH&gt;</code></td><td><code>TSDB_PASSWORD_FILE</code> / <code>TSDB_PASSWORD</code></td><td><em>(none)</em></td><td>Password file path or env var (passwords are never accepted on argv)</td></tr>
+<tr><td><code>--read-only</code></td><td>&mdash;</td><td><code>true</code></td><td>Force read-only mode (disables mutating tools)</td></tr>
+<tr><td><code>--allow-write</code></td><td><code>TSDB_MCP_ALLOW_WRITE</code></td><td><code>false</code></td><td>Enable mutating tools (<code>create_series</code>, <code>insert_points</code>, <code>increment_counter</code>, <code>set_retention</code>)</td></tr>
+<tr><td><code>--http &lt;HOST:PORT&gt;</code></td><td>&mdash;</td><td><em>(stdio)</em></td><td>Serve MCP over HTTP/SSE instead of stdio</td></tr>
+<tr><td><code>--timeout-ms &lt;MS&gt;</code></td><td><code>TSDB_TIMEOUT_MS</code></td><td><code>30000</code></td><td>Per-request timeout in milliseconds</td></tr>
+</tbody></table></div>
+
+<h2 id="clients">Client configuration</h2>
+<p>Add <code>tsdb-mcp</code> to your Claude Desktop, Cursor, or Antigravity <code>mcpServers</code> configuration. In
+production, prefer passing <code>"--password-file", "/etc/tsdb/reader.pw"</code> (or <code>TSDB_PASSWORD_FILE</code>)
+rather than embedding a plaintext <code>TSDB_PASSWORD</code> directly in the JSON config. Start with read-only mode
+(recommended default):</p>
+<pre><code class="language-json" data-src="mcp/README.md#Claude Desktop">{
+  "mcpServers": {
+    "tsdb": {
+      "command": "/path/to/tsdb-mcp",
+      "args": ["--addr", "127.0.0.1:7070"],
+      "env": {
+        "TSDB_USER": "reader",
+        "TSDB_PASSWORD": "your-password"
+      }
+    }
+  }
+}</code></pre>
+<p>Against a cluster with mutating tools explicitly enabled (<code>--allow-write</code>):</p>
+<pre><code class="language-json" data-block="2" data-src="mcp/README.md#Claude Desktop">{
+  "mcpServers": {
+    "tsdb-rw": {
+      "command": "/path/to/tsdb-mcp",
+      "args": ["--addr", "node1:7070,node2:7070,node3:7070", "--allow-write"],
+      "env": {
+        "TSDB_USER": "writer",
+        "TSDB_PASSWORD": "your-password"
+      }
+    }
+  }
+}</code></pre>
+
+<h2 id="tools">Tools (11)</h2>
+<h3 id="tools-read">Read-only tools (7, always available)</h3>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it does</th></tr></thead>
+<tbody>
+<tr><td><code>list_series</code></td><td>List visible series filtered by <code>prefix</code>, glob <code>pattern</code> (<code>*</code>, <code>?</code>), and <code>limit</code></td></tr>
+<tr><td><code>series_info</code></td><td>Inspect series type, volume, <code>unique_ts</code> flag, retention, and storage statistics</td></tr>
+<tr><td><code>query_range</code></td><td>Query raw timestamped points over <code>[start, end)</code> with <code>order</code> (<code>asc</code>/<code>desc</code>) and <code>limit</code></td></tr>
+<tr><td><code>query_aggregate</code></td><td>Compute bucketed rollups (<code>all</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>sum</code>, <code>count</code>, or <code>twa</code>) using fixed <code>interval</code> or calendar periods (<code>calendar_unit</code>, <code>calendar_count</code>, <code>timezone</code>)</td></tr>
+<tr><td><code>query_latest</code></td><td>Fetch the latest value for a single series name or a batch of series names</td></tr>
+<tr><td><code>server_info</code></td><td>Connection overview, protocol version, database stats, cluster topology, and server status</td></tr>
+<tr><td><code>volume_stats</code></td><td>Volume roles, health, nodes, and per-volume/tenant storage metrics</td></tr>
+</tbody></table></div>
+
+<h3 id="tools-write">Mutating tools (4, require <code>--allow-write</code>)</h3>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Tool</th><th scope="col">What it does</th></tr></thead>
+<tbody>
+<tr><td><code>create_series</code></td><td>Create a series (<code>float32</code>, <code>float64</code>, <code>int64</code>, <code>bool</code>, <code>state</code>, <code>counter</code>) with optional <code>unique_ts</code> boolean (default <code>false</code>: duplicate same-ms timestamps preserved)</td></tr>
+<tr><td><code>insert_points</code></td><td>Batch insert <code>{ts, value}</code> points into a series</td></tr>
+<tr><td><code>increment_counter</code></td><td>Fast persistent counter increment(s) (<code>delta</code> / <code>increments</code> batch) with same-ms delta coalescing</td></tr>
+<tr><td><code>set_retention</code></td><td>Set or disable (<code>"off"</code> / <code>0</code>) per-series retention duration</td></tr>
+</tbody></table></div>
+
+<h2 id="resources">Resources (5)</h2>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">URI</th><th scope="col">Contents</th></tr></thead>
+<tbody>
+<tr><td><code>tsdb://series</code></td><td>JSON catalog of available series</td></tr>
+<tr><td><code>tsdb://server/info</code></td><td>Server info, stats, and cluster topology</td></tr>
+<tr><td><code>tsdb://volumes</code></td><td>Volume roles, health, and tenant storage metrics</td></tr>
+<tr><td><code>tsdb://series/{name}</code></td><td>Detailed metadata and storage stats for <code>{name}</code></td></tr>
+<tr><td><code>tsdb://series/{name}/latest</code></td><td>Latest value for <code>{name}</code></td></tr>
+</tbody></table></div>
+
+<nav class="pager" aria-label="Previous and next page"><a class="prev" href="sql.html"><span>Previous</span>SQL server</a><a class="next" href="server.html"><span>Next</span>The server, tsdbd</a></nav></main>
+</div>
+<footer class="site"><div class="footer-in"><p class="footer-brand"><img src="../assets/logo.svg" alt="" width="24" height="24"> tsdb</p><p>Open source: the server and the engine under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSE">GNU AGPL-3.0</a> (a commercial licence is available), the client libraries under the <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSES/Apache-2.0.txt">Apache License 2.0</a>; <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/LICENSING.md">which is which</a>. Copyright 2026 IntelliStream AS. The code, the issues and the releases are on <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb">GitHub</a>.</p><p>tsdb is made for a trusted network: client connections support SCRAM-SHA-256 logins and optional TLS 1.2/1.3 (Rust, Python, Java clients), while peer and metrics ports are plaintext. Read <a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/SECURITY.md">SECURITY.md</a> before exposing it.</p></div></footer>
+</body>
+</html>
