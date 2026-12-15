@@ -2733,9 +2733,9 @@ static void exec(struct rvol *rv, struct repl_action *a)
             /* the clock from the start (design-cluster.md 5.4), not from the first SAVE as a writer, which waits for
              * applied records: an idle new leader sent no NOW markers at all. buf_lock is above rv->mu. */
             if (G.mutant != RM_LATECLOCK && (db = tsdb_cvol_ref(G.t, rv->number))) {
+                uint64_t idle_seal = G.mutant == RM_NOSEAL || G.no_clock ? 0 : rv->rec.idle_seal_ms;
                 pthread_mutex_unlock(&rv->mu);
-                eng_leader_clock(db, G.no_clock ? 0 : NOW_EVERY_MS,
-                                 G.mutant == RM_NOSEAL || G.no_clock ? 0 : rv->rec.idle_seal_ms);
+                eng_leader_clock(db, G.no_clock ? 0 : NOW_EVERY_MS, idle_seal);
                 pthread_mutex_lock(&rv->mu);
             }
         }

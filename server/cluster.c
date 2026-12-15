@@ -1605,7 +1605,7 @@ static struct {
     unsigned copy_hold;  /* TSDB_CLUSTER_TEST copy_hold=N: cc_hold_main holds a snapshot across N more */
     unsigned copy_noleader; /* TSDB_CLUSTER_TEST copy_noleader=V (test_cluster route): the copy shows volume V with no
                              * leader (R3 never leaves a record without one), so routing answers NO_OWNER for it */
-    atomic_uint copy_drive; /* proposals of the settings still wanted by cc_hold_main (the Raft leader makes them) */
+    atomic_uint copy_drive; /* nonzero while cc_hold_main wants the Raft leader to publish more snapshots */
     pthread_t copy_hold_th;
     int fail_file;       /* TSDB_CLUSTER_TEST fail_sync_file=1: a sync fails with EIO while <state-dir>/failsync exists */
     char failfile[1100];
@@ -3406,7 +3406,7 @@ static void *cc_hold_main(void *arg)
     uint64_t sum = hs->sum, applied = h->applied;
     unsigned long b0 = atomic_load(&cc_builds);
     say("copy hold: holds the snapshot of applied %" PRIu64, applied);
-    atomic_store(&C.copy_drive, want + 5);
+    atomic_store(&C.copy_drive, 1);
     while (!atomic_load(&C.stop) && atomic_load(&cc_builds) - b0 < want)
         usleep(5000);
     atomic_store(&C.copy_drive, 0);
@@ -12750,12 +12750,12 @@ static void *cluster_main(void *arg)
             settings_watch_duty();
             users_duty(now);
             seeds_refresh(now);
-            if (atomic_load(&C.copy_drive) && C.r && raft_get_role(C.r) == RAFT_LEADER && C.sm.initialised) {
+            if (atomic_load(&C.copy_drive) && !C.sync_since && C.r && raft_get_role(C.r) == RAFT_LEADER &&
+                C.sm.initialised) {
                 struct meta_entry e; /* copy_hold: an entry that changes nothing, one more applied batch */
                 meta_entry_init(&e);
                 meta_op_settings(&e, settings(), C.sm.settings_version);
-                if (propose(&e, 0, 0, 0) == ISO_OK)
-                    atomic_fetch_sub(&C.copy_drive, 1);
+                (void)propose(&e, 0, 0, 0);
             }
             for (size_t i = 0; i < C.nconns; i++) {
                 struct conn *c = C.conns[i];
