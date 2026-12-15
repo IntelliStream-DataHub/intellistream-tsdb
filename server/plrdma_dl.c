@@ -205,10 +205,13 @@ struct plr_qp {
     struct ibv_comp_channel *ch;
     struct ibv_cq *cq;
     struct ibv_qp *qp;
+    uint32_t max_inline_data; /* granted inline send cap (<= 256 B; 0 disables IBV_SEND_INLINE) */
 #ifdef TSDB_RDMA_CM
     struct rdma_cm_id *cm_id; /* non-NULL when QP was created by rdma_create_qp */
 #endif
 };
+
+static const uint32_t dl_inline_caps[] = PLR_INLINE_CAPS_INIT;
 
 /* Best-effort lookup of the netdev IP associated with an RDMA device+port (used by rdma_cm Option C to advertise
  * the RDMA-reachable IP in RDMA_ACCEPT). Reads gid_attrs/ndevs/0 (RoCE/iWARP), or for InfiniBand scans
@@ -228,14 +231,20 @@ static int read_sysfs_line(const char *path, char *buf, size_t n)
     return r > 0 ? 0 : -1;
 }
 
-static void dev_find_cm_ip(const char *dev_name, uint8_t port, int is_ib, uint8_t *af_out, uint8_t ip_out[16])
+static void dev_find_cm_ip(const char *dev_name, uint8_t port, int gid_idx, int is_ib, uint8_t *af_out,
+                           uint8_t ip_out[16])
 {
     *af_out = 0;
     memset(ip_out, 0, 16);
     char ifname[64] = "";
     char path[256];
-    snprintf(path, sizeof path, "/sys/class/infiniband/%s/ports/%u/gid_attrs/ndevs/0", dev_name, (unsigned)port);
-    if (read_sysfs_line(path, ifname, sizeof ifname) != 0 && is_ib) {
+    snprintf(path, sizeof path, "/sys/class/infiniband/%s/ports/%u/gid_attrs/ndevs/%d", dev_name, (unsigned)port,
+             gid_idx);
+    if (read_sysfs_line(path, ifname, sizeof ifname) != 0 && gid_idx != 0) {
+        snprintf(path, sizeof path, "/sys/class/infiniband/%s/ports/%u/gid_attrs/ndevs/0", dev_name, (unsigned)port);
+        (void)read_sysfs_line(path, ifname, sizeof ifname);
+    }
+    if (!ifname[0] && is_ib) {
         snprintf(path, sizeof path, "/sys/class/infiniband/%s/device/net", dev_name);
         DIR *dir = opendir(path);
         if (dir) {
@@ -299,6 +308,50 @@ static int port_query(struct ibv_context *ctx, uint8_t port, struct ibv_port_att
     return V.query_port(ctx, port, (struct _compat_ibv_port_attr *)pa);
 }
 
+/* Pick a RoCEv2 GID via sysfs gid_attrs/types/<idx>, preferring IPv4-mapped non-loopback > IPv4-mapped >
+ * non-link-local IPv6 > any non-zero RoCEv2 GID. Returns 1 if a RoCEv2 GID was selected, 0 to fall back to GID 0. */
+static int pick_roce_v2_gid(struct ibv_context *ctx, const char *dev_name, uint8_t port, int gid_tbl_len,
+                            int *gid_idx_out, union ibv_gid *gid_out)
+{
+    static const uint8_t zero_gid[16];
+    static const uint8_t v4_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    int lim = gid_tbl_len < 256 ? gid_tbl_len : 256;
+    int best_rank = 0;
+    int best_idx = -1;
+    union ibv_gid best_gid;
+    memset(&best_gid, 0, sizeof best_gid);
+    for (int g = 0; g < lim; g++) {
+        char path[256], tbuf[64];
+        snprintf(path, sizeof path, "/sys/class/infiniband/%s/ports/%u/gid_attrs/types/%d", dev_name, (unsigned)port,
+                 g);
+        if (read_sysfs_line(path, tbuf, sizeof tbuf) != 0)
+            continue;
+        if (!strstr(tbuf, "RoCE v2"))
+            continue;
+        union ibv_gid cand;
+        if (V.query_gid(ctx, port, g, &cand) != 0 || memcmp(cand.raw, zero_gid, 16) == 0)
+            continue;
+        int rank = 1;
+        if (memcmp(cand.raw, v4_prefix, 12) == 0)
+            rank = (cand.raw[12] != 127 && (cand.raw[12] | cand.raw[13] | cand.raw[14] | cand.raw[15]) != 0) ? 4 : 3;
+        else if (!(cand.raw[0] == 0xfe && (cand.raw[1] & 0xc0) == 0x80))
+            rank = 2;
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_idx = g;
+            best_gid = cand;
+            if (rank == 4)
+                break;
+        }
+    }
+    if (best_idx >= 0) {
+        *gid_idx_out = best_idx;
+        *gid_out = best_gid;
+        return 1;
+    }
+    return 0;
+}
+
 static int try_open_port(struct ibv_context *ctx, const char *name, int port, int allow_non_ib, int owned_ctx,
                          struct plr_dev **out, struct plr_port *pi, char *err, size_t errlen)
 {
@@ -316,17 +369,22 @@ static int try_open_port(struct ibv_context *ctx, const char *name, int port, in
         int is_iwarp = ctx->device && ctx->device->transport_type == IBV_TRANSPORT_IWARP;
         union ibv_gid gid;
         int gid_idx = 0;
-        if (V.query_gid(ctx, (uint8_t)p, 0, &gid) != 0)
-            continue;
         static const uint8_t zero_gid[16];
-        if (memcmp(gid.raw, zero_gid, 16) == 0 && pa.gid_tbl_len > 1) {
-            int lim = pa.gid_tbl_len < 256 ? pa.gid_tbl_len : 256;
-            for (int g = 1; g < lim; g++) {
-                union ibv_gid cand;
-                if (V.query_gid(ctx, (uint8_t)p, g, &cand) == 0 && memcmp(cand.raw, zero_gid, 16) != 0) {
-                    gid = cand;
-                    gid_idx = g;
-                    break;
+        int picked = (!ib && !is_iwarp && pa.gid_tbl_len > 0)
+                         ? pick_roce_v2_gid(ctx, name, (uint8_t)p, pa.gid_tbl_len, &gid_idx, &gid)
+                         : 0;
+        if (!picked) {
+            if (V.query_gid(ctx, (uint8_t)p, 0, &gid) != 0)
+                continue;
+            if (memcmp(gid.raw, zero_gid, 16) == 0 && pa.gid_tbl_len > 1) {
+                int lim = pa.gid_tbl_len < 256 ? pa.gid_tbl_len : 256;
+                for (int g = 1; g < lim; g++) {
+                    union ibv_gid cand;
+                    if (V.query_gid(ctx, (uint8_t)p, g, &cand) == 0 && memcmp(cand.raw, zero_gid, 16) != 0) {
+                        gid = cand;
+                        gid_idx = g;
+                        break;
+                    }
                 }
             }
         }
@@ -356,7 +414,7 @@ static int try_open_port(struct ibv_context *ctx, const char *name, int port, in
         pi->mtu = (uint8_t)pa.active_mtu;
         pi->link_layer = ib ? PLR_LL_IB : PLR_LL_ETH;
         pi->port = (uint8_t)p;
-        dev_find_cm_ip(name, (uint8_t)p, ib, &pi->cm_af, pi->cm_ip);
+        dev_find_cm_ip(name, (uint8_t)p, gid_idx, ib, &pi->cm_af, pi->cm_ip);
         *out = d;
         return 0;
     }
@@ -380,6 +438,14 @@ static int dl_dev_open(const char *dev, int port, struct plr_dev **out, struct p
         const char *name = V.get_device_name(list[i]);
         if (dev && strcmp(name, dev) != 0)
             continue;
+        /* Direct verbs (non-CM) works only on IB/RoCE transports (IBV_TRANSPORT_IB); skip iWARP devices. */
+        if (list[i]->transport_type != IBV_TRANSPORT_IB) {
+            if (dev) {
+                snprintf(err, errlen, "RDMA: %s is not an IB/RoCE transport (iWARP requires --peer-rdma-cm)", name);
+                break;
+            }
+            continue;
+        }
         struct ibv_context *ctx = V.open_device(list[i]);
         if (!ctx)
             continue;
@@ -457,16 +523,25 @@ static struct plr_qp *dl_qp_new(struct plr_dev *d, int sq, int rq, uint32_t *qpn
     if (!(q->cq = V.create_cq(d->ctx, sq + rq + 2, NULL, q->ch, 0)))
         goto fail;
     struct ibv_qp_init_attr ia;
-    memset(&ia, 0, sizeof ia);
-    ia.send_cq = q->cq;
-    ia.recv_cq = q->cq;
-    ia.cap.max_send_wr = (uint32_t)sq;
-    ia.cap.max_recv_wr = (uint32_t)rq;
-    ia.cap.max_send_sge = 1;
-    ia.cap.max_recv_sge = 1;
-    ia.qp_type = IBV_QPT_RC;
-    ia.sq_sig_all = 0;
-    if (!(q->qp = V.create_qp(d->pd, &ia)))
+    for (size_t k = 0; k < sizeof dl_inline_caps / sizeof dl_inline_caps[0]; k++) {
+        memset(&ia, 0, sizeof ia);
+        ia.send_cq = q->cq;
+        ia.recv_cq = q->cq;
+        ia.cap.max_send_wr = (uint32_t)sq;
+        ia.cap.max_recv_wr = (uint32_t)rq;
+        ia.cap.max_send_sge = 1;
+        ia.cap.max_recv_sge = 1;
+        ia.cap.max_inline_data = dl_inline_caps[k];
+        ia.qp_type = IBV_QPT_RC;
+        ia.sq_sig_all = 0;
+        q->qp = V.create_qp(d->pd, &ia);
+        if (q->qp) {
+            q->max_inline_data =
+                ia.cap.max_inline_data < dl_inline_caps[k] ? ia.cap.max_inline_data : dl_inline_caps[k];
+            break;
+        }
+    }
+    if (!q->qp)
         goto fail;
     struct ibv_qp_attr a;
     memset(&a, 0, sizeof a);
@@ -585,9 +660,9 @@ static int dl_take_events(struct plr_qp *q)
 
 static int dl_poll(struct plr_qp *q, struct plr_wc *out, int n)
 {
-    struct ibv_wc wc[16];
-    if (n > 16)
-        n = 16;
+    struct ibv_wc wc[PLR_WC_BATCH];
+    if (n > PLR_WC_BATCH)
+        n = PLR_WC_BATCH;
     int k = ibv_poll_cq(q->cq, n, wc);
     if (k < 0) {
         errno = EIO;
@@ -616,7 +691,10 @@ static int dl_post_send(struct plr_qp *q, uint64_t id, const void *p, uint32_t n
     wr.sg_list = n ? &sge : NULL;
     wr.num_sge = n ? 1 : 0;
     wr.opcode = IBV_WR_SEND;
-    wr.send_flags = (sig || q->d->is_iwarp) ? IBV_SEND_SIGNALED : 0;
+    unsigned int flags = (sig || q->d->is_iwarp) ? IBV_SEND_SIGNALED : 0;
+    if (plr_should_inline(n, q->max_inline_data))
+        flags |= IBV_SEND_INLINE;
+    wr.send_flags = flags;
     int e = ibv_post_send(q->qp, &wr, &bad);
     if (e) {
         errno = e;
@@ -660,7 +738,10 @@ static int dl_post_send_batch(struct plr_qp *q, const struct plr_send_wr *in, in
             wr[i].sg_list = w->n ? &sge[i] : NULL;
             wr[i].num_sge = w->n ? 1 : 0;
             wr[i].opcode = IBV_WR_SEND;
-            wr[i].send_flags = (w->signaled || q->d->is_iwarp) ? IBV_SEND_SIGNALED : 0;
+            unsigned int flags = (w->signaled || q->d->is_iwarp) ? IBV_SEND_SIGNALED : 0;
+            if (plr_should_inline(w->n, q->max_inline_data))
+                flags |= IBV_SEND_INLINE;
+            wr[i].send_flags = flags;
             wr[i].next = (i + 1 < m) ? &wr[i + 1] : NULL;
         }
         int e = ibv_post_send(q->qp, &wr[0], &bad);
@@ -939,16 +1020,26 @@ static struct plr_qp *dl_cm_qp_create(struct plr_cm_id *cid, struct plr_dev *d, 
     if (!(q->cq = V.create_cq(d->ctx, sq + rq + 2, NULL, q->ch, 0)))
         goto fail;
     struct ibv_qp_init_attr ia;
-    memset(&ia, 0, sizeof ia);
-    ia.send_cq = q->cq;
-    ia.recv_cq = q->cq;
-    ia.cap.max_send_wr = (uint32_t)sq;
-    ia.cap.max_recv_wr = (uint32_t)rq;
-    ia.cap.max_send_sge = 1;
-    ia.cap.max_recv_sge = 1;
-    ia.qp_type = IBV_QPT_RC;
-    ia.sq_sig_all = 0;
-    if (CM.create_qp(cid->id, d->pd, &ia) != 0)
+    int created = 0;
+    for (size_t k = 0; k < sizeof dl_inline_caps / sizeof dl_inline_caps[0]; k++) {
+        memset(&ia, 0, sizeof ia);
+        ia.send_cq = q->cq;
+        ia.recv_cq = q->cq;
+        ia.cap.max_send_wr = (uint32_t)sq;
+        ia.cap.max_recv_wr = (uint32_t)rq;
+        ia.cap.max_send_sge = 1;
+        ia.cap.max_recv_sge = 1;
+        ia.cap.max_inline_data = dl_inline_caps[k];
+        ia.qp_type = IBV_QPT_RC;
+        ia.sq_sig_all = 0;
+        if (CM.create_qp(cid->id, d->pd, &ia) == 0) {
+            q->max_inline_data =
+                ia.cap.max_inline_data < dl_inline_caps[k] ? ia.cap.max_inline_data : dl_inline_caps[k];
+            created = 1;
+            break;
+        }
+    }
+    if (!created)
         goto fail;
     q->cm_id = cid->id;
     q->qp = cid->id->qp;

@@ -72,6 +72,7 @@ struct plr_qp {
     int late_n;
     int ev[2]; /* the completion channel */
     long nsent; /* its sends executed */
+    uint32_t max_inline_data; /* negotiated inline send cap (0, 128 or 256) */
 };
 
 struct plr_cm_id {
@@ -116,6 +117,9 @@ struct pfk_fab {
     /* findings */
     union { struct { _Atomic int violations, cm_live; }; uint64_t violations_word_; };
     long rnr, delivered;
+    uint32_t max_inline_data; /* cap granted to new QPs (default 256; tests may set 128 or 0) */
+    long inline_sends, non_inline_sends, zero_sends; /* send classification under f->mu */
+    long poll_calls; /* total pfk_poll() calls under f->mu */
     uint8_t gid_prefix[8]; /* if use_gid_prefix: override default fe80::0 subnet prefix for next dev_open */
     int use_gid_prefix;
     union { _Atomic uint8_t last_sl; uint64_t last_sl_word_; };  /* SL passed to most recent qp_rts */
@@ -334,6 +338,7 @@ static struct pfk_fab *pfk_new(void)
     f->next_cm_port = 10001;
     f->next_qpn = 0x400;
     f->next_key = 0x1000;
+    f->max_inline_data = 256u;
     pfk_cur = f;
     pthread_create(&f->th, NULL, pfk_thread, f);
     return f;
@@ -489,6 +494,7 @@ static struct plr_qp *pfk_qp_new(struct plr_dev *d, int sq, int rq, uint32_t *qp
     q->used = 1;
     q->f = f;
     q->d = d;
+    q->max_inline_data = f->max_inline_data;
     q->qpn = f->next_qpn++;
     f->last_qpn = q->qpn;
     if (pipe(q->ev) < 0) {
@@ -571,6 +577,7 @@ static int pfk_take_events(struct plr_qp *q)
 static int pfk_poll(struct plr_qp *q, struct plr_wc *wc, int n)
 {
     pthread_mutex_lock(&q->f->mu);
+    q->f->poll_calls++;
     int k = 0;
     while (k < n && q->cq_n) {
         wc[k++] = q->cq[q->cq_head];
@@ -594,6 +601,14 @@ static int pfk_post(struct plr_qp *q, int send, uint64_t id, const void *p, uint
     if (n && pfk_owned_locked(f, p, n))
         pfk_violation(f, "a buffer posted while another work request still holds it");
     struct pfk_wr w = {id, (uint8_t *)p, n, sig, f->tick};
+    if (send) {
+        if (n == 0)
+            f->zero_sends++;
+        else if (plr_should_inline(n, q->max_inline_data))
+            f->inline_sends++;
+        else
+            f->non_inline_sends++;
+    }
     if (q->state == 2 && !f->slow_flush && !f->no_flush) /* in error: flushed at once (the drain's markers) */
         pfk_wc_locked(q, id, send ? PLR_WC_SEND : PLR_WC_RECV, PLR_WC_FLUSH, 0);
     else if ((send ? q->sq.n : q->rq.n) == PFK_WRS) {

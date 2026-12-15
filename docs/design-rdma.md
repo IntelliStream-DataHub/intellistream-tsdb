@@ -1009,13 +1009,24 @@ line rate either way; a pair of servers was not measured).
 | rd-rxe | medium | rd-upgrade | built (2026-11-26): `tests/rdma_dev.h` (active IB/rxe/siw discovery without root, `TSDB_RDMA_DEV`, `TSDB_RDMA_REQUIRED=1`), `tools/setup-rxe.sh` (`--check`/`--setup`/`--teardown` + memlock check), `TSDB_PLRDMA_TEST=rnr_retry=0` and compact small-pool slot scaling in `tsdbd.c`, non-zero GID scan in `plrdma_dl.c`, `test_peerlink --rdma` + `rdma` case, `test_cluster rdma` (in `CLUSTER_SCEN_3`), `make test-rdma` | 1 |
 | rd-hw | low | rd-rxe | built & verified (2026-11-26): `TSDB_PLRDMA_TEST` mid-stream QP error hook (`server/plrdma.c`), `test_cluster` `TSDB_CLUSTER_PEER_RDMA` wiring, `jepsen_cluster` `--peer-rdma`/`--peer-rdma-pool-mb`/`rdma-qperr` nemesis; verified on ConnectX-3 FDR IB (`mlx4_0`, `rnr_retry=0`): `test_cluster` (7 scenarios), 4 x 60 s 5-node Jepsen runs (`kill`, `partition`, `rdma-qperr` `on` & `auto`, 0 violations, 0 pool leaks), 3-node `tsdbc-bench via` + bulk/snapshot + single-link window-sizing sweep (§3.7). Remaining for D11 cap increase: NFS/RDMA + WAL `fdatasync` co-existence on a production-like NFS/RDMA mount | 1.5 |
 
-**Window-sizing resolution (closed in rd-hw, 2026-11-26; §3.7):** with `check=none` (default since `rd-nocheck`),
+**Window-sizing resolution (closed in rd-hw, 2026-11-26; §3.7; per-kind sizing built):** with `check=none` (default since `rd-nocheck`),
 `32 KiB x 12` (1.0 MiB/conn, 384 KiB window) beats TCP at 4-64 KiB and 1 MiB, has 0 credit stalls on LOG/FWD, and fits
 64 connections inside the default `cluster.peer.rdma.pool_mb = 64` (so `auto` is safe with the current default).
-Uniform `64 KiB x 32` (4.0 MiB/conn, 224 MiB for 56 connections) is not recommended. When raising D11 bulk rate caps,
-use per-kind window sizing from the single 32 KiB slot pool (`32 KiB x 12` for LOG/FWD/CHUNK, `32 KiB x 24` for
-BULK/SNAP/CHUNKB/FWDQ: 40.72 Gbit/s at 256 KiB, 76 MiB for an 8-node cluster, fitting `pool_mb = 96-128` under
-`LimitMEMLOCK=256M` or `infinity`). The pool's memlock check counts the pool alone; queue pair buffers and io_uring's
+Uniform `64 KiB x 32` (4.0 MiB/conn, 224 MiB for 56 connections) is not recommended. For `64 <= pool_mb < 256`, tsdbd
+now uses per-kind window sizing from the single slot pool (`24+4+24` for `BULK`/`SNAP`/`CHUNKB`/`FWDQ`, versus pool
+defaults of `12+4+16` at 32 KiB slots for `64-127 MiB` and `16+4+16` at 64 KiB slots for `128-255 MiB` for
+`LOG`/`FWD`/`CHUNK`/`CHUNKR`; compact pools `< 64 MiB` keep uniform defaults). For `pool_mb >= 64`, the pool reserves
+headroom for `min_conns = 56` default-sized connections (an 8-node cluster) before granting larger windows — enforced
+atomically on both direct verbs and `rdma_cm` (via slot reservations held from OFFER/ACCEPT until QP creation) — so
+bulk links never starve latency links at the default 64 MiB pool; setting `pool_mb = 96` (32 KiB slots) or `192`
+(64 KiB slots) lets all 28 bulk links of an 8-node cluster take `24+4+24`. Server QPs also negotiate `IBV_SEND_INLINE`
+(`256 -> 128 -> 0`), poll up to 64 CQEs per `ibv_poll_cq` with short-circuiting and short-slot read bypass, filter
+non-CM verbs to `IBV_TRANSPORT_IB`, and prefer RoCEv2 IPv4-mapped GIDs via sysfs (note: on RoCE ports upgrading from
+pre-RoCEv2 GID-0 selection, mismatched peers fall back to TCP until both sides restart on the new version; native
+InfiniBand LID/GID-0 is unaffected). Client RDMA connections additionally enable worker-direct RDMA TX (per-connection
+serialized QP/CQ access via `plr_conn_enable_mt`) and bounded adaptive busy-poll (`--client-rdma-poll-us`, default
+50 µs, 0% idle CPU when quiet; creates the ring with `IORING_SETUP_TASKRUN_FLAG` and checks `IORING_SQ_TASKRUN` on
+`io_uring` and `poll(epfd, 0)` on `epoll` so pending TCP/tick events exit the spin promptly). The pool's memlock check counts the pool alone; queue pair buffers and io_uring's
 rings count against the same limit, which the error line states.
 
 About 12 days; rd-mac stands alone and is worth merging first even if the rest waits, and D14's decision point

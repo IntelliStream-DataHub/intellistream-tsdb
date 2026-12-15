@@ -16,6 +16,10 @@
  *                 replies must then arrive
  *   unreadbig     40000 HELLOs, no reply read: about 520 KB of replies, more than a socket buffer would have taken,
  *                 so the connection must still be closed by the send window
+ *   concurrent    N parallel RDMA client threads exchanging pipelined requests concurrently (stresses worker-direct
+ *                 RDMA TX and adaptive busy-poll under ASan and TSan)
+ *   tcpbusy       streaming TCP clients saturating the event loop while RDMA clients pause and resume (regression test
+ *                 for rdma_arm_dirty() running under sustained TCP traffic without RDMA starvation)
  *
  * The peer prints "rdmafake: peer done MODE ok=K of N" when it is through; the test passes only for K == N and a
  * server that still answers and exits 0 (under ASan, with no report).
@@ -225,11 +229,80 @@ static int rf_one(struct plr_pool *pool, const char *mode)
         ok = good && !rf_tcp_eof(fd, 200);
         free(all);
     }
+    if (!strcmp(mode, "concurrent") || !strcmp(mode, "tcpbusy")) {
+        int good = 1;
+        int pause_between = !strcmp(mode, "tcpbusy");
+        for (int round = 0; round < 20 && good; round++) {
+            if (pause_between && round > 0)
+                usleep(5000); /* let RDMA go quiet so CQ notify MUST be armed while TCP stays busy */
+            uint8_t batch[16 * 13];
+            for (int j = 0; j < 16; j++)
+                rf_frame(batch + j * 13, (uint32_t)(100 + round * 16 + j), TSDB_OP_HELLO, &ver, 4);
+            if (rf_w(t, batch, sizeof batch) != 0) {
+                good = 0;
+                break;
+            }
+            for (int j = 0; j < 16 && good; j++)
+                good = rf_r(t, in, 13) == 0;
+        }
+        ok = good;
+    }
 out:
     plr_conn_free(q);
     if (fd >= 0)
         close(fd);
     return ok;
+}
+
+struct rf_conc_arg {
+    struct plr_pool *pool;
+    const char *mode;
+    int ok;
+};
+
+static void *rf_conc_thread(void *p)
+{
+    struct rf_conc_arg *a = p;
+    a->ok = rf_one(a->pool, a->mode);
+    return NULL;
+}
+
+struct rf_tcp_flood_arg {
+    _Atomic int *stop;
+    _Atomic int *batches;
+};
+
+static void *rf_tcp_flood_thread(void *p)
+{
+    struct rf_tcp_flood_arg *a = p;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return NULL;
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)rf_port),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        close(fd);
+        return NULL;
+    }
+    uint32_t ver = TSDB_PROTOCOL_VERSION;
+    uint8_t batch[64 * 13], in[64 * 13];
+    for (int j = 0; j < 64; j++)
+        rf_frame(batch + j * 13, (uint32_t)(1 + j), TSDB_OP_HELLO, &ver, 4);
+    while (!atomic_load_explicit(a->stop, memory_order_acquire)) {
+        size_t off = 0;
+        while (off < sizeof batch) {
+            ssize_t w = send(fd, batch + off, sizeof batch - off, MSG_NOSIGNAL);
+            if (w <= 0)
+                goto done;
+            off += (size_t)w;
+        }
+        if (rf_tcp_read(fd, in, sizeof in) != 0)
+            break;
+        atomic_fetch_add_explicit(a->batches, 1, memory_order_relaxed);
+    }
+done:
+    close(fd);
+    return NULL;
 }
 
 static void *rf_peer(void *arg)
@@ -248,8 +321,39 @@ static void *rf_peer(void *arg)
         return NULL;
     }
     int ok = 0;
-    for (int i = 0; i < rf_n; i++)
-        ok += rf_one(pool, rf_mode);
+    if (!strcmp(rf_mode, "concurrent") || !strcmp(rf_mode, "tcpbusy")) {
+        int nt = rf_n > 16 ? 16 : (rf_n < 1 ? 1 : rf_n);
+        pthread_t ths[16], tcp_ths[4];
+        struct rf_conc_arg args[16];
+        _Atomic int tcp_stop = 0;
+        _Atomic int tcp_batches = 0;
+        struct rf_tcp_flood_arg tcp_arg = {&tcp_stop, &tcp_batches};
+        int ntcp = !strcmp(rf_mode, "tcpbusy") ? 4 : 0;
+        int tcp_started[4] = {0};
+        for (int i = 0; i < ntcp; i++)
+            tcp_started[i] = (pthread_create(&tcp_ths[i], NULL, rf_tcp_flood_thread, &tcp_arg) == 0);
+        for (int i = 0; i < nt; i++) {
+            args[i] = (struct rf_conc_arg){pool, rf_mode, 0};
+            if (pthread_create(&ths[i], NULL, rf_conc_thread, &args[i]) != 0)
+                args[i].ok = 0;
+        }
+        for (int i = 0; i < nt; i++) {
+            pthread_join(ths[i], NULL);
+            ok += args[i].ok;
+        }
+        atomic_store_explicit(&tcp_stop, 1, memory_order_release);
+        for (int i = 0; i < ntcp; i++)
+            if (tcp_started[i])
+                pthread_join(tcp_ths[i], NULL);
+        if (ntcp > 0 && atomic_load_explicit(&tcp_batches, memory_order_relaxed) < ntcp) {
+            fprintf(stderr, "rdmafake: tcpbusy: TCP flood made insufficient progress (%d batches)\n",
+                    atomic_load_explicit(&tcp_batches, memory_order_relaxed));
+            ok = 0;
+        }
+    } else {
+        for (int i = 0; i < rf_n; i++)
+            ok += rf_one(pool, rf_mode);
+    }
     fprintf(stderr, "rdmafake: peer done %s ok=%d of %d\n", rf_mode, ok, rf_n);
     plr_pool_close(pool);
     return NULL;

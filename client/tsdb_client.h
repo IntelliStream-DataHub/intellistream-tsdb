@@ -67,13 +67,14 @@ typedef struct tsdbc_options {
                                   AUTO: when the server accepts the upgrade but the queue pair does not connect, the
                                   client dials again over TCP and, for the next 5 minutes, no AUTO connection of the
                                   process to ANY node tries RDMA (one timer for the process, not one per node); ON fails.
-                                  Over RDMA the receive slots (8, or 4 with a small memlock) hold the replies the
+                                  Over RDMA the receive slots (16, or 12/8/4 with a smaller memlock) hold the replies the
                                   application has not read, and a pipeline that sends or waits (tsdbc_insert_async,
                                   tsdbc_wait) keeps taking them off the slots. tsdbd does not count up to 256 KiB of
                                   unread replies against --send-timeout, as a TCP socket buffer would absorb them; a
                                   larger backlog left unread for that long gets the connection closed, as over TCP. */
     const char *rdma_dev;      /* NULL: first active InfiniBand port; else "DEV" or "DEV:PORT" */
-    int rdma_poll_us;          /* busy-poll CQ duration in us before blocking (0: default 25 us) */
+    int rdma_poll_us;          /* busy-poll CQ duration in us before blocking (0: default 25 us; < 0: disable;
+                                  overridden by TSDBC_RDMA_POLL_US env var, clamped to 0..1000 us) */
 } tsdbc_options;
 /* With credentials, a server that does not ask for a login (--no-auth) is used without one unless require_auth. */
 int tsdbc_connect_opts(const char *host, int port, const tsdbc_options *o, tsdbc **out);

@@ -3502,6 +3502,435 @@ static void test_batch(void)
     atomic_store(&early_frees, 0);
 }
 
+static long pfk_delivered_count(struct pfk_fab *f)
+{
+    pthread_mutex_lock(&f->mu);
+    long d = f->delivered;
+    pthread_mutex_unlock(&f->mu);
+    return d;
+}
+
+static void test_inline_and_poll(void)
+{
+    static const uint32_t caps[] = {256u, 128u, 0u};
+    for (size_t ci = 0; ci < sizeof caps / sizeof caps[0]; ci++) {
+        char err[256];
+        struct pfk_fab *f = pfk_new();
+        f->max_inline_data = caps[ci];
+        struct plr_pool_cfg c = small_cfg();
+        struct plr_pool *pa = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+        struct plr_pool *pb = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+        CHECK(pa && pb);
+        if (pa && pb) {
+            struct plr_conn *ca = plr_conn_new(pa, err, sizeof err), *cb = plr_conn_new(pb, err, sizeof err);
+            CHECK(ca && cb);
+            if (ca && cb) {
+                struct plr_ep ea, eb;
+                plr_conn_ep(ca, &ea);
+                plr_conn_ep(cb, &eb);
+                CHECK(plr_conn_start(ca, &eb, err, sizeof err) == 0);
+                CHECK(plr_conn_start(cb, &ea, err, sizeof err) == 0);
+                struct pl_transport *ta = plr_conn_transport(ca, NULL);
+                struct pl_transport *tb = plr_conn_transport(cb, NULL);
+
+                /* Short message: 32 B payload -> 40 B wire frame. Also verifies single ibv_poll_cq on rd_read. */
+                uint8_t msg[512], out[4096];
+                memset(msg, 0x5a, sizeof msg);
+                struct iovec iv = {msg, 32};
+                CHECK(ta->ops->writev(ta, &iv, 1) == 32);
+                CHECK(WAIT_FOR(pfk_delivered_count(f) >= 1, 2000));
+                pthread_mutex_lock(&f->mu);
+                long pc0 = f->poll_calls;
+                pthread_mutex_unlock(&f->mu);
+                ssize_t got = tb->ops->read(tb, out, sizeof out);
+                pthread_mutex_lock(&f->mu);
+                long pc1 = f->poll_calls;
+                long inl1 = f->inline_sends, non1 = f->non_inline_sends;
+                pthread_mutex_unlock(&f->mu);
+                CHECK(got == 32 && memcmp(out, msg, 32) == 0);
+                CHECK(pc1 - pc0 == 1); /* 1 CQE -> single poll(), no redundant second poll() in rd_read */
+                if (caps[ci] >= 40)
+                    CHECK(inl1 >= 1 && non1 == 0);
+                else
+                    CHECK(inl1 == 0 && non1 >= 1);
+
+                /* Boundary sends: 248 B (+8 = 256) and 249 B (+8 = 257). Check counts before tb sends MSG_CREDIT. */
+                iv = (struct iovec){msg, 248};
+                CHECK(ta->ops->writev(ta, &iv, 1) == 248);
+                iv = (struct iovec){msg, 249};
+                CHECK(ta->ops->writev(ta, &iv, 1) == 249);
+                CHECK(WAIT_FOR(pfk_delivered_count(f) >= 3, 2000));
+                pthread_mutex_lock(&f->mu);
+                long inl2 = f->inline_sends, non2 = f->non_inline_sends;
+                pthread_mutex_unlock(&f->mu);
+                if (caps[ci] == 256u) {
+                    CHECK(inl2 == 2 && non2 == 1);
+                } else if (caps[ci] == 128u) {
+                    CHECK(inl2 == 1 && non2 == 2);
+                } else {
+                    CHECK(inl2 == 0 && non2 == 3);
+                }
+                size_t total = 0;
+                for (int tries = 0; total < 248 + 249 && tries < 200; tries++) {
+                    ssize_t r = tb->ops->read(tb, out + total, sizeof out - total);
+                    if (r > 0)
+                        total += (size_t)r;
+                    else
+                        usleep(1000);
+                }
+                CHECK(total == 248 + 249);
+                /* Reading 2+ slots triggers an 8-byte MSG_CREDIT send, which must also be inline when cap >= 8. */
+                pthread_mutex_lock(&f->mu);
+                long inl_after = f->inline_sends, non_after = f->non_inline_sends;
+                pthread_mutex_unlock(&f->mu);
+                if (caps[ci] >= PLR_HDR)
+                    CHECK(inl_after == inl2 + 1 && non_after == non2);
+                else
+                    CHECK(inl_after == 0 && non_after == non2 + 1);
+                ta->ops->close(ta);
+                tb->ops->close(tb);
+                pthread_mutex_lock(&f->mu);
+                long zs = f->zero_sends, inl3 = f->inline_sends;
+                pthread_mutex_unlock(&f->mu);
+                /* Drain markers (n == 0) must be posted and NEVER counted as inline sends. */
+                CHECK(zs >= 2 && inl3 == inl_after);
+            }
+            plr_pool_close(pa);
+            plr_pool_close(pb);
+        }
+        CHECK(pfk_live_qps(f) == 0 && atomic_load(&f->violations) == 0);
+        pfk_free(f);
+    }
+}
+
+struct mt_tx_arg {
+    struct pl_transport *t;
+    int msgs;
+    int errs;
+};
+
+static void *mt_tx_worker(void *p)
+{
+    struct mt_tx_arg *a = p;
+    uint8_t buf[64];
+    for (int i = 0; i < a->msgs; i++) {
+        memset(buf, (uint8_t)(i & 0xff), sizeof buf);
+        size_t off = 0;
+        while (off < sizeof buf) {
+            struct iovec iv = {buf + off, sizeof buf - off};
+            ssize_t w = a->t->ops->writev(a->t, &iv, 1);
+            if (w > 0)
+                off += (size_t)w;
+            else if (w < 0 && errno == EAGAIN)
+                usleep(50);
+            else {
+                a->errs++;
+                return NULL;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_sized_windows(void)
+{
+    char err[256];
+    struct pfk_fab *f = pfk_new();
+    struct plr_pool_cfg c = small_cfg();
+    c.slot = 2048;
+    c.data_slots = 12;
+    c.ctl_slots = 4;
+    c.send_slots = 16;
+    c.pool_bytes = (size_t)96 * c.slot; /* fits 1x (24+4+24 = 52) + 1x fallback (12+4+16 = 32), leaving 12 */
+    struct plr_pool *pa = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+    struct plr_pool *pb = plr_pool_open(&pfk_ops, &c, err, sizeof err);
+    CHECK(pa && pb);
+    if (pa && pb) {
+        struct plr_conn *c1 = plr_conn_new_sized(pa, 24, 0, 24, err, sizeof err);
+        CHECK(c1 != NULL);
+        struct plr_ep e1;
+        if (c1) {
+            plr_conn_ep(c1, &e1);
+            CHECK(e1.data == 24 && e1.ctl == 4);
+        }
+        struct plr_pool_stats st;
+        plr_pool_stats(pa, &st);
+        CHECK(st.free == 96 - 52);
+
+        /* Second bulk request sees only 44 free slots (< 52): must gracefully fall back to 12+4+16 = 32! */
+        struct plr_conn *c2 = plr_conn_new_sized(pa, 24, 0, 24, err, sizeof err);
+        CHECK(c2 != NULL);
+        struct plr_ep e2;
+        if (c2) {
+            plr_conn_ep(c2, &e2);
+            CHECK(e2.data == 12 && e2.ctl == 4);
+        }
+        plr_pool_stats(pa, &st);
+        CHECK(st.free == 96 - 52 - 32);
+
+        /* Pair c1 (24+4+24) with peer default (12+4+16) and stress concurrent MT worker TX + event-loop RX/poll/arm */
+        struct plr_conn *p1 = plr_conn_new(pb, err, sizeof err);
+        CHECK(p1 != NULL);
+        if (c1 && p1) {
+            struct plr_ep ep1;
+            plr_conn_ep(p1, &ep1);
+            CHECK(plr_conn_start(c1, &ep1, err, sizeof err) == 0);
+            CHECK(plr_conn_start(p1, &e1, err, sizeof err) == 0);
+            plr_conn_enable_mt(c1);
+            struct pl_transport *ta = plr_conn_transport(c1, NULL);
+            struct pl_transport *tb = plr_conn_transport(p1, NULL);
+
+            /* Concurrent TX from worker thread + RX/poll_try/arm on main thread (c1), peer echoes on tb */
+            struct mt_tx_arg wa = {.t = ta, .msgs = quick ? 80 : 200};
+            pthread_t th;
+            CHECK(pthread_create(&th, NULL, mt_tx_worker, &wa) == 0);
+            size_t want_bytes = (size_t)wa.msgs * 64;
+            size_t got_b = 0, got_a = 0;
+            uint8_t rb[1024];
+            for (int iter = 0; (got_b < want_bytes || got_a < want_bytes) && iter < 50000; iter++) {
+                /* Peer reads from c1 and echoes back to c1 */
+                if (got_b < want_bytes) {
+                    ssize_t r = tb->ops->read(tb, rb, sizeof rb);
+                    if (r > 0) {
+                        got_b += (size_t)r;
+                        size_t off = 0;
+                        while (off < (size_t)r) {
+                            struct iovec iv = {rb + off, (size_t)r - off};
+                            ssize_t w = tb->ops->writev(tb, &iv, 1);
+                            if (w > 0)
+                                off += (size_t)w;
+                            else
+                                usleep(50);
+                        }
+                    }
+                }
+                /* Main thread polls, arms, and reads c1 concurrently with mt_tx_worker calling writev(ta) */
+                int rm = plr_conn_poll_try(c1, PL_TR_IN);
+                CHECK(rm >= 0);
+                if (rm & PL_TR_IN) {
+                    ssize_t r = ta->ops->read(ta, rb, sizeof rb);
+                    if (r > 0)
+                        got_a += (size_t)r;
+                } else if ((iter & 7) == 0) {
+                    CHECK(plr_conn_arm(c1, PL_TR_IN) >= 0);
+                    (void)plr_conn_take_events(c1);
+                } else {
+                    usleep(50);
+                }
+            }
+            pthread_join(th, NULL);
+            CHECK(wa.errs == 0 && got_b == want_bytes && got_a == want_bytes);
+            ta->ops->close(ta);
+            tb->ops->close(tb);
+            c1 = NULL;
+            p1 = NULL;
+        }
+        if (c1)
+            plr_conn_free(c1);
+        if (c2)
+            plr_conn_free(c2);
+        if (p1)
+            plr_conn_free(p1);
+        plr_pool_stats(pa, &st);
+        CHECK(st.free == 96 && st.lost == 0);
+        plr_pool_stats(pb, &st);
+        CHECK(st.free == 96 && st.lost == 0);
+        plr_pool_close(pa);
+        plr_pool_close(pb);
+    }
+    CHECK(pfk_live_qps(f) == 0 && atomic_load(&f->violations) == 0);
+    pfk_free(f);
+
+    /* Non-CM plr_conn_new_sized must fall back gracefully when requested slots exceed pool->nslots,
+     * while CM plr_conn_new_cm_sized must reject with ENOBUFS rather than silently posting fewer receives. */
+    f = pfk_new();
+    struct plr_pool_cfg ctiny = small_cfg();
+    ctiny.slot = 1024;
+    ctiny.data_slots = 12;
+    ctiny.ctl_slots = 4;
+    ctiny.send_slots = 16;
+    ctiny.pool_bytes = (size_t)48 * ctiny.slot; /* 48 slots: fits default 32, smaller than requested 52 */
+    struct plr_pool *ptiny = plr_pool_open(&pfk_ops, &ctiny, err, sizeof err);
+    CHECK(ptiny != NULL);
+    if (ptiny) {
+        struct plr_conn *cfall = plr_conn_new_sized(ptiny, 24, 0, 24, err, sizeof err);
+        CHECK(cfall != NULL);
+        if (cfall) {
+            struct plr_ep ef;
+            plr_conn_ep(cfall, &ef);
+            CHECK(ef.data == 12 && ef.ctl == 4);
+            plr_conn_free(cfall);
+        }
+        struct plr_cm_addr baddr = {.af = 4, .port = 0};
+        struct plr_cm_id *cid = pfk_cm_ops.listen(&baddr, &baddr, err, sizeof err);
+        CHECK(cid != NULL);
+        if (cid) {
+            struct plr_ep peer = {0};
+            plr_pool_ep_sized(ptiny, PLR_EP_F_CM, 12, 4, 16, &peer);
+            errno = 0;
+            struct plr_conn *ccm = plr_conn_new_cm_sized(ptiny, &pfk_cm_ops, cid, &peer, 0, 24, 0, 24, NULL, err, sizeof err);
+            CHECK(ccm == NULL && errno == ENOBUFS);
+            if (ccm)
+                plr_conn_free(ccm);
+            else
+                pfk_cm_ops.destroy(cid);
+        }
+        plr_pool_close(ptiny);
+    }
+    CHECK(pfk_live_qps(f) == 0 && atomic_load(&f->violations) == 0);
+    pfk_free(f);
+
+    /* 8-node 64 MiB capacity headroom test (min_conns=56): 28 bulk links opened first must NOT starve 28 latency links */
+    f = pfk_new();
+    struct plr_pool_cfg c64 = small_cfg();
+    c64.slot = 1024;
+    c64.data_slots = 12;
+    c64.ctl_slots = 4;
+    c64.send_slots = 16;
+    c64.pool_bytes = (size_t)2048 * c64.slot; /* same 2048-slot ratio as default 64 MiB / 32 KiB */
+    c64.min_conns = 56;
+    struct plr_pool *p64 = plr_pool_open(&pfk_ops, &c64, err, sizeof err);
+    CHECK(p64 != NULL);
+    if (p64) {
+        struct plr_conn *cs[56];
+        memset(cs, 0, sizeof cs);
+        int bulk_wide = 0, bulk_def = 0, lat_ok = 0;
+        for (int i = 0; i < 28; i++) {
+            cs[i] = plr_conn_new_sized(p64, 24, 0, 24, err, sizeof err);
+            CHECK(cs[i] != NULL);
+            if (cs[i]) {
+                struct plr_ep ep;
+                plr_conn_ep(cs[i], &ep);
+                if (ep.data == 24)
+                    bulk_wide++;
+                else if (ep.data == 12)
+                    bulk_def++;
+            }
+        }
+        for (int i = 28; i < 56; i++) {
+            cs[i] = plr_conn_new(p64, err, sizeof err);
+            CHECK(cs[i] != NULL);
+            if (cs[i])
+                lat_ok++;
+        }
+        CHECK(bulk_wide == 12 && bulk_def == 16 && lat_ok == 28);
+        for (int i = 0; i < 56; i++)
+            if (cs[i])
+                plr_conn_free(cs[i]);
+        /* Same 8-node 64 MiB reserve check on the CM path: 28 concurrent bulk reserves BEFORE any CM QP take
+         * must still leave room for all 28 latency links (12 wide + 16 default + 28 latency = 56). */
+        uint32_t cm_res[56];
+        memset(cm_res, 0, sizeof cm_res);
+        int cm_wide = 0, cm_def = 0, cm_lat = 0;
+        for (int i = 0; i < 28; i++) {
+            uint16_t rd = 0, rk = 0, rs = 0;
+            cm_res[i] = plr_pool_reserve_slots(p64, 24, 0, 24, &rd, &rk, &rs);
+            CHECK(cm_res[i] > 0);
+            if (rd == 24 && rs == 24)
+                cm_wide++;
+            else if (rd == 12 && rs == 16)
+                cm_def++;
+        }
+        for (int i = 28; i < 56; i++) {
+            uint16_t rd = 0, rk = 0, rs = 0;
+            cm_res[i] = plr_pool_reserve_slots(p64, 0, 0, 0, &rd, &rk, &rs);
+            CHECK(cm_res[i] == 32 && rd == 12 && rs == 16);
+            if (cm_res[i] == 32)
+                cm_lat++;
+        }
+        CHECK(cm_wide == 12 && cm_def == 16 && cm_lat == 28);
+        /* Verify consuming one reservation via plr_conn_new_cm_sized zeroes its token and frees cleanly */
+        struct plr_cm_addr cm_ba = {.af = 4, .port = 0};
+        struct plr_cm_id *cm_id = pfk_cm_ops.listen(&cm_ba, &cm_ba, err, sizeof err);
+        CHECK(cm_id != NULL);
+        if (cm_id) {
+            struct plr_ep peer = {0};
+            plr_pool_ep_sized(p64, PLR_EP_F_CM, 24, 4, 24, &peer);
+            struct plr_conn *cm_c = plr_conn_new_cm_sized(p64, &pfk_cm_ops, cm_id, &peer, 0, 24, 0, 24, &cm_res[0], err, sizeof err);
+            CHECK(cm_c != NULL && cm_res[0] == 0);
+            if (cm_c)
+                plr_conn_free(cm_c);
+            else
+                pfk_cm_ops.destroy(cm_id);
+        }
+        for (int i = 0; i < 56; i++)
+            plr_pool_unreserve_slots(p64, cm_res[i]);
+        struct plr_pool_stats st64;
+        plr_pool_stats(p64, &st64);
+        CHECK(st64.free == 2048 && st64.lost == 0);
+        plr_pool_close(p64);
+    }
+    CHECK(pfk_live_qps(f) == 0 && atomic_load(&f->violations) == 0);
+    pfk_free(f);
+
+    /* End-to-end peerlink per-kind sizing (both direct verbs and rdma_cm Option C) */
+    for (int cm = 0; cm <= 1; cm++) {
+        f = pfk_new();
+        f->slow_flush = 1;
+        struct plr_pool_cfg cp = small_cfg();
+        cp.slot = 2048;
+        cp.data_slots = 12;
+        cp.ctl_slots = 4;
+        cp.send_slots = 16;
+        cp.pool_bytes = (size_t)256 * cp.slot;
+        struct plr_pool *pl_a = plr_pool_open(&pfk_ops, &cp, err, sizeof err);
+        struct plr_pool *pl_b = plr_pool_open(&pfk_ops, &cp, err, sizeof err);
+        CHECK(pl_a && pl_b);
+        struct plr_cm_listener *la_cm = NULL, *lb_cm = NULL;
+        if (cm) {
+            la_cm = plr_cm_listen(&pfk_cm_ops, NULL, err, sizeof err);
+            lb_cm = plr_cm_listen(&pfk_cm_ops, NULL, err, sizeof err);
+            CHECK(la_cm && lb_cm);
+        }
+        if (pl_a && pl_b && (!cm || (la_cm && lb_cm))) {
+            struct pl_rdma_cfg rca = fast_rcfg(pl_a, PL_RDMA_ON);
+            struct pl_rdma_cfg rcb = fast_rcfg(pl_b, PL_RDMA_ON);
+            rca.data_slots[PL_KIND_BULK] = 24;
+            rca.send_slots[PL_KIND_BULK] = 24;
+            rcb.data_slots[PL_KIND_BULK] = 24;
+            rcb.send_slots[PL_KIND_BULK] = 24;
+            if (cm) {
+                rca.cm = rcb.cm = 1;
+                rca.cm_ops = rcb.cm_ops = &pfk_cm_ops;
+                rca.cm_lis = la_cm;
+                rcb.cm_lis = lb_cm;
+            }
+            struct node *a = node_new_rdma(1, 100, 2000, PL_CHECK_FULL, &rca);
+            struct node *b = node_new_rdma(2, 100, 2000, PL_CHECK_FULL, &rcb);
+            int port = peerlink_listen(a->pl, 0);
+            char addr[64];
+            snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+            struct plink *l_bulk = peerlink_dial(b->pl, 1, addr, PL_KIND_BULK);
+            struct plink *l_log = peerlink_dial(b->pl, 1, addr, PL_KIND_LOG);
+            CHECK(l_bulk && l_log);
+            CHECK(WAIT_FOR(plink_is_rdma(l_bulk) && plink_is_rdma(l_log), 5000));
+            struct plr_pool_stats sta, stb;
+            plr_pool_stats(pl_a, &sta);
+            plr_pool_stats(pl_b, &stb);
+            /* BULK took 24+4+24=52 slots, LOG took 12+4+16=32 slots -> 84 slots used per side */
+            CHECK(sta.slots - sta.free == 84 && stb.slots - stb.free == 84);
+            uint64_t na = 0, s1 = 41;
+            send_frames(l_bulk, &na, 30, &s1);
+            CHECK(WAIT_FOR(atomic_load(&a->in) == 30, 5000));
+            send_frames(l_log, &na, 30, &s1);
+            CHECK(WAIT_FOR(atomic_load(&a->in) == 60, 5000));
+            CHECK(atomic_load(&a->bad) == 0);
+            peerlink_free(b->pl);
+            peerlink_free(a->pl);
+            free(b);
+            free(a);
+        }
+        plr_cm_listener_close(la_cm);
+        plr_cm_listener_close(lb_cm);
+        if (pl_a)
+            plr_pool_close(pl_a);
+        if (pl_b)
+            plr_pool_close(pl_b);
+        CHECK(pfk_live_qps(f) == 0 && atomic_load(&f->violations) == 0);
+        pfk_free(f);
+    }
+}
+
 static const struct {
     const char *name;
     int m;
@@ -3519,6 +3948,7 @@ static const struct {
                {"cmnofallback", PL_MUT_RDMA_CM_NOFALLBACK, 1}, {"nofailbyte", PLR_MUT_NOFAILBYTE, 0},
                {"failbytealways", PLR_MUT_FAILBYTEALWAYS, 0}, {"closenoeof", PLR_MUT_CLOSENOEOF, 0},
                {"nolook", PLR_MUT_NOLOOK, 0},           {"errasexit", PLR_MUT_ERRASEXIT, 0},
+               {"noheadroom", PLR_MUT_NOHEADROOM, 0},
                {"gonoeof", PL_MUT_RDMA_GONOEOF, 1},     {"gonobyte", PL_MUT_RDMA_GONOBYTE, 1}};
 
 int main(int argc, char **argv)
@@ -3601,6 +4031,7 @@ int main(int argc, char **argv)
                  {"peerlook", test_peerlook},  {"backoffacc", test_backoff_acceptor},
                  {"keepqueue", test_keepqueue}, {"ipoib", test_ipoib},     {"upframes", test_upframes},
                  {"testhook", test_testhook}, {"batch", test_batch},
+                 {"inlinepoll", test_inline_and_poll}, {"sizedmt", test_sized_windows},
                  {"cmupgrade", test_cm_upgrade}, {"cmbadauth", test_cm_badauth}, {"cmfallback", test_cm_fallback}};
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         if (only && !strstr(only, cases[i].name))

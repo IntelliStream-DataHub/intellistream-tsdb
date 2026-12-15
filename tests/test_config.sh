@@ -106,11 +106,12 @@ cfg unk.properties '# c' 'storage.dir = /x' 'storage.dri = /y'
 refused "unknown key" 'unk.properties:3: .*unknown key "storage.dri"' "$B/tsdbd" --config "$dir/unk.properties" --check-config
 cfg dup.properties 'server.port = 1' '' 'server.port = 2'
 refused "duplicate key" 'dup.properties:3: .*server.port.*\(duplicate\|twice\|already\)' "$B/tsdbd" --config "$dir/dup.properties" --check-config
-# an option that did nothing was removed (client RDMA completions are not busy-polled by tsdbd's event loop): it is
-# refused as a command-line option and as a key, not accepted and ignored
-refused "removed option" 'client-rdma-poll-us' "$B/tsdbd" --no-config --dir /x --client-rdma-poll-us 25 --check-config
-cfg gone.properties 'storage.dir = /x' 'client.rdma.poll_us = 25'
-refused "removed key" 'gone.properties:2: .*client.rdma.poll_us' "$B/tsdbd" --config "$dir/gone.properties" --check-config
+# client.rdma.poll_us (--client-rdma-poll-us): accepted in 0..10000, refused out of range
+"$B/tsdbd" --no-config --dir /x --client-rdma-poll-us 25 --check-config > /dev/null 2>&1 || fail "--client-rdma-poll-us 25 refused"
+refused "client-rdma-poll-us out of range" 'client-rdma-poll-us' "$B/tsdbd" --no-config --dir /x --client-rdma-poll-us 20000 --check-config
+cfg crdma.properties 'storage.dir = /x' 'client.rdma.poll_us = 25'
+out=$("$B/tsdbd" --config "$dir/crdma.properties" --check-config 2>&1) || fail "client.rdma.poll_us refused: $out"
+check "client.rdma.poll_us effective value" "$(echo "$out" | grep '^client.rdma.poll_us = ')" "client.rdma.poll_us = 25"
 cfg bad.properties 'storage.dir = /x' 'server.port = seventy'
 refused "bad number" 'bad.properties:2: .*server.port' "$B/tsdbd" --config "$dir/bad.properties" --check-config
 cfg badb.properties 'storage.verify.checksums = maybe'

@@ -464,7 +464,7 @@ cgroup, so `nice` does not keep your work out of its way.
   COMMIT's files to a non-ISR replica only while its link is up (`test_cluster shipdown`, mutant `shipdead`).
   `tests/test_plrdma.c` (mutants `writtencqe
   noctl ctlstorm pausectl nodrain unsigearly nocredit splitoff room crown norecvmark norearm anchorbyte nofailbyte
-  failbytealways closenoeof nolook errasexit gonoeof gonobyte`;
+  failbytealways closenoeof nolook errasexit gonoeof gonobyte noheadroom`;
   `--verbs-listen`/`--verbs-dial` run two hosts on real InfiniBand with `rnr_retry` 0, the numbers of design-rdma.md §3.6).
   `server/stagepool.[ch]`: the follower's stage workers of `repld.c`, one bounded pool per disk (a hung disk fills only
   its own; a full pool refuses the file and never stages it on the link thread; `tests/test_stagepool.c`, mutant

@@ -39,8 +39,11 @@
 #define CRD_LL_IB 1
 #define CRD_LL_ETH 2
 #define CRD_BATCH_MAX 32
+#define CRD_WC_BATCH 32
 #define CRD_DRAIN_MS 3000
 #define CRD_DESIRED_INLINE 256u
+#define CRD_POLL_US_DEFAULT 25
+#define CRD_POLL_US_MAX 1000
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -85,6 +88,7 @@ static char g_crd_err[256];
 /* Cached opened device + PD per (dev_name, port), shared across client connections in one process. */
 struct crd_dev {
     char req_name[64];
+    char dev_name[64];
     int req_port;
     struct ibv_context *ctx;
     struct ibv_pd *pd;
@@ -92,16 +96,17 @@ struct crd_dev {
     uint16_t lid;
     int gid_index;
     uint8_t gid[16];
-    int is_iwarp;
     struct crd_dev *next;
 };
 static struct crd_dev *g_crd_devs;
+static const char *g_crd_sysfs_ib = "/sys/class/infiniband";
 
 /* What a connection reads of a device after crd_get_dev let go of g_crd_mu: a copy made under the lock, because a
- * later lookup refreshes the cached entry's LID, MTU and GID there while this connection is being made. */
+ * later lookup refreshes the cached entry's LID, MTU, GID and GID index there while this connection is being made. */
 struct crd_snap {
     uint8_t mtu;
     uint16_t lid;
+    int gid_index;
     uint8_t gid[16];
 };
 
@@ -197,6 +202,120 @@ static int crd_load_verbs(char *err, size_t errlen)
     return 0;
 }
 
+static int crd_resolve_poll_us(int poll_us)
+{
+    const char *env = getenv("TSDBC_RDMA_POLL_US");
+    if (env && *env) {
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(env, &end, 10);
+        if (end != env && *end == '\0') {
+            if (errno == ERANGE)
+                return v > 0 ? CRD_POLL_US_MAX : 0;
+            if (v <= 0)
+                return 0;
+            return v > CRD_POLL_US_MAX ? CRD_POLL_US_MAX : (int)v;
+        }
+    }
+    if (poll_us < 0)
+        return 0;
+    if (poll_us == 0)
+        return CRD_POLL_US_DEFAULT;
+    return poll_us > CRD_POLL_US_MAX ? CRD_POLL_US_MAX : poll_us;
+}
+
+static int crd_gid_is_rocev2(const char *dev_name, uint8_t port, int idx)
+{
+    char path[256];
+    int n = snprintf(path, sizeof path, "%s/%s/ports/%u/gid_attrs/types/%d", g_crd_sysfs_ib, dev_name, (unsigned)port,
+                     idx);
+    if (n < 0 || (size_t)n >= sizeof path)
+        return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    char buf[64];
+    ssize_t r = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (r <= 0)
+        return 0;
+    buf[r] = '\0';
+    return strstr(buf, "RoCE v2") != NULL;
+}
+
+static int crd_gid_is_ipv4(const union ibv_gid *g)
+{
+    static const uint8_t v4pfx[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (memcmp(g->raw, v4pfx, 12) != 0)
+        return 0;
+    return (g->raw[12] | g->raw[13] | g->raw[14] | g->raw[15]) != 0;
+}
+
+/* Selects a port GID. On native IB, uses GID 0 (or first non-zero if GID 0 is zero). On Ethernet/RoCE, prefers
+ * RoCE v2 IPv4-mapped (non-loopback first), then any RoCE v2 non-zero GID, falling back cleanly to GID 0 (or first
+ * non-zero GID) if sysfs gid_attrs is absent. Returns 0 on success, -1 if no usable GID exists. */
+static int crd_pick_gid(struct ibv_context *ctx, const char *dev_name, uint8_t port, int gid_tbl_len, int ib,
+                        union ibv_gid *gid_out, int *idx_out)
+{
+    static const uint8_t zero_gid[16];
+    union ibv_gid g0;
+    if (V.query_gid(ctx, port, 0, &g0) != 0)
+        return -1;
+    int lim = gid_tbl_len < 256 ? gid_tbl_len : 256;
+    if (lim < 1)
+        lim = 1;
+    if (ib) {
+        if (memcmp(g0.raw, zero_gid, 16) != 0) {
+            *gid_out = g0;
+            *idx_out = 0;
+            return 0;
+        }
+        for (int g = 1; g < lim; g++) {
+            union ibv_gid cand;
+            if (V.query_gid(ctx, port, g, &cand) == 0 && memcmp(cand.raw, zero_gid, 16) != 0) {
+                *gid_out = cand;
+                *idx_out = g;
+                return 0;
+            }
+        }
+        *gid_out = g0;
+        *idx_out = 0;
+        return 0;
+    }
+    int best_rank = 0; /* 4=RoCEv2 IPv4 non-loopback, 3=RoCEv2 IPv4, 2=RoCEv2 other, 1=non-zero fallback */
+    int best_idx = -1;
+    union ibv_gid best_gid;
+    memset(&best_gid, 0, sizeof best_gid);
+    for (int g = 0; g < lim; g++) {
+        union ibv_gid cand;
+        if (g == 0)
+            cand = g0;
+        else if (V.query_gid(ctx, port, g, &cand) != 0)
+            continue;
+        if (memcmp(cand.raw, zero_gid, 16) == 0)
+            continue;
+        int rank = 1;
+        if (crd_gid_is_rocev2(dev_name, port, g)) {
+            if (crd_gid_is_ipv4(&cand))
+                rank = cand.raw[12] != 127 ? 4 : 3;
+            else
+                rank = 2;
+        }
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_idx = g;
+            best_gid = cand;
+            if (best_rank == 4)
+                break;
+        }
+    }
+    if (best_idx < 0)
+        return -1;
+    *gid_out = best_gid;
+    *idx_out = best_idx;
+    return 0;
+}
+
 static struct crd_dev *crd_get_dev(const char *dev_spec, struct crd_snap *sn, char *err, size_t errlen)
 {
     char want_name[64] = {0};
@@ -246,10 +365,15 @@ static struct crd_dev *crd_get_dev(const char *dev_spec, struct crd_snap *sn, ch
             d->lid = pa.lid;
             d->mtu = (uint8_t)pa.active_mtu;
             union ibv_gid gid;
-            if (V.query_gid(d->ctx, d->port, d->gid_index, &gid) == 0)
+            int gid_idx = d->gid_index;
+            if (crd_pick_gid(d->ctx, d->dev_name, d->port, pa.gid_tbl_len, d->link_layer == CRD_LL_IB, &gid,
+                             &gid_idx) == 0) {
+                d->gid_index = gid_idx;
                 memcpy(d->gid, gid.raw, 16);
+            }
             sn->mtu = d->mtu;
             sn->lid = d->lid;
+            sn->gid_index = d->gid_index;
             memcpy(sn->gid, d->gid, 16);
             pthread_mutex_unlock(&g_crd_mu);
             return d;
@@ -268,6 +392,11 @@ static struct crd_dev *crd_get_dev(const char *dev_spec, struct crd_snap *sn, ch
         const char *name = V.get_device_name(list[i]);
         if (want_name[0] && strcmp(name, want_name) != 0)
             continue;
+        if (list[i]->transport_type != IBV_TRANSPORT_IB) {
+            if (want_name[0])
+                snprintf(err, errlen, "client rdma: %s is not an IB/RoCE verbs device", name);
+            continue;
+        }
         struct ibv_context *ctx = V.open_device(list[i]);
         if (!ctx)
             continue;
@@ -281,24 +410,9 @@ static struct crd_dev *crd_get_dev(const char *dev_spec, struct crd_snap *sn, ch
             int ib = pa.link_layer == IBV_LINK_LAYER_INFINIBAND || pa.link_layer == IBV_LINK_LAYER_UNSPECIFIED;
             if (!want_name[0] && !ib)
                 continue;
-            int is_iwarp = ctx->device && ctx->device->transport_type == IBV_TRANSPORT_IWARP;
             union ibv_gid gid;
             int gid_idx = 0;
-            if (V.query_gid(ctx, (uint8_t)p, 0, &gid) != 0)
-                continue;
-            static const uint8_t zero_gid[16];
-            if (memcmp(gid.raw, zero_gid, 16) == 0 && pa.gid_tbl_len > 1) {
-                int lim = pa.gid_tbl_len < 256 ? pa.gid_tbl_len : 256;
-                for (int g = 1; g < lim; g++) {
-                    union ibv_gid cand;
-                    if (V.query_gid(ctx, (uint8_t)p, g, &cand) == 0 && memcmp(cand.raw, zero_gid, 16) != 0) {
-                        gid = cand;
-                        gid_idx = g;
-                        break;
-                    }
-                }
-            }
-            if (!ib && !is_iwarp && memcmp(gid.raw, zero_gid, 16) == 0)
+            if (crd_pick_gid(ctx, name, (uint8_t)p, pa.gid_tbl_len, ib, &gid, &gid_idx) != 0)
                 continue;
             struct ibv_pd *pd = V.alloc_pd(ctx);
             if (!pd)
@@ -309,6 +423,7 @@ static struct crd_dev *crd_get_dev(const char *dev_spec, struct crd_snap *sn, ch
                 continue;
             }
             snprintf(found->req_name, sizeof found->req_name, "%s", want_name);
+            snprintf(found->dev_name, sizeof found->dev_name, "%s", name);
             found->req_port = want_port;
             found->ctx = ctx;
             found->pd = pd;
@@ -318,7 +433,6 @@ static struct crd_dev *crd_get_dev(const char *dev_spec, struct crd_snap *sn, ch
             found->lid = pa.lid;
             found->gid_index = gid_idx;
             memcpy(found->gid, gid.raw, 16);
-            found->is_iwarp = is_iwarp;
             found->next = g_crd_devs;
             g_crd_devs = found;
         }
@@ -329,6 +443,7 @@ static struct crd_dev *crd_get_dev(const char *dev_spec, struct crd_snap *sn, ch
     if (found) {
         sn->mtu = found->mtu;
         sn->lid = found->lid;
+        sn->gid_index = found->gid_index;
         memcpy(sn->gid, found->gid, 16);
     }
     pthread_mutex_unlock(&g_crd_mu);
@@ -460,13 +575,13 @@ static void crd_complete(tsdbc_rdma *r, const struct ibv_wc *w, int closing, uin
 
 static void crd_pump(tsdbc_rdma *r, int closing)
 {
-    struct ibv_wc wc[16];
+    struct ibv_wc wc[CRD_WC_BATCH];
     uint16_t rx_rep[CRD_BATCH_MAX];
     int nrx = 0, n = 0;
-    while ((n = ibv_poll_cq(r->cq, 16, wc)) > 0) {
+    while ((n = ibv_poll_cq(r->cq, CRD_WC_BATCH, wc)) > 0) {
         for (int i = 0; i < n; i++)
             crd_complete(r, &wc[i], closing, rx_rep, &nrx);
-        if (n < 16)
+        if (n < CRD_WC_BATCH)
             break;
     }
     if (n < 0 && !closing && !r->err)
@@ -540,7 +655,7 @@ static void crd_maybe_credit(tsdbc_rdma *r)
     b[1] = (uint8_t)ctl;
     put16(b + 2, (uint16_t)data);
     put32(b + 4, 0);
-    int sig = ++r->unsig >= r->sig_every || r->s_n + 1 == r->S || r->dev->is_iwarp;
+    int sig = ++r->unsig >= r->sig_every || r->s_n + 1 == r->S;
     struct ibv_sge sge = {(uintptr_t)b, CRD_HDR, r->lkey};
     struct ibv_send_wr wr, *bad = NULL;
     memset(&wr, 0, sizeof wr);
@@ -592,10 +707,10 @@ static int crd_take_events(tsdbc_rdma *r)
  * pipelines never block on credits); it is covered by the argument, not by an assertion. */
 static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
 {
-    uint64_t t0 = crd_mono_ns();
+    int spin_us = r->poll_us;
+    uint64_t t0 = (timeout_ms > 0 || spin_us > 0) ? crd_mono_ns() : 0;
     uint64_t dl = timeout_ms > 0 ? t0 + (uint64_t)timeout_ms * 1000000ull : 0;
-    int spin_us = r->poll_us > 0 ? r->poll_us : 25;
-    uint64_t spin_until = t0 + (uint64_t)spin_us * 1000ull;
+    uint64_t spin_until = spin_us > 0 ? t0 + (uint64_t)spin_us * 1000ull : 0;
     unsigned spins = 0;
     for (;;) {
         crd_pump(r, 0);
@@ -612,18 +727,23 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
         }
         if (want_out ? (r->cr_data > 0 && r->s_n < r->S) : (r->rq_n > 0))
             return 0;
-        if ((++spins & 15u) != 0) {
-            crd_cpu_relax();
-            continue;
-        }
-        uint64_t now = crd_mono_ns();
-        if (dl && now >= dl) {
+        if (spin_us > 0) {
+            if ((++spins & 15u) != 0) {
+                crd_cpu_relax();
+                continue;
+            }
+            uint64_t now = crd_mono_ns();
+            if (dl && now >= dl) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if (now < spin_until) {
+                crd_cpu_relax();
+                continue;
+            }
+        } else if (dl && crd_mono_ns() >= dl) {
             errno = ETIMEDOUT;
             return -1;
-        }
-        if (now < spin_until) {
-            crd_cpu_relax();
-            continue;
         }
         int e = ibv_req_notify_cq(r->cq, 0);
         if (e) {
@@ -643,7 +763,7 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
             return 0;
         int wait_ms = -1;
         if (dl) {
-            now = crd_mono_ns();
+            uint64_t now = crd_mono_ns();
             if (now >= dl) {
                 errno = ETIMEDOUT;
                 return -1;
@@ -689,8 +809,10 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
                 return -1;
             }
         }
-        spin_until = crd_mono_ns() + (uint64_t)spin_us * 1000ull;
-        spins = 0;
+        if (spin_us > 0) {
+            spin_until = crd_mono_ns() + (uint64_t)spin_us * 1000ull;
+            spins = 0;
+        }
     }
 }
 
@@ -758,30 +880,35 @@ static void *crd_pool_mmap(size_t bytes, int try_hugetlb, size_t *mmap_bytes_out
     return p;
 }
 
+struct crd_geom {
+    uint32_t slot;
+    uint16_t D, K, S;
+};
+
+/* Ring geometries ordered largest to smallest:
+ * - High memlock (>= 64 MiB / unlimited): 128 KiB x (16+4+16) = 4.5 MiB (D=16, 2 MiB window matching tsdbd's default 128 KiB slots)
+ * - Stock Linux 8 MiB memlock (< 64 MiB): 64 KiB x (12+4+12) = 1.75 MiB (D=12, 768 KiB window), falling back cleanly
+ *   to 32 KiB x (8+4+8) = 640 KiB (or 4 KiB x (4+4+4) = 48 KiB) if ibv_reg_mr fails with ENOMEM. */
+static const struct crd_geom crd_geoms[] = {
+    {131072, 16, 4, 16},
+    {65536, 12, 4, 12},
+    {32768, 8, 4, 8},
+    {4096, 4, 4, 4},
+};
+
 tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_LEN], char *err, size_t errlen)
 {
     struct crd_snap dsnap;
     struct crd_dev *dev = crd_get_dev(dev_spec, &dsnap, err, errlen);
     if (!dev)
         return NULL;
-    /* Pick slot geometry based on RLIMIT_MEMLOCK: 256 KiB x (8+4+16) = 7 MiB when memlock allows,
-     * else compact 32 KiB x (8+4+8) = 640 KiB, or 4 KiB x (4+4+4) = 48 KiB. */
-    uint32_t slot = 262144;
-    uint16_t D = 8, K = 4, S = 16;
+    size_t gi = 0;
     struct rlimit rl;
     if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        if (rl.rlim_cur < (rlim_t)64 * 1024 * 1024) {
-            slot = 32768;
-            D = 8;
-            K = 4;
-            S = 8;
-        }
-        if (rl.rlim_cur < (rlim_t)4 * 1024 * 1024) {
-            slot = 4096;
-            D = 4;
-            K = 4;
-            S = 4;
-        }
+        if (rl.rlim_cur < (rlim_t)4 * 1024 * 1024)
+            gi = 3;
+        else if (rl.rlim_cur < (rlim_t)64 * 1024 * 1024)
+            gi = 1;
     }
     tsdbc_rdma *r = calloc(1, sizeof *r);
     if (!r) {
@@ -790,35 +917,52 @@ tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_
     }
     r->dev = dev;
     r->dsnap = dsnap;
-    r->slot = slot;
-    r->D = D;
-    r->K = K;
-    r->R = (uint16_t)(D + K);
-    r->S = S;
-    r->sig_every = S / 4 ? S / 4 : 1;
-    r->bytes = (size_t)(r->R + r->S) * r->slot;
+    r->poll_us = crd_resolve_poll_us(0);
     const char *ht = getenv("TSDBC_RDMA_HUGETLB");
     int try_hugetlb = (ht && *ht && strcmp(ht, "0") != 0);
-    int used_hugetlb = 0;
-    r->base = crd_pool_mmap(r->bytes, try_hugetlb, &r->mmap_bytes, &used_hugetlb);
-    r->rs = calloc(r->R, sizeof *r->rs);
-    r->rq = calloc(r->R, sizeof *r->rq);
-    if (r->base == MAP_FAILED || !r->rs || !r->rq) {
-        snprintf(err, errlen, "client rdma: cannot map %zu bytes", r->bytes);
-        goto fail;
-    }
-    r->mr = V.reg_mr(dev->pd, r->base, r->bytes, IBV_ACCESS_LOCAL_WRITE);
-    if (!r->mr && used_hugetlb) {
-        munmap(r->base, r->mmap_bytes);
-        r->base = crd_pool_mmap(r->bytes, 0, &r->mmap_bytes, &used_hugetlb);
+    size_t ngeoms = sizeof crd_geoms / sizeof crd_geoms[0];
+    for (; gi < ngeoms; gi++) {
+        r->slot = crd_geoms[gi].slot;
+        r->D = crd_geoms[gi].D;
+        r->K = crd_geoms[gi].K;
+        r->R = (uint16_t)(r->D + r->K);
+        r->S = crd_geoms[gi].S;
+        r->sig_every = r->S / 4 ? r->S / 4 : 1;
+        r->bytes = (size_t)(r->R + r->S) * r->slot;
+        int used_hugetlb = 0;
+        r->base = crd_pool_mmap(r->bytes, try_hugetlb, &r->mmap_bytes, &used_hugetlb);
         if (r->base == MAP_FAILED) {
+            r->base = NULL;
             snprintf(err, errlen, "client rdma: cannot map %zu bytes", r->bytes);
             goto fail;
         }
         r->mr = V.reg_mr(dev->pd, r->base, r->bytes, IBV_ACCESS_LOCAL_WRITE);
+        if (!r->mr && used_hugetlb) {
+            munmap(r->base, r->mmap_bytes);
+            r->base = crd_pool_mmap(r->bytes, 0, &r->mmap_bytes, &used_hugetlb);
+            if (r->base == MAP_FAILED) {
+                r->base = NULL;
+                snprintf(err, errlen, "client rdma: cannot map %zu bytes", r->bytes);
+                goto fail;
+            }
+            r->mr = V.reg_mr(dev->pd, r->base, r->bytes, IBV_ACCESS_LOCAL_WRITE);
+        }
+        if (r->mr)
+            break;
+        int reg_err = errno;
+        munmap(r->base, r->mmap_bytes);
+        r->base = NULL;
+        r->mmap_bytes = 0;
+        if (reg_err != ENOMEM || gi + 1 == ngeoms) {
+            errno = reg_err;
+            snprintf(err, errlen, "client rdma: ibv_reg_mr(%zu KiB) failed: %s", r->bytes / 1024, strerror(reg_err));
+            goto fail;
+        }
     }
-    if (!r->mr) {
-        snprintf(err, errlen, "client rdma: ibv_reg_mr(%zu KiB) failed: %s", r->bytes / 1024, strerror(errno));
+    r->rs = calloc(r->R, sizeof *r->rs);
+    r->rq = calloc(r->R, sizeof *r->rq);
+    if (!r->rs || !r->rq) {
+        snprintf(err, errlen, "client rdma: out of memory");
         goto fail;
     }
     r->lkey = r->mr->lkey;
@@ -928,7 +1072,7 @@ int tsdbc_rdma_connect(tsdbc_rdma *r, const uint8_t peer_ep[TSDB_RDMA_EP_LEN],
     if (r->dev->link_layer == CRD_LL_ETH || memcmp(p_gid, r->dsnap.gid, 8) != 0) {
         a.ah_attr.is_global = 1;
         memcpy(a.ah_attr.grh.dgid.raw, p_gid, 16);
-        a.ah_attr.grh.sgid_index = (uint8_t)r->dev->gid_index;
+        a.ah_attr.grh.sgid_index = (uint8_t)r->dsnap.gid_index;
         a.ah_attr.grh.hop_limit = 64;
     }
     int e = V.modify_qp(r->qp, &a,
@@ -957,7 +1101,7 @@ int tsdbc_rdma_connect(tsdbc_rdma *r, const uint8_t peer_ep[TSDB_RDMA_EP_LEN],
     r->cr_data = p_data;
     r->cr_ctl = p_ctl;
     r->room = (p_slot < r->slot ? p_slot : r->slot) - CRD_HDR;
-    r->poll_us = poll_us;
+    r->poll_us = crd_resolve_poll_us(poll_us);
 
     /* Exchange 24-byte RDMA_HELLO / RDMA_READY token probe on the QP to verify fabric connectivity & identity. */
     int tmo = timeout_ms > 0 ? timeout_ms : 5000;
@@ -999,7 +1143,8 @@ ssize_t tsdbc_rdma_writev(tsdbc_rdma *r, const struct iovec *iov, int n, int tcp
         total += iov[i].iov_len;
     crd_pump(r, 0);
     crd_spill(r);
-    crd_maybe_credit(r);
+    if (total == 0)
+        crd_maybe_credit(r);
     if (r->err) {
         errno = r->err;
         return -1;
@@ -1010,10 +1155,13 @@ ssize_t tsdbc_rdma_writev(tsdbc_rdma *r, const struct iovec *iov, int n, int tcp
         vi++;
     while (pos < total) {
         if (r->cr_data <= 0 || r->s_n >= r->S) {
-            crd_pump(r, 0);
-            if (r->err) {
-                errno = r->err;
-                return -1;
+            if (pos > 0) {
+                crd_pump(r, 0);
+                crd_spill(r);
+                if (r->err) {
+                    errno = r->err;
+                    return -1;
+                }
             }
             if (r->cr_data <= 0 || r->s_n >= r->S) {
                 if (crd_wait(r, 1, tcp_fd, timeout_ms) < 0)
@@ -1050,7 +1198,7 @@ ssize_t tsdbc_rdma_writev(tsdbc_rdma *r, const struct iovec *iov, int n, int tcp
             put32(slot + 4, k);
             cur_oc -= ctl;
             cur_od -= data;
-            int sig = ++cur_unsig >= r->sig_every || cur_sn + 1 == r->S || r->dev->is_iwarp;
+            int sig = ++cur_unsig >= r->sig_every || cur_sn + 1 == r->S;
             if (sig)
                 cur_unsig = 0;
             uint32_t msg_len = CRD_HDR + k;
@@ -1135,8 +1283,16 @@ ssize_t tsdbc_rdma_read(tsdbc_rdma *r, void *dst, size_t n, int tcp_fd, int time
             }
             r->owed_data++;
         }
-        if (!r->rq_n && got < n && !r->err && full_slot)
-            crd_pump(r, 0);
+        if (!r->rq_n && got < n && !r->err && full_slot) {
+            if (nrx > 0) {
+                crd_repost_batch(r, rx_rep, nrx);
+                nrx = 0;
+            }
+            if (!r->err)
+                crd_maybe_credit(r);
+            if (!r->err)
+                crd_pump(r, 0);
+        }
     }
     if (nrx > 0 && !r->err)
         crd_repost_batch(r, rx_rep, nrx);

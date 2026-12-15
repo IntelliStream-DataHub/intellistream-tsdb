@@ -2124,6 +2124,8 @@ struct conn {
     struct plr_cm_token *up_cm_tok;  /* acceptor's pending auth token on cm_lis */
     uint8_t up_cm_pd[PLR_CM_PD_LEN]; /* dialer's private_data for rdma_connect */
     int up_cm_mode;                  /* 1: current upgrade attempt uses rdma_cm (Option C) */
+    uint16_t up_data_slots, up_send_slots; /* resolved per-kind slot counts advertised in CM OFFER/ACCEPT */
+    uint32_t up_res_slots;                 /* CM: slots reserved in up_pool until plr_conn_new_cm_sized or up_cleanup */
     struct buf up_wb, up_rb;
     uint64_t up_nonce, up_self_seq, up_peer_seq, up_deadline, up_ready_at;
     uint64_t rdma_settled_ns, next_reoffer_ns;
@@ -2386,6 +2388,10 @@ static void up_cleanup(struct conn *c)
         plr_conn_free(c->up_conn);
         c->up_conn = NULL;
     }
+    if (c->up_res_slots && c->up_pool) {
+        plr_pool_unreserve_slots(c->up_pool, c->up_res_slots);
+        c->up_res_slots = 0;
+    }
     c->up_pool = NULL;
     c->up_cm_mode = 0;
     tsdb_wipe(c->up_cm_pd, sizeof c->up_cm_pd);
@@ -2506,6 +2512,23 @@ static void up_dial_abort(struct conn *c, int fb_reason, int send_abort)
     conn_settle(c, 0);
 }
 
+static uint32_t up_kind_slots_cm_reserve(const struct conn *c, struct plr_pool *pool, uint16_t *ds, uint16_t *ss)
+{
+    uint16_t d = (c->l->kind >= 0 && c->l->kind < PL_NKINDS) ? c->rcfg.data_slots[c->l->kind] : 0;
+    uint16_t s = (c->l->kind >= 0 && c->l->kind < PL_NKINDS) ? c->rcfg.send_slots[c->l->kind] : 0;
+    uint16_t rk = 0;
+    uint32_t res = plr_pool_reserve_slots(pool, d, 0, s, &d, &rk, &s);
+    *ds = d;
+    *ss = s;
+    return res;
+}
+
+static void up_kind_slots(const struct conn *c, uint16_t *ds, uint16_t *ss)
+{
+    *ds = (c->l->kind >= 0 && c->l->kind < PL_NKINDS) ? c->rcfg.data_slots[c->l->kind] : 0;
+    *ss = (c->l->kind >= 0 && c->l->kind < PL_NKINDS) ? c->rcfg.send_slots[c->l->kind] : 0;
+}
+
 static void up_dial_start_offer(struct conn *c, int initial)
 {
     char err[256] = "no RDMA pool";
@@ -2515,26 +2538,38 @@ static void up_dial_start_offer(struct conn *c, int initial)
     struct plr_ep ep;
     if (c->rcfg.cm) {
         struct plr_pool *pool = NULL;
-        for (int i = 0; i < np && !pool; i++) {
+        uint16_t ds = 0, ss = 0;
+        uint32_t res = 0;
+        for (int i = 0; i < np && !res; i++) {
             int idx = (start + i) % np;
             if (c->rcfg.pools[idx]) {
-                pool = c->rcfg.pools[idx];
-                c->l->rdma_pool_idx = idx;
+                res = up_kind_slots_cm_reserve(c, c->rcfg.pools[idx], &ds, &ss);
+                if (res) {
+                    pool = c->rcfg.pools[idx];
+                    c->l->rdma_pool_idx = idx;
+                }
             }
         }
         if (!pool || !c->rcfg.cm_ops) {
+            if (pool && res)
+                plr_pool_unreserve_slots(pool, res);
             up_dial_abort(c, !c->rcfg.cm_ops ? PL_RDMA_FB_NOT_BUILT : PL_RDMA_FB_POOL, initial && c->keys.try_rdma);
             return;
         }
-        plr_pool_ep(pool, PLR_EP_F_CM, &ep);
+        c->up_data_slots = ds;
+        c->up_send_slots = ss;
+        c->up_res_slots = res;
+        plr_pool_ep_sized(pool, PLR_EP_F_CM, ds, 0, ss, &ep);
         c->up_pool = pool;
         c->up_cm_mode = 1;
     } else {
         struct plr_conn *conn = NULL;
+        uint16_t ds = 0, ss = 0;
+        up_kind_slots(c, &ds, &ss);
         for (int i = 0; i < np && !conn; i++) {
             int idx = (start + i) % np;
             if (c->rcfg.pools[idx]) {
-                conn = plr_conn_new(c->rcfg.pools[idx], err, sizeof err);
+                conn = plr_conn_new_sized(c->rcfg.pools[idx], ds, 0, ss, err, sizeof err);
                 if (conn)
                     c->l->rdma_pool_idx = idx;
             }
@@ -2687,31 +2722,41 @@ static int up_handle_offer(struct conn *c, const struct pl_msg *m)
                 if (af_mismatch) {
                     decl = PL_RDMA_DECL_SUBNET;
                 } else {
-                    uint64_t offer_seq = c->rd->seq - 1;
-                    uint8_t want_tag[32];
-                    up_rdma_cm_mac(c->keys.rdma_key, offer_seq, m->a, want_tag);
-                    struct plr_cm_token *tok = plr_cm_expect(c->rcfg.cm_lis, m->a, want_tag, cm_wake_cb, c->l);
-                    tsdb_wipe(want_tag, sizeof want_tag);
-                    if (!tok) {
-                        decl = PL_RDMA_DECL_QP;
+                    uint16_t ds = 0, ss = 0;
+                    uint32_t res = up_kind_slots_cm_reserve(c, pool, &ds, &ss);
+                    if (!res) {
+                        decl = PL_RDMA_DECL_POOL;
                     } else {
-                        struct plr_ep my_ep;
-                        plr_pool_ep(pool, PLR_EP_F_CM, &my_ep);
-                        uint8_t acc_bytes[PLR_EP_LEN + PLR_CM_ADDR_LEN];
-                        plr_ep_encode(&my_ep, acc_bytes);
-                        plr_cm_addr_encode(&my_addr, acc_bytes + PLR_EP_LEN);
-                        c->up_cm_tok = tok;
-                        c->up_pool = pool;
-                        c->up_peer_ep = peer_ep;
-                        c->up_peer_seq = offer_seq;
-                        c->up_nonce = m->a;
-                        c->up_self_seq = c->seq_out; /* seq of RDMA_ACCEPT */
-                        c->up_cm_mode = 1;
-                        send_ctl_now(c, PLT_RDMA_ACCEPT, acc_bytes, sizeof acc_bytes);
-                        uint64_t atmo = (uint64_t)(c->rcfg.accept_timeout_ms ? c->rcfg.accept_timeout_ms : 4000u) * MS;
-                        c->up_deadline = now_ns() + atmo;
-                        c->up_state = UP_A_WAIT_CM;
-                        return 0;
+                        uint64_t offer_seq = c->rd->seq - 1;
+                        uint8_t want_tag[32];
+                        up_rdma_cm_mac(c->keys.rdma_key, offer_seq, m->a, want_tag);
+                        struct plr_cm_token *tok = plr_cm_expect(c->rcfg.cm_lis, m->a, want_tag, cm_wake_cb, c->l);
+                        tsdb_wipe(want_tag, sizeof want_tag);
+                        if (!tok) {
+                            plr_pool_unreserve_slots(pool, res);
+                            decl = PL_RDMA_DECL_QP;
+                        } else {
+                            struct plr_ep my_ep;
+                            c->up_data_slots = ds;
+                            c->up_send_slots = ss;
+                            c->up_res_slots = res;
+                            plr_pool_ep_sized(pool, PLR_EP_F_CM, ds, 0, ss, &my_ep);
+                            uint8_t acc_bytes[PLR_EP_LEN + PLR_CM_ADDR_LEN];
+                            plr_ep_encode(&my_ep, acc_bytes);
+                            plr_cm_addr_encode(&my_addr, acc_bytes + PLR_EP_LEN);
+                            c->up_cm_tok = tok;
+                            c->up_pool = pool;
+                            c->up_peer_ep = peer_ep;
+                            c->up_peer_seq = offer_seq;
+                            c->up_nonce = m->a;
+                            c->up_self_seq = c->seq_out; /* seq of RDMA_ACCEPT */
+                            c->up_cm_mode = 1;
+                            send_ctl_now(c, PLT_RDMA_ACCEPT, acc_bytes, sizeof acc_bytes);
+                            uint64_t atmo = (uint64_t)(c->rcfg.accept_timeout_ms ? c->rcfg.accept_timeout_ms : 4000u) * MS;
+                            c->up_deadline = now_ns() + atmo;
+                            c->up_state = UP_A_WAIT_CM;
+                            return 0;
+                        }
                     }
                 }
             }
@@ -2719,7 +2764,9 @@ static int up_handle_offer(struct conn *c, const struct pl_msg *m)
             decl = PL_RDMA_DECL_OFF;
         } else {
             char err[256];
-            struct plr_conn *conn = plr_conn_new(pool, err, sizeof err);
+            uint16_t ds = 0, ss = 0;
+            up_kind_slots(c, &ds, &ss);
+            struct plr_conn *conn = plr_conn_new_sized(pool, ds, 0, ss, err, sizeof err);
             if (!conn) {
                 fprintf(stderr, "peerlink: rdma: accept: %s\n", err);
                 decl = PL_RDMA_DECL_POOL;
@@ -2906,16 +2953,22 @@ static void up_step_cm(struct conn *c)
                 continue;
             }
             if (ev == PLR_CM_EV_ROUTE_RESOLVED && c->up_cm_id && !c->up_conn) {
-                c->up_conn = plr_conn_new_cm(c->up_pool, c->rcfg.cm_ops, c->up_cm_id, &c->up_peer_ep, c->rcfg.poll_us,
-                                             err, sizeof err);
+                c->up_conn = plr_conn_new_cm_sized(c->up_pool, c->rcfg.cm_ops, c->up_cm_id, &c->up_peer_ep,
+                                                   c->rcfg.poll_us, c->up_data_slots, 0, c->up_send_slots,
+                                                   &c->up_res_slots, err, sizeof err);
                 if (!c->up_conn && errno == EXDEV && c->rcfg.npools > 1) {
                     /* Multi-HCA Ethernet: route resolved to another pool's device; try the remaining pools. */
+                    if (c->up_res_slots && c->up_pool) {
+                        plr_pool_unreserve_slots(c->up_pool, c->up_res_slots);
+                        c->up_res_slots = 0;
+                    }
                     for (int i = 0; i < c->rcfg.npools && !c->up_conn; i++) {
                         struct plr_pool *alt = c->rcfg.pools[i];
                         if (!alt || alt == c->up_pool)
                             continue;
-                        c->up_conn = plr_conn_new_cm(alt, c->rcfg.cm_ops, c->up_cm_id, &c->up_peer_ep, c->rcfg.poll_us,
-                                                     err, sizeof err);
+                        c->up_conn = plr_conn_new_cm_sized(alt, c->rcfg.cm_ops, c->up_cm_id, &c->up_peer_ep,
+                                                           c->rcfg.poll_us, c->up_data_slots, 0, c->up_send_slots,
+                                                           NULL, err, sizeof err);
                         if (c->up_conn) {
                             c->up_pool = alt;
                             c->l->rdma_pool_idx = i;
@@ -3551,18 +3604,29 @@ static void conn_run(struct plink *l, struct pl_transport *t, struct keys *keys,
             if (cid) {
                 c.up_cm_tok = NULL;
                 char err[256];
-                c.up_conn = plr_conn_new_cm(c.up_pool, c.rcfg.cm_ops, cid, &c.up_peer_ep, c.rcfg.poll_us, err, sizeof err);
+                c.up_conn = plr_conn_new_cm_sized(c.up_pool, c.rcfg.cm_ops, cid, &c.up_peer_ep, c.rcfg.poll_us,
+                                                  c.up_data_slots, 0, c.up_send_slots, &c.up_res_slots, err,
+                                                  sizeof err);
                 if (!c.up_conn && errno == EXDEV && c.rcfg.npools > 1) {
+                    if (c.up_res_slots && c.up_pool) {
+                        plr_pool_unreserve_slots(c.up_pool, c.up_res_slots);
+                        c.up_res_slots = 0;
+                    }
                     for (int i = 0; i < c.rcfg.npools && !c.up_conn; i++) {
                         struct plr_pool *alt = c.rcfg.pools[i];
                         if (!alt || alt == c.up_pool)
                             continue;
-                        c.up_conn = plr_conn_new_cm(alt, c.rcfg.cm_ops, cid, &c.up_peer_ep, c.rcfg.poll_us, err, sizeof err);
+                        c.up_conn = plr_conn_new_cm_sized(alt, c.rcfg.cm_ops, cid, &c.up_peer_ep, c.rcfg.poll_us,
+                                                          c.up_data_slots, 0, c.up_send_slots, NULL, err, sizeof err);
                         if (c.up_conn)
                             c.up_pool = alt;
                     }
                 }
                 if (!c.up_conn) {
+                    if (c.up_res_slots && c.up_pool) {
+                        plr_pool_unreserve_slots(c.up_pool, c.up_res_slots);
+                        c.up_res_slots = 0;
+                    }
                     fprintf(stderr, "peerlink: rdma-cm: accept: %s\n", err);
                     c.rcfg.cm_ops->reject(cid);
                 } else if (plr_conn_cm_accept(c.up_conn, err, sizeof err) != 0) {

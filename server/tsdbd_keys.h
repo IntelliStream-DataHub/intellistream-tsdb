@@ -170,6 +170,9 @@ static const struct cfg_key tsdbd_keys[] = {
          "InfiniBand port."),
     CK_Z("client.rdma.pool_mb", "client-rdma-pool-mb", "MB", "256",
          "Registered RDMA pool memory per device for client connections (default 256 MiB; needs LimitMEMLOCK)."),
+    CK_I("client.rdma.poll_us", "client-rdma-poll-us", "50",
+         "Microseconds to adaptively busy-poll active client RDMA completion queues after an event before arming "
+         "interrupts and sleeping (0 disables; 0 to 10000)."),
     CK_E("cluster.forward", "forward", "on|off", "on",
          "Whether a request for a volume another member leads is forwarded there (on) or answered MOVED to it (off)."),
     CK_D("cluster.fwd.wait", "fwd-wait-ms", "ms", "2s",

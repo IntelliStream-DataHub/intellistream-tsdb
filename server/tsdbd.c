@@ -141,6 +141,14 @@
 #include "peerlink.h" /* --peer-check, --peer-rdma, --peer-allow-ipoib */
 #include "plrdma.h"
 _Static_assert(METRICS_RDMA_FB_MAX == PL_RDMA_FB_MAX, "metrics RDMA fallback table matches peerlink.h");
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+static inline void tsdbd_cpu_relax(void) { _mm_pause(); }
+#elif defined(__aarch64__)
+static inline void tsdbd_cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
+#else
+static inline void tsdbd_cpu_relax(void) {}
+#endif
 #include "fwdreq.h"
 #include "cvol.h"
 #include "repld.h"
@@ -383,7 +391,9 @@ typedef struct conn {
     bool anchor_poll_armed; /* io_uring: EV_ANCHOR POLL_ADD is in flight on c->fd */
     bool rdma_in_step;      /* rdma_step runs on it: a close inside it only marks the connection dead */
     bool rdma_in_ready;     /* queued in rdma_ready_head for another drain turn */
+    bool rdma_in_dirty;     /* queued in rdma_dirty_head for busy-poll / deferred CQ arming */
     struct conn *rdma_ready_next;
+    struct conn *rdma_dirty_next;
     struct plr_conn *rdma;
     struct pl_transport *rdma_tr;
     int rdma_fd;
@@ -419,7 +429,9 @@ typedef struct conn {
     auth_conn auth;       /* the worker running this connection's request (one at a time) */
     struct plr_conn *pending_rdma; /* created by worker in TSDB_OP_RDMA_UPGRADE, activated by main loop after TCP reply */
     uint8_t pending_rdma_token[TSDB_RDMA_TOKEN_LEN];
-    union { atomic_bool no_direct_send; uint64_t no_direct_send_word_; }; /* once RDMA_UPGRADE succeeds, workers never send directly on c->fd */
+    struct pl_transport *rdma_direct_tr; /* set under c->lock once rdma_ready: worker out_send writes directly to RDMA */
+    union { atomic_bool rdma_upgraded; uint64_t rdma_upgraded_word_; }; /* TSDB_OP_RDMA_UPGRADE succeeded */
+    union { atomic_bool no_direct_send; uint64_t no_direct_send_word_; }; /* TLS, or RDMA_UPGRADE reply/probe in flight */
     bool tn_conn_on;            /* counted in tn_conn_open() when request observer is active */
     uint16_t tn_conn_slot;
     _Atomic int64_t query_deadline_ms; /* monotonic ms deadline for active query, 0 = none */
@@ -505,6 +517,10 @@ static struct plr_pool *client_rdma_pools[PL_RDMA_POOLS_MAX];
 static int client_rdma_npools;
 static conn *rdma_ready_head, *rdma_ready_tail;
 static size_t nrdma_ready;
+static conn *rdma_dirty_head, *rdma_dirty_tail;
+static size_t nrdma_dirty;
+static bool rdma_active_round;
+static uint32_t crdma_poll_us = 50;
 static conn *conns;
 static size_t nconns, max_conns = 10000;
 
@@ -1398,14 +1414,22 @@ static void out_wait(conn *c)
  * workers, and a reply sent whole needs no wakeup of the main thread. What a non-blocking send leaves (a full socket
  * buffer, an error) goes to the main thread as before, which sends it or closes the connection. Returns whether the
  * main thread must be told of output. */
-static bool out_send(conn *c)
+static bool out_send(conn *c, struct pl_transport *rdma_tr)
 {
     /* While tx_worker is set nobody else reads or changes `out`: the main thread leaves it alone (submit_send), and
      * only this worker appends to it. So the send, and moving what it left to the front (up to OUT_CAP + OUT_PIECE),
-     * need no lock; the main thread, which takes the lock for every note it handles, never waits for them. */
+     * need no lock; the main thread, which takes the lock for every note it handles, never waits for them.
+     * On client RDMA connections (rdma_tr != NULL), plr_conn_enable_mt() serializes QP/CQ access per connection so
+     * workers write directly to the RDMA ring without bouncing through wake_fd and the single event loop thread. */
     size_t done = 0, len = c->out.len;
     while (done < len) {
-        ssize_t n = send(c->fd, c->out.p + done, len - done, MSG_NOSIGNAL | MSG_DONTWAIT);
+        ssize_t n;
+        if (rdma_tr) {
+            struct iovec iv = {c->out.p + done, len - done};
+            n = rdma_tr->ops->writev(rdma_tr, &iv, 1);
+        } else {
+            n = send(c->fd, c->out.p + done, len - done, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
         if (n > 0)
             done += (size_t)n;
         else if (n < 0 && errno == EINTR)
@@ -1496,6 +1520,7 @@ static bool out_put(conn *c, const struct iovec *iov, int n)
             ok = false;
         }
         bool wake = false, direct = false;
+        struct pl_transport *direct_rdma = NULL;
         if (ok) {
             for (size_t left = total; left;) {
                 size_t take = iov[i].iov_len - at < left ? iov[i].iov_len - at : left;
@@ -1518,6 +1543,7 @@ static bool out_put(conn *c, const struct iovec *iov, int n)
             }
             if (direct) {
                 c->tx_worker = true;
+                direct_rdma = c->rdma_direct_tr;
             } else {
                 atomic_store_explicit(&c->out_pending, true, memory_order_release);
                 wake = !c->notified;
@@ -1526,7 +1552,7 @@ static bool out_put(conn *c, const struct iovec *iov, int n)
         }
         pthread_mutex_unlock(&c->lock);
         if (direct)
-            wake = out_send(c);
+            wake = out_send(c, direct_rdma);
         if (wake)
             notify(c, false);
         if (!ok) {
@@ -4979,6 +5005,7 @@ static void handle_op(req *r)
     case TSDB_OP_STATUS: handle_status(r); return;
     case TSDB_OP_RDMA_UPGRADE: {
         if (c->fwdo || c->fd < 0 || client_rdma_npools <= 0 || len != TSDB_RDMA_EP_LEN ||
+            atomic_load_explicit(&c->rdma_upgraded, memory_order_acquire) ||
             atomic_load_explicit(&c->no_direct_send, memory_order_acquire)) {
             rc = TSDB_ERR_INVALID;
             break;
@@ -5020,6 +5047,7 @@ static void handle_op(req *r)
         if (!closing) {
             c->pending_rdma = rconn;
             memcpy(c->pending_rdma_token, rep + TSDB_RDMA_EP_LEN, TSDB_RDMA_TOKEN_LEN);
+            atomic_store_explicit(&c->rdma_upgraded, true, memory_order_release);
             atomic_store_explicit(&c->no_direct_send, true, memory_order_release);
         }
         pthread_mutex_unlock(&c->lock);
@@ -7049,10 +7077,22 @@ static bool rdma_arm_anchor(conn *c)
     return true;
 }
 
-static void rdma_rearm(conn *c)
+static void rdma_queue_dirty(conn *c)
 {
-    if (c->closed || c->dead || !c->rdma_active || !c->rdma)
+    if (c->rdma_in_dirty || c->closed || c->dead || !c->rdma_active)
         return;
+    c->rdma_in_dirty = true;
+    c->rdma_dirty_next = NULL;
+    if (rdma_dirty_tail)
+        rdma_dirty_tail->rdma_dirty_next = c;
+    else
+        rdma_dirty_head = c;
+    rdma_dirty_tail = c;
+    nrdma_dirty++;
+}
+
+static int rdma_want(const conn *c)
+{
     int want = 0;
     if (!c->rdma_ready) {
         if (c->rdma_probe_len < TSDB_RDMA_PROBE_LEN)
@@ -7065,28 +7105,136 @@ static void rdma_rearm(conn *c)
         if (c->send_inflight)
             want |= PL_TR_OUT;
     }
-    int ready = plr_conn_arm(c->rdma, want);
-    if (ready < 0) {
-        conn_close(c);
-        return;
-    }
-    if (ready != 0) {
-        rdma_queue_ready(c);
-        return;
-    }
-#ifndef TSDBD_NO_URING
-    if (io == IO_URING && !c->rdma_poll_armed) {
-        struct io_uring_sqe *sqe = sqe_get();
-        if (!sqe) {
-            sqe_log_exhausted("rdma-poll");
+    return want;
+}
+
+static void rdma_arm_dirty(void)
+{
+    for (size_t n = nrdma_dirty; n > 0 && rdma_dirty_head; n--) {
+        conn *c = rdma_dirty_head;
+        rdma_dirty_head = c->rdma_dirty_next;
+        if (!rdma_dirty_head)
+            rdma_dirty_tail = NULL;
+        nrdma_dirty--;
+        c->rdma_in_dirty = false;
+        if (c->dead) {
+            if (!c->in_ready && !c->rdma_in_ready && !c->rdma_in_step)
+                free(c);
+            continue;
+        }
+        if (c->closed || !c->rdma_active || !c->rdma || c->rdma_in_ready)
+            continue;
+        int ready = plr_conn_arm_try(c->rdma, rdma_want(c));
+        if (ready == -2) {
+            /* Worker currently holds QP lock for direct TX: defer arming without blocking the event loop. */
+            rdma_queue_ready(c);
+            continue;
+        }
+        if (ready < 0) {
             conn_close(c);
+            continue;
+        }
+        if (ready != 0) {
+            rdma_queue_ready(c);
+            continue;
+        }
+#ifndef TSDBD_NO_URING
+        if (io == IO_URING && !c->rdma_poll_armed) {
+            struct io_uring_sqe *sqe = sqe_get();
+            if (!sqe) {
+                sqe_log_exhausted("rdma-poll");
+                conn_close(c);
+                continue;
+            }
+            io_uring_prep_poll_add(sqe, c->rdma_fd, POLLIN);
+            io_uring_sqe_set_data(sqe, &c->rdma_ev);
+            c->rdma_poll_armed = true;
+        }
+#endif
+    }
+}
+
+static void take_notes(void);
+
+#ifndef TSDBD_NO_URING
+/* True if io_uring has ready CQEs or deferred kernel task work (the ring is created with IORING_SETUP_TASKRUN_FLAG
+ * alongside IORING_SETUP_DEFER_TASKRUN so the kernel sets IORING_SQ_TASKRUN in sq.kflags whenever TCP/tick/wake
+ * completions are ready to be flushed on the next io_uring_enter). */
+static bool uring_has_pending(void)
+{
+    if (io_uring_cq_ready(&ring) > 0)
+        return true;
+#ifdef IORING_SQ_TASKRUN
+    if (ring.sq.kflags && (IO_URING_READ_ONCE(*ring.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)))
+        return true;
+#endif
+    return false;
+}
+#endif
+
+/* Bounded adaptive busy-poll over recently active (dirty) client RDMA connections and note_stack before arming
+ * CQ interrupts and sleeping. Exits immediately on any RDMA CQE, worker note, new connection, io_uring CQE/taskrun,
+ * or epoll readiness so TCP clients and ticks are not delayed. Only entered after an RDMA-active round (0% idle CPU). */
+static void rdma_busy_poll(void)
+{
+    int64_t until = now_ns() + (int64_t)crdma_poll_us * 1000;
+    unsigned spins = 0;
+    while (!stopping && rdma_dirty_head) {
+        if (atomic_load_explicit(&new_conns.has_fds, memory_order_relaxed)) {
+            take_notes();
             return;
         }
-        io_uring_prep_poll_add(sqe, c->rdma_fd, POLLIN);
-        io_uring_sqe_set_data(sqe, &c->rdma_ev);
-        c->rdma_poll_armed = true;
-    }
+        if (atomic_load_explicit(&note_stack.top, memory_order_relaxed)) {
+            take_notes();
+            if (rdma_ready_head || ready_head)
+                return;
+#ifndef TSDBD_NO_URING
+            if (io == IO_URING && io_uring_sq_ready(&ring) > 0)
+                return;
 #endif
+        }
+#ifndef TSDBD_NO_URING
+        if (io == IO_URING && uring_has_pending())
+            return;
+#endif
+        bool any_live = false;
+        for (conn *c = rdma_dirty_head; c; c = c->rdma_dirty_next) {
+            if (c->closed || c->dead || !c->rdma_active || !c->rdma)
+                continue;
+            any_live = true;
+            int r = plr_conn_poll_try(c->rdma, rdma_want(c));
+            if (r < 0)
+                conn_close(c);
+            else if (r != 0)
+                rdma_queue_ready(c);
+        }
+        if (!any_live || rdma_ready_head)
+            return;
+        spins++;
+        if (nrdma_dirty >= 16 || (spins & 15u) == 0) {
+            if (io == IO_EPOLL) {
+                struct pollfd pf = {.fd = epfd, .events = POLLIN};
+                if (poll(&pf, 1, 0) > 0)
+                    return; /* TCP socket, tick_fd, wake_fd, or armed RDMA CQ event is ready */
+            }
+            if (now_ns() >= until)
+                return;
+        }
+        tsdbd_cpu_relax();
+    }
+}
+
+static void rdma_step_check_more(conn *c)
+{
+    if (c->closed || c->dead || !c->rdma_active || !c->rdma)
+        return;
+    int r = plr_conn_poll_try(c->rdma, rdma_want(c));
+    if (r < 0)
+        conn_close(c);
+    else if (r != 0)
+        rdma_queue_ready(c);
+    else
+        rdma_queue_dirty(c);
 }
 
 static int submit_recv(conn *c);
@@ -7096,6 +7244,7 @@ static void rdma_step(conn *c)
 {
     if (c->closed || c->dead || !c->rdma_active || !c->rdma_tr)
         return;
+    rdma_active_round = true;
     if (!c->rdma_ready) {
         while (c->rdma_probe_len < TSDB_RDMA_PROBE_LEN) {
             ssize_t r = c->rdma_tr->ops->read(c->rdma_tr, c->rdma_probe + c->rdma_probe_len,
@@ -7133,6 +7282,10 @@ static void rdma_step(conn *c)
                 c->rdma_ready_off += (uint8_t)w;
                 if (c->rdma_ready_off == TSDB_RDMA_PROBE_LEN) {
                     c->rdma_ready = true;
+                    pthread_mutex_lock(&c->lock);
+                    c->rdma_direct_tr = c->rdma_tr;
+                    atomic_store_explicit(&c->no_direct_send, false, memory_order_release);
+                    pthread_mutex_unlock(&c->lock);
                     int sr = submit_recv(c);
                     if (sr == 0) {
                         conn_close(c);
@@ -7151,7 +7304,7 @@ static void rdma_step(conn *c)
             }
         }
         if (!c->rdma_ready) {
-            rdma_rearm(c);
+            rdma_step_check_more(c);
             return;
         }
     }
@@ -7190,7 +7343,7 @@ static void rdma_step(conn *c)
         on_send(c, w < 0 ? -errno : -EPIPE);
         break;
     }
-    rdma_rearm(c);
+    rdma_step_check_more(c);
 }
 
 /* rdma_step with the connection pinned: a close inside it (a bad frame, a queue pair error, the last send drained)
@@ -7200,7 +7353,7 @@ static void rdma_run(conn *c)
     c->rdma_in_step = true;
     rdma_step(c);
     c->rdma_in_step = false;
-    if (c->dead && !c->in_ready && !c->rdma_in_ready)
+    if (c->dead && !c->in_ready && !c->rdma_in_ready && !c->rdma_in_dirty)
         free(c);
 }
 
@@ -7214,7 +7367,7 @@ static void rdma_drain_ready(void)
         nrdma_ready--;
         c->rdma_in_ready = false;
         if (c->dead) {
-            if (!c->in_ready)
+            if (!c->in_ready && !c->rdma_in_dirty && !c->rdma_in_step)
                 free(c);
             continue;
         }
@@ -7253,6 +7406,7 @@ static bool rdma_activate(conn *c, struct plr_conn *pr)
         }
         fd_conn[rfd] = c;
     }
+    plr_conn_enable_mt(pr);
     c->rdma = pr;
     c->rdma_tr = plr_conn_transport(pr, NULL);
     c->rdma_fd = rfd;
@@ -7265,6 +7419,7 @@ static bool rdma_activate(conn *c, struct plr_conn *pr)
     atomic_store_explicit(&c->recv_armed, false, memory_order_release);
     if (!rdma_arm_anchor(c))
         return false;
+    rdma_active_round = true;
     rdma_queue_ready(c);
     return true;
 }
@@ -7625,7 +7780,7 @@ static void conn_free(conn *c)
     auth_conn_free(&c->auth); /* no lock: the event loop never waits for auth_mu */
     pthread_mutex_destroy(&c->lock);
     pthread_cond_destroy(&c->cv);
-    if (c->in_ready || c->rdma_in_ready || c->rdma_in_step)
+    if (c->in_ready || c->rdma_in_ready || c->rdma_in_dirty || c->rdma_in_step)
         c->dead = true;
     else
         free(c);
@@ -8324,8 +8479,12 @@ static void take_notes(void)
             if (pr > 0)
                 park(c, true);
         }
+        if (c->rdma_active) {
+            rdma_active_round = true;
+            rdma_queue_dirty(c);
+        }
         if (done && c->rdma_hold && c->run_op == TSDB_OP_RDMA_UPGRADE &&
-            !atomic_load_explicit(&c->no_direct_send, memory_order_acquire)) {
+            !atomic_load_explicit(&c->rdma_upgraded, memory_order_acquire)) {
             c->rdma_hold = false; /* upgrade refused: parse any pipelined TCP frames behind it */
             int pr = c->eof ? 0 : parse(c);
             if (pr < 0) {
@@ -8457,6 +8616,7 @@ static void uring_loop(void)
             case EV_RDMA: {
                 conn *rc_c = e->c;
                 rc_c->rdma_poll_armed = false;
+                rdma_active_round = true;
                 if (rc_c->closed || !rc_c->rdma_active) {
                     conn_close(rc_c);
                 } else if (plr_conn_take_events(rc_c->rdma) < 0) {
@@ -8502,6 +8662,15 @@ static void uring_loop(void)
             on_tick();
         notes_pending();
         rdma_drain_ready();
+        if (!stopping && rdma_dirty_head) {
+            if (uring_defer_n == 0 && !rdma_ready_head && !uring_has_pending() &&
+                io_uring_sq_ready(&ring) == 0 && crdma_poll_us > 0 && rdma_active_round)
+                rdma_busy_poll();
+            if (rdma_dirty_head)
+                rdma_arm_dirty();
+            if (!rdma_ready_head && uring_defer_n == 0 && !uring_has_pending())
+                rdma_active_round = false;
+        }
     }
     free(uring_defer);
     uring_defer = NULL;
@@ -8564,7 +8733,7 @@ static void ep_round(void)
         }
         c->in_ready = false;
         if (c->dead) {
-            if (!c->rdma_in_ready)
+            if (!c->rdma_in_ready && !c->rdma_in_dirty && !c->rdma_in_step)
                 free(c);
         } else
             ep_want(c);
@@ -8599,6 +8768,7 @@ static void ep_loop(void)
             if (!c)
                 continue;
             if (c->rdma_active && fd == c->rdma_fd) {
+                rdma_active_round = true;
                 if (plr_conn_take_events(c->rdma) < 0)
                     conn_close(c);
                 else
@@ -8636,6 +8806,14 @@ static void ep_loop(void)
             on_tick();
         notes_pending();
         rdma_drain_ready();
+        if (!stopping && rdma_dirty_head) {
+            if (!ready_head && !rdma_ready_head && crdma_poll_us > 0 && rdma_active_round)
+                rdma_busy_poll();
+            if (rdma_dirty_head)
+                rdma_arm_dirty();
+            if (!rdma_ready_head && !ready_head)
+                rdma_active_round = false;
+        }
     }
 }
 
@@ -9475,6 +9653,7 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                                    {"client-rdma", required_argument, 0, 0x131},
                                    {"client-rdma-device", required_argument, 0, 0x132},
                                    {"client-rdma-pool-mb", required_argument, 0, 0x133},
+                                   {"client-rdma-poll-us", required_argument, 0, 0x135},
                                    {"disk", required_argument, 0, 0x129},
                                    {"role", required_argument, 0, 0x12a},
                                    {"allow-shared-device", no_argument, 0, 0x12b},
@@ -9873,6 +10052,9 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
             break;
         case 0x133:
             crdma_pool_mb = (uint64_t)num_arg("client-rdma-pool-mb", optarg, 1, 16384);
+            break;
+        case 0x135:
+            crdma_poll_us = (uint32_t)num_arg("client-rdma-poll-us", optarg, 0, 10000);
             break;
         case 0x129: {
             if (ndisks >= DISKS_MAX) {
@@ -10846,8 +11028,17 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         io = IO_EPOLL;
 #else
         if (io != IO_EPOLL) {
-            struct io_uring_params params = {.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN};
+            struct io_uring_params params = {
+                .flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN
+#ifdef IORING_SETUP_TASKRUN_FLAG
+                         | IORING_SETUP_TASKRUN_FLAG
+#endif
+            };
             if ((rc = io_uring_queue_init_params(4096, &ring, &params)) < 0) {
+                params = (struct io_uring_params){.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN};
+                rc = io_uring_queue_init_params(4096, &ring, &params);
+            }
+            if (rc < 0) {
                 params = (struct io_uring_params){0}; /* older kernels */
                 rc = io_uring_queue_init_params(4096, &ring, &params);
             }
@@ -11052,6 +11243,8 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                         pc.ctl_slots = 4;
                         pc.send_slots = 16;
                     }
+                    if (rdma_pool_mb >= 64)
+                        pc.min_conns = 56; /* 8-node cluster (7 peers x 8 kinds): never starve latency links */
 #ifdef TSDB_TEST_HOOKS
                     if (apply_plrdma_test(&pc, 1) != 0) {
                         for (int j = 0; j < rdma_npools; j++)
@@ -11075,7 +11268,39 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 }
                 if (rcfg.npools == 0) {
                     fprintf(stderr, "tsdbd: no RDMA pool opened; data links stay on TCP\n");
-                } else if (rdma_cm) {
+                } else {
+                    int have_test_slots = 0;
+#ifdef TSDB_TEST_HOOKS
+                    for (const char *tp = getenv("TSDB_PLRDMA_TEST"); tp && *tp;) {
+                        const char *cm = strchr(tp, ',');
+                        size_t tl = cm ? (size_t)(cm - tp) : strlen(tp);
+                        if ((tl > 5 && !strncmp(tp, "slot=", 5)) || (tl > 5 && !strncmp(tp, "data=", 5)) ||
+                            (tl > 4 && !strncmp(tp, "ctl=", 4)) || (tl > 5 && !strncmp(tp, "send=", 5)) ||
+                            (tl > 11 && !strncmp(tp, "data_slots=", 11)) ||
+                            (tl > 10 && !strncmp(tp, "ctl_slots=", 10)) ||
+                            (tl > 11 && !strncmp(tp, "send_slots=", 11))) {
+                            have_test_slots = 1;
+                            break;
+                        }
+                        if (!cm)
+                            break;
+                        tp = cm + 1;
+                    }
+#endif
+                    if (!have_test_slots && rdma_pool_mb >= 64 && rdma_pool_mb < 256) {
+                        /* Larger credit windows for bulk/streaming kinds (24+4+24: 768 KiB at 32 KiB slots for
+                         * 64-127 MiB pools, 1.5 MiB at 64 KiB slots for 128-255 MiB pools) while latency/control
+                         * kinds (LOG, FWD, CHUNK, CHUNKR) keep pool defaults (12+4+16 at 32 KiB / 16+4+16 at 64 KiB).
+                         * pc.min_conns=56 (>= 64 MiB) reserves headroom so latency links are never starved on an
+                         * 8-node cluster; pools < 64 MiB keep compact defaults; >= 256 MiB already uses >= 128 KiB. */
+                        static const int bulk_kinds[] = {PL_KIND_BULK, PL_KIND_SNAP, PL_KIND_CHUNKB, PL_KIND_FWDQ};
+                        for (size_t bk = 0; bk < sizeof bulk_kinds / sizeof bulk_kinds[0]; bk++) {
+                            rcfg.data_slots[bulk_kinds[bk]] = 24;
+                            rcfg.send_slots[bulk_kinds[bk]] = 24;
+                        }
+                    }
+                }
+                if (rcfg.npools > 0 && rdma_cm) {
                     struct plr_cm_addr bind = {0};
                     for (int j = 0; j < rdma_npools && !bind.af; j++) {
                         const struct plr_port *pp = plr_pool_port(rdma_pools[j]);
@@ -11456,13 +11681,20 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         conn *c = ready_head;
         ready_head = c->ready_next;
         c->in_ready = false;
-        if (!c->rdma_in_ready)
+        if (!c->rdma_in_ready && !c->rdma_in_dirty)
             free(c);
     }
     while (rdma_ready_head) { /* only dead ones are left */
         conn *c = rdma_ready_head;
         rdma_ready_head = c->rdma_ready_next;
         c->rdma_in_ready = false;
+        if (!c->rdma_in_dirty)
+            free(c);
+    }
+    while (rdma_dirty_head) { /* only dead ones are left */
+        conn *c = rdma_dirty_head;
+        rdma_dirty_head = c->rdma_dirty_next;
+        c->rdma_in_dirty = false;
         free(c);
     }
     free(fd_conn);

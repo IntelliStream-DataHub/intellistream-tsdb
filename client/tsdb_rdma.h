@@ -22,7 +22,8 @@ tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_
 
 /* Transitions the queue pair INIT -> RTR -> RTS using the server's 40-byte endpoint, then performs the 24-byte
  * RDMA_HELLO / RDMA_READY token probe on the QP within timeout_ms (0: 5000 ms).
- * poll_us: busy-poll CQ duration before sleeping in poll() (0: default 25 us). */
+ * poll_us: busy-poll CQ duration before sleeping in poll() (0: default 25 us; < 0: disable; overridden by
+ * TSDBC_RDMA_POLL_US env var, clamped to 0..1000 us). */
 int tsdbc_rdma_connect(tsdbc_rdma *r, const uint8_t peer_ep[TSDB_RDMA_EP_LEN],
                        const uint8_t token[TSDB_RDMA_TOKEN_LEN], int tcp_fd, int poll_us, int timeout_ms,
                        char *err, size_t errlen);

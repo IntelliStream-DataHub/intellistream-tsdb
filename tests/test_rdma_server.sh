@@ -39,15 +39,22 @@ cleanup() {
 trap cleanup EXIT
 
 for io in $IOS; do
-    for mode in upgradebytes badframe unread unreadbig; do
+    for mode in upgradebytes badframe concurrent concurrent0 tcpbusy unread unreadbig; do
         name="$io/$mode"
         d="$dir/$io-$mode"
         mkdir -p "$d"
         n=$CONNS
-        case $mode in unread*) n=1 ;; esac # these wait for the send window, seconds each
-        TSDB_RDMAFAKE="$mode:$n" "$BIN" --no-config --dir "$d/db" --no-auth --io "$io" --port 0 \
+        rmode=$mode
+        poll_us=50
+        case $mode in
+            unread*) n=1 ;; # these wait for the send window, seconds each
+            concurrent) n=8 ;;
+            concurrent0) n=8; rmode=concurrent; poll_us=0 ;; # pure CQ-arm interrupt path + worker-direct TX
+            tcpbusy) n=4 ;; # RDMA clients pausing/resuming while 4 streaming TCP clients saturate the event loop
+        esac
+        TSDB_RDMAFAKE="$rmode:$n" "$BIN" --no-config --dir "$d/db" --no-auth --io "$io" --port 0 \
             --port-file "$d/port" --exit-with-parent="$me" --client-rdma on --client-rdma-pool-mb 4 \
-            --send-timeout 2 > "$d/log" 2>&1 &
+            --client-rdma-poll-us "$poll_us" --send-timeout 2 > "$d/log" 2>&1 &
         pid=$!
         done_line=""
         for ((i = 0; i < 1200; i++)); do

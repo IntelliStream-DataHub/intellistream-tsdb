@@ -82,6 +82,13 @@
  * returns at once, and so on: an idle link exchanges thousands of CREDITs a second. At most 255 (one header byte). */
 #define PLR_CTL_MIN 4
 #define PLR_CTL_MAX 255
+#define PLR_WC_BATCH 64 /* max CQ completions polled in one call (plrdma.c and plrdma_dl.c) */
+#define PLR_INLINE_CAPS_INIT {256u, 128u, 0u}
+
+static inline int plr_should_inline(uint32_t n, uint32_t max_inline_data)
+{
+    return n > 0 && n <= max_inline_data;
+}
 
 struct plr_dev; /* an open device and port with its protection domain (the ops' own) */
 struct plr_qp;  /* one RC queue pair with its CQ and completion channel (the ops' own) */
@@ -172,8 +179,13 @@ struct plr_pool_cfg {
     uint16_t ctl_slots;   /* receive slots of a connection for CREDIT: the peer's control credits (K) */
     uint16_t send_slots;  /* send slots of a connection */
     uint8_t sl, rnr_retry, retry_cnt, timeout; /* the queue pairs' (rnr_retry 0 in tests: no receive is an error) */
+    uint16_t min_conns;   /* minimum default-sized connections the pool reserves headroom for before granting
+                           * larger per-kind windows (0: no reserve beyond fitting the requested connection) */
 };
-#define PLR_POOL_CFG_DEFAULT {NULL, 0, (size_t)64 << 20, 32768u, 12u, 4u, 16u, 0, 3, 7, 14}
+#define PLR_POOL_CFG_DEFAULT                                                                                   \
+    {.dev = NULL, .port = 0, .pool_bytes = (size_t)64 << 20, .slot = 32768u, .data_slots = 12u,                \
+     .ctl_slots = 4u, .send_slots = 16u, .sl = 0, .rnr_retry = 3, .retry_cnt = 7, .timeout = 14,               \
+     .min_conns = 0}
 
 struct plr_pool;
 /* Opens the device, checks RLIMIT_MEMLOCK against pool_bytes (a line naming both, ENOMEM), maps and registers the
@@ -206,6 +218,16 @@ void plr_ep_encode(const struct plr_ep *e, uint8_t out[PLR_EP_LEN]);
 int plr_ep_decode(struct plr_ep *e, const uint8_t *in, size_t n);
 /* Fills `out` with pool's port, slot, credit parameters and `flags` (qpn=0, psn=0; used by rdma_cm OFFER/ACCEPT). */
 void plr_pool_ep(const struct plr_pool *p, uint8_t flags, struct plr_ep *out);
+/* Same, with optional per-connection data/ctl/send slot overrides (0 uses the pool's default). */
+void plr_pool_ep_sized(const struct plr_pool *p, uint8_t flags, uint16_t data_slots, uint16_t ctl_slots,
+                       uint16_t send_slots, struct plr_ep *out);
+/* Atomically resolves and reserves slots for an in-flight CM upgrade before OFFER/ACCEPT is sent, enforcing
+ * cfg.min_conns headroom across concurrent upgrades. Returns the reserved slot count (> 0), or 0 if the pool cannot
+ * hold even a default-sized connection. Caller must pass &reserved to plr_conn_new_cm_sized or call
+ * plr_pool_unreserve_slots on abort/cleanup. */
+uint32_t plr_pool_reserve_slots(struct plr_pool *p, uint16_t req_data, uint16_t req_ctl, uint16_t req_send,
+                                uint16_t *out_data, uint16_t *out_ctl, uint16_t *out_send);
+void plr_pool_unreserve_slots(struct plr_pool *p, uint32_t reserved);
 
 /* 1 if peer's link layer and (for InfiniBand) 8-byte GID subnet prefix match local port, else 0. */
 int plr_port_subnet_match(const struct plr_port *local, const struct plr_ep *peer);
@@ -281,6 +303,10 @@ void plr_cm_cancel(struct plr_cm_listener *lis, struct plr_cm_token *tok);
 struct plr_conn;
 /* A queue pair in INIT with every receive posted, its slots taken from the pool. NULL with a line in err. */
 struct plr_conn *plr_conn_new(struct plr_pool *p, char *err, size_t errlen);
+/* Same, with optional per-connection (data, ctl, send) slot overrides (0 uses pool default); if a larger window does
+ * not fit in the pool's free slots, falls back gracefully to the pool's default slot counts before returning ENOBUFS. */
+struct plr_conn *plr_conn_new_sized(struct plr_pool *p, uint16_t data_slots, uint16_t ctl_slots, uint16_t send_slots,
+                                    char *err, size_t errlen);
 void plr_conn_ep(const struct plr_conn *c, struct plr_ep *out);
 /* RTR and RTS with the peer's numbers. -1 with a line. */
 int plr_conn_start(struct plr_conn *c, const struct plr_ep *peer, char *err, size_t errlen);
@@ -298,6 +324,12 @@ void plr_conn_free(struct plr_conn *c);
  * receives BEFORE connect/accept). Takes ownership of `cm_id` on success; on failure caller destroys/rejects `cm_id`. */
 struct plr_conn *plr_conn_new_cm(struct plr_pool *p, const struct plr_cm_ops *cm_ops, struct plr_cm_id *cm_id,
                                  const struct plr_ep *peer, uint32_t poll_us, char *err, size_t errlen);
+/* Same, with optional per-connection (data, ctl, send) slot overrides (0 uses pool default; exact match with OFFER/ACCEPT)
+ * and optional pointer to slots reserved via plr_pool_reserve_slots (consumed and zeroed atomically on slot take). */
+struct plr_conn *plr_conn_new_cm_sized(struct plr_pool *p, const struct plr_cm_ops *cm_ops, struct plr_cm_id *cm_id,
+                                       const struct plr_ep *peer, uint32_t poll_us, uint16_t data_slots,
+                                       uint16_t ctl_slots, uint16_t send_slots, uint32_t *res_slots, char *err,
+                                       size_t errlen);
 int plr_conn_cm_connect(struct plr_conn *c, const void *pd, uint8_t pd_len, char *err, size_t errlen);
 int plr_conn_cm_accept(struct plr_conn *c, char *err, size_t errlen);
 void plr_conn_cm_established(struct plr_conn *c);
@@ -315,13 +347,22 @@ void plr_conn_stats(const struct pl_transport *t, struct plr_conn_stats *st);
  * anchor once more without waiting (one byte at most): call it only once the link is done with the transport. */
 int plr_conn_peer_closed(struct pl_transport *t);
 /* Direct event-loop helpers for non-peerlink callers (e.g. tsdbd client RDMA connections):
+ * - plr_conn_enable_mt: enables per-connection mutex serialization so a worker thread may call writev concurrently
+ *   with the event-loop thread calling read / take_events / poll_try / arm. Must be called before concurrent access.
  * - plr_conn_fd: returns the non-blocking CQ completion-channel descriptor.
  * - plr_conn_take_events: drains and acknowledges CQ events and pumps completions.
+ * - plr_conn_poll_try: non-blocking CQ pump + credit flush returning ready_mask(want) without arming CQ notifications
+ *   (in mt mode uses trylock and returns 0 if a worker currently holds the connection lock).
  * - plr_conn_arm: pumps completions, sends owed credits, and arms CQ notification only if ready_mask(want) == 0
- *   (then re-pumps once so no completion between drain and arm is lost). Returns ready_mask(want), or -1 on error. */
+ *   (then re-pumps once so no completion between drain and arm is lost; blocking in mt mode, used by tests).
+ * - plr_conn_arm_try: event-loop entry point; same as plr_conn_arm, but in mt mode uses trylock and returns -2
+ *   (without blocking) if a worker currently holds the connection lock so the event loop can defer arming. */
+void plr_conn_enable_mt(struct plr_conn *c);
 int plr_conn_fd(const struct plr_conn *c);
 int plr_conn_take_events(struct plr_conn *c);
+int plr_conn_poll_try(struct plr_conn *c, int want);
 int plr_conn_arm(struct plr_conn *c, int want);
+int plr_conn_arm_try(struct plr_conn *c, int want);
 /* process-wide cumulative counters across all RDMA connections (for Prometheus metrics) */
 struct plr_global_stats {
     uint64_t credit_stalls;
@@ -353,6 +394,7 @@ enum {
                          * meanwhile takes the restart for a queue pair failure */
     PLR_MUT_NOLOOK,     /* plr_conn_peer_closed decides on what the link thread last read of the anchor, no last look */
     PLR_MUT_ERRASEXIT,  /* a completion in error counts as the peer's exit, its anchor neither ended nor spoke */
+    PLR_MUT_NOHEADROOM, /* ignore cfg.min_conns headroom reserve when granting oversize per-kind windows */
 };
 extern int plrdma_mutant;
 extern int plrdma_drain_ms; /* tests: PLR_DRAIN_MS */

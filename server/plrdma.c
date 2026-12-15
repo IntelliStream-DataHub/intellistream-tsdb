@@ -22,6 +22,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+static inline void plr_cpu_relax(void) { _mm_pause(); }
+#elif defined(__aarch64__)
+static inline void plr_cpu_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
+#else
+static inline void plr_cpu_relax(void) {}
+#endif
+
 int plrdma_mutant;
 int plrdma_drain_ms = PLR_DRAIN_MS;
 #ifdef TSDB_TEST_HOOKS
@@ -57,6 +66,7 @@ struct plr_pool {
     uint32_t lkey;
     pthread_mutex_t mu; /* a leaf: the free list and the counters */
     uint32_t *free, nfree, nslots, lost, conns;
+    uint32_t res_slots, res_conns; /* slots/conns reserved by in-flight CM upgrades before plr_conn_new_cm_sized */
     void (*on_free)(void *arg, const void *slot, size_t n);
     void *on_free_arg;
 #ifdef TSDB_TEST_HOOKS
@@ -104,6 +114,8 @@ struct plr_conn {
     struct plr_cm_id *cm_id;
     uint32_t poll_us; /* busy-poll CQ before sleeping (cluster.peer.rdma.poll_us) */
     uint64_t ahead, done_unrep; /* PLR_MUT_WRITTENCQE */
+    pthread_mutex_t mu;         /* serializes RX/TX/poll/arm when mt != 0 (client RDMA worker-direct TX) */
+    int mt, mu_init;
     struct plr_conn_stats st;
 };
 
@@ -453,17 +465,65 @@ void plr_pool_test_on_free(struct plr_pool *p, void (*fn)(void *arg, const void 
     p->on_free_arg = arg;
 }
 
-static int pool_take(struct plr_pool *p, uint32_t *out, uint32_t n)
+static int headroom_allows(const struct plr_pool *p, uint32_t avail, uint32_t used_conns, uint32_t want, uint32_t def)
 {
+    if (avail < want)
+        return 0;
+    if (!p->cfg.min_conns || plrdma_mutant == PLR_MUT_NOHEADROOM)
+        return 1;
+    return (used_conns + 1) + (avail - want) / def >= p->cfg.min_conns;
+}
+
+static int pool_take_sized(struct plr_pool *p, uint32_t *out, uint32_t want, uint32_t def, int *took_def)
+{
+    *took_def = 0;
     pthread_mutex_lock(&p->mu);
-    int ok = p->nfree >= n;
-    if (ok) {
-        for (uint32_t i = 0; i < n; i++)
+    uint32_t avail = p->nfree > p->res_slots ? p->nfree - p->res_slots : 0;
+    uint32_t used_conns = p->conns + p->res_conns;
+    uint32_t take = 0;
+    if (want > def) {
+        if (headroom_allows(p, avail, used_conns, want, def)) {
+            take = want;
+        } else if (avail >= def) {
+            take = def;
+            *took_def = 1;
+        }
+    } else if (avail >= want) {
+        take = want;
+    }
+    if (take) {
+        for (uint32_t i = 0; i < take; i++)
             out[i] = p->free[--p->nfree];
         p->conns++;
     }
     pthread_mutex_unlock(&p->mu);
-    return ok ? 0 : -1;
+    return take ? 0 : -1;
+}
+
+static int pool_take_cm(struct plr_pool *p, uint32_t *out, uint32_t want, uint32_t def, uint32_t *res_slots)
+{
+    uint32_t res = res_slots ? *res_slots : 0;
+    pthread_mutex_lock(&p->mu);
+    uint32_t other_res = res && p->res_slots >= res ? p->res_slots - res : p->res_slots;
+    uint32_t other_conns = res && p->res_conns > 0 ? p->res_conns - 1 : p->res_conns;
+    uint32_t avail = p->nfree > other_res ? p->nfree - other_res : 0;
+    int ok = avail >= want;
+    if (ok && want > def)
+        ok = headroom_allows(p, avail, p->conns + other_conns, want, def);
+    if (!ok) {
+        pthread_mutex_unlock(&p->mu);
+        return -1;
+    }
+    for (uint32_t i = 0; i < want; i++)
+        out[i] = p->free[--p->nfree];
+    p->conns++;
+    if (res && p->res_slots >= res && p->res_conns > 0) {
+        p->res_slots -= res;
+        p->res_conns--;
+        *res_slots = 0;
+    }
+    pthread_mutex_unlock(&p->mu);
+    return 0;
 }
 
 /* the slots of a connection whose queue pair is gone (lost: a drain that did not finish keeps them out for good) */
@@ -527,8 +587,81 @@ bad:
     return -1;
 }
 
-void plr_pool_ep(const struct plr_pool *p, uint8_t flags, struct plr_ep *o)
+static int resolve_conn_slots(const struct plr_pool *p, uint16_t req_d, uint16_t req_k, uint16_t req_s,
+                              uint16_t *out_d, uint16_t *out_k, uint16_t *out_s)
 {
+    uint16_t d = req_d ? req_d : p->cfg.data_slots;
+    uint16_t k = req_k ? req_k : p->cfg.ctl_slots;
+    uint16_t s = req_s ? req_s : p->cfg.send_slots;
+    if (k < PLR_CTL_MIN)
+        k = PLR_CTL_MIN;
+    if (k > PLR_CTL_MAX)
+        k = PLR_CTL_MAX;
+    if (d < 1)
+        d = 1;
+    if (s < 2)
+        s = 2;
+    int clamped = 0;
+    if ((uint32_t)d + k > 65535 || (uint32_t)d + k + s > p->nslots) {
+        d = p->cfg.data_slots;
+        k = p->cfg.ctl_slots;
+        s = p->cfg.send_slots;
+        clamped = 1;
+    }
+    *out_d = d;
+    *out_k = k;
+    *out_s = s;
+    return clamped;
+}
+
+uint32_t plr_pool_reserve_slots(struct plr_pool *p, uint16_t req_data, uint16_t req_ctl, uint16_t req_send,
+                                uint16_t *out_data, uint16_t *out_ctl, uint16_t *out_send)
+{
+    uint16_t d, k, s;
+    resolve_conn_slots(p, req_data, req_ctl, req_send, &d, &k, &s);
+    uint32_t want = (uint32_t)d + k + s;
+    uint32_t def = (uint32_t)p->cfg.data_slots + p->cfg.ctl_slots + p->cfg.send_slots;
+    uint32_t reserved = 0;
+    pthread_mutex_lock(&p->mu);
+    uint32_t avail = p->nfree > p->res_slots ? p->nfree - p->res_slots : 0;
+    uint32_t used_conns = p->conns + p->res_conns;
+    if (want > def && !headroom_allows(p, avail, used_conns, want, def)) {
+        d = p->cfg.data_slots;
+        k = p->cfg.ctl_slots;
+        s = p->cfg.send_slots;
+        want = def;
+    }
+    if (avail >= want) {
+        p->res_slots += want;
+        p->res_conns++;
+        reserved = want;
+    }
+    pthread_mutex_unlock(&p->mu);
+    *out_data = d;
+    *out_ctl = k;
+    *out_send = s;
+    return reserved;
+}
+
+void plr_pool_unreserve_slots(struct plr_pool *p, uint32_t reserved)
+{
+    if (!p || !reserved)
+        return;
+    pthread_mutex_lock(&p->mu);
+    if (p->res_slots >= reserved)
+        p->res_slots -= reserved;
+    else
+        p->res_slots = 0;
+    if (p->res_conns > 0)
+        p->res_conns--;
+    pthread_mutex_unlock(&p->mu);
+}
+
+void plr_pool_ep_sized(const struct plr_pool *p, uint8_t flags, uint16_t data_slots, uint16_t ctl_slots,
+                       uint16_t send_slots, struct plr_ep *o)
+{
+    uint16_t d, k, s;
+    resolve_conn_slots(p, data_slots, ctl_slots, send_slots, &d, &k, &s);
     memset(o, 0, sizeof *o);
     o->lid = p->port.lid;
     memcpy(o->gid, p->port.gid, 16);
@@ -536,9 +669,14 @@ void plr_pool_ep(const struct plr_pool *p, uint8_t flags, struct plr_ep *o)
     o->link_layer = p->port.link_layer;
     o->port = p->port.port;
     o->slot = p->cfg.slot;
-    o->data = p->cfg.data_slots;
-    o->ctl = p->cfg.ctl_slots;
+    o->data = d;
+    o->ctl = k;
     o->flags = flags;
+}
+
+void plr_pool_ep(const struct plr_pool *p, uint8_t flags, struct plr_ep *o)
+{
+    plr_pool_ep_sized(p, flags, 0, 0, 0, o);
 }
 
 void plr_cm_addr_encode(const struct plr_cm_addr *a, uint8_t out[PLR_CM_ADDR_LEN])
@@ -578,7 +716,6 @@ static void fail(struct plr_conn *c, int e)
 }
 
 #define PLR_BATCH_MAX 64
-#define PLR_WC_BATCH 64
 
 static void repost(struct plr_conn *c, uint32_t i)
 {
@@ -722,9 +859,12 @@ static void pump(struct plr_conn *c, int closing)
     struct plr_wc wc[PLR_WC_BATCH];
     uint16_t rx_repost[PLR_BATCH_MAX];
     int nrx = 0, n;
-    while ((n = c->ops->poll(c->qp, wc, PLR_WC_BATCH)) > 0)
+    while ((n = c->ops->poll(c->qp, wc, PLR_WC_BATCH)) > 0) {
         for (int j = 0; j < n; j++)
             complete(c, &wc[j], closing, rx_repost, &nrx);
+        if (n < PLR_WC_BATCH)
+            break;
+    }
     if (n < 0 && !closing)
         fail(c, errno);
     if (nrx > 0 && !closing)
@@ -822,16 +962,18 @@ static int ready_mask(const struct plr_conn *c, int want)
     return r;
 }
 
-static ssize_t rd_read(struct pl_transport *t, void *out, size_t n)
+static ssize_t rd_read_locked(struct plr_conn *c, void *out, size_t n)
 {
-    struct plr_conn *c = (struct plr_conn *)t;
     if (!c->rq_n && !c->err)
         pump(c, 0);
     uint16_t rx_repost[PLR_BATCH_MAX];
     int nrx = 0;
     size_t got = 0;
+    int full_slot = 1;
     while (got < n) {
         if (!c->rq_n) {
+            if (got && !full_slot)
+                break;
             if (nrx > 0 && !c->err) {
                 repost_batch(c, rx_repost, nrx);
                 nrx = 0;
@@ -851,6 +993,7 @@ static ssize_t rd_read(struct pl_transport *t, void *out, size_t n)
         got += k;
         if (s->off == s->len) {
             int was_ctl = s->len == 0; /* only PLR_MUT_PAUSECTL queues a CREDIT's slot */
+            full_slot = (s->len >= c->room);
             c->rq_head = (uint16_t)((c->rq_head + 1) % c->R);
             c->rq_n--;
             if (!c->err) {
@@ -884,9 +1027,21 @@ static ssize_t rd_read(struct pl_transport *t, void *out, size_t n)
     return -1;
 }
 
-static ssize_t rd_writev(struct pl_transport *t, const struct iovec *iov, int n)
+static ssize_t rd_read(struct pl_transport *t, void *out, size_t n)
 {
     struct plr_conn *c = (struct plr_conn *)t;
+    if (!c->mt)
+        return rd_read_locked(c, out, n);
+    pthread_mutex_lock(&c->mu);
+    ssize_t r = rd_read_locked(c, out, n);
+    int e = errno;
+    pthread_mutex_unlock(&c->mu);
+    errno = e;
+    return r;
+}
+
+static ssize_t rd_writev_locked(struct plr_conn *c, const struct iovec *iov, int n)
+{
     if (c->err || c->ended) {
         errno = c->err ? c->err : EPIPE;
         return -1;
@@ -1035,6 +1190,19 @@ static ssize_t rd_writev(struct pl_transport *t, const struct iovec *iov, int n)
     return -1;
 }
 
+static ssize_t rd_writev(struct pl_transport *t, const struct iovec *iov, int n)
+{
+    struct plr_conn *c = (struct plr_conn *)t;
+    if (!c->mt)
+        return rd_writev_locked(c, iov, n);
+    pthread_mutex_lock(&c->mu);
+    ssize_t r = rd_writev_locked(c, iov, n);
+    int e = errno;
+    pthread_mutex_unlock(&c->mu);
+    errno = e;
+    return r;
+}
+
 /* the anchor said something: its end, or bytes it must never carry */
 static void anchor_check(struct plr_conn *c)
 {
@@ -1061,8 +1229,15 @@ static int rd_poll_fds(struct pl_transport *t, int want, struct pollfd *pf, int 
         pump(c, 0);
         if (c->poll_us && !ready_mask(c, want) && !c->err && !c->ended) {
             uint64_t until = mono_ns_rdma() + (uint64_t)c->poll_us * 1000ull;
-            while (!ready_mask(c, want) && !c->err && !c->ended && mono_ns_rdma() < until)
+            unsigned spins = 0;
+            while (!ready_mask(c, want) && !c->err && !c->ended) {
                 pump(c, 0);
+                if (ready_mask(c, want) || c->err || c->ended)
+                    break;
+                if ((++spins & 15u) == 0 && mono_ns_rdma() >= until)
+                    break;
+                plr_cpu_relax();
+            }
         }
         maybe_credit(c);
         /* Only arm CQ when the link thread will actually sleep in poll(); when ready != 0 peerlink uses timeout 0. */
@@ -1223,6 +1398,8 @@ static void conn_release(struct plr_conn *c)
     }
     if (c->have_slots)
         pool_give(c->pool, c->slots, n, 0);
+    if (c->mu_init)
+        pthread_mutex_destroy(&c->mu);
     free(c->slots);
     free(c->rs);
     free(c->rq);
@@ -1269,40 +1446,57 @@ static uint32_t new_psn(void)
     return (uint32_t)x & 0xffffff;
 }
 
-struct plr_conn *plr_conn_new(struct plr_pool *p, char *err, size_t errlen)
+struct plr_conn *plr_conn_new_sized(struct plr_pool *p, uint16_t data_slots, uint16_t ctl_slots, uint16_t send_slots,
+                                    char *err, size_t errlen)
 {
     struct plr_conn *c = calloc(1, sizeof *c);
     if (!c) {
         snprintf(err, errlen, "RDMA: out of memory");
         return NULL;
     }
+    pthread_mutex_init(&c->mu, NULL);
+    c->mu_init = 1;
     c->t.ops = &rd_ops;
     c->pool = p;
     c->ops = p->ops;
-    c->D = p->cfg.data_slots;
-    c->K = p->cfg.ctl_slots;
+    (void)resolve_conn_slots(p, data_slots, ctl_slots, send_slots, &c->D, &c->K, &c->S);
     c->R = (uint16_t)(c->D + c->K);
-    c->S = p->cfg.send_slots;
     c->sig_every = c->S / 4 ? c->S / 4 : 1;
-    c->slots = malloc(sizeof *c->slots * (c->R + c->S));
-    c->rs = calloc(c->R, sizeof *c->rs);
-    c->rq = calloc(c->R, sizeof *c->rq);
-    c->s_len = calloc(c->S, sizeof *c->s_len);
-    if (!c->slots || !c->rs || !c->rq || !c->s_len) {
+    uint32_t want_total = (uint32_t)c->R + c->S;
+    uint32_t def_total = (uint32_t)p->cfg.data_slots + p->cfg.ctl_slots + p->cfg.send_slots;
+    uint32_t alloc_slots = want_total > def_total ? want_total : def_total;
+    c->slots = malloc(sizeof *c->slots * alloc_slots);
+    if (!c->slots) {
         snprintf(err, errlen, "RDMA: out of memory");
         conn_release(c);
         return NULL;
     }
-    if (pool_take(p, c->slots, (uint32_t)c->R + c->S) < 0) {
+    int took_def = 0;
+    if (pool_take_sized(p, c->slots, want_total, def_total, &took_def) < 0) {
         struct plr_pool_stats st;
         plr_pool_stats(p, &st);
         snprintf(err, errlen, "RDMA: the pool has %u free slots, a connection needs %u (cluster.peer.rdma.pool_mb)",
-                 (unsigned)st.free, (unsigned)(c->R + c->S));
+                 (unsigned)st.free, (unsigned)(want_total > def_total ? def_total : want_total));
         errno = ENOBUFS;
         conn_release(c);
         return NULL;
     }
+    if (took_def) {
+        c->D = p->cfg.data_slots;
+        c->K = p->cfg.ctl_slots;
+        c->R = (uint16_t)(c->D + c->K);
+        c->S = p->cfg.send_slots;
+        c->sig_every = c->S / 4 ? c->S / 4 : 1;
+    }
     c->have_slots = 1;
+    c->rs = calloc(c->R, sizeof *c->rs);
+    c->rq = calloc(c->R, sizeof *c->rq);
+    c->s_len = calloc(c->S, sizeof *c->s_len);
+    if (!c->rs || !c->rq || !c->s_len) {
+        snprintf(err, errlen, "RDMA: out of memory");
+        conn_release(c);
+        return NULL;
+    }
     c->qp = c->ops->qp_new(p->dev, c->S + 1, c->R + 1, &c->qpn);
     if (!c->qp) {
         snprintf(err, errlen, "RDMA: creating a queue pair failed: %s", strerror(errno));
@@ -1323,6 +1517,11 @@ struct plr_conn *plr_conn_new(struct plr_pool *p, char *err, size_t errlen)
         return NULL;
     }
     return c;
+}
+
+struct plr_conn *plr_conn_new(struct plr_pool *p, char *err, size_t errlen)
+{
+    return plr_conn_new_sized(p, 0, 0, 0, err, errlen);
 }
 
 void plr_conn_ep(const struct plr_conn *c, struct plr_ep *o)
@@ -1381,7 +1580,7 @@ int plr_conn_start_opt(struct plr_conn *c, const struct plr_ep *peer, uint8_t sl
     }
     c->peer = *peer;
     c->poll_us = poll_us;
-    c->cr_data = plrdma_mutant == PLR_MUT_CROWN ? pc->data_slots : peer->data;
+    c->cr_data = plrdma_mutant == PLR_MUT_CROWN ? c->D : peer->data;
     c->cr_ctl = peer->ctl;
     ST_SET(c, credits, c->cr_data);
     uint32_t m = peer->slot < pc->slot && plrdma_mutant != PLR_MUT_ROOM ? peer->slot : pc->slot;
@@ -1414,8 +1613,10 @@ void plr_conn_free(struct plr_conn *c)
 
 /* ---- Option C: rdma_cm connection setup and authenticated listener */
 
-struct plr_conn *plr_conn_new_cm(struct plr_pool *p, const struct plr_cm_ops *cm_ops, struct plr_cm_id *cm_id,
-                                 const struct plr_ep *peer, uint32_t poll_us, char *err, size_t errlen)
+struct plr_conn *plr_conn_new_cm_sized(struct plr_pool *p, const struct plr_cm_ops *cm_ops, struct plr_cm_id *cm_id,
+                                       const struct plr_ep *peer, uint32_t poll_us, uint16_t data_slots,
+                                       uint16_t ctl_slots, uint16_t send_slots, uint32_t *res_slots, char *err,
+                                       size_t errlen)
 {
     if (!p || !cm_ops || !cm_id || !peer) {
         snprintf(err, errlen, "RDMA CM: invalid arguments");
@@ -1435,14 +1636,23 @@ struct plr_conn *plr_conn_new_cm(struct plr_pool *p, const struct plr_cm_ops *cm
         snprintf(err, errlen, "RDMA CM: out of memory");
         return NULL;
     }
+    pthread_mutex_init(&c->mu, NULL);
+    c->mu_init = 1;
     c->t.ops = &rd_ops;
     c->pool = p;
     c->ops = p->ops;
     c->cm_ops = cm_ops;
-    c->D = p->cfg.data_slots;
-    c->K = p->cfg.ctl_slots;
+    int clamped = resolve_conn_slots(p, data_slots, ctl_slots, send_slots, &c->D, &c->K, &c->S);
+    if (clamped && (data_slots != 0 || ctl_slots != 0)) {
+        /* CM OFFER/ACCEPT already advertised data_slots/ctl_slots: never silently post fewer receives. */
+        snprintf(err, errlen, "RDMA CM: pool (%u slots) cannot hold advertised %u+%u+%u slots", (unsigned)p->nslots,
+                 (unsigned)data_slots, (unsigned)(ctl_slots ? ctl_slots : p->cfg.ctl_slots),
+                 (unsigned)(send_slots ? send_slots : p->cfg.send_slots));
+        errno = ENOBUFS;
+        conn_release(c);
+        return NULL;
+    }
     c->R = (uint16_t)(c->D + c->K);
-    c->S = p->cfg.send_slots;
     c->sig_every = c->S / 4 ? c->S / 4 : 1;
     c->slots = malloc(sizeof *c->slots * (c->R + c->S));
     c->rs = calloc(c->R, sizeof *c->rs);
@@ -1453,7 +1663,8 @@ struct plr_conn *plr_conn_new_cm(struct plr_pool *p, const struct plr_cm_ops *cm
         conn_release(c);
         return NULL;
     }
-    if (pool_take(p, c->slots, (uint32_t)c->R + c->S) < 0) {
+    uint32_t def_total = (uint32_t)p->cfg.data_slots + p->cfg.ctl_slots + p->cfg.send_slots;
+    if (pool_take_cm(p, c->slots, (uint32_t)c->R + c->S, def_total, res_slots) < 0) {
         struct plr_pool_stats st;
         plr_pool_stats(p, &st);
         snprintf(err, errlen, "RDMA CM: the pool has %u free slots, a connection needs %u (cluster.peer.rdma.pool_mb)",
@@ -1485,12 +1696,18 @@ struct plr_conn *plr_conn_new_cm(struct plr_pool *p, const struct plr_cm_ops *cm
     c->cm_id = cm_id; /* ownership transferred on success */
     c->peer = *peer;
     c->poll_us = poll_us;
-    c->cr_data = plrdma_mutant == PLR_MUT_CROWN ? pc->data_slots : peer->data;
+    c->cr_data = plrdma_mutant == PLR_MUT_CROWN ? c->D : peer->data;
     c->cr_ctl = peer->ctl;
     ST_SET(c, credits, c->cr_data);
     uint32_t m = peer->slot < pc->slot && plrdma_mutant != PLR_MUT_ROOM ? peer->slot : pc->slot;
     c->room = m - PLR_HDR;
     return c;
+}
+
+struct plr_conn *plr_conn_new_cm(struct plr_pool *p, const struct plr_cm_ops *cm_ops, struct plr_cm_id *cm_id,
+                                 const struct plr_ep *peer, uint32_t poll_us, char *err, size_t errlen)
+{
+    return plr_conn_new_cm_sized(p, cm_ops, cm_id, peer, poll_us, 0, 0, 0, NULL, err, errlen);
 }
 
 int plr_conn_cm_connect(struct plr_conn *c, const void *pd, uint8_t pd_len, char *err, size_t errlen)
@@ -1812,6 +2029,12 @@ int plr_conn_peer_closed(struct pl_transport *t)
     return c->ended && !c->anchor_byte && (!c->err || c->wc_err);
 }
 
+void plr_conn_enable_mt(struct plr_conn *c)
+{
+    if (c)
+        c->mt = 1;
+}
+
 int plr_conn_fd(const struct plr_conn *c)
 {
     if (!c || !c->qp)
@@ -1821,21 +2044,52 @@ int plr_conn_fd(const struct plr_conn *c)
 
 int plr_conn_take_events(struct plr_conn *c)
 {
-    if (!c || c->err || !c->qp)
+    if (!c || !c->qp)
         return -1;
+    /* Drain/ack CQ completion-channel events outside c->mu: only the event loop touches the channel. Under c->mt,
+     * use trylock for the opportunistic pump() below so the poll loop can keep servicing other fds when a worker
+     * currently holds c->mu for direct TX. */
     if (c->ops->take_events(c->qp) < 0) {
-        fail(c, errno);
+        int e = errno;
+        if (c->mt)
+            pthread_mutex_lock(&c->mu);
+        if (!c->err)
+            fail(c, e);
+        if (c->mt)
+            pthread_mutex_unlock(&c->mu);
         return -1;
     }
-    pump(c, 0);
-    maybe_credit(c);
-    return c->err ? -1 : 0;
+    if (c->mt && pthread_mutex_trylock(&c->mu) != 0)
+        return 0; /* worker owns QP for direct TX; caller queues rdma_ready/rdma_run to drain and re-arm */
+    int r = -1;
+    if (!c->err) {
+        pump(c, 0);
+        maybe_credit(c);
+        r = c->err ? -1 : 0;
+    }
+    if (c->mt)
+        pthread_mutex_unlock(&c->mu);
+    return r;
 }
 
-int plr_conn_arm(struct plr_conn *c, int want)
+int plr_conn_poll_try(struct plr_conn *c, int want)
 {
     if (!c || !c->qp)
         return -1;
+    if (c->mt && pthread_mutex_trylock(&c->mu) != 0)
+        return 0; /* a worker currently owns the QP for direct TX; skip without blocking the event loop */
+    if (!c->err) {
+        pump(c, 0);
+        maybe_credit(c);
+    }
+    int r = c->err ? -1 : ready_mask(c, want);
+    if (c->mt)
+        pthread_mutex_unlock(&c->mu);
+    return r;
+}
+
+static int conn_arm_locked(struct plr_conn *c, int want)
+{
     if (!c->err) {
         pump(c, 0);
         maybe_credit(c);
@@ -1848,7 +2102,29 @@ int plr_conn_arm(struct plr_conn *c, int want)
             }
         }
     }
-    if (c->err)
+    return c->err ? -1 : ready_mask(c, want);
+}
+
+int plr_conn_arm(struct plr_conn *c, int want)
+{
+    if (!c || !c->qp)
         return -1;
-    return ready_mask(c, want);
+    if (c->mt)
+        pthread_mutex_lock(&c->mu);
+    int r = conn_arm_locked(c, want);
+    if (c->mt)
+        pthread_mutex_unlock(&c->mu);
+    return r;
+}
+
+int plr_conn_arm_try(struct plr_conn *c, int want)
+{
+    if (!c || !c->qp)
+        return -1;
+    if (c->mt && pthread_mutex_trylock(&c->mu) != 0)
+        return -2;
+    int r = conn_arm_locked(c, want);
+    if (c->mt)
+        pthread_mutex_unlock(&c->mu);
+    return r;
 }
