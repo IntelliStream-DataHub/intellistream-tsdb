@@ -7,7 +7,7 @@
  *
  * <pre>{@code
  * java --enable-native-access=ALL-UNNAMED \
- *   -cp target/tsdb-client-native-0.12.0.jar \
+ *   -cp target/tsdb-client-native-0.12.1.jar \
  *   ai.intellistream.tsdb.ffm.example.NativeExample 127.0.0.1 7070 admin /tmp/tsdb-demo/password
  * }</pre>
  */

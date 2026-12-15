@@ -6,7 +6,9 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
-## [Unreleased]
+## [0.12.1] - 2026-12-15
+
+**Compat triple & upgrades:** `0.12.1` keeps the `0.12.0` compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) at **`11 14 13`** (`level 1`; wire protocol **`16`**, floor **`16`**; embedded C ABI **`8`**). Rolling binary upgrades from `0.12.0` are supported (`tsdb cluster upgrade check` / `node prepare` / `upgrade finish`); upgrades from `0.11.x` still require the maintenance window described under `0.12.0`.
 
 - **Selective Linux 2 MiB huge pages (`src/compat.h`, `src/ltab.c`, `src/series.c`, `src/rawcs/common/bigbuf.c`, `server/plrdma.c`, `client/tsdb_rdma.c`).**
   - Aligns large (`>= 2 MiB`) anonymous working-set mappings (`ltab` entry slabs, `series_dict` name/hash tables, and raw-disk buffers) to 2 MiB (`tsdb_mmap_huge`) and advises `MADV_HUGEPAGE` only when `/sys/kernel/mm/transparent_hugepage/defrag` is `[defer]` or `[never]` (avoiding synchronous compaction stalls on stock RHEL/AlmaLinux `defrag=[madvise]` hosts). Sparse memtables stay on 4 KiB pages to avoid sparse RSS inflation. `tsdb_zap_slices_pg` aligns interior `MADV_DONTNEED` slices to 2 MiB boundaries so `tsdb_free_big` avoids splitting THP PMDs.
@@ -15,6 +17,10 @@ disk format and the wire protocol.
   - Measured fleet improvements: `tsdb_latest` 16M series +13.4%/+12.4% (Broadwell), +9.1%/+10.3% (Skylake-SP), +4.1%/+3.5% with −49% `dTLB-load-misses` (Zen 4); concurrent 5M-series flush append p99 −18% to −35% and lookup p99 −11% to −49%; 56 Gbps `mlx4_0` RDMA pool open 2.1–2.3× faster and close 15–30× (THP) / 38–158× (`MAP_HUGETLB`) faster.
 - **Production deployment docs (`docs/cluster-operations.md`, `site/docs/cluster.html`, `site/docs/server.html`, `site/docs/benchmarks.html`).**
   - Added an EC + huge-pages + RDMA production deployment guide covering NVMe+HDD tiering, live scrub/rebuild pacing, THP `madvise` + `defer`, static HugeTLB sizing, dual-socket RDMA NUMA affinity (`NUMAPolicy=preferred`), and fleet huge-page benchmarks.
+- **Java 22+ FFM native client docs, local client install guides, and 120ch GitHub Pages layout (`client/java-native/`, `docs/site-examples.md`, `site/`).**
+  - Added `client/java-native/README.md`, runnable `NativeExample.java` + `NativeExampleTest.java`, and full `tsdb-client-native` documentation on `site/docs/clients.html` (3-artifact comparison table, local install + `make dist-java-native`, `--enable-native-access`, native library lookup order, `libzstd`/`libibverbs` details, and RDMA modes & TLS guard).
+  - Documented exact local-from-source install instructions for C, Rust, Python, and Java clients across `docs/site-examples.md`, `site/docs/clients.html`, and `site/docs/install.html`.
+  - Widened the desktop docs layout (`site/assets/site.css`) to fit `<=120ch` code blocks without horizontal scrolling while keeping prose at `70ch`, wrapping all code blocks across `site/**/*.html` and their `data-src` sources to `<=120` characters.
 
 ## [0.12.0] - 2026-12-13
 

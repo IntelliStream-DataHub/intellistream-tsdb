@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "intellistream-tsdb-client"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "hmac",
  "libc",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "intellistream-tsdb-embedded"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "intellistream-tsdb-client",
  "intellistream-tsdb-sys",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "intellistream-tsdb-sys"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "cc",
  "zstd-sys",
@@ -576,7 +576,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tsdb-client-python-common"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "intellistream-tsdb-client",
  "numpy",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "tsdb-embedded-python"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "intellistream-tsdb-client",
  "intellistream-tsdb-embedded",

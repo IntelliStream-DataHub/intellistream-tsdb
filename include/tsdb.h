@@ -33,8 +33,8 @@ extern "C" {
  * change the on-disk format and the wire protocol; 1.0 freezes them (docs/compatibility.md). */
 #define TSDB_VERSION_MAJOR 0
 #define TSDB_VERSION_MINOR 12
-#define TSDB_VERSION_PATCH 0
-#define TSDB_VERSION "0.12.0"
+#define TSDB_VERSION_PATCH 1
+#define TSDB_VERSION "0.12.1"
 
 /* The version of the library that is linked in, "MAJOR.MINOR.PATCH" (the macros above are the version the
  * header was written for). */

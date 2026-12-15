@@ -43,7 +43,7 @@ Then add the dependency to your `pom.xml` (`tsdb-client` is pulled transitively)
 <dependency>
   <groupId>ai.intellistream</groupId>
   <artifactId>tsdb-client-native</artifactId>
-  <version>0.12.0</version>
+  <version>0.12.1</version>
 </dependency>
 ```
 
@@ -54,7 +54,7 @@ Run the bundled example (`src/main/java/ai/intellistream/tsdb/ffm/example/Native
 
 ```sh
 java --enable-native-access=ALL-UNNAMED \
-  -cp client/java-native/target/tsdb-client-native-0.12.0.jar \
+  -cp client/java-native/target/tsdb-client-native-0.12.1.jar \
   ai.intellistream.tsdb.ffm.example.NativeExample 127.0.0.1 7070 admin /tmp/tsdb-demo/password
 ```
 

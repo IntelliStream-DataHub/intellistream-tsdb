@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "intellistream-tsdb-client"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "hmac",
  "libc",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "tsdb-mcp"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "intellistream-tsdb-client",
  "serde",
