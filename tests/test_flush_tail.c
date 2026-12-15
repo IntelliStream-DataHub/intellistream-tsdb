@@ -111,6 +111,16 @@ static void test_series_array(void)
     CHECK(mt_collect(m, 2000000, 8, INT64_MIN, INT64_MAX, UINT64_MAX, TS_MODE_DUP, &r) == 0 && r.n == 0);
     mem_run_free(&r);
     CHECK(!rss_ok || rss() - r0 < (8l << 20));
+    /* Sparse high-id writes across a ~134 MiB array (64 ids spaced 2 MiB apart in mt_series):
+     * mt->s must stay on 4 KiB pages (never MADV_HUGEPAGE), so sparse writes do not blow up RSS by 512x. */
+    uint32_t stride = (uint32_t)(((size_t)2 << 20) / sizeof(mt_series)) + 1;
+    long rs0 = rss();
+    for (uint32_t k = 1; k <= 64; k++)
+        add(m, k * stride, 400 + (int64_t)k, (double)k);
+    long sparse_rss = rss() - rs0;
+    CHECK(!rss_ok || sparse_rss < (16l << 20));
+    if (rss_ok && sparse_rss >= (16l << 20))
+        fprintf(stderr, "  sparse memtable writes made %ld MB resident (expected < 16 MB)\n", sparse_rss >> 20);
     mt_unref(m);
 }
 
@@ -170,6 +180,34 @@ static void test_zap_page_size(void)
     CHECK(b[n + 4095] == 0xa5);                                /* and after: the page the end is in */
     munmap(m, n + (1 << 20));
 }
+
+#ifdef __linux__
+/* 2 MiB interior-aligned zap on THP-advised memory (both 2 MiB-aligned mmap and unaligned interior range):
+ * reclaims whole 2 MiB THPs cleanly without splitting PMDs or touching partial boundary pages. */
+static void test_zap_huge_slices(void)
+{
+    const size_t hp = TSDB_HUGEPAGE_BYTES;
+    const size_t pg = (size_t)tsdb_page_size();
+    size_t total = (size_t)24 << 20;
+    unsigned char *m = tsdb_mmap_huge(total);
+    CHECK(m != MAP_FAILED);
+    if (m == MAP_FAILED)
+        return;
+    CHECK(((uintptr_t)m & (hp - 1)) == 0);
+    memset(m, 0x77, total);
+    long r0 = rss();
+    /* Pass an unaligned interior subrange spanning multiple 2 MiB boundaries (works on 4 KiB and 64 KiB kernels). */
+    unsigned char *sub = m + pg;
+    size_t sub_len = total - 2 * pg;
+    tsdb_zap_slices_pg(sub, sub_len, pg);
+    long freed = r0 - rss();
+    CHECK(m[0] == 0x77 && m[pg - 1] == 0x77);
+    CHECK(m[total - pg] == 0x77 && m[total - 1] == 0x77);
+    CHECK(sub[0] == 0 && sub[hp - pg] == 0 && sub[sub_len - 1] == 0);
+    CHECK(!rss_ok || freed > (12l << 20));
+    CHECK(munmap(m, total) == 0);
+}
+#endif
 #endif
 #endif
 
@@ -863,6 +901,9 @@ int main(int argc, char **argv)
     test_free_big();
 #ifndef __APPLE__
     test_zap_page_size();
+#ifdef __linux__
+    test_zap_huge_slices();
+#endif
 #else
     printf("test_flush_tail: RSS checks and the zap test skipped on macOS (no /proc, plain free)\n");
 #endif

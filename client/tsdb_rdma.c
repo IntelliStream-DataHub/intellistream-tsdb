@@ -348,6 +348,7 @@ struct tsdbc_rdma {
     struct ibv_mr *mr;
     uint8_t *base;
     size_t bytes;
+    size_t mmap_bytes; /* actual mmap length (2 MiB-rounded for MAP_HUGETLB so munmap never returns EINVAL) */
     uint32_t lkey, qpn, psn;
     uint32_t slot, room;
     uint32_t max_inline_data;
@@ -693,6 +694,70 @@ static int crd_wait(tsdbc_rdma *r, int want_out, int tcp_fd, int timeout_ms)
     }
 }
 
+#if defined(MAP_HUGETLB)
+#if defined(MAP_HUGE_2MB)
+#define CRD_MAP_HUGE_2MB MAP_HUGE_2MB
+#elif defined(MAP_HUGE_SHIFT)
+#define CRD_MAP_HUGE_2MB (21 << MAP_HUGE_SHIFT)
+#endif
+#endif
+
+/* Map a client RDMA buffer pool: for pools >= 2 MiB, use a 2 MiB-aligned anonymous mapping advised
+ * MADV_HUGEPAGE by default so client connections stay fork()-safe and never deplete a host's
+ * static vm.nr_hugepages reserve sized for tsdbd. When try_hugetlb is true (opt-in via
+ * TSDBC_RDMA_HUGETLB=1), try static 2 MiB HugeTLB pages first and fall back to THP. Stores the
+ * exact mapping length in *mmap_bytes_out so munmap() always passes a huge-page-aligned size for
+ * MAP_HUGETLB. */
+static void *crd_pool_mmap(size_t bytes, int try_hugetlb, size_t *mmap_bytes_out, int *used_hugetlb_out)
+{
+    *mmap_bytes_out = bytes;
+    *used_hugetlb_out = 0;
+    const size_t hp = (size_t)2 << 20;
+    if (bytes >= hp) {
+#if defined(MAP_HUGETLB) && defined(CRD_MAP_HUGE_2MB)
+        if (try_hugetlb && bytes <= SIZE_MAX - (hp - 1)) {
+            size_t hp_bytes = (bytes + hp - 1) & ~(hp - 1);
+            void *p = mmap(NULL, hp_bytes, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | CRD_MAP_HUGE_2MB, -1, 0);
+            if (p != MAP_FAILED) {
+                *mmap_bytes_out = hp_bytes;
+                *used_hugetlb_out = 1;
+                return p;
+            }
+        }
+#else
+        (void)try_hugetlb;
+#endif
+        long pgsz = sysconf(_SC_PAGESIZE);
+        size_t pg = (pgsz >= 4096 && (pgsz & (pgsz - 1)) == 0) ? (size_t)pgsz : 4096;
+        if (pg <= hp && bytes <= SIZE_MAX - hp - pg) {
+            size_t map_sz = (bytes + pg - 1) & ~(pg - 1);
+            size_t over = map_sz + hp;
+            void *raw = mmap(NULL, over, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                uintptr_t a = ((uintptr_t)raw + hp - 1) & ~(uintptr_t)(hp - 1);
+                size_t head = a - (uintptr_t)raw;
+                size_t tail = over - head - map_sz;
+                if (head)
+                    munmap(raw, head);
+                if (tail)
+                    munmap((uint8_t *)a + map_sz, tail);
+#ifdef MADV_HUGEPAGE
+                (void)madvise((void *)a, map_sz, MADV_HUGEPAGE);
+#endif
+                *mmap_bytes_out = map_sz;
+                return (void *)a;
+            }
+        }
+    }
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#ifdef MADV_HUGEPAGE
+    if (p != MAP_FAILED && bytes >= hp)
+        (void)madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+    return p;
+}
+
 tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_LEN], char *err, size_t errlen)
 {
     struct crd_snap dsnap;
@@ -732,7 +797,10 @@ tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_
     r->S = S;
     r->sig_every = S / 4 ? S / 4 : 1;
     r->bytes = (size_t)(r->R + r->S) * r->slot;
-    r->base = mmap(NULL, r->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const char *ht = getenv("TSDBC_RDMA_HUGETLB");
+    int try_hugetlb = (ht && *ht && strcmp(ht, "0") != 0);
+    int used_hugetlb = 0;
+    r->base = crd_pool_mmap(r->bytes, try_hugetlb, &r->mmap_bytes, &used_hugetlb);
     r->rs = calloc(r->R, sizeof *r->rs);
     r->rq = calloc(r->R, sizeof *r->rq);
     if (r->base == MAP_FAILED || !r->rs || !r->rq) {
@@ -740,6 +808,15 @@ tsdbc_rdma *tsdbc_rdma_create(const char *dev_spec, uint8_t ep_out[TSDB_RDMA_EP_
         goto fail;
     }
     r->mr = V.reg_mr(dev->pd, r->base, r->bytes, IBV_ACCESS_LOCAL_WRITE);
+    if (!r->mr && used_hugetlb) {
+        munmap(r->base, r->mmap_bytes);
+        r->base = crd_pool_mmap(r->bytes, 0, &r->mmap_bytes, &used_hugetlb);
+        if (r->base == MAP_FAILED) {
+            snprintf(err, errlen, "client rdma: cannot map %zu bytes", r->bytes);
+            goto fail;
+        }
+        r->mr = V.reg_mr(dev->pd, r->base, r->bytes, IBV_ACCESS_LOCAL_WRITE);
+    }
     if (!r->mr) {
         snprintf(err, errlen, "client rdma: ibv_reg_mr(%zu KiB) failed: %s", r->bytes / 1024, strerror(errno));
         goto fail;
@@ -1131,7 +1208,7 @@ void tsdbc_rdma_close(tsdbc_rdma *r)
     if (r->mr)
         V.dereg_mr(r->mr);
     if (r->base && r->base != MAP_FAILED)
-        munmap(r->base, r->bytes);
+        munmap(r->base, r->mmap_bytes);
     free(r->rs);
     free(r->rq);
     free(r->spill);

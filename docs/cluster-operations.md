@@ -5,6 +5,7 @@ This guide is for operators who install, size, run, upgrade, back up, and repair
 ## Contents
 
 - [Install](#install)
+- [Production deployment (EC, huge pages, and RDMA)](#production-deployment-ec-huge-pages-and-rdma)
 - [Sizing](#sizing)
 - [Volumes](#volumes)
 - [Nodes](#nodes)
@@ -25,6 +26,7 @@ This guide is for operators who install, size, run, upgrade, back up, and repair
 - **Service supervision (`dist/tsdbd-cluster@.service`)**: run `tsdbd` under systemd as `tsdbd-cluster@NODE` (`ExecStart=/usr/local/bin/tsdbd --config /etc/tsdb/%i.properties`). The unit sets `Restart=on-failure` with `StartLimitIntervalSec=600` and `StartLimitBurst=3`: a restart after a storage fail-stop reopens safely from disk, while a broken disk that fails at every start stops in `failed` instead of looping forever. Add every path from `storage.disks` to `ReadWritePaths=` via `systemctl edit tsdbd-cluster@NODE` (`ProtectSystem=strict` keeps the rest of the filesystem read-only). The unit's `DevicePolicy=closed` lets `tsdbd` open raw SATA/SAS (`sd`), NVMe (`blkext`), LVM (`device-mapper`) and virtio (`virtblk`) disks; a raw disk of another kind needs `DeviceAllow=/dev/disk/by-id/... rw` (or `DeviceAllow=block-NAME rw`) in the same drop-in. A refused open is logged as `Operation not permitted` (or `Permission denied` when the file mode refuses it) with the device name.
 - **Node configuration (`dist/cluster.properties`)**: install a copy at `/etc/tsdb/NODE.properties` (mode `0644`, not group- or world-writable). Set `cluster.enabled = true`, `cluster.secret.file`, `cluster.state.dir`, `cluster.role` (`both`, `compute`, or `storage`), `cluster.advertise`, `cluster.peer.port`, `cluster.rack`, `storage.disks`, `server.listen`, `server.port`, and `metrics.bind` / `metrics.port` (on AlmaLinux 10 or containers where `kernel.io_uring_disabled=2`, also set `server.io = epoll`). Always run `tsdbd --config /etc/tsdb/NODE.properties --check-config` before `systemctl restart tsdbd-cluster@NODE`; `.properties` settings are read at start and do not hot-reload.
 - **Clock sync (`dist/chrony/tsdb.conf`)**: install `dist/chrony/tsdb.conf` (`maxslewrate 500`) to `/etc/chrony.d/tsdb.conf` and restart `chronyd`. `tsdbd` leader read leases rely on slewing-only clocks (no backwards steps) with drift bounded well below `--drift-ppm` (default `500` ppm).
+- **Linux huge pages (recommended on large hosts / RDMA)**: `tsdbd` selectively requests 2 MiB huge pages for the latest table (`ltab`), large series dictionary tables (`series_dict` >= 2 MiB), raw-disk buffers >= 2 MiB (`MADV_HUGEPAGE`), and RDMA buffer pools >= 2 MiB (`MAP_HUGETLB | MAP_HUGE_2MB` with automatic `MADV_HUGEPAGE` fallback). Keep kernel THP at `enabled = madvise` and `defrag = defer` (never `always` or `defer+madvise`), reserve optional static 2 MiB pages for RDMA pools alongside `LimitMEMLOCK=infinity`, and prefer the HCA's NUMA node on dual-socket hosts; see [Production deployment (EC, huge pages, and RDMA)](#production-deployment-ec-huge-pages-and-rdma) for full configuration and live verification commands.
 - **Disk layout**:
   - `cluster.state.dir` / `--state-dir` (`/var/lib/tsdb/NODE` via `StateDirectory=tsdb/%i`) holds the node's Raft log and identity. Put it on the local OS disk (mirrored boot SSD), **never** on NFS/CIFS (refused at start), and **never restore it from a backup** (a stale Raft log risks split-brain or lost commits).
   - Initialize each data disk once as the `tsdb` user with `tsdb disk init PATH[:nvme|ssd|hdd]` (omit `:CLASS` on bare disks so `tsdb` detects the class and measures `fdatasync` latency). Fast disks (`nvme`, `ssd`) hold the WAL, young parts, and `.ec` indexes; hard drives (`hdd`) hold one chunk store per disk.
@@ -108,6 +110,103 @@ status 1
 ```
 
 When you run this by hand, stop the three servers by their saved PIDs (`kill $(cat "$D"/n[123]/pid)`) and remove `"$D"` when finished.
+
+## Production deployment (EC, huge pages, and RDMA)
+
+This section brings together the recommended storage layout, erasure-coding tuning, systemd limits, Linux huge-page configuration, and dual-socket RDMA NUMA affinity for production fleets.
+
+### Storage and erasure-coding layout
+
+- **Two-tier disk placement (`:nvme` + `:hdd`)**: keep `cluster.state.dir` (`/var/lib/tsdb/NODE`) on a mirrored local OS SSD (never NFS, never restored from backup). Pair one or more fast NVMe disks (`:nvme`) for WAL segments, young `.part` files, and `.ec` metadata/indexes with capacity disks (`:hdd` — mounted XFS/ext4 directories or raw `/dev/disk/by-id/...` block devices) for settled EC chunk stores. Initialize every disk once as the `tsdb` user (never pass `--allow-shared-device` in production):
+  ```sh
+  runuser -u tsdb -- tsdb disk init /srv/tsdb/nvme0:nvme
+  runuser -u tsdb -- tsdb disk init /dev/disk/by-id/ata-HDD-SLOT0:hdd \
+      /dev/disk/by-id/ata-HDD-SLOT1:hdd
+  tsdb disk list /srv/tsdb/nvme0 /dev/disk/by-id/ata-HDD-SLOT0 /dev/disk/by-id/ata-HDD-SLOT1
+  ```
+- **Choosing EC geometry**:
+  - `ec=4+2`: minimum 6 storage nodes (**7+ recommended** for 1 spare), tolerates 2 simultaneous losses, ~`0.51×` settled footprint vs `replicas=3`.
+  - `ec=8+2`: minimum 10 storage nodes (**11+ recommended**), tolerates 2 simultaneous losses, ~`0.42×` settled footprint vs `replicas=3`.
+  - `ec=16+4` (or `ec=8+4`): minimum 20 (or 12) storage nodes (**21+ / 13+ recommended**), tolerates 4 simultaneous losses, ~`0.43×` settled footprint (`1.81 B/row`). Step up to `m = 4` above **20–30 TB per node** so the cluster survives a second failure while rebuilding a lost host.
+- **Scrub and rebuild bandwidth pacing**: tune live without restarting using `tsdb cluster settings set` (defaults: `scrub_days = 14`, `scrub_mb_s = 50`, `rebuild_mb_s = 200`, which automatically scales `4×` at margin 1 and runs unthrottled at margin 0):
+  ```sh
+  tsdb cluster settings show 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret
+  tsdb cluster settings set 192.0.2.11:7071 \
+      scrub_mb_s=100 rebuild_mb_s=300 \
+      --secret-file /etc/tsdb/cluster.secret
+  ```
+- **Systemd resource limits (`dist/tsdbd-cluster@.service`)**: keep `LimitNOFILE=1048576` (open `.part` files, chunk stores, peer links, and client connections) and `LimitMEMLOCK=infinity` (required for `io_uring` rings plus RDMA registered buffer pools and QP buffers). List every data-disk path in `ReadWritePaths=` via `systemctl edit tsdbd-cluster@NODE` (and `DeviceAllow=` if using raw block devices outside `sd`/`blkext`/`device-mapper`/`virtblk`).
+
+### Linux huge pages
+
+`tsdbd` requests 2 MiB huge pages selectively — only for large, long-lived working sets (`ltab`, `series_dict` >= 2 MiB, raw-disk buffers >= 2 MiB, and RDMA buffer pools >= 2 MiB).
+
+- **Transparent Huge Pages (`madvise` + `defer`, never `always` or `defer+madvise`)**: set `enabled = madvise` and `defrag = defer`, and persist with `systemd-tmpfiles`.
+  - Do **not** use `enabled = always`: promoting small, short-lived allocations bloats RSS via internal fragmentation.
+  - Do **not** use `defrag = defer+madvise` or `madvise`: both trigger synchronous direct reclaim and compaction on page faults inside `MADV_HUGEPAGE` regions, which can stall latency-sensitive paths on fragmented hosts. With `defrag = defer`, a fault allocates a free 2 MiB page immediately when available or falls back immediately to 4 KiB pages while `kcompactd`/`khugepaged` promote asynchronously in the background.
+  ```sh
+  echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+  echo defer | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
+
+  sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf <<'EOF'
+  w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+  w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+  EOF
+  sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf
+  ```
+- **Optional static 2 MiB HugeTLB pages for RDMA**: for server RDMA pools >= 2 MiB (`cluster.peer.rdma.pool_mb`, `client.rdma.pool_mb`), `tsdbd` tries `MAP_HUGETLB | MAP_HUGE_2MB` first (cutting HCA MTT/MR page-table entries by `512×` and speeding pool open/close dramatically) and falls back automatically to 2 MiB-aligned `MADV_HUGEPAGE` THP if no static pages are reserved or if `ibv_reg_mr` rejects HugeTLB (set `TSDB_RDMA_HUGETLB=0` in the service environment to keep `tsdbd` off another application's static huge-page reserve). (`libtsdbclient` uses 2 MiB-aligned `MADV_HUGEPAGE` by default so client connections stay `fork()`-safe and never deplete `tsdbd`'s static reserve; opt into static HugeTLB per client process with `TSDBC_RDMA_HUGETLB=1`.) Size static pages on single-socket hosts per configured RDMA device as `vm.nr_hugepages = devices * (peer_pool_mb + client_pool_mb) / 2 + headroom` (rounding each pool up to a 2 MiB multiple; e.g., 1 HCA with `128 MiB` peer + `256 MiB` client = `192` + `32` headroom = `224`). On dual-socket RDMA hosts, use per-node allocation below instead of global `vm.nr_hugepages`:
+  ```sh
+  sudo tee /etc/sysctl.d/99-tsdb-hugepages.conf <<'EOF'
+  vm.nr_hugepages = 224
+  EOF
+  sudo sysctl --system
+  ```
+  Anonymous `MAP_HUGETLB` works for the unprivileged `tsdb` user without `vm.hugetlb_shm_group`, while `ibv_reg_mr` still counts against `RLIMIT_MEMLOCK` (`LimitMEMLOCK=infinity`).
+
+### NUMA affinity on dual-socket RDMA hosts
+
+On dual-socket servers, placing `tsdbd`'s RDMA buffer pools on the remote NUMA node forces every RDMA DMA transfer across the UPI/xGMI inter-socket link, adding latency and consuming interconnect bandwidth.
+
+1. Find the NUMA node attached to the InfiniBand/RoCE HCA (`-1` means the firmware did not report a node; default to `0` there):
+   ```sh
+   HCA=mlx4_0   # or mlx5_0; check `ibv_devinfo -l`
+   HCA_NODE=$(cat "/sys/class/infiniband/$HCA/device/numa_node")
+   [ "$HCA_NODE" -lt 0 ] && HCA_NODE=0
+   echo "HCA $HCA is on NUMA node $HCA_NODE"
+   ```
+2. Write `/etc/tmpfiles.d/tsdb-hugepages.conf` with both the THP settings and the per-node 2 MiB HugeTLB reservation on `$HCA_NODE` (replaces global `vm.nr_hugepages` in `/etc/sysctl.d/99-tsdb-hugepages.conf`) and apply it idempotently:
+   ```sh
+   sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf <<EOF
+   w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+   w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+   w /sys/devices/system/node/node$HCA_NODE/hugepages/hugepages-2048kB/nr_hugepages - - - - 224
+   EOF
+   sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf
+   ```
+3. Prefer `$HCA_NODE` for `tsdbd` in a systemd drop-in (`systemctl edit tsdbd-cluster@NODE`). Use `NUMAPolicy=preferred` (not `bind`) so RDMA pools and hot tables allocate locally on `$HCA_NODE` while allowing spill to the second socket under heavy memory pressure instead of OOM-killing at half the host's RAM (use `NUMAPolicy=bind` only when your full working set fits inside one socket's RAM):
+   ```sh
+   sudo mkdir -p /etc/systemd/system/tsdbd-cluster@node1.service.d
+   sudo tee /etc/systemd/system/tsdbd-cluster@node1.service.d/override.conf <<EOF
+   [Service]
+   ReadWritePaths=/srv/tsdb/nvme0
+   LimitNOFILE=1048576
+   LimitMEMLOCK=infinity
+   NUMAPolicy=preferred
+   NUMAMask=$HCA_NODE
+   EOF
+   sudo systemctl daemon-reload && sudo systemctl restart tsdbd-cluster@node1
+   ```
+
+### Live verification
+
+Confirm THP promotion (`AnonHugePages` > 0 once `ltab`/memtables/THP pools are populated), static HugeTLB consumption (`HugePages_Free` drops by `pool_mb / 2`), and local NUMA placement on a running node:
+
+```sh
+PID=$(pgrep -n tsdbd)
+grep -E '^(Rss|AnonHugePages):' "/proc/$PID/smaps_rollup"
+grep -E '^(HugePages_Total|HugePages_Free|Hugepagesize|AnonHugePages):' /proc/meminfo
+cat /sys/devices/system/node/node0/hugepages/hugepages-2048kB/free_hugepages
+```
 
 ## Sizing
 

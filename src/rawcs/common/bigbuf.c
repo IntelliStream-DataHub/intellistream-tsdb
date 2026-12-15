@@ -5,9 +5,11 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "common/log.h"
 
@@ -115,6 +117,69 @@ static ISO_NORETURN void bb_oom(size_t n)
 
 static void drain(iso_bigbuf_pool *p, unsigned c, bool all, _Atomic uint64_t *count);
 
+#if !BB_ASAN
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+static int bb_thp_advise_ok(void)
+{
+	static int cached;
+	int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+	if (!v) {
+		int ok = 0;
+		int fd = open("/sys/kernel/mm/transparent_hugepage/defrag", O_RDONLY | O_CLOEXEC);
+		if (fd >= 0) {
+			char buf[128];
+			ssize_t n = read(fd, buf, sizeof buf - 1);
+			close(fd);
+			if (n > 0) {
+				buf[n] = '\0';
+				ok = (strstr(buf, "[defer]") != NULL || strstr(buf, "[never]") != NULL);
+			}
+		}
+		v = ok ? 1 : -1;
+		__atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+	}
+	return v > 0;
+}
+#endif
+
+static void *bb_mmap(size_t len)
+{
+#if defined(__linux__)
+	const size_t hp = (size_t)2 << 20;
+	if (len >= hp) {
+		long pgsz = sysconf(_SC_PAGESIZE);
+		size_t pg = (pgsz >= 4096 && (pgsz & (pgsz - 1)) == 0) ? (size_t)pgsz : 4096;
+		if (pg <= hp && len <= SIZE_MAX - hp - pg) {
+			size_t map_sz = (len + pg - 1) & ~(pg - 1);
+			size_t over = map_sz + hp;
+			void *raw = mmap(NULL, over, PROT_READ | PROT_WRITE,
+					 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (raw != MAP_FAILED) {
+				uintptr_t a = ((uintptr_t)raw + hp - 1) & ~(uintptr_t)(hp - 1);
+				size_t head = a - (uintptr_t)raw;
+				size_t tail = over - head - map_sz;
+				if (head)
+					(void)munmap(raw, head);
+				if (tail)
+					(void)munmap((uint8_t *)a + map_sz, tail);
+#ifdef MADV_HUGEPAGE
+				if (bb_thp_advise_ok())
+					(void)madvise((void *)a, map_sz, MADV_HUGEPAGE);
+#endif
+				return (void *)a;
+			}
+		}
+	}
+#endif
+	void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+	if (p != MAP_FAILED && len >= ((size_t)2 << 20) && bb_thp_advise_ok())
+		(void)madvise(p, len, MADV_HUGEPAGE);
+#endif
+	return p;
+}
+#endif
+
 static bb_hdr *map_new(iso_bigbuf_pool *p, size_t bytes, uint32_t cls)
 {
 	if (bytes > SIZE_MAX / 2)
@@ -127,12 +192,12 @@ static bb_hdr *map_new(iso_bigbuf_pool *p, size_t bytes, uint32_t cls)
 		bb_oom(len);
 	fresh = false; /* the sanitizer's memory is not zeroed */
 #else
-	base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	base = bb_mmap(len);
 	if (base == MAP_FAILED) {
 		/* What the lists hold is the one memory this module can give up by itself. */
 		for (unsigned c = 0; c < ISO_BIGBUF_CLASSES; c++)
 			drain(p, c, true, &p->ret_idle);
-		base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		base = bb_mmap(len);
 		if (base == MAP_FAILED)
 			bb_oom(len);
 	}

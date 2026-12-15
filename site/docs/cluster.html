@@ -265,6 +265,92 @@ tsdb cluster node prepare 192.0.2.11:7071 1 --to /usr/local/bin/tsdbd --secret-f
 # ... restart node 1 with the new binary, repeat for each node, then finish:
 tsdb cluster upgrade finish 192.0.2.11:7071 --secret-file /etc/tsdb/cluster.secret</code></pre>
 
+<h2 id="production">Production deployment (EC, huge pages, and RDMA)</h2>
+<p>For multi-node production clusters combining erasure coding, high series counts, and InfiniBand/RoCE RDMA, pair
+two-tier disk placement with selective Linux huge pages and NUMA affinity:</p>
+<ul>
+<li><strong>Storage &amp; EC layout</strong>: keep <code>cluster.state.dir</code> on a mirrored local OS SSD (never
+NFS, never restored from backup). Pair fast NVMe drives (<code>:nvme</code>) for WAL segments, young
+<code>.part</code> files, and <code>.ec</code> metadata/indexes with capacity drives (<code>:hdd</code>, mounted
+XFS/ext4 or raw <code>/dev/disk/by-id/...</code>) for settled EC chunk stores. Initialize every disk once with
+<code>tsdb disk init</code> (never pass <code>--allow-shared-device</code> in production). Choose
+<code>ec=4+2</code> (7+ nodes), <code>ec=8+2</code> (11+ nodes), or <code>ec=16+4</code> (21+ nodes; recommended
+above 20&ndash;30 TB per node so the cluster survives a second failure during rebuild).</li>
+<li><strong>Scrub, rebuild &amp; systemd limits</strong>: pace background I/O live without restarting via
+<code>tsdb cluster settings set</code> (defaults: <code>scrub_mb_s=50</code>, <code>rebuild_mb_s=200</code>,
+scaling 4&times; at margin 1 and unthrottled at margin 0). Keep <code>LimitNOFILE=1048576</code> and
+<code>LimitMEMLOCK=infinity</code> in systemd (already set in <code>dist/tsdbd-cluster@.service</code>) and list
+every data-disk path in <code>ReadWritePaths=</code> via <code>systemctl edit tsdbd-cluster@NODE</code>.</li>
+<li><strong>Linux huge pages</strong>: set Transparent Huge Pages to <code>enabled = madvise</code> and
+<code>defrag = defer</code> (persisted via <code>/etc/tmpfiles.d/tsdb-hugepages.conf</code>). Avoid
+<code>enabled = always</code> (bloats small allocations) and avoid <code>defrag = defer+madvise</code> (triggers
+synchronous direct reclaim/compaction on <code>MADV_HUGEPAGE</code> faults; <code>defer</code> falls back to 4 KiB
+immediately while <code>kcompactd</code>/<code>khugepaged</code> promote asynchronously). For RDMA deployments,
+optionally reserve static 2 MiB HugeTLB pages per RDMA device sized
+<code>devices &times; (peer_pool_mb + client_pool_mb) / 2</code> plus headroom
+(<code>vm.nr_hugepages</code> on single-socket hosts, or per-node below on dual-socket hosts; set
+<code>TSDB_RDMA_HUGETLB=0</code> to opt out) so RDMA pools use
+<code>MAP_HUGETLB | MAP_HUGE_2MB</code> directly without THP fallback; see <a href="server.html#hugepages">Linux huge
+pages</a> and <a href="benchmarks.html#hugepages">Selective huge pages benchmarks</a>.</li>
+</ul>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Production EC and huge-pages deployment"># 1. Initialize NVMe (WAL + young parts + .ec indexes) and capacity HDDs (settled EC chunks)
+runuser -u tsdb -- tsdb disk init /srv/tsdb/nvme0:nvme \
+  /dev/disk/by-id/ata-HDD-SLOT0:hdd \
+  /dev/disk/by-id/ata-HDD-SLOT1:hdd
+
+# 2. Tune live scrub and rebuild pacing (defaults: scrub_mb_s=50, rebuild_mb_s=200)
+tsdb cluster settings set 192.0.2.11:7071 \
+  scrub_mb_s=100 rebuild_mb_s=300 \
+  --secret-file /etc/tsdb/cluster.secret
+
+# 3. Persist selective THP (madvise) and non-blocking background compaction (defer)
+sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf &lt;&lt;'EOF'
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf
+
+# Optional (single-socket RDMA): static 2 MiB pages = (peer_pool_mb + client_pool_mb) / 2 + headroom
+# (On dual-socket hosts, skip this file and use the per-node NUMA reservation below instead.)
+sudo tee /etc/sysctl.d/99-tsdb-hugepages.conf &lt;&lt;'EOF'
+vm.nr_hugepages = 224
+EOF
+sudo sysctl --system</code></pre>
+<p><strong>NUMA affinity on dual-socket RDMA hosts</strong>: reserve static 2 MiB huge pages on the HCA's own NUMA node
+(instead of setting global <code>vm.nr_hugepages</code>) and configure <code>NUMAPolicy=preferred</code> so RDMA buffer
+pools allocate locally without crossing UPI/xGMI while still allowing memory spill under pressure (use
+<code>NUMAPolicy=bind</code> only when your working set fits inside one socket's RAM), then verify active huge pages
+with <code>smaps_rollup</code> and <code>/proc/meminfo</code>:</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Dual-socket RDMA NUMA affinity"># 1. Check which NUMA node owns the InfiniBand/RoCE HCA (-1 means unreported -&gt; default to 0)
+HCA=mlx4_0
+HCA_NODE=$(cat "/sys/class/infiniband/$HCA/device/numa_node")
+[ "$HCA_NODE" -lt 0 ] &amp;&amp; HCA_NODE=0
+echo "HCA $HCA is on NUMA node $HCA_NODE"
+
+# 2. Persist THP (madvise + defer) and per-node 2 MiB static huge pages (replaces vm.nr_hugepages)
+sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf &lt;&lt;EOF
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+w /sys/devices/system/node/node$HCA_NODE/hugepages/hugepages-2048kB/nr_hugepages - - - - 224
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf
+
+# 3. Prefer $HCA_NODE for tsdbd via systemd drop-in (allows remote RAM spill, avoids OOM):
+sudo mkdir -p /etc/systemd/system/tsdbd-cluster@node1.service.d
+sudo tee /etc/systemd/system/tsdbd-cluster@node1.service.d/override.conf &lt;&lt;EOF
+[Service]
+ReadWritePaths=/srv/tsdb/nvme0
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+NUMAPolicy=preferred
+NUMAMask=$HCA_NODE
+EOF
+sudo systemctl daemon-reload &amp;&amp; sudo systemctl restart tsdbd-cluster@node1</code></pre>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Linux huge pages" data-block="3"># Verify huge pages are active on a running tsdbd process
+PID=$(pgrep -n tsdbd)
+grep -E '^(Rss|AnonHugePages):' "/proc/$PID/smaps_rollup"
+grep -E '^(HugePages_Total|HugePages_Free|Hugepagesize|AnonHugePages):' /proc/meminfo</code></pre>
+
 <h2 id="next">Full tutorials and operations runbooks</h2>
 <ul>
 <li><a href="https://github.com/IntelliStream-DataHub/intellistream-tsdb/blob/main/docs/cluster-quickstart.md">docs/cluster-quickstart.md</a> &mdash; multi-host production setup, chrony, raw block devices, RDMA, and systemd units.</li>

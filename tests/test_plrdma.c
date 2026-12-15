@@ -760,6 +760,45 @@ static void test_pool(void)
             plr_pool_close(dp);
         }
     }
+    /* Non-2-MiB-multiple pool >= 2 MiB (3 MiB): verifies 2 MiB alignment on Linux, mmap_bytes unmap,
+     * TSDB_RDMA_HUGETLB=0 opt-out, and HugeTLB -> THP fallback retry when reg() fails on HugeTLB. */
+    {
+        struct plr_pool_cfg d = PLR_POOL_CFG_DEFAULT;
+        d.pool_bytes = (size_t)3 << 20;
+        d.rnr_retry = 0;
+        struct plr_pool *dp = plr_pool_open(&pfk_ops, &d, err, sizeof err);
+        CHECK(dp != NULL);
+        if (dp) {
+#ifdef __linux__
+            CHECK(f->mrs[0] != NULL && (((uintptr_t)f->mrs[0]->p & (((size_t)2 << 20) - 1)) == 0));
+#endif
+            struct plr_conn *x = plr_conn_new(dp, err, sizeof err);
+            CHECK(x != NULL);
+            if (x)
+                plr_conn_free(x);
+            struct plr_pool_stats st;
+            plr_pool_stats(dp, &st);
+            CHECK(st.free == st.slots && st.conns == 0);
+            plr_pool_close(dp);
+        }
+#if defined(__linux__) && defined(TSDB_TEST_HOOKS)
+        extern int plrdma_test_fake_hugetlb;
+        /* Simulate HugeTLB mapping whose first reg() fails: must unmap and retry on THP. */
+        plrdma_test_fake_hugetlb = 1;
+        f->fail_reg_once = 1;
+        dp = plr_pool_open(&pfk_ops, &d, err, sizeof err);
+        CHECK(dp != NULL && f->fail_reg_once == 0);
+        if (dp)
+            plr_pool_close(dp);
+        /* With TSDB_RDMA_HUGETLB=0, HugeTLB is skipped so a single reg failure is not retried. */
+        setenv("TSDB_RDMA_HUGETLB", "0", 1);
+        f->fail_reg_once = 1;
+        dp = plr_pool_open(&pfk_ops, &d, err, sizeof err);
+        CHECK(dp == NULL && f->fail_reg_once == 0);
+        unsetenv("TSDB_RDMA_HUGETLB");
+        plrdma_test_fake_hugetlb = 0;
+#endif
+    }
     CHECK(pfk_live_qps(f) == 0 && atomic_load(&f->violations) == 0);
     pfk_free(f);
 }

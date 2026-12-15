@@ -5,6 +5,7 @@
  * for the tests), so it compiles on every platform and links no RDMA library.
  */
 #include "plrdma.h"
+#include "../src/compat.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,6 +24,9 @@
 
 int plrdma_mutant;
 int plrdma_drain_ms = PLR_DRAIN_MS;
+#ifdef TSDB_TEST_HOOKS
+int plrdma_test_fake_hugetlb;
+#endif
 
 static _Atomic uint64_t g_credit_stalls;
 static _Atomic uint64_t g_rnr_retries;
@@ -48,6 +52,7 @@ struct plr_pool {
     struct plr_port port;
     uint8_t *base;
     size_t bytes;
+    size_t mmap_bytes; /* actual mmap length (2 MiB-rounded for MAP_HUGETLB so munmap never returns EINVAL) */
     struct plr_mr *mr;
     uint32_t lkey;
     pthread_mutex_t mu; /* a leaf: the free list and the counters */
@@ -240,6 +245,63 @@ bad:
 }
 #endif
 
+#if defined(__linux__) && defined(MAP_HUGETLB)
+#if defined(MAP_HUGE_2MB)
+#define PLR_MAP_HUGE_2MB MAP_HUGE_2MB
+#elif defined(MAP_HUGE_SHIFT)
+#define PLR_MAP_HUGE_2MB (21 << MAP_HUGE_SHIFT)
+#endif
+#endif
+
+/* Map an RDMA pool: on Linux for pools >= 2 MiB, try pre-reserved 2 MiB HugeTLB pages first when
+ * try_hugetlb is non-zero (reduces HCA MTT/MR page table entries by 512x), then fall back to a
+ * 2 MiB-aligned anonymous mapping via tsdb_mmap_huge + MADV_HUGEPAGE (RDMA pools are mapped once
+ * at startup outside engine locks). Stores the exact mapping length in *mmap_bytes_out so munmap()
+ * always passes a huge-page-aligned size for MAP_HUGETLB, and reports in *used_hugetlb_out whether
+ * MAP_HUGETLB succeeded. */
+static void *plr_pool_mmap(size_t bytes, int try_hugetlb, size_t *mmap_bytes_out, int *used_hugetlb_out)
+{
+    *mmap_bytes_out = bytes;
+    *used_hugetlb_out = 0;
+#ifdef __linux__
+    const size_t hp = TSDB_HUGEPAGE_BYTES;
+    if (bytes >= hp) {
+#ifdef TSDB_TEST_HOOKS
+        if (try_hugetlb && __atomic_load_n(&plrdma_test_fake_hugetlb, __ATOMIC_RELAXED)) {
+            void *p = tsdb_mmap_huge(bytes);
+            if (p != MAP_FAILED) {
+                *used_hugetlb_out = 1;
+                return p;
+            }
+        }
+#endif
+#if defined(MAP_HUGETLB) && defined(PLR_MAP_HUGE_2MB)
+        if (try_hugetlb && bytes <= SIZE_MAX - (hp - 1)) {
+            size_t hp_bytes = (bytes + hp - 1) & ~(hp - 1);
+            void *p = mmap(NULL, hp_bytes, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | PLR_MAP_HUGE_2MB, -1, 0);
+            if (p != MAP_FAILED) {
+                *mmap_bytes_out = hp_bytes;
+                *used_hugetlb_out = 1;
+                return p;
+            }
+        }
+#else
+        (void)try_hugetlb;
+#endif
+        void *p = tsdb_mmap_huge(bytes);
+#ifdef MADV_HUGEPAGE
+        if (p != MAP_FAILED)
+            (void)madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+        return p;
+    }
+#else
+    (void)try_hugetlb;
+#endif
+    return mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
 struct plr_pool *plr_pool_open(const struct plr_ops *ops, const struct plr_pool_cfg *cfg_in, char *err, size_t errlen)
 {
     if (!ops) {
@@ -316,13 +378,27 @@ struct plr_pool *plr_pool_open(const struct plr_ops *ops, const struct plr_pool_
         free(p);
         return NULL;
     }
-    p->base = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const char *ht = getenv("TSDB_RDMA_HUGETLB");
+    int try_hugetlb = !(ht && strcmp(ht, "0") == 0);
+    int used_hugetlb = 0;
+    p->base = plr_pool_mmap(bytes, try_hugetlb, &p->mmap_bytes, &used_hugetlb);
     p->free = malloc(sizeof *p->free * p->nslots);
     if (p->base == MAP_FAILED || !p->free) {
         snprintf(err, errlen, "RDMA: cannot map a pool of %zu bytes", bytes);
         goto fail;
     }
     p->mr = ops->reg(p->dev, p->base, bytes, &p->lkey);
+    if (!p->mr && used_hugetlb) {
+        /* Some verb configurations (e.g. RDMAV_FORK_SAFE without RDMAV_HUGEPAGES_SAFE) reject
+         * registering HugeTLB memory: fall back to 2 MiB-aligned anonymous THP memory and retry. */
+        munmap(p->base, p->mmap_bytes);
+        p->base = plr_pool_mmap(bytes, 0, &p->mmap_bytes, &used_hugetlb);
+        if (p->base == MAP_FAILED) {
+            snprintf(err, errlen, "RDMA: cannot map a pool of %zu bytes", bytes);
+            goto fail;
+        }
+        p->mr = ops->reg(p->dev, p->base, bytes, &p->lkey);
+    }
     if (!p->mr) {
         snprintf(err, errlen, "RDMA: registering the pool of %zu KiB failed: %s", bytes / 1024, strerror(errno));
         goto fail;
@@ -334,7 +410,7 @@ struct plr_pool *plr_pool_open(const struct plr_ops *ops, const struct plr_pool_
 fail:;
     int e = errno ? errno : ENOMEM;
     if (p->base != MAP_FAILED && p->base)
-        munmap(p->base, bytes);
+        munmap(p->base, p->mmap_bytes);
     free(p->free);
     ops->dev_close(p->dev);
     pthread_mutex_destroy(&p->mu);
@@ -356,7 +432,7 @@ void plr_pool_close(struct plr_pool *p)
     }
     p->ops->dereg(p->mr);
     p->ops->dev_close(p->dev);
-    munmap(p->base, p->bytes);
+    munmap(p->base, p->mmap_bytes);
     free(p->free);
     pthread_mutex_destroy(&p->mu);
     free(p);

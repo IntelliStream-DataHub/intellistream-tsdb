@@ -5,7 +5,7 @@
  * search. latest.c is the slow path (latest_at) that defines the answer; this file keeps a table that must give
  * exactly the same one:
  *
- *  - the entries (16 bytes per series, in pages of 65,536) are read and written only under latest_rw, and every
+ *  - the entries (16 bytes per series, in pages of 131,072, 2 MiB per entry slab) are read and written only under latest_rw, and every
  *    write section bumps lgen. Publishers (flush, large insert, replay, delete, replace) fold the part writer's
  *    per-series (R, N) lists into the entries in the same section that lists their parts (lt_begin, lt_end);
  *  - the memtables hold the newer rows; mt_add keeps top_nn and a few flags per series (internal.h, mt_series), so a
@@ -103,11 +103,15 @@ int lf_granule(lfold **lf, size_t *n, size_t *cap, uint32_t series, int type, co
 
 /* ---- pages and entries (the caller holds latest_rw; pages are made only for writing) ---- */
 
-/* Lazy-zero anonymous mapping on Linux so making pages under latest_rw never stalls concurrent
- * QUERY_LATEST readers behind synchronous 1 MiB calloc zero-fills (or glibc heap growth). */
+/* Lazy-zero anonymous mapping on Linux (2 MiB-aligned + MADV_HUGEPAGE so the 2 MiB entry array
+ * promotes to a single 2 MiB THP) so making pages under latest_rw never stalls concurrent
+ * QUERY_LATEST readers behind synchronous calloc zero-fills (or glibc heap growth). */
 static lt_page *lt_page_alloc(void)
 {
-#ifndef __APPLE__
+#ifdef __linux__
+    void *p = tsdb_mmap_huge(LT_PAGE_BYTES);
+    return p == MAP_FAILED ? NULL : p;
+#elif !defined(__APPLE__)
     void *p = mmap(NULL, LT_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 #else

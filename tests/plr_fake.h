@@ -104,7 +104,7 @@ struct pfk_fab {
      * pair of that lid (an upgrade's own message, whatever ran on the fabric before: an acceptor's READY is the first
      * send of its queue pair, a dialer's GO the second) */
     int hold_lid, hold_nth;
-    int fail_reg, fail_qp_new, fail_dev;
+    int fail_reg, fail_reg_once, fail_qp_new, fail_dev;
     union { _Atomic int fail_rts; uint64_t fail_rts_word_; };
     _Atomic int fail_cm_listen, fail_cm_dial, fail_cm_addr, fail_cm_route, fail_cm_connect, fail_cm_accept;
     /* slow_flush: a queue pair in error flushes one work request per queue and tick, in order (as an HCA does:
@@ -422,7 +422,7 @@ static void pfk_dev_close(struct plr_dev *d) { free(d); }
 
 static struct plr_mr *pfk_reg(struct plr_dev *d, void *p, size_t n, uint32_t *lkey)
 {
-    if (d->f->fail_reg) {
+    if (d->f->fail_reg || (d->f->fail_reg_once && d->f->fail_reg_once-- > 0)) {
         errno = ENOMEM;
         return NULL;
     }

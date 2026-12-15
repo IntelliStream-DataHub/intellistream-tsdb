@@ -2179,7 +2179,7 @@ typedef struct ret_table {
  * t = ts ^ INT64_MAX, so all-zero memory is "empty" (ts = TSDB_TS_MAX is never a row's). Known: bit clear, the
  * newest non-null row in the parts is (ts, slot x). Unknown: bit set, t holds a bound u (every non-null row in the
  * parts is at or below it), x = 0. Read and written only under `rw` (latest_rw). */
-#define LT_PAGE_BITS 16
+#define LT_PAGE_BITS 17
 #define LT_PAGE (1u << LT_PAGE_BITS)
 #define LT_MAXPAGES (1u << (31 - LT_PAGE_BITS))
 typedef struct lt_page {

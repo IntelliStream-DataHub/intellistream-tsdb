@@ -34,14 +34,32 @@ static uint64_t name_hash(const series_dict *d, const char *s, size_t len) { ret
 
 static inline uint16_t hash_tag(uint64_t h) { return (uint16_t)(h >> 48); }
 
+static size_t series_tab_bytes(uint32_t cap)
+{
+    size_t stride = sizeof(char *) + sizeof(uint16_t) + sizeof(uint8_t) + sizeof(uint8_t);
+    return sizeof(series_tab) + (size_t)cap * stride;
+}
+
 static series_tab *series_tab_alloc(uint32_t cap)
 {
     size_t stride = sizeof(char *) + sizeof(uint16_t) + sizeof(uint8_t) + sizeof(uint8_t);
     if ((size_t)cap > (SIZE_MAX - sizeof(series_tab)) / stride)
         return NULL;
-    series_tab *t = malloc(sizeof *t + (size_t)cap * stride);
-    if (!t)
-        return NULL;
+    size_t bytes = sizeof(series_tab) + (size_t)cap * stride;
+    series_tab *t;
+#ifdef __linux__
+    if (bytes >= TSDB_HUGEPAGE_BYTES) {
+        void *p = tsdb_mmap_huge(bytes);
+        if (p == MAP_FAILED)
+            return NULL;
+        t = p;
+    } else
+#endif
+    {
+        t = malloc(bytes);
+        if (!t)
+            return NULL;
+    }
     t->older = NULL;
     t->names = (char **)((uint8_t *)t + sizeof *t);
     t->lens = (uint16_t *)(t->names + cap);
@@ -50,6 +68,50 @@ static series_tab *series_tab_alloc(uint32_t cap)
     t->cap = cap;
     t->pad = 0;
     return t;
+}
+
+static void series_tab_free(series_tab *t)
+{
+    if (!t)
+        return;
+#ifdef __linux__
+    size_t bytes = series_tab_bytes(t->cap);
+    if (bytes >= TSDB_HUGEPAGE_BYTES) {
+        tsdb_zap_slices(t, bytes);
+        munmap(t, bytes);
+        return;
+    }
+#endif
+    free(t);
+}
+
+static series_slot *series_slot_alloc(size_t cap)
+{
+    if (cap > SIZE_MAX / sizeof(series_slot))
+        return NULL;
+    size_t bytes = cap * sizeof(series_slot);
+#ifdef __linux__
+    if (bytes >= TSDB_HUGEPAGE_BYTES) {
+        void *p = tsdb_mmap_huge(bytes);
+        return p == MAP_FAILED ? NULL : (series_slot *)p;
+    }
+#endif
+    return calloc(cap, sizeof(series_slot));
+}
+
+static void series_slot_free(series_slot *t, size_t cap)
+{
+    if (!t)
+        return;
+    size_t bytes = cap * sizeof(series_slot);
+#ifdef __linux__
+    if (bytes >= TSDB_HUGEPAGE_BYTES) {
+        tsdb_zap_slices(t, bytes);
+        munmap(t, bytes);
+        return;
+    }
+#endif
+    tsdb_free_big(t, bytes);
 }
 
 static series_tab *series_tab_grow_prep(series_tab *old, uint32_t n)
@@ -75,7 +137,7 @@ static series_slot *table_grow_prep(const series_dict *d, const series_tab *tab,
     size_t cap = d->tcap ? d->tcap * 2 : 1024;
     while ((uint64_t)(n + 1) * 2 > cap)
         cap *= 2;
-    series_slot *t = calloc(cap, sizeof *t);
+    series_slot *t = series_slot_alloc(cap);
     if (!t)
         return NULL;
     size_t mask = cap - 1;
@@ -103,7 +165,7 @@ static int table_grow(series_dict *d, series_slot **old_out, size_t *old_cap_out
         *old_out = d->table;
         *old_cap_out = d->tcap;
     } else if (d->table) {
-        tsdb_free_big(d->table, d->tcap * sizeof *d->table);
+        series_slot_free(d->table, d->tcap);
     }
     d->table = t;
     d->tcap = cap;
@@ -158,7 +220,7 @@ static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t ha
         copy = malloc(len + 1);
         if (!copy) {
             if (own_ntab)
-                free(ntab);
+                series_tab_free(ntab);
             return TSDB_ERR_NOMEM;
         }
         memcpy(copy, name, len);
@@ -169,7 +231,7 @@ static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t ha
         if (own_copy)
             free(copy);
         if (own_ntab)
-            free(ntab);
+            series_tab_free(ntab);
         return TSDB_ERR_NOMEM;
     }
     if (pre_table) {
@@ -177,7 +239,7 @@ static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t ha
             *old_table_out = d->table;
             *old_tcap_out = d->tcap;
         } else if (d->table) {
-            tsdb_free_big(d->table, d->tcap * sizeof *d->table);
+            series_slot_free(d->table, d->tcap);
         }
         d->table = pre_table;
         d->tcap = pre_tcap;
@@ -186,7 +248,7 @@ static int dict_add_ex(series_dict *d, const char *name, size_t len, uint64_t ha
             if (own_copy)
                 free(copy);
             if (own_ntab)
-                free(ntab);
+                series_tab_free(ntab);
             return TSDB_ERR_NOMEM;
         }
     }
@@ -332,7 +394,7 @@ int series_open(series_dict *d, int dirfd, const char *file, bool read_only, boo
     if (cur) {
         for (series_tab *t = cur->older, *o; t; t = o) {
             o = t->older;
-            free(t);
+            series_tab_free(t);
         }
         cur->older = NULL;
     }
@@ -436,7 +498,7 @@ int series_reload(series_dict *d, int dirfd)
         d->file_off = from + (pos > start ? pos : start);
         pthread_mutex_unlock(&d->lock);
         for (size_t i = 0; i < nold; i++)
-            tsdb_free_big(old_tabs[i].t, old_tabs[i].cap * sizeof *old_tabs[i].t);
+            series_slot_free(old_tabs[i].t, old_tabs[i].cap);
         free(buf);
     }
     pthread_mutex_unlock(&d->append_lock);
@@ -453,13 +515,13 @@ void series_close(series_dict *d)
         free(cur->names[i]);
     for (series_tab *t = cur, *o; t; t = o) {
         o = t->older;
-        free(t);
+        series_tab_free(t);
     }
     atomic_store_explicit(&d->tab, NULL, memory_order_relaxed);
     d->names = NULL;
     d->types = NULL;
     d->flags = NULL;
-    free(d->table);
+    series_slot_free(d->table, d->tcap);
     d->table = NULL;
     if (d->fd >= 0)
         close(d->fd);
@@ -554,8 +616,8 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
         }
         if (!prep_ok) {
             free(pre_copy);
-            free(pre_tab);
-            free(pre_table);
+            series_tab_free(pre_tab);
+            series_slot_free(pre_table, pre_tcap);
             pre_copy = NULL;
             pre_tab = NULL;
             pre_table = NULL;
@@ -588,11 +650,11 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
     }
     pthread_mutex_unlock(&d->lock);
     if (old_table)
-        tsdb_free_big(old_table, old_tcap * sizeof *old_table);
+        series_slot_free(old_table, old_tcap);
     free(pre_copy);
-    free(pre_tab);
+    series_tab_free(pre_tab);
     if (pre_table)
-        tsdb_free_big(pre_table, pre_tcap * sizeof *pre_table);
+        series_slot_free(pre_table, pre_tcap);
     pthread_mutex_unlock(&d->append_lock);
     if (rc != 0)
         dict_hook(d, DICT_AT_FAILED, name);

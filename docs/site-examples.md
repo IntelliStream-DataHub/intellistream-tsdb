@@ -348,3 +348,100 @@ mvn -f client/java-native/pom.xml install -DskipTests
 make build/libtsdb.so
 mvn -f client/java-embedded/pom.xml install -DskipTests
 ```
+
+## Linux huge pages
+
+```sh
+# Inspect current Transparent Huge Pages (THP) settings
+cat /sys/kernel/mm/transparent_hugepage/enabled
+cat /sys/kernel/mm/transparent_hugepage/defrag
+
+# Enable selective THP (madvise) and non-blocking background compaction (defer)
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+echo defer | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
+
+# Persist across reboots with systemd-tmpfiles
+sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf <<'EOF'
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf
+```
+
+```sh
+# Optional (single-socket RDMA hosts): reserve static 2 MiB HugeTLB pages for MAP_HUGETLB
+# Example: 128 MiB peer pool + 256 MiB client pool = 384 MiB -> 192 pages of 2 MiB (+ headroom = 224)
+# (On dual-socket hosts, reserve per-node below instead of setting global vm.nr_hugepages.)
+sudo tee /etc/sysctl.d/99-tsdb-hugepages.conf <<'EOF'
+vm.nr_hugepages = 224
+EOF
+sudo sysctl --system
+
+# Ensure the tsdbd systemd unit allows locking the RDMA pool + QP buffers + io_uring rings:
+#   LimitMEMLOCK=infinity   (already set in dist/tsdbd-cluster@.service)
+```
+
+```sh
+# Verify huge pages are active on a running tsdbd process
+PID=$(pgrep -n tsdbd)
+grep -E '^(Rss|AnonHugePages):' "/proc/$PID/smaps_rollup"
+grep -E '^(HugePages_Total|HugePages_Free|Hugepagesize|AnonHugePages):' /proc/meminfo
+```
+
+## Dual-socket RDMA NUMA affinity
+
+```sh
+# 1. Check which NUMA node owns the InfiniBand/RoCE HCA (-1 means unreported -> default to 0)
+HCA=mlx4_0
+HCA_NODE=$(cat "/sys/class/infiniband/$HCA/device/numa_node")
+[ "$HCA_NODE" -lt 0 ] && HCA_NODE=0
+echo "HCA $HCA is on NUMA node $HCA_NODE"
+
+# 2. Persist THP (madvise + defer) and per-node 2 MiB static huge pages (replaces vm.nr_hugepages)
+sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf <<EOF
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+w /sys/devices/system/node/node$HCA_NODE/hugepages/hugepages-2048kB/nr_hugepages - - - - 224
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf
+
+# 3. Prefer $HCA_NODE for tsdbd via systemd drop-in (allows remote RAM spill, avoids OOM):
+sudo mkdir -p /etc/systemd/system/tsdbd-cluster@node1.service.d
+sudo tee /etc/systemd/system/tsdbd-cluster@node1.service.d/override.conf <<EOF
+[Service]
+ReadWritePaths=/srv/tsdb/nvme0
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+NUMAPolicy=preferred
+NUMAMask=$HCA_NODE
+EOF
+sudo systemctl daemon-reload && sudo systemctl restart tsdbd-cluster@node1
+```
+
+## Production EC and huge-pages deployment
+
+```sh
+# 1. Initialize NVMe (WAL + young parts + .ec indexes) and capacity HDDs (settled EC chunks)
+runuser -u tsdb -- tsdb disk init /srv/tsdb/nvme0:nvme \
+  /dev/disk/by-id/ata-HDD-SLOT0:hdd \
+  /dev/disk/by-id/ata-HDD-SLOT1:hdd
+
+# 2. Tune live scrub and rebuild pacing (defaults: scrub_mb_s=50, rebuild_mb_s=200)
+tsdb cluster settings set 192.0.2.11:7071 \
+  scrub_mb_s=100 rebuild_mb_s=300 \
+  --secret-file /etc/tsdb/cluster.secret
+
+# 3. Persist selective THP (madvise) and non-blocking background compaction (defer)
+sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf <<'EOF'
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf
+
+# Optional (single-socket RDMA): static 2 MiB pages = (peer_pool_mb + client_pool_mb) / 2 + headroom
+# (On dual-socket hosts, skip this file and use the per-node NUMA reservation below instead.)
+sudo tee /etc/sysctl.d/99-tsdb-hugepages.conf <<'EOF'
+vm.nr_hugepages = 224
+EOF
+sudo sysctl --system
+```

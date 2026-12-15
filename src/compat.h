@@ -305,8 +305,10 @@ static inline int tsdb_cond_timedwait_ms(pthread_cond_t *cv, pthread_mutex_t *mu
 #ifdef __APPLE__
 static inline void tsdb_free_big(void *p, size_t n) { free(p); }
 #else
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #define TSDB_FREE_BIG_MIN ((size_t)16 << 20)  /* below this the plain munmap is under 0.7 ms, and zapping pages the heap would
@@ -333,8 +335,15 @@ static inline void tsdb_zap_slices_pg(void *p, size_t n, uintptr_t pg)
     if (!p || n < TSDB_FREE_BIG_MIN)
         return;
     uintptr_t a = ((uintptr_t)p + pg - 1) & ~(pg - 1), e = ((uintptr_t)p + n) & ~(pg - 1);
-    for (; a < e; a += TSDB_FREE_BIG_SLICE)
-        madvise((void *)a, e - a < TSDB_FREE_BIG_SLICE ? e - a : TSDB_FREE_BIG_SLICE, MADV_DONTNEED);
+    /* Align interior slices to TSDB_FREE_BIG_SLICE (2 MiB) boundaries so MADV_DONTNEED zaps
+     * whole 2 MiB THPs without splitting PMDs when p is not 2 MiB-aligned (e.g. malloc/mremap). */
+    while (a < e) {
+        uintptr_t step = pg < TSDB_FREE_BIG_SLICE ? (TSDB_FREE_BIG_SLICE - (a & (TSDB_FREE_BIG_SLICE - 1))) : pg;
+        if (step > e - a)
+            step = e - a;
+        madvise((void *)a, step, MADV_DONTNEED);
+        a += step;
+    }
 }
 static inline void tsdb_zap_slices(void *p, size_t n)
 {
@@ -345,6 +354,97 @@ static inline void tsdb_free_big(void *p, size_t n)
     tsdb_zap_slices(p, n);
     free(p);
 }
+#ifdef __linux__
+#define TSDB_HUGEPAGE_BYTES ((size_t)2 << 20)
+
+/* True iff the kernel THP defrag sysfs string selects non-blocking [defer] or [never].
+ * Under [madvise], [defer+madvise], or [always], MADV_HUGEPAGE triggers synchronous direct
+ * reclaim and compaction on page faults (which would stall engine locks such as latest_rw on
+ * fragmented hosts like stock RHEL/AlmaLinux 10 where enabled=[always] and defrag=[madvise]).
+ * Note: RDMA pools (server/plrdma.c, client/tsdb_rdma.c) intentionally call MADV_HUGEPAGE
+ * unconditionally outside engine locks at pool/connection open, where ibv_reg_mr pins the pool. */
+static inline int tsdb_thp_defrag_str_ok(const char *s)
+{
+    return s && (strstr(s, "[defer]") != NULL || strstr(s, "[never]") != NULL);
+}
+
+static inline int tsdb_thp_advise_ok(void)
+{
+    static int cached; /* 0: uninit, 1: ok, -1: unsafe */
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (!v) {
+        int ok = 0;
+        int fd = open("/sys/kernel/mm/transparent_hugepage/defrag", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[128];
+            ssize_t n = read(fd, buf, sizeof buf - 1);
+            close(fd);
+            if (n > 0) {
+                buf[n] = '\0';
+                ok = tsdb_thp_defrag_str_ok(buf);
+            }
+        }
+        v = ok ? 1 : -1;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v > 0;
+}
+
+/* Anonymous mapping of sz bytes, 2 MiB-aligned when sz >= 2 MiB so Linux THP promotes every full
+ * 2 MiB PMD range instead of staying on 4 KiB pages when VMA placement is unaligned. Advises
+ * MADV_HUGEPAGE only when kernel THP defrag is [defer] or [never] so faults never trigger
+ * synchronous compaction. Caller unmaps with munmap(p, sz). */
+static inline void *tsdb_mmap_huge(size_t sz)
+{
+    const size_t hp = TSDB_HUGEPAGE_BYTES;
+    if (sz >= hp) {
+        uintptr_t pg = tsdb_page_size();
+        if (pg <= hp && sz <= SIZE_MAX - hp - pg) {
+            size_t map_sz = (sz + pg - 1) & ~(size_t)(pg - 1);
+            size_t over = map_sz + hp;
+            void *raw = mmap(NULL, over, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                uintptr_t a = ((uintptr_t)raw + hp - 1) & ~(uintptr_t)(hp - 1);
+                size_t head = a - (uintptr_t)raw;
+                size_t tail = over - head - map_sz;
+                if (head)
+                    munmap(raw, head);
+                if (tail)
+                    munmap((uint8_t *)a + map_sz, tail);
+#ifdef MADV_HUGEPAGE
+                if (tsdb_thp_advise_ok())
+                    (void)madvise((void *)a, map_sz, MADV_HUGEPAGE);
+#endif
+                return (void *)a;
+            }
+        }
+    }
+    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#ifdef MADV_HUGEPAGE
+    if (p != MAP_FAILED && sz >= hp && tsdb_thp_advise_ok())
+        (void)madvise(p, sz, MADV_HUGEPAGE);
+#endif
+    return p;
+}
+
+/* Advise MADV_HUGEPAGE on whole kernel pages inside [p, p + sz) when sz >= 2 MiB and kernel THP
+ * defrag is [defer] or [never]. Safe on arbitrary page-containing spans. */
+static inline void tsdb_madvise_huge(void *p, size_t sz)
+{
+#ifdef MADV_HUGEPAGE
+    if (!p || sz < TSDB_HUGEPAGE_BYTES || !tsdb_thp_advise_ok())
+        return;
+    uintptr_t pg = tsdb_page_size();
+    uintptr_t a = ((uintptr_t)p + pg - 1) & ~(pg - 1);
+    uintptr_t e = ((uintptr_t)p + sz) & ~(pg - 1);
+    if (e > a && e - a >= TSDB_HUGEPAGE_BYTES)
+        (void)madvise((void *)a, e - a, MADV_HUGEPAGE);
+#else
+    (void)p;
+    (void)sz;
+#endif
+}
+#endif
 #endif
 
 /* A DIR of its own on the directory dirfd names: openat(dirfd, ".") opens a new open file description with an

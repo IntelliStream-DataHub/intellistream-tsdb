@@ -180,7 +180,7 @@ typedef struct tsdb_options {
     int stats_sweep_mb_s;    /* the sweeper reads at most this many MB/s of granule indexes (a hard cap: more work
                               * makes the numbers older, never the sweeper dearer); 0: 256; negative: no cap */
     size_t latest_cache;     /* bytes of memory for the latest tables of the whole process (16 bytes a series, in
-                              * pages of 65,536), shared by its volumes first come, first served; default RAM / 16;
+                              * pages of 131,072), shared by its volumes first come, first served; default RAM / 16;
                               * 0: no table, every tsdb_latest is answered from the parts and memtables (the same
                               * answers, 50 to 100 times slower per series). Followers and read-only opens keep none.
                               * A series beyond the budget is answered the same way (design-latest.md) */

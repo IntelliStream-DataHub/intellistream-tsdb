@@ -1322,7 +1322,7 @@ $(B)/bkcopy.o: server/bkcopy.c server/bkcopy.h src/bkstore.h src/bkcut.h src/chu
 $(B)/peerlink.o: server/peerlink.c server/peerlink.h server/pltransport.h server/plrdma.h $(PLCHECK_HDR) client/tsdb_crypto.h src/compat.h src/compat_triple.h server/meta.h $(B)/rdma.flags | $(B)
 	$(CC) $(CFLAGS) $(RDMA_FLAGS) -DTSDB_BUILD_VERSION='"$(TSDB_VERSION)"' -Iclient -c -o $@ $<
 # the verbs transport under peerlink (plrdma.h): no verbs header, every verb through struct plr_ops
-$(B)/plrdma.o: server/plrdma.c server/plrdma.h server/pltransport.h | $(B)
+$(B)/plrdma.o: server/plrdma.c server/plrdma.h server/pltransport.h src/compat.h | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 # rdma.flags holds RDMA_FLAGS and changes only when they do: headers installed later, RDMA_CFLAGS or NO_RDMA given,
 # rebuild plrdma_dl.o (and tsdbd) instead of keeping the object built the other way

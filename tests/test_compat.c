@@ -109,6 +109,94 @@ static void test_cond_mono(void)
     pthread_mutex_destroy(&a.mu);
 }
 
+#ifdef __linux__
+static int smaps_vma_has_hg(const void *addr)
+{
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f)
+        return -1;
+    uintptr_t want = (uintptr_t)addr;
+    char line[512];
+    int in_vma = 0, found = -1;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long lo = 0, hi = 0;
+        if (sscanf(line, "%llx-%llx ", &lo, &hi) == 2 && strchr(line, '-')) {
+            in_vma = (want >= (uintptr_t)lo && want < (uintptr_t)hi);
+            if (in_vma)
+                found = 0;
+        } else if (in_vma && strncmp(line, "VmFlags:", 8) == 0) {
+            found = (strstr(line + 8, " hg") != NULL);
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void test_huge_helpers(void)
+{
+    const size_t hp = TSDB_HUGEPAGE_BYTES;
+    /* THP defrag sysfs parser: only [defer] and [never] allow MADV_HUGEPAGE. */
+    CHECK(tsdb_thp_defrag_str_ok("always [defer] defer+madvise madvise never\n") == 1);
+    CHECK(tsdb_thp_defrag_str_ok("always defer defer+madvise madvise [never]\n") == 1);
+    CHECK(tsdb_thp_defrag_str_ok("always defer [defer+madvise] madvise never\n") == 0);
+    CHECK(tsdb_thp_defrag_str_ok("always defer defer+madvise [madvise] never\n") == 0);
+    CHECK(tsdb_thp_defrag_str_ok("[always] defer defer+madvise madvise never\n") == 0);
+    CHECK(tsdb_thp_defrag_str_ok(NULL) == 0);
+    /* Exact 2 MiB mapping: must be 2 MiB-aligned, VmFlags hg matches tsdb_thp_advise_ok(), exact unmap. */
+    size_t sz1 = hp;
+    uint8_t *p1 = tsdb_mmap_huge(sz1);
+    CHECK(p1 != MAP_FAILED);
+    if (p1 != MAP_FAILED) {
+        CHECK(((uintptr_t)p1 & (hp - 1)) == 0);
+        p1[0] = 0x11;
+        p1[sz1 - 1] = 0x22;
+        CHECK(p1[0] == 0x11 && p1[sz1 - 1] == 0x22);
+        int hg = smaps_vma_has_hg(p1);
+        if (hg >= 0)
+            CHECK(hg == (tsdb_thp_advise_ok() ? 1 : 0));
+        CHECK(munmap(p1, sz1) == 0);
+    }
+    /* Non-2-MiB-multiple >= 2 MiB (like LT_PAGE_BYTES = 2 MiB + 16 KiB): 2 MiB-aligned, exact unmap. */
+    size_t sz2 = hp + 16384;
+    uint8_t *p2 = tsdb_mmap_huge(sz2);
+    CHECK(p2 != MAP_FAILED);
+    if (p2 != MAP_FAILED) {
+        CHECK(((uintptr_t)p2 & (hp - 1)) == 0);
+        p2[0] = 0x33;
+        p2[hp] = 0x44;
+        p2[sz2 - 1] = 0x55;
+        CHECK(p2[0] == 0x33 && p2[hp] == 0x44 && p2[sz2 - 1] == 0x55);
+        CHECK(munmap(p2, sz2) == 0);
+    }
+    /* Sub-2-MiB pass-through mapping. */
+    size_t sz3 = 4096;
+    uint8_t *p3 = tsdb_mmap_huge(sz3);
+    CHECK(p3 != MAP_FAILED);
+    if (p3 != MAP_FAILED) {
+        p3[0] = 0x66;
+        p3[sz3 - 1] = 0x77;
+        CHECK(munmap(p3, sz3) == 0);
+    }
+    /* tsdb_madvise_huge: NULL, small, and unaligned >= 2 MiB mmap spans are safe. */
+    tsdb_madvise_huge(NULL, hp * 2);
+    uint8_t small[64];
+    memset(small, 0xaa, sizeof small);
+    tsdb_madvise_huge(small, sizeof small);
+    CHECK(small[0] == 0xaa && small[63] == 0xaa);
+    size_t sz4 = hp * 2 + 8192;
+    uint8_t *raw = mmap(NULL, sz4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(raw != MAP_FAILED);
+    if (raw != MAP_FAILED) {
+        raw[0] = 0xab;
+        raw[sz4 - 1] = 0xcd;
+        tsdb_madvise_huge(raw + 17, sz4 - 17);
+        CHECK(raw[0] == 0xab && raw[sz4 - 1] == 0xcd);
+        CHECK(munmap(raw, sz4) == 0);
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     th_watchdog("test_compat", 1200);
@@ -184,6 +272,9 @@ int main(int argc, char **argv)
     close(dfd);
     unlink(path);
     test_cond_mono();
+#ifdef __linux__
+    test_huge_helpers();
+#endif
     if (failures) {
         fprintf(stderr, "test_compat: %d failures\n", failures);
         return 1;

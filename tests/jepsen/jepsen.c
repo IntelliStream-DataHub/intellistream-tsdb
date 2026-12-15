@@ -6899,7 +6899,7 @@ static void salvage_live_latest_check(void)
     tsdb_options o;
     tsdb_options_init(&o);
     o.partition_ms = PARTITION_MS;
-    o.latest_cache = 16u << 20; /* 16 MiB: enough for page 0 of ltab (1 MiB per 65,536-series page) */
+    o.latest_cache = 16u << 20; /* 16 MiB: enough for page 0 of ltab (2 MiB + 16 KiB per 131,072-series page) */
     tsdb *db = NULL;
     int rc = tsdb_open(dbdir, &o, &db);
     if (rc != 0 || !db) {

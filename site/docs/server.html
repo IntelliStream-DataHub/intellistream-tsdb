@@ -143,6 +143,109 @@ as in the quick starts of other databases. Use it only on your own machine.</p>
 <pre><code class="language-sh" data-src="docs/site-examples.md#Server thread budgeting"># 16 worker threads, 16 query threads, cap any single large query at 4 threads
 tsdbd --dir /data/sensors --workers 16 --query-threads 16 --request-threads 4</code></pre>
 
+<h2 id="hugepages">Linux huge pages</h2>
+<p>On Linux, <code>tsdbd</code> selectively requests 2 MiB huge pages only for large, long-lived working sets so the
+CPU and RDMA NIC spend fewer cycles walking 4 KiB page tables (see
+<a href="benchmarks.html#hugepages">Selective huge pages benchmarks</a> and the
+<a href="cluster.html#production">production EC + huge-pages deployment guide</a>):</p>
+<ul>
+<li><strong>Latest-value table (<code>ltab</code>)</strong>, <strong>series dictionary tables (&ge; 2 MiB)</strong>,
+and <strong>raw-disk buffers (&ge; 2 MiB)</strong> request 2 MiB huge pages via <code>MADV_HUGEPAGE</code> (with
+explicit 2 MiB alignment on anonymous <code>mmap</code> slabs, gated on kernel THP <code>defrag = defer|never</code>;
+sparse memtables stay on 4 KiB pages). Across Broadwell, Skylake-SP, and Zen 4 at 16M series (1.61 GiB
+<code>AnonHugePages</code>), <code>tsdb_latest</code> gains <strong>+3.5%&ndash;13.4%</strong> throughput (with ~50%
+fewer hardware <code>dTLB-load-misses</code> on Zen 4), while concurrent 5M-series flushes cut append p99 by
+<strong>18%&ndash;35%</strong> and lookup p99 by <strong>11%&ndash;49%</strong>.</li>
+<li><strong>RDMA buffer pools (&ge; 2 MiB)</strong> (<code>cluster.peer.rdma.pool_mb</code> and
+<code>client.rdma.pool_mb</code>) try static 2 MiB HugeTLB pages (<code>MAP_HUGETLB | MAP_HUGE_2MB</code>) first to
+shrink HCA memory-registration tables by 512&times; (opt out via <code>TSDB_RDMA_HUGETLB=0</code>), and fall back
+automatically to 2 MiB-aligned <code>MADV_HUGEPAGE</code> anonymous memory when no static huge pages are reserved or
+when <code>ibv_reg_mr</code> rejects HugeTLB. (<code>libtsdbclient</code> uses 2 MiB-aligned <code>MADV_HUGEPAGE</code>
+by default so client connections stay <code>fork()</code>-safe and never deplete <code>tsdbd</code>'s static reserve;
+set <code>TSDBC_RDMA_HUGETLB=1</code> to opt a client process into static HugeTLB.) On 56 Gbps InfiniBand
+(<code>mlx4_0</code>), pool open is <strong>2.1&ndash;2.3&times; faster</strong> and pool close is
+<strong>15&ndash;30&times; faster</strong> with THP or <strong>38&ndash;158&times; faster</strong> with
+<code>MAP_HUGETLB</code>.</li>
+</ul>
+<h3 id="thp-madvise">Transparent Huge Pages (<code>madvise</code> + <code>defer</code>)</h3>
+<p>Set Linux Transparent Huge Pages to <code>enabled = madvise</code> and <code>defrag = defer</code>. Avoid
+<code>enabled = always</code> (wastes RAM on small, short-lived allocations) and avoid
+<code>defrag = defer+madvise</code> or <code>madvise</code> (both trigger synchronous direct reclaim and compaction on
+<code>MADV_HUGEPAGE</code> page faults, which can stall writers and readers on fragmented hosts). With
+<code>defrag = defer</code>, faults take a free 2 MiB page immediately or fall back to 4 KiB pages without blocking
+while <code>kcompactd</code>/<code>khugepaged</code> promote asynchronously in the background.</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Linux huge pages"># Inspect current Transparent Huge Pages (THP) settings
+cat /sys/kernel/mm/transparent_hugepage/enabled
+cat /sys/kernel/mm/transparent_hugepage/defrag
+
+# Enable selective THP (madvise) and non-blocking background compaction (defer)
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+echo defer | sudo tee /sys/kernel/mm/transparent_hugepage/defrag
+
+# Persist across reboots with systemd-tmpfiles
+sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf &lt;&lt;'EOF'
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf</code></pre>
+<h3 id="hugetlb-rdma">Static 2 MiB HugeTLB pages (optional, for RDMA)</h3>
+<p>For InfiniBand or RoCE clusters, reserving static 2 MiB huge pages lets RDMA pools stay on pinned
+<code>MAP_HUGETLB</code> pages without THP fallback. Divide the total RDMA pool size per host across all configured
+RDMA devices (<code>devices &times; (peer_pool_mb + client_pool_mb)</code>, rounding each pool up to a 2 MiB multiple)
+by 2 MiB and add headroom. Anonymous <code>MAP_HUGETLB</code> works for
+the unprivileged <code>tsdb</code> user without <code>vm.hugetlb_shm_group</code> (which applies only to SysV shared
+memory), but <code>ibv_reg_mr</code> still counts against <code>RLIMIT_MEMLOCK</code>: set
+<code>LimitMEMLOCK=infinity</code> and <code>LimitNOFILE=1048576</code> in the systemd unit (already set in
+<code>dist/tsdbd-cluster@.service</code>).</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Linux huge pages" data-block="2"># Optional (single-socket RDMA hosts): reserve static 2 MiB HugeTLB pages for MAP_HUGETLB
+# Example: 128 MiB peer pool + 256 MiB client pool = 384 MiB -&gt; 192 pages of 2 MiB (+ headroom = 224)
+# (On dual-socket hosts, reserve per-node below instead of setting global vm.nr_hugepages.)
+sudo tee /etc/sysctl.d/99-tsdb-hugepages.conf &lt;&lt;'EOF'
+vm.nr_hugepages = 224
+EOF
+sudo sysctl --system
+
+# Ensure the tsdbd systemd unit allows locking the RDMA pool + QP buffers + io_uring rings:
+#   LimitMEMLOCK=infinity   (already set in dist/tsdbd-cluster@.service)</code></pre>
+<h3 id="hugepages-numa">NUMA affinity on dual-socket RDMA hosts</h3>
+<p>On dual-socket servers, reserve static 2 MiB huge pages on the HCA's own NUMA node (instead of setting global
+<code>vm.nr_hugepages</code>) and configure <code>NUMAPolicy=preferred</code> on that node so RDMA buffer pools and
+hot tables allocate locally without crossing UPI/xGMI while still allowing memory spill under pressure (use
+<code>NUMAPolicy=bind</code> only when your full working set fits inside one socket's RAM):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Dual-socket RDMA NUMA affinity"># 1. Check which NUMA node owns the InfiniBand/RoCE HCA (-1 means unreported -&gt; default to 0)
+HCA=mlx4_0
+HCA_NODE=$(cat "/sys/class/infiniband/$HCA/device/numa_node")
+[ "$HCA_NODE" -lt 0 ] &amp;&amp; HCA_NODE=0
+echo "HCA $HCA is on NUMA node $HCA_NODE"
+
+# 2. Persist THP (madvise + defer) and per-node 2 MiB static huge pages (replaces vm.nr_hugepages)
+sudo tee /etc/tmpfiles.d/tsdb-hugepages.conf &lt;&lt;EOF
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer
+w /sys/devices/system/node/node$HCA_NODE/hugepages/hugepages-2048kB/nr_hugepages - - - - 224
+EOF
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/tsdb-hugepages.conf
+
+# 3. Prefer $HCA_NODE for tsdbd via systemd drop-in (allows remote RAM spill, avoids OOM):
+sudo mkdir -p /etc/systemd/system/tsdbd-cluster@node1.service.d
+sudo tee /etc/systemd/system/tsdbd-cluster@node1.service.d/override.conf &lt;&lt;EOF
+[Service]
+ReadWritePaths=/srv/tsdb/nvme0
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+NUMAPolicy=preferred
+NUMAMask=$HCA_NODE
+EOF
+sudo systemctl daemon-reload &amp;&amp; sudo systemctl restart tsdbd-cluster@node1</code></pre>
+<h3 id="hugepages-verify">Verify huge pages are active</h3>
+<p>Check <code>AnonHugePages</code> in <code>/proc/&lt;pid&gt;/smaps_rollup</code> (non-zero once the latest table,
+large memtables, or THP-backed RDMA pools are populated) and <code>HugePages_Free</code> in <code>/proc/meminfo</code>
+(decreases by the RDMA pool size divided by 2 MiB when <code>MAP_HUGETLB</code> is active):</p>
+<pre><code class="language-sh" data-src="docs/site-examples.md#Linux huge pages" data-block="3"># Verify huge pages are active on a running tsdbd process
+PID=$(pgrep -n tsdbd)
+grep -E '^(Rss|AnonHugePages):' "/proc/$PID/smaps_rollup"
+grep -E '^(HugePages_Total|HugePages_Free|Hugepagesize|AnonHugePages):' /proc/meminfo</code></pre>
+
 <h2 id="failures">When the disk fails</h2>
 <p>If a write or a sync to disk fails, tsdbd stops answering writes and exits with status 1. A retried sync can report
 success after the kernel has dropped the data, so the only safe step is a restart, which reads back what is really on

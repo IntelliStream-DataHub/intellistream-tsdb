@@ -344,6 +344,36 @@ leader nodes sustaining up to <strong>136.2 M net replicated rows/s</strong>. In
 ISR durability means any volume placing a replica on the SATA SSD runs at SATA <code>fsync</code> speed while volumes
 placed purely on NVMe run at full NVMe speed.</p>
 
+<h2 id="hugepages">Selective huge pages</h2>
+<p>On Linux, <code>tsdbd</code> selectively backs large, long-lived working sets &mdash; the latest-value table
+(<code>ltab</code>, 2 MiB entry slabs), large series dictionary tables (&ge; 2 MiB), raw-disk buffers (&ge; 2 MiB),
+and RDMA buffer pools (&ge; 2 MiB) &mdash; with 2 MiB huge pages
+(<code>MADV_HUGEPAGE</code> under THP <code>madvise</code> + <code>defer</code>, and <code>MAP_HUGETLB | MAP_HUGE_2MB</code> with
+automatic THP fallback for RDMA pools). Codec and decode math are unchanged; gains come from cutting 4 KiB page-table
+walks and HCA memory-registration tables (see <a href="server.html#hugepages">Linux huge pages setup</a> and
+<a href="cluster.html#production">production EC + huge-pages deployment</a>).</p>
+<h3>Latest-value table &amp; concurrent flush (THP <code>madvise</code>, 4 KiB vs 2 MiB)</h3>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">CPU</th><th scope="col" class="num"><code>tsdb_latest</code> 16M (1 thread)</th><th scope="col" class="num"><code>tsdb_latest</code> 16M (4 threads)</th><th scope="col" class="num">Concurrent <code>latest-bench</code> 5M (4 readers)</th></tr></thead>
+<tbody>
+<tr><td>Intel Xeon E5-2697 v4 (Broadwell)</td><td class="num">5.70 &rarr; <strong>6.47 M/s</strong> (+13.4%)</td><td class="num">18.97 &rarr; <strong>21.32 M/s</strong> (+12.4%)</td><td class="num">lookups <strong>+9.2%</strong></td></tr>
+<tr><td>Intel Xeon Gold 6148 (Skylake-SP)</td><td class="num">5.93 &rarr; <strong>6.47 M/s</strong> (+9.1%)</td><td class="num">20.35 &rarr; <strong>22.45 M/s</strong> (+10.3%)</td><td class="num">lookups <strong>+9.7%</strong></td></tr>
+<tr><td>AMD Ryzen 9 7950X (Zen 4)</td><td class="num">12.58 &rarr; <strong>13.10 M/s</strong> (+4.1%, &minus;49.1% <code>dTLB-load-misses</code>)</td><td class="num">49.04 &rarr; <strong>50.78 M/s</strong> (+3.5%, &minus;49.8% <code>dTLB-load-misses</code>)</td><td class="num">lookups <strong>+2.8%</strong></td></tr>
+</tbody></table></div>
+<p>At 16M series (1.61 GiB <code>AnonHugePages</code>), larger server TLB pressure sees the biggest gain (up to
+<strong>+13.4%</strong> on Broadwell and <strong>+10.3%</strong> on Skylake-SP). Under concurrent 5M-series flushes
+(<code>latest-bench --readers 4</code>), tail latencies drop across all three CPUs: append p99 falls by
+<strong>18%&ndash;35%</strong> and lookup p99 falls by <strong>11%&ndash;49%</strong>.</p>
+<h3>56 Gbps InfiniBand RDMA pools &amp; live <code>latest</code> RPC (<code>mlx4_0</code>)</h3>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">Workload</th><th scope="col" class="num">4 KiB baseline</th><th scope="col" class="num">THP (<code>madvise</code>)</th><th scope="col" class="num">Static <code>MAP_HUGETLB</code></th><th scope="col">Range / impact</th></tr></thead>
+<tbody>
+<tr><td><code>plr_pool_open</code> (512 MiB)</td><td class="num">190.9 ms</td><td class="num"><strong>89.7 ms</strong></td><td class="num"><strong>85.9 ms</strong></td><td><strong>2.1&ndash;2.3&times; faster</strong> across 64&ndash;1024 MiB pools</td></tr>
+<tr><td><code>plr_pool_close</code> (512 MiB)</td><td class="num">29.1 ms</td><td class="num"><strong>1.09 ms</strong></td><td class="num"><strong>0.25 ms</strong></td><td><strong>15&ndash;30&times; faster</strong> (THP), <strong>38&ndash;158&times;</strong> (HugeTLB)</td></tr>
+<tr><td><code>plr_pool_close</code> (1024 MiB)</td><td class="num">63.2 ms</td><td class="num">&mdash;</td><td class="num"><strong>0.40 ms</strong></td><td><strong>158&times; faster</strong> deregistration with <code>MAP_HUGETLB</code></td></tr>
+<tr><td>Live 2-node RDMA <code>latest</code> (200k series, 256 ids/req)</td><td class="num">24.62 M ids/s (p99 110.6 &micro;s)</td><td class="num" colspan="2"><strong>25.08&ndash;25.27 M ids/s</strong> (p99 <strong>103.5&ndash;104.4 &micro;s</strong>)</td><td>Lower tail latency on both THP and HugeTLB pools</td></tr>
+</tbody></table></div>
+
 <h2 id="yourself">Measure it yourself</h2>
 <p>Clone the repository and run <code>tools/bench-tsdb.sh --quick</code> first to see that it works. It builds an
 optimized copy, runs tsdb's own benchmarks several times and writes a summary with the mean and spread of every number.</p>

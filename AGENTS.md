@@ -252,8 +252,11 @@ cgroup, so `nice` does not keep your work out of its way.
   in `src/internal.h`).
 - `src/part.c`: part files, the writer, atomic commits (intent files). `src/gindex.c`: the packed granule
   index (`gix_encode`, `gix_parse`; the readers `gx_*` and `gx_load` are inline in `internal.h`).
-- `src/insert.c`: sorting and writing batches. `src/memtable.c`: WAL and memtable. Nothing that holds `buf_lock` may touch a large block of fresh memory (the series array is a lazily touched
-  mapping, `mt_s_grow`), and big buffers freed on the flush path go through `tsdb_free_big` (`src/compat.h`): a `munmap`
+- `src/insert.c`: sorting and writing batches. `src/memtable.c`: WAL and memtable. Nothing that holds `buf_lock` may
+  touch a large block of fresh memory (the series array is a lazily touched mapping, `mt_s_grow`, intentionally left
+  on 4 KiB pages without `MADV_HUGEPAGE` so sparse high-id writes never blow up RSS by 512x), and big buffers freed on
+  the flush path go through `tsdb_free_big` / `tsdb_zap_slices_pg` (`src/compat.h`, 2 MiB interior-aligned
+  `MADV_DONTNEED` slices so THPs are zapped without splitting PMDs): a `munmap`
   or a memset of tens of MB stalls every append and lookup for ms (`tests/test_flush_tail.c`). `src/fno.c`: the `FNO` file (the
   durable bound of the WAL's log numbers). `src/replfile.c`: a replica directory's REPL file (rid, open generation and its
   nonce (format 2), fence, `led`, epoch history, log start, commit floor; FNO's two-slot scheme; a load with one bad slot is "unsure": the
@@ -1820,6 +1823,40 @@ cgroup, so `nice` does not keep your work out of its way.
   snapshots and lookups of the volume wait for those round trips) and a replica's cold apply (`src/ecapply.c`: its
   check of its own parts, the v5 intent's write and fdatasync, two directory fsyncs and n + nown renames, one step
   against a drop or merge; reads of a replica volume wait for them once per COLD), and never across a lookup's reads of granules. Followers have no table.
+- **Selective huge pages (Linux):** `tsdb` requests 2 MiB huge pages only on large, long-lived working sets so Linux
+  THP (`enabled = madvise`, `defrag = defer` — never `defer+madvise` or `always`, which do synchronous direct
+  reclaim/compaction on `MADV_HUGEPAGE` faults) and optional static HugeTLB cut dTLB walks and RDMA MR tables without
+  bloating small allocations:
+  - `src/compat.h`: `tsdb_thp_advise_ok()` reads `/sys/kernel/mm/transparent_hugepage/defrag` once and enables
+    `MADV_HUGEPAGE` only when the host is in `[defer]` or `[never]` (so stock RHEL/AlmaLinux hosts with
+    `enabled=[always], defrag=[madvise]` still get 2 MiB-aligned VMAs without synchronous compaction stalls under
+    `buf_lock` / `latest_rw`). `tsdb_mmap_huge(sz)` (`#ifdef __linux__`) over-maps `map_sz + 2 MiB` when `sz >= 2 MiB`,
+    trims the unaligned head and tail with `munmap`, and advises `MADV_HUGEPAGE` when `tsdb_thp_advise_ok()` (caller
+    unmaps with plain `munmap(p, sz)`); `tsdb_madvise_huge(p, sz)` advises whole kernel pages inside `[p, p + sz)` when
+    both `sz` and the interior span are `>= 2 MiB` and `tsdb_thp_advise_ok()`; `tsdb_zap_slices_pg(p, n, pg)` aligns
+    interior `MADV_DONTNEED` slices to `TSDB_FREE_BIG_SLICE` (2 MiB) boundaries so `tsdb_free_big` zaps whole 2 MiB
+    THPs without splitting PMDs when `p` is unaligned.
+  - `src/ltab.c` / `src/internal.h`: `LT_PAGE_BITS = 17` (`131,072` series per page, so `lt_page.e[]` is an exact 2 MiB
+    slab followed by 16 KiB `unk[]`, 128 KiB page table); `lt_page_alloc` uses `tsdb_mmap_huge(LT_PAGE_BYTES)` on Linux
+    so `e[]` starts on a 2 MiB boundary and promotes to a single 2 MiB THP while staying lazily zeroed under
+    `latest_rw`.
+  - `src/series.c`: `series_tab_alloc` / `series_tab_free` and `series_slot_alloc` / `series_slot_free` use
+    `tsdb_mmap_huge` + `tsdb_zap_slices` + `munmap` on Linux for tables `>= 2 MiB` (and `malloc`/`calloc`/`free` below
+    2 MiB), avoiding `madvise` on glibc heap blocks and preserving `M_MMAP_THRESHOLD` without splitting heap VMAs.
+  - `src/memtable.c` and `src/rawcs/common/bigbuf.c`: `memtable.c` intentionally stays on plain 4 KiB pages (`mt_s_grow`
+    is sparse and direct-indexed by local id, so `MADV_HUGEPAGE` would risk 512x RSS blowup on sparse writes and 2 MiB
+    zero-fills under `buf_lock`; `mt_blk_alloc` chunks are short-lived `malloc` arenas); `bb_mmap` (non-ASan Linux)
+    over-maps, trims to 2 MiB, and advises `MADV_HUGEPAGE` when `defrag` is `[defer]` or `[never]` for raw-disk buffers
+    `>= 2 MiB`.
+  - `server/plrdma.c` (`plr_pool_mmap`) and `client/tsdb_rdma.c` (`crd_pool_mmap`): server RDMA pools `>= 2 MiB` try
+    `MAP_HUGETLB | MAP_HUGE_2MB` (with `(21 << MAP_HUGE_SHIFT)` fallback, length rounded up to 2 MiB, and server
+    opt-out `TSDB_RDMA_HUGETLB=0`) first to shrink HCA MTT/MR tables by 512x, falling back automatically to 2 MiB
+    `tsdb_mmap_huge` + unconditional `MADV_HUGEPAGE` (safe exception: mapped once at startup outside engine locks, then
+    pinned by `ibv_reg_mr`) both when static huge pages are unavailable and when `ibv_reg_mr` rejects HugeTLB; client
+    RDMA pools default to 2 MiB-aligned `MADV_HUGEPAGE` (keeping client connections `fork()`-safe and preserving
+    `tsdbd`'s static huge-page reserve) with opt-in static HugeTLB via `TSDBC_RDMA_HUGETLB=1` (and the same `reg_mr`
+    fallback). Both keep `mmap_bytes` alongside `bytes` so `munmap(base, mmap_bytes)` always passes a 2 MiB-aligned
+    length for `MAP_HUGETLB` (otherwise `munmap` fails with `EINVAL`).
 - **Lock order:** (a leader of a replicated volume, `db->jr`: `jr_serial` first, held by a large write from `lw_enter` to `lw_leave` and by `eng_drop_before` across its marker and retire, so marker order is effect order; it is a ticket lock (`jr_serial_lock`, taken in arrival order: a plain mutex let a thread writing back to back starve the settle's gate and the other large writers for tens of seconds, `test_eccold ticket|turns`, mutant `jrbarge`; `lw_leave` lets go of it by `lw_enter`'s decision, `lw_fence.serial`, never by `db->jr` again, which `eng_leader_attach` sets while the engine runs: a turn never let go of, or let go of twice, stops every later large write, drop and settle of the volume, `test_eccold jrpair`; TSan's lock-order checks do not see it); that drop also holds `flush_lock` under `jr_serial` across its marker, flush and retire, so no flush lists rows written after the marker before the retire; a replica's `apply_mu` (one applier) is outermost of the replica's own locks, then `stage_mu`, then its `mu`, which the applier lets go of across a COMMIT's flush and staging and a CLASS marker's purge, and checks `cut_gen` after) `flush_lock` > `cls_rw` > `class_lock` > the WAL writer role > `publish_lock` >
   `manifest_lock` > `db->lock` > `buf_lock` > `dir_sync_lock` > `fail_lock`;
   R8 additions: a leader's settle (`src/eccold.c`, `src/settle.h`, `src/settle.c`) takes `jr_serial` (from `lw_enter`)

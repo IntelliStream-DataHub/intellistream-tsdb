@@ -6,6 +6,16 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [Unreleased]
+
+- **Selective Linux 2 MiB huge pages (`src/compat.h`, `src/ltab.c`, `src/series.c`, `src/rawcs/common/bigbuf.c`, `server/plrdma.c`, `client/tsdb_rdma.c`).**
+  - Aligns large (`>= 2 MiB`) anonymous working-set mappings (`ltab` entry slabs, `series_dict` name/hash tables, and raw-disk buffers) to 2 MiB (`tsdb_mmap_huge`) and advises `MADV_HUGEPAGE` only when `/sys/kernel/mm/transparent_hugepage/defrag` is `[defer]` or `[never]` (avoiding synchronous compaction stalls on stock RHEL/AlmaLinux `defrag=[madvise]` hosts). Sparse memtables stay on 4 KiB pages to avoid sparse RSS inflation. `tsdb_zap_slices_pg` aligns interior `MADV_DONTNEED` slices to 2 MiB boundaries so `tsdb_free_big` avoids splitting THP PMDs.
+  - Raised `LT_PAGE_BITS` from `16` to `17` (`131,072` series per page: exact 2 MiB `e[]` slab + 16 KiB `unk[]` bitmap, 128 KiB page table). **Operator note:** each volume's first page now charges `2 MiB + 16 KiB` against `latest_cache` (up from `1 MiB + 8 KiB`); raise `latest.cache` (`--latest-cache`) on hosts with small budgets or many volumes so later volumes are not capped to the slow path.
+  - Server RDMA buffer pools (`>= 2 MiB`, `server/plrdma.c`) try static `MAP_HUGETLB | MAP_HUGE_2MB` first (opt out via `TSDB_RDMA_HUGETLB=0`) and fall back automatically to 2 MiB-aligned `MADV_HUGEPAGE` anonymous memory both when no static huge pages are reserved and when `ibv_reg_mr` rejects HugeTLB; client RDMA pools (`client/tsdb_rdma.c`) default to 2 MiB-aligned `MADV_HUGEPAGE` with opt-in static HugeTLB via `TSDBC_RDMA_HUGETLB=1`.
+  - Measured fleet improvements: `tsdb_latest` 16M series +13.4%/+12.4% (Broadwell), +9.1%/+10.3% (Skylake-SP), +4.1%/+3.5% with −49% `dTLB-load-misses` (Zen 4); concurrent 5M-series flush append p99 −18% to −35% and lookup p99 −11% to −49%; 56 Gbps `mlx4_0` RDMA pool open 2.1–2.3× faster and close 15–30× (THP) / 38–158× (`MAP_HUGETLB`) faster.
+- **Production deployment docs (`docs/cluster-operations.md`, `site/docs/cluster.html`, `site/docs/server.html`, `site/docs/benchmarks.html`).**
+  - Added an EC + huge-pages + RDMA production deployment guide covering NVMe+HDD tiering, live scrub/rebuild pacing, THP `madvise` + `defer`, static HugeTLB sizing, dual-socket RDMA NUMA affinity (`NUMAPolicy=preferred`), and fleet huge-page benchmarks.
+
 ## [0.12.0] - 2026-12-13
 
 **Compat triple & maintenance window:** `0.12.0` sets the compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`,
