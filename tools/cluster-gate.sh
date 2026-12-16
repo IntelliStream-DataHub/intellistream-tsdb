@@ -8,31 +8,40 @@
 #                         [--only REGEX] [--name PREFIX]           start the gate (lanes are bgrun.sh jobs on the fleet;
 #                                                                  --local: background processes on this machine)
 #   tools/cluster-gate.sh --list | --dry-run [same options]       the cells and their lanes / the lane commands, run nothing
-#   tools/cluster-gate.sh --summary PREFIX                         the result of a started gate (exit 1 unless all passed)
+#   tools/cluster-gate.sh --summary PREFIX [--allow-skip]          the result of a started gate (exit 1 unless all passed: a cell
+#                                                                  that failed, a lane that did not finish or never started, and a
+#                                                                  SKIPPED cell (no erasure codec in that build) all fail it;
+#                                                                  --allow-skip or CG_ALLOW_SKIP=1 accepts skips; reruns are counted)
+#   tools/cluster-gate.sh --manifest | --judge RC TRY              every cell with its arguments (tests/data/gate-manifest.txt pins it)
+#                                                                  / `rerun` or `final`: what a cell's exit code RC at attempt TRY does
 #   tools/cluster-gate.sh --list-nemeses | --list-workloads       what the cells cover (tests/test_gate_lists.sh checks it)
 #   tools/cluster-gate.sh --lane K ...                             one lane (what a job runs; K is a number, rdma, selftest, upgrade)
 #
 # Every cell is one jepsen_cluster run, per io backend, with the seconds of max(its nominal length, --seconds (default 120)).
 # The base seed is printed and rotates per run (derived from the clock; --seed fixes it); a cell's seed is base + its
-# index. Exit codes of jepsen_cluster: 0 valid, 1 VIOLATION (never repeated), 2 harness failure and 3 INCONCLUSIVE (rerun
-# with seed + 1000, twice at most, every rerun printed), so only a wrong answer of tsdb fails at once. A failing cell
+# index. Exit codes of jepsen_cluster: 0 valid, 1 VIOLATION (never repeated), 2 harness failure (a failure of the cell too: a
+# tsdbd that does not start may be a regression, a rerun would hide it) and 3 INCONCLUSIVE (rerun with seed + 1000, twice at
+# most, every rerun printed and counted by --summary), so only a wrong answer of tsdb or a harness failure fails at once. A failing cell
 # keeps its directory and log under /var/tmp/tsdb-cg-UID/. io_uring cells share one host-wide lock (the 8 MB
 # memlock of the rings: one io_uring cluster at a time per machine). The source tree is `git archive REV` (REV defaults
 # to HEAD; a tree without .git is copied as it is), built in a lane by itself under /var/tmp, never in the checkout.
 # The fleet comes from the subagent-economy config (SE_REMOTES, tags); no host name is written here.
-# Environment: CG_IO (default "uring epoll"), CG_NO_RDMA=1 (leave the rdma lane out), TSDB_RDMA_DEV (DEV[:PORT] to pin; --rdma-dev).
+# Environment: CG_LOCAL_JOBS (lanes at once with --local, 2), CG_ALLOW_SKIP, CG_IO (default "uring epoll"), CG_NO_RDMA=1 (leave the rdma lane out), TSDB_RDMA_DEV (DEV[:PORT] to pin; --rdma-dev).
 set -u
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 UID_=$(id -u)
 WORK=/var/tmp/tsdb-cg-$UID_
 SE=$ROOT/.claude/skills/subagent-economy/scripts
 
-mode=run; REV=HEAD; SECS=120; NLANES=12; IOS=${CG_IO:-uring epoll}; SEED=; LOCAL=0; WAIT=0; ONLY=; PREFIX=; LANE=; SUMP=
+mode=run; REV=HEAD; SECS=120; NLANES=12; IOS=${CG_IO:-uring epoll}; SEED=; LOCAL=0; WAIT=0; ONLY=; PREFIX=; LANE=; SUMP=; ALLOW_SKIP=${CG_ALLOW_SKIP:-0}; JRC=; JTRY=
 while [ $# -gt 0 ]; do
     case $1 in
     --list) mode=list;;
     --dry-run) mode=dry;;
     --summary) mode=summary; SUMP=${2:?prefix}; shift;;
+    --manifest) mode=manifest;;
+    --judge) mode=judge; JRC=${2:?rc}; JTRY=${3:?try}; shift 2;;
+    --allow-skip) ALLOW_SKIP=1;;
     --list-nemeses) mode=nemeses;;
     --list-workloads) mode=workloads;;
     --lane) mode=lane; LANE=${2:?lane}; shift;;
@@ -47,16 +56,19 @@ while [ $# -gt 0 ]; do
     --only-b64) ONLY=$(printf %s "${2:?b64}" | base64 -d); shift;; # what the coordinator hands the lanes: a regex survives no shell twice
     --name) PREFIX=${2:?name}; shift;;
     --rdma-dev) TSDB_RDMA_DEV=${2:?DEV[:PORT]}; shift;; # what a fleet lane gets: the environment does not cross ssh
-    -h|--help) sed -n 2,21p "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,/^[^#]/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "cluster-gate: unknown option $1" >&2; exit 2;;
     esac
     shift
 done
+[ $mode = manifest ] && IOS="uring epoll" # the manifest names both backends, whatever CG_IO or --io say
 [ -n "$SEED" ] || SEED=$(( $(date +%s) % 100000 * 10 ))
 
 # ---- the cells ------------------------------------------------------------------------------------------------------
 # cell NAME IO NODES NOMINAL_S NEEDS ARGS...   (NEEDS: - | ec | rdma; NODES - when the geometry sets it). ARGS may hold
 # @CRASHFS@ @OUTAGEFS@ @CLOCKJUMP@, which the lane replaces by the option and the shim of its tree.
+SELFTEST_CMD="make jepsen-cluster-selftest && make jepsen-backup-selftest"; UPGRADE_CMD="make UPGRADE_ARCHIVE=0 upgrade-test"
+EXTRA_LANES=(selftest upgrade) # the lanes that are not cells (below: --lane selftest, --lane upgrade)
 CELLS=()
 cell() { local name=$1 io=$2 nodes=$3 nom=$4 needs=$5; shift 5; CELLS+=("$name|$io|$nodes|$nom|$needs|$*"); }
 
@@ -67,6 +79,12 @@ gen_cells() {
         for wl in meta,kv-local meta,kv meta,kv-via meta,classes meta,users; do for nem in kill partition pause midcommit power; do
             cell "$io/base/$wl/$nem" $io 5 30 - --nemesis $nem --workload $wl @CRASHFS@
         done; done
+        # --auth with the other workloads: every tsdbd requires a login (the users workload implies it), kill and power;
+        # JEPSEN_SETUP_MOVE=1: the kv setup follows a leader that moved (an @ENV:NAME=VALUE argument is an environment variable)
+        for wl in meta,kv meta,classes; do for nem in kill power; do
+            cell "$io/auth/$wl/$nem" $io 5 30 - --auth --nemesis $nem --workload $wl @CRASHFS@
+        done; done
+        cell "$io/setup-move/meta,kv/kill" $io 5 30 - @ENV:JEPSEN_SETUP_MOVE=1 --nemesis kill --workload meta,kv @CRASHFS@
         cell "$io/via/meta,kv-via/fwdstall" $io 5 30 - --nemesis fwdstall --workload meta,kv-via @CRASHFS@
         # R4 nemeses on kv and classes
         for wl in meta,kv meta,classes; do for nem in kill2 slow longdown rebuild churn; do
@@ -139,11 +157,21 @@ assign() {
                 load[b] += cost[i]; print idx[i], b }
         }' | sort -n
 }
+# what the exit code RC of a cell's attempt TRY (0, 1, 2) does: only an INCONCLUSIVE run (3: a liveness or coverage check of the
+# run itself failed, it says nothing about tsdb) is repeated, twice at most; a VIOLATION (1) and a harness failure (2) end the cell
+judge_rc() { if [ "$1" -eq 3 ] && [ "$2" -lt 2 ]; then echo rerun; else echo final; fi; }
 selected() { # does cell name match --only
     [ -z "$ONLY" ] || [[ $1 =~ $ONLY ]]
 }
 
 case $mode in
+judge) judge_rc "$JRC" "$JTRY"; exit 0;;
+manifest) # the raw cells (placeholders unexpanded: the same on every machine) and the lanes that are not cells
+    for c in "${CELLS[@]}"; do echo "cell|$c"; done
+    for l in "${EXTRA_LANES[@]}"; do echo "lane|$l"; done
+    echo "lane-selftest|$SELFTEST_CMD"
+    echo "lane-upgrade|$UPGRADE_CMD"
+    exit 0;;
 nemeses) # every --nemesis token of every cell, and the specials
     for c in "${CELLS[@]}"; do
         a=${c#*|*|*|*|*|}; set -- $a
@@ -162,8 +190,8 @@ list)
         selected "$name" && printf '%-4s %-8s %-48s nodes=%-2s secs=%-4s needs=%s\n' "${LANEOF[$i]}" "$io" "$name" "$nodes" "$(cell_secs $nom)" "$needs"
         i=$((i + 1))
     done
-    echo "selftest   make jepsen-cluster-selftest, make jepsen-backup-selftest"
-    echo "upgrade    make UPGRADE_ARCHIVE=0 upgrade-test (the rolling upgrade nemesis)"
+    echo "selftest   $SELFTEST_CMD"
+    echo "upgrade    $UPGRADE_CMD (the rolling upgrade nemesis)"
     exit 0;;
 esac
 
@@ -171,20 +199,32 @@ esac
 if [ $mode = summary ]; then
     . "$SE/se-env.sh"
     D=${CG_RESULTS:-$RUNS}
-    n=0; pass=0; fail=0; skip=0; dead=0
+    n=0; pass=0; fail=0; skip=0; dead=0; reruns=0; missing=0
+    if [ -r "$D/$SUMP.expected" ]; then # the lanes the coordinator started: one that left no directory never ran
+        for l in $(cat "$D/$SUMP.expected"); do
+            [ -d "$D/$SUMP-$l" ] || { missing=$((missing + 1)); echo "NEVER STARTED: lane $l (no $D/$SUMP-$l)"; }
+        done
+    fi
     for d in "$D"/$SUMP-*; do
         [ -d "$d" ] || continue
         n=$((n + 1)); o=$d/out
-        p=$(grep -c '^CELL .* rc=0 ' "$o" 2>/dev/null); s=$(grep -c '^CELL .* SKIP ' "$o" 2>/dev/null)
-        f=$(grep '^CELL ' "$o" 2>/dev/null | grep -vc ' rc=0 \| SKIP ')
-        pass=$((pass + p)); skip=$((skip + s)); fail=$((fail + f))
-        grep '^CELL ' "$o" 2>/dev/null | grep -v ' rc=0 \| SKIP ' | sed "s|^|FAIL ($(basename "$d")) |"
+        # judge a CELL line by what stands before its " :: " diagnostic: a failure text may itself say " rc=0 " or " SKIP "
+        cells=$(grep '^CELL ' "$o" 2>/dev/null | sed 's/ :: .*//')
+        p=$(printf '%s\n' "$cells" | grep -c ' rc=0\( \|$\)'); s=$(printf '%s\n' "$cells" | grep -c ' SKIP\( \|$\)')
+        f=$(printf '%s\n' "$cells" | grep -v '^$' | grep -vc ' rc=0\( \|$\)\| SKIP\( \|$\)'); r=$(grep -c '^ATTEMPT ' "$o" 2>/dev/null)
+        pass=$((pass + p)); skip=$((skip + s)); fail=$((fail + f)); reruns=$((reruns + r))
+        grep '^CELL ' "$o" 2>/dev/null | awk '{ h = $0; sub(/ :: .*/, "", h); if (h !~ / rc=0( |$)/ && h !~ / SKIP( |$)/) print }' |
+            sed "s|^|FAIL ($(basename "$d")) |"
+        grep '^CELL ' "$o" 2>/dev/null | awk '{ h = $0; sub(/ :: .*/, "", h); if (h ~ / SKIP( |$)/) print }' |
+            sed "s|^|SKIPPED ($(basename "$d")) |"
+        grep '^ATTEMPT ' "$o" 2>/dev/null | sed "s|^|RERAN ($(basename "$d")) |"
         if ! grep -q '^LANE .* done' "$o" 2>/dev/null; then
             dead=$((dead + 1)); echo "NOT FINISHED: $(basename "$d") (rc $(cat "$d/rc" 2>/dev/null || echo running))"; tail -n 3 "$o" 2>/dev/null
         fi
     done
-    echo "== cluster-gate $SUMP: lanes=$n cells passed=$pass failed=$fail skipped=$skip lanes not finished=$dead"
-    [ $n -gt 0 ] && [ $fail -eq 0 ] && [ $dead -eq 0 ] && exit 0
+    echo "== cluster-gate $SUMP: lanes=$n cells passed=$pass failed=$fail skipped=$skip reruns=$reruns lanes not finished=$dead lanes never started=$missing"
+    [ $skip -gt 0 ] && [ "$ALLOW_SKIP" != 1 ] && echo "== cluster-gate: $skip cell(s) SKIPPED count as a failure (--allow-skip or CG_ALLOW_SKIP=1 accepts them)"
+    [ $n -gt 0 ] && [ $fail -eq 0 ] && [ $dead -eq 0 ] && [ $missing -eq 0 ] && { [ $skip -eq 0 ] || [ "$ALLOW_SKIP" = 1 ]; } && exit 0
     exit 1
 fi
 
@@ -196,13 +236,13 @@ tree_prepare() { # prints the source dir; builds it once per rev under a lock
     elif [ -e "$ROOT/.git" ]; then
         echo "cluster-gate: revision $REV does not resolve in $ROOT" >&2; return 1
     else
-        label=tree-$(date +%Y%m%d)
+        label=tree-$(date +%Y%m%d); TREE_LABEL=$label
     fi
     dst=$WORK/$label
     exec 9> "$WORK/$label.lock"; flock 9
     if [ ! -e "$dst/src/build/.cg-built" ]; then
         rm -rf "$dst"; mkdir -p "$dst/src" "$dst/t"
-        if [ "$label" != "tree-$(date +%Y%m%d)" ]; then
+        if [ "$label" != "${TREE_LABEL:-}" ]; then # a tree without .git is copied as it is (one date, read once: a lane started at midnight)
             git -C "$ROOT" archive --format=tar "$REV" | tar -x -C "$dst/src" || { echo "cluster-gate: git archive $REV failed" >&2; return 1; }
         else
             tar -C "$ROOT" --exclude='./build*' --exclude=./.git -cf - . | tar -x -C "$dst/src" || return 1
@@ -228,7 +268,9 @@ cell_cmd() { # prints the jepsen_cluster command line of cell index $1 with seed
     args=${args//@CLOCKJUMP@/--clockjump build/libclockjump.so}
     args=${args//@R13EC@/$R13EC}
     local nd=; [ "$nodes" != - ] && [ "${args#*--nodes }" = "$args" ] && nd="--nodes $nodes"
-    local env="TSDBD=./build/tsdbd TSDB_CLI=./build/tsdb TSDBD_IO=$io"
+    local env="TSDBD=./build/tsdbd TSDB_CLI=./build/tsdb TSDBD_IO=$io" e
+    for e in $args; do case $e in @ENV:*) env="$env ${e#@ENV:}";; esac; done
+    args=$(printf '%s' "$args" | sed 's/@ENV:[^ ]*//g')
     [ "$needs" = rdma ] && env="$env TSDB_RDMA_REQUIRED=1"
     [ -n "${TSDB_RDMA_DEV:-}" ] && [ "$needs" = rdma ] && args="$args --peer-rdma-device $TSDB_RDMA_DEV"
     echo "env $env ./build/jepsen_cluster --dir $3 $nd $args --seconds $(cell_secs $nom) --seed $2"
@@ -239,7 +281,7 @@ if [ "$(uname -m)" = x86_64 ] && [ "$(make -s -C "$ROOT" print-ec 2>/dev/null)" 
 run_cells() { # the cells of this lane, in the tree $1
     local src=$1 w; w=$(dirname "$src")
     local noec=0; [ "$(make -s -C "$src" print-ec 2>/dev/null)" = noec ] && noec=1
-    local pass=0 fail=0 skip=0 i=0 c name io nodes nom needs args rc t0 seed try dir cmd first
+    local pass=0 fail=0 skip=0 reruns=0 i=0 c name io nodes nom needs args rc t0 seed try dir cmd first
     while read -r idx lane; do
         [ "$lane" = "$LANE" ] || continue
         c=${CELLS[$idx]}; IFS='|' read -r name io nodes nom needs args <<< "$c"
@@ -257,17 +299,18 @@ run_cells() { # the cells of this lane, in the tree $1
             fi
             rc=$?
             first=$(grep -m1 -E 'FAIL|INCONCLUSIVE|VIOLATION' "$dir.log" | cut -c1-170)
-            if { [ $rc -eq 2 ] || [ $rc -eq 3 ]; } && [ $try -lt 2 ]; then
-                # a retried attempt is no CELL line: --summary judges the last attempt of a cell only
+            if [ "$(judge_rc $rc $try)" = rerun ]; then
+                # a retried attempt is no CELL line: --summary judges the last attempt of a cell only, and counts the ATTEMPT lines
                 echo "ATTEMPT $name rc=$rc t=$(( $(date +%s) - t0 ))s seed=$seed io=$io :: $first"
-                try=$((try + 1)); seed=$((seed + 1000)); echo "RERUN $name rc=$rc: next seed $seed (try $try of 2; log kept $dir.log)"; continue
+                try=$((try + 1)); reruns=$((reruns + 1)); seed=$((seed + 1000))
+                echo "RERUN $name rc=$rc: next seed $seed (try $try of 2; log kept $dir.log)"; continue
             fi
             echo "CELL $name rc=$rc t=$(( $(date +%s) - t0 ))s seed=$seed io=$io :: $first"
             if [ $rc -eq 0 ]; then rm -rf "$dir" "$dir.log"; pass=$((pass + 1)); break; fi
             fail=$((fail + 1)); echo "KEPT $dir $dir.log"; break
         done
     done < "$w/assign.$LANE"
-    echo "LANE $LANE done: pass=$pass fail=$fail skip=$skip seed_base=$SEED"
+    echo "LANE $LANE done: pass=$pass fail=$fail skip=$skip reruns=$reruns seed_base=$SEED"
     [ $fail -eq 0 ]
 }
 
@@ -277,12 +320,12 @@ if [ $mode = lane ]; then
     src=$src/src
     case $LANE in
     selftest)
-        ( cd "$src" && flock "$WORK/uring.lock" sh -c "make jepsen-cluster-selftest && make jepsen-backup-selftest" ) > "$(dirname "$src")/selftest.log" 2>&1
+        ( cd "$src" && flock "$WORK/uring.lock" sh -c "$SELFTEST_CMD" ) > "$(dirname "$src")/selftest.log" 2>&1
         rc=$?; tail -n 5 "$(dirname "$src")/selftest.log"
         echo "CELL selftest rc=$rc t=0s seed=- io=- :: $(grep -m1 -E 'FAIL' "$(dirname "$src")/selftest.log" | cut -c1-170)"
         echo "LANE selftest done: rc=$rc"; exit $rc;;
     upgrade)
-        ( cd "$src" && flock "$WORK/uring.lock" make UPGRADE_ARCHIVE=0 upgrade-test ) > "$(dirname "$src")/upgrade.log" 2>&1
+        ( cd "$src" && flock "$WORK/uring.lock" sh -c "$UPGRADE_CMD" ) > "$(dirname "$src")/upgrade.log" 2>&1
         rc=$?; tail -n 5 "$(dirname "$src")/upgrade.log"
         echo "CELL upgrade rc=$rc t=0s seed=- io=- :: $(grep -m1 -E 'FAIL' "$(dirname "$src")/upgrade.log" | cut -c1-170)"
         echo "LANE upgrade done: rc=$rc"; exit $rc;;
@@ -307,8 +350,7 @@ while read -r idx lane; do
     LANES_USED[$lane]=$(( ${LANES_USED[$lane]:-0} + 1 ))
 done < <(assign)
 lanes=("${!LANES_USED[@]}")
-if [ -z "$ONLY" ] || [[ selftest =~ $ONLY ]]; then lanes+=(selftest); fi
-if [ -z "$ONLY" ] || [[ upgrade =~ $ONLY ]]; then lanes+=(upgrade); fi
+for l in "${EXTRA_LANES[@]}"; do if [ -z "$ONLY" ] || [[ $l =~ $ONLY ]]; then lanes+=("$l"); fi; done
 echo "== cluster-gate: rev ${SHA:0:12}, seed base $SEED (printed: a failing cell is reproduced with --seed $SEED --only REGEX), seconds >= $SECS, io: $IOS, prefix $PREFIX, ${#lanes[@]} lanes"
 
 use_bg=0; [ $LOCAL = 0 ] && [ -x "$SE/bgrun.sh" ] && { . "$SE/se-env.sh"; se_remote_on && use_bg=1; }
@@ -316,6 +358,10 @@ common="--rev $SHA --seconds $SECS --lanes $NLANES --io ${IOS// /,} --seed $SEED
 [ -n "${TSDB_RDMA_DEV:-}" ] && common="$common --rdma-dev $TSDB_RDMA_DEV"
 [ -n "$ONLY" ] && common="$common --only-b64 $(printf %s "$ONLY" | base64 -w0)"
 pids=(); started=(); failed_start=0
+if [ $mode != dry ]; then # what --summary expects to find
+    RES=$WORK/local; [ $use_bg = 1 ] && RES=$RUNS
+    mkdir -p "$RES" && echo "${lanes[*]}" > "$RES/$PREFIX.expected"
+fi
 for l in "${lanes[@]}"; do
     cmd="$ROOT/tools/cluster-gate.sh --lane $l $common"
     tag=; [ "$l" = rdma ] && tag=ib
@@ -332,6 +378,8 @@ for l in "${lanes[@]}"; do
     else
         mkdir -p "$WORK/local/$PREFIX-$l"; ( eval "$cmd" > "$WORK/local/$PREFIX-$l/out" 2>&1; echo $? > "$WORK/local/$PREFIX-$l/rc" ) &
         pids+=($!)
+        # one machine runs a few lanes at once, never all of them: a load-induced failure is no result (AGENTS.md)
+        while [ "$(jobs -rp | wc -l)" -ge "${CG_LOCAL_JOBS:-2}" ]; do wait -n; done
     fi
 done
 [ $mode = dry ] && exit 0

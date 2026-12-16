@@ -52,7 +52,11 @@ of CI, `make jepsen` with seeds rotated each week, the cluster gate (`tools/clus
 target and mutant script, the placement, metadata and replication soaks, `make test-rdma` with
 `TSDB_RDMA_REQUIRED=1`, short `make fuzz` and `make fuzz-frames`, the integration tests and the Pulsar tests. What it
 leaves out is in its exclusion list with the reason (`--list-excluded`); `tests/test_gate_lists.sh` (in `make test`)
-fails when a new mutants target, mutant script or nemesis is in neither, so extend the gate in the same change.
+fails when a new mutants target, mutant script, selftest, soak or nemesis is in neither, and when the gate differs from the
+checked-in `tests/data/gate-manifest.txt` (a step or cell dropped is a diff; regenerate with `tools/weekly-gate.sh --manifest >
+tests/data/gate-manifest.txt` when the change is meant), so extend the gate in the same change. `--summary` is red for a step that
+printed SKIPPED (no mvn, no podman, no erasure codec), a cell that failed, a lane that never started or finished
+(`--allow-skip` accepts skips), and prints how many cells were rerun (only an INCONCLUSIVE run is rerun, twice).
 `make dist-test` when portability changed. What the gate finds becomes fix tracks. Never a 12-hour soak as a gate;
 long soaks only on idle machines.
 

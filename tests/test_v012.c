@@ -1517,6 +1517,9 @@ static void test_wire_client_cli_dump(const char *base)
 
     tsdbc *c = NULL;
     OK(tsdbc_connect("127.0.0.1", port, &c));
+    /* AGENTS.md "Ports": ask after the connect whether OUR server LISTENS on that port now (another run's server may have
+     * taken it, whose answers this test would read) */
+    CHECK(th_owns_port(srv, port));
     CHECK(tsdbc_server_version(c) == TSDB_PROTOCOL_VERSION);
 
     /* 5a. SERIES_CREATE_EX, SERIES_FLAGS, SERIES_LIST (prefix + cursor pagination) */

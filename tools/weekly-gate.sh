@@ -8,7 +8,13 @@
 #
 #   tools/weekly-gate.sh [--rev REV] [--seed BASE] [--local] [--only REGEX] [--name PREFIX] [--wait]   start it
 #   tools/weekly-gate.sh --list | --dry-run [...]        the steps (name, host tag, command) / what would start; runs nothing
-#   tools/weekly-gate.sh --summary PREFIX                the result of a started gate (exit 1 unless every step passed)
+#   tools/weekly-gate.sh --summary PREFIX [--allow-skip]  the result of a started gate (exit 1 unless every step passed; a step that
+#                                                        never started or died, and a step that printed SKIPPED (no mvn, no
+#                                                        podman: it tested nothing) fail it; --allow-skip or WG_ALLOW_SKIP=1
+#                                                        accepts skips, and they are listed either way)
+#   tools/weekly-gate.sh --manifest                      every step with its command (seed 0), then cluster-gate's cells: the
+#                                                        file tests/data/gate-manifest.txt pins it, so a step dropped from the
+#                                                        gate is a visible diff and a failing `make test`
 #   tools/weekly-gate.sh --step NAME [--rev REV]         one step in a fresh `git archive REV` tree (what a job runs)
 #   tools/weekly-gate.sh --list-covered | --list-excluded   what the gate runs / what is left out and why
 #                                                        (tests/test_gate_lists.sh requires every mutant target, mutant script,
@@ -18,7 +24,7 @@
 # here with --local. The base seed rotates per run (the clock; --seed fixes it) and is printed. A step prints
 # `STEP name rc=N t=Ns`; the summary lists every failed step and every job that died without a result.
 # Environment: WG_JEPSEN_SECONDS (default 120, the length of every jepsen run), WG_FUZZ_SECONDS (300), WG_STARTS
-# (jobs started at once, 8), WG_NO_CLUSTER=1 (leave the cluster gate out), CG_* of tools/cluster-gate.sh.
+# (jobs started at once, 8), WG_LOCAL_JOBS (steps at once with --local, 2; the cluster gate follows them), WG_ALLOW_SKIP, WG_NO_CLUSTER=1 (leave the cluster gate out), CG_* of tools/cluster-gate.sh.
 set -u
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 WORK=/var/tmp/tsdb-weekly-gate-$(id -u)
@@ -47,6 +53,12 @@ COVERED_SCRIPTS="tests/auth_mutants.sh tests/copy_mutants.sh tests/fwd_mutants.s
  tests/rset_mutants.sh tests/transfer_mutants.sh tests/jepsen/mutant-crash.sh tests/jepsen/mutant-latest.sh
  tests/jepsen/mutant-loss.sh tests/jepsen/mutant-settle.sh tests/jepsen/mutant-slowprobe.sh tests/jepsen/mutant-tier.sh"
 # jepsen.c's nemeses and workloads: what `make jepsen-run` (a step) runs
+# the harness selftests, soaks and sanitized harness runs (their steps above): the test requires every Makefile *-selftest,
+# *-soak and *-sanitized target to be here, in the steps, in make test or excluded with a reason
+HARNESS_TARGETS="soak-selftest soakops-selftest alert-selftest runbook-selftest oracle-soak jepsen-release-set-selftest
+ jepsen-clockjump-selftest test-seeds-selftest upgrade-window-selftest upgrade-roll-selftest integration-selftest
+ jepsen-cluster-sanitized jepsen-selftest jepsen-cluster-selftest jepsen-backup-selftest sim-repl-soak place-soak
+ sim-place-soak-classes meta-soak"
 JEPSEN_NEMESES_COVERED="kill power pause eio misdirect rot outage settle-steps store-eio store-stuck store-lost salvage fill single-copy"
 JEPSEN_WORKLOADS_COVERED="kv classes"
 # left out of the weekly gate on purpose (name|reason); the test requires a reason for every one
@@ -60,13 +72,15 @@ target:soak|the 72 hour soak: release gate only, never a weekly one (tools/relea
 target:dist-test|when portability changed (docs/release.md), not weekly"
 
 # ---- steps ----------------------------------------------------------------------------------------------------------
-mode=run; REV=HEAD; SEED=; LOCAL=0; ONLY=; PREFIX=; WAIT=0; STEP=; SUMP=
+mode=run; REV=HEAD; SEED=; LOCAL=0; ONLY=; PREFIX=; WAIT=0; STEP=; SUMP=; ALLOW_SKIP=${WG_ALLOW_SKIP:-0}
 while [ $# -gt 0 ]; do
     case $1 in
     --list) mode=list;;
     --dry-run) mode=dry;;
     --summary) mode=summary; SUMP=${2:?prefix}; shift;;
     --step) mode=step; STEP=${2:?step}; shift;;
+    --manifest) mode=manifest;;
+    --allow-skip) ALLOW_SKIP=1;;
     --list-covered) mode=covered;;
     --list-excluded) mode=excluded;;
     --rev) REV=${2:?rev}; shift;;
@@ -77,11 +91,12 @@ while [ $# -gt 0 ]; do
     --wait) WAIT=1;;
     --jepsen-seconds) WG_JEPSEN_SECONDS=${2:?seconds}; shift;; # what a fleet job gets: the environment does not cross ssh
     --fuzz-seconds) WG_FUZZ_SECONDS=${2:?seconds}; shift;;
-    -h|--help) sed -n 2,21p "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,/^[^#]/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "weekly-gate: unknown option $1" >&2; exit 2;;
     esac
     shift
 done
+[ $mode = manifest ] && { SEED=0; WG_JEPSEN_SECONDS=120; WG_FUZZ_SECONDS=300; }
 [ -n "$SEED" ] || SEED=$(( $(date +%s) % 100000 * 10 ))
 JSEC=${WG_JEPSEN_SECONDS:-120}; FSEC=${WG_FUZZ_SECONDS:-300}
 
@@ -92,7 +107,7 @@ gen_steps() {
     step test - 'make test'
     step test-epoll - 'make test IO=epoll'
     local groups; groups=$(env -u MAKEFLAGS -u MFLAGS -u MAKEOVERRIDES -u TEST_GROUPS make -s -C "$ROOT" print-var VAR=TEST_GROUPS 2>/dev/null)
-    [ -n "$groups" ] || groups="test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i test-units-b test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9 test-meta-1 test-meta-2 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4 test-links test-meta-mutants-1 test-meta-mutants-2 test-net"
+    [ -n "$groups" ] || { echo "weekly-gate: make print-var VAR=TEST_GROUPS gave nothing (a stale copy of the group list would run instead)" >&2; exit 2; }
     # as .github/workflows/ci.yml: `make test TEST_GROUPS=` (the units) and each group, under each sanitizer
     for n in asan tsan; do
         step $n-units - "ulimit -n 65536; make $n TEST_TARGET=test TEST_GROUPS= IO=\"$io\""
@@ -112,6 +127,11 @@ gen_steps() {
     for b in $(seq 0 $((MUTANT_BATCHES - 1))); do
         step mutants-$((b + 1)) - "rc=0; for t in ${bt[$b]}; do make \$t > \$t.log 2>&1 && echo \"MUTANTS \$t ok\" || { echo \"MUTANTS \$t FAILED\"; tail -n 25 \$t.log; rc=1; }; done; exit \$rc"
     done
+    # the harnesses' own tests (planted bugs in the harness that must be caught): none of them is in make test
+    step selftests-harness - 'make soak-selftest soakops-selftest alert-selftest runbook-selftest oracle-soak jepsen-release-set-selftest jepsen-clockjump-selftest test-seeds-selftest'
+    step selftests-upgrade - 'make upgrade-window-selftest upgrade-roll-selftest'
+    step selftests-integration - 'make integration-selftest'
+    step cluster-sanitized - 'make jepsen-cluster-sanitized'
     step integration-mutants - 'make integration-mutants'
     step integration-tests - 'make integration-tests'
     # the simulators
@@ -129,9 +149,15 @@ gen_steps
 selected() { [ -z "$ONLY" ] || [[ $1 =~ $ONLY ]]; }
 
 case $mode in
+manifest)
+    for c in "${STEPS[@]}"; do IFS='|' read -r n tag cmd <<< "$c"; printf 'step|%s|%s|%s\n' "$n" "$tag" "$cmd"; done
+    # what `make jepsen-run` runs (the single-node jepsen step): a nemesis, workload or option dropped from its recipe is a diff
+    awk '/^jepsen-run:/ { p = 1; next } p && /^$/ { exit } p { gsub(/^[ \t]+|[ \t\\]+$/, ""); print "jepsen-run|" $0 }' "$ROOT/Makefile"
+    "$ROOT/tools/cluster-gate.sh" --manifest; exit 0;;
 covered)
     for t in $MUTANT_TARGETS integration-mutants; do echo "target:$t"; done
     for s in $COVERED_SCRIPTS; do echo "script:$s"; done
+    for t in $HARNESS_TARGETS; do echo "target:$t"; done
     for n in 1 2 3 4 5; do echo "target:jepsen-selftest-$n"; done # the parts that make jepsen-selftest runs
     for n in $JEPSEN_NEMESES_COVERED; do echo "nemesis:$n"; done
     for w in $JEPSEN_WORKLOADS_COVERED; do echo "workload:$w"; done
@@ -153,15 +179,24 @@ esac
 # ---- summary ----------------------------------------------------------------------------------------------------------
 if [ $mode = summary ]; then
     . "$SE/se-env.sh"
-    D=${WG_RESULTS:-$RUNS}; n=0; ok=0; bad=0
+    D=${WG_RESULTS:-$RUNS}; n=0; ok=0; bad=0; skipped=0
+    if [ -r "$D/$SUMP.steps" ]; then # the steps the coordinator started: one that left no directory never ran
+        for nm in $(cat "$D/$SUMP.steps"); do [ -d "$D/$SUMP-s-$nm" ] || { bad=$((bad + 1)); echo "NEVER STARTED $nm (no $D/$SUMP-s-$nm)"; }; done
+    fi
     for d in "$D"/$SUMP-s-*; do
         [ -d "$d" ] || continue; n=$((n + 1)); nm=${d##*/$SUMP-s-}
         if [ ! -e "$d/rc" ]; then echo "RUNNING/DIED $nm"; bad=$((bad + 1)); continue; fi
         r=$(grep -m1 '^STEP .* rc=' "$d/out" 2>/dev/null); rc=$(cat "$d/rc")
-        if [ "$rc" = 0 ] && echo "$r" | grep -q ' rc=0 '; then ok=$((ok + 1)); else bad=$((bad + 1)); echo "FAIL $nm (job rc $rc) ${r:-no STEP line}"; grep -E '^MUTANTS .* FAILED|FAIL|VIOLATION' "$d/out" 2>/dev/null | head -n 5; fi
+        if [ "$rc" = 0 ] && echo "$r" | grep -q ' rc=0 '; then
+            ok=$((ok + 1))
+            if grep -q '^SKIPPED' "$d/out" 2>/dev/null; then skipped=$((skipped + 1)); grep -m2 '^SKIPPED' "$d/out" | sed "s|^|SKIPPED $nm: |"; fi
+        else bad=$((bad + 1)); echo "FAIL $nm (job rc $rc) ${r:-no STEP line}"; grep -E '^MUTANTS .* FAILED|FAIL|VIOLATION' "$d/out" 2>/dev/null | head -n 5; fi
     done
-    echo "== weekly-gate $SUMP: steps passed=$ok failed=$bad (of $n)"
-    cr=0; cseen=0; if ls "${CG_RESULTS:-$D}"/$SUMP-cluster-* > /dev/null 2>&1; then cseen=1; CG_RESULTS="${CG_RESULTS:-$D}" "$ROOT/tools/cluster-gate.sh" --summary "$SUMP-cluster" || cr=1; fi
+    echo "== weekly-gate $SUMP: steps passed=$ok failed=$bad skipped=$skipped (of $n)"
+    [ $skipped -gt 0 ] && [ "$ALLOW_SKIP" != 1 ] && echo "== weekly-gate: $skipped step(s) SKIPPED tested nothing and count as a failure (--allow-skip or WG_ALLOW_SKIP=1 accepts them)"
+    [ $skipped -gt 0 ] && [ "$ALLOW_SKIP" != 1 ] && bad=$((bad + skipped))
+    [ "$ALLOW_SKIP" = 1 ] && cr_skip=--allow-skip || cr_skip=
+    cr=0; cseen=0; if [ -r "${CG_RESULTS:-$D}/$SUMP-cluster.expected" ] || ls "${CG_RESULTS:-$D}"/$SUMP-cluster-* > /dev/null 2>&1; then cseen=1; CG_RESULTS="${CG_RESULTS:-$D}" "$ROOT/tools/cluster-gate.sh" --summary "$SUMP-cluster" $cr_skip || cr=1; fi
     [ $((n + cseen)) -gt 0 ] && [ $bad -eq 0 ] && [ $cr -eq 0 ] && exit 0
     exit 1
 fi
@@ -205,6 +240,10 @@ else SHA=$REV; fi
 use_bg=0; [ $LOCAL = 0 ] && [ -x "$SE/bgrun.sh" ] && { . "$SE/se-env.sh"; se_remote_on && use_bg=1; }
 echo "== weekly-gate: rev ${SHA:0:12}, seed base $SEED, jepsen seconds $JSEC, prefix $PREFIX, $([ $use_bg = 1 ] && echo 'fleet jobs' || echo 'local processes')"
 n=0; pids=()
+if [ $mode != dry ]; then
+    RES=$WORK/local; [ $use_bg = 1 ] && RES=$RUNS
+    mkdir -p "$RES" && for c in "${STEPS[@]}"; do IFS='|' read -r name tag cmd <<< "$c"; selected "$name" && echo "$name"; done > "$RES/$PREFIX.steps"
+fi
 for c in "${STEPS[@]}"; do
     IFS='|' read -r name tag cmd <<< "$c"; selected "$name" || continue
     job="$ROOT/tools/weekly-gate.sh --step $name --rev $SHA --seed $SEED --jepsen-seconds $JSEC --fuzz-seconds $FSEC"
@@ -218,8 +257,11 @@ for c in "${STEPS[@]}"; do
         mkdir -p "$WORK/local/$PREFIX-s-$name"
         ( $job > "$WORK/local/$PREFIX-s-$name/out" 2>&1; echo $? > "$WORK/local/$PREFIX-s-$name/rc" ) &
         pids+=($!)
+        # one machine runs a few steps at once, never ~80 of them: a load-induced failure is no result (AGENTS.md)
+        while [ "$(jobs -rp | wc -l)" -ge "${WG_LOCAL_JOBS:-2}" ]; do wait -n; done
     fi
 done
+[ $mode != dry ] && [ $use_bg = 0 ] && [ ${#pids[@]} -gt 0 ] && wait "${pids[@]}" # --local: the cluster gate after the steps
 if [ "${WG_NO_CLUSTER:-0}" != 1 ] && { [ -z "$ONLY" ] || [[ cluster =~ $ONLY ]]; }; then
     cg="$ROOT/tools/cluster-gate.sh --rev $SHA --seed $SEED --seconds $JSEC --name $PREFIX-cluster$([ $LOCAL = 1 ] && echo ' --local')"
     if [ $mode = dry ]; then echo "cluster gate: $cg"; "$ROOT/tools/cluster-gate.sh" --dry-run --rev "$SHA" --seed "$SEED" --name "$PREFIX-cluster" | grep -c '^lane' | sed 's/^/  lanes: /'

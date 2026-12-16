@@ -10,6 +10,8 @@
 #
 #   tests/test_gate_lists.sh [scratch dir]
 set -u
+# the gate scripts are bash 4.3+ (associative arrays, wait -n) and GNU tools: a developer Mac runs neither them nor this test
+[ "$(uname -s)" = Darwin ] && { echo "test_gate_lists: skipped on macOS (the gates run on Linux)"; exit 0; }
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$PWD
 T=$(mktemp -d "${1:-${TMPDIR:-/tmp}}/tsdb-gate-lists.XXXXXX") || exit 2
@@ -38,6 +40,26 @@ targets = sorted(set(re.findall(r"^([A-Za-z0-9_-]+-mutants):", mk, re.M)))
 for t in targets:
     if not ok("target:" + t):
         problems.append("Makefile target %s is in neither the weekly gate nor its exclusion list" % t)
+# 1b. every harness selftest, soak and sanitized run: the weekly gate runs it, or an exclusion says why not
+selftest = sorted(set(re.findall(r"^([A-Za-z0-9_-]+-(?:selftest|soak|sanitized)):", mk, re.M)))
+for t in selftest:
+    if not ok("target:" + t):
+        problems.append("Makefile target %s (a selftest, soak or sanitized run) is in neither the weekly gate nor its exclusion list" % t)
+# 1c. what the gate runs is what tests/data/gate-manifest.txt says: a step, lane, cell or nemesis of `make jepsen-run` dropped
+# (or added) is a visible diff of a checked-in file, never a silent edit
+want = os.path.join(root, "tests", "data", "gate-manifest.txt")
+got = run("tools/weekly-gate.sh", "--manifest")
+exp = open(want).read().splitlines() if os.path.exists(want) else []
+if got != exp:
+    import collections
+    gs, es = collections.Counter(got), collections.Counter(exp)
+    for l in sorted(es - gs)[:8]:
+        problems.append("gate manifest: no longer in the gate: %s" % l[:150])
+    for l in sorted(gs - es)[:8]:
+        problems.append("gate manifest: new in the gate, not in tests/data/gate-manifest.txt: %s" % l[:150])
+    if gs == es:
+        problems.append("gate manifest: the order of the gate's steps differs from tests/data/gate-manifest.txt")
+    problems.append("gate manifest differs: if the change is meant, regenerate it: tools/weekly-gate.sh --manifest > tests/data/gate-manifest.txt")
 # 2. every mutant script: listed, and run by a recipe of a covered target
 scripts = sorted(glob.glob(os.path.join(root, "tests", "*_mutants.sh")) + glob.glob(os.path.join(root, "tests", "jepsen", "mutant-*.sh")))
 owner_of = {}
@@ -97,6 +119,7 @@ EOF
 mk_tree() {
     local d=$1
     mkdir -p "$d/tools" "$d/tests/jepsen" "$d/.claude/skills" || return 1
+    mkdir -p "$d/tests/data" && cp "$ROOT/tests/data/gate-manifest.txt" "$d/tests/data/"
     cp "$ROOT/Makefile" "$d/Makefile"
     cp "$ROOT/tools/weekly-gate.sh" "$ROOT/tools/cluster-gate.sh" "$d/tools/"
     cp "$ROOT"/tests/*_mutants.sh "$d/tests/"
@@ -105,6 +128,21 @@ mk_tree() {
     # tools/weekly-gate.sh asks `make print-var`, which needs only the Makefile
 }
 check() { python3 -I "$T/check.py" "$1"; }
+# psub FILE REGEX REPLACEMENT: one regex substitution (re.M, \n in the replacement is a newline, \1 a group); the plants use it
+# instead of `sed -i`, whose syntax differs between GNU and BSD (macOS runs make test too)
+mkdir -p "$T/bin"
+cat > "$T/bin/psub" <<'PEOF'
+#!/usr/bin/env python3
+import re, sys
+f, rx, rep = sys.argv[1:4]
+s = open(f).read()
+n, k = re.subn(rx, lambda m: m.expand(rep.replace("\\n", "\n")), s, count=1, flags=re.M)
+if k != 1:
+    sys.exit("psub: no match for %r in %s" % (rx, f))
+open(f, "w").write(n)
+PEOF
+chmod +x "$T/bin/psub"
+export PATH="$T/bin:$PATH"
 
 # 1. the real tree passes
 mk_tree "$T/real" || { bad "cannot copy the tree"; exit 1; }
@@ -123,17 +161,29 @@ $out";; esac
 plant "mutants target" zzplanted-mutants sh -c 'printf "\nzzplanted-mutants:\n\techo planted\n" >> Makefile'
 plant "mutant script" zz_planted_mutants.sh sh -c 'echo "#!/bin/sh" > tests/zz_planted_mutants.sh'
 plant "jepsen mutant script" mutant-zzplanted.sh sh -c 'echo "#!/bin/sh" > tests/jepsen/mutant-zzplanted.sh'
-plant "cluster nemesis" zzplanted sh -c "sed -i 's|^    {\"kill\",       N_KILL,|    {\"zzplanted\", N_KILL, 99, nem_kill, \"x\"},\n&|' tests/jepsen/jepsen_cluster.c"
-plant "cluster workload" zzwl sh -c "sed -i 's|else if (!strcmp(t, \"classes\"))|else if (!strcmp(t, \"zzwl\"))\n                    want_rep = 1;\n                else if (!strcmp(t, \"classes\"))|' tests/jepsen/jepsen_cluster.c"
-plant "jepsen nemesis" zzplanted sh -c "sed -i '0,/store-lost|salvage|fill|single-copy|none\\]/s//store-lost|salvage|fill|single-copy|zzplanted|none]/' tests/jepsen/jepsen.c"
+plant "cluster nemesis" zzplanted psub tests/jepsen/jepsen_cluster.c '^    \{"kill",       N_KILL,' '    {"zzplanted", N_KILL, 99, nem_kill, "x"},\n    {"kill",       N_KILL,'
+plant "cluster workload" zzwl psub tests/jepsen/jepsen_cluster.c 'else if \(!strcmp\(t, "classes"\)\)' 'else if (!strcmp(t, "zzwl"))\n                    want_rep = 1;\n                else if (!strcmp(t, "classes"))'
+plant "jepsen nemesis" zzplanted psub tests/jepsen/jepsen.c 'store-lost\|salvage\|fill\|single-copy\|none\]' 'store-lost|salvage|fill|single-copy|zzplanted|none]'
 plant "script run by no covered target" zz_orphan_mutants.sh sh -c \
-    'echo "#!/bin/sh" > tests/zz_orphan_mutants.sh; sed -i "s|^COVERED_SCRIPTS=\"|COVERED_SCRIPTS=\"tests/zz_orphan_mutants.sh |" tools/weekly-gate.sh; printf "\nzz-orphan:\n\ttests/zz_orphan_mutants.sh\n" >> Makefile'
-plant "exclusion without a reason" "without a reason" sh -c 'sed -i "s/^EXCLUDED_TARGETS=\"integration-mutants|.*\"/EXCLUDED_TARGETS=\"integration-mutants|\"/" tools/weekly-gate.sh'
+    'echo "#!/bin/sh" > tests/zz_orphan_mutants.sh; printf "\nzz-orphan:\n\ttests/zz_orphan_mutants.sh\n" >> Makefile; psub tools/weekly-gate.sh "^COVERED_SCRIPTS=\"" "COVERED_SCRIPTS=\"tests/zz_orphan_mutants.sh "'
+plant "exclusion without a reason" "without a reason" psub tools/weekly-gate.sh '^EXCLUDED_TARGETS="integration-mutants\|.*"' 'EXCLUDED_TARGETS="integration-mutants|"'
 # a nemesis removed from the cluster gate's table must be caught as well
-plant "cluster nemesis dropped from the gate" rotparity sh -c "sed -i 's/ rotparity / /' tools/cluster-gate.sh"
+plant "cluster nemesis dropped from the gate" rotparity psub tools/cluster-gate.sh ' rotparity ' ' '
 # ... also one that jepsen.c's single-node gate runs under the same name (power, rot), and a workload likewise (classes)
-plant "shared-name cluster nemesis dropped" power sh -c "sed -i 's/^    done | sort -u; echo upgrade; exit 0;;/    done | sort -u | grep -vx power; echo upgrade; exit 0;;/' tools/cluster-gate.sh"
-plant "shared-name cluster workload dropped" classes sh -c "sed -i 's/^    done | sort -u; exit 0;;/    done | sort -u | grep -vx classes; exit 0;;/' tools/cluster-gate.sh"
+plant "shared-name cluster nemesis dropped" power psub tools/cluster-gate.sh '^    done \| sort -u; echo upgrade; exit 0;;' '    done | sort -u | grep -vx power; echo upgrade; exit 0;;'
+plant "shared-name cluster workload dropped" classes psub tools/cluster-gate.sh '^    done \| sort -u; exit 0;;' '    done | sort -u | grep -vx classes; exit 0;;'
+# a step, a lane, a cell or a run of `make jepsen-run` dropped from the gate (the checked-in manifest names them)
+plant "rdma step dropped" "step|rdma|" psub tools/weekly-gate.sh "^    step rdma ib .*\n" ''
+plant "meta-soak step dropped" "step|meta-soak|" psub tools/weekly-gate.sh "^    step meta-soak .*\n" ''
+plant "asan half of the sanitizer matrix dropped" "asan-" psub tools/weekly-gate.sh 'for n in asan tsan; do' 'for n in tsan; do'
+plant "upgrade lane dropped" "lane|upgrade" psub tools/cluster-gate.sh '^EXTRA_LANES=\(selftest upgrade\)' 'EXTRA_LANES=(selftest)'
+plant "backup selftest dropped" "jepsen-backup-selftest" psub tools/cluster-gate.sh ' && make jepsen-backup-selftest"; UPGRADE' '"; UPGRADE'
+plant "rdma cells dropped" "rdma" psub tools/cluster-gate.sh '^    cell "epoll/rdma/on/rdma-qperr/pool64".*\n' ''
+plant "misdirect run dropped from make jepsen-run" misdirect psub Makefile '--nemesis misdirect' '--nemesis kill'
+plant "classes workload dropped from make jepsen-run" JEPSEN_WORKLOADS psub Makefile 'for wl in \$\(JEPSEN_WORKLOADS\)' 'for wl in kv'
+plant "wal-sync lane dropped from make jepsen-run" wal-sync-ms psub Makefile '--wal-sync-ms 10 --nemesis power' '--nemesis power'
+plant "harness selftest dropped" soak-selftest psub tools/weekly-gate.sh "'make soak-selftest soakops-selftest " "'make "
+plant "unlisted selftest target" zz-selftest sh -c 'printf "\nzz-selftest:\n\techo planted\n" >> Makefile'
 
 # 2b. what a `make test TEST_GROUPS=` (CI) leaks into the environment must not empty the group list the gate script reads
 out=$(MAKEFLAGS=" -- TEST_GROUPS=" TEST_GROUPS= check "$ROOT") || bad "the check fails under a leaked MAKEFLAGS TEST_GROUPS=: $out"
@@ -157,4 +207,4 @@ env -i PATH="$T/nopath" TSDB_REQUIRE_TLS=0 "$BASH_BIN" "$ROOT/tests/test_tls.sh"
 grep -q '^export TSDB_REQUIRE_TLS' "$ROOT/Makefile" || bad "the Makefile does not export TSDB_REQUIRE_TLS"
 
 if [ $fails -ne 0 ]; then echo "test_gate_lists: $fails FAILED" >&2; exit 1; fi
-echo "test_gate_lists: OK (the gate lists are complete; 11 planted omissions and the missing-openssl case caught)"
+echo "test_gate_lists: OK (the gate lists and the manifest are complete; every planted omission and the missing-openssl case caught)"
