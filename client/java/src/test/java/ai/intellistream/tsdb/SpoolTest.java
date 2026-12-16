@@ -35,6 +35,102 @@ class SpoolTest {
         assertEquals(0, TsdbSpool.crc32c(new byte[0], 0, 0));
     }
 
+    /**
+     * Fail-stop after a failed fsync (TsdbSpool.failLocked; the C client's crashfs sweeps in tests/test_spool.c plant
+     * the failure itself): writes and flush throw ERR_IO, stats say so, and a reopen recovers every record that was
+     * spooled before the failure.
+     */
+    @Test
+    void failedFsyncStopsTheSpoolUntilReopened() throws Exception {
+        Path sdir = TsdbServer.scratch("tsdb-java-spool-failstop").resolve("a/b");
+        SpoolOptions opts = SpoolOptions.of(sdir).memBytes(0);
+        TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", opts);
+        sp.write("s", new long[] { 1, 2 }, new float[] { 1f, 2f });
+        assertFalse(sp.stats().failed());
+        java.lang.reflect.Field lf = TsdbSpool.class.getDeclaredField("lock");
+        lf.setAccessible(true);
+        java.util.concurrent.locks.ReentrantLock lock = (java.util.concurrent.locks.ReentrantLock) lf.get(sp);
+        java.lang.reflect.Method fail = TsdbSpool.class.getDeclaredMethod("failLocked", String.class, IOException.class);
+        fail.setAccessible(true);
+        lock.lock();
+        try {
+            fail.invoke(sp, "fsync of a segment", new IOException("Input/output error"));
+        } finally {
+            lock.unlock();
+        }
+        assertTrue(sp.stats().failed());
+        assertTrue(sp.stats().lastError().contains("fsync of a segment"));
+        TsdbException we = assertThrows(TsdbException.class,
+                () -> sp.write("s", new long[] { 3 }, new float[] { 3f }));
+        assertEquals(Status.ERR_IO, we.status());
+        TsdbException fe = assertThrows(TsdbException.class, () -> sp.flush(Duration.ofMillis(50)));
+        assertEquals(Status.ERR_IO, fe.status());
+        sp.close();
+        try (TsdbSpool again = TsdbSpool.open("127.0.0.1:1", opts)) {
+            assertFalse(again.stats().failed());
+            assertEquals(1, again.stats().queuedRecords(), "the record spooled before the failure is recovered");
+        }
+    }
+
+    /** A failed spool writes nothing more, close() included: the records still in the memory ring are counted
+     *  dropped, never spilled to the failing disk, and the fail-stop's error stays in stats. */
+    @Test
+    void failedSpoolCloseSpillsNothing() throws Exception {
+        Path sdir = TsdbServer.scratch("tsdb-java-spool-failclose").resolve("s");
+        SpoolOptions opts = SpoolOptions.of(sdir);
+        TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", opts);
+        sp.write("s", new long[] { 1, 2 }, new float[] { 1f, 2f });
+        sp.write("s", new long[] { 3 }, new float[] { 3f });
+        assertEquals(2, sp.stats().queuedRecords());
+        java.lang.reflect.Field lf = TsdbSpool.class.getDeclaredField("lock");
+        lf.setAccessible(true);
+        java.util.concurrent.locks.ReentrantLock lock = (java.util.concurrent.locks.ReentrantLock) lf.get(sp);
+        java.lang.reflect.Method fail = TsdbSpool.class.getDeclaredMethod("failLocked", String.class, IOException.class);
+        fail.setAccessible(true);
+        lock.lock();
+        try {
+            fail.invoke(sp, "fsync of the cursor", new IOException("Input/output error"));
+        } finally {
+            lock.unlock();
+        }
+        assertEquals(Status.ERR_IO, sp.stats().lastErrorCode());
+        sp.close();
+        SpoolStats st = sp.stats();
+        assertTrue(st.failed());
+        assertEquals(Status.ERR_IO, st.lastErrorCode(), "the fail-stop's error stays");
+        assertEquals(2, st.droppedRecords(), "the ring's records are dropped, not spilled");
+        try (TsdbSpool again = TsdbSpool.open("127.0.0.1:1", opts)) {
+            assertEquals(0, again.stats().queuedRecords(), "close wrote no segment after the failure");
+        }
+    }
+
+    @Test
+    void spillFailureOnCloseFailsTheSpool() throws Exception {
+        // close() cannot throw: a spill of the ring that fails (a full disk, a read-only or unwritable directory) must
+        // show as stats().failed(), or the records it dropped are lost without a word (C and Rust close return it)
+        Path sdir = TsdbServer.scratch("tsdb-java-spool-closespill").resolve("s");
+        SpoolOptions opts = SpoolOptions.of(sdir);
+        TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", opts);
+        sp.write("s", new long[] { 1, 2 }, new float[] { 1f, 2f });
+        sp.write("s", new long[] { 3 }, new float[] { 3f });
+        assertEquals(2, sp.stats().queuedRecords());
+        java.util.Set<java.nio.file.attribute.PosixFilePermission> rx =
+                java.nio.file.attribute.PosixFilePermissions.fromString("r-xr-xr-x");
+        java.util.Set<java.nio.file.attribute.PosixFilePermission> rwx =
+                java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x");
+        Files.setPosixFilePermissions(sdir, rx);
+        try {
+            org.junit.jupiter.api.Assumptions.assumeFalse(Files.isWritable(sdir), "root writes anyway");
+            sp.close();
+        } finally {
+            Files.setPosixFilePermissions(sdir, rwx);
+        }
+        SpoolStats st = sp.stats();
+        assertEquals(2, st.droppedRecords(), "the spill could not make a segment");
+        assertTrue(st.failed(), "records dropped by close must show as failed");
+        assertEquals(Status.ERR_IO, st.lastErrorCode());
+    }
+
     @Test
     void onlineAllTypesAndNulls() throws Exception {
         Path root = TsdbServer.scratch("tsdb-java-spool-types");

@@ -2479,9 +2479,16 @@ class Spool:
     def flush(self, timeout: float | None = None) -> None:
         """Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected)."""
     def stats(self) -> dict[str, Any]:
-        """Returns a snapshot dict of the spool's queue depth, counters, and connection state."""
+        """Returns a snapshot dict of the spool's queue depth, counters, and connection state.
+
+        "failed" is True once a write or fsync of the spool's files failed: the spool then refuses writes and
+        acknowledges nothing more until it is reopened (a retried fsync proves nothing)."""
     def close(self) -> None:
-        """Stops accepting new writes, spills any in-memory ring records to disk with fsync, and stops the drainer."""
+        """Stops accepting new writes, spills any in-memory ring records to disk with fsync, and stops the drainer.
+
+        Raises:
+            TsdbError: A write or fsync of the spool failed, before or during the close (ERR_IO): records still
+                queued may not be on disk."""
     def __enter__(self) -> Spool:
         """Returns the spool itself, to use in a with statement."""
     def __exit__(

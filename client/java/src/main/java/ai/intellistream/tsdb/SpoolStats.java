@@ -20,6 +20,8 @@ package ai.intellistream.tsdb;
  * @param connected whether the drainer currently holds a live connection
  * @param lastErrorCode last {@link Status} error code observed by the drainer (0 when healthy)
  * @param lastError human-readable description of the last drainer error, or {@code null}
+ * @param failed an fsync (or a segment write) failed: the spool stopped until it is closed and opened again,
+ *     which recovers from what is on disk
  */
 public record SpoolStats(
         long queuedRecords,
@@ -36,5 +38,6 @@ public record SpoolStats(
         long reconnects,
         boolean connected,
         int lastErrorCode,
-        String lastError) {
+        String lastError,
+        boolean failed) {
 }

@@ -9,5 +9,9 @@
 extern const char *tsdbc_test_nonce;    /* the client nonce of every later login when set */
 extern int64_t tsdbc_test_rdma_retry_ms; /* the pause of AUTO's RDMA after a queue pair failed (0: five minutes) */
 extern unsigned tsdbc_test_pbkdf2_runs; /* PBKDF2 runs of the key cache so far */
+/* client/tsdb_spool.c built with -DTSDBC_TEST_HOOKS (build/tsdb_spool_hooks.o): the durability bug to plant, by name
+ * (fsyncignore curdirnosync segdirnosync rotatenosync currenamefirst mkdirnosync
+ * closehidesfail), NULL for none */
+extern const char *tsdbc_test_spool_mutant;
 
 #endif

@@ -3157,14 +3157,450 @@ static void test_fallback_lookup_transient_vs_permanent_errors(const char *root)
     printf("PASS: test_fallback_lookup_transient_vs_permanent_errors\n");
 }
 
+/* ------------------------------------------------------------------ power loss and failed fsyncs (crashfs)
+ *
+ * A child process spools records under crashfs, whose power cut (or EIO, in eio mode) lands at the w-th tracked file
+ * operation, w = 0, 1, 2, ... until a run gets through (the power then fails as it exits: AT_EXIT). Phase 1 writes
+ * CR_RECS records offline (127.0.0.1:1 refuses), across rotations, and closes; phase 2 reopens against tsdbd,
+ * flushes, and once flush returned 0 overwrites every record through a plain connection ("another client"), then
+ * closes. The child logs what each call answered into a file outside the crashfs root. Then the parent recovers:
+ * opens the spool again without the shim, flushes to tsdbd, and reads the series back. Invariants:
+ *  - sync mode (no_mem, fsync): every record whose write returned 0 is in tsdb; ring mode (fsync off): every record
+ *    written before a close that returned 0 (close() always syncs);
+ *  - every record is in tsdb whole or not at all, with the value it was spooled with;
+ *  - once the overwrite was done (flush had returned 0), no replay of the spool brings an older value back: a cursor
+ *    acknowledged by flush is durable;
+ *  - cursor.spool is whole or absent (it is replaced by rename);
+ *  - an EIO the shim injected up to the end of phase 1's close is reported to the application (a write error,
+ *    stats.failed or close's answer), never swallowed (fsyncgate: the spool must stop). A close that hid one let the
+ *    child go on in the same boot behind a directory whose syncs then lied, and a later cursor was lost (synceio
+ *    step 49: an older value replayed).
+ */
+#include "client_hooks.h"
+
+#define CR_RECS 12
+#define CR_ROWS 64
+#define CR_TS0 1000000
+
+static char cr_self[PATH_MAX];
+static char cr_shim[PATH_MAX];
+static const char *cr_mutant;
+
+static int64_t cr_ts(int i, int j)
+{
+    return CR_TS0 + (int64_t)i * 1000 + j;
+}
+
+static float cr_val(int i, int j, bool over)
+{
+    uint32_t x = (uint32_t)(i * 7919 + j * 104729 + 1) * 2654435761u;
+    float v = (float)(x % 1000003u) / 8.0f;
+    return over ? -1.0f - v : v; /* spooled values are >= 0, the overwrites < 0 */
+}
+
+static void cr_ack(const char *ackfile, const char *line)
+{
+    int fd = open(ackfile, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0)
+        _exit(3);
+    size_t n = strlen(line);
+    if (write(fd, line, n) != (ssize_t)n)
+        _exit(3);
+    close(fd);
+}
+
+static void cr_opts(tsdbc_spool_options *o, const char *sdir, bool ring)
+{
+    tsdbc_spool_options_init(o);
+    o->spool_dir = sdir;
+    o->max_bytes = 1u << 20;
+    o->segment_bytes = 4096; /* about four records a segment: rotations */
+    o->compression = 0;
+    o->compression_set = 1;
+    o->initial_backoff_ms = 20;
+    o->max_backoff_ms = 50;
+    if (ring) {
+        o->mem_bytes = 2048; /* two records, then a spill */
+    } else {
+        o->no_mem = 1;
+        o->fsync = 1;
+    }
+}
+
+static void cr_fill(int i, bool over, int64_t *ts, float *v)
+{
+    for (int j = 0; j < CR_ROWS; j++) {
+        ts[j] = cr_ts(i, j);
+        v[j] = cr_val(i, j, over);
+    }
+}
+
+/* the child: argv = mode sdir ackfile addr port series markfile */
+static int cr_child(char **a)
+{
+    bool ring = !strcmp(a[0], "ring");
+    const char *sdir = a[1], *ack = a[2], *addr = a[3], *series = a[5], *mark = a[6];
+    int port = atoi(a[4]);
+    tsdbc_spool_options o;
+    cr_opts(&o, sdir, ring);
+    tsdbc_spool *sp = NULL;
+    if (tsdbc_spool_open("127.0.0.1:1", &o, &sp) != 0) {
+        cr_ack(ack, "openfail\n");
+        return 0;
+    }
+    bool failed = false, wrote[CR_RECS] = {0};
+    char line[64];
+    for (int i = 0; i < CR_RECS && !failed; i++) {
+        int64_t ts[CR_ROWS];
+        float v[CR_ROWS];
+        cr_fill(i, false, ts, v);
+        int rc = tsdbc_spool_write(sp, series, ts, v, CR_ROWS);
+        snprintf(line, sizeof line, rc == 0 ? "w %d\n" : "x %d\n", i);
+        cr_ack(ack, line);
+        wrote[i] = rc == 0;
+        failed = rc != 0;
+    }
+    tsdbc_spool_stats st = {0};
+    if (tsdbc_spool_stats_get(sp, &st) == 0 && st.failed) {
+        failed = true;
+        cr_ack(ack, "F\n");
+    }
+    int crc = tsdbc_spool_close(sp);
+    cr_ack(ack, crc == 0 ? "c\n" : "cx\n"); /* "c": close() said every record is durable */
+    failed = failed || crc != 0;
+    if (*mark && access(mark, F_OK) == 0 && !failed)
+        cr_ack(ack, "U\n"); /* the shim failed an I/O (close's syncs included) and the spool said nothing */
+    if (failed)
+        return 0; /* fail-stop: the application opens it again later (the parent does) */
+
+    if (tsdbc_spool_open(addr, &o, &sp) != 0) {
+        cr_ack(ack, "openfail2\n");
+        return 0;
+    }
+    int frc = tsdbc_spool_flush(sp, 20000);
+    if (frc != 0) {
+        snprintf(line, sizeof line, "nf %d\n", frc);
+        cr_ack(ack, line);
+    } else {
+        cr_ack(ack, "f\n");
+        tsdbc *c = NULL;
+        tsdb_sid id;
+        bool ok = tsdbc_connect("127.0.0.1", port, &c) == 0 && tsdbc_series(c, series, 1, &id) == 0;
+        for (int i = 0; i < CR_RECS && ok; i++) {
+            int64_t ts[CR_ROWS];
+            float v[CR_ROWS];
+            cr_fill(i, true, ts, v);
+            ok = !wrote[i] || tsdbc_insert_series(c, id, ts, v, CR_ROWS) == 0;
+        }
+        if (c)
+            tsdbc_close(c);
+        cr_ack(ack, ok ? "o\n" : "ofail\n");
+    }
+    tsdbc_spool_close(sp);
+    cr_ack(ack, "end\n");
+    return 0;
+}
+
+static bool cr_has(const char *acks, const char *line)
+{
+    size_t n = strlen(line);
+    for (const char *p = acks; p && *p;) {
+        const char *e = strchr(p, '\n');
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l == n && !memcmp(p, line, n))
+            return true;
+        p = e ? e + 1 : NULL;
+    }
+    return false;
+}
+
+static char *cr_slurp(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return calloc(1, 1);
+    char *buf = calloc(1, 1 << 16);
+    size_t n = buf ? fread(buf, 1, (1 << 16) - 1, f) : 0;
+    (void)n;
+    fclose(f);
+    return buf;
+}
+
+/* One step. Returns 1 once the run got through without a cut (the sweep is done), 0 for a cut, -1 on a failure. */
+static int cr_step(const char *root, const char *variant, bool ring, bool eio, const char *eio_on, int w, int port, bool tear)
+{
+    char dir[PATH_MAX + 64], sdir[PATH_MAX + 72], ack[PATH_MAX + 64], mark[PATH_MAX + 64], series[96], addr[64], ps[16], ws[16], sd[16];
+    snprintf(dir, sizeof dir, "%s/cr_%s_%d", root, variant, w);
+    snprintf(sdir, sizeof sdir, "%s/spool", dir);
+    snprintf(ack, sizeof ack, "%s/cr_%s_%d.ack", root, variant, w);
+    snprintf(mark, sizeof mark, "%s/cr_%s_%d.mark", root, variant, w);
+    snprintf(series, sizeof series, "cr.%s.%d", variant, w);
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+    snprintf(ps, sizeof ps, "%d", port);
+    snprintf(ws, sizeof ws, "%d", w);
+    snprintf(sd, sizeof sd, "%d", w + 1);
+    rm_rf(dir);
+    unlink(ack);
+    unlink(mark);
+    mkdir(dir, 0755);
+    /* Last write wins on this series, as the spool assumes: a record acknowledged by the server but not yet behind a
+     * durable cursor is sent again after a cut (at least once), which on a default series (duplicate timestamps kept,
+     * 0.12) would be a second row. A replay past a cursor that flush acknowledged shows as an older value. */
+    tsdbc *pc = NULL;
+    tsdb_sid pid_series;
+    if (connect_local(port, &pc) != 0 ||
+        tsdbc_series_create_ex(pc, series, TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &pid_series) != 0) {
+        fprintf(stderr, "%s step %d: cannot create the series\n", variant, w);
+        failures++;
+        if (pc)
+            tsdbc_close(pc);
+        return -1;
+    }
+    tsdbc_close(pc);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        char asan[512];
+        snprintf(asan, sizeof asan, "%s:verify_asan_link_order=0", getenv("ASAN_OPTIONS") ? getenv("ASAN_OPTIONS") : "");
+        setenv("ASAN_OPTIONS", asan, 1);
+        setenv("LD_PRELOAD", cr_shim, 1);
+        setenv("CRASHFS_ROOT", dir, 1);
+        setenv("CRASHFS_PROB", "1", 1);
+        setenv("CRASHFS_WARMUP", ws, 1);
+        setenv("CRASHFS_AT_EXIT", "1", 1);
+        setenv("CRASHFS_TEAR", tear ? "1" : "0", 1);
+        setenv("CRASHFS_SEED", sd, 1);
+        if (eio) {
+            setenv("CRASHFS_MODE", "eio", 1);
+            setenv("CRASHFS_MARK", mark, 1);
+            if (eio_on)
+                setenv("CRASHFS_EIO_ON", eio_on, 1);
+        }
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) {
+            dup2(null, 1);
+            if (!getenv("CR_DEBUG")) /* CR_DEBUG=1: the child's stderr (the shim's and the spool's lines) */
+                dup2(null, 2);
+        }
+        execl(cr_self, "test_spool", "--crash-child", cr_mutant ? cr_mutant : "-", ring ? "ring" : "sync", sdir, ack,
+              addr, ps, series, eio ? mark : "", (char *)NULL);
+        _exit(127);
+    }
+    int st = -1;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || (WEXITSTATUS(st) != 0 && WEXITSTATUS(st) != 99)) {
+        fprintf(stderr, "%s step %d: the child ended with status 0x%x\n", variant, w, st);
+        failures++;
+        return -1;
+    }
+    char *acks = cr_slurp(ack);
+    bool marked = access(mark, F_OK) == 0;
+    int ret = (WEXITSTATUS(st) == 0 && cr_has(acks, "end") && !marked) ? 1 : 0;
+    int bad = 0;
+#define CR_FAIL(...)                                                                                                   \
+    do {                                                                                                               \
+        fprintf(stderr, "%s step %d: ", variant, w);                                                                   \
+        fprintf(stderr, __VA_ARGS__);                                                                                  \
+        fprintf(stderr, " (acks: %s)\n", acks);                                                                         \
+        bad++;                                                                                                         \
+    } while (0)
+
+    if (cr_has(acks, "U"))
+        CR_FAIL("an injected I/O error was not reported to the application");
+    if (cr_has(acks, "ofail")) /* the overwrite is outside crashfs: without it no replay would show */
+        CR_FAIL("the child could not overwrite the records");
+    if (ret == 1 && !cr_has(acks, "o")) /* the run that got through must check the cursor */
+        CR_FAIL("the run got through without its overwrite");
+
+    /* the cursor is whole or absent */
+    char cur[PATH_MAX + 96];
+    snprintf(cur, sizeof cur, "%s/cursor.spool", sdir);
+    struct stat sb;
+    if (stat(cur, &sb) == 0) {
+        uint8_t buf[32] = {0};
+        int fd = open(cur, O_RDONLY);
+        ssize_t got = fd >= 0 ? read(fd, buf, sizeof buf) : -1;
+        if (fd >= 0)
+            close(fd);
+        if (got != 24 || memcmp(buf, "TSDBCUR1", 8) != 0 || get_u32_le_t(buf + 20) != test_crc32c(buf, 20))
+            CR_FAIL("cursor.spool is torn (%zd bytes)", got);
+    }
+
+    /* recovery: the application opens the spool again and drains it */
+    tsdbc_spool_options o;
+    cr_opts(&o, sdir, ring);
+    tsdbc_spool *sp = NULL;
+    int orc = tsdbc_spool_open(addr, &o, &sp);
+    if (orc != 0) {
+        CR_FAIL("reopen gave %d", orc);
+    } else {
+        int frc = tsdbc_spool_flush(sp, 20000);
+        tsdbc_spool_stats ss = {0};
+        OK(tsdbc_spool_stats_get(sp, &ss));
+        if (frc != 0 || ss.failed)
+            CR_FAIL("recovery flush gave %d (failed %d)", frc, ss.failed);
+        tsdbc_spool_close(sp);
+    }
+
+    /* what reached tsdb */
+    int count[CR_RECS] = {0};
+    tsdbc *c = NULL;
+    tsdb_sid id;
+    tsdb_points pts = {0};
+    if (connect_local(port, &c) != 0) {
+        CR_FAIL("cannot connect to tsdbd");
+    } else {
+        int src = tsdbc_series(c, series, 0, &id);
+        if (src == 0)
+            OK(tsdbc_query_points(c, id, TSDB_TS_MIN, TSDB_TS_MAX, &pts));
+        else if (src != TSDB_ERR_NOTFOUND)
+            CR_FAIL("series lookup gave %d", src);
+        tsdbc_close(c);
+    }
+    bool over = cr_has(acks, "o");
+    for (size_t k = 0; k < pts.n; k++) {
+        int64_t d = pts.ts[k] - CR_TS0;
+        int i = (int)(d / 1000), j = (int)(d % 1000);
+        if (d < 0 || i >= CR_RECS || j >= CR_ROWS) {
+            CR_FAIL("a row at %lld nobody wrote", (long long)pts.ts[k]);
+            continue;
+        }
+        char wl[16];
+        snprintf(wl, sizeof wl, "w %d", i);
+        bool overwritten = over && cr_has(acks, wl);
+        if (pts.values[k] != cr_val(i, j, overwritten))
+            CR_FAIL("record %d row %d holds %g, not %g%s", i, j, (double)pts.values[k],
+                    (double)cr_val(i, j, overwritten),
+                    overwritten ? ": an acknowledged cursor went back and the spool replayed an older value" : "");
+        count[i]++;
+    }
+    bool ring_claim = ring && cr_has(acks, "c") && !cr_has(acks, "F");
+    for (int i = 0; i < CR_RECS; i++) {
+        char wl[16], xl[16];
+        snprintf(wl, sizeof wl, "w %d", i);
+        snprintf(xl, sizeof xl, "x %d", i);
+        if (ring_claim && cr_has(acks, xl))
+            ring_claim = false;
+    }
+    for (int i = 0; i < CR_RECS; i++) {
+        char wl[16];
+        snprintf(wl, sizeof wl, "w %d", i);
+        bool claimed = cr_has(acks, wl) && (!ring || ring_claim);
+        if (count[i] != 0 && count[i] != CR_ROWS)
+            CR_FAIL("record %d is in tsdb in part: %d of %d rows", i, count[i], CR_ROWS);
+        else if (claimed && count[i] == 0)
+            CR_FAIL("record %d was spooled (%s) and is lost", i, ring ? "close() saw no failure" : "write returned 0");
+    }
+    free(pts.ts);
+    free(pts.values);
+    free(acks);
+#undef CR_FAIL
+    if (bad) {
+        failures += bad;
+        return -1;
+    }
+    rm_rf(dir);
+    unlink(ack);
+    unlink(mark);
+    return ret;
+}
+
+static void test_crash_sweeps(const char *root)
+{
+    struct stat sb;
+    if (stat(cr_shim, &sb) != 0) {
+#ifdef __APPLE__
+        printf("SKIP: test_crash_sweeps (no libcrashfs.so on macOS)\n");
+        return;
+#else
+        fprintf(stderr, "test_crash_sweeps: %s is missing\n", cr_shim);
+        failures++;
+        return;
+#endif
+    }
+    char db[PATH_MAX];
+    join_path(db, sizeof db, root, "cr_db");
+    srv sv;
+    srv_start(&sv, db);
+    static const struct {
+        const char *name;
+        bool ring, eio;
+        const char *eio_on;
+    } v[] = {
+        {"syncpower", false, false, NULL}, {"ringpower", true, false, NULL}, {"synceio", false, true, "fsync"},
+        {"ringeio", true, true, "fsync"},  {"synceiow", false, true, NULL},
+    };
+    for (size_t k = 0; k < sizeof v / sizeof v[0]; k++) {
+        int w = getenv("CR_FROM") ? atoi(getenv("CR_FROM")) : 0, r = 0, fails = 0;
+        if (getenv("CR_ONLY") && strcmp(getenv("CR_ONLY"), v[k].name) != 0)
+            continue; /* a debugging aid: one variant, from step CR_FROM */
+        for (; w < 5000; w++) {
+            r = cr_step(root, v[k].name, v[k].ring, v[k].eio, v[k].eio_on, w, sv.port, true);
+            if (r < 0 && ++fails >= 3)
+                break; /* the first few failures say enough */
+            if (r == 1) {
+                /* The run that got through is the only step whose overwrite ("o") makes a replay visible, and its
+                 * power loss at exit kept or lost the unsynced directory operations by one draw of the tearing: run it
+                 * again with every unsynced one lost, so a cursor rename left unsynced is undone for certain. */
+                char nt[64];
+                snprintf(nt, sizeof nt, "%s-notear", v[k].name);
+                if (cr_step(root, nt, v[k].ring, v[k].eio, v[k].eio_on, w, sv.port, false) < 0)
+                    fails++;
+                break;
+            }
+        }
+        CHECK(r == 1 || fails > 0);
+        printf("%s: %d steps, %d failed\n", v[k].name, w + 1, fails);
+    }
+    srv_stop(&sv);
+    if (!failures)
+        printf("PASS: test_crash_sweeps\n");
+}
+
 int main(int argc, char **argv)
 {
-    th_watchdog("test_spool", 120);
+    if (argc >= 10 && !strcmp(argv[1], "--crash-child")) {
+        if (strcmp(argv[2], "-") != 0)
+            tsdbc_test_spool_mutant = argv[2];
+        return cr_child(argv + 3);
+    }
+    bool crash = false; /* --crash: only the power-loss and EIO sweeps (make test-net runs them once, not per backend) */
+    while (argc > 1) {
+        if (!strcmp(argv[1], "--crash")) {
+            crash = true;
+            argc--, argv++;
+        } else if (!strcmp(argv[1], "--mutant") && argc > 2) {
+            cr_mutant = tsdbc_test_spool_mutant = argv[2];
+            argc -= 2, argv += 2;
+        } else {
+            break;
+        }
+    }
+    th_watchdog("test_spool", crash ? 1500 : 120);
     const char *base = argc > 1 ? argv[1] : "/tmp";
     char root[PATH_MAX];
     snprintf(root, sizeof root, "%s/tsdb_test_spool_%d", base, (int)getpid());
     rm_rf(root);
     mkdir(root, 0755);
+
+    if (crash) {
+        ssize_t n = readlink("/proc/self/exe", cr_self, sizeof cr_self - 1);
+        if (n <= 0)
+            snprintf(cr_self, sizeof cr_self, "%s", argv[0]);
+        else
+            cr_self[n] = 0;
+        const char *slash = strrchr(cr_self, '/');
+        snprintf(cr_shim, sizeof cr_shim, "%.*s/libcrashfs.so", slash ? (int)(slash - cr_self) : 1,
+                 slash ? cr_self : ".");
+        test_crash_sweeps(root);
+        rm_rf(root);
+        if (failures) {
+            fprintf(stderr, "test_spool --crash%s%s: %d failure(s)\n", cr_mutant ? " --mutant " : "",
+                    cr_mutant ? cr_mutant : "", failures);
+            return 1;
+        }
+        printf("test_spool --crash: all passed\n");
+        return 0;
+    }
 
     test_online_all_types_and_nulls(root);
     test_offline_spill_reopen_and_fresh_server(root);

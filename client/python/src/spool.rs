@@ -226,6 +226,9 @@ impl Spool {
     }
 
     /// Returns a snapshot dict of the spool's queue depth, counters, and connection state.
+    ///
+    /// "failed" is True once a write or fsync of the spool's files failed: the spool then refuses writes and
+    /// acknowledges nothing more until it is reopened (a retried fsync proves nothing).
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let st = self.with(py, |sp| Ok(sp.stats()))?;
         let d = PyDict::new(py);
@@ -243,11 +246,16 @@ impl Spool {
         d.set_item("reconnects", st.reconnects)?;
         d.set_item("connected", st.connected)?;
         d.set_item("last_error_code", st.last_error_code)?;
+        d.set_item("failed", st.failed)?;
         d.set_item("last_error", st.last_error)?;
         Ok(d)
     }
 
     /// Stops accepting new writes, spills any in-memory ring records to disk with fsync, and stops the drainer.
+    ///
+    /// Raises:
+    ///     TsdbError: A write or fsync of the spool failed, before or during the close (ERR_IO): records still
+    ///         queued may not be on disk.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let sp = self.spool.lock().unwrap_or_else(|e| e.into_inner()).take();
         py.detach(move || if let Some(sp) = sp { sp.close() } else { Ok(()) }).map_err(|e| to_pyerr(py, e))

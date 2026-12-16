@@ -214,6 +214,9 @@ pub struct SpoolStats {
     pub last_error_code: i32,
     /// Human-readable description of the last drainer error, if any.
     pub last_error: Option<String>,
+    /// An fsync (or a segment write) failed: the spool stopped (writes and flush fail, nothing is sent) until it is
+    /// closed and opened again, which recovers from what is on disk.
+    pub failed: bool,
 }
 
 // ------------------------------------------------------------------ CRC32C (Castagnoli)
@@ -512,11 +515,52 @@ fn pwrite_all(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn fsync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+#[cfg(unix)]
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
 }
+
+/// Windows opens no directory as a file (and NTFS makes a rename durable with its own journal): nothing to sync.
+#[cfg(not(unix))]
+fn fsync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// `fs::create_dir_all` whose new directories are durable: each one made is followed by an fsync of its parent, or a
+/// power cut could take the whole spool away, synced segments inside it included.
+fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut p = dir;
+    while !p.as_os_str().is_empty() && fs::symlink_metadata(p).is_err() {
+        missing.push(p.to_path_buf());
+        match p.parent() {
+            Some(q) => p = q,
+            None => break,
+        }
+    }
+    for d in missing.iter().rev() {
+        match fs::create_dir(d) {
+            Ok(()) => {
+                let parent = d.parent().filter(|q| !q.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                fsync_dir(parent)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    fs::create_dir_all(dir)
+}
+
+/// The answer of every call on a spool that failed (`SpoolInner::fail`) until it is reopened.
+fn failed_err() -> io::Error {
+    io::Error::other("the spool failed (an fsync or a segment write failed): close it and open it again")
+}
+
+/* the OS's "I/O error": raw_os_error() is errno on Unix, a Win32 code on Windows (where 5 is ERROR_ACCESS_DENIED) */
+#[cfg(unix)]
+const EIO: i32 = libc::EIO;
+#[cfg(not(unix))]
+const EIO: i32 = 1117; /* ERROR_IO_DEVICE */
 
 #[cfg(unix)]
 struct DirLock {
@@ -894,6 +938,8 @@ impl PeekFrame {
 
 struct SpoolState {
     closed: bool,
+    /// An fsync (or a segment write) failed: fail-stop until reopened, see `SpoolInner::fail`.
+    failed: bool,
     flush_nudge: bool,
     lock_file: Option<DirLock>,
 
@@ -926,6 +972,16 @@ struct SpoolState {
     last_error: Option<String>,
 }
 
+impl SpoolState {
+    /// Records the drainer's latest error for `stats()`, unless the spool failed: a fail-stop keeps its own error.
+    fn note_error(&mut self, code: i32, msg: String) {
+        if !self.failed {
+            self.last_error_code = code;
+            self.last_error = Some(msg);
+        }
+    }
+}
+
 struct SpoolInner {
     nodes: String,
     spool_dir: PathBuf,
@@ -951,7 +1007,49 @@ impl SpoolInner {
         self.spool_dir.join(format!("seg-{id:016x}.spool"))
     }
 
-    fn write_cursor(&self, acked_seq: u64) -> io::Result<()> {
+    /// Fail-stop ("fsyncgate"). Once an fsync of a segment, of the cursor or of the directory has failed, the kernel
+    /// may have dropped the pages it could not write and cleared the error: a later fsync that returns 0 proves
+    /// nothing, and a write the spool acknowledged after it would be lost at the next power cut. So the spool stops:
+    /// every write and flush answers an error, the drainer sends nothing more, no cursor or segment is written,
+    /// close() writes nothing, and stats report `failed` until the application opens the spool again, which recovers
+    /// from what is on disk (the C client's spool_fail_locked).
+    fn fail(&self, st: &mut SpoolState, what: &str, e: io::Error) -> io::Error {
+        if !st.failed {
+            /* the first failure is the cause: stats keep it */
+            st.note_error(Status::Io.code(), format!("{what} failed: {e}"));
+            st.failed = true;
+            eprintln!(
+                "tsdb spool: {what} failed in {}: {e}: the spool stops until it is reopened",
+                self.spool_dir.display()
+            );
+        }
+        self.drain_cv.notify_all();
+        self.space_cv.notify_all();
+        self.flush_cv.notify_all();
+        io::Error::new(e.kind(), format!("spool {what} failed: {e}: the spool stops until it is reopened"))
+    }
+
+    /// Makes every record appended to the segments durable: the active segment (the others were synced at rotation)
+    /// and the directory (segments made while fsync_writes is off).
+    fn sync_segments(&self, st: &mut SpoolState) -> io::Result<()> {
+        if st.failed {
+            return Err(failed_err());
+        }
+        if let Some(Err(e)) = st.write_file.as_ref().map(|wf| wf.sync_all()) {
+            return Err(self.fail(st, "fsync of a segment", e));
+        }
+        if !st.segs.is_empty() {
+            if let Err(e) = fsync_dir(&self.spool_dir) {
+                return Err(self.fail(st, "fsync of the directory", e));
+            }
+        }
+        Ok(())
+    }
+
+    /// The cursor is replaced atomically: written and synced under a temporary name, renamed, and the rename made
+    /// durable by a directory fsync before Ok (a cursor that went back would send acknowledged records again, and an
+    /// older value could then win over a later write of another client).
+    fn write_cursor(&self, st: &mut SpoolState, acked_seq: u64) -> io::Result<()> {
         let tmp = self.spool_dir.join("cursor.spool.tmp");
         let cur = self.spool_dir.join("cursor.spool");
         let mut buf = [0u8; CUR_LEN];
@@ -963,11 +1061,14 @@ impl SpoolInner {
 
         let f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
         pwrite_all(&f, &buf, 0)?;
-        f.sync_all()?;
+        if let Err(e) = f.sync_all() {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(self.fail(st, "fsync of the cursor", e));
+        }
         drop(f);
         fs::rename(&tmp, &cur)?;
-        fsync_dir(&self.spool_dir);
-        Ok(())
+        fsync_dir(&self.spool_dir).map_err(|e| self.fail(st, "fsync of the directory after the cursor", e))
     }
 
     fn read_cursor(&self) -> u64 {
@@ -1014,17 +1115,26 @@ impl SpoolInner {
             let _ = fs::remove_file(&p);
             return Err(e);
         }
-        if self.fsync_writes {
-            if let Err(e) = f.sync_all() {
-                drop(f);
-                let _ = fs::remove_file(&p);
-                return Err(e);
+        /* Rotation: the old segment is synced before the next one takes records (its records are older), and the
+         * directory after both names exist, so a power cut never keeps the new segment's records without the old
+         * ones or loses the old segment's entry (made without a directory fsync while fsync_writes is off). The new
+         * segment is ready before the old one is let go, so a failed rotation leaves the active segment usable. */
+        let mut synced =
+            if self.fsync_writes { f.sync_all().map_err(|e| ("fsync of a new segment", e)) } else { Ok(()) };
+        if synced.is_ok() {
+            if let Some(Err(e)) = st.write_file.as_ref().map(|wf| wf.sync_all()) {
+                synced = Err(("fsync of a segment at rotation", e));
             }
-            fsync_dir(&self.spool_dir);
         }
-        if let Some(wf) = st.write_file.replace(f) {
-            let _ = wf.sync_all();
+        if synced.is_ok() {
+            synced = fsync_dir(&self.spool_dir).map_err(|e| ("fsync of the directory after a new segment", e));
         }
+        if let Err((what, e)) = synced {
+            drop(f);
+            let _ = fs::remove_file(&p);
+            return Err(self.fail(st, what, e));
+        }
+        st.write_file = Some(f);
         st.next_seg_id = id + 1;
         st.segs.push_back(DiskSeg { id, read_off: SEG_HDR_LEN, write_off: SEG_HDR_LEN, records: 0 });
         Ok(())
@@ -1051,12 +1161,17 @@ impl SpoolInner {
         let wf = st.write_file.as_ref().unwrap();
         if let Err(e) = pwrite_all(wf, frame, write_off) {
             let _ = wf.set_len(write_off);
+            /* EIO: writeback of this file failed and its earlier pages may be gone too (ENOSPC and the like are not
+             * that, and fail just the call) */
+            if e.raw_os_error() == Some(EIO) {
+                return Err(self.fail(st, "a write of a segment", e));
+            }
             return Err(e);
         }
         if self.fsync_writes {
             if let Err(e) = wf.sync_all() {
                 let _ = wf.set_len(write_off);
-                return Err(e);
+                return Err(self.fail(st, "fsync of a segment", e));
             }
         }
         let cur = st.segs.back_mut().unwrap();
@@ -1244,10 +1359,7 @@ impl SpoolInner {
             }
         }
         if force_fsync {
-            if let Some(wf) = st.write_file.as_ref() {
-                wf.sync_all()?;
-            }
-            fsync_dir(&self.spool_dir);
+            return self.sync_segments(st);
         }
         Ok(())
     }
@@ -1488,9 +1600,13 @@ impl SpoolInner {
         if disk_popped > 0 || unlinked {
             st.cursor_dirty = true;
             st.acks_since_cursor += disk_popped;
-            if st.acked_seq > st.persisted_acked_seq
+            if !st.failed
+                && st.acked_seq > st.persisted_acked_seq
                 && (unlinked || st.segs.is_empty() || st.acks_since_cursor >= CURSOR_EVERY)
-                && self.write_cursor(st.acked_seq).is_ok()
+                && {
+                    let a = st.acked_seq;
+                    self.write_cursor(st, a).is_ok()
+                }
             {
                 st.persisted_acked_seq = st.acked_seq;
                 st.acks_since_cursor = 0;
@@ -1576,9 +1692,13 @@ impl SpoolInner {
             }
             st.cursor_dirty = true;
             st.acks_since_cursor += rorig;
-            if st.acked_seq > st.persisted_acked_seq
+            if !st.failed
+                && st.acked_seq > st.persisted_acked_seq
                 && (unlinked || st.segs.is_empty() || st.acks_since_cursor >= CURSOR_EVERY)
-                && self.write_cursor(st.acked_seq).is_ok()
+                && {
+                    let a = st.acked_seq;
+                    self.write_cursor(st, a).is_ok()
+                }
             {
                 st.persisted_acked_seq = st.acked_seq;
                 st.acks_since_cursor = 0;
@@ -1979,7 +2099,8 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
             {
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.in_flight_seq = 0;
-                while !st.closed && st.queued_records == 0 {
+                while !st.closed && (st.failed || st.queued_records == 0) {
+                    /* a failed spool sends nothing more (SpoolInner::fail) */
                     st = inner.drain_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
                 if st.closed {
@@ -1995,8 +2116,11 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.connected = true;
                     st.reconnects += 1;
-                    st.last_error_code = 0;
-                    st.last_error = None;
+                    if !st.failed {
+                        /* a fail-stop keeps its error for stats */
+                        st.last_error_code = 0;
+                        st.last_error = None;
+                    }
                     conn = Some(c);
                 }
                 Err(e) => {
@@ -2004,8 +2128,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight_seq = 0;
                         st.connected = false;
-                        st.last_error_code = e.code();
-                        st.last_error = Some(e.to_string());
+                        st.note_error(e.code(), e.to_string());
                     }
                     let wait = jitter_duration(backoff, &mut rng);
                     backoff = backoff.saturating_mul(2).min(inner.max_backoff);
@@ -2018,7 +2141,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
         let batch_res = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.in_flight_seq = 0;
-            while !st.closed && st.queued_records == 0 {
+            while !st.closed && (st.failed || st.queued_records == 0) {
                 st = inner.drain_cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             if st.closed {
@@ -2049,11 +2172,13 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     let bseq = batch[0].seq;
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some((code, msg)) = perm {
-                        st.last_error_code = code;
-                        st.last_error = Some(msg);
+                        st.note_error(code, msg);
                     } else {
-                        st.last_error_code = 0;
-                        st.last_error = None;
+                        if !st.failed {
+                            /* a fail-stop keeps its error for stats */
+                            st.last_error_code = 0;
+                            st.last_error = None;
+                        }
                     }
                     inner.ack_up_to(&mut st, bseq, false, Some((bd, br)));
                     backoff = inner.initial_backoff;
@@ -2072,8 +2197,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.in_flight_seq = 0;
                         st.connected = false;
-                        st.last_error_code = e.code();
-                        st.last_error = Some(e.to_string());
+                        st.note_error(e.code(), e.to_string());
                     }
                     let wait = jitter_duration(backoff, &mut rng);
                     backoff = backoff.saturating_mul(2).min(inner.max_backoff);
@@ -2087,8 +2211,11 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
             Ok(()) => {
                 let last_seq = batch.last().unwrap().seq;
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.last_error_code = 0;
-                st.last_error = None;
+                if !st.failed {
+                    /* a fail-stop keeps its error for stats */
+                    st.last_error_code = 0;
+                    st.last_error = None;
+                }
                 inner.ack_up_to(&mut st, last_seq, false, None);
                 backoff = inner.initial_backoff;
                 continue;
@@ -2100,8 +2227,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight_seq = 0;
                     st.connected = false;
-                    st.last_error_code = e.code();
-                    st.last_error = Some(e.to_string());
+                    st.note_error(e.code(), e.to_string());
                 }
             }
             Err(err) => {
@@ -2111,8 +2237,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     match err {
                         DrainError::LocalCorrupt => inner.skip_corrupt_frame(&mut st, seq),
                         DrainError::Remote(e) => {
-                            st.last_error_code = e.code();
-                            st.last_error = Some(e.to_string());
+                            st.note_error(e.code(), e.to_string());
                             inner.ack_up_to(&mut st, seq, true, None);
                         }
                     }
@@ -2123,19 +2248,33 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     match send_single_frames(c, &mut cache, std::slice::from_ref(rec)) {
                         Ok(()) => {
                             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.last_error_code = 0;
-                            st.last_error = None;
+                            if !st.failed {
+                                /* a fail-stop keeps its error for stats */
+                                st.last_error_code = 0;
+                                st.last_error = None;
+                            }
                             inner.ack_up_to(&mut st, rec.seq, false, None);
+                            if st.failed {
+                                break; /* a cursor sync failed: the drainer sends nothing more (fail-stop) */
+                            }
                         }
                         Err(DrainError::LocalCorrupt) => {
                             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                             inner.skip_corrupt_frame(&mut st, rec.seq);
+                            if st.failed {
+                                break;
+                            }
                         }
                         Err(DrainError::Remote(ie)) if is_permanent_record_error(&ie) => {
                             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.last_error_code = ie.code();
-                            st.last_error = Some(ie.to_string());
+                            if !st.failed {
+                                st.last_error_code = ie.code();
+                                st.last_error = Some(ie.to_string());
+                            }
                             inner.ack_up_to(&mut st, rec.seq, true, None);
+                            if st.failed {
+                                break;
+                            }
                         }
                         Err(DrainError::Remote(ie)) => {
                             transient = Some(ie);
@@ -2152,8 +2291,7 @@ fn drainer_loop(inner: Arc<SpoolInner>) {
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight_seq = 0;
                     st.connected = false;
-                    st.last_error_code = te.code();
-                    st.last_error = Some(te.to_string());
+                    st.note_error(te.code(), te.to_string());
                 }
             }
         }
@@ -2205,7 +2343,7 @@ impl Spool {
             return Err(Error::InvalidArgument("max_bytes must be > 0".into()));
         }
 
-        fs::create_dir_all(&opts.spool_dir)?;
+        create_dir_all_synced(&opts.spool_dir)?;
         let lock_path = opts.spool_dir.join("spool.lock");
         let lock_file = try_lock_exclusive(OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?)?;
 
@@ -2234,6 +2372,7 @@ impl Spool {
             connect: opts.connect,
             state: Mutex::new(SpoolState {
                 closed: false,
+                failed: false,
                 flush_nudge: false,
                 lock_file: Some(lock_file),
                 ring: VecDeque::new(),
@@ -2344,6 +2483,9 @@ impl Spool {
         if st.closed {
             return Err(Error::Server(Status::Stopped));
         }
+        if st.failed {
+            return Err(Error::Io(failed_err()));
+        }
 
         if !st.ring.is_empty()
             && (st.mem_bytes + flen > self.inner.mem_limit
@@ -2354,11 +2496,14 @@ impl Spool {
 
         match self.inner.full_policy {
             FullPolicy::Block => {
-                while !st.closed && st.mem_bytes + st.disk_bytes + flen > self.inner.max_bytes {
+                while !st.closed && !st.failed && st.mem_bytes + st.disk_bytes + flen > self.inner.max_bytes {
                     st = self.inner.space_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
                 if st.closed {
                     return Err(Error::Server(Status::Stopped));
+                }
+                if st.failed {
+                    return Err(Error::Io(failed_err()));
                 }
             }
             FullPolicy::DropOldest => {
@@ -2402,7 +2547,7 @@ impl Spool {
             st.flush_nudge = true;
             self.inner.drain_cv.notify_one();
         }
-        while !st.closed && st.queued_records > 0 && st.acked_seq < target_seq {
+        while !st.closed && !st.failed && st.queued_records > 0 && st.acked_seq < target_seq {
             match deadline {
                 None => {
                     st = self.inner.flush_cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -2420,6 +2565,10 @@ impl Spool {
                     }
                 }
             }
+        }
+        if st.failed {
+            /* acknowledged or not, a cursor or segment this spool wrote may not be durable */
+            return Err(Error::Io(failed_err()));
         }
         if st.closed && st.queued_records > 0 && st.acked_seq < target_seq {
             return Err(Error::Server(Status::Stopped));
@@ -2446,6 +2595,7 @@ impl Spool {
             connected: st.connected,
             last_error_code: st.last_error_code,
             last_error: st.last_error.clone(),
+            failed: st.failed,
         }
     }
 
@@ -2457,19 +2607,24 @@ impl Spool {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.closed {
                 st.closed = true;
-                if !st.ring.is_empty() {
-                    if let Err(e) = self.inner.spill_ring_to_disk(&mut st, true) {
-                        spill_err = Some(e);
-                        while let Some(rec) = st.ring.pop_front() {
-                            let flen = rec.frame.len() as u64;
-                            st.mem_bytes -= flen;
-                            st.queued_records -= 1;
-                            st.dropped_records += 1;
-                            st.dropped_bytes += flen;
-                        }
+                /* the promise of close(): every record still queued is on disk, durable (sync_segments); a failed
+                 * spool writes nothing more, its reopen recovers from what is on disk */
+                let r = if st.failed {
+                    Err(failed_err())
+                } else if !st.ring.is_empty() {
+                    self.inner.spill_ring_to_disk(&mut st, true)
+                } else {
+                    self.inner.sync_segments(&mut st)
+                };
+                if let Err(e) = r {
+                    spill_err = Some(e);
+                    while let Some(rec) = st.ring.pop_front() {
+                        let flen = rec.frame.len() as u64;
+                        st.mem_bytes -= flen;
+                        st.queued_records -= 1;
+                        st.dropped_records += 1;
+                        st.dropped_bytes += flen;
                     }
-                } else if let Some(wf) = st.write_file.as_ref() {
-                    let _ = wf.sync_all();
                 }
                 self.inner.drain_cv.notify_all();
                 self.inner.space_cv.notify_all();
@@ -2484,8 +2639,9 @@ impl Spool {
 
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.cursor_dirty && st.acked_seq > st.persisted_acked_seq {
-                if let Err(e) = self.inner.write_cursor(st.acked_seq) {
+            if !st.failed && st.cursor_dirty && st.acked_seq > st.persisted_acked_seq {
+                let a = st.acked_seq;
+                if let Err(e) = self.inner.write_cursor(&mut st, a) {
                     if spill_err.is_none() {
                         spill_err = Some(e);
                     }
@@ -2494,9 +2650,12 @@ impl Spool {
                     st.cursor_dirty = false;
                 }
             }
-            if let Some(wf) = st.write_file.as_ref() {
-                let _ = wf.sync_all();
+            /* a sync that failed here or before, the drainer's cursor during the join too, is told: the
+             * application must not take the records for durable (C's tsdbc_spool_close does the same) */
+            if spill_err.is_none() && st.failed {
+                spill_err = Some(failed_err());
             }
+            /* the segments were synced above and the drainer only reads them */
             st.read_file = None;
             st.write_file = None;
             st.lock_file = None;
@@ -2519,6 +2678,63 @@ impl Drop for Spool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fail-stop after a failed fsync (SpoolInner::fail; the C client's crashfs sweeps in tests/test_spool.c plant the
+    /// failure itself): writes and flush fail, stats say so, close writes nothing, and a reopen recovers every record
+    /// that was spooled before the failure.
+    #[test]
+    fn failed_fsync_stops_the_spool_until_reopened() {
+        let dir = std::env::temp_dir().join(format!("tsdb_spool_failstop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let opts = || SpoolOptions::new(dir.join("a/b")).mem_bytes(0);
+        let sp = Spool::open("127.0.0.1:1", opts()).unwrap();
+        sp.write_series("s", &[1, 2], &[1.0, 2.0]).unwrap();
+        assert!(!sp.stats().failed);
+        {
+            let mut st = sp.inner.state.lock().unwrap();
+            let _ = sp.inner.fail(&mut st, "fsync of a segment", io::Error::from_raw_os_error(EIO));
+        }
+        let st = sp.stats();
+        assert!(st.failed);
+        assert!(st.last_error.as_deref().unwrap_or("").contains("fsync of a segment"));
+        assert!(matches!(sp.write_series("s", &[3], &[3.0]), Err(Error::Io(_))));
+        assert!(matches!(sp.flush(Some(Duration::from_millis(50))), Err(Error::Io(_))));
+        assert!(sp.close().is_err());
+        drop(sp);
+        let sp = Spool::open("127.0.0.1:1", opts()).unwrap();
+        let st = sp.stats();
+        assert!(!st.failed);
+        assert_eq!(st.queued_records, 1, "the record spooled before the failure is recovered, the refused one is not");
+        sp.close().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A fail-stop that lands while close() joins the drainer (the drainer's cursor sync) is told by close(), as
+    /// C's tsdbc_spool_close does, and the fail-stop's error code stays in stats.
+    #[test]
+    fn close_reports_a_failure_during_the_join() {
+        let dir = std::env::temp_dir().join(format!("tsdb_spool_failjoin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sp = Spool::open("127.0.0.1:1", SpoolOptions::new(dir.clone()).mem_bytes(0)).unwrap();
+        sp.write_series("s", &[1, 2], &[1.0, 2.0]).unwrap();
+        let held = sp.drainer.lock().unwrap(); /* close() stops between its spill and the join */
+        std::thread::scope(|sc| {
+            let closer = sc.spawn(|| sp.close());
+            while !sp.inner.state.lock().unwrap().closed {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            {
+                let mut st = sp.inner.state.lock().unwrap();
+                let _ = sp.inner.fail(&mut st, "fsync of the cursor", io::Error::from_raw_os_error(EIO));
+            }
+            drop(held);
+            assert!(closer.join().unwrap().is_err(), "close() must report the drainer's failed cursor sync");
+        });
+        let st = sp.stats();
+        assert!(st.failed);
+        assert_eq!(st.last_error_code, Status::Io.code());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn crc32c_standard_vector() {

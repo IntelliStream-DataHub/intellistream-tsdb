@@ -6,6 +6,24 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [Unreleased]
+
+- **Client spool: no fsync result ignored, fail-stop on a failed one (`client/tsdb_spool.c`, `client/rust/src/spool.rs`,
+  `client/python/src/spool.rs`, `client/java/.../TsdbSpool.java`).**
+  - The directory fsync after the cursor rename and after a new segment, the fsync of the old segment at rotation, the
+    cursor file's fsync and the spool directory's creation are now checked. A failed fsync (or segment write) stops the
+    spool: every later write and flush fails, `stats.failed` (C `tsdbc_spool_stats.failed`, Rust/Python `failed`, Java
+    `SpoolStats.failed()`) says so, and only a reopen recovers, from what is on disk (a retried fsync proves nothing).
+  - `tsdbc_spool_close` now returns `int` (source and ABI compatible): `TSDB_ERR_IO` when a write or fsync failed
+    before or during the close, so records may be lost. Rust's `close()` returns `Err` for it; Java's `close()` does not
+    throw, check `stats().failed()` after it.
+  - Delivery is at least once: a record the server acknowledged but that is not yet behind a durable cursor is sent
+    again after a crash, which on a default series (duplicate timestamps kept) is a second row; use
+    `TSDB_SERIES_UNIQUE_TS` series where that matters.
+  - Tests: `test_spool --crash` (in `make test-net`) cuts power and injects EIO at every file operation of append,
+    rotation, ring spill and cursor save under crashfs, with tsdbd as the drain target, and plants
+    `fsyncignore curdirnosync segdirnosync rotatenosync currenamefirst mkdirnosync closehidesfail`.
+
 ## [0.12.1] - 2026-12-15
 
 **Compat triple & upgrades:** `0.12.1` keeps the `0.12.0` compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) at **`11 14 13`** (`level 1`; wire protocol **`16`**, floor **`16`**; embedded C ABI **`8`**). Rolling binary upgrades from `0.12.0` are supported (`tsdb cluster upgrade check` / `node prepare` / `upgrade finish`); upgrades from `0.11.x` still require the maintenance window described under `0.12.0`.

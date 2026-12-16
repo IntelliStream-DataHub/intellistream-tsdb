@@ -878,6 +878,12 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_spool $(
 	    $(if $(RDMAFAKE_ON),TSDBD_RDMAFAKE=$(B)/tsdbd-rdmafake TSDBD_IO=$$io tests/test_rdma_server.sh $(SCRATCH) &&) \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_spool $(SCRATCH) && \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_stability || exit 1; done
+	@# the spool under power loss and failed fsyncs at every step (one backend: the server is only the drain target)
+	TSDBD=$(TSDBD) ./$(B)/test_spool --crash $(SCRATCH)
+	@# each planted bug must fail it (not on macOS: no crashfs there, the sweeps print that they are skipped)
+	$(if $(CRASHFS_SO),TSDBD=$(TSDBD) $(MUT) --name test_spool --list "fsyncignore curdirnosync segdirnosync rotatenosync \
+	    currenamefirst mkdirnosync closehidesfail" \
+	    -- ./$(B)/test_spool --crash --mutant @M@ @D@)
 
 # the portability headers (macOS shims) are part of these tests and of the server
 $(B)/test_classes $(B)/test_damage $(B)/test_export $(B)/test_failstop $(B)/test_follow $(B)/test_group $(B)/test_sched \
@@ -1972,8 +1978,12 @@ $(B)/test_ports: tests/test_ports.c tests/harness.h $(CLIB)
 $(B)/test_client: tests/test_client.c $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 
-$(B)/test_spool: tests/test_spool.c tests/harness.h client/tsdb_spool.h $(CLIB)
-	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
+# the spool with its test hooks (tsdbc_test_spool_mutant), linked ahead of $(CLIB) so the archive's tsdb_spool.o is not
+$(B)/tsdb_spool_hooks.o: client/tsdb_spool.c client/tsdb_spool.h client/tsdb_client.h include/tsdb.h include/tsdb_wire.h | $(B)
+	$(CC) $(CFLAGS) -DTSDBC_TEST_HOOKS -c -o $@ $<
+
+$(B)/test_spool: tests/test_spool.c tests/harness.h tests/client_hooks.h client/tsdb_spool.h $(B)/tsdb_spool_hooks.o $(CLIB)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(B)/tsdb_spool_hooks.o $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 
 # AUTO and ON against a server that accepts the RDMA upgrade while the queue pair never connects (stubs of the
 # tsdbc_rdma_* calls ahead of $(CLIB): no device needed)
