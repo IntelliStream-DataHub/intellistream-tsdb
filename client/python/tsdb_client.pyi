@@ -2477,7 +2477,10 @@ class Spool:
     ) -> None:
         """Enqueues counter deltas ("counter") for `series` into the spool without blocking on the network."""
     def flush(self, timeout: float | None = None) -> None:
-        """Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected)."""
+        """Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
+
+        On success the acknowledged records are behind a durable cursor: a power loss does not send them again. A
+        flush that meets a close raises TsdbError (stopped); the close writes the cursor."""
     def stats(self) -> dict[str, Any]:
         """Returns a snapshot dict of the spool's queue depth, counters, and connection state.
 

@@ -882,7 +882,8 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_spool $(
 	TSDBD=$(TSDBD) ./$(B)/test_spool --crash $(SCRATCH)
 	@# each planted bug must fail it (not on macOS: no crashfs there, the sweeps print that they are skipped)
 	$(if $(CRASHFS_SO),TSDBD=$(TSDBD) $(MUT) --name test_spool --list "fsyncignore curdirnosync segdirnosync rotatenosync \
-	    currenamefirst mkdirnosync closehidesfail" \
+	    currenamefirst mkdirnosync closehidesfail wfailok weioplain drainon nowake closenosync mkdirmid flushnocursor \
+	    flushcloserace parentdenied mkdirkeep" \
 	    -- ./$(B)/test_spool --crash --mutant @M@ @D@)
 
 # the portability headers (macOS shims) are part of these tests and of the server

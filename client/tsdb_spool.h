@@ -95,7 +95,10 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
                              const tsdb_values *values, size_t n);
 
 /* Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
- * timeout_ms < 0 waits without a time limit; timeout_ms >= 0 bounds the wait and returns TSDB_ERR_IO on timeout. */
+ * timeout_ms < 0 waits without a time limit; timeout_ms >= 0 bounds the wait and returns TSDB_ERR_IO on timeout.
+ * A 0 also means the spool's cursor is durable past those records: no later open sends them again, even after a
+ * power loss. A flush that meets a close that began meanwhile answers TSDB_ERR_STOPPED (the close writes the
+ * cursor). Records acknowledged without a flush may be sent again after a crash (at least once). */
 int tsdbc_spool_flush(tsdbc_spool *s, int timeout_ms);
 
 /* Reads a consistent snapshot of the spool's counters and connection state. */

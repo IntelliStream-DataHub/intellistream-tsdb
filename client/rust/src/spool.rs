@@ -527,8 +527,13 @@ fn fsync_dir(_dir: &Path) -> io::Result<()> {
 }
 
 /// `fs::create_dir_all` whose new directories are durable: each one made is followed by an fsync of its parent, or a
-/// power cut could take the whole spool away, synced segments inside it included.
+/// power cut could take the whole spool away, synced segments inside it included. A directory whose parent fsync
+/// failed is removed again, so that a retry makes it (and syncs its parent) anew instead of finding it and trusting
+/// an entry nothing made durable. The spool directory's parent is synced on every open, also when the directory was
+/// there (an open that crashed between its mkdir and that fsync left it behind), except where the parent cannot be
+/// opened for lack of permission: a directory that existed before is the operator's, as in the C client's mkdir_p.
 fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
+    let existed = fs::symlink_metadata(dir).is_ok();
     let mut missing = Vec::new();
     let mut p = dir;
     while !p.as_os_str().is_empty() && fs::symlink_metadata(p).is_err() {
@@ -542,9 +547,20 @@ fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
         match fs::create_dir(d) {
             Ok(()) => {
                 let parent = d.parent().filter(|q| !q.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                fsync_dir(parent)?;
+                if let Err(e) = fsync_dir(parent) {
+                    let _ = fs::remove_dir(d);
+                    return Err(e);
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if existed {
+        let parent = dir.parent().filter(|q| !q.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        match fsync_dir(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
             Err(e) => return Err(e),
         }
     }
@@ -1000,9 +1016,43 @@ struct SpoolInner {
     drain_cv: Condvar,
     space_cv: Condvar,
     flush_cv: Condvar,
+
+    /* tests: the Nth fsync of this spool (segment, cursor or directory, counted from 1 after open) fails with EIO */
+    #[cfg(test)]
+    fail_sync_at: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    syncs: std::sync::atomic::AtomicU64,
 }
 
 impl SpoolInner {
+    /// Every fsync of a segment, of the cursor or of the directory after open goes through these two, so a test can
+    /// fail any one of them (the call sites must each stop the spool: tests::every_failed_fsync_stops_the_spool).
+    fn sync_file(&self, f: &File) -> io::Result<()> {
+        self.sync_fault()?;
+        f.sync_all()
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        self.sync_fault()?;
+        fsync_dir(&self.spool_dir)
+    }
+
+    #[cfg(test)]
+    fn sync_fault(&self) -> io::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.syncs.fetch_add(1, SeqCst) + 1;
+        if self.fail_sync_at.load(SeqCst) == n {
+            return Err(io::Error::from_raw_os_error(EIO));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn sync_fault(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn seg_path(&self, id: u64) -> PathBuf {
         self.spool_dir.join(format!("seg-{id:016x}.spool"))
     }
@@ -1029,19 +1079,14 @@ impl SpoolInner {
         io::Error::new(e.kind(), format!("spool {what} failed: {e}: the spool stops until it is reopened"))
     }
 
-    /// Makes every record appended to the segments durable: the active segment (the others were synced at rotation)
-    /// and the directory (segments made while fsync_writes is off).
+    /// Makes every record appended to the segments durable: the active segment (the others were synced at rotation;
+    /// every segment's name was made durable by create_new_segment's directory fsync).
     fn sync_segments(&self, st: &mut SpoolState) -> io::Result<()> {
         if st.failed {
             return Err(failed_err());
         }
-        if let Some(Err(e)) = st.write_file.as_ref().map(|wf| wf.sync_all()) {
+        if let Some(Err(e)) = st.write_file.as_ref().map(|wf| self.sync_file(wf)) {
             return Err(self.fail(st, "fsync of a segment", e));
-        }
-        if !st.segs.is_empty() {
-            if let Err(e) = fsync_dir(&self.spool_dir) {
-                return Err(self.fail(st, "fsync of the directory", e));
-            }
         }
         Ok(())
     }
@@ -1061,14 +1106,14 @@ impl SpoolInner {
 
         let f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
         pwrite_all(&f, &buf, 0)?;
-        if let Err(e) = f.sync_all() {
+        if let Err(e) = self.sync_file(&f) {
             drop(f);
             let _ = fs::remove_file(&tmp);
             return Err(self.fail(st, "fsync of the cursor", e));
         }
         drop(f);
         fs::rename(&tmp, &cur)?;
-        fsync_dir(&self.spool_dir).map_err(|e| self.fail(st, "fsync of the directory after the cursor", e))
+        self.sync_dir().map_err(|e| self.fail(st, "fsync of the directory after the cursor", e))
     }
 
     fn read_cursor(&self) -> u64 {
@@ -1117,17 +1162,17 @@ impl SpoolInner {
         }
         /* Rotation: the old segment is synced before the next one takes records (its records are older), and the
          * directory after both names exist, so a power cut never keeps the new segment's records without the old
-         * ones or loses the old segment's entry (made without a directory fsync while fsync_writes is off). The new
+         * ones or loses the old segment's entry. The new
          * segment is ready before the old one is let go, so a failed rotation leaves the active segment usable. */
         let mut synced =
-            if self.fsync_writes { f.sync_all().map_err(|e| ("fsync of a new segment", e)) } else { Ok(()) };
+            if self.fsync_writes { self.sync_file(&f).map_err(|e| ("fsync of a new segment", e)) } else { Ok(()) };
         if synced.is_ok() {
-            if let Some(Err(e)) = st.write_file.as_ref().map(|wf| wf.sync_all()) {
+            if let Some(Err(e)) = st.write_file.as_ref().map(|wf| self.sync_file(wf)) {
                 synced = Err(("fsync of a segment at rotation", e));
             }
         }
         if synced.is_ok() {
-            synced = fsync_dir(&self.spool_dir).map_err(|e| ("fsync of the directory after a new segment", e));
+            synced = self.sync_dir().map_err(|e| ("fsync of the directory after a new segment", e));
         }
         if let Err((what, e)) = synced {
             drop(f);
@@ -1169,7 +1214,7 @@ impl SpoolInner {
             return Err(e);
         }
         if self.fsync_writes {
-            if let Err(e) = wf.sync_all() {
+            if let Err(e) = self.sync_file(wf) {
                 let _ = wf.set_len(write_off);
                 return Err(self.fail(st, "fsync of a segment", e));
             }
@@ -2403,6 +2448,10 @@ impl Spool {
             drain_cv: Condvar::new(),
             space_cv: Condvar::new(),
             flush_cv: Condvar::new(),
+            #[cfg(test)]
+            fail_sync_at: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            syncs: std::sync::atomic::AtomicU64::new(0),
         });
 
         {
@@ -2537,6 +2586,7 @@ impl Spool {
     }
 
     /// Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
+    /// On `Ok` the spool's cursor is durable too: after a power loss those records are not sent again.
     ///
     /// Pass `None` to wait indefinitely, or `Some(timeout)` to return an `Error::Io` (`TimedOut`) on expiry.
     pub fn flush(&self, timeout: Option<Duration>) -> Result<()> {
@@ -2566,11 +2616,33 @@ impl Spool {
                 }
             }
         }
+        /* What flush answered Ok for stays delivered across a power loss: the cursor is written now, not only at the
+         * next segment unlink or CURSOR_EVERY acks (records appended behind the target keep the active segment, so
+         * neither comes), or a replay after a cut would send acknowledged records again and an older value could win
+         * over a later write of another client (the C client's tsdbc_spool_flush). */
+        if !st.closed && !st.failed && st.cursor_dirty && st.acked_seq > st.persisted_acked_seq {
+            let a = st.acked_seq;
+            match self.inner.write_cursor(&mut st, a) {
+                Ok(()) => {
+                    st.persisted_acked_seq = a;
+                    st.acks_since_cursor = 0;
+                    st.cursor_dirty = false;
+                }
+                Err(e) if !st.failed => return Err(Error::Io(e)),
+                Err(_) => {}
+            }
+        }
         if st.failed {
             /* acknowledged or not, a cursor or segment this spool wrote may not be durable */
             return Err(Error::Io(failed_err()));
         }
-        if st.closed && st.queued_records > 0 && st.acked_seq < target_seq {
+        /* a close that began meanwhile writes the cursor only after its join: what was acknowledged is not behind a
+         * durable cursor yet, so Ok would promise too much (the C client's flush, mutant flushcloserace there) */
+        let covered = st.acked_seq.min(target_seq);
+        if st.closed
+            && ((st.queued_records > 0 && st.acked_seq < target_seq)
+                || (st.cursor_dirty && st.persisted_acked_seq < covered))
+        {
             return Err(Error::Server(Status::Stopped));
         }
         Ok(())
@@ -2733,6 +2805,143 @@ mod tests {
         let st = sp.stats();
         assert!(st.failed);
         assert_eq!(st.last_error_code, Status::Io.code());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A spool directory made under a parent that cannot be opened for its fsync (search permission, no read) fails
+    /// the open and is removed again: a retry must fail as well, never find the directory and trust an entry that was
+    /// never made durable (C: test_open_under_unreadable_parent, mutant mkdirkeep). Skipped as root.
+    #[cfg(unix)]
+    #[test]
+    fn open_under_unreadable_parent_keeps_no_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("open_under_unreadable_parent_keeps_no_directory: SKIP (root reads every directory)");
+            return;
+        }
+        let dir = scratch("unreadable");
+        let parent = dir.join("p");
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o311)).unwrap();
+        let spool = parent.join("spool");
+        let first = Spool::open("127.0.0.1:1", SpoolOptions::new(spool.clone()).mem_bytes(0));
+        let left = fs::symlink_metadata(&spool).is_ok();
+        let second = Spool::open("127.0.0.1:1", SpoolOptions::new(spool.clone()).mem_bytes(0));
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(first.is_err(), "the parent's fsync failed: the open must fail");
+        assert!(!left, "a directory whose parent fsync failed must be removed again");
+        assert!(second.is_err(), "a retry must make the directory anew and fail the same way");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tsdb_spool_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The server acknowledged every record written so far (as the drainer's ack path leaves the state).
+    fn ack_all(sp: &Spool) {
+        let mut st = sp.inner.state.lock().unwrap();
+        st.acked_seq = st.next_seq - 1;
+        st.cursor_dirty = true;
+    }
+
+    /// Every fsync of a segment, of the cursor or of the directory that fails stops the spool, whichever call made it
+    /// (write, rotation, flush's cursor, close): the call answers an error, every later write and flush does too,
+    /// stats say failed and close() tells. The sweep fails each fsync of the workload in turn, with fsync per write
+    /// on and off; the last round fails none and must pass clean.
+    #[test]
+    fn every_failed_fsync_stops_the_spool() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let rows: Vec<i64> = (0..300).collect();
+        let vals: Vec<f32> = rows.iter().map(|&t| t as f32 * 1.5).collect();
+        for fsync in [true, false] {
+            let dir = scratch(&format!("eio_sweep_{fsync}"));
+            let mut n = 1u64;
+            loop {
+                let _ = fs::remove_dir_all(&dir);
+                let opts = SpoolOptions::new(dir.clone()).mem_bytes(0).segment_bytes(4096).compression(0).fsync(fsync);
+                let sp = Spool::open("127.0.0.1:1", opts).unwrap();
+                sp.inner.fail_sync_at.store(n, SeqCst);
+                let fired = || sp.inner.syncs.load(SeqCst) >= n;
+                let mut results: Vec<(String, bool, bool)> = Vec::new(); /* op, ok, the failure had come before */
+                for i in 0..6i64 {
+                    let before = fired();
+                    let ok = sp.write_series("s", &rows.iter().map(|t| t + i * 1000).collect::<Vec<_>>(), &vals).is_ok();
+                    results.push((format!("write {i}"), ok, before));
+                    if i == 2 || i == 4 {
+                        ack_all(&sp);
+                        let before = fired();
+                        let ok = sp.flush(Some(Duration::from_secs(5))).is_ok();
+                        results.push((format!("flush after write {i}"), ok, before));
+                    }
+                }
+                let before = fired();
+                let ok = sp.close().is_ok();
+                results.push(("close".into(), ok, before));
+                let hit = fired();
+                let failed = sp.stats().failed;
+                drop(sp);
+                if !hit {
+                    assert!(results.iter().all(|r| r.1), "fsync={fsync}: a clean run failed: {results:?}");
+                    assert!(!failed);
+                    assert!(n > 5, "fsync={fsync}: the workload made only {} fsyncs", n - 1);
+                    break;
+                }
+                assert!(failed, "fsync={fsync} sync #{n}: the failed fsync did not stop the spool: {results:?}");
+                /* the op during which it failed, and every op after it, answered an error */
+                let mut seen = false;
+                for (i, r) in results.iter().enumerate() {
+                    let during = !r.2 && results.get(i + 1).map(|x| x.2).unwrap_or(true);
+                    if r.2 || during {
+                        assert!(!r.1, "fsync={fsync} sync #{n}: {} answered Ok after the failed fsync: {results:?}", r.0);
+                        seen = true;
+                    }
+                }
+                assert!(seen);
+                /* a reopen recovers from what is on disk */
+                let sp = Spool::open("127.0.0.1:1", SpoolOptions::new(dir.clone())).unwrap();
+                assert!(!sp.stats().failed);
+                sp.close().unwrap();
+                n += 1;
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// flush() answers Ok only with the cursor durable: records the server acknowledged are not sent again after a
+    /// power loss, even when no segment was unlinked and fewer than CURSOR_EVERY acks came.
+    #[test]
+    fn flush_writes_the_cursor() {
+        let dir = scratch("flushcursor");
+        let sp = Spool::open("127.0.0.1:1", SpoolOptions::new(dir.clone()).mem_bytes(0)).unwrap();
+        sp.write_series("s", &[1, 2], &[1.0, 2.0]).unwrap();
+        sp.write_series("s", &[3], &[3.0]).unwrap();
+        ack_all(&sp);
+        let want = sp.inner.state.lock().unwrap().acked_seq;
+        sp.flush(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(sp.inner.read_cursor(), want, "flush returned Ok without the cursor on disk");
+        drop(sp);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_during_close_promises_no_cursor_it_did_not_write() {
+        let dir = scratch("flushclose");
+        let sp = Spool::open("127.0.0.1:1", SpoolOptions::new(dir.clone()).mem_bytes(0)).unwrap();
+        sp.write_series("s", &[1, 2], &[1.0, 2.0]).unwrap();
+        sp.write_series("s", &[3], &[3.0]).unwrap();
+        ack_all(&sp);
+        let want = sp.inner.state.lock().unwrap().acked_seq;
+        sp.inner.state.lock().unwrap().closed = true; /* a close began: it writes the cursor after its join */
+        let r = sp.flush(Some(Duration::from_secs(5)));
+        assert!(
+            matches!(r, Err(Error::Server(Status::Stopped))) || (r.is_ok() && sp.inner.read_cursor() == want),
+            "flush during a close answered {r:?} with cursor {} (want {want} or Stopped)",
+            sp.inner.read_cursor()
+        );
+        drop(sp);
         let _ = fs::remove_dir_all(&dir);
     }
 

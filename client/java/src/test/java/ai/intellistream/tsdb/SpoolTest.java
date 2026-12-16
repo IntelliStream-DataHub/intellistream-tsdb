@@ -65,7 +65,8 @@ class SpoolTest {
         assertEquals(Status.ERR_IO, we.status());
         TsdbException fe = assertThrows(TsdbException.class, () -> sp.flush(Duration.ofMillis(50)));
         assertEquals(Status.ERR_IO, fe.status());
-        sp.close();
+        assertEquals(Status.ERR_IO, assertThrows(TsdbException.class, sp::close).status());
+        sp.close(); // a second close does not throw again
         try (TsdbSpool again = TsdbSpool.open("127.0.0.1:1", opts)) {
             assertFalse(again.stats().failed());
             assertEquals(1, again.stats().queuedRecords(), "the record spooled before the failure is recovered");
@@ -94,7 +95,7 @@ class SpoolTest {
             lock.unlock();
         }
         assertEquals(Status.ERR_IO, sp.stats().lastErrorCode());
-        sp.close();
+        assertEquals(Status.ERR_IO, assertThrows(TsdbException.class, sp::close).status());
         SpoolStats st = sp.stats();
         assertTrue(st.failed());
         assertEquals(Status.ERR_IO, st.lastErrorCode(), "the fail-stop's error stays");
@@ -104,10 +105,204 @@ class SpoolTest {
         }
     }
 
+    /** Sets a boolean field of the spool under its lock, as the spool's own code does (the drainer reads it there). */
+    private static void setUnderLock(TsdbSpool sp, java.lang.reflect.Field f, boolean v) throws Exception {
+        java.lang.reflect.Field lf = TsdbSpool.class.getDeclaredField("lock");
+        lf.setAccessible(true);
+        java.util.concurrent.locks.ReentrantLock lock = (java.util.concurrent.locks.ReentrantLock) lf.get(sp);
+        lock.lock();
+        try {
+            f.setBoolean(sp, v);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** The server acknowledged every record written so far (as the drainer's ack path leaves the state). */
+    private static void ackAll(TsdbSpool sp) throws Exception {
+        java.lang.reflect.Field lf = TsdbSpool.class.getDeclaredField("lock");
+        lf.setAccessible(true);
+        java.util.concurrent.locks.ReentrantLock lock = (java.util.concurrent.locks.ReentrantLock) lf.get(sp);
+        java.lang.reflect.Field next = TsdbSpool.class.getDeclaredField("nextSeq");
+        java.lang.reflect.Field acked = TsdbSpool.class.getDeclaredField("ackedSeq");
+        java.lang.reflect.Field dirty = TsdbSpool.class.getDeclaredField("cursorDirty");
+        next.setAccessible(true);
+        acked.setAccessible(true);
+        dirty.setAccessible(true);
+        lock.lock();
+        try {
+            acked.setLong(sp, next.getLong(sp) - 1);
+            dirty.setBoolean(sp, true);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static long cursorOnDisk(Path sdir) throws IOException {
+        Path cur = sdir.resolve("cursor.spool");
+        if (!Files.exists(cur))
+            return 0;
+        return ByteBuffer.wrap(Files.readAllBytes(cur)).order(ByteOrder.LITTLE_ENDIAN).getLong(8);
+    }
+
+    /**
+     * Every fsync of a segment, of the cursor or of the directory that fails stops the spool, whichever call made it
+     * (write, rotation, flush's cursor, close): the call throws, every later write and flush does too, stats say
+     * failed and close() throws. The sweep fails each fsync of the workload in turn (TsdbSpool.testFailSyncAt), with
+     * fsync per write on and off; the last round fails none and must pass clean.
+     */
+    @Test
+    void everyFailedFsyncStopsTheSpool() throws Exception {
+        long[] ts = new long[300];
+        float[] vals = new float[300];
+        for (int i = 0; i < ts.length; i++) {
+            ts[i] = i;
+            vals[i] = i * 1.5f;
+        }
+        for (boolean fsync : new boolean[] { true, false }) {
+            Path sdir = TsdbServer.scratch("tsdb-java-spool-eiosweep-" + fsync).resolve("s");
+            for (long n = 1;; n++) {
+                deleteTree(sdir);
+                SpoolOptions opts = SpoolOptions.of(sdir).memBytes(0).segmentBytes(4096).compression(0).fsync(fsync);
+                TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", opts);
+                sp.testFailSyncAt.set(n);
+                final long fail = n;
+                java.util.function.BooleanSupplier fired = () -> sp.testSyncs.get() >= fail;
+                java.util.List<String> ops = new java.util.ArrayList<>();
+                java.util.List<boolean[]> res = new java.util.ArrayList<>(); // {ok, the failure had come before}
+                for (int i = 0; i < 6; i++) {
+                    long[] t = new long[ts.length];
+                    for (int j = 0; j < ts.length; j++)
+                        t[j] = ts[j] + i * 1000L;
+                    boolean before = fired.getAsBoolean();
+                    boolean ok = true;
+                    try {
+                        sp.write("s", t, vals);
+                    } catch (TsdbException e) {
+                        ok = false;
+                    }
+                    ops.add("write " + i);
+                    res.add(new boolean[] { ok, before });
+                    if (i == 2 || i == 4) {
+                        ackAll(sp);
+                        before = fired.getAsBoolean();
+                        ok = true;
+                        try {
+                            sp.flush(Duration.ofSeconds(5));
+                        } catch (TsdbException e) {
+                            ok = false;
+                        }
+                        ops.add("flush after write " + i);
+                        res.add(new boolean[] { ok, before });
+                    }
+                }
+                boolean before = fired.getAsBoolean();
+                boolean ok = true;
+                try {
+                    sp.close();
+                } catch (TsdbException e) {
+                    ok = false;
+                }
+                ops.add("close");
+                res.add(new boolean[] { ok, before });
+                boolean hit = fired.getAsBoolean();
+                boolean failed = sp.stats().failed();
+                StringBuilder desc = new StringBuilder();
+                for (int i = 0; i < ops.size(); i++)
+                    desc.append(ops.get(i)).append(res.get(i)[0] ? " ok, " : " failed, ");
+                if (!hit) {
+                    for (boolean[] r : res)
+                        assertTrue(r[0], "fsync=" + fsync + ": a clean run failed: " + desc);
+                    assertFalse(failed);
+                    assertTrue(n > 5, "fsync=" + fsync + ": the workload made only " + (n - 1) + " fsyncs");
+                    break;
+                }
+                assertTrue(failed, "fsync=" + fsync + " sync #" + n + ": the failed fsync did not stop the spool: " + desc);
+                for (int i = 0; i < res.size(); i++) {
+                    boolean during = !res.get(i)[1] && (i + 1 == res.size() || res.get(i + 1)[1]);
+                    if (res.get(i)[1] || during)
+                        assertFalse(res.get(i)[0], "fsync=" + fsync + " sync #" + n + ": " + ops.get(i)
+                                + " answered ok after the failed fsync: " + desc);
+                }
+                try (TsdbSpool again = TsdbSpool.open("127.0.0.1:1", SpoolOptions.of(sdir))) {
+                    assertFalse(again.stats().failed(), "a reopen recovers from what is on disk");
+                }
+            }
+            deleteTree(sdir);
+        }
+    }
+
+    /** flush() returns only with the cursor durable: records the server acknowledged are not sent again after a
+     *  power loss, even when no segment was unlinked and fewer than CURSOR_EVERY acks came. */
+    @Test
+    void flushWritesTheCursor() throws Exception {
+        Path sdir = TsdbServer.scratch("tsdb-java-spool-flushcursor").resolve("s");
+        try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", SpoolOptions.of(sdir).memBytes(0))) {
+            sp.write("s", new long[] { 1, 2 }, new float[] { 1f, 2f });
+            sp.write("s", new long[] { 3 }, new float[] { 3f });
+            ackAll(sp);
+            sp.flush(Duration.ofSeconds(5));
+            assertEquals(2, cursorOnDisk(sdir), "flush returned without the cursor on disk");
+        }
+    }
+
+    /** A flush that finds a close begun (which writes the cursor only after its join) does not return as if the
+     *  acknowledged records were behind a durable cursor. */
+    @Test
+    void flushDuringClosePromisesNoCursorItDidNotWrite() throws Exception {
+        Path sdir = TsdbServer.scratch("tsdb-java-spool-flushclose").resolve("s");
+        try (TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", SpoolOptions.of(sdir).memBytes(0))) {
+            sp.write("s", new long[] { 1, 2 }, new float[] { 1f, 2f });
+            sp.write("s", new long[] { 3 }, new float[] { 3f });
+            ackAll(sp);
+            java.lang.reflect.Field closed = TsdbSpool.class.getDeclaredField("closed");
+            closed.setAccessible(true);
+            setUnderLock(sp, closed, true); // a close began
+            TsdbException e = null;
+            try {
+                sp.flush(Duration.ofSeconds(5));
+            } catch (TsdbException x) {
+                e = x;
+            }
+            long cur = cursorOnDisk(sdir);
+            setUnderLock(sp, closed, false); // let the real close run
+            assertTrue((e != null && e.status() == Status.ERR_STOPPED) || (e == null && cur == 2),
+                    "flush during a close: " + e + ", cursor " + cur + " (want 2 or ERR_STOPPED)");
+        }
+    }
+
+    /** A failed segment write stops the spool whatever language the JVM's error text is in (EIO cannot be told from
+     *  the message, which the JDK takes from strerror in the locale's language). */
+    @Test
+    void failedWriteStopsTheSpoolInAnyLocale() throws Exception {
+        Path sdir = TsdbServer.scratch("tsdb-java-spool-writefail").resolve("s");
+        TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", SpoolOptions.of(sdir).memBytes(0));
+        sp.write("s", new long[] { 1 }, new float[] { 1f });
+        sp.testFailWrites.set(true);
+        assertEquals(Status.ERR_IO,
+                assertThrows(TsdbException.class, () -> sp.write("s", new long[] { 2 }, new float[] { 2f })).status());
+        assertTrue(sp.stats().failed(), "a failed segment write must stop the spool");
+        sp.testFailWrites.set(false);
+        assertThrows(TsdbException.class, () -> sp.write("s", new long[] { 3 }, new float[] { 3f }));
+        assertThrows(TsdbException.class, sp::close);
+        try (TsdbSpool again = TsdbSpool.open("127.0.0.1:1", SpoolOptions.of(sdir))) {
+            assertEquals(1, again.stats().queuedRecords(), "only the record written before the failure is there");
+        }
+    }
+
+    private static void deleteTree(Path p) throws IOException {
+        if (!Files.exists(p))
+            return;
+        try (java.util.stream.Stream<Path> w = Files.walk(p)) {
+            for (Path x : (Iterable<Path>) w.sorted(java.util.Comparator.reverseOrder())::iterator)
+                Files.delete(x);
+        }
+    }
+
     @Test
     void spillFailureOnCloseFailsTheSpool() throws Exception {
-        // close() cannot throw: a spill of the ring that fails (a full disk, a read-only or unwritable directory) must
-        // show as stats().failed(), or the records it dropped are lost without a word (C and Rust close return it)
+        // a spill of the ring that fails on close (a full disk, a read-only or unwritable directory) stops the spool
+        // and close() throws it, or the records it dropped are lost without a word (C and Rust close return it)
         Path sdir = TsdbServer.scratch("tsdb-java-spool-closespill").resolve("s");
         SpoolOptions opts = SpoolOptions.of(sdir);
         TsdbSpool sp = TsdbSpool.open("127.0.0.1:1", opts);
@@ -121,7 +316,7 @@ class SpoolTest {
         Files.setPosixFilePermissions(sdir, rx);
         try {
             org.junit.jupiter.api.Assumptions.assumeFalse(Files.isWritable(sdir), "root writes anyway");
-            sp.close();
+            assertEquals(Status.ERR_IO, assertThrows(TsdbException.class, sp::close).status());
         } finally {
             Files.setPosixFilePermissions(sdir, rwx);
         }
@@ -129,6 +324,32 @@ class SpoolTest {
         assertEquals(2, st.droppedRecords(), "the spill could not make a segment");
         assertTrue(st.failed(), "records dropped by close must show as failed");
         assertEquals(Status.ERR_IO, st.lastErrorCode());
+    }
+
+    @Test
+    void openUnderUnreadableParentKeepsNoDirectory() throws Exception {
+        // a spool directory made under a parent that cannot be opened for its fsync (search permission, no read)
+        // fails the open and is deleted again: a retry must fail as well, never find the directory and trust an
+        // entry that was never made durable (C: test_open_under_unreadable_parent, mutant mkdirkeep)
+        Path parent = TsdbServer.scratch("tsdb-java-spool-unreadable").resolve("p");
+        Files.createDirectories(parent);
+        Path sdir = parent.resolve("spool");
+        Files.setPosixFilePermissions(parent, java.nio.file.attribute.PosixFilePermissions.fromString("-wx--x--x"));
+        boolean left;
+        TsdbException second;
+        try {
+            org.junit.jupiter.api.Assumptions.assumeFalse(Files.isReadable(parent), "root reads every directory");
+            TsdbException first = assertThrows(TsdbException.class, () -> TsdbSpool.open("127.0.0.1:1",
+                    SpoolOptions.of(sdir)));
+            assertEquals(Status.ERR_IO, first.status());
+            left = Files.exists(sdir, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            second = assertThrows(TsdbException.class, () -> TsdbSpool.open("127.0.0.1:1", SpoolOptions.of(sdir)),
+                    "a retry must make the directory anew and fail the same way");
+        } finally {
+            Files.setPosixFilePermissions(parent, java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x"));
+        }
+        assertFalse(left, "a directory whose parent fsync failed must be deleted again");
+        assertEquals(Status.ERR_IO, second.status());
     }
 
     @Test

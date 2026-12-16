@@ -219,6 +219,9 @@ impl Spool {
     }
 
     /// Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
+    ///
+    /// On success the acknowledged records are behind a durable cursor: a power loss does not send them again. A
+    /// flush that meets a close raises TsdbError (stopped); the close writes the cursor.
     #[pyo3(signature = (timeout = None))]
     fn flush(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<()> {
         let dur: Option<Duration> = seconds(timeout)?;
