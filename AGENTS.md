@@ -1175,7 +1175,13 @@ cgroup, so `nice` does not keep your work out of its way.
   acknowledge with the output still to be listed), and `ttl_select_locked` skips a partition with a merging part.
   `merge_commit_locked`'s dropped branch is a backstop: it retires the output by rename and directory fsync.
 - **Retention** limits live in the append-only `RETENTION` file (beside
-  `SERIES`). Retention "now" (`eng_now_ms`) never goes back; queries clamp to
+  `SERIES`). Retention "now" (`eng_now_ms`) never goes back, across opens too: the floor is `CLOCK` (src/retention.c,
+  FNO's two-slot scheme), kept `RET_CLOCK_LEAD_MS` (10 s) ahead by the flusher (`ret_clock_tick`; never synced on the
+  query path), stored exactly by a clean close (`ret_clock_close`, after every clock reader is joined), loaded at open
+  (`clk_load` in `ret_open`, before recovery writes; both slots bad fail it), fail-stop on a failed store; the flusher
+  reads the clock itself (an idle writer's CLOCK follows it); a replica stores its log clock exactly, flagged as log
+  time, and never takes a writer's CLOCK
+  (`tests/test_retclock.c`, crashfs at every step, mutants `noload nosync lower`); queries clamp to
   the cutoff, merges drop expired rows, the merge thread drops whole expired
   partitions by retiring them. A query that reads before its start (TWA's
   carried-in reading) stops at the cutoff as well.

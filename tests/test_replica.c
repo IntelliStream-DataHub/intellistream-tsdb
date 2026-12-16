@@ -1547,6 +1547,33 @@ static int count_query(eng *db, uint32_t s, int64_t a, int64_t b, float *last)
     return (int)q.n;
 }
 
+/* the newest valid slot of a volume's CLOCK file (src/retention.c: {magic, floor, gen, flags, xxh64} per 4 KiB page) */
+static int clock_newest(const char *dir, int64_t *floor, uint64_t *flags)
+{
+    char p[PATH_MAX + 16];
+    snprintf(p, sizeof p, "%s/CLOCK", dir);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    uint64_t best_gen = 0;
+    int found = -1;
+    for (int i = 0; i < 2; i++) {
+        uint64_t w[5];
+        if (pread(fd, w, sizeof w, (off_t)i * 4096) != (ssize_t)sizeof w)
+            continue;
+        if (w[0] != 0x314b4c4342445354ull || w[4] != xxh64(w, 4 * sizeof(uint64_t), 0))
+            continue;
+        if (found < 0 || w[2] > best_gen) {
+            best_gen = w[2];
+            memcpy(floor, &w[1], sizeof *floor);
+            *flags = w[3];
+            found = 0;
+        }
+    }
+    close(fd);
+    return found;
+}
+
 static void case_clock(void)
 {
     char dir[PATH_MAX];
@@ -1593,13 +1620,28 @@ static void case_clock(void)
     model_at(&l, n4->last, &m);
     memset(m.has[1], 0, sizeof m.has[1]);
     CHECK(same_as(db, &m, "H: s1 expired, s0 not"));
+    /* a NOW less than half CLOCK's lead past the last: no tick stores it, the clean close must */
+    lrec *n5 = m_now(&l, T0 + 3601000);
+    CHECK_EQ(feed(db, &l, (size_t)(n4 - l.r) + 1, l.n), 0);
+    CHECK_EQ(replica_sync(db), 0);
+    CHECK_EQ(replica_apply(db, n5->last), 0);
+    CHECK_EQ(eng_now_ms(db), T0 + 3601000);
     /* a part written by a flush carries the leader's time, and a restart starts the clock from it */
     CHECK_EQ(mt_flush(db), 0);
     CHECK_EQ(eng_close(db), 0);
-    CHECK_EQ(open_replica(dir, n4->last, &db), 0);
+    {
+        /* the close runs after wal_close freed the replica's state: its CLOCK slot must still say log time (else the
+         * next replica open discards it) and hold the leader's now, not the wall clock read after the free */
+        int64_t cf = 0;
+        uint64_t cfl = 0;
+        CHECK_EQ(clock_newest(dir, &cf, &cfl), 0);
+        CHECK_EQ(cf, T0 + 3601000);
+        CHECK(cfl & 1u /* CLK_F_LOG */);
+    }
+    CHECK_EQ(open_replica(dir, n5->last, &db), 0);
     if (db) {
         CHECK_EQ(db->ret_off, 32); /* the replay found both records there already */
-        CHECK(eng_now_ms(db) >= T0 + 3600000);
+        CHECK(eng_now_ms(db) >= T0 + 3601000);
         CHECK(same_as(db, &m, "H: after the restart"));
         /* a record the file does not reach: the replica lacks one */
         lrec *bad = m_ret(&l, 0, 1000, 4096);

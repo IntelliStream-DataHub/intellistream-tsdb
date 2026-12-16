@@ -1133,7 +1133,7 @@ static const struct snap_file *man_find(const struct snap_file *const *idx, size
 static bool snap_name_reserved(const char *n)
 {
     static const char *const r[] = {SNAP_DONE, REPLFILE_NAME, FNO_FILE, "LOCK", "META.tmp", "PPOS", "PPOS.tmp",
-                                    "GCMK",    "GCMK.tmp"};
+                                    "GCMK",    "GCMK.tmp", "CLOCK", "CLOCK.tmp"};
     if (snap_mutant == SNAP_MUT_NORESERVED) /* planted: no name is the install's own */
         return false;
     for (size_t i = 0; i < sizeof r / sizeof r[0]; i++)

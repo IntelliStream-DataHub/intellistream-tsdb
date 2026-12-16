@@ -15,10 +15,48 @@
  * partition goes whole when every series in it has expired past its end.
  *
  * "now" is the wall clock in ms, but never earlier than a value the engine
- * already used: a clock stepped back does not bring expired rows back. The
- * floor starts at the newest part's mtime at open (a merge that dropped rows
- * wrote its part after it read the clock). A clock stepped forward expires rows
- * early, and for good once a merge has dropped them.
+ * already used: a clock stepped back does not bring expired rows back, within
+ * a process and across opens. A clock stepped forward expires rows early, and
+ * for good once a merge has dropped them.
+ *
+ * Across opens the floor is CLOCK, one file per engine directory in FNO's
+ * scheme (fno.c): two slots on pages of their own, {magic, floor_ms,
+ * generation, xxh64}; a store overwrites the older slot and fdatasyncs it, so a
+ * power loss tears at most the newer one and the other holds the value before.
+ * Nothing on the query path writes or syncs: the flusher (about once a second)
+ * keeps CLOCK ahead of every now handed out (it stores max(floor, clock + lead)
+ * once the clock comes within half the lead of what CLOCK holds, or the floor
+ * passed it; the lead goes on the clock, never on a floor loaded from CLOCK, so
+ * repeated crashes do not push now further ahead each time),
+ * and a clean close stores the exact newest now (lower than the lead value,
+ * which is allowed: nothing used more; the close reads no clock). The flusher
+ * reads the clock itself, so an idle writer's CLOCK follows it as well, and a
+ * writer's open stores the lead at once. The open takes the largest of CLOCK and
+ * the newest part's mtime (a merge that dropped rows wrote its part after it
+ * read the clock). So after any restart now is at least every now used before,
+ * unless the clock moved forward by more than half the lead between two
+ * flusher rounds (a step, a test clock's jump) or a store took that long; then
+ * it is at least the last stored value. The price: after a crash, now may run
+ * up to the lead ahead of the wall clock until the clock catches up (rows
+ * expire up to 10 s early). A replica's now is the leader's, from the log
+ * (design-cluster.md 5.4): it stores its floor exactly, at most every half
+ * lead of log time (a lead would put its cutoffs ahead of the leader's), and
+ * its replay advances now again from the records it applies. Its slots are
+ * flagged as log time (CLK_F_LOG), and a replica takes no CLOCK a writer stored:
+ * a deposed leader's lead is no log time (it starts from its parts and its log,
+ * as before CLOCK). CLOCK is read in ret_open, before the open's recovery
+ * writes anything. A tick's slot that holds clock + lead is flagged CLK_F_LEAD:
+ * a reader (a follower beside a live writer) takes the lead off, so its cutoffs
+ * never run ahead of the writer's (a close that finds such a slot stores the
+ * exact now over it). A slot stored under a test clock (tsdb_options.clock_ms) is
+ * flagged CLK_F_TEST: the two time lines do not compare (as part mtimes and a
+ * test clock do not), so an open on the other one takes no floor from it.
+ * A writer's first open makes CLOCK (temporary, fsync, rename, directory
+ * fsync). Read-only opens and followers read it when it is there and never
+ * write it. One bad slot is a torn store; both bad fail the open (damage), as
+ * does a slot of another version. A failed store is fail-stop, as FNO's: a
+ * retried sync proves nothing. An older binary ignores the file and keeps the
+ * old per-process floor (no format change).
  */
 #include <inttypes.h>
 
@@ -254,11 +292,16 @@ static int ret_load(eng *db, bool writer)
     return rc;
 }
 
+static int clk_load(eng *db, bool writer);
+
 int ret_open(eng *db, bool read_only)
 {
     pthread_mutex_init(&db->ret_lock, NULL);
     db->ret_fd = -1;
-    return ret_load(db, !read_only);
+    db->clk_fd = -1;
+    db->clk_ready = 0;
+    int rc = ret_load(db, !read_only);
+    return rc ? rc : clk_load(db, !read_only);
 }
 
 int ret_reload(eng *db) { return ret_load(db, false); }
@@ -286,6 +329,9 @@ void ret_close(eng *db)
     if (db->ret_fd >= 0)
         close(db->ret_fd);
     db->ret_fd = -1;
+    if (db->clk_fd >= 0)
+        close(db->clk_fd);
+    db->clk_fd = -1;
     for (ret_table *t = atomic_load(&db->ret_tab), *o; t; t = o) {
         o = t->older;
         free(t);
@@ -294,27 +340,251 @@ void ret_close(eng *db)
     pthread_mutex_destroy(&db->ret_lock);
 }
 
-void ret_clock_init(eng *db)
+#define CLK_FILE "CLOCK"
+#define CLK_PAGE 4096
+#define CLK_VERSION 1u
+#define CLK_MAGIC 0x314b4c4342445354ull /* "TSDBCLK1" little endian */
+#define RET_CLOCK_LEAD_MS 10000
+
+#define CLK_F_LOG 1u  /* stored by a replica: log time (the leader's now), not this host's clock */
+#define CLK_F_LEAD 2u /* a writer's tick: a now it used plus RET_CLOCK_LEAD_MS (a reader takes the lead off) */
+#define CLK_F_TEST 4u /* stored under a test clock (tsdb_options.clock_ms): another time line than the wall clock's */
+
+typedef struct clk_slot {
+    uint64_t magic;
+    int64_t floor;
+    uint64_t gen, flags, hash;
+} clk_slot;
+
+static void clk_fill(uint8_t *page, int64_t floor, uint64_t gen, uint64_t flags)
+{
+    clk_slot c = {CLK_MAGIC, floor, gen, flags, 0};
+    c.hash = xxh64(&c, offsetof(clk_slot, hash), 0);
+    memset(page, 0, CLK_PAGE);
+    memcpy(page, &c, sizeof c);
+}
+
+/* 1: valid, 0: bad, -1: a slot of another version (*ver gets it). The magic is looked at before the hash: another
+ * version's slot may hash another layout, and it must be refused as that, never taken for a torn store. */
+static int clk_parse(const uint8_t *page, int64_t *floor, uint64_t *gen, uint64_t *flags, unsigned *ver)
+{
+    clk_slot c;
+    memcpy(&c, page, sizeof c);
+    if (c.magic != CLK_MAGIC) {
+        if (memcmp(page, "TSDBCLK", 7) != 0 || page[7] < '0' || page[7] > '9')
+            return 0;
+        *ver = (unsigned)(page[7] - '0');
+        return -1;
+    }
+    if (c.hash != xxh64(&c, offsetof(clk_slot, hash), 0))
+        return 0;
+    *floor = c.floor;
+    *gen = c.gen;
+    *flags = c.flags;
+    return 1;
+}
+
+static uint64_t clk_flags(eng *db) { return (db->clk_log ? CLK_F_LOG : 0) | (db->opt.clock_ms ? CLK_F_TEST : 0); }
+
+/* Makes CLOCK with both slots at `floor`, durable with its name. */
+static int clk_create(eng *db, int64_t floor)
+{
+    int fd = openat(db->dirfd, CLK_FILE ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return TSDB_ERR_IO;
+    uint8_t *pages = calloc(2, CLK_PAGE);
+    if (!pages) {
+        close(fd);
+        unlinkat(db->dirfd, CLK_FILE ".tmp", 0);
+        return TSDB_ERR_NOMEM;
+    }
+    clk_fill(pages, floor, 1, clk_flags(db));
+    clk_fill(pages + CLK_PAGE, floor, 0, clk_flags(db));
+    bool ok = pwrite(fd, pages, 2 * CLK_PAGE, 0) == 2 * CLK_PAGE && (!db->opt.fsync || tsdb_fsync(fd) == 0);
+    free(pages);
+    close(fd);
+    if (!ok || renameat(db->dirfd, CLK_FILE ".tmp", db->dirfd, CLK_FILE) != 0) {
+        unlinkat(db->dirfd, CLK_FILE ".tmp", 0); /* nothing relies on it: the next open makes it again */
+        return TSDB_ERR_IO;
+    }
+    if (db->opt.fsync && eng_sync_dir(db, "CLOCK creation") != 0)
+        return TSDB_ERR_IO;
+    db->clk_fd = openat(db->dirfd, CLK_FILE, O_RDWR | O_CLOEXEC);
+    if (db->clk_fd < 0)
+        return TSDB_ERR_IO;
+    db->clk_slot = 0;
+    db->clk_gen = 1;
+    atomic_store(&db->clk_durable, floor);
+    return 0;
+}
+
+/* Reads CLOCK into db->clk_saved (INT64_MIN: no file), at ret_open: before the open's recovery writes anything, so a
+ * damaged CLOCK or one of another version refuses the open with the directory as it was. A writer keeps it open. */
+static int clk_load(eng *db, bool writer)
+{
+    db->clk_saved = INT64_MIN;
+    db->clk_saved_flags = 0;
+    int fd = openat(db->dirfd, CLK_FILE, (writer ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : TSDB_ERR_IO;
+    uint8_t pages[2 * CLK_PAGE];
+    size_t got = 0;
+    while (got < sizeof pages) {
+        ssize_t r = pread(fd, pages + got, sizeof pages - got, (off_t)got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0) {
+            close(fd);
+            return TSDB_ERR_IO; /* a read error is never the end of the file */
+        }
+        if (r == 0)
+            break;
+        got += (size_t)r;
+    }
+    memset(pages + got, 0, sizeof pages - got); /* a short file: the slots it lacks are bad */
+    int64_t f[2] = {0, 0};
+    uint64_t g[2] = {0, 0}, fl[2] = {0, 0};
+    unsigned ver = 0;
+    int ok[2] = {clk_parse(pages, &f[0], &g[0], &fl[0], &ver), clk_parse(pages + CLK_PAGE, &f[1], &g[1], &fl[1], &ver)};
+    if (ok[0] < 0 || ok[1] < 0) {
+        close(fd);
+        fprintf(stderr, "tsdb: %s/%s: version %u, this build reads %u\n", db->dir, CLK_FILE, ver, CLK_VERSION);
+        return TSDB_ERR_CORRUPT;
+    }
+    if (!ok[0] && !ok[1]) {
+        close(fd);
+        fprintf(stderr, "tsdb: %s/%s has no valid slot: the floor of the retention clock is lost, the open fails "
+                        "(remove the file only if the clock was never set back: expired rows may come back)\n",
+                db->dir, CLK_FILE);
+        return TSDB_ERR_CORRUPT;
+    }
+    int best = !ok[0] || (ok[1] && g[1] > g[0]) ? 1 : 0;
+    if (!(ok[0] && ok[1]))
+        fprintf(stderr, "tsdb: %s/%s: one slot torn, the other holds %" PRId64 "\n", db->dir, CLK_FILE, f[best]);
+    db->clk_saved = f[best];
+    db->clk_saved_flags = fl[best];
+    if (writer) {
+        db->clk_fd = fd;
+        db->clk_slot = best;
+        db->clk_gen = g[best];
+        atomic_store(&db->clk_durable, f[best]);
+        db->clk_durable_flags = fl[best];
+    } else {
+        close(fd);
+    }
+    return 0;
+}
+
+int ret_clock_init(eng *db)
 {
     int64_t floor = 0;
+    bool writer = !db->opt.read_only;
+    int64_t saved = db->clk_saved;
+    if (eng_test_mutant == MUT_CLOCK_NOLOAD) /* planted: the floor of the last open is not read */
+        saved = INT64_MIN;
     if (db->rp) { /* the replica's clock is the log's: the newest written_ms of its parts, then what it applies */
         pthread_mutex_lock(&db->lock);
         for (size_t i = 0; i < db->nparts; i++)
             floor = MAX(floor, db->parts[i]->written_ms);
         pthread_mutex_unlock(&db->lock);
+        floor = MAX(floor, replica_now_ms(db)); /* what the open's replay applied */
+    } else if (!db->opt.clock_ms) { /* a test clock: part mtimes are on another time line */
+        pthread_mutex_lock(&db->lock);
+        for (size_t i = 0; i < db->nparts; i++)
+            floor = MAX(floor, (int64_t)db->parts[i]->created * 1000);
+        pthread_mutex_unlock(&db->lock);
+    }
+    db->clk_log = db->rp != NULL; /* before any store: clk_flags reads it, the close too (db->rp is gone then) */
+    uint64_t sf = db->clk_saved_flags;
+    /* A replica takes no CLOCK a writer stored (a deposed leader's lead, a single server's clock: not log time), and
+     * nobody takes one stored on another time line (a test clock's against the wall clock's, either way round). Its
+     * value is then no store of ours either: the first tick or close stores over it. */
+    if (db->clk_saved != INT64_MIN &&
+        ((db->rp && !(sf & CLK_F_LOG)) || ((sf & CLK_F_TEST) != 0) != (db->opt.clock_ms != NULL))) {
+        saved = INT64_MIN;
+        atomic_store(&db->clk_durable, INT64_MIN);
+    } else if (saved != INT64_MIN && !writer && (sf & CLK_F_LEAD)) {
+        /* A reader (a follower beside a live writer) takes the now the writer had used, not the lead it stored for
+         * its own restart: its cutoffs would otherwise run up to the lead ahead of the writer's. */
+        saved = saved > INT64_MIN + RET_CLOCK_LEAD_MS ? saved - RET_CLOCK_LEAD_MS : INT64_MIN;
+    }
+    floor = MAX(floor, saved);
+    int rc;
+    if (writer && db->clk_fd < 0 && (rc = clk_create(db, floor)) != 0)
+        return rc;
+    if (db->rp)
         replica_now_advance(db, floor);
-        atomic_store(&db->clock_floor, floor);
-        return;
-    }
-    if (db->opt.clock_ms) { /* a test clock: part mtimes are on another time line */
-        atomic_store(&db->clock_floor, floor);
-        return;
-    }
-    pthread_mutex_lock(&db->lock);
-    for (size_t i = 0; i < db->nparts; i++)
-        floor = MAX(floor, (int64_t)db->parts[i]->created * 1000);
-    pthread_mutex_unlock(&db->lock);
     atomic_store(&db->clock_floor, floor);
+    db->clk_ready = 1;
+    return writer ? ret_clock_tick(db) : 0; /* a writer's lead from the start, not from the flusher's first round */
+}
+
+/* CLOCK holds `v` once this returns 0 (never lowered by a tick; a close may lower it to the exact newest now). */
+static int clk_store(eng *db, int64_t v, uint64_t flags, const char *what)
+{
+    if (db->clk_fd < 0 || eng_check(db) != 0)
+        return 0;
+    uint8_t page[CLK_PAGE];
+    int target = 1 - db->clk_slot; /* the older generation */
+    clk_fill(page, v, db->clk_gen + 1, clk_flags(db) | flags);
+    errno = 0;
+    ssize_t w = pwrite(db->clk_fd, page, CLK_PAGE, (off_t)target * CLK_PAGE);
+    int err = w == CLK_PAGE ? 0 : (w >= 0 ? ENOSPC : errno);
+    if (err == 0 && db->opt.fsync && eng_test_mutant != MUT_CLOCK_NOSYNC && /* planted: a store never synced */
+        tsdb_fdatasync(db->clk_fd) != 0)
+        err = errno ? errno : EIO;
+    if (err) {
+        eng_fail(db, what, err);
+        return TSDB_ERR_IO;
+    }
+    db->clk_slot = target;
+    db->clk_gen++;
+    atomic_store(&db->clk_durable, v);
+    db->clk_durable_flags = clk_flags(db) | flags;
+    atomic_fetch_add_explicit(&db->st_clk_syncs, 1, memory_order_release);
+    return 0;
+}
+
+int ret_clock_tick(eng *db)
+{
+    if (db->clk_fd < 0 || !db->clk_ready)
+        return 0;
+    int64_t durable = atomic_load(&db->clk_durable);
+    if (db->clk_log) { /* a replica: its now moves with what it applies (MK_NOW), at most every half lead of log time */
+        int64_t floor = MAX(atomic_load(&db->clock_floor), replica_now_ms(db));
+        if (floor <= durable || (durable <= INT64_MAX - RET_CLOCK_LEAD_MS / 2 && floor < durable + RET_CLOCK_LEAD_MS / 2))
+            return 0;
+        return clk_store(db, floor, 0, "CLOCK write");
+    }
+    /* A writer: the clock is read here, not only taken from what queries used: an idle writer's floor would otherwise
+     * stand still while the clock runs, and the first query after the pause could hand out a now far past CLOCK. The
+     * lead is put on the clock, never on the floor: after a crash the floor is the lead the last tick stored, and a
+     * lead on top of it at every open would move now ahead by another lead per crash (agy review). */
+    int64_t raw = db->opt.clock_ms ? db->opt.clock_ms(db->opt.clock_arg) : eng_wall_ms();
+    int64_t floor = eng_now_ms(db); /* every now handed out so far, and raw (eng_now_ms takes the clock too) */
+    if (raw > INT64_MAX - RET_CLOCK_LEAD_MS || floor > INT64_MAX - RET_CLOCK_LEAD_MS)
+        return 0;
+    if (floor <= durable && raw + RET_CLOCK_LEAD_MS / 2 <= durable) /* still half a lead of room */
+        return 0;
+    int64_t v = MAX(floor, raw + RET_CLOCK_LEAD_MS);
+    return clk_store(db, v, v > floor ? CLK_F_LEAD : 0, "CLOCK write");
+}
+
+int ret_clock_close(eng *db, int64_t log_now)
+{
+    /* An open refused before ret_clock_init (damage found by the WAL's or SERIES's checks) has no floor: storing
+     * one would write CLOCK in a directory the refusal promises to leave byte for byte (test_damage). */
+    if (db->clk_fd < 0 || !db->clk_ready)
+        return 0;
+    /* Every thread that reads the clock is joined: the floor is the newest now handed out. The clock is not read
+     * again: nothing used a later now. A replica's now was read (with its floor) before wal_close freed its state;
+     * what ran after that (graveyard_purge) read the wall clock into clock_floor, which is no log time. */
+    int64_t now = db->clk_log ? log_now : atomic_load(&db->clock_floor);
+    if (eng_test_mutant == MUT_CLOCK_LOWER) /* planted: the raw clock, below a floor a query already used */
+        now = db->opt.clock_ms ? db->opt.clock_ms(db->opt.clock_arg) : eng_wall_ms();
+    if (now == atomic_load(&db->clk_durable) && !(db->clk_durable_flags & CLK_F_LEAD)) /* a reader takes a lead off */
+        return 0;
+    return clk_store(db, now, 0, "CLOCK write at close");
 }
 
 int64_t eng_now_ms(eng *db)

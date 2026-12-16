@@ -796,11 +796,32 @@ them to hide and they go.
 record per series wins, a torn tail is cut like `SERIES`; an older binary
 ignores the file), then republishes MANIFEST so followers reload it. Set it
 right after creating a series to have it from the start. "now" is the wall
-clock (`tsdb_options.clock_ms`, default `CLOCK_REALTIME`) but never goes back
-within a process, and it starts no earlier than the newest part's mtime at
-open: after the clock is stepped back nothing expired reappears; a clock
-stepped forward expires rows early, and for good once a merge has removed
-them. A series' cutoff is `now - limit`:
+clock (`tsdb_options.clock_ms`, default `CLOCK_REALTIME`) but never goes back,
+within a process and across opens: after the clock is stepped back nothing
+expired reappears, also after a restart or a power loss; a clock stepped
+forward expires rows early, and for good once a merge has removed them. Across
+opens the floor is the file `CLOCK` in every volume directory (FNO's two
+checksummed slots, the older one overwritten and fdatasync'd; one bad slot is a
+torn store, both bad fail the open; an older binary ignores it). The flusher
+keeps it 10 s ahead of every "now" handed out, so no query ever syncs, and a
+clean close stores the exact newest "now"; after a crash "now" may therefore
+run up to 10 s ahead of the clock until the clock catches up (the lead is put on
+the clock, never on a floor loaded from CLOCK, so repeated crashes do not push
+"now" further ahead). A forward step of
+more than 5 s between two flusher rounds (about a second) is covered from the
+next round. The open starts "now" at the largest of CLOCK and the newest part's
+mtime. The flusher reads the clock itself, so an idle writer's CLOCK follows it
+too, and the open stores the lead at once. A replica's "now" is its leader's, from
+the log; its CLOCK holds that exactly (marked as log time), stored at most every
+5 s of log time, and the replay advances it again; a replica takes no CLOCK that
+a writer stored (a deposed leader's lead is not log time). A follower or a
+read-only open takes the lead off a value the flusher stored, so its cutoffs
+never run ahead of the live writer's. A value stored under a test clock
+(`clock_ms`) and one stored under the wall clock are on different time lines:
+an open on one takes no floor from the other. CLOCK is read before
+the open's recovery writes anything, so a damaged one refuses the open with the
+directory as it was.
+A series' cutoff is `now - limit`:
 
 - queries clamp their start to the cutoff, so expired rows vanish at once.
   A query that reads before its start stops at the cutoff too: TWA carries no
