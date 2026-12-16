@@ -168,6 +168,21 @@ make test-rdma            # real-verbs RDMA tests (test_peerlink --rdma and test
                           # uses an active IB HCA or Soft-RoCE rxe* device (tests/rdma_dev.h, tools/setup-rxe.sh), with
                           # pool_mb 1-2 and TSDB_PLRDMA_TEST=rnr_retry=0; skips cleanly on NO_RDMA=1 or without a device
                           # unless TSDB_RDMA_REQUIRED=1 is set (which fails instead of skipping; TSDB_RDMA_DEV=DEV[:PORT] pins one)
+make test-pulsar-faults   # the Pulsar sink under kill -9 of tsdbd and of the sink, tsdbd down for minutes, poison records, exactly once
+                          # (podman, mvn, java and the Pulsar image; about 20 min; a weekly-gate step when runnable)
+tools/weekly-gate.sh      # the whole weekly gate (every test group under asan/tsan, jepsen, every *-mutants target, soaks, rdma,
+                          # fuzz, pulsar) as detached fleet jobs; --list, --dry-run, --summary PREFIX, --list-excluded;
+                          # tools/cluster-gate.sh is its cluster part (every lane of make jepsen-cluster, the selftests, upgrade,
+                          # an RDMA lane on a host tagged ib); tests/test_gate_lists.sh (make test) requires a new mutants
+                          # target, mutant script, selftest, soak or nemesis to be in the gate or its exclusion list with a
+                          # reason, and tests/data/gate-manifest.txt (tools/weekly-gate.sh --manifest > that file) pins every
+                          # step, cluster cell and lane and the `make jepsen-run` recipe: dropping one is a visible diff;
+                          # tests/test_gate_rules.sh (make test) tests the judging: only an INCONCLUSIVE cell (3) is rerun, a
+                          # failed cell, a lane that never started or finished and a SKIPPED cell/step (no mvn, no codec) make
+                          # --summary red (--allow-skip accepts skips), reruns are counted; --local runs 2 jobs at once
+                          # (WG_LOCAL_JOBS, CG_LOCAL_JOBS). The `--wal-sync-ms 10` power lane of make jepsen is a smoke
+                          # test only (docs/tasks/wal-sync-lane-teeth.md); tools/release-gates.sh refuses a host with no
+                          # ACTIVE InfiniBand/RoCE port (the release set holds rdma-qperr runs)
 make hooks                # once per clone: the commit-msg hook (no session links, sign-off last)
 make integration-tests    # tsdbd + CLI + C/Rust/Python/Java clients end to end, uring and epoll (~2 min, same tools);
                           # INTEG_ARGS="--only matrix,follower --io epoll"; logs in build/integ/logs/;

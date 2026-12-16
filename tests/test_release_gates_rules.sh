@@ -505,4 +505,31 @@ want_rc "e15 --status of a tree that does not compile" 0 $?
 set -e
 echo "test_release_gates_rules: (e15) ok"
 
+# (e16) an rdma-qperr entry (--peer-rdma on) needs an ACTIVE InfiniBand/RoCE port: a host without one is refused before anything
+# starts (exit 2, the reason named), never a run that ends as a harness error or an unrepeatable VIOLATION
+STUB16=$WORK_DIR/stub16
+STUB_RELEASE_SET=$'rdma-qperr\treplicas=3\tmeta\t300\tp1\tbuilt' make_stub_repo "$STUB16"
+set +e
+(cd "$STUB16" && GATE_RDMA_STATE_GLOB="$WORK_DIR/no-such-port/*/state" NO_ARCHIVE=1 RELEASE_SET=rdma-qperr RELEASE_WORKLOADS=meta \
+    bash tools/release-gates.sh HEAD --dir "$WORK_DIR/sg-e16a" > "$WORK_DIR/e16a.out" 2>&1)
+rc16=$?
+[ "$rc16" -eq 2 ] || fail "(e16) a host without an ACTIVE RDMA port: exit $rc16, wanted 2: $(tail -n 3 "$WORK_DIR/e16a.out")"
+grep -q 'ACTIVE InfiniBand/RoCE port' "$WORK_DIR/e16a.out" || fail "(e16) the refusal does not name the missing port: $(cat "$WORK_DIR/e16a.out")"
+[ -e "$WORK_DIR/sg-e16a/manifest.tsv" ] && fail "(e16) the refused run left a manifest"
+mkdir -p "$WORK_DIR/fake-port/rxe0"; echo "4: ACTIVE" > "$WORK_DIR/fake-port/rxe0/state"
+# not --dry-run: a dry run exits before the port check, so it could not tell a broken check from a good one
+: > "$STUB_LOG"
+(cd "$STUB16" && GATE_RDMA_STATE_GLOB="$WORK_DIR/fake-port/*/state" LANES=1 GATE_MACHINE=stub RELEASE_RUNS_ROOT="$WORK_DIR/stub-runs16" \
+    NO_ARCHIVE=1 RELEASE_SET=rdma-qperr RELEASE_WORKLOADS=meta \
+    bash tools/release-gates.sh HEAD --dir "$WORK_DIR/sg-e16b" --seconds 300 --no-suite-gates > "$WORK_DIR/e16b.out" 2>&1)
+want_rc "e16 a host with an ACTIVE port" 0 $?
+grep -q '^run rdma-qperr$' "$STUB_LOG" || fail "(e16) a host with an ACTIVE port started no rdma-qperr run: $(tail -n 5 "$WORK_DIR/e16b.out")"
+# a port that is not ACTIVE is as good as none
+echo "1: DOWN" > "$WORK_DIR/fake-port/rxe0/state"
+(cd "$STUB16" && GATE_RDMA_STATE_GLOB="$WORK_DIR/fake-port/*/state" NO_ARCHIVE=1 RELEASE_SET=rdma-qperr RELEASE_WORKLOADS=meta \
+    bash tools/release-gates.sh HEAD --dir "$WORK_DIR/sg-e16c" > "$WORK_DIR/e16c.out" 2>&1)
+[ $? -eq 2 ] || fail "(e16) a DOWN port was accepted: $(tail -n 3 "$WORK_DIR/e16c.out")"
+set -e
+echo "test_release_gates_rules: (e16) ok"
+
 echo "test_release_gates_rules: ALL PASSED"

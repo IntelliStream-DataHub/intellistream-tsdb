@@ -1,0 +1,343 @@
+step|test|-|make test
+step|test-epoll|-|make test IO=epoll
+step|asan-units|-|ulimit -n 65536; make asan TEST_TARGET=test TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-c|-|ulimit -n 65536; make asan TEST_TARGET=test-units-c TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-d|-|ulimit -n 65536; make asan TEST_TARGET=test-units-d TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-e|-|ulimit -n 65536; make asan TEST_TARGET=test-units-e TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-f|-|ulimit -n 65536; make asan TEST_TARGET=test-units-f TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-g|-|ulimit -n 65536; make asan TEST_TARGET=test-units-g TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-h1|-|ulimit -n 65536; make asan TEST_TARGET=test-units-h1 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-h2|-|ulimit -n 65536; make asan TEST_TARGET=test-units-h2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-h3|-|ulimit -n 65536; make asan TEST_TARGET=test-units-h3 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-h4|-|ulimit -n 65536; make asan TEST_TARGET=test-units-h4 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-h5|-|ulimit -n 65536; make asan TEST_TARGET=test-units-h5 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-i|-|ulimit -n 65536; make asan TEST_TARGET=test-units-i TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b2|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b3|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b3 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b4|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b4 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b5|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b5 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b6|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b6 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b7|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b7 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b8|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b8 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-units-b9|-|ulimit -n 65536; make asan TEST_TARGET=test-units-b9 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-meta-1|-|ulimit -n 65536; make asan TEST_TARGET=test-meta-1 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-meta-2|-|ulimit -n 65536; make asan TEST_TARGET=test-meta-2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-cluster-1|-|ulimit -n 65536; make asan TEST_TARGET=test-cluster-1 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-cluster-2|-|ulimit -n 65536; make asan TEST_TARGET=test-cluster-2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-cluster-3|-|ulimit -n 65536; make asan TEST_TARGET=test-cluster-3 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-cluster-4|-|ulimit -n 65536; make asan TEST_TARGET=test-cluster-4 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-links|-|ulimit -n 65536; make asan TEST_TARGET=test-links TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-meta-mutants-1|-|ulimit -n 65536; make asan TEST_TARGET=test-meta-mutants-1 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-meta-mutants-2|-|ulimit -n 65536; make asan TEST_TARGET=test-meta-mutants-2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|asan-test-net|-|ulimit -n 65536; make asan TEST_TARGET=test-net TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-units|-|ulimit -n 65536; make tsan TEST_TARGET=test TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-c|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-c TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-d|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-d TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-e|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-e TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-f|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-f TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-g|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-g TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-h1|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-h1 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-h2|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-h2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-h3|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-h3 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-h4|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-h4 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-h5|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-h5 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-i|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-i TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b2|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b3|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b3 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b4|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b4 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b5|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b5 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b6|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b6 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b7|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b7 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b8|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b8 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-units-b9|-|ulimit -n 65536; make tsan TEST_TARGET=test-units-b9 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-meta-1|-|ulimit -n 65536; make tsan TEST_TARGET=test-meta-1 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-meta-2|-|ulimit -n 65536; make tsan TEST_TARGET=test-meta-2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-cluster-1|-|ulimit -n 65536; make tsan TEST_TARGET=test-cluster-1 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-cluster-2|-|ulimit -n 65536; make tsan TEST_TARGET=test-cluster-2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-cluster-3|-|ulimit -n 65536; make tsan TEST_TARGET=test-cluster-3 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-cluster-4|-|ulimit -n 65536; make tsan TEST_TARGET=test-cluster-4 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-links|-|ulimit -n 65536; make tsan TEST_TARGET=test-links TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-meta-mutants-1|-|ulimit -n 65536; make tsan TEST_TARGET=test-meta-mutants-1 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-meta-mutants-2|-|ulimit -n 65536; make tsan TEST_TARGET=test-meta-mutants-2 TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|tsan-test-net|-|ulimit -n 65536; make tsan TEST_TARGET=test-net TEST_GROUPS= IO="$(.github/scripts/pick-io.sh)"
+step|jepsen-selftest|-|make jepsen-selftest
+step|jepsen-run-uring|-|make jepsen-run IO=uring JEPSEN_SECONDS=120 JEPSEN_SEEDS='1 2 3' JEPSEN_TIER_SEEDS='11 12' JEPSEN_OUTAGE_SEEDS='21 22 23 24 25 26'
+step|jepsen-run-epoll|-|make jepsen-run IO=epoll JEPSEN_SECONDS=120 JEPSEN_SEEDS='1 2 3' JEPSEN_TIER_SEEDS='11 12' JEPSEN_OUTAGE_SEEDS='21 22 23 24 25 26'
+step|mutants-1|-|rc=0; for t in  adopt-mutants chunkpeer-mutants diskfill-mutants heal-mutants pace-mutants redund-mutants return-mutants settle-policy-mutants tierscrub-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-2|-|rc=0; for t in  arena-mutants chunkscrub-mutants disk-mutants lease-mutants placeclass-mutants reencode-mutants rewind-mutants sfill-mutants tiers-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-3|-|rc=0; for t in  auth-mutants clock-mutants diskout-mutants lmove-mutants place-mutants repair-mutants rset-mutants sim-place-class-mutants transfer-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-4|-|rc=0; for t in  backup-mutants cluster-mutants disks-mutants margin-mutants place-plan-mutants repld-mutants salvage-backup-mutants sim-repl-mutants unsettle-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-5|-|rc=0; for t in  balance-mutants copy-mutants ecgc-mutants meta-mutants pout-mutants report-mutants salvage-mutants stagepool-mutants upgrade-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-6|-|rc=0; for t in  bkcut-mutants cvolfs-mutants ecunsettle-mutants move-mutants prepare-mutants restoreec-mutants scrub-mutants statever-mutants upgrade-window-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-7|-|rc=0; for t in  bkexport-mutants degsettle-mutants fwd-mutants netimp-mutants progress-mutants restore-mutants se-fleet-mutants tierctl-mutants whole-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|mutants-8|-|rc=0; for t in  bkstore-mutants diskfault-mutants hb-mutants ops-mutants reconcile-mutants retain-mutants settings-mutants tiersalv-mutants; do make $t > $t.log 2>&1 && echo "MUTANTS $t ok" || { echo "MUTANTS $t FAILED"; tail -n 25 $t.log; rc=1; }; done; exit $rc
+step|selftests-harness|-|make soak-selftest soakops-selftest alert-selftest runbook-selftest oracle-soak jepsen-release-set-selftest jepsen-clockjump-selftest test-seeds-selftest
+step|selftests-upgrade|-|make upgrade-window-selftest upgrade-roll-selftest
+step|selftests-integration|-|make integration-selftest
+step|cluster-sanitized|-|make jepsen-cluster-sanitized
+step|integration-mutants|-|make integration-mutants
+step|integration-tests|-|make integration-tests
+step|place-soak|-|make place-soak PLACE_SEEDS=3000 && make place-mutants && make sim-place-class-mutants && make sim-place-soak-classes PLACE_CLASS_SEEDS=300
+step|meta-soak|-|make meta-soak
+step|sim-repl-soak|-|make sim-repl-soak
+step|rdma|ib|TSDB_RDMA_REQUIRED=1 make test-rdma
+step|fuzz|-|make fuzz FUZZ_SECONDS=300
+step|fuzz-frames|-|make fuzz-frames FUZZ_SECONDS=300
+step|clients|-|if command -v cargo > /dev/null && command -v mvn > /dev/null && command -v python3 > /dev/null; then make test-clients; else echo "SKIPPED: cargo, mvn and python3 are all needed"; fi
+step|pulsar|-|if command -v mvn > /dev/null && command -v java > /dev/null; then make test-pulsar && { if command -v podman > /dev/null; then make test-pulsar-faults; else echo "SKIPPED test-pulsar-faults: no podman"; fi; }; else echo "SKIPPED test-pulsar: no mvn or java"; fi
+jepsen-run|rm -f $(JEPSEN_DIR).reruns; trap 'tests/jepsen/rerun.sh --summary $(JEPSEN_DIR).reruns; rm -f $(JEPSEN_DIR).reruns' EXIT;
+jepsen-run|for io in $(IO); do for wl in $(JEPSEN_WORKLOADS); do echo "== tsdbd --io $$io, workload $$wl";
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --nemesis kill  --seconds $(call jsec,20) &&
+jepsen-run|for seed in $(JEPSEN_SEEDS); do
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --nemesis power --seconds $(call jsec,20)
+jepsen-run|--seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --nemesis eio   --seconds $(call jsec,20)
+jepsen-run|--crashfs $(B)/libcrashfs.so &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --nemesis pause --seconds $(call jsec,20) &&
+jepsen-run|for n in $(JEPSEN_TIER); do
+jepsen-run|echo "== tsdbd --io $$io, workload $$wl, a tier of $$n stores" &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --tier $$n --nemesis kill
+jepsen-run|--seconds $(call jsec,20) &&
+jepsen-run|for seed in $(JEPSEN_TIER_SEEDS); do
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --tier $$n --nemesis power
+jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --tier $$n --nemesis settle-steps
+jepsen-run|--seconds $(call jsec,30) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --tier $$n --nemesis eio
+jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|if [ $$wl = kv ]; then
+jepsen-run|echo "== tsdbd --io $$io, workload kv, --wal-sync-ms 10 under power (the periodic sync's loss window; a smoke test: docs/tasks/wal-sync-lane-teeth.md)" &&
+jepsen-run|for seed in $(JEPSEN_SEEDS); do
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload kv --wal-sync-ms 10 --nemesis power
+jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|for nem in $(JEPSEN_TIER_REENCODE); do
+jepsen-run|echo "== tsdbd --io $$io, workload kv, --tier 6 --reencode, nemesis $$nem (R10)" &&
+jepsen-run|re_secs=$(call jsec,30); re_shim="";
+jepsen-run|case $$nem in power|settle-steps|eio) re_shim="--crashfs $(B)/libcrashfs.so";; esac;
+jepsen-run|case $$nem in settle-steps) re_secs=$(call jsec,45);; esac;
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --tier 6 --reencode
+jepsen-run|--nemesis $$nem --seconds $$re_secs $$re_shim || exit 1; done &&
+jepsen-run|for nem in $(JEPSEN_TIER_R15); do
+jepsen-run|echo "== tsdbd --io $$io, workload kv, R15 tier nemesis $$nem" &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --nemesis $$nem
+jepsen-run|--seconds $(call jsec,30) --outagefs $(B)/liboutagefs.so || exit 1; done &&
+jepsen-run|for seed in $(JEPSEN_OUTAGE_SEEDS); do
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --nemesis outage --seconds $(call jsec,40)
+jepsen-run|--seed $$seed --outagefs $(B)/liboutagefs.so || exit 1; done &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --nemesis misdirect --seconds $(call jsec,20)
+jepsen-run|--crashfs $(B)/libcrashfs.so --verify-checksums &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --nemesis misdirect --seconds $(call jsec,20)
+jepsen-run|--crashfs $(B)/libcrashfs.so &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --nemesis rot --seconds $(call jsec,20) --verify-checksums;
+jepsen-run|fi || exit 1; done;
+jepsen-run|echo "== tsdbd --io $$io, workload kv with login" &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --auth --nemesis kill
+jepsen-run|--seconds $(call jsec,20) &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --auth --nemesis power
+jepsen-run|--seconds $(call jsec,20) --seed 1 --crashfs $(B)/libcrashfs.so &&
+jepsen-run|echo "== tsdbd --io $$io, workload kv with the change feed on" &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis kill
+jepsen-run|--seconds $(call jsec,20) &&
+jepsen-run|for seed in $(JEPSEN_SEEDS); do
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis power
+jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|TSDBD_IO=$$io JEPSEN_TSDB=./$(B)/tsdb $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --feed --nemesis eio
+jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so || exit 1; done
+cell|uring/base/meta,kv-local/kill|uring|5|30|-|--nemesis kill --workload meta,kv-local @CRASHFS@
+cell|uring/base/meta,kv-local/partition|uring|5|30|-|--nemesis partition --workload meta,kv-local @CRASHFS@
+cell|uring/base/meta,kv-local/pause|uring|5|30|-|--nemesis pause --workload meta,kv-local @CRASHFS@
+cell|uring/base/meta,kv-local/midcommit|uring|5|30|-|--nemesis midcommit --workload meta,kv-local @CRASHFS@
+cell|uring/base/meta,kv-local/power|uring|5|30|-|--nemesis power --workload meta,kv-local @CRASHFS@
+cell|uring/base/meta,kv/kill|uring|5|30|-|--nemesis kill --workload meta,kv @CRASHFS@
+cell|uring/base/meta,kv/partition|uring|5|30|-|--nemesis partition --workload meta,kv @CRASHFS@
+cell|uring/base/meta,kv/pause|uring|5|30|-|--nemesis pause --workload meta,kv @CRASHFS@
+cell|uring/base/meta,kv/midcommit|uring|5|30|-|--nemesis midcommit --workload meta,kv @CRASHFS@
+cell|uring/base/meta,kv/power|uring|5|30|-|--nemesis power --workload meta,kv @CRASHFS@
+cell|uring/base/meta,kv-via/kill|uring|5|30|-|--nemesis kill --workload meta,kv-via @CRASHFS@
+cell|uring/base/meta,kv-via/partition|uring|5|30|-|--nemesis partition --workload meta,kv-via @CRASHFS@
+cell|uring/base/meta,kv-via/pause|uring|5|30|-|--nemesis pause --workload meta,kv-via @CRASHFS@
+cell|uring/base/meta,kv-via/midcommit|uring|5|30|-|--nemesis midcommit --workload meta,kv-via @CRASHFS@
+cell|uring/base/meta,kv-via/power|uring|5|30|-|--nemesis power --workload meta,kv-via @CRASHFS@
+cell|uring/base/meta,classes/kill|uring|5|30|-|--nemesis kill --workload meta,classes @CRASHFS@
+cell|uring/base/meta,classes/partition|uring|5|30|-|--nemesis partition --workload meta,classes @CRASHFS@
+cell|uring/base/meta,classes/pause|uring|5|30|-|--nemesis pause --workload meta,classes @CRASHFS@
+cell|uring/base/meta,classes/midcommit|uring|5|30|-|--nemesis midcommit --workload meta,classes @CRASHFS@
+cell|uring/base/meta,classes/power|uring|5|30|-|--nemesis power --workload meta,classes @CRASHFS@
+cell|uring/base/meta,users/kill|uring|5|30|-|--nemesis kill --workload meta,users @CRASHFS@
+cell|uring/base/meta,users/partition|uring|5|30|-|--nemesis partition --workload meta,users @CRASHFS@
+cell|uring/base/meta,users/pause|uring|5|30|-|--nemesis pause --workload meta,users @CRASHFS@
+cell|uring/base/meta,users/midcommit|uring|5|30|-|--nemesis midcommit --workload meta,users @CRASHFS@
+cell|uring/base/meta,users/power|uring|5|30|-|--nemesis power --workload meta,users @CRASHFS@
+cell|uring/auth/meta,kv/kill|uring|5|30|-|--auth --nemesis kill --workload meta,kv @CRASHFS@
+cell|uring/auth/meta,kv/power|uring|5|30|-|--auth --nemesis power --workload meta,kv @CRASHFS@
+cell|uring/auth/meta,classes/kill|uring|5|30|-|--auth --nemesis kill --workload meta,classes @CRASHFS@
+cell|uring/auth/meta,classes/power|uring|5|30|-|--auth --nemesis power --workload meta,classes @CRASHFS@
+cell|uring/setup-move/meta,kv/kill|uring|5|30|-|@ENV:JEPSEN_SETUP_MOVE=1 --nemesis kill --workload meta,kv @CRASHFS@
+cell|uring/via/meta,kv-via/fwdstall|uring|5|30|-|--nemesis fwdstall --workload meta,kv-via @CRASHFS@
+cell|uring/r4/meta,kv/kill2|uring|5|30|-|--nemesis kill2 --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,kv/slow|uring|5|30|-|--nemesis slow --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,kv/longdown|uring|5|30|-|--nemesis longdown --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,kv/rebuild|uring|5|30|-|--nemesis rebuild --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,kv/churn|uring|5|30|-|--nemesis churn --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,classes/kill2|uring|5|30|-|--nemesis kill2 --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,classes/slow|uring|5|30|-|--nemesis slow --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,classes/longdown|uring|5|30|-|--nemesis longdown --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,classes/rebuild|uring|5|30|-|--nemesis rebuild --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|uring/r4/meta,classes/churn|uring|5|30|-|--nemesis churn --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|uring/r12/meta,kv/rotyoung|uring|5|30|-|--nemesis rotyoung --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/kill|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis kill --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/partition|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis partition --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/partial|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis partial --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/pause|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis pause --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/diskloss|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis diskloss --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/rot|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis rot --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/midcommit|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis midcommit --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/power|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis power --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/rotparity|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis rotparity --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/rotcold|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis rotcold --workload meta,kv @CRASHFS@
+cell|uring/ec/meta,kv/rotthenm|uring|7|30|ec|--nodes 7 --ec 4+2 --nemesis rotthenm --workload meta,kv @CRASHFS@
+cell|uring/r9/r3/out|uring|-|30|-|--geometry r3 --nemesis out --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/r3/back|uring|-|30|-|--geometry r3 --nemesis back --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/r3/two|uring|-|30|-|--geometry r3 --nemesis two --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/r3/slowloss|uring|-|30|-|--geometry r3 --nemesis slowloss --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/r3/hold|uring|-|30|-|--geometry r3 --nemesis hold --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/r3/full|uring|-|30|-|--geometry r3 --nemesis full --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/out|uring|-|30|ec|--geometry 4+2 --nemesis out --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/back|uring|-|30|ec|--geometry 4+2 --nemesis back --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/two|uring|-|30|ec|--geometry 4+2 --nemesis two --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/mfail|uring|-|30|ec|--geometry 4+2 --nemesis mfail --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/m1|uring|-|30|ec|--geometry 4+2 --nemesis m1 --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/slowloss|uring|-|30|ec|--geometry 4+2 --nemesis slowloss --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/hold|uring|-|30|ec|--geometry 4+2 --nemesis hold --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/stripeset|uring|-|30|ec|--geometry 4+2 --nemesis stripeset --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r9/4+2/full|uring|-|30|ec|--geometry 4+2 --nemesis full --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|uring/r13/hddeio|uring|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis hddeio --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|uring/r13/nvmestuck|uring|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis nvmestuck --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|uring/r13/diskloss|uring|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis diskloss --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|uring/r13/diskback|uring|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis diskback --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|uring/r13/nvmefill|uring|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis nvmefill --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|uring/r10/replicas=3:4+2/kill|uring|-|60|ec|--convert replicas=3:4+2 --nemesis kill --workload meta,kv
+cell|uring/r10/replicas=3:4+2/partition|uring|-|60|ec|--convert replicas=3:4+2 --nemesis partition --workload meta,kv
+cell|uring/r10/4+2:4+3/kill|uring|-|60|ec|--convert 4+2:4+3 --nemesis kill --workload meta,kv
+cell|uring/r10/4+2:4+3/partition|uring|-|60|ec|--convert 4+2:4+3 --nemesis partition --workload meta,kv
+cell|uring/r10/4+2:replicas=3/kill|uring|-|60|ec|--convert 4+2:replicas=3 --nemesis kill --workload meta,kv
+cell|uring/r10/4+2:replicas=3/partition|uring|-|60|ec|--convert 4+2:replicas=3 --nemesis partition --workload meta,kv
+cell|uring/backup/r3/backup|uring|5|30|-|--nodes 5 --nemesis backup --workload meta,kv
+cell|uring/backup/r3/backup-faults|uring|5|90|-|--nodes 5 --nemesis backup,kill,pause,partition --workload meta,kv
+cell|uring/backup/ec/backup|uring|7|45|ec|--nodes 7 --ec 4+2 --nemesis backup --workload meta,kv
+cell|uring/backup/ec/backup-faults|uring|7|90|ec|--nodes 7 --ec 4+2 --nemesis backup,kill,pause,partition --workload meta,kv
+cell|uring/clockjump/r3|uring|5|25|-|--nodes 5 --workload meta,kv --nemesis clockjump @CLOCKJUMP@
+cell|uring/clockjump/ec|uring|7|30|ec|--nodes 7 --ec 4+2 --workload meta,kv --nemesis clockjump @CLOCKJUMP@
+cell|epoll/base/meta,kv-local/kill|epoll|5|30|-|--nemesis kill --workload meta,kv-local @CRASHFS@
+cell|epoll/base/meta,kv-local/partition|epoll|5|30|-|--nemesis partition --workload meta,kv-local @CRASHFS@
+cell|epoll/base/meta,kv-local/pause|epoll|5|30|-|--nemesis pause --workload meta,kv-local @CRASHFS@
+cell|epoll/base/meta,kv-local/midcommit|epoll|5|30|-|--nemesis midcommit --workload meta,kv-local @CRASHFS@
+cell|epoll/base/meta,kv-local/power|epoll|5|30|-|--nemesis power --workload meta,kv-local @CRASHFS@
+cell|epoll/base/meta,kv/kill|epoll|5|30|-|--nemesis kill --workload meta,kv @CRASHFS@
+cell|epoll/base/meta,kv/partition|epoll|5|30|-|--nemesis partition --workload meta,kv @CRASHFS@
+cell|epoll/base/meta,kv/pause|epoll|5|30|-|--nemesis pause --workload meta,kv @CRASHFS@
+cell|epoll/base/meta,kv/midcommit|epoll|5|30|-|--nemesis midcommit --workload meta,kv @CRASHFS@
+cell|epoll/base/meta,kv/power|epoll|5|30|-|--nemesis power --workload meta,kv @CRASHFS@
+cell|epoll/base/meta,kv-via/kill|epoll|5|30|-|--nemesis kill --workload meta,kv-via @CRASHFS@
+cell|epoll/base/meta,kv-via/partition|epoll|5|30|-|--nemesis partition --workload meta,kv-via @CRASHFS@
+cell|epoll/base/meta,kv-via/pause|epoll|5|30|-|--nemesis pause --workload meta,kv-via @CRASHFS@
+cell|epoll/base/meta,kv-via/midcommit|epoll|5|30|-|--nemesis midcommit --workload meta,kv-via @CRASHFS@
+cell|epoll/base/meta,kv-via/power|epoll|5|30|-|--nemesis power --workload meta,kv-via @CRASHFS@
+cell|epoll/base/meta,classes/kill|epoll|5|30|-|--nemesis kill --workload meta,classes @CRASHFS@
+cell|epoll/base/meta,classes/partition|epoll|5|30|-|--nemesis partition --workload meta,classes @CRASHFS@
+cell|epoll/base/meta,classes/pause|epoll|5|30|-|--nemesis pause --workload meta,classes @CRASHFS@
+cell|epoll/base/meta,classes/midcommit|epoll|5|30|-|--nemesis midcommit --workload meta,classes @CRASHFS@
+cell|epoll/base/meta,classes/power|epoll|5|30|-|--nemesis power --workload meta,classes @CRASHFS@
+cell|epoll/base/meta,users/kill|epoll|5|30|-|--nemesis kill --workload meta,users @CRASHFS@
+cell|epoll/base/meta,users/partition|epoll|5|30|-|--nemesis partition --workload meta,users @CRASHFS@
+cell|epoll/base/meta,users/pause|epoll|5|30|-|--nemesis pause --workload meta,users @CRASHFS@
+cell|epoll/base/meta,users/midcommit|epoll|5|30|-|--nemesis midcommit --workload meta,users @CRASHFS@
+cell|epoll/base/meta,users/power|epoll|5|30|-|--nemesis power --workload meta,users @CRASHFS@
+cell|epoll/auth/meta,kv/kill|epoll|5|30|-|--auth --nemesis kill --workload meta,kv @CRASHFS@
+cell|epoll/auth/meta,kv/power|epoll|5|30|-|--auth --nemesis power --workload meta,kv @CRASHFS@
+cell|epoll/auth/meta,classes/kill|epoll|5|30|-|--auth --nemesis kill --workload meta,classes @CRASHFS@
+cell|epoll/auth/meta,classes/power|epoll|5|30|-|--auth --nemesis power --workload meta,classes @CRASHFS@
+cell|epoll/setup-move/meta,kv/kill|epoll|5|30|-|@ENV:JEPSEN_SETUP_MOVE=1 --nemesis kill --workload meta,kv @CRASHFS@
+cell|epoll/via/meta,kv-via/fwdstall|epoll|5|30|-|--nemesis fwdstall --workload meta,kv-via @CRASHFS@
+cell|epoll/r4/meta,kv/kill2|epoll|5|30|-|--nemesis kill2 --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,kv/slow|epoll|5|30|-|--nemesis slow --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,kv/longdown|epoll|5|30|-|--nemesis longdown --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,kv/rebuild|epoll|5|30|-|--nemesis rebuild --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,kv/churn|epoll|5|30|-|--nemesis churn --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,classes/kill2|epoll|5|30|-|--nemesis kill2 --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,classes/slow|epoll|5|30|-|--nemesis slow --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,classes/longdown|epoll|5|30|-|--nemesis longdown --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,classes/rebuild|epoll|5|30|-|--nemesis rebuild --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|epoll/r4/meta,classes/churn|epoll|5|30|-|--nemesis churn --workload meta,classes @CRASHFS@ @OUTAGEFS@
+cell|epoll/r12/meta,kv/rotyoung|epoll|5|30|-|--nemesis rotyoung --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/kill|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis kill --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/partition|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis partition --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/partial|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis partial --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/pause|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis pause --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/diskloss|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis diskloss --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/rot|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis rot --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/midcommit|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis midcommit --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/power|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis power --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/rotparity|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis rotparity --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/rotcold|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis rotcold --workload meta,kv @CRASHFS@
+cell|epoll/ec/meta,kv/rotthenm|epoll|7|30|ec|--nodes 7 --ec 4+2 --nemesis rotthenm --workload meta,kv @CRASHFS@
+cell|epoll/r9/r3/out|epoll|-|30|-|--geometry r3 --nemesis out --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/r3/back|epoll|-|30|-|--geometry r3 --nemesis back --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/r3/two|epoll|-|30|-|--geometry r3 --nemesis two --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/r3/slowloss|epoll|-|30|-|--geometry r3 --nemesis slowloss --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/r3/hold|epoll|-|30|-|--geometry r3 --nemesis hold --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/r3/full|epoll|-|30|-|--geometry r3 --nemesis full --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/out|epoll|-|30|ec|--geometry 4+2 --nemesis out --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/back|epoll|-|30|ec|--geometry 4+2 --nemesis back --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/two|epoll|-|30|ec|--geometry 4+2 --nemesis two --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/mfail|epoll|-|30|ec|--geometry 4+2 --nemesis mfail --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/m1|epoll|-|30|ec|--geometry 4+2 --nemesis m1 --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/slowloss|epoll|-|30|ec|--geometry 4+2 --nemesis slowloss --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/hold|epoll|-|30|ec|--geometry 4+2 --nemesis hold --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/stripeset|epoll|-|30|ec|--geometry 4+2 --nemesis stripeset --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/4+2/full|epoll|-|30|ec|--geometry 4+2 --nemesis full --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r13/hddeio|epoll|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis hddeio --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|epoll/r13/nvmestuck|epoll|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis nvmestuck --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|epoll/r13/diskloss|epoll|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis diskloss --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|epoll/r13/diskback|epoll|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis diskback --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|epoll/r13/nvmefill|epoll|-|30|-|--disks nvme,nvme,hdd,hdd --nemesis nvmefill --workload meta,kv @OUTAGEFS@ @R13EC@
+cell|epoll/r10/replicas=3:4+2/kill|epoll|-|60|ec|--convert replicas=3:4+2 --nemesis kill --workload meta,kv
+cell|epoll/r10/replicas=3:4+2/partition|epoll|-|60|ec|--convert replicas=3:4+2 --nemesis partition --workload meta,kv
+cell|epoll/r10/4+2:4+3/kill|epoll|-|60|ec|--convert 4+2:4+3 --nemesis kill --workload meta,kv
+cell|epoll/r10/4+2:4+3/partition|epoll|-|60|ec|--convert 4+2:4+3 --nemesis partition --workload meta,kv
+cell|epoll/r10/4+2:replicas=3/kill|epoll|-|60|ec|--convert 4+2:replicas=3 --nemesis kill --workload meta,kv
+cell|epoll/r10/4+2:replicas=3/partition|epoll|-|60|ec|--convert 4+2:replicas=3 --nemesis partition --workload meta,kv
+cell|epoll/backup/r3/backup|epoll|5|30|-|--nodes 5 --nemesis backup --workload meta,kv
+cell|epoll/backup/r3/backup-faults|epoll|5|90|-|--nodes 5 --nemesis backup,kill,pause,partition --workload meta,kv
+cell|epoll/backup/ec/backup|epoll|7|45|ec|--nodes 7 --ec 4+2 --nemesis backup --workload meta,kv
+cell|epoll/backup/ec/backup-faults|epoll|7|90|ec|--nodes 7 --ec 4+2 --nemesis backup,kill,pause,partition --workload meta,kv
+cell|epoll/clockjump/r3|epoll|5|25|-|--nodes 5 --workload meta,kv --nemesis clockjump @CLOCKJUMP@
+cell|epoll/clockjump/ec|epoll|7|30|ec|--nodes 7 --ec 4+2 --workload meta,kv --nemesis clockjump @CLOCKJUMP@
+cell|epoll/r9/8+2/out|epoll|-|30|ec|--geometry 8+2 --nemesis out --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+2/back|epoll|-|30|ec|--geometry 8+2 --nemesis back --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+2/mfail|epoll|-|30|ec|--geometry 8+2 --nemesis mfail --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+2/m1|epoll|-|30|ec|--geometry 8+2 --nemesis m1 --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+2/stripeset|epoll|-|30|ec|--geometry 8+2 --nemesis stripeset --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+4/out|epoll|-|30|ec|--geometry 8+4 --nemesis out --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+4/back|epoll|-|30|ec|--geometry 8+4 --nemesis back --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+4/mfail|epoll|-|30|ec|--geometry 8+4 --nemesis mfail --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+4/m1|epoll|-|30|ec|--geometry 8+4 --nemesis m1 --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/8+4/stripeset|epoll|-|30|ec|--geometry 8+4 --nemesis stripeset --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/16+4/out|epoll|-|30|ec|--geometry 16+4 --nemesis out --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/16+4/back|epoll|-|30|ec|--geometry 16+4 --nemesis back --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/16+4/mfail|epoll|-|30|ec|--geometry 16+4 --nemesis mfail --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/16+4/m1|epoll|-|30|ec|--geometry 16+4 --nemesis m1 --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/r9/16+4/stripeset|epoll|-|30|ec|--geometry 16+4 --nemesis stripeset --workload meta,kv @CRASHFS@ @OUTAGEFS@
+cell|epoll/rdma/on/kill|epoll|5|60|rdma|--nodes 5 --peer-rdma on --nemesis kill --workload meta,kv @CRASHFS@
+cell|epoll/rdma/on/partition|epoll|5|60|rdma|--nodes 5 --peer-rdma on --nemesis partition --workload meta,kv @CRASHFS@
+cell|epoll/rdma/on/rdma-qperr/pool1|epoll|5|120|rdma|--nodes 5 --peer-rdma on --peer-rdma-pool-mb 1 --nemesis rdma-qperr --workload meta,kv @CRASHFS@
+cell|epoll/rdma/on/rdma-qperr/pool64|epoll|5|120|rdma|--nodes 5 --peer-rdma on --peer-rdma-pool-mb 64 --nemesis rdma-qperr --workload meta,kv @CRASHFS@
+cell|epoll/rdma/auto/rdma-qperr|epoll|5|120|rdma|--nodes 5 --peer-rdma auto --nemesis rdma-qperr --workload meta,kv @CRASHFS@
+cell|epoll/rdma/on/rdma-qperr,longdown|epoll|5|120|rdma|--nodes 5 --peer-rdma on --peer-rdma-pool-mb 64 --nemesis rdma-qperr,longdown --workload meta,kv @CRASHFS@
+cell|epoll/rdma/on/ec/rdma-qperr|epoll|7|120|rdma|--nodes 7 --ec 4+2 --peer-rdma on --nemesis rdma-qperr --workload meta,kv @CRASHFS@
+lane|selftest
+lane|upgrade
+lane-selftest|make jepsen-cluster-selftest && make jepsen-backup-selftest
+lane-upgrade|make UPGRADE_ARCHIVE=0 upgrade-test

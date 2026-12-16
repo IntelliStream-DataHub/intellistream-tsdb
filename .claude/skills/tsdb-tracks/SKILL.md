@@ -44,11 +44,21 @@ Per change (the builder runs them, detached when long; the fixer reruns what a f
 - a wire protocol change: `make test-clients`; a client or connector: its own suite; docs: every claim checked;
 - a harness that starts tsdbd: `--port 0 --port-file`, never a computed port (AGENTS.md "Ports").
 
-Weekly gate (Saturdays, on main, when nobody else needs the machines; one job per machine): `make test`,
-`make test IO=epoll`, `make asan`, `make tsan` (its groups as parallel jobs), `make jepsen`, the cluster gate
-(`agents/tsdb/r3-gate/gate-par.sh REV`: jepsen-cluster's matrix in parallel lanes, about an hour), the mutant suites
-(`repld-mutants lease-mutants copy-mutants meta-mutants auth-mutants sim-repl-mutants rset-mutants transfer-mutants margin-mutants heal-mutants`), `make dist-test` when
-portability changed. What it finds becomes fix tracks. Never a 12-hour soak as a gate; long soaks only on idle machines.
+Weekly gate (Saturdays, on main, when nobody else needs the machines): `tools/weekly-gate.sh` is the whole list, in one
+place: `--list` shows it, `--dry-run` what would start, a plain run starts every step as a detached fleet job
+(`--summary PREFIX` the result). It holds `make test`, `make test IO=epoll`, `make asan` and `make tsan` by the groups
+of CI, `make jepsen` with seeds rotated each week, the cluster gate (`tools/cluster-gate.sh`: every lane of
+`make jepsen-cluster`, the selftests, the rolling upgrade and an RDMA lane on a host tagged `ib`), every `*-mutants`
+target and mutant script, the placement, metadata and replication soaks, `make test-rdma` with
+`TSDB_RDMA_REQUIRED=1`, short `make fuzz` and `make fuzz-frames`, the integration tests and the Pulsar tests. What it
+leaves out is in its exclusion list with the reason (`--list-excluded`); `tests/test_gate_lists.sh` (in `make test`)
+fails when a new mutants target, mutant script, selftest, soak or nemesis is in neither, and when the gate differs from the
+checked-in `tests/data/gate-manifest.txt` (a step or cell dropped is a diff; regenerate with `tools/weekly-gate.sh --manifest >
+tests/data/gate-manifest.txt` when the change is meant), so extend the gate in the same change. `--summary` is red for a step that
+printed SKIPPED (no mvn, no podman, no erasure codec), a cell that failed, a lane that never started or finished
+(`--allow-skip` accepts skips), and prints how many cells were rerun (only an INCONCLUSIVE run is rerun, twice).
+`make dist-test` when portability changed. What the gate finds becomes fix tracks. Never a 12-hour soak as a gate;
+long soaks only on idle machines.
 
 ## Merge (main session)
 

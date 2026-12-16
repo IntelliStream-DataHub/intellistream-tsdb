@@ -150,6 +150,11 @@ there, because the PromQL unit tests are the point of them; the end-to-end part 
   full cluster fault-injection matrix (300 s per run across `replicas=3`, `4+2`, `8+2`, `8+4`, and
   `16+4`, plus the upgrade and ops gates) and **72 hours** for `--soak` on one dedicated quiet
   machine.
+- **RDMA**: the release set holds `rdma-qperr` runs (`--peer-rdma on`, forced queue-pair errors on live verbs links). They need
+  a machine with an ACTIVE InfiniBand or RoCE port (a Soft-RoCE `rxe` device counts, `tools/setup-rxe.sh`) and libibverbs.
+  `tools/release-gates.sh` checks `/sys/class/infiniband/*/ports/*/state` before it starts anything and refuses a host without
+  one with exit 2 and the reason: run the whole gate on such a host (every run of a release gate is on one machine). The weekly
+  cluster gate (`tools/cluster-gate.sh`) sends its RDMA lane to a fleet host tagged `ib` by itself.
 - **Single-commit rule**: every manifest directory is bound to one exact commit SHA and tree hash.
   Results from an earlier commit are never carried across to a new commit; `--status`, `--resume`,
   and new runs refuse if the directory belongs to another commit. After any fix commit, start a

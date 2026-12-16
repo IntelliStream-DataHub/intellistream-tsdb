@@ -685,6 +685,9 @@ def build_args(nem, geom, wl, sec, variant=""):
         args.append("@OUTAGEFS@")
     if nem in CLOCKJUMP_NEMS:
         args.append("@CLOCKJUMP@")
+    if nem == "rdma-qperr":
+        # forced QP errors on live verbs links: a host with no RDMA device fails the run ("saw 0 RDMA links"), never skips it
+        args.extend(["--peer-rdma", "on", "--peer-rdma-pool-mb", "64"])
     return args
 
 with open(rset_path, "r", encoding="utf-8") as rfh:
@@ -941,6 +944,18 @@ if [ "$MODE_DRY_RUN" -eq 1 ]; then
         printf "  %-5s %-36s seed=%s  %s\n", $2, $4, $3, $6
     }'
     exit 0
+fi
+
+# The release set holds runs on live verbs links (rdma-qperr: --peer-rdma on). A machine without an ACTIVE InfiniBand/RoCE port
+# cannot run them: tsdbd refuses to start (a harness error, three of which lock the run) or the run sees "0 RDMA links" (exit 1,
+# a VIOLATION that is never rerun). Refuse before anything is started, with the reason (exit 2), instead of burning the run.
+# GATE_RDMA_STATE_GLOB is the test hook for the sysfs path.
+if printf '%s\n' "$SUMMARY_OUT" | grep -q 'rdma-qperr'; then
+    rdma_ok=0
+    for p in ${GATE_RDMA_STATE_GLOB:-/sys/class/infiniband/*/ports/*/state}; do
+        [ -e "$p" ] && grep -q ACTIVE "$p" 2> /dev/null && rdma_ok=1
+    done
+    [ "$rdma_ok" -eq 1 ] || { echo "release-gates: FAIL: the release set holds rdma-qperr runs (--peer-rdma on), which need a host with an ACTIVE InfiniBand/RoCE port (a Soft-RoCE rxe device counts: tools/setup-rxe.sh); $(hostname) has none: run the gate on such a host (docs/release.md, RDMA)" >&2; exit 2; }
 fi
 
 # Initialize gate directory securely (private mode 0700, refuse symlinks or foreign ownership) and bind commit metadata.

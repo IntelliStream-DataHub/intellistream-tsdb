@@ -324,7 +324,7 @@ static void seed_vol(tsdbc *c, FILE *ora, const char *vol, const char *pfx, size
 
     /* 1. FLOAT64: initial insert + replace [10..24] (incl. NULLs) + delete [50..74] */
     snprintf(name, sizeof name, "%s.f64", pfx);
-    if ((rc = tsdbc_series_create(c, name, TSDB_FLOAT64, vol, &id)) != 0) die_cli(name, rc);
+    if ((rc = tsdbc_series_create_ex(c, name, TSDB_FLOAT64, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_cli(name, rc);
     if ((rc = tsdbc_set_retention(c, id, ret_long)) != 0) die_cli("ret f64", rc);
     tsdb_values cf64 = {TSDB_FLOAT64, f64, v_f64};
     if ((rc = tsdbc_insert_series_values(c, id, ts, &cf64, n)) != 0) die_cli(name, rc);
@@ -360,7 +360,7 @@ static void seed_vol(tsdbc *c, FILE *ora, const char *vol, const char *pfx, size
 
     /* 2. FLOAT32: initial insert + replace [10..19] + delete [100..119] */
     snprintf(name, sizeof name, "%s.f32", pfx);
-    if ((rc = tsdbc_series_create(c, name, TSDB_FLOAT32, vol, &id)) != 0) die_cli(name, rc);
+    if ((rc = tsdbc_series_create_ex(c, name, TSDB_FLOAT32, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_cli(name, rc);
     int64_t f32_ret = strcmp(vol, "metrics") == 0 ? ret_short : 0;
     if (f32_ret && (rc = tsdbc_set_retention(c, id, f32_ret)) != 0) die_cli("ret f32", rc);
     tsdb_values cf32 = {TSDB_FLOAT32, f32, v_f32};
@@ -397,7 +397,7 @@ static void seed_vol(tsdbc *c, FILE *ora, const char *vol, const char *pfx, size
 
     /* 3. INT64: initial insert + replace [15..24] + delete [80..94] */
     snprintf(name, sizeof name, "%s.i64", pfx);
-    if ((rc = tsdbc_series_create(c, name, TSDB_INT64, vol, &id)) != 0) die_cli(name, rc);
+    if ((rc = tsdbc_series_create_ex(c, name, TSDB_INT64, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_cli(name, rc);
     tsdb_values ci64 = {TSDB_INT64, i64, v_i64};
     if ((rc = tsdbc_insert_series_values(c, id, ts, &ci64, n)) != 0) die_cli(name, rc);
     {
@@ -428,7 +428,7 @@ static void seed_vol(tsdbc *c, FILE *ora, const char *vol, const char *pfx, size
 
     /* 4. BOOL: initial insert + replace [20..29] + delete [130..144] */
     snprintf(name, sizeof name, "%s.bool", pfx);
-    if ((rc = tsdbc_series_create(c, name, TSDB_BOOL, vol, &id)) != 0) die_cli(name, rc);
+    if ((rc = tsdbc_series_create_ex(c, name, TSDB_BOOL, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_cli(name, rc);
     tsdb_values cb = {TSDB_BOOL, bv, v_b};
     if ((rc = tsdbc_insert_series_values(c, id, ts, &cb, n)) != 0) die_cli(name, rc);
     {
@@ -460,7 +460,7 @@ static void seed_vol(tsdbc *c, FILE *ora, const char *vol, const char *pfx, size
 
     /* 5. STATE: initial insert + replace [25..34] + delete [150..169] */
     snprintf(name, sizeof name, "%s.state", pfx);
-    if ((rc = tsdbc_series_create(c, name, TSDB_STATE, vol, &id)) != 0) die_cli(name, rc);
+    if ((rc = tsdbc_series_create_ex(c, name, TSDB_STATE, vol, TSDB_SERIES_UNIQUE_TS, &id)) != 0) die_cli(name, rc);
     int64_t st_ret = strcmp(vol, "events") == 0 ? ret_short : ret_long;
     if ((rc = tsdbc_set_retention(c, id, st_ret)) != 0) die_cli("ret state", rc);
     uint32_t codes[8];

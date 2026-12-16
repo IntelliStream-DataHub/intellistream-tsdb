@@ -77,25 +77,24 @@ mkdir -p "$CONN/target/it-classes"
 javac -nowarn -cp "$(cat "$CONN/target/it-cp.txt")" -d "$CONN/target/it-classes" "$HERE/IntegrationDriver.java"
 driver() { java -cp "$CONN/target/it-classes:$(cat "$CONN/target/it-cp.txt")" IntegrationDriver "$@"; }
 
-# a tsdbd that has it ends with this script, however the script ends. A here-string, not a pipe: --help exits 2
-# (and grep -q may SIGPIPE it), which under pipefail would fail the pipe and never pass the flag.
-EXIT_WITH_PARENT=
-if grep -q -- --exit-with-parent <<<"$("$ROOT/build/tsdbd" --help 2>&1)"; then
-    EXIT_WITH_PARENT=--exit-with-parent
-fi
+# --exit-with-parent=PID (AGENTS.md "Ports"): a tsdbd started below is a direct child of this shell, so its parent is
+# $BASHPID, and it ends with this script however the script ends (a script killed by a timeout leaves no server holding
+# the port). tsdbd refuses to start under any other parent.
+ME=$BASHPID
 BP=$(free_port); WP=$(free_port) # Pulsar's ports; tsdbd's port comes from tsdbd itself
 TP=
 URL=pulsar://127.0.0.1:$BP
 
-# tsdbd picks its port (--port 0) and says which in a port file. The sink needs a stable port across the kill and
-# restart below, so a restart asks for the same one (TP) and fails loudly if it cannot have it. In that gap the port
+# tsdbd picks its port (--port 0) and says which in a port file. The sink's config names tsdbd's address, so the sink
+# needs a stable port across the kill and restart below: a restart asks for the same one (TP) and fails loudly if it
+# cannot have it (the one place a harness asks for a port; every other start takes the kernel's). In that gap the port
 # is free, so the final "verify" also reads the data back from our own server.
 start_tsdbd() {
     local pf="$W/tsdbd.port" want=${TP:-0} port pid
     rm -f "$pf"
     # shellcheck disable=SC2046 # no option at all with login on
     "$ROOT/build/tsdbd" --dir "$W/data" --listen 127.0.0.1 --port "$want" --port-file "$pf" --workers 2 \
-        $([ "$AUTH" = 1 ] || echo --no-auth) $EXIT_WITH_PARENT >> "$W/tsdbd.log" 2>&1 &
+        $([ "$AUTH" = 1 ] || echo --no-auth) --exit-with-parent="$ME" >> "$W/tsdbd.log" 2>&1 &
     TSDBD_PID=$!
     for _ in $(seq 600); do
         kill -0 "$TSDBD_PID" 2>/dev/null || { wait "$TSDBD_PID" 2>/dev/null || true; die "tsdbd did not start (port $want), see $W/tsdbd.log"; }
