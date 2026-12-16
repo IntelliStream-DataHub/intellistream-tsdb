@@ -685,6 +685,9 @@ def build_args(nem, geom, wl, sec, variant=""):
         args.append("@OUTAGEFS@")
     if nem in CLOCKJUMP_NEMS:
         args.append("@CLOCKJUMP@")
+    if nem == "rdma-qperr":
+        # forced QP errors on live verbs links: a host with no RDMA device fails the run ("saw 0 RDMA links"), never skips it
+        args.extend(["--peer-rdma", "on", "--peer-rdma-pool-mb", "64"])
     return args
 
 with open(rset_path, "r", encoding="utf-8") as rfh:

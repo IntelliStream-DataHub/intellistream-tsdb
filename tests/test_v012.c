@@ -14,6 +14,7 @@
  */
 #define _GNU_SOURCE
 #include "feed.h"
+#include "harness.h"
 #include "internal.h"
 #include "replica.h"
 #include "snapshot.h"
@@ -1461,23 +1462,10 @@ static int32_t raw_recv_frame(int fd, uint32_t *rid_out)
     return st;
 }
 
-static int pick_free_port(void)
-{
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in sa = {.sin_family = AF_INET};
-    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
-    socklen_t sl = sizeof sa;
-    if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 || getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {
-        if (fd >= 0)
-            close(fd);
-        return -1;
-    }
-    int p = ntohs(sa.sin_port);
-    close(fd);
-    return p;
-}
-
-static pid_t spawn_tsdbd(const char *dbdir, int port)
+/* tsdbd on a port the kernel picks (--port 0 --port-file: AGENTS.md "Ports"; a port found free and released can be taken
+ * by another run's server, whose answers this test would then read), stopped by itself once this test is gone
+ * (--exit-with-parent). th_await checks that the port file names this child and that the child holds the port. */
+static pid_t spawn_tsdbd(const char *dbdir, int *port)
 {
     const char *bin = getenv("TSDBD");
     if (!bin || !*bin)
@@ -1485,31 +1473,32 @@ static pid_t spawn_tsdbd(const char *dbdir, int port)
     const char *io = getenv("TSDBD_IO");
     if (!io || !*io)
         io = "epoll";
-    char portstr[16];
-    snprintf(portstr, sizeof portstr, "%d", port);
+    char pf[PATH_MAX + 64], follow[64];
+    th_portfile(pf, sizeof pf, dbdir);
+    th_follow_me(follow, sizeof follow);
     pid_t pid = fork();
     if (pid == 0) {
-        execl(bin, bin, "--no-config", "--dir", dbdir, "--listen", "127.0.0.1", "--port", portstr, "--no-auth",
-              "--io", io, "--workers", "2", "--wal-max-batch-rows", "64", "--no-fsync", (char *)NULL);
+        execl(bin, bin, "--no-config", "--dir", dbdir, "--listen", "127.0.0.1", "--port", "0", "--port-file", pf,
+              follow, "--no-auth", "--io", io, "--workers", "2", "--wal-max-batch-rows", "64", "--no-fsync",
+              (char *)NULL);
         _exit(127);
     }
-    for (int i = 0; i < 100; i++) {
-        tsdbc *c = NULL;
-        if (tsdbc_connect("127.0.0.1", port, &c) == 0) {
-            tsdbc_close(c);
-            return pid;
+    *port = pid > 0 ? th_await(pf, pid, 30000) : TH_BAD;
+    unlink(pf);
+    if (*port <= 0) {
+        fputs(th_why, stderr);
+        if (*port != TH_EXITED && pid > 0) { /* TH_EXITED: th_await reaped it already */
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
         }
-        usleep(50000);
+        return -1;
     }
     return pid;
 }
 
 static void stop_tsdbd(pid_t pid)
 {
-    if (pid > 0) {
-        kill(pid, SIGTERM);
-        waitpid(pid, NULL, 0);
-    }
+    th_stop(pid, 20000, NULL);
 }
 
 static void test_wire_client_cli_dump(const char *base)
@@ -1522,10 +1511,9 @@ static void test_wire_client_cli_dump(const char *base)
     rm_rf(expdir);
     unlink(dumpfile);
 
-    int port = pick_free_port();
-    CHECK(port > 0);
-    pid_t srv = spawn_tsdbd(dbdir, port);
-    CHECK(srv > 0);
+    int port = 0;
+    pid_t srv = spawn_tsdbd(dbdir, &port);
+    CHECK(srv > 0 && port > 0);
 
     tsdbc *c = NULL;
     OK(tsdbc_connect("127.0.0.1", port, &c));

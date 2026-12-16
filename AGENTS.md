@@ -168,6 +168,13 @@ make test-rdma            # real-verbs RDMA tests (test_peerlink --rdma and test
                           # uses an active IB HCA or Soft-RoCE rxe* device (tests/rdma_dev.h, tools/setup-rxe.sh), with
                           # pool_mb 1-2 and TSDB_PLRDMA_TEST=rnr_retry=0; skips cleanly on NO_RDMA=1 or without a device
                           # unless TSDB_RDMA_REQUIRED=1 is set (which fails instead of skipping; TSDB_RDMA_DEV=DEV[:PORT] pins one)
+make test-pulsar-faults   # the Pulsar sink under kill -9 of tsdbd and of the sink, tsdbd down for minutes, poison records, exactly once
+                          # (podman, mvn, java and the Pulsar image; about 20 min; a weekly-gate step when runnable)
+tools/weekly-gate.sh      # the whole weekly gate (every test group under asan/tsan, jepsen, every *-mutants target, soaks, rdma,
+                          # fuzz, pulsar) as detached fleet jobs; --list, --dry-run, --summary PREFIX, --list-excluded;
+                          # tools/cluster-gate.sh is its cluster part (every lane of make jepsen-cluster, the selftests, upgrade,
+                          # an RDMA lane on a host tagged ib); tests/test_gate_lists.sh (make test) requires a new mutants
+                          # target, mutant script or nemesis to be in the gate or its exclusion list with a reason
 make hooks                # once per clone: the commit-msg hook (no session links, sign-off last)
 make integration-tests    # tsdbd + CLI + C/Rust/Python/Java clients end to end, uring and epoll (~2 min, same tools);
                           # INTEG_ARGS="--only matrix,follower --io epoll"; logs in build/integ/logs/;

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Server-side TLS, mTLS, SNI and SCRAM-SHA-256-PLUS tests against tsdbd on both io_uring and epoll.
 #
-#   B=build tests/test_tls.sh [scratch dir]
+#   B=build tests/test_tls.sh [scratch dir]   (TSDB_REQUIRE_TLS=1: no openssl binary is a failure, not a skip)
 set -eu
 cd "$(dirname "$0")/.."
 B=${B:-build}
@@ -30,9 +30,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# TSDB_REQUIRE_TLS=1 (set by make test, so by CI and the weekly gate) turns a missing openssl into a failure: a runner
+# image without it would otherwise drop every TLS test and stay green.
 if ! command -v openssl >/dev/null 2>&1; then
-    echo "test_tls: SKIPPED (no openssl binary)"
-    exit 0
+    case "${TSDB_REQUIRE_TLS:-}" in
+    "" | 0) echo "test_tls: SKIPPED (no openssl binary)"; exit 0 ;;
+    *) echo "test_tls: FAIL: no openssl binary and TSDB_REQUIRE_TLS=${TSDB_REQUIRE_TLS} (a skip would drop all TLS coverage)" >&2; exit 1 ;;
+    esac
 fi
 
 # Generate test PKI: root CA, default server cert, SNI exact cert, SNI wildcard cert, valid client cert, rogue CA + client cert.

@@ -5203,6 +5203,8 @@ static const struct release_nem release_set[] = {
     {"clockjump",  "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P6",     1, 0},
     {"upgrade",    "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P2",     1, 0},
     {"backup",     "replicas=3,4+2,8+2,8+4,16+4", "meta,kv",                               300, "P3",     1, 0},
+    /* needs a verbs device (--peer-rdma on, TSDB_RDMA_REQUIRED=1): tools/cluster-gate.sh runs it on a host tagged ib */
+    {"rdma-qperr", "replicas=3,4+2",              "meta,kv",                               300, "RDMA",   1, 0},
 };
 #define NRELEASE_SET ((int)(sizeof release_set / sizeof release_set[0]))
 
