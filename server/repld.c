@@ -2456,6 +2456,19 @@ static void retain_refresh(struct rvol *rv)
         log_start_check(rv);
 }
 
+#ifdef TSDB_TEST_HOOKS
+/* TSDB_REPLD_TEST=applyhold: <dir>/applyhold (every volume) or <dir>/applyhold.<N> (volume N) exists */
+static int apply_held(const struct rvol *rv)
+{
+    if (!G.apply_hold)
+        return 0;
+    char f[sizeof G.dir + 24], fv[sizeof G.dir + 40];
+    snprintf(f, sizeof f, "%s/applyhold", G.dir);
+    snprintf(fv, sizeof fv, "%s/applyhold.%" PRIu32, G.dir, rv->number);
+    return access(f, F_OK) == 0 || (G.apply_hold == 1 && access(fv, F_OK) == 0); /* 2: the mutant without the .N form */
+}
+#endif
+
 static void exec(struct rvol *rv, struct repl_action *a)
 {
     struct eng *db = NULL;
@@ -2701,6 +2714,14 @@ static void exec(struct rvol *rv, struct repl_action *a)
             }
             break;
         }
+#ifdef TSDB_TEST_HOOKS
+        if (apply_held(rv)) { /* test hook: received and acknowledged, not applied: the position is kept and vol_main
+                               * applies it once the file is gone (so the volume's inbox and ACKs go on meanwhile) */
+            if (a->pos > rv->hold_pos)
+                rv->hold_pos = a->pos;
+            break;
+        }
+#endif
         pthread_mutex_unlock(&rv->mu);
         rc = replica_apply(db, a->pos);
         pthread_mutex_lock(&rv->mu);
@@ -3400,6 +3421,7 @@ static void demote(struct rvol *rv)
     tsdb_cvol_unref(&db);
     rv->core = NULL;
     rv->mode = M_REPLICA;
+    rv->hold_pos = 0; /* TSDB_REPLD_TEST=applyhold: what was held belongs to the core that is gone */
     rv->floor_clamped = 0;
     rv->fetch_wait_until = 0;
     rv->isr_want = 0;
@@ -3481,7 +3503,7 @@ static uint32_t vol_idle_deadline(struct rvol *rv, uint64_t now, uint64_t next_t
     if (max_dt < 1)
         max_dt = 1;
     if (!rv->core || rv->mode == M_PROMOTING || rv->snap || rtr_draining(rv) || rset_pending(rv) || rv->sync_late ||
-        rv->ret_dirty || (rv->sync_paused && G.sync_hold) || G.plant_diverge || G.snap_ask || G.late_tick ||
+        rv->ret_dirty || rv->hold_pos || (rv->sync_paused && G.sync_hold) || G.plant_diverge || G.snap_ask || G.late_tick ||
         G.slow_tick || G.mutant == RM_TICKSTRETCH || G.mutant == RM_STALLCATCHUP) {
         *wait_until_out = next_tick;
         return 1;
@@ -3729,6 +3751,37 @@ static void *vol_main(void *arg)
             slice_n = 4;
             continue;
         }
+#ifdef TSDB_TEST_HOOKS
+        if (rv->hold_pos && !apply_held(rv)) { /* the applyhold file is gone: apply what was held */
+            struct repl_action ha;
+            memset(&ha, 0, sizeof ha);
+            uint64_t held = rv->hold_pos;
+            ha.type = REPL_A_APPLY, ha.pos = held;
+            rv->hold_pos = 0;
+            exec(rv, &ha);
+            if (rv->mode == M_REPLICA && !rv->failed) { /* the core's REPL_A_SAVE for these positions came while they were held
+                                                         * and was refused (floor beyond the applied): save it now */
+                /* what REPL holds on disk, never the apply position: an unsettle clamp or a floor not yet saved
+                 * keeps it lower, and the WAL below it only is free to go */
+                uint64_t fl = rv->st.floor < held ? rv->st.floor : held;
+                pthread_mutex_unlock(&rv->mu);
+                struct eng *hdb = tsdb_cvol_ref(G.t, rv->number);
+                if (hdb) {
+                    if (fl > 0)
+                        (void)replica_floor_saved(hdb, fl);
+                    uint64_t rs = replica_replay_start(hdb);
+                    tsdb_cvol_unref(&hdb);
+                    pthread_mutex_lock(&rv->mu);
+                    log_start_check(rv);
+                    if (rs && rv->core)
+                        repl_replay_start(rv->core, rs);
+                } else {
+                    pthread_mutex_lock(&rv->mu);
+                }
+            }
+            continue;
+        }
+#endif
         uint64_t wait_until = next_tick;
         uint32_t dt = vol_idle_deadline(rv, now, next_tick, &wait_until);
         uint64_t snap_written = rv->core ? repl_written(rv->core) : 0;
@@ -4146,6 +4199,8 @@ void repld_init(tsdb *t, const char *dir)
     if (G.mutant == RM_NOINBOXBOUND)
         G.inbox_bytes = SIZE_MAX;
     G.stall_inbox = te && strstr(te, "stallinbox");
+    G.apply_hold = !(te && strstr(te, "applyhold")) || (mu && !strcmp(mu, "applyholdnever")) ? 0 /* the mutant: no hold at all */
+                   : (mu && !strcmp(mu, "applyholdnopervol")) ? 2 : 1;
     G.cut_links = te && strstr(te, "cutlinks");
     G.no_fence_reply = te && strstr(te, "nofencereply");
     G.plant_diverge = te && strstr(te, "plantdiverge");

@@ -2074,3 +2074,71 @@ int intents_recover(eng *db)
         return TSDB_ERR_IO; /* at open: the open fails */
     return rc;
 }
+
+#ifdef TSDB_TEST_HOOKS
+/* Test hook (design heal 12.1; tests/test_harness_hooks.c): damage that only the mapping shows. The page of p->map that
+ * holds byte `off` is replaced, MAP_FIXED, by a private anonymous copy of itself with that byte flipped (xor 0xff), so
+ * every reader through the mapping in this process sees the flip, the file on disk and its hashes (pread, scrub, another
+ * process) do not. Unlike a bad page in the page cache, the copy is not connected to the file: a write of the range
+ * does not replace it, part_test_private_restore does. TSDB_HARNESS_MUTANT (flipwrongbyte, flipnocopy) plants bugs in
+ * the hook for tests/test_harness_hooks.c. 0, or a negative TSDB_ERR_*. */
+static int hmut(const char *name)
+{
+    const char *m = getenv("TSDB_HARNESS_MUTANT");
+    return m && !strcmp(m, name);
+}
+
+int part_test_private_flip(part *p, size_t off)
+{
+    if (!p || !p->map || off >= p->map_len)
+        return TSDB_ERR_INVALID;
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE), a = off & ~(pg - 1);
+    size_t n = p->map_len - a < pg ? p->map_len - a : pg;
+    uint8_t *tmp = malloc(pg);
+    if (!tmp)
+        return TSDB_ERR_NOMEM;
+    memcpy(tmp, p->map + a, n);
+    tmp[(hmut("flipwrongbyte") ? (off - a + 1) % pg : off - a)] ^= 0xff;
+    void *r = mmap((void *)(p->map + a), pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (r == MAP_FAILED) {
+        free(tmp);
+        return TSDB_ERR_IO;
+    }
+    if (!hmut("flipnocopy"))
+        memcpy(r, tmp, n);
+    free(tmp);
+    return mprotect(r, pg, PROT_READ) == 0 ? 0 : TSDB_ERR_IO;
+}
+
+/* The other half of the hook: what a page cache does after a repair. A bad cached page is replaced by the next write of
+ * its range, and the mapping then shows the file; the private copy above is not connected to the file, so a test calls
+ * this right after its repair write (the engine's repair code never does: it must work on a real page cache). The page
+ * of byte `off` is mapped from the part's file again, MAP_SHARED|MAP_FIXED, `dirfd` being the directory that holds it. */
+int part_test_private_restore(part *p, int dirfd, size_t off)
+{
+    if (!p || !p->map || off >= p->map_len)
+        return TSDB_ERR_INVALID;
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE), a = off & ~(pg - 1);
+    int fd = openat(dirfd, p->name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return TSDB_ERR_IO;
+    void *r = hmut("norestore") ? (void *)p->map : mmap((void *)(p->map + a), pg, PROT_READ, MAP_SHARED | MAP_FIXED, fd, (off_t)a);
+    close(fd);
+    return r == MAP_FAILED ? TSDB_ERR_IO : 0;
+}
+
+/* TSDB_TEST_CRC32=1: the writers keep 32-bit granule hashes (GF_CRC), for the tests of parts written before the 64-bit
+ * hash (heal P1). The part writer takes it from here; until the 64-bit hash exists every part is 32-bit and it changes
+ * nothing. Read once. */
+bool part_test_crc32(void)
+{
+    static _Atomic int v = -1;
+    int r = atomic_load_explicit(&v, memory_order_relaxed);
+    if (r < 0) {
+        const char *e = getenv("TSDB_TEST_CRC32");
+        r = e && atoi(e) != 0;
+        atomic_store_explicit(&v, r, memory_order_relaxed);
+    }
+    return r;
+}
+#endif

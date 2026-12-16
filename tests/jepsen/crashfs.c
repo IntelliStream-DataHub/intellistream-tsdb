@@ -122,6 +122,19 @@
  * destination), =noparts to every other file. Every fault is appended to
  * $CRASHFS_MD_LOG (else stderr) as one line: pid, kind, file, offsets and
  * length, so a checker can tie what it sees to a fault.
+ *
+ * One chosen fault, for the self-heal tests (design heal 12.1): $CRASHFS_MD_TARGET=FILE:OFF:LEN[:write|map] (in misdirect
+ * mode, with $CRASHFS_MD_RATE=0 and $CRASHFS_MD_MAP_RATE=0 for no random ones; FILE is the end of the path, no colon in it). Deterministic and
+ * once per process (a fault line "target ..." is logged):
+ *  - write (the default): the first write, pwrite, writev or pwritev to FILE that touches [OFF, OFF + LEN) is lost
+ *    whole: the call reports success (a write() moves the file position on), nothing reaches the file, as a controller
+ *    that dropped it would. The next one is as honest as any (on an O_APPEND descriptor the size does not grow, so the
+ *    NEXT append lands where the lost one should have: later offsets shift);
+ *  - map: the first mmap of the whole of FILE, read only and shared, is a private copy in which every byte of
+ *    [OFF, OFF + LEN) is flipped (xor 0xff), as a bad page of the page cache would be, the file itself untouched; a
+ *    later mapping is the real file. The copy is not connected to the file (a write of the range does not replace it,
+ *    unlike a page cache); src/part.c's part_test_private_restore is the model of that for a part.
+ * CRASHFS_MUTANT=mdtanyrange, mdtanyfile, mdtrepeat, mdtnoflip plant the bugs that tests/test_crashfs.c `target` catches.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -214,6 +227,13 @@ static bool md_mode;            /* CRASHFS_MODE=misdirect */
 static double md_rate, md_map_rate;
 static int md_files; /* 0: every file, 1: parts only, 2: all but parts */
 static char md_log[PATH_MAX];
+static struct { /* CRASHFS_MD_TARGET */
+    char file[PATH_MAX];
+    off_t off;
+    size_t len;
+    int kind; /* 0: lose a write, 1: flip in a mapping */
+    bool set, done;
+} mdt;
 static char lying_dir[PATH_MAX]; /* a directory whose syncs lie after the error */
 static char mark[PATH_MAX], eio_only[64], eio_on[16], eio_dir[PATH_MAX], exit_mark[PATH_MAX];
 static unsigned mark_slow_ms; /* CRASHFS_MARK_SLOW_MS: the mark file is created this long before its line is written (a thread that waits for a CPU does the same) */
@@ -472,6 +492,24 @@ __attribute__((constructor)) static void init(void)
     md_map_rate = getenv("CRASHFS_MD_MAP_RATE") ? atof(getenv("CRASHFS_MD_MAP_RATE")) : 0.05;
     const char *mf = getenv("CRASHFS_MD_FILES");
     md_files = !mf ? 0 : !strcmp(mf, "parts") ? 1 : !strcmp(mf, "noparts") ? 2 : 0;
+    if (getenv("CRASHFS_MD_TARGET")) {
+        char t[PATH_MAX + 64];
+        snprintf(t, sizeof t, "%s", getenv("CRASHFS_MD_TARGET"));
+        char *c = strrchr(t, ':');
+        if (c && (!strcmp(c + 1, "write") || !strcmp(c + 1, "map"))) {
+            mdt.kind = c[1] == 'm';
+            *c = 0;
+        }
+        char *l = strrchr(t, ':');
+        char *o = l ? (*l = 0, strrchr(t, ':')) : NULL;
+        if (l && o) {
+            *o = 0;
+            snprintf(mdt.file, sizeof mdt.file, "%s", t);
+            mdt.off = (off_t)strtoull(o + 1, NULL, 10);
+            mdt.len = (size_t)strtoull(l + 1, NULL, 10);
+            mdt.set = mdt.file[0] && mdt.len > 0;
+        }
+    }
     if (getenv("CRASHFS_MD_LOG"))
         snprintf(md_log, sizeof md_log, "%s", getenv("CRASHFS_MD_LOG"));
     if (md_mode)
@@ -2203,10 +2241,76 @@ static bool fd_tracked(int fd) /* the lock is not held */
     return t;
 }
 
+/* CRASHFS_MD_TARGET: does `path` end in the target's file? (the bug mdtanyfile: any file) */
+static bool mdt_file(const char *path)
+{
+    size_t a = strlen(path), b = strlen(mdt.file);
+    return mut("mdtanyfile") || (a >= b && !strcmp(path + a - b, mdt.file));
+}
+
+/* CRASHFS_MD_TARGET=...:write: this write is the one to lose (lock held). */
+static bool mdt_lose_write(int fd, size_t n, off_t off, bool positional)
+{
+    if (!mdt.set || mdt.kind != 0 || (mdt.done && !mut("mdtrepeat")) || !fd_is(fd) || !mdt_file(fdpath[fd]) || n == 0)
+        return false;
+    int fl = fcntl(fd, F_GETFL);
+    if (!positional) {
+        struct stat st;
+        off = (fl & O_APPEND) ? (fstat(fd, &st) == 0 ? st.st_size : -1) : lseek(fd, 0, SEEK_CUR);
+    }
+    if (off < 0 || (!mut("mdtanyrange") && (off + (off_t)n <= mdt.off || off >= mdt.off + (off_t)mdt.len)))
+        return false;
+    mdt.done = true;
+    if (!positional && !(fl & O_APPEND))
+        lseek(fd, off + (off_t)n, SEEK_SET);
+    md_note("target write %s [%lld, +%zu) lost", fdpath[fd], (long long)off, n);
+    return true;
+}
+
+/* CRASHFS_MD_TARGET=...:map: a private copy of the whole file with the target range flipped, or MAP_FAILED when this
+ * mapping is not the one (lock held). */
+static void *mdt_map(int fd, size_t len, int prot)
+{
+    struct stat st;
+    if (!mdt.set || mdt.kind != 1 || (mdt.done && !mut("mdtrepeat")) || !fd_is(fd) || !mdt_file(fdpath[fd]) ||
+        fstat(fd, &st) != 0 || (size_t)st.st_size != len || (size_t)mdt.off + mdt.len > len)
+        return MAP_FAILED;
+    void *p = real_mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED)
+        return p;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = real_pread(fd, (char *)p + got, len - got, (off_t)got);
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    if (got != len) {
+        munmap(p, len);
+        return MAP_FAILED;
+    }
+    if (!mut("mdtnoflip"))
+        for (size_t i = 0; i < mdt.len; i++)
+            ((unsigned char *)p)[(size_t)mdt.off + i] ^= 0xff;
+    if (mprotect(p, len, prot) != 0) {
+        munmap(p, len);
+        return MAP_FAILED;
+    }
+    mdt.done = true;
+    md_note("target map %s [%lld, +%zu) flipped in a private copy of %zu bytes", fdpath[fd], (long long)mdt.off, mdt.len,
+            len);
+    return p;
+}
+
 /* misdirect mode: a write that may go astray; false if the caller must do it as usual */
 static bool md_maybe_write(int fd, const void *buf, size_t n, off_t off, bool positional, ssize_t *r)
 {
     pthread_mutex_lock(&lock);
+    if (mdt_lose_write(fd, n, off, positional)) {
+        *r = (ssize_t)n;
+        pthread_mutex_unlock(&lock);
+        return true;
+    }
     *r = fd_is(fd) && urand() < md_rate ? md_write(fd, buf, n, off, positional) : -1;
     pthread_mutex_unlock(&lock);
     return *r >= 0;
@@ -2362,6 +2466,11 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
         len > ((size_t)1 << 28))
         return real_mmap(addr, len, prot, flags, fd, off);
     pthread_mutex_lock(&lock);
+    void *tp = mdt_map(fd, len, prot);
+    if (tp != MAP_FAILED) {
+        pthread_mutex_unlock(&lock);
+        return tp;
+    }
     bool fault = fd_is(fd) && md_part(fdpath[fd]) && urand() < md_map_rate;
     struct stat st;
     void *p = MAP_FAILED;

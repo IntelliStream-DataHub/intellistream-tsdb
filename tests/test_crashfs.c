@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -77,6 +78,7 @@ static int child_random(const char *dir, unsigned long seed);
 static int child_manyfiles(const char *dir);
 static int child_oldname(const char *dir);
 static int child_manyops_undo(const char *dir);
+static int child_target(const char *dir, const char *how);
 static int child(const char *file, const char *how)
 {
     if (!strncmp(how, "reuse", 5))
@@ -101,6 +103,8 @@ static int child(const char *file, const char *how)
         return child_manyfiles(file);
     if (!strcmp(how, "manyops-undo"))
         return child_manyops_undo(file);
+    if (!strncmp(how, "mdt-", 4))
+        return child_target(file, how);
     int fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return 3;
@@ -441,7 +445,7 @@ static int child_manyops(const char *dir)
 }
 
 /* More of the shim's environment for the next runs ("NAME=value", up to the first NULL). */
-static const char *more_env[6];
+static const char *more_env[7];
 
 /* The wait status of a child that did not exit (a signal) is in run_signal. */
 static int run_signal;
@@ -1328,6 +1332,136 @@ static pid_t differential_run(const char *top, int m, unsigned long first, unsig
 
 /* In memory where there is a tmpfs: what is durable is the shim's business alone here, and some ten thousand runs of a few dozen
  * fsyncs each would wait minutes for a disk. */
+/* ------------------------------------------------ CRASHFS_MD_TARGET: one chosen fault (design heal 12.1) */
+
+/* A write kind's `how` is mdt-pwrite, mdt-write (lseek and write) or mdt-pwritev; mdt-map flips a range in a mapping.
+ * The target is target.dat [4196, +200). Exit status 7: every step was as the shim promises; 10 + k: step k was not. */
+static int mdt_put(const char *how, int fd, off_t off, int fill)
+{
+    char b[512];
+    memset(b, fill, sizeof b);
+    struct iovec iov[2] = {{b, 100}, {b + 100, sizeof b - 100}};
+    if (!strcmp(how, "mdt-pwrite"))
+        return pwrite(fd, b, sizeof b, off) == (ssize_t)sizeof b ? 0 : -1;
+    if (!strcmp(how, "mdt-pwritev"))
+        return pwritev(fd, iov, 2, off) == (ssize_t)sizeof b ? 0 : -1;
+    if (lseek(fd, off, SEEK_SET) != off || write(fd, b, sizeof b) != (ssize_t)sizeof b)
+        return -1;
+    return lseek(fd, 0, SEEK_CUR) == off + (off_t)sizeof b ? 0 : -2; /* a lost write still moves the position */
+}
+
+static bool mdt_is(int fd, off_t off, size_t n, int fill)
+{
+    unsigned char b[512];
+    if (n > sizeof b || pread(fd, b, n, off) != (ssize_t)n)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (b[i] != fill)
+            return false;
+    return true;
+}
+
+static int child_target(const char *dir, const char *how)
+{
+    char t[PATH_MAX + 16], o[PATH_MAX + 16];
+    snprintf(t, sizeof t, "%s/target.dat", dir);
+    snprintf(o, sizeof o, "%s/other.dat", dir);
+    if (!strcmp(how, "mdt-map")) {
+        for (int k = 0; k < 2; k++) {
+            int fd = open(k ? t : o, O_RDWR | O_CREAT | O_TRUNC, 0644);
+            char a[16384];
+            memset(a, 'A', sizeof a);
+            if (fd < 0 || write(fd, a, sizeof a) != (ssize_t)sizeof a)
+                return 3;
+            close(fd);
+        }
+        int fo = open(o, O_RDONLY), ft = open(t, O_RDONLY);
+        unsigned char *mo = mmap(NULL, 16384, PROT_READ, MAP_SHARED, fo, 0); /* another file: not the one */
+        if (mo == MAP_FAILED || mo[4300] != 'A')
+            return 11;
+        unsigned char *m1 = mmap(NULL, 16384, PROT_READ, MAP_SHARED, ft, 0);
+        if (m1 == MAP_FAILED)
+            return 12;
+        for (size_t i = 4196; i < 4396; i++)
+            if (m1[i] != (unsigned char)('A' ^ 0xff))
+                return 13; /* the range is flipped */
+        if (m1[4195] != 'A' || m1[4396] != 'A' || m1[0] != 'A' || m1[16383] != 'A')
+            return 14; /* and nothing else */
+        if (!mdt_is(ft, 4196, 200, 'A'))
+            return 15; /* the file itself is untouched */
+        unsigned char *m2 = mmap(NULL, 16384, PROT_READ, MAP_SHARED, ft, 0);
+        if (m2 == MAP_FAILED || m2[4300] != 'A')
+            return 16; /* once */
+        return 7;
+    }
+    int ft = open(t, O_RDWR | O_CREAT | O_TRUNC, 0644), fo = open(o, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (ft < 0 || fo < 0 || ftruncate(ft, 8192) != 0 || ftruncate(fo, 8192) != 0)
+        return 3;
+    if (mdt_put(how, fo, 4096, 'B') != 0 || !mdt_is(fo, 4096, 512, 'B'))
+        return 11; /* another file's write over the same range is not the one */
+    if (mdt_put(how, ft, 0, 'X') != 0 || !mdt_is(ft, 0, 512, 'X'))
+        return 12; /* a write beside the range is not the one */
+    if (mdt_put(how, ft, 4096, 'B') != 0)
+        return 13; /* the lost write reports success */
+    if (!mdt_is(ft, 4096, 512, 0))
+        return 14; /* and left the file as it was */
+    if (mdt_put(how, ft, 4096, 'C') != 0 || !mdt_is(ft, 4096, 512, 'C'))
+        return 15; /* once: the next write lands */
+    return 7;
+}
+
+/* One run of a `how` under the shim with the target and, maybe, a planted bug: true when it ended as promised and the
+ * shim logged exactly one target fault. */
+static bool target_one(const char *top, const char *how, const char *mutant)
+{
+    char dir[PATH_MAX + 64], tgt[64], mut[64], log[PATH_MAX + 160];
+    snprintf(dir, sizeof dir, "%s/mdt-%s-%s", top, how + 4, *mutant ? mutant : "honest");
+    if (mkdir(dir, 0755) != 0)
+        return false;
+    snprintf(tgt, sizeof tgt, "CRASHFS_MD_TARGET=target.dat:4196:200:%s", strcmp(how, "mdt-map") ? "write" : "map");
+    snprintf(mut, sizeof mut, "CRASHFS_MUTANT=%s", mutant);
+    snprintf(log, sizeof log, "CRASHFS_MD_LOG=%s/md.log", dir);
+    more_env[0] = "CRASHFS_MODE=misdirect";
+    more_env[1] = "CRASHFS_MD_RATE=0";
+    more_env[2] = tgt;
+    more_env[3] = mut;
+    more_env[4] = log;
+    more_env[5] = "CRASHFS_MD_MAP_RATE=0";
+    more_env[6] = NULL;
+    int rc = run_ext(dir, dir, how, "0", 0, false, 1, -1, false);
+    more_env[0] = NULL;
+    char cmd[2 * PATH_MAX + 128];
+    snprintf(cmd, sizeof cmd, "test \"$(grep -c ' target ' '%s/md.log')\" = 1", dir);
+    bool one = system(cmd) == 0;
+    remove_tree(dir);
+    if (rc != 7 || !one)
+        fprintf(stderr, "target %s (%s): the child ended with status %d, one logged fault: %d\n", how,
+                *mutant ? mutant : "honest", rc, one);
+    return rc == 7 && one;
+}
+
+static void target(const char *top)
+{
+    static const char *hows[] = {"mdt-pwrite", "mdt-write", "mdt-pwritev", "mdt-map"};
+    char sub[PATH_MAX + 16];
+    snprintf(sub, sizeof sub, "%s/target", top);
+    CHECK(mkdir(sub, 0755) == 0);
+    for (size_t i = 0; i < sizeof hows / sizeof *hows; i++)
+        CHECK(target_one(sub, hows[i], ""));
+    static const struct {
+        const char *name, *how;
+    } mutants[] = {{"mdtanyrange", "mdt-pwrite"}, {"mdtanyfile", "mdt-pwrite"}, {"mdtrepeat", "mdt-write"},
+                   {"mdtanyfile", "mdt-map"},     {"mdtrepeat", "mdt-map"},     {"mdtnoflip", "mdt-map"},
+                   {"mdtanyrange", "mdt-pwritev"}};
+    for (size_t i = 0; i < sizeof mutants / sizeof *mutants; i++) {
+        bool caught = !target_one(sub, mutants[i].how, mutants[i].name);
+        printf("target: the planted bug %s is %s under %s\n", mutants[i].name, caught ? "noticed" : "NOT noticed",
+               mutants[i].how);
+        CHECK(caught);
+    }
+    remove_tree(sub);
+}
+
 static void differential(const char *scratch)
 {
     enum { WORKERS = 4 };
@@ -1419,6 +1553,7 @@ int main(int argc, char **argv)
     old_name(dir);
     many_ops(dir);
     at_the_limits(dir);
+    target(dir);
     differential(dir);
     char cmd[PATH_MAX + 16];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);

@@ -459,6 +459,10 @@ $(B)/test_replfile: tests/test_replfile.c src/replfile.h src/repl.h src/internal
 $(B)/test_crashfs: tests/test_crashfs.c $(CRASHFS_SO) | $(B)
 	$(CC) $(CFLAGS) -o $@ $<
 
+# the latent-sector-error shim: a stateful bad range and SIGBUS in a mapping (heal harness, tests/jepsen/sectoreio.c)
+$(B)/test_sectoreio: tests/test_sectoreio.c $(if $(filter Darwin,$(UNAME_S)),,$(B)/libsectoreio.so) | $(B)
+	$(CC) $(CFLAGS) -o $@ $< -ldl
+
 # the engine as a replica (src/replica.c, design-cluster.md step 3): the mutant runs plant the bugs it guards against
 $(B)/test_replica: tests/test_replica.c src/replica.h src/internal.h $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
@@ -518,7 +522,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-group
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/test_sectoreio $(B)/test_harness_hooks $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -633,6 +637,11 @@ test-units-d:
 	./$(B)/test_replfile $(SCRATCH)
 	$(MUT) --name test_replfile --list "nosync sameslot nochecksum" -- ./$(B)/test_replfile --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_crashfs $(SCRATCH)
+	./$(B)/test_sectoreio $(SCRATCH)
+	./$(B)/test_harness_hooks $(SCRATCH)
+	$(if $(filter 1,$(TSDB_TEST_HOOKS)),$(MUT) --name test_harness_hooks --stdout-only --grep 'FAIL' --list "noflip filewrite" -- ./$(B)/test_harness_hooks --mutant @M@ @D@) # each planted bug must fail it
+	$(if $(filter 1,$(TSDB_TEST_HOOKS)),$(MUT) --name test_harness_hooks_hooks --stdout-only --grep FAIL --list "flipwrongbyte flipnocopy norestore" -- env TSDB_HARNESS_MUTANT=@M@ ./$(B)/test_harness_hooks @D@) # each planted bug must fail it
+	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_sectoreio --stdout-only --grep 'FAIL' --list "nostate clearall nomap noremap wrongpage noresetonchange clearonfail nomunmapforget noovlforget nopreadchk mapoffzero nostatefile nopartial stalerestore nounsetclear" -- ./$(B)/test_sectoreio --mutant @M@ @D@) # each planted bug of the shim must fail one of its cases
 	./$(B)/test_log_writes_replay $(SCRATCH) ./$(B)/log-writes-replay
 	./$(B)/test_snapshot $(SCRATCH)
 	$(MUT) --name test_snapshot --list "snapafterp snapdictshort snapnokeep snapnostage snapnoretired snapnodirsync snapnoneedseq snapnosegretry snaplowerfence snapraiseled snapkeepunsure snapswapfirst snapinstnodirsync snapnoreserved snapdroppart snaplinear" -- ./$(B)/test_snapshot --mutant @M@ @D@ # each planted bug must fail it
@@ -809,10 +818,13 @@ CLUSTER_SCEN_3 := ecbasic ecopendown ecslow ec16 ec8 ecgc ecdegraded unsettle re
     moveleader moverep0 moveraft movekill movecancel moveold ackdurable writerfail writerfailq diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr shipdown ecrebuild ecwhole \
-    nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
+    nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub hooks scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
     ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade prepare preparequorum statever clock backup backup2 backupconv restore restorecopy restore2 restoreec salvagebackup storagegw clusterui iostat coordinator
+# the planted bugs of the hooks scenario (heal harness): each must fail it, in the group that runs it
+HOOKS_RUN = env $(1) CRASHFS_SO=$(B)/libcrashfs.so TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) hooks
 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4: test-cluster-%: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO) $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
 	CRASHFS_SO=$(B)/libcrashfs.so OUTAGEFS_LIB=$(B)/liboutagefs.so TSDBD=$(TSDBD) $(if $(filter 4,$*),$(if $(filter 1,$(TSDB_TEST_HOOKS)),TSDBD_L2=$(or $(TSDBD_L2),$(B)/tsdbd-l2) ,),)TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) $(CLUSTER_SCEN_$*)
+	$(if $(filter 4,$*),$(if $(filter 1,$(TSDB_TEST_HOOKS)),tests/expect_fail.sh "while its applier is held" $(call HOOKS_RUN,TSDB_REPLD_MUTANT=applyholdnever) && tests/expect_fail.sh "while its applier is held" $(call HOOKS_RUN,TSDB_REPLD_MUTANT=applyholdnopervol) && tests/expect_fail.sh "never acknowledged the pause" $(call HOOKS_RUN,TSDB_SCRUB_MUTANT=pausenever) && tests/expect_fail.sh "while paused" $(call HOOKS_RUN,TSDB_SCRUB_MUTANT=pauseleaky)))
 test-cluster-4: $(if $(filter 1,$(TSDB_TEST_HOOKS)),$(B)/tsdbd-l2)
 
 test-links: $(B)/test_peerlink $(B)/test_replwire $(B)/test_fwd $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_stagepool $(B)/test_place $(B)/test_sfill $(B)/test_sreconcile $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat $(B)/tsdbd $(B)/tsdb
@@ -2070,6 +2082,10 @@ print-ec:
 $(B)/test_ecnames: tests/test_ecnames.c src/internal.h $(R7_HDR) $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
+# heal harness (design heal 12.1): the engine-side test hooks (part_test_private_flip, part_test_crc32)
+$(B)/test_harness_hooks: tests/test_harness_hooks.c src/internal.h src/scrub.h $(LIB)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
 # R12 (r12-young): pread-only young-part and .ec scrub, outagefs EIO (no SIGBUS), concurrent merges/drops, and mutants
 $(B)/test_scrub: tests/test_scrub.c tests/outagefs_ctl.h tests/watchdog.h src/internal.h src/scrub.h $(R7_HDR) $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
@@ -2272,7 +2288,7 @@ $(B)/libclockjump.so: tests/jepsen/clockjump.c tests/jepsen/clockjump_ctl.h | $(
 
 # a latent sector error: one range of one file unreadable (tests/test_rawdisk.c, a raw chunk store's open)
 $(B)/libsectoreio.so: tests/jepsen/sectoreio.c | $(B)
-	$(CC) -O2 -g -std=gnu11 -Wall $(ARCH) -fPIC -shared -o $@ $< -ldl
+	$(CC) -O2 -g -std=gnu11 -Wall $(ARCH) -fPIC -shared -o $@ $< -ldl -lpthread
 
 $(B)/test_clockjump: tests/test_clockjump.c tests/jepsen/clockjump_ctl.h tests/watchdog.h | $(B)
 	$(CC) $(CFLAGS) -Itests -o $@ $< -lpthread

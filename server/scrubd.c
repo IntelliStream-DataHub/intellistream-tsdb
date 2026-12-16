@@ -74,6 +74,8 @@ static struct {
     uint32_t rate_mb_s;
     uint32_t interval_ms;
     int rate_override;
+    char pause_file[4096]; /* TSDB_SCRUB_TEST=pause_file= (test hooks only); TSDB_SCRUB_MUTANT=pausenever ignores it */
+    int pause_leaky;       /* TSDB_SCRUB_MUTANT=pauseleaky: acknowledges the pause and scrubs on */
     struct scrub_vol vols[CLUSTER_REPORT_VOLS];
     uint32_t nvols;
     /* Lock-free O(1) maps indexed by volume number (< SCRUBD_VOL_MAP_MAX) for hot/cross-lock callers. */
@@ -427,6 +429,24 @@ static void *scrubd_main(void *arg)
         pthread_mutex_unlock(&S.mu);
         if (stopping)
             break;
+#ifdef TSDB_TEST_HOOKS
+        if (S.pause_file[0]) { /* <pause_file>.ack exists from the first loop that saw the pause (no slice is running
+                                * then) until the first one that does not: a test waits for it, never sleeps */
+            char ack[sizeof S.pause_file + 8];
+            snprintf(ack, sizeof ack, "%s.ack", S.pause_file);
+            if (access(S.pause_file, F_OK) == 0) {
+                int afd = open(ack, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                if (afd >= 0)
+                    close(afd);
+                if (!S.pause_leaky) {
+                    sleep_interruptible_ms(20);
+                    continue;
+                }
+            } else {
+                (void)unlink(ack);
+            }
+        }
+#endif
 
         const struct cluster_copy *cp = cluster_copy_get();
         uint32_t held[CLUSTER_REPORT_VOLS];
@@ -684,6 +704,8 @@ int scrubd_start(tsdb *t, const char *dir)
     S.rate_mb_s = SCRUBD_DEFAULT_MB_S;
     S.interval_ms = SCRUBD_DEFAULT_INTERVAL_MS;
     S.rate_override = 0;
+    S.pause_file[0] = 0;
+    S.pause_leaky = 0;
     for (uint32_t i = 0; i < SCRUBD_VOL_MAP_MAX; i++) {
         atomic_store_explicit(&S.dmg_map[i], 0, memory_order_relaxed);
         atomic_store_explicit(&S.min_isr_held[i], 0, memory_order_relaxed);
@@ -701,12 +723,27 @@ int scrubd_start(tsdb *t, const char *dir)
         }
         if ((p = strstr(te, "interval_ms=")) != NULL && sscanf(p, "interval_ms=%u", &v) == 1 && v > 0)
             S.interval_ms = v;
+        /* pause_file=PATH: no volume is scrubbed while PATH exists (a test that must prove that a read, not the scrub,
+         * found the damage; the path ends at the next comma) */
+        if ((p = strstr(te, "pause_file=")) != NULL) {
+            size_t k = strcspn(p + 11, ",");
+            snprintf(S.pause_file, sizeof S.pause_file, "%.*s", (int)k, p + 11);
+        }
     }
     const char *mu = getenv("TSDB_SCRUB_MUTANT");
     if (mu && strcmp(mu, "youngskipgranule") == 0)
         scrub_test_mutant = SCRUB_MUT_SKIPGRANULE;
     else if (mu && strcmp(mu, "youngmmap") == 0)
         scrub_test_mutant = SCRUB_MUT_MMAP;
+    else if (mu && strcmp(mu, "pausenever") == 0)
+        S.pause_file[0] = 0;
+    else if (mu && strcmp(mu, "pauseleaky") == 0)
+        S.pause_leaky = 1;
+    if (S.pause_file[0]) { /* an ack of an earlier run is no ack of this one */
+        char ack[sizeof S.pause_file + 8];
+        snprintf(ack, sizeof ack, "%s.ack", S.pause_file);
+        (void)unlink(ack);
+    }
 #endif
     pthread_mutex_unlock(&S.mu);
 

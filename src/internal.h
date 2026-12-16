@@ -3336,6 +3336,12 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
 size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, char drop_intent[64]);
 /* R13 r13-fill: test mutant getters (always false when TSDB_TEST_HOOKS is off). */
 bool eng_disk_fill_no_release(void);
+#ifdef TSDB_TEST_HOOKS
+/* heal harness (src/part.c): flip a byte in this process's view of a part's mapping only; TSDB_TEST_CRC32=1 */
+int part_test_private_flip(part *p, size_t off);
+int part_test_private_restore(part *p, int dirfd, size_t off); /* the page cache after a repair write */
+bool part_test_crc32(void);
+#endif
 bool eng_disk_fill_merge_on(void);
 
 #endif

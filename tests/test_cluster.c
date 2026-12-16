@@ -29427,6 +29427,200 @@ static void sh_write_damaged_scrub(int srv, uint32_t vol, const char *pname)
     close(fd);
 }
 
+/* hooks (heal harness, design heal 12.1): the two server test hooks the self-heal tests stand on, on one follower R of a
+ * 3-replica volume.
+ *   TSDB_REPLD_TEST=applyhold: while <R dir>/applyhold.<N> (volume N) or <R dir>/applyhold (every volume) exists R's
+ *     applier does not apply, but R still receives and acknowledges (the position is kept and applied by its volume
+ *     thread once the file is gone): the leader goes on committing, R stays in the ISR, shows the rows it had, and then
+ *     all of them (mutants applyholdnever: the hook ignores the files; applyholdnopervol: the .N form is ignored).
+ *   TSDB_SCRUB_TEST=pause_file=PATH: R's young-part scrub is idle while PATH exists and says so (PATH.ack exists once no
+ *     slice is running): a granule flipped in a part of R then is not counted damaged, and is within seconds of the file
+ *     going (mutants pausenever: no pause, no ack; pauseleaky: the ack, and the scrub goes on). */
+static int hooks_rows(int srv, tsdb_sid id)
+{
+    tsdbc *c = client(srv);
+    tsdbc_set_retry(c, 0); /* a MOVED or UNAVAILABLE is a failure here, never a read of the leader instead */
+    nrows = 0;
+    int rc = tsdbc_query_raw(c, id, 0, INT64_MAX / 2, count_rows, NULL);
+    tsdbc_close(c);
+    if (rc != 0)
+        die("hooks: read on server %d: %s", srv, ers(rc));
+    return nrows;
+}
+
+static int hooks_damaged(int mport)
+{
+    char mbuf[65536];
+    int64_t dmg = 0;
+    metrics_get(mport, mbuf, sizeof mbuf);
+    if (!metrics_find_i64(mbuf, "\ntsdb_young_scrub_damaged_total{volume=\"1\"} ", &dmg))
+        return 0; /* no pass has counted anything yet */
+    return (int)dmg;
+}
+
+static void scen_hooks(void)
+{
+    scenario("hooks");
+    int mports[3] = {0};
+    char hold[PATH_MAX + 80], pause[PATH_MAX + 160], vdir[PATH_MAX + 128], pname[128] = "";
+    static char penvR[2 * PATH_MAX + 400];
+    for (int i = 0; i < 3; i++) {
+        envs[i] = "heal_off=1";
+        xargs[i] = "--metrics-port auto";
+        start(i);
+        mports[i] = th_mport;
+    }
+    init_cluster(0, 600);
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t vnum = 0;
+    int rc;
+    if ((rc = vol_add(0, "hk", 3, &vnum)) != 0 || vnum != 1)
+        die("hooks: vol_add hk: %s num=%" PRIu32, cluster_strerror(rc), vnum);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "hk", i, 1, 0);
+    struct meta_volume v = {0};
+    if (!vol_rec(0, "hk", &v))
+        die("hooks: no record of hk");
+    int L = server_of(v.leader);
+    int R = (L + 1) % 3;
+    server_dir(R, hold, sizeof hold);
+    snprintf(vdir, sizeof vdir, "%s/v1", hold);
+    snprintf(pause, sizeof pause, "%s/scrubpause", hold);
+    char holdall[PATH_MAX + 80];
+    snprintf(holdall, sizeof holdall, "%s/applyhold", hold);
+    strcat(hold, "/applyhold.1"); /* this volume's form: the file of every volume is tried in 1b */
+    /* R restarts with both hooks (a restart keeps its copy and rejoins the ISR) */
+    stop(R, SIGTERM);
+    snprintf(penvR, sizeof penvR, "TSDB_REPLD_TEST=applyhold TSDB_SCRUB_TEST=interval_ms=50,pause_file=%s", pause);
+    penv[R] = penvR;
+    start(R);
+    mports[R] = th_mport;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, "hk.s0", "hk", 30000);
+    tsdbc_close(c);
+    await_isr(L, "hk", 3, 15000, "hk 3/3 ISR");
+
+    /* 1. applyhold: R keeps the rows it had while the file exists, the leader has them all */
+    struct rep_writer w1 = {cports[L], id, 1000, 50, 0, 0, 0, 0};
+    rep_write_thread(&w1);
+    if (w1.rc != 0)
+        die("hooks: the first writes: %s", ers(w1.rc));
+    uint64_t t0 = now_ms();
+    while (hooks_rows(R, id) != 50) {
+        if (now_ms() - t0 > 15000)
+            die("hooks: follower %d never showed the first 50 rows (the case proves nothing)", R);
+        usleep(50000);
+    }
+    FILE *f = fopen(hold, "w");
+    if (!f)
+        die("hooks: create %s", hold);
+    fclose(f);
+    struct rep_writer w2 = {cports[L], id, 1000000, 50, 0, 0, 0, 0};
+    rep_write_thread(&w2);
+    if (w2.rc != 0) {
+        unlink(hold);
+        die("hooks: writes with R's applier held: %s (the leader must go on committing)", ers(w2.rc));
+    }
+    int lrows = hooks_rows(L, id);
+    for (t0 = now_ms(); now_ms() - t0 < 1500; usleep(100000)) {
+        int rr = hooks_rows(R, id);
+        if (rr != 50) {
+            unlink(hold);
+            die("hooks: applyhold: follower %d shows %d rows while its applier is held (want 50)", R, rr);
+        }
+    }
+    if (lrows != 100) {
+        unlink(hold);
+        die("hooks: applyhold: the leader shows %d rows, not 100", lrows);
+    }
+    /* it is held, not cut off: R is still received from and acknowledged to, so it stays in the ISR (the leader's
+     * commits above needed no more than its ack, and a follower that went quiet would have been dropped) */
+    await_isr(L, "hk", 3, 5000, "hk 3/3 ISR while R's applier is held");
+    if (unlink(hold) != 0)
+        die("hooks: remove %s", hold);
+    for (t0 = now_ms(); hooks_rows(R, id) != 100; usleep(50000))
+        if (now_ms() - t0 > 15000)
+            die("hooks: applyhold: follower %d never applied the held rows after the file went", R);
+
+    /* 1b. the file of every volume holds as well */
+    f = fopen(holdall, "w");
+    if (!f)
+        die("hooks: create %s", holdall);
+    fclose(f);
+    struct rep_writer w3 = {cports[L], id, 2000000, 50, 0, 0, 0, 0};
+    rep_write_thread(&w3);
+    if (w3.rc != 0) {
+        unlink(holdall);
+        die("hooks: writes with every applier held: %s", ers(w3.rc));
+    }
+    for (t0 = now_ms(); now_ms() - t0 < 1500; usleep(100000)) {
+        int rr = hooks_rows(R, id);
+        if (rr != 100) {
+            unlink(holdall);
+            die("hooks: applyhold (all volumes): follower %d shows %d rows while its applier is held (want 100)", R, rr);
+        }
+    }
+    if (unlink(holdall) != 0)
+        die("hooks: remove %s", holdall);
+    for (t0 = now_ms(); hooks_rows(R, id) != 150; usleep(50000))
+        if (now_ms() - t0 > 15000)
+            die("hooks: applyhold: follower %d never applied the rows held by the all-volumes file", R);
+
+    /* 2. pause_file: R's scrub is idle, a flipped granule is not counted until the file goes */
+    f = fopen(pause, "w");
+    if (!f)
+        die("hooks: create %s", pause);
+    fclose(f);
+    char ack[PATH_MAX + 170];
+    snprintf(ack, sizeof ack, "%s.ack", pause);
+    for (t0 = now_ms(); access(ack, F_OK) != 0; usleep(20000))
+        if (now_ms() - t0 > 15000) {
+            unlink(pause);
+            die("hooks: pause_file: the scrub of follower %d never acknowledged the pause", R);
+        }
+    int dmg0 = hooks_damaged(mports[R]);
+    const size_t nbatch = 70000;
+    int64_t *ts = malloc(nbatch * sizeof *ts);
+    float *vals = malloc(nbatch * sizeof *vals);
+    if (!ts || !vals)
+        die("hooks: malloc");
+    for (size_t k = 0; k < nbatch; k++) {
+        ts[k] = 2000000000LL + (int64_t)k * 10;
+        vals[k] = (float)(k % 100) * 0.5f;
+    }
+    c = client(L);
+    if ((rc = tsdbc_insert_series(c, id, ts, vals, nbatch)) != 0)
+        die("hooks: large insert: %s", ers(rc));
+    tsdbc_close(c);
+    free(ts);
+    free(vals);
+    for (t0 = now_ms(); !find_first_part(vdir, pname, sizeof pname); usleep(50000))
+        if (now_ms() - t0 > 15000)
+            die("hooks: follower %d never received a .part file in %s", R, vdir);
+    usleep(500000); /* 10 scrub intervals: it would have read the part by now (the ack says no slice was running) */
+    flip_part_payload_byte(vdir, pname);
+    for (t0 = now_ms(); now_ms() - t0 < 2000; usleep(100000)) {
+        int d = hooks_damaged(mports[R]);
+        if (d != dmg0) {
+            unlink(pause);
+            die("hooks: pause_file: the scrub of follower %d counted %d damaged part(s) while paused (was %d)", R, d,
+                dmg0);
+        }
+    }
+    if (unlink(pause) != 0)
+        die("hooks: remove %s", pause);
+    for (t0 = now_ms(); hooks_damaged(mports[R]) <= dmg0; usleep(100000))
+        if (now_ms() - t0 > 15000)
+            die("hooks: pause_file: the scrub of follower %d never counted the flipped granule after the file went", R);
+    penv[R] = NULL;
+    stop_all();
+    printf("  applyhold holds a follower's applier (volume form and all-volumes form; it stays in the ISR and shows its old rows, then all), pause_file idles its scrub (a "
+           "flipped granule is counted only after the file goes)\n");
+}
+
 /* scrubheal (R12, r12-heal; PLAN.md D8):
  *   Part 1 (3 replicas, min_isr=2, heal_cooldown_ms=500):
  *     - Flip a granule on follower R1 -> DAMAGED -> leaves ISR -> auto-reset -> v1.lost-<oldrid> kept -> snapshot ->
@@ -50929,7 +51123,7 @@ int main(int argc, char **argv)
                {"ecwhole", scen_ecwhole},
                {"nodehold", scen_nodehold}, {"nodeout", scen_nodeout}, {"nodedrain", scen_nodedrain},
                {"nodereplace", scen_nodereplace}, {"nodedestroyed", scen_nodedestroyed}, {"posmove", scen_posmove},
-               {"youngscrub", scen_youngscrub}, {"scrubheal", scen_scrubheal},
+               {"youngscrub", scen_youngscrub}, {"hooks", scen_hooks}, {"scrubheal", scen_scrubheal},
                {"ecback", scen_ecback}, {"ecbackempty", scen_ecbackempty}, {"ecbackgc", scen_ecbackgc}, {"scrub", scen_scrub},
                {"scrubrepair", scen_scrubrepair}, {"disks", scen_disks}, {"twodisks", scen_twodisks}, {"placeclass", scen_placeclass},
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},

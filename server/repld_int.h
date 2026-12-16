@@ -163,6 +163,7 @@ struct rvol {
      * after a shrink below min_isr, is not acknowledged (the core's REPLY waits the same way, but the writer's waiters
      * go by APPLY): the commit point is held here and handed to the engine once the ISR is back at min_isr */
     uint64_t held_commit;
+    uint64_t hold_pos; /* TSDB_REPLD_TEST=applyhold: the highest APPLY position held back (0: none) */
     int short_said;
     int snap_said; /* the SNAPSHOT notice was said */
     /* slowack (tests): the durable ends of its last ACKs and when they were sent; the one it reported last */
@@ -313,6 +314,7 @@ struct repld_g {
     int bulk_frame;     /* TSDB_REPLD_TEST=bulkframe: every 16th APPEND is also sent on the peer's bulk link */
     int cut_links;      /* TSDB_REPLD_TEST=cutlinks: a message of any volume from node N is dropped as it arrives while
                          * <dir>/cutfrom.N exists (test_cluster cut) */
+    int apply_hold;     /* TSDB_REPLD_TEST=applyhold: a follower's applier waits while <dir>/applyhold exists */
     int stall_inbox;    /* TSDB_REPLD_TEST=stallinbox: no peer frame is handled while <dir>/stallinbox exists (a
                            stalled disk's stand-in), until repld_stop (test_cluster stallstop) */
     int drop_bulk; /* TSDB_REPLD_TEST=dropbulk (a fault, tests only): the first bulk file received is not staged */
