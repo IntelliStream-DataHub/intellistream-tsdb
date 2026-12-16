@@ -205,7 +205,9 @@ const char *tsdb_strerror(int err);
  * before (chained, SA_SIGINFO or plain), or ends the process as by default. tsdb_open never installs it: a host that
  * handles SIGBUS itself (a JVM does) decides. Call it once, early; a handler installed later replaces it. tsdbd calls
  * it at start. 0; TSDB_ERR_INVALID when the handler did not take (AddressSanitizer keeps SIGBUS for itself unless
- * ASAN_OPTIONS has handle_sigbus=0; a ThreadSanitizer build never installs it); TSDB_ERR_IO when sigaction failed. */
+ * ASAN_OPTIONS has handle_sigbus=0; a ThreadSanitizer build never installs it), and also when it was installed and a
+ * handler set later has replaced it (it is not taken back: that handler decides whether to chain to it);
+ * TSDB_ERR_IO when sigaction failed. */
 int tsdb_sigbus_guard_install(void);
 
 /* ---- value types ---- */

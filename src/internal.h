@@ -905,7 +905,7 @@ typedef struct part {
     gix ix;           /* the granule index, in the map */
     /* Secondary / open-time read-only fields (descending alignment: 8 B -> 4 B -> 1 B) */
     size_t map_len;
-    const tomb *t;  /* the part's tombstones (in the map, or in icopy); NULL when none */
+    const tomb *t;  /* the part's tombstones (in icopy or, with t_owned, a heap copy: never in the map); NULL when none */
     uint8_t *icopy; /* pin_index: the index and tombstones, copied when checked; NULL: read in the map */
     size_t pinned;  /* bytes of icopy */
     uint64_t index_off, index_len, index_hash; /* as the open checked them (part_index_intact) */
@@ -944,6 +944,8 @@ typedef struct part {
     bool reencoding; /* R10: a re-encode has taken it (db->lock, with settling set too): counted as a merge in
                       * db_wait_merges backpressure while normal merges still treat it as a barrier */
     bool retired;    /* set before obsolete: the file is retired_<name> (db_retire_locked), not <name> */
+    bool t_owned;    /* t is a heap copy of the tombstones the part frees (part_own_tombs; a bool in the padding here,
+                      * where a pointer would grow the struct past its bound) */
     /* the atomic flags, together in a word of their own (tests/check_atomic_words.py: a plain flag beside them can be
      * tested with one load of their word, which TSan takes for a race with their stores) */
     union {
@@ -957,6 +959,8 @@ typedef struct part {
                                       * damaged too, but has no engine to count it in) */
             atomic_bool fault_counted; /* that fault is in st_broken_parts (part_count_fault) */
             atomic_bool fault_scrubbed; /* the young scrub has reported that fault (scrub.c: news once) */
+            atomic_bool fault_verified; /* the young scrub read it clean by pread after the fault (a transient read
+                                         * error): scrubd's fault_priority does not pick it again */
         };
         uint64_t flags_word_;
     };
@@ -1095,6 +1099,8 @@ extern __thread uint64_t cur_fno_lo, cur_fno_hi;
 bool part_index_intact(const part *p); /* an .ec part asks ec_index_intact */
 /* part_index_intact for a part whose index is in its own mapping: what part_index_intact does for a .part */
 bool part_map_intact(const part *p);
+/* Copies the tombstones the open just checked (src: nt of them) out of the map, unless icopy holds them: 0 or NOMEM. */
+int part_own_tombs(part *p, const tomb *src);
 /* part_index_intact; a part that fails it is marked damaged, logged and counted once (st_broken_parts) */
 bool part_checked(struct eng *db, part *p, const char *what);
 /* A merge could not decode a granule of p: marks it damaged, logs and counts it once (in memory only) */

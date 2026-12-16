@@ -124,6 +124,27 @@ bool part_index_intact(const part *p)
     return bg_run(p, "index check", index_intact_g, (void *)p) == 1;
 }
 
+/* A part's tombstones are read by every query, latest lookup, table fold, merge and digest that meets the part, and
+ * often before anything else of it: a tombstone-only part (each delete, each replace) meets no guarded read at all
+ * (busguard.h). Read in the map, a fault there killed the process. The open has just hashed them, so they are copied
+ * here into memory the part owns (24 bytes each), as pin_index copies index and tombstones together. */
+int part_own_tombs(part *p, const tomb *src)
+{
+    if (!p->nt || p->icopy)
+        return 0;
+#ifdef TSDB_TEST_HOOKS
+    if (bg_test_mutant == BG_MUT_TOMBSINMAP)
+        return 0;
+#endif
+    tomb *c = malloc((size_t)p->nt * sizeof *c);
+    if (!c)
+        return TSDB_ERR_NOMEM;
+    memcpy(c, src, (size_t)p->nt * sizeof *c);
+    p->t = c;
+    p->t_owned = true;
+    return 0;
+}
+
 bool part_map_intact(const part *p)
 {
     if (p->icopy)
@@ -290,6 +311,8 @@ int part_open_as(int dirfd, const char *file, const char *name, bool pin, bool v
     if (part_hash(&h, eng_test_mutant == MUT_V8_HASH48 ? sizeof h : p->hdr_len, ib, ilen, ib + ilen, tlen, &f) != f.index_hash || f.min_ts > f.max_ts ||
         !trailer_parse(ib + ilen, tlen, &p->t, &p->nt) || gix_parse(ib, ilen, f.ngranules, &p->ix) != 0)
         goto fail;
+    if ((rc = part_own_tombs(p, p->t)) != 0)
+        goto fail;
     p->ng = f.ngranules;
     p->index_off = f.index_off;
     p->index_len = f.index_len;
@@ -304,6 +327,8 @@ int part_open_as(int dirfd, const char *file, const char *name, bool pin, bool v
 fail:
     munmap((void *)p->map, p->map_len);
     free(p->icopy);
+    if (p->t_owned)
+        free((void *)p->t);
     free(p);
     return rc;
 }
@@ -316,6 +341,8 @@ void part_unref(part *p)
         return;
     munmap((void *)p->map, p->map_len);
     free(p->icopy);
+    if (p->t_owned)
+        free((void *)p->t);
     free(p->lf);
     free(p->pending);
     if (atomic_load(&p->obsolete) && !ecgc_owns_name(p)) { /* an .ec part's name goes after its chunks (r7-gc) */
@@ -1209,6 +1236,12 @@ static int part_open_written(int dirfd, const char *file, const char *name, bool
     if (tlen) {
         p->t = (const tomb *)(ib + ilen);
         p->nt = nt;
+        if (part_own_tombs(p, (const tomb *)trailer) != 0) { /* the writer's own bytes, not a read of the map */
+            munmap((void *)p->map, p->map_len);
+            free(p->icopy);
+            free(p);
+            return TSDB_ERR_NOMEM;
+        }
     }
     p->ng = f->ngranules;
     p->index_off = f->index_off;
@@ -1314,8 +1347,7 @@ static int pw_finish_mode(part_writer *w, uint64_t min_block, uint64_t max_block
     if (rc != 0)
         goto fail;
     if (!db->opt.pin_index || db->opt.verify_checksums) {
-        free(trailer);
-        trailer = NULL;
+        /* the trailer stays: part_open_written copies the tombstones from it (part_own_tombs), never from the map */
         tsdb_free_big(index, ilen);
         index = NULL;
     }

@@ -91,6 +91,7 @@ static _Atomic uint64_t bg_nfaults;
 static struct sigaction bg_old; /* written once, before the handler is live */
 static atomic_bool bg_on;
 static pthread_mutex_t bg_mu = PTHREAD_MUTEX_INITIALIZER;
+static void (*_Atomic bg_hook)(void);
 #ifdef TSDB_TEST_HOOKS
 int bg_test_mutant;
 _Atomic(const char *) bg_test_last_what;
@@ -124,7 +125,11 @@ static void bg_chain(int sig, siginfo_t *si, void *uc)
 static void bg_handler(int sig, siginfo_t *si, void *uc)
 {
     bg_frame *f = bg_cur;
-    if (f && TSDB_BUS_IS_ADRERR(si->si_code) && (uintptr_t)si->si_addr - f->lo < f->len) {
+    bool adrerr = TSDB_BUS_IS_ADRERR(si->si_code);
+#ifdef TSDB_TEST_HOOKS
+    adrerr |= bg_test_mutant == BG_MUT_NOADRERR;
+#endif
+    if (f && adrerr && (uintptr_t)si->si_addr - f->lo < f->len) {
         f->addr = (uintptr_t)si->si_addr;
         siglongjmp(f->env, 1);
     }
@@ -139,8 +144,16 @@ int tsdb_sigbus_guard_install(void)
     (void)bg_handler;
     rc = TSDB_ERR_INVALID; /* the jump breaks ThreadSanitizer's signal bookkeeping (above): not installed */
 #else
-    if (!atomic_load(&bg_on)) {
-        struct sigaction sa, now;
+    struct sigaction now;
+    if (atomic_load(&bg_on)) {
+        /* installed before: still ours? A handler installed later (a JVM loaded after tsdb) has taken SIGBUS over and
+         * chains to ours or not, its choice; reinstalling would make ours chain to it and it to ours. Said, not fixed. */
+        if (sigaction(SIGBUS, NULL, &now) != 0)
+            rc = TSDB_ERR_IO;
+        else if (!(now.sa_flags & SA_SIGINFO) || now.sa_sigaction != bg_handler)
+            rc = TSDB_ERR_INVALID;
+    } else {
+        struct sigaction sa;
         memset(&sa, 0, sizeof sa);
         sa.sa_sigaction = bg_handler;
         sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
@@ -159,18 +172,28 @@ int tsdb_sigbus_guard_install(void)
     return rc;
 }
 
-bool bg_installed(void) { return atomic_load(&bg_on); }
+bool bg_installed(void)
+{
+    struct sigaction now;
+    return atomic_load(&bg_on) && sigaction(SIGBUS, NULL, &now) == 0 && (now.sa_flags & SA_SIGINFO) &&
+           now.sa_sigaction == bg_handler;
+}
 bool bg_armed(void) { return bg_cur != NULL; }
 uint64_t bg_faults(void) { return atomic_load(&bg_nfaults); }
 
 void part_mark_fault(const part *p, const char *what)
 {
     part *w = (part *)p; /* the flags are atomic; the rest of the part is not touched */
+    /* bg_nfaults moves only after faulted is set: scrubd (fault_priority) reads the count, then looks for a faulted
+     * part; counted first, a scrub between the two stores took the count, found nothing and then slept through the
+     * hook's wake until the volume's next pass */
     if (atomic_exchange(&w->damaged, true))
-        return; /* marked before (and counted by whoever marked it, or by part_count_fault for an earlier fault) */
+        return; /* marked before (and counted by whoever marked it, or by part_count_fault for an earlier fault); no
+                 * new count either: scrubd would look through every held volume's parts again for nothing */
     /* whoever finds faulted set and fault_counted not yet counts it in the engine's st_broken_parts
      * (part_count_fault): this function has no engine to count in */
     atomic_store(&w->faulted, true);
+    atomic_fetch_add(&bg_nfaults, 1);
 #ifdef TSDB_TEST_HOOKS
     atomic_store(&bg_test_last_what, what);
 #endif
@@ -178,7 +201,12 @@ void part_mark_fault(const part *p, const char *what)
                     "file was truncated or failed under it): the call fails with TSDB_ERR_IO, the part is left out "
                     "of merges and retention drops, other parts and volumes go on; check the disk and restore the "
                     "part from a backup or snapshot (a restart reads it again)\n", what, p->name);
+    void (*hook)(void) = atomic_load(&bg_hook);
+    if (hook)
+        hook();
 }
+
+void bg_set_fault_hook(void (*fn)(void)) { atomic_store(&bg_hook, fn); }
 
 int bg_run(const part *p, const char *what, int (*fn)(void *), void *arg)
 {
@@ -199,12 +227,13 @@ int bg_run(const part *p, const char *what, int (*fn)(void *), void *arg)
         if (bg_test_mutant != BG_MUT_NOFP)
 #endif
             bg_fp_back(&f.fp);
-        atomic_fetch_add(&bg_nfaults, 1);
 #ifdef TSDB_TEST_HOOKS
-        if (bg_test_mutant == BG_MUT_NOMARK)
+        if (bg_test_mutant == BG_MUT_NOMARK) {
+            atomic_fetch_add(&bg_nfaults, 1);
             return TSDB_ERR_IO;
+        }
 #endif
-        part_mark_fault(p, what);
+        part_mark_fault(p, what); /* counts the fault in bg_nfaults */
         return TSDB_ERR_IO;
     }
     bg_cur = &f;

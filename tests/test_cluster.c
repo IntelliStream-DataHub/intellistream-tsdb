@@ -28831,6 +28831,138 @@ static void ys_isr_held(int L, uint64_t vj, int R1, uint32_t r1, uint32_t r2, co
  * Part B (3 replicas, min_isr = 3):
  *   - Flip a granule payload byte on follower R1 -> reports CL_HEALTH_DAMAGED, stays in ISR (nisr == 3), logs clearly,
  *     and exports tsdb_young_scrub_min_isr_held{volume="1"} == 1 (catches mutant youngleavebelow!). */
+/* busguard (cov-sigbus): a follower's part file truncated under its mapping, then read there (replica reads), raises
+ * SIGBUS in a guarded read: the read answers an error, the part is marked faulted, and the scrub daemon is woken and
+ * verifies that part first (scrubd.c fault_priority), so the replica reports CL_HEALTH_DAMAGED within seconds instead
+ * of at its next pass, an hour away here (TSDB_SCRUB_TEST interval_ms). The mutant youngnofaultwake leaves the
+ * fault to that next pass: it must fail here. Healing is off (heal_off=1) to see the report alone. */
+static void scen_youngfault(void)
+{
+    scenario("youngfault");
+#if defined(__SANITIZE_THREAD__)
+#define YF_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define YF_TSAN 1
+#endif
+#endif
+#ifdef YF_TSAN
+    /* tsdbd under ThreadSanitizer installs no SIGBUS handler (src/busguard.c): the follower dies of the fault */
+    printf("  skipped under ThreadSanitizer\n");
+    return;
+#endif
+    init_min_isr = 2;
+    /* under ASan the guard's handler must be allowed to stay (as test_busguard_server.sh and test_busguard.c do):
+     * otherwise tsdbd refuses the install and the follower dies of the fault */
+    static char yfenv[1024];
+    const char *ao = getenv("ASAN_OPTIONS");
+    snprintf(yfenv, sizeof yfenv,
+             "TSDB_SCRUB_TEST=interval_ms=3600000 ASAN_OPTIONS=%s%shandle_sigbus=0:allow_user_segv_handler=1",
+             ao && *ao ? ao : "", ao && *ao ? ":" : "");
+    /* start() splits penv at spaces: ASan also takes spaces between options, colons keep them one word */
+    for (char *c = strstr(yfenv, "ASAN_OPTIONS="); c && *c; c++)
+        if (*c == ' ')
+            *c = ':';
+    for (int i = 0; i < 3; i++) {
+        envs[i] = "heal_off=1";
+        penv[i] = yfenv;
+        start(i);
+    }
+    init_cluster(0, 600);
+    init_min_isr = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+
+    uint32_t vnum = 0;
+    int rc;
+    if ((rc = vol_add(0, "yf", 3, &vnum)) != 0 || vnum != 1)
+        die("youngfault: vol_add yf: %s num=%" PRIu32, cluster_strerror(rc), vnum);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "yf", i, 1, 0);
+    struct meta_volume v = {0};
+    if (!vol_rec(0, "yf", &v))
+        die("youngfault: no record of yf");
+    int L = server_of(v.leader);
+    int R1 = (L + 1) % 3;
+    tsdbc *c = client(L);
+    tsdb_sid id = rep_series(c, "yf.s0", "yf", 30000);
+    await_isr(L, "yf", 3, 15000, "yf 3/3 ISR");
+
+    /* a large insert (> 65536 rows) is a committed .part on every replica at once */
+    const size_t nbatch = 70000;
+    int64_t *ts = malloc(nbatch * sizeof *ts);
+    float *vals = malloc(nbatch * sizeof *vals);
+    if (!ts || !vals)
+        die("youngfault: malloc");
+    for (size_t k = 0; k < nbatch; k++) {
+        ts[k] = 100000 + (int64_t)k * 10;
+        vals[k] = (float)(k % 100) * 0.5f;
+    }
+    if ((rc = tsdbc_insert_series(c, id, ts, vals, nbatch)) != 0)
+        die("youngfault: large insert: %s", ers(rc));
+    free(ts);
+    free(vals);
+
+    char sdir[PATH_MAX + 80], vdir[PATH_MAX + 128], pname[128] = "", spath[PATH_MAX + 160], fpath[PATH_MAX + 256];
+    server_dir(R1, sdir, sizeof sdir);
+    snprintf(vdir, sizeof vdir, "%s/v1", sdir);
+    snprintf(spath, sizeof spath, "%s/SCRUB", vdir);
+    uint64_t t0 = now_ms();
+    while (!find_first_part(vdir, pname, sizeof pname)) {
+        if (now_ms() - t0 > 15000)
+            die("youngfault: follower %d never received a .part file in %s", R1, vdir);
+        usleep(50000);
+    }
+    /* the first pass (whether or not it saw the part) has ended once SCRUB names its start: the next is an hour away */
+    int passed = 0;
+    for (t0 = now_ms(); !passed && now_ms() - t0 < 15000; usleep(50000)) {
+        char buf[4096];
+        int fd = open(spath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (n <= 0)
+            continue;
+        buf[n] = '\0';
+        const char *lp = strstr(buf, "\nlast_pass_s ");
+        unsigned long long last = 0;
+        passed = lp && sscanf(lp, "\nlast_pass_s %llu", &last) == 1 && last > 0;
+    }
+    if (!passed)
+        die("youngfault: follower %d never finished a scrub pass (%s)", R1, spath);
+    if (vol_health_in_status(0, ids[R1], 1) == CL_HEALTH_DAMAGED)
+        die("youngfault: follower %d damaged before any fault", R1);
+
+    /* the truncation drops the file's pages: the next touch of the mapping raises SIGBUS */
+    snprintf(fpath, sizeof fpath, "%s/%s", vdir, pname);
+    if (truncate(fpath, 0) != 0)
+        die("youngfault: truncate %s: %s", fpath, strerror(errno));
+    tsdbc *cr1 = client(R1);
+    nrows = 0;
+    rc = tsdbc_query_raw(cr1, id, 0, INT64_MAX / 2, count_rows, NULL);
+    tsdbc_close(cr1);
+    if (rc == 0)
+        die("youngfault: a read on follower %d of its truncated part answered %d rows, no error (served elsewhere?)", R1,
+            nrows);
+    int saw_dmg = 0;
+    for (t0 = now_ms(); now_ms() - t0 < 10000; usleep(50000))
+        if (vol_health_in_status(0, ids[R1], 1) == CL_HEALTH_DAMAGED) {
+            saw_dmg = 1;
+            break;
+        }
+    if (!saw_dmg)
+        die("youngfault: follower %d did not report CL_HEALTH_DAMAGED within 10 s of the fault", R1);
+    if (!log_has(R1, "faulted under its mapping: scrubbing it now"))
+        die("youngfault: follower %d's scrub daemon did not say it took the faulted part first", R1);
+    /* the other members answer whole: the damage is R1's alone */
+    if (rows_of(c, id) != (int)nbatch)
+        die("youngfault: the leader lost rows");
+    tsdbc_close(c);
+}
+
 static void scen_youngscrub(void)
 {
     scenario("youngscrub");
@@ -50929,7 +51061,7 @@ int main(int argc, char **argv)
                {"ecwhole", scen_ecwhole},
                {"nodehold", scen_nodehold}, {"nodeout", scen_nodeout}, {"nodedrain", scen_nodedrain},
                {"nodereplace", scen_nodereplace}, {"nodedestroyed", scen_nodedestroyed}, {"posmove", scen_posmove},
-               {"youngscrub", scen_youngscrub}, {"scrubheal", scen_scrubheal},
+               {"youngscrub", scen_youngscrub}, {"youngfault", scen_youngfault}, {"scrubheal", scen_scrubheal},
                {"ecback", scen_ecback}, {"ecbackempty", scen_ecbackempty}, {"ecbackgc", scen_ecbackgc}, {"scrub", scen_scrub},
                {"scrubrepair", scen_scrubrepair}, {"disks", scen_disks}, {"twodisks", scen_twodisks}, {"placeclass", scen_placeclass},
                {"diskstall", scen_diskstall}, {"diskeio", scen_diskeio}, {"diskout", scen_diskout},

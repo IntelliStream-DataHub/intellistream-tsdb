@@ -416,6 +416,10 @@ int eng_scrub_step(eng *db, uint64_t budget, scrub_cursor *cursor, scrub_report 
          * first). Open: a scrub between part_mark_fault's two stores sees damaged without faulted and does not count
          * it as news; only the counter and the log line depend on that, the volume is reported damaged either way. */
         bool fault_news = atomic_load(&p->faulted) && !atomic_exchange(&p->fault_scrubbed, true);
+#ifdef TSDB_TEST_HOOKS
+        if (scrub_test_mutant == SCRUB_MUT_NOFAULTNEWS)
+            fault_news = false;
+#endif
         bool was_damaged = atomic_load_explicit(&p->damaged, memory_order_acquire) && !fault_news;
         part_mark_payload(db, p, "scrub");
         report->damaged = 1;
@@ -451,6 +455,11 @@ int eng_scrub_step(eng *db, uint64_t budget, scrub_cursor *cursor, scrub_report 
         }
     } else {
         report->parts_done = 1;
+        /* a faulted part that reads clean by pread (a transient read error) is done: scrubd's fault_priority must
+         * not pick it again, or it shadows a part that faults after it. A flag of its own, not fault_scrubbed: damage
+         * found on that part later is still news (newly_damaged, the counter and the log line) */
+        if (atomic_load(&p->faulted))
+            atomic_store(&p->fault_verified, true);
         if (was_priority) {
             cursor->priority[0] = '\0';
             cursor->priority_granule = 0;
@@ -466,4 +475,17 @@ int eng_scrub_step(eng *db, uint64_t budget, scrub_cursor *cursor, scrub_report 
 
     part_unref(p);
     return 0;
+}
+
+enum scrub_prio_outcome scrub_prio_done(bool restart, bool exact_clean, bool vol_damaged)
+{
+#ifdef TSDB_TEST_HOOKS
+    if (scrub_test_mutant == SCRUB_MUT_FAULTASRESTART)
+        restart = true;
+#endif
+    if (!restart)
+        return SCRUB_PRIO_NONE;
+    if (!exact_clean)
+        return SCRUB_PRIO_KEEP_DAMAGED;
+    return vol_damaged ? SCRUB_PRIO_NONE : SCRUB_PRIO_CLEAR;
 }

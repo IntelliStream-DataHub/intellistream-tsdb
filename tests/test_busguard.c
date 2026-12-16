@@ -18,8 +18,14 @@
  *              residency sample, the first to read the cut index (stats = 1, a tenant), 8 tsdb_series_stats (sscx_run): the part's series answer
  *              TSDB_ERR_IO, a series of day 2 only answers
  *
+ *   tomb     a delete's tombstone-only part cut to 0 bytes: the query answers as before (tombstones copied at the open)
+ *   midpage  one page in the middle of a large index fails, a page the index searches skip: a bucketed, a raw and an
+ *            LTTB query answer TSDB_ERR_IO (find_g reads the window's pages under its guard)
+ *
  * Mutants (--mutant): noguard (bg_run calls fn bare), leavearmed (the frame stays after a return), nomark (the jump
- * does not mark the part), nofp (the caller's floating-point modes are not put back after a jump).
+ * does not mark the part), nofp (the caller's floating-point modes are not put back after a jump), noadrerr (the
+ * handler jumps whatever the si_code), tombsinmap (tombstones left in the map), nowindow (find_g does not touch the
+ * window's pages).
  *
  * ./test_busguard [--mutant NAME] [DIR] */
 #include "internal.h"
@@ -38,6 +44,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -255,6 +264,55 @@ static void unit_chain(void *arg) /* the handler that was there before gets what
     _exit(5);
 }
 
+#ifdef __linux__
+static int queue_adraln(void *arg) /* a SIGBUS of another code (BUS_ADRALN) with an address inside the guarded part */
+{
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    si.si_signo = SIGBUS;
+    si.si_code = BUS_ADRALN; /* the kernel lets a thread queue a positive code to its own process */
+    si.si_addr = (void *)((const part *)arg)->map;
+    syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), SIGBUS, &si);
+    return 0;
+}
+
+static void unit_code(void *arg) /* only BUS_ADRERR jumps: another code in the range goes to the old handler */
+{
+    (void)arg;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = old_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, NULL);
+    if (tsdb_sigbus_guard_install() != 0)
+        _exit(3);
+    fake a = fake_part("unit-code");
+    if (bg_run(a.p, "unit", queue_adraln, (void *)a.p) == TSDB_ERR_IO)
+        _exit(4); /* jumped on a code that is not BUS_ADRERR */
+    _exit(5);
+}
+#endif
+
+static void unit_replaced(void *arg) /* a handler set after ours: a second install says so, never reinstalls */
+{
+    (void)arg;
+    if (tsdb_sigbus_guard_install() != 0 || tsdb_sigbus_guard_install() != 0 || !bg_installed())
+        _exit(3);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = old_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, NULL);
+    if (bg_installed())
+        _exit(4);
+    if (tsdb_sigbus_guard_install() != TSDB_ERR_INVALID)
+        _exit(5);
+    struct sigaction now;
+    _exit(sigaction(SIGBUS, NULL, &now) == 0 && now.sa_sigaction == old_handler ? 0 : 6);
+}
+
 static void test_unit(void)
 {
     int st = in_child(unit_guarded, NULL);
@@ -267,6 +325,14 @@ static void test_unit(void)
     CHECK(died_of_bus(st), "a fault outside the guarded mapping: status %#x, want SIGBUS", st);
     st = in_child(unit_sent, NULL);
     CHECK(died_of_bus(st), "a sent SIGBUS: status %#x, want SIGBUS", st);
+#ifdef __linux__
+    st = in_child(unit_code, NULL);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 43, "unit code: status %#x, want exit 43 (BUS_ADRALN chained to the old "
+          "handler; exit 4: the guard jumped on it)", st);
+#endif
+    st = in_child(unit_replaced, NULL);
+    CHECK(exited_ok(st), "unit replaced: status %#x (exit 4: still says installed; 5: install did not say replaced; 6: "
+          "it took SIGBUS back)", st);
     st = in_child(unit_chain, NULL);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 42, "chained: status %#x, want exit 42 from the old handler", st);
 }
@@ -564,6 +630,124 @@ static void engine_case(void *arg)
     eng_close(b);
 }
 
+/* tomb: a delete's tombstone-only part (no granule: nothing of it meets a guarded read) cut to 0 bytes under its
+ * mapping. Its tombstones are read by every query of the series, before anything else of the part: they are copied
+ * at the open (part_own_tombs), so the query answers as before the cut, the deleted rows still hidden. */
+static void tomb_case(void *arg)
+{
+    (void)arg;
+    if (tsdb_sigbus_guard_install() != 0)
+        _exit(3);
+    char d[PATH_MAX / 2 + 32];
+    snprintf(d, sizeof d, "%s/tomb", base);
+    eng *a = open_db(d, false, 0);
+    uint32_t s0 = 0;
+    CHECK(eng_series(a, "a.s0", TSDB_FLOAT32, &s0) == 0, "tomb: series");
+    CHECK(write_rows(a, s0, T1, 20000, 1) == 0 && mt_flush(a) == 0, "tomb: rows");
+    CHECK(eng_delete_range(a, s0, T1, T1 + 100 * 1000) == 0, "tomb: delete");
+    part *p = NULL;
+    pthread_mutex_lock(&a->lock);
+    for (size_t i = 0; i < a->nparts; i++)
+        if (a->parts[i]->ng == 0 && a->parts[i]->nt > 0)
+            p = a->parts[i];
+    pthread_mutex_unlock(&a->lock);
+    CHECK(p != NULL, "tomb: the delete made no tombstone-only part");
+    if (p) {
+        size_t n0 = 0, n = 0;
+        CHECK(count_rows(a, s0, T1, T2, &n0) == 0 && n0 == 20000 - 100, "tomb: %zu rows before the cut", n0);
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s", d, p->name);
+        CHECK(truncate(path, 0) == 0, "tomb: truncate");
+        int rc = count_rows(a, s0, T1, T2, &n);
+        CHECK(rc == 0 && n == n0, "tomb: after the cut rc %d rows %zu, want 0 and %zu", rc, n, n0);
+    }
+    CHECK(!bg_armed(), "BG ARMED after tomb");
+    eng_close(a);
+}
+
+static int bucket_count(eng *db, uint32_t sid, int64_t a, int64_t b)
+{
+    tsdb_group g = {TSDB_HOUR, 1, NULL};
+    bucketer bk;
+    int rc = bucketer_init(&bk, 0, &g);
+    tsdb_bucket *out = NULL;
+    size_t n = 0;
+    if (rc == 0)
+        rc = eng_query_group(db, sid, a, b, &bk, false, 0, &out, &n);
+    free(out);
+    return rc;
+}
+
+static size_t page_of(const part *p, uint32_t g, size_t pg)
+{
+    return (size_t)(p->ix.e + (size_t)g * p->ix.stride - p->map) / pg;
+}
+
+/* midpage: one page in the middle of a large index fails (a bad sector), one that the index searches of a query do
+ * not visit: the bucket, raw and LTTB reads of the entries between come after the search. The entries a query
+ * reads are touched under the search's guard (find_g), so each query answers TSDB_ERR_IO and the part is marked. */
+static void midpage_case(void *arg)
+{
+    (void)arg;
+    if (tsdb_sigbus_guard_install() != 0)
+        _exit(3);
+    char d[PATH_MAX / 2 + 32];
+    snprintf(d, sizeof d, "%s/midpage", base);
+    eng *a = open_db(d, false, 0);
+    uint32_t s0 = 0;
+    CHECK(eng_series(a, "a.s0", TSDB_FLOAT32, &s0) == 0, "midpage: series");
+    /* 800,000 rows 50 ms apart in one day: 3125 granules of 256, an index of about 16 pages of 4 KiB, where an eighth
+     * of the index (between the probes below and the bad granule) is two pages. Pages of 16 or 64 KiB (Apple
+     * silicon, some arm64 Linux) get as many times the rows, as many times closer, in the same 11 hours. */
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    size_t scale = pg > 4096 ? pg / 4096 : 1;
+    size_t mp_n = 800000 * scale;
+    int64_t *ts = malloc(mp_n * sizeof *ts);
+    float *v = malloc(mp_n * sizeof *v);
+    CHECK(ts && v, "midpage: malloc");
+    for (size_t i = 0; ts && v && i < mp_n; i++) {
+        ts[i] = T1 + (int64_t)i * 50 / (int64_t)scale;
+        v[i] = (float)(i % 1000);
+    }
+    CHECK(ts && v && eng_insert_series(a, TSDB_FLOAT32, s0, ts, v, mp_n) == 0 && mt_flush(a) == 0, "midpage: rows");
+    free(ts);
+    free(v);
+    part *p = NULL;
+    pthread_mutex_lock(&a->lock);
+    for (size_t i = 0; i < a->nparts; i++)
+        if (!p || a->parts[i]->ng > p->ng)
+            p = a->parts[i];
+    pthread_mutex_unlock(&a->lock);
+    CHECK(p && p->ng >= 256 && !p->icopy, "midpage: no part with a large index in the map");
+    if (!p || p->ng < 256 || p->icopy) {
+        eng_close(a);
+        return;
+    }
+    /* the binary searches visit the middle, the quarters, the eighths...: 3/8 lies between, on a page of its own */
+    uint32_t n = p->ng, g = n * 3 / 8;
+    size_t bad = page_of(p, g, pg);
+    uint32_t probes[] = {0, n / 8, n / 4, n / 2, n * 3 / 4, n - 1};
+    for (size_t i = 0; i < sizeof probes / sizeof probes[0]; i++)
+        CHECK(page_of(p, probes[i], pg) != bad, "midpage: granule %u of %u shares the bad page", probes[i], n);
+    char f[PATH_MAX];
+    snprintf(f, sizeof f, "%s/empty", d);
+    int fd = open(f, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    uint8_t *at = (uint8_t *)p->map + bad * pg;
+    CHECK(fd >= 0 && mmap(at, pg, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == (void *)at, "midpage: map the page");
+    size_t rows = 0;
+    int rc = bucket_count(a, s0, T1, T2);
+    CHECK(rc == TSDB_ERR_IO, "midpage: bucketed query rc %d, want TSDB_ERR_IO", rc);
+    CHECK(atomic_load(&p->damaged), "midpage: NOT MARKED after the bucketed query");
+    rc = count_rows(a, s0, T1, T2, &rows);
+    CHECK(rc == TSDB_ERR_IO, "midpage: raw query rc %d, want TSDB_ERR_IO", rc);
+    rc = eng_query_lttb(a, s0, T1, T2, 100, false, 0, count_fn, &rows);
+    CHECK(rc == TSDB_ERR_IO, "midpage: LTTB rc %d, want TSDB_ERR_IO", rc);
+    CHECK(!bg_armed(), "BG ARMED after midpage");
+    eng_close(a);
+    if (fd >= 0)
+        close(fd);
+}
+
 static void test_engine(int mode)
 {
     int st = in_child(engine_case, (void *)(intptr_t)mode);
@@ -581,6 +765,9 @@ int main(int argc, char **argv)
                          : !strcmp(m, "leavearmed") ? BG_MUT_LEAVEARMED
                          : !strcmp(m, "nomark")     ? BG_MUT_NOMARK
                          : !strcmp(m, "nofp")       ? BG_MUT_NOFP
+                         : !strcmp(m, "noadrerr")   ? BG_MUT_NOADRERR
+                         : !strcmp(m, "tombsinmap") ? BG_MUT_TOMBSINMAP
+                         : !strcmp(m, "nowindow")   ? BG_MUT_NOWINDOW
                                                     : -1;
         if (bg_test_mutant < 0) {
             fprintf(stderr, "unknown mutant %s\n", m);
@@ -617,6 +804,10 @@ int main(int argc, char **argv)
     test_engine(3);
     for (int m = 4; m <= 8; m++)
         test_engine(m);
+    int st = in_child(tomb_case, NULL);
+    CHECK(exited_ok(st), "tomb: status %#x%s", st, died_of_bus(st) ? " (GUARD MISSED: killed by SIGBUS)" : "");
+    st = in_child(midpage_case, NULL);
+    CHECK(exited_ok(st), "midpage: status %#x%s", st, died_of_bus(st) ? " (GUARD MISSED: killed by SIGBUS)" : "");
     if (!failures)
         rm_rf(base);
     printf("%s: %d failures\n", failures ? "FAIL" : "OK", failures);

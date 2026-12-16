@@ -490,6 +490,23 @@ static int find_g(void *arg) /* a leaf under a guard (busguard.h): it writes *gi
         return 0;
     }
     part_find(a->p, a->s, a->start, a->end, a->gi, a->gj);
+    /* The binary searches read a few pages of the index; the caller then reads every entry of [gi, gj) (bucket
+     * statistics, LTTB, TWA, raw cursors) and steps one past either end, unguarded. A page between that the searches
+     * skipped and that cannot be read (a bad sector, a page failing on NFS) would fault there and end the process, so
+     * one byte of each such page is read here, under this guard: about one load per 128 entries the query reads
+     * anyway. A page the kernel drops between this read and the caller's and cannot read again is not covered. */
+    bool touch = !a->p->icopy && *a->gi < *a->gj;
+#ifdef TSDB_TEST_HOOKS
+    touch &= bg_test_mutant != BG_MUT_NOWINDOW;
+#endif
+    if (touch) {
+        uint32_t lo = *a->gi ? *a->gi - 1 : 0, hi = *a->gj < ix->n ? *a->gj + 1 : ix->n;
+        const volatile uint8_t *b = ix->e + (size_t)lo * ix->stride;
+        const volatile uint8_t *e = ix->e + (size_t)hi * ix->stride + 7; /* gix_get loads 8 bytes */
+        for (; b < e; b += 4096)
+            (void)*b;
+        (void)*(e - 1);
+    }
     return 0;
 }
 

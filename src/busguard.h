@@ -35,19 +35,24 @@ int bg_run(const struct part *p, const char *what, int (*fn)(void *), void *arg)
 /* memcpy(dst, src, n) from p's mapping, guarded: 0 or TSDB_ERR_IO (dst then holds any bytes). */
 int bg_copy(const struct part *p, const char *what, void *dst, const void *src, size_t n);
 
-/* Faults caught since the start (all threads, all parts). */
+/* Parts first marked by a fault since the start (all threads; a repeat fault of a part already marked is not
+ * counted), each counted after its faulted flag is set (scrubd reads the count, then looks for the part). */
 uint64_t bg_faults(void);
 /* Whether this thread is inside a guarded call (tests: a guard must not stay armed after it returns). */
 bool bg_armed(void);
 /* Whether the handler is installed. */
 bool bg_installed(void);
 
+/* Called (no argument, any thread, possibly under engine locks: a leaf, it must take no engine lock) after a part is
+ * first marked by a fault, so a scrubber can verify it at once: tsdbd's scrubd (server/scrubd.c). NULL: none. */
+void bg_set_fault_hook(void (*fn)(void));
 /* Marks p damaged after a fault in its mapping: out of merges and retention drops, one log line; counted in the
  * engine's st_broken_parts by the next part_count_fault (part.c) that sees it. */
 void part_mark_fault(const struct part *p, const char *what);
 
 #ifdef TSDB_TEST_HOOKS
-enum { BG_MUT_NONE, BG_MUT_NOGUARD, BG_MUT_LEAVEARMED, BG_MUT_NOMARK, BG_MUT_NOFP };
+enum { BG_MUT_NONE, BG_MUT_NOGUARD, BG_MUT_LEAVEARMED, BG_MUT_NOMARK, BG_MUT_NOFP, BG_MUT_NOADRERR, BG_MUT_TOMBSINMAP,
+       BG_MUT_NOWINDOW };
 extern int bg_test_mutant;
 /* what (bg_run's word) the last part_mark_fault that marked a part named: which site met a fault first */
 extern _Atomic(const char *) bg_test_last_what;

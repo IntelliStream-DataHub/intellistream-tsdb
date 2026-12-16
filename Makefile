@@ -671,9 +671,9 @@ test-units-g:
 	./$(B)/test_tiers $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_tiers --list "tiersnosync nodbid samedev" -- ./$(B)/test_tiers --mutant @M@ @D@) # each planted bug must fail it
 	$(if $(filter Darwin,$(UNAME_S)),,OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_scrub $(SCRATCH)
-	$(MUT) --name test_scrub --list "youngskipgranule youngmmap" -- $(if $(filter Darwin,$(UNAME_S)),,env OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_scrub --mutant @M@ @D@ # each planted bug must fail it
+	$(MUT) --name test_scrub --list "youngskipgranule youngmmap youngnofaultnews youngfaultasrestart" -- $(if $(filter Darwin,$(UNAME_S)),,env OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_scrub --mutant @M@ @D@ # each planted bug must fail it
 	./$(B)/test_busguard $(SCRATCH)
-	$(if $(findstring -fsanitize=thread,$(CFLAGS)),,$(MUT) --name test_busguard --list "noguard leavearmed nomark nofp" -- ./$(B)/test_busguard --mutant @M@ @D@) # each planted bug must fail it (no guard under TSan)
+	$(if $(findstring -fsanitize=thread,$(CFLAGS)),,$(MUT) --name test_busguard --list "noguard leavearmed nomark nofp $(if $(filter Darwin,$(UNAME_S)),,noadrerr )tombsinmap nowindow" -- ./$(B)/test_busguard --mutant @M@ @D@) # each planted bug must fail it (no guard under TSan)
 	$(if $(filter Darwin,$(UNAME_S)),,OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_chunkscrub $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_chunkscrub --list "scrubskipcell scrubeioclean scrubrestart" -- $(if $(filter Darwin,$(UNAME_S)),,env OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_chunkscrub --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_chunkmove $(SCRATCH)
@@ -812,7 +812,7 @@ CLUSTER_SCEN_3 := ecbasic ecopendown ecslow ec16 ec8 ecgc ecdegraded unsettle re
     moveleader moverep0 moveraft movekill movecancel moveold ackdurable writerfail writerfailq diverged \
     writerdepose lease hungloop leasedown leasequorum hardslot repcheck rdma openfast
 CLUSTER_SCEN_4 := outtimer outback outguard outhold outopening outfailstop replfault pace downkeep downbudget holdkeep outmove ecout metrics progress full fullnonisr shipdown ecrebuild ecwhole \
-    nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
+    nodehold nodeout nodedrain nodereplace nodedestroyed posmove youngscrub youngfault scrubheal scrub scrubrepair ecback ecbackempty ecbackgc disks twodisks placeclass diskstall diskeio diskout \
     ecbackduring ecbackafterwhole logbackduring hddadd settings diskfill posbalance adopt salvage compat upgrade prepare preparequorum statever clock backup backup2 backupconv restore restorecopy restore2 restoreec salvagebackup storagegw clusterui iostat coordinator
 test-cluster-1 test-cluster-2 test-cluster-3 test-cluster-4: test-cluster-%: $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO) $(if $(filter Darwin,$(UNAME_S)),,$(B)/liboutagefs.so)
 	CRASHFS_SO=$(B)/libcrashfs.so OUTAGEFS_LIB=$(B)/liboutagefs.so TSDBD=$(TSDBD) $(if $(filter 4,$*),$(if $(filter 1,$(TSDB_TEST_HOOKS)),TSDBD_L2=$(or $(TSDBD_L2),$(B)/tsdbd-l2) ,),)TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) $(CLUSTER_SCEN_$*)
@@ -1316,7 +1316,7 @@ $(B)/creport.o: server/creport.c server/creport.h | $(B)
 $(B)/creport_drv.o: server/creport.c server/creport.h server/repld_int.h server/replwire.h server/cluster.h server/meta.h src/repl.h src/replfile.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -DCREPORT_DRV_ONLY -Isrc -c -o $@ $<
 # R12 (r12-young): per-node background scrub of cluster replicas' young .part and .ec files
-$(B)/scrubd.o: server/scrubd.c server/scrubd.h server/cluster.h server/creport.h server/cvol.h server/disks.h server/repld.h src/cvol.h src/scrub.h src/internal.h | $(B)
+$(B)/scrubd.o: server/scrubd.c server/scrubd.h server/cluster.h server/creport.h server/cvol.h server/disks.h server/repld.h src/cvol.h src/scrub.h src/busguard.h src/internal.h | $(B)
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 # P3 (p3-copy): per-node background backup copy worker
 $(B)/bkcopy.o: server/bkcopy.c server/bkcopy.h src/bkstore.h src/bkcut.h src/chunk.h src/ecpart.h src/compat.h src/internal.h | $(B)
@@ -2084,8 +2084,9 @@ $(B)/test_scrub: tests/test_scrub.c tests/outagefs_ctl.h tests/watchdog.h src/in
 
 .PHONY: scrub-mutants chunkscrub-mutants repair-mutants
 scrub-mutants: $(B)/test_scrub $(B)/test_cluster $(B)/tsdbd $(B)/tsdb $(B)/tsdbc-bench $(CRASHFS_SO)
-	$(MUT) --name test_scrub --list "youngskipgranule youngmmap" -- $(if $(filter Darwin,$(UNAME_S)),,env OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_scrub --mutant @M@ @D@
+	$(MUT) --name test_scrub --list "youngskipgranule youngmmap youngnofaultnews youngfaultasrestart" -- $(if $(filter Darwin,$(UNAME_S)),,env OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_scrub --mutant @M@ @D@
 	tests/expect_fail.sh "left ISR below min_isr" env TSDB_REPLD_MUTANT=youngleavebelow CRASHFS_SO=$(B)/libcrashfs.so TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) youngscrub
+	tests/expect_fail.sh "did not report CL_HEALTH_DAMAGED within 10 s of the fault" env TSDB_SCRUB_MUTANT=youngnofaultwake CRASHFS_SO=$(B)/libcrashfs.so TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb TSDBC_BENCH=$(B)/tsdbc-bench ./$(B)/test_cluster $(SCRATCH) youngfault
 
 # R12 (r12-chunk): per-store chunk scrubber, SCRUB cursor resume, outagefs EIO, pacing, local DOWN, and mutants
 $(B)/test_chunkscrub: tests/test_chunkscrub.c tests/outagefs_ctl.h tests/watchdog.h src/internal.h src/chunk.h src/chunk_priv.h src/chunkscrub.h $(LIB) $(CRASHFS_SO)

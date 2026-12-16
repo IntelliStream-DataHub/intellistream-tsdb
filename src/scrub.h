@@ -19,6 +19,8 @@ enum {
     SCRUB_MUT_NONE = 0,
     SCRUB_MUT_SKIPGRANULE, /* youngskipgranule: skips verifying the last granule of a .part */
     SCRUB_MUT_MMAP,        /* youngmmap: reads through p->map instead of pread */
+    SCRUB_MUT_NOFAULTNEWS, /* youngnofaultnews: a part a query's SIGBUS marked is not news to the scrub */
+    SCRUB_MUT_FAULTASRESTART, /* youngfaultasrestart: a fault's priority part is judged as a restart's re-scrub */
 };
 extern int scrub_test_mutant;
 
@@ -30,7 +32,8 @@ typedef struct scrub_cursor {
     uint32_t level;
     uint32_t next_granule;     /* 0: start at next part strictly > key; >0: resume this part at granule */
     bool started;              /* false: begin at first part of the list */
-    char priority[96];         /* non-empty: scrub this part name FIRST (restart re-scrub of a DAMAGED replica) */
+    char priority[96];         /* non-empty: scrub this part name FIRST (restart re-scrub of a DAMAGED replica, or a
+                                * part a SIGBUS marked: scrubd.c fault_priority) */
     uint32_t priority_granule; /* resume granule within priority part */
 } scrub_cursor;
 
@@ -63,5 +66,13 @@ int part_scrub_pread(const part *p, uint32_t g_start, uint64_t bytes_budget, uin
  * db->parts (e.g. merged away before restart re-scrub), returns 0 with report->skipped = true and report->part_name
  * set to that vanished name, clearing cursor->priority so the caller keeps the replica DAMAGED. */
 int eng_scrub_step(struct eng *db, uint64_t budget, scrub_cursor *cursor, scrub_report *report);
+
+/* What a finished priority part means for the volume (scrubd.c), when the step reported no damage. Only a restart's
+ * re-scrub (`restart`: the part SCRUB named as damaged before the restart) decides the volume's state: verified clean
+ * in full and nothing else damaged clears it, gone before it was verified keeps it DAMAGED (its bad values may have
+ * been merged on). A part a SIGBUS marked (fault_priority) that a drop, merge or settle apply retired before the scrub
+ * reached it says nothing about the volume: retired, it holds no rows any read can reach. */
+enum scrub_prio_outcome { SCRUB_PRIO_NONE = 0, SCRUB_PRIO_CLEAR, SCRUB_PRIO_KEEP_DAMAGED };
+enum scrub_prio_outcome scrub_prio_done(bool restart, bool exact_clean, bool vol_damaged);
 
 #endif /* TSDB_SCRUB_H */

@@ -485,6 +485,10 @@ int part_open_ec_at(int dirfd, const char *file, const char *name, bool cluster_
     if ((hashes && src_hash(p->map, HL, ib, ilen, tlen, p->map + roff - FL) != f.index_hash) || f.min_ts > f.max_ts ||
         !tombs_parse(ib + ilen, tlen, &p->t, &p->nt) || gix_parse(ib, ilen, f.ngranules, &p->ix) != 0)
         goto fail;
+    if (part_own_tombs(p, p->t) != 0) { /* out of the map, as part_open does (part.c) */
+        rc = TSDB_ERR_NOMEM;
+        goto fail;
+    }
     p->ng = f.ngranules;
     p->index_off = f.index_off; /* the object's: granule offsets (GF_OFF) are offsets into it */
     p->index_len = f.index_len;
@@ -529,6 +533,8 @@ int part_open_ec_at(int dirfd, const char *file, const char *name, bool cluster_
 fail:
     munmap((void *)p->map, p->map_len);
     free(p->icopy);
+    if (p->t_owned)
+        free((void *)p->t);
     free(p);
     ec_record_free(&e->rec);
     free(e);

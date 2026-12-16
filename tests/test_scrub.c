@@ -3,10 +3,11 @@
  * Unit, fault-injection (outagefs EIO), and concurrency tests for young-part and .ec scrub
  * (src/scrub.[ch], src/part.c part_scrub_pread; R12, r12-young).
  *
- * Usage: test_scrub [--mutant youngskipgranule|youngmmap] [SCRATCH]
+ * Usage: test_scrub [--mutant youngskipgranule|youngmmap|youngnofaultnews|youngfaultasrestart] [SCRATCH]
  */
 #define _GNU_SOURCE
 #include "internal.h"
+#include "busguard.h"
 #include "ecpart.h"
 #include "scrub.h"
 #include "settle.h"
@@ -450,6 +451,123 @@ static void test_eio_no_sigbus(void)
     printf("  eio_no_sigbus: ok\n");
 }
 
+/* A part a query's SIGBUS marked (part_mark_fault: damaged and faulted, busguard.h) is already damaged when the scrub
+ * meets it, yet the volume has not been told: the scrub's first report of it must be news (newly_damaged, which
+ * scrubd turns into CL_HEALTH_DAMAGED and cheal into a rebuild), and only the first (mutant youngnofaultnews). */
+static uint32_t pass_newly(eng *db)
+{
+    scrub_cursor cur = {0};
+    scrub_report rep;
+    uint32_t newly = 0;
+    for (int guard = 0; guard < 100000; guard++) {
+        int rc = eng_scrub_step(db, 0, &cur, &rep);
+        CHECK(rc == 0, "fault news: eng_scrub_step returned %d", rc);
+        if (rc != 0)
+            break;
+        if (rep.damaged && rep.newly_damaged)
+            newly++;
+        if (rep.pass_done)
+            break;
+    }
+    return newly;
+}
+
+static void test_fault_news(void)
+{
+    char dir[PATH_MAX - 128];
+    mk_fresh("faultnews", dir, sizeof dir);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.granule_rows = 64;
+    o.merge_threads = 0;
+    o.fsync = 0;
+    eng *db = NULL;
+    CHECK(eng_open(dir, &o, &db) == 0, "eng_open faultnews");
+    uint32_t s0 = 0;
+    CHECK(eng_series(db, "fn.s", TSDB_FLOAT32, &s0) == 0, "faultnews series");
+    CHECK(write_batch(db, s0, 1000, 4096, 1.0f) == 0 && mt_flush(db) == 0, "faultnews flush");
+
+    pthread_mutex_lock(&db->lock);
+    part *p = db->nparts ? db->parts[0] : NULL;
+    if (p)
+        part_ref(p);
+    pthread_mutex_unlock(&db->lock);
+    CHECK(p != NULL, "faultnews part present");
+    if (!p) {
+        eng_close(db);
+        return;
+    }
+    char fpath[PATH_MAX];
+    snprintf(fpath, sizeof fpath, "%s/%s", dir, p->name);
+    CHECK(truncate(fpath, 0) == 0, "faultnews truncate");
+    uint64_t f0 = bg_faults();
+    part_mark_fault(p, "query"); /* what a query's guarded read does when the page is gone */
+    CHECK(atomic_load(&p->damaged) && atomic_load(&p->faulted), "faultnews: marked by the fault");
+    /* counted by the mark, after faulted is set: scrubd reads the count, then looks for the faulted part */
+    CHECK(bg_faults() == f0 + 1, "faultnews: the mark counted %llu faults (want 1)",
+          (unsigned long long)(bg_faults() - f0));
+    /* a second fault of the marked part (another read of it) is no new fault: counted, scrubd would look through every
+     * held volume's parts again for nothing */
+    part_mark_fault(p, "query");
+    CHECK(bg_faults() == f0 + 1, "faultnews: a repeat fault of the marked part counted %llu faults (want 1)",
+          (unsigned long long)(bg_faults() - f0));
+
+    uint32_t first = pass_newly(db), second = pass_newly(db);
+    CHECK(first == 1, "faultnews: first pass reported %u parts as news (want 1: the fault is news to the scrub)", first);
+    CHECK(second == 0, "faultnews: second pass reported %u parts as news (want 0)", second);
+    CHECK(atomic_load(&p->fault_scrubbed), "faultnews: fault_scrubbed set");
+    part_unref(p);
+    CHECK(eng_close(db) == 0, "close faultnews db");
+
+    /* a fault that was transient (the part reads clean by pread) is done once scrubbed: fault_verified set (and
+     * fault_scrubbed left unset, so damage found later is still news), or scrubd's fault_priority picks the part
+     * again at every later fault and never reaches the next faulted one */
+    mk_fresh("faultclean", dir, sizeof dir);
+    db = NULL;
+    CHECK(eng_open(dir, &o, &db) == 0, "eng_open faultclean");
+    CHECK(db && eng_series(db, "fn.s", TSDB_FLOAT32, &s0) == 0, "faultclean series");
+    CHECK(db && write_batch(db, s0, 1000, 4096, 1.0f) == 0 && mt_flush(db) == 0, "faultclean flush");
+    p = NULL;
+    if (db) {
+        pthread_mutex_lock(&db->lock);
+        p = db->nparts ? db->parts[0] : NULL;
+        if (p)
+            part_ref(p);
+        pthread_mutex_unlock(&db->lock);
+    }
+    CHECK(p != NULL, "faultclean part present");
+    if (p) {
+        part_mark_fault(p, "query");
+        uint32_t newly = pass_newly(db);
+        CHECK(newly == 0, "faultclean: an intact part reported as news %u times", newly);
+        CHECK(atomic_load(&p->fault_verified), "faultclean: fault_verified not set after a clean scrub");
+        /* damage found later on that part is still news: the clean scrub did not use up the fault's report */
+        char fpath[PATH_MAX];
+        snprintf(fpath, sizeof fpath, "%s/%s", dir, p->name);
+        CHECK(truncate(fpath, 0) == 0, "faultclean truncate");
+        newly = pass_newly(db);
+        CHECK(newly == 1, "faultclean: damage found after a clean scrub of the faulted part reported as news %u times "
+                          "(want 1)", newly);
+        part_unref(p);
+    }
+    if (db)
+        CHECK(eng_close(db) == 0, "close faultclean db");
+    printf("  fault_news: ok\n");
+
+    /* what a finished priority part means (scrubd.c): only a restart's re-scrub decides the volume's state; a fault's
+     * priority part that a drop, merge or settle apply retired before its scrub decides nothing (mutant
+     * youngfaultasrestart: it kept a healthy volume DAMAGED) */
+    CHECK(scrub_prio_done(false, false, false) == SCRUB_PRIO_NONE,
+          "prio: a fault's part retired before its scrub changed the volume's state");
+    CHECK(scrub_prio_done(false, true, false) == SCRUB_PRIO_NONE, "prio: a fault's clean part changed the volume's state");
+    CHECK(scrub_prio_done(false, false, true) == SCRUB_PRIO_NONE, "prio: a fault's part changed a damaged volume");
+    CHECK(scrub_prio_done(true, true, false) == SCRUB_PRIO_CLEAR, "prio: a restart's clean re-scrub did not clear");
+    CHECK(scrub_prio_done(true, true, true) == SCRUB_PRIO_NONE, "prio: a restart's re-scrub cleared another damage");
+    CHECK(scrub_prio_done(true, false, false) == SCRUB_PRIO_KEEP_DAMAGED,
+          "prio: a restart's part gone before its re-scrub did not keep the volume DAMAGED");
+    printf("  prio_done: ok\n");
+}
+
 /* Case 5: concurrent inserts, merges, and drops while scrubbing (verified under ASan+UBSan and TSan). */
 struct conc_ctx {
     eng *db;
@@ -564,7 +682,7 @@ int main(int argc, char **argv)
         else if (argv[i][0] != '-')
             dir_arg = argv[i];
         else {
-            fprintf(stderr, "usage: test_scrub [--mutant youngskipgranule|youngmmap] [SCRATCH]\n");
+            fprintf(stderr, "usage: test_scrub [--mutant youngskipgranule|youngmmap|youngnofaultnews|youngfaultasrestart] [SCRATCH]\n");
             return 2;
         }
     }
@@ -605,6 +723,10 @@ int main(int argc, char **argv)
             scrub_test_mutant = SCRUB_MUT_SKIPGRANULE;
         else if (strcmp(mut, "youngmmap") == 0)
             scrub_test_mutant = SCRUB_MUT_MMAP;
+        else if (strcmp(mut, "youngnofaultnews") == 0)
+            scrub_test_mutant = SCRUB_MUT_NOFAULTNEWS;
+        else if (strcmp(mut, "youngfaultasrestart") == 0)
+            scrub_test_mutant = SCRUB_MUT_FAULTASRESTART;
         else {
             fprintf(stderr, "test_scrub: unknown mutant %s\n", mut);
             return 2;
@@ -621,6 +743,7 @@ int main(int argc, char **argv)
     test_parts_and_flips();
     test_ec_scrub();
     test_eio_no_sigbus();
+    test_fault_news();
     test_concurrent_scrub();
 
     rm_rf(scratch_base);
