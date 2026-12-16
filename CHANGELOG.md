@@ -19,6 +19,11 @@ disk format and the wire protocol.
   floor. A `CLOCK` with both slots damaged fails the open (remove it only if the clock was never set back).
   Followers and read-only opens take the floor without the 10 s lead (their cutoffs match the writer's), and a
   floor stored under a `clock_ms` test clock is not taken by an open on the wall clock, nor the other way round.
+  A writer never hands out a "now" that `CLOCK` does not hold yet: after a clock step forward or during a slow flusher
+  round "now" waits for the next store (rows expire a little later), and a failed store of `CLOCK` (ENOSPC on a full
+  copy-on-write pool) is logged and retried, never fail-stop. Not covered yet: a cluster failover (the new leader's
+  "now" can be up to a second plus the clock skew behind) and a restore from backup (no `CLOCK` in a backup). A clock
+  once set far ahead keeps "now" there; to undo it, stop the server and remove `CLOCK` in every volume directory.
 
 ## [0.12.1] - 2026-12-15
 

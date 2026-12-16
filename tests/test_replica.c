@@ -1574,6 +1574,13 @@ static int clock_newest(const char *dir, int64_t *floor, uint64_t *flags)
     return found;
 }
 
+/* eng_close's graveyard purge reads the clock after wal_close (eckeep_purge_entry, a GY_SETTLED entry): with the
+ * replica's state gone that is this host's clock, raised into clock_floor; CLOCK must still get the log time */
+static void clock_read_hook(eng *db)
+{
+    (void)eng_now_ms(db);
+}
+
 static void case_clock(void)
 {
     char dir[PATH_MAX];
@@ -1620,6 +1627,18 @@ static void case_clock(void)
     model_at(&l, n4->last, &m);
     memset(m.has[1], 0, sizeof m.has[1]);
     CHECK(same_as(db, &m, "H: s1 expired, s0 not"));
+    {
+        /* an hour of log time past the last store: the flusher's tick stores the leader's now exactly, as log time and
+         * without a lead (a lead would put this replica's cutoffs ahead of its leader's after a crash) */
+        int64_t cf = 0;
+        uint64_t cfl = 0;
+        for (int i = 0; i < 5000 && (clock_newest(dir, &cf, &cfl) != 0 || cf < T0 + 3600000); i++)
+            usleep(1000);
+        CHECK_EQ(clock_newest(dir, &cf, &cfl), 0);
+        CHECK_EQ(cf, T0 + 3600000);
+        CHECK(cfl & 1u /* CLK_F_LOG */);
+        CHECK(!(cfl & 2u /* CLK_F_LEAD */));
+    }
     /* a NOW less than half CLOCK's lead past the last: no tick stores it, the clean close must */
     lrec *n5 = m_now(&l, T0 + 3601000);
     CHECK_EQ(feed(db, &l, (size_t)(n4 - l.r) + 1, l.n), 0);
@@ -1628,7 +1647,9 @@ static void case_clock(void)
     CHECK_EQ(eng_now_ms(db), T0 + 3601000);
     /* a part written by a flush carries the leader's time, and a restart starts the clock from it */
     CHECK_EQ(mt_flush(db), 0);
+    eng_test_close_hook = clock_read_hook; /* the clock read after wal_close, as an eckeep purge entry does */
     CHECK_EQ(eng_close(db), 0);
+    eng_test_close_hook = NULL;
     {
         /* the close runs after wal_close freed the replica's state: its CLOCK slot must still say log time (else the
          * next replica open discards it) and hold the leader's now, not the wall clock read after the free */

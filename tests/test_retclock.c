@@ -16,9 +16,14 @@
  *    the close returned, 3 rows.
  *  - damage: one bad slot is a torn store (the open goes on); both bad, or a slot of another version, fail the open.
  *  - no file (a database an older binary made): the open makes it.
+ *  - jump: the clock jumps two days ahead while the flusher stores nothing (a slow round): a writer's now waits for
+ *    CLOCK (the clamp), so after a crash no row a query hid comes back.
+ *  - headroom: the flusher stores the next lead once the clock is within half a lead of CLOCK, not once it reached it.
+ *  - storefail: CLOCK stores fail (ENOSPC): the volume is not stopped, now waits for CLOCK, then moves on.
+ *  - crash loop: restarts 6 s apart; CLOCK stays within the lead of the clock (the lead is never put on the floor).
  *
  *   ./build/test_retclock [scratch dir]
- *   ./build/test_retclock --mutant noload|nosync|lower [scratch dir]    must fail
+ *   ./build/test_retclock --mutant noload|nosync|lower|noclamp|leadonfloor|noheadroom|fatal [scratch dir]    must fail
  */
 #define _GNU_SOURCE
 #include "internal.h"
@@ -392,6 +397,8 @@ static int run_child(const char *kind, const char *dir, const char *ack, bool sh
 static void child(const char *kind, const char *dir, const char *ack)
 {
     tsdb *db;
+    if (strcmp(kind, "jump") == 0)
+        ret_clock_clamp_test = 1; /* the wall clock's rule, on the test clock */
     if (strcmp(kind, "power") == 0) { /* the prepared database, opened at T2: CLOCK made, stored, stored at close */
         g_flush_ms = 20;
         atomic_store(&g_now, T2);
@@ -401,8 +408,8 @@ static void child(const char *kind, const char *dir, const char *ack)
             exit(4);
         goto power;
     }
-    if (strcmp(kind, "reopen") == 0) { /* opened at T2 (the open's own tick ran) and killed without a close */
-        atomic_store(&g_now, T2);
+    if (strcmp(kind, "reopen") == 0) { /* opened at RETCLOCK_NOW (the open's own tick ran), killed without a close */
+        atomic_store(&g_now, getenv("RETCLOCK_NOW") ? strtoll(getenv("RETCLOCK_NOW"), NULL, 10) : T2);
         if (open_db(dir, false, &db) != 0)
             exit(2);
         _exit(visible(db) == 3 ? 0 : 4);
@@ -418,6 +425,16 @@ static void child(const char *kind, const char *dir, const char *ack)
         char p[PATH_MAX + 64];
         snprintf(p, sizeof p, "%s/CLOCK", dir);
         exit(unlink(p) == 0 ? 0 : 7);
+    }
+    if (strcmp(kind, "jump") == 0) { /* a flusher that stores nothing, the clock two days ahead, a query, a crash */
+        atomic_store(&ret_clock_test_hold, 1);
+        atomic_store(&g_now, T2);
+        FILE *f = fopen(ack, "w");
+        if (!f)
+            exit(8);
+        fprintf(f, "%ld\n", visible(db));
+        fclose(f);
+        _exit(0);
     }
     atomic_store(&g_now, T2);
     if (strcmp(kind, "idle") == 0) { /* no query reads T2: the flusher must read the clock itself, then killed */
@@ -501,16 +518,110 @@ static void test_crashloop(void)
     CHECK(run_child("tick", dir, ack, false, -1, 0) == 0);
     CHECK(clock_file(dir) <= T2 + LEAD);
     for (int i = 0; i < 5; i++) {
+        /* each restart 6 s later, past half the lead: its open stores; the lead goes on the clock, never on the
+         * floor loaded from CLOCK (which is the last lead): that would add a lead per crash */
+        int64_t t = T2 + (i + 1) * 6000;
+        char v[32];
+        snprintf(v, sizeof v, "%lld", (long long)t);
+        setenv("RETCLOCK_NOW", v, 1);
         CHECK(run_child("reopen", dir, ack, false, -1, 0) == 0);
         int64_t f = clock_file(dir);
-        CHECK(f >= T2 && f <= T2 + LEAD && "a crash and restart at the same clock adds no lead on the stored one");
+        CHECK(f >= t && f <= t + LEAD && "a crash and restart adds no lead on the stored one");
     }
+    unsetenv("RETCLOCK_NOW");
     atomic_store(&g_now, T0);
     tsdb *db;
     CHECK(open_db(dir, false, &db) == 0);
     CHECK(visible(db) == 3);
     CHECK(tsdb_close(db) == 0);
     printf("  crash loop: CLOCK stays within the lead of the clock\n");
+}
+
+/* The clock jumps ahead while the flusher stores nothing (a round slower than half the lead: a big flush, slow NFS).
+ * Without the clamp a query hands out the new now, hides rows with it, and a crash before the next store brings them
+ * back: CLOCK never held that now. With it the now waits for CLOCK and the rows stay visible until it is stored. */
+static void test_jump(void)
+{
+    char dir[PATH_MAX + 32], ack[PATH_MAX + 32];
+    fresh("jump", dir, sizeof dir);
+    snprintf(ack, sizeof ack, "%s/retclock-jump.ack", S);
+    unlink(ack);
+    CHECK(run_child("jump", dir, ack, false, -1, 0) == 0);
+    long before = -1;
+    FILE *f = fopen(ack, "r");
+    if (f) {
+        if (fscanf(f, "%ld", &before) != 1)
+            before = -1;
+        fclose(f);
+    }
+    CHECK(before == 5 && "a writer's now waits for CLOCK while the flusher stores nothing");
+    atomic_store(&g_now, T0);
+    tsdb *db;
+    CHECK(open_db(dir, false, &db) == 0);
+    long after = visible(db);
+    CHECK(before >= 0 && after <= before && "rows a query hid before a crash stay hidden although no store followed");
+    CHECK(tsdb_close(db) == 0);
+    atomic_store(&g_now, T1);
+    printf("  a clock jump with the flusher held: now waits for CLOCK, nothing hidden comes back\n");
+}
+
+/* The flusher stores the next lead once the clock comes within half a lead of CLOCK: until then every now is
+ * covered by what CLOCK holds. A tick that waited until the clock reached CLOCK would leave a window each lead. */
+static void test_headroom(void)
+{
+    char dir[PATH_MAX + 32];
+    fresh("headroom", dir, sizeof dir);
+    g_flush_ms = 20;
+    atomic_store(&g_now, T1);
+    tsdb *db;
+    CHECK(open_db(dir, false, &db) == 0);
+    CHECK(clock_file(dir) == T1 + LEAD && "the open stores the lead at once");
+    int64_t t = T1 + LEAD / 2 + 1;
+    atomic_store(&g_now, t);
+    for (int i = 0; i < 5000 && clock_file(dir) < t + LEAD; i++)
+        usleep(1000);
+    CHECK(clock_file(dir) >= t + LEAD && "the next lead is stored within half a lead of CLOCK");
+    CHECK(tsdb_close(db) == 0);
+    g_flush_ms = 0;
+    atomic_store(&g_now, T1);
+    printf("  the flusher stores the next lead with half a lead of room left\n");
+}
+
+/* A CLOCK store that fails (a full copy-on-write pool: an overwrite in place needs space) does not stop the volume:
+ * now waits at what CLOCK holds, queries and writes go on, and once a store succeeds now moves again. */
+static void test_storefail(void)
+{
+    char dir[PATH_MAX + 32];
+    fresh("storefail", dir, sizeof dir);
+    g_flush_ms = 20;
+    ret_clock_clamp_test = 1;
+    atomic_store(&g_now, T1);
+    tsdb *db;
+    CHECK(open_db(dir, false, &db) == 0);
+    CHECK(fill(db) == 0);
+    CHECK(visible(db) == 5);
+    int f0 = atomic_load(&ret_clock_test_failed);
+    atomic_store(&ret_clock_test_fail, 1);
+    atomic_store(&g_now, T2);
+    for (int i = 0; i < 5000 && atomic_load(&ret_clock_test_failed) == f0; i++)
+        usleep(1000);
+    CHECK(atomic_load(&ret_clock_test_failed) > f0 && "the flusher tried to store CLOCK");
+    char msg[256] = "";
+    CHECK(tsdb_failed(db, msg, sizeof msg) == 0 && "a failed CLOCK store does not stop the volume");
+    CHECK(visible(db) == 5 && "now waits at what CLOCK holds while its stores fail");
+    atomic_store(&ret_clock_test_fail, 0);
+    for (int i = 0; i < 5000 && clock_file(dir) < T2; i++)
+        usleep(1000);
+    CHECK(clock_file(dir) >= T2 && "a later store succeeds");
+    /* the file holds T2 before the store publishes clk_durable (after its fdatasync): wait for that, bounded */
+    for (int i = 0; i < 5000 && visible(db) != 3; i++)
+        usleep(1000);
+    CHECK(visible(db) == 3 && "now moves on once CLOCK holds it");
+    CHECK(tsdb_close(db) == 0);
+    ret_clock_clamp_test = 0;
+    g_flush_ms = 0;
+    atomic_store(&g_now, T1);
+    printf("  a failed CLOCK store: now waits, the volume goes on\n");
 }
 
 static void test_power(void)
@@ -623,14 +734,26 @@ static void test_lines(void)
     printf("  a follower takes the writer's now; a test clock and the wall clock keep to their own time lines\n");
 }
 
+static int mutant_of(const char *m)
+{
+    static const struct {
+        const char *name;
+        int mut;
+    } t[] = {{"noload", MUT_CLOCK_NOLOAD},   {"nosync", MUT_CLOCK_NOSYNC},           {"lower", MUT_CLOCK_LOWER},
+             {"noclamp", MUT_CLOCK_NOCLAMP}, {"leadonfloor", MUT_CLOCK_LEADONFLOOR}, {"noheadroom", MUT_CLOCK_NOHEADROOM},
+             {"fatal", MUT_CLOCK_FATAL}};
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
+        if (strcmp(m, t[i].name) == 0)
+            return t[i].mut;
+    return MUT_NONE;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 5 && strcmp(argv[1], "--child") == 0) {
         const char *m = getenv("TSDB_RETCLOCK_MUTANT");
         if (m)
-            eng_test_mutant = strcmp(m, "noload") == 0   ? MUT_CLOCK_NOLOAD
-                              : strcmp(m, "nosync") == 0 ? MUT_CLOCK_NOSYNC
-                                                         : MUT_CLOCK_LOWER;
+            eng_test_mutant = mutant_of(m);
         child(argv[2], argv[3], argv[4]);
         return 1;
     }
@@ -650,10 +773,7 @@ int main(int argc, char **argv)
     char *slash = strrchr(SELF, '/');
     snprintf(SHIM, sizeof SHIM, "%.*s/libcrashfs.so", slash ? (int)(slash - SELF) : 1, slash ? SELF : ".");
     if (mutant) {
-        eng_test_mutant = strcmp(mutant, "noload") == 0   ? MUT_CLOCK_NOLOAD
-                          : strcmp(mutant, "nosync") == 0 ? MUT_CLOCK_NOSYNC
-                          : strcmp(mutant, "lower") == 0  ? MUT_CLOCK_LOWER
-                                                          : MUT_NONE;
+        eng_test_mutant = mutant_of(mutant);
         if (eng_test_mutant == MUT_NONE) {
             fprintf(stderr, "unknown mutant %s\n", mutant);
             return 2;
@@ -666,6 +786,9 @@ int main(int argc, char **argv)
     test_idle();
     test_lines();
     test_crashloop();
+    test_jump();
+    test_headroom();
+    test_storefail();
     test_power();
     if (failures == 0)
         sh("rm -rf '%s'", S);

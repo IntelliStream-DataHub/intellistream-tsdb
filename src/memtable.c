@@ -3245,8 +3245,7 @@ void *flusher_main(void *arg)
             leader_now_marker(db); /* refused or failed: no marker (a failed sync failed the engine) */
         if (rc == 0)
             graveyard_purge(db, false);
-        if (rc == 0)
-            rc = ret_clock_tick(db); /* CLOCK ahead of every now handed out (retention.c) */
+        (void)ret_clock_tick(db); /* CLOCK ahead of the clock; a failed store is logged, now waits for it (retention.c) */
         pthread_mutex_lock(&db->buf_lock);
         if (rc && !db->bg_error && rc != TSDB_ERR_INDETERMINATE) /* a deposed leader refuses writes on its own */
             db->bg_error = rc;

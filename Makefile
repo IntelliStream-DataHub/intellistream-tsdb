@@ -552,6 +552,10 @@ test: $(TEST_BINS)
 	./$(B)/test_retclock $(SCRATCH)
 	$(MUT) --name test_retclock --rc 1 --grep 'stay hidden with the clock set back' --list "noload" -- ./$(B)/test_retclock --mutant @M@ @D@ # the floor not read at open
 	$(MUT) --name test_retclock --rc 1 --grep 'clean close stores exactly' --list "lower" -- ./$(B)/test_retclock --mutant @M@ @D@ # a save below a floor already used
+	$(MUT) --name test_retclock --rc 1 --grep 'stay hidden although no store followed' --list "noclamp" -- ./$(B)/test_retclock --mutant @M@ @D@ # a writer's now past what CLOCK holds
+	$(MUT) --name test_retclock --rc 1 --grep 'adds no lead on the stored one' --list "leadonfloor" -- ./$(B)/test_retclock --mutant @M@ @D@ # the lead put on the floor: one more per crash
+	$(MUT) --name test_retclock --rc 1 --grep 'within half a lead of CLOCK' --list "noheadroom" -- ./$(B)/test_retclock --mutant @M@ @D@ # the next lead stored only once the clock reached CLOCK
+	$(MUT) --name test_retclock --rc 1 --grep 'does not stop the volume' --list "fatal" -- ./$(B)/test_retclock --mutant @M@ @D@ # a failed store fail-stops a volume that only reads
 	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_retclock --rc 1 --grep 'survives a power loss right after it' --list "nosync" -- ./$(B)/test_retclock --mutant @M@ @D@) # only a power loss (crashfs: Linux) sees a store never synced
 	TSDBD=$(TSDBD) ./$(B)/test_diverge $(SCRATCH)
 	$(MUT) --name test_diverge --list "nocorrupt seed0 nocut notailconfirm readerrend" -- ./$(B)/test_diverge --case damage --mutant @M@ @D@ # each planted bug must fail it

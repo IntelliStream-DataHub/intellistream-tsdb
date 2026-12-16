@@ -1453,6 +1453,8 @@ int eng_retire(eng *db, pthread_mutex_t *mu, char ***kept, size_t *nkept, size_t
     return eng_close(db);
 }
 
+void (*eng_test_close_hook)(eng *db);
+
 int eng_close(eng *db)
 {
     if (!db)
@@ -1511,6 +1513,8 @@ int eng_close(eng *db)
     db->ntails = 0;
     if (db->dirfd >= 0 && !db->opt.read_only && !db->retiring)
         graveyard_purge(db, false); /* the rest is collected at the next open */
+    if (eng_test_close_hook)
+        eng_test_close_hook(db);
     free(db->graveyard);
 
     for (size_t i = 0; i < db->nparts; i++)
@@ -1522,7 +1526,9 @@ int eng_close(eng *db)
     if (db->states.file)
         series_close(&db->states);
     if (db->ret_fd != -2 && !db->opt.read_only && !db->retiring && rc == 0)
-        rc = ret_clock_close(db, clk_log_now); /* every reader of the clock is joined: CLOCK gets the newest now */
+        (void)ret_clock_close(db, clk_log_now); /* every reader of the clock is joined: CLOCK gets the newest now (a
+                                                 * failure loses nothing for the next writer: its now never passed
+                                                 * clk_durable; a read-only open takes the lead off, design.md) */
     if (db->ret_fd != -2)
         ret_close(db);
     if (db->cls_fd != -2)

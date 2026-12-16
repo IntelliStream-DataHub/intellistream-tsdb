@@ -803,13 +803,27 @@ forward expires rows early, and for good once a merge has removed them. Across
 opens the floor is the file `CLOCK` in every volume directory (FNO's two
 checksummed slots, the older one overwritten and fdatasync'd; one bad slot is a
 torn store, both bad fail the open; an older binary ignores it). The flusher
-keeps it 10 s ahead of every "now" handed out, so no query ever syncs, and a
-clean close stores the exact newest "now"; after a crash "now" may therefore
-run up to 10 s ahead of the clock until the clock catches up (the lead is put on
-the clock, never on a floor loaded from CLOCK, so repeated crashes do not push
-"now" further ahead). A forward step of
-more than 5 s between two flusher rounds (about a second) is covered from the
-next round. The open starts "now" at the largest of CLOCK and the newest part's
+keeps it 10 s ahead of the clock (it stores again once the clock comes within
+5 s of what CLOCK holds), so no query ever syncs, and a clean close stores the
+exact newest "now"; after a crash "now" may therefore run up to 10 s ahead of
+the clock until the clock catches up (the lead is put on the clock, never on a
+floor loaded from CLOCK, so repeated crashes do not push "now" further ahead).
+A writer never hands out a "now" past what CLOCK holds durably (a relaxed load
+on the query path, no syscall): when CLOCK lags behind the clock (a step
+forward of more than 5 s, a flusher round slowed by a big flush or slow NFS, a
+store that failed) "now" waits for it and rows expire that much later. So for
+a writer on the wall clock the promise has no exception: after any restart or
+power loss the writer's "now" is at least every "now" any query used. A
+read-only open or a follower is the one exception: it takes CLOCK less the
+lead (its cutoffs must not run ahead of a live writer's), so after a crash, or
+a clean close whose store failed, while the clock is stepped back, it can lag
+up to 10 s behind the last "now" the writer used. A failed store of
+CLOCK is logged and retried by the next round, never fail-stop (the older slot
+it tore is not the one holding the value; a full copy-on-write pool must not
+stop a volume that only serves reads); "now" stays where CLOCK is until a store
+succeeds. With an application clock (`clock_ms`: tests jump it by days and
+query at once) "now" follows it at once, and a forward jump of more than 5 s
+between two flusher rounds is covered only from the next round. The open starts "now" at the largest of CLOCK and the newest part's
 mtime. The flusher reads the clock itself, so an idle writer's CLOCK follows it
 too, and the open stores the lead at once. A replica's "now" is its leader's, from
 the log; its CLOCK holds that exactly (marked as log time), stored at most every
@@ -821,6 +835,16 @@ never run ahead of the live writer's. A value stored under a test clock
 an open on one takes no floor from the other. CLOCK is read before
 the open's recovery writes anything, so a damaged one refuses the open with the
 directory as it was.
+Not covered (docs/tasks/retention-clock.md): across a cluster failover the new
+leader's "now" is the last MK_NOW it applied or its own clock, so it can be up
+to a second plus the clock skew between the two hosts behind what the old
+leader used; a backup does not carry CLOCK, so a restore starts "now" at its
+parts' mtimes. CLOCK only goes up: a clock once set far ahead (an NTP or RTC
+mistake) keeps every volume's "now" there after the clock is fixed, and rows
+under a retention limit stay hidden. To undo that, stop the server and remove
+`CLOCK` in every volume directory (the root's too): the next open starts from
+the newest part's mtime and the clock, and rows the wrong "now" hid that no
+merge has dropped yet come back.
 A series' cutoff is `now - limit`:
 
 - queries clamp their start to the cutoff, so expired rows vanish at once.

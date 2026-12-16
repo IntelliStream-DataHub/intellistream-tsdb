@@ -33,10 +33,20 @@
  * reads the clock itself, so an idle writer's CLOCK follows it as well, and a
  * writer's open stores the lead at once. The open takes the largest of CLOCK and
  * the newest part's mtime (a merge that dropped rows wrote its part after it
- * read the clock). So after any restart now is at least every now used before,
- * unless the clock moved forward by more than half the lead between two
- * flusher rounds (a step, a test clock's jump) or a store took that long; then
- * it is at least the last stored value. The price: after a crash, now may run
+ * read the clock). A writer never hands out a now past what CLOCK holds
+ * durably (eng_now_ms clamps to clk_durable: one relaxed load, no syscall), so
+ * after any restart now is at least every now used before, whatever the clock
+ * did and however long a flusher round or a store took: while CLOCK lags (a
+ * step forward of more than half the lead, a slow flush, a store that failed)
+ * now waits for it, and rows expire that much later, never earlier than shown.
+ * A failed store is therefore not fatal: it is logged, the slot it tore is the
+ * older one (the newer still holds clk_durable), and now stops at clk_durable
+ * until a store succeeds (a full copy-on-write pool must not stop a volume that
+ * only serves reads). The clamp is on for the wall clock; under a test clock
+ * (clock_ms, tests that jump the clock by days and query at once) it is off
+ * unless ret_clock_clamp_test is set, and the promise there is the weaker one:
+ * at least every now used, unless the clock moved forward by more than half the
+ * lead between two flusher rounds. The price: after a crash, now may run
  * up to the lead ahead of the wall clock until the clock catches up (rows
  * expire up to 10 s early). A replica's now is the leader's, from the log
  * (design-cluster.md 5.4): it stores its floor exactly, at most every half
@@ -54,8 +64,9 @@
  * A writer's first open makes CLOCK (temporary, fsync, rename, directory
  * fsync). Read-only opens and followers read it when it is there and never
  * write it. One bad slot is a torn store; both bad fail the open (damage), as
- * does a slot of another version. A failed store is fail-stop, as FNO's: a
- * retried sync proves nothing. An older binary ignores the file and keeps the
+ * does a slot of another version. A retried store rewrites the whole slot
+ * (the page is dirtied again), so a sync that failed before proves nothing
+ * about it and nothing relies on it. An older binary ignores the file and keeps the
  * old per-process floor (no format change).
  */
 #include <inttypes.h>
@@ -475,6 +486,11 @@ static int clk_load(eng *db, bool writer)
     return 0;
 }
 
+int ret_clock_clamp_test;
+_Atomic int ret_clock_test_hold;
+_Atomic int ret_clock_test_fail;
+_Atomic int ret_clock_test_failed;
+
 int ret_clock_init(eng *db)
 {
     int64_t floor = 0;
@@ -516,7 +532,15 @@ int ret_clock_init(eng *db)
         replica_now_advance(db, floor);
     atomic_store(&db->clock_floor, floor);
     db->clk_ready = 1;
-    return writer ? ret_clock_tick(db) : 0; /* a writer's lead from the start, not from the flusher's first round */
+    if (!writer || db->clk_fd < 0)
+        return 0;
+    /* From here a writer's now waits for CLOCK (eng_now_ms). A tick that failed leaves now at the floor until one
+     * succeeds: a full disk must not refuse the open of a volume that serves reads. */
+    if (!db->clk_log && (!db->opt.clock_ms || ret_clock_clamp_test) &&
+        eng_test_mutant != MUT_CLOCK_NOCLAMP) /* planted: no clamp; a replica's now is log time, never clamped */
+        atomic_store(&db->clk_clamp, true);
+    (void)ret_clock_tick(db); /* a writer's lead from the start, not from the flusher's first round */
+    return 0;
 }
 
 /* CLOCK holds `v` once this returns 0 (never lowered by a tick; a close may lower it to the exact newest now). */
@@ -528,15 +552,26 @@ static int clk_store(eng *db, int64_t v, uint64_t flags, const char *what)
     int target = 1 - db->clk_slot; /* the older generation */
     clk_fill(page, v, db->clk_gen + 1, clk_flags(db) | flags);
     errno = 0;
-    ssize_t w = pwrite(db->clk_fd, page, CLK_PAGE, (off_t)target * CLK_PAGE);
+    ssize_t w = atomic_load(&ret_clock_test_fail) ? (errno = ENOSPC, -1)
+                                                  : pwrite(db->clk_fd, page, CLK_PAGE, (off_t)target * CLK_PAGE);
     int err = w == CLK_PAGE ? 0 : (w >= 0 ? ENOSPC : errno);
     if (err == 0 && db->opt.fsync && eng_test_mutant != MUT_CLOCK_NOSYNC && /* planted: a store never synced */
         tsdb_fdatasync(db->clk_fd) != 0)
         err = errno ? errno : EIO;
-    if (err) {
-        eng_fail(db, what, err);
+    if (err) { /* not fatal: the newer slot still holds clk_durable, and a writer's now waits for it (eng_now_ms) */
+        if (eng_test_mutant == MUT_CLOCK_FATAL) /* planted: fail-stop, as before the clamp */
+            eng_fail(db, what, err);
+        if (!db->clk_failing) /* clk_durable is INT64_MIN after an open that set a CLOCK of another time line aside */
+            fprintf(stderr, "tsdb: %s: %s failed (%s): retention \"now\" stays at %" PRId64 " until a store succeeds\n",
+                    db->dir, what, strerror(err),
+                    MAX((int64_t)atomic_load(&db->clk_durable), (int64_t)atomic_load(&db->clock_floor)));
+        db->clk_failing = 1;
+        atomic_fetch_add(&ret_clock_test_failed, 1); /* last: a test that sees it sees the planted eng_fail too */
         return TSDB_ERR_IO;
     }
+    if (db->clk_failing)
+        fprintf(stderr, "tsdb: %s: %s succeeded again\n", db->dir, what);
+    db->clk_failing = 0;
     db->clk_slot = target;
     db->clk_gen++;
     atomic_store(&db->clk_durable, v);
@@ -547,7 +582,7 @@ static int clk_store(eng *db, int64_t v, uint64_t flags, const char *what)
 
 int ret_clock_tick(eng *db)
 {
-    if (db->clk_fd < 0 || !db->clk_ready)
+    if (db->clk_fd < 0 || !db->clk_ready || atomic_load(&ret_clock_test_hold))
         return 0;
     int64_t durable = atomic_load(&db->clk_durable);
     if (db->clk_log) { /* a replica: its now moves with what it applies (MK_NOW), at most every half lead of log time */
@@ -561,13 +596,27 @@ int ret_clock_tick(eng *db)
      * lead is put on the clock, never on the floor: after a crash the floor is the lead the last tick stored, and a
      * lead on top of it at every open would move now ahead by another lead per crash (agy review). */
     int64_t raw = db->opt.clock_ms ? db->opt.clock_ms(db->opt.clock_arg) : eng_wall_ms();
-    int64_t floor = eng_now_ms(db); /* every now handed out so far, and raw (eng_now_ms takes the clock too) */
+    /* Every now handed out so far. Not eng_now_ms: that would raise the floor to the clock before the store, past
+     * what CLOCK holds if the store then fails. */
+    int64_t floor = atomic_load(&db->clock_floor);
     if (raw > INT64_MAX - RET_CLOCK_LEAD_MS || floor > INT64_MAX - RET_CLOCK_LEAD_MS)
         return 0;
-    if (floor <= durable && raw + RET_CLOCK_LEAD_MS / 2 <= durable) /* still half a lead of room */
+    /* still half a lead of room (planted noheadroom: only once the clock has reached CLOCK) */
+    if (floor <= durable && raw + (eng_test_mutant == MUT_CLOCK_NOHEADROOM ? 0 : RET_CLOCK_LEAD_MS / 2) <= durable) {
+        (void)eng_now_ms(db); /* the idle floor follows the clock (below) */
         return 0;
-    int64_t v = MAX(floor, raw + RET_CLOCK_LEAD_MS);
-    return clk_store(db, v, v > floor ? CLK_F_LEAD : 0, "CLOCK write");
+    }
+    int64_t v = eng_test_mutant == MUT_CLOCK_LEADONFLOOR ? MAX(floor, raw) + RET_CLOCK_LEAD_MS /* planted */
+                                                         : MAX(floor, raw + RET_CLOCK_LEAD_MS); /* lead on the clock */
+    if (atomic_load(&ret_clock_test_hold)) /* again here: a round that read the clock after the hold was set */
+        return 0;
+    int rc = clk_store(db, v, v > floor ? CLK_F_LEAD : 0, "CLOCK write");
+    /* An idle writer's floor follows the clock as far as CLOCK holds it (clamped), so a clean close stores the clock
+     * the volume ran to, not the last now a query happened to read. Not after a failed store: an unclamped (test
+     * clock) writer's floor would pass CLOCK with no query having read it. */
+    if (rc == 0)
+        (void)eng_now_ms(db);
+    return rc;
 }
 
 int ret_clock_close(eng *db, int64_t log_now)
@@ -598,6 +647,14 @@ int64_t eng_now_ms(eng *db)
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    }
+    /* A writer hands out no now that CLOCK does not hold yet (retention.c header): a crash then cannot take it back.
+     * The flusher keeps CLOCK half a lead ahead, so this bites only after a step forward, a slow round or a failed
+     * store, and then now waits (rows expire later). Never a replica (its now is log time) or a reader. */
+    if (atomic_load_explicit(&db->clk_clamp, memory_order_relaxed)) {
+        int64_t d = atomic_load_explicit(&db->clk_durable, memory_order_relaxed);
+        if (now > d)
+            now = d;
     }
     int64_t floor = atomic_load(&db->clock_floor);
     while (now > floor && !atomic_compare_exchange_weak(&db->clock_floor, &floor, now)) {
