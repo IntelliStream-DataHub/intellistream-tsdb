@@ -44,7 +44,8 @@ typedef struct tsdbc_spool_options {
     int full_policy;        /* TSDBC_SPOOL_DROP_OLDEST (default) or TSDBC_SPOOL_BLOCK */
     int fsync;              /* nonzero: fsync every disk append (combine with no_mem=1 for per-write crash
                              * durability; otherwise writes stay in the memory ring until spilled or close()).
-                             * Segment rotation, cursor checkpoints, and close() always fsync. */
+                             * Segment rotation, cursor checkpoints, and close() always fsync; a failed fsync
+                             * stops the spool (stats.failed) until it is reopened. */
     int initial_backoff_ms; /* reconnect/retry initial backoff in ms; 0 -> 100 ms */
     int max_backoff_ms;     /* reconnect/retry maximum backoff in ms; 0 -> 10000 ms */
     int retry_budget_ms;    /* per-request retry budget on drainer conn; 0 -> 2000 ms, <0 -> 0 (off) */
@@ -70,6 +71,9 @@ typedef struct tsdbc_spool_stats {
     uint64_t reconnects;       /* successful connections established by the drainer */
     int connected;             /* nonzero if the drainer currently holds a live connection */
     int last_error;            /* last error code observed by the drainer (0 when healthy) */
+    int failed;                /* nonzero: an fsync (or a segment write) failed; every write and flush answers
+                                * TSDB_ERR_IO and nothing is sent until the spool is closed and opened again,
+                                * which recovers from what is on disk (a retried fsync proves nothing) */
 } tsdbc_spool_stats;
 
 /* Initializes `o` with default values (caller still sets o->spool_dir). */
@@ -91,15 +95,20 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
                              const tsdb_values *values, size_t n);
 
 /* Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
- * timeout_ms < 0 waits without a time limit; timeout_ms >= 0 bounds the wait and returns TSDB_ERR_IO on timeout. */
+ * timeout_ms < 0 waits without a time limit; timeout_ms >= 0 bounds the wait and returns TSDB_ERR_IO on timeout.
+ * A 0 also means the spool's cursor is durable past those records: no later open sends them again, even after a
+ * power loss. A flush that meets a close that began meanwhile answers TSDB_ERR_STOPPED (the close writes the
+ * cursor). Records acknowledged without a flush may be sent again after a crash (at least once). */
 int tsdbc_spool_flush(tsdbc_spool *s, int timeout_ms);
 
 /* Reads a consistent snapshot of the spool's counters and connection state. */
 int tsdbc_spool_stats_get(tsdbc_spool *s, tsdbc_spool_stats *out);
 
 /* Stops accepting writes, spills any remaining in-memory ring records to disk with fsync, joins the
- * background drainer thread, writes the cursor checkpoint, releases spool.lock, and frees `s`. */
-void tsdbc_spool_close(tsdbc_spool *s);
+ * background drainer thread, writes the cursor checkpoint, releases spool.lock, and frees `s`. Returns 0 once
+ * every record it accepted is durable on disk or delivered; TSDB_ERR_IO (or the spill's error) when a write or an
+ * fsync failed before or during the close: records may be lost, and `s` is freed all the same. */
+int tsdbc_spool_close(tsdbc_spool *s);
 
 #ifdef __cplusplus
 }

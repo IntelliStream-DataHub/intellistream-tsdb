@@ -95,6 +95,8 @@ public final class TsdbSpool implements AutoCloseable {
     private FileLock dirLock;
 
     private boolean closed;
+    /** An fsync (or a segment write) failed: fail-stop until reopened, see {@link #failLocked}. */
+    private boolean failed;
     private boolean flushNudge;
 
     private final Deque<MemRec> ring = new ArrayDeque<>();
@@ -218,7 +220,7 @@ public final class TsdbSpool implements AutoCloseable {
         this.connectOpts = opts.connectOptions();
 
         try {
-            Files.createDirectories(spoolDir);
+            createDirectoriesSynced(spoolDir);
             Path lockPath = spoolDir.resolve("spool.lock");
             this.lockChannel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.READ,
                     StandardOpenOption.WRITE);
@@ -338,13 +340,15 @@ public final class TsdbSpool implements AutoCloseable {
         try {
             if (closed)
                 throw new TsdbException(Status.ERR_STOPPED, "spool is closed", null);
+            if (failed)
+                throw failedException();
 
             if (!ring.isEmpty() && (memBytes + flen > memLimit || memBytes + diskBytes + flen > maxBytes)) {
                 spillRingToDiskLocked(false);
             }
 
             if (fullPolicy == SpoolPolicy.BLOCK) {
-                while (!closed && memBytes + diskBytes + flen > maxBytes) {
+                while (!closed && !failed && memBytes + diskBytes + flen > maxBytes) {
                     try {
                         spaceCv.await();
                     } catch (InterruptedException e) {
@@ -354,6 +358,8 @@ public final class TsdbSpool implements AutoCloseable {
                 }
                 if (closed)
                     throw new TsdbException(Status.ERR_STOPPED, "spool is closed", null);
+                if (failed)
+                    throw failedException();
             } else {
                 long cur = memBytes + diskBytes;
                 if (cur + flen > maxBytes) {
@@ -398,6 +404,7 @@ public final class TsdbSpool implements AutoCloseable {
 
     /**
      * Waits until all records enqueued before this call have been acknowledged by the server (or dropped/rejected).
+     * When it returns, the spool's cursor is durable too: after a power loss those records are not sent again.
      *
      * @param timeout maximum wait duration, or {@code null} to wait indefinitely
      * @throws TsdbException with {@link Status#ERR_IO} if the timeout expires, or {@link Status#ERR_STOPPED} if
@@ -415,7 +422,7 @@ public final class TsdbSpool implements AutoCloseable {
                 flushNudge = true;
                 drainCv.signal();
             }
-            while (!closed && queuedRecords > 0 && ackedSeq < targetSeq) {
+            while (!closed && !failed && queuedRecords > 0 && ackedSeq < targetSeq) {
                 try {
                     if (timeout == null) {
                         flushCv.await();
@@ -430,8 +437,29 @@ public final class TsdbSpool implements AutoCloseable {
                     throw new TsdbException(Status.ERR_STOPPED, "interrupted during flush", e);
                 }
             }
+            // What flush returned for stays delivered across a power loss: the cursor is written now, not only at the
+            // next segment unlink or CURSOR_EVERY acks (records appended behind the target keep the active segment,
+            // so neither comes), or a replay after a cut would send acknowledged records again and an older value
+            // could win over a later write of another client (the C client's tsdbc_spool_flush).
+            if (!closed && !failed && cursorDirty && ackedSeq > persistedAckedSeq) {
+                try {
+                    writeCursor(ackedSeq);
+                    persistedAckedSeq = ackedSeq;
+                    acksSinceCursor = 0;
+                    cursorDirty = false;
+                } catch (IOException e) {
+                    if (!failed)
+                        throw new TsdbException(Status.ERR_IO, "spool cursor: " + e.getMessage(), e);
+                }
+            }
+            if (failed) // acknowledged or not, a cursor or segment this spool wrote may not be durable
+                throw failedException();
             if (closed && queuedRecords > 0 && ackedSeq < targetSeq)
                 throw new TsdbException(Status.ERR_STOPPED, "spool closed before flush completed", null);
+            // a close that began meanwhile writes the cursor only after its join: what was acknowledged is not behind
+            // a durable cursor yet, so returning would promise too much (the C client's flush)
+            if (closed && cursorDirty && persistedAckedSeq < Math.min(ackedSeq, targetSeq))
+                throw new TsdbException(Status.ERR_STOPPED, "spool closing: the cursor is not durable yet", null);
         } finally {
             lock.unlock();
         }
@@ -447,7 +475,7 @@ public final class TsdbSpool implements AutoCloseable {
         try {
             return new SpoolStats(queuedRecords, memBytes + diskBytes, memBytes, diskBytes, segs.size(),
                     drainedRecords, drainedBytes, droppedRecords, droppedBytes, rejectedRecords, corruptFrames,
-                    reconnects, connected, lastErrorCode, lastError);
+                    reconnects, connected, lastErrorCode, lastError, failed);
         } finally {
             lock.unlock();
         }
@@ -456,33 +484,44 @@ public final class TsdbSpool implements AutoCloseable {
     /**
      * Stops accepting new writes, spills any remaining in-memory ring records to disk with {@code fsync}, joins
      * the background drainer thread, writes the cursor checkpoint, and releases {@code spool.lock}.
+     *
+     * @throws TsdbException with {@link Status#ERR_IO}, after all of that, when a write or an fsync failed before or
+     *     during the close, so records may be lost (the C client's close returns it, Rust's as {@code Err};
+     *     {@link #stats()} still answers after it, with {@code failed()} true). In the same boot a reopen cannot tell
+     *     such lost pages from the page cache. A second close does not throw again.
      */
     @Override
-    public void close() {
+    public void close() throws TsdbException {
+        boolean first;
         lock.lock();
         try {
+            first = !closed;
             if (!closed) {
                 closed = true;
-                if (!ring.isEmpty()) {
-                    try {
+                // the promise of close(): every record still queued is on disk, durable (syncSegmentsLocked); a
+                // failed spool writes nothing more, its reopen recovers from what is on disk
+                try {
+                    if (failed)
+                        throw new IOException("the spool failed earlier");
+                    if (!ring.isEmpty())
                         spillRingToDiskLocked(true);
-                    } catch (IOException e) {
+                    else
+                        syncSegmentsLocked();
+                } catch (IOException e) {
+                    // a spill or sync that failed here (ENOSPC, EROFS, a segment that could not be made) stops the
+                    // spool; close() throws it after the cleanup below, as C's and Rust's close return it
+                    if (!failed)
+                        failLocked("spill on close", e);
+                    if (!ring.isEmpty())
                         System.err.println("tsdb-spool: failed to spill " + ring.size()
                                 + " queued record(s) to " + spoolDir + " on close: " + e.getMessage());
-                        while (!ring.isEmpty()) {
-                            MemRec r = ring.pollFirst();
-                            long flen = r.frame.length;
-                            memBytes -= flen;
-                            queuedRecords--;
-                            droppedRecords++;
-                            droppedBytes += flen;
-                        }
-                    }
-                } else if (writeChannel != null) {
-                    try {
-                        writeChannel.force(true);
-                    } catch (IOException ignored) {
-                        // best-effort sync on close
+                    while (!ring.isEmpty()) {
+                        MemRec r = ring.pollFirst();
+                        long flen = r.frame.length;
+                        memBytes -= flen;
+                        queuedRecords--;
+                        droppedRecords++;
+                        droppedBytes += flen;
                     }
                 }
                 drainCv.signalAll();
@@ -506,24 +545,21 @@ public final class TsdbSpool implements AutoCloseable {
 
         lock.lock();
         try {
-            if (cursorDirty && ackedSeq > persistedAckedSeq) {
+            // a cursor that fails here only costs a replay of acknowledged records at the next open (writeCursor
+            // reports it); the segments were synced above and the drainer only reads them
+            if (!failed && cursorDirty && ackedSeq > persistedAckedSeq) {
                 try {
                     writeCursor(ackedSeq);
                     persistedAckedSeq = ackedSeq;
                     cursorDirty = false;
                 } catch (IOException ignored) {
-                    // best-effort cursor persist on close
-                }
-            }
-            if (writeChannel != null) {
-                try {
-                    writeChannel.force(true);
-                } catch (IOException ignored) {
-                    // best-effort sync
+                    // reported by writeCursor (failLocked) when the spool failed
                 }
             }
             closeChannelsQuietly();
             closeLockQuietly();
+            if (first && failed)
+                throw failedException();
         } finally {
             lock.unlock();
         }
@@ -1064,14 +1100,153 @@ public final class TsdbSpool implements AutoCloseable {
         }
     }
 
-    private static void fsyncDir(Path dir) {
-        try (FileChannel d = FileChannel.open(dir, StandardOpenOption.READ)) {
-            d.force(true);
-        } catch (IOException ignored) {
-            // Some filesystems/platforms (e.g. Windows) do not allow opening a directory as a FileChannel.
+    private static final boolean IS_WINDOWS =
+            System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows");
+
+    private static void fsyncDir(Path dir) throws IOException {
+        FileChannel d;
+        try {
+            d = FileChannel.open(dir, StandardOpenOption.READ);
+        } catch (IOException | UnsupportedOperationException e) {
+            if (IS_WINDOWS)
+                return; // Windows does not open a directory as a FileChannel (and has no directory fsync)
+            throw e;
+        }
+        try (FileChannel c = d) {
+            c.force(true);
         }
     }
 
+    /** Files.createDirectories whose new directories are durable: each one made is followed by an fsync of its
+     *  parent, or a power cut could take the whole spool away, synced segments inside it included. A directory whose
+     *  parent fsync failed is deleted again, so that a retry makes it (and syncs its parent) anew instead of finding
+     *  it and trusting an entry nothing made durable. The spool directory's parent is synced on every open, also when
+     *  the directory was there (an open that crashed between its mkdir and that fsync left it behind), except where
+     *  the parent cannot be opened for lack of permission: a directory that existed before is the operator's, as in
+     *  the C client's mkdir_p. */
+    private static void createDirectoriesSynced(Path dir) throws IOException {
+        boolean existed = Files.exists(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        java.util.ArrayDeque<Path> missing = new java.util.ArrayDeque<>();
+        for (Path p = dir.toAbsolutePath(); p != null && !Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                p = p.getParent())
+            missing.push(p);
+        while (!missing.isEmpty()) {
+            Path d = missing.pop();
+            try {
+                Files.createDirectory(d);
+            } catch (java.nio.file.FileAlreadyExistsException e) {
+                continue;
+            }
+            try {
+                fsyncDir(d.getParent());
+            } catch (IOException e) {
+                try {
+                    Files.deleteIfExists(d);
+                } catch (IOException ignored) {
+                    // best effort: the open fails either way
+                }
+                throw e;
+            }
+        }
+        Path parent = dir.toAbsolutePath().getParent();
+        if (existed && parent != null) {
+            try {
+                fsyncDir(parent);
+            } catch (java.nio.file.AccessDeniedException e) {
+                // the operator's directory, which this process may not open: as C's mkdir_p (TSDB_ERR_DENIED)
+            }
+        }
+        Files.createDirectories(dir);
+    }
+
+    /** Whether the spool has failed, read under the lock (the drainer's loops hold no lock between frames). */
+    private boolean failedNow() {
+        lock.lock();
+        try {
+            return failed;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Records the drainer's latest error for stats(), unless the spool failed: a fail-stop keeps its own error.
+     * Called with the lock held.
+     */
+    private void noteErrorLocked(int code, String msg) {
+        if (!failed) {
+            lastErrorCode = code;
+            lastError = msg;
+        }
+    }
+
+    /**
+     * Fail-stop ("fsyncgate"). Once an fsync of a segment, of the cursor or of the directory has failed, the kernel
+     * may have dropped the pages it could not write and cleared the error: a later fsync that succeeds proves
+     * nothing, and a write the spool acknowledged after it would be lost at the next power cut. So the spool stops:
+     * every write and flush throws, the drainer sends nothing more, no cursor or segment is written, close() writes
+     * nothing, and stats report {@code failed} until the application opens the spool again, which recovers from what
+     * is on disk (the C client's spool_fail_locked). Called with the lock held.
+     */
+    private IOException failLocked(String what, IOException e) {
+        if (!failed) {
+            // the first failure is the cause: stats keep it
+            noteErrorLocked(Status.ERR_IO, what + " failed: " + e.getMessage());
+            failed = true;
+            System.err.println("tsdb-spool: " + what + " failed in " + spoolDir + ": " + e.getMessage()
+                    + ": the spool stops until it is reopened");
+        }
+        drainCv.signalAll();
+        spaceCv.signalAll();
+        flushCv.signalAll();
+        return new IOException("spool " + what + " failed: the spool stops until it is reopened", e);
+    }
+
+    private static TsdbException failedException() {
+        return new TsdbException(Status.ERR_IO,
+                "the spool failed (an fsync or a segment write failed): close it and open it again", null);
+    }
+
+    /** Tests: the Nth fsync of this spool (segment, cursor or directory, counted from 1 after open) fails as EIO
+     *  would; 0 fails none. Every fsync after open goes through {@link #forceFile} and {@link #syncDir}. */
+    final java.util.concurrent.atomic.AtomicLong testFailSyncAt = new java.util.concurrent.atomic.AtomicLong();
+    final java.util.concurrent.atomic.AtomicLong testSyncs = new java.util.concurrent.atomic.AtomicLong();
+    /** Tests: every segment write fails, with the message a JVM under a Norwegian locale gives for EIO. */
+    final java.util.concurrent.atomic.AtomicBoolean testFailWrites = new java.util.concurrent.atomic.AtomicBoolean();
+
+    private void syncFault() throws IOException {
+        long n = testSyncs.incrementAndGet();
+        if (testFailSyncAt.get() == n)
+            throw new IOException("Input/output error (planted by a test)");
+    }
+
+    private void forceFile(FileChannel ch) throws IOException {
+        syncFault();
+        ch.force(true);
+    }
+
+    private void syncDir() throws IOException {
+        syncFault();
+        fsyncDir(spoolDir);
+    }
+
+    /** Makes every record appended to the segments durable: the active segment (the others were synced at rotation;
+     *  every segment's name was made durable by createNewSegmentLocked's directory fsync). */
+    private void syncSegmentsLocked() throws IOException {
+        if (failed)
+            throw new IOException("the spool failed: close it and open it again");
+        if (writeChannel != null) {
+            try {
+                forceFile(writeChannel);
+            } catch (IOException e) {
+                throw failLocked("fsync of a segment", e);
+            }
+        }
+    }
+
+    /** The cursor is replaced atomically: written and synced under a temporary name, renamed, and the rename made
+     *  durable by a directory fsync before it returns (a cursor that went back would send acknowledged records
+     *  again, and an older value could then win over a later write of another client). */
     private void writeCursor(long seq) throws IOException {
         Path tmp = spoolDir.resolve("cursor.spool.tmp");
         Path cur = spoolDir.resolve("cursor.spool");
@@ -1080,17 +1255,35 @@ public final class TsdbSpool implements AutoCloseable {
         putLongLe(buf, 8, seq);
         putIntLe(buf, 16, 0);
         putIntLe(buf, 20, crc32c(buf, 0, 20));
+        IOException fe = null;
         try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                 StandardOpenOption.TRUNCATE_EXISTING)) {
             writeFullyAt(ch, buf, 0, buf.length, 0);
-            ch.force(true);
+            try {
+                forceFile(ch);
+            } catch (IOException e) {
+                // the fail-stop first: a close or cleanup that throws too must not leave the spool running
+                fe = failLocked("fsync of the cursor", e);
+            }
+        }
+        if (fe != null) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // best effort: the reopen ignores a stray temporary
+            }
+            throw fe;
         }
         try {
             Files.move(tmp, cur, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (AtomicMoveNotSupportedException e) {
             Files.move(tmp, cur, StandardCopyOption.REPLACE_EXISTING);
         }
-        fsyncDir(spoolDir);
+        try {
+            syncDir();
+        } catch (IOException e) {
+            throw failLocked("fsync of the directory after the cursor", e);
+        }
     }
 
     private long readCursor() {
@@ -1133,32 +1326,60 @@ public final class TsdbSpool implements AutoCloseable {
         System.arraycopy(SEG_MAGIC, 0, hdr, 0, 8);
         putIntLe(hdr, 8, 0);
         putIntLe(hdr, 12, crc32c(hdr, 0, 12));
+        // Rotation: the old segment is synced before the next one takes records (its records are older), and the
+        // directory after both names exist, so a power cut never keeps the new segment's records without the old
+        // ones or loses the old segment's entry. The new
+        // segment is ready before the old one is let go, so a failed rotation leaves the active segment usable.
+        String what = null;
+        IOException err = null;
         try {
             writeFullyAt(ch, hdr, 0, hdr.length, 0);
-            if (fsyncWrites) {
-                ch.force(true);
-                fsyncDir(spoolDir);
-            }
         } catch (IOException e) {
+            err = e;
+        }
+        if (err == null && fsyncWrites) {
+            try {
+                forceFile(ch);
+            } catch (IOException e) {
+                what = "fsync of a new segment";
+                err = e;
+            }
+        }
+        if (err == null && writeChannel != null) {
+            try {
+                forceFile(writeChannel);
+            } catch (IOException e) {
+                what = "fsync of a segment at rotation";
+                err = e;
+            }
+        }
+        if (err == null) {
+            try {
+                syncDir();
+            } catch (IOException e) {
+                what = "fsync of the directory after a new segment";
+                err = e;
+            }
+        }
+        if (err != null) {
             try {
                 ch.close();
             } catch (IOException ignored) {
                 // ignore
             }
-            Files.deleteIfExists(p);
-            throw e;
+            IOException fe = what != null ? failLocked(what, err) : err; // before a cleanup that may throw too
+            try {
+                Files.deleteIfExists(p);
+            } catch (IOException ignored) {
+                // best effort
+            }
+            throw fe;
         }
         if (writeChannel != null) {
             try {
-                writeChannel.force(true);
+                writeChannel.close();
             } catch (IOException ignored) {
-                // best-effort sync
-            } finally {
-                try {
-                    writeChannel.close();
-                } catch (IOException ignored) {
-                    // ignore
-                }
+                // ignore
             }
         }
         nextSegId = id + 1;
@@ -1199,17 +1420,24 @@ public final class TsdbSpool implements AutoCloseable {
             createNewSegmentLocked();
             cur = segs.peekLast();
         }
+        boolean wrote = false;
         try {
+            if (testFailWrites.get())
+                throw new IOException("Inn/ut-feil (planted by a test)");
             writeFullyAt(writeChannel, frame, 0, frame.length, cur.writeOff);
+            wrote = true;
             if (fsyncWrites)
-                writeChannel.force(true);
+                forceFile(writeChannel);
         } catch (IOException e) {
             try {
                 writeChannel.truncate(cur.writeOff);
             } catch (IOException ignored) {
                 // best-effort truncate
             }
-            throw e;
+            // Any failed write stops the spool: EIO means writeback of this file failed and its earlier pages may be
+            // gone too, and Java names no errno (the JDK passes strerror's text on, in the locale's language), so it
+            // cannot tell EIO from ENOSPC the way the C and Rust spools do.
+            throw failLocked(wrote ? "fsync of a segment" : "a write of a segment", e);
         }
         cur.writeOff += frame.length;
         cur.records += origRecords;
@@ -1390,10 +1618,8 @@ public final class TsdbSpool implements AutoCloseable {
                 }
             }
         }
-        if (forceFsync && writeChannel != null) {
-            writeChannel.force(true);
-            fsyncDir(spoolDir);
-        }
+        if (forceFsync)
+            syncSegmentsLocked();
     }
 
     private void evictOldestLocked(long need) throws IOException {
@@ -1783,7 +2009,7 @@ public final class TsdbSpool implements AutoCloseable {
         if (diskPopped > 0 || unlinked) {
             cursorDirty = true;
             acksSinceCursor += diskPopped;
-            if (ackedSeq > persistedAckedSeq
+            if (!failed && ackedSeq > persistedAckedSeq
                     && (unlinked || segs.isEmpty() || acksSinceCursor >= CURSOR_EVERY)) {
                 try {
                     writeCursor(ackedSeq);
@@ -1874,7 +2100,7 @@ public final class TsdbSpool implements AutoCloseable {
             }
             cursorDirty = true;
             acksSinceCursor += rorig;
-            if (ackedSeq > persistedAckedSeq
+            if (!failed && ackedSeq > persistedAckedSeq
                     && (unlinked || segs.isEmpty() || acksSinceCursor >= CURSOR_EVERY)) {
                 try {
                     writeCursor(ackedSeq);
@@ -2193,7 +2419,7 @@ public final class TsdbSpool implements AutoCloseable {
                     lock.lock();
                     try {
                         inFlightSeq = 0;
-                        while (!closed && queuedRecords == 0) {
+                        while (!closed && (failed || queuedRecords == 0)) { // a failed spool sends nothing more
                             try {
                                 drainCv.await();
                             } catch (InterruptedException e) {
@@ -2216,8 +2442,10 @@ public final class TsdbSpool implements AutoCloseable {
                         try {
                             connected = true;
                             reconnects++;
-                            lastErrorCode = 0;
-                            lastError = null;
+                            if (!failed) { // a fail-stop keeps its error for stats
+                                lastErrorCode = 0;
+                                lastError = null;
+                            }
                         } finally {
                             lock.unlock();
                         }
@@ -2227,8 +2455,7 @@ public final class TsdbSpool implements AutoCloseable {
                         try {
                             inFlightSeq = 0;
                             connected = false;
-                            lastErrorCode = e.status();
-                            lastError = e.getMessage();
+                            noteErrorLocked(e.status(), e.getMessage());
                         } finally {
                             lock.unlock();
                         }
@@ -2243,7 +2470,7 @@ public final class TsdbSpool implements AutoCloseable {
                 lock.lock();
                 try {
                     inFlightSeq = 0;
-                    while (!closed && queuedRecords == 0) {
+                    while (!closed && (failed || queuedRecords == 0)) {
                         try {
                             drainCv.await();
                         } catch (InterruptedException e) {
@@ -2275,8 +2502,7 @@ public final class TsdbSpool implements AutoCloseable {
                         long bseq = batch.get(0).seq;
                         lock.lock();
                         try {
-                            lastErrorCode = res.lastPermCode;
-                            lastError = res.lastPermMsg;
+                            noteErrorLocked(res.lastPermCode, res.lastPermMsg);
                             ackUpToLocked(bseq, false, true, res.drained, res.rejected);
                         } finally {
                             lock.unlock();
@@ -2296,8 +2522,7 @@ public final class TsdbSpool implements AutoCloseable {
                         lock.lock();
                         try {
                             inFlightSeq = 0;
-                            lastErrorCode = Status.ERR_IO;
-                            lastError = e.getMessage();
+                            noteErrorLocked(Status.ERR_IO, e.getMessage());
                         } finally {
                             lock.unlock();
                         }
@@ -2313,8 +2538,7 @@ public final class TsdbSpool implements AutoCloseable {
                         try {
                             inFlightSeq = 0;
                             connected = false;
-                            lastErrorCode = e.status();
-                            lastError = e.getMessage();
+                            noteErrorLocked(e.status(), e.getMessage());
                         } finally {
                             lock.unlock();
                         }
@@ -2330,8 +2554,10 @@ public final class TsdbSpool implements AutoCloseable {
                     long lastSeq = batch.get(batch.size() - 1).seq;
                     lock.lock();
                     try {
-                        lastErrorCode = 0;
-                        lastError = null;
+                        if (!failed) { // a fail-stop keeps its error for stats
+                            lastErrorCode = 0;
+                            lastError = null;
+                        }
                         ackUpToLocked(lastSeq, false, false, 0, 0);
                     } finally {
                         lock.unlock();
@@ -2356,8 +2582,10 @@ public final class TsdbSpool implements AutoCloseable {
                             sendSingleFrames(conn, cache, List.of(rec));
                             lock.lock();
                             try {
-                                lastErrorCode = 0;
-                                lastError = null;
+                                if (!failed) { // a fail-stop keeps its error for stats
+                                    lastErrorCode = 0;
+                                    lastError = null;
+                                }
                                 ackUpToLocked(rec.seq, false, false, 0, 0);
                             } finally {
                                 lock.unlock();
@@ -2376,8 +2604,10 @@ public final class TsdbSpool implements AutoCloseable {
                             if (isPermanentRecordError(ie)) {
                                 lock.lock();
                                 try {
-                                    lastErrorCode = ie.status();
-                                    lastError = ie.getMessage();
+                                    if (!failed) {
+                                        lastErrorCode = ie.status();
+                                        lastError = ie.getMessage();
+                                    }
                                     ackUpToLocked(rec.seq, true, false, 0, 0);
                                 } finally {
                                     lock.unlock();
@@ -2387,13 +2617,14 @@ public final class TsdbSpool implements AutoCloseable {
                                 break;
                             }
                         }
+                        if (failedNow())
+                            break; // a cursor sync failed: the drainer sends nothing more (fail-stop)
                     }
                     if (unavailErr != null) {
                         lock.lock();
                         try {
                             inFlightSeq = 0;
-                            lastErrorCode = Status.ERR_IO;
-                            lastError = unavailErr.getMessage();
+                            noteErrorLocked(Status.ERR_IO, unavailErr.getMessage());
                         } finally {
                             lock.unlock();
                         }
@@ -2411,8 +2642,7 @@ public final class TsdbSpool implements AutoCloseable {
                     try {
                         inFlightSeq = 0;
                         connected = false;
-                        lastErrorCode = transientErr.status();
-                        lastError = transientErr.getMessage();
+                        noteErrorLocked(transientErr.status(), transientErr.getMessage());
                     } finally {
                         lock.unlock();
                     }
@@ -2424,8 +2654,7 @@ public final class TsdbSpool implements AutoCloseable {
                     lock.lock();
                     try {
                         inFlightSeq = 0;
-                        lastErrorCode = Status.ERR_IO;
-                        lastError = e.getMessage();
+                        noteErrorLocked(Status.ERR_IO, e.getMessage());
                     } finally {
                         lock.unlock();
                     }
@@ -2439,8 +2668,7 @@ public final class TsdbSpool implements AutoCloseable {
                             long seq = batch.get(0).seq;
                             lock.lock();
                             try {
-                                lastErrorCode = e.status();
-                                lastError = e.getMessage();
+                                noteErrorLocked(e.status(), e.getMessage());
                                 ackUpToLocked(seq, true, false, 0, 0);
                             } finally {
                                 lock.unlock();
@@ -2454,8 +2682,10 @@ public final class TsdbSpool implements AutoCloseable {
                                 sendSingleFrames(conn, cache, List.of(rec));
                                 lock.lock();
                                 try {
-                                    lastErrorCode = 0;
-                                    lastError = null;
+                                    if (!failed) { // a fail-stop keeps its error for stats
+                                        lastErrorCode = 0;
+                                        lastError = null;
+                                    }
                                     ackUpToLocked(rec.seq, false, false, 0, 0);
                                 } finally {
                                     lock.unlock();
@@ -2474,8 +2704,10 @@ public final class TsdbSpool implements AutoCloseable {
                                 if (isPermanentRecordError(ie)) {
                                     lock.lock();
                                     try {
-                                        lastErrorCode = ie.status();
-                                        lastError = ie.getMessage();
+                                        if (!failed) {
+                                            lastErrorCode = ie.status();
+                                            lastError = ie.getMessage();
+                                        }
                                         ackUpToLocked(rec.seq, true, false, 0, 0);
                                     } finally {
                                         lock.unlock();
@@ -2485,13 +2717,14 @@ public final class TsdbSpool implements AutoCloseable {
                                     break;
                                 }
                             }
+                            if (failedNow())
+                                break; // a cursor sync failed: the drainer sends nothing more (fail-stop)
                         }
                         if (unavailErr != null) {
                             lock.lock();
                             try {
                                 inFlightSeq = 0;
-                                lastErrorCode = Status.ERR_IO;
-                                lastError = unavailErr.getMessage();
+                                noteErrorLocked(Status.ERR_IO, unavailErr.getMessage());
                             } finally {
                                 lock.unlock();
                             }
@@ -2512,8 +2745,7 @@ public final class TsdbSpool implements AutoCloseable {
                     try {
                         inFlightSeq = 0;
                         connected = false;
-                        lastErrorCode = e.status();
-                        lastError = e.getMessage();
+                        noteErrorLocked(e.status(), e.getMessage());
                     } finally {
                         lock.unlock();
                     }

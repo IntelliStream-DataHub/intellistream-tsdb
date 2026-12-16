@@ -59,6 +59,19 @@ extern uint64_t tsdbc_spool_get_seq(const tsdbc *c);
 #include <unistd.h>
 #include <zstd.h>
 
+#ifdef TSDBC_TEST_HOOKS /* the tests' build of this file only (tests/client_hooks.h), never libtsdbclient.a */
+const char *tsdbc_test_spool_mutant; /* tests/test_spool.c --mutant NAME: a planted durability bug */
+#define SPOOL_MUT(name) (tsdbc_test_spool_mutant && !strcmp(tsdbc_test_spool_mutant, (name)))
+/* called by tsdbc_spool_flush once it took its target, with the spool's mutex released (a test writes records behind
+ * the target there) */
+void (*tsdbc_test_spool_flush_hook)(tsdbc_spool *s);
+void (*tsdbc_test_spool_close_hook)(tsdbc_spool *s); /* in close, once closed is set and the lock let go */
+/* fails the spool as a failed fsync does (the wake-ups and the drainer's stop, without a fault to inject) */
+int tsdbc_test_spool_fail(tsdbc_spool *s);
+#else
+#define SPOOL_MUT(name) 0
+#endif
+
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
@@ -328,6 +341,23 @@ static void wipe_str(char *s)
         *p++ = 0;
 }
 
+static int fsync_dir(const char *dir);
+
+/* A directory mkdir_p made is durable only once its parent is synced: without that a power cut can take the whole
+ * spool (segments synced inside it included) away. */
+static int fsync_parent(char *path)
+{
+    char *slash = strrchr(path, '/');
+    if (!slash)
+        return fsync_dir(".");
+    if (slash == path)
+        return fsync_dir("/");
+    *slash = '\0';
+    int rc = fsync_dir(path);
+    *slash = '/';
+    return rc;
+}
+
 static int mkdir_p(const char *path)
 {
     if (!path || !*path)
@@ -343,14 +373,31 @@ static int mkdir_p(const char *path)
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+            int mrc = mkdir(tmp, 0755);
+            if ((mrc != 0 && errno != EEXIST) || (mrc == 0 && !SPOOL_MUT("mkdirmid") && fsync_parent(tmp) != 0)) {
+                if (mrc == 0 && !SPOOL_MUT("mkdirkeep"))
+                    rmdir(tmp); /* a retry would find it there and take it as made and synced */
                 free(tmp);
                 return TSDB_ERR_IO;
             }
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+    /* The spool directory's own entry is synced on every open, not only by the call that made it: a run that crashed
+     * between its mkdir and that fsync left an entry a power loss can still take away. A parent this process may not
+     * open (an execute-only /var/spool/tsdb) is not one it made either: an existing directory is opened as before. */
+    int mrc = mkdir(tmp, 0755);
+    int prc = 0;
+    if (mrc != 0 && errno != EEXIST) {
+        free(tmp);
+        return TSDB_ERR_IO;
+    }
+    if (!SPOOL_MUT("mkdirnosync") && (prc = fsync_parent(tmp)) != 0 &&
+        !(mrc != 0 && prc == TSDB_ERR_DENIED && !SPOOL_MUT("parentdenied"))) {
+        /* A directory this call made and could not sync goes again: a retry would find it existing and, under a
+         * parent it may not open, take it as one a former run had synced. */
+        if (mrc == 0 && !SPOOL_MUT("mkdirkeep"))
+            rmdir(tmp);
         free(tmp);
         return TSDB_ERR_IO;
     }
@@ -363,11 +410,13 @@ static int mkdir_p(const char *path)
     return 0;
 }
 
+/* TSDB_ERR_DENIED when the directory cannot be opened for lack of permission (EACCES, EPERM): a caller syncing the
+ * parent of a directory that already existed may let that pass, an fsync that failed never. */
 static int fsync_dir(const char *dir)
 {
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
-        return TSDB_ERR_IO;
+        return errno == EACCES || errno == EPERM ? TSDB_ERR_DENIED : TSDB_ERR_IO;
     int rc = fsync(fd);
     close(fd);
     return rc == 0 ? 0 : TSDB_ERR_IO;
@@ -1077,6 +1126,7 @@ struct tsdbc_spool {
     uint64_t persisted_acked_seq;
     uint64_t acks_since_cursor;
     bool cursor_dirty;
+    bool failed; /* an fsync (or a segment write) failed: fail-stop until reopened, see spool_fail_locked */
 
     /* live statistics */
     uint64_t queued_records;
@@ -1217,7 +1267,33 @@ static int cmp_u64(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-static int write_cursor_file(const tsdbc_spool *s, uint64_t acked_seq)
+/* Fail-stop ("fsyncgate"). Once an fsync of a segment, of the cursor or of the directory has failed, the kernel may
+ * have dropped the pages it could not write and cleared the error: a later fsync that returns 0 proves nothing, and
+ * a write the spool acknowledged after it would be lost at the next power cut. So the spool stops: every write and
+ * flush answers TSDB_ERR_IO, the drainer sends nothing more, no cursor or segment is written, close() writes
+ * nothing, and stats report `failed` until the application closes the spool and opens it again, which recovers
+ * from what is on disk. Called with s->mu held (or, in close, with the drainer joined). */
+static int spool_fail_locked(tsdbc_spool *s, const char *what)
+{
+    if (SPOOL_MUT("fsyncignore")) /* main before cov-spool: the result was dropped and the spool went on */
+        return 0;
+    if (!s->failed) {
+        s->failed = true;
+        fprintf(stderr, "tsdb_spool: %s failed in %s: the spool stops until it is reopened\n", what, s->spool_dir);
+    }
+    s->last_error = TSDB_ERR_IO;
+    if (SPOOL_MUT("nowake")) /* a BLOCK writer and a flush waiter parked now would sleep on */
+        return TSDB_ERR_IO;
+    pthread_cond_broadcast(&s->drain_cv);
+    pthread_cond_broadcast(&s->space_cv);
+    pthread_cond_broadcast(&s->flush_cv);
+    return TSDB_ERR_IO;
+}
+
+/* The cursor is replaced atomically: the new file is written and synced under a temporary name, renamed, and the
+ * rename made durable by a directory fsync before the call returns 0 (a cursor that went back would send acked
+ * records again, and an older value could then win over a later write of another client). */
+static int write_cursor_file(tsdbc_spool *s, uint64_t acked_seq)
 {
     char tmp_path[PATH_MAX];
     char cur_path[PATH_MAX];
@@ -1235,18 +1311,32 @@ static int write_cursor_file(const tsdbc_spool *s, uint64_t acked_seq)
     if (fd < 0)
         return TSDB_ERR_IO;
     int rc = pwrite_full(fd, buf, sizeof buf, 0);
-    if (rc == 0 && fsync(fd) != 0)
-        rc = TSDB_ERR_IO;
-    close(fd);
+    bool renamed = false;
+    if (rc == 0 && SPOOL_MUT("currenamefirst")) { /* the name before its bytes are durable */
+        if (rename(tmp_path, cur_path) != 0)
+            rc = TSDB_ERR_IO;
+        else
+            renamed = true;
+    }
+    if (rc == 0 && fsync(fd) != 0) {
+        close(fd);
+        if (!renamed)
+            unlink(tmp_path);
+        if (spool_fail_locked(s, "fsync of the cursor") != 0)
+            return TSDB_ERR_IO;
+    } else {
+        close(fd);
+    }
     if (rc != 0) {
         unlink(tmp_path);
         return rc;
     }
-    if (rename(tmp_path, cur_path) != 0) {
+    if (!renamed && rename(tmp_path, cur_path) != 0) {
         unlink(tmp_path);
         return TSDB_ERR_IO;
     }
-    (void)fsync_dir(s->spool_dir);
+    if (!SPOOL_MUT("curdirnosync") && fsync_dir(s->spool_dir) != 0)
+        return spool_fail_locked(s, "fsync of the directory after the cursor");
     return 0;
 }
 
@@ -1310,22 +1400,36 @@ static int create_new_segment_locked(tsdbc_spool *s)
     put_u32_le(hdr + 8, 0);
     put_u32_le(hdr + 12, crc32c_compute(hdr, 12));
     int rc = pwrite_full(fd, hdr, sizeof hdr, 0);
-    if (rc == 0 && s->fsync_writes && fsync(fd) != 0)
-        rc = TSDB_ERR_IO;
     if (rc != 0) {
         close(fd);
         unlink(p);
         return rc;
     }
-    if (s->fsync_writes)
-        (void)fsync_dir(s->spool_dir);
-
-    /* Open and initialize the new segment before closing s->write_fd so a failed rotation
-     * leaves the previously active segment untouched and usable. */
-    if (s->write_fd >= 0) {
-        (void)fsync(s->write_fd);
-        close(s->write_fd);
+    if (s->fsync_writes && fsync(fd) != 0) {
+        if (spool_fail_locked(s, "fsync of a new segment") != 0) {
+            close(fd);
+            return TSDB_ERR_IO;
+        }
     }
+    /* Rotation: the old segment is synced before the next one takes records (its records are older), and the
+     * directory after both names exist, so a power cut never keeps the new segment's records without the old ones
+     * or loses the old segment's entry. Open and
+     * initialize the new segment before closing s->write_fd so a failed rotation leaves the previously active
+     * segment untouched and usable. */
+    if (s->write_fd >= 0 && !SPOOL_MUT("rotatenosync") && fsync(s->write_fd) != 0) {
+        if (spool_fail_locked(s, "fsync of a segment at rotation") != 0) {
+            close(fd);
+            return TSDB_ERR_IO;
+        }
+    }
+    if (!SPOOL_MUT("segdirnosync") && fsync_dir(s->spool_dir) != 0) {
+        if (spool_fail_locked(s, "fsync of the directory after a new segment") != 0) {
+            close(fd);
+            return TSDB_ERR_IO;
+        }
+    }
+    if (s->write_fd >= 0)
+        close(s->write_fd);
     s->next_seg_id = id + 1;
     disk_seg *seg = &s->segs[s->nsegs++];
     seg->id = id;
@@ -1373,11 +1477,17 @@ static int append_frame_to_disk_locked(tsdbc_spool *s, const uint8_t *frame, uin
     }
     disk_seg *cur = &s->segs[s->nsegs - 1];
     int rc = pwrite_full(s->write_fd, frame, frame_len, cur->write_off);
-    if (rc == 0 && s->fsync_writes && fsync(s->write_fd) != 0)
-        rc = TSDB_ERR_IO;
     if (rc != 0) {
+        int e = errno;
         truncate_quiet(s->write_fd, cur->write_off);
-        return rc;
+        /* EIO: writeback of this file failed and its earlier pages may be gone too (ENOSPC and the like are not
+         * that, and fail just the call) */
+        return e == EIO && !SPOOL_MUT("weioplain") ? spool_fail_locked(s, "a write of a segment") : rc;
+    }
+    if (s->fsync_writes && fsync(s->write_fd) != 0) {
+        truncate_quiet(s->write_fd, cur->write_off);
+        if (spool_fail_locked(s, "fsync of a segment") != 0)
+            return TSDB_ERR_IO;
     }
     cur->write_off += frame_len;
     cur->records += orig_records;
@@ -1708,6 +1818,17 @@ static int build_spill_batch_locked(const tsdbc_spool *s, uint8_t **frame_out, u
     return 0;
 }
 
+/* Makes every record appended to the segments durable: the active segment (the others were synced at rotation; every
+ * segment's directory entry was synced when it was made, create_new_segment_locked). */
+static int sync_segments_locked(tsdbc_spool *s)
+{
+    if (s->failed)
+        return TSDB_ERR_IO;
+    if (s->write_fd >= 0 && fsync(s->write_fd) != 0 && spool_fail_locked(s, "fsync of a segment") != 0)
+        return TSDB_ERR_IO;
+    return 0;
+}
+
 /* Spills all records in the memory ring to disk in FIFO order, using compressed FLAG_BATCH when smaller. */
 static int spill_ring_to_disk_locked(tsdbc_spool *s, bool force_fsync)
 {
@@ -1743,12 +1864,7 @@ static int spill_ring_to_disk_locked(tsdbc_spool *s, bool force_fsync)
             }
         }
     }
-    if (force_fsync && s->write_fd >= 0) {
-        if (fsync(s->write_fd) != 0)
-            return TSDB_ERR_IO;
-        (void)fsync_dir(s->spool_dir);
-    }
-    return 0;
+    return force_fsync ? sync_segments_locked(s) : 0;
 }
 
 /* ------------------------------------------------------------------ DropOldest eviction */
@@ -2037,7 +2153,7 @@ static void ack_up_to_locked(tsdbc_spool *s, uint64_t up_to_seq, bool rejected, 
     if (disk_popped > 0 || unlinked_seg) {
         s->cursor_dirty = true;
         s->acks_since_cursor += disk_popped;
-        if (s->acked_seq > s->persisted_acked_seq &&
+        if (!s->failed && s->acked_seq > s->persisted_acked_seq &&
             (unlinked_seg || s->nsegs == 0 || s->acks_since_cursor >= SPOOL_CURSOR_EVERY)) {
             if (write_cursor_file(s, s->acked_seq) == 0) {
                 s->persisted_acked_seq = s->acked_seq;
@@ -2467,7 +2583,7 @@ static void skip_corrupt_frame_locked(tsdbc_spool *s, uint64_t bad_seq)
         }
         s->cursor_dirty = true;
         s->acks_since_cursor += rorig;
-        if (s->acked_seq > s->persisted_acked_seq &&
+        if (!s->failed && s->acked_seq > s->persisted_acked_seq &&
             (unlinked || s->nsegs == 0 || s->acks_since_cursor >= SPOOL_CURSOR_EVERY)) {
             if (write_cursor_file(s, s->acked_seq) == 0) {
                 s->persisted_acked_seq = s->acked_seq;
@@ -2518,8 +2634,8 @@ static void *drainer_main(void *arg)
         pthread_mutex_lock(&s->mu);
         if (retry_nbatch == 0)
             s->in_flight_seq = 0;
-        while (!s->closed && s->queued_records == 0 && retry_nbatch == 0)
-            pthread_cond_wait(&s->drain_cv, &s->mu);
+        while (!s->closed && ((s->failed && !SPOOL_MUT("drainon")) || (s->queued_records == 0 && retry_nbatch == 0)))
+            pthread_cond_wait(&s->drain_cv, &s->mu); /* a failed spool sends nothing more (spool_fail_locked) */
         if (s->closed) {
             s->in_flight_seq = 0;
             pthread_mutex_unlock(&s->mu);
@@ -2550,7 +2666,8 @@ static void *drainer_main(void *arg)
                 if (retry_nbatch == 0)
                     s->in_flight_seq = 0;
                 s->connected = 0;
-                s->last_error = rc;
+                if (!s->failed) /* a fail-stop keeps its error for stats */
+                    s->last_error = rc;
                 pthread_mutex_unlock(&s->mu);
                 uint64_t wait_ms = jitter_backoff_ms(backoff_ms, &rng);
                 backoff_ms = backoff_ms < s->max_backoff_ms / 2 ? backoff_ms * 2 : s->max_backoff_ms;
@@ -2564,7 +2681,8 @@ static void *drainer_main(void *arg)
             pthread_mutex_lock(&s->mu);
             s->connected = 1;
             s->reconnects += 1;
-            s->last_error = 0;
+            if (!s->failed) /* a fail-stop keeps its error for stats */
+                s->last_error = 0;
             pthread_mutex_unlock(&s->mu);
             continue;
         }
@@ -2601,7 +2719,8 @@ static void *drainer_main(void *arg)
                 next_idemp_seq = tsdbc_spool_get_seq(conn);
                 free_peek_frames(batch, nbatch);
                 pthread_mutex_lock(&s->mu);
-                s->last_error = perm_err;
+                if (!s->failed) /* a fail-stop keeps its error for stats */
+                    s->last_error = perm_err;
                 ack_up_to_locked(s, bseq, false, true, b_drained, b_rejected);
                 pthread_mutex_unlock(&s->mu);
                 backoff_ms = s->initial_backoff_ms;
@@ -2625,7 +2744,8 @@ static void *drainer_main(void *arg)
             pthread_mutex_lock(&s->mu);
             s->in_flight_seq = retry_batch[retry_nbatch - 1].seq;
             s->connected = 0;
-            s->last_error = rc;
+            if (!s->failed) /* a fail-stop keeps its error for stats */
+                s->last_error = rc;
             pthread_mutex_unlock(&s->mu);
             uint64_t wait_ms = jitter_backoff_ms(backoff_ms, &rng);
             backoff_ms = backoff_ms < s->max_backoff_ms / 2 ? backoff_ms * 2 : s->max_backoff_ms;
@@ -2639,7 +2759,8 @@ static void *drainer_main(void *arg)
             uint64_t last_seq = batch[nbatch - 1].seq;
             free_peek_frames(batch, nbatch);
             pthread_mutex_lock(&s->mu);
-            s->last_error = 0;
+            if (!s->failed)
+                s->last_error = 0;
             ack_up_to_locked(s, last_seq, false, false, 0, 0);
             pthread_mutex_unlock(&s->mu);
             backoff_ms = s->initial_backoff_ms;
@@ -2654,14 +2775,15 @@ static void *drainer_main(void *arg)
                 if (rc == SPOOL_ERR_LOCAL_CORRUPT) {
                     skip_corrupt_frame_locked(s, seq);
                 } else {
-                    s->last_error = rc;
+                    if (!s->failed) /* a fail-stop keeps its error for stats */
+                        s->last_error = rc;
                     ack_up_to_locked(s, seq, true, false, 0, 0);
                 }
                 pthread_mutex_unlock(&s->mu);
                 continue;
             }
             /* Replay one by one to isolate offending or corrupt record(s) without losing valid siblings */
-            bool broke = false;
+            bool broke = false, stop = false;
             size_t fail_idx = 0;
             uint64_t fail_base = next_idemp_seq;
             for (size_t i = 0; i < nbatch; i++) {
@@ -2671,17 +2793,22 @@ static void *drainer_main(void *arg)
                 if (irc == 0) {
                     next_idemp_seq = tsdbc_spool_get_seq(conn);
                     pthread_mutex_lock(&s->mu);
-                    s->last_error = 0;
+                    if (!s->failed)
+                        s->last_error = 0;
                     ack_up_to_locked(s, batch[i].seq, false, false, 0, 0);
+                    stop = s->failed;
                     pthread_mutex_unlock(&s->mu);
                 } else if (is_permanent_record_error(irc)) {
                     pthread_mutex_lock(&s->mu);
-                    s->last_error = irc;
+                    if (!s->failed)
+                        s->last_error = irc;
                     ack_up_to_locked(s, batch[i].seq, true, false, 0, 0);
+                    stop = s->failed;
                     pthread_mutex_unlock(&s->mu);
                 } else if (irc == SPOOL_ERR_LOCAL_CORRUPT) {
                     pthread_mutex_lock(&s->mu);
                     skip_corrupt_frame_locked(s, batch[i].seq);
+                    stop = s->failed;
                     pthread_mutex_unlock(&s->mu);
                 } else {
                     rc = irc;
@@ -2690,6 +2817,8 @@ static void *drainer_main(void *arg)
                     broke = true;
                     break;
                 }
+                if (stop) /* a cursor sync failed: the drainer sends nothing more (fail-stop) */
+                    break;
             }
             if (!broke) {
                 free_peek_frames(batch, nbatch);
@@ -2719,7 +2848,8 @@ static void *drainer_main(void *arg)
         pthread_mutex_lock(&s->mu);
         s->in_flight_seq = (retry_nbatch > 0) ? retry_batch[retry_nbatch - 1].seq : 0;
         s->connected = 0;
-        s->last_error = rc;
+        if (!s->failed) /* a fail-stop keeps its error for stats */
+            s->last_error = rc;
         pthread_mutex_unlock(&s->mu);
         uint64_t wait_ms = jitter_backoff_ms(backoff_ms, &rng);
         backoff_ms = backoff_ms < s->max_backoff_ms / 2 ? backoff_ms * 2 : s->max_backoff_ms;
@@ -3154,10 +3284,11 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
     }
 
     pthread_mutex_lock(&s->mu);
-    if (s->closed) {
+    if (s->closed || (s->failed && !SPOOL_MUT("wfailok"))) {
+        int crc = s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
         pthread_mutex_unlock(&s->mu);
         free(frame);
-        return TSDB_ERR_STOPPED;
+        return crc;
     }
 
     /* If the memory ring is non-empty and this write would overflow mem_limit or max_bytes,
@@ -3174,15 +3305,16 @@ int tsdbc_spool_write_values(tsdbc_spool *s, const char *series, const char *pat
 
     if (s->full_policy == TSDBC_SPOOL_BLOCK) {
         s->active_waiters++;
-        while (!s->closed && queued_bytes_locked(s) + frame_len > s->max_bytes)
+        while (!s->closed && !s->failed && queued_bytes_locked(s) + frame_len > s->max_bytes)
             pthread_cond_wait(&s->space_cv, &s->mu);
         s->active_waiters--;
-        if (s->closed) {
+        if (s->closed || (s->failed && !SPOOL_MUT("wfailok"))) {
+            int crc = s->closed ? TSDB_ERR_STOPPED : TSDB_ERR_IO;
             if (s->active_waiters == 0)
                 pthread_cond_signal(&s->waiters_cv);
             pthread_mutex_unlock(&s->mu);
             free(frame);
-            return TSDB_ERR_STOPPED;
+            return crc;
         }
     } else {
         uint64_t cur = queued_bytes_locked(s);
@@ -3253,7 +3385,14 @@ int tsdbc_spool_flush(tsdbc_spool *s, int timeout_ms)
     }
     int rc = 0;
     s->active_waiters++;
-    while (!s->closed && s->queued_records > 0 && s->acked_seq < target_seq) {
+#ifdef TSDBC_TEST_HOOKS
+    if (tsdbc_test_spool_flush_hook) {
+        pthread_mutex_unlock(&s->mu);
+        tsdbc_test_spool_flush_hook(s);
+        pthread_mutex_lock(&s->mu);
+    }
+#endif
+    while (!s->closed && !s->failed && s->queued_records > 0 && s->acked_seq < target_seq) {
         if (timeout_ms < 0) {
             pthread_cond_wait(&s->flush_cv, &s->mu);
         } else {
@@ -3271,14 +3410,45 @@ int tsdbc_spool_flush(tsdbc_spool *s, int timeout_ms)
             }
         }
     }
+    /* What flush returned 0 for stays delivered across a power loss: the cursor is written now, not only at the next
+     * segment unlink or SPOOL_CURSOR_EVERY acks (records appended behind the target keep the active segment, so neither
+     * comes), or a replay after a cut would send acknowledged records again and an older value could win over a later
+     * write of another client. */
+    if (rc == 0 && !s->closed && !s->failed && s->cursor_dirty && s->acked_seq > s->persisted_acked_seq &&
+        !SPOOL_MUT("flushnocursor")) {
+        int crc = write_cursor_file(s, s->acked_seq);
+        if (crc == 0) {
+            s->persisted_acked_seq = s->acked_seq;
+            s->acks_since_cursor = 0;
+            s->cursor_dirty = false;
+        } else {
+            rc = crc;
+        }
+    }
     s->active_waiters--;
-    if (rc == 0 && s->closed && s->queued_records > 0 && s->acked_seq < target_seq)
-        rc = TSDB_ERR_STOPPED;
+    if (s->failed)
+        rc = TSDB_ERR_IO; /* acked or not, a cursor or segment this spool wrote may not be durable */
+    else if (rc == 0 && s->closed &&
+             ((s->queued_records > 0 && s->acked_seq < target_seq) ||
+              (s->cursor_dirty && s->persisted_acked_seq < (s->acked_seq < target_seq ? s->acked_seq : target_seq) &&
+               !SPOOL_MUT("flushcloserace"))))
+        rc = TSDB_ERR_STOPPED; /* a close that began meanwhile writes the cursor only once this flush is gone: what
+                                  was acknowledged is not behind a durable cursor yet, so 0 would promise too much */
     if (s->closed && s->active_waiters == 0)
         pthread_cond_signal(&s->waiters_cv);
     pthread_mutex_unlock(&s->mu);
     return rc;
 }
+
+#ifdef TSDBC_TEST_HOOKS
+int tsdbc_test_spool_fail(tsdbc_spool *s)
+{
+    pthread_mutex_lock(&s->mu);
+    int rc = spool_fail_locked(s, "a test's planted failure");
+    pthread_mutex_unlock(&s->mu);
+    return rc;
+}
+#endif
 
 int tsdbc_spool_stats_get(tsdbc_spool *s, tsdbc_spool_stats *out)
 {
@@ -3299,39 +3469,48 @@ int tsdbc_spool_stats_get(tsdbc_spool *s, tsdbc_spool_stats *out)
     out->reconnects = s->reconnects;
     out->connected = s->connected;
     out->last_error = s->last_error;
+    out->failed = s->failed ? 1 : 0;
     pthread_mutex_unlock(&s->mu);
     return 0;
 }
 
-void tsdbc_spool_close(tsdbc_spool *s)
+int tsdbc_spool_close(tsdbc_spool *s)
 {
     if (!s)
-        return;
+        return 0;
 
+    int rc = 0;
     pthread_mutex_lock(&s->mu);
     if (!s->closed) {
         s->closed = true;
-        if (s->ring_count > 0) {
-            int src = spill_ring_to_disk_locked(s, true);
-            if (src != 0) {
+        /* the promise of close(): every record still queued is on disk, durable (sync_segments_locked); a failed
+         * spool writes nothing more, its reopen recovers from what is on disk */
+        int src = s->failed ? TSDB_ERR_IO
+                  : s->ring_count > 0 ? spill_ring_to_disk_locked(s, true)
+                  : SPOOL_MUT("closenosync") ? 0
+                                      : sync_segments_locked(s);
+        rc = src;
+        if (src != 0 || s->failed) {
+            if (s->ring_count > 0)
                 fprintf(stderr, "tsdb_spool: failed to spill %zu queued record(s) to %s on close: %s\n",
-                        s->ring_count, s->spool_dir, tsdbc_strerror(src));
-                while (s->ring_count > 0) {
-                    uint32_t flen = s->ring[s->ring_head].frame_len;
-                    ring_pop_head_locked(s);
-                    s->queued_records -= 1;
-                    s->dropped_records += 1;
-                    s->dropped_bytes += flen;
-                }
+                        s->ring_count, s->spool_dir, tsdbc_strerror(src ? src : TSDB_ERR_IO));
+            while (s->ring_count > 0) {
+                uint32_t flen = s->ring[s->ring_head].frame_len;
+                ring_pop_head_locked(s);
+                s->queued_records -= 1;
+                s->dropped_records += 1;
+                s->dropped_bytes += flen;
             }
-        } else if (s->write_fd >= 0) {
-            (void)fsync(s->write_fd);
         }
         pthread_cond_broadcast(&s->drain_cv);
         pthread_cond_broadcast(&s->space_cv);
         pthread_cond_broadcast(&s->flush_cv);
     }
     pthread_mutex_unlock(&s->mu);
+#ifdef TSDBC_TEST_HOOKS
+    if (tsdbc_test_spool_close_hook)
+        tsdbc_test_spool_close_hook(s);
+#endif
 
     if (s->drainer_started) {
         pthread_join(s->drainer, NULL);
@@ -3344,13 +3523,19 @@ void tsdbc_spool_close(tsdbc_spool *s)
         pthread_cond_wait(&s->waiters_cv, &s->mu);
     pthread_mutex_unlock(&s->mu);
 
-    if (s->cursor_dirty && s->acked_seq > s->persisted_acked_seq) {
-        (void)write_cursor_file(s, s->acked_seq);
+    /* a cursor that fails here only costs a replay of acknowledged records at the next open (write_cursor_file
+     * reports it); the segments were synced above and the drainer only reads them */
+    if (!s->failed && s->cursor_dirty && s->acked_seq > s->persisted_acked_seq &&
+        write_cursor_file(s, s->acked_seq) == 0) {
         s->persisted_acked_seq = s->acked_seq;
         s->cursor_dirty = false;
     }
-    if (s->write_fd >= 0)
-        (void)fsync(s->write_fd);
+    /* a sync that failed here (or before) is told: the application must not take the records for durable, and in
+     * the same boot a reopen cannot tell the lost pages from the page cache it reads (fsyncgate) */
+    if (rc == 0 && s->failed)
+        rc = TSDB_ERR_IO;
+    if (SPOOL_MUT("closehidesfail"))
+        rc = 0;
 
     pthread_cond_destroy(&s->waiters_cv);
     pthread_cond_destroy(&s->flush_cv);
@@ -3358,4 +3543,5 @@ void tsdbc_spool_close(tsdbc_spool *s)
     pthread_cond_destroy(&s->drain_cv);
     pthread_mutex_destroy(&s->mu);
     free_spool_struct(s);
+    return rc;
 }

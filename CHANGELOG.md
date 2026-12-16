@@ -6,6 +6,49 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [Unreleased]
+
+- **Client spool: no fsync result ignored, fail-stop on a failed one (`client/tsdb_spool.c`, `client/rust/src/spool.rs`,
+  `client/python/src/spool.rs`, `client/java/.../TsdbSpool.java`).**
+  - The directory fsync after the cursor rename and after a new segment, the fsync of the old segment at rotation, the
+    cursor file's fsync and the spool directory's creation are now checked. A failed fsync (or segment write) stops the
+    spool: every later write and flush fails, `stats.failed` (C `tsdbc_spool_stats.failed`, Rust/Python `failed`, Java
+    `SpoolStats.failed()`) says so, and only a reopen recovers, from what is on disk (a retried fsync proves nothing).
+    Java stops the spool on any failed segment write, ENOSPC included: the JDK gives no errno, only strerror's text in
+    the locale's language, so EIO cannot be told apart (C and Rust fail just the call on ENOSPC).
+  - `tsdbc_spool_close` now returns `int` (a caller that ignored the old `void` still compiles): `TSDB_ERR_IO` when a
+    write or fsync failed before or during the close, so records may be lost. Rust's `close()` returns `Err` for it,
+    Java's `close()` throws `TsdbException` (`ERR_IO`) after its cleanup.
+  - **ABI break of the C client:** `tsdbc_spool_stats` grew from 104 to 112 bytes (`int failed`). A program built
+    against an older `tsdb_spool.h` that calls `tsdbc_spool_stats_get` through this `libtsdbclient.so` has 8 bytes
+    written past its struct: rebuild it. Java's `SpoolStats` record has a new component (`failed`), a source and
+    binary change for code that constructs or deconstructs it.
+  - `tsdbc_spool_flush` (and Rust's, Python's and Java's `flush`) returning 0 now also means the cursor is durable
+    past the flushed records, so no later open sends them again, power loss included. Before, the cursor was written
+    only when a segment was unlinked, the spool ran empty or every 64 acknowledged records: with writers appending
+    while flush waited, up to 63 acknowledged records could be sent again after a crash. A flush that meets a close
+    begun meanwhile answers STOPPED rather than 0 (the close writes the cursor after it).
+  - Records acknowledged without a flush are still delivered at least once: one not yet behind a durable cursor is
+    sent again after a crash. On a default series (duplicate timestamps kept) that is a second row; on a
+    `TSDB_SERIES_UNIQUE_TS` series (last write wins) the replayed older value replaces a later write of another
+    client to the same timestamp. Flush before another writer may write the same timestamps.
+  - Tests: `test_spool --crash` (in `make test-net`) cuts power and injects EIO at every file operation of append,
+    rotation, ring spill and cursor save under crashfs, with tsdbd as the drain target, and plants
+    `fsyncignore curdirnosync segdirnosync rotatenosync currenamefirst mkdirnosync closehidesfail wfailok weioplain
+    drainon nowake closenosync mkdirmid flushnocursor flushcloserace parentdenied mkdirkeep`; the child goes on writing after an error (no write may succeed
+    once the spool reported failed), its last record is larger than `mem_bytes` and the spool lies three directories
+    down. `test_flush_cursor_durable` (also with a close racing the flush), `test_fail_wakes_waiters`,
+    `test_failed_spool_sends_nothing` and `test_open_under_unreadable_parent` check flush's cursor, the wake-up of
+    `TSDBC_SPOOL_BLOCK` writers and flush waiters, that a failed spool sends nothing, and opens under a parent the
+    process may not read (an existing spool opens; a new one fails and leaves no directory behind).
+    The Rust and Java spools route every fsync after open through a test seam: `every_failed_fsync_stops_the_spool` /
+    `everyFailedFsyncStopsTheSpool` fail each fsync of a workload of writes, rotations, flushes and a close in turn
+    (fsync per write on and off) and require that call and every later one to fail; `flush_writes_the_cursor` /
+    `flushWritesTheCursor` check flush's durable cursor and `failedWriteStopsTheSpoolInAnyLocale` a non-English EIO.
+    Like C's `mkdir_p`, the Rust and Java spools remove a directory they made when its parent's fsync fails and sync
+    the spool directory's parent on every open (an existing parent they may not open excepted):
+    `open_under_unreadable_parent_keeps_no_directory` / `openUnderUnreadableParentKeepsNoDirectory`.
+
 ## [0.12.1] - 2026-12-15
 
 **Compat triple & upgrades:** `0.12.1` keeps the `0.12.0` compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) at **`11 14 13`** (`level 1`; wire protocol **`16`**, floor **`16`**; embedded C ABI **`8`**). Rolling binary upgrades from `0.12.0` are supported (`tsdb cluster upgrade check` / `node prepare` / `upgrade finish`); upgrades from `0.11.x` still require the maintenance window described under `0.12.0`.
