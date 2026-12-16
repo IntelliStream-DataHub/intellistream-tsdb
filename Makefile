@@ -257,7 +257,7 @@ BINS := $(B)/tsdb $(B)/tsdb-bench $(B)/test_tsdb
 
 all: $(LIB) $(B)/libtsdbd_core.a $(B)/libtsdb.$(SOEXT) $(B)/tsdb $(B)/tsdb-bench $(B)/codec-bench $(B)/insert-bench $(B)/tsdbd $(CLIB) $(B)/libtsdbclient.$(SOEXT) $(B)/tsdbc-bench $(B)/outage-load $(B)/scale-bench $(B)/type-bench $(B)/twa-bench $(B)/fold-bench $(B)/threads-bench $(B)/wtail-bench $(B)/decode-bench $(B)/link-bench $(B)/tier-bench $(B)/dropcache $(EC_BENCH)
 
-$(B)/%.o: src/%.c src/internal.h src/scrub.h src/stats_priv.h src/compat.h src/ext80.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h $(R7_HDR) | $(B)
+$(B)/%.o: src/%.c src/internal.h src/busguard.h src/scrub.h src/stats_priv.h src/compat.h src/ext80.h src/levels.h src/bitpack.h src/fpmode.h include/tsdb.h $(R7_HDR) | $(B)
 	$(CC) $(CFLAGS) -c -o $@ $<
 # simd.c includes its kernels twice each (SSE and AVX, AVX and AVX2)
 $(B)/simd.o: src/simd_avx.inc src/simd_sse.inc
@@ -518,7 +518,7 @@ BT_TARGETS := test-groups-1 test-groups-2 test-groups-3 test-groups-4 test-group
 UNITS_GROUPS := test-units-c test-units-d test-units-e test-units-f test-units-g test-units-h1 test-units-h2 test-units-h3 test-units-h4 test-units-h5 test-units-i
 UNITS_B_GROUPS := test-units-b2 test-units-b3 test-units-b4 test-units-b5 test-units-b6 test-units-b7 test-units-b8 test-units-b9
 # the binaries of `make test`, once: the groups below build the same set, so that a binary added here is built for every group
-TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
+TEST_BINS := $(B)/test_props $(B)/test_tsdb $(B)/test_sched $(B)/test_multi $(B)/test_latest $(B)/test_threads $(B)/test_buckets $(B)/test_shared $(B)/test_dlopen $(B)/test_compat $(B)/test_dirscan $(B)/test_failstop $(B)/test_graveyard $(B)/test_abandon $(B)/test_recover $(B)/test_damage $(B)/test_upgrade $(B)/test_fno $(B)/test_diverge $(B)/test_intents $(B)/test_drops $(B)/test_fwd $(B)/test_replfile $(B)/test_crashfs $(B)/log-writes-replay $(B)/test_log_writes_replay $(B)/test_replica $(B)/test_snapshot $(B)/test_bkcut $(B)/test_bkstore $(B)/test_cbackup $(B)/test_bkexport $(B)/test_cvol $(B)/test_cvolfs $(B)/test_disks $(B)/test_rawdisk $(B)/test_statever $(B)/test_tiers $(B)/test_scrub $(B)/test_busguard $(B)/test_chunkscrub $(B)/test_chunkmove $(B)/test_feedstore $(if $(filter Darwin,$(UNAME_S)),,$(B)/test_crashfs_old) $(B)/test_types $(B)/test_delete $(B)/test_v012 $(B)/test_levels $(B)/test_server $(B)/test_server_multi $(B)/test_stability $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_follow $(B)/test_volumes $(B)/test_group $(B)/test_lttb $(B)/test_twa $(B)/test_spread $(B)/test_limits $(B)/test_small_parts $(B)/test_classes $(B)/test_crafted $(B)/test_gindex $(B)/test_flush_tail $(B)/test_stats $(B)/test_tenants $(B)/test_tn_race $(B)/test_tzfiles $(B)/test_export $(B)/test_crypto $(B)/test_users $(B)/test_auth $(B)/test_auth_ops $(B)/test_readonly $(B)/test_stats_net $(B)/test_hooks $(B)/tsdb-bench $(FUZZ_HARNESSES:%=$(B)/fuzz-%) $(B)/tsdbd $(CRASHFS_SO) $(B)/tsdb $(B)/fuzz_frames $(B)/test_out_send $(B)/sim_repl $(B)/sim_repl_mut $(B)/test_repl $(B)/test_repl_mut $(B)/test_meta $(B)/test_meta_mut $(B)/test_cluster $(B)/test_peerlink $(B)/test_replwire $(B)/test_margins $(B)/test_pout $(B)/test_pace $(B)/test_place $(B)/test_plrdma $(B)/test_clock $(B)/test_iostat
 $(UNITS_GROUPS) test-groups $(BT_TARGETS): $(TEST_BINS)
 test: $(TEST_BINS)
 	./$(B)/test_tsdb $(SCRATCH)
@@ -529,6 +529,7 @@ test: $(TEST_BINS)
 	./$(B)/test_threads $(SCRATCH)
 	./$(B)/test_buckets $(SCRATCH)
 	LD_LIBRARY_PATH=$(B) DYLD_LIBRARY_PATH=$(B) ./$(B)/test_shared $(SCRATCH)
+	./$(B)/test_dlopen $(SCRATCH) ./$(B)/libtsdb.$(SOEXT)
 	./$(B)/test_compat $(SCRATCH)
 	TSDB_FAST_FSYNC=1 ./$(B)/test_compat $(SCRATCH)
 	./$(B)/test_failstop $(SCRATCH)
@@ -671,6 +672,8 @@ test-units-g:
 	$(if $(EC_OBJ),$(MUT) --name test_tiers --list "tiersnosync nodbid samedev" -- ./$(B)/test_tiers --mutant @M@ @D@) # each planted bug must fail it
 	$(if $(filter Darwin,$(UNAME_S)),,OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_scrub $(SCRATCH)
 	$(MUT) --name test_scrub --list "youngskipgranule youngmmap" -- $(if $(filter Darwin,$(UNAME_S)),,env OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_scrub --mutant @M@ @D@ # each planted bug must fail it
+	./$(B)/test_busguard $(SCRATCH)
+	$(if $(findstring -fsanitize=thread,$(CFLAGS)),,$(MUT) --name test_busguard --list "noguard leavearmed nomark nofp" -- ./$(B)/test_busguard --mutant @M@ @D@) # each planted bug must fail it (no guard under TSan)
 	$(if $(filter Darwin,$(UNAME_S)),,OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_chunkscrub $(SCRATCH)
 	$(if $(EC_OBJ),$(MUT) --name test_chunkscrub --list "scrubskipcell scrubeioclean scrubrestart" -- $(if $(filter Darwin,$(UNAME_S)),,env OUTAGEFS_LIB=$(B)/liboutagefs.so )./$(B)/test_chunkscrub --mutant @M@ @D@) # each planted bug must fail it
 	./$(B)/test_chunkmove $(SCRATCH)
@@ -861,7 +864,7 @@ test-meta-mutants-1 test-meta-mutants-2: test-meta-mutants-%: $(B)/test_meta_mut
 	tests/meta_mutants.sh --part $*/2 $(B)/test_meta_mut
 
 RDMAFAKE_ON := $(and $(filter 1,$(TSDB_TEST_HOOKS)),$(filter Linux,$(UNAME_S)))
-test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_hooks $(B)/test_stability $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
+test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_spool $(B)/test_client_rdma_fallback $(B)/test_client_rdma_dev $(B)/test_wire $(B)/test_server $(B)/test_server_multi $(B)/test_auth $(B)/test_auth_ops $(B)/test_stats_net $(B)/test_hooks $(B)/test_stability $(B)/busguard-client $(B)/tsdbd $(B)/tsdb $(CRASHFS_SO) $(if $(RDMAFAKE_ON),$(B)/tsdbd-rdmafake)
 	TSDBD=$(TSDBD) ./$(B)/test_ports
 	./$(B)/test_client
 	./$(B)/test_client_rdma_fallback
@@ -877,6 +880,7 @@ test-net: $(B)/test_readonly $(B)/test_ports $(B)/test_client $(B)/test_spool $(
 	    TSDBD_IO=$$io ./$(B)/test_hooks $(SCRATCH) && \
 	    $(if $(RDMAFAKE_ON),TSDBD_RDMAFAKE=$(B)/tsdbd-rdmafake TSDBD_IO=$$io tests/test_rdma_server.sh $(SCRATCH) &&) \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_spool $(SCRATCH) && \
+	    $(if $(findstring -fsanitize=thread,$(CFLAGS)),echo "test_busguard_server: skipped under ThreadSanitizer (no SIGBUS guard)" &&,B=$(B) TSDBD_IO=$$io tests/test_busguard_server.sh $(SCRATCH) &&) \
 	    TSDBD=$(TSDBD) TSDBD_IO=$$io ./$(B)/test_stability || exit 1; done
 
 # the portability headers (macOS shims) are part of these tests and of the server
@@ -2070,6 +2074,10 @@ print-ec:
 $(B)/test_ecnames: tests/test_ecnames.c src/internal.h $(R7_HDR) $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
+# a SIGBUS under a part mapping fails the call, not the process (src/busguard.c), and its mutants
+$(B)/test_busguard: tests/test_busguard.c src/internal.h src/busguard.h $(LIB)
+	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
 # R12 (r12-young): pread-only young-part and .ec scrub, outagefs EIO (no SIGBUS), concurrent merges/drops, and mutants
 $(B)/test_scrub: tests/test_scrub.c tests/outagefs_ctl.h tests/watchdog.h src/internal.h src/scrub.h $(R7_HDR) $(LIB) $(CRASHFS_SO)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
@@ -2224,6 +2232,9 @@ $(B)/test_compat: tests/test_compat.c src/compat.h tests/portable.h
 
 $(B)/test_dirscan: tests/test_dirscan.c src/compat.h src/internal.h src/snapshot.h src/replica.h src/feed.h tests/scratch.h tests/watchdog.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+
+$(B)/test_dlopen: tests/test_dlopen.c $(B)/libtsdb.$(SOEXT)
+	$(CC) $(CFLAGS) -o $@ $< -ldl
 
 $(B)/test_shared: tests/test_shared.c $(B)/libtsdb.$(SOEXT)
 	$(CC) $(CFLAGS) -o $@ $< -L$(B) -ltsdb -ldl $(if $(filter Darwin,$(UNAME_S)),-Wl$(comma)-rpath$(comma)@loader_path)
@@ -3138,6 +3149,10 @@ test-almalinux10:
 # The programs in examples/ are what the README's quick start builds and runs.
 $(B)/embedded-example: examples/embedded.c include/tsdb.h include/tsdb_calendar.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
+
+# the client of tests/test_busguard_server.sh: one raw query through tsdbd
+$(B)/busguard-client: tests/busguard_client.c client/tsdb_client.h $(CLIB)
+	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)
 
 $(B)/client-example: examples/client.c client/tsdb_client.h include/tsdb_calendar.h $(CLIB)
 	$(CC) $(CFLAGS) -Iclient -o $@ $< $(CLIB) $(ZSTD_LIB) -lpthread -lm $(LINK_EXTRA)

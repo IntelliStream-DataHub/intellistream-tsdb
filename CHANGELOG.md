@@ -6,6 +6,10 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [Unreleased]
+
+- **A read error under a part's mapping fails one call, not the process (`src/busguard.[ch]`).** A bad sector, or a part file truncated or failing under the mapping (NFS), raised SIGBUS and ended tsdbd with every volume. Granule decodes, index searches, merge and settle copies and the statistics sweep now run under a thread-local guard: the fault fails that call with `TSDB_ERR_IO`, the part is marked damaged (out of merges and drops) and named in one log line, and other parts and volumes answer on. tsdbd installs the handler at start; embedded hosts opt in with the new `tsdb_sigbus_guard_install()` (chained to the handler that was there before; never installed by `tsdb_open`).
+
 ## [0.12.1] - 2026-12-15
 
 **Compat triple & upgrades:** `0.12.1` keeps the `0.12.0` compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) at **`11 14 13`** (`level 1`; wire protocol **`16`**, floor **`16`**; embedded C ABI **`8`**). Rolling binary upgrades from `0.12.0` are supported (`tsdb cluster upgrade check` / `node prepare` / `upgrade finish`); upgrades from `0.11.x` still require the maintenance window described under `0.12.0`.

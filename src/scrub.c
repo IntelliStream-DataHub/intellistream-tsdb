@@ -411,7 +411,12 @@ int eng_scrub_step(eng *db, uint64_t budget, scrub_cursor *cursor, scrub_report 
     }
 
     if (rc == TSDB_ERR_CORRUPT || rc == TSDB_ERR_IO) {
-        bool was_damaged = atomic_load_explicit(&p->damaged, memory_order_acquire);
+        /* a part marked by a SIGBUS of a query (busguard.h) is damaged but not yet reported: news to the scrub, once,
+         * by a flag of the scrub's own (fault_counted belongs to st_broken_parts, which a statistics walk may set
+         * first). Open: a scrub between part_mark_fault's two stores sees damaged without faulted and does not count
+         * it as news; only the counter and the log line depend on that, the volume is reported damaged either way. */
+        bool fault_news = atomic_load(&p->faulted) && !atomic_exchange(&p->fault_scrubbed, true);
+        bool was_damaged = atomic_load_explicit(&p->damaged, memory_order_acquire) && !fault_news;
         part_mark_payload(db, p, "scrub");
         report->damaged = 1;
         report->newly_damaged = !was_damaged;

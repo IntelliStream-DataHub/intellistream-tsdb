@@ -10884,6 +10884,15 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
         fprintf(stderr, "tsdbd: the peer cold ops do not start\n");
         return 1;
     }
+    /* a read error under a part's mapping fails that request with TSDB_ERR_IO and marks the part, never the whole
+     * process (src/busguard.h); before the open, whose threads (merges, statistics) read parts too */
+    int bgrc = tsdb_sigbus_guard_install();
+    if (bgrc != 0)
+        fprintf(stderr, "tsdbd: the SIGBUS guard is not installed (%s): a read error under a part's mapping ends the "
+                        "process%s\n", tsdb_strerror(bgrc),
+                bgrc == TSDB_ERR_INVALID
+                    ? " (AddressSanitizer: ASAN_OPTIONS=handle_sigbus=0; ThreadSanitizer: not supported)"
+                    : "");
     int rc = tsdb_open(dir, &o, &db);
     tn_free_list(tn_list, tn_n);
     if (rc) {

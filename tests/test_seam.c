@@ -45,6 +45,7 @@
  * the object its own).
  */
 #include "internal.h"
+#include "busguard.h"
 #include "chunk.h"
 #include "eccache.h"
 #include "ecgc.h"
@@ -60,11 +61,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 static int failures;
+/* the SIGBUS case (case_busguard) needs its own handler: ASan keeps SIGBUS unless told not to */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "handle_sigbus=0:allow_user_segv_handler=1"; }
+
 #define CHECK(c)                                                                                                       \
     do {                                                                                                               \
         if (!(c)) {                                                                                                    \
@@ -520,6 +527,57 @@ static void case_equal(h *x)
     CHECK(tier_vuuid(db) && memcmp(vu, tier_vuuid(db), 16) == 0 && memcmp(vu, zero, 16) != 0);
     printf("test_seam: equal: %zu parts, %" PRIu64 " granules read, %" PRIu64 " hits, %" PRIu64 " bytes cached\n",
            np, k2.misses, k2.hits, k2.bytes);
+}
+
+/* A read of an .ec part's index that faults (a cut file, a bad sector under the mapping) while the statistics count
+ * its granules in the cache (eccache_resident) fails that count and marks the part, never the process. In a child:
+ * the part's mapping is replaced there by an empty file, so every read of its index faults (the parts here are small:
+ * their index lies in the first page, which a one-page file would have kept readable). The parent's handle is closed
+ * before the fork and the child opens its own: a fork while the handle's threads run could leave a lock one of them
+ * held (a cache shard, stderr) locked for good in the child. */
+static void case_busguard(h *x)
+{
+    h_close(x);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        if (h_open(x, dbdir, NULL) != 0 || !x->db || attach_all(x->db, false) != (int)nobjs)
+            _exit(7);
+        part *all[MAXP], *p = NULL;
+        size_t na = list_parts(x->db, all, MAXP);
+        for (size_t i = 0; i < na && !p; i++)
+            if (all[i]->ec && !all[i]->ec->test_mark && all[i]->ix.n > 0 && all[i]->ix.e >= all[i]->map &&
+                all[i]->ix.e < all[i]->map + all[i]->map_len)
+                p = all[i];
+        if (!p)
+            _exit(8);
+        if (tsdb_sigbus_guard_install() != 0)
+            _exit(3); /* TSan, or a sanitizer that keeps SIGBUS */
+        char f[700];
+        snprintf(f, sizeof f, "%s/busguard_page", base);
+        int fd = open(f, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0 || ftruncate(fd, 0) != 0)
+            _exit(4);
+        if (mmap((void *)p->map, p->map_len, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) != (void *)p->map)
+            _exit(5);
+        uint64_t r = eccache_resident(p, 0, p->map_len);
+        _exit(r == 0 && atomic_load(&p->damaged) && !bg_armed() ? 0 : 6);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid);
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 3) {
+        printf("test_seam: busguard: skipped (no SIGBUS guard in this build)\n");
+        goto reopen;
+    }
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        fprintf(stderr, "test_seam: busguard: eccache_resident over a faulting index: status %#x%s\n", st,
+                WIFSIGNALED(st) ? " (GUARD MISSED: killed by a signal)" : "");
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    printf("test_seam: busguard: a faulting .ec index fails the residency count, the process goes on\n");
+reopen:
+    CHECK(h_open(x, dbdir, NULL) == 0);
+    if (x->db)
+        CHECK(attach_all(x->db, false) == (int)nobjs);
 }
 
 /* bytes flipped in two positions of every object (m = 2): RAW reads them, the crc refuses, the whole cells decode */
@@ -2564,6 +2622,9 @@ static void run(void)
         return;
     fill_db(x.db);
     case_equal(&x);
+    case_busguard(&x);
+    if (!x.db)
+        return;
     case_threads(&x, 0);
     case_threads(&x, 8);
     case_down(&x); /* before the damage: two stores away and two damaged positions would be more than m */

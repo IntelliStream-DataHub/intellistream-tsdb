@@ -471,4 +471,16 @@ static inline DIR *dir_open_own(int dirfd)
     return d;
 }
 
+/* busguard.c: which SIGBUS codes say "this address of a mapping has no backing" (a file truncated under the mapping,
+ * a page the disk could not read), the only faults a guarded read turns into TSDB_ERR_IO. Linux: BUS_ADRERR (a
+ * memory error the kernel poisoned is BUS_MCEERR_AR and is chained: the machine, not the file, is at fault). macOS
+ * reports a page past the end of a mapped file with other codes (KERN_PROTECTION_FAILURE turns into BUS_ADRALN or
+ * BUS_OBJERR), so any code the kernel set counts there (a developer instance). */
+#include <signal.h>
+#ifdef __APPLE__
+#define TSDB_BUS_IS_ADRERR(code) ((code) > 0)
+#else
+#define TSDB_BUS_IS_ADRERR(code) ((code) == BUS_ADRERR)
+#endif
+
 #endif

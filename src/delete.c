@@ -21,12 +21,13 @@
 
 #include <stdlib.h>
 
-/* whether part p holds rows of series s in [start, end) */
-static bool part_has(const part *p, uint32_t s, int64_t start, int64_t end)
+/* 1 if part p holds rows of series s in [start, end), 0 if not, TSDB_ERR_IO when its mapping fails (busguard.h:
+ * guarded, so a bad part fails the delete or replace, never the process) */
+static int part_has(const part *p, uint32_t s, int64_t start, int64_t end)
 {
     uint32_t gi, gj;
-    part_find(p, s, start, end, &gi, &gj);
-    return gi < gj;
+    int rc = part_find_g(p, "delete", false, s, start, end, &gi, &gj);
+    return rc ? rc : gi < gj;
 }
 
 /* Writes a pending tombstone-only part for [start, end) of series in one partition. */
@@ -52,16 +53,25 @@ static int range_partitions(eng *db, uint32_t series, int64_t start, int64_t end
     *n = 0;
     pthread_mutex_lock(&db->lock);
     int64_t *ps = malloc((db->nparts ? db->nparts : 1) * sizeof *ps);
-    for (size_t i = 0; ps && i < db->nparts; i++) {
+    int rc = ps ? 0 : TSDB_ERR_NOMEM;
+    for (size_t i = 0; rc == 0 && i < db->nparts; i++) {
         part *p = db->parts[i]; /* sorted by partition */
         if (p->max_ts < start || p->min_ts >= end || (*n && ps[*n - 1] == p->partition))
             continue;
-        if (part_has(p, series, start, end))
+        int h = part_has(p, series, start, end);
+        if (h < 0)
+            rc = h;
+        else if (h)
             ps[(*n)++] = p->partition;
     }
     pthread_mutex_unlock(&db->lock);
+    if (rc) {
+        free(ps);
+        ps = NULL;
+        *n = 0;
+    }
     *out = ps;
-    return ps ? 0 : TSDB_ERR_NOMEM;
+    return rc;
 }
 
 /* Exact check for whether any listed part of `partition` actually holds a row of `series` in [start, end).
@@ -101,11 +111,14 @@ static int partition_has_row(eng *db, int64_t partition, uint32_t series, int64_
         if (p->max_ts < start || p->min_ts >= end)
             continue;
         uint32_t gi, gj;
-        part_find(p, series, start, end, &gi, &gj);
+        res = part_find_g(p, "delete", false, series, start, end, &gi, &gj); /* index reads guarded: busguard.h */
         for (uint32_t g = gi; res == 0 && g < gj; g++) {
             /* part_find guarantees gx_ts_max(p, g) >= start && gx_ts_min(p, g) < end.
              * If either endpoint lies in [start, end), the granule definitely holds an in-range row. */
-            if (gx_ts_min(p, g) >= start || gx_ts_max(p, g) < end) {
+            int64_t mn, mx;
+            if ((res = gx_bounds_g(p, "delete", g, &mn, &mx)) != 0)
+                break;
+            if (mn >= start || mx < end) {
                 res = 1;
                 break;
             }
@@ -141,8 +154,12 @@ static int partition_has_row(eng *db, int64_t partition, uint32_t series, int64_
         } else {
             for (size_t i = 0; res == 0 && i < nchk; i++) {
                 granule gl;
-                gx_load(chk[i].p, chk[i].g, GW_LOC, &gl);
-                int rc = granule_read_map(cc, chk[i].p, &gl, 0, ts, NULL, chk[i].p->grows, true);
+                int rc = gx_load_g(chk[i].p, "delete", chk[i].g, GW_LOC, &gl);
+                if (rc != 0) {
+                    res = rc;
+                    break;
+                }
+                rc = granule_read_map(cc, chk[i].p, &gl, 0, ts, NULL, chk[i].p->grows, true);
                 if (rc != 0) {
                     res = rc;
                     break;

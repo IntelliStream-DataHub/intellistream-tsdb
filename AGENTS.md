@@ -2018,6 +2018,29 @@ cgroup, so `nice` does not keep your work out of its way.
   it is in a register; `test_tsdb` `test_ts_sorted`, `fuzz_codec` against the plain decoders), the window at the two
   ends; `GW_LOC` loads them. A new timestamp transform needs its `_sorted` form. With `fsync = 0` a power loss looks
   like damage and fails the open.
+- **A read of a part's mapping is guarded** (`src/busguard.[ch]`): a SIGBUS there (a bad sector, a file cut short or
+  failing on NFS) fails the call with `TSDB_ERR_IO` and marks the part (`part_mark_fault`: `damaged` and `faulted`,
+  counted in `st_broken_parts` by the next `part_count_fault`), never the process.
+  `bg_run(p, what, fn, arg)` / `bg_copy` wrap leaf calls: `granule_read_map`'s decode, `part_index_intact`,
+  `pw_copy_granule`, the first index search of a query, a latest search and a delete or replace (`part_find_g`,
+  `gx_bounds_g`, `gx_load_g` in query.c), the statistics' `part_walk`, residency samples (`res_pick_walk`), series
+  statistics (`sscx_part`: a call that meets the fault fails every series it asked), tenant counts and the granule
+  cache's residency count (`eccache_resident`), the retention
+  pass (`ttl_walk`: a marked part never expires, so it is never dropped), the settle's stripe and index copies. The jump
+  unwinds only `fn`'s frames, so a guarded `fn` takes no lock, makes no allocation its caller does not own and leaves
+  nothing half-updated; its caller's locks stay held and are released as usual. Only BUS_ADRERR inside the frame's
+  mapping jumps; every other SIGBUS goes to the saved handler or the default; the caller's MXCSR and x87 control word
+  are put back after a jump (the kernel resets them for the handler). The handler is installed by tsdbd
+  (`tsdb_sigbus_guard_install`), never by `tsdb_open`, and never under TSan (which a jump out of a handler breaks). A new read of `p->map` goes through `bg_run`/`bg_copy`, or is
+  added to the unguarded list: index reads after `part_find` inside one query (bucket, LTTB, TWA statistics, the
+  tombstone loop, a latest search's reads after `part_activate`), a merge's cursor reads after its re-hash (its
+  verbatim copies are guarded and stop the merge), the digests
+  of `ecdigest`/`eckeep`/`ecunsettle`, the latest table's warmer, folds and marks (`ltab.c`), class drops, switches
+  and checks (`classes.c`), the settle policy's hidden-rows estimate (`ecpolicy.c`), salvage's overlap check
+  (`ecswap.c`), the granule cache's index lookups and prefetch (`eccache.c`; its residency count is guarded), a
+  replica's ship hash (`replica.c`) and a snapshot install's verify (`snapshot.c`); a fault there still ends the process. The young scrub reports a faulted part as
+  news once (`fault_scrubbed`). `tests/test_busguard.c` (mutants `noguard leavearmed
+  nomark nofp`; test binaries set `handle_sigbus=0` in `__asan_default_options`), `tests/test_busguard_server.sh` in `test-net`.
 - **Protocol.** Until 1.0 (0.9.0 is the first release, 2026-11-05) the wire protocol may change
   without keeping old clients working (decided on 2026-10-24; the changelog of the release that moves it names
   the new version and the floor): no legacy paths for earlier protocol versions in new designs. Every change must

@@ -22,6 +22,7 @@
  * p<partition>_<min_block>_<max_block>_<level>.part, which makes it visible.
  */
 #include "internal.h"
+#include "busguard.h"
 #include "eccache.h"
 #include "ecgc.h"
 #include "ecpart.h"
@@ -108,11 +109,19 @@ int part_open(int dirfd, const char *name, bool pin, part **out)
 /* Whether the index, tombstones, header and footer in the mapping still hash to what the open checked. A part read
  * in place (without pin_index) can be damaged after the open; a merge copies granule statistics from the index
  * verbatim and would write them under a fresh hash, so it checks first (about 0.3% of the part's bytes). */
-bool part_index_intact(const part *p)
+static int index_intact_g(void *arg)
 {
+    const part *p = arg;
     if (p->ec)
         return ec_index_intact(p); /* its own index and record (R7) */
     return part_map_intact(p);
+}
+
+/* Guarded (busguard.h): a hash over map bytes into locals, no lock, no allocation; a fault is "not intact", the part
+ * marked damaged. Called under db->lock by the retention check, which the jump never unwinds. */
+bool part_index_intact(const part *p)
+{
+    return bg_run(p, "index check", index_intact_g, (void *)p) == 1;
 }
 
 bool part_map_intact(const part *p)
@@ -134,12 +143,22 @@ bool part_map_intact(const part *p)
  * checksum; a retention drop or a class record, which take its series ids): damage since the open must not decide
  * it. A damaged part is marked once, logged once and counted in st_broken_parts; it is then left out of merges and
  * drops (which would otherwise retry it every second, starving the rest), and stays for the next open to refuse. */
+void part_count_fault(eng *db, const part *p)
+{
+    part *w = (part *)p; /* atomic flags only */
+    if (atomic_load(&w->faulted) && !atomic_exchange(&w->fault_counted, true))
+        atomic_fetch_add(&db->st_broken_parts, 1);
+}
+
 bool part_checked(eng *db, part *p, const char *what)
 {
-    if (atomic_load(&p->damaged))
+    if (atomic_load(&p->damaged)) {
+        part_count_fault(db, p);
         return false;
+    }
     if (part_index_intact(p))
         return true;
+    part_count_fault(db, p); /* the check itself faulted: marked and logged there (busguard.h) */
     if (!atomic_exchange(&p->damaged, true)) {
         fprintf(stderr, "tsdb: %s: the index of part %s no longer matches the checksum its open checked (damaged "
                         "since): the part is left as it is, out of merges and retention drops; the next open will "
@@ -157,6 +176,7 @@ bool part_checked(eng *db, part *p, const char *what)
  * mapping of a healthy part, and a restart reads it again; if the damage is real, the merge marks it again. */
 void part_mark_payload(eng *db, part *p, const char *what)
 {
+    part_count_fault(db, p);
     if (atomic_exchange(&p->damaged, true))
         return;
     fprintf(stderr, "tsdb: %s: a granule of part %s cannot be decoded (its payload is damaged, or its index no longer "
@@ -333,6 +353,26 @@ int granule_read(codec_ctx *c, const part *p, const granule *g, int type, int64_
     return granule_read_map(c, p, g, type, ts, v, cap, verify);
 }
 
+typedef struct gdec_arg {
+    codec_ctx *c;
+    const part *p;
+    const granule *g;
+    int type;
+    int64_t *ts;
+    void *v;
+    size_t cap;
+    bool verify;
+} gdec_arg;
+
+static int gdec_g(void *arg)
+{
+    const gdec_arg *a = arg;
+    return granule_decode(a->c, a->p, a->g, a->p->map + a->g->off, a->type, a->ts, a->v, a->cap, a->verify);
+}
+
+/* Guarded (busguard.h): the decode writes only ts, v and the codec's scratch, whose buffers are grown (and their
+ * pointers stored) before the map is read; zstd's single-shot decompression allocates nothing. A fault is
+ * TSDB_ERR_IO for this read, the part marked. */
 int granule_read_map(codec_ctx *c, const part *p, const granule *g, int type, int64_t *ts, void *v, size_t cap,
                      bool verify)
 {
@@ -340,7 +380,8 @@ int granule_read_map(codec_ctx *c, const part *p, const granule *g, int type, in
     if (g->off < p->hdr_len || g->off > p->index_off || len > p->index_off - g->off)
         return TSDB_ERR_CORRUPT;
     QS_ADD(young_bytes_read, len);
-    return granule_decode(c, p, g, p->map + g->off, type, ts, v, cap, verify);
+    gdec_arg a = {c, p, g, type, ts, v, cap, verify};
+    return bg_run(p, "granule read", gdec_g, &a);
 }
 
 int granule_decode(codec_ctx *c, const part *p, const granule *g, const uint8_t *blk, int type, int64_t *ts, void *v,
@@ -963,6 +1004,21 @@ int pw_add(part_writer *w, uint32_t series, int type, const int64_t *ts, const v
 
 /* Copies an already encoded granule verbatim. Any pending rows are emitted
  * first, so callers only do this when the pending rows belong to an earlier series. */
+typedef struct copy_load_arg {
+    const part *p;
+    uint32_t i;
+    granule *g;
+    uint64_t gap; /* hc_gap's: GW_ALL loads tw_gap only where a TWA is derived */
+} copy_load_arg;
+
+static int copy_load_g(void *arg)
+{
+    copy_load_arg *a = arg;
+    gx_load(a->p, a->i, GW_ALL, a->g); /* into the caller's granule */
+    a->gap = hc_gap(a->p, a->i, a->g->count);
+    return 0;
+}
+
 int pw_copy_granule(part_writer *w, const part *src, uint32_t i)
 {
     if (src->ec) { /* R7: merges never take an .ec part (r7-skip's barriers); its map has no granule bytes to copy */
@@ -975,7 +1031,9 @@ int pw_copy_granule(part_writer *w, const part *src, uint32_t i)
     granule gb;
     memset(&gb, 0, sizeof gb);
     IX_HOOK(src, i, IX_COPY);
-    gx_load(src, i, GW_ALL, &gb);
+    copy_load_arg la = {src, i, &gb, 0};
+    if ((rc = bg_run(src, "merge copy", copy_load_g, &la)) != 0)
+        return rc;
     const granule *g = &gb;
     size_t len = (size_t)g->ts_len + g->val_len;
     if (g->off < src->hdr_len || g->off > src->index_off || len > src->index_off - g->off)
@@ -988,12 +1046,19 @@ int pw_copy_granule(part_writer *w, const part *src, uint32_t i)
     granule ng = *g;
     ng.off = w->off + w->len;
     if (len > w->cap) {
-        /* cannot happen with matching granule sizes, but stay safe */
-        if ((rc = write_all(w->fd, src->map + g->off, len)) != 0)
-            return rc;
+        /* cannot happen with matching granule sizes, but stay safe: through the (flushed, empty) buffer, guarded */
+        for (size_t done = 0; done < len;) {
+            size_t c = MIN(len - done, w->cap);
+            if ((rc = bg_copy(src, "merge copy", w->buf, src->map + g->off + done, c)) != 0 ||
+                (rc = write_all(w->fd, w->buf, c)) != 0)
+                return rc;
+            done += c;
+        }
         w->off += len;
     } else {
-        memcpy(w->buf + w->len, src->map + g->off, len);
+        /* guarded: w->len moves only after the copy, so a fault leaves the writer as it was (the merge fails) */
+        if ((rc = bg_copy(src, "merge copy", w->buf + w->len, src->map + g->off, len)) != 0)
+            return rc;
         w->len += len;
     }
     if (w->hc_min && g->count) {
@@ -1003,7 +1068,7 @@ int pw_copy_granule(part_writer *w, const part *src, uint32_t i)
             int64_t h = floor_div(g->ts_max, HOUR_CUT_MS);
             uint64_t in = g->count, hi;
             if (floor_div(g->ts_min, HOUR_CUT_MS) != h)
-                hc_rows_in(g, hc_gap(src, i, g->count), hc_edge(h), hc_edge(h + 1), &in, &hi);
+                hc_rows_in(g, la.gap, hc_edge(h), hc_edge(h + 1), &in, &hi); /* read under the guard */
             hk_set(w, g->series, h, w->hk_series == g->series && w->hk_hour == h ? w->hk_cnt + in : in);
         }
     }

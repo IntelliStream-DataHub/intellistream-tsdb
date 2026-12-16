@@ -197,6 +197,16 @@ void tsdb_options_init(tsdb_options *opts);
 int tsdb_open(const char *dir, const tsdb_options *opts, tsdb **out);
 int tsdb_close(tsdb *db);
 const char *tsdb_strerror(int err);
+/* Parts are read in place through mmap. A read error of the disk, or a part file truncated or failing under the
+ * mapping (NFS), raises SIGBUS in the thread that reads it, which ends the process. Once this is called, a SIGBUS
+ * inside a part's mapping during one of tsdb's guarded reads (granule decodes, index searches, merge and settle
+ * copies, statistics) fails that call with TSDB_ERR_IO instead and marks the part damaged (out of merges and drops, one
+ * line on stderr naming it); other parts and volumes go on. Every other SIGBUS goes to the handler that was there
+ * before (chained, SA_SIGINFO or plain), or ends the process as by default. tsdb_open never installs it: a host that
+ * handles SIGBUS itself (a JVM does) decides. Call it once, early; a handler installed later replaces it. tsdbd calls
+ * it at start. 0; TSDB_ERR_INVALID when the handler did not take (AddressSanitizer keeps SIGBUS for itself unless
+ * ASAN_OPTIONS has handle_sigbus=0; a ThreadSanitizer build never installs it); TSDB_ERR_IO when sigaction failed. */
+int tsdb_sigbus_guard_install(void);
 
 /* ---- value types ---- */
 typedef enum tsdb_type {

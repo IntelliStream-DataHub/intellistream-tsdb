@@ -43,6 +43,7 @@
  */
 #define _GNU_SOURCE
 #include "settle.h"
+#include "busguard.h"
 #include "chunk.h"
 #include "chunk_priv.h"
 #include "eccache.h"
@@ -618,8 +619,9 @@ static int settle_fill(void *ctx, uint64_t s, uint64_t off, uint8_t *buf, size_t
         if (hook)
             hook(f->db, f->p, s);
         memcpy(buf, f->p->map + off, len);
+    } else if ((rc = bg_copy(f->p, "settle", buf, f->p->map + off, len)) != 0) {
+        /* the mapping failed (busguard.h): the settle fails like a failed read, the part is marked damaged and stays */
     } else {
-        memcpy(buf, f->p->map + off, len);
         if (hook)
             hook(f->db, f->p, s);
         if (settle_mutant != SETTLE_MUT_NOCHECK)
@@ -668,8 +670,10 @@ static int sfill_prepare(sfill *f)
     if (!(f->early = malloc(f->hl + f->tlen)) || !(f->shadow = calloc(1, sizeof *f->shadow)) ||
         !(f->cc = codec_new()) || !(f->ts = malloc((size_t)MAX(p->grows, 1) * sizeof *f->ts)))
         return TSDB_ERR_NOMEM;
-    memcpy(f->early, p->map, f->hl);
-    memcpy(f->early + f->hl, p->map + f->toff, f->tlen);
+    int crc;
+    if ((crc = bg_copy(p, "settle", f->early, p->map, f->hl)) != 0 ||
+        (crc = bg_copy(p, "settle", f->early + f->hl, p->map + f->toff, f->tlen)) != 0)
+        return crc; /* the mapping failed (busguard.h): the part is marked damaged; f->early is freed by sfill_free */
     const uint8_t *idx = f->early + f->hl, *foot = f->early + f->hl + f->tlen - sizeof(part_footer);
     size_t il = (size_t)p->index_len, tl = (size_t)(f->tlen - sizeof(part_footer) - il);
     part_footer ft;

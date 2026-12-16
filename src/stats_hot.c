@@ -20,6 +20,7 @@
  */
 #include "stats_priv.h"
 #include "eccache.h"
+#include "busguard.h"
 
 /* ------------------------------------------------------------------------------ space-saving */
 
@@ -440,24 +441,48 @@ void residency_forget(struct estats *es, prec *r)
 
 #define RES_SAMPLES 64
 
-static void sample_part(struct estats *es, const part *p, prec *rec)
+struct res_pick {
+    const part *p;
+    uint32_t m, k;
+    uint32_t id[RES_SAMPLES];
+    uint64_t off[RES_SAMPLES], len[RES_SAMPLES];
+};
+
+/* The index reads of a sample (in the mapping without pin_index), under the guard: into the caller's arrays only. */
+static int res_pick_walk(void *v)
 {
+    struct res_pick *a = v;
+    const part *p = a->p;
     const gix *x = &p->ix;
-    uint32_t n = x->n, m = MIN(n, (uint32_t)RES_SAMPLES);
-    if (!m)
-        return;
-    uint16_t tn[RES_SAMPLES];
-    uint64_t tb[RES_SAMPLES];
-    unsigned nt = 0;
-    for (uint32_t s = 0; s < m; s++) {
-        uint32_t e = (uint32_t)(((uint64_t)(2 * s + 1) * n) / (2 * (uint64_t)m));
+    uint32_t n = x->n;
+    for (uint32_t s = 0; s < a->m; s++) {
+        uint32_t e = (uint32_t)(((uint64_t)(2 * s + 1) * n) / (2 * (uint64_t)a->m));
         uint64_t off = gix_get(x, e, GF_OFF), len = gix_get(x, e, GF_TSLEN) + gix_get(x, e, GF_VALLEN);
         if (!p->ec && (off > p->map_len || len > p->map_len - off))
             continue; /* damaged index: no sample */
-        uint32_t id = x->rser[gix_run_of(x, e)];
-        uint32_t t = tenant_of(es, id);
-        /* R7: an .ec part's granules are in the tier's cache, not in its map */
-        size_t got = p->ec ? (size_t)eccache_resident(p, off, len) : resident_bytes_range(p->map + off, len);
+        a->id[a->k] = x->rser[gix_run_of(x, e)];
+        a->off[a->k] = off;
+        a->len[a->k++] = len;
+    }
+    return 0;
+}
+
+static void sample_part(struct estats *es, const part *p, prec *rec)
+{
+    uint32_t n = p->ix.n, m = MIN(n, (uint32_t)RES_SAMPLES);
+    if (!m || atomic_load(&p->damaged))
+        return;
+    struct res_pick a = {.p = p, .m = m};
+    if (bg_run(p, "residency sample", res_pick_walk, &a) != 0)
+        return; /* the part is marked; its old numbers stay until the reconcile drops its record */
+    uint16_t tn[RES_SAMPLES];
+    uint64_t tb[RES_SAMPLES];
+    unsigned nt = 0;
+    for (uint32_t s = 0; s < a.k; s++) {
+        uint32_t t = tenant_of(es, a.id[s]);
+        /* R7: an .ec part's granules are in the tier's cache, not in its map; mincore touches no page */
+        size_t got = p->ec ? (size_t)eccache_resident(p, a.off[s], a.len[s])
+                           : resident_bytes_range(p->map + a.off[s], a.len[s]);
         unsigned i = 0;
         while (i < nt && tn[i] != t)
             i++;
