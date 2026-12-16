@@ -445,7 +445,9 @@ int tsdb_replace_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
 /* ---- retention ----
  * A series' values older than now - limit_ms disappear; 0 (the default)
  * keeps them. "now" is the wall clock (tsdb_options.clock_ms), but it never
- * goes back: after the clock is stepped back, nothing expired comes back; a
+ * goes back, also across restarts (the file CLOCK; after a crash "now" may be
+ * up to 10 s ahead of the clock): after the clock is stepped back, nothing
+ * expired comes back; a
  * clock stepped forward expires values early, and for good once merges have
  * removed them. Queries stop returning expired values at once; merges remove
  * them in the background, whole partitions go when every series in them has

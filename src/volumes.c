@@ -375,7 +375,7 @@ static void paths_free(char **p, size_t n)
  * or crashed add of the same directory leaves) stay allowed. */
 static bool engine_file_name(const char *name)
 {
-    static const char *const fixed[] = {"STATES", "RETENTION", "CLASSES", "META.tmp"};
+    static const char *const fixed[] = {"STATES", "RETENTION", "CLASSES", "META.tmp", "CLOCK", "CLOCK.tmp"};
     for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
         if (strcmp(name, fixed[i]) == 0)
             return true;

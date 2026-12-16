@@ -49,6 +49,23 @@ disk format and the wire protocol.
     the spool directory's parent on every open (an existing parent they may not open excepted):
     `open_under_unreadable_parent_keeps_no_directory` / `openUnderUnreadableParentKeepsNoDirectory`.
 
+### Fixed
+
+- Retention "now" no longer goes back across a restart. It was rebuilt at open from the newest part's mtime only (and
+  from nothing with a test clock), so a wall clock set back across a restart lowered every cutoff and rows that
+  queries had already stopped returning came back. Each volume directory now keeps the floor in a new file `CLOCK`
+  (two checksummed slots, made at the first writable open); the flusher keeps it 10 s ahead of every "now" used and a
+  clean close stores it exactly, so after a crash "now" may run up to 10 s ahead of the clock (rows expire up to 10 s
+  early, and repeated crashes do not add to that). Migration: none; the first open makes the file. An older binary ignores it and keeps the old per-process
+  floor. A `CLOCK` with both slots damaged fails the open (remove it only if the clock was never set back).
+  Followers and read-only opens take the floor without the 10 s lead (their cutoffs match the writer's), and a
+  floor stored under a `clock_ms` test clock is not taken by an open on the wall clock, nor the other way round.
+  A writer never hands out a "now" that `CLOCK` does not hold yet: after a clock step forward or during a slow flusher
+  round "now" waits for the next store (rows expire a little later), and a failed store of `CLOCK` (ENOSPC on a full
+  copy-on-write pool) is logged and retried, never fail-stop. Not covered yet: a cluster failover (the new leader's
+  "now" can be up to a second plus the clock skew behind) and a restore from backup (no `CLOCK` in a backup). A clock
+  once set far ahead keeps "now" there; to undo it, stop the server and remove `CLOCK` in every volume directory.
+
 ## [0.12.1] - 2026-12-15
 
 **Compat triple & upgrades:** `0.12.1` keeps the `0.12.0` compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) at **`11 14 13`** (`level 1`; wire protocol **`16`**, floor **`16`**; embedded C ABI **`8`**). Rolling binary upgrades from `0.12.0` are supported (`tsdb cluster upgrade check` / `node prepare` / `upgrade finish`); upgrades from `0.11.x` still require the maintenance window described under `0.12.0`.

@@ -3203,6 +3203,8 @@ void *flusher_main(void *arg)
             due = MIN(due, db->lead_now_next);
         if (lead && seal_ms && db->active->rows)
             due = MIN(due, db->idle_since + (int64_t)seal_ms);
+        if (db->clk_fd >= 0) /* CLOCK's lead is 10 s: look at least once a second (ret_clock_tick) */
+            due = MIN(due, mono_ms() + 1000);
         int64_t wait = MAX(due - mono_ms(), (int64_t)1);
         tsdb_cond_timedwait_ms(&db->flush_cv, &db->buf_lock, wait);
         if (db->flusher_stop)
@@ -3243,6 +3245,7 @@ void *flusher_main(void *arg)
             leader_now_marker(db); /* refused or failed: no marker (a failed sync failed the engine) */
         if (rc == 0)
             graveyard_purge(db, false);
+        (void)ret_clock_tick(db); /* CLOCK ahead of the clock; a failed store is logged, now waits for it (retention.c) */
         pthread_mutex_lock(&db->buf_lock);
         if (rc && !db->bg_error && rc != TSDB_ERR_INDETERMINATE) /* a deposed leader refuses writes on its own */
             db->bg_error = rc;

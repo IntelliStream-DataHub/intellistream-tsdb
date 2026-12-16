@@ -95,7 +95,9 @@ enum { MUT_NONE = 0, MUT_V8_HASH48, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MA
        MUT_REPLAY_KEPT_EARLY, MUT_REPLAY_START_LOG, MUT_REPLAY_START_HIGH, MUT_REPLAY_START_UNSAVED,
        MUT_REPLAY_LEAD_NOFLOOR, MUT_REPLAY_OPEN_NONE, MUT_REPLAY_OPEN_NOFLOOR,
        MUT_REPLICA_WTAIL_REMOVED, MUT_WTAIL_FOLD_MIN, MUT_WTAIL_FOLD_NEWER, MUT_WTAIL_FOLD_DROP_OLD,
-       MUT_WTAIL_SORT_NO_MAX, MUT_REPLICA_OPEN_DROP_FLUSH, MUT_REPLICA_DROP_LATE_SAVE };
+       MUT_WTAIL_SORT_NO_MAX, MUT_REPLICA_OPEN_DROP_FLUSH, MUT_REPLICA_DROP_LATE_SAVE,
+       MUT_CLOCK_NOLOAD, MUT_CLOCK_NOSYNC, MUT_CLOCK_LOWER, MUT_CLOCK_NOCLAMP, MUT_CLOCK_LEADONFLOOR,
+       MUT_CLOCK_NOHEADROOM, MUT_CLOCK_FATAL };
 extern int eng_test_mutant;
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
@@ -2394,6 +2396,22 @@ struct eng {
     bool feed_enable_pending;       /* the open: the database has the feed on and this volume does not yet */
     feed_opts feed_new_opts;        /* ...with these options (the root's) */
     atomic_int_fast64_t clock_floor; /* now never goes below this */
+    /* CLOCK (retention.c): the durable floor of now across opens, FNO's two-slot scheme. Stored by the flusher
+     * (ret_clock_tick) and by the close after it is joined, never by a query: no lock of its own. -1: no file. */
+    int clk_fd, clk_slot;
+    int clk_ready; /* ret_clock_init ran: an open refused before it never writes CLOCK (a refused open changes no file) */
+    int64_t clk_saved; /* what ret_open read (INT64_MIN: no file); ret_clock_init takes it */
+    uint64_t clk_saved_flags; /* that slot's CLK_F_* (log time, a lead, a test clock's time line) */
+    uint64_t clk_durable_flags; /* the CLK_F_* of the slot clk_durable came from */
+    int clk_log; /* opened as a replica (log time): kept for the close, which runs after wal_close freed db->rp */
+    uint64_t clk_gen;
+    atomic_int_fast64_t clk_durable;  /* the value the newest synced slot holds */
+    union { /* a writer's now never passes clk_durable (eng_now_ms): set once its open's first store was tried */
+        atomic_bool clk_clamp;
+        uint64_t clk_clamp_word_;
+    };
+    int clk_failing; /* the last store failed (logged once per run of failures; flusher and close only) */
+    atomic_uint_fast64_t st_clk_syncs; /* stores that reached the disk (tests wait on it) */
     atomic_uint ret_gen;             /* bumped by every change of a limit (parts cache their expiry) */
     atomic_uint_fast64_t ret_len_gen; /* bumped (db->lock) when a change lowers a series' cutoff: a merge that spans one
                                        * lists across it in a latest_rw section, marking its entries (merge_commit_locked) */
@@ -3314,7 +3332,14 @@ int ret_open(eng *db, bool read_only);
 int ret_reload(eng *db);
 int ret_cut_tail(eng *db); /* a writer's open, once its checks passed: cuts the torn tail ret_open found */
 void ret_close(eng *db);
-void ret_clock_init(eng *db);
+int ret_clock_init(eng *db);  /* the floor of now at open: parts and CLOCK (made by a writer's first open) */
+int ret_clock_tick(eng *db);  /* the flusher: CLOCK kept ahead of the clock (a failed store is logged, never fatal) */
+extern int ret_clock_clamp_test;        /* test hook: clamp now to CLOCK under a clock_ms test clock too */
+extern _Atomic int ret_clock_test_hold; /* test hook: the flusher's ticks store nothing while set */
+extern _Atomic int ret_clock_test_fail; /* test hook: every CLOCK store fails with ENOSPC while set... */
+extern _Atomic int ret_clock_test_failed; /* ...and counts here */
+extern void (*eng_test_close_hook)(eng *db); /* test hook: called by eng_close after its graveyard purge */
+int ret_clock_close(eng *db, int64_t log_now); /* a clean close: CLOCK holds exactly the newest now handed out */
 int64_t eng_now_ms(eng *db);
 int64_t eng_retention(eng *db, uint32_t series);
 int64_t eng_retention_default(eng *db);

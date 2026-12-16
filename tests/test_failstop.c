@@ -86,6 +86,7 @@ static bool f_partial;    /* a failing write writes half its bytes first */
 static bool f_drop;       /* a failing fdatasync loses the bytes since the last successful one */
 static bool f_short;      /* a failing write or pwrite writes half its bytes and reports them: no -1, no errno */
 static int f_fired;
+static char f_fired_path[512]; /* the path of the call that failed last */
 static int f_skip;        /* matching calls to let through before the one that fails */
 static int h_op;          /* hold the next such call on a path with h_match until h_go */
 static char h_match[64];
@@ -127,6 +128,7 @@ static bool inject(int op, int fd, const char *name)
         } else if (fail) {
             __atomic_store_n(&f_op, 0, __ATOMIC_RELAXED);
             f_fired++;
+            snprintf(f_fired_path, sizeof f_fired_path, "%s", path);
         }
     }
     if (h_op == op && strstr(path, h_match)) { /* held even when it is to fail */
@@ -328,6 +330,7 @@ static void arm(int op, const char *match, bool partial, bool drop)
     f_drop = drop;
     f_short = false;
     f_fired = 0;
+    f_fired_path[0] = '\0';
     f_skip = 0;
     pthread_mutex_unlock(&f_lock);
 }
@@ -363,6 +366,17 @@ static void release(void)
     h_go = 1;
     pthread_cond_broadcast(&f_cv);
     pthread_mutex_unlock(&f_lock);
+}
+
+/* A failed store of CLOCK (retention's "now" floor) is not fatal by design: a writer's now waits at what the file
+ * holds until a store succeeds (src/retention.c; test_retclock storefail). The sweeps below take every other sync. */
+static bool fired_on_clock(void)
+{
+    pthread_mutex_lock(&f_lock);
+    const char *b = strrchr(f_fired_path, '/');
+    bool r = b && strcmp(b + 1, "CLOCK") == 0;
+    pthread_mutex_unlock(&f_lock);
+    return r;
 }
 
 static int fired(void)
@@ -3185,7 +3199,7 @@ static void run_sweep(const char *what, sweep_fn fn, const char *name, int min)
                 fprintf(stderr, "%s: the sweep reached its cap of %d with faults still firing\n", what, SWEEP_CAP);
                 failures++;
             }
-            if (rc == 0) {
+            if (rc == 0 && !fired_on_clock()) {
                 fprintf(stderr, "%s: the %s number %d failed and the call returned success\n", what,
                         kind ? "fdatasync" : "fsync", n);
                 failures++;
@@ -3224,7 +3238,7 @@ static void run_open_sweep(const char *what, const char *src, const char *work, 
                 fprintf(stderr, "%s: the open sweep reached its cap of %d with faults still firing\n", what, SWEEP_CAP);
                 failures++;
             }
-            if (rc == 0) {
+            if (rc == 0 && !fired_on_clock()) {
                 fprintf(stderr, "%s: open: the %s number %d failed and the open succeeded\n", what,
                         kind ? "fdatasync" : "fsync", n);
                 failures++;
@@ -3331,7 +3345,7 @@ static void test_fsync_results(const char *base)
     run_sweep("class switch", sweep_class_switch, name, 1);
     run_sweep("volume add", sweep_volume_add, name, 8);
     printf("  every failed fsync of an insert, a flush, a merge, a delete, a replace, a retention limit, a series, a class decision, a class switch and"
-           " a volume reaches the caller\n");
+           " a volume reaches the caller (CLOCK's stores excepted: now waits for them)\n");
 
     /* creating a database */
     int create_fired = 0;
@@ -3350,7 +3364,7 @@ static void test_fsync_results(const char *base)
             if (!hit)
                 break;
             create_fired++;
-            if (rc == 0) {
+            if (rc == 0 && !fired_on_clock()) {
                 fprintf(stderr, "create: the %s number %d failed and the open succeeded\n",
                         kind ? "fdatasync" : "fsync", n);
                 failures++;

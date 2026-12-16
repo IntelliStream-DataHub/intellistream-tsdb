@@ -860,7 +860,8 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
         if (part_tmp_name(name) || ec_tmp_name(name) || meta_tmp_name(name) || sess_tmp_name(name) ||
             strcmp(name, FNO_FILE ".tmp") == 0 || strcmp(name, "MANIFEST.tmp") == 0 ||
             strcmp(name, "SERIES.tmp") == 0 || strcmp(name, FEED_FILE ".tmp") == 0 ||
-            strcmp(name, FEEDSLOTS_FILE ".tmp") == 0) { /* an interrupted fno_create, `tsdb upgrade` or feed file */
+            strcmp(name, FEEDSLOTS_FILE ".tmp") == 0 ||
+            strcmp(name, "CLOCK.tmp") == 0) { /* an interrupted fno_create, clk_create, `tsdb upgrade` or feed file */
             if (!read_only)
                 unlinkat(db->dirfd, name, 0);
             continue;
@@ -1287,7 +1288,8 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         v8_parts_account(db, true);
     }
 
-    ret_clock_init(db);
+    if ((rc = ret_clock_init(db)) != 0)
+        goto fail;
     if (qs) {
         db->sched = qs;
     } else {
@@ -1451,6 +1453,8 @@ int eng_retire(eng *db, pthread_mutex_t *mu, char ***kept, size_t *nkept, size_t
     return eng_close(db);
 }
 
+void (*eng_test_close_hook)(eng *db);
+
 int eng_close(eng *db)
 {
     if (!db)
@@ -1497,6 +1501,8 @@ int eng_close(eng *db)
     latest_close(db); /* after the final flush: it folds into the table too */
     if (db->own_sched)
         sched_free(db->sched);
+    /* the replica's now, before wal_close frees its state (a clock read after it is the wall clock's) */
+    int64_t clk_log_now = db->rp ? MAX(atomic_load(&db->clock_floor), replica_now_ms(db)) : INT64_MIN;
     wal_close(db);
     if (db->sess) {
         sess_tab_free(db->sess);
@@ -1507,6 +1513,8 @@ int eng_close(eng *db)
     db->ntails = 0;
     if (db->dirfd >= 0 && !db->opt.read_only && !db->retiring)
         graveyard_purge(db, false); /* the rest is collected at the next open */
+    if (eng_test_close_hook)
+        eng_test_close_hook(db);
     free(db->graveyard);
 
     for (size_t i = 0; i < db->nparts; i++)
@@ -1517,6 +1525,10 @@ int eng_close(eng *db)
         series_close(&db->series);
     if (db->states.file)
         series_close(&db->states);
+    if (db->ret_fd != -2 && !db->opt.read_only && !db->retiring && rc == 0)
+        (void)ret_clock_close(db, clk_log_now); /* every reader of the clock is joined: CLOCK gets the newest now (a
+                                                 * failure loses nothing for the next writer: its now never passed
+                                                 * clk_durable; a read-only open takes the lead off, design.md) */
     if (db->ret_fd != -2)
         ret_close(db);
     if (db->cls_fd != -2)
