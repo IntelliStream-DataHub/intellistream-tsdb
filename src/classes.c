@@ -53,6 +53,7 @@
  */
 #include "internal.h"
 #include "ecpart.h"
+#include "fpmode.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -608,7 +609,22 @@ typedef struct fstat_ {
 static int decide_fresh_ex(eng *db, const fstat_ *st, size_t n, bool zero);
 static int decide_fresh(eng *db, const fstat_ *st, size_t n) { return decide_fresh_ex(db, st, n, false); }
 
+static __attribute__((noinline)) int decide_fresh_at(eng *db, const fstat_ *st, size_t n, bool zero);
+
+/* The rates and their comparisons are doubles: in another rounding mode a series at a class's edge (8 granules a
+ * partition) would get another class, so other partition keys and CLASSES records. Round-to-nearest whatever the
+ * caller's mode, the caller's mode put back (fpmode.h); cls_flush_guard and cls_observe likewise. */
 static int decide_fresh_ex(eng *db, const fstat_ *st, size_t n, bool zero)
+{
+    if (fp_test_mutant == FP_MUT_CLS) /* planted: the caller's mode */
+        return decide_fresh_at(db, st, n, zero);
+    fp_mode m = fp_nearest();
+    int rc = decide_fresh_at(db, st, n, zero);
+    fp_restore(m);
+    return rc;
+}
+
+static __attribute__((noinline)) int decide_fresh_at(eng *db, const fstat_ *st, size_t n, bool zero)
 {
     cls_rec *r = malloc((n ? n : 1) * sizeof *r);
     if (!r)
@@ -1515,7 +1531,19 @@ int cls_apply(eng *db, uint32_t series, int cls, int64_t at, uint64_t record_off
     return switch_retry(db, &w, 1, true);
 }
 
+static __attribute__((noinline)) int flush_guard_at(eng *db, const memtable *m);
+
 int cls_flush_guard(eng *db, const memtable *m)
+{
+    if (fp_test_mutant == FP_MUT_GUARD) /* planted: the caller's mode */
+        return flush_guard_at(db, m);
+    fp_mode fm = fp_nearest(); /* rates at round-to-nearest (decide_fresh_ex) */
+    int rc = flush_guard_at(db, m);
+    fp_restore(fm);
+    return rc;
+}
+
+static __attribute__((noinline)) int flush_guard_at(eng *db, const memtable *m)
 {
     if (!db->cls_on || db->rp) /* only the leader decides */
         return 0;
@@ -1557,7 +1585,19 @@ static int64_t newest_from(eng *db, uint32_t s, uint8_t b)
     return from;
 }
 
+static __attribute__((noinline)) int observe_at(eng *db, part *p);
+
 int cls_observe(eng *db, part *p)
+{
+    if (fp_test_mutant == FP_MUT_OBS) /* planted: the caller's mode */
+        return observe_at(db, p);
+    fp_mode m = fp_nearest(); /* rates at round-to-nearest (decide_fresh_ex) */
+    int rc = observe_at(db, p);
+    fp_restore(m);
+    return rc;
+}
+
+static __attribute__((noinline)) int observe_at(eng *db, part *p)
 {
     if (!db->cls_on || db->opt.read_only || db->rp || p->ng == 0)
         return 0;

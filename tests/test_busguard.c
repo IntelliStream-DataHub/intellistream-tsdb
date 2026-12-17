@@ -30,6 +30,7 @@
  * ./test_busguard [--mutant NAME] [DIR] */
 #include "internal.h"
 #include "busguard.h"
+#include "fpmode.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -156,6 +157,50 @@ static int read_fault(void *arg) /* reads page 2 of a fake part */
     return 0;
 }
 
+/* The whole control state a host may run with, beyond the rounding direction: FTZ and DAZ (MXCSR) with round-up on x86,
+ * FZ (FPCR bit 24) with round-up (RMode 01) on arm64. A codec entry that faults after its fp_nearest (fpmode.h) must
+ * leave the caller's thread in exactly this state once bg_run has caught the jump (the restore it skipped). */
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+typedef unsigned host_fp;
+static host_fp host_fp_get(void) { return _mm_getcsr() & ~0x3fu; } /* control bits; the sticky flags may differ */
+static host_fp host_fp_odd(void)
+{
+    host_fp old = _mm_getcsr();
+    _mm_setcsr((old & ~0x6000u) | 0x8000u | 0x0040u | 0x4000u); /* FTZ, DAZ, RC = up */
+    return old;
+}
+static void host_fp_set(host_fp v) { _mm_setcsr(v); }
+#elif defined(__aarch64__)
+typedef uint64_t host_fp;
+static host_fp host_fp_get(void) { return fp_fpcr_get(); }
+static host_fp host_fp_odd(void)
+{
+    host_fp old = fp_fpcr_get();
+    fp_fpcr_set((old & ~0x00c00000ull) | 0x01000000ull | 0x00400000ull); /* FZ, RMode = up (RP) */
+    return old;
+}
+static void host_fp_set(host_fp v) { fp_fpcr_set(v); }
+#else
+typedef int host_fp;
+static host_fp host_fp_get(void) { return fegetround(); }
+static host_fp host_fp_odd(void)
+{
+    host_fp old = fegetround();
+    fesetround(FE_UPWARD);
+    return old;
+}
+static void host_fp_set(host_fp v) { fesetround(v); }
+#endif
+
+static int nearest_then_fault(void *arg) /* a codec entry that faults between its fp_nearest and its fp_restore */
+{
+    fp_mode m = fp_nearest();
+    int rc = read_fault(arg);
+    fp_restore(m);
+    return rc;
+}
+
 typedef struct nest_arg {
     const part *inner;
     int inner_rc;
@@ -198,6 +243,15 @@ static void unit_guarded(void *arg)
     rc = bg_run(c.p, "unit outer", nest_g, &na);
     CHECK(na.inner_rc == TSDB_ERR_IO && rc == 7, "nested: inner %d outer %d", na.inner_rc, rc);
     CHECK(!atomic_load(&c.p->damaged), "the outer part was not read and must not be marked");
+    /* the whole control state (flush-to-zero included) survives a fault inside an fp_nearest region */
+    fake d = fake_part("unit-d");
+    host_fp before = host_fp_odd(), want = host_fp_get();
+    int rc2 = bg_run(d.p, "unit", nearest_then_fault, d.p);
+    host_fp got = host_fp_get();
+    host_fp_set(before);
+    CHECK(rc2 == TSDB_ERR_IO, "GUARD MISSED: a fault after fp_nearest: %d, want TSDB_ERR_IO", rc2);
+    CHECK(got == want, "FP STATE LOST: the control state after a fault inside fp_nearest is %#llx, want %#llx",
+          (unsigned long long)got, (unsigned long long)want);
 }
 
 static void unit_unguarded(void *arg) /* a fault outside any guard: the process dies of SIGBUS as before */

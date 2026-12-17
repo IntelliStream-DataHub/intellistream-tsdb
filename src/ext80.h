@@ -7,7 +7,7 @@
  *
  * Only what int_variance needs: nonnegative finite values far from the exponent limits (the numerator is below
  * 2^257, the denominators below 2^128, the quotients between 2^-128 and 2^257), always rounded to nearest even
- * (the default mode; the x87 path follows the thread's mode, this one does not). Integers only: no libm, the same
+ * (the mode eng_query_spread sets for the x87 path too, whatever the caller's: fpmode.h). Integers only: no libm, the same
  * bits at every CPU level. */
 #ifndef TSDB_EXT80_H
 #define TSDB_EXT80_H

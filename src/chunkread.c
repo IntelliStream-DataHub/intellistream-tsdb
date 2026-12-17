@@ -120,7 +120,7 @@ int chunk_rpool_submit(chunk_backend *be, chunk_rjob *j)
         pthread_attr_setstacksize(&at, TSDB_THREAD_STACK);
 #endif
         pthread_t th;
-        int e = pthread_create(&th, &at, cr_pool_worker_main, p);
+        int e = tsdb_thread_create_attr(&th, &at, cr_pool_worker_main, p);
         pthread_attr_destroy(&at);
         if (e == 0) {
             p->threads[p->nthreads++] = th;

@@ -30,6 +30,8 @@
 #ifndef TSDB_COMPAT_H
 #define TSDB_COMPAT_H
 
+#include "fpmode.h" /* tsdb_thread_create */
+
 #ifdef __APPLE__
 
 #include <errno.h>
@@ -177,13 +179,16 @@ static inline int tsdb_socket_cloexec(int domain, int type, int proto)
 }
 
 #define TSDB_THREAD_STACK ((size_t)8 << 20)
-/* pthread_create with an 8 MB stack */
+/* pthread_create with an 8 MB stack, the thread started at round-to-nearest (a new thread inherits the floating-point
+ * control state of its creator, which may be a host thread in another mode: fpmode.h) */
 static inline int tsdb_thread_create(pthread_t *t, void *(*fn)(void *), void *arg)
 {
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, TSDB_THREAD_STACK);
+    fp_mode m = fp_nearest();
     int rc = pthread_create(t, &at, fn, arg);
+    fp_restore(m);
     pthread_attr_destroy(&at);
     return rc;
 }
@@ -244,7 +249,10 @@ static inline int tsdb_socket_cloexec(int domain, int type, int proto)
 }
 static inline int tsdb_thread_create(pthread_t *t, void *(*fn)(void *), void *arg)
 {
-    return pthread_create(t, NULL, fn, arg);
+    fp_mode m = fp_nearest(); /* as above: the thread starts at round-to-nearest */
+    int rc = pthread_create(t, NULL, fn, arg);
+    fp_restore(m);
+    return rc;
 }
 /* rename that never replaces an existing name (renameat2 with RENAME_NOREPLACE). 0, or -1 with errno (EEXIST).
  * A file system that does not take the flag (the Linux NFS client answers EINVAL; ENOSYS on an old kernel) gets the
@@ -261,6 +269,16 @@ static inline int tsdb_rename_noreplace(int dirfd, const char *from, const char 
 #define tsdb_thread_name(name) pthread_setname_np(pthread_self(), (name)) /* a macro: needs _GNU_SOURCE where used */
 
 #endif /* __APPLE__ */
+
+/* pthread_create with the caller's attributes (detached, a stack size of its own), the thread started at
+ * round-to-nearest like tsdb_thread_create's */
+static inline int tsdb_thread_create_attr(pthread_t *t, const pthread_attr_t *at, void *(*fn)(void *), void *arg)
+{
+    fp_mode m = fp_nearest();
+    int rc = pthread_create(t, at, fn, arg);
+    fp_restore(m);
+    return rc;
+}
 
 static inline void tsdb_cond_deadline_ns(struct timespec *ts, int64_t ns)
 {

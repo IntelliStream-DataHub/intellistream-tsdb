@@ -31,6 +31,7 @@
 #include "../tools/datasets.h"
 #include "hydraulic_psi.h"
 
+#include <dirent.h>
 #include <fenv.h>
 #include "watchdog.h"
 #include "require.h"
@@ -1154,6 +1155,31 @@ static void rounding_modes(codec_ctx *c)
             }
         }
     }
+    /* timestamps with ZSTD: the entropy estimates that pick the transform are double arithmetic */
+    for (int k = 0; k < nin; k++) {
+        const input *x = &in[k];
+        fesetround(FE_TONEAREST);
+        memset(ref, 0, BUF(x->n));
+        size_t lenr = block_encode_ts(c, 3, x->ts, x->n, ref);
+        CHECK(lenr > 0);
+        for (int mi = 0; mi < 3; mi++) {
+            const char *bad = NULL;
+            fesetround(modes[mi]);
+            unsigned want = rc_bits();
+            memset(buf, 0, BUF(x->n));
+            size_t len = block_encode_ts(c, 3, x->ts, x->n, buf);
+            if (rc_bits() != want || fegetround() != modes[mi])
+                bad = "block_encode_ts left another mode";
+            fesetround(FE_TONEAREST);
+            if (!bad && (len != lenr || memcmp(buf, ref, lenr) != 0))
+                bad = "block_encode_ts encodes to other bytes than at FE_TONEAREST";
+            if (bad) {
+                failures++;
+                if (shown++ < 8)
+                    fprintf(stderr, "rounding mode %s, %s: %s\n", names[mi], x->name, bad);
+            }
+        }
+    }
 #if defined(__SSE2__)
     /* the mode set in MXCSR alone, not through fesetround: left as it was, flags raised by the arithmetic kept */
     for (int mi = 1; mi < 4; mi++) {
@@ -1778,9 +1804,627 @@ static void check_thresholds(void)
     }
 }
 
+/* ---- parts written in another mode ----
+ * A part stores granule statistics (sums, m2, TWA areas) beside its blocks. A host that writes (a large insert, a
+ * flush, tsdb_optimize's merges) with another rounding mode, only the x87 word set, or flush-to-zero and
+ * denormals-are-zero must write the very bytes the same writes give at round-to-nearest, and get its mode back. The
+ * database is opened in the mode, so the engine's own threads are created there too. */
+static int64_t parts_clock(void *arg)
+{
+    (void)arg;
+    return 1735689600000LL + 3 * 86400000LL; /* a day after the data: no retention, the same written_ms */
+}
+
+#define PM_ROWS (5 * GR + 1234)
+
+/* the rows, made once at round-to-nearest: made in the mode under test they would be other values */
+static struct {
+    int64_t *ts;
+    float *f, *f2;
+    double *d, *d2;
+    int64_t *iv, *iv2;
+    float *f3;       /* s3: float32, subnormals only (the float32 forms of the statistics; DAZ would zero them) */
+    int64_t *ts4;    /* s4: a regular 3 ms grid (derived TWA areas, gix_dstep and gix_dlin) */
+    double *d4;
+    int64_t *tsb, *ts4b; /* the second round: after everything else, merged with the parts of the first */
+    /* s3 also two days later, on a 1 s grid, in a partition of its own: its parts hold float32 rows only, so their
+     * entries keep row values as float32 bits (GK_F32: one float64 series in a part keeps every field 64-bit), which
+     * a load widens (DAZ would zero them: the latest table's build, a merge's granule copies); the newest row of s3 */
+    int64_t *ts5, *ts5b;
+} pm;
+static atomic_int pm_copies; /* granules tsdb_optimize copied (index_reload_hook at IX_COPY) */
+
+#define PM_SERIES 5
+#define PM_ROWS_B GR
+
+static void parts_gen(void)
+{
+    pm.ts = malloc(PM_ROWS * sizeof *pm.ts);
+    pm.f = malloc(PM_ROWS * sizeof *pm.f);
+    pm.d = malloc(PM_ROWS * sizeof *pm.d);
+    pm.iv = malloc(PM_ROWS * sizeof *pm.iv);
+    uint64_t x = 0x2545f4914f6cdd1dull;
+    for (size_t i = 0; i < PM_ROWS; i++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        pm.ts[i] = 1735689600000LL + (int64_t)i * 1000 + (int64_t)(x % 600);
+        pm.f[i] = (float)((double)(x % 1000003) / 7.0 - 70000.0);
+        pm.d[i] = (double)(x % 1000003) * 1.000001e-3 + 1e9;
+        pm.iv[i] = (int64_t)(x % 4000037) - 2000000;
+        if (i % 97 == 5) /* subnormals: flush-to-zero and denormals-are-zero would change the sums */
+            pm.f[i] = (float)(x % 1000) * 1e-42f, pm.d[i] = (double)(x % 1000) * 5e-321;
+    }
+    /* newer values over [GR, 3 GR) */
+    pm.f2 = malloc(PM_ROWS * sizeof *pm.f2);
+    pm.d2 = malloc(PM_ROWS * sizeof *pm.d2);
+    pm.iv2 = malloc(PM_ROWS * sizeof *pm.iv2);
+    for (size_t i = 0; i < PM_ROWS; i++)
+        pm.f2[i] = pm.f[i] * 1.0009765625f, pm.d2[i] = pm.d[i] - 0.1, pm.iv2[i] = pm.iv[i] + 7;
+    pm.f3 = malloc(PM_ROWS * sizeof *pm.f3);
+    pm.ts4 = malloc(PM_ROWS * sizeof *pm.ts4);
+    pm.d4 = malloc(PM_ROWS * sizeof *pm.d4);
+    for (size_t i = 0; i < PM_ROWS; i++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        pm.f3[i] = (float)(x % 5000 + 1) * 1e-42f;
+        pm.ts4[i] = 1735689600000LL + (int64_t)i * 3;
+        pm.d4[i] = (double)(i / 64 % 13) / 3.0 + 0.1; /* runs of one value: steps and lines whose areas derive */
+    }
+    pm.ts5 = malloc(3 * GR * sizeof *pm.ts5);
+    pm.ts5b = malloc(PM_ROWS_B * sizeof *pm.ts5b);
+    for (size_t i = 0; i < 3 * GR; i++) /* hour-cut granules of 3600 rows, which the second merge copies */
+        pm.ts5[i] = 1735689600000LL + 2 * 86400000LL + (int64_t)i * 1000;
+    for (size_t i = 0; i < PM_ROWS_B; i++)
+        pm.ts5b[i] = 1735689600000LL + 2 * 86400000LL + 8 * 3600000LL + (int64_t)i * 1000;
+    pm.tsb = malloc(PM_ROWS_B * sizeof *pm.tsb);
+    pm.ts4b = malloc(PM_ROWS_B * sizeof *pm.ts4b);
+    for (size_t i = 0; i < PM_ROWS_B; i++)
+        pm.tsb[i] = 1735689600000LL + 12 * 3600000LL + (int64_t)i * 1000, pm.ts4b[i] = pm.ts4[PM_ROWS - 1] + 3 + 3 * (int64_t)i;
+}
+
+static void parts_free(void)
+{
+    free(pm.ts);
+    free(pm.ts5);
+    free(pm.ts5b);
+    free(pm.f);
+    free(pm.d);
+    free(pm.iv);
+    free(pm.f2);
+    free(pm.d2);
+    free(pm.iv2);
+    free(pm.f3);
+    free(pm.ts4);
+    free(pm.d4);
+    free(pm.tsb);
+    free(pm.ts4b);
+}
+
+static void pm_copy_seen(const part *p, uint32_t i, int at)
+{
+    (void)p, (void)i;
+    if (at == IX_COPY)
+        atomic_fetch_add(&pm_copies, 1);
+}
+
+static void parts_write(const char *dir)
+{
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.clock_ms = parts_clock;
+    o.fsync = 0;
+    o.merge_threads = 0;
+    tsdb *db;
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+    static const int types[PM_SERIES] = {TSDB_FLOAT32, TSDB_FLOAT64, TSDB_INT64, TSDB_FLOAT32, TSDB_FLOAT64};
+    tsdb_sid ids[PM_SERIES];
+    for (int k = 0; k < PM_SERIES; k++) {
+        char name[16];
+        snprintf(name, sizeof name, "s%d", k);
+        CHECK(tsdb_series_create(db, name, types[k], NULL, &ids[k]) == 0);
+    }
+    tsdb_values vf = {.type = TSDB_FLOAT32, .values = pm.f}, vd = {.type = TSDB_FLOAT64, .values = pm.d},
+                vi = {.type = TSDB_INT64, .values = pm.iv};
+    tsdb_values vf2 = {.type = TSDB_FLOAT32, .values = pm.f2}, vd2 = {.type = TSDB_FLOAT64, .values = pm.d2},
+                vi2 = {.type = TSDB_INT64, .values = pm.iv2};
+    const tsdb_values *vs[3] = {&vf, &vd, &vi}, *vs2[3] = {&vf2, &vd2, &vi2};
+    const int64_t *ts = pm.ts;
+    /* a large insert (a part written by this thread), small ones into the memtable and a flush, an overlapping later
+     * part, then tsdb_optimize's merges re-encode the overlap */
+    for (int k = 0; k < 3; k++)
+        CHECK(tsdb_insert_series_values(db, ids[k], ts, vs[k], 4 * GR) == 0);
+    for (size_t i = 4 * GR; i < PM_ROWS; i += 50)
+        for (int k = 0; k < 3; k++) {
+            tsdb_values v = *vs[k];
+            v.values = (const char *)v.values + i * (k == 0 ? 4 : 8);
+            CHECK(tsdb_insert_series_values(db, ids[k], ts + i, &v, MIN(50, PM_ROWS - i)) == 0);
+        }
+    CHECK(tsdb_flush(db) == 0);
+    for (int k = 0; k < 3; k++) {
+        tsdb_values v = *vs2[k];
+        v.values = (const char *)v.values + GR * (k == 0 ? 4 : 8);
+        CHECK(tsdb_insert_series_values(db, ids[k], ts + GR, &v, 2 * GR) == 0);
+    }
+    tsdb_values vf3 = {.type = TSDB_FLOAT32, .values = pm.f3}, vd4 = {.type = TSDB_FLOAT64, .values = pm.d4};
+    CHECK(tsdb_insert_series_values(db, ids[3], ts, &vf3, PM_ROWS) == 0);
+    CHECK(tsdb_insert_series_values(db, ids[4], pm.ts4, &vd4, PM_ROWS) == 0);
+    CHECK(tsdb_insert_series_values(db, ids[3], pm.ts5, &vf3, 3 * GR) == 0);
+    CHECK(tsdb_optimize(db) == 0);
+    /* a second round after it: this optimize merges the level-1 parts with these, and copies the granules it can
+     * (pw_copy_granule: their entries loaded whole and stored again) */
+    const tsdb_values *vb[PM_SERIES] = {&vf, &vd, &vi, &vf3, &vd4};
+    for (int k = 0; k < PM_SERIES; k++)
+        CHECK(tsdb_insert_series_values(db, ids[k], k == 4 ? pm.ts4b : pm.tsb, vb[k], PM_ROWS_B) == 0);
+    tsdb_values vf3b = {.type = TSDB_FLOAT32, .values = pm.f3 + 3 * GR};
+    CHECK(tsdb_insert_series_values(db, ids[3], pm.ts5b, &vf3b, PM_ROWS_B) == 0);
+    atomic_store(&pm_copies, 0);
+    atomic_store(&index_reload_hook, pm_copy_seen);
+    CHECK(tsdb_optimize(db) == 0);
+    atomic_store(&index_reload_hook, NULL);
+    CHECK(atomic_load(&pm_copies) > 0); /* else the copies' loads go untested */
+    CHECK(tsdb_close(db) == 0);
+}
+
+static int name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* the part files of dir, sorted, and their bytes concatenated after their names */
+static char *parts_bytes(const char *dir, size_t *len, int *nparts)
+{
+    DIR *dd = opendir(dir);
+    CHECK(dd != NULL);
+    char *names[256];
+    int n = 0;
+    struct dirent *e;
+    while (dd && (e = readdir(dd)) && n < 256)
+        if (strlen(e->d_name) > 5 && !strcmp(e->d_name + strlen(e->d_name) - 5, ".part"))
+            names[n++] = strdup(e->d_name);
+    if (dd)
+        closedir(dd);
+    qsort(names, (size_t)n, sizeof *names, name_cmp);
+    char *out = NULL;
+    size_t used = 0;
+    for (int i = 0; i < n; i++) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        FILE *fp = fopen(path, "rb");
+        CHECK(fp != NULL);
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        /* NUL, name, NUL, bytes: the leading NUL ends a backward scan for the name (a footer ends in TSDBEND1) */
+        size_t nl = strlen(names[i]) + 2;
+        out = realloc(out, used + nl + (size_t)sz);
+        out[used] = 0;
+        memcpy(out + used + 1, names[i], nl - 1);
+        CHECK(fread(out + used + nl, 1, (size_t)sz, fp) == (size_t)sz);
+        /* the wall clock the writes ran at (written_ms) and the footer's hash, which covers it, are the only bytes
+         * that may differ between two runs */
+        if ((size_t)sz >= sizeof(part_header) + sizeof(part_footer)) {
+            memset(out + used + nl + offsetof(part_header, written_ms), 0, sizeof(int64_t));
+            memset(out + used + nl + (size_t)sz - sizeof(part_footer) + offsetof(part_footer, index_hash), 0,
+                   sizeof(uint64_t));
+        }
+        used += nl + (size_t)sz;
+        fclose(fp);
+        free(names[i]);
+    }
+    *len = used;
+    *nparts = n;
+    return out;
+}
+
+static void rm_rf(const char *dir)
+{
+    char cmd[1100];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    if (system(cmd)) {
+    }
+}
+
+/* the newest value of every series of dir as an open in the current mode builds the latest table (query_threads 1:
+ * the opening thread builds every block of it), read at round-to-nearest */
+static void parts_latest(const char *dir, void (*mode)(void *), void *arg, tsdb_latest_result *out)
+{
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.clock_ms = parts_clock;
+    o.fsync = 0;
+    o.merge_threads = 0;
+    o.query_threads = 1;
+    tsdb *db;
+    if (mode)
+        mode(arg);
+    int want_fe = fegetround();
+#if defined(__SSE2__)
+    unsigned want_csr = _mm_getcsr() & FP_CSR_MASK, want_cw = fp_x87_get() & FP_X87_MASK;
+#elif defined(__aarch64__)
+    uint64_t want_fpcr = fp_fpcr_get() & FP_FPCR_MASK;
+#endif
+    int rc = tsdb_open(dir, &o, &db);
+    /* the open built the latest table from these parts at round-to-nearest (latest_build): the mode is put back */
+    bool back = fegetround() == want_fe;
+#if defined(__SSE2__)
+    back = back && (_mm_getcsr() & FP_CSR_MASK) == want_csr && (fp_x87_get() & FP_X87_MASK) == want_cw;
+#elif defined(__aarch64__)
+    back = back && (fp_fpcr_get() & FP_FPCR_MASK) == want_fpcr;
+#endif
+    if (!back)
+        fprintf(stderr, "an open of the parts did not put the opening thread's mode back\n");
+    CHECK(back);
+    fesetround(FE_TONEAREST);
+#if defined(__SSE2__)
+    _mm_setcsr(_mm_getcsr() & ~FP_CSR_MASK);
+    fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | FP_X87_NEAR));
+#elif defined(__aarch64__)
+    fp_fpcr_set(fp_fpcr_get() & ~FP_FPCR_MASK);
+#endif
+    CHECK(rc == 0);
+    if (rc)
+        return;
+    tsdb_sid ids[PM_SERIES];
+    for (int k = 0; k < PM_SERIES; k++) {
+        char name[16];
+        snprintf(name, sizeof name, "s%d", k);
+        CHECK(tsdb_series_lookup(db, name, &ids[k]) == 0);
+    }
+    CHECK(tsdb_latest(db, ids, PM_SERIES, NULL, out) == 0);
+    CHECK(tsdb_close(db) == 0);
+}
+
+static bool latest_same1(const tsdb_latest_result *a, const tsdb_latest_result *b)
+{
+    return a->status == b->status && a->kind == b->kind && a->ts == b->ts && !memcmp(&a->v, &b->v, sizeof a->v);
+}
+
+static bool latest_same(const tsdb_latest_result *a, const tsdb_latest_result *b)
+{
+    for (int k = 0; k < PM_SERIES; k++)
+        if (!latest_same1(&a[k], &b[k]))
+            return false;
+    return true;
+}
+
+struct pm_mode {
+    int fe;
+    unsigned csr;
+    unsigned short cw;
+};
+
+static void pm_set(void *arg)
+{
+    const struct pm_mode *m = arg;
+    if (m->fe >= 0)
+        fesetround(m->fe);
+#if defined(__SSE2__)
+    _mm_setcsr(_mm_getcsr() | m->csr);
+    if (m->cw)
+        fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | m->cw));
+#elif defined(__aarch64__)
+    fp_fpcr_set(fp_fpcr_get() | m->csr);
+#endif
+}
+
+static void parts_under_modes(const char *scratch)
+{
+    static const struct {
+        const char *name;
+        int fe;
+        unsigned csr;
+        unsigned short cw;
+    } modes[] = {
+        {"FE_UPWARD", FE_UPWARD, 0, 0},
+        {"FE_DOWNWARD", FE_DOWNWARD, 0, 0},
+        {"FE_TOWARDZERO", FE_TOWARDZERO, 0, 0},
+#if defined(__SSE2__)
+        {"FTZ and DAZ", -1, 0x8040, 0},
+        {"x87 upward only", -1, 0, 0x0b00},
+#elif defined(__aarch64__)
+        {"FZ", -1, 0x01000000, 0}, /* FPCR flush-to-zero, as -ffast-math sets it */
+#endif
+    };
+    char dir[1024], refdir[1040];
+    snprintf(dir, sizeof dir, "%s/test_levels_parts_%d", scratch, (int)getpid());
+    snprintf(refdir, sizeof refdir, "%s_ref", dir);
+    rm_rf(dir);
+    rm_rf(refdir);
+    fesetround(FE_TONEAREST);
+    parts_gen();
+    parts_write(refdir);
+    size_t rlen;
+    int rn;
+    char *ref = parts_bytes(refdir, &rlen, &rn);
+    CHECK(rn >= 1);
+    tsdb_latest_result lref[PM_SERIES];
+    parts_latest(refdir, NULL, NULL, lref);
+    int ok = 0;
+    for (size_t k = 0; k < sizeof modes / sizeof *modes; k++) {
+        if (modes[k].fe >= 0)
+            fesetround(modes[k].fe);
+#if defined(__SSE2__)
+        _mm_setcsr(_mm_getcsr() | modes[k].csr);
+        if (modes[k].cw)
+            fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | modes[k].cw));
+        unsigned want_csr = _mm_getcsr() & FP_CSR_MASK, want_cw = fp_x87_get() & FP_X87_MASK;
+#elif defined(__aarch64__)
+        fp_fpcr_set(fp_fpcr_get() | modes[k].csr);
+        uint64_t want_fpcr = fp_fpcr_get() & FP_FPCR_MASK;
+#endif
+        int want_fe = fegetround();
+        parts_write(dir);
+        bool back = fegetround() == want_fe;
+#if defined(__SSE2__)
+        back = back && (_mm_getcsr() & FP_CSR_MASK) == want_csr && (fp_x87_get() & FP_X87_MASK) == want_cw;
+        _mm_setcsr(_mm_getcsr() & ~FP_CSR_MASK);
+        fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | FP_X87_NEAR));
+#elif defined(__aarch64__)
+        back = back && (fp_fpcr_get() & FP_FPCR_MASK) == want_fpcr;
+        fp_fpcr_set(fp_fpcr_get() & ~FP_FPCR_MASK);
+#endif
+        fesetround(FE_TONEAREST);
+        size_t len;
+        int n;
+        char *got = parts_bytes(dir, &len, &n);
+        rm_rf(dir);
+        bool same_bytes = len == rlen && n == rn && memcmp(got, ref, rlen) == 0;
+        if (!same_bytes) {
+            size_t i = 0;
+            while (i < len && i < rlen && got[i] == ref[i])
+                i++;
+            /* the part the first difference is in: the last name before it */
+            size_t at = 0;
+            for (size_t j = 0; j + 6 <= i && j + 6 <= rlen; j++)
+                if (!memcmp(ref + j, ".part", 6))
+                    at = j + 6;
+            size_t nm = at ? at - 1 : 0;
+            while (nm > 0 && ref[nm - 1] >= ' ' && ref[nm - 1] < 127)
+                nm--;
+            fprintf(stderr, "parts written under %s differ from round-to-nearest's (%d parts, %zu bytes; nearest %d, "
+                            "%zu): first at byte %zu of %s\n",
+                    modes[k].name, n, len, rn, rlen, i - at, at ? ref + nm : "?");
+        }
+        if (!back)
+            fprintf(stderr, "parts written under %s: the writer's mode was not put back\n", modes[k].name);
+        CHECK(same_bytes);
+        CHECK(back);
+        free(got);
+        /* the latest table an open in the mode builds from the reference parts */
+        struct pm_mode pmm = {modes[k].fe, modes[k].csr, modes[k].cw};
+        tsdb_latest_result lgot[PM_SERIES];
+        parts_latest(refdir, pm_set, &pmm, lgot);
+        bool same_latest = latest_same(lgot, lref);
+        if (!same_latest)
+            for (int s = 0; s < PM_SERIES; s++)
+                if (!latest_same1(&lgot[s], &lref[s]))
+                    fprintf(stderr, "latest values after an open under %s differ from round-to-nearest's: s%d %016llx vs "
+                                "%016llx\n",
+                        modes[k].name, s, (unsigned long long)lgot[s].v.i64, (unsigned long long)lref[s].v.i64);
+        CHECK(same_latest);
+        ok += same_bytes && back && same_latest;
+    }
+    rm_rf(refdir);
+    printf("parts written under %zu other modes: %d byte-identical to round-to-nearest's (%d parts, %zu bytes)\n",
+           sizeof modes / sizeof *modes, ok, rn, rlen);
+    free(ref);
+    parts_free();
+}
+
+/* A series' partition class comes from its rate, a double: 8 * granule_rows + 1 rows over exactly one base partition
+ * lie on the edge of class 0, where a rate rounded down falls short of it. Written in any mode (a large insert, and
+ * small inserts that a flush decides) the database must get the classes, so the part names and CLASSES, that it
+ * gets at round-to-nearest. */
+static char *cls_layout(const char *dir)
+{
+    char *out = calloc(1, 1);
+    size_t used = 0;
+    DIR *dd = opendir(dir);
+    CHECK(dd != NULL);
+    char *names[64];
+    int n = 0;
+    struct dirent *e;
+    while (dd && (e = readdir(dd)) && n < 64) {
+        size_t l = strlen(e->d_name);
+        if ((l > 5 && !strcmp(e->d_name + l - 5, ".part")) || !strcmp(e->d_name, "CLASSES"))
+            names[n++] = strdup(e->d_name);
+    }
+    if (dd)
+        closedir(dd);
+    qsort(names, (size_t)n, sizeof *names, name_cmp);
+    for (int i = 0; i < n; i++) {
+        char line[1100];
+        int l = snprintf(line, sizeof line, "%s", names[i]);
+        if (!strcmp(names[i], "CLASSES")) { /* its records too */
+            char path[1024];
+            snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+            FILE *fp = fopen(path, "rb");
+            CHECK(fp != NULL);
+            unsigned long h = 5381;
+            int c;
+            while (fp && (c = fgetc(fp)) != EOF)
+                h = h * 33 + (unsigned)c;
+            if (fp)
+                fclose(fp);
+            l += snprintf(line + l, sizeof line - (size_t)l, " %lx", h);
+        }
+        out = realloc(out, used + (size_t)l + 2);
+        memcpy(out + used, line, (size_t)l);
+        used += (size_t)l;
+        out[used++] = ' ';
+        out[used] = 0;
+        free(names[i]);
+    }
+    return out;
+}
+
+int tsdb_test_observe(tsdb *t); /* volumes.c: cls_observe on every part of the root volume, in this thread */
+
+/* rows of one series, from `ts`: at most 10000 per call, so every call goes through the WAL into the memtable */
+static void cls_put(tsdb *db, tsdb_sid s, const int64_t *ts, size_t n)
+{
+    double *v = malloc(n * sizeof *v);
+    for (size_t i = 0; i < n; i++)
+        v[i] = (double)i;
+    for (size_t i = 0; i < n; i += 10000) {
+        tsdb_values w = {.type = TSDB_FLOAT64, .values = v + i};
+        CHECK(tsdb_insert_series_values(db, s, ts + i, &w, MIN(10000, n - i)) == 0);
+    }
+    free(v);
+}
+
+/* n timestamps from `from`, the last exactly `span` later (so tmax - tmin is that exactly) */
+static int64_t *cls_ts(int64_t from, int64_t span, size_t n)
+{
+    int64_t *ts = malloc(n * sizeof *ts);
+    for (size_t i = 0; i < n; i++)
+        ts[i] = from + (int64_t)((unsigned __int128)i * (uint64_t)span / (n - 1));
+    return ts;
+}
+
+/* Each case puts a rate on a class edge, where the double arithmetic decides it (rate * length against a multiple
+ * of 8 granules; the quotient's rounding moves the product across under FE_DOWNWARD and FE_TOWARDZERO):
+ *   CLS_FRESH: a series' first rows (decide_fresh_ex), 8 granules over exactly one base partition: class 0;
+ *   CLS_GUARD: a series of class 1 whose memtable rows run at exactly 2x its band's top (16 granules a day): the flush
+ *              in this thread (tsdb_flush) moves it to class 0 (cls_flush_guard);
+ *   CLS_OBS:   a series of class 0 whose part holds exactly half a band's bottom (4 granules in the day): an observation
+ *              in this thread (cls_observe, which the merge thread runs on an idle partition) leaves it there. */
+enum { CLS_FRESH, CLS_GUARD, CLS_OBS };
+static const char *const cls_case_name[] = {"a fresh series", "the flush guard", "an observed part"};
+
+static char *cls_write(const char *dir, int sc)
+{
+    rm_rf(dir);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.clock_ms = parts_clock;
+    o.fsync = 0;
+    o.merge_threads = 0;
+    o.flush_interval_ms = 3600 * 1000; /* only this thread flushes: the flusher's thread starts at nearest */
+    tsdb *db;
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+    const int64_t base = 1735689600000LL, day = o.partition_ms;
+    const size_t t = 8 * (size_t)o.granule_rows; /* target_rows */
+    tsdb_sid obs = 0;
+    if (sc == CLS_FRESH) {
+        size_t n = t + 1;
+        int64_t *ts = cls_ts(base, day, n);
+        double *v = malloc(n * sizeof *v);
+        for (size_t i = 0; i < n; i++)
+            v[i] = (double)i;
+        tsdb_sid a, b;
+        CHECK(tsdb_series_create(db, "large", TSDB_FLOAT64, NULL, &a) == 0);
+        CHECK(tsdb_series_create(db, "small", TSDB_FLOAT64, NULL, &b) == 0);
+        tsdb_values vv = {.type = TSDB_FLOAT64, .values = v};
+        CHECK(tsdb_insert_series_values(db, a, ts, &vv, n) == 0);
+        for (size_t i = 0; i < n; i += 50) {
+            tsdb_values w = {.type = TSDB_FLOAT64, .values = v + i};
+            CHECK(tsdb_insert_series_values(db, b, ts + i, &w, MIN(50, n - i)) == 0);
+        }
+        free(ts);
+        free(v);
+    } else if (sc == CLS_GUARD) {
+        tsdb_sid s;
+        CHECK(tsdb_series_create(db, "guard", TSDB_FLOAT64, NULL, &s) == 0);
+        int64_t *slow = cls_ts(base, day - 1000, 20000); /* about 2.4 granules a day: class 1 */
+        cls_put(db, s, slow, 20000);
+        free(slow);
+        CHECK(tsdb_flush(db) == 0);
+        int cls = -1;
+        CHECK(tsdb_series_class(db, s, &cls) == 0 && cls == 1);
+        size_t n = 2 * t + 1;
+        int64_t *fast = cls_ts(base + day, day, n);
+        cls_put(db, s, fast, n);
+        free(fast);
+    } else {
+        tsdb_sid s;
+        CHECK(tsdb_series_create(db, "observed", TSDB_FLOAT64, NULL, &s) == 0);
+        int64_t seed[64]; /* fast first rows, flushed alone: the series is decided class 0 before the slow day */
+        for (size_t i = 0; i < 64; i++)
+            seed[i] = base + (int64_t)i * 1000;
+        cls_put(db, s, seed, 64);
+        CHECK(tsdb_flush(db) == 0);
+        int cls = -1;
+        CHECK(tsdb_series_class(db, s, &cls) == 0 && cls == 0);
+        size_t n = t / 2; /* the next day: a class-0 part of t / 2 rows spanning most of it, rate * length == t / 2 */
+        int64_t *ts = cls_ts(base + day, day - 1000, n);
+        cls_put(db, s, ts, n);
+        free(ts);
+        obs = s;
+    }
+    CHECK(tsdb_flush(db) == 0);
+    if (sc == CLS_OBS) {
+        CHECK(tsdb_test_observe(db) == 0);
+        /* the reference stays in class 0 (rate * length == t / 2 exactly at round-to-nearest), or the case has no
+         * edge to fall off and the mutant obsnofp could not be caught */
+        int cls = -1;
+        if (fegetround() == FE_TONEAREST)
+            CHECK(tsdb_series_class(db, obs, &cls) == 0 && cls == 0);
+    }
+    CHECK(tsdb_close(db) == 0);
+    char *got = cls_layout(dir);
+    rm_rf(dir);
+    return got;
+}
+
+static void classes_under_modes(const char *scratch, int only)
+{
+    static const struct {
+        const char *name;
+        int fe;
+    } modes[] = {{"FE_UPWARD", FE_UPWARD}, {"FE_DOWNWARD", FE_DOWNWARD}, {"FE_TOWARDZERO", FE_TOWARDZERO}};
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/test_levels_cls_%d", scratch, (int)getpid());
+    for (int sc = CLS_FRESH; sc <= CLS_OBS; sc++) {
+        if (only >= 0 && sc != only)
+            continue;
+        fesetround(FE_TONEAREST);
+        char *ref = cls_write(dir, sc);
+        int ok = 0;
+        for (size_t k = 0; k < sizeof modes / sizeof *modes; k++) {
+            fesetround(modes[k].fe);
+            char *got = cls_write(dir, sc);
+            bool back = fegetround() == modes[k].fe;
+            fesetround(FE_TONEAREST);
+            bool same = strcmp(got, ref) == 0;
+            if (!same)
+                fprintf(stderr, "classes chosen for %s under %s differ from round-to-nearest's: %s vs %s\n",
+                        cls_case_name[sc], modes[k].name, got, ref);
+            if (!back)
+                fprintf(stderr, "classes chosen for %s under %s: the writer's mode was not put back\n",
+                        cls_case_name[sc], modes[k].name);
+            CHECK(same);
+            CHECK(back);
+            ok += same && back;
+            free(got);
+        }
+        printf("classes chosen for %s under %zu other modes: %d as at round-to-nearest (%s)\n", cls_case_name[sc],
+               sizeof modes / sizeof *modes, ok, ref);
+        free(ref);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
+    /* test_levels [scratch] [--mutant pwnofp|ixnofp|copynofp|ltabnofp|clsnofp|guardnofp|obsnofp]: the planted bug runs the parts-under-modes
+     * check alone */
+    if (argc > 3 && !strcmp(argv[2], "--mutant")) {
+        static const struct {
+            const char *name;
+            int mut;
+        } muts[] = {{"pwnofp", FP_MUT_PW}, {"ixnofp", FP_MUT_IX}, {"copynofp", FP_MUT_COPY}, {"ltabnofp", FP_MUT_LTAB},
+                      {"clsnofp", FP_MUT_CLS}, {"guardnofp", FP_MUT_GUARD}, {"obsnofp", FP_MUT_OBS}};
+        for (size_t k = 0; k < sizeof muts / sizeof *muts; k++)
+            if (!strcmp(argv[3], muts[k].name))
+                fp_test_mutant = muts[k].mut;
+        if (!fp_test_mutant) {
+            fprintf(stderr, "unknown mutant %s\n", argv[3]);
+            return 2;
+        }
+        if (fp_test_mutant == FP_MUT_CLS || fp_test_mutant == FP_MUT_GUARD || fp_test_mutant == FP_MUT_OBS)
+            classes_under_modes(argv[1], fp_test_mutant == FP_MUT_CLS     ? CLS_FRESH
+                                         : fp_test_mutant == FP_MUT_GUARD ? CLS_GUARD
+                                                                          : CLS_OBS);
+        else
+            parts_under_modes(argv[1]);
+        printf("test_levels: %d failures\n", failures);
+        return failures ? 1 : 0;
+    }
     th_watchdog("test_levels", 1200);
     check_dispatch();
     make_inputs();
@@ -1829,6 +2473,8 @@ int main(int argc, char **argv)
         printf("%d inputs: ", nin);
         tr_skip("the comparison", "one configuration on this CPU: nothing to compare");
     }
+    parts_under_modes(argc > 1 ? argv[1] : "/tmp");
+    classes_under_modes(argc > 1 ? argv[1] : "/tmp", -1);
     if (failures) {
         printf("test_levels: %d failures\n", failures);
         return 1;

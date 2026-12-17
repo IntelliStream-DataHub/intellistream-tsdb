@@ -763,7 +763,7 @@ int bkrenc_restore_vol(const char *backup_root, const struct bks_vol_man *vm, co
         pthread_t th[BKRENC_MAX_INFLIGHT];
         unsigned started = 0;
         for (unsigned i = 0; i < inflight; i++) {
-            if (pthread_create(&th[i], NULL, renc_worker, &pool) != 0)
+            if (tsdb_thread_create_attr(&th[i], NULL, renc_worker, &pool) != 0)
                 break;
             started++;
         }

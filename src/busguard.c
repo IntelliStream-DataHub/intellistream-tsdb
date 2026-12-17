@@ -17,7 +17,8 @@
  * control word at their defaults), and siglongjmp restores neither, so a jump would leave the caller's thread with
  * round-to-nearest and without its flush-to-zero bits, and skip the fp_restore of a codec entry (fpmode.h) that faulted
  * in the middle. bg_run saves the control state before it arms the frame and puts it back on the jump path only (two
- * register reads per guard, no syscall).
+ * register reads per guard, no syscall): MXCSR's control bits and the x87 control word on x86, FPCR on arm64 (its
+ * flush-to-zero too, which fegetround cannot see), the rounding direction elsewhere.
  *
  * ThreadSanitizer does not survive a jump out of a signal handler it intercepted (its in-handler count stays raised,
  * and the next malloc aborts the process as a signal-unsafe call): under TSan the handler is not installed
@@ -69,6 +70,14 @@ static inline void bg_fp_back(const bg_fpstate *f)
     __asm__ volatile("fldcw %0" : : "m"(f->x87cw));
 #endif
 }
+#elif defined(__aarch64__)
+/* FPCR whole: rounding, flush-to-zero, FEAT_AFP's FIZ and AH (the bits fpmode.h's fp_nearest clears) and the rest of
+ * the control word. It holds no sticky flags (those are in FPSR, left as they are), so the saved value goes back as is. */
+typedef struct bg_fpstate {
+    uint64_t fpcr;
+} bg_fpstate;
+static inline void bg_fp_save(bg_fpstate *f) { __asm__ volatile("mrs %0, fpcr" : "=r"(f->fpcr)); }
+static inline void bg_fp_back(const bg_fpstate *f) { __asm__ volatile("msr fpcr, %0" : : "r"(f->fpcr)); }
 #else
 typedef struct bg_fpstate {
     int round;

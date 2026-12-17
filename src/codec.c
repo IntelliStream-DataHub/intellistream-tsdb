@@ -1866,7 +1866,8 @@ static inline bool ts_blk_better(size_t a_len, bool a_zstd, size_t b_len, bool b
 
 /* DoubleDelta when the clock is regular (about a bit per row before ZSTD);
  * otherwise the best of DD / TS_GRID / TS_DELTA competes against bit-packed BLK_TS_FOR_BP. */
-size_t block_encode_ts(codec_ctx *c, int level, const int64_t *ts, size_t n, uint8_t *out)
+static __attribute__((noinline)) size_t block_encode_ts_nearest(codec_ctx *c, int level, const int64_t *ts,
+                                                                size_t n, uint8_t *out)
 {
     size_t need = MAX(MAX(dd_bound(n), tsfor_bound(n)), ts_for_bp_bound(n));
     if (codec_scratch_reserve(c, need) != 0)
@@ -1906,6 +1907,16 @@ size_t block_encode_ts(codec_ctx *c, int level, const int64_t *ts, size_t n, uin
         }
     }
     return out_len;
+}
+
+/* the entropy estimates that pick the transform are double arithmetic: round-to-nearest, the caller's mode put back
+ * (fpmode.h), or a near tie writes other bytes in another mode */
+size_t block_encode_ts(codec_ctx *c, int level, const int64_t *ts, size_t n, uint8_t *out)
+{
+    fp_mode m_ = fp_nearest();
+    size_t r_ = block_encode_ts_nearest(c, level, ts, n, out);
+    fp_restore(m_);
+    return r_;
 }
 
 /* Encodes v with one transform into out; returns 0 if not applicable. */

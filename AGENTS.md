@@ -1720,13 +1720,37 @@ cgroup, so `nice` does not keep your work out of its way.
   (`type_null`), so a null written later replaces an older value like any
   other write. Aggregates skip nulls; integer sums are exact (128 bits).
 - **Rounding mode.** The float codecs keep an integer only when it rebuilds the value bit for bit, so their blocks and
-  decoded values depend on the CPU's rounding mode, which is per thread (a host application may set it; the engine
-  never does). The four block entry points that do such arithmetic (`block_encode_f32`, `block_encode_vals`,
-  `block_decode_f32`, `block_decode_vals`) run with round-to-nearest and put the caller's mode back (`src/fpmode.h`,
-  `fp_nearest` / `fp_restore`, around a noinline body: GCC does not model MXCSR). A new entry that reaches the codecs
-  another way needs the same; `tests/test_levels.c` (`rounding_modes`) encodes and decodes under every mode. Not
-  covered: granule statistics (sums, TWA areas) and the index's derived areas are computed in the calling thread's
-  mode, so a part written under another mode has other bits there (data blocks are identical).
+  decoded values depend on the CPU's rounding mode, which is per thread (a host application may set it; the engine never
+  does). The five block entry points that do such arithmetic (`block_encode_f32`, `block_encode_vals`,
+  `block_decode_f32`, `block_decode_vals`, and `block_encode_ts`, whose entropy estimates pick a transform) run with
+  round-to-nearest and put the caller's mode back (`src/fpmode.h`, `fp_nearest` / `fp_restore`, around a noinline body:
+  GCC does not model MXCSR). A new entry that reaches the codecs another way needs the same; `tests/test_levels.c`
+  (`rounding_modes`) encodes and decodes under every mode. "The mode" is MXCSR's rounding, flush-to-zero and
+  denormals-are-zero bits (a `-ffast-math` host sets the last two) and the x87 word's rounding and precision (the long
+  double of `int_variance`; glibc's `fesetround` sets both units); on arm64 FPCR's rounding and flush-to-zero (and
+  FEAT_AFP's FIZ and AH); the restore keeps the exception flags. The same wrapper covers the part writer's granule
+  statistics and TWA areas (`pw_stats` in `pw_emit`), the index's derived areas and float32 forms (`gix_encode_parsed`),
+  a merge's copied entries (`pw_copy_load`, `tsdb_optimize` merges on the caller's thread), the latest table's build on
+  the opening thread (`latest_build`), a series' class decisions from its rate (`decide_fresh_ex`, `cls_flush_guard`,
+  `cls_observe` in `src/classes.c`), the bucket, spread, TWA and LTTB queries (`eng_query_group`, `eng_query_spread`,
+  `eng_query_twa`, `eng_query_lttb`; the bounds forms and `tsdb_query_multi` reach them; LTTB's host callback runs in
+  the host's mode again). Each entry sets the mode itself, on whatever thread runs it: that is what the tests prove.
+  Every engine thread under `src/` starts at the defaults (`tsdb_thread_create`, `tsdb_thread_create_attr` in
+  `src/compat.h`; never a bare `pthread_create`; the vendored `src/rawcs/` keeps its own two: scrub and collector
+  pacing, no stored or answered value): the scheduler's helper jobs (`agg_worker`, `dense_worker`, `twa_worker`) and
+  `latest_build`'s threads have no wrapper of their own and rely on it; for the rest it is defence in depth. A SIGBUS
+  caught by `bg_run` inside such an entry puts the caller's whole control state back (MXCSR and x87 word, FPCR on
+  arm64). A new entry that computes stored or answered float arithmetic needs its own wrapper. Out of scope on purpose:
+  the statistics' integer estimates (`hll_estimate`, the residency scaling: a mode moves one only at an exact half) and
+  merge selection (`log1p` in `src/merge.c`; layout depends on timing anyway). `tests/test_threads.c` (answers bit for
+  bit under every mode, at 1 and 32 threads, the database opened in the mode or not; `restore_keeps_flags`: the inexact
+  flag in MXCSR (or FPSR) itself; mutants `twanofp spreadnox87`, and `lttbnohost`: LTTB's callback left at nearest) and
+  `test_levels` (`parts_under_modes`: parts byte-identical, a regular grid and float32 subnormals among them, merged
+  twice so that granules are copied, and the latest table an open in the mode builds; `classes_under_modes`: the classes
+  chosen and CLASSES written, on the edges of a fresh series, the flush guard (a `tsdb_flush` on the caller's thread)
+  and an observed part (`tsdb_test_observe`); mutants `pwnofp ixnofp clsnofp guardnofp obsnofp copynofp ltabnofp`).
+  `block_encode_ts`'s wrapper is a guard without a test that fails without it (no near tie can be built). The FZ cases
+  on arm64 are compiled but have not run there (docs/tasks/macos.md).
 - **Partition classes** (`src/classes.c`). A series' rows go to partitions of 1, 7, 28 or 364 base partitions by
   its class; the key is `4 x first base partition + class` (`partition_classes = 0`: the base number). A switch
   (series, T, class) never rewrites rows: T is past every row of the series in parts and memtables and every row

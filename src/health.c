@@ -456,7 +456,7 @@ static int start_worker(tsdb_health *h, struct hdomain *d)
     d->alive[slot] = true;
     d->started_ms[slot] = mono_ms();
     d->running++;
-    int rc = pthread_create(&t, &at, probe_main, wa);
+    int rc = tsdb_thread_create_attr(&t, &at, probe_main, wa);
     pthread_attr_destroy(&at);
     if (rc) {
         d->alive[slot] = false;
@@ -610,7 +610,7 @@ tsdb_health *tsdb_health_open(const tsdb_health_options *opts)
     }
     pthread_mutex_init(&h->mu, NULL);
     tsdb_cond_init_mono(&h->cv);
-    if (pthread_create(&h->monitor, NULL, monitor_main, h) != 0) {
+    if (tsdb_thread_create_attr(&h->monitor, NULL, monitor_main, h) != 0) {
         free(h);
         return NULL;
     }

@@ -31,6 +31,7 @@
  * never makes a reader load outside the index plus the 8 bytes that follow it (the footer is there).
  */
 #include "internal.h"
+#include "fpmode.h"
 
 #include <stdlib.h>
 
@@ -332,7 +333,24 @@ static void ftrack_finish(const ftrack *t, gix_field *d)
     }
 }
 
+static __attribute__((noinline)) int gix_encode_body(const granule *g, size_t n, uint8_t **out, size_t *len,
+                                                     gix *parsed);
+
+/* The derived TWA areas (granule_skip: gix_dstep, gix_dlin), the float32 forms of the statistics (as_f32) and the
+ * check that loads every entry back are mode-dependent float arithmetic whose outcome is stored: at round-to-nearest
+ * whatever the writing thread's mode, the caller's mode put back (fpmode.h). The readers derive at nearest too. */
 int gix_encode_parsed(const granule *g, size_t n, uint8_t **out, size_t *len, gix *parsed)
+{
+    if (fp_test_mutant == FP_MUT_IX) /* planted: the writing thread's mode */
+        return gix_encode_body(g, n, out, len, parsed);
+    fp_mode m = fp_nearest();
+    int rc = gix_encode_body(g, n, out, len, parsed);
+    fp_restore(m);
+    return rc;
+}
+
+static __attribute__((noinline)) int gix_encode_body(const granule *g, size_t n, uint8_t **out, size_t *len,
+                                                     gix *parsed)
 {
     *out = NULL;
     *len = 0;

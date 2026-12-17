@@ -537,6 +537,8 @@ test: $(TEST_BINS)
 	./$(B)/test_multi $(SCRATCH)
 	./$(B)/test_latest $(SCRATCH)
 	./$(B)/test_threads $(SCRATCH)
+	$(MUT) --name test_threads --rc 1 --grep 'answers differ from round-to-nearest' --list "twanofp$(if $(filter x86_64 amd64,$(shell uname -m)), spreadnox87)" -- ./$(B)/test_threads @D@ --mutant @M@ # a query that computes in the caller's mode (TWA; the x87 word left alone for long double variances) must fail the rounding-mode cases
+	$(MUT) --name test_threads_lttb --rc 1 --grep "LTTB's callback ran in another mode" --list "lttbnohost" -- ./$(B)/test_threads @D@ --mutant @M@ # LTTB's host callback left at round-to-nearest must fail the callback's mode check
 	./$(B)/test_buckets $(SCRATCH)
 	LD_LIBRARY_PATH=$(B) DYLD_LIBRARY_PATH=$(B) ./$(B)/test_shared $(SCRATCH)
 	./$(B)/test_dlopen $(SCRATCH) ./$(B)/libtsdb.$(SOEXT)
@@ -729,7 +731,8 @@ test-units-i:
 	./$(B)/test_types $(SCRATCH)
 	./$(B)/test_delete $(SCRATCH)
 	TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_v012 $(SCRATCH)
-	./$(B)/test_levels
+	./$(B)/test_levels $(SCRATCH)
+	$(MUT) --name test_levels --rc 1 --grep 'under .* differ' --list "pwnofp ixnofp clsnofp guardnofp obsnofp$(if $(filter x86_64 amd64,$(shell uname -m)), copynofp ltabnofp)" -- ./$(B)/test_levels @D@ --mutant @M@ # granule statistics, the index's derived areas and float32 forms, a series' class decision (a fresh series, the flush guard, an observed part), a merge's copied entries or the latest table's build in the caller's mode must fail the byte (or latest) comparison (the last two only under FTZ and DAZ: x86-64; arm64's FZ case should catch them too, not yet seen on arm64 hardware: docs/tasks/macos.md)
 test-units-b2:
 	./$(B)/test_settle_oracle $(SCRATCH)
 	$(if $(EC_OBJ),tests/oracle_mutants.sh ./$(B)/test_settle_oracle $(SCRATCH) $(ORACLE_MUTANTS)) # each planted bug must fail it by its own line (EC builds: without TSDB_EC the oracle skips)
@@ -2121,7 +2124,7 @@ $(B)/test_harness_hooks: tests/test_harness_hooks.c src/internal.h src/scrub.h $
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 # a SIGBUS under a part mapping fails the call, not the process (src/busguard.c), and its mutants
-$(B)/test_busguard: tests/test_busguard.c src/internal.h src/busguard.h $(LIB)
+$(B)/test_busguard: tests/test_busguard.c src/internal.h src/busguard.h src/fpmode.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
 # R12 (r12-young): pread-only young-part and .ec scrub, outagefs EIO (no SIGBUS), concurrent merges/drops, and mutants

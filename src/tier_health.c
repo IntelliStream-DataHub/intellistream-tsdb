@@ -492,7 +492,7 @@ static int start_probe_worker(struct tier_health *th, th_store *st)
     st->alive[slot] = true;
     st->started_ms[slot] = th_mono_ms();
     st->running++;
-    int rc = pthread_create(&pt, &at, probe_main, pa);
+    int rc = tsdb_thread_create_attr(&pt, &at, probe_main, pa);
     pthread_attr_destroy(&at);
     if (rc != 0) {
         st->alive[slot] = false;

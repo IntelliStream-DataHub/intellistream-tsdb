@@ -66,6 +66,14 @@ disk format and the wire protocol.
   "now" can be up to a second plus the clock skew behind) and a restore from backup (no `CLOCK` in a backup). A clock
   once set far ahead keeps "now" there; to undo it, stop the server and remove `CLOCK` in every volume directory.
 - **A read error under a part's mapping fails one call, not the process (`src/busguard.[ch]`).** A bad sector, or a part file truncated or failing under the mapping (NFS), raised SIGBUS and ended tsdbd with every volume. Granule decodes, index searches, merge and settle copies and the statistics sweep now run under a thread-local guard: the fault fails that call with `TSDB_ERR_IO`, the part is marked damaged (out of merges and drops) and named in one log line, and other parts and volumes answer on. tsdbd installs the handler at start; embedded hosts opt in with the new `tsdb_sigbus_guard_install()` (chained to the handler that was there before; never installed by `tsdb_open`). A part's tombstones are copied out of the mapping at open, and a query reads one byte of each index page it will step through under the guard, so a page that cannot be read mid-index fails the query too. On a cluster volume the fault wakes the young-part scrubber, which verifies that part first: the replica is reported damaged and the automatic heal (leader transfer or replica reset) starts within seconds rather than at the next scrub pass. A second `tsdb_sigbus_guard_install()` returns `TSDB_ERR_INVALID` when another handler has since taken SIGBUS over.
+- Answers and stored granule statistics no longer depend on the floating-point mode of the host's threads: bucket,
+  spread, TWA and LTTB queries (and `tsdb_query_multi`), the part writer's granule statistics (the index's derived TWA
+  areas and float32 forms, a merge's copied granule entries, the latest table's build and the partition-class
+  decisions included) run at round-to-nearest with flush-to-zero and denormals-are-zero off and the x87 word at its
+  default (on arm64: FPCR's rounding and flush-to-zero), and put the caller's mode back, raised exception flags kept.
+  The engine's own threads also start at round-to-nearest, and a read error caught under a part's mapping (SIGBUS) puts the
+  caller's whole state back (on arm64 FPCR, flush-to-zero included, where it restored only the rounding direction). Before, a host under `FE_UPWARD` (or built with `-ffast-math`) got sums that also depended on
+  `query_threads`, and wrote parts whose statistics differed from those written at round-to-nearest.
 
 ## [0.12.1] - 2026-12-15
 
