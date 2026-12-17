@@ -1,5 +1,12 @@
 # Users in the cluster: answers from a stale copy, an empty list after a promotion, and what the users workload does not cover
 
+**Done (2026-12-17).** All remaining items closed: `userlease` Part 2 covers pre-commit `USER_SYNC` refusal on a newly
+elected leader before its first commit of the term; `users_enforced_applied()` fixes heartbeats reporting `C.sm.applied`
+when `users_push` fails (covered by `test_cluster userstale` + mutant `reportsmapplied`); `jepsen_cluster --workload
+users` now drives transient `TSDB_AUTH_TEST failpush_file` pulses (`ju_failpush`) and `snap_every=20` so both
+`pushnoretry` and `barrierifempty` are caught deterministically (verified across seeds 1–3) and wired into
+`jepsen-cluster-selftest`.
+
 Found by the users workload of `make jepsen-cluster` (tests/jepsen/cluster_users.h, track s2j-jusers). Two server
 bugs and a list of what the workload cannot yet reach.
 
@@ -66,8 +73,17 @@ Closed in track `jusers-cov` (`tests/jepsen/cluster_users.h`, `tests/jepsen/jeps
 - **`tsdb cluster init --superuser` (DONE)**: odd seeds (including default seed 1) initialise the cluster via
   `tsdb cluster init --superuser` (`ju_init_cluster`), while even seeds keep `tsdb cluster user add --superuser`.
 
-Still open:
+Closed on 2026-12-17:
 
-- A failed push of the users watch (`TSDB_AUTH_TEST failpush_file`): nothing sets it; the mutant `pushnoretry` survives.
-  `test_cluster` covers both; the workload does not.
-- `barrierifempty` is caught in 1 of 3 seeds: not deterministic, so it is not in `jepsen-cluster-selftest`.
+- **Barrier pre-commit refusal (DONE)**: `test_cluster userlease` Part 2 uses `TSDB_CLUSTER_TEST hold_term_file=1` to
+  hold entry-bearing `AppendEntries` on a newly elected leader before its first commit of the term and verifies
+  `USER_SYNC` refuses with `UNAVAILABLE` (then succeeds once lifted). `raft_read_lease()` itself already returns false
+  before `term_committed(r)`, so `admin_user_sync`'s `raft_get_term_at` check is a defense-in-depth second guard.
+- **Failed users-watch push (`failpush_file` / `pushnoretry` / `reportsmapplied`, DONE)**: Fixed `server/cluster.c` to
+  report `users_enforced_applied()` (`C.uw_at`) rather than `C.sm.applied` in heartbeats and `member_applied()`,
+  verified by `test_cluster userstale` and mutant `reportsmapplied` in `tests/auth_mutants.sh`. `jepsen_cluster`
+  configures `TSDB_AUTH_TEST=failpush_file=<rundir>/n<i>.failpush` and `ju_failpush` pulses the file for 350 ms on a
+  rotating member every 3 s; `TSDB_AUTH_MUTANT=pushnoretry` is caught in `jepsen-cluster-selftest`.
+- **`barrierifempty` determinism (DONE)**: `jepsen_cluster` sets `snap_every=20` under `--workload users` so killed
+  nodes restart with a non-empty users snapshot on disk; `TSDB_AUTH_MUTANT=barrierifempty` is caught across seeds 1–3
+  and added to `jepsen-cluster-selftest`.

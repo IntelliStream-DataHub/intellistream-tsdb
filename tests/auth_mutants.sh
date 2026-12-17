@@ -9,7 +9,8 @@
 # again, and the barrier opens without it) must fail test_cluster login; importmerge (users that differ between the
 # servers imported silently from the first) must fail userimport; nooplocal (a no-op or a refusal answered from the
 # server's own copy, no read barrier) and syncnowait (the barrier's index not waited for) must fail userstale;
-# nomembers (a no-op's barrier does not wait for the members) userstale too; pushrebuild (TSDB_CLUSTER_MUTANT: a
+# nomembers (a no-op's barrier does not wait for the members) and reportsmapplied (TSDB_CLUSTER_MUTANT: heartbeats
+# report C.sm.applied even when users_push failed) userstale too; pushrebuild (TSDB_CLUSTER_MUTANT: a
 # promoted member's users watch given its copy while it is rebuilt) userpromote; holdempty (TSDB_CLUSTER_MUTANT: that
 # hold only while the copy has no users) userreplay; syncnolease (TSDB_CLUSTER_MUTANT: the barrier answered by a
 # leader without its lease) and uladdrtick (TSDB_CLUSTER_MUTANT: a new leader's users' change sent where the 100 ms
@@ -37,17 +38,18 @@ expect() {
     pushrebuild) echo "made a voter: .* logins refused" ;;
     holdempty) echo "its users went back while its copy replayed" ;;
     syncnolease) echo "a barrier from a leader without its lease" ;;
+    reportsmapplied) echo "heartbeat reported C.sm.applied before users push succeeded" ;;
     uladdrtick) echo "the leader it replaced" ;;
     bootempty) echo "its STATUS showed an empty image" ;;
     *) echo "FAIL" ;;
     esac
 }
 scenario() {
-    case $1 in importmerge) s=userimport ;; nooplocal | syncnowait | nomembers) s=userstale ;;
+    case $1 in importmerge) s=userimport ;; nooplocal | syncnowait | nomembers | reportsmapplied) s=userstale ;;
     pushrebuild | bootempty) s=userpromote ;; holdempty) s=userreplay ;; syncnolease | uladdrtick) s=userlease ;; *) s=login ;; esac
 }
 # the mutants of server/cluster.c go in TSDB_CLUSTER_MUTANT, the rest in TSDB_AUTH_MUTANT
-menv() { case $1 in pushrebuild | holdempty | syncnolease | uladdrtick | bootempty) echo TSDB_CLUSTER_MUTANT ;; *) echo TSDB_AUTH_MUTANT ;; esac; }
+menv() { case $1 in pushrebuild | holdempty | syncnolease | reportsmapplied | uladdrtick | bootempty) echo TSDB_CLUSTER_MUTANT ;; *) echo TSDB_AUTH_MUTANT ;; esac; }
 # one mutant, then its verdict: tools/mutants.sh runs them in parallel, each in a scratch directory of its own, and
 # asks this script (--mutant-verify) whether the scenario failed where the mutant's own oracle is
 case ${1:-} in
@@ -66,7 +68,7 @@ case ${1:-} in
     exit 0 ;;
 esac
 dir=${1:-/tmp}; shift || true
-muts=${*:-authlocalusers adminlocal loginbeforecatchup barrierifempty noguard retryunavail pushnoretry importmerge nooplocal syncnowait nomembers pushrebuild holdempty syncnolease uladdrtick bootempty}
+muts=${*:-authlocalusers adminlocal loginbeforecatchup barrierifempty noguard retryunavail pushnoretry importmerge nooplocal syncnowait nomembers reportsmapplied pushrebuild holdempty syncnolease uladdrtick bootempty}
 # MUTANT_JOBS, MUTANT_URING_JOBS (tsdbd on io_uring), MUTANT_TIMEOUT
 exec "$(dirname "$0")/../tools/mutants.sh" --name auth --tmp "$dir" --uring --timeout "${MUTANT_TIMEOUT:-600}" --fail \
     --verify "$0" --list "$muts" -- "$0" --mutant-run @M@ @D@

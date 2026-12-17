@@ -3076,6 +3076,12 @@ jepsen-cluster-selftest: $(B)/jepsen_cluster $(B)/tsdbd $(B)/tsdb $(B)/libcrashf
 	out=$$(TSDB_AUTH_MUTANT=loginbeforecatchup $$j --seconds 60 --nemesis kill --workload users 2>&1); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'FAIL: users: '; then \
 	        echo "jepsen-cluster-selftest: a restarted member that logs in before it caught up (loginbeforecatchup) went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	out=$$(TSDB_AUTH_MUTANT=pushnoretry $$j --seconds 30 --nemesis none --workload users 2>&1); rc=$$?; \
+	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'FAIL: users: '; then \
+	        echo "jepsen-cluster-selftest: a failed users-watch push that is never retried (pushnoretry) went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	out=$$(TSDB_AUTH_MUTANT=barrierifempty $$j --seconds 60 --nemesis kill --workload users 2>&1); rc=$$?; \
+	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'FAIL: users: '; then \
+	        echo "jepsen-cluster-selftest: a restart barrier skipped on a non-empty snapshot copy (barrierifempty) went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
 	out=$$(TSDBD_FWD_MUTANT=fwdoldframe $$j --seconds 40 --nemesis fwdstall --workload kv-via 2>&1); rc=$$?; \
 	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -q 'old frame: write'; then \
 	        echo "jepsen-cluster-selftest: a frame held past the forward age at its entry node and then applied (fwdoldframe) went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \

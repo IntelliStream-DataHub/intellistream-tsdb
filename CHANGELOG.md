@@ -8,6 +8,18 @@ disk format and the wire protocol.
 
 ## [Unreleased]
 
+- **Cluster users (`server/cluster.c`, `tests/test_cluster.c`, `tests/auth_mutants.sh`, `tests/jepsen/cluster_users.h`):**
+  - Report `users_enforced_applied()` (`C.uw_at`, the applied index the users watch has actually taken) rather than
+    `C.sm.applied` in heartbeats and `member_applied()`. Previously, a member whose users push failed (OOM) still
+    reported `C.sm.applied` to the leader, letting `user_laggards()` acknowledge a grant/revoke/passwd/drop while
+    that member still enforced the previous users copy. Covered by a deterministic regression test in
+    `test_cluster userstale` and mutant `reportsmapplied` in `tests/auth_mutants.sh`.
+  - Added `test_cluster userlease` Part 2 (`hold_term_file=1`) to verify `USER_SYNC` refuses with `UNAVAILABLE` on a
+    newly elected leader before its first commit of the term (enforced by `raft_read_lease()` with `admin_user_sync`'s
+    `raft_get_term_at` check as a defense-in-depth second guard), then answers `NOTFOUND` once committed; added
+    transient `failpush_file` pulses (`ju_failpush`) and `snap_every=20` in `jepsen_cluster --workload users`, wiring
+    `pushnoretry` and `barrierifempty` into `jepsen-cluster-selftest`.
+
 - **Cluster promotion (`server/cluster.c` `promo_step`, `docs/design-cluster.md` §6.2):** exclude `META_OUT`
   candidates alongside `META_DOWN`, `META_DESTROYED`, and unheard members whenever a routable (`META_UP` or
   `META_DRAINING`, `heard_fresh`) ISR member replied, matching `cluster_copy_vol_owner` and `no_owner`. Added

@@ -953,7 +953,8 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
             (!(nemeses & N_RDMA_QPERR) || strncmp(*e, "TSDB_PLRDMA_TEST=", 17)))
             envp[ne++] = *e;
     char e1[256], e2[3 * PATH_MAX + 96], e3[PATH_MAX + 64], e4[64], e5[PATH_MAX + 64], e6[PATH_MAX + 64], e7[PATH_MAX + 64],
-         e8[PATH_MAX + 256], e9[PATH_MAX + 96], e10[256], e11[PATH_MAX + 128], e12[PATH_MAX + 64], e13[PATH_MAX + 64];
+         e8[PATH_MAX + 256], e9[PATH_MAX + 96], e10[256], e11[PATH_MAX + 128], e12[PATH_MAX + 64], e13[PATH_MAX + 64],
+         e14[PATH_MAX + 64];
     char *e6_dyn = NULL;
     if ((r13_disks_on || (nemeses & N_R13)) && !getenv("TSDBD_TEST_HEALTH")) {
         /* When rebuild_after_s is scaled down for short tests, also scale flap_recover_ms so round 3+ of
@@ -990,10 +991,16 @@ static pid_t spawn_node(int i, const char *crash_at, char *seen, size_t seen_cap
             snprintf(ct + strlen(ct), sizeof ct - strlen(ct), "%sheal_cooldown_ms=2000", ct[0] ? "," : "");
         if ((nemeses & N_FULL) || soak_on)
             snprintf(ct + strlen(ct), sizeof ct - strlen(ct), "%sfill_pct_file=1", ct[0] ? "," : "");
+        if (want_users) /* frequent metadata snapshots so restarts reload a non-empty users copy (catches barrierifempty) */
+            snprintf(ct + strlen(ct), sizeof ct - strlen(ct), "%ssnap_every=20", ct[0] ? "," : "");
         if (ct[0]) {
             snprintf(e10, sizeof e10, "TSDB_CLUSTER_TEST=%s", ct);
             envp[ne++] = e10;
         }
+    }
+    if (want_users && !getenv("TSDB_AUTH_TEST")) { /* transient users-watch push failures (catches pushnoretry) */
+        snprintf(e14, sizeof e14, "TSDB_AUTH_TEST=failpush_file=%s/n%d.failpush", rundir, i);
+        envp[ne++] = e14;
     }
     if (want_ec_k && ((nemeses & (N_OUT | N_BACK)) || soak_on) && !getenv("TSDB_SFILL_TEST")) {
         int pa = n->sfill_pause_override >= 0 ? n->sfill_pause_override : ((nemeses & N_BACK) ? 1 : 0);

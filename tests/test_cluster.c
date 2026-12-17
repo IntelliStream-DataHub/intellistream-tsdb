@@ -4149,8 +4149,9 @@ static void *stale_op_run(void *a)
  * change or refuses, from a copy that does not have the change. That answer must not go out from the copy (A32): a
  * grant answered OK (already held) while the acknowledged revoke stands is an acknowledged grant that holds nowhere;
  * a revoke, drop or passwd refused NOTFOUND contradicts the acknowledged grant or add. server/auth.c admin_group: the
- * read barrier, then the check again. Mutants (TSDB_AUTH_MUTANT): nooplocal (no barrier), syncnowait (the barrier's
- * index not waited for in server 2's copy). */
+ * read barrier, then the check again. Also verifies that heartbeats report users_enforced_applied() (uw_at), not raw
+ * C.sm.applied, so a member whose users push fails (failpush_file) is still treated as lagging until the push succeeds.
+ * Mutants: nooplocal, syncnowait, nomembers (TSDB_AUTH_MUTANT); reportsmapplied (TSDB_CLUSTER_MUTANT). */
 static void scen_userstale(void)
 {
     scenario("userstale");
@@ -4345,6 +4346,34 @@ static void scen_userstale(void)
     pause_server(1, 0);
     printf("  SEC-09: USER_LIST waits for read barrier on lagging follower and returns UNAVAILABLE without quorum\n");
 
+    /* A member whose users_push failed (failpush_file) must report its enforced users index (uw_at), not C.sm.applied,
+     * in heartbeats: a create through leader server 0 must wait until server 2's failpush clears and its watch takes
+     * the new user (catches TSDB_CLUSTER_MUTANT=reportsmapplied). */
+    put_file("failpush", "", fp, sizeof fp);
+    {
+        pthread_t ul_thr;
+        if (pthread_create(&ul_thr, NULL, unlink_later, failpush) != 0)
+            die("pthread_create");
+        uint64_t tw = now_ms();
+        rc = tsdbc_user_create(r0, "push_wait", "pw", 0, 0);
+        uint64_t took = now_ms() - tw;
+        int lrc = rc == 0 ? try_login(2, "push_wait", "pw") : -1;
+        pthread_join(ul_thr, NULL);
+        if (rc != 0)
+            die("create push_wait while server 2 failpush held: %s", ers(rc));
+        if (took < 1000)
+            die("create push_wait answered after %" PRIu64 " ms while server 2 failpush was held (login on server 2: %s): "
+                "heartbeat reported C.sm.applied before users push succeeded",
+                took, ers(lrc));
+        if (lrc != 0)
+            die("create push_wait answered OK after %" PRIu64 " ms, then login on server 2 returned %s: "
+                "heartbeat reported C.sm.applied before users push succeeded",
+                took, ers(lrc));
+        if ((rc = tsdbc_user_drop(r0, "push_wait")) != 0)
+            die("drop push_wait: %s", ers(rc));
+        printf("  create push_wait waited %" PRIu64 " ms for server 2's users push to succeed\n", took);
+    }
+
     tsdbc_close(r0);
     tsdbc_close(r2);
 }
@@ -4512,8 +4541,11 @@ static void scen_userreplay(void)
  * held (hold_raft_file: neither ticked nor given a message; its admin ops and heartbeats go on), so servers 1 and 2
  * elect another and a revoke commits there. Server 0 still takes itself for the leader: a grant of what its copy
  * says alice holds (a no-op there) asks itself for the barrier, which must refuse (no lease): UNAVAILABLE, never an
- * OK while the revoke stands. Mutant (TSDB_CLUSTER_MUTANT): syncnolease. Not covered: the barrier's check that the
- * commit index is of the leader's term (a SYNC between an election and the new leader's first commit).
+ * OK while the revoke stands. Mutant (TSDB_CLUSTER_MUTANT): syncnolease.
+ * Part 2 exercises a newly elected leader before its first commit of the term (hold_term_file=1 holds entry-bearing
+ * AppendEntries while hold_raft_file on nl forces an election): USER_SYNC returns UNAVAILABLE until holdterm is lifted,
+ * then NOTFOUND. Note that raft_read_lease() itself already returns false before term_committed(r), so admin_user_sync's
+ * raft_get_term_at(commit) == raft_get_term check is a defense-in-depth second guard rather than an independent mutant.
  * The revoke goes through the new leader at once: its own users' change must go to itself from the moment it leads.
  * It used to follow the address the 100 ms duty last stored, server 0's for up to 100 ms after the election; server 0,
  * held, appended the revoke and never committed it, and the revoke's connection closed after 20 s (2 of 7 runs).
@@ -4523,8 +4555,8 @@ static void scen_userlease(void)
 {
     scenario("userlease");
     strict_reads = 1;
-    envs[0] = "hold_raft_file=1";
-    envs[1] = envs[2] = "ul_tick_stale=1";
+    envs[0] = "hold_raft_file=1,hold_term_file=1";
+    envs[1] = envs[2] = "ul_tick_stale=1,hold_raft_file=1,hold_term_file=1";
     users_cluster(NULL, 1);
     tsdbc *r0 = login_on(0, "root", "root-pw");
     if (tsdbc_set_retry(r0, 0) != 0)
@@ -4585,6 +4617,62 @@ static void scen_userlease(void)
     }
     tsdbc_close(r0);
     printf("  grant through a leader cut off from its group: UNAVAILABLE after %" PRIu64 " ms\n", took);
+    /* Part 2: pre-commit barrier refusal on a newly elected leader (before its first commit of the term). Hold
+     * entry-bearing AppendEntries on all 3 servers while forcing a new election off nl; the newly elected leader nl2
+     * holds leadership via empty heartbeats with commit still in the previous term, so a refusal (revoke of alice's
+     * already-revoked grant, which runs the read barrier) must return UNAVAILABLE until holdterm is lifted. */
+    char ht[3][PATH_MAX + 96], hr2[PATH_MAX + 96];
+    for (int i = 0; i < 3; i++) {
+        server_dir(i, ht[i], sizeof ht[i]);
+        strcat(ht[i], "/state/holdterm");
+        FILE *f = fopen(ht[i], "w");
+        if (!f || fclose(f) != 0)
+            die("cannot make %s", ht[i]);
+    }
+    server_dir(nl, hr2, sizeof hr2);
+    strcat(hr2, "/state/holdraft");
+    hr = fopen(hr2, "w");
+    if (!hr || fclose(hr) != 0)
+        die("cannot make %s", hr2);
+    int nl2 = -1;
+    for (uint64_t tw = now_ms(); nl2 < 0;) {
+        for (int i = 0; i < 3 && nl2 < 0; i++) {
+            if (i == nl)
+                continue;
+            struct view v;
+            view(i, &v);
+            if (p_leader_self(&v, NULL))
+                nl2 = i;
+            view_free(&v);
+        }
+        if (nl2 < 0 && now_ms() - tw > WAIT_MS)
+            die("no new leader among remaining servers with server %d's Raft core held (term check)", nl);
+        if (nl2 < 0)
+            usleep(50000);
+    }
+    tsdbc *r2 = login_on(nl2, "root", "root-pw");
+    if (tsdbc_set_retry(r2, 0) != 0)
+        die("tsdbc_set_retry r2");
+    int rv = tsdbc_revoke(r2, "alice", TSDB_SEL_PREFIX, "plant.", TSDB_RIGHT_READ);
+    if (rv != TSDB_ERR_UNAVAILABLE)
+        die("userlease: USER_SYNC on new leader %d before its first commit of the term answered %s, not UNAVAILABLE",
+            nl2, ers(rv));
+    for (int i = 0; i < 3; i++)
+        if (unlink(ht[i]) != 0)
+            die("cannot remove %s", ht[i]);
+    if (unlink(hr2) != 0)
+        die("cannot remove %s", hr2);
+    /* Once holdterm is gone, nl2 commits its term's no-op and the same revoke refusal answers NOTFOUND. */
+    for (uint64_t tw = now_ms();;) {
+        rv = tsdbc_revoke(r2, "alice", TSDB_SEL_PREFIX, "plant.", TSDB_RIGHT_READ);
+        if (rv == TSDB_ERR_NOTFOUND)
+            break;
+        if (rv != TSDB_ERR_UNAVAILABLE || now_ms() - tw > WAIT_MS)
+            die("userlease: revoke after holdterm lifted on leader %d: %s, want NOTFOUND", nl2, ers(rv));
+        usleep(50000);
+    }
+    tsdbc_close(r2);
+    printf("  USER_SYNC on new leader %d before its first commit: UNAVAILABLE, then NOTFOUND after commit\n", nl2);
 }
 
 /* `tsdb cluster user import PEER DIR...` (tools/cluster-user-cli.c): the USERS of two stopped servers, the same (a

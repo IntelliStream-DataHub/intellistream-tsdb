@@ -430,7 +430,7 @@ static int ju_super_inited;
 static _Atomic int ju_run, ju_admin_run;
 static _Atomic int ju_hot_user = -1;
 static _Atomic int64_t ju_hot_until;
-static pthread_t ju_admin_th, ju_adm_ctrl_th, ju_adm2_th, ju_probe_th[MAXN];
+static pthread_t ju_admin_th, ju_adm_ctrl_th, ju_adm2_th, ju_failpush_th, ju_probe_th[MAXN];
 static _Atomic uint64_t ju_ops[5][4], ju_login[6], ju_req[3]; /* ju_login: ok, AUTH, UNAVAILABLE, IO, other, skipped */
 static _Atomic uint64_t ju_cli_ops, ju_cli_ok, ju_cli_lag, ju_cli_slow;
 static _Atomic uint64_t ju_adm2_cycles, ju_adm2_attempts, ju_adm2_denied, ju_adm2_unavail, ju_adm2_viol;
@@ -1409,6 +1409,33 @@ static void ju_make_superuser(int i)
         die(2, "the superuser: %s", run_rc != 0 ? "timed out" : out);
 }
 
+/* Transiently fail users-watch pushes on one rotating member (TSDB_AUTH_TEST failpush_file): honest servers
+ * retry every 100 ms once the file is gone (well inside JU_FAST_NS); mutant pushnoretry drops the retry and serves
+ * the stale copy. */
+static void *ju_failpush(void *arg)
+{
+    (void)arg;
+    ju_adm_sleep_ms(2000);
+    int idx = 0;
+    while (atomic_load(&ju_admin_run) && !atomic_load(&stopping)) {
+        int x = idx++ % nn;
+        char fp[PATH_MAX + 64];
+        snprintf(fp, sizeof fp, "%s/n%d.failpush", rundir, x);
+        FILE *f = fopen(fp, "w");
+        if (f)
+            fclose(f);
+        ju_adm_sleep_ms(350);
+        unlink(fp);
+        ju_adm_sleep_ms(3000);
+    }
+    for (int i = 0; i < nn; i++) {
+        char fp[PATH_MAX + 64];
+        snprintf(fp, sizeof fp, "%s/n%d.failpush", rundir, i);
+        unlink(fp);
+    }
+    return NULL;
+}
+
 static void ju_start(void)
 {
     jm_init(&jm);
@@ -1425,6 +1452,7 @@ static void ju_start(void)
     pthread_create(&ju_admin_th, NULL, ju_admin, NULL);
     pthread_create(&ju_adm_ctrl_th, NULL, ju_adm_ctrl, NULL);
     pthread_create(&ju_adm2_th, NULL, ju_adm2, NULL);
+    pthread_create(&ju_failpush_th, NULL, ju_failpush, NULL);
     for (int i = 0; i < nn; i++)
         pthread_create(&ju_probe_th[i], NULL, ju_prober, (void *)(intptr_t)i);
 }
@@ -1435,6 +1463,7 @@ static void ju_stop_admin(void)
     pthread_join(ju_admin_th, NULL);
     pthread_join(ju_adm_ctrl_th, NULL);
     pthread_join(ju_adm2_th, NULL);
+    pthread_join(ju_failpush_th, NULL);
 }
 static void ju_stop(void)
 {

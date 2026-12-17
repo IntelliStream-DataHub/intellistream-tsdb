@@ -1569,6 +1569,9 @@ static struct {
     int hold_raft;       /* TSDB_CLUSTER_TEST hold_raft_file=1: the Raft core is neither ticked nor given a message while
                           * <state-dir>/holdraft exists (heartbeats go on: test_cluster users widens a catch-up with it) */
     char holdraftfile[1100];
+    int hold_term;       /* TSDB_CLUSTER_TEST hold_term_file=1: drop entry-bearing AppendEntries from a new leader before
+                          * its first commit of the term while <state-dir>/holdterm exists (test_cluster userlease) */
+    char holdtermfile[1100];
     int hold_apply;      /* TSDB_CLUSTER_TEST hold_apply_file=1: the entries the core hands out to apply are kept, not
                           * applied, while <state-dir>/holdapply exists (the log goes on: test_cluster forcestale makes
                           * a new Raft leader whose state machine is behind its log with it) */
@@ -1890,7 +1893,8 @@ enum cl_mutant {
     CLM_STOPSILENCE = 47,     /* the time the cluster loop did not run counts as the members' silence (loopstall) and
                                * as the new leader's time to hear them (leader_settled) */
     CLM_UNHEARDOLD = 48,      /* promo_step keeps p->old in g.reply[] on META_GR_UNHEARD (failoverhb) */
-    CLM_PROMOOUTPICK = 49     /* promo_step treats META_OUT as routable/live alongside UP/DRAINING (failoverhb) */
+    CLM_PROMOOUTPICK = 49,    /* promo_step treats META_OUT as routable/live alongside UP/DRAINING (failoverhb) */
+    CLM_REPORTSMAPPLIED = 50  /* users_enforced_applied reports C.sm.applied even when users_push failed (userstale) */
 };
 
 static int cl_mutant(void);
@@ -2074,6 +2078,8 @@ static void test_knobs(void)
             C.hold_opens = v != 0;
         else if (sscanf(p, "hold_raft_file=%llu", &v) == 1)
             C.hold_raft = v != 0;
+        else if (sscanf(p, "hold_term_file=%llu", &v) == 1)
+            C.hold_term = v != 0;
         else if (sscanf(p, "hold_apply_file=%llu", &v) == 1)
             C.hold_apply = v != 0;
         else if (sscanf(p, "hold_copy_file=%llu", &v) == 1)
@@ -2525,6 +2531,7 @@ static int cl_mutant(void)
             : !strcmp(e, "stopsilence")     ? CLM_STOPSILENCE
             : !strcmp(e, "unheardold")      ? CLM_UNHEARDOLD
             : !strcmp(e, "promooutpick")    ? CLM_PROMOOUTPICK
+            : !strcmp(e, "reportsmapplied") ? CLM_REPORTSMAPPLIED
                                             : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -3552,6 +3559,7 @@ void cluster_set_volume_watch(cluster_vol_watch_fn fn, void *arg)
 static pthread_mutex_t uw_mu = PTHREAD_MUTEX_INITIALIZER;
 static cluster_users_fn g_uwatch;
 static void *g_uwatch_arg;
+static atomic_int g_uwatch_set;
 static atomic_int g_uw_new;
 static atomic_int g_users_ok; /* cluster_users_caught_up */
 static _Atomic uint64_t g_users_through; /* cluster_users_through: C.uw_at, for other threads */
@@ -3565,6 +3573,7 @@ void cluster_set_users_watch(cluster_users_fn fn, void *arg)
     pthread_mutex_lock(&uw_mu);
     g_uwatch = fn;
     g_uwatch_arg = arg;
+    atomic_store_explicit(&g_uwatch_set, fn != NULL, memory_order_release);
     pthread_mutex_unlock(&uw_mu);
     atomic_store(&g_uw_new, 1);
 }
@@ -5341,6 +5350,12 @@ static void snap_done(struct dres *r)
 
 static void send_raft(const raft_msg *m)
 {
+#ifdef TSDB_TEST_HOOKS
+    if (C.hold_term && m->type == RAFT_MSG_APPEND && m->u.append.n > 0 && C.r &&
+        raft_get_role(C.r) == RAFT_LEADER && raft_get_term_at(C.r, raft_get_commit(C.r)) != raft_get_term(C.r) &&
+        access(C.holdtermfile, F_OK) == 0)
+        return;
+#endif
     const uint8_t *img = NULL;
     size_t il = 0;
     if (m->type == RAFT_MSG_SNAPSHOT) {
@@ -7765,11 +7780,23 @@ static void users_push(void)
 
 uint64_t cluster_users_through(void) { return atomic_load_explicit(&g_users_through, memory_order_acquire); }
 
-/* the applied index member `id` last reported (its heartbeat; this server's own copy for itself), 0 never */
+/* The applied index whose users this server's users watch has actually taken (or C.sm.applied when no watch is
+ * registered): reported in heartbeats and used by user_laggards so a failed users push (OOM) is never reported as
+ * caught up to the leader. */
+static uint64_t users_enforced_applied(void)
+{
+    if (cl_mutant() == CLM_REPORTSMAPPLIED || !atomic_load_explicit(&g_uwatch_set, memory_order_acquire))
+        return C.sm.applied;
+    if (C.uw_rgen != C.sm.restore_gen)
+        return 0;
+    return C.uw_at < C.sm.applied ? C.uw_at : C.sm.applied;
+}
+
+/* the applied index member `id` last reported (its heartbeat; this server's own enforced users index for itself), 0 never */
 static uint64_t member_applied(uint32_t id)
 {
     if (id == C.id)
-        return C.sm.applied;
+        return users_enforced_applied();
     struct heard *h = heard_get(id);
     return h ? h->applied : 0;
 }
@@ -9350,7 +9377,8 @@ static void heartbeat(uint64_t now)
         return;
     if (!loop_alive(now))
         return; /* the serving loop hangs: this server is not heard, not even by itself, and its lease runs out */
-    heard_set(C.id, now, C.incarnation, C.sm.applied, C.adv, C.padv);
+    uint64_t rep_applied = users_enforced_applied();
+    heard_set(C.id, now, C.incarnation, rep_applied, C.adv, C.padv);
     if (core_lease_until(now)) { /* the Raft leader's own lease */
         const struct meta_settings *s = settings();
         heard_get(C.id)->answered_ns = now;
@@ -9359,7 +9387,7 @@ static void heartbeat(uint64_t now)
     frame_begin(&C.fb, F_HB);
     put32(&C.fb, C.id);
     put64(&C.fb, C.incarnation);
-    put64(&C.fb, C.sm.applied);
+    put64(&C.fb, rep_applied);
     putstr(&C.fb, C.adv);
     putstr(&C.fb, C.padv); /* a restart may have moved it (another port, another host) */
 #ifdef TSDB_TEST_HOOKS
@@ -9451,11 +9479,12 @@ static void send_failstop_beat(uint64_t now)
     } else if (config_of(&C.sm, &cfg)) {
         have_cfg = 1;
     }
-    heard_set(C.id, now, C.incarnation, C.sm.applied, C.adv, C.padv);
+    uint64_t rep_applied = users_enforced_applied();
+    heard_set(C.id, now, C.incarnation, rep_applied, C.adv, C.padv);
     frame_begin(&C.fb, F_HB);
     put32(&C.fb, C.id);
     put64(&C.fb, C.incarnation);
-    put64(&C.fb, C.sm.applied);
+    put64(&C.fb, rep_applied);
     putstr(&C.fb, C.adv);
     putstr(&C.fb, C.padv);
     g_clock_last_seq = 0;
@@ -9698,7 +9727,7 @@ static void member_states(uint64_t now)
              * MEMBER_STATE instead of advertising its old dead port until leader_settled(). */
             struct heard *sh = heard_get(C.id);
             if (!sh || !sh->addr[0] || !sh->peer[0])
-                heard_set(C.id, now, C.incarnation, C.sm.applied, C.adv, C.padv);
+                heard_set(C.id, now, C.incarnation, users_enforced_applied(), C.adv, C.padv);
         }
         uint64_t last = heard_ns(m->id, now);
         struct heard *h = heard_get(m->id);
@@ -12951,6 +12980,7 @@ int cluster_start(const struct cluster_cfg *cfg)
     snprintf(C.stallfile, sizeof C.stallfile, "%s/stall", C.metadir);
     snprintf(C.holdopensfile, sizeof C.holdopensfile, "%s/holdopens", C.metadir);
     snprintf(C.holdraftfile, sizeof C.holdraftfile, "%s/holdraft", C.metadir);
+    snprintf(C.holdtermfile, sizeof C.holdtermfile, "%s/holdterm", C.metadir);
     snprintf(C.holdapplyfile, sizeof C.holdapplyfile, "%s/holdapply", C.metadir);
     snprintf(C.holdcopyfile, sizeof C.holdcopyfile, "%s/holdcopy", C.metadir);
     snprintf(C.faildirsyncfile, sizeof C.faildirsyncfile, "%s/faildirsync", C.metadir);
