@@ -782,6 +782,17 @@ static int send_frames(struct plink *l, uint8_t type, uint64_t from, int count, 
     return rc;
 }
 
+/* An echo from l's end and back (the peer's node echoes type 2 as 3; nb counts the answers). Once it is back, every
+ * byte l's end wrote before it has passed the transport, and both ends heard from each other just now, so no
+ * keepalive PING is due for ping_ms. The send is asked again until the link accepts one: plink_up is true before
+ * on_link(up) has returned, and a send is refused (PL_E_DOWN, nothing queued) until then. */
+static int echo_sync(struct plink *l, struct node *nb)
+{
+    int want = atomic_load(&nb->nrtt) + 1;
+    uint64_t t = now_ns();
+    return WAIT_FOR(plink_send(l, 2, &t, 8, 0) == PL_OK, 3000) && WAIT_FOR(atomic_load(&nb->nrtt) == want, 3000);
+}
+
 /* ---------------------------------------------------------------- a proxy: blackhole, flip, cut */
 
 struct proxy;
@@ -4094,8 +4105,8 @@ static void fake_end_checks(struct node *a, struct node *b)
 /* The link thread on a transport that is not TCP: the in-memory pair of tests/pl_fake.h with a 64 KiB ring, so a
  * large frame is many short writes and the thread polls the transport for room. Frames both ways, zstd, an echo; a
  * receiver held in its callback (the sender is held back: slow, not silent); a paused link that only PINGs; a byte
- * flipped in transit (the frame check ends the link, nothing wrong reaches the driver); a bulk file cut mid-stream
- * that resumes on the next connection from the receiver's offset; a cut now. */
+ * flipped in transit (the frame check ends the link, nothing wrong reaches the driver, later sends are refused); a
+ * bulk file cut mid-stream that resumes on the next connection from the receiver's offset; a cut now. */
 static void test_fake(void)
 {
     struct node *a = node_new(1, SECRET, NULL, 0), *b = node_new(2, SECRET, NULL, 0);
@@ -4160,13 +4171,41 @@ static void test_fake(void)
     int ckl = g_check ? g_check : PL_CHECK_NONE;
     size_t fl = ckl == PL_CHECK_HEADER ? 200 : 1000;
     CHECK(plink_check(l) == ckl && plink_check(al) == ckl);
+    CHECK(echo_sync(l, b)); /* the PONGs of the pause are through: the flip lands in the first frame, as a rule */
     plf_set_flip(p, 1, plf_total(p, 1) + (ckl == PL_CHECK_NONE ? 4 : ckl == PL_CHECK_HEADER ? 140 : 700));
     uint64_t f1 = a->frames_in;
-    CHECK(send_frames(l, 1, 64, 10, fl, 1000) == PL_OK);
+    /* How many of the 10 go in before the receiver's check ends the connection is the scheduler's choice: a send after
+     * the end is refused (PL_E_DOWN: the peerlink is not closing) and the sends stop there. (A control frame written
+     * after the echo came back, a PONG read with it or the keepalive PING of a thread held past ping_ms, may take the
+     * flip before the first frame: the link ends all the same.) Either way no frame of the 10 reaches the driver: the
+     * bad one is not delivered and nothing after it on that connection is read. */
+    int frc = PL_OK;
+    for (int i = 0; i < 10 && frc == PL_OK; i++)
+        frc = send_frames(l, 1, 64 + (uint64_t)i, 1, fl, 1000);
+    CHECK(frc == PL_OK || frc == PL_E_DOWN);
     CHECK(WAIT_FOR(a->downs == 1 && b->downs == 1, 5000));
-    CHECK(a->frames_in < f1 + 10 && a->bad_frames == 0 && a->order_bad == 0);
+    CHECK(a->frames_in == f1 && a->bad_frames == 0 && a->order_bad == 0);
     CHECK(!plink_up(l) && !plink_up(al));
     fake_put(a, b, p);
+
+    /* The same in the order the scheduler picks only now and then, forced: the frame with the flip, a wait until the
+     * check has ended the connection at both ends, then the other 9, each of which must be refused, never queued on a
+     * connection that is gone (this case once required PL_OK of all 10 sends and failed when it lost that race). */
+    struct plf_pair *pf = fake_attach(a, b, PL_KIND_LOG, "fake transcript 1f", 65536);
+    CHECK(WAIT_FOR(plink_up(l) && plink_up(al), 3000) && echo_sync(l, b));
+    plf_set_flip(pf, 1, plf_total(pf, 1) + (ckl == PL_CHECK_NONE ? 4 : ckl == PL_CHECK_HEADER ? 140 : 700));
+    f1 = a->frames_in;
+    frc = send_frames(l, 1, 74, 1, fl, 1000);
+    CHECK(frc == PL_OK || frc == PL_E_DOWN); /* (a control frame took the flip, as above) */
+    CHECK(WAIT_FOR(a->downs == 2 && b->downs == 2, 5000));
+    for (int i = 1; i < 10; i++) {
+        int rc = send_frames(l, 1, 74 + (uint64_t)i, 1, fl, 1000);
+        CHECK(rc == PL_E_DOWN);
+    }
+    usleep(100 * 1000); /* room for a frame queued in error to be written and read */
+    CHECK(a->frames_in == f1 && a->bad_frames == 0 && a->order_bad == 0);
+    CHECK(a->downs == 2 && b->downs == 2 && !plink_up(l) && !plink_up(al));
+    fake_put(a, b, pf);
 
     /* a bulk file cut after its first megabyte: the job stays, and the next connection resumes it */
     char src[600], dst[600];
@@ -4182,7 +4221,7 @@ static void test_fake(void)
     struct jres r = {0};
     if (bl)
         CHECK(bulk_send(bl, sfd, size, "fake-file", &r) == PL_OK);
-    CHECK(WAIT_FOR(a->downs == 2 && b->downs == 2, 5000));
+    CHECK(WAIT_FOR(a->downs == 3 && b->downs == 3, 5000));
     CHECK(!atomic_load(&r.done));
     CHECK(a->ends == 1 && a->last_end == PL_E_DOWN);
     fake_put(a, b, p2);
@@ -4194,7 +4233,7 @@ static void test_fake(void)
     CHECK(same_file(sfd, a->fd, size));
     /* the stream ends now: both ends go down */
     plf_cut(p3);
-    CHECK(WAIT_FOR(a->downs == 3 && b->downs == 3, 5000));
+    CHECK(WAIT_FOR(a->downs == 4 && b->downs == 4, 5000));
     fake_put(a, b, p3);
     fake_end_checks(a, b);
     node_free(b);
