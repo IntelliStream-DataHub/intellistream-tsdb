@@ -148,6 +148,8 @@ After 1.0: the rows of the next table.
 | A timestamp encoder for jittered clocks | found on 2026-11-02 profiling small buckets (branch minute-buckets): zstd decompression is 43-51% of a 1-thread query on 60-sample buckets, mostly timestamp blocks of jittered clocks that zstd barely shrinks (the 1/8 keep rule, branch ts-zstd-rule, stores half of tank_bar's and tank_psi's timestamp blocks raw for +0.5% bytes overall). An encoder made for a clock with jitter (deltas around a period: bit-packed residuals, or a small entropy coder on them) instead of zstd on top of DoubleDelta would make those blocks both smaller and fast to decode, and would let bucket edges be found arithmetically. Measure on the 8 generated clocks and the hydraulic sets, every CPU level byte-identical |
 | tsdbd: fewer wakes per request | after branch tsdbd-multi-perf (2026-11-02: workers send their own replies; the 10,000-series aggregate over TCP 83 -> 26 ms, embedded 10.7 ms) the event loop is still about 96% busy: about 41% of it is one futex wake to start a worker per request, about 34% re-arming the io_uring receive. Next: one batched wake per loop pass, multishot receive, or several event loops; measured with build/scale-bench query --port on 10,000 series |
 | Interleaved (FastLanes-style) bit layout: not adopted | tried on 2026-11-02 (branch simd-unpack, bench-only `make bench-lanes`): decoding is plain shifts and masks at every level, but neighbouring deltas no longer share bytes, so zstd shrinks the blocks less (flow totalizer +33%, tank pressure +2%). If it is ever adopted it needs a per-block mark (codec kind or block flag, not per vector), a zero check of the padding, and a FORMAT_VERSION bump with the export/import path; decide on codec-bench numbers against the layout-preserving SIMD unpack |
+| Site replication (remote sites with thin links to a central site) | planned on 2026-12-16 in docs/design-site-replication.md, not built: asynchronous, resumable shipping over a link of little capacity and long outages (a live lane of latest values and a bulk lane of compressed history), exactly once at the central site, a bandwidth cap, an optional one-way data-diode mode; owner decisions listed there |
+| Lossy compression (opt-in, per series) | planned on 2026-12-16 in docs/design-lossy.md, not built, replacing "not planned" below: error-bounded quantization first (every row kept, values within a declared step), then deadband/store on change and downsampling by age after measurements on real data; never on by default, every answer reports its largest error |
 
 ## When hardware is available
 
@@ -171,5 +173,5 @@ i9-10850K: [docs/tasks/intel-10850k.md](tasks/intel-10850k.md).
 ## Not planned
 
 Series metadata, quality codes, totals, M4 chart points, event frames, rollups,
-subscriptions, annotations, lossy compression, asset hierarchy and calculations:
+subscriptions, annotations, asset hierarchy and calculations (lossy compression moved to a plan, above):
 DataHub covers what is needed of these, or they are not needed.
