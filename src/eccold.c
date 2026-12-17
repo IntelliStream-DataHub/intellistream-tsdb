@@ -1323,7 +1323,7 @@ int eccold_reencode(eng *db, int64_t key, part **pin, size_t np)
             if (ec_retired_name(pin_names[i]))
                 drc = part_open_ec(db, pin_names[i], pin_names[i] + 8, &in_set[n_opened]);
             else
-                drc = part_open_as(db->dirfd, pin_names[i], pin_names[i] + 8, false, false, &in_set[n_opened]);
+                drc = part_open_as(db->dirfd, pin_names[i], pin_names[i] + 8, false, &in_set[n_opened]);
             if (drc == 0) {
                 in_set[n_opened]->verify = true;
                 n_opened++;

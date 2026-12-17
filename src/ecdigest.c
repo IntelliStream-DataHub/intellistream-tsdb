@@ -602,7 +602,7 @@ static int open_set(eng *db, char (*names)[256], size_t n, part ***out, size_t *
         if (ec_retired_name(names[i]))
             rc = part_open_ec(db, names[i], names[i] + 8, &set[m]);
         else
-            rc = part_open_as(db->dirfd, names[i], names[i] + 8, false, false, &set[m]);
+            rc = part_open_as(db->dirfd, names[i], names[i] + 8, false, &set[m]);
         if (rc == 0)
             set[m++]->verify = true; /* a copy's granule that fails its checksum is rot (D25), never hashed */
         else if (rc == TSDB_ERR_NOTFOUND || rc == TSDB_ERR_CORRUPT) {
@@ -1056,7 +1056,7 @@ int ecdigest_job_check(eng *db, const ecd_job *j, ec_ldigest *got, size_t *bad)
         bool is_ec = ec_retired_name(j->names[i]);
         has_ec |= is_ec;
         int r = is_ec ? part_open_ec(db, j->names[i], j->names[i] + 8, &set[i])
-                      : part_open_as(db->dirfd, j->names[i], j->names[i] + 8, false, false, &set[i]);
+                      : part_open_as(db->dirfd, j->names[i], j->names[i] + 8, false, &set[i]);
         if (r == TSDB_ERR_NOTFOUND) {
             missing++;
             continue;
@@ -1078,7 +1078,7 @@ int ecdigest_job_check(eng *db, const ecd_job *j, ec_ldigest *got, size_t *bad)
             granule gr;
             gx_load(set[i], g, GW_LOC, &gr);
             uint64_t len = (uint64_t)gr.ts_len + gr.val_len;
-            rot = gr.off < set[i]->hdr_len || gr.off > set[i]->index_off || len > set[i]->index_off - gr.off ||
+            rot = gr.off < sizeof(part_header) || gr.off > set[i]->index_off || len > set[i]->index_off - gr.off ||
                   (uint32_t)xxh64(set[i]->map + gr.off, len, 0) != gr.crc;
         }
         if (rot) {
@@ -1154,7 +1154,7 @@ void ecdigest_job_remove(eng *db, const char *file)
 bool ecdigest_copy_rotted(eng *db, const char *name)
 {
     part *p = NULL;
-    int rc = part_open_as(db->dirfd, name, name + 8, false, false, &p);
+    int rc = part_open_as(db->dirfd, name, name + 8, false, &p);
     if (rc)
         return rc == TSDB_ERR_CORRUPT; /* header, index or footer refused; a read error says nothing */
     bool rot = false;
@@ -1162,7 +1162,7 @@ bool ecdigest_copy_rotted(eng *db, const char *name)
         granule gr;
         gx_load(p, g, GW_LOC, &gr);
         uint64_t len = (uint64_t)gr.ts_len + gr.val_len;
-        rot = gr.off < p->hdr_len || gr.off > p->index_off || len > p->index_off - gr.off ||
+        rot = gr.off < sizeof(part_header) || gr.off > p->index_off || len > p->index_off - gr.off ||
               (uint32_t)xxh64(p->map + gr.off, len, 0) != gr.crc;
     }
     part_unref(p);

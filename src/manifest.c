@@ -371,13 +371,13 @@ static int open_listed_part(eng *db, const char *name, part **out)
 {
     if (ec_file_name(name))
         return ecpart_follower_open(db, name, out); /* R15 D13: read-only tier reads via eccache; without a tier, stops (D7) */
-    int rc = part_open_as(db->dirfd, name, name, db->opt.pin_index, db->parts_v8, out);
+    int rc = part_open_as(db->dirfd, name, name, db->opt.pin_index, out);
     static const char *const other[] = {RETIRED_PREFIX, "settled_"};
     size_t nother = follow_test_mutant == 3 ? 1 : 2;
     for (size_t i = 0; rc == TSDB_ERR_NOTFOUND && i < nother; i++) {
         char alt[256];
         snprintf(alt, sizeof alt, "%s%s", other[i], name);
-        rc = part_open_as(db->dirfd, alt, name, db->opt.pin_index, db->parts_v8, out);
+        rc = part_open_as(db->dirfd, alt, name, db->opt.pin_index, out);
     }
     if (rc == 0)
         (*out)->verify = db->opt.verify_checksums;

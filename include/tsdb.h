@@ -376,14 +376,6 @@ void tsdb_tier_info_free(tsdb_tier_info *info);
  * 0 restores the default of 10% of RAM). Set before tsdb_open. */
 void tsdb_tier_set_cache_bytes(size_t bytes);
 
-/* Carries a database of the previous disk format (8) over to this release's (9) in place, without opening it:
- * every volume and the root, volumes first. Refuses (TSDB_ERR_INVALID, with a message on stderr) unless each
- * directory was closed cleanly by the release that wrote it (no WAL segment, intent file or tmp part) and refuses
- * (TSDB_ERR_LOCKED) while a writer holds one. Followers on other hosts cannot be seen and must be stopped first. Safe
- * to run again after a crash. Returns the number of directories upgraded (0: nothing to do), or a negative status.
- * Parts keep their old headers until merges rewrite them (docs/compatibility.md). */
-int tsdb_upgrade(const char *dir);
-
 /* ---- the change feed's disk side (docs/design-cdc.md 2.13) ----
  * Off by default, a persistent property of the database: with it on, the WAL segments a flush, an open or a close
  * no longer needs are kept (fwal_<seq>.log) for 24 hours and 64 GiB per volume (the defaults), and `feed` is in

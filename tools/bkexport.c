@@ -676,7 +676,6 @@ struct parsed_meta {
     int64_t partition_ms;
     unsigned granule_rows;
     int partition_classes;
-    bool parts_v8;
 };
 
 static int parse_and_check_meta(const char *txt, uint64_t backup_id, int64_t volume, const char *vol_name,
@@ -693,7 +692,6 @@ static int parse_and_check_meta(const char *txt, uint64_t backup_id, int64_t vol
         out->granule_rows = (unsigned)strtoul(line + 13, NULL, 10);
     if ((line = strstr(txt, "partition_classes=")))
         out->partition_classes = atoi(line + 18);
-    out->parts_v8 = (line = strstr(txt, "parts_v8=")) && atoi(line + 9) == 1;
 
     if (out->version != FORMAT_VERSION) {
         fprintf(stderr,
@@ -990,9 +988,8 @@ static int write_scratch_meta(int sfd, const struct parsed_meta *pm)
 {
     char buf[512];
     int n = snprintf(buf, sizeof buf,
-                     "version=%d\npartition_ms=%" PRId64 "\ngranule_rows=%u\npartition_classes=%d\nvolume=0\n%s",
-                     FORMAT_VERSION, pm->partition_ms, pm->granule_rows, pm->partition_classes,
-                     pm->parts_v8 ? "parts_v8=1\n" : "");
+                     "version=%d\npartition_ms=%" PRId64 "\ngranule_rows=%u\npartition_classes=%d\nvolume=0\n",
+                     FORMAT_VERSION, pm->partition_ms, pm->granule_rows, pm->partition_classes);
     if (n <= 0 || (size_t)n >= sizeof buf)
         return TSDB_ERR_INVALID;
     return write_new_file_at(sfd, "META", buf, (size_t)n);

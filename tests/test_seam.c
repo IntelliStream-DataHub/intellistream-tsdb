@@ -1334,7 +1334,7 @@ static void case_bad(void)
     eccache_test_drop_entries(x.t);
     granule bad[3] = {g1, g1, g1};
     bad[0].off = ps[1]->index_off;           /* runs into the index */
-    bad[1].off = ps[1]->hdr_len - 1;         /* inside the header */
+    bad[1].off = sizeof(part_header) - 1;    /* inside the header */
     bad[2].val_len = (uint32_t)ps[1]->map_len; /* longer than the object */
     cap_begin(log);
     for (int i = 0; i < 3; i++)

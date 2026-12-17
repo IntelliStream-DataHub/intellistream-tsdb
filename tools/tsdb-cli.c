@@ -389,8 +389,6 @@ static void usage(void)
             "                                     drop settled objects with more than m stores lost\n"
             "  tier status [--json]               tier stores, bytes per volume and store, margin,\n"
             "                                     settles waiting, days to full, damage and progress\n"
-            "  upgrade                            carry a database closed cleanly by 0.9.x\n"
-            "                                     (disk format 8) over to this one, in place; stop followers first\n"
             "  latest NAME... [--with-nulls] [--end TIME]\n"
             "                                     the newest value of each series, one line each: name, time,\n"
             "                                     value (no row: \\N \\N; with --with-nulls a null row: time \\N);\n"
@@ -2093,8 +2091,8 @@ static int tier_read_fd_all(int fd, size_t max_bytes, char **out, size_t *len_ou
 }
 
 /* Verify <rootfd>/META belongs to a local single-server database root of this disk format.
- * Matches src/volumes.c:tier_add_impl (rejects unknown requires=, cluster/replica, and parts_v8= on writes). */
-static int tier_check_root_meta(int rootfd, const char *dir, bool for_write)
+ * Matches src/volumes.c:tier_add_impl (rejects unknown requires= and cluster/replica). */
+static int tier_check_root_meta(int rootfd, const char *dir)
 {
     int fd = openat(rootfd, "META", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
@@ -2111,7 +2109,7 @@ static int tier_check_root_meta(int rootfd, const char *dir, bool for_write)
     }
     int version = 0;
     long vnum = 0;
-    bool bad_req = false, has_v8 = false;
+    bool bad_req = false;
     for (const char *l = txt; *l;) {
         const char *nl = strchr(l, '\n');
         size_t ll = nl ? (size_t)(nl - l) : strlen(l);
@@ -2137,8 +2135,6 @@ static int tier_check_root_meta(int rootfd, const char *dir, bool for_write)
             } else {
                 vnum = -1;
             }
-        } else if (ll >= 9 && memcmp(l, "parts_v8=", 9) == 0) {
-            has_v8 = true;
         } else if (ll >= 9 && memcmp(l, "requires=", 9) == 0) {
             const char *p = l + 9, *end = l + ll;
             while (p < end) {
@@ -2156,11 +2152,6 @@ static int tier_check_root_meta(int rootfd, const char *dir, bool for_write)
     free(txt);
     if (version != TSDB_FORMAT_VERSION || vnum != 0 || bad_req) {
         fprintf(stderr, "tsdb: %s/META is not a local format %d database root: refused\n", dir, TSDB_FORMAT_VERSION);
-        return TSDB_ERR_INVALID;
-    }
-    if (for_write && has_v8) {
-        fprintf(stderr, "tsdb: %s/META still records format-8 parts (parts_v8=); run `tsdb %s optimize` first: refused\n",
-                dir, dir);
         return TSDB_ERR_INVALID;
     }
     return 0;
@@ -2523,7 +2514,7 @@ static int cmd_tier_set(const char *dir, int argc, char **argv)
         fprintf(stderr, "tsdb: %s: %s\n", root, strerror(errno));
         return 1;
     }
-    int rc = tier_check_root_meta(rootfd, root, true);
+    int rc = tier_check_root_meta(rootfd, root);
     if (rc != 0) {
         close(rootfd);
         return 1;
@@ -2784,7 +2775,7 @@ static int cmd_tier_status(const char *dir, int argc, char **argv)
         fprintf(stderr, "tsdb: %s: %s\n", root, strerror(errno));
         return 1;
     }
-    if (tier_check_root_meta(rootfd, root, false) != 0) {
+    if (tier_check_root_meta(rootfd, root) != 0) {
         close(rootfd);
         return 1;
     }
@@ -3475,19 +3466,6 @@ int main(int argc, char **argv)
     }
     const char *dir = argv[1], *cmd = argv[2];
     drop_root(dir); /* before anything in dir is opened, by every command */
-    if (strcmp(cmd, "upgrade") == 0) {
-        if (argc != 3)
-            usage();
-        int rc = tsdb_upgrade(dir); /* the database is not opened: its files are of the previous format */
-        if (rc < 0)
-            die(dir, rc);
-        if (rc == 0)
-            printf("%s: nothing to upgrade (already disk format 10)\n", dir);
-        else
-            printf("%s: %d director%s carried over to disk format 10; parts keep their old headers until merges "
-                   "rewrite them\n", dir, rc, rc == 1 ? "y" : "ies");
-        return 0;
-    }
     if (strcmp(cmd, "volume") == 0 && argc >= 4 && strcmp(argv[3], "diverged") == 0) {
         /* without opening the database: a DIVERGED volume would be refused, and --clear needs the writer stopped */
         bool clear = false;

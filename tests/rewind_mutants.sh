@@ -548,7 +548,7 @@ if [ "$stale_eq" -ne 0 ]; then
 fi
 
 # Ordered roughly fastest-first; test_volumes last (it has a minor-fault threshold sensitive to heavy parallel load).
-T="test_compat test_flush_tail test_graveyard test_follow test_upgrade test_recover test_ecgc test_keep test_fno test_failstop test_feedstore test_export test_ecswap test_chunk test_drops test_tsdb test_delete test_damage test_snapshot test_ecapply test_intents test_classes test_replica test_volumes"
+T="test_compat test_flush_tail test_graveyard test_follow test_recover test_ecgc test_keep test_fno test_failstop test_feedstore test_export test_ecswap test_chunk test_drops test_tsdb test_delete test_damage test_snapshot test_ecapply test_intents test_classes test_replica test_volumes"
 
 build_in() {
     local d=$1 j=$2

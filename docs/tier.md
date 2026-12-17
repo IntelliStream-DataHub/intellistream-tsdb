@@ -324,8 +324,6 @@ read-only tier automatically:
 - **Shared-mode and cluster volumes**: cluster volumes (both replicated and `--mode shared`) refuse a local `TIERS`
   tier. Replicated cluster volumes use cluster erasure coding (`--redundancy ec=k+m` with `--disk`); shared-mode
   volumes have no EC tier in 0.11.0.
-- **Format-8 upgrades**: a database upgraded in place from format 8 (`tsdb DIR upgrade`) cannot add a tier while
-  `parts_v8=1` remains in `META`; run `tsdb DIR optimize` first to rewrite v8 parts.
 - **Store limit**: at most 64 tier stores per database (`TIERS_STORES_MAX`).
 - **Test hook**: `TSDB_TEST_TIER` (with `TSDB_TEST_TIER_I_KNOW=1`) is a test-only override for timing and cache
   parameters in test harnesses; beside a `TIERS` file, `dirs=`, `k=`, and `m=` are refused. Production deployments

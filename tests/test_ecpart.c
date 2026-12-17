@@ -299,7 +299,7 @@ static void compare(const char *dir, const part *e, const char *source)
         CHECK(!e->icopy);
     CHECK(e->partition == s->partition && e->min_block == s->min_block && e->max_block == s->max_block &&
           e->level == s->level);
-    CHECK(e->grows == s->grows && e->wal_seq == s->wal_seq && e->hdr_len == s->hdr_len);
+    CHECK(e->grows == s->grows && e->wal_seq == s->wal_seq);
     CHECK(e->fno_lo == s->fno_lo && e->fno_hi == s->fno_hi && e->written_ms == s->written_ms);
     CHECK(e->ng == s->ng && e->nt == s->nt && e->rows == s->rows && e->min_ts == s->min_ts && e->max_ts == s->max_ts);
     CHECK(e->index_off == s->index_off && e->index_len == s->index_len && e->index_hash == s->index_hash);
@@ -370,7 +370,7 @@ static void pinned_flip(const char *dir, part *p)
     char path[PATH_MAX + 200];
     snprintf(path, sizeof path, "%s/%s", dir, p->name);
     int fd = open(path, O_RDWR);
-    off_t at = (off_t)(p->hdr_len + p->index_len / 2);
+    off_t at = (off_t)(sizeof(part_header) + p->index_len / 2);
     uint8_t x = 0, y;
     CHECK(fd >= 0 && pread(fd, &x, 1, at) == 1);
     y = x ^ 0x5a;

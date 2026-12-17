@@ -662,7 +662,7 @@ static int sfill_prepare(sfill *f)
 {
     eng *db = f->db;
     part *p = f->p;
-    f->hl = p->hdr_len;
+    f->hl = sizeof(part_header);
     f->toff = p->index_off;
     f->tlen = p->map_len - p->index_off;
     if (p->map_len < f->hl + sizeof(part_footer) || f->toff < f->hl || f->tlen < sizeof(part_footer) + p->index_len)
@@ -995,9 +995,8 @@ static int eng_settle_ex(eng *db, int64_t partition, part **sel, size_t n, size_
             bool dup = false;
             for (size_t j = 0; j < np; j++)
                 dup |= pin[j] == p;
-            /* a v8 part (hdr_len) is rewritten alone first (src/merge.c rewrite_alone); ec_index_write refuses it */
             if (dup || p->partition != partition || p->merging || (!pre_pinned && p->settling) || p->dropped ||
-                part_is_ec(p) || atomic_load(&p->damaged) || p->ng == 0 || p->hdr_len != sizeof(part_header) ||
+                part_is_ec(p) || atomic_load(&p->damaged) || p->ng == 0 ||
                 p->pending || (cold && p->level == 0 && !merges_held) || !listed_locked(db, p)) {
                 if (pre_pinned && !dup)
                     p->settling = false;
@@ -1140,8 +1139,7 @@ static int eng_reencode_ex(eng *db, int64_t partition, part **sel, size_t n, siz
             part *p = sel[i];
             struct ecpart *ep = p ? atomic_load_explicit(&p->ec, memory_order_acquire) : NULL;
             if (!p || p->partition != partition || p->merging || p->settling || p->dropped ||
-                atomic_load(&p->damaged) || p->pending || (ep && ep->test_mark) ||
-                (!ep && p->hdr_len != sizeof(part_header))) {
+                atomic_load(&p->damaged) || p->pending || (ep && ep->test_mark)) {
                 np = 0;
                 break;
             }

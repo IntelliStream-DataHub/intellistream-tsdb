@@ -34,7 +34,7 @@ void ecsettle_eng_stop(eng *db);
 /* Settles the parts sel[0 .. n) of the partition key `partition` (the settle thread's, and a test hook): each part is
  * pinned (`settling`, under db->lock), encoded in one pass into an object of the tier's chunk store, its .ec file
  * written, and all of them swapped in by one ec_swap_commit. Parts that are not listed, not of this key, merging,
- * settling, .ec, damaged, without granules or carried over from format 8 are skipped (left as they are); a key that
+ * settling, .ec, damaged, or without granules are skipped (left as they are); a key that
  * a drop is retiring is skipped whole. 0: every pinned part is now an .ec part (the count in *settled when not NULL).
  * TSDB_ERR_NOTFOUND: nothing to settle. TSDB_ERR_INVALID: no tier, or a cluster or replica volume (D1: R7 settles
  * only on one server) that is not the leader of a cluster ec volume (R8, D21: src/eccold.c settles there, with a gate

@@ -1035,13 +1035,12 @@ int bks_verify_part_fd(int fd, uint64_t expected_size)
         return TSDB_ERR_IO;
     if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != expected_size)
         return TSDB_ERR_CORRUPT;
-    if (expected_size < PART_HDR_V8 + sizeof(part_footer))
+    if (expected_size < sizeof(part_header) + sizeof(part_footer))
         return TSDB_ERR_CORRUPT;
 
     part_header h;
     part_footer f;
-    memset(&h, 0, sizeof h);
-    int rc = pread_exact(fd, &h, PART_HDR_V8, 0);
+    int rc = pread_exact(fd, &h, sizeof h, 0);
     if (rc)
         return rc;
     rc = pread_exact(fd, &f, sizeof f, expected_size - sizeof f);
@@ -1050,21 +1049,12 @@ int bks_verify_part_fd(int fd, uint64_t expected_size)
 
     if (memcmp(h.magic, PART_MAGIC, 8) != 0 || memcmp(f.magic, PART_END_MAGIC, 8) != 0)
         return TSDB_ERR_CORRUPT;
-    bool v8 = h.version == PREV_FORMAT_VERSION;
-    if ((!v8 && h.version != FORMAT_VERSION) || f.version != h.version || h.granule_rows == 0 ||
+    if (h.version != FORMAT_VERSION || f.version != FORMAT_VERSION || h.granule_rows == 0 ||
         h.granule_rows > MAX_GRANULE_ROWS)
         return TSDB_ERR_CORRUPT;
-    uint32_t hdr_len = v8 ? PART_HDR_V8 : (uint32_t)sizeof h;
-    if (!v8) {
-        if (expected_size < sizeof(part_header) + sizeof(part_footer))
-            return TSDB_ERR_CORRUPT;
-        rc = pread_exact(fd, &h, sizeof h, 0);
-        if (rc)
-            return rc;
-        if (h.fno_lo > h.fno_hi || (h.fno_lo == 0) != (h.fno_hi == 0) || h.fno_hi >= FNO_BOUND_MAX)
-            return TSDB_ERR_CORRUPT;
-    }
-    if (f.index_off % 8 != 0 || f.index_len % 8 != 0 || f.index_off < hdr_len ||
+    if (h.fno_lo > h.fno_hi || (h.fno_lo == 0) != (h.fno_hi == 0) || h.fno_hi >= FNO_BOUND_MAX)
+        return TSDB_ERR_CORRUPT;
+    if (f.index_off % 8 != 0 || f.index_len % 8 != 0 || f.index_off < sizeof h ||
         f.index_off > expected_size - sizeof f || f.index_len > expected_size - sizeof f - f.index_off)
         return TSDB_ERR_CORRUPT;
 
@@ -1083,7 +1073,7 @@ int bks_verify_part_fd(int fd, uint64_t expected_size)
     const tomb *tombs = NULL;
     uint32_t nt = 0;
     gix ix;
-    if (bks_part_hash(&h, hdr_len, ib, ilen, ib + ilen, tlen, &f) != f.index_hash || f.min_ts > f.max_ts ||
+    if (bks_part_hash(&h, sizeof h, ib, ilen, ib + ilen, tlen, &f) != f.index_hash || f.min_ts > f.max_ts ||
         !bks_trailer_parse(ib + ilen, tlen, &tombs, &nt) || gix_parse(ib, ilen, f.ngranules, &ix) != 0) {
         free(ib);
         return TSDB_ERR_CORRUPT;
@@ -1093,7 +1083,7 @@ int bks_verify_part_fd(int fd, uint64_t expected_size)
     size_t gbuf_cap = 0;
     uint64_t win_off = 0;
     size_t win_len = 0;
-    uint64_t rows = 0, end = hdr_len;
+    uint64_t rows = 0, end = sizeof h;
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     rc = 0;
 

@@ -2003,7 +2003,7 @@ static long job_flags(const char *path)
 static bool rot_copy(rt *R, const char *name)
 {
     part *p = NULL;
-    if (part_open_as(R->db->dirfd, name, name + 8, false, false, &p) != 0 || p->ng == 0) {
+    if (part_open_as(R->db->dirfd, name, name + 8, false, &p) != 0 || p->ng == 0) {
         if (p)
             part_unref(p);
         return false;

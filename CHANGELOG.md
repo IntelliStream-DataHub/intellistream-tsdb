@@ -8,6 +8,11 @@ disk format and the wire protocol.
 
 ## [Unreleased]
 
+- **Removed format-8 part-header reader and in-place `tsdb DIR upgrade` (`include/tsdb.h`, `src/part.c`, `src/db.c`, `src/volumes.c`, `src/merge.c`, `src/snapshot.c`, `src/bkstore.c`, `server/restore.c`, `tools/tsdb-cli.c`, `tools/bkexport.c`):**
+  - Removed `tsdb_upgrade()`, the `tsdb DIR upgrade` CLI command, `parts_v8=1` tracking (`v8_parts_account`), `PART_HDR_V8`, `part->hdr_len` (part headers are now always 48 bytes), `tests/test_upgrade.c`, and `tests/data/v8-fixture.tar` (keeping `tests/data/v8-fixture.tsdbdump`).
+  - Opening a database that still contains a part with a 24-byte format-8 header now fails with `TSDB_ERR_CORRUPT` like any damaged part, and prints the remedy: run 0.12.x (the last release that reads them) until no format-8 part remains, or run `tsdb DIR optimize` with it, or export with it and import here (`docs/compatibility.md`).
+  - To carry a format-8 (0.9.x) database forward, use 0.12.x's `tsdb DIR upgrade` followed by `tsdb DIR optimize`, or export with 0.9.x and import here.
+
 - **Snapshot install follow-ups (`server/cvol.c`, `server/rsnap.c`, `server/repld.c`, `server/cluster.c`, `server/cluster.h`, `tools/cluster-cli.c`, `server/tsdbd.c`, `dist/alerts/tsdb-cluster.rules.yml`):**
   - **Refused volume no-driver requester:** a replica refused on corrupt engine files (`CL_FAULT_CORRUPT_OPEN` with
     intact `REPL` on an UP disk, already removed from the volume's ISR) now requests a snapshot from the volume leader

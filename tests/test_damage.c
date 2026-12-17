@@ -41,6 +41,7 @@
 #include <unistd.h>
 
 #include "portable.h"
+#include "require.h"
 
 static int failures;
 
@@ -2130,17 +2131,9 @@ static int open_ro_or_rw(const char *dir, void *arg)
     return rc;
 }
 
-static int upgrade_fn(const char *dir, void *arg)
-{
-    (void)arg;
-    return tsdb_upgrade(dir);
-}
-
 /* A database of another disk format is refused at open, by writers and readers, with a message that names both
- * versions, and nothing in it is touched: 7 (series ids from a CATALOG, no volume numbers in META) and 9 (0.10.x's,
- * which reads a columnar WAL record of 10 as a torn tail: both sides must refuse rather than read the other's files)
- * only export and import, 8 names `tsdb DIR upgrade`. `tsdb DIR upgrade` refuses 7 and 9 the same way (9 is not
- * carried over in place). */
+ * versions, and nothing in it is touched: 7, 8, and 9 (0.10.x's, which reads a columnar WAL record of 10+ as a torn
+ * tail: both sides must refuse rather than read the other's files) all name export and import. */
 static void test_format_version_of(const char *scratch, int old)
 {
     char dir[600];
@@ -2188,27 +2181,16 @@ static void test_format_version_of(const char *scratch, int old)
         int rc = with_stderr(dir, open_ro_or_rw, &o, got, sizeof got);
         RC(rc, TSDB_ERR_CORRUPT);
         CHECK(strstr(got, want) && strstr(got, reads));
-        /* the previous format has a way over, named in the message; older ones only export and import */
-        CHECK((old == PREV_FORMAT_VERSION) == (strstr(got, "tsdb DIR upgrade") != NULL));
+        CHECK(strstr(got, "tsdb DIR upgrade") == NULL);
         if (old == EXPORT_ONLY_FORMAT_VERSION)
             CHECK(strstr(got, "0.10.x") && strstr(got, "tsdb DIR export") && strstr(got, "tsdb DIR import") &&
                   strstr(got, "not carried over in place"));
-    }
-    if (old != PREV_FORMAT_VERSION) {
-        char got[1024] = "";
-        int rc = with_stderr(dir, upgrade_fn, NULL, got, sizeof got);
-        RC(rc, TSDB_ERR_INVALID);
-        snprintf(want, sizeof want, "disk format version %d", old);
-        CHECK(strstr(got, want) && strstr(got, "import it here"));
-        if (old == EXPORT_ONLY_FORMAT_VERSION)
-            CHECK(strstr(got, "not upgradable in place") && strstr(got, "0.10.x"));
     }
     CHECK(entries(dir) == before && dir_digest(dir) == digest); /* the names and every byte (dir_digest, above) */
     file_pread(dir, "META", 0, text, (size_t)len);
     CHECK(memcmp(text, meta, (size_t)len) == 0 && file_size(dir, "META") == len);
     rm_rf(dir);
-    printf("  a format-%d database is refused at open%s, naming both versions, untouched\n", old,
-           old != PREV_FORMAT_VERSION ? " and by upgrade" : "");
+    printf("  a format-%d database is refused at open, naming both versions, untouched\n", old);
 }
 
 /* Sets the version a part says in its header and footer and seals its hash again over the new bytes (chained as
@@ -2337,41 +2319,190 @@ static void meta_set_version(const char *dir, int version)
     CHECK(f && fwrite(out, 1, (size_t)n, f) == (size_t)n && fclose(f) == 0);
 }
 
-/* A 0.10.x upgrade from 8 that did not finish (a volume at 9, the database directory still at 8): 0.10.x's export
- * refuses that database, so the refusal of the volume says to finish the upgrade with 0.10.x first. */
-static void test_format_half_upgrade(const char *scratch)
+/* A database upgraded from format 8 that never had its format-8 parts rewritten (even if META still says
+ * parts_v8=1) fails open like any damaged part, and names the fix: run 0.12.x (the last release that reads them)
+ * until no format-8 part remains, or `tsdb DIR optimize` with it, or export with it and import here. A database
+ * whose META still says parts_v8=1 but whose parts were already rewritten still opens cleanly. Tested for both a
+ * full-size part and a minimal 24-byte-header format-8 part (< sizeof(part_header) + sizeof(part_footer)). */
+static void test_format8_part_refused(const char *scratch)
 {
-    char dir[600], vol[600];
-    snprintf(dir, sizeof dir, "%s/damage-format-half", scratch);
-    snprintf(vol, sizeof vol, "%s/damage-format-half-vol", scratch);
+    char dir[600], pname[256], ppath[900];
+    snprintf(dir, sizeof dir, "%s/damage-format8-part", scratch);
     rm_rf(dir);
-    rm_rf(vol);
     tsdb_options o = opts();
     tsdb *db;
-    uint32_t index;
+    tsdb_sid id;
     OK(tsdb_open(dir, &o, &db));
-    OK(tsdb_volume_add(db, vol, &index));
+    OK(tsdb_series(db, "s", &id));
+    for (int i = 0; i < 100; i++)
+        OK(tsdb_append(db, id, 1000 + i, (float)i));
     OK(tsdb_close(db));
-    meta_set_version(dir, PREV_FORMAT_VERSION);
-    meta_set_version(vol, EXPORT_ONLY_FORMAT_VERSION);
-    uint64_t digest = dir_digest(vol);
-    char got[1024] = "";
-    RC(with_stderr(dir, upgrade_fn, NULL, got, sizeof got), TSDB_ERR_INVALID);
-    CHECK(strstr(got, "not upgradable in place") && strstr(got, "did not finish") &&
-          strstr(got, "0.10.x's `tsdb DIR upgrade` first"));
-    CHECK(dir_digest(vol) == digest);
+    CHECK(find_file(dir, "p", ".part", pname, sizeof pname));
+    /* A 0.12.x-upgraded database whose parts were all rewritten but whose META still says parts_v8=1 must still open. */
+    {
+        char mpath[700];
+        snprintf(mpath, sizeof mpath, "%s/META", dir);
+        FILE *f = fopen(mpath, "a");
+        CHECK(f && fputs("parts_v8=1\n", f) >= 0 && fclose(f) == 0);
+    }
+    OK(tsdb_open(dir, &o, &db));
+    OK(tsdb_close(db));
+    /* Even with legacy parts_v8=1 in META, format-8 part headers are refused. */
+    part_set_version(dir, pname, 8);
+    {
+        char got[2048] = "";
+        RC(with_stderr(dir, open_ro_or_rw, &o, got, sizeof got), TSDB_ERR_CORRUPT);
+        CHECK(strstr(got, "format-8") != NULL && strstr(got, "0.12.x") != NULL &&
+              strstr(got, "optimize") != NULL && strstr(got, "export with it and import here") != NULL);
+    }
+    /* Minimal 24-byte-header format-8 part (88 bytes < 48 + 64 = 112): still prints the format-8 remedy. */
+    {
+        uint8_t tiny[24 + sizeof(part_footer)];
+        memset(tiny, 0, sizeof tiny);
+        part_header h = {0};
+        part_footer f = {0};
+        memcpy(h.magic, "TSDBPART", 8);
+        h.version = 8;
+        h.granule_rows = 8192;
+        memcpy(f.magic, "TSDBEND1", 8);
+        f.version = 8;
+        f.index_off = 24;
+        memcpy(tiny, &h, 24);
+        memcpy(tiny + 24, &f, sizeof f);
+        snprintf(ppath, sizeof ppath, "%s/%s", dir, pname);
+        FILE *fp = fopen(ppath, "wb");
+        CHECK(fp && fwrite(tiny, 1, sizeof tiny, fp) == sizeof tiny && fclose(fp) == 0);
+        char got[2048] = "";
+        RC(with_stderr(dir, open_ro_or_rw, &o, got, sizeof got), TSDB_ERR_CORRUPT);
+        CHECK(strstr(got, "format-8") != NULL && strstr(got, "0.12.x") != NULL &&
+              strstr(got, "optimize") != NULL && strstr(got, "export with it and import here") != NULL);
+    }
     rm_rf(dir);
-    rm_rf(vol);
-    printf("  a volume at 9 beside a root at 8 (a 0.10.x upgrade left half done) is refused, naming 0.10.x's upgrade\n");
+    printf("  a format-8 part header is refused at open, naming 0.12.x / optimize / export and import\n");
+}
+
+/* Whether a WAL segment of dir holds a columnar record (WAL_KIND_COL). */
+static bool wal_has_col_dmg(const char *dir)
+{
+    DIR *d = opendir(dir);
+    bool col = false;
+    for (struct dirent *e; d && !col && (e = readdir(d)) != NULL;) {
+        if (strncmp(e->d_name, "wal_", 4) != 0)
+            continue;
+        off_t n = file_size(dir, e->d_name);
+        if (n <= 0)
+            continue;
+        uint8_t *b = malloc((size_t)n);
+        if (!b)
+            break;
+        file_pread(dir, e->d_name, 0, b, (size_t)n);
+        for (size_t pos = 0; pos + WAL_HDR <= (size_t)n && !col;) {
+            uint32_t w;
+            memcpy(&w, b + pos, 4);
+            uint32_t kind = w >> 28, len = w & 0x0fffffffu;
+            col = kind == WAL_KIND_COL;
+            if (kind > WAL_KIND_COL || len == 0)
+                break;
+            pos += WAL_HDR + (size_t)len * (kind == WAL_KIND_ROWS ? WAL_ROW : 1);
+        }
+        free(b);
+    }
+    if (d)
+        closedir(d);
+    return col;
+}
+
+/* Optional weekly CI check (TSDB_V010_CLI; TSDB_REQUIRE_V010_CLI=1 makes a missing one a failure):
+ * a format-10+ database whose WAL ends in a columnar record (WAL_KIND_COL, which 0.10.x reads as a torn tail)
+ * is refused at open by 0.10.1 without touching a byte; as control, rewriting META to 9 lets 0.10.1 cut it. */
+static void test_v010_binary(const char *scratch)
+{
+    const char *old = getenv("TSDB_V010_CLI");
+    if (!old) {
+        const char *req = getenv("TSDB_REQUIRE_V010_CLI");
+        if (req && *req && strcmp(req, "0") != 0) {
+            fprintf(stderr, "test_damage: FAIL: the 0.10.1 binary is required (TSDB_REQUIRE_V010_CLI) and "
+                            "TSDB_V010_CLI is not set\n");
+            exit(1);
+        }
+        tr_skip("the 0.10.1 binary on a format-10+ database with a columnar WAL record",
+                "set TSDB_V010_CLI; counted by the weekly job");
+        return;
+    }
+    if (access(old, X_OK) != 0) {
+        fprintf(stderr, "test_damage: FAIL: TSDB_V010_CLI=%s is not an executable file\n", old);
+        exit(1);
+    }
+    char db[600], db9[600], log[640], cmd[1600];
+    snprintf(db, sizeof db, "%s/damage-v010-col", scratch);
+    snprintf(db9, sizeof db9, "%s/damage-v010-col9", scratch);
+    snprintf(log, sizeof log, "%s/damage-v010-col.err", scratch);
+    rm_rf(db);
+    rm_rf(db9);
+    enum { N = 1000 };
+    pid_t pid = fork();
+    if (pid == 0) {
+        tsdb_options o = opts();
+        tsdb *t;
+        tsdb_sid id;
+        static int64_t ts[N];
+        static float v[N];
+        for (int i = 0; i < N; i++)
+            ts[i] = 1700000000000LL + i * 1000LL, v[i] = (float)i;
+        if (tsdb_open(db, &o, &t) != 0 || tsdb_series(t, "s", &id) != 0 || tsdb_insert_series(t, id, ts, v, N) != 0)
+            _exit(1);
+        _exit(0);
+    }
+    int st = 0;
+    CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(wal_has_col_dmg(db));
+    uint64_t before = dir_digest(db);
+    for (int w = 0; w < 2; w++) {
+        snprintf(cmd, sizeof cmd, "'%s' '%s' %s >/dev/null 2>'%s'", old, db, w == 0 ? "optimize" : "stats", log);
+        CHECK(system(cmd) != 0);
+        snprintf(cmd, sizeof cmd, "grep -q 'disk format version %d' '%s'", FORMAT_VERSION, log);
+        CHECK(system(cmd) == 0);
+        CHECK(dir_digest(db) == before && wal_has_col_dmg(db));
+    }
+    snprintf(cmd, sizeof cmd, "cp -a '%s' '%s'", db, db9);
+    CHECK(system(cmd) == 0);
+    meta_set_version(db9, EXPORT_ONLY_FORMAT_VERSION);
+    snprintf(cmd, sizeof cmd, "'%s' '%s' optimize >/dev/null 2>&1", old, db9);
+    int ign = system(cmd);
+    (void)ign;
+    CHECK(!wal_has_col_dmg(db9));
+    char pbuf[256];
+    CHECK(!find_file(db9, "p", ".part", pbuf, sizeof pbuf));
+    rm_rf(db9);
+    tsdb_options o = opts();
+    tsdb *t;
+    tsdb_sid id;
+    tsdb_points pt = {0};
+    OK(tsdb_open(db, &o, &t));
+    OK(tsdb_series(t, "s", &id));
+    OK(tsdb_query_points(t, id, 0, INT64_MAX, &pt));
+    CHECK(pt.n == N);
+    for (size_t i = 0; i < pt.n && i < N; i++)
+        if (pt.values[i] != (float)i || pt.ts[i] != 1700000000000LL + (int64_t)i * 1000LL) {
+            CHECK(!"a row of the columnar record differs");
+            break;
+        }
+    tsdb_points_free(&pt);
+    OK(tsdb_close(t));
+    rm_rf(db);
+    unlink(log);
+    printf("  the 0.10.1 binary refuses a format-10+ database with a columnar WAL record and cuts nothing "
+           "(and cuts the record when META says %d)\n", EXPORT_ONLY_FORMAT_VERSION);
 }
 
 static void test_format_version(const char *scratch)
 {
     test_format_version_of(scratch, 7);
-    test_format_version_of(scratch, PREV_FORMAT_VERSION);
+    test_format_version_of(scratch, 8);
     test_format_version_of(scratch, EXPORT_ONLY_FORMAT_VERSION);
     test_format_inner(scratch);
-    test_format_half_upgrade(scratch);
+    test_format8_part_refused(scratch);
+    test_v010_binary(scratch);
 }
 
 /* ---------------------------------------------------- second review (REVIEW2) */
@@ -3540,6 +3671,6 @@ int main(int argc, char **argv)
         fprintf(stderr, "%d damage checks FAILED\n", failures);
         return 1;
     }
-    printf("damage tests passed\n");
+    printf("damage tests passed%s\n", tr_skips());
     return 0;
 }

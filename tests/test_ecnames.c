@@ -7,9 +7,8 @@
  * graveyard kinds, a volume add); eng_test_mark_ec and reads of a marked part. Each stub counts its calls
  * (ec_calls, src/ecpart.h), and every case checks that the dispatch in the shared file reached it: the stubs do what
  * the old code did, so the answers alone could not tell a missing branch. Also: the owners' open and close hooks of
- * the tier and the engine, the open's sweep, the byte totals, the CLASSES check of a marked part, a follower meeting
- * an .ec name, and tsdb upgrade refusing R7's names in a format-8 fixture (tests/data/v8-fixture.tar, from the
- * source tree).
+ * the tier and the engine, the open's sweep, the byte totals, the CLASSES check of a marked part, and a follower meeting
+ * an .ec name.
  *
  * Usage: test_ecnames [--mutant nameloose|tierloose] [SCRATCH]. Without TSDB_EC (make NO_EC=1, the bindings) the
  * cases that need a tier say they are skipped; a tier configured there must be refused.
@@ -789,46 +788,6 @@ static void follower_case(void)
     rm_rf(dir);
 }
 
-/* tsdb upgrade refuses a format-8 database holding any of R7's names (a newer release's files), before it writes
- * anything; the same fixture without one upgrades */
-static void upgrade_case(void)
-{
-    static const char *const r7names[] = {"p5_1_1_0.ec", "tmp_3_4.ec", "retired_p5_1_1_0.ec", "settled_p5_1_1_0.part"};
-    char top[600], cmd[2000], path[800], line[800];
-    for (size_t i = 0; i <= sizeof r7names / sizeof *r7names; i++) {
-        fresh(top, sizeof top, "upgrade");
-        snprintf(cmd, sizeof cmd, "mkdir -p '%s' && tar -xf tests/data/v8-fixture.tar -C '%s'", top, top);
-        if (system(cmd) != 0) {
-            fprintf(stderr, "FAIL cannot unpack tests/data/v8-fixture.tar (run from the source tree)\n");
-            failures++;
-            return;
-        }
-        char vol[700], db[700];
-        snprintf(vol, sizeof vol, "%s/vol1", top);
-        snprintf(db, sizeof db, "%s/db", top);
-        snprintf(path, sizeof path, "%s/VOLUMES", db);
-        int len = snprintf(line, sizeof line, "%08x %s\n", (uint32_t)xxh64(vol, strlen(vol), 1), vol);
-        FILE *f = fopen(path, "w");
-        CHECK(f && fwrite(line, 1, (size_t)len, f) == (size_t)len);
-        if (f)
-            fclose(f);
-        bool r7 = i < sizeof r7names / sizeof *r7names;
-        if (r7)
-            touch(i % 2 ? db : vol, r7names[i]); /* the volume and the root are both scanned */
-        int rc = tsdb_upgrade(db);
-        if (r7) {
-            if (rc != TSDB_ERR_INVALID || exists(db, "FNO") || exists(vol, "FNO")) {
-                fprintf(stderr, "FAIL upgrade with %s: rc %d, FNO written %d %d\n", r7names[i], rc, exists(db, "FNO"),
-                        exists(vol, "FNO"));
-                failures++;
-            }
-        } else {
-            CHECK(rc == 2 && exists(db, "FNO") && exists(vol, "FNO")); /* both directories carried over */
-        }
-        rm_rf(top);
-    }
-}
-
 int main(int argc, char **argv)
 {
     int a = 1;
@@ -857,7 +816,6 @@ int main(int argc, char **argv)
     stubs_case();
     cls_case();
     follower_case();
-    upgrade_case();
     if (failures) {
         fprintf(stderr, "test_ecnames: %d failures\n", failures);
         return 1;

@@ -42,13 +42,10 @@ typedef struct eng eng;
  * directory's META says which volume it is ("volume=N"; the files inside a volume are as in 7); 9: the WAL record
  * has a 32-byte header with fno and commit_ms, and markers (docs/design-cdc.md 2.1), the part header 48 bytes (the
  * position range fno_lo/fno_hi and written_ms), each volume an FNO file (the durable bound of the numbers, fno.c),
- * META may say requires= and parts_v8=1 (a database `tsdb DIR upgrade` carried over from 8: its parts keep their
- * 24-byte headers until merges rewrite them); 10: columnar WAL records (WAL_KIND_COL) and the F64_FOR flag in
+ * META may say requires=; 10: columnar WAL records (WAL_KIND_COL) and the F64_FOR flag in
  * BLK_F64_DECIMAL blocks (a 0.10.x binary cut the first as a torn tail: the number makes it refuse the database
- * instead). The files are otherwise those of 9; a part written by this release says 10 in its header and footer,
- * and a format-10 database never holds a part that says 9 (format 9 is refused, upgrade comes from 8 only).
- * Databases of older versions are refused: 8 is carried over by `tsdb DIR upgrade` (its parts keep their v8
- * headers, parts_v8=1), 9 (0.10.x) and older by export with the release that wrote them and import here. */
+ * instead). The files are otherwise those of 9; a part written by this release says FORMAT_VERSION in its header and
+ * footer. Databases of older versions are refused: export with the release that wrote them and import here. */
 #define FORMAT_VERSION 11
 #ifdef TSDB_TEST_BUMP_FORMAT_DISK
 #if !defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE)
@@ -58,12 +55,10 @@ enum { FORMAT_VERSION_BUMPED = FORMAT_VERSION + 1 };
 #undef FORMAT_VERSION
 # define FORMAT_VERSION FORMAT_VERSION_BUMPED
 #endif
-#define PREV_FORMAT_VERSION 8      /* the one format `tsdb DIR upgrade` carries over in place */
-#define EXPORT_ONLY_FORMAT_VERSION 9 /* 0.10.x's: refused at open and by upgrade, named in the message (export) */
-#define PART_HDR_V8 24 /* the header of a part written at format 8 */
+#define EXPORT_ONLY_FORMAT_VERSION 9 /* 0.10.x's: refused at open, named in the message (export) */
 /* Planted mutations: a test sets eng_test_mutant (tests link the engine) and must then fail, to show that it
  * catches the bug; nothing in the library or the server ever sets it. */
-enum { MUT_NONE = 0, MUT_V8_HASH48, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_FNO_NOSYNC, MUT_FEED_NOSEAL, MUT_FEED_LATEFLOOR,
+enum { MUT_NONE = 0, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MARKER_ROWS, MUT_FNO_NOSYNC, MUT_FEED_NOSEAL, MUT_FEED_LATEFLOOR,
        MUT_FLUSH_NOCLOSE, MUT_WALSYNC_FROM_ZERO,
        MUT_REPLICA_APPLY_ALL, MUT_REPLICA_ACK_UNSYNCED, MUT_REPLICA_KEEP_CUT, MUT_REPLICA_NO_FLOOR, MUT_REPLICA_WALL_CLOCK, MUT_REPLICA_NO_POS,
        MUT_REPLICA_NO_OPEN_SYNC, MUT_REPLICA_NO_GAP_CHECK, MUT_REPLICA_NO_LEFTOVER_DROP, MUT_REPLICA_GAP_BY_SEQ, MUT_REPLICA_GAP_NO_KEPT, MUT_REPLICA_NO_TORN_CUT, MUT_REPLICA_NO_FLOOR_CHECK,
@@ -738,7 +733,7 @@ typedef struct part_header {
     uint32_t version;
     uint32_t granule_rows;
     uint64_t wal_seq; /* newest WAL segment whose rows this part holds; 0 if none */
-    /* format 9 (a format-8 part has the first 24 bytes only, PART_HDR_V8): the smallest first and the largest last
+    /* format 9+: the smallest first and the largest last
      * `fno` of the rows records the flush took, or the merged sources' range; 0, 0 for a part whose rows have no
      * number (a large insert, a replace, a delete). Rows only: markers are not in it (design-cdc.md 2.1) */
     uint64_t fno_lo, fno_hi;
@@ -903,7 +898,6 @@ typedef struct part {
      * statistics' sweeper and sampler, queries, merges): NULL or the whole ecpart. Freed by part_unref
      * (ecgc_last_unref). */
     _Atomic(struct ecpart *) ec;
-    uint32_t hdr_len; /* sizeof(part_header), or PART_HDR_V8 for a part an upgrade carried over */
     bool verify;      /* queries check each granule's checksum (tsdb_options.verify_checksums) */
     gix ix;           /* the granule index, in the map */
     /* Secondary / open-time read-only fields (descending alignment: 8 B -> 4 B -> 1 B) */
@@ -914,8 +908,8 @@ typedef struct part {
     uint64_t index_off, index_len, index_hash; /* as the open checked them (part_index_intact) */
     uint64_t rows;
     uint64_t wal_seq;
-    uint64_t fno_lo, fno_hi; /* the header's position range of the rows (0, 0: none); 0 in a format-8 part */
-    int64_t written_ms;      /* the header's write time; 0 in a format-8 part */
+    uint64_t fno_lo, fno_hi; /* the header's position range of the rows (0, 0: none) */
+    int64_t written_ms;      /* the header's write time */
     time_t created;
     time_t written; /* when its newest rows were inserted: a merge keeps its sources' (after a reopen, created) */
     /* the latest table's fold list (latest.c): per series of this pending part, its newest non-null row and the range
@@ -1096,7 +1090,7 @@ static inline void gx_load(const part *p, uint32_t i, unsigned want, granule *g)
 /* pin: the index and tombstones are read from a copy made when they were checked (tsdb_options.pin_index), not
    from the mapping; the caller sets p->verify (granule checksums, tsdb_options.verify_checksums) */
 int part_open(int dirfd, const char *name, bool pin, part **out);
-int part_open_as(int dirfd, const char *file, const char *name, bool pin, bool v8_ok, part **out);
+int part_open_as(int dirfd, const char *file, const char *name, bool pin, part **out);
 /* the position range a part writer begun on this thread takes (set around a flush; a merge sets its own) */
 extern __thread uint64_t cur_fno_lo, cur_fno_hi;
 bool part_index_intact(const part *p); /* an .ec part asks ec_index_intact */
@@ -1932,7 +1926,6 @@ int rs_kept_seq(struct eng *db, uint64_t *seq);
 #define FNO_BELT ((uint64_t)1 << 40)
 #define FNO_BOUND_MAX (FNO_LIMIT - 2 * FNO_BELT)
 int fno_create(int dirfd, uint64_t next, bool sync);
-void v8_parts_account(struct eng *db, bool at_open); /* upgraded databases: parts with a format-8 header left (db.c) */
 bool fno_file_intact(int dirfd);
 void fno_slot_page(uint8_t *page, uint64_t next, uint64_t gen); /* 4096 bytes: a slot as FNO stores it */
 int fno_load(struct eng *db, uint64_t *next, uint64_t *gen, int *slot, bool *torn);
@@ -2546,8 +2539,6 @@ struct eng {
     atomic_uint_fast64_t fno_durable;
     pthread_mutex_t fno_lock; /* after dir_sync_lock, before fail_lock; held across the store's I/O */
     atomic_uint_fast64_t st_fno_syncs;
-    bool parts_v8;                    /* META said parts_v8=1 at open: format-8 part headers are valid here (upgrade) */
-    bool v8_meta;                     /* META still says it (db->lock): v8_parts_account takes it out when none is left */
     atomic_uint_fast64_t wal_durable; /* the last position durable (with the WAL on: an fno; see eng_leader_commit) */
     /* the periodic sync's clock (the flusher's own after it starts): set by the open just before it starts the
      * flusher, so the first sync is due wal_sync_ms after the open, not at the first wake. The st_ fields are for

@@ -628,7 +628,6 @@ static void check_part_parity(const part *p, const part *q, bool pin, bool verif
     CHECK(p->wal_seq == q->wal_seq);
     CHECK(p->fno_lo == q->fno_lo && p->fno_hi == q->fno_hi);
     CHECK(p->written_ms == q->written_ms);
-    CHECK(p->hdr_len == q->hdr_len);
     CHECK(p->map_len == q->map_len);
     CHECK(p->ng == q->ng && p->nt == q->nt);
     CHECK(p->rows == q->rows);
@@ -751,7 +750,7 @@ static void test_pw_direct_open(const char *base)
                     if (p) {
                         const char *disk_file = pending ? p->pending : p->name;
                         part *q = NULL;
-                        OK(part_open_as(db->dirfd, disk_file, p->name, pin != 0, false, &q));
+                        OK(part_open_as(db->dirfd, disk_file, p->name, pin != 0, &q));
                         CHECK(p->ng == 8 && p->nt == (uint32_t)(with_tombs ? 2 : 0) && p->rows == 200);
                         CHECK(p->fno_lo == 11 && p->fno_hi == 19 && p->wal_seq == 7);
                         check_part_parity(p, q, pin != 0, verify != 0);
@@ -778,7 +777,7 @@ static void test_pw_direct_open(const char *base)
                     if (pt) {
                         const char *disk_file = pending ? pt->pending : pt->name;
                         part *qt = NULL;
-                        OK(part_open_as(db->dirfd, disk_file, pt->name, pin != 0, false, &qt));
+                        OK(part_open_as(db->dirfd, disk_file, pt->name, pin != 0, &qt));
                         CHECK(pt->ng == 0 && pt->nt == 2 && pt->rows == 0);
                         CHECK(pt->min_ts == ts[10] && pt->max_ts == ts[50] - 1);
                         check_part_parity(pt, qt, pin != 0, verify != 0);
@@ -800,7 +799,7 @@ static void test_pw_direct_open(const char *base)
                     CHECK(pe != NULL);
                     if (pe) {
                         part *qe = NULL;
-                        OK(part_open_as(db->dirfd, pe->name, pe->name, pin != 0, false, &qe));
+                        OK(part_open_as(db->dirfd, pe->name, pe->name, pin != 0, &qe));
                         CHECK(pe->ng == 0 && pe->nt == 0 && pe->rows == 0 &&
                               pe->min_ts == 1704067200000LL && pe->max_ts == 1704067200000LL);
                         check_part_parity(pe, qe, pin != 0, verify != 0);

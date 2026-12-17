@@ -169,8 +169,8 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
             fprintf(stderr, "fuzz-bucketed: part_open failed for %s\n", pnames[k]);
             exit(1);
         }
-        pay_off[k] = pt->hdr_len;
-        pay_len[k] = pt->index_off - pt->hdr_len;
+        pay_off[k] = sizeof(part_header);
+        pay_len[k] = pt->index_off - sizeof(part_header);
         if (k == 0) {
             granule g0, g1, g3;
             memset(&g0, 0, sizeof g0);

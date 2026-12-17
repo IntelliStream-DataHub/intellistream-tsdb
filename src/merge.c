@@ -74,9 +74,7 @@ static double merge_score(double count, double sum) { return (sum + MERGE_FIXED_
  * zstd, so no flag in the part is needed. */
 static bool insert_written(const part *p) { return p->level == 0 && p->ng > 0; }
 
-/* A part an upgrade carried over from format 8 (its header has no position range): rewritten alone once its
- * partition is idle, as a merge of a single part, so that the parts_v8 allowance in META can go (v8_parts_account) */
-static bool rewrite_alone(const part *p) { return insert_written(p) || p->hdr_len == PART_HDR_V8; }
+static bool rewrite_alone(const part *p) { return insert_written(p); }
 
 /* Picks the best range over all partitions, or with `solo`, when there is none, one part to rewrite alone.
  * Solo rewrites come last (merge_thread_main): after real merges and after the retention work, so that an
@@ -1319,8 +1317,6 @@ void *merge_thread_main(void *arg)
             manifest_publish(db);
         for (size_t i = 0; i < k; i++)
             part_unref(sel[i]);
-        if (out && db->parts_v8)
-            v8_parts_account(db, false);
         if (watch) {
             int crc = cls_observe(db, watch);
             if (crc && crc != TSDB_ERR_IO)
@@ -1463,6 +1459,5 @@ static int optimize_where_inner(eng *db, const int64_t *keys, size_t nkeys)
             break;
     }
     pthread_mutex_unlock(&db->lock);
-    v8_parts_account(db, false);
     return rc == 0 && skipped ? TSDB_ERR_CORRUPT : rc;
 }

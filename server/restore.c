@@ -852,7 +852,7 @@ static int parse_staged_manifest_wal_flushed(int dfd, uint64_t *wal_flushed_out,
         snprintf(err, err_cap, "staged MANIFEST checksum verification failed");
         return TSDB_ERR_CORRUPT;
     }
-    if (!got_fmt || !got_wf || (format != FORMAT_VERSION && format != PREV_FORMAT_VERSION)) {
+    if (!got_fmt || !got_wf || format != FORMAT_VERSION) {
         snprintf(err, err_cap, "staged MANIFEST missing valid header or wal_flushed");
         return TSDB_ERR_CORRUPT;
     }
@@ -994,7 +994,7 @@ static int normalize_part_file(int dfd, const char *name, uint64_t *max_fno, cha
         return errno == ELOOP ? TSDB_ERR_CORRUPT : TSDB_ERR_IO;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)(PART_HDR_V8 + sizeof(part_footer))) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)(sizeof(part_header) + sizeof(part_footer))) {
         close(fd);
         snprintf(err, err_cap, "part %s has invalid file type or size", name);
         return TSDB_ERR_CORRUPT;
@@ -1002,8 +1002,7 @@ static int normalize_part_file(int dfd, const char *name, uint64_t *max_fno, cha
     uint64_t size = (uint64_t)st.st_size;
     part_header h;
     part_footer f;
-    memset(&h, 0, sizeof h);
-    if (pread_all_fd(fd, &h, PART_HDR_V8, 0) != 0 ||
+    if (pread_all_fd(fd, &h, sizeof h, 0) != 0 ||
         pread_all_fd(fd, &f, sizeof f, size - sizeof f) != 0) {
         close(fd);
         snprintf(err, err_cap, "cannot read header/footer of %s", name);
@@ -1014,23 +1013,14 @@ static int normalize_part_file(int dfd, const char *name, uint64_t *max_fno, cha
         snprintf(err, err_cap, "part %s bad magic", name);
         return TSDB_ERR_CORRUPT;
     }
-    bool v8 = h.version == PREV_FORMAT_VERSION;
-    if (!v8 && h.version != FORMAT_VERSION) {
+    if (h.version != FORMAT_VERSION || f.version != FORMAT_VERSION) {
         close(fd);
         snprintf(err, err_cap, "part %s unsupported version %u", name, (unsigned)h.version);
         return TSDB_ERR_CORRUPT;
     }
-    size_t hlen = v8 ? PART_HDR_V8 : sizeof h;
-    if (!v8) {
-        if (size < sizeof h + sizeof f || pread_all_fd(fd, &h, sizeof h, 0) != 0) {
-            close(fd);
-            snprintf(err, err_cap, "cannot read v9 header of %s", name);
-            return TSDB_ERR_CORRUPT;
-        }
-        if (h.fno_hi > *max_fno)
-            *max_fno = h.fno_hi;
-    }
-    if (f.index_off < hlen || f.index_off > size - sizeof f || f.index_len > size - sizeof f - f.index_off) {
+    if (h.fno_hi > *max_fno)
+        *max_fno = h.fno_hi;
+    if (f.index_off < sizeof h || f.index_off > size - sizeof f || f.index_len > size - sizeof f - f.index_off) {
         close(fd);
         snprintf(err, err_cap, "part %s invalid index offsets", name);
         return TSDB_ERR_CORRUPT;
@@ -1044,7 +1034,7 @@ static int normalize_part_file(int dfd, const char *name, uint64_t *max_fno, cha
     int rc = tail_len ? pread_all_fd(fd, tail, tail_len, f.index_off) : 0;
     if (rc == 0) {
         /* Verify existing index_hash before returning early or modifying h.wal_seq. */
-        uint64_t chk = xxh64(&h, hlen, 0);
+        uint64_t chk = xxh64(&h, sizeof h, 0);
         if (f.index_len)
             chk = xxh64(tail, (size_t)f.index_len, chk);
         if (tail_len > f.index_len)
@@ -1062,13 +1052,13 @@ static int normalize_part_file(int dfd, const char *name, uint64_t *max_fno, cha
     }
     if (rc == 0) {
         h.wal_seq = 0;
-        uint64_t x = xxh64(&h, hlen, 0);
+        uint64_t x = xxh64(&h, sizeof h, 0);
         if (f.index_len)
             x = xxh64(tail, (size_t)f.index_len, x);
         if (tail_len > f.index_len)
             x = xxh64(tail + f.index_len, tail_len - (size_t)f.index_len, x);
         f.index_hash = xxh64(&f, offsetof(part_footer, index_hash), x);
-        rc = pwrite_all_fd(fd, &h, hlen, 0);
+        rc = pwrite_all_fd(fd, &h, sizeof h, 0);
         if (rc == 0)
             rc = pwrite_all_fd(fd, &f, sizeof f, size - sizeof f);
         if (rc == 0 && tsdb_fdatasync(fd) != 0)

@@ -264,10 +264,10 @@ static bool source_name(const char *name, char out[96])
 int ec_index_write(eng *db, const part *src, const ec_record *r, char tmp[96])
 {
     tmp[0] = '\0';
-    /* a .part of the current format (FORMAT_VERSION) with granules (v8 parts and parts without granules are never
+    /* a .part of the current format (FORMAT_VERSION) with granules (parts without granules are never
      * settled: src/merge.c), and a record of exactly this part: a settle's mix-up must not become a file that names
      * another */
-    if (atomic_load(&((part *)src)->ec) || src->hdr_len != sizeof(part_header) || src->ng == 0 || !record_valid(r, db->ec_cluster) ||
+    if (atomic_load(&((part *)src)->ec) || src->ng == 0 || !record_valid(r, db->ec_cluster) ||
         (r->nsums && !r->sums) || r->key != src->partition || r->min_block != src->min_block ||
         r->max_block != src->max_block || r->level != src->level || r->object_len != src->map_len)
         return TSDB_ERR_INVALID;
@@ -276,7 +276,7 @@ int ec_index_write(eng *db, const part *src, const ec_record *r, char tmp[96])
     snprintf(want, sizeof want, "%s", src->name);
     if (memcmp(want, r->source, 96) != 0)
         return TSDB_ERR_INVALID;
-    size_t hl = src->hdr_len, il = (size_t)src->index_len, fl = sizeof(part_footer);
+    size_t hl = sizeof(part_header), il = (size_t)src->index_len, fl = sizeof(part_footer);
     size_t tl = src->map_len - fl - (size_t)src->index_off - il;
     size_t R = hl + il + tl + fl, n = ec_record_size(r), total = R + n + EC_TRAILER_BYTES;
     uint8_t *b = calloc(1, total);
@@ -447,7 +447,6 @@ int part_open_ec_at(int dirfd, const char *file, const char *name, bool cluster_
         goto fail;
     if (h.fno_lo > h.fno_hi || (h.fno_lo == 0) != (h.fno_hi == 0) || h.fno_hi >= FNO_BOUND_MAX)
         goto fail;
-    p->hdr_len = (uint32_t)HL;
     p->grows = h.granule_rows;
     p->wal_seq = ecpart_mutant == EC_MUT_NOWALSEQ ? 0 : h.wal_seq; /* a WAL replay skips the partition (AGENTS.md) */
     if (ecpart_mutant != EC_MUT_NOFNO) { /* fno_next counts 1 + the largest fno_hi of every part */
@@ -652,7 +651,7 @@ bool ec_index_intact(const part *p)
     if (p->icopy)
         return true; /* the copy is what was checked */
     /* the geometry of the open, never the footer's now: damaged lengths must not move the read */
-    size_t hl = p->hdr_len, il = (size_t)p->index_len, fl = sizeof(part_footer);
+    size_t hl = sizeof(part_header), il = (size_t)p->index_len, fl = sizeof(part_footer);
     size_t tl = (size_t)e->rec_off - fl - hl - il;
     return src_hash(p->map, hl, p->map + hl, il, tl, p->map + e->rec_off - fl) == p->index_hash;
 }

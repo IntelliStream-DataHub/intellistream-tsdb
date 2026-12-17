@@ -1744,7 +1744,7 @@ static int commit_prepare(eng *db, struct replica *rp, const wal_rec *wr, const 
         }
         part *p;
         if ((rc = RP_HOOK(db, RH_COMMIT_OPEN) ? TSDB_ERR_CORRUPT /* a test's refused open */
-                                              : part_open_as(db->dirfd, tp, f->name, db->opt.pin_index, db->parts_v8, &p)) != 0) {
+                                              : part_open_as(db->dirfd, tp, f->name, db->opt.pin_index, &p)) != 0) {
             unlinkat(db->dirfd, tp, 0);
             break;
         }

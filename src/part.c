@@ -2,7 +2,7 @@
 /*
  * Part files: immutable, sorted by (series, ts), written once and mmap'd.
  *
- *   header (48 bytes; 24 in format-8 parts) | ts block, value block, ... per granule | pad to 8 |
+ *   header (48 bytes) | ts block, value block, ... per granule | pad to 8 |
  *   granule index (bit-packed, gindex.c; index_len bytes, a multiple of 8) | [tombstones] | footer (64 bytes)
  *
  * The tombstone trailer (24 bytes per range tombstone, then u32 count and u32
@@ -69,7 +69,7 @@ static int write_all(int fd, const void *buf, size_t len)
 static uint64_t part_hash(const part_header *h, size_t hlen, const void *index, size_t len, const void *trailer,
                           size_t tlen, const part_footer *f)
 {
-    uint64_t x = xxh64(h, hlen, 0); /* a part carried over from format 8 hashes its 24-byte header, as it was written */
+    uint64_t x = xxh64(h, hlen, 0);
     x = xxh64(index, len, x);
     if (tlen)
         x = xxh64(trailer, tlen, x);
@@ -104,7 +104,7 @@ static bool trailer_parse(const uint8_t *buf, size_t tlen, const tomb **t, uint3
 
 int part_open(int dirfd, const char *name, bool pin, part **out)
 {
-    return part_open_as(dirfd, name, name, pin, false, out);
+    return part_open_as(dirfd, name, name, pin, out);
 }
 
 /* Whether the index, tombstones, header and footer in the mapping still hash to what the open checked. A part read
@@ -152,13 +152,12 @@ bool part_map_intact(const part *p)
         return true; /* the copy is what was checked */
     part_header h;
     part_footer f;
-    memset(&h, 0, sizeof h);
-    memcpy(&h, p->map, p->hdr_len);
+    memcpy(&h, p->map, sizeof h);
     memcpy(&f, p->map + p->map_len - sizeof f, sizeof f);
     /* the geometry of the open, not the footer's now: damaged lengths must not move the read */
     size_t ilen = (size_t)p->index_len, tlen = p->map_len - sizeof f - (size_t)p->index_off - ilen;
     const uint8_t *ib = p->map + p->index_off;
-    return part_hash(&h, p->hdr_len, ib, ilen, ib + ilen, tlen, &f) == p->index_hash;
+    return part_hash(&h, sizeof h, ib, ilen, ib + ilen, tlen, &f) == p->index_hash;
 }
 
 /* Before a decision that is made for good from a part's index (a merge, which writes what it read under a fresh
@@ -209,11 +208,8 @@ void part_mark_payload(eng *db, part *p, const char *what)
 }
 
 /* Opens the file `file` as the part called `name` (a follower may find a part
- * under its retired_ name). pin: read the index and tombstones from a checked copy (pin_index). v8_ok: the volume's
- * META says parts_v8=1 (`tsdb DIR upgrade` made it): a part with a format-8 header (24 bytes, version 8 in header
- * and footer alike) is then one of its old parts. Anywhere else it is damage: a v8 part in a database created at 9
- * cannot be a valid old part. */
-int part_open_as(int dirfd, const char *file, const char *name, bool pin, bool v8_ok, part **out)
+ * under its retired_ name). pin: read the index and tombstones from a checked copy (pin_index). */
+int part_open_as(int dirfd, const char *file, const char *name, bool pin, part **out)
 {
     *out = NULL;
     part *p = calloc(1, sizeof *p);
@@ -243,7 +239,9 @@ int part_open_as(int dirfd, const char *file, const char *name, bool pin, bool v
         return TSDB_ERR_IO;
     }
     size_t size = (size_t)st.st_size;
-    if (size < PART_HDR_V8 + sizeof(part_footer)) {
+    /* A format-8 part had a 24-byte header (no fno range / written_ms), so check for it before the 48-byte floor
+     * and name the remedy (docs/compatibility.md). */
+    if (size < 24 + sizeof(part_footer)) {
         close(fd);
         free(p);
         return TSDB_ERR_CORRUPT;
@@ -262,34 +260,38 @@ int part_open_as(int dirfd, const char *file, const char *name, bool pin, bool v
     part_header h;
     part_footer f;
     memset(&h, 0, sizeof h);
-    memcpy(&h, p->map, PART_HDR_V8); /* the version is in these bytes in both formats */
+    memcpy(&h, p->map, 24); /* magic and version are in the first 12 bytes */
     memcpy(&f, p->map + size - sizeof f, sizeof f);
     int rc = TSDB_ERR_CORRUPT;
     if (memcmp(h.magic, PART_MAGIC, 8) != 0 || memcmp(f.magic, PART_END_MAGIC, 8) != 0)
         goto fail;
-    bool v8 = h.version == PREV_FORMAT_VERSION && v8_ok;
-    if ((h.version != FORMAT_VERSION && !v8) || f.version != h.version || h.granule_rows == 0 ||
+    if (h.version == 8 && f.version == 8) {
+        fprintf(stderr,
+                "tsdb: part %s has a format-8 header, which tsdb %s no longer reads (reads format %d only): "
+                "run 0.12.x (the last release that reads them) until the open reports no format-8 part, "
+                "or run `tsdb DIR optimize` with it, or export with it and import here (docs/compatibility.md)\n",
+                name, TSDB_VERSION, FORMAT_VERSION);
+        goto fail;
+    }
+    if (size < sizeof(part_header) + sizeof(part_footer))
+        goto fail;
+    memcpy(&h, p->map, sizeof h);
+    if (h.version != FORMAT_VERSION || f.version != FORMAT_VERSION || h.granule_rows == 0 ||
         h.granule_rows > MAX_GRANULE_ROWS)
         goto fail;
-    p->hdr_len = v8 ? PART_HDR_V8 : (uint32_t)sizeof h;
-    if (!v8) {
-        if (size < sizeof(part_header) + sizeof(part_footer))
-            goto fail;
-        memcpy(&h, p->map, sizeof h);
-        p->fno_lo = h.fno_lo;
-        p->fno_hi = h.fno_hi;
-        p->written_ms = h.written_ms;
-        if (h.fno_lo > h.fno_hi || (h.fno_lo == 0) != (h.fno_hi == 0) || h.fno_hi >= FNO_BOUND_MAX)
-            goto fail;
-    }
+    p->fno_lo = h.fno_lo;
+    p->fno_hi = h.fno_hi;
+    p->written_ms = h.written_ms;
+    if (h.fno_lo > h.fno_hi || (h.fno_lo == 0) != (h.fno_hi == 0) || h.fno_hi >= FNO_BOUND_MAX)
+        goto fail;
     p->grows = h.granule_rows;
     p->wal_seq = h.wal_seq;
     /* checked without wrapping: the hash is no authentication, and a crafted index_off near 2^64 would otherwise
        make part_hash read before the mapping. The writer pads the index to a multiple of 8, so the tombstone
        trailer, read in place as tomb structs, starts 8-byte aligned; a length that is not is refused here,
        before trailer_parse touches it (gix_parse refuses it too, but runs later). */
-    if (f.index_off % 8 != 0 || f.index_len % 8 != 0 || f.index_off < p->hdr_len || f.index_off > (uint64_t)size - sizeof f ||
-        f.index_len > (uint64_t)size - sizeof f - f.index_off)
+    if (f.index_off % 8 != 0 || f.index_len % 8 != 0 || f.index_off < sizeof(part_header) ||
+        f.index_off > (uint64_t)size - sizeof f || f.index_len > (uint64_t)size - sizeof f - f.index_off)
         goto fail;
     size_t ilen = (size_t)f.index_len, tlen = (size_t)((uint64_t)size - sizeof f - f.index_off - f.index_len);
     const uint8_t *ib = p->map + f.index_off;
@@ -309,7 +311,7 @@ int part_open_as(int dirfd, const char *file, const char *name, bool pin, bool v
         p->pinned = ilen + tlen + 8;
         rc = TSDB_ERR_CORRUPT;
     }
-    if (part_hash(&h, eng_test_mutant == MUT_V8_HASH48 ? sizeof h : p->hdr_len, ib, ilen, ib + ilen, tlen, &f) != f.index_hash || f.min_ts > f.max_ts ||
+    if (part_hash(&h, sizeof h, ib, ilen, ib + ilen, tlen, &f) != f.index_hash || f.min_ts > f.max_ts ||
         !trailer_parse(ib + ilen, tlen, &p->t, &p->nt) || gix_parse(ib, ilen, f.ngranules, &p->ix) != 0)
         goto fail;
     if ((rc = part_own_tombs(p, p->t)) != 0)
@@ -405,7 +407,7 @@ int granule_read_map(codec_ctx *c, const part *p, const granule *g, int type, in
                      bool verify)
 {
     uint64_t len = (uint64_t)g->ts_len + g->val_len;
-    if (g->off < p->hdr_len || g->off > p->index_off || len > p->index_off - g->off)
+    if (g->off < sizeof(part_header) || g->off > p->index_off || len > p->index_off - g->off)
         return TSDB_ERR_CORRUPT;
     QS_ADD(young_bytes_read, len);
     gdec_arg a = {c, p, g, type, ts, v, cap, verify};
@@ -502,17 +504,16 @@ int part_scrub_pread(const part *p, uint32_t g_start, uint64_t bytes_budget, uin
     uint64_t win_off = 0;
     size_t win_len = 0;
 
-    if (size < p->hdr_len + sizeof(part_footer) || (p->hdr_len != PART_HDR_V8 && p->hdr_len != sizeof(part_header)))
+    if (size < sizeof(part_header) + sizeof(part_footer))
         goto out;
 
     part_header h;
     part_footer f;
-    memset(&h, 0, sizeof h);
     if (use_mmap) {
-        memcpy(&h, p->map, p->hdr_len);
+        memcpy(&h, p->map, sizeof h);
         memcpy(&f, p->map + size - sizeof f, sizeof f);
     } else {
-        if ((rc = scrub_pread_exact(fd, &h, p->hdr_len, 0)) != 0 ||
+        if ((rc = scrub_pread_exact(fd, &h, sizeof h, 0)) != 0 ||
             (rc = scrub_pread_exact(fd, &f, sizeof f, size - sizeof f)) != 0)
             goto out;
         rc = TSDB_ERR_CORRUPT;
@@ -520,13 +521,12 @@ int part_scrub_pread(const part *p, uint32_t g_start, uint64_t bytes_budget, uin
 
     if (memcmp(h.magic, PART_MAGIC, 8) != 0 || memcmp(f.magic, PART_END_MAGIC, 8) != 0)
         goto out;
-    bool v8 = p->hdr_len == PART_HDR_V8;
-    if ((v8 && h.version != PREV_FORMAT_VERSION) || (!v8 && h.version != FORMAT_VERSION) || f.version != h.version ||
+    if (h.version != FORMAT_VERSION || f.version != FORMAT_VERSION ||
         h.granule_rows == 0 || h.granule_rows > MAX_GRANULE_ROWS || h.granule_rows != p->grows)
         goto out;
-    if (!v8 && (h.fno_lo > h.fno_hi || (h.fno_lo == 0) != (h.fno_hi == 0) || h.fno_hi >= FNO_BOUND_MAX))
+    if (h.fno_lo > h.fno_hi || (h.fno_lo == 0) != (h.fno_hi == 0) || h.fno_hi >= FNO_BOUND_MAX)
         goto out;
-    if (f.index_off % 8 != 0 || f.index_len % 8 != 0 || f.index_off < p->hdr_len ||
+    if (f.index_off % 8 != 0 || f.index_len % 8 != 0 || f.index_off < sizeof(part_header) ||
         f.index_off > (uint64_t)size - sizeof f || f.index_len > (uint64_t)size - sizeof f - f.index_off ||
         f.index_off != p->index_off || f.index_len != p->index_len || f.ngranules != p->ng ||
         f.index_hash != p->index_hash || f.min_ts > f.max_ts || f.min_ts != p->min_ts || f.max_ts != p->max_ts ||
@@ -552,13 +552,13 @@ int part_scrub_pread(const part *p, uint32_t g_start, uint64_t bytes_budget, uin
     const tomb *tombs = NULL;
     uint32_t nt = 0;
     gix ix;
-    if (part_hash(&h, p->hdr_len, ib, ilen, ib + ilen, tlen, &f) != f.index_hash ||
+    if (part_hash(&h, sizeof h, ib, ilen, ib + ilen, tlen, &f) != f.index_hash ||
         !trailer_parse(ib + ilen, tlen, &tombs, &nt) || gix_parse(ib, ilen, f.ngranules, &ix) != 0)
         goto out;
 
     /* Count every metadata byte actually read so pacing tracks real I/O, and ensure the granule slice is at least
      * as large as the index+tombstones so multi-step passes over huge parts stay O(part_size), never O(part_size^2). */
-    uint64_t meta_bytes = (uint64_t)p->hdr_len + sizeof f + ilen + tlen;
+    uint64_t meta_bytes = (uint64_t)sizeof h + sizeof f + ilen + tlen;
     *bytes_out += meta_bytes;
     uint64_t eff_budget = bytes_budget;
     if (eff_budget > 0 && eff_budget < ilen + tlen)
@@ -578,7 +578,7 @@ int part_scrub_pread(const part *p, uint32_t g_start, uint64_t bytes_budget, uin
         uint32_t val_len = (uint32_t)gix_get(&ix, i, GF_VALLEN);
         uint32_t crc = (uint32_t)gix_get(&ix, i, GF_CRC);
         uint64_t glen = (uint64_t)ts_len + val_len;
-        if (cnt == 0 || cnt > h.granule_rows || glen == 0 || goff < p->hdr_len || goff > f.index_off ||
+        if (cnt == 0 || cnt > h.granule_rows || glen == 0 || goff < sizeof(part_header) || goff > f.index_off ||
             glen > f.index_off - goff)
             goto out;
 
@@ -1102,7 +1102,7 @@ int pw_copy_granule(part_writer *w, const part *src, uint32_t i)
         return rc;
     const granule *g = &gb;
     size_t len = (size_t)g->ts_len + g->val_len;
-    if (g->off < src->hdr_len || g->off > src->index_off || len > src->index_off - g->off)
+    if (g->off < sizeof(part_header) || g->off > src->index_off || len > src->index_off - g->off)
         return TSDB_ERR_CORRUPT;
     bool decoded = w->hc_min && w->hk_dsrc == src && w->hk_di == i; /* pw_copy_fits decoded its stamps */
     if (decoded && g->count != w->hk_dn)
@@ -1238,7 +1238,6 @@ static int part_open_written(int dirfd, const char *file, const char *name, bool
     p->map_len = size;
     p->created = st.st_mtime;
     p->written = st.st_mtime;
-    p->hdr_len = (uint32_t)sizeof *h;
     p->fno_lo = h->fno_lo;
     p->fno_hi = h->fno_hi;
     p->written_ms = h->written_ms;
@@ -1427,7 +1426,7 @@ static int pw_finish_mode(part_writer *w, uint64_t min_block, uint64_t max_block
             close(w->fd);
         w->fd = -1; /* the tmp file stays */
         if (db->opt.verify_checksums)
-            rc = part_open_as(db->dirfd, w->tmp_name, name, db->opt.pin_index, db->parts_v8, out);
+            rc = part_open_as(db->dirfd, w->tmp_name, name, db->opt.pin_index, out);
         else
             rc = part_open_written(db->dirfd, w->tmp_name, name, db->opt.pin_index, &h, &f, &index, ilen, &parsed,
                                    ix_e_off, ix_rser_off, ix_rstart_off, trailer, tlen, nt, out);
@@ -1474,7 +1473,7 @@ static int pw_finish_mode(part_writer *w, uint64_t min_block, uint64_t max_block
         return TSDB_ERR_IO;
     }
     if (db->opt.verify_checksums)
-        rc = part_open_as(db->dirfd, name, name, db->opt.pin_index, db->parts_v8, out);
+        rc = part_open_as(db->dirfd, name, name, db->opt.pin_index, out);
     else
         rc = part_open_written(db->dirfd, name, name, db->opt.pin_index, &h, &f, &index, ilen, &parsed,
                                ix_e_off, ix_rser_off, ix_rstart_off, trailer, tlen, nt, out);

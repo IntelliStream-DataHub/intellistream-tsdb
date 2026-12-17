@@ -70,15 +70,15 @@ the feed refuses the directory.
 | version | what changed |
 |---|---|
 | 10 | columnar WAL records (kind 2, `WAL_KIND_COL`: a batch of 256 rows or more as column streams, zstd-compressed; `docs/design-cdc.md` 2.1) and the `F64_FOR` flag (0x40) in the scale byte of float64 fixed-point blocks (`BLK_F64_DECIMAL`, `docs/design.md`); nothing else: the other files are those of 9. The number went up so that 0.10.x refuses the database at open (a 0.10.x binary read a columnar record as a torn WAL tail and would have cut acknowledged rows without a word) |
-| 9 | the WAL record has a 32-byte header with a log number (`fno`) and the group commit's time, and can be a marker (`docs/design-cdc.md` 2.1); the part header is 48 bytes (the range of log numbers its rows had, and the time they were written); each volume has an `FNO` file, the durable bound of the log numbers; `META` may say `requires=` (a feature this binary does not know is refused, and named) and, in an upgraded database, `parts_v8=1`; `MANIFEST` has an `fno_next` line (for followers) |
+| 9 | the WAL record has a 32-byte header with a log number (`fno`) and the group commit's time, and can be a marker (`docs/design-cdc.md` 2.1); the part header is 48 bytes (the range of log numbers its rows had, and the time they were written); each volume has an `FNO` file, the durable bound of the log numbers; `META` may say `requires=` (a feature this binary does not know is refused, and named); `MANIFEST` has an `fno_next` line (for followers) |
 | 8 | `CATALOG` is gone: a series id is `(volume + 1) << 32 \| local`, so it names its volume, and each volume's `META` holds its number (`volume=N`, checked at open) |
 | 7 | part keys `4 x first base partition + class` and the `CLASSES` file (partition classes); zstd frames without magic number and content size; the granule index bit-packed per part (about 32 bytes an entry instead of 160) behind a 64-byte footer that gives the index's length (`index_len`) |
 | 6 | block headers name their codec in 7 bits; the dictionary codec |
 | 5 | the spread in every granule entry (160 bytes) |
 
 Each version is refused by every release that reads another one; carry data over with export and import. **A
-format-9 database (0.10.x) is refused by 0.11.0 and is not carried over in place**: export it with 0.10.x (`tsdb <dir>
-export -o FILE`) and import it with 0.11.0 (`tsdb <newdir> import FILE`); `tsdb <dir> upgrade` refuses it and says so.
+format-9 database (0.10.x) is refused and is not carried over in place**: export it with 0.10.x (`tsdb <dir>
+export -o FILE`) and import it here (`tsdb <newdir> import FILE`).
 The stream holds series, their types, retention and rows: what it does not carry is set up again. Logins: `0.11.0` reads a `0.10.x` `USERS` file copied into the new directory (tsdbd refuses to start without a superuser), though existing `insert`-only accounts now also need `create` to create new series. Once any grant includes the new `retention` (16) or `create` (32) right, pre-`0.11.0` binaries (which enforce `R_EVERY = 15`) reject that `USERS` file or cluster user record as invalid — grant `retention` / `create` only after every node runs `0.11.0+`, and do not downgrade to `0.10.x` afterwards. Alternatively, make a new superuser with `tsdb <newdir> user add NAME --superuser --password-file F`. Volumes: a series
 goes back to a volume of the same path, which `import --create-volumes` adds (or `tsdb <newdir> volume add` before the
 import; `--volume-root OLD=NEW` moves them). A change feed starts again with `tsdb <newdir> feed enable`. Two corners:
@@ -86,24 +86,15 @@ a 0.10.x upgrade from 8 that did not finish (the root still at 8) is finished wi
 since 0.10.x exports only a database that is all 9; and a database written by a development build of 0.11.0 from before
 the number went up says 9 but may hold columnar WAL records and `F64_FOR` blocks: export it with that build, never with
 0.10.x, which would cut those records as a torn tail and call those blocks damage.
-The one exception is format 8 (0.9.0 and 0.9.1), which `tsdb <dir> upgrade` carries over in place, straight to 10:
+The in-place format-8 upgrade (`tsdb <dir> upgrade`) and the reader of 24-byte format-8 part headers have been
+removed. To carry a format-8 (0.9.x) database forward, use 0.12.x's `tsdb <dir> upgrade` and then `tsdb <dir> optimize`,
+or export with 0.9.x (`tsdb <dir> export -o FILE`) and import here (`tsdb <newdir> import FILE`):
 
-- Close the database cleanly with 0.9.0 or 0.9.1 (stop tsdbd; no `wal_*` segment may be left, nor an intent or a `tmp_*`
-  part; the upgrade refuses and says which), **stop every follower on other hosts** (they cannot be seen from here, and
-  a 0.9.x follower that reads a MANIFEST of version 10 reports damage), then run `tsdb <dir> upgrade` with the new
-  release. It takes the locks of every volume, writes `FNO`, MANIFEST and `META` of each volume and of the root
-  last, and can simply be run again if it died. Keep the export of the old release until the new one has run for a
-  while: 0.9.0 and 0.9.1 refuse the upgraded database (they name the version), and a way back is the export. **Do not run
-  0.9.x's `tsdb` on an upgraded database**, `volume add` above all: that release adds a volume without an `FNO` file.
-  (This release makes the file at the volume's first open when the volume never held a record, and its own `volume add`
-  refuses a root of another format or with an unknown `requires=`.)
-- The parts are not rewritten: they keep their 24-byte headers, `META` says `parts_v8=1`, and the open reads such a
-  part (only where `META` says so, never in a database created at 9 or 10). A part written by 0.11.0 says 10 in its
-  header and footer; a format-10 database never holds a part that says 9 (format 9 is refused, the upgrade comes from 8
-  only). Merges of idle partitions, and `tsdb <dir>
-  optimize` at once, rewrite them one by one; the open logs how many are left, and the line leaves `META` when none is.
-- **Before 1.0 that allowance is removed** (`docs/tasks/pre-1.0-v8-parts.md`): run 0.9.x until the count is zero
-  (or `optimize`), or export and import. A 1.0 that finds a format-8 part refuses it and says so.
+- An upgraded database that still has any part with a 24-byte format-8 header is now refused at open like any damaged
+  part, and the error names the fix: run 0.12.x (the last release that reads them) until the open reports no format-8
+  part remains, or run `tsdb DIR optimize` with it, or export with it and import here.
+- All earlier disk formats (including format 8 and format 9) are refused at open; export with the release that wrote
+  the database (`tsdb <dir> export -o FILE`) and import here (`tsdb <newdir> import FILE`).
 
 ## What 0.x promises
 
@@ -125,9 +116,8 @@ volume path, for example, changes both). So:
   release that wrote it and import it here (docs/compatibility.md)
   ```
 
-  (For a format-8 database the line says to close it cleanly with the release that wrote it and run `tsdb DIR upgrade`,
-  or to export and import; for a format-9 one that 9 is not carried over in place, and to export with 0.10.x and
-  import here.)
+  (For a format-9 database the line says that 9 is not carried over in place, and to export with 0.10.x and
+  import here; any other earlier format names export and import.)
 
   `tsdbd` and `tsdb` then exit with an error and have touched nothing. A downgrade is refused the same
   way: a newer release's database is not read by an older release.

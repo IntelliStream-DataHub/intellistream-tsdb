@@ -1413,7 +1413,7 @@ static int inst_verify_ec(int sdfd, const struct snap_man *m, const struct snap_
  * inst_verify_ec. `ec`: the snapshot's META says requires=ec, where every part carries its PPOS record and only there
  * an .ec part may be: elsewhere an .ec entry has no ppos (refused below otherwise), and inst_verify_ec refuses an .ec
  * whose SNAPMAN ppos is 0, whatever its record says */
-static int inst_verify_parts(int sdfd, const struct snap_man *m, bool v8_ok, bool ec, const char *staged)
+static int inst_verify_parts(int sdfd, const struct snap_man *m, bool ec, const char *staged)
 {
     for (size_t i = 0; i < m->nfiles; i++) {
         const struct snap_file *f = &m->files[i];
@@ -1432,7 +1432,7 @@ static int inst_verify_parts(int sdfd, const struct snap_man *m, bool v8_ok, boo
             continue;
         }
         part *p = NULL;
-        int rc = part_open_as(sdfd, f->name, f->name, false, v8_ok, &p);
+        int rc = part_open_as(sdfd, f->name, f->name, false, &p);
         if (rc != 0) {
             fprintf(stderr, "tsdb: %s: the part %s does not open: %d\n", staged, f->name, rc);
             return rc == TSDB_ERR_NOMEM || rc == TSDB_ERR_IO ? rc : TSDB_ERR_CORRUPT;
@@ -1492,7 +1492,7 @@ static void hex16s(const uint8_t u[16], char out[33])
 
 /* META: the leader's lines with this volume's number, volume_uuid= and cluster= (a snapshot of another volume or
  * cluster is refused), and requires= with cluster,replica added */
-static int inst_meta(int sdfd, uint32_t number, const struct snap_ident *id, bool *v8, const char *staged)
+static int inst_meta(int sdfd, uint32_t number, const struct snap_ident *id, const char *staged)
 {
     uint8_t *b = NULL;
     size_t len = 0;
@@ -1505,8 +1505,6 @@ static int inst_meta(int sdfd, uint32_t number, const struct snap_ident *id, boo
     char u[33], c[33], have[80];
     hex16s(id->volume_uuid, u);
     hex16s(id->cluster_uuid, c);
-    char v8s[8];
-    *v8 = line_has(b, len, "parts_v8=", v8s, sizeof v8s) && atoi(v8s) == 1;
     if (vol != (int64_t)number) {
         fprintf(stderr, "tsdb: %s: the snapshot is of volume %" PRId64 ", not %" PRIu32 "\n", staged, vol, number);
         free(b);
@@ -1736,7 +1734,6 @@ int snap_install_ex(const char *root, uint32_t number, const char *staged, const
     }
     int sdfd = openat(rfd, snap, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     struct snap_man m = {0};
-    bool v8 = false;
     if (sdfd < 0)
         rc = errno == ENOENT ? TSDB_ERR_NOTFOUND : TSDB_ERR_IO;
     if (rc == 0)
@@ -1749,17 +1746,15 @@ int snap_install_ex(const char *root, uint32_t number, const char *staged, const
     if (rc == 0) {
         uint8_t *b = NULL;
         size_t len = 0;
-        char v8s[8], req[96];
-        if ((rc = read_file(sdfd, "META", &b, &len)) == 0) {
-            v8 = line_has(b, len, "parts_v8=", v8s, sizeof v8s) && atoi(v8s) == 1;
+        char req[96];
+        if ((rc = read_file(sdfd, "META", &b, &len)) == 0)
             ec = line_has(b, len, "requires=", req, sizeof req) && req_has(req, "ec");
-        }
         free(b);
         if (rc == TSDB_ERR_NOTFOUND)
             rc = TSDB_ERR_CORRUPT;
     }
     if (rc == 0)
-        rc = inst_verify_parts(sdfd, &m, v8, ec, staged);
+        rc = inst_verify_parts(sdfd, &m, ec, staged);
     inst_hook(SNAP_INST_VERIFIED);
     /* planted: the swap before the directory is a replica's and SNAPDONE durable */
     if (rc == 0 && snap_mutant == SNAP_MUT_SWAPFIRST)
@@ -1767,7 +1762,7 @@ int snap_install_ex(const char *root, uint32_t number, const char *staged, const
     if (rc == 0 && ec && snap_mutant != SNAP_MUT_PPOSAFTER)
         rc = inst_ppos(sdfd, &m, true);
     if (rc == 0)
-        rc = inst_meta(sdfd, number, id, &v8, staged);
+        rc = inst_meta(sdfd, number, id, staged);
     if (rc == 0)
         rc = fno_create(sdfd, m.p + 1, true);
     if (rc == 0 && clock_ms != INT64_MIN)

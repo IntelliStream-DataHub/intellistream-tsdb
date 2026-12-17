@@ -220,7 +220,7 @@ static bool verify_part_full(const eng *db, const part *p, const part *ec, bool 
         return false;
     if (p->index_hash != ec->index_hash)
         return false;
-    uint64_t rows = 0, end = p->hdr_len;
+    uint64_t rows = 0, end = sizeof(part_header);
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     for (uint32_t i = 0; i < p->ng; i++) {
         granule g;
@@ -258,7 +258,7 @@ static int try_settled_source(eng *db, const part *ec, const char *settled_name,
 {
     *out = NULL;
     part *p = NULL;
-    int rc = part_open_as(db->dirfd, settled_name, fin_name, db->opt.pin_index, db->parts_v8, &p);
+    int rc = part_open_as(db->dirfd, settled_name, fin_name, db->opt.pin_index, &p);
     if (rc == TSDB_ERR_NOTFOUND)
         return TSDB_ERR_NOTFOUND;
     if (rc == TSDB_ERR_CORRUPT || rc == TSDB_ERR_INVALID) {
@@ -389,7 +389,7 @@ static int decode_ec_source(eng *db, const part *ec, const char *fin_name, bool 
     }
 
     part *p = NULL;
-    rc = part_open_as(db->dirfd, tmp, fin_name, db->opt.pin_index, db->parts_v8, &p);
+    rc = part_open_as(db->dirfd, tmp, fin_name, db->opt.pin_index, &p);
     if (rc != 0) {
         fprintf(stderr, "tsdb: %s: unsettle decode of %s: decoded part %s failed open (%s)\n", db->dir, ec->name, tmp,
                 tsdb_strerror(rc));

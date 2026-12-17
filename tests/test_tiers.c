@@ -608,7 +608,7 @@ static void test_add_validation_and_binding(void)
     }
 
     /* Stripped db_id= while TIERS has stores -> BOTH tsdb_open (writer & read-only) and tsdb_tier_add_dir MUST fail
-     * with TSDB_ERR_CORRUPT (never silently mint a new db_id). Also verify duplicate db_id= and parts_v8= refusals. */
+     * with TSDB_ERR_CORRUPT (never silently mint a new db_id). Also verify duplicate db_id= refusal. */
     {
         char ndb[PATH_MAX + 32], ns0[PATH_MAX + 64], ns1[PATH_MAX + 64], mpath[PATH_MAX + 64];
         fresh_dir("val-strip-dbid", ndb, sizeof ndb);
@@ -618,7 +618,6 @@ static void test_add_validation_and_binding(void)
         sh("rm -rf '%s' '%s'", ns0, ns1);
         init_db_closed(ndb);
 
-        /* parts_v8=1 in root META refuses tier add until optimize clears it. */
         char orig_meta[1024];
         int mfd = open(mpath, O_RDONLY | O_CLOEXEC);
         ssize_t mn = mfd >= 0 ? read(mfd, orig_meta, sizeof orig_meta - 1) : -1;
@@ -626,19 +625,7 @@ static void test_add_validation_and_binding(void)
         if (mfd >= 0)
             close(mfd);
         orig_meta[mn > 0 ? mn : 0] = '\0';
-        mfd = open(mpath, O_WRONLY | O_APPEND | O_CLOEXEC);
-        CHECK(mfd >= 0 && write(mfd, "parts_v8=1\n", 11) == 11);
-        if (mfd >= 0)
-            close(mfd);
-        cap_begin();
-        CHECK(tsdb_tier_add_dir(ndb, ns0, "hdd", TSDB_TIER_ALLOW_SHARED_DEV) == TSDB_ERR_INVALID);
-        cap_end(log, sizeof log);
-        CHECK(strstr(log, "parts_v8=") != NULL);
-        /* Restore original META without parts_v8=1 and add store 0. */
-        mfd = open(mpath, O_WRONLY | O_TRUNC | O_CLOEXEC);
-        CHECK(mfd >= 0 && write(mfd, orig_meta, (size_t)mn) == mn);
-        if (mfd >= 0)
-            close(mfd);
+
         CHECK(tsdb_tier_add_dir(ndb, ns0, "hdd", TSDB_TIER_ALLOW_SHARED_DEV) == 0);
 
         /* Duplicate db_id= line in root META -> TSDB_ERR_CORRUPT. */

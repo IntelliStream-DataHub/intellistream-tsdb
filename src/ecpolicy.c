@@ -25,8 +25,8 @@
  *    per engine, so that a jepsen run settles often without settling every flush.
  * Never: a key a drop is retiring (drop_pending: partition_dropping), a key with a settling or damaged part, a key
  * whose settle failed in the last hour (ECPOLICY_BACKOFF_MS; STOPPED is not a failure) or was refused for now a moment
- * ago (a transient refusal, ecpolicy_transient: ECPOLICY_RETRY_MS doubling up to ECPOLICY_RETRY_MAX_MS), a part that
- * is merging, has no granules or was carried over from format 8 (it is rewritten alone first: src/merge.c rewrite_alone).
+ * ago (a transient refusal, ecpolicy_transient: ECPOLICY_RETRY_MS doubling up to ECPOLICY_RETRY_MAX_MS), or a part that
+ * is merging or has no granules.
  *
  * Memtable rows do not block a settle on one server: a row that arrives for a settled key later is flushed into a
  * new .part above the .ec parts (block numbers grow, and the .ec part keeps its source's: D2), and last write wins
@@ -301,7 +301,7 @@ void ecpolicy_eager_reencode_done(eng *db, int64_t now_ms, bool reencoded)
 static bool settleable(const part *p)
 {
     return !p->merging && !p->settling && !p->dropped && !part_is_ec(p) && !atomic_load(&p->damaged) && p->ng > 0 &&
-           p->hdr_len == sizeof(part_header) && !p->pending;
+           !p->pending;
 }
 
 /* A cluster leader's settle (R8, D21; eccold.c). Whether some row of parts[a, b) expires within margin of now (MK_NOW's
@@ -350,7 +350,7 @@ static bool merge_selectable(const eng *db, size_t a, size_t b)
             return true;
         if (!idle)
             continue;
-        bool alone = (p->level == 0 && p->ng > 0) || p->hdr_len != sizeof(part_header);
+        bool alone = p->level == 0 && p->ng > 0;
         if (alone && !part_no_rewrite(p) && !atomic_load(&p->damaged))
             return true;
         if (i + 1 < b && mergeable(p) && mergeable(db->parts[i + 1]) &&
@@ -721,7 +721,7 @@ void ecpolicy_backlog(eng *db, uint32_t *keys_waiting, uint64_t *oldest_wait_s)
             bool any_young = false;
             for (size_t i = lo_i; i < hi_i; i++) {
                 const part *p = db->parts[i];
-                if (!p->dropped && !part_is_ec(p) && p->ng > 0 && p->hdr_len == sizeof(part_header) && !p->pending &&
+                if (!p->dropped && !part_is_ec(p) && p->ng > 0 && !p->pending &&
                     (p->level > 0 || merges_held)) {
                     any_young = true;
                     break;
@@ -736,7 +736,7 @@ void ecpolicy_backlog(eng *db, uint32_t *keys_waiting, uint64_t *oldest_wait_s)
         } else if (cfg->eager || partition_class(db, k) != 0) {
             for (size_t i = lo_i; i < hi_i; i++) {
                 const part *p = db->parts[i];
-                if (!p->dropped && !part_is_ec(p) && p->ng > 0 && p->hdr_len == sizeof(part_header) && !p->pending &&
+                if (!p->dropped && !part_is_ec(p) && p->ng > 0 && !p->pending &&
                     age_reached(p->max_ts, now, grace)) {
                     waiting = true;
                     uint64_t elapsed = now > p->max_ts ? (uint64_t)now - (uint64_t)p->max_ts : 0;
@@ -752,7 +752,7 @@ void ecpolicy_backlog(eng *db, uint32_t *keys_waiting, uint64_t *oldest_wait_s)
             bool any_young = false;
             for (size_t i = lo_i; i < hi_i; i++) {
                 const part *p = db->parts[i];
-                if (!p->dropped && !part_is_ec(p) && p->ng > 0 && p->hdr_len == sizeof(part_header) && !p->pending) {
+                if (!p->dropped && !part_is_ec(p) && p->ng > 0 && !p->pending) {
                     any_young = true;
                     break;
                 }
@@ -817,16 +817,14 @@ static bool part_is_real_ec(const part *p)
     return ep != NULL && !ep->test_mark;
 }
 
-/* Whether p may participate in a re-encode window: not busy/damaged/pending/test_mark, and if a .part, the current
- * format (v8 parts are rewritten alone first). Unlike settleable(), tombstone-only and empty .part files (ng == 0) are
- * combinable. */
+/* Whether p may participate in a re-encode window: not busy/damaged/pending/test_mark. Unlike settleable(),
+ * tombstone-only and empty .part files (ng == 0) are combinable. */
 static bool reencodeable(const part *p)
 {
     struct ecpart *ep = atomic_load_explicit(&((part *)p)->ec, memory_order_acquire);
     if (ep && ep->test_mark)
         return false;
-    return !p->merging && !p->settling && !p->dropped && !atomic_load(&p->damaged) && !p->pending &&
-           (ep != NULL || p->hdr_len == sizeof(part_header));
+    return !p->merging && !p->settling && !p->dropped && !atomic_load(&p->damaged) && !p->pending;
 }
 
 /* Estimate rows of .ec part p hidden by the sorted/coalesced tombstones in ts, from the in-memory granule index

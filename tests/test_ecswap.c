@@ -188,7 +188,7 @@ static part *make_ec(eng *db, part *p)
     CHECK(ok);
     close(fd);
     part *e = NULL;
-    CHECK(part_open_as(db->dirfd, tmp, p->name, false, false, &e) == 0);
+    CHECK(part_open_as(db->dirfd, tmp, p->name, false, &e) == 0);
     if (!e)
         return NULL;
     e->verify = p->verify;
@@ -1067,7 +1067,7 @@ static part *make_reencode_ec(eng *db, part **in, size_t nin)
     CHECK(ok);
     close(fd);
     part *e = NULL;
-    CHECK(part_open_as(db->dirfd, tmp, m->name, false, false, &e) == 0 && e != NULL);
+    CHECK(part_open_as(db->dirfd, tmp, m->name, false, &e) == 0 && e != NULL);
     unlinkat(db->dirfd, m->pending, 0);
     part_unref(m);
     if (!e)

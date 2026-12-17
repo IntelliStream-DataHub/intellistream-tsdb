@@ -220,7 +220,7 @@ static int cold_stage_one(struct eng *db, uint64_t pos, const mk_cold *c, cfile 
             x->tmp[0] = '\0';
             return TSDB_ERR_IO;
         }
-        if ((rc = part_open_as(db->dirfd, x->tmp, x->name, db->opt.pin_index, db->parts_v8, &x->p)) != 0)
+        if ((rc = part_open_as(db->dirfd, x->tmp, x->name, db->opt.pin_index, &x->p)) != 0)
             return rc;
         if ((x->p->index_hash != x->hc || x->p->grows != db->granule_rows || x->p->partition != c->key) &&
             ecapply_mutant != ECAPPLY_MUT_NOYHCHECK) {

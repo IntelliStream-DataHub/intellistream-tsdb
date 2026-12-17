@@ -663,7 +663,7 @@ static void case_rot(void)
         return;
     }
     part *cp = NULL;
-    CHECK(part_open_as(x.db->dirfd, s.settled, s.settled + 8, false, false, &cp) == 0);
+    CHECK(part_open_as(x.db->dirfd, s.settled, s.settled + 8, false, &cp) == 0);
     if (cp) {
         granule g;
         gx_load(cp, cp->ng / 2, GW_LOC, &g);

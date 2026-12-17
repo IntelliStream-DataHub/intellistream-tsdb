@@ -2328,7 +2328,7 @@ static void case_install_verify(void)
         BAD("a granule's payload damaged (SNAPMAN says its bytes)", TSDB_ERR_CORRUPT, {
             int dfd = open(st, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             part *pp = NULL;
-            CHECK(dfd >= 0 && part_open_as(dfd, pname, pname, false, false, &pp) == 0 && pp->ng > 0);
+            CHECK(dfd >= 0 && part_open_as(dfd, pname, pname, false, &pp) == 0 && pp->ng > 0);
             granule g;
             uint64_t off = 0;
             if (pp) {

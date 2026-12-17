@@ -1404,7 +1404,7 @@ int ec_granule_read_at(codec_ctx *cx, const part *p, const granule *g, size_t gi
     if (!c)
         return TSDB_ERR_INVALID; /* an .ec part is opened only with a tier (r7-tier refuses the rest) */
     uint64_t len = (uint64_t)g->ts_len + g->val_len;
-    if (len == 0 || g->off < p->hdr_len || g->off > p->index_off || len > p->index_off - g->off ||
+    if (len == 0 || g->off < sizeof(part_header) || g->off > p->index_off || len > p->index_off - g->off ||
         p->index_off > e->rec.object_len) {
         corrupt_line(p, e, g, gi, "the index places it outside the object's granules");
         void (*ch)(uint32_t) = atomic_load(&eccache_corrupt_hook);

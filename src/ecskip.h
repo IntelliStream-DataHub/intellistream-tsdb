@@ -14,8 +14,8 @@
  *
  * What a settle must therefore keep (r7-settle): set `settling` only under db->lock, on a listed part that is not
  * merging and not dropped, in a partition that is not dropping. Settle no part that rewrite_alone() (merge.c) would
- * still take: a v8-header part or one only inserts wrote is never rewritten once it is .ec, so it would keep
- * parts_v8=1 in META, or fast-codec blocks without zstd, for ever. And a class switch's purge (cls_purge,
+ * still take: a part only inserts wrote is never rewritten once it is .ec, so it would keep fast-codec blocks without
+ * zstd for ever. And a class switch's purge (cls_purge,
  * eng_optimize_keys) cannot merge across an .ec part: a row hidden by a tombstone in a part above an .ec part
  * that holds it is not merged away there.
  */

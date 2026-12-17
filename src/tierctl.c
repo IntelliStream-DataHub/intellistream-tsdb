@@ -2187,23 +2187,10 @@ static int ctl_check_root_meta(int rootfd, const char *root)
     unsigned feats = 0;
     meta_requires_parse(mtxt, &feats, unknown, sizeof unknown);
     long vnum = ctl_meta_volume(mtxt);
-    bool has_v8 = false;
-    for (const char *l = mtxt; *l && !has_v8;) {
-        if (strncmp(l, "parts_v8=", 9) == 0)
-            has_v8 = true;
-        const char *nl = strchr(l, '\n');
-        l = nl ? nl + 1 : l + strlen(l);
-    }
     if ((vl ? atoi(vl + 8) : 0) != FORMAT_VERSION || unknown[0] ||
         (feats & (META_REQ_CLUSTER | META_REQ_REPLICA)) || vnum != 0) {
         fprintf(stderr, "tsdb: tier lost: %s/META is not a local format %d database root: refused\n", root,
                 FORMAT_VERSION);
-        free(mtxt);
-        return TSDB_ERR_INVALID;
-    }
-    if (has_v8) {
-        fprintf(stderr, "tsdb: tier lost: %s/META still records format-8 parts (parts_v8=); run `tsdb %s optimize` "
-                        "first: refused\n", root, root);
         free(mtxt);
         return TSDB_ERR_INVALID;
     }

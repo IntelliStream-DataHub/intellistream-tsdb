@@ -1143,7 +1143,7 @@ static int swap_first_p0(eng *db)
         return TSDB_ERR_IO;
     }
     part *ec = NULL;
-    int rc = part_open_as(db->dirfd, tmp, in->name, false, false, &ec);
+    int rc = part_open_as(db->dirfd, tmp, in->name, false, &ec);
     if (rc != 0 || !ec) {
         unlinkat(db->dirfd, tmp, 0);
         part_unref(in);

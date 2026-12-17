@@ -1,21 +1,16 @@
 # Before 1.0: remove the reader of format-8 part headers
 
-Step S0 (format 9) made `tsdb DIR upgrade` carry a format-8 database over in place without rewriting its parts: they keep
-their 24-byte headers, META says `parts_v8=1` and `part_open_as` reads a part with a format-8 header (`hdr_len` =
-`PART_HDR_V8`) only in such a volume, and only when header and footer both say 8. Merges of idle partitions and
-`tsdb_optimize` rewrite those parts one at a time (`rewrite_alone` in `src/merge.c`), the open logs how many are left,
-and `v8_parts_account` (`src/db.c`) takes the line out of META when none is.
+**Status: done.**
 
-The format freezes at 1.0, so this reader must not become part of it. Before the 1.0 tag:
-
-1. Delete the `v8_ok` branch of `part_open_as`, `PART_HDR_V8`, `part->hdr_len` (always 48), `rewrite_alone`'s v8 test,
-   `v8_parts_account`, `db->parts_v8` / `db->v8_meta`, the `parts_v8=` lines in `volumes.c` and `tsdb_upgrade`
-   (`up_*` in `src/volumes.c`, the CLI command, `tests/test_upgrade.c`, the fixture `tests/data/v8-fixture.*`; keep the
-   export `v8-fixture.tsdbdump`, which `test_export` can import: the stream is stable).
-2. An open that finds a part with a format-8 header (a database that was upgraded and never had its parts rewritten)
-   fails like any damaged part, and its message names the fix: run 0.9.x (the last 0.9 release) until the open
-   reports no format-8 part, or `tsdb DIR optimize` there, or export and import.
-3. Say so in docs/compatibility.md and the changelog of the release that removes it, and that the last 0.9.x release
-   is the one to upgrade with.
-4. Until then the allowance does no harm: nothing in a database created at 9 can use it (test_upgrade checks that a v8
-   header where META does not allow it is damage).
+1. Removed the `v8_ok` branch of `part_open_as`, `PART_HDR_V8`, `PREV_FORMAT_VERSION`, `MUT_V8_HASH48`, `part->hdr_len`
+   (always `sizeof(part_header)` = 48), `rewrite_alone`'s v8 test, `v8_parts_account`, `db->parts_v8` / `db->v8_meta`,
+   the `parts_v8=` lines in `src/volumes.c`, `src/tierctl.c`, `src/snapshot.c`, `tools/bkexport.c`, `tools/tsdb-cli.c`,
+   the v8 part branches in `src/bkstore.c` and `server/restore.c`, and `tsdb_upgrade` (`up_*` in `src/volumes.c`,
+   `include/tsdb.h`, the `upgrade` CLI command, `tests/test_upgrade.c`, `tests/data/v8-fixture.tar`, and
+   `tests/data/make-v8-fixture.sh`; kept `tests/data/v8-fixture.tsdbdump`). Moved the weekly `TSDB_V010_CLI` columnar
+   WAL check into `tests/test_damage.c` and updated `.github/workflows/ci.yml`.
+2. `part_open_as` detects a part with a format-8 header (`h.version == 8 && f.version == 8`, checked before the 48-byte
+   header size floor), fails like any damaged part (`TSDB_ERR_CORRUPT`), and prints the remedy (run 0.12.x, the last
+   release that reads them, until no format-8 part remains, or `tsdb DIR optimize` with it, or export with it and
+   import here). Covered by `test_format8_part_refused` in `tests/test_damage.c`.
+3. Documented in `docs/compatibility.md`, `CHANGELOG.md`, `docs/tier.md`, and `AGENTS.md`.
