@@ -229,6 +229,12 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
         }
     }
 
+    if (n && (rc = eng_check_part_cap(db, NULL, series, ts, n, -1, 0)) != 0) {
+        if (idemp)
+            sess_tab_unlock_session(db->sess, &sg);
+        return rc;
+    }
+
     /* rows acknowledged before this call get older block numbers than its parts; small writes into the range wait
      * from here until they are published (lw_fence) */
     lw_fence f;
@@ -243,6 +249,12 @@ int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t
      * would stay there when a later insert classifies the series from the beginning of time (two copies of one
      * row in two partitions, classes.c) */
     if (n && (rc = cls_classify_insert(db, NULL, series, ts, n)) != 0) {
+        lw_leave(db, &f);
+        if (idemp)
+            sess_tab_unlock_session(db->sess, &sg);
+        return rc;
+    }
+    if (n && db->cls_on && (rc = eng_check_part_cap(db, NULL, series, ts, n, -1, 0)) != 0) {
         lw_leave(db, &f);
         if (idemp)
             sess_tab_unlock_session(db->sess, &sg);

@@ -42,7 +42,7 @@ const char *tsdb_strerror(int err)
     case TSDB_ERR_STOPPED: return "stopped";
     case TSDB_ERR_READONLY: return "database is read only";
     case TSDB_ERR_MOVED: return "the volume is owned by another node";
-    case TSDB_ERR_UNAVAILABLE: return "the volume is unavailable (storage down or recovering); not applied";
+    case TSDB_ERR_UNAVAILABLE: return "the volume is unavailable (storage down, recovering, or too many parts); not applied";
     case TSDB_ERR_PARTIAL: return "applied for some volumes only";
     case TSDB_ERR_DROPPED: return "below the volume's drop watermark; never applied";
     case TSDB_ERR_ABANDONED: return "request abandoned";
@@ -180,6 +180,24 @@ static int part_cmp(const part *a, const part *b)
 
 static int part_qsort_cmp(const void *x, const void *y) { return part_cmp(*(part *const *)x, *(part *const *)y); }
 
+static void db_partition_bounds_locked(const eng *db, int64_t partition, size_t *lo_out, size_t *hi_out);
+
+void db_recompute_max_parts_locked(eng *db)
+{
+    size_t best = 0;
+    for (size_t i = 0; i < db->nparts;) {
+        int64_t pk = db->parts[i]->partition;
+        size_t cnt = 0;
+        while (i < db->nparts && db->parts[i]->partition == pk) {
+            cnt += !part_is_ec(db->parts[i]);
+            i++;
+        }
+        if (cnt > best)
+            best = cnt;
+    }
+    atomic_store_explicit(&db->max_part_parts, best, memory_order_release);
+}
+
 void db_parts_insert_locked(eng *db, part *p)
 {
     if (db->nparts == db->parts_cap) {
@@ -201,6 +219,15 @@ void db_parts_insert_locked(eng *db, part *p)
     memmove(db->parts + lo + 1, db->parts + lo, (db->nparts - lo) * sizeof *db->parts);
     db->parts[lo] = p;
     db->nparts++;
+    /* O(log nparts) upper bound on this partition's non-EC count; exact count is recomputed lazily by
+     * partcap_refresh_cache when max_part_parts reaches parts_to_throw_insert. */
+    if (!part_is_ec(p)) {
+        size_t plo, phi;
+        db_partition_bounds_locked(db, p->partition, &plo, &phi);
+        size_t span = phi - plo;
+        if (span > atomic_load_explicit(&db->max_part_parts, memory_order_relaxed))
+            atomic_store_explicit(&db->max_part_parts, span, memory_order_release);
+    }
     atomic_fetch_add_explicit(&db->parts_gen, 1, memory_order_release);
     stats_ev_add(db, p); /* statistics: two stores under the lock this holds; never more than this on the write path */
 }
@@ -477,6 +504,262 @@ void db_wait_merges(eng *db, int64_t partition)
     pthread_mutex_unlock(&db->lock);
 }
 
+/* Per-partition non-EC part-count cap (PARTS_TO_THROW_INSERT; docs/tasks/merge-barrier.md).
+ * Checked before any write (small insert, large insert, or non-empty replace) touches WAL, memtable, or part files,
+ * so a partition whose merges cannot keep up (or has many damaged barriers) stops growing instead of accumulating
+ * unbounded mmaps/descriptors while deletes, queries, merges, and writes to other partitions continue. */
+atomic_size_t parts_to_throw_insert = PARTS_TO_THROW_INSERT;
+void (*partcap_test_after_precheck)(void *arg);
+void *partcap_test_after_precheck_arg;
+
+static __thread bool partcap_refused;
+static __thread uint32_t partcap_vol;
+static __thread bool partcap_skip;
+
+bool partcap_set_skip(bool skip)
+{
+    bool prev = partcap_skip;
+    partcap_skip = skip;
+    return prev;
+}
+
+static void partcap_note_refusal(uint32_t vol)
+{
+    partcap_refused = true;
+    partcap_vol = vol;
+}
+
+void partcap_clear_last_refused(void)
+{
+    partcap_refused = false;
+    partcap_vol = 0;
+}
+
+bool partcap_take_last_refused(uint32_t *vol_out)
+{
+    bool was = partcap_refused;
+    if (was && vol_out)
+        *vol_out = partcap_vol;
+    partcap_refused = false;
+    partcap_vol = 0;
+    return was;
+}
+
+/* Rebuilds db's cached sorted list of capped partitions (keyed by parts_gen and cap) and corrects
+ * db->max_part_parts to the exact non-EC maximum so subsequent inserts return to the zero-lock fast path
+ * once merges or settles lower the count below cap. Never nests db->lock and cap_rw. */
+static int partcap_refresh_cache(eng *db, size_t cap, size_t *max_out)
+{
+    int64_t *pks = NULL;
+    size_t *cnts = NULL;
+    size_t nc = 0, ccap = 0, true_max = 0;
+    int rc = 0;
+
+    pthread_mutex_lock(&db->lock);
+    uint64_t g = atomic_load_explicit(&db->parts_gen, memory_order_relaxed);
+    for (size_t i = 0; i < db->nparts;) {
+        int64_t pk = db->parts[i]->partition;
+        size_t cnt = 0;
+        while (i < db->nparts && db->parts[i]->partition == pk) {
+            cnt += !part_is_ec(db->parts[i]);
+            i++;
+        }
+        if (cnt > true_max)
+            true_max = cnt;
+        if (cnt >= cap) {
+            if (nc == ccap) {
+                size_t ncap = ccap ? ccap * 2 : 16;
+                int64_t *np = realloc(pks, ncap * sizeof *np);
+                if (!np) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                pks = np;
+                size_t *ncn = realloc(cnts, ncap * sizeof *ncn);
+                if (!ncn) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                cnts = ncn;
+                ccap = ncap;
+            }
+            pks[nc] = pk;
+            cnts[nc] = cnt;
+            nc++;
+        }
+    }
+    if (rc == 0)
+        atomic_store_explicit(&db->max_part_parts, true_max, memory_order_release);
+    pthread_mutex_unlock(&db->lock);
+
+    if (rc != 0) {
+        free(pks);
+        free(cnts);
+        return rc;
+    }
+
+    pthread_rwlock_wrlock(&db->cap_rw);
+    uint64_t cg = atomic_load_explicit(&db->cap_gen, memory_order_relaxed);
+    size_t cf = atomic_load_explicit(&db->cap_for, memory_order_relaxed);
+    if (cg == UINT64_MAX || cg < g || (cg == g && cf != cap)) {
+        free(db->cap_pks);
+        free(db->cap_cnts);
+        db->cap_pks = pks;
+        db->cap_cnts = cnts;
+        db->cap_n = nc;
+        atomic_store_explicit(&db->cap_for, cap, memory_order_relaxed);
+        atomic_store_explicit(&db->cap_gen, g, memory_order_release);
+        pks = NULL;
+        cnts = NULL;
+    }
+    pthread_rwlock_unlock(&db->cap_rw);
+    free(pks);
+    free(cnts);
+    if (max_out)
+        *max_out = true_max;
+    return 0;
+}
+
+static int partcap_scan_rows(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, size_t n,
+                             bool per_series, int fixed_cls, const int64_t *pks, const size_t *cnts, size_t nc,
+                             bool *hit_out, int64_t *hit_pk_out, size_t *hit_cnt_out)
+{
+    bool have_cur = false;
+    uint32_t cur_s = 0;
+    int64_t cur_lo = 0, cur_hi = 0, cur_pk = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        int64_t t = ts[i];
+        if (UNLIKELY(t == TS_UNREACHABLE))
+            return TSDB_ERR_INVALID;
+        uint32_t s = series ? series[i] : cs;
+        if (!have_cur || (per_series && s != cur_s) || t < cur_lo || t >= cur_hi) {
+            int64_t slo = INT64_MIN, shi = INT64_MAX;
+            int c = per_series ? cls_at(db, s, t, &slo, &shi) : fixed_cls;
+            int64_t len = db->cls_len[c];
+            int64_t q = floor_div(t, len);
+            cur_pk = q * db->cls_km[c] + c;
+            cur_lo = sat_mul(q, len);
+            cur_hi = sat_add(cur_lo, len);
+            if (slo > cur_lo)
+                cur_lo = slo;
+            if (shi < cur_hi)
+                cur_hi = shi;
+            cur_s = s;
+            have_cur = true;
+
+            size_t lo = 0, hi = nc;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (pks[mid] < cur_pk)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo < nc && pks[lo] == cur_pk) {
+                *hit_out = true;
+                *hit_pk_out = cur_pk;
+                *hit_cnt_out = cnts[lo];
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+int eng_check_part_cap(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, size_t n, int ucls,
+                       uint64_t gen)
+{
+    if (n == 0 || partcap_skip)
+        return 0;
+    size_t cap = atomic_load_explicit(&parts_to_throw_insert, memory_order_relaxed);
+    if (LIKELY(cap == 0 || atomic_load_explicit(&db->max_part_parts, memory_order_acquire) < cap))
+        return 0;
+
+    uint64_t pg = atomic_load_explicit(&db->parts_gen, memory_order_acquire);
+    if (atomic_load_explicit(&db->cap_gen, memory_order_acquire) != pg ||
+        atomic_load_explicit(&db->cap_for, memory_order_relaxed) != cap) {
+        size_t true_max = 0;
+        int rrc = partcap_refresh_cache(db, cap, &true_max);
+        if (rrc != 0)
+            return rrc;
+        if (true_max < cap)
+            return 0;
+    }
+
+    bool hit = false;
+    int64_t hit_pk = 0;
+    size_t hit_cnt = 0;
+    int rc = 0;
+
+    if (!db->cls_on || (ucls >= 0 && cls_gen_now(db) == gen)) {
+        /* Common path: no cls_rw needed, no db->lock, no heap alloc — parallel cap_rw readers only. */
+        pthread_rwlock_rdlock(&db->cap_rw);
+        if (db->cap_n > 0)
+            rc = partcap_scan_rows(db, series, cs, ts, n, false, db->cls_on ? ucls : 0, db->cap_pks, db->cap_cnts,
+                                   db->cap_n, &hit, &hit_pk, &hit_cnt);
+        pthread_rwlock_unlock(&db->cap_rw);
+    } else {
+        /* Copy the cached capped-partition keys out of cap_rw before cls_freeze so locks never nest. */
+        int64_t spk[16];
+        size_t scnt[16];
+        int64_t *pks = spk;
+        size_t *cnts = scnt;
+        size_t nc = 0;
+        bool heap = false;
+
+        pthread_rwlock_rdlock(&db->cap_rw);
+        nc = db->cap_n;
+        if (nc > 16) {
+            pks = malloc(nc * sizeof *pks);
+            cnts = malloc(nc * sizeof *cnts);
+            if (!pks || !cnts) {
+                free(pks);
+                free(cnts);
+                rc = TSDB_ERR_NOMEM;
+            } else {
+                heap = true;
+            }
+        }
+        if (rc == 0 && nc > 0) {
+            memcpy(pks, db->cap_pks, nc * sizeof *pks);
+            memcpy(cnts, db->cap_cnts, nc * sizeof *cnts);
+        }
+        pthread_rwlock_unlock(&db->cap_rw);
+
+        if (rc == 0 && nc > 0) {
+            cls_freeze(db);
+            int eff_ucls = (ucls >= 0 && cls_gen_now(db) == gen) ? ucls : -1;
+            rc = partcap_scan_rows(db, series, cs, ts, n, eff_ucls < 0, eff_ucls >= 0 ? eff_ucls : 0, pks, cnts, nc,
+                                   &hit, &hit_pk, &hit_cnt);
+            cls_thaw(db);
+        }
+        if (heap) {
+            free(pks);
+            free(cnts);
+        }
+    }
+
+    if (rc != 0)
+        return rc;
+    if (hit) {
+        int64_t now = wait_mono_ms();
+        pthread_mutex_lock(&db->lock);
+        bool say = !db->cap_log_ms || now - db->cap_log_ms >= 60000;
+        if (say)
+            db->cap_log_ms = now ? now : 1;
+        pthread_mutex_unlock(&db->lock);
+        if (say)
+            fprintf(stderr,
+                    "tsdb: %s: partition %" PRId64 " has %zu parts (cap %zu): refusing insert with "
+                    "TSDB_ERR_UNAVAILABLE until merges reduce it\n",
+                    db->dir, hit_pk, hit_cnt, cap);
+        partcap_note_refusal(db->vol_num);
+        return TSDB_ERR_UNAVAILABLE;
+    }
+    return 0;
+}
+
 part **db_snapshot(eng *db, int64_t start, int64_t end, size_t *n)
 {
     *n = 0;
@@ -590,6 +873,17 @@ static int meta_load_or_create(eng *db, bool read_only)
         int classes = -1;
         if ((line = strstr(buf, "partition_classes=")))
             classes = atoi(line + 18);
+        db->vol_num = 0;
+        for (const char *l = buf; *l;) {
+            if (strncmp(l, "volume=", 7) == 0) {
+                long v = strtol(l + 7, NULL, 10);
+                if (v >= 0 && v <= UINT32_MAX)
+                    db->vol_num = (uint32_t)v;
+                break;
+            }
+            const char *nl = strchr(l, '\n');
+            l = nl ? nl + 1 : l + strlen(l);
+        }
         if (version != FORMAT_VERSION) {
             /* the format may change in a 0.9.x release (docs/compatibility.md): another version is refused, never
              * read as if it were ours */
@@ -890,6 +1184,7 @@ static int load_parts(eng *db, bool read_only, uint64_t min_block)
         max_block = MAX(max_block, p->max_block);
     }
     db->nparts = kept;
+    db_recompute_max_parts_locked(db);
     uint64_t next_blk = max_block + 1;
     if (min_block > next_blk)
         next_blk = min_block;
@@ -1043,6 +1338,9 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
         return TSDB_ERR_NOMEM;
     }
     pthread_mutex_init(&db->lock, NULL);
+    pthread_rwlock_init(&db->cap_rw, NULL);
+    atomic_init(&db->cap_gen, UINT64_MAX);
+    atomic_init(&db->cap_for, 0);
     pthread_mutex_init(&db->cc_lock, NULL);
     pthread_mutex_init(&db->buf_lock, NULL);
     pthread_mutex_init(&db->flush_lock, NULL);
@@ -1479,6 +1777,9 @@ int eng_close(eng *db)
     if (db->dirfd >= 0)
         close(db->dirfd);
     pthread_mutex_destroy(&db->lock);
+    pthread_rwlock_destroy(&db->cap_rw);
+    free(db->cap_pks);
+    free(db->cap_cnts);
     pthread_mutex_destroy(&db->cc_lock);
     pthread_mutex_destroy(&db->buf_lock);
     pthread_mutex_destroy(&db->flush_lock);
@@ -1740,7 +2041,16 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
     bool col_fits = !has_idemp || !db->wal_enabled ||
                     (n < atomic_load_explicit(&wal_rec_max_rows, memory_order_relaxed) &&
                      (uint64_t)n * ((series ? 4u : 0u) + 8u + type_width(type)) <= WAL_COL_MAX_UNCOMP);
-    if (n < db->opt.wal_max_batch_rows && (!eng_jr(db) || n < atomic_load(&jr_rec_max_rows)) && col_fits) {
+    bool small = n < db->opt.wal_max_batch_rows && (!eng_jr(db) || n < atomic_load(&jr_rec_max_rows)) && col_fits;
+    /* For a large insert with fresh undecided series (ucls == -2), cls_classify_insert decides their real class
+     * below before any rows are written; check the cap after classification so a new slow series is not falsely
+     * refused against a capped class 0 partition. */
+    if (small || ucls != -2) {
+        int cap_rc = eng_check_part_cap(db, series, cs, ts, n, ucls, gen);
+        if (cap_rc)
+            return cap_rc;
+    }
+    if (small) {
         /* a small batch: one pass that vectorizes costs nothing beside its WAL record (large ones check it in
            the passes the sort makes anyway, insert.c) */
         bool unreachable = false;
@@ -1761,6 +2071,8 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
     if (rc == 0 && ucls == -2) { /* fresh series: their class comes from these rows */
         rc = cls_classify_insert(db, series, cs, ts, n);
         ucls = -1;
+        if (rc == 0)
+            rc = eng_check_part_cap(db, series, cs, ts, n, -1, 0);
     }
     if (rc) {
         lw_leave(db, &f);

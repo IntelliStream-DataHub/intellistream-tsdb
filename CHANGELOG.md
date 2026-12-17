@@ -8,6 +8,19 @@ disk format and the wire protocol.
 
 ## [Unreleased]
 
+- **Per-partition part-count cap (`src/db.c`, `src/delete.c`, `src/volumes.c`, `src/ecpart.c`, `src/ecswap.c`, `server/tsdbd.c`, `include/tsdb_protocol.h`, `client/`):**
+  - Added a hard per-partition non-EC part-count cap (`PARTS_TO_THROW_INSERT = 3000`, `10x PARTS_TO_DELAY_INSERT`)
+    checked before writing anything to the WAL, memtable, or part files across small inserts, large inserts,
+    non-empty `replace_range`, and multi-volume batches (all-or-nothing across touched volumes).
+  - Refused writes return `TSDB_ERR_UNAVAILABLE` (`-11`, definitely not applied) with wire reason
+    `TSDB_WHY_TOO_MANY_PARTS` (`19`, `"too_many_parts"` in `tsdbd`, exported as `WHY_TOO_MANY_PARTS` in Rust, Python,
+    and Java clients, retried like any `UNAVAILABLE` until merges reduce the partition). Pure deletes
+    (`delete_range`), retention drops, queries, merges/`optimize`, and writes to other partitions continue unblocked;
+    settled `.ec` parts are excluded from the count.
+  - Covered by `test_part_count_cap` in `tests/test_damage.c`, `test_parts_cap` in `tests/test_server.c`,
+    `tests/test_wire.c`, `client/rust/tests/ha.rs`, `client/python/tests/test_ha.py`, and
+    `client/java/src/test/java/ai/intellistream/tsdb/HaTest.java`.
+
 - **Removed format-8 part-header reader and in-place `tsdb DIR upgrade` (`include/tsdb.h`, `src/part.c`, `src/db.c`, `src/volumes.c`, `src/merge.c`, `src/snapshot.c`, `src/bkstore.c`, `server/restore.c`, `tools/tsdb-cli.c`, `tools/bkexport.c`):**
   - Removed `tsdb_upgrade()`, the `tsdb DIR upgrade` CLI command, `parts_v8=1` tracking (`v8_parts_account`), `PART_HDR_V8`, `part->hdr_len` (part headers are now always 48 bytes), `tests/test_upgrade.c`, and `tests/data/v8-fixture.tar` (keeping `tests/data/v8-fixture.tsdbdump`).
   - Opening a database that still contains a part with a 24-byte format-8 header now fails with `TSDB_ERR_CORRUPT` like any damaged part, and prints the remedy: run 0.12.x (the last release that reads them) until no format-8 part remains, or run `tsdb DIR optimize` with it, or export with it and import here (`docs/compatibility.md`).

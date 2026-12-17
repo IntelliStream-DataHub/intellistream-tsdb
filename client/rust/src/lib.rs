@@ -107,7 +107,7 @@ pub use error::{Error, Result, Status, strerror};
 pub use fluent::{AggregateQuery, DownsampleQuery, PointsQuery, SpreadQuery, TimeWeightedAverageQuery};
 pub use ha::{
     DEFAULT_RETRY_BUDGET, ErrorInfo, MOVED_HANDOFF, Moved, PartialVol, TopoNode, TopoVol, Topology, Unavailable,
-    VOL_ANY, WHY_LOST,
+    VOL_ANY, WHY_LOST, WHY_TOO_MANY_PARTS,
 };
 pub use keepalive::KeepAlive;
 pub use latest::{Latest, LatestKind, LatestOpts, LatestValue};

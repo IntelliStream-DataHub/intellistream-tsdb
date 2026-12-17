@@ -995,6 +995,7 @@ static __thread bool unav_cold;
 /* The refusal in hand is E30 FULL backpressure (repld_full): unav_entry reports TSDB_WHY_FULL even if the replica's
  * fill clears in the window between the refusal and frame_put. */
 static __thread bool unav_full;
+static __thread bool unav_partcap;
 
 static bool is_full_refused_op(uint8_t op)
 {
@@ -1184,6 +1185,11 @@ static tsdb_unavail unav_entry(uint16_t vol)
     uint32_t retry;
     if (vol == TSDB_VOL_ANY && cvol_active() && !cvol_synced()) { /* a cluster node before its volume records */
         e.reason = TSDB_WHY_RECOVERING;
+        e.retry_after_ms = unav_jitter(1000);
+        return e;
+    }
+    if (unav_partcap) {
+        e.reason = TSDB_WHY_TOO_MANY_PARTS;
         e.retry_after_ms = unav_jitter(1000);
         return e;
     }
@@ -3773,7 +3779,8 @@ static const char *why_name(unsigned why)
 {
     static const char *const names[] = {"none", "nfs_down", "not_mounted", "stuck", "full", "busy", "root_down",
                                         "locked", "recovering", "diverged", "maintenance", "suspect", "promoting",
-                                        "fenced", "mismatch", "no_owner", "unreachable", "reloading", "lost"};
+                                        "fenced", "mismatch", "no_owner", "unreachable", "reloading", "lost",
+                                        "too_many_parts"};
     _Static_assert(sizeof names / sizeof *names == TSDB_WHY_LAST + 1, "a name per TSDB_WHY_*");
     return why <= TSDB_WHY_LAST ? names[why] : "unknown";
 }
@@ -3994,14 +4001,18 @@ static void handle(req *r)
     lguard.ids = NULL;
     rmv.on = false; /* per request, as lguard: no answer carries another request's route body */
     unav_full = false;
+    unav_partcap = false;
     eccache_clear_thread_err();
     tierfill_clear_last_refused();
+    partcap_clear_last_refused();
     rt_req = r;
     rt_forwarded = false;
     handle_in(r);
     unav_full = false;
+    unav_partcap = false;
     eccache_clear_thread_err();
     tierfill_clear_last_refused();
+    partcap_clear_last_refused();
     rt_req = NULL;
     rt_forwarded = false;
     rmv.on = false; /* a handler's route_ids answer went out with its reply; lguard's below is its own */
@@ -4039,6 +4050,7 @@ static void handle_in(req *r)
     unav_vol = req_volume(r->op, p, len);
     unav_write = !(auth_ops[r->op].need & NEED_ANY) && (auth_ops[r->op].need & R_MUTATE);
     unav_full = false;
+    unav_partcap = false;
     if (test_route_moved && unav_vol != TSDB_VOL_ANY && unav_write && cvol_active() &&
         (cvol_why(unav_vol) >= 0 || (test_route_moved == 2 && (r->op == TSDB_OP_INSERT || r->op == TSDB_OP_INSERT_VALUES)))) {
         route_moved(c, r, unav_vol); /* tests: MOVED to the leader the copy names (TSDBD_TEST_ROUTE_MOVED) */
@@ -5060,7 +5072,15 @@ static void handle_op(req *r)
     }
     default: rc = TSDB_ERR_INVALID; break;
     }
-    if (rc == TSDB_ERR_UNAVAILABLE && !cvol_active()) {
+    if (rc == TSDB_ERR_UNAVAILABLE) {
+        uint32_t pv = 0;
+        if (partcap_take_last_refused(&pv)) {
+            unav_partcap = true;
+            if (unav_vol == TSDB_VOL_ANY && pv < TSDB_VOL_ANY)
+                unav_vol = (uint16_t)pv;
+        }
+    }
+    if (rc == TSDB_ERR_UNAVAILABLE && !unav_partcap && !cvol_active()) {
         uint32_t fv = 0;
         if (tierfill_take_last_refused(&fv)) {
             unav_full = true;
@@ -6468,6 +6488,7 @@ static void fwd_reject_full(const struct fwd_ev *ev)
     lguard.on = false;
     rmv.on = false;
     unav_full = false;
+    unav_partcap = false;
     fwd_unav(&pc, &r, e.vol, TSDB_WHY_UNREACHABLE, 200);
     /* disp_main is not a tenant worker (tn_worker == false), so tn_error did not populate req_acc; stamp the tail
      * explicitly so the entry node's tenant/status accounting matches fwd_serve's UNAVAILABLE refusals. */
@@ -6618,6 +6639,7 @@ static void fwd_serve(struct fjob *j)
     lguard.on = false;
     rmv.on = false;
     unav_full = false;
+    unav_partcap = false;
     if (e.hops != 1) {
         reply_error(&pc, r.id, r.op, TSDB_ERR_INVALID);
     } else if (fwdx_mutant != FWM_OLDFRAME && fwdx_mutant != FWM_OWNERAGE &&
@@ -10895,6 +10917,10 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
                 bgrc == TSDB_ERR_INVALID
                     ? " (AddressSanitizer: ASAN_OPTIONS=handle_sigbus=0; ThreadSanitizer: not supported)"
                     : "");
+#ifdef TSDB_TEST_HOOKS
+    if (getenv("TSDBD_TEST_NO_MERGES") && atoi(getenv("TSDBD_TEST_NO_MERGES")) != 0)
+        o.merge_threads = 0;
+#endif
     int rc = tsdb_open(dir, &o, &db);
     tn_free_list(tn_list, tn_n);
     if (rc) {
@@ -10971,6 +10997,11 @@ int tsdbd_run(int argc, char **argv, const tsdbd_hooks *hooks)
 #ifdef TSDB_TEST_HOOKS
     if (getenv("TSDBD_TEST_HOLD_LARGE_MS") && (hold_large_ms = atoi(getenv("TSDBD_TEST_HOLD_LARGE_MS"))) > 0)
         tsdb_test_precommit(db, hold_large, NULL);
+    if (getenv("TSDBD_TEST_PARTS_CAP")) {
+        long pc = strtol(getenv("TSDBD_TEST_PARTS_CAP"), NULL, 10);
+        if (pc > 0)
+            atomic_store(&parts_to_throw_insert, (size_t)pc);
+    }
 #endif
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {

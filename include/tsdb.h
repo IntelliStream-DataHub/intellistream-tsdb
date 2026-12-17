@@ -75,8 +75,8 @@ enum {
     TSDB_ERR_READONLY = -9,
     /* -10 to -15 are the HA track's (docs/ha.md); their wire bodies are defined once in tsdb_protocol.h (version 13) */
     TSDB_ERR_MOVED = -10,       /* tsdbd: another node owns the volume; definitely not applied (body: tsdb_wire.h) */
-    TSDB_ERR_UNAVAILABLE = -11, /* tsdbd: storage is unavailable, or embedded tsdb_stats_settle timeout /
-                                 * tsdb_volume_quiesce; definitely not applied (ha.md 15.4) */
+    TSDB_ERR_UNAVAILABLE = -11, /* tsdbd: storage is unavailable, or a partition hit the part-count cap, or embedded
+                                 * tsdb_stats_settle timeout / tsdb_volume_quiesce; definitely not applied (ha.md 15.4) */
     TSDB_ERR_PARTIAL = -12,     /* tsdbd: a frame spanning volumes was applied for some of them (per-row bits) */
     TSDB_ERR_DROPPED = -13,     /* tsdbd: below the volume's drop watermark; never applied, never resend (final) */
     TSDB_ERR_ABANDONED = -14,   /* a request that was parked on a stuck volume and discarded its work (ha.md 15.3) */

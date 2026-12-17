@@ -99,7 +99,8 @@ extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plan
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
 #define MAX_GRANULE_ROWS 65536
 #define MAX_MERGE_PARTS 100
-#define PARTS_TO_DELAY_INSERT 300 /* per partition, like parts_to_delay_insert */
+#define PARTS_TO_DELAY_INSERT 300  /* per partition, like parts_to_delay_insert */
+#define PARTS_TO_THROW_INSERT 3000 /* per partition hard cap: refuse inserts before writing (TSDB_ERR_UNAVAILABLE) */
 
 /* A block's zstd frame has neither the magic number nor the content size (format 7): the block header holds the
  * inner length already. -7 bytes per block. Inline, so each CPU level of the codecs has its own copy. */
@@ -2257,6 +2258,7 @@ struct eng {
     struct tier *tier;
     struct ecstate *ecstate;
     uint32_t tier_vol;
+    uint32_t vol_num;  /* volume number from META ("volume=N", 0 for root) */
     uint32_t cvol_num; /* cluster volume number (0 for standalone/root); set once before listing */
 
     pthread_mutex_t lock; /* parts list and part flags */
@@ -2269,7 +2271,14 @@ struct eng {
     pthread_cond_t merged_cv; /* a merge finished */
     part **parts;             /* sorted by (partition, min_block) */
     size_t nparts, parts_cap;
-    atomic_uint_fast64_t parts_gen; /* bumped on every db_parts_insert_locked / db_parts_remove_locked */
+    atomic_size_t max_part_parts;   /* upper bound on max non-EC part count of any partition (db->lock) */
+    atomic_uint_fast64_t parts_gen; /* bumped on every part list change (insert, remove, ec swap) */
+    pthread_rwlock_t cap_rw;        /* cached sorted list of capped partitions, keyed by (cap_gen, cap_for) */
+    atomic_uint_fast64_t cap_gen;
+    atomic_size_t cap_for;
+    int64_t *cap_pks;
+    size_t *cap_cnts;
+    size_t cap_n;
     atomic_uint_fast64_t next_block;
     atomic_uint tmp_counter;
     atomic_bool stop;
@@ -2282,6 +2291,7 @@ struct eng {
                                                                     * until it falls or a merge of it commits (db->lock) */
     unsigned stalled_next;
     int64_t stall_log_ms; /* when db_wait_merges last said that merges of a partition made no progress (db->lock) */
+    int64_t cap_log_ms;   /* when eng_check_part_cap last logged a part-count cap refusal (db->lock) */
 
     _Alignas(64) pthread_mutex_t cc_lock;
     codec_ctx *cc_free;
@@ -2767,6 +2777,16 @@ void db_pub_begin(struct eng *db, part **ps, size_t n);
 void db_pub_end_locked(struct eng *db);
 void db_pub_end(struct eng *db);
 void db_wait_merges(struct eng *db, int64_t partition);
+/* Per-partition non-EC part-count cap (default PARTS_TO_THROW_INSERT; tests may lower it; 0 disables). */
+extern atomic_size_t parts_to_throw_insert;
+void db_recompute_max_parts_locked(struct eng *db);
+int eng_check_part_cap(struct eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, size_t n, int ucls,
+                       uint64_t gen);
+bool partcap_set_skip(bool skip);
+void partcap_clear_last_refused(void);
+bool partcap_take_last_refused(uint32_t *vol_out);
+extern void (*partcap_test_after_precheck)(void *arg);
+extern void *partcap_test_after_precheck_arg;
 void db_stall_clear_locked(struct eng *db, int64_t partition); /* a merge of the partition committed */
 /* How long (ms) db_wait_merges lets a partition's part count stand while no merge of it runs, before an insert goes on;
  * a variable so that tests can shorten it. */

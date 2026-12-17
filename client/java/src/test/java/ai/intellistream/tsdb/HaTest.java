@@ -350,6 +350,23 @@ class HaTest {
     }
 
     @Test
+    void tooManyPartsIsRetried() throws Exception {
+        /* reason TSDB_WHY_TOO_MANY_PARTS (19, part-count cap backpressure): retried like any UNAVAILABLE until it clears */
+        byte[] body = unavailableBody(1, 150);
+        body[4] = (byte) ErrorInfo.WHY_TOO_MANY_PARTS;
+        assertEquals(19, ErrorInfo.WHY_TOO_MANY_PARTS);
+        try (Fake f = new Fake(r -> r.nth < 2 ? new Reply(-11, body) : ok());
+                TsdbClient c = TsdbClient.connect("127.0.0.1", f.port())) {
+            long t0 = System.nanoTime();
+            c.flush();
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            assertTrue(ms >= 280, "waited " + ms + " ms");
+            assertEquals(3, f.seen(OP_FLUSH).size(), "expected 2 TOO_MANY_PARTS retries + 1 success");
+            assertEquals(ErrorInfo.WHY_TOO_MANY_PARTS, c.lastError().unavailable().get(0).reason());
+        }
+    }
+
+    @Test
     void retryOffReturnsTheFirstRefusal() throws Exception {
         try (Fake f = new Fake(r -> unavailable(5)); TsdbClient c = TsdbClient.connect("127.0.0.1", f.port())) {
             c.setRetry(Duration.ZERO);

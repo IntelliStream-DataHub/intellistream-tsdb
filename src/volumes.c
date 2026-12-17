@@ -1361,6 +1361,7 @@ static bool route_opt(tsdb *t, tsdb_sid id, eng **e, uint32_t *local, bool live,
 {
     route_rc = 0;
     tierfill_clear_last_refused();
+    partcap_clear_last_refused();
     if (route_now(t, id, e, local, live, write))
         return true;
     int64_t v = sid_volume(id);
@@ -3190,6 +3191,7 @@ static int insert_series_slots(tsdb *t, int type, tsdb_sid series, const int64_t
 static int insert_slots(tsdb *t, int type, const tsdb_sid *series, const int64_t *ts, const void *values, size_t n)
 {
     tierfill_clear_last_refused();
+    partcap_clear_last_refused();
     if (t->opt.read_only)
         return TSDB_ERR_READONLY;
     if (n && (!series || !ts || !values))
@@ -3379,9 +3381,22 @@ static int insert_slots(tsdb *t, int type, const tsdb_sid *series, const int64_t
         lt[o] = ts[i];
         memcpy(lv + o * w, (const uint8_t *)values + i * w, w);
     }
-    for (size_t v = 0; rc == 0 && v < nv; v++)
-        if (vols[v])
-            rc = eng_insert(vols[v], type, ls + cnt[v], lt + cnt[v], lv + cnt[v] * w, cnt[v + 1] - cnt[v]);
+    /* Pre-check per-partition part-count cap across every touched volume before writing to any volume.
+     * Once all touched volumes pass, skip the redundant per-engine cap check inside the loop so a concurrent
+     * flush on volume k cannot turn a partially-written multi-volume batch into UNAVAILABLE ("not applied"). */
+    for (size_t ti = 0; rc == 0 && ti < ntouched; ti++) {
+        uint32_t v = touched[ti];
+        rc = eng_check_part_cap(vols[v], ls + cnt[v], 0, lt + cnt[v], cnt[v + 1] - cnt[v], -1, 0);
+    }
+    if (rc == 0 && partcap_test_after_precheck)
+        partcap_test_after_precheck(partcap_test_after_precheck_arg);
+    if (rc == 0) {
+        bool prev_skip = partcap_set_skip(true);
+        for (size_t v = 0; rc == 0 && v < nv; v++)
+            if (vols[v])
+                rc = eng_insert(vols[v], type, ls + cnt[v], lt + cnt[v], lv + cnt[v] * w, cnt[v + 1] - cnt[v]);
+        partcap_set_skip(prev_skip);
+    }
 cleanup:
     for (size_t ti = 0; ti < nrefd; ti++)
         eng_unref(&vols[touched[ti]]);

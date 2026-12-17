@@ -700,6 +700,8 @@ int eng_test_mark_ec(eng *db, part *p, unsigned flags)
             e->tier = db->tier;
             e->volume = db->tier_vol;
             atomic_store_explicit(&p->ec, e, memory_order_release); /* readers run beside this store */
+            atomic_fetch_add_explicit(&db->parts_gen, 1, memory_order_release);
+            db_recompute_max_parts_locked(db);
         }
     }
     if (rc == 0)

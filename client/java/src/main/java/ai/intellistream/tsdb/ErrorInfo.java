@@ -27,6 +27,11 @@ public final class ErrorInfo {
      * destroyed. It will not come back, so a refusal naming it is never retried.
      */
     public static final int WHY_LOST = 18;
+    /**
+     * UNAVAILABLE reason {@code TSDB_WHY_TOO_MANY_PARTS}: a partition reached its per-partition part-count cap.
+     * Definitely not applied; retried like any UNAVAILABLE until merges reduce the partition.
+     */
+    public static final int WHY_TOO_MANY_PARTS = 19;
 
     /**
      * One volume a request was refused for.

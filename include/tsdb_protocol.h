@@ -386,7 +386,10 @@ enum {
      * not come back, so the clients do not retry it (an older client retries it as any UNAVAILABLE until its budget
      * runs out: the reason needs no protocol number) */
     TSDB_WHY_LOST = 18,
-    TSDB_WHY_LAST = 18
+    /* per-partition part-count cap reached (PARTS_TO_THROW_INSERT): merges must reduce the partition before inserts
+     * resume; definitely not applied, retried like any UNAVAILABLE until it clears */
+    TSDB_WHY_TOO_MANY_PARTS = 19,
+    TSDB_WHY_LAST = 19
 };
 enum { TSDB_HEALTH_AVAILABLE = 0, TSDB_HEALTH_DEGRADED = 1, TSDB_HEALTH_UNAVAILABLE = 2 };
 enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE_FOLLOWER = 3 };

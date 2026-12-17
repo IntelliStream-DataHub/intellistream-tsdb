@@ -546,6 +546,8 @@ int ec_swap_commit(eng *db, part **in, part **ec, size_t n)
                 db_parts_insert_locked(db, ec[i]); /* swapnodropcheck only: the check above keeps this away */
             }
         }
+        atomic_fetch_add_explicit(&db->parts_gen, 1, memory_order_release);
+        db_recompute_max_parts_locked(db);
     }
     pthread_mutex_unlock(&db->lock);
     lt_end(db, &lsec);
@@ -839,6 +841,7 @@ int ec_swap_reencode(eng *db, part **in, size_t nin, part *out)
         } else {
             db_parts_insert_locked(db, out);
         }
+        db_recompute_max_parts_locked(db);
         db_stall_clear_locked(db, out->partition);
         pthread_cond_broadcast(&db->merged_cv);
     }
@@ -1192,6 +1195,8 @@ int ec_swap_unsettle_at(eng *db, part **in, part **out, size_t n, uint64_t unset
                 db_parts_insert_locked(db, out[i]);
             }
         }
+        db_recompute_max_parts_locked(db);
+        atomic_fetch_add_explicit(&db->parts_gen, 1, memory_order_release);
         pthread_cond_signal(&db->merge_cv);
     }
     pthread_mutex_unlock(&db->lock);

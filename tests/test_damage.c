@@ -16,6 +16,7 @@
  */
 #define _GNU_SOURCE
 #include "internal.h"
+#include "ecpart.h"
 #include "tsdb.h"
 
 #include <dirent.h>
@@ -3333,6 +3334,191 @@ static void count_partition(void *ctx, const tsdb_part_info *info)
     c->n += info->partition == c->partition;
 }
 
+struct partcap_race_arg {
+    tsdb *db;
+    tsdb_sid s;
+    int64_t ts;
+    int fired;
+};
+
+static void partcap_race_push_vol(void *arg)
+{
+    struct partcap_race_arg *a = arg;
+    if (a->fired)
+        return;
+    a->fired = 1;
+    /* Push volume 1's partition over the cap right between insert_slots's pre-check and write loop. */
+    OK(tsdb_append(a->db, a->s, a->ts, 7.0f));
+    OK(tsdb_flush(a->db));
+}
+
+/* Per-partition non-EC part-count cap (PARTS_TO_THROW_INSERT; docs/tasks/merge-barrier.md):
+ * once a partition reaches the cap, small inserts, large inserts, and non-empty replaces targeting that partition are
+ * refused with TSDB_ERR_UNAVAILABLE before anything is written (WAL, memtable, or parts), while deletes, writes to
+ * other partitions, and merges/optimize keep working; multi-volume batches are all-or-nothing (and once pre-checked,
+ * a concurrent flush on the second volume never produces a partial write + UNAVAILABLE); .ec parts are excluded;
+ * and writes resume as soon as merges/optimize drop the count below the cap. */
+static void test_part_count_cap(const char *scratch)
+{
+    char dir[600], vol[600];
+    snprintf(dir, sizeof dir, "%s/damage-part-cap", scratch);
+    snprintf(vol, sizeof vol, "%s/damage-part-cap-vol", scratch);
+    rm_rf(dir);
+    rm_rf(vol);
+
+    size_t prev_cap = atomic_exchange(&parts_to_throw_insert, 12);
+    tsdb_options o = opts();
+    o.merge_threads = 0;
+    o.wal_max_batch_rows = 64; /* keep large-insert test tiny */
+    tsdb *db = NULL;
+    OK(tsdb_open(dir, &o, &db));
+    uint32_t vidx = 0;
+    OK(tsdb_volume_add(db, vol, &vidx));
+    tsdb_sid s0 = 0, s1 = 0;
+    OK(tsdb_series_create_ex(db, "cap.s0", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &s0));
+    OK(tsdb_series_create_ex(db, "cap.s1", TSDB_FLOAT32, vol, TSDB_SERIES_UNIQUE_TS, &s1));
+
+    /* Create 12 flushed parts in day0's partition of volume 0 (hits cap = 12). */
+    const int64_t day0 = 1704067200000LL; /* 2024-01-01T00:00:00Z */
+    const int64_t day1 = day0 + DAY_MS;
+    const int64_t p0_key = day0 / DAY_MS; /* tsdb_foreach_part reports base partition */
+    for (int i = 0; i < 12; i++) {
+        OK(tsdb_append(db, s0, day0 + i * 1000LL, (float)(i + 1)));
+        OK(tsdb_flush(db));
+    }
+    struct part_count pc0 = {p0_key, 0};
+    OK(tsdb_foreach_part(db, count_partition, &pc0));
+    CHECK(pc0.n == 12);
+
+    /* 1. Small insert (append) into capped partition is refused before writing anything to WAL or memtable. */
+    partcap_clear_last_refused();
+    RC(tsdb_append(db, s0, day0 + 50000LL, 99.0f), TSDB_ERR_UNAVAILABLE);
+    uint32_t ref_vol = 99;
+    CHECK(partcap_take_last_refused(&ref_vol) && ref_vol == 0);
+
+    /* Reopen to prove no WAL record of the refused small insert was written or replayed. */
+    OK(tsdb_close(db));
+    OK(tsdb_open(dir, &o, &db));
+    tsdb_points pts = {0};
+    OK(tsdb_query_points(db, s0, day0, day1, &pts));
+    CHECK(pts.n == 12);
+    tsdb_points_free(&pts);
+
+    /* 2. Large insert (>= wal_max_batch_rows = 64) into capped partition is refused before writing anything. */
+    int64_t lts[80];
+    float lv[80];
+    for (int i = 0; i < 80; i++)
+        lts[i] = day0 + 60000LL + i * 10LL, lv[i] = 77.0f;
+    RC(tsdb_insert_series(db, s0, lts, lv, 80), TSDB_ERR_UNAVAILABLE);
+
+    /* 3. Non-empty replace_range into capped partition is refused before writing tombstones or rows. */
+    int64_t rts = day0 + 2000LL;
+    float rv = 55.0f;
+    tsdb_values rcol = {TSDB_FLOAT32, &rv, NULL};
+    RC(tsdb_replace_range(db, s0, day0, day0 + 5000LL, &rts, &rcol, 1), TSDB_ERR_UNAVAILABLE);
+
+    /* 4. Multi-volume insert spanning uncapped volume 1 + capped volume 0 refuses ALL volumes (nothing written). */
+    tsdb_sid mids[2] = {s1, s0};
+    int64_t mts[2] = {day0 + 1000LL, day0 + 90000LL};
+    float mv[2] = {42.0f, 43.0f};
+    RC(tsdb_insert(db, mids, mts, mv, 2), TSDB_ERR_UNAVAILABLE);
+    OK(tsdb_query_points(db, s1, 0, INT64_MAX, &pts));
+    CHECK(pts.n == 0);
+    tsdb_points_free(&pts);
+
+    /* Verify none of the refused writes changed day0's rows or part count. */
+    OK(tsdb_query_points(db, s0, day0, day1, &pts));
+    CHECK(pts.n == 12);
+    tsdb_points_free(&pts);
+    pc0.n = 0;
+    OK(tsdb_foreach_part(db, count_partition, &pc0));
+    CHECK(pc0.n == 12);
+
+    /* 5. Writes to a different partition (day1) of the SAME volume succeed (hitting the cached cap_rw read path). */
+    OK(tsdb_append(db, s0, day1 + 1000LL, 123.0f));
+    OK(tsdb_flush(db));
+    OK(tsdb_query_points(db, s0, day1, day1 + DAY_MS, &pts));
+    CHECK(pts.n == 1 && pts.values[0] == 123.0f);
+    tsdb_points_free(&pts);
+
+    /* 6. Pure delete (tsdb_delete_range) on the capped partition still passes. */
+    OK(tsdb_delete_range(db, s0, day0, day0 + 1000LL));
+    OK(tsdb_query_points(db, s0, day0, day1, &pts));
+    CHECK(pts.n == 11);
+    tsdb_points_free(&pts);
+
+    /* 7. Optimize merges day0 down below the cap, and inserts immediately resume (fast path restored). */
+    OK(tsdb_optimize(db));
+    OK(tsdb_append(db, s0, day0 + 50000LL, 99.0f));
+    OK(tsdb_insert_series(db, s0, lts, lv, 80));
+    OK(tsdb_replace_range(db, s0, day0 + 1000LL, day0 + 3000LL, &rts, &rcol, 1));
+    OK(tsdb_flush(db));
+    OK(tsdb_query_points(db, s0, day0, day1, &pts));
+    CHECK(pts.n == 11 - 2 + 1 + 80 + 1); /* 11 minus replaced [1000,3000) (2 rows) + rts + 80 large + 1 append */
+    tsdb_points_free(&pts);
+
+    /* 8. Multi-volume pre-check race: if volume 1 reaches the cap between insert_slots's pre-check and its write
+     * loop, the batch completes whole (never partial write + UNAVAILABLE "not applied"). */
+    for (int i = 0; i < 11; i++) {
+        OK(tsdb_append(db, s1, day0 + i * 1000LL, (float)(i + 1)));
+        OK(tsdb_flush(db));
+    }
+    struct partcap_race_arg ra = {db, s1, day0 + 11000LL, 0};
+    partcap_test_after_precheck = partcap_race_push_vol;
+    partcap_test_after_precheck_arg = &ra;
+    tsdb_sid rmids[2] = {s0, s1};
+    int64_t rmts[2] = {day0 + 91000LL, day0 + 92000LL};
+    float rmv[2] = {61.0f, 62.0f};
+    OK(tsdb_insert(db, rmids, rmts, rmv, 2));
+    partcap_test_after_precheck = NULL;
+    partcap_test_after_precheck_arg = NULL;
+    CHECK(ra.fired == 1);
+    OK(tsdb_query_points(db, s0, day0 + 91000LL, day0 + 91001LL, &pts));
+    CHECK(pts.n == 1 && pts.values[0] == 61.0f);
+    tsdb_points_free(&pts);
+    OK(tsdb_query_points(db, s1, day0 + 92000LL, day0 + 92001LL, &pts));
+    CHECK(pts.n == 1 && pts.values[0] == 62.0f);
+    tsdb_points_free(&pts);
+    /* And now that volume 1 is at 12 parts, the next write into volume 1's day0 IS refused. */
+    RC(tsdb_append(db, s1, day0 + 93000LL, 63.0f), TSDB_ERR_UNAVAILABLE);
+    OK(tsdb_close(db));
+
+    /* 9. Settled (.ec) parts do not count towards the cap: mark 1 of 12 parts .ec -> count drops to 11 -> write passes
+     * and max_part_parts drops back below cap. */
+    rm_rf(dir);
+    rm_rf(vol);
+    OK(tsdb_open(dir, &o, &db));
+    OK(tsdb_series_create_ex(db, "cap.ec", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &s0));
+    for (int i = 0; i < 12; i++) {
+        OK(tsdb_append(db, s0, day0 + i * 1000LL, (float)(i + 1)));
+        OK(tsdb_flush(db));
+    }
+    RC(tsdb_append(db, s0, day0 + 50000LL, 99.0f), TSDB_ERR_UNAVAILABLE);
+    eng *e0 = tsdb_test_engine(db, 0);
+    part *p0 = NULL;
+    if (e0) {
+        pthread_mutex_lock(&e0->lock);
+        CHECK(e0->nparts == 12);
+        if (e0->nparts > 0) {
+            p0 = e0->parts[0];
+            part_ref(p0);
+        }
+        pthread_mutex_unlock(&e0->lock);
+    }
+    if (e0 && p0) {
+        OK(eng_test_mark_ec(e0, p0, EC_MARK_EC));
+        part_unref(p0);
+        CHECK(atomic_load(&e0->max_part_parts) == 11);
+        OK(tsdb_append(db, s0, day0 + 50000LL, 99.0f));
+    }
+    OK(tsdb_close(db));
+
+    atomic_store(&parts_to_throw_insert, prev_cap);
+    rm_rf(dir);
+    rm_rf(vol);
+    printf("  per-partition part-count cap refuses small/large/replace/multi-vol before writing, allows deletes & other partitions, excludes .ec, resumes after optimize\n");
+}
+
 /* n3 (rv.c part B). A merge that failed the index check was retried every second, forever: two log lines a second,
  * no count, and since retention runs only when no merge is selected, expired partitions were never dropped. The
  * part is marked now: logged and counted once, left out of merge selection, and the rest goes on. */
@@ -3650,6 +3836,7 @@ int main(int argc, char **argv)
     test_merge_barrier_upper_tomb(base);
     test_merge_barrier_bottom(base);
     test_merge_barrier_bounded(base);
+    test_part_count_cap(base);
     test_follower_steady_creation(base);
     test_wal_torn_before_later(base);
     test_follower_series_rewritten(base);

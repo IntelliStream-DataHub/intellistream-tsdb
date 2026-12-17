@@ -2397,6 +2397,7 @@ fn tsdb_client(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PROTOCOL_VERSION", tc::PROTOCOL_VERSION)?;
     m.add("DEFAULT_COMPRESSION", tc::DEFAULT_COMPRESSION)?;
     m.add("WHY_LOST", tc::WHY_LOST)?;
+    m.add("WHY_TOO_MANY_PARTS", tc::WHY_TOO_MANY_PARTS)?;
     m.add("SERIES_UNIQUE_TS", tc::SERIES_UNIQUE_TS)?;
     m.add("VALUE_TYPES", ValueType::ALL.map(ValueType::name).to_vec())?;
     for (name, s) in [

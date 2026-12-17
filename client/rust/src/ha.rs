@@ -20,6 +20,9 @@ pub const MOVED_HANDOFF: u8 = 1;
 /// UNAVAILABLE reason: settled data of a cluster volume whose holders were declared destroyed (`TSDB_WHY_LOST`). It
 /// will not come back, so a refusal naming it is never retried.
 pub const WHY_LOST: u8 = 18;
+/// UNAVAILABLE reason: a partition hit the per-partition part-count cap (`TSDB_WHY_TOO_MANY_PARTS`). Definitely not
+/// applied; retried like any UNAVAILABLE until merges reduce the partition.
+pub const WHY_TOO_MANY_PARTS: u8 = 19;
 
 /// The time budget of one request's retries, by default (`TSDB_BUDGET_MS`).
 pub const DEFAULT_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(30_000);

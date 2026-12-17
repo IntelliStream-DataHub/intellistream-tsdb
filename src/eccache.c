@@ -2225,8 +2225,11 @@ int ec_test_attach_object(eng *db, part *p, const ec_record *rec)
     e->volume = db->tier_vol;
     pthread_mutex_lock(&db->lock);
     int rc = attach_locked_check(db, p);
-    if (rc == 0)
+    if (rc == 0) {
         atomic_store_explicit(&p->ec, e, memory_order_release); /* readers run beside this store */
+        atomic_fetch_add_explicit(&db->parts_gen, 1, memory_order_release);
+        db_recompute_max_parts_locked(db);
+    }
     pthread_mutex_unlock(&db->lock);
     if (rc)
         ecpart_free(e);

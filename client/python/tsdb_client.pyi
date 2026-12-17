@@ -37,6 +37,8 @@ DEFAULT_COMPRESSION: int
 """The zstd level a new client compresses inserts with (-1)."""
 WHY_LOST: int
 """An UNAVAILABLE entry's reason: settled data of a cluster volume whose holders were declared destroyed. It will not come back, so it is never retried."""
+WHY_TOO_MANY_PARTS: int
+"""An UNAVAILABLE entry's reason: a partition reached the per-partition part-count cap. Definitely not applied; retried like any UNAVAILABLE until merges reduce it."""
 ERR_IO: int
 ERR_NOMEM: int
 ERR_CORRUPT: int

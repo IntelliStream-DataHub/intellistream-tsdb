@@ -4808,6 +4808,102 @@ static void test_tier_full(const char *base)
 }
 #endif
 
+#ifdef TSDB_TEST_HOOKS
+/* Per-partition part-count cap end to end over tsdbd + C client (docs/tasks/merge-barrier.md):
+ * TSDBD_TEST_PARTS_CAP=8 refuses small, packed, large, and replace writes to a partition with 8 parts with
+ * TSDB_ERR_UNAVAILABLE + TSDB_WHY_TOO_MANY_PARTS without writing anything, while deletes and writes to other
+ * partitions succeed; tsdbc_optimize lowers the count and writes resume. */
+static void test_parts_cap(const char *base)
+{
+    char cmd[1200], dbdir[1024];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s'", base, base);
+    if (system(cmd) != 0) {
+        failures++;
+        return;
+    }
+    snprintf(dbdir, sizeof dbdir, "%s/db", base);
+    setenv("TSDBD_TEST_PARTS_CAP", "8", 1);
+    setenv("TSDBD_TEST_NO_MERGES", "1", 1);
+    pid_t srv = start_server_with(dbdir, NULL);
+    unsetenv("TSDBD_TEST_PARTS_CAP");
+    unsetenv("TSDBD_TEST_NO_MERGES");
+
+    tsdbc *c = NULL;
+    OK(tsdbc_connect("127.0.0.1", port, &c));
+    OK(tsdbc_set_retry(c, 0));
+
+    tsdb_sid s = 0;
+    OK(tsdbc_series_create_ex(c, "partcap.s", TSDB_FLOAT32, NULL, TSDB_SERIES_UNIQUE_TS, &s));
+    const int64_t day0 = 1704067200000LL;
+    const int64_t day1 = day0 + 86400000LL;
+    for (int i = 0; i < 8; i++) {
+        int64_t t = day0 + i * 1000LL;
+        float v = (float)(i + 1);
+        OK(tsdbc_insert_series(c, s, &t, &v, 1));
+        OK(tsdbc_flush(c));
+    }
+
+    int64_t t1 = day0 + 50000LL;
+    float v1 = 99.0f;
+    tsdb_unavail u[4];
+    unsigned nu = 0;
+    CHECK(tsdbc_insert_series(c, s, &t1, &v1, 1) == TSDB_ERR_UNAVAILABLE);
+    CHECK(tsdbc_unavailable(c, u, 4, &nu) == 0 && nu >= 1 && u[0].vol == 0 &&
+          u[0].reason == TSDB_WHY_TOO_MANY_PARTS && u[0].retry_after_ms > 0);
+
+    tsdb_values tv = {.type = TSDB_FLOAT32, .values = &v1, .valid = NULL};
+    OK(tsdbc_set_compression(c, 1));
+    CHECK(tsdbc_insert_values(c, &s, &t1, &tv, 1) == TSDB_ERR_UNAVAILABLE);
+    nu = 0;
+    CHECK(tsdbc_unavailable(c, u, 4, &nu) == 0 && nu >= 1 && u[0].vol == 0 && u[0].reason == TSDB_WHY_TOO_MANY_PARTS);
+
+    int64_t tr = day0 + 1500LL;
+    CHECK(tsdbc_replace_range(c, s, day0, day0 + 3000LL, &tr, &tv, 1) == TSDB_ERR_UNAVAILABLE);
+    nu = 0;
+    CHECK(tsdbc_unavailable(c, u, 4, &nu) == 0 && nu >= 1 && u[0].vol == 0 && u[0].reason == TSDB_WHY_TOO_MANY_PARTS);
+
+    /* Large insert (>= 65536 rows) into capped partition 0 is refused before writing anything. */
+    size_t ln = 65600;
+    int64_t *lts = malloc(ln * sizeof *lts);
+    float *lvs = malloc(ln * sizeof *lvs);
+    CHECK(lts && lvs);
+    if (lts && lvs) {
+        for (size_t i = 0; i < ln; i++)
+            lts[i] = day0 + 100000LL + (int64_t)i, lvs[i] = 7.0f;
+        CHECK(tsdbc_insert_series(c, s, lts, lvs, ln) == TSDB_ERR_UNAVAILABLE);
+        nu = 0;
+        CHECK(tsdbc_unavailable(c, u, 4, &nu) == 0 && nu >= 1 && u[0].vol == 0 &&
+              u[0].reason == TSDB_WHY_TOO_MANY_PARTS);
+    }
+    free(lts);
+    free(lvs);
+
+    /* Writes to another partition and deletes on the capped partition still pass. */
+    int64_t t2 = day1 + 1000LL;
+    OK(tsdbc_insert_series(c, s, &t2, &v1, 1));
+    OK(tsdbc_delete_range(c, s, day0, day0 + 1000LL));
+
+    /* Nothing from the refused writes was applied. */
+    tsdb_points pts = {0};
+    OK(tsdbc_query_points(c, s, day0, day1, &pts));
+    CHECK(pts.n == 7);
+    tsdb_points_free(&pts);
+
+    /* Optimize reduces partition 0 below the cap, and inserts resume. */
+    OK(tsdbc_optimize(c));
+    OK(tsdbc_insert_series(c, s, &t1, &v1, 1));
+    OK(tsdbc_query_points(c, s, day0, day1, &pts));
+    CHECK(pts.n == 8);
+    tsdb_points_free(&pts);
+
+    tsdbc_close(c);
+    stop_server(srv);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", base);
+    if (system(cmd) != 0)
+        failures++;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN); /* a check failing on a connection the server closed must not end the run */
@@ -5080,6 +5176,13 @@ int main(int argc, char **argv)
     test_tier_full(dir);
 #else
     printf("  (skipped: requires TSDB_EC and TSDB_TEST_HOOKS)\n");
+#endif
+    printf("per-partition part-count cap (TSDB_WHY_TOO_MANY_PARTS)\n");
+#ifdef TSDB_TEST_HOOKS
+    snprintf(dir, sizeof dir, "%s/tsdbd-partcap-%d", argc > 1 ? argv[1] : "/tmp", (int)getpid());
+    test_parts_cap(dir);
+#else
+    printf("  (skipped: requires TSDB_TEST_HOOKS)\n");
 #endif
     if (failures) {
         printf("FAILED: %d checks\n", failures);

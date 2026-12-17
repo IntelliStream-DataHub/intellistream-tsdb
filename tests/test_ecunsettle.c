@@ -392,10 +392,24 @@ static void case_settled_fast(void)
     CHECK(count_names(dbdir, "settled_", ".part") == 2);
     CHECK(stats_settle(db, 60000) == 0);
     uint64_t g0 = lgen_of(db);
+    uint64_t pg0 = atomic_load(&db->parts_gen);
     uint64_t s0 = atomic_load(&ecunsettle_from_settled);
     uint64_t d0 = atomic_load(&ecunsettle_from_decode);
 
+    /* Unsettle restores 2 .ec parts back to non-EC .part files beside 1 existing .part (total 3 non-EC parts):
+     * verify ec_swap_unsettle_at updates max_part_parts and parts_gen so the part-count cap fires immediately. */
+    size_t prev_cap = atomic_exchange(&parts_to_throw_insert, 3);
+    int64_t cap_ts = T0 + 900000LL;
+    float cap_v = 1.0f;
+    /* eng_check_part_cap refreshes the exact non-EC count (1 < 3) even when total span (2 .ec + 1 .part) is 3. */
+    CHECK(eng_check_part_cap(db, NULL, s, &cap_ts, 1, -1, 0) == 0);
+    CHECK(atomic_load(&db->max_part_parts) == 1);
+
     CHECK(eng_unsettle(db, key) == 0);
+    CHECK(atomic_load(&db->parts_gen) > pg0);
+    CHECK(atomic_load(&db->max_part_parts) >= 3);
+    CHECK(eng_insert_series(db, TSDB_FLOAT32, s, &cap_ts, &cap_v, 1) == TSDB_ERR_UNAVAILABLE);
+    atomic_store(&parts_to_throw_insert, prev_cap);
     CHECK(atomic_load(&ecunsettle_from_settled) == s0 + 2);
     CHECK(atomic_load(&ecunsettle_from_decode) == d0);
     CHECK(!db->lt || lgen_of(db) > g0);

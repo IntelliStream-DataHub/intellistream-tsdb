@@ -120,7 +120,7 @@ pub fn strerror(code: i32) -> &'static str {
         -8 => "stopped",
         -9 => "database is read only",
         -10 => "the volume is owned by another node",
-        -11 => "the volume is unavailable (storage down or recovering); not applied",
+        -11 => "the volume is unavailable (storage down, recovering, or too many parts); not applied",
         -12 => "applied for some volumes only",
         -13 => "below the volume's drop watermark; never applied",
         -16 => "permission denied",
