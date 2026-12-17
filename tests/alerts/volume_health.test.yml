@@ -29,6 +29,8 @@ tests:
         values: '0x4 1x9'
       - series: 'tsdb_cluster_volume_health{job="tsdb",instance="db1",volume="1"}'
         values: '0x14'
+      - series: 'tsdb_cluster_volume_health{job="tsdb",instance="db1",volume="2"}'
+        values: '4x14'
       - series: 'tsdb_cluster_heal_blocked{job="tsdb",instance="db1",volume="0",why="no_candidate"}'
         values: '0x4 1x9'
       - series: 'tsdb_cluster_heal_blocked{job="tsdb",instance="db1",volume="1",why="below_min_isr"}'
@@ -124,7 +126,7 @@ tests:
               volume: "0"
             exp_annotations:
               summary: "tsdb volume 0 has local fault (health=1)"
-              description: "Volume 0 on db1 reported non-OK local health (1=local_fault, 2=domain_fault, 3=damaged). Check disk health, scrub logs, and automatic healing status."
+              description: "Volume 0 on db1 reported non-OK local health (1=local_fault, 2=domain_fault, 3=damaged; 4=recovering is excluded). Check disk health, scrub logs, and automatic healing status."
               runbook: "docs/cluster-operations.md#alert-volume-local-fault"
 
       # TsdbDamageHealBlocked (for: 1m): quiet at 4m and 5m (before for:), fires at 6m for volume 0 only.

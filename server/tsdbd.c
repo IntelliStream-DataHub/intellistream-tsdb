@@ -5514,7 +5514,9 @@ static void crep_held_vol(void *ctx, struct creport_sink *sink)
         }
         case CREP_V_HEALTH: {
             uint8_t h = CL_HEALTH_OK;
-            if (repld_failed(v->number) || vol_diverged(v->number, NULL)) {
+            if (cvol_vol_installing(v->number)) {
+                h = CL_HEALTH_RECOVERING;
+            } else if (repld_failed(v->number) || vol_diverged(v->number, NULL)) {
                 h = CL_HEALTH_LOCAL_FAULT;
             } else {
                 int d = dom_of(v->number);

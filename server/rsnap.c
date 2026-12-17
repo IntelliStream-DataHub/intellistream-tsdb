@@ -596,16 +596,129 @@ static void job_free(struct rjob *j)
 
 /* ---- the receiver */
 
+/* Bounded by repld_prune_links()'s 64-entry slack (far above rebuild_max concurrent snapshot jobs). */
+void rsnap_collect_peers(uint32_t *keep, uint32_t *nkeep, uint32_t keep_cap)
+{
+    pthread_mutex_lock(&S.mu);
+    for (struct rjob *j = S.jobs; j; j = j->next) {
+        if (j->dead || !j->peer)
+            continue;
+        int seen = 0;
+        for (uint32_t i = 0; i < *nkeep; i++)
+            if (keep[i] == j->peer) {
+                seen = 1;
+                break;
+            }
+        if (!seen && *nkeep < keep_cap)
+            keep[(*nkeep)++] = j->peer;
+    }
+    pthread_mutex_unlock(&S.mu);
+}
+
+static void rsnap_need_inner(uint32_t vol, uint32_t node, const struct cluster_vol_rec *rec, uint64_t epoch,
+                             const char *disk_root, int *said_flag, int check_stall)
+{
+    pthread_once(&hooks_once, hooks_read);
+    if (!node || node == G.self)
+        return;
+    unsigned fake = (unsigned)fake_src();
+    uint64_t now = ms_now(), rnd = 0;
+    if (getrandom(&rnd, sizeof rnd, GRND_NONBLOCK) != (ssize_t)sizeof rnd)
+        rnd = now ^ ((uint64_t)G.self << 40) ^ ((uint64_t)getpid() << 16);
+    pthread_mutex_lock(&S.mu);
+    struct rjob *j = job_find(R_DST, vol, 0);
+    struct rvs *v = vs_get(vol);
+    if (j) {
+        if (j->peer != node)
+            dst_abandon(j, "the notice names another source (a new leader)", 1);
+        else if (check_stall && now - j->last_ms >= S.stall_ms && j->state != S_PREP && j->state != S_COMPLETE &&
+                 G.mutant != RM_SNAPNOSTALL)
+            dst_abandon(j, "nothing arrived for 30 s (the stall timer)", 1);
+        else if (j->state == S_ASKED && j->fd < 0 && now - j->last_ms >= RS_ASK_AGAIN_MS) {
+            j->last_ms = now;
+            j->set_version = rec->set_version, j->epoch = epoch;
+            rs_send_req(node, j->vol, j->set_version, j->epoch, j->req);
+        }
+        pthread_mutex_unlock(&S.mu);
+        return;
+    }
+    if (now < v->retry_at || S.stopping) {
+        pthread_mutex_unlock(&S.mu);
+        return;
+    }
+    uint32_t max = rec->rebuild_max ? rec->rebuild_max : 2;
+    if (jobs_alive(R_DST, fake) >= max) { /* rebuild_max: a later notice asks */
+        if (!v->said_wait)
+            say("volume %" PRIu32 ": needs a snapshot and waits: %u snapshots run on this server (rebuild_max)",
+                vol, max);
+        v->said_wait = 1;
+        pthread_mutex_unlock(&S.mu);
+        return;
+    }
+    v->said_wait = 0;
+    if (!(j = calloc(1, sizeof *j))) {
+        pthread_mutex_unlock(&S.mu);
+        return;
+    }
+    if (!v->dst_active) {
+        v->dst_active = 1;
+        v->dst_start_ms = v->dst_progress_ms = now;
+        v->dst_bytes_done = 0;
+        v->dst_bytes_total = 0;
+    }
+    j->role = R_DST, j->state = S_PREP, j->vol = vol, j->peer = node, j->fd = -1;
+    /* random: a source may still serve the request of this member's previous run, whose counter started where ours did */
+    j->req = rnd ^ ++S.seq;
+    if (!j->req)
+        j->req = 1;
+    j->set_version = rec->set_version, j->epoch = epoch;
+    j->margin = snap_pace_margin(rec);
+    j->pace_id = pace_job_begin_ex(PACE_RECV, j->margin, j->margin == PACE_MARGIN_BALANCE);
+    j->start_ms = j->last_ms = j->progress_ms = now;
+    snprintf(j->root, sizeof j->root, "%s", disk_root && disk_root[0] ? disk_root : G.dir);
+    snprintf(j->dir, sizeof j->dir, "%s/v%" PRIu32 ".snap", j->root, vol);
+    j->next = S.jobs;
+    S.jobs = j;
+    task_add(W_PREP, j);
+    pthread_mutex_unlock(&S.mu);
+    if (said_flag) {
+        if (!*said_flag)
+            say("volume %" PRIu32 ": the leader (node %" PRIu32 ") no longer has the records this replica needs: it needs"
+                " a snapshot and asks the leader for one", vol, node);
+        *said_flag = 1;
+    } else {
+        say("volume %" PRIu32 ": refused copy (no driver) asks leader (node %" PRIu32 ") for a snapshot", vol, node);
+    }
+}
+
+void repld_snap_request_refused(const struct cluster_vol_rec *r, const char *disk_root)
+{
+    if (!r || !r->leader || r->leader == G.self)
+        return;
+    if (repld_ensure_links(r) != 0)
+        return;
+    rsnap_need_inner(r->number, r->leader, r, r->epoch, disk_root, NULL, 1);
+}
+
+static int rsnap_rv_in_isr(const struct rvol *rv)
+{
+    for (uint32_t k = 0; k < rv->rec.nisr; k++)
+        if (rv->rec.isr[k] == G.self)
+            return 1;
+    return 0;
+}
+
 void rsnap_rebuild(struct rvol *rv)
 {
     pthread_once(&hooks_once, hooks_read);
-    if (!rv->div_rebuild) { /* TSDB_REPLD_TEST=snapask: asked while <dir>/snapask exists (test only: an access under
-                             * rv->mu, as plantdiverge's) */
+    if (!rv->div_rebuild && !rv->demote_failed) { /* TSDB_REPLD_TEST=snapask: asked while <dir>/snapask exists */
         char hp[sizeof G.dir + 32];
         snprintf(hp, sizeof hp, "%s/snapask", G.dir);
         if (access(hp, F_OK) != 0)
             return;
     }
+    if (rv->demote_failed && !rv->div_rebuild && rsnap_rv_in_isr(rv))
+        return; /* wait until this failed replica is removed from the ISR before replacing its log */
     for (uint32_t k = 0; k < rv->rec.nrep; k++)
         if (rv->rec.rep[k].node == rv->rec.leader && rv->rec.leader != G.self) {
             rsnap_need(rv, (int)k);
@@ -616,75 +729,12 @@ void rsnap_rebuild(struct rvol *rv)
 void rsnap_need(struct rvol *rv, int src)
 {
     pthread_once(&hooks_once, hooks_read);
-    if (src < 0 || (uint32_t)src >= rv->rec.nrep || rv->mode != M_REPLICA || (rv->failed && !rv->div_rebuild))
+    if (src < 0 || (uint32_t)src >= rv->rec.nrep || rv->mode != M_REPLICA ||
+        (rv->failed && !rv->div_rebuild && !rv->demote_failed))
         return;
-    uint32_t node = rv->rec.rep[src].node;
-    if (node == G.self)
-        return;
-    unsigned fake = (unsigned)fake_src();
-    uint64_t now = ms_now(), rnd = 0;
-    if (getrandom(&rnd, sizeof rnd, GRND_NONBLOCK) != (ssize_t)sizeof rnd)
-        rnd = now ^ ((uint64_t)G.self << 40) ^ ((uint64_t)getpid() << 16);
-    pthread_mutex_lock(&S.mu);
-    struct rjob *j = job_find(R_DST, rv->number, 0);
-    struct rvs *v = vs_get(rv->number);
-    if (j) {
-        if (j->peer != node)
-            dst_abandon(j, "the notice names another source (a new leader)", 1);
-        else if (j->state == S_ASKED && j->fd < 0 && now - j->last_ms >= RS_ASK_AGAIN_MS) {
-            j->last_ms = now;
-            j->set_version = rv->rec.set_version, j->epoch = rv->epoch;
-            rs_send_req(node, j->vol, j->set_version, j->epoch, j->req);
-        }
-        pthread_mutex_unlock(&S.mu);
-        return;
-    }
-    if (now < v->retry_at || S.stopping) {
-        pthread_mutex_unlock(&S.mu);
-        return;
-    }
-    uint32_t max = rv->rec.rebuild_max ? rv->rec.rebuild_max : 2;
-    if (jobs_alive(R_DST, fake) >= max) { /* rebuild_max: a later notice asks */
-        if (!v->said_wait)
-            say("volume %" PRIu32 ": needs a snapshot and waits: %u snapshots run on this server (rebuild_max)",
-                rv->number, max);
-        v->said_wait = 1;
-        pthread_mutex_unlock(&S.mu);
-        return;
-    }
-    v->said_wait = 0;
-    if (!(j = calloc(1, sizeof *j))) {
-        pthread_mutex_unlock(&S.mu);
-        return;
-    }
-    /* Start the persistent rebuild episode only once a transfer job actually starts (not while queued behind
-     * rebuild_max or initial retry_at backoff); once started, dst_active survives dst_abandon retries until install
-     * succeeds or the volume leaves M_REPLICA / joins ISR. */
-    if (!v->dst_active) {
-        v->dst_active = 1;
-        v->dst_start_ms = v->dst_progress_ms = now;
-        v->dst_bytes_done = 0;
-        v->dst_bytes_total = 0;
-    }
-    j->role = R_DST, j->state = S_PREP, j->vol = rv->number, j->peer = node, j->fd = -1;
-    /* random: a source may still serve the request of this member's previous run, whose counter started where ours did */
-    j->req = rnd ^ ++S.seq;
-    if (!j->req)
-        j->req = 1;
-    j->set_version = rv->rec.set_version, j->epoch = rv->epoch;
-    j->margin = snap_pace_margin(&rv->rec);
-    j->pace_id = pace_job_begin_ex(PACE_RECV, j->margin, j->margin == PACE_MARGIN_BALANCE);
-    j->start_ms = j->last_ms = j->progress_ms = now;
-    snprintf(j->root, sizeof j->root, "%s", rv->disk_root[0] ? rv->disk_root : G.dir);
-    snprintf(j->dir, sizeof j->dir, "%s/v%" PRIu32 ".snap", j->root, rv->number);
-    j->next = S.jobs;
-    S.jobs = j;
-    task_add(W_PREP, j);
-    pthread_mutex_unlock(&S.mu);
-    if (!rv->snap_said)
-        say("volume %" PRIu32 ": the leader (node %" PRIu32 ") no longer has the records this replica needs: it needs"
-            " a snapshot and asks the leader for one", rv->number, node);
-    rv->snap_said = 1;
+    /* Without a core (failed demote), rv->epoch is stale (the deposed epoch); ask with the metadata record's epoch. */
+    uint64_t ep = rv->core ? rv->epoch : rv->rec.epoch;
+    rsnap_need_inner(rv->number, rv->rec.rep[src].node, &rv->rec, ep, rv->disk_root, &rv->snap_said, 0);
 }
 
 /* the space a snapshot of `total` bytes needs free beside the live volumes (D5, on the disk of v<N>: R13 D14) */
@@ -1640,18 +1690,26 @@ static void install(struct rjob *j)
     struct rvol *rv = vol_find(j->vol);
     if (rv) { /* the driver's view; both are checked again once the driver is stopped (snapinst_run.c) */
         pthread_mutex_lock(&rv->mu);
-        if (rv->core && !rv->stop) {
+        if ((rv->core || rv->demote_failed) && !rv->stop) {
             drv = 1;
-            /* a DIVERGED replica's log is what the copy replaces: any P rebuilds it (out of the ISR since it failed,
-             * so no commit counts on the positions above P it held) */
-            log_end = rv->failed && rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND ? 0 : repl_durable_end(rv->core);
-            if (blind)
-                log_end = 0;
-            fence = rv->st.fence;
-            stale = (m->p <= log_end && G.mutant != RM_SNAPINSTALLSTALE) ||
-                    (fence > m->p_epoch && G.mutant != RM_SNAPNOFENCE);
-            if (!stale && G.mutant != RM_SNAPSETNODEFER)
-                rv->snap = &rs_installing; /* in the hold of the check (review F3): no set change between the two */
+            /* a DIVERGED replica's log, or a failed-demote replica already out of the ISR, is replaced whole
+             * (log_end = 0; snap_install still enforces P >= keep.floor). If a failed-demote replica is still in
+             * the ISR, refuse as stale until the leader removes it. */
+            if (rv->failed && rv->demote_failed && !rv->div_rebuild && !rv->core && rsnap_rv_in_isr(rv)) {
+                stale = 1;
+            } else {
+                log_end = (rv->failed && rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND) ||
+                          (rv->failed && rv->demote_failed && !rv->core)
+                              ? 0
+                              : repl_durable_end(rv->core);
+                if (blind)
+                    log_end = 0;
+                fence = rv->st.fence;
+                stale = (m->p <= log_end && G.mutant != RM_SNAPINSTALLSTALE) ||
+                        (fence > m->p_epoch && G.mutant != RM_SNAPNOFENCE);
+                if (!stale && G.mutant != RM_SNAPSETNODEFER)
+                    rv->snap = &rs_installing; /* in the hold of the check (review F3): no set change between the two */
+            }
         }
         pthread_mutex_unlock(&rv->mu);
     }

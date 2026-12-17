@@ -117,4 +117,8 @@ struct rsnap_progress {
 /* Lock-safe getter (takes S.mu briefly, no I/O). Returns entries written (<= cap). */
 uint32_t rsnap_get_progress(struct rsnap_progress *out, uint32_t cap);
 
+/* R4 follow-up: manager-initiated snapshot request for a refused volume (no open driver) whose record names another
+ * leader and whose REPL on disk is intact (CL_FAULT_CORRUPT_OPEN). Called periodically from cvol's manager thread. */
+void repld_snap_request_refused(const struct cluster_vol_rec *r, const char *disk_root);
+
 #endif

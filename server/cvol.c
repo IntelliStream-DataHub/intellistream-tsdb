@@ -128,6 +128,7 @@ struct mvol {
     char disk_root[PATH_MAX]; /* R13 (D14): disk root directory holding v<N> */
     uint8_t store_id[16];     /* R13 (D14): disk store_id holding v<N> (reported in HBS_VOLUMES) */
     int refused_disk_down;    /* R13 (r13-fault): 1 when MV_REFUSED solely because its disk was non-UP */
+    uint64_t refused_since_ns; /* monotonic ns when open_engine failed with CL_FAULT_CORRUPT_OPEN (R4 follow-up) */
     uint64_t ec_reopen_ns;    /* R10: last monotonic ns of follower EC-attach reopen (rate-limits retries) */
     uint32_t ec_reopen_tries; /* R10: consecutive EC-attach reopen attempts without ec_cluster (caps retry loops) */
     /* E51: 1-hour sliding window of WAL bytes written by this replica. */
@@ -149,6 +150,8 @@ static struct {
     pthread_mutex_t op; /* above mu: the manager holds it per record, cvol_install across its close and its hand-back */
     int inst_closed;    /* under op: cvol_stop ran, no install takes a volume any more */
     int servebeforeopen; /* TSDB_REPLD_MUTANT=snapservebeforeopen */
+    int noenginepath;    /* TSDB_REPLD_MUTANT=noenginepath: refuse cvol_install when no engine is open */
+    int installhbok;     /* TSDB_REPLD_MUTANT=installhbok: report CL_HEALTH_OK instead of RECOVERING during install */
     pthread_mutex_t mu;
     pthread_cond_t cv;
     pthread_t th;
@@ -542,7 +545,9 @@ static void open_engine(const struct cluster_vol_rec *r, struct mvol *m)
     m->opened_once = 1;
     if (rc == 0) {
         m->state = MV_OPEN;
+        m->installed = 0;
         m->fault_reason = CL_FAULT_NONE;
+        m->refused_since_ns = 0;
         m->writer = writer;
         if (m->wal_first_s == 0) {
             uint64_t now_s = mono_sec();
@@ -552,7 +557,9 @@ static void open_engine(const struct cluster_vol_rec *r, struct mvol *m)
         m->wal_last_bytes = 0; /* newly opened engine starts with st_wal_bytes == 0 */
     } else {
         m->state = MV_REFUSED;
+        m->installed = 0;
         m->fault_reason = rc == TSDB_ERR_CORRUPT ? CL_FAULT_CORRUPT_OPEN : CL_FAULT_REFUSED;
+        m->refused_since_ns = rc == TSDB_ERR_CORRUPT ? cvol_mono_ns() : 0;
     }
     pthread_mutex_unlock(&M.mu);
     if (rc == 0) {
@@ -647,19 +654,54 @@ static void sweep_all_disks(void)
     free(di);
 }
 
+static int rec_has_isr(const struct cluster_vol_rec *r, uint32_t id)
+{
+    for (uint32_t k = 0; k < r->nisr; k++)
+        if (r->isr[k] == id)
+            return 1;
+    return 0;
+}
+
+static int refused_eligible_locked(const struct mvol *m, const struct cluster_vol_rec *r)
+{
+    return m && r && !M.writes && m->state == MV_REFUSED && m->fault_reason == CL_FAULT_CORRUPT_OPEN &&
+           m->refused_since_ns != 0 && !m->refused_disk_down && !r->restore_active && r->leader &&
+           r->leader != M.self && !rec_has_isr(r, M.self);
+}
+
 static void *mgr_main(void *arg)
 {
     (void)arg;
     static struct cluster_vol_rec recs[CLUSTER_REPORT_VOLS];
     pthread_mutex_lock(&M.mu);
+    uint64_t last_wal_sample_ns = cvol_mono_ns();
     for (;;) {
         while ((!M.dirty || !M.disks_ready) && !M.stop) {
             if (M.disks_ready && M.synced) {
-                tsdb_cond_timedwait_ms(&M.cv, &M.mu, 10000);
-                if (!M.dirty && !M.stop) {
-                    pthread_mutex_unlock(&M.mu);
-                    sample_wal_rates();
-                    pthread_mutex_lock(&M.mu);
+                int want_refused_poll = 0;
+                if (!M.writes) {
+                    for (uint32_t k = 0; k < M.nvols && !want_refused_poll; k++) {
+                        if (M.vols[k].state != MV_REFUSED || M.vols[k].fault_reason != CL_FAULT_CORRUPT_OPEN ||
+                            !M.vols[k].refused_since_ns || M.vols[k].refused_disk_down)
+                            continue;
+                        for (uint32_t j = 0; j < M.nrecs; j++)
+                            if (M.recs[j].number == M.vols[k].number && refused_eligible_locked(&M.vols[k], &M.recs[j])) {
+                                want_refused_poll = 1;
+                                break;
+                            }
+                    }
+                }
+                tsdb_cond_timedwait_ms(&M.cv, &M.mu, want_refused_poll ? 500 : 10000);
+                if (!M.stop) {
+                    uint64_t now_ns = cvol_mono_ns();
+                    if (now_ns - last_wal_sample_ns >= 10000000000ull) {
+                        last_wal_sample_ns = now_ns;
+                        pthread_mutex_unlock(&M.mu);
+                        sample_wal_rates();
+                        pthread_mutex_lock(&M.mu);
+                    }
+                    if (!M.dirty && want_refused_poll)
+                        M.dirty = 1;
                 }
             } else {
                 pthread_cond_wait(&M.cv, &M.mu);
@@ -733,7 +775,23 @@ static void *mgr_main(void *arg)
                     prepare(r);
             } else if (st == MV_NONE || st == MV_REPREP)
                 prepare(r);
-            else if (st == MV_OPEN && !M.writes) {
+            else if (st == MV_REFUSED && !M.writes) {
+                /* R4 follow-up: a volume refused due to corrupt engine files (CL_FAULT_CORRUPT_OPEN, REPL intact on
+                 * disk, disk UP, already out of the ISR) asks the volume leader for a snapshot after a 2 s reporting
+                 * delay so LOCAL_FAULT is observed first and no driver is needed for cvol_install's no-engine path. */
+                int ask_snap = 0;
+                char droot[PATH_MAX];
+                droot[0] = '\0';
+                pthread_mutex_lock(&M.mu);
+                struct mvol *rm = mv_get(r->number);
+                if (refused_eligible_locked(rm, r) && cvol_mono_ns() - rm->refused_since_ns >= 2000000000ull) {
+                    ask_snap = 1;
+                    snprintf(droot, sizeof droot, "%s", rm->disk_root[0] ? rm->disk_root : M.dir);
+                }
+                pthread_mutex_unlock(&M.mu);
+                if (ask_snap)
+                    repld_snap_request_refused(r, droot);
+            } else if (st == MV_OPEN && !M.writes) {
                 repld_update(r);
 #ifdef TSDB_EC
                 /* R10 (r10-driver): when a replicas volume converts to EC, attach the EC tier cleanly.
@@ -903,10 +961,14 @@ static void on_report(void *arg, struct cluster_report *out)
         int writer = m->writer || (m->state == MV_OPEN && tsdb_cvol_role(M.t, m->number) == CVOL_WRITER);
         int wait_promoting = !M.writes && m->state == MV_WAIT && m->rec_is_leader && m->wait_since_ns &&
                              cvol_mono_ns() - m->wait_since_ns < MV_WAIT_PROMOTING_NS;
+        int recovering = (m->state == MV_INSTALL || m->state == MV_REPREP || (m->state == MV_WAIT && m->installed)) &&
+                         !M.installhbok;
         v->role = (m->state == MV_OPEN && writer) ? CL_ROLE_OWNER
                   : wait_promoting                ? CL_ROLE_PROMOTING
                                                   : CL_ROLE_NONE;
-        v->health = m->state == MV_REFUSED ? CL_HEALTH_LOCAL_FAULT : CL_HEALTH_OK;
+        v->health = m->state == MV_REFUSED ? CL_HEALTH_LOCAL_FAULT
+                    : recovering           ? CL_HEALTH_RECOVERING
+                                           : CL_HEALTH_OK;
         v->fault_reason = m->state == MV_REFUSED ? m->fault_reason : CL_FAULT_NONE;
         v->epoch = m->epoch;
         v->rid = m->rid;
@@ -916,6 +978,8 @@ static void on_report(void *arg, struct cluster_report *out)
     }
     pthread_mutex_unlock(&M.mu);
     for (uint32_t i = 0; i < out->nvols; i++) { /* after M.mu: the driver's locks are never taken under it */
+        if (out->vols[i].health == CL_HEALTH_RECOVERING)
+            continue; /* R4 follow-up: report RECOVERING throughout install/re-prepare, not stale fault or OK */
         if (repld_failed(out->vols[i].volume)) {
             out->vols[i].health = CL_HEALTH_LOCAL_FAULT; /* D13: reported in the next heartbeat (r3e-failover acts) */
             out->vols[i].fault_reason = CL_FAULT_FAILSTOP;
@@ -1090,6 +1154,8 @@ int cvol_start(tsdb *t, const char *dir)
     const char *rmu = getenv("TSDB_REPLD_MUTANT");
     M.divergeisr = rmu && !strcmp(rmu, "divergeisr");
     M.servebeforeopen = rmu && !strcmp(rmu, "snapservebeforeopen");
+    M.noenginepath = rmu && !strcmp(rmu, "noenginepath");
+    M.installhbok = rmu && !strcmp(rmu, "installhbok");
     const char *mu = getenv("TSDB_CVOL_MUTANT");
 
     M.mutant = mu && !strcmp(mu, "noopengen")       ? 1
@@ -1189,6 +1255,11 @@ int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, i
         return CVOL_NOT_TAKEN;
     }
     int was_restoring = (st == MV_RESTORING);
+    if ((M.noenginepath && st != MV_OPEN && !was_restoring) || (st == MV_REFUSED && rec_has_isr(r, M.self))) {
+        pthread_mutex_unlock(&M.mu);
+        pthread_mutex_unlock(&M.op);
+        return CVOL_NOT_TAKEN;
+    }
     memcpy(id.volume_uuid, r->uuid, 16);
     memcpy(id.cluster_uuid, r->cluster, 16);
     id.node = M.self;
@@ -1196,6 +1267,7 @@ int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, i
     id.rid = r->rid ? r->rid : m->rid;
     m->state = MV_INSTALL; /* from here on requests get RECOVERING (cvol_why) and the manager skips the volume */
     pthread_mutex_unlock(&M.mu);
+    cluster_beat_soon();
     if (st == MV_OPEN)
         repld_close_end(v, &log_end); /* the driver stopped (no REPL save, no append after this) and the engine
                                        * closed: no read of the old copy */
@@ -1218,6 +1290,7 @@ int cvol_install(uint32_t v, int (*fn)(void *ctx, const struct snap_ident *id, i
     pthread_cond_signal(&M.cv);
     pthread_mutex_unlock(&M.mu);
     pthread_mutex_unlock(&M.op);
+    cluster_beat_soon();
     return rc;
 }
 
@@ -1303,6 +1376,18 @@ int cvol_vol_reopening(uint32_t v)
     pthread_mutex_lock(&M.mu);
     const struct mvol *m = mv_get(v);
     if (m && (m->state == MV_INSTALL || m->state == MV_REPREP || m->state == MV_WAIT))
+        r = 1;
+    pthread_mutex_unlock(&M.mu);
+    return r;
+}
+
+int cvol_vol_installing(uint32_t v)
+{
+    int r = 0;
+    pthread_mutex_lock(&M.mu);
+    const struct mvol *m = mv_get(v);
+    if (m && !M.installhbok &&
+        (m->state == MV_INSTALL || m->state == MV_REPREP || (m->state == MV_WAIT && m->installed)))
         r = 1;
     pthread_mutex_unlock(&M.mu);
     return r;

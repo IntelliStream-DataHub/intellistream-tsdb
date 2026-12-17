@@ -507,6 +507,20 @@ static void repld_prune_links(void)
         }
         vol_put(vs[i]);
     }
+    if (!oom) {
+        if (keep_cap - nkeep < 64) {
+            uint32_t ncap = keep_cap ? keep_cap * 2 : 64;
+            while (ncap - nkeep < 64)
+                ncap *= 2;
+            uint32_t *nk = realloc(keep, (size_t)ncap * sizeof *nk);
+            if (!nk)
+                oom = 1;
+            else
+                keep = nk, keep_cap = ncap;
+        }
+        if (!oom)
+            rsnap_collect_peers(keep, &nkeep, keep_cap);
+    }
 
     size_t stop_cap = (size_t)nn0 * 3u;
     struct plink **stop_list = (!oom && stop_cap) ? malloc(stop_cap * sizeof *stop_list) : NULL;
@@ -3410,6 +3424,14 @@ static int demote_fn(void *ctx, struct eng **old, struct eng **neu)
  * of across the swap and the core's build (both read the engine: buf_lock is above rv->mu). While it runs rv->core is
  * NULL: op_admit refuses, op_synced and the heartbeat's ISR requests skip it, and the engine is a replica's from the
  * swap on, which calls no jr hook. */
+static int rvol_in_isr(const struct rvol *rv)
+{
+    for (uint32_t k = 0; k < rv->rec.nisr; k++)
+        if (rv->rec.isr[k] == G.self)
+            return 1;
+    return 0;
+}
+
 static void demote(struct rvol *rv)
 {
     struct repl *old = rv->core;
@@ -3444,17 +3466,30 @@ static void demote(struct rvol *rv)
     int rc = tsdb_cvol_replace(G.t, rv->number, demote_fn, &dctx, CVOL_REPLICA);
     struct repl *core = NULL;
     uint64_t log_end = 0;
+#ifdef TSDB_TEST_HOOKS
+    if (rc == 0 && G.fail_demote) {
+        char fp[sizeof G.dir + 32];
+        snprintf(fp, sizeof fp, "%s/faildemote", G.dir);
+        if (unlink(fp) == 0) {
+            say("TEST: volume %" PRIu32 ": forcing demote failure (faildemote)", rv->number);
+            rc = TSDB_ERR_IO;
+        }
+    }
+#endif
     if (rc == 0)
         rc = core_build(rv, false, &log_end, &core);
     pthread_mutex_lock(&rv->mu);
     if (rc != 0) {
-        /* the engine is closed or a replica that no core drives: reported failed (D13), the group acts */
+        /* the engine is closed or a replica that no core drives: reported failed (D13), the group acts;
+         * demote_failed lets vol_main rebuild by snapshot once this replica leaves the ISR */
         say("volume %" PRIu32 ": deposed at epoch %" PRIu64 ", the reopen as a replica failed: %s", rv->number, epoch,
             tsdb_strerror(rc));
+        rv->demote_failed = 1;
         rv->failed = 1;
         return;
     }
     rv->core = core;
+    rv->demote_failed = 0;
     rv->epoch = repl_epoch(core);
     say("volume %" PRIu32 ": deposed at epoch %" PRIu64 "%s: a replica again (log ..%" PRIu64 ", fence %" PRIu64
         ", reopened in %" PRIu64 " ms)", rv->number, epoch, was == M_PROMOTING ? " while promoting" : "", log_end,
@@ -3547,11 +3582,11 @@ static void *vol_main(void *arg)
     while (!rv->stop) {
         drain(rv);
         if (rv->failed) {
-            if (!rv->div_rebuild) {
+            if (!rv->div_rebuild && !rv->demote_failed) {
                 pthread_cond_wait(&rv->cv, &rv->mu);
                 continue;
             }
-            rsnap_rebuild(rv); /* D8: a DIVERGED replica is rebuilt by a snapshot; asked again until installed */
+            rsnap_rebuild(rv); /* D8 / R4 follow-up: DIVERGED or failed-demote replica asks for a snapshot */
             tsdb_cond_timedwait_ms(&rv->cv, &rv->mu, 1000);
             continue;
         }
@@ -3823,6 +3858,7 @@ static void *vol_main(void *arg)
 static int links_up(const struct cluster_vol_rec *r)
 {
     pthread_mutex_lock(&G.mu);
+    int changed = 0;
     if (!G.pl) {
         struct cluster_self cs;
         if (cluster_self(&cs) != 0 || !cs.have_node) {
@@ -3845,8 +3881,8 @@ static int links_up(const struct cluster_vol_rec *r)
          * background snapshots use PL_KIND_SNAP (paced via pace_peerlink_send, or RM_SNAPSAMELINK overrides BULK). */
         peerlink_set_kind_rate(G.pl, PL_KIND_BULK, PL_RATE_UNLIMITED);
         cluster_set_peerlink(G.pl);
+        changed = 1;
     }
-    G.link_gen++;
     for (uint32_t k = 0; k < r->nrep; k++) {
         if (r->rep[k].node == G.self || !r->rep[k].peer[0])
             continue;
@@ -3862,6 +3898,7 @@ static int links_up(const struct cluster_vol_rec *r)
                     plink_set_addr(G.nodes[i].bulk, r->rep[k].peer);
                 if (G.nodes[i].snap)
                     plink_set_addr(G.nodes[i].snap, r->rep[k].peer);
+                changed = 1;
             }
             continue;
         }
@@ -3883,10 +3920,15 @@ static int links_up(const struct cluster_vol_rec *r)
         if (G.snap_dial) /* kind 5 is dialed when a snapshot needs it (rsnap.c); the test dials it at once */
             G.nodes[i].snap = peerlink_dial(G.pl, r->rep[k].node, r->rep[k].peer, PL_KIND_SNAP);
         G.nn++;
+        changed = 1;
     }
+    if (changed)
+        G.link_gen++;
     pthread_mutex_unlock(&G.mu);
     return 0;
 }
+
+int repld_ensure_links(const struct cluster_vol_rec *r) { return links_up(r); }
 #ifdef TSDB_TEST_HOOKS
 /* a leader's settle (src/eccold.c): its MK_COLD marker appended and synced, its commit point not yet come */
 static void cold_marker_crash(struct eng *db, uint64_t pos)
@@ -4139,6 +4181,7 @@ void repld_init(tsdb *t, const char *dir)
     G.drop_bulk = te && strstr(te, "dropbulk");
     G.promote_wait = te && strstr(te, "promotewait");
     G.promote_slow = te && strstr(te, "promoteslow");
+    G.fail_demote = te && strstr(te, "faildemote");
     G.open_slow = te && strstr(te, "openslow");
     G.skip_pos = te && strstr(te, "skippos");
     G.admit_hold = te && strstr(te, "admithold");
@@ -4806,8 +4849,10 @@ int repld_close_end(uint32_t v, uint64_t *log_end)
             __atomic_add_fetch(&G.nfull_isr, -1, __ATOMIC_RELEASE);
         rv->isr_full = 0;
         /* the driver is joined: nothing appends from here on, so this end is the one an install must stay above (a
-         * DIVERGED replica's log is what a rebuild replaces: 0, as in rsnap.c's check before the close) */
-        if (log_end && rv->failed && rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND)
+         * DIVERGED replica's log, or a failed-demote replica already out of the ISR, is replaced whole: 0, while
+         * snap_install still enforces P >= keep.floor from REPL on disk) */
+        if (log_end && rv->failed &&
+            ((rv->div_rebuild && G.mutant != RM_SNAPDIVLOGEND) || (rv->demote_failed && !rvol_in_isr(rv))))
             *log_end = 0;
         else if (log_end && rv->core)
             *log_end = repl_durable_end(rv->core);

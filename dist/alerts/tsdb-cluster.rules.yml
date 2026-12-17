@@ -99,7 +99,7 @@ groups:
           runbook: "docs/cluster-operations.md#alert-volume-diverged"
 
       - alert: TsdbVolumeLocalFault
-        expr: tsdb_cluster_volume_health != 0
+        expr: tsdb_cluster_volume_health >= 1 and tsdb_cluster_volume_health <= 3
         for: 1m
         labels:
           severity: page
@@ -107,8 +107,8 @@ groups:
           summary: "tsdb volume {{ $labels.volume }} has local fault (health={{ $value }})"
           description: >-
             Volume {{ $labels.volume }} on {{ $labels.instance }} reported non-OK local health
-            (1=local_fault, 2=domain_fault, 3=damaged). Check disk health, scrub logs, and
-            automatic healing status.
+            (1=local_fault, 2=domain_fault, 3=damaged; 4=recovering is excluded). Check disk health,
+            scrub logs, and automatic healing status.
           runbook: "docs/cluster-operations.md#alert-volume-local-fault"
 
       - alert: TsdbInsertsRefusedFull

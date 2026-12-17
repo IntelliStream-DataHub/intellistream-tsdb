@@ -9355,11 +9355,14 @@ static void hold_opens(int on)
     }
 }
 
+static int vol_health_in_status(int leader_srv, uint32_t node_id, uint32_t vol);
+
 /* snapcatch: R away for ten flushed segments past repl_retain_s under writes, back: it is sent a snapshot, installs
  * it (closing its open engine), opens again, catches up and joins the ISR; every replica then holds the same rows,
  * nulls included, and no acknowledged write is lost. The install's close is
  * delayed (snapclosedelay) to hold REPLICA_OPEN back meanwhile: the installed copy must not open before the group
- * recorded its generation (mutant snapservebeforeopen). Caught up, R asks again (snapask): a copy whose P is at or
+ * recorded its generation (mutant snapservebeforeopen), and STATUS must report CL_HEALTH_RECOVERING (not OK) while
+ * the install is pending reopen (mutant installhbok). Caught up, R asks again (snapask): a copy whose P is at or
  * below its log end is refused, never installed (mutant snapinstallstale: R's log would go back to P). */
 static void scen_snapcatch(void)
 {
@@ -9390,12 +9393,17 @@ static void scen_snapcatch(void)
     }
     if (!held)
         die("the install came without its close delay");
+    int saw_recovering = 0;
     for (int k = 0; k < 25; k++) { /* 2.5 s with no REPLICA_OPEN: the installed copy waits */
         if (log_count(s.R, "(plant): open as the") != opens)
             die("the replica opened its installed copy before the group recorded its open generation");
+        if (!saw_recovering && vol_health_in_status(0, ids[s.R], 1) == CL_HEALTH_RECOVERING)
+            saw_recovering = 1;
         snap_more(&s, 10, 0, &n[0]);
         usleep(100000);
     }
+    if (!saw_recovering)
+        die("STATUS did not report CL_HEALTH_RECOVERING for the replica during its snapshot install/reopen (installhbok?)");
     hold_opens(0);
     await_isr(0, "plant", 3, 60000, "the replica that installed a snapshot joins the ISR");
     for (int k = 0; k < 5; k++)
@@ -9472,6 +9480,141 @@ static void scen_snapcatch(void)
            " open generation, caught up and joined the ISR; a stale copy was refused before and after the close (STATUS:"
            " last install %.3f s); all three hold the same %" PRIu64
            " rows\n", secs, f, last_s, n[0]);
+}
+
+/* snaprefused (R4 follow-up):
+ *  1. Out-of-ISR guard + no-driver snapshot install: a follower whose FNO is corrupted fails open with TSDB_ERR_CORRUPT
+ *     (MV_REFUSED / CL_FAULT_CORRUPT_OPEN, REPL intact, no driver). While hold_isr_file keeps it in r->isr, it must
+ *     NOT request or install a snapshot; once hold_isr lifts and it leaves the ISR, cvol's manager requests a snapshot
+ *     without a driver (repld_snap_request_refused) and cvol_install installs it via the no-engine path (catches
+ *     TSDB_REPLD_MUTANT=noenginepath).
+ *  2. Failed-demote recovery: leader demotion fails (TSDB_REPLD_TEST=faildemote, leaving rv->core == NULL and
+ *     rv->demote_failed = 1). Once removed from the ISR, the failed driver requests a snapshot with rv->rec.epoch,
+ *     installs it cleanly (not stuck on stale epoch or REPLD_END_UNKNOWN), and rejoins the ISR. */
+static void scen_snaprefused(void)
+{
+    scenario("snaprefused");
+    for (int i = 0; i < 3; i++) {
+        envs[i] = "hold_isr_file=1";
+        penv[i] = "TSDB_REPLD_TEST=faildemote";
+    }
+    init_retain_s = 2;
+    for (int i = 0; i < 3; i++)
+        start(i);
+    init_cluster(0, 600);
+    init_retain_s = 0;
+    node_add(0, 1);
+    node_add(0, 2);
+    unsigned want = 3;
+    await_view(0, p_voters, &want, "three voters");
+    uint32_t vnum = 0;
+    int rc;
+    if ((rc = vol_add(0, "plant", 3, &vnum)) != 0 || vnum != 1)
+        die("snaprefused: volume add plant: %s (num %" PRIu32 ")", cluster_strerror(rc), vnum);
+    for (int i = 0; i < 3; i++)
+        await_open_gen(0, "plant", i, 1, 0);
+    struct meta_volume mv;
+    if (!vol_rec(0, "plant", &mv))
+        die("snaprefused: no record of plant");
+    int L = server_of(mv.leader);
+    int R = (L + 1) % 3;
+    tsdbc *c = client(L);
+    tsdb_sid sid = rep_series(c, rep_names[0], "plant", 30000);
+    int64_t ts = 1000;
+    snap_rows(c, sid, &ts, 100);
+    if ((rc = tsdbc_flush(c)) != 0)
+        die("snaprefused: flush: %s", ers(rc));
+    await_isr(0, "plant", 3, 10000, "snaprefused: initial ISR=3");
+    uint64_t n[REP_NAMES] = {100, 0, 0, 0};
+
+    /* Part 1a: hold ISR shrink, kill R, corrupt both slots of R's v1/FNO (leaving REPL intact), restart R.
+     * While R stays in r->isr, it must report CL_HEALTH_LOCAL_FAULT and NOT ask/install a snapshot. */
+    hold_isr(1);
+    stop(R, SIGKILL);
+    char fpath[PATH_MAX + 80];
+    snprintf(fpath, sizeof fpath, "%s/n%d/v1/FNO", base, R);
+    int fd = open(fpath, O_RDWR | O_CLOEXEC);
+    if (fd < 0 || pwrite(fd, "CORRUPT!", 8, 0) != 8 || pwrite(fd, "CORRUPT!", 8, 4096) != 8 || fsync(fd) != 0)
+        die("snaprefused: corrupt %s: %s", fpath, strerror(errno));
+    close(fd);
+    start(R);
+
+    uint64_t t0 = now_ms();
+    int saw_fault = 0;
+    while (!saw_fault && now_ms() - t0 < 15000) {
+        if (vol_health_in_status(0, ids[R], 1) == CL_HEALTH_LOCAL_FAULT)
+            saw_fault = 1;
+        else
+            usleep(100000);
+    }
+    if (!saw_fault)
+        die("snaprefused: server %d did not report CL_HEALTH_LOCAL_FAULT for corrupt open", R);
+    /* Wait 3 s (> 2 s refused_since_ns delay) while hold_isr keeps R in r->isr: no ask or install may occur. */
+    usleep(3000000);
+    if (log_has(R, "refused copy (no driver) asks leader") || log_has(R, "snapshot installed: P"))
+        die("snaprefused: refused replica on server %d requested/installed a snapshot while still in the ISR", R);
+
+    /* Part 1b: lift hold_isr -> leader shrinks ISR -> R asks via no-driver path, installs, rejoins ISR. */
+    hold_isr(0);
+    snap_rows(c, sid, &ts, 50);
+    n[0] += 50;
+    t0 = now_ms();
+    while (!log_has(R, "snapshot installed: P")) {
+        if (now_ms() - t0 > 30000)
+            die("snaprefused: refused replica on server %d never installed a snapshot via no-engine path (noenginepath?)",
+                R);
+        snap_rows(c, sid, &ts, 10);
+        n[0] += 10;
+        usleep(100000);
+    }
+    if (!log_has(R, "refused copy (no driver) asks leader"))
+        die("snaprefused: server %d did not use the no-driver snapshot requester", R);
+    await_isr(0, "plant", 3, 30000, "snaprefused: rebuilt refused replica joins the ISR");
+
+    /* Part 2: plant faildemote on leader L, transfer leadership to R -> L's demote fails (rv->core == NULL,
+     * rv->demote_failed = 1), L leaves ISR, asks new leader R with rv->rec.epoch, installs snapshot and rejoins ISR. */
+    char fdpath[PATH_MAX + 80];
+    snprintf(fdpath, sizeof fdpath, "%s/n%d/faildemote", base, L);
+    FILE *fdf = fopen(fdpath, "w");
+    if (!fdf || fclose(fdf) != 0)
+        die("snaprefused: create %s: %s", fdpath, strerror(errno));
+    char p0[META_ADDR_MAX], args[PATH_MAX + 256], out[4096];
+    peer_of(0, p0, sizeof p0);
+    snprintf(args, sizeof args, "cluster volume transfer %s 1 %" PRIu32 " --secret-file %s", p0, ids[R], secret_path);
+    if (cli_run(args, NULL, out, sizeof out) != 0)
+        die("snaprefused: volume transfer 1 -> %u: %s", ids[R], out);
+    tsdbc_close(c);
+    c = client(R);
+    t0 = now_ms();
+    while (!log_has(L, "forcing demote failure (faildemote)")) {
+        if (now_ms() - t0 > 20000)
+            die("snaprefused: leader %d did not hit faildemote after transfer to %d", L, R);
+        usleep(50000);
+    }
+    await_isr(0, "plant", 2, 20000, "snaprefused: new leader R promoted and removed failed-demote L from ISR");
+    t0 = now_ms();
+    while (!log_has(R, "reopened as the writer")) {
+        if (now_ms() - t0 > 20000)
+            die("snaprefused: new leader %d never finished promoting to writer", R);
+        usleep(50000);
+    }
+    t0 = now_ms();
+    while (!log_has(L, "snapshot installed: P")) {
+        if (now_ms() - t0 > 30000)
+            die("snaprefused: failed-demote replica on server %d never recovered via snapshot", L);
+        snap_rows(c, sid, &ts, 10);
+        n[0] += 10;
+        usleep(100000);
+    }
+    await_isr(0, "plant", 3, 30000, "snaprefused: failed-demote replica rejoins ISR after snapshot");
+    snap_rows(c, sid, &ts, 20);
+    n[0] += 20;
+    tsdbc_close(c);
+    stop_all();
+    rep_same(n, "snaprefused: after a clean stop");
+    printf("  out-of-ISR guard held, refused corrupt-open replica (no driver) and failed-demote replica both recovered "
+           "via snapshot and rejoined ISR (%" PRIu64 " rows match)\n",
+           n[0]);
 }
 
 static void touch_plant(int i, uint32_t num);
@@ -51659,7 +51802,7 @@ int main(int argc, char **argv)
                {"retired", scen_retired},   {"feed", scen_feed}, {"syncrace", scen_syncrace}, {"power", scen_power}, {"powersnap", scen_powersnap},   {"life", scen_life},
                {"copyback", scen_copyback}, {"voterstale", scen_voterstale}, {"snapmove", scen_snapmove}, {"dirsyncshared", scen_dirsync_shared},
                {"installshared", scen_install_shared}, {"powervote", scen_powervote}, {"pendshared", scen_pend_shared}, {"copyfault", scen_copyfault},
-               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
+               {"volumes", scen_volumes}, {"volrefuse", scen_volrefuse}, {"snapversion", scen_snapversion}, {"links", scen_links}, {"fwdlinks", scen_fwdlinks}, {"replicate", scen_replicate}, {"replindet", scen_replindet}, {"replfail", scen_replfail}, {"failover", scen_failover}, {"failoverhb", scen_failoverhb}, {"failoverkeep", scen_failoverkeep}, {"fencecrash", scen_fencecrash}, {"promotecrash", scen_promotecrash}, {"deposecrash", scen_deposecrash}, {"pause", scen_pause}, {"promoteslow", scen_promoteslow}, {"openread", scen_openread}, {"openreadlead", scen_openreadlead}, {"jointpause", scen_jointpause}, {"loopstall", scen_loopstall}, {"leasestale", scen_leasestale}, {"resign", scen_resign}, {"refused", scen_refused}, {"cut", scen_cut}, {"cuthold", scen_cuthold}, {"deposetail", scen_deposetail}, {"replflip", scen_replflip}, {"replmeta", scen_replmeta}, {"replepoch", scen_replepoch}, {"repldesc", scen_repldesc}, {"drvcheck", scen_drvcheck}, {"replbulk", scen_replbulk}, {"readdepose", scen_readdepose}, {"oneway", scen_oneway}, {"oneway2", scen_oneway2}, {"cutstuck", scen_cutstuck}, {"manystuck", scen_manystuck}, {"noowner", scen_noowner}, {"forcestale", scen_forcestale}, {"isr", scen_isr}, {"topology", scen_topology}, {"copyhold", scen_copyhold}, {"movedself", scen_movedself}, {"route", scen_route}, {"forward", scen_forward}, {"fwdseries", scen_fwdseries}, {"fwdseriesstrict", scen_fwdseries_strict}, {"fwdlease", scen_fwdlease}, {"fwddepose", scen_fwddepose}, {"fwdload", scen_fwdload}, {"fwdqcap", scen_fwdqcap}, {"viabench", scen_viabench}, {"ccstress", scen_ccstress}, {"minisr", scen_minisr}, {"closegone", scen_closegone}, {"writersync", scen_writersync}, {"shipstall", scen_shipstall}, {"keepcap", scen_keepcap}, {"snapxfer", scen_snapxfer}, {"snaplarge", scen_snaplarge}, {"snapnospace", scen_snapnospace}, {"snapbusy", scen_snapbusy}, {"snapsrckill", scen_snapsrckill}, {"snaplost", scen_snaplost}, {"snapstall", scen_snapstall}, {"rejoin", scen_rejoin}, {"rejoinsteady", scen_rejoinsteady}, {"rejoinslow", scen_rejoinslow}, {"tickwall", scen_tickwall}, {"rejoinlate", scen_rejoinlate}, {"keepfloor", scen_keepfloor}, {"reopenhold", scen_reopenhold}, {"backpressure", scen_backpressure}, {"stallstop", scen_stallstop}, {"inboxshared", scen_inboxshared}, {"idleseal", scen_idleseal}, {"chunksrv", scen_chunksrv}, {"ecadd", scen_ecadd}, {"margins", scen_margins}, {"ecbasic", scen_ecbasic}, {"ecopendown", scen_ecopendown}, {"ecslow", scen_ecslow}, {"ec16", scen_ec16}, {"ec8", scen_ec8}, {"ecgc", scen_ecgc}, {"ecdegraded", scen_ecdegraded}, {"unsettle", scen_unsettle}, {"reencode", scen_reencode}, {"redund", scen_redund}, {"copycaught", scen_copycaught}, {"r4stubs", scen_r4stubs}, {"r9stubs", scen_r9stubs}, {"opening", scen_opening}, {"failgasp", scen_failgasp}, {"faultreason", scen_faultreason}, {"addreplica", scen_addreplica}, {"setnext", scen_setnext}, {"addswitch", scen_addswitch}, {"removereplica", scen_removereplica}, {"removeindex", scen_removeindex}, {"removedown", scen_removedown}, {"setstale", scen_setstale}, {"setchurn", scen_setchurn}, {"resetlost", scen_resetlost}, {"volcmd", scen_volcmd}, {"transfer", scen_transfer}, {"transferslow", scen_transferslow}, {"transferlag", scen_transferlag}, {"transferhold", scen_transferhold}, {"transfergrant", scen_transfergrant}, {"transferadmin", scen_transferadmin}, {"transferstale", scen_transferstale}, {"transfermarkers", scen_transfermarkers}, {"transferkill", scen_transferkill}, {"transferraftkill", scen_transferraftkill}, {"transferraftdrain", scen_transferraftdrain}, {"balance", scen_balance}, {"balancetwo", scen_balancetwo}, {"balancecut", scen_balancecut}, {"balancehb", scen_balancehb}, {"snapcatch", scen_snapcatch}, {"snaprefused", scen_snaprefused}, {"snapkill", scen_snapkill}, {"snappower", scen_snappower}, {"snapfence", scen_snapfence}, {"snapdiverged", scen_snapdiverged}, {"addsnap", scen_addsnap}, {"classfailover", scen_classfailover}, {"removesnap", scen_removesnap}, {"move", scen_move}, {"movelag", scen_movelag}, {"moveleader", scen_moveleader}, {"moverep0", scen_moverep0}, {"moveraft", scen_moveraft}, {"movekill", scen_movekill}, {"movecancel", scen_movecancel}, {"moveold", scen_moveold},
                {"ackdurable", scen_ackdurable}, {"writerfail", scen_writerfail}, {"writerfailq", scen_writerfailq}, {"diverged", scen_diverged}, {"writerdepose", scen_writerdepose}, {"lease", scen_lease}, {"hungloop", scen_hungloop},
                {"leasedown", scen_leasedown}, {"leasequorum", scen_leasequorum}, {"hardslot", scen_hardslot},
                {"repcheck", scen_repcheck}, {"rdma", scen_rdma}, {"openfast", scen_openfast},

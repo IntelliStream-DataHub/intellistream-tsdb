@@ -37,6 +37,8 @@ int cvol_disk_reopen(uint32_t v);
 int cvol_disk_reopen_refused(const uint8_t store_id[16]);
 /* 1 while volume v is in MV_INSTALL, MV_REPREP or MV_WAIT (still reopening after cvol_disk_reopen), else 0. */
 int cvol_vol_reopening(uint32_t v);
+/* 1 while volume v is installing a snapshot or waiting for its post-install reopen (CL_HEALTH_RECOVERING), else 0. */
+int cvol_vol_installing(uint32_t v);
 /* The reason (TSDB_WHY_*) a request for cluster volume `v` is refused, for UNAVAILABLE's body: FENCED on a replica
  * (and on a leader whose writes are not switched on), RECOVERING while the volume is not open yet, UNREACHABLE on the
  * leader while it holds no read lease (cluster_lease_valid: no Raft leader's answer extended it). -1: v is no

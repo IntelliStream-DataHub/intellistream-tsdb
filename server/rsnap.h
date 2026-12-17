@@ -45,6 +45,8 @@ void rsnap_quiesce(void);
 /* RM_SNAPSAMELINK (a planted bug: the files on kind 2): 1 when a kind-2 file is a snapshot's (meta at its begin, else
  * (l, file)); always 0 otherwise */
 int rsnap_owns(struct plink *l, uint64_t file, const void *meta, size_t meta_len);
+/* Append peer node IDs of live snapshot jobs (no-driver transfers included) to keep[0..*nkeep) (used by repld_prune_links). */
+void rsnap_collect_peers(uint32_t *keep, uint32_t *nkeep, uint32_t keep_cap);
 
 /* struct rsnap_stats and rsnap_get_stats are in repld.h (tsdbd's STATUS and metrics read them) */
 

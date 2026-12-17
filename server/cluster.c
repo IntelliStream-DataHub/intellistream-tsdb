@@ -4528,6 +4528,15 @@ static void heard_sections(struct heard *h, struct rd *r, uint64_t now)
                 v->rid = get64(&s);
                 v->open_gen = get64(&s);
                 v->open_nonce = get64(&s);
+                if (v->health == CL_HEALTH_RECOVERING) {
+                    /* Preserve any active local-fault timer across snapshot install/reopen so repeated failed
+                     * installs cannot keep resetting fault_s and starving D6 fault escalation. */
+                    for (uint32_t j = 0; j < h->nvols; j++)
+                        if (h->vols[j].v.volume == v->volume && h->vols[j].fault_ns &&
+                            !strcmp(h->vols[j].v.domain, v->domain))
+                            nv[i].fault_ns = h->vols[j].fault_ns;
+                    continue;
+                }
                 if (v->health != CL_HEALTH_LOCAL_FAULT && v->health != CL_HEALTH_DOMAIN_FAULT)
                     continue;
                 /* the timer of a (volume, domain) fault runs from the first report of it and breaks on a report

@@ -1,22 +1,23 @@
 # A received snapshot's install (server/snapinst_run.c, rsnap.c, cvol.c): what r4-xferinst left open
 
-**Open (from the r4-xferinst review, 2026-11-24). Owner: R4 (r4-transfer or a later R4 track).**
+**Code items done (2026-12-17); large-copy install time benchmark remains operational measurement only.**
 
-## A volume with no driver never asks for a snapshot
+## A volume with no driver never asks for a snapshot -- DONE (2026-12-17)
 
-`cvol_install` installs into a volume with no engine (MV_WAIT, MV_REFUSED) as well, with the REPL on disk as `keep`.
-But only a driver asks for a copy (`rsnap_need` and `rsnap_rebuild` take its `rvol`), so that path is taken only by a
-copy that completes after its driver was closed and before the volume opened again (a set change or a reset during the
-transfer). A fresh learner opens an empty engine and asks from it, which is the path with an engine; a volume refused
-at start never asks, and stays refused until an operator acts. No test drives the path with no engine (the review's
-mutant `noenginepath`, which refuses it, passes every scenario). What is needed: a requester without a driver (the
-manager, for a refused volume whose record names a leader), and a scenario that installs into a refused volume.
+Fixed: `cvol`'s manager (`server/cvol.c`) periodically calls `repld_snap_request_refused()` (`server/rsnap.c`) for a
+volume in `MV_REFUSED` due to `CL_FAULT_CORRUPT_OPEN` (intact `REPL` on an UP disk, not restoring, record naming
+another leader, and already removed from `r->isr`) after a 2 s reporting window so `LOCAL_FAULT` is observed first;
+`cvol_install()` re-checks the out-of-ISR guard. `rsnap_collect_peers()` protects active no-driver transfer peers from
+`repld_prune_links()`. Covered by `test_cluster snaprefused` (including the out-of-ISR guard) and mutant `noenginepath`
+in `tests/repld_mutants.sh`.
 
-## A copy whose log end is unknown after the close is refused
+## A copy whose log end is unknown after the close is refused -- DONE (2026-12-17)
 
-The check after the close compares P with the log end the joined driver left (`repld_close_end`). A driver that ended
-with no core (a failed demote) leaves none, and the install is then refused and asked for again. Such a driver does
-not ask again either (a failed replica asks only when DIVERGED), so in practice this ends with the volume's restart.
+Fixed: `demote()` (`server/repld.c`) marks `rv->demote_failed = 1` when reopening as a replica fails after freeing the
+old core. Once the failed replica is removed from the ISR, `vol_main()` calls `rsnap_rebuild()` (using `rv->rec.epoch`
+when `!rv->core`), and `w_install()` / `repld_close_end()` treat the out-of-ISR failed-demote log as replaceable
+(`log_end = 0`, matching DIVERGED rebuilds; `snap_install` still enforces `P >= keep.floor` from `REPL` on disk) so
+the replica recovers cleanly without a restart. Covered by `test_cluster snaprefused` Part 2.
 
 ## A swap that is done but whose cleanup failed counts as failed — Done
 
@@ -25,10 +26,15 @@ subsequent failure removing `v<N>.old` (or syncing that removal) logs a warning 
 `snap.installed` and `"snapshot installed"` reflect the durable swap while `snap_leftovers` cleans up `v<N>.old` on
 prepare. Regression test added in `tests/test_snapshot.c` (`install_verify`).
 
-## The heartbeat says OK during an install
+## The heartbeat says OK during an install -- DONE (2026-12-17)
 
-While MV_INSTALL and MV_REPREP the heartbeat reports the volume OK with its old open generation, a DIVERGED replica
-being rebuilt too. It is out of the ISR, so nothing counts on it, but STATUS and the topology say OK, not RECOVERING.
+Fixed: added `CL_HEALTH_RECOVERING = 4` (`server/cluster.h`, `"recovering"` in `tools/cluster-cli.c`,
+`tsdb_cluster_volume_health` in `server/tsdbd.c`, excluded from `TsdbVolumeLocalFault` in
+`dist/alerts/tsdb-cluster.rules.yml` and documented in `docs/metrics.md` / `docs/cluster-operations.md`).
+`server/cvol.c:on_report()` reports `CL_HEALTH_RECOVERING` while a volume is in `MV_INSTALL`, `MV_REPREP`, or
+post-install `MV_WAIT` (`m->installed`), and `server/cluster.c` preserves any running `fault_ns` timer across
+`CL_HEALTH_RECOVERING`. Covered by `test_cluster snapcatch`, mutant `installhbok`, and
+`tests/alerts/volume_health.test.yml`.
 
 ## The install time of a large copy is not measured
 

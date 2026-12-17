@@ -90,6 +90,7 @@ struct rvol {
     pthread_t th;
     int started, stop, mode, failed, set_changed, floor_clamped;
     int div_rebuild; /* failed as DIVERGED on a replica: rebuilt by a snapshot (rsnap_rebuild on the failed thread) */
+    int demote_failed; /* demote() failed after freeing old core: out-of-ISR replica rebuilds by snapshot */
     struct repl *core;
     struct replfile *rf;
     struct replfile_state st;
@@ -320,6 +321,7 @@ struct repld_g {
     int drop_bulk; /* TSDB_REPLD_TEST=dropbulk (a fault, tests only): the first bulk file received is not staged */
     int promote_wait; /* TSDB_REPLD_TEST=promotewait (tests only): 1 s between the promotion's swap and M_WRITER */
     int promote_slow; /* TSDB_REPLD_TEST=promoteslow (tests only): 5 s before the promotion's swap, a slow reopen, and 1 s in it */
+    int fail_demote;  /* TSDB_REPLD_TEST=faildemote (tests only): force one demote() to fail when <dir>/faildemote exists */
     int open_slow;    /* TSDB_REPLD_TEST=openslow (tests only): 3 s between the engine's open and the manager's MV_OPEN */
     int late_wal; /* TSDB_REPLD_TEST=latewal (tests only): repld_stop leaves its writers in place and waits 2.5 s after
                    * freeing the links, and a stopped driver admits records whatever its lease, so the engine's NOW
@@ -404,5 +406,8 @@ void rec_set(struct rvol *rv, const struct cluster_vol_rec *r);
 void drain(struct rvol *rv);
 /* the volume stops: reported LOCAL_FAULT, quiesced (rv->mu held) */
 void vol_fail(struct rvol *rv, const char *why);
+
+/* Internal helper (repld.c -> rsnap.c): ensure peerlink and peer entry exist for all replicas in `r`. */
+int repld_ensure_links(const struct cluster_vol_rec *r);
 
 #endif

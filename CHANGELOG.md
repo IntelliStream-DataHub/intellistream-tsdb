@@ -8,6 +8,22 @@ disk format and the wire protocol.
 
 ## [Unreleased]
 
+- **Snapshot install follow-ups (`server/cvol.c`, `server/rsnap.c`, `server/repld.c`, `server/cluster.c`, `server/cluster.h`, `tools/cluster-cli.c`, `server/tsdbd.c`, `dist/alerts/tsdb-cluster.rules.yml`):**
+  - **Refused volume no-driver requester:** a replica refused on corrupt engine files (`CL_FAULT_CORRUPT_OPEN` with
+    intact `REPL` on an UP disk, already removed from the volume's ISR) now requests a snapshot from the volume leader
+    via `repld_snap_request_refused()` without needing an open replication driver, installing through `cvol_install`'s
+    no-engine path (which re-verifies the out-of-ISR guard). Covered by `test_cluster snaprefused` and mutant
+    `noenginepath` in `tests/repld_mutants.sh`.
+  - **Failed-demote recovery:** when `demote()` fails after freeing the old core (`demote_failed = 1`), the failed
+    driver waits until removed from the ISR, requests a snapshot using `rv->rec.epoch`, and installs with `log_end = 0`
+    (matching DIVERGED rebuilds; `snap_install` still enforces `P >= keep.floor` from `REPL`) instead of stalling on
+    `REPLD_END_UNKNOWN` or a stale deposed epoch. Covered by `test_cluster snaprefused` Part 2.
+  - **Install heartbeat health (`CL_HEALTH_RECOVERING`):** volumes in `MV_INSTALL`, `MV_REPREP`, or post-install
+    `MV_WAIT` now report `CL_HEALTH_RECOVERING` (`4`, `recovering` in CLI STATUS/topology and
+    `tsdb_cluster_volume_health`) instead of `CL_HEALTH_OK` with stale open generation, while preserving any active
+    `local_fault_s` timer across recovery and excluding `4` from `TsdbVolumeLocalFault`. Covered by `test_cluster
+    snapcatch`, mutant `installhbok`, and `tests/alerts/volume_health.test.yml`.
+
 - **Retention clock (`src/retention.c`, `src/memtable.c`, `src/bkcut.c`, `src/bkstore.c`, `src/snapshot.c`, `server/restore.c`, `tools/bkexport.c`):**
   - **Cluster failover (F4):** a replicated leader with `eng_leader_clock` now emits `MK_NOW` carrying the bound
     `max(floor, raw + RET_CLOCK_FAILOVER_MARGIN_MS)` (2 s on wall clock, never on floor, so rapid failovers never

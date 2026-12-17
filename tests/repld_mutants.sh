@@ -54,7 +54,9 @@
 # install) addsnap; snapclosekeep (a removed replica's snapshot job left, its v1.snap with it) removesnap; after review: snapdropafter (a copy not installed removed by the worker after the volume went back:
 # the prepare's leftovers race it) and snapnofence (a copy below the receiver's fence installed) snapfence;
 # snapnoendafter (P not compared with the stopped driver's log end) snapcatch; snapdivlogend (a DIVERGED rebuild
-# compared with the log it replaces) snapdiverged; snapnoleftovers (no leftovers at prepare) snapkill. A floor below
+# compared with the log it replaces) snapdiverged; snapnoleftovers (no leftovers at prepare) snapkill; noenginepath
+# (cvol_install refuses a refused volume with no engine) snaprefused; installhbok (heartbeat reports OK instead of
+# RECOVERING during an install/reopen) snapcatch. A floor below
 # P cannot be planted: replfile_save refuses a floor lowered, and the core
 # a floor below the log start.
 # Usage: tests/repld_mutants.sh SCRATCH [MUTANT...]
@@ -138,6 +140,8 @@ table=(
     "snapnofence|snapfence|the old leader's copy was installed on a receiver fenced at [0-9]+ above its epoch"
     "snapdivlogend|snapdiverged|the DIVERGED replica whose log reaches the leader's P (was not rebuilt|refused a copy as stale)"
     "snapnoleftovers|snapkill|after the crash at snap-halfswap the receiver (fetched a copy again|still has)|the receiver restarted after its crash joins the ISR"
+    "noenginepath|snaprefused|never installed a snapshot via no-engine path"
+    "installhbok|snapcatch|STATUS did not report CL_HEALTH_RECOVERING"
     "inboxwaitall|inboxshared|the healthy volume vd has [0-9]+ ISR members while va's inbox on n[0-9]+ is full"
     "downnocap|downbudget|downbudget: past repl_retain_down_gb budget, leader still keeps [0-9]+ WAL segments"
     "keepafterout|holdkeep|holdkeep: after META_OUT, leader still keeps [0-9]+ WAL segments"

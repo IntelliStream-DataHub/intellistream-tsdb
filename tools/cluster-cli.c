@@ -849,6 +849,7 @@ static const char *vol_report_health_name(uint8_t h)
            : h == CL_HEALTH_LOCAL_FAULT  ? "local-fault"
            : h == CL_HEALTH_DOMAIN_FAULT ? "domain-fault"
            : h == CL_HEALTH_DAMAGED      ? "damaged"
+           : h == CL_HEALTH_RECOVERING   ? "recovering"
                                          : "unknown";
 }
 

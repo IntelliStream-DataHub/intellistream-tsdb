@@ -159,6 +159,7 @@ enum cluster_vol_health {
     CL_HEALTH_LOCAL_FAULT = 1,
     CL_HEALTH_DOMAIN_FAULT = 2,
     CL_HEALTH_DAMAGED = 3, /* R12 (D7): young part or .ec file damage found by scrub */
+    CL_HEALTH_RECOVERING = 4, /* R4: installing a snapshot or waiting for its post-install reopen */
 };
 /* R9 (D6): why a volume is reported CL_HEALTH_LOCAL_FAULT in HBS_VOLUMES. */
 enum cluster_fault_reason {

@@ -1106,7 +1106,7 @@ Prometheus alert rules ship in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 | `TsdbVolumeUnavailable` | `page` | `tsdb_cluster_volume_unavailable{why!="lost"} == 1` (`1m`) | [Volume unavailable](#alert-volume-unavailable) |
 | `TsdbVolumeLost` | `page` | `why="lost"` or `tsdb_volume_settled_state{state="lost"} == 1` | [Volume lost](#alert-volume-lost) |
 | `TsdbVolumeDiverged` | `page` | `tsdb_cluster_volume_diverged == 1` | [Volume diverged](#alert-volume-diverged) |
-| `TsdbVolumeLocalFault` | `page` | `tsdb_cluster_volume_health != 0` (`1m`) | [Volume local fault](#alert-volume-local-fault) |
+| `TsdbVolumeLocalFault` | `page` | `tsdb_cluster_volume_health >= 1 and <= 3` (`1m`; excludes `0` ok and `4` recovering) | [Volume local fault](#alert-volume-local-fault) |
 | `TsdbInsertsRefusedFull` | `page` | `tsdb_volume_full == 1` | [Young tier filling](#alert-young-tier-filling) |
 | `TsdbNoRoomToRebuild` | `page` | `tsdb_disk_drain_no_space == 1` (`1m`) | [Disk filling](#alert-disk-filling) |
 | `TsdbOutGuardPassed` | `page` | `increase(tsdb_cluster_out_guard_passed_total[1h]) > 0` | [Member down](#alert-member-down) |
@@ -1188,7 +1188,7 @@ Prometheus alert rules ship in `dist/alerts/tsdb-cluster.rules.yml` (see [metric
 
 ### Alert: Volume local fault
 
-- **Rules**: `TsdbVolumeLocalFault` (`page`, `tsdb_cluster_volume_health != 0`), `TsdbDamageHealBlocked` (`page`, automatic heal blocked by `no_candidate` or `below_min_isr`), and `TsdbDamagedReplicaMinIsrHeld` (`page`, damaged replica kept in ISR at `min_isr`).
+- **Rules**: `TsdbVolumeLocalFault` (`page`, `tsdb_cluster_volume_health >= 1 and <= 3`; `4` recovering does not page), `TsdbDamageHealBlocked` (`page`, automatic heal blocked by `no_candidate` or `below_min_isr`), and `TsdbDamagedReplicaMinIsrHeld` (`page`, damaged replica kept in ISR at `min_isr`).
 - **Meaning**: A replica reported `local-fault`, `domain-fault`, or `damaged` (scrub detected young-part or `.ec` index corruption), or automatic damage healing cannot safely replace the replica right now.
 - **First command**: `tsdb cluster status volume V PEER --secret-file /etc/tsdb/cluster.secret`.
 - **Follow**: [Volumes](#volumes) (`<!-- runbook reset-replica -->`), [Two or more down](#two-or-more-down) (`<!-- runbook diverged -->`), or [Dead disk](#dead-disk); restore healthy capacity if healing is blocked by `no_candidate` or `below_min_isr`.
