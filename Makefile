@@ -2454,10 +2454,12 @@ jepsen-run: $(B)/jepsen $(B)/tsdbd $(B)/tsdb $(B)/libcrashfs.so $(B)/liboutagefs
 	        TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --tier $$n --nemesis eio \
 	            --seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so || exit 1; done && \
 	    if [ $$wl = kv ]; then \
-	        echo "== tsdbd --io $$io, workload kv, --wal-sync-ms 10 under power (the periodic sync's loss window; a smoke test: docs/tasks/wal-sync-lane-teeth.md)" && \
+	        echo "== tsdbd --io $$io, workload kv, --wal-sync-ms 10 under power and kill (the periodic sync's loss window)" && \
 	        for seed in $(JEPSEN_SEEDS); do \
 	            TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload kv --wal-sync-ms 10 --nemesis power \
-	                --seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done && \
+	                --seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so && \
+	            TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload kv --wal-sync-ms 10 --nemesis kill \
+	                --seconds $(call jsec,20) --seed $$seed || exit 1; done && \
 	        for nem in $(JEPSEN_TIER_REENCODE); do \
 	            echo "== tsdbd --io $$io, workload kv, --tier 6 --reencode, nemesis $$nem (R10)" && \
 	            re_secs=$(call jsec,30); re_shim=""; \
@@ -2724,7 +2726,13 @@ jepsen-selftest-5:
 	        echo "$$out" | tail -n 20; exit 1; fi; \
 	    JEPSEN_REQUIRE_TIER=$(if $(strip $(JEPSEN_TIER)),1,0) tests/jepsen/mutant-settle.sh $(JEPSEN_DIR)-selftest || { echo "jepsen-selftest: a settle bug went unnoticed"; exit 1; }; \
 	    JEPSEN_REQUIRE_TIER=$(if $(strip $(JEPSEN_TIER)),1,0) JEPSEN_TSDBD=$(B)/tsdbd JEPSEN_TSDB=$(B)/tsdb JEPSEN_BIN=$(B)/jepsen JEPSEN_OUTAGEFS=$(B)/liboutagefs.so tests/jepsen/mutant-tier.sh $(JEPSEN_DIR)-selftest || { echo "jepsen-selftest: an R15 tier mutant went unnoticed"; exit 1; }; \
-	    tests/jepsen/mutant-slowprobe.sh $(JEPSEN_DIR)-selftest || { echo "jepsen-selftest: a domain that reports every probe slow went unnoticed"; exit 1; };
+	    tests/jepsen/mutant-slowprobe.sh $(JEPSEN_DIR)-selftest || { echo "jepsen-selftest: a domain that reports every probe slow went unnoticed"; exit 1; }; \
+	    out=$$(REAL_TSDBD=./$(B)/tsdbd JEPSEN_TSDBD=tests/jepsen/late-walsync-tsdbd.sh ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest \
+	        --workload kv --wal-sync-ms 10 --nemesis power --crashfs $(B)/libcrashfs.so --seconds 15 --seed 1 2>&1); rc=$$?; \
+	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -Eq 'lost: final holds|before cut\): stale'; then echo "jepsen-selftest: 100x-late --wal-sync-ms under power went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi; \
+	    out=$$(REAL_TSDBD=./$(B)/tsdbd JEPSEN_TSDBD=tests/jepsen/late-walsync-tsdbd.sh ./$(B)/jepsen --dir $(JEPSEN_DIR)-selftest \
+	        --workload kv --wal-sync-ms 10 --nemesis kill --seconds 15 --seed 1 2>&1); rc=$$?; \
+	    if [ $$rc -ne 1 ] || ! echo "$$out" | grep -Eq 'lost: final holds|before cut\): stale'; then echo "jepsen-selftest: 100x-late --wal-sync-ms under kill went unnoticed (rc $$rc)"; echo "$$out" | tail -n 20; exit 1; fi;
 
 # jepsen-cluster (tests/jepsen/jepsen_cluster.c, docs/design-cluster.md 13.2): 3-8 tsdbd with a proxy of the harness in
 # front of every peer port, nemeses kill, partition, pause, midcommit (crash points, server/crashpt.h) and power

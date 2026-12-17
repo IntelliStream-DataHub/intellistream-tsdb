@@ -180,8 +180,7 @@ tools/weekly-gate.sh      # the whole weekly gate (every test group under asan/t
                           # tests/test_gate_rules.sh (make test) tests the judging: only an INCONCLUSIVE cell (3) is rerun, a
                           # failed cell, a lane that never started or finished and a SKIPPED cell/step (no mvn, no codec) make
                           # --summary red (--allow-skip accepts skips), reruns are counted; --local runs 2 jobs at once
-                          # (WG_LOCAL_JOBS, CG_LOCAL_JOBS). The `--wal-sync-ms 10` power lane of make jepsen is a smoke
-                          # test only (docs/tasks/wal-sync-lane-teeth.md); tools/release-gates.sh refuses a host with no
+                          # (WG_LOCAL_JOBS, CG_LOCAL_JOBS). tools/release-gates.sh refuses a host with no
                           # ACTIVE InfiniBand/RoCE port (the release set holds rdma-qperr runs)
 make hooks                # once per clone: the commit-msg hook (no session links, sign-off last)
 make integration-tests    # tsdbd + CLI + C/Rust/Python/Java clients end to end, uring and epoll (~2 min, same tools);

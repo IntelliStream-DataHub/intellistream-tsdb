@@ -1,5 +1,12 @@
 # The `--wal-sync-ms 10` lane of `make jepsen` has no teeth, and `kill` is not run with it
 
+**Done (2026-12-17).** `jepsen` now runs `--wal-sync-ms` under both `power` and `kill`, holds back deletes/replaces/large
+inserts for the tail of each nemesis nap (`wal_small_only`) so `mt_flush` does not mask the periodic sync timer before
+cuts, records `<pid> <start_ns> <end_ns>` in `crashfs.c` so `rollback()` duration does not inflate write age before a
+cut, counts in-window losses across both `final[]` and post-cut reads (failing `INCONCLUSIVE` `walsync-coverage` when
+zero in-window writes were lost), and adds the 100x-late `late-walsync-tsdbd.sh` selftest under both `power` and `kill`
+in `jepsen-selftest-5` (plus `--wal-sync-ms 10 --nemesis kill` in `make jepsen-run`).
+
 Found by the review of cov-gates (2026-12-16). `make jepsen-run` runs the kv workload with `--wal-sync-ms 10` under the power
 nemesis (3 seeds per event loop). It passes, but it cannot fail on the property it was added for:
 

@@ -385,18 +385,21 @@ static bool idle_mutant_long;       /* --mutant-longnap: naps of 5 s without wat
 static int hang_problems;           /* power: a server that did not die within PULL_WAIT_S of SIGUSR2 */
 static char markpath[PATH_MAX]; /* eio: crashfs writes the path of the file it failed here */
 static char pullpath[PATH_MAX]; /* power: crashfs appends a line here for each power loss a SIGUSR2 asked for */
-static char cutpath[PATH_MAX];  /* power: crashfs appends "<pid> <mono_ns>" per power loss */
+static char cutpath[PATH_MAX];  /* power: crashfs appends "<pid> <start_ns> <end_ns>" per power loss */
 static char slogpath[PATH_MAX]; /* the stderr of the server's latest start */
 static int wal_sync_ms;         /* --wal-sync-ms N: passed to tsdbd; periodic WAL sync durability window */
+static atomic_bool wal_small_only; /* hold back large writes/deletes/replaces before a cut so mt_flush does not mask periodic sync */
 
 typedef struct power_cut {
     pid_t pid;
-    int64_t cut_ns;  /* monotonic time stamped by crashfs right before _exit(99) (or dead_ns if missing) */
-    int64_t dead_ns; /* monotonic time recorded right after waitpid confirms exit 99 */
+    int64_t start_ns; /* monotonic time when power_loss() began (before rollback) or SIGKILL was sent */
+    int64_t cut_ns;   /* monotonic time stamped right before _exit(99) or SIGKILL (reads completing before this ran on the old server) */
+    int64_t dead_ns;  /* monotonic time recorded right after waitpid confirms exit */
 } power_cut;
 static pthread_mutex_t cut_mu = PTHREAD_MUTEX_INITIALIZER;
 static power_cut *reaped_cuts;
 static size_t nreaped_cuts, cap_reaped_cuts;
+static void record_cut_span(pid_t pid, int64_t start_ns, int64_t cut_ns, int64_t dead_ns);
 static void record_power_death(pid_t pid, int64_t dead_ns);
 
 /* The last lines a file holds (a server's log), to stderr: why it did not come up. */
@@ -1102,7 +1105,7 @@ __attribute__((noreturn)) static void bail(int code)
     exit(code);
 }
 
-static void record_power_death(pid_t pid, int64_t dead_ns)
+static void record_cut_span(pid_t pid, int64_t start_ns, int64_t cut_ns, int64_t dead_ns)
 {
     if (pid <= 0)
         return;
@@ -1122,9 +1125,12 @@ static void record_power_death(pid_t pid, int64_t dead_ns)
         reaped_cuts = na;
         cap_reaped_cuts = ncap;
     }
-    reaped_cuts[nreaped_cuts++] = (power_cut){.pid = pid, .cut_ns = dead_ns, .dead_ns = dead_ns};
+    reaped_cuts[nreaped_cuts++] =
+        (power_cut){.pid = pid, .start_ns = start_ns, .cut_ns = cut_ns, .dead_ns = dead_ns};
     pthread_mutex_unlock(&cut_mu);
 }
+
+static void record_power_death(pid_t pid, int64_t dead_ns) { record_cut_span(pid, dead_ns, dead_ns, dead_ns); }
 
 /* A server armed with a settle step ended with exit 99: that is a power cut only if crashfs rolled back in its
  * destructor, which runs on exit() and not on _exit(): the hook must leave through exit(99). Without the rollback the
@@ -1699,7 +1705,11 @@ static bool kill_and_restart(int sig, bool faulty)
     nem_idle_since(issued); /* the time before the signal is the step's idle time, as the power step's */
     bool died = false;
     if (sig) {
+        int64_t sig_ns = now_ns();
         died = stop_server_st(sig, &st) && WIFSIGNALED(st) && WTERMSIG(st) == sig;
+        int64_t dead_ns = now_ns();
+        if (died && sig == SIGKILL && wal_sync_ms > 0)
+            record_cut_span(old, sig_ns, sig_ns, dead_ns);
         start_server(faulty);
     }
     atomic_fetch_sub(&nem_inprog, 1);
@@ -2311,7 +2321,8 @@ static void *client(void *arg)
         if (outage) /* a client works one volume only: one stuck in a hung volume's calls must not hold back the rest */
             s = (s & ~1) | (int)((intptr_t)arg % 2);
         const uint64_t td = tier_n ? 8 : 0; /* the tier: more deletes and replaces, which a settle must survive */
-        if ((r >> 8) % 100 < 6 + td) { /* a delete or a replace of a key range */
+        bool small_only = wal_sync_ms > 0 && atomic_load_explicit(&wal_small_only, memory_order_relaxed);
+        if (!small_only && (r >> 8) % 100 < 6 + td) { /* a delete or a replace of a key range */
             uint32_t id = atomic_fetch_add(&nwrites, 1);
             if (id >= max_ops) {
                 atomic_store(&ops_cap_hit, true);
@@ -2435,8 +2446,9 @@ static void *client(void *arg)
                 }
             }
         } else if ((r >> 8) % 100 < 60 + td) { /* a write */
-            uint32_t n = (r >> 16) % 100 < (tier_n ? 65 : 85) ? 1 + (uint32_t)((r >> 24) % 20)
-                                                               : 400 + (uint32_t)((r >> 24) % 2600);
+            uint32_t n = (small_only || (r >> 16) % 100 < (tier_n ? 65 : 85))
+                             ? 1 + (uint32_t)((r >> 24) % 20)
+                             : 400 + (uint32_t)((r >> 24) % 2600);
             uint32_t id = atomic_fetch_add(&nwrites, 1);
             if (id >= max_ops) {
                 atomic_store(&ops_cap_hit, true);
@@ -4879,23 +4891,45 @@ static void *nemesis_thread(void *arg)
         bool blind_now = !strncmp(mm, "blindafter:", 11) && now_ns() - nem_t0_ns > (int64_t)atoi(mm + 11) * 1000000000LL;
         useconds_t mnap = !strncmp(mm, "nap:", 4) || !strncmp(mm, "blind:", 6) ? (useconds_t)atoi(strchr(mm, ':') + 1) * 1000 : blind_now ? 1000000 : 0; /* naps that do not watch */
         useconds_t slow = !strncmp(mm, "slow:", 5) ? (useconds_t)atoi(mm + 5) * 1000 : 0; /* a nemesis that works at a fraction of the rate */
-        if (late)
+        useconds_t total_us = mnap ? mnap : idle_mutant_long ? 5000000 : 150000 + (useconds_t)(r % 600000) + slow;
+        bool watch = (((!strcmp(nemesis, "power") && crashfs) || settle_steps || !strcmp(nemesis, "eio")) &&
+                      !idle_mutant && !idle_mutant_long && !mnap) ||
+                     md;
+        if (late) {
             usleep(500000);
-        else
-            nap(mnap ? mnap : idle_mutant_long ? 5000000 : 150000 + (useconds_t)(r % 600000) + slow,
-                (((!strcmp(nemesis, "power") && crashfs) || settle_steps || !strcmp(nemesis, "eio")) && !idle_mutant && !idle_mutant_long && !mnap) ||
-                    md);
-        if (!late && (atomic_load(&stop) || atomic_load(&nem_stop)))
+        } else if (wal_sync_ms > 0 && (!strcmp(nemesis, "power") || !strcmp(nemesis, "kill")) && !mnap &&
+                   !idle_mutant_long) {
+            /* Hold back deletes/replaces/large-inserts for the tail of the nap so mt_flush does not sync the WAL
+             * out from under flusher_main's periodic sync timer right before the cut lands. */
+            useconds_t quiet_us = total_us / 2;
+            if (quiet_us < 200000)
+                quiet_us = total_us > 200000 ? 200000 : total_us;
+            useconds_t first_us = total_us - quiet_us;
+            if (first_us > 0)
+                nap(first_us, watch);
+            atomic_store_explicit(&wal_small_only, true, memory_order_relaxed);
+            if (!atomic_load(&stop) && !atomic_load(&nem_stop))
+                nap(quiet_us, watch);
+        } else {
+            nap(total_us, watch);
+        }
+        if (!late && (atomic_load(&stop) || atomic_load(&nem_stop))) {
+            atomic_store_explicit(&wal_small_only, false, memory_order_relaxed);
             break;
+        }
         if (!late && atomic_load(&nem_quiet)) { /* the quiet tail: no more faults, the last server is left to the clients until stop */
+            atomic_store_explicit(&wal_small_only, false, memory_order_relaxed);
             usleep(5000);
             continue;
         }
-        if (!strcmp(mm, "nothing")) /* wakes, does nothing: no plug, no reaping, no restart */
+        if (!strcmp(mm, "nothing")) { /* wakes, does nothing: no plug, no reaping, no restart */
+            atomic_store_explicit(&wal_small_only, false, memory_order_relaxed);
             continue;
+        }
         pthread_mutex_lock(&server_lock);
         if (!strcmp(nemesis, "kill")) {
             kill_and_restart(strcmp(mm, "killnoeffect") ? SIGKILL : 0, false); /* counted once the old server died of it and a new one listens */
+            atomic_store_explicit(&wal_small_only, false, memory_order_relaxed);
             restarts++;
         } else if (!strcmp(nemesis, "power")) {
             pid_t pid = atomic_load(&server_pid);
@@ -4982,6 +5016,7 @@ static void *nemesis_thread(void *arg)
             }
             int64_t s0 = now_ns();
             start_server(true);
+            atomic_store_explicit(&wal_small_only, false, memory_order_relaxed);
             waited += now_ns() - s0;
             restarts++;
             nem_touch();
@@ -5638,15 +5673,22 @@ static void load_cuts(power_cut **out, size_t *nout)
     *nout = 0;
     struct file_cut {
         pid_t pid;
+        int64_t start_ns;
         int64_t cut_ns;
         bool used;
     } *fc = NULL;
     size_t nfc = 0, fcap = 0;
     FILE *f = fopen(cutpath, "r");
     if (f) {
-        long long t;
-        int pid;
-        while (fscanf(f, "%d %lld", &pid, &t) == 2) {
+        char buf[128];
+        while (fgets(buf, sizeof buf, f)) {
+            int pid = 0;
+            long long t1 = 0, t2 = 0;
+            int k = sscanf(buf, "%d %lld %lld", &pid, &t1, &t2);
+            if (k < 2)
+                continue;
+            if (k == 2)
+                t2 = t1;
             if (nfc == fcap) {
                 size_t ncap = fcap ? fcap * 2 : 64;
                 struct file_cut *na = realloc(fc, ncap * sizeof *na);
@@ -5659,7 +5701,7 @@ static void load_cuts(power_cut **out, size_t *nout)
                 fc = na;
                 fcap = ncap;
             }
-            fc[nfc++] = (struct file_cut){.pid = (pid_t)pid, .cut_ns = (int64_t)t, .used = false};
+            fc[nfc++] = (struct file_cut){.pid = (pid_t)pid, .start_ns = (int64_t)t1, .cut_ns = (int64_t)t2, .used = false};
         }
         fclose(f);
     }
@@ -5681,6 +5723,7 @@ static void load_cuts(power_cut **out, size_t *nout)
         int64_t prev_dead = i > 0 ? a[i - 1].dead_ns : INT64_MIN;
         for (size_t j = 0; j < nfc; j++) {
             if (!fc[j].used && fc[j].pid == a[i].pid && fc[j].cut_ns > prev_dead && fc[j].cut_ns <= a[i].dead_ns) {
+                a[i].start_ns = fc[j].start_ns;
                 a[i].cut_ns = fc[j].cut_ns;
                 fc[j].used = true;
                 break;
@@ -5908,9 +5951,11 @@ static int check(const uint32_t *final)
     cuttable = calloc(nw, sizeof *cuttable);
     may_lose = calloc(nw, sizeof *may_lose);
     cut_at = malloc(nw * sizeof *cut_at);
+    int64_t *start_at = malloc(nw * sizeof *start_at);
     int64_t *dead_at = malloc(nw * sizeof *dead_at);
     for (uint32_t w = 0; w < nw; w++) {
         eff_time[w] = writes[w].st == ST_OK ? writes[w].complete : INT64_MAX;
+        start_at[w] = INT64_MAX;
         cut_at[w] = INT64_MAX;
         dead_at[w] = INT64_MAX;
     }
@@ -5990,12 +6035,15 @@ static int check(const uint32_t *final)
                     hi = mid;
             }
             if (lo < ncuts) {
-                /* Only WAL-buffered ops (small inserts and nulls below WAL_MAX_BATCH_ROWS) may be lost in a power cut;
-                 * deletes, replaces, and large inserts write and fsync parts directly before acknowledging. */
+                /* Only WAL-buffered ops (small inserts and nulls below WAL_MAX_BATCH_ROWS) may be lost in a cut;
+                 * deletes, replaces, and large inserts write and fsync parts directly before acknowledging.
+                 * Compare eff_time against start_ns (before crashfs rollback() or SIGKILL), because disk syncs
+                 * stop when rollback() begins while in-memory WAL writes may still reply until cut_ns. */
                 bool wal_buffered = (writes[w].kind == W_INSERT && writes[w].nkeys < WAL_MAX_BATCH_ROWS) ||
                                     (writes[w].kind == W_NULL && (writes[w].hi - writes[w].lo) < WAL_MAX_BATCH_ROWS);
-                if (wal_buffered && cuts[lo].cut_ns - eff_time[w] <= win_ns) {
+                if (wal_buffered && cuts[lo].start_ns - eff_time[w] <= win_ns) {
                     cuttable[w] = true;
+                    start_at[w] = cuts[lo].start_ns;
                     cut_at[w] = cuts[lo].cut_ns;
                     dead_at[w] = cuts[lo].dead_ns;
                     if (writes[w].st == ST_OK)
@@ -6145,9 +6193,8 @@ static int check(const uint32_t *final)
             }
         }
     }
+    bool *w_lost = wal_sync_ms > 0 ? calloc(nw, sizeof *w_lost) : NULL;
     if (wal_sync_ms > 0) {
-        uint64_t window_lost = 0;
-        double worst_lost_ms = 0;
         for (uint32_t w = 1; final && w < nw; w++) {
             if (writes[w].st != ST_OK || !cuttable[w])
                 continue;
@@ -6162,19 +6209,9 @@ static int check(const uint32_t *final)
                 if (f && f < nw && older_seen(f, w))
                     wlost = true;
             }
-            if (wlost) {
-                window_lost++;
-                double age = (double)(cut_at[w] - writes[w].complete) / 1e6;
-                if (age > worst_lost_ms)
-                    worst_lost_ms = age;
-            }
+            if (wlost)
+                w_lost[w] = true;
         }
-        printf("wal-sync-ms %d (slack %d ms): %zu cuts, %llu durable writes before cuts, %llu in window (%llu lost, oldest %.1f ms before cut)\n",
-               wal_sync_ms, slack_ms, ncuts, (unsigned long long)durable_before_cut,
-               (unsigned long long)window_acked, (unsigned long long)window_lost, worst_lost_ms);
-        if (!strcmp(nemesis, "power") && seconds >= 10 && (ncuts == 0 || durable_before_cut == 0))
-            INCONCLUSIVE("walsync-coverage", "wal-sync-ms %d: %zu power cuts and %llu durable writes before cuts in %.0f s: periodic sync was not tested across a cut\n",
-                         wal_sync_ms, ncuts, (unsigned long long)durable_before_cut, seconds);
     }
     /* 3. atomic visibility: each distinct write seen by a read, checked once */
     uint32_t *distinct = malloc(400 * sizeof *distinct);
@@ -6370,6 +6407,19 @@ static int check(const uint32_t *final)
                                 req_lb = lb[w];
                         }
                     }
+                    /* Record in-window writes observed missing by post-cut reads (later writes may overwrite them
+                     * before final[], so final[] alone undercounts unsynced-interval cuts). Bounded to writes
+                     * within 5 s of the read so long runs stay O(1) per key. */
+                    uint32_t seen_k = q->seen[k - q->lo];
+                    for (size_t j = clo; j-- > 0 && q->invoke - ca[j].complete <= 5000000000LL;) {
+                        uint32_t w = ca[j].w;
+                        if (w_lost[w] || q->invoke <= dead_at[w])
+                            continue;
+                        if (seen_k ? seen_k < nw && writes[seen_k].complete < writes[w].invoke
+                                   : !absent_ok(q->series, k, writes[w].invoke, q->complete) &&
+                                         !salvaged_away(q->series, k, writes[w].invoke, q->complete))
+                            w_lost[w] = true;
+                    }
                 }
             }
             if (req_inv == INT64_MIN)
@@ -6383,7 +6433,7 @@ static int check(const uint32_t *final)
                     for (size_t c = 0; c < ncuts; c++)
                         if (cuts[c].dead_ns >= writes[req_w].invoke) {
                             snprintf(cut_info, sizeof cut_info, " (%.1f ms before cut)",
-                                     (double)(cuts[c].cut_ns - writes[req_w].complete) / 1e6);
+                                     (double)(cuts[c].start_ns - writes[req_w].complete) / 1e6);
                             break;
                         }
                 }
@@ -6394,6 +6444,29 @@ static int check(const uint32_t *final)
                           "write to it not yet in effect (check 5): stale\n", i, seen, q->series, k);
         }
     }
+    if (wal_sync_ms > 0) {
+        uint64_t window_lost = 0;
+        double worst_lost_ms = 0;
+        for (uint32_t w = 1; w < nw; w++) {
+            if (!w_lost[w])
+                continue;
+            window_lost++;
+            double age = (double)(start_at[w] - writes[w].complete) / 1e6;
+            if (age > worst_lost_ms)
+                worst_lost_ms = age;
+        }
+        printf("wal-sync-ms %d (slack %d ms): %zu cuts, %llu durable writes before cuts, %llu in window (%llu lost, oldest %.1f ms before cut)\n",
+               wal_sync_ms, slack_ms, ncuts, (unsigned long long)durable_before_cut,
+               (unsigned long long)window_acked, (unsigned long long)window_lost, worst_lost_ms);
+        if ((!strcmp(nemesis, "power") || !strcmp(nemesis, "kill")) && seconds >= 10 &&
+            (ncuts == 0 || durable_before_cut == 0 || window_lost == 0))
+            INCONCLUSIVE("walsync-coverage",
+                         "wal-sync-ms %d: %zu cuts, %llu durable writes before cuts, %llu in-window writes lost in %.0f s: "
+                         "periodic sync was not tested across an unsynced interval\n",
+                         wal_sync_ms, ncuts, (unsigned long long)durable_before_cut,
+                         (unsigned long long)window_lost, seconds);
+    }
+    free(w_lost);
     free(acks);
     free(fill);
     free(cnt);
@@ -6414,6 +6487,7 @@ static int check(const uint32_t *final)
     free(seen_after_cut);
     free(eff_time);
     free(cuts);
+    free(start_at);
     free(dead_at);
     free(cuttable);
     cuttable = NULL;
@@ -7794,12 +7868,14 @@ int main(int argc, char **argv)
                       (tier_nem && (tier_legacy || classes)) || (tier_reencode && (!tier_n || tier_nem));
     if (!dir || (shim && !outage && !tier_nem && !crashfs) || (need_outagefs && !outagefs_lib) ||
         (outage && (classes || auth)) || ((md || rot) && classes) || bad_tier_n || (settle_steps && !tier_n) ||
-        wal_sync_ms < 0 || (wal_sync_ms > 0 && (classes || (strcmp(nemesis, "power") && strcmp(nemesis, "none"))))) {
+        wal_sync_ms < 0 ||
+        (wal_sync_ms > 0 &&
+         (classes || (strcmp(nemesis, "power") && strcmp(nemesis, "kill") && strcmp(nemesis, "none"))))) {
         fprintf(stderr, "usage: jepsen --dir DIR [--nemesis kill|power|pause|eio|misdirect|rot|outage|settle-steps|\n"
                         "                                   store-eio|store-stuck|store-lost|salvage|fill|single-copy|none]\n"
                         "              [--seconds S] [--clients N] [--seed N] [--crashfs build/libcrashfs.so]\n"
                         "              [--workload kv|classes] [--verify-checksums]   (misdirect and rot: workload kv)\n"
-                        "              [--wal-sync-ms MS]   (periodic WAL sync: workload kv under power or none)\n"
+                        "              [--wal-sync-ms MS]   (periodic WAL sync: workload kv under power, kill or none)\n"
                         "              [--auth] [--feed] [--tier N] [--reencode]   (N stores, >= 3 or 1 for single-copy; not with outage,\n"
                         "              misdirect, rot or --verify-checksums; settle-steps and --reencode need --tier)\n"
                         "              [--outagefs build/liboutagefs.so]   (required for outage, store-eio, store-stuck, fill)\n");

@@ -108,10 +108,12 @@ jepsen-run|--seconds $(call jsec,30) --seed $$seed --crashfs $(B)/libcrashfs.so 
 jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload $$wl --tier $$n --nemesis eio
 jepsen-run|--seconds $(call jsec,20) --crashfs $(B)/libcrashfs.so || exit 1; done &&
 jepsen-run|if [ $$wl = kv ]; then
-jepsen-run|echo "== tsdbd --io $$io, workload kv, --wal-sync-ms 10 under power (the periodic sync's loss window; a smoke test: docs/tasks/wal-sync-lane-teeth.md)" &&
+jepsen-run|echo "== tsdbd --io $$io, workload kv, --wal-sync-ms 10 under power and kill (the periodic sync's loss window)" &&
 jepsen-run|for seed in $(JEPSEN_SEEDS); do
 jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload kv --wal-sync-ms 10 --nemesis power
-jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so || exit 1; done &&
+jepsen-run|--seconds $(call jsec,20) --seed $$seed --crashfs $(B)/libcrashfs.so &&
+jepsen-run|TSDBD_IO=$$io $(JR) ./$(B)/jepsen --dir $(JEPSEN_DIR) --workload kv --wal-sync-ms 10 --nemesis kill
+jepsen-run|--seconds $(call jsec,20) --seed $$seed || exit 1; done &&
 jepsen-run|for nem in $(JEPSEN_TIER_REENCODE); do
 jepsen-run|echo "== tsdbd --io $$io, workload kv, --tier 6 --reencode, nemesis $$nem (R10)" &&
 jepsen-run|re_secs=$(call jsec,30); re_shim="";

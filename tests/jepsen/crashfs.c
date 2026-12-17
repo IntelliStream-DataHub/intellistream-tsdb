@@ -1701,8 +1701,32 @@ static void rollback(void)
 }
 
 /* Async-signal-safe: raw syscalls, manual ASCII formatting, atomic once-guard so both on_bus() and power_loss() can
- * call it right before power_cut_exit() without risking duplicate lines or calling snprintf() from a signal handler. */
+ * call it right before power_cut_exit() without risking duplicate lines or calling snprintf() from a signal handler.
+ * Format: "<pid> <start_ns> <end_ns>\n" where start_ns is stamped before rollback() (when disk syncs stop) and
+ * end_ns is stamped right before power_cut_exit() (when in-memory writes stop). */
 static volatile int cut_logged;
+static int64_t cut_start_ns;
+
+static void append_i64(char *line, int *n, int64_t v)
+{
+    char digits[24];
+    int nd = 0;
+    if (v < 0) {
+        line[(*n)++] = '-';
+        uint64_t u = (uint64_t)(-(v + 1)) + 1ULL;
+        do
+            digits[nd++] = (char)('0' + (int)(u % 10));
+        while ((u /= 10) > 0);
+    } else {
+        uint64_t u = (uint64_t)v;
+        do
+            digits[nd++] = (char)('0' + (int)(u % 10));
+        while ((u /= 10) > 0);
+    }
+    while (nd > 0)
+        line[(*n)++] = digits[--nd];
+}
+
 static void log_cut_time(void)
 {
     if (!cut_file[0] || __atomic_exchange_n(&cut_logged, 1, __ATOMIC_ACQ_REL))
@@ -1713,32 +1737,20 @@ static void log_cut_time(void)
         errno = saved;
         return;
     }
-    int64_t cut_ns = (int64_t)cut_ts.tv_sec * 1000000000LL + cut_ts.tv_nsec;
-    char line[64], digits[24];
-    int n = 0, nd = 0;
+    int64_t end_ns = (int64_t)cut_ts.tv_sec * 1000000000LL + cut_ts.tv_nsec;
+    int64_t start_ns = __atomic_load_n(&cut_start_ns, __ATOMIC_ACQUIRE);
+    if (start_ns == 0 || start_ns > end_ns)
+        start_ns = end_ns;
+    char line[96];
+    int n = 0;
     long pid = (long)getpid();
     if (pid < 0)
         pid = 0;
-    do
-        digits[nd++] = (char)('0' + pid % 10);
-    while ((pid /= 10) > 0);
-    while (nd > 0)
-        line[n++] = digits[--nd];
+    append_i64(line, &n, (int64_t)pid);
     line[n++] = ' ';
-    if (cut_ns < 0) {
-        line[n++] = '-';
-        uint64_t u = (uint64_t)(-(cut_ns + 1)) + 1ULL;
-        do
-            digits[nd++] = (char)('0' + (int)(u % 10));
-        while ((u /= 10) > 0);
-    } else {
-        uint64_t u = (uint64_t)cut_ns;
-        do
-            digits[nd++] = (char)('0' + (int)(u % 10));
-        while ((u /= 10) > 0);
-    }
-    while (nd > 0)
-        line[n++] = digits[--nd];
+    append_i64(line, &n, start_ns);
+    line[n++] = ' ';
+    append_i64(line, &n, end_ns);
     line[n++] = '\n';
     int cfd = (int)syscall(SYS_openat, AT_FDCWD, cut_file, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (cfd >= 0) {
@@ -1774,7 +1786,12 @@ static void on_bus(int sig)
 
 __attribute__((noreturn)) static void power_loss(void)
 {
-    power_losing = 1;
+    struct timespec start_ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &start_ts) == 0) {
+        int64_t t = (int64_t)start_ts.tv_sec * 1000000000LL + start_ts.tv_nsec;
+        __atomic_store_n(&cut_start_ns, t ? t : 1, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&power_losing, 1, __ATOMIC_RELEASE);
     rollback();
     char msg[200];
     /* "requested by SIGUSR2": the harness (tests/jepsen/jepsen.c) pulled the plug; without it the loss was drawn by the
