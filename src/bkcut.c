@@ -958,6 +958,15 @@ static int bk_cut_attempt(eng *db, int pfd, const char *parent, const char *tmp_
     if (rsb && (rc = write_buf_file(&c, "RSTATE", rsb, rsl, BK_FILE_RSTATE)) != 0)
         goto out;
 
+    {
+        uint8_t clk_buf[2 * RET_CLOCK_PAGE];
+        bool have_clk = false;
+        if ((rc = ret_clock_encode_snapshot(db, clk_buf, &have_clk)) != 0)
+            goto out;
+        if (have_clk && (rc = write_buf_file(&c, "CLOCK", clk_buf, sizeof clk_buf, BK_FILE_CLOCK)) != 0)
+            goto out;
+    }
+
     if (db->ppos) {
         const char **ptrs = malloc((nparts ? nparts : 1) * sizeof *ptrs);
         if (!ptrs) {
@@ -1261,6 +1270,8 @@ static bool bk_kind_name_ok(uint8_t kind, const char *name)
         return !strcmp(name, "RSTATE");
     case BK_FILE_PPOS:
         return !strcmp(name, "PPOS");
+    case BK_FILE_CLOCK:
+        return !strcmp(name, "CLOCK");
     default:
         return false;
     }

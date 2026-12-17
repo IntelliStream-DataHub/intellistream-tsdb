@@ -27,6 +27,9 @@
  */
 #define _GNU_SOURCE
 #include "internal.h"
+#include "bkcut.h"
+#include "snapshot.h"
+#include "replica.h"
 
 #include "require.h"
 #include "watchdog.h"
@@ -408,6 +411,23 @@ static void child(const char *kind, const char *dir, const char *ack)
             exit(4);
         goto power;
     }
+    if (strcmp(kind, "instpower") == 0) {
+        char snap[PATH_MAX + 32];
+        snprintf(snap, sizeof snap, "%s/v0.snap", dir);
+        struct snap_ident id;
+        memset(&id, 0, sizeof id);
+        memset(id.cluster_uuid, 0x33, sizeof id.cluster_uuid);
+        memset(id.volume_uuid, 0x44, sizeof id.volume_uuid);
+        id.node = 1;
+        id.incarnation = 1;
+        id.rid = 1;
+        if (snap_install_ex(dir, 0, snap, &id, NULL, T2, CLK_F_LOG | CLK_F_TEST) != 0)
+            exit(9);
+        FILE *f = fopen(ack, "w");
+        if (f)
+            fclose(f);
+        exit(0);
+    }
     if (strcmp(kind, "reopen") == 0) { /* opened at RETCLOCK_NOW (the open's own tick ran), killed without a close */
         atomic_store(&g_now, getenv("RETCLOCK_NOW") ? strtoll(getenv("RETCLOCK_NOW"), NULL, 10) : T2);
         if (open_db(dir, false, &db) != 0)
@@ -734,14 +754,312 @@ static void test_lines(void)
     printf("  a follower takes the writer's now; a test clock and the wall clock keep to their own time lines\n");
 }
 
+/* RO/follower opens after a writer reopened with the clock stepped back (< lead) and crashed without closing:
+ * the open's tick wrote v = (W - 3s) + 10s = W + 7s with CLK_F_LEAD, so v - lead = W - 3s < W, which would resurrect
+ * row 6 (at 96.5d) without the slot's exact field (CLK_F_EXACT). Mutant: noexact. */
+static void test_ro_exact(void)
+{
+    char dir[PATH_MAX + 32], ack[PATH_MAX + 32], now_s[32];
+    fresh("roexact", dir, sizeof dir);
+    snprintf(ack, sizeof ack, "%s/retclock-roexact.ack", S);
+    const int64_t W = 101 * DAY + DAY / 2 + 1000; /* cutoff 96.5d + 1s: hides row 6 (96.5d), 3 rows visible */
+    tsdb *db, *ro, *f;
+    atomic_store(&g_now, T1);
+    CHECK(open_db(dir, false, &db) == 0);
+    CHECK(fill(db) == 0);
+    atomic_store(&g_now, W);
+    CHECK(visible(db) == 3);
+    CHECK(tsdb_close(db) == 0);
+    CHECK(clock_file(dir) == W);
+
+    /* Reopen writer in a child with clock stepped back 3 s (cutoff at W - 3s would be 96.5d - 2s -> 4 rows visible),
+     * then crash (_exit) without closing. The open's tick wrote v = W + 7000 with CLK_F_LEAD and exact = W. */
+    snprintf(now_s, sizeof now_s, "%" PRId64, W - 3000);
+    setenv("RETCLOCK_NOW", now_s, 1);
+    CHECK(run_child("reopen", dir, ack, false, 0, 0) == 0);
+    unsetenv("RETCLOCK_NOW");
+    CHECK(clock_file(dir) == W + 7000);
+
+    /* Open read-only and follower after the writer crashed while CLOCK carries CLK_F_LEAD with v - lead = W - 3000 < exact = W. */
+    atomic_store(&g_now, T0);
+    CHECK(open_db(dir, true, &ro) == 0);
+    CHECK(visible(ro) == 3 && "read-only open takes max(exact, floor - lead), keeping hidden rows hidden");
+    CHECK(tsdb_close(ro) == 0);
+    g_follow = true;
+    CHECK(open_db(dir, true, &f) == 0);
+    g_follow = false;
+    CHECK(visible(f) == 3 && "follower takes max(exact, floor - lead), keeping hidden rows hidden");
+    CHECK(tsdb_close(f) == 0);
+
+    atomic_store(&g_now, T1);
+    printf("  read-only and follower opens keep exact floor across clock step-back and crash with CLK_F_LEAD\n");
+}
+
+static int stub_jr_admit(void *ctx, eng *db, uint64_t fno, uint32_t span)
+{
+    (void)ctx, (void)db, (void)fno, (void)span;
+    return 0;
+}
+static const struct jr_ops stub_jr = {.admit = stub_jr_admit};
+
+/* Cluster failover (F4):
+ * 1. A leader with eng_leader_clock emits MK_NOW carrying bound = max(floor, raw + margin) and clamps eng_now_ms to
+ *    last committed MK_NOW (mutant: nofailoverclamp).
+ * 2. Rapid failovers at a fixed clock do not accumulate margin on top of floor (mutant: failoverdrift), and a promoted
+ *    replica opening its CLK_F_LOG CLOCK on a slower host keeps rows hidden before failover hidden. */
+static void test_failover(void)
+{
+    /* Part 1: leader clamps eng_now_ms to committed MK_NOW bound until a newer MK_NOW commits. */
+    char dir[PATH_MAX + 32];
+    fresh("f4lead", dir, sizeof dir);
+    const int64_t W0 = 101 * DAY + DAY / 2 - 5000; /* 5 s before row 6 (96.5d) expires */
+    atomic_store(&g_now, T1);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.clock_ms = test_clock;
+    o.merge_threads = 0;
+    o.flush_interval_ms = 20;
+    eng *ld = NULL;
+    CHECK(eng_open(dir, &o, &ld) == 0);
+    uint32_t sid = 0;
+    CHECK(eng_series(ld, "s", TSDB_FLOAT32, &sid) == 0);
+    int64_t ts[10];
+    float v[10];
+    for (int i = 0; i < 10; i++)
+        ts[i] = (90 + i) * DAY + DAY / 2, v[i] = (float)i;
+    CHECK(eng_insert_series(ld, TSDB_FLOAT32, sid, ts, v, 10) == 0);
+    CHECK(eng_set_retention(ld, sid, 5 * DAY) == 0);
+    CHECK(eng_flush(ld) == 0);
+    CHECK(eng_close(ld) == 0);
+    {
+        char mp[PATH_MAX + 64];
+        snprintf(mp, sizeof mp, "%s/META", dir);
+        int mfd = open(mp, O_RDWR | O_APPEND | O_CLOEXEC);
+        CHECK(mfd >= 0 && write(mfd, "requires=replica\n", 17) == 17);
+        if (mfd >= 0)
+            close(mfd);
+    }
+    atomic_store(&g_now, W0);
+    CHECK(eng_open(dir, &o, &ld) == 0);
+    uint64_t dur0 = eng_wal_durable_fno(ld);
+    CHECK(eng_leader_attach(ld, &stub_jr) == 0);
+    eng_leader_commit(ld, dur0);
+    eng_leader_clock(ld, 60000, 0); /* 60 s: only the initial MK_NOW fires on its own */
+    for (int i = 0; i < 5000 && eng_wal_durable_fno(ld) == dur0; i++)
+        usleep(1000);
+    uint64_t dur1 = eng_wal_durable_fno(ld);
+    CHECK(dur1 > dur0 && "leader appended initial MK_NOW");
+    eng_leader_commit(ld, dur1);
+
+    /* Clock jumps +6 s (past 101.5d by 1 s) while no new MK_NOW has committed: must clamp at W0 + margin. */
+    atomic_store(&g_now, W0 + 6000);
+    int64_t clamped = eng_now_ms(ld);
+    CHECK(clamped <= W0 + RET_CLOCK_FAILOVER_MARGIN_MS && "leader clamps now to committed MK_NOW bound");
+
+    /* Once a new MK_NOW commits, now advances to W0 + 6000. */
+    CHECK(leader_now_marker(ld) == 0);
+    eng_leader_commit(ld, eng_wal_durable_fno(ld));
+    CHECK(eng_now_ms(ld) == W0 + 6000 && "leader now advances once newer MK_NOW commits");
+
+    /* Part 2: rapid failovers at fixed clock W_fix do not drift MK_NOW past W_fix + margin (catches failoverdrift). */
+    const int64_t W_fix = W0 + 6000;
+    int64_t mval = eng_now_ms_for_marker(ld);
+    for (int round = 0; round < 5; round++) {
+        /* Simulate replica applying MK_NOW(mval), promoting to leader at fixed clock W_fix, and emitting next MK_NOW. */
+        eng_leader_depose(ld);
+        CHECK(eng_close(ld) == 0);
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        CHECK(dfd >= 0 && ret_clock_write_at(dfd, mval, CLK_F_LOG | CLK_F_TEST, true) == 0);
+        if (dfd >= 0)
+            close(dfd);
+        atomic_store(&g_now, W_fix);
+        CHECK(eng_open(dir, &o, &ld) == 0);
+        CHECK(eng_leader_attach(ld, &stub_jr) == 0);
+        eng_leader_commit(ld, eng_wal_durable_fno(ld));
+        eng_leader_clock(ld, 60000, 0);
+        mval = eng_now_ms_for_marker(ld);
+    }
+    CHECK(mval <= W_fix + RET_CLOCK_FAILOVER_MARGIN_MS && "rapid failovers add no margin on top of floor");
+    eng_leader_depose(ld);
+    CHECK(eng_close(ld) == 0);
+
+    /* Promoted replica on a host whose clock is far behind (T0) takes committed MK_NOW bound and keeps rows hidden. */
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dfd >= 0 && ret_clock_write_at(dfd, W_fix, CLK_F_LOG | CLK_F_TEST, true) == 0);
+    if (dfd >= 0)
+        close(dfd);
+    atomic_store(&g_now, T0);
+    tsdb *db;
+    CHECK(open_db(dir, false, &db) == 0);
+    CHECK(visible(db) == 3 && "promoted replica keeps rows hidden when new leader clock is behind");
+    CHECK(tsdb_close(db) == 0);
+    atomic_store(&g_now, T1);
+    printf("  cluster failover (F4): leader clamps to committed MK_NOW bound, zero drift across rapid failovers\n");
+}
+
+/* Backup cut carries CLOCK (F5), and snap_install_ex writes CLOCK durably before SNAPDONE under crashfs power loss. */
+static void test_backup_clock(void)
+{
+    char dir[PATH_MAX + 32], cut_parent[PATH_MAX + 32];
+    fresh("bkclk", dir, sizeof dir);
+    snprintf(cut_parent, sizeof cut_parent, "%s/retclock-bkcut", S);
+    sh("rm -rf '%s'; mkdir -p '%s'", cut_parent, cut_parent);
+
+    atomic_store(&g_now, T1);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.clock_ms = test_clock;
+    o.merge_threads = 0;
+    eng *db = NULL;
+    CHECK(eng_open(dir, &o, &db) == 0);
+    uint32_t sid = 0;
+    CHECK(eng_series(db, "s", TSDB_FLOAT32, &sid) == 0);
+    int64_t ts[10];
+    float v[10];
+    for (int i = 0; i < 10; i++)
+        ts[i] = (90 + i) * DAY + DAY / 2, v[i] = (float)i;
+    CHECK(eng_insert_series(db, TSDB_FLOAT32, sid, ts, v, 10) == 0);
+    CHECK(eng_set_retention(db, sid, 5 * DAY) == 0);
+    CHECK(eng_flush(db) == 0);
+    atomic_store(&g_now, T2);
+    CHECK(eng_now_ms(db) >= T2);
+
+    struct bk_cut_info info;
+    memset(&info, 0, sizeof info);
+    CHECK(bk_cut(db, cut_parent, 1, &info) == 0);
+    struct bk_cut_man man;
+    CHECK(bk_cut_verify(info.path, &man) == 0);
+    bool found_clk = false;
+    for (size_t i = 0; i < man.nfiles; i++) {
+        if (man.files[i].kind == BK_FILE_CLOCK && strcmp(man.files[i].name, "CLOCK") == 0)
+            found_clk = true;
+    }
+    CHECK(found_clk && "backup cut manifest carries CLOCK");
+    bk_cut_man_free(&man);
+
+    int cfd = open(info.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(cfd >= 0);
+    if (cfd >= 0) {
+        int64_t cf = INT64_MIN;
+        uint64_t cfl = 0;
+        bool cf_found = false;
+        CHECK(ret_clock_read_at(cfd, &cf, &cfl, &cf_found) == 0 && cf_found && cf >= T2);
+        close(cfd);
+    }
+    CHECK(bk_release(cut_parent, 1) == 0);
+    CHECK(eng_close(db) == 0);
+
+    /* Power-loss sweep of snap_install_ex() writing CLOCK before SNAPDONE (crashfs). */
+    if (access(SHIM, R_OK) == 0) {
+        char tmpl[PATH_MAX + 32], iroot[PATH_MAX + 32], ack[PATH_MAX + 32];
+        snprintf(ack, sizeof ack, "%s/retclock-instpow.ack", S);
+        fresh("insttmpl", tmpl, sizeof tmpl);
+        /* Build a valid staged snapshot v0.snap from a minimal replicated volume. */
+        {
+            char ssrc[PATH_MAX + 64], sdst[PATH_MAX + 64];
+            snprintf(ssrc, sizeof ssrc, "%s/src", tmpl);
+            snprintf(sdst, sizeof sdst, "%s/v0.snap", tmpl);
+            sh("mkdir -p '%s'", ssrc);
+            eng *edb = NULL;
+            CHECK(eng_open(ssrc, &o, &edb) == 0);
+            uint32_t esid = 0;
+            CHECK(eng_series(edb, "s", TSDB_FLOAT32, &esid) == 0);
+            CHECK(eng_insert_series(edb, TSDB_FLOAT32, esid, ts, v, 10) == 0);
+            CHECK(eng_flush(edb) == 0);
+            CHECK(eng_close(edb) == 0);
+            char mp[PATH_MAX + 80];
+            snprintf(mp, sizeof mp, "%s/META", ssrc);
+            int mfd = open(mp, O_RDWR | O_APPEND | O_CLOEXEC);
+            static const char mlines[] = "requires=replica\nvolume=0\nvuuid=44444444444444444444444444444444\n"
+                                         "cluster=33333333333333333333333333333333\n";
+            CHECK(mfd >= 0 && write(mfd, mlines, sizeof mlines - 1) == (ssize_t)(sizeof mlines - 1));
+            if (mfd >= 0)
+                close(mfd);
+            CHECK(eng_open(ssrc, &o, &edb) == 0);
+            CHECK(eng_leader_attach(edb, &stub_jr) == 0);
+            eng_leader_commit(edb, eng_wal_durable_fno(edb));
+            struct snap_info si = {0};
+            struct snap_epoch eh = {.epoch = 1, .first = 1};
+            si.hist = &eh;
+            si.nhist = 1;
+            CHECK(snap_make(edb, "snap_clk", &si) == 0);
+            sh("cp -a '%s/snap_clk' '%s'", ssrc, sdst);
+            CHECK(snap_release(si.path) == 0);
+            eng_leader_depose(edb);
+            CHECK(eng_close(edb) == 0);
+            sh("rm -rf '%s'", ssrc);
+        }
+        int crashes = 0, finished = 0, installed = 0;
+        for (int k = 0; k < 200 && !finished; k++) {
+            fresh("instpow", iroot, sizeof iroot);
+            sh("cp -a '%s/v0.snap' '%s/v0.snap'", tmpl, iroot);
+            unlink(ack);
+            int code = run_child("instpower", iroot, ack, true, k, k + 1);
+            CHECK(code == 99 || code == 0);
+            if (code != 99 && code != 0)
+                break;
+            crashes += code == 99;
+            finished = code == 0;
+            CHECK(snap_leftovers(iroot, 0) == 0);
+            char v0meta[PATH_MAX + 64], v0dir[PATH_MAX + 48];
+            snprintf(v0dir, sizeof v0dir, "%s/v0", iroot);
+            snprintf(v0meta, sizeof v0meta, "%s/META", v0dir);
+            if (access(v0meta, R_OK) == 0) {
+                installed++;
+                int vfd = open(v0dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                CHECK(vfd >= 0);
+                if (vfd >= 0) {
+                    int64_t cf = INT64_MIN;
+                    uint64_t cfl = 0;
+                    bool cf_found = false;
+                    CHECK(ret_clock_read_at(vfd, &cf, &cfl, &cf_found) == 0 && cf_found && cf >= T2);
+                    close(vfd);
+                }
+            } else {
+                CHECK(access(ack, R_OK) != 0);
+            }
+        }
+        CHECK(finished && crashes > 5 && installed >= 1);
+        /* Plain model (no tear): CLOCK durability survives power cut right after exit. */
+        fresh("instpow", iroot, sizeof iroot);
+        sh("cp -a '%s/v0.snap' '%s/v0.snap'", tmpl, iroot);
+        unlink(ack);
+        CHECK(run_child("instpower", iroot, ack, true, 1000000, 0) == 0);
+        CHECK(snap_leftovers(iroot, 0) == 0);
+        char v0dir[PATH_MAX + 48];
+        snprintf(v0dir, sizeof v0dir, "%s/v0", iroot);
+        int vfd = open(v0dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        CHECK(vfd >= 0);
+        if (vfd >= 0) {
+            int64_t cf = INT64_MIN;
+            uint64_t cfl = 0;
+            bool cf_found = false;
+            CHECK(ret_clock_read_at(vfd, &cf, &cfl, &cf_found) == 0 && cf_found && cf >= T2);
+            close(vfd);
+        }
+        printf("  backup cut + snap_install_ex CLOCK power sweep (%d cuts, %d installed): CLOCK durable\n", crashes,
+               installed);
+    } else {
+        printf("  backup cut (F5): carries CLOCK at >= T2 and verifies cleanly\n");
+    }
+    atomic_store(&g_now, T1);
+}
+
 static int mutant_of(const char *m)
 {
     static const struct {
         const char *name;
         int mut;
-    } t[] = {{"noload", MUT_CLOCK_NOLOAD},   {"nosync", MUT_CLOCK_NOSYNC},           {"lower", MUT_CLOCK_LOWER},
-             {"noclamp", MUT_CLOCK_NOCLAMP}, {"leadonfloor", MUT_CLOCK_LEADONFLOOR}, {"noheadroom", MUT_CLOCK_NOHEADROOM},
-             {"fatal", MUT_CLOCK_FATAL}};
+    } t[] = {{"noload", MUT_CLOCK_NOLOAD},
+             {"nosync", MUT_CLOCK_NOSYNC},
+             {"lower", MUT_CLOCK_LOWER},
+             {"noclamp", MUT_CLOCK_NOCLAMP},
+             {"leadonfloor", MUT_CLOCK_LEADONFLOOR},
+             {"noheadroom", MUT_CLOCK_NOHEADROOM},
+             {"fatal", MUT_CLOCK_FATAL},
+             {"noexact", MUT_CLOCK_NOEXACT},
+             {"nofailoverclamp", MUT_CLOCK_NOFAILOVERCLAMP},
+             {"failoverdrift", MUT_CLOCK_FAILOVERDRIFT}};
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
         if (strcmp(m, t[i].name) == 0)
             return t[i].mut;
@@ -785,6 +1103,9 @@ int main(int argc, char **argv)
     test_tick();
     test_idle();
     test_lines();
+    test_ro_exact();
+    test_failover();
+    test_backup_clock();
     test_crashloop();
     test_jump();
     test_headroom();

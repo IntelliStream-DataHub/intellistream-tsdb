@@ -1708,8 +1708,8 @@ static int inst_names(const char *root, uint32_t number, char *vn, char *snap, c
     return *rfd < 0 ? TSDB_ERR_IO : 0;
 }
 
-int snap_install(const char *root, uint32_t number, const char *staged, const struct snap_ident *id,
-                 const struct replfile_state *keep)
+int snap_install_ex(const char *root, uint32_t number, const char *staged, const struct snap_ident *id,
+                    const struct replfile_state *keep, int64_t clock_ms, uint64_t clock_flags)
 {
     char vn[32], snap[32], old[32], want[PATH_MAX];
     int rfd = -1;
@@ -1770,6 +1770,8 @@ int snap_install(const char *root, uint32_t number, const char *staged, const st
         rc = inst_meta(sdfd, number, id, &v8, staged);
     if (rc == 0)
         rc = fno_create(sdfd, m.p + 1, true);
+    if (rc == 0 && clock_ms != INT64_MIN)
+        rc = ret_clock_write_at(sdfd, clock_ms, clock_flags, true);
     if (rc == 0)
         rc = inst_repl(sdfd, &m, id, keep, staged);
     if (rc == 0)
@@ -1789,6 +1791,12 @@ int snap_install(const char *root, uint32_t number, const char *staged, const st
         close(sdfd);
     close(rfd);
     return rc;
+}
+
+int snap_install(const char *root, uint32_t number, const char *staged, const struct snap_ident *id,
+                 const struct replfile_state *keep)
+{
+    return snap_install_ex(root, number, staged, id, keep, INT64_MIN, 0);
 }
 
 int snap_leftovers(const char *root, uint32_t number)

@@ -41,6 +41,7 @@ enum bk_file_kind {
     BK_FILE_META = 7,
     BK_FILE_RSTATE = 8,
     BK_FILE_PPOS = 9,
+    BK_FILE_CLOCK = 10,
 };
 
 enum {

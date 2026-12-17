@@ -139,6 +139,7 @@ enum restore_mutant {
     RESTORE_MUT_FNOLOW = 3,      /* restorefnolow */
     RESTORE_MUT_RENCNOSUM = 4,   /* rencnosum */
     RESTORE_MUT_RESUMENEWEST = 5, /* restoreresumenewest */
+    RESTORE_MUT_NOCLOCK = 6,      /* restorenoclock */
 };
 int restore_mutant_get(void);
 #ifdef TSDB_TEST_HOOKS

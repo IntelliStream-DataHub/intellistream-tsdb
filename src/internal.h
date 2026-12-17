@@ -97,7 +97,8 @@ enum { MUT_NONE = 0, MUT_V8_HASH48, MUT_FNO_MANIFEST_ONLY, MUT_FNO_REUSE, MUT_MA
        MUT_REPLICA_WTAIL_REMOVED, MUT_WTAIL_FOLD_MIN, MUT_WTAIL_FOLD_NEWER, MUT_WTAIL_FOLD_DROP_OLD,
        MUT_WTAIL_SORT_NO_MAX, MUT_REPLICA_OPEN_DROP_FLUSH, MUT_REPLICA_DROP_LATE_SAVE,
        MUT_CLOCK_NOLOAD, MUT_CLOCK_NOSYNC, MUT_CLOCK_LOWER, MUT_CLOCK_NOCLAMP, MUT_CLOCK_LEADONFLOOR,
-       MUT_CLOCK_NOHEADROOM, MUT_CLOCK_FATAL };
+       MUT_CLOCK_NOHEADROOM, MUT_CLOCK_FATAL, MUT_CLOCK_NOEXACT, MUT_CLOCK_NOFAILOVERCLAMP,
+       MUT_CLOCK_FAILOVERDRIFT };
 extern int eng_test_mutant;
 extern int (*eng_test_retire_fail)(const char *name); /* memtable.c: a test plants a failed unlink/rename */
 extern int eng_test_flusher_fail; /* db.c: tests: the next n flusher thread starts fail */
@@ -2414,11 +2415,13 @@ struct eng {
     int clk_fd, clk_slot;
     int clk_ready; /* ret_clock_init ran: an open refused before it never writes CLOCK (a refused open changes no file) */
     int64_t clk_saved; /* what ret_open read (INT64_MIN: no file); ret_clock_init takes it */
+    int64_t clk_saved_exact; /* exact newest now from that slot (INT64_MIN if CLK_F_EXACT absent) */
     uint64_t clk_saved_flags; /* that slot's CLK_F_* (log time, a lead, a test clock's time line) */
     uint64_t clk_durable_flags; /* the CLK_F_* of the slot clk_durable came from */
     int clk_log; /* opened as a replica (log time): kept for the close, which runs after wal_close freed db->rp */
     uint64_t clk_gen;
     atomic_int_fast64_t clk_durable;  /* the value the newest synced slot holds */
+    atomic_int_fast64_t clk_now_bound; /* cluster failover F4: leader clamps eng_now_ms to committed MK_NOW + margin (INT64_MAX: off) */
     union { /* a writer's now never passes clk_durable (eng_now_ms): set once its open's first store was tried */
         atomic_bool clk_clamp;
         uint64_t clk_clamp_word_;
@@ -2492,6 +2495,12 @@ struct eng {
     atomic_uint_fast64_t lead_snap_pin; /* with jr: snapshot WAL pin (P + 1; 0: none), immune to lead_cap_ms */
     atomic_uint_fast64_t lead_now_ms, lead_seal_ms; /* with jr: eng_leader_clock (0: off) */
     int64_t lead_now_next;   /* the flusher's: when the next NOW marker is due (mono ms) */
+    struct {
+        uint64_t fno;
+        int64_t now_ms;
+    } lead_now_pend[16];     /* appended MK_NOW markers awaiting eng_leader_commit (lead_mu) */
+    size_t nlead_now_pend;
+    int64_t lead_now_committed; /* newest committed MK_NOW (lead_mu; INT64_MIN: none yet) */
     uint64_t idle_rows, idle_seq; /* the flusher's: the active memtable as it last saw it changed (rows, wal_seq) */
     int64_t idle_since;      /* and when (mono ms) */
     atomic_uint_fast64_t lead_commit; /* with jr: the commit point (eng_leader_commit), a position */
@@ -3355,6 +3364,13 @@ int ret_open(eng *db, bool read_only);
 int ret_reload(eng *db);
 int ret_cut_tail(eng *db); /* a writer's open, once its checks passed: cuts the torn tail ret_open found */
 void ret_close(eng *db);
+#define RET_CLOCK_PAGE 4096
+#define RET_CLOCK_FAILOVER_MARGIN_MS 2000 /* F4: leader clamps now to committed MK_NOW + this; promoted replica adds it */
+#define CLK_F_LOG 1u   /* stored by a replica: log time (the leader's now), not this host's clock */
+#define CLK_F_LEAD 2u  /* a writer's tick: a now it used plus RET_CLOCK_LEAD_MS (a reader takes the lead off) */
+#define CLK_F_TEST 4u  /* stored under a test clock (tsdb_options.clock_ms): another time line than the wall clock's */
+#define CLK_F_EXACT 8u /* slot also carries exact newest now + exact_hash (RO/follower takes max(exact, floor - lead)) */
+
 int ret_clock_init(eng *db);  /* the floor of now at open: parts and CLOCK (made by a writer's first open) */
 int ret_clock_tick(eng *db);  /* the flusher: CLOCK kept ahead of the clock (a failed store is logged, never fatal) */
 extern int ret_clock_clamp_test;        /* test hook: clamp now to CLOCK under a clock_ms test clock too */
@@ -3364,6 +3380,11 @@ extern _Atomic int ret_clock_test_failed; /* ...and counts here */
 extern void (*eng_test_close_hook)(eng *db); /* test hook: called by eng_close after its graveyard purge */
 int ret_clock_close(eng *db, int64_t log_now); /* a clean close: CLOCK holds exactly the newest now handed out */
 int64_t eng_now_ms(eng *db);
+int64_t eng_now_ms_for_marker(eng *db); /* leader MK_NOW payload: clamped to CLOCK, not to clk_now_bound */
+void ret_clock_set_leader_bound(eng *db, bool on); /* F4: arm/clear clk_now_bound under lead_mu */
+int ret_clock_encode_snapshot(eng *db, uint8_t buf[2 * RET_CLOCK_PAGE], bool *have_out);
+int ret_clock_read_at(int dfd, int64_t *floor_out, uint64_t *flags_out, bool *found_out);
+int ret_clock_write_at(int dfd, int64_t floor, uint64_t flags, bool sync);
 int64_t eng_retention(eng *db, uint32_t series);
 int64_t eng_retention_default(eng *db);
 int64_t eng_cutoff(eng *db, uint32_t series); /* rows before it have expired; INT64_MIN when none */

@@ -160,6 +160,9 @@ struct snap_ident {
 };
 int snap_install(const char *root, uint32_t number, const char *staged, const struct snap_ident *id,
                  const struct replfile_state *keep);
+/* Restore variant (F5): also writes CLOCK with `clock_ms` / `clock_flags` before SNAPDONE when clock_ms != INT64_MIN. */
+int snap_install_ex(const char *root, uint32_t number, const char *staged, const struct snap_ident *id,
+                    const struct replfile_state *keep, int64_t clock_ms, uint64_t clock_flags);
 /* What a crash left of an install of volume `number` (the start of cvolfs_prepare, before v<N> is looked at):
  * v<N>.snap with SNAPDONE is finished (v<N> -> v<N>.old when there, v<N>.snap -> v<N>); v<N>.snap without it is removed;
  * v<N>.old beside a v<N> is removed, without one it is renamed back. Every step synced. 0 or TSDB_ERR_IO. */

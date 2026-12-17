@@ -1196,9 +1196,11 @@ cgroup, so `nice` does not keep your work out of its way.
   `clk_durable` (the clamp, wall clock; `ret_clock_clamp_test` under a test clock), so a slow flusher round or a clock
   step only delays expiry, and a failed store is logged, never fail-stop (now waits for the next store); the flusher
   reads the clock itself (an idle writer's CLOCK follows it); a replica stores its log clock exactly, flagged as log
-  time, and never takes a writer's CLOCK; not covered: a cluster failover, a backup/restore
+  time, and never takes a writer's CLOCK; a cluster leader clamps `eng_now_ms` to its last committed `MK_NOW` bound
+  (margin on wall clock, never on floor, so rapid failovers never drift) and backup cuts/restore/bkexport carry `CLOCK`
   (docs/tasks/retention-clock.md) (`tests/test_retclock.c`, crashfs at every step, mutants `noload nosync lower
-  noclamp leadonfloor noheadroom fatal`); queries clamp to
+  noclamp leadonfloor noheadroom fatal noexact nofailoverclamp failoverdrift`, plus `restorenoclock` in
+  `restore-mutants`); queries clamp to
   the cutoff, merges drop expired rows, the merge thread drops whole expired
   partitions by retiring them. A query that reads before its start (TWA's
   carried-in reading) stops at the cutoff as well.

@@ -1099,6 +1099,10 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     db->dirfd = db->lockfd = db->wal_fd = db->fno_fd = -1;
     db->fno_next = 1;
     db->series.fd = -1;
+    db->clk_saved = INT64_MIN;
+    db->clk_saved_exact = INT64_MIN;
+    atomic_store(&db->clk_now_bound, INT64_MAX);
+    db->lead_now_committed = INT64_MIN;
     if (replica && (ro || db->opt.wal_sync_ms != 0)) { /* a periodic sync would acknowledge before durability (5.1) */
         free(db);
         return TSDB_ERR_INVALID;

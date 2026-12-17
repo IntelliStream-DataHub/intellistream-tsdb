@@ -67,6 +67,8 @@ static void restore_env_init_fn(void)
             g_mutant = RESTORE_MUT_RENCNOSUM;
         else if (strcmp(m, "restoreresumenewest") == 0)
             g_mutant = RESTORE_MUT_RESUMENEWEST;
+        else if (strcmp(m, "restorenoclock") == 0)
+            g_mutant = RESTORE_MUT_NOCLOCK;
     }
     const char *t = getenv("TSDB_RESTORE_TEST");
     if (t && *t) {
@@ -1643,6 +1645,8 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
         rc = rewrite_staged_meta(tfd, volume, id, has_ec, has_ec, has_feed, err, err_cap);
 
     /* 5. Clean up reserved/transient files and normalize every .part file's wal_seq to 0 (below epoch 1). */
+    int64_t restore_clk = INT64_MIN;
+    uint64_t restore_clk_flags = 0;
     if (rc == 0) {
         DIR *d = dir_open_own(tfd);
         if (!d) {
@@ -1697,7 +1701,22 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
                     if (fake_db.fno_fd >= 0)
                         close(fake_db.fno_fd);
                 }
-                if (unlinkat(tfd, nm, 0) != 0 && errno != ENOENT)
+                if (!strcmp(nm, "CLOCK")) {
+                    /* F5: read the backup's CLOCK before unlinking it (SNAPMAN reserves CLOCK; snap_install_ex
+                     * writes max(backup CLOCK, existing target CLOCK) atomically before SNAPDONE). */
+                    int64_t cf = INT64_MIN;
+                    uint64_t cfl = 0;
+                    bool cfound = false;
+                    int crc = ret_clock_read_at(tfd, &cf, &cfl, &cfound);
+                    if (crc != 0) {
+                        snprintf(err, err_cap, "corrupt CLOCK in backup for volume %" PRIu32, volume);
+                        rc = crc;
+                    } else if (cfound) {
+                        restore_clk = cf;
+                        restore_clk_flags = cfl;
+                    }
+                }
+                if (rc == 0 && unlinkat(tfd, nm, 0) != 0 && errno != ENOENT)
                     rc = TSDB_ERR_IO;
             }
             if (rc == 0 && errno)
@@ -1751,7 +1770,38 @@ int restore_install_vol(const char *root, uint32_t volume, const char *backup_di
         }
     }
     if (rc == 0) {
-        rc = snap_install(root, volume, snap_path, id, NULL);
+        /* F5: merge backup CLOCK with any existing target volume CLOCK (max of the two on the same time line),
+         * tagging CLK_F_LOG so replica_open accepts it before promotion. Keeps target's raw floor even when CLK_F_LEAD
+         * was set because a crashed target writer may have handed out nows up to that floor. */
+        char vn[32];
+        snprintf(vn, sizeof vn, "v%" PRIu32, volume);
+        int vfd = openat(rfd, vn, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (vfd >= 0) {
+            int64_t tf = INT64_MIN;
+            uint64_t tfl = 0;
+            bool tfound = false;
+            int trc = ret_clock_read_at(vfd, &tf, &tfl, &tfound);
+            if (trc != 0) {
+                cl_say("restore: existing target %s/%s/CLOCK unreadable (%s); proceeding with backup CLOCK", root, vn,
+                       tsdb_strerror(trc));
+            } else if (tfound) {
+                if (restore_clk == INT64_MIN) {
+                    restore_clk = tf;
+                    restore_clk_flags = tfl;
+                } else if (((restore_clk_flags & CLK_F_TEST) != 0) == ((tfl & CLK_F_TEST) != 0) && tf > restore_clk) {
+                    restore_clk = tf;
+                }
+            }
+            close(vfd);
+        }
+        uint64_t inst_clk_flags = (restore_clk_flags & CLK_F_TEST) | CLK_F_LOG;
+#ifdef TSDB_TEST_HOOKS
+        if (restore_mutant_get() == RESTORE_MUT_NOCLOCK) {
+            cl_say("MUTANT: restorenoclock: omitting CLOCK on volume %" PRIu32, volume);
+            restore_clk = INT64_MIN;
+        }
+#endif
+        rc = snap_install_ex(root, volume, snap_path, id, NULL, restore_clk, inst_clk_flags);
         if (rc != 0)
             snprintf(err, err_cap, "snap_install failed on volume %" PRIu32 ": %s", volume, tsdb_strerror(rc));
     }

@@ -2071,11 +2071,33 @@ void eng_replica_stop(eng *db)
         atomic_store_explicit(&db->replica_stop, true, memory_order_release);
 }
 
+static void lead_now_advance_locked(eng *db, uint64_t commit_pos)
+{
+    size_t keep = 0;
+    for (size_t i = 0; i < db->nlead_now_pend; i++) {
+        if (db->lead_now_pend[i].fno <= commit_pos) {
+            if (db->lead_now_pend[i].now_ms > db->lead_now_committed)
+                db->lead_now_committed = db->lead_now_pend[i].now_ms;
+        } else {
+            db->lead_now_pend[keep++] = db->lead_now_pend[i];
+        }
+    }
+    db->nlead_now_pend = keep;
+    if (db->lead_now_committed != INT64_MIN && atomic_load(&db->lead_now_ms) > 0 &&
+        eng_test_mutant != MUT_CLOCK_NOFAILOVERCLAMP) {
+        atomic_store_explicit(&db->clk_now_bound, db->lead_now_committed, memory_order_relaxed);
+    }
+}
+
 void eng_leader_commit(eng *db, uint64_t pos)
 {
     pthread_mutex_lock(&db->lead_mu);
-    if (pos > atomic_load(&db->lead_commit)) /* never back: the core's commit point does not go back either */
+    uint64_t cur = atomic_load(&db->lead_commit);
+    if (pos > cur) { /* never back: the core's commit point does not go back either */
         atomic_store(&db->lead_commit, pos);
+        cur = pos;
+    }
+    lead_now_advance_locked(db, cur);
     pthread_cond_broadcast(&db->lead_cv);
     pthread_mutex_unlock(&db->lead_mu);
 }
@@ -2838,6 +2860,7 @@ void eng_leader_clock(eng *db, uint64_t now_every_ms, uint64_t idle_seal_ms)
 {
     uint64_t was = atomic_exchange(&db->lead_now_ms, now_every_ms);
     atomic_store(&db->lead_seal_ms, idle_seal_ms);
+    ret_clock_set_leader_bound(db, now_every_ms > 0);
     if (was != now_every_ms) { /* the flusher's wait was computed without it */
         pthread_mutex_lock(&db->buf_lock);
         pthread_cond_signal(&db->flush_cv);
@@ -2852,9 +2875,28 @@ int leader_now_marker(eng *db)
     if (!eng_jr(db) || db->rp || !atomic_load(&db->lead_now_ms))
         return 0;
     mk m = {.type = MK_NOW, .span = 1};
-    m.u.now = (mk_now){.now_ms = eng_now_ms(db)};
+    int64_t now_ms = eng_now_ms_for_marker(db);
+    m.u.now = (mk_now){.now_ms = now_ms};
     uint64_t fno = 0, last = 0;
-    return wal_markers_mk(db, &m, 1, &fno, &last);
+    int rc = wal_markers_mk(db, &m, 1, &fno, &last);
+    if (rc == 0 && last > 0) {
+        pthread_mutex_lock(&db->lead_mu);
+        uint64_t cur = atomic_load(&db->lead_commit);
+        if (last <= cur) {
+            if (now_ms > db->lead_now_committed)
+                db->lead_now_committed = now_ms;
+            lead_now_advance_locked(db, cur);
+        } else {
+            const size_t cap = sizeof db->lead_now_pend / sizeof db->lead_now_pend[0];
+            if (db->nlead_now_pend == cap) {
+                memmove(&db->lead_now_pend[0], &db->lead_now_pend[1], (cap - 1) * sizeof db->lead_now_pend[0]);
+                db->nlead_now_pend--;
+            }
+            db->lead_now_pend[db->nlead_now_pend++] = (typeof(db->lead_now_pend[0])){last, now_ms};
+        }
+        pthread_mutex_unlock(&db->lead_mu);
+    }
+    return rc;
 }
 
 void eng_leader_keep_floor(eng *db, uint64_t pos, uint64_t floor)

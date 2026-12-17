@@ -1156,7 +1156,7 @@ static void case_wal_past_p(void)
     man.nvols = 1;
     CHECK(bks_write_manifest(st, &man) == 0);
     bks_close(st);
-    eng_close(db);
+    CHECK(eng_close(db) == 0);
 
     /* Verify backup is completely valid according to bks_verify. */
     CHECK(bks_verify(target, UUID_A, 1, NULL) == 0);
@@ -1523,7 +1523,7 @@ static void case_version_mismatch(void)
 
     CHECK(bk_release(vdir, 1) == 0);
     bks_close(st);
-    eng_close(db);
+    CHECK(eng_close(db) == 0);
     printf("  version_mismatch: meta.snap, META, and MANIFEST version mismatches refused naming both versions OK\n");
 }
 
@@ -1839,7 +1839,7 @@ static void case_wal_straddle_p(void)
     man.nvols = 1;
     CHECK(bks_write_manifest(st, &man) == 0);
     bks_close(st);
-    eng_close(db);
+    CHECK(eng_close(db) == 0);
 
     CHECK(bks_verify(target, UUID_A, 1, NULL) == 0);
 
@@ -1949,7 +1949,7 @@ static void case_flushed_wal_no_resurrect(void)
     CHECK(bks_write_manifest(st, &man0) == 0);
 
     bks_close(st);
-    eng_close(db);
+    CHECK(eng_close(db) == 0);
 
     CHECK(bks_verify(target, UUID_A, 1, NULL) == 0);
 
@@ -1994,6 +1994,103 @@ static void case_flushed_wal_no_resurrect(void)
     CHECK(!path_exists(out0));
 
     printf("  flushed_wal_no_resurrect: flushed WAL skipped (deletes preserved) + 0-vol --volumes check OK\n");
+}
+
+/* F5: bk_cut carries CLOCK and bkexport materializes it so rows hidden on the source volume stay hidden even when
+ * the export host's wall clock is behind the source's CLOCK. */
+static void case_clock_preserved(void)
+{
+    char root[560], vdir[640], target[640], scratch[640], out_file[640], imp_dir[640];
+    snprintf(root, sizeof root, "%s/clock_preserved", S);
+    snprintf(vdir, sizeof vdir, "%s/v0", root);
+    snprintf(target, sizeof target, "%s/target", root);
+    snprintf(scratch, sizeof scratch, "%s/scratch", root);
+    snprintf(out_file, sizeof out_file, "%s/out.tsdbdump", root);
+    snprintf(imp_dir, sizeof imp_dir, "%s/imported", root);
+    sh("mkdir -p '%s' '%s' '%s' '%s'", vdir, target, scratch, imp_dir);
+
+    const int64_t day_ms = 86400000LL;
+    struct timespec now_ts;
+    clock_gettime(CLOCK_REALTIME, &now_ts);
+    int64_t wall_now = (int64_t)now_ts.tv_sec * 1000 + now_ts.tv_nsec / 1000000;
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.merge_threads = 0;
+    eng *db = NULL;
+    CHECK(eng_open(vdir, &o, &db) == 0 && db != NULL);
+    uint32_t sid = 0;
+    CHECK(eng_series(db, "clk.s", TSDB_FLOAT32, &sid) == 0);
+    /* Row 0 at wall_now - 4d: alive at wall_now (5d retention), expired at wall_now + 2d.
+     * Row 1 at wall_now - 1d: alive at both. */
+    int64_t ts[2] = {wall_now - 4 * day_ms, wall_now - 1 * day_ms};
+    float fv[2] = {1.0f, 2.0f};
+    CHECK(eng_insert_series(db, TSDB_FLOAT32, sid, ts, fv, 2) == 0);
+    CHECK(eng_set_retention(db, sid, 5 * day_ms) == 0);
+    CHECK(eng_flush(db) == 0);
+    CHECK(eng_close(db) == 0);
+
+    /* Advance source volume's CLOCK to wall_now + 2d (simulating export host clock 2d behind source). */
+    int vfd = open(vdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(vfd >= 0);
+    if (vfd >= 0) {
+        CHECK(ret_clock_write_at(vfd, wall_now + 2 * day_ms, 0, true) == 0);
+        close(vfd);
+    }
+    CHECK(eng_open(vdir, &o, &db) == 0 && db != NULL);
+
+    struct bk_cut_info ci = {0};
+    CHECK(bk_cut(db, vdir, 1, &ci) == 0);
+    bks_store *st = NULL;
+    CHECK(bks_open(target, UUID_A, &st) == 0 && st != NULL);
+    struct bks_man_vol mv;
+    CHECK(bks_copy_cut(st, 1, ci.path, false, NULL, NULL, NULL, NULL, &mv, NULL) == 0);
+    CHECK(bk_release(vdir, 1) == 0);
+
+    struct bks_manifest man;
+    memset(&man, 0, sizeof man);
+    man.version = BKS_VERSION;
+    man.backup_id = 1;
+    memcpy(man.cluster_uuid, UUID_A, 16);
+    man.created_ms = wall_now;
+    man.format_version = FORMAT_VERSION;
+    man.vols = &mv;
+    man.nvols = 1;
+    CHECK(bks_write_manifest(st, &man) == 0);
+    bks_close(st);
+    CHECK(eng_close(db) == 0);
+
+    CHECK(bks_verify(target, UUID_A, 1, NULL) == 0);
+
+    struct bkexport_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.dir = target;
+    opts.has_backup_id = true;
+    opts.backup_id = 1;
+    opts.out_file = out_file;
+    opts.zstd_level = 1;
+    opts.scratch_root = scratch;
+    CHECK(bkexport_run(&opts, NULL) == 0);
+    CHECK(count_scratch_leftovers(scratch) == 0);
+
+    char *iargv[] = {out_file, "--volume", "v0="};
+    FILE *csv = NULL;
+    CHECK(dump_import_main(imp_dir, 3, iargv, &csv) == 0);
+
+    tsdb_options ro;
+    tsdb_options_init(&ro);
+    ro.read_only = 1;
+    ro.merge_threads = 0;
+    tsdb *idb = NULL;
+    CHECK(tsdb_open(imp_dir, &ro, &idb) == 0 && idb != NULL);
+    if (idb) {
+        gt_set got = {0};
+        gt_capture_tsdb(&got, idb);
+        CHECK(got.n == 1 && got.s[0].n == 1 && got.s[0].rows[0].ts == ts[1]);
+        gt_free(&got);
+        tsdb_close(idb);
+    }
+    printf("  clock_preserved: bkexport honors backup CLOCK when export host clock is behind source\n");
 }
 
 /* ------------------------------------------------------------------ main */
@@ -2057,6 +2154,7 @@ int main(int argc, char **argv)
     case_big_wal();
     case_wal_straddle_p();
     case_flushed_wal_no_resurrect();
+    case_clock_preserved();
     case_version_mismatch();
     case_refusals(&F);
     case_grow_after_verify(&F);

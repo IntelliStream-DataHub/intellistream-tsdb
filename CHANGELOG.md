@@ -8,6 +8,22 @@ disk format and the wire protocol.
 
 ## [Unreleased]
 
+- **Retention clock (`src/retention.c`, `src/memtable.c`, `src/bkcut.c`, `src/bkstore.c`, `src/snapshot.c`, `server/restore.c`, `tools/bkexport.c`):**
+  - **Cluster failover (F4):** a replicated leader with `eng_leader_clock` now emits `MK_NOW` carrying the bound
+    `max(floor, raw + RET_CLOCK_FAILOVER_MARGIN_MS)` (2 s on wall clock, never on floor, so rapid failovers never
+    drift ahead of wall time) and clamps `eng_now_ms()` to its last committed `MK_NOW` bound. A promoted replica takes
+    its `CLK_F_LOG` `CLOCK` directly as the initial floor and bound, keeping cutoffs monotonic across failovers
+    regardless of host clock skew (mutants `nofailoverclamp`, `failoverdrift`).
+  - **Backup and restore (F5):** backup cuts now carry `CLOCK` (`BK_FILE_CLOCK = 10`); `server/restore.c` installs
+    `max(backup CLOCK, existing target CLOCK)` atomically before `SNAPDONE` via `snap_install_ex()` (mutant
+    `restorenoclock`, crashfs power sweep in `test_retclock`), and `tools/bkexport.c` materializes `CLOCK` so exported
+    rows respect the source retention floor even if the export host's clock is behind. Pre-1.0 format note: older
+    binaries refuse backups containing `BK_FILE_CLOCK` (unknown file kind 10).
+  - **Read-only/follower exact floor:** `clk_slot` now also records the exact newest `now` (`CLK_F_EXACT` +
+    `exact_hash`, backward-compatible with existing `TSDBCLK1` files); read-only opens and followers take
+    `max(exact, floor - lead)` when `CLK_F_LEAD` is set (mutant `noexact`), closing the clock-step-back case while
+    leaving the between-ticks crash window bounded by the tick cadence (~`lead / 2`).
+
 - **Cluster users (`server/cluster.c`, `tests/test_cluster.c`, `tests/auth_mutants.sh`, `tests/jepsen/cluster_users.h`):**
   - Report `users_enforced_applied()` (`C.uw_at`, the applied index the users watch has actually taken) rather than
     `C.sm.applied` in heartbeats and `member_applied()`. Previously, a member whose users push failed (OOM) still

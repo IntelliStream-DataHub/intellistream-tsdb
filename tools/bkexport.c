@@ -1085,6 +1085,20 @@ static int materialize_volume(int root_fd, const struct exp_vol *ev, const char 
             }
             break;
         }
+        case BK_FILE_CLOCK: {
+            if (strcmp(fe->name, "CLOCK") != 0) {
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            int pfd = -1;
+            char base[64];
+            rc = open_key_parent(root_fd, fe->xxh64, fe->size, &pfd, base);
+            if (rc == 0) {
+                rc = materialize_file_at(pfd, base, sfd, fe->name, fe->size);
+                close(pfd);
+            }
+            break;
+        }
         case BK_FILE_WAL: {
             uint64_t seq = 0, mfno = 0;
             int consumed = 0;

@@ -45755,6 +45755,126 @@ static void restore_test_wal_checks(void)
     printf("  WAL safety verified: wal_flushed non-resurrection, past-P rejection, and truncated tail rejection\n");
 }
 
+/* Helper (f): F5 retention CLOCK carry & merge in restore_install_vol():
+ *   1. Restoring a backup whose CLOCK is 2 days ahead of the restore host keeps expired rows hidden (catches restorenoclock).
+ *   2. Restoring into a target volume whose existing CLOCK is 10 days ahead keeps max(backup CLOCK, target CLOCK). */
+static void restore_test_clock_checks(void)
+{
+    char croot[PATH_MAX], cdb[PATH_MAX + 16], cbk[PATH_MAX + 16], r1[PATH_MAX + 16], r2[PATH_MAX + 16];
+    snprintf(croot, sizeof croot, "%s/clk_checks", base);
+    snprintf(cdb, sizeof cdb, "%s/db", croot);
+    snprintf(cbk, sizeof cbk, "%s/bk", croot);
+    snprintf(r1, sizeof r1, "%s/r1", croot);
+    snprintf(r2, sizeof r2, "%s/r2", croot);
+    if (mkdir(croot, 0755) != 0 || mkdir(cdb, 0755) != 0 || mkdir(cbk, 0755) != 0 || mkdir(r1, 0755) != 0 ||
+        mkdir(r2, 0755) != 0)
+        die("mkdir clk_checks dirs: %s", strerror(errno));
+
+    const int64_t day_ms = 86400000LL;
+    struct timespec nts;
+    clock_gettime(CLOCK_REALTIME, &nts);
+    int64_t wall_now = (int64_t)nts.tv_sec * 1000 + nts.tv_nsec / 1000000;
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.merge_threads = 0;
+    eng *db = NULL;
+    if (eng_open(cdb, &o, &db) != 0)
+        die("clk_checks eng_open");
+    uint32_t sid_s = 0;
+    if (eng_series(db, "c.s1", TSDB_FLOAT32, &sid_s) != 0)
+        die("clk_checks eng_series");
+    int64_t ts[2] = {wall_now - 4 * day_ms, wall_now - 1 * day_ms};
+    float fv[2] = {1.0f, 2.0f};
+    if (eng_insert_series(db, TSDB_FLOAT32, sid_s, ts, fv, 2) != 0 || eng_set_retention(db, sid_s, 5 * day_ms) != 0 ||
+        eng_flush(db) != 0 || eng_close(db) != 0)
+        die("clk_checks fill");
+
+    int dfd = open(cdb, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0 || ret_clock_write_at(dfd, wall_now + 2 * day_ms, 0, true) != 0)
+        die("clk_checks write source CLOCK");
+    close(dfd);
+
+    if (eng_open(cdb, &o, &db) != 0)
+        die("clk_checks reopen");
+    struct bk_cut_info ci = {0};
+    if (bk_cut(db, cdb, 1, &ci) != 0)
+        die("clk_checks bk_cut");
+    uint8_t cu[16];
+    memset(cu, 0x61, sizeof cu);
+    bks_store *st = NULL;
+    struct bks_man_vol mv;
+    if (bks_open(cbk, cu, &st) != 0 || bks_copy_cut(st, 1, ci.path, false, NULL, NULL, NULL, NULL, &mv, NULL) != 0 ||
+        bk_release(cdb, 1) != 0)
+        die("clk_checks bks_copy_cut");
+    struct bks_manifest man = {.version = BKS_VERSION,
+                               .backup_id = 1,
+                               .created_ms = wall_now,
+                               .format_version = FORMAT_VERSION,
+                               .vols = &mv,
+                               .nvols = 1};
+    memcpy(man.cluster_uuid, cu, 16);
+    if (bks_write_manifest(st, &man) != 0)
+        die("clk_checks bks_write_manifest");
+    bks_close(st);
+    if (eng_close(db) != 0)
+        die("clk_checks eng_close");
+
+    struct snap_ident sid = {0};
+    memset(sid.cluster_uuid, 0x77, sizeof sid.cluster_uuid);
+    memset(sid.volume_uuid, 0x89, sizeof sid.volume_uuid);
+    sid.node = 1;
+    sid.incarnation = 1;
+    sid.rid = 999;
+
+    /* (f1) Restore into fresh target on wall_now (2d behind backup CLOCK): row 0 must stay hidden. */
+    char rerr[256] = "";
+    if (restore_install_vol(r1, 0, cbk, cu, 1, &sid, rerr, sizeof rerr) != 0)
+        die("clk_checks (f1) restore_install_vol failed: %s", rerr);
+    char v1dir[PATH_MAX + 32];
+    snprintf(v1dir, sizeof v1dir, "%s/v0", r1);
+    tsdb_options ro;
+    tsdb_options_init(&ro);
+    ro.read_only = 1;
+    tsdb *rdb = NULL;
+    meta_cluster_open_allow(true);
+    int orc = tsdb_open(v1dir, &ro, &rdb);
+    meta_cluster_open_allow(false);
+    if (orc != 0)
+        die("clk_checks (f1) open restored v0 failed: %d", orc);
+    tsdb_sid rs1 = 0;
+    struct restore_qacc rq = {0};
+    if (tsdb_series_lookup(rdb, "c.s1", &rs1) != 0 ||
+        tsdb_query_raw(rdb, rs1, TSDB_TS_MIN, TSDB_TS_MAX, restore_raw_cb, &rq) != 0)
+        die("clk_checks (f1) query failed");
+    tsdb_close(rdb);
+    if (rq.n != 1 || rq.ts[0] != ts[1])
+        die("clk_checks (f1) restored volume did not preserve backup CLOCK (got %zu rows, want 1; restorenoclock?)",
+            rq.n);
+
+    /* (f2) Pre-populate target v0/CLOCK at wall_now + 10d (> backup's +2d): restore must keep max(backup, target). */
+    char v2dir[PATH_MAX + 32];
+    snprintf(v2dir, sizeof v2dir, "%s/v0", r2);
+    if (mkdir(v2dir, 0755) != 0)
+        die("clk_checks (f2) mkdir v0");
+    int v2fd = open(v2dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (v2fd < 0 || ret_clock_write_at(v2fd, wall_now + 10 * day_ms, CLK_F_LOG, true) != 0)
+        die("clk_checks (f2) seed target CLOCK");
+    close(v2fd);
+    if (restore_install_vol(r2, 0, cbk, cu, 1, &sid, rerr, sizeof rerr) != 0)
+        die("clk_checks (f2) restore_install_vol failed: %s", rerr);
+    v2fd = open(v2dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int64_t got_f = INT64_MIN;
+    uint64_t got_fl = 0;
+    bool got_found = false;
+    if (v2fd < 0 || ret_clock_read_at(v2fd, &got_f, &got_fl, &got_found) != 0 || !got_found ||
+        got_f < wall_now + 10 * day_ms)
+        die("clk_checks (f2) restore did not keep max(backup CLOCK, target CLOCK): found=%d floor=%" PRId64,
+            (int)got_found, got_f);
+    close(v2fd);
+    printf("  CLOCK safety verified: backup CLOCK hides expired rows on slower host, max(backup, target) kept\n");
+}
+
 /* ---- backup2: the orchestrator's exits from a stuck worker, partial backups and the cut sweep ---- */
 
 /* Waits for a CLI started by bk_spawn_cli and returns its exit status; a CLI still running after bound_ms is a failure
@@ -47081,6 +47201,7 @@ static void scen_restore(void)
 
     /* ---- 5. (e) WAL safety checks (wal_flushed non-resurrection, past-P & truncated tail rejection) ---- */
     restore_test_wal_checks();
+    restore_test_clock_checks();
 
     stop_all();
 }

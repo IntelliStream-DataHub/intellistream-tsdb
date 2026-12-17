@@ -566,6 +566,9 @@ test: $(TEST_BINS)
 	$(MUT) --name test_retclock --rc 1 --grep 'adds no lead on the stored one' --list "leadonfloor" -- ./$(B)/test_retclock --mutant @M@ @D@ # the lead put on the floor: one more per crash
 	$(MUT) --name test_retclock --rc 1 --grep 'within half a lead of CLOCK' --list "noheadroom" -- ./$(B)/test_retclock --mutant @M@ @D@ # the next lead stored only once the clock reached CLOCK
 	$(MUT) --name test_retclock --rc 1 --grep 'does not stop the volume' --list "fatal" -- ./$(B)/test_retclock --mutant @M@ @D@ # a failed store fail-stops a volume that only reads
+	$(MUT) --name test_retclock --rc 1 --grep 'takes max\(exact, floor - lead\)' --list "noexact" -- ./$(B)/test_retclock --mutant @M@ @D@ # RO/follower ignores exact field
+	$(MUT) --name test_retclock --rc 1 --grep 'clamps now to committed MK_NOW' --list "nofailoverclamp" -- ./$(B)/test_retclock --mutant @M@ @D@ # leader does not clamp now to committed MK_NOW bound
+	$(MUT) --name test_retclock --rc 1 --grep 'add no margin on top of floor' --list "failoverdrift" -- ./$(B)/test_retclock --mutant @M@ @D@ # rapid failovers drift MK_NOW ahead of wall clock
 	$(if $(filter Darwin,$(UNAME_S)),,$(MUT) --name test_retclock --rc 1 --grep 'survives a power loss right after it' --list "nosync" -- ./$(B)/test_retclock --mutant @M@ @D@) # only a power loss (crashfs: Linux) sees a store never synced
 	TSDBD=$(TSDBD) ./$(B)/test_diverge $(SCRATCH)
 	$(MUT) --name test_diverge --list "nocorrupt seed0 nocut notailconfirm readerrend" -- ./$(B)/test_diverge --case damage --mutant @M@ @D@ # each planted bug must fail it
@@ -1721,7 +1724,7 @@ degsettle-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
 # P3 (p3-rvol): cluster restore-data planted bugs (TSDB_RESTORE_MUTANT), each must fail test_cluster restore
 .PHONY: restore-mutants
 restore-mutants: $(B)/tsdbd $(B)/test_cluster $(B)/tsdb
-	$(MUT) --name restore --list "restorekeepuuid restorenogcsuspend restorefnolow" -- env TSDB_RESTORE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
+	$(MUT) --name restore --list "restorekeepuuid restorenogcsuspend restorefnolow restorenoclock" -- env TSDB_RESTORE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb $(if $(filter /%,$(B)),,$(CURDIR)/)$(B)/test_cluster @D@ restore
 	$(MUT) --name restore2 --list "restoreresumenewest" -- env TSDB_RESTORE_MUTANT=@M@ TSDBD=$(B)/tsdbd \
 	    TSDB_CLI=$(B)/tsdb $(if $(filter /%,$(B)),,$(CURDIR)/)$(B)/test_cluster @D@ restore2

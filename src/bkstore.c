@@ -1686,6 +1686,8 @@ static bool bks_kind_name_ok(uint8_t kind, const char *name)
         return !strcmp(name, "RSTATE");
     case BK_FILE_PPOS:
         return !strcmp(name, "PPOS");
+    case BK_FILE_CLOCK:
+        return !strcmp(name, "CLOCK");
     default:
         return false;
     }
