@@ -18,6 +18,7 @@
  *  - the table is rebuilt at open from the granule index of every part (latest_build), by blocks of ids.
  */
 #include "internal.h"
+#include "fpmode.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -864,6 +865,22 @@ static void *build_thread(void *arg)
     return NULL;
 }
 
+/* The opening thread takes blocks too: the entries' float32 values are widened (gx_load's GK_F32, which DAZ would
+ * zero) and narrowed back (slot_of_last) at round-to-nearest, as on the helpers, which tsdb_thread_create starts at
+ * it, whatever the opener's mode; the opener's mode put back (fpmode.h). noinline: see there. */
+static __attribute__((noinline)) void build_here_body(lb_job *j) { build_thread(j); }
+
+static void build_here(lb_job *j)
+{
+    if (fp_test_mutant == FP_MUT_LTAB) { /* planted: the opener's mode */
+        build_here_body(j);
+        return;
+    }
+    fp_mode m = fp_nearest();
+    build_here_body(j);
+    fp_restore(m);
+}
+
 int latest_build(eng *db)
 {
     ltab *t = db->lt;
@@ -897,7 +914,7 @@ int latest_build(eng *db)
     for (int i = 1; i < nt; i++)
         if (tsdb_thread_create(&th[started], build_thread, &j) == 0)
             started++;
-    build_thread(&j);
+    build_here(&j);
     for (int i = 0; i < started; i++)
         pthread_join(th[i], NULL);
     int rc = atomic_load(&j.rc);

@@ -59,7 +59,7 @@ emu() {
     local cpu=$1 t=$2 before=$fail try
     for try in 1 2; do
         local args=()
-        case $t in test_levels) ;; test_*) args=("$(mktemp -d "$scratch/$t.XXXXXX")") ;; esac
+        case $t in test_*) args=("$(mktemp -d "$scratch/$t.XXXXXX")") ;; esac
         TSDB_RS_QUICK=1 run in_time "$qemu" -cpu "$cpu" "$b/$t" "${args[@]}"
         case $rc in 124 | 137) ;; *) return ;; esac
         if [ "$try" = 1 ]; then
@@ -73,7 +73,7 @@ emu() {
 export TSDBD=$b/tsdbd
 for t in test_levels test_rs test_tsdb test_types codec-bench type-bench; do
     args=()
-    case $t in test_*) [ $t != test_levels ] && args=("$scratch") ;; esac
+    case $t in test_*) args=("$scratch") ;; esac
     TSDB_CPU=v2 run "$b/$t" "${args[@]}"
 done
 if [ -z "$qemu" ] || ! [ -x "$qemu" ]; then

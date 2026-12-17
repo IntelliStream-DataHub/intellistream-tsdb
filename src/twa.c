@@ -29,6 +29,7 @@
  * parts of segments outside [start, end) are cut off.
  */
 #include "internal.h"
+#include "fpmode.h"
 #include "eccache.h"
 #include "tsdb_protocol.h"
 
@@ -874,8 +875,25 @@ done:
     return rc;
 }
 
+static __attribute__((noinline)) int query_twa(eng *db, uint32_t series, int64_t start, int64_t end,
+                                               const bucketer *bk, const tsdb_twa_opts *opts, tsdb_twa_bucket **out,
+                                               size_t *nout);
+
+/* areas and averages at round-to-nearest whatever the caller's mode, the caller's mode put back (fpmode.h) */
 int eng_query_twa(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk,
                   const tsdb_twa_opts *opts, tsdb_twa_bucket **out, size_t *nout)
+{
+    if (fp_test_mutant == FP_MUT_TWA) /* planted: the caller's mode */
+        return query_twa(db, series, start, end, bk, opts, out, nout);
+    fp_mode m = fp_nearest();
+    int rc = query_twa(db, series, start, end, bk, opts, out, nout);
+    fp_restore(m);
+    return rc;
+}
+
+static __attribute__((noinline)) int query_twa(eng *db, uint32_t series, int64_t start, int64_t end,
+                                               const bucketer *bk, const tsdb_twa_opts *opts, tsdb_twa_bucket **out,
+                                               size_t *nout)
 {
     *out = NULL;
     *nout = 0;

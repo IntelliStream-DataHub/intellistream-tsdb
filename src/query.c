@@ -27,6 +27,7 @@
  * nulls, and a bucket whose rows are all null is reported with count 0.
  */
 #include "internal.h"
+#include "fpmode.h"
 #include "eccache.h"
 
 #include <float.h>
@@ -2316,8 +2317,10 @@ static int bq_window(void *ctx, int64_t start, int64_t end, void **out, size_t *
     return 0;
 }
 
-static int query_buckets(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool spread,
-                         bool desc, size_t limit, void **out, size_t *nout)
+/* noinline: run between fp_nearest and fp_restore (fpmode.h), which the compiler does not order arithmetic against */
+static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int64_t start, int64_t end,
+                                                   const bucketer *bk, bool spread, bool desc, size_t limit,
+                                                   void **out, size_t *nout)
 {
     *out = NULL;
     *nout = 0;
@@ -2342,16 +2345,35 @@ static int query_buckets(eng *db, uint32_t series, int64_t start, int64_t end, c
     return rc;
 }
 
+/* Sums, variances (long double too) and spreads at round-to-nearest whatever the caller's mode, the same bits as the
+ * scheduler's helpers, which start at it (fpmode.h); the caller's mode is put back. */
+int fp_test_mutant;
+
 int eng_query_group(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
                     size_t limit, tsdb_bucket **out, size_t *nout)
 {
-    return query_buckets(db, series, start, end, bk, false, desc, limit, (void **)out, nout);
+    fp_mode m = fp_nearest();
+    int rc = query_buckets(db, series, start, end, bk, false, desc, limit, (void **)out, nout);
+    fp_restore(m);
+    return rc;
 }
 
 int eng_query_spread(eng *db, uint32_t series, int64_t start, int64_t end, const bucketer *bk, bool desc,
                      size_t limit, tsdb_spread_bucket **out, size_t *nout)
 {
-    return query_buckets(db, series, start, end, bk, true, desc, limit, (void **)out, nout);
+#if defined(__SSE2__)
+    if (fp_test_mutant == FP_MUT_X87) { /* planted: MXCSR only, the x87 word (int_variance's long double) left alone */
+        unsigned c = _mm_getcsr();
+        _mm_setcsr(c & ~FP_CSR_MASK);
+        int rc = query_buckets(db, series, start, end, bk, true, desc, limit, (void **)out, nout);
+        _mm_setcsr(c);
+        return rc;
+    }
+#endif
+    fp_mode m = fp_nearest();
+    int rc = query_buckets(db, series, start, end, bk, true, desc, limit, (void **)out, nout);
+    fp_restore(m);
+    return rc;
 }
 
 /* -------------------------------------------------------------------- raw */
@@ -3135,8 +3157,37 @@ static int lttb_ring_send(lttb_ring *g, slot_fn fn, void *ctx)
     return 0;
 }
 
+/* LTTB's triangle areas at round-to-nearest (fpmode.h); the caller's callback runs in the caller's mode again */
+typedef struct {
+    slot_fn fn;
+    void *ctx;
+    fp_mode m;
+} lttb_host;
+
+static int lttb_host_fn(void *arg, const int64_t *ts, const void *v, size_t n)
+{
+    lttb_host *h = arg;
+    if (fp_test_mutant != FP_MUT_LTTB) /* planted otherwise: the callback at nearest */
+        fp_restore(h->m);
+    int rc = h->fn(h->ctx, ts, v, n);
+    h->m = fp_nearest(); /* a mode the callback set is the caller's from now on */
+    return rc;
+}
+
+static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_t start, int64_t end,
+                                                size_t threshold, bool desc, size_t keep, slot_fn fn, void *ctx);
+
 int eng_query_lttb(eng *db, uint32_t series, int64_t start, int64_t end, size_t threshold, bool desc, size_t keep,
                    slot_fn fn, void *ctx)
+{
+    lttb_host h = {fn, ctx, fp_nearest()};
+    int rc = query_lttb(db, series, start, end, threshold, desc, keep, lttb_host_fn, &h);
+    fp_restore(h.m);
+    return rc;
+}
+
+static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_t start, int64_t end,
+                                                size_t threshold, bool desc, size_t keep, slot_fn fn, void *ctx)
 {
     if (threshold < 3)
         return TSDB_ERR_INVALID;

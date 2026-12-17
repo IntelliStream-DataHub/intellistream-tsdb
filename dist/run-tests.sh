@@ -23,7 +23,7 @@ run() {
 }
 echo "glibc: $(getconf GNU_LIBC_VERSION 2>/dev/null); kernel: $(uname -r)"
 grep -m1 "model name" /proc/cpuinfo 2>/dev/null
-run "$here/test_levels"
+run "$here/test_levels" "$scratch"
 run "$here/test_rs" "$scratch"
 for level in v2 v3 v4 zen4 zen5; do
     for t in test_tsdb test_types test_group; do

@@ -6,6 +6,17 @@ All notable changes to tsdb are listed here, newest first. The format follows
 [docs/compatibility.md](docs/compatibility.md): before 1.0, a 0.x release may still change the
 disk format and the wire protocol.
 
+## [Unreleased]
+
+### Fixed
+
+- Answers and stored granule statistics no longer depend on the floating-point mode of the host's threads: bucket,
+  spread, TWA and LTTB queries (and `tsdb_query_multi`), the part writer's granule statistics and every engine thread
+  (the index's derived TWA areas and float32 forms, a merge's copied granule entries and the latest table's build
+  included) run at round-to-nearest with flush-to-zero and denormals-are-zero off and the x87 word at its default, and put the
+  caller's mode back. Before, a host under `FE_UPWARD` (or built with `-ffast-math`) got sums that also depended on
+  `query_threads`, and wrote parts whose statistics differed from those written at round-to-nearest.
+
 ## [0.12.1] - 2026-12-15
 
 **Compat triple & upgrades:** `0.12.1` keeps the `0.12.0` compat triple (`FORMAT_VERSION`, `META_SNAP_VERSION`, `PL_CL_VERSION`) at **`11 14 13`** (`level 1`; wire protocol **`16`**, floor **`16`**; embedded C ABI **`8`**). Rolling binary upgrades from `0.12.0` are supported (`tsdb cluster upgrade check` / `node prepare` / `upgrade finish`); upgrades from `0.11.x` still require the maintenance window described under `0.12.0`.

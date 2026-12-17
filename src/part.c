@@ -22,6 +22,7 @@
  * p<partition>_<min_block>_<max_block>_<level>.part, which makes it visible.
  */
 #include "internal.h"
+#include "fpmode.h"
 #include "eccache.h"
 #include "ecgc.h"
 #include "ecpart.h"
@@ -687,6 +688,45 @@ static int pw_push_index(part_writer *w, const granule *g)
     return w->len >= PW_FLUSH_BYTES ? pw_flush(w) : 0;
 }
 
+/* A granule's statistics and TWA areas are stored: computed at round-to-nearest whatever the mode of the thread that
+ * writes (a host's large insert, a flush, a merge), the caller's mode put back (fpmode.h). noinline: the compiler does
+ * not order arithmetic against the control register. */
+static __attribute__((noinline)) void pw_stats_body(int type, const int64_t *ts, const void *v, size_t n, granule *g)
+{
+    granule_stats(type, v, n, g);
+    granule_twa(type, ts, v, n, g);
+}
+
+static void pw_stats(int type, const int64_t *ts, const void *v, size_t n, granule *g)
+{
+    if (fp_test_mutant == FP_MUT_PW) { /* planted: the writing thread's mode */
+        pw_stats_body(type, ts, v, n, g);
+        return;
+    }
+    fp_mode m = fp_nearest();
+    pw_stats_body(type, ts, v, n, g);
+    fp_restore(m);
+}
+
+/* A copied granule's entry is loaded whole and stored again: its float32 statistics widened (which DAZ would zero) and
+ * its derived TWA areas computed (gix_dstep, gix_dlin) at round-to-nearest whatever the mode of the merging thread
+ * (tsdb_optimize runs on the caller's), the caller's mode put back (fpmode.h). */
+static __attribute__((noinline)) void pw_copy_load_body(const part *src, uint32_t i, granule *g)
+{
+    gx_load(src, i, GW_ALL, g);
+}
+
+static void pw_copy_load(const part *src, uint32_t i, granule *g)
+{
+    if (fp_test_mutant == FP_MUT_COPY) { /* planted: the merging thread's mode */
+        pw_copy_load_body(src, i, g);
+        return;
+    }
+    fp_mode m = fp_nearest();
+    pw_copy_load_body(src, i, g);
+    fp_restore(m);
+}
+
 static int pw_emit(part_writer *w, uint32_t series, int type, const int64_t *ts, const void *v, size_t n)
 {
     bool strict = eng_series_mode(w->db, series) != TS_MODE_DUP;
@@ -701,8 +741,7 @@ static int pw_emit(part_writer *w, uint32_t series, int type, const int64_t *ts,
     size_t vl = tl ? block_encode_vals(w->cc, w->zstd_level, w->value_codec, type, v, n, start + tl) : 0;
     if (!vl)
         return TSDB_ERR_NOMEM;
-    granule_stats(type, v, n, &g);
-    granule_twa(type, ts, v, n, &g);
+    pw_stats(type, ts, v, n, &g);
     if (strict)
         g.tw_flags |= GT_STRICT_TS;
     if (w->lf_on && lf_granule(&w->lf, &w->nlf, &w->lfcap, series, type, ts, v, n, g.nulls) != 0)
@@ -975,7 +1014,7 @@ int pw_copy_granule(part_writer *w, const part *src, uint32_t i)
     granule gb;
     memset(&gb, 0, sizeof gb);
     IX_HOOK(src, i, IX_COPY);
-    gx_load(src, i, GW_ALL, &gb);
+    pw_copy_load(src, i, &gb);
     const granule *g = &gb;
     size_t len = (size_t)g->ts_len + g->val_len;
     if (g->off < src->hdr_len || g->off > src->index_off || len > src->index_off - g->off)
