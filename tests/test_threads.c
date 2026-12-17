@@ -360,6 +360,9 @@ static const fmode fmodes[] = {
     {"x87 upward only", -1, 0, 0x0b00},
     {"x87 toward zero, 53-bit precision", -1, 0, 0x0e00},
     {"FTZ and DAZ", -1, 0x8040, 0},
+#elif defined(__aarch64__)
+    {"FZ", -1, 0x01000000, 0}, /* FPCR flush-to-zero, as -ffast-math sets it */
+    {"FZ and FE_UPWARD", FE_UPWARD, 0x01000000, 0},
 #endif
 };
 
@@ -375,6 +378,8 @@ static fstate fstate_now(void)
 #if defined(__SSE2__)
     f.csr = _mm_getcsr() & FP_CSR_MASK;
     f.cw = fp_x87_get() & FP_X87_MASK;
+#elif defined(__aarch64__)
+    f.csr = (unsigned)(fp_fpcr_get() & FP_FPCR_MASK);
 #endif
     return f;
 }
@@ -388,6 +393,9 @@ static void mode_set(const fmode *m)
         _mm_setcsr(_mm_getcsr() | m->csr);
     if (m->cw)
         fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | m->cw));
+#elif defined(__aarch64__)
+    if (m->csr)
+        fp_fpcr_set(fp_fpcr_get() | m->csr);
 #endif
 }
 
@@ -397,6 +405,8 @@ static void mode_reset(void)
 #if defined(__SSE2__)
     _mm_setcsr(_mm_getcsr() & ~FP_CSR_MASK);
     fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | FP_X87_NEAR));
+#elif defined(__aarch64__)
+    fp_fpcr_set(fp_fpcr_get() & ~FP_FPCR_MASK);
 #endif
 }
 
@@ -440,6 +450,49 @@ static void thread_start_modes(void)
               fmodes[k].name);
         CHECK(fstate_eq(after, want), "tsdb_thread_create under %s: the creator's mode is not put back",
               fmodes[k].name);
+    }
+}
+
+/* fp_restore keeps the exception flags the arithmetic between fp_nearest and it raised, in every mode, as if the mode
+ * had not been changed (fpmode.h). Asked of the flags register itself (MXCSR on x86, which fetestexcept would OR with
+ * the x87 status word that long double arithmetic sets; FPSR elsewhere), with float arithmetic only. */
+/* the volatile local keeps GCC's IPA constant propagation (third.constprop) from folding 1.0 / 3.0 at -O3: the clone
+ * still divides at run time (no noclone, which is GCC's alone and an unknown attribute to clang) */
+static __attribute__((noinline)) double third(double x)
+{
+    volatile double v = x;
+    return v / 3.0;
+}
+
+static bool sse_inexact(void)
+{
+#if defined(__SSE2__)
+    return (_mm_getcsr() & 0x20) != 0; /* PE */
+#else
+    return fetestexcept(FE_INEXACT) != 0;
+#endif
+}
+
+static void restore_keeps_flags(void)
+{
+    for (size_t k = 0; k < sizeof fmodes / sizeof *fmodes; k++) {
+        mode_set(&fmodes[k]);
+        fstate want = fstate_now();
+        feclearexcept(FE_ALL_EXCEPT);
+#if defined(__SSE2__)
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+#endif
+        fp_mode m = fp_nearest();
+        volatile double r = third(1.0);
+        (void)r;
+        fp_restore(m);
+        bool kept = sse_inexact();
+        fstate after = fstate_now();
+        mode_reset();
+        feclearexcept(FE_ALL_EXCEPT);
+        CHECK(kept, "fp_restore under %s: the inexact flag raised between fp_nearest and it was not kept",
+              fmodes[k].name);
+        CHECK(fstate_eq(after, want), "fp_restore under %s: the mode is not put back", fmodes[k].name);
     }
 }
 
@@ -579,6 +632,7 @@ int main(int argc, char **argv)
     /* rounding modes: the caller in the mode at one thread and fanned out, the database opened in it with the caller
      * at nearest (only the helpers' mode can differ), and both */
     thread_start_modes();
+    restore_keeps_flags();
     int mode_cases = 0, mode_bad = 0;
     for (size_t k = 0; k < sizeof fmodes / sizeof *fmodes; k++) {
         mode_bad += mode_case(dir, &fmodes[k], 1, false, true, &ref);

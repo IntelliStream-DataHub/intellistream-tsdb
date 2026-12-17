@@ -167,6 +167,17 @@ The Linux library hides the `tsdb_test_*` hooks (tools/libtsdb.map); the macOS l
 `nm -gU build/libtsdb.dylib | grep -c tsdb_test_`, expected 0, and `nm -gU build/libtsdb.dylib | grep -c ' _tsdb_'`,
 about 100). If the dylib fails to link or the hooks are still listed, say so.
 
+## Rounding modes on arm64 (cov-fpmode, 2026-12-17)
+
+`src/fpmode.h` reads and writes FPCR on arm64 (rounding, flush-to-zero; `mrs`/`msr`), and `test_threads` and
+`test_levels` have FZ cases there that nobody here could run (an x86 machine runs only a cross-compiled check of
+the header under qemu). On the Mac: `make build/test_threads build/test_levels`, then `build/test_threads /tmp` and
+`build/test_levels /tmp`; both must end with 0 failures, and the lines "a thread created under FZ" and "parts written
+under 4 other modes: 4 byte-identical" must be there. If `fp_restore under FZ` or any "differ" line shows, say so.
+Then `build/test_levels /tmp --mutant copynofp` and `build/test_levels /tmp --mutant ltabnofp`: each should exit 1 with a
+line "... under FZ differ ..." (the planted bug seen). Say what each printed last and its exit code: if both are caught,
+`make test` runs them on arm64 too (the Makefile skips them there until then).
+
 ## Send back
 
 The whole `~/tsdb-mac-report` directory (`tar czf tsdb-mac-report.tgz -C ~ tsdb-mac-report`), or if that is too

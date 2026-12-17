@@ -260,7 +260,7 @@ int tierfill_eng_start(eng *db)
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 256 * 1024);
-    int rc = pthread_create(&w->th, &at, tierfill_worker_main, w);
+    int rc = tsdb_thread_create_attr(&w->th, &at, tierfill_worker_main, w);
     pthread_attr_destroy(&at);
     if (rc != 0) {
         atomic_store(&w->refs, 1);

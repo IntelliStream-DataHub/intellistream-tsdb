@@ -270,6 +270,16 @@ static inline int tsdb_rename_noreplace(int dirfd, const char *from, const char 
 
 #endif /* __APPLE__ */
 
+/* pthread_create with the caller's attributes (detached, a stack size of its own), the thread started at
+ * round-to-nearest like tsdb_thread_create's */
+static inline int tsdb_thread_create_attr(pthread_t *t, const pthread_attr_t *at, void *(*fn)(void *), void *arg)
+{
+    fp_mode m = fp_nearest();
+    int rc = pthread_create(t, at, fn, arg);
+    fp_restore(m);
+    return rc;
+}
+
 static inline void tsdb_cond_deadline_ns(struct timespec *ts, int64_t ns)
 {
     clock_gettime(TSDB_COND_CLOCK, ts);

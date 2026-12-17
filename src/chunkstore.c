@@ -3400,7 +3400,7 @@ int chunk_be_open2(chunk_backend **out, const char *const *paths, int n, const u
                     .ro = ro,
                 };
                 if (paths[i] && chunk_raw_is_path(paths[i])) {
-                    if (pthread_create(&th[i], NULL, be_preopen_fn, &pre[i]) == 0) {
+                    if (tsdb_thread_create_attr(&th[i], NULL, be_preopen_fn, &pre[i]) == 0) {
                         spawned[i] = true;
                         pre_used[i] = true;
                     }

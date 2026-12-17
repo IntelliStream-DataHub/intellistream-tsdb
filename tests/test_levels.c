@@ -2035,12 +2035,16 @@ static void parts_latest(const char *dir, void (*mode)(void *), void *arg, tsdb_
     int want_fe = fegetround();
 #if defined(__SSE2__)
     unsigned want_csr = _mm_getcsr() & FP_CSR_MASK, want_cw = fp_x87_get() & FP_X87_MASK;
+#elif defined(__aarch64__)
+    uint64_t want_fpcr = fp_fpcr_get() & FP_FPCR_MASK;
 #endif
     int rc = tsdb_open(dir, &o, &db);
     /* the open built the latest table from these parts at round-to-nearest (latest_build): the mode is put back */
     bool back = fegetround() == want_fe;
 #if defined(__SSE2__)
     back = back && (_mm_getcsr() & FP_CSR_MASK) == want_csr && (fp_x87_get() & FP_X87_MASK) == want_cw;
+#elif defined(__aarch64__)
+    back = back && (fp_fpcr_get() & FP_FPCR_MASK) == want_fpcr;
 #endif
     if (!back)
         fprintf(stderr, "an open of the parts did not put the opening thread's mode back\n");
@@ -2049,6 +2053,8 @@ static void parts_latest(const char *dir, void (*mode)(void *), void *arg, tsdb_
 #if defined(__SSE2__)
     _mm_setcsr(_mm_getcsr() & ~FP_CSR_MASK);
     fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | FP_X87_NEAR));
+#elif defined(__aarch64__)
+    fp_fpcr_set(fp_fpcr_get() & ~FP_FPCR_MASK);
 #endif
     CHECK(rc == 0);
     if (rc)
@@ -2063,11 +2069,15 @@ static void parts_latest(const char *dir, void (*mode)(void *), void *arg, tsdb_
     CHECK(tsdb_close(db) == 0);
 }
 
+static bool latest_same1(const tsdb_latest_result *a, const tsdb_latest_result *b)
+{
+    return a->status == b->status && a->kind == b->kind && a->ts == b->ts && !memcmp(&a->v, &b->v, sizeof a->v);
+}
+
 static bool latest_same(const tsdb_latest_result *a, const tsdb_latest_result *b)
 {
     for (int k = 0; k < PM_SERIES; k++)
-        if (a[k].status != b[k].status || a[k].kind != b[k].kind || a[k].ts != b[k].ts ||
-            memcmp(&a[k].v, &b[k].v, sizeof a[k].v))
+        if (!latest_same1(&a[k], &b[k]))
             return false;
     return true;
 }
@@ -2087,6 +2097,8 @@ static void pm_set(void *arg)
     _mm_setcsr(_mm_getcsr() | m->csr);
     if (m->cw)
         fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | m->cw));
+#elif defined(__aarch64__)
+    fp_fpcr_set(fp_fpcr_get() | m->csr);
 #endif
 }
 
@@ -2104,6 +2116,8 @@ static void parts_under_modes(const char *scratch)
 #if defined(__SSE2__)
         {"FTZ and DAZ", -1, 0x8040, 0},
         {"x87 upward only", -1, 0, 0x0b00},
+#elif defined(__aarch64__)
+        {"FZ", -1, 0x01000000, 0}, /* FPCR flush-to-zero, as -ffast-math sets it */
 #endif
     };
     char dir[1024], refdir[1040];
@@ -2129,6 +2143,9 @@ static void parts_under_modes(const char *scratch)
         if (modes[k].cw)
             fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | modes[k].cw));
         unsigned want_csr = _mm_getcsr() & FP_CSR_MASK, want_cw = fp_x87_get() & FP_X87_MASK;
+#elif defined(__aarch64__)
+        fp_fpcr_set(fp_fpcr_get() | modes[k].csr);
+        uint64_t want_fpcr = fp_fpcr_get() & FP_FPCR_MASK;
 #endif
         int want_fe = fegetround();
         parts_write(dir);
@@ -2137,6 +2154,9 @@ static void parts_under_modes(const char *scratch)
         back = back && (_mm_getcsr() & FP_CSR_MASK) == want_csr && (fp_x87_get() & FP_X87_MASK) == want_cw;
         _mm_setcsr(_mm_getcsr() & ~FP_CSR_MASK);
         fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | FP_X87_NEAR));
+#elif defined(__aarch64__)
+        back = back && (fp_fpcr_get() & FP_FPCR_MASK) == want_fpcr;
+        fp_fpcr_set(fp_fpcr_get() & ~FP_FPCR_MASK);
 #endif
         fesetround(FE_TONEAREST);
         size_t len;
@@ -2172,7 +2192,8 @@ static void parts_under_modes(const char *scratch)
         bool same_latest = latest_same(lgot, lref);
         if (!same_latest)
             for (int s = 0; s < PM_SERIES; s++)
-                fprintf(stderr, "latest values after an open under %s differ from round-to-nearest's: s%d %016llx vs "
+                if (!latest_same1(&lgot[s], &lref[s]))
+                    fprintf(stderr, "latest values after an open under %s differ from round-to-nearest's: s%d %016llx vs "
                                 "%016llx\n",
                         modes[k].name, s, (unsigned long long)lgot[s].v.i64, (unsigned long long)lref[s].v.i64);
         CHECK(same_latest);
@@ -2232,7 +2253,41 @@ static char *cls_layout(const char *dir)
     return out;
 }
 
-static char *cls_write(const char *dir)
+int tsdb_test_observe(tsdb *t); /* volumes.c: cls_observe on every part of the root volume, in this thread */
+
+/* rows of one series, from `ts`: at most 10000 per call, so every call goes through the WAL into the memtable */
+static void cls_put(tsdb *db, tsdb_sid s, const int64_t *ts, size_t n)
+{
+    double *v = malloc(n * sizeof *v);
+    for (size_t i = 0; i < n; i++)
+        v[i] = (double)i;
+    for (size_t i = 0; i < n; i += 10000) {
+        tsdb_values w = {.type = TSDB_FLOAT64, .values = v + i};
+        CHECK(tsdb_insert_series_values(db, s, ts + i, &w, MIN(10000, n - i)) == 0);
+    }
+    free(v);
+}
+
+/* n timestamps from `from`, the last exactly `span` later (so tmax - tmin is that exactly) */
+static int64_t *cls_ts(int64_t from, int64_t span, size_t n)
+{
+    int64_t *ts = malloc(n * sizeof *ts);
+    for (size_t i = 0; i < n; i++)
+        ts[i] = from + (int64_t)((unsigned __int128)i * (uint64_t)span / (n - 1));
+    return ts;
+}
+
+/* Each case puts a rate on a class edge, where the double arithmetic decides it (rate * length against a multiple
+ * of 8 granules; the quotient's rounding moves the product across under FE_DOWNWARD and FE_TOWARDZERO):
+ *   CLS_FRESH: a series' first rows (decide_fresh_ex), 8 granules over exactly one base partition: class 0;
+ *   CLS_GUARD: a series of class 1 whose memtable rows run at exactly 2x its band's top (16 granules a day): the flush
+ *              in this thread (tsdb_flush) moves it to class 0 (cls_flush_guard);
+ *   CLS_OBS:   a series of class 0 whose part holds exactly half a band's bottom (4 granules in the day): an observation
+ *              in this thread (cls_observe, which the merge thread runs on an idle partition) leaves it there. */
+enum { CLS_FRESH, CLS_GUARD, CLS_OBS };
+static const char *const cls_case_name[] = {"a fresh series", "the flush guard", "an observed part"};
+
+static char *cls_write(const char *dir, int sc)
 {
     rm_rf(dir);
     tsdb_options o;
@@ -2240,33 +2295,74 @@ static char *cls_write(const char *dir)
     o.clock_ms = parts_clock;
     o.fsync = 0;
     o.merge_threads = 0;
+    o.flush_interval_ms = 3600 * 1000; /* only this thread flushes: the flusher's thread starts at nearest */
     tsdb *db;
     CHECK(tsdb_open(dir, &o, &db) == 0);
-    size_t n = 8 * (size_t)o.granule_rows + 1;
-    int64_t *ts = malloc(n * sizeof *ts);
-    double *v = malloc(n * sizeof *v);
-    for (size_t i = 0; i < n; i++) /* tmax - tmin: exactly one base partition */
-        ts[i] = 1735689600000LL + (int64_t)((unsigned __int128)i * (uint64_t)o.partition_ms / (n - 1)),
-        v[i] = (double)i;
-    tsdb_sid a, b;
-    CHECK(tsdb_series_create(db, "large", TSDB_FLOAT64, NULL, &a) == 0);
-    CHECK(tsdb_series_create(db, "small", TSDB_FLOAT64, NULL, &b) == 0);
-    tsdb_values vv = {.type = TSDB_FLOAT64, .values = v};
-    CHECK(tsdb_insert_series_values(db, a, ts, &vv, n) == 0);
-    for (size_t i = 0; i < n; i += 50) {
-        tsdb_values w = {.type = TSDB_FLOAT64, .values = v + i};
-        CHECK(tsdb_insert_series_values(db, b, ts + i, &w, MIN(50, n - i)) == 0);
+    const int64_t base = 1735689600000LL, day = o.partition_ms;
+    const size_t t = 8 * (size_t)o.granule_rows; /* target_rows */
+    tsdb_sid obs = 0;
+    if (sc == CLS_FRESH) {
+        size_t n = t + 1;
+        int64_t *ts = cls_ts(base, day, n);
+        double *v = malloc(n * sizeof *v);
+        for (size_t i = 0; i < n; i++)
+            v[i] = (double)i;
+        tsdb_sid a, b;
+        CHECK(tsdb_series_create(db, "large", TSDB_FLOAT64, NULL, &a) == 0);
+        CHECK(tsdb_series_create(db, "small", TSDB_FLOAT64, NULL, &b) == 0);
+        tsdb_values vv = {.type = TSDB_FLOAT64, .values = v};
+        CHECK(tsdb_insert_series_values(db, a, ts, &vv, n) == 0);
+        for (size_t i = 0; i < n; i += 50) {
+            tsdb_values w = {.type = TSDB_FLOAT64, .values = v + i};
+            CHECK(tsdb_insert_series_values(db, b, ts + i, &w, MIN(50, n - i)) == 0);
+        }
+        free(ts);
+        free(v);
+    } else if (sc == CLS_GUARD) {
+        tsdb_sid s;
+        CHECK(tsdb_series_create(db, "guard", TSDB_FLOAT64, NULL, &s) == 0);
+        int64_t *slow = cls_ts(base, day - 1000, 20000); /* about 2.4 granules a day: class 1 */
+        cls_put(db, s, slow, 20000);
+        free(slow);
+        CHECK(tsdb_flush(db) == 0);
+        int cls = -1;
+        CHECK(tsdb_series_class(db, s, &cls) == 0 && cls == 1);
+        size_t n = 2 * t + 1;
+        int64_t *fast = cls_ts(base + day, day, n);
+        cls_put(db, s, fast, n);
+        free(fast);
+    } else {
+        tsdb_sid s;
+        CHECK(tsdb_series_create(db, "observed", TSDB_FLOAT64, NULL, &s) == 0);
+        int64_t seed[64]; /* fast first rows, flushed alone: the series is decided class 0 before the slow day */
+        for (size_t i = 0; i < 64; i++)
+            seed[i] = base + (int64_t)i * 1000;
+        cls_put(db, s, seed, 64);
+        CHECK(tsdb_flush(db) == 0);
+        int cls = -1;
+        CHECK(tsdb_series_class(db, s, &cls) == 0 && cls == 0);
+        size_t n = t / 2; /* the next day: a class-0 part of t / 2 rows spanning most of it, rate * length == t / 2 */
+        int64_t *ts = cls_ts(base + day, day - 1000, n);
+        cls_put(db, s, ts, n);
+        free(ts);
+        obs = s;
     }
     CHECK(tsdb_flush(db) == 0);
+    if (sc == CLS_OBS) {
+        CHECK(tsdb_test_observe(db) == 0);
+        /* the reference stays in class 0 (rate * length == t / 2 exactly at round-to-nearest), or the case has no
+         * edge to fall off and the mutant obsnofp could not be caught */
+        int cls = -1;
+        if (fegetround() == FE_TONEAREST)
+            CHECK(tsdb_series_class(db, obs, &cls) == 0 && cls == 0);
+    }
     CHECK(tsdb_close(db) == 0);
-    free(ts);
-    free(v);
     char *got = cls_layout(dir);
     rm_rf(dir);
     return got;
 }
 
-static void classes_under_modes(const char *scratch)
+static void classes_under_modes(const char *scratch, int only)
 {
     static const struct {
         const char *name;
@@ -2274,40 +2370,45 @@ static void classes_under_modes(const char *scratch)
     } modes[] = {{"FE_UPWARD", FE_UPWARD}, {"FE_DOWNWARD", FE_DOWNWARD}, {"FE_TOWARDZERO", FE_TOWARDZERO}};
     char dir[1024];
     snprintf(dir, sizeof dir, "%s/test_levels_cls_%d", scratch, (int)getpid());
-    fesetround(FE_TONEAREST);
-    char *ref = cls_write(dir);
-    int ok = 0;
-    for (size_t k = 0; k < sizeof modes / sizeof *modes; k++) {
-        fesetround(modes[k].fe);
-        char *got = cls_write(dir);
-        bool back = fegetround() == modes[k].fe;
+    for (int sc = CLS_FRESH; sc <= CLS_OBS; sc++) {
+        if (only >= 0 && sc != only)
+            continue;
         fesetround(FE_TONEAREST);
-        bool same = strcmp(got, ref) == 0;
-        if (!same)
-            fprintf(stderr, "classes chosen under %s differ from round-to-nearest's: %s vs %s\n", modes[k].name, got,
-                    ref);
-        if (!back)
-            fprintf(stderr, "classes chosen under %s: the writer's mode was not put back\n", modes[k].name);
-        CHECK(same);
-        CHECK(back);
-        ok += same && back;
-        free(got);
+        char *ref = cls_write(dir, sc);
+        int ok = 0;
+        for (size_t k = 0; k < sizeof modes / sizeof *modes; k++) {
+            fesetround(modes[k].fe);
+            char *got = cls_write(dir, sc);
+            bool back = fegetround() == modes[k].fe;
+            fesetround(FE_TONEAREST);
+            bool same = strcmp(got, ref) == 0;
+            if (!same)
+                fprintf(stderr, "classes chosen for %s under %s differ from round-to-nearest's: %s vs %s\n",
+                        cls_case_name[sc], modes[k].name, got, ref);
+            if (!back)
+                fprintf(stderr, "classes chosen for %s under %s: the writer's mode was not put back\n",
+                        cls_case_name[sc], modes[k].name);
+            CHECK(same);
+            CHECK(back);
+            ok += same && back;
+            free(got);
+        }
+        printf("classes chosen for %s under %zu other modes: %d as at round-to-nearest (%s)\n", cls_case_name[sc],
+               sizeof modes / sizeof *modes, ok, ref);
+        free(ref);
     }
-    printf("classes chosen under %zu other modes: %d as at round-to-nearest (%s)\n", sizeof modes / sizeof *modes, ok,
-           ref);
-    free(ref);
 }
 
 int main(int argc, char **argv)
 {
-    /* test_levels [scratch] [--mutant pwnofp|ixnofp|copynofp|ltabnofp|clsnofp]: the planted bug runs the parts-under-modes
+    /* test_levels [scratch] [--mutant pwnofp|ixnofp|copynofp|ltabnofp|clsnofp|guardnofp|obsnofp]: the planted bug runs the parts-under-modes
      * check alone */
     if (argc > 3 && !strcmp(argv[2], "--mutant")) {
         static const struct {
             const char *name;
             int mut;
         } muts[] = {{"pwnofp", FP_MUT_PW}, {"ixnofp", FP_MUT_IX}, {"copynofp", FP_MUT_COPY}, {"ltabnofp", FP_MUT_LTAB},
-                      {"clsnofp", FP_MUT_CLS}};
+                      {"clsnofp", FP_MUT_CLS}, {"guardnofp", FP_MUT_GUARD}, {"obsnofp", FP_MUT_OBS}};
         for (size_t k = 0; k < sizeof muts / sizeof *muts; k++)
             if (!strcmp(argv[3], muts[k].name))
                 fp_test_mutant = muts[k].mut;
@@ -2315,8 +2416,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "unknown mutant %s\n", argv[3]);
             return 2;
         }
-        if (fp_test_mutant == FP_MUT_CLS)
-            classes_under_modes(argv[1]);
+        if (fp_test_mutant == FP_MUT_CLS || fp_test_mutant == FP_MUT_GUARD || fp_test_mutant == FP_MUT_OBS)
+            classes_under_modes(argv[1], fp_test_mutant == FP_MUT_CLS     ? CLS_FRESH
+                                         : fp_test_mutant == FP_MUT_GUARD ? CLS_GUARD
+                                                                          : CLS_OBS);
         else
             parts_under_modes(argv[1]);
         printf("test_levels: %d failures\n", failures);
@@ -2371,7 +2474,7 @@ int main(int argc, char **argv)
         tr_skip("the comparison", "one configuration on this CPU: nothing to compare");
     }
     parts_under_modes(argc > 1 ? argv[1] : "/tmp");
-    classes_under_modes(argc > 1 ? argv[1] : "/tmp");
+    classes_under_modes(argc > 1 ? argv[1] : "/tmp", -1);
     if (failures) {
         printf("test_levels: %d failures\n", failures);
         return 1;

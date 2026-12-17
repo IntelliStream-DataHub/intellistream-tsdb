@@ -715,7 +715,7 @@ test-units-i:
 	./$(B)/test_delete $(SCRATCH)
 	TSDBD=$(TSDBD) TSDB_CLI=$(B)/tsdb ./$(B)/test_v012 $(SCRATCH)
 	./$(B)/test_levels $(SCRATCH)
-	$(MUT) --name test_levels --rc 1 --grep 'under .* differ' --list "pwnofp ixnofp clsnofp$(if $(filter x86_64 amd64,$(shell uname -m)), copynofp ltabnofp)" -- ./$(B)/test_levels @D@ --mutant @M@ # granule statistics, the index's derived areas and float32 forms, a series' class decision, a merge's copied entries or the latest table's build in the caller's mode must fail the byte (or latest) comparison (the last two only under FTZ and DAZ: x86-64)
+	$(MUT) --name test_levels --rc 1 --grep 'under .* differ' --list "pwnofp ixnofp clsnofp guardnofp obsnofp$(if $(filter x86_64 amd64,$(shell uname -m)), copynofp ltabnofp)" -- ./$(B)/test_levels @D@ --mutant @M@ # granule statistics, the index's derived areas and float32 forms, a series' class decision (a fresh series, the flush guard, an observed part), a merge's copied entries or the latest table's build in the caller's mode must fail the byte (or latest) comparison (the last two only under FTZ and DAZ: x86-64; arm64's FZ case should catch them too, not yet seen on arm64 hardware: docs/tasks/macos.md)
 test-units-b2:
 	./$(B)/test_settle_oracle $(SCRATCH)
 	$(if $(EC_OBJ),tests/oracle_mutants.sh ./$(B)/test_settle_oracle $(SCRATCH) $(ORACLE_MUTANTS)) # each planted bug must fail it by its own line (EC builds: without TSDB_EC the oracle skips)

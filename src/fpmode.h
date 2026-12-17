@@ -23,14 +23,23 @@
  * bits are written, never the exception flags or masks, and the restore keeps flags the arithmetic raised, as if the
  * mode had not been changed.
  *
+ * On arm64 (Linux and macOS) it is FPCR: rounding and flush-to-zero alike; elsewhere fegetround/fesetround (rounding
+ * only).
+ *
  * Beyond the block layer, the same holds for every place that computes stored or answered float arithmetic: the part
  * writer's granule statistics and TWA areas (pw_emit), the index's derived areas (gix_encode_parsed), a merge's copied
  * entries (pw_copy_load), the latest table's build (latest_build), a series' class decisions from its rate
  * (decide_fresh_ex, cls_flush_guard, cls_observe), the bucket, spread, TWA and LTTB queries (eng_query_group,
- * eng_query_spread, eng_query_twa, eng_query_lttb; tsdb_query_multi and the bounds forms reach them), and every engine
- * thread, which tsdb_thread_create (compat.h) starts at the defaults so that the scheduler's helpers, the flusher and
- * the merges compute alike whatever the mode of the thread that opened the database. A host callback (LTTB's) runs in
- * the host's mode again.
+ * eng_query_spread, eng_query_twa, eng_query_lttb; tsdb_query_multi and the bounds forms reach them). Each of those
+ * sets the mode itself, on whatever thread it runs; besides, every thread the engine starts (tsdb_thread_create and
+ * tsdb_thread_create_attr, compat.h) starts at the defaults, as defence in depth: a computation added later without
+ * its own wrapper then still runs alike in the scheduler's helpers, the flusher and the merges, whatever the mode of
+ * the thread that opened the database (it is not what the tests prove: they prove each entry). A host callback
+ * (LTTB's) runs in the host's mode again.
+ *
+ * Not covered, on purpose: the statistics' estimates (stats_tenant.c hll_estimate, stats_hot.c residency scaling) are
+ * integers rounded from doubles, which a mode can move only at an exact half; and merge selection (merge.c, log1p) on
+ * tsdb_optimize's thread, whose layout depends on timing anyway, and never on what is answered or stored per row.
  *
  * The code between the two calls must be in a function the compiler cannot inline into the caller (GCC does not
  * model the control register, and would move arithmetic across the writes): the block_* wrappers call a noinline body.
@@ -75,6 +84,32 @@ static inline void fp_restore(fp_mode m)
         _mm_setcsr((_mm_getcsr() & ~FP_CSR_MASK) | (m.csr & FP_CSR_MASK));
     if ((m.cw & FP_X87_MASK) != FP_X87_NEAR) /* x87 flags are in the status word, which this leaves alone */
         fp_x87_set((unsigned short)((fp_x87_get() & ~FP_X87_MASK) | (m.cw & FP_X87_MASK)));
+}
+#elif defined(__aarch64__)
+#include <stdint.h>
+/* FPCR bits that change results: rounding (RMode, 22-23), flush-to-zero (FZ, 24), which a -ffast-math host sets
+ * (crtfastmath.o) as on x86, and FEAT_AFP's input flush and alternate handling (FIZ, AH: 0-1, RES0 without it, so
+ * clearing them writes nothing new). The exception flags are in FPSR, which neither call touches. */
+#define FP_FPCR_MASK 0x01c00003ull
+typedef uint64_t fp_mode;
+static inline uint64_t fp_fpcr_get(void)
+{
+    uint64_t r;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(r));
+    return r;
+}
+static inline void fp_fpcr_set(uint64_t r) { __asm__ volatile("msr fpcr, %0" : : "r"(r)); }
+static inline fp_mode fp_nearest(void)
+{
+    uint64_t m = fp_fpcr_get();
+    if (m & FP_FPCR_MASK)
+        fp_fpcr_set(m & ~FP_FPCR_MASK);
+    return m;
+}
+static inline void fp_restore(fp_mode m)
+{
+    if (m & FP_FPCR_MASK)
+        fp_fpcr_set((fp_fpcr_get() & ~FP_FPCR_MASK) | (m & FP_FPCR_MASK));
 }
 #else
 #include <fenv.h>

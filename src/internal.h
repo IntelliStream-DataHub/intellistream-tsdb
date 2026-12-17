@@ -2759,7 +2759,7 @@ extern void (*_Atomic merge_test_slot)(int ev, struct eng *db, const void *w, in
 enum { MERGE_MUT_NONE, MERGE_MUT_POLL, MERGE_MUT_LIFO };
 extern int merge_test_mutant;
 /* planted bugs of the round-to-nearest wrappers (fpmode.h; test_threads, test_levels --mutant) */
-enum { FP_MUT_TWA = 1, FP_MUT_PW, FP_MUT_X87, FP_MUT_IX, FP_MUT_COPY, FP_MUT_LTAB, FP_MUT_LTTB, FP_MUT_CLS };
+enum { FP_MUT_TWA = 1, FP_MUT_PW, FP_MUT_X87, FP_MUT_IX, FP_MUT_COPY, FP_MUT_LTAB, FP_MUT_LTTB, FP_MUT_CLS, FP_MUT_GUARD, FP_MUT_OBS };
 extern int fp_test_mutant;
 size_t partition_part_count_locked(struct eng *db, int64_t partition);
 void db_parts_insert_locked(struct eng *db, part *p);

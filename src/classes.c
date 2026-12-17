@@ -1535,6 +1535,8 @@ static __attribute__((noinline)) int flush_guard_at(eng *db, const memtable *m);
 
 int cls_flush_guard(eng *db, const memtable *m)
 {
+    if (fp_test_mutant == FP_MUT_GUARD) /* planted: the caller's mode */
+        return flush_guard_at(db, m);
     fp_mode fm = fp_nearest(); /* rates at round-to-nearest (decide_fresh_ex) */
     int rc = flush_guard_at(db, m);
     fp_restore(fm);
@@ -1587,6 +1589,8 @@ static __attribute__((noinline)) int observe_at(eng *db, part *p);
 
 int cls_observe(eng *db, part *p)
 {
+    if (fp_test_mutant == FP_MUT_OBS) /* planted: the caller's mode */
+        return observe_at(db, p);
     fp_mode m = fp_nearest(); /* rates at round-to-nearest (decide_fresh_ex) */
     int rc = observe_at(db, p);
     fp_restore(m);

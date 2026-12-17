@@ -1049,7 +1049,7 @@ chunk_scrub *chunk_scrub_start(chunk_store *st, const chunk_scrub_cfg *cfg)
 
     scrub_progress_load(sc);
 
-    if (pthread_create(&sc->thr, NULL, scrub_main, sc) != 0) {
+    if (tsdb_thread_create_attr(&sc->thr, NULL, scrub_main, sc) != 0) {
         if (sc->dirfd >= 0)
             close(sc->dirfd);
         pthread_cond_destroy(&sc->cv);

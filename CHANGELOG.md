@@ -11,10 +11,11 @@ disk format and the wire protocol.
 ### Fixed
 
 - Answers and stored granule statistics no longer depend on the floating-point mode of the host's threads: bucket,
-  spread, TWA and LTTB queries (and `tsdb_query_multi`), the part writer's granule statistics and every engine thread
-  (the index's derived TWA areas and float32 forms, a merge's copied granule entries and the latest table's build
-  included) run at round-to-nearest with flush-to-zero and denormals-are-zero off and the x87 word at its default, and put the
-  caller's mode back. Before, a host under `FE_UPWARD` (or built with `-ffast-math`) got sums that also depended on
+  spread, TWA and LTTB queries (and `tsdb_query_multi`), the part writer's granule statistics (the index's derived TWA
+  areas and float32 forms, a merge's copied granule entries, the latest table's build and the partition-class
+  decisions included) run at round-to-nearest with flush-to-zero and denormals-are-zero off and the x87 word at its
+  default (on arm64: FPCR's rounding and flush-to-zero), and put the caller's mode back, raised exception flags kept.
+  The engine's own threads also start at round-to-nearest. Before, a host under `FE_UPWARD` (or built with `-ffast-math`) got sums that also depended on
   `query_threads`, and wrote parts whose statistics differed from those written at round-to-nearest.
 
 ## [0.12.1] - 2026-12-15
