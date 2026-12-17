@@ -1,6 +1,6 @@
 # test_cluster diskeio: drive the "a chunk on h0" precondition instead of hoping for it
 
-Planned on 2026-12-06. A test fix only: no product change.
+**Done (2026-12-17).** Planned on 2026-12-06. A test fix only: no product change.
 
 ## The problem
 

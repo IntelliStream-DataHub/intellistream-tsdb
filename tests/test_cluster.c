@@ -34738,7 +34738,11 @@ static void scen_diskeio(void)
     int Lt = server_of(mt.leader);
     await_isr(L, "de21", (int)mv.nrep, 30000, "diskeio: de21 ISR full");
 
-    /* Write and settle days until h0/chunks holds >= 1 settled chunk of de21. */
+    /* Write and settle days until h0/chunks holds >= 1 settled chunk of de21. Which of node 0's two HDD stores
+     * takes a chunk is (xxh64(oid) + pos) % 2 (chunk_be_place, src/chunkstore.c) over a random oid (chunk_random,
+     * src/settle.c): a fair coin per settled object. A fixed 12-partition cap misses h0 with probability 1/2^12;
+     * drive up to 28 partitions (miss probability <= 1/2^28), starting from 2020-01-01 so all 28 pre-fault plus up
+     * to 28 post-EIO partitions (56 * 30 d = 1680 d) stay in the past and can settle. */
     tsdbc *ce = client(L);
     tsdbc *ct = client(Lt);
     tsdb_sid ide[ECB_SERIES], idt[ECB_SERIES];
@@ -34748,11 +34752,11 @@ static void scen_diskeio(void)
         ide[s] = ecb_series(ce, nm, "de21");
         idt[s] = ecb_series(ct, nm, "detwin");
     }
-    const int64_t day0 = 1704067200000LL;
+    const int64_t day0 = 1577836800000LL; /* 2020-01-01T00:00:00Z */
     const int64_t part_step = 30LL * 86400000LL; /* distinct partition per iteration */
     int days_written = 0;
     int h0_chunks_pre = 0;
-    for (int d = 0; d < 12; d++) {
+    for (int d = 0; d < 28; d++) {
         int64_t day = day0 + (int64_t)d * part_step;
         for (int b = 0; b < 2; b++) {
             for (int s = 0; s < ECB_SERIES; s++) {
@@ -34783,7 +34787,7 @@ static void scen_diskeio(void)
             break;
     }
     if (h0_chunks_pre < 1)
-        die("diskeio: no settled chunk landed on h0 after %d partitions (h1=%d)", days_written,
+        die("diskeio: no settled chunk landed on h0 after %d partitions (h0=%d h1=%d)", days_written, h0_chunks_pre,
             count_chunk_files_in(h1, ec_num));
     int h1_chunks_pre = count_chunk_files_in(h1, ec_num);
     printf("  settled %d partition(s) pre-fault: node 0 h0=%d chunk(s), h1=%d chunk(s)\n", days_written, h0_chunks_pre,
@@ -34796,10 +34800,11 @@ static void scen_diskeio(void)
         die("diskeio: outagefs '%s' failed: %s", cmd, cout);
 
     /* 1. Write & settle distinct partitions until at least 2 have landed on h1 AND a put has hit h0 under EIO so h0
-     * transitions DOWN and falls back to h1 (a fixed 2-partition batch has a 25% chance both hash to h1 and never
-     * touch h0). Node 0 process MUST stay alive throughout (catches storeeioexit). */
+     * transitions DOWN and falls back to h1 (each put picks h0 vs h1 via (xxh64(oid) + pos) % 2, so a bound of 28
+     * partitions misses h0 with probability <= 1/2^28). Node 0 process MUST stay alive throughout (catches
+     * storeeioexit). */
     int extra_written = 0;
-    for (int extra = 0; extra < 16; extra++) {
+    for (int extra = 0; extra < 28; extra++) {
         int st = 0;
         if (waitpid(pids[0], &st, WNOHANG) == pids[0]) {
             pids[0] = 0;
@@ -35239,10 +35244,13 @@ static void scen_diskout(void)
         ide[s] = ecb_series(ce, nm, "do42");
         idt[s] = ecb_series(ct, nm, "dotwin");
     }
+    /* Which of node 0's two HDD stores takes a chunk is (xxh64(oid) + pos) % 2 (chunk_be_place, src/chunkstore.c)
+     * over a random oid (chunk_random, src/settle.c): a fair coin per settled object. Keep settling until h0 >= 2
+     * and h1 >= 1 (up to 28 partitions, miss probability <= 30 / 2^28; all 28 stay in the past). */
     const int64_t day0 = 1704067200000LL;
     const int64_t part_step = 30LL * 86400000LL;
     int days_written = 0;
-    for (int d = 0; d < 16; d++) {
+    for (int d = 0; d < 28; d++) {
         int64_t day = day0 + (int64_t)d * part_step;
         for (int b = 0; b < 2; b++) {
             for (int s = 0; s < ECB_SERIES; s++) {
@@ -35287,7 +35295,8 @@ static void scen_diskout(void)
     int h0_cnt = count_chunk_files_in(n0_h0, ec_num);
     int h1_cnt = count_chunk_files_in(n0_h1, ec_num);
     if (h0_cnt < 2 || h1_cnt < 1)
-        die("diskout: expected >=2 chunks on h0 and >=1 on h1 (got h0=%d h1=%d)", h0_cnt, h1_cnt);
+        die("diskout: after %d partitions expected >=2 chunks on h0 and >=1 on h1 (got h0=%d h1=%d)", days_written,
+            h0_cnt, h1_cnt);
     if (count_chunk_files_in(n0_nv0, ec_num) != 0 || count_chunk_files_in(n0_nv1, ec_num) != 0)
         die("diskout: unexpected chunks on NVMe before fault");
     printf("  settled %d partitions: n0 h0=%d h1=%d, n1 hd=%d\n", days_written, h0_cnt, h1_cnt,
