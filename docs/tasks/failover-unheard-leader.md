@@ -1,5 +1,11 @@
 # An UNHEARD failover must not re-elect a leader nobody hears
 
+**Done.** The initial `META_GR_UNHEARD` filter, `failoverhb` scenario, and `unheardold` mutant landed in `9da3a001`
+(2026-12-06). On 2026-12-17, `promo_step` was tightened to exclude `META_OUT` candidates when a routable (`META_UP`
+or `META_DRAINING`) member replies (matching `cluster_copy_vol_owner` and `no_owner`), `failoverhb` gained the
+`META_DRAINING` and `META_OUT` cases with mutant `promooutpick` in `tests/lease_mutants.sh`, and `docs/design-cluster.md`
+§6.2 was updated.
+
 Planned on 2026-12-06 (found by the balancehb investigation, a67f49d1). Availability and churn, never data: no
 acknowledged write is lost or resurrected, before or after.
 

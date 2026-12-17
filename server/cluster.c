@@ -1889,7 +1889,8 @@ enum cl_mutant {
     CLM_PREPARENOHEARD = 46,  /* cl_raft_quorum_without counts a voter that never answered this leader (test_cluster preparequorum) */
     CLM_STOPSILENCE = 47,     /* the time the cluster loop did not run counts as the members' silence (loopstall) and
                                * as the new leader's time to hear them (leader_settled) */
-    CLM_UNHEARDOLD = 48       /* promo_step keeps p->old in g.reply[] on META_GR_UNHEARD (failoverhb) */
+    CLM_UNHEARDOLD = 48,      /* promo_step keeps p->old in g.reply[] on META_GR_UNHEARD (failoverhb) */
+    CLM_PROMOOUTPICK = 49     /* promo_step treats META_OUT as routable/live alongside UP/DRAINING (failoverhb) */
 };
 
 static int cl_mutant(void);
@@ -2523,6 +2524,7 @@ static int cl_mutant(void)
             : !strcmp(e, "preparenoheard")  ? CLM_PREPARENOHEARD
             : !strcmp(e, "stopsilence")     ? CLM_STOPSILENCE
             : !strcmp(e, "unheardold")      ? CLM_UNHEARDOLD
+            : !strcmp(e, "promooutpick")    ? CLM_PROMOOUTPICK
                                             : CLM_NONE;
         atomic_store_explicit(&m, v, memory_order_relaxed);
     }
@@ -11315,6 +11317,12 @@ static void grant_propose(const struct meta_grant *g, uint64_t took_ns)
             (uint64_t)(took_ns / MS));
 }
 
+/* Routable candidate check shared by both promo_step loops: matches cluster_copy_vol_owner and no_owner. */
+static int promo_routable(const struct meta_member *rm, int allow_out)
+{
+    return rm && (rm->state == META_UP || rm->state == META_DRAINING || (allow_out && rm->state == META_OUT));
+}
+
 /* 1: proposed (or nothing to do any more) */
 static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now)
 {
@@ -11384,11 +11392,13 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
      * while its data/peer links stay up cannot answer F_FENCE with the highest durable end and be re-elected without
      * a lease (nor spin epochs if no other ISR member answered); once p->old is heard_fresh again (e.g. a restarted
      * sole-ISR leader), it becomes eligible immediately without waiting for DEPOSED_HOLD_NS. When any eligible
-     * replying member is live (not DOWN/DESTROYED and heard_fresh), prefer live replying members over unheard/DOWN
-     * followers. For an OUT/DESTROYED leader under other reasons (e.g. RESIGNED), prefer another ISR member if one
-     * replied, else fall back so a sole-ISR volume never wedges. */
+     * replying member is routable and heard (META_UP or META_DRAINING, and heard_fresh; matching
+     * cluster_copy_vol_owner and no_owner, which refuse to route clients to DOWN/OUT/DESTROYED leaders), exclude
+     * candidates that are not. For an OUT/DESTROYED leader under other reasons (e.g. RESIGNED), prefer another ISR
+     * member if one replied, else fall back so a sole-ISR volume never wedges. */
     int other_replied = 0, live_replied = 0;
     int skip_unheard = cl_mutant() != CLM_UNHEARDOLD;
+    int allow_out_live = cl_mutant() == CLM_PROMOOUTPICK;
     int skip_unheard_old = p->reason == META_GR_UNHEARD && skip_unheard && !heard_fresh(p->old, now);
     for (uint32_t i = 0; i < p->nfenced; i++)
         if (p->replied[i] && p->fenced[i] != p->old)
@@ -11408,8 +11418,7 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
                     rid_ok = 1;
                     break;
                 }
-            if (!excl_old && rid_ok && rm && rm->state != META_DOWN && rm->state != META_DESTROYED &&
-                heard_fresh(p->fenced[i], now))
+            if (!excl_old && rid_ok && promo_routable(rm, allow_out_live) && heard_fresh(p->fenced[i], now))
                 live_replied = 1;
         }
     }
@@ -11424,7 +11433,7 @@ static int promo_step(struct promo *p, const struct meta_volume *v, uint64_t now
                             (om && om->state >= META_OUT && other_replied)) &&
                            p->fenced[i] == p->old;
             const struct meta_member *rm = meta_member(&C.sm, p->fenced[i]);
-            int live = rm && rm->state != META_DOWN && rm->state != META_DESTROYED && heard_fresh(p->fenced[i], now);
+            int live = promo_routable(rm, allow_out_live) && heard_fresh(p->fenced[i], now);
             pass = !excl_old && (!live_replied || live);
         }
         if (pass) {

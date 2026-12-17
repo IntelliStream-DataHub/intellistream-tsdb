@@ -10314,11 +10314,14 @@ static void scen_failover(void)
            total);
 }
 
+static int member_state_of(int via, uint32_t id, uint8_t *reason, uint64_t *hold_until);
+
 /* failoverhb: a volume leader's heartbeats to the Raft leader are cut while its peer/data links stay up (drop_hb_file).
  * Its lease expires so it can serve nothing, yet it still receives and answers F_FENCE with its durable end.
- * The promotion (META_GR_UNHEARD) must exclude the unheard old leader and elect a live ISR follower at e+1 so the
- * volume resumes reads and writes while the cut persists, then heals cleanly. Mutant unheardold keeps p->old in
- * g.reply[] and re-elects the heartbeat-cut leader without a lease. */
+ * The promotion (META_GR_UNHEARD) must exclude the unheard old leader and elect a routable (META_UP or META_DRAINING)
+ * ISR follower at e+1 so the volume resumes reads and writes while the cut persists, then heals cleanly. Mutants:
+ * unheardold keeps p->old in g.reply[] and re-elects the heartbeat-cut leader; promooutpick treats META_OUT as live
+ * and picks a live META_OUT rep[1] over META_UP rep[2] (caught by Part 3). */
 static void scen_failoverhb(void)
 {
     scenario("failoverhb");
@@ -10429,6 +10432,102 @@ static void scen_failoverhb(void)
         usleep(50000);
     }
     await_isr(0, vname, 3, 30000, "old leader back in ISR after heartbeat heal");
+    /* Part 1b: with BOTH other ISR members META_DRAINING (including server 0 on purpose; no spare 4th node to
+     * evacuate to, and drain never moves Raft leadership so server 0's drophb file stays effective), cutting the
+     * leader's heartbeats must still fail over to a META_DRAINING member and serve writes. */
+    {
+        char p0[META_ADDR_MAX], args[PATH_MAX * 2 + 256], out[16384];
+        peer_of(0, p0, sizeof p0);
+        if (!vol_rec(0, vname, &v))
+            die("failoverhb: no record of %s before drain case", vname);
+        if (v.leader != ids[L]) {
+            snprintf(args, sizeof args, "cluster volume transfer %s %" PRIu32 " %" PRIu32 " --secret-file %s", p0,
+                     v.number, ids[L], secret_path);
+            if (cli_run(args, NULL, out, sizeof out) != 0)
+                die("failoverhb: transfer %s back to node %u failed:\n%s", vname, ids[L], out);
+            for (uint64_t tw = now_ms();; usleep(50000)) {
+                if (vol_rec(0, vname, &v) && v.leader == ids[L])
+                    break;
+                if (now_ms() - tw > 15000)
+                    die("failoverhb: %s did not transfer back to node %u within 15 s", vname, ids[L]);
+            }
+            await_isr(0, vname, 3, 15000, "full ISR after transfer back to L");
+        }
+        for (int i = 0; i < 3; i++) {
+            if (i == L)
+                continue;
+            snprintf(args, sizeof args, "cluster node drain %s %" PRIu32 " --secret-file %s", p0, ids[i], secret_path);
+            if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "draining"))
+                die("failoverhb: node drain node %u failed:\n%s", ids[i], out);
+        }
+        for (int i = 0; i < 3; i++) {
+            if (i == L)
+                continue;
+            if (member_state_of(0, ids[i], NULL, NULL) != META_DRAINING)
+                die("failoverhb: node %u not META_DRAINING", ids[i]);
+        }
+        if (!vol_rec(0, vname, &v))
+            die("failoverhb: no record of %s before drain heartbeat cut", vname);
+        uint64_t e1 = v.epoch;
+        fp = fopen(df, "w");
+        if (!fp || fprintf(fp, "%u\n", ids[L]) < 0 || fclose(fp) != 0)
+            die("write %s: %s", df, strerror(errno));
+        uint64_t tc2 = now_ms();
+        int Nw2 = -1;
+        for (;;) {
+            if (vol_rec(0, vname, &v) && v.epoch > e1) {
+                if (v.leader == ids[L])
+                    die("failoverhb: drain case re-elected cut leader %u at epoch %" PRIu64, ids[L], v.epoch);
+                Nw2 = server_of(v.leader);
+                break;
+            }
+            if (now_ms() - tc2 > 20000)
+                die("failoverhb: drain case no failover to META_DRAINING member within 20 s (epoch %" PRIu64
+                    ", leader %u)",
+                    v.epoch, v.leader);
+            usleep(20000);
+        }
+        if (v.epoch != e1 + 1 || Nw2 < 0 || Nw2 == L)
+            die("failoverhb: drain case unexpected epoch %" PRIu64 " (was %" PRIu64 "), leader %u", v.epoch, e1,
+                v.leader);
+        snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
+        await_log_count(Nw2, lead, 1, 20000);
+        c = client(Nw2);
+        tsdbc_set_retry(c, 10000);
+        for (int i = 150; i < 170; i++) {
+            int64_t ts = 1000000 + 1000LL * i;
+            float val = (float)i;
+            if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+                die("failoverhb: drain case write %d: %s", i, ers(rc));
+        }
+        tsdbc_close(c);
+        got = rows_in(Nw2, id, 1000000, 1000000 + 1000LL * 170, 20000);
+        if (got != 170)
+            die("failoverhb: drain case new leader holds %d of 170 rows", got);
+        printf("  drain case: cut leader %d failed over to META_DRAINING server %d at epoch %" PRIu64 " in %" PRIu64
+               " ms\n",
+               L, Nw2, v.epoch, now_ms() - tc2);
+        if (unlink(df) != 0)
+            die("unlink %s: %s", df, strerror(errno));
+        for (int i = 0; i < 3; i++) {
+            if (i == L)
+                continue;
+            snprintf(args, sizeof args, "cluster node drain %s %" PRIu32 " --cancel --secret-file %s", p0, ids[i],
+                     secret_path);
+            if (cli_run(args, NULL, out, sizeof out) != 0)
+                die("failoverhb: node drain --cancel node %u failed:\n%s", ids[i], out);
+        }
+        for (uint64_t th = now_ms();;) {
+            if (member_state_of(0, ids[0], NULL, NULL) == META_UP &&
+                member_state_of(0, ids[1], NULL, NULL) == META_UP &&
+                member_state_of(0, ids[2], NULL, NULL) == META_UP)
+                break;
+            if (now_ms() - th > 20000)
+                die("failoverhb: members did not all return META_UP after drain cancel");
+            usleep(50000);
+        }
+        await_isr(0, vname, 3, 30000, "all 3 in ISR after drain case");
+    }
     /* Part 2: sole-ISR (replicas=1) leader killed until META_DOWN (META_GR_UNHEARD promo active) and restarted
      * must be re-elected as soon as it is heard_fresh again, without waiting 3 s for leader_deposed. */
     {
@@ -10503,6 +10602,106 @@ static void scen_failoverhb(void)
         printf("  restarted sole-ISR leader %d re-elected at epoch %" PRIu64 " and serving writes in %" PRIu64 " ms\n",
                SL, sv.epoch, rec_ms);
     }
+    /* Part 3: mark rep[1] (lower replica index than rep[2], still live and in the ISR since there is no 4th node)
+     * META_OUT via `node out`, then cut rep[0] (L)'s heartbeats. With an idle volume and a full ISR after a fresh
+     * acknowledged write on L, rep[1] and rep[2] hold the same durable end so promooutpick reliably breaks the tie
+     * to rep[1] (index 1 < 2), while honest promo_step leaves out META_OUT rep[1] and picks routable META_UP rep[2]. */
+    {
+        char p0[META_ADDR_MAX], args[PATH_MAX * 2 + 256], out[16384];
+        peer_of(0, p0, sizeof p0);
+        if (!vol_rec(0, vname, &v))
+            die("failoverhb: no record of %s before OUT case", vname);
+        if (v.leader != ids[L]) {
+            snprintf(args, sizeof args, "cluster volume transfer %s %" PRIu32 " %" PRIu32 " --secret-file %s", p0,
+                     v.number, ids[L], secret_path);
+            if (cli_run(args, NULL, out, sizeof out) != 0)
+                die("failoverhb: transfer %s back to node %u before OUT case failed:\n%s", vname, ids[L], out);
+            for (uint64_t tw = now_ms();; usleep(50000)) {
+                if (vol_rec(0, vname, &v) && v.leader == ids[L])
+                    break;
+                if (now_ms() - tw > 15000)
+                    die("failoverhb: %s did not transfer back to node %u before OUT case", vname, ids[L]);
+            }
+        }
+        /* Part 2 killed & restarted a replica of vname: always wait for all 3 replicas back in the ISR before node out. */
+        await_isr(0, vname, 3, 30000, "full ISR before OUT case");
+        /* Write one acknowledged row through L with all 3 in the ISR so rep[1] and rep[2] share the exact commit end. */
+        c = client(L);
+        tsdbc_set_retry(c, 10000);
+        {
+            int64_t ts = 1000000 + 1000LL * 170;
+            float val = 170.0f;
+            if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+                die("failoverhb: pre-OUT sync write: %s", ers(rc));
+        }
+        tsdbc_close(c);
+        if (!vol_rec(0, vname, &v) || v.nrep != 3 || v.rep[0].node != ids[L])
+            die("failoverhb: expected rep[0] == L (%u) before OUT case", ids[L]);
+        uint32_t out_id = v.rep[1].node;
+        uint32_t up_id = v.rep[2].node;
+        int out_srv = server_of(out_id);
+        int up_srv = server_of(up_id);
+        snprintf(args, sizeof args, "cluster node out %s %" PRIu32 " --secret-file %s", p0, out_id, secret_path);
+        if (cli_run(args, NULL, out, sizeof out) != 0 || !strstr(out, "marked out"))
+            die("failoverhb: node out %" PRIu32 " failed:\n%s", out_id, out);
+        if (member_state_of(0, out_id, NULL, NULL) != META_OUT)
+            die("failoverhb: node %" PRIu32 " not META_OUT", out_id);
+        uint64_t e2 = v.epoch;
+        fp = fopen(df, "w");
+        if (!fp || fprintf(fp, "%u\n", ids[L]) < 0 || fclose(fp) != 0)
+            die("write %s: %s", df, strerror(errno));
+        uint64_t tc3 = now_ms();
+        for (;;) {
+            if (vol_rec(0, vname, &v) && v.epoch > e2) {
+                if (v.leader == out_id)
+                    die("failoverhb: OUT case elected META_OUT rep[1] (node %" PRIu32 ") over META_UP rep[2] (node %"
+                        PRIu32 ") at epoch %" PRIu64 " (promooutpick!)",
+                        out_id, up_id, v.epoch);
+                if (v.leader != up_id)
+                    die("failoverhb: OUT case elected unexpected node %" PRIu32 " (want %" PRIu32 ") at epoch %" PRIu64,
+                        v.leader, up_id, v.epoch);
+                break;
+            }
+            if (now_ms() - tc3 > 20000)
+                die("failoverhb: OUT case no failover to META_UP rep[2] (%" PRIu32 ") within 20 s", up_id);
+            usleep(20000);
+        }
+        if (v.epoch != e2 + 1)
+            die("failoverhb: OUT case unexpected epoch %" PRIu64 " (was %" PRIu64 ")", v.epoch, e2);
+        snprintf(lead, sizeof lead, "leads epoch %" PRIu64 " ", v.epoch);
+        await_log_count(up_srv, lead, 1, 20000);
+        c = client(up_srv);
+        tsdbc_set_retry(c, 10000);
+        for (int i = 171; i < 190; i++) {
+            int64_t ts = 1000000 + 1000LL * i;
+            float val = (float)i;
+            if ((rc = tsdbc_insert_series(c, id, &ts, &val, 1)) != 0)
+                die("failoverhb: OUT case write %d: %s", i, ers(rc));
+        }
+        tsdbc_close(c);
+        got = rows_in(up_srv, id, 1000000, 1000000 + 1000LL * 190, 20000);
+        if (got != 190)
+            die("failoverhb: OUT case new leader holds %d of 190 rows", got);
+        printf("  OUT case: cut leader %d skipped META_OUT rep[1] (srv %d) and elected META_UP rep[2] (srv %d) at "
+               "epoch %" PRIu64 " in %" PRIu64 " ms\n",
+               L, out_srv, up_srv, v.epoch, now_ms() - tc3);
+        /* Heal heartbeat cut and restart out_srv (new incarnation brings META_OUT back to META_UP). */
+        if (unlink(df) != 0)
+            die("unlink %s: %s", df, strerror(errno));
+        stop(out_srv, SIGTERM);
+        start(out_srv);
+        for (uint64_t th = now_ms();;) {
+            int via = out_srv == 0 ? 1 : 0;
+            if (member_state_of(via, ids[0], NULL, NULL) == META_UP &&
+                member_state_of(via, ids[1], NULL, NULL) == META_UP &&
+                member_state_of(via, ids[2], NULL, NULL) == META_UP)
+                break;
+            if (now_ms() - th > 20000)
+                die("failoverhb: members did not all return META_UP after OUT case restart");
+            usleep(50000);
+        }
+        await_isr(up_srv, vname, 3, 30000, "all 3 in ISR after OUT case");
+    }
     stop_all();
     uint64_t rows[3][REP_NAMES], h[3][REP_NAMES];
     for (int i = 0; i < 3; i++) {
@@ -10511,12 +10710,12 @@ static void scen_failoverhb(void)
         snprintf(vdir, sizeof vdir, "%s/v%" PRIu32, dir, v.number);
         if ((rc = cvol_digest(vdir, rep_names, REP_NAMES, rows[i], h[i])) != 0)
             die("failoverhb: open %s read-only: %s", vdir, ers(rc));
-        if (rows[i][0] != 150)
-            die("failoverhb: server %d holds %" PRIu64 " rows of %s, not 150", i, rows[i][0], rep_names[0]);
+        if (rows[i][0] != 190)
+            die("failoverhb: server %d holds %" PRIu64 " rows of %s, not 190", i, rows[i][0], rep_names[0]);
         if (i && h[i][0] != h[0][0])
             die("failoverhb: server %d's rows of %s differ from server 0's", i, rep_names[0]);
     }
-    printf("  heartbeat cut healed: all 3 replicas hold the same 150 rows\n");
+    printf("  heartbeat cut healed: all 3 replicas hold the same 190 rows\n");
 }
 
 /* failoverkeep: a replica keeps its flushed segments under the retention caps past its commit floor (design-cluster.md

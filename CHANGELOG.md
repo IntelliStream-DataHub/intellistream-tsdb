@@ -8,6 +8,12 @@ disk format and the wire protocol.
 
 ## [Unreleased]
 
+- **Cluster promotion (`server/cluster.c` `promo_step`, `docs/design-cluster.md` §6.2):** exclude `META_OUT`
+  candidates alongside `META_DOWN`, `META_DESTROYED`, and unheard members whenever a routable (`META_UP` or
+  `META_DRAINING`, `heard_fresh`) ISR member replied, matching `cluster_copy_vol_owner` and `no_owner`. Added
+  `META_DRAINING` and `META_OUT` cases to `test_cluster failoverhb` and mutant `promooutpick` to
+  `tests/lease_mutants.sh`.
+
 - **Client spool: no fsync result ignored, fail-stop on a failed one (`client/tsdb_spool.c`, `client/rust/src/spool.rs`,
   `client/python/src/spool.rs`, `client/java/.../TsdbSpool.java`).**
   - The directory fsync after the cursor rename and after a new segment, the fsync of the old segment at rotation, the

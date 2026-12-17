@@ -840,6 +840,18 @@ For a volume whose leader is down:
    Without the `rid` check, a wiped disk that answered the fence with log end 0 could be promoted (mutants 13 and
    11+13, seed 1). With these rules D1's wait for an operator ("all ISR members down") is reached only after a
    leader's own shrink of the ISR, never after a promotion.
+
+   *As built (routable-candidate filter, `promo_step` in `server/cluster.c`).* Outside planned transfers (`target == 0`),
+   the proposer filters the fence replies it puts in the grant before `meta_promote_pick` runs: when any eligible reply
+   comes from a routable, heard member (`META_UP` or `META_DRAINING`, and `heard_fresh`; matching
+   `cluster_copy_vol_owner` and `no_owner`, which route clients only to `META_UP` or `META_DRAINING` owners), replies
+   from `META_DOWN`, `META_OUT`, `META_DESTROYED`, or unheard members are left out. That prevents a heartbeat-cut leader
+   whose data links still work from being re-elected without a lease and spinning epochs, and prevents electing a live
+   `META_OUT` member that clients cannot be routed to. A member left out of the grant's replies remains in the new ISR
+   as `unanswered` (gap 11), and every ISR member holds every committed position (`advance()` in `src/repl.c` takes the
+   minimum durable end across the entire ISR, never a `min_isr` quorum), so leaving out a reply cannot lose an
+   acknowledged write. On `META_GR_UNHEARD` an unheard `p->old` is also held out until it is `heard_fresh` again, at
+   which point a sole-ISR leader is re-elected immediately.
 3. The new leader writes an `EPOCH` marker as its first record (a new segment `(e+1) << 40 | 0`), keeps every record
    it has (the old epoch's tail included, as Raft does), and sends it all to the other ISR members. When they have it,
    the commit point passes the old tail and the tail is committed.
