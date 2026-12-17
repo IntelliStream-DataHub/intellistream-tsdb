@@ -1,6 +1,6 @@
 # Hold back STRIPE_WHOLE while the new holder is not heard (0.12.0)
 
-Decided on 2026-12-06: planned for 0.12.0, not 0.11.0. It is about availability, never data.
+**Done (2026-12-17).** Decided on 2026-12-06: planned for 0.12.0, not 0.11.0. It is about availability, never data.
 
 ## What happens now
 

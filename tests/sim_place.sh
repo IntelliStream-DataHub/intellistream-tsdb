@@ -13,12 +13,12 @@ B=${B:-build}
 mode=${1:-quick}
 
 # Active planted mutants present in server/place.c, server/pout.c, server/balance.c, and tests/sim_place.c:
-#   place.c   (r9-plan, r9-return): orderfifo rackignored twoperserver moveshrinks wholenobarrier takebackwhole partialdelnow
+#   place.c   (r9-plan, r9-return): orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive takebackwhole partialdelnow
 #   place.c   (r13-place, r13-sim): loghdd mixstripe placefull usechange
 #   pout.c    (r9-out):             noguard guardunbounded holdignored openingunbounded failstopslow
 #   balance.c (r9-balance):         balanceunbounded
 #   sim_place (r9-sim):             deleteunmarked belowk
-mutants_active="orderfifo rackignored twoperserver moveshrinks wholenobarrier noguard guardunbounded holdignored openingunbounded failstopslow deleteunmarked belowk takebackwhole partialdelnow balanceunbounded"
+mutants_active="orderfifo rackignored twoperserver moveshrinks wholenobarrier wholenolive noguard guardunbounded holdignored openingunbounded failstopslow deleteunmarked belowk takebackwhole partialdelnow balanceunbounded"
 mutants_classes="loghdd mixstripe placefull usechange twoperserver"
 
 PLACE_MUTANT_SEEDS=${PLACE_MUTANT_SEEDS:-2000}
@@ -43,6 +43,7 @@ case $mode in
     twoperserver)     pat='duplicate server' ;;
     moveshrinks)      pat='REPLICA_REMOVE' ;;
     wholenobarrier)   pat='STRIPE_WHOLE before barrier' ;;
+    wholenolive)      pat='STRIPE_WHOLE for non-live holder' ;;
     noguard)          pat='while mass-OUT guard holds' ;;
     guardunbounded)   pat='mass-OUT guard held member .* past bound' ;;
     holdignored)      pat='OUT for held member' ;;
@@ -118,7 +119,7 @@ quick)
     # (wdead > 0): a change to the simulator moves its random stream, and a seed that no longer reaches the path
     # guards nothing, so pick new ones (sim_place --seed N, wdead=) when this fails. --classes 3 and 5 (a destroyed
     # node's disks DESTROYED in the model) are in the 200 above.
-    for s in 1241 1694 2729 2932; do
+    for s in 1694 2729 2932 5091; do
         out=$("$B"/sim_place --seed "$s") || { echo "$out"; exit 1; }
         echo "$out"
         case $out in

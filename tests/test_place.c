@@ -564,8 +564,41 @@ static void test_stripe_whole_barrier(void)
     CHECK(out.nprops == 0, "stale version whole=1 must not emit STRIPE_WHOLE (got %u props)", out.nprops);
     place_out_free(&out);
 
-    /* Case C: whole == 1 at CURRENT stripe_version (2) -> MUST emit STRIPE_WHOLE and apply cleanly! */
+    /* Case B2: whole == 1 from an unheard holder -> MUST emit 0 STRIPE_WHOLE (catches wholenolive). */
     struct place_fill f_ok = {.node = 7, .volume = 1, .pos = 0, .stripe_version = 2, .done = 10, .total = 10, .whole = 1};
+    in.fills = &f_ok;
+    in.nfills = 1;
+    pm[6].heard_age_ms = 5000;
+    place_out_init(&out);
+    place_plan(&in, &out);
+    CHECK(out.nprops == 0, "unheard holder whole=1 must not emit STRIPE_WHOLE (got %u props)", out.nprops);
+    place_out_free(&out);
+    pm[6].heard_age_ms = 50;
+
+    /* Case B3: whole == 1 from a holder pout_plan proposes DOWN in the same tick (fail-stop beat -> pend_gone)
+     * -> MUST emit 0 STRIPE_WHOLE (catches wholenolive). */
+    place_out_init(&out);
+    struct place_prop down_p = {
+        .kind = PLACE_PROP_MEMBER_STATE,
+        .node = 7,
+        .state = META_DOWN,
+        .reason = META_DOWN_FAILSTOP,
+    };
+    CHECK(place_out_push(&out, &down_p) == 0, "push pending DOWN");
+    place_plan(&in, &out);
+    CHECK(out.nprops == 1 && out.props[0].kind == PLACE_PROP_MEMBER_STATE,
+          "pend_gone holder whole=1 must not emit STRIPE_WHOLE (got %u props)", out.nprops);
+    place_out_free(&out);
+
+    /* Case B4: whole == 1 from a non-META_UP (META_DOWN) holder -> MUST emit 0 STRIPE_WHOLE (catches wholenolive). */
+    set_member_state(&sm, 7, META_DOWN);
+    place_out_init(&out);
+    place_plan(&in, &out);
+    CHECK(out.nprops == 0, "non-UP holder whole=1 must not emit STRIPE_WHOLE (got %u props)", out.nprops);
+    place_out_free(&out);
+    set_member_state(&sm, 7, META_UP);
+
+    /* Case C: whole == 1 at CURRENT stripe_version (2) from a heard UP holder -> MUST emit STRIPE_WHOLE! */
     in.fills = &f_ok;
     in.nfills = 1;
     place_out_init(&out);

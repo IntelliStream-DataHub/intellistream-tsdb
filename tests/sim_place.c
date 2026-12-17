@@ -192,6 +192,8 @@ struct sim_vol {
     uint32_t nrel;
     struct sim_release rels[SIM_MAX_RELEASES];
     int allow_below_k; /* 1 during intentional m+1 outage scenarios */
+    struct place_fill last_fill[META_STRIPE_MAX];
+    uint8_t has_last_fill[META_STRIPE_MAX];
 };
 
 struct sim_inflight {
@@ -597,8 +599,14 @@ static void build_place_in(const struct sim *s, struct plan_snap *snap, struct p
                 continue;
             uint32_t holder = v->stripe[p];
             const struct sim_node *hn = sim_node_by_id_c(s, holder);
-            if (!hn || !hn->alive || hn->destroyed)
+            if (!hn || !hn->alive || hn->destroyed) {
+                /* Mirror tsdbd build_place_members: keep passing the silent holder's last cached HBS_FILL report
+                 * so place_plan's liveness holdback (window 1) is exercised. */
+                if (sv->has_last_fill[p] && sv->last_fill[p].node == holder &&
+                    snap->nfills < SIM_MAX_VOLS * META_STRIPE_MAX)
+                    snap->fills[snap->nfills++] = sv->last_fill[p];
                 continue;
+            }
             uint64_t total = 0, done = 0;
             uint32_t hbit = 1u << (holder - 1);
             for (uint32_t oi = 0; oi < sv->nobjs; oi++) {
@@ -1707,6 +1715,22 @@ static void check_place_output(struct sim *s, const struct place_in *in, const s
             }
             const struct sim_vol *sv = sim_vol_by_num(s, v->number);
             uint32_t holder = v->stripe[p->pos];
+            const struct meta_member *hm = meta_member(sm, holder);
+            const struct sim_node *hn = sim_node_by_id_c(s, holder);
+            int32_t hmi = -1;
+            for (uint32_t mi = 0; mi < nm; mi++)
+                if (sm->members[mi].id == holder) {
+                    hmi = (int32_t)mi;
+                    break;
+                }
+            if (!hm || hm->state != META_UP || !node_is_heard_fresh(s, hn) || (hmi >= 0 && pend_gone[hmi])) {
+                sim_fail(s,
+                         "STRIPE_WHOLE for non-live holder %" PRIu32 " on vol %" PRIu32 " pos %" PRIu32
+                         " (state=%d fresh=%d pend_gone=%d)",
+                         holder, v->number, p->pos, hm ? (int)hm->state : -1, node_is_heard_fresh(s, hn),
+                         hmi >= 0 ? (int)pend_gone[hmi] : 0);
+                return;
+            }
             uint32_t hbit = 1u << (holder - 1);
             for (uint32_t oi = 0; sv && oi < sv->nobjs; oi++) {
                 const struct sim_obj *o = &sv->objs[oi];
@@ -3569,6 +3593,38 @@ static void sim_step_ec_data(struct sim *s)
                 o->mk_gc_committed = 0;
                 break;
             }
+        }
+
+        /* 6. Cache latest HBS_FILL reports from alive holders so silent/fail-stopped holders retain their last report. */
+        for (uint32_t p = 0; p < v->nstripe && p < META_STRIPE_MAX; p++) {
+            if (v->stripe_pos[p].state != META_STRIPE_FILLING) {
+                sv->has_last_fill[p] = 0;
+                continue;
+            }
+            uint32_t holder = v->stripe[p];
+            const struct sim_node *hn = sim_node_by_id_c(s, holder);
+            if (!hn || !hn->alive || hn->destroyed)
+                continue;
+            uint64_t total = 0, done = 0;
+            uint32_t hbit = 1u << (holder - 1);
+            for (uint32_t oi = 0; oi < sv->nobjs; oi++) {
+                const struct sim_obj *o = &sv->objs[oi];
+                if (o->state != OBJ_LIVE || o->stripe_version >= v->stripe_version)
+                    continue;
+                total++;
+                if (o->chunk_nodes[p] & hbit)
+                    done++;
+            }
+            sv->last_fill[p] = (struct place_fill){
+                .node = holder,
+                .volume = v->number,
+                .pos = p,
+                .stripe_version = v->stripe_version,
+                .done = done,
+                .total = total,
+                .whole = (uint8_t)(done == total ? 1 : 0),
+            };
+            sv->has_last_fill[p] = 1;
         }
     }
 }

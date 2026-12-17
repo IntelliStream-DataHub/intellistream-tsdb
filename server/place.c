@@ -149,6 +149,8 @@ int place_mutant_parse(const char *name)
         return PLACE_MUT_PARTIAL_DEL_NOW;
     if (!strcmp(name, "usechange"))
         return PLACE_MUT_USE_CHANGE;
+    if (!strcmp(name, "wholenolive"))
+        return PLACE_MUT_WHOLE_NO_LIVE;
     return -1;
 #else
     return (!name || !*name) ? PLACE_MUT_NONE : -1;
@@ -2041,6 +2043,13 @@ void place_plan(const struct place_in *in, struct place_out *out)
                 if (v->stripe_pos[p].state != META_STRIPE_FILLING)
                     continue;
                 uint32_t holder = v->stripe[p];
+                /* Hold back STRIPE_WHOLE while the new holder is not live for the planner (META_UP, heard fresh,
+                 * and not being proposed DOWN/OUT in this tick): a cached HBS_FILL from a silent or fail-stopped
+                 * holder must not retire fallback to prev (docs/tasks/place-whole-holdback.md). */
+                int32_t hmi = u32_map_get(&ctx.sm_map, holder);
+                if (in->mutant != PLACE_MUT_WHOLE_NO_LIVE &&
+                    (hmi < 0 || sm->members[hmi].state != META_UP || !plan_member_live(&ctx, holder)))
+                    continue;
                 int commit_whole = 0;
                 for (uint32_t fi = 0; fi < in->nfills; fi++) {
                     const struct place_fill *f = &in->fills[fi];
