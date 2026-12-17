@@ -82,8 +82,8 @@ for io in $IOS; do
         wait "$pid" 2>/dev/null
         rc=$?
         [ $rc = 0 ] || fail "$name: tsdbd exit status $rc after SIGTERM"
-        if grep -aq 'Sanitizer\|runtime error' "$d/log"; then
-            fail "$name: sanitizer report: $(grep -a -m2 'Sanitizer\|runtime error' "$d/log" | tr '\n' '|')"
+        if grep -aEq '(ERROR|WARNING|SUMMARY): [A-Za-z]+Sanitizer|runtime error:' "$d/log"; then
+            fail "$name: sanitizer report: $(grep -aE -m2 '(ERROR|WARNING|SUMMARY): [A-Za-z]+Sanitizer|runtime error:' "$d/log" | tr '\n' '|')"
         fi
         echo "  $name: $done_line"
     done

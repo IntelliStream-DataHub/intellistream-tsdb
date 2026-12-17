@@ -596,12 +596,14 @@ static void job_free(struct rjob *j)
 
 /* ---- the receiver */
 
-/* Bounded by repld_prune_links()'s 64-entry slack (far above rebuild_max concurrent snapshot jobs). */
+/* Bounded by repld_prune_links()'s 64-entry slack (far above rebuild_max concurrent snapshot jobs). Only R_DST
+ * jobs pin their peer here: a no-driver MV_REFUSED receiver has no open volume in G.vols, whereas an R_SRC job's
+ * peer is already in G.vols while it stays in the replica set and must be pruned once removed. */
 void rsnap_collect_peers(uint32_t *keep, uint32_t *nkeep, uint32_t keep_cap)
 {
     pthread_mutex_lock(&S.mu);
     for (struct rjob *j = S.jobs; j; j = j->next) {
-        if (j->dead || !j->peer)
+        if (j->dead || j->role != R_DST || !j->peer)
             continue;
         int seen = 0;
         for (uint32_t i = 0; i < *nkeep; i++)

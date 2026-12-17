@@ -18200,16 +18200,20 @@ static void scen_ecgc(void)
         if (now_ms() - t0 > 60000)
             die("SIGCONTed old leader %d did not get FENCED on its resumed put (r8f F4)", oldL);
     await_isr(L, "e42", 3, 60000, "all 3 replicas in ISR after SIGCONT");
-    /* New leader settles day0+4 and sweeps oldL's pos-0 orphan chunk via MK_GC -> total chunks == live geometry sum. */
+    /* New leader settles day0+4 (all young .part files) and sweeps oldL's pos-0 orphan chunk via MK_GC -> total
+     * chunks == live geometry sum. Waiting for live == 0 ensures no trailing .part of day0+4 settles during case 3b. */
     for (uint64_t t0 = now_ms();; usleep(200000)) {
+        char pbuf[256];
         int nec = ecb_ec_parts(L, num);
+        int live = ecb_live_parts(L, num, pbuf, sizeof pbuf);
         int want_ch = 0;
         (void)ecb_ec_parts_for_pos(L, num, 0, &want_ch);
         int nch = ecb_chunks(num);
-        if (nec >= 1 && want_ch > 0 && nch == want_ch)
+        if (nec >= 1 && live == 0 && want_ch > 0 && nch == want_ch)
             break;
         if (now_ms() - t0 > 120000)
-            die("orphan from SIGSTOPped leader not swept in 120 s (%d .ec, %d chunks, want %d)", nec, nch, want_ch);
+            die("orphan from SIGSTOPped leader not swept in 120 s (%d .ec, %d .part%s, %d chunks, want %d)", nec, live,
+                pbuf, nch, want_ch);
     }
     printf("  case 3a (SIGSTOP past failover + SIGCONT): old leader %d put refused FENCED (r8f F4), "
            "orphan swept by new leader %d\n",
@@ -18248,9 +18252,13 @@ static void scen_ecgc(void)
     }
     int nec_before_3b = ecb_ec_parts(L, num);
     ecb_write_day(c, id3, day0 + 30 * 86400000LL);
-    for (uint64_t t0 = now_ms(); ecb_ec_parts(L, num) <= nec_before_3b; usleep(200000))
+    for (uint64_t t0 = now_ms();; usleep(200000)) {
+        char pbuf[256];
+        if (ecb_ec_parts(L, num) > nec_before_3b && ecb_live_parts(L, num, pbuf, sizeof pbuf) == 0)
+            break;
         if (now_ms() - t0 > 120000)
             die("day0+30 did not settle on leader %d within 120 s", L);
+    }
     int pd0 = log_count(L, "paused before CHUNK_DEL (pause_beforedel)");
     touch_file(trig_pausedel);
     for (int s = 0; s < ECB_SERIES; s++)
