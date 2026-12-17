@@ -33,6 +33,7 @@
  * and keep answering after the engine failed.
  */
 #include "stats_priv.h"
+#include "busguard.h"
 #include "eccache.h"
 
 #include <errno.h>
@@ -349,9 +350,36 @@ prec *rec_remove(struct estats *es, const part *p)
     return NULL;
 }
 
+static int part_walk_g(struct estats *es, const part *p, prec *r, unsigned flags);
+
+typedef struct walk_arg {
+    struct estats *es;
+    const part *p;
+    prec *r;
+    unsigned flags;
+} walk_arg;
+
+static int walk_g(void *arg)
+{
+    walk_arg *a = arg;
+    return part_walk_g(a->es, a->p, a->r, a->flags);
+}
+
+/* part_walk under a guard (busguard.h): it fills *r and the sweeper's own scratch (runcnt: its realloc stores the
+ * pointer before the next read of the map; rewritten by the next walk). The helpers it calls (eng_series_*,
+ * tenants_extend, tenant_walk_run, hot_bpr_batch) take es->mu or a dictionary's lock, and tenants_extend allocates,
+ * but only between reads of the map: every map read is an argument evaluated before the call or a gix_get in this
+ * function, so a jump never leaves one of their locks held or their memory behind. Keep it so. TSDB_ERR_IO: the
+ * part's mapping failed (marked damaged); the caller leaves it uncounted, never puts it off to read it again. */
+int part_walk(struct estats *es, const part *p, prec *r, unsigned flags)
+{
+    walk_arg a = {es, p, r, flags};
+    return bg_run(p, "statistics", walk_g, &a);
+}
+
 /* Walks the index of p once: the column totals of its runs. -1: a series of p is not in the dictionary yet (a
  * follower ahead of its SERIES), so its width is unknown: the caller puts the part off. */
-int part_walk(struct estats *es, const part *p, prec *r, unsigned flags)
+static int part_walk_g(struct estats *es, const part *p, prec *r, unsigned flags)
 {
     eng *db = es->db;
     memset(r, 0, sizeof *r);
@@ -481,9 +509,10 @@ static bool add_part(struct estats *es, part *p, bool fresh)
     if (!rec)
         return true; /* not counted: stats_parts_counted stays below stats_parts_listed */
     bool ing = fresh && p->level == 0;
-    if (part_walk(es, p, rec, WALK_SPLIT | WALK_BPR | (ing ? WALK_RUNCNT : 0)) != 0) {
+    int wrc = part_walk(es, p, rec, WALK_SPLIT | WALK_BPR | (ing ? WALK_RUNCNT : 0));
+    if (wrc != 0) {
         free(rec);
-        return false;
+        return wrc == TSDB_ERR_IO; /* a failed mapping: not counted (stats_parts_counted stays below), not put off */
     }
     throttle_pay(es, p->index_len);
     pthread_mutex_lock(&es->mu);
@@ -1069,6 +1098,133 @@ static void mem_account(const memtable *mt, const uint32_t *ids, size_t m, tsdb_
     }
 }
 
+/* One part's share of sscx_run: its index and tombstones are read in the mapping (without pin_index), under the guard
+ * (busguard.h). It writes only out[], acc[], *probes and the arrays of *pa, all the caller's: after a fault the caller
+ * fails every series asked (TSDB_ERR_IO), so none is left half counted without saying so. */
+struct sscx_part_arg {
+    const part *p;
+    const uint32_t *ids;
+    size_t m;
+    tsdb_series_stat *out;
+    sacc *acc;
+    uint64_t *probes;
+    bool resident;
+    uint64_t ec_off[256], ec_len[256];
+};
+
+static int sscx_part(void *v)
+{
+    struct sscx_part_arg *pa = v;
+    const part *p = pa->p;
+    const uint32_t *ids = pa->ids;
+    size_t m = pa->m;
+    tsdb_series_stat *out = pa->out;
+    sacc *acc = pa->acc;
+    uint64_t *probes = pa->probes;
+    bool resident = pa->resident;
+    const gix *g = &p->ix;
+    bool runs = g->nruns && g->rser[0] <= ids[m - 1] && g->rser[g->nruns - 1] >= ids[0];
+    bool tombs = p->nt && p->t[0].series <= ids[m - 1] && p->t[p->nt - 1].series >= ids[0];
+    *probes += 1;
+    if (!runs && !tombs)
+        return 0;
+    if (runs) {
+        unsigned lg = log2_ceil(g->nruns);
+        bool merge = (uint64_t)g->nruns + m < (uint64_t)m * lg; /* one pass over the run table is cheaper */
+        *probes += merge ? g->nruns + m : (uint64_t)m * lg;
+        uint32_t rc = 0;
+        for (size_t i = 0; i < m; i++) {
+            if (out[i].status)
+                continue;
+            uint32_t a, b;
+            if (merge) {
+                while (rc < g->nruns && g->rser[rc] < ids[i])
+                    rc++;
+                a = rc < g->nruns ? gix_rstart(g, rc) : g->n;
+                b = rc < g->nruns && g->rser[rc] == ids[i] ? (rc + 1 < g->nruns ? gix_rstart(g, rc + 1) : g->n) : a;
+                if (b < a)
+                    b = a;
+            } else {
+                gix_run(g, ids[i], &a, &b);
+            }
+            if (b <= a)
+                continue;
+            tsdb_series_stat *o = &out[i];
+            uint64_t cnt = 0, nl = 0, tl = 0, vl = 0, full = 0;
+            for (uint32_t e = a; e < b; e++) {
+                uint64_t c = gix_get(g, e, GF_COUNT);
+                cnt += c;
+                nl += gix_get(g, e, GF_NULLS);
+                tl += gix_get(g, e, GF_TSLEN);
+                vl += gix_get(g, e, GF_VALLEN);
+                full += c == p->grows;
+            }
+            *probes += b - a;
+            o->rows += cnt;
+            o->nulls += nl;
+            o->logical_bytes += cnt * (8 + type_width(o->type));
+            o->ts_bytes += tl;
+            o->value_bytes += vl;
+            o->index_bytes += (uint64_t)(b - a) * g->stride + 8;
+            o->granules += b - a;
+            o->full_granules += full;
+            if (resident) { /* a series' granules are contiguous in a part: one mincore for the run */
+                uint64_t off0 = gix_get(g, a, GF_OFF);
+                uint64_t off1 = gix_get(g, b - 1, GF_OFF) + gix_get(g, b - 1, GF_TSLEN) + gix_get(g, b - 1, GF_VALLEN);
+                if (off1 > off0 && p->ec) { /* R7: in the tier's cache, asked after the guard (its mutex) */
+                    pa->ec_off[i] = off0;
+                    pa->ec_len[i] = off1 - off0;
+                } else if (off1 > off0 && off1 <= p->map_len)
+                    o->resident_bytes += resident_bytes_range(p->map + off0, off1 - off0);
+                *probes += 1 + (off1 > off0 ? (off1 - off0) / 4096 / 16 : 0); /* a syscall and its page vector */
+            }
+            o->parts++;
+            if (!acc[i].inpart || acc[i].lastp != p->partition) /* parts are listed by partition */
+                o->partitions++;
+            acc[i].inpart = true;
+            acc[i].lastp = p->partition;
+            int64_t lo, hi, lo2, hi2;
+            gx_ts(p, a, &lo, &hi);
+            gx_ts(p, b - 1, &lo2, &hi2);
+            (void)hi;
+            (void)lo2;
+            acc[i].first = acc[i].has ? MIN(acc[i].first, lo) : lo;
+            acc[i].last = acc[i].has ? MAX(acc[i].last, hi2) : hi2;
+            acc[i].has = true;
+            /* format 9 keeps the write time in the header (a merge carries its inputs' newest); a format-8 part has
+             * only the file's mtime, which a merge moves: say so */
+            int64_t wms = p->written_ms;
+            if (wms == 0) {
+                wms = (int64_t)p->written * 1000;
+                o->flags |= TSDB_SSTAT_WRITE_FROM_MTIME;
+            }
+            o->last_write_ms = MAX(o->last_write_ms, wms);
+        }
+    }
+    if (tombs) {
+        unsigned lg = log2_ceil(p->nt);
+        for (size_t i = 0; i < m; i++) {
+            if (out[i].status)
+                continue;
+            uint32_t lo = 0, hi = p->nt; /* the first tombstone of the series: sorted by (series, start) */
+            while (lo < hi) {
+                uint32_t mid = lo + (hi - lo) / 2;
+                if (p->t[mid].series < ids[i])
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            *probes += lg;
+            uint64_t cnt = 0;
+            for (; lo < p->nt && p->t[lo].series == ids[i]; lo++)
+                cnt++;
+            *probes += cnt;
+            out[i].tomb_bytes += cnt * sizeof(tomb);
+        }
+    }
+    return 0;
+}
+
 void sscx_run(sscx *x, const uint32_t *ids, size_t m, tsdb_series_stat *out, uint64_t *probes, bool resident)
 {
     eng *db = x->db;
@@ -1086,108 +1242,39 @@ void sscx_run(sscx *x, const uint32_t *ids, size_t m, tsdb_series_stat *out, uin
         out[i].cls = (uint8_t)cls;
         out[i].type = (uint8_t)type;
     }
+    struct sscx_part_arg *pa = malloc(sizeof *pa);
     for (size_t k = 0; k < x->np; k++) {
         const part *p = x->ps[k];
-        const gix *g = &p->ix;
-        bool runs = g->nruns && g->rser[0] <= ids[m - 1] && g->rser[g->nruns - 1] >= ids[0];
-        bool tombs = p->nt && p->t[0].series <= ids[m - 1] && p->t[p->nt - 1].series >= ids[0];
-        *probes += 1;
-        if (!runs && !tombs)
+        if (atomic_load(&p->damaged)) /* a part whose read faulted is not read again: counted in broken_parts */
             continue;
-        if (runs) {
-            unsigned lg = log2_ceil(g->nruns);
-            bool merge = (uint64_t)g->nruns + m < (uint64_t)m * lg; /* one pass over the run table is cheaper */
-            *probes += merge ? g->nruns + m : (uint64_t)m * lg;
-            uint32_t rc = 0;
-            for (size_t i = 0; i < m; i++) {
-                if (out[i].status)
-                    continue;
-                uint32_t a, b;
-                if (merge) {
-                    while (rc < g->nruns && g->rser[rc] < ids[i])
-                        rc++;
-                    a = rc < g->nruns ? gix_rstart(g, rc) : g->n;
-                    b = rc < g->nruns && g->rser[rc] == ids[i] ? (rc + 1 < g->nruns ? gix_rstart(g, rc + 1) : g->n) : a;
-                    if (b < a)
-                        b = a;
-                } else {
-                    gix_run(g, ids[i], &a, &b);
-                }
-                if (b <= a)
-                    continue;
-                tsdb_series_stat *o = &out[i];
-                uint64_t cnt = 0, nl = 0, tl = 0, vl = 0, full = 0;
-                for (uint32_t e = a; e < b; e++) {
-                    uint64_t c = gix_get(g, e, GF_COUNT);
-                    cnt += c;
-                    nl += gix_get(g, e, GF_NULLS);
-                    tl += gix_get(g, e, GF_TSLEN);
-                    vl += gix_get(g, e, GF_VALLEN);
-                    full += c == p->grows;
-                }
-                *probes += b - a;
-                o->rows += cnt;
-                o->nulls += nl;
-                o->logical_bytes += cnt * (8 + type_width(o->type));
-                o->ts_bytes += tl;
-                o->value_bytes += vl;
-                o->index_bytes += (uint64_t)(b - a) * g->stride + 8;
-                o->granules += b - a;
-                o->full_granules += full;
-                if (resident) { /* a series' granules are contiguous in a part: one mincore for the run */
-                    uint64_t off0 = gix_get(g, a, GF_OFF);
-                    uint64_t off1 = gix_get(g, b - 1, GF_OFF) + gix_get(g, b - 1, GF_TSLEN) + gix_get(g, b - 1, GF_VALLEN);
-                    if (off1 > off0 && p->ec) /* R7: an .ec part's granules are in the tier's cache */
-                        o->resident_bytes += eccache_resident(p, off0, off1 - off0);
-                    else if (off1 > off0 && off1 <= p->map_len)
-                        o->resident_bytes += resident_bytes_range(p->map + off0, off1 - off0);
-                    *probes += 1 + (off1 > off0 ? (off1 - off0) / 4096 / 16 : 0); /* a syscall and its page vector */
-                }
-                o->parts++;
-                if (!acc[i].inpart || acc[i].lastp != p->partition) /* parts are listed by partition */
-                    o->partitions++;
-                acc[i].inpart = true;
-                acc[i].lastp = p->partition;
-                int64_t lo, hi, lo2, hi2;
-                gx_ts(p, a, &lo, &hi);
-                gx_ts(p, b - 1, &lo2, &hi2);
-                (void)hi;
-                (void)lo2;
-                acc[i].first = acc[i].has ? MIN(acc[i].first, lo) : lo;
-                acc[i].last = acc[i].has ? MAX(acc[i].last, hi2) : hi2;
-                acc[i].has = true;
-                /* format 9 keeps the write time in the header (a merge carries its inputs' newest); a format-8 part has
-                 * only the file's mtime, which a merge moves: say so */
-                int64_t wms = p->written_ms;
-                if (wms == 0) {
-                    wms = (int64_t)p->written * 1000;
-                    o->flags |= TSDB_SSTAT_WRITE_FROM_MTIME;
-                }
-                o->last_write_ms = MAX(o->last_write_ms, wms);
-            }
+        if (!pa) { /* no memory for the guard's arrays: no series is answered from a count that left parts out */
+            for (size_t i = 0; i < m; i++)
+                if (!out[i].status)
+                    out[i].status = TSDB_ERR_NOMEM;
+            break;
         }
-        if (tombs) {
-            unsigned lg = log2_ceil(p->nt);
-            for (size_t i = 0; i < m; i++) {
-                if (out[i].status)
-                    continue;
-                uint32_t lo = 0, hi = p->nt; /* the first tombstone of the series: sorted by (series, start) */
-                while (lo < hi) {
-                    uint32_t mid = lo + (hi - lo) / 2;
-                    if (p->t[mid].series < ids[i])
-                        lo = mid + 1;
-                    else
-                        hi = mid;
-                }
-                *probes += lg;
-                uint64_t cnt = 0;
-                for (; lo < p->nt && p->t[lo].series == ids[i]; lo++)
-                    cnt++;
-                *probes += cnt;
-                out[i].tomb_bytes += cnt * sizeof(tomb);
-            }
+        memset(pa->ec_len, 0, m * sizeof pa->ec_len[0]);
+        pa->p = p;
+        pa->ids = ids;
+        pa->m = m;
+        pa->out = out;
+        pa->acc = acc;
+        pa->probes = probes;
+        pa->resident = resident;
+        if (bg_run(p, "series statistics", sscx_part, pa) != 0) {
+            /* which series the part holds is in the index that faulted (the fault may come before any is touched):
+             * every series asked fails in this call; later calls leave the marked part out (broken_parts) */
+            for (size_t i = 0; i < m; i++)
+                if (!out[i].status)
+                    out[i].status = TSDB_ERR_IO;
+            continue;
         }
+        if (p->ec && resident)
+            for (size_t i = 0; i < m; i++)
+                if (pa->ec_len[i])
+                    out[i].resident_bytes += eccache_resident(p, pa->ec_off[i], pa->ec_len[i]);
     }
+    free(pa);
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     int64_t wall_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;

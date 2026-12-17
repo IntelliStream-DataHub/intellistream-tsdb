@@ -17,6 +17,7 @@
  * eng_test_mark_ec is r7-iface's test hook and stays.
  */
 #include "ecpart.h"
+#include "busguard.h"
 #include "chunk.h"
 #include "eccold.h"
 #include "ecgc.h"
@@ -281,10 +282,16 @@ int ec_index_write(eng *db, const part *src, const ec_record *r, char tmp[96])
     uint8_t *b = calloc(1, total);
     if (!b)
         return TSDB_ERR_NOMEM;
-    memcpy(b, src->map, hl);
-    memcpy(b + hl, src->icopy ? src->icopy : src->map + src->index_off, il + tl); /* the bytes the open checked */
-    memcpy(b + hl + il + tl, src->map + src->map_len - fl, fl);
-    int rc = TSDB_ERR_CORRUPT;
+    /* reads of the source's mapping are guarded (busguard.h): a part failing under it fails this settle, not tsdbd */
+    int rc = bg_copy(src, "settle", b, src->map, hl);
+    if (rc == 0)
+        rc = src->icopy ? (memcpy(b + hl, src->icopy, il + tl), 0) /* the bytes the open checked */
+                        : bg_copy(src, "settle", b + hl, src->map + src->index_off, il + tl);
+    if (rc == 0)
+        rc = bg_copy(src, "settle", b + hl + il + tl, src->map + src->map_len - fl, fl);
+    if (rc)
+        goto out;
+    rc = TSDB_ERR_CORRUPT;
     /* damage since the source's open would be written under a fresh trailer: the source's own hash decides */
     if (src_hash(b, hl, b + hl, il, tl, b + hl + il + tl) != src->index_hash) {
         fprintf(stderr, "tsdb: %s/%s: its index no longer matches the checksum its open checked: not settled\n",
@@ -478,6 +485,10 @@ int part_open_ec_at(int dirfd, const char *file, const char *name, bool cluster_
     if ((hashes && src_hash(p->map, HL, ib, ilen, tlen, p->map + roff - FL) != f.index_hash) || f.min_ts > f.max_ts ||
         !tombs_parse(ib + ilen, tlen, &p->t, &p->nt) || gix_parse(ib, ilen, f.ngranules, &p->ix) != 0)
         goto fail;
+    if (part_own_tombs(p, p->t) != 0) { /* out of the map, as part_open does (part.c) */
+        rc = TSDB_ERR_NOMEM;
+        goto fail;
+    }
     p->ng = f.ngranules;
     p->index_off = f.index_off; /* the object's: granule offsets (GF_OFF) are offsets into it */
     p->index_len = f.index_len;
@@ -522,6 +533,8 @@ int part_open_ec_at(int dirfd, const char *file, const char *name, bool cluster_
 fail:
     munmap((void *)p->map, p->map_len);
     free(p->icopy);
+    if (p->t_owned)
+        free((void *)p->t);
     free(p);
     ec_record_free(&e->rec);
     free(e);

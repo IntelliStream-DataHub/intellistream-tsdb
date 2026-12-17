@@ -268,11 +268,12 @@ static int src_slot(lctx *x, lsrc *s, uint32_t series, uint64_t *out)
 static int part_activate(lctx *x, const part *p, uint32_t series, int64_t lo, int64_t hi, bool *added)
 {
     *added = false;
-    const gix *ix = &p->ix;
-    if (!ix->nruns || series < ix->rser[0] || series > ix->rser[ix->nruns - 1])
-        return 0;
+    /* the search's first read of p's index: guarded (busguard.h), so a part whose mapping fails fails this lookup
+     * with TSDB_ERR_IO and is marked, never the process (QUERY_LATEST searches parts whenever the table cannot answer) */
     uint32_t gi, gj;
-    part_find(p, series, lo, hi, &gi, &gj);
+    int frc = part_find_g(p, "latest", true, series, lo, hi, &gi, &gj);
+    if (frc)
+        return frc;
     if (gi >= gj)
         return 0;
     lsrc *s = ctx_new_src(x);

@@ -32,6 +32,7 @@
  * optimize or by the TTL rewrite; a settled partition keeps its expired rows hidden by the queries' clamp.
  */
 #include "ecskip.h"
+#include "busguard.h"
 #include "internal.h"
 #include "eccold.h"
 #include "ecdigest.h"
@@ -522,7 +523,9 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
                 }
             }
             if (fit) {
-                rc = pw_copy_granule(&w, c->p, c->gi);
+                /* a fault in the copy marked the part: never read its index again (cur_refresh) */
+                if ((rc = pw_copy_granule(&w, c->p, c->gi)) != 0)
+                    break;
                 rows += g->count;
                 copied++;
                 c->gi++;
@@ -885,29 +888,48 @@ static int64_t sat_add64(int64_t a, int64_t b)
     return __builtin_add_overflow(a, b, &r) ? (b > 0 ? INT64_MAX : INT64_MIN) : r;
 }
 
-/* When some row of p expires (ttl_any) and when all of it, tombstones included, has expired past the end of
- * its partition (ttl_all), in retention "now"; cached per part until a limit changes. Caller holds db->lock. */
-void ttl_compute_locked(eng *db, part *p, uint32_t gen)
+struct ttl_arg {
+    eng *db;
+    const part *p;
+    int64_t pend, any, all;
+};
+
+static int ttl_walk(void *v)
 {
-    int64_t any = INT64_MAX, all = INT64_MIN;
-    int64_t lo, pend;
-    partition_range(db, p->partition, &lo, &pend);
+    struct ttl_arg *a = v;
+    const part *p = a->p;
     for (uint32_t r = 0; r < p->ix.nruns; r++) { /* a run's earliest row is its first granule's */
-        int64_t lim = eng_retention(db, p->ix.rser[r]);
+        int64_t lim = eng_retention(a->db, p->ix.rser[r]);
         if (lim <= 0) {
-            all = INT64_MAX;
+            a->all = INT64_MAX;
             continue;
         }
         uint32_t g0 = gix_rstart(&p->ix, r);
-        any = MIN(any, sat_add64(gx_ts_min(p, g0 < p->ng ? g0 : 0), lim));
-        all = MAX(all, sat_add64(pend, lim));
+        a->any = MIN(a->any, sat_add64(gx_ts_min(p, g0 < p->ng ? g0 : 0), lim));
+        a->all = MAX(a->all, sat_add64(a->pend, lim));
     }
     for (uint32_t i = 0; i < p->nt; i++) {
-        int64_t lim = eng_retention(db, p->t[i].series);
-        all = MAX(all, lim <= 0 ? INT64_MAX : sat_add64(pend, lim));
+        int64_t lim = eng_retention(a->db, p->t[i].series);
+        a->all = MAX(a->all, lim <= 0 ? INT64_MAX : sat_add64(a->pend, lim));
     }
-    p->ttl_any = any;
-    p->ttl_all = all;
+    return 0;
+}
+
+/* When some row of p expires (ttl_any) and when all of it, tombstones included, has expired past the end of
+ * its partition (ttl_all), in retention "now"; cached per part until a limit changes. Caller holds db->lock.
+ * The index and tombstones are read in the mapping (without pin_index) under the guard, and a part whose read
+ * faulted (now or before) never expires: the merge thread must not die of it, nor drop what it cannot read. */
+void ttl_compute_locked(eng *db, part *p, uint32_t gen)
+{
+    struct ttl_arg a = {.db = db, .p = p, .any = INT64_MAX, .all = INT64_MIN};
+    int64_t lo;
+    partition_range(db, p->partition, &lo, &a.pend);
+    if (atomic_load(&p->damaged) || bg_run(p, "retention index", ttl_walk, &a) != 0) {
+        a.any = INT64_MAX;
+        a.all = INT64_MAX;
+    }
+    p->ttl_any = a.any;
+    p->ttl_all = a.all;
     p->ttl_gen = gen;
 }
 

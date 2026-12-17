@@ -907,7 +907,7 @@ typedef struct part {
     gix ix;           /* the granule index, in the map */
     /* Secondary / open-time read-only fields (descending alignment: 8 B -> 4 B -> 1 B) */
     size_t map_len;
-    const tomb *t;  /* the part's tombstones (in the map, or in icopy); NULL when none */
+    const tomb *t;  /* the part's tombstones (in icopy or, with t_owned, a heap copy: never in the map); NULL when none */
     uint8_t *icopy; /* pin_index: the index and tombstones, copied when checked; NULL: read in the map */
     size_t pinned;  /* bytes of icopy */
     uint64_t index_off, index_len, index_hash; /* as the open checked them (part_index_intact) */
@@ -946,6 +946,8 @@ typedef struct part {
     bool reencoding; /* R10: a re-encode has taken it (db->lock, with settling set too): counted as a merge in
                       * db_wait_merges backpressure while normal merges still treat it as a barrier */
     bool retired;    /* set before obsolete: the file is retired_<name> (db_retire_locked), not <name> */
+    bool t_owned;    /* t is a heap copy of the tombstones the part frees (part_own_tombs; a bool in the padding here,
+                      * where a pointer would grow the struct past its bound) */
     /* the atomic flags, together in a word of their own (tests/check_atomic_words.py: a plain flag beside them can be
      * tested with one load of their word, which TSan takes for a race with their stores) */
     union {
@@ -955,6 +957,12 @@ typedef struct part {
             atomic_bool wait_logged; /* db_wait_merges said once that inserts no longer wait for this damaged part's
                                       * partition */
             atomic_bool obsolete;    /* delete the file when the last reference goes */
+            atomic_bool faulted;     /* a read of its mapping raised SIGBUS (busguard.h: part_mark_fault, which sets
+                                      * damaged too, but has no engine to count it in) */
+            atomic_bool fault_counted; /* that fault is in st_broken_parts (part_count_fault) */
+            atomic_bool fault_scrubbed; /* the young scrub has reported that fault (scrub.c: news once) */
+            atomic_bool fault_verified; /* the young scrub read it clean by pread after the fault (a transient read
+                                         * error): scrubd's fault_priority does not pick it again */
         };
         uint64_t flags_word_;
     };
@@ -1093,10 +1101,15 @@ extern __thread uint64_t cur_fno_lo, cur_fno_hi;
 bool part_index_intact(const part *p); /* an .ec part asks ec_index_intact */
 /* part_index_intact for a part whose index is in its own mapping: what part_index_intact does for a .part */
 bool part_map_intact(const part *p);
+/* Copies the tombstones the open just checked (src: nt of them) out of the map, unless icopy holds them: 0 or NOMEM. */
+int part_own_tombs(part *p, const tomb *src);
 /* part_index_intact; a part that fails it is marked damaged, logged and counted once (st_broken_parts) */
 bool part_checked(struct eng *db, part *p, const char *what);
 /* A merge could not decode a granule of p: marks it damaged, logs and counts it once (in memory only) */
 void part_mark_payload(struct eng *db, part *p, const char *what);
+/* A fault under p's mapping (part_mark_fault) is counted in db's st_broken_parts once, by the first of part_checked,
+ * part_mark_payload or the statistics' walk of the part list that sees it. */
+void part_count_fault(struct eng *db, const part *p);
 void part_ref(part *p);
 void part_unref(part *p);
 /* Decodes a granule: timestamps, and values (if v) as slots of `type`, into buffers of room for cap rows; checks
@@ -3040,6 +3053,13 @@ void snap_find(const snapshot *sn, size_t i, uint32_t series, int64_t start, int
                uint32_t *gj);
 /* Granules [*gi, *gj) of series s that may hold rows in [start, end). */
 void part_find(const part *p, uint32_t s, int64_t start, int64_t end, uint32_t *gi, uint32_t *gj);
+/* part_find under a SIGBUS guard (busguard.h): 0, or TSDB_ERR_IO after a fault in p's mapping (p is then marked).
+ * With `bounds`, first the cheap check that s lies in p's runs at all (*gi = *gj = 0 when not). */
+int part_find_g(const part *p, const char *what, bool bounds, uint32_t s, int64_t start, int64_t end, uint32_t *gi,
+                uint32_t *gj);
+/* gx_ts_min and gx_ts_max of granule g, and gx_load(p, g, want, out), under the same guard: 0 or TSDB_ERR_IO */
+int gx_bounds_g(const part *p, const char *what, uint32_t g, int64_t *mn, int64_t *mx);
+int gx_load_g(const part *p, const char *what, uint32_t g, unsigned want, granule *out);
 typedef struct src {
     const part *p;   /* NULL for a memtable run */
     uint32_t gi, gj; /* granules still to load */

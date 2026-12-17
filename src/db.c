@@ -2226,6 +2226,7 @@ static void stats_walk(eng *db, tsdb_stats *st, uint64_t *granules, uint64_t *me
             *granules += p->ng;
         if (merging)
             *merging += p->merging || p->reencoding;
+        part_count_fault(db, p); /* a fault that nothing with the engine at hand has counted yet (busguard.h) */
         st->parts++;
         st->rows += p->rows;
         st->bytes += p->ec ? eccache_part_bytes(p) : p->map_len; /* R7: what an .ec part counts as its file */

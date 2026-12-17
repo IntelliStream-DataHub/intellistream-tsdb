@@ -22,6 +22,7 @@
 #include "repld.h"
 #include "../src/compat.h"
 #include "../src/cvol.h"
+#include "../src/busguard.h"
 #include "../src/internal.h"
 #include "../src/scrub.h"
 
@@ -47,10 +48,13 @@
 
 struct scrub_vol {
     uint32_t number;
+    uint64_t fault_seen; /* bg_faults() when this volume's parts were last looked at for a faulted one */
     bool loaded;
     dev_t dir_dev;
     ino_t dir_ino;
     scrub_cursor cur;
+    bool prio_restart; /* cur.priority is the restart's re-scrub of the part SCRUB named damaged (scrub_file_load_fd),
+                        * not a part a SIGBUS marked (fault_priority): only that one decides the volume's state */
     uint64_t first_pass_s; /* wall-clock seconds when the first pass started */
     uint64_t pass_start_s; /* wall-clock seconds when the current pass started */
     uint64_t last_pass_s;  /* wall-clock seconds of the start of the last completed whole pass (0 if none) */
@@ -96,6 +100,44 @@ static uint64_t wall_s(void)
     return t > 0 ? (uint64_t)t : 0;
 }
 
+/* busguard's fault hook (bg_set_fault_hook): a read under a part's mapping faulted somewhere; wake the loop, which
+ * looks for the part (fault_priority). S.mu is a leaf: taken here under whatever engine lock the reader holds. */
+static void scrubd_fault_wake(void)
+{
+    pthread_mutex_lock(&S.mu);
+    if (S.started && !S.stop) /* the cv lives from start to stop */
+        pthread_cond_broadcast(&S.cv);
+    pthread_mutex_unlock(&S.mu);
+}
+
+/* A part of db that a read found faulted (busguard.h) and the scrub has not verified yet: its name becomes the
+ * cursor's priority part, which the next step scrubs first by pread. Its damage report (dmg_set) starts the heal
+ * (server/cheal.c: a damaged leader hands its leadership over, a damaged follower is reset from a healthy member) in
+ * seconds, not at the volume's next pass (scrub_mb_s, then up to interval_ms idle). False: none. */
+#ifdef TSDB_TEST_HOOKS
+static int scrubd_mut_nofaultwake; /* TSDB_SCRUB_MUTANT=youngnofaultwake: a fault waits for the next pass */
+#endif
+static bool fault_priority(struct eng *db, scrub_cursor *cur)
+{
+    bool found = false;
+#ifdef TSDB_TEST_HOOKS
+    if (scrubd_mut_nofaultwake)
+        return false;
+#endif
+    pthread_mutex_lock(&db->lock);
+    for (size_t i = 0; !found && i < db->nparts; i++) {
+        const part *p = db->parts[i];
+        if (atomic_load(&p->faulted) && !atomic_load(&p->fault_scrubbed) && !atomic_load(&p->fault_verified) &&
+            !atomic_load_explicit(&p->obsolete, memory_order_acquire)) {
+            snprintf(cur->priority, sizeof cur->priority, "%s", p->name);
+            cur->priority_granule = 0;
+            found = true;
+        }
+    }
+    pthread_mutex_unlock(&db->lock);
+    return found;
+}
+
 static void sleep_interruptible_ms(uint64_t ms)
 {
     if (ms == 0)
@@ -137,6 +179,8 @@ void scrubd_vol_reset(uint32_t vol)
             S.vols[i].damaged_part[0] = '\0';
             S.vols[i].cur = (scrub_cursor){0};
             S.vols[i].next_pass_ms = 0;
+            S.vols[i].prio_restart = false;
+            S.vols[i].fault_seen = 0; /* the new directory's parts: look for a faulted one at the next wake */
             break;
         }
     }
@@ -198,6 +242,7 @@ static void scrub_file_load_fd(int dirfd, const char *root_dir, struct scrub_vol
     sv->last_pass_s = 0;
     sv->damaged = false;
     sv->damaged_part[0] = '\0';
+    sv->prio_restart = false; /* before every early return: a stale one judges a fault's priority as a restart's */
 
     int fd = dirfd >= 0 ? openat(dirfd, "SCRUB", O_RDONLY | O_CLOEXEC) : open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
@@ -254,6 +299,7 @@ static void scrub_file_load_fd(int dirfd, const char *root_dir, struct scrub_vol
         /* part_mark_payload() is in-memory only: re-scrub the previously damaged part FIRST after restart. */
         snprintf(sv->cur.priority, sizeof sv->cur.priority, "%s", dpart);
         sv->cur.priority_granule = 0;
+        sv->prio_restart = true;
         snprintf(sv->damaged_part, sizeof sv->damaged_part, "%s", dpart);
     }
 }
@@ -504,6 +550,7 @@ static void *scrubd_main(void *arg)
                 sv->dir_ino = vst.st_ino;
                 sv->loaded = true;
                 sv->next_pass_ms = 0;
+                sv->fault_seen = 0; /* a fault counted against the old directory may be one of the new one's */
                 dmg_set(vol, 0);
                 scrubd_set_min_isr_held(vol, 0);
                 need_load = true;
@@ -521,6 +568,27 @@ static void *scrubd_main(void *arg)
                 if (sv && sv->dir_dev == local.dir_dev && sv->dir_ino == local.dir_ino)
                     *sv = local;
                 pthread_mutex_unlock(&S.mu);
+            }
+
+            /* a fault caught since this volume was last looked at: its part first (fault_priority); a priority part
+             * already set (a restart's re-scrub) goes first, and the faulted one is looked for again after it */
+            /* The count is taken as seen only once no faulted part is left to scrub: two parts that fault together
+             * are scrubbed one after the other (each sets fault_scrubbed when its scrub ends, src/scrub.c). Saved
+             * at once: an idle volume continues below without saving local, and would look again every wake. */
+            uint64_t nf = bg_faults();
+            if (local.fault_seen != nf && local.cur.priority[0] == '\0') {
+                if (fault_priority(db, &local.cur)) {
+                    local.prio_restart = false; /* a fault's priority, never a restart's re-scrub */
+                    fprintf(stderr, "tsdbd: scrubd: volume %" PRIu32 ": %s faulted under its mapping: scrubbing it now\n",
+                            vol, local.cur.priority);
+                } else {
+                    local.fault_seen = nf;
+                    pthread_mutex_lock(&S.mu);
+                    sv = vol_get_or_add_locked(vol);
+                    if (sv && sv->dir_dev == local.dir_dev && sv->dir_ino == local.dir_ino)
+                        sv->fault_seen = nf;
+                    pthread_mutex_unlock(&S.mu);
+                }
             }
 
             char prio_name[96];
@@ -569,14 +637,16 @@ static void *scrubd_main(void *arg)
                 /* Clear a persisted damage flag ONLY if that exact priority part was still present and verified
                  * cleanly in full. If it vanished before restart re-scrub (e.g. merged away while in-memory
                  * part_mark_payload was absent, potentially laundering bad values), keep the volume DAMAGED until
-                 * replica reset or snapshot install replaces the directory. */
+                 * replica reset or snapshot install replaces the directory. A fault's priority part decides nothing
+                 * here (scrub_prio_done): retired before its scrub, it is gone with its rows, and clean it is done. */
                 bool exact_clean = !rep.skipped && rep.parts_done == 1 && strcmp(rep.part_name, prio_name) == 0;
-                if (exact_clean && !local.damaged) {
+                enum scrub_prio_outcome po = scrub_prio_done(local.prio_restart, exact_clean, local.damaged);
+                if (po == SCRUB_PRIO_CLEAR) {
                     local.damaged_part[0] = '\0';
                     dmg_set(vol, 0);
                     save_now = true;
                     notify_damage = true;
-                } else if (!exact_clean) {
+                } else if (po == SCRUB_PRIO_KEEP_DAMAGED) {
                     local.damaged = true;
                     snprintf(local.damaged_part, sizeof local.damaged_part, "%s", prio_name);
                     dmg_set(vol, 1);
@@ -588,6 +658,8 @@ static void *scrubd_main(void *arg)
                     notify_damage = true;
                 }
             }
+            if (local.cur.priority[0] == '\0')
+                local.prio_restart = false; /* the restart's re-scrub is over; a later priority is a fault's */
 
             if (rep.pass_done) {
                 local.last_pass_s = local.pass_start_s ? local.pass_start_s : now_s;
@@ -697,6 +769,7 @@ int scrubd_start(tsdb *t, const char *dir)
         return 0;
     }
     tsdb_cond_init_mono(&S.cv);
+    bg_set_fault_hook(scrubd_fault_wake);
     S.t = t;
     snprintf(S.dir, sizeof S.dir, "%s", dir);
     S.stop = 0;
@@ -739,6 +812,8 @@ int scrubd_start(tsdb *t, const char *dir)
         S.pause_file[0] = 0;
     else if (mu && strcmp(mu, "pauseleaky") == 0)
         S.pause_leaky = 1;
+    else if (mu && strcmp(mu, "youngnofaultwake") == 0)
+        scrubd_mut_nofaultwake = 1;
     if (S.pause_file[0]) { /* an ack of an earlier run is no ack of this one */
         char ack[sizeof S.pause_file + 8];
         snprintf(ack, sizeof ack, "%s.ack", S.pause_file);
@@ -770,6 +845,10 @@ int scrubd_start(tsdb *t, const char *dir)
         creport_metric_collector_del("tsdb_young_scrub_damaged_total");
         creport_metric_collector_del("tsdb_young_scrub_age_seconds");
         creport_metric_collector_del("tsdb_young_scrub_min_isr_held");
+        bg_set_fault_hook(NULL); /* the hook broadcasts only while started, under S.mu: no waker uses S.cv now */
+        pthread_mutex_lock(&S.mu);
+        pthread_cond_destroy(&S.cv);
+        pthread_mutex_unlock(&S.mu);
         return -1;
     }
     pthread_mutex_lock(&S.mu);
@@ -781,6 +860,7 @@ int scrubd_start(tsdb *t, const char *dir)
 
 void scrubd_stop(void)
 {
+    bg_set_fault_hook(NULL);
     cluster_del_settings_watch(scrubd_on_settings, NULL);
     pthread_mutex_lock(&S.mu);
     if (!S.started) {

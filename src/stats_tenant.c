@@ -21,6 +21,7 @@
  * and the HyperLogLogs. The scratch (sc, touch) holds the split of the part walked last.
  */
 #include "stats_priv.h"
+#include "busguard.h"
 
 #include <math.h>
 
@@ -1223,6 +1224,32 @@ static uint64_t part_ids_sum(const part *p, const uint32_t *ids, size_t g, const
     return bytes;
 }
 
+/* part_ids_cost and part_ids_sum read the index in the mapping (without pin_index): under the guard (busguard.h),
+ * writing only *a and a->x, the caller's. A part whose read faults, now or before, is not moved: the caller counts
+ * its partition again, and the recount leaves a damaged part out. */
+struct pids_arg {
+    const part *p;
+    const uint32_t *ids;
+    size_t g;
+    const uint8_t *wid;
+    tent *x;
+    uint64_t r;
+};
+
+static int pids_cost_fn(void *v)
+{
+    struct pids_arg *a = v;
+    a->r = part_ids_cost(a->p, a->ids, a->g);
+    return 0;
+}
+
+static int pids_sum_fn(void *v)
+{
+    struct pids_arg *a = v;
+    a->r = part_ids_sum(a->p, a->ids, a->g, a->wid, a->x);
+    return 0;
+}
+
 /* One partition's share of the series that moved: found in its counted parts (the listed parts that have a record),
  * and moved from one tenant's entry to the other's. Only a partition whose vector is in terms of the previous list and
  * not stale: its vector is then exactly the sum of its records' splits. */
@@ -1248,8 +1275,13 @@ static void move_pv(struct estats *es, pvec *pv)
             if (!known_part[i] || !es->mids)
                 continue;
             rcost += ps[i]->index_len;
-            for (size_t gk = 0; gk < es->nmgr && mcost <= rcost; gk++)
-                mcost += part_ids_cost(ps[i], es->mids + es->mgr[gk].first, es->mgr[gk].n);
+            for (size_t gk = 0; gk < es->nmgr && mcost <= rcost; gk++) {
+                struct pids_arg pa = {.p = ps[i], .ids = es->mids + es->mgr[gk].first, .g = es->mgr[gk].n};
+                if (atomic_load(&ps[i]->damaged) || bg_run(ps[i], "tenant move", pids_cost_fn, &pa) != 0)
+                    mcost = UINT64_MAX; /* count the partition again */
+                else
+                    mcost += pa.r;
+            }
         }
         if (!known_part || !es->mids || mcost > rcost) {
             mark_stale(es, pv);
@@ -1266,9 +1298,16 @@ static void move_pv(struct estats *es, pvec *pv)
                 if (!known_part[i])
                     continue; /* not in the vector (put off): nothing to move */
                 throttle_wait(es);
-                uint64_t bytes = part_ids_sum(ps[i], ids, g, wid, &x);
-                throttle_pay(es, bytes);
+                struct pids_arg pa = {.p = ps[i], .ids = ids, .g = g, .wid = wid, .x = &x};
+                if (atomic_load(&ps[i]->damaged) || bg_run(ps[i], "tenant move", pids_sum_fn, &pa) != 0) {
+                    mark_stale(es, pv); /* x is half counted: the recount replaces the vector whole */
+                    pv = NULL;
+                    break;
+                }
+                throttle_pay(es, pa.r);
             }
+            if (!pv)
+                break;
             uint32_t from = gr->from, to = gr->to;
             tvec_e *e = pv_find(pv, from);
             if (e && x.granules) {
@@ -1424,14 +1463,18 @@ void tenants_ingest(struct estats *es, part *p, const prec *r)
     pthread_mutex_unlock(&es->mu);
     for (uint32_t k0 = 0; k0 < x->nruns && !stats_stopping(es); k0 += 4096) {
         uint32_t k1 = (uint32_t)MIN((uint64_t)x->nruns, (uint64_t)k0 + 4096);
+        /* the run table is in the mapping without pin_index: copied under the guard, never read under es->mu */
+        uint32_t ser[4096];
+        if (bg_copy(p, "tenant ingest", ser, x->rser + k0, (size_t)(k1 - k0) * sizeof ser[0]) != 0)
+            return;
         pthread_mutex_lock(&es->mu);
         for (uint32_t k = k0; k < k1; k++) {
-            uint32_t t = tenant_of(es, x->rser[k]);
+            uint32_t t = tenant_of(es, ser[k - k0]);
             if (t < es->ttn && es->runcnt[k])
-                hll_add(&es->hll[t], hour, x->rser[k]);
+                hll_add(&es->hll[t], hour, ser[k - k0]);
         }
         pthread_mutex_unlock(&es->mu);
-        hotl_add_batch(es->hw, epoch, x->rser + k0, es->runcnt + k0, k1 - k0);
+        hotl_add_batch(es->hw, epoch, ser, es->runcnt + k0, k1 - k0);
     }
 }
 

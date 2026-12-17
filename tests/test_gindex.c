@@ -646,8 +646,13 @@ static void check_part_parity(const part *p, const part *q, bool pin, bool verif
     CHECK((size_t)(p->ix.e - ib) == (size_t)(q->ix.e - qib));
     CHECK((size_t)((const uint8_t *)p->ix.rser - ib) == (size_t)((const uint8_t *)q->ix.rser - qib));
     CHECK((size_t)((const uint8_t *)p->ix.rstart - ib) == (size_t)((const uint8_t *)q->ix.rstart - qib));
-    if (p->nt)
-        CHECK((const uint8_t *)p->t == ib + p->index_len);
+    /* the tombstones are never read in the map (busguard.h, part_own_tombs): with a pinned index they follow it in
+     * icopy, else the part owns a heap copy of the bytes that follow the index in the file */
+    if (p->nt && pin)
+        CHECK((const uint8_t *)p->t == ib + p->index_len && !p->t_owned);
+    else if (p->nt)
+        CHECK(p->t_owned && (const uint8_t *)p->t != p->map + p->index_off + p->index_len &&
+              memcmp(p->t, p->map + p->index_off + p->index_len, (size_t)p->nt * sizeof(tomb)) == 0);
     else
         CHECK(p->t == NULL);
     CHECK(part_map_intact(p));

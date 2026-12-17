@@ -18,6 +18,7 @@
  * per handle, src/tier.h). The volumes' uuids likewise come from the tier's engines (tier_engine_attach).
  */
 #include "eccache.h"
+#include "busguard.h"
 #include "chunk.h"
 #include "coldops.h"
 #include "compat.h"
@@ -1596,6 +1597,52 @@ uint64_t eccache_part_bytes(const part *p)
     return e && !e->test_mark && e->rec.object_len ? e->rec.object_len : p->map_len;
 }
 
+/* eccache_resident's reads of the part's index, one batch at a time under the SIGBUS guard (an `.ec` part's index
+ * lies in its mapping unless pinned): the cache's shard mutexes are taken only after the guard is let go of */
+struct res_batch {
+    const part *p;
+    const uint8_t *oid;
+    uint64_t off, len;
+    uint32_t i, k;
+    uint64_t mask;
+    uint64_t offs[256], hs[256];
+    uint8_t shs[256];
+};
+
+static int res_seek(void *v)
+{
+    struct res_batch *r = v;
+    uint32_t lo = 0, hi = r->p->ix.n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (gix_get(&r->p->ix, mid, GF_OFF) < r->off)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    r->i = lo;
+    return 0;
+}
+
+static int res_collect(void *v)
+{
+    struct res_batch *r = v;
+    uint32_t n = r->p->ix.n;
+    r->k = 0;
+    r->mask = 0;
+    for (; r->i < n && r->k < 256; r->i++) {
+        uint64_t o = gix_get(&r->p->ix, r->i, GF_OFF);
+        if (o >= r->off + r->len)
+            break;
+        r->offs[r->k] = o;
+        r->hs[r->k] = ce_hash64(r->oid, o);
+        r->shs[r->k] = (uint8_t)ce_shard_idx(r->hs[r->k]);
+        r->mask |= 1ull << r->shs[r->k];
+        r->k++;
+    }
+    return 0;
+}
+
 uint64_t eccache_resident(const part *p, uint64_t off, uint64_t len)
 {
     EC_CALLED(EC_CALL_RESIDENT);
@@ -1606,53 +1653,44 @@ uint64_t eccache_resident(const part *p, uint64_t off, uint64_t len)
         return resident_bytes_range(p->map + off, (size_t)len);
     }
     struct eccache_tier *c = e->tier ? e->tier->cache : NULL;
-    if (!c || len == 0 || off + len < off)
+    if (!c || len == 0 || off + len < off || atomic_load(&p->damaged))
         return 0;
-    /* the granules whose offsets lie in the range (offsets ascend in a part's index; a damaged one counts less) */
-    uint32_t n = p->ix.n, lo = 0, hi = n;
-    while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (gix_get(&p->ix, mid, GF_OFF) < off)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
+    /* the granules whose offsets lie in the range (offsets ascend in a part's index; a damaged one counts less); a
+     * fault reading the index marks the part and counts what was found so far */
+    struct res_batch *r = malloc(sizeof *r);
+    if (!r)
+        return 0;
+    r->p = p;
+    r->oid = e->rec.oid;
+    r->off = off;
+    r->len = len;
     uint64_t got = 0;
-    uint32_t i = lo;
-    while (i < n) {
-        uint64_t offs[256], hs[256];
-        uint8_t shs[256];
-        uint64_t mask = 0;
-        uint32_t k = 0;
-        for (; i < n && k < 256; i++) {
-            uint64_t o = gix_get(&p->ix, i, GF_OFF);
-            if (o >= off + len)
-                break;
-            offs[k] = o;
-            hs[k] = ce_hash64(e->rec.oid, o);
-            shs[k] = (uint8_t)ce_shard_idx(hs[k]);
-            mask |= 1ull << shs[k];
-            k++;
-        }
-        if (!k)
+    if (bg_run(p, "cache residency", res_seek, r) != 0) {
+        free(r);
+        return 0;
+    }
+    for (;;) {
+        if (bg_run(p, "cache residency", res_collect, r) != 0 || !r->k)
             break;
+        uint64_t mask = r->mask;
         while (mask) {
             unsigned si = (unsigned)__builtin_ctzll(mask);
             mask &= mask - 1;
             ec_shard *sh = &c->shards[si];
             pthread_mutex_lock(&sh->mu); /* one shard at a time, in batches */
-            for (uint32_t j = 0; j < k; j++) {
-                if (shs[j] != si)
+            for (uint32_t j = 0; j < r->k; j++) {
+                if (r->shs[j] != si)
                     continue;
-                ce *x = ce_find(sh, e->rec.oid, offs[j], hs[j]);
+                ce *x = ce_find(sh, r->oid, r->offs[j], r->hs[j]);
                 if (x && x->state == CE_READY)
-                    got += MIN(x->len, off + len - offs[j]);
+                    got += MIN(x->len, off + len - r->offs[j]);
             }
             pthread_mutex_unlock(&sh->mu);
         }
-        if (k < 256)
+        if (r->k < 256)
             break;
     }
+    free(r);
     return got;
 }
 

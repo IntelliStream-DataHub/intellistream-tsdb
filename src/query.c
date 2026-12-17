@@ -26,6 +26,7 @@
  * Values move as slots of the series' type (4 or 8 bytes); aggregation skips
  * nulls, and a bucket whose rows are all null is reported with count 0.
  */
+#include "busguard.h"
 #include "internal.h"
 #include "eccache.h"
 
@@ -472,6 +473,88 @@ void part_find(const part *p, uint32_t s, int64_t start, int64_t end, uint32_t *
     *gj = lo;
 }
 
+typedef struct find_arg {
+    const part *p;
+    bool bounds;
+    uint32_t s;
+    int64_t start, end;
+    uint32_t *gi, *gj;
+} find_arg;
+
+static int find_g(void *arg) /* a leaf under a guard (busguard.h): it writes *gi and *gj only */
+{
+    const find_arg *a = arg;
+    const gix *ix = &a->p->ix;
+    if (a->bounds && (!ix->nruns || a->s < ix->rser[0] || a->s > ix->rser[ix->nruns - 1])) {
+        *a->gi = *a->gj = 0;
+        return 0;
+    }
+    part_find(a->p, a->s, a->start, a->end, a->gi, a->gj);
+    /* The binary searches read a few pages of the index; the caller then reads every entry of [gi, gj) (bucket
+     * statistics, LTTB, TWA, raw cursors) and steps one past either end, unguarded. A page between that the searches
+     * skipped and that cannot be read (a bad sector, a page failing on NFS) would fault there and end the process, so
+     * one byte of each such page is read here, under this guard: about one load per 128 entries the query reads
+     * anyway. A page the kernel drops between this read and the caller's and cannot read again is not covered. */
+    bool touch = !a->p->icopy && *a->gi < *a->gj;
+#ifdef TSDB_TEST_HOOKS
+    touch &= bg_test_mutant != BG_MUT_NOWINDOW;
+#endif
+    if (touch) {
+        uint32_t lo = *a->gi ? *a->gi - 1 : 0, hi = *a->gj < ix->n ? *a->gj + 1 : ix->n;
+        const volatile uint8_t *b = ix->e + (size_t)lo * ix->stride;
+        const volatile uint8_t *e = ix->e + (size_t)hi * ix->stride + 7; /* gix_get loads 8 bytes */
+        for (; b < e; b += 4096)
+            (void)*b;
+        (void)*(e - 1);
+    }
+    return 0;
+}
+
+int part_find_g(const part *p, const char *what, bool bounds, uint32_t s, int64_t start, int64_t end, uint32_t *gi,
+                uint32_t *gj)
+{
+    find_arg fa = {p, bounds, s, start, end, gi, gj};
+    int rc = bg_run(p, what, find_g, &fa);
+    if (rc)
+        *gi = *gj = 0;
+    return rc;
+}
+
+typedef struct gx_arg {
+    const part *p;
+    uint32_t g;
+    unsigned want;
+    int64_t *mn, *mx;
+    granule *out;
+} gx_arg;
+
+static int bounds_leaf(void *arg) /* writes *mn and *mx only */
+{
+    const gx_arg *a = arg;
+    *a->mn = gx_ts_min(a->p, a->g);
+    *a->mx = gx_ts_max(a->p, a->g);
+    return 0;
+}
+
+static int load_leaf(void *arg) /* writes *out only */
+{
+    const gx_arg *a = arg;
+    gx_load(a->p, a->g, a->want, a->out);
+    return 0;
+}
+
+int gx_bounds_g(const part *p, const char *what, uint32_t g, int64_t *mn, int64_t *mx)
+{
+    gx_arg a = {.p = p, .g = g, .mn = mn, .mx = mx};
+    return bg_run(p, what, bounds_leaf, &a);
+}
+
+int gx_load_g(const part *p, const char *what, uint32_t g, unsigned want, granule *out)
+{
+    gx_arg a = {.p = p, .g = g, .want = want, .out = out};
+    return bg_run(p, what, load_leaf, &a);
+}
+
 /* Entry i's granules that may hold rows in [start, end), within its window. */
 void snap_find(const snapshot *sn, size_t i, uint32_t series, int64_t start, int64_t end, uint32_t *gi,
                       uint32_t *gj)
@@ -605,7 +688,11 @@ static int snapshot_prepare(eng *db, snapshot *s, uint32_t series, int64_t start
     }
     bool tombs = false;
     for (size_t i = 0; i < s->np; i++) {
-        part_find(s->parts[i], series, start, end, &s->gi[i], &s->gj[i]);
+        /* the first read of each part's index by a query: guarded, so a part whose mapping fails (a truncated file, a
+         * bad sector) fails this query with TSDB_ERR_IO (the caller releases the snapshot), never the process */
+        int frc = part_find_g(s->parts[i], "query", false, series, start, end, &s->gi[i], &s->gj[i]);
+        if (frc)
+            return frc;
         tombs |= s->parts[i]->nt > 0;
     }
     if (!tombs)
