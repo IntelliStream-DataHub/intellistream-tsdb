@@ -1,6 +1,6 @@
 # Directory scans through a dup of a shared fd
 
-**Done in tsdb; one upstream site remains in `src/raft/raft_log.c`.**
+**Done (2026-12-17), including the local `src/raft/raft_log.c` site.**
 
 A `dup` (or `fcntl(..., F_DUPFD*)`) shares its open file description, and so its directory offset, with the fd it copies
 and with every other dup of it. Two such scans of one cached directory fd at once (two threads, or a scan inside the
@@ -46,7 +46,7 @@ audited:
 | `src/volumes.c` `up_scan` | `d->dirfd` | Low (offline `tsdb upgrade`) | Missed unrecovered WAL/intent/tmp file before upgrade | Fixed (`dir_open_own`) |
 | `src/disk.c` `prepare_empty_dir` | local `dirfd` | Low (`tsdb disk init`) | Missed non-leftover file in target disk directory | Fixed (`dir_open_own`) |
 | `tools/dump.c` `vol_drop` *(found via grep)* | local `fd` | Low (failed import rollback) | Missed file during import rollback cleanup | Fixed (`dir_open_own`) |
-| `src/raft/raft_log.c:1221` | `l->dirfd` | Upstream (`UPSTREAM`, `tools/sync-raft.sh`) | Copied from upstream; **not edited here** — fix upstream | Open (upstream) |
+| `src/raft/raft_log.c` `open_existing` | `l->dirfd` | Upstream (`UPSTREAM`, `tools/sync-raft.sh`) | Patched locally to `openat(l->dirfd, ".", O_RDONLY \| O_DIRECTORY \| O_CLOEXEC)` (hygiene fix; recorded in `src/raft/UPSTREAM` to carry upstream on next sync) | Fixed locally |
 
 Regression coverage: `tests/test_dirscan.c` (wired into `TEST_BINS` and `test-units-c`) verifies `dir_open_own` edge
 cases, nested scans over 4000 files with a negative control proving `fdopendir(dup(dirfd))` loses entries on the exact

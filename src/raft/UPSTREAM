@@ -5,4 +5,6 @@ license: AGPL-3.0-only, as intellistream-objects (the owner, IntelliStream AS, O
   tsdb on 2026-11-06 under Apache 2.0, decision D2 of docs/design-cluster.md; both repositories are AGPL-3.0-only now).
 local: compat.h and compat.c (what the files include from isod's src/common and src/proto), and the one-line
   headers under compat/ that point there; tsdb's own, not synced.
+local patches: raft_log.c open_existing uses openat(l->dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) instead of
+  dup(l->dirfd) (carry upstream before running sync-raft.sh).
 sync: tools/sync-raft.sh [--repo DIR] COMMIT

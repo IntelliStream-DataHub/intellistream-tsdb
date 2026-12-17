@@ -1218,11 +1218,13 @@ static iso_err open_listed(raft_log *l, const uint64_t *firsts, size_t n, raft_i
  * before a compaction. */
 static iso_err open_existing(raft_log *l, raft_index base_index, char *err, size_t errsize)
 {
-	int lfd = dup(l->dirfd);
+	int lfd = openat(l->dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	DIR *d = lfd >= 0 ? fdopendir(lfd) : NULL;
 	if (!d) {
+		int e = errno;
 		if (lfd >= 0)
 			close(lfd);
+		errno = e;
 		return io_err(err, errsize, "listing", log_name(l));
 	}
 	uint64_t *firsts = NULL;
