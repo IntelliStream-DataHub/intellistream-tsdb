@@ -407,6 +407,7 @@ void meta_requires_parse(const char *txt, unsigned *feats, char *unknown, size_t
                            : wl == 7 && strncmp(w, "replica", 7) == 0 ? META_REQ_REPLICA
                            : wl == 4 && strncmp(w, "tier", 4) == 0    ? META_REQ_TIER
                            : wl == 2 && strncmp(w, "ec", 2) == 0      ? META_REQ_EC
+                           : wl == 5 && strncmp(w, "lossy", 5) == 0   ? META_REQ_LOSSY
                                                                       : 0;
             if (bit) {
                 if (feats)
@@ -457,7 +458,7 @@ static int meta_edit(const feed_dir *d, const uint8_t *txt, size_t len, unsigned
         n += (size_t)sprintf(out + n, "%s", extra);
     static const struct { unsigned bit; const char *w; } words[] = {
         {META_REQ_FEED, "feed"}, {META_REQ_CLUSTER, "cluster"}, {META_REQ_REPLICA, "replica"}, {META_REQ_TIER, "tier"},
-        {META_REQ_EC, "ec"}};
+        {META_REQ_EC, "ec"},     {META_REQ_LOSSY, "lossy"}};
     if (want || unknown[0]) {
         n += (size_t)sprintf(out + n, "requires=%s", unknown);
         bool first = !unknown[0];
@@ -478,21 +479,30 @@ static int meta_edit(const feed_dir *d, const uint8_t *txt, size_t len, unsigned
 /* META with the feed's word added or removed. */
 static int meta_word(const feed_dir *d, bool on)
 {
+    if (d->db)
+        pthread_mutex_lock(&d->db->meta_lock);
     uint8_t *txt;
     size_t len;
     int rc = read_whole(d->dirfd, "META", &txt, &len);
-    if (rc)
+    if (rc) {
+        if (d->db)
+            pthread_mutex_unlock(&d->db->meta_lock);
         return rc;
+    }
     unsigned feats;
     meta_requires_parse((const char *)txt, &feats, NULL, 0);
     if (feats & (META_REQ_CLUSTER | META_REQ_REPLICA)) {
         /* a replica cannot keep a feed (design-cluster.md §5.3): its log is the leader's */
         fprintf(stderr, "tsdb: the directory is a cluster volume's (META requires=cluster): no change feed there\n");
         free(txt);
+        if (d->db)
+            pthread_mutex_unlock(&d->db->meta_lock);
         return TSDB_ERR_INVALID;
     }
     rc = meta_edit(d, txt, len, on ? META_REQ_FEED : 0, on ? 0 : META_REQ_FEED, NULL);
     free(txt);
+    if (d->db)
+        pthread_mutex_unlock(&d->db->meta_lock);
     return rc;
 }
 
@@ -506,6 +516,24 @@ int meta_require(int dirfd, bool sync, unsigned add)
         return rc;
     rc = meta_edit(&d, txt, len, add, 0, NULL);
     free(txt);
+    return rc;
+}
+
+int meta_require_eng(eng *db, unsigned add)
+{
+    feed_dir d = {.dirfd = db->dirfd, .db = db, .sync = db->opt.fsync};
+    pthread_mutex_lock(&db->meta_lock);
+    int rc = eng_check(db);
+    if (rc == 0) {
+        uint8_t *txt;
+        size_t len;
+        rc = read_whole(db->dirfd, "META", &txt, &len);
+        if (rc == 0) {
+            rc = meta_edit(&d, txt, len, add, 0, NULL);
+            free(txt);
+        }
+    }
+    pthread_mutex_unlock(&db->meta_lock);
     return rc;
 }
 

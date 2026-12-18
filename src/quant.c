@@ -535,7 +535,7 @@ static void bound_f64_chunk(const double *in, double *out, size_t n, double e, i
         nseg++;
         a = best_b + 1;
     }
-    if (n >= nseg * 3) {
+    if (n >= nseg * 10) {
         memcpy(out, tmp, n * sizeof(double));
     } else {
         for (size_t i = 0; i < n; i++)
@@ -632,7 +632,7 @@ static void bound_f32_chunk(const float *in, float *out, size_t n, double e, int
         nseg++;
         a = best_b + 1;
     }
-    if (n >= nseg * 3) {
+    if (n >= nseg * 10) {
         memcpy(out, tmp, n * sizeof(float));
     } else {
         for (size_t i = 0; i < n; i++)

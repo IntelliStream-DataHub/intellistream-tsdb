@@ -1,0 +1,95 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/*
+ * Per-volume opt-in lossy compression catalog (LOSSY file, requires=lossy,
+ * per-series timestamp histories, write-path rounding/smoothing helpers,
+ * and BLK_QUANT_STEP bound hints).
+ *
+ * Every series defaults to TSDB_LOSSY_NONE (100% lossless). When has_lossy is
+ * false (the default), every write and part-encode hook is a single relaxed
+ * atomic load with zero overhead.
+ */
+#ifndef TSDB_LOSSY_H
+#define TSDB_LOSSY_H
+
+#include "quant.h"
+#include "tsdb.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct eng;
+
+#define LOSSY_FILE "LOSSY"
+#define LOSSY_REC_SIZE 32
+#define LOSSY_REC_CREATE 1u
+
+typedef struct lossy_entry {
+    int64_t from_ts;
+    quant_cfg cfg;
+} lossy_entry;
+
+typedef struct lossy_hist {
+    uint32_t n, cap;
+    lossy_entry *e;
+} lossy_hist;
+
+typedef struct lossy_state {
+    lossy_hist *h;    /* indexed by local series id [0..cap) */
+    size_t cap;
+    int fd;           /* LOSSY append fd (-1 until first record) */
+    uint64_t size;    /* durable applied byte length of LOSSY */
+    uint64_t cut_len; /* torn tail length found at open (cut by lossy_cut_tail) */
+    uint8_t *cut_tail;
+    size_t cut_tail_len;
+    bool has_cut;
+    bool broken;      /* set on failed LOSSY write/sync so later callers cannot bypass fail-stop */
+    uint32_t active_finer_sid; /* series id of an in-flight finer change (under buf_lock / lossy_gen odd) */
+    bool has_active_finer;
+} lossy_state;
+
+/* Lifecycle (called from eng_open / eng_close / follow_refresh). */
+int lossy_open(struct eng *db, bool read_only);
+int lossy_cut_tail(struct eng *db);
+void lossy_close(struct eng *db);
+int lossy_reload(struct eng *db);
+uint64_t lossy_file_size(struct eng *db);
+/* Fast check + engine-side META requires=lossy ensure (caller in volumes.c holds create_lock + VOLUMES WRLCK). */
+bool eng_lossy_meta_ready(const struct eng *db);
+int eng_lossy_require_meta(struct eng *db);
+int eng_series_set_lossy_preflight(struct eng *db, uint32_t sid, const tsdb_lossy *lossy, bool *need_write,
+                                   int64_t *noop_from_ts);
+/* Record packer (exposed for tests/test_lossy.c S5 remnant verification; internal symbol, not exported). */
+void lossy_rec_pack(uint8_t rec[LOSSY_REC_SIZE], uint64_t off, uint32_t sid, int64_t from_ts, const quant_cfg *cfg,
+                    uint16_t flags);
+
+/* Conversion & validation helpers. */
+bool lossy_from_api(int type, const tsdb_lossy *in, quant_cfg *out);
+void lossy_to_api(const lossy_entry *in, tsdb_lossy *out);
+bool lossy_is_finer(int type, const quant_cfg *old_c, const quant_cfg *new_c);
+
+/* Series creation and setting changes (local engine). */
+int eng_series_create_lossy(struct eng *db, const char *name, int type, uint32_t flags, const tsdb_lossy *lossy,
+                            uint32_t *id);
+int eng_series_set_lossy(struct eng *db, uint32_t sid, const tsdb_lossy *lossy, int64_t *eff_from_ts);
+int eng_series_lossy_get(struct eng *db, uint32_t sid, tsdb_lossy *out);
+int eng_series_lossy_history(struct eng *db, uint32_t sid, tsdb_lossy *out, size_t cap, size_t *count);
+int eng_series_lossy_bound(struct eng *db, uint32_t sid, int64_t start, int64_t end, double *max_abs,
+                           double *max_rel, uint32_t *flags);
+
+/* Write-path rounding/smoothing helpers (Track L3, W1-W11). */
+uint64_t lossy_gen_now(const struct eng *db);
+bool lossy_batch_active(struct eng *db, int type, const uint32_t *series, uint32_t cs, size_t n);
+/* Quantizes/smooths caller's `in` into `out` (never mutates `in`). Returns true if any row was transformed. */
+bool lossy_quantize_batch(struct eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts,
+                          const void *in, void *out, size_t n);
+/* Checks under buf_lock whether a small write that read `gen_before` may proceed or must re-round.
+ * Returns true if ok to append; false if a finer change for an affected series raced (caller waits and re-rounds). */
+bool lossy_small_check_locked(struct eng *db, uint64_t gen_before, const uint32_t *series, uint32_t cs, size_t n);
+/* Part-writer hint: returns > 0 error bound `e` if `sid` uses QUANT_BOUND over [tmin, tmax], else 0.0. */
+double lossy_bound_hint(struct eng *db, uint32_t sid, int64_t tmin, int64_t tmax);
+
+/* Replica apply helper for MK_LOSSY (C1). */
+int lossy_apply_marker(struct eng *db, const struct mk_lossy *ml);
+
+#endif

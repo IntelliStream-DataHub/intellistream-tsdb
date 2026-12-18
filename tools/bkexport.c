@@ -921,7 +921,7 @@ static int select_volumes(const struct bks_manifest *man, const struct meta_stat
 static bool is_plain_dict_name(const char *name)
 {
     return strcmp(name, "SERIES") == 0 || strcmp(name, "STATES") == 0 || strcmp(name, "RETENTION") == 0 ||
-           strcmp(name, "CLASSES") == 0;
+           strcmp(name, "CLASSES") == 0 || strcmp(name, "LOSSY") == 0;
 }
 
 /* Copies a WAL segment from the backup store into `sfd/name`, strictly truncating before any record with
@@ -986,10 +986,12 @@ static int materialize_wal_upto_p(int root_fd, int sfd, const struct bks_file_en
 
 static int write_scratch_meta(int sfd, const struct parsed_meta *pm)
 {
+    bool has_lossy = faccessat(sfd, "LOSSY", F_OK, 0) == 0;
     char buf[512];
     int n = snprintf(buf, sizeof buf,
-                     "version=%d\npartition_ms=%" PRId64 "\ngranule_rows=%u\npartition_classes=%d\nvolume=0\n",
-                     FORMAT_VERSION, pm->partition_ms, pm->granule_rows, pm->partition_classes);
+                     "version=%d\npartition_ms=%" PRId64 "\ngranule_rows=%u\npartition_classes=%d\nvolume=0\n%s",
+                     FORMAT_VERSION, pm->partition_ms, pm->granule_rows, pm->partition_classes,
+                     has_lossy ? "requires=lossy\n" : "");
     if (n <= 0 || (size_t)n >= sizeof buf)
         return TSDB_ERR_INVALID;
     return write_new_file_at(sfd, "META", buf, (size_t)n);

@@ -375,7 +375,7 @@ static void paths_free(char **p, size_t n)
  * or crashed add of the same directory leaves) stay allowed. */
 static bool engine_file_name(const char *name)
 {
-    static const char *const fixed[] = {"STATES", "RETENTION", "CLASSES", "META.tmp", "CLOCK", "CLOCK.tmp"};
+    static const char *const fixed[] = {"STATES", "RETENTION", "CLASSES", "LOSSY", "META.tmp", "CLOCK", "CLOCK.tmp"};
     for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
         if (strcmp(name, fixed[i]) == 0)
             return true;
@@ -2329,28 +2329,46 @@ static void name_release(tsdb *t, const char *name)
     pthread_mutex_unlock(&t->name_mu);
 }
 
-/* An existing series of the right type and flags (type < 0: any type and any flags) */
-static int series_found(tsdb *t, int type, uint32_t flags, tsdb_sid id)
+/* An existing series of the right type, flags, and (when non-NULL and non-NONE) initial lossy setting. */
+static int series_found(tsdb *t, int type, uint32_t flags, const tsdb_lossy *lossy, tsdb_sid id)
 {
-    if (type < 0)
-        return 0;
-    tsdb_type have;
-    uint32_t hflags = 0;
-    return tsdb_series_type(t, id, &have) == 0 && (int)have == type && tsdb_series_flags(t, id, &hflags) == 0 &&
-                   hflags == flags
-               ? 0
-               : TSDB_ERR_INVALID;
+    if (type >= 0) {
+        tsdb_type have;
+        uint32_t hflags = 0;
+        if (tsdb_series_type(t, id, &have) != 0 || (int)have != type || tsdb_series_flags(t, id, &hflags) != 0 ||
+            hflags != flags)
+            return TSDB_ERR_INVALID;
+    }
+    if (lossy && lossy->mode != TSDB_LOSSY_NONE) {
+        tsdb_lossy hist[2];
+        size_t cnt = 0;
+        if (tsdb_series_lossy_history(t, id, hist, 2, &cnt) != 0 || cnt != 1)
+            return TSDB_ERR_INVALID;
+        if (hist[0].mode != lossy->mode || hist[0].from_ts != lossy->from_ts)
+            return TSDB_ERR_INVALID;
+        if (lossy->mode == TSDB_LOSSY_BOUND) {
+            if (hist[0].band != lossy->band)
+                return TSDB_ERR_INVALID;
+        } else if (hist[0].exp != lossy->exp) {
+            return TSDB_ERR_INVALID;
+        }
+    }
+    return 0;
 }
 
 /* A cluster node (cvol.h): a series is made in the volume the request names by its cluster name, and looked up there
  * only (names are unique per volume); none in the root. A volume this server does not hold, or one being swapped, is
  * UNAVAILABLE. */
-static int cvol_series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *vname, tsdb_sid *id)
+static int cvol_series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *vname,
+                            const tsdb_lossy *lossy, tsdb_sid *id)
 {
     int eff_type = type < 0 ? TSDB_FLOAT32 : type;
     if (!name || !*name || (type >= 0 && !type_valid(type)) || !series_flags_valid(eff_type, flags) || !vname ||
         !*vname)
         return TSDB_ERR_INVALID; /* no volume named: the root holds no series */
+    quant_cfg qchk;
+    if (lossy && !lossy_from_api(eff_type, lossy, &qchk))
+        return TSDB_ERR_INVALID;
     uint32_t v;
     int rc = tsdb_cvol_find(t, vname, &v);
     if (rc)
@@ -2365,26 +2383,60 @@ static int cvol_series_make(tsdb *t, const char *name, int type, uint32_t flags,
     rc = eng_series_lookup(e, name, &local);
     if (rc == 0) {
         *id = TSDB_SID(v, local);
-        return series_found(t, type, flags, *id);
+        return series_found(t, type, flags, lossy, *id);
     }
     if (rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INVALID)
         return rc;
     if (t->opt.read_only)
         return TSDB_ERR_READONLY;
-    if ((rc = eng_series_ex(e, name, eff_type, (uint8_t)flags, &local)) == 0) /* gets or appends, in the volume */
+    if (lossy && lossy->mode != TSDB_LOSSY_NONE)
+        rc = eng_series_create_lossy(e, name, eff_type, flags, lossy, &local);
+    else
+        rc = eng_series_ex(e, name, eff_type, (uint8_t)flags, &local);
+    if (rc == 0)
         *id = TSDB_SID(v, local);
+    return rc;
+}
+
+/* Ensures `requires=lossy` is persisted in volume `e`'s META before the first LOSSY append, serialized with
+ * in-process and cross-process `tier add` / `feed` / `volume add` META edits via create_lock + VOLUMES OFD WRLCK.
+ * Must be called outside flush_lock, series.append_lock, and lossy_lock. */
+static int lossy_ensure_meta(tsdb *t, eng *e)
+{
+    if (LIKELY(eng_lossy_meta_ready(e)))
+        return 0;
+    if (t->cluster)
+        return eng_lossy_require_meta(e);
+    pthread_mutex_lock(&t->create_lock);
+    int rc = 0;
+    if (!eng_lossy_meta_ready(e)) {
+        int vfd = openat(t->dirfd, VOLUMES_FILE, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+        if (vfd < 0) {
+            rc = TSDB_ERR_IO;
+        } else {
+            rc = volumes_lock(vfd, F_WRLCK);
+            if (rc == 0)
+                rc = eng_lossy_require_meta(e);
+            close(vfd); /* releases VOLUMES OFD write lock */
+        }
+    }
+    pthread_mutex_unlock(&t->create_lock);
     return rc;
 }
 
 /* Gets or creates a series. type < 0: any existing type/flags, else created as
  * float32 with flags=0; otherwise an existing series must have this type and flags.
  * An existing name stays in the volume it was created in, whatever path is asked for. */
-static int series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *path, tsdb_sid *id)
+static int series_make(tsdb *t, const char *name, int type, uint32_t flags, const char *path, const tsdb_lossy *lossy,
+                       tsdb_sid *id)
 {
     if (t->cluster)
-        return cvol_series_make(t, name, type, flags, path, id);
+        return cvol_series_make(t, name, type, flags, path, lossy, id);
     int eff_type = type < 0 ? TSDB_FLOAT32 : type;
     if (!name || !*name || (type >= 0 && !type_valid(type)) || !series_flags_valid(eff_type, flags))
+        return TSDB_ERR_INVALID;
+    quant_cfg qchk;
+    if (lossy && !lossy_from_api(eff_type, lossy, &qchk))
         return TSDB_ERR_INVALID;
     char norm[PATH_MAX], canon[PATH_MAX];
     uint32_t vol = 0;
@@ -2397,7 +2449,7 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
     if (rc == TSDB_ERR_NOTFOUND && t->opt.read_only)
         rc = tsdb_series_lookup(t, name, id); /* with a catch-up */
     if (rc == 0)
-        return series_found(t, type, flags, *id);
+        return series_found(t, type, flags, lossy, *id);
     if (rc != TSDB_ERR_NOTFOUND && rc != TSDB_ERR_INVALID) /* INVALID: a name too long, refused below */
         return rc;
     if (t->opt.read_only)
@@ -2416,7 +2468,7 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
     rc = lookup_from(t, name, path ? 0 : vol, id);
     if (rc == 0) {
         name_release(t, name);
-        return series_found(t, type, flags, *id);
+        return series_found(t, type, flags, lossy, *id);
     }
     rc = rc == TSDB_ERR_NOTFOUND || rc == TSDB_ERR_INVALID ? 0 : rc; /* INVALID: the engine says why below */
     if (rc == 0 && path) {
@@ -2429,8 +2481,18 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
         pthread_rwlock_rdlock(&t->lock); /* an add may move the array */
         eng *e EREF = eng_refused(t->vols[vol]) ? NULL : eng_ref(t->vols[vol]);
         pthread_rwlock_unlock(&t->lock);
-        rc = e ? eng_series_ex(e, name, eff_type, (uint8_t)flags, &local) /* one append, in the volume */
-               : TSDB_ERR_UNAVAILABLE;
+        if (!e) {
+            rc = TSDB_ERR_UNAVAILABLE;
+        } else if (lossy && lossy->mode != TSDB_LOSSY_NONE) {
+            if (e->opt.read_only || e->rp)
+                rc = TSDB_ERR_READONLY;
+            else if (eng_jr(e) || e->leader_open || lossy->from_ts == INT64_MAX)
+                rc = TSDB_ERR_INVALID;
+            else if ((rc = eng_check(e)) == 0 && (rc = lossy_ensure_meta(t, e)) == 0)
+                rc = eng_series_create_lossy(e, name, eff_type, flags, lossy, &local);
+        } else {
+            rc = eng_series_ex(e, name, eff_type, (uint8_t)flags, &local); /* one append, in the volume */
+        }
     }
     if (rc == 0)
         *id = TSDB_SID(vol, local);
@@ -2440,19 +2502,77 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
 
 int tsdb_series_at(tsdb *t, const char *name, const char *path, tsdb_sid *id)
 {
-    return series_make(t, name, -1, 0, path, id);
+    return series_make(t, name, -1, 0, path, NULL, id);
 }
 
-int tsdb_series(tsdb *t, const char *name, tsdb_sid *id) { return series_make(t, name, -1, 0, NULL, id); }
+int tsdb_series(tsdb *t, const char *name, tsdb_sid *id) { return series_make(t, name, -1, 0, NULL, NULL, id); }
 
 int tsdb_series_create(tsdb *t, const char *name, tsdb_type type, const char *path, tsdb_sid *id)
 {
-    return series_make(t, name, (int)type, 0, path, id);
+    return series_make(t, name, (int)type, 0, path, NULL, id);
 }
 
 int tsdb_series_create_ex(tsdb *t, const char *name, tsdb_type type, const char *path, uint32_t flags, tsdb_sid *id)
 {
-    return series_make(t, name, (int)type, flags, path, id);
+    return series_make(t, name, (int)type, flags, path, NULL, id);
+}
+
+int tsdb_series_create_lossy(tsdb *t, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                             const tsdb_lossy *lossy, tsdb_sid *id)
+{
+    return series_make(t, name, (int)type, flags, path, lossy, id);
+}
+
+int tsdb_series_set_lossy(tsdb *t, tsdb_sid series, const tsdb_lossy *lossy, int64_t *eff_from_ts)
+{
+    eng *e EREF = NULL;
+    uint32_t local;
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    if (!route(t, series, &e, &local))
+        return route_fail(TSDB_ERR_NOTFOUND);
+    bool need_write = false;
+    int64_t noop_ft = INT64_MIN;
+    int rc = eng_series_set_lossy_preflight(e, local, lossy, &need_write, &noop_ft);
+    if (rc)
+        return rc;
+    if (!need_write) {
+        if (eff_from_ts)
+            *eff_from_ts = noop_ft;
+        return 0;
+    }
+    rc = lossy_ensure_meta(t, e);
+    if (rc)
+        return rc;
+    return eng_series_set_lossy(e, local, lossy, eff_from_ts);
+}
+
+int tsdb_series_lossy(tsdb *t, tsdb_sid series, tsdb_lossy *out)
+{
+    eng *e EREF = NULL;
+    uint32_t local;
+    if (!route(t, series, &e, &local))
+        return route_fail(TSDB_ERR_NOTFOUND);
+    return eng_series_lossy_get(e, local, out);
+}
+
+int tsdb_series_lossy_history(tsdb *t, tsdb_sid series, tsdb_lossy *out, size_t cap, size_t *count)
+{
+    eng *e EREF = NULL;
+    uint32_t local;
+    if (!route(t, series, &e, &local))
+        return route_fail(TSDB_ERR_NOTFOUND);
+    return eng_series_lossy_history(e, local, out, cap, count);
+}
+
+int tsdb_series_lossy_bound(tsdb *t, tsdb_sid series, int64_t start, int64_t end, double *max_abs, double *max_rel,
+                            uint32_t *flags)
+{
+    eng *e EREF = NULL;
+    uint32_t local;
+    if (!route(t, series, &e, &local))
+        return route_fail(TSDB_ERR_NOTFOUND);
+    return eng_series_lossy_bound(e, local, start, end, max_abs, max_rel, flags);
 }
 
 uint32_t tsdb_volume_series_count(tsdb *t, uint32_t volume)
@@ -3175,25 +3295,30 @@ static int vals_import(const tsdb_values *in, size_t n, vals_buf *out)
     return 0;
 }
 
-static int insert_series_slots(tsdb *t, int type, tsdb_sid series, const int64_t *ts, const void *v, size_t n)
+static int insert_series_slots(tsdb *t, int type, tsdb_sid series, const int64_t *ts, const void *v, size_t n,
+                               uint32_t write_flags)
 {
     eng *e EREF = NULL;
     uint32_t local;
     if (t->opt.read_only)
         return TSDB_ERR_READONLY;
-    return route_write(t, series, &e, &local) ? eng_insert_series(e, type, local, ts, v, n) : route_fail(TSDB_ERR_INVALID);
+    return route_write(t, series, &e, &local) ? eng_insert_series_ex(e, type, local, ts, v, n, write_flags)
+                                              : route_fail(TSDB_ERR_INVALID);
 }
 
 /* Rows of several series: split by volume, local ids, each volume written on
  * its own (a batch that spans volumes is durable per volume). The narrowed ids
  * and the split go in the thread's grow-only buffers (eng_insert_scratch): a
  * malloc per batch made every large insert fault its pages in again. */
-static int insert_slots(tsdb *t, int type, const tsdb_sid *series, const int64_t *ts, const void *values, size_t n)
+static int insert_slots(tsdb *t, int type, const tsdb_sid *series, const int64_t *ts, const void *values, size_t n,
+                        uint32_t write_flags)
 {
     tierfill_clear_last_refused();
     partcap_clear_last_refused();
     if (t->opt.read_only)
         return TSDB_ERR_READONLY;
+    if ((write_flags & ~(uint32_t)TSDB_WRITE_EXACT) != 0)
+        return TSDB_ERR_INVALID;
     if (n && (!series || !ts || !values))
         return TSDB_ERR_INVALID;
     size_t w = type_width(type);
@@ -3249,7 +3374,7 @@ static int insert_slots(tsdb *t, int type, const tsdb_sid *series, const int64_t
             eng_ref(e);
         }
         pthread_rwlock_unlock(&t->lock);
-        return e ? eng_insert(e, type, ls, ts, values, n) : TSDB_ERR_UNAVAILABLE;
+        return e ? eng_insert_ex(e, type, ls, ts, values, n, write_flags) : TSDB_ERR_UNAVAILABLE;
     }
     /* Multi-volume batch (!one, n >= 2): count rows and max local id per volume outside t->lock,
      * briefly lock t->lock only to validate touched volumes and take eng_ref()s, then unlock
@@ -3394,7 +3519,8 @@ static int insert_slots(tsdb *t, int type, const tsdb_sid *series, const int64_t
         bool prev_skip = partcap_set_skip(true);
         for (size_t v = 0; rc == 0 && v < nv; v++)
             if (vols[v])
-                rc = eng_insert(vols[v], type, ls + cnt[v], lt + cnt[v], lv + cnt[v] * w, cnt[v + 1] - cnt[v]);
+                rc = eng_insert_ex(vols[v], type, ls + cnt[v], lt + cnt[v], lv + cnt[v] * w, cnt[v + 1] - cnt[v],
+                                   write_flags);
         partcap_set_skip(prev_skip);
     }
 cleanup:
@@ -3412,44 +3538,56 @@ cleanup:
 
 int tsdb_insert_series(tsdb *t, tsdb_sid series, const int64_t *ts, const float *values, size_t n)
 {
-    return insert_series_slots(t, TSDB_FLOAT32, series, ts, values, n);
+    return insert_series_slots(t, TSDB_FLOAT32, series, ts, values, n, 0);
 }
 
 int tsdb_append(tsdb *t, tsdb_sid series, int64_t ts, float value)
 {
-    return insert_series_slots(t, TSDB_FLOAT32, series, &ts, &value, 1);
+    return insert_series_slots(t, TSDB_FLOAT32, series, &ts, &value, 1, 0);
 }
 
 int tsdb_insert(tsdb *t, const tsdb_sid *series, const int64_t *ts, const float *values, size_t n)
 {
-    return insert_slots(t, TSDB_FLOAT32, series, ts, values, n);
+    return insert_slots(t, TSDB_FLOAT32, series, ts, values, n, 0);
 }
 
-int tsdb_insert_values(tsdb *t, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n)
+int tsdb_insert_values_ex(tsdb *t, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n,
+                          uint32_t write_flags)
 {
     vals_buf vb;
     int rc = vals_import(values, n, &vb);
     if (rc == 0)
-        rc = insert_slots(t, values->type, series, ts, vb.slots, n);
+        rc = insert_slots(t, values->type, series, ts, vb.slots, n, write_flags);
+    vals_release(&vb);
+    return rc;
+}
+
+int tsdb_insert_values(tsdb *t, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n)
+{
+    return tsdb_insert_values_ex(t, series, ts, values, n, 0);
+}
+
+int tsdb_insert_series_values_ex(tsdb *t, tsdb_sid series, const int64_t *ts, const tsdb_values *values, size_t n,
+                                 uint32_t write_flags)
+{
+    vals_buf vb;
+    int rc = vals_import(values, n, &vb);
+    if (rc == 0)
+        rc = insert_series_slots(t, values->type, series, ts, vb.slots, n, write_flags);
     vals_release(&vb);
     return rc;
 }
 
 int tsdb_insert_series_values(tsdb *t, tsdb_sid series, const int64_t *ts, const tsdb_values *values, size_t n)
 {
-    vals_buf vb;
-    int rc = vals_import(values, n, &vb);
-    if (rc == 0)
-        rc = insert_series_slots(t, values->type, series, ts, vb.slots, n);
-    vals_release(&vb);
-    return rc;
+    return tsdb_insert_series_values_ex(t, series, ts, values, n, 0);
 }
 
 int tsdb_counter_add(tsdb *t, tsdb_sid series, int64_t ts, int64_t delta)
 {
     if (delta == INT64_MIN)
         return TSDB_ERR_INVALID;
-    return insert_series_slots(t, TSDB_COUNTER, series, &ts, &delta, 1);
+    return insert_series_slots(t, TSDB_COUNTER, series, &ts, &delta, 1, 0);
 }
 
 int tsdb_counter_add_batch(tsdb *t, tsdb_sid series, const int64_t *ts, const int64_t *deltas, size_t n)
@@ -3460,7 +3598,7 @@ int tsdb_counter_add_batch(tsdb *t, tsdb_sid series, const int64_t *ts, const in
         if (deltas[i] == INT64_MIN)
             return TSDB_ERR_INVALID;
     }
-    return insert_series_slots(t, TSDB_COUNTER, series, ts, deltas, n);
+    return insert_series_slots(t, TSDB_COUNTER, series, ts, deltas, n, 0);
 }
 
 int tsdb_counter_total(tsdb *t, tsdb_sid series, int64_t start, int64_t end, int64_t *out)
@@ -3494,13 +3632,15 @@ int tsdb_delete_range(tsdb *t, tsdb_sid series, int64_t start, int64_t end)
     return route(t, series, &e, &local) ? eng_delete_range(e, local, start, end) : route_fail(TSDB_ERR_INVALID);
 }
 
-int tsdb_replace_range(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
-                       const tsdb_values *values, size_t n)
+int tsdb_replace_range_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                          const tsdb_values *values, size_t n, uint32_t write_flags)
 {
     eng *e EREF = NULL;
     uint32_t local;
     if (t->opt.read_only)
         return TSDB_ERR_READONLY;
+    if ((write_flags & ~(uint32_t)TSDB_WRITE_EXACT) != 0)
+        return TSDB_ERR_INVALID;
     /* n == 0 is a pure delete (eng_delete_range): must pass while FULL (D7). */
     if (!(n == 0 ? route(t, series, &e, &local) : route_write(t, series, &e, &local)))
         return route_fail(TSDB_ERR_INVALID);
@@ -3509,9 +3649,15 @@ int tsdb_replace_range(tsdb *t, tsdb_sid series, int64_t start, int64_t end, con
     vals_buf vb;
     int rc = vals_import(values, n, &vb);
     if (rc == 0)
-        rc = eng_replace_range(e, values->type, local, start, end, ts, vb.slots, n);
+        rc = eng_replace_range_ex(e, values->type, local, start, end, ts, vb.slots, n, write_flags);
     vals_release(&vb);
     return rc;
+}
+
+int tsdb_replace_range(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                       const tsdb_values *values, size_t n)
+{
+    return tsdb_replace_range_ex(t, series, start, end, ts, values, n, 0);
 }
 
 int tsdb_set_retention(tsdb *t, tsdb_sid series, int64_t limit_ms)

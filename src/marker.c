@@ -27,6 +27,7 @@
  * The decoder refuses what the encoder never writes (a non-zero reserved field or padding, a span other than the
  * type's, trailing bytes), so a payload has exactly one encoding and the fuzz harness compares both directions.
  */
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,7 +37,7 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "marker payloads are l
 
 static const char *const type_names[] = {NULL,    "COMMIT", "DROP", "RETENTION", "EPOCH", "FEED_SLOT", "CLASS",
                                          "SERIES", "STATE",  "SLOT", "NOW",       "COLD",  "GC",        "DIGEST",
-                                         "UNSETTLE", "DROP_OBJ", "SESSION"};
+                                         "UNSETTLE", "DROP_OBJ", "SESSION", "LOSSY"};
 _Static_assert(sizeof type_names / sizeof type_names[0] == MK_TYPE_LAST + 1, "a name per type");
 
 int mk_test_mutant;
@@ -64,7 +65,8 @@ bool mk_type_admitted(uint16_t type, bool ec, bool tier)
 static bool defined(uint16_t t)
 {
     return (t >= MK_COMMIT && t <= MK_EPOCH) || t == MK_CLASS || t == MK_SERIES || t == MK_STATE || t == MK_NOW ||
-           t == MK_COLD || t == MK_GC || t == MK_DIGEST || t == MK_UNSETTLE || t == MK_DROP_OBJ || t == MK_SESSION;
+           t == MK_COLD || t == MK_GC || t == MK_DIGEST || t == MK_UNSETTLE || t == MK_DROP_OBJ || t == MK_SESSION ||
+           t == MK_LOSSY;
 }
 
 uint32_t mk_span(const mk *m)
@@ -560,6 +562,28 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
         if (m->u.session.seq == 0)
             return TSDB_ERR_CORRUPT;
         break;
+    case MK_LOSSY:
+        if (bn != 32 || m->flags != 0)
+            return TSDB_ERR_CORRUPT;
+        m->u.lossy.series = load32(b);
+        m->u.lossy.mode = b[4];
+        m->u.lossy.exp = (int8_t)b[5];
+        memcpy(&m->u.lossy.rec_flags, b + 6, 2);
+        m->u.lossy.from_ts = (int64_t)get64(b + 8);
+        memcpy(&m->u.lossy.band, b + 16, 8);
+        m->u.lossy.record_off = get64(b + 24);
+        if (m->u.lossy.mode > 4 || (m->u.lossy.rec_flags & ~1u) != 0)
+            return TSDB_ERR_CORRUPT;
+        if (m->u.lossy.mode == 4) {
+            if (!isfinite(m->u.lossy.band) || !(m->u.lossy.band > 0.0) || m->u.lossy.exp != 0)
+                return TSDB_ERR_CORRUPT;
+        } else {
+            uint64_t bb;
+            memcpy(&bb, &m->u.lossy.band, 8);
+            if (bb != 0)
+                return TSDB_ERR_CORRUPT;
+        }
+        break;
     default:
         break; /* reserved and unknown types: the body is theirs */
     }
@@ -660,6 +684,11 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
         if (m->flags != 0 || m->u.session.seq == 0)
             return TSDB_ERR_INVALID;
         bn = 24;
+        break;
+    case MK_LOSSY:
+        if (m->flags != 0 || m->u.lossy.mode > 4 || (m->u.lossy.rec_flags & ~1u) != 0)
+            return TSDB_ERR_INVALID;
+        bn = 32;
         break;
     default:
         bn = m->body_len;
@@ -807,6 +836,15 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
     case MK_SESSION:
         memcpy(b, m->u.session.session, 16);
         put64(b + 16, m->u.session.seq);
+        break;
+    case MK_LOSSY:
+        store32(b, m->u.lossy.series);
+        b[4] = m->u.lossy.mode;
+        b[5] = (uint8_t)m->u.lossy.exp;
+        memcpy(b + 6, &m->u.lossy.rec_flags, 2);
+        put64(b + 8, (uint64_t)m->u.lossy.from_ts);
+        memcpy(b + 16, &m->u.lossy.band, 8);
+        put64(b + 24, m->u.lossy.record_off);
         break;
     default:
         if (bn)

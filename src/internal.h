@@ -24,6 +24,7 @@ typedef struct eng eng;
 
 #include "compat.h" /* macOS shims; nothing on Linux */
 #include "marker.h" /* WAL marker payloads (format 9) */
+#include "lossy.h"  /* Per-volume opt-in lossy compression catalog (LOSSY) */
 
 #include "levels.h" /* before the declarations: renames them in a per-CPU-level compile */
 
@@ -1375,6 +1376,10 @@ void series_close(series_dict *d);
 /* create: make a missing name, of `type` and `flags` (an existing name of another type/flags is TSDB_ERR_INVALID) */
 int series_get(series_dict *d, const char *name, bool create, int type, uint32_t *id);
 int series_get_ex(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id);
+/* Like series_get_ex, plus calls pre_sync(pre_ctx, next_id) under d->append_lock before appending a new SERIES
+ * record (and sets *created when non-NULL). Used by eng_series_create_lossy (lossy.c) to persist LOSSY first. */
+int series_get_ex_hook(series_dict *d, const char *name, bool create, int type, uint8_t flags, uint32_t *id,
+                       bool *created, int (*pre_sync)(void *ctx, uint32_t id), void *pre_ctx);
 const char *series_name(series_dict *d, uint32_t id);
 int series_type(series_dict *d, uint32_t id);  /* -1 for an unknown id */
 int series_flags(series_dict *d, uint32_t id); /* -1 for an unknown id, else uint8 flags */
@@ -1729,6 +1734,8 @@ extern void (*eng_test_drop_hook)(struct eng *db, int at); /* test hook: a leade
                                                             * its marker and the retire */
 int mem_insert(struct eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t w,
                size_t n, int type);
+int mem_insert_ex(struct eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t w,
+                  size_t n, int type, uint32_t write_flags);
 /* WAL records, version 2 (format 9; kind 2 from format 10, docs/design-cdc.md 2.1):
  *   [u32 len | kind << 28][u32 header check][u64 hash][u64 fno][i64 commit_ms][payload]
  * kind 0, rows: len = rows (below 2^28), payload rows of 20 bytes (u32 series, i64 ts, u64 slot); takes len numbers.
@@ -2396,6 +2403,20 @@ struct eng {
     bool ec_req;
     bool tier_req;
     bool ec_cluster;
+    union {
+        atomic_bool lossy_req; /* META said requires=lossy at open or after first LOSSY write */
+        uint64_t lossy_req_word_;
+    };
+    pthread_mutex_t meta_lock;  /* serializes META requires= edits */
+    pthread_mutex_t lossy_lock; /* LOSSY file appends and setting changes */
+    pthread_rwlock_t lossy_rw;  /* guards lossy.h histories (readers: write/part paths, writers: append/reload) */
+    pthread_cond_t lossy_cv;    /* wakes small writes retrying after a finer lossy change */
+    union {
+        atomic_bool has_lossy;  /* fast path: false when no series in volume has active lossy mode */
+        uint64_t has_lossy_word_;
+    };
+    atomic_uint_fast64_t lossy_gen; /* even when quiescent, odd during a finer change (W5/W7) */
+    lossy_state lossy;
     int8_t meta_tier_cache; /* load_parts batch cache for meta_says_tier(): 0=off, 1=active/unread, 2=no, 3=yes */
     struct ppos *ppos;
     struct eccold *cold;
@@ -2840,10 +2861,16 @@ bool merge_commit_locked(struct eng *db, part **src, size_t k, part *out, int rc
 int insert_rows(struct eng *db, int type, const uint32_t *series, uint32_t const_series, const int64_t *ts,
                 const void *v, size_t n, uint64_t wal_seq, part_list *collect, bool refuse, int ucls,
                 const uint64_t *gen, struct lw_fence *fence);
+int insert_rows_ex(struct eng *db, int type, const uint32_t *series, uint32_t const_series, const int64_t *ts,
+                   const void *v, size_t n, uint64_t wal_seq, part_list *collect, bool refuse, int ucls,
+                   const uint64_t *gen, struct lw_fence *fence, bool do_quant);
 /* Replicated leader parallel bulk insert: runs sort/encode/write/ship/stage outside jr_serial, then acquires
  * lw_enter(jr_serial) only for memtable flush (if pending), MK_COMMIT append+quorum wait, and parts_commit. */
 int insert_rows_leader_parallel(struct eng *db, int type, const uint32_t *series, uint32_t const_series,
                                 const int64_t *ts, const void *v, size_t n, int ucls, uint64_t gen);
+int insert_rows_leader_parallel_ex(struct eng *db, int type, const uint32_t *series, uint32_t const_series,
+                                   const int64_t *ts, const void *v, size_t n, int ucls, uint64_t gen,
+                                   bool do_quant);
 int jr_stage_prepare(struct eng *db, struct part **ps, size_t n, struct jr_staged *out);
 void jr_stage_abort(struct eng *db, struct jr_staged *st);
 
@@ -2934,6 +2961,8 @@ int eng_reopen(eng *old, const char *dir, const tsdb_options *opts, struct sched
                void (*check)(const eng *neu, void *arg), void *arg);
 int eng_series(eng *db, const char *name, int type, uint32_t *id);
 int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *id);
+int eng_series_ex_hook(eng *db, const char *name, int type, uint8_t flags, uint32_t *id, bool *created,
+                       int (*pre_sync)(void *ctx, uint32_t id), void *pre_ctx);
 int eng_series_lookup(eng *db, const char *name, uint32_t *id);
 uint32_t eng_series_count(eng *db);
 /* whether part p holds rows or tombstones of a series id >= n (the first such id in *s); db.c */
@@ -2997,11 +3026,15 @@ bool sess_tmp_name(const char *name);
 const char *eng_state_name(eng *db, uint32_t code);
 /* v: slots of `type`; every series must be of that type */
 int eng_insert(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *v, size_t n);
+int eng_insert_ex(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *v, size_t n,
+                  uint32_t write_flags);
 /* The calling thread's grow-only buffer `which` (0, 1, 2) of at least `bytes`, for a caller that rearranges a batch
  * before eng_insert (the volume split, narrowed ids): a fresh malloc per batch of 8M rows or more is an mmap whose
  * pages fault in again every time, on every thread at once. Contents are lost when it grows; NULL on failure. */
 void *eng_insert_scratch(int which, size_t bytes);
 int eng_insert_series(eng *db, int type, uint32_t series, const int64_t *ts, const void *v, size_t n);
+int eng_insert_series_ex(eng *db, int type, uint32_t series, const int64_t *ts, const void *v, size_t n,
+                         uint32_t write_flags);
 int eng_commit(eng *db);
 int eng_flush(eng *db);
 extern size_t desc_window_rows;
@@ -3299,12 +3332,13 @@ struct cls_wtail *cls_wal_tail_new(const memtable *m); /* unsorted (sorted lazil
 void cls_wal_tail_locked(eng *db, struct cls_wtail *e, uint64_t seq, uint64_t fno_end, int64_t max_ts,
                          struct cls_wtail **dead);
 void cls_wal_tail_fold(eng *db, struct cls_wtail *dead); /* flush_lock held, no other engine lock */
+int64_t cls_wal_newest_locked(eng *db, uint32_t s);      /* db->lock held: newest ts for s in wtail */
 int64_t cls_test_wal_newest(eng *db, uint32_t s);      /* tests: the bound the WAL tail gives series s */
-/* Placements (large inserts, replaces, flushes) hold the class history frozen from their first class lookup until
+/* Placements (large inserts, replaces, flushes) hold the class/lossy history frozen from their first lookup until
  * their parts are listed; a switch waits a few ms for them, then tries later. Never nested, and never held while waiting for a flush or a
- * merge (a switch holds flush_lock and the merge thread switches). */
-void cls_freeze(eng *db);
-void cls_thaw(eng *db);
+ * merge (a switch holds flush_lock and the merge thread switches). Returns true if cls_rw rdlock was taken. */
+bool cls_freeze(eng *db);
+void cls_thaw(eng *db, bool held);
 /* At open: every part's rows lie in its partition's range, sorted, and in the class the history gives their
  * series there (TSDB_ERR_CORRUPT with a log line otherwise). */
 int cls_check_parts(eng *db);
@@ -3417,6 +3451,8 @@ int eng_retention_apply(eng *db, uint32_t series, int64_t limit_ms, uint64_t rec
 int eng_delete_range(eng *db, uint32_t series, int64_t start, int64_t end);
 int eng_replace_range(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
                       const void *v, size_t n);
+int eng_replace_range_ex(eng *db, int type, uint32_t series, int64_t start, int64_t end, const int64_t *ts,
+                         const void *v, size_t n, uint32_t write_flags);
 /* merge.c: drops partitions every series of which has expired (sets *dropped) and selects a part to rewrite
  * without its expired rows (returns 1, sel[0] marked merging and referenced); caller holds db->lock */
 size_t ttl_select_locked(eng *db, part **sel, bool *dropped, bool *sync_wal, char drop_intent[64]);

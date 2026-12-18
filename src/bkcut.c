@@ -550,16 +550,19 @@ static void parse_meta_ids(const uint8_t *b, size_t len, int64_t *volume, uint8_
 }
 
 struct bk_dictlen {
-    uint64_t series, states, ret, cls;
+    uint64_t series, states, ret, cls, lossy;
     uint32_t series_count, states_count;
 };
 
-/* Lock barrier identical to src/snapshot.c: each dictionary lock taken alone, never nested. */
+/* Lock barrier identical to src/snapshot.c: series.append_lock > lossy_lock (C2), others alone. */
 static void dict_barrier(eng *db, struct bk_dictlen *dl)
 {
     pthread_mutex_lock(&db->series.append_lock);
+    pthread_mutex_lock(&db->lossy_lock);
     dl->series = db->series.file_off;
     dl->series_count = atomic_load(&db->series.count);
+    dl->lossy = db->lossy.size;
+    pthread_mutex_unlock(&db->lossy_lock);
     pthread_mutex_unlock(&db->series.append_lock);
 
     pthread_mutex_lock(&db->states.append_lock);
@@ -581,7 +584,11 @@ static int copy_dicts(bk_ctx *c, const struct bk_dictlen *dl)
     const struct {
         const char *name;
         uint64_t len;
-    } d[] = {{"SERIES", dl->series}, {"STATES", dl->states}, {"RETENTION", dl->ret}, {"CLASSES", dl->cls}};
+    } d[] = {{"SERIES", dl->series},
+             {"STATES", dl->states},
+             {"RETENTION", dl->ret},
+             {"CLASSES", dl->cls},
+             {"LOSSY", dl->lossy}};
     for (size_t i = 0; i < sizeof d / sizeof d[0]; i++) {
         if (d[i].len == 0)
             continue;
@@ -1259,7 +1266,7 @@ static bool bk_kind_name_ok(uint8_t kind, const char *name)
         return wal_file_name(name);
     case BK_FILE_DICT:
         return !strcmp(name, "SERIES") || !strcmp(name, "STATES") || !strcmp(name, "RETENTION") ||
-               !strcmp(name, "CLASSES");
+               !strcmp(name, "CLASSES") || !strcmp(name, "LOSSY");
     case BK_FILE_FNO:
         return !strcmp(name, FNO_FILE);
     case BK_FILE_MANIFEST:

@@ -623,14 +623,17 @@ static bool snap_name_ok(const char *name)
 }
 
 struct dictlen {
-    uint64_t series, states, ret, cls;
+    uint64_t series, states, ret, cls, lossy;
 };
 
-/* The lock barrier: each lock alone, the length its writers append at, released (snapshot.c's header) */
+/* The lock barrier: each lock alone, except series.append_lock > lossy_lock (C2) so SERIES and LOSSY are consistent. */
 static void dict_lengths(eng *db, struct dictlen *dl)
 {
     pthread_mutex_lock(&db->series.append_lock);
+    pthread_mutex_lock(&db->lossy_lock);
     dl->series = db->series.file_off;
+    dl->lossy = db->lossy.size;
+    pthread_mutex_unlock(&db->lossy_lock);
     pthread_mutex_unlock(&db->series.append_lock);
     pthread_mutex_lock(&db->states.append_lock);
     dl->states = db->states.file_off;
@@ -650,6 +653,7 @@ static void dict_lengths_now(eng *db, struct dictlen *dl)
     dl->states = __atomic_load_n(&db->states.file_off, __ATOMIC_RELAXED);
     dl->ret = __atomic_load_n(&db->ret_off, __ATOMIC_RELAXED);
     dl->cls = __atomic_load_n(&db->cls_off, __ATOMIC_RELAXED);
+    dl->lossy = __atomic_load_n(&db->lossy.size, __ATOMIC_RELAXED);
 }
 
 static int copy_dicts(mk_ctx *c, const struct dictlen *dl)
@@ -657,7 +661,11 @@ static int copy_dicts(mk_ctx *c, const struct dictlen *dl)
     const struct {
         const char *name;
         uint64_t len;
-    } d[] = {{"SERIES", dl->series}, {"STATES", dl->states}, {"RETENTION", dl->ret}, {"CLASSES", dl->cls}};
+    } d[] = {{"SERIES", dl->series},
+             {"STATES", dl->states},
+             {"RETENTION", dl->ret},
+             {"CLASSES", dl->cls},
+             {"LOSSY", dl->lossy}};
     for (size_t i = 0; i < sizeof d / sizeof d[0]; i++) {
         if (d[i].len == 0)
             continue; /* nothing written (the file may not exist) */

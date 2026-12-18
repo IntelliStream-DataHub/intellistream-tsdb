@@ -2348,6 +2348,8 @@ static int apply_marker(eng *db, struct replica *rp, uint64_t seq, const wal_rec
         return eng_state_apply(db, m.u.state.name, m.u.state.name_len, m.u.state.id);
     case MK_RETENTION:
         return eng_retention_apply(db, m.u.retention.series, m.u.retention.limit_ms, m.u.retention.record_off);
+    case MK_LOSSY:
+        return lossy_apply_marker(db, &m.u.lossy);
     case MK_CLASS: {
         /* the purge (a merge, seconds) without rp->mu (R3b M2); then the record under it, unless a cut came */
         uint64_t gen = rp->cut_gen;

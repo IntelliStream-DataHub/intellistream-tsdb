@@ -52,7 +52,8 @@ enum mk_type {
     MK_UNSETTLE = 14,
     MK_DROP_OBJ = 15,
     MK_SESSION = 16,
-    MK_TYPE_LAST = MK_SESSION /* the types above this one are unknown to this binary */
+    MK_LOSSY = 17,
+    MK_TYPE_LAST = MK_LOSSY /* the types above this one are unknown to this binary */
 };
 
 #define MK_HDR 8 /* type, flags, span: the start of every marker payload (WAL_MARKER_HDR) */
@@ -114,6 +115,17 @@ typedef struct mk_session {
     uint8_t session[16];
     uint64_t seq;
 } mk_session;
+
+/* LOSSY: a series' opt-in lossy compression record (record_off is its offset in LOSSY). */
+typedef struct mk_lossy {
+    uint32_t series;     /* local id */
+    uint8_t mode;        /* QUANT_NONE .. QUANT_BOUND */
+    int8_t exp;
+    uint16_t rec_flags;  /* bit 0 = create flag */
+    int64_t from_ts;
+    double band;         /* QUANT_BOUND: error bound e > 0; 0.0 for all other modes */
+    uint64_t record_off; /* offset of its 32-byte record in LOSSY */
+} mk_lossy;
 
 typedef struct mk_drop {
     uint64_t wm_gen;
@@ -258,6 +270,7 @@ typedef struct mk {
         mk_unsettle unsettle;
         mk_drop_obj drop_obj;
         mk_session session;
+        mk_lossy lossy;
     } u;
     const uint8_t *body; /* every type: the raw body (an unknown or reserved type has nothing else) */
     size_t body_len;

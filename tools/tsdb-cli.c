@@ -362,9 +362,11 @@ static void usage(void)
             "                                     long it held (step; --linear: interpolated), not\n"
             "                                     across gaps over --max-gap; columns twa, area\n"
             "                                     (value x ms), covered_ms, count\n"
-            "  create <series> [path] [--type T] [--unique-ts]  create a series of type T (float32, float64,\n"
-            "                                     int64, bool, state, counter), in volume <path> if given\n"
-            "                                     (an existing volume: see volume add)\n"
+            "  create <series> [path] [--type T] [--unique-ts] [--lossy SPEC]\n"
+            "                                     create a series of type T (float32, float64, int64, bool,\n"
+            "                                     state, counter), lossless by default; --lossy opts in\n"
+            "                                     (step10:E, step2:E, mantissa:M, bound:E, none)\n"
+            "  lossy <series> [SPEC [--from TS]]  show or set a series' opt-in lossy compression\n"
             "  series                             list series (type, volume, partition class)\n"
             "  volume add <path>                  add a volume: a directory for series of their own\n"
             "                                     (e.g. one per disk or NFS mount); also while tsdbd runs\n"
@@ -1007,6 +1009,68 @@ static void human(double bytes, char *buf, size_t len)
         i++;
     }
     snprintf(buf, len, "%.2f %s", bytes, u[i]);
+}
+
+static bool parse_lossy_spec(const char *s, tsdb_lossy *out)
+{
+    memset(out, 0, sizeof *out);
+    out->from_ts = TSDB_LOSSY_TS_ALL;
+    if (strcmp(s, "none") == 0 || strcmp(s, "off") == 0) {
+        out->mode = TSDB_LOSSY_NONE;
+        return true;
+    }
+    char *ep = NULL;
+    if (strncmp(s, "step10:", 7) == 0) {
+        long v = strtol(s + 7, &ep, 10);
+        if (!ep || *ep != '\0' || s[7] == '\0' || v < -100 || v > 100)
+            return false;
+        out->mode = TSDB_LOSSY_STEP10;
+        out->exp = (int32_t)v;
+        return true;
+    }
+    if (strncmp(s, "step2:", 6) == 0) {
+        long v = strtol(s + 6, &ep, 10);
+        if (!ep || *ep != '\0' || s[6] == '\0' || v < -100 || v > 100)
+            return false;
+        out->mode = TSDB_LOSSY_STEP2;
+        out->exp = (int32_t)v;
+        return true;
+    }
+    if (strncmp(s, "mantissa:", 9) == 0) {
+        long v = strtol(s + 9, &ep, 10);
+        if (!ep || *ep != '\0' || s[9] == '\0' || v < 1 || v > 64)
+            return false;
+        out->mode = TSDB_LOSSY_MANTISSA;
+        out->exp = (int32_t)v;
+        return true;
+    }
+    if (strncmp(s, "bound:", 6) == 0) {
+        double v = strtod(s + 6, &ep);
+        if (!ep || *ep != '\0' || s[6] == '\0' || !isfinite(v) || !(v > 0.0))
+            return false;
+        out->mode = TSDB_LOSSY_BOUND;
+        out->band = v;
+        return true;
+    }
+    return false;
+}
+
+static void format_lossy_spec(const tsdb_lossy *l, char *buf, size_t cap)
+{
+    switch (l->mode) {
+    case TSDB_LOSSY_NONE: snprintf(buf, cap, "none (lossless)"); break;
+    case TSDB_LOSSY_STEP10:
+        snprintf(buf, cap, "step10:%d (abs <= %.6g)", l->exp, 0.5 * pow(10.0, -(double)l->exp));
+        break;
+    case TSDB_LOSSY_STEP2:
+        snprintf(buf, cap, "step2:%d (abs <= %.6g)", l->exp, 0.5 * ldexp(1.0, -l->exp));
+        break;
+    case TSDB_LOSSY_MANTISSA:
+        snprintf(buf, cap, "mantissa:%d (rel <= %.6g)", l->exp, ldexp(1.0, -(l->exp + 1)));
+        break;
+    case TSDB_LOSSY_BOUND: snprintf(buf, cap, "bound:%.6g (abs <= %.6g)", l->band, l->band); break;
+    default: snprintf(buf, cap, "unknown(%d)", (int)l->mode); break;
+    }
 }
 
 /* One line of `tsdb DIR series`; the ids come from tsdb_series_foreach, which does not assume they are dense. */
@@ -2141,7 +2205,8 @@ static int tier_check_root_meta(int rootfd, const char *dir)
                 const char *c = memchr(p, ',', (size_t)(end - p));
                 size_t tl = c ? (size_t)(c - p) : (size_t)(end - p);
                 bool ok_tok = (tl == 0) || (tl == 4 && memcmp(p, "feed", 4) == 0) ||
-                              (tl == 4 && memcmp(p, "tier", 4) == 0) || (tl == 2 && memcmp(p, "ec", 2) == 0);
+                              (tl == 4 && memcmp(p, "tier", 4) == 0) || (tl == 2 && memcmp(p, "ec", 2) == 0) ||
+                              (tl == 5 && memcmp(p, "lossy", 5) == 0);
                 if (!ok_tok)
                     bad_req = true;
                 p = c ? c + 1 : end;
@@ -3520,7 +3585,7 @@ int main(int argc, char **argv)
     }
     bool writes = strcmp(cmd, "insert") == 0 || strcmp(cmd, "import") == 0 || strcmp(cmd, "optimize") == 0 ||
                   strcmp(cmd, "drop-before") == 0 || strcmp(cmd, "create") == 0 || strcmp(cmd, "delete") == 0 ||
-                  (strcmp(cmd, "retention") == 0 && argc > 4) ||
+                  (strcmp(cmd, "retention") == 0 && argc > 4) || (strcmp(cmd, "lossy") == 0 && argc > 4) ||
                   (strcmp(cmd, "feed") == 0 && argc > 3 && strcmp(argv[3], "info") != 0);
     tsdb_options o;
     tsdb_options_init(&o);
@@ -3557,12 +3622,18 @@ int main(int argc, char **argv)
         const char *name = NULL, *path = NULL;
         int type = TSDB_FLOAT32;
         uint32_t sflags = 0;
+        bool has_lossy = false;
+        tsdb_lossy lcfg = {0};
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "--type") == 0 && i + 1 < argc) {
                 if ((type = parse_type(argv[++i])) < 0)
                     usage();
             } else if (strcmp(argv[i], "--unique-ts") == 0) {
                 sflags |= TSDB_SERIES_UNIQUE_TS;
+            } else if (strcmp(argv[i], "--lossy") == 0 && i + 1 < argc) {
+                if (!parse_lossy_spec(argv[++i], &lcfg))
+                    usage();
+                has_lossy = true;
             } else if (!name) {
                 name = argv[i];
             } else if (!path) {
@@ -3574,13 +3645,67 @@ int main(int argc, char **argv)
         if (!name)
             usage();
         tsdb_sid id;
-        if ((rc = tsdb_series_create_ex(db, name, (tsdb_type)type, path, sflags, &id)) != 0)
+        rc = has_lossy ? tsdb_series_create_lossy(db, name, (tsdb_type)type, path, sflags, &lcfg, &id)
+                       : tsdb_series_create_ex(db, name, (tsdb_type)type, path, sflags, &id);
+        if (rc != 0)
             die(name, rc);
         printf("%" PRIu64 "\t", id);
         put_name(stdout, name);
         printf("\t%s\t", type_names[type]);
         put_name(stdout, tsdb_series_path(db, id));
+        if (has_lossy && lcfg.mode != TSDB_LOSSY_NONE) {
+            char lb[96];
+            format_lossy_spec(&lcfg, lb, sizeof lb);
+            printf("\t%s", lb);
+        }
         putchar('\n');
+    } else if (strcmp(cmd, "lossy") == 0) {
+        if (argc < 4)
+            usage();
+        tsdb_sid id;
+        if ((rc = tsdb_series_lookup(db, argv[3], &id)) != 0)
+            die(argv[3], rc);
+        if (argc >= 5) {
+            tsdb_lossy lcfg;
+            if (!parse_lossy_spec(argv[4], &lcfg))
+                usage();
+            lcfg.from_ts = TSDB_LOSSY_TS_NOW;
+            for (int i = 5; i < argc; i++) {
+                if (strcmp(argv[i], "--from") == 0 && i + 1 < argc) {
+                    if (!parse_time(argv[++i], &lcfg.from_ts))
+                        usage();
+                } else {
+                    usage();
+                }
+            }
+            int64_t eff = 0;
+            if ((rc = tsdb_series_set_lossy(db, id, &lcfg, &eff)) != 0)
+                die(argv[3], rc);
+            char lb[96], tb[40];
+            format_lossy_spec(&lcfg, lb, sizeof lb);
+            format_time(eff, tb, sizeof tb);
+            printf("%s\t%s\tfrom %s\n", argv[3], lb, tb);
+        } else {
+            tsdb_lossy cur;
+            if ((rc = tsdb_series_lossy(db, id, &cur)) != 0)
+                die(argv[3], rc);
+            char lb[96];
+            format_lossy_spec(&cur, lb, sizeof lb);
+            printf("%s\t%s\n", argv[3], lb);
+            tsdb_lossy hist[TSDB_LOSSY_HISTORY_MAX];
+            size_t cnt = 0;
+            if ((rc = tsdb_series_lossy_history(db, id, hist, TSDB_LOSSY_HISTORY_MAX, &cnt)) != 0)
+                die(argv[3], rc);
+            for (size_t i = 0; i < cnt; i++) {
+                char hb[96], tb[40];
+                format_lossy_spec(&hist[i], hb, sizeof hb);
+                if (hist[i].from_ts == INT64_MIN)
+                    snprintf(tb, sizeof tb, "all");
+                else
+                    format_time(hist[i].from_ts, tb, sizeof tb);
+                printf("  [%zu]\tfrom %s\t%s\n", i, tb, hb);
+            }
+        }
     } else if (strcmp(cmd, "series") == 0) {
         rc = tsdb_series_foreach(db, print_series, db);
         if (rc)

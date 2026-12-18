@@ -270,6 +270,61 @@ int tsdb_series_create_ex(tsdb *db, const char *name, tsdb_type type, const char
 int tsdb_series_type(tsdb *db, tsdb_sid id, tsdb_type *type);
 int tsdb_series_flags(tsdb *db, tsdb_sid id, uint32_t *flags);
 
+/* ---- opt-in error-bounded lossy compression ----
+ * Every series created through tsdb_series / tsdb_series_at / tsdb_series_create /
+ * tsdb_series_create_ex is lossless by default (TSDB_LOSSY_NONE). Lossy compression is
+ * strictly opt-in per series via tsdb_series_create_lossy or tsdb_series_set_lossy.
+ * Float32 and float64 series only; int64, bool, state and counter reject non-NONE modes
+ * with TSDB_ERR_INVALID. Values are rounded/smoothed once on write before the WAL; queries
+ * and merges never re-round. */
+typedef enum tsdb_lossy_mode {
+    TSDB_LOSSY_NONE = 0,     /* default: exact lossless storage */
+    TSDB_LOSSY_STEP10 = 1,   /* step = 10^-exp (f32: -6..10, f64: -6..15); max error = step/2 */
+    TSDB_LOSSY_STEP2 = 2,    /* step = 2^-exp  (f32: -10..24, f64: -10..30); max error = step/2 */
+    TSDB_LOSSY_MANTISSA = 3, /* keep exp stored mantissa bits (f32: 1..22, f64: 1..51); rel error = 2^-(exp+1) */
+    TSDB_LOSSY_BOUND = 4,    /* arbitrary error bound +-band > 0 (adaptive arb-q + int-PLA, BLK_QUANT_STEP) */
+} tsdb_lossy_mode;
+
+typedef struct tsdb_lossy {
+    tsdb_lossy_mode mode;
+    int32_t exp;     /* STEP10 / STEP2 / MANTISSA exponent; 0 for NONE and BOUND */
+    double band;     /* BOUND: absolute error bound e > 0; 0.0 for all other modes */
+    int64_t from_ts; /* effective from this timestamp (inclusive); INT64_MIN = all timestamps / now */
+} tsdb_lossy;
+
+#define TSDB_LOSSY_HISTORY_MAX 64
+#define TSDB_LOSSY_TS_NOW INT64_MIN /* for tsdb_series_set_lossy: effective from now (or past newest row if finer) */
+#define TSDB_LOSSY_TS_ALL INT64_MIN /* for tsdb_series_create_lossy: effective for all timestamps */
+
+enum {
+    TSDB_LOSSY_F_ABS = 1u << 0, /* range includes an absolute-error lossy mode (STEP10, STEP2, BOUND) */
+    TSDB_LOSSY_F_REL = 1u << 1, /* range includes a relative-error lossy mode (MANTISSA) */
+};
+
+enum {
+    TSDB_WRITE_EXACT = 1u << 0, /* bypass lossy rounding on write (for repair / exact import) */
+};
+
+/* Get or create a series with an opt-in lossy setting. If `lossy` is NULL or has
+ * mode == TSDB_LOSSY_NONE, creates a lossless series identical to tsdb_series_create_ex.
+ * If the series already exists, returns its id when type, flags and lossy setting match,
+ * or TSDB_ERR_INVALID otherwise. */
+int tsdb_series_create_lossy(tsdb *db, const char *name, tsdb_type type, const char *path, uint32_t flags,
+                             const tsdb_lossy *lossy, tsdb_sid *id);
+/* Change an existing float series' lossy setting from `lossy->from_ts` (TSDB_LOSSY_TS_NOW:
+ * current time). When making a series finer (including back to TSDB_LOSSY_NONE), the effective
+ * timestamp is moved past every row the series holds and never below now so no previously
+ * rounded row is ever reported under a tighter bound. `*effective_from_ts` (optional) receives
+ * the durable effective timestamp. */
+int tsdb_series_set_lossy(tsdb *db, tsdb_sid id, const tsdb_lossy *lossy, int64_t *effective_from_ts);
+/* Current (newest) lossy setting of `id` (mode == TSDB_LOSSY_NONE for lossless series). */
+int tsdb_series_lossy(tsdb *db, tsdb_sid id, tsdb_lossy *out);
+/* Full timestamp-ordered lossy setting history of `id` (at most `cap` written; `*count` is total). */
+int tsdb_series_lossy_history(tsdb *db, tsdb_sid id, tsdb_lossy *out, size_t cap, size_t *count);
+/* Conservative upper error bound for `id` over [start, end) from its lossy history. */
+int tsdb_series_lossy_bound(tsdb *db, tsdb_sid id, int64_t start, int64_t end, double *max_abs_error,
+                            double *max_rel_error, uint32_t *flags);
+
 /* Fast persistent counter helpers (for TSDB_COUNTER series; TSDB_ERR_INVALID for other types).
  * Same-millisecond increments coalesce by summing deltas (clamped to [INT64_MIN + 1, INT64_MAX]).
  * tsdb_counter_total returns the exact clamped sum of deltas in [start, end) (0 if empty). */
@@ -424,6 +479,11 @@ int tsdb_insert_series(tsdb *db, tsdb_sid series, const int64_t *ts, const float
  * calls above are these with a float32 column and no nulls. */
 int tsdb_insert_values(tsdb *db, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n);
 int tsdb_insert_series_values(tsdb *db, tsdb_sid series, const int64_t *ts, const tsdb_values *values, size_t n);
+/* Write variants accepting write_flags (0 or TSDB_WRITE_EXACT to bypass lossy rounding). */
+int tsdb_insert_values_ex(tsdb *db, const tsdb_sid *series, const int64_t *ts, const tsdb_values *values, size_t n,
+                          uint32_t write_flags);
+int tsdb_insert_series_values_ex(tsdb *db, tsdb_sid series, const int64_t *ts, const tsdb_values *values, size_t n,
+                                 uint32_t write_flags);
 
 /* ---- deleting ----
  * tsdb_delete_range deletes every value of one series with start <= ts < end.
@@ -445,6 +505,8 @@ int tsdb_insert_series_values(tsdb *db, tsdb_sid series, const int64_t *ts, cons
 int tsdb_delete_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end);
 int tsdb_replace_range(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
                        const tsdb_values *values, size_t n);
+int tsdb_replace_range_ex(tsdb *db, tsdb_sid series, int64_t start, int64_t end, const int64_t *ts,
+                          const tsdb_values *values, size_t n, uint32_t write_flags);
 
 /* ---- retention ----
  * A series' values older than now - limit_ms disappear; 0 (the default)

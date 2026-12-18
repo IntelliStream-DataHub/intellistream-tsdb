@@ -311,10 +311,10 @@ static void test_gc_digest(void)
     m.u.drop_obj.noids = 0;
     CHECK(mk_encode(&m, &p, &n) == TSDB_ERR_INVALID); /* a DROP_OBJ names at least one oid */
 
-    CHECK(MK_TYPE_LAST == 16 && strcmp(mk_type_name(MK_GC), "GC") == 0 &&
+    CHECK(MK_TYPE_LAST == 17 && strcmp(mk_type_name(MK_GC), "GC") == 0 &&
           strcmp(mk_type_name(MK_DIGEST), "DIGEST") == 0 && strcmp(mk_type_name(MK_UNSETTLE), "UNSETTLE") == 0 &&
           strcmp(mk_type_name(MK_DROP_OBJ), "DROP_OBJ") == 0 && strcmp(mk_type_name(MK_SESSION), "SESSION") == 0 &&
-          mk_type_name(17) == NULL);
+          strcmp(mk_type_name(MK_LOSSY), "LOSSY") == 0 && mk_type_name(18) == NULL);
     printf("  GC, DIGEST, UNSETTLE and DROP_OBJ: round trips, reasons, truncation\n");
 }
 
@@ -725,6 +725,39 @@ static void test_cold_tier(const char *scratch)
 }
 #endif
 
+static void test_lossy_marker(void)
+{
+    mk m, d;
+    memset(&m, 0, sizeof m);
+    m.type = MK_LOSSY;
+    m.u.lossy = (mk_lossy){
+        .series = 42,
+        .mode = TSDB_LOSSY_BOUND,
+        .exp = 0,
+        .rec_flags = LOSSY_REC_CREATE,
+        .from_ts = INT64_MIN,
+        .band = 0.05,
+        .record_off = 64,
+    };
+    uint8_t *p = NULL;
+    size_t n = 0;
+    CHECK(mk_encode(&m, &p, &n) == 0);
+    CHECK(n == WAL_MARKER_HDR + 32);
+    CHECK(mk_decode(p, n, &d) == 0);
+    CHECK(d.type == MK_LOSSY && d.span == 1 && strcmp(mk_type_name(MK_LOSSY), "LOSSY") == 0);
+    CHECK(d.u.lossy.series == 42 && d.u.lossy.mode == TSDB_LOSSY_BOUND && d.u.lossy.exp == 0 &&
+          d.u.lossy.rec_flags == LOSSY_REC_CREATE && d.u.lossy.from_ts == INT64_MIN && d.u.lossy.band == 0.05 &&
+          d.u.lossy.record_off == 64);
+    truncations(p, n, "LOSSY");
+    /* MK_LOSSY is always admitted (not gated on ec/tier; C1) */
+    CHECK(mk_type_admitted(MK_LOSSY, false, false));
+    /* Reject non-finite band and non-zero reserved/unknown flags */
+    p[WAL_MARKER_HDR + 7] = 1; /* bad rec_flags high byte */
+    CHECK(mk_decode(p, n, &d) == TSDB_ERR_CORRUPT);
+    free(p);
+    printf("  lossy marker: round-trip, truncations, admission\n");
+}
+
 int main(int argc, char **argv)
 {
     int a = 1;
@@ -745,6 +778,7 @@ int main(int argc, char **argv)
     printf("test_marker%s%s\n", mk_test_mutant ? ": mutant " : "", mk_test_mutant ? argv[2] : "");
     test_cold();
     test_gc_digest();
+    test_lossy_marker();
     test_bounds();
     test_record_valid();
     test_admitted();

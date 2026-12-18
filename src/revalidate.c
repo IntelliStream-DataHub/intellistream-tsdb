@@ -175,4 +175,10 @@ void reval_logs(const eng *old, const eng *neu, uint64_t *lost)
                         "acknowledged class switches are gone\n",
                 (unsigned long long)neu->cls_off, (unsigned long long)old->cls_off);
     }
+    if (neu->lossy.size < old->lossy.size) {
+        *lost += old->lossy.size - neu->lossy.size;
+        fprintf(stderr, "tsdb: LOSSY holds %llu bytes of records on the storage and the engine had %llu: "
+                        "acknowledged lossy settings are gone\n",
+                (unsigned long long)neu->lossy.size, (unsigned long long)old->lossy.size);
+    }
 }

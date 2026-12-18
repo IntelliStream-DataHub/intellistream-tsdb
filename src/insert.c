@@ -39,6 +39,7 @@ enum {
     SCR_IN_V,
     SCR_FENCE,
     SCR_VALS,
+    SCR_LOSSY,
     SCR_N
 };
 typedef struct scratch {
@@ -128,6 +129,7 @@ typedef struct rec {
 typedef struct pctx {
     eng *db;
     int ucls;
+    bool do_quant;
 } pctx;
 
 typedef struct prange {
@@ -216,20 +218,42 @@ int part_list_push(part_list *l, part *p)
     return 0;
 }
 
+static int pw_add_quant(part_writer *w, uint32_t s, int type, const int64_t *ts, const void *v, size_t n,
+                        bool do_quant)
+{
+    if (LIKELY(!do_quant || !lossy_batch_active(w->db, type, NULL, s, n)))
+        return pw_add(w, s, type, ts, v, n);
+    size_t wd = type_width(type);
+    const size_t chunk = 65536;
+    size_t cap = n < chunk ? n : chunk;
+    uint8_t *qv = scratch_get(SCR_LOSSY, cap * wd);
+    if (!qv)
+        return TSDB_ERR_NOMEM;
+    for (size_t off = 0; off < n; off += chunk) {
+        size_t m = n - off < chunk ? n - off : chunk;
+        lossy_quantize_batch(w->db, type, NULL, s, ts + off, (const uint8_t *)v + off * wd, qv, m);
+        int rc = pw_add(w, s, type, ts + off, qv, m);
+        if (rc)
+            return rc;
+    }
+    return 0;
+}
+
 /* Adds one series run to w according to its timestamp mode:
  * - TS_MODE_DUP: keep all duplicate timestamps in insertion order;
  * - TS_MODE_UNIQUE: keep only the last row of equal timestamps;
  * - TS_MODE_COUNTER: coalesce equal timestamps by saturating int64 delta sum. */
-static int add_run_mode(part_writer *w, uint32_t s, int type, const int64_t *ts, const uint8_t *v, size_t n)
+static int add_run_mode(part_writer *w, uint32_t s, int type, const int64_t *ts, const uint8_t *v, size_t n,
+                        bool do_quant)
 {
     int mode = eng_series_mode(w->db, s);
     if (mode == TS_MODE_DUP)
-        return pw_add(w, s, type, ts, v, n);
+        return pw_add_quant(w, s, type, ts, v, n, do_quant);
     size_t dup = 1, wd = type_width(type);
     while (dup < n && ts[dup] != ts[dup - 1])
         dup++;
     if (dup >= n)
-        return pw_add(w, s, type, ts, v, n); /* the common case: no duplicates */
+        return pw_add_quant(w, s, type, ts, v, n, do_quant); /* the common case: no duplicates */
     int64_t *t2 = scratch_get(SCR_DUP_T, n * sizeof *t2);
     uint8_t *v2 = scratch_get(SCR_DUP_V, n * wd);
     if (!t2 || !v2)
@@ -256,7 +280,7 @@ static int add_run_mode(part_writer *w, uint32_t s, int type, const int64_t *ts,
             o++;
         }
     }
-    return pw_add(w, s, type, t2, v2, o);
+    return pw_add_quant(w, s, type, t2, v2, o, do_quant);
 }
 
 /* fdatasyncs and closes the parts' files whose sync write_sorted deferred; the first error wins */
@@ -324,7 +348,7 @@ static int write_sorted(const pctx *x, int type, const uint32_t *series, uint32_
                     m++;
             else
                 m = j;
-            rc = add_run_mode(&w, s, type, ts + k, (const uint8_t *)v + k * wd, m - k);
+            rc = add_run_mode(&w, s, type, ts + k, (const uint8_t *)v + k * wd, m - k, x->do_quant);
             k = m;
         }
         if (rc) {
@@ -719,6 +743,8 @@ struct jr_p2_job {
     size_t n;
     struct jr_staged *staged;
     uint64_t snap_gen;
+    uint64_t snap_lgen;
+    bool do_quant;
     bool has_idemp;
     uint8_t session[16];
     uint64_t seq;
@@ -780,14 +806,16 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
 
     int rc = lw_enter_batch(db, fences, nj) ? leader_unappended(mt_flush(db)) : 0;
 
-    cls_freeze(db);
+    bool held = cls_freeze(db);
     uint64_t cur_gen = cls_gen_now(db);
+    uint64_t cur_lgen = lossy_gen_now(db);
 
-    /* Separate jobs whose class generation stayed valid from any rare class-switch retries. */
+    /* Separate jobs whose class or lossy generation stayed valid from any rare switch retries (W7). */
     struct jr_p2_job *good[P2_MAX_JOBS];
     size_t ng = 0, good_parts = 0, good_files_len = 0, good_keys = 0, good_sess = 0;
     for (size_t i = 0; i < nj; i++) {
-        if (rc == 0 && db->cls_on && jobs[i]->snap_gen != cur_gen) {
+        if (rc == 0 && ((db->cls_on && jobs[i]->snap_gen != cur_gen) ||
+                        (jobs[i]->do_quant && jobs[i]->snap_lgen != cur_lgen))) {
             jobs[i]->retry = true;
             continue;
         }
@@ -887,7 +915,7 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
 
     lw_leave_batch(db, fences, nj);
     jr_serial_unlock(db);
-    cls_thaw(db);
+    cls_thaw(db, held);
 
     jr_stage_abort(db, &combined); /* no-op if leader_commit consumed it */
     if (all_ps != all_ps_stack)
@@ -918,8 +946,8 @@ static void p2_run_batch(eng *db, struct jr_p2_group *g, struct jr_p2_job *first
     pthread_mutex_unlock(&g->mu);
 }
 
-int insert_rows_leader_parallel(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts,
-                                const void *v, size_t n, int ucls, uint64_t gen)
+int insert_rows_leader_parallel_ex(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts,
+                                   const void *v, size_t n, int ucls, uint64_t gen, bool do_quant)
 {
     if (n == 0)
         return 0;
@@ -929,13 +957,14 @@ int insert_rows_leader_parallel(eng *db, int type, const uint32_t *series, uint3
     /* Phase 1 (parallel, outside jr_serial / lw_fence): sort, SIMD-encode, write/fdatasync tmp_*.part, hash,
      * ship to ISR peers on PL_KIND_BULK, hardlink stage_<key> and sync the volume directory. Release cls_rw
      * before shipping and before lw_enter so lock order (jr_serial > flush_lock > cls_rw) is strictly preserved. */
-    cls_freeze(db);
+    bool held = cls_freeze(db);
     uint64_t snap_gen = cls_gen_now(db);
-    pctx x = {db, db->cls_on ? ucls : 0};
+    uint64_t snap_lgen = lossy_gen_now(db);
+    pctx x = {db, db->cls_on ? ucls : 0, do_quant && held};
     if (db->cls_on && gen != snap_gen)
         x.ucls = -1;
     int rc = insert_rows_into(&x, type, series, cs, ts, v, n, 0, &mine, true);
-    cls_thaw(db);
+    cls_thaw(db, held);
     if (rc == 0 && mine.n > 0)
         rc = jr_stage_prepare(db, mine.p, mine.n, &staged);
     if (rc != 0) {
@@ -971,6 +1000,8 @@ int insert_rows_leader_parallel(eng *db, int type, const uint32_t *series, uint3
         job.n = mine.n;
         job.staged = &staged;
         job.snap_gen = snap_gen;
+        job.snap_lgen = snap_lgen;
+        job.do_quant = x.do_quant;
         if (cur_write_idemp && cur_write_idemp->seq) {
             job.has_idemp = true;
             memcpy(job.session, cur_write_idemp->session, 16);
@@ -1014,28 +1045,28 @@ int insert_rows_leader_parallel(eng *db, int type, const uint32_t *series, uint3
         }
         rc = lw_enter(db, &f) ? leader_unappended(mt_flush(db)) : 0;
         if (rc == 0) {
-            cls_freeze(db);
-            if (db->cls_on && cls_gen_now(db) != snap_gen) {
+            bool held2 = cls_freeze(db);
+            if ((db->cls_on && cls_gen_now(db) != snap_gen) || (x.do_quant && lossy_gen_now(db) != snap_lgen)) {
                 retry = true;
             } else {
                 bool pub = false;
                 rc = parts_publish_ex(db, mine.p, mine.n, staged.files ? &staged : NULL, false);
                 pub = (rc == 0 && mine.n > 0);
                 lw_leave(db, &f);
-                cls_thaw(db);
+                cls_thaw(db, held2);
                 if (pub)
                     manifest_publish(db);
                 goto finish;
             }
             lw_leave(db, &f);
-            cls_thaw(db);
+            cls_thaw(db, held2);
         } else {
             lw_leave(db, &f);
         }
     }
 
     if (retry) {
-        /* Rare class switch between Phase 1 and Phase 2: discard staged parts and run standard in-fence insert. */
+        /* Rare class/lossy switch between Phase 1 and Phase 2: discard staged parts and run standard in-fence insert. */
         jr_stage_abort(db, &staged);
         parts_discard(db, mine.p, mine.n);
         free(partitions);
@@ -1048,7 +1079,7 @@ int insert_rows_leader_parallel(eng *db, int type, const uint32_t *series, uint3
             lw_leave(db, &f);
             return rc;
         }
-        return insert_rows(db, type, series, cs, ts, v, n, 0, NULL, true, -1, NULL, &f);
+        return insert_rows_ex(db, type, series, cs, ts, v, n, 0, NULL, true, -1, NULL, &f, do_quant);
     }
 
 finish:
@@ -1064,26 +1095,34 @@ finish:
     return rc;
 }
 
+int insert_rows_leader_parallel(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts,
+                                const void *v, size_t n, int ucls, uint64_t gen)
+{
+    return insert_rows_leader_parallel_ex(db, type, series, cs, ts, v, n, ucls, gen, false);
+}
+
 /* All parts of one insert are committed together (all or nothing) and
  * published together. With `collect`, they are handed back pending instead,
  * for the caller to publish with parts_commit under publish_lock, the caller
  * holding the class history frozen (cls_freeze) throughout. `gen`: the class
  * generation read before the caller read the class bytes behind ucls. */
-int insert_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t n,
-                uint64_t wal_seq, part_list *collect, bool refuse, int ucls, const uint64_t *gen, lw_fence *fence)
+int insert_rows_ex(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t n,
+                   uint64_t wal_seq, part_list *collect, bool refuse, int ucls, const uint64_t *gen, lw_fence *fence,
+                   bool do_quant)
 {
     if (n == 0) {
         if (fence)
             lw_leave(db, fence);
         return 0;
     }
-    pctx x = {db, db->cls_on ? ucls : 0};
+    pctx x = {db, db->cls_on ? ucls : 0, do_quant};
     if (collect)
         return insert_rows_into(&x, type, series, cs, ts, v, n, wal_seq, collect, refuse);
     part_list mine = {0};
-    /* one frozen class history from here until the parts are listed (classes.c); a switch since the caller read
-     * the class bytes (gen) makes every class be looked up again */
-    cls_freeze(db);
+    /* one frozen class/lossy history from here until the parts are listed (classes.c, lossy.c); a switch since the
+     * caller read the class bytes (gen) makes every class be looked up again */
+    bool held = cls_freeze(db);
+    x.do_quant = do_quant && held; /* W6: only quantize when cls_rw rdlock is held against finer changes */
     if (db->cls_on && (!gen || *gen != cls_gen_now(db)))
         x.ucls = -1;
     int rc = insert_rows_into(&x, type, series, cs, ts, v, n, wal_seq, &mine, refuse);
@@ -1100,7 +1139,7 @@ int insert_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const in
         rc = parts_publish(db, mine.p, mine.n);
     if (fence) /* published (newer small writes win from now on) or failed */
         lw_leave(db, fence);
-    cls_thaw(db); /* before waiting for merges: the merge thread may be switching */
+    cls_thaw(db, held); /* before waiting for merges: the merge thread may be switching */
     if (rc) {
         parts_discard(db, mine.p, mine.n);
     } else {
@@ -1111,4 +1150,10 @@ int insert_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const in
     free(partitions);
     free(mine.p);
     return rc;
+}
+
+int insert_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t n,
+                uint64_t wal_seq, part_list *collect, bool refuse, int ucls, const uint64_t *gen, lw_fence *fence)
+{
+    return insert_rows_ex(db, type, series, cs, ts, v, n, wal_seq, collect, refuse, ucls, gen, fence, false);
 }

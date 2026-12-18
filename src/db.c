@@ -728,11 +728,11 @@ int eng_check_part_cap(eng *db, const uint32_t *series, uint32_t cs, const int64
         pthread_rwlock_unlock(&db->cap_rw);
 
         if (rc == 0 && nc > 0) {
-            cls_freeze(db);
+            bool held = cls_freeze(db);
             int eff_ucls = (ucls >= 0 && cls_gen_now(db) == gen) ? ucls : -1;
             rc = partcap_scan_rows(db, series, cs, ts, n, eff_ucls < 0, eff_ucls >= 0 ? eff_ucls : 0, pks, cnts, nc,
                                    &hit, &hit_pk, &hit_cnt);
-            cls_thaw(db);
+            cls_thaw(db, held);
         }
         if (heap) {
             free(pks);
@@ -913,6 +913,7 @@ static int meta_load_or_create(eng *db, bool read_only)
             db->cluster_req = feats & META_REQ_CLUSTER;
             db->ec_req = feats & META_REQ_EC;
             db->ec_cluster = db->ec_req && db->cluster_req; /* R8: ppos and stripe_version in .ec records */
+            atomic_store_explicit(&db->lossy_req, (feats & META_REQ_LOSSY) != 0, memory_order_release);
             if (feat[0]) {
                 fprintf(stderr,
                         "tsdb: META requires the feature(s) \"%s\", which tsdb %s does not know: the open "
@@ -1048,6 +1049,8 @@ static int open_cut_tails(eng *db)
         rc = cls_cut_tail(db);
     if (rc == 0)
         rc = ret_cut_tail(db);
+    if (rc == 0)
+        rc = lossy_cut_tail(db);
     return rc;
 }
 
@@ -1290,6 +1293,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     db->leader_open = leader && eng_test_mutant != MUT_LEADER_SWITCH_UNATTACHED; /* before any of its threads start */
     db->ret_fd = -2; /* retention not opened yet */
     db->cls_fd = -2;
+    db->lossy.fd = -1;
     if (opts)
         db->opt = *opts;
     else
@@ -1366,6 +1370,12 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     db->p2_grp = jr_p2_group_new();
     pthread_mutex_init(&db->feed_lock, NULL);
     tsdb_cond_init_mono(&db->feed_cv);
+    pthread_mutex_init(&db->meta_lock, NULL);
+    pthread_mutex_init(&db->lossy_lock, NULL);
+    pthread_rwlock_init(&db->lossy_rw, NULL);
+    pthread_cond_init(&db->lossy_cv, NULL);
+    atomic_init(&db->has_lossy, false);
+    atomic_init(&db->lossy_gen, 0);
     db->fs_fd = -1;
     pthread_cond_init(&db->wal_cv, NULL);
     tsdb_cond_init_mono(&db->merge_cv);
@@ -1418,6 +1428,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     if ((rc = series_open(&db->series, db->dirfd, "SERIES", ro, db->opt.fsync)) != 0 ||
         (rc = series_open(&db->states, db->dirfd, "STATES", ro, db->opt.fsync)) != 0 ||
         (rc = ret_open(db, ro)) != 0 || (rc = cls_open(db, ro)) != 0 || /* classes before the WAL replay */
+        (rc = lossy_open(db, ro)) != 0 ||
         (rc = ecdiverge_open(db)) != 0) /* R8 (D8): a DIVERGED volume is refused from its first request on */
         goto fail;
     if (!ro) {
@@ -1761,6 +1772,7 @@ int eng_close(eng *db)
         ret_close(db);
     if (db->cls_fd != -2)
         cls_close(db);
+    lossy_close(db);
     ppos_close(db);
     ecgcmk_close(db);
     while (db->cc_free) {
@@ -1805,6 +1817,10 @@ int eng_close(eng *db)
     db->p2_grp = NULL;
     pthread_mutex_destroy(&db->feed_lock);
     pthread_cond_destroy(&db->feed_cv);
+    pthread_mutex_destroy(&db->meta_lock);
+    pthread_mutex_destroy(&db->lossy_lock);
+    pthread_rwlock_destroy(&db->lossy_rw);
+    pthread_cond_destroy(&db->lossy_cv);
     pthread_cond_destroy(&db->wal_cv);
     pthread_cond_destroy(&db->merge_cv);
     pthread_cond_destroy(&db->merged_cv);
@@ -1920,20 +1936,29 @@ int eng_failed_msg(eng *db, char *msg, size_t len)
 /* A failed dictionary append may leave a torn record, which ends the file for
  * the next open: nothing may be appended after it. After a failure, existing
  * names are still found. */
-static int dict_get(eng *db, series_dict *d, const char *what, const char *name, bool create, int type, uint8_t flags,
-                    uint32_t *id)
+static int dict_get_hook(eng *db, series_dict *d, const char *what, const char *name, bool create, int type,
+                         uint8_t flags, uint32_t *id, bool *created, int (*pre_sync)(void *ctx, uint32_t id),
+                         void *pre_ctx)
 {
+    if (created)
+        *created = false;
     if (create && eng_check(db)) {
         int rc = series_get_ex(d, name, false, type, flags, id);
         return rc == TSDB_ERR_NOTFOUND ? TSDB_ERR_IO : rc;
     }
     errno = 0;
-    int rc = series_get_ex(d, name, create, type, flags, id);
+    int rc = series_get_ex_hook(d, name, create, type, flags, id, created, pre_sync, pre_ctx);
     /* errno 0: refused because an earlier append failed. That creator fails the engine with the real cause; this
      * one knows none, and the first eng_fail names the failure. */
     if (rc == TSDB_ERR_IO && create && !db->opt.read_only && errno != 0)
         eng_fail(db, what, errno);
     return rc;
+}
+
+static int dict_get(eng *db, series_dict *d, const char *what, const char *name, bool create, int type, uint8_t flags,
+                    uint32_t *id)
+{
+    return dict_get_hook(db, d, what, name, create, type, flags, id, NULL, NULL, NULL);
 }
 
 /* A replica makes names only as its log says (replica.c): the entry with this id is the next one of the dictionary, or
@@ -1979,8 +2004,11 @@ int eng_state_apply(eng *db, const char *name, size_t len, uint32_t id)
     return dict_apply(db, &db->states, "append to the state dictionary", name, len, 0, 0, true, id);
 }
 
-int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *id)
+int eng_series_ex_hook(eng *db, const char *name, int type, uint8_t flags, uint32_t *id, bool *created,
+                       int (*pre_sync)(void *ctx, uint32_t id), void *pre_ctx)
 {
+    if (created)
+        *created = false;
     if (!type_valid(type) || !series_flags_valid(type, flags))
         return TSDB_ERR_INVALID;
     if (db->rp) { /* names are made by the leader's SERIES records */
@@ -1990,7 +2018,13 @@ int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *
                    ? TSDB_ERR_INVALID
                    : rc;
     }
-    return dict_get(db, &db->series, "append to the series dictionary", name, true, type, flags, id);
+    return dict_get_hook(db, &db->series, "append to the series dictionary", name, true, type, flags, id, created,
+                         pre_sync, pre_ctx);
+}
+
+int eng_series_ex(eng *db, const char *name, int type, uint8_t flags, uint32_t *id)
+{
+    return eng_series_ex_hook(db, name, type, flags, id, NULL, NULL, NULL);
 }
 
 int eng_series(eng *db, const char *name, int type, uint32_t *id) { return eng_series_ex(db, name, type, 0, id); }
@@ -2035,8 +2069,9 @@ const char *eng_state_name(eng *db, uint32_t code)
  * parts directly. A non-empty memtable is flushed first, so its rows get
  * older block numbers than the new part and "last write wins" holds. */
 static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v,
-                            size_t n, int ucls, uint64_t gen)
+                            size_t n, int ucls, uint64_t gen, uint32_t write_flags)
 {
+    bool do_quant = !(write_flags & TSDB_WRITE_EXACT);
     bool has_idemp = cur_write_idemp && cur_write_idemp->seq && db->sess;
     bool col_fits = !has_idemp || !db->wal_enabled ||
                     (n < atomic_load_explicit(&wal_rec_max_rows, memory_order_relaxed) &&
@@ -2058,10 +2093,10 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
             unreachable |= ts[i] == TS_UNREACHABLE;
         if (unreachable)
             return TSDB_ERR_INVALID;
-        return mem_insert(db, series, cs, ts, v, type_width(type), n, type);
+        return mem_insert_ex(db, series, cs, ts, v, type_width(type), n, type, write_flags);
     }
     if (eng_jr(db) && ucls != -2 && !db->test_precommit && !db->test_midplace)
-        return insert_rows_leader_parallel(db, type, series, cs, ts, v, n, ucls, gen);
+        return insert_rows_leader_parallel_ex(db, type, series, cs, ts, v, n, ucls, gen, do_quant);
     /* small writes to these keys wait from here until the parts are published (lw_fence) */
     lw_fence f;
     int rc;
@@ -2078,11 +2113,11 @@ static int write_rows_inner(eng *db, int type, const uint32_t *series, uint32_t 
         lw_leave(db, &f);
         return rc;
     }
-    return insert_rows(db, type, series, cs, ts, v, n, 0, NULL, true, ucls, &gen, &f);
+    return insert_rows_ex(db, type, series, cs, ts, v, n, 0, NULL, true, ucls, &gen, &f, do_quant);
 }
 
 static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v,
-                      size_t n, int ucls, uint64_t gen)
+                      size_t n, int ucls, uint64_t gen, uint32_t write_flags)
 {
     int rc = eng_check(db);
     if (rc || n == 0)
@@ -2096,7 +2131,7 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
             return 0;
         }
     }
-    rc = write_rows_inner(db, type, series, cs, ts, v, n, ucls, gen);
+    rc = write_rows_inner(db, type, series, cs, ts, v, n, ucls, gen, write_flags);
     if (idemp) {
         if (rc == 0)
             sess_tab_record(db->sess, idemp->session, idemp->seq);
@@ -2105,10 +2140,13 @@ static int write_rows(eng *db, int type, const uint32_t *series, uint32_t cs, co
     return rc;
 }
 
-int eng_insert(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *values, size_t n)
+int eng_insert_ex(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *values, size_t n,
+                  uint32_t write_flags)
 {
     if (db->opt.read_only || db->rp)
         return TSDB_ERR_READONLY;
+    if ((write_flags & ~(uint32_t)TSDB_WRITE_EXACT) != 0)
+        return TSDB_ERR_INVALID;
     if (n && (!series || !ts || !values))
         return TSDB_ERR_INVALID;
     int ucls = -1;
@@ -2116,20 +2154,33 @@ int eng_insert(eng *db, int type, const uint32_t *series, const int64_t *ts, con
     if (n && !series_check(&db->series, series, 0, n, type, atomic_load_explicit(&db->cls_tab, memory_order_acquire),
                            &ucls))
         return TSDB_ERR_INVALID;
-    return write_rows(db, type, series, 0, ts, values, n, ucls, gen);
+    return write_rows(db, type, series, 0, ts, values, n, ucls, gen, write_flags);
 }
 
-int eng_insert_series(eng *db, int type, uint32_t series, const int64_t *ts, const void *values, size_t n)
+int eng_insert(eng *db, int type, const uint32_t *series, const int64_t *ts, const void *values, size_t n)
+{
+    return eng_insert_ex(db, type, series, ts, values, n, 0);
+}
+
+int eng_insert_series_ex(eng *db, int type, uint32_t series, const int64_t *ts, const void *values, size_t n,
+                         uint32_t write_flags)
 {
     if (db->opt.read_only || db->rp)
         return TSDB_ERR_READONLY;
+    if ((write_flags & ~(uint32_t)TSDB_WRITE_EXACT) != 0)
+        return TSDB_ERR_INVALID;
     int ucls = -1;
     uint64_t gen = cls_gen_now(db);
     if (!series_check(&db->series, NULL, series, 0, type, atomic_load_explicit(&db->cls_tab, memory_order_acquire),
                       &ucls) ||
         (n && (!ts || !values)))
         return TSDB_ERR_INVALID;
-    return write_rows(db, type, NULL, series, ts, values, n, ucls, gen);
+    return write_rows(db, type, NULL, series, ts, values, n, ucls, gen, write_flags);
+}
+
+int eng_insert_series(eng *db, int type, uint32_t series, const int64_t *ts, const void *values, size_t n)
+{
+    return eng_insert_series_ex(db, type, series, ts, values, n, 0);
 }
 
 int eng_commit(eng *db)

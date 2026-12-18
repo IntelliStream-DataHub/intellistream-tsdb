@@ -2420,8 +2420,8 @@ static void mt_note_fresh(eng *db, memtable *m, uint32_t nids0)
     }
 }
 
-int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t w, size_t n,
-               int type)
+int mem_insert_ex(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t w, size_t n,
+                  int type, uint32_t write_flags)
 {
     /* Backpressure when the flusher falls behind: before the append, never after. A flush that fails (no memory,
      * no space for its tmp part) then refuses a write that is not in the WAL and not in the memtable, a definite
@@ -2454,9 +2454,31 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
             return prc;
         pin_reserved = true;
     }
+    bool check_lossy = !(write_flags & TSDB_WRITE_EXACT) && lossy_batch_active(db, type, series, cs, n);
+    uint64_t qv_stack[64];
+    void *qv_buf = NULL;
+    void *qv = NULL;
+    const void *v_use = v;
+    uint64_t lgen = 0;
+    if (check_lossy) {
+        size_t need = n * w;
+        if (need <= sizeof qv_stack) {
+            qv = qv_stack;
+        } else {
+            qv_buf = malloc(need);
+            if (!qv_buf) {
+                if (pin_reserved)
+                    sess_tab_pin_cancel(db->sess);
+                return TSDB_ERR_NOMEM;
+            }
+            qv = qv_buf;
+        }
+    }
     pthread_mutex_lock(&db->buf_lock);
+    bool buf_held = true;
     if (db->active->rows >= 2 * db->opt.buffer_rows) {
         pthread_mutex_unlock(&db->buf_lock);
+        buf_held = false;
         int frc = eng_abandoned(); /* a parked request starts no flush on a stuck volume */
         if (frc == 0) {
             gate_hook = true; /* this thread may be a server's: its wait in the flush gate is reported */
@@ -2466,51 +2488,76 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
         if (frc) {
             if (pin_reserved)
                 sess_tab_pin_cancel(db->sess);
+            free(qv_buf);
             return frc;
         }
-        if (want_col) {
-            pre_len = wal_col_encode(db, series, cs, ts, v, w, n, idemp, &eslot, &pre_rec, &pre_owned);
-            if (idemp != NULL && pre_len == 0) {
-                if (pin_reserved)
-                    sess_tab_pin_cancel(db->sess);
-                return TSDB_ERR_NOMEM;
-            }
-        }
-        pthread_mutex_lock(&db->buf_lock);
-    } else if (want_col) {
-        /* Encode large or idempotent WAL batches into a WAL_KIND_COL record OUTSIDE buf_lock. */
-        pthread_mutex_unlock(&db->buf_lock);
-        pre_len = wal_col_encode(db, series, cs, ts, v, w, n, idemp, &eslot, &pre_rec, &pre_owned);
-        if (idemp != NULL && pre_len == 0) {
-            if (pin_reserved)
-                sess_tab_pin_cancel(db->sess);
-            return TSDB_ERR_NOMEM;
-        }
-        pthread_mutex_lock(&db->buf_lock);
     }
     /* after the large write's publish this batch is the newer one, and wins as a memtable row (lw_fence) */
     bool announced = false;
     void (*hook)(void *, int) = NULL; /* the hook this wait counts with, from its first +1 to its -1 */
     void *hook_ctx = NULL;
-    for (lw_fence *f; db->lw_head && (f = lw_overlaps(db, series, cs, ts, n)) != NULL;) {
-        if (!announced)
-            hook = db->wait_fn, hook_ctx = db->wait_ctx;
-        if (hook && (!announced || !f->held)) {
-            /* This thread is held, and so, for the server, is the large write's: it frees its thread only after
-             * its publish, however long the write takes. Counted once per large write, given back by its
-             * lw_leave to the same hook. Not under buf_lock: tsdbd may start a thread. */
-            int d = !announced + !f->held;
-            if (!f->held)
-                f->held = true, f->hold_fn = hook, f->hold_ctx = hook_ctx;
-            announced = true;
-            pthread_mutex_unlock(&db->buf_lock);
-            for (int k = 0; k < d; k++)
-                hook(hook_ctx, 1);
-            pthread_mutex_lock(&db->buf_lock);
-            continue; /* f may have left meanwhile */
+    for (;;) {
+        if (check_lossy || want_col) {
+            if (buf_held) {
+                pthread_mutex_unlock(&db->buf_lock);
+                buf_held = false;
+            }
+            if (check_lossy) {
+                lgen = lossy_gen_now(db);
+                lossy_quantize_batch(db, type, series, cs, ts, v, qv, n);
+                v_use = qv;
+            }
+            if (want_col) {
+                pre_len = wal_col_encode(db, series, cs, ts, v_use, w, n, idemp, &eslot, &pre_rec, &pre_owned);
+                if (idemp != NULL && pre_len == 0) {
+                    if (pin_reserved)
+                        sess_tab_pin_cancel(db->sess);
+                    if (announced)
+                        hook(hook_ctx, -1);
+                    free(qv_buf);
+                    return TSDB_ERR_NOMEM;
+                }
+            }
         }
-        pthread_cond_wait(&f->cv, &db->buf_lock);
-        db->lw_wakeups++;
+        if (!buf_held) {
+            pthread_mutex_lock(&db->buf_lock);
+            buf_held = true;
+        }
+        for (lw_fence *f; db->lw_head && (f = lw_overlaps(db, series, cs, ts, n)) != NULL;) {
+            if (!announced)
+                hook = db->wait_fn, hook_ctx = db->wait_ctx;
+            if (hook && (!announced || !f->held)) {
+                /* This thread is held, and so, for the server, is the large write's: it frees its thread only after
+                 * its publish, however long the write takes. Counted once per large write, given back by its
+                 * lw_leave to the same hook. Not under buf_lock: tsdbd may start a thread. */
+                int d = !announced + !f->held;
+                if (!f->held)
+                    f->held = true, f->hold_fn = hook, f->hold_ctx = hook_ctx;
+                announced = true;
+                pthread_mutex_unlock(&db->buf_lock);
+                for (int k = 0; k < d; k++)
+                    hook(hook_ctx, 1);
+                pthread_mutex_lock(&db->buf_lock);
+                continue; /* f may have left meanwhile */
+            }
+            pthread_cond_wait(&f->cv, &db->buf_lock);
+            db->lw_wakeups++;
+        }
+        if (check_lossy && !lossy_small_check_locked(db, lgen, series, cs, n)) {
+            pthread_mutex_unlock(&db->buf_lock);
+            buf_held = false;
+            if (eslot) {
+                wal_enc_release(eslot);
+                eslot = NULL;
+            } else if (pre_owned) {
+                free(pre_rec);
+            }
+            pre_rec = NULL;
+            pre_owned = false;
+            pre_len = 0;
+            continue;
+        }
+        break;
     }
     /* A failure while this write waited (the large write's own publish, say) must refuse it: in async WAL mode
      * nothing after this point checks, and the write would be acknowledged by a failed engine. */
@@ -2534,7 +2581,7 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
     uint64_t fno0 = 0;
     if (rc == 0 && db->wal_enabled) {
         rc = pre_len ? wal_buffer_pre(db, pre_rec, pre_len, n, &fno0)
-                     : wal_buffer(db, series, cs, ts, v, w, n, &fno0); /* can fail without side effects */
+                     : wal_buffer(db, series, cs, ts, v_use, w, n, &fno0); /* can fail without side effects */
         counted = rc == 0;
         if (rc && series)
             mt_unreserve(db->active, series, n); /* no mt_add clears the counts */
@@ -2542,7 +2589,7 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
     uint64_t app = atomic_load_explicit(&db->wal_appended, memory_order_relaxed);
     if (rc == 0) {
         const uint64_t f0 = db->wal_enabled ? fno0 : app + 1;
-        rc = mt_add(db->active, series, cs, ts, v, w, n, f0, type);
+        rc = mt_add(db->active, series, cs, ts, v_use, w, n, f0, type);
         if (rc == 0)
             eng_ppos_rows(db, db->active, PPOS_SITE_INSERT, ts, n, f0, NULL);
         if (rc && db->wal_enabled)
@@ -2576,6 +2623,7 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
     if (rows >= db->opt.buffer_rows)
         pthread_cond_signal(&db->flush_cv);
     pthread_mutex_unlock(&db->buf_lock);
+    free(qv_buf);
     if (eslot)
         wal_enc_release(eslot);
     else if (pre_owned)
@@ -2603,6 +2651,12 @@ int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, 
             sess_tab_unpin(db->sess, lsn);
     }
     return rc; /* an applied write is a success: the flush that backpressure wants comes before the next write */
+}
+
+int mem_insert(eng *db, const uint32_t *series, uint32_t cs, const int64_t *ts, const void *v, size_t w, size_t n,
+               int type)
+{
+    return mem_insert_ex(db, series, cs, ts, v, w, n, type, 0);
 }
 
 int (*eng_test_retire_fail)(const char *name); /* test hook: errno to fail the unlink or rename of a segment, or 0 */
@@ -2941,11 +2995,12 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
         if (eng_jr(db) && db->wal_enabled && eng_test_mutant != MUT_LEADER_FLUSH_UNCOMMITTED &&
             (rc = eng_leader_wait(db, m->fno_end - 1, gate_hook && eng_test_mutant != MUT_LEADER_GATE_NOHOOK)) != 0)
             break;
-        cls_freeze(db); /* one history from placing its rows until they are listed (classes.c) */
+        bool held = cls_freeze(db); /* one history from placing its rows until they are listed (classes.c) */
         if (db->ppos) /* the parts' positions from m's map (src/ppos.h), through parts_commit's ppos_record */
             ppos_flush_begin(db, m);
         rc = mt_write(db, m, &pl);
-        struct cls_wtail *wt = rc == 0 && db->cls_on ? cls_wal_tail_new(m) : NULL;
+        bool keep_wt = db->cls_on || atomic_load_explicit(&db->has_lossy, memory_order_relaxed);
+        struct cls_wtail *wt = rc == 0 && keep_wt ? cls_wal_tail_new(m) : NULL;
         if (rc == 0) {
             pthread_mutex_lock(&db->publish_lock); /* numbered, named and listed in one step */
             db_pub_begin(db, pl.p, pl.n);
@@ -2960,7 +3015,7 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
         if (db->ppos)
             ppos_flush_end(db, m);
         if (rc) {
-            cls_thaw(db);
+            cls_thaw(db, held);
             free(wt);
             parts_discard(db, pl.p, pl.n);
             free(pl.p);
@@ -2977,14 +3032,14 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
         db->nflushing--;
         db->wal_flushed = MAX(db->wal_flushed, m->wal_seq); /* flushes go in segment order */
         struct cls_wtail *wdead = NULL;
-        if (db->cls_on)
+        if (keep_wt)
             cls_wal_tail_locked(db, wt, m->wal_seq, m->fno_end, m->max_ts, &wdead);
         pthread_cond_signal(&db->merge_cv);
         pthread_mutex_unlock(&db->lock);
         lt_end(db, &lsec);
         pthread_mutex_unlock(&db->publish_lock);
-        cls_thaw(db);
-        if (db->cls_on) /* past the cap, the oldest entries fold, built outside db->lock (classes.c) */
+        cls_thaw(db, held);
+        if (keep_wt) /* past the cap, the oldest entries fold, built outside db->lock (classes.c) */
             cls_wal_tail_fold(db, wdead);
         int mrc = manifest_publish(db); /* fails the engine on error */
         free(pl.p);
