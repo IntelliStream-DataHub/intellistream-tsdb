@@ -1,11 +1,17 @@
 # Lossy compression in tsdb: a plan
 
-Status: **Plan, not implemented.** Written 2026-12-16 against main `e9ba6e7b` (VERSION 0.12.1, `FORMAT_VERSION` 11,
+Status: **In progress (L0 measured & committed in `282c68a4`; Option B approved — implementing L1+).** Written 2026-12-16 against main `e9ba6e7b` (VERSION 0.12.1, `FORMAT_VERSION` 11,
 protocol 16), reviewed in 30 rounds and **condensed after round 22 to the level a design is judged at** (appendix A).
 Every claim about existing code cites `file:line` at main `2255a4d3`, and is kept only where it drives a decision;
 every number comes from a measured table in the repository (cited) or is marked **estimate, to be measured**. Safety
 rules are **invariants** (what must hold, why, and the test or planted bug that proves it); how to build each one is
 left to its track. Traps the reviews found are rules in section 13.
+
+**Owner update (2026-12-18, post-L0):** All recommended defaults D1–D19 accepted, with **Option B** selected for D2:
+in addition to power-of-10/2 and mantissa modes, add **`TSDB_LOSSY_BOUND`** (an arbitrary error bound `±e > 0`)
+backed by leader-side adaptive `arb-q` / integer-slope PLA smoothing before the WAL and a **100% lossless**
+on-disk block codec **`BLK_QUANT_STEP`** (block kind 21, bumping `FORMAT_VERSION` from 11 to 12). Every newly
+created series remains **lossless by default** (`TSDB_LOSSY_NONE`); lossy compression is strictly opt-in.
 
 Sibling plan: `design-site-replication.md` (same directory). Section 12 is the interface to its section 11, its
 section 5.16 and its decision D11.
@@ -211,6 +217,29 @@ A series has one setting at a time, and a history of settings over time (5.6).
    from zero low bits is **to be measured**: byte split + zstd and Gorilla/XOR should, `BLK_DELTA_BP` will not without
    a trailing-zero flag (5.11). Expected to save far less than an absolute step of the same visual accuracy (psi with
    12 kept bits: **estimate 12-16 bits** against 2-3 for a 0.01-psi step).
+3. **Arbitrary error bound `±e` (`TSDB_LOSSY_BOUND`, Option B — `FORMAT_VERSION` 12)**: any finite positive error bound
+   `e > 0` (`tsdb_lossy.band`). Measured after L0 (`bench/lossy/README.md` and `AUTO-LOSSY` prototype): power-of-10
+   steps waste up to 5× (2.3 bits/val) when the target error is not a power of 10, and 1st-order delta quantization
+   leaves 2×–10× on the table on smooth curves and ramps.
+   - **Pre-WAL leader approximation (Q1 unchanged)**: for each series' contiguous values in a write batch, the leader
+     runs an adaptive smoother once before the WAL:
+     - **Integer-slope PLA (`int-PLA`)** on fine sub-grid `qgrid = e / sub` (`sub` in `{64, 16, 4}`, power of 2 chosen
+       so every value stays well inside float32/float64 integer exactness limits): partitions the chunk into maximal
+       segments `v̂[a + j] = (k0 + j * m) * qgrid` with exact integer slope `m` and strict `|v̂[i] - v[i]| <= e` on
+       every row. Used when batch length >= 8 and average segment length >= 3 (smooth curves/ramps: 0.04–1.0 bits/val).
+     - **Pointwise arbitrary-step quantization (`arb-q`)** on `step = 2 * e`: `k = llrint(v / step)`,
+       `v̂ = k * step` (float32: `(float)((double)k * step)`), strict `|v̂ - v| <= e` (values outside `|k|` limits or
+       violating `e` stored as written; NaN/Inf untouched; zero -> `+0.0`). Used for small batches (< 8 rows per
+       series) and noisy/oscillating chunks (1.5–5.6 bits/val).
+   - **Lossless on-disk codec `BLK_QUANT_STEP` (block kind 21, `FORMAT_VERSION` 12)**: stores `f64 step`, `u8 submode`,
+     exception list, and ZSTD-wrapped integer stream, **checking bitwise equality** `(double)k * step == v` (float64)
+     or `(float)((double)k * step) == v` (float32) on every value (non-matching values stored as raw exceptions).
+     Submodes: `0` (delta-1 for `arb-q`), `1` (constant-slope RLE `(len, dk0, m)` for `int-PLA`), `2` (lossless
+     hierarchical integer interpolation `SZ3-int` over `k`). Because `BLK_QUANT_STEP` is **100% lossless on its input**
+     and integer-slope runs `k[a + j] = k0 + j * m` survive arbitrary granule-boundary shifts bit-for-bit, **flushes
+     and merges never double-round**, every replica stays **bit-identical** (`replicas_equal`, `MK_DIGEST`), granule
+     statistics match decoded rows exactly, and `AUTO` only selects `BLK_QUANT_STEP` when it beats every existing
+     lossless codec (using an optional `codec_ctx.lossy_hint_e` hint: 0.0 on lossless series, zero cost on lossless).
 
 Not offered: "significant decimal digits" (the scale would change with the value's size inside one block, which the
 codecs cannot use); integer types in v1 (`BLK_INT_FOR` has no common-factor division, so rounding an int64 to a
@@ -277,12 +306,12 @@ not a raw sum of a steady signal.**
 
 ```c
 typedef struct tsdb_lossy {
-    uint8_t mode;       /* TSDB_LOSSY_NONE, _STEP10, _STEP2, _MANTISSA; _DEADBAND, _SWINGDOOR (declared only, 6.4) */
-    int8_t  exp;        /* STEP10: step = 10^-exp; STEP2: step = 2^-exp; MANTISSA: bits kept */
+    uint8_t mode;       /* TSDB_LOSSY_NONE, _STEP10, _STEP2, _MANTISSA, _BOUND; _DEADBAND, _SWINGDOOR (phase E) */
+    int8_t  exp;        /* STEP10: step = 10^-exp; STEP2: step = 2^-exp; MANTISSA: bits kept; BOUND: 0 */
     uint8_t from;       /* TSDB_LOSSY_FROM_TS (use from_ts), _FROM_NOW (the leader's clock), _FROM_ALL */
     uint8_t pad; uint32_t pad2;
     int64_t from_ts;    /* with TSDB_LOSSY_FROM_TS: in force for rows with ts >= from_ts (0 is an ordinary time) */
-    double  band;       /* DEADBAND, SWINGDOOR (phase E): the declared error band e; 0 in every other mode */
+    double  band;       /* BOUND: error bound e > 0; DEADBAND/SWINGDOOR (phase E): declared band e; 0 otherwise */
     int64_t max_gap_ms; /* DEADBAND, SWINGDOOR (phase E): the forced-write interval; 0 in every other mode */
 } tsdb_lossy;
 int tsdb_series_set_lossy(tsdb *db, tsdb_sid id, const tsdb_lossy *l);
@@ -1458,10 +1487,10 @@ invariant or mutant that guards it is named.
 
 | # | question or assumption | check in |
 |---|---|---|
-| O1 | How much quantization saves on real and synthetic data (every **estimate** of sections 1, 4, 5.1) | L0 |
-| O2 | How often a dividing step misses its scale because of the probe gate; whether L1 must change the probe | L0, L1 |
-| O3 | Summary entry size (50-90 bytes estimated) and the break-even interval | L0, D0 |
-| O4 | WAL and peer bytes per row with rounded values | L0, site plan M0 |
+| O1 | How much quantization saves on real and synthetic data (every **estimate** of sections 1, 4, 5.1) | **Measured in L0** (`bench/lossy/README.md`) |
+| O2 | How often a dividing step misses its scale because of the probe gate; whether L1 must change the probe | **Measured in L0** (`bench/lossy/README.md` §3: 0 misses on normal walks; 15/16 f64 `walk(>2^31 u1)` and 8 f32 `2^8..2^10` gate misses) |
+| O3 | Summary entry size (50-90 bytes estimated) and the break-even interval | **Measured in L0** (`bench/lossy/README.md` §4: 22-39 B single f32, 49-52 B mixed f32, 72 B mixed f64; break-even 42-62 rows lossless, 87-128 quantized) |
+| O4 | WAL and peer bytes per row with rounded values | **Measured in L0** (`bench/lossy/README.md` §5: WAL -18% f32 / -24.3% f64 at batch 1000; cluster `replicas=3` peer -18.9%, disk -26.1%) |
 | O5 | One glob match per series and rule at open, and a rule's check of existing names, at 10^8 series | L2 |
 | O6 | Whether the replication driver needs a case for `MK_LOSSY` beside `MK_CLASS` (`server/repld.c:942`) | L2 |
 | O7 | That no cluster volume holds a v8 part (so `v8_parts_account` never rewrites META there today) | L2 |
@@ -1471,7 +1500,7 @@ invariant or mutant that guards it is named.
 | O11 | The exhaustive float32 test runs in under a minute multithreaded | L1 |
 | O12 | Site plan Q10: a site's finer entry below central rows stamped past the change's now (a future-boundary drop, a site delete before the change whose frame central has not applied yet (X1, W15), a held delete with a fast clock, RS-7's rows kept past a site restore, whose floors only central knows: section 12) | site plan, owner |
 | O13 | The class switch's search reads part indexes unguarded today; L3's guard fixes it, until then it is the owner's | L3, owner |
-| O14 | Which `FORMAT_VERSION` phase D takes (12 is the next free number today; other planned work may take it first) | D0 |
+| O14 | Which `FORMAT_VERSION` phase D takes (12 is taken by Option B `BLK_QUANT_STEP`; 13 is next free) | D0 |
 | O15 | Whether readers of the change feed other than the site shipper will ever need to say a row's bound (X1: today only the shipper does) | owner |
 | O16 | How a restored site gets central's histories for SR3's way back when no path leads from central to it (a diode). See site plan Q11 (recommended: a file per site written by the central operator with `tsdb site status`, recorded at the site with `feed new-id` before it writes or ships) | site plan Q11, owner |
 | O17 | Whether L2's pin (C1) also closes the same window for SERIES, STATE and RETENTION (a leader's record written after its commit while a flush marks the segment applied), or a task of its own does; found in round 28, not checked by a test yet | L2, owner |
