@@ -3,13 +3,15 @@
  * Float32 codec comparison: size and speed per 8192-value granule, the unit
  * tsdb stores. Every result is checked to round-trip bit for bit.
  *
- *   codec-bench                 the synthetic sensor streams of datasets.h
- *   codec-bench --file F        F holds raw float32 values (little-endian), one series in time order;
+ *   codec-bench [--quantize STEP | --mantissa M] [--merge]
+ *   codec-bench --file F [--quantize STEP | --mantissa M] [--merge]
+ *                               F holds raw float32 values (little-endian), one series in time order;
  *                               prints one line per setting (codec alone, + ZSTD(1)): codec=bits per value
  */
 #include "../src/internal.h"
 #include "common.h"
 #include "datasets.h"
+#include "quant_ref.h"
 
 #include <math.h>
 
@@ -128,6 +130,8 @@ static const codec codecs[] = {
 typedef struct result {
     double bits;      /* per value; NAN if not applicable */
     double enc_mvs, dec_mvs;
+    int top_kind;
+    uint64_t dec_exc;
 } result;
 
 static result run(const codec *c, const float *v, int zlevel, ZSTD_CCtx *cc, ZSTD_DCtx *dc)
@@ -139,10 +143,12 @@ static result run(const codec *c, const float *v, int zlevel, ZSTD_CCtx *cc, ZST
     size_t cap = MAX(MAX(block_bound(GR), decimal_bp_bound(GR)), MAX(alp_bound(GR), alprd_bound(GR))) + 64;
     cap = MAX(cap, delta_bp32_bound(GR) + 64);
     uint8_t *inner = calloc(1, cap + BLK_SLACK), *z = calloc(1, ZSTD_compressBound(cap) + BLK_SLACK);
+    uint8_t *inspect_tmp = self_zstd ? calloc(1, cap + BLK_SLACK) : NULL;
     uint8_t **blocks = calloc(NGR, sizeof *blocks);
     size_t *blen = calloc(NGR, sizeof *blen), *ilen = calloc(NGR, sizeof *ilen);
     float *out = malloc(GR * sizeof *out);
-    result r = {0, 0, 0};
+    result r = {0, 0, 0, 0, 0};
+    size_t kinds[BLK_KIND_MASK + 1] = {0};
     size_t total = 0;
     double t0 = now_s();
     for (size_t g = 0; g < NGR; g++) {
@@ -166,6 +172,19 @@ static result run(const codec *c, const float *v, int zlevel, ZSTD_CCtx *cc, ZST
         total += blen[g];
     }
     double te = now_s() - t0;
+    if (self_zstd) {
+        for (size_t g = 0; g < NGR; g++) {
+            qr_blk_info bi = qr_inspect_block(auto_cc->dctx, blocks[g], blen[g], inspect_tmp, cap);
+            kinds[bi.kind]++;
+            if (bi.is_decimal)
+                r.dec_exc += bi.nexc;
+        }
+        int top = 0;
+        for (int k = 0; k <= BLK_KIND_MASK; k++)
+            if (kinds[k] > kinds[top])
+                top = k;
+        r.top_kind = top;
+    }
     /* decode several rounds for stable timing */
     int rounds = 5;
     t0 = now_s();
@@ -197,56 +216,134 @@ out:
     free(blen);
     free(ilen);
     free(inner);
+    free(inspect_tmp);
     free(z);
     free(out);
     return r;
 }
 
+static void fail_if_check_bad(const char *label, qr_check_stats st)
+{
+    if (st.bound_violations || st.idemp_violations || st.negzero_violations || st.special_violations ||
+        st.scale_exceptions) {
+        fprintf(stderr,
+                "QUANT CHECK FAILED (%s): bound=%zu idemp=%zu negzero=%zu special=%zu scale_exc=%zu\n",
+                label, st.bound_violations, st.idemp_violations, st.negzero_violations, st.special_violations,
+                st.scale_exceptions);
+        exit(1);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    if (argc == 3 && !strcmp(argv[1], "--file")) { /* raw little-endian float32 values: one line of bits/value */
-        FILE *f = fopen(argv[2], "rb");
+    const char *file = NULL;
+    const char *q_arg = NULL, *m_arg = NULL;
+    int effort = CODEC_FAST;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--file") && i + 1 < argc) {
+            file = argv[++i];
+        } else if (!strcmp(argv[i], "--quantize") && i + 1 < argc) {
+            q_arg = argv[++i];
+        } else if (!strcmp(argv[i], "--mantissa") && i + 1 < argc) {
+            m_arg = argv[++i];
+        } else if (!strcmp(argv[i], "--merge")) {
+            effort = CODEC_MERGE;
+        } else {
+            fprintf(stderr, "usage: codec-bench [--file FLOAT32_FILE] [--quantize STEP | --mantissa M] [--merge]\n");
+            return 2;
+        }
+    }
+    if (q_arg && m_arg) {
+        fprintf(stderr, "codec-bench: --quantize and --mantissa are mutually exclusive\n");
+        return 2;
+    }
+    qr_spec qspec = {QR_NONE, 0};
+    if (q_arg && !qr_parse_step(q_arg, TSDB_FLOAT32, &qspec)) {
+        fprintf(stderr, "codec-bench: invalid float32 step '%s'\n", q_arg);
+        return 2;
+    }
+    if (m_arg && !qr_parse_mantissa(m_arg, TSDB_FLOAT32, &qspec)) {
+        fprintf(stderr, "codec-bench: invalid float32 mantissa '%s' (expected 1..22)\n", m_arg);
+        return 2;
+    }
+    if (file) { /* raw little-endian float32 values: one line of bits/value */
+        FILE *f = fopen(file, "rb");
         if (!f || fseek(f, 0, SEEK_END) || (N = (size_t)ftell(f) / 4) == 0) {
-            fprintf(stderr, "%s: cannot read, or empty\n", argv[2]);
+            fprintf(stderr, "%s: cannot read, or empty\n", file);
             return 1;
         }
         rewind(f);
         NGR = (N + GR - 1) / GR;
         float *fv = malloc(N * 4);
         if (!fv || fread(fv, 4, N, f) != N) {
-            fprintf(stderr, "%s: short read\n", argv[2]);
+            fprintf(stderr, "%s: short read\n", file);
             return 1;
         }
         fclose(f);
+        float *qv = fv;
+        qr_check_stats qst = {0};
+        if (qspec.mode != QR_NONE) {
+            qv = malloc(N * 4);
+            qr_quant_f32(fv, qv, N, qspec);
+            qst = qr_verify_f32(fv, qv, N, qspec);
+            fail_if_check_bad(file, qst);
+        }
         ZSTD_CCtx *zc = ZSTD_createCCtx();
         ZSTD_DCtx *zd = ZSTD_createDCtx();
         auto_cc = codec_new();
+        auto_cc->effort = effort;
+        result auto_z1 = {0};
         for (int z = 0; z < 2; z++) {
-            const char *base = strrchr(argv[2], '/');
-            printf("%s zstd=%d", base ? base + 1 : argv[2], z);
-            for (size_t c = 0; c < NC; c++)
-                printf(" %s=%.3f", codecs[c].name, run(&codecs[c], fv, z, zc, zd).bits);
+            const char *base = strrchr(file, '/');
+            printf("%s zstd=%d", base ? base + 1 : file, z);
+            for (size_t c = 0; c < NC; c++) {
+                result r = run(&codecs[c], qv, z, zc, zd);
+                printf(" %s=%.3f", codecs[c].name, r.bits);
+                if (z == 1 && codecs[c].enc == auto_e)
+                    auto_z1 = r;
+            }
             printf("\n");
         }
+        if (qspec.mode != QR_NONE) {
+            char sbuf[64];
+            const char *base = strrchr(file, '/');
+            printf("lossy %s spec=%s auto=%.3f codec=%s dec_exc=%" PRIu64 " scale_exc=%zu max_err=%.6g max_rel=%.6g\n",
+                   base ? base + 1 : file, qr_fmt(qspec, sbuf), auto_z1.bits, qr_kind_name(auto_z1.top_kind),
+                   auto_z1.dec_exc, qst.scale_exceptions, qst.max_abs_err, qst.max_rel_err);
+            free(qv);
+        }
+        codec_free(auto_cc);
+        ZSTD_freeCCtx(zc);
+        ZSTD_freeDCtx(zd);
+        free(fv);
         return 0;
     }
-    if (argc > 1) {
-        fprintf(stderr, "usage: codec-bench [--file FLOAT32_FILE]\n");
-        return 2;
-    }
     float *v = malloc(N * sizeof *v);
+    float *qv = qspec.mode != QR_NONE ? malloc(N * sizeof *qv) : NULL;
     ZSTD_CCtx *cc = ZSTD_createCCtx();
     ZSTD_DCtx *dc = ZSTD_createDCtx();
     auto_cc = codec_new();
+    auto_cc->effort = effort;
     static result res[NDS][NC][2];
+    static qr_check_stats qstats[NDS];
     for (size_t d = 0; d < NDS; d++) {
         gen((int)d, v);
+        const float *in = v;
+        if (qspec.mode != QR_NONE) {
+            qr_quant_f32(v, qv, N, qspec);
+            qstats[d] = qr_verify_f32(v, qv, N, qspec);
+            fail_if_check_bad(ds_info[d].name, qstats[d]);
+            in = qv;
+        }
         for (size_t c = 0; c < NC; c++)
             for (int z = 0; z < 2; z++)
-                res[d][c][z] = run(&codecs[c], v, z, cc, dc);
+                res[d][c][z] = run(&codecs[c], in, z, cc, dc);
     }
     for (int z = 0; z < 2; z++) {
-        printf("\nbits per value, %s (float32 = 32 bits; granules of %d values)\n", z ? "codec + ZSTD(1)" : "codec alone", GR);
+        char sbuf[64];
+        printf("\nbits per value, %s (float32 = 32 bits; granules of %d values%s%s)\n",
+               z ? "codec + ZSTD(1)" : "codec alone", GR, qspec.mode != QR_NONE ? "; lossy " : "",
+               qspec.mode != QR_NONE ? qr_fmt(qspec, sbuf) : "");
         printf("%-24s", "dataset");
         for (size_t c = 0; c < NC; c++)
             printf("%10s", codecs[c].name);
@@ -265,6 +362,18 @@ int main(int argc, char **argv)
                     printf("%9.2f%s", b, b == best ? "*" : " ");
             }
             printf("\n");
+        }
+    }
+    if (qspec.mode != QR_NONE) {
+        char sbuf[64];
+        printf("\nlossy summary (spec=%s, auto + ZSTD(1)):\n", qr_fmt(qspec, sbuf));
+        printf("%-20s %9s %-10s %8s %10s %12s %12s\n", "dataset", "bits/val", "codec", "dec_exc", "scale_exc",
+               "max_err", "max_rel");
+        for (size_t d = 0; d < NDS; d++) {
+            result r = res[d][NC - 1][1];
+            printf("%-20s %9.3f %-10s %8" PRIu64 " %10zu %12.6g %12.6g\n", ds_info[d].name, r.bits,
+                   qr_kind_name(r.top_kind), r.dec_exc, qstats[d].scale_exceptions, qstats[d].max_abs_err,
+                   qstats[d].max_rel_err);
         }
     }
     for (int z = 0; z < 2; z++) {
@@ -293,8 +402,10 @@ int main(int argc, char **argv)
             printf("\n");
         }
     }
+    codec_free(auto_cc);
     ZSTD_freeCCtx(cc);
     ZSTD_freeDCtx(dc);
+    free(qv);
     free(v);
     return 0;
 }

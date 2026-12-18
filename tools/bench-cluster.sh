@@ -38,6 +38,7 @@ NO_BUILD=0
 PORTABLE=0
 KEEP=0
 IO=
+LOSSY=0
 JOBS=${MAKE_JOBS:-4}
 
 usage() {
@@ -57,6 +58,7 @@ Options
   --portable       measure the portable release build (make dist)
   --keep           keep scratch directory at the end (default: remove)
   --io BACKEND     event loop for nodes 0..1 (auto|uring|epoll; nodes >= 2 always use epoll per D15)
+  --lossy          export quantized sensor data (per-kind L0 steps) to measure lossy replication/storage
   -h, --help       show this help
 EOF
 }
@@ -73,6 +75,7 @@ while [ $# -gt 0 ]; do
     --portable) PORTABLE=1 ;;
     --keep) KEEP=1 ;;
     --io) IO=${2:-}; shift ;;
+    --lossy) LOSSY=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "bench-cluster.sh: unknown option $1 (see --help)" >&2; exit 2 ;;
     esac
@@ -1466,13 +1469,15 @@ machine_info
 quiet_check
 build_bins
 
-meta size_cluster_load "$SERIES series x $POINTS points = $TOTAL_ROWS rows loaded over 4 connections into volume '$VOL_NAME' ($MODE_NORM, one machine, $NNODES processes), followed by flush & optimize."
+meta size_cluster_load "$SERIES series x $POINTS points = $TOTAL_ROWS rows loaded over 4 connections into volume '$VOL_NAME' ($MODE_NORM, one machine, $NNODES processes$([ "$LOSSY" = 1 ] && echo ', lossy per-kind quantization')), followed by flush & optimize."
 meta size_cluster_queries "Random window queries (raw, agg300, agg3600, twa3600, full0) for $Q_SECONDS s each on 1 and $Q_CONNS_HI connections: warm, cold (tools/dropcache verified with mincore + fresh node cache), 1 position down, and m ($EC_M) positions down."
 meta size_cluster_rebuild "1-node failure + 'tsdb cluster node out' rebuild onto spare while 4 foreground connections query raw windows continuously; p50/p99 measured before ($FG_SECONDS s), during, and after ($FG_SECONDS s)."
 meta size_cluster_insert "Synchronous durable inserts through the cluster volume '$VOL_NAME' ($INS_SERIES series, $INS_SECONDS s per batch:conns pair: $INS_PAIRS)."
 
 DATA_FILE="$WORK/data.rowbinary"
-run_step cluster-export 1 "$B/tsdb-bench" --export "$DATA_FILE" --series "$SERIES" --points "$POINTS" || die "data export failed"
+EXPORT_ARGS=(--export "$DATA_FILE" --series "$SERIES" --points "$POINTS")
+[ "$LOSSY" = 1 ] && EXPORT_ARGS+=(--lossy)
+run_step cluster-export 1 "$B/tsdb-bench" "${EXPORT_ARGS[@]}" || die "data export failed"
 
 START=$(date +%s)
 for ((r = 1; r <= REPS; r++)); do
