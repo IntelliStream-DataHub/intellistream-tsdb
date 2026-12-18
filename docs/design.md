@@ -1525,7 +1525,7 @@ point) uses the same sum, added to `k` in 64-bit integers.
 blocks at every width and at the limits.
 
 A portable build (`make dist`, baseline x86-64-v2) compiles the codec files
-(codec.c, codec_alp.c, codec_typed.c, codec_xor.c, values.c) three times, for
+(codec.c, codec_alp.c, codec_typed.c, codec_xor.c, quant.c, values.c) per level, for
 x86-64-v2, v3 and v4 (src/levels.h), and src/cpu.c picks one set at startup;
 `TSDB_CPU=v2|v3|v4` lowers the choice. A default `make` (`-march=native`)
 compiles them once. Every level must write identical blocks, since parts

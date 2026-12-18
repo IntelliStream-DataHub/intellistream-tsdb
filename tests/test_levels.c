@@ -2399,6 +2399,118 @@ static void classes_under_modes(const char *scratch, int only)
     }
 }
 
+static void quant_levels(void)
+{
+    /* Verify quant_f32, quant_f64, and BLK_QUANT_STEP produce bit-identical bytes across every CPU level. */
+    enum { N = 4096 };
+    float *f32 = malloc(N * sizeof *f32);
+    double *f64 = malloc(N * sizeof *f64);
+    float *q32_ref = malloc(N * sizeof *q32_ref), *q32 = malloc(N * sizeof *q32);
+    double *q64_ref = malloc(N * sizeof *q64_ref), *q64 = malloc(N * sizeof *q64);
+    uint8_t *blk_ref = malloc(block_bound(N) + BLK_SLACK), *blk = malloc(block_bound(N) + BLK_SLACK);
+    uint8_t *blk32_ref = malloc(block_bound(N) + BLK_SLACK);
+    double *dec64 = malloc(N * sizeof *dec64);
+    float *dec32 = malloc(N * sizeof *dec32);
+
+    ds_state st;
+    ds_init(&st, DS_TANK_PSI, 1, 1700000000000ll);
+    for (size_t i = 0; i < N; i++) {
+        int64_t ts;
+        ds_next_f64(&st, &ts, &f64[i]);
+        if (i % 97 == 3)
+            f64[i] = -f64[i];
+        f32[i] = (float)f64[i];
+    }
+    /* Inject specials and boundary values */
+    f32[0] = -0.0f;
+    f32[1] = 0.005f;
+    f32[2] = -0.005f;
+    f32[3] = INFINITY;
+    memcpy(&f32[4], &(uint32_t){NULL_F32}, 4);
+    f64[0] = -0.0;
+    f64[1] = 0.005;
+    f64[2] = -0.005;
+    f64[3] = INFINITY;
+    memcpy(&f64[4], &(uint64_t){NULL_F64}, 8);
+
+    static const quant_cfg cfgs[] = {
+        {QUANT_STEP10, 2, 0.0},  {QUANT_STEP10, -2, 0.0}, {QUANT_STEP2, 8, 0.0},
+        {QUANT_STEP2, -4, 0.0},  {QUANT_MANTISSA, 10, 0.0},{QUANT_BOUND, 0, 3.60},
+    };
+    codec_ctx *cc = codec_new();
+    int saved = cpu_level();
+    for (size_t ci = 0; ci < sizeof cfgs / sizeof *cfgs; ci++) {
+        CHECK(cpu_set_level(CPU_BASE) == 0);
+        quant_f32(f32, q32_ref, N, &cfgs[ci]);
+        quant_f64(f64, q64_ref, N, &cfgs[ci]);
+        size_t len64_ref = 0, len32_ref = 0;
+        if (cfgs[ci].mode == QUANT_BOUND) {
+            cc->effort = CODEC_MERGE;
+            cc->lossy_hint_e = cfgs[ci].band;
+            len64_ref = block_encode_vals(cc, 3, TSDB_VALUES_AUTO, TSDB_FLOAT64, q64_ref, N, blk_ref);
+            CHECK(len64_ref > 0 && block_decode_vals(cc, TSDB_FLOAT64, blk_ref, len64_ref, N, dec64) == 0);
+            CHECK(memcmp(dec64, q64_ref, N * sizeof *dec64) == 0);
+            len32_ref = block_encode_vals(cc, 3, TSDB_VALUES_AUTO, TSDB_FLOAT32, q32_ref, N, blk32_ref);
+            CHECK(len32_ref > 0 && block_decode_vals(cc, TSDB_FLOAT32, blk32_ref, len32_ref, N, dec32) == 0);
+            CHECK(memcmp(dec32, q32_ref, N * sizeof *dec32) == 0);
+        }
+        for (int lv = CPU_BASE + 1; lv <= cpu_level_max(); lv++) {
+            if (cpu_set_level(lv) != 0)
+                continue;
+            static const int rmodes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+            for (size_t rm = 0; rm < sizeof rmodes / sizeof *rmodes; rm++) {
+                fesetround(rmodes[rm]);
+                quant_f32(f32, q32, N, &cfgs[ci]);
+                CHECK(fegetround() == rmodes[rm]);
+                quant_f64(f64, q64, N, &cfgs[ci]);
+                CHECK(fegetround() == rmodes[rm]);
+                fesetround(FE_TONEAREST);
+                if (memcmp(q32, q32_ref, N * sizeof *q32) != 0) {
+                    fprintf(stderr, "quant_f32 mode=%u exp=%d rmode=%zu differs at level %s\n", cfgs[ci].mode,
+                            cfgs[ci].exp, rm, cpu_level_name(lv));
+                    failures++;
+                }
+                if (memcmp(q64, q64_ref, N * sizeof *q64) != 0) {
+                    fprintf(stderr, "quant_f64 mode=%u exp=%d rmode=%zu differs at level %s\n", cfgs[ci].mode,
+                            cfgs[ci].exp, rm, cpu_level_name(lv));
+                    failures++;
+                }
+            }
+            if (cfgs[ci].mode == QUANT_BOUND) {
+                cc->effort = CODEC_MERGE;
+                cc->lossy_hint_e = cfgs[ci].band;
+                size_t l64 = block_encode_vals(cc, 3, TSDB_VALUES_AUTO, TSDB_FLOAT64, q64, N, blk);
+                if (l64 != len64_ref || memcmp(blk, blk_ref, l64) != 0) {
+                    fprintf(stderr, "BLK_QUANT_STEP f64 differs at level %s\n", cpu_level_name(lv));
+                    failures++;
+                }
+                CHECK(block_decode_vals(cc, TSDB_FLOAT64, blk, l64, N, dec64) == 0);
+                CHECK(memcmp(dec64, q64_ref, N * sizeof *dec64) == 0);
+                size_t l32 = block_encode_vals(cc, 3, TSDB_VALUES_AUTO, TSDB_FLOAT32, q32, N, blk);
+                if (l32 != len32_ref || memcmp(blk, blk32_ref, l32) != 0) {
+                    fprintf(stderr, "BLK_QUANT_STEP f32 differs at level %s\n", cpu_level_name(lv));
+                    failures++;
+                }
+                CHECK(block_decode_vals(cc, TSDB_FLOAT32, blk, l32, N, dec32) == 0);
+                CHECK(memcmp(dec32, q32_ref, N * sizeof *dec32) == 0);
+            }
+        }
+    }
+    cpu_set_level(saved);
+    codec_free(cc);
+    free(f32);
+    free(f64);
+    free(q32_ref);
+    free(q32);
+    free(q64_ref);
+    free(q64);
+    free(blk_ref);
+    free(blk32_ref);
+    free(blk);
+    free(dec64);
+    free(dec32);
+}
+
 int main(int argc, char **argv)
 {
     /* test_levels [scratch] [--mutant pwnofp|ixnofp|copynofp|ltabnofp|clsnofp|guardnofp|obsnofp]: the planted bug runs the parts-under-modes
@@ -2473,6 +2585,7 @@ int main(int argc, char **argv)
         printf("%d inputs: ", nin);
         tr_skip("the comparison", "one configuration on this CPU: nothing to compare");
     }
+    quant_levels();
     parts_under_modes(argc > 1 ? argv[1] : "/tmp");
     classes_under_modes(argc > 1 ? argv[1] : "/tmp", -1);
     if (failures) {

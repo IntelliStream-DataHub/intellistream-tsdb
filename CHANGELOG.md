@@ -8,6 +8,10 @@ disk format and the wire protocol.
 
 ## [Unreleased]
 
+- **Lossy quantizer and lossless `BLK_QUANT_STEP` block codec (disk format 12, `src/quant.[ch]`, `src/codec.c`, `src/codec_typed.c`, `src/levels.h`):**
+  - Bumped `FORMAT_VERSION` from 11 to 12 (compat triple `12 14 13`) to add `BLK_QUANT_STEP` (block kind 21): a lossless arbitrary-step integer-grid / constant-slope-RLE block codec for float32 and float64 granules (zero-allocation decoder safe inside `bg_run` SIGBUS guards). Upgrading from format 11 requires a maintenance window: export with the previous release (`tsdb DIR export`) and import here (`tsdb DIR import`, see `docs/compatibility.md`).
+  - Added per-CPU-level error-bounded quantizers (`QUANT_STEP10`, `QUANT_STEP2`, `QUANT_MANTISSA`, and Option B `QUANT_BOUND` adaptive `arb-q` + integer-slope PLA) under `fp_nearest()` / `fp_restore()`, bit-identical across x86-64 `v2`/`v3`/`v4`/`zen4`/`zen5` (`tests/test_quant.c`, `make quant-mutants`, `tests/test_levels.c`, `tests/fuzz/fuzz_quant.c`, `tests/fuzz/fuzz_codec.c`).
+
 - **Per-partition part-count cap (`src/db.c`, `src/delete.c`, `src/volumes.c`, `src/ecpart.c`, `src/ecswap.c`, `server/tsdbd.c`, `include/tsdb_protocol.h`, `client/`):**
   - Added a hard per-partition non-EC part-count cap (`PARTS_TO_THROW_INSERT = 3000`, `10x PARTS_TO_DELAY_INSERT`)
     checked before writing anything to the WAL, memtable, or part files across small inserts, large inserts,

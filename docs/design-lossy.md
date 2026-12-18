@@ -234,8 +234,9 @@ A series has one setting at a time, and a history of settings over time (5.6).
    - **Lossless on-disk codec `BLK_QUANT_STEP` (block kind 21, `FORMAT_VERSION` 12)**: stores `f64 step`, `u8 submode`,
      exception list, and ZSTD-wrapped integer stream, **checking bitwise equality** `(double)k * step == v` (float64)
      or `(float)((double)k * step) == v` (float32) on every value (non-matching values stored as raw exceptions).
-     Submodes: `0` (delta-1 for `arb-q`), `1` (constant-slope RLE `(len, dk0, m)` for `int-PLA`), `2` (lossless
-     hierarchical integer interpolation `SZ3-int` over `k`). Because `BLK_QUANT_STEP` is **100% lossless on its input**
+     Submodes: `0` (delta-1 for `arb-q`) and `1` (constant-slope RLE `(len, dk0, m)` for `int-PLA`); unknown submodes
+     (including a future `SZ3-int` submode `2`, which would bump `FORMAT_VERSION`) are rejected with `TSDB_ERR_CORRUPT`.
+     Because `BLK_QUANT_STEP` is **100% lossless on its input**
      and integer-slope runs `k[a + j] = k0 + j * m` survive arbitrary granule-boundary shifts bit-for-bit, **flushes
      and merges never double-round**, every replica stays **bit-identical** (`replicas_equal`, `MK_DIGEST`), granule
      statistics match decoded rows exactly, and `AUTO` only selects `BLK_QUANT_STEP` when it beats every existing

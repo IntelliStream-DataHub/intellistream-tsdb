@@ -45,8 +45,10 @@ typedef struct eng eng;
  * META may say requires=; 10: columnar WAL records (WAL_KIND_COL) and the F64_FOR flag in
  * BLK_F64_DECIMAL blocks (a 0.10.x binary cut the first as a torn tail: the number makes it refuse the database
  * instead). The files are otherwise those of 9; a part written by this release says FORMAT_VERSION in its header and
- * footer. Databases of older versions are refused: export with the release that wrote them and import here. */
-#define FORMAT_VERSION 11
+ * footer. Databases of older versions are refused: export with the release that wrote them and import here.
+ * 11: BLK_INT_FOR, BLK_BOOL_PACK, BLK_TS_FOR_BP, dividing scales, and 6-bit codec kind; 12: BLK_QUANT_STEP (kind 21,
+ * lossless arbitrary-step integer-grid / constant-slope-RLE float32/float64 block codec for Option B lossy). */
+#define FORMAT_VERSION 12
 #ifdef TSDB_TEST_BUMP_FORMAT_DISK
 #if !defined(TSDB_TEST_HOOKS) || defined(RELEASE) || defined(TSDB_RELEASE)
 #error "TSDB_TEST_BUMP_FORMAT_DISK must not be enabled in release builds"
@@ -289,6 +291,7 @@ uint64_t xxh64(const void *data, size_t len, uint64_t seed);
 #define BLK_INT_FOR 18     /* int64: per-vector FOR (delta or direct), 0..64-bit packed, optional PFOR exceptions */
 #define BLK_BOOL_PACK 19   /* bool/state (uint32): per-vector direct bit-pack or RLE */
 #define BLK_TS_FOR_BP 20   /* int64 timestamps: per-vector bit-packed grid or delta residuals */
+#define BLK_QUANT_STEP 21  /* float32/float64: lossless arbitrary-step grid (delta-1 or constant-slope RLE) */
 /* A kind names the transform; the series' type gives the width where both exist (BLK_ALPRD, BLK_DELTA_BP,
  * BLK_DICT). The header byte holds the kind in its low 7 bits (format 6; 4 bits before). */
 #define BLK_KIND_MASK 0x7f
@@ -318,7 +321,10 @@ typedef struct codec_ctx {
     uint8_t *narrow; /* float64 values as float32 (BLK_F32_WIDE), both ways */
     size_t narrow_cap;
     int effort; /* CODEC_FAST or CODEC_MERGE, an input of AUTO like the values: the part writer sets it */
+    double lossy_hint_e; /* > 0 for QUANT_BOUND series: try lossless BLK_QUANT_STEP candidates derived from e */
 } codec_ctx;
+
+#include "quant.h"
 
 /* How hard AUTO looks. Inserts and memtable flushes write CODEC_FAST: the candidates that pay for themselves
  * at insert speed. Merges re-encode every row they write (granules of parts no merge has written yet included,

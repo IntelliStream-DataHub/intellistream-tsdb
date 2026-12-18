@@ -2417,7 +2417,7 @@ static size_t f32_wide(codec_ctx *c, int level, const double *v, size_t n, uint8
 
 /* AUTO for float64: fixed point that fits in 16 bits a value is kept at once, then float32 values as a float32
  * block, otherwise f64_fast or, in merges, auto_pick with a dictionary. */
-static size_t encode_f64(codec_ctx *c, int level, const double *v, size_t n, uint8_t *out)
+static size_t encode_f64_inner(codec_ctx *c, int level, const double *v, size_t n, uint8_t *out)
 {
     size_t need = MAX(MAX(f64_decimal_bound(n), xor64_bound(n)), 8 * n);
     need = MAX(need, MAX(MAX(delta_bp64_bound(n), alprd64_bound(n)), dict_bound(n)));
@@ -2484,6 +2484,20 @@ static size_t encode_f64(codec_ctx *c, int level, const double *v, size_t n, uin
     static const int kinds[] = {BLK_F64_DECIMAL, BLK_XOR64, BLK_BYTESPLIT64, BLK_DELTA_BP, BLK_ALPRD};
     return auto_pick(c, level, kinds, sizeof kinds / sizeof *kinds, encode_f64_kind, v, n, 8, BLK_F64_DECIMAL, inner,
                      dict_block(c, level, v, n, 8, out), 24, 0.9, out);
+}
+
+static size_t encode_f64(codec_ctx *c, int level, const double *v, size_t n, uint8_t *out)
+{
+    double hint = c->lossy_hint_e;
+    if (UNLIKELY(hint > 0.0))
+        c->lossy_hint_e = 0.0;
+    size_t best_len = encode_f64_inner(c, level, v, n, out);
+    if (UNLIKELY(hint > 0.0)) {
+        c->lossy_hint_e = hint;
+        if (n >= 2 && best_len > 0)
+            best_len = quant_step_try_f64(c, level, v, n, hint, best_len, out);
+    }
+    return best_len;
 }
 
 static size_t encode_int(codec_ctx *c, int level, const int64_t *v, size_t n, uint8_t *out)
@@ -2568,6 +2582,7 @@ static __attribute__((noinline)) int block_decode_vals_nearest(codec_ctx *c, int
         case BLK_DELTA_BP: return delta_bp64_decode(p, plen, n, out);
         case BLK_ALPRD: return alprd64_decode(p, plen, n, out);
         case BLK_DICT: return dict_decode(p, plen, n, 8, out);
+        case BLK_QUANT_STEP: return quant_step_decode_f64(p, plen, n, out);
         default: return TSDB_ERR_CORRUPT;
         }
     }

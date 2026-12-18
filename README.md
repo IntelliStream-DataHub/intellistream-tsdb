@@ -203,9 +203,9 @@ have to be unpacked are unpacked in parallel.
 
 More detail: [docs/design.md](docs/design.md).
 
-**Version 0.12.x** ([CHANGELOG.md](CHANGELOG.md)) speaks wire protocol 15 (floor 12, talking to 0.9.x–0.12.x clients and
-servers) and writes disk format 11 (earlier formats carry over by export with the release that wrote them and import
-here; see [docs/compatibility.md](docs/compatibility.md)). Building on 0.10.x's latest-value cache, statistics and metadata group,
+**Version 0.12.x** ([CHANGELOG.md](CHANGELOG.md)) speaks wire protocol 16 (floor 16, protocol 16 only) and writes disk format 11; the unreleased development tree writes disk format 12 (earlier formats, including
+0.12.x's format 11, carry over by export with the release that wrote them and import here; see
+[docs/compatibility.md](docs/compatibility.md)). Building on 0.10.x's latest-value cache, statistics and metadata group,
 0.11.0 adds replicated and erasure-coded cluster volumes with failover, leadership transfers, copy moves and snapshot
 rebuilds ([docs/cluster-preview.md](docs/cluster-preview.md), [docs/design-cluster-data.md](docs/design-cluster-data.md)),
 RDMA peer links ([docs/design-rdma.md](docs/design-rdma.md)), and per-series and per-tenant statistics over the wire

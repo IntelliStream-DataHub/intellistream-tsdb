@@ -802,6 +802,72 @@ static void midpage_case(void *arg)
         close(fd);
 }
 
+/* Raw (non-ZSTD) BLK_QUANT_STEP decode under bg_run: truncating page 1 of a 2-page mapped block must return
+ * TSDB_ERR_IO, mark the part damaged, disarm the guard, and leak nothing (zero-allocation decoder). */
+struct qstep_bg_arg {
+    const uint8_t *blk;
+    size_t len, n;
+    bool is_f32;
+    void *out;
+};
+
+static int qstep_bg_fn(void *a)
+{
+    struct qstep_bg_arg *q = a;
+    return q->is_f32 ? quant_step_decode_f32(q->blk, q->len, q->n, (float *)q->out)
+                     : quant_step_decode_f64(q->blk, q->len, q->n, (double *)q->out);
+}
+
+static void qstep_case(void *arg)
+{
+    (void)arg;
+    CHECK(tsdb_sigbus_guard_install() == 0, "qstep: install");
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    size_t n = 4096;
+    double *v64 = malloc(n * sizeof *v64);
+    float *v32 = malloc(n * sizeof *v32);
+    double *o64 = malloc(n * sizeof *o64);
+    float *o32 = malloc(n * sizeof *o32);
+    uint8_t *enc = malloc(quant_step_bound(n));
+    CHECK(v64 && v32 && o64 && o32 && enc, "qstep: alloc");
+    for (size_t i = 0; i < n; i++) {
+        v64[i] = (double)((i * 37) % 1000) * 0.37;
+        v32[i] = (float)v64[i];
+    }
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/qstep.bin", base);
+    for (int f32 = 0; f32 <= 1; f32++) {
+        size_t len = f32 ? quant_step_encode_f32(v32, n, 0.37, enc) : quant_step_encode_f64(v64, n, 0.37, enc);
+        CHECK(len > 24, "qstep(%d): encode len %zu", f32, len);
+        /* Place the payload straddling the page boundary so header is on page 0 and body faults on page 1 */
+        size_t map_sz = pg * 2 + len;
+        int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0 && ftruncate(fd, (off_t)map_sz) == 0, "qstep(%d): file", f32);
+        size_t off = pg - 24;
+        CHECK(pwrite(fd, enc, len, (off_t)off) == (ssize_t)len, "qstep(%d): pwrite", f32);
+        uint8_t *map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, fd, 0);
+        CHECK(map != MAP_FAILED, "qstep(%d): mmap", f32);
+        part fake;
+        memset(&fake, 0, sizeof fake);
+        fake.map = map;
+        fake.map_len = map_sz;
+        CHECK(ftruncate(fd, (off_t)pg) == 0, "qstep(%d): truncate page 1", f32);
+        struct qstep_bg_arg qa = {map + off, len, n, f32 != 0, f32 ? (void *)o32 : (void *)o64};
+        int rc = bg_run(&fake, "qstep", qstep_bg_fn, &qa);
+        CHECK(rc == TSDB_ERR_IO, "qstep(%d): rc %d, want TSDB_ERR_IO", f32, rc);
+        CHECK(atomic_load(&fake.damaged), "qstep(%d): part not marked damaged", f32);
+        CHECK(!bg_armed(), "qstep(%d): bg still armed", f32);
+        munmap(map, map_sz);
+        close(fd);
+    }
+    unlink(path);
+    free(v64);
+    free(v32);
+    free(o64);
+    free(o32);
+    free(enc);
+}
+
 static void test_engine(int mode)
 {
     int st = in_child(engine_case, (void *)(intptr_t)mode);
@@ -862,6 +928,8 @@ int main(int argc, char **argv)
     CHECK(exited_ok(st), "tomb: status %#x%s", st, died_of_bus(st) ? " (GUARD MISSED: killed by SIGBUS)" : "");
     st = in_child(midpage_case, NULL);
     CHECK(exited_ok(st), "midpage: status %#x%s", st, died_of_bus(st) ? " (GUARD MISSED: killed by SIGBUS)" : "");
+    st = in_child(qstep_case, NULL);
+    CHECK(exited_ok(st), "qstep: status %#x%s", st, died_of_bus(st) ? " (GUARD MISSED: killed by SIGBUS)" : "");
     if (!failures)
         rm_rf(base);
     printf("%s: %d failures\n", failures ? "FAIL" : "OK", failures);

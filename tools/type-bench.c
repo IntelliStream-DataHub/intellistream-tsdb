@@ -43,6 +43,7 @@ static const char *kind_name(int k)
     case BLK_INT_FOR: return "int-for";
     case BLK_BOOL_PACK: return "bool-pack";
     case BLK_TS_FOR_BP: return "ts-for-bp";
+    case BLK_QUANT_STEP: return "quant-step";
     default: return "?";
     }
 }

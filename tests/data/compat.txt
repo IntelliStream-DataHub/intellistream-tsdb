@@ -7,14 +7,14 @@
 # this ledger should be updated to the new baseline when the release/change lands.
 
 # Compat triple members: triple <member> <file> <macro> <baseline>
-triple disk src/internal.h FORMAT_VERSION 11
+triple disk src/internal.h FORMAT_VERSION 12
 triple meta server/meta.h META_SNAP_VERSION 14
 triple peer server/peerlink.h PL_CL_VERSION 13
 
 # Tracked component versions: comp <member> <file> <macro> <baseline>
 
 # disk (FORMAT_VERSION)
-comp disk src/internal.h FORMAT_VERSION 11
+comp disk src/internal.h FORMAT_VERSION 12
 comp disk src/chunk.h CHUNK_VERSION 1u
 comp disk src/chunk.h CHUNK_STORE_VERSION 1
 comp disk src/disk.h DISK_META_VERSION 1u

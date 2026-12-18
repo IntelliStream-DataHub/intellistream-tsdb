@@ -15,7 +15,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 /// The files compiled once per CPU level (Makefile `LV_SRC`).
-const LEVEL_SRC: [&str; 5] = ["codec", "codec_alp", "codec_typed", "codec_xor", "values"];
+const LEVEL_SRC: [&str; 6] = ["codec", "codec_alp", "codec_typed", "codec_xor", "quant", "values"];
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

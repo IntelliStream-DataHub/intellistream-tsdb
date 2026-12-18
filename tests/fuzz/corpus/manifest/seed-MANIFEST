@@ -1,4 +1,4 @@
-tsdb-manifest 10
+tsdb-manifest 12
 version 8
 series 4
 wal_flushed 1

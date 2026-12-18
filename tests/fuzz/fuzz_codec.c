@@ -26,14 +26,14 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
     return cc && out ? 0 : -1;
 }
 
-enum { NSEL = 30 };
+enum { NSEL = 32 };
 
 #ifdef CODEC_EXACT_OUT
 /* the bytes per output value of each selector */
 static size_t width(int sel)
 {
-    static const unsigned char w[NSEL] = {8, 0, 0, 0, 0, 0, 8, 4, 4, 4, 4, 4, 4, 8, 8,
-                                          4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 8, 4, 8};
+    static const unsigned char w[NSEL] = {8, 0, 0, 0, 0, 0, 8, 4, 4, 4, 4, 4, 4, 8, 8, 4,
+                                          4, 4, 4, 8, 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4, 8};
     return sel >= 1 && sel <= 5 ? type_width(sel - 1) : w[sel];
 }
 #endif
@@ -88,7 +88,9 @@ static int decode(int sel, const uint8_t *p, size_t len, size_t n)
     case 25: return dict_decode(p, len, n, 4, out);
     case 26: return dict_decode(p, len, n, 8, out);
     case 27: return int_for_decode(p, len, n, out);
-    default: return bool_pack_decode(p, len, n, out);
+    case 28: return bool_pack_decode(p, len, n, out);
+    case 30: return quant_step_decode_f32(p, len, n, out);
+    default: return quant_step_decode_f64(p, len, n, out);
     }
 }
 
@@ -155,6 +157,7 @@ static int raw_sel(int kind, int type)
     case BLK_INT_FOR: return 27;
     case BLK_BOOL_PACK: return 28;
     case BLK_TS_FOR_BP: return 29;
+    case BLK_QUANT_STEP: return f64 ? 31 : 30;
     default: return -1;
     }
 }
@@ -315,5 +318,20 @@ void fuzz_seeds(const char *dir)
     seed(dir, 20, N, blk, f64_decimal_encode(d, N, blk));
     for (int lvl = 0; lvl <= 1; lvl++)
         seed_block(dir, 1 + TSDB_FLOAT64, N, blk, block_encode_vals(cc, lvl, 0, TSDB_FLOAT64, d, N, blk));
+    /* BLK_QUANT_STEP: delta-1 and constant-slope RLE with exceptions, f32 and f64 */
+    for (int i = 0; i < N; i++) {
+        d[i] = (i < 100 ? (double)(10 + i * 2) : (double)(210 - (i - 100))) * 0.37;
+        f[i] = (float)d[i];
+    }
+    memcpy(&d[7], &(uint64_t){NULL_F64}, 8);
+    memcpy(&f[7], &(uint32_t){NULL_F32}, 4);
+    seed(dir, 30, N, blk, quant_step_encode_f32(f, N, 0.37, blk));
+    seed(dir, 31, N, blk, quant_step_encode_f64(d, N, 0.37, blk));
+    cc->lossy_hint_e = 0.37 / 2.0;
+    for (int lvl = 0; lvl <= 1; lvl++) {
+        seed_block(dir, 1 + TSDB_FLOAT32, N, blk, block_encode_vals(cc, lvl, 0, TSDB_FLOAT32, f, N, blk));
+        seed_block(dir, 1 + TSDB_FLOAT64, N, blk, block_encode_vals(cc, lvl, 0, TSDB_FLOAT64, d, N, blk));
+    }
+    cc->lossy_hint_e = 0.0;
     free(blk);
 }

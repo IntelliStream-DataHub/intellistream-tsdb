@@ -141,7 +141,7 @@ make fuzz-frames FUZZ_SECONDS=600   # mutate tsdbd request frames under ASan+UBS
                           # once fixed, goes to tests/fuzz/frames/, which make test replays
 make fuzz FUZZ_SECONDS=600 [FUZZ="codecx import"]   # the on-disk harnesses (tests/fuzz/fuzz_<name>.c: codec, codecx = codec
                           # with an output buffer of exactly n values, part, manifest, wal, dict, volumes, tz, import = the
-                          # export stream, users = USERS, classes = CLASSES, marker = WAL marker payloads, chunk = a chunk file, ec = the decode path of objects and the codec, ecpart = a settled part's .ec file and its object record, metasnap = a metadata snapshot) under ASan+UBSan in build-fuzz/; make test
+                          # export stream, users = USERS, classes = CLASSES, marker = WAL marker payloads, chunk = a chunk file, ec = the decode path of objects and the codec, ecpart = a settled part's .ec file and its object record, metasnap = a metadata snapshot, quant = quantizers and BLK_QUANT_STEP) under ASan+UBSan in build-fuzz/; make test
                           # replays tests/fuzz/corpus/<name>/ (codecx uses codec's). A crash-* input, once fixed, goes there.
                           # At a CPU level: make fuzz FUZZ_ARCH=-march=x86-64-v4 (or -v3; its own dir build-fuzz-v4, and a changed level in a FUZZ_B you name
                           # empties it; make fuzz-v4-check replays part and codecx at v4 under ASan with use-after-return on; the
@@ -1099,7 +1099,7 @@ cgroup, so `nice` does not keep your work out of its way.
   (`--tier`) and `storage.tier.cache` in R15.
 - `src/compat_triple.h`, `server/statever.h`, `server/cupgrade.[ch]`, `server/cprepare.[ch]`, `tools/check-compat.sh`
   (`tests/data/compat.txt`, `tests/test_statever.c`, `tests/test_check_compat.sh`; P1): folded compat triple
-  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`10 14 12`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
+  `(FORMAT_VERSION, META_SNAP_VERSION, PL_CL_VERSION)` (`12 14 13`, `tsdbd --compat`), `HELLO` v12 + `F_HELLO_REJECT`,
   `HBS_BUILD` (section `13`), `CLUSTER_VERSION` (`META_LEVEL` via `upgrade finish`), `tsdb_cluster_builds_mixed_seconds`,
   resumable `node prepare` Raft-leader duty (margin and voter-majority check, re-checked for READY with `prepared_unsafe` in `UPGRADE_STATUS` byte 3, hold, leadership/Raft hand-off, `balance.c` exclusion; mutants `preparenoquorum`, `make prepare-mutants`), `META_OP_COMPAT` (`upgrade finish` records the triple every member runs after an in-place window: the recorded triple changes by nothing else, and the op clears any prepare; `tests/upgrade/inplace.sh`, peer and level+peer builds; `make upgrade-window-mutants`: `finishnounheard finishnocompat`),
   read-only per-server state-file version preflight (`STATEVER_WINDOW_MSG`), and `tests/data/meta-snap-v14.bin`.
@@ -2018,7 +2018,7 @@ cgroup, so `nice` does not keep your work out of its way.
   `include/tsdb.h`, the binaries and the manifests of the clients and the connector. A release is cut by
   `docs/release.md`; what 0.9.x and 1.0 promise is `docs/compatibility.md`; the notes are `CHANGELOG.md`.
   `make dist` names the tarball `tsdb-VERSION-x86_64-linux.tar.gz`.
-- The on-disk format is version 11 (`FORMAT_VERSION`; earlier versions including 8, 9, and 10 are refused at open
+- The on-disk format is version 12 (`FORMAT_VERSION`; earlier versions including 8, 9, 10, and 11 are refused at open
   with a message naming both versions, export with the release that wrote the database and import here;
   `EXPORT_ONLY_FORMAT_VERSION` = 9 names 0.10.x; `test_damage` `test_format_version` tests format refusal, refusal of
   legacy 24-byte format-8 part headers naming 0.12.x / `optimize` / export-import, and `TSDB_V010_CLI`
@@ -2105,7 +2105,7 @@ cgroup, so `nice` does not keep your work out of its way.
   same operations, and their tests compare them with tsdbd's answers.
 
 - **CPU levels.** `make dist` compiles for x86-64-v2 and compiles codec.c,
-  codec_alp.c, codec_typed.c, codec_xor.c and values.c again for v3 and v4;
+  codec_alp.c, codec_typed.c, codec_xor.c, quant.c and values.c again for v3 and v4;
   `cpu.c` picks one set at startup. A function exported by those files needs
   an entry in `src/levels.h` (the linker complains otherwise); a new hot path
   elsewhere stays at v2 in the tarball unless it moves into one of them. Every
