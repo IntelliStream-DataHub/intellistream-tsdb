@@ -542,22 +542,27 @@ static int volume_meta_write(int rootfd, const char *canon, uint32_t index, bool
             return TSDB_ERR_INVALID;
         }
     }
-    char *buf = malloc(len + 32);
+    char *buf = malloc(len + 160);
     if (!buf) {
         free(txt);
         return TSDB_ERR_NOMEM;
     }
+    unsigned root_feats = 0;
+    char root_unk[96] = "";
+    meta_requires_parse(txt, &root_feats, root_unk, sizeof root_unk);
     size_t n = 0;
-    for (char *l = txt, *next; *l; l = next) { /* every line but the root's volume number and its uuids (R7) */
+    for (char *l = txt, *next; *l; l = next) { /* every line but the root's volume number, uuids, and requires= */
         next = strchr(l, '\n');
         next = next ? next + 1 : l + strlen(l);
         if (strncmp(l, "volume=", 7) != 0 && strncmp(l, "vuuid=", 6) != 0 &&
-            strncmp(l, "db_id=", 6) != 0) {
+            strncmp(l, "db_id=", 6) != 0 && strncmp(l, "requires=", 9) != 0) {
             memcpy(buf + n, l, (size_t)(next - l));
             n += (size_t)(next - l);
         }
     }
     free(txt);
+    /* Drop per-volume words (lossy, lossyfilter) when creating a fresh volume directory (M6). */
+    n += meta_requires_write(root_feats & ~(META_REQ_LOSSY | META_REQ_LOSSYFILTER), root_unk, buf + n, 160);
     int r = snprintf(buf + n, 32, "volume=%u\n", index);
     if (r > 0)
         n += (size_t)r < 32 ? (size_t)r : 31;
@@ -2355,10 +2360,13 @@ static int series_found(tsdb *t, int type, uint32_t flags, const tsdb_lossy *his
         int rc = tsdb_series_lossy_history(t, id, got, nhist, &cnt);
         bool match = (rc == 0 && cnt == nhist);
         for (size_t i = 0; match && i < nhist; i++) {
-            if (got[i].mode != hist[i].mode || got[i].from_ts != hist[i].from_ts)
+            if (got[i].mode != hist[i].mode || got[i].from_ts != hist[i].from_ts) {
                 match = false;
-            else if (hist[i].mode == TSDB_LOSSY_BOUND) {
+            } else if (hist[i].mode == TSDB_LOSSY_BOUND) {
                 if (got[i].band != hist[i].band)
+                    match = false;
+            } else if (hist[i].mode == TSDB_LOSSY_DEADBAND || hist[i].mode == TSDB_LOSSY_SWINGDOOR) {
+                if (got[i].band != hist[i].band || got[i].max_gap_ms != hist[i].max_gap_ms)
                     match = false;
             } else if (got[i].exp != hist[i].exp) {
                 match = false;
@@ -2439,25 +2447,34 @@ static int cvol_series_make(tsdb *t, const char *name, int type, uint32_t flags,
     return rc;
 }
 
-/* Ensures `requires=lossy` is persisted in volume `e`'s META before the first LOSSY append, serialized with
- * in-process and cross-process `tier add` / `feed` / `volume add` META edits via create_lock + VOLUMES OFD WRLCK.
- * Must be called outside flush_lock, series.append_lock, and lossy_lock. */
-static int lossy_ensure_meta(tsdb *t, eng *e)
+/* Ensures `requires=lossy` (and `lossyfilter` when `need_filter` is true) is persisted in volume `e`'s META
+ * before the first LOSSY append, serialized with in-process and cross-process META edits via create_lock +
+ * VOLUMES OFD WRLCK. Must be called outside flush_lock, series.append_lock, and lossy_lock. */
+static bool lossy_hist_has_filter(const tsdb_lossy *hist, size_t nhist)
 {
-    if (LIKELY(eng_lossy_meta_ready(e)))
+    for (size_t i = 0; hist && i < nhist; i++)
+        if (hist[i].mode == TSDB_LOSSY_DEADBAND || hist[i].mode == TSDB_LOSSY_SWINGDOOR)
+            return true;
+    return false;
+}
+
+static int lossy_ensure_meta_ex(tsdb *t, eng *e, bool need_filter)
+{
+    bool ready = eng_lossy_meta_ready(e) && (!need_filter || eng_lossy_filter_meta_ready(e));
+    if (LIKELY(ready))
         return 0;
     if (t->cluster)
-        return eng_lossy_require_meta(e);
+        return need_filter ? eng_lossy_filter_require_meta(e) : eng_lossy_require_meta(e);
     pthread_mutex_lock(&t->create_lock);
     int rc = 0;
-    if (!eng_lossy_meta_ready(e)) {
+    if (!eng_lossy_meta_ready(e) || (need_filter && !eng_lossy_filter_meta_ready(e))) {
         int vfd = openat(t->dirfd, VOLUMES_FILE, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
         if (vfd < 0) {
             rc = TSDB_ERR_IO;
         } else {
             rc = volumes_lock(vfd, F_WRLCK);
             if (rc == 0)
-                rc = eng_lossy_require_meta(e);
+                rc = need_filter ? eng_lossy_filter_require_meta(e) : eng_lossy_require_meta(e);
             close(vfd); /* releases VOLUMES OFD write lock */
         }
     }
@@ -2528,7 +2545,8 @@ static int series_make(tsdb *t, const char *name, int type, uint32_t flags, cons
                 rc = TSDB_ERR_READONLY;
             else if (e->leader_open && !e->rp && !eng_jr(e))
                 rc = TSDB_ERR_UNAVAILABLE;
-            else if ((rc = eng_check(e)) == 0 && (rc = lossy_ensure_meta(t, e)) == 0)
+            else if ((rc = eng_check(e)) == 0 &&
+                     (rc = lossy_ensure_meta_ex(t, e, lossy_hist_has_filter(hist, nhist))) == 0)
                 rc = eng_series_create_lossy_history(e, name, eff_type, flags, hist, nhist, &local);
         } else if (lossy_hist_is_explicit_none(hist, nhist) && (eff_type == TSDB_FLOAT32 || eff_type == TSDB_FLOAT64)) {
             rc = eng_series_create_lossy_history(e, name, eff_type, flags, hist, nhist, &local);
@@ -2650,7 +2668,7 @@ int tsdb_series_set_lossy_multi(tsdb *t, const tsdb_sid *ids, size_t n, const ts
                 any_write = true;
         }
         if (rc == 0 && any_write)
-            rc = lossy_ensure_meta(t, e);
+            rc = lossy_ensure_meta_ex(t, e, lossy_hist_has_filter(lossy, 1));
         size_t bdone = 0;
         if (rc == 0)
             rc = eng_series_set_lossy_batch(e, bsids, bn, lossy, eff_from_ts ? eff_from_ts + i : NULL, &bdone);
@@ -2689,7 +2707,7 @@ int tsdb_series_set_lossy(tsdb *t, tsdb_sid series, const tsdb_lossy *lossy, int
             *eff_from_ts = noop_ft;
         return 0;
     }
-    rc = lossy_ensure_meta(t, e);
+    rc = lossy_ensure_meta_ex(t, e, lossy_hist_has_filter(lossy, 1));
     if (rc)
         return rc;
     return eng_series_set_lossy(e, local, lossy, eff_from_ts);
@@ -2721,6 +2739,18 @@ int tsdb_series_lossy_bound(tsdb *t, tsdb_sid series, int64_t start, int64_t end
     if (!route(t, series, &e, &local))
         return route_fail(TSDB_ERR_NOTFOUND);
     return eng_series_lossy_bound(e, local, start, end, max_abs, max_rel, flags);
+}
+
+void lossy_note_qstats_sid_filter(tsdb *t, tsdb_sid series, int64_t start, int64_t end)
+{
+    if (!cur_qstats || cur_qstats_probe || start >= end)
+        return;
+    eng *e EREF = NULL;
+    uint32_t local;
+    if (!route(t, series, &e, &local))
+        return;
+    uint64_t fseq = atomic_load_explicit(&e->lossy_finer_seq, memory_order_acquire);
+    lossy_note_qstats_filter(e, local, start, end, fseq);
 }
 
 int tsdb_requantize(const char *dir, const char *series_name, const tsdb_lossy *spec, uint32_t flags,
@@ -2903,7 +2933,7 @@ int tsdb_lossy_rule_add(tsdb *t, uint32_t volume, uint32_t sel_kind, const char 
         int rc = vol_ref_lossy(t, volume, &e);
         if (rc != 0)
             return rc;
-        rc = lossy_ensure_meta(t, e);
+        rc = lossy_ensure_meta_ex(t, e, lossy_hist_has_filter(cfg, 1));
         if (rc != 0)
             return rc;
         return eng_lossy_rule_add(e, volume, sel_kind, pattern, cfg, flags, rule_id);
@@ -2924,7 +2954,7 @@ int tsdb_lossy_rule_add(tsdb *t, uint32_t volume, uint32_t sel_kind, const char 
             continue;
         tried++;
         if (rc == 0)
-            rc = lossy_ensure_meta(t, e);
+            rc = lossy_ensure_meta_ex(t, e, lossy_hist_has_filter(cfg, 1));
         if (rc == 0)
             rc = eng_lossy_rule_add(e, (uint32_t)v, sel_kind, pattern, cfg, flags, NULL);
         if (rc == 0) {
@@ -4896,8 +4926,19 @@ int tsdb_latest(tsdb *t, const tsdb_sid *ids, size_t n, const tsdb_latest_opts *
             if (rc == 0) {
                 for (size_t i = 0; i < m; i++) {
                     const tsdb_latest_result *lr = &out[it[i].idx];
-                    if (lr->status == 0 && lr->kind == TSDB_LATEST_VALUE && lr->ts < INT64_MAX)
+                    if (lr->status != 0)
+                        continue;
+                    int64_t qend = opts && opts->ends ? opts->ends[it[i].idx] : (opts ? opts->end : TSDB_TS_MAX);
+                    if (lr->kind == TSDB_LATEST_VALUE && lr->ts < INT64_MAX) {
                         lossy_note_qstats(it[i].e, it[i].local, lr->ts, lr->ts + 1, it[i].finer_seq);
+                        int64_t fend = qend > lr->ts ? qend : lr->ts + 1;
+                        lossy_note_qstats_filter(it[i].e, it[i].local, lr->ts, fend, it[i].finer_seq);
+                    } else if (lr->kind == TSDB_LATEST_NONE) {
+                        lossy_note_qstats_filter(it[i].e, it[i].local, TSDB_TS_MIN, qend, it[i].finer_seq);
+                    } else if (lr->kind == TSDB_LATEST_NULL && lr->ts < INT64_MAX) {
+                        int64_t fend = qend > lr->ts ? qend : lr->ts + 1;
+                        lossy_note_qstats_filter(it[i].e, it[i].local, lr->ts, fend, it[i].finer_seq);
+                    }
                 }
             }
             qs_end(&qr, -1, m);

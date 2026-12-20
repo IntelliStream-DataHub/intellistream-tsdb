@@ -2460,6 +2460,10 @@ struct eng {
         atomic_bool lossy_req; /* META said requires=lossy at open or after first LOSSY write */
         uint64_t lossy_req_word_;
     };
+    union {
+        atomic_bool lossy_filter_req; /* META said requires=lossyfilter at open or after first filter write */
+        uint64_t lossy_filter_req_word_;
+    };
     pthread_mutex_t meta_lock;  /* serializes META requires= edits */
     pthread_mutex_t lossy_lock; /* LOSSY file appends and setting changes */
     pthread_rwlock_t lossy_rw;  /* guards lossy.h histories (readers: write/part paths, writers: append/reload) */

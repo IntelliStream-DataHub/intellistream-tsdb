@@ -365,7 +365,8 @@ static void usage(void)
             "  create <series> [path] [--type T] [--unique-ts] [--lossy SPEC]\n"
             "                                     create a series of type T (float32, float64, int64, bool,\n"
             "                                     state, counter), lossless by default; --lossy opts in\n"
-            "                                     (step10:E, step2:E, mantissa:M, bound:E, none); also --server\n"
+            "                                     (step10:E, step2:E, mantissa:M, bound:E, deadband:E[:GAP],\n"
+            "                                     swingdoor:E[:GAP], none); also --server\n"
             "  lossy <series> [SPEC [--from TS]]  show or set a series' opt-in lossy compression; also --server\n"
             "  lossy rule add <sel> <SPEC> [--volume N|all] [--existing] [--from TS|all|now]\n"
             "                                     add rule (default --volume all; also --server)\n"
@@ -841,12 +842,22 @@ static void print_lossy_notice(const tsdb_query_stats *st)
         return;
     bool has_abs = (st->lossy_flags & TSDB_LOSSY_F_ABS) != 0 && st->max_abs_error > 0.0;
     bool has_rel = (st->lossy_flags & TSDB_LOSSY_F_REL) != 0 && st->max_rel_error > 0.0;
+    bool has_db = (st->lossy_flags & TSDB_LOSSY_F_DEADBAND) != 0;
+    bool has_sd = (st->lossy_flags & TSDB_LOSSY_F_SWINGDOOR) != 0;
     if (has_abs && has_rel)
         fprintf(stderr, "values within ±%.12g and ±%.6g%% (lossy)\n", st->max_abs_error, st->max_rel_error * 100.0);
     else if (has_abs)
         fprintf(stderr, "values within ±%.12g (lossy)\n", st->max_abs_error);
     else if (has_rel)
         fprintf(stderr, "values within ±%.6g%% (lossy)\n", st->max_rel_error * 100.0);
+    if (has_db)
+        fprintf(stderr,
+                "rows filtered (deadband ±%.12g): counts, sums and plain means count kept rows only; use the TWA\n",
+                st->max_abs_error);
+    if (has_sd)
+        fprintf(stderr,
+                "rows filtered (swinging door ±%.12g): counts, sums and plain means count kept rows only; use the TWA\n",
+                st->max_abs_error);
 }
 
 /* What the query did, as ClickHouse's client reports it, plus where the rows came from. */
@@ -1199,6 +1210,42 @@ static bool parse_lossy_spec(const char *s, tsdb_lossy *out)
         out->band = v;
         return true;
     }
+    if (strncmp(s, "deadband:", 9) == 0 || strncmp(s, "swingdoor:", 10) == 0) {
+        bool is_db = s[0] == 'd';
+        const char *p = s + (is_db ? 9 : 10);
+        if (*p == '\0')
+            return false;
+        const char *colon = strchr(p, ':');
+        char ebuf[128];
+        if (colon) {
+            size_t el = (size_t)(colon - p);
+            if (el == 0 || el >= sizeof ebuf)
+                return false;
+            memcpy(ebuf, p, el);
+            ebuf[el] = '\0';
+        } else {
+            snprintf(ebuf, sizeof ebuf, "%s", p);
+        }
+        double v = strtod(ebuf, &ep);
+        if (!ep || *ep != '\0' || !isfinite(v) || !(v >= 0.0))
+            return false;
+        if (v == 0.0)
+            v = 0.0; /* normalize -0.0 to +0.0 */
+        int64_t mg = 0;
+        if (colon) {
+            const char *gs = colon + 1;
+            if (*gs == '\0')
+                return false;
+            if (strcmp(gs, "0") == 0)
+                mg = 0;
+            else if (!parse_interval(gs, &mg) || mg < 0)
+                return false;
+        }
+        out->mode = is_db ? TSDB_LOSSY_DEADBAND : TSDB_LOSSY_SWINGDOOR;
+        out->band = v;
+        out->max_gap_ms = mg;
+        return true;
+    }
     return false;
 }
 
@@ -1216,6 +1263,20 @@ static void format_lossy_spec(const tsdb_lossy *l, char *buf, size_t cap)
         snprintf(buf, cap, "mantissa:%d (rel <= %.6g)", l->exp, ldexp(1.0, -(l->exp + 1)));
         break;
     case TSDB_LOSSY_BOUND: snprintf(buf, cap, "bound:%.6g (abs <= %.6g)", l->band, l->band); break;
+    case TSDB_LOSSY_DEADBAND:
+        if (l->max_gap_ms > 0)
+            snprintf(buf, cap, "deadband:%.6g:%" PRId64 "ms (declared filter, ±%.6g, max gap %" PRId64 "ms)", l->band,
+                     l->max_gap_ms, l->band, l->max_gap_ms);
+        else
+            snprintf(buf, cap, "deadband:%.6g (declared filter, ±%.6g)", l->band, l->band);
+        break;
+    case TSDB_LOSSY_SWINGDOOR:
+        if (l->max_gap_ms > 0)
+            snprintf(buf, cap, "swingdoor:%.6g:%" PRId64 "ms (declared filter, ±%.6g, max gap %" PRId64 "ms)", l->band,
+                     l->max_gap_ms, l->band, l->max_gap_ms);
+        else
+            snprintf(buf, cap, "swingdoor:%.6g (declared filter, ±%.6g)", l->band, l->band);
+        break;
     default: snprintf(buf, cap, "unknown(%d)", (int)l->mode); break;
     }
 }
@@ -1983,7 +2044,7 @@ static int create_online(const char *server, const char *login, const char *pwfi
     printf("\t%s\t", type_names[type]);
     put_name(stdout, path ? path : "");
     if (has_lossy && lcfg.mode != TSDB_LOSSY_NONE) {
-        char lb[96];
+        char lb[128];
         format_lossy_spec(&lcfg, lb, sizeof lb);
         printf("\t%s", lb);
     }
@@ -2039,7 +2100,7 @@ static void print_lossy_rule(const tsdb_lossy_rule *r)
 {
     static const char *const skn[] = {"all", "prefix", "name", "glob"};
     const char *kn = r->sel_kind <= 3 ? skn[r->sel_kind] : "?";
-    char lb[96], tb[40];
+    char lb[128], tb[40];
     format_lossy_spec(&r->cfg, lb, sizeof lb);
     if (r->cfg.from_ts == INT64_MIN)
         snprintf(tb, sizeof tb, "all");
@@ -2095,7 +2156,7 @@ static int lossy_rule_exec(tsdb *db, tsdbc *c, int n, char **a)
                : tsdb_lossy_rule_add(db, vol, sk, pat, &lcfg, flags, &rid);
         if (rc != 0)
             die("lossy rule add", rc);
-        char lb[96];
+        char lb[128];
         format_lossy_spec(&lcfg, lb, sizeof lb);
         if (vol == TSDB_LOSSY_RULE_ALL_VOLUMES)
             printf("ok\tvol=all\t%s\t%s\t%s\n", a[1], lb,
@@ -2201,7 +2262,7 @@ static int lossy_online(const char *server, const char *login, const char *pwfil
         int64_t eff = 0;
         if ((rc = tsdbc_series_set_lossy(c, id, &lcfg, &eff)) != 0)
             die(a[0], rc);
-        char lb[96], tb[40];
+        char lb[128], tb[40];
         format_lossy_spec(&lcfg, lb, sizeof lb);
         format_time(eff, tb, sizeof tb);
         printf("%s\t%s\tfrom %s\n", a[0], lb, tb);
@@ -2209,7 +2270,7 @@ static int lossy_online(const char *server, const char *login, const char *pwfil
         tsdb_lossy cur;
         if ((rc = tsdbc_series_lossy(c, id, &cur)) != 0)
             die(a[0], rc);
-        char lb[96];
+        char lb[128];
         format_lossy_spec(&cur, lb, sizeof lb);
         printf("%s\t%s\n", a[0], lb);
         tsdb_lossy hist[TSDB_LOSSY_HISTORY_MAX];
@@ -2217,7 +2278,7 @@ static int lossy_online(const char *server, const char *login, const char *pwfil
         if ((rc = tsdbc_series_lossy_history(c, id, hist, TSDB_LOSSY_HISTORY_MAX, &cnt)) != 0)
             die(a[0], rc);
         for (size_t i = 0; i < cnt; i++) {
-            char hb[96], tb[40];
+            char hb[128], tb[40];
             format_lossy_spec(&hist[i], hb, sizeof hb);
             if (hist[i].from_ts == INT64_MIN)
                 snprintf(tb, sizeof tb, "all");
@@ -2668,7 +2729,8 @@ static int tier_check_root_meta(int rootfd, const char *dir)
                 size_t tl = c ? (size_t)(c - p) : (size_t)(end - p);
                 bool ok_tok = (tl == 0) || (tl == 4 && memcmp(p, "feed", 4) == 0) ||
                               (tl == 4 && memcmp(p, "tier", 4) == 0) || (tl == 2 && memcmp(p, "ec", 2) == 0) ||
-                              (tl == 5 && memcmp(p, "lossy", 5) == 0);
+                              (tl == 5 && memcmp(p, "lossy", 5) == 0) ||
+                              (tl == 11 && memcmp(p, "lossyfilter", 11) == 0);
                 if (!ok_tok)
                     bad_req = true;
                 p = c ? c + 1 : end;
@@ -3815,7 +3877,7 @@ static void requant_print_cb(void *ctx, const tsdb_requant_series_report *rep)
     (void)ctx;
     if (rep->skipped && rep->rows == 0)
         return;
-    char lb[96];
+    char lb[128];
     format_lossy_spec(&rep->setting, lb, sizeof lb);
     double pct = rep->bytes_before ? (100.0 * (double)rep->bytes_after / (double)rep->bytes_before) : 100.0;
     put_name(stdout, rep->name ? rep->name : "?");
@@ -4278,7 +4340,7 @@ int main(int argc, char **argv)
         printf("\t%s\t", type_names[type]);
         put_name(stdout, tsdb_series_path(db, id));
         if (has_lossy && lcfg.mode != TSDB_LOSSY_NONE) {
-            char lb[96];
+            char lb[128];
             format_lossy_spec(&lcfg, lb, sizeof lb);
             printf("\t%s", lb);
         }
@@ -4310,7 +4372,7 @@ int main(int argc, char **argv)
             int64_t eff = 0;
             if ((rc = tsdb_series_set_lossy(db, id, &lcfg, &eff)) != 0)
                 die(argv[3], rc);
-            char lb[96], tb[40];
+            char lb[128], tb[40];
             format_lossy_spec(&lcfg, lb, sizeof lb);
             format_time(eff, tb, sizeof tb);
             printf("%s\t%s\tfrom %s\n", argv[3], lb, tb);
@@ -4318,7 +4380,7 @@ int main(int argc, char **argv)
             tsdb_lossy cur;
             if ((rc = tsdb_series_lossy(db, id, &cur)) != 0)
                 die(argv[3], rc);
-            char lb[96];
+            char lb[128];
             format_lossy_spec(&cur, lb, sizeof lb);
             printf("%s\t%s\n", argv[3], lb);
             tsdb_lossy hist[TSDB_LOSSY_HISTORY_MAX];
@@ -4326,7 +4388,7 @@ int main(int argc, char **argv)
             if ((rc = tsdb_series_lossy_history(db, id, hist, TSDB_LOSSY_HISTORY_MAX, &cnt)) != 0)
                 die(argv[3], rc);
             for (size_t i = 0; i < cnt; i++) {
-                char hb[96], tb[40];
+                char hb[128], tb[40];
                 format_lossy_spec(&hist[i], hb, sizeof hb);
                 if (hist[i].from_ts == INT64_MIN)
                     snprintf(tb, sizeof tb, "all");

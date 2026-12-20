@@ -2112,11 +2112,12 @@ public final class NativeTsdbClient implements AutoCloseable {
         seg.set(JAVA_INT, off + 4, cfg.exp());
         seg.set(JAVA_DOUBLE, off + 8, cfg.band());
         seg.set(JAVA_LONG, off + 16, cfg.fromTs());
+        seg.set(JAVA_LONG, off + 24, cfg.maxGapMs());
     }
 
     private static LossyConfig readLossy(MemorySegment seg, long off) {
         return new LossyConfig(LossyMode.fromCode(seg.get(JAVA_INT, off)), seg.get(JAVA_INT, off + 4),
-                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16));
+                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16), seg.get(JAVA_LONG, off + 24));
     }
 
     /** Creates a series with opt-in lossy compression over the native C client (protocol 17). */

@@ -287,8 +287,13 @@ static int run_one(mcall *c, size_t i, msink *k)
         if (c->bounds_rc)
             return c->bounds_rc; /* each series answers INVALID, as its own query would */
         rc = q->trim ? trim_bounds(c, id, s, e, &b, &n) : 0;
-        if (rc || n == 0)
+        if (rc)
             return rc;
+        if (n == 0) {
+            if (s < e)
+                lossy_note_qstats_sid_filter(c->db, id, s, e);
+            return 0;
+        }
         rc = query_bounds_of(c->db, q->kind, id, s, e, b, n, true, &q->opts, &q->twa, &out, &nb);
     } else if (q->group) {
         if (q->kind == TSDB_MULTI_BUCKETS)

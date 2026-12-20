@@ -38,7 +38,8 @@ use tsdb_client::{
 };
 
 pub use tsdb_client::{
-    LOSSY_F_ABS as TSDB_LOSSY_F_ABS, LOSSY_F_REL as TSDB_LOSSY_F_REL, LOSSY_TS_ALL as TSDB_LOSSY_TS_ALL,
+    LOSSY_F_ABS as TSDB_LOSSY_F_ABS, LOSSY_F_DEADBAND as TSDB_LOSSY_F_DEADBAND, LOSSY_F_REL as TSDB_LOSSY_F_REL,
+    LOSSY_F_SWINGDOOR as TSDB_LOSSY_F_SWINGDOOR, LOSSY_TS_ALL as TSDB_LOSSY_TS_ALL,
     LOSSY_TS_NOW as TSDB_LOSSY_TS_NOW, LossyBound as EmbeddedLossyBound, LossyConfig as EmbeddedLossyConfig,
     LossyMode as EmbeddedLossyMode, WRITE_EXACT as TSDB_WRITE_EXACT,
 };
@@ -794,7 +795,13 @@ impl Db {
     }
 
     fn lossy_to_sys(l: &LossyConfig) -> sys::tsdb_lossy {
-        sys::tsdb_lossy { mode: l.mode as sys::tsdb_lossy_mode, exp: l.exp, band: l.band, from_ts: l.from_ts }
+        sys::tsdb_lossy {
+            mode: l.mode as sys::tsdb_lossy_mode,
+            exp: l.exp,
+            band: l.band,
+            from_ts: l.from_ts,
+            max_gap_ms: l.max_gap_ms,
+        }
     }
 
     fn lossy_from_sys(l: &sys::tsdb_lossy) -> LossyConfig {
@@ -803,9 +810,11 @@ impl Db {
             sys::TSDB_LOSSY_STEP2 => LossyMode::Step2,
             sys::TSDB_LOSSY_MANTISSA => LossyMode::Mantissa,
             sys::TSDB_LOSSY_BOUND => LossyMode::Bound,
+            sys::TSDB_LOSSY_DEADBAND => LossyMode::Deadband,
+            sys::TSDB_LOSSY_SWINGDOOR => LossyMode::SwingDoor,
             _ => LossyMode::None,
         };
-        LossyConfig { mode, exp: l.exp, band: l.band, from_ts: l.from_ts }
+        LossyConfig { mode, exp: l.exp, band: l.band, from_ts: l.from_ts, max_gap_ms: l.max_gap_ms }
     }
 
     /// Creates a series with opt-in error-bounded lossy compression (`tsdb_series_create_lossy`).

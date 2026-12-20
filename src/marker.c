@@ -288,9 +288,45 @@ void mk_lossy_hist_get(const uint8_t *buf, uint32_t i, uint8_t *mode, int8_t *ex
     memcpy(band, p + 16, 8);
 }
 
-static bool lossy_entry_fields_ok(uint8_t mode, int8_t exp, double band)
+void mk_lossy_fhist_put(uint8_t *buf, uint32_t i, uint8_t mode, int8_t exp, int64_t from_ts, double band,
+                        int64_t max_gap_ms)
 {
-    if (mode > 4)
+    uint8_t *p = buf + (size_t)i * MK_LOSSY_FILTER_HIST_ENTRY;
+    memset(p, 0, MK_LOSSY_FILTER_HIST_ENTRY);
+    p[0] = mode;
+    p[1] = (uint8_t)exp;
+    put64(p + 8, (uint64_t)from_ts);
+    double b = (mode == 4 || mode == 5 || mode == 6) ? band : 0.0;
+    memcpy(p + 16, &b, 8);
+    int64_t mg = (mode == 5 || mode == 6) ? max_gap_ms : 0;
+    put64(p + 24, (uint64_t)mg);
+}
+
+void mk_lossy_fhist_get(const uint8_t *buf, uint32_t i, uint8_t *mode, int8_t *exp, int64_t *from_ts, double *band,
+                        int64_t *max_gap_ms)
+{
+    const uint8_t *p = buf + (size_t)i * MK_LOSSY_FILTER_HIST_ENTRY;
+    *mode = p[0];
+    *exp = (int8_t)p[1];
+    *from_ts = (int64_t)get64(p + 8);
+    memcpy(band, p + 16, 8);
+    *max_gap_ms = (int64_t)get64(p + 24);
+}
+
+static bool lossy_entry_fields_ok(uint8_t mode, int8_t exp, double band, int64_t max_gap_ms, bool allow_filter)
+{
+    if (mode == 5 || mode == 6) {
+        if (!allow_filter || exp != 0 || max_gap_ms < 0 || !isfinite(band) || !(band >= 0.0))
+            return false;
+        if (band == 0.0) {
+            uint64_t bb;
+            memcpy(&bb, &band, 8);
+            if (bb != 0)
+                return false;
+        }
+        return true;
+    }
+    if (mode > 4 || max_gap_ms != 0)
         return false;
     if (mode == 4)
         return isfinite(band) && band > 0.0 && exp == 0;
@@ -594,8 +630,9 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
             return TSDB_ERR_CORRUPT;
         break;
     case MK_LOSSY:
-        if (m->flags == 0) {
-            if (bn != 32)
+        if (m->flags == 0 || m->flags == MK_LOSSY_FILTER) {
+            bool is_flt = (m->flags & MK_LOSSY_FILTER) != 0;
+            if (bn != (is_flt ? 40u : 32u))
                 return TSDB_ERR_CORRUPT;
             m->u.lossy.series = load32(b);
             m->u.lossy.mode = b[4];
@@ -604,12 +641,17 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
             m->u.lossy.from_ts = (int64_t)get64(b + 8);
             memcpy(&m->u.lossy.band, b + 16, 8);
             m->u.lossy.record_off = get64(b + 24);
+            m->u.lossy.max_gap_ms = is_flt ? (int64_t)get64(b + 32) : 0;
+            m->u.lossy.is_filter = is_flt ? 1 : 0;
             if ((m->u.lossy.rec_flags & ~1u) != 0 ||
-                !lossy_entry_fields_ok(m->u.lossy.mode, m->u.lossy.exp, m->u.lossy.band))
+                (is_flt && m->u.lossy.mode != 5 && m->u.lossy.mode != 6) ||
+                !lossy_entry_fields_ok(m->u.lossy.mode, m->u.lossy.exp, m->u.lossy.band, m->u.lossy.max_gap_ms, is_flt))
                 return TSDB_ERR_CORRUPT;
-        } else if (m->flags == MK_LOSSY_CREATE) {
+        } else if (m->flags == MK_LOSSY_CREATE || m->flags == (MK_LOSSY_CREATE | MK_LOSSY_FILTER)) {
             /* Fixed header (28 bytes): u32 series, u32 vtype, u8 sflags, u8[3] 0, u64 record_off, u32 nhist,
-             * u32 name_len; then name[pad4(name_len)] + nhist * 24 bytes. */
+             * u32 name_len; then name[pad4(name_len)] + nhist * (24 or 32 if MK_LOSSY_FILTER) bytes. */
+            bool is_flt = (m->flags & MK_LOSSY_FILTER) != 0;
+            size_t esz = is_flt ? MK_LOSSY_FILTER_HIST_ENTRY : MK_LOSSY_HIST_ENTRY;
             if (bn < 28 || !zeros(b, 9, 12))
                 return TSDB_ERR_CORRUPT;
             uint32_t sid = load32(b);
@@ -622,23 +664,31 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
                 nh == 0 || nh > MK_LOSSY_HIST_MAX || nl == 0 || nl > MK_SNAME_MAX)
                 return TSDB_ERR_CORRUPT;
             size_t h_off = 28 + pad4(nl);
-            size_t want_bn = h_off + (size_t)nh * MK_LOSSY_HIST_ENTRY;
+            size_t want_bn = h_off + (size_t)nh * esz;
             if (bn != want_bn || !zeros(b, 28 + nl, h_off) || !sname_ok((const char *)b + 28, nl))
                 return TSDB_ERR_CORRUPT;
             int64_t prev_ft = INT64_MIN;
+            bool saw_flt = false;
             for (uint32_t i = 0; i < nh; i++) {
-                const uint8_t *ep = b + h_off + (size_t)i * MK_LOSSY_HIST_ENTRY;
+                const uint8_t *ep = b + h_off + (size_t)i * esz;
                 if (!zeros(ep, 2, 8))
                     return TSDB_ERR_CORRUPT;
                 uint8_t em;
                 int8_t ee;
-                int64_t ft;
+                int64_t ft, mg = 0;
                 double eb;
-                mk_lossy_hist_get(b + h_off, i, &em, &ee, &ft, &eb);
-                if (!lossy_entry_fields_ok(em, ee, eb) || ft == INT64_MAX || (i > 0 && ft <= prev_ft))
+                if (is_flt)
+                    mk_lossy_fhist_get(b + h_off, i, &em, &ee, &ft, &eb, &mg);
+                else
+                    mk_lossy_hist_get(b + h_off, i, &em, &ee, &ft, &eb);
+                if (!lossy_entry_fields_ok(em, ee, eb, mg, is_flt) || ft == INT64_MAX || (i > 0 && ft <= prev_ft))
                     return TSDB_ERR_CORRUPT;
+                if (em == 5 || em == 6)
+                    saw_flt = true;
                 prev_ft = ft;
             }
+            if (is_flt && !saw_flt)
+                return TSDB_ERR_CORRUPT;
             m->u.lossy.series = sid;
             m->u.lossy.vtype = vt;
             m->u.lossy.sflags = sfl;
@@ -647,13 +697,17 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
             m->u.lossy.name = (const char *)b + 28;
             m->u.lossy.name_len = nl;
             m->u.lossy.hist = b + h_off;
-        } else if (m->flags == MK_LOSSY_RULE) {
-            /* Fixed header (48 bytes):
+            m->u.lossy.is_filter = is_flt ? 1 : 0;
+        } else if (m->flags == MK_LOSSY_RULE || m->flags == (MK_LOSSY_RULE | MK_LOSSY_FILTER)) {
+            /* Fixed header (48 bytes, or 56 with MK_LOSSY_FILTER):
              *   u32 first_id, u8 mode, i8 exp, u16 sel_kind,
              *   u16 rule_flags, u16 0, u32 pat_len,
              *   i64 from_ts, f64 band, u64 rule_id, u64 record_off,
+             *   [i64 max_gap_ms if MK_LOSSY_FILTER],
              *   then pat[pad4(pat_len)] (zero-padded). */
-            if (bn < 48 || !zeros(b, 10, 12))
+            bool is_flt = (m->flags & MK_LOSSY_FILTER) != 0;
+            size_t hdr_sz = is_flt ? 56u : 48u;
+            if (bn < hdr_sz || !zeros(b, 10, 12))
                 return TSDB_ERR_CORRUPT;
             uint32_t first_id = load32(b);
             uint8_t em = b[4];
@@ -666,11 +720,13 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
             memcpy(&eb, b + 24, 8);
             uint64_t rid = get64(b + 32);
             uint64_t roff = get64(b + 40);
+            int64_t mg = is_flt ? (int64_t)get64(b + 48) : 0;
             if (sk > 3 || (rfl & ~1u) != 0 || rid == 0 || ft == INT64_MAX || pl >= MK_LOSSY_RULE_PAT_MAX ||
-                (sk == 0 ? pl != 0 : pl == 0) || !lossy_entry_fields_ok(em, ee, eb))
+                (sk == 0 ? pl != 0 : pl == 0) || (is_flt && em != 5 && em != 6) ||
+                !lossy_entry_fields_ok(em, ee, eb, mg, is_flt))
                 return TSDB_ERR_CORRUPT;
-            size_t want_bn = 48 + pad4(pl);
-            if (bn != want_bn || !zeros(b, 48 + pl, want_bn) || (pl > 0 && memchr(b + 48, 0, pl) != NULL))
+            size_t want_bn = hdr_sz + pad4(pl);
+            if (bn != want_bn || !zeros(b, hdr_sz + pl, want_bn) || (pl > 0 && memchr(b + hdr_sz, 0, pl) != NULL))
                 return TSDB_ERR_CORRUPT;
             m->u.lossy.series = first_id;
             m->u.lossy.mode = em;
@@ -679,10 +735,12 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
             m->u.lossy.rule_flags = rfl;
             m->u.lossy.from_ts = ft;
             m->u.lossy.band = eb;
+            m->u.lossy.max_gap_ms = mg;
             m->u.lossy.rule_id = rid;
             m->u.lossy.record_off = roff;
-            m->u.lossy.name = pl ? (const char *)b + 48 : NULL;
+            m->u.lossy.name = pl ? (const char *)b + hdr_sz : NULL;
             m->u.lossy.name_len = pl;
+            m->u.lossy.is_filter = is_flt ? 1 : 0;
         } else if (m->flags == MK_LOSSY_RULE_DROP) {
             /* Fixed 24 bytes: u32 end_id, u32 0, u64 rule_id, u64 record_off. */
             if (bn != 24 || !zeros(b, 4, 8))
@@ -801,23 +859,29 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
         bn = 24;
         break;
     case MK_LOSSY:
-        if (m->flags == 0) {
-            if (m->u.lossy.mode > 4 || (m->u.lossy.rec_flags & ~1u) != 0)
+        if (m->flags == 0 || m->flags == MK_LOSSY_FILTER) {
+            bool is_flt = (m->flags & MK_LOSSY_FILTER) != 0;
+            if ((is_flt ? (m->u.lossy.mode != 5 && m->u.lossy.mode != 6) : (m->u.lossy.mode > 4)) ||
+                (m->u.lossy.rec_flags & ~1u) != 0)
                 return TSDB_ERR_INVALID;
-            bn = 32;
-        } else if (m->flags == MK_LOSSY_CREATE) {
+            bn = is_flt ? 40u : 32u;
+        } else if (m->flags == MK_LOSSY_CREATE || m->flags == (MK_LOSSY_CREATE | MK_LOSSY_FILTER)) {
+            bool is_flt = (m->flags & MK_LOSSY_FILTER) != 0;
+            size_t esz = is_flt ? MK_LOSSY_FILTER_HIST_ENTRY : MK_LOSSY_HIST_ENTRY;
             if (m->u.lossy.nhist == 0 || m->u.lossy.nhist > MK_LOSSY_HIST_MAX || !m->u.lossy.hist ||
                 m->u.lossy.name_len == 0 || m->u.lossy.name_len > MK_SNAME_MAX || !m->u.lossy.name)
                 return TSDB_ERR_INVALID;
-            bn = 28 + pad4(m->u.lossy.name_len) + (size_t)m->u.lossy.nhist * MK_LOSSY_HIST_ENTRY;
-        } else if (m->flags == MK_LOSSY_RULE) {
-            if (m->u.lossy.mode > 4 || m->u.lossy.sel_kind > 3 || (m->u.lossy.rule_flags & ~1u) != 0 ||
+            bn = 28 + pad4(m->u.lossy.name_len) + (size_t)m->u.lossy.nhist * esz;
+        } else if (m->flags == MK_LOSSY_RULE || m->flags == (MK_LOSSY_RULE | MK_LOSSY_FILTER)) {
+            bool is_flt = (m->flags & MK_LOSSY_FILTER) != 0;
+            if ((is_flt ? (m->u.lossy.mode != 5 && m->u.lossy.mode != 6) : (m->u.lossy.mode > 4)) ||
+                m->u.lossy.sel_kind > 3 || (m->u.lossy.rule_flags & ~1u) != 0 ||
                 m->u.lossy.rule_id == 0 || m->u.lossy.from_ts == INT64_MAX ||
                 m->u.lossy.name_len >= MK_LOSSY_RULE_PAT_MAX ||
                 (m->u.lossy.sel_kind == 0 ? m->u.lossy.name_len != 0
                                           : (m->u.lossy.name_len == 0 || !m->u.lossy.name)))
                 return TSDB_ERR_INVALID;
-            bn = 48 + pad4(m->u.lossy.name_len);
+            bn = (is_flt ? 56u : 48u) + pad4(m->u.lossy.name_len);
         } else if (m->flags == MK_LOSSY_RULE_DROP) {
             if (m->u.lossy.rule_id == 0)
                 return TSDB_ERR_INVALID;
@@ -974,7 +1038,7 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
         put64(b + 16, m->u.session.seq);
         break;
     case MK_LOSSY:
-        if (m->flags == 0) {
+        if (m->flags == 0 || m->flags == MK_LOSSY_FILTER) {
             store32(b, m->u.lossy.series);
             b[4] = m->u.lossy.mode;
             b[5] = (uint8_t)m->u.lossy.exp;
@@ -982,7 +1046,10 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
             put64(b + 8, (uint64_t)m->u.lossy.from_ts);
             memcpy(b + 16, &m->u.lossy.band, 8);
             put64(b + 24, m->u.lossy.record_off);
-        } else if (m->flags == MK_LOSSY_CREATE) {
+            if (m->flags & MK_LOSSY_FILTER)
+                put64(b + 32, (uint64_t)m->u.lossy.max_gap_ms);
+        } else if (m->flags == MK_LOSSY_CREATE || m->flags == (MK_LOSSY_CREATE | MK_LOSSY_FILTER)) {
+            size_t esz = (m->flags & MK_LOSSY_FILTER) ? MK_LOSSY_FILTER_HIST_ENTRY : MK_LOSSY_HIST_ENTRY;
             store32(b, m->u.lossy.series);
             store32(b + 4, m->u.lossy.vtype);
             b[8] = m->u.lossy.sflags;
@@ -991,8 +1058,10 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
             store32(b + 24, m->u.lossy.name_len);
             memcpy(b + 28, m->u.lossy.name, m->u.lossy.name_len);
             size_t h_off = 28 + pad4(m->u.lossy.name_len);
-            memcpy(b + h_off, m->u.lossy.hist, (size_t)m->u.lossy.nhist * MK_LOSSY_HIST_ENTRY);
-        } else if (m->flags == MK_LOSSY_RULE) {
+            memcpy(b + h_off, m->u.lossy.hist, (size_t)m->u.lossy.nhist * esz);
+        } else if (m->flags == MK_LOSSY_RULE || m->flags == (MK_LOSSY_RULE | MK_LOSSY_FILTER)) {
+            bool is_flt = (m->flags & MK_LOSSY_FILTER) != 0;
+            size_t hdr_sz = is_flt ? 56u : 48u;
             store32(b, m->u.lossy.series);
             b[4] = m->u.lossy.mode;
             b[5] = (uint8_t)m->u.lossy.exp;
@@ -1003,8 +1072,10 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
             memcpy(b + 24, &m->u.lossy.band, 8);
             put64(b + 32, m->u.lossy.rule_id);
             put64(b + 40, m->u.lossy.record_off);
+            if (is_flt)
+                put64(b + 48, (uint64_t)m->u.lossy.max_gap_ms);
             if (m->u.lossy.name_len)
-                memcpy(b + 48, m->u.lossy.name, m->u.lossy.name_len);
+                memcpy(b + hdr_sz, m->u.lossy.name, m->u.lossy.name_len);
         } else {
             store32(b, m->u.lossy.series);
             put64(b + 8, m->u.lossy.rule_id);

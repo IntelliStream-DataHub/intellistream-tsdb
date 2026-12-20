@@ -284,10 +284,11 @@ final class Native {
             JAVA_LONG.withName("id"), JAVA_LONG.withName("estimate"), JAVA_LONG.withName("error"))
             .withName("tsdb_hot");
 
-    /** tsdb_lossy: mode (int), exp (int), band (double), from_ts (long). */
+    /** tsdb_lossy: mode (int), exp (int), band (double), from_ts (long), max_gap_ms (long). */
     static final StructLayout LOSSY = MemoryLayout.structLayout(
             JAVA_INT.withName("mode"), JAVA_INT.withName("exp"),
-            JAVA_DOUBLE.withName("band"), JAVA_LONG.withName("from_ts"))
+            JAVA_DOUBLE.withName("band"), JAVA_LONG.withName("from_ts"),
+            JAVA_LONG.withName("max_gap_ms"))
             .withName("tsdb_lossy");
 
     /* tsdb_multi_kind and the trim flags */

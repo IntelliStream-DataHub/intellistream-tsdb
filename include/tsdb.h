@@ -283,13 +283,16 @@ typedef enum tsdb_lossy_mode {
     TSDB_LOSSY_STEP2 = 2,    /* step = 2^-exp  (f32: -10..24, f64: -10..30); max error = step/2 */
     TSDB_LOSSY_MANTISSA = 3, /* keep exp stored mantissa bits (f32: 1..22, f64: 1..51); rel error = 2^-(exp+1) */
     TSDB_LOSSY_BOUND = 4,    /* arbitrary error bound +-band > 0 (adaptive arb-q + int-PLA, BLK_QUANT_STEP) */
+    TSDB_LOSSY_DEADBAND = 5, /* declared client-side deadband / store-on-change (band >= 0, max_gap_ms >= 0) */
+    TSDB_LOSSY_SWINGDOOR = 6, /* declared client-side swinging door compression (band >= 0, max_gap_ms >= 0) */
 } tsdb_lossy_mode;
 
 typedef struct tsdb_lossy {
     tsdb_lossy_mode mode;
-    int32_t exp;     /* STEP10 / STEP2 / MANTISSA exponent; 0 for NONE and BOUND */
-    double band;     /* BOUND: absolute error bound e > 0; 0.0 for all other modes */
-    int64_t from_ts; /* effective from this timestamp (inclusive); INT64_MIN = all timestamps / now */
+    int32_t exp;        /* STEP10 / STEP2 / MANTISSA exponent; 0 for NONE, BOUND, DEADBAND, SWINGDOOR */
+    double band;        /* BOUND: e > 0; DEADBAND/SWINGDOOR: e >= 0 (0.0 = exact store-on-change); 0.0 otherwise */
+    int64_t from_ts;    /* effective from this timestamp (inclusive); INT64_MIN = all timestamps / now */
+    int64_t max_gap_ms; /* DEADBAND/SWINGDOOR: forced-write max gap >= 0 (0 = unbounded); must be 0 for NONE..BOUND */
 } tsdb_lossy;
 
 #define TSDB_LOSSY_HISTORY_MAX 64
@@ -297,8 +300,10 @@ typedef struct tsdb_lossy {
 #define TSDB_LOSSY_TS_ALL INT64_MIN /* for tsdb_series_create_lossy: effective for all timestamps */
 
 enum {
-    TSDB_LOSSY_F_ABS = 1u << 0, /* range includes an absolute-error lossy mode (STEP10, STEP2, BOUND) */
-    TSDB_LOSSY_F_REL = 1u << 1, /* range includes a relative-error lossy mode (MANTISSA) */
+    TSDB_LOSSY_F_ABS = 1u << 0,       /* range includes an absolute-error lossy mode (STEP10, STEP2, BOUND) */
+    TSDB_LOSSY_F_REL = 1u << 1,       /* range includes a relative-error lossy mode (MANTISSA) */
+    TSDB_LOSSY_F_DEADBAND = 1u << 2,  /* answer span includes a declared DEADBAND filter */
+    TSDB_LOSSY_F_SWINGDOOR = 1u << 3, /* answer span includes a declared SWINGDOOR filter */
 };
 
 enum {

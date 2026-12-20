@@ -862,6 +862,8 @@ pub const TSDB_LOSSY_STEP10: tsdb_lossy_mode = 1;
 pub const TSDB_LOSSY_STEP2: tsdb_lossy_mode = 2;
 pub const TSDB_LOSSY_MANTISSA: tsdb_lossy_mode = 3;
 pub const TSDB_LOSSY_BOUND: tsdb_lossy_mode = 4;
+pub const TSDB_LOSSY_DEADBAND: tsdb_lossy_mode = 5;
+pub const TSDB_LOSSY_SWINGDOOR: tsdb_lossy_mode = 6;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -870,6 +872,7 @@ pub struct tsdb_lossy {
     pub exp: i32,
     pub band: f64,
     pub from_ts: i64,
+    pub max_gap_ms: i64,
 }
 
 pub const TSDB_LOSSY_HISTORY_MAX: usize = 64;
@@ -878,6 +881,8 @@ pub const TSDB_LOSSY_TS_NOW: i64 = i64::MIN;
 pub const TSDB_LOSSY_TS_ALL: i64 = i64::MIN;
 pub const TSDB_LOSSY_F_ABS: u32 = 1 << 0;
 pub const TSDB_LOSSY_F_REL: u32 = 1 << 1;
+pub const TSDB_LOSSY_F_DEADBAND: u32 = 1 << 2;
+pub const TSDB_LOSSY_F_SWINGDOOR: u32 = 1 << 3;
 pub const TSDB_WRITE_EXACT: u32 = 1 << 0;
 pub const TSDB_LOSSY_SEL_ALL: u32 = 0;
 pub const TSDB_LOSSY_SEL_PREFIX: u32 = 1;

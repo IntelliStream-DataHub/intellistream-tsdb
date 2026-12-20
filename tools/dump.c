@@ -67,6 +67,7 @@
 #define DUMP_STATES_SPLIT (1u << 20) /* this exporter starts a new STATES record beyond this many bytes */
 
 enum { REC_SERIES = 1, REC_STATES = 2, REC_CHUNK = 3, REC_END = 4, REC_TRAILER = 5, REC_LOSSY = 6 };
+#define REC_LOSSY_F_MAXGAP 1u
 enum { REC_F_OPTIONAL = 1 };
 enum { CHUNK_F_NULLS = 1 };
 enum { COMP_NONE = 0, COMP_ZSTD = 1 };
@@ -89,6 +90,11 @@ static inline bool dump_lossy_mutant(const char *name)
 }
 #endif
 
+static bool dump_mode_is_filter(tsdb_lossy_mode m)
+{
+    return m == TSDB_LOSSY_DEADBAND || m == TSDB_LOSSY_SWINGDOOR;
+}
+
 static bool dump_lossy_entry_valid(tsdb_type type, const tsdb_lossy *c)
 {
     if (!c || c->from_ts == INT64_MAX)
@@ -96,8 +102,17 @@ static bool dump_lossy_entry_valid(tsdb_type type, const tsdb_lossy *c)
     uint64_t bb = 0;
     memcpy(&bb, &c->band, 8);
     if (c->mode == TSDB_LOSSY_NONE)
-        return c->exp == 0 && bb == 0;
+        return c->exp == 0 && bb == 0 && c->max_gap_ms == 0;
     if (type != TSDB_FLOAT32 && type != TSDB_FLOAT64)
+        return false;
+    if (dump_mode_is_filter(c->mode)) {
+        if (c->exp != 0 || c->max_gap_ms < 0 || !isfinite(c->band) || !(c->band >= 0.0))
+            return false;
+        if (c->band == 0.0 && bb != 0)
+            return false;
+        return true;
+    }
+    if (c->max_gap_ms != 0)
         return false;
     switch (c->mode) {
     case TSDB_LOSSY_STEP10:
@@ -126,7 +141,7 @@ static bool dump_lossy_entry_valid(tsdb_type type, const tsdb_lossy *c)
 
 static bool dump_lossy_equal(const tsdb_lossy *a, const tsdb_lossy *b)
 {
-    if (a->mode != b->mode || a->exp != b->exp || a->from_ts != b->from_ts)
+    if (a->mode != b->mode || a->exp != b->exp || a->from_ts != b->from_ts || a->max_gap_ms != b->max_gap_ms)
         return false;
     uint64_t ba = 0, bb = 0;
     memcpy(&ba, &a->band, 8);
@@ -142,7 +157,7 @@ static double dump_lossy_abs_err(const tsdb_lossy *c)
         return 0.5 * pow(10.0, -(double)c->exp);
     if (c->mode == TSDB_LOSSY_STEP2)
         return 0.5 * ldexp(1.0, -c->exp);
-    if (c->mode == TSDB_LOSSY_BOUND)
+    if (c->mode == TSDB_LOSSY_BOUND || dump_mode_is_filter(c->mode))
         return c->band;
     return 0.0;
 }
@@ -154,6 +169,13 @@ static bool dump_lossy_covers(const tsdb_lossy *sc, const tsdb_lossy *tc)
         return true;
     if (!tc || tc->mode == TSDB_LOSSY_NONE)
         return false;
+    bool s_flt = dump_mode_is_filter(sc->mode);
+    bool t_flt = dump_mode_is_filter(tc->mode);
+    if (s_flt || t_flt) {
+        if (sc->mode != tc->mode || tc->band < sc->band)
+            return false;
+        return tc->max_gap_ms == 0 || (sc->max_gap_ms > 0 && tc->max_gap_ms >= sc->max_gap_ms);
+    }
     bool s_rel = sc->mode == TSDB_LOSSY_MANTISSA;
     bool t_rel = tc->mode == TSDB_LOSSY_MANTISSA;
     if (s_rel != t_rel)
@@ -180,6 +202,10 @@ static const char *dump_lossy_fmt(const tsdb_lossy *c, char *buf, size_t len)
         snprintf(buf, len, "mantissa:%d", c->exp);
     else if (c->mode == TSDB_LOSSY_BOUND)
         snprintf(buf, len, "bound:%.17g", c->band);
+    else if (c->mode == TSDB_LOSSY_DEADBAND)
+        snprintf(buf, len, c->max_gap_ms ? "deadband:%.17g:%" PRId64 "ms" : "deadband:%.17g", c->band, c->max_gap_ms);
+    else if (c->mode == TSDB_LOSSY_SWINGDOOR)
+        snprintf(buf, len, c->max_gap_ms ? "swingdoor:%.17g:%" PRId64 "ms" : "swingdoor:%.17g", c->band, c->max_gap_ms);
     else
         snprintf(buf, len, "mode=%d", (int)c->mode);
     return buf;
@@ -187,7 +213,7 @@ static const char *dump_lossy_fmt(const tsdb_lossy *c, char *buf, size_t len)
 
 static tsdb_lossy dump_lossy_at(const tsdb_lossy *h, size_t n, int64_t ts)
 {
-    tsdb_lossy none = {TSDB_LOSSY_NONE, 0, 0.0, INT64_MIN};
+    tsdb_lossy none = {TSDB_LOSSY_NONE, 0, 0.0, INT64_MIN, 0};
     size_t i = 0;
     while (i < n && h[i].from_ts <= ts)
         i++;
@@ -710,9 +736,13 @@ static int ex_series(void *ctx, tsdb_sid id)
         if (nhist > TSDB_LOSSY_HISTORY_MAX)
             return x->rc = TSDB_ERR_CORRUPT;
         if (nhist > 0) {
+            bool has_flt = false;
+            for (size_t i = 0; i < nhist; i++)
+                if (dump_mode_is_filter(hist[i].mode))
+                    has_flt = true;
             p->n = 0;
             put_u16(p, (uint16_t)nhist);
-            put_u16(p, 0);
+            put_u16(p, has_flt ? REC_LOSSY_F_MAXGAP : 0);
             for (size_t i = 0; i < nhist; i++) {
                 uint64_t bb = 0;
                 memcpy(&bb, &hist[i].band, 8);
@@ -722,6 +752,8 @@ static int ex_series(void *ctx, tsdb_sid id)
                 put_u16(p, 0);
                 put_u32(p, 0);
                 put_u64(p, bb);
+                if (has_flt)
+                    put_u64(p, (uint64_t)hist[i].max_gap_ms);
             }
             ex_record_flags(x, REC_LOSSY, REC_F_OPTIONAL, p);
         }
@@ -2054,14 +2086,25 @@ static int im_series_prepare(importer *im)
                          im->has_lossy ? "a lossy series" : "--exact");
     }
 #endif
-    /* X5: in apply pass, check target lossy history BEFORE modifying retention, deleting, or writing any row. */
+    /* X5: in apply pass, check target lossy history BEFORE modifying retention, deleting, or writing any row.
+     * For declared filter entries (A3), extend the checked range end to the stream's range end (`im->to`). */
     if (im->apply && im->has_lossy && im->series_exists && !im->skip && im_has_target(im)) {
         int64_t lo = im->from, hi = im->to;
         bool from_header = true;
+        bool has_flt = false;
+        for (size_t i = 0; i < im->lossy_n; i++)
+            if (dump_mode_is_filter(im->lossy[i].mode))
+                has_flt = true;
         if (im->have_spans && im->t_series < im->spans_n) {
             lo = im->spans[im->t_series].lo;
             hi = im->spans[im->t_series].hi;
             from_header = false;
+            if (has_flt) {
+                if (lo >= hi)
+                    lo = im->from;
+                if (im->to > hi)
+                    hi = im->to;
+            }
         }
         if (im_check_x5(im, lo, hi, from_header))
             return -1;
@@ -2147,9 +2190,10 @@ static int im_lossy(importer *im, cur *c)
     if (im->type != TSDB_FLOAT32 && im->type != TSDB_FLOAT64)
         return IFAIL(im, "record %u (lossy settings) on non-float series: the stream is damaged", im->seq);
     uint16_t count = take_u16(c);
-    uint16_t res0 = take_u16(c);
-    if (c->bad || res0 != 0 || count == 0 || count > TSDB_LOSSY_HISTORY_MAX)
+    uint16_t rflags = take_u16(c);
+    if (c->bad || (rflags & ~REC_LOSSY_F_MAXGAP) != 0 || count == 0 || count > TSDB_LOSSY_HISTORY_MAX)
         return IFAIL(im, "record %u (lossy settings) is damaged", im->seq);
+    bool has_mg = (rflags & REC_LOSSY_F_MAXGAP) != 0;
     for (uint16_t i = 0; i < count; i++) {
         int64_t from_ts = (int64_t)take_u64(c);
         uint8_t mode = take_u8(c);
@@ -2157,11 +2201,14 @@ static int im_lossy(importer *im, cur *c)
         uint16_t r1 = take_u16(c);
         uint32_t r2 = take_u32(c);
         uint64_t bb = take_u64(c);
+        int64_t mg = has_mg ? (int64_t)take_u64(c) : 0;
         double band = 0.0;
         memcpy(&band, &bb, 8);
         if (c->bad || r1 != 0 || r2 != 0)
             return IFAIL(im, "record %u (lossy settings) is damaged", im->seq);
-        tsdb_lossy e = {.mode = (tsdb_lossy_mode)mode, .exp = exp, .band = band, .from_ts = from_ts};
+        if (!has_mg && dump_mode_is_filter((tsdb_lossy_mode)mode))
+            return IFAIL(im, "record %u (lossy settings) is damaged", im->seq);
+        tsdb_lossy e = {.mode = (tsdb_lossy_mode)mode, .exp = exp, .band = band, .from_ts = from_ts, .max_gap_ms = mg};
         if (!dump_lossy_entry_valid(im->type, &e) || (i > 0 && from_ts <= im->lossy[i - 1].from_ts))
             return IFAIL(im, "record %u (lossy settings) is damaged", im->seq);
         im->lossy[i] = e;

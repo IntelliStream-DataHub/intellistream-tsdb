@@ -2020,7 +2020,8 @@ static bool same_lossy_history(tsdb *a, tsdb *b, const char *name)
         uint64_t ba = 0, bb = 0;
         memcpy(&ba, &ha[i].band, 8);
         memcpy(&bb, &hb[i].band, 8);
-        if (ha[i].mode != hb[i].mode || ha[i].exp != hb[i].exp || ha[i].from_ts != hb[i].from_ts || ba != bb) {
+        if (ha[i].mode != hb[i].mode || ha[i].exp != hb[i].exp || ha[i].from_ts != hb[i].from_ts ||
+            ha[i].max_gap_ms != hb[i].max_gap_ms || ba != bb) {
             fprintf(stderr, "  series %s: lossy history[%zu] differs\n", name, i);
             return false;
         }
@@ -2368,6 +2369,78 @@ static void test_lossy(void)
     }
     tsdb_close(s);
     printf("lossy export/import (X2-X6): ok\n");
+
+    /* Phase E1: declared filter round-trip (DEADBAND/SWINGDOOR + max_gap_ms) and X5 filter coverage (including A3) */
+    {
+        const char *fsrc = path("flt_src"), *fdst = path("flt_dst"), *fbad = path("flt_bad");
+        const char *fquant = path("flt_quant"), *fwide = path("flt_wide"), *fdump = path("flt.tsdbdump");
+        tsdb *fs = open_db(fsrc, false);
+        tsdb_lossy db_cfg = {
+            .mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 60000};
+        tsdb_lossy sd_cfg = {
+            .mode = TSDB_LOSSY_SWINGDOOR, .band = 0.25, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0};
+        tsdb_sid f_db = 0, f_sd = 0, f_a3 = 0;
+        OK(tsdb_series_create_lossy(fs, "e1.db", TSDB_FLOAT64, NULL, 0, &db_cfg, &f_db));
+        OK(tsdb_series_create_lossy(fs, "e1.sd", TSDB_FLOAT64, NULL, 0, &sd_cfg, &f_sd));
+        OK(tsdb_series_create(fs, "e1.a3", TSDB_FLOAT64, NULL, &f_a3));
+        int64_t fts[2] = {1000, 2000};
+        double fvs[2] = {10.123, 20.456};
+        tsdb_values fcol = {.type = TSDB_FLOAT64, .values = fvs, .valid = NULL};
+        OK(tsdb_insert_series_values(fs, f_db, fts, &fcol, 2));
+        OK(tsdb_insert_series_values(fs, f_sd, fts, &fcol, 2));
+        OK(tsdb_insert_series_values(fs, f_a3, fts, &fcol, 1));
+        /* Deadband starts AFTER last stored row (5000 > 1000) -> A3 extends X5 check to stream range end! */
+        tsdb_lossy a3_cfg = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = 5000, .max_gap_ms = 30000};
+        OK(tsdb_series_set_lossy(fs, f_a3, &a3_cfg, NULL));
+        CHECK(RUN(NULL, NULL, fsrc, "export", "--from", "0", "--to", "10000", "-o", fdump) == 0);
+
+        /* Round-trip into fresh target preserves mode, band, max_gap_ms */
+        CHECK(RUN(NULL, NULL, fdst, "import", fdump) == 0);
+        tsdb *fd = open_db(fdst, true);
+        CHECK(same_lossy_history(fs, fd, "e1.db"));
+        CHECK(same_lossy_history(fs, fd, "e1.sd"));
+        CHECK(same_lossy_history(fs, fd, "e1.a3"));
+        tsdb_close(fd);
+
+        /* X5: target with smaller band is refused */
+        tsdb *fb = open_db(fbad, false);
+        tsdb_lossy tight = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.1, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0};
+        tsdb_sid bid = 0;
+        OK(tsdb_series_create_lossy(fb, "e1.db", TSDB_FLOAT64, NULL, 0, &tight, &bid));
+        tsdb_close(fb);
+        CHECK(RUN(NULL, NULL, fbad, "import", fdump, "--merge") != 0);
+
+        /* X5: target with tighter max_gap_ms (1s < stream's 60s) is refused */
+        const char *fgap = path("e1_gap_tight");
+        tsdb *fg = open_db(fgap, false);
+        tsdb_lossy tgap = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 1000};
+        tsdb_sid gid = 0;
+        OK(tsdb_series_create_lossy(fg, "e1.db", TSDB_FLOAT64, NULL, 0, &tgap, &gid));
+        tsdb_close(fg);
+        CHECK(RUN(NULL, NULL, fgap, "import", fdump, "--merge") != 0);
+
+        /* X5: target with STEP10 does NOT cover DEADBAND */
+        tsdb *fq = open_db(fquant, false);
+        tsdb_lossy qcfg = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = TSDB_LOSSY_TS_ALL};
+        tsdb_sid qid = 0;
+        OK(tsdb_series_create_lossy(fq, "e1.db", TSDB_FLOAT64, NULL, 0, &qcfg, &qid));
+        tsdb_close(fq);
+        CHECK(RUN(NULL, NULL, fquant, "import", fdump, "--merge") != 0);
+
+        /* X5: target with matching mode and band >= stream band succeeds (including A3 post-last-row span) */
+        tsdb *fw = open_db(fwide, false);
+        tsdb_lossy w_db = {.mode = TSDB_LOSSY_DEADBAND, .band = 1.0, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0};
+        tsdb_lossy w_sd = {.mode = TSDB_LOSSY_SWINGDOOR, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0};
+        tsdb_sid wid = 0;
+        OK(tsdb_series_create_lossy(fw, "e1.db", TSDB_FLOAT64, NULL, 0, &w_db, &wid));
+        OK(tsdb_series_create_lossy(fw, "e1.sd", TSDB_FLOAT64, NULL, 0, &w_sd, &wid));
+        OK(tsdb_series_create_lossy(fw, "e1.a3", TSDB_FLOAT64, NULL, 0, &w_db, &wid));
+        tsdb_close(fw);
+        CHECK(RUN(NULL, NULL, fwide, "import", fdump, "--merge") == 0);
+
+        tsdb_close(fs);
+        printf("lossy filter export/import (X5/A3): ok\n");
+    }
 }
 
 /* A database of disk format 7 (dense 32-bit ids and a CATALOG) is refused by the CLI and by tsdbd: both exit 1

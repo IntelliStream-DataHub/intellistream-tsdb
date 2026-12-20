@@ -659,6 +659,10 @@ pub const LOSSY_TS_ALL: i64 = i64::MIN;
 pub const LOSSY_F_ABS: u32 = 1 << 0;
 /// Lossy error-bound flag: range includes a relative-error lossy mode (`MANTISSA`).
 pub const LOSSY_F_REL: u32 = 1 << 1;
+/// Lossy error-bound flag: answer span includes a declared `DEADBAND` filter.
+pub const LOSSY_F_DEADBAND: u32 = 1 << 2;
+/// Lossy error-bound flag: answer span includes a declared `SWINGDOOR` filter.
+pub const LOSSY_F_SWINGDOOR: u32 = 1 << 3;
 /// Write flag bypassing lossy rounding on insert/replace (`TSDB_WRITE_EXACT`).
 pub const WRITE_EXACT: u32 = 1 << 0;
 
@@ -677,6 +681,10 @@ pub enum LossyMode {
     Mantissa = 3,
     /// Arbitrary error bound `±band > 0` (adaptive quantization + integer-slope PLA).
     Bound = 4,
+    /// Declared client-side deadband / store-on-change filter (`band >= 0`, `max_gap_ms >= 0`).
+    Deadband = 5,
+    /// Declared client-side swinging door filter (`band >= 0`, `max_gap_ms >= 0`).
+    SwingDoor = 6,
 }
 
 impl LossyMode {
@@ -687,6 +695,8 @@ impl LossyMode {
             2 => Some(Self::Step2),
             3 => Some(Self::Mantissa),
             4 => Some(Self::Bound),
+            5 => Some(Self::Deadband),
+            6 => Some(Self::SwingDoor),
             _ => None,
         }
     }
@@ -695,14 +705,16 @@ impl LossyMode {
 /// Per-series opt-in lossy compression configuration (`tsdb_lossy`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LossyConfig {
-    /// Quantization mode (`LossyMode::None` for exact lossless).
+    /// Quantization or declared filter mode (`LossyMode::None` for exact lossless).
     pub mode: LossyMode,
-    /// Exponent for `Step10` / `Step2` / `Mantissa`; 0 for `None` and `Bound`.
+    /// Exponent for `Step10` / `Step2` / `Mantissa`; 0 for `None`, `Bound`, `Deadband`, and `SwingDoor`.
     pub exp: i32,
-    /// Absolute error bound `> 0` for `Bound`; 0.0 for all other modes.
+    /// Error bound (`> 0` for `Bound`; `>= 0` for `Deadband`/`SwingDoor`; 0.0 for all other modes).
     pub band: f64,
     /// Inclusive effective timestamp (`LOSSY_TS_ALL` / `LOSSY_TS_NOW` = `i64::MIN`).
     pub from_ts: i64,
+    /// Forced-write max gap in ms for `Deadband` / `SwingDoor` (`>= 0`, `0` = unbounded); must be `0` otherwise.
+    pub max_gap_ms: i64,
 }
 
 impl Default for LossyConfig {
@@ -714,32 +726,48 @@ impl Default for LossyConfig {
 impl LossyConfig {
     /// Exact lossless configuration (`TSDB_LOSSY_NONE`).
     pub const fn lossless() -> Self {
-        Self { mode: LossyMode::None, exp: 0, band: 0.0, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::None, exp: 0, band: 0.0, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
     }
 
     /// Decimal step `10^-exp` (e.g. `exp = 2` -> step 0.01, max error ±0.005).
     pub const fn step10(exp: i32) -> Self {
-        Self { mode: LossyMode::Step10, exp, band: 0.0, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::Step10, exp, band: 0.0, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
     }
 
     /// Binary step `2^-exp`.
     pub const fn step2(exp: i32) -> Self {
-        Self { mode: LossyMode::Step2, exp, band: 0.0, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::Step2, exp, band: 0.0, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
     }
 
     /// Mantissa truncation keeping `bits` stored mantissa bits.
     pub const fn mantissa(bits: i32) -> Self {
-        Self { mode: LossyMode::Mantissa, exp: bits, band: 0.0, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::Mantissa, exp: bits, band: 0.0, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
     }
 
     /// Arbitrary absolute error bound `±band > 0` (Option B).
     pub const fn bound(band: f64) -> Self {
-        Self { mode: LossyMode::Bound, exp: 0, band, from_ts: LOSSY_TS_ALL }
+        Self { mode: LossyMode::Bound, exp: 0, band, from_ts: LOSSY_TS_ALL, max_gap_ms: 0 }
+    }
+
+    /// Declared client-side deadband / store-on-change filter (`band >= 0`, `max_gap_ms >= 0`).
+    pub const fn deadband(band: f64, max_gap_ms: i64) -> Self {
+        Self { mode: LossyMode::Deadband, exp: 0, band, from_ts: LOSSY_TS_ALL, max_gap_ms }
+    }
+
+    /// Declared client-side swinging door filter (`band >= 0`, `max_gap_ms >= 0`).
+    pub const fn swingdoor(band: f64, max_gap_ms: i64) -> Self {
+        Self { mode: LossyMode::SwingDoor, exp: 0, band, from_ts: LOSSY_TS_ALL, max_gap_ms }
     }
 
     /// Sets the inclusive `from_ts` timestamp for setting changes or history entries.
     pub const fn from_ts(mut self, ts: i64) -> Self {
         self.from_ts = ts;
+        self
+    }
+
+    /// Sets `max_gap_ms` (forced-write interval for declared filter modes; `0` = unbounded).
+    pub const fn max_gap_ms(mut self, ms: i64) -> Self {
+        self.max_gap_ms = ms;
         self
     }
 }

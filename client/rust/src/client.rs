@@ -2551,16 +2551,29 @@ impl Client {
         if cfg.exp < i8::MIN as i32 || cfg.exp > i8::MAX as i32 {
             return Err(Error::Server(Status::Invalid));
         }
-        let band = if cfg.mode == LossyMode::Bound { cfg.band } else { 0.0 };
+        let is_flt = matches!(cfg.mode, LossyMode::Deadband | LossyMode::SwingDoor);
+        let band = if cfg.mode == LossyMode::Bound || is_flt { cfg.band } else { 0.0 };
         if cfg.mode == LossyMode::Bound && (!band.is_finite() || band <= 0.0) {
             return Err(Error::Server(Status::Invalid));
         }
+        if is_flt {
+            if cfg.exp != 0 || cfg.max_gap_ms < 0 || !band.is_finite() || band < 0.0 {
+                return Err(Error::Server(Status::Invalid));
+            }
+            if band == 0.0 && band.to_bits() != 0 {
+                return Err(Error::Server(Status::Invalid));
+            }
+        } else if cfg.max_gap_ms != 0 {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let mg = if is_flt { cfg.max_gap_ms } else { 0 };
         f.u8(cfg.mode as u8)
             .u8(cfg.exp as i8 as u8)
             .u16(0)
             .u32(0)
             .i64(cfg.from_ts)
-            .u64(band.to_bits());
+            .u64(band.to_bits())
+            .i64(mg);
         Ok(())
     }
 
@@ -2571,12 +2584,20 @@ impl Client {
         let _r1 = r.u32()?;
         let from_ts = r.i64()?;
         let band = r.f64()?;
+        let max_gap_ms = r.i64()?;
         let mode = LossyMode::from_code(mode_b)
             .ok_or_else(|| Error::Protocol(format!("unknown lossy mode {mode_b}")))?;
+        let is_flt = matches!(mode, LossyMode::Deadband | LossyMode::SwingDoor);
         if mode == LossyMode::Bound && (!band.is_finite() || band <= 0.0) {
             return Err(Error::Protocol("invalid lossy bound band".into()));
         }
-        Ok(LossyConfig { mode, exp, band, from_ts })
+        if is_flt && (exp != 0 || max_gap_ms < 0 || !band.is_finite() || band < 0.0) {
+            return Err(Error::Protocol("invalid lossy filter params".into()));
+        }
+        if !is_flt && max_gap_ms != 0 {
+            return Err(Error::Protocol("nonzero max_gap_ms on non-filter lossy mode".into()));
+        }
+        Ok(LossyConfig { mode, exp, band, from_ts, max_gap_ms })
     }
 
     /// Creates a series with opt-in error-bounded lossy compression (`SERIES_CREATE_LOSSY`, protocol 17).
@@ -2664,7 +2685,9 @@ impl Client {
         }
         let mut rec = FrameBuf::default();
         Self::write_lossy_rec(&mut rec, lossy)?;
-        let band = if lossy.mode == LossyMode::Bound { lossy.band } else { 0.0 };
+        let is_flt = matches!(lossy.mode, LossyMode::Deadband | LossyMode::SwingDoor);
+        let band = if lossy.mode == LossyMode::Bound || is_flt { lossy.band } else { 0.0 };
+        let mg = if is_flt { lossy.max_gap_ms } else { 0 };
         self.run(|c| {
             c.request(Op::SeriesLossySetMulti, |f| {
                 f.u32(series.len() as u32)
@@ -2673,6 +2696,7 @@ impl Client {
                     .u16(0)
                     .i64(lossy.from_ts)
                     .u64(band.to_bits())
+                    .i64(mg)
                     .sids(series);
             })?;
             if c.body.len() != series.len() * 8 {
@@ -2804,6 +2828,8 @@ impl Client {
         }
         let kind = selector.kind();
         let cfg = *cfg;
+        let mut check = FrameBuf::default();
+        Self::write_lossy_rec(&mut check, &cfg)?;
         self.run(|c| {
             c.request(Op::LossyRuleAdd, |f| {
                 f.u32(volume).u32(kind).u32(flags).u16(pat.len() as u16).u16(0);

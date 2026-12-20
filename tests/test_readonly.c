@@ -131,9 +131,9 @@ static size_t build(const row *s, uint8_t *b)
         return 8 + TSDB_LOSSY_WIRE_REC;
     case TSDB_OP_SERIES_LOSSY_SET_MULTI:
         put32(b, 1); b[4] = TSDB_LOSSY_STEP10; b[5] = 1; put64(b + 8, (uint64_t)TSDB_LOSSY_TS_NOW);
-        put64(b + 24, id); return 32;
+        put64(b + 32, id); return 40;
     case TSDB_OP_LOSSY_RULE_ADD:
-        /* u32 vol (0), u32 sel_kind (ALL), u32 flags (0), u16 pat_len (0), u16 0, 24B lossy */
+        /* u32 vol (0), u32 sel_kind (ALL), u32 flags (0), u16 pat_len (0), u16 0, 32B lossy */
         b[16] = TSDB_LOSSY_STEP10; b[17] = 1; put64(b + 24, (uint64_t)TSDB_LOSSY_TS_NOW);
         return 16 + TSDB_LOSSY_WIRE_REC;
     case TSDB_OP_LOSSY_RULE_DROP:

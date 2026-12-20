@@ -5043,7 +5043,7 @@ static void handle_op(req *r)
         break;
     }
     case TSDB_OP_SERIES_CREATE_LOSSY: {
-        /* u8 type, u8 flags, u16 name_len, name, u16 path_len, path, u32 nhist (1..TSDB_LOSSY_HISTORY_MAX), u32 0, nhist x 24B */
+        /* u8 type, u8 flags, u16 name_len, name, u16 path_len, path, u32 nhist (1..TSDB_LOSSY_HISTORY_MAX), u32 0, nhist x 32B */
         uint16_t n = 0, pn = 0;
         if (len < 14 || (memcpy(&n, p + 2, 2), len < 14u + n)) {
             rc = TSDB_ERR_INVALID;
@@ -5076,7 +5076,7 @@ static void handle_op(req *r)
             uint32_t ez32 = 0;
             memcpy(&ez16, ep + 2, 2);
             memcpy(&ez32, ep + 4, 4);
-            if (ez16 != 0 || ez32 != 0 || ep[0] > TSDB_LOSSY_BOUND) {
+            if (ez16 != 0 || ez32 != 0 || ep[0] > TSDB_LOSSY_SWINGDOOR) {
                 ok = false;
                 break;
             }
@@ -5084,6 +5084,7 @@ static void handle_op(req *r)
             hist[i].exp = (int8_t)ep[1];
             memcpy(&hist[i].from_ts, ep + 8, 8);
             memcpy(&hist[i].band, ep + 16, 8);
+            memcpy(&hist[i].max_gap_ms, ep + 24, 8);
         }
         if (!ok) {
             if (hist != stack_h)
@@ -5114,7 +5115,7 @@ static void handle_op(req *r)
         break;
     }
     case TSDB_OP_SERIES_LOSSY_SET: {
-        /* u64 series_id, 24B lossy record (32 bytes total) -> i64 effective_from_ts */
+        /* u64 series_id, 32B lossy record (40 bytes total) -> i64 effective_from_ts */
         if (len != 8 + TSDB_LOSSY_WIRE_REC) {
             rc = TSDB_ERR_INVALID;
             break;
@@ -5125,13 +5126,14 @@ static void handle_op(req *r)
         uint32_t ez32 = 0;
         memcpy(&ez16, p + 10, 2);
         memcpy(&ez32, p + 12, 4);
-        if (ez16 != 0 || ez32 != 0 || p[8] > TSDB_LOSSY_BOUND) {
+        if (ez16 != 0 || ez32 != 0 || p[8] > TSDB_LOSSY_SWINGDOOR) {
             rc = TSDB_ERR_INVALID;
             break;
         }
         tsdb_lossy cfg = {.mode = (tsdb_lossy_mode)p[8], .exp = (int8_t)p[9]};
         memcpy(&cfg.from_ts, p + 16, 8);
         memcpy(&cfg.band, p + 24, 8);
+        memcpy(&cfg.max_gap_ms, p + 32, 8);
         int64_t eff_ft = 0;
         if ((rc = tsdb_series_set_lossy(db, s, &cfg, &eff_ft)) == 0) {
             reply(c, r->id, 0, &eff_ft, 8, NULL, 0, NULL, 0);
@@ -5140,8 +5142,8 @@ static void handle_op(req *r)
         break;
     }
     case TSDB_OP_SERIES_LOSSY_SET_MULTI: {
-        /* u32 count, u8 mode, i8 exp, u16 0, i64 from_ts, f64 band, count x u64 ids -> count x i64 eff_from_ts */
-        if (len < 24) {
+        /* u32 count, u8 mode, i8 exp, u16 0, i64 from_ts, f64 band, i64 max_gap_ms, count x u64 ids -> count x i64 eff_from_ts */
+        if (len < 32) {
             rc = TSDB_ERR_INVALID;
             break;
         }
@@ -5149,14 +5151,16 @@ static void handle_op(req *r)
         uint16_t ez16 = 0;
         memcpy(&n, p, 4);
         memcpy(&ez16, p + 6, 2);
-        if (n == 0 || n > TSDB_LOSSY_MULTI_MAX || ez16 != 0 || p[4] > TSDB_LOSSY_BOUND || len != 24 + (size_t)n * 8) {
+        if (n == 0 || n > TSDB_LOSSY_MULTI_MAX || ez16 != 0 || p[4] > TSDB_LOSSY_SWINGDOOR ||
+            len != 32 + (size_t)n * 8) {
             rc = TSDB_ERR_INVALID;
             break;
         }
         tsdb_lossy cfg = {.mode = (tsdb_lossy_mode)p[4], .exp = (int8_t)p[5]};
         memcpy(&cfg.from_ts, p + 8, 8);
         memcpy(&cfg.band, p + 16, 8);
-        const tsdb_sid *ids = (const tsdb_sid *)(const void *)(p + 24);
+        memcpy(&cfg.max_gap_ms, p + 24, 8);
+        const tsdb_sid *ids = (const tsdb_sid *)(const void *)(p + 32);
         if ((rc = route_ids(c, ids, n, false)) != 0)
             break;
         /* P8: check rights before volume admission gates. */
@@ -5214,8 +5218,12 @@ static void handle_op(req *r)
             out[0] = (uint8_t)cur.mode;
             out[1] = (uint8_t)(int8_t)cur.exp;
             memcpy(out + 8, &cur.from_ts, 8);
-            double b = cur.mode == TSDB_LOSSY_BOUND ? cur.band : 0.0;
+            bool has_b = cur.mode == TSDB_LOSSY_BOUND || cur.mode == TSDB_LOSSY_DEADBAND ||
+                         cur.mode == TSDB_LOSSY_SWINGDOOR;
+            double b = has_b ? cur.band : 0.0;
             memcpy(out + 16, &b, 8);
+            int64_t mg = (cur.mode == TSDB_LOSSY_DEADBAND || cur.mode == TSDB_LOSSY_SWINGDOOR) ? cur.max_gap_ms : 0;
+            memcpy(out + 24, &mg, 8);
             reply(c, r->id, 0, out, sizeof out, NULL, 0, NULL, 0);
             return;
         }
@@ -5255,8 +5263,13 @@ static void handle_op(req *r)
                 o[0] = (uint8_t)hist[i].mode;
                 o[1] = (uint8_t)(int8_t)hist[i].exp;
                 memcpy(o + 8, &hist[i].from_ts, 8);
-                double b = hist[i].mode == TSDB_LOSSY_BOUND ? hist[i].band : 0.0;
+                bool has_b = hist[i].mode == TSDB_LOSSY_BOUND || hist[i].mode == TSDB_LOSSY_DEADBAND ||
+                             hist[i].mode == TSDB_LOSSY_SWINGDOOR;
+                double b = has_b ? hist[i].band : 0.0;
                 memcpy(o + 16, &b, 8);
+                int64_t mg =
+                    (hist[i].mode == TSDB_LOSSY_DEADBAND || hist[i].mode == TSDB_LOSSY_SWINGDOOR) ? hist[i].max_gap_ms : 0;
+                memcpy(o + 24, &mg, 8);
             }
             reply(c, r->id, 0, buf, 8 + cnt2 * TSDB_LOSSY_WIRE_REC, NULL, 0, NULL, 0);
             free(hist);
@@ -5313,13 +5326,14 @@ static void handle_op(req *r)
         uint32_t ez32 = 0;
         memcpy(&ez16, lp + 2, 2);
         memcpy(&ez32, lp + 4, 4);
-        if (ez16 != 0 || ez32 != 0 || lp[0] > TSDB_LOSSY_BOUND) {
+        if (ez16 != 0 || ez32 != 0 || lp[0] > TSDB_LOSSY_SWINGDOOR) {
             rc = TSDB_ERR_INVALID;
             break;
         }
         tsdb_lossy cfg = {.mode = (tsdb_lossy_mode)lp[0], .exp = (int8_t)lp[1]};
         memcpy(&cfg.from_ts, lp + 8, 8);
         memcpy(&cfg.band, lp + 16, 8);
+        memcpy(&cfg.max_gap_ms, lp + 24, 8);
         char pat[TSDB_LOSSY_RULE_PAT_MAX];
         if (pl > 0) {
             memcpy(pat, p + 16 + TSDB_LOSSY_WIRE_REC, pl);
@@ -5505,10 +5519,16 @@ static void handle_op(req *r)
                 o[24] = (uint8_t)rules[i].cfg.mode;
                 o[25] = (uint8_t)(int8_t)rules[i].cfg.exp;
                 memcpy(o + 32, &rules[i].cfg.from_ts, 8);
-                double b = rules[i].cfg.mode == TSDB_LOSSY_BOUND ? rules[i].cfg.band : 0.0;
+                bool has_b = rules[i].cfg.mode == TSDB_LOSSY_BOUND || rules[i].cfg.mode == TSDB_LOSSY_DEADBAND ||
+                             rules[i].cfg.mode == TSDB_LOSSY_SWINGDOOR;
+                double b = has_b ? rules[i].cfg.band : 0.0;
                 memcpy(o + 40, &b, 8);
+                int64_t mg = (rules[i].cfg.mode == TSDB_LOSSY_DEADBAND || rules[i].cfg.mode == TSDB_LOSSY_SWINGDOOR)
+                                 ? rules[i].cfg.max_gap_ms
+                                 : 0;
+                memcpy(o + 48, &mg, 8);
                 uint16_t pl16 = (uint16_t)pl;
-                memcpy(o + 48, &pl16, 2);
+                memcpy(o + 56, &pl16, 2);
                 if (pl > 0)
                     memcpy(o + TSDB_LOSSY_RULE_WIRE_HDR, rules[i].pattern, pl);
                 pos += TSDB_LOSSY_RULE_WIRE_HDR + ((pl + 7u) & ~(size_t)7u);
@@ -5590,10 +5610,16 @@ static void handle_op(req *r)
                     o[24] = (uint8_t)rules[j].cfg.mode;
                     o[25] = (uint8_t)(int8_t)rules[j].cfg.exp;
                     memcpy(o + 32, &rules[j].cfg.from_ts, 8);
-                    double b = rules[j].cfg.mode == TSDB_LOSSY_BOUND ? rules[j].cfg.band : 0.0;
+                    bool has_b = rules[j].cfg.mode == TSDB_LOSSY_BOUND || rules[j].cfg.mode == TSDB_LOSSY_DEADBAND ||
+                                 rules[j].cfg.mode == TSDB_LOSSY_SWINGDOOR;
+                    double b = has_b ? rules[j].cfg.band : 0.0;
                     memcpy(o + 40, &b, 8);
+                    int64_t mg = (rules[j].cfg.mode == TSDB_LOSSY_DEADBAND || rules[j].cfg.mode == TSDB_LOSSY_SWINGDOOR)
+                                     ? rules[j].cfg.max_gap_ms
+                                     : 0;
+                    memcpy(o + 48, &mg, 8);
                     uint16_t pl16 = (uint16_t)pl;
-                    memcpy(o + 48, &pl16, 2);
+                    memcpy(o + 56, &pl16, 2);
                     if (pl > 0)
                         memcpy(o + TSDB_LOSSY_RULE_WIRE_HDR, rules[j].pattern, pl);
                     all_len += rsz;

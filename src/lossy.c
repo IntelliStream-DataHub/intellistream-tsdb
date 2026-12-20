@@ -83,6 +83,8 @@ int lossy_mutant_parse(const char *name)
         return LOSSY_MUT_REPLICA_QUANT;
     if (strcmp(name, "gennocheck") == 0)
         return LOSSY_MUT_GEN_NO_CHECK;
+    if (strcmp(name, "filterrowsonly") == 0)
+        return LOSSY_MUT_FILTER_ROWS_ONLY;
     /* Export/import mutants handled in tools/dump.c: valid names, no engine mutation. */
     if (strcmp(name, "exporthistonce") == 0 || strcmp(name, "importmergeany") == 0 ||
         strcmp(name, "importbatchmix") == 0 || strcmp(name, "importreplaceround") == 0)
@@ -355,6 +357,11 @@ static uint32_t lossy_buf_check(const uint8_t *rec, size_t total_len, uint64_t o
 
 static size_t lossy_rule_rec_size(size_t pat_len) { return LOSSY_RULE_HDR_SIZE + pad8(pat_len); }
 
+static size_t lossy_rec_bytes(const quant_cfg *cfg)
+{
+    return (cfg && quant_mode_is_filter(cfg->mode)) ? LOSSY_FILTER_REC_SIZE : LOSSY_REC_SIZE;
+}
+
 static void lossy_rule_rec_pack(uint8_t *rec, uint64_t off, uint64_t rule_id, uint32_t first_id, uint32_t sel_kind,
                                 const char *pat, size_t pat_len, int64_t from_ts, const quant_cfg *cfg,
                                 uint32_t rule_flags)
@@ -371,9 +378,11 @@ static void lossy_rule_rec_pack(uint8_t *rec, uint64_t off, uint64_t rule_id, ui
     memcpy(rec + 18, &fl, 2);
     memcpy(rec + 20, &sk, 2);
     memcpy(rec + 22, &pl, 2);
-    double band = cfg->mode == QUANT_BOUND ? cfg->band : 0.0;
+    double band = (cfg->mode == QUANT_BOUND || quant_mode_is_filter(cfg->mode)) ? cfg->band : 0.0;
     memcpy(rec + 24, &band, 8);
     memcpy(rec + 32, &rule_id, 8);
+    int64_t mg = quant_mode_is_filter(cfg->mode) ? cfg->max_gap_ms : 0;
+    memcpy(rec + 40, &mg, 8);
     if (pat_len)
         memcpy(rec + LOSSY_RULE_HDR_SIZE, pat, pat_len);
     store32(rec, lossy_buf_check(rec, total, off));
@@ -436,10 +445,8 @@ static int lossy_rule_rec_unpack_fd(int fd, uint64_t off, uint64_t fsz, uint64_t
     size_t total = lossy_rule_rec_size(pl);
     if (off + total > fsz)
         return TSDB_ERR_CORRUPT;
-    uint64_t res = 0;
-    memcpy(&res, hdr + 40, 8);
-    if (res != 0)
-        return TSDB_ERR_CORRUPT;
+    int64_t max_gap = 0;
+    memcpy(&max_gap, hdr + 40, 8);
     uint64_t rid = 0;
     memcpy(&rid, hdr + 32, 8);
     if (rid == 0)
@@ -448,16 +455,18 @@ static int lossy_rule_rec_unpack_fd(int fd, uint64_t off, uint64_t fsz, uint64_t
     memcpy(&ft, hdr + 8, 8);
     if (ft == INT64_MAX)
         return TSDB_ERR_CORRUPT;
-    quant_cfg c = {.mode = hdr[16], .exp = (int8_t)hdr[17]};
+    quant_cfg c = {.mode = hdr[16], .exp = (int8_t)hdr[17], .max_gap_ms = max_gap};
     memcpy(&c.band, hdr + 24, 8);
-    if (c.mode > QUANT_BOUND)
+    if (c.mode > QUANT_SWINGDOOR)
         return TSDB_ERR_CORRUPT;
-    if (c.mode != QUANT_BOUND) {
+    if (!quant_mode_is_filter(c.mode) && max_gap != 0)
+        return TSDB_ERR_CORRUPT;
+    if (c.mode != QUANT_BOUND && !quant_mode_is_filter(c.mode)) {
         uint64_t bb;
         memcpy(&bb, &c.band, 8);
         if (bb != 0)
             return TSDB_ERR_CORRUPT;
-    } else if (!isfinite(c.band) || !(c.band > 0.0) || c.exp != 0) {
+    } else if (c.mode == QUANT_BOUND && (!isfinite(c.band) || !(c.band > 0.0) || c.exp != 0)) {
         return TSDB_ERR_CORRUPT;
     }
     if (!quant_cfg_valid(TSDB_FLOAT64, &c))
@@ -514,6 +523,57 @@ void lossy_rec_pack(uint8_t rec[LOSSY_REC_SIZE], uint64_t off, uint32_t sid, int
     store32(rec, lossy_rec_check(rec, off));
 }
 
+void lossy_filter_rec_pack(uint8_t rec[LOSSY_FILTER_REC_SIZE], uint64_t off, uint32_t sid, int64_t from_ts,
+                           const quant_cfg *cfg, uint16_t flags)
+{
+    memset(rec, 0, LOSSY_FILTER_REC_SIZE);
+    store32(rec + 4, sid);
+    memcpy(rec + 8, &from_ts, 8);
+    rec[16] = cfg->mode;
+    rec[17] = 0;
+    uint16_t fl = (uint16_t)((flags & LOSSY_REC_CREATE) | LOSSY_REC_FILTER);
+    memcpy(rec + 18, &fl, 2);
+    memcpy(rec + 24, &cfg->band, 8);
+    memcpy(rec + 32, &cfg->max_gap_ms, 8);
+    store32(rec, lossy_buf_check(rec, LOSSY_FILTER_REC_SIZE, off));
+}
+
+static size_t lossy_rec_pack_any(uint8_t *rec, uint64_t off, uint32_t sid, int64_t from_ts, const quant_cfg *cfg,
+                                 uint16_t flags)
+{
+    if (quant_mode_is_filter(cfg->mode)) {
+        lossy_filter_rec_pack(rec, off, sid, from_ts, cfg, flags);
+        return LOSSY_FILTER_REC_SIZE;
+    }
+    lossy_rec_pack(rec, off, sid, from_ts, cfg, (uint16_t)(flags & LOSSY_REC_CREATE));
+    return LOSSY_REC_SIZE;
+}
+
+static bool lossy_filter_rec_unpack(const uint8_t rec[LOSSY_FILTER_REC_SIZE], uint64_t off, uint32_t *sid,
+                                    int64_t *from_ts, quant_cfg *cfg, uint16_t *flags)
+{
+    if (load32(rec) != lossy_buf_check(rec, LOSSY_FILTER_REC_SIZE, off))
+        return false;
+    if (load32(rec + 20) != 0)
+        return false;
+    uint16_t fl;
+    memcpy(&fl, rec + 18, 2);
+    if ((fl & LOSSY_REC_FILTER) == 0 || (fl & ~(LOSSY_REC_FILTER | LOSSY_REC_CREATE)) != 0)
+        return false;
+    quant_cfg c = {0};
+    c.mode = rec[16];
+    c.exp = (int8_t)rec[17];
+    memcpy(&c.band, rec + 24, 8);
+    memcpy(&c.max_gap_ms, rec + 32, 8);
+    if (!quant_mode_is_filter(c.mode) || !quant_cfg_valid(TSDB_FLOAT64, &c))
+        return false;
+    *sid = load32(rec + 4);
+    memcpy(from_ts, rec + 8, 8);
+    *cfg = c;
+    *flags = (uint16_t)(fl & LOSSY_REC_CREATE);
+    return true;
+}
+
 static bool lossy_rec_unpack(const uint8_t rec[LOSSY_REC_SIZE], uint64_t off, uint32_t *sid, int64_t *from_ts,
                              quant_cfg *cfg, uint16_t *flags)
 {
@@ -554,7 +614,7 @@ bool lossy_from_api(int type, const tsdb_lossy *in, quant_cfg *out)
 {
     if (!in || !out)
         return false;
-    if (in->mode < TSDB_LOSSY_NONE || in->mode > TSDB_LOSSY_BOUND)
+    if (in->mode < TSDB_LOSSY_NONE || in->mode > TSDB_LOSSY_SWINGDOOR)
         return false;
     if (in->exp < -128 || in->exp > 127)
         return false;
@@ -562,10 +622,11 @@ bool lossy_from_api(int type, const tsdb_lossy *in, quant_cfg *out)
         .mode = (uint8_t)in->mode,
         .exp = (int8_t)in->exp,
         .band = in->band,
+        .max_gap_ms = in->max_gap_ms,
     };
     if (!quant_cfg_valid(type, &c))
         return false;
-    if (c.mode != QUANT_BOUND) {
+    if (c.mode != QUANT_BOUND && !quant_mode_is_filter(c.mode)) {
         uint64_t bb;
         memcpy(&bb, &c.band, 8);
         if (bb != 0)
@@ -582,17 +643,19 @@ void lossy_to_api(const lossy_entry *in, tsdb_lossy *out)
         out->exp = 0;
         out->band = 0.0;
         out->from_ts = TSDB_LOSSY_TS_ALL;
+        out->max_gap_ms = 0;
         return;
     }
     out->mode = (tsdb_lossy_mode)in->cfg.mode;
     out->exp = in->cfg.exp;
     out->band = in->cfg.band;
     out->from_ts = in->from_ts;
+    out->max_gap_ms = in->cfg.max_gap_ms;
 }
 
 static bool quant_cfg_equal(const quant_cfg *a, const quant_cfg *b)
 {
-    if (a->mode != b->mode || a->exp != b->exp)
+    if (a->mode != b->mode || a->exp != b->exp || a->max_gap_ms != b->max_gap_ms)
         return false;
     uint64_t ba, bb;
     memcpy(&ba, &a->band, 8);
@@ -606,6 +669,18 @@ bool lossy_is_finer(int type, const quant_cfg *old_c, const quant_cfg *new_c)
         return false; /* lossless -> anything is coarser (or unchanged) */
     if (!new_c || new_c->mode == QUANT_NONE)
         return true; /* lossy -> lossless is always finer */
+    bool old_flt = quant_mode_is_filter(old_c->mode);
+    bool new_flt = quant_mode_is_filter(new_c->mode);
+    if (old_flt || new_flt) {
+        if (old_c->mode != new_c->mode)
+            return true; /* switching modes */
+        if (new_c->band < old_c->band)
+            return true; /* shrinking band */
+        /* max_gap_ms: 0 means unbounded gap; positive is tighter forced-write interval */
+        if (new_c->max_gap_ms > 0 && (old_c->max_gap_ms == 0 || new_c->max_gap_ms < old_c->max_gap_ms))
+            return true;
+        return false;
+    }
     bool old_rel = old_c->mode == QUANT_MANTISSA;
     bool new_rel = new_c->mode == QUANT_MANTISSA;
     if (old_rel != new_rel)
@@ -658,6 +733,8 @@ static int hist_reserve_locked(lossy_state *ls, uint32_t sid)
     return hist_reserve_n_locked(ls, sid, 1);
 }
 
+static bool quant_mode_is_quant(uint8_t mode) { return mode != QUANT_NONE && !quant_mode_is_filter(mode); }
+
 static int hist_push_seq(lossy_state *ls, uint32_t sid, int64_t from_ts, const quant_cfg *cfg, bool replace_create,
                          uint64_t finer_seq)
 {
@@ -668,6 +745,7 @@ static int hist_push_seq(lossy_state *ls, uint32_t sid, int64_t from_ts, const q
     bool was_lossy = h->n > 0 && h->e[h->n - 1].cfg.mode != QUANT_NONE;
     if (replace_create) {
         h->n = 0;
+        h->has_quant = false;
     } else if (h->n > 0) {
         if (from_ts <= h->e[h->n - 1].from_ts)
             return TSDB_ERR_CORRUPT;
@@ -678,6 +756,8 @@ static int hist_push_seq(lossy_state *ls, uint32_t sid, int64_t from_ts, const q
     h->e[h->n].cfg = *cfg;
     h->e[h->n].finer_seq = finer_seq;
     h->n++;
+    if (quant_mode_is_quant(cfg->mode))
+        h->has_quant = true;
     bool now_lossy = cfg->mode != QUANT_NONE;
     if (!was_lossy && now_lossy)
         ls->active_lossy_series++;
@@ -775,6 +855,7 @@ static int hist_set_rule_locked(lossy_state *ls, uint32_t sid, int64_t from_ts, 
     h->e[0].cfg = *cfg;
     h->e[0].finer_seq = 0;
     h->has_explicit = false;
+    h->has_quant = quant_mode_is_quant(cfg->mode);
     bool now_lossy = cfg->mode != QUANT_NONE;
     if (!was_lossy && now_lossy)
         ls->active_lossy_series++;
@@ -792,6 +873,7 @@ static void hist_clear_rule_locked(lossy_state *ls, uint32_t sid)
         return;
     bool was_lossy = h->e[h->n - 1].cfg.mode != QUANT_NONE;
     h->n = 0;
+    h->has_quant = false;
     if (was_lossy && ls->active_lossy_series > 0)
         ls->active_lossy_series--;
 }
@@ -857,8 +939,8 @@ static int lossy_save_tail(lossy_state *ls, int fd, uint64_t off, uint64_t fsz)
     return 0;
 }
 
-/* Re-reads META to check whether requires=lossy is present (for M1 read-only race re-check). */
-static bool meta_has_lossy_word(int dirfd)
+/* Re-reads META to check whether a requires= bit is present (for M1 read-only race re-check). */
+static bool meta_has_req_word(int dirfd, unsigned req_bit)
 {
     int fd = openat(dirfd, "META", O_RDONLY | O_CLOEXEC);
     if (fd < 0)
@@ -884,8 +966,12 @@ static bool meta_has_lossy_word(int dirfd)
     unsigned feats = 0;
     meta_requires_parse(buf, &feats, NULL, 0);
     free(buf);
-    return (feats & META_REQ_LOSSY) != 0;
+    return (feats & req_bit) != 0;
 }
+
+static bool meta_has_lossy_word(int dirfd) { return meta_has_req_word(dirfd, META_REQ_LOSSY); }
+
+static bool meta_has_lossyfilter_word(int dirfd) { return meta_has_req_word(dirfd, META_REQ_LOSSYFILTER); }
 
 struct rule_drop_map {
     uint64_t rule_id;
@@ -906,7 +992,7 @@ static bool lossy_has_valid_after(int fd, uint64_t start_off, uint64_t fsz, int 
 {
     if (io_err)
         *io_err = 0;
-    uint8_t rec[LOSSY_REC_SIZE];
+    uint8_t rec[LOSSY_FILTER_REC_SIZE];
     for (uint64_t p = start_off; p + LOSSY_REC_SIZE <= fsz; p += 8) {
         if (pread(fd, rec, LOSSY_REC_SIZE, (off_t)p) != LOSSY_REC_SIZE) {
             if (io_err)
@@ -934,6 +1020,20 @@ static bool lossy_has_valid_after(int fd, uint64_t start_off, uint64_t fsz, int 
             uint32_t eid;
             if (lossy_rule_drop_unpack(rec, p, &rid, &eid))
                 return true;
+        } else if (fl & LOSSY_REC_FILTER) {
+            if (p + LOSSY_FILTER_REC_SIZE <= fsz) {
+                if (pread(fd, rec, LOSSY_FILTER_REC_SIZE, (off_t)p) != LOSSY_FILTER_REC_SIZE) {
+                    if (io_err)
+                        *io_err = TSDB_ERR_IO;
+                    return false;
+                }
+                uint32_t s;
+                int64_t ft;
+                quant_cfg cfg;
+                uint16_t fl2;
+                if (lossy_filter_rec_unpack(rec, p, &s, &ft, &cfg, &fl2))
+                    return true;
+            }
         } else {
             uint32_t s;
             int64_t ft;
@@ -999,6 +1099,23 @@ static int lossy_scan_drops_from(int fd, uint64_t start_off, uint64_t fsz, uint3
                 dm[ndm++] = (struct rule_drop_map){.rule_id = rid, .end_id = eid};
             }
             p += LOSSY_REC_SIZE;
+        } else if (raw_fl & LOSSY_REC_FILTER) {
+            uint8_t frec[LOSSY_FILTER_REC_SIZE];
+            if (p + LOSSY_FILTER_REC_SIZE > fsz)
+                break;
+            if (pread(fd, frec, LOSSY_FILTER_REC_SIZE, (off_t)p) != LOSSY_FILTER_REC_SIZE) {
+                free(dm);
+                return TSDB_ERR_IO;
+            }
+            uint32_t sid;
+            int64_t ft;
+            quant_cfg cfg;
+            uint16_t fl;
+            if (!lossy_filter_rec_unpack(frec, p, &sid, &ft, &cfg, &fl))
+                break;
+            if (read_only && sid >= nseries)
+                break;
+            p += LOSSY_FILTER_REC_SIZE;
         } else {
             uint32_t sid;
             int64_t ft;
@@ -1014,6 +1131,43 @@ static int lossy_scan_drops_from(int fd, uint64_t start_off, uint64_t fsz, uint3
     *out = dm;
     *nout = ndm;
     return 0;
+}
+
+static int lossy_check_filter_meta_req(eng *db, bool read_only)
+{
+    if (atomic_load_explicit(&db->lossy_filter_req, memory_order_acquire))
+        return 0;
+    if (!read_only || !meta_has_lossyfilter_word(db->dirfd)) {
+        fprintf(stderr, "tsdb: %s/%s contains filter records but META lacks requires=lossyfilter: refused\n", db->dir,
+                LOSSY_FILE);
+        return TSDB_ERR_CORRUPT;
+    }
+    atomic_store_explicit(&db->lossy_filter_req, true, memory_order_release);
+    return 0;
+}
+
+static bool lossy_unpack_series_fd(int fd, uint64_t off, uint64_t fsz, const uint8_t hdr[LOSSY_REC_SIZE],
+                                   uint32_t *sid, int64_t *ft, quant_cfg *cfg, uint16_t *fl, size_t *rsz,
+                                   int *io_err)
+{
+    if (io_err)
+        *io_err = 0;
+    uint16_t raw_fl;
+    memcpy(&raw_fl, hdr + 18, 2);
+    if (raw_fl & LOSSY_REC_FILTER) {
+        if (off + LOSSY_FILTER_REC_SIZE > fsz)
+            return false;
+        uint8_t frec[LOSSY_FILTER_REC_SIZE];
+        if (pread(fd, frec, LOSSY_FILTER_REC_SIZE, (off_t)off) != LOSSY_FILTER_REC_SIZE) {
+            if (io_err)
+                *io_err = TSDB_ERR_IO;
+            return false;
+        }
+        *rsz = LOSSY_FILTER_REC_SIZE;
+        return lossy_filter_rec_unpack(frec, off, sid, ft, cfg, fl);
+    }
+    *rsz = LOSSY_REC_SIZE;
+    return lossy_rec_unpack(hdr, off, sid, ft, cfg, fl);
 }
 
 static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t from_off, bool allow_finer,
@@ -1078,6 +1232,11 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
                     rc = lossy_save_tail(&db->lossy, fd, off, fsz);
                 }
                 break;
+            }
+            if (quant_mode_is_filter(cfg.mode)) {
+                rc = lossy_check_filter_meta_req(db, read_only);
+                if (rc != 0)
+                    break;
             }
             if (fid > nseries) {
                 if (read_only)
@@ -1291,15 +1450,21 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
             continue;
         }
 
-        /* ---- 32-byte series record (existing format) ---- */
+        /* ---- Series record: 32-byte quant/none or 40-byte filter (LOSSY_REC_FILTER) ---- */
         uint32_t sid;
         int64_t ft;
         quant_cfg cfg;
         uint16_t fl;
-        if (!lossy_rec_unpack(rec, off, &sid, &ft, &cfg, &fl)) {
+        size_t rsz = LOSSY_REC_SIZE;
+        int uio = 0;
+        if (!lossy_unpack_series_fd(fd, off, fsz, rec, &sid, &ft, &cfg, &fl, &rsz, &uio)) {
+            if (uio != 0) {
+                rc = uio;
+                break;
+            }
             /* Torn tail vs mid-file corruption: any valid record after this is damage. */
             int io_err = 0;
-            bool valid_after = lossy_has_valid_after(fd, off + LOSSY_REC_SIZE, fsz, &io_err);
+            bool valid_after = lossy_has_valid_after(fd, off + 8, fsz, &io_err);
             if (io_err != 0) {
                 rc = io_err;
             } else if (valid_after) {
@@ -1311,6 +1476,11 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
             }
             break;
         }
+        if (quant_mode_is_filter(cfg.mode)) {
+            rc = lossy_check_filter_meta_req(db, read_only);
+            if (rc != 0)
+                break;
+        }
         /* Readers (followers / RO opens) read SERIES before LOSSY; stop at the first record for a series not yet in
          * SERIES and pick it up on the next reload (mirrors src/classes.c:317-323). */
         if (sid >= nseries && read_only)
@@ -1318,19 +1488,21 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
         /* S5: trailing create-flagged remnant naming the next uncommitted series id -> cut on writer open. */
         if (sid == nseries && (fl & LOSSY_REC_CREATE)) {
             bool all_remnant = true;
-            uint64_t p2 = off + LOSSY_REC_SIZE;
+            uint64_t p2 = off + rsz;
             while (p2 + LOSSY_REC_SIZE <= fsz) {
                 uint32_t s2;
                 int64_t ft2;
                 quant_cfg c2;
                 uint16_t fl2;
+                size_t rsz2 = LOSSY_REC_SIZE;
+                int uio2 = 0;
                 if (pread(fd, rec, LOSSY_REC_SIZE, (off_t)p2) != LOSSY_REC_SIZE) {
                     all_remnant = false;
                     break;
                 }
-                if (!lossy_rec_unpack(rec, p2, &s2, &ft2, &c2, &fl2)) {
+                if (!lossy_unpack_series_fd(fd, p2, fsz, rec, &s2, &ft2, &c2, &fl2, &rsz2, &uio2)) {
                     int io_err = 0;
-                    bool valid_after = lossy_has_valid_after(fd, p2, fsz, &io_err);
+                    bool valid_after = uio2 != 0 || lossy_has_valid_after(fd, p2, fsz, &io_err);
                     if (io_err != 0 || valid_after)
                         all_remnant = false;
                     break;
@@ -1339,7 +1511,7 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
                     all_remnant = false;
                     break;
                 }
-                p2 += LOSSY_REC_SIZE;
+                p2 += rsz2;
             }
             if (all_remnant) {
                 rc = lossy_save_tail(&db->lossy, fd, off, fsz);
@@ -1365,7 +1537,7 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
         if (read_only && sid < db->lossy.cap && off < db->lossy.h[sid].next_off) {
             prev_sid = sid;
             prev_create = is_create;
-            off += LOSSY_REC_SIZE;
+            off += rsz;
             scan_off = off;
             if (!had_deferred)
                 applied_off = scan_off;
@@ -1375,7 +1547,7 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
             had_deferred = true;
             prev_sid = UINT32_MAX;
             prev_create = false;
-            off += LOSSY_REC_SIZE;
+            off += rsz;
             scan_off = off;
             continue;
         }
@@ -1404,7 +1576,7 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
                     had_deferred = true;
                     prev_sid = UINT32_MAX;
                     prev_create = false;
-                    off += LOSSY_REC_SIZE;
+                    off += rsz;
                     scan_off = off;
                     continue;
                 }
@@ -1418,12 +1590,12 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
             break;
         }
         db->lossy.h[sid].has_explicit = true;
-        db->lossy.h[sid].next_off = off + LOSSY_REC_SIZE;
+        db->lossy.h[sid].next_off = off + rsz;
         prev_sid = sid;
         prev_create = is_create;
         if (cfg.mode != QUANT_NONE)
             any_lossy = true;
-        off += LOSSY_REC_SIZE;
+        off += rsz;
         scan_off = off;
         if (!had_deferred)
             applied_off = scan_off;
@@ -1605,15 +1777,38 @@ int eng_lossy_require_meta(eng *db)
     return rc;
 }
 
-static int lossy_ensure_file_locked(eng *db)
+bool eng_lossy_filter_meta_ready(const eng *db)
+{
+    return atomic_load_explicit(&db->lossy_filter_req, memory_order_acquire);
+}
+
+int eng_lossy_filter_require_meta(eng *db)
+{
+    if (atomic_load_explicit(&db->lossy_req, memory_order_acquire) &&
+        atomic_load_explicit(&db->lossy_filter_req, memory_order_acquire))
+        return 0;
+    int rc = meta_require_eng(db, META_REQ_LOSSY | META_REQ_LOSSYFILTER);
+    if (rc == 0) {
+        atomic_store_explicit(&db->lossy_req, true, memory_order_release);
+        atomic_store_explicit(&db->lossy_filter_req, true, memory_order_release);
+    }
+    return rc;
+}
+
+static int lossy_ensure_file_locked(eng *db, bool need_filter)
 {
     if (eng_check(db) != 0 || db->lossy.broken)
         return TSDB_ERR_IO;
-    if (!atomic_load_explicit(&db->lossy_req, memory_order_acquire)) {
-        int rc = meta_require_eng(db, META_REQ_LOSSY);
+    bool have_l = atomic_load_explicit(&db->lossy_req, memory_order_acquire);
+    bool have_f = atomic_load_explicit(&db->lossy_filter_req, memory_order_acquire);
+    if (!have_l || (need_filter && !have_f)) {
+        unsigned want = META_REQ_LOSSY | (need_filter ? META_REQ_LOSSYFILTER : 0u);
+        int rc = meta_require_eng(db, want);
         if (rc)
             return rc;
         atomic_store_explicit(&db->lossy_req, true, memory_order_release);
+        if (need_filter)
+            atomic_store_explicit(&db->lossy_filter_req, true, memory_order_release);
     }
     if (db->lossy.fd >= 0)
         return 0;
@@ -1636,9 +1831,11 @@ static int lossy_emit_marker_locked(eng *db, uint32_t sid, int64_t from_ts, cons
         return TSDB_ERR_UNAVAILABLE;
     if (!eng_jr(db) || db->rp)
         return 0;
+    bool is_flt = quant_mode_is_filter(cfg->mode);
     mk m;
     memset(&m, 0, sizeof m);
     m.type = MK_LOSSY;
+    m.flags = is_flt ? MK_LOSSY_FILTER : 0u;
     m.span = 1;
     m.u.lossy = (mk_lossy){
         .series = sid,
@@ -1647,7 +1844,9 @@ static int lossy_emit_marker_locked(eng *db, uint32_t sid, int64_t from_ts, cons
         .rec_flags = rec_flags,
         .from_ts = from_ts,
         .band = cfg->band,
+        .max_gap_ms = is_flt ? cfg->max_gap_ms : 0,
         .record_off = off,
+        .is_filter = is_flt ? 1 : 0,
     };
     return jr_markers(db, &m, 1, "a LOSSY marker was appended but its commit point did not come");
 }
@@ -1657,22 +1856,23 @@ static int lossy_append_record_locked(eng *db, uint32_t sid, int64_t from_ts, co
 {
     if (eng_check(db) != 0 || db->lossy.broken)
         return TSDB_ERR_IO;
-    int rc = lossy_ensure_file_locked(db);
+    bool is_flt = quant_mode_is_filter(cfg->mode);
+    int rc = lossy_ensure_file_locked(db, is_flt);
     if (rc)
         return rc;
     uint64_t off = db->lossy.size;
     rc = lossy_emit_marker_locked(db, sid, from_ts, cfg, flags, off);
     if (rc)
         return rc;
-    uint8_t rec[LOSSY_REC_SIZE];
-    lossy_rec_pack(rec, off, sid, from_ts, cfg, flags);
-    ssize_t wr = pwrite(db->lossy.fd, rec, LOSSY_REC_SIZE, (off_t)off);
-    if (wr != LOSSY_REC_SIZE || (db->opt.fsync && tsdb_fdatasync(db->lossy.fd) != 0)) {
+    uint8_t rec[LOSSY_FILTER_REC_SIZE];
+    size_t rlen = lossy_rec_pack_any(rec, off, sid, from_ts, cfg, flags);
+    ssize_t wr = pwrite(db->lossy.fd, rec, rlen, (off_t)off);
+    if (wr != (ssize_t)rlen || (db->opt.fsync && tsdb_fdatasync(db->lossy.fd) != 0)) {
         db->lossy.broken = true;
-        eng_fail(db, "append to LOSSY", wr >= 0 && wr != LOSSY_REC_SIZE ? ENOSPC : errno);
+        eng_fail(db, "append to LOSSY", wr >= 0 && wr != (ssize_t)rlen ? ENOSPC : errno);
         return TSDB_ERR_IO;
     }
-    db->lossy.size = off + LOSSY_REC_SIZE;
+    db->lossy.size = off + rlen;
     if (off_out)
         *off_out = off;
     return 0;
@@ -1897,20 +2097,26 @@ static int create_lossy_pre_sync(void *vctx, uint32_t next_id)
     if (rc != 0)
         goto fail;
 
-    rc = lossy_ensure_file_locked(db);
+    bool need_filter = false;
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < c->nhist; i++) {
+        if (quant_mode_is_filter(c->cfgs[i].mode))
+            need_filter = true;
+        total_bytes += lossy_rec_bytes(&c->cfgs[i]);
+    }
+    rc = lossy_ensure_file_locked(db, need_filter);
     if (rc != 0)
         goto fail;
 
     uint64_t off = db->lossy.size;
-    size_t total_bytes = c->nhist * LOSSY_REC_SIZE;
     uint8_t *recs = malloc(total_bytes);
     if (!recs) {
         rc = TSDB_ERR_NOMEM;
         goto fail;
     }
+    size_t wpos = 0;
     for (size_t i = 0; i < c->nhist; i++)
-        lossy_rec_pack(recs + i * LOSSY_REC_SIZE, off + i * LOSSY_REC_SIZE, next_id, c->from_ts[i], &c->cfgs[i],
-                       LOSSY_REC_CREATE);
+        wpos += lossy_rec_pack_any(recs + wpos, off + wpos, next_id, c->from_ts[i], &c->cfgs[i], LOSSY_REC_CREATE);
 
     if (c->is_replica_apply) {
         if (c->expected_off < db->lossy.size) {
@@ -1920,9 +2126,10 @@ static int create_lossy_pre_sync(void *vctx, uint32_t next_id)
                 rc = TSDB_ERR_CORRUPT;
                 goto fail;
             }
+            wpos = 0;
             for (size_t i = 0; i < c->nhist; i++)
-                lossy_rec_pack(recs + i * LOSSY_REC_SIZE, c->expected_off + i * LOSSY_REC_SIZE, next_id,
-                               c->from_ts[i], &c->cfgs[i], LOSSY_REC_CREATE);
+                wpos += lossy_rec_pack_any(recs + wpos, c->expected_off + wpos, next_id, c->from_ts[i], &c->cfgs[i],
+                                           LOSSY_REC_CREATE);
             uint8_t *have = malloc(total_bytes);
             if (!have) {
                 free(recs);
@@ -1947,19 +2154,25 @@ static int create_lossy_pre_sync(void *vctx, uint32_t next_id)
             goto fail;
         }
     } else if (eng_jr(db) && !db->rp) {
-        /* S5: Emit ONE MK_LOSSY(MK_LOSSY_CREATE) carrying series metadata + whole history, with ZERO MK_SERIES. */
-        uint8_t *hbuf = malloc(c->nhist * MK_LOSSY_HIST_ENTRY);
+        /* S5: Emit ONE MK_LOSSY(MK_LOSSY_CREATE[|MK_LOSSY_FILTER]) carrying series metadata + whole history. */
+        size_t esz = need_filter ? MK_LOSSY_FILTER_HIST_ENTRY : MK_LOSSY_HIST_ENTRY;
+        uint8_t *hbuf = malloc(c->nhist * esz);
         if (!hbuf) {
             free(recs);
             rc = TSDB_ERR_NOMEM;
             goto fail;
         }
-        for (size_t i = 0; i < c->nhist; i++)
-            mk_lossy_hist_put(hbuf, (uint32_t)i, c->cfgs[i].mode, c->cfgs[i].exp, c->from_ts[i], c->cfgs[i].band);
+        for (size_t i = 0; i < c->nhist; i++) {
+            if (need_filter)
+                mk_lossy_fhist_put(hbuf, (uint32_t)i, c->cfgs[i].mode, c->cfgs[i].exp, c->from_ts[i], c->cfgs[i].band,
+                                   c->cfgs[i].max_gap_ms);
+            else
+                mk_lossy_hist_put(hbuf, (uint32_t)i, c->cfgs[i].mode, c->cfgs[i].exp, c->from_ts[i], c->cfgs[i].band);
+        }
         mk m;
         memset(&m, 0, sizeof m);
         m.type = MK_LOSSY;
-        m.flags = MK_LOSSY_CREATE;
+        m.flags = (uint16_t)(MK_LOSSY_CREATE | (need_filter ? MK_LOSSY_FILTER : 0u));
         m.span = 1;
         m.u.lossy = (mk_lossy){
             .series = next_id,
@@ -1970,6 +2183,7 @@ static int create_lossy_pre_sync(void *vctx, uint32_t next_id)
             .name_len = (uint32_t)c->name_len,
             .nhist = (uint32_t)c->nhist,
             .hist = hbuf,
+            .is_filter = need_filter ? 1 : 0,
         };
         lossy_pin_begin(db);
         c->pinned = true;
@@ -2464,6 +2678,31 @@ int eng_series_lossy_history(eng *db, uint32_t sid, tsdb_lossy *out, size_t cap,
     return 0;
 }
 
+static void lossy_accum_entry(int type, const quant_cfg *c, double *ma, double *mr, uint32_t *fl)
+{
+    if (c->mode == QUANT_NONE)
+        return;
+    if (c->mode == QUANT_MANTISSA) {
+        double r = quant_rel_error(c);
+        if (r > *mr)
+            *mr = r;
+        *fl |= TSDB_LOSSY_F_REL;
+    } else if (c->mode == QUANT_DEADBAND) {
+        if (c->band > *ma)
+            *ma = c->band;
+        *fl |= TSDB_LOSSY_F_DEADBAND;
+    } else if (c->mode == QUANT_SWINGDOOR) {
+        if (c->band > *ma)
+            *ma = c->band;
+        *fl |= TSDB_LOSSY_F_SWINGDOOR;
+    } else {
+        double a = quant_abs_error(type, c);
+        if (a > *ma)
+            *ma = a;
+        *fl |= TSDB_LOSSY_F_ABS;
+    }
+}
+
 int eng_series_lossy_bound(eng *db, uint32_t sid, int64_t start, int64_t end, double *max_abs, double *max_rel,
                            uint32_t *flags)
 {
@@ -2488,20 +2727,7 @@ int eng_series_lossy_bound(eng *db, uint32_t sid, int64_t start, int64_t end, do
             int64_t hi = (i + 1 < h->n) ? h->e[i + 1].from_ts : INT64_MAX;
             if (hi <= start || lo >= end)
                 continue;
-            const quant_cfg *c = &h->e[i].cfg;
-            if (c->mode == QUANT_NONE)
-                continue;
-            if (c->mode == QUANT_MANTISSA) {
-                double r = quant_rel_error(c);
-                if (r > mr)
-                    mr = r;
-                fl |= TSDB_LOSSY_F_REL;
-            } else {
-                double a = quant_abs_error(type, c);
-                if (a > ma)
-                    ma = a;
-                fl |= TSDB_LOSSY_F_ABS;
-            }
+            lossy_accum_entry(type, &h->e[i].cfg, &ma, &mr, &fl);
         }
     }
     pthread_rwlock_unlock(&db->lossy_rw);
@@ -2535,7 +2761,7 @@ static inline const quant_cfg *hist_at(const lossy_hist *h, int64_t ts, int64_t 
     if (LIKELY(ts >= h->e[last].from_ts)) {
         *lo_out = h->e[last].from_ts;
         *hi_out = INT64_MAX;
-        return h->e[last].cfg.mode != QUANT_NONE ? &h->e[last].cfg : NULL;
+        return quant_mode_is_quant(h->e[last].cfg.mode) ? &h->e[last].cfg : NULL;
     }
     if (ts < h->e[0].from_ts) {
         *lo_out = INT64_MIN;
@@ -2552,7 +2778,7 @@ static inline const quant_cfg *hist_at(const lossy_hist *h, int64_t ts, int64_t 
     }
     *lo_out = h->e[lo].from_ts;
     *hi_out = h->e[lo + 1].from_ts;
-    return h->e[lo].cfg.mode != QUANT_NONE ? &h->e[lo].cfg : NULL;
+    return quant_mode_is_quant(h->e[lo].cfg.mode) ? &h->e[lo].cfg : NULL;
 }
 
 bool lossy_batch_active(eng *db, int type, const uint32_t *series, uint32_t cs, size_t n)
@@ -2564,11 +2790,11 @@ bool lossy_batch_active(eng *db, int type, const uint32_t *series, uint32_t cs, 
     bool active = false;
     pthread_rwlock_rdlock(&db->lossy_rw);
     if (!series) {
-        active = cs < db->lossy.cap && db->lossy.h[cs].n > 0;
+        active = cs < db->lossy.cap && db->lossy.h[cs].has_quant;
     } else {
         for (size_t i = 0; i < n; i++) {
             uint32_t s = series[i];
-            if (s < db->lossy.cap && db->lossy.h[s].n > 0) {
+            if (s < db->lossy.cap && db->lossy.h[s].has_quant) {
                 active = true;
                 break;
             }
@@ -2595,13 +2821,13 @@ bool lossy_quantize_batch(eng *db, int type, const uint32_t *series, uint32_t cs
     size_t i = 0;
     while (i < n) {
         uint32_t s = series ? series[i] : cs;
-        const lossy_hist *h = (s < db->lossy.cap && db->lossy.h[s].n > 0) ? &db->lossy.h[s] : NULL;
+        const lossy_hist *h = (s < db->lossy.cap && db->lossy.h[s].has_quant) ? &db->lossy.h[s] : NULL;
         if (!h) {
             size_t j = i + 1;
             if (!series) {
                 j = n;
             } else {
-                while (j < n && (series[j] == s || series[j] >= db->lossy.cap || db->lossy.h[series[j]].n == 0))
+                while (j < n && (series[j] == s || series[j] >= db->lossy.cap || !db->lossy.h[series[j]].has_quant))
                     j++;
             }
             if (out != in)
@@ -2664,9 +2890,12 @@ bool lossy_small_check_locked(eng *db, uint64_t gen_before, const uint32_t *seri
     return false;
 }
 
-void lossy_note_qstats(eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq)
+static void lossy_note_qstats_impl(eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq,
+                                   bool filter_only)
 {
     if (!cur_qstats || cur_qstats_probe || start >= end)
+        return;
+    if (filter_only && lossy_mutant_get() == LOSSY_MUT_FILTER_ROWS_ONLY)
         return;
     if (LIKELY(!atomic_load_explicit(&db->has_lossy, memory_order_acquire)))
         return;
@@ -2694,24 +2923,24 @@ void lossy_note_qstats(eng *db, uint32_t sid, int64_t start, int64_t end, uint64
             if (hi <= start || lo >= end)
                 continue;
             const quant_cfg *c = &h->e[i].cfg;
-            if (c->mode == QUANT_NONE)
+            if (filter_only && !quant_mode_is_filter(c->mode))
                 continue;
-            if (c->mode == QUANT_MANTISSA) {
-                double r = quant_rel_error(c);
-                if (r > mr)
-                    mr = r;
-                fl |= TSDB_LOSSY_F_REL;
-            } else {
-                double a = quant_abs_error(type, c);
-                if (a > ma)
-                    ma = a;
-                fl |= TSDB_LOSSY_F_ABS;
-            }
+            lossy_accum_entry(type, c, &ma, &mr, &fl);
         }
     }
     pthread_rwlock_unlock(&db->lossy_rw);
     if (fl)
         qstats_note_lossy(cur_qstats, ma, mr, fl);
+}
+
+void lossy_note_qstats(eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq)
+{
+    lossy_note_qstats_impl(db, sid, start, end, snap_finer_seq, false);
+}
+
+void lossy_note_qstats_filter(eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq)
+{
+    lossy_note_qstats_impl(db, sid, start, end, snap_finer_seq, true);
 }
 
 uint64_t eng_lossy_series_count(eng *db)
@@ -2766,14 +2995,18 @@ int lossy_apply_create_marker(eng *db, const mk_lossy *ml)
         return TSDB_ERR_NOMEM;
     }
     bool any_lossy = false;
+    bool is_flt = ml->is_filter != 0;
     int rc = 0;
     for (uint32_t i = 0; i < ml->nhist; i++) {
         uint8_t em;
         int8_t ee;
-        int64_t ft;
+        int64_t ft, mg = 0;
         double eb;
-        mk_lossy_hist_get(ml->hist, i, &em, &ee, &ft, &eb);
-        cfgs[i] = (quant_cfg){.mode = em, .exp = ee, .band = eb};
+        if (is_flt)
+            mk_lossy_fhist_get(ml->hist, i, &em, &ee, &ft, &eb, &mg);
+        else
+            mk_lossy_hist_get(ml->hist, i, &em, &ee, &ft, &eb);
+        cfgs[i] = (quant_cfg){.mode = em, .exp = ee, .band = eb, .max_gap_ms = mg};
         fts[i] = ft;
         if (ft == INT64_MAX || (i > 0 && ft <= fts[i - 1]) || !quant_cfg_valid((int)ml->vtype, &cfgs[i])) {
             rc = TSDB_ERR_CORRUPT;
@@ -2794,15 +3027,18 @@ int lossy_apply_create_marker(eng *db, const mk_lossy *ml)
             rc = eng_series_apply_hook(db, ml->name, ml->name_len, (int)ml->vtype, ml->sflags, ml->series, NULL, NULL,
                                        NULL);
             if (rc == 0) {
-                size_t total = (size_t)ml->nhist * LOSSY_REC_SIZE;
+                size_t total = 0;
+                for (uint32_t i = 0; i < ml->nhist; i++)
+                    total += lossy_rec_bytes(&cfgs[i]);
                 uint8_t *want = malloc(total);
                 uint8_t *have = malloc(total);
                 if (!want || !have) {
                     rc = TSDB_ERR_NOMEM;
                 } else {
+                    size_t wpos = 0;
                     for (uint32_t i = 0; i < ml->nhist; i++)
-                        lossy_rec_pack(want + (size_t)i * LOSSY_REC_SIZE, ml->record_off + (uint64_t)i * LOSSY_REC_SIZE,
-                                       ml->series, fts[i], &cfgs[i], LOSSY_REC_CREATE);
+                        wpos += lossy_rec_pack_any(want + wpos, ml->record_off + wpos, ml->series, fts[i], &cfgs[i],
+                                                   LOSSY_REC_CREATE);
                     pthread_mutex_lock(&db->lossy_lock);
                     ssize_t r = (db->lossy.fd >= 0 && ml->record_off + total <= db->lossy.size)
                                     ? pread(db->lossy.fd, have, total, (off_t)ml->record_off)
@@ -2849,7 +3085,7 @@ int lossy_apply_marker(eng *db, const mk_lossy *ml)
         return TSDB_ERR_CORRUPT;
     }
     int stype = series_type(&db->series, ml->series);
-    quant_cfg cfg = {.mode = ml->mode, .exp = ml->exp, .band = ml->band};
+    quant_cfg cfg = {.mode = ml->mode, .exp = ml->exp, .band = ml->band, .max_gap_ms = ml->max_gap_ms};
     if (!quant_cfg_valid(stype, &cfg)) {
         fprintf(stderr, "tsdb: %s: LOSSY marker for series %" PRIu32 " has invalid mode/param for type %d\n",
                 db->dir, ml->series, stype);
@@ -2868,11 +3104,11 @@ int lossy_apply_marker(eng *db, const mk_lossy *ml)
     pthread_mutex_lock(&db->lossy_lock);
     if (ml->record_off < db->lossy.size) {
         /* Replay idempotency: verify existing record matches leader's marker (mirrors src/retention.c:896). */
-        uint8_t have[LOSSY_REC_SIZE], want[LOSSY_REC_SIZE];
-        lossy_rec_pack(want, ml->record_off, ml->series, ml->from_ts, &cfg, ml->rec_flags);
-        ssize_t r = db->lossy.fd >= 0 ? pread(db->lossy.fd, have, LOSSY_REC_SIZE, (off_t)ml->record_off) : -1;
+        uint8_t have[LOSSY_FILTER_REC_SIZE], want[LOSSY_FILTER_REC_SIZE];
+        size_t rlen = lossy_rec_pack_any(want, ml->record_off, ml->series, ml->from_ts, &cfg, ml->rec_flags);
+        ssize_t r = db->lossy.fd >= 0 ? pread(db->lossy.fd, have, rlen, (off_t)ml->record_off) : -1;
         pthread_mutex_unlock(&db->lossy_lock);
-        if (r != LOSSY_REC_SIZE || memcmp(have, want, LOSSY_REC_SIZE) != 0) {
+        if (r != (ssize_t)rlen || memcmp(have, want, rlen) != 0) {
             fprintf(stderr, "tsdb: %s: LOSSY record at offset %" PRIu64 " differs from leader's marker: history diverged\n",
                     db->dir, ml->record_off);
             return TSDB_ERR_CORRUPT;
@@ -2951,10 +3187,11 @@ static int lossy_emit_rule_marker_locked(eng *db, uint64_t rule_id, uint32_t fir
         return TSDB_ERR_UNAVAILABLE;
     if (!eng_jr(db) || db->rp)
         return 0;
+    bool is_flt = quant_mode_is_filter(cfg->mode);
     mk m;
     memset(&m, 0, sizeof m);
     m.type = MK_LOSSY;
-    m.flags = MK_LOSSY_RULE;
+    m.flags = (uint16_t)(MK_LOSSY_RULE | (is_flt ? MK_LOSSY_FILTER : 0u));
     m.span = 1;
     m.u.lossy = (mk_lossy){
         .series = first_id,
@@ -2962,12 +3199,14 @@ static int lossy_emit_rule_marker_locked(eng *db, uint64_t rule_id, uint32_t fir
         .exp = cfg->exp,
         .from_ts = from_ts,
         .band = cfg->band,
+        .max_gap_ms = is_flt ? cfg->max_gap_ms : 0,
         .record_off = off,
         .name = pat_len ? pat : NULL,
         .name_len = (uint32_t)pat_len,
         .rule_id = rule_id,
         .sel_kind = (uint16_t)sel_kind,
         .rule_flags = (uint16_t)rule_flags,
+        .is_filter = is_flt ? 1 : 0,
     };
     return jr_markers(db, &m, 1, "a LOSSY rule marker was appended but its commit point did not come");
 }
@@ -3144,7 +3383,7 @@ static int lossy_rule_add_impl(eng *db, uint32_t sel_kind, const char *pattern, 
         }
     }
 
-    rc = lossy_ensure_file_locked(db);
+    rc = lossy_ensure_file_locked(db, quant_mode_is_filter(qcfg->mode));
     if (rc != 0) {
         free(apply_sids);
         goto out_unlock;
@@ -3286,7 +3525,7 @@ static int lossy_rule_drop_impl(eng *db, uint64_t rule_id, bool is_replica, uint
         goto out_unlock;
     }
 
-    rc = lossy_ensure_file_locked(db);
+    rc = lossy_ensure_file_locked(db, false);
     if (rc != 0)
         goto out_unlock;
 
@@ -3358,6 +3597,7 @@ int eng_lossy_rule_list(eng *db, uint32_t volume, tsdb_lossy_rule *out, size_t c
             d->cfg.exp = r->cfg.exp;
             d->cfg.band = r->cfg.band;
             d->cfg.from_ts = r->from_ts;
+            d->cfg.max_gap_ms = r->cfg.max_gap_ms;
             if (r->pattern && r->pat_len > 0)
                 memcpy(d->pattern, r->pattern, r->pat_len);
         }
@@ -3396,7 +3636,7 @@ int lossy_apply_rule_marker(eng *db, const mk_lossy *ml)
     if (!ml || ml->rule_id == 0 || ml->sel_kind > TSDB_LOSSY_SEL_GLOB ||
         (ml->rule_flags & ~(uint16_t)TSDB_LOSSY_RULE_EXISTING) != 0)
         return TSDB_ERR_CORRUPT;
-    quant_cfg cfg = {.mode = ml->mode, .exp = ml->exp, .band = ml->band};
+    quant_cfg cfg = {.mode = ml->mode, .exp = ml->exp, .band = ml->band, .max_gap_ms = ml->max_gap_ms};
     if (!quant_cfg_valid(TSDB_FLOAT64, &cfg) || ml->from_ts == INT64_MAX)
         return TSDB_ERR_CORRUPT;
     if (ml->name_len >= TSDB_LOSSY_RULE_PAT_MAX || (ml->sel_kind == TSDB_LOSSY_SEL_ALL ? ml->name_len != 0
@@ -3422,12 +3662,12 @@ int lossy_apply_rule_drop_marker(eng *db, const mk_lossy *ml)
 static void requant_emit_upd_prefix(const eng *db, const requant_lossy_upd *u, bool emit_rule_e0, uint8_t *out_buf,
                                     uint64_t *out_off)
 {
-    lossy_rec_pack(out_buf + *out_off, *out_off, u->sid, TSDB_LOSSY_TS_ALL, &u->cfg, LOSSY_REC_CREATE);
-    *out_off += LOSSY_REC_SIZE;
+    size_t u_sz = lossy_rec_pack_any(out_buf + *out_off, *out_off, u->sid, TSDB_LOSSY_TS_ALL, &u->cfg, LOSSY_REC_CREATE);
+    *out_off += u_sz;
     if (emit_rule_e0 && u->sid < db->lossy.cap && db->lossy.h[u->sid].n > 0) {
         const lossy_entry *e0 = &db->lossy.h[u->sid].e[0];
-        lossy_rec_pack(out_buf + *out_off, *out_off, u->sid, e0->from_ts, &e0->cfg, 0);
-        *out_off += LOSSY_REC_SIZE;
+        size_t e0_sz = lossy_rec_pack_any(out_buf + *out_off, *out_off, u->sid, e0->from_ts, &e0->cfg, 0);
+        *out_off += e0_sz;
     }
 }
 
@@ -3445,7 +3685,7 @@ static int lossy_requant_update_locked(eng *db, const requant_lossy_upd *upd, si
         pthread_mutex_unlock(&db->flush_lock);
     }
     pthread_mutex_lock(&db->lossy_lock);
-    int rc = lossy_ensure_file_locked(db);
+    int rc = lossy_ensure_file_locked(db, false);
     if (rc != 0) {
         pthread_mutex_unlock(&db->lossy_lock);
         return rc;
@@ -3567,8 +3807,10 @@ static int lossy_requant_update_locked(eng *db, const requant_lossy_upd *upd, si
                 int64_t rft;
                 quant_cfg rcfg;
                 uint16_t rfl;
-                if (!lossy_rec_unpack(prec, poff, &rsid, &rft, &rcfg, &rfl)) {
-                    rc = TSDB_ERR_CORRUPT;
+                size_t rsz = LOSSY_REC_SIZE;
+                int uio = 0;
+                if (!lossy_unpack_series_fd(db->lossy.fd, poff, old_sz, prec, &rsid, &rft, &rcfg, &rfl, &rsz, &uio)) {
+                    rc = uio ? uio : TSDB_ERR_CORRUPT;
                     break;
                 }
                 if (rsid < nseries && replaced[rsid] && rft == keep_ft[rsid]) {
@@ -3584,14 +3826,14 @@ static int lossy_requant_update_locked(eng *db, const requant_lossy_upd *upd, si
                     if (lo < nupd && upd[lo].sid == rsid)
                         emit_rule_e0[lo] = 0;
                 }
-                poff += LOSSY_REC_SIZE;
+                poff += rsz;
             }
         }
         if (rc == 0 && poff != old_sz)
             rc = TSDB_ERR_CORRUPT;
     }
 
-    size_t max_out = (size_t)old_sz + nupd * 2 * LOSSY_REC_SIZE;
+    size_t max_out = (size_t)old_sz + nupd * (LOSSY_REC_SIZE + LOSSY_FILTER_REC_SIZE);
     uint8_t *out_buf = rc == 0 ? malloc(max_out ? max_out : 1) : NULL;
     if (rc == 0 && !out_buf)
         rc = TSDB_ERR_NOMEM;
@@ -3648,26 +3890,26 @@ static int lossy_requant_update_locked(eng *db, const requant_lossy_upd *upd, si
                 int64_t rft;
                 quant_cfg rcfg;
                 uint16_t rfl;
-                if (!lossy_rec_unpack(rec, off, &rsid, &rft, &rcfg, &rfl)) {
-                    rc = TSDB_ERR_CORRUPT;
+                size_t rsz = LOSSY_REC_SIZE;
+                int uio = 0;
+                if (!lossy_unpack_series_fd(db->lossy.fd, off, old_sz, rec, &rsid, &rft, &rcfg, &rfl, &rsz, &uio)) {
+                    rc = uio ? uio : TSDB_ERR_CORRUPT;
                     break;
                 }
                 if (rsid < nseries && replaced[rsid]) {
                     if (rft < keep_ft[rsid]) {
-                        off += LOSSY_REC_SIZE;
+                        off += rsz;
                         continue;
                     }
                     while (ui < nupd && upd[ui].sid <= rsid) {
                         requant_emit_upd_prefix(db, &upd[ui], emit_rule_e0[ui] != 0, out_buf, &out_off);
                         ui++;
                     }
-                    lossy_rec_pack(out_buf + out_off, out_off, rsid, rft, &rcfg, 0);
-                    out_off += LOSSY_REC_SIZE;
+                    out_off += lossy_rec_pack_any(out_buf + out_off, out_off, rsid, rft, &rcfg, 0);
                 } else {
-                    lossy_rec_pack(out_buf + out_off, out_off, rsid, rft, &rcfg, rfl);
-                    out_off += LOSSY_REC_SIZE;
+                    out_off += lossy_rec_pack_any(out_buf + out_off, out_off, rsid, rft, &rcfg, rfl);
                 }
-                off += LOSSY_REC_SIZE;
+                off += rsz;
             }
         }
         if (rc == 0) {
@@ -4074,7 +4316,8 @@ int lossy_requant_plan_build(eng *db, uint32_t single_sid, bool all, const tsdb_
                 /* Default (no --spec): use the series' ACTIVE (last) lossy setting.
                  * Skip if the active setting is NONE (switched back to lossless) or already covers ALL. */
                 const quant_cfg *active_cfg = &h->e[h->n - 1].cfg;
-                if (active_cfg->mode == QUANT_NONE || (first_lossy == 0 && h->e[0].from_ts == TSDB_LOSSY_TS_ALL)) {
+                if (active_cfg->mode == QUANT_NONE || quant_mode_is_filter(active_cfg->mode) ||
+                    (first_lossy == 0 && h->e[0].from_ts == TSDB_LOSSY_TS_ALL)) {
                     skip_series = true;
                 } else {
                     cfg = *active_cfg;

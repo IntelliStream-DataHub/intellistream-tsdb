@@ -2893,30 +2893,53 @@ int tsdbc_replace_range(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, c
 
 static bool lossy_wire_pack(const tsdb_lossy *in, uint8_t out[TSDB_LOSSY_WIRE_REC])
 {
-    if (!in || in->mode > TSDB_LOSSY_BOUND || in->exp < -128 || in->exp > 127)
+    if (!in || in->mode > TSDB_LOSSY_SWINGDOOR || in->exp < -128 || in->exp > 127)
         return false;
-    double band = in->mode == TSDB_LOSSY_BOUND ? in->band : 0.0;
+    bool is_flt = in->mode == TSDB_LOSSY_DEADBAND || in->mode == TSDB_LOSSY_SWINGDOOR;
+    double band = (in->mode == TSDB_LOSSY_BOUND || is_flt) ? in->band : 0.0;
     if (in->mode == TSDB_LOSSY_BOUND && (!isfinite(band) || band <= 0.0))
         return false;
+    if (is_flt) {
+        if (in->exp != 0 || in->max_gap_ms < 0 || !isfinite(band) || !(band >= 0.0))
+            return false;
+        if (band == 0.0) {
+            uint64_t bb;
+            memcpy(&bb, &band, 8);
+            if (bb != 0)
+                return false;
+        }
+    } else if (in->max_gap_ms != 0) {
+        return false;
+    }
+    int64_t mg = is_flt ? in->max_gap_ms : 0;
     memset(out, 0, TSDB_LOSSY_WIRE_REC);
     out[0] = (uint8_t)in->mode;
     out[1] = (uint8_t)(int8_t)in->exp;
     memcpy(out + 8, &in->from_ts, 8);
     memcpy(out + 16, &band, 8);
+    memcpy(out + 24, &mg, 8);
     return true;
 }
 
 static bool lossy_wire_unpack(const uint8_t in[TSDB_LOSSY_WIRE_REC], tsdb_lossy *out)
 {
-    if (in[0] > TSDB_LOSSY_BOUND)
+    if (in[0] > TSDB_LOSSY_SWINGDOOR)
         return false;
     memset(out, 0, sizeof *out);
     out->mode = (tsdb_lossy_mode)in[0];
     out->exp = (int)(int8_t)in[1];
     memcpy(&out->from_ts, in + 8, 8);
     memcpy(&out->band, in + 16, 8);
+    memcpy(&out->max_gap_ms, in + 24, 8);
+    bool is_flt = out->mode == TSDB_LOSSY_DEADBAND || out->mode == TSDB_LOSSY_SWINGDOOR;
     if (out->mode == TSDB_LOSSY_BOUND && (!isfinite(out->band) || out->band <= 0.0))
         return false;
+    if (is_flt) {
+        if (out->exp != 0 || out->max_gap_ms < 0 || !isfinite(out->band) || !(out->band >= 0.0))
+            return false;
+    } else if (out->max_gap_ms != 0) {
+        return false;
+    }
     return true;
 }
 
@@ -3039,12 +3062,12 @@ int tsdbc_series_set_lossy_multi(tsdbc *c, const tsdb_sid *ids, size_t n, const 
     size_t total_done = 0;
     for (size_t off = 0; off < n; off += TSDB_LOSSY_MULTI_MAX) {
         size_t chunk = n - off > TSDB_LOSSY_MULTI_MAX ? TSDB_LOSSY_MULTI_MAX : n - off;
-        uint8_t hdr[24] = {0};
+        uint8_t hdr[32] = {0};
         uint32_t cnt = (uint32_t)chunk;
         memcpy(hdr, &cnt, 4);
         hdr[4] = wrec[0];
         hdr[5] = wrec[1];
-        memcpy(hdr + 8, wrec + 8, 16);
+        memcpy(hdr + 8, wrec + 8, 24);
         const uint8_t *b = NULL;
         size_t blen = 0;
         rc = call(c, TSDB_OP_SERIES_LOSSY_SET_MULTI, hdr, sizeof hdr, ids + off, chunk * sizeof *ids, &b, &blen);
@@ -3169,6 +3192,9 @@ int tsdbc_lossy_rule_add(tsdbc *c, uint32_t volume, uint32_t sel_kind, const cha
     size_t pl = pattern ? strlen(pattern) : 0;
     if (pl >= TSDB_LOSSY_RULE_PAT_MAX)
         return TSDB_ERR_INVALID;
+    uint8_t lrec[TSDB_LOSSY_WIRE_REC];
+    if (!lossy_wire_pack(cfg, lrec))
+        return TSDB_ERR_INVALID;
     int rc = tsdbc_wait(c);
     if (rc)
         return rc;
@@ -3183,7 +3209,7 @@ int tsdbc_lossy_rule_add(tsdbc *c, uint32_t volume, uint32_t sel_kind, const cha
     memcpy(req + 4, &sel_kind, 4);
     memcpy(req + 8, &flags, 4);
     memcpy(req + 12, &pl16, 2);
-    lossy_wire_pack(cfg, req + 16);
+    memcpy(req + 16, lrec, TSDB_LOSSY_WIRE_REC);
     if (pl > 0)
         memcpy(req + hdr_len, pattern, pl);
     const uint8_t *b;
@@ -3249,9 +3275,9 @@ int tsdbc_lossy_rule_list(tsdbc *c, uint32_t volume, tsdb_lossy_rule *out, size_
         const uint8_t *r = b + pos;
         uint16_t pl = 0, z16 = 0;
         uint32_t z32 = 0;
-        memcpy(&pl, r + 48, 2);
-        memcpy(&z16, r + 50, 2);
-        memcpy(&z32, r + 52, 4);
+        memcpy(&pl, r + 56, 2);
+        memcpy(&z16, r + 58, 2);
+        memcpy(&z32, r + 60, 4);
         size_t padded = ((size_t)pl + 7u) & ~(size_t)7u;
         if (z16 != 0 || z32 != 0 || pl >= TSDB_LOSSY_RULE_PAT_MAX ||
             pos + TSDB_LOSSY_RULE_WIRE_HDR + padded > n)

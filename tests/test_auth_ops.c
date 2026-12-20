@@ -153,9 +153,9 @@ static size_t build(const spec *s, tsdb_sid id, const char *name, uint8_t *b)
     case TSDB_OP_SERIES_LOSSY_SET:
         put64(b, id); put64(b + 16, (uint64_t)TSDB_LOSSY_TS_NOW); return 8 + TSDB_LOSSY_WIRE_REC;
     case TSDB_OP_SERIES_LOSSY_SET_MULTI:
-        put32(b, 1); put64(b + 8, (uint64_t)TSDB_LOSSY_TS_NOW); put64(b + 24, id); return 32;
+        put32(b, 1); put64(b + 8, (uint64_t)TSDB_LOSSY_TS_NOW); put64(b + 32, id); return 40;
     case TSDB_OP_LOSSY_RULE_ADD:
-        /* u32 vol=0, u32 sel=ALL, u32 flags=0, u16 pat_len=0, u16 0, 24B lossy (NONE, ALL) */
+        /* u32 vol=0, u32 sel=ALL, u32 flags=0, u16 pat_len=0, u16 0, 32B lossy (NONE, ALL) */
         put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL); return 16 + TSDB_LOSSY_WIRE_REC;
     case TSDB_OP_LOSSY_RULE_DROP:
         /* u32 vol=0, u32 0, u64 rule_id=99999 (non-mutating: returns NOTFOUND to both root and retall) */
@@ -716,15 +716,15 @@ int main(int argc, char **argv)
         b[16] = TSDB_LOSSY_STEP10;
         b[17] = 1;
         put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
-        memcpy(b + 40, "acme/", 5);
-        OK(ask(nfd, TSDB_OP_LOSSY_RULE_ADD, b, 45) == TSDB_ERR_DENIED ? 0 : 1);
+        memcpy(b + 16 + TSDB_LOSSY_WIRE_REC, "acme/", 5);
+        OK(ask(nfd, TSDB_OP_LOSSY_RULE_ADD, b, 16 + TSDB_LOSSY_WIRE_REC + 5) == TSDB_ERR_DENIED ? 0 : 1);
         /* 2. acme/admin denied on prefix:globex/. */
         memset(b, 0, sizeof b);
         put32(b + 4, TSDB_SEL_PREFIX);
         put16(b + 12, 7);
         put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
-        memcpy(b + 40, "globex/", 7);
-        OK(ask(afd, TSDB_OP_LOSSY_RULE_ADD, b, 47) == TSDB_ERR_DENIED ? 0 : 1);
+        memcpy(b + 16 + TSDB_LOSSY_WIRE_REC, "globex/", 7);
+        OK(ask(afd, TSDB_OP_LOSSY_RULE_ADD, b, 16 + TSDB_LOSSY_WIRE_REC + 7) == TSDB_ERR_DENIED ? 0 : 1);
         /* 3. acme/admin allowed on prefix:acme/ (step10:1). */
         memset(b, 0, sizeof b);
         put32(b + 4, TSDB_SEL_PREFIX);
@@ -732,8 +732,8 @@ int main(int argc, char **argv)
         b[16] = TSDB_LOSSY_STEP10;
         b[17] = 1;
         put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
-        memcpy(b + 40, "acme/", 5);
-        raw_send(afd, 200, TSDB_OP_LOSSY_RULE_ADD, b, 45);
+        memcpy(b + 16 + TSDB_LOSSY_WIRE_REC, "acme/", 5);
+        raw_send(afd, 200, TSDB_OP_LOSSY_RULE_ADD, b, 16 + TSDB_LOSSY_WIRE_REC + 5);
         uint32_t rid_out = 0;
         uint8_t rb[64];
         size_t rn = 0;
@@ -748,8 +748,8 @@ int main(int argc, char **argv)
         b[16] = TSDB_LOSSY_STEP10;
         b[17] = 1;
         put64(b + 24, (uint64_t)TSDB_LOSSY_TS_ALL);
-        memcpy(b + 40, "globex/", 7);
-        raw_send(rfd, 201, TSDB_OP_LOSSY_RULE_ADD, b, 47);
+        memcpy(b + 16 + TSDB_LOSSY_WIRE_REC, "globex/", 7);
+        raw_send(rfd, 201, TSDB_OP_LOSSY_RULE_ADD, b, 16 + TSDB_LOSSY_WIRE_REC + 7);
         OK(raw_frame(rfd, &rid_out, rb, sizeof rb, &rn, NULL, NULL) == 0 && rn == 8 ? 0 : 1);
         uint64_t globex_rid = 0;
         memcpy(&globex_rid, rb, 8);

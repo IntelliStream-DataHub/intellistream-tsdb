@@ -41,6 +41,10 @@ LOSSY_F_ABS: int
 """Lossy error-bound flag: range includes an absolute-error lossy mode."""
 LOSSY_F_REL: int
 """Lossy error-bound flag: range includes a relative-error (mantissa) lossy mode."""
+LOSSY_F_DEADBAND: int
+"""Lossy error-bound flag: answer span includes a declared deadband filter."""
+LOSSY_F_SWINGDOOR: int
+"""Lossy error-bound flag: answer span includes a declared swinging door filter."""
 LOSSY_TS_NOW: int
 """Sentinel timestamp for set_lossy meaning effective from now (or past newest row if finer)."""
 LOSSY_TS_ALL: int
@@ -804,7 +808,9 @@ class QueryStats:
 class LossyConfig:
     """Opt-in per-series error-bounded lossy compression configuration."""
 
-    def __new__(cls, mode: str = "none", exp: int = 0, band: float = 0.0, from_ts: int = ...) -> LossyConfig: ...
+    def __new__(
+        cls, mode: str = "none", exp: int = 0, band: float = 0.0, from_ts: int = ..., max_gap_ms: int = 0
+    ) -> LossyConfig: ...
     @staticmethod
     def lossless(from_ts: int = ...) -> LossyConfig:
         """Creates an exact lossless configuration (mode="none")."""
@@ -820,18 +826,27 @@ class LossyConfig:
     @staticmethod
     def bound(band: float, from_ts: int = ...) -> LossyConfig:
         """Creates an arbitrary error-bound configuration (±band > 0, Option B)."""
+    @staticmethod
+    def deadband(band: float, max_gap_ms: int = 0, from_ts: int = ...) -> LossyConfig:
+        """Creates a declared client-side deadband / store-on-change filter (band >= 0, max_gap_ms >= 0)."""
+    @staticmethod
+    def swingdoor(band: float, max_gap_ms: int = 0, from_ts: int = ...) -> LossyConfig:
+        """Creates a declared client-side swinging door filter (band >= 0, max_gap_ms >= 0)."""
     @property
     def mode(self) -> str:
-        """Quantization mode name ("none", "step10", "step2", "mantissa", or "bound")."""
+        """Quantization or declared filter mode name."""
     @property
     def exp(self) -> int:
-        """Mode exponent (0 for "none" and "bound")."""
+        """Mode exponent (0 for "none", "bound", "deadband", and "swingdoor")."""
     @property
     def band(self) -> float:
-        """Absolute error bound > 0 for "bound" mode (0.0 for all other modes)."""
+        """Error bound (> 0 for "bound", >= 0 for "deadband"/"swingdoor", 0.0 for all other modes)."""
     @property
     def from_ts(self) -> int:
         """Inclusive effective timestamp (LOSSY_TS_ALL / LOSSY_TS_NOW for sentinel)."""
+    @property
+    def max_gap_ms(self) -> int:
+        """Forced-write max gap in ms for declared filter modes (0 = unbounded)."""
 
 @final
 class LossyRule:

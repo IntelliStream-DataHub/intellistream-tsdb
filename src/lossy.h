@@ -23,11 +23,13 @@ struct lossy_glob_prog;
 
 #define LOSSY_FILE "LOSSY"
 #define LOSSY_REC_SIZE 32
+#define LOSSY_FILTER_REC_SIZE 40
 #define LOSSY_RULE_HDR_SIZE 48
 #define LOSSY_REC_CREATE 1u
 #define LOSSY_REC_RULE 2u
 #define LOSSY_REC_RULE_DROP 4u
-#define LOSSY_REC_RULE_EXISTING 8u
+#define LOSSY_REC_RULE_EXISTING 8u /* rule-add record flag */
+#define LOSSY_REC_FILTER 8u        /* series record flag: 40-byte filter record (+ i64 max_gap_ms) */
 #define LOSSY_GLOB_MAX 256u
 
 typedef struct lossy_rule_entry {
@@ -58,6 +60,7 @@ typedef struct lossy_hist {
     uint64_t next_off; /* byte offset past the last applied LOSSY record for this series (follower reload) */
     bool deferred;     /* follower non-finer reload deferred a finer (or later) record for this series */
     bool has_explicit; /* true once an explicit LOSSY record (CREATE/SET) or EXISTING-rule append was applied */
+    bool has_quant;    /* true if any entry in e[0..n) is a quantization mode (STEP10/STEP2/MANTISSA/BOUND) */
 } lossy_hist;
 
 typedef struct lossy_state {
@@ -92,14 +95,18 @@ int lossy_reload_nonfiner(struct eng *db);
 bool lossy_has_deferred(const struct eng *db);
 bool lossy_series_deferred(const struct eng *db, uint32_t sid);
 uint64_t lossy_file_size(struct eng *db);
-/* Fast check + engine-side META requires=lossy ensure (caller in volumes.c holds create_lock + VOLUMES WRLCK). */
+/* Fast check + engine-side META requires=lossy/lossyfilter ensure (caller in volumes.c holds create_lock + VOLUMES WRLCK). */
 bool eng_lossy_meta_ready(const struct eng *db);
 int eng_lossy_require_meta(struct eng *db);
+bool eng_lossy_filter_meta_ready(const struct eng *db);
+int eng_lossy_filter_require_meta(struct eng *db);
 int eng_series_set_lossy_preflight(struct eng *db, uint32_t sid, const tsdb_lossy *lossy, bool *need_write,
                                    int64_t *noop_from_ts);
-/* Record packer (exposed for tests/test_lossy.c S5 remnant verification; internal symbol, not exported). */
+/* Record packers (exposed for tests/test_lossy.c S5 remnant verification; internal symbols, not exported). */
 void lossy_rec_pack(uint8_t rec[LOSSY_REC_SIZE], uint64_t off, uint32_t sid, int64_t from_ts, const quant_cfg *cfg,
                     uint16_t flags);
+void lossy_filter_rec_pack(uint8_t rec[LOSSY_FILTER_REC_SIZE], uint64_t off, uint32_t sid, int64_t from_ts,
+                           const quant_cfg *cfg, uint16_t flags);
 
 /* Conversion & validation helpers. */
 bool lossy_from_api(int type, const tsdb_lossy *in, quant_cfg *out);
@@ -121,6 +128,8 @@ int eng_series_lossy_bound(struct eng *db, uint32_t sid, int64_t start, int64_t 
                            double *max_rel, uint32_t *flags);
 /* Query approximate-answer stats propagation (A1-A3, W15). */
 void lossy_note_qstats(struct eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq);
+void lossy_note_qstats_filter(struct eng *db, uint32_t sid, int64_t start, int64_t end, uint64_t snap_finer_seq);
+void lossy_note_qstats_sid_filter(tsdb *db, tsdb_sid series, int64_t start, int64_t end);
 /* Metrics helper: counts series on this volume whose active (newest) lossy setting is not NONE. */
 uint64_t eng_lossy_series_count(struct eng *db);
 
@@ -197,6 +206,7 @@ enum {
     LOSSY_MUT_QUANT_AFTER_WAL,     /* quantafterwal: log raw values to WAL and quantize only in memtable */
     LOSSY_MUT_REPLICA_QUANT,       /* replicaquant: re-quantize replicated rows on follower apply */
     LOSSY_MUT_GEN_NO_CHECK,        /* gennocheck: skip lossy generation recheck on racing writes */
+    LOSSY_MUT_FILTER_ROWS_ONLY,    /* filterrowsonly: restrict declared filter bounds to stored rows (A3) */
 };
 #ifdef TSDB_TEST_HOOKS
 int lossy_mutant_parse(const char *name);

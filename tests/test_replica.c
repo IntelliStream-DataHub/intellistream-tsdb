@@ -10005,6 +10005,30 @@ static void case_lossy_s5_w12(void)
     CHECK_EQ(eng_lossy_rule_drop(x.ld, rid56), 0);
     xp_step(&x, "lossy rule 56B drop");
 
+    /* 3b2. Phase E1: replicated filter create, set, and rule (DEADBAND / SWINGDOOR + max_gap_ms) */
+    uint32_t flt_c = 0, rflt_c = 0, flt_r = 0, rflt_r = 0;
+    tsdb_lossy flt_db = {.mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 60000};
+    CHECK_EQ(eng_series_create_lossy(x.ld, "flt/c1", TSDB_FLOAT64, 0, &flt_db, &flt_c), 0);
+    xp_step(&x, "lossy filter create");
+    CHECK_EQ(eng_series_lookup(x.rep, "flt/c1", &rflt_c), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rflt_c, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_DEADBAND && rcur.band == 0.5 && rcur.max_gap_ms == 60000);
+    tsdb_lossy flt_w = {.mode = TSDB_LOSSY_DEADBAND, .band = 1.0, .from_ts = 9000, .max_gap_ms = 120000};
+    CHECK_EQ(eng_series_set_lossy(x.ld, flt_c, &flt_w, NULL), 0);
+    xp_step(&x, "lossy filter set coarser");
+    CHECK_EQ(eng_series_lossy_get(x.rep, rflt_c, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_DEADBAND && rcur.band == 1.0 && rcur.max_gap_ms == 120000 && rcur.from_ts == 9000);
+    tsdb_lossy flt_rule = {
+        .mode = TSDB_LOSSY_SWINGDOOR, .band = 0.25, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 5000};
+    uint64_t rid_flt = 0;
+    CHECK_EQ(eng_lossy_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "fltr/", &flt_rule, 0, &rid_flt), 0);
+    xp_step(&x, "lossy filter rule add");
+    CHECK_EQ(eng_series_ex(x.ld, "fltr/s1", TSDB_FLOAT64, 0, &flt_r), 0);
+    xp_step(&x, "lossy filter rule create");
+    CHECK_EQ(eng_series_lookup(x.rep, "fltr/s1", &rflt_r), 0);
+    CHECK_EQ(eng_series_lossy_get(x.rep, rflt_r, &rcur), 0);
+    CHECK(rcur.mode == TSDB_LOSSY_SWINGDOOR && rcur.band == 0.25 && rcur.max_gap_ms == 5000);
+
     /* 3c. Replicated TSDB_LOSSY_RULE_EXISTING rule: applies to matching older series, skips non-matching,
      * and agrees between leader, live replica, and reopened replica. */
     uint32_t ex_m = 0, ex_nm = 0, rex_m = 0, rex_nm = 0;

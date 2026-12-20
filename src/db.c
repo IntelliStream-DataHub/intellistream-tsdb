@@ -914,6 +914,7 @@ static int meta_load_or_create(eng *db, bool read_only)
             db->ec_req = feats & META_REQ_EC;
             db->ec_cluster = db->ec_req && db->cluster_req; /* R8: ppos and stripe_version in .ec records */
             atomic_store_explicit(&db->lossy_req, (feats & META_REQ_LOSSY) != 0, memory_order_release);
+            atomic_store_explicit(&db->lossy_filter_req, (feats & META_REQ_LOSSYFILTER) != 0, memory_order_release);
             if (feat[0]) {
                 fprintf(stderr,
                         "tsdb: META requires the feature(s) \"%s\", which tsdb %s does not know: the open "

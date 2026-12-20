@@ -3214,11 +3214,12 @@ public final class EmbeddedDb implements AutoCloseable {
         seg.set(JAVA_INT, off + 4, cfg.exp());
         seg.set(JAVA_DOUBLE, off + 8, cfg.band());
         seg.set(JAVA_LONG, off + 16, cfg.fromTs());
+        seg.set(JAVA_LONG, off + 24, cfg.maxGapMs());
     }
 
     private static LossyConfig readLossy(MemorySegment seg, long off) {
         return new LossyConfig(LossyMode.fromCode(seg.get(JAVA_INT, off)), seg.get(JAVA_INT, off + 4),
-                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16));
+                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16), seg.get(JAVA_LONG, off + 24));
     }
 
     /** Creates a series with opt-in error-bounded lossy compression ({@code tsdb_series_create_lossy}). */
@@ -3450,7 +3451,7 @@ public final class EmbeddedDb implements AutoCloseable {
         }
     }
 
-    private static final long LOSSY_RULE_STRIDE = 8 + 4 + 4 + 4 + 4 + 24 + LossyRule.PAT_MAX;
+    private static final long LOSSY_RULE_STRIDE = 8 + 4 + 4 + 4 + 4 + 32 + LossyRule.PAT_MAX;
 
     /** Lists active lossy rules on {@code volume} (or {@link LossyRule#ALL_VOLUMES}) ({@code tsdb_lossy_rule_list}). */
     public List<LossyRule> lossyRuleList(int volume) throws TsdbException {
@@ -3484,7 +3485,7 @@ public final class EmbeddedDb implements AutoCloseable {
                 int selKind = arr.get(JAVA_INT, base + 16);
                 int firstId = arr.get(JAVA_INT, base + 20);
                 LossyConfig cfg = readLossy(arr, base + 24);
-                String pat = arr.asSlice(base + 48, LossyRule.PAT_MAX).getString(0, java.nio.charset.StandardCharsets.UTF_8);
+                String pat = arr.asSlice(base + 56, LossyRule.PAT_MAX).getString(0, java.nio.charset.StandardCharsets.UTF_8);
                 out.add(new LossyRule(id, vol, flags, selKind, firstId, cfg, pat));
             }
             return out;

@@ -120,7 +120,7 @@ final class Protocol {
     static final byte OP_LOSSY_RULE_ADD = 61;
     static final byte OP_LOSSY_RULE_DROP = 62;
     static final byte OP_LOSSY_RULE_LIST = 63;
-    static final int LOSSY_WIRE_REC = 24;
+    static final int LOSSY_WIRE_REC = 32;
     static final int LOSSY_HISTORY_MAX = 64;
     static final int LOSSY_MULTI_MAX = 65536;
     static final int RETENTION_MULTI_MAX = 65536;

@@ -269,7 +269,8 @@ public final class NativeClientLib {
 
     static final StructLayout LOSSY = MemoryLayout.structLayout(
             JAVA_INT.withName("mode"), JAVA_INT.withName("exp"),
-            JAVA_DOUBLE.withName("band"), JAVA_LONG.withName("from_ts"))
+            JAVA_DOUBLE.withName("band"), JAVA_LONG.withName("from_ts"),
+            JAVA_LONG.withName("max_gap_ms"))
             .withName("tsdb_lossy");
 
     static final FunctionDescriptor VALUES_FN = i(PTR, PTR, PTR, SIZE_T);

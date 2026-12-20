@@ -875,6 +875,8 @@ fn parse_lossy_mode(s: &str) -> PyResult<tc::LossyMode> {
         "step2" => Ok(tc::LossyMode::Step2),
         "mantissa" => Ok(tc::LossyMode::Mantissa),
         "bound" => Ok(tc::LossyMode::Bound),
+        "deadband" => Ok(tc::LossyMode::Deadband),
+        "swingdoor" => Ok(tc::LossyMode::SwingDoor),
         _ => Err(PyValueError::new_err(format!("unknown lossy mode {s:?}"))),
     }
 }
@@ -886,15 +888,17 @@ fn lossy_mode_str(m: tc::LossyMode) -> &'static str {
         tc::LossyMode::Step2 => "step2",
         tc::LossyMode::Mantissa => "mantissa",
         tc::LossyMode::Bound => "bound",
+        tc::LossyMode::Deadband => "deadband",
+        tc::LossyMode::SwingDoor => "swingdoor",
     }
 }
 
 #[pymethods]
 impl LossyConfig {
     #[new]
-    #[pyo3(signature = (mode="none", exp=0, band=0.0, from_ts=tc::LOSSY_TS_ALL))]
-    fn new(mode: &str, exp: i32, band: f64, from_ts: i64) -> PyResult<Self> {
-        Ok(Self { inner: tc::LossyConfig { mode: parse_lossy_mode(mode)?, exp, band, from_ts } })
+    #[pyo3(signature = (mode="none", exp=0, band=0.0, from_ts=tc::LOSSY_TS_ALL, max_gap_ms=0))]
+    fn new(mode: &str, exp: i32, band: f64, from_ts: i64, max_gap_ms: i64) -> PyResult<Self> {
+        Ok(Self { inner: tc::LossyConfig { mode: parse_lossy_mode(mode)?, exp, band, from_ts, max_gap_ms } })
     }
 
     /// Creates an exact lossless configuration (mode="none").
@@ -932,19 +936,33 @@ impl LossyConfig {
         Self { inner: tc::LossyConfig::bound(band).from_ts(from_ts) }
     }
 
-    /// Quantization mode name ("none", "step10", "step2", "mantissa", or "bound").
+    /// Creates a declared client-side deadband / store-on-change filter (band >= 0, max_gap_ms >= 0).
+    #[staticmethod]
+    #[pyo3(signature = (band, max_gap_ms=0, from_ts=tc::LOSSY_TS_ALL))]
+    fn deadband(band: f64, max_gap_ms: i64, from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::deadband(band, max_gap_ms).from_ts(from_ts) }
+    }
+
+    /// Creates a declared client-side swinging door filter (band >= 0, max_gap_ms >= 0).
+    #[staticmethod]
+    #[pyo3(signature = (band, max_gap_ms=0, from_ts=tc::LOSSY_TS_ALL))]
+    fn swingdoor(band: f64, max_gap_ms: i64, from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::swingdoor(band, max_gap_ms).from_ts(from_ts) }
+    }
+
+    /// Quantization or declared filter mode name.
     #[getter]
     fn mode(&self) -> &'static str {
         lossy_mode_str(self.inner.mode)
     }
 
-    /// Mode exponent (0 for "none" and "bound").
+    /// Mode exponent (0 for "none", "bound", "deadband", and "swingdoor").
     #[getter]
     fn exp(&self) -> i32 {
         self.inner.exp
     }
 
-    /// Absolute error bound > 0 for "bound" mode (0.0 for all other modes).
+    /// Error bound (> 0 for "bound", >= 0 for "deadband"/"swingdoor", 0.0 for all other modes).
     #[getter]
     fn band(&self) -> f64 {
         self.inner.band
@@ -956,13 +974,20 @@ impl LossyConfig {
         self.inner.from_ts
     }
 
+    /// Forced-write max gap in ms for declared filter modes (0 = unbounded).
+    #[getter]
+    fn max_gap_ms(&self) -> i64 {
+        self.inner.max_gap_ms
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "LossyConfig(mode={:?}, exp={}, band={:?}, from_ts={})",
+            "LossyConfig(mode={:?}, exp={}, band={:?}, from_ts={}, max_gap_ms={})",
             self.mode(),
             self.inner.exp,
             self.inner.band,
-            self.inner.from_ts
+            self.inner.from_ts,
+            self.inner.max_gap_ms
         )
     }
 }
@@ -1259,6 +1284,8 @@ pub fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LossyRule>()?;
     m.add("LOSSY_F_ABS", tc::LOSSY_F_ABS)?;
     m.add("LOSSY_F_REL", tc::LOSSY_F_REL)?;
+    m.add("LOSSY_F_DEADBAND", tc::LOSSY_F_DEADBAND)?;
+    m.add("LOSSY_F_SWINGDOOR", tc::LOSSY_F_SWINGDOOR)?;
     m.add("LOSSY_TS_NOW", tc::LOSSY_TS_NOW)?;
     m.add("LOSSY_TS_ALL", tc::LOSSY_TS_ALL)?;
     m.add("LOSSY_RULE_EXISTING", tc::LOSSY_RULE_EXISTING)?;

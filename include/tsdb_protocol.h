@@ -286,30 +286,32 @@
  *               Requires TSDB_RIGHT_RETENTION on every listed series.
  *
  * Version 17 (opt-in per-series error-bounded lossy compression; TSDB_PROTOCOL_MIN stays 16):
- *   A lossy wire record (TSDB_LOSSY_WIRE_REC = 24 bytes):
- *     u8 mode (0=NONE, 1=STEP10, 2=STEP2, 3=MANTISSA, 4=BOUND), i8 exp, u16 0, u32 0, i64 from_ts, f64 band (0 unless BOUND).
+ *   A lossy wire record (TSDB_LOSSY_WIRE_REC = 32 bytes):
+ *     u8 mode (0=NONE, 1=STEP10, 2=STEP2, 3=MANTISSA, 4=BOUND, 5=DEADBAND, 6=SWINGDOOR), i8 exp, u16 0, u32 0,
+ *     i64 from_ts, f64 band (0 unless BOUND/DEADBAND/SWINGDOOR), i64 max_gap_ms (0 unless DEADBAND/SWINGDOOR).
  *   LAST_STATS (19) on connections whose HELLO negotiated >= 17 replies TSDB_STATS_REPLY_V17 (112 bytes):
  *     the 88-byte v16 body followed by f64 max_abs_error, f64 max_rel_error, u32 lossy_flags (TSDB_LOSSY_F_*), u32 0.
  *     Connections on protocol 16 still receive TSDB_STATS_REPLY (88 bytes). QUERY_LATEST also populates LAST_STATS.
  *   INSERT_VALUES (14) and REPLACE_RANGE (26) accept flag TSDB_EXACT (8) on protocol >= 17 to bypass lossy rounding
  *     (TSDB_WRITE_EXACT). Requires TSDB_RIGHT_RETENTION in addition to the op's write rights on every series written.
- *   SERIES_LOSSY_SET (55)       u64 series_id, 24B lossy record -> i64 effective_from_ts. Requires TSDB_RIGHT_RETENTION.
+ *   SERIES_LOSSY_SET (55)       u64 series_id, 32B lossy record -> i64 effective_from_ts. Requires TSDB_RIGHT_RETENTION.
  *   SERIES_LOSSY_SET_MULTI (56) u32 count (1..TSDB_LOSSY_MULTI_MAX), u8 mode, i8 exp, u16 0, i64 from_ts, f64 band,
- *                               count x u64 series_id -> count x i64 effective_from_ts (or TSDB_ERR_PARTIAL with
- *                               protocol-13 partial bitmap where bits [done..count) are set). Requires TSDB_RIGHT_RETENTION.
- *   SERIES_LOSSY_GET (57)       u64 series_id -> 24B active lossy record. Requires TSDB_RIGHT_READ.
- *   SERIES_LOSSY_HISTORY (58)   u64 series_id -> u32 count, u32 0, count x 24B lossy records. Requires TSDB_RIGHT_READ.
+ *                               i64 max_gap_ms, count x u64 series_id -> count x i64 effective_from_ts (or
+ *                               TSDB_ERR_PARTIAL with protocol-13 partial bitmap where bits [done..count) are set).
+ *                               Requires TSDB_RIGHT_RETENTION.
+ *   SERIES_LOSSY_GET (57)       u64 series_id -> 32B active lossy record. Requires TSDB_RIGHT_READ.
+ *   SERIES_LOSSY_HISTORY (58)   u64 series_id -> u32 count, u32 0, count x 32B lossy records. Requires TSDB_RIGHT_READ.
  *   SERIES_CREATE_LOSSY (59)    u8 type, u8 flags, u16 name_len, name, u16 path_len, path, u32 nhist (1..TSDB_LOSSY_HISTORY_MAX),
- *                               u32 0, nhist x 24B lossy records -> u64 series_id. Requires TSDB_RIGHT_CREATE | TSDB_RIGHT_RETENTION.
+ *                               u32 0, nhist x 32B lossy records -> u64 series_id. Requires TSDB_RIGHT_CREATE | TSDB_RIGHT_RETENTION.
  *   SERIES_LOSSY_BOUND (60)     u64 series_id, i64 start, i64 end -> f64 max_abs_error, f64 max_rel_error, u32 flags, u32 0.
  *                               Requires TSDB_RIGHT_READ.
  *   LOSSY_RULE_ADD (61)         u32 volume (0=root, TSDB_VOL_ANY=all), u32 sel_kind, u32 flags, u16 pat_len, u16 0,
- *                               24B lossy record, pat[pat_len] -> u64 rule_id (0 when TSDB_VOL_ANY).
+ *                               32B lossy record, pat[pat_len] -> u64 rule_id (0 when TSDB_VOL_ANY).
  *                               Requires TSDB_RIGHT_RETENTION on the selector (`all` for ALL rules).
  *   LOSSY_RULE_DROP (62)        u32 volume, u32 0, u64 rule_id -> (nothing).
  *                               Requires TSDB_RIGHT_RETENTION on the rule's selector.
  *   LOSSY_RULE_LIST (63)        u32 volume (0=root, TSDB_VOL_ANY=all), u32 0 -> u32 count, u32 0, count x rule wire record:
- *                               (u64 id, u32 volume, u32 flags, u32 sel_kind, u32 first_id, 24B lossy record,
+ *                               (u64 id, u32 volume, u32 flags, u32 sel_kind, u32 first_id, 32B lossy record,
  *                                u16 pat_len, u16 0, u32 0, pat[pat_len] zero-padded to 8 bytes).
  *                               Requires login; returns rules covered by caller's READ or RETENTION rights.
  */
@@ -454,8 +456,8 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_SERIES_LIST_MAX 65536u /* v16: max entries per SERIES_LIST reply */
 #define TSDB_STATS_REPLY 88     /* bytes in a protocol-16 LAST_STATS reply after the status */
 #define TSDB_STATS_REPLY_V17 112 /* bytes in a protocol-17 LAST_STATS reply (+24B lossy error bounds) */
-#define TSDB_LOSSY_WIRE_REC 24  /* u8 mode, i8 exp, u16 0, u32 0, i64 from_ts, f64 band */
-#define TSDB_LOSSY_RULE_WIRE_HDR 56 /* u64 id, u32 vol, u32 flags, u32 sel_kind, u32 first_id, 24B lossy, u16 pat_len, u16 0, u32 0 */
+#define TSDB_LOSSY_WIRE_REC 32  /* u8 mode, i8 exp, u16 0, u32 0, i64 from_ts, f64 band, i64 max_gap_ms */
+#define TSDB_LOSSY_RULE_WIRE_HDR 64 /* u64 id, u32 vol, u32 flags, u32 sel_kind, u32 first_id, 32B lossy, u16 pat_len, u16 0, u32 0 */
 #define TSDB_LOSSY_RULE_EXISTING_WIRE 1u
 #define TSDB_LOSSY_RULE_PAT_MAX_WIRE 1024u
 #define TSDB_VALID 1  /* flags: a validity bitmap follows the values */

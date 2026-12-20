@@ -81,7 +81,7 @@ pub(crate) const IDEMP: u8 = 4;
 /// Flag: bypass lossy rounding on write (`TSDB_EXACT`, version 17).
 pub(crate) const EXACT: u8 = 8;
 /// Bytes of one lossy wire record (`TSDB_LOSSY_WIRE_REC`, version 17).
-pub(crate) const LOSSY_WIRE_REC: usize = 24;
+pub(crate) const LOSSY_WIRE_REC: usize = 32;
 /// Max series in one SERIES_LOSSY_SET_MULTI (`TSDB_LOSSY_MULTI_MAX`, version 17).
 pub(crate) const LOSSY_MULTI_MAX: usize = 65_536;
 /// Max entries in a series' lossy history (`TSDB_LOSSY_HISTORY_MAX`, version 17).

@@ -117,6 +117,8 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
         return rc;
     }
     if (lo > hi) {
+        if (start < end)
+            lossy_note_qstats_sid_filter(db, series, start, end);
         if (outer)
             query_run_end(&qr, -1, 0);
         return 0; /* no rows */
@@ -283,6 +285,8 @@ int tsdb_query_twa_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t
     if (after)
         hi = end - 1;
     if (!in && !(before && after)) {
+        if (start < end)
+            lossy_note_qstats_sid_filter(db, series, start, end);
         if (outer)
             query_run_end(&qr, -1, 0);
         return 0; /* nothing in range, and no segment crosses it */

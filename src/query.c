@@ -2429,8 +2429,12 @@ static __attribute__((noinline)) int query_buckets(eng *db, uint32_t series, int
                     .row = spread ? sizeof(tsdb_spread_bucket) : sizeof(tsdb_bucket)};
     if (rc == 0)
         rc = bucket_windows(&w, start, end, out, nout);
-    if (rc == 0 && *nout > 0)
-        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+    if (rc == 0) {
+        if (*nout > 0)
+            lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+        else
+            lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+    }
     free(q.items);
     free(q.cl);
     snapshot_release(&sn);
@@ -2771,6 +2775,7 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
         return rc;
     bool has_parts = snap_has_part_granules(&sn);
     if (!has_parts && sn.nmem == 0) {
+        lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
         snapshot_release(&sn);
         return 0;
     }
@@ -2793,8 +2798,12 @@ int eng_query_raw_ex(eng *db, uint32_t series, int64_t start, int64_t end, bool 
     } else {
         rc = raw_range(db, cc, &sn, series, type, start, end, eff_fn, eff_ctx);
     }
-    if (track_lossy && lw.emitted)
-        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+    if (track_lossy) {
+        if (lw.emitted)
+            lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+        else
+            lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+    }
     if (cc)
         cc_put(db, cc);
     snapshot_release(&sn);
@@ -3315,6 +3324,7 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
         return rc;
     bool has_parts = snap_has_part_granules(&sn);
     if (!has_parts && sn.nmem == 0) {
+        lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
         snapshot_release(&sn);
         return 0;
     }
@@ -3338,8 +3348,12 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
     cur_qstats = NULL;
     rc = lttb_count(db, cc, &sn, series, r, start, end);
     cur_qstats = mine;
-    if (rc || r->n == 0)
+    if (rc)
         goto out;
+    if (r->n == 0) {
+        lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+        goto out;
+    }
     if (r->n <= threshold) {
         /* every point: newest first is a backwards read, which stops early with the caller */
         rc = desc ? raw_desc(db, cc, &sn, series, type, start, end, 0, lttb_all_cb, r)
@@ -3402,8 +3416,12 @@ static __attribute__((noinline)) int query_lttb(eng *db, uint32_t series, int64_
         rc = ring.err;
     if (rc == 0 && r->fn == lttb_ring_cb)
         rc = lttb_ring_send(&ring, fn, ctx);
-    if (rc == 0 && r->n > 0)
-        lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+    if (rc == 0) {
+        if (r->n > 0)
+            lossy_note_qstats(db, series, start, end, sn.lossy_finer_seq);
+        else
+            lossy_note_qstats_filter(db, series, start, end, sn.lossy_finer_seq);
+    }
 out:
     free(ring.ts);
     free(ring.v);

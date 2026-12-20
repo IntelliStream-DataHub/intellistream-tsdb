@@ -3724,14 +3724,25 @@ public final class TsdbClient implements AutoCloseable {
     private static void validateLossy(LossyConfig cfg) throws TsdbException {
         if (cfg == null || cfg.mode() == null || cfg.exp() < Byte.MIN_VALUE || cfg.exp() > Byte.MAX_VALUE)
             throw new TsdbException(Status.ERR_INVALID, "invalid lossy config", null);
+        boolean isFlt = cfg.mode() == LossyMode.DEADBAND || cfg.mode() == LossyMode.SWINGDOOR;
         if (cfg.mode() == LossyMode.BOUND && (!Double.isFinite(cfg.band()) || cfg.band() <= 0.0))
             throw new TsdbException(Status.ERR_INVALID, "invalid lossy bound band", null);
+        if (isFlt) {
+            if (cfg.exp() != 0 || cfg.maxGapMs() < 0L || !Double.isFinite(cfg.band()) || cfg.band() < 0.0)
+                throw new TsdbException(Status.ERR_INVALID, "invalid lossy filter config", null);
+            if (cfg.band() == 0.0 && Double.doubleToRawLongBits(cfg.band()) != 0L)
+                throw new TsdbException(Status.ERR_INVALID, "invalid lossy filter band", null);
+        } else if (cfg.maxGapMs() != 0L) {
+            throw new TsdbException(Status.ERR_INVALID, "maxGapMs must be 0 for non-filter lossy modes", null);
+        }
     }
 
     private void putLossyRec(LossyConfig cfg) {
-        double band = cfg.mode() == LossyMode.BOUND ? cfg.band() : 0.0;
+        boolean isFlt = cfg.mode() == LossyMode.DEADBAND || cfg.mode() == LossyMode.SWINGDOOR;
+        double band = (cfg.mode() == LossyMode.BOUND || isFlt) ? cfg.band() : 0.0;
+        long mg = isFlt ? cfg.maxGapMs() : 0L;
         out.put((byte) cfg.mode().code).put((byte) cfg.exp()).putShort((short) 0).putInt(0)
-                .putLong(cfg.fromTs()).putDouble(band);
+                .putLong(cfg.fromTs()).putDouble(band).putLong(mg);
     }
 
     private LossyConfig readLossyRec() throws TsdbException {
@@ -3741,15 +3752,21 @@ public final class TsdbClient implements AutoCloseable {
         in.getInt();
         long fromTs = in.getLong();
         double band = in.getDouble();
+        long maxGapMs = in.getLong();
         LossyMode mode;
         try {
             mode = LossyMode.fromCode(m);
         } catch (IllegalArgumentException e) {
             throw lost(Status.ERR_CORRUPT, "unknown lossy mode " + m);
         }
+        boolean isFlt = mode == LossyMode.DEADBAND || mode == LossyMode.SWINGDOOR;
         if (mode == LossyMode.BOUND && (!Double.isFinite(band) || band <= 0.0))
             throw lost(Status.ERR_CORRUPT, "invalid lossy bound band");
-        return new LossyConfig(mode, exp, band, fromTs);
+        if (isFlt && (exp != 0 || maxGapMs < 0L || !Double.isFinite(band) || band < 0.0))
+            throw lost(Status.ERR_CORRUPT, "invalid lossy filter params");
+        if (!isFlt && maxGapMs != 0L)
+            throw lost(Status.ERR_CORRUPT, "nonzero max_gap_ms for non-filter lossy mode");
+        return new LossyConfig(mode, exp, band, fromTs, maxGapMs);
     }
 
     /** Creates a series with opt-in error-bounded lossy compression ({@code SERIES_CREATE_LOSSY}, protocol 17). */
@@ -3817,11 +3834,13 @@ public final class TsdbClient implements AutoCloseable {
     long[] setLossyMultiFrame(long[] series, int off, int chunk, LossyConfig lossy) throws TsdbException {
         validateLossy(lossy);
         requireV17("setLossyMulti");
-        double band = lossy.mode() == LossyMode.BOUND ? lossy.band() : 0.0;
+        boolean isFlt = lossy.mode() == LossyMode.DEADBAND || lossy.mode() == LossyMode.SWINGDOOR;
+        double band = (lossy.mode() == LossyMode.BOUND || isFlt) ? lossy.band() : 0.0;
+        long mg = isFlt ? lossy.maxGapMs() : 0L;
         request();
-        begin(Protocol.OP_SERIES_LOSSY_SET_MULTI, 24 + chunk * 8);
+        begin(Protocol.OP_SERIES_LOSSY_SET_MULTI, 32 + chunk * 8);
         out.putInt(chunk).put((byte) lossy.mode().code).put((byte) lossy.exp()).putShort((short) 0)
-                .putLong(lossy.fromTs()).putDouble(band);
+                .putLong(lossy.fromTs()).putDouble(band).putLong(mg);
         for (int i = 0; i < chunk; i++)
             out.putLong(series[off + i]);
         send();
@@ -4007,7 +4026,7 @@ public final class TsdbClient implements AutoCloseable {
                     throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_LIST reply header");
                 long rem = bodyLen - 8L;
                 for (int i = 0; i < cnt; i++) {
-                    if (rem < 56)
+                    if (rem < 64)
                         throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_LIST rule header");
                     long id = in.getLong();
                     int vol = in.getInt();
@@ -4019,12 +4038,12 @@ public final class TsdbClient implements AutoCloseable {
                     int z16 = Short.toUnsignedInt(in.getShort());
                     int z32 = in.getInt();
                     int padded = (pl + 7) & ~7;
-                    if (z16 != 0 || z32 != 0 || pl >= LossyRule.PAT_MAX || rem < 56L + padded)
+                    if (z16 != 0 || z32 != 0 || pl >= LossyRule.PAT_MAX || rem < 64L + padded)
                         throw lost(Status.ERR_CORRUPT, "LOSSY_RULE_LIST rule entry");
                     byte[] pb = new byte[padded];
                     if (padded > 0)
                         in.get(pb);
-                    rem -= 56L + padded;
+                    rem -= 64L + padded;
                     String pat = pl > 0 ? new String(pb, 0, pl, StandardCharsets.UTF_8) : "";
                     list.add(new LossyRule(id, vol, flags, selKind, firstId, cfg, pat));
                 }

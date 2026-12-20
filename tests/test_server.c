@@ -5104,21 +5104,21 @@ static void test_lossy_proto17(const char *base)
     /* SERIES_LOSSY_SET_MULTI on two series */
     tsdb_sid s2 = 0;
     OK(tsdbc_series_create(c, "p17.s2", TSDB_FLOAT64, NULL, &s2));
-    uint8_t mreq[24 + 16] = {0};
+    uint8_t mreq[32 + 16] = {0};
     uint32_t mc = 2;
     memcpy(mreq, &mc, 4);
     mreq[4] = TSDB_LOSSY_STEP10;
     mreq[5] = (uint8_t)(int8_t)-1; /* coarser than step 1.0: step 10.0 */
     int64_t ftm = T0 + 90000;
     memcpy(mreq + 8, &ftm, 8);
-    memcpy(mreq + 24, &sid, 8);
-    memcpy(mreq + 32, &s2, 8);
+    memcpy(mreq + 32, &sid, 8);
+    memcpy(mreq + 40, &s2, 8);
     raw_send(fd, 9, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == 16);
 
     /* SERIES_LOSSY_SET_MULTI with malformed id 0 is refused INVALID with nothing mutated */
     tsdb_sid zero_id = 0;
-    memcpy(mreq + 32, &zero_id, 8);
+    memcpy(mreq + 40, &zero_id, 8);
     raw_send(fd, 10, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == TSDB_ERR_INVALID);
 
@@ -5131,8 +5131,8 @@ static void test_lossy_proto17(const char *base)
     mreq[5] = (uint8_t)(int8_t)-2; /* step 100.0 (coarser) */
     int64_t ftm2 = T0 + 95000;
     memcpy(mreq + 8, &ftm2, 8);
-    memcpy(mreq + 24, &s2, 8);
-    memcpy(mreq + 32, &s_v2_missing, 8);
+    memcpy(mreq + 32, &s2, 8);
+    memcpy(mreq + 40, &s_v2_missing, 8);
     raw_send(fd, 11, TSDB_OP_SERIES_LOSSY_SET_MULTI, mreq, sizeof mreq);
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == TSDB_ERR_PARTIAL);
     unsigned pnv = 0, pne = 0;
@@ -5250,6 +5250,85 @@ static void test_lossy_proto17(const char *base)
         CHECK(run_cli_count(cli_bin, av_add, false, "prefix:cli.rule/", &nmatch) == 0 && nmatch >= 1);
         char *av_list[] = {cli_bin, "--no-config", "lossy", "rule", "list", "--server", srv_addr, NULL};
         CHECK(run_cli_count(cli_bin, av_list, false, "prefix:cli.rule/", &nmatch) == 0 && nmatch >= 1);
+    }
+
+    /* Phase E1: declared filter modes (deadband / swingdoor) over wire protocol 17 + C client + CLI warnings */
+    {
+        tsdb_lossy dcfg = {
+            .mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 60000};
+        tsdb_sid df = 0;
+        OK(tsdbc_series_create_lossy(c, "e1.deadband", TSDB_FLOAT64, NULL, 0, &dcfg, &df));
+        tsdb_lossy got = {0};
+        OK(tsdbc_series_lossy(c, df, &got));
+        CHECK(got.mode == TSDB_LOSSY_DEADBAND && got.band == 0.5 && got.max_gap_ms == 60000);
+
+        /* Rule with swinging door + max_gap_ms */
+        tsdb_lossy scfg = {
+            .mode = TSDB_LOSSY_SWINGDOOR, .band = 0.1, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 300000};
+        uint64_t srid = 0;
+        OK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "e1.sd/", &scfg, 0, &srid));
+        tsdb_lossy_rule rlist[16];
+        size_t rn = 0;
+        OK(tsdbc_lossy_rule_list(c, 0, rlist, 16, &rn));
+        bool found_sd = false;
+        for (size_t i = 0; i < rn; i++) {
+            if (rlist[i].id == srid && rlist[i].cfg.mode == TSDB_LOSSY_SWINGDOOR && rlist[i].cfg.band == 0.1 &&
+                rlist[i].cfg.max_gap_ms == 300000)
+                found_sd = true;
+        }
+        CHECK(found_sd);
+
+        /* Invalid filter / max_gap_ms rule configs MUST be rejected client-side without adding a NONE rule. */
+        size_t rn_before = rn;
+        uint64_t bad_rid = 999;
+        tsdb_lossy bad_neg_band = {
+            .mode = TSDB_LOSSY_DEADBAND, .band = -0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 0};
+        CHECK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "e1.bad/", &bad_neg_band, 0, &bad_rid) ==
+              TSDB_ERR_INVALID);
+        tsdb_lossy bad_neg_gap = {
+            .mode = TSDB_LOSSY_DEADBAND, .band = 0.5, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = -1};
+        CHECK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "e1.bad/", &bad_neg_gap, 0, &bad_rid) ==
+              TSDB_ERR_INVALID);
+        tsdb_lossy bad_q_gap = {
+            .mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL, .max_gap_ms = 1000};
+        CHECK(tsdbc_lossy_rule_add(c, 0, TSDB_LOSSY_SEL_PREFIX, "e1.bad/", &bad_q_gap, 0, &bad_rid) ==
+              TSDB_ERR_INVALID);
+        size_t rn_after = 0;
+        OK(tsdbc_lossy_rule_list(c, 0, rlist, 16, &rn_after));
+        CHECK(rn_after == rn_before);
+
+        /* Insert one exact row (never rounded/filtered by server) and verify CLI warnings on query & latest */
+        int64_t t_db = T0 + 1000;
+        double v_db = 42.1234567;
+        tsdb_values dv = {.type = TSDB_FLOAT64, .values = &v_db, .valid = NULL};
+        OK(tsdbc_insert_series_values(c, df, &t_db, &dv, 1));
+        tsdb_latest_result dlr;
+        OK(tsdbc_latest(c, &df, 1, NULL, &dlr));
+        CHECK(dlr.kind == TSDB_LATEST_VALUE && dlr.v.f64 == v_db);
+        tsdb_query_stats dst;
+        OK(tsdbc_last_query_stats(c, &dst));
+        CHECK((dst.lossy_flags & TSDB_LOSSY_F_DEADBAND) && fabs(dst.max_abs_error - 0.5) < 1e-12);
+
+        char *av_q[] = {cli_bin, "--no-config", "query", "e1.deadband", "0", "9999999999999", "raw", "--server",
+                        srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_q, true,
+                            "rows filtered (deadband ±0.5): counts, sums and plain means count kept rows only; use "
+                            "the TWA",
+                            &nmatch) == 0 &&
+              nmatch >= 1);
+        char *av_l[] = {cli_bin, "--no-config", "latest", "e1.deadband", "--server", srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_l, true,
+                            "rows filtered (deadband ±0.5): counts, sums and plain means count kept rows only; use "
+                            "the TWA",
+                            &nmatch) == 0 &&
+              nmatch >= 1);
+        /* CLI create/set with deadband:E[:MAX_GAP] and swingdoor:E[:MAX_GAP] */
+        char *av_c1[] = {cli_bin, "--no-config", "create", "e1.cli.db", "--type", "float64", "--lossy",
+                         "deadband:0:60s", "--server", srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_c1, false, "deadband:0:60000ms", &nmatch) == 0 && nmatch >= 1);
+        char *av_c2[] = {cli_bin, "--no-config", "create", "e1.cli.sd", "--type", "float64", "--lossy",
+                         "swingdoor:0.1:5m", "--server", srv_addr, NULL};
+        CHECK(run_cli_count(cli_bin, av_c2, false, "swingdoor:0.1:300000ms", &nmatch) == 0 && nmatch >= 1);
     }
 
     /* MUST-FIX 1 regression: remote `tsdb query ... raw --server` on a TSDB_STATE series with a long state name
