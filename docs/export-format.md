@@ -59,16 +59,18 @@ record  = u8  kind
           payload                     P bytes
 ```
 
-Records, in this order: for each series a SERIES record, then any number of STATES and CHUNK records, then an END
-record; after the last series a TRAILER record, and nothing after it.
+Records, in this order: for each series a SERIES record, an optional LOSSY record (when the series has a lossy
+compression history), then any number of STATES and CHUNK records, then an END record; after the last series a
+TRAILER record, and nothing after it.
 
 | kind | name | payload |
 |---:|---|---|
-| 1 | SERIES | `str32 name`, `str32 volume path` (empty: the database directory; else the absolute path of the volume), `u8 type` (0 float32, 1 float64, 2 int64, 3 bool, 4 state), `i64 retention` (ms; 0: none) |
+| 1 | SERIES | `str32 name`, `str32 volume path` (empty: the database directory; else the absolute path of the volume), `u8 type` (0 float32, 1 float64, 2 int64, 3 bool, 4 state, 5 counter), `i64 retention` (ms; 0: none), optional `u8 flags` (bit 0: `UNIQUE_TS`) |
 | 2 | STATES | `u32 count`, then `count` times `u32 code`, `str32 name`: names of state codes, each before the first CHUNK that uses it; a code is named once per series; the names of one series may be split over several STATES records (tsdb starts a new one beyond 1 MiB) |
 | 3 | CHUNK | `u32 rows` (1 to 1,048,576), `u32 raw length`, `u8 compression` (0: none, 1: zstd), then the chunk's raw bytes, compressed as one zstd frame or as they are |
 | 4 | END | `u64 rows`, `u64 nulls`, `u32 chunks`: the totals of the series, which the reader checks |
 | 5 | TRAILER | `u64 series`, `u64 rows`, `u64 records` (records before the trailer) |
+| 6 | LOSSY | Optional (`flags` bit 0 set), float32/float64 series only, emitted immediately after SERIES (before STATES and CHUNK) when the series has a non-empty lossy history. Payload: `u16 count` (1..64), `u16 reserved` (0), then `count` 24-byte entries sorted by strictly increasing `from_ts`: `i64 from_ts` (`< INT64_MAX`), `u8 mode` (0 none, 1 step10, 2 step2, 3 mantissa, 4 bound), `i8 exp`, `u16 0`, `u32 0`, `f64 band` (IEEE-754 LE; 0.0 except mode 4 where `band > 0`). Older binaries skip the optional record and import the rounded values into an unmarked series. |
 
 The raw bytes of a chunk:
 
@@ -156,7 +158,12 @@ A stream on an interactive terminal is recognised only after 16 bytes or the end
 
 Series that exist in the target are refused unless `--skip-existing` (left as they are), `--merge` (the rows are
 written into them; the last write wins, their other rows stay) or `--replace` (their values in the exported range
-are deleted first, and their retention set to the stream's). A series of another type is always refused. A series
+are deleted first, and their retention set to the stream's). A series of another type is always refused. For a series
+carrying a `LOSSY` record: a new series is created atomically with its full lossy history and its rows are stored
+exact (`TSDB_WRITE_EXACT`, byte-faithful round-trip); an existing series under `--merge` or `--replace` is accepted
+only when the target's lossy history documents a bound at least as large as the stream's for every imported timestamp
+(checked before any row is written or deleted). For a series without a `LOSSY` record, `--exact` writes its rows with
+`TSDB_WRITE_EXACT` so repair imports are not re-rounded by a lossy target series. A series
 of a volume is created in the same path, which must be a volume of the target (`tsdb DIR volume add PATH`), unless
 `--volume OLD=NEW` moves it (`--volume OLD=` into the database directory) or `--create-volumes` adds it.
 

@@ -36,7 +36,7 @@ SE=$ROOT/.claude/skills/subagent-economy/scripts
 MUTANT_TARGETS="adopt-mutants arena-mutants auth-mutants backup-mutants balance-mutants bkcut-mutants bkexport-mutants
  bkstore-mutants chunkpeer-mutants chunkscrub-mutants clock-mutants cluster-mutants copy-mutants cvolfs-mutants
  degsettle-mutants diskfault-mutants diskfill-mutants disk-mutants diskout-mutants disks-mutants ecgc-mutants
- ecunsettle-mutants fwd-mutants hb-mutants heal-mutants lease-mutants lmove-mutants margin-mutants meta-mutants
+ ecunsettle-mutants fwd-mutants hb-mutants heal-mutants lease-mutants lmove-mutants lossy-mutants margin-mutants meta-mutants
  move-mutants netimp-mutants ops-mutants pace-mutants placeclass-mutants place-mutants place-plan-mutants pout-mutants
  prepare-mutants progress-mutants quant-mutants reconcile-mutants redund-mutants reencode-mutants repair-mutants repld-mutants
  report-mutants restoreec-mutants restore-mutants retain-mutants return-mutants rewind-mutants rset-mutants

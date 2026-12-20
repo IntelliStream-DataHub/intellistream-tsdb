@@ -3008,7 +3008,8 @@ static int flush_waiting_collect(eng *db, memtable **retired, size_t *nretired, 
         if (db->ppos) /* the parts' positions from m's map (src/ppos.h), through parts_commit's ppos_record */
             ppos_flush_begin(db, m);
         rc = mt_write(db, m, &pl);
-        bool keep_wt = db->cls_on || atomic_load_explicit(&db->has_lossy, memory_order_relaxed);
+        bool keep_wt = db->cls_on || (atomic_load_explicit(&db->has_lossy, memory_order_relaxed) &&
+                                      lossy_mutant_get() != LOSSY_MUT_WTAIL_NO_CLASS);
         struct cls_wtail *wt = rc == 0 && keep_wt ? cls_wal_tail_new(m) : NULL;
         if (rc == 0) {
             pthread_mutex_lock(&db->publish_lock); /* numbered, named and listed in one step */
@@ -3917,7 +3918,8 @@ int wal_open(eng *db, int (*before_replay)(eng *))
              * (including rows skipped because cached_seq >= segs[k].seq), so a later finer lossy change or
              * class switch never places from_ts at or below a row that a partition drop could replay. */
             if (rc == 0 && stuck && seg_max_ts != INT64_MIN &&
-                (db->cls_on || atomic_load_explicit(&db->has_lossy, memory_order_relaxed))) {
+                (db->cls_on || (atomic_load_explicit(&db->has_lossy, memory_order_relaxed) &&
+                                lossy_mutant_get() != LOSSY_MUT_WTAIL_NO_CLASS))) {
                 struct cls_wtail *wdead = NULL;
                 pthread_mutex_lock(&db->lock);
                 cls_wal_tail_locked(db, NULL, segs[k].seq, segs[k].fno_end, seg_max_ts, &wdead);

@@ -35,4 +35,9 @@ int dump_writer_export_db(dump_writer *w, tsdb *db, const char *vol_override, ch
  * Returns 0 on success, 1 on failure. */
 int dump_writer_close(dump_writer *w, bool commit, uint64_t *series_out, uint64_t *rows_out, uint64_t *bytes_out);
 
+#ifdef TSDB_TEST_HOOKS
+/* Test hook invoked in ex_series right after emitting REC_LOSSY and before tsdb_query_values. */
+extern void (*dump_test_after_lossy_rec)(tsdb *db, tsdb_sid id);
+#endif
+
 #endif

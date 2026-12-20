@@ -572,15 +572,16 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
     /* A leader's marker and its commit point come before the record (jr_markers): the id stays untaken meanwhile,
      * since only appends (append_lock) take one. When pre_sync is given (S5 MK_LOSSY create), it owns the single
      * atomic marker instead of d->before_append so no split MK_SERIES is emitted. */
-    if (!pre_sync && d->before_append &&
+    if ((!pre_sync || lossy_mutant_get() == LOSSY_MUT_CREATE_TWO_MARKERS) && d->before_append &&
         (rc = d->before_append(d->before_arg, atomic_load(&d->count), name, len, type, flags)) != 0) {
         free(rec);
         pthread_mutex_unlock(&d->append_lock);
         errno = 0;
         return rc;
     }
+    bool series_first = pre_sync && lossy_mutant_get() == LOSSY_MUT_CREATE_SERIES_FIRST;
     bool pre_ok = false;
-    if (pre_sync) {
+    if (pre_sync && !series_first) {
         if ((rc = pre_sync(pre_ctx, atomic_load_explicit(&d->count, memory_order_relaxed))) != 0) {
             free(rec);
             pthread_mutex_unlock(&d->append_lock);
@@ -603,6 +604,10 @@ static int dict_append(series_dict *d, const char *name, size_t len, uint64_t ha
         err = wr >= 0 && wr != (ssize_t)size ? ENOSPC : errno;
     }
     free(rec);
+    if (rc == 0 && series_first) {
+        if ((rc = pre_sync(pre_ctx, atomic_load_explicit(&d->count, memory_order_relaxed))) == 0)
+            pre_ok = true;
+    }
     /* Under append_lock, count, tab and tcap cannot change: prepare grown hash table, grown snapshot and name copy
      * outside d->lock so concurrent series_get lookups never stall on rehashing or page faults. */
     char *pre_copy = NULL;

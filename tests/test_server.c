@@ -5155,10 +5155,10 @@ static void test_lossy_proto17(const char *base)
     }
     char cli_cmd[8192];
     snprintf(cli_cmd, sizeof cli_cmd,
-             "'%s' create cli.srv.l --type float64 --lossy step10:1 --server 127.0.0.1:%d >/dev/null && "
-             "'%s' lossy cli.srv.l --server 127.0.0.1:%d | grep -q 'step10:1' && "
-             "'%s' latest p17.bound --server 127.0.0.1:%d 2>&1 | grep -q '(lossy)' && "
-             "'%s' query p17.bound 0 9999999999999 raw --server 127.0.0.1:%d 2>&1 | grep -q '(lossy)'",
+             "'%s' --no-config create cli.srv.l --type float64 --lossy step10:1 --server 127.0.0.1:%d >/dev/null && "
+             "'%s' --no-config lossy cli.srv.l --server 127.0.0.1:%d | grep -q 'step10:1' && "
+             "'%s' --no-config latest p17.bound --server 127.0.0.1:%d 2>&1 | grep -q '(lossy)' && "
+             "'%s' --no-config query p17.bound 0 9999999999999 raw --server 127.0.0.1:%d 2>&1 | grep -q '(lossy)'",
              cli_bin, port, cli_bin, port, cli_bin, port, cli_bin, port);
     CHECK(system(cli_cmd) == 0);
 
@@ -5180,13 +5180,13 @@ static void test_lossy_proto17(const char *base)
     tsdb_values st_col = {.type = TSDB_STATE, .values = st_vals, .valid = NULL};
     OK(tsdbc_insert_series_values(c, st_sid, st_ts, &st_col, NST_SMALL));
     snprintf(cli_cmd, sizeof cli_cmd,
-             "test \"$('%s' query cli.srv.state 0 9999999999999 raw --server 127.0.0.1:%d 2>/dev/null | grep -c '%s')\" -eq %d",
+             "test \"$('%s' --no-config query cli.srv.state 0 9999999999999 raw --server 127.0.0.1:%d 2>/dev/null | grep -c '%s')\" -eq %d",
              cli_bin, port, long_state, NST_SMALL);
     CHECK(system(cli_cmd) == 0);
     OK(tsdbc_insert_series_values(c, st_sid, st_ts + NST_SMALL, &(tsdb_values){TSDB_STATE, st_vals + NST_SMALL, NULL},
                                   NST_BIG - NST_SMALL));
     snprintf(cli_cmd, sizeof cli_cmd,
-             "test \"$('%s' query cli.srv.state 0 9999999999999 raw --server 127.0.0.1:%d 2>/dev/null | grep -c '%s')\" -eq %d",
+             "test \"$('%s' --no-config query cli.srv.state 0 9999999999999 raw --server 127.0.0.1:%d 2>/dev/null | grep -c '%s')\" -eq %d",
              cli_bin, port, long_state, NST_BIG);
     CHECK(system(cli_cmd) == 0);
     free(st_ts);

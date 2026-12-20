@@ -3070,8 +3070,8 @@ int tsdbc_series_set_lossy_multi(tsdbc *c, const tsdb_sid *ids, size_t n, const 
         if (done)
             *done = total_done;
         /* W14: once an earlier frame recorded work, any clean later failure surfaces TSDB_ERR_PARTIAL
-         * (connection loss / unknown outcome stays TSDB_ERR_IO). */
-        if (total_done > 0 && rc != TSDB_ERR_IO)
+         * (connection loss / protocol error stays TSDB_ERR_IO / TSDB_ERR_CORRUPT). */
+        if (total_done > 0 && rc != TSDB_ERR_IO && rc != TSDB_ERR_CORRUPT)
             return TSDB_ERR_PARTIAL;
         return rc;
     }

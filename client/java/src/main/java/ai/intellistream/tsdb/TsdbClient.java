@@ -75,7 +75,7 @@ import jdk.net.ExtendedSocketOptions;
  * {@link Status#ERR_DENIED}, which leaves the connection usable. {@link #whoami()}, {@link #userList()},
  * {@link #userCreate}, {@link #grant} and the other user calls manage users from a client.
  *
- * <p><b>Versions.</b> The client speaks protocol 15 (minimum protocol 12 with login) and refuses to connect to a server that answers HELLO
+ * <p><b>Versions.</b> The client speaks protocol 17 (minimum protocol 16 with login) and refuses to connect to a server that answers HELLO
  * with a lower version: {@link TsdbException} with {@link Status#ERR_INVALID}.
  *
  * <p><b>Numbers.</b> Series ids are unsigned 64-bit integers carried in a {@code long} (compare them with
@@ -383,7 +383,7 @@ public final class TsdbClient implements AutoCloseable {
      * @return the connected client, logged in where the server asks for it
      * @throws TsdbException with {@link Status#ERR_AUTH} if the login fails (an unknown user and a wrong password
      *     alike), the server requires one and the options have no user, or the options require one and the server
-     *     does not ask; with {@link Status#ERR_INVALID} for a server older than protocol 12, or a password file that
+     *     does not ask; with {@link Status#ERR_INVALID} for a server older than protocol 16, or a password file that
      *     cannot be read or has no password in its first line (a setup mistake, not a network error to retry); with
      *     {@link Status#ERR_IO} if no address accepts the connection
      * @throws IllegalArgumentException for a user without a password or a user name SCRAM cannot carry (empty, over
@@ -436,7 +436,7 @@ public final class TsdbClient implements AutoCloseable {
                             throw new TsdbException(Status.ERR_IO, "TLS handshake failed: " + e.getMessage(), e);
                         }
                     }
-                    c.hello(); /* before any request: a server older than protocol 12 reads the new frames wrongly */
+                    c.hello(); /* before any request: a server older than protocol 16 reads the new frames wrongly */
                     c.login(options, pw);
                     c.setRequestTimeout(options.requestTimeout());
                     c.opts = options;
@@ -893,8 +893,8 @@ public final class TsdbClient implements AutoCloseable {
     /**
      * Exchanges protocol versions with the server.
      *
-     * @return the server's protocol version (15 for the server this client is written for)
-     * @throws TsdbException with {@link Status#ERR_INVALID} for a server older than protocol 12, which has no login;
+     * @return the server's protocol version (17 for the server this client is written for)
+     * @throws TsdbException with {@link Status#ERR_INVALID} for a server older than protocol 16;
      *     with {@link Status#ERR_IO} on a connection failure
      */
     public int hello() throws TsdbException {

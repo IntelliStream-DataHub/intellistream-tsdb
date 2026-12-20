@@ -85,6 +85,7 @@ FORBIDDEN_STRINGS=(
     TSDB_TEST_BUMP
     donebeforeall
     TSDB_TEST_NET_RETRY_BUDGET_MS
+    TSDB_LOSSY_MUTANT
     bumpearly
 )
 

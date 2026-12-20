@@ -859,7 +859,8 @@ bad range with the raw data from its source with the flag (D15).
   - **X5. A series with a `LOSSY` record, existing in the target** (`--merge`, `--replace`, a rerun) is stored exactly
     **only when the target's history documents every one of its rows with a bound at least as large as the stream's**
     (over a range holding every row of the series in the stream, reaching the stream's range end for a declared filter's
-    entries, A3: the stream's setting is NONE, or the target's is the same mode at least as coarse); else the series is
+    entries, A3: the stream's setting is `NONE`, both are absolute modes with `target_abs >= stream_abs`, or both are
+    `MANTISSA` with `target_rel >= stream_rel`); else the series is
     refused with one line naming both settings and the first range not covered, and none of its rows is written
     (rounding again would be two roundings). A rerun always passes. **The check comes before any row of the series is
     written or anything of it changes**: a file is read twice, so the verifying pass notes each such series' first and

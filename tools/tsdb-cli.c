@@ -3807,15 +3807,33 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "create") == 0 || strcmp(argv[1], "lossy") == 0 || strcmp(argv[1], "query") == 0 ||
         strcmp(argv[1], "latest") == 0) {
-        int online = 0;
-        for (int i = 2; i < argc; i++)
-            if (strcmp(argv[i], "--server") == 0)
+        int online = 0, has_pwfile = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--server") == 0 || strncmp(argv[i], "--server=", 9) == 0)
                 online = 1;
+            if (strcmp(argv[i], "--password-file") == 0 || strncmp(argv[i], "--password-file=", 16) == 0)
+                has_pwfile = 1;
+        }
         if (online) {
             if (!cfg_tried)
                 have_cfg = cli_cfg_load(&cfg, NULL, no_config), cfg_tried = 1;
-            if (have_cfg)
+            if (have_cfg) {
+                int cli_argc = argc;
                 argv = cli_with_cfg(&cfg, &argc, argv, "client.");
+                if (has_pwfile) {
+                    int w = cli_argc;
+                    for (int i = cli_argc; i < argc; i++) {
+                        if (strcmp(argv[i], "--login-password-file") == 0 && i + 1 < argc) {
+                            i++;
+                            continue;
+                        }
+                        if (strncmp(argv[i], "--login-password-file=", 22) == 0)
+                            continue;
+                        argv[w++] = argv[i];
+                    }
+                    argv[argc = w] = NULL;
+                }
+            }
             const char *server = NULL, *login = NULL, *pwfile = NULL;
             char **rest = malloc((size_t)argc * sizeof *rest);
             int nr = 0;
@@ -3824,12 +3842,21 @@ int main(int argc, char **argv)
             for (int i = 2; i < argc; i++) {
                 if (strcmp(argv[i], "--server") == 0 && i + 1 < argc)
                     server = argv[++i];
+                else if (strncmp(argv[i], "--server=", 9) == 0 && argv[i][9])
+                    server = argv[i] + 9;
                 else if (strcmp(argv[i], "--login") == 0 && i + 1 < argc)
                     login = argv[++i];
+                else if (strncmp(argv[i], "--login=", 8) == 0 && argv[i][8])
+                    login = argv[i] + 8;
                 else if ((strcmp(argv[i], "--login-password-file") == 0 || strcmp(argv[i], "--password-file") == 0) &&
                          i + 1 < argc)
                     pwfile = argv[++i];
-                else if (strncmp(argv[i], "--password", 10) == 0 && strcmp(argv[i], "--password-file") != 0) {
+                else if (strncmp(argv[i], "--login-password-file=", 22) == 0 && argv[i][22])
+                    pwfile = argv[i] + 22;
+                else if (strncmp(argv[i], "--password-file=", 16) == 0 && argv[i][16])
+                    pwfile = argv[i] + 16;
+                else if (strncmp(argv[i], "--password", 10) == 0 && strcmp(argv[i], "--password-file") != 0 &&
+                         strncmp(argv[i], "--password-file=", 16) != 0) {
                     fprintf(stderr, "tsdb: a password is never taken from the command line (ps shows it to every "
                                     "user):\n      use --login-password-file FILE, TSDB_LOGIN_PASSWORD or the "
                                     "prompt\n");

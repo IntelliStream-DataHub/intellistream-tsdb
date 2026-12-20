@@ -29,6 +29,55 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef TSDB_TEST_HOOKS
+static _Atomic int g_lossy_mut = -1;
+
+int lossy_mutant_parse(const char *name)
+{
+    if (!name || !*name || strcmp(name, "none") == 0)
+        return LOSSY_MUT_NONE;
+    if (strcmp(name, "createseriesfirst") == 0)
+        return LOSSY_MUT_CREATE_SERIES_FIRST;
+    if (strcmp(name, "createorphankeep") == 0)
+        return LOSSY_MUT_CREATE_ORPHAN_KEEP;
+    if (strcmp(name, "lossyfinerearly") == 0)
+        return LOSSY_MUT_FINER_EARLY;
+    if (strcmp(name, "finernoguard") == 0)
+        return LOSSY_MUT_FINER_NO_GUARD;
+    if (strcmp(name, "wtailnoclass") == 0)
+        return LOSSY_MUT_WTAIL_NO_CLASS;
+    if (strcmp(name, "createtwomarkers") == 0)
+        return LOSSY_MUT_CREATE_TWO_MARKERS;
+    if (strcmp(name, "finernofloor") == 0)
+        return LOSSY_MUT_FINER_NO_FLOOR;
+    /* Export/import mutants handled in tools/dump.c: valid names, no engine mutation. */
+    if (strcmp(name, "exporthistonce") == 0 || strcmp(name, "importmergeany") == 0 ||
+        strcmp(name, "importbatchmix") == 0 || strcmp(name, "importreplaceround") == 0)
+        return LOSSY_MUT_NONE;
+    return -1;
+}
+
+void lossy_mutant_set(int mut) { atomic_store_explicit(&g_lossy_mut, mut, memory_order_release); }
+
+int lossy_mutant_get(void)
+{
+    int m = atomic_load_explicit(&g_lossy_mut, memory_order_acquire);
+    if (m >= 0)
+        return m;
+    const char *e = getenv("TSDB_LOSSY_MUTANT");
+    int parsed = LOSSY_MUT_NONE;
+    if (e && *e) {
+        parsed = lossy_mutant_parse(e);
+        if (parsed < 0) {
+            fprintf(stderr, "tsdb: TSDB_LOSSY_MUTANT=%s names no mutant: exiting with status 2\n", e);
+            _exit(2);
+        }
+    }
+    atomic_store_explicit(&g_lossy_mut, parsed, memory_order_release);
+    return parsed;
+}
+#endif
+
 static uint32_t lossy_rec_check(const uint8_t *rec, uint64_t off)
 {
     return (uint32_t)xxh64(rec + 4, LOSSY_REC_SIZE - 4, off);
@@ -434,7 +483,7 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
         if (is_reload && !is_create && sid < db->lossy.cap && db->lossy.h[sid].n > 0) {
             const quant_cfg *prev_c = &db->lossy.h[sid].e[db->lossy.h[sid].n - 1].cfg;
             if (lossy_is_finer(stype, prev_c, &cfg)) {
-                if (!allow_finer) {
+                if (!allow_finer && lossy_mutant_get() != LOSSY_MUT_FINER_EARLY) {
                     db->lossy.h[sid].deferred = true;
                     had_deferred = true;
                     prev_sid = UINT32_MAX;
@@ -511,6 +560,13 @@ int lossy_cut_tail(eng *db)
 {
     if (!db->lossy.has_cut || db->lossy.fd < 0)
         return 0;
+    if (lossy_mutant_get() == LOSSY_MUT_CREATE_ORPHAN_KEEP) {
+        db->lossy.has_cut = false;
+        free(db->lossy.cut_tail);
+        db->lossy.cut_tail = NULL;
+        db->lossy.cut_tail_len = 0;
+        return 0;
+    }
     if (db->lossy.cut_tail_len > 0) {
         int crc = tail_confirm(db->dirfd, LOSSY_FILE, db->lossy.cut_tail, db->lossy.cut_len, db->lossy.cut_tail_len);
         if (crc != 0)
@@ -788,7 +844,7 @@ static void lossy_pin_end(eng *db, int rc)
  * replay floor is unknown (0) or below wtail_from. */
 static bool lossy_leader_floor_ready(eng *db)
 {
-    if (!eng_jr(db) || db->rp)
+    if (!eng_jr(db) || db->rp || lossy_mutant_get() == LOSSY_MUT_FINER_NO_FLOOR)
         return true;
     uint64_t fl = atomic_load_explicit(&db->lead_floor, memory_order_acquire);
     pthread_mutex_lock(&db->lock);
@@ -1294,7 +1350,7 @@ static int eng_series_set_lossy_impl(eng *db, uint32_t sid, const tsdb_lossy *lo
     if (cur_n >= TSDB_LOSSY_HISTORY_MAX) {
         rc = TSDB_ERR_INVALID;
     } else {
-        int64_t newest = lossy_newest_row(db, sid);
+        int64_t newest = lossy_mutant_get() == LOSSY_MUT_FINER_NO_GUARD ? INT64_MIN : lossy_newest_row(db, sid);
         int64_t now = eng_now_ms(db);
         int64_t min_ft = now;
         if (newest != INT64_MIN) {
@@ -1633,14 +1689,15 @@ void lossy_note_qstats(eng *db, uint32_t sid, int64_t start, int64_t end, uint64
     pthread_rwlock_rdlock(&db->lossy_rw);
     if (sid < db->lossy.cap && db->lossy.h[sid].n > 0) {
         const lossy_hist *h = &db->lossy.h[sid];
+        bool ignore_cap = lossy_mutant_get() == LOSSY_MUT_FINER_EARLY;
         /* W15: skip any finer entry installed after snap_finer_seq; extend prior entry's hi past skipped entries. */
         for (uint32_t i = 0; i < h->n; i++) {
-            if (h->e[i].finer_seq > snap_finer_seq)
+            if (!ignore_cap && h->e[i].finer_seq > snap_finer_seq)
                 continue;
             int64_t lo = h->e[i].from_ts;
             int64_t hi = INT64_MAX;
             for (uint32_t j = i + 1; j < h->n; j++) {
-                if (h->e[j].finer_seq <= snap_finer_seq) {
+                if (ignore_cap || h->e[j].finer_seq <= snap_finer_seq) {
                     hi = h->e[j].from_ts;
                     break;
                 }

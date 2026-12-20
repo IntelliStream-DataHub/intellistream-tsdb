@@ -161,6 +161,8 @@ make meta-soak            # the metadata simulator (tests/test_meta.c) over META
 make place-soak           # the placement/timer/balancer simulator (tests/sim_place.c over real server/place.c, pout.c,
                           # balance.c) over PLACE_SEEDS=10000 seeds plus mutants (`tests/sim_place.sh mttdl` prints the MTTDL table)
 make place-mutants        # planted bugs in server/place.c, pout.c and balance.c via tests/sim_place.sh (standard + --classes)
+make quant-mutants        # planted bugs in src/quant.c via tests/test_quant
+make lossy-mutants        # planted bugs in src/lossy.c, src/series.c, src/memtable.c and tools/dump.c via test_lossy, test_replica and test_export
 make check-version        # VERSION, tsdb.h, tsdbd/tsdb --version and the client manifests agree (make test runs it)
 make test-clients         # Rust, Python and Java clients (network and embedded) against build/tsdbd, and test-licenses
                           # (needs cargo, python3, mvn); make test-spdx: the licence line of every file (part of make test)
@@ -1347,14 +1349,37 @@ cgroup, so `nice` does not keep your work out of its way.
   only once the commit floor the driver saved covers its end (`lrq`, `leader_replay_floor`): the same directory
   reopened as a replica at that floor replays it (`test_replica` LR and PL, mutants `replayleadnofloor replayopennone
   replayopennofloor`).
+- **Opt-in error-bounded lossy compression** (`src/quant.[ch]`, `src/lossy.[ch]`, `docs/design-lossy.md`,
+  `docs/lossy-compression.md`). Every standard series creation API/CLI/client method defaults to 100% lossless
+  (`TSDB_LOSSY_NONE`) and never creates `LOSSY` or writes `requires=lossy` into `META`; when `has_lossy` is false,
+  write and encode paths pay only a relaxed atomic load. Float32/float64 series may opt into `TSDB_LOSSY_STEP10`
+  (`step = 10^-exp`), `TSDB_LOSSY_STEP2` (`step = 2^-exp`), `TSDB_LOSSY_MANTISSA` (keep `exp` stored mantissa bits,
+  rel error `2^-(exp+1)`), or Option B `TSDB_LOSSY_BOUND` (arbitrary `±band` using adaptive `arb-q` + integer-slope
+  PLA, encoded losslessly via `BLK_QUANT_STEP`, block kind 21, `FORMAT_VERSION` 12). Values are rounded/smoothed once
+  on write before the WAL (never on flush/merge; `TSDB_WRITE_EXACT` bypasses rounding for repair/exact import).
+  Per-volume append-only `LOSSY` (32-byte checksummed records) stores per-series monotonic timestamp histories; `META`
+  records `requires=lossy` before `LOSSY` is created (M1) and `META` -> `LOSSY` -> `SERIES` ordering ensures a crash
+  never leaves a lossy series marked lossless (orphan create remnants are cut on writer reopen). Replication uses a
+  single atomic `MK_LOSSY` marker (S5 `MK_LOSSY_CREATE` carries series metadata + full history with zero `MK_SERIES`
+  ahead of it; W12 refuses finer changes with `TSDB_ERR_UNAVAILABLE` while leader replay floor `< wtail_from`; W11
+  maintains `wtail` entries whenever `cls_on || has_lossy`; W15 caps query bounds and follower reloads against finer
+  entries installed after a view). Lock hierarchy (never inverted):
+  `create_lock` > `VOLUMES` OFD WRLCK > `flush_lock` > `cls_rw` > `series.append_lock` > `lossy_lock` > `meta_lock` >
+  `lossy_rw` (`lossy_rw` is a pure leaf lock). `TSDB_ABI_VERSION` 9 adds `max_abs_error`, `max_rel_error`, and
+  `lossy_flags` to `tsdb_query_stats` (folded via atomic max/OR, A1); Protocol 17 adds ops 55–60, `TSDB_WRITE_EXACT`
+  (requiring write + `TSDB_RIGHT_RETENTION`), and 112-byte `LAST_STATS`; `PL_CL_VERSION` 14 widens `FWDR_TAIL` to 120
+  bytes; export/import emits optional `REC_LOSSY` (kind 6, X2–X6) while keeping stream version 1.
+  Tests: `tests/test_quant.c` (`make quant-mutants`), `tests/test_lossy.c` (incl. `crashfs` `META -> LOSSY -> SERIES`
+  sweep), `make lossy-mutants`, `tests/test_export.c`, `tests/test_bkexport.c`, `tests/test_replica.c`,
+  `tests/test_server.c`, and C/Rust/Python/Java client suites.
 - **Snapshots** (R4; `src/snapshot.c`, `server/rsnap.c`, `server/snapinst_run.c`; design-cluster.md 8.1). A leader's
   snapshot is its **crash image at the cut P** (its commit point): what a restart of the leader at P would find, taken
   without stopping writes. The cut reads memory only, under `flush_lock` then `publish_lock`, and lets go of both before it
   touches a file; the files are hard links (a part a merge renamed meanwhile by its `retired_` name; neither: the make
-  retries, never CORRUPT), then **the lock barrier**: SERIES, STATES, RETENTION and CLASSES are copied last, each after
-  taking its own lock (`append_lock`, `ret_lock`, `class_lock`) alone and reading the file's length, so every record
-  whose marker is at or below P is in the copy (its writer held that lock from marker to record) and later ones are
-  applied again harmlessly; never nest those locks or take one under an engine lock (no new lock-order edge). A new file
+  retries, never CORRUPT), then **the lock barrier**: STATES, RETENTION and CLASSES are copied each after taking its own
+  lock alone, while SERIES and LOSSY are sized together under `series.append_lock` then `lossy_lock` (C2, matching
+  create lock order; retries via `SNAP_RETRY` / `BK_RETRY` if `lossy_gen` advanced during the cut per W15), so every
+  record whose marker is at or below P is in the copy and later ones are applied again harmlessly. A new file
   that records something a marker names must be copied under that rule or be one of the files the cut lists.
   **The install never lowers a promise and never invents one:** the new directory's fence is the old one's raised to P's
   epoch, never lowered; its `led` is never raised; an unsure REPL stays unsure (with the open generation's belt carried);

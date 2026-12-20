@@ -1313,7 +1313,7 @@ integration-tests-dist: dist integ-rust integ-python integ-java
 	    $(ZSTD_LIB) -lpthread -lm
 	python3 tests/integration/run.py --bin-dir $(DIST_B) --itc $(DIST_B)/itc $(INTEG_ARGS)
 
-.PHONY: test-rdma check-rdma-syms check-cargo-locks quant-mutants quant-exhaustive arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-java-native dist-java-native test-mcp test-sql test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar test-pulsar-faults integration-mutants test-gate-lists test-gate-rules
+.PHONY: test-rdma check-rdma-syms check-cargo-locks quant-mutants quant-exhaustive lossy-mutants arena-mutants clock-mutants disk-mutants disks-mutants diskfault-mutants diskout-mutants adopt-mutants cvolfs-mutants placeclass-mutants diskfill-mutants lmove-mutants settings-mutants tiers-mutants tierctl-mutants tiersalv-mutants tierscrub-mutants settle-policy-mutants margin-mutants lease-mutants hb-mutants report-mutants progress-mutants heal-mutants chunkpeer-mutants ecgc-mutants degsettle-mutants reencode-mutants sfill-mutants whole-mutants reconcile-mutants return-mutants balance-mutants transfer-mutants move-mutants rset-mutants fwd-mutants copy-mutants auth-mutants check-default-goal test-ci-why check-atomic-words test-cli-stats test-cli-stats-net test-cli-cluster test-cluster-tutorial test-ec-tutorial sim-repl-soak sim-repl-mutants place-soak sim-place-soak-classes sim-place-class-mutants place-mutants check-version fuzz-frames jepsen-selftest bench-clients-smoke hooks all test asan ubsan-check tsan clean jepsen test-almalinux10 test-rust test-python test-java test-java-embedded test-java-native dist-java-native test-mcp test-sql test-clients python-sdist test-python-sdist test-licenses dist dist-test dist-check-almalinux10 dist-check-sandybridge dist-check-units integ-rust integ-python integ-java integration-tests integration-tests-dist integration-selftest cluster-mutants rewind-mutants test-clients-epoll test-pulsar test-pulsar-faults integration-mutants test-gate-lists test-gate-rules
 
 $(B)/codec-bench: tools/codec-bench.c tools/common.h tools/datasets.h tools/quant_ref.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
@@ -2057,7 +2057,7 @@ $(B)/test_server: tests/test_server.c tests/harness.h tests/samekeys.h tests/ltt
 $(B)/test_follow: tests/test_follow.c $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
-$(B)/test_export: tests/test_export.c $(LIB)
+$(B)/test_export: tests/test_export.c tests/harness.h $(LIB)
 	$(CC) $(CFLAGS) -o $@ $< $(LIB) $(LDLIBS)
 
 $(B)/test_volumes: tests/test_volumes.c $(LIB)
@@ -2102,11 +2102,16 @@ $(B)/test_types: tests/test_types.c src/internal.h $(LIB)
 $(B)/test_quant: tests/test_quant.c src/internal.h src/quant.h tools/datasets.h $(LIB)
 	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
 
-$(B)/test_lossy: tests/test_lossy.c src/internal.h src/lossy.h src/quant.h tools/datasets.h $(LIB)
-	$(CC) $(CFLAGS) -Isrc -o $@ $< $(LIB) $(LDLIBS)
+$(B)/test_lossy: tests/test_lossy.c src/internal.h src/lossy.h src/quant.h tools/datasets.h tools/dump.h $(B)/dump.o $(CLIB) $(LIB) $(CRASHFS_SO)
+	$(CC) $(CFLAGS) -Isrc -Itools -o $@ $< $(B)/dump.o $(CLIB) $(LIB) $(LDLIBS)
 
 quant-mutants: $(B)/test_quant
 	$(MUT) --name test_quant --list "qnonearest qtrunc qfma qmulmode qnull qnegzero qcarryinf qbigk" -- ./$(B)/test_quant --mutant @M@
+
+lossy-mutants: $(B)/test_lossy $(B)/test_replica $(B)/test_export $(B)/tsdb $(B)/tsdbd $(CRASHFS_SO)
+	$(MUT) --name test_lossy --list "createseriesfirst createorphankeep lossyfinerearly finernoguard wtailnoclass exporthistonce" -- ./$(B)/test_lossy --mutant @M@ @D@
+	$(MUT) --name test_lossy_replica --list "createtwomarkers finernofloor" -- env TSDB_LOSSY_MUTANT=@M@ TEST_REPLICA_PROMOTE_ONLY=1 ./$(B)/test_replica @D@
+	$(MUT) --name test_lossy_export --list "importmergeany importbatchmix importreplaceround" -- env TSDB_LOSSY_MUTANT=@M@ TSDB_CLI=$(B)/tsdb ./$(B)/test_export --lossy-only @D@
 
 quant-exhaustive: $(B)/test_quant
 	./$(B)/test_quant --exhaustive

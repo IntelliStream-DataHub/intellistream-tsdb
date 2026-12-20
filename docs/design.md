@@ -1667,6 +1667,22 @@ faster sorted decoding.
 random 50k-70k rates 15.09, a sequence 0.05, a door contact sampled at 1 Hz
 0.02, coin flips 1.01, a machine mode 0.06.
 
+#### Opt-in error-bounded lossy compression (`src/quant.c`, `src/lossy.c`)
+
+All series created through standard APIs are strictly lossless by default (`TSDB_LOSSY_NONE`) and pay only a single
+relaxed atomic load (`has_lossy == false`) on writes and part encoding. For `float32` and `float64` series where a
+caller explicitly opts in (`tsdb_series_create_lossy` / `tsdb_series_set_lossy` / `tsdb create --lossy`), tsdb
+supports four error-bounded modes: decimal step (`STEP10`, `±10^-d / 2`), binary step (`STEP2`, `±2^-d / 2`),
+mantissa truncation (`MANTISSA`, relative error `±2^-(m+1)`), and arbitrary error-bound adaptive quantization +
+integer-slope PLA (`BOUND`, `±e` stored losslessly in `BLK_QUANT_STEP`, block kind 21, `FORMAT_VERSION` 12).
+
+Values are rounded/smoothed once on write before the WAL (never re-rounded during flush or merge, and bypassable via
+`TSDB_WRITE_EXACT` for repair and byte-faithful import). Each volume keeps an append-only checksummed `LOSSY` catalog
+recording timestamp-ordered setting histories (guarded by `requires=lossy` in `META`), and queries propagate the
+conservative worst-case error bounds (`max_abs_error`, `max_rel_error`, `lossy_flags`) through `tsdb_query_stats`
+(ABI 9) and `LAST_STATS` (Protocol 17). See [design-lossy.md](design-lossy.md) for the full architecture and
+[lossy-compression.md](lossy-compression.md) for the user guide.
+
 ### SIMD
 
 Gorilla, Chimp and DoubleDelta decoding is bit-serial: where value i+1 starts

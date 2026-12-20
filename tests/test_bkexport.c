@@ -2093,6 +2093,132 @@ static void case_clock_preserved(void)
     printf("  clock_preserved: bkexport honors backup CLOCK when export host clock is behind source\n");
 }
 
+static void case_lossy_roundtrip(void)
+{
+    char vdir[600], target[600], out_file[600], scratch[600], imp_dir[600];
+    snprintf(vdir, sizeof vdir, "%s/lossy_vol", S);
+    snprintf(target, sizeof target, "%s/lossy_tgt", S);
+    snprintf(out_file, sizeof out_file, "%s/lossy.tsdbdump", S);
+    snprintf(scratch, sizeof scratch, "%s/lossy_scratch", S);
+    snprintf(imp_dir, sizeof imp_dir, "%s/lossy_imp", S);
+    sh("mkdir -p '%s' '%s' '%s'", vdir, target, scratch);
+
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.fsync = 0;
+    o.merge_threads = 0;
+    eng *db = NULL;
+    CHECK(eng_open(vdir, &o, &db) == 0 && db != NULL);
+    if (!db)
+        return;
+
+    uint32_t s_step = 0, s_bnd = 0, s_plain = 0;
+    tsdb_lossy c_step = {TSDB_LOSSY_STEP10, 1, 0.0, TSDB_LOSSY_TS_ALL};
+    tsdb_lossy c_bnd = {TSDB_LOSSY_BOUND, 0, 0.05, TSDB_LOSSY_TS_ALL};
+    CHECK(eng_series_create_lossy(db, "bk.step10", TSDB_FLOAT64, TSDB_SERIES_UNIQUE_TS, &c_step, &s_step) == 0);
+    CHECK(eng_series_create_lossy(db, "bk.bound", TSDB_FLOAT32, TSDB_SERIES_UNIQUE_TS, &c_bnd, &s_bnd) == 0);
+    CHECK(eng_series(db, "bk.plain", TSDB_FLOAT64, &s_plain) == 0);
+
+    int64_t ts[16];
+    uint64_t dv[16], fv[16];
+    for (int i = 0; i < 16; i++) {
+        ts[i] = T0 + (int64_t)i * 1000;
+        double d = 100.0 + (double)i * 0.13;
+        float f = 20.0f + (float)i * 0.017f;
+        dv[i] = 0;
+        fv[i] = 0;
+        memcpy(&dv[i], &d, 8);
+        memcpy(&fv[i], &f, 4);
+    }
+    CHECK(eng_insert_series(db, TSDB_FLOAT64, s_step, ts, dv, 16) == 0);
+    CHECK(eng_insert_series(db, TSDB_FLOAT32, s_bnd, ts, fv, 16) == 0);
+    CHECK(eng_insert_series(db, TSDB_FLOAT64, s_plain, ts, dv, 16) == 0);
+    CHECK(eng_flush(db) == 0);
+
+    gt_set gt = {0};
+    gt_capture_eng(&gt, db, "v0");
+
+    struct bk_cut_info ci;
+    memset(&ci, 0, sizeof ci);
+    CHECK(bk_cut(db, vdir, 1, &ci) == 0);
+
+    struct bks_store *st = NULL;
+    CHECK(bks_open(target, UUID_A, &st) == 0);
+    struct bks_man_vol mv;
+    memset(&mv, 0, sizeof mv);
+    CHECK(bks_copy_cut(st, 1, ci.path, false, NULL, NULL, NULL, NULL, &mv, NULL) == 0);
+    CHECK(bk_release(vdir, 1) == 0);
+
+    const uint32_t vnums[1] = {0};
+    const char *const vnames[1] = {"v0"};
+    uint8_t *msnap = NULL;
+    size_t mlen = 0;
+    make_meta_snap(UUID_A, vnums, vnames, 1, &msnap, &mlen);
+    uint64_t ms_sz = 0, ms_xxh = 0;
+    CHECK(bks_put_meta_snap(st, 1, msnap, mlen, &ms_sz, &ms_xxh) == 0);
+    free(msnap);
+
+    struct bks_manifest man;
+    memset(&man, 0, sizeof man);
+    man.version = BKS_VERSION;
+    man.flags = BKS_MF_HAS_META_SNAP;
+    man.backup_id = 1;
+    memcpy(man.cluster_uuid, UUID_A, 16);
+    man.created_ms = T0;
+    man.format_version = FORMAT_VERSION;
+    man.meta_snap_size = ms_sz;
+    man.meta_snap_xxh64 = ms_xxh;
+    man.vols = &mv;
+    man.nvols = 1;
+    CHECK(bks_write_manifest(st, &man) == 0);
+    bks_close(st);
+    CHECK(eng_close(db) == 0);
+    CHECK(bks_verify(target, UUID_A, 1, NULL) == 0);
+
+    struct bkexport_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.dir = target;
+    opts.has_backup_id = true;
+    opts.backup_id = 1;
+    opts.out_file = out_file;
+    opts.zstd_level = 1;
+    opts.scratch_root = scratch;
+    CHECK(bkexport_run(&opts, NULL) == 0);
+    CHECK(count_scratch_leftovers(scratch) == 0);
+
+    char *iargv[] = {out_file, "--volume", "v0="};
+    FILE *csv = NULL;
+    CHECK(dump_import_main(imp_dir, 3, iargv, &csv) == 0);
+
+    tsdb_options ro;
+    tsdb_options_init(&ro);
+    ro.read_only = 1;
+    ro.merge_threads = 0;
+    tsdb *idb = NULL;
+    CHECK(tsdb_open(imp_dir, &ro, &idb) == 0 && idb != NULL);
+    if (idb) {
+        gt_set got = {0};
+        gt_capture_tsdb(&got, idb);
+        gt_compare(&gt, &got, false);
+        gt_free(&got);
+
+        tsdb_sid i_step = 0, i_bnd = 0, i_plain = 0;
+        CHECK(tsdb_series_lookup(idb, "bk.step10", &i_step) == 0);
+        CHECK(tsdb_series_lookup(idb, "bk.bound", &i_bnd) == 0);
+        CHECK(tsdb_series_lookup(idb, "bk.plain", &i_plain) == 0);
+        tsdb_lossy h[4];
+        size_t n = 0;
+        CHECK(tsdb_series_lossy_history(idb, i_step, h, 4, &n) == 0 && n == 1 && h[0].mode == TSDB_LOSSY_STEP10 &&
+              h[0].exp == 1);
+        CHECK(tsdb_series_lossy_history(idb, i_bnd, h, 4, &n) == 0 && n == 1 && h[0].mode == TSDB_LOSSY_BOUND &&
+              h[0].band == 0.05);
+        CHECK(tsdb_series_lossy_history(idb, i_plain, h, 4, &n) == 0 && n == 0);
+        tsdb_close(idb);
+    }
+    gt_free(&gt);
+    printf("  lossy_roundtrip: bkexport preserves LOSSY history + exact values OK\n");
+}
+
 /* ------------------------------------------------------------------ main */
 
 static void resolve_cli(const char *argv0)
@@ -2155,6 +2281,7 @@ int main(int argc, char **argv)
     case_wal_straddle_p();
     case_flushed_wal_no_resurrect();
     case_clock_preserved();
+    case_lossy_roundtrip();
     case_version_mismatch();
     case_refusals(&F);
     case_grow_after_verify(&F);

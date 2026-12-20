@@ -17,9 +17,11 @@
 #include "quant.h"
 #include "tsdb.h"
 #include "../tools/datasets.h"
+#include "../tools/dump.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -27,7 +29,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+void tsdb_test_wal_state(tsdb *t, size_t *nwtail, uint64_t *removed, uint64_t *removed_synced);
+static char SELF_EXE[PATH_MAX];
+static char CRASHFS_SHIM[PATH_MAX + 32];
 
 static int failures;
 #define CHECK(cond)                                                                  \
@@ -40,7 +47,7 @@ static int failures;
 
 static void rm_rf(const char *path)
 {
-    char cmd[1024];
+    char cmd[2048];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", path);
     int r = system(cmd);
     (void)r;
@@ -48,7 +55,7 @@ static void rm_rf(const char *path)
 
 static bool file_exists(const char *dir, const char *name)
 {
-    char p[1024];
+    char p[2048];
     snprintf(p, sizeof p, "%s/%s", dir, name);
     struct stat st;
     return stat(p, &st) == 0;
@@ -56,7 +63,7 @@ static bool file_exists(const char *dir, const char *name)
 
 static bool file_contains(const char *dir, const char *name, const char *needle)
 {
-    char p[1024];
+    char p[2048];
     snprintf(p, sizeof p, "%s/%s", dir, name);
     FILE *f = fopen(p, "rb");
     if (!f)
@@ -310,12 +317,15 @@ static void test_catalog_and_recovery(const char *root)
         CHECK(pwrite(fd, rem, LOSSY_REC_SIZE, st0.st_size) == LOSSY_REC_SIZE);
         close(fd);
         CHECK(tsdb_open(dir, &o, &db) == 0);
-        /* Subsequent plain create of id 4 must succeed and remain lossless (remnant was cut)! */
-        tsdb_sid s4 = 0;
-        CHECK(tsdb_series_create(db, "s.plain4", TSDB_FLOAT32, NULL, &s4) == 0);
-        tsdb_lossy l4 = {0};
-        CHECK(tsdb_series_lossy(db, s4, &l4) == 0 && l4.mode == TSDB_LOSSY_NONE);
-        CHECK(tsdb_close(db) == 0);
+        if (db) {
+            /* Subsequent plain create of id 4 must succeed and remain lossless (remnant was cut)! */
+            tsdb_sid s4 = 0;
+            CHECK(tsdb_series_create(db, "s.plain4", TSDB_FLOAT32, NULL, &s4) == 0);
+            tsdb_lossy l4 = {0};
+            CHECK(tsdb_series_lossy(db, s4, &l4) == 0 && l4.mode == TSDB_LOSSY_NONE);
+            CHECK(tsdb_close(db) == 0);
+            db = NULL;
+        }
         struct stat st2;
         CHECK(stat(lp, &st2) == 0 && st2.st_size == st0.st_size);
 
@@ -333,7 +343,10 @@ static void test_catalog_and_recovery(const char *root)
         CHECK(write(tfd, garb, LOSSY_REC_SIZE) == LOSSY_REC_SIZE);
         close(tfd);
         CHECK(tsdb_open(dir, &o, &db) == 0);
-        CHECK(tsdb_close(db) == 0);
+        if (db) {
+            CHECK(tsdb_close(db) == 0);
+            db = NULL;
+        }
         CHECK(stat(lp, &st2) == 0 && st2.st_size == st0.st_size);
     }
 
@@ -554,15 +567,15 @@ static void test_transitions_and_race(const char *root)
     int64_t eff = 0;
     CHECK(tsdb_series_set_lossy(db, s, &c1, &eff) == 0 && eff == 2000);
 
-    /* Write row at t=5000 (rounded to 0.1) */
-    int64_t t2 = 5000;
+    /* Write future-stamped row well past wall-clock now (rounded to 0.1) so W9 newest-row guard is exercised! */
+    int64_t t_fut = eng_now_ms(tsdb_test_engine(db, 0)) + 10000000LL;
     float v2 = 1.23456f;
-    CHECK(tsdb_insert_series(db, s, &t2, &v2, 1) == 0);
+    CHECK(tsdb_insert_series(db, s, &t_fut, &v2, 1) == 0);
 
-    /* Finer change: STEP10(1) -> STEP10(3) asking for from_ts=3000; engine must push eff_from_ts > 5000! */
+    /* Finer change: STEP10(1) -> STEP10(3) asking for from_ts=3000; engine must push eff_from_ts > t_fut! */
     tsdb_lossy c2 = {.mode = TSDB_LOSSY_STEP10, .exp = 3, .from_ts = 3000};
     CHECK(tsdb_series_set_lossy(db, s, &c2, &eff) == 0);
-    CHECK(eff > 5000);
+    CHECK(eff > t_fut);
 
     /* Check history and range bounds */
     tsdb_lossy hist[8];
@@ -1367,13 +1380,289 @@ static void test_l4a_bounds_history_multi_and_s5(const char *root)
     printf("  L4a query bounds (ABI 9), W15, multi-set & S5 create marker: ok\n");
 }
 
+/* 10. W11 wtail built without partition_classes when has_lossy is set (kills wtailnoclass). */
+static void test_wtail_no_class(const char *root)
+{
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/t_wtail", root);
+    rm_rf(dir);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.partition_classes = 0; /* classes OFF */
+    o.merge_threads = 0;
+    o.fsync = 1;
+    o.flush_interval_ms = 3600000;
+    tsdb *db = NULL;
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+    eng *e0 = tsdb_test_engine(db, 0);
+    CHECK(e0 != NULL && !e0->cls_on);
+
+    tsdb_sid s = 0;
+    tsdb_lossy c = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK(tsdb_series_create_lossy(db, "wt.lossy", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c, &s) == 0);
+
+    int64_t t_fut = eng_now_ms(e0) + 20000000LL;
+    double val = 42.7;
+    tsdb_values v = {.type = TSDB_FLOAT64, .values = &val};
+    CHECK(tsdb_insert_series_values(db, s, &t_fut, &v, 1) == 0);
+    CHECK(tsdb_flush(db) == 0);
+
+    size_t nwtail = 0;
+    uint64_t rem = 0, rem_sync = 0;
+    tsdb_test_wal_state(db, &nwtail, &rem, &rem_sync);
+    CHECK(nwtail >= 1);
+    int64_t wmax = cls_test_wal_newest(e0, TSDB_SID_LOCAL(s));
+    CHECK(wmax >= t_fut);
+
+    CHECK(tsdb_close(db) == 0);
+    rm_rf(dir);
+    printf("  W11 wtail without partition_classes (kills wtailnoclass): ok\n");
+}
+
+/* 11. Export post-check when lossy history grows mid-export (kills exporthistonce). */
+#ifdef TSDB_TEST_HOOKS
+static void hook_grow_lossy(tsdb *db, tsdb_sid id)
+{
+    tsdb_lossy coarser = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = 1700000050000LL};
+    (void)tsdb_series_set_lossy(db, id, &coarser, NULL);
+}
+#endif
+
+static void test_exporthistonce(const char *root)
+{
+#ifndef TSDB_TEST_HOOKS
+    (void)root;
+    printf("  export mid-stream history growth refusal: skipped (TSDB_TEST_HOOKS=0)\n");
+    return;
+#else
+    char dir[1024], out[1024];
+    snprintf(dir, sizeof dir, "%s/t_exhist", root);
+    snprintf(out, sizeof out, "%s/t_exhist.dump", root);
+    rm_rf(dir);
+    unlink(out);
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.fsync = 0;
+    o.merge_threads = 0;
+    tsdb *db = NULL;
+    CHECK(tsdb_open(dir, &o, &db) == 0);
+
+    tsdb_sid s = 0;
+    tsdb_lossy c = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+    CHECK(tsdb_series_create_lossy(db, "ex.s", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c, &s) == 0);
+    int64_t ts = 1700000000000LL;
+    double d = 1.23;
+    tsdb_values v = {.type = TSDB_FLOAT64, .values = &d};
+    CHECK(tsdb_insert_series_values(db, s, &ts, &v, 1) == 0);
+
+    dump_writer *dw = NULL;
+    CHECK(dump_writer_open(out, true, 0, FORMAT_VERSION, TSDB_TS_MIN, TSDB_TS_MAX, &dw) == 0 && dw != NULL);
+    if (dw) {
+        dump_test_after_lossy_rec = hook_grow_lossy;
+        int rc = dump_writer_export_db(dw, db, NULL, NULL, 0);
+        dump_test_after_lossy_rec = NULL;
+        CHECK(rc != 0); /* must fail because history grew mid-export (kills exporthistonce) */
+        (void)dump_writer_close(dw, rc == 0, NULL, NULL, NULL);
+    }
+
+    CHECK(tsdb_close(db) == 0);
+    unlink(out);
+    rm_rf(dir);
+    printf("  export mid-stream history growth refusal (kills exporthistonce): ok\n");
+#endif
+}
+
+/* 12. crashfs power-loss sweep across META -> LOSSY -> SERIES (kills createseriesfirst & createorphankeep). */
+static int crashfs_lossy_child(const char *dir)
+{
+    tsdb_options o;
+    tsdb_options_init(&o);
+    o.fsync = 1;
+    o.merge_threads = 0;
+    tsdb *db = NULL;
+    if (tsdb_open(dir, &o, &db) != 0)
+        return 2;
+    tsdb_sid s1 = 0, s2 = 0;
+    tsdb_lossy c1 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+    tsdb_lossy c2 = {.mode = TSDB_LOSSY_BOUND, .band = 0.05, .from_ts = TSDB_LOSSY_TS_ALL};
+    if (tsdb_series_create_lossy(db, "cf.s1", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c1, &s1) != 0) {
+        tsdb_close(db);
+        return 3;
+    }
+    if (tsdb_series_create_lossy(db, "cf.s2", TSDB_FLOAT64, NULL, TSDB_SERIES_UNIQUE_TS, &c2, &s2) != 0) {
+        tsdb_close(db);
+        return 4;
+    }
+    if (tsdb_close(db) != 0)
+        return 5;
+    exit(0); /* run crashfs at-exit destructor */
+}
+
+#ifndef __APPLE__
+static int run_crashfs_child(const char *dir, int warmup, int seed, const char *mut_name)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        char asan[512], w[16], sd[16];
+        snprintf(asan, sizeof asan, "%s:verify_asan_link_order=0:detect_leaks=0",
+                 getenv("ASAN_OPTIONS") ? getenv("ASAN_OPTIONS") : "");
+        setenv("ASAN_OPTIONS", asan, 1);
+        snprintf(w, sizeof w, "%d", warmup);
+        snprintf(sd, sizeof sd, "%d", seed);
+        setenv("LD_PRELOAD", CRASHFS_SHIM, 1);
+        setenv("CRASHFS_ROOT", dir, 1);
+        setenv("CRASHFS_PROB", "1", 1);
+        setenv("CRASHFS_WARMUP", w, 1);
+        setenv("CRASHFS_AT_EXIT", "1", 1);
+        setenv("CRASHFS_TEAR", "1", 1);
+        setenv("CRASHFS_SEED", sd, 1);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, 1);
+            dup2(dn, 2);
+            close(dn);
+        }
+        if (mut_name && *mut_name)
+            execl(SELF_EXE, "test_lossy", "--mutant", mut_name, "--child", dir, (char *)NULL);
+        else
+            execl(SELF_EXE, "test_lossy", "--child", dir, (char *)NULL);
+        _exit(127);
+    }
+    int st = -1;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid)
+        return -1;
+    if (WIFEXITED(st))
+        return WEXITSTATUS(st);
+    return 100 + WTERMSIG(st);
+}
+
+static void test_crashfs_create_sweep(const char *root, const char *mut_name)
+{
+    if (!CRASHFS_SHIM[0] || access(CRASHFS_SHIM, R_OK) != 0) {
+        printf("  crashfs META->LOSSY->SERIES sweep: skipped (%s not built)\n", CRASHFS_SHIM);
+        return;
+    }
+    char cdir[1024], lpath[1088];
+    snprintf(cdir, sizeof cdir, "%s/t_crashfs", root);
+    snprintf(lpath, sizeof lpath, "%s/LOSSY", cdir);
+
+    int seen_none = 0, seen_s1_only = 0, seen_both = 0, consec_ok = 0, steps = 0;
+    for (int w = 0; w < 120; w++) {
+        rm_rf(cdir);
+        tsdb_options o;
+        tsdb_options_init(&o);
+        o.fsync = 1;
+        o.merge_threads = 0;
+        tsdb *base = NULL;
+        CHECK(tsdb_open(cdir, &o, &base) == 0);
+        tsdb_sid bs = 0;
+        CHECK(tsdb_series_create(base, "cf.base", TSDB_FLOAT64, NULL, &bs) == 0);
+        CHECK(tsdb_close(base) == 0);
+
+        int ex = run_crashfs_child(cdir, w, 100 + w, mut_name);
+        steps++;
+
+        tsdb *db = NULL;
+        int orc = tsdb_open(cdir, &o, &db);
+        CHECK(orc == 0 && db != NULL);
+        if (orc != 0 || !db)
+            break;
+
+        tsdb_sid id1 = 0, id2 = 0;
+        bool has1 = tsdb_series_lookup(db, "cf.s1", &id1) == 0;
+        bool has2 = tsdb_series_lookup(db, "cf.s2", &id2) == 0;
+        if (has1) {
+            tsdb_lossy got = {0};
+            CHECK(tsdb_series_lossy(db, id1, &got) == 0 && got.mode == TSDB_LOSSY_STEP10 && got.exp == 1);
+        }
+        if (has2) {
+            tsdb_lossy got = {0};
+            CHECK(tsdb_series_lossy(db, id2, &got) == 0 && got.mode == TSDB_LOSSY_BOUND && fabs(got.band - 0.05) < 1e-12);
+        }
+        /* Verify any orphan create-remnant was truncated on reopen (kills createorphankeep). */
+        int present = (has1 ? 1 : 0) + (has2 ? 1 : 0);
+        struct stat lst;
+        if (stat(lpath, &lst) == 0)
+            CHECK((uint64_t)lst.st_size == (uint64_t)present * LOSSY_REC_SIZE);
+        else
+            CHECK(present == 0);
+
+        /* Creating a plain series after recovery must always be lossless (never inherit an orphan LOSSY record). */
+        tsdb_sid pa = 0;
+        CHECK(tsdb_series_create(db, "cf.plain_after", TSDB_FLOAT64, NULL, &pa) == 0);
+        tsdb_lossy gp = {0};
+        CHECK(tsdb_series_lossy(db, pa, &gp) == 0 && gp.mode == TSDB_LOSSY_NONE);
+
+        CHECK(tsdb_close(db) == 0);
+
+        if (!has1 && !has2)
+            seen_none++;
+        else if (has1 && !has2)
+            seen_s1_only++;
+        else if (has1 && has2)
+            seen_both++;
+
+        if (ex == 0 && has1 && has2) {
+            if (++consec_ok >= 3)
+                break;
+        } else {
+            consec_ok = 0;
+        }
+    }
+    CHECK(seen_none > 0 && seen_both > 0);
+    rm_rf(cdir);
+    printf("  crashfs META->LOSSY->SERIES sweep (%d steps: none=%d s1=%d both=%d): ok\n", steps, seen_none,
+           seen_s1_only, seen_both);
+}
+#else
+static void test_crashfs_create_sweep(const char *root, const char *mut_name)
+{
+    (void)root;
+    (void)mut_name;
+    printf("  crashfs META->LOSSY->SERIES sweep: skipped (Linux only)\n");
+}
+#endif
+
 int main(int argc, char **argv)
 {
-    const char *scratch = argc > 1 ? argv[1] : "/tmp";
+    const char *scratch = "/tmp";
+    const char *mut_name = NULL;
+    const char *child_dir = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--mutant") == 0 && i + 1 < argc)
+            mut_name = argv[++i];
+        else if (strcmp(argv[i], "--child") == 0 && i + 1 < argc)
+            child_dir = argv[++i];
+        else
+            scratch = argv[i];
+    }
+    if (mut_name) {
+#ifdef TSDB_TEST_HOOKS
+        int m = lossy_mutant_parse(mut_name);
+        if (m < 0) {
+            fprintf(stderr, "test_lossy: unknown mutant %s\n", mut_name);
+            return 2;
+        }
+        lossy_mutant_set(m);
+        setenv("TSDB_LOSSY_MUTANT", mut_name, 1);
+#else
+        fprintf(stderr, "test_lossy: --mutant requires TSDB_TEST_HOOKS=1\n");
+        return 2;
+#endif
+    }
+    if (child_dir)
+        return crashfs_lossy_child(child_dir);
+
+    if (!realpath(argv[0], SELF_EXE))
+        snprintf(SELF_EXE, sizeof SELF_EXE, "%s", argv[0]);
+    const char *slash = strrchr(SELF_EXE, '/');
+    snprintf(CRASHFS_SHIM, sizeof CRASHFS_SHIM, "%.*s/libcrashfs.so", slash ? (int)(slash - SELF_EXE) : 1,
+             slash ? SELF_EXE : ".");
+
     char root[512];
     snprintf(root, sizeof root, "%s/tsdb_test_lossy_%d", scratch, (int)getpid());
     mkdir(root, 0755);
-    printf("test_lossy\n");
+    printf("test_lossy%s%s\n", mut_name ? " --mutant " : "", mut_name ? mut_name : "");
     test_default_lossless(root);
     test_catalog_and_recovery(root);
     test_write_paths_and_exact(root);
@@ -1385,6 +1674,9 @@ int main(int argc, char **argv)
     test_tier_meta_race(root);
 #endif
     test_l4a_bounds_history_multi_and_s5(root);
+    test_wtail_no_class(root);
+    test_exporthistonce(root);
+    test_crashfs_create_sweep(root, mut_name);
     rm_rf(root);
     if (failures) {
         fprintf(stderr, "test_lossy: %d failure(s)\n", failures);

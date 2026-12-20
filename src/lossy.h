@@ -112,4 +112,23 @@ double lossy_bound_hint(struct eng *db, uint32_t sid, int64_t tmin, int64_t tmax
 int lossy_apply_marker(struct eng *db, const struct mk_lossy *ml);
 int lossy_apply_create_marker(struct eng *db, const struct mk_lossy *ml);
 
+/* Planted mutants for make lossy-mutants (active only under TSDB_TEST_HOOKS). */
+enum {
+    LOSSY_MUT_NONE = 0,
+    LOSSY_MUT_CREATE_SERIES_FIRST, /* createseriesfirst: write SERIES before LOSSY on create */
+    LOSSY_MUT_CREATE_ORPHAN_KEEP,  /* createorphankeep: skip cutting trailing create-remnant on reopen */
+    LOSSY_MUT_FINER_EARLY,         /* lossyfinerearly: ignore snap_finer_seq / allow_finer (W15) */
+    LOSSY_MUT_FINER_NO_GUARD,      /* finernoguard: skip newest-row search on finer change (W9) */
+    LOSSY_MUT_WTAIL_NO_CLASS,      /* wtailnoclass: skip building wtail when !cls_on && has_lossy (W11) */
+    LOSSY_MUT_CREATE_TWO_MARKERS,  /* createtwomarkers: emit MK_SERIES ahead of MK_LOSSY_CREATE (S5) */
+    LOSSY_MUT_FINER_NO_FLOOR,      /* finernofloor: skip leader replay-floor check on finer change (W12) */
+};
+#ifdef TSDB_TEST_HOOKS
+int lossy_mutant_parse(const char *name);
+void lossy_mutant_set(int mut);
+int lossy_mutant_get(void);
+#else
+static inline int lossy_mutant_get(void) { return LOSSY_MUT_NONE; }
+#endif
+
 #endif
