@@ -3,9 +3,9 @@ package ai.intellistream.tsdb;
 
 /** Constants of the wire protocol; the authoritative description is {@code include/tsdb_protocol.h}. */
 final class Protocol {
-    /* HELLO answers the lower of both versions; 16 adds duplicate-by-default timestamps, TSDB_COUNTER,
-     * SERIES_FLAGS, SERIES_LIST and session-seq write idempotency */
-    static final int VERSION = 16;
+    /* HELLO answers the lower of both versions; 17 adds opt-in lossy compression ops (55..60),
+     * TSDB_EXACT and 112-byte LAST_STATS (P7). */
+    static final int VERSION = 17;
     static final int MIN_VERSION = 16;     /* the oldest server the client connects to */
     static final int DEFAULT_PORT = 7070;
     static final int MAX_FRAME = 256 << 20;
@@ -19,10 +19,12 @@ final class Protocol {
     static final int SPREAD_ROW = 104;     /* BUCKET_ROW + f64 range, var_pop, var_samp, stddev_pop, stddev_samp */
     static final int TWA_HEADER = 60;      /* QUERY_TWA before the bounds (v6) */
     static final int TWA_ROW = 40;         /* i64 start, f64 twa, f64 area, i64 covered_ms, u64 count */
-    static final int STATS_REPLY = 88;     /* LAST_STATS: f64 elapsed_s, 10 x u64 */
+    static final int STATS_REPLY = 88;     /* LAST_STATS v16: f64 elapsed_s, 10 x u64 */
+    static final int STATS_REPLY_V17 = 112;/* LAST_STATS v17: v16 + f64 max_abs, f64 max_rel, u32 lossy_flags, u32 0 */
     static final int VALID = 1;            /* flags: a validity bitmap follows the values */
     static final int PACKED = 2;           /* flags: u32 raw_len and a zstd frame of the packed arrays (v3) */
     static final int IDEMP = 4;            /* flags: TSDB_IDEMP_HEADER follows the op header (v16) */
+    static final int EXACT = 8;            /* flags: bypass lossy rounding on write (TSDB_EXACT, v17) */
     static final int IDEMP_HEADER = 16;    /* u64 seq, u32 attempt, u32 0 (v16) */
     static final int SERIES_UNIQUE_TS = 1; /* SERIES_CREATE flag: enforce unique timestamps (last-write-wins) */
     static final int SERIES_LIST_MAX = 65536;
@@ -109,6 +111,15 @@ final class Protocol {
     static final byte OP_SET_RETENTION_MULTI = 52;
     static final byte OP_SERIES_FLAGS = 53;
     static final byte OP_SERIES_LIST = 54;
+    static final byte OP_SERIES_LOSSY_SET = 55;
+    static final byte OP_SERIES_LOSSY_SET_MULTI = 56;
+    static final byte OP_SERIES_LOSSY_GET = 57;
+    static final byte OP_SERIES_LOSSY_HISTORY = 58;
+    static final byte OP_SERIES_CREATE_LOSSY = 59;
+    static final byte OP_SERIES_LOSSY_BOUND = 60;
+    static final int LOSSY_WIRE_REC = 24;
+    static final int LOSSY_HISTORY_MAX = 64;
+    static final int LOSSY_MULTI_MAX = 65536;
     static final int RETENTION_MULTI_MAX = 65536;
     static final int VOL_ANY = 0xffff;
 

@@ -2621,6 +2621,32 @@ public final class TsdbClient implements AutoCloseable {
 
     private void insertValuesFrames(long series, long[] many, long[] ts, Column col, int off, int n)
             throws TsdbException {
+        insertValuesFrames(series, many, ts, col, off, n, 0);
+    }
+
+    /** Inserts typed values into one series with explicit write flags ({@code 0} or {@link LossyConfig#WRITE_EXACT}). */
+    public void insertSeriesValuesEx(long series, long[] timestamps, Column values, int writeFlags)
+            throws TsdbException {
+        Objects.requireNonNull(timestamps, "timestamps");
+        insertValuesFrames(series, null, timestamps, values, 0, timestamps.length, writeFlags);
+        await();
+    }
+
+    /** Inserts typed values into one series bypassing lossy rounding ({@link LossyConfig#WRITE_EXACT}). */
+    public void insertSeriesValuesExact(long series, long[] timestamps, Column values) throws TsdbException {
+        insertSeriesValuesEx(series, timestamps, values, LossyConfig.WRITE_EXACT);
+    }
+
+    private void insertValuesFrames(long series, long[] many, long[] ts, Column col, int off, int n, int writeFlags)
+            throws TsdbException {
+        if ((writeFlags & ~LossyConfig.WRITE_EXACT) != 0)
+            throw new TsdbException(Status.ERR_INVALID, "invalid write flags", null);
+        int exactFlag = 0;
+        if ((writeFlags & LossyConfig.WRITE_EXACT) != 0) {
+            if (serverVersion < 17)
+                throw new TsdbException(Status.ERR_INVALID, "TSDB_EXACT requires protocol 17", null);
+            exactFlag = Protocol.EXACT;
+        }
         Objects.requireNonNull(ts, "timestamps");
         Objects.requireNonNull(col, "values");
         Objects.checkFromIndexSize(off, n, ts.length);
@@ -2631,7 +2657,7 @@ public final class TsdbClient implements AutoCloseable {
             for (int sent = 0; sent < n;) {
                 int m = Math.min(n - sent, INSERT_FRAME_ROWS);
                 room();
-                sendPacked(one, many, ts, col, off + sent, m);
+                sendPacked(one, many, ts, col, off + sent, m, exactFlag);
                 pending++;
                 sent += m;
             }
@@ -2649,7 +2675,7 @@ public final class TsdbClient implements AutoCloseable {
             long seq = takeSeq();
             begin(Protocol.OP_INSERT_VALUES, end + pad + (many != null ? (long) m * Long.BYTES : 0));
             out.putInt(m).put((byte) type.code)
-                    .put((byte) (Protocol.IDEMP | (valid != null ? Protocol.VALID : 0)))
+                    .put((byte) (Protocol.IDEMP | exactFlag | (valid != null ? Protocol.VALID : 0)))
                     .putShort((short) 0).putLong(one).putLong(seq).putInt(0).putInt(0);
             putLongs(ts, off + sent, m);
             putColumn(col, off + sent, m);
@@ -2680,7 +2706,8 @@ public final class TsdbClient implements AutoCloseable {
     }
 
     /** One packed frame of rows {@code [off, off + m)}: reshape, compress, send. */
-    private void sendPacked(long one, long[] many, long[] ts, Column col, int off, int m) throws TsdbException {
+    private void sendPacked(long one, long[] many, long[] ts, Column col, int off, int m, int exactFlag)
+            throws TsdbException {
         byte[] valid = Values.validity(col, off, m);
         long bound = Pack.rawBound(m, col.type(), valid != null, many != null);
         if (raw.length < bound)
@@ -2696,7 +2723,7 @@ public final class TsdbClient implements AutoCloseable {
         } catch (RuntimeException e) { /* ZstdException: only when out of memory */
             throw new TsdbException(Status.ERR_NOMEM, "zstd", e);
         }
-        int flags = Protocol.IDEMP | Protocol.PACKED | (valid != null ? Protocol.VALID : 0);
+        int flags = Protocol.IDEMP | Protocol.PACKED | exactFlag | (valid != null ? Protocol.VALID : 0);
         if (z >= 0) {
             begin(Protocol.OP_INSERT_VALUES, Protocol.VALUES_HEADER + Protocol.IDEMP_HEADER + 4 + (long) z);
             out.putInt(m).put((byte) col.type().code).put((byte) flags);
@@ -3642,6 +3669,26 @@ public final class TsdbClient implements AutoCloseable {
      */
     public void replaceRange(long series, long start, long end, long[] timestamps, Column values)
             throws TsdbException {
+        replaceRangeEx(series, start, end, timestamps, values, 0);
+    }
+
+    /** Replaces {@code [start, end)} bypassing lossy rounding ({@link LossyConfig#WRITE_EXACT}). */
+    public void replaceRangeExact(long series, long start, long end, long[] timestamps, Column values)
+            throws TsdbException {
+        replaceRangeEx(series, start, end, timestamps, values, LossyConfig.WRITE_EXACT);
+    }
+
+    /** Replaces {@code [start, end)} with explicit write flags ({@code 0} or {@link LossyConfig#WRITE_EXACT}). */
+    public void replaceRangeEx(long series, long start, long end, long[] timestamps, Column values, int writeFlags)
+            throws TsdbException {
+        if ((writeFlags & ~LossyConfig.WRITE_EXACT) != 0)
+            throw new TsdbException(Status.ERR_INVALID, "invalid write flags", null);
+        int exactFlag = 0;
+        if ((writeFlags & LossyConfig.WRITE_EXACT) != 0) {
+            if (serverVersion < 17)
+                throw new TsdbException(Status.ERR_INVALID, "TSDB_EXACT requires protocol 17", null);
+            exactFlag = Protocol.EXACT;
+        }
         int n = sameLength(Objects.requireNonNull(timestamps, "timestamps"), Objects.requireNonNull(values, "values"));
         ValueType type = values.type();
         byte[] valid = Values.validity(values, 0, n);
@@ -3654,7 +3701,7 @@ public final class TsdbClient implements AutoCloseable {
         long seq = takeSeq();
         begin(Protocol.OP_REPLACE_RANGE, payload);
         out.putInt(n).put((byte) type.code)
-                .put((byte) (Protocol.IDEMP | (valid != null ? Protocol.VALID : 0))).putShort((short) 0);
+                .put((byte) (Protocol.IDEMP | exactFlag | (valid != null ? Protocol.VALID : 0))).putShort((short) 0);
         out.putLong(series);
         out.putLong(start).putLong(end).putLong(seq).putInt(0).putInt(0);
         putLongs(timestamps, 0, n);
@@ -3665,6 +3712,239 @@ public final class TsdbClient implements AutoCloseable {
         int st = frame();
         endReply();
         check(st);
+    }
+
+    // --------------------------------------------------------------------- lossy (protocol 17)
+
+    private void requireV17(String op) throws TsdbException {
+        if (serverVersion < 17)
+            throw new TsdbException(Status.ERR_INVALID, op + " requires protocol 17, server speaks " + serverVersion, null);
+    }
+
+    private static void validateLossy(LossyConfig cfg) throws TsdbException {
+        if (cfg == null || cfg.mode() == null || cfg.exp() < Byte.MIN_VALUE || cfg.exp() > Byte.MAX_VALUE)
+            throw new TsdbException(Status.ERR_INVALID, "invalid lossy config", null);
+        if (cfg.mode() == LossyMode.BOUND && (!Double.isFinite(cfg.band()) || cfg.band() <= 0.0))
+            throw new TsdbException(Status.ERR_INVALID, "invalid lossy bound band", null);
+    }
+
+    private void putLossyRec(LossyConfig cfg) {
+        double band = cfg.mode() == LossyMode.BOUND ? cfg.band() : 0.0;
+        out.put((byte) cfg.mode().code).put((byte) cfg.exp()).putShort((short) 0).putInt(0)
+                .putLong(cfg.fromTs()).putDouble(band);
+    }
+
+    private LossyConfig readLossyRec() throws TsdbException {
+        int m = Byte.toUnsignedInt(in.get());
+        int exp = in.get();
+        in.getShort();
+        in.getInt();
+        long fromTs = in.getLong();
+        double band = in.getDouble();
+        LossyMode mode;
+        try {
+            mode = LossyMode.fromCode(m);
+        } catch (IllegalArgumentException e) {
+            throw lost(Status.ERR_CORRUPT, "unknown lossy mode " + m);
+        }
+        if (mode == LossyMode.BOUND && (!Double.isFinite(band) || band <= 0.0))
+            throw lost(Status.ERR_CORRUPT, "invalid lossy bound band");
+        return new LossyConfig(mode, exp, band, fromTs);
+    }
+
+    /** Creates a series with opt-in error-bounded lossy compression ({@code SERIES_CREATE_LOSSY}, protocol 17). */
+    public long createLossySeries(String name, ValueType type, String path, int flags, LossyConfig lossy)
+            throws TsdbException {
+        Objects.requireNonNull(lossy, "lossy");
+        return createLossySeriesHistory(name, type, path, flags, List.of(lossy));
+    }
+
+    /** Creates a series atomically with a full timestamp-ordered lossy history ({@code SERIES_CREATE_LOSSY}). */
+    public long createLossySeriesHistory(String name, ValueType type, String path, int flags, List<LossyConfig> history)
+            throws TsdbException {
+        Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(type, "type");
+        if (history == null || history.isEmpty() || history.size() > Protocol.LOSSY_HISTORY_MAX
+                || flags < 0 || flags > 0xff)
+            throw new TsdbException(Status.ERR_INVALID, "invalid createLossySeriesHistory arguments", null);
+        for (LossyConfig h : history)
+            validateLossy(h);
+        byte[] nb = name.getBytes(StandardCharsets.UTF_8);
+        byte[] pb = path != null ? path.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        if (nb.length == 0 || nb.length > 65535 || pb.length > 65535)
+            throw new TsdbException(Status.ERR_INVALID, "invalid series or volume name", null);
+        requireV17("createLossySeries");
+        request();
+        begin(Protocol.OP_SERIES_CREATE_LOSSY, 4 + nb.length + 2 + pb.length + 8 + history.size() * Protocol.LOSSY_WIRE_REC);
+        out.put((byte) type.code).put((byte) flags).putShort((short) nb.length);
+        putBytes(nb);
+        out.putShort((short) pb.length);
+        if (pb.length > 0)
+            putBytes(pb);
+        out.putInt(history.size()).putInt(0);
+        for (LossyConfig h : history)
+            putLossyRec(h);
+        send();
+        int st = frame();
+        if (st == 0 && bodyLen != 8)
+            throw lost(Status.ERR_CORRUPT, "SERIES_CREATE_LOSSY reply");
+        long id = st == 0 ? in.getLong() : 0;
+        endReply();
+        check(st);
+        return id;
+    }
+
+    /** Changes an existing float series' lossy setting ({@code SERIES_LOSSY_SET}, protocol 17). Returns effective from_ts. */
+    public long setLossy(long series, LossyConfig lossy) throws TsdbException {
+        checkId(series);
+        validateLossy(lossy);
+        requireV17("setLossy");
+        request();
+        begin(Protocol.OP_SERIES_LOSSY_SET, 8 + Protocol.LOSSY_WIRE_REC);
+        out.putLong(series);
+        putLossyRec(lossy);
+        send();
+        int st = frame();
+        if (st == 0 && bodyLen != 8)
+            throw lost(Status.ERR_CORRUPT, "SERIES_LOSSY_SET reply");
+        long eff = st == 0 ? in.getLong() : 0;
+        endReply();
+        check(st);
+        return eff;
+    }
+
+    /** Sends one {@code SERIES_LOSSY_SET_MULTI} frame ({@code <= LOSSY_MULTI_MAX}, already duplicate-checked). */
+    long[] setLossyMultiFrame(long[] series, int off, int chunk, LossyConfig lossy) throws TsdbException {
+        validateLossy(lossy);
+        requireV17("setLossyMulti");
+        double band = lossy.mode() == LossyMode.BOUND ? lossy.band() : 0.0;
+        request();
+        begin(Protocol.OP_SERIES_LOSSY_SET_MULTI, 24 + chunk * 8);
+        out.putInt(chunk).put((byte) lossy.mode().code).put((byte) lossy.exp()).putShort((short) 0)
+                .putLong(lossy.fromTs()).putDouble(band);
+        for (int i = 0; i < chunk; i++)
+            out.putLong(series[off + i]);
+        send();
+        int st = frame();
+        if (st == 0 && bodyLen != chunk * 8)
+            throw lost(Status.ERR_CORRUPT, "SERIES_LOSSY_SET_MULTI reply");
+        long[] res = null;
+        if (st == 0) {
+            res = new long[chunk];
+            for (int i = 0; i < chunk; i++)
+                res[i] = in.getLong();
+        }
+        endReply();
+        check(st);
+        return res;
+    }
+
+    /** Changes the lossy setting of {@code series} in list order ({@code SERIES_LOSSY_SET_MULTI}, protocol 17, W14). */
+    public long[] setLossyMulti(long[] series, LossyConfig lossy) throws TsdbException {
+        if (series == null)
+            throw new TsdbException(Status.ERR_INVALID, "invalid setLossyMulti arguments", null);
+        validateLossy(lossy);
+        requireV17("setLossyMulti");
+        if (series.length == 0)
+            return new long[0];
+        for (long id : series)
+            checkId(id);
+        if (series.length > 1) {
+            long[] sorted = Arrays.copyOf(series, series.length);
+            Arrays.sort(sorted);
+            for (int i = 1; i < sorted.length; i++) {
+                if (sorted[i] == sorted[i - 1])
+                    throw new TsdbException(Status.ERR_INVALID, "duplicate series id in setLossyMulti", null);
+            }
+        }
+        long[] outEff = new long[series.length];
+        int done = 0;
+        for (int off = 0; off < series.length; off += Protocol.LOSSY_MULTI_MAX) {
+            int chunk = Math.min(Protocol.LOSSY_MULTI_MAX, series.length - off);
+            try {
+                long[] sub = setLossyMultiFrame(series, off, chunk, lossy);
+                System.arraycopy(sub, 0, outEff, off, chunk);
+                done += chunk;
+            } catch (TsdbException e) {
+                if (done > 0 && e.status() != Status.ERR_IO && e.status() != Status.ERR_CORRUPT)
+                    throw new TsdbException(Status.ERR_PARTIAL, "setLossyMulti partially applied (" + done + "/" + series.length + ")", e);
+                throw e;
+            }
+        }
+        return outEff;
+    }
+
+    /** Returns the active (newest) lossy setting of {@code series} ({@code SERIES_LOSSY_GET}, protocol 17). */
+    public LossyConfig seriesLossy(long series) throws TsdbException {
+        checkId(series);
+        requireV17("seriesLossy");
+        return readWithReconnect(() -> {
+            request();
+            begin(Protocol.OP_SERIES_LOSSY_GET, 8);
+            out.putLong(series);
+            send();
+            int st = frame();
+            if (st == 0 && bodyLen != Protocol.LOSSY_WIRE_REC)
+                throw lost(Status.ERR_CORRUPT, "SERIES_LOSSY_GET reply");
+            LossyConfig cfg = st == 0 ? readLossyRec() : null;
+            endReply();
+            check(st);
+            return cfg;
+        });
+    }
+
+    /** Returns the full timestamp-ordered lossy setting history of {@code series} ({@code SERIES_LOSSY_HISTORY}). */
+    public List<LossyConfig> seriesLossyHistory(long series) throws TsdbException {
+        checkId(series);
+        requireV17("seriesLossyHistory");
+        return readWithReconnect(() -> {
+            request();
+            begin(Protocol.OP_SERIES_LOSSY_HISTORY, 8);
+            out.putLong(series);
+            send();
+            int st = frame();
+            List<LossyConfig> list = null;
+            if (st == 0) {
+                if (bodyLen < 8)
+                    throw lost(Status.ERR_CORRUPT, "SERIES_LOSSY_HISTORY reply");
+                int cnt = in.getInt();
+                in.getInt();
+                if (cnt < 0 || cnt > Protocol.LOSSY_HISTORY_MAX || bodyLen != 8 + cnt * Protocol.LOSSY_WIRE_REC)
+                    throw lost(Status.ERR_CORRUPT, "SERIES_LOSSY_HISTORY count " + cnt);
+                list = new ArrayList<>(cnt);
+                for (int i = 0; i < cnt; i++)
+                    list.add(readLossyRec());
+            }
+            endReply();
+            check(st);
+            return list;
+        });
+    }
+
+    /** Returns the conservative upper error bound for {@code series} over {@code [start, end)} ({@code SERIES_LOSSY_BOUND}). */
+    public LossyBound seriesLossyBound(long series, long start, long end) throws TsdbException {
+        checkId(series);
+        requireV17("seriesLossyBound");
+        return readWithReconnect(() -> {
+            request();
+            begin(Protocol.OP_SERIES_LOSSY_BOUND, 24);
+            out.putLong(series).putLong(start).putLong(end);
+            send();
+            int st = frame();
+            if (st == 0 && bodyLen != 24)
+                throw lost(Status.ERR_CORRUPT, "SERIES_LOSSY_BOUND reply");
+            LossyBound b = null;
+            if (st == 0) {
+                double ma = in.getDouble();
+                double mr = in.getDouble();
+                int fl = in.getInt();
+                in.getInt();
+                b = new LossyBound(ma, mr, fl);
+            }
+            endReply();
+            check(st);
+            return b;
+        });
     }
 
     /**
@@ -3933,12 +4213,26 @@ public final class TsdbClient implements AutoCloseable {
         begin(Protocol.OP_LAST_STATS, 0);
         send();
         int st = frame();
-        if (st == 0 && bodyLen != Protocol.STATS_REPLY)
+        if (st == 0 && bodyLen != Protocol.STATS_REPLY && bodyLen != Protocol.STATS_REPLY_V17)
             throw lost(Status.ERR_CORRUPT, "LAST_STATS reply of " + bodyLen + " bytes");
-        QueryStats q = st == 0
-                ? new QueryStats(in.getDouble(), in.getLong(), in.getLong(), in.getLong(), in.getLong(), in.getLong(),
-                        in.getLong(), in.getLong(), in.getLong(), in.getLong(), in.getLong())
-                : null;
+        QueryStats q = null;
+        if (st == 0) {
+            double elapsedS = in.getDouble();
+            long rows = in.getLong(), rowsDecoded = in.getLong(), rowsFromStats = in.getLong(),
+                    memtableRows = in.getLong(), bytes = in.getLong(), bytesRead = in.getLong(),
+                    parts = in.getLong(), granules = in.getLong(), granulesFromStats = in.getLong(),
+                    resultRows = in.getLong();
+            double maxAbs = 0.0, maxRel = 0.0;
+            int lossyFlags = 0;
+            if (bodyLen == Protocol.STATS_REPLY_V17) {
+                maxAbs = in.getDouble();
+                maxRel = in.getDouble();
+                lossyFlags = in.getInt();
+                in.getInt();
+            }
+            q = new QueryStats(elapsedS, rows, rowsDecoded, rowsFromStats, memtableRows, bytes, bytesRead,
+                    parts, granules, granulesFromStats, resultRows, maxAbs, maxRel, lossyFlags);
+        }
         endReply();
         check(st);
         return q;

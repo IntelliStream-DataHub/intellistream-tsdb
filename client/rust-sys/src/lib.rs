@@ -856,7 +856,108 @@ pub const TSDB_TENANT_PARTIAL: u32 = 1;
 pub const TSDB_TENANT_VOLUME_SUM: u32 = 0xffff_ffff;
 pub const TSDB_SSTAT_REQ_RESIDENT: c_int = 1;
 
+pub type tsdb_lossy_mode = c_int;
+pub const TSDB_LOSSY_NONE: tsdb_lossy_mode = 0;
+pub const TSDB_LOSSY_STEP10: tsdb_lossy_mode = 1;
+pub const TSDB_LOSSY_STEP2: tsdb_lossy_mode = 2;
+pub const TSDB_LOSSY_MANTISSA: tsdb_lossy_mode = 3;
+pub const TSDB_LOSSY_BOUND: tsdb_lossy_mode = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct tsdb_lossy {
+    pub mode: tsdb_lossy_mode,
+    pub exp: i32,
+    pub band: f64,
+    pub from_ts: i64,
+}
+
+pub const TSDB_LOSSY_HISTORY_MAX: usize = 64;
+pub const TSDB_LOSSY_MULTI_MAX: usize = 65536;
+pub const TSDB_LOSSY_TS_NOW: i64 = i64::MIN;
+pub const TSDB_LOSSY_TS_ALL: i64 = i64::MIN;
+pub const TSDB_LOSSY_F_ABS: u32 = 1 << 0;
+pub const TSDB_LOSSY_F_REL: u32 = 1 << 1;
+pub const TSDB_WRITE_EXACT: u32 = 1 << 0;
+
 unsafe extern "C" {
+    pub fn tsdb_series_create_lossy(
+        db: *mut tsdb,
+        name: *const c_char,
+        type_: tsdb_type,
+        path: *const c_char,
+        flags: u32,
+        lossy: *const tsdb_lossy,
+        id: *mut tsdb_sid,
+    ) -> c_int;
+    pub fn tsdb_series_create_lossy_history(
+        db: *mut tsdb,
+        name: *const c_char,
+        type_: tsdb_type,
+        path: *const c_char,
+        flags: u32,
+        hist: *const tsdb_lossy,
+        n: usize,
+        id: *mut tsdb_sid,
+    ) -> c_int;
+    pub fn tsdb_series_set_lossy(
+        db: *mut tsdb,
+        id: tsdb_sid,
+        lossy: *const tsdb_lossy,
+        effective_from_ts: *mut i64,
+    ) -> c_int;
+    pub fn tsdb_series_set_lossy_multi(
+        db: *mut tsdb,
+        ids: *const tsdb_sid,
+        n: usize,
+        lossy: *const tsdb_lossy,
+        effective_from_ts: *mut i64,
+        done: *mut usize,
+    ) -> c_int;
+    pub fn tsdb_series_lossy(db: *mut tsdb, id: tsdb_sid, out: *mut tsdb_lossy) -> c_int;
+    pub fn tsdb_series_lossy_history(
+        db: *mut tsdb,
+        id: tsdb_sid,
+        out: *mut tsdb_lossy,
+        cap: usize,
+        count: *mut usize,
+    ) -> c_int;
+    pub fn tsdb_series_lossy_bound(
+        db: *mut tsdb,
+        id: tsdb_sid,
+        start: i64,
+        end: i64,
+        max_abs_error: *mut f64,
+        max_rel_error: *mut f64,
+        flags: *mut u32,
+    ) -> c_int;
+    pub fn tsdb_insert_values_ex(
+        db: *mut tsdb,
+        series: *const tsdb_sid,
+        ts: *const i64,
+        values: *const tsdb_values,
+        n: usize,
+        write_flags: u32,
+    ) -> c_int;
+    pub fn tsdb_insert_series_values_ex(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        ts: *const i64,
+        values: *const tsdb_values,
+        n: usize,
+        write_flags: u32,
+    ) -> c_int;
+    pub fn tsdb_replace_range_ex(
+        db: *mut tsdb,
+        series: tsdb_sid,
+        start: i64,
+        end: i64,
+        ts: *const i64,
+        values: *const tsdb_values,
+        n: usize,
+        write_flags: u32,
+    ) -> c_int;
+
     pub fn tsdb_series_stats(
         db: *mut tsdb,
         ids: *const tsdb_sid,

@@ -558,6 +558,19 @@ pub struct QueryStats {
     pub granules_from_stats: u64,
     /// Rows, or buckets, returned.
     pub result_rows: u64,
+    /// Upper bound on absolute error across any absolute-error lossy rows in the answer (0 if none).
+    pub max_abs_error: f64,
+    /// Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0 if none).
+    pub max_rel_error: f64,
+    /// Bitmask of [`LOSSY_F_ABS`] and [`LOSSY_F_REL`] (0 when every row in the answer is exact).
+    pub lossy_flags: u32,
+}
+
+impl QueryStats {
+    /// True if any lossy series contributed approximate values to the query answer.
+    pub const fn is_lossy(&self) -> bool {
+        self.lossy_flags != 0
+    }
 }
 
 /// How a multi-series bucket query ([`Client::query_buckets_multi`](crate::Client::query_buckets_multi),
@@ -632,4 +645,119 @@ pub struct SeriesListPage {
     pub series: Vec<SeriesInfo>,
     /// Cursor to pass to the next call; `0` when no more series remain.
     pub next_cursor: u64,
+}
+
+/// Maximum number of lossy history entries per series (`TSDB_LOSSY_HISTORY_MAX`).
+pub const LOSSY_HISTORY_MAX: usize = 64;
+/// Maximum number of series IDs in one `SERIES_LOSSY_SET_MULTI` frame (`TSDB_LOSSY_MULTI_MAX`).
+pub const LOSSY_MULTI_MAX: usize = 65_536;
+/// Sentinel timestamp for `set_lossy` meaning "effective from now (or past newest row if finer)".
+pub const LOSSY_TS_NOW: i64 = i64::MIN;
+/// Sentinel timestamp for `create_lossy_series` meaning "effective for all timestamps".
+pub const LOSSY_TS_ALL: i64 = i64::MIN;
+/// Lossy error-bound flag: range includes an absolute-error lossy mode (`STEP10`, `STEP2`, `BOUND`).
+pub const LOSSY_F_ABS: u32 = 1 << 0;
+/// Lossy error-bound flag: range includes a relative-error lossy mode (`MANTISSA`).
+pub const LOSSY_F_REL: u32 = 1 << 1;
+/// Write flag bypassing lossy rounding on insert/replace (`TSDB_WRITE_EXACT`).
+pub const WRITE_EXACT: u32 = 1 << 0;
+
+/// Opt-in per-series error-bounded lossy compression mode (`tsdb_lossy_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum LossyMode {
+    /// Default: 100% exact lossless storage.
+    #[default]
+    None = 0,
+    /// Decimal step `10^-exp`, max absolute error `step / 2`.
+    Step10 = 1,
+    /// Binary step `2^-exp`, max absolute error `step / 2`.
+    Step2 = 2,
+    /// Keep `exp` stored mantissa bits, max relative error `2^-(exp + 1)`.
+    Mantissa = 3,
+    /// Arbitrary error bound `±band > 0` (adaptive quantization + integer-slope PLA).
+    Bound = 4,
+}
+
+impl LossyMode {
+    pub(crate) fn from_code(c: u8) -> Option<Self> {
+        match c {
+            0 => Some(Self::None),
+            1 => Some(Self::Step10),
+            2 => Some(Self::Step2),
+            3 => Some(Self::Mantissa),
+            4 => Some(Self::Bound),
+            _ => None,
+        }
+    }
+}
+
+/// Per-series opt-in lossy compression configuration (`tsdb_lossy`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LossyConfig {
+    /// Quantization mode (`LossyMode::None` for exact lossless).
+    pub mode: LossyMode,
+    /// Exponent for `Step10` / `Step2` / `Mantissa`; 0 for `None` and `Bound`.
+    pub exp: i32,
+    /// Absolute error bound `> 0` for `Bound`; 0.0 for all other modes.
+    pub band: f64,
+    /// Inclusive effective timestamp (`LOSSY_TS_ALL` / `LOSSY_TS_NOW` = `i64::MIN`).
+    pub from_ts: i64,
+}
+
+impl Default for LossyConfig {
+    fn default() -> Self {
+        Self::lossless()
+    }
+}
+
+impl LossyConfig {
+    /// Exact lossless configuration (`TSDB_LOSSY_NONE`).
+    pub const fn lossless() -> Self {
+        Self { mode: LossyMode::None, exp: 0, band: 0.0, from_ts: LOSSY_TS_ALL }
+    }
+
+    /// Decimal step `10^-exp` (e.g. `exp = 2` -> step 0.01, max error ±0.005).
+    pub const fn step10(exp: i32) -> Self {
+        Self { mode: LossyMode::Step10, exp, band: 0.0, from_ts: LOSSY_TS_ALL }
+    }
+
+    /// Binary step `2^-exp`.
+    pub const fn step2(exp: i32) -> Self {
+        Self { mode: LossyMode::Step2, exp, band: 0.0, from_ts: LOSSY_TS_ALL }
+    }
+
+    /// Mantissa truncation keeping `bits` stored mantissa bits.
+    pub const fn mantissa(bits: i32) -> Self {
+        Self { mode: LossyMode::Mantissa, exp: bits, band: 0.0, from_ts: LOSSY_TS_ALL }
+    }
+
+    /// Arbitrary absolute error bound `±band > 0` (Option B).
+    pub const fn bound(band: f64) -> Self {
+        Self { mode: LossyMode::Bound, exp: 0, band, from_ts: LOSSY_TS_ALL }
+    }
+
+    /// Sets the inclusive `from_ts` timestamp for setting changes or history entries.
+    pub const fn from_ts(mut self, ts: i64) -> Self {
+        self.from_ts = ts;
+        self
+    }
+}
+
+/// Conservative error bound over a query range (`tsdb_series_lossy_bound`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LossyBound {
+    /// Conservative upper bound on absolute error across the range (0.0 if none).
+    pub max_abs_error: f64,
+    /// Conservative upper bound on relative error across the range (0.0 if none).
+    pub max_rel_error: f64,
+    /// Bitmask of [`LOSSY_F_ABS`] and [`LOSSY_F_REL`] (0 when exact).
+    pub flags: u32,
+}
+
+impl LossyBound {
+    /// True if any lossy setting applies to the range.
+    pub const fn is_lossy(&self) -> bool {
+        self.flags != 0
+    }
 }

@@ -945,3 +945,25 @@ fn key<T: std::fmt::Debug>(r: Result<T, Error>) -> String {
         Err(e) => format!("error {:?}", e.status()),
     }
 }
+
+#[test]
+fn opt_in_lossy_compression_and_query_bounds() {
+    let dir = test_dir("tsdb-embedded-lossy");
+    let db = Db::open(&dir, &opts()).unwrap();
+    let exact = db.series_create("lossy.default", ValueType::Float64, None).unwrap();
+    assert_eq!(db.series_lossy(exact).unwrap().mode, tsdb_client::LossyMode::None);
+
+    let s = db.create_lossy_series("lossy.s1", ValueType::Float64, None, 0, &tsdb_client::LossyConfig::step10(1)).unwrap();
+    db.insert_series_values(s, &[T0], &[12.3456f64]).unwrap();
+    db.insert_series_values_ex(s, &[T0 + 1000], &[12.3456f64], tsdb_client::WRITE_EXACT).unwrap();
+    let b = db.query_agg(s, T0..T0 + 2000, 0).unwrap();
+    assert_eq!(b[0].count, 2);
+    let st = db.last_query_stats();
+    assert!(st.is_lossy() && st.lossy_flags == tsdb_client::LOSSY_F_ABS && (st.max_abs_error - 0.05).abs() < 1e-12);
+    let bnd = db.series_lossy_bound(s, T0..T0 + 2000).unwrap();
+    assert!(bnd.is_lossy() && (bnd.max_abs_error - 0.05).abs() < 1e-12);
+    let eff = db.set_lossy(s, &tsdb_client::LossyConfig::step10(0).from_ts(T0 + 5000)).unwrap();
+    assert_eq!(eff, T0 + 5000);
+    assert_eq!(db.series_lossy_history(s).unwrap().len(), 2);
+    done(db);
+}

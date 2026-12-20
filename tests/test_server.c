@@ -5092,6 +5092,106 @@ static void test_lossy_proto17(const char *base)
     CHECK(tsdb_wire_get_partial(body, n, NULL, 0, &pnv, &pnrows, &pbits, NULL, 0, &pne) == 0);
     CHECK(pnrows == 2 && pbits != NULL && (pbits[0] & 1u) == 0 && (pbits[0] & 2u) != 0);
 
+    /* Track L4b: exercise the C client APIs (tsdbc_series_create_lossy*, set_lossy*, get/history/bound,
+     * insert_series_values_ex + replace_range_ex with TSDB_WRITE_EXACT) and CLI --server commands. */
+    tsdb_lossy c_cfg = {.mode = TSDB_LOSSY_STEP10, .exp = 2, .from_ts = TSDB_LOSSY_TS_ALL}; /* ±0.005 */
+    tsdb_sid cs1 = 0, cs2 = 0;
+    OK(tsdbc_series_create_lossy(c, "cclient.lossy1", TSDB_FLOAT64, NULL, 0, &c_cfg, &cs1));
+    tsdb_lossy chist[2] = {
+        {.mode = TSDB_LOSSY_BOUND, .band = 0.02, .from_ts = TSDB_LOSSY_TS_ALL},
+        {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = T0 + 10000},
+    };
+    OK(tsdbc_series_create_lossy_history(c, "cclient.lossy2", TSDB_FLOAT64, NULL, 0, chist, 2, &cs2));
+    tsdb_lossy got_l = {0};
+    OK(tsdbc_series_lossy(c, cs1, &got_l));
+    CHECK(got_l.mode == TSDB_LOSSY_STEP10 && got_l.exp == 2);
+    tsdb_lossy got_h[4];
+    size_t got_hn = 0;
+    OK(tsdbc_series_lossy_history(c, cs2, got_h, 4, &got_hn));
+    CHECK(got_hn == 2 && got_h[0].mode == TSDB_LOSSY_BOUND && got_h[1].mode == TSDB_LOSSY_STEP10);
+    double cma = 0, cmr = 0;
+    uint32_t cfl = 0;
+    OK(tsdbc_series_lossy_bound(c, cs2, T0, T0 + 20000, &cma, &cmr, &cfl));
+    CHECK(cfl == TSDB_LOSSY_F_ABS && fabs(cma - 0.05) < 1e-12);
+    /* TSDB_WRITE_EXACT via tsdbc_insert_series_values_ex & tsdbc_replace_range_ex */
+    int64_t ts_ex1 = T0 + 15000;
+    double val_ex1 = 9.87654321;
+    tsdb_values cv_ex = {.type = TSDB_FLOAT64, .values = &val_ex1, .valid = NULL};
+    OK(tsdbc_insert_series_values_ex(c, cs1, &ts_ex1, &cv_ex, 1, TSDB_WRITE_EXACT));
+    tsdb_latest_result clr;
+    OK(tsdbc_latest(c, &cs1, 1, NULL, &clr));
+    CHECK(clr.status == 0 && clr.kind == TSDB_LATEST_VALUE && fabs(clr.v.f64 - val_ex1) < 1e-12);
+    double val_ex2 = 5.43219876;
+    cv_ex.values = &val_ex2;
+    OK(tsdbc_replace_range_ex(c, cs1, T0 + 14000, T0 + 16000, &ts_ex1, &cv_ex, 1, TSDB_WRITE_EXACT));
+    OK(tsdbc_latest(c, &cs1, 1, NULL, &clr));
+    CHECK(clr.status == 0 && clr.kind == TSDB_LATEST_VALUE && fabs(clr.v.f64 - val_ex2) < 1e-12);
+    /* W14 duplicate rejection + multi-set */
+    tsdb_sid dup_ids[2] = {cs1, cs1};
+    size_t mdone = 99;
+    tsdb_lossy cm_cfg = {.mode = TSDB_LOSSY_STEP10, .exp = 0, .from_ts = T0 + 20000};
+    CHECK(tsdbc_series_set_lossy_multi(c, dup_ids, 2, &cm_cfg, NULL, &mdone) == TSDB_ERR_INVALID && mdone == 0);
+    tsdb_sid ok_ids[2] = {cs1, cs2};
+    int64_t meffs[2] = {0, 0};
+    OK(tsdbc_series_set_lossy_multi(c, ok_ids, 2, &cm_cfg, meffs, &mdone));
+    CHECK(mdone == 2 && meffs[0] == T0 + 20000 && meffs[1] == T0 + 20000);
+    /* W14 partial via C client */
+    tsdb_sid part_ids[2] = {cs1, s_v2_missing};
+    tsdb_lossy cm_cfg2 = {.mode = TSDB_LOSSY_STEP10, .exp = -1, .from_ts = T0 + 25000};
+    CHECK(tsdbc_series_set_lossy_multi(c, part_ids, 2, &cm_cfg2, NULL, &mdone) == TSDB_ERR_PARTIAL && mdone == 1);
+
+    /* CLI --server: locate CLI via TSDB_CLI or beside TSDBD (works in build/, build-tsan/, and dist tarball). */
+    char cli_bin[1024];
+    const char *env_cli = getenv("TSDB_CLI");
+    if (env_cli && env_cli[0]) {
+        snprintf(cli_bin, sizeof cli_bin, "%s", env_cli);
+    } else {
+        const char *dbin = getenv("TSDBD") ? getenv("TSDBD") : "./build/tsdbd";
+        const char *slash = strrchr(dbin, '/');
+        if (slash)
+            snprintf(cli_bin, sizeof cli_bin, "%.*s/tsdb", (int)(slash - dbin), dbin);
+        else
+            snprintf(cli_bin, sizeof cli_bin, "tsdb");
+    }
+    char cli_cmd[8192];
+    snprintf(cli_cmd, sizeof cli_cmd,
+             "'%s' create cli.srv.l --type float64 --lossy step10:1 --server 127.0.0.1:%d >/dev/null && "
+             "'%s' lossy cli.srv.l --server 127.0.0.1:%d | grep -q 'step10:1' && "
+             "'%s' latest p17.bound --server 127.0.0.1:%d 2>&1 | grep -q '(lossy)' && "
+             "'%s' query p17.bound 0 9999999999999 raw --server 127.0.0.1:%d 2>&1 | grep -q '(lossy)'",
+             cli_bin, port, cli_bin, port, cli_bin, port, cli_bin, port);
+    CHECK(system(cli_cmd) == 0);
+
+    /* MUST-FIX 1 regression: remote `tsdb query ... raw --server` on a TSDB_STATE series with a long state name
+     * (>15 bytes) must not call tsdbc_state_name() inside the streaming callback (small AND >16384 rows). */
+    tsdb_sid st_sid = 0;
+    OK(tsdbc_series_create(c, "cli.srv.state", TSDB_STATE, NULL, &st_sid));
+    const char *long_state = "LONG_RUNNING_STATE_NAME_OVER_15_CHARS";
+    uint32_t st_code = 0;
+    OK(tsdbc_state(c, st_sid, long_state, &st_code));
+    enum { NST_SMALL = 5, NST_BIG = 17000 };
+    int64_t *st_ts = malloc(NST_BIG * sizeof *st_ts);
+    uint32_t *st_vals = malloc(NST_BIG * sizeof *st_vals);
+    CHECK(st_ts && st_vals);
+    for (int i = 0; i < NST_BIG; i++) {
+        st_ts[i] = T0 + (int64_t)i * 1000;
+        st_vals[i] = st_code;
+    }
+    tsdb_values st_col = {.type = TSDB_STATE, .values = st_vals, .valid = NULL};
+    OK(tsdbc_insert_series_values(c, st_sid, st_ts, &st_col, NST_SMALL));
+    snprintf(cli_cmd, sizeof cli_cmd,
+             "test \"$('%s' query cli.srv.state 0 9999999999999 raw --server 127.0.0.1:%d 2>/dev/null | grep -c '%s')\" -eq %d",
+             cli_bin, port, long_state, NST_SMALL);
+    CHECK(system(cli_cmd) == 0);
+    OK(tsdbc_insert_series_values(c, st_sid, st_ts + NST_SMALL, &(tsdb_values){TSDB_STATE, st_vals + NST_SMALL, NULL},
+                                  NST_BIG - NST_SMALL));
+    snprintf(cli_cmd, sizeof cli_cmd,
+             "test \"$('%s' query cli.srv.state 0 9999999999999 raw --server 127.0.0.1:%d 2>/dev/null | grep -c '%s')\" -eq %d",
+             cli_bin, port, long_state, NST_BIG);
+    CHECK(system(cli_cmd) == 0);
+    free(st_ts);
+    free(st_vals);
+
     close(fd);
     tsdbc_close(c);
     stop_server(srv);

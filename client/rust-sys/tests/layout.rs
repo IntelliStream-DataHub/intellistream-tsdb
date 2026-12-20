@@ -54,11 +54,13 @@ fn structs_match_the_c_header() {
         tsdb_hot { id, estimate, error }
         tsdb_latest_stats { table, searched, floor_reads, fills_stored, fills_refused, unknown, table_bytes, capped,
             enabled }
+        tsdb_lossy { mode, exp, band, from_ts }
     };
     rust.push(("tsdb_type", "sizeof", size_of::<tsdb_type>()));
     rust.push(("tsdb_order", "sizeof", size_of::<tsdb_order>()));
     rust.push(("tsdb_unit", "sizeof", size_of::<tsdb_unit>()));
     rust.push(("tsdb_twa_method", "sizeof", size_of::<tsdb_twa_method>()));
+    rust.push(("tsdb_lossy_mode", "sizeof", size_of::<tsdb_lossy_mode>()));
     let c = unsafe {
         let mut n = 0;
         let p = layout::tsdb_sys_layout(&mut n);

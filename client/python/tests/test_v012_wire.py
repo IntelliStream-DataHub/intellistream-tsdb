@@ -38,7 +38,7 @@ def _spawn_fake(handler):
 
 
 def test_constants():
-    assert tsdb_client.PROTOCOL_VERSION == 16
+    assert tsdb_client.PROTOCOL_VERSION == 17
     assert tsdb_client.SERIES_UNIQUE_TS == 1
     assert tsdb_client.VALUE_TYPES == ["float32", "float64", "int64", "bool", "state", "counter"]
 
@@ -72,7 +72,7 @@ def test_series_create_flags_and_list_wire():
     th.join(5)
 
     assert seen[0][0] == 1 and len(seen[0][1]) == 20
-    assert seen[0][1][:4] == struct.pack("<I", 16) and seen[0][1][4:] != bytes(16)
+    assert seen[0][1][:4] == struct.pack("<I", tsdb_client.PROTOCOL_VERSION) and seen[0][1][4:] != bytes(16)
     assert seen[1][0] == 12 and seen[1][1][:2] == bytes([1, 0])
     assert seen[2][0] == 12 and seen[2][1][:2] == bytes([2, 1])
     assert seen[3][0] == 12 and seen[3][1][:2] == bytes([5, 0])

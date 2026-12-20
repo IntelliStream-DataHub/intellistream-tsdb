@@ -32,7 +32,13 @@ use tsdb_client::__private::{
     Bitmap, Bucket, Column, ColumnRef, Error, Group, Order, Points, QueryOpts, QueryStats, Result, Rows, SpreadBucket,
     Stats, Status, TwaBucket, TwaMethod, TwaOpts, Value, ValueType, Values, ValuesRef, bounds,
 };
-use tsdb_client::SeriesId;
+use tsdb_client::{LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LossyBound, LossyConfig, LossyMode, SeriesId};
+
+pub use tsdb_client::{
+    LOSSY_F_ABS as TSDB_LOSSY_F_ABS, LOSSY_F_REL as TSDB_LOSSY_F_REL, LOSSY_TS_ALL as TSDB_LOSSY_TS_ALL,
+    LOSSY_TS_NOW as TSDB_LOSSY_TS_NOW, LossyBound as EmbeddedLossyBound, LossyConfig as EmbeddedLossyConfig,
+    LossyMode as EmbeddedLossyMode, WRITE_EXACT as TSDB_WRITE_EXACT,
+};
 
 mod batch;
 mod database;
@@ -784,6 +790,211 @@ impl Db {
         self.series_create_ex(name, ty, path, tsdb_client::SERIES_UNIQUE_TS)
     }
 
+    fn lossy_to_sys(l: &LossyConfig) -> sys::tsdb_lossy {
+        sys::tsdb_lossy { mode: l.mode as sys::tsdb_lossy_mode, exp: l.exp, band: l.band, from_ts: l.from_ts }
+    }
+
+    fn lossy_from_sys(l: &sys::tsdb_lossy) -> LossyConfig {
+        let mode = match l.mode {
+            sys::TSDB_LOSSY_STEP10 => LossyMode::Step10,
+            sys::TSDB_LOSSY_STEP2 => LossyMode::Step2,
+            sys::TSDB_LOSSY_MANTISSA => LossyMode::Mantissa,
+            sys::TSDB_LOSSY_BOUND => LossyMode::Bound,
+            _ => LossyMode::None,
+        };
+        LossyConfig { mode, exp: l.exp, band: l.band, from_ts: l.from_ts }
+    }
+
+    /// Creates a series with opt-in error-bounded lossy compression (`tsdb_series_create_lossy`).
+    /// Standard series creation methods remain 100% lossless (`LossyMode::None`).
+    pub fn create_lossy_series(
+        &self,
+        name: &str,
+        ty: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        lossy: &LossyConfig,
+    ) -> Result<SeriesId> {
+        let name = c_string("series name", name)?;
+        let path = path.map(|p| c_string("volume path", p)).transpose()?;
+        let cl = Self::lossy_to_sys(lossy);
+        let mut id = 0;
+        check(unsafe {
+            sys::tsdb_series_create_lossy(
+                self.p(),
+                name.as_ptr(),
+                ty.code() as c_int,
+                path.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+                flags,
+                &cl,
+                &mut id,
+            )
+        })?;
+        Ok(id)
+    }
+
+    /// Creates a series atomically with a full timestamp-ordered lossy history (`tsdb_series_create_lossy_history`).
+    pub fn create_lossy_series_history(
+        &self,
+        name: &str,
+        ty: ValueType,
+        path: Option<&str>,
+        flags: u32,
+        hist: &[LossyConfig],
+    ) -> Result<SeriesId> {
+        if hist.is_empty() || hist.len() > LOSSY_HISTORY_MAX {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let name = c_string("series name", name)?;
+        let path = path.map(|p| c_string("volume path", p)).transpose()?;
+        let ch: Vec<sys::tsdb_lossy> = hist.iter().map(Self::lossy_to_sys).collect();
+        let mut id = 0;
+        check(unsafe {
+            sys::tsdb_series_create_lossy_history(
+                self.p(),
+                name.as_ptr(),
+                ty.code() as c_int,
+                path.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+                flags,
+                ch.as_ptr(),
+                ch.len(),
+                &mut id,
+            )
+        })?;
+        Ok(id)
+    }
+
+    /// Changes an existing float series' lossy setting (`tsdb_series_set_lossy`), returning durable `effective_from_ts`.
+    pub fn set_lossy(&self, series: SeriesId, lossy: &LossyConfig) -> Result<i64> {
+        let cl = Self::lossy_to_sys(lossy);
+        let mut eff = 0i64;
+        check(unsafe { sys::tsdb_series_set_lossy(self.p(), series, &cl, &mut eff) })?;
+        Ok(eff)
+    }
+
+    /// Changes the lossy setting of `series` in list order (`tsdb_series_set_lossy_multi`), returning effective timestamps.
+    pub fn set_lossy_multi(&self, series: &[SeriesId], lossy: &LossyConfig) -> Result<Vec<i64>> {
+        if series.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cl = Self::lossy_to_sys(lossy);
+        let mut out = vec![0i64; series.len()];
+        let mut done = 0usize;
+        if series.len() <= LOSSY_MULTI_MAX {
+            check(unsafe {
+                sys::tsdb_series_set_lossy_multi(
+                    self.p(),
+                    series.as_ptr(),
+                    series.len(),
+                    &cl,
+                    out.as_mut_ptr(),
+                    &mut done,
+                )
+            })?;
+            return Ok(out);
+        }
+        let mut sorted = series.to_vec();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::Server(Status::Invalid));
+        }
+        let mut total_done = 0usize;
+        for (off, chunk) in series.chunks(LOSSY_MULTI_MAX).enumerate() {
+            let start = off * LOSSY_MULTI_MAX;
+            let mut cdone = 0usize;
+            let rc = unsafe {
+                sys::tsdb_series_set_lossy_multi(
+                    self.p(),
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    &cl,
+                    out[start..].as_mut_ptr(),
+                    &mut cdone,
+                )
+            };
+            total_done += cdone;
+            if rc != 0 {
+                if total_done > 0 && rc != sys::TSDB_ERR_IO {
+                    return Err(Error::Server(Status::Partial));
+                }
+                return check(rc).map(|()| out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Active (newest) lossy setting of `series` (`tsdb_series_lossy`).
+    pub fn series_lossy(&self, series: SeriesId) -> Result<LossyConfig> {
+        let mut out = sys::tsdb_lossy::default();
+        check(unsafe { sys::tsdb_series_lossy(self.p(), series, &mut out) })?;
+        Ok(Self::lossy_from_sys(&out))
+    }
+
+    /// Full timestamp-ordered lossy setting history of `series` (`tsdb_series_lossy_history`).
+    pub fn series_lossy_history(&self, series: SeriesId) -> Result<Vec<LossyConfig>> {
+        let mut buf = [sys::tsdb_lossy::default(); LOSSY_HISTORY_MAX];
+        let mut cnt = 0usize;
+        check(unsafe { sys::tsdb_series_lossy_history(self.p(), series, buf.as_mut_ptr(), buf.len(), &mut cnt) })?;
+        let n = cnt.min(buf.len());
+        Ok(buf[..n].iter().map(Self::lossy_from_sys).collect())
+    }
+
+    /// Conservative upper error bound for `series` over `range` (`tsdb_series_lossy_bound`).
+    pub fn series_lossy_bound(&self, series: SeriesId, range: impl RangeBounds<i64>) -> Result<LossyBound> {
+        let (start, end) = bounds(&range);
+        let mut ma = 0.0f64;
+        let mut mr = 0.0f64;
+        let mut fl = 0u32;
+        check(unsafe { sys::tsdb_series_lossy_bound(self.p(), series, start, end, &mut ma, &mut mr, &mut fl) })?;
+        Ok(LossyBound { max_abs_error: ma, max_rel_error: mr, flags: fl })
+    }
+
+    /// Inserts typed values into one series with explicit write flags (`0` or [`TSDB_WRITE_EXACT`]).
+    pub fn insert_series_values_ex<'a>(
+        &self,
+        series: SeriesId,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        write_flags: u32,
+    ) -> Result<()> {
+        let col = values.into();
+        let c = c_values(&col, ts)?;
+        check(unsafe { sys::tsdb_insert_series_values_ex(self.p(), series, ts.as_ptr(), &c, ts.len(), write_flags) })
+    }
+
+    /// Inserts typed values into many series with explicit write flags (`0` or [`TSDB_WRITE_EXACT`]).
+    pub fn insert_values_ex<'a>(
+        &self,
+        series: &[SeriesId],
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        write_flags: u32,
+    ) -> Result<()> {
+        if series.len() != ts.len() {
+            return Err(Error::InvalidArgument(format!("{} series ids for {} timestamps", series.len(), ts.len())));
+        }
+        let col = values.into();
+        let c = c_values(&col, ts)?;
+        check(unsafe { sys::tsdb_insert_values_ex(self.p(), series.as_ptr(), ts.as_ptr(), &c, ts.len(), write_flags) })
+    }
+
+    /// Replaces `[start, end)` with explicit write flags (`0` or [`TSDB_WRITE_EXACT`]).
+    pub fn replace_range_ex<'a>(
+        &self,
+        series: SeriesId,
+        range: impl RangeBounds<i64>,
+        ts: &[i64],
+        values: impl Into<ColumnRef<'a>>,
+        write_flags: u32,
+    ) -> Result<()> {
+        let (start, end) = bounds(&range);
+        let col = values.into();
+        let c = c_values(&col, ts)?;
+        check(unsafe {
+            sys::tsdb_replace_range_ex(self.p(), series, start, end, ts.as_ptr(), &c, ts.len(), write_flags)
+        })
+    }
+
     /// The value type of series `id`; [`Status::NotFound`] if there is none.
     pub fn series_type(&self, id: SeriesId) -> Result<ValueType> {
         let mut ty = 0;
@@ -1454,6 +1665,9 @@ impl Db {
             granules: s.granules,
             granules_from_stats: s.granules_from_stats,
             result_rows: s.result_rows,
+            max_abs_error: s.max_abs_error,
+            max_rel_error: s.max_rel_error,
+            lossy_flags: s.lossy_flags,
         }
     }
 

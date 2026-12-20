@@ -719,6 +719,9 @@ pub struct QueryStats {
     granules: u64,
     granules_from_stats: u64,
     result_rows: u64,
+    max_abs_error: f64,
+    max_rel_error: f64,
+    lossy_flags: u32,
 }
 
 #[pymethods]
@@ -789,10 +792,35 @@ impl QueryStats {
         self.result_rows
     }
 
+    /// Upper bound on absolute error across any absolute-error lossy rows in the answer (0.0 if none).
+    #[getter]
+    fn max_abs_error(&self) -> f64 {
+        self.max_abs_error
+    }
+
+    /// Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0.0 if none).
+    #[getter]
+    fn max_rel_error(&self) -> f64 {
+        self.max_rel_error
+    }
+
+    /// Bitmask of LOSSY_F_ABS and LOSSY_F_REL (0 when every row in the answer is exact).
+    #[getter]
+    fn lossy_flags(&self) -> u32 {
+        self.lossy_flags
+    }
+
+    /// True if any lossy series contributed approximate values to the query answer.
+    #[getter]
+    fn is_lossy(&self) -> bool {
+        self.lossy_flags != 0
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "QueryStats(elapsed_s={:?}, rows={}, rows_decoded={}, rows_from_stats={}, memtable_rows={}, bytes={}, \
-             bytes_read={}, parts={}, granules={}, granules_from_stats={}, result_rows={})",
+             bytes_read={}, parts={}, granules={}, granules_from_stats={}, result_rows={}, max_abs_error={:?}, \
+             max_rel_error={:?}, lossy_flags={})",
             self.elapsed_s,
             self.rows,
             self.rows_decoded,
@@ -803,7 +831,10 @@ impl QueryStats {
             self.parts,
             self.granules,
             self.granules_from_stats,
-            self.result_rows
+            self.result_rows,
+            self.max_abs_error,
+            self.max_rel_error,
+            self.lossy_flags
         )
     }
 }
@@ -822,7 +853,170 @@ impl From<tc::QueryStats> for QueryStats {
             granules: s.granules,
             granules_from_stats: s.granules_from_stats,
             result_rows: s.result_rows,
+            max_abs_error: s.max_abs_error,
+            max_rel_error: s.max_rel_error,
+            lossy_flags: s.lossy_flags,
         }
+    }
+}
+
+/// Opt-in per-series error-bounded lossy compression configuration.
+#[cfg_attr(not(feature = "embedded"), pyclass(frozen, skip_from_py_object, module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(frozen, skip_from_py_object, module = "tsdb_embedded"))]
+#[derive(Clone, Copy)]
+pub struct LossyConfig {
+    pub inner: tc::LossyConfig,
+}
+
+fn parse_lossy_mode(s: &str) -> PyResult<tc::LossyMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "none" | "lossless" => Ok(tc::LossyMode::None),
+        "step10" => Ok(tc::LossyMode::Step10),
+        "step2" => Ok(tc::LossyMode::Step2),
+        "mantissa" => Ok(tc::LossyMode::Mantissa),
+        "bound" => Ok(tc::LossyMode::Bound),
+        _ => Err(PyValueError::new_err(format!("unknown lossy mode {s:?}"))),
+    }
+}
+
+fn lossy_mode_str(m: tc::LossyMode) -> &'static str {
+    match m {
+        tc::LossyMode::None => "none",
+        tc::LossyMode::Step10 => "step10",
+        tc::LossyMode::Step2 => "step2",
+        tc::LossyMode::Mantissa => "mantissa",
+        tc::LossyMode::Bound => "bound",
+    }
+}
+
+#[pymethods]
+impl LossyConfig {
+    #[new]
+    #[pyo3(signature = (mode="none", exp=0, band=0.0, from_ts=tc::LOSSY_TS_ALL))]
+    fn new(mode: &str, exp: i32, band: f64, from_ts: i64) -> PyResult<Self> {
+        Ok(Self { inner: tc::LossyConfig { mode: parse_lossy_mode(mode)?, exp, band, from_ts } })
+    }
+
+    /// Creates an exact lossless configuration (mode="none").
+    #[staticmethod]
+    #[pyo3(signature = (from_ts=tc::LOSSY_TS_ALL))]
+    fn lossless(from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::lossless().from_ts(from_ts) }
+    }
+
+    /// Creates a decimal step configuration (step = 10^-exp, max error = step/2).
+    #[staticmethod]
+    #[pyo3(signature = (exp, from_ts=tc::LOSSY_TS_ALL))]
+    fn step10(exp: i32, from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::step10(exp).from_ts(from_ts) }
+    }
+
+    /// Creates a binary step configuration (step = 2^-exp, max error = step/2).
+    #[staticmethod]
+    #[pyo3(signature = (exp, from_ts=tc::LOSSY_TS_ALL))]
+    fn step2(exp: i32, from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::step2(exp).from_ts(from_ts) }
+    }
+
+    /// Creates a mantissa truncation configuration keeping `bits` stored mantissa bits.
+    #[staticmethod]
+    #[pyo3(signature = (bits, from_ts=tc::LOSSY_TS_ALL))]
+    fn mantissa(bits: i32, from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::mantissa(bits).from_ts(from_ts) }
+    }
+
+    /// Creates an arbitrary error-bound configuration (±band > 0, Option B).
+    #[staticmethod]
+    #[pyo3(signature = (band, from_ts=tc::LOSSY_TS_ALL))]
+    fn bound(band: f64, from_ts: i64) -> Self {
+        Self { inner: tc::LossyConfig::bound(band).from_ts(from_ts) }
+    }
+
+    /// Quantization mode name ("none", "step10", "step2", "mantissa", or "bound").
+    #[getter]
+    fn mode(&self) -> &'static str {
+        lossy_mode_str(self.inner.mode)
+    }
+
+    /// Mode exponent (0 for "none" and "bound").
+    #[getter]
+    fn exp(&self) -> i32 {
+        self.inner.exp
+    }
+
+    /// Absolute error bound > 0 for "bound" mode (0.0 for all other modes).
+    #[getter]
+    fn band(&self) -> f64 {
+        self.inner.band
+    }
+
+    /// Inclusive effective timestamp (LOSSY_TS_ALL / LOSSY_TS_NOW for sentinel).
+    #[getter]
+    fn from_ts(&self) -> i64 {
+        self.inner.from_ts
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LossyConfig(mode={:?}, exp={}, band={:?}, from_ts={})",
+            self.mode(),
+            self.inner.exp,
+            self.inner.band,
+            self.inner.from_ts
+        )
+    }
+}
+
+impl From<tc::LossyConfig> for LossyConfig {
+    fn from(inner: tc::LossyConfig) -> Self {
+        Self { inner }
+    }
+}
+
+/// Conservative upper error bound over a query range.
+#[cfg_attr(not(feature = "embedded"), pyclass(frozen, module = "tsdb_client"))]
+#[cfg_attr(feature = "embedded", pyclass(frozen, module = "tsdb_embedded"))]
+pub struct LossyBound {
+    inner: tc::LossyBound,
+}
+
+#[pymethods]
+impl LossyBound {
+    /// Conservative upper bound on absolute error across the range (0.0 if none).
+    #[getter]
+    fn max_abs_error(&self) -> f64 {
+        self.inner.max_abs_error
+    }
+
+    /// Conservative upper bound on relative error across the range (0.0 if none).
+    #[getter]
+    fn max_rel_error(&self) -> f64 {
+        self.inner.max_rel_error
+    }
+
+    /// Bitmask of LOSSY_F_ABS and LOSSY_F_REL (0 when exact).
+    #[getter]
+    fn flags(&self) -> u32 {
+        self.inner.flags
+    }
+
+    /// True if any lossy setting applies to the range.
+    #[getter]
+    fn is_lossy(&self) -> bool {
+        self.inner.is_lossy()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LossyBound(max_abs_error={:?}, max_rel_error={:?}, flags={})",
+            self.inner.max_abs_error, self.inner.max_rel_error, self.inner.flags
+        )
+    }
+}
+
+impl From<tc::LossyBound> for LossyBound {
+    fn from(inner: tc::LossyBound) -> Self {
+        Self { inner }
     }
 }
 
@@ -960,5 +1154,12 @@ pub fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     seq.call_method1("register", (m.getattr("TwaBuckets")?,))?;
     m.add_class::<Stats>()?;
     m.add_class::<QueryStats>()?;
+    m.add_class::<LossyConfig>()?;
+    m.add_class::<LossyBound>()?;
+    m.add("LOSSY_F_ABS", tc::LOSSY_F_ABS)?;
+    m.add("LOSSY_F_REL", tc::LOSSY_F_REL)?;
+    m.add("LOSSY_TS_NOW", tc::LOSSY_TS_NOW)?;
+    m.add("LOSSY_TS_ALL", tc::LOSSY_TS_ALL)?;
+    m.add("WRITE_EXACT", tc::WRITE_EXACT)?;
     Ok(())
 }

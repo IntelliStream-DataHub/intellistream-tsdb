@@ -16,8 +16,23 @@ package ai.intellistream.tsdb;
  * @param granules their granules in the range
  * @param granulesFromStats granules answered from their index entry
  * @param resultRows rows, or buckets, returned
+ * @param maxAbsError upper bound on absolute error across any absolute-error lossy rows in the answer (0.0 if none)
+ * @param maxRelError upper bound on relative error across any relative-error lossy rows in the answer (0.0 if none)
+ * @param lossyFlags bitmask of {@link LossyConfig#F_ABS} and {@link LossyConfig#F_REL} (0 when exact)
  */
 public record QueryStats(double elapsedS, long rows, long rowsDecoded, long rowsFromStats, long memtableRows,
                          long bytes, long bytesRead, long parts, long granules, long granulesFromStats,
-                         long resultRows) {
+                         long resultRows, double maxAbsError, double maxRelError, int lossyFlags) {
+    /** Convenience constructor for exact (lossless) query statistics. */
+    public QueryStats(double elapsedS, long rows, long rowsDecoded, long rowsFromStats, long memtableRows,
+                      long bytes, long bytesRead, long parts, long granules, long granulesFromStats,
+                      long resultRows) {
+        this(elapsedS, rows, rowsDecoded, rowsFromStats, memtableRows, bytes, bytesRead, parts, granules,
+                granulesFromStats, resultRows, 0.0, 0.0, 0);
+    }
+
+    /** True if any lossy series contributed approximate values to the query answer. */
+    public boolean isLossy() {
+        return lossyFlags != 0;
+    }
 }

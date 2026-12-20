@@ -122,8 +122,9 @@ pub use stats::{
 };
 pub use tls::{ReconnectOptions, TlsOptions};
 pub use types::{
-    Bucket, Buckets, Group, MultiOpts, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS, SeriesInfo,
-    SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaMethod, TwaOpts, Unit,
+    Bucket, Buckets, Group, LOSSY_F_ABS, LOSSY_F_REL, LOSSY_HISTORY_MAX, LOSSY_MULTI_MAX, LOSSY_TS_ALL, LOSSY_TS_NOW,
+    LossyBound, LossyConfig, LossyMode, MultiOpts, Order, Points, QueryOpts, QueryStats, Rows, SERIES_UNIQUE_TS,
+    SeriesInfo, SeriesListPage, SpreadBucket, Stats, TwaBucket, TwaMethod, TwaOpts, Unit, WRITE_EXACT,
 };
 /// A series id: 64 bits, handed out by the database, valid for its life. Ids are not dense.
 pub type SeriesId = u64;

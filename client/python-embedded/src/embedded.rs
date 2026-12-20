@@ -28,9 +28,9 @@ use tsdb_client_python_common::arrays::{
 };
 
 use tsdb_client_python_common::{
-    Buckets, QueryStats, Stats, TwaBuckets, buckets, closed, column_to_py, f32_column, group, latest, multi, stats,
-    numpy_module, opts, points_to_py, py_column, range, rows_to_py, series_column, to_pyerr, ts_column, ts_to_py,
-    twa_opts, value_type, values_column,
+    Buckets, LossyBound, LossyConfig, QueryStats, Stats, TwaBuckets, buckets, closed, column_to_py, f32_column, group,
+    latest, multi, numpy_module, opts, points_to_py, py_column, range, rows_to_py, series_column, stats, to_pyerr,
+    ts_column, ts_to_py, twa_opts, value_type, values_column,
 };
 
 fn value_codec(name: &str) -> PyResult<te::ValueCodec> {
@@ -922,6 +922,111 @@ impl Db {
     /// Returns the persistent default retention limit in ms, 0 for none.
     fn retention_default(&self, py: Python<'_>) -> PyResult<i64> {
         self.with(py, |d| d.retention_default())
+    }
+
+    /// Creates a series with opt-in error-bounded lossy compression. Standard creation remains lossless.
+    #[pyo3(signature = (name, value_type, lossy, path=None, unique_ts=false))]
+    fn create_lossy_series(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        lossy: &LossyConfig,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let cfg = lossy.inner;
+        self.with(py, |d| d.create_lossy_series(name, ty, path, flags, &cfg))
+    }
+
+    /// Creates a series atomically with a full timestamp-ordered lossy history.
+    #[pyo3(signature = (name, value_type, history, path=None, unique_ts=false))]
+    fn create_lossy_series_history(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        history: Vec<PyRef<'_, LossyConfig>>,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let hist: Vec<tc::LossyConfig> = history.iter().map(|h| h.inner).collect();
+        self.with(py, |d| d.create_lossy_series_history(name, ty, path, flags, &hist))
+    }
+
+    /// Changes an existing float series' lossy setting. Returns durable effective_from_ts.
+    fn set_lossy(&self, py: Python<'_>, series: u64, lossy: &LossyConfig) -> PyResult<i64> {
+        let cfg = lossy.inner;
+        self.with(py, |d| d.set_lossy(series, &cfg))
+    }
+
+    /// Changes the lossy setting of multiple series in list order.
+    fn set_lossy_multi(&self, py: Python<'_>, series: Vec<u64>, lossy: &LossyConfig) -> PyResult<Vec<i64>> {
+        let cfg = lossy.inner;
+        self.with(py, |d| d.set_lossy_multi(&series, &cfg))
+    }
+
+    /// Returns the active (newest) lossy configuration of a series.
+    fn series_lossy(&self, py: Python<'_>, series: u64) -> PyResult<LossyConfig> {
+        self.with(py, |d| d.series_lossy(series)).map(LossyConfig::from)
+    }
+
+    /// Returns the full timestamp-ordered lossy setting history of a series.
+    fn series_lossy_history(&self, py: Python<'_>, series: u64) -> PyResult<Vec<LossyConfig>> {
+        self.with(py, |d| d.series_lossy_history(series))
+            .map(|v| v.into_iter().map(LossyConfig::from).collect())
+    }
+
+    /// Returns the conservative upper error bound for `series` over `[start, end)`.
+    fn series_lossy_bound(&self, py: Python<'_>, series: u64, start: i64, end: i64) -> PyResult<LossyBound> {
+        self.with(py, |d| d.series_lossy_bound(series, start..end))
+            .map(LossyBound::from)
+    }
+
+    /// Inserts typed values into one series bypassing lossy rounding (TSDB_WRITE_EXACT).
+    #[pyo3(signature = (series, ts, values, value_type=None))]
+    fn insert_series_exact(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(name) => self::value_type(name)?,
+            None => self.with(py, |d| d.series_type(series))?,
+        };
+        let col = values_column(values, ty)?;
+        self.with(py, |d| d.insert_series_values_ex(series, &ts.snap(), &col.snap(), tc::WRITE_EXACT))
+    }
+
+    /// Replaces `[start, end)` bypassing lossy rounding (TSDB_WRITE_EXACT).
+    #[pyo3(signature = (series, start, end, ts, values, value_type=None))]
+    fn replace_range_exact(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: i64,
+        end: i64,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(name) => self::value_type(name)?,
+            None => self.with(py, |d| d.series_type(series))?,
+        };
+        let col = values_column(values, ty)?;
+        self.with(py, |d| {
+            d.replace_range_ex(series, start..end, &ts.snap(), &col.snap(), tc::WRITE_EXACT)
+        })
     }
 
     /// Runs many raw float32 queries at once, in parallel on every CPU.

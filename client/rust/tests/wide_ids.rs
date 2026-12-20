@@ -99,7 +99,7 @@ fn a_server_older_than_16_is_refused_at_connect() {
         let (hello, seen) = h.join().unwrap();
         let hello = hello.expect("HELLO payload");
         assert_eq!(hello.len(), 20);
-        assert_eq!(&hello[..4], &16u32.to_le_bytes()); // the client said 16 + 16-byte session
+        assert_eq!(&hello[..4], &tsdb_client::PROTOCOL_VERSION.to_le_bytes()); // the client said PROTOCOL_VERSION + 16-byte session
         assert!(seen.is_empty(), "nothing but HELLO was sent");
     }
     // a newer server is fine: the client speaks what it knows

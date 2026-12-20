@@ -15,9 +15,10 @@ use ::tsdb_client as tc;
 use tc::{ColumnRef, ValueType};
 
 use crate::{
-    Buckets, TwaBuckets, buckets, closed, column_to_py, connect_options_full, group, numpy_module, opts,
-    parse_duration_ms, parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds, series_column,
-    to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type, values_column,
+    Buckets, LossyBound, LossyConfig, TwaBuckets, buckets, closed, column_to_py, connect_options_full, group,
+    numpy_module, opts, parse_duration_ms, parse_timestamp_ms, points_to_py, range, retry_budget, rows_to_py, seconds,
+    series_column, to_pyerr, topology_dict, ts_column, ts_to_py, twa_opts, validate_window_args, value_type,
+    values_column,
 };
 
 /// Thread-safe, cluster-aware smart-routing client with background topology refresh and automatic reconnect.
@@ -643,5 +644,114 @@ impl ClusterClient {
     /// Gets retention on `series`, routed directly to its volume leader.
     fn retention(&self, py: Python<'_>, series: u64) -> PyResult<i64> {
         self.with(py, |c| c.retention(series))
+    }
+
+    /// Creates a series with opt-in lossy compression, routed to `path`'s leader (protocol 17).
+    #[pyo3(signature = (name, value_type, lossy, path=None, unique_ts=false))]
+    fn create_lossy_series(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        lossy: &LossyConfig,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let cfg = lossy.inner;
+        let id = self.with(py, |c| c.create_lossy_series(name, ty, path, flags, &cfg))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ty);
+        Ok(id)
+    }
+
+    /// Creates a series atomically with a full timestamp-ordered lossy history, routed to `path`'s leader (protocol 17).
+    #[pyo3(signature = (name, value_type, history, path=None, unique_ts=false))]
+    fn create_lossy_series_history(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        value_type: &str,
+        history: Vec<PyRef<'_, LossyConfig>>,
+        path: Option<&str>,
+        unique_ts: bool,
+    ) -> PyResult<u64> {
+        let ty = self::value_type(value_type)?;
+        let flags = if unique_ts { tc::SERIES_UNIQUE_TS } else { 0 };
+        let hist: Vec<tc::LossyConfig> = history.iter().map(|h| h.inner).collect();
+        let id = self.with(py, |c| c.create_lossy_series_history(name, ty, path, flags, &hist))?;
+        self.types.write().unwrap_or_else(|e| e.into_inner()).insert(id, ty);
+        Ok(id)
+    }
+
+    /// Changes an existing float series' lossy setting, routed to its volume leader (protocol 17).
+    fn set_lossy(&self, py: Python<'_>, series: u64, lossy: &LossyConfig) -> PyResult<i64> {
+        let cfg = lossy.inner;
+        self.with(py, |c| c.set_lossy(series, &cfg))
+    }
+
+    /// Changes the lossy setting of multiple series across cluster volumes (protocol 17, W14).
+    fn set_lossy_multi(&self, py: Python<'_>, series: Vec<u64>, lossy: &LossyConfig) -> PyResult<Vec<i64>> {
+        let cfg = lossy.inner;
+        self.with(py, |c| c.set_lossy_multi(&series, &cfg))
+    }
+
+    /// Gets the active lossy configuration of `series` (protocol 17).
+    fn series_lossy(&self, py: Python<'_>, series: u64) -> PyResult<LossyConfig> {
+        self.with(py, |c| c.series_lossy(series)).map(LossyConfig::from)
+    }
+
+    /// Gets the full lossy setting history of `series` (protocol 17).
+    fn series_lossy_history(&self, py: Python<'_>, series: u64) -> PyResult<Vec<LossyConfig>> {
+        self.with(py, |c| c.series_lossy_history(series))
+            .map(|v| v.into_iter().map(LossyConfig::from).collect())
+    }
+
+    /// Gets the conservative error bound for `series` over `[start, end)` (protocol 17).
+    fn series_lossy_bound(&self, py: Python<'_>, series: u64, start: i64, end: i64) -> PyResult<LossyBound> {
+        self.with(py, |c| c.series_lossy_bound(series, start..end))
+            .map(LossyBound::from)
+    }
+
+    /// Inserts typed values into one series bypassing lossy rounding (TSDB_WRITE_EXACT, protocol 17).
+    #[pyo3(signature = (series, ts, values, value_type=None))]
+    fn insert_series_exact(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(name) => self::value_type(name)?,
+            None => self.cached_type(py, series)?,
+        };
+        let col = values_column(values, ty)?;
+        self.with(py, |c| c.insert_series_values_ex(series, &ts.snap(), &col.snap(), tc::WRITE_EXACT))
+    }
+
+    /// Replaces `[start, end)` bypassing lossy rounding (TSDB_WRITE_EXACT, protocol 17).
+    #[pyo3(signature = (series, start, end, ts, values, value_type=None))]
+    fn replace_range_exact(
+        &self,
+        py: Python<'_>,
+        series: u64,
+        start: i64,
+        end: i64,
+        ts: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+        value_type: Option<&str>,
+    ) -> PyResult<()> {
+        let ts = ts_column(ts)?;
+        let ty = match value_type {
+            Some(name) => self::value_type(name)?,
+            None => self.cached_type(py, series)?,
+        };
+        let col = values_column(values, ty)?;
+        self.with(py, |c| {
+            c.replace_range_ex(series, start..end, &ts.snap(), &col.snap(), tc::WRITE_EXACT)
+        })
     }
 }

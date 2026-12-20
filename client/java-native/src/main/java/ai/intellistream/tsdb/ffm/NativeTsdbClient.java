@@ -6,6 +6,9 @@ import ai.intellistream.tsdb.Column;
 import ai.intellistream.tsdb.Group;
 import ai.intellistream.tsdb.Latest;
 import ai.intellistream.tsdb.LatestOptions;
+import ai.intellistream.tsdb.LossyBound;
+import ai.intellistream.tsdb.LossyConfig;
+import ai.intellistream.tsdb.LossyMode;
 import ai.intellistream.tsdb.Order;
 import ai.intellistream.tsdb.Points;
 import ai.intellistream.tsdb.QueryStats;
@@ -519,7 +522,10 @@ public final class NativeTsdbClient implements AutoCloseable {
                     queryStatsSlot.get(JAVA_LONG, 56),
                     queryStatsSlot.get(JAVA_LONG, 64),
                     queryStatsSlot.get(JAVA_LONG, 72),
-                    queryStatsSlot.get(JAVA_LONG, 80));
+                    queryStatsSlot.get(JAVA_LONG, 80),
+                    queryStatsSlot.get(JAVA_DOUBLE, 88),
+                    queryStatsSlot.get(JAVA_DOUBLE, 96),
+                    queryStatsSlot.get(JAVA_INT, 104));
         } finally {
             leaveHandle();
         }
@@ -2097,6 +2103,240 @@ public final class NativeTsdbClient implements AutoCloseable {
             check(rc, "setRetentionMulti");
         } finally {
             scratch.reset();
+            leaveHandle();
+        }
+    }
+
+    private static void writeLossy(MemorySegment seg, long off, LossyConfig cfg) {
+        seg.set(JAVA_INT, off, cfg.mode().code);
+        seg.set(JAVA_INT, off + 4, cfg.exp());
+        seg.set(JAVA_DOUBLE, off + 8, cfg.band());
+        seg.set(JAVA_LONG, off + 16, cfg.fromTs());
+    }
+
+    private static LossyConfig readLossy(MemorySegment seg, long off) {
+        return new LossyConfig(LossyMode.fromCode(seg.get(JAVA_INT, off)), seg.get(JAVA_INT, off + 4),
+                seg.get(JAVA_DOUBLE, off + 8), seg.get(JAVA_LONG, off + 16));
+    }
+
+    /** Creates a series with opt-in lossy compression over the native C client (protocol 17). */
+    public long createLossySeries(String name, ValueType type, String path, int flags, LossyConfig lossy)
+            throws TsdbException {
+        Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(type, "type");
+        Objects.requireNonNull(lossy, "lossy");
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment nm = a.allocateFrom(name);
+            MemorySegment pt = path != null ? a.allocateFrom(path) : MemorySegment.NULL;
+            MemorySegment lc = a.allocate(NativeClientLib.LOSSY);
+            writeLossy(lc, 0, lossy);
+            MemorySegment id = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_CREATE_LOSSY.invokeExact(h, nm, type.code(), pt, flags, lc, id);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "createLossySeries");
+            return id.get(JAVA_LONG, 0);
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Creates a series atomically with a full timestamp-ordered lossy history (protocol 17). */
+    public long createLossySeriesHistory(String name, ValueType type, String path, int flags, List<LossyConfig> history)
+            throws TsdbException {
+        Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(type, "type");
+        if (history == null || history.isEmpty() || history.size() > LossyConfig.HISTORY_MAX)
+            throw new TsdbException(Status.ERR_INVALID, "invalid lossy history", null);
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment nm = a.allocateFrom(name);
+            MemorySegment pt = path != null ? a.allocateFrom(path) : MemorySegment.NULL;
+            long stride = NativeClientLib.LOSSY.byteSize();
+            MemorySegment arr = a.allocate(stride * history.size(), NativeClientLib.LOSSY.byteAlignment());
+            for (int i = 0; i < history.size(); i++)
+                writeLossy(arr, i * stride, Objects.requireNonNull(history.get(i), "history entry"));
+            MemorySegment id = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_CREATE_LOSSY_HISTORY.invokeExact(
+                        h, nm, type.code(), pt, flags, arr, (long) history.size(), id);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "createLossySeriesHistory");
+            return id.get(JAVA_LONG, 0);
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Inserts typed values into one series bypassing lossy rounding ({@link LossyConfig#WRITE_EXACT}, protocol 17). */
+    public void insertSeriesValuesExact(long seriesId, long[] timestamps, Column values) throws TsdbException {
+        Objects.requireNonNull(timestamps, "timestamps");
+        Objects.requireNonNull(values, "values");
+        if (timestamps.length != values.size())
+            throw new IllegalArgumentException("timestamps and values length mismatch");
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment ts = timestamps.length > 0 ? a.allocateFrom(JAVA_LONG, timestamps) : MemorySegment.NULL;
+            MemorySegment col = a.allocate(NativeClientLib.VALUES).fill((byte) 0);
+            col.set(JAVA_INT, 0, values.type().code());
+            col.set(PTR, 8, timestamps.length > 0 ? copyColumnValues(a, values, 0, timestamps.length) : MemorySegment.NULL);
+            col.set(PTR, 16, timestamps.length > 0 ? encodeValidity(a, values, 0, timestamps.length) : MemorySegment.NULL);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.INSERT_SERIES_VALUES_EX.invokeExact(
+                        h, seriesId, ts, col, (long) timestamps.length, LossyConfig.WRITE_EXACT);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "insertSeriesValuesExact");
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Replaces {@code [start, end)} bypassing lossy rounding ({@link LossyConfig#WRITE_EXACT}, protocol 17). */
+    public void replaceRangeExact(long seriesId, long start, long end, long[] timestamps, Column values)
+            throws TsdbException {
+        Objects.requireNonNull(timestamps, "timestamps");
+        Objects.requireNonNull(values, "values");
+        if (timestamps.length != values.size())
+            throw new IllegalArgumentException("timestamps and values length mismatch");
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment ts = timestamps.length > 0 ? a.allocateFrom(JAVA_LONG, timestamps) : MemorySegment.NULL;
+            MemorySegment col = a.allocate(NativeClientLib.VALUES).fill((byte) 0);
+            col.set(JAVA_INT, 0, values.type().code());
+            col.set(PTR, 8, timestamps.length > 0 ? copyColumnValues(a, values, 0, timestamps.length) : MemorySegment.NULL);
+            col.set(PTR, 16, timestamps.length > 0 ? encodeValidity(a, values, 0, timestamps.length) : MemorySegment.NULL);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.REPLACE_RANGE_EX.invokeExact(
+                        h, seriesId, start, end, ts, col, (long) timestamps.length, LossyConfig.WRITE_EXACT);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "replaceRangeExact");
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Changes an existing float series' lossy setting (protocol 17). Returns effective from_ts. */
+    public long setLossy(long seriesId, LossyConfig lossy) throws TsdbException {
+        Objects.requireNonNull(lossy, "lossy");
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment lc = a.allocate(NativeClientLib.LOSSY);
+            writeLossy(lc, 0, lossy);
+            MemorySegment eff = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_SET_LOSSY.invokeExact(h, seriesId, lc, eff);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "setLossy");
+            return eff.get(JAVA_LONG, 0);
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Changes the lossy setting of multiple series (protocol 17, W14). */
+    public long[] setLossyMulti(long[] seriesIds, LossyConfig lossy) throws TsdbException {
+        if (seriesIds == null || lossy == null)
+            throw new TsdbException(Status.ERR_INVALID, "invalid setLossyMulti arguments", null);
+        if (seriesIds.length == 0)
+            return new long[0];
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment ids = a.allocateFrom(JAVA_LONG, seriesIds);
+            MemorySegment lc = a.allocate(NativeClientLib.LOSSY);
+            writeLossy(lc, 0, lossy);
+            MemorySegment effs = a.allocate(JAVA_LONG, seriesIds.length);
+            MemorySegment done = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_SET_LOSSY_MULTI.invokeExact(
+                        h, ids, (long) seriesIds.length, lc, effs, done);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "setLossyMulti");
+            long[] out = new long[seriesIds.length];
+            MemorySegment.copy(effs, JAVA_LONG, 0, out, 0, seriesIds.length);
+            return out;
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Returns the active lossy setting of {@code seriesId} (protocol 17). */
+    public LossyConfig seriesLossy(long seriesId) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment lc = a.allocate(NativeClientLib.LOSSY);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_LOSSY.invokeExact(h, seriesId, lc);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "seriesLossy");
+            return readLossy(lc, 0);
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Returns the full timestamp-ordered lossy setting history of {@code seriesId} (protocol 17). */
+    public List<LossyConfig> seriesLossyHistory(long seriesId) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            long stride = NativeClientLib.LOSSY.byteSize();
+            MemorySegment arr = a.allocate(stride * LossyConfig.HISTORY_MAX, NativeClientLib.LOSSY.byteAlignment());
+            MemorySegment cnt = a.allocate(JAVA_LONG);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_LOSSY_HISTORY.invokeExact(
+                        h, seriesId, arr, (long) LossyConfig.HISTORY_MAX, cnt);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "seriesLossyHistory");
+            int n = (int) Math.min(cnt.get(JAVA_LONG, 0), LossyConfig.HISTORY_MAX);
+            List<LossyConfig> out = new ArrayList<>(n);
+            for (int i = 0; i < n; i++)
+                out.add(readLossy(arr, i * stride));
+            return out;
+        } finally {
+            leaveHandle();
+        }
+    }
+
+    /** Returns the conservative error bound of {@code seriesId} over {@code [start, end)} (protocol 17). */
+    public LossyBound seriesLossyBound(long seriesId, long start, long end) throws TsdbException {
+        MemorySegment h = enterHandle();
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment ma = a.allocate(JAVA_DOUBLE);
+            MemorySegment mr = a.allocate(JAVA_DOUBLE);
+            MemorySegment fl = a.allocate(JAVA_INT);
+            int rc;
+            try {
+                rc = (int) NativeClientLib.SERIES_LOSSY_BOUND.invokeExact(h, seriesId, start, end, ma, mr, fl);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            check(rc, "seriesLossyBound");
+            return new LossyBound(ma.get(JAVA_DOUBLE, 0), mr.get(JAVA_DOUBLE, 0), fl.get(JAVA_INT, 0));
+        } finally {
             leaveHandle();
         }
     }

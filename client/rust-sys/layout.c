@@ -83,7 +83,8 @@ static const size_t layout[] = {
     S(tsdb_latest_stats), O(tsdb_latest_stats, table), O(tsdb_latest_stats, searched), O(tsdb_latest_stats, floor_reads),
     O(tsdb_latest_stats, fills_stored), O(tsdb_latest_stats, fills_refused), O(tsdb_latest_stats, unknown),
     O(tsdb_latest_stats, table_bytes), O(tsdb_latest_stats, capped), O(tsdb_latest_stats, enabled),
-    S(tsdb_type), S(tsdb_order), S(tsdb_unit), S(tsdb_twa_method),
+    S(tsdb_lossy), O(tsdb_lossy, mode), O(tsdb_lossy, exp), O(tsdb_lossy, band), O(tsdb_lossy, from_ts),
+    S(tsdb_type), S(tsdb_order), S(tsdb_unit), S(tsdb_twa_method), S(tsdb_lossy_mode),
 };
 
 const size_t *tsdb_sys_layout(size_t *n)

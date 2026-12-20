@@ -29,6 +29,16 @@ PROTOCOL_VERSION: int
 """The protocol version of the network client this Db mirrors."""
 SERIES_UNIQUE_TS: int
 """Series creation flag: enforce unique timestamps (last-write-wins)."""
+LOSSY_F_ABS: int
+"""Lossy error-bound flag: range includes an absolute-error lossy mode."""
+LOSSY_F_REL: int
+"""Lossy error-bound flag: range includes a relative-error (mantissa) lossy mode."""
+LOSSY_TS_NOW: int
+"""Sentinel timestamp for set_lossy meaning effective from now (or past newest row if finer)."""
+LOSSY_TS_ALL: int
+"""Sentinel timestamp for create_lossy_series meaning effective for all timestamps."""
+WRITE_EXACT: int
+"""Write flag bypassing lossy rounding on insert/replace."""
 
 _Order = Literal["asc", "desc"]
 _Unit = Literal["second", "minute", "hour", "day", "week", "month", "quarter", "year"]
@@ -494,6 +504,68 @@ class QueryStats:
     @property
     def result_rows(self) -> int:
         """Rows, or buckets, returned."""
+    @property
+    def max_abs_error(self) -> float:
+        """Upper bound on absolute error across any absolute-error lossy rows in the answer (0.0 if none)."""
+    @property
+    def max_rel_error(self) -> float:
+        """Upper bound on relative error across any relative-error (mantissa) lossy rows in the answer (0.0 if none)."""
+    @property
+    def lossy_flags(self) -> int:
+        """Bitmask of LOSSY_F_ABS and LOSSY_F_REL (0 when every row in the answer is exact)."""
+    @property
+    def is_lossy(self) -> bool:
+        """True if any lossy series contributed approximate values to the query answer."""
+
+@final
+class LossyConfig:
+    """Opt-in per-series error-bounded lossy compression configuration."""
+
+    def __new__(cls, mode: str = "none", exp: int = 0, band: float = 0.0, from_ts: int = ...) -> LossyConfig: ...
+    @staticmethod
+    def lossless(from_ts: int = ...) -> LossyConfig:
+        """Creates an exact lossless configuration (mode="none")."""
+    @staticmethod
+    def step10(exp: int, from_ts: int = ...) -> LossyConfig:
+        """Creates a decimal step configuration (step = 10^-exp, max error = step/2)."""
+    @staticmethod
+    def step2(exp: int, from_ts: int = ...) -> LossyConfig:
+        """Creates a binary step configuration (step = 2^-exp, max error = step/2)."""
+    @staticmethod
+    def mantissa(bits: int, from_ts: int = ...) -> LossyConfig:
+        """Creates a mantissa truncation configuration keeping `bits` stored mantissa bits."""
+    @staticmethod
+    def bound(band: float, from_ts: int = ...) -> LossyConfig:
+        """Creates an arbitrary error-bound configuration (±band > 0, Option B)."""
+    @property
+    def mode(self) -> str:
+        """Quantization mode name ("none", "step10", "step2", "mantissa", or "bound")."""
+    @property
+    def exp(self) -> int:
+        """Mode exponent (0 for "none" and "bound")."""
+    @property
+    def band(self) -> float:
+        """Absolute error bound > 0 for "bound" mode (0.0 for all other modes)."""
+    @property
+    def from_ts(self) -> int:
+        """Inclusive effective timestamp (LOSSY_TS_ALL / LOSSY_TS_NOW for sentinel)."""
+
+@final
+class LossyBound:
+    """Conservative upper error bound over a query range."""
+
+    @property
+    def max_abs_error(self) -> float:
+        """Conservative upper bound on absolute error across the range (0.0 if none)."""
+    @property
+    def max_rel_error(self) -> float:
+        """Conservative upper bound on relative error across the range (0.0 if none)."""
+    @property
+    def flags(self) -> int:
+        """Bitmask of LOSSY_F_ABS and LOSSY_F_REL (0 when exact)."""
+    @property
+    def is_lossy(self) -> bool:
+        """True if any lossy setting applies to the range."""
 
 @final
 class Db:
@@ -965,6 +1037,52 @@ class Db:
         """Returns the retention limit of a series in ms, 0 for none."""
     def retention_default(self) -> int:
         """Returns the persistent default retention limit in ms, 0 for none."""
+    def create_lossy_series(
+        self,
+        name: str,
+        value_type: _ValueType,
+        lossy: LossyConfig,
+        path: str | None = None,
+        unique_ts: bool = False,
+    ) -> int:
+        """Creates a series with opt-in error-bounded lossy compression. Standard creation remains lossless."""
+    def create_lossy_series_history(
+        self,
+        name: str,
+        value_type: _ValueType,
+        history: Sequence[LossyConfig],
+        path: str | None = None,
+        unique_ts: bool = False,
+    ) -> int:
+        """Creates a series atomically with a full timestamp-ordered lossy history."""
+    def set_lossy(self, series: int, lossy: LossyConfig) -> int:
+        """Changes an existing float series' lossy setting. Returns durable effective_from_ts."""
+    def set_lossy_multi(self, series: Sequence[int], lossy: LossyConfig) -> list[int]:
+        """Changes the lossy setting of multiple series in list order."""
+    def series_lossy(self, series: int) -> LossyConfig:
+        """Returns the active (newest) lossy configuration of a series."""
+    def series_lossy_history(self, series: int) -> list[LossyConfig]:
+        """Returns the full timestamp-ordered lossy setting history of a series."""
+    def series_lossy_bound(self, series: int, start: int, end: int) -> LossyBound:
+        """Returns the conservative upper error bound for `series` over `[start, end)`."""
+    def insert_series_exact(
+        self,
+        series: int,
+        ts: _Timestamps,
+        values: _TypedValues,
+        value_type: _ValueType | None = None,
+    ) -> None:
+        """Inserts typed values into one series bypassing lossy rounding (TSDB_WRITE_EXACT)."""
+    def replace_range_exact(
+        self,
+        series: int,
+        start: int,
+        end: int,
+        ts: _Timestamps,
+        values: _TypedValues,
+        value_type: _ValueType | None = None,
+    ) -> None:
+        """Replaces `[start, end)` bypassing lossy rounding (TSDB_WRITE_EXACT)."""
     def query_raw_many(
         self,
         series: _SeriesIds,

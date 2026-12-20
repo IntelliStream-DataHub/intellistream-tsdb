@@ -257,6 +257,21 @@ public final class NativeClientLib {
     static final MethodHandle SET_RETENTION_MULTI;
     static final MethodHandle GET_RETENTION;
 
+    static final MethodHandle SERIES_CREATE_LOSSY;
+    static final MethodHandle SERIES_CREATE_LOSSY_HISTORY;
+    static final MethodHandle SERIES_SET_LOSSY;
+    static final MethodHandle SERIES_SET_LOSSY_MULTI;
+    static final MethodHandle SERIES_LOSSY;
+    static final MethodHandle SERIES_LOSSY_HISTORY;
+    static final MethodHandle SERIES_LOSSY_BOUND;
+    static final MethodHandle INSERT_SERIES_VALUES_EX;
+    static final MethodHandle REPLACE_RANGE_EX;
+
+    static final StructLayout LOSSY = MemoryLayout.structLayout(
+            JAVA_INT.withName("mode"), JAVA_INT.withName("exp"),
+            JAVA_DOUBLE.withName("band"), JAVA_LONG.withName("from_ts"))
+            .withName("tsdb_lossy");
+
     static final FunctionDescriptor VALUES_FN = i(PTR, PTR, PTR, SIZE_T);
 
     static {
@@ -280,6 +295,9 @@ public final class NativeClientLib {
         MethodHandle lastQueryStats = null, statsCall = null, commit = null, flush = null, optimize = null;
         MethodHandle deleteRange = null, setRetention = null, setRetentionAll = null, setRetentionMulti = null;
         MethodHandle getRetention = null;
+        MethodHandle seriesCreateLossy = null, seriesCreateLossyHistory = null, seriesSetLossy = null;
+        MethodHandle seriesSetLossyMulti = null, seriesLossy = null, seriesLossyHistory = null;
+        MethodHandle seriesLossyBound = null, insertSeriesValuesEx = null, replaceRangeEx = null;
 
         try {
             if (ADDRESS.byteSize() != 8)
@@ -349,6 +367,19 @@ public final class NativeClientLib {
             setRetentionAll = fn(lib, "tsdbc_set_retention_all", i(PTR, JAVA_LONG));
             setRetentionMulti = fn(lib, "tsdbc_set_retention_multi", i(PTR, PTR, SIZE_T, JAVA_LONG));
             getRetention = fn(lib, "tsdbc_get_retention", i(PTR, JAVA_LONG, PTR));
+            seriesCreateLossy = fn(lib, "tsdbc_series_create_lossy", i(PTR, PTR, JAVA_INT, PTR, JAVA_INT, PTR, PTR));
+            seriesCreateLossyHistory = fn(lib, "tsdbc_series_create_lossy_history",
+                    i(PTR, PTR, JAVA_INT, PTR, JAVA_INT, PTR, SIZE_T, PTR));
+            seriesSetLossy = fn(lib, "tsdbc_series_set_lossy", i(PTR, JAVA_LONG, PTR, PTR));
+            seriesSetLossyMulti = fn(lib, "tsdbc_series_set_lossy_multi", i(PTR, PTR, SIZE_T, PTR, PTR, PTR));
+            seriesLossy = fn(lib, "tsdbc_series_lossy", i(PTR, JAVA_LONG, PTR));
+            seriesLossyHistory = fn(lib, "tsdbc_series_lossy_history", i(PTR, JAVA_LONG, PTR, SIZE_T, PTR));
+            seriesLossyBound = fn(lib, "tsdbc_series_lossy_bound",
+                    i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, PTR));
+            insertSeriesValuesEx = fn(lib, "tsdbc_insert_series_values_ex",
+                    i(PTR, JAVA_LONG, PTR, PTR, SIZE_T, JAVA_INT));
+            replaceRangeEx = fn(lib, "tsdbc_replace_range_ex",
+                    i(PTR, JAVA_LONG, JAVA_LONG, JAVA_LONG, PTR, PTR, SIZE_T, JAVA_INT));
 
             avail = true;
             rdmaAvail = probeRdmaVerbs();
@@ -412,6 +443,15 @@ public final class NativeClientLib {
         SET_RETENTION_ALL = setRetentionAll;
         SET_RETENTION_MULTI = setRetentionMulti;
         GET_RETENTION = getRetention;
+        SERIES_CREATE_LOSSY = seriesCreateLossy;
+        SERIES_CREATE_LOSSY_HISTORY = seriesCreateLossyHistory;
+        SERIES_SET_LOSSY = seriesSetLossy;
+        SERIES_SET_LOSSY_MULTI = seriesSetLossyMulti;
+        SERIES_LOSSY = seriesLossy;
+        SERIES_LOSSY_HISTORY = seriesLossyHistory;
+        SERIES_LOSSY_BOUND = seriesLossyBound;
+        INSERT_SERIES_VALUES_EX = insertSeriesValuesEx;
+        REPLACE_RANGE_EX = replaceRangeEx;
     }
 
     /**
