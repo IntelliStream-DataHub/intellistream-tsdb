@@ -509,6 +509,7 @@ struct node {
     int link_hello;        /* on_link(up) sends a type 7 frame from inside the callback */
     /* the first driver frame type since the link last came up */
     union { _Atomic int first_type; uint64_t first_type_word_; };
+    _Atomic uint64_t hold_on_link, in_on_link, cb_saw_up;
 };
 
 static void gen_payload(uint8_t type, uint8_t *p, size_t n, uint64_t seq)
@@ -569,6 +570,12 @@ static void on_link(void *arg, struct plink *l, int up)
     if (up) {
         atomic_store(&nd->first_type, 0);
         nd->ups++;
+        if (atomic_load(&nd->hold_on_link)) {
+            atomic_store(&nd->cb_saw_up, (uint64_t)plink_up(l));
+            atomic_store(&nd->in_on_link, 1);
+            while (atomic_load(&nd->hold_on_link))
+                usleep(1000);
+        }
         if (nd->link_hello)
             CHECK(plink_send(l, 7, "H", 1, 0) == PL_OK); /* from inside on_link: allowed, and first */
     } else {
@@ -2824,8 +2831,16 @@ static void test_gen(void)
 {
     struct node *a = node_new(1, SECRET, NULL, 1), *b = node_new(2, SECRET, NULL, 0);
     b->link_hello = 1;
+    atomic_store(&b->hold_on_link, 1);
     struct proxy *px = proxy_new(a->port);
     struct plink *l = dial(b, 1, px->port, PL_KIND_LOG);
+    /* Deterministic regression for plink_up() vs send_impl2() and plink_up_gen() during on_link(up): */
+    CHECK(WAIT_FOR(atomic_load(&b->in_on_link) != 0, 3000));
+    CHECK(atomic_load(&b->cb_saw_up) == 1); /* IO thread inside on_link(up) sees sends open */
+    CHECK(plink_up(l) == 0);                /* other threads must NOT see plink_up() before on_link(up) returns */
+    CHECK(plink_up_gen(l) >= 1);            /* watchers (e.g. chunksrv_peer_link_gen) still see the new generation */
+    CHECK(plink_send(l, 8, "e", 1, 0) == PL_E_DOWN);
+    atomic_store(&b->hold_on_link, 0);
     CHECK(WAIT_FOR(plink_up(l) && a->ups >= 1, 3000));
     uint64_t g0 = plink_gen(l);
     CHECK(g0 >= 1);
