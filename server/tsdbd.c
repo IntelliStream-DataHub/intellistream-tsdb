@@ -2715,6 +2715,7 @@ static void latest_acc(void)
     t->rows += s.rows, t->rows_decoded += s.rows_decoded, t->rows_from_stats += s.rows_from_stats;
     t->memtable_rows += s.memtable_rows, t->bytes += s.bytes, t->bytes_read += s.bytes_read;
     t->parts += s.parts, t->granules += s.granules, t->granules_from_stats += s.granules_from_stats;
+    t->rows_from_summary += s.rows_from_summary, t->granules_from_summary += s.granules_from_summary;
     t->result_rows += s.result_rows;
     /* A1: fold error bounds by max / OR (never sum). */
     if (s.max_abs_error > t->max_abs_error)
@@ -4842,11 +4843,13 @@ static void handle_op(req *r)
         uint64_t v[10] = {st.rows,  st.rows_decoded, st.rows_from_stats, st.memtable_rows,       st.bytes,
                           st.bytes_read, st.parts,  st.granules,        st.granules_from_stats, st.result_rows};
         if (atomic_load(&c->proto) >= 17) {
-            uint8_t tail[24];
+            uint8_t tail[40];
             memset(tail, 0, sizeof tail);
             memcpy(tail, &st.max_abs_error, 8);
             memcpy(tail + 8, &st.max_rel_error, 8);
             memcpy(tail + 16, &st.lossy_flags, 4);
+            memcpy(tail + 24, &st.rows_from_summary, 8);
+            memcpy(tail + 32, &st.granules_from_summary, 8);
             reply(c, r->id, 0, &st.elapsed_s, 8, v, sizeof v, tail, sizeof tail);
         } else {
             reply(c, r->id, 0, &st.elapsed_s, 8, v, sizeof v, NULL, 0);

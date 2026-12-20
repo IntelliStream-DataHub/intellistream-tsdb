@@ -10066,6 +10066,79 @@ static void case_lossy_s5_w12(void)
         eng_close(re);
     }
 
+    /* 3d. Phase D2: replicated summary policy, rules (future, EXISTING, drop), and lossy/NONE creates under an
+     * active summary rule (verifies live leader, live replica, and reopened replica agree on policy and lock). */
+    {
+        tsdb_summary_policy p5m = {.summarize_after_ms = 3LL * 86400000LL, .interval_ms = 5LL * 60000LL};
+        tsdb_summary_policy p4d5m = {.summarize_after_ms = 4LL * 86400000LL, .interval_ms = 5LL * 60000LL};
+        tsdb_summary_policy p5d5m = {.summarize_after_ms = 5LL * 86400000LL, .interval_ms = 5LL * 60000LL};
+        tsdb_summary_policy p1h = {.summarize_after_ms = 3LL * 86400000LL, .interval_ms = 3600000LL};
+        uint64_t srid1 = 0, srid2 = 0;
+        CHECK_EQ(eng_summary_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "sumr/", &p5m, 0, &srid1), 0);
+        xp_step(&x, "summary rule add");
+
+        uint32_t s_l = 0, s_n = 0, s_p = 0, rs_l = 0, rs_n = 0, rs_p = 0;
+        tsdb_lossy lc_s10 = {.mode = TSDB_LOSSY_STEP10, .exp = 1, .from_ts = TSDB_LOSSY_TS_ALL};
+        tsdb_lossy lc_none = {.mode = TSDB_LOSSY_NONE, .from_ts = TSDB_LOSSY_TS_ALL};
+        CHECK_EQ(eng_series_create_lossy(x.ld, "sumr/lossy", TSDB_FLOAT64, 0, &lc_s10, &s_l), 0);
+        CHECK_EQ(eng_series_create_lossy(x.ld, "sumr/none", TSDB_FLOAT64, 0, &lc_none, &s_n), 0);
+        CHECK_EQ(eng_series_ex(x.ld, "sumr/plain", TSDB_FLOAT64, 0, &s_p), 0);
+        xp_step(&x, "summary rule creates");
+
+        CHECK_EQ(eng_series_lookup(x.rep, "sumr/lossy", &rs_l), 0);
+        CHECK_EQ(eng_series_lookup(x.rep, "sumr/none", &rs_n), 0);
+        CHECK_EQ(eng_series_lookup(x.rep, "sumr/plain", &rs_p), 0);
+        tsdb_summary_policy got_l = {0}, got_r = {0};
+        uint32_t lsids[3] = {s_l, s_n, s_p}, rsids[3] = {rs_l, rs_n, rs_p};
+        for (int k = 0; k < 3; k++) {
+            CHECK_EQ(eng_series_summary_get(x.ld, lsids[k], &got_l), 0);
+            CHECK_EQ(eng_series_summary_get(x.rep, rsids[k], &got_r), 0);
+            CHECK(got_l.summarize_after_ms == p5m.summarize_after_ms && got_l.interval_ms == p5m.interval_ms);
+            CHECK(got_r.summarize_after_ms == p5m.summarize_after_ms && got_r.interval_ms == p5m.interval_ms);
+            /* Interval is already locked to 5m live on leader for lossy, NONE, and plain creates alike. */
+            CHECK_EQ(eng_series_set_summary(x.ld, lsids[k], &p1h), TSDB_ERR_INVALID);
+        }
+
+        /* Explicit set_summary + EXISTING rule + rule drop replicate cleanly without diverging or failing replica. */
+        CHECK_EQ(eng_series_set_summary(x.ld, s_l, &p4d5m), 0);
+        xp_step(&x, "summary set_summary");
+        CHECK_EQ(eng_series_summary_get(x.rep, rs_l, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p4d5m.summarize_after_ms && got_r.interval_ms == p4d5m.interval_ms);
+
+        CHECK_EQ(eng_summary_rule_add(x.ld, 1, TSDB_LOSSY_SEL_PREFIX, "sumr/", &p5d5m, TSDB_LOSSY_RULE_EXISTING, &srid2),
+                 0);
+        xp_step(&x, "summary rule EXISTING");
+        CHECK_EQ(eng_series_summary_get(x.rep, rs_n, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p5d5m.summarize_after_ms && got_r.interval_ms == p5d5m.interval_ms);
+        CHECK_EQ(eng_series_summary_get(x.rep, rs_p, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p5d5m.summarize_after_ms && got_r.interval_ms == p5d5m.interval_ms);
+
+        CHECK_EQ(eng_summary_rule_drop(x.ld, srid1), 0);
+        xp_step(&x, "summary rule drop");
+        tsdb_summary_rule srl[8];
+        size_t nsr = 0;
+        CHECK_EQ(eng_summary_rule_list(x.rep, 1, srl, 8, &nsr), 0);
+        CHECK_EQ(nsr, 1u);
+        CHECK_EQ(srl[0].id, srid2);
+
+        /* Reopen replica read-only and verify identical policies and rule list. */
+        char rd[PATH_MAX];
+        rdir(rd, sizeof rd, &x);
+        tsdb_options ro_o;
+        tsdb_options_init(&ro_o);
+        ro_o.read_only = 1;
+        eng *re = NULL;
+        CHECK_EQ(eng_open(rd, &ro_o, &re), 0);
+        CHECK_EQ(eng_series_summary_get(re, rs_l, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p5d5m.summarize_after_ms && got_r.interval_ms == p5d5m.interval_ms);
+        CHECK_EQ(eng_series_summary_get(re, rs_n, &got_r), 0);
+        CHECK(got_r.summarize_after_ms == p5d5m.summarize_after_ms && got_r.interval_ms == p5d5m.interval_ms);
+        CHECK_EQ(eng_summary_rule_list(re, 1, srl, 8, &nsr), 0);
+        CHECK_EQ(nsr, 1u);
+        CHECK_EQ(srl[0].id, srid2);
+        eng_close(re);
+    }
+
     /* 4. Real C1 WAL pin: drive lossy_pin_begin/end through a coarser eng_series_set_lossy on a leader deposed
      * mid-commit (TSDB_ERR_INDETERMINATE); verify pin stays sticky and prevents segment unlinking until close. */
     xp_rows(&x, 0, 50, 5, 100);

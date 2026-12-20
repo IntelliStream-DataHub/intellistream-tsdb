@@ -719,6 +719,15 @@ static int ex_series(void *ctx, tsdb_sid id)
     if ((rc = tsdb_series_type(db, id, &x->type)) != 0 || (rc = tsdb_series_flags(db, id, &sflags)) != 0 ||
         (rc = tsdb_get_retention(db, id, &keep)) != 0)
         return x->rc = rc;
+    tsdb_summary_policy spol;
+    if ((rc = tsdb_series_summary(db, id, &spol)) != 0)
+        return x->rc = rc;
+    if (spol.summarize_after_ms > 0 || spol.interval_ms > 0) {
+        char e[256];
+        fprintf(stderr, "tsdb: export: series %s uses age summaries (REC_SUMMARY export not yet supported)\n",
+                esc(name, e, sizeof e));
+        return x->rc = TSDB_ERR_INVALID;
+    }
     buf *p = &x->rec;
     p->n = 0;
     put_str32(p, name);
@@ -770,6 +779,16 @@ static int ex_series(void *ctx, tsdb_sid id)
     if (x->named)
         memset(x->named, 0, x->named_cap / 8);
     rc = tsdb_query_values(db, id, x->from, x->to, NULL, ex_rows, x);
+    if (!rc) {
+        tsdb_query_stats qs = {0};
+        tsdb_last_query_stats(&qs);
+        if (qs.rows_from_summary > 0 || (qs.lossy_flags & TSDB_LOSSY_F_SUMMARY)) {
+            char e[256];
+            fprintf(stderr, "tsdb: export: series %s uses age summaries (REC_SUMMARY export not yet supported)\n",
+                    esc(name, e, sizeof e));
+            return x->rc = TSDB_ERR_INVALID;
+        }
+    }
     if (!rc)
         rc = ex_chunk(x);
     if (rc)

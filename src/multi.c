@@ -216,12 +216,12 @@ static int trim_bounds(mcall *c, tsdb_sid id, int64_t s, int64_t e, const int64_
     bool saved_probe = cur_qstats_probe;
     cur_qstats_probe = true;
     if (q->trim & TSDB_MULTI_TRIM_LO) {
-        tsdb_query_opts first = {TSDB_ASC, 1};
+        tsdb_query_opts first = {TSDB_ASC, 1, 0};
         lo = INT64_MAX;
         rc = tsdb_query_values(c->db, id, s, e, &first, first_ts, &lo);
     }
     if (rc == 0 && (q->trim & TSDB_MULTI_TRIM_HI)) {
-        tsdb_query_opts last = {TSDB_DESC, 1};
+        tsdb_query_opts last = {TSDB_DESC, 1, 0};
         hi = INT64_MIN;
         rc = tsdb_query_values(c->db, id, s, e, &last, first_ts, &hi);
     }

@@ -57,6 +57,7 @@
 #include <unistd.h>
 
 #ifdef TSDB_TEST_HOOKS
+_Atomic int64_t eng_test_summary_min_horizon_ms = 0;
 static _Atomic int g_lossy_mut = -1;
 
 int lossy_mutant_parse(const char *name)
@@ -85,6 +86,8 @@ int lossy_mutant_parse(const char *name)
         return LOSSY_MUT_GEN_NO_CHECK;
     if (strcmp(name, "filterrowsonly") == 0)
         return LOSSY_MUT_FILTER_ROWS_ONLY;
+    if (strcmp(name, "summarycrosspart") == 0)
+        return LOSSY_MUT_SUMMARY_CROSS_PART;
     /* Export/import mutants handled in tools/dump.c: valid names, no engine mutation. */
     if (strcmp(name, "exporthistonce") == 0 || strcmp(name, "importmergeany") == 0 ||
         strcmp(name, "importbatchmix") == 0 || strcmp(name, "importreplaceround") == 0)
@@ -538,6 +541,229 @@ void lossy_filter_rec_pack(uint8_t rec[LOSSY_FILTER_REC_SIZE], uint64_t off, uin
     store32(rec, lossy_buf_check(rec, LOSSY_FILTER_REC_SIZE, off));
 }
 
+int64_t lossy_summary_min_horizon_ms(void)
+{
+#ifdef TSDB_TEST_HOOKS
+    int64_t ov = atomic_load_explicit(&eng_test_summary_min_horizon_ms, memory_order_relaxed);
+    if (ov > 0)
+        return ov;
+#endif
+    return TSDB_SUMMARY_MIN_HORIZON_MS;
+}
+
+bool lossy_summary_type_ok(int type)
+{
+    return type == TSDB_FLOAT32 || type == TSDB_FLOAT64 || type == TSDB_INT64 || type == TSDB_COUNTER;
+}
+
+bool lossy_summary_pol_valid(int type, const tsdb_summary_policy *pol, int64_t partition_ms)
+{
+    if (!pol || !lossy_summary_type_ok(type))
+        return false;
+    if (pol->summarize_after_ms == 0 && pol->interval_ms == 0)
+        return true;
+    if (pol->summarize_after_ms <= 0 || pol->interval_ms <= 0)
+        return false;
+    int64_t min_h = lossy_summary_min_horizon_ms();
+    if (pol->summarize_after_ms < min_h || pol->summarize_after_ms < pol->interval_ms)
+        return false;
+    if (pol->interval_ms < TSDB_SUMMARY_MIN_INTERVAL_MS || pol->interval_ms > TSDB_SUMMARY_MAX_INTERVAL_MS)
+        return false;
+    if (86400000LL % pol->interval_ms != 0)
+        return false;
+    if (lossy_mutant_get() != LOSSY_MUT_SUMMARY_CROSS_PART) {
+        if (partition_ms <= 0 || partition_ms % pol->interval_ms != 0)
+            return false;
+    }
+    return true;
+}
+
+void lossy_summary_rec_pack(uint8_t rec[LOSSY_SUMMARY_REC_SIZE], uint64_t off, uint32_t sid,
+                            const tsdb_summary_policy *pol)
+{
+    memset(rec, 0, LOSSY_SUMMARY_REC_SIZE);
+    store32(rec + 4, sid);
+    memcpy(rec + 8, &pol->summarize_after_ms, 8);
+    uint16_t fl = LOSSY_REC_SUMMARY;
+    memcpy(rec + 18, &fl, 2);
+    memcpy(rec + 24, &pol->interval_ms, 8);
+    store32(rec, lossy_buf_check(rec, LOSSY_SUMMARY_REC_SIZE, off));
+}
+
+static bool lossy_summary_rec_unpack(const uint8_t rec[LOSSY_SUMMARY_REC_SIZE], uint64_t off, uint32_t *sid,
+                                     tsdb_summary_policy *pol)
+{
+    if (load32(rec) != lossy_buf_check(rec, LOSSY_SUMMARY_REC_SIZE, off))
+        return false;
+    if (rec[16] != 0 || rec[17] != 0 || load32(rec + 20) != 0)
+        return false;
+    uint64_t rsv;
+    memcpy(&rsv, rec + 32, 8);
+    if (rsv != 0)
+        return false;
+    uint16_t fl;
+    memcpy(&fl, rec + 18, 2);
+    if (fl != LOSSY_REC_SUMMARY)
+        return false;
+    int64_t after, iv;
+    memcpy(&after, rec + 8, 8);
+    memcpy(&iv, rec + 24, 8);
+    if (after < 0 || iv < 0 || (after == 0 && iv != 0) || (after > 0 && iv == 0))
+        return false;
+    if (sid)
+        *sid = load32(rec + 4);
+    if (pol) {
+        pol->summarize_after_ms = after;
+        pol->interval_ms = iv;
+    }
+    return true;
+}
+
+static void lossy_sum_rule_rec_pack(uint8_t *rec, uint64_t off, uint64_t rule_id, uint32_t first_id, uint32_t sel_kind,
+                                    const char *pat, size_t pat_len, const tsdb_summary_policy *pol,
+                                    uint32_t rule_flags)
+{
+    size_t total = LOSSY_RULE_HDR_SIZE + pad8(pat_len);
+    memset(rec, 0, total);
+    store32(rec + 4, first_id);
+    memcpy(rec + 8, &pol->summarize_after_ms, 8);
+    uint16_t fl = (uint16_t)(LOSSY_REC_RULE | LOSSY_REC_SUMMARY |
+                             ((rule_flags & TSDB_LOSSY_RULE_EXISTING) ? LOSSY_REC_RULE_EXISTING : 0));
+    uint16_t sk = (uint16_t)sel_kind;
+    uint16_t pl = (uint16_t)pat_len;
+    memcpy(rec + 18, &fl, 2);
+    memcpy(rec + 20, &sk, 2);
+    memcpy(rec + 22, &pl, 2);
+    memcpy(rec + 24, &pol->interval_ms, 8);
+    memcpy(rec + 32, &rule_id, 8);
+    if (pat_len > 0)
+        memcpy(rec + LOSSY_RULE_HDR_SIZE, pat, pat_len);
+    store32(rec, lossy_buf_check(rec, total, off));
+}
+
+static void lossy_sum_rule_drop_pack(uint8_t rec[LOSSY_REC_SIZE], uint64_t off, uint64_t rule_id, uint32_t end_id)
+{
+    memset(rec, 0, LOSSY_REC_SIZE);
+    store32(rec + 4, end_id);
+    memcpy(rec + 8, &rule_id, 8);
+    uint16_t fl = LOSSY_REC_RULE_DROP | LOSSY_REC_SUMMARY;
+    memcpy(rec + 18, &fl, 2);
+    store32(rec, lossy_buf_check(rec, LOSSY_REC_SIZE, off));
+}
+
+static bool lossy_sum_rule_drop_unpack(const uint8_t rec[LOSSY_REC_SIZE], uint64_t off, uint64_t *rule_id,
+                                       uint32_t *end_id)
+{
+    if (load32(rec) != lossy_buf_check(rec, LOSSY_REC_SIZE, off))
+        return false;
+    uint16_t fl;
+    memcpy(&fl, rec + 18, 2);
+    if (fl != (LOSSY_REC_RULE_DROP | LOSSY_REC_SUMMARY))
+        return false;
+    if (rec[16] != 0 || rec[17] != 0 || load32(rec + 20) != 0)
+        return false;
+    uint64_t z;
+    memcpy(&z, rec + 24, 8);
+    if (z != 0)
+        return false;
+    uint64_t rid;
+    memcpy(&rid, rec + 8, 8);
+    if (rid == 0)
+        return false;
+    if (rule_id)
+        *rule_id = rid;
+    if (end_id)
+        *end_id = load32(rec + 4);
+    return true;
+}
+
+static int lossy_sum_rule_rec_unpack_fd(int fd, uint64_t off, uint64_t fsz, uint64_t *rule_id, uint32_t *first_id,
+                                        uint32_t *sel_kind, uint32_t *rule_flags, tsdb_summary_policy *pol,
+                                        char *pat_out, size_t *pat_len_out, size_t *total_out)
+{
+    if (off + LOSSY_RULE_HDR_SIZE > fsz)
+        return TSDB_ERR_CORRUPT;
+    uint8_t hdr[LOSSY_RULE_HDR_SIZE];
+    if (pread(fd, hdr, LOSSY_RULE_HDR_SIZE, (off_t)off) != LOSSY_RULE_HDR_SIZE)
+        return TSDB_ERR_IO;
+    uint16_t fl, sk, pl;
+    memcpy(&fl, hdr + 18, 2);
+    memcpy(&sk, hdr + 20, 2);
+    memcpy(&pl, hdr + 22, 2);
+    if ((fl & (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) != (LOSSY_REC_RULE | LOSSY_REC_SUMMARY) ||
+        (fl & ~(LOSSY_REC_RULE | LOSSY_REC_SUMMARY | LOSSY_REC_RULE_EXISTING)) != 0)
+        return TSDB_ERR_CORRUPT;
+    if (hdr[16] != 0 || hdr[17] != 0 || sk > TSDB_LOSSY_SEL_GLOB || pl >= TSDB_LOSSY_RULE_PAT_MAX)
+        return TSDB_ERR_CORRUPT;
+    if (sk == TSDB_LOSSY_SEL_ALL ? pl != 0 : pl == 0)
+        return TSDB_ERR_CORRUPT;
+    uint64_t rsv;
+    memcpy(&rsv, hdr + 40, 8);
+    if (rsv != 0)
+        return TSDB_ERR_CORRUPT;
+    size_t padded = pad8(pl);
+    size_t total = LOSSY_RULE_HDR_SIZE + padded;
+    if (off + total > fsz)
+        return TSDB_ERR_CORRUPT;
+    uint8_t stack_buf[LOSSY_RULE_HDR_SIZE + 128];
+    uint8_t *buf = total <= sizeof stack_buf ? stack_buf : malloc(total);
+    if (!buf)
+        return TSDB_ERR_NOMEM;
+    memcpy(buf, hdr, LOSSY_RULE_HDR_SIZE);
+    if (padded > 0 && pread(fd, buf + LOSSY_RULE_HDR_SIZE, padded, (off_t)(off + LOSSY_RULE_HDR_SIZE)) != (ssize_t)padded) {
+        if (buf != stack_buf)
+            free(buf);
+        return TSDB_ERR_IO;
+    }
+    bool ok = load32(buf) == lossy_buf_check(buf, total, off);
+    if (ok) {
+        for (size_t i = pl; i < padded; i++) {
+            if (buf[LOSSY_RULE_HDR_SIZE + i] != 0) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (ok && pl > 0 && memchr(buf + LOSSY_RULE_HDR_SIZE, 0, pl) != NULL)
+        ok = false;
+    uint64_t rid = 0;
+    int64_t after = 0, iv = 0;
+    if (ok) {
+        memcpy(&after, buf + 8, 8);
+        memcpy(&iv, buf + 24, 8);
+        memcpy(&rid, buf + 32, 8);
+        if (rid == 0 || after < 0 || iv < 0 || (after == 0 && iv != 0) || (after > 0 && iv == 0))
+            ok = false;
+    }
+    if (ok) {
+        if (rule_id)
+            *rule_id = rid;
+        if (first_id)
+            *first_id = load32(buf + 4);
+        if (sel_kind)
+            *sel_kind = sk;
+        if (rule_flags)
+            *rule_flags = (fl & LOSSY_REC_RULE_EXISTING) ? TSDB_LOSSY_RULE_EXISTING : 0;
+        if (pol) {
+            pol->summarize_after_ms = after;
+            pol->interval_ms = iv;
+        }
+        if (pat_out && pl > 0) {
+            memcpy(pat_out, buf + LOSSY_RULE_HDR_SIZE, pl);
+            pat_out[pl] = '\0';
+        } else if (pat_out) {
+            pat_out[0] = '\0';
+        }
+        if (pat_len_out)
+            *pat_len_out = pl;
+        if (total_out)
+            *total_out = total;
+    }
+    if (buf != stack_buf)
+        free(buf);
+    return ok ? 0 : TSDB_ERR_CORRUPT;
+}
+
 static size_t lossy_rec_pack_any(uint8_t *rec, uint64_t off, uint32_t sid, int64_t from_ts, const quant_cfg *cfg,
                                  uint16_t flags)
 {
@@ -903,6 +1129,150 @@ static int lossy_recompute_future_sid_locked(eng *db, uint32_t sid, const char *
     return hist_set_rule_locked(ls, sid, match->from_ts, &match->cfg);
 }
 
+static void lossy_free_sum_rules(lossy_state *ls)
+{
+    for (size_t i = 0; i < ls->nsum_rules; i++) {
+        free(ls->sum_rules[i].pattern);
+        free(ls->sum_rules[i].glob_prog);
+    }
+    free(ls->sum_rules);
+    ls->sum_rules = NULL;
+    ls->nsum_rules = 0;
+    ls->sum_rcap = 0;
+    ls->next_sum_rule_id = 1;
+    atomic_store_explicit(&ls->has_sum_rules, false, memory_order_release);
+}
+
+static int sum_reserve_locked(lossy_state *ls, uint32_t sid)
+{
+    if (sid < ls->sum_cap)
+        return 0;
+    size_t ncap = ls->sum_cap ? ls->sum_cap : 64;
+    while (ncap <= sid)
+        ncap *= 2;
+    lossy_sum_entry *ns = realloc(ls->sum, ncap * sizeof *ns);
+    if (!ns)
+        return TSDB_ERR_NOMEM;
+    memset(ns + ls->sum_cap, 0, (ncap - ls->sum_cap) * sizeof *ns);
+    ls->sum = ns;
+    ls->sum_cap = ncap;
+    return 0;
+}
+
+static int sum_rule_push_locked(lossy_state *ls, uint64_t rule_id, uint32_t first_id, uint32_t end_id, uint32_t sel_kind,
+                                const char *pat, size_t pat_len, const tsdb_summary_policy *pol, uint32_t flags,
+                                uint64_t next_off)
+{
+    if (ls->nsum_rules == ls->sum_rcap) {
+        size_t nc = ls->sum_rcap ? ls->sum_rcap * 2 : 8;
+        lossy_sum_rule_entry *nr = realloc(ls->sum_rules, nc * sizeof *nr);
+        if (!nr)
+            return TSDB_ERR_NOMEM;
+        ls->sum_rules = nr;
+        ls->sum_rcap = nc;
+    }
+    char *pc = NULL;
+    if (pat_len > 0) {
+        pc = malloc(pat_len + 1);
+        if (!pc)
+            return TSDB_ERR_NOMEM;
+        memcpy(pc, pat, pat_len);
+        pc[pat_len] = '\0';
+    }
+    struct lossy_glob_prog *gp = NULL;
+    if (sel_kind == TSDB_LOSSY_SEL_GLOB && pat_len > 0) {
+        size_t need = lg_compile(pat, pat_len, NULL);
+        if (!need) {
+            free(pc);
+            return TSDB_ERR_INVALID;
+        }
+        gp = malloc(need);
+        if (!gp) {
+            free(pc);
+            return TSDB_ERR_NOMEM;
+        }
+        lg_compile(pat, pat_len, gp);
+    }
+    lossy_sum_rule_entry *r = &ls->sum_rules[ls->nsum_rules++];
+    r->id = rule_id;
+    r->first_id = first_id;
+    r->end_id = end_id;
+    r->sel_kind = sel_kind;
+    r->flags = flags;
+    r->policy = *pol;
+    r->pat_len = (uint16_t)pat_len;
+    r->pattern = pc;
+    r->glob_prog = gp;
+    r->next_off = next_off;
+    r->drop_off = 0;
+    if (rule_id >= ls->next_sum_rule_id)
+        ls->next_sum_rule_id = rule_id + 1;
+    atomic_store_explicit(&ls->has_sum_rules, true, memory_order_release);
+    return 0;
+}
+
+static ssize_t sum_rule_find_idx_locked(const lossy_state *ls, uint64_t rule_id)
+{
+    for (size_t i = 0; i < ls->nsum_rules; i++)
+        if (ls->sum_rules[i].id == rule_id)
+            return (ssize_t)i;
+    return -1;
+}
+
+static bool sum_rule_matches_name(const lossy_sum_rule_entry *r, const char *name, size_t name_len)
+{
+    if (r->sel_kind == TSDB_LOSSY_SEL_ALL)
+        return true;
+    if (r->sel_kind == TSDB_LOSSY_SEL_GLOB && r->glob_prog)
+        return lg_run_prog(r->glob_prog, name, name_len);
+    return lossy_sel_matches(r->sel_kind, r->pattern ? r->pattern : "", r->pat_len, name, name_len);
+}
+
+static int lossy_recompute_sum_sid_locked(eng *db, uint32_t sid, const char *name, size_t name_len, int stype)
+{
+    if (!lossy_summary_type_ok(stype))
+        return 0;
+    lossy_state *ls = &db->lossy;
+    const lossy_sum_rule_entry *match = NULL;
+    for (size_t i = ls->nsum_rules; i > 0; i--) {
+        const lossy_sum_rule_entry *r = &ls->sum_rules[i - 1];
+        if (sid < r->first_id || sid >= r->end_id)
+            continue;
+        if (sum_rule_matches_name(r, name, name_len)) {
+            match = r;
+            break;
+        }
+    }
+    if (!match) {
+        if (sid < ls->sum_cap && !ls->sum[sid].has_explicit) {
+            ls->sum[sid].summarize_after_ms = 0;
+            ls->sum[sid].interval_ms = 0;
+            ls->sum[sid].locked_interval_ms = 0;
+        }
+        return 0;
+    }
+    int rc = sum_reserve_locked(ls, sid);
+    if (rc)
+        return rc;
+    ls->sum[sid].summarize_after_ms = match->policy.summarize_after_ms;
+    ls->sum[sid].interval_ms = match->policy.interval_ms;
+    ls->sum[sid].locked_interval_ms = match->policy.interval_ms;
+    ls->sum[sid].has_explicit = false;
+    if (match->policy.summarize_after_ms > 0)
+        atomic_store_explicit(&db->has_summary, true, memory_order_release);
+    return 0;
+}
+
+static int lossy_resolve_sum_created_locked(eng *db, uint32_t sid)
+{
+    if (sid < db->lossy.sum_cap && db->lossy.sum[sid].has_explicit)
+        return 0;
+    const char *sn = series_name(&db->series, sid);
+    if (!sn)
+        return 0;
+    return lossy_recompute_sum_sid_locked(db, sid, sn, strlen(sn), series_type(&db->series, sid));
+}
+
 static void lossy_free_entries(lossy_state *ls)
 {
     for (size_t i = 0; i < ls->cap; i++)
@@ -911,6 +1281,10 @@ static void lossy_free_entries(lossy_state *ls)
     ls->h = NULL;
     ls->cap = 0;
     lossy_free_rules(ls);
+    free(ls->sum);
+    ls->sum = NULL;
+    ls->sum_cap = 0;
+    lossy_free_sum_rules(ls);
     free(ls->cut_tail);
     ls->cut_tail = NULL;
     ls->cut_tail_len = 0;
@@ -976,12 +1350,13 @@ static bool meta_has_lossyfilter_word(int dirfd) { return meta_has_req_word(dirf
 struct rule_drop_map {
     uint64_t rule_id;
     uint32_t end_id;
+    bool is_sum;
 };
 
-static uint32_t rule_drop_lookup(const struct rule_drop_map *dm, size_t ndm, uint64_t rule_id)
+static uint32_t rule_drop_lookup(const struct rule_drop_map *dm, size_t ndm, uint64_t rule_id, bool is_sum)
 {
     for (size_t i = 0; i < ndm; i++)
-        if (dm[i].rule_id == rule_id)
+        if (dm[i].rule_id == rule_id && dm[i].is_sum == is_sum)
             return dm[i].end_id;
     return UINT32_MAX;
 }
@@ -1001,7 +1376,37 @@ static bool lossy_has_valid_after(int fd, uint64_t start_off, uint64_t fsz, int 
         }
         uint16_t fl;
         memcpy(&fl, rec + 18, 2);
-        if (fl & LOSSY_REC_RULE) {
+        if ((fl & (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) == (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) {
+            uint64_t rid;
+            uint32_t fid, sk, rfl;
+            tsdb_summary_policy pol;
+            size_t pl, total;
+            int urc = lossy_sum_rule_rec_unpack_fd(fd, p, fsz, &rid, &fid, &sk, &rfl, &pol, NULL, &pl, &total);
+            if (urc == 0)
+                return true;
+            if (urc == TSDB_ERR_IO || urc == TSDB_ERR_NOMEM) {
+                if (io_err)
+                    *io_err = urc;
+                return false;
+            }
+        } else if (fl == (LOSSY_REC_RULE_DROP | LOSSY_REC_SUMMARY)) {
+            uint64_t rid;
+            uint32_t eid;
+            if (lossy_sum_rule_drop_unpack(rec, p, &rid, &eid))
+                return true;
+        } else if (fl == LOSSY_REC_SUMMARY) {
+            if (p + LOSSY_SUMMARY_REC_SIZE <= fsz) {
+                if (pread(fd, rec, LOSSY_SUMMARY_REC_SIZE, (off_t)p) != LOSSY_SUMMARY_REC_SIZE) {
+                    if (io_err)
+                        *io_err = TSDB_ERR_IO;
+                    return false;
+                }
+                uint32_t s;
+                tsdb_summary_policy pol;
+                if (lossy_summary_rec_unpack(rec, p, &s, &pol))
+                    return true;
+            }
+        } else if (fl & LOSSY_REC_RULE) {
             uint64_t rid;
             uint32_t fid, sk, rfl;
             int64_t ft;
@@ -1064,7 +1469,56 @@ static int lossy_scan_drops_from(int fd, uint64_t start_off, uint64_t fsz, uint3
         }
         uint16_t raw_fl;
         memcpy(&raw_fl, rec + 18, 2);
-        if (raw_fl & LOSSY_REC_RULE) {
+        if ((raw_fl & (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) == (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) {
+            uint64_t rid;
+            uint32_t fid, sk, rfl;
+            tsdb_summary_policy pol;
+            size_t pl, total;
+            int urc = lossy_sum_rule_rec_unpack_fd(fd, p, fsz, &rid, &fid, &sk, &rfl, &pol, NULL, &pl, &total);
+            if (urc == TSDB_ERR_IO || urc == TSDB_ERR_NOMEM) {
+                free(dm);
+                return urc;
+            }
+            if (urc != 0 || (read_only && fid > nseries))
+                break;
+            p += total;
+        } else if (raw_fl == (LOSSY_REC_RULE_DROP | LOSSY_REC_SUMMARY)) {
+            uint64_t rid;
+            uint32_t eid;
+            if (!lossy_sum_rule_drop_unpack(rec, p, &rid, &eid))
+                break;
+            if (read_only && eid > nseries)
+                break;
+            if (eid <= nseries && rule_drop_lookup(dm, ndm, rid, true) == UINT32_MAX) {
+                if (ndm == cdm) {
+                    size_t nc = cdm ? cdm * 2 : 8;
+                    struct rule_drop_map *nd = realloc(dm, nc * sizeof *nd);
+                    if (!nd) {
+                        free(dm);
+                        return TSDB_ERR_NOMEM;
+                    }
+                    dm = nd;
+                    cdm = nc;
+                }
+                dm[ndm++] = (struct rule_drop_map){.rule_id = rid, .end_id = eid, .is_sum = true};
+            }
+            p += LOSSY_REC_SIZE;
+        } else if (raw_fl == LOSSY_REC_SUMMARY) {
+            uint8_t srec[LOSSY_SUMMARY_REC_SIZE];
+            if (p + LOSSY_SUMMARY_REC_SIZE > fsz)
+                break;
+            if (pread(fd, srec, LOSSY_SUMMARY_REC_SIZE, (off_t)p) != LOSSY_SUMMARY_REC_SIZE) {
+                free(dm);
+                return TSDB_ERR_IO;
+            }
+            uint32_t sid;
+            tsdb_summary_policy pol;
+            if (!lossy_summary_rec_unpack(srec, p, &sid, &pol))
+                break;
+            if (read_only && sid >= nseries)
+                break;
+            p += LOSSY_SUMMARY_REC_SIZE;
+        } else if (raw_fl & LOSSY_REC_RULE) {
             uint64_t rid;
             uint32_t fid, sk, rfl;
             int64_t ft;
@@ -1085,7 +1539,7 @@ static int lossy_scan_drops_from(int fd, uint64_t start_off, uint64_t fsz, uint3
                 break;
             if (read_only && eid > nseries)
                 break;
-            if (eid <= nseries && rule_drop_lookup(dm, ndm, rid) == UINT32_MAX) {
+            if (eid <= nseries && rule_drop_lookup(dm, ndm, rid, false) == UINT32_MAX) {
                 if (ndm == cdm) {
                     size_t nc = cdm ? cdm * 2 : 8;
                     struct rule_drop_map *nd = realloc(dm, nc * sizeof *nd);
@@ -1096,7 +1550,7 @@ static int lossy_scan_drops_from(int fd, uint64_t start_off, uint64_t fsz, uint3
                     dm = nd;
                     cdm = nc;
                 }
-                dm[ndm++] = (struct rule_drop_map){.rule_id = rid, .end_id = eid};
+                dm[ndm++] = (struct rule_drop_map){.rule_id = rid, .end_id = eid, .is_sum = false};
             }
             p += LOSSY_REC_SIZE;
         } else if (raw_fl & LOSSY_REC_FILTER) {
@@ -1197,6 +1651,8 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
     int rc = 0;
 
     uint64_t off = from_off;
+    bool any_summary = atomic_load_explicit(&db->has_summary, memory_order_relaxed);
+    bool saw_sum_rule = false;
     while (off + LOSSY_REC_SIZE <= fsz) {
         ssize_t r = pread(fd, rec, LOSSY_REC_SIZE, (off_t)off);
         if (r != LOSSY_REC_SIZE) {
@@ -1205,6 +1661,259 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
         }
         uint16_t raw_fl;
         memcpy(&raw_fl, rec + 18, 2);
+
+        /* ---- Variable-length LOSSY_REC_RULE | LOSSY_REC_SUMMARY record ---- */
+        if ((raw_fl & (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) == (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) {
+            uint64_t rid;
+            uint32_t fid, sk, rfl;
+            tsdb_summary_policy pol;
+            char pat[TSDB_LOSSY_RULE_PAT_MAX];
+            size_t pl, total;
+            int urc = lossy_sum_rule_rec_unpack_fd(fd, off, fsz, &rid, &fid, &sk, &rfl, &pol, pat, &pl, &total);
+            if (urc == TSDB_ERR_IO || urc == TSDB_ERR_NOMEM) {
+                rc = urc;
+                break;
+            }
+            if (urc != 0) {
+                int io_err = 0;
+                bool valid_after = lossy_has_valid_after(fd, off + 8, fsz, &io_err);
+                if (io_err != 0) {
+                    rc = io_err;
+                } else if (valid_after) {
+                    fprintf(stderr, "tsdb: %s is damaged at offset %llu, before valid records\n", LOSSY_FILE,
+                            (unsigned long long)off);
+                    rc = TSDB_ERR_CORRUPT;
+                } else if (!read_only) {
+                    rc = lossy_save_tail(&db->lossy, fd, off, fsz);
+                }
+                break;
+            }
+            if (fid > nseries) {
+                if (read_only)
+                    break;
+                fprintf(stderr, "tsdb: %s summary rule %" PRIu64 " names first_id %u (SERIES has %u)\n", LOSSY_FILE, rid,
+                        fid, nseries);
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            if (!is_reload && !drops_scanned) {
+                rc = lossy_scan_drops_from(fd, off, fsz, nseries, read_only, &drop_map, &ndrop_map);
+                if (rc != 0)
+                    break;
+                drops_scanned = true;
+            }
+            ssize_t existing_idx = sum_rule_find_idx_locked(&db->lossy, rid);
+            if (existing_idx >= 0) {
+                if (!is_reload || off + total != db->lossy.sum_rules[existing_idx].next_off) {
+                    fprintf(stderr, "tsdb: %s duplicate summary rule id %" PRIu64 " at offset %llu\n", LOSSY_FILE, rid,
+                            (unsigned long long)off);
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                prev_sid = UINT32_MAX;
+                prev_create = false;
+                off += total;
+                scan_off = off;
+                if (!had_deferred)
+                    applied_off = scan_off;
+                continue;
+            }
+            uint32_t end_id = drop_map ? rule_drop_lookup(drop_map, ndrop_map, rid, true) : UINT32_MAX;
+            rc = sum_rule_push_locked(&db->lossy, rid, fid, end_id, sk, pat, pl, &pol, rfl, off + total);
+            if (rc != 0)
+                break;
+            saw_sum_rule = true;
+            if (pol.summarize_after_ms > 0)
+                any_summary = true;
+            const lossy_sum_rule_entry *re = &db->lossy.sum_rules[db->lossy.nsum_rules - 1];
+            /* Future series (s >= fid) inherit ONLY their single newest active matching rule at creation time (resolved
+             * lazily before any explicit/EXISTING touch and in the post-loop), matching live lossy_on_plain_create
+             * so a later 0/0 opt-out rule never inherits an earlier rule's locked_interval_ms. */
+            if (rc == 0 && (rfl & TSDB_LOSSY_RULE_EXISTING)) {
+                for (uint32_t s = 0; s < fid; s++) {
+                    if (is_reload && s < db->lossy.sum_cap && db->lossy.sum[s].next_off >= off + total)
+                        continue;
+                    int st = series_type(&db->series, s);
+                    if (!lossy_summary_type_ok(st))
+                        continue;
+                    const char *sn = series_name(&db->series, s);
+                    if (!sn || !sum_rule_matches_name(re, sn, strlen(sn)))
+                        continue;
+                    rc = lossy_resolve_sum_created_locked(db, s);
+                    if (rc != 0)
+                        break;
+                    rc = sum_reserve_locked(&db->lossy, s);
+                    if (rc != 0)
+                        break;
+                    db->lossy.sum[s].summarize_after_ms = pol.summarize_after_ms;
+                    db->lossy.sum[s].interval_ms = pol.interval_ms;
+                    if (pol.interval_ms > 0)
+                        db->lossy.sum[s].locked_interval_ms = pol.interval_ms;
+                    db->lossy.sum[s].has_explicit = true;
+                    db->lossy.sum[s].next_off = off + total;
+                }
+            }
+            if (rc != 0) {
+                lossy_sum_rule_entry *rb = &db->lossy.sum_rules[--db->lossy.nsum_rules];
+                free(rb->pattern);
+                free(rb->glob_prog);
+                atomic_store_explicit(&db->lossy.has_sum_rules, db->lossy.nsum_rules > 0, memory_order_release);
+                break;
+            }
+            prev_sid = UINT32_MAX;
+            prev_create = false;
+            off += total;
+            scan_off = off;
+            if (!had_deferred)
+                applied_off = scan_off;
+            continue;
+        }
+
+        /* ---- 32-byte LOSSY_REC_RULE_DROP | LOSSY_REC_SUMMARY record ---- */
+        if (raw_fl == (LOSSY_REC_RULE_DROP | LOSSY_REC_SUMMARY)) {
+            uint64_t rid;
+            uint32_t eid;
+            if (!lossy_sum_rule_drop_unpack(rec, off, &rid, &eid)) {
+                int io_err = 0;
+                bool valid_after = lossy_has_valid_after(fd, off + 8, fsz, &io_err);
+                if (io_err != 0) {
+                    rc = io_err;
+                } else if (valid_after) {
+                    fprintf(stderr, "tsdb: %s is damaged at offset %llu, before valid records\n", LOSSY_FILE,
+                            (unsigned long long)off);
+                    rc = TSDB_ERR_CORRUPT;
+                } else if (!read_only) {
+                    rc = lossy_save_tail(&db->lossy, fd, off, fsz);
+                }
+                break;
+            }
+            if (eid > nseries) {
+                if (read_only)
+                    break;
+                fprintf(stderr, "tsdb: %s summary rule drop %" PRIu64 " names end_id %u (SERIES has %u)\n", LOSSY_FILE,
+                        rid, eid, nseries);
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            ssize_t idx = sum_rule_find_idx_locked(&db->lossy, rid);
+            if (idx < 0) {
+                fprintf(stderr, "tsdb: %s summary rule drop names unknown rule %" PRIu64 " at offset %llu\n",
+                        LOSSY_FILE, rid, (unsigned long long)off);
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            if (db->lossy.sum_rules[idx].drop_off != 0) {
+                if (!is_reload || off + LOSSY_REC_SIZE != db->lossy.sum_rules[idx].drop_off) {
+                    fprintf(stderr, "tsdb: %s duplicate drop for summary rule %" PRIu64 " at offset %llu\n", LOSSY_FILE,
+                            rid, (unsigned long long)off);
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                prev_sid = UINT32_MAX;
+                prev_create = false;
+                off += LOSSY_REC_SIZE;
+                scan_off = off;
+                if (!had_deferred)
+                    applied_off = scan_off;
+                continue;
+            }
+            db->lossy.sum_rules[idx].end_id = eid;
+            db->lossy.sum_rules[idx].drop_off = off + LOSSY_REC_SIZE;
+            if (is_reload) {
+                for (uint32_t s = eid; s < nseries; s++) {
+                    if (s < db->lossy.sum_cap && db->lossy.sum[s].has_explicit)
+                        continue;
+                    const char *sn = series_name(&db->series, s);
+                    if (sn) {
+                        rc = lossy_recompute_sum_sid_locked(db, s, sn, strlen(sn), series_type(&db->series, s));
+                        if (rc != 0)
+                            break;
+                    }
+                }
+                if (rc != 0)
+                    break;
+            }
+            prev_sid = UINT32_MAX;
+            prev_create = false;
+            off += LOSSY_REC_SIZE;
+            scan_off = off;
+            if (!had_deferred)
+                applied_off = scan_off;
+            continue;
+        }
+
+        /* ---- 40-byte LOSSY_REC_SUMMARY per-series record ---- */
+        if (raw_fl == LOSSY_REC_SUMMARY) {
+            uint8_t srec[LOSSY_SUMMARY_REC_SIZE];
+            uint32_t sid;
+            tsdb_summary_policy pol;
+            bool ok = off + LOSSY_SUMMARY_REC_SIZE <= fsz;
+            if (ok) {
+                if (pread(fd, srec, LOSSY_SUMMARY_REC_SIZE, (off_t)off) != LOSSY_SUMMARY_REC_SIZE) {
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+                ok = lossy_summary_rec_unpack(srec, off, &sid, &pol);
+            }
+            if (!ok) {
+                int io_err = 0;
+                bool valid_after = lossy_has_valid_after(fd, off + 8, fsz, &io_err);
+                if (io_err != 0) {
+                    rc = io_err;
+                } else if (valid_after) {
+                    fprintf(stderr, "tsdb: %s is damaged at offset %llu, before valid records\n", LOSSY_FILE,
+                            (unsigned long long)off);
+                    rc = TSDB_ERR_CORRUPT;
+                } else if (!read_only) {
+                    rc = lossy_save_tail(&db->lossy, fd, off, fsz);
+                }
+                break;
+            }
+            if (sid >= nseries && read_only)
+                break;
+            if (sid >= nseries) {
+                fprintf(stderr, "tsdb: %s summary names unknown series %u (SERIES has %u)\n", LOSSY_FILE, sid, nseries);
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            int stype = series_type(&db->series, sid);
+            if (!lossy_summary_type_ok(stype)) {
+                fprintf(stderr, "tsdb: %s summary record at offset %llu for unsupported type %d\n", LOSSY_FILE,
+                        (unsigned long long)off, stype);
+                rc = TSDB_ERR_CORRUPT;
+                break;
+            }
+            if (read_only && sid < db->lossy.sum_cap && off < db->lossy.sum[sid].next_off) {
+                prev_sid = UINT32_MAX;
+                prev_create = false;
+                off += LOSSY_SUMMARY_REC_SIZE;
+                scan_off = off;
+                if (!had_deferred)
+                    applied_off = scan_off;
+                continue;
+            }
+            rc = lossy_resolve_sum_created_locked(db, sid);
+            if (rc != 0)
+                break;
+            rc = sum_reserve_locked(&db->lossy, sid);
+            if (rc != 0)
+                break;
+            db->lossy.sum[sid].summarize_after_ms = pol.summarize_after_ms;
+            db->lossy.sum[sid].interval_ms = pol.interval_ms;
+            if (pol.interval_ms > 0)
+                db->lossy.sum[sid].locked_interval_ms = pol.interval_ms;
+            db->lossy.sum[sid].has_explicit = true;
+            db->lossy.sum[sid].next_off = off + LOSSY_SUMMARY_REC_SIZE;
+            if (pol.summarize_after_ms > 0)
+                any_summary = true;
+            prev_sid = UINT32_MAX;
+            prev_create = false;
+            off += LOSSY_SUMMARY_REC_SIZE;
+            scan_off = off;
+            if (!had_deferred)
+                applied_off = scan_off;
+            continue;
+        }
 
         /* ---- Variable-length LOSSY_REC_RULE record ---- */
         if (raw_fl & LOSSY_REC_RULE) {
@@ -1305,7 +2014,7 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
                     applied_off = scan_off;
                 continue;
             }
-            uint32_t end_id = drop_map ? rule_drop_lookup(drop_map, ndrop_map, rid) : UINT32_MAX;
+            uint32_t end_id = drop_map ? rule_drop_lookup(drop_map, ndrop_map, rid, false) : UINT32_MAX;
             rc = rule_push_locked(&db->lossy, rid, fid, end_id, sk, pat, pl, ft, &cfg, rfl, off + total);
             if (rc != 0)
                 break;
@@ -1611,8 +2320,21 @@ static int lossy_read_fd(eng *db, int fd, uint64_t fsz, bool read_only, uint64_t
         for (size_t s = 0; s < db->lossy.cap; s++)
             db->lossy.h[s].deferred = false;
     }
+    if (rc == 0 && saw_sum_rule) {
+        for (uint32_t s = 0; s < nseries; s++) {
+            if (s < db->lossy.sum_cap && db->lossy.sum[s].has_explicit)
+                continue;
+            rc = lossy_resolve_sum_created_locked(db, s);
+            if (rc != 0)
+                break;
+            if (s < db->lossy.sum_cap && db->lossy.sum[s].summarize_after_ms > 0)
+                any_summary = true;
+        }
+    }
     if (any_lossy)
         atomic_store_explicit(&db->has_lossy, true, memory_order_release);
+    if (any_summary)
+        atomic_store_explicit(&db->has_summary, true, memory_order_release);
     free(drop_map);
     return rc;
 }
@@ -1625,6 +2347,9 @@ int lossy_open(eng *db, bool read_only)
     db->lossy.next_rule_id = 1;
     atomic_store_explicit(&db->lossy.has_rules, false, memory_order_relaxed);
     db->lossy.applied_nseries = eng_series_count(db);
+    db->lossy.next_sum_rule_id = 1;
+    atomic_store_explicit(&db->lossy.has_sum_rules, false, memory_order_relaxed);
+    db->lossy.sum_applied_nseries = db->lossy.applied_nseries;
     db->lossy.has_cut = false;
     db->lossy.cut_len = 0;
     db->lossy.cut_tail = NULL;
@@ -1721,12 +2446,26 @@ static int lossy_reload_impl(eng *db, bool allow_finer)
             }
         }
     }
+    if (db->lossy.nsum_rules > 0) {
+        for (uint32_t s = db->lossy.sum_applied_nseries; s < ns; s++) {
+            if (s < db->lossy.sum_cap && db->lossy.sum[s].has_explicit)
+                continue;
+            const char *sn = series_name(&db->series, s);
+            if (sn) {
+                rc = lossy_recompute_sum_sid_locked(db, s, sn, strlen(sn), series_type(&db->series, s));
+                if (rc != 0)
+                    break;
+            }
+        }
+    }
     if (rc == 0) {
         uint64_t start_off = allow_finer ? db->lossy.size : db->lossy.nonfiner_size;
         rc = fsz == start_off ? 0 : lossy_read_fd(db, fd, fsz, true, start_off, allow_finer, true, ns);
     }
     if (rc == 0 && ns > db->lossy.applied_nseries)
         db->lossy.applied_nseries = ns;
+    if (rc == 0 && ns > db->lossy.sum_applied_nseries)
+        db->lossy.sum_applied_nseries = ns;
     pthread_rwlock_unlock(&db->lossy_rw);
     close(fd);
     return rc;
@@ -2074,11 +2813,36 @@ static int create_lossy_pre_sync(void *vctx, uint32_t next_id)
         bool matched = lossy_has_matching_rule_locked(&db->lossy, next_id, c->name, c->name_len, c->type);
         pthread_rwlock_unlock(&db->lossy_rw);
         if (!matched) {
-            /* No matching rule: keep plain lossless create (no LOSSY file, no requires=lossy). */
-            if (db->series.before_append)
-                return db->series.before_append(db->series.before_arg, next_id, c->name, c->name_len, c->type,
-                                                c->sflags);
-            return 0;
+            /* No matching quantization rule: keep plain lossless create (no LOSSY file, no requires=lossy),
+             * but still apply any matching orthogonal summary rule so live state matches reopen/follower/replica. */
+            bool want_sum = atomic_load_explicit(&db->lossy.has_sum_rules, memory_order_acquire) &&
+                            lossy_summary_type_ok(c->type);
+            if (want_sum) {
+                pthread_mutex_lock(&db->lossy_lock);
+                pthread_rwlock_wrlock(&db->lossy_rw);
+                rc = sum_reserve_locked(&db->lossy, next_id);
+                pthread_rwlock_unlock(&db->lossy_rw);
+                pthread_mutex_unlock(&db->lossy_lock);
+                if (rc != 0)
+                    return rc;
+            }
+            if (db->series.before_append) {
+                rc = db->series.before_append(db->series.before_arg, next_id, c->name, c->name_len, c->type, c->sflags);
+                if (rc != 0)
+                    return rc;
+            }
+            if (want_sum) {
+                pthread_mutex_lock(&db->lossy_lock);
+                pthread_rwlock_wrlock(&db->lossy_rw);
+                if (db->lossy.nsum_rules > 0) {
+                    rc = lossy_recompute_sum_sid_locked(db, next_id, c->name, c->name_len, c->type);
+                    if (rc == 0 && next_id + 1 > db->lossy.sum_applied_nseries)
+                        db->lossy.sum_applied_nseries = next_id + 1;
+                }
+                pthread_rwlock_unlock(&db->lossy_rw);
+                pthread_mutex_unlock(&db->lossy_lock);
+            }
+            return rc;
         }
     }
 
@@ -2090,9 +2854,12 @@ static int create_lossy_pre_sync(void *vctx, uint32_t next_id)
         goto fail;
     }
 
-    /* Pre-allocate history capacity and record buffer before marker / disk writes. */
+    /* Pre-allocate history (and summary rule slot, if any) before marker / disk writes. */
     pthread_rwlock_wrlock(&db->lossy_rw);
     rc = hist_reserve_n_locked(&db->lossy, next_id, (uint32_t)c->nhist);
+    if (rc == 0 && atomic_load_explicit(&db->lossy.has_sum_rules, memory_order_acquire) &&
+        lossy_summary_type_ok(c->type))
+        rc = sum_reserve_locked(&db->lossy, next_id);
     pthread_rwlock_unlock(&db->lossy_rw);
     if (rc != 0)
         goto fail;
@@ -2221,6 +2988,19 @@ install:;
             any_lossy = true;
     }
     db->lossy.h[next_id].has_explicit = true;
+    /* Orthogonal summary rules apply to lossy-created series too (matches LOSSY reload & follower behavior). */
+    if (db->lossy.nsum_rules > 0 && lossy_summary_type_ok(c->type)) {
+        int src = lossy_recompute_sum_sid_locked(db, next_id, c->name, c->name_len, c->type);
+        if (src != 0) {
+            pthread_rwlock_unlock(&db->lossy_rw);
+            db->lossy.broken = true;
+            eng_fail(db, "update LOSSY summary rule after durable append", src == TSDB_ERR_NOMEM ? ENOMEM : EIO);
+            rc = TSDB_ERR_IO;
+            goto fail;
+        }
+        if (next_id + 1 > db->lossy.sum_applied_nseries)
+            db->lossy.sum_applied_nseries = next_id + 1;
+    }
     pthread_rwlock_unlock(&db->lossy_rw);
     if (any_lossy)
         atomic_store_explicit(&db->has_lossy, true, memory_order_release);
@@ -3161,18 +3941,24 @@ int eng_lossy_rule_validate(uint32_t sel_kind, const char *pattern, const tsdb_l
 int lossy_on_plain_create(void *arg, uint32_t sid, const char *name, size_t len, int type)
 {
     eng *db = arg;
-    /* Gate on has_rules (not has_lossy) so mode-NONE rules also apply identically live and on reopen. */
-    if (LIKELY(!atomic_load_explicit(&db->lossy.has_rules, memory_order_acquire)))
-        return 0;
-    if (type != TSDB_FLOAT32 && type != TSDB_FLOAT64)
+    /* Gate on has_rules / has_sum_rules (not has_lossy) so mode-NONE and summary rules apply identically live and on reopen. */
+    bool want_lossy = atomic_load_explicit(&db->lossy.has_rules, memory_order_acquire) &&
+                      (type == TSDB_FLOAT32 || type == TSDB_FLOAT64);
+    bool want_sum = atomic_load_explicit(&db->lossy.has_sum_rules, memory_order_acquire) && lossy_summary_type_ok(type);
+    if (LIKELY(!want_lossy && !want_sum))
         return 0;
     int rc = 0;
     pthread_mutex_lock(&db->lossy_lock);
     pthread_rwlock_wrlock(&db->lossy_rw);
-    if (db->lossy.nrules > 0) {
+    if (want_lossy && db->lossy.nrules > 0) {
         rc = lossy_recompute_future_sid_locked(db, sid, name, len, type);
         if (rc == 0 && sid + 1 > db->lossy.applied_nseries)
             db->lossy.applied_nseries = sid + 1;
+    }
+    if (rc == 0 && want_sum && db->lossy.nsum_rules > 0) {
+        rc = lossy_recompute_sum_sid_locked(db, sid, name, len, type);
+        if (rc == 0 && sid + 1 > db->lossy.sum_applied_nseries)
+            db->lossy.sum_applied_nseries = sid + 1;
     }
     pthread_rwlock_unlock(&db->lossy_rw);
     pthread_mutex_unlock(&db->lossy_lock);
@@ -3783,7 +4569,42 @@ static int lossy_requant_update_locked(eng *db, const requant_lossy_upd *upd, si
             }
             uint16_t raw_fl;
             memcpy(&raw_fl, prec + 18, 2);
-            if (raw_fl & LOSSY_REC_RULE) {
+            if ((raw_fl & (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) == (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) {
+                uint64_t rid;
+                uint32_t fid, sk, rfl;
+                tsdb_summary_policy pol;
+                size_t pl, total;
+                rc = lossy_sum_rule_rec_unpack_fd(db->lossy.fd, poff, old_sz, &rid, &fid, &sk, &rfl, &pol, NULL, &pl,
+                                                  &total);
+                if (rc != 0)
+                    break;
+                poff += total;
+            } else if (raw_fl == (LOSSY_REC_RULE_DROP | LOSSY_REC_SUMMARY)) {
+                uint64_t rid;
+                uint32_t eid;
+                if (!lossy_sum_rule_drop_unpack(prec, poff, &rid, &eid)) {
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                poff += LOSSY_REC_SIZE;
+            } else if (raw_fl == LOSSY_REC_SUMMARY) {
+                uint8_t srec[LOSSY_SUMMARY_REC_SIZE];
+                if (poff + LOSSY_SUMMARY_REC_SIZE > old_sz) {
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                if (pread(db->lossy.fd, srec, LOSSY_SUMMARY_REC_SIZE, (off_t)poff) != LOSSY_SUMMARY_REC_SIZE) {
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+                uint32_t rsid;
+                tsdb_summary_policy pol;
+                if (!lossy_summary_rec_unpack(srec, poff, &rsid, &pol)) {
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                poff += LOSSY_SUMMARY_REC_SIZE;
+            } else if (raw_fl & LOSSY_REC_RULE) {
                 uint64_t rid;
                 uint32_t fid, sk, rfl;
                 int64_t ft;
@@ -3851,7 +4672,61 @@ static int lossy_requant_update_locked(eng *db, const requant_lossy_upd *upd, si
             }
             uint16_t raw_fl;
             memcpy(&raw_fl, rec + 18, 2);
-            if (raw_fl & LOSSY_REC_RULE) {
+            if ((raw_fl & (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) == (LOSSY_REC_RULE | LOSSY_REC_SUMMARY)) {
+                uint64_t rid;
+                uint32_t fid, sk, rfl;
+                tsdb_summary_policy pol;
+                char pat[TSDB_LOSSY_RULE_PAT_MAX];
+                size_t pl, total;
+                rc = lossy_sum_rule_rec_unpack_fd(db->lossy.fd, off, old_sz, &rid, &fid, &sk, &rfl, &pol, pat, &pl,
+                                                  &total);
+                if (rc != 0)
+                    break;
+                while (ui < nupd && upd[ui].sid < fid) {
+                    requant_emit_upd_prefix(db, &upd[ui], emit_rule_e0[ui] != 0, out_buf, &out_off);
+                    ui++;
+                }
+                lossy_sum_rule_rec_pack(out_buf + out_off, out_off, rid, fid, sk, pat, pl, &pol, rfl);
+                out_off += total;
+                ssize_t sri = sum_rule_find_idx_locked(&db->lossy, rid);
+                if (sri >= 0)
+                    db->lossy.sum_rules[sri].next_off = out_off;
+                off += total;
+            } else if (raw_fl == (LOSSY_REC_RULE_DROP | LOSSY_REC_SUMMARY)) {
+                uint64_t rid;
+                uint32_t eid;
+                if (!lossy_sum_rule_drop_unpack(rec, off, &rid, &eid)) {
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                lossy_sum_rule_drop_pack(out_buf + out_off, out_off, rid, eid);
+                out_off += LOSSY_REC_SIZE;
+                ssize_t sri = sum_rule_find_idx_locked(&db->lossy, rid);
+                if (sri >= 0)
+                    db->lossy.sum_rules[sri].drop_off = out_off;
+                off += LOSSY_REC_SIZE;
+            } else if (raw_fl == LOSSY_REC_SUMMARY) {
+                uint8_t srec[LOSSY_SUMMARY_REC_SIZE];
+                if (off + LOSSY_SUMMARY_REC_SIZE > old_sz) {
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                if (pread(db->lossy.fd, srec, LOSSY_SUMMARY_REC_SIZE, (off_t)off) != LOSSY_SUMMARY_REC_SIZE) {
+                    rc = TSDB_ERR_IO;
+                    break;
+                }
+                uint32_t rsid;
+                tsdb_summary_policy pol;
+                if (!lossy_summary_rec_unpack(srec, off, &rsid, &pol)) {
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                lossy_summary_rec_pack(out_buf + out_off, out_off, rsid, &pol);
+                out_off += LOSSY_SUMMARY_REC_SIZE;
+                if (rsid < db->lossy.sum_cap)
+                    db->lossy.sum[rsid].next_off = out_off;
+                off += LOSSY_SUMMARY_REC_SIZE;
+            } else if (raw_fl & LOSSY_REC_RULE) {
                 uint64_t rid;
                 uint32_t fid, sk, rfl;
                 int64_t ft;
@@ -4642,4 +5517,595 @@ int lossy_requantize_eng(eng *db, uint32_t single_sid, bool all, const tsdb_loss
     rc = lossy_requant_plan_apply(db, &plan, out);
     lossy_requant_plan_free(&plan);
     return rc;
+}
+
+/* ---- Age-based summary policy & rule API (Phase D D2) ---- */
+
+static int lossy_emit_summary_marker_locked(eng *db, uint32_t sid, const tsdb_summary_policy *pol, uint64_t off)
+{
+    if (db->leader_open && !db->rp && !eng_jr(db))
+        return TSDB_ERR_UNAVAILABLE;
+    if (!eng_jr(db) || db->rp)
+        return 0;
+    mk m;
+    memset(&m, 0, sizeof m);
+    m.type = MK_LOSSY;
+    m.flags = MK_LOSSY_SUMMARY;
+    m.span = 1;
+    m.u.lossy = (mk_lossy){
+        .series = sid,
+        .record_off = off,
+        .summarize_after_ms = pol->summarize_after_ms,
+        .interval_ms = pol->interval_ms,
+    };
+    return jr_markers(db, &m, 1, "a LOSSY summary marker was appended but its commit point did not come");
+}
+
+static int lossy_emit_sum_rule_marker_locked(eng *db, uint64_t rule_id, uint32_t first_id, uint32_t sel_kind,
+                                             const char *pat, size_t pat_len, const tsdb_summary_policy *pol,
+                                             uint32_t rule_flags, uint64_t off)
+{
+    if (db->leader_open && !db->rp && !eng_jr(db))
+        return TSDB_ERR_UNAVAILABLE;
+    if (!eng_jr(db) || db->rp)
+        return 0;
+    mk m;
+    memset(&m, 0, sizeof m);
+    m.type = MK_LOSSY;
+    m.flags = MK_LOSSY_RULE | MK_LOSSY_SUMMARY;
+    m.span = 1;
+    m.u.lossy = (mk_lossy){
+        .series = first_id,
+        .rule_id = rule_id,
+        .sel_kind = (uint16_t)sel_kind,
+        .rule_flags = (uint16_t)rule_flags,
+        .name = pat_len ? pat : NULL,
+        .name_len = (uint32_t)pat_len,
+        .record_off = off,
+        .summarize_after_ms = pol->summarize_after_ms,
+        .interval_ms = pol->interval_ms,
+    };
+    return jr_markers(db, &m, 1, "a LOSSY summary rule marker was appended but its commit point did not come");
+}
+
+static int lossy_emit_sum_rule_drop_marker_locked(eng *db, uint64_t rule_id, uint32_t end_id, uint64_t off)
+{
+    if (db->leader_open && !db->rp && !eng_jr(db))
+        return TSDB_ERR_UNAVAILABLE;
+    if (!eng_jr(db) || db->rp)
+        return 0;
+    mk m;
+    memset(&m, 0, sizeof m);
+    m.type = MK_LOSSY;
+    m.flags = MK_LOSSY_RULE_DROP | MK_LOSSY_SUMMARY;
+    m.span = 1;
+    m.u.lossy = (mk_lossy){
+        .series = end_id,
+        .rule_id = rule_id,
+        .record_off = off,
+    };
+    return jr_markers(db, &m, 1, "a LOSSY summary rule-drop marker was appended but its commit point did not come");
+}
+
+static int series_set_summary_impl(eng *db, uint32_t sid, const tsdb_summary_policy *pol, bool is_replica,
+                                   uint64_t rep_off)
+{
+    if (!pol)
+        return TSDB_ERR_INVALID;
+    if (!is_replica) {
+        if (db->opt.read_only || db->rp)
+            return TSDB_ERR_READONLY;
+        if (db->leader_open && !db->rp && !eng_jr(db))
+            return TSDB_ERR_UNAVAILABLE;
+    }
+    int rc = eng_check(db);
+    if (rc != 0)
+        return rc;
+    int stype = eng_series_type(db, sid);
+    if (stype < 0)
+        return TSDB_ERR_NOTFOUND;
+    if (!lossy_summary_pol_valid(stype, pol, db->partition_ms))
+        return TSDB_ERR_INVALID;
+
+    bool pinned = false;
+    pthread_mutex_lock(&db->lossy_lock);
+    if (eng_check(db) != 0 || db->lossy.broken) {
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    if (is_replica && rep_off < db->lossy.size) {
+        uint8_t have[LOSSY_SUMMARY_REC_SIZE], want[LOSSY_SUMMARY_REC_SIZE];
+        lossy_summary_rec_pack(want, rep_off, sid, pol);
+        ssize_t r = db->lossy.fd >= 0 ? pread(db->lossy.fd, have, LOSSY_SUMMARY_REC_SIZE, (off_t)rep_off) : -1;
+        rc = (r == LOSSY_SUMMARY_REC_SIZE && memcmp(have, want, LOSSY_SUMMARY_REC_SIZE) == 0) ? 0 : TSDB_ERR_CORRUPT;
+        goto out_unlock;
+    }
+    if (is_replica && rep_off != db->lossy.size) {
+        rc = TSDB_ERR_CORRUPT;
+        goto out_unlock;
+    }
+
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    int64_t old_iv = 0;
+    if (sid < db->lossy.sum_cap)
+        old_iv = db->lossy.sum[sid].locked_interval_ms ? db->lossy.sum[sid].locked_interval_ms
+                                                       : db->lossy.sum[sid].interval_ms;
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (old_iv > 0 && pol->interval_ms > 0 && old_iv != pol->interval_ms) {
+        rc = is_replica ? TSDB_ERR_CORRUPT : TSDB_ERR_INVALID;
+        goto out_unlock;
+    }
+
+    rc = lossy_ensure_file_locked(db, false);
+    if (rc != 0)
+        goto out_unlock;
+    uint64_t off = db->lossy.size;
+    if (!is_replica && eng_jr(db)) {
+        lossy_pin_begin(db);
+        pinned = true;
+        rc = lossy_emit_summary_marker_locked(db, sid, pol, off);
+        if (rc != 0) {
+            lossy_pin_end(db, rc);
+            pinned = false;
+            goto out_unlock;
+        }
+    }
+
+    uint8_t rec[LOSSY_SUMMARY_REC_SIZE];
+    lossy_summary_rec_pack(rec, off, sid, pol);
+    ssize_t wr = pwrite(db->lossy.fd, rec, LOSSY_SUMMARY_REC_SIZE, (off_t)off);
+    if (wr != LOSSY_SUMMARY_REC_SIZE || (db->opt.fsync && tsdb_fdatasync(db->lossy.fd) != 0)) {
+        db->lossy.broken = true;
+        eng_fail(db, "append summary record to LOSSY",
+                 wr >= 0 && wr != LOSSY_SUMMARY_REC_SIZE ? ENOSPC : errno);
+        if (pinned)
+            lossy_pin_end(db, TSDB_ERR_IO);
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    db->lossy.size = off + LOSSY_SUMMARY_REC_SIZE;
+    db->lossy.nonfiner_size = db->lossy.size;
+
+    pthread_rwlock_wrlock(&db->lossy_rw);
+    rc = sum_reserve_locked(&db->lossy, sid);
+    if (rc == 0) {
+        db->lossy.sum[sid].summarize_after_ms = pol->summarize_after_ms;
+        db->lossy.sum[sid].interval_ms = pol->interval_ms;
+        if (pol->interval_ms > 0)
+            db->lossy.sum[sid].locked_interval_ms = pol->interval_ms;
+        db->lossy.sum[sid].has_explicit = true;
+        db->lossy.sum[sid].next_off = off + LOSSY_SUMMARY_REC_SIZE;
+        if (pol->summarize_after_ms > 0)
+            atomic_store_explicit(&db->has_summary, true, memory_order_release);
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (rc != 0) {
+        db->lossy.broken = true;
+        eng_fail(db, "commit summary policy in memory", ENOMEM);
+        if (pinned)
+            lossy_pin_end(db, TSDB_ERR_IO);
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    if (pinned)
+        lossy_pin_end(db, 0);
+out_unlock:
+    pthread_mutex_unlock(&db->lossy_lock);
+    return rc;
+}
+
+int eng_series_set_summary(eng *db, uint32_t sid, const tsdb_summary_policy *pol)
+{
+    return series_set_summary_impl(db, sid, pol, false, 0);
+}
+
+int eng_series_summary_get(eng *db, uint32_t sid, tsdb_summary_policy *out)
+{
+    if (!out)
+        return TSDB_ERR_INVALID;
+    out->summarize_after_ms = 0;
+    out->interval_ms = 0;
+    if (eng_series_type(db, sid) < 0)
+        return TSDB_ERR_NOTFOUND;
+    if (LIKELY(!atomic_load_explicit(&db->has_summary, memory_order_acquire)))
+        return 0;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    if (sid < db->lossy.sum_cap) {
+        out->summarize_after_ms = db->lossy.sum[sid].summarize_after_ms;
+        out->interval_ms = db->lossy.sum[sid].interval_ms;
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    return 0;
+}
+
+bool eng_series_has_summary(const eng *db, uint32_t sid)
+{
+    if (LIKELY(!atomic_load_explicit(&db->has_summary, memory_order_acquire)))
+        return false;
+    bool has = false;
+    pthread_rwlock_rdlock(&((eng *)db)->lossy_rw);
+    if (sid < db->lossy.sum_cap)
+        has = (db->lossy.sum[sid].summarize_after_ms > 0 && db->lossy.sum[sid].interval_ms > 0) ||
+              db->lossy.sum[sid].locked_interval_ms > 0;
+    pthread_rwlock_unlock(&((eng *)db)->lossy_rw);
+    return has;
+}
+
+int eng_summary_rule_validate(uint32_t sel_kind, const char *pattern, const tsdb_summary_policy *pol, uint32_t flags,
+                              int64_t partition_ms, uint32_t *norm_kind, char *norm_pat, size_t *norm_len)
+{
+    if (!pol || (flags & ~TSDB_LOSSY_RULE_EXISTING) != 0)
+        return TSDB_ERR_INVALID;
+    if (!lossy_summary_pol_valid(TSDB_FLOAT64, pol, partition_ms))
+        return TSDB_ERR_INVALID;
+    size_t plen = pattern ? strlen(pattern) : 0;
+    int rc = lossy_sel_normalize(sel_kind, pattern, plen, norm_kind, norm_pat, norm_len);
+    if (rc != 0)
+        return rc;
+    if (*norm_kind == TSDB_LOSSY_SEL_GLOB && *norm_len > 0 && lg_compile(norm_pat, *norm_len, NULL) == 0)
+        return TSDB_ERR_INVALID;
+    return 0;
+}
+
+static int summary_rule_add_impl(eng *db, uint32_t sel_kind, const char *pattern, size_t pat_len,
+                                 const tsdb_summary_policy *pol, uint32_t flags, bool is_replica, uint64_t rep_rid,
+                                 uint32_t rep_first_id, uint64_t rep_off, uint64_t *rule_id_out)
+{
+    if (!is_replica) {
+        if (db->opt.read_only || db->rp)
+            return TSDB_ERR_READONLY;
+        if (db->leader_open && !db->rp && !eng_jr(db))
+            return TSDB_ERR_UNAVAILABLE;
+    }
+    int rc = eng_check(db);
+    if (rc != 0)
+        return rc;
+
+    size_t total = LOSSY_RULE_HDR_SIZE + pad8(pat_len);
+    bool pinned = false;
+    uint32_t *apply_sids = NULL;
+    size_t n_apply = 0, cap_apply = 0;
+
+    pthread_mutex_lock(&db->series.append_lock);
+    pthread_mutex_lock(&db->lossy_lock);
+
+    if (eng_check(db) != 0 || db->lossy.broken) {
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    uint32_t nseries = eng_series_count(db);
+    uint32_t first_id = is_replica ? rep_first_id : nseries;
+    if (is_replica && rep_first_id > nseries) {
+        rc = TSDB_ERR_CORRUPT;
+        goto out_unlock;
+    }
+    if (is_replica && rep_off < db->lossy.size) {
+        uint8_t *want = malloc(total), *have = malloc(total);
+        if (!want || !have) {
+            free(want);
+            free(have);
+            rc = TSDB_ERR_NOMEM;
+            goto out_unlock;
+        }
+        lossy_sum_rule_rec_pack(want, rep_off, rep_rid, first_id, sel_kind, pattern, pat_len, pol, flags);
+        ssize_t r = db->lossy.fd >= 0 ? pread(db->lossy.fd, have, total, (off_t)rep_off) : -1;
+        rc = (r == (ssize_t)total && memcmp(have, want, total) == 0) ? 0 : TSDB_ERR_CORRUPT;
+        free(want);
+        free(have);
+        goto out_unlock;
+    }
+    if (is_replica && rep_off != db->lossy.size) {
+        rc = TSDB_ERR_CORRUPT;
+        goto out_unlock;
+    }
+
+    if ((flags & TSDB_LOSSY_RULE_EXISTING) && first_id > 0) {
+        struct lossy_glob_prog *gp = NULL;
+        if (sel_kind == TSDB_LOSSY_SEL_GLOB && pat_len > 0) {
+            size_t need = lg_compile(pattern, pat_len, NULL);
+            if (!need) {
+                rc = TSDB_ERR_INVALID;
+                goto out_unlock;
+            }
+            gp = malloc(need);
+            if (!gp) {
+                rc = TSDB_ERR_NOMEM;
+                goto out_unlock;
+            }
+            lg_compile(pattern, pat_len, gp);
+        }
+        pthread_rwlock_rdlock(&db->lossy_rw);
+        for (uint32_t s = 0; s < first_id; s++) {
+            int st = series_type(&db->series, s);
+            if (!lossy_summary_type_ok(st))
+                continue;
+            const char *sn = series_name(&db->series, s);
+            if (!sn)
+                continue;
+            size_t sl = strlen(sn);
+            bool hit = (sel_kind == TSDB_LOSSY_SEL_ALL)
+                           ? true
+                           : (sel_kind == TSDB_LOSSY_SEL_GLOB && gp ? lg_run_prog(gp, sn, sl)
+                                                                    : lossy_sel_matches(sel_kind, pattern, pat_len, sn, sl));
+            if (!hit)
+                continue;
+            int64_t old_iv = 0;
+            if (s < db->lossy.sum_cap)
+                old_iv = db->lossy.sum[s].locked_interval_ms ? db->lossy.sum[s].locked_interval_ms
+                                                             : db->lossy.sum[s].interval_ms;
+            if (old_iv > 0 && pol->interval_ms > 0 && old_iv != pol->interval_ms) {
+                rc = is_replica ? TSDB_ERR_CORRUPT : TSDB_ERR_INVALID;
+                break;
+            }
+            if (n_apply == cap_apply) {
+                size_t nc = cap_apply ? cap_apply * 2 : 16;
+                uint32_t *na = realloc(apply_sids, nc * sizeof *na);
+                if (!na) {
+                    rc = TSDB_ERR_NOMEM;
+                    break;
+                }
+                apply_sids = na;
+                cap_apply = nc;
+            }
+            apply_sids[n_apply++] = s;
+        }
+        pthread_rwlock_unlock(&db->lossy_rw);
+        free(gp);
+        if (rc != 0) {
+            free(apply_sids);
+            goto out_unlock;
+        }
+    }
+
+    rc = lossy_ensure_file_locked(db, false);
+    if (rc != 0) {
+        free(apply_sids);
+        goto out_unlock;
+    }
+    uint64_t rid = is_replica ? rep_rid : db->lossy.next_sum_rule_id;
+    uint64_t off = db->lossy.size;
+    /* Allocate and pack record buffer BEFORE emitting the replication marker so OOM can never diverge replicas. */
+    uint8_t *rec = malloc(total);
+    if (!rec) {
+        free(apply_sids);
+        rc = TSDB_ERR_NOMEM;
+        goto out_unlock;
+    }
+    lossy_sum_rule_rec_pack(rec, off, rid, first_id, sel_kind, pattern, pat_len, pol, flags);
+
+    if (!is_replica && eng_jr(db)) {
+        lossy_pin_begin(db);
+        pinned = true;
+        rc = lossy_emit_sum_rule_marker_locked(db, rid, first_id, sel_kind, pattern, pat_len, pol, flags, off);
+        if (rc != 0) {
+            lossy_pin_end(db, rc);
+            pinned = false;
+            free(rec);
+            free(apply_sids);
+            goto out_unlock;
+        }
+    }
+
+    ssize_t wr = pwrite(db->lossy.fd, rec, total, (off_t)off);
+    free(rec);
+    if (wr != (ssize_t)total || (db->opt.fsync && tsdb_fdatasync(db->lossy.fd) != 0)) {
+        db->lossy.broken = true;
+        eng_fail(db, "append summary rule to LOSSY", wr >= 0 && wr != (ssize_t)total ? ENOSPC : errno);
+        if (pinned)
+            lossy_pin_end(db, TSDB_ERR_IO);
+        free(apply_sids);
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    db->lossy.size = off + total;
+    db->lossy.nonfiner_size = db->lossy.size;
+
+    pthread_rwlock_wrlock(&db->lossy_rw);
+    rc = sum_rule_push_locked(&db->lossy, rid, first_id, UINT32_MAX, sel_kind, pattern, pat_len, pol, flags,
+                              off + total);
+    if (rc == 0) {
+        if (pol->summarize_after_ms > 0)
+            atomic_store_explicit(&db->has_summary, true, memory_order_release);
+        for (size_t i = 0; i < n_apply && rc == 0; i++) {
+            uint32_t s = apply_sids[i];
+            rc = sum_reserve_locked(&db->lossy, s);
+            if (rc == 0) {
+                db->lossy.sum[s].summarize_after_ms = pol->summarize_after_ms;
+                db->lossy.sum[s].interval_ms = pol->interval_ms;
+                if (pol->interval_ms > 0)
+                    db->lossy.sum[s].locked_interval_ms = pol->interval_ms;
+                db->lossy.sum[s].has_explicit = true;
+                db->lossy.sum[s].next_off = off + total;
+            }
+        }
+    }
+    if (rc == 0 && first_id > db->lossy.sum_applied_nseries)
+        db->lossy.sum_applied_nseries = first_id;
+    pthread_rwlock_unlock(&db->lossy_rw);
+    free(apply_sids);
+
+    if (rc != 0) {
+        db->lossy.broken = true;
+        eng_fail(db, "commit summary rule in memory", ENOMEM);
+        if (pinned)
+            lossy_pin_end(db, TSDB_ERR_IO);
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    if (pinned)
+        lossy_pin_end(db, 0);
+    if (rule_id_out)
+        *rule_id_out = rid;
+
+out_unlock:
+    pthread_mutex_unlock(&db->lossy_lock);
+    pthread_mutex_unlock(&db->series.append_lock);
+    return rc;
+}
+
+int eng_summary_rule_add(eng *db, uint32_t volume, uint32_t sel_kind, const char *pattern,
+                         const tsdb_summary_policy *pol, uint32_t flags, uint64_t *rule_id)
+{
+    (void)volume;
+    uint32_t norm_kind = 0;
+    char norm_pat[TSDB_LOSSY_RULE_PAT_MAX];
+    size_t norm_len = 0;
+    int rc = eng_summary_rule_validate(sel_kind, pattern, pol, flags, db->partition_ms, &norm_kind, norm_pat,
+                                       &norm_len);
+    if (rc != 0)
+        return rc;
+    return summary_rule_add_impl(db, norm_kind, norm_pat, norm_len, pol, flags, false, 0, 0, 0, rule_id);
+}
+
+static int summary_rule_drop_impl(eng *db, uint64_t rule_id, bool is_replica, uint32_t rep_end_id, uint64_t rep_off)
+{
+    if (!is_replica) {
+        if (db->opt.read_only || db->rp)
+            return TSDB_ERR_READONLY;
+        if (db->leader_open && !db->rp && !eng_jr(db))
+            return TSDB_ERR_UNAVAILABLE;
+    }
+    if (rule_id == 0)
+        return TSDB_ERR_INVALID;
+    int rc = eng_check(db);
+    if (rc != 0)
+        return rc;
+
+    bool pinned = false;
+    pthread_mutex_lock(&db->series.append_lock);
+    pthread_mutex_lock(&db->lossy_lock);
+
+    if (eng_check(db) != 0 || db->lossy.broken) {
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    uint32_t nseries = eng_series_count(db);
+    uint32_t end_id = is_replica ? rep_end_id : nseries;
+    if (is_replica && rep_end_id > nseries) {
+        rc = TSDB_ERR_CORRUPT;
+        goto out_unlock;
+    }
+    if (is_replica && rep_off < db->lossy.size) {
+        uint8_t have[LOSSY_REC_SIZE], want[LOSSY_REC_SIZE];
+        lossy_sum_rule_drop_pack(want, rep_off, rule_id, end_id);
+        ssize_t r = db->lossy.fd >= 0 ? pread(db->lossy.fd, have, LOSSY_REC_SIZE, (off_t)rep_off) : -1;
+        rc = (r == LOSSY_REC_SIZE && memcmp(have, want, LOSSY_REC_SIZE) == 0) ? 0 : TSDB_ERR_CORRUPT;
+        goto out_unlock;
+    }
+    if (is_replica && rep_off != db->lossy.size) {
+        rc = TSDB_ERR_CORRUPT;
+        goto out_unlock;
+    }
+
+    ssize_t idx = sum_rule_find_idx_locked(&db->lossy, rule_id);
+    if (idx < 0 || db->lossy.sum_rules[idx].end_id != UINT32_MAX) {
+        rc = is_replica ? TSDB_ERR_CORRUPT : TSDB_ERR_NOTFOUND;
+        goto out_unlock;
+    }
+
+    rc = lossy_ensure_file_locked(db, false);
+    if (rc != 0)
+        goto out_unlock;
+    uint64_t off = db->lossy.size;
+    if (!is_replica && eng_jr(db)) {
+        lossy_pin_begin(db);
+        pinned = true;
+        rc = lossy_emit_sum_rule_drop_marker_locked(db, rule_id, end_id, off);
+        if (rc != 0) {
+            lossy_pin_end(db, rc);
+            pinned = false;
+            goto out_unlock;
+        }
+    }
+
+    uint8_t rec[LOSSY_REC_SIZE];
+    lossy_sum_rule_drop_pack(rec, off, rule_id, end_id);
+    ssize_t wr = pwrite(db->lossy.fd, rec, LOSSY_REC_SIZE, (off_t)off);
+    if (wr != LOSSY_REC_SIZE || (db->opt.fsync && tsdb_fdatasync(db->lossy.fd) != 0)) {
+        db->lossy.broken = true;
+        eng_fail(db, "append summary rule drop to LOSSY", wr >= 0 && wr != LOSSY_REC_SIZE ? ENOSPC : errno);
+        if (pinned)
+            lossy_pin_end(db, TSDB_ERR_IO);
+        rc = TSDB_ERR_IO;
+        goto out_unlock;
+    }
+    db->lossy.size = off + LOSSY_REC_SIZE;
+    db->lossy.nonfiner_size = db->lossy.size;
+
+    pthread_rwlock_wrlock(&db->lossy_rw);
+    db->lossy.sum_rules[idx].end_id = end_id;
+    db->lossy.sum_rules[idx].drop_off = off + LOSSY_REC_SIZE;
+    pthread_rwlock_unlock(&db->lossy_rw);
+    if (pinned)
+        lossy_pin_end(db, 0);
+
+out_unlock:
+    pthread_mutex_unlock(&db->lossy_lock);
+    pthread_mutex_unlock(&db->series.append_lock);
+    return rc;
+}
+
+int eng_summary_rule_drop(eng *db, uint64_t rule_id)
+{
+    return summary_rule_drop_impl(db, rule_id, false, 0, 0);
+}
+
+int eng_summary_rule_list(eng *db, uint32_t volume, tsdb_summary_rule *out, size_t cap, size_t *count)
+{
+    if (!count)
+        return TSDB_ERR_INVALID;
+    *count = 0;
+    pthread_rwlock_rdlock(&db->lossy_rw);
+    size_t n = 0;
+    for (size_t i = 0; i < db->lossy.nsum_rules; i++) {
+        const lossy_sum_rule_entry *r = &db->lossy.sum_rules[i];
+        if (r->end_id != UINT32_MAX)
+            continue;
+        if (out && n < cap) {
+            tsdb_summary_rule *d = &out[n];
+            memset(d, 0, sizeof *d);
+            d->id = r->id;
+            d->volume = volume;
+            d->flags = r->flags;
+            d->sel_kind = r->sel_kind;
+            d->first_id = r->first_id;
+            d->policy = r->policy;
+            if (r->pat_len > 0 && r->pattern)
+                memcpy(d->pattern, r->pattern, r->pat_len);
+        }
+        n++;
+    }
+    pthread_rwlock_unlock(&db->lossy_rw);
+    *count = n;
+    return 0;
+}
+
+int lossy_apply_summary_marker(eng *db, const struct mk_lossy *ml)
+{
+    if (!ml)
+        return TSDB_ERR_INVALID;
+    tsdb_summary_policy pol = {
+        .summarize_after_ms = ml->summarize_after_ms,
+        .interval_ms = ml->interval_ms,
+    };
+    return series_set_summary_impl(db, ml->series, &pol, true, ml->record_off);
+}
+
+int lossy_apply_summary_rule_marker(eng *db, const struct mk_lossy *ml)
+{
+    if (!ml)
+        return TSDB_ERR_INVALID;
+    tsdb_summary_policy pol = {
+        .summarize_after_ms = ml->summarize_after_ms,
+        .interval_ms = ml->interval_ms,
+    };
+    return summary_rule_add_impl(db, ml->sel_kind, ml->name ? ml->name : "", ml->name_len, &pol, ml->rule_flags, true,
+                                 ml->rule_id, ml->series, ml->record_off, NULL);
+}
+
+int lossy_apply_summary_rule_drop_marker(eng *db, const struct mk_lossy *ml)
+{
+    if (!ml)
+        return TSDB_ERR_INVALID;
+    return summary_rule_drop_impl(db, ml->rule_id, true, ml->series, ml->record_off);
 }

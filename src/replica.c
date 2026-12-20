@@ -2372,6 +2372,13 @@ static int apply_marker(eng *db, struct replica *rp, uint64_t seq, const wal_rec
     case MK_RETENTION:
         return eng_retention_apply(db, m.u.retention.series, m.u.retention.limit_ms, m.u.retention.record_off);
     case MK_LOSSY:
+        if (m.flags & MK_LOSSY_SUMMARY) {
+            if (m.flags & MK_LOSSY_RULE)
+                return lossy_apply_summary_rule_marker(db, &m.u.lossy);
+            if (m.flags & MK_LOSSY_RULE_DROP)
+                return lossy_apply_summary_rule_drop_marker(db, &m.u.lossy);
+            return lossy_apply_summary_marker(db, &m.u.lossy);
+        }
         if (m.flags & MK_LOSSY_CREATE)
             return lossy_apply_create_marker(db, &m.u.lossy);
         if (m.flags & MK_LOSSY_RULE)

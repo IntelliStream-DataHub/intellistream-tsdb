@@ -406,12 +406,13 @@ int tsdb_series_create_lossy(tsdb *db, const char *name, tsdb_type type, const c
   (`SET_RETENTION_ALL`'s discards it, `server/tsdbd.c:6252-6313`). Mutants `rulebodydrop` (remote volumes' counts read
   0), `rulepartialwire` (records under wire status `TSDB_ERR_PARTIAL`: the C client decodes protocol 13's body, the
   Java client throws without them), `ruleunavailextra` (two entries for one volume).
-- **P7. `LAST_STATS` length follows the other side's HELLO, both ways.** tsdbd sends the longer 112-byte reply (5.8)
-  only to a connection whose HELLO said 17 or more, and the 88-byte one to a protocol-16 client; a protocol-17 client
-  takes 88 bytes from a protocol-16 server, its three new fields 0, which is right there (that build refuses a volume
-  with `requires=lossy`). `STATS_SERIES` keeps its fixed 176-byte records for every client
-  (`include/tsdb_protocol.h:431`); series info reads the history with op 58. Mutants `statsalways` (the long reply to
-  every client), `stats112only` (a client accepts only 112 bytes and reports `CORRUPT`).
+- **P7. `LAST_STATS` length follows the other side's HELLO, both ways.** tsdbd sends the longer 128-byte reply (5.8,
+  including Phase D's `rows_from_summary`/`granules_from_summary`) only to a connection whose HELLO said 17 or more,
+  and the 88-byte one to a protocol-16 client; a protocol-17 client takes 88 bytes from a protocol-16 server, its new
+  fields 0, which is right there (that build refuses a volume with `requires=lossy`). `STATS_SERIES` keeps its fixed
+  176-byte records for every client (`include/tsdb_protocol.h:431`); series info reads the history with op 58. Mutants
+  `statsalways` (the long reply to every client), `stats112only` (a client accepts only the long reply and reports
+  `CORRUPT`).
 - **Rights** (decision D8): recommended, reuse `TSDB_RIGHT_RETENTION` (both decide what is kept) on the series for 55
   and 56, on `all` for 57; 59 needs `TSDB_RIGHT_CREATE` and `TSDB_RIGHT_RETENTION`; 58 needs `TSDB_RIGHT_READ`. A write
   with `TSDB_EXACT` needs the write's own rights **and** the setting's right on every series it writes: whoever may
@@ -886,9 +887,8 @@ bad range with the raw data from its source with the flag (D15).
      `max_rel_error x max(|v|, smallest normal float)` (the second term covers subnormals);
    - `lossy_flags` (u32 bits: `STEP` 1, `MANTISSA` 2, `DEADBAND` 4, `SWINGDOOR` 8).
 
-   All 0 means exact. New fields at the end of `tsdb_query_stats` (24 bytes with a u32 of padding, ABI bump), in
-   `LAST_STATS` for protocol-17 connections (112 bytes, P7), and in the forwarding tail. They are there from phase Q,
-   so phase E changes neither the ABI nor the protocol. The CLI prints them after `query` (beside its elapsed time) and
+   All 0 means exact. New fields at the end of `tsdb_query_stats` (ABI bump), in `LAST_STATS` for protocol-17
+   connections (128 bytes with Phase D's summary counters, P7), and in the forwarding tail. The CLI prints them after `query` (beside its elapsed time) and
    `latest` (which prints no statistics today): `values within ±0.005 (lossy)`, `values within ±0.0122% (lossy)`, both
    joined by "and", and for a filter `rows filtered (deadband ±0.5): counts, sums and plain means count kept rows only;
    use the TWA`; the clients give the same warning when a plain mean, count or sum is asked of such a series (6.4).

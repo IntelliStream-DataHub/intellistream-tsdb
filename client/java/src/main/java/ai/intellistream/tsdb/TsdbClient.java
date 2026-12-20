@@ -4405,6 +4405,8 @@ public final class TsdbClient implements AutoCloseable {
                 maxRel = in.getDouble();
                 lossyFlags = in.getInt();
                 in.getInt();
+                in.getLong();
+                in.getLong();
             }
             q = new QueryStats(elapsedS, rows, rowsDecoded, rowsFromStats, memtableRows, bytes, bytesRead,
                     parts, granules, granulesFromStats, resultRows, maxAbs, maxRel, lossyFlags);

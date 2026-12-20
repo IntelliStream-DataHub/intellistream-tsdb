@@ -1161,6 +1161,8 @@ int eng_latest(eng *db, const uint32_t *local, size_t n, const int64_t *ends, in
     if (!need)
         return TSDB_ERR_NOMEM;
     lt_sec hints = {0};
+    bool vol_has_sum = atomic_load_explicit(&db->has_summary, memory_order_acquire);
+    size_t nsearch = 0, ntable = 0;
     for (size_t i = 0; i < n; i++) {
         out[i] = (latest_row){.kind = LK_NONE_};
         int ty = eng_series_type(db, local[i]);
@@ -1169,14 +1171,18 @@ int eng_latest(eng *db, const uint32_t *local, size_t n, const int64_t *ends, in
             continue;
         }
         out[i].type = (uint8_t)ty;
+        if (vol_has_sum && eng_series_has_summary(db, local[i])) {
+            need[i] = true;
+            nsearch++;
+        }
     }
     /* the ids that name a series, in holds of at most LH_MAX */
     uint32_t ids[LH_MAX];
     size_t pos[LH_MAX];
-    size_t m = 0, nsearch = 0, nanswered = 0;
+    size_t m = 0;
     uint64_t n_nn = 0, n_floor = 0;
     for (size_t i = 0; i <= n; i++) {
-        if (i < n && out[i].status == 0) {
+        if (i < n && out[i].status == 0 && !need[i]) {
             ids[m] = local[i];
             pos[m++] = i;
         }
@@ -1193,14 +1199,16 @@ int eng_latest(eng *db, const uint32_t *local, size_t n, const int64_t *ends, in
             for (size_t k = 0; k < m; k++) {
                 out[pos[k]] = tmp[k];
                 need[pos[k]] = nd[k];
-                nsearch += nd[k];
+                if (nd[k])
+                    nsearch++;
+                else
+                    ntable++;
             }
-            nanswered += m;
             m = 0;
         }
     }
-    if (nanswered > nsearch)
-        atomic_fetch_add_explicit(&t->st_table, nanswered - nsearch, memory_order_relaxed);
+    if (ntable)
+        atomic_fetch_add_explicit(&t->st_table, ntable, memory_order_relaxed);
     if (nsearch)
         atomic_fetch_add_explicit(&t->st_search, nsearch, memory_order_relaxed);
     if (n_nn)

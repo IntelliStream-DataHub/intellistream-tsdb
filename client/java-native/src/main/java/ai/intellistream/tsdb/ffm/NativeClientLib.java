@@ -114,7 +114,9 @@ public final class NativeClientLib {
     static final StructLayout QUERY_OPTS = MemoryLayout.structLayout(
             JAVA_INT.withName("order"),
             MemoryLayout.paddingLayout(4),
-            SIZE_T.withName("limit")).withName("tsdb_query_opts");
+            SIZE_T.withName("limit"),
+            JAVA_INT.withName("flags"),
+            MemoryLayout.paddingLayout(4)).withName("tsdb_query_opts");
 
     /** {@code tsdb_query_stats} from {@code include/tsdb.h}. */
     static final StructLayout QUERY_STATS = MemoryLayout.structLayout(
@@ -132,7 +134,9 @@ public final class NativeClientLib {
             JAVA_DOUBLE.withName("max_abs_error"),
             JAVA_DOUBLE.withName("max_rel_error"),
             JAVA_INT.withName("lossy_flags"),
-            JAVA_INT.withName("lossy_pad_")).withName("tsdb_query_stats");
+            JAVA_INT.withName("lossy_pad_"),
+            JAVA_LONG.withName("rows_from_summary"),
+            JAVA_LONG.withName("granules_from_summary")).withName("tsdb_query_stats");
 
     /** {@code tsdb_stats} from {@code include/tsdb.h}. */
     static final StructLayout STATS = MemoryLayout.structLayout(

@@ -3144,12 +3144,14 @@ impl Client {
                 max_rel_error: 0.0,
                 lossy_flags: 0,
             };
-            // P7: protocol 17 servers return 112 bytes; protocol 16 servers return 88 bytes.
-            if c.body.len() == 112 {
+            // P7: protocol 17 servers return 128 bytes; protocol 16 servers return 88 bytes.
+            if c.body.len() == 128 {
                 st.max_abs_error = r.f64()?;
                 st.max_rel_error = r.f64()?;
                 st.lossy_flags = r.u32()?;
                 let _pad = r.u32()?;
+                let _rows_from_summary = r.u64()?;
+                let _granules_from_summary = r.u64()?;
             }
             end(&r)?;
             Ok(st)

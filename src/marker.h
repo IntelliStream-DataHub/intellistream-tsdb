@@ -123,11 +123,14 @@ typedef struct mk_session {
  *                       of 1..TSDB_LOSSY_HISTORY_MAX entries (24 bytes each, or 32 bytes each
  *                       when OR'd with MK_LOSSY_FILTER; no separate MK_SERIES)
  *   MK_LOSSY_RULE:      rule-add record (48-byte hdr, or 56-byte hdr when OR'd with MK_LOSSY_FILTER)
- *   MK_LOSSY_RULE_DROP: rule-drop record (end_id, rule_id, record_off) */
+ *   MK_LOSSY_RULE_DROP: rule-drop record (end_id, rule_id, record_off)
+ *   MK_LOSSY_SUMMARY:   per-series summary policy (32-byte body: sid, summarize_after_ms, interval_ms, record_off),
+ *                       summary rule-add (OR'd with MK_LOSSY_RULE), or summary rule-drop (OR'd with MK_LOSSY_RULE_DROP) */
 #define MK_LOSSY_CREATE 1u
 #define MK_LOSSY_RULE 2u
 #define MK_LOSSY_RULE_DROP 4u
 #define MK_LOSSY_FILTER 8u
+#define MK_LOSSY_SUMMARY 16u
 #define MK_LOSSY_HIST_ENTRY 24u
 #define MK_LOSSY_FILTER_HIST_ENTRY 32u
 #define MK_LOSSY_HIST_MAX 1024u
@@ -156,6 +159,8 @@ typedef struct mk_lossy {
     uint16_t sel_kind;   /* RULE: TSDB_SEL_ALL .. TSDB_SEL_GLOB */
     uint16_t rule_flags; /* RULE: 0 or TSDB_LOSSY_RULE_EXISTING */
     uint8_t is_filter;   /* 1 when marker carries MK_LOSSY_FILTER (set by mk_decode and callers) */
+    int64_t summarize_after_ms; /* MK_LOSSY_SUMMARY: horizon age in ms (0 = disabled) */
+    int64_t interval_ms;        /* MK_LOSSY_SUMMARY: interval width in ms (0 = disabled) */
 } mk_lossy;
 
 typedef struct mk_drop {

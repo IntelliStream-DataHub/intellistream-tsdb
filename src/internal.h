@@ -231,11 +231,13 @@ static inline void slot_put(void *v, size_t w, size_t i, uint64_t x)
 typedef struct qstats {
     atomic_uint_fast64_t rows_decoded, rows_from_stats, memtable_rows, bytes_read, young_bytes_read;
     atomic_uint_fast64_t parts, granules, granules_from_stats;
+    atomic_uint_fast64_t rows_from_summary, granules_from_summary;
     atomic_uint_fast64_t lossy_abs_bits, lossy_rel_bits, lossy_flags;
     bool unshared; /* thread-private worker accumulator: avoids lock xadd on every granule */
 } qstats;
 extern __thread qstats *cur_qstats;
 extern __thread bool cur_qstats_probe; /* true during internal timestamp probes (A4d): never note lossy bounds */
+extern __thread uint32_t cur_qopt_flags; /* TSDB_QOPT_* for the calling thread's active query */
 static inline void qstats_max_double(atomic_uint_fast64_t *slot, double v, bool unshared)
 {
     if (!(v > 0.0))
@@ -306,6 +308,10 @@ static inline void qstats_fold(qstats *dst, const qstats *src)
         atomic_fetch_add_explicit(&dst->granules, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->granules_from_stats, memory_order_relaxed)))
         atomic_fetch_add_explicit(&dst->granules_from_stats, v, memory_order_relaxed);
+    if ((v = atomic_load_explicit(&src->rows_from_summary, memory_order_relaxed)))
+        atomic_fetch_add_explicit(&dst->rows_from_summary, v, memory_order_relaxed);
+    if ((v = atomic_load_explicit(&src->granules_from_summary, memory_order_relaxed)))
+        atomic_fetch_add_explicit(&dst->granules_from_summary, v, memory_order_relaxed);
     if ((v = atomic_load_explicit(&src->lossy_flags, memory_order_relaxed))) {
         double a = 0.0, r = 0.0;
         uint64_t ab = atomic_load_explicit(&src->lossy_abs_bits, memory_order_relaxed);
@@ -1100,6 +1106,11 @@ enum {
 static inline bool gx_is_summary(const part *p, uint32_t i)
 {
     return (gix_get(&p->ix, i, GF_FLAGS) & GT_SUMMARY) != 0;
+}
+static inline bool gix_may_have_summary(const part *p)
+{
+    const gix_field *c = &p->ix.f[GF_FLAGS];
+    return c->width != 0 || c->slope != 0 || (c->base & GT_SUMMARY) != 0;
 }
 static inline uint32_t gx_count(const part *p, uint32_t i) { return (uint32_t)gix_get(&p->ix, i, GF_COUNT); }
 static inline int64_t gx_ts_min(const part *p, uint32_t i) { return (int64_t)gix_get(&p->ix, i, GF_TSMIN); }
@@ -2519,6 +2530,10 @@ struct eng {
         atomic_bool has_lossy;  /* fast path: false when no series in volume has active lossy mode */
         uint64_t has_lossy_word_;
     };
+    union {
+        atomic_bool has_summary; /* fast path: false when no series in volume has an active summary policy */
+        uint64_t has_summary_word_;
+    };
     atomic_uint_fast64_t lossy_gen;       /* even when quiescent, odd during a finer change (W5/W7) */
     atomic_uint_fast64_t lossy_finer_seq; /* monotonic finer-change counter for query view isolation (W15) */
     lossy_state lossy;
@@ -3211,6 +3226,7 @@ extern __thread route_cache *cur_route;
 void route_cache_release(route_cache *rc);
 /* One engine's cut on its own (latest.c): taken, then released, by the caller; the qcut is not heap-allocated. */
 int cut_take(struct eng *db, qcut *c);
+int snapshot_cut(struct eng *db, const qcut *c, uint32_t series, size_t w, int64_t start, int64_t end, snapshot *s);
 void cut_release(qcut *c);
 /* A request's cuts (qcuts) keep each engine they cut allocated, with its directory open, until the request ends;
  * a recovery does not wait for them (volumes.c: the engine it replaced is retired by the last cut's drop) */

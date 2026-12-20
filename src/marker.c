@@ -741,7 +741,7 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
             m->u.lossy.name = pl ? (const char *)b + hdr_sz : NULL;
             m->u.lossy.name_len = pl;
             m->u.lossy.is_filter = is_flt ? 1 : 0;
-        } else if (m->flags == MK_LOSSY_RULE_DROP) {
+        } else if (m->flags == MK_LOSSY_RULE_DROP || m->flags == (MK_LOSSY_RULE_DROP | MK_LOSSY_SUMMARY)) {
             /* Fixed 24 bytes: u32 end_id, u32 0, u64 rule_id, u64 record_off. */
             if (bn != 24 || !zeros(b, 4, 8))
                 return TSDB_ERR_CORRUPT;
@@ -753,6 +753,49 @@ int mk_decode(const uint8_t *p, size_t n, mk *m)
             m->u.lossy.series = end_id;
             m->u.lossy.rule_id = rid;
             m->u.lossy.record_off = roff;
+        } else if (m->flags == MK_LOSSY_SUMMARY) {
+            /* Fixed 32 bytes: u32 series, u32 0, i64 summarize_after_ms, i64 interval_ms, u64 record_off. */
+            if (bn != 32 || !zeros(b, 4, 8))
+                return TSDB_ERR_CORRUPT;
+            uint32_t sid = load32(b);
+            int64_t after = (int64_t)get64(b + 8);
+            int64_t iv = (int64_t)get64(b + 16);
+            uint64_t roff = get64(b + 24);
+            if (after < 0 || iv < 0 || (after == 0 && iv != 0) || (after > 0 && iv == 0))
+                return TSDB_ERR_CORRUPT;
+            m->u.lossy.series = sid;
+            m->u.lossy.summarize_after_ms = after;
+            m->u.lossy.interval_ms = iv;
+            m->u.lossy.record_off = roff;
+        } else if (m->flags == (MK_LOSSY_RULE | MK_LOSSY_SUMMARY)) {
+            /* Fixed 48 bytes + pad4(pat_len): u32 first_id, u16 sel_kind, u16 rule_flags, u32 pat_len, u32 0,
+             * i64 summarize_after_ms, i64 interval_ms, u64 rule_id, u64 record_off, then pat[pad4(pat_len)]. */
+            if (bn < 48 || !zeros(b, 12, 16))
+                return TSDB_ERR_CORRUPT;
+            uint32_t first_id = load32(b);
+            uint16_t sk = get16(b + 4);
+            uint16_t rfl = get16(b + 6);
+            uint32_t pl = load32(b + 8);
+            int64_t after = (int64_t)get64(b + 16);
+            int64_t iv = (int64_t)get64(b + 24);
+            uint64_t rid = get64(b + 32);
+            uint64_t roff = get64(b + 40);
+            if (sk > 3 || (rfl & ~1u) != 0 || rid == 0 || pl >= MK_LOSSY_RULE_PAT_MAX ||
+                (sk == 0 ? pl != 0 : pl == 0) || after < 0 || iv < 0 || (after == 0 && iv != 0) ||
+                (after > 0 && iv == 0))
+                return TSDB_ERR_CORRUPT;
+            size_t want_bn = 48 + pad4(pl);
+            if (bn != want_bn || !zeros(b, 48 + pl, want_bn) || (pl > 0 && memchr(b + 48, 0, pl) != NULL))
+                return TSDB_ERR_CORRUPT;
+            m->u.lossy.series = first_id;
+            m->u.lossy.sel_kind = sk;
+            m->u.lossy.rule_flags = rfl;
+            m->u.lossy.summarize_after_ms = after;
+            m->u.lossy.interval_ms = iv;
+            m->u.lossy.rule_id = rid;
+            m->u.lossy.record_off = roff;
+            m->u.lossy.name = pl ? (const char *)b + 48 : NULL;
+            m->u.lossy.name_len = pl;
         } else {
             return TSDB_ERR_CORRUPT;
         }
@@ -882,10 +925,26 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
                                           : (m->u.lossy.name_len == 0 || !m->u.lossy.name)))
                 return TSDB_ERR_INVALID;
             bn = (is_flt ? 56u : 48u) + pad4(m->u.lossy.name_len);
-        } else if (m->flags == MK_LOSSY_RULE_DROP) {
+        } else if (m->flags == MK_LOSSY_RULE_DROP || m->flags == (MK_LOSSY_RULE_DROP | MK_LOSSY_SUMMARY)) {
             if (m->u.lossy.rule_id == 0)
                 return TSDB_ERR_INVALID;
             bn = 24;
+        } else if (m->flags == MK_LOSSY_SUMMARY) {
+            if (m->u.lossy.summarize_after_ms < 0 || m->u.lossy.interval_ms < 0 ||
+                (m->u.lossy.summarize_after_ms == 0 && m->u.lossy.interval_ms != 0) ||
+                (m->u.lossy.summarize_after_ms > 0 && m->u.lossy.interval_ms == 0))
+                return TSDB_ERR_INVALID;
+            bn = 32;
+        } else if (m->flags == (MK_LOSSY_RULE | MK_LOSSY_SUMMARY)) {
+            if (m->u.lossy.sel_kind > 3 || (m->u.lossy.rule_flags & ~1u) != 0 || m->u.lossy.rule_id == 0 ||
+                m->u.lossy.name_len >= MK_LOSSY_RULE_PAT_MAX ||
+                (m->u.lossy.sel_kind == 0 ? m->u.lossy.name_len != 0
+                                          : (m->u.lossy.name_len == 0 || !m->u.lossy.name)) ||
+                m->u.lossy.summarize_after_ms < 0 || m->u.lossy.interval_ms < 0 ||
+                (m->u.lossy.summarize_after_ms == 0 && m->u.lossy.interval_ms != 0) ||
+                (m->u.lossy.summarize_after_ms > 0 && m->u.lossy.interval_ms == 0))
+                return TSDB_ERR_INVALID;
+            bn = 48 + pad4(m->u.lossy.name_len);
         } else {
             return TSDB_ERR_INVALID;
         }
@@ -1076,6 +1135,22 @@ int mk_encode(const mk *m, uint8_t **out, size_t *len)
                 put64(b + 48, (uint64_t)m->u.lossy.max_gap_ms);
             if (m->u.lossy.name_len)
                 memcpy(b + hdr_sz, m->u.lossy.name, m->u.lossy.name_len);
+        } else if (m->flags == MK_LOSSY_SUMMARY) {
+            store32(b, m->u.lossy.series);
+            put64(b + 8, (uint64_t)m->u.lossy.summarize_after_ms);
+            put64(b + 16, (uint64_t)m->u.lossy.interval_ms);
+            put64(b + 24, m->u.lossy.record_off);
+        } else if (m->flags == (MK_LOSSY_RULE | MK_LOSSY_SUMMARY)) {
+            store32(b, m->u.lossy.series);
+            put16(b + 4, m->u.lossy.sel_kind);
+            put16(b + 6, m->u.lossy.rule_flags);
+            store32(b + 8, m->u.lossy.name_len);
+            put64(b + 16, (uint64_t)m->u.lossy.summarize_after_ms);
+            put64(b + 24, (uint64_t)m->u.lossy.interval_ms);
+            put64(b + 32, m->u.lossy.rule_id);
+            put64(b + 40, m->u.lossy.record_off);
+            if (m->u.lossy.name_len)
+                memcpy(b + 48, m->u.lossy.name, m->u.lossy.name_len);
         } else {
             store32(b, m->u.lossy.series);
             put64(b + 8, m->u.lossy.rule_id);

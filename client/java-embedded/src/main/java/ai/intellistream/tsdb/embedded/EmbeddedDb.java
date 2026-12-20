@@ -1233,6 +1233,7 @@ public final class EmbeddedDb implements AutoCloseable {
         if (limit < 0)
             throw new IllegalArgumentException("negative limit");
         MemorySegment o = a.allocate(Native.QUERY_OPTS);
+        o.fill((byte) 0);
         o.set(JAVA_INT, 0, order == Order.DESC ? 1 : 0);
         o.set(SIZE_T, 8, limit);
         return o;

@@ -51,6 +51,7 @@ int main(void)
     S(tsdb_query_opts);
     F(tsdb_query_opts, order);
     F(tsdb_query_opts, limit);
+    F(tsdb_query_opts, flags);
 
     S(tsdb_query_stats);
     F(tsdb_query_stats, elapsed_s);
@@ -68,6 +69,8 @@ int main(void)
     F(tsdb_query_stats, max_rel_error);
     F(tsdb_query_stats, lossy_flags);
     F(tsdb_query_stats, lossy_pad_);
+    F(tsdb_query_stats, rows_from_summary);
+    F(tsdb_query_stats, granules_from_summary);
 
     S(tsdb_stats);
     F(tsdb_stats, parts);

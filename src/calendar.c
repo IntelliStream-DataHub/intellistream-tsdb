@@ -97,6 +97,8 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
     *nout = 0;
     if (sid_malformed(series))
         return TSDB_ERR_INVALID;
+    if (opts && (opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0)
+        return TSDB_ERR_INVALID;
     if (!group || !group->timezone || strcmp(group->timezone, "UTC") == 0)
         return spread ? tsdb_query_spread_group(db, series, start, end, group, opts, (tsdb_spread_bucket **)out, nout)
                       : tsdb_query_group_ex(db, series, start, end, group, opts, (tsdb_bucket **)out, nout);
@@ -161,7 +163,7 @@ static int group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t end, co
             qs = start;
         else
             qe = end;
-        tsdb_query_opts o = {desc ? TSDB_DESC : TSDB_ASC, limit ? limit - nres : 0};
+        tsdb_query_opts o = {desc ? TSDB_DESC : TSDB_ASC, limit ? limit - nres : 0, opts ? opts->flags : 0};
         void *b = NULL;
         size_t nb = 0;
         rc = spread ? tsdb_query_spread_bounds(db, series, qs, qe, bp, n, &o, (tsdb_spread_bucket **)&b, &nb)
@@ -248,6 +250,8 @@ int tsdb_query_twa_group_local(tsdb *db, tsdb_sid series, int64_t start, int64_t
     *out = NULL;
     *nout = 0;
     if (sid_malformed(series))
+        return TSDB_ERR_INVALID;
+    if (opts && (opts->flags & ~TSDB_QOPT_APPROXIMATE) != 0)
         return TSDB_ERR_INVALID;
     if (!group || !group->timezone || strcmp(group->timezone, "UTC") == 0)
         return tsdb_query_twa_group(db, series, start, end, group, opts, out, nout);

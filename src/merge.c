@@ -32,6 +32,7 @@
  * optimize or by the TTL rewrite; a settled partition keeps its expired rows hidden by the queries' clamp.
  */
 #include "ecskip.h"
+#include "summary.h"
 #include "busguard.h"
 #include "internal.h"
 #include "eccold.h"
@@ -172,7 +173,8 @@ typedef struct cursor {
     tomb_set hide; /* tombstones of newer sources */
     uint32_t series, run_end; /* the series of the run holding gi, which ends before entry run_end (0: unknown) */
     uint32_t cut_series;      /* series whose cutoff is cached in g_cut (UINT32_MAX: none) */
-    int64_t g_cut;            /* cached retention cutoff for cut_series */
+    int64_t g_cut;            /* cached retention cutoff for cut_series (interval-aligned if g_sum_iv > 0) */
+    int64_t g_sum_iv;         /* active summary interval_ms for cut_series (0 if none) */
     granule gb;               /* cached GW_TIME + series for current granule gi */
     bool g_filter;            /* cached (g_cut > gb.ts_min || tomb_set_hits) for current granule gi */
 } cursor;
@@ -232,6 +234,33 @@ static inline void cur_heap_sift_down(cursor **h, size_t n, size_t i)
 
 static int64_t cut_of_frozen(const ecd_cut *cuts, size_t ncuts, uint32_t series);
 
+static int64_t merge_cutoff_align(eng *db, uint32_t s, int64_t cut, int64_t *iv_out)
+{
+    int64_t iv = 0;
+    if (cut > INT64_MIN && atomic_load_explicit(&db->has_summary, memory_order_acquire)) {
+        tsdb_summary_policy pol;
+        if (eng_series_summary_get(db, s, &pol) == 0 && pol.summarize_after_ms > 0 && pol.interval_ms > 0) {
+            iv = pol.interval_ms;
+            cut = summary_iv_start(cut, iv);
+        }
+    }
+    if (iv_out)
+        *iv_out = iv;
+    return cut;
+}
+
+static bool merge_summary_expired(const granule *g, int64_t gcut, int64_t sum_iv)
+{
+    if (sum_iv > 0) {
+        int64_t iv_end = summary_iv_end(g->ts_min, sum_iv);
+        int64_t row_end = sat_add(g->ts_max, 1);
+        if (row_end > iv_end)
+            iv_end = row_end;
+        return iv_end <= gcut;
+    }
+    return gcut > g->ts_max;
+}
+
 /* Refreshes the cached granule metadata (GW_TIME, series, cutoff, tombstone hit) once when entering granule gi.
  * Skips fully expired or whole-tombstone-covered summary granules immediately so they never compete on keys or ties. */
 static inline void cur_refresh(eng *db, cursor *c, bool ttl, bool reencode, const ecd_cut *cuts, size_t ncuts,
@@ -245,13 +274,16 @@ static inline void cur_refresh(eng *db, cursor *c, bool ttl, bool reencode, cons
         c->gb.series = s;
         if (ttl && s != c->cut_series) {
             c->cut_series = s;
-            c->g_cut = reencode ? cut_of_frozen(cuts, ncuts, s) : eng_cutoff_at(db, s, now);
+            int64_t raw_cut = reencode ? cut_of_frozen(cuts, ncuts, s) : eng_cutoff_at(db, s, now);
+            c->g_cut = merge_cutoff_align(db, s, raw_cut, &c->g_sum_iv);
         }
         int64_t gcut = ttl ? c->g_cut : INT64_MIN;
-        if (granule_is_summary(&c->gb) &&
-            (gcut > c->gb.ts_max || (c->hide.n && tomb_set_covers(&c->hide, s, c->gb.ts_min, c->gb.ts_max)))) {
-            c->gi++;
-            continue;
+        if (granule_is_summary(&c->gb)) {
+            bool expired = merge_summary_expired(&c->gb, gcut, ttl ? c->g_sum_iv : 0);
+            if (expired || (c->hide.n && tomb_set_covers(&c->hide, s, c->gb.ts_min, c->gb.ts_max))) {
+                c->gi++;
+                continue;
+            }
         }
         c->g_filter = gcut > c->gb.ts_min || (c->hide.n && tomb_set_hits(&c->hide, s, c->gb.ts_min, c->gb.ts_max));
         return;
@@ -403,6 +435,8 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
         for (size_t i = 0; i < keep.n; i++) { /* what retention removes needs no tombstone */
             int64_t cut = reencode ? cut_of_frozen(cuts, ncuts, keep.t[i].series)
                                    : (ttl ? eng_cutoff_at(db, keep.t[i].series, now) : INT64_MIN);
+            if (ttl)
+                cut = merge_cutoff_align(db, keep.t[i].series, cut, NULL);
             if (keep.t[i].end <= cut)
                 continue;
             keep.t[o] = keep.t[i];
@@ -429,6 +463,7 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
         for (size_t i = 0; i < k; i++) {
             cur[i].cut_series = UINT32_MAX;
             cur[i].g_cut = INT64_MIN;
+            cur[i].g_sum_iv = 0;
             if (!cur_done(&cur[i])) {
                 cur_refresh(db, &cur[i], ttl, reencode, cuts, ncuts, now);
                 if (!cur_done(&cur[i]))
@@ -511,7 +546,7 @@ static int merge_parts_ex(eng *db, part **src, size_t k, bool pending, bool reen
              * damaged (D2/D3 refine straddling retention cutoffs and refuse writes/partial deletes below horizon). */
             bool full_tomb = c->hide.n && tomb_set_covers(&c->hide, g->series, g->ts_min, g->ts_max);
             bool hit_tomb = c->hide.n && tomb_set_hits(&c->hide, g->series, g->ts_min, g->ts_max);
-            bool drop = gcut > g->ts_max || full_tomb;
+            bool drop = merge_summary_expired(g, gcut, ttl ? c->g_sum_iv : 0) || full_tomb;
             if (!drop) {
                 if (hit_tomb) {
                     rc = TSDB_ERR_INVALID;

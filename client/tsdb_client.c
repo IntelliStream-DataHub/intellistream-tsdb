@@ -1332,6 +1332,8 @@ int tsdbc_query_raw(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, tsdb_
 int tsdbc_query_raw_ex(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const tsdb_query_opts *opts,
                        tsdb_raw_fn fn, void *ctx)
 {
+    if (opts && opts->flags != 0)
+        return TSDB_ERR_INVALID;
     int rc = tsdbc_wait(c);
     if (rc)
         return rc;
@@ -1491,6 +1493,8 @@ static int buckets_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, in
 {
     *out = NULL;
     *nout = 0;
+    if (opts && opts->flags != 0)
+        return TSDB_ERR_INVALID;
     const char *zone = group && group->timezone ? group->timezone : "";
     size_t zl = strlen(zone);
     if (zl > 65535)
@@ -1520,7 +1524,7 @@ static int bounds_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, con
 {
     *out = NULL;
     *nout = 0;
-    if (!bounds || n == 0 || n > (TSDB_MAX_FRAME - 64) / 8)
+    if ((opts && opts->flags != 0) || !bounds || n == 0 || n > (TSDB_MAX_FRAME - 64) / 8)
         return TSDB_ERR_INVALID;
     uint8_t q[37];
     uint32_t n32 = (uint32_t)n;
@@ -1578,6 +1582,8 @@ static int group_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, cons
         return buckets_req(c, series, start, end, 0, group, opts, fields, out, nout);
     *out = NULL;
     *nout = 0;
+    if (opts && opts->flags != 0)
+        return TSDB_ERR_INVALID;
     /* local periods become UTC bounds here; an open range is cut to the rows there are */
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     tsdb_query_opts first = {TSDB_ASC, 1}, last = {TSDB_DESC, 1};
@@ -1643,6 +1649,8 @@ static int twa_req(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, int64_
     tsdb_twa_opts def = {0};
     if (!opts)
         opts = &def;
+    if (opts->flags != 0)
+        return TSDB_ERR_INVALID;
     uint8_t q[TSDB_TWA_HEADER] = {0};
     uint64_t lim = opts->limit;
     uint32_t n32 = (uint32_t)n;
@@ -1708,6 +1716,8 @@ int tsdbc_query_twa_group(tsdbc *c, tsdb_sid series, int64_t start, int64_t end,
 {
     *out = NULL;
     *nout = 0;
+    if (opts && opts->flags != 0)
+        return TSDB_ERR_INVALID;
     if (!group || group->unit < TSDB_SECOND || group->unit > TSDB_YEAR)
         return group ? TSDB_ERR_INVALID : twa_req(c, series, start, end, 0, 0, 0, NULL, 0, opts, out, nout);
     if (!group->timezone || strcmp(group->timezone, "UTC") == 0)
@@ -2645,6 +2655,8 @@ static int read_values(tsdbc *c, tsdb_values_fn fn, void *ctx);
 int tsdbc_query_values(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, const tsdb_query_opts *opts,
                        tsdb_values_fn fn, void *ctx)
 {
+    if (opts && opts->flags != 0)
+        return TSDB_ERR_INVALID;
     int rc = tsdbc_wait(c);
     if (rc)
         return rc;
@@ -2669,6 +2681,8 @@ int tsdbc_query_lttb(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, size
 int tsdbc_query_lttb_ex(tsdbc *c, tsdb_sid series, int64_t start, int64_t end, size_t threshold,
                         const tsdb_query_opts *opts, tsdb_values_fn fn, void *ctx)
 {
+    if (opts && opts->flags != 0)
+        return TSDB_ERR_INVALID;
     int rc = tsdbc_wait(c);
     if (rc)
         return rc;
@@ -2796,7 +2810,7 @@ int tsdbc_last_query_stats(tsdbc *c, tsdb_query_stats *st)
     int rc = call(c, TSDB_OP_LAST_STATS, NULL, 0, NULL, 0, &b, &n);
     if (rc)
         return rc;
-    /* P7: protocol-16 servers reply 88 bytes (bounds 0); protocol-17+ servers reply 112 bytes (+24B bounds). */
+    /* P7: protocol-16 servers reply 88 bytes (bounds 0); protocol-17+ servers reply 128 bytes (+40B bounds & summary). */
     if (n != TSDB_STATS_REPLY && n != TSDB_STATS_REPLY_V17)
         return TSDB_ERR_CORRUPT;
     uint64_t v[10];
@@ -2817,11 +2831,15 @@ int tsdbc_last_query_stats(tsdbc *c, tsdb_query_stats *st)
         memcpy(&st->max_rel_error, b + 96, 8);
         memcpy(&st->lossy_flags, b + 104, 4);
         st->lossy_pad_ = 0;
+        memcpy(&st->rows_from_summary, b + 112, 8);
+        memcpy(&st->granules_from_summary, b + 120, 8);
     } else {
         st->max_abs_error = 0.0;
         st->max_rel_error = 0.0;
         st->lossy_flags = 0;
         st->lossy_pad_ = 0;
+        st->rows_from_summary = 0;
+        st->granules_from_summary = 0;
     }
     return 0;
 }
@@ -3908,7 +3926,7 @@ int tsdbc_query_multi(tsdbc *c, const tsdb_multi_query *q, const tsdb_sid *serie
     if (rc)
         return rc;
     if (!q || !fn || (n && !series) || (q->nbounds && !q->bounds) ||
-        (q->trim & ~(TSDB_MULTI_TRIM_LO | TSDB_MULTI_TRIM_HI)))
+        (q->trim & ~(TSDB_MULTI_TRIM_LO | TSDB_MULTI_TRIM_HI)) || q->opts.flags != 0 || q->twa.flags != 0)
         return TSDB_ERR_INVALID;
     if (n == 0)
         return 0;

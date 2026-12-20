@@ -36,7 +36,7 @@ int main(void)
     S(tsdb_group);
     F(tsdb_group, unit); F(tsdb_group, count); F(tsdb_group, timezone);
     S(tsdb_query_opts);
-    F(tsdb_query_opts, order); F(tsdb_query_opts, limit);
+    F(tsdb_query_opts, order); F(tsdb_query_opts, limit); F(tsdb_query_opts, flags);
     S(tsdb_query_stats);
     F(tsdb_query_stats, elapsed_s); F(tsdb_query_stats, rows); F(tsdb_query_stats, rows_decoded);
     F(tsdb_query_stats, rows_from_stats); F(tsdb_query_stats, memtable_rows); F(tsdb_query_stats, bytes);
@@ -44,6 +44,7 @@ int main(void)
     F(tsdb_query_stats, granules_from_stats); F(tsdb_query_stats, result_rows);
     F(tsdb_query_stats, max_abs_error); F(tsdb_query_stats, max_rel_error);
     F(tsdb_query_stats, lossy_flags); F(tsdb_query_stats, lossy_pad_);
+    F(tsdb_query_stats, rows_from_summary); F(tsdb_query_stats, granules_from_summary);
     S(tsdb_stats);
     F(tsdb_stats, parts); F(tsdb_stats, partitions); F(tsdb_stats, rows); F(tsdb_stats, bytes); F(tsdb_stats, merges);
     F(tsdb_stats, merged_rows); F(tsdb_stats, passthrough_granules); F(tsdb_stats, memtable_rows);
@@ -58,7 +59,7 @@ int main(void)
     F(tsdb_spread_bucket, var_samp); F(tsdb_spread_bucket, stddev_pop); F(tsdb_spread_bucket, stddev_samp);
     S(tsdb_twa_opts);
     F(tsdb_twa_opts, method); F(tsdb_twa_opts, max_gap_ms); F(tsdb_twa_opts, order); F(tsdb_twa_opts, limit);
-    F(tsdb_twa_opts, no_stats);
+    F(tsdb_twa_opts, no_stats); F(tsdb_twa_opts, flags);
     S(tsdb_twa_bucket);
     F(tsdb_twa_bucket, start); F(tsdb_twa_bucket, twa); F(tsdb_twa_bucket, area); F(tsdb_twa_bucket, covered_ms);
     F(tsdb_twa_bucket, count);

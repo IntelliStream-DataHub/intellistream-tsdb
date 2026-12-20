@@ -4,7 +4,7 @@ package ai.intellistream.tsdb;
 /** Constants of the wire protocol; the authoritative description is {@code include/tsdb_protocol.h}. */
 final class Protocol {
     /* HELLO answers the lower of both versions; 17 adds opt-in lossy compression ops (55..60),
-     * TSDB_EXACT and 112-byte LAST_STATS (P7). */
+     * TSDB_EXACT and 128-byte LAST_STATS (P7). */
     static final int VERSION = 17;
     static final int MIN_VERSION = 16;     /* the oldest server the client connects to */
     static final int DEFAULT_PORT = 7070;
@@ -20,7 +20,7 @@ final class Protocol {
     static final int TWA_HEADER = 60;      /* QUERY_TWA before the bounds (v6) */
     static final int TWA_ROW = 40;         /* i64 start, f64 twa, f64 area, i64 covered_ms, u64 count */
     static final int STATS_REPLY = 88;     /* LAST_STATS v16: f64 elapsed_s, 10 x u64 */
-    static final int STATS_REPLY_V17 = 112;/* LAST_STATS v17: v16 + f64 max_abs, f64 max_rel, u32 lossy_flags, u32 0 */
+    static final int STATS_REPLY_V17 = 128;/* LAST_STATS v17: v16 + f64 max_abs, f64 max_rel, u32 lossy_flags, u32 0, u64 rows_from_summary, u64 granules_from_summary */
     static final int VALID = 1;            /* flags: a validity bitmap follows the values */
     static final int PACKED = 2;           /* flags: u32 raw_len and a zstd frame of the packed arrays (v3) */
     static final int IDEMP = 4;            /* flags: TSDB_IDEMP_HEADER follows the op header (v16) */

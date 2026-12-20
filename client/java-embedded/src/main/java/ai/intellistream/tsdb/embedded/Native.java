@@ -125,7 +125,9 @@ final class Native {
     static final StructLayout QUERY_OPTS = MemoryLayout.structLayout(
             JAVA_INT.withName("order"),
             MemoryLayout.paddingLayout(4),
-            SIZE_T.withName("limit")).withName("tsdb_query_opts");
+            SIZE_T.withName("limit"),
+            JAVA_INT.withName("flags"),
+            MemoryLayout.paddingLayout(4)).withName("tsdb_query_opts");
 
     static final StructLayout QUERY_STATS = MemoryLayout.structLayout(
             JAVA_DOUBLE.withName("elapsed_s"),
@@ -142,7 +144,9 @@ final class Native {
             JAVA_DOUBLE.withName("max_abs_error"),
             JAVA_DOUBLE.withName("max_rel_error"),
             JAVA_INT.withName("lossy_flags"),
-            JAVA_INT.withName("lossy_pad_")).withName("tsdb_query_stats");
+            JAVA_INT.withName("lossy_pad_"),
+            JAVA_LONG.withName("rows_from_summary"),
+            JAVA_LONG.withName("granules_from_summary")).withName("tsdb_query_stats");
 
     static final StructLayout STATS = MemoryLayout.structLayout(
             JAVA_LONG.withName("parts"),
@@ -189,7 +193,7 @@ final class Native {
             MemoryLayout.paddingLayout(4),
             SIZE_T.withName("limit"),
             JAVA_INT.withName("no_stats"),
-            MemoryLayout.paddingLayout(4)).withName("tsdb_twa_opts");
+            JAVA_INT.withName("flags")).withName("tsdb_twa_opts");
 
     static final StructLayout TWA_BUCKET = MemoryLayout.structLayout(
             JAVA_LONG.withName("start"),

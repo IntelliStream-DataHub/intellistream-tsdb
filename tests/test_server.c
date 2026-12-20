@@ -5065,7 +5065,7 @@ static void test_lossy_proto17(const char *base)
     raw_send(fd, 8, TSDB_OP_SERIES_LOSSY_SET, sreq, sizeof sreq);
     CHECK(raw_reply(fd, &rid, body, sizeof body, &n) == 0 && n == 8);
 
-    /* Query via tsdbc client (proto 17) + check 112-byte LAST_STATS after agg AND after QUERY_LATEST */
+    /* Query via tsdbc client (proto 17) + check 128-byte LAST_STATS after agg AND after QUERY_LATEST */
     tsdbc *c = NULL;
     OK(tsdbc_connect("127.0.0.1", port, &c));
     CHECK(tsdbc_server_version(c) == 17);

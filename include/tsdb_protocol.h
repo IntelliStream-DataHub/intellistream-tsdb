@@ -289,8 +289,9 @@
  *   A lossy wire record (TSDB_LOSSY_WIRE_REC = 32 bytes):
  *     u8 mode (0=NONE, 1=STEP10, 2=STEP2, 3=MANTISSA, 4=BOUND, 5=DEADBAND, 6=SWINGDOOR), i8 exp, u16 0, u32 0,
  *     i64 from_ts, f64 band (0 unless BOUND/DEADBAND/SWINGDOOR), i64 max_gap_ms (0 unless DEADBAND/SWINGDOOR).
- *   LAST_STATS (19) on connections whose HELLO negotiated >= 17 replies TSDB_STATS_REPLY_V17 (112 bytes):
- *     the 88-byte v16 body followed by f64 max_abs_error, f64 max_rel_error, u32 lossy_flags (TSDB_LOSSY_F_*), u32 0.
+ *   LAST_STATS (19) on connections whose HELLO negotiated >= 17 replies TSDB_STATS_REPLY_V17 (128 bytes):
+ *     the 88-byte v16 body followed by f64 max_abs_error, f64 max_rel_error, u32 lossy_flags (TSDB_LOSSY_F_*), u32 0,
+ *     u64 rows_from_summary, u64 granules_from_summary.
  *     Connections on protocol 16 still receive TSDB_STATS_REPLY (88 bytes). QUERY_LATEST also populates LAST_STATS.
  *   INSERT_VALUES (14) and REPLACE_RANGE (26) accept flag TSDB_EXACT (8) on protocol >= 17 to bypass lossy rounding
  *     (TSDB_WRITE_EXACT). Requires TSDB_RIGHT_RETENTION in addition to the op's write rights on every series written.
@@ -455,7 +456,7 @@ enum { TSDB_ROLE_NONE = 0, TSDB_ROLE_OWNER = 1, TSDB_ROLE_STANDBY = 2, TSDB_ROLE
 #define TSDB_SESSION_LEN 16    /* v16: client session id carried in HELLO */
 #define TSDB_SERIES_LIST_MAX 65536u /* v16: max entries per SERIES_LIST reply */
 #define TSDB_STATS_REPLY 88     /* bytes in a protocol-16 LAST_STATS reply after the status */
-#define TSDB_STATS_REPLY_V17 112 /* bytes in a protocol-17 LAST_STATS reply (+24B lossy error bounds) */
+#define TSDB_STATS_REPLY_V17 128 /* bytes in a protocol-17 LAST_STATS reply (+40B lossy bounds & summary counters) */
 #define TSDB_LOSSY_WIRE_REC 32  /* u8 mode, i8 exp, u16 0, u32 0, i64 from_ts, f64 band, i64 max_gap_ms */
 #define TSDB_LOSSY_RULE_WIRE_HDR 64 /* u64 id, u32 vol, u32 flags, u32 sel_kind, u32 first_id, 32B lossy, u16 pat_len, u16 0, u32 0 */
 #define TSDB_LOSSY_RULE_EXISTING_WIRE 1u

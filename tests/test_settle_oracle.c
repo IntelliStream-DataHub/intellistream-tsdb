@@ -621,6 +621,7 @@ static void rnd_opts(rng *q, tsdb_query_opts *o)
     uint64_t x = rnd(q);
     o->order = (x & 3) == 0 ? TSDB_DESC : TSDB_ASC;
     o->limit = (x >> 2) % 3 == 0 ? 1 + (x >> 8) % 20 : 0;
+    o->flags = 0;
 }
 
 static size_t make_bounds(rng *q, int64_t *bounds)
@@ -651,7 +652,7 @@ static void battery(world *w, tsdb *db, uint64_t qseed, int mode, fp *f)
     for (size_t i = 0; i < NS + 1; i++) {
         tsdb_sid id = i < NS ? w->id[i] : w->never;
         int64_t s, e;
-        tsdb_query_opts o;
+        tsdb_query_opts o = {0};
         int rc;
         void *out;
         size_t n;

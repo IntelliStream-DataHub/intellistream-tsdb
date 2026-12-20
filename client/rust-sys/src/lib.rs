@@ -166,6 +166,8 @@ pub struct tsdb_query_opts {
     pub order: tsdb_order,
     /// 0: no limit.
     pub limit: usize,
+    /// TSDB_QOPT_*.
+    pub flags: u32,
 }
 
 pub type tsdb_unit = c_int;
@@ -217,6 +219,8 @@ pub struct tsdb_twa_opts {
     pub limit: usize,
     /// Nonzero: decode every granule, never its statistics.
     pub no_stats: c_int,
+    /// TSDB_QOPT_*.
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -247,6 +251,8 @@ pub struct tsdb_query_stats {
     pub max_rel_error: f64,
     pub lossy_flags: u32,
     pub lossy_pad_: u32,
+    pub rows_from_summary: u64,
+    pub granules_from_summary: u64,
 }
 
 #[repr(C)]

@@ -154,7 +154,7 @@ static int partition_has_row(eng *db, int64_t partition, uint32_t series, int64_
         } else {
             for (size_t i = 0; res == 0 && i < nchk; i++) {
                 granule gl;
-                int rc = gx_load_g(chk[i].p, "delete", chk[i].g, GW_LOC, &gl);
+                int rc = gx_load_g(chk[i].p, "delete", chk[i].g, GW_LOC | GW_TWEND, &gl);
                 if (rc != 0) {
                     res = rc;
                     break;

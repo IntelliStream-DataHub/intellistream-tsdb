@@ -1376,6 +1376,7 @@ int eng_open_sched(const char *dir, const tsdb_options *opts, sched *qs, eng **o
     pthread_rwlock_init(&db->lossy_rw, NULL);
     pthread_cond_init(&db->lossy_cv, NULL);
     atomic_init(&db->has_lossy, false);
+    atomic_init(&db->has_summary, false);
     atomic_init(&db->lossy_gen, 0);
     atomic_init(&db->lossy_finer_seq, 0);
     atomic_init(&db->lead_lossy_pin, 0);

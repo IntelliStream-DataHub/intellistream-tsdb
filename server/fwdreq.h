@@ -43,7 +43,7 @@
 #define FWDR_ENV 56             /* the envelope before the client's frame (includes u8 session[16]) */
 #define FWDR_INNER 5            /* u32 id, u8 op */
 #define FWDR_AGE_AT 24          /* offset of age_ms: stamped at each send attempt */
-#define FWDR_TAIL 120
+#define FWDR_TAIL 136
 
 enum { FWDR_F_USER = 1, FWDR_F_SESSION = 2 };
 enum {

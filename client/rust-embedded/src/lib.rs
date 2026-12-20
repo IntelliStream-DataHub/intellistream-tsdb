@@ -481,7 +481,7 @@ fn c_opts(o: QueryOpts) -> Option<sys::tsdb_query_opts> {
         Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
         None => 0,
     };
-    Some(sys::tsdb_query_opts { order: (o.order == Order::Desc) as c_int, limit })
+    Some(sys::tsdb_query_opts { order: (o.order == Order::Desc) as c_int, limit, flags: 0 })
 }
 
 fn bucket(b: &sys::tsdb_bucket) -> Bucket {
@@ -534,6 +534,7 @@ fn c_twa_opts(o: TwaOpts) -> Option<sys::tsdb_twa_opts> {
         order: q.order,
         limit: q.limit,
         no_stats: 0,
+        flags: 0,
     })
 }
 

@@ -304,6 +304,18 @@ enum {
     TSDB_LOSSY_F_REL = 1u << 1,       /* range includes a relative-error lossy mode (MANTISSA) */
     TSDB_LOSSY_F_DEADBAND = 1u << 2,  /* answer span includes a declared DEADBAND filter */
     TSDB_LOSSY_F_SWINGDOOR = 1u << 3, /* answer span includes a declared SWINGDOOR filter */
+    TSDB_LOSSY_F_SUMMARY = 1u << 4,   /* answer read canonical or physical GT_SUMMARY data */
+    TSDB_LOSSY_F_SUMMARY_APPROX = 1u << 5, /* TSDB_QOPT_APPROXIMATE counted a summary interval whole */
+};
+
+/* Summary policy bounds (docs/design-lossy.md §7.3). */
+#define TSDB_SUMMARY_MIN_HORIZON_MS (3LL * 86400000LL) /* 3 days */
+#define TSDB_SUMMARY_MIN_INTERVAL_MS 60000LL           /* 1 minute */
+#define TSDB_SUMMARY_MAX_INTERVAL_MS 86400000LL        /* 1 day (UTC) */
+
+/* Query option flags (tsdb_query_opts.flags / tsdb_twa_opts.flags). */
+enum {
+    TSDB_QOPT_APPROXIMATE = 1u << 0, /* allow finer/unaligned buckets over summarized ranges (whole interval) */
 };
 
 enum {
@@ -444,6 +456,40 @@ int tsdb_lossy_rule_drop(tsdb *db, uint32_t volume, uint64_t rule_id);
 /* List active lossy rules on `volume` (or TSDB_LOSSY_RULE_ALL_VOLUMES for every volume).
  * Writes up to `cap` entries to `out` and sets `*count` to the total active rule count. */
 int tsdb_lossy_rule_list(tsdb *db, uint32_t volume, tsdb_lossy_rule *out, size_t cap, size_t *count);
+
+/* ---- age-based summary policies (docs/design-lossy.md §7.2-7.4, Phase D D2) ----
+ * Every series defaults to disabled (summarize_after_ms == 0, interval_ms == 0: 100% lossless,
+ * no downsampling). When enabled, rows older than the aligned horizon are viewed (and later
+ * rewritten) as canonical GT_SUMMARY granules. Stored durably in LOSSY alongside quantization
+ * and filter histories (orthogonal to them) and replicated via MK_LOSSY. */
+typedef struct tsdb_summary_policy {
+    int64_t summarize_after_ms; /* 0 = disabled; else >= TSDB_SUMMARY_MIN_HORIZON_MS and >= interval_ms */
+    int64_t interval_ms;        /* 0 when disabled; else 1m..1d, divides 86400000 and volume partition_ms */
+} tsdb_summary_policy;
+
+typedef struct tsdb_summary_rule {
+    uint64_t id;                           /* monotonic per-volume summary rule id (>= 1) */
+    uint32_t volume;                       /* volume index (0 = root) */
+    uint32_t flags;                        /* 0 = future-only, TSDB_LOSSY_RULE_EXISTING = existing + future */
+    uint32_t sel_kind;                     /* TSDB_LOSSY_SEL_ALL .. TSDB_LOSSY_SEL_GLOB */
+    uint32_t first_id;                     /* first local series id created after the rule */
+    tsdb_summary_policy policy;            /* summary policy */
+    char pattern[TSDB_LOSSY_RULE_PAT_MAX]; /* NUL-terminated selector pattern ("" for ALL) */
+} tsdb_summary_rule;
+
+/* Set or disable (summarize_after_ms == 0 && interval_ms == 0) the summary policy of `id`.
+ * Supported types: float32, float64, int64, counter. Refuses bool/state and changing a non-zero
+ * interval_ms to a different non-zero interval_ms (TSDB_ERR_INVALID). */
+int tsdb_series_set_summary(tsdb *db, tsdb_sid id, const tsdb_summary_policy *policy);
+/* Read the active summary policy of `id` (both fields 0 when disabled). */
+int tsdb_series_summary(tsdb *db, tsdb_sid id, tsdb_summary_policy *out);
+/* Add a summary rule on `volume` (or TSDB_LOSSY_RULE_ALL_VOLUMES for every volume). */
+int tsdb_summary_rule_add(tsdb *db, uint32_t volume, uint32_t sel_kind, const char *pattern,
+                          const tsdb_summary_policy *policy, uint32_t flags, uint64_t *rule_id);
+/* Drop an active summary rule by `rule_id` on `volume`. */
+int tsdb_summary_rule_drop(tsdb *db, uint32_t volume, uint64_t rule_id);
+/* List active summary rules on `volume` (or TSDB_LOSSY_RULE_ALL_VOLUMES for every volume). */
+int tsdb_summary_rule_list(tsdb *db, uint32_t volume, tsdb_summary_rule *out, size_t cap, size_t *count);
 
 /* Fast persistent counter helpers (for TSDB_COUNTER series; TSDB_ERR_INVALID for other types).
  * Same-millisecond increments coalesce by summing deltas (clamped to [INT64_MIN + 1, INT64_MAX]).
@@ -743,7 +789,8 @@ typedef enum { TSDB_ASC = 0, TSDB_DESC = 1 } tsdb_order;
 
 typedef struct tsdb_query_opts {
     tsdb_order order;
-    size_t limit; /* 0: no limit */
+    size_t limit;   /* 0: no limit */
+    uint32_t flags; /* TSDB_QOPT_* */
 } tsdb_query_opts;
 
 /* tsdb_query_agg with order and limit (opts NULL: as tsdb_query_agg). */
@@ -920,6 +967,7 @@ typedef struct tsdb_twa_opts {
     tsdb_order order;   /* of the buckets */
     size_t limit;       /* 0: no limit */
     int no_stats;       /* nonzero: decode every granule, never its statistics (benchmarks, checks) */
+    uint32_t flags;     /* TSDB_QOPT_* */
 } tsdb_twa_opts;
 
 typedef struct tsdb_twa_bucket {
@@ -1103,8 +1151,10 @@ typedef struct tsdb_query_stats {
     uint64_t result_rows;         /* rows, or buckets, returned */
     double max_abs_error;         /* conservative upper bound on absolute error (step/2 or band; 0 if exact) */
     double max_rel_error;         /* conservative upper bound on relative error (2^-(m+1); 0 if exact) */
-    uint32_t lossy_flags;         /* TSDB_LOSSY_F_* bits covering any lossy mode read (0 = exact) */
+    uint32_t lossy_flags;           /* TSDB_LOSSY_F_* bits covering any lossy mode read (0 = exact) */
     uint32_t lossy_pad_;
+    uint64_t rows_from_summary;     /* rows represented by summary granules (canonical or GT_SUMMARY) */
+    uint64_t granules_from_summary; /* summary granules read (canonical or GT_SUMMARY) */
 } tsdb_query_stats;
 void tsdb_last_query_stats(tsdb_query_stats *out);
 
@@ -1374,9 +1424,10 @@ size_t tsdb_struct_size(int kind);
  * number they were written for when they load the library and refuse another.
  *
  * History:
- *   9: opt-in lossy compression query error bounds (tsdb_query_stats grows by 24 bytes:
- *      max_abs_error, max_rel_error, lossy_flags + pad), tsdb_series_create_lossy_history,
- *      tsdb_series_set_lossy_multi
+ *   9: opt-in lossy compression query error bounds (tsdb_query_stats grows to 128 bytes:
+ *      max_abs_error, max_rel_error, lossy_flags + pad, rows_from_summary, granules_from_summary),
+ *      tsdb_query_opts.flags, tsdb_twa_opts.flags, tsdb_series_create_lossy_history,
+ *      tsdb_series_set_lossy_multi, tsdb_series_set_summary / summary rules
  *   8: v0.12.0: duplicate-by-default timestamps, TSDB_SERIES_UNIQUE_TS, TSDB_COUNTER,
  *      tsdb_series_create_ex, tsdb_series_flags, tsdb_counter_add/_batch/_total
  *   7: tsdb_latest, tsdb_latest_stats and tsdb_get_latest_stats (design-latest.md; the bindings call them)

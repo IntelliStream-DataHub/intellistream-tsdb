@@ -1212,7 +1212,7 @@ void pw_abort(part_writer *w)
     }
     if (w->cc)
         cc_put(w->db, w->cc);
-    /* a flush of a million series has an index of 160 MB here: handed back in slices (compat.h) */
+    /* a flush of a million series has an index of 192 MB here: handed back in slices (compat.h) */
     tsdb_free_big(w->buf, w->cap);
     tsdb_free_big(w->idx, w->idx_cap * sizeof *w->idx);
     free(w->pend_ts);

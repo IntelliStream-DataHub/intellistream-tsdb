@@ -1370,8 +1370,8 @@ cgroup, so `nice` does not keep your work out of its way.
   55–60 plus rule-based lossy defaults `LOSSY_RULE_ADD|DROP|LIST` ops 61–63, stored in `LOSSY` as
   `LOSSY_REC_RULE`/`LOSSY_REC_RULE_DROP`, replicated via `MK_LOSSY_RULE`/`MK_LOSSY_RULE_DROP`, exposed via
   `tsdb_lossy_rule_*`, `tsdbc_lossy_rule_*`, CLI `lossy rule add|drop|list`, and Rust/Python/Java bindings),
-  `TSDB_WRITE_EXACT` (requiring write + `TSDB_RIGHT_RETENTION`), and 112-byte `LAST_STATS`; `PL_CL_VERSION` 14 widens
-  `FWDR_TAIL` to 120 bytes; export/import emits optional `REC_LOSSY` (kind 6, X2–X6) while keeping stream version 1.
+  `TSDB_WRITE_EXACT` (requiring write + `TSDB_RIGHT_RETENTION`), and 128-byte `LAST_STATS`; `PL_CL_VERSION` 14 widens
+  `FWDR_TAIL` to 136 bytes; export/import emits optional `REC_LOSSY` (kind 6, X2–X6) while keeping stream version 1.
   Offline crash-safe historical requantization is provided by `tsdb_requantize()` and `tsdb DIR requantize
   [SERIES | --all] [--spec SPEC] [--dry-run] [--force]` (exclusive writer lock, D19 >10% guard unless `--force`,
   never double-rounds, preserves rules in causal order, skips settled `.ec` parts).
@@ -1382,6 +1382,11 @@ cgroup, so `nice` does not keep your work out of its way.
   filters live in `client/tsdb_filter.[ch]` + `client/tsdb_spool.c`, `client/rust/src/filter.rs`,
   `client/python-common`, `client/java/.../SeriesFilter.java`, `client/java-native`, and `connectors/pulsar`
   (`filterMode`, `filterBand`, `filterMaxGapMs`), sharing `tests/data/lossy_filter_vectors.json`.
+  Phase D adds age-based downsampling via `GT_SUMMARY` granules (`FORMAT_VERSION` 13, `GF_SFIRST..GF_SLNNVAL`),
+  orthogonal summary policies & rules in `LOSSY` (`LOSSY_REC_SUMMARY`, 40B per-series + rule add/drop, replicated via
+  `MK_LOSSY`, with per-series `locked_interval_ms` immutable once set to a non-zero interval across disables/reloads),
+  and the canonical streaming summary function + logical view in `src/summary.[ch]` (`tests/test_summary.c`,
+  `summarycrosspart` mutant).
   Tests: `tests/test_quant.c` (`make quant-mutants`), `tests/test_lossy.c` (incl. `crashfs` `META -> LOSSY -> SERIES`
   sweep and rule persistence/requantize interaction), `tests/test_requantize.c` (incl. `crashfs` sweeps and CLI e2e),
   `make lossy-mutants` (incl. `filterrowsonly`), `tests/test_filter.c`, `client/rust/tests/filter.rs`,
@@ -1732,7 +1737,7 @@ cgroup, so `nice` does not keep your work out of its way.
   host may still have them mapped.
 - **The granule index** is read in place from the part's mapping: readers use `gx_count`, `gx_ts`,
   `gx_series`, `gx_load(p, i, GW_*, &g)` (only the groups they need) or `granule_read_at`, never a
-  `struct granule` array on disk (that 160-byte struct is the decoded form; there is no `p->g`). A new
+  `struct granule` array on disk (that 192-byte struct is the decoded form; there is no `p->g`). A new
   statistic needs a `GF_` field, its `field_value` in gindex.c and a `GW_` group in `gx_load`, and cases in
   `tests/test_gindex.c`. The encoding is integer and compiled once: every CPU decodes the same bits.
 - **Granules** never span series, and in class 1-3 partitions never a base partition (day) edge either

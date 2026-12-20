@@ -3027,6 +3027,135 @@ int tsdb_lossy_rule_list(tsdb *t, uint32_t volume, tsdb_lossy_rule *out, size_t 
     return 0;
 }
 
+int tsdb_series_set_summary(tsdb *t, tsdb_sid id, const tsdb_summary_policy *policy)
+{
+    if (!t || !policy || sid_malformed(id))
+        return TSDB_ERR_INVALID;
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    eroute er EROUTE = {0};
+    uint32_t local;
+    int rc = 0;
+    if (!route_q(t, id, &er, &local, &rc))
+        return rc ? rc : TSDB_ERR_NOTFOUND;
+    return eng_series_set_summary(er.e, local, policy);
+}
+
+int tsdb_series_summary(tsdb *t, tsdb_sid id, tsdb_summary_policy *out)
+{
+    if (!t || !out || sid_malformed(id))
+        return TSDB_ERR_INVALID;
+    eroute er EROUTE = {0};
+    uint32_t local;
+    int rc = 0;
+    if (!route_q(t, id, &er, &local, &rc))
+        return rc ? rc : TSDB_ERR_NOTFOUND;
+    return eng_series_summary_get(er.e, local, out);
+}
+
+int tsdb_summary_rule_add(tsdb *t, uint32_t volume, uint32_t sel_kind, const char *pattern,
+                          const tsdb_summary_policy *policy, uint32_t flags, uint64_t *rule_id)
+{
+    if (!t || !policy || (flags & ~TSDB_LOSSY_RULE_EXISTING) != 0)
+        return TSDB_ERR_INVALID;
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    if (volume != TSDB_LOSSY_RULE_ALL_VOLUMES) {
+        if (t->cluster && volume == 0)
+            return TSDB_ERR_NOTFOUND;
+        eng *e EREF = NULL;
+        int rc = vol_ref_lossy(t, volume, &e);
+        if (rc != 0)
+            return rc;
+        return eng_summary_rule_add(e, volume, sel_kind, pattern, policy, flags, rule_id);
+    }
+    /* P5: validate volume-independent args once, then apply per volume. */
+    uint32_t nk = 0;
+    char npat[TSDB_LOSSY_RULE_PAT_MAX];
+    size_t nlen = 0;
+    int vrc = eng_summary_rule_validate(sel_kind, pattern, policy, flags, policy->interval_ms, &nk, npat, &nlen);
+    if (vrc != 0)
+        return vrc;
+    size_t nvols = 0;
+    pthread_rwlock_rdlock(&t->lock);
+    nvols = t->nvols;
+    pthread_rwlock_unlock(&t->lock);
+    size_t ok_cnt = 0, err_cnt = 0;
+    int first_err = 0;
+    for (size_t v = (t->cluster ? 1 : 0); v < nvols; v++) {
+        eng *e EREF = NULL;
+        int rc = vol_ref_lossy(t, (uint32_t)v, &e);
+        if (rc == TSDB_ERR_NOTFOUND)
+            continue;
+        if (rc == 0)
+            rc = eng_summary_rule_add(e, (uint32_t)v, sel_kind, pattern, policy, flags, NULL);
+        if (rc == 0) {
+            ok_cnt++;
+        } else {
+            if (err_cnt == 0)
+                first_err = rc;
+            err_cnt++;
+        }
+    }
+    if (err_cnt == 0)
+        return 0;
+    if (ok_cnt == 0)
+        return first_err ? first_err : TSDB_ERR_NOTFOUND;
+    return TSDB_ERR_PARTIAL;
+}
+
+int tsdb_summary_rule_drop(tsdb *t, uint32_t volume, uint64_t rule_id)
+{
+    if (!t || rule_id == 0 || volume == TSDB_LOSSY_RULE_ALL_VOLUMES)
+        return TSDB_ERR_INVALID;
+    if (t->opt.read_only)
+        return TSDB_ERR_READONLY;
+    if (t->cluster && volume == 0)
+        return TSDB_ERR_NOTFOUND;
+    eng *e EREF = NULL;
+    int rc = vol_ref_lossy(t, volume, &e);
+    if (rc != 0)
+        return rc;
+    return eng_summary_rule_drop(e, rule_id);
+}
+
+int tsdb_summary_rule_list(tsdb *t, uint32_t volume, tsdb_summary_rule *out, size_t cap, size_t *count)
+{
+    if (!t || !count)
+        return TSDB_ERR_INVALID;
+    *count = 0;
+    if (volume != TSDB_LOSSY_RULE_ALL_VOLUMES) {
+        if (t->cluster && volume == 0)
+            return TSDB_ERR_NOTFOUND;
+        eng *e EREF = NULL;
+        int rc = vol_ref_lossy(t, volume, &e);
+        if (rc != 0)
+            return rc;
+        return eng_summary_rule_list(e, volume, out, cap, count);
+    }
+    size_t nvols = 0;
+    pthread_rwlock_rdlock(&t->lock);
+    nvols = t->nvols;
+    pthread_rwlock_unlock(&t->lock);
+    size_t total = 0;
+    for (size_t v = (t->cluster ? 1 : 0); v < nvols; v++) {
+        eng *e EREF = NULL;
+        int rc = vol_ref_lossy(t, (uint32_t)v, &e);
+        if (rc == TSDB_ERR_NOTFOUND)
+            continue;
+        if (rc != 0)
+            return rc;
+        size_t vc = 0;
+        size_t rem = (out && total < cap) ? (cap - total) : 0;
+        rc = eng_summary_rule_list(e, (uint32_t)v, rem ? out + total : NULL, rem, &vc);
+        if (rc != 0)
+            return rc;
+        total += vc;
+    }
+    *count = total;
+    return 0;
+}
+
 uint32_t tsdb_volume_series_count(tsdb *t, uint32_t volume)
 {
     pthread_rwlock_rdlock(&t->lock);
@@ -4327,6 +4456,7 @@ int tsdb_drop_before(tsdb *t, int64_t ts)
 
 __thread qstats *cur_qstats;
 __thread bool cur_qstats_probe;
+__thread uint32_t cur_qopt_flags;
 static __thread tsdb_query_stats last_stats;
 static __thread uint64_t last_young_bytes;
 
@@ -4384,6 +4514,8 @@ static void qs_end(qrun *r, int type, uint64_t result_rows)
     s->parts = atomic_load(&r->q.parts);
     s->granules = atomic_load(&r->q.granules);
     s->granules_from_stats = atomic_load(&r->q.granules_from_stats);
+    s->rows_from_summary = atomic_load(&r->q.rows_from_summary);
+    s->granules_from_summary = atomic_load(&r->q.granules_from_summary);
     s->result_rows = result_rows;
     uint64_t ab = atomic_load(&r->q.lossy_abs_bits);
     uint64_t rb = atomic_load(&r->q.lossy_rel_bits);
@@ -4464,12 +4596,17 @@ static int f32_cb(void *arg, const int64_t *ts, const void *v, size_t n)
 int tsdb_query_raw_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const tsdb_query_opts *opts,
                       tsdb_raw_fn fn, void *ctx)
 {
+    uint32_t qflags = opts ? opts->flags : 0;
+    if (qflags & ~TSDB_QOPT_APPROXIMATE)
+        return TSDB_ERR_INVALID;
     eroute er EROUTE = {0};
     uint32_t local;
     qrun qr;
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
     f32_out o = {fn, ctx, 0};
+    uint32_t prev_fl = cur_qopt_flags;
+    cur_qopt_flags = qflags;
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0;
     if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
         if (eng_series_type(er.e, local) != TSDB_FLOAT32)
@@ -4478,6 +4615,7 @@ int tsdb_query_raw_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, cons
             rc = eng_query_raw_ex(er.e, local, start, end, opts && opts->order == TSDB_DESC, opts ? opts->limit : 0,
                                   f32_cb, &o);
     }
+    cur_qopt_flags = prev_fl;
     qs_end(&qr, TSDB_FLOAT32, o.rows);
     return rc;
 }
@@ -4571,16 +4709,22 @@ static int vals_cb(void *arg, const int64_t *ts, const void *v, size_t n)
 int tsdb_query_values(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const tsdb_query_opts *opts,
                       tsdb_values_fn fn, void *ctx)
 {
+    uint32_t qflags = opts ? opts->flags : 0;
+    if (qflags & ~TSDB_QOPT_APPROXIMATE)
+        return TSDB_ERR_INVALID;
     eroute er EROUTE = {0};
     uint32_t local;
     qrun qr;
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
     vals_out o = {fn, ctx, -1, NULL, NULL, 0, 0};
+    uint32_t prev_fl = cur_qopt_flags;
+    cur_qopt_flags = qflags;
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0;
     if (rc == 0 && route_q(t, series, &er, &local, &rc) && (o.type = eng_series_type(er.e, local)) >= 0)
         rc = eng_query_raw_ex(er.e, local, start, end, opts && opts->order == TSDB_DESC, opts ? opts->limit : 0, vals_cb,
                               &o);
+    cur_qopt_flags = prev_fl;
     qs_end(&qr, o.type, o.rows);
     free(o.valid);
     free(o.bytes);
@@ -4980,7 +5124,8 @@ static int lttb_limit_cb(void *arg, const int64_t *ts, const void *v, size_t n)
 int tsdb_query_lttb_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, size_t threshold,
                        const tsdb_query_opts *opts, tsdb_values_fn fn, void *ctx)
 {
-    if (threshold < 3)
+    uint32_t qflags = opts ? opts->flags : 0;
+    if (threshold < 3 || (qflags & ~TSDB_QOPT_APPROXIMATE))
         return TSDB_ERR_INVALID;
     eroute er EROUTE = {0};
     uint32_t local;
@@ -4990,6 +5135,8 @@ int tsdb_query_lttb_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, siz
     vals_out o = {fn, ctx, -1, NULL, NULL, 0, 0};
     lttb_limit l = {.o = &o, .limit = opts ? opts->limit : 0};
     bool desc = opts && opts->order == TSDB_DESC;
+    uint32_t prev_fl = cur_qopt_flags;
+    cur_qopt_flags = qflags;
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0;
     if (rc == 0 && route_q(t, series, &er, &local, &rc) && (o.type = eng_series_type(er.e, local)) >= 0) {
         rc = eng_query_lttb(er.e, local, start, end, threshold, desc, l.limit, l.limit ? lttb_limit_cb : vals_cb,
@@ -4997,6 +5144,7 @@ int tsdb_query_lttb_ex(tsdb *t, tsdb_sid series, int64_t start, int64_t end, siz
         if (rc == TSDB_ERR_STOPPED && l.limit && l.sent >= l.limit && !l.stopped)
             rc = 0; /* stopped at the limit */
     }
+    cur_qopt_flags = prev_fl;
     qs_end(&qr, o.type, o.rows);
     free(o.valid);
     free(o.bytes);
@@ -5014,17 +5162,26 @@ int tsdb_query_lttb(tsdb *t, tsdb_sid series, int64_t start, int64_t end, size_t
 static int query_group(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const bucketer *bk,
                        const tsdb_query_opts *opts, tsdb_bucket **out, size_t *nout)
 {
+    uint32_t qflags = opts ? opts->flags : 0;
+    if (qflags & ~TSDB_QOPT_APPROXIMATE) {
+        *out = NULL;
+        *nout = 0;
+        return TSDB_ERR_INVALID;
+    }
     eroute er EROUTE = {0};
     uint32_t local;
     qrun qr;
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
+    uint32_t prev_fl = cur_qopt_flags;
+    cur_qopt_flags = qflags;
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0, type = -1;
     if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
         type = eng_series_type(er.e, local);
         rc = eng_query_group(er.e, local, start, end, bk, opts && opts->order == TSDB_DESC, opts ? opts->limit : 0,
                              out, nout);
     }
+    cur_qopt_flags = prev_fl;
     qs_end(&qr, type, *nout);
     return rc;
 }
@@ -5071,14 +5228,22 @@ static int query_twa(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const
     tsdb_twa_opts def = {0};
     if (!opts)
         opts = &def;
+    if (opts->flags & ~TSDB_QOPT_APPROXIMATE) {
+        *out = NULL;
+        *nout = 0;
+        return TSDB_ERR_INVALID;
+    }
     qrun qr;
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
+    uint32_t prev_fl = cur_qopt_flags;
+    cur_qopt_flags = opts->flags;
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0, type = -1;
     if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
         type = eng_series_type(er.e, local);
         rc = eng_query_twa(er.e, local, start, end, bk, opts, out, nout);
     }
+    cur_qopt_flags = prev_fl;
     qs_end(&qr, type, *nout);
     return rc;
 }
@@ -5126,17 +5291,26 @@ int tsdb_query_bounds(tsdb *t, tsdb_sid series, int64_t start, int64_t end, cons
 static int query_spread(tsdb *t, tsdb_sid series, int64_t start, int64_t end, const bucketer *bk,
                         const tsdb_query_opts *opts, tsdb_spread_bucket **out, size_t *nout)
 {
+    uint32_t qflags = opts ? opts->flags : 0;
+    if (qflags & ~TSDB_QOPT_APPROXIMATE) {
+        *out = NULL;
+        *nout = 0;
+        return TSDB_ERR_INVALID;
+    }
     eroute er EROUTE = {0};
     uint32_t local;
     qrun qr;
     qs_begin(t, &qr);
     qr.sid = series; /* a candidate for the hot-reads list */
+    uint32_t prev_fl = cur_qopt_flags;
+    cur_qopt_flags = qflags;
     int rc = sid_malformed(series) ? TSDB_ERR_INVALID : 0, type = -1;
     if (rc == 0 && route_q(t, series, &er, &local, &rc)) {
         type = eng_series_type(er.e, local);
         rc = eng_query_spread(er.e, local, start, end, bk, opts && opts->order == TSDB_DESC, opts ? opts->limit : 0,
                               out, nout);
     }
+    cur_qopt_flags = prev_fl;
     qs_end(&qr, type, *nout);
     return rc;
 }

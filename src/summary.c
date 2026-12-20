@@ -1,0 +1,686 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/*
+ * Canonical age-based summary accumulator, horizon alignment, and logical-view
+ * iterator (docs/design-lossy.md §7.2-7.4, Phase D Milestone D2).
+ */
+#include "summary.h"
+#include "fpmode.h"
+#include "lossy.h"
+
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static inline double sum_slot_to_double(int type, uint64_t slot)
+{
+    switch (type) {
+    case TSDB_FLOAT32: {
+        uint32_t u = (uint32_t)slot;
+        float f;
+        memcpy(&f, &u, 4);
+        return (double)f;
+    }
+    case TSDB_FLOAT64: {
+        double d;
+        memcpy(&d, &slot, 8);
+        return d;
+    }
+    case TSDB_INT64:
+    case TSDB_COUNTER: {
+        int64_t i;
+        memcpy(&i, &slot, 8);
+        return (double)i;
+    }
+    default: return (double)(uint32_t)slot;
+    }
+}
+
+static inline uint64_t sum_double_to_slot(int type, double d)
+{
+    switch (type) {
+    case TSDB_FLOAT32: {
+        float f = (float)d;
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        return (uint64_t)u;
+    }
+    case TSDB_FLOAT64: {
+        uint64_t u;
+        memcpy(&u, &d, 8);
+        return u;
+    }
+    default: {
+        int64_t i = (int64_t)d;
+        uint64_t u;
+        memcpy(&u, &i, 8);
+        return u;
+    }
+    }
+}
+
+int64_t summary_horizon_ms(const eng *db, uint32_t sid, int64_t now, int64_t *interval_out)
+{
+    if (interval_out)
+        *interval_out = 0;
+    if (LIKELY(!atomic_load_explicit(&db->has_summary, memory_order_acquire)))
+        return INT64_MIN;
+    int64_t after = 0, iv = 0;
+    pthread_rwlock_rdlock(&((eng *)db)->lossy_rw);
+    if (sid < db->lossy.sum_cap) {
+        after = db->lossy.sum[sid].summarize_after_ms;
+        iv = db->lossy.sum[sid].interval_ms;
+    }
+    pthread_rwlock_unlock(&((eng *)db)->lossy_rw);
+    if (after <= 0 || iv <= 0)
+        return INT64_MIN;
+    if (interval_out)
+        *interval_out = iv;
+    int64_t raw = sat_add(now, -after);
+    if (raw == INT64_MIN)
+        return INT64_MIN;
+    return summary_iv_start(raw, iv);
+}
+
+bool summary_snap_may_have_physical(const snapshot *sn)
+{
+    for (size_t i = 0; i < sn->np; i++) {
+        if (sn->gi[i] >= sn->gj[i])
+            continue;
+        if (gix_may_have_summary(sn->parts[i]))
+            return true;
+    }
+    return false;
+}
+
+void summary_expand_bounds(int64_t cutoff, int64_t sum_horizon, int64_t sum_iv, int64_t q_start, int64_t q_end,
+                           int64_t *eff_cutoff, int64_t *snap_lo, int64_t *snap_hi)
+{
+    int64_t ec = cutoff;
+    int64_t lo = q_start;
+    int64_t hi = q_end;
+    if (sum_iv > 0 && sum_horizon > INT64_MIN) {
+        if (cutoff > INT64_MIN && cutoff < sum_horizon) {
+            ec = summary_iv_start(cutoff, sum_iv);
+        }
+        if (lo < sum_horizon)
+            lo = summary_iv_start(lo, sum_iv);
+        if (lo < ec)
+            lo = ec;
+        if (hi > INT64_MIN && hi - 1 < sum_horizon) {
+            int64_t iv_e = summary_iv_end(hi - 1, sum_iv);
+            if (iv_e > hi)
+                hi = iv_e;
+        }
+    } else if (lo < ec) {
+        lo = ec;
+    }
+    if (eff_cutoff)
+        *eff_cutoff = ec;
+    if (snap_lo)
+        *snap_lo = lo;
+    if (snap_hi)
+        *snap_hi = hi;
+}
+
+void summary_acc_init(summary_acc *acc, int type)
+{
+    memset(acc, 0, sizeof *acc);
+    acc->type = type;
+    acc->strict_ts = true;
+    agg_init(&acc->agg, type);
+    agg_dev_init(&acc->dev);
+}
+
+static __attribute__((noinline)) void summary_acc_push_nearest(summary_acc *acc, int64_t ts, uint64_t slot)
+{
+    uint64_t null_slot = type_null(acc->type);
+    bool is_null = (slot == null_slot);
+    double val = is_null ? 0.0 : sum_slot_to_double(acc->type, slot);
+
+    if (!acc->has_first) {
+        acc->has_first = true;
+        acc->ts_min = ts;
+        acc->first_null = is_null;
+        acc->first_bits = is_null ? null_slot : slot;
+        acc->tw_first = is_null ? 0.0 : val;
+    } else {
+        if (ts == acc->prev_ts)
+            acc->strict_ts = false;
+        uint64_t dt = (uint64_t)ts - (uint64_t)acc->prev_ts;
+        if (dt > acc->tw_max_gap)
+            acc->tw_max_gap = dt;
+        if (dt > 0 && !acc->prev_null) {
+            acc->tw_step += acc->prev_val * (double)dt;
+            acc->tw_step_ms += dt;
+            if (!is_null) {
+                acc->tw_lin += (acc->prev_val + val) * 0.5 * (double)dt;
+                acc->tw_lin_ms += dt;
+            }
+        }
+    }
+
+    acc->ts_max = ts;
+    acc->last_null = is_null;
+    acc->last_bits = is_null ? null_slot : slot;
+    acc->tw_last = is_null ? 0.0 : val;
+    acc->has_prev = true;
+    acc->prev_ts = ts;
+    acc->prev_null = is_null;
+    acc->prev_val = val;
+
+    acc->count++;
+    acc->agg.rows++;
+    if (is_null) {
+        acc->nulls++;
+        return;
+    }
+
+    acc->has_lnn = true;
+    acc->lnn_ts = ts;
+    acc->lnn_bits = slot;
+    acc->agg.count++;
+
+    if (acc->type == TSDB_FLOAT32 || acc->type == TSDB_FLOAT64) {
+        double sum_before = acc->agg.sum;
+        acc->agg.sum = canon_nan(sum_before + val);
+        if (isnan(val)) {
+            acc->m2 = nan_canonical();
+        } else {
+            if (val < acc->agg.min)
+                acc->agg.min = val;
+            if (val > acc->agg.max)
+                acc->agg.max = val;
+            if (!isfinite(val) || !isfinite(acc->agg.sum)) {
+                acc->m2 = nan_canonical();
+            } else if (acc->agg.count == 1) {
+                acc->mean = val;
+                acc->m2 = 0.0;
+            } else if (!isnan(acc->m2)) {
+                double delta = val - acc->mean;
+                acc->mean += delta / (double)acc->agg.count;
+                double delta2 = val - acc->mean;
+                acc->m2 += delta * delta2;
+                if (acc->m2 < 0.0)
+                    acc->m2 = 0.0;
+                else if (isnan(acc->m2))
+                    acc->m2 = nan_canonical();
+            }
+        }
+    } else if (type_is_int(acc->type)) {
+        int64_t x;
+        memcpy(&x, &slot, 8);
+        acc->agg.isum += x;
+        if (x < acc->agg.imin)
+            acc->agg.imin = x;
+        if (x > acc->agg.imax)
+            acc->agg.imax = x;
+        uint64_t u = x < 0 ? 0 - (uint64_t)x : (uint64_t)x;
+        unsigned __int128 sq = (unsigned __int128)u * u;
+        acc->dev.isq_hi += __builtin_add_overflow(acc->dev.isq, sq, &acc->dev.isq);
+    }
+}
+
+void summary_acc_push(summary_acc *acc, int64_t ts, uint64_t slot)
+{
+    fp_mode m = fp_nearest();
+    summary_acc_push_nearest(acc, ts, slot);
+    fp_restore(m);
+}
+
+static __attribute__((noinline)) bool summary_acc_finish_nearest(const summary_acc *acc, granule *out)
+{
+    memset(out, 0, sizeof *out);
+    if (acc->count == 0)
+        return false;
+    out->ts_min = acc->ts_min;
+    out->ts_max = acc->ts_max;
+    out->count = (uint32_t)(acc->count > UINT32_MAX ? UINT32_MAX : acc->count);
+    out->nulls = (uint32_t)(acc->nulls > UINT32_MAX ? UINT32_MAX : acc->nulls);
+    if (acc->type == TSDB_FLOAT32 || acc->type == TSDB_FLOAT64) {
+        out->fmin = acc->agg.min;
+        out->fmax = acc->agg.max;
+        /* Canonicalize signed zero (-0.0 -> +0.0) identically to values.c tiny_n. */
+        out->fsum = canon_nan(acc->agg.sum + 0.0);
+        out->fm2 = canon_nan(acc->m2);
+        out->isum_hi = 0;
+        out->isq1 = out->isq2 = 0;
+    } else if (type_is_int(acc->type)) {
+        out->imin = acc->agg.imin;
+        out->imax = acc->agg.imax;
+        out->isum_lo = (uint64_t)acc->agg.isum;
+        out->isum_hi = (int64_t)(acc->agg.isum >> 64);
+        out->isq0 = (uint64_t)acc->dev.isq;
+        out->isq1 = (uint64_t)(acc->dev.isq >> 64);
+        out->isq2 = acc->dev.isq_hi;
+    }
+    out->tw_first = acc->tw_first;
+    out->tw_last = acc->tw_last;
+    out->tw_step = canon_nan(acc->tw_step);
+    out->tw_lin = canon_nan(acc->tw_lin);
+    out->tw_step_ms = acc->tw_step_ms;
+    out->tw_lin_ms = acc->tw_lin_ms;
+    out->tw_gap = acc->tw_max_gap > UINT32_MAX ? UINT32_MAX : (uint32_t)acc->tw_max_gap;
+    uint32_t fl = GT_SUMMARY;
+    if (acc->first_null)
+        fl |= GT_FIRST_NULL;
+    if (acc->last_null)
+        fl |= GT_LAST_NULL;
+    if (acc->strict_ts)
+        fl |= GT_STRICT_TS;
+    out->tw_flags = fl;
+    out->sum_first_bits = acc->first_bits;
+    out->sum_last_bits = acc->last_bits;
+    if ((fl & GT_LAST_NULL) && acc->nulls < acc->count && acc->has_lnn) {
+        out->sum_lnn_delta = (uint64_t)out->ts_max - (uint64_t)acc->lnn_ts;
+        out->sum_lnn_bits = acc->lnn_bits;
+    }
+    return granule_summary_valid(out);
+}
+
+bool summary_acc_finish(const summary_acc *acc, granule *out)
+{
+    fp_mode m = fp_nearest();
+    bool ok = summary_acc_finish_nearest(acc, out);
+    fp_restore(m);
+    return ok;
+}
+
+void summary_list_free(summary_list *l)
+{
+    free(l->e);
+    l->e = NULL;
+    l->n = 0;
+    l->cap = 0;
+}
+
+static int summary_list_push(summary_list *l, const summary_entry *ent)
+{
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 16;
+        summary_entry *ne = realloc(l->e, nc * sizeof *ne);
+        if (!ne)
+            return TSDB_ERR_NOMEM;
+        l->e = ne;
+        l->cap = nc;
+    }
+    l->e[l->n++] = *ent;
+    return 0;
+}
+
+typedef struct sum_stream_ctx {
+    int type;
+    size_t w;
+    int64_t sum_iv;
+    int64_t cutoff;
+    int64_t q_start, q_end;
+    bool clip_to_query;
+    bool have_iv;
+    int64_t cur_iv_start, cur_iv_end;
+    summary_acc acc;
+    summary_list *out;
+    int err;
+} sum_stream_ctx;
+
+static int sum_stream_flush(sum_stream_ctx *sc)
+{
+    if (!sc->have_iv || sc->acc.count == 0) {
+        sc->have_iv = false;
+        return 0;
+    }
+    if (sc->cur_iv_end <= sc->cutoff) {
+        sc->have_iv = false;
+        return 0;
+    }
+    if (sc->clip_to_query && (sc->cur_iv_end <= sc->q_start || sc->cur_iv_start >= sc->q_end)) {
+        sc->have_iv = false;
+        return 0;
+    }
+    summary_entry ent;
+    memset(&ent, 0, sizeof ent);
+    ent.iv_start = sc->cur_iv_start;
+    ent.iv_end = sc->cur_iv_end;
+    ent.from_physical = false;
+    if (!summary_acc_finish(&sc->acc, &ent.g)) {
+        sc->have_iv = false;
+        return TSDB_ERR_CORRUPT;
+    }
+    sc->have_iv = false;
+    return summary_list_push(sc->out, &ent);
+}
+
+static int sum_stream_cb(void *ctx, const int64_t *ts, const void *v, size_t n)
+{
+    sum_stream_ctx *sc = ctx;
+    const uint8_t *vb = v;
+    for (size_t i = 0; i < n; i++) {
+        int64_t t = ts[i];
+        int64_t ivs = summary_iv_start(t, sc->sum_iv);
+        if (!sc->have_iv || ivs != sc->cur_iv_start) {
+            int rc = sum_stream_flush(sc);
+            if (rc) {
+                sc->err = rc;
+                return 1;
+            }
+            sc->have_iv = true;
+            sc->cur_iv_start = ivs;
+            sc->cur_iv_end = sat_add(ivs, sc->sum_iv);
+            summary_acc_init(&sc->acc, sc->type);
+        }
+        uint64_t slot = slot_get(vb, sc->w, i);
+        summary_acc_push(&sc->acc, t, slot);
+    }
+    return 0;
+}
+
+static int cmp_sum_entry(const void *a, const void *b)
+{
+    const summary_entry *x = a, *y = b;
+    if (x->g.ts_min != y->g.ts_min)
+        return x->g.ts_min < y->g.ts_min ? -1 : 1;
+    if (x->g.ts_max != y->g.ts_max)
+        return x->g.ts_max < y->g.ts_max ? -1 : 1;
+    return (x->from_physical < y->from_physical) - (x->from_physical > y->from_physical);
+}
+
+static int sum_src_reserve(sum_src_vec *v)
+{
+    if (v->n < v->cap)
+        return 0;
+    size_t nc;
+    if (v->cap == 0)
+        nc = 16;
+    else if (v->cap > SIZE_MAX / 2 / sizeof *v->s)
+        return TSDB_ERR_NOMEM;
+    else
+        nc = v->cap * 2;
+    src *ns = realloc(v->s, nc * sizeof *ns);
+    if (!ns)
+        return TSDB_ERR_NOMEM;
+    v->s = ns;
+    v->cap = nc;
+    return 0;
+}
+
+int sum_src_push_part(sum_src_vec *v, const part *p, uint32_t gi, uint32_t gj, int type)
+{
+    int rc = sum_src_reserve(v);
+    if (rc)
+        return rc;
+    src_init_part(&v->s[v->n++], p, gi, gj, type);
+    return 0;
+}
+
+int sum_src_push_mem(sum_src_vec *v, const mem_run *r, uint64_t prio, int type)
+{
+    int rc = sum_src_reserve(v);
+    if (rc)
+        return rc;
+    src_init_mem(&v->s[v->n++], r, prio, type);
+    return 0;
+}
+
+void sum_src_vec_free(sum_src_vec *v)
+{
+    for (size_t i = 0; i < v->n; i++)
+        src_free(&v->s[i]);
+    free(v->s);
+    v->s = NULL;
+    v->n = 0;
+    v->cap = 0;
+}
+
+int summary_list_build(eng *db, codec_ctx *cc, uint32_t series, int type, const snapshot *sn, int64_t cutoff,
+                       int64_t sum_horizon, int64_t sum_iv, int64_t q_start, int64_t q_end, bool clip_to_query,
+                       summary_list *out)
+{
+    memset(out, 0, sizeof *out);
+    out->sum_iv = sum_iv;
+    out->sum_horizon = sum_horizon;
+    size_t w = type_width(type);
+    int rc = 0;
+
+    /* 1. Collect all physical GT_SUMMARY granules verbatim (skipping expired ones). */
+    sum_src_vec sv = {0};
+    codec_ctx *own_cc = NULL;
+    bool need_raw = (sum_iv > 0 && sum_horizon > INT64_MIN);
+
+    for (size_t i = 0; rc == 0 && i < sn->np; i++) {
+        const part *p = sn->parts[i];
+        uint32_t gi = sn->gi[i], gj = sn->gj[i];
+        if (gi >= gj)
+            continue;
+        bool may_sum = gix_may_have_summary(p);
+        if (!may_sum) {
+            if (need_raw && gx_ts_min(p, gi) < sum_horizon) {
+                uint32_t rgj = gj;
+                while (rgj > gi && gx_ts_min(p, rgj - 1) >= sum_horizon)
+                    rgj--;
+                if (gi < rgj)
+                    rc = sum_src_push_part(&sv, p, gi, rgj, type);
+            }
+            continue;
+        }
+        uint32_t run_start = UINT32_MAX;
+        for (uint32_t k = gi; rc == 0 && k < gj; k++) {
+            if (gx_is_summary(p, k)) {
+                if (need_raw && run_start != UINT32_MAX) {
+                    rc = sum_src_push_part(&sv, p, run_start, k, type);
+                    run_start = UINT32_MAX;
+                    if (rc)
+                        break;
+                }
+                summary_entry ent;
+                memset(&ent, 0, sizeof ent);
+                gx_load(p, k, GW_TIME | GW_STAT | GW_SPREAD | GW_TW | GW_SUM | (type_is_int(type) ? GW_INT : 0),
+                        &ent.g);
+                if (!granule_summary_valid(&ent.g)) {
+                    rc = TSDB_ERR_CORRUPT;
+                    break;
+                }
+                ent.from_physical = true;
+                if (sum_iv > 0) {
+                    ent.iv_start = summary_iv_start(ent.g.ts_min, sum_iv);
+                    ent.iv_end = summary_iv_end(ent.g.ts_min, sum_iv);
+                    int64_t row_end = sat_add(ent.g.ts_max, 1);
+                    if (row_end > ent.iv_end)
+                        ent.iv_end = row_end;
+                } else {
+                    ent.iv_start = ent.g.ts_min;
+                    ent.iv_end = sat_add(ent.g.ts_max, 1);
+                }
+                if (ent.iv_end <= cutoff)
+                    continue;
+                if (clip_to_query && (ent.iv_end <= q_start || ent.iv_start >= q_end))
+                    continue;
+                rc = summary_list_push(out, &ent);
+            } else if (need_raw && gx_ts_min(p, k) < sum_horizon) {
+                if (run_start == UINT32_MAX)
+                    run_start = k;
+            } else if (need_raw && run_start != UINT32_MAX) {
+                rc = sum_src_push_part(&sv, p, run_start, k, type);
+                run_start = UINT32_MAX;
+            }
+        }
+        if (rc == 0 && need_raw && run_start != UINT32_MAX)
+            rc = sum_src_push_part(&sv, p, run_start, gj, type);
+    }
+
+    /* 2. Add memtable runs strictly below sum_horizon. */
+    mem_run *clipped = NULL;
+    if (rc == 0 && need_raw && sn->nmem > 0) {
+        clipped = calloc(sn->nmem, sizeof *clipped);
+        if (!clipped) {
+            rc = TSDB_ERR_NOMEM;
+        } else {
+            for (size_t i = 0; rc == 0 && i < sn->nmem; i++) {
+                const mem_run *r = &sn->mem[i];
+                size_t hi = lower_bound_i64(r->ts, r->n, sum_horizon);
+                if (hi == 0)
+                    continue;
+                clipped[i] = (mem_run){r->ts, r->v, hi};
+                rc = sum_src_push_mem(&sv, &clipped[i], mem_prio(sn, i), type);
+            }
+        }
+    }
+
+    /* 3. Merge live raw rows below sum_horizon in canonical (ts, dup-order) order. */
+    if (rc == 0 && sv.n > 0) {
+        codec_ctx *use_cc = cc;
+        if (!use_cc) {
+            own_cc = cc_get(db);
+            use_cc = own_cc;
+        }
+        if (!use_cc) {
+            rc = TSDB_ERR_NOMEM;
+        } else {
+            int64_t eff_lo = cutoff > INT64_MIN ? summary_iv_start(cutoff, sum_iv) : INT64_MIN;
+            sum_stream_ctx sc = {
+                .type = type,
+                .w = w,
+                .sum_iv = sum_iv,
+                .cutoff = cutoff,
+                .q_start = q_start,
+                .q_end = q_end,
+                .clip_to_query = clip_to_query,
+                .out = out,
+            };
+            rc = merge_stream(use_cc, sv.s, sv.n, eng_series_mode(db, series), eff_lo, sum_horizon, sum_stream_cb,
+                              &sc);
+            if (rc == TSDB_ERR_STOPPED)
+                rc = sc.err;
+            else if (rc == 0)
+                rc = sum_stream_flush(&sc);
+        }
+    }
+
+    if (own_cc)
+        cc_put(db, own_cc);
+    sum_src_vec_free(&sv);
+    free(clipped);
+
+    if (rc != 0) {
+        summary_list_free(out);
+        return rc;
+    }
+
+    if (out->n > 1)
+        qsort(out->e, out->n, sizeof *out->e, cmp_sum_entry);
+    return 0;
+}
+
+bool summary_interval_aligned(const bucketer *bk, int64_t q_start, int64_t q_end, int64_t iv_start, int64_t iv_end)
+{
+    if (iv_start < q_start || iv_end > q_end)
+        return false;
+    if (!bk)
+        return true;
+    int64_t b0 = bucketer_key(bk, iv_start);
+    int64_t b1 = bucketer_key(bk, iv_end - 1);
+    return b0 == b1;
+}
+
+int summary_refuse_unaligned(int64_t sum_iv, const summary_entry *se)
+{
+    int64_t iv = sum_iv > 0 ? sum_iv : (se ? (se->iv_end - se->iv_start) : 0);
+    fprintf(stderr,
+            "tsdb: query buckets or bounds cut inside a summarized interval (interval_ms=%" PRId64
+            "); use aligned buckets or TSDB_QOPT_APPROXIMATE\n",
+            iv);
+    return TSDB_ERR_INVALID;
+}
+
+void summary_note_qstats(const summary_entry *se, bool approx)
+{
+    qstats *q = cur_qstats;
+    if (!q || cur_qstats_probe)
+        return;
+    if (se) {
+        QS_ADD(granules_from_summary, 1);
+        QS_ADD(rows_from_summary, se->g.count);
+        if (se->from_physical) {
+            QS_ADD(granules_from_stats, 1);
+            QS_ADD(rows_from_stats, se->g.count);
+        }
+    }
+    uint32_t fl = TSDB_LOSSY_F_SUMMARY | (approx ? TSDB_LOSSY_F_SUMMARY_APPROX : 0u);
+    qstats_note_lossy(q, 0.0, 0.0, fl);
+}
+
+size_t summary_end_rows(int type, const granule *g, int64_t q_start, int64_t q_end, int64_t ts_out[2],
+                        uint8_t *v_out)
+{
+    size_t w = type_width(type);
+    uint64_t null_slot = type_null(type);
+    size_t n = 0;
+    if (g->count >= 2 && g->ts_min >= q_start && g->ts_min < q_end) {
+        ts_out[n] = g->ts_min;
+        slot_put(v_out, w, n, (g->tw_flags & GT_FIRST_NULL) ? null_slot : g->sum_first_bits);
+        n++;
+    }
+    if (g->ts_max >= q_start && g->ts_max < q_end) {
+        ts_out[n] = g->ts_max;
+        slot_put(v_out, w, n, (g->tw_flags & GT_LAST_NULL) ? null_slot : g->sum_last_bits);
+        n++;
+    }
+    return n;
+}
+
+static bool sum_val_finite(int type, uint64_t slot)
+{
+    if (slot == type_null(type))
+        return false;
+    if (type == TSDB_FLOAT32 || type == TSDB_FLOAT64)
+        return isfinite(sum_slot_to_double(type, slot));
+    return true;
+}
+
+size_t summary_lttb_points(int type, const granule *g, int64_t q_start, int64_t q_end, int64_t ts_out[4],
+                           uint8_t *v_out)
+{
+    size_t w = type_width(type);
+    size_t n = 0;
+    bool has_first = (g->tw_flags & GT_FIRST_NULL) == 0 && sum_val_finite(type, g->sum_first_bits);
+    bool has_last = g->count >= 2 && (g->tw_flags & GT_LAST_NULL) == 0 && sum_val_finite(type, g->sum_last_bits);
+
+    if (has_first && g->ts_min >= q_start && g->ts_min < q_end) {
+        ts_out[n] = g->ts_min;
+        slot_put(v_out, w, n, g->sum_first_bits);
+        n++;
+    }
+    if (g->count > 2 && g->nulls < g->count) {
+        uint64_t span = (uint64_t)g->ts_max - (uint64_t)g->ts_min;
+        int64_t t1 = g->ts_min + (int64_t)(span / 3u);
+        int64_t t2 = g->ts_min + (int64_t)((unsigned __int128)span * 2u / 3u);
+        bool is_flt = (type == TSDB_FLOAT32 || type == TSDB_FLOAT64);
+        double dmin = is_flt ? g->fmin : (double)g->imin;
+        double dmax = is_flt ? g->fmax : (double)g->imax;
+        double df = has_first ? sum_slot_to_double(type, g->sum_first_bits) : 0.0;
+        double dl = has_last ? sum_slot_to_double(type, g->sum_last_bits) : 0.0;
+        bool min_ok = is_flt ? isfinite(dmin) && g->fmin <= g->fmax : g->imin <= g->imax;
+        bool max_ok = is_flt ? isfinite(dmax) && g->fmin <= g->fmax : g->imin <= g->imax;
+        if (min_ok && (!has_first || dmin != df) && (!has_last || dmin != dl)) {
+            if (t1 >= q_start && t1 < q_end) {
+                uint64_t slot = is_flt ? sum_double_to_slot(type, g->fmin) : (uint64_t)g->imin;
+                ts_out[n] = t1;
+                slot_put(v_out, w, n, slot);
+                n++;
+            }
+        }
+        if (max_ok && (!min_ok || dmax != dmin) && (!has_first || dmax != df) && (!has_last || dmax != dl)) {
+            if (t2 >= q_start && t2 < q_end) {
+                uint64_t slot = is_flt ? sum_double_to_slot(type, g->fmax) : (uint64_t)g->imax;
+                ts_out[n] = t2;
+                slot_put(v_out, w, n, slot);
+                n++;
+            }
+        }
+    }
+    if (has_last && g->ts_max >= q_start && g->ts_max < q_end) {
+        ts_out[n] = g->ts_max;
+        slot_put(v_out, w, n, g->sum_last_bits);
+        n++;
+    }
+    return n;
+}

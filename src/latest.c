@@ -26,6 +26,7 @@
  * (the same visibility rules), taken after the chunk's cutoffs are read, as snapshot_take callers do.
  */
 #include "internal.h"
+#include "summary.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,11 @@ typedef struct lsrc {
     /* a part: granules [gi, gk) are not yet looked at; cur is the one in hand */
     uint32_t gi, gk, cur;
     bool idx;                /* cur is a plain granule below the bound: T is its ts_max, not decoded */
+    bool from_sum;           /* cur/decoded rows come from a physical GT_SUMMARY granule */
+    bool sum_all_null;
+    bool sum_has_lnn;
+    int64_t sum_tmin, sum_tmax, sum_lnn_ts;
+    uint32_t sum_count;
     tomb_set h;              /* tombstones of the series that hide this part's rows (reused across series) */
 } lsrc;
 
@@ -62,6 +68,12 @@ typedef struct lctx {
     part **tp;  /* the parts with tombstones, by (partition, min_block) */
     size_t ntp;
     codec_ctx *cc;
+    bool has_sum;            /* series has active summary policy */
+    int64_t sum_horizon, sum_iv;
+    int64_t q_end;           /* original caller end bound for this series */
+    bool hit_sum;            /* answer path touched/read a summary interval */
+    uint64_t sum_rows;
+    uint64_t sum_granules;
     lsrc *src;
     size_t ns, cap;
 } lctx;
@@ -94,6 +106,11 @@ static void src_reset(lsrc *s)
     s->dec = false;
     s->gi = s->gk = s->cur = 0;
     s->idx = false;
+    s->from_sum = false;
+    s->sum_all_null = false;
+    s->sum_has_lnn = false;
+    s->sum_tmin = s->sum_tmax = s->sum_lnn_ts = 0;
+    s->sum_count = 0;
     s->h.n = 0;
 }
 
@@ -165,6 +182,19 @@ static int src_decode(lctx *x, lsrc *s, uint32_t series)
         gx_load(s->p, s->cur, GW_TIME | GW_LOC | GW_STAT | GW_SUM, &gb);
         if (!granule_summary_valid(&gb))
             return TSDB_ERR_CORRUPT;
+        if (s->h.n) {
+            if (tomb_set_covers(&s->h, series, gb.ts_min, gb.ts_max)) {
+                s->ts = NULL;
+                s->v = NULL;
+                s->n = 0;
+                s->dec = true;
+                s->idx = false;
+                s->from_sum = false;
+                return 0;
+            }
+            if (tomb_set_hits(&s->h, series, gb.ts_min, gb.ts_max))
+                return TSDB_ERR_INVALID;
+        }
         if (s->dts_cap < 3) {
             int64_t *ts = realloc(s->dts, 3 * sizeof *ts);
             if (!ts)
@@ -188,9 +218,11 @@ static int src_decode(lctx *x, lsrc *s, uint32_t series)
             slot_put(s->dv, x->w, n, first_slot);
             n++;
         }
-        if ((gb.tw_flags & GT_LAST_NULL) && gb.nulls < gb.count) {
-            int64_t lnn_ts = (int64_t)((uint64_t)gb.ts_max - gb.sum_lnn_delta);
-            if (n == 0 || lnn_ts > gb.ts_min) {
+        bool has_lnn = gb.nulls < gb.count;
+        int64_t lnn_ts = gb.ts_max;
+        if ((gb.tw_flags & GT_LAST_NULL) && has_lnn) {
+            lnn_ts = (int64_t)((uint64_t)gb.ts_max - gb.sum_lnn_delta);
+            if (n == 0 || lnn_ts > gb.ts_min || (lnn_ts == gb.ts_min && (gb.tw_flags & GT_FIRST_NULL))) {
                 s->dts[n] = lnn_ts;
                 slot_put(s->dv, x->w, n, gb.sum_lnn_bits);
                 n++;
@@ -199,13 +231,21 @@ static int src_decode(lctx *x, lsrc *s, uint32_t series)
         s->dts[n] = gb.ts_max;
         slot_put(s->dv, x->w, n, last_slot);
         n++;
-        if (s->h.n)
-            n = tomb_set_filter(&s->h, series, INT64_MIN, s->dts, s->dv, x->w, n);
         s->ts = s->dts;
         s->v = s->dv;
         s->n = n;
         s->dec = true;
         s->idx = false;
+        s->from_sum = true;
+        s->sum_all_null = !has_lnn;
+        s->sum_has_lnn = has_lnn;
+        s->sum_tmin = gb.ts_min;
+        s->sum_tmax = gb.ts_max;
+        s->sum_lnn_ts = lnn_ts;
+        s->sum_count = gb.count;
+        x->hit_sum = true;
+        x->sum_rows += gb.count;
+        x->sum_granules += 1;
         return 0;
     }
     uint32_t cnt = gx_count(s->p, s->cur);
@@ -252,6 +292,14 @@ static int src_next(lctx *x, lsrc *s, uint32_t series, int64_t lo, int64_t hi)
     s->have = false;
     for (;;) {
         if (s->dec || !s->p) {
+            if (s->from_sum && !s->sum_all_null) {
+                if (s->sum_tmin < x->q_end && x->q_end <= s->sum_tmax)
+                    return TSDB_ERR_INVALID;
+                if (hi < x->q_end && s->sum_has_lnn && s->sum_tmin < hi && hi <= s->sum_lnn_ts)
+                    return TSDB_ERR_INVALID;
+            } else if (s->from_sum && s->sum_all_null && s->sum_tmin < x->q_end && x->q_end <= s->sum_tmax) {
+                return TSDB_ERR_INVALID;
+            }
             while (s->n && s->ts[s->n - 1] >= hi)
                 s->n--;
             if (s->n && s->ts[s->n - 1] >= lo) {
@@ -262,6 +310,7 @@ static int src_next(lctx *x, lsrc *s, uint32_t series, int64_t lo, int64_t hi)
             if (!s->p)
                 return 0;
             s->dec = false; /* this granule has nothing more: the one below */
+            s->from_sum = false;
             s->n = 0;
             continue;
         }
@@ -289,6 +338,15 @@ static int src_next(lctx *x, lsrc *s, uint32_t series, int64_t lo, int64_t hi)
             return 0;
         }
         s->cur = g;
+        if (gx_is_summary(s->p, g)) {
+            if (tmin < x->q_end && x->q_end <= tmax &&
+                !(s->h.n && tomb_set_covers(&s->h, series, tmin, tmax)))
+                return TSDB_ERR_INVALID;
+            int rc = src_decode(x, s, series);
+            if (rc)
+                return rc;
+            continue;
+        }
         if (tmax < hi && !(s->h.n && tomb_set_hits(&s->h, series, tmin, tmax))) {
             s->idx = true;
             continue;
@@ -351,8 +409,33 @@ static int latest_at(lctx *x, uint32_t series, int64_t lo, int64_t end, bool wit
                      latest_hit *out)
 {
     *out = (latest_hit){LK_NONE, 0, 0};
+    x->q_end = end;
+    x->hit_sum = false;
+    x->sum_rows = 0;
+    x->sum_granules = 0;
     if (lo >= end)
         return 0;
+    if (x->has_sum && x->sum_iv > 0 && x->sum_horizon > INT64_MIN && end < x->sum_horizon) {
+        int64_t ivs = summary_iv_start(end, x->sum_iv);
+        if (ivs < end) {
+            /* end cuts strictly inside a summarized interval: refuse only if that interval has live rows. */
+            int64_t ive = sat_add(ivs, x->sum_iv);
+            snapshot sn = {0};
+            int src_rc = snapshot_cut(x->db, &x->c, series, x->w, ivs, ive, &sn);
+            if (src_rc)
+                return src_rc;
+            summary_list sl;
+            src_rc = summary_list_build(x->db, x->cc, series, x->type, &sn, lo, x->sum_horizon, x->sum_iv, ivs, ive,
+                                        true, &sl);
+            bool any_live = (src_rc == 0 && sl.n > 0);
+            summary_list_free(&sl);
+            snapshot_release(&sn);
+            if (src_rc)
+                return src_rc;
+            if (any_live)
+                return TSDB_ERR_INVALID;
+        }
+    }
     int rc = 0;
     for (size_t i = 0; rc == 0 && i < nm; i++) {
         if (!runs[i].n)
@@ -520,6 +603,8 @@ static int search_on_cut(eng *db, const qcut *c, const uint32_t *local, size_t n
             rc = TSDB_ERR_NOMEM;
     }
     size_t nimm = x.c.nms - (x.c.has_active ? 1 : 0);
+    bool vol_has_sum = atomic_load_explicit(&db->has_summary, memory_order_acquire);
+    int64_t now_sum = vol_has_sum ? eng_now_ms(db) : 0;
     for (size_t a = 0; rc == 0 && a < n;) {
         size_t b = a;
         if (nm && need_lock) {
@@ -529,17 +614,24 @@ static int search_on_cut(eng *db, const qcut *c, const uint32_t *local, size_t n
                 size_t si = b - a;
                 if (out[b].status == 0) {
                     int64_t lim = ends ? ends[b] : end;
-                    if (lo[b] < lim) {
+                    int64_t mlo = lo[b];
+                    if (vol_has_sum && mlo > INT64_MIN) {
+                        int64_t siv = 0;
+                        int64_t sh = summary_horizon_ms(db, local[b], now_sum, &siv);
+                        if (siv > 0 && sh > INT64_MIN && mlo < sh)
+                            mlo = summary_iv_start(mlo, siv);
+                    }
+                    if (mlo < lim) {
                         for (size_t j = 0; rc == 0 && j < x.c.ntails; j++) {
                             mem_run *r = &sruns[si * nm + j];
-                            rc = mt_copy_raw(x.c.tails[j], local[b], lo[b], lim, x.c.tail_visible, r,
+                            rc = mt_copy_raw(x.c.tails[j], local[b], mlo, lim, x.c.tail_visible, r,
                                              &ssorted[si * nm + j]);
                             copied += r->n;
                         }
                         if (rc == 0 && x.c.has_active) {
                             size_t j = nm - 1;
                             mem_run *r = &sruns[si * nm + j];
-                            rc = mt_copy_raw(x.c.ms[x.c.nms - 1], local[b], lo[b], lim, x.c.visible, r,
+                            rc = mt_copy_raw(x.c.ms[x.c.nms - 1], local[b], mlo, lim, x.c.visible, r,
                                              &ssorted[si * nm + j]);
                             copied += r->n;
                         }
@@ -562,7 +654,20 @@ static int search_on_cut(eng *db, const qcut *c, const uint32_t *local, size_t n
                 x.w = type_width(x.type);
                 x.null = type_null(x.type);
                 int64_t lim = ends ? ends[i] : end;
-                if (nm && lo[i] < lim) {
+                x.has_sum = false;
+                x.sum_horizon = INT64_MIN;
+                x.sum_iv = 0;
+                if (vol_has_sum) {
+                    int64_t h = summary_horizon_ms(db, local[i], now_sum, &x.sum_iv);
+                    if (x.sum_iv > 0 && h > INT64_MIN) {
+                        x.has_sum = true;
+                        x.sum_horizon = h;
+                    }
+                }
+                int64_t eff_lo = lo[i];
+                if (x.has_sum && eff_lo > INT64_MIN && eff_lo < x.sum_horizon)
+                    eff_lo = summary_iv_start(eff_lo, x.sum_iv);
+                if (nm && eff_lo < lim) {
                     if (need_lock) {
                         const bool *sorted = &ssorted[si * nm];
                         for (size_t j = 0; rc == 0 && j < x.c.ntails; j++)
@@ -571,16 +676,47 @@ static int search_on_cut(eng *db, const qcut *c, const uint32_t *local, size_t n
                             rc = mt_finish(&runs[nm - 1], x.w, sorted[nm - 1], x.mode);
                     }
                     for (size_t j = 0; rc == 0 && j < nimm; j++)
-                        rc = mt_collect(x.c.ms[j], local[i], x.w, lo[i], lim, x.c.visible, x.mode,
+                        rc = mt_collect(x.c.ms[j], local[i], x.w, eff_lo, lim, x.c.visible, x.mode,
                                         &runs[x.c.ntails + j]);
                 }
                 if (rc == 0) {
                     latest_hit h;
-                    rc = latest_at(&x, local[i], lo[i], lim, with_nulls, runs, nm, &h);
+                    rc = latest_at(&x, local[i], eff_lo, lim, with_nulls, runs, nm, &h);
                     if (rc == 0) {
                         out[i].kind = (uint8_t)h.kind;
                         out[i].ts = h.ts;
                         out[i].slot = h.slot;
+                        if (cur_qstats && !cur_qstats_probe) {
+                            if (x.hit_sum) {
+                                QS_ADD(granules_from_summary, x.sum_granules);
+                                QS_ADD(rows_from_summary, x.sum_rows);
+                                QS_ADD(granules_from_stats, x.sum_granules);
+                                QS_ADD(rows_from_stats, x.sum_rows);
+                                qstats_note_lossy(cur_qstats, 0.0, 0.0, TSDB_LOSSY_F_SUMMARY);
+                            } else if (x.has_sum && h.kind != LK_NONE && h.ts < x.sum_horizon) {
+                                int64_t ivs = summary_iv_start(h.ts, x.sum_iv);
+                                int64_t ive = sat_add(ivs, x.sum_iv);
+                                snapshot sn = {0};
+                                if (snapshot_cut(db, &x.c, local[i], x.w, ivs, ive, &sn) == 0) {
+                                    summary_list sl;
+                                    if (summary_list_build(db, x.cc, local[i], x.type, &sn, lo[i], x.sum_horizon,
+                                                           x.sum_iv, ivs, ive, true, &sl) == 0) {
+                                        for (size_t si2 = 0; si2 < sl.n; si2++)
+                                            summary_note_qstats(&sl.e[si2], false);
+                                        summary_list_free(&sl);
+                                    } else {
+                                        qstats_note_lossy(cur_qstats, 0.0, 0.0, TSDB_LOSSY_F_SUMMARY);
+                                    }
+                                    snapshot_release(&sn);
+                                } else {
+                                    qstats_note_lossy(cur_qstats, 0.0, 0.0, TSDB_LOSSY_F_SUMMARY);
+                                }
+                            }
+                        }
+                    } else if (rc == TSDB_ERR_INVALID) {
+                        out[i].status = TSDB_ERR_INVALID;
+                        out[i].kind = LK_NONE;
+                        rc = 0;
                     }
                 }
             }

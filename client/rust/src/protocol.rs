@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 pub const PROTOCOL_VERSION: u32 = 17;
 /// The oldest server version this client talks to (`TSDB_PROTOCOL_MIN`): version 16 adds
 /// duplicate-by-default timestamps, TSDB_COUNTER, SERIES_FLAGS, SERIES_LIST and session-seq idempotency;
-/// version 17 adds opt-in lossy compression ops (55..60), TSDB_EXACT and 112-byte LAST_STATS.
+/// version 17 adds opt-in lossy compression ops (55..60), TSDB_EXACT and 128-byte LAST_STATS.
 pub(crate) const PROTOCOL_MIN: u32 = 16;
 /// HELLO reply flags: the server requires a login (`TSDB_HELLO_AUTH`).
 pub(crate) const HELLO_AUTH: u16 = 1;
